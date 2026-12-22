@@ -3,6 +3,7 @@ package pgwire
 import (
 	"encoding/binary"
 	"math"
+	"slices"
 	"strconv"
 
 	"github.com/thesyncim/vibedb/query"
@@ -232,13 +233,93 @@ func (w *writer) rowDescription(cols []column, formats []int16) error {
 	return nil
 }
 
+// preparedRowDescription writes a cached pre-encoded RowDescription frame for
+// stmt and formats, encoding it once lazily per format class.
+func (w *writer) preparedRowDescription(stmt *prepared, formats []int16) error {
+	if stmt == nil {
+		return nil
+	}
+	if len(formats) == 0 || allFormat(formats, formatText) {
+		if stmt.rowDescText == nil {
+			frame, err := encodeRowDescriptionFrame(nil, stmt.cols, nil)
+			if err != nil {
+				return err
+			}
+			stmt.rowDescText = frame
+		}
+		w.write(stmt.rowDescText)
+		return nil
+	}
+	if allFormat(formats, formatBinary) {
+		if stmt.rowDescBin == nil {
+			frame, err := encodeRowDescriptionFrame(nil, stmt.cols, formats)
+			if err != nil {
+				return err
+			}
+			stmt.rowDescBin = frame
+		}
+		w.write(stmt.rowDescBin)
+		return nil
+	}
+	if stmt.rowDescCustom != nil && slices.Equal(stmt.rowDescFormats, formats) {
+		w.write(stmt.rowDescCustom)
+		return nil
+	}
+	frame, err := encodeRowDescriptionFrame(stmt.rowDescCustom[:0], stmt.cols, formats)
+	if err != nil {
+		return err
+	}
+	stmt.rowDescCustom = frame
+	stmt.rowDescFormats = append(stmt.rowDescFormats[:0], formats...)
+	w.write(stmt.rowDescCustom)
+	return nil
+}
+
+func allFormat(formats []int16, want int16) bool {
+	for _, f := range formats {
+		if f&1 != want {
+			return false
+		}
+	}
+	return true
+}
+
+func encodeRowDescriptionFrame(dst []byte, cols []column, formats []int16) ([]byte, error) {
+	size, err := rowDescriptionSize(cols)
+	if err != nil {
+		return nil, err
+	}
+	if cap(dst) < 5+size {
+		dst = make([]byte, 0, 5+size)
+	}
+	dst = append(dst[:0], msgRowDescription, 0, 0, 0, 0)
+	dst = binary.BigEndian.AppendUint16(dst, uint16(len(cols)))
+	for i, c := range cols {
+		dst = append(dst, c.name...)
+		dst = append(dst, 0)
+		dst = binary.BigEndian.AppendUint32(dst, c.tableOID)
+		dst = binary.BigEndian.AppendUint16(dst, uint16(c.attrNum))
+		dst = binary.BigEndian.AppendUint32(dst, uint32(c.typ.oid))
+		dst = binary.BigEndian.AppendUint16(dst, uint16(c.typ.size))
+		dst = append(dst, 0xff, 0xff, 0xff, 0xff) // type modifier -1
+		dst = binary.BigEndian.AppendUint16(dst, uint16(formatFor(formats, i)))
+	}
+	binary.BigEndian.PutUint32(dst[1:5], uint32(len(dst)-1))
+	return dst, nil
+}
+
 // checkRowDescription admits the complete message before the writer touches
 // its buffer. A column name is SQL input, and repeating a large one is an
 // output-amplification path unless the sum is bounded independently of the
 // frontend message that produced it.
 func checkRowDescription(cols []column) error {
+	_, err := rowDescriptionSize(cols)
+	return err
+}
+
+func rowDescriptionSize(cols []column) (int, error) {
 	if len(cols) > maxResultColumns {
-		return newError(sqlstateProgramLimitExceeded,
+		return 0, newError(sqlstateProgramLimitExceeded,
 			"a result has too many columns for the PostgreSQL protocol boundary")
 	}
 	size := 2 // Int16 field count.
@@ -247,12 +328,12 @@ func checkRowDescription(cols []column) error {
 		const fixed = 1 + 4 + 2 + 4 + 2 + 4 + 2
 		n := len(cols[i].name) + fixed
 		if n > maxRowDescriptionBytes-size {
-			return newError(sqlstateProgramLimitExceeded,
+			return 0, newError(sqlstateProgramLimitExceeded,
 				"a RowDescription exceeds the PostgreSQL message bound")
 		}
 		size += n
 	}
-	return nil
+	return size, nil
 }
 
 // appendUint32 appends v in big-endian order.

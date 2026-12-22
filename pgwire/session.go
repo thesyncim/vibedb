@@ -158,6 +158,10 @@ type session struct {
 	// Allocate scratch only on first use and release all references after
 	// each statement, including failures.
 	simplePortal *portal
+	// sparePortal caches one closed extended-protocol portal across Sync and
+	// Close('P') so steady-state Bind/Execute/Sync loops avoid reallocating the
+	// portal struct and its argument stores.
+	sparePortal *portal
 
 	// simpleCache reuses lowered preparations across identical simple-query
 	// texts; see simple_cache.go. It shares the prepared-input byte budget
@@ -687,6 +691,13 @@ type prepared struct {
 	// placeholders: "$1 = a AND $1 = b" has two placeholders and one parameter.
 	paramOrder []int
 	wireParams int
+
+	// Pre-encoded wire frames built lazily on first Describe/Execute.
+	paramDescFrame []byte
+	rowDescText    []byte
+	rowDescBin     []byte
+	rowDescCustom  []byte
+	rowDescFormats []int16
 }
 
 func (p *prepared) release() {
@@ -700,6 +711,11 @@ func (p *prepared) release() {
 	p.paramPositions = nil
 	p.colParamOIDs = nil
 	p.dmlValueParams = nil
+	p.paramDescFrame = nil
+	p.rowDescText = nil
+	p.rowDescBin = nil
+	p.rowDescCustom = nil
+	p.rowDescFormats = nil
 }
 
 // A portal is one bound, executable instance of a prepared statement.
@@ -785,6 +801,32 @@ func (p *portal) release() {
 // while preserving the reusable argument buffers. The unnamed portal is
 // replaced on nearly every prepared execution; reusing the object as well as
 // its buffers is what makes that steady-state path allocation-free.
+func (s *session) recyclePortal(p *portal) {
+	p.release()
+	if s.sparePortal != nil || cap(p.argStore) > retainedBuffer || cap(p.decodeStore) > retainedBuffer {
+		return
+	}
+	clear(p.args[:cap(p.args)])
+	clear(p.wireArgs[:cap(p.wireArgs)])
+	clear(p.valueSlots[:cap(p.valueSlots)])
+	p.args = p.args[:0]
+	p.wireArgs = p.wireArgs[:0]
+	p.valueSlots = p.valueSlots[:0]
+	p.formats = p.formats[:0]
+	p.literalCharges = p.literalCharges[:0]
+	p.argStore = p.argStore[:0]
+	p.decodeStore = p.decodeStore[:0]
+	p.name = ""
+	p.stmt = nil
+	p.retainedBytes = 0
+	p.state = portalBound
+	p.rowsVerified = false
+	p.row = 0
+	p.runtime = BackendRows{}
+	p.discoveryRows = nil
+	s.sparePortal = p
+}
+
 func (p *portal) resetForBind(name string, stmt *prepared) {
 	p.release()
 	p.name = name
@@ -1241,6 +1283,7 @@ func (s *session) release() {
 		p.release()
 	}
 	s.portals = nil
+	s.sparePortal = nil
 	s.portalBytes = 0
 	for _, st := range s.statements {
 		st.release()
@@ -1868,6 +1911,7 @@ const (
 // *pgError the caller sends before closing, never a bare transport error, so
 // no timeout ends a session silently.
 func (s *session) nextMessage(max int, wait time.Duration, kind waitKind) (byte, []byte, error) {
+	s.r.discardPending()
 	if s.r.buffered() == 0 {
 		deadline(s.conn, s.conn.SetReadDeadline, wait)
 		if _, err := s.r.br.Peek(1); err != nil {
@@ -1877,7 +1921,9 @@ func (s *session) nextMessage(max int, wait time.Duration, kind waitKind) (byte,
 			return 0, nil, err
 		}
 	}
-	deadline(s.conn, s.conn.SetReadDeadline, s.server.opts.MessageReadTimeout)
+	if !s.r.hasCompleteMessage() {
+		deadline(s.conn, s.conn.SetReadDeadline, s.server.opts.MessageReadTimeout)
+	}
 	tag, body, err := s.r.next(max)
 	if err != nil && isTimeout(err) {
 		deadline(s.conn, s.conn.SetReadDeadline, 0)
@@ -1920,6 +1966,7 @@ func isTimeout(err error) bool {
 // disagreement about semantics. Continuing would mean guessing what the client
 // meant.
 func (s *session) dispatch(tag byte, body []byte) error {
+	defer s.r.discardPending()
 	defer s.msg.releaseBodyViews()
 	if err := decodeFrontend(&s.msg, tag, body); err != nil {
 		code := sqlstateProtocolViolation
@@ -1945,6 +1992,9 @@ func (s *session) dispatch(tag byte, body []byte) error {
 			if err := s.drainDirectPending(); err != nil {
 				return err
 			}
+		}
+		if s.w.bw.Buffered() > 0 {
+			_ = s.flush()
 		}
 		s.terminated = true
 		return nil
@@ -2272,9 +2322,9 @@ func (s *session) destroyUnnamed() {
 		changed = true
 	}
 	if p := s.portals[""]; p != nil {
-		p.release()
 		delete(s.portals, "")
 		s.portalBytes -= p.retainedBytes
+		s.recyclePortal(p)
 		changed = true
 	}
 	if changed {
@@ -2313,7 +2363,7 @@ func (s *session) runSimple(text string) error {
 				"protocol; use Parse and Bind, which every client library exposes")
 	}
 	if len(stmt.cols) != 0 {
-		if err := s.w.rowDescription(stmt.cols, nil); err != nil {
+		if err := s.w.preparedRowDescription(stmt, nil); err != nil {
 			return err
 		}
 	}
@@ -4374,9 +4424,9 @@ func (s *session) closeRuntimePortals() {
 		if candidate.stmt == nil || candidate.stmt.runtime == nil {
 			continue
 		}
-		candidate.release()
 		delete(s.portals, name)
 		s.portalBytes -= candidate.retainedBytes
+		s.recyclePortal(candidate)
 		changed = true
 	}
 	if changed {
@@ -4398,9 +4448,9 @@ func (s *session) deallocateAllStatements(running *prepared) {
 		if p.stmt == running {
 			continue
 		}
-		p.release()
 		delete(s.portals, name)
 		s.portalBytes -= p.retainedBytes
+		s.recyclePortal(p)
 	}
 	for name, st := range s.statements {
 		st.release()
@@ -4413,8 +4463,8 @@ func (s *session) deallocateAllStatements(running *prepared) {
 
 func (s *session) discardAll() {
 	for name, p := range s.portals {
-		p.release()
 		delete(s.portals, name)
+		s.recyclePortal(p)
 	}
 	s.portalBytes = 0
 	for name, st := range s.statements {
