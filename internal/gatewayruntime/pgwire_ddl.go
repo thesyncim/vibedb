@@ -135,7 +135,7 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 		return addition, nil
 	}
 
-	runSingle := func(ctx context.Context, principal serviceauthz.Authority, text string) error {
+	runSingle := func(ctx context.Context, principal serviceauthz.Authority, text string) (failure error) {
 		var err error
 		if ctx, err = serviceauthz.WithAuthority(ctx, principal); err != nil {
 			return err
@@ -214,6 +214,13 @@ func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatal
 			}
 			return schema.Execute(ctx, text)
 		}
+		defer func(statement context.Context) {
+			if unansweredAttempt(statement, failure) {
+				// The table does not exist, and the statement itself did
+				// not time out.
+				failure = errors.Join(gateway.ErrControlPeerUnreachable, failure)
+			}
+		}(ctx)
 		mu.Lock()
 		defer mu.Unlock()
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -505,6 +512,17 @@ func openGatewayDDLProvision(raw []byte) (*gateway.Snapshot, *gatewaySplitSource
 	return addition, nil, err
 }
 
+// unansweredAttempt reports an attempt that ended on its own limit while ctx
+// goes on, as when it asks a node that is frozen. Such an attempt wrote
+// nothing: a publication that may have been sent reports
+// ErrReplicatedCatalogPending instead.
+func unansweredAttempt(ctx context.Context, err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil &&
+		!errors.Is(err, gateway.ErrReplicatedCatalogPending) &&
+		!errors.Is(err, gateway.ErrReplicatedUnauthorized) &&
+		!errors.Is(err, gateway.ErrReplicatedRoute)
+}
+
 // Both online CREATE and restart wait for an authenticated serving fence.
 // Retry only election/read-index transients, within the caller's deadline;
 // malformed schemas and deterministic refusals must never become busy loops.
@@ -532,7 +550,7 @@ func registerGatewayTableWithDelay(ctx context.Context, register func(context.Co
 		if err == nil {
 			return nil
 		}
-		retryable := gateway.IsReplicatedReadRetryable(err)
+		retryable := gateway.IsReplicatedReadRetryable(err) || unansweredAttempt(ctx, err)
 		if !reported && len(loggers) == 1 && loggers[0] != nil {
 			// Report bounded categories once. Do not emit SQL, manifest bytes,
 			// identities, endpoints, or the possibly large joined error text.

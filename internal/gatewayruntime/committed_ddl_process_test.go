@@ -18,7 +18,7 @@ func TestCreateTableWithFrozenNodeReportsWhatHappened(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts a development RF3 cluster")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Minute)
 	defer cancel()
 	nodes := startDevNodes(t, ctx)
 	client := nodes.connect(t, ctx, 0)

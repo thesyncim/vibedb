@@ -49,3 +49,26 @@ func TestTableRegistrationKeepsUnknownOutcome(t *testing.T) {
 		t.Errorf("outcome = %+v", response)
 	}
 }
+
+// A frozen node ends one attempt, not the statement.
+func TestTableRegistrationOutlivesUnansweredAttempt(t *testing.T) {
+	calls := 0
+	if err := registerGatewayTableWithDelay(t.Context(), func(context.Context) error {
+		if calls++; calls == 1 {
+			return errors.Join(gateway.ErrReplicatedLeader, context.DeadlineExceeded)
+		}
+		return nil
+	}, 0); err != nil || calls != 2 {
+		t.Errorf("after %d attempts: %v", calls, err)
+	}
+	for _, final := range []error{gateway.ErrReplicatedCatalogPending, gateway.ErrReplicatedUnauthorized, gateway.ErrReplicatedRoute} {
+		if unansweredAttempt(t.Context(), errors.Join(final, context.DeadlineExceeded)) {
+			t.Errorf("%v would be tried again", final)
+		}
+	}
+	expired, cancel := context.WithTimeout(t.Context(), 0)
+	defer cancel()
+	if unansweredAttempt(expired, context.DeadlineExceeded) {
+		t.Error("the statement's own timeout would be tried again")
+	}
+}
