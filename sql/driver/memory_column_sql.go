@@ -253,6 +253,7 @@ func (s *stmt) insertColumns(ctx context.Context, t *tempTable, args []any) (boo
 	if err := contextCheckpoint(ctx); err != nil {
 		return false, err
 	}
+	m.heap = nil
 	m.columns, m.first, m.count = d, first, m.count+len(in.Rows)
 	committed = true
 	return true, nil
@@ -353,6 +354,7 @@ func (s *stmt) updateColumns(ctx context.Context, t *tempTable, args []any) (int
 	if !ok {
 		return 0, false, nil
 	}
+	m.heap = nil
 	d.fields[k].set(row, value)
 	return 1, true, nil
 }

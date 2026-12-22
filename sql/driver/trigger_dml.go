@@ -227,7 +227,7 @@ func (c *conn) execTriggeredTempDependentMutation(
 	jf := s.mutation.JoinFilter()
 	rows := func() (query.Cursor, error) {
 		deps := selectExecutablePhysicalDependencies(filter)
-		memDB, err := c.buildMixedStoreDB(ctx, deps, "")
+		tables, err := c.snapshotTables(ctx, deps, "")
 		if err != nil {
 			return query.Cursor{}, err
 		}
@@ -235,7 +235,7 @@ func (c *conn) execTriggeredTempDependentMutation(
 		if driving == "" && len(deps) > 0 {
 			driving = deps[0].name
 		}
-		return jf.RunInto(&c.exec, query.FromDatabase(memDB.Snapshot(), driving), args)
+		return jf.RunInto(&c.exec, query.FromNamedSnapshots(tables, driving), args)
 	}
 	if c.tx != nil {
 		return c.tx.execTxJoinMutation(ctx, s, args, returning, returned, rows)

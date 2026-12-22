@@ -130,7 +130,7 @@ func TestProcedurePagedBeyondResultLimit(t *testing.T) {
 	if err = opened.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := s.conn.temps.readSnapshot.Table("cursor_input"); ok {
+	if s.conn.temps.tables["cursor_input"].rows.heap != nil {
 		t.Fatal("materialized source")
 	}
 	if p := s.conn.portals.find("report"); p == nil || p.spill == nil || !p.spill.Spilled() || p.rowCount != n {
@@ -225,7 +225,7 @@ func TestProcedurePagedSmallSnapshot(t *testing.T) {
 			if err = c.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if _, ok := s.conn.temps.readSnapshot.Table("cursor_input"); ok {
+			if s.conn.temps.tables["cursor_input"].rows.heap != nil {
 				t.Fatal("small OPEN materialized a catalog snapshot")
 			}
 		} else if _, err := s.Exec(ctx, cmd); err != nil {

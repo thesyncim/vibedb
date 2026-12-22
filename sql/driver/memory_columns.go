@@ -323,6 +323,7 @@ func (m *memoryRows) replaceInteger(row int, name string, old, doc []byte) bool 
 	if !bytes.Equal(strconv.AppendInt(buf[:0], n, 10), doc[start:next]) {
 		return false
 	}
+	m.heap = nil
 	field.set(row, uint64(n<<1)^uint64(n>>63))
 	return true
 }

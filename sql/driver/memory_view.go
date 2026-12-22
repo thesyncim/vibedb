@@ -11,7 +11,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibedb/store"
 )
 
 // Memory sessions are single-consumer. The view catalog is stable throughout
@@ -278,8 +277,8 @@ func (c *conn) publishMemoryMaterialization(ctx context.Context, ddl *preparedVi
 			return nil, err
 		}
 	}
-	if _, ok := c.temps.readSnapshot.Table(name); ok {
-		c.temps.readSnapshot = store.DatabaseSnapshot{}
+	if slices.ContainsFunc(c.temps.readSet, func(t query.NamedSnapshot) bool { return t.Name == name }) {
+		c.temps.readSet = nil
 	}
 	c.temps.tables[name] = next
 	// A refresh changes rows only. CREATE, DROP and transaction restore
@@ -290,6 +289,7 @@ func (c *conn) publishMemoryMaterialization(ctx context.Context, ddl *preparedVi
 	// Transaction snapshots share immutable document bytes. Recycle a
 	// displaced table only outside transactions and within a small budget.
 	if old != nil && !c.temps.inTx && reusableRefreshTable(old) {
+		old.rows.heap = nil
 		work.spare = old
 	}
 	return result{affected: int64(count)}, nil
