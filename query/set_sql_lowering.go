@@ -765,12 +765,20 @@ func resolveSetSQLValues(
 	resolved := make([]setSQLResolvedColumn, expr.Columns)
 	for column := range resolved {
 		state := setSQLResolvedColumn{kind: setSQLUnknownType}
+		numeric := true
 		for row := range expr.Values.Rows {
 			value := expr.Values.Rows[row].Values[column]
 			candidate := resolveSetSQLValue(
 				value, parameterTypes, rootArgBase,
 			)
+			numeric = numeric && (candidate.kind == setSQLDynamicType || candidate.kind == setSQLNumberType ||
+				candidate.unknown == setSQLUnknownNull)
 			state = mergeSetSQLColumns(state, candidate)
+		}
+		// A parameter of another declared type, such as int4, has a value of
+		// that type already. Beside numbers and NULLs it needs no conversion.
+		if state.kind == setSQLDynamicType && numeric {
+			state.active = false
 		}
 		// VALUES resolves its own column before it becomes a set operand. Even a
 		// single all-unknown row therefore has type text at the outer UNION.
