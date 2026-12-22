@@ -393,6 +393,10 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 		if errors.As(err, &hinted) && hinted.SQLHint() != "" {
 			result.withHint(hinted.SQLHint())
 		}
+		var detailed interface{ SQLDetail() string }
+		if errors.As(err, &detailed) && detailed.SQLDetail() != "" {
+			result.withDetail(detailed.SQLDetail())
+		}
 		return result.withCause(err)
 	}
 	// SQLSTATE is an additional protocol classification, not a replacement for

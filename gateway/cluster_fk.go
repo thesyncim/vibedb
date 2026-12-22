@@ -270,6 +270,38 @@ func snapshotTableHasUniqueBacking(snap *Snapshot, table string, targetPtrs []st
 	return false
 }
 
+// checkReferencedTable refuses a TRUNCATE, or a DROP TABLE with drop set, of a
+// table that another table references. A self-reference does not count.
+func checkReferencedTable(snap *Snapshot, table string, drop bool) error {
+	for _, ref := range snap.referencingForeignKeys(table) {
+		if !strings.EqualFold(ref.childTable, table) {
+			return &sqldriver.ReferencedTableError{Table: table, Child: ref.childTable, Constraint: ref.fk.Name, Drop: drop}
+		}
+	}
+	return nil
+}
+
+// checkReferencedTablesExist refuses a catalog where table's foreign keys name
+// a table that is gone, which a CREATE TABLE racing a DROP TABLE would publish.
+func checkReferencedTablesExist(snap *Snapshot, table string) error {
+	for _, fk := range snap.declaredTableConstraints(table).ForeignKeys() {
+		if _, found := snap.Placement(fk.RefTable); !found {
+			return fmt.Errorf("%w: %q", sqldriver.ErrTableNotFound, fk.RefTable)
+		}
+	}
+	return nil
+}
+
+// checkSingleTruncateTarget refuses a TRUNCATE of several tables: the rollout
+// replaces one table at a time and could stop with only some of them emptied.
+func checkSingleTruncateTarget(sql string, truncate *sqlast.TruncateStmt) error {
+	if len(truncate.Tables) > 1 {
+		return sqlast.NewFeatureNotSupportedError(sql, truncate.Positions[1],
+			"TRUNCATE of several tables is not supported on the cluster endpoint: truncate them one at a time")
+	}
+	return nil
+}
+
 func checkUniqueIndexDropForeignKeyDependency(
 	current *Snapshot,
 	table string,

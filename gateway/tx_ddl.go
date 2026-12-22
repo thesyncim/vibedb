@@ -978,6 +978,21 @@ func validateShadowCreateTableForeignKeys(work *sessionDDLState, create *sqlast.
 	return nil
 }
 
+// checkReferencedTable is checkReferencedTable over the transaction's tables.
+func (work *sessionDDLState) checkReferencedTable(table string, drop bool) error {
+	for child, info := range work.shadowTables {
+		if child == table {
+			continue
+		}
+		for _, fk := range info.ForeignKeys {
+			if fk.RefTable == table {
+				return &driver.ReferencedTableError{Table: table, Child: child, Constraint: fk.Name, Drop: drop}
+			}
+		}
+	}
+	return nil
+}
+
 func (s *postgresSession) stageClusterDropTable(
 	work *sessionDDLState,
 	text string,
@@ -999,17 +1014,8 @@ func (s *postgresSession) stageClusterDropTable(
 		}
 		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrTableNotFound, name)
 	}
-	// Check incoming foreign key references from other shadow tables.
-	for otherName, otherInfo := range work.shadowTables {
-		if otherName == name {
-			continue
-		}
-		for _, fk := range otherInfo.ForeignKeys {
-			if fk.RefTable == name {
-				return driver.Result{}, fmt.Errorf("%w: cannot drop table %q because foreign key constraint %q on table %q depends on it",
-					driver.ErrDependentObjects, name, fk.Name, otherName)
-			}
-		}
+	if err := work.checkReferencedTable(name, true); err != nil {
+		return driver.Result{}, err
 	}
 	delete(work.shadowTables, name)
 	delete(work.shadowTableDecls, name)
@@ -1622,6 +1628,9 @@ func (s *postgresSession) stageClusterTruncate(
 	if len(tables) == 0 && tr.Table != "" {
 		tables = []string{tr.Table}
 	}
+	if err := checkSingleTruncateTarget(text, tr); err != nil {
+		return driver.Result{}, err
+	}
 	for _, tbl := range tables {
 		if info, isView := work.shadowViews[tbl]; isView {
 			if info.Materialized {
@@ -1631,6 +1640,9 @@ func (s *postgresSession) stageClusterTruncate(
 		}
 		if _, exists := work.shadowTables[tbl]; !exists {
 			return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrTableNotFound, tbl)
+		}
+		if err := work.checkReferencedTable(tbl, false); err != nil {
+			return driver.Result{}, err
 		}
 	}
 	for _, tbl := range tables {
