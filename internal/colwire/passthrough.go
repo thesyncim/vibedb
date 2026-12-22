@@ -1,0 +1,289 @@
+package colwire
+
+import (
+	"encoding/binary"
+	"hash/crc32"
+	"math"
+	"slices"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
+)
+
+// Passthrough frames carry validated VCS1 compact column streams directly from
+// a shard's storage leaf to the receiver without unpacking to ColumnBlocks and
+// re-encoding. Layout (little-endian):
+//
+//	header = magic("CWPT", 4B) | version(u8=1) | flags(u8=0) | cols(u16) |
+//	         rows(u32) | body_len(u32) | crc32c(u32)
+//	body   = col_entry * cols
+//	col    = kind(u8: storeio.RawStreamKind) | subkind(u8) | raw_len(u32) | raw(raw_len)
+const (
+	passthroughMagic0  = 'C'
+	passthroughMagic1  = 'W'
+	passthroughMagic2  = 'P'
+	passthroughMagic3  = 'T'
+	passthroughVersion = 1
+	passthroughHdrLen  = 20
+	passthroughColHdr  = 6
+)
+
+// IsPassthrough reports whether src starts with a passthrough frame magic.
+func IsPassthrough(src []byte) bool {
+	return len(src) >= 4 &&
+		src[0] == passthroughMagic0 && src[1] == passthroughMagic1 &&
+		src[2] == passthroughMagic2 && src[3] == passthroughMagic3
+}
+
+// AppendPassthroughBatch appends one CRC32C-protected passthrough frame
+// containing cols directly to dst with a single copy per column and zero heap
+// allocations when dst has capacity.
+func AppendPassthroughBatch(dst []byte, rows int, cols []storeio.RawColumnStream) ([]byte, error) {
+	if rows < 0 || rows > math.MaxUint32 || len(cols) > math.MaxUint16 {
+		return dst, ErrCorrupt
+	}
+	bodyLen := uint64(0)
+	for i := range cols {
+		c := &cols[i]
+		if c.Kind < storeio.RawStreamFOR || c.Kind > storeio.RawStreamRankAffine ||
+			c.Rows != rows || len(c.Raw) == 0 || uint64(len(c.Raw)) > math.MaxUint32 {
+			return dst, ErrCorrupt
+		}
+		step := uint64(passthroughColHdr) + uint64(len(c.Raw))
+		if bodyLen > math.MaxUint32-step {
+			return dst, ErrCorrupt
+		}
+		bodyLen += step
+	}
+	start := len(dst)
+	total := passthroughHdrLen + int(bodyLen)
+	dst = slices.Grow(dst, total)[:start+total]
+	hdr := dst[start : start+passthroughHdrLen]
+	hdr[0] = passthroughMagic0
+	hdr[1] = passthroughMagic1
+	hdr[2] = passthroughMagic2
+	hdr[3] = passthroughMagic3
+	hdr[4] = passthroughVersion
+	hdr[5] = 0
+	binary.LittleEndian.PutUint16(hdr[6:8], uint16(len(cols)))
+	binary.LittleEndian.PutUint32(hdr[8:12], uint32(rows))
+	binary.LittleEndian.PutUint32(hdr[12:16], uint32(bodyLen))
+
+	pos := start + passthroughHdrLen
+	for i := range cols {
+		c := &cols[i]
+		dst[pos] = byte(c.Kind)
+		dst[pos+1] = c.SubKind
+		binary.LittleEndian.PutUint32(dst[pos+2:pos+6], uint32(len(c.Raw)))
+		pos += passthroughColHdr
+		pos += copy(dst[pos:], c.Raw)
+	}
+	body := dst[start+passthroughHdrLen : start+total]
+	binary.LittleEndian.PutUint32(hdr[16:20], crc32.Checksum(body, castagnoli))
+	return dst, nil
+}
+
+// PassthroughBlockScratch holds reusable buffers for DecodeToBlocks so warm
+// calls perform zero heap allocations.
+type PassthroughBlockScratch struct {
+	ints    [][]int64
+	entries [][][]byte
+	data    [][]byte
+	spans   [][]storeio.ColumnSpan
+}
+
+// Release drops borrowed references into wire buffers while keeping capacity.
+func (s *PassthroughBlockScratch) Release() {
+	for i := range s.entries {
+		clear(s.entries[i][:cap(s.entries[i])])
+		s.entries[i] = s.entries[i][:0]
+	}
+}
+
+// PassthroughDecoder validates and exposes passthrough column streams directly
+// from the received wire buffer without copying or allocating warm.
+type PassthroughDecoder struct {
+	// MaxRows, when positive, refuses frames claiming more rows.
+	MaxRows int
+	// MaxBytes, when positive, refuses frames whose body exceeds MaxBytes.
+	MaxBytes int
+
+	rows int
+	cols []storeio.RawStreamView
+}
+
+// Rows returns the row count of the last decoded frame.
+func (d *PassthroughDecoder) Rows() int { return d.rows }
+
+// Columns returns the column count of the last decoded frame.
+func (d *PassthroughDecoder) Columns() int { return len(d.cols) }
+
+// Column returns the validated RawStreamView for column col.
+func (d *PassthroughDecoder) Column(col int) *storeio.RawStreamView { return &d.cols[col] }
+
+// Release drops borrowed references into the last wire buffer while keeping
+// slice capacities for reuse.
+func (d *PassthroughDecoder) Release() {
+	for i := range d.cols {
+		d.cols[i].Clear()
+	}
+	d.rows = 0
+	d.cols = d.cols[:0]
+}
+
+// Decode validates the passthrough frame at the front of src (magic, version,
+// flags, bounds, CRC32C, and full per-column stream validation) and returns
+// the bytes after it. Fails closed on any corruption or truncation.
+func (d *PassthroughDecoder) Decode(src []byte) ([]byte, error) {
+	if len(src) < passthroughHdrLen || !IsPassthrough(src) ||
+		src[4] != passthroughVersion || src[5] != 0 {
+		d.Release()
+		return nil, ErrCorrupt
+	}
+	ncols := int(binary.LittleEndian.Uint16(src[6:8]))
+	rows := binary.LittleEndian.Uint32(src[8:12])
+	bodyLen := binary.LittleEndian.Uint32(src[12:16])
+	wantSum := binary.LittleEndian.Uint32(src[16:20])
+	if (d.MaxRows > 0 && uint64(rows) > uint64(d.MaxRows)) ||
+		(d.MaxBytes > 0 && uint64(bodyLen) > uint64(d.MaxBytes)) ||
+		uint64(bodyLen) > uint64(len(src)-passthroughHdrLen) {
+		d.Release()
+		return nil, ErrCorrupt
+	}
+	body := src[passthroughHdrLen : passthroughHdrLen+int(bodyLen) : passthroughHdrLen+int(bodyLen)]
+	if crc32.Checksum(body, castagnoli) != wantSum {
+		d.Release()
+		return nil, ErrCorrupt
+	}
+	if cap(d.cols) < ncols {
+		d.cols = make([]storeio.RawStreamView, ncols)
+	} else {
+		d.cols = d.cols[:ncols]
+	}
+	pos := 0
+	for i := range ncols {
+		if pos+passthroughColHdr > len(body) {
+			d.Release()
+			return nil, ErrCorrupt
+		}
+		kind := storeio.RawStreamKind(body[pos])
+		subKind := body[pos+1]
+		rawLen := binary.LittleEndian.Uint32(body[pos+2 : pos+6])
+		pos += passthroughColHdr
+		if rawLen == 0 || uint64(rawLen) > uint64(len(body)-pos) {
+			d.Release()
+			return nil, ErrCorrupt
+		}
+		raw := body[pos : pos+int(rawLen) : pos+int(rawLen)]
+		pos += int(rawLen)
+		if err := storeio.OpenRawColumnStreamInto(&d.cols[i], kind, subKind, int(rows), raw); err != nil {
+			d.Release()
+			return nil, ErrCorrupt
+		}
+	}
+	if pos != len(body) {
+		d.Release()
+		return nil, ErrCorrupt
+	}
+	d.rows = int(rows)
+	return src[passthroughHdrLen+int(bodyLen):], nil
+}
+
+// DecodeColumnInts unpacks an int64 column (FOR, Delta, or DeltaPack) directly
+// into dst with zero heap allocations.
+func (d *PassthroughDecoder) DecodeColumnInts(col int, dst []int64) ([]int64, error) {
+	if col < 0 || col >= len(d.cols) {
+		return nil, ErrCorrupt
+	}
+	dst, err := d.cols[col].DecodeInts(dst)
+	if err != nil {
+		return nil, ErrCorrupt
+	}
+	return dst, nil
+}
+
+// DecodeColumnRow appends row's exact canonical JSON spelling for column col
+// into dst with zero heap allocations.
+func (d *PassthroughDecoder) DecodeColumnRow(col, row int, dst []byte) ([]byte, bool) {
+	if col < 0 || col >= len(d.cols) {
+		return dst, false
+	}
+	return d.cols[col].AppendRow(dst, row)
+}
+
+// DecodeToBlocks decodes every column in the last frame into storeio.ColumnBlock
+// values reusing caller-owned ws (zero allocs warm).
+func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *PassthroughBlockScratch) ([]storeio.ColumnBlock, error) {
+	ncols := len(d.cols)
+	if cap(dst) < ncols {
+		dst = make([]storeio.ColumnBlock, ncols)
+	} else {
+		dst = dst[:ncols]
+	}
+	if cap(ws.ints) < ncols {
+		ws.ints = make([][]int64, ncols)
+		ws.entries = make([][][]byte, ncols)
+		ws.data = make([][]byte, ncols)
+		ws.spans = make([][]storeio.ColumnSpan, ncols)
+	}
+	for i := range ncols {
+		c := &d.cols[i]
+		switch c.Kind() {
+		case storeio.RawStreamFOR, storeio.RawStreamDelta, storeio.RawStreamDeltaPack,
+			storeio.RawStreamPrefixInt, storeio.RawStreamRankAffine:
+			ints, err := c.DecodeInts(ws.ints[i])
+			if err != nil {
+				return nil, ErrCorrupt
+			}
+			ws.ints[i] = ints
+			dst[i] = storeio.ColumnBlock{
+				Kind:  storeio.ColumnBlockInts,
+				Count: d.rows,
+				Ints:  ints,
+			}
+		case storeio.RawStreamDictionary:
+			entries, err := c.DecodeDictionaryEntries(ws.entries[i])
+			if err != nil {
+				return nil, ErrCorrupt
+			}
+			codes, err := c.DecodeDictionaryCodes(ws.ints[i])
+			if err != nil {
+				return nil, ErrCorrupt
+			}
+			ws.entries[i] = entries
+			ws.ints[i] = codes
+			dst[i] = storeio.ColumnBlock{
+				Kind:    storeio.ColumnBlockDict,
+				Count:   d.rows,
+				Codes:   codes,
+				Entries: entries,
+			}
+		case storeio.RawStreamStructural:
+			data := ws.data[i][:0]
+			var spans []storeio.ColumnSpan
+			if cap(ws.spans[i]) < d.rows {
+				spans = make([]storeio.ColumnSpan, d.rows)
+			} else {
+				spans = ws.spans[i][:d.rows]
+			}
+			for row := range d.rows {
+				start := len(data)
+				var ok bool
+				if data, ok = c.AppendRow(data, row); !ok {
+					return nil, ErrCorrupt
+				}
+				spans[row] = storeio.ColumnSpan{Start: uint32(start), End: uint32(len(data))}
+			}
+			ws.data[i] = data
+			ws.spans[i] = spans
+			dst[i] = storeio.ColumnBlock{
+				Kind:  storeio.ColumnBlockJSON,
+				Count: d.rows,
+				Data:  data,
+				Spans: spans,
+			}
+		default:
+			return nil, ErrCorrupt
+		}
+	}
+	return dst, nil
+}
