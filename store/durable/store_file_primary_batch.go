@@ -31,6 +31,10 @@ var errPrimaryBatchExactCheckpointRequired = errors.New(
 // fill would rewrite compact primary leaves for the rest of a write burst.
 const primaryOrdinaryOverlayPressureRetries = 3
 
+// primaryWaitingRowsPerLeaf is how many changes a batch may bring to each leaf
+// and still wait in memory: half of what one leaf can have waiting.
+const primaryWaitingRowsPerLeaf = storeio.CommonPrimaryLeafWideSlots / 2
+
 // primarySlotGeometryMaintained reports whether the table keeps the
 // 256-slot leaf geometry mask probes address. Exact indexes have always
 // required it; tin indexes need the same stable slots for pruned candidate
@@ -616,7 +620,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 	c.recyclePrimaryUnifiedOverlayIfSafe()
 	c.batchOverlayFilledEmpty = c.batchOverlayFilledEmpty[:0]
 	c.batchOverlayPlanned = false
-	if len(batch.entries) > 32 && (conditional || !c.canSplitIndexedOverlay()) {
+	if len(batch.entries) > 32 && (conditional || primarySlotGeometryMaintained(state.root) && !c.canSplitIndexedOverlay()) {
 		skip, skipErr := c.primaryBatchShouldSkipInsertOverlay(state, batch)
 		if skipErr != nil {
 			return stagedPrimaryBatch{}, true, false, skipErr
@@ -630,6 +634,10 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 	}
 	c.batchOverlayPlanned = true
 	if len(c.batchPrimaryLeaves) == 0 || len(c.batchPrimaryMutations) == 0 {
+		return stagedPrimaryBatch{}, false, false, nil
+	}
+	if !conditional && len(c.batchPrimaryMutations) > primaryWaitingRowsPerLeaf*len(c.batchPrimaryLeaves) {
+		// Each leaf gets enough rows to pay for its own rewrite.
 		return stagedPrimaryBatch{}, false, false, nil
 	}
 	allowDeletes := state.root.Options&storeio.StateOptionTinIndexes == 0
@@ -690,6 +698,26 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 			return stagedPrimaryBatch{}, false, false, nil
 		}
 		occupied := overlay.pendingInsertSlots(leaf.resident.Bucket)
+		// Rows of a wide leaf have no slot of their own. A waiting row gets one
+		// that no other waiting row of the leaf has.
+		wide := stripe.Len() > storeio.CommonPrimaryLeafWideSlots
+		var chosen [4]uint64
+		waitingSlot := func(hash uint64) (uint8, bool) {
+			slot, ok := overlay.chooseLargeUnindexedSlotWithAdditional(leaf.resident.Bucket, hash, chosen)
+			if ok {
+				chosen[slot>>6] |= uint64(1) << uint(slot&63)
+			}
+			return slot, ok
+		}
+		// storedSlot is the slot of a stored row, unless an insert waiting on a
+		// full leaf already took it.
+		storedSlot := func(rank int, hash uint64) (uint8, bool) {
+			if wide {
+				return waitingSlot(hash)
+			}
+			slot, ok := stripe.PostingSlot(rank)
+			return slot, ok && occupied[slot>>6]&(uint64(1)<<uint(slot&63)) == 0
+		}
 		leafWasEmpty := stripe.Len()+pendingRows == 0
 		denseSlots := !conditional && c.canSplitIndexedOverlay()
 		filledEmpty := false
@@ -723,16 +751,12 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 					oldLen = len(current)
 					oldRaw = current
 				case primaryUnifiedOverlayMissing:
-					if stripe.Len() > storeio.CommonPrimaryLeafWideSlots {
-						lease.Release()
-						return stagedPrimaryBatch{}, false, false, nil
-					}
 					if _, overflow := stripe.OverflowRef(rank); overflow {
 						lease.Release()
 						return stagedPrimaryBatch{}, false, false, nil
 					}
 					var slotOK bool
-					stableSlot, slotOK = stripe.PostingSlot(rank)
+					stableSlot, slotOK = storedSlot(rank, mutation.resident.Hash)
 					if !slotOK {
 						lease.Release()
 						return stagedPrimaryBatch{}, false, false, nil
@@ -826,12 +850,15 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 					if denseSlots {
 						start = uint64(stripe.Len() + pendingRows + leafInserts - 1)
 					}
-					stableSlot, slotOK = stripe.ChooseInsertSlotHashed(start, occupied)
+					if wide {
+						stableSlot, slotOK = waitingSlot(start)
+					} else if stableSlot, slotOK = stripe.ChooseInsertSlotHashed(start, occupied); slotOK {
+						occupied[stableSlot>>6] |= uint64(1) << uint(stableSlot&63)
+					}
 					if !slotOK {
 						lease.Release()
 						return stagedPrimaryBatch{}, false, false, nil
 					}
-					occupied[stableSlot>>6] |= uint64(1) << uint(stableSlot&63)
 					countDelta = 1
 					if leafWasEmpty {
 						filledEmpty = true
@@ -843,7 +870,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 					return stagedPrimaryBatch{}, false, false, nil
 				}
 				var slotOK bool
-				stableSlot, slotOK = stripe.PostingSlot(rank)
+				stableSlot, slotOK = storedSlot(rank, mutation.resident.Hash)
 				if !slotOK {
 					lease.Release()
 					return stagedPrimaryBatch{}, false, false, nil
@@ -915,7 +942,8 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 			lease.Release()
 			return stagedPrimaryBatch{}, false, false, nil
 		}
-		if stripe.EncodedPayloadBytes()+pendingRaw+rawDelta > maxPayload {
+		if stripe.EncodedPayloadBytes()+pendingRaw+rawDelta > maxPayload ||
+			stripe.Len()+pendingRows+leafRowDelta > storeio.CompactPrimaryStripeMaxRows {
 			// Uncompressed overlay reservation is not a topology signal.
 			// Decline to copy-on-write so compression can absorb the pending
 			// rows into the same leaf; split only if that image cannot encode.
@@ -1423,6 +1451,19 @@ func (c *Table) reservePrimaryUnifiedOverlayRetentionLocked(
 // canAbsorbAllOverlayIntoBatchCOW reports whether the current batch can fold
 // every pending overlay bucket into volatile COW leaves in memory in the same
 // generation without forcing a synchronous disk fsync checkpoint.
+func (c *Table) canAbsorbTouchedOverlayIntoBatchCOW() bool {
+	if c == nil || c.primaryUnifiedOverlay == nil ||
+		!c.primaryUnifiedOverlay.hasPending() ||
+		c.primaryUnifiedOverlay.nearFull() ||
+		len(c.primaryPendingOverflowRetire) != 0 ||
+		c.primaryTailSplit != nil ||
+		c.primaryExactActive() {
+		return false
+	}
+	state := c.state.Load()
+	return state != nil && state.root.IndexCount == 0
+}
+
 func (c *Table) canAbsorbAllOverlayIntoBatchCOW() bool {
 	if c == nil || c.primaryUnifiedOverlay == nil ||
 		!c.primaryUnifiedOverlay.hasPending() ||
@@ -1516,6 +1557,7 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 	// structural commit. Give the physical planner the already synced
 	// generation without writing an intermediate checkpoint.
 	c.absorbOverlayOnCOW = false
+	c.absorbTouchedOnly = false
 	single := c.batchOverlayPlanned && len(c.batchPrimaryLeaves) == 1 &&
 		c.canAbsorbOverlayIntoBatchCOW(c.batchPrimaryLeaves[0].resident.Bucket)
 	if c.packedLogicalCutPending() {
@@ -1528,7 +1570,12 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 		}
 	}
 	if c.primaryUnifiedOverlay.hasPending() {
-		if single || c.canAbsorbAllOverlayIntoBatchCOW() {
+		if single {
+			c.absorbOverlayOnCOW = true
+		} else if c.canAbsorbTouchedOverlayIntoBatchCOW() {
+			c.absorbOverlayOnCOW = true
+			c.absorbTouchedOnly = true
+		} else if c.canAbsorbAllOverlayIntoBatchCOW() {
 			c.absorbOverlayOnCOW = true
 		} else if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
 			return stagedPrimaryBatch{}, err
@@ -1561,7 +1608,7 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 		if err := c.planPrimaryBatch(state, batch); err != nil {
 			return stagedPrimaryBatch{}, err
 		}
-		if c.absorbOverlayOnCOW && c.primaryUnifiedOverlay.hasPending() {
+		if c.absorbOverlayOnCOW && !c.absorbTouchedOnly && c.primaryUnifiedOverlay.hasPending() {
 			if err := c.appendPendingOverlayLeavesLocked(state); err != nil {
 				return stagedPrimaryBatch{}, err
 			}
@@ -1614,8 +1661,10 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 		if errors.Is(buildErr, ErrPrimaryLeafSplitRequired) {
 			lastErr = buildErr
 			wasAbsorb := c.absorbOverlayOnCOW
+			wasTouchedOnly := c.absorbTouchedOnly
 			c.absorbOverlayOnCOW = false
-			if wasAbsorb && c.primaryUnifiedOverlay.hasPending() &&
+			c.absorbTouchedOnly = false
+			if wasAbsorb && !wasTouchedOnly && c.primaryUnifiedOverlay.hasPending() &&
 				c.primaryUnifiedOverlay.bucketCount.Load() > 1 {
 				if err := c.materializePrimaryParentsLocked(
 					primaryMaterializationBarrier,
@@ -1706,8 +1755,17 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			// deferred parent would force a checkpoint at the next split.
 			if !conditional && c.canSplitIndexedOverlay() && !c.primaryUnifiedOverlay.hasPending() {
 				c.absorbOverlayOnCOW = false
+				c.absorbTouchedOnly = false
 				if staged, handled, err := c.stagePrimaryBatchOrdinaryOverlayLocked(batch); handled {
 					return staged, err
+				}
+			}
+			if c.primaryUnifiedOverlay.hasPending() {
+				if c.canAbsorbTouchedOverlayIntoBatchCOW() {
+					c.absorbOverlayOnCOW = true
+					c.absorbTouchedOnly = true
+				} else if c.canAbsorbAllOverlayIntoBatchCOW() {
+					c.absorbOverlayOnCOW = true
 				}
 			}
 			continue
@@ -3121,11 +3179,22 @@ func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 		c.publishFileState(nextState)
 	}
 	if c.absorbOverlayOnCOW {
-		// The absorbed records end at the generation this batch built on, and
-		// this batch's own rows supersede them in the leaves it just routed. A
-		// reader at this generation must resolve against those leaves alone;
-		// only a reader still at the prior generation keeps the overlay.
-		c.primaryUnifiedOverlay.markFolded(generation-1, false)
+		if c.absorbTouchedOnly {
+			for i := range c.batchPrimaryLeaves {
+				leaf := &c.batchPrimaryLeaves[i]
+				if leaf.skip {
+					continue
+				}
+				c.primaryUnifiedOverlay.markBucketFolded(leaf.resident.Bucket, generation-1)
+			}
+			c.absorbTouchedOnly = false
+		} else {
+			// The absorbed records end at the generation this batch built on, and
+			// this batch's own rows supersede them in the leaves it just routed. A
+			// reader at this generation must resolve against those leaves alone;
+			// only a reader still at the prior generation keeps the overlay.
+			c.primaryUnifiedOverlay.markFolded(generation-1, false)
+		}
 		c.absorbOverlayOnCOW = false
 	}
 	for _, prev := range c.batchPrimaryPrevVolatile {

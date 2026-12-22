@@ -117,6 +117,8 @@ type fileJob struct {
 	columns    *tableaccess.Pushdown
 	columnPlan *fileColumns
 	readers    []*fileSpanReader
+	fastSum    fastColumnSumPlan
+	hasFastSum bool
 	wholeSpan  bool // the table is one span
 	// orderedLimit says that the first rows of the scan are the result.
 	orderedLimit bool

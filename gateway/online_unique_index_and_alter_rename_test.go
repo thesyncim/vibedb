@@ -15,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/schemainstall"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -223,7 +224,7 @@ func TestOnlineCreateUniqueIndexPopulatedTableDistinctAndNulls(t *testing.T) {
 		Params: []shardservice.Param{shardservice.NumberParam("1")},
 		Class:  ClassInteractive,
 	})
-	if err != nil || res.Rows.Len() != 1 || string(shardservice.JSONRow(&res.Rows, 0)[0].Bytes) != `"`+c.shards[0].keys[0]+`"` {
+	if err != nil || res.Rows.Len() != 1 || string(shardtest.JSONRow(&res.Rows, 0)[0].Bytes) != `"`+c.shards[0].keys[0]+`"` {
 		t.Fatalf("historical indexed lookup = %+v err=%v", res, err)
 	}
 
@@ -265,7 +266,7 @@ func TestOnlineCreateUniqueIndexPopulatedTableDistinctAndNulls(t *testing.T) {
 		Params: []shardservice.Param{shardservice.NumberParam("888")},
 		Class:  ClassInteractive,
 	})
-	if err != nil || res888.Rows.Len() != 1 || string(shardservice.JSONRow(&res888.Rows, 0)[0].Bytes) != `"`+anotherNullKey+`"` {
+	if err != nil || res888.Rows.Len() != 1 || string(shardtest.JSONRow(&res888.Rows, 0)[0].Bytes) != `"`+anotherNullKey+`"` {
 		t.Fatalf("lookup after NULL -> 888 = %+v err=%v", res888, err)
 	}
 	if _, err := executor.Exec(context.Background(), Query{

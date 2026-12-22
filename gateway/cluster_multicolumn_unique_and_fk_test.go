@@ -23,6 +23,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -321,7 +322,7 @@ func TestLiveRF3MultiColumnUniqueConstraintOnConflictAndIndexedRead(t *testing.T
 	if err != nil {
 		t.Fatalf("indexed 2-col query: %v", err)
 	}
-	if res2.RouteKind == distribution.RouteScatter || res2.Rows.Len() != 1 || string(shardservice.JSONRow(&res2.Rows, 0)[0].Bytes) != strconv.Itoa(rightIDs[0]) {
+	if res2.RouteKind == distribution.RouteScatter || res2.Rows.Len() != 1 || string(shardtest.JSONRow(&res2.Rows, 0)[0].Bytes) != strconv.Itoa(rightIDs[0]) {
 		t.Fatalf("2-col indexed read route=%v rows=%v, want non-scatter row id=%d", res2.RouteKind, res2.Rows, rightIDs[0])
 	}
 	res3, err := exec.Query(authCtx, Query{
@@ -332,7 +333,7 @@ func TestLiveRF3MultiColumnUniqueConstraintOnConflictAndIndexedRead(t *testing.T
 	if err != nil {
 		t.Fatalf("indexed 3-col query: %v", err)
 	}
-	if res3.RouteKind == distribution.RouteScatter || res3.Rows.Len() != 1 || string(shardservice.JSONRow(&res3.Rows, 0)[0].Bytes) != strconv.Itoa(rightIDs[1]) {
+	if res3.RouteKind == distribution.RouteScatter || res3.Rows.Len() != 1 || string(shardtest.JSONRow(&res3.Rows, 0)[0].Bytes) != strconv.Itoa(rightIDs[1]) {
 		t.Fatalf("3-col indexed read route=%v rows=%v, want non-scatter row id=%d", res3.RouteKind, res3.Rows, rightIDs[1])
 	}
 
@@ -635,7 +636,7 @@ func TestLiveRF3OnlineCreateMultiColumnUniqueIndexBackfillAndRollback(t *testing
 		if err != nil {
 			t.Fatalf("post-backfill indexed read: %v", err)
 		}
-		if res.RouteKind == distribution.RouteScatter || res.Rows.Len() != 1 || string(shardservice.JSONRow(&res.Rows, 0)[0].Bytes) != strconv.Itoa(leftIDs[0]) {
+		if res.RouteKind == distribution.RouteScatter || res.Rows.Len() != 1 || string(shardtest.JSONRow(&res.Rows, 0)[0].Bytes) != strconv.Itoa(leftIDs[0]) {
 			t.Fatalf("post-backfill indexed read route=%v rows=%v", res.RouteKind, res.Rows)
 		}
 		// Duplicate (a, b) now fails with 23505, while partial-NULL ('k1', NULL) still succeeds.

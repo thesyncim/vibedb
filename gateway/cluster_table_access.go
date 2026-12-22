@@ -89,8 +89,9 @@ type clusterScan struct {
 }
 
 var (
-	_ tableaccess.Prober = (*clusterTable)(nil)
-	_ tableaccess.Writer = (*clusterTable)(nil)
+	_ tableaccess.Prober       = (*clusterTable)(nil)
+	_ tableaccess.CursorReader = (*clusterTable)(nil)
+	_ tableaccess.Writer       = (*clusterTable)(nil)
 )
 
 // newClusterTable opens table in session's transaction.
@@ -511,6 +512,193 @@ func stopped(err error) error {
 		return nil
 	}
 	return err
+}
+
+// OpenScan returns a pausable, rewindable cursor over span and push. Every
+// shard's first page is fetched on the first Next call before sink runs,
+// fencing all shards at the same read cut and write fence.
+func (t *clusterTable) OpenScan(span tableaccess.Span, push *tableaccess.Pushdown) (tableaccess.ScanCursor, error) {
+	shards := t.tableShards()
+	n := len(shards)
+	c := &clusterScanCursor{
+		t:          t,
+		span:       span,
+		push:       push,
+		scanPrefix: append([]byte(nil), t.prefix[:len(t.prefix)-1]...),
+		scans:      make([]clusterShardScan, n),
+		live:       make([]int, 0, n),
+	}
+	c.fetchSlot = c.fetchShard
+	for i := range c.scans {
+		c.scans[i].group = shards[i].groupID
+		c.scans[i].cursor.Reset()
+	}
+	return c, nil
+}
+
+// clusterScanCursor pauses and resumes a multi-shard scan at the exact shard
+// cursor token, write fence, and buffered page offset.
+type clusterScanCursor struct {
+	t          *clusterTable
+	span       tableaccess.Span
+	push       *tableaccess.Pushdown
+	scanPrefix []byte
+	scans      []clusterShardScan
+	live       []int
+	livePos    int
+	rowPos     int
+	batch      tableaccess.RowBatch
+	eval       tableaccess.PushEval
+	ctx        context.Context
+	fetchSlot  func(int)
+	done       bool
+}
+
+func (c *clusterScanCursor) fetchShard(i int) {
+	sc := &c.scans[c.live[i]]
+	sc.keys, sc.docs, sc.found = nil, nil, nil
+	for {
+		keys, done, err := c.t.txn.ScanPrefixPage(c.ctx, sc.group, c.scanPrefix, &sc.cursor, dmlScanPageKeys, &sc.scratch)
+		if err != nil {
+			sc.err = err
+			return
+		}
+		sc.done = done
+		if len(keys) != 0 {
+			sc.keys = keys
+			sc.docs, sc.found, sc.err = c.t.txn.ReadBatchInto(c.ctx, sc.group, keys, &sc.scratch)
+			return
+		}
+		if done {
+			return
+		}
+	}
+}
+
+func (c *clusterScanCursor) hasUnfinished() bool {
+	for i := range c.scans {
+		if !c.scans[i].done {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *clusterScanCursor) Next(ctx context.Context, batchRows int, sink tableaccess.Sink) (bool, error) {
+	if c.done || c.t == nil {
+		return false, nil
+	}
+	if batchRows <= 0 {
+		batchRows = tableaccess.DefaultBatchRows
+	}
+	prefix := c.t.prefix
+	b := &c.batch
+	b.Reset()
+	for {
+		if c.livePos >= len(c.live) {
+			c.live = c.live[:0]
+			for i := range c.scans {
+				if !c.scans[i].done {
+					c.live = append(c.live, i)
+				}
+			}
+			live := len(c.live)
+			if live == 0 {
+				c.done = true
+				return false, nil
+			}
+			c.ctx = ctx
+			if live == 1 {
+				c.fetchShard(0)
+			} else {
+				distributedtxn.VisitParticipants(ctx, live, c.fetchSlot)
+			}
+			c.ctx = nil
+			c.livePos, c.rowPos = 0, 0
+		}
+		sc := &c.scans[c.live[c.livePos]]
+		if sc.err != nil {
+			return false, wrapDistributedTxError(sc.err)
+		}
+		for ; c.rowPos < len(sc.keys); c.rowPos++ {
+			if !sc.found[c.rowPos] {
+				continue
+			}
+			key := sc.keys[c.rowPos]
+			if len(key) <= len(prefix) || key[len(prefix)-1] != 0 {
+				continue
+			}
+			key = key[len(prefix):]
+			if !c.span.Contains(key) {
+				continue
+			}
+			tableaccess.AppendBorrowed(b, key, sc.docs[c.rowPos])
+			if b.Len() >= batchRows {
+				c.rowPos++
+				break
+			}
+		}
+		if c.rowPos >= len(sc.keys) {
+			c.livePos++
+			c.rowPos = 0
+		}
+		if b.Len() == 0 {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			b.Reset()
+			return false, err
+		}
+		err := c.eval.Apply(c.push, b, 0)
+		if err != nil {
+			b.Reset()
+			return false, err
+		}
+		if b.Len() == 0 {
+			continue
+		}
+		err = sink(b)
+		b.Reset()
+		if err == tableaccess.ErrStop {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		more := c.livePos < len(c.live) || c.hasUnfinished()
+		if !more {
+			c.done = true
+		}
+		return more, nil
+	}
+}
+
+func (c *clusterScanCursor) Rewind() bool {
+	if c.t == nil {
+		return false
+	}
+	for i := range c.scans {
+		sc := &c.scans[i]
+		// NextGroup keeps the write fence fixed on the first read.
+		sc.cursor.NextGroup()
+		sc.done, sc.err = false, nil
+		sc.release()
+	}
+	c.live = c.live[:0]
+	c.livePos, c.rowPos, c.done = 0, 0, false
+	c.batch.Reset()
+	return true
+}
+
+func (c *clusterScanCursor) Close() {
+	for i := range c.scans {
+		c.scans[i].release()
+	}
+	c.scans = nil
+	c.live = nil
+	c.batch.Reset()
+	c.t = nil
+	c.done = true
 }
 
 // Apply stages the changes. Every new key is read in one parallel round trip

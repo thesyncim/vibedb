@@ -1,18 +1,19 @@
 package driver
 
 import (
+	"bytes"
 	"context"
-
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
-	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 
+	dml "github.com/thesyncim/vibedb/internal/stmt"
+	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -366,405 +367,632 @@ func mergeTriggers(owner *stmt, meta *tableMeta, m *sqlast.MergeStmt) dmlTrigger
 	return newEventTriggers(owner, meta, events[:n]...)
 }
 
-// mergeRows are the rows that take an action, in source order. Documents
-// live in one arena owned by the MERGE.
-type mergeRows struct {
-	arena []byte
-	rows  []mergeRow
+// mergeFired is one written row's AFTER row trigger input, kept for
+// commitTxStagedWithFK's signature.
+type mergeFired struct {
+	doc, old []byte
+	event    sqlast.TriggerEvent
 }
 
-type mergeRow struct {
-	clause         int
-	key            string
-	target, source [2]int
-}
-
-func (r *mergeRows) doc(span [2]int) []byte {
-	if span[0] == span[1] {
-		return nil
-	}
-	return r.arena[span[0]:span[1]:span[1]]
-}
-
-func (r *mergeRows) add(b []byte) [2]int {
-	start := len(r.arena)
-	r.arena = append(r.arena, b...)
-	return [2]int{start, len(r.arena)}
-}
-
-// decideMerge decides MERGE over the target rows the transaction sees,
-// read under their physical keys.
-func (t *tx) decideMerge(
+// runMergeWithSource executes a compiled MERGE on memory or file tables using
+// the shared MergeSource and stmt.Write loop so all three engines check keys
+// and unique values row by row in PostgreSQL 16 source order.
+func (c *conn) runMergeWithSource(
 	ctx context.Context,
+	owner *stmt,
 	m *sqlast.MergeStmt,
 	plan *MergePlan,
+	targetMeta *tableMeta,
+	limits durable.Options,
 	sourceDocs [][]byte,
 	args []any,
-) (mergeRows, error) {
+	triggers *dmlTriggers,
+	wantReturning bool,
+) (int64, [][]byte, error) {
+	ctx = withCooperativeCancellation(ctx, c.exec.Options.Cancel)
+	execOpts := c.exec.Options
+	execOpts.Clock = c.sqlClock()
+	env := c.exprEnv()
+	if temp := c.lookupTempTable(m.TargetTable); temp != nil {
+		return c.runMemoryMerge(ctx, owner, plan, temp, limits, sourceDocs, args, execOpts, env, triggers, wantReturning)
+	}
+	return c.runFileMerge(ctx, owner, m, plan, targetMeta, sourceDocs, args, execOpts, env, triggers, wantReturning)
+}
+
+func (c *conn) runMemoryMerge(
+	ctx context.Context,
+	owner *stmt,
+	plan *MergePlan,
+	tbl *tempTable,
+	limits durable.Options,
+	sourceDocs [][]byte,
+	args []any,
+	execOpts query.ExecOptions,
+	env ExprEnv,
+	triggers *dmlTriggers,
+	wantReturning bool,
+) (int64, [][]byte, error) {
+	c.temps.beforeWrite()
+	staged := tbl.cloneRows()
+	w := memoryMergeWriter{
+		c:      c,
+		owner:  owner,
+		tbl:    tbl,
+		staged: staged,
+		unique: hasUniqueIndex(staged.meta.Indexes),
+	}
+	if tbl.incoming > 0 || len(tbl.fks) != 0 {
+		w.plan = c.memoryFKPlan()
+		defer w.plan.close()
+		w.plan.triggerOwner = owner
+	}
+	source := MergeSource{
+		Plan: plan, Args: args, Rows: sourceDocs, Exec: execOpts,
+		Target: func(visit func(key, doc []byte) error) error {
+			for key, doc := range tbl.rows.all {
+				if err := visit(byteview.Bytes(key), doc); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		Key: func(dst, doc, old []byte) ([]byte, error) {
+			if old != nil && staged.syntheticPK {
+				return append(dst, old...), nil
+			}
+			key, err := staged.documentKey(doc, limits.MaxKeyBytes)
+			if err != nil {
+				return nil, err
+			}
+			return append(dst, key...), nil
+		},
+	}
+	source.into(tbl.meta, staged.schema, env, limits.MaxDocumentBytes)
+
+	var log dml.Log
+	defer func() { _ = log.Close() }()
+	mc := memoryMergeCommit{w: &w, triggers: triggers}
+	log.Readers = append(log.Readers, &mc)
+	var trigReader mergeTriggerReader
+	if triggers.afterRows || triggers.afterStatement {
+		trigReader = mergeTriggerReader{dmlTriggers: *triggers}
+		log.Readers = append(log.Readers, &trigReader)
+	}
+	casc := memoryMergeCascade{mc: &mc}
+	if w.plan != nil {
+		log.Readers = append(log.Readers, &casc)
+	}
+	var ret mergeImageCollector
+	if wantReturning {
+		log.Readers = append(log.Readers, &ret)
+	}
+	var after [1]dml.After
+	after[0] = &log
+	var write dml.Write
+	affected, err := write.Run(ctx, &source, dml.Target{Writer: &w, After: after[:]})
+	if err != nil {
+		return 0, nil, err
+	}
+	return affected, ret.images, nil
+}
+
+type memoryMergeCommit struct {
+	w            *memoryMergeWriter
+	triggers     *dmlTriggers
+	deferCascade bool
+}
+
+func (mc *memoryMergeCommit) Changed(context.Context, *tableaccess.Changes) error { return nil }
+
+func (mc *memoryMergeCommit) Done(ctx context.Context) error {
+	w := mc.w
+	if w.plan != nil {
+		for i := range w.deleted {
+			if err := w.plan.propagateDelete(ctx, w.tbl.name, w.deleted[i], 0); err != nil {
+				return err
+			}
+		}
+		if len(w.updates) > 0 && w.tbl.incoming > 0 {
+			if err := w.plan.propagateUpdateBatch(ctx, w.tbl.name, w.updates, 0); err != nil {
+				return err
+			}
+		}
+		if w.plan.actions != nil && (mc.triggers.afterRows || mc.triggers.afterStatement) {
+			if err := w.plan.stageTriggeredMemory(ctx, w.owner); err != nil {
+				return err
+			}
+			mc.deferCascade = true
+		} else if err := w.plan.commitMemory(ctx); err != nil {
+			return err
+		}
+		w.tbl.nextRowID = w.staged.nextRowID
+		return nil
+	}
+	w.c.temps.tables[w.tbl.name] = w.staged
+	return nil
+}
+
+type memoryMergeCascade struct{ mc *memoryMergeCommit }
+
+func (c *memoryMergeCascade) Changed(context.Context, *tableaccess.Changes) error { return nil }
+
+func (c *memoryMergeCascade) Done(ctx context.Context) error {
+	if c.mc == nil || !c.mc.deferCascade {
+		return nil
+	}
+	c.mc.deferCascade = false
+	return c.mc.w.plan.actions.fire(ctx, c.mc.w.owner, true)
+}
+
+func (c *conn) runFileMerge(
+	ctx context.Context,
+	owner *stmt,
+	m *sqlast.MergeStmt,
+	plan *MergePlan,
+	targetMeta *tableMeta,
+	sourceDocs [][]byte,
+	args []any,
+	execOpts query.ExecOptions,
+	env ExprEnv,
+	triggers *dmlTriggers,
+	wantReturning bool,
+) (int64, [][]byte, error) {
+	t := c.tx
 	if t.done {
-		return mergeRows{}, errors.New("vibedb: transaction is finished")
+		return 0, nil, errors.New("vibedb: transaction is finished")
 	}
 	if t.refusesWrites() {
-		return mergeRows{}, ErrReadOnlyTransaction
+		return 0, nil, ErrReadOnlyTransaction
 	}
 	if err := t.refreshStatementCut(ctx, m.TargetTable, nil, nil); err != nil {
-		return mergeRows{}, err
+		return 0, nil, err
 	}
 	if t.isolation == IsolationSerializable {
 		t.markSerializableRead(m.TargetTable)
 	}
 	state, ok := t.tables[m.TargetTable]
 	if !ok || !t.shadowTableExists(m.TargetTable) {
-		return mergeRows{}, fmt.Errorf("%w: %q", ErrTableNotFound, m.TargetTable)
+		return 0, nil, fmt.Errorf("%w: %q", ErrTableNotFound, m.TargetTable)
 	}
-	return t.conn.decideMerge(ctx, m, plan, sourceDocs, args, func(visit func(key, doc []byte) error) error {
-		return t.rangeVisible(ctx, state, visit)
-	})
-}
-
-// decideMerge runs MERGE's join once: the source, in order, LEFT JOIN the
-// target rows that targetRows visits. Every matched row carries its target's
-// physical key, so a table with no declared key, or with byte-identical
-// rows, is written exactly where it matched.
-func (c *conn) decideMerge(
-	ctx context.Context,
-	m *sqlast.MergeStmt,
-	plan *MergePlan,
-	sourceDocs [][]byte,
-	args []any,
-	targetRows func(visit func(key, doc []byte) error) error,
-) (mergeRows, error) {
-	deps := []physicalDependency{{name: plan.sourceAlias}, {name: plan.targetAlias}}
-	src, err := c.materializeJoinRows(deps, plan.sourceAlias, func(visit joinRowVisitor) error {
-		var key [8]byte
-		for i, doc := range sourceDocs {
-			// Big-endian ordinals keep the source in order.
-			for b := range key {
-				key[b] = byte(uint64(i) >> (56 - 8*b))
-			}
-			if err := visit(plan.sourceAlias, key[:], doc); err != nil {
-				return err
-			}
-		}
-		return targetRows(func(k, doc []byte) error {
-			return visit(plan.targetAlias, k, doc)
-		})
-	})
-	if err != nil {
-		return mergeRows{}, err
-	}
-	var decideArgs []any
-	for _, span := range plan.decideArgs {
-		decideArgs = append(decideArgs, sliceMergeArgs(args, span.base, span.count)...)
-	}
-	var exec query.Exec
-	exec.Options = c.exec.Options
-	defer exec.Release()
-	cur, err := plan.decide.RunWithRelationKeysInto(&exec, src, decideArgs, plan.targetAlias)
-	if err != nil {
-		return mergeRows{}, err
-	}
-	var out mergeRows
-	affected := make(map[string]struct{})
-	for cur.Next() {
-		if err := contextCheckpoint(ctx); err != nil {
-			return mergeRows{}, err
-		}
-		choice, ok := cur.Cell(2).Int64()
-		if !ok || choice < 0 {
-			continue
-		}
-		cl := &m.Clauses[choice]
-		if cl.Action == sqlast.MergeActionDoNothing {
-			continue
-		}
-		row := mergeRow{clause: int(choice), source: out.add(cur.Cell(1).JSON())}
-		if cl.Matched {
-			key := cur.TargetKey()
-			if key == "" {
-				return mergeRows{}, errors.New("vibedb: missing physical key for MERGE target row")
-			}
-			if _, dup := affected[key]; dup {
-				return mergeRows{}, ErrMergeCardinality
-			}
-			row.key = strings.Clone(key)
-			affected[row.key] = struct{}{}
-			row.target = out.add(cur.Cell(0).Payload())
-		}
-		out.rows = append(out.rows, row)
-	}
-	return out, nil
-}
-
-// mergeAction is one row action: UPDATE and DELETE name the matched target
-// row by physical key; UPDATE and INSERT carry the new document before row
-// triggers, generated columns and validation.
-type mergeAction struct {
-	event sqlast.TriggerEvent
-	key   string
-	old   []byte
-	doc   []byte
-	// updates are the UPDATE clause's assignments, for DEFAULT.
-	updates []sqlast.UpdateAssignment
-}
-
-// buildMergeActions evaluates each winning clause's expressions in source
-// order.
-func (c *conn) buildMergeActions(
-	ctx context.Context,
-	m *sqlast.MergeStmt,
-	plan *MergePlan,
-	rows *mergeRows,
-	meta *tableMeta,
-	limits durable.Options,
-	args []any,
-) ([]mergeAction, error) {
-	var exec query.Exec
-	exec.Options = c.exec.Options
-	defer exec.Release()
-	var pair store.Database
-	pairTarget, err := pair.CreateTable(plan.targetAlias, store.Options{})
-	if err != nil {
-		return nil, err
-	}
-	pairSource, err := pair.CreateTable(plan.sourceAlias, store.Options{})
-	if err != nil {
-		return nil, err
-	}
-	var raw query.ValidatedRawSource
-	actions := make([]mergeAction, 0, len(rows.rows))
-	var patches []jsonObjectPatch
-	for i := range rows.rows {
-		if err := contextCheckpoint(ctx); err != nil {
-			return nil, err
-		}
-		row := &rows.rows[i]
-		cl := &m.Clauses[row.clause]
-		cp := &plan.clauses[row.clause]
-		source := rows.doc(row.source)
-		var cur query.Cursor
-		if cp.project != nil {
-			var src query.Source
-			if cl.Matched {
-				if _, err := pairTarget.Put("0", rows.doc(row.target)); err != nil {
-					return nil, err
-				}
-				if _, err := pairSource.Put("0", source); err != nil {
-					return nil, err
-				}
-				src = query.FromDatabase(pair.Snapshot(), plan.targetAlias)
-			} else {
-				raw.Bind(source)
-				src = query.FromValidatedRaw(&raw)
-			}
-			cur, err = cp.project.RunInto(&exec, src, sliceMergeArgs(args, cl.ActionParamBase, cl.ActionParamCount))
-			if err != nil {
-				return nil, err
-			}
-			if !cur.Next() {
-				return nil, errors.New("vibedb: MERGE action expressions returned no row")
-			}
-		}
-		switch cl.Action {
-		case sqlast.MergeActionDelete:
-			actions = append(actions, mergeAction{event: sqlast.TriggerDelete, key: row.key, old: rows.doc(row.target)})
-		case sqlast.MergeActionUpdate:
-			old := rows.doc(row.target)
-			patches = patches[:0]
-			v := 0
-			for _, a := range cp.updates {
-				if a.Value.Kind == sqlast.OperandDefault {
-					continue
-				}
-				patches = append(patches, jsonObjectPatch{column: a.Column, value: mergeCellValue(cur.Cell(v), limits.MaxDocumentBytes)})
-				v++
-			}
-			doc, err := patchJSONObject(old, patches, limits.MaxDocumentBytes)
-			if err != nil {
-				return nil, err
-			}
-			actions = append(actions, mergeAction{event: sqlast.TriggerUpdate, key: row.key, old: old, doc: doc, updates: cp.updates})
-		case sqlast.MergeActionInsert:
-			doc := []byte{'{'}
-			for _, f := range cp.insertField {
-				if f.value < 0 {
-					continue
-				}
-				if len(doc) > 1 {
-					doc = append(doc, ',')
-				}
-				doc = append(doc, f.key...)
-				doc = append(doc, mergeCellValue(cur.Cell(f.value), limits.MaxDocumentBytes)...)
-			}
-			doc = append(doc, '}')
-			actions = append(actions, mergeAction{event: sqlast.TriggerInsert, doc: doc})
-		}
-	}
-	return actions, nil
-}
-
-// mergeFired is one written row's AFTER row trigger input.
-type mergeFired struct {
-	doc, old []byte
-	event    sqlast.TriggerEvent
-}
-
-// applyMerge writes MERGE's row actions to a durable target in one staged
-// batch, by physical key, and fires each row's AFTER triggers in action
-// order. It returns each row's RETURNING image when keep is set.
-func (t *tx) applyMerge(
-	ctx context.Context,
-	owner *stmt,
-	table string,
-	actions []mergeAction,
-	triggers *dmlTriggers,
-	keep bool,
-) ([][]byte, error) {
-	ctx = withCooperativeCancellation(ctx, t.conn.exec.Options.Cancel)
-	state := t.tables[table]
-	limits := state.limits
-	var meta *tableMeta
+	meta := targetMeta
 	if state.incarnation != nil {
 		meta = state.incarnation.meta
 	}
-	rewrite := hasTriggerActions(meta)
-	env := t.conn.exprEnv()
-	inserts := newInsertRows(0, meta, state.schema, sqlast.InsertOverridingNone, env, limits.MaxDocumentBytes, &state.validationTape)
+	outgoing, incoming := t.foreignKeysOf(m.TargetTable, meta)
+	hasTrig := triggers.afterRows || triggers.afterStatement
+	deferCascade := hasTrig && incoming
 
-	clear(t.staged)
-	staged := t.staged[:0]
-	defer func() {
-		clear(staged)
-		t.staged = staged[:0]
-	}()
-	// slot maps a key to its staged mutation, so a key deleted and then
-	// inserted again by one MERGE stages once, as its final state.
-	slot := make(map[string]int, len(actions))
-	stage := func(key string, doc []byte, remove bool) {
-		if i, ok := slot[key]; ok {
-			staged[i] = stagedTxMutation{key: key, document: doc, remove: remove}
-			return
-		}
-		slot[key] = len(staged)
-		staged = append(staged, stagedTxMutation{key: key, document: doc, remove: remove})
-	}
-	exists := func(key string) (bool, error) {
-		if i, ok := slot[key]; ok {
-			return !staged[i].remove, nil
-		}
-		return state.contains(key)
-	}
-	var selected []string
-	var fired []mergeFired
-	var images [][]byte
-	for i := range actions {
-		if err := contextCheckpoint(ctx); err != nil {
-			return nil, err
-		}
-		a := &actions[i]
-		switch a.event {
-		case sqlast.TriggerDelete:
-			if rewrite {
-				if _, err := rewriteTriggerImagesInto(nil, meta, nil, a.old, a.event, limits.MaxDocumentBytes); err != nil {
-					return nil, err
-				}
+	w := txMergeWriter{t: t, state: state, table: m.TargetTable}
+	source := MergeSource{
+		Plan: plan, Args: args, Rows: sourceDocs, Exec: execOpts,
+		Target: func(visit func(key, doc []byte) error) error {
+			return t.rangeVisible(ctx, state, visit)
+		},
+		Key: func(dst, doc, old []byte) ([]byte, error) {
+			if old != nil && isSyntheticRowID(state.primaryKey) {
+				return append(dst, old...), nil
 			}
-			selected = append(selected, a.key)
-			stage(a.key, nil, true)
-			fired = append(fired, mergeFired{old: a.old, event: a.event})
-			if keep {
-				images = append(images, a.old)
-			}
-			continue
-		case sqlast.TriggerUpdate:
-			doc, err := applyUpdateAssignmentDefaults(a.doc, a.updates, meta, limits.MaxDocumentBytes, env)
-			if err != nil {
-				return nil, err
-			}
-			if rewrite {
-				if doc, err = rewriteTriggerImagesInto(nil, meta, doc, a.old, a.event, limits.MaxDocumentBytes); err != nil {
-					return nil, err
-				}
-			}
-			if doc, err = applyGeneratedColumns(doc, meta, limits.MaxDocumentBytes, false); err != nil {
-				return nil, err
-			}
-			a.doc = doc
-		case sqlast.TriggerInsert:
-			doc, err := inserts.rewrite(a.doc)
-			if err != nil {
-				return nil, err
-			}
-			a.doc = doc
-		}
-		if err := validateDocument(state.schema, a.doc, limits.MaxDocumentBytes, &state.validationTape); err != nil {
-			return nil, err
-		}
-		if err := validateAfterBeforeRow(meta, a.doc, t.conn.sqlClock()); err != nil {
-			return nil, err
-		}
-		key := a.key
-		if a.event == sqlast.TriggerInsert || !isSyntheticRowID(state.primaryKey) {
+			var key string
 			var err error
 			if state.incarnation != nil && len(state.incarnation.primaries) > 1 {
-				key, err = tableDocumentKey(state.incarnation, a.doc, limits.MaxKeyBytes)
+				key, err = tableDocumentKey(state.incarnation, doc, state.limits.MaxKeyBytes)
 			} else {
-				key, err = documentKey(a.doc, state.primaryKey, state.primary, limits.MaxKeyBytes)
+				key, err = documentKey(doc, state.primaryKey, state.primary, state.limits.MaxKeyBytes)
 			}
 			if err != nil {
 				return nil, err
 			}
+			return append(dst, key...), nil
+		},
+	}
+	source.into(meta, state.schema, env, state.limits.MaxDocumentBytes)
+
+	var log dml.Log
+	defer func() { _ = log.Close() }()
+	var fk mergeTXForeignKeys
+	defer func() {
+		if fk.pending != nil {
+			fk.pending.close()
+			fk.pending = nil
 		}
-		if a.event == sqlast.TriggerUpdate {
-			selected = append(selected, a.key)
-			if key != a.key {
-				// A new primary key moves the row, as PostgreSQL's
-				// UPDATE does.
-				stage(a.key, nil, true)
+	}()
+	if outgoing || incoming {
+		fk = mergeTXForeignKeys{
+			t: t, owner: owner, table: m.TargetTable,
+			incoming: incoming, deferCascade: deferCascade,
+		}
+		log.Readers = append(log.Readers, &fk)
+	}
+	var trigReader mergeTriggerReader
+	if hasTrig {
+		trigReader = mergeTriggerReader{dmlTriggers: *triggers}
+		log.Readers = append(log.Readers, &trigReader)
+	}
+	var casc mergeTXCascade
+	if deferCascade {
+		casc = mergeTXCascade{fk: &fk}
+		log.Readers = append(log.Readers, &casc)
+	}
+	var ret mergeImageCollector
+	if wantReturning {
+		log.Readers = append(log.Readers, &ret)
+	}
+	target := dml.Target{Writer: &w}
+	var after [1]dml.After
+	if len(log.Readers) != 0 {
+		after[0] = &log
+		target.After = after[:]
+	}
+	var write dml.Write
+	affected, err := write.Run(ctx, &source, target)
+	if err != nil {
+		return 0, nil, err
+	}
+	return affected, ret.images, nil
+}
+
+// memoryMergeWriter applies MERGE changes row by row to a staged copy of a
+// memory or temporary table, checking primary key and unique rules after each
+// row so error ordering matches PostgreSQL 16 and cluster MERGE.
+type memoryMergeWriter struct {
+	c       *conn
+	owner   *stmt
+	tbl     *tempTable
+	staged  *tempTable
+	unique  bool
+	plan    *fkMutationPlan
+	deleted [][]byte
+	updates []fkRowUpdate
+}
+
+func (w *memoryMergeWriter) Apply(ctx context.Context, c *tableaccess.Changes) (int, error) {
+	staged := w.staged
+	for i := range c.Len() {
+		if i&255 == 0 {
+			if err := contextCheckpoint(ctx); err != nil {
+				return i, err
 			}
 		}
-		if a.event == sqlast.TriggerInsert || key != a.key {
-			present, err := exists(key)
+		oldKey, old := c.Old(i)
+		newKey, doc := c.New(i)
+		switch c.Kind(i) {
+		case tableaccess.Delete:
+			okStr := byteview.String(oldKey)
+			staged.rows.remove(okStr)
+			if w.plan != nil {
+				oldCopy := bytes.Clone(old)
+				w.plan.recordEdit(w.tbl.name, string(oldKey), oldCopy, nil, true, true)
+				w.deleted = append(w.deleted, oldCopy)
+			}
+		case tableaccess.Insert:
+			nkStr := byteview.String(newKey)
+			if staged.rows.get(nkStr) != nil {
+				return i, w.c.duplicateKey(string(newKey))
+			}
+			var dir *uniqueDirectory
+			if w.unique {
+				var err error
+				if dir, err = staged.rows.openUnique(ctx, staged.meta.Indexes); err != nil {
+					return i, err
+				}
+				if err := dir.check(&staged.rows, nkStr, doc, -1); err != nil {
+					return i, err
+				}
+				dir.keep = true
+			}
+			key, owned := staged.rows.insert(string(newKey), doc)
+			if dir != nil {
+				dir.keep = false
+			}
+			if w.plan != nil {
+				live := w.tbl.rows.get(key)
+				w.plan.recordEdit(w.tbl.name, key, live, owned, false, live != nil)
+			}
+		case tableaccess.Update:
+			okStr := byteview.String(oldKey)
+			nkStr := byteview.String(newKey)
+			moves := c.Moves(i)
+			row := -1
+			if moves {
+				staged.rows.remove(okStr)
+				if w.plan != nil {
+					w.plan.recordEdit(w.tbl.name, string(oldKey), bytes.Clone(old), nil, true, true)
+				}
+				if staged.rows.get(nkStr) != nil {
+					return i, w.c.duplicateKey(string(newKey))
+				}
+			} else {
+				row, _ = staged.rows.readKey(nkStr, nil)
+			}
+			var dir *uniqueDirectory
+			if w.unique {
+				var err error
+				if dir, err = staged.rows.openUnique(ctx, staged.meta.Indexes); err != nil {
+					return i, err
+				}
+				if err := dir.check(&staged.rows, nkStr, doc, row); err != nil {
+					return i, err
+				}
+				dir.keep = true
+			}
+			var key string
+			var owned []byte
+			if moves {
+				key, owned = staged.rows.insert(string(newKey), doc)
+			} else {
+				key, owned = staged.rows.put(nkStr, doc)
+			}
+			if dir != nil {
+				dir.keep = false
+			}
+			if w.plan != nil {
+				live := w.tbl.rows.get(key)
+				w.plan.recordEdit(w.tbl.name, key, live, owned, false, live != nil)
+				w.updates = append(w.updates, fkRowUpdate{oldDoc: bytes.Clone(old), newDoc: owned})
+			}
+		}
+	}
+	return c.Len(), nil
+}
+
+func (w *memoryMergeWriter) Touched(context.Context, tableaccess.Mark, [][]byte, []bool) error {
+	return nil
+}
+
+// txMergeWriter applies MERGE changes row by row to a durable transaction
+// overlay, checking primary key, unique index, and exclusion rules after each
+// row so error ordering matches PostgreSQL 16 and cluster MERGE.
+type txMergeWriter struct {
+	t      *tx
+	state  *txTable
+	table  string
+	staged [2]stagedTxMutation
+	guard  [1]string
+}
+
+func (w *txMergeWriter) Apply(ctx context.Context, c *tableaccess.Changes) (int, error) {
+	t, state := w.t, w.state
+	if err := t.spillFailure(); err != nil {
+		return 0, err
+	}
+	for i := range c.Len() {
+		if i&255 == 0 {
+			if err := contextCheckpoint(ctx); err != nil {
+				return i, err
+			}
+		}
+		oldKey, _ := c.Old(i)
+		newKey, doc := c.New(i)
+		var batch []stagedTxMutation
+		switch c.Kind(i) {
+		case tableaccess.Delete:
+			okStr := string(oldKey)
+			w.guard[0] = okStr
+			if err := t.consumePrimaryMutationGuard(w.table, w.guard[:]); err != nil {
+				return i, err
+			}
+			w.staged[0] = stagedTxMutation{key: okStr, remove: true, existed: true}
+			batch = w.staged[:1]
+		case tableaccess.Insert:
+			nkStr := string(newKey)
+			present, err := state.contains(nkStr)
 			if err != nil {
-				return nil, err
+				return i, err
 			}
 			if present {
-				return nil, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
+				return i, t.conn.duplicateKey(nkStr)
+			}
+			w.staged[0] = stagedTxMutation{key: nkStr, document: bytes.Clone(doc), existed: false}
+			batch = w.staged[:1]
+		case tableaccess.Update:
+			okStr := string(oldKey)
+			w.guard[0] = okStr
+			if err := t.consumePrimaryMutationGuard(w.table, w.guard[:]); err != nil {
+				return i, err
+			}
+			if c.Moves(i) {
+				nkStr := string(newKey)
+				present, err := state.contains(nkStr)
+				if err != nil {
+					return i, err
+				}
+				if present {
+					return i, t.conn.duplicateKey(nkStr)
+				}
+				w.staged[0] = stagedTxMutation{key: okStr, remove: true, existed: true}
+				w.staged[1] = stagedTxMutation{key: nkStr, document: bytes.Clone(doc), existed: false}
+				batch = w.staged[:2]
+			} else {
+				w.staged[0] = stagedTxMutation{key: okStr, document: bytes.Clone(doc), existed: true}
+				batch = w.staged[:1]
 			}
 		}
-		stage(key, a.doc, false)
-		fired = append(fired, mergeFired{doc: a.doc, old: a.old, event: a.event})
-		if keep {
-			images = append(images, a.doc)
+		if err := t.admitStagedMutations(w.table, state, batch); err != nil {
+			return i, err
+		}
+		if err := t.resolveStagedMutationsContext(ctx, state, batch); err != nil {
+			return i, err
+		}
+		if err := checkTransactionUnique(ctx, state, batch); err != nil {
+			return i, err
+		}
+		if err := t.conn.db.validateTxExcludeLocked(state.name, state, batch); err != nil {
+			return i, err
+		}
+		if err := t.applyResolvedMutations(state, batch); err != nil {
+			return i, err
 		}
 	}
-	if err := t.consumePrimaryMutationGuard(table, selected); err != nil {
-		return nil, err
+	return c.Len(), nil
+}
+
+func (w *txMergeWriter) Touched(context.Context, tableaccess.Mark, [][]byte, []bool) error {
+	return nil
+}
+
+type mergeTriggerReader struct{ dmlTriggers }
+
+func (d *mergeTriggerReader) Changed(ctx context.Context, c *tableaccess.Changes) error {
+	if !d.afterRows {
+		return nil
 	}
-	if err := t.admitStagedMutations(table, state, staged); err != nil {
-		return nil, err
+	for i := range c.Len() {
+		var doc, old []byte
+		event := sqlast.TriggerInsert
+		switch c.Kind(i) {
+		case tableaccess.Insert:
+			_, doc = c.New(i)
+		case tableaccess.Update:
+			event = sqlast.TriggerUpdate
+			_, doc = c.New(i)
+			_, old = c.Old(i)
+		case tableaccess.Delete:
+			event = sqlast.TriggerDelete
+			_, old = c.Old(i)
+		}
+		if err := d.fireRow(ctx, doc, old, event); err != nil {
+			return err
+		}
 	}
-	if err := t.resolveStagedMutationsContext(ctx, state, staged); err != nil {
-		return nil, err
+	return nil
+}
+
+func (d *mergeTriggerReader) Done(ctx context.Context) error { return d.fireAfter(ctx) }
+
+type mergeImageCollector struct{ images [][]byte }
+
+func (r *mergeImageCollector) Changed(_ context.Context, c *tableaccess.Changes) error {
+	for i := range c.Len() {
+		_, doc := c.New(i)
+		if c.Kind(i) == tableaccess.Delete {
+			_, doc = c.Old(i)
+		}
+		r.images = append(r.images, bytes.Clone(doc))
 	}
-	if err := validateTransactionUniqueStatement(ctx, state, staged); err != nil {
-		return nil, err
+	return nil
+}
+
+func (r *mergeImageCollector) Done(context.Context) error { return nil }
+
+type mergeTXForeignKeys struct {
+	t            *tx
+	owner        *stmt
+	table        string
+	incoming     bool
+	deferCascade bool
+	pending      *fkMutationPlan
+	changes      []keptChange
+	arena        []byte
+}
+
+func (k *mergeTXForeignKeys) keep(b []byte) []byte {
+	start := len(k.arena)
+	k.arena = append(k.arena, b...)
+	return k.arena[start:len(k.arena):len(k.arena)]
+}
+
+func (k *mergeTXForeignKeys) Changed(_ context.Context, c *tableaccess.Changes) error {
+	for i := range c.Len() {
+		var kept keptChange
+		switch c.Kind(i) {
+		case tableaccess.Delete:
+			oldKey, old := c.Old(i)
+			kept.oldKey, kept.old = k.keep(oldKey), k.keep(old)
+		case tableaccess.Update:
+			oldKey, old := c.Old(i)
+			key, doc := c.New(i)
+			kept.oldKey, kept.old = k.keep(oldKey), k.keep(old)
+			kept.key, kept.doc = k.keep(key), k.keep(doc)
+		case tableaccess.Insert:
+			key, doc := c.New(i)
+			kept.key, kept.doc = k.keep(key), k.keep(doc)
+		}
+		k.changes = append(k.changes, kept)
 	}
-	handled, err := t.commitTxStagedWithFK(ctx, table, state, staged, fired, owner)
-	if err == nil && !handled {
-		err = t.applyResolvedMutations(state, staged)
+	return nil
+}
+
+func (k *mergeTXForeignKeys) Done(ctx context.Context) error {
+	if len(k.changes) == 0 {
+		return nil
 	}
-	if err != nil {
-		return nil, err
+	db := k.t.conn.db
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	plan := newFKMutationPlan(db, k.t, k.t.conn.exprEnv())
+	keepPlan := false
+	defer func() {
+		if !keepPlan {
+			plan.close()
+		}
+	}()
+	plan.triggerOwner = k.owner
+	var updated []fkRowUpdate
+	for i := range k.changes {
+		ch := &k.changes[i]
+		oldKey, key := byteview.String(ch.oldKey), byteview.String(ch.key)
+		switch {
+		case ch.doc == nil:
+			plan.recordEdit(k.table, oldKey, ch.old, nil, true, true)
+			plan.edits[k.table][oldKey].stored = true
+		case ch.old == nil:
+			plan.recordEdit(k.table, key, nil, ch.doc, false, false)
+			plan.edits[k.table][key].stored = true
+		case oldKey != key:
+			plan.recordEdit(k.table, oldKey, ch.old, nil, true, true)
+			plan.edits[k.table][oldKey].stored = true
+			plan.recordEdit(k.table, key, nil, ch.doc, false, false)
+			plan.edits[k.table][key].stored = true
+			updated = append(updated, fkRowUpdate{oldDoc: ch.old, newDoc: ch.doc})
+		default:
+			plan.recordEdit(k.table, key, ch.old, ch.doc, false, true)
+			plan.edits[k.table][key].stored = true
+			updated = append(updated, fkRowUpdate{oldDoc: ch.old, newDoc: ch.doc})
+		}
 	}
-	if triggers.afterRows {
-		for _, row := range fired {
-			if err := triggers.fireRow(ctx, row.doc, row.old, row.event); err != nil {
-				return nil, err
+	if k.incoming {
+		for i := range k.changes {
+			if ch := &k.changes[i]; ch.doc == nil {
+				if err := plan.propagateDelete(ctx, k.table, ch.old, 0); err != nil {
+					return err
+				}
+			}
+		}
+		if len(updated) > 0 {
+			if err := plan.propagateUpdateBatch(ctx, k.table, updated, 0); err != nil {
+				return err
 			}
 		}
 	}
-	return images, nil
+	if plan.actions != nil {
+		if k.deferCascade {
+			if err := plan.stageTriggeredTx(ctx, k.owner); err != nil {
+				return err
+			}
+			k.pending = plan
+			keepPlan = true
+			return nil
+		}
+		return plan.applyTriggeredTx(ctx)
+	}
+	return plan.applyToTx(ctx)
+}
+
+type mergeTXCascade struct{ fk *mergeTXForeignKeys }
+
+func (c *mergeTXCascade) Changed(context.Context, *tableaccess.Changes) error { return nil }
+
+func (c *mergeTXCascade) Done(ctx context.Context) error {
+	if c.fk == nil || c.fk.pending == nil {
+		return nil
+	}
+	plan := c.fk.pending
+	c.fk.pending = nil
+	defer plan.close()
+	db := c.fk.t.conn.db
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	return plan.finishCascadeTx(ctx, c.fk.owner)
 }
 
 // mergeReturning projects RETURNING over each written row's image, in action
@@ -800,148 +1028,4 @@ func (c *conn) mergeReturning(plan *MergePlan, images [][]byte, args []any) ([]s
 		out = append(out, row)
 	}
 	return cols, out, nil
-}
-
-// applyMergeTemp writes MERGE's row actions to a temporary or memory-session
-// table by physical key: every row is staged on a private copy of the table,
-// foreign keys and unique keys are checked over the statement's final rows,
-// and the copy replaces the table. AFTER row triggers then fire in action
-// order.
-func (c *conn) applyMergeTemp(
-	ctx context.Context,
-	owner *stmt,
-	table string,
-	actions []mergeAction,
-	triggers *dmlTriggers,
-	keep bool,
-) ([][]byte, error) {
-	tbl, _, _ := c.temps.lookup(table)
-	if tbl == nil {
-		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, table)
-	}
-	c.temps.beforeWrite()
-	limits := tempMutationLimits()
-	env := c.exprEnv()
-	meta := tbl.meta
-	rewrite := hasTriggerActions(meta)
-	staged := tbl.cloneRows()
-	var plan *fkMutationPlan
-	var updates []fkRowUpdate
-	if tbl.incoming > 0 || len(tbl.fks) != 0 {
-		plan = c.memoryFKPlan()
-		defer plan.close()
-		plan.triggerOwner = owner
-	}
-	inserts := newInsertRows(0, meta, staged.schema, sqlast.InsertOverridingNone, env, limits.MaxDocumentBytes, &c.insertTape)
-	inserts.image = &c.triggerScratch
-	var tape []vibejson.IndexEntry
-	var fired []mergeFired
-	var images [][]byte
-	var deleted []mergeAction
-	for i := range actions {
-		if err := contextCheckpoint(ctx); err != nil {
-			return nil, err
-		}
-		a := &actions[i]
-		var err error
-		switch a.event {
-		case sqlast.TriggerDelete:
-			if rewrite {
-				if _, err := rewriteTriggerImagesInto(nil, meta, nil, a.old, a.event, limits.MaxDocumentBytes); err != nil {
-					return nil, err
-				}
-			}
-			staged.rows.remove(a.key)
-			if plan != nil {
-				plan.recordEdit(tbl.name, a.key, a.old, nil, true, true)
-				deleted = append(deleted, *a)
-			}
-			fired = append(fired, mergeFired{old: a.old, event: a.event})
-			if keep {
-				images = append(images, a.old)
-			}
-			continue
-		case sqlast.TriggerUpdate:
-			if a.doc, err = applyUpdateAssignmentDefaults(a.doc, a.updates, meta, limits.MaxDocumentBytes, env); err != nil {
-				return nil, err
-			}
-			if rewrite {
-				if a.doc, err = c.rewriteMemoryRow(meta, a.doc, a.old, a.event, limits.MaxDocumentBytes); err != nil {
-					return nil, err
-				}
-			}
-			if a.doc, err = applyGeneratedColumns(a.doc, meta, limits.MaxDocumentBytes, false); err != nil {
-				return nil, err
-			}
-		case sqlast.TriggerInsert:
-			if a.doc, err = inserts.rewrite(a.doc); err != nil {
-				return nil, err
-			}
-		}
-		if err := validateDocument(staged.schema, a.doc, limits.MaxDocumentBytes, &tape); err != nil {
-			return nil, err
-		}
-		if err := validateAfterBeforeRow(meta, a.doc, c.sqlClock()); err != nil {
-			return nil, err
-		}
-		key := a.key
-		if a.event == sqlast.TriggerInsert || !staged.syntheticPK {
-			if key, err = staged.documentKey(a.doc, limits.MaxKeyBytes); err != nil {
-				return nil, err
-			}
-		}
-		if a.event == sqlast.TriggerUpdate && key != a.key {
-			// A new primary key moves the row, as PostgreSQL's UPDATE does.
-			staged.rows.remove(a.key)
-			if plan != nil {
-				plan.recordEdit(tbl.name, a.key, a.old, nil, true, true)
-			}
-		}
-		if (a.event == sqlast.TriggerInsert || key != a.key) && staged.rows.get(key) != nil {
-			return nil, c.duplicateKey(key)
-		}
-		var doc []byte
-		if a.event == sqlast.TriggerInsert {
-			key, doc = staged.rows.insert(key, a.doc)
-		} else {
-			key, doc = staged.rows.put(key, a.doc)
-		}
-		if plan != nil {
-			live := tbl.rows.get(key)
-			plan.recordEdit(tbl.name, key, live, doc, false, live != nil)
-			if a.event == sqlast.TriggerUpdate {
-				updates = append(updates, fkRowUpdate{oldDoc: a.old, newDoc: doc})
-			}
-		}
-		fired = append(fired, mergeFired{doc: doc, old: a.old, event: a.event})
-		if keep {
-			images = append(images, doc)
-		}
-	}
-	if len(staged.meta.Indexes) > 0 && len(actions) > 0 {
-		if err := validateTempUniqueIndexOverDocs(staged, staged.meta.Indexes, &staged.rows); err != nil {
-			return nil, err
-		}
-	}
-	if plan != nil {
-		for i := range deleted {
-			if err := plan.propagateDelete(ctx, tbl.name, deleted[i].old, 0); err != nil {
-				return nil, err
-			}
-		}
-		if err := plan.stageMemoryRows(ctx, tbl, updates); err != nil {
-			return nil, err
-		}
-		tbl.nextRowID = staged.nextRowID
-	} else {
-		c.temps.tables[tbl.name] = staged
-	}
-	if triggers.afterRows {
-		for _, row := range fired {
-			if err := triggers.fireRow(ctx, row.doc, row.old, row.event); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return images, nil
 }

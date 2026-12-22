@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand"
 	"testing"
@@ -760,5 +761,155 @@ func BenchmarkCompactPrimaryUnion(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestCompactPrimaryUnionShapeEntryFallback(t *testing.T) {
+	seed := unifiedTestStoreID()
+	header := CommonPrimaryLeafHeader{StoreID: seed, Generation: 1, Bucket: 0, PageSize: 64 << 10}
+	builder := NewUnifiedPrimaryLeafBuilder()
+	bounds := unifiedTestBounds()
+	logicalID, _ := CommonPrimaryLeafLogicalID(0)
+	recs := unionCorpusMixedAPI(128)
+	buf := make([]byte, 64<<10)
+	page, err := EncodeBestCompactPrimaryStripe(buf, header, seed, recs, builder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := PageRef{Offset: 4096, Length: uint32(len(page)), LogicalID: logicalID, Generation: 1, Kind: PagePrimaryLeaf}
+	view, err := OpenCompactPrimaryStripe(page, seed, 0, ref, 1, bounds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !view.hasUnion {
+		t.Fatal("expected union-shape stripe for unionCorpusMixedAPI")
+	}
+
+	slot0 := uint8(0)
+	if rank0, found := view.FindKey(recs[0].Key); !found {
+		t.Fatal("missing recs[0].Key")
+	} else if view.rows <= CommonPrimaryLeafWideSlots {
+		var slotOK bool
+		if slot0, slotOK = view.PostingSlot(rank0); !slotOK {
+			t.Fatal("missing posting slot for recs[0].Key")
+		}
+	}
+	replacementVal := []byte(`{"id":999}`)
+	canonical, ok, err := builder.canonicalSpanIndex(replacementVal)
+	if err != nil || !ok {
+		t.Fatalf("canonicalSpanIndex: ok=%v err=%v", ok, err)
+	}
+	scratch := make([]byte, 0, 256)
+	patch, out, resolved, err := view.PatchStableCanonicalReplacementScalarPatch(recs[0].Key, slot0, canonical, scratch)
+	if err != nil || resolved || patch != (CommonPrimaryUnifiedScalarPatch{}) {
+		t.Fatalf("PatchStableCanonicalReplacementScalarPatch on union stripe: patch=%+v resolved=%v err=%v, want zero,false,nil", patch, resolved, err)
+	}
+	scratch = out[:0]
+
+	dst := make([]byte, len(page))
+	replacements := []CommonPrimaryUnifiedReplacement{{Key: recs[0].Key, Value: replacementVal, Slot: slot0}}
+	if got, patched, patchErr := view.PatchCompactPrimaryStripeReplacements(dst, 2, replacements, builder); patchErr != nil || patched || got != nil {
+		t.Fatalf("PatchCompactPrimaryStripeReplacements on union stripe: got=%v patched=%v err=%v, want nil,false,nil", got != nil, patched, patchErr)
+	}
+
+	// Also verify the scalar-patch-certified branches in batch bound and replacement column.
+	fakePatch := CommonPrimaryUnifiedScalarPatch{
+		bodyOffset: 0, canonicalOffset: 0,
+		bodyLength: commonPrimaryUnifiedScalarPatchValid | 1, canonicalLength: 1,
+	}
+	if shape, hole, colOK, colErr := view.ScalarReplacementColumn(recs[0].Key, slot0, fakePatch); colErr != nil || colOK || shape != 0 || hole != 0 {
+		t.Fatalf("ScalarReplacementColumn on union stripe: shape=%d hole=%d ok=%v err=%v, want 0,0,false,nil", shape, hole, colOK, colErr)
+	}
+	replacements[0].ScalarPatch = fakePatch
+	if payload, boundOK, boundErr := view.ConservativeScalarReplacementBatchPayload(replacements); boundErr != nil || boundOK || payload != 0 {
+		t.Fatalf("ConservativeScalarReplacementBatchPayload on union stripe: payload=%d ok=%v err=%v, want 0,false,nil", payload, boundOK, boundErr)
+	}
+
+	// Verify whole-stripe query fast paths and hole resolution decline cleanly without error.
+	var resolver UnifiedHoleResolver
+	if _, ok := view.ResolveHoles(nil, &resolver); ok {
+		t.Fatal("ResolveHoles unexpectedly accepted union stripe")
+	}
+	if _, ok := view.CountDictionaryHoleEqual(make([]int, view.shapeCount), []byte("0")); ok {
+		t.Fatal("CountDictionaryHoleEqual unexpectedly accepted union stripe")
+	}
+	if _, ok := view.CountResolvedDictionaryEqual(&resolver, []byte("0")); ok {
+		t.Fatal("CountResolvedDictionaryEqual unexpectedly accepted union stripe")
+	}
+	if _, _, ok := view.CountResolvedSpellingEqual(&resolver, []byte("0"), nil); ok {
+		t.Fatal("CountResolvedSpellingEqual unexpectedly accepted union stripe")
+	}
+	if _, ok := view.CountResolvedIntegerEqual(&resolver, 0); ok {
+		t.Fatal("CountResolvedIntegerEqual unexpectedly accepted union stripe")
+	}
+	if _, ok := view.CountResolvedIntegerOrdered(&resolver, 0, UnifiedIntegerLess); ok {
+		t.Fatal("CountResolvedIntegerOrdered unexpectedly accepted union stripe")
+	}
+	if _, ok := view.CountResolvedIntegerInterval(&resolver, UnifiedIntegerInterval{Lower: 0, Upper: 1}); ok {
+		t.Fatal("CountResolvedIntegerInterval unexpectedly accepted union stripe")
+	}
+	if _, ok := view.CountResolvedIntegerExtrema(&resolver); ok {
+		t.Fatal("CountResolvedIntegerExtrema unexpectedly accepted union stripe")
+	}
+	if _, _, _, ok := view.CountResolvedNumberEqual(&resolver, []byte("0"), 0, true, nil, nil); ok {
+		t.Fatal("CountResolvedNumberEqual unexpectedly accepted union stripe")
+	}
+
+	// Warm allocation checks on the hot decline paths.
+	replacements[0].ScalarPatch = CommonPrimaryUnifiedScalarPatch{}
+	patchAllocs := testing.AllocsPerRun(20, func() {
+		_, out, resolved, err := view.PatchStableCanonicalReplacementScalarPatch(recs[0].Key, slot0, canonical, scratch)
+		if err != nil || resolved {
+			t.Fatalf("unexpected resolved=%v err=%v", resolved, err)
+		}
+		scratch = out[:0]
+	})
+	if patchAllocs != 0 {
+		t.Fatalf("PatchStableCanonicalReplacementScalarPatch union decline allocs/run = %.2f, want 0", patchAllocs)
+	}
+	replaceAllocs := testing.AllocsPerRun(20, func() {
+		if _, patched, patchErr := view.PatchCompactPrimaryStripeReplacements(dst, 2, replacements, builder); patchErr != nil || patched {
+			t.Fatalf("unexpected patched=%v err=%v", patched, patchErr)
+		}
+	})
+	if replaceAllocs != 0 {
+		t.Fatalf("PatchCompactPrimaryStripeReplacements union decline allocs/run = %.2f, want 0", replaceAllocs)
+	}
+	colAllocs := testing.AllocsPerRun(20, func() {
+		if _, _, colOK, colErr := view.ScalarReplacementColumn(recs[0].Key, slot0, fakePatch); colErr != nil || colOK {
+			t.Fatalf("unexpected ok=%v err=%v", colOK, colErr)
+		}
+	})
+	if colAllocs != 0 {
+		t.Fatalf("ScalarReplacementColumn union decline allocs/run = %.2f, want 0", colAllocs)
+	}
+
+	// Corrupt union flag cleared: OpenCompactPrimaryStripe must fail closed, and an
+	// unvalidated view with hasUnion=false must still report ErrCommonPrimaryLeafCorrupt
+	// from PatchStableCanonicalReplacementScalarPatch.
+	noFlag := append([]byte(nil), page...)
+	noFlag[PageHeaderSize+11] &^= compactPrimaryHasUnion
+	if _, err := sealPage(noFlag, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenCompactPrimaryStripe(noFlag, seed, 0, ref, 1, bounds); !errors.Is(err, ErrCommonPrimaryLeafCorrupt) {
+		t.Fatalf("OpenCompactPrimaryStripe with cleared hasUnion flag: err=%v, want ErrCommonPrimaryLeafCorrupt", err)
+	}
+	unvalidated := view
+	unvalidated.hasUnion = false
+	if _, _, _, err := unvalidated.PatchStableCanonicalReplacementScalarPatch(recs[0].Key, slot0, canonical, scratch); !errors.Is(err, ErrCommonPrimaryLeafCorrupt) {
+		t.Fatalf("PatchStableCanonicalReplacementScalarPatch with cleared hasUnion: err=%v, want ErrCommonPrimaryLeafCorrupt", err)
+	}
+
+	// Corrupt union shape header with hasUnion flag still set must fail closed on open.
+	badShape := append([]byte(nil), page...)
+	shapeBase := PageHeaderSize + view.shapeStart
+	badShape[shapeBase+4] = 0xff // cols > compactUnionMaxCols
+	badShape[shapeBase+5] = 0xff
+	if _, err := sealPage(badShape, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenCompactPrimaryStripe(badShape, seed, 0, ref, 1, bounds); !errors.Is(err, ErrCommonPrimaryLeafCorrupt) {
+		t.Fatalf("OpenCompactPrimaryStripe with corrupt union shape header: err=%v, want ErrCommonPrimaryLeafCorrupt", err)
 	}
 }

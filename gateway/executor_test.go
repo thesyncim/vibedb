@@ -12,6 +12,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -473,7 +474,7 @@ func TestFanoutGroupedBatchesCombinesMultipleFramesInRouteOrder(t *testing.T) {
 		t.Fatalf("rows = %d, want %d", result.Rows.Len(), len(want))
 	}
 	for i := range want {
-		if gotKey, gotCount := string(shardservice.JSONRow(&result.Rows, i)[0].Bytes), string(shardservice.JSONRow(&result.Rows, i)[1].Bytes); gotKey != want[i][0] || gotCount != want[i][1] {
+		if gotKey, gotCount := string(shardtest.JSONRow(&result.Rows, i)[0].Bytes), string(shardtest.JSONRow(&result.Rows, i)[1].Bytes); gotKey != want[i][0] || gotCount != want[i][1] {
 			t.Fatalf("row %d = (%s,%s), want (%s,%s)",
 				i, gotKey, gotCount, want[i][0], want[i][1])
 		}

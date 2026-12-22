@@ -189,10 +189,19 @@ func (r *distributedViewRegistry) createView(stmt *sqlast.CreateViewStmt, hasTab
 	if stmt.QuerySQL == "" {
 		return ErrMalformedRequest
 	}
+	newOutputs := selectOutputNames(stmt.QuerySQL, stmt.Columns)
+	if exists && stmt.OrReplace && !prev.Materialized {
+		if oldOutputs := viewOutputNames(prev); len(oldOutputs) != 0 && len(newOutputs) != 0 {
+			if err := driver.CheckViewReplaceColumns(stmt.Name, oldOutputs, newOutputs); err != nil {
+				return err
+			}
+		}
+	}
 	info := driver.ViewInfo{
 		Name:    stmt.Name,
 		Query:   stmt.QuerySQL,
 		Columns: slices.Clone(stmt.Columns),
+		Outputs: slices.Clone(newOutputs),
 	}
 	r.views[stmt.Name] = info
 	err := r.saveLocked(context.Background())
@@ -223,12 +232,171 @@ func (r *distributedViewRegistry) dropView(stmt *sqlast.DropViewStmt, hasTable f
 		}
 		return fmt.Errorf("%w: %q", driver.ErrViewNotFound, stmt.Name)
 	}
+	if dep, isMat := firstDependentViewInMap(r.views, stmt.Name); dep != "" {
+		kind := "view"
+		if isMat {
+			kind = "materialized view"
+		}
+		return fmt.Errorf("%w: view %q is required by %s %q; DROP dependent views first", driver.ErrDependentObjects, stmt.Name, kind, dep)
+	}
 	delete(r.views, stmt.Name)
 	err := r.saveLocked(context.Background())
 	if err != nil {
 		r.views[stmt.Name] = prev
 	}
 	return err
+}
+
+// viewOutputNames returns the output column names of info, parsing its query
+// when older catalog entries did not persist Outputs.
+func viewOutputNames(info driver.ViewInfo) []string {
+	if len(info.Outputs) != 0 {
+		return info.Outputs
+	}
+	return selectOutputNames(info.Query, info.Columns)
+}
+
+func selectOutputNames(querySQL string, columns []string) []string {
+	if len(columns) != 0 {
+		return columns
+	}
+	sel, err := sqlast.Parse(querySQL)
+	if err != nil || sel == nil || sel.Set != nil {
+		return nil
+	}
+	out := make([]string, len(sel.Columns))
+	for i := range sel.Columns {
+		col := &sel.Columns[i]
+		if col.Alias != "" {
+			out[i] = col.Alias
+			continue
+		}
+		if col.Agg != sqlast.AggNone || col.Window != nil || col.Scalar != nil || col.Path == nil {
+			return nil
+		}
+		segs := col.Path.Segments
+		if len(segs) == 0 || segs[len(segs)-1].IsIndex {
+			return nil
+		}
+		out[i] = segs[len(segs)-1].Key
+	}
+	return out
+}
+
+// firstDependentViewInMap returns the lexicographically first view (ordinary or
+// materialized) that directly references target.
+func firstDependentViewInMap(views map[string]driver.ViewInfo, target string) (string, bool) {
+	var best string
+	var bestMat bool
+	for _, info := range views {
+		if info.Name == target {
+			continue
+		}
+		read, err := sqlast.Parse(info.Query)
+		if err != nil || !slices.Contains(coordinatorPhysicalTables(read), target) {
+			continue
+		}
+		if best == "" || info.Name < best {
+			best, bestMat = info.Name, info.Materialized
+		}
+	}
+	return best, bestMat
+}
+
+// dependentOrdinaryViewsInMap returns all ordinary views that transitively
+// depend on target, plus the first dependent materialized view if any.
+func dependentOrdinaryViewsInMap(views map[string]driver.ViewInfo, target string) ([]string, string) {
+	var out []string
+	var seen map[string]bool
+	var matDep string
+	for _, info := range views {
+		if info.Name == target {
+			continue
+		}
+		read, err := sqlast.Parse(info.Query)
+		if err != nil || !slices.Contains(coordinatorPhysicalTables(read), target) {
+			continue
+		}
+		if info.Materialized {
+			if matDep == "" || info.Name < matDep {
+				matDep = info.Name
+			}
+			continue
+		}
+		if seen == nil {
+			seen = make(map[string]bool)
+		}
+		seen[info.Name] = true
+		out = append(out, info.Name)
+	}
+	for head := 0; head < len(out); head++ {
+		cur := out[head]
+		for _, info := range views {
+			if info.Name == target || seen[info.Name] {
+				continue
+			}
+			read, err := sqlast.Parse(info.Query)
+			if err != nil || !slices.Contains(coordinatorPhysicalTables(read), cur) {
+				continue
+			}
+			if info.Materialized {
+				if matDep == "" || info.Name < matDep {
+					matDep = info.Name
+				}
+				continue
+			}
+			seen[info.Name] = true
+			out = append(out, info.Name)
+		}
+	}
+	slices.Sort(out)
+	return out, matDep
+}
+
+func (r *distributedViewRegistry) firstDependentView(target string) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return firstDependentViewInMap(r.views, target)
+}
+
+func (r *distributedViewRegistry) firstDependentMatView(target string) string {
+	if r == nil {
+		return ""
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, mat := dependentOrdinaryViewsInMap(r.views, target)
+	return mat
+}
+
+func (r *distributedViewRegistry) dropDependentOrdinaryViews(ctx context.Context, target string) (bool, error) {
+	if r == nil {
+		return false, nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	deps, mat := dependentOrdinaryViewsInMap(r.views, target)
+	if mat != "" {
+		return false, fmt.Errorf("%w: table %q is required by materialized view %q; DROP dependent views first", driver.ErrDependentObjects, target, mat)
+	}
+	if len(deps) == 0 {
+		return false, nil
+	}
+	saved := make(map[string]driver.ViewInfo, len(deps))
+	for _, name := range deps {
+		saved[name] = r.views[name]
+		delete(r.views, name)
+	}
+	if err := r.saveLocked(ctx); err != nil {
+		for name, info := range saved {
+			r.views[name] = info
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // applyCatalog installs the views a newer catalog head lists: set replaces
