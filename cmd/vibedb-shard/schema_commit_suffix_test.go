@@ -11,6 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
+	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -97,6 +98,46 @@ func (o *scriptedSchemaOwner) commit(data []byte) {
 	}
 }
 
+// checkpoint moves the start of the log to the applied state and reopens the
+// store.
+func (o *scriptedSchemaOwner) checkpoint(f *rf3NodeRecoveryFixture) {
+	o.t.Helper()
+	preparation, err := o.apply.CaptureWALBase(sqldriver.WALBaseCaptureOptions{Workspace: make([]byte, 8<<20)})
+	if err != nil {
+		o.t.Fatal(err)
+	}
+	base, err := preparation.SnapshotBase()
+	if err != nil {
+		o.t.Fatal(err)
+	}
+	sequencer, err := raftstore.NewNodeSubmissionSequencer(f.store, 8)
+	if err != nil {
+		o.t.Fatal(err)
+	}
+	var checkpoint raftstore.Submission
+	if err = checkpoint.Initialize(); err == nil {
+		err = checkpoint.PrepareCheckpoint(1, base)
+	}
+	if err == nil {
+		_, err = sequencer.TrySubmit(&checkpoint)
+	}
+	if err == nil {
+		_, err = checkpoint.Wait()
+	}
+	if err = errors.Join(err, sequencer.Close(), o.apply.Close(), o.db.Close()); err != nil {
+		o.t.Fatal(err)
+	}
+	f.reopen(o.t)
+	o.log, _ = f.store.GroupByID(o.identity.Group.GroupID)
+	_, _, o.db, o.apply, err = openRF3RetainedApply(f.paths[0], o.log, f.bases[0], f.applies[0])
+	if err != nil {
+		o.t.Fatal(err)
+	}
+	if first, err := o.log.FirstIndex(); err != nil || first != o.apply.Applied()+1 {
+		o.t.Fatalf("log starts at %d after a checkpoint at %d: %v", first, o.apply.Applied(), err)
+	}
+}
+
 func (o *scriptedSchemaOwner) ProposeSchemaTransition(_ context.Context, _ raftservice.ServingFence, raw []byte) error {
 	err := o.propose(o, raw)
 	o.committed = err == nil
@@ -140,8 +181,15 @@ func TestRF3SchemaActivationFindsItsCommit(t *testing.T) {
 		propose func(o *scriptedSchemaOwner, raw []byte) error
 		// stopped is whether the activation itself is interrupted.
 		stopped bool
-		want    int
+		// checkpointed is whether a checkpoint already cut the log, so that
+		// it no longer starts at the static bootstrap.
+		checkpointed bool
+		want         int
 	}{
+		{name: "after a checkpoint", want: published, checkpointed: true, propose: func(o *scriptedSchemaOwner, raw []byte) error {
+			o.commit(raw)
+			return nil
+		}},
 		{name: "leader change", want: published, propose: func(o *scriptedSchemaOwner, raw []byte) error {
 			o.commit(nil)
 			o.commit(raw)
@@ -216,6 +264,11 @@ func TestRF3SchemaActivationFindsItsCommit(t *testing.T) {
 			base := &dynamicSchemaOwner{log: log, db: db, apply: apply, identity: dynamicSchemaIdentity(t, apply, 1)}
 			owner := &scriptedSchemaOwner{dynamicSchemaOwner: base, t: t, term: 2, propose: test.propose}
 			t.Cleanup(func() { _ = owner.apply.Close(); _ = owner.db.Close() })
+			if test.checkpointed {
+				owner.commit(nil)
+				owner.checkpoint(f)
+				log, apply = owner.log, owner.apply
+			}
 			activator, err := newRF3SchemaActivator(owner, nil, nil)
 			if err != nil {
 				t.Fatal(err)
