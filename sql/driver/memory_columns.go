@@ -324,6 +324,7 @@ func (m *memoryRows) replaceInteger(row int, name string, old, doc []byte) bool 
 		return false
 	}
 	m.heap = nil
+	m.moveUnique(row, old, doc)
 	field.set(row, uint64(n<<1)^uint64(n>>63))
 	return true
 }
@@ -375,5 +376,6 @@ func (m *memoryRows) unpack() {
 		doc = m.columns.appendDocument(doc[:0], i, m.first)
 		out.insert(byteview.String(key), doc)
 	}
+	out.unique = m.unique // every row kept its position
 	*m = out
 }
