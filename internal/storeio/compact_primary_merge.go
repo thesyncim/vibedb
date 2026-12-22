@@ -81,6 +81,34 @@ func (b *UnifiedPrimaryLeafBuilder) loadMerge(base *CompactPrimaryStripeView, ch
 	if err := b.decodeMergeColumns(base); err != nil {
 		return err
 	}
+	hasRaw := false
+	if !b.opaqueValues {
+		for shape := range base.shapeCount {
+			if entry, ok := base.shapeEntry(shape); ok && entry.template.holes == 1 && len(entry.template.static) == 0 {
+				hasRaw = true
+				break
+			}
+		}
+	}
+	var rawBuf []byte
+	var rawSlices [][]byte
+	if hasRaw {
+		rawSlices = make([][]byte, len(m.source))
+		for at, source := range m.source {
+			if source < 0 || base.IsOverflow(int(source)) {
+				continue
+			}
+			stored := int(m.shapeOf[source])
+			entry, ok := base.shapeEntry(stored)
+			if !ok || entry.template.holes != 1 || len(entry.template.static) != 0 {
+				continue
+			}
+			span := b.spans[int(m.first[stored])+int(m.ordinal[source])]
+			start := len(rawBuf)
+			rawBuf = append(rawBuf, b.heap[span.Start:span.End]...)
+			rawSlices[at] = rawBuf[start:]
+		}
+	}
 	for at, source := range m.source {
 		if source < 0 {
 			if err := b.extractRow(at, len(m.source)); err != nil {
@@ -90,6 +118,13 @@ func (b *UnifiedPrimaryLeafBuilder) loadMerge(base *CompactPrimaryStripeView, ch
 		}
 		if base.IsOverflow(int(source)) {
 			b.rows = append(b.rows, unifiedPrimaryLeafRow{heapOff: -1, shape: -1})
+			continue
+		}
+		if hasRaw && rawSlices[at] != nil {
+			b.records[at].Value.Inline = rawSlices[at]
+			if err := b.extractRow(at, len(m.source)); err != nil {
+				return err
+			}
 			continue
 		}
 		stored := int(m.shapeOf[source])
@@ -107,7 +142,7 @@ func (b *UnifiedPrimaryLeafBuilder) loadMerge(base *CompactPrimaryStripeView, ch
 	}
 	// The spans of a stored row address the whole heap, which stops growing here.
 	for at, source := range m.source {
-		if source >= 0 && b.rows[at].shape >= 0 {
+		if source >= 0 && b.rows[at].shape >= 0 && (!hasRaw || rawSlices[at] == nil) {
 			b.rows[at].length = int32(len(b.heap))
 		}
 	}

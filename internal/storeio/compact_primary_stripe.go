@@ -34,6 +34,10 @@ type compactPrimaryBuildScratch struct {
 	patchStreams []byte
 	shapeDeltas  []int
 	stamp        compactPrimaryStampScratch
+	shapeRemap   []int32
+	shapeRaw     []bool
+	rawDocs      []byte
+	rawEnds      []uint32
 }
 
 type compactPrimaryReplacementPatch struct {
@@ -164,46 +168,136 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 		}
 	}
 	hasOverflow := overflowCount != 0
-	shapeWidth := 0
-	if hasOverflow {
-		shapeWidth = bits.Len(uint(shapeCount))
-	} else if shapeCount != 0 {
-		shapeWidth = bits.Len(uint(shapeCount - 1))
-	}
-	shapeCodeBytes := (rowCount*shapeWidth + 7) / 8
-	restarts := (rowCount + compactStreamRestart - 1) / compactStreamRestart
-	rankBytes64 := uint64(restarts) * uint64(shapeCount) * 2
-	if rankBytes64 > uint64(^uint32(0)) {
-		return nil, fmt.Errorf("%w: compact stripe rank checkpoints", ErrInvalidWrite)
-	}
-	rankBytes := int(rankBytes64)
-
 	scratch := &builder.compact
 	scratch.counts = slices.Grow(scratch.counts[:0], shapeCount)[:shapeCount]
 	clear(scratch.counts)
 	counts := scratch.counts
-	scratch.shapeCodes = slices.Grow(scratch.shapeCodes[:0], shapeCodeBytes)[:shapeCodeBytes]
-	clear(scratch.shapeCodes)
-	shapeCodes := scratch.shapeCodes
 	for row := range rowCount {
 		shape := int(builder.rows[row].shape)
 		if shape < 0 {
 			if _, overflow := builder.overflowAt(row); !overflow {
 				return nil, fmt.Errorf("%w: compact stripe row shape", ErrInvalidWrite)
 			}
-			compactPutBits(shapeCodes, row*shapeWidth, shapeWidth, uint64(shapeCount))
 			continue
 		}
 		if shape >= shapeCount {
 			return nil, fmt.Errorf("%w: compact stripe row shape", ErrInvalidWrite)
 		}
+		counts[shape]++
+	}
+	restarts := (rowCount + compactStreamRestart - 1) / compactStreamRestart
+	// Collapse singleton JSON shapes into one shared empty-template 1-hole
+	// shape when doing so saves bytes over per-shape headers, templates, rank
+	// entries, and stream headers.
+	outShapeCount := shapeCount
+	sharedRawOut := -1
+	remapped := false
+	scratch.shapeRemap = scratch.shapeRemap[:0]
+	scratch.shapeRaw = scratch.shapeRaw[:0]
+	if !builder.opaqueValues && shapeCount > 1 {
+		existingRaw := -1
+		eligible := 0
+		saved := 0
+		for shape := range shapeCount {
+			if counts[shape] == 0 {
+				continue
+			}
+			plan := &builder.shapes[shape]
+			if plan.holes == 1 && plan.staticBytes == 0 {
+				existingRaw = shape
+				continue
+			}
+			if counts[shape] != 1 {
+				continue
+			}
+			dedicated := 4 + compactPrimaryShapeHeader + (8 + (plan.holes+1)*4) +
+				2*restarts + compactStreamHeader*plan.holes
+			if dedicated > 2 {
+				eligible++
+				saved += dedicated - 2
+			}
+		}
+		sharedFixed := 4 + compactPrimaryShapeHeader + 16 + 2*restarts + compactStreamHeader
+		if existingRaw >= 0 {
+			sharedFixed = 0
+		}
+		if (eligible >= 2 || existingRaw >= 0 && eligible > 0) && saved > sharedFixed {
+			remapped = true
+			scratch.shapeRemap = slices.Grow(scratch.shapeRemap[:0], shapeCount)[:shapeCount]
+			scratch.shapeRaw = slices.Grow(scratch.shapeRaw[:0], shapeCount)[:shapeCount]
+			clear(scratch.shapeRaw)
+			out := 0
+			for shape := range shapeCount {
+				if counts[shape] == 0 {
+					scratch.shapeRemap[shape] = -1
+					continue
+				}
+				plan := &builder.shapes[shape]
+				isRaw := plan.holes == 1 && plan.staticBytes == 0
+				if !isRaw && counts[shape] == 1 {
+					dedicated := 4 + compactPrimaryShapeHeader + (8 + (plan.holes+1)*4) +
+						2*restarts + compactStreamHeader*plan.holes
+					if dedicated > 2 {
+						isRaw = true
+					}
+				}
+				if isRaw {
+					if sharedRawOut < 0 {
+						sharedRawOut = out
+						scratch.shapeRaw[out] = true
+						out++
+					}
+					scratch.shapeRemap[shape] = int32(sharedRawOut)
+					continue
+				}
+				scratch.shapeRemap[shape] = int32(out)
+				out++
+			}
+			outShapeCount = out
+			if existingRaw < 0 && sharedRawOut >= 0 && sharedRawOut >= len(scratch.shapeRaw) {
+				scratch.shapeRaw = append(scratch.shapeRaw, true)
+			}
+		}
+	}
+	shapeWidth := 0
+	if hasOverflow {
+		shapeWidth = bits.Len(uint(outShapeCount))
+	} else if outShapeCount != 0 {
+		shapeWidth = bits.Len(uint(outShapeCount - 1))
+	}
+	shapeCodeBytes := (rowCount*shapeWidth + 7) / 8
+	rankBytes64 := uint64(restarts) * uint64(outShapeCount) * 2
+	if rankBytes64 > uint64(^uint32(0)) {
+		return nil, fmt.Errorf("%w: compact stripe rank checkpoints", ErrInvalidWrite)
+	}
+	rankBytes := int(rankBytes64)
+
+	rowOutShape := func(row int) int {
+		shape := int(builder.rows[row].shape)
+		if shape < 0 || !remapped {
+			return shape
+		}
+		return int(scratch.shapeRemap[shape])
+	}
+	scratch.counts = slices.Grow(scratch.counts[:0], outShapeCount)[:outShapeCount]
+	clear(scratch.counts)
+	counts = scratch.counts
+	scratch.shapeCodes = slices.Grow(scratch.shapeCodes[:0], shapeCodeBytes)[:shapeCodeBytes]
+	clear(scratch.shapeCodes)
+	shapeCodes := scratch.shapeCodes
+	for row := range rowCount {
+		shape := rowOutShape(row)
+		if shape < 0 {
+			compactPutBits(shapeCodes, row*shapeWidth, shapeWidth, uint64(outShapeCount))
+			continue
+		}
 		compactPutBits(shapeCodes, row*shapeWidth, shapeWidth, uint64(shape))
 		counts[shape]++
 	}
-	scratch.shapeEnds = slices.Grow(scratch.shapeEnds[:0], shapeCount)[:shapeCount]
+	scratch.shapeEnds = slices.Grow(scratch.shapeEnds[:0], outShapeCount)[:outShapeCount]
 	shapeEnds := scratch.shapeEnds
 	rowsWithShape := uint16(0)
-	for shape := range shapeCount {
+	for shape := range outShapeCount {
 		rowsWithShape += counts[shape]
 		shapeEnds[shape] = rowsWithShape
 	}
@@ -211,7 +305,7 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 		scratch.shapeOrder[:0], int(rowsWithShape),
 	)[:rowsWithShape]
 	shapeOrder := scratch.shapeOrder
-	for shape := range shapeCount {
+	for shape := range outShapeCount {
 		if shape == 0 {
 			counts[shape] = 0
 		} else {
@@ -219,7 +313,7 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 		}
 	}
 	for row := range rowCount {
-		shape := int(builder.rows[row].shape)
+		shape := rowOutShape(row)
 		if shape >= 0 {
 			shapeOrder[counts[shape]] = uint16(row)
 			counts[shape]++
@@ -234,13 +328,13 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 		keys[row] = builder.keyAt(row)
 	}
 
-	headerBytes := compactPrimaryHeaderBytes + 4*shapeCount
+	headerBytes := compactPrimaryHeaderBytes + 4*outShapeCount
 	scratch.payload = slices.Grow(scratch.payload[:0], headerBytes)[:headerBytes]
 	clear(scratch.payload)
 	payload := scratch.payload
 	copy(payload, compactPrimaryMagic)
 	binary.LittleEndian.PutUint32(payload[4:], uint32(rowCount))
-	binary.LittleEndian.PutUint16(payload[8:], uint16(shapeCount))
+	binary.LittleEndian.PutUint16(payload[8:], uint16(outShapeCount))
 	payload[10] = byte(shapeWidth)
 	if hasOverflow {
 		payload[11] = compactPrimaryHasOverflow
@@ -307,7 +401,7 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 
 	clear(scratch.counts)
 	for block := 0; block < restarts; block++ {
-		for shape := range shapeCount {
+		for shape := range outShapeCount {
 			var encoded [2]byte
 			binary.LittleEndian.PutUint16(encoded[:], counts[shape])
 			payload = append(payload, encoded[:]...)
@@ -316,22 +410,75 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 		last := min(first+compactStreamRestart, rowCount)
 		for row := first; row < last; row++ {
 			shape := int(compactReadBits(shapeCodes, row*shapeWidth, shapeWidth))
-			if shape < shapeCount {
+			if shape < outShapeCount {
 				counts[shape]++
 			}
 		}
 	}
 
 	shapeDataStart := len(payload)
-	for shape := range shapeCount {
+	for outShape := range outShapeCount {
 		shapeStart := uint16(0)
-		if shape != 0 {
-			shapeStart = shapeEnds[shape-1]
+		if outShape != 0 {
+			shapeStart = shapeEnds[outShape-1]
 		}
-		shapeRows := shapeOrder[shapeStart:shapeEnds[shape]]
+		shapeRows := shapeOrder[shapeStart:shapeEnds[outShape]]
 		entryStart := len(payload)
 		payload = append(payload, make([]byte, compactPrimaryShapeHeader)...)
-		plan := &builder.shapes[shape]
+		if remapped && scratch.shapeRaw[outShape] {
+			binary.LittleEndian.PutUint32(payload[entryStart:], uint32(len(shapeRows)))
+			binary.LittleEndian.PutUint16(payload[entryStart+4:], 1)
+			templateStart := len(payload)
+			payload = append(payload, make([]byte, 8+2*4)...)
+			binary.LittleEndian.PutUint16(payload[templateStart:], 1)
+			binary.LittleEndian.PutUint32(payload[entryStart+8:], 16)
+			streamsStart := len(payload)
+			scratch.rawDocs = scratch.rawDocs[:0]
+			scratch.rawEnds = slices.Grow(scratch.rawEnds[:0], len(shapeRows))[:0]
+			for _, encodedRow := range shapeRows {
+				rowIndex := int(encodedRow)
+				row := &builder.rows[rowIndex]
+				origPlan := &builder.shapes[row.shape]
+				if origPlan.template != nil {
+					scratch.rawDocs = appendCanonicalFromTemplate(
+						scratch.rawDocs, origPlan.template, builder.heap, builder.spans[row.spanStart:row.spanEnd],
+					)
+				} else if origPlan.holes == 1 && origPlan.staticBytes == 0 {
+					span := builder.spans[row.spanStart]
+					canonical := builder.canonicalOf(rowIndex)
+					scratch.rawDocs = append(scratch.rawDocs, canonical[span.Start:span.End]...)
+				} else {
+					scratch.rawDocs = append(scratch.rawDocs, builder.canonicalOf(rowIndex)...)
+				}
+				scratch.rawEnds = append(scratch.rawEnds, uint32(len(scratch.rawDocs)))
+			}
+			scratch.streamValues = slices.Grow(
+				scratch.streamValues[:0], len(shapeRows),
+			)[:len(shapeRows)]
+			values := scratch.streamValues
+			prev := uint32(0)
+			for ordinal, end := range scratch.rawEnds {
+				values[ordinal] = scratch.rawDocs[prev:end]
+				prev = end
+			}
+			stream := scratch.stream.encodeShape(values, shapeRows, rowCount)
+			payload, err = stream.appendBinary(payload)
+			if err != nil {
+				return nil, err
+			}
+			binary.LittleEndian.PutUint32(
+				payload[entryStart+12:], uint32(len(payload)-streamsStart),
+			)
+			binary.LittleEndian.PutUint32(
+				payload[compactPrimaryHeaderBytes+outShape*4:], uint32(len(payload)-shapeDataStart),
+			)
+			continue
+		}
+		origShape := outShape
+		if remapped {
+			origShape = int(builder.rows[shapeRows[0]].shape)
+		}
+		plan := &builder.shapes[origShape]
 		binary.LittleEndian.PutUint32(payload[entryStart:], uint32(len(shapeRows)))
 		binary.LittleEndian.PutUint16(payload[entryStart+4:], uint16(plan.holes))
 
@@ -373,7 +520,7 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 			payload[entryStart+12:], uint32(len(payload)-streamsStart),
 		)
 		binary.LittleEndian.PutUint32(
-			payload[compactPrimaryHeaderBytes+shape*4:], uint32(len(payload)-shapeDataStart),
+			payload[compactPrimaryHeaderBytes+outShape*4:], uint32(len(payload)-shapeDataStart),
 		)
 	}
 	shapeBytes := len(payload) - shapeDataStart
@@ -396,6 +543,21 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 	}
 	scratch.payload = payload
 	return payload, nil
+}
+
+func appendCanonicalFromTemplate(dst, template, heap []byte, spans []UnifiedTokenSpan) []byte {
+	holes := int(binary.LittleEndian.Uint16(template))
+	ends := template[8 : 8+(holes+1)*4]
+	static := template[8+(holes+1)*4:]
+	prev := uint32(0)
+	for i := range holes {
+		end := binary.LittleEndian.Uint32(ends[i*4:])
+		dst = append(dst, static[prev:end]...)
+		dst = append(dst, heap[spans[i].Start:spans[i].End]...)
+		prev = end
+	}
+	end := binary.LittleEndian.Uint32(ends[holes*4:])
+	return append(dst, static[prev:end]...)
 }
 
 func appendCompactPrimaryTemplate(
