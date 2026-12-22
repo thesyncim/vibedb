@@ -89,6 +89,7 @@ type PassthroughBlockScratch struct {
 	entries [][][]byte
 	data    [][]byte
 	spans   [][]storeio.ColumnSpan
+	nulls   [][]uint64
 }
 
 // Release drops borrowed references into wire buffers while keeping capacity.
@@ -107,15 +108,25 @@ type PassthroughDecoder struct {
 	// MaxBytes, when positive, refuses frames whose body exceeds MaxBytes.
 	MaxBytes int
 
-	rows int
-	cols []storeio.RawStreamView
+	rows          int
+	numCols       int
+	multiShape    bool
+	shapeCount    int
+	shapeWidth    uint8
+	shapeCodes    []byte
+	shapeRows     []int
+	shapeSeen     []int
+	cols          []storeio.RawStreamView
+	colMaskModes  []storeio.RawColMaskMode
+	colMasks      [][]byte
+	filterScratch []uint32
 }
 
 // Rows returns the row count of the last decoded frame.
 func (d *PassthroughDecoder) Rows() int { return d.rows }
 
 // Columns returns the column count of the last decoded frame.
-func (d *PassthroughDecoder) Columns() int { return len(d.cols) }
+func (d *PassthroughDecoder) Columns() int { return d.numCols }
 
 // Column returns the validated RawStreamView for column col.
 func (d *PassthroughDecoder) Column(col int) *storeio.RawStreamView { return &d.cols[col] }
@@ -126,16 +137,30 @@ func (d *PassthroughDecoder) Release() {
 	for i := range d.cols {
 		d.cols[i].Clear()
 	}
+	clear(d.colMasks[:len(d.colMasks)])
 	d.rows = 0
+	d.numCols = 0
+	d.multiShape = false
+	d.shapeCount = 0
+	d.shapeWidth = 0
+	d.shapeCodes = nil
+	d.shapeRows = d.shapeRows[:0]
+	d.shapeSeen = d.shapeSeen[:0]
 	d.cols = d.cols[:0]
+	d.colMaskModes = d.colMaskModes[:0]
+	d.colMasks = d.colMasks[:0]
 }
 
 // Decode validates the passthrough frame at the front of src (magic, version,
 // flags, bounds, CRC32C, and full per-column stream validation) and returns
 // the bytes after it. Fails closed on any corruption or truncation.
 func (d *PassthroughDecoder) Decode(src []byte) ([]byte, error) {
-	if len(src) < passthroughHdrLen || !IsPassthrough(src) ||
-		src[4] != passthroughVersion || src[5] != 0 {
+	if len(src) < passthroughHdrLen || !IsPassthrough(src) || src[4] != passthroughVersion {
+		d.Release()
+		return nil, ErrCorrupt
+	}
+	flags := src[5]
+	if flags != 0 && flags != passthroughFlagMasked && flags != passthroughFlagMultiShape {
 		d.Release()
 		return nil, ErrCorrupt
 	}
@@ -154,11 +179,19 @@ func (d *PassthroughDecoder) Decode(src []byte) ([]byte, error) {
 		d.Release()
 		return nil, ErrCorrupt
 	}
-	if cap(d.cols) < ncols {
-		d.cols = make([]storeio.RawStreamView, ncols)
-	} else {
-		d.cols = d.cols[:ncols]
+	switch flags {
+	case passthroughFlagMasked:
+		if err := d.decodeMasked(body, ncols, int(rows)); err != nil {
+			return nil, err
+		}
+		return src[passthroughHdrLen+int(bodyLen):], nil
+	case passthroughFlagMultiShape:
+		if err := d.decodeMultiShape(body, ncols, int(rows)); err != nil {
+			return nil, err
+		}
+		return src[passthroughHdrLen+int(bodyLen):], nil
 	}
+	d.growCols(ncols, false)
 	pos := 0
 	for i := range ncols {
 		if pos+passthroughColHdr > len(body) {
@@ -185,6 +218,9 @@ func (d *PassthroughDecoder) Decode(src []byte) ([]byte, error) {
 		return nil, ErrCorrupt
 	}
 	d.rows = int(rows)
+	d.numCols = ncols
+	d.multiShape = false
+	d.shapeCount = 1
 	return src[passthroughHdrLen+int(bodyLen):], nil
 }
 
@@ -213,6 +249,9 @@ func (d *PassthroughDecoder) DecodeColumnRow(col, row int, dst []byte) ([]byte, 
 // DecodeToBlocks decodes every column in the last frame into storeio.ColumnBlock
 // values reusing caller-owned ws (zero allocs warm).
 func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *PassthroughBlockScratch) ([]storeio.ColumnBlock, error) {
+	if d.multiShape {
+		return nil, ErrCorrupt
+	}
 	ncols := len(d.cols)
 	if cap(dst) < ncols {
 		dst = make([]storeio.ColumnBlock, ncols)
@@ -224,8 +263,45 @@ func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *Passt
 		ws.entries = make([][][]byte, ncols)
 		ws.data = make([][]byte, ncols)
 		ws.spans = make([][]storeio.ColumnSpan, ncols)
+		ws.nulls = make([][]uint64, ncols)
 	}
+	masked := len(d.colMaskModes) != 0
 	for i := range ncols {
+		if masked && d.colMaskModes[i] == storeio.RawColAbsent {
+			dst[i] = storeio.ColumnBlock{Kind: storeio.ColumnBlockMissing}
+			continue
+		}
+		var nulls []uint64
+		count := d.rows
+		if masked && d.colMaskModes[i] == storeio.RawColMasked {
+			count = d.cols[i].Rows()
+			mask := d.colMasks[i]
+			words := (d.rows + 63) / 64
+			if cap(ws.nulls[i]) < words {
+				nulls = make([]uint64, words)
+			} else {
+				nulls = ws.nulls[i][:words]
+			}
+			for w := range words {
+				var present uint64
+				off := w * 8
+				if off+8 <= len(mask) {
+					present = binary.LittleEndian.Uint64(mask[off:])
+				} else {
+					for j := off; j < len(mask); j++ {
+						present |= uint64(mask[j]) << uint((j-off)*8)
+					}
+				}
+				inv := ^present
+				if w == words-1 {
+					if rem := uint(d.rows & 63); rem != 0 {
+						inv &= (uint64(1) << rem) - 1
+					}
+				}
+				nulls[w] = inv
+			}
+			ws.nulls[i] = nulls
+		}
 		c := &d.cols[i]
 		switch c.Kind() {
 		case storeio.RawStreamFOR, storeio.RawStreamDelta, storeio.RawStreamDeltaPack,
@@ -237,7 +313,8 @@ func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *Passt
 			ws.ints[i] = ints
 			dst[i] = storeio.ColumnBlock{
 				Kind:  storeio.ColumnBlockInts,
-				Count: d.rows,
+				Nulls: nulls,
+				Count: count,
 				Ints:  ints,
 			}
 		case storeio.RawStreamDictionary:
@@ -253,19 +330,20 @@ func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *Passt
 			ws.ints[i] = codes
 			dst[i] = storeio.ColumnBlock{
 				Kind:    storeio.ColumnBlockDict,
-				Count:   d.rows,
+				Nulls:   nulls,
+				Count:   count,
 				Codes:   codes,
 				Entries: entries,
 			}
 		case storeio.RawStreamStructural:
 			data := ws.data[i][:0]
 			var spans []storeio.ColumnSpan
-			if cap(ws.spans[i]) < d.rows {
-				spans = make([]storeio.ColumnSpan, d.rows)
+			if cap(ws.spans[i]) < count {
+				spans = make([]storeio.ColumnSpan, count)
 			} else {
-				spans = ws.spans[i][:d.rows]
+				spans = ws.spans[i][:count]
 			}
-			for row := range d.rows {
+			for row := range count {
 				start := len(data)
 				var ok bool
 				if data, ok = c.AppendRow(data, row); !ok {
@@ -277,7 +355,8 @@ func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *Passt
 			ws.spans[i] = spans
 			dst[i] = storeio.ColumnBlock{
 				Kind:  storeio.ColumnBlockJSON,
-				Count: d.rows,
+				Nulls: nulls,
+				Count: count,
 				Data:  data,
 				Spans: spans,
 			}
