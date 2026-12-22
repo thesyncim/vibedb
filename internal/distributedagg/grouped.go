@@ -18,7 +18,7 @@ type outputArena struct {
 
 func (a *outputArena) reserve(need int) int {
 	if cap(a.current)-len(a.current) < need {
-		size := max(4<<10, 2*cap(a.current))
+		size := max(256, 2*cap(a.current))
 		if size > 64<<10 {
 			size = 64 << 10
 		}
@@ -95,6 +95,10 @@ type Merger struct {
 	groups        groupTable
 	numberScratch []byte
 	input         [][]queryengine.Cell // the columns Add is reading
+	inputBuf      [8][]queryengine.Cell
+	oneTag        [4][1]uint8
+	oneNum        [4][1]int64
+	oneTxt        [4][1][]byte
 	owned         outputArena
 	output        outputArena
 	retained      uint64
@@ -107,7 +111,13 @@ func NewMerger(kinds []Kind, groupKeys []uint16, maxBytes uint64) (*Merger, erro
 	if len(kinds) == 0 || len(groupKeys) == 0 || maxBytes == 0 {
 		return nil, fmt.Errorf("%w: grouped program has no columns, keys, or memory bound", ErrAggregate)
 	}
-	seen := make([]bool, len(kinds))
+	var seenBuf [32]bool
+	seen := seenBuf[:0]
+	if len(kinds) <= len(seenBuf) {
+		seen = seenBuf[:len(kinds)]
+	} else {
+		seen = make([]bool, len(kinds))
+	}
 	for _, column := range groupKeys {
 		if int(column) >= len(kinds) || seen[column] || kinds[column] != None {
 			return nil, fmt.Errorf("%w: grouped key program is invalid", ErrAggregate)
@@ -189,20 +199,44 @@ func (m *Merger) Add(rows *colwire.Rows) (int, error) {
 	if m == nil || rows.Columns() != len(m.kinds) {
 		return 0, fmt.Errorf("%w: grouped row width is invalid", ErrAggregate)
 	}
-	m.input = m.input[:0]
+	if m.input == nil && len(m.kinds) <= len(m.inputBuf) {
+		m.input = m.inputBuf[:0]
+	} else {
+		m.input = m.input[:0]
+	}
 	for column := range m.kinds {
 		m.input = append(m.input, rows.Column(column))
 	}
 	defer clear(m.input)
 	n, err := rows.Len(), error(nil)
-	m.groups.begin(n)
+	skipHash := m.groups.n == 0 && n == 1 && len(m.groups.slots) == 0 && len(m.groupKeys) <= 4
+	if !skipHash {
+		m.groups.begin(n)
+	}
 	for k, column := range m.groupKeys {
+		if skipHash {
+			page := &m.groups.page[k]
+			page.tags, page.nums, page.texts = m.oneTag[k][:1], m.oneNum[k][:1], m.oneTxt[k][:0]
+			cell := &m.input[column][0]
+			if v, ok := cell.Int64(); ok {
+				page.tags[0], page.nums[0] = tagNumber, v
+			} else if !m.groups.loadCell(page, 0, cell) {
+				n, err = 0, fmt.Errorf("%w: group key column %d is not valid JSON", ErrAggregate, column)
+			}
+			continue
+		}
 		if read := m.groups.load(k, m.input[column][:n]); read < n {
 			n, err = read, fmt.Errorf("%w: group key column %d is not valid JSON", ErrAggregate, column)
 		}
 	}
 	if found, failed := m.groups.find(n, m.addGroup); failed != nil {
 		n, err = found, failed
+	}
+	if skipHash {
+		for k := range m.groupKeys {
+			m.groups.page[k] = keyValues{}
+			m.oneTxt[k][0] = nil
+		}
 	}
 	for column := range m.kinds {
 		if read, failed := m.addColumn(column, m.groups.ids[:n]); failed != nil {

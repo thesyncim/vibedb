@@ -48,6 +48,7 @@ func AppendBlock(dst []byte, rows *colwire.Rows, maxBytes uint32) ([]byte, error
 var writers = sync.Pool{New: func() any {
 	// A block is one batch, so nothing is written before Finish.
 	return colwire.NewStreamWriter(0, colwire.StreamOptions{
+		Options:   colwire.Options{LZ4: true},
 		BatchRows: int(MaxBatchRows) + 1, Small: true,
 	})
 }}

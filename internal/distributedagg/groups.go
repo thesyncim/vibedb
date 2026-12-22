@@ -53,12 +53,15 @@ func (k *keyValues) setText(row int, tag uint8, text []byte) {
 // KeyPage reads the keys of a page of rows by column and hashes them. Keys that
 // GROUP BY takes for equal hash alike.
 type KeyPage struct {
-	page   []keyValues
-	hashes []uint64
-	spell  []byte
-	coder  queryengine.JSONGroupKeyEncoder
-	salt   uint64
-	seed   *maphash.Seed // nil for a hash that is the same in every process
+	page     []keyValues
+	hashes   []uint64
+	spell    []byte
+	coder    queryengine.JSONGroupKeyEncoder
+	salt     uint64
+	seed     *maphash.Seed // nil for a hash that is the same in every process
+	useLocal bool
+	seeded   bool
+	local    maphash.Seed
 }
 
 // Hashes returns the hash of the key columns of rows [from, from+n), the same
@@ -86,6 +89,13 @@ func (p *KeyPage) Release() {
 }
 
 func (p *KeyPage) hashText(text []byte) uint64 {
+	if p.useLocal {
+		if !p.seeded {
+			p.local = maphash.MakeSeed()
+			p.seeded = true
+		}
+		return maphash.Bytes(p.local, text)
+	}
 	if p.seed == nil {
 		return xxhash.Sum64(text)
 	}
@@ -99,12 +109,12 @@ type groupTable struct {
 	keys  []keyValues
 	n     int
 	ids   []uint32
+	idBuf [1]uint32
 }
 
 func newGroupTable(columns int) groupTable {
-	seed := maphash.MakeSeed()
 	return groupTable{
-		KeyPage: KeyPage{page: make([]keyValues, columns), seed: &seed, salt: maphash.Bytes(seed, nil)},
+		KeyPage: KeyPage{page: make([]keyValues, columns), salt: 0x517cc1b727220a95, useLocal: true},
 		keys:    make([]keyValues, columns),
 	}
 }
@@ -305,6 +315,24 @@ func (t *KeyPage) begin(n int) {
 // find fills ids for the page's first n rows. add is called before a row's key
 // becomes group t.n, and its error ends the page at that row.
 func (t *groupTable) find(n int, add func(row int) error) (int, error) {
+	// Wait to allocate the hash table until a second group arrives.
+	if t.n == 0 && n == 1 && len(t.slots) == 0 {
+		t.ids = t.idBuf[:1]
+		t.ids[0] = 0
+		if err := add(0); err != nil {
+			t.ids = nil
+			return 0, err
+		}
+		for k := range t.keys {
+			t.keys[k].append(&t.page[k], 0, 0)
+		}
+		t.n = 1
+		return 1, nil
+	}
+	if t.n > 0 && len(t.slots) == 0 {
+		t.grow(max(2*t.n, 64))
+		t.rehashKeys()
+	}
 	t.ids = slices.Grow(t.ids[:0], n)[:n]
 	single := len(t.keys) == 1
 	for row := range n {
@@ -368,6 +396,28 @@ func (k *keyValues) append(page *keyValues, row, id int) {
 		k.texts = append(k.texts, page.texts[row])
 	} else if len(k.texts) != 0 {
 		k.texts = append(k.texts, nil)
+	}
+}
+
+func (t *groupTable) rehashKeys() {
+	mask := uint64(len(t.slots) - 1)
+	for id := range t.n {
+		h := t.salt
+		for k := range t.keys {
+			kv := &t.keys[k]
+			tag := kv.tags[id]
+			h = mix(h, uint64(kv.nums[id])+uint64(tag-tagNumber)<<56)
+			if hasText(tag) {
+				h = mix(h, t.hashText(kv.texts[id]))
+			}
+		}
+		hash := h >> 32
+		for at := hash & mask; ; at = (at + 1) & mask {
+			if t.slots[at] == 0 {
+				t.slots[at] = hash<<32 | uint64(id+1)
+				break
+			}
+		}
 	}
 }
 
