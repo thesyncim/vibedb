@@ -12,6 +12,9 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
+// ErrExchangeProducer reports an exchange that can't be set up or finished.
+var ErrExchangeProducer = errors.New("gateway: exchange producer failed")
+
 // exchangeStage owns one mailbox partition on each routed target. The gateway
 // is only the lifecycle coordinator: producers can use the sink directly and
 // mailbox backpressure remains enforced by the destination worker.

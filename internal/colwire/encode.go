@@ -262,6 +262,10 @@ func (e *Encoder) Reset(columns int) {
 	e.bound = batchOverhead(columns)
 }
 
+// EmptyBound is [Encoder.Bound] of a batch without rows. A cell adds at most
+// its spelling and 13 bytes to it.
+func EmptyBound(columns int) int { return batchOverhead(columns) }
+
 func batchOverhead(columns int) int {
 	return batchHeader + 2*binary.MaxVarintLen64 + columns*columnOverhead
 }

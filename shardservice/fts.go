@@ -927,13 +927,13 @@ func finishFTSRows(resp *ShardResponse, cfg *FTSGlobalScoreRequest, scores []flo
 			if math.IsNaN(score) || math.IsInf(score, 0) {
 				score = 0
 			}
+			if n := int64(score); math.Abs(score) < 1<<53 && float64(n) == score {
+				cells[i] = query.Int64Cell(n)
+				continue
+			}
 			start := len(spelled)
 			spelled = strconv.AppendFloat(spelled, score, 'f', -1, 64)
-			cell, err := query.ParseJSONCell(spelled[start:len(spelled):len(spelled)])
-			if err != nil {
-				return classifyError(err)
-			}
-			cells[i] = cell
+			cells[i] = query.FloatSpellingCell(score, spelled[start:len(spelled):len(spelled)])
 		}
 		for _, col := range cfg.ScoreCols {
 			resp.Rows.SetColumn(int(col), cells)

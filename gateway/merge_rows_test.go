@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
@@ -9,11 +10,24 @@ import (
 func rowsOfJSON(cells [][]shardservice.Cell) colwire.Rows {
 	var rows colwire.Rows
 	for _, row := range cells {
-		if err := appendSpelledRow(&rows, row); err != nil {
-			panic(err)
+		typed := make([]query.Cell, len(row))
+		for i := range row {
+			typed[i] = cellOfJSON(row[i])
 		}
+		rows.AppendRow(typed...)
 	}
 	return rows
+}
+
+func cellOfJSON(cell shardservice.Cell) query.Cell {
+	if cell.Null {
+		return query.NullCell()
+	}
+	out, err := query.ParseJSONCell(cell.Bytes)
+	if err != nil {
+		panic(err)
+	}
+	return out
 }
 
 // cellsOf spells every row.

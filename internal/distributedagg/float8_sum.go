@@ -5,7 +5,6 @@ import (
 	"math"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/exchange"
 	queryengine "github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -19,11 +18,12 @@ type float8Sum struct {
 	set   bool
 }
 
-func (s *float8Sum) add(cell exchange.Cell) error {
-	if cell.Null {
+func (s *float8Sum) add(cell *queryengine.Cell) error {
+	if cell.IsNull() {
 		return nil
 	}
-	f, err := strconv.ParseFloat(byteview.String(trimJSONSpace(cell.Bytes)), 64)
+	var scratch [32]byte
+	f, err := strconv.ParseFloat(byteview.String(spelling(cell, scratch[:0])), 64)
 	if err != nil && !math.IsInf(f, 0) {
 		return fmt.Errorf("%w: float8 SUM state is not a number", ErrAggregate)
 	}

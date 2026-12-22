@@ -8,37 +8,8 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/exchange"
-	queryengine "github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
-
-var repartitionNullJSON = [...]byte{'n', 'u', 'l', 'l'}
-
-type repartitionPartitioner struct {
-	columns    []uint16
-	partitions uint32
-	key        []byte
-	encoder    queryengine.JSONGroupKeyEncoder
-}
-
-func (p *repartitionPartitioner) Partition(row []exchange.Cell) (uint32, error) {
-	p.key = p.key[:0]
-	for _, ordinal := range p.columns {
-		if int(ordinal) >= len(row) {
-			return 0, errBadRepartition
-		}
-		value := row[ordinal].Bytes
-		if row[ordinal].Null {
-			value = repartitionNullJSON[:]
-		}
-		var ok bool
-		p.key, ok = p.encoder.Append(p.key, value)
-		if !ok {
-			return 0, errBadRepartition
-		}
-	}
-	return exchange.PartitionForKey(p.key, p.partitions)
-}
 
 type repartitionPeerSink struct {
 	server  *Server

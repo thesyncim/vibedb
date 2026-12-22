@@ -7,11 +7,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedagg"
 	"github.com/thesyncim/vibedb/internal/exchange"
+	"github.com/thesyncim/vibedb/query"
 )
 
-func TestExchangeReduceLZ4CompressedBlocksWithPooledDecoder(t *testing.T) {
+func TestExchangeReduceSharesKeysAcrossBlocks(t *testing.T) {
 	srv := &Server{exchanges: exchange.NewRegistry(exchange.RegistryOptions{})}
 	t.Cleanup(srv.exchanges.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -43,34 +45,23 @@ func TestExchangeReduceLZ4CompressedBlocksWithPooledDecoder(t *testing.T) {
 		t.Fatalf("open output: %v", err)
 	}
 
-	// Push 3 distinct LZ4-compressed batches sharing keys across batches.
 	const numBatches = 3
 	const rowsPerBatch = 32
 	prefix := strings.Repeat("group-key-compressible-", 6)
 	for batchIdx := 0; batchIdx < numBatches; batchIdx++ {
-		var builder exchange.BlockBuilder
-		if err := builder.Reset(nil, 2, rowsPerBatch, 64<<10); err != nil {
-			t.Fatal(err)
+		var rows colwire.Rows
+		for r := range rowsPerBatch {
+			key := fmt.Appendf(nil, `"%s-%02d"`, prefix, r%8)
+			rows.AppendRow(query.QuotedStringCell(key), query.Int64Cell(int64(batchIdx+1)))
 		}
-		for r := 0; r < rowsPerBatch; r++ {
-			keyBytes := []byte(fmt.Sprintf(`"%s-%02d"`, prefix, r%8))
-			valBytes := []byte(fmt.Sprintf(`%d`, batchIdx+1))
-			if err := builder.AppendRow([]exchange.Cell{{Bytes: keyBytes}, {Bytes: valBytes}}); err != nil {
-				t.Fatalf("AppendRow: %v", err)
-			}
-		}
-		data, count := builder.Bytes()
-		probe, err := exchange.OpenBlock(data)
+		data, err := exchange.AppendBlock(nil, &rows, 64<<10)
 		if err != nil {
-			t.Fatalf("OpenBlock: %v", err)
-		}
-		if !probe.Compressed() {
-			t.Fatalf("batch %d was not LZ4-compressed", batchIdx)
+			t.Fatal(err)
 		}
 		if err := input.Push(ctx, exchange.Batch{
 			Producer: 0,
 			Sequence: uint32(batchIdx),
-			Rows:     count,
+			Rows:     uint32(rows.Len()),
 			Data:     data,
 			Final:    batchIdx == numBatches-1,
 		}); err != nil {
@@ -98,22 +89,15 @@ func TestExchangeReduceLZ4CompressedBlocksWithPooledDecoder(t *testing.T) {
 	if batch.Rows != 8 {
 		t.Fatalf("reduced groups = %d, want 8", batch.Rows)
 	}
-	var dec exchange.BlockDecoder
-	block, err := dec.Open(batch.Data)
-	if err != nil {
+	var decoder colwire.Decoder
+	var rows colwire.Rows
+	if err := exchange.ReadBlock(&decoder, &rows, &batch, 2); err != nil {
 		t.Fatalf("decode output block: %v", err)
 	}
-	row := make([]exchange.Cell, 2)
-	// Each of the 8 keys appeared 4 times per batch across 3 batches with values 1, 2, 3:
-	// sum per key = 4 * (1 + 2 + 3) = 24.
-	seen := 0
-	for block.NextInto(row) {
-		if string(row[1].Bytes) != "24" {
-			t.Fatalf("key %s sum = %q, want 24", row[0].Bytes, row[1].Bytes)
+	// Each key appeared 4 times per batch with values 1, 2 and 3.
+	for i := range rows.Len() {
+		if sum := rows.Cell(i, 1).String(); sum != "24" {
+			t.Fatalf("key %s sum = %s, want 24", rows.Cell(i, 0), sum)
 		}
-		seen++
-	}
-	if seen != 8 {
-		t.Fatalf("decoded %d rows, want 8", seen)
 	}
 }

@@ -1239,10 +1239,13 @@ type Column struct {
 	TypeOID int32
 }
 
-// Cell is one field of a raw record or of an exchange row. When Null is true,
-// Bytes is empty; otherwise Bytes holds the encoded value. Query results hold
-// typed cells instead, see ShardResponse.Rows.
-type Cell = exchange.Cell
+// Cell is one field of a raw record. When Null is true, Bytes is empty;
+// otherwise Bytes holds the encoded value. Query results and exchange blocks
+// hold typed cells instead, see ShardResponse.Rows.
+type Cell struct {
+	Null  bool
+	Bytes []byte
+}
 
 // ShardResponse is a shard's reply to one request: a materialized row set, a
 // completion count, or a typed error frame, selected by Kind.

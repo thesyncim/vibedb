@@ -317,3 +317,36 @@ func TestPlainBatchRefusesDamage(t *testing.T) {
 		}
 	}
 }
+
+// A short result under Small is never larger than its plain form, and shrinks
+// where its columns repeat a pattern.
+func TestSmallKeepsTheSmallerForm(t *testing.T) {
+	for n := 1; n < 2*fewRows; n++ {
+		var rows Rows
+		for i := range n {
+			rows.AppendRow(
+				query.QuotedStringCell(fmt.Appendf(nil, `"customer-%07d"`, i*7919)),
+				query.Int64Cell(int64(i%9)),
+				query.QuotedStringCell(fmt.Appendf(nil, `"%c"`, 'a'+rune(i*i%26))),
+			)
+		}
+		plain := encodeRows(t, &rows, 4096)
+		w := NewStreamWriter(rows.Columns(), StreamOptions{Options: Options{LZ4: true}, Small: true})
+		for range 2 { // the writer is reused
+			w.Reset(rows.Columns(), nil)
+			if err := w.EncodeRows(&rows); err != nil {
+				t.Fatal(err)
+			}
+			small := w.Finish()
+			if len(small) > len(plain) || n == fewRows-1 && 2*len(small) > len(plain) {
+				t.Fatalf("%d rows take %d bytes, %d in the default form", n, len(small), len(plain))
+			}
+			var dec Decoder
+			var got Rows
+			if err := dec.DecodeRows(&got, small, DecodeLimits{Columns: 3, Rows: 64, Cells: 256, Bytes: 1 << 16}); err != nil {
+				t.Fatal(n, err)
+			}
+			requireSameRows(t, &got, &rows)
+		}
+	}
+}

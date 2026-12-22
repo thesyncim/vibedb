@@ -2,14 +2,12 @@ package distributedagg
 
 import (
 	"fmt"
+	"math"
 	"math/big"
 
-	"github.com/thesyncim/vibedb/internal/exchange"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	queryengine "github.com/thesyncim/vibedb/query"
-	"github.com/thesyncim/vibedb/store"
 )
-
-var nullJSON = [...]byte{'n', 'u', 'l', 'l'}
 
 type outputArena struct {
 	chunks  [][]byte
@@ -20,7 +18,7 @@ type outputArena struct {
 
 func (a *outputArena) reserve(need int) int {
 	if cap(a.current)-len(a.current) < need {
-		size := max(4<<10, 2*cap(a.current))
+		size := max(256, 2*cap(a.current))
 		if size > 64<<10 {
 			size = 64 << 10
 		}
@@ -61,21 +59,20 @@ func (a *outputArena) appendFloat8(value *float8Sum) []byte {
 
 func (a *outputArena) appendRat(value *exactSum, maxBytes uint64) ([]byte, error) {
 	start := a.reserve(64 + int(value.dscale))
-	rational := &a.rational
-	switch {
-	case value.isFraction():
-		rational = &value.wide.rational
-	case value.wide != nil:
-		rational.SetInt(&value.wide.integer)
-	default:
-		rational.SetInt64(value.small)
-	}
 	var err error
-	a.current, err = appendExactDecimal(a.current, rational, value.dscale, maxBytes)
+	a.current, err = value.appendDecimalTo(a.current, &a.rational, maxBytes)
 	if err != nil {
 		return nil, err
 	}
 	return a.current[start:len(a.current):len(a.current)], nil
+}
+
+// own copies what cell borrows.
+func (a *outputArena) own(cell *queryengine.Cell) queryengine.Cell {
+	a.reserve(int(queryengine.OwnedCellBytes(*cell)))
+	var out queryengine.Cell
+	out, a.current = queryengine.OwnCellInto(a.current, *cell)
+	return out
 }
 
 func (a *outputArena) appendBytes(value []byte) []byte {
@@ -89,18 +86,20 @@ func (a *outputArena) appendBytes(value []byte) []byte {
 type Merger struct {
 	kinds     []Kind
 	groupKeys []uint16
-	rows      []exchange.Cell
-	width     int
+	cells     [][]queryengine.Cell // of key columns, as they first came
 	counts    [][]exactCount
 	sums      [][]exactSum
 	floatSums [][]float8Sum
 	extrema   [][]extreme
 
-	interner      store.KeyInterner
-	key           []byte
+	groups        groupTable
 	numberScratch []byte
-	keyEncoder    queryengine.JSONGroupKeyEncoder
-	input         outputArena
+	input         [][]queryengine.Cell // the columns Add is reading
+	inputBuf      [8][]queryengine.Cell
+	oneTag        [4][1]uint8
+	oneNum        [4][1]int64
+	oneTxt        [4][1][]byte
+	owned         outputArena
 	output        outputArena
 	retained      uint64
 	maxBytes      uint64
@@ -112,7 +111,13 @@ func NewMerger(kinds []Kind, groupKeys []uint16, maxBytes uint64) (*Merger, erro
 	if len(kinds) == 0 || len(groupKeys) == 0 || maxBytes == 0 {
 		return nil, fmt.Errorf("%w: grouped program has no columns, keys, or memory bound", ErrAggregate)
 	}
-	seen := make([]bool, len(kinds))
+	var seenBuf [32]bool
+	seen := seenBuf[:0]
+	if len(kinds) <= len(seenBuf) {
+		seen = seenBuf[:len(kinds)]
+	} else {
+		seen = make([]bool, len(kinds))
+	}
 	for _, column := range groupKeys {
 		if int(column) >= len(kinds) || seen[column] || kinds[column] != None {
 			return nil, fmt.Errorf("%w: grouped key program is invalid", ErrAggregate)
@@ -126,7 +131,8 @@ func NewMerger(kinds []Kind, groupKeys []uint16, maxBytes uint64) (*Merger, erro
 	}
 	return &Merger{
 		kinds: append([]Kind(nil), kinds...), groupKeys: append([]uint16(nil), groupKeys...),
-		maxBytes: maxBytes, counts: make([][]exactCount, len(kinds)),
+		groups:   newGroupTable(len(groupKeys)),
+		maxBytes: maxBytes, cells: make([][]queryengine.Cell, len(kinds)), counts: make([][]exactCount, len(kinds)),
 		sums: make([][]exactSum, len(kinds)), floatSums: make([][]float8Sum, len(kinds)),
 		extrema: make([][]extreme, len(kinds)),
 	}, nil
@@ -136,7 +142,7 @@ func NewMerger(kinds []Kind, groupKeys []uint16, maxBytes uint64) (*Merger, erro
 // for up to groupsHint distinct groups, clamped to the merger's maxBytes
 // admission budget so callers cannot over-allocate before admission checks.
 func (m *Merger) Reserve(groupsHint int) {
-	if m == nil || groupsHint <= 0 || m.interner.Len() != 0 {
+	if m == nil || groupsHint <= 0 || m.groups.n != 0 {
 		return
 	}
 	perGroupMin := uint64(96 + len(m.kinds)*192)
@@ -158,11 +164,11 @@ func (m *Merger) Reserve(groupsHint int) {
 	if groupsHint <= 0 {
 		return
 	}
-	m.interner.Reserve(groupsHint)
-	if needRows := groupsHint * len(m.kinds); cap(m.rows) < needRows {
-		m.rows = make([]exchange.Cell, 0, needRows)
-	}
+	m.groups.reserve(groupsHint)
 	for column, kind := range m.kinds {
+		if kind == None && cap(m.cells[column]) < groupsHint {
+			m.cells[column] = make([]queryengine.Cell, 0, groupsHint)
+		}
 		switch kind {
 		case Count:
 			if cap(m.counts[column]) < groupsHint {
@@ -184,118 +190,159 @@ func (m *Merger) Reserve(groupsHint int) {
 	}
 }
 
-// Add consumes one borrowed partial row. All retained keys and extrema are
-// copied into packed arenas before Add returns.
-func (m *Merger) Add(row []exchange.Cell) error {
-	if m == nil || len(row) != len(m.kinds) {
-		return fmt.Errorf("%w: grouped row width is invalid", ErrAggregate)
+// Add consumes every row of rows, and names the row that failed. All retained
+// keys and extrema are copied into packed arenas before Add returns.
+func (m *Merger) Add(rows *colwire.Rows) (int, error) {
+	if rows.Len() == 0 {
+		return 0, nil
 	}
-	m.key = m.key[:0]
-	var rawKeyBytes uint64
-	for keyOrdinal, column := range m.groupKeys {
-		value := row[column].Bytes
-		if row[column].Null {
-			value = nullJSON[:]
-		}
-		if ^uint64(0)-rawKeyBytes < uint64(len(value))+16 {
-			return fmt.Errorf("%w: group key byte accounting overflow", ErrLimit)
-		}
-		rawKeyBytes += uint64(len(value)) + 16
-		if m.retained > m.maxBytes || rawKeyBytes > m.maxBytes-m.retained {
-			return fmt.Errorf("%w: group key %d exceeds grouped state byte cap", ErrLimit, keyOrdinal)
-		}
-		var ok bool
-		m.key, ok = m.keyEncoder.Append(m.key, value)
-		if !ok {
-			return fmt.Errorf("%w: group key column %d is not valid JSON", ErrAggregate, column)
-		}
+	if m == nil || rows.Columns() != len(m.kinds) {
+		return 0, fmt.Errorf("%w: grouped row width is invalid", ErrAggregate)
 	}
-	before := m.interner.Len()
-	id := m.interner.Intern(m.key)
-	if int(id) == before {
-		if err := m.addGroup(row, len(m.key)); err != nil {
-			return err
-		}
+	if m.input == nil && len(m.kinds) <= len(m.inputBuf) {
+		m.input = m.inputBuf[:0]
+	} else {
+		m.input = m.input[:0]
 	}
-	group := int(id)
-	for column, kind := range m.kinds {
-		cell := row[column]
-		switch kind {
-		case None:
-		case Count:
-			previous := m.counts[column][group].retainedBytes()
-			if err := addCount(&m.counts[column][group], cell, m.maxBytes); err != nil {
-				return err
+	for column := range m.kinds {
+		m.input = append(m.input, rows.Column(column))
+	}
+	defer clear(m.input)
+	n, err := rows.Len(), error(nil)
+	skipHash := m.groups.n == 0 && n == 1 && len(m.groups.slots) == 0 && len(m.groupKeys) <= 4
+	if !skipHash {
+		m.groups.begin(n)
+	}
+	for k, column := range m.groupKeys {
+		if skipHash {
+			page := &m.groups.page[k]
+			page.tags, page.nums, page.texts = m.oneTag[k][:1], m.oneNum[k][:1], m.oneTxt[k][:0]
+			cell := &m.input[column][0]
+			if v, ok := cell.Int64(); ok {
+				page.tags[0], page.nums[0] = tagNumber, v
+			} else if !m.groups.loadCell(page, 0, cell) {
+				n, err = 0, fmt.Errorf("%w: group key column %d is not valid JSON", ErrAggregate, column)
 			}
-			if err := m.growState(previous, m.counts[column][group].retainedBytes()); err != nil {
-				return err
-			}
-		case SumFloat8:
-			if err := m.floatSums[column][group].add(cell); err != nil {
-				return err
-			}
-		case Sum:
-			previous := m.sums[column][group].retainedBytes()
-			var err error
-			m.numberScratch, err = m.sums[column][group].add(cell, m.maxBytes, m.numberScratch[:0])
-			if err != nil {
-				return err
-			}
-			if err := m.growState(previous, m.sums[column][group].retainedBytes()); err != nil {
-				return err
-			}
-		case Min, Max, MinText, MaxText, MinTimeTZ, MaxTimeTZ, MinInterval, MaxInterval:
-			_, maximum, order := kind.Extreme()
-			if err := m.addExtreme(&m.extrema[column][group], cell, maximum, order); err != nil {
-				return err
-			}
-		default:
-			return fmt.Errorf("%w: aggregate kind %d has no grouped combiner", ErrAggregate, kind)
+			continue
+		}
+		if read := m.groups.load(k, m.input[column][:n]); read < n {
+			n, err = read, fmt.Errorf("%w: group key column %d is not valid JSON", ErrAggregate, column)
 		}
 	}
-	return nil
+	if found, failed := m.groups.find(n, m.addGroup); failed != nil {
+		n, err = found, failed
+	}
+	if skipHash {
+		for k := range m.groupKeys {
+			m.groups.page[k] = keyValues{}
+			m.oneTxt[k][0] = nil
+		}
+	}
+	for column := range m.kinds {
+		if read, failed := m.addColumn(column, m.groups.ids[:n]); failed != nil {
+			n, err = read, failed
+		}
+	}
+	if err != nil {
+		return n, err
+	}
+	return 0, nil
 }
 
-func (m *Merger) addGroup(row []exchange.Cell, keyBytes int) error {
-	inputBytes := 0
-	for column, kind := range m.kinds {
-		if kind == None && !row[column].Null {
-			inputBytes += len(row[column].Bytes)
+// extend adds zero states up to n groups.
+func extend[T any](states []T, n int) []T { return append(states, make([]T, n-len(states))...) }
+
+// addColumn adds one column to the states of the rows' groups. It stops at the
+// first row that fails.
+func (m *Merger) addColumn(column int, ids []uint32) (int, error) {
+	cells := m.input[column][:len(ids)]
+	switch kind := m.kinds[column]; kind {
+	case None:
+	case Count:
+		m.counts[column] = extend(m.counts[column], m.groups.n)
+		states := m.counts[column]
+		for row, id := range ids {
+			state := &states[id]
+			if value, ok := nativeInt(&cells[row]); ok && value >= 0 && state.wide == nil && ^uint64(0)-state.small >= uint64(value) {
+				state.small += uint64(value)
+				continue
+			}
+			previous := state.retainedBytes()
+			if err := addCount(state, &cells[row], m.maxBytes); err != nil {
+				return row, err
+			}
+			if err := m.growState(previous, state.retainedBytes()); err != nil {
+				return row, err
+			}
+		}
+	case SumFloat8:
+		m.floatSums[column] = extend(m.floatSums[column], m.groups.n)
+		for row, id := range ids {
+			if err := m.floatSums[column][id].add(&cells[row]); err != nil {
+				return row, err
+			}
+		}
+	case Sum:
+		m.sums[column] = extend(m.sums[column], m.groups.n)
+		states := m.sums[column]
+		for row, id := range ids {
+			state := &states[id]
+			if value, ok := nativeInt(&cells[row]); ok && state.addSmall(value, 0) {
+				continue
+			}
+			previous := state.retainedBytes()
+			var err error
+			m.numberScratch, err = state.add(&cells[row], m.maxBytes, m.numberScratch[:0])
+			if err != nil {
+				return row, err
+			}
+			if err := m.growState(previous, state.retainedBytes()); err != nil {
+				return row, err
+			}
+		}
+	case Min, Max, MinText, MaxText, MinTimeTZ, MaxTimeTZ, MinInterval, MaxInterval:
+		m.extrema[column] = extend(m.extrema[column], m.groups.n)
+		_, maximum, order := kind.Extreme()
+		for row, id := range ids {
+			if err := m.addExtreme(&m.extrema[column][id], &cells[row], maximum, order); err != nil {
+				return row, err
+			}
+		}
+	default:
+		return 0, fmt.Errorf("%w: aggregate kind %d has no grouped combiner", ErrAggregate, kind)
+	}
+	return len(ids), nil
+}
+
+// addGroup makes room for the group that the page's row starts, and gives it
+// copies of its key.
+func (m *Merger) addGroup(row int) error {
+	size := uint64(96 + len(m.kinds)*192)
+	for k, column := range m.groupKeys {
+		size += uint64(queryengine.OwnedCellBytes(m.input[column][row])) + 16
+		if page := &m.groups.page[k]; hasText(page.tags[row]) {
+			size += uint64(page.nums[row])
 		}
 	}
-	charge := uint64(96 + keyBytes + inputBytes + len(row)*192)
-	if err := m.charge(charge); err != nil {
+	if err := m.charge(size); err != nil {
 		return err
 	}
-	if m.width == 0 {
-		m.width = len(row)
-	}
-	for column, kind := range m.kinds {
-		if kind == None {
-			cell := row[column]
-			if !cell.Null {
-				cell.Bytes = m.input.appendBytes(cell.Bytes)
+	for k, column := range m.groupKeys {
+		cell := m.owned.own(&m.input[column][row])
+		m.cells[column] = append(m.cells[column], cell)
+		if page := &m.groups.page[k]; hasText(page.tags[row]) {
+			if text, ok := cell.TextBytes(); ok {
+				page.texts[row] = text
+			} else {
+				page.texts[row] = m.owned.appendBytes(page.texts[row])
 			}
-			m.rows = append(m.rows, cell)
-		} else {
-			m.rows = append(m.rows, exchange.Cell{})
-		}
-		switch kind {
-		case Count:
-			m.counts[column] = append(m.counts[column], exactCount{})
-		case Sum:
-			m.sums[column] = append(m.sums[column], exactSum{})
-		case SumFloat8:
-			m.floatSums[column] = append(m.floatSums[column], float8Sum{})
-		case Min, Max, MinText, MaxText, MinTimeTZ, MaxTimeTZ, MinInterval, MaxInterval:
-			m.extrema[column] = append(m.extrema[column], extreme{})
 		}
 	}
 	return nil
 }
 
-func (m *Merger) addExtreme(state *extreme, cell exchange.Cell, maximum bool, order queryengine.ExtremeOrder) error {
-	if cell.Null {
+func (m *Merger) addExtreme(state *extreme, cell *queryengine.Cell, maximum bool, order queryengine.ExtremeOrder) error {
+	if cell.IsNull() {
 		return nil
 	}
 	in, scratch, err := parseExtreme(cell, order, m.numberScratch)
@@ -306,14 +353,18 @@ func (m *Merger) addExtreme(state *extreme, cell exchange.Cell, maximum bool, or
 	if !state.replaces(in, maximum, order) {
 		return nil
 	}
-	if err := m.charge(uint64(len(cell.Bytes) + len(in.text))); err != nil {
+	if err := m.charge(uint64(int(queryengine.OwnedCellBytes(*cell)) + len(in.text))); err != nil {
 		return err
 	}
-	owned := exchange.Cell{Bytes: m.input.appendBytes(cell.Bytes)}
-	state.cell, state.number, state.ival, state.isInt, state.set = owned, trimJSONSpace(owned.Bytes), in.ival, in.isInt, true
+	state.cell, state.number, state.short, state.set = m.owned.own(cell), nil, in.short, true
+	if in.spelling != nil {
+		if state.number = trimJSONSpace(state.cell.Payload()); state.number == nil {
+			state.number = in.spelling // written for this cell alone
+		}
+	}
 	state.text = nil
 	if order.Textual() {
-		state.text = m.input.appendBytes(in.text)
+		state.text = m.owned.appendBytes(in.text)
 	}
 	return nil
 }
@@ -336,62 +387,69 @@ func (m *Merger) charge(n uint64) error {
 	return nil
 }
 
-// Finish owns every output spelling and returns row slices over one dense cell
-// slab. The merger remains the owner and must live as long as the rows.
-func (m *Merger) Finish() ([][]exchange.Cell, error) {
+// Finish returns one row per group, in the order the groups first came. The
+// rows borrow the merger's memory, which nothing writes again.
+func (m *Merger) Finish() (colwire.Rows, error) {
 	if m == nil {
-		return nil, fmt.Errorf("%w: nil grouped merger", ErrAggregate)
+		return colwire.Rows{}, fmt.Errorf("%w: nil grouped merger", ErrAggregate)
 	}
-	groups := m.interner.Len()
+	groups := m.groups.n
+	if groups == 0 {
+		return colwire.NewRows(len(m.kinds), 0), nil
+	}
+	var rows colwire.Rows
 	var outputBytes uint64
-	for group := 0; group < groups; group++ {
-		for column, kind := range m.kinds {
-			cell := &m.rows[group*m.width+column]
+	for column, kind := range m.kinds {
+		cells := m.cells[column]
+		if kind != None {
+			cells = make([]queryengine.Cell, groups)
+			for i := range cells {
+				cells[i] = queryengine.NullCell()
+			}
+		}
+		for group := range cells {
+			cell := &cells[group]
+			var err error
 			switch kind {
 			case None:
 			case Count:
-				*cell = exchange.Cell{Bytes: m.output.appendCount(&m.counts[column][group])}
-			case SumFloat8:
-				state := &m.floatSums[column][group]
-				if !state.set {
-					*cell = exchange.Cell{Null: true}
+				state := &m.counts[column][group]
+				if state.wide == nil && state.small <= math.MaxInt64 {
+					*cell = queryengine.Int64Cell(int64(state.small))
 				} else {
-					*cell = exchange.Cell{Bytes: m.output.appendFloat8(state)}
+					*cell, err = queryengine.ParseJSONCell(m.output.appendCount(state))
+				}
+			case SumFloat8:
+				if state := &m.floatSums[column][group]; state.set {
+					*cell, err = queryengine.ParseJSONCell(m.output.appendFloat8(state))
 				}
 			case Sum:
-				state := &m.sums[column][group]
-				if !state.set {
-					*cell = exchange.Cell{Null: true}
-				} else if !state.isFraction() && state.dscale == 0 {
-					*cell = exchange.Cell{Bytes: m.output.appendSumInteger(state)}
-				} else {
-					spelling, err := m.output.appendRat(state, m.maxBytes)
-					if err != nil {
-						return nil, err
+				switch state := &m.sums[column][group]; {
+				case !state.set:
+				case state.wide == nil && state.dscale == 0:
+					*cell = queryengine.Int64Cell(state.small)
+				case !state.isFraction() && state.dscale == 0:
+					*cell, err = queryengine.ParseJSONCell(m.output.appendSumInteger(state))
+				default:
+					var spelling []byte
+					if spelling, err = m.output.appendRat(state, m.maxBytes); err == nil {
+						*cell, err = queryengine.ParseJSONCell(spelling)
 					}
-					*cell = exchange.Cell{Bytes: spelling}
 				}
-			case Min, Max, MinText, MaxText, MinTimeTZ, MaxTimeTZ, MinInterval, MaxInterval:
-				state := &m.extrema[column][group]
-				if state.set {
+			default:
+				if state := &m.extrema[column][group]; state.set {
 					*cell = state.cell
-				} else {
-					*cell = exchange.Cell{Null: true}
 				}
 			}
-			if ^uint64(0)-outputBytes < uint64(len(cell.Bytes)) {
-				return nil, fmt.Errorf("%w: grouped output byte accounting overflow", ErrLimit)
+			if err != nil {
+				return colwire.Rows{}, err
 			}
-			outputBytes += uint64(len(cell.Bytes))
+			outputBytes += uint64(queryengine.CellPayloadSize(cell))
 			if m.retained > m.maxBytes || outputBytes > m.maxBytes-m.retained {
-				return nil, fmt.Errorf("%w: grouped output %d bytes exceeds %d-byte cap", ErrLimit, outputBytes, m.maxBytes)
+				return colwire.Rows{}, fmt.Errorf("%w: grouped output %d bytes exceeds %d-byte cap", ErrLimit, outputBytes, m.maxBytes)
 			}
 		}
-	}
-	rows := make([][]exchange.Cell, groups)
-	for group := range rows {
-		start := group * m.width
-		rows[group] = m.rows[start : start+m.width : start+m.width]
+		rows.SetColumn(column, cells)
 	}
 	return rows, nil
 }

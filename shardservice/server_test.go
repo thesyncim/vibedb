@@ -12,9 +12,11 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedagg"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/exchange"
+	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -329,7 +331,12 @@ func TestDirectRepartitionPushesShardCursorToDestinationWorkers(t *testing.T) {
 		t.Fatalf("repartition response = %+v, want three produced groups", response)
 	}
 
-	partitioner := &repartitionPartitioner{columns: []uint16{0}, partitions: partitions}
+	partitioner, err := exchange.NewPartitioner([]uint16{0}, partitions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoder colwire.Decoder
+	var rows colwire.Rows
 	groups := make(map[string]string)
 	for partition := uint32(0); partition < partitions; partition++ {
 		pull := ownedExchangeRequest(ExchangePull, key)
@@ -345,17 +352,15 @@ func TestDirectRepartitionPushesShardCursorToDestinationWorkers(t *testing.T) {
 			if batch.Batch.Rows == 0 {
 				continue
 			}
-			block, err := exchange.OpenBlock(batch.Batch.Data)
-			if err != nil || block.Rows() != batch.Batch.Rows || block.Columns() != 2 {
-				t.Fatalf("partition %d block = %dx%d, %v", partition, block.Rows(), block.Columns(), err)
+			if err := exchange.ReadBlock(&decoder, &rows, &batch.Batch, 2); err != nil {
+				t.Fatalf("partition %d: %v", partition, err)
 			}
-			row := make([]exchange.Cell, 2)
-			for block.NextInto(row) {
-				actual, err := partitioner.Partition(row)
+			for i := range rows.Len() {
+				actual, err := partitioner.Partition(&rows, i)
 				if err != nil || actual != partition {
 					t.Fatalf("partition %d row mapped to %d, %v", partition, actual, err)
 				}
-				groups[string(row[0].Bytes)] = string(row[1].Bytes)
+				groups[rows.Cell(i, 0).String()] = rows.Cell(i, 1).String()
 			}
 		}
 	}
@@ -388,30 +393,30 @@ func TestExchangeReducerCombinesPartitionLocallyAndRetriesAfterCompletion(t *tes
 	openBox(inputKey, 2)
 	openBox(outputKey, 1)
 
-	pushRows := func(producer uint16, rows [][]exchange.Cell) {
-		var block exchange.BlockBuilder
-		if err := block.Reset(nil, 5, 16, 4<<10); err != nil {
+	pushRows := func(producer uint16, texts ...[]string) {
+		var rows colwire.Rows
+		for _, row := range texts {
+			cells := make([]query.Cell, len(row))
+			for i, text := range row {
+				var err error
+				if cells[i], err = query.ParseJSONCell([]byte(text)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rows.AppendRow(cells...)
+		}
+		data, err := exchange.AppendBlock(nil, &rows, 4<<10)
+		if err != nil {
 			t.Fatal(err)
 		}
-		for i := range rows {
-			if err := block.AppendRow(rows[i]); err != nil {
-				t.Fatal(err)
-			}
-		}
-		data, count := block.Bytes()
 		req := ownedExchangeRequest(ExchangePush, inputKey)
 		req.Exchange.Batch = exchange.Batch{
-			Producer: producer, Rows: count, Data: data, Final: true,
+			Producer: producer, Rows: uint32(rows.Len()), Data: data, Final: true,
 		}
 		exec(t, conn, req)
 	}
-	pushRows(0, [][]exchange.Cell{
-		{{Bytes: []byte(`1`)}, {Bytes: []byte(`2`)}, {Bytes: []byte(`5`)}, {Bytes: []byte(`2`)}, {Bytes: []byte(`3`)}},
-		{{Bytes: []byte(`2`)}, {Bytes: []byte(`1`)}, {Bytes: []byte(`4`)}, {Bytes: []byte(`4`)}, {Bytes: []byte(`4`)}},
-	})
-	pushRows(1, [][]exchange.Cell{
-		{{Bytes: []byte(`1.0`)}, {Bytes: []byte(`3`)}, {Bytes: []byte(`7`)}, {Bytes: []byte(`1`)}, {Bytes: []byte(`10`)}},
-	})
+	pushRows(0, []string{`1`, `2`, `5`, `2`, `3`}, []string{`2`, `1`, `4`, `4`, `4`})
+	pushRows(1, []string{`1.0`, `3`, `7`, `1`, `10`})
 
 	reduce := ownedExchangeRequest(ExchangeReduce, inputKey)
 	reduce.Exchange.Output = outputKey
@@ -437,17 +442,18 @@ func TestExchangeReducerCombinesPartitionLocallyAndRetriesAfterCompletion(t *tes
 	if response.Exchange.EOF || !response.Exchange.Batch.Final {
 		t.Fatalf("output = %+v", response.Exchange)
 	}
-	block, err := exchange.OpenBlock(response.Exchange.Batch.Data)
-	if err != nil || block.Rows() != 2 || block.Columns() != 5 {
-		t.Fatalf("output block = %dx%d, %v", block.Rows(), block.Columns(), err)
+	var decoder colwire.Decoder
+	var rows colwire.Rows
+	if err := exchange.ReadBlock(&decoder, &rows, &response.Exchange.Batch, 5); err != nil || rows.Len() != 2 {
+		t.Fatalf("output block of %d rows, %v", rows.Len(), err)
 	}
 	got := make(map[string][4]string)
-	row := make([]exchange.Cell, 5)
-	for block.NextInto(row) {
-		got[string(row[0].Bytes)] = [4]string{
-			string(row[1].Bytes), string(row[2].Bytes),
-			string(row[3].Bytes), string(row[4].Bytes),
+	for i := range rows.Len() {
+		var values [4]string
+		for c := range values {
+			values[c] = rows.Cell(i, c+1).String()
 		}
+		got[rows.Cell(i, 0).String()] = values
 	}
 	if got["1"] != [4]string{"5", "12", "1", "10"} ||
 		got["2"] != [4]string{"1", "4", "4", "4"} {

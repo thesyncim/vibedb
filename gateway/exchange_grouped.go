@@ -26,12 +26,7 @@ type groupedExchangeLimits struct {
 
 const exchangeJSONOID int32 = 114
 
-var (
-	groupedExchangeBlockDecoderPool = sync.Pool{
-		New: func() any { return new(exchange.BlockDecoder) },
-	}
-	emptyNonNullCellBytes = []byte{}
-)
+var exchangeDecoders = sync.Pool{New: func() any { return new(colwire.Decoder) }}
 
 func makeGroupedExchangeLimits(profile Profile, partitions int, columns int) (groupedExchangeLimits, error) {
 	if partitions < 2 || partitions > int(exchange.MaxProducers) || columns <= 0 ||
@@ -283,8 +278,13 @@ func consumeReducedPartition(
 	totals *exchangeResultTotals,
 	rows *colwire.Rows,
 ) error {
-	decoder := groupedExchangeBlockDecoderPool.Get().(*exchange.BlockDecoder)
-	defer groupedExchangeBlockDecoderPool.Put(decoder)
+	decoder := exchangeDecoders.Get().(*colwire.Decoder)
+	defer func() {
+		// The cells of every block may borrow the decoder's text.
+		decoder.Detach()
+		exchangeDecoders.Put(decoder)
+	}()
+	var block colwire.Rows
 	var hasAck bool
 	var ackProducer uint16
 	var ackSequence uint32
@@ -300,55 +300,14 @@ func consumeReducedPartition(
 		if batch.Rows == 0 {
 			continue
 		}
-		block, err := decoder.Open(batch.Data)
-		if err != nil || block.Columns() != uint32(columns) || block.Rows() != batch.Rows {
+		if err := exchange.ReadBlock(decoder, &block, &batch, columns); err != nil {
 			return errors.Join(ErrMergeSchema, err)
 		}
-		cellCount := int(batch.Rows) * columns
-		cells := make([]shardservice.Cell, cellCount)
-		var valueBytes uint64
-		for row := 0; row < int(batch.Rows); row++ {
-			decoded := cells[row*columns : (row+1)*columns : (row+1)*columns]
-			if !block.NextInto(decoded) {
-				return ErrMergeSchema
-			}
-			for column := range decoded {
-				if ^uint64(0)-valueBytes < uint64(len(decoded[column].Bytes)) {
-					return ErrResultLimit
-				}
-				valueBytes += uint64(len(decoded[column].Bytes))
-			}
-		}
-		if err := totals.add(profile, uint64(batch.Rows), valueBytes); err != nil {
+		if err := totals.add(profile, uint64(batch.Rows), block.PayloadBytes()); err != nil {
 			return err
 		}
-		// Cell bytes decoded from an LZ4-compressed block borrow the decoder's
-		// reusable decompression buffer; pack them into one owned slice before
-		// the next batch or pool return overwrites it.
-		if block.Compressed() {
-			var owned []byte
-			if valueBytes > 0 {
-				owned = make([]byte, valueBytes)
-			}
-			offset := 0
-			for i := range cells {
-				if cells[i].Null {
-					continue
-				}
-				if len(cells[i].Bytes) == 0 {
-					cells[i].Bytes = emptyNonNullCellBytes
-					continue
-				}
-				n := copy(owned[offset:], cells[i].Bytes)
-				cells[i].Bytes = owned[offset : offset+n : offset+n]
-				offset += n
-			}
-		}
-		for ; len(cells) != 0; cells = cells[columns:] {
-			if err := appendSpelledRow(rows, cells[:columns]); err != nil {
-				return errors.Join(ErrMergeSchema, err)
-			}
-		}
+		rows.AppendRange(&block, 0, block.Len())
+		decoder.Detach()
 	}
 }
 
@@ -494,9 +453,12 @@ func (e *Executor) fanoutReplicatedRepartitionGrouped(
 			}
 			sctx, stop := tightenTimeout(pctx, defaults.PerShardDeadline)
 			defer stop()
-			var keyEnc query.JSONGroupKeyEncoder
-			var keyBuf []byte
+			partitioner, err := exchange.NewPartitioner(keys, uint32(partitions))
+			if err != nil {
+				return err
+			}
 			buckets := make([][]int, partitions)
+			var places []uint32
 			return e.client.DoBatches(sctx, pl.calls[idx].address, &req, func(batch *shardservice.ShardResponse) error {
 				if batch == nil {
 					return nil
@@ -524,15 +486,14 @@ func (e *Executor) fanoutReplicatedRepartitionGrouped(
 				}
 				// The batch outlives the callback in the reducers.
 				owned := batch.Rows.Clone()
-				var err error
 				for i := range buckets {
 					buckets[i] = buckets[i][:0]
 				}
-				for row := range owned.Len() {
-					var part uint32
-					if part, keyBuf, err = partitionGroupedRow(&keyEnc, keyBuf, &owned, row, keys, uint32(partitions)); err != nil {
-						return err
-					}
+				places, err = partitioner.Places(places, &owned, 0, owned.Len())
+				if err != nil {
+					return errors.Join(ErrMergeSchema, err)
+				}
+				for row, part := range places {
 					buckets[part] = append(buckets[part], row)
 				}
 				for part, positions := range buckets {
@@ -599,40 +560,4 @@ func joinPartitions(parts []colwire.Rows) colwire.Rows {
 		out.AppendRange(&parts[i], 0, parts[i].Len())
 	}
 	return out
-}
-
-// partitionGroupedRow hashes a partial-aggregate row using the canonical JSON
-// group key encoding (identical to shardservice/repartition.go and
-// distributedagg.Merger) so semantically equal keys such as 1 and 1.0 always
-// land on the same reducer partition.
-func partitionGroupedRow(
-	enc *query.JSONGroupKeyEncoder,
-	keyBuf []byte,
-	rows *colwire.Rows,
-	row int,
-	keys []uint16,
-	partitions uint32,
-) (uint32, []byte, error) {
-	keyBuf = keyBuf[:0]
-	var spelled [32]byte
-	for _, col := range keys {
-		if int(col) >= rows.Columns() {
-			return 0, keyBuf, ErrMergeSchema
-		}
-		cell := &rows.Column(int(col))[row]
-		value := cell.Payload()
-		if value == nil {
-			value = cell.AppendJSON(spelled[:0])
-		}
-		var ok bool
-		keyBuf, ok = enc.Append(keyBuf, value)
-		if !ok {
-			return 0, keyBuf, ErrMergeSchema
-		}
-	}
-	part, err := exchange.PartitionForKey(keyBuf, partitions)
-	if err != nil {
-		return 0, keyBuf, err
-	}
-	return part, keyBuf, nil
 }

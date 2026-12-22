@@ -295,55 +295,6 @@ func validateRowResults(results []*shardservice.ShardResponse) ([]shardservice.C
 	return columns, nil
 }
 
-// rowSpeller spells one row at a time as JSON for distributedagg. The row it
-// returns is valid until the next call.
-type rowSpeller struct {
-	cells []shardservice.Cell
-	text  []byte
-}
-
-func (s *rowSpeller) row(rows *colwire.Rows, row int) []shardservice.Cell {
-	s.cells, s.text = s.cells[:0], s.text[:0]
-	for c := range rows.Columns() {
-		var cell shardservice.Cell
-		cell, s.text = shardservice.JSONCell(s.text, &rows.Column(c)[row])
-		s.cells = append(s.cells, cell)
-	}
-	return s.cells
-}
-
-// appendSpelledRow adds a row of JSON texts to rows, borrowing them.
-func appendSpelledRow(rows *colwire.Rows, cells []shardservice.Cell) error {
-	var stack [16]queryengine.Cell
-	row := stack[:0]
-	for i := range cells {
-		cell := queryengine.NullCell()
-		if !cells[i].Null {
-			var err error
-			if cell, err = queryengine.ParseJSONCell(cells[i].Bytes); err != nil {
-				return err
-			}
-		}
-		row = append(row, cell)
-	}
-	rows.AppendRow(row...)
-	return nil
-}
-
-// spelledRows returns a result of rows of columns JSON texts, borrowing them.
-func spelledRows(cells [][]shardservice.Cell, columns int) (colwire.Rows, error) {
-	rows := colwire.NewRows(columns, len(cells))
-	for _, row := range cells {
-		if len(row) != columns {
-			return colwire.Rows{}, ErrMergeSchema
-		}
-		if err := appendSpelledRow(&rows, row); err != nil {
-			return colwire.Rows{}, err
-		}
-	}
-	return rows, nil
-}
-
 // mergeAggregateRows combines one shard-local row per target. COUNT and SUM
 // use exact arithmetic; MIN/MAX preserve an exact contributing shard spelling.
 func mergeAggregateRows(
@@ -364,12 +315,11 @@ func mergeAggregateRows(
 			return nil, colwire.Rows{}, fmt.Errorf("%w: shard returned %d aggregate rows, want one", ErrMergeAggregate, response.Rows.Len())
 		}
 	}
-	row := make([]shardservice.Cell, len(kinds))
-	cells := make([]shardservice.Cell, len(results))
-	var text []byte
+	row := make([]queryengine.Cell, len(kinds))
+	cells := make([]queryengine.Cell, len(results))
 	for column, kind := range kinds {
 		for shard := range results {
-			cells[shard], text = shardservice.JSONCell(text, &results[shard].Rows.Column(column)[0])
+			cells[shard] = results[shard].Rows.Cell(0, column)
 		}
 		program, programErr := distributedAggregateKind(kind, extremeOrderAt(orders, column))
 		if programErr != nil || program == distributedagg.None {
@@ -381,17 +331,11 @@ func mergeAggregateRows(
 			return nil, colwire.Rows{}, errors.Join(ErrMergeAggregate, err)
 		}
 	}
-	rows, err := spelledRows([][]shardservice.Cell{row}, len(kinds))
-	if err != nil {
-		return nil, colwire.Rows{}, errors.Join(ErrMergeAggregate, err)
-	}
-	return columns, rows, nil
+	return columns, colwire.RowsOf(row), nil
 }
 
 type groupedAggregateMerger struct {
-	shared  *distributedagg.Merger
-	speller rowSpeller
-	columns int
+	shared *distributedagg.Merger
 }
 
 func newGroupedAggregateMerger(
@@ -408,7 +352,7 @@ func newGroupedAggregateMerger(
 	if err != nil {
 		return nil, errors.Join(ErrMergeAggregate, err)
 	}
-	return &groupedAggregateMerger{shared: shared, columns: len(kinds)}, nil
+	return &groupedAggregateMerger{shared: shared}, nil
 }
 
 // mergeGroupedAggregateRows combines shard-local GROUP BY rows by the query
@@ -460,10 +404,9 @@ func (m *groupedAggregateMerger) add(rows *colwire.Rows) (int, error) {
 	if m == nil || m.shared == nil {
 		return 0, ErrMergeAggregate
 	}
-	for row := range rows.Len() {
-		if err := m.shared.Add(m.speller.row(rows, row)); err != nil {
-			return row, errors.Join(ErrMergeAggregate, err)
-		}
+	row, err := m.shared.Add(rows)
+	if err != nil {
+		return row, errors.Join(ErrMergeAggregate, err)
 	}
 	return 0, nil
 }
@@ -472,11 +415,7 @@ func (m *groupedAggregateMerger) finish() (colwire.Rows, error) {
 	if m == nil || m.shared == nil {
 		return colwire.Rows{}, ErrMergeAggregate
 	}
-	cells, err := m.shared.Finish()
-	if err != nil {
-		return colwire.Rows{}, errors.Join(ErrMergeAggregate, err)
-	}
-	rows, err := spelledRows(cells, m.columns)
+	rows, err := m.shared.Finish()
 	if err != nil {
 		return colwire.Rows{}, errors.Join(ErrMergeAggregate, err)
 	}

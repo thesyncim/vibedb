@@ -1,5 +1,5 @@
 // Package distributedagg combines algebraic aggregate fragments carried as
-// canonical vibejson cells. It is shared by gateway fallback aggregation and
+// typed cells. It is shared by gateway fallback aggregation and
 // worker-local exchange reducers so both paths have exactly the same numeric
 // and grouping semantics.
 package distributedagg
@@ -12,7 +12,6 @@ import (
 	"math/bits"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/exchange"
 	"github.com/thesyncim/vibedb/internal/filterterm"
 	"github.com/thesyncim/vibedb/internal/pginput"
 	queryplanner "github.com/thesyncim/vibedb/planner"
@@ -91,26 +90,73 @@ func (k Kind) Extreme() (ok, maximum bool, order queryengine.ExtremeOrder) {
 }
 
 type extreme struct {
-	cell   exchange.Cell
-	number []byte // the trimmed JSON spelling
+	cell   queryengine.Cell
+	number []byte // the trimmed JSON spelling; nil for a native integer
 	text   []byte // a textual state's decoded string
-	ival   int64
-	isInt  bool
+	short  shortNumber
 	set    bool
+}
+
+// shortNumber is the value of an integer or a short decimal.
+type shortNumber struct {
+	value int64
+	scale uint8 // the value is value/10^scale
+	ok    bool
+}
+
+// compare orders two short numbers, unless a common scale needs more than an
+// int64.
+func (a shortNumber) compare(b shortNumber) (order int, ok bool) {
+	if !a.ok || !b.ok {
+		return 0, false
+	}
+	if a.scale != b.scale {
+		scale := max(a.scale, b.scale)
+		var okA, okB bool
+		a.value, okA = rescale(a.value, scale-a.scale)
+		b.value, okB = rescale(b.value, scale-b.scale)
+		if !okA || !okB {
+			return 0, false
+		}
+	}
+	return cmpInt64(a.value, b.value), true
 }
 
 // extremeInput is one parsed MIN or MAX partial state.
 type extremeInput struct {
-	spelling []byte
+	spelling []byte // nil for a native integer
 	text     []byte
-	ival     int64
-	isInt    bool
+	short    shortNumber
+}
+
+// spelling returns the trimmed JSON text of cell, in scratch when the cell has
+// none.
+func spelling(cell *queryengine.Cell, scratch []byte) []byte {
+	if raw := cell.Payload(); raw != nil {
+		return trimJSONSpace(raw)
+	}
+	return cell.AppendJSON(scratch[:0])
+}
+
+// nativeInt returns the value of an integer without a spelling, which is how
+// integers arrive from the wire. Its display scale is zero.
+func nativeInt(cell *queryengine.Cell) (int64, bool) {
+	if cell.Payload() != nil {
+		return 0, false
+	}
+	return cell.Int64()
 }
 
 // parseExtreme validates cell as a partial state of order, decoding a
 // textual state's string into scratch.
-func parseExtreme(cell exchange.Cell, order queryengine.ExtremeOrder, scratch []byte) (extremeInput, []byte, error) {
-	in := extremeInput{spelling: trimJSONSpace(cell.Bytes)}
+func parseExtreme(cell *queryengine.Cell, order queryengine.ExtremeOrder, scratch []byte) (extremeInput, []byte, error) {
+	if value, ok := nativeInt(cell); ok && !order.Textual() {
+		return extremeInput{short: shortNumber{value: value, ok: true}}, scratch, nil
+	}
+	in := extremeInput{spelling: trimJSONSpace(cell.Payload())}
+	if in.spelling == nil {
+		in.spelling = cell.AppendJSON(nil)
+	}
 	if order.Textual() {
 		text, isString, err := vibejson.RawValue{Src: in.spelling}.AppendText(scratch[:0])
 		if !isString || err != nil {
@@ -119,8 +165,11 @@ func parseExtreme(cell exchange.Cell, order queryengine.ExtremeOrder, scratch []
 		in.text = text
 		return in, text, nil
 	}
-	in.ival, in.isInt = parseCanonicalInt64(in.spelling)
-	if !in.isInt {
+	short := &in.short
+	if short.value, short.ok = parseCanonicalInt64(in.spelling); !short.ok {
+		short.value, short.scale, short.ok = parseSmallDecimal(in.spelling)
+	}
+	if !short.ok {
 		raw := vibejson.RawValue{Src: in.spelling}
 		if raw.Kind() != jsondoc.Number || !vibejson.Valid(in.spelling) {
 			return in, scratch, fmt.Errorf("%w: MIN/MAX state is not numeric", ErrAggregate)
@@ -137,14 +186,13 @@ func (state *extreme) replaces(in extremeInput, maximum bool, order queryengine.
 	if !state.set {
 		return true
 	}
-	var c int
-	switch {
-	case order.Textual():
+	c, short := in.short.compare(state.short)
+	if order.Textual() {
 		c = queryengine.CompareExtremeText(order, byteview.String(in.text), byteview.String(state.text))
-	case in.isInt && state.isInt:
-		c = cmpInt64(in.ival, state.ival)
-	default:
-		c = filterterm.CompareValidatedJSONNumbers(in.spelling, state.number)
+	} else if !short {
+		var a, b [20]byte
+		c = filterterm.CompareValidatedJSONNumbers(
+			integerSpelling(in.spelling, in.short.value, a[:0]), integerSpelling(state.number, state.short.value, b[:0]))
 	}
 	if maximum {
 		c = -c
@@ -152,7 +200,19 @@ func (state *extreme) replaces(in extremeInput, maximum bool, order queryengine.
 	if c != 0 {
 		return c < 0
 	}
-	return bytes.Compare(in.spelling, state.number) < 0
+	if in.spelling == nil && state.number == nil {
+		return false
+	}
+	var a, b [20]byte
+	return bytes.Compare(integerSpelling(in.spelling, in.short.value, a[:0]),
+		integerSpelling(state.number, state.short.value, b[:0])) < 0
+}
+
+func integerSpelling(spelling []byte, value int64, scratch []byte) []byte {
+	if spelling != nil {
+		return spelling
+	}
+	return strconv.AppendInt(scratch, value, 10)
 }
 
 func cmpInt64(a, b int64) int {
@@ -212,31 +272,75 @@ type exactSumWide struct {
 	fraction bool
 }
 
-// exactSum stores a 64-bit integer sum inline (24 bytes, down from 120 bytes)
-// and lazily allocates exactSumWide only on int64 overflow or fractional input.
+// exactSum stores a sum of integers and short decimals inline (24 bytes) and
+// allocates exactSumWide only once the sum leaves an int64 or a state is not a
+// plain decimal.
 type exactSum struct {
-	small int64
+	small int64 // the sum times 10^scale
 	wide  *exactSumWide
 	set   bool
+	scale uint8
 	// dscale is the largest display scale of any merged state. PostgreSQL's
 	// numeric sum carries it, so SUM of 1.50 and 2.250 prints 3.750.
 	dscale int32
 }
 
-func (s *exactSum) addInt64(value int64) {
-	const maxInt64 = int64(^uint64(0) >> 1)
-	const minInt64 = -maxInt64 - 1
-	if s.wide == nil {
-		if !((value > 0 && s.small > maxInt64-value) ||
-			(value < 0 && s.small < minInt64-value)) {
-			s.small += value
-			s.set = true
-			return
-		}
-		w := &exactSumWide{}
-		w.integer.SetInt64(s.small)
-		s.wide = w
+// maxSmallScale keeps 10^scale an int64.
+const maxSmallScale = 18
+
+var powersOf10 = [maxSmallScale + 1]int64{1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+	1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18}
+
+// rescale returns value times 10^scale when that is an int64.
+func rescale(value int64, scale uint8) (int64, bool) {
+	if scale == 0 {
+		return value, true
 	}
+	out := value * powersOf10[scale]
+	return out, out/powersOf10[scale] == value
+}
+
+// addSmall adds value/10^scale if the sum stays inline.
+func (s *exactSum) addSmall(value int64, scale uint8) bool {
+	if s.wide != nil {
+		return false
+	}
+	sum, to, ok := s.small, max(s.scale, scale), true
+	if s.scale != scale {
+		if sum, ok = rescale(sum, to-s.scale); !ok {
+			return false
+		}
+		if value, ok = rescale(value, to-scale); !ok {
+			return false
+		}
+	}
+	total := sum + value
+	if (total > sum) != (value > 0) && value != 0 {
+		return false
+	}
+	s.small, s.scale, s.set = total, to, true
+	return true
+}
+
+// widen moves an inline sum to wide.
+func (s *exactSum) widen() {
+	if s.wide != nil {
+		return
+	}
+	s.wide = &exactSumWide{fraction: s.scale != 0}
+	if s.wide.fraction {
+		s.wide.rational.SetFrac64(s.small, powersOf10[s.scale])
+	} else {
+		s.wide.integer.SetInt64(s.small)
+	}
+	s.scale = 0
+}
+
+func (s *exactSum) addInt64(value int64) {
+	if s.addSmall(value, 0) {
+		return
+	}
+	s.widen()
 	if s.wide.fraction {
 		var term big.Rat
 		term.SetInt64(value)
@@ -250,11 +354,7 @@ func (s *exactSum) addInt64(value int64) {
 }
 
 func (s *exactSum) addBigInt(value *big.Int) {
-	if s.wide == nil {
-		w := &exactSumWide{}
-		w.integer.SetInt64(s.small)
-		s.wide = w
-	}
+	s.widen()
 	if s.wide.fraction {
 		var term big.Rat
 		term.SetInt(value)
@@ -266,11 +366,8 @@ func (s *exactSum) addBigInt(value *big.Int) {
 }
 
 func (s *exactSum) addRat(value *big.Rat) {
-	if s.wide == nil {
-		w := &exactSumWide{fraction: true}
-		w.rational.SetInt64(s.small)
-		s.wide = w
-	} else if !s.wide.fraction {
+	s.widen()
+	if !s.wide.fraction {
 		s.wide.rational.SetInt(&s.wide.integer)
 		s.wide.integer = big.Int{}
 		s.wide.fraction = true
@@ -279,13 +376,50 @@ func (s *exactSum) addRat(value *big.Rat) {
 	s.set = true
 }
 
-func (s *exactSum) add(cell exchange.Cell, maxBytes uint64, scratch []byte) ([]byte, error) {
-	if cell.Null {
+// parseSmallDecimal reads a JSON number spelled as digits, a point and digits,
+// at most 18 of them, as value/10^scale.
+func parseSmallDecimal(b []byte) (value int64, scale uint8, ok bool) {
+	negative := len(b) != 0 && b[0] == '-'
+	if negative {
+		b = b[1:]
+	}
+	if len(b) < 3 || len(b) > maxSmallScale+1 || b[0] == '0' && b[1] != '.' {
+		return 0, 0, false
+	}
+	point := -1
+	for i, c := range b {
+		if d := c - '0'; d <= 9 {
+			value = value*10 + int64(d)
+		} else if c == '.' && point < 0 && i != 0 {
+			point = i
+		} else {
+			return 0, 0, false
+		}
+	}
+	if point < 0 || point == len(b)-1 {
+		return 0, 0, false
+	}
+	if negative {
+		value = -value
+	}
+	return value, uint8(len(b) - 1 - point), true
+}
+
+func (s *exactSum) add(cell *queryengine.Cell, maxBytes uint64, scratch []byte) ([]byte, error) {
+	if cell.IsNull() {
 		return scratch, nil
 	}
-	spelling := trimJSONSpace(cell.Bytes)
+	if value, ok := nativeInt(cell); ok {
+		s.addInt64(value)
+		return scratch, nil
+	}
+	spelling := spelling(cell, nil)
 	if maxBytes != 0 && uint64(len(spelling)) > maxBytes {
 		return scratch, fmt.Errorf("%w: SUM state exceeds exact numeric admission", ErrLimit)
+	}
+	if value, scale, ok := parseSmallDecimal(spelling); ok && s.addSmall(value, scale) {
+		s.dscale = max(s.dscale, int32(scale))
+		return scratch, nil
 	}
 	s.dscale = max(s.dscale, pginput.NumericScale(spelling))
 	if value, ok := parseCanonicalInt64(spelling); ok {
@@ -327,6 +461,44 @@ func (s *exactSum) appendIntegerTo(dst []byte) []byte {
 		return s.wide.integer.Append(dst, 10)
 	}
 	return strconv.AppendInt(dst, s.small, 10)
+}
+
+// appendDecimalTo appends the sum with at least dscale fraction digits. scratch
+// serves an integer sum.
+func (s *exactSum) appendDecimalTo(dst []byte, scratch *big.Rat, maxBytes uint64) ([]byte, error) {
+	switch {
+	case s.wide == nil:
+		return s.appendSmallTo(dst, maxBytes)
+	case s.wide.fraction:
+		return appendExactDecimal(dst, &s.wide.rational, s.dscale, maxBytes)
+	}
+	return appendExactDecimal(dst, scratch.SetInt(&s.wide.integer), s.dscale, maxBytes)
+}
+
+func (s *exactSum) appendSmallTo(dst []byte, maxBytes uint64) ([]byte, error) {
+	start, unit, magnitude := len(dst), uint64(powersOf10[s.scale]), uint64(s.small)
+	if maxBytes != 0 && uint64(s.dscale) > maxBytes {
+		return dst, fmt.Errorf("%w: SUM output exceeds aggregate byte cap", ErrLimit)
+	}
+	if s.small < 0 {
+		dst = append(dst, '-')
+		magnitude = -magnitude
+	}
+	dst = strconv.AppendUint(dst, magnitude/unit, 10)
+	if s.dscale != 0 {
+		// The unit's own leading digit keeps the fraction's zeros and becomes
+		// the point.
+		point := len(dst)
+		dst = strconv.AppendUint(dst, unit+magnitude%unit, 10)
+		dst[point] = '.'
+		for range int(s.dscale) - int(s.scale) {
+			dst = append(dst, '0')
+		}
+	}
+	if maxBytes != 0 && uint64(len(dst)-start) > maxBytes {
+		return dst[:start], fmt.Errorf("%w: SUM output exceeds aggregate byte cap", ErrLimit)
+	}
+	return dst, nil
 }
 
 func (s *exactSum) isFraction() bool {
@@ -423,11 +595,15 @@ func parseCanonicalInt64(b []byte) (int64, bool) {
 	return int64(mag), true
 }
 
-func addCount(total *exactCount, cell exchange.Cell, maxBytes uint64) error {
-	if cell.Null {
+func addCount(total *exactCount, cell *queryengine.Cell, maxBytes uint64) error {
+	if cell.IsNull() {
 		return fmt.Errorf("%w: COUNT state is null", ErrAggregate)
 	}
-	spelling := trimJSONSpace(cell.Bytes)
+	if value, ok := nativeInt(cell); ok && value >= 0 {
+		total.add(uint64(value))
+		return nil
+	}
+	spelling := spelling(cell, nil)
 	if maxBytes != 0 && uint64(len(spelling)) > maxBytes {
 		return fmt.Errorf("%w: COUNT state exceeds aggregate byte cap", ErrLimit)
 	}
@@ -452,8 +628,8 @@ func addCount(total *exactCount, cell exchange.Cell, maxBytes uint64) error {
 
 // addExtreme folds one borrowed partial state into a MergeCells state,
 // which keeps its own copy of the decoded text.
-func addExtreme(state *extreme, cell exchange.Cell, maximum bool, order queryengine.ExtremeOrder, scratch []byte) ([]byte, error) {
-	if cell.Null {
+func addExtreme(state *extreme, cell *queryengine.Cell, maximum bool, order queryengine.ExtremeOrder, scratch []byte) ([]byte, error) {
+	if cell.IsNull() {
 		return scratch, nil
 	}
 	in, scratch, err := parseExtreme(cell, order, scratch)
@@ -461,93 +637,81 @@ func addExtreme(state *extreme, cell exchange.Cell, maximum bool, order queryeng
 		return scratch, err
 	}
 	if state.replaces(in, maximum, order) {
-		state.cell, state.number, state.ival, state.isInt, state.set = cell, in.spelling, in.ival, in.isInt, true
+		state.cell, state.number, state.short, state.set = *cell, in.spelling, in.short, true
 		state.text = append(state.text[:0], in.text...)
 	}
 	return scratch, nil
 }
 
-// MergeCells combines one scalar aggregate column without decoding generic
-// JSON or converting values to owned strings.
-func MergeCells(kind Kind, cells []exchange.Cell, maxBytes uint64) (exchange.Cell, error) {
+// MergeCells combines one scalar aggregate column. The result may borrow from
+// cells.
+func MergeCells(kind Kind, cells []queryengine.Cell, maxBytes uint64) (queryengine.Cell, error) {
 	switch kind {
 	case Count:
 		var total exactCount
 		for i := range cells {
-			if err := addCount(&total, cells[i], maxBytes); err != nil {
-				return exchange.Cell{}, err
+			if err := addCount(&total, &cells[i], maxBytes); err != nil {
+				return queryengine.Cell{}, err
 			}
 		}
 		spelling := total.appendTo(nil)
 		if maxBytes != 0 && uint64(len(spelling)) > maxBytes {
-			return exchange.Cell{}, fmt.Errorf("%w: COUNT output exceeds aggregate byte cap", ErrLimit)
+			return queryengine.Cell{}, fmt.Errorf("%w: COUNT output exceeds aggregate byte cap", ErrLimit)
 		}
-		return exchange.Cell{Bytes: spelling}, nil
+		return queryengine.ParseJSONCell(spelling)
 	case SumFloat8:
 		var total float8Sum
 		for i := range cells {
-			if err := total.add(cells[i]); err != nil {
-				return exchange.Cell{}, err
+			if err := total.add(&cells[i]); err != nil {
+				return queryengine.Cell{}, err
 			}
 		}
 		if !total.set {
-			return exchange.Cell{Null: true}, nil
+			return queryengine.NullCell(), nil
 		}
-		return exchange.Cell{Bytes: total.appendTo(nil)}, nil
+		return queryengine.ParseJSONCell(total.appendTo(nil))
 	case Sum:
 		var total exactSum
 		var scratch []byte
 		for i := range cells {
 			var err error
-			scratch, err = total.add(cells[i], maxBytes, scratch[:0])
+			scratch, err = total.add(&cells[i], maxBytes, scratch[:0])
 			if err != nil {
-				return exchange.Cell{}, err
+				return queryengine.Cell{}, err
 			}
 		}
 		if !total.set {
-			return exchange.Cell{Null: true}, nil
+			return queryengine.NullCell(), nil
 		}
 		if !total.isFraction() && total.dscale == 0 {
 			spelling := total.appendIntegerTo(nil)
 			if maxBytes != 0 && uint64(len(spelling)) > maxBytes {
-				return exchange.Cell{}, fmt.Errorf("%w: SUM output exceeds aggregate byte cap", ErrLimit)
+				return queryengine.Cell{}, fmt.Errorf("%w: SUM output exceeds aggregate byte cap", ErrLimit)
 			}
-			return exchange.Cell{Bytes: spelling}, nil
+			return queryengine.ParseJSONCell(spelling)
 		}
-		if !total.isFraction() {
-			var value big.Rat
-			if total.wide != nil {
-				value.SetInt(&total.wide.integer)
-			} else {
-				value.SetInt64(total.small)
-			}
-			spelling, err := appendExactDecimal(nil, &value, total.dscale, maxBytes)
-			if err != nil {
-				return exchange.Cell{}, err
-			}
-			return exchange.Cell{Bytes: spelling}, nil
-		}
-		spelling, err := appendExactDecimal(nil, &total.wide.rational, total.dscale, maxBytes)
+		var value big.Rat
+		spelling, err := total.appendDecimalTo(nil, &value, maxBytes)
 		if err != nil {
-			return exchange.Cell{}, err
+			return queryengine.Cell{}, err
 		}
-		return exchange.Cell{Bytes: spelling}, nil
+		return queryengine.ParseJSONCell(spelling)
 	case Min, Max, MinText, MaxText, MinTimeTZ, MaxTimeTZ, MinInterval, MaxInterval:
 		_, maximum, order := kind.Extreme()
 		var state extreme
 		var scratch []byte
 		for i := range cells {
 			var err error
-			if scratch, err = addExtreme(&state, cells[i], maximum, order, scratch); err != nil {
-				return exchange.Cell{}, err
+			if scratch, err = addExtreme(&state, &cells[i], maximum, order, scratch); err != nil {
+				return queryengine.Cell{}, err
 			}
 		}
 		if !state.set {
-			return exchange.Cell{Null: true}, nil
+			return queryengine.NullCell(), nil
 		}
 		return state.cell, nil
 	default:
-		return exchange.Cell{}, fmt.Errorf("%w: aggregate kind %d has no scalar combiner", ErrAggregate, kind)
+		return queryengine.Cell{}, fmt.Errorf("%w: aggregate kind %d has no scalar combiner", ErrAggregate, kind)
 	}
 }
 
