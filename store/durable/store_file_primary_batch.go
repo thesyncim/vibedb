@@ -1451,6 +1451,19 @@ func (c *Table) reservePrimaryUnifiedOverlayRetentionLocked(
 // canAbsorbAllOverlayIntoBatchCOW reports whether the current batch can fold
 // every pending overlay bucket into volatile COW leaves in memory in the same
 // generation without forcing a synchronous disk fsync checkpoint.
+func (c *Table) canAbsorbTouchedOverlayIntoBatchCOW() bool {
+	if c == nil || c.primaryUnifiedOverlay == nil ||
+		!c.primaryUnifiedOverlay.hasPending() ||
+		c.primaryUnifiedOverlay.nearFull() ||
+		len(c.primaryPendingOverflowRetire) != 0 ||
+		c.primaryTailSplit != nil ||
+		c.primaryExactActive() {
+		return false
+	}
+	state := c.state.Load()
+	return state != nil && state.root.IndexCount == 0
+}
+
 func (c *Table) canAbsorbAllOverlayIntoBatchCOW() bool {
 	if c == nil || c.primaryUnifiedOverlay == nil ||
 		!c.primaryUnifiedOverlay.hasPending() ||
@@ -1544,6 +1557,7 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 	// structural commit. Give the physical planner the already synced
 	// generation without writing an intermediate checkpoint.
 	c.absorbOverlayOnCOW = false
+	c.absorbTouchedOnly = false
 	single := c.batchOverlayPlanned && len(c.batchPrimaryLeaves) == 1 &&
 		c.canAbsorbOverlayIntoBatchCOW(c.batchPrimaryLeaves[0].resident.Bucket)
 	if c.packedLogicalCutPending() {
@@ -1556,7 +1570,12 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 		}
 	}
 	if c.primaryUnifiedOverlay.hasPending() {
-		if single || c.canAbsorbAllOverlayIntoBatchCOW() {
+		if single {
+			c.absorbOverlayOnCOW = true
+		} else if c.canAbsorbTouchedOverlayIntoBatchCOW() {
+			c.absorbOverlayOnCOW = true
+			c.absorbTouchedOnly = true
+		} else if c.canAbsorbAllOverlayIntoBatchCOW() {
 			c.absorbOverlayOnCOW = true
 		} else if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
 			return stagedPrimaryBatch{}, err
@@ -1589,7 +1608,7 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 		if err := c.planPrimaryBatch(state, batch); err != nil {
 			return stagedPrimaryBatch{}, err
 		}
-		if c.absorbOverlayOnCOW && c.primaryUnifiedOverlay.hasPending() {
+		if c.absorbOverlayOnCOW && !c.absorbTouchedOnly && c.primaryUnifiedOverlay.hasPending() {
 			if err := c.appendPendingOverlayLeavesLocked(state); err != nil {
 				return stagedPrimaryBatch{}, err
 			}
@@ -1642,8 +1661,10 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 		if errors.Is(buildErr, ErrPrimaryLeafSplitRequired) {
 			lastErr = buildErr
 			wasAbsorb := c.absorbOverlayOnCOW
+			wasTouchedOnly := c.absorbTouchedOnly
 			c.absorbOverlayOnCOW = false
-			if wasAbsorb && c.primaryUnifiedOverlay.hasPending() &&
+			c.absorbTouchedOnly = false
+			if wasAbsorb && !wasTouchedOnly && c.primaryUnifiedOverlay.hasPending() &&
 				c.primaryUnifiedOverlay.bucketCount.Load() > 1 {
 				if err := c.materializePrimaryParentsLocked(
 					primaryMaterializationBarrier,
@@ -1734,8 +1755,17 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			// deferred parent would force a checkpoint at the next split.
 			if !conditional && c.canSplitIndexedOverlay() && !c.primaryUnifiedOverlay.hasPending() {
 				c.absorbOverlayOnCOW = false
+				c.absorbTouchedOnly = false
 				if staged, handled, err := c.stagePrimaryBatchOrdinaryOverlayLocked(batch); handled {
 					return staged, err
+				}
+			}
+			if c.primaryUnifiedOverlay.hasPending() {
+				if c.canAbsorbTouchedOverlayIntoBatchCOW() {
+					c.absorbOverlayOnCOW = true
+					c.absorbTouchedOnly = true
+				} else if c.canAbsorbAllOverlayIntoBatchCOW() {
+					c.absorbOverlayOnCOW = true
 				}
 			}
 			continue
@@ -3149,11 +3179,22 @@ func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 		c.publishFileState(nextState)
 	}
 	if c.absorbOverlayOnCOW {
-		// The absorbed records end at the generation this batch built on, and
-		// this batch's own rows supersede them in the leaves it just routed. A
-		// reader at this generation must resolve against those leaves alone;
-		// only a reader still at the prior generation keeps the overlay.
-		c.primaryUnifiedOverlay.markFolded(generation-1, false)
+		if c.absorbTouchedOnly {
+			for i := range c.batchPrimaryLeaves {
+				leaf := &c.batchPrimaryLeaves[i]
+				if leaf.skip {
+					continue
+				}
+				c.primaryUnifiedOverlay.markBucketFolded(leaf.resident.Bucket, generation-1)
+			}
+			c.absorbTouchedOnly = false
+		} else {
+			// The absorbed records end at the generation this batch built on, and
+			// this batch's own rows supersede them in the leaves it just routed. A
+			// reader at this generation must resolve against those leaves alone;
+			// only a reader still at the prior generation keeps the overlay.
+			c.primaryUnifiedOverlay.markFolded(generation-1, false)
+		}
 		c.absorbOverlayOnCOW = false
 	}
 	for _, prev := range c.batchPrimaryPrevVolatile {

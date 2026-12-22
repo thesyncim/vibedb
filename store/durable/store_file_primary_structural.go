@@ -1456,7 +1456,13 @@ stageStructuralExactAndState:
 	abort = false
 	c.installPrimaryExactResidentLocked(preparedExact)
 	if c.absorbOverlayOnStructural {
-		c.primaryUnifiedOverlay.markFolded(generation, retiring)
+		if c.absorbOverlayStructuralSingle {
+			c.primaryUnifiedOverlay.markBucketFolded(c.absorbOverlayStructuralBucket, generation)
+			c.absorbOverlayStructuralSingle = false
+			c.absorbOverlayStructuralBucket = 0
+		} else {
+			c.primaryUnifiedOverlay.markFolded(generation, retiring)
+		}
 		c.absorbOverlayOnStructural = false
 	}
 	var nextState *fileStoreState
