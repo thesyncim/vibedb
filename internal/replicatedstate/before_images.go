@@ -664,7 +664,6 @@ type beforeImagePending struct {
 func (s *beforeImageStaging) begin() {
 	s.bytes = s.bytes[:0]
 	s.slots = s.slots[:0]
-	clear(s.pending)
 	s.pending = s.pending[:0]
 }
 
@@ -711,7 +710,6 @@ func (s *beforeImageStaging) accept(
 
 // truncate drops the pending records of an entry rolled back after accept.
 func (s *beforeImageStaging) truncate(mark int) {
-	clear(s.pending[mark:])
 	s.pending = s.pending[:mark]
 }
 
