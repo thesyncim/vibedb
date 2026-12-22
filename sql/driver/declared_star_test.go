@@ -97,7 +97,7 @@ func TestDeclaredPositionalInsert(t *testing.T) {
 			}
 			exec("CREATE TABLE counter (z INTEGER, id INTEGER PRIMARY KEY, b INTEGER)")
 			exec("INSERT INTO counter VALUES (?, ?, ?), (?, ?, ?)", 10, 1, 7, 11, 2, nil)
-			for _, q := range []string{"INSERT INTO counter VALUES (1,3)", "INSERT INTO counter VALUES (1,3,4,5)", "INSERT INTO counter VALUES (1,3,4),(1,4)"} {
+			for _, q := range []string{"INSERT INTO counter VALUES (1,3,4,5)", "INSERT INTO counter VALUES (1,3,4),(1,4)", "INSERT INTO counter VALUES (1,3),(1,4,5)"} {
 				if _, err := conn.ExecContext(ctx, q); err == nil {
 					t.Fatalf("accepted wrong arity: %s", q)
 				}

@@ -330,8 +330,10 @@ Embedded inserts also accept `DEFAULT VALUES`, `INSERT ... SELECT` and
 identity overrides with `OVERRIDING SYSTEM VALUE` or `OVERRIDING USER VALUE`.
 On flat declared tables, several positional values follow declaration
 order. For the earlier `scores` table, `INSERT INTO scores VALUES (7, 25)`
-sets `player` to 7 and `points` to 25. The same order applies to
-`INSERT INTO scores SELECT player, points FROM staging`.
+sets `player` to 7 and `points` to 25. A row may stop early: the remaining
+columns take their defaults, and every row must have the same length. The
+same order applies to `INSERT INTO scores SELECT player, points FROM staging`,
+which must supply every column.
 
 **Name the column for a single scalar.** With no column list, a single
 placeholder, quoted string or JSON literal supplies a whole document.

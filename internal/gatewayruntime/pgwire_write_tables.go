@@ -72,7 +72,7 @@ func (w *postgresTableWriters) resolveWriteTable(q gateway.Query) (string, error
 		if entry := w.tableCache[slot].Load(); entry != nil && entry.sql == q.SQL {
 			return entry.table, nil
 		}
-		table, err := postgresWriteTable(q)
+		table, err := sqlast.WriteTarget(q.SQL)
 		if err != nil || table == "" {
 			return "", errors.Join(err, errInvalidDurableRequestAdapter)
 		}
@@ -80,28 +80,11 @@ func (w *postgresTableWriters) resolveWriteTable(q gateway.Query) (string, error
 		w.tableCache[slot].Store(&postgresTableCacheEntry{sql: strings.Clone(q.SQL), table: tableStr})
 		return tableStr, nil
 	}
-	table, err := postgresWriteTable(q)
+	table, err := sqlast.WriteTarget(q.SQL)
 	if err != nil || table == "" {
 		return "", errors.Join(err, errInvalidDurableRequestAdapter)
 	}
 	return table, nil
-}
-
-func postgresWriteTable(q gateway.Query) (string, error) {
-	s, err := sqlast.ParseStatement(q.SQL)
-	if err != nil {
-		return "", err
-	}
-	switch s.Kind {
-	case sqlast.KindInsert:
-		return s.Insert.Table, nil
-	case sqlast.KindUpdate:
-		return s.Update.Table, nil
-	case sqlast.KindDelete:
-		return s.Delete.Table, nil
-	default:
-		return "", errInvalidDurableRequestAdapter
-	}
 }
 
 func postgresTableJournalName(table string) string {
@@ -127,7 +110,7 @@ func openPostgresTableWriters(path string, authority serviceauthz.Authority, ser
 		table = "documents"
 	}
 	if legacy.record.Query != nil {
-		pending, parseErr := postgresWriteTable(*legacy.record.Query)
+		pending, parseErr := sqlast.WriteTarget(legacy.record.Query.SQL)
 		if parseErr != nil || legacy.record.Table != "" && pending != table {
 			_ = legacy.Close()
 			return fail(errors.Join(parseErr, errInvalidDurableRequestAdapter))
@@ -185,7 +168,7 @@ func openPostgresTableWriters(path string, authority serviceauthz.Authority, ser
 			return fail(errInvalidDurableRequestAdapter)
 		}
 		if lane.record.Query != nil {
-			pending, parseErr := postgresWriteTable(*lane.record.Query)
+			pending, parseErr := sqlast.WriteTarget(lane.record.Query.SQL)
 			if parseErr != nil || pending != table {
 				_ = lane.Close()
 				return fail(errors.Join(parseErr, errInvalidDurableRequestAdapter))

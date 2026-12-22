@@ -156,3 +156,63 @@ func TestPostgreSQLMergeExpressionBinding(t *testing.T) {
 		}
 	}
 }
+
+// Checked against PostgreSQL 16: a row without a column list may stop early,
+// and every row must then have the length of the first.
+func TestInsertWithoutColumnList(t *testing.T) {
+	catalog := fakeDeclarations{"t": {"id", "a", "b"}}
+	for _, tc := range []struct {
+		sql     string
+		columns int // 0 means refused
+	}{
+		{`INSERT INTO t VALUES (1, 2, 3)`, 3},
+		{`INSERT INTO t VALUES (1, 2), (3, 4)`, 2},
+		{`INSERT INTO t VALUES (1)`, 1},
+		{`INSERT INTO t VALUES (1 + 1, ?), (3, 4 * 2)`, 2},
+		{`INSERT INTO t VALUES (1, 2), (3)`, 0},
+		{`INSERT INTO t VALUES (1, 2), (3, 4, 5)`, 0},
+		{`INSERT INTO t VALUES (1, 2, 3, 4)`, 0},
+		{`INSERT INTO t (id, a, b) VALUES (1, 2)`, 0},
+	} {
+		var p Parser
+		var st Statement
+		err := p.ParseStatementWithCatalog(context.Background(), &st, tc.sql, catalog)
+		if tc.columns == 0 {
+			if err == nil {
+				t.Errorf("%s: accepted", tc.sql)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", tc.sql, err)
+			continue
+		}
+		for _, row := range st.Insert.Rows {
+			if len(st.Insert.Columns) != tc.columns || len(row.Values) != tc.columns ||
+				row.Exprs != nil && len(row.Exprs) != tc.columns {
+				t.Errorf("%s: %d columns, %d values, %d expressions, want %d",
+					tc.sql, len(st.Insert.Columns), len(row.Values), len(row.Exprs), tc.columns)
+			}
+		}
+	}
+}
+
+func TestWriteTarget(t *testing.T) {
+	for _, tc := range []struct{ sql, want string }{
+		{`INSERT INTO t VALUES (1, 2)`, "t"},
+		{`insert into "T x" (a) values (1)`, "T x"},
+		{`UPDATE public.t AS u SET a = 1`, "t"},
+		{`/* c */ DELETE FROM t -- x`, "t"},
+		{`WITH d AS (DELETE FROM s RETURNING id) INSERT INTO t SELECT id FROM d`, "t"},
+		{`WITH d AS (SELECT ')' AS "insert") UPDATE t SET a = 1`, "t"},
+		{`SELECT 1`, ""},
+		{`WITH d AS (SELECT 1) SELECT * FROM d`, ""},
+		{`INSERT t VALUES (1)`, ""},
+		{``, ""},
+	} {
+		got, err := WriteTarget(tc.sql)
+		if got != tc.want || (err == nil) != (tc.want != "") {
+			t.Errorf("%s: %q, %v, want %q", tc.sql, got, err, tc.want)
+		}
+	}
+}

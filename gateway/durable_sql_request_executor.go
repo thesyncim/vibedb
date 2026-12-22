@@ -554,8 +554,9 @@ func directSQLMutationEligible(
 		}
 	}
 	if containsFoldASCII(queries[0].SQL, "SELECT") || containsFoldASCII(queries[0].SQL, "RETURNING") {
-		if statement, err := sqlast.ParseStatement(queries[0].SQL); err == nil &&
-			statement.Kind == sqlast.KindInsert && statement.Insert != nil &&
+		// Without the catalog, an INSERT without a column list does not parse.
+		statement, err := sqlast.ParseStatement(queries[0].SQL)
+		if err != nil || statement.Kind == sqlast.KindInsert && statement.Insert != nil &&
 			(statement.Insert.Source != nil || (statement.Insert.Returning != nil && statement.Insert.HasConflictAction())) {
 			return false
 		}
