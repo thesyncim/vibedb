@@ -89,6 +89,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS accounts_email ON accounts(email);
 CREATE INDEX accounts_bio_tin ON accounts(bio) USING tin;
 ```
 
+`ADD COLUMN` with a `DEFAULT` gives every existing row the value, as in
+PostgreSQL. The default runs once per row, so `nextval()` and
+`gen_random_uuid()` differ between rows and `now()` does not. `SERIAL` and
+identity columns number the existing rows. A row that breaks the column's
+type, `NOT NULL`, `CHECK` or foreign key refuses the `ALTER`. A crash leaves
+the table with the whole change or without it. On a cluster table the
+default is evaluated once for all existing rows, and `SERIAL`, identity,
+`nextval()` and a column `CHECK` are refused.
+
 ### Column types
 
 | Stored value | Accepted declarations |

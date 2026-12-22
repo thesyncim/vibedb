@@ -620,7 +620,7 @@ func (d *database) replaceTableStorageLockedContext(
 	copyDocuments bool,
 ) error {
 	return d.replaceTableStorageWithGeneratedLockedContext(
-		ctx, name, indexes, schema, copyDocuments, "", "", nil, nil,
+		ctx, name, indexes, schema, copyDocuments, nil, nil, nil,
 	)
 }
 
@@ -630,10 +630,9 @@ func (d *database) replaceTableStorageWithGeneratedLockedContext(
 	indexes []indexMeta,
 	schema *store.Schema,
 	copyDocuments bool,
-	addedGeneratedPath string,
-	addedGeneratedExpr string,
-	mutateSchemaMeta func(*schemaMeta),
+	mutateMeta func(*tableMeta),
 	transform *schemaDDLTransform,
+	beforePublish func(candidate *table) error,
 ) error {
 	if err := d.settleCatalogLocked(); err != nil {
 		return err
@@ -663,16 +662,8 @@ func (d *database) replaceTableStorageWithGeneratedLockedContext(
 	meta.Indexes = cloneIndexMeta(indexes)
 	meta.Schema = schemaMetaFrom(schema)
 	preserveSchemaFieldMetadata(meta.Schema, old.meta.Schema)
-	if addedGeneratedPath != "" && addedGeneratedExpr != "" && meta.Schema != nil {
-		for i := range meta.Schema.Fields {
-			if meta.Schema.Fields[i].Path == addedGeneratedPath {
-				meta.Schema.Fields[i].GeneratedExpr = addedGeneratedExpr
-				break
-			}
-		}
-	}
-	if mutateSchemaMeta != nil && meta.Schema != nil {
-		mutateSchemaMeta(meta.Schema)
+	if mutateMeta != nil && meta.Schema != nil {
+		mutateMeta(meta)
 	}
 	meta.Materialized = false
 	candidate := &table{
@@ -688,13 +679,18 @@ func (d *database) replaceTableStorageWithGeneratedLockedContext(
 	if old.collection != nil {
 		if err := d.buildReplacementStorageWithGeneratedLocked(
 			ctx, name, old, candidate, copyDocuments,
-			addedGeneratedExpr != "" || typedAssignmentChanged(old.meta, candidate.meta), transform,
+			typedAssignmentChanged(old.meta, candidate.meta), transform,
 		); err != nil {
 			return err
 		}
 	}
 	if err := contextCheckpoint(ctx); err != nil {
 		return errors.Join(err, d.discardTableStorageLocked(name, candidate))
+	}
+	if beforePublish != nil {
+		if err := beforePublish(candidate); err != nil {
+			return errors.Join(err, d.discardTableStorageLocked(name, candidate))
+		}
 	}
 
 	detachedOld := false
@@ -844,6 +840,13 @@ func (d *database) buildReplacementStorageWithGeneratedLocked(
 	if err := d.ensureDataDir(); err != nil {
 		return err
 	}
+	var added *addedColumn
+	if transform != nil && transform.added != nil {
+		added = transform.added
+		if err := added.prepare(candidate.meta); err != nil {
+			return err
+		}
+	}
 	path := d.tablePathForMeta(candidate.meta)
 	file, err := createPublishableTableTemp(
 		d.dataDir, "."+filepath.Base(path)+".tmp-",
@@ -890,11 +893,17 @@ func (d *database) buildReplacementStorageWithGeneratedLocked(
 				if checkpointErr := contextCheckpoint(ctx); checkpointErr != nil {
 					return checkpointErr
 				}
-				docCopy, rewriteErr := transform.copyDocument(document, collection.MaxDocumentBytes())
+				var docCopy []byte
+				var rewriteErr error
+				if added != nil {
+					docCopy, rewriteErr = added.rewrite(document, candidate.schema, collection.MaxDocumentBytes())
+				} else {
+					docCopy, rewriteErr = transform.copyDocument(document, collection.MaxDocumentBytes())
+				}
 				if rewriteErr != nil {
 					return rewriteErr
 				}
-				if recomputeGenerated {
+				if recomputeGenerated && added == nil {
 					var genErr error
 					docCopy, genErr = applyGeneratedColumns(docCopy, candidate.meta, collection.MaxDocumentBytes(), false)
 					if genErr != nil {

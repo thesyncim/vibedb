@@ -64,9 +64,10 @@ func compileAddedColumnSchema(
 	return schema, false, nil
 }
 
-func (d *database) alterTableAddColumnStorageLockedContext(
+func (d *database) alterTableLockedContext(
 	ctx context.Context,
 	statement *query.DMLStatement,
+	env ExprEnv,
 ) error {
 	definition, err := statement.LowerAlterTable()
 	if err != nil {
@@ -90,73 +91,17 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		if err != nil || noOp {
 			return err
 		}
-		if alt := statement.Tree().AlterTable; alt != nil && alt.Column.HasGenerated {
+		alt := statement.Tree().AlterTable
+		if alt.Column.HasGenerated {
 			if err := validateAddedGeneratedColumn(t.meta.Schema, alt.Column); err != nil {
 				return err
 			}
 		}
-		var addedFK *foreignKeyMeta
-		if alt := statement.Tree().AlterTable; alt != nil && alt.Column.ForeignKey != nil {
-			prospectiveMeta := cloneTableMeta(t.meta)
-			prospectiveMeta.Schema = schemaMetaFrom(schema)
-			fk, fkErr := d.buildForeignKeyMetaLocked(definition.Table, prospectiveMeta, *alt.Column.ForeignKey, t.meta.ForeignKeys)
-			if fkErr != nil {
-				return fkErr
-			}
-			if valErr := d.validateExistingRowsForForeignKeyLocked(ctx, definition.Table, t, fk); valErr != nil {
-				return valErr
-			}
-			addedFK = &fk
-		}
-		var prevFields []schemaFieldMeta
-		if t.meta != nil && t.meta.Schema != nil {
-			prevFields = append(prevFields, t.meta.Schema.Fields...)
-		}
-		var addedGeneratedPath, addedGeneratedExpr string
-		var mutateAddedMeta func(*schemaMeta)
-		if alt := statement.Tree().AlterTable; alt != nil && alt.Column.Path != nil {
-			colPtr := string(alt.Column.Path.AppendPointer(nil))
-			if alt.Column.HasGenerated {
-				addedGeneratedPath = colPtr
-				addedGeneratedExpr = alt.Column.GeneratedSQL
-			}
-			if alt.Column.ExactNumeric || alt.Column.SQLType != "" {
-				exactNumeric, sqlType := alt.Column.ExactNumeric, alt.Column.SQLType
-				mutateAddedMeta = func(sm *schemaMeta) {
-					for i := range sm.Fields {
-						if sm.Fields[i].Path == colPtr {
-							sm.Fields[i].ExactNumeric = exactNumeric
-							sm.Fields[i].SQLType = sqlType
-							break
-						}
-					}
-				}
-			}
-		}
-		if err := d.replaceTableStorageWithGeneratedLockedContext(
-			ctx, definition.Table, t.meta.Indexes, schema, true,
-			addedGeneratedPath, addedGeneratedExpr, mutateAddedMeta, nil,
-		); err != nil {
+		added, err := newAddedColumn(&alt.Column, env)
+		if err != nil {
 			return err
 		}
-		if err := d.attachAddedColumnMetadataLocked(definition.Table, statement.Tree().AlterTable, prevFields); err != nil {
-			return err
-		}
-		if addedFK != nil {
-			cur := d.tables[definition.Table]
-			if cur != nil && cur.meta != nil {
-				prev := cur.meta.ForeignKeys
-				cur.meta.ForeignKeys = append(cur.meta.ForeignKeys, *addedFK)
-				if published, pErr := d.persistCatalogLocked(); pErr != nil {
-					if !published {
-						cur.meta.ForeignKeys = prev
-					}
-					return pErr
-				}
-				d.advanceLayoutEpochLocked()
-			}
-		}
-		return nil
+		return d.addColumnLocked(ctx, definition.Table, t, schema, added)
 	case sqlast.AlterDropColumn:
 		if slices.Contains(tableMetaPrimaryKeys(t.meta), definition.Field.Path) {
 			return fmt.Errorf("%w: ALTER TABLE cannot drop primary key column %q", ErrDependentObjects, definition.Field.Path)
@@ -193,8 +138,8 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		}, true); err != nil {
 			return err
 		}
-		if err := d.replaceTableStorageWithGeneratedLockedContext(ctx, definition.Table, t.meta.Indexes, schema, true, "", "", nil,
-			&schemaDDLTransform{dropKey: key}); err != nil {
+		if err := d.replaceTableStorageWithGeneratedLockedContext(ctx, definition.Table, t.meta.Indexes, schema, true, nil,
+			&schemaDDLTransform{dropKey: key}, nil); err != nil {
 			return err
 		}
 		return d.dropOwnedColumnSequencesLocked(definition.Table, key)
@@ -261,8 +206,9 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		}
 		targetPtr := definition.Field.Path
 		return d.replaceTableStorageWithGeneratedLockedContext(
-			ctx, definition.Table, t.meta.Indexes, schema, true, "", "",
-			func(sm *schemaMeta) {
+			ctx, definition.Table, t.meta.Indexes, schema, true,
+			func(meta *tableMeta) {
+				sm := meta.Schema
 				for i := range sm.Fields {
 					if sm.Fields[i].Path == targetPtr {
 						sm.Fields[i].ExactNumeric = exactNumeric
@@ -270,7 +216,7 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 						break
 					}
 				}
-			}, nil,
+			}, nil, nil,
 		)
 	case sqlast.AlterRenameColumn:
 		if slices.Contains(tableMetaPrimaryKeys(t.meta), definition.Field.Path) {
@@ -326,9 +272,10 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		if err != nil || noOp {
 			return err
 		}
-		var mutateRenamedMeta func(*schemaMeta)
+		var mutateRenamedMeta func(*tableMeta)
 		if renamedMeta.ExactNumeric {
-			mutateRenamedMeta = func(sm *schemaMeta) {
+			mutateRenamedMeta = func(meta *tableMeta) {
+				sm := meta.Schema
 				for i := range sm.Fields {
 					if sm.Fields[i].Path == newPtr {
 						sm.Fields[i].ExactNumeric = true
@@ -346,8 +293,8 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 			}
 		}
 		if err := d.replaceTableStorageWithGeneratedLockedContext(
-			ctx, definition.Table, renamedIndexes, schema, true, "", "", mutateRenamedMeta,
-			&schemaDDLTransform{renameOldKey: oldKey, renameNewKey: definition.NewName},
+			ctx, definition.Table, renamedIndexes, schema, true, mutateRenamedMeta,
+			&schemaDDLTransform{renameOldKey: oldKey, renameNewKey: definition.NewName}, nil,
 		); err != nil {
 			return err
 		}
@@ -446,17 +393,23 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 			return nil
 		}
 		if alt.Column.CheckSQL != "" {
-			t.meta.addCheckConstraint(alt.NewName, alt.Column.CheckSQL)
-			if err := t.meta.validateRules(); err != nil {
-				last := len(t.meta.Checks) - 1
-				t.meta.Checks = t.meta.Checks[:last]
-				if len(t.meta.CheckNames) > last {
-					t.meta.CheckNames = t.meta.CheckNames[:last]
-				}
-				t.meta.invalidateCompiledConstraints()
+			next := cloneTableMeta(t.meta)
+			next.addCheckConstraint(alt.NewName, alt.Column.CheckSQL)
+			if err := next.validateRules(); err != nil {
 				return err
 			}
-			if _, err := d.persistCatalogLocked(); err != nil {
+			next.invalidateCompiledConstraints()
+			if err := validateStoredRowChecks(ctx, t, next, env.Clock); err != nil {
+				return err
+			}
+			checks, names := t.meta.Checks, t.meta.CheckNames
+			t.meta.Checks, t.meta.CheckNames = next.Checks, next.CheckNames
+			t.meta.invalidateCompiledConstraints()
+			if published, err := d.persistCatalogLocked(); err != nil {
+				if !published {
+					t.meta.Checks, t.meta.CheckNames = checks, names
+					t.meta.invalidateCompiledConstraints()
+				}
 				return err
 			}
 			t.schemaRev = d.nextTableSchemaRevLocked()
@@ -687,126 +640,6 @@ func compileMutatedColumnSchema(
 	return schema, false, nil
 }
 
-func (d *database) attachAddedColumnMetadataLocked(
-	tableName string,
-	alt *sqlast.AlterTableStmt,
-	prevFields []schemaFieldMeta,
-) error {
-	t := d.tables[tableName]
-	if t == nil || t.meta == nil || t.meta.Schema == nil {
-		return nil
-	}
-	changed := false
-	// Restore prior fields' default/identity metadata preserved across storage rebuild.
-	if len(prevFields) > 0 {
-		prevByPath := make(map[string]schemaFieldMeta, len(prevFields))
-		for _, pf := range prevFields {
-			if pf.DefaultSQL != "" || pf.Identity != "" || pf.IdentitySequence != "" || pf.GeneratedExpr != "" || pf.ExactNumeric {
-				prevByPath[pf.Path] = pf
-			}
-		}
-		for i := range t.meta.Schema.Fields {
-			if pf, ok := prevByPath[t.meta.Schema.Fields[i].Path]; ok {
-				t.meta.Schema.Fields[i].DefaultSQL = pf.DefaultSQL
-				t.meta.Schema.Fields[i].Identity = pf.Identity
-				t.meta.Schema.Fields[i].IdentitySequence = pf.IdentitySequence
-				t.meta.Schema.Fields[i].GeneratedExpr = pf.GeneratedExpr
-				t.meta.Schema.Fields[i].ExactNumeric = pf.ExactNumeric
-				changed = true
-			}
-		}
-	}
-	var newSeqName string
-	var newSeqMeta *sequenceMeta
-	if alt != nil && alt.Column.Path != nil {
-		col := alt.Column
-		colPath := string(col.Path.AppendPointer(nil))
-		colName := strings.TrimPrefix(colPath, "/")
-		for i := range t.meta.Schema.Fields {
-			if t.meta.Schema.Fields[i].Path != colPath {
-				continue
-			}
-			if col.HasDefault && col.DefaultSQL != "" {
-				t.meta.Schema.Fields[i].DefaultSQL = col.DefaultSQL
-				changed = true
-			}
-			if col.HasGenerated && col.GeneratedSQL != "" {
-				t.meta.Schema.Fields[i].GeneratedExpr = col.GeneratedSQL
-				changed = true
-			}
-			if col.ExactNumeric {
-				t.meta.Schema.Fields[i].ExactNumeric = true
-				changed = true
-			}
-			if col.SQLType != "" && t.meta.Schema.Fields[i].SQLType != col.SQLType {
-				t.meta.Schema.Fields[i].SQLType = col.SQLType
-				changed = true
-			}
-			if col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone {
-				if err := checkCatalogSequenceCount(len(d.catalog.Sequences) + 1); err != nil {
-					return err
-				}
-				seqName := d.allocateOwnedSequenceNameLocked(tableName, colName, nil)
-				d.seqGen++
-				var seqOpts sqlast.SequenceOptions
-				defaultDT := "BIGINT"
-				if col.Serial != sqlast.SerialNone {
-					defaultDT = serialDefaultDataType(col.Serial)
-				} else if col.IdentityOptions != nil {
-					seqOpts = *col.IdentityOptions
-				}
-				seqMeta, seqErr := buildSequenceMetaFromOptions(
-					seqName, seqOpts, defaultDT, tableName, colName, d.seqGen,
-				)
-				if seqErr != nil {
-					return seqErr
-				}
-				newSeqName = seqName
-				newSeqMeta = seqMeta
-				t.meta.Schema.Fields[i].IdentitySequence = seqName
-				if col.Serial != sqlast.SerialNone {
-					t.meta.Schema.Fields[i].DefaultSQL = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
-				} else if col.Identity == sqlast.IdentityAlways {
-					t.meta.Schema.Fields[i].Identity = "always"
-				} else if col.Identity == sqlast.IdentityByDefault {
-					t.meta.Schema.Fields[i].Identity = "by_default"
-				}
-				changed = true
-			}
-			break
-		}
-	}
-	if !changed && newSeqMeta == nil {
-		return nil
-	}
-	if newSeqMeta != nil {
-		d.catalog.Sequences[newSeqName] = newSeqMeta
-	}
-	if published, err := d.persistCatalogLocked(); err != nil {
-		if !published && newSeqMeta != nil {
-			delete(d.catalog.Sequences, newSeqName)
-		}
-		return err
-	}
-	if newSeqMeta != nil {
-		d.seqMu.Lock()
-		if d.sequences == nil {
-			d.sequences = make(map[string]*runtimeSequence)
-		}
-		d.sequences[newSeqName] = &runtimeSequence{
-			name:         newSeqName,
-			meta:         *newSeqMeta,
-			curValue:     newSeqMeta.Start,
-			curCalled:    false,
-			logRemaining: 0,
-		}
-		d.seqMu.Unlock()
-		_ = d.persistSequenceEntry(newSeqName, newSeqMeta.Start, false, newSeqMeta.Generation)
-	}
-	d.advanceLayoutEpochLocked()
-	return nil
-}
-
 // The storage schema sorts paths for stable hashing. The SQL catalog keeps
 // declaration order so SELECT * and positional INSERT agree across reopen.
 // Only DDL builds this temporary lookup. No ordinal is stored per field.
@@ -987,4 +820,23 @@ func (d *database) updateRenamedColumnMetadataLocked(
 	}
 	d.advanceLayoutEpochLocked()
 	return nil
+}
+
+// validateStoredRowChecks reports the first row of t that breaks a CHECK meta
+// declares.
+func validateStoredRowChecks(ctx context.Context, t *table, meta *tableMeta, clock query.Clock) error {
+	if t.collection == nil {
+		return nil
+	}
+	snapshot, err := t.collection.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer snapshot.Close()
+	return rangeTableSnapshotRaw(t, snapshot, t.collection.MaxKeyBytes(), func(_, document []byte) error {
+		if err := contextCheckpoint(ctx); err != nil {
+			return err
+		}
+		return validateCheckConstraints(meta, document, clock)
+	})
 }
