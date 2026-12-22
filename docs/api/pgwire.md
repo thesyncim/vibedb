@@ -481,5 +481,5 @@ captured queries from psql 18.4 (`\l`, `\dn`, `\dt`, `\di`, `\d`, `\df`,
 | Connections and authentication | [Server options](../../pgwire/server.go), [session](../../pgwire/session.go), [SCRAM](../../pgwire/scram.go) |
 | Protocol and types | [Limits](../../pgwire/proto.go), [extended query](../../pgwire/extended.go), [rows](../../pgwire/rows.go), [errors](../../pgwire/pgerror.go) |
 | Session and catalog behavior | [Commands](../../pgwire/command.go), [discovery](../../pgwire/catalog_shim.go), [virtual tables](../../pgwire/catalog_virtual_tables.go) |
-| Cluster writes | [Gateway](../../gateway/pgwire_write.go), [Go client tests](../../integration/pgclient/pgclient_test.go) |
+| Cluster writes | [Gateway](../../gateway/pgwire_write_exec.go), [Go client tests](../../integration/pgclient/pgclient_test.go) |
 | Compatibility probes | [JDBC](../../integration/jdbc/README.md), [upstream regression suite](../../integration/pgcompat/README.md) |

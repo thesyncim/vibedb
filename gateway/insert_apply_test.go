@@ -114,7 +114,7 @@ func TestInteractiveInsertCosts(t *testing.T) {
 func TestAutocommitInsertCosts(t *testing.T) {
 	exec, _, _ := newInsertHarness(t)
 	snapshot, profile := exec.catalog.Current(), exec.profileFor(ClassInteractive)
-	for rows, limit := range map[int]float64{1: 15, 100: 118} {
+	for rows, limit := range map[int]float64{1: 11, 100: 114} {
 		values := strings.TrimSuffix(strings.Repeat("(?, 'g', 1),", rows), ",")
 		params := make([]shardservice.Param, rows)
 		for i := range params {
