@@ -976,11 +976,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 				}
 			}
 		}
-		if err := c.canonicalizeStatementTimestampPredicates(ctx, tree, s); err != nil {
-			_ = s.Close()
-			return nil, err
-		}
-		if err := c.bindStatementColumnTypes(ctx, tree); err != nil {
+		if err := c.bindStatementColumnTypes(ctx, tree, s, queryParameterTypes); err != nil {
 			_ = s.Close()
 			return nil, err
 		}
@@ -1139,10 +1135,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 			err = c.validateSQLPathComparisonDomains(ctx, src, domainTree)
 		}
 		if err == nil {
-			err = c.canonicalizeStatementTimestampPredicates(ctx, tree, s)
-		}
-		if err == nil {
-			err = c.bindStatementColumnTypes(ctx, tree)
+			err = c.bindStatementColumnTypes(ctx, tree, s, queryParameterTypes)
 		}
 		if err == nil {
 			var scratch *query.DMLScratch

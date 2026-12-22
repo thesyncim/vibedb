@@ -163,7 +163,7 @@ func validateReplicatedAlterTypeData(
 	if !sqldriver.AlterTypeNeedsRowRewrite(oldCol.Types, alt.Column.Type, alt.UsingSQL) {
 		return nil
 	}
-	conv, err := sqldriver.NewAlterTypeConverter(colName, alt.Column.Type, oldCol.Required, alt.UsingSQL)
+	conv, err := sqldriver.NewAlterTypeConverter(colName, alt.Column.Type, oldCol.Required, alt.UsingSQL, tableInfoColumns{info.Columns})
 	if err != nil {
 		return err
 	}

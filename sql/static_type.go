@@ -151,7 +151,7 @@ func CastType(target ScalarCastTarget, hint ScalarCastHint) SQLType {
 	case ScalarCastText:
 		// Temporal casts are text-stored values whose hint names the type.
 		switch hint {
-		case ScalarCastHintNone:
+		case ScalarCastHintNone, ScalarCastHintOther:
 			return SQLTypeText
 		case ScalarCastHintTimestamp:
 			return SQLTypeTimestamp

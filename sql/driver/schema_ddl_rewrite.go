@@ -496,8 +496,9 @@ type AlterTypeConverter struct {
 }
 
 // NewAlterTypeConverter compiles a reusable converter for one ALTER COLUMN TYPE
-// statement. Callers must call Close when done.
-func NewAlterTypeConverter(colName string, targetType sqlast.JSONType, required bool, usingSQL string) (*AlterTypeConverter, error) {
+// statement. columns types the row the USING expression reads. Callers must
+// call Close when done.
+func NewAlterTypeConverter(colName string, targetType sqlast.JSONType, required bool, usingSQL string, columns sqlast.ColumnTypeResolver) (*AlterTypeConverter, error) {
 	if colName == "" {
 		return nil, ErrInvalidTableDefinition
 	}
@@ -508,7 +509,7 @@ func NewAlterTypeConverter(colName string, targetType sqlast.JSONType, required 
 		usingSQL:   strings.TrimSpace(usingSQL),
 	}
 	if c.usingSQL != "" {
-		stmt, err := query.PrepareStatement("SELECT (" + c.usingSQL + ") FROM _alter_type")
+		stmt, err := prepareTypedSelect("SELECT ("+c.usingSQL+") FROM _alter_type", columns)
 		if err != nil {
 			return nil, err
 		}

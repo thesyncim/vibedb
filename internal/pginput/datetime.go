@@ -96,6 +96,43 @@ func ParseDate(text string, now time.Time) (Date, error) {
 	return finishDate(dt)
 }
 
+// ParseTimestamp parses PostgreSQL TIMESTAMP (withZone false) or TIMESTAMP
+// WITH TIME ZONE input: [ParseDate]'s forms with an optional time, rounded to
+// microseconds. TIMESTAMP ignores a zone; TIMESTAMP WITH TIME ZONE applies
+// it, and reads input without one in the UTC session zone. The result is UTC.
+func ParseTimestamp(text string, withZone bool, now time.Time) (time.Time, DateSpecial, error) {
+	dt, err := decodeDateTime(text, false)
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	var at time.Time
+	switch {
+	case dt.special != DateFinite:
+		return time.Time{}, dt.special, nil
+	case dt.now:
+		return now.UTC().Truncate(time.Microsecond), DateFinite, nil
+	case dt.relative:
+		y, m, d := now.UTC().AddDate(0, 0, dt.relativeDays).Date()
+		at = time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+	case !dt.hasDate:
+		return time.Time{}, 0, ErrDateTimeSyntax
+	default:
+		d, err := finishDate(dt)
+		if err != nil {
+			return time.Time{}, 0, err
+		}
+		at = time.Date(d.Year, time.Month(d.Month), d.Day, 0, 0, 0, 0, time.UTC)
+	}
+	at = at.Add(time.Duration(dt.micros) * time.Microsecond)
+	if withZone && dt.hasZone {
+		at = at.Add(-time.Duration(dt.zone) * time.Second)
+	}
+	if y := at.Year(); y < MinDateYear || y > MaxDateYear {
+		return time.Time{}, 0, ErrDateRange
+	}
+	return at, DateFinite, nil
+}
+
 func finishDate(dt dateTime) (Date, error) {
 	y := dt.year
 	if dt.yearDigits <= 2 && !dt.bc {

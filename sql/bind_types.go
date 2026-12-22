@@ -1,5 +1,7 @@
 package sql
 
+import "time"
+
 // ColumnTypeFunc answers the declared static type of one column of a physical
 // table, or SQLTypeUnknown when the table is schemaless or the column is not
 // declared. pointer is the JSON Pointer of the column path ("/a").
@@ -62,16 +64,51 @@ func (b *typeBinder) checkAggregate(agg AggKind, p *PathExpr) {
 	}
 }
 
-// BindAssignmentTypes annotates the paths of UPDATE assignment values, which
-// read the target table's current row.
-func BindAssignmentTypes(table string, assignments []UpdateAssignment, column ColumnTypeFunc) {
-	if column == nil || table == "" {
-		return
+// BindStatementTypes is the catalog-aware analysis every engine runs on a
+// parsed SELECT, INSERT, UPDATE or DELETE before it compiles, routes or
+// pushes any of it down: [BindColumnTypes] over every path, then
+// [CoerceUnknownLiterals]. It may run again on a tree it already bound.
+func BindStatementTypes(tree *Statement, column ColumnTypeResolver, params []SQLType, now time.Time) error {
+	if tree == nil || column == nil {
+		return nil
 	}
-	b := typeBinder{column: column, fallbackTable: table}
-	for i := range assignments {
-		b.scalar(nil, assignments[i].Expr)
+	b := typeBinder{resolver: column}
+	switch tree.Kind {
+	case KindSelect:
+		b.statement(tree.Select)
+	case KindInsert:
+		if ins := tree.Insert; ins != nil {
+			b.statement(ins.Source)
+			// ON CONFLICT reads the target's current row and EXCLUDED,
+			// which has the target's columns.
+			b.fallbackTable = ins.Table
+			if u := ins.OnConflictUpdate; u != nil {
+				for i := range u.Assignments {
+					b.scalar(nil, u.Assignments[i].Expr)
+				}
+				b.predicate(nil, u.Where)
+			}
+			b.statement(ins.Returning)
+		}
+	case KindUpdate:
+		if u := tree.Update; u != nil {
+			b.statement(u.Filter)
+			b.fallbackTable = u.Table
+			for i := range u.Assignments {
+				b.scalar(u.Filter, u.Assignments[i].Expr)
+			}
+			b.statement(u.Returning)
+		}
+	case KindDelete:
+		if d := tree.Delete; d != nil {
+			b.statement(d.Filter)
+			b.statement(d.Returning)
+		}
 	}
+	if b.err != nil {
+		return b.err
+	}
+	return CoerceUnknownLiterals(tree, params, now)
 }
 
 // ColumnTypeResolver resolves a physical column directly from its parsed
@@ -101,7 +138,15 @@ type typeBinder struct {
 	seen          map[*SelectStmt]bool
 	ctes          map[*SelectStmt]*CommonTableExpr
 	outputs       map[*SelectStmt][]SQLType
+	stars         map[starColumn]SQLType
+	captured      map[*PathExpr]SQLType
 	ptr           []byte
+}
+
+// starColumn is a column read through a query whose select list has a star.
+type starColumn struct {
+	query *SelectStmt
+	name  string
 }
 
 func (b *typeBinder) statement(s *SelectStmt) {
@@ -142,6 +187,7 @@ func (b *typeBinder) statement(s *SelectStmt) {
 			continue
 		}
 		b.outer = append(b.outer, s)
+		b.capture(s.From[i].Lateral)
 		b.statement(s.From[i].Query)
 		if fn := s.From[i].Function; fn != nil {
 			for j := range fn.Args {
@@ -170,6 +216,12 @@ func (b *typeBinder) statement(s *SelectStmt) {
 			if w.Argument != nil {
 				arg = w.Argument.Type
 			}
+			for _, e := range w.Spec.PartitionScalars {
+				b.scalar(s, e)
+			}
+			for j := range w.Spec.OrderBy {
+				b.scalar(s, w.Spec.OrderBy[j].Scalar)
+			}
 			switch w.Kind {
 			case WindowMin:
 				b.checkExtremes("min", arg)
@@ -180,6 +232,12 @@ func (b *typeBinder) statement(s *SelectStmt) {
 	}
 	for _, p := range s.GroupBy {
 		b.path(s, p)
+	}
+	for _, e := range s.DistinctOnExprs() {
+		b.scalar(s, e)
+	}
+	for _, e := range s.GroupByScalarExprs() {
+		b.scalar(s, e)
 	}
 	for i := range s.OrderBy {
 		b.path(s, s.OrderBy[i].Path)
@@ -209,6 +267,7 @@ func (b *typeBinder) subquery(owner, sub *SelectStmt) {
 		b.outer = append(b.outer, owner)
 		defer func() { b.outer = b.outer[:len(b.outer)-1] }()
 	}
+	b.capture(sub.Correlation)
 	b.statement(sub)
 }
 
@@ -261,33 +320,37 @@ func (b *typeBinder) path(owner *SelectStmt, p *PathExpr) {
 	}
 	if owner == nil {
 		if b.fallbackTable != "" && len(p.Segments) == 1 && !p.Segments[0].IsIndex {
-			b.ptr = p.AppendPointer(b.ptr[:0])
-			p.Type = b.column(b.fallbackTable, string(b.ptr))
+			p.Type = b.columnType(b.fallbackTable, p.Segments)
 		}
 		return
 	}
-	if c := owner.Correlation; c != nil {
-		for i := range c.References {
-			if c.References[i].Path != p {
-				continue
-			}
-			p.Type = b.correlated(c, c.References[i].Binding)
-			return
-		}
+	if t, ok := b.captured[p]; ok {
+		p.Type = t
+		return
 	}
 	p.Type = b.relationPath(owner, p.Source, p.Segments)
 }
 
-func (b *typeBinder) correlated(c *CorrelationSpec, binding int) SQLType {
-	if binding < 0 || binding >= len(c.Bindings) {
-		return SQLTypeUnknown
+// capture types every outer reference of a correlated or LATERAL query about
+// to be bound, while b.outer ends with the SELECT that contains it.
+func (b *typeBinder) capture(c *CorrelationSpec) {
+	if c == nil {
+		return
 	}
-	bind := c.Bindings[binding]
-	idx := len(b.outer) - 1 - bind.Depth
-	if idx < 0 || idx >= len(b.outer) {
-		return SQLTypeUnknown
+	for _, ref := range c.References {
+		if ref.Path == nil || ref.Binding < 0 || ref.Binding >= len(c.Bindings) {
+			continue
+		}
+		bind := &c.Bindings[ref.Binding]
+		t := SQLTypeUnknown
+		if i := len(b.outer) - bind.Depth; i >= 0 && i < len(b.outer) {
+			t = b.relationPath(b.outer[i], bind.Source, bind.Segments)
+		}
+		if b.captured == nil {
+			b.captured = make(map[*PathExpr]SQLType)
+		}
+		b.captured[ref.Path] = t
 	}
-	return b.relationPath(b.outer[idx], bind.Source, bind.Segments)
 }
 
 func (b *typeBinder) relationPath(owner *SelectStmt, source int, segments []Segment) SQLType {
@@ -300,20 +363,52 @@ func (b *typeBinder) relationPath(owner *SelectStmt, source int, segments []Segm
 		if rel.Name == "" {
 			return SQLTypeUnknown
 		}
-		if b.resolver != nil {
-			return b.resolver.ResolveColumnType(rel.Name, segments)
-		}
-		tmp := PathExpr{Segments: segments}
-		b.ptr = tmp.AppendPointer(b.ptr[:0])
-		return b.column(rel.Name, string(b.ptr))
+		return b.columnType(rel.Name, segments)
 	case RelationDerived, RelationCTE:
 		if rel.Query == nil || len(segments) != 1 || segments[0].IsIndex {
 			return SQLTypeUnknown
 		}
 		return b.outputType(rel.Query, segments[0].Key)
+	case RelationFunction:
+		return tableFunctionType(rel.Function, segments)
 	default:
 		return SQLTypeUnknown
 	}
+}
+
+func tableFunctionType(fn *TableFunction, segments []Segment) SQLType {
+	if fn == nil || len(segments) != 1 || segments[0].IsIndex {
+		return SQLTypeUnknown
+	}
+	if last := len(fn.Columns) - 1; fn.Ordinality && last >= 0 && segments[0].Key == fn.Columns[last] {
+		return SQLTypeInt8
+	}
+	return SQLTypeUnknown
+}
+
+func (b *typeBinder) columnType(table string, segments []Segment) SQLType {
+	if b.resolver != nil {
+		return b.resolver.ResolveColumnType(table, segments)
+	}
+	tmp := PathExpr{Segments: segments}
+	b.ptr = tmp.AppendPointer(b.ptr[:0])
+	return b.column(table, string(b.ptr))
+}
+
+// OutputColumnType is the static type of the output column called name in q,
+// which [BindStatementTypes] has bound. columns, when not empty, renames the
+// outputs in order.
+func OutputColumnType(q *SelectStmt, columns []string, name string) SQLType {
+	// Marking q visited reads its bound types without binding it again.
+	b := typeBinder{first: q}
+	types, names := b.outputTypes(q)
+	copy(names, columns)
+	for i := range names {
+		if names[i] == name {
+			return types[i]
+		}
+	}
+	return SQLTypeUnknown
 }
 
 // outputType is the static type of the output column called name in q.
@@ -324,7 +419,59 @@ func (b *typeBinder) outputType(q *SelectStmt, name string) SQLType {
 			return types[i]
 		}
 	}
-	return SQLTypeUnknown
+	return b.starType(q, name)
+}
+
+// starType is the type of the column called name that a star in q's select
+// list passes through from its FROM items.
+func (b *typeBinder) starType(q *SelectStmt, name string) SQLType {
+	key := starColumn{q, name}
+	if t, ok := b.stars[key]; ok {
+		return t
+	}
+	t := SQLTypeUnknown
+	if q.Set != nil {
+		t = b.setStarType(q.Set.Root, name)
+	} else if hasStar(q) {
+		segments := []Segment{{Key: name}}
+		for i := 0; i < len(q.From) && t == SQLTypeUnknown; i++ {
+			t = b.relationPath(q, i, segments)
+		}
+	}
+	if b.stars == nil {
+		b.stars = make(map[starColumn]SQLType)
+	}
+	b.stars[key] = t
+	return t
+}
+
+func (b *typeBinder) setStarType(e *SetExpr, name string) SQLType {
+	if e == nil {
+		return SQLTypeUnknown
+	}
+	t := SQLTypeUnknown
+	if e.Select != nil {
+		t = b.outputType(e.Select, name)
+	}
+	for _, kid := range [...]*SetExpr{e.Left, e.Right, e.Child} {
+		switch k := b.setStarType(kid, name); {
+		case t == SQLTypeUnknown:
+			t = k
+		case k != SQLTypeUnknown:
+			t = CommonType(t, k)
+		}
+	}
+	return t
+}
+
+func hasStar(q *SelectStmt) bool {
+	for i := range q.Columns {
+		c := &q.Columns[i]
+		if c.Path != nil && len(c.Path.Segments) == 0 && c.Agg == AggNone {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *typeBinder) outputTypes(q *SelectStmt) ([]SQLType, []string) {
@@ -356,6 +503,12 @@ func (b *typeBinder) outputTypes(q *SelectStmt) ([]SQLType, []string) {
 	}
 	if q.Set != nil {
 		mergeSetTypes(q.Set.Root, types)
+	} else {
+		for i := range types {
+			if types[i] == SQLTypeUnknown && isUnknownLiteral(leaf.Columns[i].Scalar) {
+				types[i] = SQLTypeText
+			}
+		}
 	}
 	if b.outputs == nil {
 		b.outputs = make(map[*SelectStmt][]SQLType)
@@ -364,12 +517,23 @@ func (b *typeBinder) outputTypes(q *SelectStmt) ([]SQLType, []string) {
 	return types, names
 }
 
+// isUnknownLiteral reports a bare quoted literal or a parameter. As a query's
+// output column it is text, as PostgreSQL resolves it.
+func isUnknownLiteral(e *ScalarExpr) bool {
+	return e != nil && e.Kind == ScalarLiteral && (e.Value.Kind == OperandString || e.Value.Kind == OperandParam)
+}
+
 // mergeSetTypes resolves each set-operation output column to the common type
 // of every leaf, as PostgreSQL's select_common_type does for UNION,
 // INTERSECT, and EXCEPT.
 func mergeSetTypes(e *SetExpr, types []SQLType) {
 	if e == nil {
 		return
+	}
+	if e.Kind == SetValuesExpr && e.Values != nil {
+		for i := range types {
+			types[i] = valuesType(e.Values.Rows, i)
+		}
 	}
 	if leaf := e.Select; leaf != nil {
 		for i := range types {
@@ -381,6 +545,39 @@ func mergeSetTypes(e *SetExpr, types []SQLType) {
 	mergeSetTypes(e.Left, types)
 	mergeSetTypes(e.Right, types)
 	mergeSetTypes(e.Child, types)
+}
+
+// valuesType is the common type of one VALUES column. A quoted literal takes
+// the type of the typed rows, and a column of nothing else is text.
+func valuesType(rows []SetValuesRow, column int) SQLType {
+	t, typed, literal := SQLTypeUnknown, false, false
+	for i := range rows {
+		if column >= len(rows[i].Values) {
+			return SQLTypeUnknown
+		}
+		v := &rows[i].Values[column]
+		switch {
+		case v.Null:
+			continue
+		case v.TypedConstant && v.Operand.Kind == OperandString:
+			return SQLTypeUnknown // possibly a date or UUID
+		case v.Operand.Kind == OperandString && v.Operand.Type == SQLTypeUnknown:
+			literal = true
+			continue
+		}
+		switch k := OperandType(v.Operand); {
+		case k == SQLTypeUnknown:
+			return SQLTypeUnknown
+		case !typed:
+			t, typed = k, true
+		default:
+			t = CommonType(t, k)
+		}
+	}
+	if !typed && literal {
+		return SQLTypeText
+	}
+	return t
 }
 
 // OutputColumnName is the name a derived-table reference uses for col: its
@@ -412,7 +609,7 @@ func ResultColumnType(col *ResultColumn) SQLType {
 	case col.Scalar != nil:
 		return ScalarType(col.Scalar)
 	case col.Window != nil:
-		return SQLTypeUnknown
+		return windowType(col.Window)
 	case col.Agg != AggNone:
 		var arg SQLType
 		if col.Path != nil {
@@ -423,6 +620,29 @@ func ResultColumnType(col *ResultColumn) SQLType {
 		return col.Path.Type
 	}
 	return SQLTypeUnknown
+}
+
+// windowType is a window call's PostgreSQL result type.
+func windowType(w *WindowExpr) SQLType {
+	arg := SQLTypeUnknown
+	if w.Argument != nil {
+		arg = w.Argument.Type
+	} else if w.ArgumentScalar != nil {
+		arg = ScalarType(w.ArgumentScalar)
+	}
+	switch w.Kind {
+	case WindowRowNumber, WindowRank, WindowDenseRank, WindowCount:
+		return SQLTypeInt8
+	case WindowNTile:
+		return SQLTypeInt4
+	case WindowPercentRank, WindowCumeDist:
+		return SQLTypeFloat8
+	case WindowSum:
+		return AggregateType(AggSum, arg)
+	case WindowAvg:
+		return AggregateType(AggAvg, arg)
+	}
+	return arg
 }
 
 // CommonType is the type two branches of a CASE, COALESCE, or set operation
@@ -524,6 +744,8 @@ func OperandType(v Operand) SQLType {
 		return NumberLiteralType(v.Text)
 	case OperandBool:
 		return SQLTypeBool
+	case OperandString:
+		return v.Type
 	}
 	return SQLTypeUnknown
 }

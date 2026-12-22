@@ -189,6 +189,7 @@ func (p *Parser) compareWithScalarRight(
 	if right.Kind == ScalarCast && right.Cast == ScalarCastText && right.Left != nil &&
 		right.Left.Kind == ScalarLiteral && right.Left.Value.Kind == OperandString {
 		val := right.Left.Value
+		val.Type = castLiteralType(right)
 		if op >= OpEq && op <= OpGe {
 			switch right.CastHint {
 			case ScalarCastHintTimestamptz:
@@ -696,6 +697,16 @@ func directTypedConstantOperand(expr *ScalarExpr) (Operand, bool) {
 	return value, typed && ok
 }
 
+// castLiteralType is the type a cast in the text domain gives a string
+// constant: text for a string type. Any other type is stored as text too, and
+// its constant takes the type of the column it is compared with.
+func castLiteralType(cast *ScalarExpr) SQLType {
+	if cast.CastHint == ScalarCastHintNone {
+		return SQLTypeText
+	}
+	return SQLTypeUnknown
+}
+
 // foldTypedConstantOperand recognizes typed integers and source-independent BOOL/TEXT cast
 // chains. Successful allocation-free conversions can retain the native
 // path/literal predicate lane. Bad input on a valid outer cast deliberately
@@ -728,15 +739,16 @@ func foldTypedConstantOperand(expr *ScalarExpr) (Operand, bool, bool) {
 	if expr.Cast == ScalarCastText {
 		switch value.Kind {
 		case OperandString:
+			value.Type = castLiteralType(expr)
 			return value, true, true
 		case OperandBool:
 			text := "false"
 			if value.Bool {
 				text = "true"
 			}
-			return Operand{Kind: OperandString, Text: text, Pos: expr.Pos}, true, true
+			return Operand{Kind: OperandString, Text: text, Type: castLiteralType(expr), Pos: expr.Pos}, true, true
 		case OperandNumber:
-			return Operand{Kind: OperandString, Text: value.Text, Pos: expr.Pos}, true, true
+			return Operand{Kind: OperandString, Text: value.Text, Type: castLiteralType(expr), Pos: expr.Pos}, true, true
 		default:
 			return Operand{}, true, false
 		}
@@ -2161,6 +2173,7 @@ func (p *Parser) foldArrayElementCast(val Operand, target ScalarCastTarget, cast
 	}
 	switch target {
 	case ScalarCastText:
+		// ARRAY elements carry no type: pg_dump casts each one to text.
 		switch val.Kind {
 		case OperandString:
 			return val, nil

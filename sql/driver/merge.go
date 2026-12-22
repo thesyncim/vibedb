@@ -146,11 +146,37 @@ func (c *conn) runMergeInternal(
 			}
 		}
 	}
-	plan, err := compileMergePlan(m, targetMeta, targetAlias, sourceAlias, wantReturning)
+	source := RelationType{Name: sourceAlias, Table: m.SourceTable, Columns: c}
+	if !srcIsTable {
+		text := m.SourceSQL
+		if m.SourceQuery == nil {
+			text = "SELECT * FROM " + quoteSQLIdent(m.SourceTable)
+		}
+		prepared, prepErr := c.prepareContext(ctx, text)
+		if prepErr != nil {
+			return 0, nil, nil, prepErr
+		}
+		defer prepared.Close()
+		if prepared.tree != nil {
+			source = RelationType{Name: sourceAlias, Query: prepared.tree.Select, QueryColumns: m.SourceColumns}
+		}
+	}
+	types := RelationTypes{{Name: targetAlias, Table: m.TargetTable, Columns: targetMeta}, source}
+	params := make([]sqlast.SQLType, max(m.Params, len(args)))
+	if c.db != nil {
+		c.db.mu.RLock()
+	}
+	plan, err := compileMergePlan(m, targetMeta, targetAlias, sourceAlias, wantReturning, types, params, c.transactionNow())
+	if c.db != nil {
+		c.db.mu.RUnlock()
+	}
 	if err != nil {
 		return 0, nil, nil, err
 	}
 	defer plan.release()
+	if err := CoerceParameters(args, params, c.transactionNow()); err != nil {
+		return 0, nil, nil, err
+	}
 
 	// MERGE runs atomically in an internal transaction (autocommit) or an
 	// internal savepoint (inside a user transaction).

@@ -661,7 +661,13 @@ func (p *postgresWriteStatement) QueryInto(ctx context.Context, args []any, rows
 		return fmt.Errorf("gateway: mutation returns no rows")
 	}
 	if p.activeReturning != nil {
-		tree, err := sqlast.ParseStatement(p.text)
+		var parser sqlast.Parser
+		tree := new(sqlast.Statement)
+		snap := p.session.backend.Executor.catalog.Current()
+		err := snap.parseSQL(ctx, &parser, tree, p.text)
+		if err == nil {
+			err = (gatewayColumnResolver{snapshot: snap, session: p.session}).bindTypes(ctx, tree, make([]sqlast.SQLType, tree.Params()))
+		}
 		if err != nil {
 			return err
 		}
@@ -1382,12 +1388,15 @@ func collectDistributedWritePhysicalTables(parsed *sqlast.Statement) []string {
 }
 
 // One session-local parse arena serves all short distributed writes. The
-// syntax tree borrows owned statement text and is independent of the catalog.
-// Execution still resolves the current schema, routes and triggers each time.
+// syntax tree borrows owned statement text and holds the column types and
+// typed literals of one catalog generation, so a later generation parses
+// again; schema, routes and triggers are resolved on every execution.
 type postgresWriteScratch struct {
-	text   string
-	parser sqlast.Parser
-	stmt   sqlast.Statement
+	text       string
+	generation uint64
+	parser     sqlast.Parser
+	stmt       sqlast.Statement
+	types      []sqlast.SQLType // as in postgresStatement.columnTypes
 }
 
 // Keep the invoker scoped to one statement. CALL and direct writes use the
@@ -1403,14 +1412,20 @@ func (s *postgresSession) execTriggerAwareWrite(ctx context.Context, tx *Distrib
 		w = new(postgresWriteScratch)
 		s.writeScratch = w
 	}
-	if w.text == "" || w.text != text {
+	snap := tx.executor.catalog.Current()
+	if w.text == "" || w.text != text || w.generation != snap.Generation() || w.stmt.ClockBound {
 		w.text = ""
+		w.stmt = sqlast.Statement{}
 		if err := w.parser.ParseStatement(&w.stmt, text); err != nil {
 			return driver.Result{}, nil, err
 		}
-		w.text = text
+		var err error
+		if w.types, err = bindWrite(ctx, snap, &w.stmt); err != nil {
+			return driver.Result{}, nil, err
+		}
+		w.text, w.generation = text, snap.Generation()
 	}
-	return tx.execParsedWithReturning(ctx, &w.stmt, text, args, image)
+	return tx.execParsedWithReturning(ctx, snap, &w.stmt, text, args, w.types, image)
 }
 
 // updateAssignsPrimaryKey reports whether an UPDATE assigns a primary-key

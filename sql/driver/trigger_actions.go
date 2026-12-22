@@ -79,7 +79,7 @@ func BindRowTrigger(s *ast.CreateTriggerStmt, fn *sqlfunc.Trigger, pk string, ke
 		}
 	}
 	var check compiledCheckConstraint
-	compileRowTrigger(&check, t)
+	compileRowTrigger(&check, t, nil)
 	return t, check.runner.compileErr
 }
 
@@ -154,9 +154,11 @@ type triggerProgram struct {
 	insert     *ast.Statement
 }
 
-func compileRowTrigger(check *compiledCheckConstraint, t TriggerInfo) {
+// compileRowTrigger compiles one trigger. table types the NEW and OLD columns
+// its expressions read; validation before the table is known passes nil.
+func compileRowTrigger(check *compiledCheckConstraint, t TriggerInfo, table *tableMeta) {
 	if t.Body == "" {
-		initCompiledStmtPool(&check.runner, triggerQuery(t.Predicate))
+		initCompiledStmtPool(&check.runner, triggerQuery(t.Predicate), table)
 		return
 	}
 	fn, err := sqlfunc.CompileTrigger(t.Body)
@@ -207,7 +209,7 @@ func compileRowTrigger(check *compiledCheckConstraint, t TriggerInfo) {
 			v := new(compiledCheckConstraint)
 			variant := t
 			variant.Body = body
-			compileRowTrigger(v, variant)
+			compileRowTrigger(v, variant, table)
 			if v.runner.compileErr != nil {
 				check.runner.compileErr = v.runner.compileErr
 				return
@@ -227,15 +229,15 @@ func compileRowTrigger(check *compiledCheckConstraint, t TriggerInfo) {
 		return
 	}
 	if len(fn.Steps) != 0 {
-		a.block, check.runner.compileErr = compileTriggerBlock(fn)
+		a.block, check.runner.compileErr = compileTriggerBlock(fn, table)
 		return
 	}
 	if fn.Predicate != "" {
-		initCompiledStmtPool(&check.runner, triggerQuery(fn.Predicate))
+		initCompiledStmtPool(&check.runner, triggerQuery(fn.Predicate), table)
 		return
 	}
 	if fn.RewriteColumn != "" {
-		initCompiledStmtPool(&check.runner, "SELECT "+fn.RewriteExpr+" FROM _check")
+		initCompiledStmtPool(&check.runner, "SELECT "+fn.RewriteExpr+" FROM _check", table)
 		return
 	}
 	fn.InsertSQL, _, _, err = rewriteDriverNumberedParameters(fn.InsertSQL)
@@ -274,7 +276,7 @@ func initImageProjection(check *compiledCheckConstraint, fn *sqlfunc.Trigger) {
 		b.WriteByte('"')
 	}
 	b.WriteString(" FROM _check")
-	initCompiledStmtPool(&check.runner, b.String())
+	initCompiledStmtPool(&check.runner, b.String(), nil)
 }
 func hasTriggerActions(m *tableMeta) bool {
 	if m != nil {

@@ -1457,6 +1457,10 @@ func scalarCastHintOf(text string) ScalarCastHint {
 		return ScalarCastHintTimestamp
 	case equalFoldASCII(text, "timestamptz"):
 		return ScalarCastHintTimestamptz
+	case equalFoldASCII(text, "date"), equalFoldASCII(text, "time"), equalFoldASCII(text, "uuid"),
+		equalFoldASCII(text, "regclass"), equalFoldASCII(text, "daterange"), equalFoldASCII(text, "tsvector"),
+		equalFoldASCII(text, "tsquery"), equalFoldASCII(text, "regconfig"):
+		return ScalarCastHintOther
 	default:
 		return ScalarCastHintNone
 	}

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/query"
@@ -81,6 +82,7 @@ type PreparedPlan struct {
 	groupKeys       []int
 	aggHeaders      []string
 	params          int
+	paramTypes      []sqlast.SQLType // inferred per parameter; see bindArgs
 	alwaysReason    string
 	emptyReason     string
 	multiReason     string
@@ -270,6 +272,12 @@ func (s *Snapshot) Prepare(ctx context.Context, sqlText string) (*PreparedPlan, 
 	if err != nil {
 		return nil, err
 	}
+	plan.paramTypes = parameterColumnTypes(plan.statement.Params(), nil)
+	if err := (gatewayColumnResolver{snapshot: s}).bindTypes(ctx, &plan.statement, plan.paramTypes); err != nil {
+		return nil, err
+	}
+	plan.paramTypes = inferredParameterTypes(plan.paramTypes)
+	cacheable = cacheable && !plan.statement.ClockBound
 	if plan.statement.Kind != sqlast.KindSelect || plan.statement.Select == nil {
 		// A mutating statement is planned for the distributed write path: it is
 		// admitted only when its shape is provably single-shard, refused before
@@ -289,9 +297,6 @@ func (s *Snapshot) Prepare(ctx context.Context, sqlText string) (*PreparedPlan, 
 	}
 	selectStmt := plan.statement.Select
 	plan.params = plan.statement.Params()
-	if err := sqlast.BindColumnTypesWithResolver(selectStmt, gatewayColumnResolver{snapshot: s}); err != nil {
-		return nil, err
-	}
 	if err := validatePlanPhysicalTables(s, selectStmt, make(map[*sqlast.SelectStmt]struct{})); err != nil {
 		return nil, err
 	}
@@ -412,7 +417,8 @@ func (s *Snapshot) Prepare(ctx context.Context, sqlText string) (*PreparedPlan, 
 
 // Bind applies params to a prepared plan without reparsing SQL or looking up
 // metadata. args use the gateway's closed runtime scalar vocabulary. Exact
-// wire numbers arrive as vibejson.RawValue.
+// wire numbers arrive as vibejson.RawValue. A string bound to a parameter of
+// another type is replaced in args by its typed value.
 func (p *PreparedPlan) Bind(args []any) (*BoundPlan, error) {
 	bound := &BoundPlan{}
 	if err := p.BindInto(args, bound); err != nil {
@@ -449,7 +455,7 @@ func (p *PreparedPlan) bindIntoWithScratch(args []any, dst *BoundPlan, scratch *
 			cause:  ErrPlanParameters,
 		}
 	}
-	if err := validateGatewayBindArgs(args); err != nil {
+	if err := p.bindArgs(args); err != nil {
 		return err
 	}
 	var (
@@ -519,6 +525,16 @@ func (p *PreparedPlan) bindIntoWithScratch(args []any, dst *BoundPlan, scratch *
 		alwaysReason: p.alwaysReason, emptyReason: p.emptyReason, multiReason: p.multiReason,
 	}
 	return nil
+}
+
+// bindArgs checks args and reads each string bound to a typed parameter as
+// that type's input function does, in place, so it routes by the value the
+// shards compare.
+func (p *PreparedPlan) bindArgs(args []any) error {
+	if err := validateGatewayBindArgs(args); err != nil {
+		return err
+	}
+	return sqldriver.CoerceParameters(args, p.paramTypes, time.Now())
 }
 
 func validateGatewayBindArgs(args []any) error {

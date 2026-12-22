@@ -113,6 +113,9 @@ func TestStagedTableComputedFilterSelectsOnlyMatchingRows(t *testing.T) {
 		{`DELETE FROM staged WHERE n > 0`, "[[-1]]"},
 		{`UPDATE staged SET n = 7 WHERE abs(n) = 1`, "[[5] [7] [42]]"},
 		{`UPDATE staged SET n = n + 1 WHERE n + 1 = 6`, "[[-1] [6] [42]]"},
+		{`DELETE FROM staged WHERE n < '6'`, "[[42]]"},
+		{`UPDATE staged SET n = 7 WHERE n > '9'`, "[[-1] [5] [7]]"},
+		{`DELETE FROM staged WHERE n <> 'x'`, "22P02"},
 		{`DELETE FROM staged WHERE n IN (SELECT 5)`, "0A000"},
 		{`DELETE FROM staged WHERE n > 0 LIMIT 1`, "0A000"},
 		{`DELETE FROM staged`, "[]"},
@@ -136,7 +139,8 @@ func TestStagedTableComputedFilterSelectsOnlyMatchingRows(t *testing.T) {
 			}
 			if _, err := execPGStmt(t, ctx, s, tc.sql); err != nil {
 				var unsupported *sqlast.FeatureNotSupportedError
-				if tc.want != "0A000" || !errors.As(err, &unsupported) {
+				var input *sqlast.InputError
+				if (tc.want != "0A000" || !errors.As(err, &unsupported)) && (!errors.As(err, &input) || input.Code != tc.want) {
 					t.Fatalf("error %v, want %s", err, tc.want)
 				}
 				return

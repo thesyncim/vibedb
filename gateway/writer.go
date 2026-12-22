@@ -674,7 +674,7 @@ func (p *PreparedPlan) bindWriteIntoWithScratchMode(
 			cause:  ErrPlanParameters,
 		}
 	}
-	if err := validateGatewayBindArgs(args); err != nil {
+	if err := p.bindArgs(args); err != nil {
 		return err
 	}
 	if p.alwaysReason != "" {

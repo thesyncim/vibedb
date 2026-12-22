@@ -4126,6 +4126,18 @@ func (s *Session) HasTempTable(name string) bool {
 	return tbl != nil
 }
 
+// ResolveColumnType answers the declared type of a column of one of this
+// session's temporary tables.
+func (s *Session) ResolveColumnType(table string, segments []sqlast.Segment) sqlast.SQLType {
+	if s == nil || s.conn == nil || s.conn.temps == nil {
+		return sqlast.SQLTypeUnknown
+	}
+	if t, _, _ := s.conn.temps.lookup(table); t != nil {
+		return t.meta.ResolveColumnType(table, segments)
+	}
+	return sqlast.SQLTypeUnknown
+}
+
 // HasAnyTempTables reports whether this session currently holds at least one
 // live temporary table.
 func (s *Session) HasAnyTempTables() bool {

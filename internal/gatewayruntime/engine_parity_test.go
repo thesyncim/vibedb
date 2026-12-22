@@ -104,6 +104,9 @@ type engineParityScenario struct {
 	// engine must match it unless the statement is in known, so three
 	// engines sharing a mistake still fail.
 	postgres map[string]string
+	// params lists the text parameters of statements run through the extended
+	// protocol with undeclared parameter types, keyed by statement name.
+	params map[string][]string
 }
 
 type engineParityStatement struct {
@@ -150,6 +153,7 @@ var engineParityComputedWriteScript = []engineParityStatement{
 }
 
 var engineParityScenarios = []engineParityScenario{
+	engineParityTypedLiterals(),
 	{
 		name: "computed_writes",
 		schema: []string{
@@ -552,7 +556,11 @@ func engineParityRunScenario(t *testing.T, ctx context.Context, scenario engineP
 		sqlText := expand.Replace(statement.sql)
 		results := make([]engineParityResult, len(engines))
 		for i, engine := range engines {
-			results[i] = engine.run(t, sqlText)
+			if params, bound := scenario.params[statement.name]; bound {
+				results[i] = engine.runBound(t, sqlText, params)
+			} else {
+				results[i] = engine.run(t, sqlText)
+			}
 		}
 		same := results[0].equal(results[1]) && results[0].equal(results[2])
 		if testing.Verbose() {
@@ -583,6 +591,11 @@ func engineParityRunScenario(t *testing.T, ctx context.Context, scenario engineP
 	for name := range scenario.postgres {
 		if !engineParityHasStatement(scenario.script, name) {
 			t.Errorf("PostgreSQL outcome for %q, which is not in the script", name)
+		}
+	}
+	for name := range scenario.params {
+		if !engineParityHasStatement(scenario.script, name) {
+			t.Errorf("parameters for %q, which is not in the script", name)
 		}
 	}
 	for name := range scenario.known {

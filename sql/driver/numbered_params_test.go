@@ -206,7 +206,7 @@ func TestIsSelectOutputTimestampMemoizedLinearTime(t *testing.T) {
 		t.Fatalf("16-level duplicate-star CTE prepare took %v, want < 50ms (err=%v)", elapsedCTE, err)
 	}
 
-	// 3. Direct canonicalizeStatementTimestampPredicates call on a synthetic
+	// 3. Direct bindStatementColumnTypes call on a synthetic
 	//    16-level duplicate-star derived-table AST (even if planner rejects
 	//    duplicate output names at a later phase) MUST execute in < 50ms.
 	leaf := &sqlast.SelectStmt{
@@ -240,11 +240,11 @@ func TestIsSelectOutputTimestampMemoizedLinearTime(t *testing.T) {
 	synTree := &sqlast.Statement{Kind: sqlast.KindSelect, Select: top}
 	synStmt := &stmt{params: 0}
 	start = time.Now()
-	if err := sess.conn.canonicalizeStatementTimestampPredicates(ctx, synTree, synStmt); err != nil {
-		t.Fatalf("canonicalizeStatementTimestampPredicates synthetic 16-level: %v", err)
+	if err := sess.conn.bindStatementColumnTypes(ctx, synTree, synStmt, nil); err != nil {
+		t.Fatalf("bindStatementColumnTypes synthetic 16-level: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
-		t.Fatalf("synthetic 16-level 4-star canonicalizeStatementTimestampPredicates took %v, want < 50ms", elapsed)
+		t.Fatalf("synthetic 16-level 4-star bindStatementColumnTypes took %v, want < 50ms", elapsed)
 	}
 }
 
@@ -293,15 +293,15 @@ func TestThreeLevelNestedSubqueryParamBaseSlotsExact(t *testing.T) {
 	}
 	defer st.Close()
 
-	wantSlots := []sqlast.TimestampTypeKind{
-		sqlast.TimestampTypeNone,
-		sqlast.TimestampTypeNone,
-		sqlast.TimestampTypeWithTZ,
-		sqlast.TimestampTypeNone,
-		sqlast.TimestampTypeNoTZ,
+	wantSlots := []sqlast.SQLType{
+		sqlast.SQLTypeUnknown,
+		sqlast.SQLTypeUnknown,
+		sqlast.SQLTypeTimestampTZ,
+		sqlast.SQLTypeUnknown,
+		sqlast.SQLTypeTimestamp,
 	}
-	if !reflect.DeepEqual(st.paramTimestampSlots, wantSlots) {
-		t.Fatalf("3-level nested paramTimestampSlots = %v, want %v", st.paramTimestampSlots, wantSlots)
+	if !reflect.DeepEqual(st.paramColumnTypes, wantSlots) {
+		t.Fatalf("3-level nested paramColumnTypes = %v, want %v", st.paramColumnTypes, wantSlots)
 	}
 }
 
@@ -351,8 +351,8 @@ func TestScalarSubqueryCanonicalizationSelectAndComparisonTwoLevels(t *testing.T
 		t.Fatalf("prepare 2-level SELECT scalar subquery: %v", err)
 	}
 	defer pSel.Close()
-	if !reflect.DeepEqual(pSel.statement.paramTimestampSlots, []sqlast.TimestampTypeKind{sqlast.TimestampTypeWithTZ}) {
-		t.Fatalf("SELECT 2-level scalar subquery slots = %v, want [WithTZ]", pSel.statement.paramTimestampSlots)
+	if !reflect.DeepEqual(pSel.statement.paramColumnTypes, []sqlast.SQLType{sqlast.SQLTypeTimestampTZ}) {
+		t.Fatalf("SELECT 2-level scalar subquery slots = %v, want [WithTZ]", pSel.statement.paramColumnTypes)
 	}
 	cSel, err := pSel.Query(ctx, []any{"2024-06-01 12:00:00+02:00"})
 	if err != nil {
@@ -384,8 +384,8 @@ func TestScalarSubqueryCanonicalizationSelectAndComparisonTwoLevels(t *testing.T
 		t.Fatalf("prepare 2-level WHERE RHS scalar subquery: %v", err)
 	}
 	defer pWhere.Close()
-	if !reflect.DeepEqual(pWhere.statement.paramTimestampSlots, []sqlast.TimestampTypeKind{sqlast.TimestampTypeWithTZ}) {
-		t.Fatalf("WHERE RHS 2-level scalar subquery slots = %v, want [WithTZ]", pWhere.statement.paramTimestampSlots)
+	if !reflect.DeepEqual(pWhere.statement.paramColumnTypes, []sqlast.SQLType{sqlast.SQLTypeTimestampTZ}) {
+		t.Fatalf("WHERE RHS 2-level scalar subquery slots = %v, want [WithTZ]", pWhere.statement.paramColumnTypes)
 	}
 	cWhere, err := pWhere.Query(ctx, []any{"2024-06-01 12:00:00+02:00"})
 	if err != nil {
@@ -497,7 +497,7 @@ func TestTimestampCanonicalizerThreeThousandOrTermsAndCancel(t *testing.T) {
 		t.Fatalf("3000-term OR param got %q, want hit", gotParam)
 	}
 
-	// 3. Canceled context in canonicalizeStatementTimestampPredicates and
+	// 3. Canceled context in bindStatementColumnTypes and
 	//    resolveStatementTimestampCols MUST propagate context.Canceled (never fail open).
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
@@ -506,23 +506,20 @@ func TestTimestampCanonicalizerThreeThousandOrTermsAndCancel(t *testing.T) {
 		t.Fatalf("prepare valid: %v", err)
 	}
 	defer stValid.Close()
-	if err := sess.conn.canonicalizeStatementTimestampPredicates(canceledCtx, stValid.tree, stValid); !errors.Is(err, context.Canceled) {
-		t.Fatalf("canonicalizeStatementTimestampPredicates(canceled) = %v, want context.Canceled", err)
+	if err := sess.conn.bindStatementColumnTypes(canceledCtx, stValid.tree, stValid, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("bindStatementColumnTypes(canceled) = %v, want context.Canceled", err)
 	}
 	if _, err := sess.conn.resolveStatementTimestampCols(canceledCtx, stValid.query, stValid.tree.Select); !errors.Is(err, context.Canceled) {
 		t.Fatalf("resolveStatementTimestampCols(canceled) = %v, want context.Canceled", err)
 	}
 
-	// 4. Budget exhaustion on >2048 distinct derived-table (q, col) resolutions MUST
-	//    return errTimestampResolveTooComplex instead of silently returning nil.
+	// 4. 2100 distinct derived tables each resolve their column's type.
 	leaf := &sqlast.SelectStmt{
 		From: []sqlast.TableRef{{Kind: sqlast.RelationTable, Name: "big_or", Alias: "big_or"}},
 		Columns: []sqlast.ResultColumn{
 			{Path: &sqlast.PathExpr{Source: 0, Segments: []sqlast.Segment{{Key: "ts"}}}},
 		},
 	}
-	// Construct 2100 distinct derived tables referenced via OR subqueries so
-	// memoization has 2100 distinct (q, "ts") keys (> maxTimestampResolveSteps = 2048).
 	kids := make([]*sqlast.Expr, 2100)
 	for i := range kids {
 		derived := &sqlast.SelectStmt{
@@ -542,15 +539,20 @@ func TestTimestampCanonicalizerThreeThousandOrTermsAndCancel(t *testing.T) {
 		}
 		kids[i] = &sqlast.Expr{Kind: sqlast.ExprExists, Subquery: outer}
 	}
-	overBudget := &sqlast.Statement{
+	manyDerived := &sqlast.Statement{
 		Kind: sqlast.KindSelect,
 		Select: &sqlast.SelectStmt{
 			From:  []sqlast.TableRef{{Kind: sqlast.RelationTable, Name: "big_or", Alias: "big_or"}},
 			Where: &sqlast.Expr{Kind: sqlast.ExprOr, Kids: kids},
 		},
 	}
-	if err := sess.conn.canonicalizeStatementTimestampPredicates(ctx, overBudget, &stmt{}); !errors.Is(err, errTimestampResolveTooComplex) {
-		t.Fatalf("over-budget canonicalizeStatementTimestampPredicates = %v, want errTimestampResolveTooComplex", err)
+	if err := sess.conn.bindStatementColumnTypes(ctx, manyDerived, &stmt{}, nil); err != nil {
+		t.Fatalf("bindStatementColumnTypes over 2100 derived tables = %v", err)
+	}
+	for i, kid := range kids {
+		if got := kid.Subquery.Where.Value.Text; got != "2024-06-01T10:00:00.000000Z" {
+			t.Fatalf("derived table %d literal = %q, want the stored UTC spelling", i, got)
+		}
 	}
 }
 

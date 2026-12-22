@@ -7,6 +7,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 	"unsafe"
 
@@ -1491,14 +1492,18 @@ func bindValue(
 	text := byteview.String(raw)
 	switch oid {
 	case oidInt2, oidInt4, oidInt8, oidFloat4, oidFloat8, oidNumeric:
-		if !vibejson.ValidNumber(raw) {
-			// Do not echo the value. Besides leaking application data into an
-			// ErrorResponse, quoting a hostile 16 MiB parameter can expand it
-			// severalfold and leave that capacity pinned in the session writer.
-			return nil, newError(sqlstateInvalidParameterValue,
-				"parameter declared as a numeric type does not spell a JSON number")
+		// The error does not echo the value. Besides leaking application data
+		// into an ErrorResponse, quoting a hostile 16 MiB parameter can expand
+		// it severalfold and leave that capacity pinned in the session writer.
+		value, err := sqlast.CoerceUnknown(numericParameterType(oid), text, time.Time{})
+		if err != nil {
+			return nil, err
 		}
-		slot.number = query.Number(text)
+		if value.Kind != sqlast.OperandNumber {
+			slot.text = value.Text // NaN and the infinities
+			return &slot.text, nil
+		}
+		slot.number = query.Number(value.Text)
 		return &slot.number, nil
 	case oidBool:
 		value, ok := pginput.Boolean(text)
@@ -1551,6 +1556,22 @@ func bindValue(
 	}
 	slot.text = text
 	return &slot.text, nil
+}
+
+func numericParameterType(oid int32) sqlast.SQLType {
+	switch oid {
+	case oidInt2:
+		return sqlast.SQLTypeInt2
+	case oidInt4:
+		return sqlast.SQLTypeInt4
+	case oidInt8:
+		return sqlast.SQLTypeInt8
+	case oidFloat4:
+		return sqlast.SQLTypeFloat4
+	case oidFloat8:
+		return sqlast.SQLTypeFloat8
+	}
+	return sqlast.SQLTypeNumeric
 }
 
 // bindJSONScalar decodes one declared json/jsonb value without building a tree.

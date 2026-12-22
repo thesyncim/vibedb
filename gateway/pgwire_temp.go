@@ -230,6 +230,7 @@ func (s *postgresSession) tryPrepareTemp(
 	parsed *sqlast.Statement,
 	parameterTypes []driver.ParamType,
 	queryParameterTypes []query.ParameterType,
+	columnTypes []sqlast.SQLType,
 ) (pgwire.BackendStatement, bool, error) {
 	if parsed == nil {
 		return nil, false, nil
@@ -371,7 +372,7 @@ func (s *postgresSession) tryPrepareTemp(
 			st, err := s.prepareDirectTemp(ctx, text, parameterTypes)
 			return st, true, err
 		}
-		st, err := s.prepareHybridSelect(ctx, text, parsed, tempRefs, permRefs, queryParameterTypes)
+		st, err := s.prepareHybridSelect(ctx, text, parsed, tempRefs, permRefs, queryParameterTypes, columnTypes)
 		return st, true, err
 	}
 	return nil, false, nil
@@ -501,7 +502,9 @@ type gatewayHybridSelectStatement struct {
 	explain    bool
 	analyze    bool
 	paramTypes []driver.ParamType
-	closed     bool
+	// columnTypes is as in postgresStatement.
+	columnTypes []sqlast.SQLType
+	closed      bool
 }
 
 func (s *postgresSession) prepareHybridSelect(
@@ -510,6 +513,7 @@ func (s *postgresSession) prepareHybridSelect(
 	parsed *sqlast.Statement,
 	tempRefs, permRefs []string,
 	queryParameterTypes []query.ParameterType,
+	columnTypes []sqlast.SQLType,
 ) (pgwire.BackendStatement, error) {
 	if err := s.requireCapability(serviceauthz.CapabilityDataRead); err != nil {
 		return nil, err
@@ -544,6 +548,8 @@ func (s *postgresSession) prepareHybridSelect(
 		explain:    parsed.Explain,
 		analyze:    parsed.Analyze,
 		paramTypes: postgresSelectParameterTypes(compiled),
+
+		columnTypes: inferredParameterTypes(columnTypes),
 	}
 	s.statements[st] = struct{}{}
 	return st, nil
@@ -658,6 +664,9 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 	}
 	if s.flag.Canceled() {
 		return query.ErrCanceled
+	}
+	if args, err = coerceStatementArgs(ctx, args, p.columnTypes); err != nil {
+		return err
 	}
 	if s.activeRole != "" && len(p.permRefs) > 0 {
 		checks := make([]driver.RBACRequirement, len(p.permRefs))

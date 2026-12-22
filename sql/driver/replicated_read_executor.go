@@ -1432,7 +1432,7 @@ func (s *stmt) readReuseRetainedBytes() (int64, bool) {
 		!addRetainedCapacityBytes(&total, cap(s.inputParamTypePositions), unsafe.Sizeof(int(0))) ||
 		!addRetainedCapacityBytes(&total, cap(s.paramTypeTargetDefaults), unsafe.Sizeof(bool(false))) ||
 		!addRetainedCapacityBytes(&total, cap(s.inputParamTypeTargetDefaults), unsafe.Sizeof(bool(false))) ||
-		!addRetainedCapacityBytes(&total, cap(s.paramTimestampSlots), unsafe.Sizeof(sqlast.TimestampTypeKind(0))) ||
+		!addRetainedCapacityBytes(&total, cap(s.paramColumnTypes), unsafe.Sizeof(sqlast.SQLType(0))) ||
 		!addRetainedCapacityBytes(&total, cap(s.timestampCols), unsafe.Sizeof(sqlast.TimestampTypeKind(0))) {
 		return 0, false
 	}

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
 )
@@ -91,15 +93,31 @@ func (r gatewayColumnResolver) LookupColumn(_ context.Context, table, column str
 // ResolveColumnType answers a declared column's static SQL type for
 // catalog-aware type binding, as a shard's own binder resolves it.
 func (r gatewayColumnResolver) ResolveColumnType(table string, segments []sqlast.Segment) sqlast.SQLType {
+	if r.session != nil && r.session.isTempTableRef(table) {
+		return r.session.tempSession.ResolveColumnType(table, segments)
+	}
 	var buf [128]byte
 	path := sqlast.PathExpr{Segments: segments}
 	ptr := path.AppendPointer(buf[:0])
-	for _, col := range r.columns(table) {
-		if col.Path == string(ptr) {
-			return driver.ColumnSQLType(col)
+	return declaredColumnType(r.columns(table), ptr)
+}
+
+func declaredColumnType(cols []driver.ColumnInfo, pointer []byte) sqlast.SQLType {
+	for i := range cols {
+		if cols[i].Path == string(pointer) {
+			return driver.ColumnSQLType(cols[i])
 		}
 	}
 	return sqlast.SQLTypeUnknown
+}
+
+// tableInfoColumns types the row of one described table under any name.
+type tableInfoColumns struct{ columns []driver.ColumnInfo }
+
+func (t tableInfoColumns) ResolveColumnType(_ string, segments []sqlast.Segment) sqlast.SQLType {
+	var buf [128]byte
+	path := sqlast.PathExpr{Segments: segments}
+	return declaredColumnType(t.columns, path.AppendPointer(buf[:0]))
 }
 
 func (s *Snapshot) parseSQL(ctx context.Context, parser *sqlast.Parser, parsed *sqlast.Statement, text string) error {
@@ -107,6 +125,62 @@ func (s *Snapshot) parseSQL(ctx context.Context, parser *sqlast.Parser, parsed *
 		return parser.ParseStatement(parsed, text)
 	}
 	return parser.ParseStatementWithCatalog(ctx, parsed, text, gatewayColumnResolver{snapshot: s})
+}
+
+// bindTypes gives a parsed statement's columns, literals and parameters their
+// static types, exactly as a shard's own prepare does, so routing and key
+// bounds read the values the shards compare. params is as in
+// [sqlast.CoerceUnknownLiterals].
+func (r gatewayColumnResolver) bindTypes(ctx context.Context, parsed *sqlast.Statement, params []sqlast.SQLType) error {
+	return sqlast.BindStatementTypes(parsed, r, params, transactionTime(ctx))
+}
+
+// transactionTime is the instant 'now' and 'today' name in a statement.
+func transactionTime(ctx context.Context) time.Time {
+	if at := sqlClockFrom(ctx).Transaction; at != 0 {
+		return time.UnixMicro(at)
+	}
+	return time.Now()
+}
+
+// parameterColumnTypes starts a statement's parameter types from what the
+// client declared.
+func parameterColumnTypes(params int, declared []query.ParameterType) []sqlast.SQLType {
+	if params == 0 {
+		return nil
+	}
+	types := make([]sqlast.SQLType, params)
+	for i := range min(params, len(declared)) {
+		types[i] = driver.DeclaredParameterSQLType(declared[i])
+	}
+	return types
+}
+
+// inferredParameterTypes drops a vector that reads no parameter's text as
+// another type.
+func inferredParameterTypes(types []sqlast.SQLType) []sqlast.SQLType {
+	for _, t := range types {
+		if t != sqlast.SQLTypeUnknown && t != sqlast.SQLTypeText {
+			return types
+		}
+	}
+	return nil
+}
+
+// coerceStatementArgs returns args with every string bound to a typed
+// parameter read as that type. The caller's slice is not changed.
+func coerceStatementArgs(ctx context.Context, args []any, types []sqlast.SQLType) ([]any, error) {
+	for i := range min(len(args), len(types)) {
+		if types[i] == sqlast.SQLTypeUnknown || types[i] == sqlast.SQLTypeText {
+			continue
+		}
+		switch args[i].(type) {
+		case string, *string, []byte, *[]byte:
+			args = slices.Clone(args)
+			return args, driver.CoerceParameters(args, types, transactionTime(ctx))
+		}
+	}
+	return args, nil
 }
 
 // parseStatement binds a client statement against the declarations this

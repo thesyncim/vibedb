@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
@@ -136,7 +137,7 @@ func validateSingleGeneratedExpr(
 			return err
 		}
 	}
-	stmt, err := prepareGeneratedEvalStmt("SELECT ("+exprSQL+") FROM _gen", funcResolver)
+	stmt, err := prepareGeneratedEvalStmt("SELECT ("+exprSQL+") FROM _gen", funcResolver, nil)
 	if err != nil {
 		return fmt.Errorf("vibedb: invalid generation expression for column %q: %w", colName, err)
 	}
@@ -144,20 +145,12 @@ func validateSingleGeneratedExpr(
 	return nil
 }
 
-func prepareGeneratedEvalStmt(sqlText string, funcResolver func(string) bool) (*query.Statement, error) {
-	if funcResolver == nil {
-		return query.PrepareStatement(sqlText)
-	}
-	var p sqlast.Parser
-	p.SetFuncResolver(funcResolver)
-	var parsed sqlast.Statement
-	if err := p.ParseStatement(&parsed, sqlText); err != nil {
+func prepareGeneratedEvalStmt(sqlText string, funcResolver func(string) bool, table *tableMeta) (*query.Statement, error) {
+	tree, err := ParseTypedSelect(sqlText, table, nil, time.Now(), funcResolver)
+	if err != nil {
 		return nil, err
 	}
-	if parsed.Kind != sqlast.KindSelect || parsed.Select == nil {
-		return nil, fmt.Errorf("vibedb: invalid generated expression statement")
-	}
-	return query.PrepareParsedStatement(sqlText, parsed.Select)
+	return query.PrepareParsedStatement(sqlText, tree)
 }
 
 func validateGeneratedScalarAST(colName string, expr *sqlast.ScalarExpr, genSet, knownCols map[string]struct{}) error {
@@ -759,7 +752,7 @@ func acquireGeneratedEvalRunner(
 	cc := meta.compiledConstraintsFor()
 	if cc != nil {
 		if cached := cc.genCache.Load(); cached != nil && cached.funcCount == funcCount && len(cached.keys) == len(slots) {
-			r, err := acquireGenPoolRunner(&cached.runner, funcResolver)
+			r, err := acquireGenPoolRunner(&cached.runner, funcResolver, meta)
 			if err == nil {
 				return r, cached, nil
 			}
@@ -779,7 +772,7 @@ func acquireGeneratedEvalRunner(
 	}
 	sb.WriteString(" FROM _gen")
 	sqlText := sb.String()
-	stmt, err := prepareGeneratedEvalStmt(sqlText, funcResolver)
+	stmt, err := prepareGeneratedEvalStmt(sqlText, funcResolver, meta)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -797,14 +790,14 @@ func acquireGeneratedEvalRunner(
 	return runner, nil, nil
 }
 
-func acquireGenPoolRunner(p *compiledStmtPool, funcResolver func(string) bool) (*compiledStmtRunner, error) {
+func acquireGenPoolRunner(p *compiledStmtPool, funcResolver func(string) bool, meta *tableMeta) (*compiledStmtRunner, error) {
 	if r := p.hot.Swap(nil); r != nil {
 		return r, nil
 	}
 	if v := p.pool.Get(); v != nil {
 		return v.(*compiledStmtRunner), nil
 	}
-	stmt, err := prepareGeneratedEvalStmt(p.sql, funcResolver)
+	stmt, err := prepareGeneratedEvalStmt(p.sql, funcResolver, meta)
 	if err != nil {
 		return nil, err
 	}

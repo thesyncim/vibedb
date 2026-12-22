@@ -63,6 +63,15 @@ func (c *conn) stampStatement() {
 	c.exec.Options.Clock = query.Clock{Transaction: txn, Statement: now}
 }
 
+// transactionNow is the instant 'now' and 'today' name as date and time
+// input: the transaction's start, as in PostgreSQL.
+func (c *conn) transactionNow() time.Time {
+	if at := c.exec.Options.Clock.Transaction; at != 0 {
+		return time.UnixMicro(at)
+	}
+	return time.Now()
+}
+
 func (c *conn) leaveStatement() { c.clock.depth-- }
 
 // sqlClock is the current statement's clock, for executions that run on an
