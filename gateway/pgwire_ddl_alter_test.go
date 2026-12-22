@@ -304,6 +304,7 @@ func TestClusterAlterTableFullParityPlanAndGuards(t *testing.T) {
 				dispatched++
 				return nil
 			},
+			ProcedureStore: new(procedureTestStore), // for CREATE SEQUENCE
 		}
 		srv, err := pgwire.NewServerWithBackend(backend, pgwire.Options{Auth: pgwire.Trust(), Database: "app"})
 		if err != nil {

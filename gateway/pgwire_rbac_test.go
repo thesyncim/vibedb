@@ -270,7 +270,8 @@ func TestPGWireRBACFullLifecycleAndEnforcement(t *testing.T) {
 			ddlCount++
 			return nil
 		},
-		RBACStore: rbacStore,
+		RBACStore:      rbacStore,
+		ProcedureStore: new(procedureTestStore), // for CREATE SEQUENCE
 	}
 	srv, err := pgwire.NewServerWithBackend(backend, pgwire.Options{
 		Auth:     pgwire.Trust(),
