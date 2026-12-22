@@ -29,9 +29,9 @@ func TestMutationCaptureWireReturnsExactImagesWithoutPublication(t *testing.T) {
 	if len(legacyResponse.Columns) != 2 ||
 		legacyResponse.Columns[0] != (Column{Name: "primary_key", TypeOID: pgOIDJSON}) ||
 		legacyResponse.Columns[1] != (Column{Name: "document", TypeOID: pgOIDJSON}) ||
-		legacyResponse.Rows.Len() != 1 || legacyResponse.Rows.Columns() != 2 ||
-		JSONRow(&legacyResponse.Rows, 0)[0].Null || JSONRow(&legacyResponse.Rows, 0)[1].Null ||
-		string(JSONRow(&legacyResponse.Rows, 0)[1].Bytes) != before {
+		len(legacyResponse.Records) != 1 || len(legacyResponse.Records[0]) != 2 ||
+		legacyResponse.Records[0][0].Null || legacyResponse.Records[0][1].Null ||
+		string(legacyResponse.Records[0][1].Bytes) != before {
 		t.Fatalf("legacy mutation capture = %+v", legacyResponse)
 	}
 
@@ -59,10 +59,10 @@ func TestMutationCaptureWireReturnsExactImagesWithoutPublication(t *testing.T) {
 		response.Columns[0] != (Column{Name: "primary_key", TypeOID: pgOIDJSON}) ||
 		response.Columns[1] != (Column{Name: "before_document", TypeOID: pgOIDJSON}) ||
 		response.Columns[2] != (Column{Name: "after_document", TypeOID: pgOIDJSON}) ||
-		response.Rows.Len() != 1 || response.Rows.Columns() != 3 {
+		len(response.Records) != 1 || len(response.Records[0]) != 3 {
 		t.Fatalf("computed UPDATE capture shape = %+v", response)
 	}
-	row := JSONRow(&response.Rows, 0)
+	row := response.Records[0]
 	const after = `{"id":"a","mirror":5,"n":6}`
 	if row[0].Null || len(row[0].Bytes) == 0 || row[1].Null ||
 		string(row[1].Bytes) != before || row[2].Null ||
@@ -94,11 +94,11 @@ func TestMutationCaptureWireReturnsExactImagesWithoutPublication(t *testing.T) {
 	deleteCapture.ExecutionMode = ExecutionReadOnly
 	deleteCapture.MutationImageCapture = true
 	deleted := exec(t, conn, deleteCapture)
-	if len(deleted.Columns) != 3 || deleted.Rows.Len() != 1 ||
-		deleted.Rows.Columns() != 3 {
+	if len(deleted.Columns) != 3 || len(deleted.Records) != 1 ||
+		len(deleted.Records[0]) != 3 {
 		t.Fatalf("DELETE capture shape = %+v", deleted)
 	}
-	deleteRow := JSONRow(&deleted.Rows, 0)
+	deleteRow := deleted.Records[0]
 	if !bytes.Equal(deleteRow[0].Bytes, row[0].Bytes) || deleteRow[0].Null ||
 		deleteRow[1].Null || string(deleteRow[1].Bytes) != before ||
 		!deleteRow[2].Null || len(deleteRow[2].Bytes) != 0 {

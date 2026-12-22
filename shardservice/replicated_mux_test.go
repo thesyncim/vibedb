@@ -768,7 +768,7 @@ func TestReplicatedMuxCompactResponseSQLResultAndProposeUnknownOutcome(t *testin
 			{Name: "name", TypeOID: 25},
 		},
 		Rows: rowsOfJSON([][]Cell{
-			{{Bytes: []byte("42")}, {Bytes: []byte("vibe")}},
+			{{Bytes: []byte("42")}, {Bytes: []byte(`"vibe"`)}},
 		}),
 	}
 	wantResp := &ReplicatedResponse{

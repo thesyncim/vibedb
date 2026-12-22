@@ -2,6 +2,7 @@ package shardservice
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"testing"
@@ -68,7 +69,7 @@ func TestSQLReadCursorEncodingMatchesCodec(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := encodeSQLReadCursor(cursor, statement.Columns(), len(want), nil)
+			got, err := encodeSQLReadCursor(cursor, statement.Columns(), MaxReplicatedSQLResultBytes, nil)
 			if err != nil || !bytes.Equal(got, want) || cap(got) != len(got) {
 				t.Fatalf("wire mismatch: %v\n got %x\nwant %x", err, got, want)
 			}
@@ -91,7 +92,7 @@ func TestSQLReadCursorEncodingMatchesCodec(t *testing.T) {
 
 func TestOrdinaryResponseOwnsFrameAndClipsCells(t *testing.T) {
 	want := RowsResponse([]Column{{Name: "x", TypeOID: pgOIDJSON}}, rowsOfJSON([][]Cell{
-		{{Bytes: []byte(`"first"`)}}, {{Bytes: []byte(`"second"`)}}, {{Null: true}}, {{Bytes: []byte{}}},
+		{{Bytes: []byte(`"first"`)}}, {{Bytes: []byte(`"second"`)}}, {{Null: true}}, {{Bytes: []byte(`""`)}},
 	}))
 	raw := encodeResponse(t, want)
 	got, err := DecodeResponse(bytes.NewReader(raw))
@@ -178,7 +179,7 @@ func TestSQLReadCursorSinglePassBoundariesAndComputedCells(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := encodeSQLReadCursor(cursor, names, len(want), nil)
+			got, err := encodeSQLReadCursor(cursor, names, MaxReplicatedSQLResultBytes, nil)
 			if err != nil || !bytes.Equal(got, want) || cap(got) != len(got) {
 				t.Fatalf("rows=%d mismatch: err=%v len=%d cap=%d want=%d", rows, err, len(got), cap(got), len(want))
 			}
@@ -210,7 +211,7 @@ func TestSQLReadCursorSinglePassBoundariesAndComputedCells(t *testing.T) {
 	t.Run("oversize_and_cancel_keep_pool_clean", func(t *testing.T) {
 		var docs store.Segment
 		for i := range 2600 {
-			raw := fmt.Sprintf(`{"id":%d,"label":"payload-%06d"}`, i, i)
+			raw := fmt.Sprintf(`{"id":%d,"label":"%x"}`, i, sha256.Sum256([]byte{byte(i), byte(i >> 8)}))
 			if _, err := docs.Append([]byte(raw)); err != nil {
 				t.Fatal(err)
 			}

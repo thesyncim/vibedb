@@ -10,6 +10,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
@@ -150,7 +151,8 @@ func TestLegacyResponsesKeepExactWireAndLayout(t *testing.T) {
 	type legacyShardResponseLayout struct {
 		Kind            ResponseKind
 		Columns         []Column
-		Rows            [][]Cell
+		Rows            colwire.Rows
+		Records         [][]Cell
 		RowBatch        RowBatchReply
 		RowsAffected    int64
 		ErrorKind       ErrorKind

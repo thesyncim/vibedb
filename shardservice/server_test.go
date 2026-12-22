@@ -1073,8 +1073,8 @@ func TestServerGlobalIndexLookupUsesRawBoundedLane(t *testing.T) {
 	}
 	response := exec(t, conn, lookup)
 	if len(response.Columns) != 1 || response.Columns[0].Name != "locator" ||
-		response.Columns[0].TypeOID != pgOIDJSON || response.Rows.Len() != 1 ||
-		string(JSONRow(&response.Rows, 0)[0].Bytes) != string(locator) {
+		response.Columns[0].TypeOID != pgOIDJSON || len(response.Records) != 1 ||
+		string(response.Records[0][0].Bytes) != string(locator) {
 		t.Fatalf("global index lookup = %+v, want locator %s", response, locator)
 	}
 

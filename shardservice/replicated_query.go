@@ -1263,8 +1263,9 @@ func withReplicatedIntentOwner(response *ReplicatedResponse, err error) *Replica
 	return response
 }
 
-// These are the response shapes admitted by the RF3 SQL wire budget.
-// Charge the full frame grammar without allocating or overflowing on lengths.
+// replicatedSQLResponseFits reports whether response is of a shape an RF3 SQL
+// reply may have and is within limit bytes: the frame grammar, with rows
+// charged by their values before encoding.
 func replicatedSQLResponseFits(response *ShardResponse, limit int) bool {
 	if response == nil || response.HasReadPosition || !response.ReadPosition.IsZero() ||
 		!response.DocumentScan.canonical() || response.DocumentScan.Present || !response.Exchange.canonical() || response.Exchange.present() ||
@@ -1301,7 +1302,6 @@ func replicatedSQLResponseFits(response *ShardResponse, limit int) bool {
 		if response.Rows.Len() == 0 {
 			return true
 		}
-		// The values before compression; the frame is smaller.
 		return response.Rows.Columns() == len(response.Columns) &&
 			response.Rows.PayloadBytes() <= uint64(remaining)
 	case ResponseRecords:

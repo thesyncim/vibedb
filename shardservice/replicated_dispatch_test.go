@@ -561,7 +561,7 @@ func TestSemanticDispatchRetainsSharedAdmissionUntilRelease(t *testing.T) {
 }
 
 func TestSemanticResultEncodingAndDetachmentCopiesBorrowedStrings(t *testing.T) {
-	name, message, value := []byte("name"), []byte("message"), []byte("value")
+	name, message, value := []byte("name"), []byte("message"), []byte(`"value"`)
 	result := &ShardResponse{Kind: ResponseRows, Columns: []Column{{Name: unsafe.String(&name[0], len(name))}}, Rows: rowsOfJSON([][]Cell{{{Bytes: value}}})}
 	response := ReplicatedResponse{Kind: ReplicatedQueryResult, HasState: true, State: replicatedWireState(testReplicatedServingState()), ReadApplied: 1, sqlResult: result}
 	var encoded bytes.Buffer
@@ -573,7 +573,7 @@ func TestSemanticResultEncodingAndDetachmentCopiesBorrowedStrings(t *testing.T) 
 		t.Fatalf("semantic result lost at socket boundary: %+v %v", wire, err)
 	}
 	decoded, err := DecodeResponse(bytes.NewReader(wire.Value))
-	if err != nil || string(JSONRow(&decoded.Rows, 0)[0].Bytes) != "value" {
+	if err != nil || string(JSONRow(&decoded.Rows, 0)[0].Bytes) != `"value"` {
 		t.Fatalf("SQL response=%+v err=%v", decoded, err)
 	}
 	lease := &replicatedReplyLease{reply: &ReplicatedReply{Response: response, SQL: result}}
@@ -583,7 +583,7 @@ func TestSemanticResultEncodingAndDetachmentCopiesBorrowedStrings(t *testing.T) 
 	}
 	errorResult := cloneShardResponse(&ShardResponse{Kind: ResponseError, ErrorKind: ErrorMalformedRequest, ErrorMessage: unsafe.String(&message[0], len(message))})
 	name[0], message[0], value[0] = 'X', 'X', 'X'
-	if detached.SQL.Columns[0].Name != "name" || errorResult.ErrorMessage != "message" || string(JSONRow(&detached.SQL.Rows, 0)[0].Bytes) != "value" {
+	if detached.SQL.Columns[0].Name != "name" || errorResult.ErrorMessage != "message" || string(JSONRow(&detached.SQL.Rows, 0)[0].Bytes) != `"value"` {
 		t.Fatal("detached result aliases released storage")
 	}
 	if err := ValidateReplicatedReply(detached); err != nil {
@@ -746,7 +746,7 @@ func TestSemanticPointReplyLeaseOwnsFoundMissingAndEmpty(t *testing.T) {
 	for _, variant := range []string{"found", "missing", "empty"} {
 		t.Run(variant, func(t *testing.T) {
 			state := testReplicatedServingState()
-			value := []byte("value")
+			value := []byte(`"value"`)
 			if variant != "found" {
 				value = nil
 			}
@@ -769,7 +769,7 @@ func TestSemanticPointReplyLeaseOwnsFoundMissingAndEmpty(t *testing.T) {
 			if variant == "missing" {
 				want = ReplicatedReadMissing
 			}
-			if reply.Response.Kind != want || (variant == "found" && string(reply.Response.Value) != "value") || readLease.releases != 1 || fixture.server.frames.used.Load() != 0 {
+			if reply.Response.Kind != want || (variant == "found" && string(reply.Response.Value) != `"value"`) || readLease.releases != 1 || fixture.server.frames.used.Load() != 0 {
 				t.Fatalf("detached %s reply=%+v lease=%+v", variant, reply, readLease)
 			}
 		})

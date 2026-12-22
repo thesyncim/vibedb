@@ -54,14 +54,14 @@ func ftsGlobalScoreReq(sqlText string, cfg FTSGlobalScoreRequest) *ShardRequest 
 
 func decodeFTSStatsResp(t testing.TB, resp *ShardResponse) tin.ShardStats {
 	t.Helper()
-	if resp.Kind != ResponseRows {
-		t.Fatalf("expected ResponseRows, got %v (err=%s: %s)", resp.Kind, resp.ErrorKind, resp.ErrorMessage)
+	if resp.Kind != ResponseRecords {
+		t.Fatalf("expected ResponseRecords, got %v (err=%s: %s)", resp.Kind, resp.ErrorKind, resp.ErrorMessage)
 	}
-	if resp.Rows.Len() != 1 || resp.Rows.Columns() != 1 {
-		t.Fatalf("expected 1x1 stats response, got %d rows", resp.Rows.Len())
+	if len(resp.Records) != 1 || len(resp.Records[0]) != 1 {
+		t.Fatalf("expected 1x1 stats response, got %d records", len(resp.Records))
 	}
 	var ss tin.ShardStats
-	if err := ss.Decode(JSONRow(&resp.Rows, 0)[0].Bytes); err != nil {
+	if err := ss.Decode(resp.Records[0][0].Bytes); err != nil {
 		t.Fatalf("decode ShardStats: %v", err)
 	}
 	return ss
@@ -549,12 +549,12 @@ func TestFTSCacheConcurrentReadsAndWritesRace(t *testing.T) {
 					reportErr(fmt.Errorf("reader %d stats transport: %w", rid, err))
 					return
 				}
-				if resp1.Kind != ResponseRows {
+				if resp1.Kind != ResponseRecords {
 					reportErr(fmt.Errorf("reader %d stats error: %s: %s", rid, resp1.ErrorKind, resp1.ErrorMessage))
 					return
 				}
 				var ss tin.ShardStats
-				if err := ss.Decode(JSONRow(&resp1.Rows, 0)[0].Bytes); err != nil {
+				if err := ss.Decode(resp1.Records[0][0].Bytes); err != nil {
 					reportErr(fmt.Errorf("reader %d decode stats: %w", rid, err))
 					return
 				}

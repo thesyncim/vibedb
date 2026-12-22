@@ -1069,11 +1069,11 @@ func TestDecodeResponseMalformed(t *testing.T) {
 			want:  errBadEnum,
 		},
 		{
-			name: "rows_without_columns",
+			name: "records_without_columns",
 			frame: func() []byte {
 				var e encbuf
 				e.u8(wireVersion)
-				e.u8(uint8(ResponseRows))
+				e.u8(uint8(ResponseRecords))
 				e.u32(0)       // zero columns
 				e.u32(1000000) // but a million rows
 				return rawFrame(tagResponse, e.b)
@@ -1081,11 +1081,11 @@ func TestDecodeResponseMalformed(t *testing.T) {
 			want: errRowArity,
 		},
 		{
-			name: "impossible_row_count",
+			name: "impossible_record_count",
 			frame: func() []byte {
 				var e encbuf
 				e.u8(wireVersion)
-				e.u8(uint8(ResponseRows))
+				e.u8(uint8(ResponseRecords))
 				e.u32(1) // one column
 				e.str("c")
 				e.u32(0)       // its OID
@@ -1427,7 +1427,7 @@ func TestEncodeRejectsInvalid(t *testing.T) {
 				return EncodeResponse(io.Discard, &ShardResponse{
 					Kind:    ResponseRows,
 					Columns: []Column{{Name: "a"}, {Name: "b"}},
-					Rows:    rowsOfJSON([][]Cell{{{Bytes: []byte("x")}}}), // one cell, two columns
+					Rows:    rowsOfJSON([][]Cell{{{Bytes: []byte("1")}}}), // one cell, two columns
 				})
 			},
 			want: errRowArity,
