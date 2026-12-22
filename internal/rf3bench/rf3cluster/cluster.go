@@ -1406,7 +1406,15 @@ func (c *Cluster) startNodeRuntime(nodeIdx int, activeRanges []*rangeInfo) error
 	peerCtx, peerCancel := context.WithCancel(context.Background())
 	peerDone := make(chan error, 1)
 
-	go func() { peerDone <- peerRuntime.Run(peerCtx) }()
+	go func() {
+		err := peerRuntime.Run(peerCtx)
+		if peerCtx.Err() == nil {
+			// Nothing stopped this node, so every later quorum timeout is only a
+			// symptom of this exit.
+			fmt.Fprintf(os.Stderr, "rf3cluster: node-%d runtime exited by itself: %v\n", nodeIdx+1, err)
+		}
+		peerDone <- err
+	}()
 	select {
 	case <-peerRuntime.Started():
 	case <-time.After(10 * time.Second):

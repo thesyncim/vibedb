@@ -381,7 +381,7 @@ func (c *Cluster) SplitRange(ctx context.Context, table string, rangeIdx int) (r
 	defer func() {
 		if !splitCommitted {
 			for _, child := range children {
-				c.cleanupRangeOnNodes(child)
+				_ = c.cleanupRangeOnNodes(child)
 			}
 		}
 	}()
@@ -554,7 +554,9 @@ func (c *Cluster) SplitRange(ctx context.Context, table string, rangeIdx int) (r
 	c.cutoverMu.Unlock()
 
 	// Phase 3: Unregister retired parent group from all 3 nodes and close its SQL handles.
-	c.cleanupRangeOnNodes(parent)
+	if err := c.cleanupRangeOnNodes(parent); err != nil {
+		return rf3bench.FaultTargetInfo{Target: string(parent.shardID)}, err
+	}
 
 	return rf3bench.FaultTargetInfo{
 		Target: string(parent.shardID),
@@ -702,10 +704,15 @@ func (c *Cluster) registerLiveChildGroup(ctx context.Context, child *rangeInfo, 
 	return nil
 }
 
-func (c *Cluster) cleanupRangeOnNodes(r *rangeInfo) {
+// cleanupRangeOnNodes removes r from every node. A range the node started with
+// is part of its fixed transport roster and cannot be unregistered: its replica
+// stays open, idle, until stopNode closes it. Closing it earlier would fail the
+// whole node at the group's next entry.
+func (c *Cluster) cleanupRangeOnNodes(r *rangeInfo) error {
 	if r == nil {
-		return
+		return nil
 	}
+	var errs []error
 	for nodeIdx := 0; nodeIdx < rf3Voters; nodeIdx++ {
 		node := c.nodes[nodeIdx]
 		meta := r.perNode[nodeIdx]
@@ -714,11 +721,20 @@ func (c *Cluster) cleanupRangeOnNodes(r *rangeInfo) {
 		}
 		node.mu.Lock()
 		pr := node.peerRuntime
-		delete(node.shards, r.groupKey)
 		node.mu.Unlock()
 		if pr != nil {
-			_ = pr.UnregisterExecutionGroup(meta.identity)
+			err := pr.UnregisterExecutionGroup(meta.identity)
+			if errors.Is(err, rafttransport.ErrInvalidGroup) {
+				continue
+			}
+			if err != nil {
+				errs = append(errs, fmt.Errorf("unregister %s on node-%d: %w", r.shardID, nodeIdx+1, err))
+				continue
+			}
 		}
+		node.mu.Lock()
+		delete(node.shards, r.groupKey)
+		node.mu.Unlock()
 		if meta.apply != nil {
 			_ = meta.apply.Close()
 			meta.apply = nil
@@ -728,6 +744,7 @@ func (c *Cluster) cleanupRangeOnNodes(r *rangeInfo) {
 			meta.db = nil
 		}
 	}
+	return errors.Join(errs...)
 }
 
 func exactBytes(src []byte) []byte {
