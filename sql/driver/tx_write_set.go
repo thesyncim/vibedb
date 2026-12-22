@@ -1,6 +1,10 @@
 package driver
 
-import "fmt"
+import (
+	"bytes"
+	"context"
+	"fmt"
+)
 
 // txWriteSet is one table's pending writes in a transaction: at most one
 // entry per primary key, enumerable in first-write order.
@@ -18,6 +22,80 @@ type txWriteSet struct {
 	spill *txSpillSet
 	// delta is the spilled set's live-row delta (LenDelta).
 	delta int64
+	// unique finds the rows that hold a unique value, by position, among the
+	// first listed entries.
+	unique *uniqueDirectory
+	listed int
+}
+
+// openUnique returns the directory of the set's unique values.
+func (w *txWriteSet) openUnique(ctx context.Context, metas []indexMeta) (*uniqueDirectory, error) {
+	n := w.count()
+	if w.unique == nil || !w.unique.serves(metas) {
+		u, err := newUniqueDirectory(metas, n)
+		if err != nil {
+			return nil, err
+		}
+		w.unique, w.listed = u, 0
+	}
+	for ; w.listed < n; w.listed++ {
+		if w.listed&1023 == 1023 {
+			if err := contextCheckpoint(ctx); err != nil {
+				return nil, err
+			}
+		}
+		if _, m := w.at(w.listed); !m.remove {
+			if err := w.unique.add(w.listed, m.document()); err != nil {
+				w.unique = nil
+				return nil, err
+			}
+		}
+	}
+	return w.unique, nil
+}
+
+// replace tells the directory that the entry at position at, now old, becomes
+// document. It drops a directory that cannot follow.
+func (w *txWriteSet) replace(at int, old *txMutation, document []byte, remove bool) {
+	if w.unique == nil || at >= w.listed {
+		return
+	}
+	var err error
+	if !old.remove {
+		err = w.unique.drop(at, old.document())
+	}
+	if err == nil && !remove {
+		err = w.unique.add(at, document)
+	}
+	if err != nil {
+		w.unique = nil
+	}
+}
+
+// holds reports whether an entry holds tuple under index x of the directory.
+func (w *txWriteSet) holds(x int, tuple []byte) (bool, error) {
+	u := w.unique
+	t := &u.tables[x]
+	if t.count == 0 {
+		return false, nil
+	}
+	hash := u.hash(tuple)
+	mask := uint32(len(t.slots) - 1)
+	for at := hash & mask; t.slots[at] != 0; at = (at + 1) & mask {
+		if uint32(t.slots[at]>>32) != hash {
+			continue
+		}
+		_, m := w.at(int(uint32(t.slots[at])) - 1)
+		other, ok, err := appendUniqueTupleKey(u.other[:0], m.document(), u.indexes[x])
+		u.other = other
+		if err != nil {
+			return false, err
+		}
+		if ok && bytes.Equal(other, tuple) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // count reports the number of distinct keys written.
@@ -91,6 +169,7 @@ func (w *txWriteSet) insert(key string, entry *txMutation) {
 // truncate drops every key first written at or after position n, returning
 // each dropped entry to recycle.
 func (w *txWriteSet) truncate(n int, recycle func(*txMutation)) error {
+	w.unique = nil
 	if w.spill != nil {
 		for i := w.count() - 1; i >= n; i-- {
 			_, m := w.spill.at(i)
@@ -180,7 +259,7 @@ func (w *txWriteSet) recycle(pool mutationPool) mutationPool {
 // reset empties the set for a new transaction, keeping its storage. A set
 // that will not be written drops its map instead.
 func (w *txWriteSet) reset(allocate bool) {
-	w.spill, w.delta = nil, 0
+	w.spill, w.delta, w.unique = nil, 0, nil
 	clear(w.order)
 	w.order = w.order[:0]
 	switch {
@@ -197,7 +276,7 @@ func (w *txWriteSet) reset(allocate bool) {
 func (w *txWriteSet) clear() {
 	// A spilled set's file regions stay allocated until the transaction
 	// ends; the next writes start a fresh heap set.
-	w.spill, w.delta = nil, 0
+	w.spill, w.delta, w.unique = nil, 0, nil
 	clear(w.pending)
 	clear(w.order)
 	w.order = w.order[:0]

@@ -750,7 +750,7 @@ func (t *tx) applyMerge(
 	if err := validateTransactionUniqueStatement(ctx, state, staged); err != nil {
 		return nil, err
 	}
-	handled, err := t.commitTxStagedWithFK(ctx, table, state, staged, nil, fired, owner)
+	handled, err := t.commitTxStagedWithFK(ctx, table, state, staged, fired, owner)
 	if err == nil && !handled {
 		err = t.applyResolvedMutations(state, staged)
 	}

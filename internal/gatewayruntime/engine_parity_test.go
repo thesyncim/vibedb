@@ -301,10 +301,6 @@ var engineParityScenarios = []engineParityScenario{
 			`CREATE TABLE {p}slots (id TEXT PRIMARY KEY, v INTEGER UNIQUE, n INTEGER CHECK (n < 100))`,
 		},
 		script: engineParityUpdateOrderScript,
-		known: map[string]string{
-			"err-duplicate-then-check":    "file and memory check every row's rules before the first unique value",
-			"err-tx-duplicate-then-check": "file and memory check every row's rules before the first unique value",
-		},
 		postgres: map[string]string{
 			"err-swap":                    "23505",
 			"err-shift-up":                "23505",

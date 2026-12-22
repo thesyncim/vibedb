@@ -498,7 +498,7 @@ func (a *memoryAccess) Apply(ctx context.Context, c *tableaccess.Changes) (int, 
 		default:
 			return i, tableaccess.ErrUnsupported
 		}
-		var directory *memoryUnique
+		var directory *uniqueDirectory
 		if unique {
 			var err error
 			if directory, err = t.rows.openUnique(ctx, t.meta.Indexes); err != nil {

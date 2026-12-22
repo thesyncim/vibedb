@@ -1144,6 +1144,16 @@ func encodeAssignmentScalar(operand sqlast.Operand, args []any) ([]byte, error) 
 }
 
 func encodeAssignmentScalarInto(buf []byte, operand sqlast.Operand, args []any, meta *tableMeta, column string) ([]byte, error) {
+	// A literal needs no interface value.
+	switch {
+	case operand.Kind == sqlast.OperandNumber:
+		if !validJSONNumber(operand.Text) {
+			return nil, errors.New("vibedb: invalid numeric parameter")
+		}
+		return append(buf, operand.Text...), nil
+	case operand.Kind == sqlast.OperandString && !(operand.Text == "null" && isJSONColumn(meta, column)) && utf8.ValidString(operand.Text):
+		return appendJSONString(buf, operand.Text), nil
+	}
 	value, err := operandValueWithValidation(operand, args, false, true, meta, column)
 	if err != nil {
 		return nil, err

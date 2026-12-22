@@ -15,8 +15,8 @@ import (
 // The session is single-consumer. There are no concurrent readers to fence.
 type memoryRows struct {
 	columns    *memoryColumns
-	heap       *heapCopy     // the rows as the query engine reads them, nil after a change
-	unique     *memoryUnique // who holds each unique value, nil until a write asks
+	heap       *heapCopy        // the rows as the query engine reads them, nil after a change
+	unique     *uniqueDirectory // who holds each unique value, nil until a write asks
 	order      []memoryRow
 	slots      []int
 	pages      []memoryPage
