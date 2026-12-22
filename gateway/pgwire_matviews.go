@@ -639,13 +639,12 @@ func (p *postgresDDLStatement) execCreateMaterializedView(
 	reg.matviewMu.Lock()
 	defer reg.matviewMu.Unlock()
 
+	if reg.store == nil {
+		return driver.Result{}, errViewsNeedCatalog
+	}
 	reg.mu.RLock()
-	loadErr := reg.loadErr
 	existing, exists := reg.views[name]
 	reg.mu.RUnlock()
-	if loadErr != nil {
-		return driver.Result{}, loadErr
-	}
 	if exists {
 		if existing.Materialized {
 			if stmt.IfNotExists {
@@ -704,12 +703,6 @@ func (p *postgresDDLStatement) execCreateMaterializedView(
 	}
 
 	reg.mu.Lock()
-	if reg.loadErr != nil {
-		err := reg.loadErr
-		reg.mu.Unlock()
-		s.dropMatViewBackingBestEffort(ctx, backing)
-		return driver.Result{}, err
-	}
 	if prev, dup := reg.views[name]; dup {
 		reg.mu.Unlock()
 		s.dropMatViewBackingBestEffort(ctx, backing)
@@ -719,15 +712,12 @@ func (p *postgresDDLStatement) execCreateMaterializedView(
 		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrMaterializedViewExists, name)
 	}
 	reg.views[name] = info
-	if reg.store != nil {
-		if err := reg.store.Save(ctx, reg.snapshotLocked()); err != nil {
-			delete(reg.views, name)
-			reg.mu.Unlock()
-			s.dropMatViewBackingBestEffort(ctx, backing)
-			return driver.Result{}, err
-		}
+	if err := reg.saveLocked(ctx); err != nil {
+		delete(reg.views, name)
+		reg.mu.Unlock()
+		s.dropMatViewBackingBestEffort(ctx, backing)
+		return driver.Result{}, err
 	}
-	reg.generation++
 	reg.mu.Unlock()
 	return driver.Result{}, nil
 }
@@ -751,12 +741,8 @@ func (p *postgresDDLStatement) execRefreshMaterializedView(
 	defer reg.matviewMu.Unlock()
 
 	reg.mu.RLock()
-	loadErr := reg.loadErr
 	prev, exists := reg.views[name]
 	reg.mu.RUnlock()
-	if loadErr != nil {
-		return driver.Result{}, loadErr
-	}
 	if !exists {
 		if s.hasUserClusterTable(name) {
 			return driver.Result{}, fmt.Errorf("%w: %q is a table, not a materialized view", driver.ErrWrongObjectType, name)
@@ -776,23 +762,19 @@ func (p *postgresDDLStatement) execRefreshMaterializedView(
 
 		reg.mu.Lock()
 		reg.views[name] = updated
-		if reg.store != nil {
-			if err := reg.store.Save(ctx, reg.snapshotLocked()); err != nil {
-				reg.views[name] = prev
-				reg.mu.Unlock()
-				return driver.Result{}, err
-			}
+		if err := reg.saveLocked(ctx); err != nil {
+			reg.views[name] = prev
+			reg.mu.Unlock()
+			return driver.Result{}, err
 		}
-		reg.generation++
 		reg.mu.Unlock()
 
 		if err := s.backend.DDL(ctx, s.authority, "TRUNCATE TABLE "+quoteSQLIdentifier(prev.BackingTable)); err != nil {
 			reg.mu.Lock()
 			reg.views[name] = prev
-			if reg.store != nil {
-				_ = reg.store.Save(context.WithoutCancel(ctx), reg.snapshotLocked())
+			if reg.saveLocked(context.WithoutCancel(ctx)) != nil {
+				reg.generation++
 			}
-			reg.generation++
 			reg.mu.Unlock()
 			return driver.Result{}, err
 		}
@@ -850,15 +832,12 @@ func (p *postgresDDLStatement) execRefreshMaterializedView(
 
 	reg.mu.Lock()
 	reg.views[name] = updated
-	if reg.store != nil {
-		if err := reg.store.Save(ctx, reg.snapshotLocked()); err != nil {
-			reg.views[name] = prev
-			reg.mu.Unlock()
-			s.dropMatViewBackingBestEffort(child, newBacking)
-			return driver.Result{}, err
-		}
+	if err := reg.saveLocked(ctx); err != nil {
+		reg.views[name] = prev
+		reg.mu.Unlock()
+		s.dropMatViewBackingBestEffort(child, newBacking)
+		return driver.Result{}, err
 	}
-	reg.generation++
 	reg.mu.Unlock()
 
 	// 4. Retire the old backing table after the new snapshot is live and durable.
@@ -887,11 +866,6 @@ func (p *postgresDDLStatement) execDropMaterializedView(
 	defer reg.matviewMu.Unlock()
 
 	reg.mu.Lock()
-	if reg.loadErr != nil {
-		err := reg.loadErr
-		reg.mu.Unlock()
-		return driver.Result{}, err
-	}
 	prev, exists := reg.views[name]
 	if exists && !prev.Materialized {
 		reg.mu.Unlock()
@@ -915,24 +889,20 @@ func (p *postgresDDLStatement) execDropMaterializedView(
 		)
 	}
 	delete(reg.views, name)
-	if reg.store != nil {
-		if err := reg.store.Save(ctx, reg.snapshotLocked()); err != nil {
-			reg.views[name] = prev
-			reg.mu.Unlock()
-			return driver.Result{}, err
-		}
+	if err := reg.saveLocked(ctx); err != nil {
+		reg.views[name] = prev
+		reg.mu.Unlock()
+		return driver.Result{}, err
 	}
-	reg.generation++
 	reg.mu.Unlock()
 
 	if prev.BackingTable != "" {
 		if err := s.backend.DDL(ctx, s.authority, "DROP TABLE IF EXISTS "+quoteSQLIdentifier(prev.BackingTable)); err != nil {
 			reg.mu.Lock()
 			reg.views[name] = prev
-			if reg.store != nil {
-				_ = reg.store.Save(context.WithoutCancel(ctx), reg.snapshotLocked())
+			if reg.saveLocked(context.WithoutCancel(ctx)) != nil {
+				reg.generation++
 			}
-			reg.generation++
 			reg.mu.Unlock()
 			return driver.Result{}, err
 		}

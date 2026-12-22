@@ -258,7 +258,8 @@ func TestPGWireRBACFullLifecycleAndEnforcement(t *testing.T) {
 	var ddlCount int
 	rbacStore := driver.NewMemoryRBACStore()
 	backend := &PostgreSQLBackend{
-		Executor: executor,
+		ViewStore: &memoryViews{},
+		Executor:  executor,
 		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {
 			return authority, nil
 		},
@@ -451,7 +452,8 @@ func TestPGWireRBACMultiGatewayCASConsistencyAndSCRAM(t *testing.T) {
 		executor, _ := newSQLRF3TestExecutor(t)
 		var backend *PostgreSQLBackend
 		backend = &PostgreSQLBackend{
-			Executor: executor,
+			ViewStore: &memoryViews{},
+			Executor:  executor,
 			AuthorizeCapabilities: func(id pgwire.SessionIdentity) (serviceauthz.Authority, serviceauthz.Capability, error) {
 				if id.Database != "app" {
 					return serviceauthz.Authority{}, 0, ErrReplicatedUnauthorized
@@ -621,7 +623,8 @@ func TestPGWireRBACLiveRF3Cluster(t *testing.T) {
 
 	var backend *PostgreSQLBackend
 	backend = &PostgreSQLBackend{
-		Executor: h.executor,
+		ViewStore: &memoryViews{},
+		Executor:  h.executor,
 		AuthorizeCapabilities: func(id pgwire.SessionIdentity) (serviceauthz.Authority, serviceauthz.Capability, error) {
 			if id.Database != "app" {
 				return serviceauthz.Authority{}, 0, ErrReplicatedUnauthorized
@@ -764,6 +767,7 @@ func TestPostgreSQLRBACWrappedLargeValuesWritePreservesRetainedBytes(t *testing.
 	authority.Node[0] = 1
 	writes := 0
 	backend := &PostgreSQLBackend{
+		ViewStore: &memoryViews{},
 		Executor:  executor,
 		RBACStore: driver.NewMemoryRBACStore(),
 		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {
