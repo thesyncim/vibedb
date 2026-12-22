@@ -115,7 +115,31 @@ type engineParityStatement struct {
 	sql  string
 }
 
+// engineParityJSONBScript stores objects and arrays in a JSONB column: every
+// engine keeps the last duplicate key and numeric's spelling, and rejects
+// malformed text with PostgreSQL's SQLSTATE.
+var engineParityJSONBScript = []engineParityStatement{
+	{"insert", `INSERT INTO {p}docs (id, b) VALUES (1, '{"bb": 1.0, "a": 1, "a": [1e2, -0, 1.50]}'), (2, '{"b": 1, "aa": {"k": 1, "k": 2}}')`},
+	{"select", `SELECT id, b FROM {p}docs ORDER BY id`},
+	{"update other column", `UPDATE {p}docs SET n = 1 WHERE id = 1`},
+	{"update", `UPDATE {p}docs SET b = '{"x": 1e2, "x": 2e2}' WHERE id = 2`},
+	{"upsert", `INSERT INTO {p}docs (id, b) VALUES (1, '[1E-2, {"d": 1, "d": 2}]') ON CONFLICT (id) DO UPDATE SET b = excluded.b`},
+	{"select after", `SELECT id, b, n FROM {p}docs ORDER BY id`},
+	{"path", `SELECT b ->> 'x' FROM {p}docs WHERE id = 2`},
+	{"malformed object", `INSERT INTO {p}docs (id, b) VALUES (3, '{"a":')`},
+	{"malformed array", `INSERT INTO {p}docs (id, b) VALUES (3, '[1,')`},
+	{"number range", `INSERT INTO {p}docs (id, b) VALUES (3, '{"a": 1e200000}')`},
+	{"count", `SELECT COUNT(*) FROM {p}docs`},
+}
+
 var engineParityScenarios = []engineParityScenario{
+	{
+		name: "jsonb",
+		schema: []string{
+			`CREATE TABLE {p}docs (id INTEGER PRIMARY KEY, b JSONB, n INTEGER)`,
+		},
+		script: engineParityJSONBScript,
+	},
 	{
 		name: "core",
 		schema: []string{

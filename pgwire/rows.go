@@ -41,9 +41,9 @@ import (
 //
 // jsonb (OID 3802) describes a normalized document: PostgreSQL's jsonb sorts
 // object keys, drops duplicate keys, and does not preserve number spelling.
-// This engine preserves all three — key order, duplicates, and the document's
-// exact decimal digits — so declaring jsonb would be declaring a normalization
-// that did not happen.
+// Only a column declared JSONB is stored that way, and it is described as
+// jsonb. Any other value keeps its duplicates and its exact digits, so calling
+// it jsonb would declare a normalization that did not happen.
 //
 // json (OID 114) is what these values actually are. It is the only candidate
 // whose domain contains every kind a cell can hold: null, boolean, number,
