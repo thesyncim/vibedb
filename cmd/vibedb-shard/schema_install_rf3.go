@@ -695,6 +695,16 @@ func (a *rf3SchemaActivator) activate(
 	defer clear(raw)
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	// After a checkpoint the log starts at a certified base, and the apply layer
+	// opens with the static bootstrap inside it. That never changes, so read it
+	// while a failure still leaves the source generation serving.
+	bootstrap, err := state.wal.Snapshot()
+	if err == nil {
+		bootstrap, err = replicatedstate.StaticBootstrapForSnapshot(bootstrap)
+	}
+	if err != nil {
+		return fmt.Errorf("schema activation read target bootstrap: %w", err)
+	}
 	authorizationDigest := schemainstall.AuthorizationDigest(authorization)
 	transition, published, err := sqldriver.ObservePublishedReplicatedSchemaTransition(state.path)
 	var command []byte
@@ -833,11 +843,6 @@ func (a *rf3SchemaActivator) activate(
 	)
 	if err != nil {
 		return fmt.Errorf("schema activation open target database: %w", err)
-	}
-	bootstrap, err := state.wal.Snapshot()
-	if err != nil {
-		_ = database.Close()
-		return fmt.Errorf("schema activation read target bootstrap: %w", err)
 	}
 	var apply *sqldriver.ReplicatedApply
 	var got sqldriver.ReplicatedApplyIdentity
