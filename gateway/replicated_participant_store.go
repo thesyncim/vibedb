@@ -132,6 +132,10 @@ type ReplicatedShardParticipantStore struct {
 	clock         *hlc.Clock
 	catalogIndex  atomic.Pointer[replicatedParticipantCatalogIndex]
 	beforePropose atomic.Pointer[participantProposeHook]
+	// scanHook, set by tests before the store is used, runs before a table
+	// scan's shard request and again, with answered set, before its reply is
+	// read.
+	scanHook func(answered bool)
 	// txnRecords publishes the anchor group of each interactive
 	// transaction whose decision lives in a replicated record.
 	txnRecords atomic.Pointer[ReplicatedDecisionStore]
@@ -1517,7 +1521,13 @@ func (s *ReplicatedShardParticipantStore) scanParticipant(ctx context.Context, g
 			}
 		}
 		var queryErr error
+		if s.scanHook != nil {
+			s.scanHook(false)
+		}
 		resp, queryErr = s.executor.QuerySQL(authCtx, route, req)
+		if s.scanHook != nil {
+			s.scanHook(true)
+		}
 		if queryErr != nil {
 			if next, ok := s.maybeRefresh(authCtx, snap, queryErr); ok {
 				snap = next
