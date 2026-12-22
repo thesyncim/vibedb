@@ -1,6 +1,7 @@
 package replicatedstate
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -159,4 +160,64 @@ func TestCoordinatorHoldOnDrainSurvivesReopen(t *testing.T) {
 		t.Fatalf("retire after reopen: code=%d err=%v", code, err)
 	}
 	requireDrainActive(t, "after the coordinator retired", p)
+}
+
+// The first copy of a schema change that applies decides the change. One
+// refused under an active transaction stays refused once that transaction
+// ends, in any member's copy and across a reopen: a member that learned of the
+// refusal has given its prepared schema up, so a later copy must not commit it.
+// A change prepared after the refusal applies.
+func TestRefusedSchemaChangeStaysRefused(t *testing.T) {
+	p := newDrainParticipant(t)
+	fixture := p.fixture
+	id := transactionCodecID(63)
+	applyTransactionCommand(t, p.machine, p.index(), fusedBeginCommand(t, fixture, id, []byte("hold")))
+	applyTransactionCommand(t, p.machine, p.index(), commitDecisionCommand(t, fixture, id, hlc.Timestamp{}))
+	applyTransactionCommand(t, p.machine, p.index(), applyReleaseCommand(t, fixture, id, hlc.Timestamp{}))
+	change := schemaChangeFrom(t, fixture.binding, p.machine, p.machine.Applied())
+	view, err := OpenSchemaTransition(change)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sibling := view.SchemaTransition
+	sibling.CatalogCASDigest[0]++
+	fromSibling, err := AppendSchemaTransition(nil, sibling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := func(when string, command []byte) {
+		t.Helper()
+		index := p.index()
+		if _, err := p.machine.ApplyNormal(normalMeta(index), command); err != nil {
+			t.Fatalf("%s: %v", when, err)
+		}
+		if state := p.machine.state; state.LastKind != RecordTransitionRefused || state.TransitionRefusal.Applied != index {
+			t.Fatalf("%s: kind=%d refusal=%+v at %d, want refused", when, state.LastKind, state.TransitionRefusal, index)
+		}
+	}
+	refused("under a coordinator", change)
+	if reason := p.machine.state.TransitionRefusal.Reason; reason != TransitionRefusedActiveTransactions {
+		t.Fatalf("first refusal reason = %d", reason)
+	}
+	applyTransactionCommand(t, p.machine, p.index(), transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
+		Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedRetireCoordinator,
+		ID: id, ExpectedRevision: 2, PayloadKind: distributedtxn.ReplicatedPayloadRetirement,
+		Payload: transactionRetirementPayload(t, distributedtxn.ReplicatedRetirementSummary{
+			AffectedRows: 1, AffectedRowsValid: true}),
+	}, nil))
+	if active := p.machine.state.ActiveTransactionCount; active != 0 {
+		t.Fatalf("%d active transactions after the retirement", active)
+	}
+	p.machine = reopenRelationBundleFixture(t, fixture)
+	for name, command := range map[string][]byte{"the refused copy": change, "another member's copy": fromSibling} {
+		if _, committed, err := p.machine.ObserveSchemaTransition(command); committed || !errors.Is(err, ErrTransitionRefused) {
+			t.Fatalf("observe %s: committed=%v err=%v", name, committed, err)
+		}
+	}
+	refused("another member's copy after a reopen", fromSibling)
+	refused("the same copy", change)
+	if _, err := p.machine.ApplyNormal(normalMeta(p.index()), schemaChangeFrom(t, fixture.binding, p.machine, p.machine.Applied())); err != nil {
+		t.Fatal(err)
+	}
+	requireSchemaChange(t, p.machine)
 }
