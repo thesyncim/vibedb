@@ -537,6 +537,10 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 	}()
 	replicatedCount := 0
 	var insertBytes uint64
+	var kept *keptInsertRows
+	if len(queries) == 1 {
+		kept = keptInsertRowsFrom(ctx)
+	}
 	for index := range queries {
 		if !typedValidated {
 			if err := validateTypedQuery(ctx, &queries[index]); err != nil {
@@ -728,7 +732,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 		}
 		if prepared.statement.Kind == sqlast.KindInsert && !isInsertSelect {
 			rowBytes, rowErr := executor.prepareReplicatedInsertRows(
-				ctx, snapshot.declaredTableConstraints(tableProfile.Table), queries[index].SQL,
+				ctx, snapshot, kept, queries[index].SQL,
 				prepared, bound, tableProfile, args, profile, insertBytes,
 			)
 			if rowErr != nil {
@@ -803,7 +807,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 			phase1Mutations += uint64(len(statement.scannedRows))
 		} else if statement.insertSelect {
 			matBytes, matErr := executor.materializeReplicatedInsertSelect(
-				ctx, snapshot, data, queries[statementIndex], statement,
+				ctx, snapshot, kept, data, queries[statementIndex], statement,
 				profile, remainingMutations, remainingBytes,
 			)
 			if matErr != nil {

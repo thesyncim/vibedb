@@ -117,6 +117,10 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 	if s.state != driver.SessionIdle {
 		return driver.Result{}, nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed writes require auto-commit mode")
 	}
+	if p.kind == sqlast.KindInsert {
+		s.kept.active = true
+		defer func() { s.kept = keptInsertRows{} }()
+	}
 	result, err := p.execAutoCommitWrite(ctx, args)
 	if s.backend != nil && s.backend.DistributedTxn != nil && (p.autocommitNeedsTransaction(err) || p.refusedUnexplained(err)) {
 		return p.execDistributedWrite(ctx, args, image)
@@ -147,9 +151,8 @@ func (p *postgresWriteStatement) autocommitNeedsTransaction(err error) bool {
 // the conflict is gone by then. An unknown outcome proves nothing and is
 // never run again.
 //
-// A duplicate is already exact for one row. With a sequence, identity or
-// random default the rerun would draw other keys and miss the duplicate, so
-// there the refusal stands as well.
+// A duplicate is already exact for one row. The rerun stores the rows this
+// attempt completed (keptInsertRows), so new values cannot hide the error.
 //
 // The rerun goes away once the shard returns the row and rule it refused.
 func (p *postgresWriteStatement) refusedUnexplained(err error) bool {
@@ -159,7 +162,7 @@ func (p *postgresWriteStatement) refusedUnexplained(err error) bool {
 	if p.kind == sqlast.KindInsert && p.insertSelectSQL == "" && store.IsNotNullViolation(err) {
 		// The gateway found a NULL key before it sent any row. One row has no
 		// earlier error.
-		return !p.insertOneRow && !p.defaultsPerRow()
+		return !p.insertOneRow
 	}
 	var refusal *ReplicatedDataRefusalError
 	if !errors.As(err, &refusal) {
@@ -167,20 +170,9 @@ func (p *postgresWriteStatement) refusedUnexplained(err error) bool {
 	}
 	switch refusal.Code {
 	case replicatedstate.ResultKeyExists:
-		return !p.insertOneRow && !p.defaultsPerRow()
-	case replicatedstate.ResultUniqueIndexViolation:
-		return !p.defaultsPerRow()
+		return !p.insertOneRow
 	}
 	return true
-}
-
-// defaultsPerRow reports a table with a default that is new for every row.
-func (p *postgresWriteStatement) defaultsPerRow() bool {
-	if p.session == nil || p.session.backend == nil || p.session.backend.Executor == nil ||
-		p.session.backend.Executor.catalog == nil {
-		return false
-	}
-	return p.session.backend.Executor.catalog.Current().declaredTableConstraints(p.table).DefaultsPerRow()
 }
 
 // directReturningLosesRows reports a RETURNING statement the durable direct

@@ -100,7 +100,23 @@ func (s *DistributedTxSession) execInsertRows(
 	// refused is the first row that broke NOT NULL or CHECK. Rows before it
 	// still look for duplicate keys, which are reported first.
 	var refused error
+	var earlier [][]byte
+	if s.triggerDepth == 0 { // a trigger's INSERT has rows of its own
+		earlier = keptInsertRowsFrom(ctx).rows(snap, table)
+	}
 	switch {
+	case earlier != nil:
+		docs = make([][]byte, 0, len(earlier))
+		for _, doc := range earlier {
+			if doc, err = rows.Restore(doc); err != nil {
+				if !plain || !rows.Refused() {
+					return driver.Result{}, nil, err
+				}
+				refused = err
+				break
+			}
+			docs = append(docs, doc)
+		}
 	case insert.Source != nil:
 		docs, err = s.materializeInteractiveInsertSelectDocs(ctx, dml, insert, args, maxDocBytes, constraints)
 		if err != nil {
