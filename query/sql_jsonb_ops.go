@@ -27,10 +27,6 @@ func isJSONReturningFunc(name string) bool {
 	}
 }
 
-func isTimestampReturningFunc(name string) bool {
-	return timestampReturningFuncKind(name) != sqlast.TimestampTypeNone
-}
-
 func timestampReturningFuncKind(name string) sqlast.TimestampTypeKind {
 	switch name {
 	case "now", "current_timestamp", "transaction_timestamp",

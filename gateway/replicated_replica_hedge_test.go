@@ -10,6 +10,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 )
 
 // hedgeTestTransport answers probes through ProbeReplicated, as production
@@ -211,7 +212,7 @@ func TestReplicaReadFollowerPolicyHedges(t *testing.T) {
 	client.set(first, true, 0)
 	started := time.Now()
 	result, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
-	if err != nil || result == nil || string(shardservice.JSONRow(&result.Rows, 0)[0].Bytes) != `"follower"` || time.Since(started) > hedgeTestBound {
+	if err != nil || result == nil || string(shardtest.JSONRow(&result.Rows, 0)[0].Bytes) != `"follower"` || time.Since(started) > hedgeTestBound {
 		t.Fatalf("follower read result=%+v err=%v elapsed=%s", result, err, time.Since(started))
 	}
 	if got := executor.ReadServingSnapshot(); got.FollowerProbeHedges != 1 || got.FollowerProbeHedgeWins != 1 || got.FollowerServedFollower != 1 {

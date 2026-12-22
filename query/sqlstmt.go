@@ -110,6 +110,7 @@ type Statement struct {
 	correlation *statementCorrelationPlan
 	extAgg      *statementExtAgg
 	distinctOn  *statementDistinctOn
+	tablePlan   *tableBatchPlan
 
 	// c and q are this statement's own compiler and the Query it compiles
 	// into. They are values rather than pointers so a Statement is one
@@ -1715,7 +1716,13 @@ func (s *Statement) runDirectInto(e *Exec, src Source, args []any) (Cursor, erro
 	if s.sourceIndependent() {
 		src = sourceIndependentSQLSource()
 	}
-	if err := s.q.runInto(e, src, nil, nil); err != nil {
+	var err error
+	if s.tablePlan != nil && src.kind == sourceTableBatches {
+		err = s.q.runIntoTableBatches(e, src, s.tablePlan, nil)
+	} else {
+		err = s.q.runInto(e, src, nil, nil)
+	}
+	if err != nil {
 		return Cursor{}, s.translateSQLPathComparisonError(err)
 	}
 	return s.cursor(&e.Result), nil
@@ -1886,6 +1893,8 @@ func (s *Statement) runIntoFrameMode(
 		var err error
 		if tb := s.nested.tableBatch; tb != nil {
 			err = tb.fill(e, runSource, options.Cancel)
+		} else if s.tablePlan != nil && runSource.kind == sourceTableBatches {
+			err = s.q.runIntoTableBatches(e, runSource, s.tablePlan, correlations)
 		} else {
 			err = s.q.runIntoCorrelations(e, runSource, correlations)
 		}
@@ -1909,14 +1918,20 @@ func (s *Statement) runIntoFrameMode(
 		}
 		return cursor, err
 	}
-	if err := s.q.runIntoCorrelations(e, runSource, correlations); err != nil {
+	var runErr error
+	if s.tablePlan != nil && runSource.kind == sourceTableBatches {
+		runErr = s.q.runIntoTableBatches(e, runSource, s.tablePlan, correlations)
+	} else {
+		runErr = s.q.runIntoCorrelations(e, runSource, correlations)
+	}
+	if runErr != nil {
 		// A relation execution may have parked grouped/order state that borrows
 		// its spool before a later result-budget or cancellation error. Sever
 		// every parent view before resetting the statement-owned spool.
 		clearExecBorrowedViews(e)
 		s.releaseRelations(frame)
 		var resultErr *ResultBudgetError
-		if intermediateResource != "" && errors.As(err, &resultErr) &&
+		if intermediateResource != "" && errors.As(runErr, &resultErr) &&
 			resultErr.ByteLimit == e.Options.ResultBytes {
 			return Cursor{}, &IntermediateBudgetError{
 				Resource: intermediateResource,
@@ -1926,7 +1941,7 @@ func (s *Statement) runIntoFrameMode(
 				Limit: frame.intermediate.limit,
 			}
 		}
-		return Cursor{}, err
+		return Cursor{}, runErr
 	}
 	return s.cursor(&e.Result), nil
 }

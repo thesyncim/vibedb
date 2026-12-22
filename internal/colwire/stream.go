@@ -91,6 +91,24 @@ func (w *StreamWriter) AppendBlocks(rows int, blocks []storeio.ColumnBlock, outp
 	return w.endRows()
 }
 
+// AppendKeptBlocks is AppendBlocks for the kept of the rows whose bits are set
+// in keep; nil keeps all of them. Columns must not be split by shape.
+func (w *StreamWriter) AppendKeptBlocks(rows, kept int, keep []uint64, blocks []storeio.ColumnBlock, outputs []int) error {
+	if keep == nil {
+		return w.AppendBlocks(rows, blocks, outputs)
+	}
+	if kept == 0 {
+		return nil
+	}
+	if !w.text && w.enc.textFollows(blocks, outputs) {
+		w.flush()
+		w.text = true
+	}
+	w.enc.AppendKeptBlocks(rows, kept, keep, blocks, outputs)
+	w.text = w.text || w.enc.holdsText()
+	return w.endRows()
+}
+
 // SplitShapes implements [query.ColumnSink]. Documents go by shape until one
 // comes as text: from then on they stay text, so that no batch has to parse
 // documents to hold both.

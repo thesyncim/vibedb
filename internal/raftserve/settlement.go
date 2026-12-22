@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"hash/maphash"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -98,7 +99,76 @@ func (registry *Registry) SettleAppliedBatch(batch raftmember.AppliedBatch) erro
 	if registry == nil {
 		return ErrRegistryClosed
 	}
+	if registry.shardByPosition {
+		return settleAppliedBatchPositionSharded(registry, batch, raftmember.AppliedSourceToken{}, false)
+	}
 	return settleAppliedBatch(registry.shardForGroup(batch.Group()), batch)
+}
+
+func settleAppliedBatchPositionSharded[Batch appliedBatchView](
+	parent *Registry,
+	batch Batch,
+	token raftmember.AppliedSourceToken,
+	owned bool,
+) error {
+	if batch.Len() == 1 {
+		entry, ok := batch.Entry(0)
+		if !ok {
+			return ErrSettlementRange
+		}
+		if len(entry.Data) == 0 ||
+			replicatedstate.IsOwnershipTransition(entry.Data) ||
+			replicatedstate.IsSchemaTransition(entry.Data) {
+			return settleAppliedBatchWithFilter(
+				&parent.shards[0].registry, batch, token, owned,
+				false, parent.shardSeed, parent.shardMask, 0,
+			)
+		}
+		identity, err := openCommandIdentity(batch.Group(), entry.Data)
+		if err != nil {
+			return fmt.Errorf("%w: command: %v", ErrSettlementResult, err)
+		}
+		shardIdx := hashPosition(parent.shardSeed, identity.position, identity.tenant) & parent.shardMask
+		return settleAppliedBatchWithFilter(
+			&parent.shards[shardIdx].registry, batch, token, owned,
+			true, parent.shardSeed, parent.shardMask, shardIdx,
+		)
+	}
+	var touched [maxRegistryShards]bool
+	anyTouched := false
+	for offset := 0; offset < batch.Len(); offset++ {
+		entry, ok := batch.Entry(offset)
+		if !ok {
+			return ErrSettlementRange
+		}
+		if len(entry.Data) == 0 ||
+			replicatedstate.IsOwnershipTransition(entry.Data) ||
+			replicatedstate.IsSchemaTransition(entry.Data) {
+			continue
+		}
+		identity, err := openCommandIdentity(batch.Group(), entry.Data)
+		if err != nil {
+			return fmt.Errorf("%w: command: %v", ErrSettlementResult, err)
+		}
+		shardIdx := hashPosition(parent.shardSeed, identity.position, identity.tenant) & parent.shardMask
+		touched[shardIdx] = true
+		anyTouched = true
+	}
+	if !anyTouched {
+		return validateBatchSource(batch)
+	}
+	for shardIdx := range parent.shards {
+		if !touched[shardIdx] {
+			continue
+		}
+		if err := settleAppliedBatchWithFilter(
+			&parent.shards[shardIdx].registry, batch, token, owned,
+			true, parent.shardSeed, parent.shardMask, uint64(shardIdx),
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (registry *Registry) settleOwnedAppliedBatch(
@@ -116,6 +186,9 @@ func settleAppliedBatch[Batch appliedBatchView](
 	registry *Registry,
 	batch Batch,
 ) error {
+	if registry != nil && registry.shardByPosition {
+		return settleAppliedBatchPositionSharded(registry, batch, raftmember.AppliedSourceToken{}, false)
+	}
 	return settleAppliedBatchWithOwner(registry, batch, raftmember.AppliedSourceToken{}, false)
 }
 
@@ -124,6 +197,9 @@ func settleAppliedBatchOwned[Batch appliedBatchView](
 	batch Batch,
 	token raftmember.AppliedSourceToken,
 ) error {
+	if registry != nil && registry.shardByPosition {
+		return settleAppliedBatchPositionSharded(registry, batch, token, true)
+	}
 	return settleAppliedBatchWithOwner(registry, batch, token, true)
 }
 
@@ -132,6 +208,19 @@ func settleAppliedBatchWithOwner[Batch appliedBatchView](
 	batch Batch,
 	token raftmember.AppliedSourceToken,
 	owned bool,
+) error {
+	return settleAppliedBatchWithFilter(registry, batch, token, owned, false, maphash.Seed{}, 0, 0)
+}
+
+func settleAppliedBatchWithFilter[Batch appliedBatchView](
+	registry *Registry,
+	batch Batch,
+	token raftmember.AppliedSourceToken,
+	owned bool,
+	filterPosition bool,
+	shardSeed maphash.Seed,
+	shardMask uint64,
+	wantShard uint64,
 ) error {
 	if registry == nil {
 		return ErrRegistryClosed
@@ -194,7 +283,7 @@ func settleAppliedBatchWithOwner[Batch appliedBatchView](
 	}
 	var stageErr error
 	attemptCount, entryCount, lookupCount, stageErr = stageSettlementLocked(
-		registry, batch, ownerEpoch, work,
+		registry, batch, ownerEpoch, work, filterPosition, shardSeed, shardMask, wantShard,
 	)
 	if stageErr != nil {
 		rollbackErr := rollbackSettlementLocked(
@@ -277,6 +366,10 @@ func stageSettlementLocked[Batch appliedBatchView](
 	batch Batch,
 	ownerEpoch uint64,
 	work *settlementWorkspace,
+	filterPosition bool,
+	shardSeed maphash.Seed,
+	shardMask uint64,
+	wantShard uint64,
 ) (attemptCount, entryCount, lookupCount int, err error) {
 	attempts := &work.attempts
 	entries := &work.entries
@@ -315,6 +408,9 @@ func stageSettlementLocked[Batch appliedBatchView](
 		if identityErr != nil {
 			return attemptCount, entryCount, lookupCount,
 				fmt.Errorf("%w: command: %v", ErrSettlementResult, identityErr)
+		}
+		if filterPosition && (hashPosition(shardSeed, identity.position, identity.tenant)&shardMask) != wantShard {
+			continue
 		}
 		hash := hashPosition(registry.seed, identity.position, identity.tenant) & registry.hashMask
 		entryIndex, _, found, findErr := registry.findEntryLocked(identity, hash)

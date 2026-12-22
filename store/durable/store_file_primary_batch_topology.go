@@ -34,7 +34,7 @@ func (c *Table) canAbsorbOverlayIntoBatchTopology(
 		return false
 	}
 	overlay := c.primaryUnifiedOverlay
-	return overlay.bucketCount.Load() == 1 && overlay.pendingBucket(source)
+	return overlay.pendingBucket(source)
 }
 
 func (c *Table) canAbsorbOverlayIntoBatchCOW(
@@ -374,6 +374,8 @@ func (c *Table) preparePrimaryBatchTopology(
 	tabletID := path.tabletID()
 	generation := state.root.Generation + 1
 	c.absorbOverlayOnStructural = absorb
+	c.absorbOverlayStructuralSingle = absorb && c.primaryUnifiedOverlay.bucketCount.Load() > 1
+	c.absorbOverlayStructuralBucket = route.Bucket
 	c.orderSplitHeader = absorb && c.canSplitIndexedOverlay() && c.journalPowerSafe
 	defer func() { c.orderSplitHeader = false }()
 	// This split redistributes existing rows without applying the pending
@@ -544,6 +546,8 @@ func (c *Table) preparePrimaryBatchTopology(
 	)
 	if err != nil {
 		c.absorbOverlayOnStructural = false
+		c.absorbOverlayStructuralSingle = false
+		c.absorbOverlayStructuralBucket = 0
 	} else if capture != nil {
 		c.confirmImageSplit(capture, generation)
 	}

@@ -3,6 +3,7 @@ package driver
 import (
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 
 	"github.com/thesyncim/vibedb/query"
@@ -33,6 +34,28 @@ func (j *joinTargets) end() { *j = joinTargets{} }
 // read keeps what the statement needs of cursor, which the first write may
 // overwrite. update is nil for DELETE.
 func (j *joinTargets) read(ctx context.Context, cursor *query.Cursor, table *table, update *sqlast.UpdateStmt, maxKeyBytes, maxDocumentBytes int) error {
+	return j.readWithKey(ctx, cursor, update, maxDocumentBytes, func(cur *query.Cursor) (string, error) {
+		return joinedTargetKey(table, cur, maxKeyBytes)
+	})
+}
+
+func (j *joinTargets) readTemp(ctx context.Context, cursor *query.Cursor, tbl *tempTable, update *sqlast.UpdateStmt, maxKeyBytes, maxDocumentBytes int) error {
+	return j.readWithKey(ctx, cursor, update, maxDocumentBytes, func(cur *query.Cursor) (string, error) {
+		if tbl.syntheticPK {
+			key, ok := extractTempRowID(cur.Cell(0).Payload())
+			if !ok {
+				if update != nil {
+					return "", errors.New("vibedb: internal temp rowid missing in UPDATE join filter")
+				}
+				return "", errors.New("vibedb: internal temp rowid missing in DELETE join filter")
+			}
+			return key, nil
+		}
+		return tbl.documentKey(cur.Cell(0).Payload(), maxKeyBytes)
+	})
+}
+
+func (j *joinTargets) readWithKey(ctx context.Context, cursor *query.Cursor, update *sqlast.UpdateStmt, maxDocumentBytes int, keyOf func(*query.Cursor) (string, error)) error {
 	j.seen = make(map[string]struct{})
 	if update != nil {
 		j.width = len(update.Assignments)
@@ -41,7 +64,7 @@ func (j *joinTargets) read(ctx context.Context, cursor *query.Cursor, table *tab
 		if err := contextCheckpoint(ctx); err != nil {
 			return err
 		}
-		key, err := joinedTargetKey(table, cursor, maxKeyBytes)
+		key, err := keyOf(cursor)
 		if err != nil {
 			return err
 		}

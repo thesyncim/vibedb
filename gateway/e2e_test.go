@@ -16,6 +16,7 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -1017,7 +1018,7 @@ func TestE2EGlobalUniqueIndexCommitsWithBaseInsert(t *testing.T) {
 		Class:  ClassInteractive,
 	})
 	if err != nil || historicalRead.Rows.Len() != 1 ||
-		string(shardservice.JSONRow(&historicalRead.Rows, 0)[0].Bytes) != `"`+c.shards[0].keys[0]+`"` {
+		string(shardtest.JSONRow(&historicalRead.Rows, 0)[0].Bytes) != `"`+c.shards[0].keys[0]+`"` {
 		t.Fatalf("historical row after online backfill = %+v, %v", historicalRead, err)
 	}
 	finiteRead, err := executor.Query(context.Background(), Query{
@@ -1033,8 +1034,8 @@ func TestE2EGlobalUniqueIndexCommitsWithBaseInsert(t *testing.T) {
 	if finiteRead.RouteKind != distribution.RouteTargeted ||
 		finiteRead.ShardsFanned < 3 || finiteRead.ShardsFanned > 4 ||
 		finiteRead.Rows.Len() != 2 ||
-		string(shardservice.JSONRow(&finiteRead.Rows, 0)[1].Bytes) != "1" ||
-		string(shardservice.JSONRow(&finiteRead.Rows, 1)[1].Bytes) != "777" {
+		string(shardtest.JSONRow(&finiteRead.Rows, 0)[1].Bytes) != "1" ||
+		string(shardtest.JSONRow(&finiteRead.Rows, 1)[1].Bytes) != "777" {
 		t.Fatalf("finite-domain global indexed result = %+v", finiteRead)
 	}
 
@@ -1051,7 +1052,7 @@ func TestE2EGlobalUniqueIndexCommitsWithBaseInsert(t *testing.T) {
 		if queryErr != nil {
 			t.Fatalf("read index relation %s: %v", shard.id, queryErr)
 		}
-		for _, row := range shardservice.JSONRows(&response.Rows) {
+		for _, row := range shardtest.JSONRows(&response.Rows) {
 			if len(row) == 1 && string(row[0].Bytes) == `["`+baseKey+`"]` {
 				foundLocator = true
 			}
@@ -1073,8 +1074,8 @@ func TestE2EGlobalUniqueIndexCommitsWithBaseInsert(t *testing.T) {
 	if indexedRead.RouteKind != distribution.RouteTargeted ||
 		indexedRead.ShardsFanned != 2 || indexedRead.Rows.Len() != 1 ||
 		indexedRead.Rows.Columns() != 2 ||
-		string(shardservice.JSONRow(&indexedRead.Rows, 0)[0].Bytes) != `"`+baseKey+`"` ||
-		string(shardservice.JSONRow(&indexedRead.Rows, 0)[1].Bytes) != "777" ||
+		string(shardtest.JSONRow(&indexedRead.Rows, 0)[0].Bytes) != `"`+baseKey+`"` ||
+		string(shardtest.JSONRow(&indexedRead.Rows, 0)[1].Bytes) != "777" ||
 		indexedRead.PlanFingerprint == "" {
 		t.Fatalf("global indexed read result = %+v", indexedRead)
 	}
@@ -1123,7 +1124,7 @@ func TestE2EGlobalUniqueIndexCommitsWithBaseInsert(t *testing.T) {
 		Class:  ClassInteractive,
 	})
 	if err != nil || stillIndexed.Rows.Len() != 1 ||
-		string(shardservice.JSONRow(&stillIndexed.Rows, 0)[0].Bytes) != `"`+baseKey+`"` {
+		string(shardtest.JSONRow(&stillIndexed.Rows, 0)[0].Bytes) != `"`+baseKey+`"` {
 		t.Fatalf("index after tampered postimage rollback = %+v, %v", stillIndexed, err)
 	}
 
@@ -1149,7 +1150,7 @@ func TestE2EGlobalUniqueIndexCommitsWithBaseInsert(t *testing.T) {
 		Class:  ClassInteractive,
 	})
 	if err != nil || newRead.Rows.Len() != 1 ||
-		string(shardservice.JSONRow(&newRead.Rows, 0)[0].Bytes) != `"`+baseKey+`"` {
+		string(shardtest.JSONRow(&newRead.Rows, 0)[0].Bytes) != `"`+baseKey+`"` {
 		t.Fatalf("new indexed key after update = %+v, %v", newRead, err)
 	}
 	unchanged, err := executor.Exec(context.Background(), Query{
@@ -1264,7 +1265,7 @@ func TestE2EAtomicBatchSpansTablesAndShards(t *testing.T) {
 			Class:  ClassInteractive,
 		})
 		if err != nil || audit.Rows.Len() != 1 || audit.Rows.Columns() != 1 ||
-			string(shardservice.JSONRow(&audit.Rows, 0)[0].Bytes) != want {
+			string(shardtest.JSONRow(&audit.Rows, 0)[0].Bytes) != want {
 			t.Fatalf("audit %q = %+v, %v; want %s", key, audit, err, want)
 		}
 	}
@@ -1506,7 +1507,7 @@ func TestE2EScatterGroupedPartialFinalAggregation(t *testing.T) {
 		}
 	}
 	found := false
-	for _, row := range shardservice.JSONRows(&result.Rows) {
+	for _, row := range shardtest.JSONRows(&result.Rows) {
 		if len(row) != 5 || row[0].Null || string(row[0].Bytes) != "7" {
 			continue
 		}
@@ -1545,8 +1546,8 @@ func TestE2EScatterGroupedPartialFinalAggregation(t *testing.T) {
 			t.Fatalf("nonlocal top-k row %d width = %d, want %d",
 				row, limited.Rows.Columns(), result.Rows.Columns())
 		}
-		for column := range shardservice.JSONRow(&limited.Rows, row) {
-			got, want := shardservice.JSONRow(&limited.Rows, row)[column], shardservice.JSONRow(&result.Rows, row)[column]
+		for column := range shardtest.JSONRow(&limited.Rows, row) {
+			got, want := shardtest.JSONRow(&limited.Rows, row)[column], shardtest.JSONRow(&result.Rows, row)[column]
 			if got.Null != want.Null || string(got.Bytes) != string(want.Bytes) {
 				t.Fatalf("nonlocal top-k cell %d/%d = %q/null=%v, want %q/null=%v",
 					row, column, got.Bytes, got.Null, want.Bytes, want.Null)
@@ -1568,10 +1569,10 @@ func TestE2EScatterGroupedPartialFinalAggregation(t *testing.T) {
 		t.Fatalf("distributed DISTINCT rows = %d, want 2", distinct.Rows.Len())
 	}
 	for row := range distinct.Rows.Len() {
-		if distinct.Rows.Columns() != 1 || shardservice.JSONRow(&distinct.Rows, row)[0].Null ||
-			string(shardservice.JSONRow(&distinct.Rows, row)[0].Bytes) != string(shardservice.JSONRow(&result.Rows, row+1)[0].Bytes) {
+		if distinct.Rows.Columns() != 1 || shardtest.JSONRow(&distinct.Rows, row)[0].Null ||
+			string(shardtest.JSONRow(&distinct.Rows, row)[0].Bytes) != string(shardtest.JSONRow(&result.Rows, row+1)[0].Bytes) {
 			t.Fatalf("distributed DISTINCT row %d = %+v, want %q",
-				row, shardservice.JSONRow(&distinct.Rows, row), shardservice.JSONRow(&result.Rows, row+1)[0].Bytes)
+				row, shardtest.JSONRow(&distinct.Rows, row), shardtest.JSONRow(&result.Rows, row+1)[0].Bytes)
 		}
 	}
 	if got := c.dialer.totalDials(); got != 36 {
@@ -1593,8 +1594,8 @@ func TestE2EScatterGroupedPartialFinalAggregation(t *testing.T) {
 	for row := range top.Rows.Len() {
 		value, isText := top.Rows.Cell(row, 0).Text()
 		if !isText || value != allKeys[row] ||
-			string(shardservice.JSONRow(&top.Rows, row)[1].Bytes) != "1" {
-			t.Fatalf("top-k row %d = %+v, want key %q count 1", row, shardservice.JSONRow(&top.Rows, row), allKeys[row])
+			string(shardtest.JSONRow(&top.Rows, row)[1].Bytes) != "1" {
+			t.Fatalf("top-k row %d = %+v, want key %q count 1", row, shardtest.JSONRow(&top.Rows, row), allKeys[row])
 		}
 	}
 	if got := c.dialer.totalDials(); got != 48 {
@@ -1644,7 +1645,7 @@ func TestE2EPlannerSelectedWorkerRepartitionAggregation(t *testing.T) {
 		t.Fatalf("groups = %d, want 8", result.Rows.Len())
 	}
 	got := make(map[int64]int64, result.Rows.Len())
-	for _, row := range shardservice.JSONRows(&result.Rows) {
+	for _, row := range shardtest.JSONRows(&result.Rows) {
 		if len(row) != 2 {
 			t.Fatalf("row width = %d, want 2", len(row))
 		}
@@ -1673,12 +1674,12 @@ func TestE2EEmptyRouteAggregateIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	if result.Rows.Len() != 1 || result.Rows.Columns() != 4 ||
-		string(shardservice.JSONRow(&result.Rows, 0)[0].Bytes) != "0" {
+		string(shardtest.JSONRow(&result.Rows, 0)[0].Bytes) != "0" {
 		t.Fatalf("empty aggregate row = %+v", result.Rows)
 	}
 	for i := 1; i < 4; i++ {
-		if !shardservice.JSONRow(&result.Rows, 0)[i].Null {
-			t.Fatalf("empty aggregate column %d = %+v, want NULL", i, shardservice.JSONRow(&result.Rows, 0)[i])
+		if !shardtest.JSONRow(&result.Rows, 0)[i].Null {
+			t.Fatalf("empty aggregate column %d = %+v, want NULL", i, shardtest.JSONRow(&result.Rows, 0)[i])
 		}
 	}
 	if got := c.dialer.totalDials(); got != 0 {

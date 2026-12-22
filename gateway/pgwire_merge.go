@@ -250,11 +250,17 @@ func compileClusterMergePlan(
 		}
 	}
 
-	source := driver.RelationType{Name: sourceAlias, Table: m.SourceTable, Columns: columns}
+	var srcResolver driver.RelationType
 	if plan.sourceTree != nil {
-		source = driver.RelationType{Name: sourceAlias, Query: plan.sourceTree, QueryColumns: m.SourceColumns}
+		srcResolver = driver.RelationType{Name: sourceAlias, Query: plan.sourceTree, QueryColumns: m.SourceColumns}
+	} else {
+		var colsResolver sqlast.ColumnTypeResolver = columns
+		if len(m.SourceColumns) != 0 {
+			colsResolver = driver.AliasedTableColumns(columns, plan.sourceColumns, m.SourceColumns)
+		}
+		srcResolver = driver.RelationType{Name: sourceAlias, Table: m.SourceTable, Columns: colsResolver}
 	}
-	types := driver.RelationTypes{{Name: targetAlias, Table: m.TargetTable, Columns: columns}, source}
+	types := driver.RelationTypes{{Name: targetAlias, Table: m.TargetTable, Columns: columns}, srcResolver}
 
 	var err error
 	if plan.shared, err = driver.CompileMerge(m, mergeTable(snap, m.TargetTable), types, columnTypes, parameterTypes, now); err != nil {

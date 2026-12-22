@@ -15,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
 )
@@ -291,20 +292,20 @@ func assertFTSParity(t *testing.T, name string, want, got *Result, scoreCol int)
 	}
 	for i := range want.Rows.Len() {
 		if scoreCol >= 0 {
-			ws := decodeFloatCell(t, shardservice.JSONRow(&want.Rows, i)[scoreCol])
-			gs := decodeFloatCell(t, shardservice.JSONRow(&got.Rows, i)[scoreCol])
+			ws := decodeFloatCell(t, shardtest.JSONRow(&want.Rows, i)[scoreCol])
+			gs := decodeFloatCell(t, shardtest.JSONRow(&got.Rows, i)[scoreCol])
 			if math.Abs(ws-gs) > 1e-12 {
 				t.Fatalf("%s: row %d score mismatch: got=%.15g want=%.15g (gotRow=%+v wantRow=%+v)",
-					name, i, gs, ws, shardservice.JSONRow(&got.Rows, i), shardservice.JSONRow(&want.Rows, i))
+					name, i, gs, ws, shardtest.JSONRow(&got.Rows, i), shardtest.JSONRow(&want.Rows, i))
 			}
 		}
-		for c := range shardservice.JSONRow(&want.Rows, i) {
+		for c := range shardtest.JSONRow(&want.Rows, i) {
 			if c == scoreCol {
 				continue
 			}
-			if string(shardservice.JSONRow(&got.Rows, i)[c].Bytes) != string(shardservice.JSONRow(&want.Rows, i)[c].Bytes) || shardservice.JSONRow(&got.Rows, i)[c].Null != shardservice.JSONRow(&want.Rows, i)[c].Null {
+			if string(shardtest.JSONRow(&got.Rows, i)[c].Bytes) != string(shardtest.JSONRow(&want.Rows, i)[c].Bytes) || shardtest.JSONRow(&got.Rows, i)[c].Null != shardtest.JSONRow(&want.Rows, i)[c].Null {
 				t.Fatalf("%s: row %d col %d mismatch: got=%q want=%q",
-					name, i, c, string(shardservice.JSONRow(&got.Rows, i)[c].Bytes), string(shardservice.JSONRow(&want.Rows, i)[c].Bytes))
+					name, i, c, string(shardtest.JSONRow(&got.Rows, i)[c].Bytes), string(shardtest.JSONRow(&want.Rows, i)[c].Bytes))
 			}
 		}
 	}
@@ -467,7 +468,7 @@ func TestGatewayDistributedFTSSkewedAndEmptyShards(t *testing.T) {
 	if got.Rows.Len() < 2 {
 		t.Fatalf("expected at least 2 rows, got %d", got.Rows.Len())
 	}
-	topID := decodeJSONStringCell(t, shardservice.JSONRow(&got.Rows, 0)[0])
+	topID := decodeJSONStringCell(t, shardtest.JSONRow(&got.Rows, 0)[0])
 	if topID != "skew-rare" {
 		t.Fatalf("expected skew-rare to rank #1 under global BM25, got %q", topID)
 	}

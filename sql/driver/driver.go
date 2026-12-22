@@ -336,6 +336,7 @@ type conn struct {
 	fileInsert   *fileInsert
 	fileChange   *fileChange
 	memoryInsert *memoryInsert
+	memoryChange *memoryChange
 	insertKeyRaw []byte
 	insertSeen   map[string]struct{}
 	insertStream insertSelectStream
@@ -1342,7 +1343,7 @@ func (c *conn) Close() error {
 	c.pointKeys = nil
 	c.matchKeys = nil
 	c.insertSeeds = nil
-	c.fileInsert, c.fileChange, c.memoryInsert = nil, nil, nil
+	c.fileInsert, c.fileChange, c.memoryInsert, c.memoryChange = nil, nil, nil, nil
 	c.insertKeyRaw = nil
 	c.triggerScratch = nil
 	c.insertSeen = nil

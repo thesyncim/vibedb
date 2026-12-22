@@ -61,6 +61,7 @@ import (
 	"math/rand/v2"
 
 	"github.com/pierrec/lz4/v4"
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 )
 
@@ -235,6 +236,8 @@ type Encoder struct {
 	jsonBuf      []byte
 	fromCells    bool // the batch holds a result's cells
 	shapes       shapeWork
+	kept         storeio.ColumnBlock
+	keptNulls    []uint64
 }
 
 // NewEncoder returns an encoder for batches of columns columns.

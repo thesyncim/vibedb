@@ -6248,69 +6248,6 @@ func (p *plan) runFileColumnarGroupedAgg(
 	return true, nil
 }
 
-func accumulateColumnarRowAgg(st *columnarAggState, col *columnbatch.Column, row int) bool {
-	switch col.Type {
-	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-		st.colType = col.Type
-		st.scale = col.Scale
-		v := col.I64[row]
-		switch st.kind {
-		case aggSum, aggAvg:
-			sum, ok := checkedAddInt64(st.sumI64, v)
-			if !ok {
-				return false
-			}
-			st.sumI64 = sum
-			st.count++
-			return true
-		case aggMin, aggMax:
-			if !st.hasExtreme {
-				st.minI64 = v
-				st.maxI64 = v
-				st.hasExtreme = true
-			} else {
-				if v < st.minI64 {
-					st.minI64 = v
-				}
-				if v > st.maxI64 {
-					st.maxI64 = v
-				}
-			}
-			st.count++
-			return true
-		}
-	case columnbatch.TypeFloat64:
-		st.colType = columnbatch.TypeFloat64
-		v := col.F64[row]
-		switch st.kind {
-		case aggSum, aggAvg:
-			st.sumF64 += v
-			st.count++
-			return true
-		case aggMin, aggMax:
-			if !st.hasExtreme {
-				st.minF64 = v
-				st.maxF64 = v
-				st.hasExtreme = true
-			} else {
-				if v < st.minF64 {
-					st.minF64 = v
-				}
-				if v > st.maxF64 {
-					st.maxF64 = v
-				}
-			}
-			st.count++
-			return true
-		}
-	case columnbatch.TypeDynamic:
-		return false
-	default:
-		return true
-	}
-	return false
-}
-
 func columnarGroupKeyCell(kv *columnarGroupKeyVal, arena []byte, r *Result) Cell {
 	if kv.isNull {
 		return nullCell()

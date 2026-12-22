@@ -7,6 +7,7 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 )
 
 func BenchmarkSQLMergeWindow(b *testing.B) {
@@ -75,11 +76,11 @@ func TestSQLMergeReusesEscapedHeads(t *testing.T) {
 		part.Rows.SetColumn(1, ties)
 	}
 	_, got, err := mergeRowsWindow([]*shardservice.ShardResponse{left, right}, []OrderKey{{Column: 0}, {Column: 1, Desc: true}}, 0, 0, false)
-	want := [][]shardservice.Cell{shardservice.JSONRow(&left.Rows, 0), shardservice.JSONRow(&right.Rows, 0), shardservice.JSONRow(&left.Rows, 1), shardservice.JSONRow(&right.Rows, 1), shardservice.JSONRow(&left.Rows, 2), shardservice.JSONRow(&right.Rows, 2)}
+	want := [][]shardservice.Cell{shardtest.JSONRow(&left.Rows, 0), shardtest.JSONRow(&right.Rows, 0), shardtest.JSONRow(&left.Rows, 1), shardtest.JSONRow(&right.Rows, 1), shardtest.JSONRow(&left.Rows, 2), shardtest.JSONRow(&right.Rows, 2)}
 	if err != nil || got.Len() != len(want) {
 		t.Fatal(got, err)
 	}
-	for i, row := range shardservice.JSONRows(&got) {
+	for i, row := range shardtest.JSONRows(&got) {
 		if string(row[0].Bytes) != string(want[i][0].Bytes) || string(row[1].Bytes) != string(want[i][1].Bytes) {
 			t.Fatalf("row %d: got %+v want %+v", i, row, want[i])
 		}

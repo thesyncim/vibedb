@@ -170,13 +170,6 @@ func (p *plan) fileExactCandidateMasksBoundedWithStats(
 	return p.fileExactCandidateMasksLoadedWithStats(index, w, stats)
 }
 
-func (p *plan) fileExactCandidateMasksLoaded(
-	index *durable.IndexSession,
-	w *Workspace,
-) ([]store.Mask, uint64, uint64, int, bool, error) {
-	return p.fileExactCandidateMasksLoadedWithStats(index, w, planner.TableStatistic{})
-}
-
 func (p *plan) fileExactCandidateMasksLoadedWithStats(
 	index *durable.IndexSession,
 	w *Workspace,

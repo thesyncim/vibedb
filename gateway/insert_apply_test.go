@@ -114,7 +114,7 @@ func TestInteractiveInsertCosts(t *testing.T) {
 func TestAutocommitInsertCosts(t *testing.T) {
 	exec, _, _ := newInsertHarness(t)
 	snapshot, profile := exec.catalog.Current(), exec.profileFor(ClassInteractive)
-	for rows, limit := range map[int]float64{1: 11, 100: 114} {
+	for rows, limit := range map[int]float64{1: 7, 100: 10} {
 		values := strings.TrimSuffix(strings.Repeat("(?, 'g', 1),", rows), ",")
 		params := make([]shardservice.Param, rows)
 		for i := range params {
@@ -129,5 +129,63 @@ func TestAutocommitInsertCosts(t *testing.T) {
 		if !raceDetectorEnabled && allocs > limit {
 			t.Errorf("%d rows: %v allocations, want at most %v", rows, allocs, limit)
 		}
+	}
+}
+
+// TestAutocommitInsertPrepareZeroAlloc pins zero warm allocations for
+// prepareReplicatedInsertRows when driven with a caller-owned workspace.
+func TestAutocommitInsertPrepareZeroAlloc(t *testing.T) {
+	exec, _, _ := newInsertHarness(t)
+	snapshot, profile := exec.catalog.Current(), exec.profileFor(ClassInteractive)
+	ctx := context.Background()
+	for _, c := range []struct {
+		name, table string
+		rows        int
+	}{
+		{"plain/rows=1", "plain", 1},
+		{"plain/rows=100", "plain", 100},
+		{"checked/rows=1", "checked", 1},
+		{"checked/rows=100", "checked", 100},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			values := strings.TrimSuffix(strings.Repeat("(?, 'g', 1),", c.rows), ",")
+			args := make([]any, c.rows)
+			for i := range args {
+				args[i] = fmt.Sprintf("k%06d", i)
+			}
+			sqlText := "INSERT INTO " + c.table + " (id, grp, qty) VALUES " + values
+			prepared, err := snapshot.Prepare(ctx, sqlText)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry, ok := snapshot.replicatedTableAtBytes([]byte(prepared.table))
+			if !ok {
+				t.Fatal("table not replicated")
+			}
+			tableProfile, ok := snapshot.replicatedTableProfileAt(entry)
+			if !ok {
+				t.Fatal("missing replicated table profile")
+			}
+			var ws replicatedSQLPlanWorkspace
+			ws.prepare(1, c.rows)
+			bound := &ws.boundWrites[0]
+			bound.reuse = &ws.insertReuse
+			run := func() {
+				ws.insertDocArena = ws.insertDocArena[:0]
+				ws.insertPlan.Reset()
+				bound.resetWrite()
+				if err := prepared.bindWriteAppendWithScratch(args, bound, &ws.bindScratch); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := exec.prepareReplicatedInsertRows(ctx, snapshot, nil, sqlText, prepared, bound, tableProfile, args, profile, 0, &ws); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run()
+			allocs := testing.AllocsPerRun(50, run)
+			if !raceDetectorEnabled && allocs != 0 {
+				t.Fatalf("%s: %v allocs/op, want 0", c.name, allocs)
+			}
+		})
 	}
 }

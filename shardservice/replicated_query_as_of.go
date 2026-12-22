@@ -47,10 +47,7 @@ func executeFencedSQLBudgetAsOf(
 		encoded, encErr := encodeSQLReadError(errResp, budget.resultBytes)
 		return fencedSQLResult{encoded: encoded}, encErr
 	}
-	rows := replicatedSQLMaxRows
-	if req.MaxRows > 0 && req.MaxRows < uint64(rows) {
-		rows = int(req.MaxRows)
-	}
+	rows := replicatedSQLResultRows(req)
 	if req.MaxResultBytes > 0 && req.MaxResultBytes < uint64(maxBytes) {
 		maxBytes = int(req.MaxResultBytes)
 	}
