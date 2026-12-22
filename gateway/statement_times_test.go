@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -79,10 +80,13 @@ func TestReplicatedConflictDefaultTravelsAsAValue(t *testing.T) {
 
 type timedIntents struct {
 	*countingParticipants
+	mu    *sync.Mutex // a commit stages its groups in parallel
 	timed map[bool]int
 }
 
 func (p timedIntents) record(intents []distributedtxn.WriteIntent) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	for _, w := range intents {
 		p.timed[w.Times != nil]++
 	}
@@ -112,7 +116,7 @@ func TestClusterTableAccessStampsStatementTimes(t *testing.T) {
 			name string
 			ddl  string
 		}{{"items", `CREATE TABLE items (id TEXT PRIMARY KEY, n INTEGER CHECK (` + check + `))`}}, false)
-		parts := timedIntents{&countingParticipants{ShardParticipantAdapter: NewShardParticipantAdapter(distributedtxn.NewMemoryParticipantStore())}, map[bool]int{}}
+		parts := timedIntents{&countingParticipants{ShardParticipantAdapter: NewShardParticipantAdapter(distributedtxn.NewMemoryParticipantStore())}, new(sync.Mutex), map[bool]int{}}
 		coord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
 			Clock: hlc.NewClock(nil, 0), Decisions: distributedtxn.NewMemoryDecisionStore(),
 			Participants: parts, Isolation: distributedtxn.IsolationSerializable,
