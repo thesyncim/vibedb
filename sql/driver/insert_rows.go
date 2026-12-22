@@ -79,6 +79,17 @@ func (env ExprEnv) runtime() (*ext.Manager, *wasmFuncRegistry) {
 // not of its column's type fails before any row is stored.
 func (r *InsertRows) Refused() bool { return r.refused }
 
+// Accept returns the row to store for doc in whatever form the rules left it.
+// It is for rows replicas store, which they bring into canonical form
+// themselves. The result may alias doc.
+func (r *InsertRows) Accept(doc []byte) ([]byte, error) {
+	rewritten, err := r.rewrite(doc)
+	if err != nil {
+		return nil, err
+	}
+	return rewritten, r.check(rewritten)
+}
+
 // Prepare returns the row to store for doc in canonical form. canonical says
 // doc already is. The result may alias doc.
 func (r *InsertRows) Prepare(doc []byte, canonical bool) ([]byte, error) {

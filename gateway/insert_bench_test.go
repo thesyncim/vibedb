@@ -99,3 +99,38 @@ func BenchmarkInteractiveInsert(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkAutocommitInsert measures the gateway side of one autocommit
+// INSERT statement: from SQL text to the mutations its shards receive.
+func BenchmarkAutocommitInsert(b *testing.B) {
+	exec, _, _ := newInsertHarness(b)
+	snapshot := exec.catalog.Current()
+	profile := exec.profileFor(ClassInteractive)
+	for _, c := range []struct {
+		name, table string
+		rows        int
+	}{
+		{"plain/rows=1", "plain", 1}, {"plain/rows=100", "plain", 100},
+		{"checked/rows=1", "checked", 1}, {"checked/rows=100", "checked", 100},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			var text strings.Builder
+			fmt.Fprintf(&text, "INSERT INTO %s (id, grp, qty) VALUES ", c.table)
+			for i := range c.rows {
+				if i > 0 {
+					text.WriteString(", ")
+				}
+				fmt.Fprintf(&text, "('k%06d', 'group-%d', %d)", i, i%7, i+1)
+			}
+			queries := []Query{{SQL: text.String(), Class: ClassInteractive}}
+			b.ReportAllocs()
+			for b.Loop() {
+				targets, handled, err := exec.planReplicatedSQLTransactionWithData(context.Background(), snapshot, queries, profile, nil)
+				if err != nil || !handled || len(targets) == 0 {
+					b.Fatal(handled, err)
+				}
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*c.rows), "ns/row")
+		})
+	}
+}

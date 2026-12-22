@@ -58,6 +58,8 @@ func (executor *Executor) prepareReplicatedInsertRows(
 	rows := constraints.InsertRows(
 		insert.Overriding, sqldriver.ExprEnv{Sequences: sequences, Clock: sqlClockFrom(ctx)}, maxBytes, &scratch.entries,
 	)
+	// Rows the statement returns must be the bytes a later read gives.
+	returned := prepared.statement.ReturnsRows()
 	var added uint64
 	for i := range docs {
 		doc, canonical := docs[i], false
@@ -68,7 +70,12 @@ func (executor *Executor) prepareReplicatedInsertRows(
 			}
 			canonical = len(insert.Rows[i].Exprs) == 0 && !distributedRowHasRawJSON(&insert.Rows[i], args)
 		}
-		if doc, err = rows.Prepare(doc, canonical); err != nil {
+		if returned {
+			doc, err = rows.Prepare(doc, canonical)
+		} else {
+			doc, err = rows.Accept(doc)
+		}
+		if err != nil {
 			if i > 0 && rows.Refused() && !insert.HasConflictAction() {
 				return 0, errors.Join(errInsertRowOrder, err)
 			}

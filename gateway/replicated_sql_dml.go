@@ -377,7 +377,7 @@ func (executor *Executor) materializeReplicatedInsertSelect(
 		if matErr != nil {
 			return 0, matErr
 		}
-		if doc, matErr = rows.Prepare(doc, false); matErr != nil {
+		if doc, matErr = rows.Accept(doc); matErr != nil {
 			if i > 0 && rows.Refused() && !insert.HasConflictAction() {
 				return 0, errors.Join(errInsertRowOrder, matErr)
 			}
