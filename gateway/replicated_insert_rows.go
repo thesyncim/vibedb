@@ -53,8 +53,10 @@ func (executor *Executor) prepareReplicatedInsertRows(
 		docs = single[:]
 	}
 	maxBytes := int(table.MaxDocumentBytes)
+	scratch := acquireReplicatedSQLDocumentWorkspace()
+	defer releaseReplicatedSQLDocumentWorkspace(scratch)
 	rows := constraints.InsertRows(
-		insert.Overriding, sqldriver.ExprEnv{Sequences: sequences, Clock: sqlClockFrom(ctx)}, maxBytes, nil,
+		insert.Overriding, sqldriver.ExprEnv{Sequences: sequences, Clock: sqlClockFrom(ctx)}, maxBytes, &scratch.entries,
 	)
 	var added uint64
 	for i := range docs {
