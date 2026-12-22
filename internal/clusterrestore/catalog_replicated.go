@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"slices"
 )
 
 const catalogActivationBytes = 8 + 232 + sha256.Size
@@ -27,7 +28,8 @@ func (publisher ReplicatedCatalogPublisher) Publish(ctx context.Context, witness
 	if ctx == nil || publisher.Proposer == nil {
 		return ErrActivation
 	}
-	command, err := AppendCatalogActivation(nil, witness)
+	var buf [catalogActivationBytes]byte
+	command, err := AppendCatalogActivation(buf[:0], witness)
 	if err != nil {
 		return err
 	}
@@ -45,15 +47,23 @@ func AppendCatalogActivation(dst []byte, witness CatalogWitness) ([]byte, error)
 		return dst, ErrActivation
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, catalogActivationBytes)...)
+	dst = slices.Grow(dst, catalogActivationBytes)[:start+catalogActivationBytes]
 	raw := dst[start:]
+	clear(raw)
 	copy(raw[:8], catalogActivationMagic[:])
 	offset := 8
-	for _, field := range [][]byte{witness.Operation[:], witness.CatalogGroup[:], witness.GroupsDigest[:],
-		witness.TargetPolicyDigest[:], witness.TargetCatalogDigest[:], witness.CatalogDigest[:]} {
-		copy(raw[offset:], field)
-		offset += len(field)
-	}
+	copy(raw[offset:], witness.Operation[:])
+	offset += 32
+	copy(raw[offset:], witness.CatalogGroup[:])
+	offset += 72
+	copy(raw[offset:], witness.GroupsDigest[:])
+	offset += 32
+	copy(raw[offset:], witness.TargetPolicyDigest[:])
+	offset += 32
+	copy(raw[offset:], witness.TargetCatalogDigest[:])
+	offset += 32
+	copy(raw[offset:], witness.CatalogDigest[:])
+	offset += 32
 	digest := sha256.Sum256(raw[:offset])
 	copy(raw[offset:], digest[:])
 	return dst, nil
@@ -77,7 +87,8 @@ func OpenCatalogActivation(raw []byte) (CatalogWitness, error) {
 	copy(witness.TargetCatalogDigest[:], raw[offset:offset+32])
 	offset += 32
 	copy(witness.CatalogDigest[:], raw[offset:offset+32])
-	canonical, err := AppendCatalogActivation(nil, witness)
+	var buf [catalogActivationBytes]byte
+	canonical, err := AppendCatalogActivation(buf[:0], witness)
 	if err != nil || !bytes.Equal(canonical, raw) {
 		return CatalogWitness{}, errors.Join(ErrActivation, err)
 	}
