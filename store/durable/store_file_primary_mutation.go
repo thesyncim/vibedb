@@ -2552,68 +2552,78 @@ func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
 						header, pageBytes,
 					)
 				}
-				records, renderErr :=
-					stripe.RenderRecordsWithScratch(
-						c.primaryLeafMutationScratch,
-					)
-				if renderErr != nil {
-					renderErr = fmt.Errorf(
-						"render compact checkpoint bucket=%d rows=%d: %w",
-						pending.leafRoute.Bucket, stripe.Len(), renderErr,
-					)
-				}
-				if renderErr == nil && c.primaryUnifiedOverlay.pendingBucket(
-					pending.leafRoute.Bucket,
-				) {
-					records, renderErr = c.primaryUnifiedOverlay.applyBucket(
-						records, pending.leafRoute.Bucket, generation,
-					)
+				image, rows, firstKey, merged, renderErr := c.foldPrimaryColumns(
+					base, visible, pending.volatileRef, lease.Page(), &stripe,
+					pending.leafRoute.Bucket, generation,
+				)
+				if !merged && renderErr == nil {
+					var records []storeio.CommonPrimaryLeafRecord
+					records, renderErr =
+						stripe.RenderRecordsWithScratch(
+							c.primaryLeafMutationScratch,
+						)
 					if renderErr != nil {
 						renderErr = fmt.Errorf(
-							"apply compact checkpoint overlay bucket=%d base_rows=%d: %w",
+							"render compact checkpoint bucket=%d rows=%d: %w",
 							pending.leafRoute.Bucket, stripe.Len(), renderErr,
 						)
-					} else if !primarySlotGeometryMaintained(visible.root) &&
-						stripe.Len() >= storeio.CommonPrimaryLeafWideSlots {
-						// Overlay inserts on an unindexed >=256-row leaf carry
-						// overlay-local 8-bit slots that are independent of
-						// base posting slots. Clear slots before re-encoding so
-						// a folded <=256-row unindexed leaf uses canonical rank
-						// slots without duplicate-slot collisions.
-						for row := range records {
-							records[row].Slot = 0
+					}
+					if renderErr == nil && c.primaryUnifiedOverlay.pendingBucket(
+						pending.leafRoute.Bucket,
+					) {
+						records, renderErr = c.primaryUnifiedOverlay.applyBucket(
+							records, pending.leafRoute.Bucket, generation,
+						)
+						if renderErr != nil {
+							renderErr = fmt.Errorf(
+								"apply compact checkpoint overlay bucket=%d base_rows=%d: %w",
+								pending.leafRoute.Bucket, stripe.Len(), renderErr,
+							)
+						} else if !primarySlotGeometryMaintained(visible.root) &&
+							stripe.Len() >= storeio.CommonPrimaryLeafWideSlots {
+							// Overlay inserts on an unindexed >=256-row leaf carry
+							// overlay-local 8-bit slots that are independent of
+							// base posting slots. Clear slots before re-encoding so
+							// a folded <=256-row unindexed leaf uses canonical rank
+							// slots without duplicate-slot collisions.
+							for row := range records {
+								records[row].Slot = 0
+							}
 						}
 					}
-				}
-				if renderErr == nil {
-					for row := range records {
-						head := records[row].Value.Overflow
-						if !records[row].Value.IsOverflow() || head.Offset < base.fileEnd {
-							continue
+					if renderErr == nil {
+						for row := range records {
+							head := records[row].Value.Overflow
+							if !records[row].Value.IsOverflow() || head.Offset < base.fileEnd {
+								continue
+							}
+							records[row].Value.Overflow, renderErr =
+								c.restagePrimaryOverflowChain(
+									tx, head, c.primaryLeafBounds(visible), generation,
+								)
+							if renderErr != nil {
+								break
+							}
 						}
-						records[row].Value.Overflow, renderErr =
-							c.restagePrimaryOverflowChain(
-								tx, head, c.primaryLeafBounds(visible), generation,
+					}
+					leafHeader := stripe.Header()
+					leafHeader.Generation = generation
+					if renderErr == nil {
+						image, renderErr =
+							storeio.EncodeBestCompactPrimaryStripe(
+								c.primaryLeafScratch, leafHeader, c.storeID,
+								records, c.primaryUnifiedBuilder,
 							)
 						if renderErr != nil {
-							break
+							renderErr = fmt.Errorf(
+								"encode compact checkpoint bucket=%d rows=%d: %w",
+								pending.leafRoute.Bucket, len(records), renderErr,
+							)
 						}
 					}
-				}
-				leafHeader := stripe.Header()
-				leafHeader.Generation = generation
-				var image []byte
-				if renderErr == nil {
-					image, renderErr =
-						storeio.EncodeBestCompactPrimaryStripe(
-							c.primaryLeafScratch, leafHeader, c.storeID,
-							records, c.primaryUnifiedBuilder,
-						)
-					if renderErr != nil {
-						renderErr = fmt.Errorf(
-							"encode compact checkpoint bucket=%d rows=%d: %w",
-							pending.leafRoute.Bucket, len(records), renderErr,
-						)
+					rows = len(records)
+					if rows > 0 {
+						firstKey = records[0].Key
 					}
 				}
 				var page storeio.TransactionPage
@@ -2631,18 +2641,18 @@ func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
 					copy(page.Bytes(), image)
 					renderErr = page.Stage()
 				}
-				if renderErr == nil && len(records) == 0 && stripe.Len() > 0 &&
+				if renderErr == nil && rows == 0 && stripe.Len() > 0 &&
 					c.primaryEmptyCount < primaryLeafEmptyReclaimBudgetPerFold {
 					slot := c.primaryEmptyCount
 					if key, ok := stripe.AppendKey(c.primaryEmptyKeys[slot][:0], 0); ok && len(key) > 0 {
 						c.primaryEmptyKeys[slot] = key
 						c.primaryEmptyCount++
 					}
-				} else if renderErr == nil && len(records) > 0 && len(records) < stripe.Len() &&
+				} else if renderErr == nil && rows > 0 && rows < stripe.Len() &&
 					c.primaryUnderfilledCount < primaryLeafMergeBudgetPerFold {
 					if hdr, _, hdrErr := storeio.OpenPage(image); hdrErr == nil &&
-						primaryLeafIsUnderfilled(len(records), int(hdr.PayloadLength), len(image)) {
-						c.recordUnderfilledPrimaryLeafLocked(records[0].Key)
+						primaryLeafIsUnderfilled(rows, int(hdr.PayloadLength), len(image)) {
+						c.recordUnderfilledPrimaryLeafLocked(firstKey)
 					}
 				}
 				lease.Release()

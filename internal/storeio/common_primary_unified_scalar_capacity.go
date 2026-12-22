@@ -70,7 +70,7 @@ func (b *UnifiedPrimaryLeafBuilder) CompactPatchCapacityBytes() uint64 {
 	}
 	bytes += uint64(cap(b.compactSummaryValid)) * uint64(unsafe.Sizeof(bool(false)))
 	bytes += uint64(cap(b.compactSummaryProbe))
-	bytes += b.compact.capacityBytes()
+	bytes += b.compact.capacityBytes() + b.merge.capacityBytes()
 	return bytes
 }
 

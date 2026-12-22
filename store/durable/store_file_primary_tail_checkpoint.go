@@ -170,7 +170,6 @@ func (c *Table) stagePrimaryTailSplitCheckpointLocked(
 			return nil, acquireErr
 		}
 		header := lease.Header()
-		var image []byte
 		var page storeio.TransactionPage
 		var allocErr error
 		if storeio.PrimaryLeafClassPayload(lease.Payload()) == storeio.CommonPrimaryLeafCompact {
@@ -181,28 +180,16 @@ func (c *Table) stagePrimaryTailSplitCheckpointLocked(
 				lease.Release()
 				return nil, storeio.ErrCommonPrimaryLeafCorrupt
 			}
-			records, renderErr := stripe.RenderRecordsWithScratch(
-				c.primaryLeafMutationScratch,
+			if stripe.HasOverflowRows() {
+				lease.Release()
+				return nil, ErrCheckpointGroupPressure
+			}
+			image, cloneErr := restampPrimaryLeaf(
+				c.primaryLeafScratch, lease.Page(), header.Generation, generation,
 			)
-			if renderErr == nil {
-				for _, record := range records {
-					if record.Value.IsOverflow() {
-						renderErr = ErrCheckpointGroupPressure
-						break
-					}
-				}
-			}
-			leafHeader := stripe.Header()
-			leafHeader.Generation = generation
-			if renderErr == nil {
-				image, renderErr = storeio.EncodeBestCompactPrimaryStripe(
-					c.primaryLeafScratch, leafHeader, c.storeID,
-					records, c.primaryUnifiedBuilder,
-				)
-			}
 			lease.Release()
-			if renderErr != nil {
-				return nil, renderErr
+			if cloneErr != nil {
+				return nil, cloneErr
 			}
 			page, allocErr = tx.AllocateNear(
 				storeio.PagePrimaryLeaf, uint32(len(image)), leaf.volatile.LogicalID,

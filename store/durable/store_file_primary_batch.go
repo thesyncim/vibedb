@@ -119,6 +119,7 @@ type primaryBatchLeaf struct {
 	mutationAt       int
 	mutationEnd      int
 	stableSlots      bool
+	columnMerged     bool // built without rows, so structuralRows is empty
 	// tailAppendOnly is true only when this build successfully encoded an
 	// append-only image for the active trailing volatile lineage leaf. It
 	// carries the already-rendered source proof into tail fitting so that helper
@@ -2543,7 +2544,8 @@ func (c *Table) buildPrimaryBatchLeaves(
 
 var errBatchLeafFull = errors.Join(ErrPrimaryLeafSplitRequired, storeio.ErrCommonPrimaryLeafFull)
 
-// buildPrimaryBatchLeaf renders the base leaf once, linearly merges its sorted
+// buildPrimaryBatchLeaf merges the leaf's mutations into its stored columns if
+// it can. Otherwise it renders the base leaf once, linearly merges its sorted
 // rows with the leaf's sorted, deduplicated mutations, places the complete final
 // set once, and encodes one final image. Work is O(base rows + mutations): no
 // intermediate image exists and generation advances exactly once for the leaf.
@@ -2551,7 +2553,7 @@ func (c *Table) buildPrimaryBatchLeaf(
 	state *fileStoreState, baseGen uint64, li int,
 ) ([]byte, error) {
 	leaf := &c.batchPrimaryLeaves[li]
-	leaf.tailAppendOnly = false
+	leaf.tailAppendOnly, leaf.columnMerged = false, false
 	replayStableSlots := c.journalReplaying && c.primaryUniqueReplayValidated &&
 		state.root.IndexCount != 0
 	leaf.stableSlots = replayStableSlots
@@ -2615,6 +2617,11 @@ func (c *Table) buildPrimaryBatchLeaf(
 	)
 	if !ok {
 		return nil, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	if c.canMergePrimaryBatchColumns(state, leaf, &stripe) {
+		return c.mergePrimaryBatchColumns(
+			baseGen, leaf, &stripe, inputBounds, c.primaryBatchMaintainOverlaySlots(state.root),
+		)
 	}
 	baseRows, err := stripe.RenderRecordsWithScratch(c.primaryLeafMutationScratch)
 	if err != nil {
@@ -2765,21 +2772,11 @@ func (c *Table) buildPrimaryBatchLeaf(
 		}
 		image = encoded
 	}
-	if len(final) == 0 && stripe.Len() > 0 && c.primaryEmptyCount < primaryLeafEmptyReclaimBudgetPerFold {
-		slot := c.primaryEmptyCount
-		if key, ok := stripe.AppendKey(c.primaryEmptyKeys[slot][:0], 0); ok && len(key) > 0 {
-			c.primaryEmptyKeys[slot] = key
-			c.primaryEmptyCount++
-		}
-	} else if (leaf.docDelta < 0 || len(final) < stripe.Len()) && len(final) > 0 && c.primaryUnderfilledCount < primaryLeafMergeBudgetPerFold {
-		if hdr, _, hdrErr := storeio.OpenPage(image); hdrErr == nil &&
-			primaryLeafIsUnderfilled(len(final), int(hdr.PayloadLength), len(image)) {
-			c.recordUnderfilledPrimaryLeafLocked(final[0].Key)
-		}
+	var firstKey []byte
+	if len(final) > 0 {
+		firstKey = final[0].Key
 	}
-	leaf.imageOffset = len(c.batchPrimaryLeafArena)
-	c.batchPrimaryLeafArena = append(c.batchPrimaryLeafArena, image...)
-	leaf.imageLength = len(c.batchPrimaryLeafArena) - leaf.imageOffset
+	c.keepPrimaryBatchLeafImage(leaf, &stripe, image, firstKey)
 	if !leaf.stableSlots && c.primaryEpoch != nil && !c.absorbOverlayOnCOW && c.primaryTailSplit == nil {
 		// Slot-rewriting batch on an indexed table: retain the base
 		// page so exact preparation can diff contributions. Overlay-absorbed
@@ -2789,6 +2786,28 @@ func (c *Table) buildPrimaryBatchLeaf(
 	}
 	leaf.tailAppendOnly = tailAppendOnly
 	return nil, nil
+}
+
+// keepPrimaryBatchLeafImage copies a leaf's new page into the batch arena and
+// notes a leaf the batch left empty or underfilled.
+func (c *Table) keepPrimaryBatchLeafImage(
+	leaf *primaryBatchLeaf, stripe *storeio.CompactPrimaryStripeView, image, firstKey []byte,
+) {
+	if leaf.finalLen == 0 && stripe.Len() > 0 && c.primaryEmptyCount < primaryLeafEmptyReclaimBudgetPerFold {
+		slot := c.primaryEmptyCount
+		if key, ok := stripe.AppendKey(c.primaryEmptyKeys[slot][:0], 0); ok && len(key) > 0 {
+			c.primaryEmptyKeys[slot] = key
+			c.primaryEmptyCount++
+		}
+	} else if (leaf.docDelta < 0 || leaf.finalLen < stripe.Len()) && leaf.finalLen > 0 && c.primaryUnderfilledCount < primaryLeafMergeBudgetPerFold {
+		if hdr, _, hdrErr := storeio.OpenPage(image); hdrErr == nil &&
+			primaryLeafIsUnderfilled(leaf.finalLen, int(hdr.PayloadLength), len(image)) {
+			c.recordUnderfilledPrimaryLeafLocked(firstKey)
+		}
+	}
+	leaf.imageOffset = len(c.batchPrimaryLeafArena)
+	c.batchPrimaryLeafArena = append(c.batchPrimaryLeafArena, image...)
+	leaf.imageLength = len(c.batchPrimaryLeafArena) - leaf.imageOffset
 }
 
 // mergePrimaryBatchLeafRows computes one leaf's final logical row set. Both
@@ -2870,7 +2889,6 @@ func (c *Table) collectPrimaryBatchOverflowRetirements(
 ) error {
 	baseAt := 0
 	mutationAt := leaf.mutationAt
-	checkpointBase := c.primaryCheckpointBaseState()
 	for baseAt < len(baseRows) && mutationAt < leaf.mutationEnd {
 		mutation := &c.batchPrimaryMutations[mutationAt]
 		order := bytes.Compare(baseRows[baseAt].Key, mutation.key)
@@ -2882,31 +2900,29 @@ func (c *Table) collectPrimaryBatchOverflowRetirements(
 		default:
 			old := baseRows[baseAt].Value
 			if old.IsOverflow() {
-				if checkpointBase != nil &&
-					old.Overflow.Offset >= checkpointBase.fileEnd {
-					extents, err := c.collectPrimaryOverflowExtents(
-						c.batchPrimaryOverflowVolatile,
-						old.Overflow, bounds,
-					)
-					if err != nil {
-						return err
-					}
-					c.batchPrimaryOverflowVolatile = extents
-				} else {
-					extents, err := c.collectPrimaryOverflowExtents(
-						c.batchPrimaryOverflowDurable,
-						old.Overflow, bounds,
-					)
-					if err != nil {
-						return err
-					}
-					c.batchPrimaryOverflowDurable = extents
+				if err := c.retirePrimaryBatchOverflow(old.Overflow, bounds); err != nil {
+					return err
 				}
 			}
 			baseAt++
 			mutationAt++
 		}
 	}
+	return nil
+}
+
+// retirePrimaryBatchOverflow records the extents of one replaced or deleted
+// chain, by whether a checkpoint has made them durable.
+func (c *Table) retirePrimaryBatchOverflow(ref storeio.PageRef, bounds storeio.CommonPrimaryLeafBounds) error {
+	target := &c.batchPrimaryOverflowDurable
+	if base := c.primaryCheckpointBaseState(); base != nil && ref.Offset >= base.fileEnd {
+		target = &c.batchPrimaryOverflowVolatile
+	}
+	extents, err := c.collectPrimaryOverflowExtents(*target, ref, bounds)
+	if err != nil {
+		return err
+	}
+	*target = extents
 	return nil
 }
 

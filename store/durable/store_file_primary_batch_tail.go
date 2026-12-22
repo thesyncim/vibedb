@@ -592,6 +592,14 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 	if err := c.validatePrimaryTailAppendOnly(leaf, baseRows); err != nil {
 		return stagedPrimaryBatch{}, err
 	}
+	if leaf.columnMerged {
+		// The builder merged columns and left no rows.
+		if c.structuralRows, _, err = c.mergePrimaryBatchLeafRows(
+			baseRows, leaf, c.structuralRows[:0],
+		); err != nil {
+			return stagedPrimaryBatch{}, err
+		}
+	}
 	if len(c.structuralRows) == 0 {
 		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
 	}
