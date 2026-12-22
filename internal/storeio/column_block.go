@@ -50,9 +50,11 @@ type ColumnSpan struct{ Start, End uint32 }
 // borrowed until the visitor returns.
 type ColumnBlock struct {
 	Kind ColumnBlockKind
-	// Present has bit r set when row r has a value; nil when every row does
-	// or, for ColumnBlockMissing, when none does.
-	Present []uint64
+	// Nulls has bit r set when row r has no value, because its document has no
+	// such member; nil when every row has one or, for ColumnBlockMissing, when
+	// none does. A stored null is a value, spelled null: whoever reads the
+	// column decides whether that is SQL NULL or the JSON value.
+	Nulls []uint64
 	// Count is the number of values.
 	Count   int
 	Ints    []int64
@@ -98,7 +100,7 @@ type ColumnBlockWorkspace struct {
 }
 
 type columnBlockScratch struct {
-	present []uint64
+	nulls   []uint64
 	ints    []int64
 	entries [][]byte
 	data    []byte
@@ -161,7 +163,7 @@ func (w *ColumnBlockWorkspace) Bytes() int64 {
 	for _, columns := range [][]columnBlockScratch{w.columns[:cap(w.columns)], w.holeData[:cap(w.holeData)]} {
 		for i := range columns {
 			c := &columns[i]
-			n += int64(cap(c.present)+cap(c.ints)+cap(c.spans)+cap(c.parts))*8 +
+			n += int64(cap(c.nulls)+cap(c.ints)+cap(c.spans)+cap(c.parts))*8 +
 				int64(cap(c.entries))*24 + int64(cap(c.data))
 		}
 	}
@@ -198,7 +200,7 @@ func (w *ColumnBlockWorkspace) Scrub() {
 }
 
 func (c *columnBlockScratch) scrub() {
-	clear(c.present[:cap(c.present)])
+	clear(c.nulls[:cap(c.nulls)])
 	clear(c.ints[:cap(c.ints)])
 	clear(c.entries[:cap(c.entries)])
 	clear(c.data[:cap(c.data)])
@@ -213,15 +215,24 @@ func columnGrow[T any](s []T, n int) []T {
 	return s[:n]
 }
 
+// LeafSkipper says which leaves hold no row a scan wants. rows is how many of
+// the leaf's rows the scan would read.
+type LeafSkipper interface {
+	SkipLeaf(leaf *CompactPrimaryStripeView, rows int) (bool, error)
+}
+
 // VisitColumnBlocks reads the cursor's remaining rows a leaf at a time as
-// typed columns, at most limit rows when limit is not negative. Out-of-line
+// typed columns, at most limit rows when limit is not negative and at most
+// chunk rows a call when chunk is positive. Out-of-line
 // rows, and rows of a template too large to resolve, go to row instead, in
 // their place, so the caller sees every row exactly once and in order. row
-// receives an inline document, or a reference to an out-of-line one.
+// receives an inline document, or a reference to an out-of-line one. A leaf that
+// skip, unless nil, passes over is not read at all.
 func (c *PrimaryGraphCursor) VisitColumnBlocks(
 	f *UnifiedProjectionFilter,
 	w *ColumnBlockWorkspace,
-	limit int,
+	limit, chunk int,
+	skip LeafSkipper,
 	visit func(rows int, columns []ColumnBlock) error,
 	row func(raw []byte, overflow PageRef) error,
 ) (scanned, native int, err error) {
@@ -243,6 +254,16 @@ func (c *PrimaryGraphCursor) VisitColumnBlocks(
 			return scanned, native, ErrCommonPrimaryLeafCorrupt
 		}
 		last := end < c.leaf.Len()
+		if skip != nil && end > c.row {
+			pass, err := skip.SkipLeaf(&c.leaf, end-c.row)
+			if err != nil {
+				c.Close()
+				return scanned, native, err
+			}
+			if pass {
+				c.row = end
+			}
+		}
 		if limit > 0 && end-c.row >= limit {
 			end, last = c.row+limit, true
 		}
@@ -254,6 +275,9 @@ func (c *PrimaryGraphCursor) VisitColumnBlocks(
 			stop := c.row
 			for stop < end && !c.leaf.IsOverflow(stop) {
 				stop++
+			}
+			if chunk > 0 {
+				stop = min(stop, c.row+chunk)
 			}
 			if n := stop - c.row; n > 0 && w.load(&c.leaf, f.resolvers, c.row, stop) {
 				if err = visit(n, w.blocks); err != nil {
@@ -650,14 +674,14 @@ func (w *ColumnBlockWorkspace) loadColumn(col, start, rows int) bool {
 	}
 	scratch := &w.columns[col]
 	if b.Count != rows {
-		scratch.present = columnGrow(scratch.present, (rows+63)/64)
-		clear(scratch.present)
+		scratch.nulls = columnGrow(scratch.nulls, (rows+63)/64)
+		clear(scratch.nulls)
 		for r, s := range w.rowShape {
-			if w.sources[int(s)*fields+col].kind != columnPathAbsent {
-				scratch.present[r>>6] |= 1 << (r & 63)
+			if w.sources[int(s)*fields+col].kind == columnPathAbsent {
+				scratch.nulls[r>>6] |= 1 << (r & 63)
 			}
 		}
-		b.Present = scratch.present
+		b.Nulls = scratch.nulls
 	}
 	if w.SplitShapes && carriers == 1 && b.Count >= splitMinRows && w.splits(&w.sources[carrier*fields+col]) {
 		return w.loadShape(b, &w.sources[carrier*fields+col], carrier, start)

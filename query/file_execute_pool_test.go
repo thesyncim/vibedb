@@ -164,7 +164,8 @@ func TestRunFileSnapshotWorkerCountChangeDifferential(t *testing.T) {
 				t.Fatalf("workers %d query %d mismatch:\n got: %s\nwant: %s",
 					workers, i, got, expected)
 			}
-			if slots, credits := len(e.file.slots), cap(e.file.pool.credits); slots != credits+1 {
+			if slots, credits := len(e.file.slots), cap(e.file.pool.credits); slots != credits+1 &&
+				(workers != 1 || slots != 1) { // one worker reads columns without the pool
 				t.Fatalf("workers %d: ring is %d slots for a credit bound of %d; "+
 					"the ring must be one longer than the bound or a slot returns "+
 					"before its sequence has been consumed", workers, slots, credits)

@@ -74,8 +74,10 @@ type filePool struct {
 
 	jobs     chan fileBatch
 	partials chan filePartial
-	credits  chan struct{}
+	credits  chan struct{} // docCredits or spanCredits
 	scanDone chan fileScanResult
+
+	docCredits, spanCredits chan struct{}
 
 	wake     []chan struct{}
 	scanWake chan struct{}
@@ -84,7 +86,7 @@ type filePool struct {
 	done sync.WaitGroup
 	// scan is the scanner goroutine's working state.
 	scan fileScan
-	// dropped is the consumer's drop frontier: every batch sequence below it has
+	// dropped is the consumer's drop frontier: every part whose key is below it has
 	// been consumed and had its rows released, by a spill or by an unordered
 	// LIMIT's trim. Workers read it between batches to decide whether their row
 	// arena can be rewound; see fileArena.rewindable. It is published by the
@@ -110,13 +112,21 @@ type fileJob struct {
 	masks     []store.Mask
 	scanRange *FileRangeSource
 	skip      *durable.DataSkippingFilter
-	slots     []fileSlot
-	spaces    []Workspace
-	segments  []*store.Segment
-	arenas    []fileArenaSet
-	opts      normalizedFileOptions
-	budget    *aggregateBudget
-	cancel    *CancelFlag
+	// columns, unless nil, is the scan that workers run over spans of the
+	// table, each with its own element of readers.
+	columns    *tableaccess.Pushdown
+	columnPlan *fileColumns
+	readers    []*fileSpanReader
+	wholeSpan  bool // the table is one span
+	// orderedLimit says that the first rows of the scan are the result.
+	orderedLimit bool
+	slots        []fileSlot
+	spaces       []Workspace
+	segments     []*store.Segment
+	arenas       []fileArenaSet
+	opts         normalizedFileOptions
+	budget       *aggregateBudget
+	cancel       *CancelFlag
 	// active is how many workers this execution woke. The pool's goroutines are
 	// a high-water mark, so the scanner must send exactly this many
 	// end-of-stream sentinels — one per worker actually woken, not one per
@@ -126,7 +136,7 @@ type fileJob struct {
 
 // poolFor returns this workspace's pool, sized for workers and with every
 // goroutine it needs started. An inline execution uses only the scan state.
-func (w *fileWorkspace) poolFor(workers int, inline bool) *filePool {
+func (w *fileWorkspace) poolFor(workers int, inline, spans bool) *filePool {
 	if w.pool == nil {
 		w.pool = new(filePool)
 		// An Exec is normally released, and Release stops the pool. This covers
@@ -139,7 +149,7 @@ func (w *fileWorkspace) poolFor(workers int, inline bool) *filePool {
 	}
 	pool := w.pool
 	if !inline {
-		pool.size(workers)
+		pool.size(workers, spans)
 	}
 	return pool
 }
@@ -154,13 +164,23 @@ func (w *fileWorkspace) poolFor(workers int, inline bool) *filePool {
 // would let a narrower one run farther ahead than its ring and would spend
 // memory beyond the batch budget. A width change is rare; a wrong answer is
 // not recoverable.
-func (pool *filePool) size(workers int) {
-	credits := max(1, workers/2)
-	if cap(pool.credits) != credits {
+//
+// Workers that read their own spans hold no batch storage, and nothing but the
+// consumer's order limits them, so their window is two spans each. Each kind
+// of execution keeps its credit channel, so that an Exec can alternate.
+func (pool *filePool) size(workers int, spans bool) {
+	credits, window := max(1, workers/2), &pool.docCredits
+	if spans {
+		credits, window = 2*workers, &pool.spanCredits
+	}
+	if cap(pool.jobs) != workers {
 		pool.jobs = make(chan fileBatch, workers)
 		pool.partials = make(chan filePartial, workers)
-		pool.credits = make(chan struct{}, credits)
 	}
+	if cap(*window) != credits {
+		*window = make(chan struct{}, credits)
+	}
+	pool.credits = *window
 	if pool.scanDone == nil {
 		pool.scanDone = make(chan fileScanResult, 1)
 	}
@@ -283,12 +303,20 @@ func (pool *filePool) work(at int) {
 		// The end-of-stream sentinel. The scanner sends exactly one per woken
 		// worker and each worker takes exactly one, which is what keeps jobs
 		// balanced without a close the next execution could not undo.
-		if batch.docs == nil {
+		if batch.docs == nil && batch.span == nil {
 			return
 		}
 		if err := cancellationError(job.cancel); err != nil {
 			pool.stopped.Store(true)
 			pool.partials <- filePartial{seq: batch.seq, err: err}
+			continue
+		}
+		if batch.span != nil {
+			part := pool.readSpan(at, batch, nil)
+			if part.err != nil {
+				pool.stopped.Store(true)
+			}
+			pool.partials <- part
 			continue
 		}
 		// This batch packs into a generation the consumer has finished with if
@@ -297,7 +325,7 @@ func (pool *filePool) work(at int) {
 		// goroutine may touch a worker's storage.
 		part := p.makeFilePartial(
 			batch, w, docs, slots,
-			arenas.begin(batch.seq, pool.dropped.Load()),
+			arenas.begin(batch.seq<<spanPartBits, pool.dropped.Load()),
 			job.budget, filePartialDetached,
 		)
 		if part.err != nil {
@@ -320,6 +348,8 @@ func (pool *filePool) serveScan(wake chan struct{}) {
 type fileScan struct {
 	file  *tableaccess.DurableReader
 	merge tableaccess.MergeReader
+	spans durable.SpanCursor
+	key   []byte // where the next span begins
 	lower []byte
 	seq   uint64
 	out   fileScanResult
@@ -352,9 +382,13 @@ func (c *scanContext) Err() error {
 func (pool *filePool) runScan(sink tableaccess.Sink) {
 	st := &pool.scan
 	st.seq = 0
-	st.reader().Buffer().Take(pool.slotDocs())
-	pool.scanRows(sink)
-	st.file.Buffer().Take(pool.slotDocs())
+	if pool.job.columns != nil {
+		pool.scanSpans(nil)
+	} else {
+		st.reader().Buffer().Take(pool.slotDocs())
+		pool.scanRows(sink)
+		st.file.Buffer().Take(pool.slotDocs())
+	}
 	// One end-of-stream sentinel per worker this execution woke. It replaces
 	// closing the jobs channel, which a reused channel cannot offer twice, and
 	// it balances exactly: the scanner sends job.active of them and each woken
@@ -395,19 +429,8 @@ func (pool *filePool) scanRows(sink tableaccess.Sink) {
 	if job.overlay != nil {
 		staged = job.overlay
 	}
-	var span tableaccess.Span
+	span := pool.span()
 	if r := job.scanRange; r != nil {
-		if len(r.lower) != 0 {
-			span.Lower = r.lower
-		}
-		if len(r.upper) != 0 {
-			span.Upper = r.upper
-		}
-		if r.lowerExclusive {
-			// The next key after r.lower.
-			st.lower = append(append(st.lower[:0], r.lower...), 0)
-			span.Lower = st.lower
-		}
 		if r.keep.filter != nil {
 			// It hides rows and stores none, so the span's order stays.
 			staged = &r.keep
@@ -429,6 +452,26 @@ func (pool *filePool) scanRows(sink tableaccess.Sink) {
 	st.file.Reset(nil)
 	st.file.Narrow = tableaccess.Narrow{}
 	st.merge.Reset(nil, nil)
+}
+
+// span is the job's key range.
+func (pool *filePool) span() (span tableaccess.Span) {
+	r := pool.job.scanRange
+	if r == nil {
+		return span
+	}
+	if len(r.lower) != 0 {
+		span.Lower = r.lower
+	}
+	if len(r.upper) != 0 {
+		span.Upper = r.upper
+	}
+	if r.lowerExclusive {
+		// The next key after r.lower.
+		pool.scan.lower = append(append(pool.scan.lower[:0], r.lower...), 0)
+		span.Lower = pool.scan.lower
+	}
+	return span
 }
 
 // slotDocs is the batch storage of the sequence being filled. See fileSlot for

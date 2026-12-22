@@ -42,6 +42,12 @@ type fileMerge struct {
 	groupRuns  []spillRun
 	buffered   int64
 
+	// What workers read themselves.
+	scanned   uint64
+	extra     uint64 // parts beside the first of their span
+	peakRows  int
+	peakBytes int64
+
 	sink tableaccess.Sink // reduce, one func value for every execution
 }
 
@@ -71,7 +77,7 @@ func (m *fileMerge) reduce(b *tableaccess.RowBatch) error {
 	}
 	m.consume(m.p.makeFilePartial(
 		batch, &job.spaces[0], job.segments[0], job.slots,
-		job.arenas[0].begin(batch.seq, pool.dropped.Load()),
+		job.arenas[0].begin(batch.seq<<spanPartBits, pool.dropped.Load()),
 		job.budget, filePartialDetached,
 	))
 	pool.scan.seq++
@@ -82,9 +88,21 @@ func (m *fileMerge) reduce(b *tableaccess.RowBatch) error {
 	return nil
 }
 
+// reduceSpan reads, reduces and consumes one span on the calling goroutine.
+func (m *fileMerge) reduceSpan(batch fileBatch) {
+	m.consume(m.pool.readSpan(0, batch, m))
+	m.seq++
+}
+
 // consume folds in the partial of batch m.seq. After an error, or once the
 // ordered prefix is complete, it drops what speculative batches deliver.
 func (m *fileMerge) consume(part filePartial) {
+	if part.more {
+		m.extra++
+	}
+	m.scanned += part.scanned
+	m.peakRows = max(m.peakRows, int(part.scanned))
+	m.peakBytes = max(m.peakBytes, part.readBytes)
 	if m.done || m.err != nil {
 		return
 	}
@@ -148,13 +166,16 @@ func (m *fileMerge) fold(part filePartial) error {
 			clear(m.groups)
 			m.groups = m.groups[:0]
 			m.groupBytes = 0
-			m.pool.dropped.Store(m.seq + 1)
+			m.pool.dropped.Store(part.key() + 1)
 		}
 	case p.singleRow:
 		if m.accs == nil {
 			m.accs = resize(e.file.accs, len(p.columns))
 			resetAggs(m.accs)
 			e.file.accs = m.accs
+		}
+		if part.accs == nil {
+			break // a span without rows
 		}
 		if err := mergeAggs(
 			m.accs, part.accs, p.columns, &e.Workspace.aggregateBudget,
@@ -232,7 +253,7 @@ func (m *fileMerge) fold(part filePartial) error {
 				}
 				m.rows[i] = repacked
 			}
-			m.pool.dropped.Store(m.seq + 1)
+			m.pool.dropped.Store(part.key() + 1)
 			m.rowBytes = estimateRows(m.rows)
 		}
 		if len(p.order) != 0 && m.rowBytes >= m.opts.mergeBytes && len(m.rows) != 0 {
@@ -252,7 +273,7 @@ func (m *fileMerge) fold(part filePartial) error {
 			clear(m.rows)
 			m.rows = m.rows[:0]
 			m.rowBytes = 0
-			m.pool.dropped.Store(m.seq + 1)
+			m.pool.dropped.Store(part.key() + 1)
 		}
 	}
 	return nil

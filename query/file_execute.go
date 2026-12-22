@@ -12,6 +12,7 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/thesyncim/vibedb/ext"
@@ -307,6 +308,10 @@ type fileWorkspace struct {
 	pool *filePool
 	// merge is the consumer's side of an execution.
 	merge *fileMerge
+	// columns is the last plan's column scan.
+	columns fileColumns
+	// spans is one column reader per worker, indexed like workers.
+	spans []*fileSpanReader
 
 	// columnar holds reusable scratch buffers for direct "VCSB" columnar scans.
 	columnar *fileColumnarScratch
@@ -354,6 +359,7 @@ func (w *fileWorkspace) release() {
 	w.integerGroupSumPath = ""
 	w.integerGroups.release()
 	w.workers, w.bound, w.merge = nil, 0, nil
+	w.columns, w.spans = fileColumns{}, nil
 	w.segments = nil
 	w.arenas = nil
 	w.compact = [2]fileArena{}
@@ -512,6 +518,9 @@ func (w *fileWorkspace) abort() {
 // spill — which is what lets a spill hand their bytes back.
 type fileSlot struct {
 	docs    tableaccess.RowBatch
+	span    tableaccess.Span // the keys to read, when the worker reads
+	lower   []byte           // span's own copies
+	upper   []byte
 	accs    []aggAcc
 	rows    []fileRow
 	groups  []fileGroup
@@ -1081,10 +1090,23 @@ func (p *plan) runFileSnapshotBatched(
 	// bound first, they run as several batches.
 	inline := stats.RowsTotal <= oneBatch ||
 		overlay == nil && candidateMasks != nil && stats.CandidateRows <= oneBatch
+	// A plan that needs only some paths reads them as columns. Every worker
+	// then reads a span of the table's pages itself, so one worker needs no
+	// goroutine beside the caller, and a small table no more than it has spans.
+	var columns *tableaccess.Pushdown
+	if overlay == nil && candidateMasks == nil && (rangeSource == nil || rangeSource.keep.filter == nil) &&
+		snapshot.HasDocumentLeaves() {
+		columns = p.columnScan(&e.file.columns)
+	}
+	if columns != nil {
+		inline = inline || n.workers == 1
+		n.workers = int(min(uint64(n.workers), stats.RowsTotal/oneBatch+1))
+		stats.Workers = n.workers
+	}
 	if inline {
 		n.workers, stats.Workers = 1, 1
 	}
-	pool := e.file.poolFor(n.workers, inline)
+	pool := e.file.poolFor(n.workers, inline, columns != nil)
 	m.pool = pool
 	// The ring is sized from the credit channel's capacity rather than from the
 	// worker count, because the capacity is what the soundness argument is
@@ -1098,6 +1120,9 @@ func (p *plan) runFileSnapshotBatched(
 	e.file.workers = resize(e.file.workers, n.workers)
 	e.file.segments = resize(e.file.segments, n.workers)
 	e.file.arenas = resize(e.file.arenas, n.workers)
+	if columns != nil {
+		e.file.spans = resize(e.file.spans, n.workers)
+	}
 	// The previous execution's group keys are views into the arenas, and the
 	// index and frontier holding them are dropped here — before the arenas are
 	// rewound and, more importantly, before any worker is woken to overwrite the
@@ -1168,6 +1193,8 @@ func (p *plan) runFileSnapshotBatched(
 	pool.job = fileJob{
 		p: p, snapshot: snapshot, overlay: overlay, masks: candidateMasks,
 		scanRange: rangeSource, skip: skipFilter, slots: slots,
+		columns: columns, columnPlan: &e.file.columns, readers: e.file.spans,
+		wholeSpan: stats.RowsTotal <= oneBatch, orderedLimit: orderedLimit,
 		spaces: e.file.workers, segments: e.file.segments,
 		arenas: e.file.arenas, opts: n, active: n.workers,
 		budget: &e.Workspace.aggregateBudget, cancel: e.Options.Cancel,
@@ -1175,7 +1202,11 @@ func (p *plan) runFileSnapshotBatched(
 	pool.stopped.Store(false)
 	pool.dropped.Store(0)
 	var scan fileScanResult
-	if inline {
+	if inline && columns != nil {
+		pool.scanSpans(m)
+		scan = pool.scan.out
+		pool.job = fileJob{}
+	} else if inline {
 		pool.scanRows(m.sink)
 		scan = pool.scan.out
 		pool.job = fileJob{}
@@ -1211,6 +1242,10 @@ func (p *plan) runFileSnapshotBatched(
 					part := slot.partial
 					slot.partial = filePartial{}
 					m.consume(part)
+					if part.more {
+						part.reader.resume <- m.err == nil && !m.done
+						break
+					}
 					<-pool.credits
 					m.seq++
 				}
@@ -1235,15 +1270,15 @@ func (p *plan) runFileSnapshotBatched(
 	// names, for the Exec's whole lifetime.
 	e.file.rows, e.file.rowRuns, e.file.groupRuns = rows, rowRuns, groupRuns
 	e.file.groupSet = groups
-	stats.RowsScanned = scan.rows
+	stats.RowsScanned = scan.rows + m.scanned
 	if skipFilter != nil {
 		skipped := skipFilter.Metrics()
 		stats.DataSkippedRows = skipped.Rows
 		stats.DataSkippedStripes = skipped.Stripes
 	}
-	stats.Batches = scan.batches
-	stats.PeakBatchRows = scan.peakRows
-	stats.PeakBatchBytes = scan.peakBytes
+	stats.Batches = scan.batches + m.extra
+	stats.PeakBatchRows = max(scan.peakRows, m.peakRows)
+	stats.PeakBatchBytes = max(scan.peakBytes, m.peakBytes)
 	firstErr = fileExecutionError(firstErr, scan.err)
 	if firstErr == nil {
 		firstErr = cancellationError(e.Options.Cancel)
@@ -1402,6 +1437,8 @@ type fileBatch struct {
 	base  uint64 // rows in the batches before this one
 	docs  *tableaccess.RowBatch
 	bytes int64
+	// span is set instead of docs when the worker reads the rows itself.
+	span *tableaccess.Span
 }
 
 // takeFileBatch empties the ring slot of sequence seq and returns it ready to
@@ -1434,7 +1471,23 @@ type filePartial struct {
 	accs   []aggAcc
 	bytes  int64
 	err    error
+	// What a worker read itself; see fileBatch.span.
+	scanned   uint64
+	readBytes int64
+	// more says that the rest of the span follows once this part is consumed,
+	// and before how many rows of the span were in the parts before it.
+	more   bool
+	before int
+	at     uint64          // parts of the span before this one
+	reader *fileSpanReader // hands the part over when it is full
 }
+
+// spanPartBits leaves room in a key for the parts of one span.
+const spanPartBits = 24
+
+// key orders parts as they are consumed. It names the arena generation that
+// holds a part's rows.
+func (part *filePartial) key() uint64 { return part.seq<<spanPartBits + part.at }
 
 type fileRow struct {
 	values  []scalar
@@ -1508,20 +1561,11 @@ func (p *plan) makeFilePartial(
 	if mode != filePartialDetached {
 		docs.Reserve(batch.docs.Len(), int(batch.bytes), batch.docs.Len()*16)
 	}
-	for row := range batch.docs.Len() {
-		if err := cancellationCheckpoint(w.cancel, row); err != nil {
-			part.err = err
-			return part
-		}
-		if _, err := docs.Append(batch.docs.Doc(row)); err != nil {
-			part.err = err
-			return part
-		}
-	}
-	w.text = w.text[:0]
-	w.groupKey = w.groupKey[:0]
 	ctx := &w.ctx
-	ctx.s, ctx.rows = docs, docs.Len()
+	if err := ctx.index(batch.docs, docs, w); err != nil {
+		part.err = err
+		return part
+	}
 	if path, lit, ok := p.scalarCountPath(); ok {
 		w.raws = resize(w.raws, 1)
 		raws := w.ctx.cache.AppendField(w.raws[0][:0], docs, path.name)
@@ -1550,6 +1594,37 @@ func (p *plan) makeFilePartial(
 		part.err = err
 		return part
 	}
+	return p.reduceFilePartial(part, batch, w, slot, arena, budget, mode)
+}
+
+// index points ctx at rows, parsed into docs.
+func (ctx *execCtx) index(rows *tableaccess.RowBatch, docs *store.Segment, w *Workspace) error {
+	for row := range rows.Len() {
+		if err := cancellationCheckpoint(w.cancel, row); err != nil {
+			return err
+		}
+		if _, err := docs.Append(rows.Doc(row)); err != nil {
+			return err
+		}
+	}
+	w.text = w.text[:0]
+	w.groupKey = w.groupKey[:0]
+	ctx.s, ctx.rows = docs, docs.Len()
+	return nil
+}
+
+// reduceFilePartial filters the rows extracted into w.ctx and folds them into
+// part, which is new or what this function returned for rows before them.
+func (p *plan) reduceFilePartial(
+	part filePartial,
+	batch fileBatch,
+	w *Workspace,
+	slot *fileSlot,
+	arena *fileArena,
+	budget *aggregateBudget,
+	mode filePartialMode,
+) filePartial {
+	ctx := &w.ctx
 	if err := w.checkCanceled(); err != nil {
 		part.err = err
 		return part
@@ -1578,9 +1653,11 @@ func (p *plan) makeFilePartial(
 	switch {
 	case p.grouped:
 		byKey := &slot.byKey
-		byKey.reset()
+		if len(part.groups) == 0 {
+			byKey.reset()
+		}
 		prev := slot.groups
-		groups := prev[:0]
+		groups := prev[:len(part.groups)]
 		for at, row := range selected {
 			if err := cancellationCheckpoint(w.cancel, at); err != nil {
 				part.err = err
@@ -1635,8 +1712,11 @@ func (p *plan) makeFilePartial(
 		clearTail(prev, len(groups))
 		slot.groups, part.groups = groups, groups
 	case p.singleRow:
-		accs := resize(slot.accs, len(p.columns))
-		resetAggs(accs)
+		accs := part.accs
+		if accs == nil {
+			accs = resize(slot.accs, len(p.columns))
+			resetAggs(accs)
+		}
 		if err := p.accumulateColumnBatch(accs, ctx, selected, false, budget, w); err != nil {
 			part.err = err
 			return part
@@ -1717,8 +1797,8 @@ type fileArena struct {
 	// used is how many bytes this array and every array it superseded have
 	// handed out since the last rewind. It is the growth target; see above.
 	used int
-	// seq is the batch whose storage this is, and live says whether it holds
-	// any. See fileArenaSet.
+	// seq is the key of the part whose storage this is, and live says whether it
+	// holds any. See fileArenaSet.
 	seq  uint64
 	live bool
 }
@@ -1749,6 +1829,8 @@ type fileArena struct {
 type fileArenaSet struct {
 	gens []fileArena
 	at   int
+	// full is the drop frontier at which every generation was in use, or -1.
+	full int64
 }
 
 // reset marks every generation free for a new execution. The buffers keep their
@@ -1757,7 +1839,7 @@ func (s *fileArenaSet) reset() {
 	for i := range s.gens {
 		s.gens[i].live = false
 	}
-	s.at = 0
+	s.at, s.full = 0, -1
 }
 
 // begin returns the generation batch seq will pack into, given the consumer's
@@ -1770,6 +1852,9 @@ func (s *fileArenaSet) reset() {
 // the likeliest to have been dropped.
 func (s *fileArenaSet) begin(seq, dropped uint64) *fileArena {
 	for i := range s.gens {
+		if s.full == int64(dropped) {
+			break // nothing was dropped since the last look
+		}
 		at := (s.at + 1 + i) % len(s.gens)
 		g := &s.gens[at]
 		if g.live && g.seq >= dropped {
@@ -1780,6 +1865,7 @@ func (s *fileArenaSet) begin(seq, dropped uint64) *fileArena {
 		g.seq, g.live = seq, true
 		return g
 	}
+	s.full = int64(dropped)
 	s.gens = append(s.gens, fileArena{seq: seq, live: true})
 	s.at = len(s.gens) - 1
 	return &s.gens[s.at]
@@ -2390,6 +2476,12 @@ func appendSpillScalar(dst []byte, s scalar) []byte {
 			tag |= spillScalarRawIsNum
 		} else if len(s.raw) > 0 {
 			tag |= spillScalarHasRaw
+		}
+		var digits [20]byte
+		if s.isInt && len(s.num) == 0 {
+			// An integer read from a column has no spelling of its own.
+			s.num = strconv.AppendInt(digits[:0], s.ival, 10)
+			tag |= spillScalarRawIsNum
 		}
 		dst = append(dst, tag)
 		if s.isInt {

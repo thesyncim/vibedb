@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/filterterm"
+	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
@@ -29,7 +30,20 @@ import (
 type Pushdown struct {
 	columns []pushColumn
 	terms   []pushTerm
-	project []int // nil keeps the whole document
+	project []int                     // nil keeps the whole document
+	blocks  *durable.ProjectionFilter // set by NewColumnScan
+}
+
+// NewColumnScan asks a scan for typed columns, named by JSON pointers, instead
+// of documents. It filters nothing. A backend may still deliver any batch as
+// whole documents, for rows it can't read by column or because it never reads
+// by column: [RowBatch.Columns] tells which. Batches stay in order.
+func NewColumnScan(pointers []string) (*Pushdown, error) {
+	blocks, err := durable.NewProjectionFilter(pointers)
+	if err != nil {
+		return nil, err
+	}
+	return &Pushdown{blocks: blocks}, nil
 }
 
 // Op is a pushed-down comparison.

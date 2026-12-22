@@ -295,15 +295,16 @@ func (b *colBuilder) noteMany(k uint8, n int) {
 	}
 }
 
-// setNulls marks rows [from, from+rows) NULL where present has no bit.
-func (b *colBuilder) setNulls(from, rows int, present []uint64) {
+// setNulls marks rows [from, from+rows) NULL where nulls has a bit, or all of them
+// when it is nil.
+func (b *colBuilder) setNulls(from, rows int, nulls []uint64) {
 	for len(b.nulls) < (from+rows+63)/64 {
 		b.nulls = append(b.nulls, 0)
 	}
 	for r := 0; r < rows; r += 64 {
 		word := ^uint64(0)
-		if present != nil {
-			word = ^present[r>>6]
+		if nulls != nil {
+			word = nulls[r>>6]
 		}
 		if rows-r < 64 {
 			word &= 1<<(rows-r) - 1
@@ -345,8 +346,8 @@ func (e *Encoder) appendBlock(col, rows int, block *storeio.ColumnBlock) {
 		e.appendBlockRows(col, rows, block)
 		return
 	}
-	if block.Present != nil {
-		b.setNulls(e.rows, rows, block.Present)
+	if block.Nulls != nil {
+		b.setNulls(e.rows, rows, block.Nulls)
 	}
 }
 
@@ -433,7 +434,7 @@ func (e *Encoder) appendBlockRows(col, rows int, block *storeio.ColumnBlock) {
 	b := &e.cols[col]
 	k := 0
 	for r := range rows {
-		if block.Present != nil && block.Present[r>>6]>>(r&63)&1 == 0 {
+		if block.Nulls != nil && block.Nulls[r>>6]>>(r&63)&1 != 0 {
 			e.addNull(b)
 			continue
 		}

@@ -1,6 +1,9 @@
 package tableaccess
 
-// RowBatch holds a batch of (key, document) rows.
+import "github.com/thesyncim/vibedb/internal/storeio"
+
+// RowBatch holds a batch of (key, document) rows, or the columns of a batch of
+// rows for a scan that asked for them with [NewColumnScan].
 //
 // Rows a backend can only lend for a callback (durable pages) are copied
 // once into one pointer-free arena with three uint32 offsets per row, so the
@@ -12,10 +15,18 @@ type RowBatch struct {
 	data  []byte
 	off   []uint32 // owned row i: key data[off[3i]:off[3i+1]], doc data[off[3i+1]:off[3i+2]]
 	views [][]byte // borrowed row i: key views[2i], doc views[2i+1]
+
+	columns []storeio.ColumnBlock // instead of rows, always borrowed
+	rows    int                   // rows columns stands for
 }
 
+// Columns returns the batch's columns in the order the scan named them, or nil
+// when the batch holds documents. A batch of columns has neither keys nor
+// documents. The columns are lent until the sink returns.
+func (b *RowBatch) Columns() []storeio.ColumnBlock { return b.columns }
+
 // Len reports the number of rows.
-func (b *RowBatch) Len() int { return len(b.off)/3 + len(b.views)/2 }
+func (b *RowBatch) Len() int { return len(b.off)/3 + len(b.views)/2 + b.rows }
 
 // Reset empties the batch and keeps its capacity.
 func (b *RowBatch) Reset() {
@@ -23,6 +34,7 @@ func (b *RowBatch) Reset() {
 	b.off = b.off[:0]
 	clear(b.views)
 	b.views = b.views[:0]
+	b.columns, b.rows = nil, 0
 }
 
 // Bytes reports the key and document bytes the batch owns.

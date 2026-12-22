@@ -3,6 +3,7 @@ package query
 import (
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/thesyncim/vibedb/store"
@@ -158,7 +159,12 @@ func TestFileScanOneBatchRunsInline(t *testing.T) {
 			}
 			one.Release()
 			run(large[i])
-			if exec.Stats.Workers != 4 {
+			// Column scans wake no more workers than they have batches.
+			want := 2
+			if strings.HasSuffix(s.name, "-staged") {
+				want = 4
+			}
+			if exec.Stats.Workers != want {
 				t.Fatalf("%s: %d workers for the larger table", s.name, exec.Stats.Workers)
 			}
 		}
