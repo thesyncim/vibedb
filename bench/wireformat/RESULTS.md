@@ -256,9 +256,10 @@ neighbouring times are neighbouring integers. An integer vector may be sent as
 its distance from a straight line, for ids and clocks, or as a length and the
 bits below the leading one, for skewed values (intvec.go).
 
-The clocks of timestamps and events7 tick at an even rate with bounded jitter,
-which is what a line fits best: 0.26 B/row. The same number of timestamps whose
-gaps are random, one to five seconds, take 0.39 B/row, by deltas.
+The clocks of the timestamps and events7 shapes tick at an even rate with
+bounded jitter, which suits a line better than real clocks do: timestamps takes
+0.26 B/row. Timestamps with random gaps of one to five seconds take 0.39 B/row,
+by deltas, and that is the figure to quote.
 
 ## Shard cost
 
@@ -306,7 +307,8 @@ against that format.
 | events7 | 69.3 | 6.67 | 24.10 | 72% | 10.26 | 35% |
 | orders6 | 93.7 | 9.16 | 24.15 | 62% | 12.85 | 29% |
 | wide12 | 191.5 | 18.36 | 46.40 | 60% | 29.61 | 38% |
-| timestamps | 27.0 | 0.26 | 4.02 | 93% | 1.09 | 76% |
+| timestamps, random gaps | 27.0 | 0.39 | 4.02 | 90% | 1.09 | 65% |
+| timestamps, even ticks | 27.0 | 0.26 | 4.02 | 93% | 1.09 | 76% |
 | lowcard | 23.3 | 0.90 | 1.99 | 55% | 1.20 | 25% |
 | jsondoc, shredded | 129.1 | 8.59 | 37.81 | 77% | 25.11 | 66% |
 | jsondoc, as text | 129.1 | 31.68 | 37.81 | 16% | 25.11 | -26% |
@@ -317,9 +319,9 @@ much from batch to batch on this data: the dictionaries are small and the rest
 is random.
 
 The target is 40% smaller than both. Against ClickHouse+LZ4 every shape but
-text and documents sent as text meets it. Against Arrow+zstd timestamps and
-shredded documents do. The generators are random, so the others have a floor no
-format can pass:
+text and documents sent as text meets it. Against Arrow+zstd shredded documents
+and timestamps, on either clock, do. The generators are random, so the others
+have a floor no format can pass:
 
 | shape | colwire | 40% below Arrow+zstd | random bits in the data |
 |---|---|---|---|
@@ -329,11 +331,31 @@ format can pass:
 | wide12 | 18.36 | 17.77 | 12.1 |
 | orders6 | 9.16 | 7.71 | 6.0 |
 
-ints3 and lowcard cannot meet the target and events7 would have to come within
-one percent of its floor. wide12 and orders6 lose the rest in sentences drawn
-from fifteen words. Coding the symbols of orders6 by frequency would take off
-about 0.7 B/row, still short of the target. Shard replies do not shred
-documents yet.
+For ints3 and lowcard the floor is accepted in place of the target. events7
+would have to come within one percent of its own. wide12 and orders6 lose the
+rest in sentences drawn from fifteen words. Coding the symbols of orders6 by
+frequency would take off about 0.7 B/row, still short of the target. Shard
+replies do not shred documents yet.
+
+## Whole documents or one field
+
+Codec alone, 4,096 documents from cells in memory, CPU cycles per document:
+medians of nine passes, load average 20-60. "render" rebuilds each document's
+text at the receiver, "one field" reads one path of every document.
+
+| corpus | B/doc JSON | text | shredded | encode text | shredded | render text | shredded | one field, shredded |
+|---|---|---|---|---|---|---|---|---|
+| logs | 203 | 62.3 | 18.2 | 893 | 2,462 | 184 | 598 | 192 |
+| api | 582 | 201.0 | 91.3 | 3,453 | 5,127 | 628 | 1,362 | 378 |
+| wide | 866 | 259.8 | 51.0 | 4,170 | 7,338 | 716 | 2,409 | 179 |
+| numbers | 373 | 369.2 | 117.3 | 616 | 7,792 | 158 | 3,171 | 470 |
+
+Rendering a shredded document takes 2 to 20 times the cycles of its text, so
+documents that go to the client whole are sent as text. The JSON row encoder
+itself only copies a document, 30 to 92 cycles; its cost on a shard, in the
+table above, is reading the stored one. api, wide and numbers have no such
+figure, because the benchmark cannot build their tables. numbers is the corpus
+most likely to cost more shredded than JSON does.
 
 ## One field of a compressed document
 

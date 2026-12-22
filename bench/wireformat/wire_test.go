@@ -212,7 +212,7 @@ func TestStreamSizes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, s := range cw.Shapes {
+		for _, s := range append([]cw.Shape{randomGaps()}, cw.Shapes...) {
 			lines = append(lines, streamSizes(t, s, batches, rows, false))
 			if s.Name == "jsondoc" {
 				lines = append(lines, streamSizes(t, s, batches, rows, true))
@@ -277,4 +277,15 @@ func streamSizes(t *testing.T, s cw.Shape, batches, rows int, shred bool) string
 	}
 	return fmt.Sprintf("| %s | %d | %.1f | %.2f | %s | %s |", name, batches, per(json), per(col),
 		against(block), against(len(arrow.Finish())))
+}
+
+// randomGaps is a column of timestamps one to five seconds apart. Those of the
+// timestamps shape tick evenly, which suits a straight line better than
+// clocks do.
+func randomGaps() cw.Shape {
+	at := time.Date(2024, 3, 1, 9, 0, 0, 0, time.UTC)
+	return cw.Shape{Name: "timestamps, random gaps", Cols: 1, Kinds: []string{"timestamp"}, Gen: func(rng *rand.Rand, _ int) []string {
+		at = at.Add(time.Duration(1+rng.Intn(5)) * time.Second)
+		return []string{cw.Quote(at.Format("2006-01-02T15:04:05Z"))}
+	}}
 }
