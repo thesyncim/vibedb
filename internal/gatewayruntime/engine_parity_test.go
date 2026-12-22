@@ -58,11 +58,7 @@ func TestEngineParityMemoryFileCluster(t *testing.T) {
 	}
 	process := &rf3testfixture.ExternalProcess{
 		Binary: vibedbBinary,
-		Args: append(
-			[]string{"cluster", "dev", "--root", filepath.Join(root, "state"), "--pg-listen", address, "--diagnostics-on-exit"},
-			// Extra flags, for example the node disk reserve on a full disk.
-			strings.Fields(os.Getenv("VIBEDB_TEST_CLUSTER_ARGS"))...,
-		),
+		Args:   []string{"cluster", "dev", "--root", filepath.Join(root, "state"), "--pg-listen", address, "--diagnostics-on-exit"},
 	}
 	if err := process.Start(); err != nil {
 		t.Fatal(err)

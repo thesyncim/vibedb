@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -101,7 +103,15 @@ func (process *ExternalProcess) Start() error {
 		}
 	}
 	diagnostic := new(ProcessDiagnostic)
-	command := exec.Command(process.Binary, process.Args...)
+	args := process.Args
+	// VIBEDB_TEST_CLUSTER_ARGS adds `cluster dev` flags, for example the node
+	// disk reserve settings on a workstation whose disk is nearly full. They
+	// come first, so a flag the test sets itself wins.
+	if extra := strings.Fields(os.Getenv("VIBEDB_TEST_CLUSTER_ARGS")); len(extra) != 0 &&
+		len(args) >= 2 && args[0] == "cluster" && args[1] == "dev" {
+		args = slices.Concat(args[:2], extra, args[2:])
+	}
+	command := exec.Command(process.Binary, args...)
 	if process.Env != nil {
 		command.Env = append([]string(nil), process.Env...)
 	}
