@@ -158,7 +158,6 @@ type tempSavepointFrame struct {
 // sequences for one connection/session. It is strictly single-consumer.
 type tempCatalog struct {
 	portals         *PortalRegistry
-	insertDocs      [][]byte
 	recycled        *memoryColumns
 	spareProjection *columnProjection
 	updateScratch   *columnUpdateScratch

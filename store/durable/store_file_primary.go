@@ -346,9 +346,7 @@ func primaryLeafContains(
 	if storeio.PrimaryLeafClassPayload(lease.Payload()) == storeio.CommonPrimaryLeafColumnar {
 		return columnarLeafContains(lease, storeID, bucket, key)
 	}
-	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-		lease.Header(), lease.Payload(), storeID, bucket,
-	)
+	stripe, ok := lease.CompactPrimaryStripe(storeID, bucket)
 	if !ok {
 		return false, fmt.Errorf(
 			"%w: compact primary leaf",
