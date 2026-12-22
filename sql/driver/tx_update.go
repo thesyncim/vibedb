@@ -343,7 +343,7 @@ func (c *conn) matchingKeysTransaction(
 		}
 	}
 	keys, point, err := primaryPredicateKeys(
-		where, state.primaryKey, args, c.pointKeys,
+		where, state.rowKeyPath(), args, c.pointKeys,
 		state.limits.MaxKeyBytes)
 	c.pointKeys = keys
 	if point || err != nil {
@@ -415,7 +415,7 @@ func (c *conn) matchingKeysTransaction(
 		return nil, err
 	}
 	if state.snapshot != nil && !state.truncated {
-		if err := rangeTableSnapshotRaw(state.incarnation, state.snapshot, state.limits.MaxKeyBytes, func(key, document []byte) error {
+		if err := c.rangeMutationRows(state.incarnation, state.snapshot, where, args, state.limits.MaxKeyBytes, func(key, document []byte) error {
 			if mutation, shadowed := state.writes.get(string(key)); shadowed {
 				if mutation.remove {
 					return nil

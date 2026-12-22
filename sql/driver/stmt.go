@@ -795,7 +795,7 @@ func (s *stmt) queryRowsCandidates(
 		var source query.Source
 		var txNeedVectorExt bool
 		pointPredicate := s.pointPredicate
-		pointRead := candidateRead || s.pointCandidate && s.pointPath == state.primaryKey
+		pointRead := candidateRead || s.pointCandidate && s.pointPath == state.rowKeyPath()
 		if pointRead && s.conn.tx.isolation == IsolationSerializable {
 			if !candidateRead {
 				_, pointRead = s.conn.tx.serializablePointQuery(s)
@@ -952,10 +952,7 @@ func (s *stmt) queryRowsCandidates(
 				hasColumnarDep = true
 			}
 			if collectJoinMeta {
-				km := joinTableKeyMeta{columnar: dt.isColumnar(), composite: len(dt.primaries) > 1}
-				if dt.meta != nil {
-					km.primaryKey = dt.meta.PrimaryKey
-				}
+				km := joinTableKeyMeta{columnar: dt.isColumnar(), primaryKey: dt.rowKeyPath()}
 				if limits, lerr := tableMutationLimits(dt); lerr == nil {
 					km.maxKeyBytes = limits.MaxKeyBytes
 				}
@@ -1071,7 +1068,7 @@ func (s *stmt) queryRowsCandidates(
 		hnswUsed           bool
 	)
 	pointPredicate := s.pointPredicate
-	if candidateRead || s.pointCandidate && s.pointPath == t.meta.PrimaryKey {
+	if candidateRead || s.pointCandidate && s.pointPath == t.rowKeyPath() {
 		limits, limitErr := tableMutationLimits(t)
 		if limitErr != nil {
 			err = limitErr
@@ -1383,7 +1380,7 @@ func (s *stmt) explainOptions(ctx context.Context) (query.ExplainOptions, error)
 			options.IndexRanges = true
 			options.Indexes = state.snapshot.AppendIndexes(options.Indexes)
 		}
-		options.PrimaryPoint = s.pointCandidate && s.pointPath == state.primaryKey
+		options.PrimaryPoint = s.pointCandidate && s.pointPath == state.rowKeyPath()
 		options.PrimaryRange = !state.incarnation.isColumnar() && s.transactionPrimaryRangeEligible(state)
 		if state.incarnation.isColumnar() {
 			options.ColumnarStorage = true
@@ -1399,7 +1396,7 @@ func (s *stmt) explainOptions(ctx context.Context) (query.ExplainOptions, error)
 		s.conn.db.mu.RUnlock()
 		return query.ExplainOptions{}, s.missingDependency(collection, false)
 	}
-	options.PrimaryPoint = s.pointCandidate && s.pointPath == t.meta.PrimaryKey
+	options.PrimaryPoint = s.pointCandidate && s.pointPath == t.rowKeyPath()
 	options.PrimaryRange = !t.isColumnar() && s.primaryRange != nil && s.primaryRange.path == t.meta.PrimaryKey
 	if t.isColumnar() {
 		options.ColumnarStorage = true
