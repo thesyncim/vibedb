@@ -2,8 +2,11 @@ package driver
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/tableaccess"
+	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -170,7 +173,7 @@ func (w *txTableAccess) Apply(ctx context.Context, c *tableaccess.Changes) (int,
 	}
 	// A unique value an earlier row lacks decides the error before a primary
 	// key a later row lacks.
-	if err := validateTransactionUniqueStatement(ctx, state, w.staged); err != nil {
+	if err := checkTransactionUnique(ctx, state, w.staged); err != nil {
 		return 0, err
 	}
 	if taken != nil {
@@ -222,6 +225,308 @@ func (w *txTableAccess) Touched(_ context.Context, since tableaccess.Mark, keys 
 		if written && mark != nil && at < mark.orderLen {
 			_, touched[i] = mark.undo[byteview.String(key)]
 		}
+	}
+	return nil
+}
+
+// fileAccess is a file table to a statement outside a transaction. The caller
+// holds the database lock, so there is one writer. The statement makes its
+// changes in one batch: Apply checks them against the store, and commit
+// writes them as one atomic batch. A statement that needs a second batch runs
+// in a transaction instead.
+type fileAccess struct {
+	c      *conn
+	table  *table
+	name   string
+	limits durable.Options
+	claims tableaccess.Claims
+	rows   []seedDocument // the connection's, until commit
+	// values checks a row's column types when the store has yet to.
+	values *valuesInsert
+}
+
+func (a *fileAccess) Reader(string) (tableaccess.Reader, error) {
+	return nil, tableaccess.ErrUnsupported
+}
+func (a *fileAccess) Writer(string) (tableaccess.Writer, error) { return a, nil }
+
+func (a *fileAccess) Mark(context.Context) (tableaccess.Mark, error)  { return tableaccess.Mark{}, nil }
+func (a *fileAccess) Release(context.Context, tableaccess.Mark) error { return nil }
+
+func (a *fileAccess) RollbackTo(context.Context, tableaccess.Mark) error {
+	clear(a.rows)
+	a.rows = a.rows[:0]
+	return nil
+}
+
+func (a *fileAccess) Rollback() error { return a.RollbackTo(nil, tableaccess.Mark{}) }
+
+func (a *fileAccess) Exists(ctx context.Context, keys [][]byte, found []bool) error {
+	collection := a.table.collection
+	if collection == nil {
+		clear(found)
+		return nil
+	}
+	cancellable, columnar := contextCanCancel(ctx), a.table.isColumnar()
+	for i, key := range keys {
+		if cancellable {
+			if err := contextCheckpoint(ctx); err != nil {
+				return err
+			}
+		}
+		var err error
+		if columnar {
+			found[i], err = hasColumnarKeyInTable(collection, key)
+		} else {
+			found[i], err = collection.ContainsKey(key)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Apply takes the statement's one batch of new rows. It keeps the rows the
+// batch lends until commit.
+func (a *fileAccess) Apply(ctx context.Context, c *tableaccess.Changes) (int, error) {
+	if len(a.rows) != 0 {
+		return 0, tableaccess.ErrUnsupported
+	}
+	if err := a.claims.ReadKeys(ctx, a, c); err != nil {
+		return 0, err
+	}
+	defer a.claims.Release(maxRetainedAccessBytes)
+	bytes, taken := 0, error(nil)
+	for i := range c.Len() {
+		if c.Kind(i) != tableaccess.Insert {
+			return 0, tableaccess.ErrUnsupported
+		}
+		key, document := c.New(i)
+		if !a.claims.Take(c, i) {
+			taken = a.c.duplicateKey(byteview.String(key))
+			break
+		}
+		if bytes += len(key) + len(document); bytes > a.limits.MaxBatchBytes {
+			return 0, fmt.Errorf(
+				"vibedb: INSERT exceeds the %d-byte durable batch limit: %w",
+				a.limits.MaxBatchBytes, durable.ErrBatchTooLarge,
+			)
+		}
+		a.rows = append(a.rows, seedDocument{key: byteview.String(key), document: document})
+	}
+	// A unique value an earlier row lacks decides the error before a primary
+	// key a later row lacks.
+	if err := checkTableUnique(ctx, a.table, a.rows); err != nil {
+		return 0, a.refuse(c, len(a.rows), err)
+	}
+	if taken != nil {
+		return len(a.rows), a.refuse(c, len(a.rows), taken)
+	}
+	return len(a.rows), a.c.db.validateExcludeConstraintsLocked(a.name, a.rows, nil, false)
+}
+
+// refuse returns the error of a batch in which row at breaks a key. A value
+// that is not of its column's type comes first wherever it is, and a missing
+// one if it is no later than that row.
+func (a *fileAccess) refuse(c *tableaccess.Changes, at int, err error) error {
+	r := &a.values.rows
+	for i := range c.Len() {
+		_, document := c.New(i)
+		if typeErr := validateDocument(r.schema, document, r.maxBytes, r.tape); typeErr != nil && (i <= at || !store.IsNotNullViolation(typeErr)) {
+			return typeErr
+		}
+	}
+	return err
+}
+
+func (a *fileAccess) Touched(context.Context, tableaccess.Mark, [][]byte, []bool) error {
+	return tableaccess.ErrUnsupported
+}
+
+// Commit writes the rows and tells everything that follows the table.
+func (a *fileAccess) Commit(ctx context.Context) error {
+	if err := contextCheckpoint(ctx); err != nil {
+		return err
+	}
+	d, t := a.c.db, a.table
+	var err error
+	if t.collection == nil {
+		// A table whose file was published but not acknowledged stays live, so
+		// its rows still count as written.
+		if _, err = d.materializeLocked(a.name, a.rows); t.collection == nil {
+			return err
+		}
+	} else {
+		before := t.collection.Generation()
+		err = putSeedsAtomicForTable(t, a.rows)
+		if !collectionMutationPublished(t.collection, before, err) {
+			return err
+		}
+	}
+	t.conflicts.recordSeeds(a.rows)
+	d.hnswOnPutSeedsLocked(a.name, t, a.rows)
+	d.sidecarsOnPutSeedsLocked(a.name, t, a.rows)
+	return err
+}
+
+// memoryAccess is a memory table to a statement. Rows change in place, and an
+// undo log of what the statement changed takes them back.
+type memoryAccess struct {
+	c      *conn
+	table  *tempTable
+	unique memoryUniqueProbe
+	undo   []memoryUndo
+	before *memoryRows // the rows before the statement, when they had columns
+	marked bool
+	// touched holds the keys of the first n undo entries. Only Touched
+	// builds it.
+	touched map[string]struct{}
+	n       int
+}
+
+// memoryUndo is one changed row. A new row has no old document. The key and
+// the old document are the table's own bytes, which it never overwrites.
+type memoryUndo struct {
+	key string
+	old []byte
+}
+
+func (a *memoryAccess) Reader(string) (tableaccess.Reader, error) { return a, nil }
+func (a *memoryAccess) Writer(string) (tableaccess.Writer, error) { return a, nil }
+
+// Mark starts the statement. Its changes are the whole undo log, so there is
+// one mark at a time; triggers and exceptions use the catalog's savepoints.
+func (a *memoryAccess) Mark(context.Context) (tableaccess.Mark, error) {
+	if a.marked {
+		return tableaccess.Mark{}, tableaccess.ErrUnsupported
+	}
+	a.marked = true
+	if a.table.rows.columns != nil {
+		// The first row written builds a directory of its own and leaves
+		// the columns as they were.
+		before := a.table.rows
+		a.before = &before
+	}
+	return tableaccess.Mark{At: 1}, nil
+}
+
+func (a *memoryAccess) Release(context.Context, tableaccess.Mark) error {
+	a.marked, a.before = false, nil
+	return nil
+}
+
+func (a *memoryAccess) RollbackTo(context.Context, tableaccess.Mark) error {
+	t := a.table
+	for i := len(a.undo) - 1; i >= 0; i-- {
+		u := &a.undo[i]
+		for j := range t.fks {
+			t.fks[j].unlink(u.key)
+		}
+		switch {
+		case a.before != nil:
+		case u.old == nil:
+			t.rows.remove(u.key)
+		default:
+			t.rows.put(u.key, u.old)
+		}
+	}
+	if a.before != nil {
+		t.rows = *a.before
+	}
+	a.forget()
+	return nil
+}
+
+// forget drops what the statement kept.
+func (a *memoryAccess) forget() {
+	clear(a.undo)
+	if a.undo = a.undo[:0]; 40*cap(a.undo) > maxRetainedAccessBytes {
+		a.undo = nil
+	}
+	a.touched, a.n, a.unique = nil, 0, memoryUniqueProbe{}
+}
+
+// The caller commits: a memory table has no writes to publish.
+func (a *memoryAccess) Commit(context.Context) error { return nil }
+func (a *memoryAccess) Rollback() error              { return a.RollbackTo(nil, tableaccess.Mark{}) }
+
+func (a *memoryAccess) Get(ctx context.Context, keys [][]byte, dst *tableaccess.RowBatch, found []bool) error {
+	for i, key := range keys {
+		if i&255 == 0 {
+			if err := contextCheckpoint(ctx); err != nil {
+				return err
+			}
+		}
+		_, document := a.table.rows.readKey(byteview.String(key), nil)
+		if found[i] = document != nil; found[i] {
+			dst.Append(key, document)
+		}
+	}
+	return nil
+}
+
+func (a *memoryAccess) Ordered() bool { return false }
+
+// Scan is not implemented yet.
+func (a *memoryAccess) Scan(context.Context, tableaccess.Span, *tableaccess.Pushdown, int, tableaccess.Sink) error {
+	return tableaccess.ErrUnsupported
+}
+
+func (a *memoryAccess) Apply(ctx context.Context, c *tableaccess.Changes) (int, error) {
+	t := a.table
+	unique := len(t.meta.Indexes) != 0 && tableHasUniqueIndexes(t.asTableWrapper())
+	if unique {
+		if err := a.unique.open(ctx, t); err != nil {
+			return 0, err
+		}
+	}
+	for i := range c.Len() {
+		if i&255 == 0 {
+			if err := contextCheckpoint(ctx); err != nil {
+				return i, err
+			}
+		}
+		raw, document := c.New(i)
+		key := byteview.String(raw)
+		var old []byte
+		switch kind := c.Kind(i); {
+		case kind == tableaccess.Insert:
+			if t.rows.contains(key) {
+				return i, a.c.duplicateKey(byteview.String(raw))
+			}
+		case kind == tableaccess.Update && !c.Moves(i):
+			if old = t.rows.get(key); old == nil {
+				return i, ErrTransactionConflict
+			}
+		default:
+			return i, tableaccess.ErrUnsupported
+		}
+		if unique {
+			// The index keeps the key, so it needs one that stays.
+			if err := a.unique.add(t.name, string(raw), document, old); err != nil {
+				return i, err
+			}
+		}
+		if old == nil {
+			key, _ = t.rows.insert(key, document)
+		} else {
+			key, _ = t.rows.put(key, document)
+		}
+		a.undo = append(a.undo, memoryUndo{key: key, old: old})
+	}
+	return c.Len(), nil
+}
+
+func (a *memoryAccess) Touched(_ context.Context, _ tableaccess.Mark, keys [][]byte, touched []bool) error {
+	if a.touched == nil {
+		a.touched = make(map[string]struct{}, len(a.undo))
+	}
+	for ; a.n < len(a.undo); a.n++ {
+		a.touched[a.undo[a.n].key] = struct{}{}
+	}
+	for i, key := range keys {
+		_, touched[i] = a.touched[byteview.String(key)]
 	}
 	return nil
 }

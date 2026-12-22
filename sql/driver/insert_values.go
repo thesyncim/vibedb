@@ -27,6 +27,9 @@ type valuesInsert struct {
 	// documents and keys are statement arenas that hold every resolved row.
 	// Nil gives each row its own allocation, for rows that outlive them.
 	documents, keys *[]byte
+	// memory is the memory table the rows go to. It numbers its rows when it
+	// has no primary key.
+	memory *tempTable
 }
 
 func (f *valuesInsert) row(row *sqlast.InsertRow) ([]byte, string, error) {
@@ -104,6 +107,9 @@ func (f *valuesInsert) encode(row *sqlast.InsertRow) ([]byte, error) {
 }
 
 func (f *valuesInsert) key(doc []byte) (string, error) {
+	if f.memory != nil && f.memory.syntheticPK {
+		return f.memory.nextSyntheticKey(), nil
+	}
 	if f.keys == nil {
 		var scratch [128]byte
 		buf, err := f.appendKey(scratch[:0], doc)

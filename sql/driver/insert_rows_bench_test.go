@@ -36,22 +36,29 @@ func BenchmarkInsertValues(b *testing.B) {
 					text := `INSERT INTO t (id, qty, note) VALUES ` + strings.TrimSuffix(strings.Repeat(`(?, ?, 'widget'),`, rows), ",")
 					var exec func(args ...any) (sql.Result, error)
 					if engine == "filetx" {
-						tx, err := db.Begin()
-						if err != nil {
-							b.Fatal(err)
-						}
-						defer tx.Rollback()
-						stmt, err := tx.Prepare(text)
-						if err != nil {
-							b.Fatal(err)
-						}
+						// A transaction of 64 statements, rolled back so that the
+						// table and its writes stay small. Nothing else runs.
+						var tx *sql.Tx
+						var stmt *sql.Stmt
+						calls := 0
 						exec = func(args ...any) (sql.Result, error) {
-							result, err := stmt.Exec(args...)
-							if err == nil {
-								_, err = tx.Exec(`DELETE FROM t WHERE id >= 0`)
+							if calls%64 == 0 {
+								if tx != nil {
+									if err := tx.Rollback(); err != nil {
+										return nil, err
+									}
+								}
+								if tx, err = db.Begin(); err != nil {
+									return nil, err
+								}
+								if stmt, err = tx.Prepare(text); err != nil {
+									return nil, err
+								}
 							}
-							return result, err
+							calls++
+							return stmt.Exec(args...)
 						}
+						defer func() { tx.Rollback() }()
 					} else {
 						stmt, err := db.Prepare(text)
 						if err != nil {
