@@ -456,10 +456,6 @@ func refLeafTri(e *sqlast.Expr, docs [2]any, joined bool, args []any) (tri, erro
 		// column at all.
 		out = boolTri(!present)
 	case sqlast.ExprContains:
-		// Containment is two-valued here by design; see leafForm. The
-		// reference only has to agree about when it is TRUE, which for the
-		// scalar needles in the battery is exact equality against a present
-		// value.
 		out = refContainsTri(cell, e.Value.Text)
 	case sqlast.ExprCompare:
 		if e.RightPath != nil {
@@ -520,12 +516,12 @@ func refInTri(cell refScalar, list []sqlast.Operand, args []any) tri {
 	return triFalse
 }
 
-// refContainsTri answers '@>' for the scalar needles the battery uses. An
-// absent haystack contains nothing; a present one contains a scalar needle
+// refContainsTri answers '@>' for the scalar needles the battery uses. It is
+// NULL for a null or absent haystack; any other contains a scalar needle
 // exactly when it equals it.
 func refContainsTri(cell refScalar, needle string) tri {
-	if !cell.present {
-		return triFalse
+	if cell.kind == kindNull {
+		return triUnknown
 	}
 	var v any
 	dec := json.NewDecoder(strings.NewReader(needle))
