@@ -3142,7 +3142,7 @@ func (p *Parser) boundPath(path *PathExpr, source int) *PathExpr {
 	clone := p.paths.one()
 	segments := p.segs.allocDirty(len(path.Segments))
 	copy(segments, path.Segments)
-	*clone = PathExpr{Source: source, Segments: segments, Pos: path.Pos}
+	*clone = PathExpr{Source: source, JSONStep: path.JSONStep, Segments: segments, Pos: path.Pos}
 	return clone
 }
 
@@ -4664,6 +4664,7 @@ func (p *Parser) continuePath(head token, allowStar bool) (*PathExpr, error) {
 		qualifier = segs[0].Key
 	}
 	star := false
+	step := false
 	document := false
 	qualifiedFieldPos := -1
 	nestedPos := -1
@@ -4710,6 +4711,7 @@ loop:
 				qualifiedFieldPos = p.tok.pos
 			}
 			segs = p.segs.extendRun(segs, Segment{Key: p.internToken(p.tok)})
+			step = false
 			p.advance()
 		case tokJSONArrow:
 			if nestedPos < 0 && len(segs) >= 2 {
@@ -4721,6 +4723,7 @@ loop:
 				return nil, err
 			}
 			segs = p.segs.extendRun(segs, seg)
+			step = true
 		case tokLBracket:
 			if nestedPos < 0 && len(segs) >= 2 {
 				nestedPos = p.tok.pos
@@ -4731,6 +4734,7 @@ loop:
 				return nil, err
 			}
 			segs = p.segs.extendRun(segs, seg)
+			step = true
 			if err := p.expect(tokRBracket, "']'"); err != nil {
 				return nil, err
 			}
@@ -4748,6 +4752,11 @@ loop:
 			head.text)
 	}
 	path := p.newPath(head.pos, segs, eligible, star)
+	column := 1 // segments up to the column: a step from "$doc" names one
+	if document && eligible {
+		column = 2
+	}
+	path.JSONStep = step && len(segs) > column
 	p.pending[len(p.pending)-1].document = document && ((!eligible && len(segs) == 0) || (eligible && len(segs) == 1))
 	p.pending[len(p.pending)-1].documentRoot = document
 	p.pending[len(p.pending)-1].quoted = head.kind == tokQuotedIdent

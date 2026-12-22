@@ -796,6 +796,10 @@ type PathExpr struct {
 	// the engine's exact-decimal semantics for schemaless documents. It sits
 	// beside the 32-bit MergedUsing so PathExpr keeps its 48-byte footprint.
 	Type SQLType
+	// JSONStep reports that the last segment is spelled -> or [ ] and reads
+	// inside a column, which keeps the type of a JSON or JSONB one. ->> reads
+	// text and leaves it false.
+	JSONStep bool
 	// Segments walks into the document from its root.
 	Segments []Segment
 	// Pos is the byte offset of the path's first token.

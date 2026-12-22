@@ -676,7 +676,7 @@ func (p *Parser) parseScalarBinary(
 			segments := p.segs.allocDirty(len(path.Segments) + 1)
 			copy(segments, path.Segments)
 			segments[len(path.Segments)] = seg
-			path.Segments = segments
+			path.Segments, path.JSONStep = segments, false
 			node := p.newScalar(ScalarCast, pos)
 			node.Cast, node.Left, node.TargetPos = ScalarCastText, left, pos
 			left = node
