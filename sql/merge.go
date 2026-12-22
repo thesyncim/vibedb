@@ -250,7 +250,11 @@ func (p *Parser) checkMergeExpressionPaths() error {
 		if sourceAlias == "" {
 			sourceAlias = p.merge.SourceTable
 		}
-		from[1] = TableRef{Kind: RelationTable, Name: p.merge.SourceTable, Alias: sourceAlias}
+		if len(p.merge.SourceColumns) != 0 {
+			from[1] = TableRef{Kind: RelationDerived, Alias: sourceAlias}
+		} else {
+			from[1] = TableRef{Kind: RelationTable, Name: p.merge.SourceTable, Alias: sourceAlias}
+		}
 	} else {
 		from[1] = TableRef{Kind: RelationDerived, Alias: p.merge.SourceAlias}
 	}
@@ -267,12 +271,25 @@ func (p *Parser) checkMergeExpressionPaths() error {
 					continue
 				}
 				qualified = true
-				declaration, err := p.lookupDeclared(&from[j], path.Segments[1].Key)
+				col := path.Segments[1].Key
+				var declaration ColumnDeclaration
+				var err error
+				if j == 1 && len(p.merge.SourceColumns) != 0 && col != DocumentColumn && col != "$key" {
+					declaration = ColumnUndeclared
+					for _, alias := range p.merge.SourceColumns {
+						if alias == col {
+							declaration = ColumnDeclared
+							break
+						}
+					}
+				} else {
+					declaration, err = p.lookupDeclared(&from[j], col)
+				}
 				if err != nil {
 					return err
 				}
 				if declaration == ColumnUndeclared {
-					return newUndefinedColumnError(p.lx.src, path.Pos, entry.qualifier, path.Segments[1].Key)
+					return newUndefinedColumnError(p.lx.src, path.Pos, entry.qualifier, col)
 				}
 			}
 			if qualified {

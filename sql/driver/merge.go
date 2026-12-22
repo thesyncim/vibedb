@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -124,7 +125,19 @@ func (c *conn) runMergeInternal(
 		return 0, nil, nil, err
 	}
 	targetMeta := targetTbl.meta
-	source := RelationType{Name: sourceAlias, Table: m.SourceTable, Columns: c}
+	var srcResolver sqlast.ColumnTypeResolver = c
+	if srcIsTable && len(m.SourceColumns) != 0 {
+		declared := c.mergeSourceTableColumns(m.SourceTable)
+		if _, err := mergeSourceNames(declared, m.SourceColumns); err != nil {
+			return 0, nil, nil, err
+		}
+		srcResolver = aliasedTableColumns{
+			base:  c,
+			cols:  declared,
+			alias: m.SourceColumns,
+		}
+	}
+	source := RelationType{Name: sourceAlias, Table: m.SourceTable, Columns: srcResolver}
 	if !srcIsTable {
 		text := m.SourceSQL
 		if m.SourceQuery == nil {
@@ -192,6 +205,7 @@ func (c *conn) runMergeInternal(
 	// clause names, in INSERT, UPDATE, DELETE order, and each action type
 	// collects its own transition rows.
 	owner := &stmt{conn: c}
+	defer owner.Close()
 	triggers := mergeTriggers(owner, targetMeta, m)
 	if err := triggers.fireBefore(ctx); err != nil {
 		return fail(err)
@@ -200,37 +214,8 @@ func (c *conn) runMergeInternal(
 	if err != nil {
 		return fail(err)
 	}
-	temp := c.lookupTempTable(m.TargetTable)
-	var rows mergeRows
-	if temp != nil {
-		rows, err = c.decideMerge(ctx, m, plan, sourceDocs, args, func(visit func(key, doc []byte) error) error {
-			for key, doc := range temp.rows.all {
-				if err := visit(byteview.Bytes(key), doc); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-	} else {
-		rows, err = c.tx.decideMerge(ctx, m, plan, sourceDocs, args)
-	}
+	affected, images, err := c.runMergeWithSource(ctx, owner, m, plan, targetMeta, limits, sourceDocs, args, &triggers, wantReturning)
 	if err != nil {
-		return fail(err)
-	}
-	actions, err := c.buildMergeActions(ctx, m, plan, &rows, targetMeta, limits, args)
-	if err != nil {
-		return fail(err)
-	}
-	var images [][]byte
-	if temp != nil {
-		images, err = c.applyMergeTemp(ctx, owner, m.TargetTable, actions, &triggers, wantReturning)
-	} else {
-		images, err = c.tx.applyMerge(ctx, owner, m.TargetTable, actions, &triggers, wantReturning)
-	}
-	if err != nil {
-		return fail(err)
-	}
-	if err := triggers.fireAfter(ctx); err != nil {
 		return fail(err)
 	}
 	var retCols []string
@@ -250,7 +235,7 @@ func (c *conn) runMergeInternal(
 	}); err != nil {
 		return 0, nil, nil, err
 	}
-	return int64(len(actions)), retCols, retRows, nil
+	return affected, retCols, retRows, nil
 }
 
 // resolveMergeRelations finds MERGE's target in the session's temporary or
@@ -332,7 +317,7 @@ func (c *conn) materializeMergeSource(
 	args []any,
 ) ([][]byte, error) {
 	if m.SourceTable != "" && srcIsTable {
-		return c.materializeTableDocs(ctx, m.SourceTable)
+		return c.materializeTableDocs(ctx, m.SourceTable, m.SourceColumns)
 	}
 	var srcSQL string
 	var namedArgs []sqldriver.NamedValue
@@ -434,13 +419,22 @@ func MergeSourceRows(cursor *query.Cursor, columns, alias []string) ([][]byte, e
 // RenameMergeSource returns a source table's row with its declared columns
 // under the names of the alias list.
 func RenameMergeSource(document []byte, columns, alias []string) ([]byte, error) {
+	return RenameMergeSourceInto(nil, document, columns, alias)
+}
+
+// RenameMergeSourceInto writes a source table's row with its declared columns
+// renamed to alias into dst[:0], avoiding allocations when dst is reused.
+func RenameMergeSourceInto(dst, document []byte, columns, alias []string) ([]byte, error) {
+	if len(columns) != len(alias) {
+		return nil, fmt.Errorf("vibedb: MERGE USING source has %d columns but alias lists %d columns", len(columns), len(alias))
+	}
 	idx, poolBuf, err := buildPooledJSONIndex(document)
 	if err != nil {
 		return nil, err
 	}
 	defer releasePooledJSONIndex(poolBuf)
 	root := idx.Root()
-	doc := make([]byte, 0, len(document)+32)
+	doc := dst[:0]
 	for i, column := range columns {
 		value := jsonNullBytes
 		if node, ok := root.Get(column); ok {
@@ -460,7 +454,65 @@ func appendMergeSourceField(doc []byte, name string, value []byte) []byte {
 	return append(append(appendJSONString(doc, name), ':'), value...)
 }
 
-func (c *conn) materializeTableDocs(ctx context.Context, tableName string) ([][]byte, error) {
+type aliasedTableColumns struct {
+	base  sqlast.ColumnTypeResolver
+	cols  []string
+	alias []string
+}
+
+func (a aliasedTableColumns) ResolveColumnType(table string, segments []sqlast.Segment) sqlast.SQLType {
+	if len(segments) == 0 || segments[0].IsIndex {
+		return sqlast.SQLTypeUnknown
+	}
+	for i, name := range a.alias {
+		if name != segments[0].Key {
+			continue
+		}
+		var stack [8]sqlast.Segment
+		var mapped []sqlast.Segment
+		if len(segments) <= len(stack) {
+			mapped = stack[:len(segments)]
+		} else {
+			mapped = make([]sqlast.Segment, len(segments))
+		}
+		copy(mapped, segments)
+		mapped[0] = sqlast.Segment{Key: a.cols[i]}
+		return a.base.ResolveColumnType(table, mapped)
+	}
+	return sqlast.SQLTypeUnknown
+}
+
+func (c *conn) mergeSourceTableColumns(tableName string) []string {
+	var meta *tableMeta
+	if temp := c.lookupTempTable(tableName); temp != nil {
+		meta = temp.meta
+	} else if c.db != nil {
+		c.db.mu.RLock()
+		if t := c.db.tables[tableName]; t != nil {
+			meta = t.meta
+		}
+		c.db.mu.RUnlock()
+	}
+	if meta == nil || meta.Schema == nil {
+		return nil
+	}
+	cols := make([]string, 0, len(meta.Schema.Fields))
+	for i := range meta.Schema.Fields {
+		if name := strings.TrimPrefix(meta.Schema.Fields[i].Path, "/"); name != "" && !strings.Contains(name, "/") {
+			cols = append(cols, name)
+		}
+	}
+	return cols
+}
+
+func (c *conn) materializeTableDocs(ctx context.Context, tableName string, alias []string) ([][]byte, error) {
+	var srcCols []string
+	if len(alias) != 0 {
+		srcCols = c.mergeSourceTableColumns(tableName)
+		if _, err := mergeSourceNames(srcCols, alias); err != nil {
+			return nil, err
+		}
+	}
 	subStmt, err := c.prepareContext(ctx, fmt.Sprintf(`SELECT "$doc" FROM %s`, quoteSQLIdent(tableName)))
 	if err != nil {
 		return nil, err
@@ -472,6 +524,7 @@ func (c *conn) materializeTableDocs(ctx context.Context, tableName string) ([][]
 	}
 	defer r.Close()
 	var docs [][]byte
+	var renameBuf []byte
 	row := make([]sqldriver.Value, 1)
 	for {
 		nErr := r.Next(row)
@@ -481,16 +534,25 @@ func (c *conn) materializeTableDocs(ctx context.Context, tableName string) ([][]
 		if nErr != nil {
 			return nil, nErr
 		}
+		var doc []byte
 		switch v := row[0].(type) {
 		case []byte:
-			cp := make([]byte, len(v))
-			copy(cp, v)
-			docs = append(docs, cp)
+			doc = v
 		case string:
-			docs = append(docs, []byte(v))
+			doc = byteview.Bytes(v)
 		default:
 			return nil, fmt.Errorf("vibedb: unexpected document cell type %T in %q", v, tableName)
 		}
+		if len(alias) != 0 {
+			renameBuf, err = RenameMergeSourceInto(renameBuf, doc, srcCols, alias)
+			if err != nil {
+				return nil, err
+			}
+			doc = renameBuf
+		}
+		cp := make([]byte, len(doc))
+		copy(cp, doc)
+		docs = append(docs, cp)
 	}
 	return docs, nil
 }
