@@ -427,13 +427,14 @@ func TestStagedAutocommitStatements(t *testing.T) {
 	if _, err := db.Exec("INSERT INTO u SELECT id, id FROM src"); err != nil {
 		t.Fatalf("seed unique table: %v", err)
 	}
-	if _, err := db.Exec("UPDATE u SET code = 999 - code"); err != nil {
-		t.Fatalf("unique permutation: %v", err)
+	// Every new value is free: one that another row still holds is refused.
+	if _, err := db.Exec("UPDATE u SET code = 1999 - code"); err != nil {
+		t.Fatalf("unique update: %v", err)
 	}
 	for query, want := range map[string]int{
-		"SELECT count(*) FROM src WHERE v = 'changed'": 1000,
-		"SELECT count(*) FROM dst":                     100,
-		"SELECT count(*) FROM u WHERE id + code = 999": 1000,
+		"SELECT count(*) FROM src WHERE v = 'changed'":  1000,
+		"SELECT count(*) FROM dst":                      100,
+		"SELECT count(*) FROM u WHERE id + code = 1999": 1000,
 	} {
 		if got := stagedCount(t, db, query); got != want {
 			t.Fatalf("%s = %d, want %d", query, got, want)
@@ -443,7 +444,7 @@ func TestStagedAutocommitStatements(t *testing.T) {
 	if _, err := db.Exec("UPDATE u SET code = 5"); err == nil {
 		t.Fatal("unique violation across the whole table accepted")
 	}
-	if got := stagedCount(t, db, "SELECT count(*) FROM u WHERE id + code = 999"); got != 1000 {
+	if got := stagedCount(t, db, "SELECT count(*) FROM u WHERE id + code = 1999"); got != 1000 {
 		t.Fatalf("failed statement changed %d rows", 1000-got)
 	}
 }
