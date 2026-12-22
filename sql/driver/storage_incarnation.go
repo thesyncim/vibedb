@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -448,73 +447,6 @@ func (d *database) checkRoleTablePrivilege(role, table string, priv sqlast.Table
 	}
 	if entry.privs[table]&p != p {
 		return permissionDeniedError(role, table, p)
-	}
-	return nil
-}
-
-// restartOwnedSequencesLockedContext resets all sequences owned by any table in
-// targetSet back to their declared Start value (is_called = false) under d.mu.
-func (d *database) restartOwnedSequencesLockedContext(
-	ctx context.Context,
-	targetSet map[string]struct{},
-) error {
-	var ownedNames []string
-	for seqName, meta := range d.catalog.Sequences {
-		if meta == nil || meta.OwnerTable == "" {
-			continue
-		}
-		if _, ok := targetSet[meta.OwnerTable]; ok {
-			ownedNames = append(ownedNames, seqName)
-		}
-	}
-	if len(ownedNames) == 0 {
-		return nil
-	}
-	slices.Sort(ownedNames)
-	for _, seqName := range ownedNames {
-		if err := contextCheckpoint(ctx); err != nil {
-			return err
-		}
-		d.seqMu.RLock()
-		rt := d.sequences[seqName]
-		d.seqMu.RUnlock()
-		if rt == nil {
-			continue
-		}
-		rt.mu.Lock()
-		oldMeta := d.catalog.Sequences[seqName]
-		if oldMeta == nil {
-			rt.mu.Unlock()
-			continue
-		}
-		updated := *oldMeta
-		d.seqGen++
-		updated.Generation = d.seqGen
-		updated.PersistedValue = updated.Start
-		updated.IsCalled = false
-		metaPtr := new(sequenceMeta)
-		*metaPtr = updated
-
-		previousPending := d.catalogWritePending
-		d.catalog.Sequences[seqName] = metaPtr
-		published, err := d.persistCatalogLocked()
-		if err != nil {
-			if !published {
-				d.catalog.Sequences[seqName] = oldMeta
-				d.catalogWritePending = previousPending
-			}
-			rt.mu.Unlock()
-			return err
-		}
-		rt.meta = updated
-		rt.curValue = updated.Start
-		rt.curCalled = false
-		rt.logRemaining = 0
-		if err := d.persistSequenceEntry(seqName, updated.Start, false, updated.Generation); err != nil {
-			rt.mu.Unlock()
-			return err
-		}
-		rt.mu.Unlock()
 	}
 	return nil
 }

@@ -72,7 +72,11 @@ func (c *conn) transactionNow() time.Time {
 	return time.Now()
 }
 
-func (c *conn) leaveStatement() { c.clock.depth-- }
+func (c *conn) leaveStatement() {
+	if c.clock.depth--; c.clock.depth == 0 {
+		c.sequences.Settle()
+	}
+}
 
 // sqlClock is the current statement's clock, for executions that run on an
 // Exec of their own.
@@ -120,6 +124,6 @@ func (env ExprEnv) bind(o *query.ExecOptions) {
 }
 
 // exprEnv is the connection's environment for the current statement.
-func (c *conn) exprEnv(seq query.SequenceProvider) ExprEnv {
-	return ExprEnv{Sequences: seq, Clock: c.sqlClock()}
+func (c *conn) exprEnv() ExprEnv {
+	return ExprEnv{Sequences: &c.sequences, Clock: c.sqlClock()}
 }

@@ -43,11 +43,6 @@ func (b *PostgreSQLBackend) UseSchemaJobs(a *ReplicatedCatalogAuthority, settle 
 		if b.StatsStore == nil {
 			b.StatsStore = catalogStatisticsStore{b: b}
 		}
-		if b.SequenceStore == nil {
-			// Sequences share the catalog group so every gateway hands out
-			// disjoint values and a lost node cannot rewind one.
-			b.SequenceStore = ReplicatedSequenceStore{Authority: a}
-		}
 		b.jobs.Coordinator = hex.EncodeToString(a.authority.Node[:])
 	}
 }

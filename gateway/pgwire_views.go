@@ -26,6 +26,11 @@ type DistributedViewStore interface {
 	Save(ctx context.Context, views []driver.ViewInfo) error
 }
 
+// fsyncDirHook syncs the directory of the gateway's file-backed statistics
+// and view stores. Tests override it to inject faults after the atomic
+// rename.
+var fsyncDirHook = fsyncDir
+
 // FileViewStore is a crash-safe, SHA-256-checksummed canonical binary store for
 // distributed SQL view definitions. Writes use temp-file + chmod(0600) + fsync +
 // atomic rename + directory fsync.

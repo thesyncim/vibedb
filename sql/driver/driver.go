@@ -15,6 +15,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/hnsw"
+	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -244,10 +245,9 @@ func (c *dbConnector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 		exec: query.Exec{Options: query.ExecOptions{
 			Workers: driverQueryWorkers,
 		}},
-		seqSession: connSeqSession{db: c.db},
 	}
-	cn.seqSession.conn = cn
-	cn.exec.Options.Sequences = &cn.seqSession
+	cn.sequences.Source = connSequences{cn}
+	cn.exec.Options.Sequences = &cn.sequences
 	cn.exec.Options.Extensions = c.db.extensions
 	cn.exec.Options.CustomFuncs = c.db.wasmFuncs
 	cn.applySettingDefaults()
@@ -376,7 +376,7 @@ type conn struct {
 	// preflight. It is created on first placed write and stays nil for the
 	// default single-store path.
 	routing        *distribution.Router
-	seqSession     connSeqSession
+	sequences      sequence.Session
 	temps          *tempCatalog
 	activeRole     string
 	jobOwner       string
@@ -805,7 +805,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 	}
 	if tree.Kind == sqlast.KindCreateSequence || tree.Kind == sqlast.KindAlterSequence || tree.Kind == sqlast.KindDropSequence {
 		var ddl *preparedSequenceDDL
-		ddl, err = c.prepareSequenceDDL(src, tree)
+		ddl, err = prepareSequenceDDL(tree)
 		if err != nil {
 			return nil, err
 		}

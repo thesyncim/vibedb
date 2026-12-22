@@ -3,10 +3,7 @@ package driver
 import (
 	"errors"
 	"fmt"
-	"runtime"
 	"strings"
-	"sync"
-	"weak"
 
 	"github.com/thesyncim/vibedb/query"
 	vibesql "github.com/thesyncim/vibedb/sql"
@@ -411,51 +408,6 @@ func (c *ClusterTableConstraints) ApplyDefaults(document []byte, maxDocumentByte
 	return c.ApplyDefaultsWithIdentity(document, maxDocumentBytes, vibesql.InsertOverridingNone, ExprEnv{})
 }
 
-var (
-	clusterSeqMu        sync.RWMutex
-	clusterSeqProviders = make(map[weak.Pointer[ClusterIDGenerator]]query.SequenceProvider)
-)
-
-// BindClusterSequenceProvider associates a distributed cluster sequence
-// provider with idGen so explicit DEFAULT nextval('seq') expressions evaluated
-// through ApplyDefaultsWithIdentity resolve against standalone cluster
-// sequences while SERIAL and IDENTITY columns continue using idGen. Passing a
-// nil provider clears the binding. Entries are automatically removed when
-// idGen is garbage-collected.
-func BindClusterSequenceProvider(idGen *ClusterIDGenerator, provider query.SequenceProvider) {
-	if idGen == nil {
-		return
-	}
-	key := weak.Make(idGen)
-	clusterSeqMu.Lock()
-	if provider == nil {
-		delete(clusterSeqProviders, key)
-		clusterSeqMu.Unlock()
-		return
-	}
-	_, existed := clusterSeqProviders[key]
-	clusterSeqProviders[key] = provider
-	clusterSeqMu.Unlock()
-	if !existed {
-		runtime.AddCleanup(idGen, func(k weak.Pointer[ClusterIDGenerator]) {
-			clusterSeqMu.Lock()
-			delete(clusterSeqProviders, k)
-			clusterSeqMu.Unlock()
-		}, key)
-	}
-}
-
-func lookupClusterSequenceProvider(idGen *ClusterIDGenerator) query.SequenceProvider {
-	if idGen == nil {
-		return nil
-	}
-	key := weak.Make(idGen)
-	clusterSeqMu.RLock()
-	provider := clusterSeqProviders[key]
-	clusterSeqMu.RUnlock()
-	return provider
-}
-
 // ClusterIdentitySource is a session-scoped sequence provider that also
 // names the cluster ID generator backing SERIAL and IDENTITY columns.
 type ClusterIdentitySource interface {
@@ -467,6 +419,13 @@ type clusterSeqDispatchProvider struct {
 	identitySeqs map[string]struct{}
 	idGen        query.SequenceProvider
 	sequences    query.SequenceProvider
+}
+
+// ExpectRows passes on [sequence.Session.ExpectRows].
+func (p *clusterSeqDispatchProvider) ExpectRows(n int) {
+	if session, ok := p.sequences.(rowExpecter); ok {
+		session.ExpectRows(n)
+	}
 }
 
 func (p *clusterSeqDispatchProvider) NextVal(name string) (int64, error) {
@@ -511,7 +470,7 @@ func (c *ClusterTableConstraints) resolveSequenceProvider(env ExprEnv) ExprEnv {
 		env.Sequences = &clusterSeqDispatchProvider{
 			identitySeqs: c.identitySeqs,
 			idGen:        seq,
-			sequences:    lookupClusterSequenceProvider(seq),
+			sequences:    seq.boundSequences(),
 		}
 	case ClusterIdentitySource:
 		// A session-scoped provider owns named sequences (and currval and

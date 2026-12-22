@@ -64,7 +64,7 @@ func (c *conn) updateMemoryPoint(
 			}
 			evaluated = &cur
 		}
-		seq := c.exprEnv(c.activeSeqProvider())
+		seq := c.exprEnv()
 		doc, err = applyColumnAssignmentsInto(w, old, nil, tree.Assignments, args, evaluated, maxBytes, tbl.meta, seq)
 		if err != nil {
 			return nil, err

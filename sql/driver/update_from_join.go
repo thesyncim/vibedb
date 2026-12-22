@@ -74,7 +74,7 @@ func (c *conn) materializeUpdateFromJoinLocked(
 			return nil, nil, err
 		}
 		patched, err = applyUpdateAssignmentDefaults(
-			patched, assignments, t.meta, limits.MaxDocumentBytes, c.exprEnv(&c.seqSession),
+			patched, assignments, t.meta, limits.MaxDocumentBytes, c.exprEnv(),
 		)
 		if err != nil {
 			return nil, nil, err

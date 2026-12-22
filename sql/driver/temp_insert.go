@@ -28,7 +28,7 @@ func (c *conn) execInsertTemp(
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
 	}
 	limits := tempMutationLimits()
-	seqProv := c.exprEnv(c.activeSeqProvider())
+	seqProv := c.exprEnv()
 
 	// Name resolution and conflict-action checks precede every trigger, as
 	// PostgreSQL resolves them while planning.
@@ -145,7 +145,7 @@ func (c *conn) execInsertTemp(
 		}
 		c.flatInsertBuf = c.flatInsertBuf[:0]
 		values := valuesInsert{
-			rows:      newInsertRows(tbl.meta, tbl.schema, tree.Overriding, seqProv, limits.MaxDocumentBytes, &c.insertTape),
+			rows:      newInsertRows(len(tree.Rows), tbl.meta, tbl.schema, tree.Overriding, seqProv, limits.MaxDocumentBytes, &c.insertTape),
 			statement: s.mutation, insert: tree, args: args,
 			rawValidated: c.argsRawValidated, documents: &c.flatInsertBuf,
 		}
@@ -213,7 +213,7 @@ func (c *conn) execInsertTemp(
 	}
 	affected := int64(0)
 	var unique memoryUniqueProbe
-	rows := newInsertRows(staged.meta, staged.schema, tree.Overriding, seqProv, limits.MaxDocumentBytes, &c.insertTape)
+	rows := newInsertRows(len(tree.Rows), staged.meta, staged.schema, tree.Overriding, seqProv, limits.MaxDocumentBytes, &c.insertTape)
 	rows.image = &c.triggerScratch
 
 	for _, rawDoc := range candidateDocs {

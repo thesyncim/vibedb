@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
@@ -38,7 +40,6 @@ type stagedClusterDDL struct {
 	table        string
 	isCatalogDDL bool
 	isViewDDL    bool
-	isSeqDDL     bool
 }
 
 type deferredClusterWrite struct {
@@ -154,11 +155,8 @@ type sessionDDLState struct {
 	createdViews map[string]bool
 	droppedViews map[string]bool
 
-	shadowSequences  map[string]ClusterSequenceRecord
-	sequencesTouched bool
-	createdSequences map[string]bool
-	alteredSequences map[string]bool
-	droppedSequences map[string]bool
+	stagedSequences  map[string]*stagedSequence
+	droppedSequences map[string]uint64 // by name, the committed sequence's ID
 
 	createdTables   map[string]bool
 	droppedTables   map[string]bool
@@ -196,11 +194,8 @@ func (st *sessionDDLState) clone() *sessionDDLState {
 		viewsTouched:          st.viewsTouched,
 		createdViews:          cloneBoolMap(st.createdViews),
 		droppedViews:          cloneBoolMap(st.droppedViews),
-		shadowSequences:       make(map[string]ClusterSequenceRecord, len(st.shadowSequences)),
-		sequencesTouched:      st.sequencesTouched,
-		createdSequences:      cloneBoolMap(st.createdSequences),
-		alteredSequences:      cloneBoolMap(st.alteredSequences),
-		droppedSequences:      cloneBoolMap(st.droppedSequences),
+		stagedSequences:       maps.Clone(st.stagedSequences),
+		droppedSequences:      maps.Clone(st.droppedSequences),
 		createdTables:         cloneBoolMap(st.createdTables),
 		droppedTables:         cloneBoolMap(st.droppedTables),
 		alteredTables:         cloneBoolMap(st.alteredTables),
@@ -229,9 +224,6 @@ func (st *sessionDDLState) clone() *sessionDDLState {
 	}
 	for k, v := range st.shadowViews {
 		out.shadowViews[k] = cloneViewInfo(v)
-	}
-	for k, v := range st.shadowSequences {
-		out.shadowSequences[k] = v
 	}
 	for k, v := range st.newTables {
 		out.newTables[k] = v.clone()
@@ -391,10 +383,8 @@ func (s *postgresSession) ensureTxDDLState() *sessionDDLState {
 		shadowViews:        make(map[string]driver.ViewInfo),
 		createdViews:       make(map[string]bool),
 		droppedViews:       make(map[string]bool),
-		shadowSequences:    make(map[string]ClusterSequenceRecord),
-		createdSequences:   make(map[string]bool),
-		alteredSequences:   make(map[string]bool),
-		droppedSequences:   make(map[string]bool),
+		stagedSequences:    make(map[string]*stagedSequence),
+		droppedSequences:   make(map[string]uint64),
 		createdTables:      make(map[string]bool),
 		droppedTables:      make(map[string]bool),
 		alteredTables:      make(map[string]bool),
@@ -462,20 +452,6 @@ func (s *postgresSession) ensureTxDDLState() *sessionDDLState {
 			st.shadowViews[name] = cloneViewInfo(info)
 		}
 		reg.mu.RUnlock()
-
-		mgr := s.backend.sequenceManager()
-		mgr.mu.RLock()
-		for name, rt := range mgr.sequences {
-			rt.mu.Lock()
-			if !rt.dropped {
-				rec := rt.meta
-				rec.LastValue = rt.curValue
-				rec.IsCalled = rt.curCalled
-				st.shadowSequences[name] = rec
-			}
-			rt.mu.Unlock()
-		}
-		mgr.mu.RUnlock()
 	}
 	s.txDDL = st
 	return st
@@ -503,32 +479,6 @@ func (st *sessionDDLState) viewInfos() []driver.ViewInfo {
 		out = append(out, cloneViewInfo(v))
 	}
 	slices.SortFunc(out, func(a, b driver.ViewInfo) int {
-		return strings.Compare(a.Name, b.Name)
-	})
-	return out
-}
-
-func (st *sessionDDLState) sequenceInfos() []driver.SequenceInfo {
-	out := make([]driver.SequenceInfo, 0, len(st.shadowSequences))
-	for _, rec := range st.shadowSequences {
-		dt := rec.DataType
-		if dt == "" {
-			dt = "BIGINT"
-		}
-		out = append(out, driver.SequenceInfo{
-			Name:      rec.Name,
-			DataType:  dt,
-			Start:     rec.Start,
-			MinValue:  rec.MinValue,
-			MaxValue:  rec.MaxValue,
-			Increment: rec.Increment,
-			Cycle:     rec.Cycle,
-			Cache:     rec.Cache,
-			HasLast:   rec.IsCalled,
-			LastValue: rec.LastValue,
-		})
-	}
-	slices.SortFunc(out, func(a, b driver.SequenceInfo) int {
 		return strings.Compare(a.Name, b.Name)
 	})
 	return out
@@ -714,6 +664,9 @@ func (s *postgresSession) execTransactionalDDL(
 	}
 
 	res, err := s.applyStagedDDLToWork(ctx, work, p.text, &parsed)
+	if err == nil {
+		err = s.followTableDDL(ctx, work, &parsed)
+	}
 	if err != nil {
 		s.MarkFailed()
 		return driver.Result{}, err
@@ -746,12 +699,12 @@ func (s *postgresSession) applyStagedDDLToWork(
 		return s.stageClusterCreateView(work, text, parsed.CreateView)
 	case sqlast.KindDropView:
 		return s.stageClusterDropView(work, parsed.DropView)
-	case sqlast.KindCreateSequence:
-		return s.stageClusterCreateSequence(work, text, parsed.CreateSequence)
-	case sqlast.KindAlterSequence:
-		return s.stageClusterAlterSequence(work, text, parsed.AlterSequence)
-	case sqlast.KindDropSequence:
-		return s.stageClusterDropSequence(work, text, parsed.DropSequence)
+	case sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence:
+		if err := s.executeSequenceDDL(ctx, work, parsed); err != nil {
+			return driver.Result{}, err
+		}
+		work.ops = append(work.ops, stagedClusterDDL{kind: parsed.Kind, sql: strings.Clone(text)})
+		return driver.Result{}, nil
 	default:
 		return driver.Result{}, sqlast.NewFeatureNotSupportedError(text, 0, "statement is not supported inside a cluster DDL transaction")
 	}
@@ -785,7 +738,7 @@ func (s *postgresSession) stageClusterCreateTable(
 		}
 		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrTableExists, name)
 	}
-	if _, exists := work.shadowSequences[name]; exists {
+	if s.sequenceExists(work, name) {
 		if ct.IfNotExists {
 			return driver.Result{}, nil
 		}
@@ -1301,7 +1254,7 @@ func (s *postgresSession) stageClusterAlterTable(
 		if newName == table || work.hasRelation(newName) {
 			return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrTableExists, newName)
 		}
-		if _, exists := work.shadowSequences[newName]; exists {
+		if s.sequenceExists(work, newName) {
 			return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrTableExists, newName)
 		}
 		ct.Table = newName
@@ -1771,164 +1724,6 @@ func (s *postgresSession) stageClusterDropView(
 	return driver.Result{}, nil
 }
 
-func (s *postgresSession) stageClusterCreateSequence(
-	work *sessionDDLState,
-	text string,
-	cs *sqlast.CreateSequenceStmt,
-) (driver.Result, error) {
-	if cs == nil {
-		return driver.Result{}, ErrMalformedRequest
-	}
-	name := normalizeClusterSequenceName(cs.Name)
-	if name == "" {
-		return driver.Result{}, fmt.Errorf("%w: empty sequence name", driver.ErrInvalidSequenceDefinition)
-	}
-	if _, exists := work.shadowSequences[name]; exists {
-		if cs.IfNotExists {
-			return driver.Result{}, nil
-		}
-		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrSequenceExists, name)
-	}
-	if work.hasRelation(name) {
-		return driver.Result{}, fmt.Errorf("%w: relation %q already exists", driver.ErrSequenceExists, name)
-	}
-	rec, err := buildClusterSequenceRecord(name, cs.Options, 1)
-	if err != nil {
-		return driver.Result{}, err
-	}
-	work.shadowSequences[name] = rec
-	work.sequencesTouched = true
-	work.createdSequences[name] = true
-	delete(work.droppedSequences, name)
-	work.ops = append(work.ops, stagedClusterDDL{
-		kind:     sqlast.KindCreateSequence,
-		sql:      strings.Clone(text),
-		table:    name,
-		isSeqDDL: true,
-	})
-	return driver.Result{}, nil
-}
-
-func (s *postgresSession) stageClusterAlterSequence(
-	work *sessionDDLState,
-	text string,
-	as *sqlast.AlterSequenceStmt,
-) (driver.Result, error) {
-	if as == nil {
-		return driver.Result{}, ErrMalformedRequest
-	}
-	name := normalizeClusterSequenceName(as.Name)
-	rec, exists := work.shadowSequences[name]
-	if !exists {
-		if as.IfExists {
-			return driver.Result{}, nil
-		}
-		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, name)
-	}
-	opts := as.Options
-	dt := rec.DataType
-	if dt == "" {
-		dt = "BIGINT"
-	}
-	if opts.HasDataType {
-		dt = strings.ToUpper(opts.DataType)
-		rec.DataType = dt
-	}
-	typeMin, typeMax := clusterSequenceTypeBounds(dt)
-	if opts.HasIncrement {
-		if opts.Increment == 0 {
-			return driver.Result{}, fmt.Errorf("%w: INCREMENT must not be zero", driver.ErrInvalidSequenceDefinition)
-		}
-		rec.Increment = opts.Increment
-	}
-	if opts.NoMinValue {
-		if rec.Increment > 0 {
-			rec.MinValue = 1
-		} else {
-			rec.MinValue = typeMin
-		}
-	} else if opts.HasMinValue {
-		rec.MinValue = opts.MinValue
-	}
-	if opts.NoMaxValue {
-		if rec.Increment > 0 {
-			rec.MaxValue = typeMax
-		} else {
-			rec.MaxValue = -1
-		}
-	} else if opts.HasMaxValue {
-		rec.MaxValue = opts.MaxValue
-	}
-	if rec.MinValue >= rec.MaxValue || rec.MinValue < typeMin || rec.MaxValue > typeMax {
-		return driver.Result{}, fmt.Errorf("%w: invalid sequence bounds [%d, %d]", driver.ErrInvalidSequenceDefinition, rec.MinValue, rec.MaxValue)
-	}
-	if opts.HasStart {
-		if opts.Start < rec.MinValue || opts.Start > rec.MaxValue {
-			return driver.Result{}, fmt.Errorf("%w: START value out of range", driver.ErrInvalidSequenceDefinition)
-		}
-		rec.Start = opts.Start
-	}
-	if opts.HasCache {
-		if opts.Cache < 1 {
-			return driver.Result{}, fmt.Errorf("%w: CACHE must be positive", driver.ErrInvalidSequenceDefinition)
-		}
-		rec.Cache = opts.Cache
-	}
-	if opts.HasCycle {
-		rec.Cycle = opts.Cycle
-	}
-	if opts.HasRestart {
-		if opts.HasRestartValue {
-			rec.LastValue = opts.RestartValue
-		} else {
-			rec.LastValue = rec.Start
-		}
-		rec.IsCalled = false
-	}
-	if err := validateClusterSequenceRecord(rec); err != nil {
-		return driver.Result{}, err
-	}
-	work.shadowSequences[name] = rec
-	work.sequencesTouched = true
-	work.alteredSequences[name] = true
-	work.ops = append(work.ops, stagedClusterDDL{
-		kind:     sqlast.KindAlterSequence,
-		sql:      strings.Clone(text),
-		table:    name,
-		isSeqDDL: true,
-	})
-	return driver.Result{}, nil
-}
-
-func (s *postgresSession) stageClusterDropSequence(
-	work *sessionDDLState,
-	text string,
-	ds *sqlast.DropSequenceStmt,
-) (driver.Result, error) {
-	if ds == nil {
-		return driver.Result{}, ErrMalformedRequest
-	}
-	name := normalizeClusterSequenceName(ds.Name)
-	if _, exists := work.shadowSequences[name]; !exists {
-		if ds.IfExists {
-			return driver.Result{}, nil
-		}
-		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, name)
-	}
-	delete(work.shadowSequences, name)
-	work.sequencesTouched = true
-	delete(work.createdSequences, name)
-	delete(work.alteredSequences, name)
-	work.droppedSequences[name] = true
-	work.ops = append(work.ops, stagedClusterDDL{
-		kind:     sqlast.KindDropSequence,
-		sql:      strings.Clone(text),
-		table:    name,
-		isSeqDDL: true,
-	})
-	return driver.Result{}, nil
-}
-
 // --- Ephemeral Shadow Table DML & RYOW Execution ---
 
 func (e *ephemeralClusterTable) checkUniqueConstraint(name string, paths []string) error {
@@ -2361,7 +2156,7 @@ func (s *postgresSession) execEphemeralInsert(
 
 	constraints := target.constraints
 	seqProv := driver.ExprEnv{Sequences: s.sequenceSession(), Clock: s.clock.current}
-	rows := constraints.InsertRows(insert.Overriding, seqProv, defaultClusterEphemeralDocBytes, nil)
+	rows := constraints.InsertRows(len(insert.Rows), insert.Overriding, seqProv, defaultClusterEphemeralDocBytes, nil)
 	var docs [][]byte
 	switch {
 	case len(insert.Columns) > 0:
@@ -2634,75 +2429,6 @@ func (s *postgresSession) execEphemeralDelete(
 	}, nil
 }
 
-// --- Shadow Sequence Runtime Integration ---
-
-func (st *sessionDDLState) nextShadowSequenceValue(name string) (int64, bool, error) {
-	if st == nil || !st.sequencesTouched {
-		return 0, false, nil
-	}
-	if st.droppedSequences[name] {
-		return 0, true, fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, name)
-	}
-	if !st.createdSequences[name] && !st.alteredSequences[name] {
-		return 0, false, nil
-	}
-	rec, ok := st.shadowSequences[name]
-	if !ok {
-		return 0, true, fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, name)
-	}
-	var next int64
-	if !rec.IsCalled {
-		next = rec.Start
-	} else {
-		var err error
-		next, _, err = stepClusterSequenceValue(rec.Name, rec.LastValue, rec.Increment, rec.MinValue, rec.MaxValue, rec.Cycle)
-		if err != nil {
-			return 0, true, err
-		}
-	}
-	rec.LastValue = next
-	rec.IsCalled = true
-	st.shadowSequences[name] = rec
-	return next, true, nil
-}
-
-func (st *sessionDDLState) setShadowSequenceValue(name string, value int64, isCalled bool) (int64, bool, error) {
-	if st == nil || !st.sequencesTouched {
-		return 0, false, nil
-	}
-	if st.droppedSequences[name] {
-		return 0, true, fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, name)
-	}
-	if !st.createdSequences[name] && !st.alteredSequences[name] {
-		return 0, false, nil
-	}
-	rec, ok := st.shadowSequences[name]
-	if !ok {
-		return 0, true, fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, name)
-	}
-	if value < rec.MinValue || value > rec.MaxValue {
-		return 0, true, fmt.Errorf("%w: setval value %d out of range [%d, %d]", driver.ErrSequenceValueOutOfRange, value, rec.MinValue, rec.MaxValue)
-	}
-	rec.LastValue = value
-	rec.IsCalled = isCalled
-	st.shadowSequences[name] = rec
-	return value, true, nil
-}
-
-func (st *sessionDDLState) shadowSequenceExists(name string) (exists bool, handled bool) {
-	if st == nil || !st.sequencesTouched {
-		return false, false
-	}
-	if st.droppedSequences[name] {
-		return false, true
-	}
-	if st.createdSequences[name] || st.alteredSequences[name] {
-		_, ok := st.shadowSequences[name]
-		return ok, true
-	}
-	return false, false
-}
-
 // --- Cluster-Coordinated Atomic Commit of Transactional DDL ---
 
 // commitTxDDL commits staged cluster DDL alongside any pre-DDL or post-DDL DML,
@@ -2712,6 +2438,8 @@ func (st *sessionDDLState) shadowSequenceExists(name string) (exists bool, handl
 //
 // Ordering:
 //  1. Preflight catalog-generation CAS conflict check on all touched base tables.
+//     Created and altered sequences follow, before any row that holds one of
+//     their values.
 //  2. Terminate any open interactive dtx BEFORE running DDLBatch:
 //     - If dtx has staged pre-DDL writes (or txWrites non-empty), commit them FIRST.
 //     - If dtx is clean (no writes), roll it back so ActiveTransactionCount == 0!
@@ -2719,7 +2447,7 @@ func (st *sessionDDLState) shadowSequenceExists(name string) (exists bool, handl
 //  4. Replay rows buffered in newTables + alteredDeferredWrites atomically; on
 //     failure, issue compensating DROP TABLE IF EXISTS for every surviving newly
 //     created table so no half-created schema leaks.
-//  5. Commit shadow views and shadow sequences.
+//  5. Commit shadow views and drop sequences.
 func (s *postgresSession) commitTxDDL(
 	ctx context.Context,
 	st *sessionDDLState,
@@ -2770,6 +2498,22 @@ func (s *postgresSession) commitTxDDL(
 		}
 	}
 
+	undoSequences, err := s.commitSequences(ctx, st)
+	rowsCommitted := false
+	defer func() {
+		// A stored row may hold a value drawn since, which must not come up again.
+		if resultErr != nil && !rowsCommitted && !errors.Is(resultErr, ErrCommitOutcomeUnknown) &&
+			!errors.Is(resultErr, distributedtxn.ErrCommitOutcomeUnknown) {
+			undoSequences()
+		}
+	}()
+	if err != nil {
+		if dtx != nil {
+			_ = dtx.Rollback(context.WithoutCancel(ctx))
+		}
+		return err
+	}
+
 	// 2. Terminate dtx / flush pre-DDL txWrites BEFORE running schema transitions
 	//    so ActiveTransactionCount == 0 during every shard schema cut!
 	if dtx != nil {
@@ -2778,6 +2522,7 @@ func (s *postgresSession) commitTxDDL(
 				_ = dtx.Rollback(context.WithoutCancel(ctx))
 				return err
 			}
+			rowsCommitted = true
 		} else {
 			if err := dtx.Rollback(ctx); err != nil {
 				return err
@@ -2788,11 +2533,13 @@ func (s *postgresSession) commitTxDDL(
 			if _, err := s.backend.WriteBatch(ctx, s.authority, pendingWrites); err != nil {
 				return commitWriteFailure(ctx, err)
 			}
+			rowsCommitted = true
 		} else if s.backend != nil && s.backend.Write != nil {
 			for _, q := range pendingWrites {
 				if _, err := s.backend.Write(ctx, s.authority, q); err != nil {
 					return commitWriteFailure(ctx, err)
 				}
+				rowsCommitted = true
 			}
 		}
 	}
@@ -2830,7 +2577,7 @@ func (s *postgresSession) commitTxDDL(
 		}
 	}
 
-	// 5. Apply shadow views and shadow sequences.
+	// 5. Apply shadow views and drop sequences.
 	if st.viewsTouched && s.backend != nil {
 		replaced, err := s.commitShadowViews(st)
 		if err != nil {
@@ -2840,12 +2587,7 @@ func (s *postgresSession) commitTxDDL(
 			s.endOldLeases()
 		}
 	}
-	if st.sequencesTouched && s.backend != nil {
-		if err := s.commitShadowSequences(ctx, st); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.dropCommittedSequences(ctx, st)
 }
 
 func (s *postgresSession) checkTxDDLCatalogConflicts(st *sessionDDLState) error {
@@ -3044,41 +2786,6 @@ func (s *postgresSession) commitShadowViews(st *sessionDDLState) (replaced bool,
 	}
 	reg.generation++
 	return replaced, nil
-}
-
-func (s *postgresSession) commitShadowSequences(ctx context.Context, st *sessionDDLState) error {
-	mgr := s.backend.sequenceManager()
-	for _, op := range st.ops {
-		if !op.isSeqDDL {
-			continue
-		}
-		var parser sqlast.Parser
-		var parsed sqlast.Statement
-		if err := parser.ParseStatement(&parsed, op.sql); err != nil {
-			return err
-		}
-		switch parsed.Kind {
-		case sqlast.KindCreateSequence:
-			if err := mgr.CreateSequence(ctx, parsed.CreateSequence, s.hasClusterRelation); err != nil {
-				return err
-			}
-		case sqlast.KindAlterSequence:
-			if err := mgr.AlterSequence(ctx, parsed.AlterSequence); err != nil {
-				return err
-			}
-		case sqlast.KindDropSequence:
-			if err := mgr.DropSequence(ctx, parsed.DropSequence); err != nil {
-				return err
-			}
-		}
-	}
-	// Sync any nextval/setval advances performed on shadow sequences inside the tx.
-	for name := range st.createdSequences {
-		if rec, ok := st.shadowSequences[name]; ok && rec.IsCalled {
-			_, _ = mgr.SetVal(name, rec.LastValue, true)
-		}
-	}
-	return nil
 }
 
 // Unused import guards.

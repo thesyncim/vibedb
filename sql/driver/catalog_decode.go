@@ -468,12 +468,12 @@ func appendSequenceMeta(w vibejson.TrustedAppender, m sequenceMeta) vibejson.Tru
 	if m.Cycle {
 		w = w.RawUnchecked(`,"cycle":true`)
 	}
-	if m.IsCalled {
+	if m.Called {
 		w = w.RawUnchecked(`,"is_called":true`)
 	}
-	w = w.RawUnchecked(`,"persisted_value":`).Int(m.PersistedValue)
-	if m.Generation != 0 {
-		w = w.RawUnchecked(`,"generation":`).Uint(m.Generation)
+	w = w.RawUnchecked(`,"persisted_value":`).Int(m.Last)
+	if m.Version != 0 {
+		w = w.RawUnchecked(`,"generation":`).Uint(m.Version)
 	}
 	if m.OwnerTable != "" {
 		w = w.RawUnchecked(`,"owner_table":`).String(m.OwnerTable)
@@ -1076,11 +1076,11 @@ func decodeSequenceMetaVibe(c *vibejson.DecodeCursor, dst *sequenceMeta) error {
 		case 5:
 			err = c.Bool(&decoded.Cycle)
 		case 6:
-			err = c.Bool(&decoded.IsCalled)
+			err = c.Bool(&decoded.Called)
 		case 7:
-			err = c.Int(&decoded.PersistedValue)
+			err = c.Int(&decoded.Last)
 		case 8:
-			err = c.Uint(&decoded.Generation)
+			err = c.Uint(&decoded.Version)
 		case 9:
 			err = decodeBoundedCatalogString(c, &decoded.OwnerTable, maxCatalogTableNameBytes, "sequence owner_table")
 		case 10:

@@ -9,10 +9,10 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/dbjob"
+	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -27,9 +27,15 @@ type txDDLBaseTable struct {
 	schemaRev   uint64
 }
 
+// txDDLBaseSeq is what the transaction read of a sequence it changes. An
+// altered one continues from last and called, so a commit after another
+// session drew from it would hand out values twice.
 type txDDLBaseSeq struct {
-	existed    bool
-	generation uint64
+	existed bool
+	altered bool
+	called  bool
+	version uint64
+	last    int64
 }
 
 type txShadowTableMeta struct {
@@ -60,10 +66,10 @@ type txDDLState struct {
 	createdPropertyGraphs map[string]bool
 	droppedPropertyGraphs map[string]bool
 
-	shadowSequences  map[string]*runtimeSequence
+	// shadowSequences holds the created and altered sequences, and those
+	// whose owning column was renamed, which share the live sequence.
+	shadowSequences  map[string]*localSequence
 	droppedSequences map[string]bool
-	createdSequences map[string]bool
-	restartedSeqs    map[string]bool
 
 	retainedSnapshots []*durable.Snapshot
 }
@@ -84,13 +90,6 @@ type txTableDDLSnapshot struct {
 	highWaterKeys     int
 	highWaterBytes    int
 	truncated         bool
-}
-
-type txSeqDDLSnapshot struct {
-	meta      sequenceMeta
-	curValue  int64
-	curCalled bool
-	dropped   bool
 }
 
 type txSavepointDDLBackup struct {
@@ -116,10 +115,8 @@ type txSavepointDDLBackup struct {
 	createdPropertyGraphs map[string]bool
 	droppedPropertyGraphs map[string]bool
 
-	shadowSequences  map[string]txSeqDDLSnapshot
+	shadowSequences  map[string]*localSequence
 	droppedSequences map[string]bool
-	createdSequences map[string]bool
-	restartedSeqs    map[string]bool
 
 	tables map[string]*txTableDDLSnapshot
 }
@@ -138,10 +135,8 @@ func newTxDDLState() *txDDLState {
 		droppedViews:          make(map[string]bool),
 		createdPropertyGraphs: make(map[string]bool),
 		droppedPropertyGraphs: make(map[string]bool),
-		shadowSequences:       make(map[string]*runtimeSequence),
+		shadowSequences:       make(map[string]*localSequence),
 		droppedSequences:      make(map[string]bool),
-		createdSequences:      make(map[string]bool),
-		restartedSeqs:         make(map[string]bool),
 	}
 }
 
@@ -308,7 +303,7 @@ func (t *tx) recordBaseSequenceLocked(name string) {
 		return
 	}
 	if sm, ok := t.conn.db.catalog.Sequences[name]; ok && sm != nil {
-		ddl.baseSequences[name] = txDDLBaseSeq{existed: true, generation: sm.Generation}
+		ddl.baseSequences[name] = txDDLBaseSeq{existed: true, version: sm.Version}
 		return
 	}
 	ddl.baseSequences[name] = txDDLBaseSeq{existed: false}
@@ -405,10 +400,8 @@ func (t *tx) capturePreDDLSavepointFromMark(frame *savepointFrame) *txSavepointD
 		propertyGraphs:        cloneMap(t.propertyGraphs),
 		createdPropertyGraphs: make(map[string]bool),
 		droppedPropertyGraphs: make(map[string]bool),
-		shadowSequences:       make(map[string]txSeqDDLSnapshot),
+		shadowSequences:       make(map[string]*localSequence),
 		droppedSequences:      make(map[string]bool),
-		createdSequences:      make(map[string]bool),
-		restartedSeqs:         make(map[string]bool),
 		tables:                make(map[string]*txTableDDLSnapshot, len(t.tables)),
 	}
 	for name, state := range t.tables {
@@ -465,22 +458,7 @@ func (t *tx) captureDDLSavepoint() *txSavepointDDLBackup {
 		backup.createdPropertyGraphs = cloneMap(ddl.createdPropertyGraphs)
 		backup.droppedPropertyGraphs = cloneMap(ddl.droppedPropertyGraphs)
 		backup.droppedSequences = cloneMap(ddl.droppedSequences)
-		backup.createdSequences = cloneMap(ddl.createdSequences)
-		backup.restartedSeqs = cloneMap(ddl.restartedSeqs)
-		backup.shadowSequences = make(map[string]txSeqDDLSnapshot, len(ddl.shadowSequences))
-		for name, rt := range ddl.shadowSequences {
-			if rt == nil {
-				continue
-			}
-			rt.mu.Lock()
-			backup.shadowSequences[name] = txSeqDDLSnapshot{
-				meta:      rt.meta,
-				curValue:  rt.curValue,
-				curCalled: rt.curCalled,
-				dropped:   rt.dropped,
-			}
-			rt.mu.Unlock()
-		}
+		backup.shadowSequences = cloneMap(ddl.shadowSequences)
 	} else {
 		backup.baseTables = make(map[string]txDDLBaseTable)
 		backup.baseViews = make(map[string]*viewMeta)
@@ -494,10 +472,8 @@ func (t *tx) captureDDLSavepoint() *txSavepointDDLBackup {
 		backup.droppedViews = make(map[string]bool)
 		backup.createdPropertyGraphs = make(map[string]bool)
 		backup.droppedPropertyGraphs = make(map[string]bool)
-		backup.shadowSequences = make(map[string]txSeqDDLSnapshot)
+		backup.shadowSequences = make(map[string]*localSequence)
 		backup.droppedSequences = make(map[string]bool)
-		backup.createdSequences = make(map[string]bool)
-		backup.restartedSeqs = make(map[string]bool)
 	}
 	for name, state := range t.tables {
 		if state == nil {
@@ -540,20 +516,9 @@ func (t *tx) restoreDDLSavepoint(backup *txSavepointDDLBackup) {
 		propertyGraphsCloned:  backup.propertyGraphsCloned,
 		createdPropertyGraphs: cloneMap(backup.createdPropertyGraphs),
 		droppedPropertyGraphs: cloneMap(backup.droppedPropertyGraphs),
-		shadowSequences:       make(map[string]*runtimeSequence, len(backup.shadowSequences)),
+		shadowSequences:       cloneMap(backup.shadowSequences),
 		droppedSequences:      cloneMap(backup.droppedSequences),
-		createdSequences:      cloneMap(backup.createdSequences),
-		restartedSeqs:         cloneMap(backup.restartedSeqs),
 		retainedSnapshots:     retained,
-	}
-	for name, sq := range backup.shadowSequences {
-		ddl.shadowSequences[name] = &runtimeSequence{
-			name:      name,
-			meta:      sq.meta,
-			curValue:  sq.curValue,
-			curCalled: sq.curCalled,
-			dropped:   sq.dropped,
-		}
 	}
 	t.ddl = ddl
 	t.views = cloneViewMetaMap(backup.views)
@@ -850,20 +815,11 @@ func (t *tx) stageCreateTable(
 							createdSeqs = make(map[string]*sequenceMeta)
 						}
 						seqName := t.allocateShadowSequenceNameLocked(definition.Name, colName, createdSeqs, effTables)
-						var seqOpts sqlast.SequenceOptions
-						defaultDT := "BIGINT"
-						if col.Serial != sqlast.SerialNone {
-							defaultDT = serialDefaultDataType(col.Serial)
-						} else if col.IdentityOptions != nil {
-							seqOpts = *col.IdentityOptions
-						}
-						seqMeta, seqErr := buildSequenceMetaFromOptions(
-							seqName, seqOpts, defaultDT, definition.Name, colName, 1,
-						)
+						state, seqErr := columnSequence(col.Serial, col.IdentityOptions, definition.Name, colName)
 						if seqErr != nil {
 							return nil, seqErr
 						}
-						createdSeqs[seqName] = seqMeta
+						createdSeqs[seqName] = &state
 						identitySeqByPath[colPath] = seqName
 						if col.Serial != sqlast.SerialNone {
 							defaultByPath[colPath] = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
@@ -991,50 +947,16 @@ func (t *tx) stageCreateTable(
 	delete(ddl.droppedTables, definition.Name)
 	ddl.tableInfo[definition.Name] = txShadowTableMeta{originName: ""}
 	for seqName, seqMeta := range createdSeqs {
-		t.recordBaseSequenceLocked(seqName)
-		delete(ddl.droppedSequences, seqName)
-		ddl.createdSequences[seqName] = true
-		ddl.shadowSequences[seqName] = &runtimeSequence{
-			name:      seqName,
-			meta:      *seqMeta,
-			curValue:  seqMeta.Start,
-			curCalled: false,
-		}
+		t.createSequenceLocked(seqName, *seqMeta)
 	}
 	ddl.opCount++
 	return result{}, nil
 }
 
-func (t *tx) allocateShadowSequenceNameLocked(
-	tableName, colName string,
-	pending map[string]*sequenceMeta,
-	effTables map[string]*table,
-) string {
-	base := tableName + "_" + colName + "_seq"
-	exists := func(candidate string) bool {
-		if t.effectiveSequenceExistsLocked(candidate) {
-			return true
-		}
-		if _, ok := pending[candidate]; ok {
-			return true
-		}
-		if _, ok := effTables[candidate]; ok {
-			return true
-		}
-		if _, ok := t.views[candidate]; ok {
-			return true
-		}
-		return false
-	}
-	if !exists(base) {
-		return base
-	}
-	for i := 1; ; i++ {
-		candidate := base + strconv.Itoa(i)
-		if !exists(candidate) {
-			return candidate
-		}
-	}
+func (t *tx) allocateShadowSequenceNameLocked(owner, column string, pending map[string]*sequenceMeta, tables map[string]*table) string {
+	return columnSequenceName(owner, column, func(name string) bool {
+		return pending[name] != nil || tables[name] != nil || t.views[name] != nil || t.effectiveSequenceExistsLocked(name)
+	})
 }
 
 func buildShadowForeignKeysMeta(
@@ -1298,19 +1220,8 @@ func (t *tx) stageDropTable(
 	delete(ddl.tableInfo, name)
 	ddl.droppedTables[name] = true
 
-	// Drop owned sequences for this table in shadow state.
-	for seqName, rt := range ddl.shadowSequences {
-		if rt != nil && rt.meta.OwnerTable == name {
-			delete(ddl.shadowSequences, seqName)
-			delete(ddl.createdSequences, seqName)
-			ddl.droppedSequences[seqName] = true
-		}
-	}
-	for seqName, sm := range d.catalog.Sequences {
-		if sm != nil && sm.OwnerTable == name {
-			t.recordBaseSequenceLocked(seqName)
-			ddl.droppedSequences[seqName] = true
-		}
+	for _, seqName := range t.ownedSequencesLocked(name, "") {
+		t.dropSequenceLocked(seqName)
 	}
 
 	ddl.opCount++
@@ -1372,7 +1283,7 @@ func (t *tx) foreignKeyRowCheck(childName string, fk foreignKeyMeta) (check func
 	if err != nil {
 		return nil, nil, err
 	}
-	plan := newFKMutationPlan(t.conn.db, t, t.conn.exprEnv(&t.conn.seqSession))
+	plan := newFKMutationPlan(t.conn.db, t, t.conn.exprEnv())
 	raw := make([][]byte, 0, store.MaxIndexColumns)
 	return func(doc []byte) error {
 		values, null, err := extractFKRawValues(doc, paths, raw[:0])
@@ -1489,12 +1400,12 @@ func (t *tx) stageAlterTable(
 				return nil, err
 			}
 		}
-		if added, err = newAddedColumn(&alt.Column, t.conn.exprEnv(t.conn.activeSeqProvider())); err != nil {
+		if added, err = newAddedColumn(&alt.Column, t.conn.exprEnv()); err != nil {
 			return nil, err
 		}
 		if added.ownsSequence() {
 			name := t.allocateShadowSequenceNameLocked(definition.Table, added.key, nil, effTables)
-			if err := added.newSequence(name, definition.Table, 1); err != nil {
+			if err := added.newSequence(name, definition.Table); err != nil {
 				return nil, err
 			}
 		}
@@ -2031,32 +1942,19 @@ func (t *tx) stageAlterTable(
 		return nil, err
 	}
 	if added != nil && added.sequence != nil {
-		name := added.sequence.name
-		t.recordBaseSequenceLocked(name)
-		delete(ddl.droppedSequences, name)
-		ddl.createdSequences[name] = true
-		ddl.shadowSequences[name] = added.sequence
+		t.putSequenceLocked(added.sequence)
 	}
 	if dropOwnedCol != "" {
-		for seqName, rt := range ddl.shadowSequences {
-			if rt != nil && rt.meta.OwnerTable == definition.Table && rt.meta.OwnerColumn == dropOwnedCol {
-				delete(ddl.shadowSequences, seqName)
-				delete(ddl.createdSequences, seqName)
-				ddl.droppedSequences[seqName] = true
-			}
-		}
-		for seqName, sm := range d.catalog.Sequences {
-			if sm != nil && sm.OwnerTable == definition.Table && sm.OwnerColumn == dropOwnedCol {
-				t.recordBaseSequenceLocked(seqName)
-				ddl.droppedSequences[seqName] = true
-			}
+		for _, seqName := range t.ownedSequencesLocked(definition.Table, dropOwnedCol) {
+			t.dropSequenceLocked(seqName)
 		}
 	}
 	if renameColOld != "" && renameColNew != "" {
-		for _, rt := range ddl.shadowSequences {
-			if rt != nil && rt.meta.OwnerTable == definition.Table && rt.meta.OwnerColumn == renameColOld {
-				rt.meta.OwnerColumn = renameColNew
-			}
+		for _, seqName := range t.ownedSequencesLocked(definition.Table, renameColOld) {
+			t.recordBaseSequenceLocked(seqName)
+			renamed := *t.sequenceLocked(seqName)
+			renamed.column = renameColNew
+			ddl.shadowSequences[seqName] = &renamed
 		}
 	}
 	info, hasInfo := ddl.tableInfo[definition.Table]
@@ -2435,34 +2333,10 @@ func (t *tx) stageTruncate(
 	}
 
 	if trunc.RestartIdentity {
-		for seqName, rt := range ddl.shadowSequences {
-			if rt != nil && rt.meta.OwnerTable != "" {
-				if _, ok := targetSet[rt.meta.OwnerTable]; ok {
-					rt.mu.Lock()
-					rt.curValue = rt.meta.Start
-					rt.curCalled = false
-					rt.mu.Unlock()
-					ddl.restartedSeqs[seqName] = true
-				}
-			}
-		}
-		for seqName, sm := range d.catalog.Sequences {
-			if sm == nil || sm.OwnerTable == "" || ddl.droppedSequences[seqName] {
-				continue
-			}
-			if _, ok := targetSet[sm.OwnerTable]; ok {
-				if _, alreadyShadow := ddl.shadowSequences[seqName]; !alreadyShadow {
-					t.recordBaseSequenceLocked(seqName)
-					copied := *sm
-					copied.PersistedValue = copied.Start
-					copied.IsCalled = false
-					ddl.shadowSequences[seqName] = &runtimeSequence{
-						name:      seqName,
-						meta:      copied,
-						curValue:  copied.Start,
-						curCalled: false,
-					}
-					ddl.restartedSeqs[seqName] = true
+		for _, name := range targets {
+			for _, seqName := range t.ownedSequencesLocked(name, "") {
+				if err := t.alterSequenceLocked(seqName, restartSequence); err != nil {
+					return nil, err
 				}
 			}
 		}
@@ -2983,322 +2857,151 @@ func (t *tx) execSequenceDDL(
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
 	}
-	effTables := t.effectiveTablesLocked()
-
+	tables := t.effectiveTablesLocked()
+	graphs := t.effectivePropertyGraphsLocked()
+	names := sequenceNamespace{
+		sequence: t.effectiveSequenceExistsLocked,
+		relation: func(name string) string {
+			return relationKind(tables[name] != nil, t.views[name] != nil, graphs[name] != nil)
+		},
+		table: func(name string) (*tableMeta, bool) {
+			if tbl := tables[name]; tbl != nil {
+				return tbl.meta, true
+			}
+			return nil, false
+		},
+	}
+	names.count = len(d.catalog.Sequences)
+	if t.ddl != nil {
+		names.count += len(t.ddl.shadowSequences)
+	}
+	name, found, err := names.resolve(prepared)
+	if err != nil {
+		return nil, err
+	}
+	if !found || prepared.alter != nil && prepared.alter.HasOwnerTo {
+		return result{}, nil
+	}
 	switch {
 	case prepared.create != nil:
-		st := prepared.create
-		name := st.Name
-		if err := validateCatalogTableName(name); err != nil {
-			return nil, fmt.Errorf("vibedb: CREATE SEQUENCE: %w", err)
+		if err := names.checkOwner(prepared.create.Options); err != nil {
+			return nil, err
 		}
-		if t.effectiveSequenceExistsLocked(name) {
-			if st.IfNotExists {
-				return result{}, nil
-			}
-			return nil, fmt.Errorf("%w: %q", ErrSequenceExists, name)
-		}
-		if _, exists := effTables[name]; exists {
-			return nil, fmt.Errorf("%w: relation %q is a table", ErrSequenceExists, name)
-		}
-		if _, exists := t.views[name]; exists {
-			return nil, fmt.Errorf("%w: relation %q is a view", ErrSequenceExists, name)
-		}
-		if _, exists := t.effectivePropertyGraphsLocked()[name]; exists {
-			return nil, fmt.Errorf("%w: relation %q is a property graph", ErrSequenceExists, name)
-		}
-		meta, err := buildSequenceMetaFromOptions(name, st.Options, "BIGINT", "", "", 1)
+		state, err := sequence.Create(prepared.create.Options, "BIGINT")
 		if err != nil {
 			return nil, err
 		}
 		if err := t.prepareSavepointsForDDL(); err != nil {
 			return nil, err
 		}
-		ddl := t.ensureDDLState()
-		t.recordBaseSequenceLocked(name)
-		delete(ddl.droppedSequences, name)
-		ddl.createdSequences[name] = true
-		ddl.shadowSequences[name] = &runtimeSequence{
-			name:      name,
-			meta:      *meta,
-			curValue:  meta.Start,
-			curCalled: false,
-		}
-		ddl.opCount++
-		return result{}, nil
-
+		t.createSequenceLocked(name, state)
 	case prepared.alter != nil:
-		st := prepared.alter
-		name := normalizeSequenceName(st.Name)
-		if st.HasOwnerTo {
-			if err := t.conn.checkOwnerChangeAllowed(st.OwnerTo, "ALTER SEQUENCE OWNER TO"); err != nil {
+		opts := prepared.alter.Options
+		if err := names.checkOwnerChange(name, t.sequenceLocked(name).table, opts); err != nil {
+			return nil, err
+		}
+		if err := t.prepareSavepointsForDDL(); err != nil {
+			return nil, err
+		}
+		if err := t.alterSequenceLocked(name, func(s sequence.State) (sequence.State, error) { return s.Alter(opts) }); err != nil {
+			return nil, err
+		}
+	default:
+		for tableName, tbl := range tables {
+			if err := checkSequenceUnused(name, tableName, tbl.meta); err != nil {
 				return nil, err
 			}
 		}
-		if !t.effectiveSequenceExistsLocked(name) {
-			if _, isGraph := t.effectivePropertyGraphsLocked()[name]; isGraph {
-				return nil, wrongPropertyGraphObjectType("ALTER SEQUENCE", name, st.Pos)
-			}
-			if st.IfExists {
-				return result{}, nil
-			}
-			return nil, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
-		}
-		if st.HasOwnerTo {
-			return result{}, nil
-		}
-		var baseMeta sequenceMeta
-		var curVal int64
-		var curCalled bool
-		if t.ddl != nil && t.ddl.shadowSequences[name] != nil {
-			rt := t.ddl.shadowSequences[name]
-			rt.mu.Lock()
-			baseMeta = rt.meta
-			curVal = rt.curValue
-			curCalled = rt.curCalled
-			rt.mu.Unlock()
-		} else {
-			d.seqMu.RLock()
-			rt := d.sequences[name]
-			d.seqMu.RUnlock()
-			if rt == nil {
-				return nil, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
-			}
-			rt.mu.Lock()
-			baseMeta = rt.meta
-			curVal = rt.curValue
-			curCalled = rt.curCalled
-			rt.mu.Unlock()
-		}
-		updated, newCur, newCalled, err := applyAlterSequenceOptions(name, baseMeta, curVal, curCalled, st.Options)
-		if err != nil {
-			return nil, err
-		}
 		if err := t.prepareSavepointsForDDL(); err != nil {
 			return nil, err
 		}
-		ddl := t.ensureDDLState()
-		t.recordBaseSequenceLocked(name)
-		ddl.shadowSequences[name] = &runtimeSequence{
-			name:      name,
-			meta:      updated,
-			curValue:  newCur,
-			curCalled: newCalled,
-		}
-		ddl.opCount++
-		return result{}, nil
-
-	case prepared.drop != nil:
-		st := prepared.drop
-		name := st.Name
-		if !t.effectiveSequenceExistsLocked(name) {
-			if _, isGraph := t.effectivePropertyGraphsLocked()[name]; isGraph {
-				return nil, wrongPropertyGraphObjectType("DROP SEQUENCE", name, st.Pos)
-			}
-			if st.IfExists {
-				return result{}, nil
-			}
-			return nil, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
-		}
-		var ownerTable, ownerColumn string
-		if t.ddl != nil && t.ddl.shadowSequences[name] != nil {
-			ownerTable = t.ddl.shadowSequences[name].meta.OwnerTable
-			ownerColumn = t.ddl.shadowSequences[name].meta.OwnerColumn
-		} else if sm := d.catalog.Sequences[name]; sm != nil {
-			ownerTable = sm.OwnerTable
-			ownerColumn = sm.OwnerColumn
-		}
-		if ownerTable != "" {
-			if _, tblExists := effTables[ownerTable]; tblExists {
-				return nil, fmt.Errorf("%w: cannot drop sequence %q because column %s.%s requires it", ErrDependentObjects, name, ownerTable, ownerColumn)
-			}
-		}
-		if err := t.prepareSavepointsForDDL(); err != nil {
-			return nil, err
-		}
-		ddl := t.ensureDDLState()
-		t.recordBaseSequenceLocked(name)
-		delete(ddl.shadowSequences, name)
-		delete(ddl.createdSequences, name)
-		ddl.droppedSequences[name] = true
-		ddl.opCount++
-		return result{}, nil
-
-	default:
-		return nil, fmt.Errorf("vibedb: invalid sequence DDL")
+		t.dropSequenceLocked(name)
 	}
+	t.ensureDDLState().opCount++
+	return result{}, nil
 }
 
-func applyAlterSequenceOptions(
-	name string,
-	baseMeta sequenceMeta,
-	curVal int64,
-	curCalled bool,
-	opts sqlast.SequenceOptions,
-) (sequenceMeta, int64, bool, error) {
-	updated := baseMeta
-	dt := updated.DataType
-	if dt == "" {
-		dt = "BIGINT"
-	}
-	if opts.HasDataType {
-		dt = opts.DataType
-		updated.DataType = dt
-	}
-	typeMin, typeMax := sequenceTypeBounds(dt)
-	if opts.HasIncrement {
-		if opts.Increment == 0 {
-			return sequenceMeta{}, 0, false, fmt.Errorf("%w: INCREMENT must not be zero", ErrInvalidSequenceDefinition)
+// sequenceLocked returns the sequence the transaction sees under name.
+func (t *tx) sequenceLocked(name string) *localSequence {
+	d := t.conn.db
+	if t.ddl != nil {
+		if seq := t.ddl.shadowSequences[name]; seq != nil {
+			return seq
 		}
-		updated.Increment = opts.Increment
-	}
-	if opts.NoMinValue {
-		if updated.Increment > 0 {
-			updated.MinValue = 1
-		} else {
-			updated.MinValue = typeMin
-		}
-	} else if opts.HasMinValue {
-		updated.MinValue = opts.MinValue
-	}
-	if opts.NoMaxValue {
-		if updated.Increment > 0 {
-			updated.MaxValue = typeMax
-		} else {
-			updated.MaxValue = -1
-		}
-	} else if opts.HasMaxValue {
-		updated.MaxValue = opts.MaxValue
-	}
-	if opts.HasDataType {
-		if updated.MinValue < typeMin {
-			updated.MinValue = typeMin
-		}
-		if updated.MaxValue > typeMax {
-			updated.MaxValue = typeMax
+		if t.ddl.droppedSequences[name] {
+			return nil
 		}
 	}
-	if updated.MinValue >= updated.MaxValue {
-		return sequenceMeta{}, 0, false, fmt.Errorf("%w: MINVALUE (%d) must be less than MAXVALUE (%d)", ErrInvalidSequenceDefinition, updated.MinValue, updated.MaxValue)
+	meta, live := d.catalog.Sequences[name], d.sequence(name)
+	if meta == nil || live == nil {
+		return nil
 	}
-	if opts.HasStart {
-		if opts.Start < updated.MinValue || opts.Start > updated.MaxValue {
-			return sequenceMeta{}, 0, false, fmt.Errorf("%w: START value (%d) must be between MINVALUE (%d) and MAXVALUE (%d)", ErrInvalidSequenceDefinition, opts.Start, updated.MinValue, updated.MaxValue)
-		}
-		updated.Start = opts.Start
-	} else {
-		if updated.Start < updated.MinValue {
-			updated.Start = updated.MinValue
-		} else if updated.Start > updated.MaxValue {
-			updated.Start = updated.MaxValue
-		}
-	}
-	if opts.HasCache {
-		if opts.Cache < 1 {
-			return sequenceMeta{}, 0, false, fmt.Errorf("%w: CACHE (%d) must be greater than zero", ErrInvalidSequenceDefinition, opts.Cache)
-		}
-		updated.Cache = opts.Cache
-	}
-	if opts.HasCycle {
-		updated.Cycle = opts.Cycle
-	}
-	if opts.HasOwnedBy {
-		if opts.OwnedByNone {
-			updated.OwnerTable = ""
-			updated.OwnerColumn = ""
-		} else {
-			updated.OwnerTable = opts.OwnedByTable
-			updated.OwnerColumn = opts.OwnedByColumn
-		}
-	}
-	newCur := curVal
-	newCalled := curCalled
-	if opts.HasRestart {
-		if opts.HasRestartValue {
-			if opts.RestartValue < updated.MinValue || opts.RestartValue > updated.MaxValue {
-				return sequenceMeta{}, 0, false, fmt.Errorf("%w: RESTART value (%d) must be between MINVALUE (%d) and MAXVALUE (%d)", ErrInvalidSequenceDefinition, opts.RestartValue, updated.MinValue, updated.MaxValue)
-			}
-			newCur = opts.RestartValue
-		} else {
-			newCur = updated.Start
-		}
-		newCalled = false
-	} else if newCur < updated.MinValue || newCur > updated.MaxValue {
-		return sequenceMeta{}, 0, false, fmt.Errorf("%w: sequence %q current value (%d) is out of new bounds [%d, %d]", ErrSequenceValueOutOfRange, name, newCur, updated.MinValue, updated.MaxValue)
-	}
-	updated.PersistedValue = newCur
-	updated.IsCalled = newCalled
-	return updated, newCur, newCalled, nil
+	return &localSequence{Sequence: live, table: meta.OwnerTable, column: meta.OwnerColumn}
 }
 
-// Shadow sequence runtime operations for connSeqSession (Read-Your-Own-DDL).
-func (d *txDDLState) nextShadowSequenceValue(name string) (int64, bool, error) {
-	if d == nil {
-		return 0, false, nil
-	}
-	name = normalizeSequenceName(name)
-	if d.droppedSequences[name] {
-		return 0, true, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
-	}
-	seq, ok := d.shadowSequences[name]
-	if !ok || seq == nil {
-		return 0, false, nil
-	}
-	seq.mu.Lock()
-	defer seq.mu.Unlock()
-	var next int64
-	if !seq.curCalled {
-		next = seq.curValue
-	} else {
-		var err error
-		next, _, err = stepSequenceValue(seq.name, seq.curValue, seq.meta.Increment, seq.meta.MinValue, seq.meta.MaxValue, seq.meta.Cycle)
-		if err != nil {
-			return 0, true, err
+// ownedSequencesLocked returns the sequences the transaction sees that
+// column of table owns, or any column if it is empty.
+func (t *tx) ownedSequencesLocked(table, column string) []string {
+	var names []string
+	add := func(name, ownerTable, ownerColumn string) {
+		if ownerTable == table && (column == "" || ownerColumn == column) {
+			names = append(names, name)
 		}
 	}
-	seq.curValue = next
-	seq.curCalled = true
-	seq.meta.PersistedValue = next
-	seq.meta.IsCalled = true
-	return next, true, nil
+	ddl := t.ensureDDLState()
+	for name, seq := range ddl.shadowSequences {
+		add(name, seq.table, seq.column)
+	}
+	for name, meta := range t.conn.db.catalog.Sequences {
+		if ddl.shadowSequences[name] == nil && !ddl.droppedSequences[name] {
+			add(name, meta.OwnerTable, meta.OwnerColumn)
+		}
+	}
+	return names
 }
 
-func (d *txDDLState) setShadowSequenceValue(name string, value int64, isCalled bool) (int64, bool, error) {
-	if d == nil {
-		return 0, false, nil
-	}
-	name = normalizeSequenceName(name)
-	if d.droppedSequences[name] {
-		return 0, true, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
-	}
-	seq, ok := d.shadowSequences[name]
-	if !ok || seq == nil {
-		return 0, false, nil
-	}
-	seq.mu.Lock()
-	defer seq.mu.Unlock()
-	if value < seq.meta.MinValue || value > seq.meta.MaxValue {
-		return 0, true, fmt.Errorf("%w: setval: value %d is out of bounds for sequence %q (%d..%d)", ErrSequenceValueOutOfRange, value, seq.name, seq.meta.MinValue, seq.meta.MaxValue)
-	}
-	seq.curValue = value
-	seq.curCalled = isCalled
-	seq.meta.PersistedValue = value
-	seq.meta.IsCalled = isCalled
-	return value, true, nil
+func (t *tx) createSequenceLocked(name string, state sequence.State) {
+	t.putSequenceLocked(newLocalSequence(name, state))
 }
 
-func (d *txDDLState) shadowSequenceExists(name string) (exists bool, handled bool) {
-	if d == nil {
-		return false, false
+// putSequenceLocked adds a sequence the transaction made.
+func (t *tx) putSequenceLocked(seq *localSequence) {
+	name := seq.Name()
+	t.recordBaseSequenceLocked(name)
+	ddl := t.ensureDDLState()
+	delete(ddl.droppedSequences, name)
+	ddl.shadowSequences[name] = seq
+}
+
+func (t *tx) dropSequenceLocked(name string) {
+	t.recordBaseSequenceLocked(name)
+	ddl := t.ensureDDLState()
+	delete(ddl.shadowSequences, name)
+	ddl.droppedSequences[name] = true
+}
+
+// alterSequenceLocked gives the transaction its own altered copy of a
+// sequence. The commit makes it the live one if nobody drew from that since.
+func (t *tx) alterSequenceLocked(name string, change func(sequence.State) (sequence.State, error)) error {
+	seq := t.sequenceLocked(name)
+	if seq == nil {
+		return fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
 	}
-	name = normalizeSequenceName(name)
-	if d.droppedSequences[name] {
-		return false, true
+	at := seq.Position()
+	at.OwnerTable, at.OwnerColumn = seq.table, seq.column
+	next, err := change(at)
+	if err != nil {
+		return err
 	}
-	if _, ok := d.shadowSequences[name]; ok {
-		return true, true
+	t.recordBaseSequenceLocked(name)
+	ddl := t.ensureDDLState()
+	if seq.Sequence == t.conn.db.sequence(name) {
+		base := ddl.baseSequences[name]
+		base.altered, base.last, base.called = true, at.Last, at.Called
+		ddl.baseSequences[name] = base
 	}
-	return false, false
+	ddl.shadowSequences[name] = seq.with(next)
+	return nil
 }
 
 // --- Atomic Commit of Transactional DDL + DML under d.mu.Lock() ---
@@ -3354,8 +3057,23 @@ func (t *tx) commitWithDDL() error {
 			}
 			continue
 		}
-		if curSeq == nil || curSeq.Generation != baseSeq.generation {
+		if curSeq == nil || curSeq.Version != baseSeq.version {
 			return fmt.Errorf("%w: sequence %q was modified concurrently", ErrTransactionConflict, name)
+		}
+	}
+	// Draws from an altered sequence wait until the commit is through.
+	for name, shadow := range ddl.shadowSequences {
+		base, live := ddl.baseSequences[name], d.sequence(name)
+		if !base.altered || live == nil || shadow.Sequence == live {
+			continue
+		}
+		if id, _ := shadow.ID(); !live.Is(id) {
+			continue // dropped and created again after the ALTER
+		}
+		live.Lock()
+		defer live.Unlock()
+		if at := live.Position(); at.Last != base.last || at.Called != base.called {
+			return fmt.Errorf("%w: sequence %q was advanced concurrently", ErrTransactionConflict, name)
 		}
 	}
 
@@ -3786,53 +3504,22 @@ func (t *tx) commitWithDDL() error {
 	}
 
 	// Apply sequences into d.catalog.Sequences.
-	type committedSeqUpdate struct {
-		name      string
-		meta      sequenceMeta
-		curValue  int64
-		curCalled bool
-	}
-	var seqUpdates []committedSeqUpdate
 	var droppedSeqNames []string
-	if hasSeqChanges {
-		if d.catalog.Sequences == nil {
-			d.catalog.Sequences = make(map[string]*sequenceMeta)
+	for seqName := range ddl.droppedSequences {
+		if ddl.shadowSequences[seqName] == nil && d.catalog.Sequences[seqName] != nil {
+			delete(d.catalog.Sequences, seqName)
+			droppedSeqNames = append(droppedSeqNames, seqName)
 		}
-		for seqName := range ddl.droppedSequences {
-			if _, stillShadow := ddl.shadowSequences[seqName]; stillShadow {
-				continue
-			}
-			if _, existed := d.catalog.Sequences[seqName]; existed {
-				delete(d.catalog.Sequences, seqName)
-				droppedSeqNames = append(droppedSeqNames, seqName)
-			}
+	}
+	for seqName, shadow := range ddl.shadowSequences {
+		state := shadow.Position()
+		if shadow.Sequence == d.sequence(seqName) {
+			state = *d.catalog.Sequences[seqName]
+		} else {
+			state.Version = sequence.NewID()
 		}
-		shadowSeqNames := make([]string, 0, len(ddl.shadowSequences))
-		for seqName := range ddl.shadowSequences {
-			shadowSeqNames = append(shadowSeqNames, seqName)
-		}
-		slices.Sort(shadowSeqNames)
-		for _, seqName := range shadowSeqNames {
-			rt := ddl.shadowSequences[seqName]
-			if rt == nil {
-				continue
-			}
-			d.seqGen++
-			rt.mu.Lock()
-			metaCopy := rt.meta
-			metaCopy.Generation = d.seqGen
-			metaCopy.PersistedValue = rt.curValue
-			metaCopy.IsCalled = rt.curCalled
-			curVal := rt.curValue
-			curCalled := rt.curCalled
-			rt.mu.Unlock()
-			metaPtr := new(sequenceMeta)
-			*metaPtr = metaCopy
-			d.catalog.Sequences[seqName] = metaPtr
-			seqUpdates = append(seqUpdates, committedSeqUpdate{
-				name: seqName, meta: metaCopy, curValue: curVal, curCalled: curCalled,
-			})
-		}
+		state.OwnerTable, state.OwnerColumn = shadow.table, shadow.column
+		d.catalog.Sequences[seqName] = &state
 	}
 
 	// 8. Atomically persist the entire catalog cut!
@@ -3852,44 +3539,18 @@ func (t *tx) commitWithDDL() error {
 		return errors.Join(persistErr, rErr)
 	}
 
-	// Update live runtime sequence map & persisted sequence state file.
-	if len(droppedSeqNames) > 0 || len(seqUpdates) > 0 {
-		d.seqMu.Lock()
-		if d.sequences == nil {
-			d.sequences = make(map[string]*runtimeSequence)
-		}
-		for _, seqName := range droppedSeqNames {
-			if rt, ok := d.sequences[seqName]; ok {
-				rt.mu.Lock()
-				rt.dropped = true
-				rt.mu.Unlock()
-				delete(d.sequences, seqName)
+	_ = d.retireSequences(droppedSeqNames)
+	for seqName, shadow := range ddl.shadowSequences {
+		live, state := d.sequence(seqName), d.catalog.Sequences[seqName]
+		switch {
+		case shadow.Sequence == live:
+		case ddl.baseSequences[seqName].altered && live != nil && live.Is(state.ID):
+			live.Reset(*state)
+		default:
+			if live != nil {
+				_ = d.retireSequences([]string{seqName})
 			}
-		}
-		for _, upd := range seqUpdates {
-			if rt, ok := d.sequences[upd.name]; ok {
-				rt.mu.Lock()
-				rt.meta = upd.meta
-				rt.curValue = upd.curValue
-				rt.curCalled = upd.curCalled
-				rt.logRemaining = 0
-				rt.dropped = false
-				rt.mu.Unlock()
-			} else {
-				d.sequences[upd.name] = &runtimeSequence{
-					name:      upd.name,
-					meta:      upd.meta,
-					curValue:  upd.curValue,
-					curCalled: upd.curCalled,
-				}
-			}
-		}
-		d.seqMu.Unlock()
-		if len(droppedSeqNames) > 0 {
-			_ = d.deletePersistedSequenceEntries(droppedSeqNames)
-		}
-		for _, upd := range seqUpdates {
-			_ = d.persistSequenceEntry(upd.name, upd.curValue, upd.curCalled, upd.meta.Generation)
+			d.installSequence(seqName, *state)
 		}
 	}
 

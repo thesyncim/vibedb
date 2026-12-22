@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/ext"
+	"github.com/thesyncim/vibedb/internal/sequence"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -40,15 +41,16 @@ type InsertRows struct {
 
 // InsertRows prepares rows of one INSERT into c's table. A nil c has no
 // rules; rows are only canonicalized and bounded. tape is validation scratch
-// the caller may keep across statements; nil allocates one.
-func (c *ClusterTableConstraints) InsertRows(overriding sqlast.InsertOverriding, env ExprEnv, maxDocumentBytes int, tape *[]vibejson.IndexEntry) InsertRows {
+// the caller may keep across statements; nil allocates one. rows is how many
+// there will be, or 0 if that is not known.
+func (c *ClusterTableConstraints) InsertRows(rows int, overriding sqlast.InsertOverriding, env ExprEnv, maxDocumentBytes int, tape *[]vibejson.IndexEntry) InsertRows {
 	if c == nil {
 		return InsertRows{maxBytes: maxDocumentBytes, tape: tape}
 	}
-	return newInsertRows(c.meta, c.schema, overriding, c.resolveSequenceProvider(env), maxDocumentBytes, tape)
+	return newInsertRows(rows, c.meta, c.schema, overriding, c.resolveSequenceProvider(env), maxDocumentBytes, tape)
 }
 
-func newInsertRows(meta *tableMeta, schema *store.Schema, overriding sqlast.InsertOverriding, env ExprEnv, maxDocumentBytes int, tape *[]vibejson.IndexEntry) InsertRows {
+func newInsertRows(rows int, meta *tableMeta, schema *store.Schema, overriding sqlast.InsertOverriding, env ExprEnv, maxDocumentBytes int, tape *[]vibejson.IndexEntry) InsertRows {
 	r := InsertRows{
 		meta: meta, schema: schema, maxBytes: maxDocumentBytes, overriding: overriding, env: env,
 		tape: tape,
@@ -58,14 +60,21 @@ func newInsertRows(meta *tableMeta, schema *store.Schema, overriding sqlast.Inse
 	}
 	if r.completes {
 		r.extensions, r.functions = env.runtime()
+		if rows > 1 && meta.drawsSequence() {
+			if session, ok := env.Sequences.(rowExpecter); ok {
+				session.ExpectRows(rows)
+			}
+		}
 	}
 	return r
 }
 
 // runtime returns the extensions and SQL functions expressions may call.
 func (env ExprEnv) runtime() (*ext.Manager, *wasmFuncRegistry) {
-	if session, ok := env.Sequences.(*connSeqSession); ok && session.db != nil {
-		return session.db.extensions, session.db.wasmFuncs
+	if session, ok := env.Sequences.(*sequence.Session); ok {
+		if source, ok := session.Source.(connSequences); ok && source.db != nil {
+			return source.db.extensions, source.db.wasmFuncs
+		}
 	}
 	return nil, nil
 }

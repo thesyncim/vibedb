@@ -227,7 +227,7 @@ func (t *tempTable) publishFKs(key string) {
 }
 
 func (c *conn) memoryFKPlan() *fkMutationPlan {
-	p := newFKMutationPlan(nil, nil, c.exprEnv(c.activeSeqProvider()))
+	p := newFKMutationPlan(nil, nil, c.exprEnv())
 	p.bindMemorySchema(c.temps)
 	p.memoryConn = c
 	p.memory = c.temps

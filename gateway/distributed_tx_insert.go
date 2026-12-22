@@ -90,12 +90,12 @@ func (s *DistributedTxSession) execInsertRows(
 		}
 	}
 
-	env := driver.ExprEnv{Sequences: s.executor.clusterIDGen(), Clock: sqlClockFrom(ctx)}
+	env := sqlExprEnv(ctx, s.executor.clusterIDGen())
 	var docs [][]byte
 	plain := !insert.HasConflictAction()
 	scratch := insertBuffers.Get().(*distributedInsertBuffer)
 	defer scratch.release()
-	rows := constraints.InsertRows(insert.Overriding, env, maxDocBytes, &scratch.tape)
+	rows := constraints.InsertRows(len(insert.Rows), insert.Overriding, env, maxDocBytes, &scratch.tape)
 	// refused is the first row that broke NOT NULL or CHECK. Rows before it
 	// still look for duplicate keys, which are reported first.
 	var refused error
@@ -631,8 +631,8 @@ func (s *DistributedTxSession) materializeInteractiveInsertSelectDocs(
 		rowDocBuf []byte
 		rowNum    int
 	)
-	rows := constraints.InsertRows(insert.Overriding,
-		driver.ExprEnv{Sequences: s.executor.clusterIDGen(), Clock: sqlClockFrom(ctx)}, maxDocBytes, nil)
+	rows := constraints.InsertRows(len(insert.Rows), insert.Overriding,
+		sqlExprEnv(ctx, s.executor.clusterIDGen()), maxDocBytes, nil)
 	for cursor.Next() {
 		var raw []byte
 		if len(colKeyJSON) > 0 {

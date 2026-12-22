@@ -729,20 +729,12 @@ func (d *database) dropOwnedColumnSequencesLocked(tableName, colName string) err
 			for name, meta := range saved {
 				d.catalog.Sequences[name] = meta
 			}
+		} else {
+			_ = d.retireSequences(dropped)
 		}
 		return err
 	}
-	d.seqMu.Lock()
-	for _, name := range dropped {
-		if rt, ok := d.sequences[name]; ok {
-			rt.mu.Lock()
-			rt.dropped = true
-			rt.mu.Unlock()
-			delete(d.sequences, name)
-		}
-	}
-	d.seqMu.Unlock()
-	_ = d.deletePersistedSequenceEntries(dropped)
+	_ = d.retireSequences(dropped)
 	return nil
 }
 
@@ -769,11 +761,9 @@ func (d *database) updateRenamedColumnMetadataLocked(
 			}
 		}
 	}
-	var updatedSeqs []string
-	for name, meta := range d.catalog.Sequences {
+	for _, meta := range d.catalog.Sequences {
 		if meta != nil && meta.OwnerTable == tableName && meta.OwnerColumn == oldColName {
 			meta.OwnerColumn = newColName
-			updatedSeqs = append(updatedSeqs, name)
 			changed = true
 		}
 	}
@@ -806,17 +796,6 @@ func (d *database) updateRenamedColumnMetadataLocked(
 	}
 	if _, err := d.persistCatalogLocked(); err != nil {
 		return err
-	}
-	if len(updatedSeqs) > 0 {
-		d.seqMu.RLock()
-		for _, name := range updatedSeqs {
-			if rt, ok := d.sequences[name]; ok {
-				rt.mu.Lock()
-				rt.meta.OwnerColumn = newColName
-				rt.mu.Unlock()
-			}
-		}
-		d.seqMu.RUnlock()
 	}
 	d.advanceLayoutEpochLocked()
 	return nil

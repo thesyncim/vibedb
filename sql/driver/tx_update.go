@@ -73,7 +73,7 @@ func (t *tx) stageUpdate(ctx context.Context, m *txStatement, args []any) error 
 			}
 			document, err := materializeColumnAssignmentsWithMeta(
 				statement, &t.conn.exec, scratch, assignments, args,
-				limits.MaxDocumentBytes, updateMeta, t.conn.exprEnv(&t.conn.seqSession),
+				limits.MaxDocumentBytes, updateMeta, t.conn.exprEnv(),
 			)
 			if err != nil {
 				t.conn.pointRaw = scratch

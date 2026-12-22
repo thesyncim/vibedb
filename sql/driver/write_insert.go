@@ -122,7 +122,7 @@ func (c *conn) insertLocked(
 	}
 	c.insertKeyRaw = c.insertKeyRaw[:0]
 	inserts := valuesInsert{
-		rows:      newInsertRows(t.meta, t.schema, tree.Overriding, c.exprEnv(&c.seqSession), limits.MaxDocumentBytes, &c.insertTape),
+		rows:      newInsertRows(len(tree.Rows), t.meta, t.schema, tree.Overriding, c.exprEnv(), limits.MaxDocumentBytes, &c.insertTape),
 		statement: statement, insert: tree, args: args,
 		primary: t.primary, primaries: t.primaries, maxKeyBytes: limits.MaxKeyBytes,
 		rawValidated: c.argsRawValidated, storeChecksTypes: !tree.HasConflictAction(),

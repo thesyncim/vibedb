@@ -144,8 +144,7 @@ type tempCatalogSnapshot struct {
 	views          map[string]*viewMeta
 	propertyGraphs map[string]*propertyGraph
 	tables         map[string]*tempTable
-	sequences      map[string]*tempSeqState
-	seqGen         uint64
+	sequences      map[string]*localSequence
 }
 
 type tempSavepointFrame struct {
@@ -167,8 +166,7 @@ type tempCatalog struct {
 	views           map[string]*viewMeta
 	propertyGraphs  map[string]*propertyGraph
 	tables          map[string]*tempTable
-	sequences       map[string]*tempSeqState
-	seqGen          uint64
+	sequences       map[string]*localSequence
 	epoch           uint64
 	inTx            bool
 	txReadOnly      bool
@@ -177,17 +175,12 @@ type tempCatalog struct {
 	savepoints      []tempSavepointFrame
 	// The ordinary CALL opens one mark. Nesting grows the slice as usual.
 	firstMark [1]tempSavepointFrame
-
-	seqMu   sync.Mutex
-	currval map[string]int64
-	hasLast bool
-	lastval int64
 }
 
 func newTempCatalog() *tempCatalog {
 	return &tempCatalog{
 		tables:    make(map[string]*tempTable),
-		sequences: make(map[string]*tempSeqState),
+		sequences: make(map[string]*localSequence),
 		epoch:     1,
 	}
 }
@@ -197,17 +190,12 @@ func (tc *tempCatalog) snapshot() tempCatalogSnapshot {
 	for k, v := range tc.tables {
 		tables[k] = v.clone()
 	}
-	seqs := make(map[string]*tempSeqState, len(tc.sequences))
-	for k, v := range tc.sequences {
-		seqs[k] = v.clone()
-	}
 	return tempCatalogSnapshot{
 		extensions:     tc.extensions,
 		views:          maps.Clone(tc.views),
 		propertyGraphs: maps.Clone(tc.propertyGraphs),
 		tables:         tables,
-		sequences:      seqs,
-		seqGen:         tc.seqGen,
+		sequences:      maps.Clone(tc.sequences),
 	}
 }
 
@@ -220,11 +208,7 @@ func (tc *tempCatalog) restore(snap tempCatalogSnapshot) {
 	for k, v := range snap.tables {
 		tc.tables[k] = v.clone()
 	}
-	tc.sequences = make(map[string]*tempSeqState, len(snap.sequences))
-	for k, v := range snap.sequences {
-		tc.sequences[k] = v.clone()
-	}
-	tc.seqGen = snap.seqGen
+	tc.sequences = maps.Clone(snap.sequences)
 	tc.epoch++
 }
 
@@ -239,8 +223,8 @@ func (tc *tempCatalog) beginTx(readOnly bool) {
 	tc.savepoints = tc.savepoints[:0]
 }
 
-// Memory transactions own the connection until commit or rollback. With no
-// sequences, reads and DELETE misses cannot mutate the catalog. Leave the
+// Memory transactions own the connection until commit or rollback. Reads,
+// DELETE misses and nextval cannot mutate the catalog. Leave the
 // rollback image absent until the first write. Even an empty
 // snapshot owns a non-nil tables map, so no additional flag is needed.
 func (tc *tempCatalog) beginMemoryTx(readOnly bool) {
@@ -248,9 +232,6 @@ func (tc *tempCatalog) beginMemoryTx(readOnly bool) {
 	tc.txReadOnly = readOnly
 	tc.local = localSettings{}
 	tc.savepoints = tc.savepoints[:0]
-	if len(tc.sequences) != 0 {
-		tc.beforeWrite()
-	}
 }
 
 func (tc *tempCatalog) beforeWrite() {
@@ -446,7 +427,7 @@ func (tc *tempCatalog) dropTableMetadata(name string) {
 	}
 	delete(tc.tables, name)
 	for seqName, seq := range tc.sequences {
-		if seq != nil && seq.meta.OwnerTable == name {
+		if seq.table == name {
 			delete(tc.sequences, seqName)
 		}
 	}
@@ -472,29 +453,13 @@ func (tc *tempCatalog) discardAll() {
 	}
 	tc.inTx = false
 	tc.txReadOnly = false
-	tc.seqMu.Lock()
-	clear(tc.currval)
-	tc.hasLast = false
-	tc.lastval = 0
-	tc.seqMu.Unlock()
 	tc.epoch++
 }
 
-func (tc *tempCatalog) allocateOwnedSequenceName(tableName, colName string, pending map[string]*tempSeqState) string {
-	base := tableName + "_" + colName + "_seq"
-	if tc.sequences[base] == nil && tc.tables[base] == nil && tc.views[base] == nil {
-		if _, p := pending[base]; !p {
-			return base
-		}
-	}
-	for i := 1; ; i++ {
-		cand := fmt.Sprintf("%s%d", base, i)
-		if tc.sequences[cand] == nil && tc.tables[cand] == nil && tc.views[cand] == nil {
-			if _, p := pending[cand]; !p {
-				return cand
-			}
-		}
-	}
+func (tc *tempCatalog) allocateOwnedSequenceName(table, column string, pending map[string]*localSequence) string {
+	return columnSequenceName(table, column, func(name string) bool {
+		return pending[name] != nil || tc.sequences[name] != nil || tc.tables[name] != nil || tc.views[name] != nil
+	})
 }
 
 func stripPGTempPrefix(name string) (bare string, explicitTemp bool) {
@@ -526,8 +491,6 @@ func (tc *tempCatalog) tableInfos() []TableInfo {
 	return out
 }
 
-var _ query.SequenceProvider = (*tempSeqProvider)(nil)
-
 // ensureTemps lazily initializes the session's in-memory temporary catalog.
 // If called mid-transaction (after BEGIN or SAVEPOINT), it synchronizes the
 // transaction base and any active savepoint marks so ROLLBACK / ROLLBACK TO
@@ -535,7 +498,6 @@ var _ query.SequenceProvider = (*tempSeqProvider)(nil)
 func (c *conn) ensureTemps() *tempCatalog {
 	if c.temps == nil {
 		c.temps = newTempCatalog()
-		c.exec.Options.Sequences = &tempSeqProvider{conn: c}
 		if c.tx != nil && !c.tx.done {
 			c.temps.beginTx(c.tx.readOnly)
 			for i := range c.tx.savepoints {
@@ -615,19 +577,6 @@ func (c *conn) isReadOnlyTx() bool {
 		return c.tx.refusesWrites()
 	}
 	return c.temps != nil && c.temps.inTx && c.temps.txReadOnly
-}
-
-func (c *conn) activeSeqProvider() query.SequenceProvider {
-	if c != nil && c.temps != nil {
-		if provider, ok := c.exec.Options.Sequences.(*tempSeqProvider); ok && provider != nil && provider.conn == c {
-			return provider
-		}
-		return &tempSeqProvider{conn: c}
-	}
-	if c != nil && c.db != nil {
-		return &c.seqSession
-	}
-	return nil
 }
 
 // classifyTempStatement inspects tree to determine whether it is a temp-target
@@ -1211,7 +1160,7 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 		checkNames = append(checkNames, cname)
 	}
 
-	var createdSeqs map[string]*tempSeqState
+	var createdSeqs map[string]*localSequence
 	if schemaMetaVal != nil {
 		defaultByPath := make(map[string]string)
 		identityByPath := make(map[string]string)
@@ -1237,31 +1186,14 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 				}
 				if col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone {
 					if createdSeqs == nil {
-						createdSeqs = make(map[string]*tempSeqState)
+						createdSeqs = make(map[string]*localSequence)
 					}
 					seqName := tc.allocateOwnedSequenceName(name, colName, createdSeqs)
-					tc.seqGen++
-					var seqOpts sqlast.SequenceOptions
-					defaultDT := "BIGINT"
-					if col.Serial != sqlast.SerialNone {
-						defaultDT = serialDefaultDataType(col.Serial)
-					} else if col.IdentityOptions != nil {
-						seqOpts = *col.IdentityOptions
+					state, err := columnSequence(col.Serial, col.IdentityOptions, name, colName)
+					if err != nil {
+						return nil, err
 					}
-					seqMeta, seqErr := buildSequenceMetaFromOptions(
-						seqName, seqOpts, defaultDT, name, colName, tc.seqGen,
-					)
-					if seqErr != nil {
-						return nil, seqErr
-					}
-					createdSeqs[seqName] = &tempSeqState{
-						meta:      *seqMeta,
-						curValue:  seqMeta.Start,
-						curCalled: false,
-					}
-					if c.memory != nil {
-						createdSeqs[seqName].memory = &memorySequenceSession{name: seqName}
-					}
+					createdSeqs[seqName] = newLocalSequence(seqName, state)
 					identitySeqByPath[colPath] = seqName
 					if col.Serial != sqlast.SerialNone {
 						defaultByPath[colPath] = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
@@ -1587,10 +1519,12 @@ func (c *conn) execTruncateTempTables(ctx context.Context, trunc *sqlast.Truncat
 		tbl.truncateRows()
 		if trunc.RestartIdentity && c.temps != nil {
 			for seqName, seq := range c.temps.sequences {
-				if seq != nil && seq.meta.OwnerTable == bareNames[i] {
-					updated := *seq
-					updated.curValue, updated.curCalled = seq.meta.Start, false
-					c.temps.sequences[seqName] = &updated
+				if seq.table == bareNames[i] {
+					state, err := restartSequence(seq.Position())
+					if err != nil {
+						return nil, err
+					}
+					c.temps.sequences[seqName] = seq.with(state)
 				}
 			}
 		}
@@ -1797,14 +1731,13 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		next.meta.Schema = schemaMetaFrom(schema)
 		preserveSchemaFieldMetadata(next.meta.Schema, prevMeta)
 		next.schema = schema
-		added, err := newAddedColumn(&alt.Column, c.exprEnv(c.activeSeqProvider()))
+		added, err := newAddedColumn(&alt.Column, c.exprEnv())
 		if err != nil {
 			return nil, err
 		}
 		if added.ownsSequence() {
 			sequence := c.temps.allocateOwnedSequenceName(bare, added.key, nil)
-			c.temps.seqGen++
-			if err := added.newSequence(sequence, bare, c.temps.seqGen); err != nil {
+			if err := added.newSequence(sequence, bare); err != nil {
 				return nil, err
 			}
 		}
@@ -1824,15 +1757,8 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 				return nil, err
 			}
 		}
-		if sequence := added.sequence; sequence != nil {
-			state := &tempSeqState{meta: sequence.meta, curValue: sequence.curValue, curCalled: sequence.curCalled}
-			if c.memory != nil {
-				state.memory = &memorySequenceSession{name: sequence.name}
-			}
-			if c.temps.sequences == nil {
-				c.temps.sequences = make(map[string]*tempSeqState)
-			}
-			c.temps.sequences[sequence.name] = state
+		if added.sequence != nil {
+			c.temps.sequences[added.sequence.Name()] = added.sequence
 		}
 
 	case sqlast.AlterDropColumn:
@@ -2011,10 +1937,10 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		next.name = newName
 		delete(c.temps.tables, bare)
 		for seqName, seq := range c.temps.sequences {
-			if seq != nil && seq.meta.OwnerTable == bare {
-				updated := *seq
-				updated.meta.OwnerTable = newName
-				c.temps.sequences[seqName] = &updated
+			if seq.table == bare {
+				renamed := *seq
+				renamed.table = newName
+				c.temps.sequences[seqName] = &renamed
 			}
 		}
 		c.temps.tables[newName] = next
@@ -2237,6 +2163,8 @@ func NewTempSession() *Session {
 			Workers: driverQueryWorkers,
 		}},
 	}
+	cn.sequences.Source = connSequences{cn}
+	cn.exec.Options.Sequences = &cn.sequences
 	cn.ensureTemps()
 	return &Session{
 		conn:  cn,

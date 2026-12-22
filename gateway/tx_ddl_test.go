@@ -573,9 +573,10 @@ func TestTxDDLClusterViewsAndSequencesCommitRollbackAndSavepoint(t *testing.T) {
 	authority := serviceauthz.Authority{Generation: 1}
 	authority.Node[0] = 1
 	backend := &PostgreSQLBackend{
-		Executor:  executor,
-		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return authority, nil },
-		DDLBatch:  func(context.Context, serviceauthz.Authority, uint64, []string) error { return nil },
+		Executor:       executor,
+		ProcedureStore: new(procedureTestStore),
+		Authorize:      func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return authority, nil },
+		DDLBatch:       func(context.Context, serviceauthz.Authority, uint64, []string) error { return nil },
 	}
 	s, err := backend.NewSession(ctx, pgwire.SessionIdentity{})
 	if err != nil {

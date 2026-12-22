@@ -1108,7 +1108,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 						updatedDoc, matched, matErr := materializeInteractiveConflictUpdate(
 							statement.assignmentExpression, statement.updateExec, insert.OnConflictUpdate,
 							oldDocument, document, statement.conflictArgs, int(statement.profile.MaxDocumentBytes),
-							constraints, sqldriver.ExprEnv{Sequences: executor.clusterIDGen(), Clock: sqlClockFrom(ctx)},
+							constraints, sqlExprEnv(ctx, executor.clusterIDGen()),
 						)
 						if matErr != nil {
 							return nil, true, matErr
@@ -1193,7 +1193,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 								statement.assignmentExpression, statement.updateExec,
 								oldDocument, statement.bound.updateArgs,
 								int(statement.profile.MaxDocumentBytes),
-								constraints, sqldriver.ExprEnv{Sequences: executor.clusterIDGen(), Clock: sqlClockFrom(ctx)},
+								constraints, sqlExprEnv(ctx, executor.clusterIDGen()),
 							)
 							if err == nil && constraints.HasGenerated() {
 								document, err = constraints.ApplyGenerated(document, int(statement.profile.MaxDocumentBytes))
@@ -1208,7 +1208,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 							document, err = sqldriver.ApplyColumnAssignmentsWithDefaults(
 								oldDocument, statement.bound.updateAssignments,
 								statement.bound.updateArgs, int(statement.profile.MaxDocumentBytes),
-								constraints, sqldriver.ExprEnv{Sequences: executor.clusterIDGen(), Clock: sqlClockFrom(ctx)},
+								constraints, sqlExprEnv(ctx, executor.clusterIDGen()),
 							)
 							if err == nil && constraints.HasGenerated() {
 								document, err = constraints.ApplyGenerated(document, int(statement.profile.MaxDocumentBytes))
