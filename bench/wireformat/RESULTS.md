@@ -239,43 +239,65 @@ the decoder makes that back on orders6, wide12 and jsondoc.
 
 # String compression
 
-Text columns of a shard reply may code a section with a table of up to 255
-symbols of one to eight bytes, trained on a sample of that section
-(internal/colwire/symbols.go). Strings that are one number between constant
-text, such as user17@example.com, are sent as the text once and the numbers as
-integers (number.go).
+A text column of a shard reply may code a section with a table of up to 255
+symbols of one to eight bytes (internal/colwire/symbols.go). The table is
+trained on a sample and serves the column's later batches of the same stream
+while it fits. A column takes symbols when its section is at least 32 KiB and
+every code saves a byte and a half; the work is per code, so other text would
+cost the shard too much for what it saves. Strings that are one number between
+constant text, such as user17@example.com, are sent as the text once and the
+numbers as integers (number.go).
 
-B/row at 4,096 rows. "whole+LZ4" is LZ4 over the finished batch, which replies
-do not use.
+## Shard cost
 
-| shape | JSON | without | numbers only | numbers and symbols | whole+LZ4 | JSON / result |
-|---|---|---|---|---|---|---|
-| orders6 | 94.0 | 23.04 | 23.04 | 10.79 | 10.18 | 8.7x |
-| wide12 | 191.5 | 66.14 | 46.10 | 20.39 | 19.94 | 9.4x |
-| jsondoc, as text | 127.2 | 105.48 | 105.48 | 31.23 | 23.59 | 4.1x |
-| text3 | 197.0 | 180.63 | 180.63 | 97.35 | 88.33 | 2.0x |
-| events7 | 69.3 | 7.39 | 7.39 | 7.39 | 7.42 | 9.4x |
+Stored rows to reply bytes, 4,096 rows, CPU cycles per row: median and range of
+five alternating passes, load average 180-280. JSON is commit c39dc149b.
+
+| shape | JSON | without symbols | with | JSON / with | B/row JSON | without | with |
+|---|---|---|---|---|---|---|---|
+| ints3 | 765 (559-906) | 45 (33-61) | 37 (36-50) | 20.7x | 29.8 | 3.4 | 3.4 |
+| events7 | 2,230 (2,092-2,801) | 274 (268-486) | 284 (263-395) | 7.9x | 69.3 | 7.4 | 7.4 |
+| jsondoc, as text | 5,202 (4,871-6,667) | 456 (443-663) | 924 (801-1,073) | 5.6x | 127.5 | 105.5 | 31.3 |
+| wide12 | 5,006 (3,994-5,463) | 1,164 (921-1,582) | 1,311 (1,174-1,631) | 3.8x | 191.6 | 66.2 | 19.8 |
+| orders6 | 2,878 (2,490-3,479) | 578 (534-896) | 794 (665-859) | 3.6x | 93.7 | 22.8 | 10.7 |
+| text3 | 2,239 (2,085-2,761) | 695 (676-969) | 1,342 (1,251-1,751) | 1.7x | 197.5 | 181.1 | 144.2 |
+
+The target is 4x. wide12, orders6 and text3 miss it with symbols on; wide12
+(4.3x) and orders6 (5.0x) meet it without them. text3 compresses its page
+addresses only. Its comments and random digits save 0.8 to 1.1 bytes a code;
+coding them too would send about 97 B/row for roughly what JSON costs.
 
 events7 is a numeric shape with realistic values: a sequential id, a skewed
 reference, a millisecond clock, small counts, a duration and an amount. Its
 generator produces 48.8 random bits a row, so no format can go below 6.10
-B/row, 11.4x smaller than JSON.
+B/row, 11.4x smaller than JSON; colwire sends 7.39, 9.4x smaller.
 
-Stored rows to reply bytes at the shard, CPU cycles per row, median of three
-alternating passes with the range in brackets, on a loaded machine. JSON is
-commit c39dc149b.
+## Sizes beside Arrow and ClickHouse
 
-| shape | rows | JSON | without symbols | with |
-|---|---|---|---|---|
-| orders6 | 4,096 | 2,573 (2,522-3,153) | 532 (518-745) | 933 (591-991) |
-| wide12 | 4,096 | 4,005 (3,990-4,286) | 945 (920-1,583) | 1,661 (1,201-2,033) |
-| jsondoc | 4,096 | 5,094 (4,885-5,841) | 568 (434-761) | 1,539 (1,252-1,643) |
-| text3 | 4,096 | 2,151 (2,117-2,211) | 863 (672-960) | 2,959 (2,263-3,437) |
-| events7 | 4,096 | 2,130 (2,092-2,149) | 407 (265-504) | 320 (276-426) |
-| orders6 | 32 | 3,155 (2,875-3,946) | 962 (868-1,442) | 1,187 (878-1,453) |
-| wide12 | 32 | 4,769 (4,664-6,030) | 1,643 (1,617-3,014) | 2,339 (1,662-2,614) |
+B/row of one 4,096-row batch, by TestWireFormatTable. "smaller" is colwire
+against that format. The table at the top of this file has the times, taken
+before string compression.
 
-text3, which is nothing but high-cardinality text, costs more cycles than JSON
-in every pass, for half the bytes. Sections under 32 KiB are never coded:
-training a table costs more than they save, so a 32-row reply changes only
-where the number layout applies.
+| shape | colwire | ClickHouse+LZ4 | smaller | Arrow+zstd | smaller | ClickHouse+zstd |
+|---|---|---|---|---|---|---|
+| ints3 | 3.38 | 11.64 | 71% | 5.37 | 37% | 5.79 |
+| events7 | 7.39 | 24.07 | 69% | 10.38 | 29% | 12.13 |
+| orders6 | 10.48 | 24.25 | 57% | 12.97 | 19% | 15.01 |
+| wide12 | 19.86 | 46.30 | 57% | 29.91 | 34% | 28.23 |
+| timestamps | 1.51 | 4.02 | 62% | 1.13 | -34% | 4.01 |
+| lowcard | 0.90 | 1.99 | 55% | 1.42 | 37% | 0.90 |
+| jsondoc, shredded | 8.59 | 37.85 | 77% | 26.09 | 67% | 23.74 |
+| jsondoc, as text | 30.20 | 37.85 | 20% | 26.09 | -16% | 23.74 |
+| text3 | 143.95 | 98.25 | -47% | 85.92 | -68% | 61.91 |
+
+The target is 40% smaller than both. Against ClickHouse+LZ4 every shape but
+text and documents sent as text meets it. Against Arrow+zstd only shredded
+documents do. Shard replies do not shred documents yet. Streams of 64 batches
+have not been measured.
+
+## One field of a compressed document
+
+A leaf of a shredded column is expanded when it is first read. Reading one text
+leaf of twenty takes 1,083 instructions a document, against 1,285 without
+compression and 4,735 when every leaf is expanded, for 238 B a document on the
+wire in place of 747.
