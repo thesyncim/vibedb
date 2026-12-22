@@ -1,0 +1,12 @@
+name: No runner
+# cancel-merged-pr-runs.yml calls this to join a concurrency group. Its only
+# job is skipped, so it never waits for a runner.
+on:
+  workflow_call:
+permissions: {}
+jobs:
+  skipped:
+    if: github.event_name == '' # never
+    runs-on: ubuntu-latest
+    steps:
+      - run: 'true'

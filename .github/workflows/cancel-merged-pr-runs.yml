@@ -1,47 +1,36 @@
 name: Cancel merged PR runs
 # A merge leaves the PR's own runs in the queue although main runs the same
-# workflows on the merged commit. Workflows that run only on pull requests
-# (bench-gate, clock faults, competitive evidence, hot split) are not listed
-# and finish.
+# workflows on the merged commit. Each job below joins the concurrency group of
+# one of those workflows for this PR, so GitHub cancels its unfinished run. No
+# job needs a runner, so this works however long the queue is. Workflows that
+# run only on pull requests (bench-gate, clock faults, competitive evidence,
+# hot split) are not listed and finish.
 on:
   pull_request:
     types: [closed]
-permissions:
-  actions: write
+permissions: {}
 jobs:
   cancel:
     if: >-
       github.event.pull_request.merged == true &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    env:
-      GH_TOKEN: ${{ github.token }}
-      REPO: ${{ github.repository }}
-      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
-    steps:
-      - name: Cancel this PR's unfinished runs of workflows that main also runs
-        shell: bash
-        run: |
-          set -euo pipefail
-          ids="$(gh api --paginate \
-            "repos/${REPO}/actions/runs?event=pull_request&head_sha=${HEAD_SHA}&per_page=100" \
-            --jq '.workflow_runs[]
-              | select(.event == "pull_request" and .status != "completed"
-                  and .head_sha == env.HEAD_SHA
-                  and .head_branch == env.HEAD_BRANCH and env.HEAD_BRANCH != "main"
-                  and .head_repository.full_name == env.REPO)
-              | select(.path | ltrimstr(".github/workflows/") | IN(
-                  "ci.yml", "docs.yml", "durable-rf3-external.yml",
-                  "durable-rf3-multirelation.yml", "fused-node-rf3.yml",
-                  "node-memory.yml", "restore-rf3-external.yml",
-                  "seamless-scale-in-out.yml", "snapshot-promotion.yml",
-                  "stale-read-rf3.yml", "wal-retention.yml"))
-              | .id')"
-          for id in ${ids}; do
-            # A run can finish between the listing and this call.
-            gh api --method POST "repos/${REPO}/actions/runs/${id}/cancel" >/dev/null \
-              && echo "cancelled ${id}" || echo "not cancelled ${id}"
-          done
+    strategy:
+      fail-fast: false
+      matrix:
+        group:
+          - ci-pull_request
+          - docs
+          - durable-rf3-external
+          - durable-rf3-multirelation
+          - fused-node-rf3
+          - node-memory
+          - restore-rf3-external
+          - seamless-scale-in-out
+          - snapshot-promotion
+          - stale-read-rf3
+          - wal-retention-pull_request
+    concurrency:
+      group: ${{ matrix.group }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    uses: ./.github/workflows/no-runner.yml
