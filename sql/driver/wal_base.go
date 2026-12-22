@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -54,6 +55,7 @@ type WALBasePreparation struct {
 	imageDigest        [sha256.Size]byte
 	binding            [sha256.Size]byte
 	encodedBytes       uint64
+	captureGeneration  uint64
 	scanPasses         uint8
 }
 
@@ -184,6 +186,7 @@ func (a *ReplicatedApply) CaptureWALBase(
 		core.mu.Unlock()
 		return nil, errors.Join(ErrWALBasePreparation, closeErr)
 	}
+	captureGeneration := core.captureGenerationLocked()
 	a.walBaseState = walBaseCaptureActive
 	core.mu.Unlock()
 	endSeal()
@@ -246,6 +249,9 @@ func (a *ReplicatedApply) CaptureWALBase(
 	if validationErr == nil {
 		validationErr = group.ValidateRetentionWitness(witness)
 	}
+	if validationErr == nil && a.machine.Applied() == applied && core.captureGenerationLocked() != captureGeneration {
+		validationErr = errWALBaseCaptureMoved
+	}
 	core.mu.RUnlock()
 	if validationErr != nil {
 		return nil, errors.Join(ErrWALBasePreparation, validationErr)
@@ -257,6 +263,7 @@ func (a *ReplicatedApply) CaptureWALBase(
 		artifactDigest:     manifest.Digest,
 		imageDigest:        manifest.ImageDigest,
 		encodedBytes:       manifest.EncodedBytes,
+		captureGeneration:  captureGeneration,
 		scanPasses:         1,
 	}
 	result.binding = bindWALBasePreparation(result.snapshotBaseDigest, result.retention)
@@ -311,6 +318,17 @@ func (a *ReplicatedApply) ValidateWALBasePreparation(
 		return errors.Join(ErrWALBasePreparation, err)
 	}
 	return nil
+}
+
+var errWALBaseCaptureMoved = errors.New("vibedb: a schema change wrote its capture rows after the checkpoint's cut")
+
+// captureGenerationLocked identifies the content of the capture table. A
+// schema build changes it without moving Applied.
+func (d *database) captureGenerationLocked() uint64 {
+	if d.replicatedCaptureTable == nil {
+		return 0
+	}
+	return d.replicatedCaptureTable.Generation()
 }
 
 func (a *ReplicatedApply) openWALBasePreparation(
@@ -397,6 +415,10 @@ func (a *ReplicatedApply) PublishWALGenerationSelection(
 		core.mu.Unlock()
 		return ErrWALBasePreparation
 	}
+	if core.captureGenerationLocked() != preparation.captureGeneration {
+		core.mu.Unlock()
+		return errors.Join(ErrWALBasePreparation, errWALBaseCaptureMoved)
+	}
 	a.walBaseState = walBaseSelectActive
 	core.mu.Unlock()
 	selectionIdentity, selectionErr := wal.PublishGenerationSelection(builder)
@@ -406,6 +428,7 @@ func (a *ReplicatedApply) PublishWALGenerationSelection(
 		a.walBasePending = selectionIdentity
 	} else {
 		a.walBaseState = walBaseIdle
+		a.wakeWALBaseWaitersLocked()
 	}
 	core.mu.Unlock()
 	return selectionErr
@@ -574,8 +597,41 @@ func (a *ReplicatedApply) CompleteGenerationActivation(
 	) {
 		a.walBaseState = walBaseIdle
 		a.walBasePending = raftstore.GenerationActivationIdentity{}
+		a.wakeWALBaseWaitersLocked()
 	}
 	core.mu.Unlock()
+}
+
+func (a *ReplicatedApply) wakeWALBaseWaitersLocked() {
+	if a.walBaseSettled != nil {
+		close(a.walBaseSettled)
+		a.walBaseSettled = nil
+	}
+}
+
+// awaitWALBaseSettledLocked releases the database lock until no selected base
+// awaits its settlement. The settlement still compares the capture table, so
+// nothing may write to that in between.
+func (a *ReplicatedApply) awaitWALBaseSettledLocked(ctx context.Context) error {
+	for a.walBaseState >= walBaseSelectActive {
+		if a.walBaseSettled == nil {
+			a.walBaseSettled = make(chan struct{})
+		}
+		settled := a.walBaseSettled
+		a.database.mu.Unlock()
+		select {
+		case <-settled:
+		case <-ctx.Done():
+		}
+		a.database.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := a.checkLocked(); err != nil {
+			return err
+		}
+	}
+	return a.checkActivationBaseLocked()
 }
 
 func bindWALBasePreparation(

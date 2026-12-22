@@ -42,7 +42,9 @@ type ProgressMetrics struct {
 	// starts. It receives one callback per transfer RawNode admitted, when the
 	// owner answers it. It runs synchronously on the owner lane under the same
 	// bounded-local-work rule as ProposalFailure.
-	LeaderTransferSettled           func(LeaderTransferReport)
+	LeaderTransferSettled func(LeaderTransferReport)
+	// Leaders is optional and must be set before the owner starts.
+	Leaders                         *LeaderWatch
 	proposalFailureSeen             atomic.Uint64
 	proposalBatches                 atomic.Uint64
 	proposalCommands                atomic.Uint64

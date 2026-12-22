@@ -36,9 +36,8 @@ func TestSchemaJobCancelledMiddleWaiter(t *testing.T) {
 			t.Fatal("lost successor")
 		}
 		j.leave()
-		if !q.startRecovery() {
+		if len(q.tails) != 0 {
 			t.Fatal("leaked queue")
 		}
-		q.endRecovery()
 	})
 }

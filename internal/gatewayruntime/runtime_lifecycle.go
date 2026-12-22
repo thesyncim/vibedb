@@ -398,6 +398,7 @@ func (runtime *Runtime) waitOptionalServices() {
 	if runtime.txnRecoveryDone != nil {
 		<-runtime.txnRecoveryDone
 	}
+	runtime.schemaRecovery.Load().wait()
 	if runtime.jobMonitorDone != nil {
 		<-runtime.jobMonitorDone
 	}

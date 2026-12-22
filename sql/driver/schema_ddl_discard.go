@@ -81,7 +81,25 @@ func (a *ReplicatedApply) DiscardReplicatedSchemaDDLShadow(ctx context.Context, 
 	}
 	if a.schemaCapture == nil {
 		if found {
-			return ErrReplicatedSchemaDDLConflict
+			if a.database.replicatedCaptureTable != nil && a.database.replicatedCaptureTable.Len() != 0 {
+				return ErrReplicatedSchemaDDLConflict
+			}
+			if a.database.catalog.ReplicatedShardStore == nil || a.database.catalog.ReplicatedShardStore.RelationSchemaGeneration != shadow.SourceGeneration {
+				return ErrReplicatedSchemaDDLConflict
+			}
+			if lineage, selected, err := selectedSchemaLineage(a.database.path); err != nil || selected && schemaShadowMatchesRetiredLineage(shadow, lineage) {
+				return errors.Join(err, ErrReplicatedSchemaDDLConflict)
+			}
+			target, _, err := openReplicatedSchemaCatalogImage(shadow.Shadow.Catalog)
+			if err != nil {
+				return err
+			}
+			if err := removeReservedSchemaDDLImages(a.database.dataDir, target); err != nil {
+				return err
+			}
+			if err := root.Remove(schemaDDLShadowName); err != nil {
+				return err
+			}
 		}
 		return syncSchemaNamespaceDirectory(root, ".")
 	}

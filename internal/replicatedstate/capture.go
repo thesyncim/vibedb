@@ -280,6 +280,15 @@ func (m *Machine) beginTransitionCapture(capture TransitionCapture) error {
 		}
 		return fmt.Errorf("%w: noncanonical header publication", ErrTransitionCapture)
 	}
+	if empty && m.checkpointGroup != nil {
+		// Group Update publishes an unsynced suffix without a Raft log entry.
+		// Certify the capture header before callers persist sidecars such as
+		// .schema-ddl-shadow, so a crash cannot leave them without their header.
+		if err := m.checkpointGroup.Checkpoint(); err != nil {
+			m.fail(err)
+			return err
+		}
+	}
 	m.capture = capture
 	m.captureTarget = target
 	if captureStopped(capture) {

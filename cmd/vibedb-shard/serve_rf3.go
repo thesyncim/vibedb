@@ -1059,7 +1059,7 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	}
 
 	pulse := make(chan struct{}, 1)
-	progressMetrics := new(raftservice.ProgressMetrics)
+	progressMetrics := &raftservice.ProgressMetrics{Leaders: new(raftservice.LeaderWatch)}
 	progressMetrics.ProposalFailure = func(group raftmember.GroupKey, reason raftservice.ProposalFailureReason) {
 		fmt.Fprintf(os.Stderr, "RF3 proposal admission refused group=%x reason=%s\n", group.GroupID, reason)
 	}
@@ -1558,6 +1558,7 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		preparedGateway.config.AbortLookup = func(open gatewayruntime.ReceiptOpener, authority serviceauthz.Authority) gateway.SplitAbortLookup {
 			return rf3AbortLookup(gate, authority, restoreOperations, adoptedInventory, frontendProfile, open)
 		}
+		preparedGateway.config.GroupLeaders = progressMetrics.Leaders
 		preparedGateway.config.LocalCommit = func(open gatewayruntime.ReceiptOpener) gateway.DirectCommitLookup {
 			return rf3DirectCommitLookup(gate, schemaActivator, transportRegistry, restoreOperations, adoptedInventory, frontendProfile, open)
 		}

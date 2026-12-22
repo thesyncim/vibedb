@@ -114,11 +114,12 @@ func TestPostgreSQLDevIndexedTableSchemaMaintainsIndexesAcrossRestart(t *testing
 		}
 	}
 	// A unique-entry collision is a data refusal the shard reports as such:
-	// 23505 naming the table's one unique index, never a retryable 40001.
+	// 23505 naming the table's one unique index as PostgreSQL does, never a
+	// retryable 40001.
 	duplicate := func(connection net.Conn, sql string) {
 		t.Helper()
 		result := ddlWireQuery(t, connection, sql, true)
-		if result.code != "23505" || !strings.Contains(result.message, `unique index "by_email"`) {
+		if result.code != "23505" || !strings.Contains(result.message, `unique constraint "by_email"`) {
 			t.Fatalf("%s: %+v want SQLSTATE 23505 naming by_email", sql, result)
 		}
 	}

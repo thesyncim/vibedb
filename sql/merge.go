@@ -66,6 +66,22 @@ type MergeStmt struct {
 	Pos                 int
 }
 
+// Events visits the actions the WHEN clauses name, in INSERT, UPDATE, DELETE
+// order. DO NOTHING names none.
+func (m *MergeStmt) Events(visit func(TriggerEvent)) {
+	for _, e := range [...]struct {
+		action MergeActionKind
+		event  TriggerEvent
+	}{{MergeActionInsert, TriggerInsert}, {MergeActionUpdate, TriggerUpdate}, {MergeActionDelete, TriggerDelete}} {
+		for i := range m.Clauses {
+			if m.Clauses[i].Action == e.action {
+				visit(e.event)
+				break
+			}
+		}
+	}
+}
+
 func (p *Parser) parseMerge() error {
 	p.merge = MergeStmt{Pos: p.tok.pos}
 	p.advance() // MERGE

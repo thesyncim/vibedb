@@ -37,11 +37,31 @@ func newUpsertHarness(tb testing.TB) (*Executor, *distributedtxn.InteractiveCoor
 		spec{"t_a", `CREATE TABLE t_a (id INTEGER PRIMARY KEY)`},
 		spec{"par_k", `CREATE TABLE par_k (id INTEGER PRIMARY KEY)`},
 	}, false)
+	next := withUniqueIndexes(tb, snap, uniqueIndex{"t", "/a", "t_a"}, uniqueIndex{"par", "/k", "par_k"})
+	parts := &countingParticipants{ShardParticipantAdapter: NewShardParticipantAdapter(distributedtxn.NewMemoryParticipantStore())}
+	coord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
+		Clock: hlc.NewClock(nil, 0), Decisions: distributedtxn.NewMemoryDecisionStore(),
+		Participants: parts, Isolation: distributedtxn.IsolationSerializable,
+	})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return NewExecutor(exec.client, NewCatalogHolder(next), Options{}), coord, parts
+}
+
+// uniqueIndex is a UNIQUE column and the table that holds its index.
+type uniqueIndex struct{ table, column, relation string }
+
+// withUniqueIndexes backs UNIQUE columns with global indexes, as CREATE TABLE
+// does on a cluster.
+func withUniqueIndexes(tb testing.TB, snap *Snapshot, unique ...uniqueIndex) *Snapshot {
+	tb.Helper()
 	config := snap.config
 	config.Placements = slices.Clone(config.Placements)
 	profiles := slices.Clone(snap.replicatedTableProfiles())
+	decls := slices.Clone(snap.ReplicatedTableDeclarations())
 	var indexes []IndexDescriptor
-	for i, ix := range []struct{ table, column, relation string }{{"t", "/a", "t_a"}, {"par", "/k", "par_k"}} {
+	for i, ix := range unique {
 		indexes = append(indexes, IndexDescriptor{
 			IndexID: uint64(i + 1), Incarnation: 1, Table: ix.table, Name: ix.relation + "_key", Relation: ix.relation,
 			Paths: []string{ix.column}, LocatorPaths: []string{"/id"}, PrimaryPaths: []string{"/id"},
@@ -57,27 +77,14 @@ func newUpsertHarness(tb testing.TB) (*Executor, *distributedtxn.InteractiveCoor
 				profiles[j].PrimaryKeys = []string{ix.column}
 			}
 		}
-	}
-	var decls []ReplicatedTableDeclaration
-	for _, d := range snap.ReplicatedTableDeclarations() {
-		if d.Table != "t_a" && d.Table != "par_k" {
-			decls = append(decls, d)
-		}
+		decls = slices.DeleteFunc(decls, func(d ReplicatedTableDeclaration) bool { return d.Table == ix.relation })
 	}
 	next, err := NewSnapshotWithReplicatedTableMetadata(config, snap.endpoints, snap.Generation()+1,
 		indexes, nil, snap.replicatedDescriptors(), profiles, decls)
 	if err != nil {
 		tb.Fatal(err)
 	}
-	parts := &countingParticipants{ShardParticipantAdapter: NewShardParticipantAdapter(distributedtxn.NewMemoryParticipantStore())}
-	coord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
-		Clock: hlc.NewClock(nil, 0), Decisions: distributedtxn.NewMemoryDecisionStore(),
-		Participants: parts, Isolation: distributedtxn.IsolationSerializable,
-	})
-	if err != nil {
-		tb.Fatal(err)
-	}
-	return NewExecutor(exec.client, NewCatalogHolder(next), Options{}), coord, parts
+	return next
 }
 
 // clusterUpsertGaps are the cases the cluster refuses today, with what it
@@ -257,6 +264,35 @@ func TestInteractiveUpsertCosts(t *testing.T) {
 			if err := s.Rollback(ctx); err != nil {
 				t.Fatal(err)
 			}
+		}
+	}
+}
+
+// The rows RETURNING hands over stay as they are when later statements reuse
+// the working memory.
+func TestReturnedInsertRowsOutliveTheStatement(t *testing.T) {
+	exec, coord, _ := newUpsertHarness(t)
+	ctx := t.Context()
+	var ws DistributedTxWorkspace
+	s, err := exec.BeginDistributedTxInto(ctx, coord, driver.TxOptions{}, &ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Rollback(ctx)
+	for i, conflict := range []string{"", " ON CONFLICT DO NOTHING", " ON CONFLICT (id) DO UPDATE SET v=excluded.v"} {
+		from := 100 * (i + 1)
+		_, docs, err := s.ExecSQLWithReturning(ctx, fmt.Sprintf("INSERT INTO u (id,v) VALUES (%d,1),(%d,2)%s RETURNING *", from, from+1, conflict), nil)
+		if err != nil || len(docs) != 2 {
+			t.Fatalf("%q returned %q, %v", conflict, docs, err)
+		}
+		want := fmt.Sprintf("%s", docs)
+		for j := range 4 {
+			if _, err := s.ExecSQL(ctx, fmt.Sprintf("INSERT INTO u (id,v) VALUES (%d,777),(%d,777)%s", 9000+10*from+2*j, 9001+10*from+2*j, conflict), nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := fmt.Sprintf("%s", docs); got != want {
+			t.Errorf("%q: returned rows became %s, were %s", conflict, got, want)
 		}
 	}
 }

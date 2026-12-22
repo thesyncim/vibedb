@@ -1244,7 +1244,8 @@ func handleConnPolicyDurable(ctx context.Context, conn net.Conn, exec *gateway.E
 		if len(line) > maxServeRequestBytes {
 			return // as bufio.ErrTooLong at the request bound
 		}
-		if exactOperationCandidate(line, []byte(`"ddl_forward"`)) || exactOperationCandidate(line, []byte(`"ddl_batch_forward"`)) {
+		if exactOperationCandidate(line, []byte(`"ddl_forward"`)) || exactOperationCandidate(line, []byte(`"ddl_batch_forward"`)) ||
+			exactOperationCandidate(line, []byte(`"schema_settle"`)) {
 			owner, _ := ctx.Value(gatewayDDLForwardContextKey{}).(*gatewayDDLForwardOwner)
 			serveGatewayDDLForward(ctx, conn, owner, line)
 			return

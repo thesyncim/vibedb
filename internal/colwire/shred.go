@@ -58,6 +58,9 @@ type jsonNode struct {
 	credit     int
 	scratch    []byte
 	stamp      int32
+
+	plans []shapePlan // of the stored shapes met, in the column's own node
+	moved int32       // counts compactions, which move keys and shapes
 }
 
 type jsonKey struct {
@@ -106,6 +109,12 @@ type nodeMark struct {
 
 // addJSON adds the object or array spelled raw to a top level column.
 func (e *Encoder) addJSON(b *colBuilder, raw []byte) {
+	if b.typed {
+		if !e.shred(b, raw) {
+			e.addSpelled(b, raw)
+		}
+		return
+	}
 	if b.text == nil {
 		b.text = &jsonText{}
 	}
@@ -971,6 +980,7 @@ func (n *jsonNode) trim() {
 // compact keeps only entries the reader holds. Columns move with their keys
 // and stay reusable.
 func (n *jsonNode) compact() {
+	n.moved++
 	remap := make([]int32, len(n.keys))
 	kept := 0
 	clear(n.keyIndex)

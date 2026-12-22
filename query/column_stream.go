@@ -17,6 +17,9 @@ type ColumnSink interface {
 	// AppendSpellings adds one row as exact JSON spellings, nil for a missing
 	// value; output column c is values[outputs[c]].
 	AppendSpellings(values [][]byte, outputs []int) error
+	// SplitShapes reports whether the blocks that follow may hold objects and
+	// arrays as [storeio.ColumnBlockShape].
+	SplitShapes() bool
 }
 
 // columnStream is the retained state of one Exec's StreamColumns runs.
@@ -106,6 +109,7 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 	if err := cancellationError(e.Options.Cancel); err != nil {
 		return true, err
 	}
+	c.scratch.SplitShapes(sink.SplitShapes())
 	read, err := src.file.VisitColumnBlocks(
 		c.filter, lower, upper, exclusive, limit, &c.scratch, c.blockFn, c.rowFn,
 	)
@@ -206,7 +210,9 @@ func (c *columnStream) visitBlocks(rows int, blocks []storeio.ColumnBlock) error
 	if err := c.admit(rows); err != nil {
 		return err
 	}
-	return c.sink.AppendBlocks(rows, blocks, c.outputs)
+	err := c.sink.AppendBlocks(rows, blocks, c.outputs)
+	c.scratch.SplitShapes(c.sink.SplitShapes())
+	return err
 }
 
 func (c *columnStream) visitRow(raw []byte) error {
@@ -230,7 +236,9 @@ func (c *columnStream) visitRow(raw []byte) error {
 		}
 		c.spelled = append(c.spelled, spelling)
 	}
-	return c.sink.AppendSpellings(c.spelled, c.outputs)
+	err = c.sink.AppendSpellings(c.spelled, c.outputs)
+	c.scratch.SplitShapes(c.sink.SplitShapes())
+	return err
 }
 
 // resetForReuse drops what the last run borrowed and scrubs stored values from

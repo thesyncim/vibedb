@@ -159,6 +159,8 @@ func (s *sqlReadSink) AppendSpellings(values [][]byte, outputs []int) error {
 	return s.w.AppendSpellings(values, outputs)
 }
 
+func (s *sqlReadSink) SplitShapes() bool { return !s.started || s.w.SplitShapes() }
+
 // encodeSQLReadInto runs read and encodes its rows as encodeSQLReadCursorInto
 // does. Rows that are a plain projection of stored ones go from the stored
 // columns into the frame without becoming cells; others pass through cursor,

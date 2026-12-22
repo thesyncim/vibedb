@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/rowkey"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	vibejson "github.com/thesyncim/vibejson"
@@ -727,11 +728,8 @@ func documentShardKey(
 			return dst, textScratch, fmt.Errorf("vibedb: invalid JSON document: %w", err)
 		}
 		column := binding.placement.Columns[i]
-		if !found {
-			return dst, textScratch, fmt.Errorf("vibedb: shard-key column %q is missing", column)
-		}
-		if value.IsNull() {
-			return dst, textScratch, fmt.Errorf("vibedb: shard-key column %q is null", column)
+		if !found || value.IsNull() {
+			return dst, textScratch, rowkey.NotNull(column, found)
 		}
 		switch value.Kind() {
 		case jsondoc.String:

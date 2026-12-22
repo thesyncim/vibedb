@@ -301,6 +301,7 @@ func (executor *Executor) scanReplicatedSQLStatement(
 func (executor *Executor) materializeReplicatedInsertSelect(
 	ctx context.Context,
 	snapshot *Snapshot,
+	kept *keptInsertRows,
 	data *ReplicatedExecutor,
 	query Query,
 	statement *replicatedSQLBoundStatement,
@@ -317,6 +318,12 @@ func (executor *Executor) materializeReplicatedInsertSelect(
 	insert := statement.prepared.statement.Insert
 	if insert == nil || insert.Source == nil {
 		return 0, ErrReplicatedSQLTransactionUnsupported
+	}
+	if earlier := kept.rows(snapshot, statement.profile.Table); earlier != nil {
+		profile.MaxTransactionMutations = remainingMutations
+		return statement.prepared.bindKeptInsertRows(
+			statement.bound, earlier, statement.profile, profile, profile.MaxTransactionBytes-remainingBytes,
+		)
 	}
 	sourceSQL, err := extractInsertSelectSource(query.SQL, insert)
 	if err != nil {
@@ -401,6 +408,7 @@ func (executor *Executor) materializeReplicatedInsertSelect(
 		rowKeys[i] = rowKey
 		docs[i] = doc
 	}
+	kept.keep(snapshot, statement.profile.Table, docs)
 	statement.bound.rowKeys = rowKeys
 	if rowCount == 1 {
 		statement.bound.insertDoc = docs[0]

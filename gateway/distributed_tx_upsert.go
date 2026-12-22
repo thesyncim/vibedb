@@ -3,97 +3,14 @@ package gateway
 import (
 	"bytes"
 	"context"
-	"errors"
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/rowkey"
-	"github.com/thesyncim/vibedb/internal/stmt"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
 )
-
-// clusterUpsert is the working memory of one INSERT ... ON CONFLICT.
-type clusterUpsert struct {
-	upsert  stmt.Upsert
-	write   stmt.Write
-	txn     clusterTxn
-	rows    preparedRows
-	update  clusterConflictUpdate
-	effects upsertEffects
-	after   [1]stmt.After
-}
-
-func (u *clusterUpsert) release() {
-	u.upsert.Release(maxPooledInsertBytes)
-	clear(u.txn.tables)
-	u.txn = clusterTxn{tables: u.txn.tables[:0], names: u.txn.names[:0]}
-	u.rows, u.update, u.effects = preparedRows{}, clusterConflictUpdate{}, upsertEffects{}
-}
-
-// upsertPreparedRows runs INSERT ... ON CONFLICT over checked rows. A nil
-// update is DO NOTHING.
-func (s *DistributedTxSession) upsertPreparedRows(
-	ctx context.Context, snap *Snapshot, table string, pkPointers []string,
-	programs []GlobalIndexProgram, docs [][]byte, b *distributedInsertBuffer,
-	arbiter string, update *clusterConflictUpdate, effects *upsertEffects,
-) (int64, error) {
-	encoder, err := borrowRowKey(pkPointers)
-	if err != nil {
-		return 0, err
-	}
-	defer releaseRowKey(encoder)
-	if err := b.open(s, snap, table, programs, encoder, docs); err != nil {
-		return 0, err
-	}
-	u := &b.upsert
-	defer u.release()
-	u.rows = preparedRows{keys: b.key, ends: b.ends, docs: docs}
-	u.txn.session, u.txn.snap = s, snap
-	u.txn.tables, u.txn.names = append(u.txn.tables[:0], b.table), append(u.txn.names[:0], table)
-	u.upsert.Rows, u.upsert.Table, u.upsert.Writer, u.upsert.Arbiter = &u.rows, b.table, b.table, arbiter
-	if update != nil {
-		u.update = *update
-		u.update.keys = encoder
-		u.upsert.Action = &u.update
-	}
-	to := stmt.Target{Txn: &u.txn, Writer: b.table}
-	if effects != nil {
-		u.after[0] = effects
-		to.After = u.after[:]
-	}
-	n, err := u.write.Run(ctx, &u.upsert, to)
-	u.after[0] = nil
-	switch {
-	case errors.Is(err, tableaccess.ErrKeyExists):
-		err = driver.ErrDuplicatePrimaryKey
-	case errors.Is(err, stmt.ErrRowChangedTwice):
-		err = driver.ErrUpsertCardinality
-	}
-	return n, err
-}
-
-// preparedRows proposes rows whose rules already ran.
-type preparedRows struct {
-	keys []byte
-	ends []int
-	docs [][]byte
-}
-
-func (p *preparedRows) Each(_ context.Context, c *tableaccess.Changes, emit func() error) error {
-	start := 0
-	for i, end := range p.ends {
-		c.Insert(p.keys[start:end:end], p.docs[i])
-		start = end
-		if c.Len() == tableaccess.DefaultBatchRows {
-			if err := emit(); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
 
 // clusterConflictUpdate is DO UPDATE's SET and WHERE.
 type clusterConflictUpdate struct {
@@ -122,9 +39,9 @@ func (u *clusterConflictUpdate) Update(_ context.Context, dst, old, excluded []b
 	return append(dst, doc...), key, true, nil
 }
 
-// upsertEffects checks foreign keys, fires AFTER ROW triggers and collects
+// insertEffects checks foreign keys, fires AFTER ROW triggers and collects
 // RETURNING once the statement's rows are written.
-type upsertEffects struct {
+type insertEffects struct {
 	s           *DistributedTxSession
 	snap        *Snapshot
 	table       string
@@ -134,13 +51,19 @@ type upsertEffects struct {
 
 	children, parents, actions, returning bool
 
+	// all says that docs holds every row before any is written: a statement
+	// without ON CONFLICT stores what it proposes.
+	all  bool
 	docs [][]byte // new rows, in statement order
-	olds [][]byte // the row each replaced, nil for an insert
+	olds [][]byte // the row each replaced, nil for an insert; empty if none was
 }
 
-func (e *upsertEffects) needed() bool { return e.children || e.parents || e.actions || e.returning }
+func (e *insertEffects) needed() bool { return e.children || e.parents || e.actions || e.returning }
 
-func (e *upsertEffects) Changed(_ context.Context, c *tableaccess.Changes) error {
+func (e *insertEffects) Changed(_ context.Context, c *tableaccess.Changes) error {
+	if e.all {
+		return nil
+	}
 	for i := range c.Len() {
 		_, doc := c.New(i)
 		var old []byte
@@ -161,7 +84,7 @@ func (e *upsertEffects) Changed(_ context.Context, c *tableaccess.Changes) error
 	return nil
 }
 
-func (e *upsertEffects) Done(ctx context.Context) error {
+func (e *insertEffects) Done(ctx context.Context) error {
 	if e.children && len(e.docs) != 0 {
 		if err := e.s.validateClusterForeignKeysInteractive(ctx, e.snap, e.table, e.docs); err != nil {
 			return err
@@ -181,12 +104,13 @@ func (e *upsertEffects) Done(ctx context.Context) error {
 		}
 	}
 	if e.actions {
-		for i, old := range e.olds {
+		for i, doc := range e.docs {
+			var old []byte
 			event, state := sqlast.TriggerInsert, e.inserted
-			if old != nil {
-				event, state = sqlast.TriggerUpdate, e.updated
+			if len(e.olds) != 0 && e.olds[i] != nil {
+				old, event, state = e.olds[i], sqlast.TriggerUpdate, e.updated
 			}
-			if err := e.s.observeAfterTriggerImages(ctx, e.snap, e.constraints, e.docs[i], old, event, state); err != nil {
+			if err := e.s.observeAfterTriggerImages(ctx, e.snap, e.constraints, doc, old, event, state); err != nil {
 				return err
 			}
 		}

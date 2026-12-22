@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
 )
@@ -82,66 +83,38 @@ func (p *postgresDDLStatement) execTrigger(ctx context.Context) (resultErr error
 }
 
 func (b *PostgreSQLBackend) triggerAlterSQL(ctx context.Context, stmt *sqlast.Statement, info driver.TableInfo) (string, error) {
-	find := func(name string) (driver.TriggerInfo, bool) {
-		for _, tr := range info.Triggers {
-			if tr.Name == name {
-				return tr, true
-			}
-		}
-		return driver.TriggerInfo{}, false
+	column := func(name string) (generated, found bool) {
+		ptr := string(appendJSONColumnPointer(nil, name))
+		i := slices.IndexFunc(info.Columns, func(c driver.ColumnInfo) bool { return c.Path == ptr })
+		return i >= 0 && info.Columns[i].GeneratedExpr != "", i >= 0
 	}
-	if drop := stmt.DropTrigger; drop != nil {
-		old, found := find(drop.Name)
-		if !found {
-			if drop.IfExists {
-				return "", nil
-			}
-			return "", sqlStateError{"42704", "trigger does not exist: " + drop.Name}
-		}
-		name, _, err := driver.ReplicatedTriggerCheck(old)
+	table := driver.TriggerTable{
+		Triggers: info.Triggers, PrimaryKey: info.PrimaryKey, PrimaryKeys: info.PrimaryKeys,
+		Declared:  len(info.Columns) != 0 && !info.Columnar,
+		Generated: slices.ContainsFunc(info.Columns, func(c driver.ColumnInfo) bool { return c.GeneratedExpr != "" }),
+		Column:    column,
+	}
+	old, tr, err := table.Change(stmt, func(name string) (*sqlfunc.Trigger, error) {
+		return b.resolveTriggerFunction(ctx, name)
+	})
+	if err != nil || old == nil && tr == nil {
+		return "", err
+	}
+	if tr == nil {
+		name, _, err := driver.ReplicatedTriggerCheck(*old)
 		if err != nil {
 			return "", err
 		}
 		return "ALTER TABLE " + quoteSQLIdentifier(info.Name) + " DROP CONSTRAINT " + quoteSQLIdentifier(name), nil
 	}
-	create := stmt.CreateTrigger
-	if create == nil || info.Columnar || len(info.Columns) == 0 {
-		return "", sqlStateError{"0A000", "trigger requires a declared row table"}
-	}
-	old, found := find(create.Name)
-	if found && !create.Replace {
-		return "", sqlStateError{"42710", "trigger already exists: " + create.Name}
-	}
-	if !found && len(info.Triggers) >= 128 {
-		return "", sqlStateError{"54000", "too many triggers on table"}
-	}
-	fn, err := b.resolveTriggerFunction(ctx, create.Function)
-	if err != nil {
-		return "", err
-	}
-	for _, column := range fn.Columns {
-		ptr := string(appendJSONColumnPointer(nil, column))
-		idx := slices.IndexFunc(info.Columns, func(c driver.ColumnInfo) bool { return c.Path == ptr })
-		if idx < 0 {
-			return "", sqlStateError{"42703", "NEW has no column " + column}
-		}
-		if info.Columns[idx].GeneratedExpr != "" {
-			return "", sqlStateError{"0A000", "BEFORE trigger cannot read a generated column"}
-		}
-	}
-	generated := slices.ContainsFunc(info.Columns, func(c driver.ColumnInfo) bool { return c.GeneratedExpr != "" })
-	tr, err := driver.BindRowTrigger(create, fn, info.PrimaryKey, info.PrimaryKeys, generated)
-	if err != nil {
-		return "", err
-	}
-	if found {
-		if tr == old {
+	if old != nil {
+		if *tr == *old {
 			return "", nil
 		}
 		// Two separate publications would temporarily admit forbidden writes.
 		return "", sqlStateError{"0A000", "drop the distributed trigger before changing its binding"}
 	}
-	name, check, err := driver.ReplicatedTriggerCheck(tr)
+	name, check, err := driver.ReplicatedTriggerCheck(*tr)
 	if err != nil {
 		return "", err
 	}

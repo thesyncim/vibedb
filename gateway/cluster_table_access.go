@@ -100,7 +100,7 @@ func newClusterTable(session *DistributedTxSession, snap *Snapshot, table string
 		return nil, err
 	}
 	t := allocClusterTable()
-	if err := t.reset(session, snap, table, indexes); err != nil {
+	if err := t.reset(session, snap, table, indexes, snap.TableReadsClock(table)); err != nil {
 		return nil, err
 	}
 	return t, nil
@@ -114,13 +114,14 @@ func allocClusterTable() *clusterTable {
 }
 
 // reset points t at another transaction or catalog generation and keeps
-// its buffers. indexes are the table's compiled global indexes.
-func (t *clusterTable) reset(session *DistributedTxSession, snap *Snapshot, table string, indexes []GlobalIndexProgram) error {
+// its buffers. indexes are the table's compiled global indexes, readsClock is
+// its [Snapshot.TableReadsClock].
+func (t *clusterTable) reset(session *DistributedTxSession, snap *Snapshot, table string, indexes []GlobalIndexProgram, readsClock bool) error {
 	placement, spec, manifest, ok := snap.plannerTableFor(table)
 	if !ok || manifest == nil {
 		return tableaccess.ErrUnknownTable
 	}
-	t.txn, t.readsClock = session.txn, snap.TableReadsClock(table)
+	t.txn, t.readsClock = session.txn, readsClock
 	t.session, t.name, t.indexes = session, table, indexes
 	t.prefix = append(append(t.prefix[:0], table...), 0, 0)
 	t.arity, t.bits, t.manifest = spec.Arity, spec.EffectiveBucketBits(), manifest

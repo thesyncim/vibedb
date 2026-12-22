@@ -82,6 +82,51 @@ func TestSQLSetOrdinaryPathsKeepTypedSidecarsAbsent(t *testing.T) {
 	}
 }
 
+// A parameter declared as a number may stand in VALUES alone, with numbers and
+// with NULLs. Beside text or a boolean PostgreSQL finds no common type.
+func TestValuesTypedNumberParameter(t *testing.T) {
+	for _, tc := range []struct {
+		source string
+		want   string
+	}{
+		{`VALUES (?)`, "5"},
+		{`VALUES (?), (2.5)`, "5 2.5"},
+		{`VALUES (?), (NULL)`, "5 null"},
+		{`VALUES (?), (TEXT 'x')`, ""},
+		{`VALUES (?), (TRUE)`, ""},
+	} {
+		tree, err := sqlast.Parse(tc.source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		statement, err := PrepareParsedStatementWithParameterTypes(tc.source, tree, []ParameterType{ParameterTypeOther})
+		if tc.want == "" {
+			if !errors.Is(err, ErrScalarType) {
+				t.Errorf("%s: %v, want a type mismatch", tc.source, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", tc.source, err)
+			continue
+		}
+		var exec Exec
+		cursor, err := statement.RunInto(&exec, Source{}, []any{int64(5)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for cursor.Next() {
+			got = append(got, string(cursor.Cell(0).AppendJSON(nil)))
+		}
+		if text := strings.Join(got, " "); text != tc.want {
+			t.Errorf("%s = %s, want %s", tc.source, text, tc.want)
+		}
+		exec.Release()
+		statement.Release()
+	}
+}
+
 func TestSQLSetTypedCommonTypeCompatibility(t *testing.T) {
 	incompatible := []struct {
 		source       string

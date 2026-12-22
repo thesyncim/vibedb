@@ -133,19 +133,19 @@ func (b *PostgreSQLBackend) triggerSnapshot(ctx context.Context) (*Snapshot, err
 	return snap, nil
 }
 
-func (b *PostgreSQLBackend) checkTriggerDependencies(ctx context.Context, name string) error {
+func (b *PostgreSQLBackend) triggerFunctionUsed(ctx context.Context, name string) (bool, error) {
 	snap, err := b.triggerSnapshot(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	for i := range snap.replicatedTableDeclarations {
 		for _, tr := range snap.replicatedTableDeclarations[i].info.Triggers {
 			if tr.Function == name {
-				return sqlStateError{"2BP01", "drop dependent triggers before changing function " + name}
+				return true, nil
 			}
 		}
 	}
-	return nil
+	return false, nil
 }
 
 func (b *PostgreSQLBackend) changeTriggerFunction(ctx context.Context, tree *sqlast.Statement) error {
@@ -161,26 +161,13 @@ func (b *PostgreSQLBackend) changeTriggerFunction(ctx context.Context, tree *sql
 	if err != nil {
 		return err
 	}
-	rec := triggerFunctionRecord{Version: 1, Name: name}
-	if f := tree.CreateFunction; f != nil {
-		if body != "" && !f.OrReplace {
-			return sqlStateError{"42723", "trigger function already exists: " + name}
-		}
-		if _, err = sqlfunc.CompileTrigger(f.Source); err != nil {
-			return sqlStateError{"0A000", err.Error()}
-		}
-		rec.Body = f.Source
-	} else if f := tree.DropFunction; body == "" || f.HasArity && f.Arity != 0 {
-		if f.IfExists {
-			return nil
-		}
-		return sqlStateError{"42883", "trigger function does not exist: " + name}
+	body, changed, err := driver.ChangeTriggerFunction(tree.CreateFunction, tree.DropFunction, body, func(name string) (bool, error) {
+		return b.triggerFunctionUsed(ctx, name)
+	})
+	if err != nil || !changed {
+		return err
 	}
-	if body != "" {
-		if err = b.checkTriggerDependencies(ctx, name); err != nil {
-			return err
-		}
-	}
+	rec := triggerFunctionRecord{Version: 1, Name: name, Body: body}
 	if _, err = rand.Read(rec.Mutation[:]); err != nil {
 		return err
 	}

@@ -801,11 +801,19 @@ func (p *printer) path(path *PathExpr) {
 	for i := range segments {
 		segment := &segments[i]
 		switch {
+		case i == len(segments)-1 && textStep(path):
+			p.word("->>")
+			if segment.IsIndex {
+				p.word(strconv.Itoa(segment.Index))
+			} else {
+				p.word("")
+				p.quoted('\'', segment.Key)
+			}
 		case segment.IsIndex:
 			p.raw("[")
 			p.raw(strconv.Itoa(segment.Index))
 			p.raw("]")
-		case segment.named():
+		case segment.named() && !(path.JSONStep && i == len(segments)-1):
 			p.raw(".")
 			p.rawIdent(segment.Key)
 		default:
@@ -814,6 +822,13 @@ func (p *printer) path(path *PathExpr) {
 			p.raw("]")
 		}
 	}
+}
+
+// textStep reports a path whose last step only ->> can spell: no name does,
+// and [ ] would read a JSON value.
+func textStep(path *PathExpr) bool {
+	last := len(path.Segments) - 1
+	return last > 0 && !path.JSONStep && !path.Segments[last].named()
 }
 
 // named reports whether an identifier can spell the segment.
@@ -1043,6 +1058,12 @@ func (p *printer) binary(e *ScalarExpr) {
 func (p *printer) cast(e *ScalarExpr) {
 	if e.TypedConstant {
 		p.typedConstant(e.Cast, e.CastHint, e.Left.Value)
+		return
+	}
+	if e.Cast == ScalarCastText && e.CastHint == ScalarCastHintNone && e.Left.Kind == ScalarPath && textStep(e.Left.Path) {
+		p.word("(")
+		p.path(e.Left.Path)
+		p.raw(")")
 		return
 	}
 	if e.Left.Kind == ScalarLiteral && e.Left.Value.Kind == OperandBool {

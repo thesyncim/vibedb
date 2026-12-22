@@ -192,15 +192,8 @@ func (snapshot *Snapshot) attachReplicatedTableProfiles(
 func (snapshot *Snapshot) replicatedTableProfileAt(
 	entry replicatedCatalogTable,
 ) (ReplicatedTableProfile, bool) {
-	if snapshot == nil || int(entry.planner) >= len(snapshot.planner) {
-		return ReplicatedTableProfile{}, false
-	}
-	planner := snapshot.planner[entry.planner]
-	if int(planner.placement) >= len(snapshot.config.Placements) {
-		return ReplicatedTableProfile{}, false
-	}
-	placement := snapshot.config.Placements[planner.placement]
-	if len(placement.Columns) < 1 || len(placement.Columns) > distribution.KeyspaceWidth {
+	placement := snapshot.replicatedTablePlacement(entry.planner)
+	if placement == nil {
 		return ReplicatedTableProfile{}, false
 	}
 	return ReplicatedTableProfile{
@@ -210,25 +203,21 @@ func (snapshot *Snapshot) replicatedTableProfileAt(
 	}, true
 }
 
-func compareBytesString(left []byte, right string) int {
-	limit := min(len(left), len(right))
-	for index := 0; index < limit; index++ {
-		rightByte := right[index]
-		if left[index] < rightByte {
-			return -1
-		}
-		if left[index] > rightByte {
-			return 1
-		}
+// replicatedTablePlacement returns the placement a planner entry names, nil when
+// it has none or its key is not a valid one.
+func (snapshot *Snapshot) replicatedTablePlacement(planner uint32) *distribution.TablePlacement {
+	if snapshot == nil || int(planner) >= len(snapshot.planner) {
+		return nil
 	}
-	switch {
-	case len(left) < len(right):
-		return -1
-	case len(left) > len(right):
-		return 1
-	default:
-		return 0
+	ordinal := int(snapshot.planner[planner].placement)
+	if ordinal >= len(snapshot.config.Placements) {
+		return nil
 	}
+	placement := &snapshot.config.Placements[ordinal]
+	if len(placement.Columns) < 1 || len(placement.Columns) > distribution.KeyspaceWidth {
+		return nil
+	}
+	return placement
 }
 
 func (snapshot *Snapshot) replicatedTableAtBytes(
@@ -240,12 +229,11 @@ func (snapshot *Snapshot) replicatedTableAtBytes(
 	low, high := 0, len(snapshot.replicatedTables)
 	for low < high {
 		middle := int(uint(low+high) >> 1)
-		entry := snapshot.replicatedTables[middle]
-		profile, ok := snapshot.replicatedTableProfileAt(entry)
-		if !ok {
+		placement := snapshot.replicatedTablePlacement(snapshot.replicatedTables[middle].planner)
+		if placement == nil {
 			return replicatedCatalogTable{}, false
 		}
-		if compareBytesString(table, profile.Table) > 0 {
+		if string(table) > placement.Table {
 			low = middle + 1
 		} else {
 			high = middle
@@ -255,8 +243,8 @@ func (snapshot *Snapshot) replicatedTableAtBytes(
 		return replicatedCatalogTable{}, false
 	}
 	entry := snapshot.replicatedTables[low]
-	profile, ok := snapshot.replicatedTableProfileAt(entry)
-	return entry, ok && string(table) == profile.Table
+	placement := snapshot.replicatedTablePlacement(entry.planner)
+	return entry, placement != nil && string(table) == placement.Table
 }
 
 // ResolveReplicatedTableKey maps one already-canonical ordered primary key to

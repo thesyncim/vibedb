@@ -331,6 +331,8 @@ and [SIMD](../simd.md) for execution details. Remove an index with
   or 16 MiB. Use `DROP VIEW` to remove it.
 - A materialized view stores results. Use `CREATE MATERIALIZED VIEW`,
   `REFRESH MATERIALIZED VIEW` and `DROP MATERIALIZED VIEW` to manage it.
+  Rows are stored in batches as the query returns them. In an explicit
+  transaction they stay in memory until the commit.
 - `ANALYZE` uses fixed-memory HyperLogLog estimates for tables and columns.
   A memory session keeps exact row counts, so there `ANALYZE` only checks its
   target.
@@ -687,7 +689,8 @@ in the same way. In an aggregate query include it in `GROUP BY`.
   with `<`, `<=`, `>` or `>=`, reports `0A000`: their stored spellings do
   not compare as PostgreSQL's values do, since `'1 day'` equals
   `'24:00:00'`. This covers `IN`, `BETWEEN`, `IS DISTINCT FROM`, `CASE`,
-  `NULLIF`, `GREATEST`, `LEAST` and join conditions, in reads and writes.
+  `NULLIF`, `GREATEST`, `LEAST` and join conditions, in reads and writes,
+  and also a value read from a `JSONB` column with `->` or `[ ]`.
   `JSON` columns have no comparison operators and report `42883`, as in
   PostgreSQL. Compare one `JSONB` field with `->>`, or use `@>`.
 - Use `IS NULL` for nulls. VibeDB rejects a literal `x = NULL` comparison

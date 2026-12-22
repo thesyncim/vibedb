@@ -34,8 +34,9 @@ type StreamWriter struct {
 	opts StreamOptions
 	dst  []byte
 	rows int
-	size int // uncompressed bytes of the closed batches
-	last int // where the last closed batch starts
+	size int  // uncompressed bytes of the closed batches
+	last int  // where the last closed batch starts
+	text bool // documents go as text for the rest of the result
 }
 
 // NewStreamWriter returns a writer for results of columns columns.
@@ -49,7 +50,7 @@ func NewStreamWriter(columns int, opts StreamOptions) *StreamWriter {
 // Reset starts a new result appended to dst.
 func (w *StreamWriter) Reset(columns int, dst []byte) {
 	w.enc.Reset(columns)
-	w.dst, w.rows, w.size = dst, 0, 0
+	w.dst, w.rows, w.size, w.text = dst, 0, 0, false
 }
 
 // SetMaxBytes replaces StreamOptions.MaxBytes.
@@ -77,13 +78,28 @@ func (w *StreamWriter) flush() {
 
 // AppendBlocks implements [query.ColumnSink].
 func (w *StreamWriter) AppendBlocks(rows int, blocks []storeio.ColumnBlock, outputs []int) error {
+	if !w.text && w.enc.textFollows(blocks, outputs) {
+		w.flush()
+		w.text = true
+	}
 	w.enc.AppendBlocks(rows, blocks, outputs)
+	w.text = w.text || w.enc.holdsText()
 	return w.endRows()
 }
 
+// SplitShapes implements [query.ColumnSink]. Documents go by shape until one
+// comes as text: from then on they stay text, so that no batch has to parse
+// documents to hold both.
+func (w *StreamWriter) SplitShapes() bool { return !w.text }
+
 // AppendSpellings implements [query.ColumnSink].
 func (w *StreamWriter) AppendSpellings(values [][]byte, outputs []int) error {
+	if !w.text && w.enc.textSpelled(values, outputs) {
+		w.flush()
+		w.text = true
+	}
 	w.enc.AppendSpellings(values, outputs)
+	w.text = w.text || w.enc.holdsText()
 	return w.endRows()
 }
 

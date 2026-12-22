@@ -124,28 +124,6 @@ func (c *conn) runMergeInternal(
 		return 0, nil, nil, err
 	}
 	targetMeta := targetTbl.meta
-	for i := range m.Clauses {
-		cl := &m.Clauses[i]
-		if cl.Action != sqlast.MergeActionUpdate {
-			continue
-		}
-		for j := range cl.Assignments {
-			a := &cl.Assignments[j]
-			if targetMeta.Schema != nil && !declaredTopLevelColumn(targetMeta, a.Column) {
-				return 0, nil, nil, &query.RelationColumnError{
-					Relation: m.TargetTable,
-					Column:   a.Column,
-					Pos:      a.Pos,
-				}
-			}
-			if isGeneratedColumn(targetMeta, a.Column) && !a.IsDefault {
-				return 0, nil, nil, fmt.Errorf(
-					"%w: column %q can only be updated to DEFAULT",
-					ErrGeneratedColumnWrite, a.Column,
-				)
-			}
-		}
-	}
 	source := RelationType{Name: sourceAlias, Table: m.SourceTable, Columns: c}
 	if !srcIsTable {
 		text := m.SourceSQL
@@ -166,14 +144,14 @@ func (c *conn) runMergeInternal(
 	if c.db != nil {
 		c.db.mu.RLock()
 	}
-	plan, err := compileMergePlan(m, targetMeta, targetAlias, sourceAlias, wantReturning, types, params, c.transactionNow())
+	plan, err := CompileMerge(m, mergeTableOf(targetMeta), types, params, nil, c.transactionNow())
 	if c.db != nil {
 		c.db.mu.RUnlock()
 	}
 	if err != nil {
 		return 0, nil, nil, err
 	}
-	defer plan.release()
+	defer plan.Release()
 	if err := CoerceParameters(args, params, c.transactionNow()); err != nil {
 		return 0, nil, nil, err
 	}
@@ -383,49 +361,17 @@ func (c *conn) materializeMergeSource(
 		return nil, err
 	}
 	defer r.Close()
-	cols := append([]string(nil), r.Columns()...)
-	if len(m.SourceColumns) > 0 {
-		if len(cols) != len(m.SourceColumns) {
-			return nil, fmt.Errorf("vibedb: MERGE USING source has %d columns but alias lists %d columns", len(cols), len(m.SourceColumns))
-		}
-		cols = m.SourceColumns
-	}
-	unwrapDoc := len(m.SourceColumns) == 0 && len(cols) == 1 && (cols[0] == "*" || cols[0] == sqlast.DocumentColumn)
-	var docs [][]byte
 	if vr, ok := r.(*rows); ok {
-		for !vr.closed && vr.cursor.Next() {
-			if unwrapDoc {
-				cell := vr.cursor.Cell(0)
-				if !cell.IsNull() {
-					raw := cell.JSON()
-					if len(raw) > 0 && raw[0] == '{' {
-						cp := make([]byte, len(raw))
-						copy(cp, raw)
-						docs = append(docs, cp)
-						continue
-					}
-				}
-			}
-			out := make([]byte, 0, 128)
-			out = append(out, '{')
-			for i, col := range cols {
-				if i > 0 {
-					out = append(out, ',')
-				}
-				out = appendJSONString(out, col)
-				out = append(out, ':')
-				cell := vr.cursor.Cell(i)
-				if cell.IsNull() {
-					out = append(out, "null"...)
-				} else {
-					out = append(out, cell.JSON()...)
-				}
-			}
-			out = append(out, '}')
-			docs = append(docs, out)
+		if vr.closed {
+			return nil, nil
 		}
-		return docs, nil
+		return MergeSourceRows(&vr.cursor, r.Columns(), m.SourceColumns)
 	}
+	cols, err := mergeSourceNames(r.Columns(), m.SourceColumns)
+	if err != nil {
+		return nil, err
+	}
+	var docs [][]byte
 	for {
 		row := make([]sqldriver.Value, len(cols))
 		nErr := r.Next(row)
@@ -442,6 +388,76 @@ func (c *conn) materializeMergeSource(
 		docs = append(docs, doc)
 	}
 	return docs, nil
+}
+
+func mergeSourceNames(columns, alias []string) ([]string, error) {
+	if len(alias) == 0 {
+		return columns, nil
+	}
+	if len(columns) != len(alias) {
+		return nil, fmt.Errorf("vibedb: MERGE USING source has %d columns but alias lists %d columns", len(columns), len(alias))
+	}
+	return alias, nil
+}
+
+// MergeSourceRows reads the rows of MERGE's source query as documents. alias
+// renames the columns when it is not empty.
+func MergeSourceRows(cursor *query.Cursor, columns, alias []string) ([][]byte, error) {
+	columns, err := mergeSourceNames(columns, alias)
+	if err != nil {
+		return nil, err
+	}
+	whole := len(alias) == 0 && len(columns) == 1 && (columns[0] == "*" || columns[0] == sqlast.DocumentColumn)
+	var docs [][]byte
+	for cursor.Next() {
+		if whole {
+			if cell := cursor.Cell(0); !cell.IsNull() {
+				if raw := cell.JSON(); len(raw) > 0 && raw[0] == '{' {
+					docs = append(docs, append([]byte(nil), raw...))
+					continue
+				}
+			}
+		}
+		doc := make([]byte, 0, 128)
+		for i, column := range columns {
+			value := jsonNullBytes
+			if cell := cursor.Cell(i); !cell.IsNull() {
+				value = cell.JSON()
+			}
+			doc = appendMergeSourceField(doc, column, value)
+		}
+		docs = append(docs, append(doc, '}'))
+	}
+	return docs, nil
+}
+
+// RenameMergeSource returns a source table's row with its declared columns
+// under the names of the alias list.
+func RenameMergeSource(document []byte, columns, alias []string) ([]byte, error) {
+	idx, poolBuf, err := buildPooledJSONIndex(document)
+	if err != nil {
+		return nil, err
+	}
+	defer releasePooledJSONIndex(poolBuf)
+	root := idx.Root()
+	doc := make([]byte, 0, len(document)+32)
+	for i, column := range columns {
+		value := jsonNullBytes
+		if node, ok := root.Get(column); ok {
+			value = node.Raw().Src
+		}
+		doc = appendMergeSourceField(doc, alias[i], value)
+	}
+	return append(doc, '}'), nil
+}
+
+func appendMergeSourceField(doc []byte, name string, value []byte) []byte {
+	if len(doc) == 0 {
+		doc = append(doc, '{')
+	} else {
+		doc = append(doc, ',')
+	}
+	return append(append(appendJSONString(doc, name), ':'), value...)
 }
 
 func (c *conn) materializeTableDocs(ctx context.Context, tableName string) ([][]byte, error) {

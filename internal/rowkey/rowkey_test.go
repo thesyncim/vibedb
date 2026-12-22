@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibedb/store"
 )
 
 func TestEncoderTuple(t *testing.T) {
@@ -62,6 +63,22 @@ func TestEncoderRefusesBadPointer(t *testing.T) {
 	}
 	if e.Arity() != 0 {
 		t.Fatal("failed bind left columns bound")
+	}
+}
+
+// A NULL or missing key column is a NOT NULL violation, as in PostgreSQL.
+func TestNullKeyIsNotNullViolation(t *testing.T) {
+	e, err := New([]string{"/a", "/b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, doc := range []string{`{"a":1,"b":null}`, `{"a":1}`, `{"b":1}`} {
+		if key, err := e.Append(nil, []byte(doc), 1<<10); !store.IsNotNullViolation(err) || len(key) != 0 {
+			t.Errorf("%s: key %x, %v", doc, key, err)
+		}
+	}
+	if _, err := e.Append(nil, []byte(`{"a":1,"b":[]}`), 1<<10); err == nil || store.IsNotNullViolation(err) {
+		t.Errorf("an array as a key: %v", err)
 	}
 }
 
