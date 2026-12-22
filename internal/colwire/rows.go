@@ -455,15 +455,18 @@ func (r *Rows) AppendOwned(src *Rows, n int) {
 			size += query.OwnedCellBytes(src.cols[c][i])
 		}
 	}
-	part := src.Slice(0, n)
-	r.AppendOwnedInto(make([]byte, 0, size), &part)
+	r.appendOwned(make([]byte, 0, size), src, n)
 }
 
 // AppendOwnedInto adds the rows of src and copies every byte they refer to
 // behind arena, which it returns.
 func (r *Rows) AppendOwnedInto(arena []byte, src *Rows) []byte {
+	return r.appendOwned(arena, src, src.n)
+}
+
+func (r *Rows) appendOwned(arena []byte, src *Rows, n int) []byte {
 	at := r.n
-	r.AppendRange(src, 0, src.n)
+	r.AppendRange(src, 0, n)
 	for c := range r.cols {
 		cells := r.cols[c][at:r.n]
 		for i := range cells {
