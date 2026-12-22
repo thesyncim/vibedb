@@ -293,6 +293,25 @@ reference, a millisecond clock, small counts, a duration and an amount. Its
 generator produces 48.8 random bits a row, so no format can go below 6.10
 B/row, 11.4x smaller than JSON; colwire sends 6.67, 10.4x smaller.
 
+### Whole documents
+
+The same measurement on tables of an id and one document from the corpora of
+internal/colwire/colwiretest, filled by ordinary writes: 4,096 rows, CPU cycles
+per row, median and range of five alternating passes, load average 22-40.
+
+| corpus | JSON | typed columns | text compressed | shredded | B/row JSON | typed | compressed | shredded |
+|---|---|---|---|---|---|---|---|---|
+| logs | 3,731 (3,711-6,022) | 571 (557-714) | 1,281 (1,223-1,409) | 2,454 (2,427-2,726) | 212.2 | 198.8 | 62.5 | 18.1 |
+| numbers | 25,980 (23,216-32,744) | 3,913 (3,867-4,383) | 3,973 (3,913-4,091) | 11,067 (10,983-16,046) | 382.6 | 369.2 | 369.2 | 117.3 |
+| api | 2,703 (2,576-4,292) | 2,587 (2,423-3,088) | **6,044** (4,789-6,393) | **7,529** (7,365-7,689) | 591.1 | 577.7 | 200.6 | 92.3 |
+| wide | 4,944 (4,514-5,518) | 4,711 (4,424-6,008) | **7,014** (6,915-8,956) | **11,563** (11,281-16,713) | 875.2 | 862.1 | 254.6 | 51.0 |
+
+In bold, the cases that cost the shard more than JSON. Compressing api documents
+costs 2.2 times JSON and wide ones 1.4 times: typed columns save next to nothing
+on them, so there is no saving to spend. A column must not be compressed by
+default where the reply then costs more than JSON, and this one does not know
+that yet.
+
 ## Sizes beside Arrow and ClickHouse
 
 B/row over streams of 64 batches of 4,096 rows, by TestStreamSizes. Arrow uses
@@ -352,10 +371,8 @@ text at the receiver, "one field" reads one path of every document.
 
 Rendering a shredded document takes 2 to 20 times the cycles of its text, so
 documents that go to the client whole are sent as text. The JSON row encoder
-itself only copies a document, 30 to 92 cycles; its cost on a shard, in the
-table above, is reading the stored one. api, wide and numbers have no such
-figure, because the benchmark cannot build their tables. numbers is the corpus
-most likely to cost more shredded than JSON does.
+itself only copies a document, 30 to 92 cycles; its cost on a shard, under
+"Whole documents" above, is reading the stored one.
 
 ## One field of a compressed document
 
