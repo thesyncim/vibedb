@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bufpoison"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/routegate"
 )
@@ -653,6 +654,7 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 				// the caller and retain the caller's previous buffer (if within
 				// the bounded pool cap) for the next RPC on this slot.
 				callerPrev := *payloadBuf
+				bufpoison.Fill(callerPrev)
 				*payloadBuf = slot.payloadBuf
 				if cap(callerPrev) <= replicatedReadScratchMaxPoolCap {
 					slot.payloadBuf = callerPrev[:0]
@@ -979,6 +981,7 @@ func (c *ReplicatedMuxConn) readLoop() {
 		}
 		slot.mu.Unlock()
 		c.readDecoded = ReplicatedResponse{}
+		bufpoison.Fill(body[:len(body):len(body)])
 		if peeked {
 			if _, err := c.reader.Discard(rem); err != nil {
 				c.fail(err)
