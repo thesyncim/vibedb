@@ -3,6 +3,8 @@ package driver
 import (
 	"errors"
 	"testing"
+
+	sqlstmt "github.com/thesyncim/vibedb/internal/stmt"
 )
 
 var nestedHistory = []string{
@@ -56,7 +58,7 @@ func TestTriggerNestedRollback(t *testing.T) {
 			// can stop the cycle, so the nesting limit must abort all writes.
 			exec("CREATE FUNCTION back_to_payment() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO payment(id, amount) VALUES(NEW.amount, NEW.amount); RETURN NULL; END; $$")
 			exec("CREATE TRIGGER back_to_payment AFTER INSERT ON history FOR EACH ROW EXECUTE FUNCTION back_to_payment()")
-			if _, err = db.Exec("INSERT INTO payment(id,amount) VALUES(5,50)"); !errors.Is(err, errTriggerCycle) {
+			if _, err = db.Exec("INSERT INTO payment(id,amount) VALUES(5,50)"); !errors.Is(err, sqlstmt.ErrTriggerDepth) {
 				t.Fatalf("expected cycle refusal, got %v", err)
 			}
 			check("SELECT count(*) FROM payment", 2)

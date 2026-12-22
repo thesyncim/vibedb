@@ -464,7 +464,7 @@ func (t *tx) commitTxExtendedStagedTail(
 		if triggers.afterRows {
 			for i := range staged {
 				row := &staged[i]
-				if err := triggers.fireRow(ctx, row.document, images.get(i), images.event(i, triggers.events[0])); err != nil {
+				if err := triggers.fireRow(ctx, row.document, images.get(i), images.event(i, triggers.Event(0))); err != nil {
 					return nil, err
 				}
 			}

@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 
+	sqlstmt "github.com/thesyncim/vibedb/internal/stmt"
 	ast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -55,7 +56,7 @@ func validateTransitionTargets(m *tableMeta, event ast.TriggerEvent, lookup func
 type transitionChild struct {
 	step    *stmt
 	binding *TriggerInfo
-	started bool
+	stream  sqlstmt.RowStream[tableMeta]
 }
 
 func (p *localTriggerPlan) prepareTransitions(ctx context.Context, m *tableMeta, event ast.TriggerEvent) error {
@@ -102,20 +103,11 @@ func (p *localTriggerPlan) prepareTransitions(ctx context.Context, m *tableMeta,
 			p.children[a.insert] = child
 		}
 		child.step.transitionChild = target
-		child.started = false
+		child.stream = sqlstmt.RowStream[tableMeta]{}
+		child.stream.Table, child.stream.Engine = target, child.step.localTriggers()
+		child.stream.Add(ast.TriggerInsert, true)
 		return child.step.checkRBAC()
 	})
-}
-
-func (t *transitionChild) start(ctx context.Context) error {
-	if t.started {
-		return nil
-	}
-	if err := t.step.fireLocalStatementTrigger(ctx, t.step.transitionChild, ast.TriggerInsert, false); err != nil {
-		return err
-	}
-	t.started = true
-	return nil
 }
 
 func (p *localTriggerPlan) EndTransitionInsert(insert *ast.Statement) error {
@@ -126,11 +118,7 @@ func (p *localTriggerPlan) EndTransitionInsert(insert *ast.Statement) error {
 	if child == nil {
 		return nil
 	}
-	if err := child.start(p.ctx); err != nil {
-		return err
-	}
-	child.started = false
-	return child.step.fireLocalStatementTrigger(p.ctx, child.step.transitionChild, ast.TriggerInsert, true)
+	return child.stream.End(p.ctx)
 }
 
 func (c *conn) transitionTarget(name string) (*tableMeta, error) {

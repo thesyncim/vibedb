@@ -459,7 +459,7 @@ type DistributedTxSession struct {
 	coord          *distributedtxn.InteractiveCoordinator
 	txn            *distributedtxn.InteractiveTxn
 	readOnly       bool
-	triggerDepth   uint8
+	triggerDepth   int
 	batch          *transitionBatch
 	triggerInvoker *postgresSession
 	isolation      driver.IsolationLevel

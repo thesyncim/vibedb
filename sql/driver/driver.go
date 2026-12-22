@@ -312,7 +312,7 @@ type conn struct {
 	portals        PortalRegistry
 	triggerScratch []byte
 	triggerFrame   *triggerVMFrame
-	triggerDepth   uint8
+	triggerDepth   int
 	requestCancel  contextCancelScope
 	memory         *memoryConnector
 	db             *database

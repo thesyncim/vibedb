@@ -19,8 +19,8 @@ endpoint over a file catalog, which prints a text value with JSON quotes.
   tables. While a trigger uses a function, `DROP FUNCTION` returns
   `2BP01`. **Known defect:** another session can still drop or replace
   that function; the trigger keeps the body it was created with.
-- A table accepts up to 128 triggers. Nesting beyond 32 levels aborts
-  the statement. Triggers with the same event and timing run in name order.
+- A table accepts up to 128 triggers. Nesting beyond 664 levels aborts
+  the statement with `54001`, the depth PostgreSQL 16 reaches by default. Triggers with the same event and timing run in name order.
 - A rewrite can change non-key fields on a table without generated
   columns. Audit writes target a different table. Trigger functions
   support a subset of PL/pgSQL and exclude dynamic SQL.
@@ -248,6 +248,9 @@ Foreign-key actions such as `ON UPDATE CASCADE` and `ON DELETE CASCADE`
 run child row triggers and dispatch statement triggers once per affected
 child table and event in a nonempty cascade batch. An audit failure rolls
 back the parent write and child changes together.
+
+**Known defect:** the child's `AFTER` triggers run before the parent's.
+PostgreSQL runs them last, after the parent's `AFTER` statement triggers.
 
 ## Transition tables
 
