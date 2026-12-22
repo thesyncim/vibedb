@@ -3359,21 +3359,6 @@ func parseTimestampForArith(s string) (time.Time, bool, bool) {
 	return time.Time{}, false, false
 }
 
-func nextSpaceField(s string) (field, rest string, ok bool) {
-	i := 0
-	for i < len(s) && isASCIISpace(s[i]) {
-		i++
-	}
-	if i == len(s) {
-		return "", "", false
-	}
-	start := i
-	for i < len(s) && !isASCIISpace(s[i]) {
-		i++
-	}
-	return s[start:i], s[i:], true
-}
-
 // parsePGInterval reads interval text with PostgreSQL's interval input
 // function. Months and days stay apart from the clock part; years fold into
 // months, as PostgreSQL stores them.
