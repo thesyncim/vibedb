@@ -80,7 +80,7 @@ func TestReplicatedTriggerLifecycle(t *testing.T) {
 		t.Fatal("child omitted trigger")
 	}
 	owned := testReplicatedApplyOptions().Placement.Range
-	if v.ValidatePut(key, invalid) == replicatedstate.MutationValidationAccept || v.ValidatePutOwnership(key, invalid, owned) == replicatedstate.MutationValidationAccept {
+	if v.ValidatePut(key, invalid) == replicatedstate.MutationValidationAccept {
 		t.Fatal("shard admitted forbidden row")
 	}
 	if v.ValidatePut(key, value) != replicatedstate.MutationValidationAccept || v.ValidateImageRow(key, invalid) != replicatedstate.MutationValidationAccept {

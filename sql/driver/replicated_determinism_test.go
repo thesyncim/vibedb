@@ -78,18 +78,11 @@ func TestReplicaRulesCannotCallUserFunctions(t *testing.T) {
 	if err := validateClusterCheckExpression("", 0, "my_wasm_func(name) = 1"); err == nil {
 		t.Fatal("DDL admitted a CHECK that calls a user function")
 	}
-	if err := validateGeneratedColumnDefs(parseColumns(t, `CREATE TABLE t (id TEXT PRIMARY KEY, g INT GENERATED ALWAYS AS (my_wasm_func(id)) STORED)`)); err == nil {
-		t.Fatal("cluster DDL admitted a generated column that calls a user function")
+	for _, column := range []string{"g INT GENERATED ALWAYS AS (my_wasm_func(id)) STORED", "g INT DEFAULT my_wasm_func(id)"} {
+		if _, err := sqlast.ParseStatement(`CREATE TABLE t (id TEXT PRIMARY KEY, ` + column + `)`); err == nil {
+			t.Fatalf("cluster DDL admitted %s", column)
+		}
 	}
-}
-
-func parseColumns(t *testing.T, sql string) []sqlast.ColumnDef {
-	t.Helper()
-	stmt, err := sqlast.ParseStatement(sql)
-	if err != nil {
-		return nil
-	}
-	return stmt.CreateTable.Columns
 }
 
 // PostgreSQL 16 refuses each of these with 42P17.

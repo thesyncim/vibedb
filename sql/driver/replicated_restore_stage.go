@@ -416,8 +416,12 @@ func (s *ReplicatedRestoreStage) Activate(
 		if !restoreProjectionPrefix(s.table.collection, s.projection) {
 			return ReplicatedChildActivation{}, ErrReplicatedRestoreStageProof
 		}
+		image, ok := relations[0].Target.Validator.(*replicatedSQLMutationValidator)
+		if !ok {
+			return ReplicatedChildActivation{}, ErrReplicatedRestoreStageProof
+		}
 		for _, row := range s.projection {
-			if relations[0].Target.Validator.ValidatePut(row.Key, row.Value) != replicatedstate.MutationValidationAccept {
+			if image.ValidateImageRow(row.Key, row.Value) != replicatedstate.MutationValidationAccept {
 				return ReplicatedChildActivation{}, ErrReplicatedRestoreStageProof
 			}
 			if err := s.table.collection.Update(func(batch *durable.WriteBatch) error { return batch.Put(row.Key, row.Value) }); err != nil {
