@@ -7,6 +7,7 @@ import (
 
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 type testFileOverlayEntry struct {
@@ -30,21 +31,10 @@ func (o *testFileOverlay) Lookup(key []byte) ([]byte, bool, bool) {
 	return entry.doc, entry.present, true
 }
 
-func (o *testFileOverlay) RangeInserts(visit func([]byte) error) error {
-	for _, entry := range o.entries {
-		if entry.insert && entry.present {
-			if err := visit(entry.doc); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (o *testFileOverlay) RangePresent(visit func([]byte) error) error {
+func (o *testFileOverlay) RangePresent(visit func(key, value []byte) error) error {
 	for _, entry := range o.entries {
 		if entry.present {
-			if err := visit(entry.doc); err != nil {
+			if err := visit(byteview.Bytes(entry.key), entry.doc); err != nil {
 				return err
 			}
 		}

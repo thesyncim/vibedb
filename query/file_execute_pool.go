@@ -1,11 +1,13 @@
 package query
 
 import (
-	"fmt"
+	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -80,8 +82,8 @@ type filePool struct {
 
 	// done counts the workers this execution woke that have not yet parked.
 	done sync.WaitGroup
-	// scanState is the scanner goroutine's working state. See serveScan.
-	scanState fileScanState
+	// scan is the scanner goroutine's working state.
+	scan fileScan
 	// dropped is the consumer's drop frontier: every batch sequence below it has
 	// been consumed and had its rows released, by a spill or by an unordered
 	// LIMIT's trim. Workers read it between batches to decide whether their row
@@ -108,7 +110,6 @@ type fileJob struct {
 	masks     []store.Mask
 	scanRange *FileRangeSource
 	skip      *durable.DataSkippingFilter
-	overflow  *[]byte
 	slots     []fileSlot
 	spaces    []Workspace
 	segments  []*store.Segment
@@ -279,12 +280,10 @@ func (pool *filePool) work(at int) {
 	arenas := &job.arenas[at]
 	for {
 		batch := <-pool.jobs
-		// The end-of-stream sentinel. flush never publishes a batch with no
-		// rows, so an empty one cannot be mistaken for work; the scanner sends
-		// exactly one per woken worker and each worker takes exactly one, which
-		// is what keeps jobs balanced without a close the next execution could
-		// not undo.
-		if len(batch.ends) == 0 {
+		// The end-of-stream sentinel. The scanner sends exactly one per woken
+		// worker and each worker takes exactly one, which is what keeps jobs
+		// balanced without a close the next execution could not undo.
+		if batch.docs == nil {
 			return
 		}
 		if err := cancellationError(job.cancel); err != nil {
@@ -310,90 +309,97 @@ func (pool *filePool) work(at int) {
 
 // serveScan is the parked scanner's whole life.
 func (pool *filePool) serveScan(wake chan struct{}) {
-	// The row callback is built once, here, and reused by every scan. It has to
-	// be a closure because the snapshot range primitives take a func value, and
-	// a closure built per scan is a heap allocation per execution — the last one
-	// left on this path once the goroutines and channels stopped being minted.
-	// Closing over the pool alone rather than over the scan's own locals is what
-	// makes one instance serve every scan; the locals it used to capture live in
-	// scanState instead, which is sound because exactly one scanner goroutine
-	// ever exists.
-	row := pool.appendRow
-	overlayRow := pool.appendOverlayRow
-	overlayCandidate := pool.appendOverlayCandidate
-	overlayInsert := pool.appendOverlayInsert
+	sink := pool.publish // one func value serves every scan
 	for range wake {
-		pool.runScan(row, overlayRow, overlayCandidate, overlayInsert)
+		pool.runScan(sink)
 	}
 }
 
-// fileScanState is the scanner's per-execution working state. It lives on the
-// pool rather than in the scanner's frame so the row callback can close over
-// nothing but the pool; see serveScan.
-type fileScanState struct {
-	batch fileBatch
+// fileScan is the scanner's state. The readers keep their buffers between
+// executions and nothing else.
+type fileScan struct {
+	file  *tableaccess.DurableReader
+	merge tableaccess.MergeReader
+	lower []byte
+	seq   uint64
 	out   fileScanResult
+}
+
+// scanContext tells a reader when the execution was canceled or needs no more
+// rows.
+type scanContext filePool
+
+func (c *scanContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *scanContext) Done() <-chan struct{}       { return nil }
+func (c *scanContext) Value(any) any               { return nil }
+
+func (c *scanContext) Err() error {
+	if err := cancellationError(c.job.cancel); err != nil {
+		c.stopped.Store(true)
+		return err
+	}
+	if c.stopped.Load() {
+		return errFileExecutionStopped
+	}
+	return nil
 }
 
 // runScan reads the snapshot into batches, publishes each under one credit, and
 // reports what it did.
-func (pool *filePool) runScan(
-	row func(key, value []byte) error,
-	overlayRow func(key, value []byte) error,
-	overlayCandidate func(key, value []byte) error,
-	overlayInsert func(value []byte) error,
-) {
-	job := &pool.job
-	pool.scanState = fileScanState{batch: takeFileBatch(job.slots, 0, 0)}
-	var err error
-	switch {
-	case job.scanRange != nil && job.masks != nil:
-		*job.overflow, err = job.snapshot.RangeMasksBoundsRawBuffer(
-			job.masks, job.scanRange.lower, job.scanRange.upper,
-			(*job.overflow)[:0], job.scanRange.lowerExclusive, row,
-		)
-	case job.scanRange != nil:
-		*job.overflow, err = job.snapshot.RangeBoundsRawBuffer(
-			job.scanRange.lower, job.scanRange.upper, (*job.overflow)[:0],
-			job.scanRange.lowerExclusive, row,
-		)
-	case job.overlay != nil && job.masks != nil:
-		*job.overflow, err = job.snapshot.RangeMasksRawBuffer(
-			job.masks, (*job.overflow)[:0], overlayCandidate,
-		)
-		if err == nil {
-			err = cancellationError(job.cancel)
-		}
-		if err == nil {
-			err = job.overlay.RangePresent(overlayInsert)
-		}
-	case job.overlay != nil:
-		*job.overflow, err = job.snapshot.RangeRawBuffer((*job.overflow)[:0], overlayRow)
-		if err == nil {
-			err = cancellationError(job.cancel)
-		}
-		if err == nil {
-			err = job.overlay.RangeInserts(overlayInsert)
-		}
-	case job.skip != nil:
-		*job.overflow, err = job.snapshot.RangeDataSkippingRawBuffer(
-			job.skip, (*job.overflow)[:0], row,
-		)
-	case job.masks == nil:
-		*job.overflow, err = job.snapshot.RangeRawBuffer((*job.overflow)[:0], row)
-	default:
-		*job.overflow, err = job.snapshot.RangeMasksRawBuffer(job.masks, (*job.overflow)[:0], row)
+//
+// The buffers of the batch being filled belong to the reader, and its slot is
+// empty meanwhile: publish trades them for those of the next slot.
+func (pool *filePool) runScan(sink tableaccess.Sink) {
+	job, st := &pool.job, &pool.scan
+	st.seq, st.out = 0, fileScanResult{}
+	if st.file == nil {
+		st.file = tableaccess.NewDurableReader(nil)
 	}
+	st.file.Reset(job.snapshot)
+	st.file.Narrow = tableaccess.Narrow{Masks: job.masks, Skip: job.skip}
+	maxBytes := int(min(job.opts.batchBytes, math.MaxInt))
+	st.file.MaxBytes = maxBytes
+	st.file.Buffer().Take(pool.slotDocs())
+
+	var staged tableaccess.Staged
+	if job.overlay != nil {
+		staged = job.overlay
+	}
+	var span tableaccess.Span
+	if r := job.scanRange; r != nil {
+		if len(r.lower) != 0 {
+			span.Lower = r.lower
+		}
+		if len(r.upper) != 0 {
+			span.Upper = r.upper
+		}
+		if r.lowerExclusive {
+			// The next key after r.lower.
+			st.lower = append(append(st.lower[:0], r.lower...), 0)
+			span.Lower = st.lower
+		}
+		if r.keep.filter != nil {
+			// It hides rows and stores none, so the span's order stays.
+			staged = &r.keep
+		}
+	}
+	var reader tableaccess.Reader = st.file
+	if staged != nil {
+		st.merge.Reset(reader, staged)
+		st.merge.MaxBytes = maxBytes
+		reader = &st.merge
+	}
+	ctx := (*scanContext)(pool)
+	err := reader.Scan(ctx, span, nil, job.opts.batchRows, sink)
 	if err == nil {
 		err = cancellationError(job.cancel)
 	}
-	if err == nil {
-		err = pool.flush()
-	}
-	out := pool.scanState.out
-	if out.err == nil {
-		out.err = err
-	}
+	st.out.err = err
+
+	st.file.Buffer().Take(pool.slotDocs())
+	st.file.Reset(nil)
+	st.file.Narrow = tableaccess.Narrow{}
+	st.merge.Reset(nil, nil)
 	// One end-of-stream sentinel per worker this execution woke. It replaces
 	// closing the jobs channel, which a reused channel cannot offer twice, and
 	// it balances exactly: the scanner sends job.active of them and each woken
@@ -401,29 +407,30 @@ func (pool *filePool) runScan(
 	for range job.active {
 		pool.jobs <- fileBatch{}
 	}
-	pool.scanState = fileScanState{}
-	pool.scanDone <- out
+	pool.scanDone <- st.out
 }
 
-// flush publishes the batch under construction, if it has any rows.
-func (pool *filePool) flush() error {
-	st := &pool.scanState
-	if len(st.batch.ends) == 0 {
-		return cancellationError(pool.job.cancel)
-	}
-	if err := cancellationError(pool.job.cancel); err != nil {
-		pool.stopped.Store(true)
+// slotDocs is the batch storage of the sequence being filled. See fileSlot for
+// why no one else can be using it.
+func (pool *filePool) slotDocs() *tableaccess.RowBatch {
+	slots := pool.job.slots
+	return &slots[pool.scan.seq%uint64(len(slots))].docs
+}
+
+// publish hands one batch to the workers.
+func (pool *filePool) publish(b *tableaccess.RowBatch) error {
+	if err := (*scanContext)(pool).Err(); err != nil {
 		return err
 	}
-	if pool.stopped.Load() {
-		return errFileExecutionStopped
+	st := &pool.scan
+	batch := fileBatch{
+		seq: st.seq, base: st.out.rows, docs: pool.slotDocs(), bytes: int64(b.Bytes()),
 	}
-	slots := pool.job.slots
-	// The grown buffers go back into the slot before the batch is published: the
-	// slice headers travelling down the jobs channel are a copy, so without this
-	// the capacity every append just bought would be dropped on the floor the
-	// moment the local is reassigned.
-	slots[st.batch.seq%uint64(len(slots))].batch = st.batch
+	st.out.rows += uint64(b.Len())
+	st.out.batches++
+	st.out.peakRows = max(st.out.peakRows, b.Len())
+	st.out.peakBytes = max(st.out.peakBytes, batch.bytes)
+	b.Take(batch.docs)
 	// The credit and the batch are taken and sent with nothing between them that
 	// can fail. That is what makes the two counts equal at the end of the scan,
 	// which is what makes reusing both channels safe; see filePool. Both sends
@@ -431,116 +438,8 @@ func (pool *filePool) flush() error {
 	// can block forever, because the consumer drains until the scanner tells it
 	// how many batches there were, and the scanner has not told it yet.
 	pool.credits <- struct{}{}
-	pool.jobs <- st.batch
-	st.out.batches++
-	st.batch = takeFileBatch(slots, st.batch.seq+1, st.out.rows)
+	pool.jobs <- batch
+	st.seq++
+	b.Take(pool.slotDocs())
 	return nil
-}
-
-// appendRow accumulates one document into the batch under construction and
-// publishes the batch when it reaches either bound.
-func (pool *filePool) appendRow(key, value []byte) error {
-	if err := cancellationError(pool.job.cancel); err != nil {
-		pool.stopped.Store(true)
-		return err
-	}
-	if !pool.job.scanRange.kept(key) {
-		return nil
-	}
-	if pool.stopped.Load() {
-		return errFileExecutionStopped
-	}
-	st := &pool.scanState
-	slot := &pool.job.slots[st.batch.seq%uint64(len(pool.job.slots))]
-	if err := reserveFileBatchRow(&st.batch, slot, len(value)); err != nil {
-		return err
-	}
-	st.batch.data = append(st.batch.data, value...)
-	st.batch.ends = append(st.batch.ends, len(st.batch.data))
-	st.batch.bytes += int64(len(value))
-	st.out.rows++
-	if len(st.batch.ends) > st.out.peakRows {
-		st.out.peakRows = len(st.batch.ends)
-	}
-	if st.batch.bytes > st.out.peakBytes {
-		st.out.peakBytes = st.batch.bytes
-	}
-	opts := pool.job.opts
-	if len(st.batch.ends) >= opts.batchRows || st.batch.bytes >= opts.batchBytes {
-		return pool.flush()
-	}
-	return nil
-}
-
-func reserveFileBatchRow(
-	batch *fileBatch,
-	slot *fileSlot,
-	valueBytes int,
-) error {
-	maxInt := int(^uint(0) >> 1)
-	if valueBytes < 0 || len(batch.data) > maxInt-valueBytes ||
-		len(batch.ends) == maxInt {
-		return fmt.Errorf("query: durable raw batch size overflows int")
-	}
-	dataRequired := len(batch.data) + valueBytes
-	dataCapacity := cap(batch.data)
-	if dataRequired > dataCapacity {
-		dataCapacity = growCap(dataCapacity, dataRequired)
-	}
-	endRequired := len(batch.ends) + 1
-	endCapacity := cap(batch.ends)
-	if endRequired > endCapacity {
-		endCapacity = growCap(endCapacity, endRequired)
-	}
-	if dataRequired > cap(batch.data) {
-		next := make([]byte, len(batch.data), dataCapacity)
-		copy(next, batch.data)
-		batch.data = next
-		slot.batch.data = next
-	}
-	if endRequired > cap(batch.ends) {
-		next := make([]int, len(batch.ends), endCapacity)
-		copy(next, batch.ends)
-		batch.ends = next
-		slot.batch.ends = next
-	}
-	return nil
-}
-
-// appendOverlayRow merges one base row with the staged-write layer. It is a
-// distinct callback so the ordinary scanner has no per-row overlay branch.
-func (pool *filePool) appendOverlayRow(key, value []byte) error {
-	if err := cancellationError(pool.job.cancel); err != nil {
-		pool.stopped.Store(true)
-		return err
-	}
-	if replacement, present, shadowed := pool.job.overlay.Lookup(key); shadowed {
-		if !present {
-			return nil
-		}
-		value = replacement
-	}
-	return pool.appendRow(key, value)
-}
-
-// appendOverlayCandidate emits only untouched base candidates. Every shadowing
-// replacement is evaluated once through RangePresent after the base candidate
-// pass, including replacements whose old value was not a candidate.
-func (pool *filePool) appendOverlayCandidate(key, value []byte) error {
-	if err := cancellationError(pool.job.cancel); err != nil {
-		pool.stopped.Store(true)
-		return err
-	}
-	if _, _, shadowed := pool.job.overlay.Lookup(key); shadowed {
-		return nil
-	}
-	return pool.appendRow(key, value)
-}
-
-func (pool *filePool) appendOverlayInsert(value []byte) error {
-	if err := cancellationError(pool.job.cancel); err != nil {
-		pool.stopped.Store(true)
-		return err
-	}
-	return pool.appendRow(nil, value)
 }

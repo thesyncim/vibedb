@@ -118,6 +118,9 @@ for expressions, joins, subqueries, CTEs, set operations and windows.
 Keep the source alive until you finish reading. A cell can expose a
 `Bool`, `Int64`, `Float64`, `Text` or `TextBytes` value. Check `IsNull`
 when absence affects the result. Treat borrowed bytes as read-only.
+
+With staged writes, an unordered scan returns unchanged rows first, then the
+rows the transaction stored. Use `ORDER BY` when order matters.
 Use `JSON` to encode one value or `AppendJSON` with your own buffer.
 
 For repeated reads keep one workspace per worker. Here `q` is the

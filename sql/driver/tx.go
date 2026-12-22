@@ -1232,7 +1232,7 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 	return query.FromSegment(&state.emptyDocs), nil
 }
 
-// Lookup, RangeInserts, RangePresent, and LenDelta implement query.FileOverlay
+// Lookup, RangePresent, and LenDelta implement query.FileOverlay
 // directly over the transaction's bounded pending map. Documents remain stable
 // for the execution: the connection refuses another statement while rows are
 // open.
@@ -1260,13 +1260,13 @@ func (s *txTable) RangeInserts(visit func(value []byte) error) error {
 	return nil
 }
 
-func (s *txTable) RangePresent(visit func(value []byte) error) error {
+func (s *txTable) RangePresent(visit func(key, value []byte) error) error {
 	for wi := range s.writes.count() {
-		_, mutation := s.writes.at(wi)
+		key, mutation := s.writes.at(wi)
 		if mutation.remove {
 			continue
 		}
-		if err := visit(mutation.document()); err != nil {
+		if err := visit(byteview.Bytes(key), mutation.document()); err != nil {
 			return err
 		}
 	}

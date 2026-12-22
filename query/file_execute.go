@@ -16,6 +16,7 @@ import (
 
 	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/internal/nodemem"
+	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -506,7 +507,7 @@ func (w *fileWorkspace) abort() {
 // fileArena, which is rewound at the start of an execution and retired by a
 // spill — which is what lets a spill hand their bytes back.
 type fileSlot struct {
-	batch   fileBatch
+	docs    tableaccess.RowBatch
 	accs    []aggAcc
 	rows    []fileRow
 	groups  []fileGroup
@@ -1134,8 +1135,7 @@ func (p *plan) runFileSnapshotBatched(
 	}
 	pool.start(fileJob{
 		p: p, snapshot: snapshot, overlay: overlay, masks: candidateMasks,
-		scanRange: rangeSource, skip: skipFilter,
-		overflow: &e.file.overflow, slots: slots,
+		scanRange: rangeSource, skip: skipFilter, slots: slots,
 		spaces: e.file.workers, segments: e.file.segments,
 		arenas: e.file.arenas, opts: n, active: n.workers,
 		budget: &e.Workspace.aggregateBudget, cancel: e.Options.Cancel,
@@ -1578,35 +1578,28 @@ func fileExecutionError(first, scan error) error {
 	return first
 }
 
+// A fileBatch is one batch of documents on its way to a worker. Its slot owns
+// docs; keys are empty when the scan had no use for them.
 type fileBatch struct {
 	seq   uint64
-	base  uint64
-	data  []byte
-	ends  []int
+	base  uint64 // rows in the batches before this one
+	docs  *tableaccess.RowBatch
 	bytes int64
 }
 
-// takeFileBatch rewinds the ring slot sequence seq owns and returns it ready to
-// fill. The buffers survive from the last time this slot was used, which is why
-// a warm execution scans without allocating: the document bytes of a batch are
-// appended into a buffer that already reached the corpus's batch high-water
-// mark, instead of one that starts at 64 KiB and doubles its way there once per
-// batch, discarding every intermediate.
-//
-// Any buffer bought here goes into the slot before the batch is returned, not
-// only when the batch is later flushed. A scan always takes one batch it never
-// fills — the one after the last flush — and on a corpus whose batch count is
-// below the ring length that batch's slot is reached by nothing else, so leaving
-// the write-back to flush alone dropped a fresh 64 KiB buffer on the floor once
-// per execution, forever. Storing at take time costs one slice-header write and
-// makes the trailing batch as warm as every other.
+// takeFileBatch empties the ring slot of sequence seq and returns it ready to
+// fill. The slot keeps its buffers, so a warm execution allocates none.
 func takeFileBatch(slots []fileSlot, seq, base uint64) fileBatch {
-	slot := &slots[seq%uint64(len(slots))]
-	b := slot.batch
-	b.seq, b.base, b.bytes = seq, base, 0
-	b.data, b.ends = b.data[:0], b.ends[:0]
-	slot.batch = b
-	return b
+	docs := &slots[seq%uint64(len(slots))].docs
+	docs.Reset()
+	return fileBatch{seq: seq, base: base, docs: docs}
+}
+
+// advance empties a batch the caller is done with and starts the next one.
+func (b *fileBatch) advance() {
+	b.base += uint64(b.docs.Len())
+	b.bytes = 0
+	b.docs.Reset()
 }
 
 type fileScanResult struct {
@@ -1696,20 +1689,17 @@ func (p *plan) makeFilePartial(
 	// rows by construction, so this changes cost only.
 	docs.Reset()
 	if mode != filePartialDetached {
-		docs.Reserve(len(batch.ends), len(batch.data), len(batch.ends)*16)
+		docs.Reserve(batch.docs.Len(), int(batch.bytes), batch.docs.Len()*16)
 	}
-	start := 0
-	for row, end := range batch.ends {
+	for row := range batch.docs.Len() {
 		if err := cancellationCheckpoint(w.cancel, row); err != nil {
 			part.err = err
 			return part
 		}
-		document := batch.data[start:end]
-		if _, err := docs.Append(document); err != nil {
+		if _, err := docs.Append(batch.docs.Doc(row)); err != nil {
 			part.err = err
 			return part
 		}
-		start = end
 	}
 	w.text = w.text[:0]
 	w.groupKey = w.groupKey[:0]
@@ -1859,14 +1849,13 @@ func (p *plan) makeFileRawScalarPartial(
 	slot := &slots[batch.seq%uint64(len(slots))]
 	w.text = w.text[:0]
 	count := 0
-	start := 0
-	for row, end := range batch.ends {
+	for row := range batch.docs.Len() {
 		if err := cancellationCheckpoint(w.cancel, row); err != nil {
 			part.err = err
 			return part, true
 		}
 		matched, complete := rawTopLevelScalarMatch(
-			batch.data[start:end], key, lit, &w.text,
+			batch.docs.Doc(row), key, lit, &w.text,
 		)
 		if !complete {
 			return filePartial{}, false
@@ -1874,7 +1863,6 @@ func (p *plan) makeFileRawScalarPartial(
 		if matched {
 			count++
 		}
-		start = end
 	}
 	accs := resize(slot.accs, len(p.columns))
 	resetAggs(accs)

@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -89,7 +90,6 @@ func (p *plan) runFileSmall(e *Exec, snapshot *durable.Snapshot, span *FileRange
 	s.work.eval.bindCorrelations(e.Workspace.correlations)
 	s.batch = takeFileBatch(s.slots[:], 0, 0)
 	defer func() {
-		s.slots[0].batch = s.batch
 		clear(s.arena.heads) // borrowed batch values must not retain old arenas
 		clear(s.cells)
 		clear(s.projectionScalars)
@@ -181,10 +181,7 @@ func (p *plan) runValidatedRawInto(e *Exec, raw []byte) error {
 	s.work.eval.bindCorrelations(e.Workspace.correlations)
 	s.batch = takeFileBatch(s.slots[:], 0, 0)
 	defer func() {
-		// This batch borrows raw. Never park its capacity as a writable scan
-		// buffer: a later durable scan could otherwise overwrite caller input.
-		s.batch.data = nil
-		s.slots[0].batch = s.batch
+		s.batch.docs.Reset() // it borrows raw
 		s.work.clearBorrowedViews()
 		clear(s.arena.heads)
 		clear(s.projectionScalars)
@@ -200,8 +197,7 @@ func (p *plan) runValidatedRawInto(e *Exec, raw []byte) error {
 	if err := prepareResult(&e.Result, p, 0); err != nil {
 		return err
 	}
-	s.batch.data = raw
-	s.batch.ends = append(s.batch.ends, len(raw))
+	tableaccess.AppendBorrowed(s.batch.docs, nil, raw)
 	s.batch.bytes = int64(len(raw))
 	s.stats = ExecStats{
 		Workers: 1, RowsTotal: 1, RowsScanned: 1, CandidateRows: 1,
@@ -220,8 +216,7 @@ func (p *plan) runValidatedRawInto(e *Exec, raw []byte) error {
 		if handled {
 			s.stats.Batches++
 			s.stats.BufferedBytes = max(s.stats.BufferedBytes, retained)
-			s.batch.base += uint64(len(s.batch.ends))
-			s.batch.data, s.batch.ends, s.batch.bytes = s.batch.data[:0], s.batch.ends[:0], 0
+			s.batch.advance()
 			err = appendErr
 			if err == nil {
 				err = s.work.checkCanceled()
@@ -248,23 +243,20 @@ func (s *fileSmallScan) appendRow(key, value []byte) error {
 	if !s.ordered && s.batch.bytes+int64(len(value)) > s.opts.batchBytes {
 		return errFileSmallDeclined
 	}
-	if err := reserveFileBatchRow(&s.batch, &s.slots[0], len(value)); err != nil {
-		return err
-	}
-	s.batch.data = append(s.batch.data, value...)
-	s.batch.ends = append(s.batch.ends, len(s.batch.data))
+	s.batch.docs.Append(nil, value)
+	rows := s.batch.docs.Len()
 	s.batch.bytes += int64(len(value))
 	s.stats.RowsScanned++
-	s.stats.PeakBatchRows = max(s.stats.PeakBatchRows, len(s.batch.ends))
+	s.stats.PeakBatchRows = max(s.stats.PeakBatchRows, rows)
 	s.stats.PeakBatchBytes = max(s.stats.PeakBatchBytes, s.batch.bytes)
-	if s.ordered && (len(s.batch.ends) >= min(s.opts.batchRows, s.p.fileStreamLimit()-s.e.Result.RowCount) || s.batch.bytes >= s.opts.batchBytes) {
+	if s.ordered && (rows >= min(s.opts.batchRows, s.p.fileStreamLimit()-s.e.Result.RowCount) || s.batch.bytes >= s.opts.batchBytes) {
 		return s.flush()
 	}
 	return nil
 }
 
 func (s *fileSmallScan) flush() error {
-	if len(s.batch.ends) == 0 {
+	if s.batch.docs.Len() == 0 {
 		return nil
 	}
 	clear(s.arena.heads)
@@ -276,8 +268,7 @@ func (s *fileSmallScan) flush() error {
 		if handled {
 			s.stats.Batches++
 			s.stats.BufferedBytes = max(s.stats.BufferedBytes, bytes)
-			s.batch.base += uint64(len(s.batch.ends))
-			s.batch.data, s.batch.ends, s.batch.bytes = s.batch.data[:0], s.batch.ends[:0], 0
+			s.batch.advance()
 			if stopped && err == nil {
 				return errFileExecutionStopped
 			}
@@ -329,8 +320,7 @@ func (s *fileSmallScan) flush() error {
 			return err
 		}
 	}
-	s.batch.base += uint64(len(s.batch.ends))
-	s.batch.data, s.batch.ends, s.batch.bytes = s.batch.data[:0], s.batch.ends[:0], 0
+	s.batch.advance()
 	return nil
 }
 
@@ -442,7 +432,7 @@ func (p *plan) appendFileRawCoveredResult(
 	rowCells := resize((*cells)[:0], len(p.columns))
 	*cells = rowCells
 	defer clear(rowCells)
-	for row := range batch.ends {
+	for row := range batch.docs.Len() {
 		if err := cancellationCheckpoint(w.cancel, row); err != nil {
 			return retained, true, false, err
 		}
@@ -527,7 +517,7 @@ func (p *plan) prepareFileRawRows(
 	if !complete || err != nil {
 		return nil, nil, complete, err
 	}
-	rows := len(batch.ends)
+	rows := batch.docs.Len()
 	ctx.values = resize(ctx.values, len(p.valuePaths))
 	classify := func(cols []int, text *[]byte) error {
 		need := 0
@@ -579,22 +569,20 @@ func (p *plan) extractFileRawColumns(
 		}
 	}
 
-	rows := len(batch.ends)
+	rows := batch.docs.Len()
 	w.raws = resize(w.raws, len(p.valuePaths))
 	for col := range p.valuePaths {
 		raws := resize(w.raws[col], rows)
 		clear(raws)
 		w.raws[col] = raws
 	}
-	start := 0
-	for row, end := range batch.ends {
+	for row := range rows {
 		if err := cancellationCheckpoint(w.cancel, row); err != nil {
 			return nil, true, err
 		}
-		if !rawTopLevelScalars(batch.data[start:end], p.valuePaths, w.raws, row) {
+		if !rawTopLevelScalars(batch.docs.Doc(row), p.valuePaths, w.raws, row) {
 			return nil, false, nil
 		}
-		start = end
 	}
 
 	ctx := &w.ctx
