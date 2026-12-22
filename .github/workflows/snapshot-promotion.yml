@@ -18,7 +18,7 @@ permissions:
   contents: read
 concurrency:
   group: snapshot-promotion-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 jobs:
   wal-handoff:
     runs-on: ubuntu-24.04
