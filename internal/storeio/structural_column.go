@@ -105,40 +105,79 @@ func (c *StructuralColumn) Kind() StructuralKind { return c.kind }
 // Len returns the number of rows in the column.
 func (c *StructuralColumn) Len() int { return c.rows }
 
+// StructuralScratch holds reusable scratch buffers so repeated calls to
+// EncodeStructuralStringsInto and DecodeAllInto perform zero allocations.
+type StructuralScratch struct {
+	rawBuf     []byte
+	candBuf    []byte
+	tsValues   []int64
+	uuidRaws   []byte
+	uuidBits   []byte
+	ipRaws     []byte
+	decodeEnds []int
+	fsst       fsstScratch
+}
+
 // EncodeStructuralStrings encodes rows with the smallest lossless
-// representation among Timestamp, UUID, IP, FSST, and Raw. It only engages a
-// structural encoder when every row strictly conforms to canonical syntax and
-// the result is strictly smaller than the raw fallback (unless Force is used).
+// representation among Timestamp, UUID, IP, FSST, and Raw.
 func EncodeStructuralStrings(dst []byte, rows [][]byte) ([]byte, StructuralKind) {
+	var scratch StructuralScratch
+	return EncodeStructuralStringsInto(dst, rows, &scratch)
+}
+
+// EncodeStructuralStringsInto encodes rows using reusable scratch buffers so
+// warm calls perform zero heap allocations.
+func EncodeStructuralStringsInto(dst []byte, rows [][]byte, scratch *StructuralScratch) ([]byte, StructuralKind) {
+	if scratch == nil {
+		var local StructuralScratch
+		scratch = &local
+	}
 	if len(rows) == 0 {
 		return encodeRawStructural(dst, rows), StructuralRaw
 	}
-	var scratch []byte
-	rawBuf := encodeRawStructural(nil, rows)
-	best := rawBuf
+	scratch.rawBuf = encodeRawStructural(scratch.rawBuf[:0], rows)
+	bestLen := len(scratch.rawBuf)
 	bestKind := StructuralRaw
+	start := len(dst)
 
-	if enc, ok := tryEncodeTimestamps(scratch[:0], rows); ok && len(enc) < len(best) {
-		best = append([]byte(nil), enc...)
-		bestKind = StructuralTimestamp
-	}
-	if enc, ok := tryEncodeUUIDs(scratch[:0], rows); ok && len(enc) < len(best) {
-		best = append([]byte(nil), enc...)
-		bestKind = StructuralUUID
-	}
-	if enc, ok := tryEncodeIPs(scratch[:0], rows); ok && len(enc) < len(best) {
-		best = append([]byte(nil), enc...)
-		bestKind = StructuralIP
-	}
-	// Only try FSST if no fixed-width structural codec matched (or to see if
-	// FSST beats raw; structural codecs already store minimal binary values).
-	if bestKind == StructuralRaw {
-		if enc, ok := tryEncodeFSST(scratch[:0], rows); ok && len(enc) < len(best) {
-			best = enc
-			bestKind = StructuralFSST
+	if enc, ok := tryEncodeTimestamps(scratch.candBuf[:0], rows, scratch); ok {
+		scratch.candBuf = enc
+		if len(enc) < bestLen {
+			dst = append(dst[:start], enc...)
+			bestLen = len(enc)
+			bestKind = StructuralTimestamp
 		}
 	}
-	return append(dst, best...), bestKind
+	if enc, ok := tryEncodeUUIDs(scratch.candBuf[:0], rows, scratch); ok {
+		scratch.candBuf = enc
+		if len(enc) < bestLen {
+			dst = append(dst[:start], enc...)
+			bestLen = len(enc)
+			bestKind = StructuralUUID
+		}
+	}
+	if enc, ok := tryEncodeIPs(scratch.candBuf[:0], rows, scratch); ok {
+		scratch.candBuf = enc
+		if len(enc) < bestLen {
+			dst = append(dst[:start], enc...)
+			bestLen = len(enc)
+			bestKind = StructuralIP
+		}
+	}
+	if bestKind == StructuralRaw {
+		if enc, ok := tryEncodeFSST(scratch.candBuf[:0], rows, &scratch.fsst); ok {
+			scratch.candBuf = enc
+			if len(enc) < bestLen {
+				dst = append(dst[:start], enc...)
+				bestLen = len(enc)
+				bestKind = StructuralFSST
+			}
+		}
+	}
+	if bestKind == StructuralRaw {
+		dst = append(dst[:start], scratch.rawBuf...)
+	}
+	return dst, bestKind
 }
 
 // DecodeStructuralColumn parses and strictly validates src. Any truncation,
@@ -232,13 +271,27 @@ func (c *StructuralColumn) DecodeRow(dst []byte, row int) ([]byte, error) {
 
 // DecodeAll decodes every row into dst and returns slices referencing dst.
 func (c *StructuralColumn) DecodeAll(dst []byte, out [][]byte) ([]byte, [][]byte, error) {
+	var scratch StructuralScratch
+	return c.DecodeAllInto(dst, out, &scratch)
+}
+
+// DecodeAllInto decodes every row into dst using scratch so warm calls perform
+// zero heap allocations.
+func (c *StructuralColumn) DecodeAllInto(dst []byte, out [][]byte, scratch *StructuralScratch) ([]byte, [][]byte, error) {
 	if cap(out) < c.rows {
 		out = make([][]byte, c.rows)
 	} else {
 		out = out[:c.rows]
 	}
-	// Fast path: decode sequentially into dst, then re-slice by recorded ends.
-	ends := make([]int, c.rows)
+	var ends []int
+	if scratch != nil {
+		if cap(scratch.decodeEnds) < c.rows {
+			scratch.decodeEnds = make([]int, c.rows)
+		}
+		ends = scratch.decodeEnds[:c.rows]
+	} else {
+		ends = make([]int, c.rows)
+	}
 	dst = dst[:0]
 	for i := range c.rows {
 		var err error
@@ -379,6 +432,46 @@ type rawOffsetIndex struct {
 	rows     int
 	bases    []byte // ceil(rows/16) * 4 bytes
 	lens     []byte // rows * lenWidth bytes
+}
+
+func encodeRawOffsetsFromLens(dst []byte, lens []int) []byte {
+	maxLen := 0
+	for _, l := range lens {
+		if l > maxLen {
+			maxLen = l
+		}
+	}
+	lenWidth := uint8(1)
+	if maxLen > 0xFFFF {
+		lenWidth = 4
+	} else if maxLen > 0xFF {
+		lenWidth = 2
+	}
+	dst = append(dst, lenWidth)
+	blocks := (len(lens) + structuralOffsetBlockRows - 1) / structuralOffsetBlockRows
+	pos := uint32(0)
+	for b := range blocks {
+		dst = binary.LittleEndian.AppendUint32(dst, pos)
+		end := min(len(lens), (b+1)*structuralOffsetBlockRows)
+		for i := b * structuralOffsetBlockRows; i < end; i++ {
+			pos += uint32(lens[i])
+		}
+	}
+	switch lenWidth {
+	case 1:
+		for _, l := range lens {
+			dst = append(dst, byte(l))
+		}
+	case 2:
+		for _, l := range lens {
+			dst = binary.LittleEndian.AppendUint16(dst, uint16(l))
+		}
+	case 4:
+		for _, l := range lens {
+			dst = binary.LittleEndian.AppendUint32(dst, uint32(l))
+		}
+	}
+	return dst
 }
 
 func encodeRawOffsets(dst []byte, rows [][]byte) []byte {
@@ -529,7 +622,7 @@ func (c *StructuralColumn) parseRaw(body []byte) error {
 
 // --- Timestamp encoder/decoder (FOR-delta bit-packed) ---
 
-func tryEncodeTimestamps(dst []byte, rows [][]byte) ([]byte, bool) {
+func tryEncodeTimestamps(dst []byte, rows [][]byte, scratch *StructuralScratch) ([]byte, bool) {
 	if len(rows) == 0 {
 		return nil, false
 	}
@@ -538,7 +631,10 @@ func tryEncodeTimestamps(dst []byte, rows [][]byte) ([]byte, bool) {
 		return nil, false
 	}
 	scale := timestampUnitScale(frac)
-	values := make([]int64, len(rows))
+	if cap(scratch.tsValues) < len(rows) {
+		scratch.tsValues = make([]int64, len(rows))
+	}
+	values := scratch.tsValues[:len(rows)]
 	values[0] = nanos
 	minV, maxV := nanos, nanos
 	for i := 1; i < len(rows); i++ {
@@ -867,7 +963,14 @@ func packedByteLen(rows int, width uint8) int {
 func packTimestampDeltas(dst []byte, values []int64, base int64, scale uint64, width uint8) []byte {
 	need := packedByteLen(len(values), width)
 	start := len(dst)
-	dst = append(dst, make([]byte, need)...)
+	if cap(dst)-start < need {
+		nd := make([]byte, start+need)
+		copy(nd, dst)
+		dst = nd
+	} else {
+		dst = dst[:start+need]
+		clear(dst[start:])
+	}
 	out := dst[start : start+need]
 	if width == 8 {
 		for i, v := range values {
@@ -974,13 +1077,22 @@ const (
 	hexUpper = "0123456789ABCDEF"
 )
 
-func tryEncodeUUIDs(dst []byte, rows [][]byte) ([]byte, bool) {
+func tryEncodeUUIDs(dst []byte, rows [][]byte, scratch *StructuralScratch) ([]byte, bool) {
 	if len(rows) == 0 {
 		return nil, false
 	}
-	raws := make([]byte, len(rows)*16)
+	rawLen := len(rows) * 16
+	if cap(scratch.uuidRaws) < rawLen {
+		scratch.uuidRaws = make([]byte, rawLen)
+	}
+	raws := scratch.uuidRaws[:rawLen]
+	bmLen := (len(rows) + 7) / 8
+	if cap(scratch.uuidBits) < bmLen {
+		scratch.uuidBits = make([]byte, bmLen)
+	}
+	caseBits := scratch.uuidBits[:bmLen]
+	clear(caseBits)
 	hasLower, hasUpper := false, false
-	caseBits := make([]byte, (len(rows)+7)/8)
 	for i, row := range rows {
 		upper, ok := parseUUIDStrict(raws[i*16:i*16+16], row)
 		if !ok {
@@ -1098,7 +1210,7 @@ func formatUUID(dst, src []byte, upper bool) []byte {
 
 // --- IPv4 / IPv6 encoder/decoder (4 or 16 B/row, exact round-trip) ---
 
-func tryEncodeIPs(dst []byte, rows [][]byte) ([]byte, bool) {
+func tryEncodeIPs(dst []byte, rows [][]byte, scratch *StructuralScratch) ([]byte, bool) {
 	if len(rows) == 0 {
 		return nil, false
 	}
@@ -1111,7 +1223,11 @@ func tryEncodeIPs(dst []byte, rows [][]byte) ([]byte, bool) {
 	if wantV4 {
 		sz = 4
 	}
-	raws := make([]byte, len(rows)*sz)
+	rawLen := len(rows) * sz
+	if cap(scratch.ipRaws) < rawLen {
+		scratch.ipRaws = make([]byte, rawLen)
+	}
+	raws := scratch.ipRaws[:rawLen]
 	copy(raws[0:sz], first.AsSlice())
 	for i := 1; i < len(rows); i++ {
 		addr, ok := parseIPStrict(rows[i])
@@ -1133,6 +1249,21 @@ func parseIPStrict(b []byte) (netip.Addr, bool) {
 		if a4, ok := parseIPv4Strict(b); ok {
 			return netip.AddrFrom4(a4), true
 		}
+	}
+	// Reject strings that cannot be canonical IPv6 (e.g. timestamps, UUIDs)
+	// before calling netip.ParseAddr so invalid inputs never allocate an error.
+	colons := 0
+	for _, c := range b {
+		switch {
+		case c == ':':
+			colons++
+		case (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == '.':
+		default:
+			return netip.Addr{}, false
+		}
+	}
+	if colons < 2 {
+		return netip.Addr{}, false
 	}
 	addr, err := netip.ParseAddr(string(b))
 	if err != nil || addr.Zone() != "" || addr.Is4In6() {

@@ -486,3 +486,84 @@ func BenchmarkStructuralTimestampFilterU32(b *testing.B) {
 	}
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/(float64(b.N)*N), "ns/row")
 }
+
+func TestStructuralZeroAllocs(t *testing.T) {
+	const N = 256
+	rng := rand.New(rand.NewSource(11))
+	base := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+
+	tsRows := make([][]byte, N)
+	for i := range N {
+		tsRows[i] = []byte(base.Add(time.Duration(i*500) * time.Millisecond).Format("2006-01-02T15:04:05.000Z"))
+	}
+	uuidRows := make([][]byte, N)
+	for i := range N {
+		var u [16]byte
+		rng.Read(u[:])
+		uuidRows[i] = formatUUID(nil, u[:], false)
+	}
+	ipRows := make([][]byte, N)
+	for i := range N {
+		ipRows[i] = []byte(fmt.Sprintf("10.%d.%d.%d", (i>>8)&255, i&255, (i*13)&255))
+	}
+	fsstRows := generateFSSTCorpora(N)["urls"]
+
+	lo := base.Add(time.Duration(N/4*500) * time.Millisecond).UnixNano()
+	hi := base.Add(time.Duration(3*N/4*500) * time.Millisecond).UnixNano()
+
+	for _, tc := range []struct {
+		name string
+		rows [][]byte
+		want StructuralKind
+	}{
+		{"timestamp", tsRows, StructuralTimestamp},
+		{"uuid", uuidRows, StructuralUUID},
+		{"ip", ipRows, StructuralIP},
+		{"fsst", fsstRows, StructuralFSST},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var scratch StructuralScratch
+			var enc, dst []byte
+			var kind StructuralKind
+			enc, kind = EncodeStructuralStringsInto(enc[:0], tc.rows, &scratch)
+			if kind != tc.want {
+				t.Fatalf("kind=%s want=%s", kind, tc.want)
+			}
+			// Warm encode twice so scratch maps/buffers are sized.
+			enc, _ = EncodeStructuralStringsInto(enc[:0], tc.rows, &scratch)
+			if n := testing.AllocsPerRun(20, func() {
+				enc, _ = EncodeStructuralStringsInto(enc[:0], tc.rows, &scratch)
+			}); n != 0 {
+				t.Fatalf("encode allocs/run = %v, want 0", n)
+			}
+			col, err := DecodeStructuralColumn(enc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := make([][]byte, N)
+			dst, out, err = col.DecodeAllInto(dst[:0], out, &scratch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := testing.AllocsPerRun(20, func() {
+				dst, out, _ = col.DecodeAllInto(dst[:0], out, &scratch)
+			}); n != 0 {
+				t.Fatalf("decode_all allocs/run = %v, want 0", n)
+			}
+			var rowBuf [256]byte
+			rowDst := rowBuf[:0]
+			if n := testing.AllocsPerRun(20, func() {
+				rowDst, _ = col.DecodeRow(rowDst[:0], N/2)
+			}); n != 0 {
+				t.Fatalf("decode_random allocs/run = %v, want 0", n)
+			}
+			if kind == StructuralTimestamp {
+				if n := testing.AllocsPerRun(20, func() {
+					_, _ = col.CountTimestampRange(lo, hi, true, true)
+				}); n != 0 {
+					t.Fatalf("filter_range allocs/run = %v, want 0", n)
+				}
+			}
+		})
+	}
+}

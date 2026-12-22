@@ -1,8 +1,9 @@
 package storeio
 
 import (
+	"cmp"
 	"encoding/binary"
-	"sort"
+	"slices"
 )
 
 const (
@@ -30,7 +31,24 @@ type fsstDecoder struct {
 	data    []byte
 }
 
-func tryEncodeFSST(dst []byte, rows [][]byte) ([]byte, bool) {
+type fsstByteCount struct {
+	b byte
+	c uint32
+}
+
+type fsstScratch struct {
+	table      fsstTable
+	next       fsstTable
+	sample     [][]byte
+	compBuf    []byte
+	compLens   []int
+	bytesList  []fsstByteCount
+	pairCounts map[fsstSymbol]uint32
+	candsMap   map[fsstSymbol]uint64
+	cands      []fsstCand
+}
+
+func tryEncodeFSST(dst []byte, rows [][]byte, sc *fsstScratch) ([]byte, bool) {
 	if len(rows) == 0 {
 		return nil, false
 	}
@@ -42,22 +60,25 @@ func tryEncodeFSST(dst []byte, rows [][]byte) ([]byte, bool) {
 		return nil, false
 	}
 
-	sample := buildFSSTSample(rows)
-	table := trainFSST(sample)
+	sample := buildFSSTSampleInto(sc.sample[:0], rows)
+	sc.sample = sample
+	table := trainFSSTInto(sample, sc)
 	if table.count == 0 {
 		return nil, false
 	}
 
-	// Compress every row and record compressed lengths.
-	compRows := make([][]byte, len(rows))
-	var compBuf []byte
-	totalComp := 0
+	// Compress every row and record compressed lengths without allocating slices.
+	if cap(sc.compLens) < len(rows) {
+		sc.compLens = make([]int, len(rows))
+	}
+	compLens := sc.compLens[:len(rows)]
+	compBuf := sc.compBuf[:0]
 	for i, r := range rows {
 		start := len(compBuf)
 		compBuf = table.encodeRow(compBuf, r)
-		compRows[i] = compBuf[start:]
-		totalComp += len(compBuf) - start
+		compLens[i] = len(compBuf) - start
 	}
+	sc.compBuf = compBuf
 
 	// Header + symbol table + offsets + compressed bytes.
 	dst = appendStructuralHeader(dst, StructuralFSST, len(rows))
@@ -71,10 +92,8 @@ func tryEncodeFSST(dst []byte, rows [][]byte) ([]byte, bool) {
 			dst = append(dst, byte(v>>(b*8)))
 		}
 	}
-	dst = encodeRawOffsets(dst, compRows)
+	dst = encodeRawOffsetsFromLens(dst, compLens)
 	dst = append(dst, compBuf...)
-
-	// Only report ok when we have valid symbol data (caller compares size).
 	return dst, true
 }
 
@@ -352,15 +371,15 @@ func (t *fsstTable) encodeRow(dst, src []byte) []byte {
 	return dst
 }
 
-func buildFSSTSample(rows [][]byte) [][]byte {
+func buildFSSTSampleInto(dst [][]byte, rows [][]byte) [][]byte {
 	total := 0
 	for _, r := range rows {
 		total += len(r)
 	}
 	if total <= fsstSampleCap {
-		return rows
+		return append(dst[:0], rows...)
 	}
-	sample := make([][]byte, 0, min(len(rows), 512))
+	dst = dst[:0]
 	step := max(1, len(rows)/512)
 	used := 0
 	for i := 0; i < len(rows) && used < fsstSampleCap; i += step {
@@ -371,10 +390,10 @@ func buildFSSTSample(rows [][]byte) [][]byte {
 		if len(r) > 512 {
 			r = r[:512]
 		}
-		sample = append(sample, r)
+		dst = append(dst, r)
 		used += len(r)
 	}
-	return sample
+	return dst
 }
 
 type fsstCand struct {
@@ -382,45 +401,47 @@ type fsstCand struct {
 	gain uint64
 }
 
-func trainFSST(sample [][]byte) *fsstTable {
-	table := new(fsstTable)
+func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
+	table := &sc.table
 	table.reset()
-	// Seed single-byte counts for generation 0.
 	var byteCount [256]uint32
 	for _, r := range sample {
 		for _, b := range r {
 			byteCount[b]++
 		}
 	}
-	type bEntry struct {
-		b byte
-		c uint32
-	}
-	var bytesList []bEntry
+	bytesList := sc.bytesList[:0]
 	for b, c := range byteCount {
 		if c > 0 {
-			bytesList = append(bytesList, bEntry{byte(b), c})
+			bytesList = append(bytesList, fsstByteCount{byte(b), c})
 		}
 	}
-	sort.Slice(bytesList, func(i, j int) bool {
-		if bytesList[i].c != bytesList[j].c {
-			return bytesList[i].c > bytesList[j].c
+	slices.SortFunc(bytesList, func(a, b fsstByteCount) int {
+		if a.c != b.c {
+			return cmp.Compare(b.c, a.c)
 		}
-		return bytesList[i].b < bytesList[j].b
+		return cmp.Compare(a.b, b.b)
 	})
+	sc.bytesList = bytesList
 	for _, e := range bytesList {
 		if table.count >= fsstMaxSymbols {
 			break
 		}
 		table.add(fsstSymbol{val: uint64(e.b), len: 1})
 	}
+	if sc.pairCounts == nil {
+		sc.pairCounts = make(map[fsstSymbol]uint32, 1024)
+	}
+	if sc.candsMap == nil {
+		sc.candsMap = make(map[fsstSymbol]uint64, 1024)
+	}
+	pairCount := sc.pairCounts
+	candsMap := sc.candsMap
+	next := &sc.next
 
-	// Iterative training: compress sample with current table, count single
-	// symbols and adjacent pairs (concatenated up to 8 bytes), pick top 255
-	// by gain = count * len.
 	for gen := range fsstGenerations {
 		var singleCount [256]uint32
-		pairCount := make(map[fsstSymbol]uint32, 1024)
+		clear(pairCount)
 		for _, r := range sample {
 			i := 0
 			prevSym := fsstSymbol{}
@@ -446,10 +467,7 @@ func trainFSST(sample [][]byte) *fsstTable {
 			}
 		}
 
-		// Merge candidates, deduplicating symbols.
-		candsMap := make(map[fsstSymbol]uint64, len(pairCount)+table.count)
-		// Slightly discount old 1-byte symbols in early generations so longer
-		// combinations win slots quickly.
+		clear(candsMap)
 		for code := range table.count {
 			cnt := uint64(singleCount[code])
 			if cnt == 0 {
@@ -458,7 +476,6 @@ func trainFSST(sample [][]byte) *fsstTable {
 			sym := fsstSymbol{val: table.vals[code], len: table.lens[code]}
 			gain := cnt * uint64(sym.len)
 			if gen < fsstGenerations-1 && sym.len == 1 {
-				// Keep frequent single bytes alive, but boost gain slightly less.
 				gain = cnt
 			}
 			if gain > candsMap[sym] {
@@ -474,21 +491,21 @@ func trainFSST(sample [][]byte) *fsstTable {
 				candsMap[sym] = gain
 			}
 		}
-		cands := make([]fsstCand, 0, len(candsMap))
+		cands := sc.cands[:0]
 		for sym, gain := range candsMap {
 			cands = append(cands, fsstCand{sym: sym, gain: gain})
 		}
-		sort.Slice(cands, func(i, j int) bool {
-			if cands[i].gain != cands[j].gain {
-				return cands[i].gain > cands[j].gain
+		slices.SortFunc(cands, func(a, b fsstCand) int {
+			if a.gain != b.gain {
+				return cmp.Compare(b.gain, a.gain)
 			}
-			if cands[i].sym.len != cands[j].sym.len {
-				return cands[i].sym.len > cands[j].sym.len
+			if a.sym.len != b.sym.len {
+				return cmp.Compare(b.sym.len, a.sym.len)
 			}
-			return cands[i].sym.val < cands[j].sym.val
+			return cmp.Compare(a.sym.val, b.sym.val)
 		})
+		sc.cands = cands
 
-		next := new(fsstTable)
 		next.reset()
 		for _, c := range cands {
 			if next.count >= fsstMaxSymbols {
@@ -496,7 +513,6 @@ func trainFSST(sample [][]byte) *fsstTable {
 			}
 			next.add(c.sym)
 		}
-		// Add single bytes back into any remaining slots (up to 255).
 		for _, e := range bytesList {
 			if next.count >= fsstMaxSymbols {
 				break
@@ -505,7 +521,7 @@ func trainFSST(sample [][]byte) *fsstTable {
 				next.add(fsstSymbol{val: uint64(e.b), len: 1})
 			}
 		}
-		table = next
+		table, next = next, table
 	}
 	return table
 }
