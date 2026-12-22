@@ -34,7 +34,10 @@
 // a valid encoding of a document is unique.
 package jsonb
 
-import "errors"
+import (
+	"encoding/binary"
+	"errors"
+)
 
 const (
 	tagNull     = 0x00
@@ -131,20 +134,23 @@ func readOffset(b []byte, w int) int {
 	case 1:
 		return int(b[0])
 	case 2:
-		return int(b[0]) | int(b[1])<<8
+		return int(binary.LittleEndian.Uint16(b))
 	case 4:
-		return int(b[0]) | int(b[1])<<8 | int(b[2])<<16 | int(b[3])<<24
+		return int(binary.LittleEndian.Uint32(b))
 	}
-	u := uint64(0)
-	for k := 7; k >= 0; k-- {
-		u = u<<8 | uint64(b[k])
-	}
-	return int(u)
+	return int(binary.LittleEndian.Uint64(b))
 }
 
 func putOffset(b []byte, w int, v int) {
-	for k := 0; k < w; k++ {
-		b[k] = byte(v >> (8 * k))
+	switch w {
+	case 1:
+		b[0] = byte(v)
+	case 2:
+		binary.LittleEndian.PutUint16(b, uint16(v))
+	case 4:
+		binary.LittleEndian.PutUint32(b, uint32(v))
+	default:
+		binary.LittleEndian.PutUint64(b, uint64(v))
 	}
 }
 
@@ -156,11 +162,13 @@ func keyCompare[K ~string | ~[]byte](a []byte, b K) int {
 		}
 		return 1
 	}
-	if string(a) == string(b) {
-		return 0
+	for i := range a {
+		if a[i] != b[i] {
+			if a[i] < b[i] {
+				return -1
+			}
+			return 1
+		}
 	}
-	if string(a) < string(b) {
-		return -1
-	}
-	return 1
+	return 0
 }

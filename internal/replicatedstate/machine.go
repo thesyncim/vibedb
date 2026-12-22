@@ -150,6 +150,28 @@ type Machine struct {
 	logicalSchema          atomic.Uint64
 	logicalRouting         atomic.Uint64
 	logicalRouteGeneration atomic.Uint64
+
+	lastRefusal         MutationRefusal
+	hasLastRefusal      bool
+	returnedRowObserver ReturnedRowObserver
+}
+
+// SetReturnedRowObserver installs an optional synchronous callback invoked for
+// each applied mutation whose ReturnDoc flag is set. Passing nil clears it.
+func (m *Machine) SetReturnedRowObserver(observer ReturnedRowObserver) {
+	m.mu.Lock()
+	m.returnedRowObserver = observer
+	m.mu.Unlock()
+}
+
+// LastMutationRefusal returns the most recent deterministic refusal recorded by
+// planMutations (exact relation, 0-based row ordinal, result code, SQLSTATE,
+// and column/constraint detail).
+func (m *Machine) LastMutationRefusal() (MutationRefusal, bool) {
+	m.mu.RLock()
+	refusal, ok := m.lastRefusal, m.hasLastRefusal
+	m.mu.RUnlock()
+	return refusal, ok
 }
 
 // machinePoison is published independently of mu so a reader can fail closed

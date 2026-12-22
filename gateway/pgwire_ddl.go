@@ -405,6 +405,15 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver
 	if err := s.backend.DDL(ctx, s.authority, ddlText); err != nil {
 		return driver.Result{}, err
 	}
+	if ddlParsed.Kind == sqlast.KindDropTable && ddlParsed.DropTable != nil && ddlParsed.DropTable.Cascade && s.backend != nil {
+		dropped, err := s.backend.viewRegistry().dropDependentOrdinaryViews(ctx, ddlParsed.DropTable.Table)
+		if err != nil {
+			return driver.Result{}, err
+		}
+		if dropped {
+			s.endOldLeases()
+		}
+	}
 	return driver.Result{}, s.followTableDDL(ctx, nil, &ddlParsed)
 }
 
@@ -430,6 +439,19 @@ func (s *postgresSession) validateDDLViewObjectType(parsed *sqlast.Statement) er
 					return fmt.Errorf("%w: %q is a materialized view, not a table", driver.ErrWrongObjectType, info.Name)
 				}
 				return fmt.Errorf("%w: %q is a view, not a table", driver.ErrWrongObjectType, info.Name)
+			}
+			if s.txDDL == nil {
+				if parsed.DropTable.Cascade {
+					if mat := s.backend.viewRegistry().firstDependentMatView(parsed.DropTable.Table); mat != "" {
+						return fmt.Errorf("%w: table %q is required by materialized view %q; DROP dependent views first", driver.ErrDependentObjects, parsed.DropTable.Table, mat)
+					}
+				} else if dep, isMat := s.backend.viewRegistry().firstDependentView(parsed.DropTable.Table); dep != "" {
+					kind := "view"
+					if isMat {
+						kind = "materialized view"
+					}
+					return fmt.Errorf("%w: table %q is required by %s %q; DROP dependent views first", driver.ErrDependentObjects, parsed.DropTable.Table, kind, dep)
+				}
 			}
 		}
 	case sqlast.KindTruncate:

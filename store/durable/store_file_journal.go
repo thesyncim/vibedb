@@ -23,13 +23,14 @@ import (
 // a physical checkpoint eventually folds the records into the root and recycles
 // the journal. DurabilitySync uses the per-mutation form unconditionally.
 
-// recoveryJournalCheckpointRecords bounds how many worst-case records the
+// recoveryJournalCheckpointRecords is how many ordinary records the
 // preallocated journal holds before a further append reports full and forces a
 // checkpoint. It is the journal's checkpoint cadence, chosen to match the
 // buffered dirty-cache cadence within an order of magnitude while bounding
-// crash-recovery replay to a few thousand records. Worst case is
-// MaxKeyBytes+InlineValueBytes per record, so a store with small values keeps
-// many more than this many acknowledgements between checkpoints.
+// crash-recovery replay to a few thousand records. An ordinary record is
+// MaxKeyBytes plus at most ordinaryValueBytes, so a store with small values
+// keeps many more than this many acknowledgements between checkpoints, and one
+// with longer inline values fewer.
 const recoveryJournalCheckpointRecords = 2048
 
 // recoveryJournalMinCapacityBytes and recoveryJournalMaxCapacityBytes clamp the
@@ -389,8 +390,8 @@ func (c *Table) journalSiblingPath() (string, error) {
 // and sector-aligned. It is a free function so both Create and CreateFromPrimary
 // size an identical journal.
 //
-// The cadence-derived size uses the inline worst case (MaxKeyBytes +
-// InlineValueBytes) so a small-value store keeps thousands of acknowledgements
+// The cadence-derived size uses an ordinary record (MaxKeyBytes plus at most
+// ordinaryValueBytes) so a small-value store keeps thousands of acknowledgements
 // between checkpoints. An out-of-line value's redo record instead carries the
 // whole document (up to MaxDocumentBytes) so replay can re-run the Put and
 // re-derive its overflow chain. That single record can exceed the inline cadence
@@ -412,7 +413,10 @@ func recoveryJournalCapacityBytesFor(
 	recordUpper := storeio.RecoveryRecordPaddedSize(
 		sectorSize, maxKeyBytes, inlineValueBytes,
 	)
-	capacity := uint64(recordUpper) * recoveryJournalCheckpointRecords
+	ordinary := storeio.RecoveryRecordPaddedSize(
+		sectorSize, maxKeyBytes, min(inlineValueBytes, ordinaryValueBytes),
+	)
+	capacity := uint64(ordinary) * recoveryJournalCheckpointRecords
 	if capacity < recoveryJournalMinCapacityBytes {
 		capacity = recoveryJournalMinCapacityBytes
 	}

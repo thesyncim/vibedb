@@ -168,6 +168,11 @@ func (p *postgresWriteStatement) refusedUnexplained(err error) bool {
 	if !errors.As(err, &refusal) {
 		return false
 	}
+	if refusal.HasDetail && (refusal.Relation == 1 || p.insertOneRow) {
+		// Single-shard DirectMutate validated rows in statement order and
+		// returned the exact (RowIndex, SQLState, Detail) on the first attempt.
+		return false
+	}
 	switch refusal.Code {
 	case replicatedstate.ResultKeyExists:
 		return !p.insertOneRow

@@ -93,8 +93,8 @@ requests before raising [the budget](../design/exactly-once-writes.md#ledger-byt
 
 Leaf fill sets how many leaves, file bytes, and split checkpoints a
 table's rows cost. Time-ordered keys fill each compact leaf to its cap: a
-batch whose new keys all sort after a full leaf's last row splits it at the
-largest prefix that fits. Other batches split a full leaf into equal-weight
+batch whose new keys all sort after a full leaf's last row splits it at a
+prefix that fills the leaf to within 1%. Other batches split a full leaf into equal-weight
 ranges that then refill, so a random-key table's leaves run between
 about half full and full ([format](../format.md#page-envelope-and-table-graph)).
 

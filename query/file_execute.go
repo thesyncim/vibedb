@@ -243,10 +243,6 @@ type fileWorkspace struct {
 	intervalUnbounded   bool
 	extremaFilter       *durable.IntegerExtremaFilter
 	extremaFilterPath   string
-	integerGroupFilter  *durable.IntegerGroupFilter
-	integerGroupPath    string
-	integerGroupSumPath string
-	integerGroups       integerGroupWorkspace
 
 	// workers is one scan Workspace per worker goroutine, indexed by worker
 	// number. Indexing by worker rather than by batch is deliberate: nothing a
@@ -312,6 +308,8 @@ type fileWorkspace struct {
 	columns fileColumns
 	// spans is one column reader per worker, indexed like workers.
 	spans []*fileSpanReader
+	// fastGroups is the zero-alloc open-addressed table for single-int GROUP BY.
+	fastGroups fastIntGroupTable
 
 	// columnar holds reusable scratch buffers for direct "VCSB" columnar scans.
 	columnar *fileColumnarScratch
@@ -354,12 +352,9 @@ func (w *fileWorkspace) release() {
 	w.intervalUnbounded = false
 	w.extremaFilter = nil
 	w.extremaFilterPath = ""
-	w.integerGroupFilter = nil
-	w.integerGroupPath = ""
-	w.integerGroupSumPath = ""
-	w.integerGroups.release()
 	w.workers, w.bound, w.merge = nil, 0, nil
 	w.columns, w.spans = fileColumns{}, nil
+	w.fastGroups.release()
 	w.segments = nil
 	w.arenas = nil
 	w.compact = [2]fileArena{}
@@ -476,7 +471,6 @@ func (w *fileWorkspace) abort() {
 	w.rowRuns = w.rowRuns[:0]
 	clear(w.groupRuns)
 	w.groupRuns = w.groupRuns[:0]
-	w.integerGroups.reset()
 }
 
 // A fileSlot is the scratch one in-flight batch sequence owns: the scan
@@ -817,32 +811,6 @@ func (p *plan) runFileInto(
 	coveringColumns, handled, directErr := p.runDirectFileAggregate(snapshot, e)
 	if handled {
 		stats.CoveringColumns = coveringColumns
-		e.Stats = stats
-		if directErr == nil {
-			directErr = e.Workspace.checkCanceled()
-		}
-		return directErr
-	}
-	if size, done, sumErr := p.runFileIntegerSum(snapshot, e, n.memoryBytes); done {
-		stats.Workers = 1
-		stats.BufferedBytes = size
-		if sumErr == nil {
-			stats.RowsScanned = snapshot.Len()
-			sumErr = e.Workspace.checkCanceled()
-		}
-		e.Stats = stats
-		return sumErr
-	}
-	integerGroups, handled, directErr :=
-		p.runDirectFileIntegerGroups(snapshot, e, n.memoryBytes)
-	if handled {
-		// The strict integer GROUP BY lane scans one captured snapshot
-		// serially and publishes only after every compact shape has passed
-		// admission. Its scratch is bounded by the caller's MemoryBytes.
-		stats.Workers = 1
-		stats.RowsScanned = integerGroups.scanned
-		stats.GroupedIntegerRows = integerGroups.scanned
-		stats.BufferedBytes = integerGroups.bytes
 		e.Stats = stats
 		if directErr == nil {
 			directErr = e.Workspace.checkCanceled()
@@ -1190,11 +1158,25 @@ func (p *plan) runFileSnapshotBatched(
 		e.file.workers[worker].eval.bindMatches(e.Workspace.matchQueries)
 		e.file.workers[worker].eval.bindCorrelations(e.Workspace.correlations)
 	}
+	if inline && columns != nil && p.grouped && rangeSource == nil && skipFilter == nil {
+		if res, fastStats, handled, fastErr := p.tryRunFastIntGroups(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
+			return res, fastStats, fastErr
+		}
+	}
+	if p.grouped && len(e.file.fastGroups.slots) != 0 {
+		e.file.fastGroups.release()
+	}
+	var fastSum fastColumnSumPlan
+	hasFastSum := false
+	if columns != nil {
+		fastSum, hasFastSum = p.fastColumnSum(&e.file.columns)
+	}
 	pool.job = fileJob{
 		p: p, snapshot: snapshot, overlay: overlay, masks: candidateMasks,
 		scanRange: rangeSource, skip: skipFilter, slots: slots,
 		columns: columns, columnPlan: &e.file.columns, readers: e.file.spans,
-		wholeSpan: stats.RowsTotal <= oneBatch, orderedLimit: orderedLimit,
+		fastSum: fastSum, hasFastSum: hasFastSum,
+		wholeSpan: stats.RowsTotal <= oneBatch || (n.workers == 1 && hasFastSum), orderedLimit: orderedLimit,
 		spaces: e.file.workers, segments: e.file.segments,
 		arenas: e.file.arenas, opts: n, active: n.workers,
 		budget: &e.Workspace.aggregateBudget, cancel: e.Options.Cancel,

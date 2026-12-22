@@ -273,11 +273,13 @@ func (d *database) dropTableLockedContextJob(
 		}
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, name)
 	}
-	if dependent := d.firstDependentViewLocked(name, false); dependent != "" {
-		return nil, fmt.Errorf(
-			"%w: table %q is required by view %q; DROP dependent views first",
-			ErrDependentObjects, name, dependent,
-		)
+	if !drop.Cascade {
+		if dependent := d.firstDependentViewLocked(name, false); dependent != "" {
+			return nil, fmt.Errorf(
+				"%w: table %q is required by view %q; DROP dependent views first",
+				ErrDependentObjects, name, dependent,
+			)
+		}
 	}
 	if !drop.Cascade {
 		if dep := d.firstDependentPropertyGraphLocked(name); dep != "" {
@@ -333,7 +335,20 @@ func (d *database) dropTableLockedContextJob(
 	var savedFKs map[string][]foreignKeyMeta
 	var savedPropGraphMetas map[string]*propertyGraphMeta
 	var savedPropGraphs map[string]*propertyGraph
+	var savedViews map[string]*viewMeta
+	savedGrants := cloneCatalogGrants(d.catalog.Grants)
+	grantsChanged := false
 	if drop.Cascade {
+		if depViews := dependentViews(d.catalog.Views, name, false); len(depViews) != 0 {
+			savedViews = make(map[string]*viewMeta, len(depViews))
+			for _, dep := range depViews {
+				savedViews[dep] = d.catalog.Views[dep]
+				delete(d.catalog.Views, dep)
+				if d.removeObjectGrantsLocked(dep) {
+					grantsChanged = true
+				}
+			}
+		}
 		_, savedPropGraphMetas, savedPropGraphs = d.dropDependentPropertyGraphsLocked(name)
 		for otherName, otherTable := range d.tables {
 			if otherName == name || otherTable == nil || otherTable.meta == nil || len(otherTable.meta.ForeignKeys) == 0 {
@@ -360,8 +375,9 @@ func (d *database) dropTableLockedContextJob(
 	for _, seqName := range ownedSeqNames {
 		delete(d.catalog.Sequences, seqName)
 	}
-	savedGrants := cloneCatalogGrants(d.catalog.Grants)
-	grantsChanged := d.removeObjectGrantsLocked(name)
+	if d.removeObjectGrantsLocked(name) {
+		grantsChanged = true
+	}
 	delete(d.catalog.Tables, name)
 	delete(d.tables, name)
 	if retire {
@@ -392,6 +408,9 @@ func (d *database) dropTableLockedContextJob(
 				if gVal != nil {
 					d.propertyGraphs[gName] = gVal
 				}
+			}
+			for vName, vMeta := range savedViews {
+				d.catalog.Views[vName] = vMeta
 			}
 			d.catalog.Tables[name] = meta
 			d.tables[name] = t

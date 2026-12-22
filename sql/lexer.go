@@ -1,6 +1,9 @@
 package sql
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // The hand-written lexer. It is hand-written rather than generated or
 // regexp-driven for two reasons the repository already holds itself to: the
@@ -70,8 +73,12 @@ func (lx *lexer) next() token {
 	for {
 		if lx.cancel == nil {
 			i := lx.pos
-			for i < len(lx.src) && byteClass[lx.src[i]] == spaceByte {
-				i++
+			if simdLexEnabled && len(lx.src)-i >= 16 {
+				i = skipSpaceSIMD(lx.src, i)
+			} else {
+				for i < len(lx.src) && byteClass[lx.src[i]] == spaceByte {
+					i++
+				}
 			}
 			lx.pos = i
 		} else if !lx.skipSpace() {
@@ -266,6 +273,14 @@ func (lx *lexer) skipSpace() bool {
 // itself is left for skipSpace, so line counting in errors stays correct.
 func (lx *lexer) skipLineComment() bool {
 	lx.pos += 2
+	if lx.cancel == nil {
+		if j := strings.IndexByte(lx.src[lx.pos:], '\n'); j >= 0 {
+			lx.pos += j
+		} else {
+			lx.pos = len(lx.src)
+		}
+		return true
+	}
 	for lx.pos < len(lx.src) && lx.src[lx.pos] != '\n' {
 		if lx.cancelAtByte() {
 			return false
@@ -380,8 +395,12 @@ func (lx *lexer) lexIdent() token {
 	start := lx.pos
 	if lx.cancel == nil {
 		i := start + 1
-		for i < len(lx.src) && isIdentPart(lx.src[i]) {
-			i++
+		if simdLexEnabled && len(lx.src)-i >= 16 {
+			i = scanIdentSIMD(lx.src, i)
+		} else {
+			for i < len(lx.src) && isIdentPart(lx.src[i]) {
+				i++
+			}
 		}
 		lx.pos = i
 	} else {
@@ -406,6 +425,28 @@ func (lx *lexer) lexQuoted(quote byte, kind tokenKind) token {
 	lx.pos++ // opening quote
 	body := lx.pos
 	escaped := false
+	if lx.cancel == nil {
+		for lx.pos < len(lx.src) {
+			j := strings.IndexByte(lx.src[lx.pos:], quote)
+			if j < 0 {
+				lx.pos = len(lx.src)
+				break
+			}
+			lx.pos += j
+			if lx.pos+1 < len(lx.src) && lx.src[lx.pos+1] == quote {
+				escaped = true
+				lx.pos += 2
+				continue
+			}
+			text := lx.src[body:lx.pos]
+			lx.pos++ // closing quote
+			return token{kind: kind, text: text, pos: start, esc: escaped}
+		}
+		if quote == '\'' {
+			return errorToken(start, "unterminated string literal")
+		}
+		return errorToken(start, "unterminated quoted identifier")
+	}
 	for lx.pos < len(lx.src) {
 		if lx.cancelAtByte() {
 			return lx.canceledToken()
@@ -441,11 +482,15 @@ func (lx *lexer) lexNumber() token {
 	start := lx.pos
 	lx.accept('-')
 	intStart := lx.pos
-	for lx.pos < len(lx.src) && isDigit(lx.src[lx.pos]) {
-		if lx.cancelAtByte() {
-			return lx.canceledToken()
+	if lx.cancel == nil && simdLexEnabled && len(lx.src)-lx.pos >= 16 {
+		lx.pos = scanDigitsSIMD(lx.src, lx.pos)
+	} else {
+		for lx.pos < len(lx.src) && isDigit(lx.src[lx.pos]) {
+			if lx.cancelAtByte() {
+				return lx.canceledToken()
+			}
+			lx.pos++
 		}
-		lx.pos++
 	}
 	switch {
 	case lx.pos == intStart:
@@ -526,3 +571,24 @@ var byteClass = func() [256]byte {
 func isIdentStart(c byte) bool { return byteClass[c]&identStartByte != 0 }
 func isIdentPart(c byte) bool  { return byteClass[c]&identPartByte != 0 }
 func isDigit(c byte) bool      { return c >= '0' && c <= '9' }
+
+func skipSpaceScalar(src string, i int) int {
+	for i < len(src) && byteClass[src[i]] == spaceByte {
+		i++
+	}
+	return i
+}
+
+func scanIdentScalar(src string, i int) int {
+	for i < len(src) && isIdentPart(src[i]) {
+		i++
+	}
+	return i
+}
+
+func scanDigitsScalar(src string, i int) int {
+	for i < len(src) && isDigit(src[i]) {
+		i++
+	}
+	return i
+}

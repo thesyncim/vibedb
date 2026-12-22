@@ -262,7 +262,11 @@ type Options struct {
 	PrefetchQueue int
 	// MaxKeyBytes bounds encoded primary keys. Zero selects the format maximum,
 	// 256 bytes; explicit values must be between 1 and 256 inclusive.
-	MaxKeyBytes      int
+	MaxKeyBytes int
+	// InlineValueBytes is the longest value stored in its leaf; a longer one
+	// takes its own page extents. Zero selects what fits one base page, or
+	// MaxDocumentBytes when that is less: a value that would not fill a page
+	// never takes one, and is stored in columns beside its neighbors.
 	InlineValueBytes int
 	MaxDocumentBytes int
 	// BufferCount normalizes the maximum transaction and checkpoint descriptor
@@ -1111,11 +1115,13 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 	if o.MaxKeyBytes == 0 {
 		o.MaxKeyBytes = 256
 	}
-	if o.InlineValueBytes == 0 {
-		o.InlineValueBytes = 512
-	}
 	if o.MaxDocumentBytes == 0 {
 		o.MaxDocumentBytes = 4 << 20
+	}
+	if o.InlineValueBytes == 0 {
+		o.InlineValueBytes = min(
+			o.PageSize-primaryOverflowPageOverhead, o.MaxDocumentBytes,
+		)
 	}
 	if o.MaxSnapshotLeases == 0 {
 		o.MaxSnapshotLeases = 1024

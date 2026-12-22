@@ -12,6 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -406,6 +407,13 @@ type ReplicatedResponse struct {
 	Completion    []byte
 	ReadApplied   uint64
 	Value         []byte
+	// MutationRefusal holds the optional encoded replicatedstate.MutationRefusal
+	// trailer returned on a data-refused ReplicatedCompletion (0 bytes when absent).
+	MutationRefusal []byte
+	// ReturnDocs holds the optional encoded raftmodel ReturnDocs trailer returned
+	// on an applied ReplicatedCompletion whose mutation requested ReturnDoc
+	// (0 bytes when absent; mutually exclusive with MutationRefusal).
+	ReturnDocs []byte
 	// IntentOwner is the transaction ID of the intent that refused a read,
 	// carried only by ReplicatedRefusalReadIntentActive. Zero means the
 	// refusal names no single owner (a whole-relation scan met some intent).
@@ -1177,7 +1185,8 @@ func (f *FrameEncoder) EncodeReplicatedResponse(w io.Writer, response *Replicate
 		if replicatedResponseCarriesLockHolder(response) {
 			e.u64(response.LockHolderTag)
 		}
-		totalLen := len(e.b) + len(payload)
+		trailer := replicatedCompletionTrailer(response)
+		totalLen := len(e.b) + len(payload) + len(trailer)
 		if e.err != nil || totalLen-5 > maxFrameBody {
 			releaseReplicatedBorrowedScratch(scratch, len(e.b))
 			if e.err != nil {
@@ -1189,6 +1198,7 @@ func (f *FrameEncoder) EncodeReplicatedResponse(w io.Writer, response *Replicate
 		binary.BigEndian.PutUint32(e.b[1:5], uint32(totalLen-1))
 		if totalLen <= replicatedBorrowedCoalesceBytes {
 			e.b = append(e.b, payload...)
+			e.b = append(e.b, trailer...)
 			written, err := w.Write(e.b)
 			releaseReplicatedBorrowedScratch(scratch, len(e.b))
 			if err == nil && written != len(e.b) {
@@ -1198,10 +1208,15 @@ func (f *FrameEncoder) EncodeReplicatedResponse(w io.Writer, response *Replicate
 		}
 		var err error
 		if _, isConn := w.(net.Conn); isConn {
-			var bufsArr [2][]byte
+			var bufsArr [3][]byte
 			bufsArr[0] = e.b
 			bufsArr[1] = payload
-			buffers := net.Buffers(bufsArr[:2])
+			count := 2
+			if len(trailer) != 0 {
+				bufsArr[2] = trailer
+				count = 3
+			}
+			buffers := net.Buffers(bufsArr[:count])
 			var written int64
 			written, err = buffers.WriteTo(w)
 			if err == nil && written != int64(totalLen) {
@@ -1216,6 +1231,12 @@ func (f *FrameEncoder) EncodeReplicatedResponse(w io.Writer, response *Replicate
 			if err == nil {
 				n, err = w.Write(payload)
 				if err == nil && n != len(payload) {
+					err = io.ErrShortWrite
+				}
+			}
+			if err == nil && len(trailer) != 0 {
+				n, err = w.Write(trailer)
+				if err == nil && n != len(trailer) {
 					err = io.ErrShortWrite
 				}
 			}
@@ -1351,6 +1372,11 @@ func decodeReplicatedResponseLimit(r io.Reader, maxBody int) (*ReplicatedRespons
 	if replicatedResponseCarriesLockHolder(response) {
 		response.LockHolderTag = d.u64()
 	}
+	if response.Kind == ReplicatedCompletion && len(d.b) > 0 {
+		trailer := d.b[:len(d.b):len(d.b)]
+		d.b = d.b[len(d.b):]
+		assignReplicatedCompletionTrailer(response, trailer)
+	}
 	if err := d.end(); err != nil {
 		return nil, err
 	}
@@ -1378,7 +1404,8 @@ func maximumReplicatedResponseBodyValidated(request *ReplicatedRequest) (int, er
 		return replicatedReadResponseFixedBodyBytes, nil
 	case ReplicatedPropose:
 		return replicatedResponseFixedBodyBytes +
-			replicatedstate.MaxCompletionEnvelopeBytes, nil
+			replicatedstate.MaxCompletionEnvelopeBytes +
+			max(replicatedstate.MaxMutationRefusalBytes, raftmodel.MaxNormalApplyReturnDocsBytes), nil
 	case ReplicatedMembership:
 		return replicatedResponseFixedBodyBytes, nil
 	case ReplicatedReadLeader, ReplicatedReadFollower,
@@ -1964,6 +1991,48 @@ func validReplicatedMemberState(state ReplicatedMemberState) bool {
 		state.Commit >= state.Applied && state.Applied >= state.CheckpointApplied
 }
 
+func replicatedCompletionTrailer(response *ReplicatedResponse) []byte {
+	if response == nil || response.Kind != ReplicatedCompletion {
+		return nil
+	}
+	if len(response.MutationRefusal) != 0 {
+		return response.MutationRefusal
+	}
+	return response.ReturnDocs
+}
+
+func assignReplicatedCompletionTrailer(response *ReplicatedResponse, trailer []byte) {
+	if len(trailer) == 0 {
+		return
+	}
+	if completion, err := replication.OpenCompletion(response.Completion); err == nil && completion.ResultCode == replicatedstate.ResultApplied {
+		response.ReturnDocs = trailer
+		return
+	}
+	response.MutationRefusal = trailer
+}
+
+func validReplicatedResponseMutationRefusal(resultCode uint32, raw []byte) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	if !replicatedstate.ResultDataRefusal(resultCode) {
+		return false
+	}
+	_, err := replicatedstate.OpenMutationRefusal(raw)
+	return err == nil
+}
+
+func validReplicatedResponseReturnDocs(resultCode uint32, raw []byte) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	if resultCode != replicatedstate.ResultApplied {
+		return false
+	}
+	return raftmodel.ValidateReturnDocsFrame(raw)
+}
+
 func validReplicatedResponse(response *ReplicatedResponse) bool {
 	if response == nil || response.HasState != (response.State != ReplicatedMemberState{}) ||
 		(response.HasState && !validReplicatedMemberState(response.State)) ||
@@ -1971,6 +2040,9 @@ func validReplicatedResponse(response *ReplicatedResponse) bool {
 			!replicatedResponseCarriesIntentOwner(response)) ||
 		(response.LockHolderTag != 0 && !replicatedResponseCarriesLockHolder(response)) ||
 		len(response.Completion) > replicatedstate.MaxCompletionEnvelopeBytes ||
+		(len(response.MutationRefusal) != 0 && response.Kind != ReplicatedCompletion) ||
+		(len(response.ReturnDocs) != 0 && response.Kind != ReplicatedCompletion) ||
+		(len(response.MutationRefusal) != 0 && len(response.ReturnDocs) != 0) ||
 		response.Outcome.CompletionBytes != len(response.Completion) ||
 		(response.sqlResult != nil && response.Kind != ReplicatedQueryResult) ||
 		len(response.Value) > max(replication.MaxMutationValueBytes,
@@ -2007,7 +2079,9 @@ func validReplicatedResponse(response *ReplicatedResponse) bool {
 			response.Outcome.Code == raftserve.OutcomeCompletion &&
 			response.Outcome.AppliedIndex != 0 &&
 			response.State.Applied >= response.Outcome.AppliedIndex &&
-			len(response.Completion) != 0 && response.ReadApplied == 0 && len(response.Value) == 0
+			len(response.Completion) != 0 && response.ReadApplied == 0 && len(response.Value) == 0 &&
+			validReplicatedResponseMutationRefusal(completion.ResultCode, response.MutationRefusal) &&
+			validReplicatedResponseReturnDocs(completion.ResultCode, response.ReturnDocs)
 	case ReplicatedNotLeader, ReplicatedOutcomeUnknown:
 		return response.HasState && response.Refusal == ReplicatedRefusalNone &&
 			response.RequestDigest == ([sha256.Size]byte{}) &&

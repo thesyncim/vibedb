@@ -28,6 +28,7 @@ type changeWork struct {
 	after     []dml.After
 	keys      changedForeignKeys
 	triggers  changedTriggers
+	cascade   changedCascade
 	returning changedReturning
 	log       dml.Log
 }
@@ -39,7 +40,10 @@ func (w *changeWork) end() {
 	w.rows.end()
 	w.joined.end()
 	w.removals = rowRemovals{}
-	w.keys, w.triggers, w.returning = changedForeignKeys{}, changedTriggers{}, changedReturning{}
+	if w.keys.pending != nil {
+		w.keys.pending.close()
+	}
+	w.keys, w.triggers, w.cascade, w.returning = changedForeignKeys{}, changedTriggers{}, changedCascade{}, changedReturning{}
 	clear(w.after)
 	w.after = w.after[:0]
 }
@@ -88,13 +92,14 @@ func (t *tx) changeRows(ctx context.Context, m *txStatement, args []any, returni
 		return nil, err
 	}
 
+	hasTriggers := m.triggers.afterRows || m.triggers.afterStatement
 	outgoing, incoming := t.foreignKeysOf(m.tableName, meta)
 	if incoming || outgoing && statement.Kind() == query.DMLUpdate {
-		w.keys = changedForeignKeys{conn: c, t: t, table: m.tableName, owner: m.prepared, incoming: incoming}
+		w.keys = changedForeignKeys{conn: c, t: t, table: m.tableName, owner: m.prepared, incoming: incoming, deferCascade: hasTriggers && incoming}
 		w.after = append(w.after, &w.keys)
 	}
 	last := &w.after
-	if m.triggers.afterRows || m.triggers.afterStatement {
+	if hasTriggers {
 		// Trigger statements reuse the connection's scratch, so they and
 		// RETURNING read the rows back from a log.
 		if !m.triggers.beforeStatement && c.triggerDepth == 0 {
@@ -109,6 +114,10 @@ func (t *tx) changeRows(ctx context.Context, m *txStatement, args []any, returni
 		w.after = append(w.after, &w.log)
 		w.triggers = changedTriggers{m.triggers}
 		*last = append(*last, &w.triggers)
+		if w.keys.deferCascade {
+			w.cascade = changedCascade{keys: &w.keys}
+			*last = append(*last, &w.cascade)
+		}
 	}
 	if returning != nil {
 		w.returning = changedReturning{returningRows: returningRows{conn: c, statement: returning}}
@@ -229,8 +238,12 @@ type changedForeignKeys struct {
 	table    string
 	owner    *stmt
 	incoming bool
-	changes  []keptChange
-	arena    []byte
+	// deferCascade leaves child AFTER triggers to run behind the parent's
+	// AFTER triggers, matching PostgreSQL 16.
+	deferCascade bool
+	pending      *fkMutationPlan
+	changes      []keptChange
+	arena        []byte
 }
 
 // keptChange is one change with its bytes in an arena of the statement.
@@ -278,14 +291,51 @@ func (k *changedForeignKeys) Done(ctx context.Context) error {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 	plan := newFKMutationPlan(db, k.t, k.conn.exprEnv())
-	defer plan.close()
+	keepPlan := false
+	defer func() {
+		if !keepPlan {
+			plan.close()
+		}
+	}()
 	if err := k.propagate(ctx, plan); err != nil {
 		return err
 	}
 	if plan.actions != nil {
+		if k.deferCascade {
+			s := plan.triggerOwner
+			if s == nil {
+				return errTriggerShape
+			}
+			if err := plan.stageTriggeredTx(ctx, s); err != nil {
+				return err
+			}
+			k.pending = plan
+			keepPlan = true
+			return nil
+		}
 		return plan.applyTriggeredTx(ctx)
 	}
 	return plan.applyToTx(ctx)
+}
+
+// changedCascade runs child AFTER triggers once the parent's AFTER triggers
+// have finished.
+type changedCascade struct{ keys *changedForeignKeys }
+
+func (c *changedCascade) Changed(context.Context, *tableaccess.Changes) error { return nil }
+
+func (c *changedCascade) Done(ctx context.Context) error {
+	k := c.keys
+	if k == nil || k.pending == nil {
+		return nil
+	}
+	plan := k.pending
+	k.pending = nil
+	defer plan.close()
+	db := k.conn.db
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	return plan.finishCascadeTx(ctx, plan.triggerOwner)
 }
 
 // commit writes the changes of a statement outside a transaction. The caller

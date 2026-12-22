@@ -26,17 +26,10 @@ const (
 	// very large QueueSlots setting multiply retained JSON workspaces without
 	// bound. Smaller queues retain their existing configured/default ceiling.
 	primaryConcurrentContextLimit = 32
-	// A compact VCS1 value can never occupy more than one 64 KiB leaf.
-	// Canonical escaping expands valid JSON by at most 2x (raw U+2028/U+2029),
-	// so admitting at most half a leaf of source bounds every retained output
-	// buffer to one leaf. Larger or exceptionally token-dense documents take the
-	// established exclusive path.
-	primaryConcurrentRawScratchLimit = storeio.CommonPrimaryLeafMaxExtentBytes / 2
-	primaryConcurrentIndexLimit      = 8192
-	primaryConcurrentCacheLine       = 64
-	primaryConcurrentStripePad       = primaryConcurrentCacheLine - int(unsafe.Sizeof(sync.Mutex{}))
-	primaryConcurrentPoolClosed      = uint64(1) << 63
-	primaryConcurrentContextMask     = uint64(1)<<primaryConcurrentContextLimit - 1
+	primaryConcurrentCacheLine    = 64
+	primaryConcurrentStripePad    = primaryConcurrentCacheLine - int(unsafe.Sizeof(sync.Mutex{}))
+	primaryConcurrentPoolClosed   = uint64(1) << 63
+	primaryConcurrentContextMask  = uint64(1)<<primaryConcurrentContextLimit - 1
 )
 
 // Hooks are package-private deterministic test seams. Production leaves them
@@ -163,8 +156,10 @@ func newPrimaryConcurrentContextPool(
 		fileVisibilitySlots(options.QueueSlots),
 		primaryConcurrentContextLimit,
 	)
-	rawLimit := min(options.InlineValueBytes, primaryConcurrentRawScratchLimit)
-	indexEntries := min(rawLimit+2, primaryConcurrentIndexLimit)
+	// Each context retains buffers for one row of this size. A longer or an
+	// exceptionally token-dense row takes the exclusive path.
+	rawLimit := min(options.InlineValueBytes, ordinaryValueBytes)
+	indexEntries := rawLimit + 2
 	pool := &primaryConcurrentContextPool{
 		contexts: make([]primaryConcurrentContext, count),
 		rawLimit: rawLimit, indexEntries: indexEntries,

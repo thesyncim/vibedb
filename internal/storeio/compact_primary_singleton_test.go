@@ -66,14 +66,37 @@ func TestCompactPrimarySharedSingletonShapeRoundTrip(t *testing.T) {
 			t.Fatalf("row %d: ok=%v got=%q want=%q", i, ok, dst, want.Value.Inline)
 		}
 	}
-	// Projection and column-path resolvers must decline empty-template raw shapes
-	// rather than treating object paths as missing (UnifiedHoleAbsent).
-	entry, ok := view.shapeEntry(0)
+	// opt24 now uses a single sparse union shape (smaller than raw-singleton
+	// storage) while keeping keys as native dense columns.
+	if !view.hasUnion || !view.isUnionShape(0) {
+		t.Fatalf("expected union shape for 128-row opt24 fixture (hasUnion=%v)", view.hasUnion)
+	}
+	// Projection and column-path resolvers must still decline empty-template
+	// raw shapes (used when singleton count is below the union threshold) rather
+	// than treating object paths as missing (UnifiedHoleAbsent).
+	var skeleton [1024]byte
+	var tape [128]vibejson.IndexEntry
+	if _, _, ok := compactProjectionTemplateIndex(compactPrimaryTemplateView{holes: 1}, skeleton[:], tape[:]); ok {
+		t.Fatal("compactProjectionTemplateIndex must decline empty-template raw shape")
+	}
+	small := singletonTestRecords(3)
+	smallPage, err := EncodeBestCompactPrimaryStripe(make([]byte, 64<<10), header, seed, small, builder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	smallView, err := OpenCompactPrimaryStripe(smallPage, seed, 0,
+		PageRef{Offset: 4096, Length: uint32(len(smallPage)), LogicalID: logicalID, Generation: 1, Kind: PagePrimaryLeaf},
+		1, unifiedTestBounds())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if smallView.hasUnion {
+		t.Fatal("expected 3-row singleton fixture to stay on standard raw shape, not union")
+	}
+	entry, ok := smallView.shapeEntry(0)
 	if !ok || entry.template.holes != 1 || len(entry.template.static) != 0 {
 		t.Fatalf("unexpected raw shape template: ok=%v holes=%d static=%d", ok, entry.template.holes, len(entry.template.static))
 	}
-	var skeleton [1024]byte
-	var tape [128]vibejson.IndexEntry
 	if _, _, ok := compactProjectionTemplateIndex(entry.template, skeleton[:], tape[:]); ok {
 		t.Fatal("compactProjectionTemplateIndex must decline empty-template raw shape")
 	}

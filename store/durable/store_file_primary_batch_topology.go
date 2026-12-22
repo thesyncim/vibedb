@@ -25,16 +25,25 @@ func (c *Table) canAbsorbOverlayIntoBatchTopology(
 	source storeio.BucketID,
 ) bool {
 	if c == nil || c.primaryUnifiedOverlay == nil ||
-		!c.primaryUnifiedOverlay.hasPending() ||
-		len(c.primaryPendingParents) != 0 ||
 		len(c.primaryPendingOverflowRetire) != 0 {
 		return false
 	}
 	if c.primaryExactActive() && !c.canSplitIndexedOverlay() {
 		return false
 	}
-	overlay := c.primaryUnifiedOverlay
-	return overlay.bucketCount.Load() == 1 && overlay.pendingBucket(source)
+	if len(c.primaryPendingParents) != 0 {
+		state := c.state.Load()
+		if len(c.primaryPendingParents) != 1 ||
+			c.primaryPendingParents[0].resident.Bucket != source ||
+			c.primaryExactActive() || c.isColumnar() ||
+			state == nil || state.root.IndexCount != 0 ||
+			primarySlotGeometryMaintained(state.root) {
+			return false
+		}
+		return true
+	}
+	return c.primaryUnifiedOverlay.hasPending() &&
+		c.primaryUnifiedOverlay.pendingBucket(source)
 }
 
 func (c *Table) canAbsorbOverlayIntoBatchCOW(
@@ -136,8 +145,22 @@ func (c *Table) preparePrimaryBatchTopology(
 	}
 
 	var path filePrimaryMutationPath
+	pendingParentSplit := absorb && len(c.primaryPendingParents) == 1 &&
+		c.primaryPendingParents[0].resident.Bucket == route.Bucket &&
+		!c.primaryExactActive() && !c.isColumnar() &&
+		!primarySlotGeometryMaintained(state.root)
+	routeForPath := route
+	pathState := state
+	var pendingVolatileRef storeio.PageRef
+	if pendingParentSplit {
+		routeForPath = c.primaryPendingParents[0].resident
+		pendingVolatileRef = c.primaryPendingParents[0].volatileRef
+		if base := c.primaryCheckpointBaseState(); base != nil {
+			pathState = base
+		}
+	}
 	if err := c.acquirePrimaryRoutingPath(
-		&path, state, offendingKey, route,
+		&path, pathState, offendingKey, routeForPath,
 	); err != nil {
 		return err
 	}
@@ -167,8 +190,19 @@ func (c *Table) preparePrimaryBatchTopology(
 			return err
 		}
 	} else {
+		sourceHeader := path.leafLease.Header()
+		sourcePayload := path.leafLease.Payload()
+		if pendingParentSplit {
+			volatileLease, vErr := c.cache.Acquire(pendingVolatileRef)
+			if vErr != nil {
+				return vErr
+			}
+			defer volatileLease.Release()
+			sourceHeader = volatileLease.Header()
+			sourcePayload = volatileLease.Payload()
+		}
 		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-			path.leafLease.Header(), path.leafLease.Payload(), c.storeID, route.Bucket,
+			sourceHeader, sourcePayload, c.storeID, route.Bucket,
 		)
 		if !ok {
 			return storeio.ErrCommonPrimaryLeafCorrupt
@@ -373,7 +407,11 @@ func (c *Table) preparePrimaryBatchTopology(
 
 	tabletID := path.tabletID()
 	generation := state.root.Generation + 1
-	c.absorbOverlayOnStructural = absorb
+	c.absorbOverlayOnStructural = absorb && c.primaryUnifiedOverlay.pendingBucket(route.Bucket)
+	c.absorbOverlayStructuralSingle = c.absorbOverlayOnStructural && c.primaryUnifiedOverlay.bucketCount.Load() > 1
+	c.absorbOverlayStructuralBucket = route.Bucket
+	c.absorbOverlayStructuralPendingParent = pendingParentSplit
+	c.absorbOverlayStructuralVolatile = pendingVolatileRef
 	c.orderSplitHeader = absorb && c.canSplitIndexedOverlay() && c.journalPowerSafe
 	defer func() { c.orderSplitHeader = false }()
 	// This split redistributes existing rows without applying the pending
@@ -544,6 +582,10 @@ func (c *Table) preparePrimaryBatchTopology(
 	)
 	if err != nil {
 		c.absorbOverlayOnStructural = false
+		c.absorbOverlayStructuralSingle = false
+		c.absorbOverlayStructuralBucket = 0
+		c.absorbOverlayStructuralPendingParent = false
+		c.absorbOverlayStructuralVolatile = storeio.PageRef{}
 	} else if capture != nil {
 		c.confirmImageSplit(capture, generation)
 	}
@@ -823,8 +865,8 @@ func primaryBatchTopologyRowWeight(row *storeio.CommonPrimaryLeafRecord) uint64 
 // balancePrimaryBatchTopologyCuts replaces the canonical cut set with the same
 // number of cuts placed at equal-weight quantiles of the union keys.
 //
-// The canonical fixed point cuts each range at the largest prefix that still
-// fits. That is the right density for append-shaped batches, whose later rows
+// The canonical fixed point cuts each range at a prefix that fills its leaf.
+// That is the right density for append-shaped batches, whose later rows
 // keep arriving beyond the last leaf. For any other batch it leaves the left
 // range at its hard cap, so the next key routed into it splits again: one
 // structural split, with its checkpoints and syncs, per insert. Equal-weight

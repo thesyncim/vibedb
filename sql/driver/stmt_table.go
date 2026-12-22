@@ -73,11 +73,194 @@ func (a *txAccess) Rollback() error              { return (*tx)(a).Rollback() }
 
 // txTableAccess reads and writes one table of a file transaction.
 type txTableAccess struct {
-	t      *tx
-	state  *txTable
-	claims tableaccess.Claims
-	staged []stagedTxMutation
-	raw    []byte
+	t          *tx
+	state      *txTable
+	claims     tableaccess.Claims
+	staged     []stagedTxMutation
+	raw        []byte
+	probe      uniqueProbe // open during INSERT ... ON CONFLICT
+	base       *tableaccess.DurableReader
+	merge      tableaccess.MergeReader
+	stagedView txTableMarkView
+	colReader  columnarSnapshotReader
+	eval       tableaccess.PushEval
+	pointBatch tableaccess.RowBatch
+}
+
+// txTableMarkView exposes a table's staged writes as of a savepointTableMark
+// to tableaccess.MergeReader so writes made while scanning stay invisible.
+type txTableMarkView struct {
+	state *txTable
+	mark  *savepointTableMark
+}
+
+func (s *txTableMarkView) reset(state *txTable, mark *savepointTableMark) {
+	s.state, s.mark = state, mark
+}
+
+func (s *txTableMarkView) Lookup(key []byte) ([]byte, bool, bool) {
+	if s.state.readCut != nil && !s.state.Keep(key) {
+		return nil, false, true
+	}
+	if s.mark == nil {
+		return nil, false, false
+	}
+	k := byteview.String(key)
+	at, m, ok := s.state.writes.getAt(k)
+	if !ok || at >= s.mark.orderLen {
+		return nil, false, false
+	}
+	if prev, overwritten := s.mark.undo[k]; overwritten {
+		m = prev
+	}
+	if m.remove {
+		return nil, false, true
+	}
+	return m.document(), true, true
+}
+
+func (s *txTableMarkView) RangePresent(visit func(key, doc []byte) error) error {
+	if s.mark == nil {
+		return nil
+	}
+	for i := range s.mark.orderLen {
+		key, m := s.state.writes.at(i)
+		if prev, overwritten := s.mark.undo[key]; overwritten {
+			m = prev
+		}
+		if m.remove {
+			continue
+		}
+		if err := visit(byteview.Bytes(key), m.document()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// emptyTableReader supplies no base rows when a txTable has no durable snapshot.
+type emptyTableReader struct{}
+
+func (emptyTableReader) Get(_ context.Context, _ [][]byte, _ *tableaccess.RowBatch, found []bool) error {
+	clear(found)
+	return nil
+}
+
+func (emptyTableReader) Scan(ctx context.Context, _ tableaccess.Span, _ *tableaccess.Pushdown, _ int, _ tableaccess.Sink) error {
+	return ctx.Err()
+}
+
+func (emptyTableReader) Ordered() bool { return true }
+
+// columnarSnapshotReader adapts a columnar durable snapshot to tableaccess.Reader.
+type columnarSnapshotReader struct {
+	state      *txTable
+	ctx        context.Context
+	span       tableaccess.Span
+	bounded    bool
+	push       *tableaccess.Pushdown
+	batchRows  int
+	sink       tableaccess.Sink
+	seen       int
+	visit      func(doc []byte) error
+	keyScratch []byte
+	batch      tableaccess.RowBatch
+	eval       tableaccess.PushEval
+}
+
+func (r *columnarSnapshotReader) Get(ctx context.Context, keys [][]byte, dst *tableaccess.RowBatch, found []bool) error {
+	var raw []byte
+	for i, key := range keys {
+		if i&255 == 0 {
+			if err := contextCheckpoint(ctx); err != nil {
+				return err
+			}
+		}
+		var err error
+		if raw, found[i], err = getColumnarRowJSONFromSnapshot(raw[:0], r.state.snapshot, key); err != nil {
+			return err
+		}
+		if found[i] {
+			dst.Append(key, raw)
+		}
+	}
+	return nil
+}
+
+func (r *columnarSnapshotReader) Ordered() bool { return true }
+
+func (r *columnarSnapshotReader) appendKey(dst, doc []byte) ([]byte, error) {
+	t, maxKeyBytes := r.state.incarnation, r.state.limits.MaxKeyBytes
+	if len(t.primaries) <= 1 {
+		dst, _, err := appendDocumentKey(dst, doc, t.meta.PrimaryKey, t.primary, maxKeyBytes)
+		return dst, err
+	}
+	for i, cp := range t.primaries {
+		var err error
+		dst, _, err = appendDocumentKey(dst, doc, t.meta.PrimaryKeys[i], cp, maxKeyBytes-len(dst))
+		if err != nil {
+			return dst, err
+		}
+	}
+	return dst, nil
+}
+
+func (r *columnarSnapshotReader) visitDoc(doc []byte) error {
+	if r.seen++; r.seen&63 == 0 {
+		if err := contextCheckpoint(r.ctx); err != nil {
+			return err
+		}
+	}
+	key, err := r.appendKey(r.keyScratch[:0], doc)
+	if err != nil {
+		return err
+	}
+	r.keyScratch = key
+	if r.bounded && !r.span.Contains(key) {
+		return nil
+	}
+	r.batch.Append(key, doc)
+	if r.batch.Len() < r.batchRows {
+		return nil
+	}
+	if err := contextCheckpoint(r.ctx); err != nil {
+		return err
+	}
+	if err := r.eval.Apply(r.push, &r.batch, 0); err != nil {
+		return err
+	}
+	if r.batch.Len() > 0 {
+		if err := r.sink(&r.batch); err != nil {
+			return err
+		}
+	}
+	r.batch.Reset()
+	return nil
+}
+
+func (r *columnarSnapshotReader) Scan(ctx context.Context, span tableaccess.Span, push *tableaccess.Pushdown, batchRows int, sink tableaccess.Sink) error {
+	if batchRows <= 0 {
+		batchRows = tableaccess.DefaultBatchRows
+	}
+	if r.visit == nil {
+		r.visit = r.visitDoc
+	}
+	r.ctx, r.span, r.bounded, r.push, r.batchRows, r.sink, r.seen = ctx, span, span.Lower != nil || span.Upper != nil, push, batchRows, sink, 0
+	r.batch.Reset()
+	defer func() {
+		r.batch.Reset()
+		r.ctx, r.push, r.sink = nil, nil, nil
+	}()
+	err := scanColumnarSnapshotDocs(r.state.snapshot, r.visit)
+	if err == nil && r.batch.Len() > 0 {
+		if err = r.eval.Apply(r.push, &r.batch, 0); err == nil && r.batch.Len() > 0 {
+			err = r.sink(&r.batch)
+		}
+	}
+	if err == tableaccess.ErrStop {
+		return nil
+	}
+	return err
 }
 
 // maxRetainedAccessBytes bounds the scratch a table keeps between statements.
@@ -111,11 +294,84 @@ func (w *txTableAccess) Get(ctx context.Context, keys [][]byte, dst *tableaccess
 	return nil
 }
 
-func (w *txTableAccess) Ordered() bool { return true }
+func (w *txTableAccess) Ordered() bool { return false }
 
-// Scan is not implemented yet.
-func (w *txTableAccess) Scan(context.Context, tableaccess.Span, *tableaccess.Pushdown, int, tableaccess.Sink) error {
-	return tableaccess.ErrUnsupported
+// Scan reads the table as it stood when Scan started through MergeReader, so
+// writes staged while Scan runs stay invisible.
+func (w *txTableAccess) Scan(ctx context.Context, span tableaccess.Span, push *tableaccess.Pushdown, batchRows int, sink tableaccess.Sink) error {
+	if err := contextCheckpoint(ctx); err != nil {
+		return err
+	}
+	if err := w.t.spillFailure(); err != nil {
+		return err
+	}
+	state := w.state
+	if state.pointBacked {
+		w.t.trackSerializablePointRead(state, state.pointKey)
+		if !state.pointFound || !state.Keep(byteview.Bytes(state.pointKey)) || !span.Contains(byteview.Bytes(state.pointKey)) {
+			return nil
+		}
+		w.pointBatch.Reset()
+		defer w.pointBatch.Reset()
+		w.pointBatch.AppendString(state.pointKey, state.pointDocument)
+		if err := w.eval.Apply(push, &w.pointBatch, 0); err != nil {
+			return err
+		}
+		if w.pointBatch.Len() == 0 {
+			return nil
+		}
+		if err := sink(&w.pointBatch); err != nil && err != tableaccess.ErrStop {
+			return err
+		}
+		return nil
+	}
+	w.t.promoteSerializableRead(state)
+	hasBase := state.snapshot != nil && !state.truncated
+	columnar := hasBase && state.incarnation != nil && state.incarnation.isColumnar()
+	hasWrites := state.writes.count() > 0
+	if hasBase && !columnar && !hasWrites && state.readCut == nil {
+		if w.base == nil {
+			w.base = tableaccess.NewDurableReader(nil)
+		}
+		w.base.Reset(state.snapshot)
+		defer w.base.Reset(nil)
+		return w.base.Scan(ctx, span, push, batchRows, sink)
+	}
+	var mark *savepointTableMark
+	if hasWrites {
+		depth := len(w.t.savepoints)
+		w.t.pushMark("")
+		mark = w.t.savepoints[depth].tables[state.name]
+		defer func() {
+			if len(w.t.savepoints) > depth {
+				clear(w.t.savepoints[depth:])
+				w.t.savepoints = w.t.savepoints[:depth]
+			}
+		}()
+	}
+	var base tableaccess.Reader
+	switch {
+	case !hasBase:
+		base = emptyTableReader{}
+	case columnar:
+		w.colReader.state = state
+		defer func() { w.colReader.state = nil }()
+		base = &w.colReader
+	default:
+		if w.base == nil {
+			w.base = tableaccess.NewDurableReader(nil)
+		}
+		w.base.Reset(state.snapshot)
+		defer w.base.Reset(nil)
+		base = w.base
+	}
+	w.stagedView.reset(state, mark)
+	w.merge.Reset(base, &w.stagedView)
+	defer func() {
+		w.merge.Reset(nil, nil)
+		w.stagedView.reset(nil, nil)
+	}()
+	return w.merge.Scan(ctx, span, push, batchRows, sink)
 }
 
 // Exists answers whether keys exist and reads no row.
@@ -465,6 +721,27 @@ func (a *fileAccess) Commit(ctx context.Context) error {
 	return err
 }
 
+// storeRowsLocked writes rows as one atomic batch and tells everything that
+// follows the table.
+func (d *database) storeRowsLocked(name string, t *table, rows []seedDocument) error {
+	var err error
+	if t.collection == nil {
+		if _, err = d.materializeLocked(name, rows); t.collection == nil {
+			return err
+		}
+	} else {
+		before := t.collection.Generation()
+		err = putSeedsAtomicForTable(t, rows)
+		if !collectionMutationPublished(t.collection, before, err) {
+			return err
+		}
+	}
+	t.conflicts.recordSeeds(rows)
+	d.hnswOnPutSeedsLocked(name, t, rows)
+	d.sidecarsOnPutSeedsLocked(name, t, rows)
+	return err
+}
+
 func (a *fileAccess) put() error {
 	t, c := a.table, a.c
 	if !t.isColumnar() {
@@ -480,19 +757,29 @@ func (a *fileAccess) put() error {
 // memoryAccess is a memory table to a statement. Rows change in place, and an
 // undo log of what the statement changed takes them back.
 type memoryAccess struct {
-	c      *conn
-	table  *tempTable
-	undo   []memoryUndo
-	before *memoryRows // the rows before the statement, when they had columns
-	marked bool
+	c     *conn
+	table *tempTable
+	undo  []memoryUndo
+	// updated holds the old and new images of the rows changed in a table
+	// that foreign keys refer to.
+	updated []fkRowUpdate
+	before  *memoryRows // the rows before the statement, when they had columns
+	marked  bool
 	// touched holds the keys of the first n undo entries. Only Touched
 	// builds it.
-	touched map[string]struct{}
-	n       int
+	touched   map[string]struct{}
+	n         int
+	doc       []byte // scratch for Holders when reading columnar rows
+	scanDepth int
+	scanSnap  *memoryRows
+	scanCur   memoryScanCursor
 }
 
-// memoryUndo is one changed row. A new row has no old document. The key and
-// the old document are the table's own bytes, which it never overwrites.
+var _ tableaccess.CursorReader = (*memoryAccess)(nil)
+
+// memoryUndo is one changed key: its row before the change, or nil when there
+// was none. A row that moves to another key makes two. The table never
+// overwrites the bytes these refer to.
 type memoryUndo struct {
 	key string
 	old []byte
@@ -524,18 +811,30 @@ func (a *memoryAccess) Release(context.Context, tableaccess.Mark) error {
 }
 
 func (a *memoryAccess) RollbackTo(context.Context, tableaccess.Mark) error {
-	t := a.table
+	a.snapshotForWrite()
+	// A later step that failed may have put a copy of the table back.
+	t := a.c.temps.tables[a.table.name]
 	for i := len(a.undo) - 1; i >= 0; i-- {
 		u := &a.undo[i]
 		for j := range t.fks {
 			t.fks[j].unlink(u.key)
 		}
-		switch {
-		case a.before != nil:
-		case u.old == nil:
-			t.rows.remove(u.key)
-		default:
-			t.rows.put(u.key, u.old)
+		if u.old == nil {
+			if a.before == nil {
+				t.rows.remove(u.key)
+			}
+			continue
+		}
+		key := u.key
+		if a.before == nil {
+			key, _ = t.rows.put(u.key, u.old)
+		}
+		for j := range t.fks {
+			f := &t.fks[j]
+			if err := f.encode(u.old); err != nil {
+				return err
+			}
+			f.link(key, f.scratch)
 		}
 	}
 	if a.before != nil {
@@ -551,7 +850,14 @@ func (a *memoryAccess) forget() {
 	if a.undo = a.undo[:0]; 40*cap(a.undo) > maxRetainedAccessBytes {
 		a.undo = nil
 	}
+	clear(a.updated)
+	if a.updated = a.updated[:0]; 48*cap(a.updated) > maxRetainedAccessBytes {
+		a.updated = nil
+	}
 	a.touched, a.n = nil, 0
+	if cap(a.doc) > maxRetainedAccessBytes {
+		a.doc = nil
+	}
 }
 
 // The caller commits: a memory table has no writes to publish.
@@ -575,9 +881,219 @@ func (a *memoryAccess) Get(ctx context.Context, keys [][]byte, dst *tableaccess.
 
 func (a *memoryAccess) Ordered() bool { return false }
 
-// Scan is not implemented yet.
-func (a *memoryAccess) Scan(context.Context, tableaccess.Span, *tableaccess.Pushdown, int, tableaccess.Sink) error {
-	return tableaccess.ErrUnsupported
+func (a *memoryAccess) snapshotForWrite() {
+	if a.scanDepth > 0 && a.scanSnap == nil && a.table != nil {
+		snap := a.table.rows.clone()
+		a.scanSnap = &snap
+	}
+}
+
+func (a *memoryAccess) endScan() {
+	if a.scanDepth == 0 {
+		return
+	}
+	a.scanDepth--
+	if a.scanDepth == 0 {
+		a.scanSnap = nil
+	}
+}
+
+// memoryScanCursor pauses, resumes, and cheaply rewinds a scan over a memory
+// table at a single read cut.
+type memoryScanCursor struct {
+	a          *memoryAccess
+	snap       *memoryRows // own snapshot when opened after another cursor saw a write
+	span       tableaccess.Span
+	bounded    bool
+	push       *tableaccess.Pushdown
+	pos        int
+	columnar   bool
+	done       bool
+	batch      tableaccess.RowBatch
+	eval       tableaccess.PushEval
+	keyScratch []byte
+	docScratch []byte
+}
+
+func (c *memoryScanCursor) rows() *memoryRows {
+	if c.snap != nil {
+		return c.snap
+	}
+	if c.a.scanSnap != nil {
+		return c.a.scanSnap
+	}
+	return &c.a.table.rows
+}
+
+func (c *memoryScanCursor) reset(a *memoryAccess, span tableaccess.Span, push *tableaccess.Pushdown) {
+	var snap *memoryRows
+	if a.scanSnap != nil && a.table != nil {
+		cp := a.table.rows.clone()
+		snap = &cp
+	}
+	c.a = a
+	c.snap = snap
+	c.span = span
+	c.bounded = span.Lower != nil || span.Upper != nil
+	c.push = push
+	c.pos = 0
+	c.columnar = a.table != nil && c.rows().columns != nil
+	c.done = a.table == nil || c.rows().count == 0
+	c.batch.Reset()
+	a.scanDepth++
+}
+
+func (c *memoryScanCursor) nextBatch(ctx context.Context, batchRows int, sink tableaccess.Sink) (more, paused bool, err error) {
+	if err = contextCheckpoint(ctx); err != nil {
+		return false, false, err
+	}
+	if c.done || c.a == nil {
+		return false, false, nil
+	}
+	if batchRows <= 0 {
+		batchRows = tableaccess.DefaultBatchRows
+	}
+	b := &c.batch
+	b.Reset()
+	seen := 0
+	for {
+		rows := c.rows()
+		if c.columnar {
+			cols, first, count := rows.columns, rows.first, rows.count
+			for ; c.pos < count; c.pos++ {
+				if seen++; seen&63 == 0 {
+					if err = contextCheckpoint(ctx); err != nil {
+						b.Reset()
+						return false, false, err
+					}
+				}
+				c.keyScratch = cols.orderedKey(c.keyScratch[:0], c.pos, first)
+				if c.bounded && !c.span.Contains(c.keyScratch) {
+					continue
+				}
+				c.docScratch = cols.appendDocument(c.docScratch[:0], c.pos, first)
+				b.Append(c.keyScratch, c.docScratch)
+				if b.Len() >= batchRows {
+					c.pos++
+					break
+				}
+			}
+			if c.pos >= count {
+				c.done = true
+			}
+		} else {
+			order := rows.order
+			for ; c.pos < len(order); c.pos++ {
+				if seen++; seen&63 == 0 {
+					if err = contextCheckpoint(ctx); err != nil {
+						b.Reset()
+						return false, false, err
+					}
+				}
+				r := order[c.pos]
+				if r.page == 0 {
+					continue
+				}
+				key := byteview.Bytes(rows.key(r))
+				if c.bounded && !c.span.Contains(key) {
+					continue
+				}
+				tableaccess.AppendBorrowed(b, key, rows.value(r))
+				if b.Len() >= batchRows {
+					c.pos++
+					break
+				}
+			}
+			if c.pos >= len(order) {
+				c.done = true
+			}
+		}
+		if b.Len() == 0 {
+			if c.done {
+				return false, false, nil
+			}
+			continue
+		}
+		if err = contextCheckpoint(ctx); err != nil {
+			b.Reset()
+			return false, false, err
+		}
+		if err = c.eval.Apply(c.push, b, 0); err != nil {
+			b.Reset()
+			return false, false, err
+		}
+		if b.Len() == 0 {
+			if c.done {
+				return false, false, nil
+			}
+			continue
+		}
+		err = sink(b)
+		b.Reset()
+		if err == tableaccess.ErrStop {
+			return true, true, nil
+		}
+		if err != nil {
+			return false, false, err
+		}
+		return !c.done, false, nil
+	}
+}
+
+func (c *memoryScanCursor) Next(ctx context.Context, batchRows int, sink tableaccess.Sink) (bool, error) {
+	more, _, err := c.nextBatch(ctx, batchRows, sink)
+	return more, err
+}
+
+func (c *memoryScanCursor) Rewind() bool {
+	if c.a == nil {
+		return false
+	}
+	c.pos = 0
+	c.done = c.a.table == nil || c.rows().count == 0
+	c.batch.Reset()
+	return true
+}
+
+func (c *memoryScanCursor) Close() {
+	if c.a == nil {
+		return
+	}
+	c.batch.Reset()
+	if c.batch.Cap() > maxRetainedAccessBytes {
+		c.batch.Scrub()
+	}
+	if cap(c.keyScratch) > maxRetainedAccessBytes {
+		c.keyScratch = nil
+	}
+	if cap(c.docScratch) > maxRetainedAccessBytes {
+		c.docScratch = nil
+	}
+	c.a.endScan()
+	c.a, c.snap, c.push, c.done = nil, nil, nil, true
+}
+
+// OpenScan returns a pausable, cheaply rewindable cursor over span and push.
+func (a *memoryAccess) OpenScan(span tableaccess.Span, push *tableaccess.Pushdown) (tableaccess.ScanCursor, error) {
+	c := new(memoryScanCursor)
+	c.reset(a, span, push)
+	return c, nil
+}
+
+// Scan reads every row inside span matching push as of when Scan started.
+func (a *memoryAccess) Scan(ctx context.Context, span tableaccess.Span, push *tableaccess.Pushdown, batchRows int, sink tableaccess.Sink) error {
+	c := &a.scanCur
+	c.reset(a, span, push)
+	defer c.Close()
+	for {
+		more, paused, err := c.nextBatch(ctx, batchRows, sink)
+		if err != nil {
+			return err
+		}
+		if paused || !more {
+			return nil
+		}
+	}
 }
 
 func (a *memoryAccess) Apply(ctx context.Context, c *tableaccess.Changes) (int, error) {
@@ -589,47 +1105,90 @@ func (a *memoryAccess) Apply(ctx context.Context, c *tableaccess.Changes) (int, 
 				return i, err
 			}
 		}
-		raw, document := c.New(i)
-		key := byteview.String(raw)
-		var old []byte
-		row := -1
-		switch kind := c.Kind(i); {
-		case kind == tableaccess.Insert:
-			if t.rows.contains(key) {
-				return i, a.c.duplicateKey(byteview.String(raw))
-			}
-		case kind == tableaccess.Update && !c.Moves(i):
-			if row, old = t.rows.readKey(key, nil); old == nil {
-				return i, ErrTransactionConflict
-			}
-		default:
-			return i, tableaccess.ErrUnsupported
+		if err := a.apply(ctx, c, i, unique); err != nil {
+			return i, err
 		}
-		var directory *uniqueDirectory
-		if unique {
-			var err error
-			if directory, err = t.rows.openUnique(ctx, t.meta.Indexes); err != nil {
-				return i, err
-			}
-			if err := directory.check(&t.rows, key, document, row); err != nil {
-				return i, err
-			}
-			directory.keep = true // the write below stores this document
-		}
-		if old == nil {
-			key, _ = t.rows.insert(key, document)
-		} else {
-			key, _ = t.rows.put(key, document)
-		}
-		if directory != nil {
-			directory.keep = false
-		}
-		a.undo = append(a.undo, memoryUndo{key: key, old: old})
 	}
 	return c.Len(), nil
 }
 
+func (a *memoryAccess) apply(ctx context.Context, c *tableaccess.Changes, i int, unique bool) error {
+	t, kind := a.table, c.Kind(i)
+	raw, document := c.New(i)
+	key := byteview.String(raw)
+	var old []byte
+	row := -1
+	if kind != tableaccess.Insert {
+		oldRaw, _ := c.Old(i)
+		if row, old = t.rows.readKey(byteview.String(oldRaw), nil); old == nil {
+			return ErrTransactionConflict
+		}
+		if kind == tableaccess.Delete || c.Moves(i) {
+			a.snapshotForWrite()
+			// The undo log keeps the key.
+			oldKey := string(oldRaw)
+			t.rows.remove(oldKey)
+			a.undo = append(a.undo, memoryUndo{key: oldKey, old: old})
+			if kind == tableaccess.Delete {
+				return nil
+			}
+			row = -1
+		}
+	}
+	fresh := kind == tableaccess.Insert || c.Moves(i)
+	if fresh && !unique {
+		var ok bool
+		if key, document, ok = t.rows.insertIfAbsent(key, document); !ok {
+			return a.c.duplicateKey(byteview.String(raw))
+		}
+		a.undo = append(a.undo, memoryUndo{key: key})
+		if old != nil && t.incoming != 0 {
+			a.updated = append(a.updated, fkRowUpdate{oldDoc: old, newDoc: document})
+		}
+		return nil
+	}
+	if fresh && t.rows.contains(key) {
+		return a.c.duplicateKey(key)
+	}
+	var directory *uniqueDirectory
+	if unique {
+		var err error
+		if directory, err = t.rows.openUnique(ctx, t.meta.Indexes); err != nil {
+			return err
+		}
+		if err := directory.check(&t.rows, key, document, row); err != nil {
+			return err
+		}
+		directory.keep = true // the write below stores this document
+	}
+	a.snapshotForWrite()
+	if fresh {
+		key, document = t.rows.insert(key, document)
+		a.undo = append(a.undo, memoryUndo{key: key})
+	} else {
+		if t.rows.columns == nil {
+			t.rows.replace(row, document, false)
+			r := t.rows.order[row]
+			key, document = t.rows.key(r), t.rows.value(r)
+		} else {
+			key, document = t.rows.put(key, document)
+		}
+		a.undo = append(a.undo, memoryUndo{key: key, old: old})
+	}
+	if directory != nil {
+		directory.keep = false
+	}
+	if old != nil && t.incoming != 0 {
+		a.updated = append(a.updated, fkRowUpdate{oldDoc: old, newDoc: document})
+	}
+	return nil
+}
+
 func (a *memoryAccess) Touched(_ context.Context, _ tableaccess.Mark, keys [][]byte, touched []bool) error {
+	if len(a.undo) == 0 {
+		clear(touched)
+		return nil
+	}
 	if a.touched == nil {
 		a.touched = make(map[string]struct{}, len(a.undo))
 	}

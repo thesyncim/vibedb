@@ -1486,6 +1486,31 @@ func (ws *txnWorkspace) findRead(g *txnGroupState, key []byte) int {
 	return -1
 }
 
+// hasUncoveredReads reports whether g recorded any read key that is not an
+// active write in g. StageIntents checks and intent-locks every active write
+// key, so a group whose reads are all covered needs no ValidateReads round.
+func (ws *txnWorkspace) hasUncoveredReads(g *txnGroupState) bool {
+	if g.reads.Len() == 0 {
+		return false
+	}
+	if g.activeWrites == 0 || g.reads.Len() > g.activeWrites {
+		return true
+	}
+	for i := 0; i < g.reads.Len(); i++ {
+		rk := ws.slice(g.reads.At(i))
+		if i < g.writes.Len() {
+			if w := g.writes.At(i); w.active && bytes.Equal(ws.slice(w.key), rk) {
+				continue
+			}
+		}
+		idx := ws.findWrite(g, rk)
+		if idx < 0 || !g.writes.At(idx).active {
+			return true
+		}
+	}
+	return false
+}
+
 var txnWorkspacePool = sync.Pool{
 	New: func() any {
 		return &txnWorkspace{}
@@ -1933,9 +1958,8 @@ func (t *InteractiveTxn) readInto(ctx context.Context, groupID uint64, key, dst 
 	}
 
 	t.mu.Lock()
-	defer t.mu.Unlock()
-
 	if err := t.checkActiveLocked(ctx); err != nil {
+		t.mu.Unlock()
 		return nil, false, err
 	}
 	t.touchActivityLocked()
@@ -1944,6 +1968,7 @@ func (t *InteractiveTxn) readInto(ctx context.Context, groupID uint64, key, dst 
 	if t.ws != nil {
 		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
 			if staged, ok := t.ws.stagedVersion(&t.ws.groups[gidx], key, fence); ok {
+				t.mu.Unlock()
 				if staged.op == WriteOpDelete {
 					return nil, false, nil
 				}
@@ -1951,13 +1976,17 @@ func (t *InteractiveTxn) readInto(ctx context.Context, groupID uint64, key, dst 
 			}
 		}
 	}
+	cut := t.readCut
+	txnID := t.id
+	t.mu.Unlock()
 
-	// 2. Read shard MVCC state at t.readCut, handling intent conflicts and uncertainty restarts.
+	// 2. Read shard MVCC state at cut without holding t.mu, so concurrent
+	// single-key reads across shards run in parallel.
 	uncertaintyRestarts := 0
 	intentRetries := 0
 
 	for {
-		res, err := t.coord.cfg.Participants.ReadMVCC(ctx, groupID, key, t.readCut, t.id)
+		res, err := t.coord.cfg.Participants.ReadMVCC(ctx, groupID, key, cut, txnID)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1973,13 +2002,28 @@ func (t *InteractiveTxn) readInto(ctx context.Context, groupID uint64, key, dst 
 					continue
 				}
 			}
+			t.mu.Lock()
 			t.bumpConflictTSLocked(res.VersionTS)
+			t.mu.Unlock()
 			return nil, false, &WriteConflictError{
 				GroupID:       groupID,
 				Key:           bytes.Clone(key),
 				ConflictTxnID: res.ConflictTxnID,
 				ConflictTS:    res.VersionTS,
 			}
+		}
+
+		t.mu.Lock()
+		if err := t.checkActiveLocked(ctx); err != nil {
+			t.mu.Unlock()
+			return nil, false, err
+		}
+		t.touchActivityLocked()
+		if !t.readCut.ReadTS.Equal(cut.ReadTS) {
+			// Another concurrent reader restarted the cut; re-read at the new cut.
+			cut = t.readCut
+			t.mu.Unlock()
+			continue
 		}
 
 		if res.Decision == hlc.ReadUncertainRestart {
@@ -1994,10 +2038,13 @@ func (t *InteractiveTxn) readInto(ctx context.Context, groupID uint64, key, dst 
 				if !nextCut.ReadTS.Equal(t.readCut.ReadTS) {
 					t.readCut = nextCut
 					t.coord.updateActiveReadTS(t.id, t.readCut.ReadTS)
+					cut = nextCut
 					uncertaintyRestarts++
+					t.mu.Unlock()
 					continue
 				}
 			}
+			t.mu.Unlock()
 			return nil, false, &RestartRequiredError{
 				GroupID:    groupID,
 				ObservedTS: res.VersionTS,
@@ -2007,10 +2054,12 @@ func (t *InteractiveTxn) readInto(ctx context.Context, groupID uint64, key, dst 
 		// ReadVisible: record key in readSet for serializable commit validation.
 		if !covered {
 			if err := t.recordReadLocked(groupID, key); err != nil {
+				t.mu.Unlock()
 				return nil, false, err
 			}
 		}
 		t.touchActivityLocked()
+		t.mu.Unlock()
 		if !res.Found {
 			return nil, false, nil
 		}
@@ -3358,10 +3407,23 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 		return nil
 	}
 	count := 0
+	var inlineUncovered [16]bool
+	var uncovered []bool
+	if len(ws.groups) <= len(inlineUncovered) {
+		uncovered = inlineUncovered[:len(ws.groups)]
+	} else {
+		uncovered = make([]bool, len(ws.groups))
+	}
 	for i := range ws.groups {
-		if ws.groups[i].reads.Len() != 0 || ws.groups[i].spans.Len() != 0 || ws.groups[i].fenceIndex != 0 {
+		g := &ws.groups[i]
+		hasReads := ws.hasUncoveredReads(g)
+		uncovered[i] = hasReads
+		if hasReads || g.spans.Len() != 0 || g.fenceIndex != 0 {
 			count++
 		}
+	}
+	if count == 0 {
+		return nil
 	}
 	var w participantWindow
 	var cancel context.CancelFunc
@@ -3375,7 +3437,8 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 	}
 	for i := range ws.groups {
 		g := &ws.groups[i]
-		if g.reads.Len() == 0 && g.spans.Len() == 0 && g.fenceIndex == 0 {
+		hasReads := uncovered[i]
+		if !hasReads && g.spans.Len() == 0 && g.fenceIndex == 0 {
 			continue
 		}
 		var (
@@ -3386,15 +3449,23 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 		if g.spans.Len() != 0 {
 			spans = groupSpanSet{ws: ws, g: g}
 		}
-		if streams {
-			reads = groupKeySet{ws: ws, g: g}
-		} else {
-			start := len(ws.readKeysBuf)
-			for i := 0; i < g.reads.Len(); i++ {
-				ws.readKeysBuf = append(ws.readKeysBuf, ws.slice(g.reads.At(i)))
+		if hasReads {
+			if streams {
+				reads = groupKeySet{ws: ws, g: g}
+			} else {
+				start := len(ws.readKeysBuf)
+				for j := 0; j < g.reads.Len(); j++ {
+					key := ws.slice(g.reads.At(j))
+					if idx := ws.findWrite(g, key); idx >= 0 && g.writes.At(idx).active {
+						continue
+					}
+					ws.readKeysBuf = append(ws.readKeysBuf, key)
+				}
+				end := len(ws.readKeysBuf)
+				if end > start {
+					keys = ws.readKeysBuf[start:end:end]
+				}
 			}
-			end := len(ws.readKeysBuf)
-			keys = ws.readKeysBuf[start:end:end]
 		}
 		if cancel == nil {
 			return t.validateReadsGroupWithRetry(ctx, g.groupID, keys, reads, spans, commitTS)

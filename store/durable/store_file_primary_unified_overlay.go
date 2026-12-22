@@ -104,6 +104,7 @@ type primaryUnifiedOverlayBucket struct {
 	fixedBytes    atomic.Uint32
 	wideKeys      atomic.Int32
 	rawBytes      atomic.Int64
+	waitingBytes  atomic.Int64
 	rows          atomic.Int32
 	insertSlots   [4]atomic.Uint64
 	// scalarBase/shape/hole bind the conservative compact fold envelope to one
@@ -115,6 +116,13 @@ type primaryUnifiedOverlayBucket struct {
 	scalarHole       uint16
 	scalarFixedBytes uint32
 	scalarSet        bool
+	// Per-leaf fold state: records folded into this bucket's leaf page are
+	// skipped for newer generations while older concurrent readers keep seeing
+	// records up to their own generation. Cleared on full overlay recycle.
+	foldedGen    atomic.Uint64
+	foldCount    atomic.Uint32
+	foldInline   [4]atomic.Uint64
+	foldOverflow atomic.Pointer[[]uint64]
 }
 
 type primaryUnifiedOverlay struct {
@@ -141,10 +149,12 @@ type primaryUnifiedOverlay struct {
 	// allowance that one fold may stage inside ResidentBytes. Same-shape native
 	// patch certificates reserve the routed extent's exact length; every other
 	// mutation reserves maxLeafBytes and upgrades an existing bucket if needed.
-	dirtyByteLimit uint64
-	dirtyBytes     atomic.Uint64
-	maxLeafBytes   uint32
-	parentBytes    uint32
+	dirtyByteLimit   uint64
+	dirtyBytes       atomic.Uint64
+	waitingByteLimit uint64
+	waitingBytes     atomic.Int64
+	maxLeafBytes     uint32
+	parentBytes      uint32
 
 	// count and used publish initialized record/arena prefixes for stats and
 	// fold-side traversal. The serialized writer owns reservations; readers
@@ -161,9 +171,10 @@ type primaryUnifiedOverlay struct {
 	// so at most primaryUnifiedOverlayRecords boundaries accumulate between
 	// recycles. A reader at generation G <= folded skips records at or below
 	// the largest recorded boundary strictly less than G.
-	foldCount    atomic.Uint32
-	foldInline   [64]atomic.Uint64
-	foldOverflow atomic.Pointer[[]uint64]
+	foldCount     atomic.Uint32
+	foldInline    [64]atomic.Uint64
+	foldOverflow  atomic.Pointer[[]uint64]
+	hasBucketFold atomic.Bool
 
 	// Writer-owned prepareBatch scratch. One unpublished batch is live at a
 	// time; abortBatch/publishBatch drop the prepared view, and the backing
@@ -240,6 +251,7 @@ type primaryUnifiedOverlayBatchBucket struct {
 	wideKeys         int32
 	rawBytes         int64
 	rows             int32
+	waitingDelta     int64
 	insertSlots      [4]uint64
 	newBucket        bool
 	scalarBase       storeio.PageRef
@@ -254,14 +266,15 @@ type primaryUnifiedOverlayBatchBucket struct {
 // the final count, bucket heads, and hash heads. abortBatch simply abandons
 // those private cursors; a later prepare may overwrite the suffix safely.
 type primaryUnifiedOverlayBatchPrepared struct {
-	records    []primaryUnifiedOverlayBatchRecord
-	buckets    []primaryUnifiedOverlayBatchBucket
-	hashes     []primaryUnifiedOverlayBatchHash
-	countAfter uint32
-	usedAfter  uint32
-	dirtyAfter uint64
-	generation uint64
-	live       bool
+	records      []primaryUnifiedOverlayBatchRecord
+	buckets      []primaryUnifiedOverlayBatchBucket
+	hashes       []primaryUnifiedOverlayBatchHash
+	countAfter   uint32
+	usedAfter    uint32
+	dirtyAfter   uint64
+	waitingDelta int64
+	generation   uint64
+	live         bool
 }
 
 const (
@@ -318,12 +331,20 @@ func newLazyPrimaryUnifiedOverlay(
 		uint64(maxLeafBytes)+uint64(parentBytes) > uint64(^uint32(0)) {
 		return nil
 	}
+	waitingLimit := uint64(bytes) * 3 / 4
+	if minLimit := uint64(maxLeafBytes) * 4; minLimit > waitingLimit && minLimit <= uint64(bytes) {
+		waitingLimit = minLimit
+	}
+	if waitingLimit == 0 {
+		waitingLimit = uint64(bytes)
+	}
 	return &primaryUnifiedOverlay{
-		backingBytes:   bytes,
-		bucketLimit:    uint32(bucketLimit),
-		dirtyByteLimit: dirtyByteLimit,
-		maxLeafBytes:   maxLeafBytes,
-		parentBytes:    parentBytes,
+		backingBytes:     bytes,
+		bucketLimit:      uint32(bucketLimit),
+		dirtyByteLimit:   dirtyByteLimit,
+		waitingByteLimit: waitingLimit,
+		maxLeafBytes:     maxLeafBytes,
+		parentBytes:      parentBytes,
 	}
 }
 
@@ -378,8 +399,38 @@ func (o *primaryUnifiedOverlay) hasPending() bool {
 	if o == nil {
 		return false
 	}
-	count := o.count.Load()
-	return count != 0 && o.records[count-1].generation > o.folded.Load()
+	return o.bucketCount.Load() != 0
+}
+
+func (o *primaryUnifiedOverlay) waitingBytesExceeded() bool {
+	if o == nil || o.waitingByteLimit == 0 {
+		return false
+	}
+	return o.waitingBytes.Load() >= int64(o.waitingByteLimit)
+}
+
+func (o *primaryUnifiedOverlay) bucketWaitingBytes(bucket storeio.BucketID) int64 {
+	if o == nil {
+		return 0
+	}
+	slot, found := o.bucketSlot(bucket)
+	if !found || o.buckets[slot].head.Load() == 0 {
+		return 0
+	}
+	return o.buckets[slot].waitingBytes.Load()
+}
+
+func (o *primaryUnifiedOverlay) nearFull() bool {
+	if o == nil {
+		return false
+	}
+	if int(o.count.Load()) >= len(o.records)*3/4 {
+		return true
+	}
+	if len(o.arena) > 0 && int(o.used.Load()) >= len(o.arena)*3/4 {
+		return true
+	}
+	return o.waitingBytesExceeded()
 }
 
 func primaryUnifiedOverlayBucketHash(bucket storeio.BucketID) uint32 {
@@ -409,7 +460,7 @@ func (o *primaryUnifiedOverlay) bucketSlot(
 	slot = primaryUnifiedOverlayBucketHash(bucket) & mask
 	for range primaryUnifiedOverlayBucketTable {
 		entry := &o.buckets[slot]
-		if entry.head.Load() == 0 {
+		if entry.head.Load() == 0 && entry.foldedGen.Load() == 0 {
 			return slot, false
 		}
 		if entry.bucket.Load() == uint32(bucket) {
@@ -618,6 +669,9 @@ func (o *primaryUnifiedOverlay) lookup(
 	stale := o.folded.Load()
 	if generation <= stale {
 		stale = o.staleBoundaryBefore(generation)
+	}
+	if bStale := o.bucketStaleBefore(bucket, generation); bStale > stale {
+		stale = bStale
 	}
 	head := o.heads[hash&(primaryUnifiedOverlayTable-1)].Load()
 	for head != 0 {
@@ -930,7 +984,8 @@ func (o *primaryUnifiedOverlay) prepareWithLeafReservation(
 		)
 	}
 	bucketSlot, bucketFound := o.bucketSlot(bucket)
-	if !bucketFound &&
+	slotEmpty := !bucketFound || o.buckets[bucketSlot].head.Load() == 0
+	if slotEmpty &&
 		o.bucketCount.Load() >= o.bucketLimit {
 		return primaryUnifiedOverlayPrepared{}, fmt.Errorf(
 			"%w: unified row overlay bucket pressure",
@@ -940,7 +995,7 @@ func (o *primaryUnifiedOverlay) prepareWithLeafReservation(
 	currentReserved := uint32(0)
 	currentFixed := uint32(0)
 	currentWide := int32(0)
-	if bucketFound {
+	if !slotEmpty {
 		entry := &o.buckets[bucketSlot]
 		currentReserved = entry.reservedBytes.Load()
 		currentFixed = entry.fixedBytes.Load()
@@ -1011,7 +1066,7 @@ func (o *primaryUnifiedOverlay) prepareWithLeafReservation(
 		headSlot: slot, bucketSlot: bucketSlot,
 		reservedBytes: reservedBytes, fixedBytes: fixedBytes,
 		wideKeys: wideKeys, dirtyAfter: dirtyAfter,
-		newBucket: !bucketFound,
+		newBucket: slotEmpty,
 	}, nil
 }
 
@@ -1044,7 +1099,7 @@ func (o *primaryUnifiedOverlay) batchBucketSlot(
 			continue
 		}
 		entry := &o.buckets[slot]
-		if entry.head.Load() == 0 {
+		if entry.head.Load() == 0 && entry.foldedGen.Load() == 0 {
 			return slot, false, true
 		}
 		if entry.bucket.Load() == uint32(bucket) {
@@ -1156,7 +1211,8 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 			}
 		}
 		if bucketIndex < 0 {
-			if !bucketFound {
+			slotEmpty := !bucketFound || o.buckets[bucketSlot].head.Load() == 0
+			if slotEmpty {
 				newBuckets := 0
 				for candidate := range prepared.buckets {
 					if prepared.buckets[candidate].newBucket {
@@ -1174,9 +1230,9 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 			bucket := primaryUnifiedOverlayBatchBucket{
 				bucket:    uint32(mutation.bucket),
 				slot:      bucketSlot,
-				newBucket: !bucketFound,
+				newBucket: slotEmpty,
 			}
-			if bucketFound {
+			if !slotEmpty {
 				entry := &o.buckets[bucketSlot]
 				bucket.head = entry.head.Load()
 				bucket.baseReserved = entry.reservedBytes.Load()
@@ -1331,6 +1387,9 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 		}
 		prepared.countAfter++
 		prepared.usedAfter = valueEnd
+		wDelta := int64(len(mutation.key)) + int64(len(mutation.value))
+		bucket.waitingDelta += wDelta
+		prepared.waitingDelta += wDelta
 		bucket.head = recordIndex + 1
 		foundHash := false
 		for hashIndex := range prepared.hashes {
@@ -1415,6 +1474,7 @@ func (o *primaryUnifiedOverlay) publishBatch(
 		bucket.wideKeys.Store(state.wideKeys)
 		bucket.reservedBytes.Store(state.reservedBytes)
 		bucket.rawBytes.Store(state.rawBytes)
+		bucket.waitingBytes.Add(state.waitingDelta)
 		bucket.rows.Store(state.rows)
 		for slot := range bucket.insertSlots {
 			bucket.insertSlots[slot].Store(state.insertSlots[slot])
@@ -1426,6 +1486,7 @@ func (o *primaryUnifiedOverlay) publishBatch(
 		bucket.scalarSet = state.scalarSet
 	}
 	o.dirtyBytes.Store(prepared.dirtyAfter)
+	o.waitingBytes.Add(prepared.waitingDelta)
 	o.used.Store(prepared.usedAfter)
 	o.count.Store(prepared.countAfter)
 	// Count and arena usage become visible before any bucket head points at the
@@ -1452,6 +1513,7 @@ func (o *primaryUnifiedOverlay) publish(prepared primaryUnifiedOverlayPrepared) 
 		bucket.fixedBytes.Store(0)
 		bucket.wideKeys.Store(0)
 		bucket.rawBytes.Store(0)
+		bucket.waitingBytes.Store(0)
 		bucket.rows.Store(0)
 		for i := range bucket.insertSlots {
 			bucket.insertSlots[i].Store(0)
@@ -1466,6 +1528,9 @@ func (o *primaryUnifiedOverlay) publish(prepared primaryUnifiedOverlayPrepared) 
 	bucket.reservedBytes.Store(prepared.reservedBytes)
 	o.dirtyBytes.Store(prepared.dirtyAfter)
 	bucket.rawBytes.Add(int64(record.rawDelta))
+	wDelta := int64(record.keyLen) + int64(record.valueLen)
+	bucket.waitingBytes.Add(wDelta)
+	o.waitingBytes.Add(wDelta)
 	bucket.rows.Add(int32(record.countDelta))
 	if record.countDelta > 0 {
 		bucket.insertSlots[record.slot>>6].Or(
@@ -2033,6 +2098,156 @@ func (o *primaryUnifiedOverlay) recordFoldBoundary(generation uint64) {
 	o.foldCount.Store(uint32(n + 1))
 }
 
+func (o *primaryUnifiedOverlay) bucketFolded(bucket storeio.BucketID) uint64 {
+	if o == nil || !o.hasBucketFold.Load() {
+		return 0
+	}
+	slot, found := o.bucketSlot(bucket)
+	if !found {
+		return 0
+	}
+	return o.buckets[slot].foldedGen.Load()
+}
+
+func (o *primaryUnifiedOverlay) bucketStaleBefore(bucket storeio.BucketID, generation uint64) uint64 {
+	if o == nil || !o.hasBucketFold.Load() {
+		return 0
+	}
+	slot, found := o.bucketSlot(bucket)
+	if !found {
+		return 0
+	}
+	entry := &o.buckets[slot]
+	bf := entry.foldedGen.Load()
+	if bf == 0 {
+		return 0
+	}
+	if generation > bf {
+		return bf
+	}
+	n := int(entry.foldCount.Load())
+	if n == 0 {
+		return 0
+	}
+	if n <= len(entry.foldInline) {
+		lo, hi := 0, n
+		for lo < hi {
+			mid := lo + (hi-lo)/2
+			if entry.foldInline[mid].Load() < generation {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo == 0 {
+			return 0
+		}
+		return entry.foldInline[lo-1].Load()
+	}
+	ovPtr := entry.foldOverflow.Load()
+	if ovPtr == nil {
+		return 0
+	}
+	ov := *ovPtr
+	if len(ov) < n {
+		n = len(ov)
+	}
+	lo, hi := 0, n
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if ov[mid] < generation {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo == 0 {
+		return 0
+	}
+	return ov[lo-1]
+}
+
+func (b *primaryUnifiedOverlayBucket) recordFoldBoundary(generation uint64) {
+	n := int(b.foldCount.Load())
+	var last uint64
+	if n > 0 {
+		if n <= len(b.foldInline) {
+			last = b.foldInline[n-1].Load()
+		} else if ov := b.foldOverflow.Load(); ov != nil && len(*ov) >= n {
+			last = (*ov)[n-1]
+		}
+	}
+	if generation <= last {
+		return
+	}
+	if n < len(b.foldInline) {
+		b.foldInline[n].Store(generation)
+	} else {
+		next := make([]uint64, n+1)
+		if n == len(b.foldInline) {
+			for i := range len(b.foldInline) {
+				next[i] = b.foldInline[i].Load()
+			}
+		} else if ov := b.foldOverflow.Load(); ov != nil {
+			copy(next, (*ov)[:n])
+		}
+		next[n] = generation
+		b.foldOverflow.Store(&next)
+	}
+	b.foldCount.Store(uint32(n + 1))
+}
+
+// markBucketFolded retires one bucket's pending overlay directory while leaving
+// every other waiting bucket untouched. Older concurrent readers continue to
+// observe records at or below their own generation via the bucket's fold
+// boundary list until a reader-free full recycle clears the arena.
+func (o *primaryUnifiedOverlay) markBucketFolded(bucket storeio.BucketID, generation uint64) {
+	if o == nil || !o.directoryReady.Load() {
+		return
+	}
+	slot, found := o.bucketSlot(bucket)
+	if !found {
+		return
+	}
+	entry := &o.buckets[slot]
+	if entry.head.Load() == 0 {
+		return
+	}
+	entry.recordFoldBoundary(generation)
+	entry.foldedGen.Store(generation)
+	o.hasBucketFold.Store(true)
+	oldReserved := uint64(entry.reservedBytes.Load())
+	oldWaiting := entry.waitingBytes.Load()
+	entry.head.Store(0)
+	entry.reservedBytes.Store(0)
+	entry.fixedBytes.Store(0)
+	entry.wideKeys.Store(0)
+	entry.rawBytes.Store(0)
+	entry.waitingBytes.Store(0)
+	entry.rows.Store(0)
+	for i := range entry.insertSlots {
+		entry.insertSlots[i].Store(0)
+	}
+	entry.scalarBase = storeio.PageRef{}
+	entry.scalarShape = 0
+	entry.scalarHole = 0
+	entry.scalarFixedBytes = 0
+	entry.scalarSet = false
+	if count := o.bucketCount.Load(); count > 0 {
+		o.bucketCount.Store(count - 1)
+	}
+	if dirty := o.dirtyBytes.Load(); dirty >= oldReserved {
+		o.dirtyBytes.Store(dirty - oldReserved)
+	} else {
+		o.dirtyBytes.Store(0)
+	}
+	if waiting := o.waitingBytes.Load(); waiting >= oldWaiting {
+		o.waitingBytes.Store(waiting - oldWaiting)
+	} else {
+		o.waitingBytes.Store(0)
+	}
+}
+
 func (o *primaryUnifiedOverlay) markFolded(generation uint64, recycle bool) {
 	if o == nil {
 		return
@@ -2049,7 +2264,7 @@ func (o *primaryUnifiedOverlay) markFolded(generation uint64, recycle bool) {
 	// per-bucket directory.
 	for i := range o.buckets {
 		bucket := &o.buckets[i]
-		if bucket.head.Load() == 0 {
+		if bucket.head.Load() == 0 && (!recycle || bucket.foldedGen.Load() == 0) {
 			continue
 		}
 		bucket.head.Store(0)
@@ -2057,6 +2272,7 @@ func (o *primaryUnifiedOverlay) markFolded(generation uint64, recycle bool) {
 		bucket.fixedBytes.Store(0)
 		bucket.wideKeys.Store(0)
 		bucket.rawBytes.Store(0)
+		bucket.waitingBytes.Store(0)
 		bucket.rows.Store(0)
 		for slot := range bucket.insertSlots {
 			bucket.insertSlots[slot].Store(0)
@@ -2066,9 +2282,15 @@ func (o *primaryUnifiedOverlay) markFolded(generation uint64, recycle bool) {
 		bucket.scalarHole = 0
 		bucket.scalarFixedBytes = 0
 		bucket.scalarSet = false
+		if recycle {
+			bucket.foldedGen.Store(0)
+			bucket.foldCount.Store(0)
+			bucket.foldOverflow.Store(nil)
+		}
 	}
 	o.bucketCount.Store(0)
 	o.dirtyBytes.Store(0)
+	o.waitingBytes.Store(0)
 	if !recycle {
 		return
 	}
@@ -2094,6 +2316,7 @@ func (o *primaryUnifiedOverlay) markFolded(generation uint64, recycle bool) {
 	o.folded.Store(0)
 	o.foldCount.Store(0)
 	o.foldOverflow.Store(nil)
+	o.hasBucketFold.Store(false)
 }
 
 func (c *Table) recyclePrimaryUnifiedOverlayIfSafe() {

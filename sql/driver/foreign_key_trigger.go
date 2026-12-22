@@ -127,31 +127,44 @@ func (a *cascadeActions) fire(ctx context.Context, s *stmt, after bool) error {
 	return nil
 }
 
-// The planner holds the catalog read lock. Drop it around nested SQL, whose
-// normal statement admission may need a write lock. Restore it for the caller.
+// applyTriggeredTx runs child BEFORE STATEMENT triggers, writes the cascaded
+// rows, and runs child AFTER triggers. Callers that still have parent AFTER
+// triggers to run call stageTriggeredTx instead and fire the child AFTER
+// triggers afterwards so the order matches PostgreSQL 16.
 func (p *fkMutationPlan) applyTriggeredTx(ctx context.Context) (err error) {
 	t := p.tx
 	if err = t.savepoint(triggerMark); err != nil {
 		return err
 	}
-	p.db.mu.RUnlock()
-	defer p.db.mu.RLock()
 	defer func() { err = finishTriggerMark(t, err) }()
-	t.staged = nil
 	s := p.triggerOwner
 	if s == nil {
 		s = &stmt{conn: t.conn}
 		defer s.Close()
 	}
-	if err = p.actions.fire(ctx, s, false); err != nil {
+	if err = p.stageTriggeredTx(ctx, s); err != nil {
+		return err
+	}
+	return p.finishCascadeTx(ctx, s)
+}
+
+func (p *fkMutationPlan) stageTriggeredTx(ctx context.Context, s *stmt) error {
+	t := p.tx
+	p.db.mu.RUnlock()
+	defer p.db.mu.RLock()
+	t.staged = nil
+	if err := p.actions.fire(ctx, s, false); err != nil {
 		return err
 	}
 	p.db.mu.RLock()
-	err = p.applyToTx(ctx)
+	err := p.applyToTx(ctx)
 	p.db.mu.RUnlock()
-	if err != nil {
-		return err
-	}
+	return err
+}
+
+func (p *fkMutationPlan) finishCascadeTx(ctx context.Context, s *stmt) error {
+	p.db.mu.RUnlock()
+	defer p.db.mu.RLock()
 	return p.actions.fire(ctx, s, true)
 }
 
@@ -206,6 +219,16 @@ func (p *fkMutationPlan) applyTriggeredMemory(ctx context.Context) (err error) {
 		return err
 	}
 	return p.actions.fire(ctx, s, true)
+}
+
+// stageTriggeredMemory runs child BEFORE STATEMENT triggers and applies the
+// cascaded memory edits while leaving child AFTER triggers to run behind the
+// parent's AFTER triggers. The caller holds the outer memory trigger mark.
+func (p *fkMutationPlan) stageTriggeredMemory(ctx context.Context, s *stmt) error {
+	if err := p.actions.fire(ctx, s, false); err != nil {
+		return err
+	}
+	return p.applyMemoryRows(ctx)
 }
 
 func (p *fkMutationPlan) independentEffects(lp *localTriggerPlan) bool {

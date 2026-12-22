@@ -346,9 +346,7 @@ func primaryLeafContains(
 	if storeio.PrimaryLeafClassPayload(lease.Payload()) == storeio.CommonPrimaryLeafColumnar {
 		return columnarLeafContains(lease, storeID, bucket, key)
 	}
-	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-		lease.Header(), lease.Payload(), storeID, bucket,
-	)
+	stripe, ok := lease.CompactPrimaryStripe(storeID, bucket)
 	if !ok {
 		return false, fmt.Errorf(
 			"%w: compact primary leaf",
@@ -807,13 +805,14 @@ func (c *Table) setupResidentPrimaryLocked(state *fileStoreState) error {
 			[]storeio.CommonPrimaryUnifiedReplacement,
 			0, storeio.CommonPrimaryLeafWideSlots,
 		)
-		indexEntries := min(c.options.InlineValueBytes+2, 8192)
+		ordinary := min(c.options.InlineValueBytes, ordinaryValueBytes)
+		indexEntries := ordinary + 2
 		indexEntries = max(indexEntries, 64)
 		c.primaryUnifiedIndexScratch = make(
 			[]vibejson.IndexEntry, 0, indexEntries,
 		)
 		canonicalBytes := min(
-			overlay.capacityBytes(), max(4096, 2*c.options.InlineValueBytes),
+			overlay.capacityBytes(), max(4096, 2*ordinary),
 		)
 		c.primaryUnifiedCanonical = make([]byte, 0, canonicalBytes)
 	}

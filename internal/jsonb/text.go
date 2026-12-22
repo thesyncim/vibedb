@@ -1,5 +1,7 @@
 package jsonb
 
+import "encoding/binary"
+
 // AppendText appends PostgreSQL's jsonb output text for v: ", " between
 // elements, ": " after keys, numbers as numeric_out spells them and strings
 // escaped as escape_json does. It is the jsonb text and binary wire payload
@@ -150,21 +152,51 @@ var escapeTable = func() (t [256]byte) {
 
 const hexDigits = "0123456789abcdef"
 
+func scanEscapeScalar(s []byte, i int) int {
+	for i+8 <= len(s) {
+		x := binary.LittleEndian.Uint64(s[i:])
+		q := x ^ (lsb * '"')
+		b := x ^ (lsb * '\\')
+		if ((q-lsb)&^q|(b-lsb)&^b|(x-lsb*0x20)&^x)&msb != 0 {
+			break
+		}
+		i += 8
+	}
+	for i < len(s) {
+		if escapeTable[s[i]] != 0 {
+			return i
+		}
+		i++
+	}
+	return i
+}
+
+func scanEscape(s []byte, i int) int {
+	if len(s)-i >= 16 {
+		return scanEscapeLong(s, i)
+	}
+	return scanEscapeScalar(s, i)
+}
+
 func appendQuoted(dst, s []byte) []byte {
 	dst = append(dst, '"')
+	i := scanEscape(s, 0)
+	if i == len(s) {
+		dst = append(dst, s...)
+		return append(dst, '"')
+	}
 	start := 0
-	for i := 0; i < len(s); i++ {
-		e := escapeTable[s[i]]
-		if e == 0 {
-			continue
-		}
+	for i < len(s) {
+		c := s[i]
+		e := escapeTable[c]
 		dst = append(dst, s[start:i]...)
 		if e == 'u' {
-			dst = append(dst, '\\', 'u', '0', '0', hexDigits[s[i]>>4], hexDigits[s[i]&0xf])
+			dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xf])
 		} else {
 			dst = append(dst, '\\', e)
 		}
 		start = i + 1
+		i = scanEscape(s, start)
 	}
 	dst = append(dst, s[start:]...)
 	return append(dst, '"')
@@ -172,14 +204,14 @@ func appendQuoted(dst, s []byte) []byte {
 
 func quotedLen(s []byte) int {
 	n := len(s) + 2
-	for _, c := range s {
-		switch escapeTable[c] {
-		case 0:
-		case 'u':
+	i := scanEscape(s, 0)
+	for i < len(s) {
+		if escapeTable[s[i]] == 'u' {
 			n += 5
-		default:
+		} else {
 			n++
 		}
+		i = scanEscape(s, i+1)
 	}
 	return n
 }

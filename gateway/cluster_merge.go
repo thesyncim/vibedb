@@ -184,15 +184,26 @@ func (s *DistributedTxSession) mergeSourceRows(
 			}
 		}
 		docs := make([][]byte, len(rows))
-		for i := range rows {
-			docs[i] = rows[i].doc
-			if len(m.SourceColumns) == 0 {
-				continue
+		if len(m.SourceColumns) == 0 {
+			for i := range rows {
+				docs[i] = rows[i].doc
 			}
+			return docs, nil
+		}
+		var total int
+		for i := range rows {
+			total += len(rows[i].doc) + 32
+		}
+		arena := make([]byte, 0, total)
+		var renameBuf []byte
+		for i := range rows {
 			var err error
-			if docs[i], err = driver.RenameMergeSource(docs[i], plan.sourceColumns, m.SourceColumns); err != nil {
+			if renameBuf, err = driver.RenameMergeSourceInto(renameBuf, rows[i].doc, plan.sourceColumns, m.SourceColumns); err != nil {
 				return nil, err
 			}
+			start := len(arena)
+			arena = append(arena, renameBuf...)
+			docs[i] = arena[start:]
 		}
 		return docs, nil
 	}

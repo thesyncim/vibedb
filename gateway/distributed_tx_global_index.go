@@ -274,6 +274,318 @@ func (s *DistributedTxSession) stageGlobalIndexDelete(
 	return nil
 }
 
+// indexEntryObs records the observed state of one global index entry inside a
+// batched statement.
+type indexEntryObs struct {
+	found bool
+	val   []byte
+}
+
+// stagedIndexDelta describes one changed global index entry for one row.
+// Keys live in the borrowed clusterTable's rowArena until releaseReadTable.
+type stagedIndexDelta struct {
+	prog     int
+	oldHas   bool
+	oldGroup uint64
+	oldSlot  int // slot in clusterTable batch read, or -1
+	newHas   bool
+	newGroup uint64
+	newLoc   []byte
+	newSlot  int // slot in clusterTable batch read, or -1
+}
+
+// rowKeyAt returns the stored key recorded in slot of t's current batch read.
+func (t *clusterTable) rowKeyAt(slot int) []byte {
+	start := 0
+	if slot > 0 {
+		start = t.rowEnds[slot-1]
+	}
+	return t.rowArena[start:t.rowEnds[slot]:t.rowEnds[slot]]
+}
+
+// borrowReadTable borrows a clusterTable from scanTablePool for a single
+// parallel batch of point reads.
+func (s *DistributedTxSession) borrowReadTable() *clusterTable {
+	t := scanTablePool.Get().(*clusterTable)
+	t.txn = s.txn
+	t.beginRead()
+	return t
+}
+
+func releaseReadTable(t *clusterTable) {
+	t.txn = nil
+	t.prefix = t.prefix[:0]
+	t.name = ""
+	for i := range t.groups {
+		g := &t.groups[i]
+		if len(g.keys) == 0 {
+			continue
+		}
+		clear(g.keys)
+		g.idx, g.keys = g.idx[:0], g.keys[:0]
+		g.docs, g.found, g.err = nil, nil, nil
+	}
+	t.active, t.unread = 0, 0
+	t.rowArena, t.rowEnds, t.slots = t.rowArena[:0], t.rowEnds[:0], t.slots[:0]
+	scanTablePool.Put(t)
+}
+
+// wantGlobalIndexEntry appends table's encoded global index key directly into
+// t's read arena without allocating a key buffer.
+func (t *clusterTable) wantGlobalIndexEntry(group uint64, indexName string, entryKey []byte, read bool) int {
+	slot := len(t.slots)
+	t.want(group, t.entryPrefix(indexName), entryKey, !read)
+	return slot
+}
+
+// stageGlobalIndexDeletesBatch reads every old global index entry of rows in
+// one parallel round trip and stages their deletes.
+func (s *DistributedTxSession) stageGlobalIndexDeletesBatch(
+	ctx context.Context,
+	table string,
+	programs []GlobalIndexProgram,
+	rows []distributedCandidateRow,
+	ws *GlobalIndexWorkspace,
+) error {
+	if len(programs) == 0 || len(rows) == 0 {
+		return nil
+	}
+	if len(rows) == 1 {
+		return s.stageGlobalIndexDelete(ctx, table, programs, rows[0].doc, ws)
+	}
+	t := s.borrowReadTable()
+	t.name = table
+	defer releaseReadTable(t)
+	groups := make([]uint64, 0, len(rows)*len(programs))
+	for r := range rows {
+		for i := range programs {
+			prog := programs[i]
+			route, hasKey, err := routeGlobalIndexEntry(prog, rows[r].doc, ws)
+			if err != nil {
+				return err
+			}
+			if !hasKey {
+				continue
+			}
+			groupID := DistributedShardGroupID(prog.indexSpec.Name, route.IndexTarget.Shard)
+			t.wantGlobalIndexEntry(groupID, prog.metadata.Name, route.EntryKey, true)
+			groups = append(groups, groupID)
+		}
+	}
+	if err := t.read(ctx); err != nil {
+		return err
+	}
+	for slot, group := range groups {
+		if err := s.txn.Delete(ctx, group, t.rowKeyAt(slot)); err != nil {
+			return wrapDistributedTxError(err)
+		}
+	}
+	return nil
+}
+
+// batchReadAndStageUpdates reads every moved primary key, every changed old
+// global index entry (unique and non-unique), and every changed new unique
+// global index entry across all rows in ONE parallel round trip, then stages
+// all updates in exact row order while enforcing primary-key and unique-index
+// rules row by row as PostgreSQL does.
+func (s *DistributedTxSession) batchReadAndStageUpdates(
+	ctx context.Context,
+	snap *Snapshot,
+	table string,
+	constraints *driver.ClusterTableConstraints,
+	updates []distributedRowUpdate,
+	programs []GlobalIndexProgram,
+) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	t := s.borrowReadTable()
+	t.name = table
+	defer releaseReadTable(t)
+
+	var ws GlobalIndexWorkspace
+	var movedBuf [4]int
+	var movedSlots []int
+	var hasMoves bool
+	for i := range updates {
+		u := &updates[i]
+		if u.newOrderedKey == nil {
+			continue
+		}
+		if !hasMoves {
+			if len(updates) <= len(movedBuf) {
+				movedSlots = movedBuf[:len(updates)]
+			} else {
+				movedSlots = make([]int, len(updates))
+			}
+			for k := range movedSlots {
+				movedSlots[k] = -1
+			}
+			hasMoves = true
+		}
+		var err error
+		if u.newGroupID, _, err = s.routeTableKey(snap, table, u.newOrderedKey); err != nil {
+			return err
+		}
+		if u.newKey, _, err = encodeTableDistributedKey(table, u.newOrderedKey); err != nil {
+			return err
+		}
+		movedSlots[i] = len(t.slots)
+		t.want(u.newGroupID, nil, u.newKey, false)
+	}
+
+	var deltaBuf [4]stagedIndexDelta
+	var startBuf [5]int
+	var deltas []stagedIndexDelta
+	var rowStart []int
+	hasUnique := false
+	if len(programs) > 0 {
+		need := len(updates) * len(programs)
+		if need <= len(deltaBuf) && len(updates)+1 <= len(startBuf) {
+			deltas = deltaBuf[:0]
+			rowStart = startBuf[:len(updates)+1]
+		} else {
+			deltas = make([]stagedIndexDelta, 0, need)
+			rowStart = make([]int, len(updates)+1)
+		}
+		for i := range updates {
+			rowStart[i] = len(deltas)
+			u := &updates[i]
+			for j := range programs {
+				prog := programs[j]
+				oldEntry, oldLoc, oldGroup, oldHas, err := routeGlobalIndexDocumentNullable(prog, u.row.doc, &ws)
+				if err != nil {
+					return err
+				}
+				newRoute, newHas, err := routeGlobalIndexEntry(prog, u.newDoc, &ws)
+				if err != nil {
+					return err
+				}
+				if !oldHas && !newHas {
+					continue
+				}
+				if oldHas && newHas && bytes.Equal(oldEntry, newRoute.EntryKey) && globalIndexLocatorsEqualJSON(oldLoc, newRoute.LocatorValue) {
+					continue
+				}
+				var newGroup uint64
+				var newLoc []byte
+				if newHas {
+					newGroup = DistributedShardGroupID(prog.indexSpec.Name, newRoute.IndexTarget.Shard)
+					newLoc = bytes.Clone(newRoute.LocatorValue)
+				}
+				d := stagedIndexDelta{
+					prog:     j,
+					oldHas:   oldHas,
+					oldGroup: oldGroup,
+					oldSlot:  -1,
+					newHas:   newHas,
+					newGroup: newGroup,
+					newLoc:   newLoc,
+					newSlot:  -1,
+				}
+				if oldHas {
+					d.oldSlot = t.wantGlobalIndexEntry(oldGroup, prog.metadata.Name, oldEntry, true)
+				}
+				if newHas {
+					readNew := prog.metadata.Flags&IndexUnique != 0 && !(oldHas && bytes.Equal(oldEntry, newRoute.EntryKey))
+					d.newSlot = t.wantGlobalIndexEntry(newGroup, prog.metadata.Name, newRoute.EntryKey, readNew)
+					if readNew {
+						hasUnique = true
+					}
+				}
+				deltas = append(deltas, d)
+			}
+		}
+		rowStart[len(updates)] = len(deltas)
+	}
+
+	if err := t.read(ctx); err != nil {
+		return err
+	}
+
+	var taken map[string]bool
+	if hasMoves {
+		taken = make(map[string]bool, len(updates))
+		for i := range updates {
+			if slot := movedSlots[i]; slot >= 0 {
+				_, found := t.row(slot)
+				taken[string(updates[i].newKey)] = found
+			}
+		}
+	}
+
+	// Track live changes to unique index entries within this statement so a row
+	// sees entries released or claimed by earlier rows without extra RPCs.
+	var entryState map[string]indexEntryObs
+	if hasUnique && len(deltas) > 1 {
+		entryState = make(map[string]indexEntryObs, len(deltas))
+	}
+
+	for i := range updates {
+		u := &updates[i]
+		groupID, key := u.row.groupID, u.row.key
+		if u.newOrderedKey != nil {
+			taken[string(key)] = false
+			groupID, key = u.newGroupID, u.newKey
+			if taken[string(key)] {
+				return driver.ErrDuplicatePrimaryKey
+			}
+			taken[string(key)] = true
+			if err := s.txn.Delete(ctx, u.row.groupID, u.row.key); err != nil {
+				return wrapDistributedTxError(err)
+			}
+		}
+		if len(programs) > 0 {
+			rowDeltas := deltas[rowStart[i]:rowStart[i+1]]
+			for k := range rowDeltas {
+				d := &rowDeltas[k]
+				if d.oldHas {
+					oldKey := t.rowKeyAt(d.oldSlot)
+					if err := s.txn.Delete(ctx, d.oldGroup, oldKey); err != nil {
+						return wrapDistributedTxError(err)
+					}
+					if entryState != nil && programs[d.prog].metadata.Flags&IndexUnique != 0 {
+						entryState[string(oldKey)] = indexEntryObs{}
+					}
+				}
+			}
+			for k := range rowDeltas {
+				d := &rowDeltas[k]
+				if !d.newHas {
+					continue
+				}
+				newKey := t.rowKeyAt(d.newSlot)
+				prog := programs[d.prog]
+				if prog.metadata.Flags&IndexUnique != 0 {
+					var obs indexEntryObs
+					if entryState != nil {
+						var seen bool
+						obs, seen = entryState[string(newKey)]
+						if !seen {
+							obs.val, obs.found = t.row(d.newSlot)
+						}
+					} else if t.slots[d.newSlot] >= 0 {
+						obs.val, obs.found = t.row(d.newSlot)
+					}
+					if obs.found && !globalIndexLocatorsEqualJSON(obs.val, d.newLoc) {
+						return uniqueGlobalIndexViolationError(table, prog.metadata.Name)
+					}
+					if entryState != nil {
+						entryState[string(newKey)] = indexEntryObs{found: true, val: d.newLoc}
+					}
+				}
+				if err := s.txn.Put(ctx, d.newGroup, newKey, d.newLoc); err != nil {
+					return wrapDistributedTxError(err)
+				}
+			}
+		}
+		if err := s.putRow(ctx, constraints, groupID, key, u.newDoc); err != nil {
+			return wrapDistributedTxError(err)
+		}
+	}
+	return nil
+}
+
 type stagedRowUpdate struct {
 	row    distributedCandidateRow
 	newDoc []byte

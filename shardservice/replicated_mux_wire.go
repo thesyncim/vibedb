@@ -463,7 +463,7 @@ func appendReplicatedMuxResponseDirect(
 		return ErrReplicatedWire
 	}
 	isReadResponse := isReplicatedReadResponseKind(response.Kind)
-	minFrameBytes := 5 + muxResponseHeaderBytes + 60 + len(response.Completion)
+	minFrameBytes := 5 + muxResponseHeaderBytes + 60 + len(response.Completion) + len(replicatedCompletionTrailer(response))
 	if replicatedResponseCarriesIntentOwner(response) {
 		minFrameBytes += replicatedIntentOwnerBytes
 	}
@@ -524,6 +524,9 @@ func appendReplicatedMuxResponseDirect(
 	}
 	if replicatedResponseCarriesLockHolder(response) {
 		e.u64(response.LockHolderTag)
+	}
+	if trailer := replicatedCompletionTrailer(response); len(trailer) != 0 {
+		e.b = append(e.b, trailer...)
 	}
 	totalFrame := len(e.b) - frameStart
 	if e.err != nil || totalFrame < 5 || totalFrame-5 > maxFrameBody {
@@ -938,6 +941,9 @@ func (f *FrameEncoder) EncodeReplicatedMuxResponse(
 	}
 	if replicatedResponseCarriesLockHolder(response) {
 		e.u64(response.LockHolderTag)
+	}
+	if trailer := replicatedCompletionTrailer(response); len(trailer) != 0 {
+		e.b = append(e.b, trailer...)
 	}
 	if e.err != nil {
 		return e.err
@@ -1367,6 +1373,16 @@ func decodeReplicatedMuxResponsePayloadInto(
 	}
 	if replicatedResponseCarriesLockHolder(response) {
 		response.LockHolderTag = d.u64()
+	}
+	if response.Kind == ReplicatedCompletion && len(d.b) > 0 {
+		var trailer []byte
+		if detachPayloads {
+			trailer = detachReplicatedPayload(d.b)
+		} else {
+			trailer = clipReplicatedPayload(d.b)
+		}
+		d.b = d.b[len(d.b):]
+		assignReplicatedCompletionTrailer(response, trailer)
 	}
 	if err := d.end(); err != nil {
 		return 0, 0, false, err

@@ -483,7 +483,13 @@ can be a file table, a temporary table or a memory-session table, with or
 without a primary key: each action writes the target row it matched. An
 `UPDATE` that assigns a primary key column stores the row under its new key;
 one that replaces the whole document (`"$doc"`) must keep the key, or it
-returns `0A000`.
+returns `0A000`. On every engine (memory, file, and cluster), `MERGE`
+finishes each source row in order — action expressions, cardinality check
+(`21000`), `BEFORE ROW` triggers, generated columns, types, `NOT NULL`,
+`CHECK`, primary key, and unique indexes — before the next source row starts,
+matching PostgreSQL 16. A later row can reuse a key or unique value that an
+earlier row gave up, and an error on an earlier row wins over one on a later
+row.
 
 The gateway also supports ordered and limited updates and deletes on
 non-primary-key predicates. See the [RF3 tests](../../gateway/replicated_sql_dml_test.go)

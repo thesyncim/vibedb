@@ -78,6 +78,34 @@ func (r *InsertRows) PrepareFlatInto(
 	return dst, doc, nil
 }
 
+// CompleteFlatInto encodes a VALUES row with an explicit column list into dst,
+// applying static defaults, typed-integer range checks, and top-level schema
+// checks in one pass while leaving NOT NULL and CHECK rules to the replicas.
+// changed reports whether rules rewrote the row beyond its operands.
+func (r *InsertRows) CompleteFlatInto(
+	dst []byte,
+	encoder *FlatInsertEncoder,
+	plan *FlatInsertPlan,
+	row *sqlast.InsertRow,
+	args []any,
+) ([]byte, []byte, bool, error) {
+	if r != nil && encoder != nil && plan != nil && row != nil && len(row.Exprs) == 0 && !r.triggers && r.meta != nil && (encoder.meta == nil || r.meta == encoder.meta) {
+		if out, doc, ok := encoder.encodePreparedFlat(dst, plan, row, args, r.meta, r.schema, r.maxBytes); ok {
+			return out, doc, false, nil
+		}
+	}
+	start := len(dst)
+	dst, err := encoder.EncodeInto(dst, row, args, r.maxBytes)
+	if err != nil {
+		return dst[:start], nil, false, err
+	}
+	doc, rewritten, err := r.Complete(dst[start:len(dst):len(dst)])
+	if err != nil {
+		return dst, nil, false, err
+	}
+	return dst, doc, rewritten || len(row.Exprs) != 0, nil
+}
+
 // encodePreparedFlat writes row in canonical JSON order while enforcing
 // omitted static defaults, typed integer widths, and top-level schema types.
 // Returning ok=false leaves dst at its original length so the caller falls

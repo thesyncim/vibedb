@@ -679,20 +679,21 @@ func TestExactContributionCardinality(t *testing.T) {
 			}
 		}
 		live, by, err := c.derivePublishedContribution(nil, 0, storeio.CommonPrimaryLeafBounds{}, rows, nil)
-		if err != nil || len(by) != 1 || len(by[0].index) != terms {
+		if err != nil || len(by) != 1 || len(by[0].masks) != terms {
 			t.Fatal(terms, err, by)
 		}
 		if terms == 0 {
-			if by[0].index != nil || by[0].masks != nil || by[0].keyArena != nil {
+			if by[0].slots != nil || by[0].ends != nil || by[0].masks != nil || by[0].keyArena != nil {
 				t.Fatal("empty index allocated storage")
 			}
 			continue
 		}
 		var union [4]uint64
-		for term := range by[0].index {
-			masks, ok := by[0].lookup(term)
+		for i := range by[0].masks {
+			term := by[0].termBytes(uint16(i))
+			masks, ok := by[0].lookupBytes(term)
 			if !ok {
-				t.Fatal("lost term", term)
+				t.Fatal("lost term", string(term))
 			}
 			for q, bits := range masks {
 				if union[q]&bits != 0 {
@@ -718,13 +719,10 @@ func TestStructuralPostingScratchOwnership(t *testing.T) {
 			t.Fatal(err)
 		}
 		b := c.structuralExactOld[bucket]
-		if b == nil || len(b.byIndex) != 1 || len(b.byIndex[0].index) != 1 {
+		if b == nil || len(b.byIndex) != 1 || len(b.byIndex[0].masks) != 1 {
 			t.Fatal("missing or stale contribution", bucket)
 		}
-		for key := range b.byIndex[0].index {
-			return key
-		}
-		panic("missing term")
+		return string(b.byIndex[0].termBytes(0))
 	}
 	key := capture(0, `{"group":"original"}`)
 	saved := string(append([]byte(nil), key...))

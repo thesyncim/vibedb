@@ -273,7 +273,7 @@ func (executor *DurableSQLRequestExecutor) ExecutePreparedDirect(
 		lease.release()
 	}
 	if errors.Is(err, ErrReplicatedTransactionConflict) {
-		err = durableSQLAborted(direct.resultCode)
+		err = durableSQLAbortedWithRefusal(direct.resultCode, direct.refusal, direct.hasRefusal)
 	}
 	if errors.Is(err, errReplicatedNotAdmitted) {
 		err = errors.Join(ErrDurableSQLNotAdmitted, err)
@@ -303,8 +303,18 @@ func (executor *DurableSQLRequestExecutor) ExecutePreparedDirect(
 			err = errors.Join(err, refreshErr)
 		}
 	}
-	if err == nil && direct.Result != nil && len(plan.Target.ReturningDocs) > 0 {
-		direct.Result.ReturningDocs = plan.Target.ReturningDocs
+	if err == nil && direct.Result != nil {
+		if len(direct.returnDocs) > 0 {
+			if docs, ok := decodeReturnDocsInto(nil, direct.returnDocs); ok {
+				direct.Result.ReturningDocs = docs
+			} else {
+				err = ErrReturnDocsUnavailable
+			}
+		} else if plan.Target.NeedsReturnDocs && direct.Result.RowsAffected > 0 {
+			err = ErrReturnDocsUnavailable
+		} else if len(plan.Target.ReturningDocs) > 0 {
+			direct.Result.ReturningDocs = plan.Target.ReturningDocs
+		}
 	}
 	return direct.DurableSQLRequestResult, err
 }
