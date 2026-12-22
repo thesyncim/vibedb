@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -11,7 +12,7 @@ func TestAbortWindowJoinsAndOrdersFailures(t *testing.T) {
 	window := []abortWork{{ordinal: 0}, {ordinal: 1}, {ordinal: 2}}
 	started := make(chan struct{})
 	finished := make(chan struct{})
-	err := releaseAbortWindow(window, func(w abortWork) error {
+	err := releaseAbortWindow(context.Background(), window, func(w abortWork) error {
 		switch w.ordinal {
 		case 0:
 			close(started)
@@ -44,7 +45,7 @@ func BenchmarkAbortWindow(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				for i := 0; i < 4; i += size {
-					_ = releaseAbortWindow(window[i:i+size], func(abortWork) error { time.Sleep(time.Millisecond); return nil })
+					_ = releaseAbortWindow(context.Background(), window[i:i+size], func(abortWork) error { time.Sleep(time.Millisecond); return nil })
 				}
 			}
 		})

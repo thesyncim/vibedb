@@ -77,7 +77,17 @@ func startParticipantHelpers() {
 	}
 }
 
+// SharedContext is a context whose owner keeps scratch state for one call at
+// a time, such as a reply buffer. While it is entered, calls that use the
+// context must not touch that state.
+type SharedContext interface {
+	EnterShared()
+	LeaveShared()
+}
+
 type participantWindow struct {
+	// shared holds each worker's context while the worker runs.
+	shared  [participantWidth - 1]SharedContext
 	workers [participantWidth - 1]*participantHelper
 	used    int
 }
@@ -89,6 +99,10 @@ func (w *participantWindow) enqueue(job participantTask, last bool) error {
 		startParticipants.Do(startParticipantHelpers)
 		select {
 		case h := <-availableParticipants:
+			if shared, ok := job.ctx.(SharedContext); ok {
+				shared.EnterShared()
+				w.shared[w.used] = shared
+			}
 			h.work <- job
 			w.workers[w.used] = h
 			w.used++
@@ -98,8 +112,12 @@ func (w *participantWindow) enqueue(job participantTask, last bool) error {
 	}
 	inline := job.run()
 	var first error
-	for _, h := range w.workers[:w.used] {
+	for i, h := range w.workers[:w.used] {
 		err := <-h.result
+		if w.shared[i] != nil {
+			w.shared[i].LeaveShared()
+			w.shared[i] = nil
+		}
 		availableParticipants <- h
 		first = participantError(first, err)
 	}
@@ -117,10 +135,12 @@ func participantError(first, next error) error {
 
 // VisitParticipants dispatches independent work on the same bounded helpers
 // as interactive decisions. It returns after every callback has completed.
-// Callers own the indexed results and must tolerate serial execution.
-func VisitParticipants(count int, visit func(int)) {
+// Callers own the indexed results and must tolerate serial execution. ctx is
+// the context the callbacks call shards with; it is marked shared while more
+// than one callback may use it.
+func VisitParticipants(ctx context.Context, count int, visit func(int)) {
 	var w participantWindow
 	for i := range count {
-		_ = w.enqueue(participantTask{visit: visit, index: i}, i == count-1)
+		_ = w.enqueue(participantTask{visit: visit, index: i, ctx: ctx}, i == count-1)
 	}
 }

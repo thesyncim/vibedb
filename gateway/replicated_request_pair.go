@@ -160,10 +160,8 @@ func (b *proposalBatch) release() {
 // Join every proposal, even on transport errors. The caller settles results
 // in recipe order and replays the pending batch if any proposal failed.
 func (b *proposalBatch) run(ctx context.Context, p durableRequestWaveProposer, n int) error {
-	leave := enterSharedContext(ctx)
 	b.ctx, b.proposer = ctx, p
-	distributedtxn.VisitParticipants(n, b.visit)
-	leave()
+	distributedtxn.VisitParticipants(ctx, n, b.visit)
 	for _, err := range b.errs[:n] {
 		if err != nil {
 			return err

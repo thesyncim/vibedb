@@ -244,7 +244,7 @@ func (t *clusterTable) Get(ctx context.Context, keys [][]byte, dst *tableaccess.
 	if active == 1 {
 		t.readGroup(0)
 	} else {
-		distributedtxn.VisitParticipants(active, t.readSlot)
+		distributedtxn.VisitParticipants(ctx, active, t.readSlot)
 	}
 	t.getCtx = nil
 	for i := range groups {
@@ -336,7 +336,7 @@ func (t *clusterTable) Scan(ctx context.Context, span tableaccess.Span, push *ta
 		if live == 1 {
 			t.fetchShard(0)
 		} else {
-			distributedtxn.VisitParticipants(live, t.fetchSlot)
+			distributedtxn.VisitParticipants(ctx, live, t.fetchSlot)
 		}
 		for _, i := range t.liveScans {
 			sc := &scans[i]

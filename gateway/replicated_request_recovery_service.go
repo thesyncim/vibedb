@@ -465,7 +465,7 @@ func (service *DurableRequestService) abortStuckParticipants(
 	// Keep just the first error and drain each bounded window in order.
 	var incomplete error
 	flush := func() {
-		if e := releaseAbortWindow(window[:used], release); e != nil && incomplete == nil {
+		if e := releaseAbortWindow(ctx, window[:used], release); e != nil && incomplete == nil {
 			incomplete = e
 		}
 		used = 0
@@ -810,14 +810,14 @@ type abortWork struct {
 
 // All calls finish before a borrowed window is reused or the coordinator
 // retires. Report errors in manifest order regardless of completion order.
-func releaseAbortWindow(window []abortWork, release func(abortWork) error) error {
+func releaseAbortWindow(ctx context.Context, window []abortWork, release func(abortWork) error) error {
 	if len(window) == 0 {
 		return nil
 	}
 	if len(window) == 1 {
 		return release(window[0])
 	}
-	distributedtxn.VisitParticipants(len(window), func(i int) {
+	distributedtxn.VisitParticipants(ctx, len(window), func(i int) {
 		window[i].err = release(window[i])
 	})
 	for i := range window {
