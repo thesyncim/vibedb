@@ -183,7 +183,7 @@ func (c *conn) changeTrigger(ctx context.Context, s *ast.Statement) (driver.Resu
 	return result{}, nil
 }
 
-func triggerQuery(predicate string) string { return "SELECT 1 FROM _check WHERE (" + predicate + ")" }
+func triggerQuery(predicate string) string { return "SELECT * FROM _check WHERE (" + predicate + ")" }
 
 const maxTableTriggers = 128
 

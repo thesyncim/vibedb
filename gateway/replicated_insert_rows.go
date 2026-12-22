@@ -2,17 +2,10 @@ package gateway
 
 import (
 	"context"
-	"errors"
 
 	"github.com/thesyncim/vibedb/distribution"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
-
-// errInsertRowOrder wraps the rule a row of a multi-row INSERT broke. An
-// earlier row's duplicate key is the error to report instead, and only a read
-// can tell. Nothing was staged, so the statement runs again in its own
-// interactive transaction, which reads.
-var errInsertRowOrder = errors.New("vibedb gateway: an earlier row may hold a duplicate key")
 
 // prepareReplicatedInsertRows turns the bound rows of an INSERT ... VALUES
 // into the rows to store and their keys. used is how much of the
@@ -70,15 +63,15 @@ func (executor *Executor) prepareReplicatedInsertRows(
 			}
 			canonical = len(insert.Rows[i].Exprs) == 0 && !distributedRowHasRawJSON(&insert.Rows[i], args)
 		}
+		changed := returned || encoder != nil && len(insert.Rows[i].Exprs) != 0
 		if returned {
 			doc, err = rows.Prepare(doc, canonical)
 		} else {
-			doc, err = rows.Accept(doc)
+			var rewritten bool
+			doc, rewritten, err = rows.Complete(doc)
+			changed = changed || rewritten
 		}
 		if err != nil {
-			if i > 0 && rows.Refused() && !insert.HasConflictAction() {
-				return 0, errors.Join(errInsertRowOrder, err)
-			}
 			return 0, err
 		}
 		if added += uint64(len(doc)); added > profile.MaxTransactionBytes-min(used, profile.MaxTransactionBytes) {
@@ -86,7 +79,7 @@ func (executor *Executor) prepareReplicatedInsertRows(
 		}
 		// The bound key reads the statement's operands, before any rule
 		// changed the row.
-		if constraints.HasDefaults() || len(bound.rowKeys[i]) != len(table.PrimaryKeys) {
+		if changed || len(bound.rowKeys[i]) != len(table.PrimaryKeys) {
 			tuple, err := replicatedSQLDocumentPrimaryTuple(doc, table.PrimaryKeys)
 			if err != nil {
 				return 0, err

@@ -79,15 +79,18 @@ func (env ExprEnv) runtime() (*ext.Manager, *wasmFuncRegistry) {
 // not of its column's type fails before any row is stored.
 func (r *InsertRows) Refused() bool { return r.refused }
 
-// Accept returns the row to store for doc in whatever form the rules left it.
-// It is for rows replicas store, which they bring into canonical form
-// themselves. The result may alias doc.
-func (r *InsertRows) Accept(doc []byte) ([]byte, error) {
-	rewritten, err := r.rewrite(doc)
-	if err != nil {
-		return nil, err
+// Complete applies the rules that change a row and leaves the rest to the
+// replicas, which canonicalize every row they store and refuse one that
+// breaks a type, NOT NULL or CHECK rule. changed is false when the result is
+// doc itself.
+func (r *InsertRows) Complete(doc []byte) (row []byte, changed bool, err error) {
+	if row, err = r.rewrite(doc); err != nil {
+		return nil, false, err
 	}
-	return rewritten, r.check(rewritten)
+	if len(row) > r.maxBytes {
+		return nil, false, durable.ErrDocumentTooLarge
+	}
+	return row, !sameBytes(row, doc), nil
 }
 
 // Prepare returns the row to store for doc in canonical form. canonical says

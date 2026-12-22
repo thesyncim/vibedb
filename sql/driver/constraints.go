@@ -44,8 +44,10 @@ type compiledStmtPool struct {
 	pool       sync.Pool
 }
 
+// checkQuery selects the row when predicate is false. It projects the row, not
+// a constant: a statement with a computed column has no cached plan.
 func checkQuery(predicate string) string {
-	return "SELECT 1 FROM _check WHERE NOT (" + predicate + ")"
+	return "SELECT * FROM _check WHERE NOT (" + predicate + ")"
 }
 
 func initCompiledStmtPool(p *compiledStmtPool, sql string, columns sqlast.ColumnTypeResolver) {

@@ -37,6 +37,7 @@ type postgresWriteStatement struct {
 	insertColumns             []string
 	insertOnConflictDoNothing bool
 	insertOnConflictReturning bool
+	insertOneRow              bool
 	params                    int
 	documents                 map[int]int
 	compiled                  *query.DMLStatement
@@ -300,6 +301,7 @@ func (s *postgresSession) prepareWrite(
 		insertColumns:             insertColumns,
 		insertOnConflictDoNothing: insertOnConflictDoNothing,
 		insertOnConflictReturning: insertOnConflictReturning,
+		insertOneRow:              parsed.Kind == sqlast.KindInsert && len(parsed.Insert.Rows) == 1,
 		params:                    parsed.Params(), compiled: compiled,
 		returning:               returningStmt,
 		directReturningLoses:    directReturningLoses,
@@ -869,7 +871,7 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 		return driver.Result{}, nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed writes require auto-commit mode")
 	}
 	result, partly, err := p.execAutoCommitWrite(ctx, args)
-	if !partly && s.backend != nil && s.backend.DistributedTxn != nil && autocommitNeedsPagedTransaction(err) {
+	if !partly && s.backend != nil && s.backend.DistributedTxn != nil && (autocommitNeedsPagedTransaction(err) || p.insertRefusedUnexplained(err)) {
 		// The one-request path holds one command per target. A larger
 		// statement runs in its own interactive transaction, whose paged
 		// two-phase commit has no size ceiling.
@@ -879,15 +881,24 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 }
 
 // autocommitNeedsPagedTransaction reports a durable autocommit refusal that
-// proves nothing was staged and that an interactive transaction can settle:
-// the write was too large for one request, or only a read can tell which row's
-// error comes first.
+// proves nothing was staged and that only the write's size stood in the way.
 func autocommitNeedsPagedTransaction(err error) bool {
 	if err == nil || errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 		return false
 	}
-	return errors.Is(err, ErrTransactionMutationLimit) || errors.Is(err, ErrTransactionByteLimit) ||
-		errors.Is(err, errInsertRowOrder)
+	return errors.Is(err, ErrTransactionMutationLimit) || errors.Is(err, ErrTransactionByteLimit)
+}
+
+// insertRefusedUnexplained reports an INSERT a shard refused for its data,
+// where the refusal does not say what PostgreSQL would. It names no column
+// or CHECK, and with several bad rows the shards, not the row order, decide
+// which one it reports. Nothing was stored, so running the statement again
+// in a transaction that reads finds the exact error. A single row whose key
+// exists is already exact.
+func (p *postgresWriteStatement) insertRefusedUnexplained(err error) bool {
+	var refusal *ReplicatedDataRefusalError
+	return p.kind == sqlast.KindInsert && errors.As(err, &refusal) &&
+		!(p.insertOneRow && refusal.Code == replicatedstate.ResultKeyExists)
 }
 
 // directReturningLosesRows reports a RETURNING statement the durable direct

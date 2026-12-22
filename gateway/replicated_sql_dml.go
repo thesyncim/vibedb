@@ -377,10 +377,7 @@ func (executor *Executor) materializeReplicatedInsertSelect(
 		if matErr != nil {
 			return 0, matErr
 		}
-		if doc, matErr = rows.Accept(doc); matErr != nil {
-			if i > 0 && rows.Refused() && !insert.HasConflictAction() {
-				return 0, errors.Join(errInsertRowOrder, matErr)
-			}
+		if doc, _, matErr = rows.Complete(doc); matErr != nil {
 			return 0, matErr
 		}
 		if uint64(len(doc)) > remainingBytes-materializedBytes {
