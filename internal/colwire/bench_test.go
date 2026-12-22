@@ -1,7 +1,6 @@
 package colwire
 
 import (
-	"syscall"
 	"testing"
 	"time"
 
@@ -13,14 +12,6 @@ import (
 // op is one 4096-row batch; ns/row and B/row are reported per row.
 
 const benchRows = 4096
-
-// cpuNow is the process's user+system CPU time. On a loaded machine wall
-// time measures the scheduler; CPU time measures the work.
-func cpuNow() time.Duration {
-	var ru syscall.Rusage
-	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
-	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
-}
 
 var cpuStart time.Duration
 

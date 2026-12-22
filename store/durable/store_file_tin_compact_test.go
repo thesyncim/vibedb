@@ -147,6 +147,13 @@ func TestTinCompactionFailureBacksOff(t *testing.T) {
 	for step := 0; step < 12; step++ {
 		mustPut(t, c, fmt.Sprintf("doc-%05d", (step*389+7)%3000), layeredDoc(step, 31))
 		_ = tinSearchKeys(t, c, "apple")
+		// Only a durable generation is saved. One save is enough: each one
+		// is a new base, and the rows a compaction needs count from it.
+		if step == 0 {
+			if err := c.Flush(); err != nil {
+				t.Fatal(err)
+			}
+		}
 		waitTinSidecarSaverIdle(c)
 		waitTinCompactorIdle(c)
 	}
