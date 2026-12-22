@@ -854,7 +854,7 @@ func (t *tx) serializablePointQuery(statement *stmt) (*txTable, bool) {
 	}
 	state := t.tables[statement.query.Table()]
 	return state, state != nil && statement.pointCandidate &&
-		statement.pointPath == state.primaryKey
+		statement.pointPath == state.rowKeyPath()
 }
 
 // serializableDirectRelationSelect proves that one SELECT has exactly one
@@ -1090,7 +1090,7 @@ func (t *tx) serializablePointMutation(
 			return true
 		case query.DMLUpdate, query.DMLDelete:
 			return prepared.pointCandidate &&
-				prepared.pointPath == state.primaryKey
+				prepared.pointPath == state.rowKeyPath()
 		default:
 			return false
 		}
@@ -1106,9 +1106,9 @@ func (t *tx) serializablePointMutation(
 	case query.DMLInsert:
 		return true
 	case query.DMLUpdate:
-		return isPrimaryPredicate(tree.Update.Filter.Where, state.primaryKey)
+		return isPrimaryPredicate(tree.Update.Filter.Where, state.rowKeyPath())
 	case query.DMLDelete:
-		return isPrimaryPredicate(tree.Delete.Filter.Where, state.primaryKey)
+		return isPrimaryPredicate(tree.Delete.Filter.Where, state.rowKeyPath())
 	default:
 		return false
 	}

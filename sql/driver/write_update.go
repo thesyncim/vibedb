@@ -195,7 +195,7 @@ func (c *conn) readUpdatePoint(ctx context.Context, stmt *query.DMLStatement, t 
 	u := stmt.Tree().Update
 	if u.Filter == nil || u.Filter.Where == nil || u.Filter.Where.Kind != sqlast.ExprCompare ||
 		u.Filter.Where.Negated || u.Limit != nil || len(u.OrderBy) != 0 || stmt.HasUpdateExpressions() ||
-		t.collection == nil || len(t.primaries) > 1 || !isPrimaryPredicate(u.Filter.Where, t.meta.PrimaryKey) ||
+		t.collection == nil || !isPrimaryPredicate(u.Filter.Where, t.rowKeyPath()) ||
 		len(t.meta.ForeignKeys) != 0 || c.db.hasReferencingForeignKeysLocked(stmt.Table()) ||
 		c.db.hnsw != nil && c.db.hnsw.hasTableIndexes(stmt.Table()) ||
 		c.db.rangeIdx != nil && c.db.rangeIdx.hasTableEntries(stmt.Table()) ||
@@ -456,14 +456,10 @@ func (c *conn) matchingKeysLocked(
 			where = statement.Tree().Delete.Filter.Where
 		}
 	}
-	var keys []string
-	var point bool
-	if len(t.primaries) <= 1 {
-		keys, point, err = primaryPredicateKeys(
-			where, t.meta.PrimaryKey, args, c.pointKeys,
-			limits.MaxKeyBytes)
-		c.pointKeys = keys
-	}
+	keys, point, err := primaryPredicateKeys(
+		where, t.rowKeyPath(), args, c.pointKeys,
+		limits.MaxKeyBytes)
+	c.pointKeys = keys
 	if point || err != nil {
 		if err != nil {
 			return nil, err
@@ -552,7 +548,7 @@ func (c *conn) matchingKeysLocked(
 		return nil, err
 	}
 	defer c.insertSnapshot.Close()
-	if err := rangeTableSnapshotRaw(t, &c.insertSnapshot, limits.MaxKeyBytes, func(key, document []byte) error {
+	if err := c.rangeMutationRows(t, &c.insertSnapshot, where, args, limits.MaxKeyBytes, func(key, document []byte) error {
 		return filter.Add(key, document)
 	}); err != nil {
 		return nil, err

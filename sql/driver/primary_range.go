@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -445,6 +446,33 @@ func (c *conn) bindCompositePrimaryRangeProgram(
 	}
 	binding.lowerExclusive = finalLowerExclusive
 	return binding, true, false, nil
+}
+
+// rangeMutationRows visits the stored rows an UPDATE or DELETE has to test
+// against its filter. A condition on the leading columns of a multi-column key
+// bounds the scan to that key range; every other condition scans the table.
+func (c *conn) rangeMutationRows(
+	t *table,
+	snapshot *durable.Snapshot,
+	where *sqlast.Expr,
+	args []any,
+	maxKeyBytes int,
+	fn func(key, document []byte) error,
+) error {
+	if !t.isColumnar() && len(t.primaries) > 1 {
+		program := compileCompositePrimaryRangeProgram(where, t.meta.PrimaryKeys)
+		bounds, eligible, empty, err := c.bindPrimaryRangeProgram(program, args, maxKeyBytes)
+		if err != nil || empty {
+			return err
+		}
+		if eligible {
+			// A subquery in the filter may bind its own key lookup in the
+			// connection's arena while this scan is running.
+			return snapshot.RangeBoundsRaw(
+				bytes.Clone(bounds.lower), bytes.Clone(bounds.upper), bounds.lowerExclusive, fn)
+		}
+	}
+	return rangeTableSnapshotRaw(t, snapshot, maxKeyBytes, fn)
 }
 
 func appendPrimaryRangeOperand(

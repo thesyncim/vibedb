@@ -178,7 +178,7 @@ func (s *stmt) joinedPrimaryRange(meta map[string]joinTableKeyMeta, args []any) 
 		return nil
 	}
 	x, y := meta[a.Name], meta[b.Name]
-	if x.columnar || y.columnar || x.composite || y.composite || x.primaryKey == "" || x.primaryKey != y.primaryKey || x.maxKeyBytes <= 0 || y.maxKeyBytes <= 0 {
+	if x.columnar || y.columnar || x.primaryKey == "" || x.primaryKey != y.primaryKey || x.maxKeyBytes <= 0 || y.maxKeyBytes <= 0 {
 		return nil
 	}
 	var buf [128]byte
@@ -197,8 +197,7 @@ func (s *stmt) joinedPrimaryRange(meta map[string]joinTableKeyMeta, args []any) 
 }
 
 type joinTableKeyMeta struct {
-	composite   bool
-	primaryKey  string
+	primaryKey  string // rowKeyPath of the table
 	maxKeyBytes int
 	columnar    bool
 }

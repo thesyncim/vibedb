@@ -28,6 +28,23 @@ func primaryPredicateKeys(
 	return keys, true, err
 }
 
+// rowKeyPath is the one column whose value names a row, or "" when the primary
+// key has several columns. Every key lookup compares its predicate with this
+// path: a value of only the first key column selects a range of rows.
+func (t *table) rowKeyPath() string {
+	if t == nil || t.meta == nil || len(t.primaries) > 1 {
+		return ""
+	}
+	return t.meta.PrimaryKey
+}
+
+func (t *txTable) rowKeyPath() string {
+	if len(t.primaryKeys) > 1 || t.incarnation != nil && len(t.incarnation.primaries) > 1 {
+		return ""
+	}
+	return t.primaryKey
+}
+
 // isPrimaryPredicate performs the immutable shape check for a primary-key
 // point predicate. Prepared SELECT statements cache this result, so their hot
 // path only binds operands and never renders the JSON path again.
@@ -36,7 +53,7 @@ func isPrimaryPredicate(where *sqlast.Expr, primaryKey string) bool {
 }
 
 func isPrimaryPredicateMatch(where *sqlast.Expr, primaryKey string) bool {
-	if where == nil || where.Path == nil || where.RightPath != nil {
+	if primaryKey == "" || where == nil || where.Path == nil || where.RightPath != nil {
 		return false
 	}
 	switch where.Kind {
