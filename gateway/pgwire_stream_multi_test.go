@@ -76,22 +76,6 @@ func TestDistributedStreamMulti(t *testing.T) {
 	}
 }
 
-func TestMultiPageWidth(t *testing.T) {
-	for n := 3; n <= 32; n++ {
-		product := 1
-		for i := n; i > 0; i-- {
-			width := multiPageWidth(readPageRows*readPageRows/product, i)
-			if width < 1 || width > readPageRows {
-				t.Fatalf("width %d", width)
-			}
-			product *= width
-		}
-		if product > readPageRows*readPageRows {
-			t.Fatalf("%d-way page size %d", n, product)
-		}
-	}
-}
-
 func BenchmarkDistributedStreamMulti(b *testing.B) {
 	const n = 13
 	s, _ := prepareStreamSelect(b, n)

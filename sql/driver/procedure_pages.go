@@ -6,12 +6,14 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-const cursorPageRows = 64
+const (
+	cursorPageRows  = 64
+	cursorPageBytes = 64 << 10
+)
 
 // OPEN takes the ordinary binding, authorization and transaction paths.
 // A paged source finishes the portal inside queryRowsCandidates while the
@@ -45,21 +47,21 @@ func (s *stmt) pageCursorEligible() bool {
 	return ok
 }
 
-// One synchronous page producer per prepared procedure. All source and
-// parameter references expire before the next instruction runs.
+// localCursorPages drains one statement over local tables, one execution at
+// a time. A single table is pushed through the page driver from one scan. A
+// join pulls: memory rows are read again on each pass, and a durable table is
+// scanned once into the join's log. All source and parameter references
+// expire before the next instruction runs.
 type localCursorPages struct {
 	cursorPageRun
-	segment   store.Segment
-	doc       []byte
-	schema    []query.OutputColumn
-	order     query.OrderedPages
-	join      *localCursorJoin
-	reduction query.AggregatePages
-	columnar  *durable.ColumnarKeys
+	driver   query.PageDriver
+	doc      []byte
+	schema   []query.OutputColumn
+	columnar *durable.ColumnarKeys
+	inputs   []cursorJoinInput
 }
 
-// Clear borrowed state as a unit. The reusable segment owns a mutex and
-// must stay in place across executions.
+// cursorPageRun is the borrowed state of one execution, cleared as a unit.
 type cursorPageRun struct {
 	query.Cursor
 	ctx             context.Context
@@ -67,17 +69,17 @@ type cursorPageRun struct {
 	args            []any
 	mem             *memoryRows
 	disk            *txTable
+	page            *query.PageSink // receives a join input instead of the driver
 	portal          *procedurePortal
 	sink            pageRowSink
-	sinkRows        int64
 	limit, metadata int64
-	pageBytes       int
-	oversized       bool
-	sorted          bool
-	window          query.PageWindow
-	budget          query.PageBudget
-	windows         *query.WindowPages
-	reduce          bool
+}
+
+// cursorJoinInput is one FROM table of a join.
+type cursorJoinInput struct {
+	mem  *memoryRows
+	disk *txTable
+	next int // memory row read next
 }
 
 func (call *procedureCall) openPaged(ctx context.Context, s *stmt, args []any, m *memoryRows, d *txTable) error {
@@ -89,25 +91,15 @@ func (call *procedureCall) openPaged(ctx context.Context, s *stmt, args []any, m
 	q.schema = s.query.AppendSchema(q.schema[:0])
 	return call.OpenCursorSchema(ctx, call.openID, s.query.Columns(), q, q.schema)
 }
+
 func (q *localCursorPages) Close() error {
-	var err error
-	if q.reduce {
-		err = q.reduction.Close()
-	}
-	if q.windows != nil {
-		err = q.windows.Close()
-	}
-	if q.sorted {
-		err = q.order.ResetForReuse(64 << 10)
-	}
+	err := q.driver.Close()
 	q.step.conn.exec.ClearBorrowedViews()
-	q.segment.Reset()
-	if q.oversized {
-		q.segment = store.Segment{}
-	}
-	if cap(q.doc) > 64<<10 {
+	if cap(q.doc) > cursorPageBytes {
 		q.doc = nil
 	}
+	clear(q.inputs)
+	q.inputs = q.inputs[:0]
 	clear(q.schema)
 	q.schema = q.schema[:0]
 	q.cursorPageRun = cursorPageRun{}
@@ -133,15 +125,6 @@ func (q *localCursorPages) drainInto(sink pageRowSink) error {
 	return q.drainRows()
 }
 
-// noRows reports whether nothing has been emitted yet, so an empty input
-// still produces its one-page result (an aggregate over no rows).
-func (q *localCursorPages) noRows() bool {
-	if q.sink != nil {
-		return q.sinkRows == 0
-	}
-	return q.portal.rowCount == 0
-}
-
 func (q *localCursorPages) drainRows() error {
 	e := &q.step.conn.exec
 	// Defaults protect materialized results. A scrollable cursor has its
@@ -154,66 +137,90 @@ func (q *localCursorPages) drainRows() error {
 	if size == 0 {
 		e.Options.ResultBytes = -1
 	}
-	t := q.step.tree.Select
-	switch {
-	case len(t.From) > 1:
-		return q.drainJoin()
-	case q.step.query.CanPageWindow():
-		w, err := q.step.query.OpenWindowPages(e, q.args)
-		if err != nil {
-			return err
-		}
-		q.windows = w
-		if w.Done() {
-			return nil
-		}
-	case q.step.query.CanPageAggregate():
-		q.reduce = true
-		q.reduction.EnableGroupSpill()
-	case len(t.OrderBy) > 0:
-		q.sorted = true
-	default:
-		w, err := q.step.query.BindPageWindow(q.args)
-		if err != nil {
-			return err
-		}
-		q.window = w
-	}
-	if err := q.scan(); err != nil {
-		if err == errEndCursorPages {
-			return nil
-		}
+	if err := q.driver.Open(q.step.query, e, q.args, query.PageLimits{
+		Input: cursorPageRows, Output: cursorPageRows, Retain: cursorPageBytes,
+	}); err != nil {
 		return err
 	}
-	if q.segment.Len() > 0 || q.noRows() {
-		if err := q.flush(); err != nil {
+	if len(q.step.tree.Select.From) > 1 {
+		if err := q.openInputs(); err != nil {
+			return err
+		}
+	} else if !q.driver.Done() {
+		if err := q.scan(); err != nil && err != errEndCursorPages {
+			return err
+		}
+		if err := q.flush(true); err != nil {
 			return err
 		}
 	}
-	if q.reduce || q.sorted || q.windows != nil && q.windows.Ordered() {
-		for {
-			if err := q.ctx.Err(); err != nil {
-				return err
-			}
-			var c query.Cursor
-			var ok bool
-			var err error
-			if q.reduce {
-				c, ok, err = q.reduction.Next(q.step.query, e, &q.segment, q.args, cursorPageRows)
-			} else if q.sorted {
-				c, ok, err = q.order.Next(e, cursorPageRows)
-			} else {
-				c, ok, err = q.windows.Next(e, cursorPageRows)
-			}
-			if err != nil || !ok {
-				return err
-			}
-			if err = q.emit(c); err != nil {
-				return err
-			}
+	for {
+		if err := q.ctx.Err(); err != nil {
+			return err
+		}
+		c, ok, err := q.driver.Next(q)
+		if err != nil || !ok {
+			return err
+		}
+		if err := q.emit(c); err != nil {
+			return err
 		}
 	}
+}
+
+func (q *localCursorPages) openInputs() error {
+	for i := range q.step.tree.Select.From {
+		name := q.step.tree.Select.From[i].Name
+		var in cursorJoinInput
+		if t, _, _ := q.step.conn.temps.lookup(name); t != nil {
+			in.mem = &t.rows
+		} else if in.disk = q.step.conn.tx.tables[name]; in.disk == nil {
+			return q.step.missingDependency(name, true)
+		}
+		q.inputs = append(q.inputs, in)
+	}
 	return nil
+}
+
+// Rewind repeats a memory table in place. A durable table is read once.
+func (q *localCursorPages) Rewind(input int) bool {
+	in := &q.inputs[input]
+	in.next = 0
+	return in.mem != nil
+}
+
+// ReadPage reads one page of a join input. A durable scan cannot pause, so
+// it delivers its whole table.
+func (q *localCursorPages) ReadPage(input, rows int, page *query.PageSink) (bool, error) {
+	if err := q.ctx.Err(); err != nil {
+		return false, err
+	}
+	in := &q.inputs[input]
+	if in.disk != nil {
+		q.disk, q.page = in.disk, page
+		defer func() { q.disk, q.page = nil, nil }()
+		return false, q.scan()
+	}
+	m := in.mem
+	count := len(m.order)
+	if m.columns != nil {
+		count = m.count
+	}
+	for ; in.next < count && page.Rows() < rows && page.Bytes() < cursorPageBytes; in.next++ {
+		if m.columns != nil {
+			q.doc = m.columns.appendDocument(q.doc[:0], in.next, m.first)
+		} else if m.order[in.next].page == 0 {
+			continue
+		}
+		doc := q.doc
+		if m.columns == nil {
+			doc = m.value(m.order[in.next])
+		}
+		if err := page.Append(doc); err != nil {
+			return false, err
+		}
+	}
+	return in.next < count, nil
 }
 
 func (q *localCursorPages) scan() error {
@@ -279,75 +286,46 @@ func (q *localCursorPages) scanInserts(d *txTable, partial bool) error {
 	return nil
 }
 
+// add pushes one row of the scan.
 func (q *localCursorPages) add(doc []byte) error {
-	if q.join != nil && q.join.capture != nil {
-		return q.join.capture.appendDoc(q, doc)
-	}
-	if _, err := q.segment.Append(doc); err != nil {
-		return err
-	}
-	q.pageBytes += len(doc)
-	if q.pageBytes >= 64<<10 {
-		q.oversized = true
-	}
-	if q.segment.Len() >= cursorPageRows || q.pageBytes >= 64<<10 {
-		if err := q.flush(); err != nil {
+	if q.page != nil {
+		if err := q.ctx.Err(); err != nil {
 			return err
 		}
-		if q.window.PageSize(cursorPageRows) == 0 || q.windows != nil && q.windows.Done() {
-			return errEndCursorPages
-		}
+		return q.page.Append(doc)
+	}
+	rows, size, err := q.driver.Append(doc)
+	if err != nil || rows < cursorPageRows && size < cursorPageBytes {
+		return err
+	}
+	if err := q.flush(false); err != nil {
+		return err
+	}
+	if q.driver.Done() {
+		return errEndCursorPages
 	}
 	return nil
 }
-func (q *localCursorPages) flush() error {
+
+func (q *localCursorPages) flush(last bool) error {
 	if err := q.ctx.Err(); err != nil {
 		return err
 	}
-	defer q.segment.Reset()
-	q.pageBytes = 0
-	e := &q.step.conn.exec
-	if q.reduce {
-		return q.reduction.Add(q.step.query, e, &q.segment, q.args)
-	}
-	if w := q.windows; w != nil {
-		if err := w.Add(&q.segment, q.args); err != nil || w.Ordered() {
-			return err
-		}
-		// Unordered windows consume one input page at a time. The
-		// page cannot grow because window functions preserve cardinality.
-		c, ok, err := w.Next(e, cursorPageRows)
-		if err != nil || !ok {
-			return err
-		}
-		return q.emit(c)
-	}
-	if q.sorted {
-		return q.order.Add(q.step.query, e, &q.segment, q.args)
-	}
-	c, err := q.step.query.RunInto(e, query.FromSegment(&q.segment), q.args)
+	c, err := q.driver.Fold(last)
 	if err != nil {
 		return err
 	}
-	if err = q.budget.Admit(&e.Result); err != nil {
-		return err
-	}
-	q.window.Apply(&c)
 	return q.emit(c)
 }
+
 func (q *localCursorPages) emit(c query.Cursor) error {
 	q.Cursor = c
-	if q.sink != nil {
-		for q.Next() {
+	for q.Next() {
+		if q.sink != nil {
 			if err := q.sink.consume(&q.Cursor); err != nil {
 				return err
 			}
-			q.sinkRows++
-		}
-		return nil
-	}
-	for q.Next() {
-		if err := q.portal.appendRow(q, q.limit, q.metadata); err != nil {
+		} else if err := q.portal.appendRow(q, q.limit, q.metadata); err != nil {
 			return err
 		}
 	}

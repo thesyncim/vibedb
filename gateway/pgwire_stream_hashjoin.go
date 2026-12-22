@@ -34,7 +34,6 @@ const (
 	hashJoinFanout      = 32
 	hashJoinMaxDepth    = 4
 	hashJoinBlockBytes  = 32 << 10
-	hashJoinScanKeys    = 256
 	hashJoinChainRecord = 24 // spill.Ref (4+4+8) and the previous block index
 	hashJoinNoBlock     = math.MaxUint64
 )
@@ -95,7 +94,7 @@ func jsonPointer(segments []sqlast.Segment) string {
 
 // hashJoinSide is one input: its scan, key pointers and routed partitions.
 type hashJoinSide struct {
-	scan     *distributedRowStream
+	input    int // FROM position
 	keys     []vibejson.CompiledPointer
 	preserve bool
 	heads    []uint64 // newest block of each partition, or hashJoinNoBlock
@@ -120,7 +119,7 @@ type streamHashJoinState struct {
 	build       hashJoinSide
 	probe       hashJoinSide
 	buildIndex  int // From index of the build side
-	other       distributedRowStream
+	page        query.PageSink
 	arena       []byte
 	offsets     []int
 	arenaBytes  int64
@@ -137,6 +136,7 @@ type streamHashJoinState struct {
 	spilled     bool
 	probing     bool
 	done        bool
+	evaluated   bool
 	memoryMark  int64
 	ownsPlan    bool
 	splits      int
@@ -168,18 +168,12 @@ func (s *distributedRowStream) openHashJoin(leftKeys, rightKeys []string) error 
 	for i := range h.seeds {
 		h.seeds[i] = maphash.MakeSeed()
 	}
-	h.other.ctx, h.other.dtx, h.other.stmt, h.other.snap = s.ctx, s.dtx, s.stmt, s.snap
-	h.other.scratch = s.scratch
-	if err := h.other.resetScan(from[1].Name); err != nil {
-		return err
-	}
-	sides := [2]*distributedRowStream{s, &h.other}
 	keys := [2][]string{leftKeys, rightKeys}
 	h.buildIndex = 1
 	if from[1].Join == sqlast.JoinRight {
 		h.buildIndex = 0
 	}
-	h.build.scan, h.probe.scan = sides[h.buildIndex], sides[1-h.buildIndex]
+	h.build.input, h.probe.input = h.buildIndex, 1-h.buildIndex
 	h.probe.preserve = from[1].Join != sqlast.JoinInner
 	for i, side := range [2]*hashJoinSide{&h.build, &h.probe} {
 		index := h.buildIndex
@@ -221,15 +215,12 @@ func (h *streamHashJoin) close() error {
 		*h = streamHashJoin{}
 		return err
 	}
-	cursor, targets, prefix := h.other.cursor, h.other.targets[:0], h.other.prefix[:0]
-	cursor.Reset()
 	keep := streamHashJoinState{
 		arena: h.arena[:0], offsets: h.offsets[:0],
 		key: h.key[:0], pending: h.pending[:0],
 	}
 	keep.build.keys, keep.probe.keys = h.build.keys[:0], h.probe.keys[:0]
 	h.streamHashJoinState = keep
-	h.other.cursor, h.other.targets, h.other.prefix = cursor, targets, prefix
 	hashJoinPool.Put(h)
 	return err
 }
@@ -310,8 +301,7 @@ func (h *streamHashJoin) charge(s *distributedRowStream, bytes int64) error {
 // readArena reads documents of side into the arena until it holds the join
 // memory or the side ends. It reports whether the side has more rows.
 func (h *streamHashJoin) readArena(s *distributedRowStream, side *hashJoinSide, route func([]byte) error) (bool, error) {
-	scan := side.scan
-	scan.docSink = func(doc []byte) error {
+	sink := query.VisitPage(func(doc []byte) error {
 		if route != nil {
 			return route(doc)
 		}
@@ -319,20 +309,20 @@ func (h *streamHashJoin) readArena(s *distributedRowStream, side *hashJoinSide, 
 		h.offsets = append(h.offsets, len(h.arena))
 		h.arenaBytes += int64(len(doc)) + 64
 		return nil
-	}
-	defer func() { scan.docSink = nil }()
+	})
 	for route != nil || h.arenaBytes < hashJoinMemory {
-		ok, err := scan.readPageSize(hashJoinScanKeys)
+		h.page = sink
+		more, err := s.ReadPage(side.input, scanPageKeys, &h.page)
 		if err != nil {
 			return false, err
-		}
-		if !ok {
-			return false, nil
 		}
 		if route == nil {
 			if err := h.charge(s, int64(cap(h.arena))+8*int64(cap(h.offsets))); err != nil {
 				return false, err
 			}
+		}
+		if !more {
+			return false, nil
 		}
 	}
 	return true, nil
@@ -645,7 +635,7 @@ func (s *distributedRowStream) nextHashJoin() (query.Cursor, bool, error) {
 			if !more {
 				h.done = true
 			}
-			if !ok && s.evaluated {
+			if !ok && h.evaluated {
 				continue
 			}
 			if !ok {
@@ -661,7 +651,7 @@ func (s *distributedRowStream) nextHashJoin() (query.Cursor, bool, error) {
 				}
 				if !loaded {
 					h.done = true
-					if s.evaluated {
+					if h.evaluated {
 						break
 					}
 					h.batches[0].Reset()
@@ -686,7 +676,7 @@ func (s *distributedRowStream) nextHashJoin() (query.Cursor, bool, error) {
 		if err != nil {
 			return query.Cursor{}, false, err
 		}
-		s.evaluated = true
+		h.evaluated = true
 		cur, err := h.plan.RunInto(&s.exec, query.FromNamedSnapshots(h.names[:], h.plan.Table()), s.args)
 		if err != nil {
 			return query.Cursor{}, false, err

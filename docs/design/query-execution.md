@@ -153,7 +153,7 @@ A cluster `SELECT` runs on one of two paths.
 2. **Snapshot stream.** A read-only transaction reads at one read cut
    across every shard, and the gateway pages rows through the local
    operators:
-   - single-table pages of 1,024 keys, and join inputs in pages of 32;
+   - table pages of 1,024 keys, reached from 32 for replayed join inputs;
    - spilling sorts and spilling groups;
    - a [Grace hash join](../reference/sql.md#hash-two-table-equi-joins)
      for two-table equi-joins, and page replay for other joins;

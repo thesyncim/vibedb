@@ -96,3 +96,56 @@ func predicateHasAggregate(e *ast.Expr) bool {
 	}
 	return false
 }
+
+// pageJoinShape reports a join of stored tables without a global operator
+// above it. It checks the syntax alone, before any input is resolved.
+func (s *stmt) pageJoinShape() bool {
+	if s.tree == nil || s.tree.Kind != ast.KindSelect || s.views != nil || s.query == nil || s.explain {
+		return false
+	}
+	t := s.tree.Select
+	if t == nil || len(t.From) < 2 || t.With != nil || t.Set != nil || t.Extensions != nil || t.Distinct || t.LockMode != ast.RowLockNone || t.Correlation != nil || len(t.Windows)+len(t.GroupBy)+len(t.OrderBy) != 0 || t.Having != nil || t.Limit != nil || t.Offset != nil || !pageCursorPredicate(t.Where) {
+		return false
+	}
+	for _, f := range t.From[1:] {
+		switch f.Join {
+		case ast.JoinInner, ast.JoinCross, ast.JoinLeft, ast.JoinRight, ast.JoinFull:
+		default:
+			return false
+		}
+	}
+	for _, c := range t.Columns {
+		if c.Path == nil || c.Agg != ast.AggNone || c.Scalar != nil || c.Window != nil {
+			return false
+		}
+	}
+	for i := range t.From {
+		f := &t.From[i]
+		if f.Kind != ast.RelationTable || f.Query != nil || f.Lateral != nil || f.On != nil && !pageCursorPredicate(f.On.Expr) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *stmt) pageJoinEligible(memory bool) bool {
+	if !s.pageJoinShape() {
+		return false
+	}
+	t := s.tree.Select
+	for i := range t.From {
+		f := &t.From[i]
+		if memory {
+			tbl, _, _ := s.conn.temps.lookup(f.Name)
+			if tbl == nil || tbl.meta.isUnpopulatedMatView() {
+				return false
+			}
+		} else {
+			d := s.conn.tx.tables[f.Name]
+			if d == nil || d.snapshot == nil || d.incarnation == nil {
+				return false
+			}
+		}
+	}
+	return true
+}
