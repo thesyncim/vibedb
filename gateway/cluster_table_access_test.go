@@ -2,7 +2,9 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -500,5 +502,168 @@ func BenchmarkClusterTableAccessScanPushdown(b *testing.B) {
 			b.ReportMetric(float64(delivered)/float64(b.N), "delivered-B/op")
 			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/row")
 		})
+	}
+}
+
+func TestClusterTableOpenScanPauseResumeAndRewind(t *testing.T) {
+	ctx := context.Background()
+	h := newClusterAccessHarness(t)
+	var ws DistributedTxWorkspace
+	s, table := h.begin(t, &ws)
+	const n = 120
+	for i := range n {
+		if err := insertRow(ctx, table, itemKey(i), fmt.Appendf(nil, `{"id":"k%04d","n":%d}`, i, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	s, table = h.begin(t, &ws)
+	defer s.Rollback(ctx)
+	// Gateway statements run under a savepoint so distributedtxn keeps the
+	// write-log history that fenced scans and Rewind read through.
+	if err := s.txn.Savepoint(ctx, "stmt"); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := table.OpenScan(tableaccess.Span{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cur.Close()
+
+	var first, rest, rewound []string
+	var kept tableaccess.RowBatch
+	more, err := cur.Next(ctx, 7, func(b *tableaccess.RowBatch) error {
+		if b.Len() == 0 || b.Len() > 7 {
+			t.Fatalf("batch of %d rows, want 1..7", b.Len())
+		}
+		b.Take(&kept)
+		for i := range kept.Len() {
+			first = append(first, fmt.Sprintf("%s=%s", kept.Key(i), kept.Doc(i)))
+		}
+		return tableaccess.ErrStop
+	})
+	if err != nil || !more || len(first) != 7 {
+		t.Fatalf("first pause: more=%v len=%d err=%v", more, len(first), err)
+	}
+
+	// Stage writes while cursor is paused: they must stay invisible on resume AND rewind.
+	if err := insertRow(ctx, table, itemKey(n+1), []byte(`{"id":"new","n":999}`)); err != nil {
+		t.Fatal(err)
+	}
+	var upd tableaccess.Changes
+	upd.Update(itemKey(0), nil, itemKey(0), []byte(`{"id":"k0000","n":999}`))
+	if _, err := table.Apply(ctx, &upd); err != nil {
+		t.Fatal(err)
+	}
+	if err := deleteRow(ctx, table, itemKey(1)); err != nil {
+		t.Fatal(err)
+	}
+
+	for {
+		m, err := cur.Next(ctx, 11, func(b *tableaccess.RowBatch) error {
+			if b.Len() == 0 || b.Len() > 11 {
+				t.Fatalf("batch of %d rows, want 1..11", b.Len())
+			}
+			b.Take(&kept)
+			for i := range kept.Len() {
+				rest = append(rest, fmt.Sprintf("%s=%s", kept.Key(i), kept.Doc(i)))
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !m {
+			break
+		}
+	}
+	all := append(slices.Clone(first), rest...)
+	if len(all) != n {
+		t.Fatalf("paused+mutated scan returned %d rows, want %d", len(all), n)
+	}
+	sorted := slices.Clone(all)
+	slices.Sort(sorted)
+	var want []string
+	for i := range n {
+		want = append(want, fmt.Sprintf("%s={\"id\":\"k%04d\",\"n\":%d}", itemKey(i), i, i))
+	}
+	slices.Sort(want)
+	if !slices.Equal(sorted, want) {
+		t.Fatalf("paused+mutated mismatch:\ngot  %v\nwant %v", sorted[:5], want[:5])
+	}
+
+	// Rewind repeats the exact same rows in the exact same order at the same read cut & write fence.
+	if !cur.Rewind() {
+		t.Fatal("Rewind returned false")
+	}
+	for {
+		m, err := cur.Next(ctx, 13, func(b *tableaccess.RowBatch) error {
+			b.Take(&kept)
+			for i := range kept.Len() {
+				rewound = append(rewound, fmt.Sprintf("%s=%s", kept.Key(i), kept.Doc(i)))
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !m {
+			break
+		}
+	}
+	if !slices.Equal(rewound, all) {
+		for i := range min(len(rewound), len(all)) {
+			if rewound[i] != all[i] {
+				t.Fatalf("rewound mismatch at %d (len %d vs %d):\ngot  %s\nwant %s", i, len(rewound), len(all), rewound[i], all[i])
+			}
+		}
+		t.Fatalf("rewound order/content mismatch: len %d vs %d", len(rewound), len(all))
+	}
+
+	// Pushdown + span on OpenScan.
+	push, err := tableaccess.NewPushdown([]string{"n"}, []tableaccess.Term{
+		{Column: 0, Op: tableaccess.OpLT, Kind: tableaccess.LitNumber, Lit: []byte("10")},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pcur, err := table.OpenScan(tableaccess.Span{Lower: itemKey(3), Upper: itemKey(20)}, push)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pcur.Close()
+	gotPush := 0
+	for {
+		m, err := pcur.Next(ctx, 3, func(b *tableaccess.RowBatch) error {
+			gotPush += b.Len()
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !m {
+			break
+		}
+	}
+	if gotPush != 7 {
+		t.Fatalf("span+push got %d rows, want 7", gotPush)
+	}
+
+	// Cancelled context.
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	ccur, err := table.OpenScan(tableaccess.Span{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ccur.Close()
+	if _, err := ccur.Next(cancelled, 4, func(*tableaccess.RowBatch) error {
+		t.Fatal("sink called on cancelled context")
+		return nil
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled: got %v, want context.Canceled", err)
 	}
 }
