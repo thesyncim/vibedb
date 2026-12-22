@@ -111,7 +111,7 @@ func (c *StructuralColumn) parseFSST(body []byte) error {
 	}
 	lens := body[:symCnt]
 	body = body[symCnt:]
-	var dec fsstDecoder
+	dec := &c.fsst
 	dec.symCnt = symCnt
 	totalSymBytes := 0
 	for i, l := range lens {
@@ -133,6 +133,8 @@ func (c *StructuralColumn) parseFSST(body []byte) error {
 		dec.syms[i] = v
 		body = body[l:]
 	}
+	clear(dec.syms[symCnt:])
+	clear(dec.lens[symCnt:])
 	idx, data, err := parseRawOffsets(body, c.rows)
 	if err != nil {
 		return err
@@ -163,7 +165,6 @@ func (c *StructuralColumn) parseFSST(body []byte) error {
 	}
 	dec.offsets = idx
 	dec.data = data
-	c.fsst = dec
 	return nil
 }
 
