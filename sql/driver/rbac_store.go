@@ -1145,6 +1145,8 @@ type StatementRBACPlan struct {
 	TouchSuper    bool
 	Action        string
 	IsRBACControl bool
+	// WritesInWith is set when a WITH clause holds an INSERT, UPDATE or DELETE.
+	WritesInWith bool
 }
 
 // ExtractStatementRBAC computes the RBAC privilege requirements of tree from
@@ -1168,6 +1170,7 @@ func ExtractStatementRBAC(tree *sqlast.Statement) StatementRBACPlan {
 			if text == "" {
 				continue
 			}
+			plan.WritesInWith = true
 			sub, err := sqlast.ParseStatement(text)
 			if err != nil {
 				s.rbacSuperuser, s.rbacAction = true, "WITH"

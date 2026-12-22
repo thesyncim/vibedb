@@ -468,6 +468,11 @@ tables without a declared primary key keep separate identities for duplicate
 rows. Each target changes at most once per statement. Ensure at most one
 source matches each target if the source values differ.
 
+On a cluster, `INSERT`, `UPDATE` or `DELETE` inside `WITH` and a `RETURNING`
+that reads a `FROM` table's column return `0A000` before anything is written.
+In every mode, a data-modifying CTE below the top level of a statement or in
+a view returns `0A000`, as in PostgreSQL.
+
 Embedded SQL accepts `UPDATE ... FROM`, `DELETE ... USING`, data-modifying
 CTEs, `ORDER BY ... LIMIT` and `RETURNING`. In a `MERGE INTO`, combine
 `WHEN MATCHED` and `WHEN NOT MATCHED` with optional `AND` conditions.

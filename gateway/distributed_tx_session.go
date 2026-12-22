@@ -1201,7 +1201,7 @@ func distributedTxDMLShape(parsed *sqlast.Statement, text string) error {
 		if parsed.Update == nil {
 			return ErrPlanParameters
 		}
-		return nil
+		return joinedReturningRefusal(parsed, text)
 	case sqlast.KindDelete:
 		if parsed.Delete == nil {
 			return ErrPlanParameters
@@ -1210,6 +1210,18 @@ func distributedTxDMLShape(parsed *sqlast.Statement, text string) error {
 	default:
 		return nil
 	}
+}
+
+// joinedReturningRefusal refuses UPDATE ... FROM whose RETURNING reads a FROM
+// table. The parser binds that projection to an array of the written row and
+// the joined values, and a cluster write hands back only the written row, so
+// every column would read as NULL.
+func joinedReturningRefusal(parsed *sqlast.Statement, text string) error {
+	if parsed.Kind != sqlast.KindUpdate || parsed.Update == nil || len(parsed.Update.ReturningSources) == 0 {
+		return nil
+	}
+	return sqlast.NewFeatureNotSupportedError(text, parsed.Update.ReturningSources[0].Pos,
+		"RETURNING a column of a FROM table is not supported on a cluster yet")
 }
 
 func dmlExprHasSubquery(expr *sqlast.Expr) bool {
