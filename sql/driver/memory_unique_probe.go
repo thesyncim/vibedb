@@ -12,30 +12,40 @@ import (
 // so looking up a unique value costs the same at any table size.
 func (a *memoryAccess) Holders(ctx context.Context, index string, keys, docs [][]byte, dst *tableaccess.RowBatch, found []bool) error {
 	rows := &a.table.rows
-	var u *uniqueDirectory
-	if index != "" {
-		var err error
-		if u, err = rows.openUnique(ctx, a.table.meta.Indexes); err != nil {
-			return err
+	if index == "" {
+		if dst == nil {
+			for i, key := range keys {
+				if i&255 == 0 {
+					if err := contextCheckpoint(ctx); err != nil {
+						return err
+					}
+				}
+				found[i] = rows.contains(byteview.String(key))
+			}
+			return nil
 		}
+		for i, key := range keys {
+			if i&255 == 0 {
+				if err := contextCheckpoint(ctx); err != nil {
+					return err
+				}
+			}
+			_, doc := rows.readKey(byteview.String(key), &a.doc)
+			if found[i] = doc != nil; found[i] {
+				dst.Append(key, doc)
+			}
+		}
+		return nil
 	}
-	var keyScratch [maxPageKeyBytes]byte
+	u, err := rows.openUnique(ctx, a.table.meta.Indexes)
+	if err != nil {
+		return err
+	}
 	for i, key := range keys {
 		if i&255 == 0 {
 			if err := contextCheckpoint(ctx); err != nil {
 				return err
 			}
-		}
-		if index == "" {
-			if dst == nil {
-				found[i] = rows.contains(byteview.String(key))
-				continue
-			}
-			_, doc := rows.readKey(byteview.String(key), nil)
-			if found[i] = doc != nil; found[i] {
-				dst.Append(key, doc)
-			}
-			continue
 		}
 		if index == tableaccess.AnyIndex {
 			found[i] = rows.contains(byteview.String(key))
@@ -53,6 +63,7 @@ func (a *memoryAccess) Holders(ctx context.Context, index string, keys, docs [][
 				if rows.columns == nil {
 					holderKey = byteview.Bytes(rows.key(rows.order[row]))
 				} else {
+					var keyScratch [maxPageKeyBytes]byte
 					holderKey = rows.columns.orderedKey(keyScratch[:0], row, rows.first)
 				}
 				dst.Append(holderKey, u.document(rows, row))

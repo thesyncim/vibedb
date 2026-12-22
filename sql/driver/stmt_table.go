@@ -757,9 +757,9 @@ func (a *fileAccess) put() error {
 // memoryAccess is a memory table to a statement. Rows change in place, and an
 // undo log of what the statement changed takes them back.
 type memoryAccess struct {
-	c      *conn
-	table  *tempTable
-	undo   []memoryUndo
+	c     *conn
+	table *tempTable
+	undo  []memoryUndo
 	// updated holds the old and new images of the rows changed in a table
 	// that foreign keys refer to.
 	updated []fkRowUpdate
@@ -769,6 +769,7 @@ type memoryAccess struct {
 	// builds it.
 	touched   map[string]struct{}
 	n         int
+	doc       []byte // scratch for Holders when reading columnar rows
 	scanDepth int
 	scanSnap  *memoryRows
 	scanCur   memoryScanCursor
@@ -854,6 +855,9 @@ func (a *memoryAccess) forget() {
 		a.updated = nil
 	}
 	a.touched, a.n = nil, 0
+	if cap(a.doc) > maxRetainedAccessBytes {
+		a.doc = nil
+	}
 }
 
 // The caller commits: a memory table has no writes to publish.
@@ -1132,6 +1136,17 @@ func (a *memoryAccess) apply(ctx context.Context, c *tableaccess.Changes, i int,
 		}
 	}
 	fresh := kind == tableaccess.Insert || c.Moves(i)
+	if fresh && !unique {
+		var ok bool
+		if key, document, ok = t.rows.insertIfAbsent(key, document); !ok {
+			return a.c.duplicateKey(byteview.String(raw))
+		}
+		a.undo = append(a.undo, memoryUndo{key: key})
+		if old != nil && t.incoming != 0 {
+			a.updated = append(a.updated, fkRowUpdate{oldDoc: old, newDoc: document})
+		}
+		return nil
+	}
 	if fresh && t.rows.contains(key) {
 		return a.c.duplicateKey(key)
 	}
@@ -1164,6 +1179,10 @@ func (a *memoryAccess) apply(ctx context.Context, c *tableaccess.Changes, i int,
 }
 
 func (a *memoryAccess) Touched(_ context.Context, _ tableaccess.Mark, keys [][]byte, touched []bool) error {
+	if len(a.undo) == 0 {
+		clear(touched)
+		return nil
+	}
 	if a.touched == nil {
 		a.touched = make(map[string]struct{}, len(a.undo))
 	}

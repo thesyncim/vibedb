@@ -74,9 +74,12 @@ func (w *insertWork) source(c *conn, table tableaccess.Prober, writer tableacces
 		u.Action, u.Keeps = &w.conflict, false
 		if !rowActions {
 			w.conflict.keepsKey = !assignsKey(set, meta)
-			for i := range meta.Indexes {
-				if index := &meta.Indexes[i]; index.Name == arbiter {
-					u.Keeps = !assignsAny(set, meta, index.Paths)
+			if arbiter != "" && arbiter != tableaccess.AnyIndex {
+				for i := range meta.Indexes {
+					if index := &meta.Indexes[i]; index.Name == arbiter {
+						u.Keeps = !assignsAny(set, meta, index.Paths)
+						break
+					}
 				}
 			}
 		}

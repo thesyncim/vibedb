@@ -46,6 +46,9 @@ func resolveInsertConflictTarget(insert *sqlast.InsertStmt, meta *tableMeta) (*i
 // targetsName reports whether targets, in which a column may repeat, name just
 // the columns.
 func targetsName(targets []*sqlast.PathExpr, columns []string) bool {
+	if len(targets) == 1 && len(columns) == 1 {
+		return targets[0].IsPointer(columns[0])
+	}
 	for _, target := range targets {
 		if !slices.ContainsFunc(columns, target.IsPointer) {
 			return false

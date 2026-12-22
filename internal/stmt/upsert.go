@@ -56,6 +56,7 @@ type Upsert struct {
 	to      *tableaccess.Changes
 	emit    func() error
 	propose func() error // u.take, bound once
+	wrote   bool         // u.emit has run in this statement
 
 	in, ready tableaccess.Changes
 	keys      [][]byte // the batch's rows
@@ -73,6 +74,7 @@ type lookup struct {
 	holders tableaccess.RowBatch // the found ones, in order
 	keys    [][]byte
 	touched []bool // this statement wrote holder i
+	checked bool   // touched was populated after the last write
 }
 
 func (l *lookup) reset() {
@@ -90,13 +92,12 @@ func (u *Upsert) Each(ctx context.Context, c *tableaccess.Changes, emit func() e
 	if u.propose == nil {
 		u.propose = u.take
 	}
-	u.ctx, u.to, u.emit = ctx, c, emit
-	u.in.Reset()
+	u.ctx, u.to, u.emit, u.wrote = ctx, c, emit, false
 	err := u.Rows.Each(ctx, &u.in, u.propose)
 	if err == nil {
 		err = u.take()
 	}
-	u.ctx, u.to, u.emit = nil, nil, nil
+	u.ctx, u.to, u.emit, u.wrote = nil, nil, nil, false
 	u.in.Reset()
 	u.ready.Reset()
 	u.batch.reset()
@@ -140,7 +141,7 @@ func (u *Upsert) decide(rows *tableaccess.Changes) error {
 		key, doc := rows.New(i)
 		u.keys, u.docs = append(u.keys, key), append(u.docs, doc)
 	}
-	if err := u.look(&u.batch, 0, n); err != nil {
+	if err := u.look(&u.batch, u.keys, u.docs); err != nil {
 		return err
 	}
 	u.arena = u.arena[:0]
@@ -168,23 +169,25 @@ func (u *Upsert) write() error {
 	if u.to.Len() == 0 {
 		return nil
 	}
+	u.wrote = true
 	return u.emit()
 }
 
-// look finds the rows that rows from to end of the batch conflict with.
-func (u *Upsert) look(l *lookup, from, end int) error {
-	l.found = slices.Grow(l.found[:0], end-from)[:end-from]
+// look finds the rows that keys and docs conflict with.
+func (u *Upsert) look(l *lookup, keys, docs [][]byte) error {
+	l.found = slices.Grow(l.found[:0], len(keys))[:len(keys)]
 	clear(l.found)
 	l.holders.Reset()
+	l.checked = false
 	holders := &l.holders
 	if u.Action == nil {
 		holders = nil
 	}
-	if err := u.Table.Holders(u.ctx, u.Arbiter, u.keys[from:end], u.docs[from:end], holders, l.found); err != nil {
+	if err := u.Table.Holders(u.ctx, u.Arbiter, keys, docs, holders, l.found); err != nil {
 		return err
 	}
 	held := l.holders.Len()
-	if held == 0 {
+	if held == 0 || !u.wrote {
 		return nil
 	}
 	l.keys = l.keys[:0]
@@ -193,6 +196,7 @@ func (u *Upsert) look(l *lookup, from, end int) error {
 	}
 	l.touched = slices.Grow(l.touched[:0], held)[:held]
 	clear(l.touched)
+	l.checked = true
 	return u.Writer.Touched(u.ctx, u.since, l.keys, l.touched)
 }
 
@@ -214,7 +218,7 @@ func (u *Upsert) row(rows *tableaccess.Changes, i, at int) error {
 			if err := u.write(); err != nil {
 				return err
 			}
-			if err := u.look(&u.again, i, i+1); err != nil {
+			if err := u.look(&u.again, u.keys[i:i+1], u.docs[i:i+1]); err != nil {
 				return err
 			}
 			from, found, at = &u.again, u.again.found[0], 0
@@ -222,13 +226,15 @@ func (u *Upsert) row(rows *tableaccess.Changes, i, at int) error {
 	}
 	if !found {
 		u.to.Insert(key, doc)
-		u.changed.add(u.tuples)
+		if many {
+			u.changed.add(u.tuples)
+		}
 		return nil
 	}
 	if u.Action == nil {
 		return nil
 	}
-	if from.touched[at] {
+	if from.checked && from.touched[at] {
 		return ErrRowChangedTwice
 	}
 	oldKey, old := from.holders.Key(at), from.holders.Doc(at)
