@@ -277,6 +277,72 @@ func (e *Encoder) AppendBlocks(rows int, blocks []storeio.ColumnBlock, outputs [
 	e.rows += rows
 }
 
+// AppendKeptBlocks is AppendBlocks for the kept of the rows whose bits are set
+// in keep; nil keeps all of them. Columns must not be split by shape.
+func (e *Encoder) AppendKeptBlocks(rows, kept int, keep []uint64, blocks []storeio.ColumnBlock, outputs []int) {
+	if keep == nil {
+		e.AppendBlocks(rows, blocks, outputs)
+		return
+	}
+	if kept == 0 {
+		return
+	}
+	for col, field := range outputs {
+		e.keepBlock(&blocks[field], rows, kept, keep)
+		e.appendBlock(col, kept, &e.kept)
+	}
+	e.rows += kept
+}
+
+// keepBlock copies the kept values of block into e.kept using reusable scratch.
+func (e *Encoder) keepBlock(block *storeio.ColumnBlock, rows, kept int, keep []uint64) {
+	k := &e.kept
+	ints, codes, spans := k.Ints[:0], k.Codes[:0], k.Spans[:0]
+	if block.Count == 0 {
+		*k = storeio.ColumnBlock{}
+		k.Ints, k.Codes, k.Spans = ints, codes, spans
+		return
+	}
+	var nulls []uint64
+	if block.Nulls != nil {
+		words := (kept + 63) >> 6
+		nulls = slices.Grow(e.keptNulls[:0], words)[:words]
+		clear(nulls)
+	}
+	*k = *block
+	row, first := 0, 0 // the next kept row, and the block's next value
+	for word := range (rows + 63) >> 6 {
+		wanted := keep[word]
+		has := ^uint64(0)
+		if block.Nulls != nil {
+			has = ^block.Nulls[word]
+		}
+		for left := wanted; left != 0; left &= left - 1 {
+			at := bits.TrailingZeros64(left)
+			if has>>at&1 != 0 {
+				value := first + bits.OnesCount64(has&(uint64(1)<<at-1))
+				switch block.Kind {
+				case storeio.ColumnBlockInts, storeio.ColumnBlockDigits:
+					ints = append(ints, block.Ints[value])
+				case storeio.ColumnBlockDict:
+					codes = append(codes, block.Codes[value])
+				default:
+					spans = append(spans, block.Spans[value])
+				}
+			} else if nulls != nil {
+				nulls[row>>6] |= uint64(1) << (row & 63)
+			}
+			row++
+		}
+		first += bits.OnesCount64(has)
+	}
+	k.Ints, k.Codes, k.Spans, k.Count = ints, codes, spans, len(ints)+len(codes)+len(spans)
+	k.Nulls, e.keptNulls = nil, nulls
+	if block.Nulls != nil {
+		k.Nulls = nulls
+	}
+}
+
 func (b *colBuilder) noteMany(k uint8, n int) {
 	if n == 0 {
 		return
