@@ -20,8 +20,11 @@ func (s *DistributedTxSession) runMerge(
 ) (stats mergeExecStats, err error) {
 	table := plan.merge.TargetTable
 	constraints := snap.declaredTableConstraints(table)
-	base := s.batch
+	base, cascades, outer := s.batch, len(s.cascades), s.statement
+	s.statement = nil
 	defer func() {
+		s.statement = outer
+		s.dropCascades(cascades)
 		for s.batch != base {
 			popTransitionBatch(&s.batch)
 		}
@@ -39,6 +42,7 @@ func (s *DistributedTxSession) runMerge(
 		if err := triggers.Before(ctx); err != nil {
 			return stats, err
 		}
+		s.statement = &triggers
 	}
 
 	target, err := s.collectTableRows(ctx, snap, table)
@@ -100,6 +104,9 @@ func (s *DistributedTxSession) runMerge(
 		}
 		return mergeExecStats{}, err
 	}
+	if err = s.finishCascades(ctx, cascades); err != nil {
+		return mergeExecStats{}, err
+	}
 	stats.inserted, stats.updated, stats.deleted = source.Inserted, source.Updated, source.Deleted
 	stats.returningDocs = returned.docs
 	return stats, nil
@@ -116,42 +123,33 @@ type mergeForeignKeys struct {
 	table         string
 	child, parent bool // the table refers to others; others refer to it
 
-	written, deleted [][]byte
-	updated          []parentUpdateDocs
+	written tableaccess.Changes
 }
 
 func (f *mergeForeignKeys) Changed(_ context.Context, c *tableaccess.Changes) error {
 	for i := range c.Len() {
-		var doc, old []byte
-		if c.Kind(i) != tableaccess.Delete {
-			_, doc = c.New(i)
-			doc = bytes.Clone(doc)
+		switch c.Kind(i) {
+		case tableaccess.Insert:
 			if f.child {
-				f.written = append(f.written, doc)
+				_, doc := c.New(i)
+				f.written.Insert(nil, bytes.Clone(doc))
 			}
-		}
-		if c.Kind(i) == tableaccess.Insert || !f.parent {
-			continue
-		}
-		_, old = c.Old(i)
-		old = bytes.Clone(old)
-		if doc == nil {
-			f.deleted = append(f.deleted, old)
-		} else {
-			f.updated = append(f.updated, parentUpdateDocs{oldDoc: old, newDoc: doc})
+		case tableaccess.Update:
+			_, old := c.Old(i)
+			_, doc := c.New(i)
+			f.written.Update(nil, bytes.Clone(old), nil, bytes.Clone(doc))
+		case tableaccess.Delete:
+			if f.parent {
+				_, old := c.Old(i)
+				f.written.Delete(nil, bytes.Clone(old))
+			}
 		}
 	}
 	return nil
 }
 
 func (f *mergeForeignKeys) Done(ctx context.Context) error {
-	if err := f.s.validateClusterForeignKeysInteractive(ctx, f.snap, f.table, f.written); err != nil {
-		return err
-	}
-	if err := f.s.enforceClusterForeignKeysOnDeleteInteractive(ctx, f.snap, f.table, f.deleted, 0); err != nil {
-		return err
-	}
-	return f.s.enforceClusterForeignKeysOnUpdateInteractive(ctx, f.snap, f.table, f.updated, 0)
+	return f.s.enforceForeignKeys(ctx, f.snap, f.table, &f.written)
 }
 
 // mergeReturned collects the rows RETURNING shows: the new row, or the old

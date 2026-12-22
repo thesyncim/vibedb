@@ -9,6 +9,7 @@ package rowkey
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -74,20 +75,9 @@ func (e *Encoder) Arity() int { return len(e.pointers) }
 // resolves every key column on the index, which beats walking the document
 // once per column even for a single column.
 func (e *Encoder) Append(dst, doc []byte, maxKeyBytes int) ([]byte, error) {
-	if cap(e.entries) == 0 {
-		e.entries = make([]vibejson.IndexEntry, 64)
-	}
-	index, err := vibejson.BuildIndex(doc, e.entries[:cap(e.entries)])
-	if errors.Is(err, jsondoc.ErrIndexFull) {
-		needed, reqErr := vibejson.RequiredIndexEntries(doc)
-		if reqErr != nil {
-			return dst, fmt.Errorf("vibedb: invalid JSON document: %w", reqErr)
-		}
-		e.entries = make([]vibejson.IndexEntry, needed)
-		index, err = vibejson.BuildIndex(doc, e.entries)
-	}
+	index, err := e.index(doc)
 	if err != nil {
-		return dst, fmt.Errorf("vibedb: invalid JSON document: %w", err)
+		return dst, err
 	}
 	root := index.Root()
 	start := len(dst)
@@ -105,6 +95,49 @@ func (e *Encoder) Append(dst, doc []byte, maxKeyBytes int) ([]byte, error) {
 		}
 	}
 	return dst, nil
+}
+
+// AppendNullable is Append for a key that may hold NULLs, such as a foreign
+// key. ok is false, and dst unchanged, when a column is missing or null.
+func (e *Encoder) AppendNullable(dst, doc []byte) (key []byte, ok bool, err error) {
+	index, err := e.index(doc)
+	if err != nil {
+		return dst, false, err
+	}
+	root := index.Root()
+	start := len(dst)
+	for i, p := range e.pointers {
+		node, found, err := root.PointerCompiled(p)
+		if err != nil {
+			return dst[:start], false, fmt.Errorf("vibedb: invalid JSON document: %w", err)
+		}
+		if !found || node.Raw().IsNull() {
+			return dst[:start], false, nil
+		}
+		if dst, err = appendSized(dst, node.Raw(), e.paths[i], math.MaxInt); err != nil {
+			return dst[:start], false, err
+		}
+	}
+	return dst, true, nil
+}
+
+func (e *Encoder) index(doc []byte) (vibejson.Index, error) {
+	if cap(e.entries) == 0 {
+		e.entries = make([]vibejson.IndexEntry, 64)
+	}
+	index, err := vibejson.BuildIndex(doc, e.entries[:cap(e.entries)])
+	if errors.Is(err, jsondoc.ErrIndexFull) {
+		needed, reqErr := vibejson.RequiredIndexEntries(doc)
+		if reqErr != nil {
+			return index, fmt.Errorf("vibedb: invalid JSON document: %w", reqErr)
+		}
+		e.entries = make([]vibejson.IndexEntry, needed)
+		index, err = vibejson.BuildIndex(doc, e.entries)
+	}
+	if err != nil {
+		return index, fmt.Errorf("vibedb: invalid JSON document: %w", err)
+	}
+	return index, nil
 }
 
 // AppendColumn appends one key column of doc, the value at pointer, to dst.

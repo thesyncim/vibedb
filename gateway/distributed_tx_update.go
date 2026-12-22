@@ -5,6 +5,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
@@ -53,25 +54,20 @@ func (s *DistributedTxSession) execUpdateRows(
 	// staged as it is read. Foreign keys, AFTER ROW triggers and RETURNING
 	// keep only what they need, and only when the table has them.
 	var (
-		affected          int64
-		returningDocs     [][]byte
-		updatedDocs       [][]byte
-		pairs             []parentUpdateDocs
-		hasOutgoingFKs    = len(constraints.ForeignKeys()) != 0
-		hasReferencingFKs = len(snap.referencingForeignKeys(table)) != 0
-		rowActions        = constraints.HasRowActions()
-		wantReturning     = parsed.ReturnsRows()
-		gidx              = globalIndexUpdates{table: table, programs: globalIndexes}
-		pending           []distributedRowUpdate
-		selected          = len(update.OrderBy) != 0 || update.Limit != nil
-		ordered           = len(globalIndexes) > 0 || rowActions || wantReturning ||
+		affected      int64
+		returningDocs [][]byte
+		pairs         []parentUpdateDocs
+		foreignKeys   = len(constraints.ForeignKeys()) != 0 || len(snap.referencingForeignKeys(table)) != 0
+		rowActions    = constraints.HasRowActions()
+		wantReturning = parsed.ReturnsRows()
+		gidx          = globalIndexUpdates{table: table, programs: globalIndexes}
+		pending       []distributedRowUpdate
+		selected      = len(update.OrderBy) != 0 || update.Limit != nil
+		ordered       = len(globalIndexes) > 0 || rowActions || wantReturning ||
 			constraints.HasGenerated() || assignsColumn(update.Assignments, pkCols)
 	)
 	account := func(row distributedCandidateRow, newDoc []byte) {
-		if hasOutgoingFKs {
-			updatedDocs = append(updatedDocs, newDoc)
-		}
-		if hasReferencingFKs || rowActions {
+		if foreignKeys || rowActions {
 			pairs = append(pairs, parentUpdateDocs{oldDoc: bytes.Clone(row.doc), newDoc: newDoc})
 		}
 		if wantReturning {
@@ -224,13 +220,12 @@ func (s *DistributedTxSession) execUpdateRows(
 	if affected == 0 {
 		return driver.Result{}, nil, nil
 	}
-	if len(updatedDocs) > 0 {
-		if err := s.validateClusterForeignKeysInteractive(ctx, snap, table, updatedDocs); err != nil {
-			return driver.Result{}, nil, err
+	if foreignKeys {
+		var written tableaccess.Changes
+		for _, u := range pairs {
+			written.Update(nil, u.oldDoc, nil, u.newDoc)
 		}
-	}
-	if hasReferencingFKs && len(pairs) > 0 {
-		if err := s.enforceClusterForeignKeysOnUpdateInteractive(ctx, snap, table, pairs, 0); err != nil {
+		if err := s.enforceForeignKeys(ctx, snap, table, &written); err != nil {
 			return driver.Result{}, nil, err
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 
+	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
@@ -103,7 +104,11 @@ func (s *DistributedTxSession) execDeleteRows(
 	}
 
 	if len(deletedDocs) > 0 {
-		if err := s.enforceClusterForeignKeysOnDeleteInteractive(ctx, snap, table, deletedDocs, 0); err != nil {
+		var written tableaccess.Changes
+		for _, doc := range deletedDocs {
+			written.Delete(nil, doc)
+		}
+		if err := s.enforceForeignKeys(ctx, snap, table, &written); err != nil {
 			return driver.Result{}, nil, err
 		}
 	}

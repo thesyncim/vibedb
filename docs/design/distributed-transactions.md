@@ -391,8 +391,8 @@ one of the keys, twice:
 
 1. In the statement. This read ignores prepared writes of other
    transactions. `NO ACTION` and `RESTRICT` fail at the first row found;
-   `CASCADE` and `SET NULL` write the rows found. The transaction's own
-   staged rows replace the committed ones.
+   `CASCADE`, `SET NULL` and `SET DEFAULT` write the rows found. The
+   transaction's own staged rows replace the committed ones.
 2. At commit, after every write of the transaction is prepared
    (`InteractiveTxn.AddCommitCheck`). A child row that the transaction does
    not write itself fails the commit. A prepared write of another
