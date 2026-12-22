@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"testing"
-	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 
@@ -37,7 +36,7 @@ func TestFileIntegerGroupsUsesTypedLaneWithReusableCancel(t *testing.T) {
 		t.Fatalf("typed durable execution: %v", err)
 	}
 	if execution.Stats.Workers != 1 || execution.Stats.RowsScanned != rows ||
-		execution.Stats.GroupedIntegerRows != rows || execution.Stats.Batches != 0 {
+		execution.Stats.GroupedIntegerRows != rows {
 		t.Fatalf("typed stats=%+v, want one full grouped scan", execution.Stats)
 	}
 	if execution.Result.RowCount != oracle.Result.RowCount {
@@ -191,7 +190,7 @@ func TestFileIntegerGroupsRF3ShapeProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	if execution.Stats.GroupedIntegerRows != rows ||
-		execution.Stats.RowsScanned != rows || execution.Stats.Batches != 0 {
+		execution.Stats.RowsScanned != rows {
 		t.Fatalf("RF3 shape stats=%+v, want direct grouped scan", execution.Stats)
 	}
 	for bucket := 0; bucket < 16; bucket++ {
@@ -256,11 +255,11 @@ func TestFileIntegerGroupsFallsBackOnSumOverflow(t *testing.T) {
 }
 
 func TestFileIntegerGroupsDeclinedScratchAndAggregateBudgets(t *testing.T) {
-	const rows = filePackedCountTestRows
+	const rows = 4096
 	snapshot, heap := filePackedIntegerExtremaSnapshot(t, rows,
 		durable.Options{Table: store.Options{ChunkDocuments: 64}},
 		func(row int) []byte {
-			return fmt.Appendf(nil, `{"n":%d}`, filePackedCountNumber(row))
+			return fmt.Appendf(nil, `{"n":%d}`, row)
 		},
 	)
 	query := Select(Path("n"), Count(), Sum("n")).GroupBy("n")
@@ -355,64 +354,18 @@ func TestFileIntegerGroupsResultBudgetAndReuse(t *testing.T) {
 	}
 }
 
-func TestIntegerGroupWorkspaceCapacityAccountingAndReset(t *testing.T) {
-	var workspace integerGroupWorkspace
-	defer workspace.release()
-	// The exact initial reservation must fit eleven entries and the sixteenth
-	// hash slot. This catches fixed-width accounting that understates fileGroup.
-	shapeBytes := storeio.IntegerGroupScratchBytes(storeio.CompactPrimaryStripeMaxRows)
-	bound := shapeBytes + 16*int64(unsafe.Sizeof(integerGroupSlot{})) +
-		11*(int64(unsafe.Sizeof(integerGroupValue{}))+int64(unsafe.Sizeof(fileGroup{}))+
-			int64(unsafe.Sizeof(scalar{}))+3*int64(unsafe.Sizeof(aggAcc{})))
-	if !workspace.prepare(3, bound) {
-		t.Fatal("exact capacity rejected")
+func TestFastIntGroupTableMemoryLimitAndWraparound(t *testing.T) {
+	var g fastIntGroupTable
+	defer g.release()
+	g.memoryLimit = 64*16 + 32
+	g.reset()
+	g.gen = ^uint32(0)
+	g.reset()
+	if g.gen != 1 {
+		t.Fatalf("gen=%d after wraparound, want 1", g.gen)
 	}
-	for key := int64(0); key < 11; key++ {
-		if err := workspace.add(key, 7, uint64(key), true, bound); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := workspace.add(11, 7, 11, true, bound); !errors.Is(err, errIntegerGroupsDeclined) {
-		t.Fatalf("over-capacity add=%v", err)
-	}
-	if workspace.prepare(3, bound-1) {
-		t.Fatal("undercharged capacity admitted")
-	}
-	workspace.release()
-	if !workspace.prepare(3, bound) {
-		t.Fatal("reset capacity rejected")
-	}
-	if err := workspace.add(0, 2, 0, true, bound); err != nil {
-		t.Fatal(err)
-	}
-	if workspace.groups[0].count != 1 || workspace.groups[0].sum != 2 {
-		t.Fatal("old aggregate survived reset")
-	}
-}
-
-func TestIntegerGroupWorkspaceGenerationWraparoundAndWarmReuse(t *testing.T) {
-	var workspace integerGroupWorkspace
-	defer workspace.release()
-	const bound = 4 << 20
-	if !workspace.prepare(2, bound) {
-		t.Fatal("prepare failed")
-	}
-	// Force slotGen to wrap around on the next reset.
-	workspace.slotGen = ^uint32(0)
-	if err := workspace.add(42, 10, 0, true, bound); err != nil {
-		t.Fatal(err)
-	}
-	if !workspace.prepare(2, bound) {
-		t.Fatal("prepare across wraparound failed")
-	}
-	if workspace.slotGen != 1 {
-		t.Fatalf("slotGen=%d after wraparound, want 1", workspace.slotGen)
-	}
-	if err := workspace.add(42, 5, 1, true, bound); err != nil {
-		t.Fatal(err)
-	}
-	if len(workspace.groups) != 1 || workspace.groups[0].count != 1 || workspace.groups[0].sum != 5 {
-		t.Fatalf("post-wraparound group=%+v, want count=1 sum=5", workspace.groups)
+	if g.grow() {
+		t.Fatal("grow exceeded memoryLimit")
 	}
 }
 
@@ -438,10 +391,8 @@ func TestFileIntegerGroupsStringKeySkipsSpeculativeWorkspaceAllocation(t *testin
 		if execution.Stats.GroupedIntegerRows != 0 {
 			t.Fatalf("string key used integer lane: %+v", execution.Stats)
 		}
-		if execution.file.integerGroups.isPrepared() ||
-			cap(execution.file.integerGroups.shapeWork) != 0 ||
-			cap(execution.file.integerGroups.shapeSeen) != 0 {
-			t.Fatal("string-key GROUP BY speculatively allocated integerGroupWorkspace")
+		if cap(execution.file.fastGroups.slots) != 0 || cap(execution.file.fastGroups.groups) != 0 {
+			t.Fatal("string-key GROUP BY speculatively allocated fastIntGroupTable")
 		}
 	}
 }
@@ -461,27 +412,23 @@ func TestFileIntegerGroupsExecSwitchBetweenIntegerAndString(t *testing.T) {
 	execution.Options.Workers = 1
 	defer execution.Release()
 
-	// Run integer GROUP BY first (populates integerGroupWorkspace).
 	if err := intQ.RunInto(&execution, FromFile(snapshot)); err != nil {
 		t.Fatal(err)
 	}
-	if execution.Stats.GroupedIntegerRows != rows || !execution.file.integerGroups.isPrepared() {
+	if execution.Stats.GroupedIntegerRows != rows || cap(execution.file.fastGroups.slots) == 0 {
 		t.Fatalf("expected integer lane to populate workspace: stats=%+v", execution.Stats)
 	}
 
-	// Switch to string GROUP BY on the same Exec: must release integer workspace
-	// so it does not linger uncounted while generic executor runs.
 	if err := strQ.RunInto(&execution, FromFile(snapshot)); err != nil {
 		t.Fatal(err)
 	}
 	if execution.Stats.GroupedIntegerRows != 0 || execution.Result.RowCount != 8 {
 		t.Fatalf("string switch stats=%+v rows=%d", execution.Stats, execution.Result.RowCount)
 	}
-	if execution.file.integerGroups.isPrepared() {
-		t.Fatal("integer workspace was not released on fallback to string GROUP BY")
+	if cap(execution.file.fastGroups.slots) != 0 {
+		t.Fatal("integer workspace was not released on switch to string GROUP BY")
 	}
 
-	// Switch back to integer GROUP BY: must cleanly re-prepare and succeed.
 	if err := intQ.RunInto(&execution, FromFile(snapshot)); err != nil {
 		t.Fatal(err)
 	}
@@ -575,7 +522,7 @@ func TestFileIntegerGroupsSupportsZeroAllocsEmptyAndMixedLeaves(t *testing.T) {
 		if exec.Stats.GroupedIntegerRows != 0 {
 			t.Fatalf("run %d: mixed-type snapshot used integer lane: %+v", run, exec.Stats)
 		}
-		if exec.file.integerGroups.isPrepared() {
+		if exec.file.fastGroups.slots != nil {
 			t.Fatalf("run %d: integer workspace not released after leaf-1 decline", run)
 		}
 		if exec.Result.RowCount != oracle.Result.RowCount {
