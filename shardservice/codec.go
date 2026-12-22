@@ -2828,12 +2828,17 @@ func replyLimits(rows uint64, bytes int) resultBounds {
 // Callers must not use a workspace concurrently or retain decoded slices across
 // subsequent DecodeReplicatedSQLResponseInto calls on the same workspace.
 type ResponseDecodeWorkspace struct {
-	Response ShardResponse
-	Columns  []Column
-	Records  [][]Cell
-	Cells    []Cell
-	rows     colwire.Rows
-	decoder  colwire.Decoder
+	Response   ShardResponse
+	Columns    []Column
+	Records    [][]Cell
+	Cells      []Cell
+	rows       colwire.Rows
+	decoder    colwire.Decoder
+	RawColwire bool
+	RawStream  []byte
+	RawRows    int
+	RawColumns int
+	RawLimits  colwire.DecodeLimits
 }
 
 // Reset clears pointer references in the workspace while retaining reasonable
@@ -2850,6 +2855,11 @@ func (ws *ResponseDecodeWorkspace) Reset() {
 		ws.decoder.Release()
 	}
 	ws.Response = ShardResponse{}
+	ws.RawColwire = false
+	ws.RawStream = nil
+	ws.RawRows = 0
+	ws.RawColumns = 0
+	ws.RawLimits = colwire.DecodeLimits{}
 	clear(ws.Columns)
 	ws.Columns = ws.Columns[:0]
 	clear(ws.Records)
@@ -2895,7 +2905,7 @@ func decodeResponseBodyInto(body []byte, ws *ResponseDecodeWorkspace, bounds res
 	switch kind {
 	case ResponseRows:
 		resp.Columns = d.responseColumns(ws)
-		if err := d.resultRows(resp, len(resp.Columns), bounds, ws); err != nil {
+		if err := d.resultRows(resp, len(resp.Columns), bounds, ws, true); err != nil {
 			return nil, err
 		}
 	case ResponseRecords:
@@ -2926,7 +2936,7 @@ func decodeResponseBodyInto(body []byte, ws *ResponseDecodeWorkspace, bounds res
 		if d.bad() {
 			return nil, d.why
 		}
-		if err := d.resultRows(resp, nc, resultBounds{min(int(MaxRowBatchRows), int(MaxRowBatchCells)/nc), bounds.bytes}, ws); err != nil {
+		if err := d.resultRows(resp, nc, resultBounds{min(int(MaxRowBatchRows), int(MaxRowBatchCells)/nc), bounds.bytes}, ws, false); err != nil {
 			return nil, err
 		}
 		if !resp.RowBatch.Final && resp.Rows.Len() == 0 {
