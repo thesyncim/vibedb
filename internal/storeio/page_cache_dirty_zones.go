@@ -169,7 +169,7 @@ func (c *PageCache) claimOpenSlotLocked(start, end int) (int, bool) {
 		case pageCacheReady:
 			span := max(int(frame.reservationSpan), 1)
 			cold := !frame.referenced.Load()
-			if frame.dirty == 0 && frame.pins.Load() == 0 &&
+			if frame.dirty == 0 && !c.framePinned(index, frame) &&
 				frame.flags.Load()&pageCacheFrameWritePinned == 0 &&
 				(victim < 0 || cold && !coldVictim) {
 				victim, victimSpan, coldVictim = index, span, cold
