@@ -37,11 +37,31 @@ func newUpsertHarness(tb testing.TB) (*Executor, *distributedtxn.InteractiveCoor
 		spec{"t_a", `CREATE TABLE t_a (id INTEGER PRIMARY KEY)`},
 		spec{"par_k", `CREATE TABLE par_k (id INTEGER PRIMARY KEY)`},
 	}, false)
+	next := withUniqueIndexes(tb, snap, uniqueIndex{"t", "/a", "t_a"}, uniqueIndex{"par", "/k", "par_k"})
+	parts := &countingParticipants{ShardParticipantAdapter: NewShardParticipantAdapter(distributedtxn.NewMemoryParticipantStore())}
+	coord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
+		Clock: hlc.NewClock(nil, 0), Decisions: distributedtxn.NewMemoryDecisionStore(),
+		Participants: parts, Isolation: distributedtxn.IsolationSerializable,
+	})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return NewExecutor(exec.client, NewCatalogHolder(next), Options{}), coord, parts
+}
+
+// uniqueIndex is a UNIQUE column and the table that holds its index.
+type uniqueIndex struct{ table, column, relation string }
+
+// withUniqueIndexes backs UNIQUE columns with global indexes, as CREATE TABLE
+// does on a cluster.
+func withUniqueIndexes(tb testing.TB, snap *Snapshot, unique ...uniqueIndex) *Snapshot {
+	tb.Helper()
 	config := snap.config
 	config.Placements = slices.Clone(config.Placements)
 	profiles := slices.Clone(snap.replicatedTableProfiles())
+	decls := slices.Clone(snap.ReplicatedTableDeclarations())
 	var indexes []IndexDescriptor
-	for i, ix := range []struct{ table, column, relation string }{{"t", "/a", "t_a"}, {"par", "/k", "par_k"}} {
+	for i, ix := range unique {
 		indexes = append(indexes, IndexDescriptor{
 			IndexID: uint64(i + 1), Incarnation: 1, Table: ix.table, Name: ix.relation + "_key", Relation: ix.relation,
 			Paths: []string{ix.column}, LocatorPaths: []string{"/id"}, PrimaryPaths: []string{"/id"},
@@ -57,27 +77,14 @@ func newUpsertHarness(tb testing.TB) (*Executor, *distributedtxn.InteractiveCoor
 				profiles[j].PrimaryKeys = []string{ix.column}
 			}
 		}
-	}
-	var decls []ReplicatedTableDeclaration
-	for _, d := range snap.ReplicatedTableDeclarations() {
-		if d.Table != "t_a" && d.Table != "par_k" {
-			decls = append(decls, d)
-		}
+		decls = slices.DeleteFunc(decls, func(d ReplicatedTableDeclaration) bool { return d.Table == ix.relation })
 	}
 	next, err := NewSnapshotWithReplicatedTableMetadata(config, snap.endpoints, snap.Generation()+1,
 		indexes, nil, snap.replicatedDescriptors(), profiles, decls)
 	if err != nil {
 		tb.Fatal(err)
 	}
-	parts := &countingParticipants{ShardParticipantAdapter: NewShardParticipantAdapter(distributedtxn.NewMemoryParticipantStore())}
-	coord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
-		Clock: hlc.NewClock(nil, 0), Decisions: distributedtxn.NewMemoryDecisionStore(),
-		Participants: parts, Isolation: distributedtxn.IsolationSerializable,
-	})
-	if err != nil {
-		tb.Fatal(err)
-	}
-	return NewExecutor(exec.client, NewCatalogHolder(next), Options{}), coord, parts
+	return next
 }
 
 // clusterUpsertGaps are the cases the cluster refuses today, with what it

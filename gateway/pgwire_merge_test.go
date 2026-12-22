@@ -74,9 +74,14 @@ func newClusterMergeTestServer(
 		name string
 		ddl  string
 	},
+	unique ...uniqueIndex,
 ) (*Executor, *Snapshot, *distributedtxn.InteractiveCoordinator, *pgwire.Server) {
 	t.Helper()
 	exec, snap := buildFKTestSnapshot(t, tables, false)
+	if len(unique) != 0 {
+		snap = withUniqueIndexes(t, snap, unique...)
+		exec = NewExecutor(exec.client, NewCatalogHolder(snap), Options{})
+	}
 	coord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
 		Clock:        hlc.NewClock(nil, 0),
 		Decisions:    distributedtxn.NewMemoryDecisionStore(),
@@ -599,7 +604,8 @@ func TestClusterMergeConstraintsNotNullCheckUniqueFKAndGenerated(t *testing.T) {
 				parent_id INTEGER REFERENCES parents (id) ON DELETE SET NULL
 			)`,
 		},
-	})
+		{"children_sku", `CREATE TABLE children_sku (id INTEGER PRIMARY KEY)`},
+	}, uniqueIndex{"children", "/sku", "children_sku"})
 	pLeft, pRight := discoverTwoShardIntKeys(t, exec, coord, snap, "parents", 2)
 	cLeft, cRight := discoverTwoShardIntKeys(t, exec, coord, snap, "children", 3)
 	p1, p2, p3 := pLeft[0], pRight[0], pLeft[1]
@@ -731,6 +737,52 @@ func TestClusterMergeConstraintsNotNullCheckUniqueFKAndGenerated(t *testing.T) {
 	}
 	if note := wireRows(t, c.query(t, `SELECT parent_id FROM notes WHERE id = 1`)); len(note) != 1 || note[0][0] != "<NULL>" {
 		t.Fatalf("notes.parent_id after ON DELETE SET NULL = %v, want [[<NULL>]]", note)
+	}
+}
+
+// Each source row is finished before the next one starts. The expected codes
+// and rows are PostgreSQL 16's for the same statements.
+func TestClusterMergeRowOrder(t *testing.T) {
+	_, _, _, srv := newClusterMergeTestServer(t, []struct {
+		name string
+		ddl  string
+	}{
+		{"t", `CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER UNIQUE, v INTEGER CHECK (v < 100))`},
+		{"t_a", `CREATE TABLE t_a (id INTEGER PRIMARY KEY)`},
+	}, uniqueIndex{"t", "/a", "t_a"})
+	c := openSQLDiagnosticWireSession(t, srv)
+	wireRequireOK(t, c.query(t, `INSERT INTO t (id, a, v) VALUES (1, 1, 1), (2, 2, 2)`), 'I')
+	const start = "[[1 1 1] [2 2 2]]"
+	for _, tc := range []struct{ name, sql, code, rows string }{
+		{"expression before second change", `MERGE INTO t USING (VALUES (1, 1), (1, 0)) AS s(id, x) ON t.id = s.id
+			WHEN MATCHED THEN UPDATE SET v = 1 / s.x`, "22012", start},
+		{"unique value a later row gives up", `MERGE INTO t USING (VALUES (1, 2), (2, 1)) AS s(id, x) ON t.id = s.id
+			WHEN MATCHED THEN UPDATE SET a = s.x`, "23505", start},
+		{"check of the first row", `MERGE INTO t USING (VALUES (1, 500), (1, 0)) AS s(id, x) ON t.id = s.id
+			WHEN MATCHED THEN UPDATE SET v = s.x`, "23514", start},
+		{"unique value before a later check", `MERGE INTO t USING (VALUES (3, 1, 1), (4, 9, 500)) AS s(id, a, v) ON t.id = s.id
+			WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.a, s.v)`, "23505", start},
+		{"key a later row gives up", `MERGE INTO t USING (VALUES (3, 3, 1), (1, 3, 1)) AS s(id, a, v) ON t.id = s.id
+			WHEN MATCHED THEN UPDATE SET id = 5, a = 7
+			WHEN NOT MATCHED THEN INSERT VALUES (1, s.a, s.v)`, "23505", start},
+		{"unknown column", `MERGE INTO t USING (VALUES (9)) AS s(id) ON t.id = s.id
+			WHEN NOT MATCHED THEN INSERT (id, nope) VALUES (9, 1)`, "42703", start},
+		{"key an earlier row gave up", `MERGE INTO t USING (VALUES (1, 3, 1), (3, 3, 1)) AS s(id, a, v) ON t.id = s.id
+			WHEN MATCHED THEN UPDATE SET id = 5, a = 7
+			WHEN NOT MATCHED THEN INSERT VALUES (1, s.a, s.v)`, "", "[[1 3 1] [2 2 2] [5 7 1]]"},
+		{"unique value an earlier row gave up", `MERGE INTO t USING (VALUES (5, 0), (6, 7)) AS s(id, a) ON t.id = s.id
+			WHEN MATCHED THEN DELETE
+			WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.a, 4)`, "", "[[1 3 1] [2 2 2] [6 7 4]]"},
+	} {
+		got := c.query(t, tc.sql)
+		if tc.code == "" {
+			wireRequireOK(t, got, 'I')
+		} else if code := wireErrorSQLState(t, got); code != tc.code {
+			t.Errorf("%s: SQLSTATE %q, want %q", tc.name, code, tc.code)
+		}
+		if rows := fmt.Sprint(wireRows(t, c.query(t, `SELECT id, a, v FROM t ORDER BY id`))); rows != tc.rows {
+			t.Errorf("%s: rows %s, want %s", tc.name, rows, tc.rows)
+		}
 	}
 }
 
