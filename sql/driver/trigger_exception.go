@@ -30,7 +30,7 @@ func (f *triggerVMFrame) EndException(_ context.Context, failed bool) error {
 	return f.tx.EndTriggerException(failed)
 }
 
-func (f *triggerVMFrame) ExceptionState(err error) string { return ProcedureExceptionState(err) }
+func (f *triggerVMFrame) ExceptionState(err error) string { return procedureExceptionState(err) }
 
 // Keep marks separate from the parent statement's undo buffer. Rewind
 // append-only targets by row count. The fallback covers catalog mutations

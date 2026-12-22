@@ -103,8 +103,8 @@ type procedurePortal struct {
 // Logical payload threshold shared with prior exported portals.
 const cursorMemory = 1 << 20
 
-// CursorID identifies OPEN steps. Other statements use zero.
-func (p *Procedure) CursorID(index int) int {
+// cursorID identifies OPEN steps. Other statements use zero.
+func (p *Procedure) cursorID(index int) int {
 	if p.block == nil {
 		return 0
 	}
@@ -150,11 +150,11 @@ func (p *procedurePortal) Close() error {
 }
 
 // OpenCursor consumes rows and closes the source on every path.
-func (s *ProcedureCursors) OpenCursor(ctx context.Context, id int, columns []string, rows procedureRows) (err error) {
+func (s *ProcedureCursors) OpenCursor(ctx context.Context, id int, columns []string, rows ProcedureRows) (err error) {
 	return s.OpenCursorSchema(ctx, id, columns, rows, nil)
 }
 
-func (s *ProcedureCursors) OpenCursorSchema(ctx context.Context, id int, columns []string, rows procedureRows, schema []query.OutputColumn) (err error) {
+func (s *ProcedureCursors) OpenCursorSchema(ctx context.Context, id int, columns []string, rows ProcedureRows, schema []query.OutputColumn) (err error) {
 	var p *procedurePortal
 	defer func() {
 		if e := rows.Close(); e != nil {
@@ -281,7 +281,7 @@ func (p *procedurePortal) startSpool() error {
 	return nil
 }
 
-func (p *procedurePortal) appendRow(rows procedureRows, limit, metadata int64) error {
+func (p *procedurePortal) appendRow(rows ProcedureRows, limit, metadata int64) error {
 	columns := p.columns
 	// A single row wider than the prefix always goes to the spool. Stage
 	// directly in its decode buffer while OPEN still owns the writer.

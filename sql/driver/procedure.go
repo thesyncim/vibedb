@@ -103,7 +103,7 @@ func CompileProcedure(spec sqlfunc.FuncSpec) (*Procedure, error) {
 			return nil, err
 		}
 		for i, q := range p.sql {
-			if q.sql != "" && q.into != (p.block.IntoTargets(i).Count > 0 || p.CursorID(i) != 0) {
+			if q.sql != "" && q.into != (p.block.IntoTargets(i).Count > 0 || p.cursorID(i) != 0) {
 				return nil, &wasmFuncError{"0A000", "procedure query requires INTO"}
 			}
 		}
@@ -268,32 +268,15 @@ func missingProcedure(name string) error {
 	return &wasmFuncError{"42883", "procedure " + name + " does not exist"}
 }
 
+// procedureCall runs the statements of one prepared CALL on its connection.
 type procedureCall struct {
-	reader   *cursorColumns
-	pages    *localCursorPages
-	openID   int
-	literals []any
-	ProcedureCursors
-	inputs     [8]any
+	ProcedureRun[*stmt]
+	reader     *cursorColumns
+	pages      *localCursorPages
+	openID     int
 	conn       *conn
-	dynamic    *DynamicProcedure[*stmt]
 	catalog    *procedureCatalog
 	generation uint64
-	def        *Procedure
-	steps      []*stmt
-	bound      []any
-}
-
-func (call *procedureCall) close() {
-	if call.dynamic != nil {
-		_ = call.dynamic.Close()
-	}
-	for _, step := range call.steps {
-		if step == nil {
-			continue
-		}
-		_ = step.Close()
-	}
 }
 
 func (s *stmt) prepareCall(ctx context.Context) error {
@@ -318,42 +301,21 @@ func (s *stmt) prepareCall(ctx context.Context) error {
 	if def == nil || len(def.spec.Params) != len(call.Args) {
 		return missingProcedure(name)
 	}
-	if old := s.funcDDL.call; old != nil && !slices.Equal(old.def.spec.Params, def.spec.Params) {
-		return &wasmFuncError{"0A000", "cached CALL signature changed"}
+	if old := s.funcDDL.call; old != nil {
+		if !slices.Equal(old.Def.spec.Params, def.spec.Params) {
+			return &wasmFuncError{"0A000", "cached CALL signature changed"}
+		}
+		if old.Def == def {
+			old.generation = generation
+			return nil
+		}
 	}
-	if old := s.funcDDL.call; old != nil && old.def == def {
-		old.generation = generation
-		return nil
-	}
-	plan := &procedureCall{conn: s.conn, literals: def.PrepareInputs(call), def: def, catalog: r, generation: generation}
-	for _, q := range def.sql {
-		if q.sql == "" {
-			plan.steps = append(plan.steps, nil)
-			continue
-		}
-		step, err := s.conn.prepareContext(ctx, q.sql)
-		if err != nil {
-			plan.close()
-			return err
-		}
-		plan.steps = append(plan.steps, step)
-		if !q.into {
-			err = step.preflightExec(step.NumInput())
-		}
-		if err != nil {
-			plan.close()
-			return err
-		}
-		if step.params != len(q.order) {
-			plan.close()
-			return errors.New("invalid procedure parameter mapping")
-		}
-		if step.params > len(plan.bound) {
-			plan.bound = make([]any, step.params)
-		}
+	plan := &procedureCall{conn: s.conn, catalog: r, generation: generation}
+	if err := plan.Prepare(ctx, plan, def, call); err != nil {
+		return err
 	}
 	if old := s.funcDDL.call; old != nil {
-		old.close()
+		_ = old.Close()
 	}
 	s.funcDDL.call = plan
 	return nil
@@ -468,156 +430,108 @@ func (s *stmt) execCall(ctx context.Context, args []any, out *query.Exec) (drive
 	if err := s.prepareCall(ctx); err != nil {
 		return nil, err
 	}
-	call := s.funcDDL.call
-	defer clear(call.inputs[:])
-	if err := call.def.BindPreparedCallInto(ctx, s.tree.Call, args, &call.inputs, out, call.literals); err != nil {
+	call, c := s.funcDDL.call, s.conn
+	if err := call.Bind(args); err != nil {
 		return nil, err
 	}
-	if len(call.steps) == 0 {
-		return driver.RowsAffected(0), nil
-	}
-	c := s.conn
-	if err := c.requireDirectWriteAllowed(); err != nil {
-		return nil, err
-	}
-	var implicit driver.Tx
-	var memory *tempCatalog
-	var mark interface {
-		savepoint(string) error
-		rollbackToSavepoint(string) error
-		releaseSavepoint(string) error
-	}
-	// A NUL cannot occur in a SQL identifier. Duplicate native marks
-	// also shadow earlier marks through reverse lookup.
-	const name = "\x00vibedb_procedure"
-	if c.tx != nil {
-		mark = c.tx
-	} else if c.memory != nil && c.temps.inTx {
-		mark = c.temps
-	}
-	if mark == nil {
-		// A single statement already has atomic auto-commit. An outer
-		// transaction would copy the memory catalog just to execute one DML.
-		if len(call.steps) == 1 && !call.def.IsBlock() {
-			return driver.RowsAffected(0), call.execStep(ctx, 0, &call.inputs)
+	implicit := false
+	if len(call.Def.sql) != 0 {
+		if err := c.requireDirectWriteAllowed(); err != nil {
+			return nil, err
 		}
-		if c.memory != nil {
-			if err := c.usable(ctx); err != nil {
-				return nil, err
-			}
-			memory = c.temps
-			memory.beginMemoryTx(false)
-		} else {
-			tx, err := c.BeginTx(ctx, driver.TxOptions{})
-			if err != nil {
-				return nil, err
-			}
-			implicit = tx
+		implicit = c.tx == nil && (c.memory == nil || !c.temps.inTx)
+		if implicit && len(call.Def.sql) == 1 && !call.Def.IsBlock() {
+			// A single statement already has atomic auto-commit. An outer
+			// transaction would copy the memory catalog just to execute one DML.
+			return driver.RowsAffected(0), call.RunStep(ctx, 0)
 		}
-	} else if err := mark.savepoint(name); err != nil {
-		return nil, err
-	}
-	var err error
-	if call.def.IsBlock() {
-		defer call.ResetCursors()
-		if mark != nil {
+		if !implicit && call.Def.IsBlock() {
 			call.Registry = &c.portals
-			if c.portals.buffers == nil {
-				for _, param := range call.def.spec.Params {
-					if param.Type == "REFCURSOR" && param.Mode != "" {
-						c.borrowPortalBuffers()
-						break
-					}
-				}
+			if c.portals.buffers == nil && call.Def.exportsCursor() {
+				c.borrowPortalBuffers()
 			}
 			if c.memory != nil {
 				c.temps.portals = &c.portals
 			}
 		}
-		err = call.def.RunBlockInto(ctx, &call.inputs, call, out)
-	} else {
-		for j := range call.steps {
-			err = call.execStep(ctx, j, &call.inputs)
-			if err != nil {
-				break
-			}
-		}
 	}
-	if err == nil {
-		err = ctx.Err()
-	}
-	if memory != nil {
-		if err != nil {
-			memory.rollbackTx()
-		} else {
-			memory.commitTx()
-		}
-	} else if implicit != nil {
-		if err != nil {
-			return nil, errors.Join(err, implicit.Rollback())
-		}
-		err = implicit.Commit()
-	} else {
-		if err != nil {
-			err = errors.Join(err, mark.rollbackToSavepoint(name))
-		}
-		if release := mark.releaseSavepoint(name); release != nil {
-			// Release fails only for a missing mark or closed transaction.
-			err = errors.Join(err, release, mark.rollbackToSavepoint(name))
-		}
-	}
-	return driver.RowsAffected(0), err
+	return driver.RowsAffected(0), call.Execute(ctx, implicit, out)
 }
 
-func (call *procedureCall) execStep(ctx context.Context, index int, values *[8]any) error {
-	step := call.steps[index]
-	bound := call.def.BindStep(index, values, call.bound)
-	_, err := step.exec(ctx, bound)
-	clear(bound)
+func (p *Procedure) exportsCursor() bool {
+	return slices.ContainsFunc(p.spec.Params, func(param sqlfunc.ParamSpec) bool {
+		return param.Type == "REFCURSOR" && param.Mode != ""
+	})
+}
+
+func (call *procedureCall) ExecStep(ctx context.Context, step *stmt, args []any) error {
+	_, err := step.exec(ctx, args)
 	return err
 }
 
-func (call *procedureCall) ExecMutation(ctx context.Context, index int, locals []sqlfunc.Value) error {
-	if call.steps[index] == nil {
-		if call.dynamic == nil {
-			call.dynamic = new(DynamicProcedure[*stmt])
-		}
-		d := call.dynamic
-		if err := d.Bind(ctx, call.def, index, locals, call.inputs[:], call.conn.prepareDynamic); err != nil {
-			return err
-		}
-		if d.Into() {
-			if id := call.def.CursorID(index); id != 0 {
-				return d.Finish(call.openLocal(ctx, id, d.Step, d.Args), true)
-			}
-			r, err := d.Step.queryRows(ctx, d.Args)
-			if err == nil {
-				err = d.Fetch(locals, r.Columns(), (*procedureCursor)(r))
-			}
-			return d.Finish(err, true)
-		}
-		_, err := d.Step.exec(ctx, d.Args)
-		return d.Finish(err, true)
+func (call *procedureCall) QueryStep(ctx context.Context, step *stmt, args []any, cursor int) ([]string, ProcedureRows, error) {
+	if cursor != 0 {
+		return nil, nil, call.openLocal(ctx, cursor, step, args)
 	}
-	bound, err := call.def.BindLocals(index, locals, call.inputs[:], call.bound)
+	r, err := step.queryRows(ctx, args)
 	if err != nil {
+		return nil, nil, err
+	}
+	return r.Columns(), (*procedureCursor)(r), nil
+}
+
+func (call *procedureCall) ReusePlans() bool { return true }
+
+func (call *procedureCall) Begin(ctx context.Context, _ TxOptions) error {
+	c := call.conn
+	if c.memory == nil {
+		_, err := c.BeginTx(ctx, driver.TxOptions{})
 		return err
 	}
-	if call.def.StepInto(index) {
-		defer clear(bound)
-		if id := call.def.CursorID(index); id != 0 {
-			return call.openLocal(ctx, id, call.steps[index], bound)
-		}
-		r, err := call.steps[index].queryRows(ctx, bound)
-		if err != nil {
-			return err
-		}
-		return call.def.FetchInto(index, locals, r.Columns(), (*procedureCursor)(r))
+	if err := c.usable(ctx); err != nil {
+		return err
 	}
-	_, err = call.steps[index].exec(ctx, bound)
-	clear(bound)
-	return err
+	c.temps.beginMemoryTx(false)
+	return nil
 }
+
+func (call *procedureCall) Commit(context.Context) error {
+	if tx := call.conn.tx; tx != nil {
+		return tx.Commit()
+	}
+	call.conn.temps.commitTx()
+	return nil
+}
+
+func (call *procedureCall) Rollback(context.Context) error {
+	if tx := call.conn.tx; tx != nil {
+		return tx.Rollback()
+	}
+	call.conn.temps.rollbackTx()
+	return nil
+}
+
+func (call *procedureCall) marks() triggerSavepoint {
+	if tx := call.conn.tx; tx != nil {
+		return tx
+	}
+	return call.conn.temps
+}
+
+func (call *procedureCall) Savepoint(_ context.Context, name string) error {
+	return call.marks().savepoint(name)
+}
+
+func (call *procedureCall) RollbackTo(_ context.Context, name string) error {
+	return call.marks().rollbackToSavepoint(name)
+}
+
+func (call *procedureCall) ReleaseSavepoint(_ context.Context, name string) error {
+	return call.marks().releaseSavepoint(name)
+}
+
+// MarkFailed has nothing to do: a local mark is lost only with its transaction.
+func (call *procedureCall) MarkFailed() {}
 
 func procedureDDLName(tree *ast.Statement) (string, error) {
 	if tree != nil {
@@ -694,20 +608,9 @@ func applyProcedureDDL(tree *ast.Statement, name string, old *sqlfunc.FuncSpec) 
 	return nil, matches, nil
 }
 
-// BindCall converts arguments once and executes a scalar block, if present.
-// SQL routines leave values for BindStep on the caller's transaction.
-func (p *Procedure) BindCall(ctx context.Context, call *ast.CallStmt, args []any, values *[8]any) error {
-	return p.BindCallInto(ctx, call, args, values, nil)
-}
-
-// BindCallInto also captures any output row before the VM frame is released.
-func (p *Procedure) BindCallInto(ctx context.Context, call *ast.CallStmt, args []any, values *[8]any, out *query.Exec) error {
-	return p.BindPreparedCallInto(ctx, call, args, values, out, nil)
-}
-
-// PrepareInputs converts literal operands once. Invalid literals are left for
+// prepareInputs converts literal operands once. Invalid literals are left for
 // execution so errors surface at the same point as invalid bound parameters.
-func (p *Procedure) PrepareInputs(call *ast.CallStmt) []any {
+func (p *Procedure) prepareInputs(call *ast.CallStmt) []any {
 	if call == nil || len(call.Args) != len(p.spec.Params) {
 		return nil
 	}
@@ -728,8 +631,8 @@ func (p *Procedure) PrepareInputs(call *ast.CallStmt) []any {
 	return literals
 }
 
-// BindPreparedCallInto uses the immutable literals prepared for this CALL.
-func (p *Procedure) BindPreparedCallInto(ctx context.Context, call *ast.CallStmt, args []any, values *[8]any, out *query.Exec, literals []any) error {
+// bindCall converts the arguments and takes the literals prepared once.
+func (p *Procedure) bindCall(call *ast.CallStmt, args []any, values *[8]any, literals []any) error {
 	if call == nil || len(call.Args) != len(p.spec.Params) {
 		return missingProcedure(p.spec.Name)
 	}
@@ -751,27 +654,21 @@ func (p *Procedure) BindPreparedCallInto(ctx context.Context, call *ast.CallStmt
 		}
 		values[i] = v
 	}
-	if p.IsBlock() && len(p.sql) == 0 {
-		return p.RunBlockInto(ctx, values, nil, out)
-	}
 	return nil
 }
 
 // IsBlock reports whether control flow is determined by the PL/pgSQL VM.
 func (p *Procedure) IsBlock() bool { return p.block != nil }
 
-// RunBlock evaluates the procedure after entering the caller's transaction.
-func (p *Procedure) RunBlock(ctx context.Context, values *[8]any, executor sqlfunc.MutationExecutor) error {
-	return p.RunBlockInto(ctx, values, executor, nil)
-}
-
-// RunBlockInto also captures any output row before the VM frame is released.
-func (p *Procedure) RunBlockInto(ctx context.Context, values *[8]any, executor sqlfunc.MutationExecutor, out *query.Exec) error {
+// runBlock evaluates the procedure after entering the caller's transaction. It
+// also captures any output row before the VM frame is released. The executor
+// and its cursors are absent when the body has no statements.
+func (p *Procedure) runBlock(ctx context.Context, values *[8]any, executor sqlfunc.MutationExecutor, cursors *ProcedureCursors, out *query.Exec) error {
 	// Detach the frame for the duration of this invocation. Nested calls
 	// must never reuse the outer frame while its locals are live.
 	var sc *sqlFuncScratch
-	if call, ok := executor.(*procedureCall); ok && call.Registry != nil {
-		if b := call.Registry.buffers; b != nil && b.frame != nil {
+	if cursors != nil && cursors.Registry != nil {
+		if b := cursors.Registry.buffers; b != nil && b.frame != nil {
 			sc, b.frame = b.frame, nil
 			defer func() { b.frame = sc }()
 		}
@@ -805,8 +702,8 @@ func (p *Procedure) RunBlockInto(ctx context.Context, values *[8]any, executor s
 	if err := p.block.EvalProcedure(ctx, inputs[:len(p.spec.Params)], sc.eval, executor); err != nil {
 		return err
 	}
-	if len(p.outputs) > 0 {
-		if err := p.exportPortals(executor, inputs[:]); err != nil {
+	if cursors != nil && len(p.outputs) > 0 {
+		if err := p.exportPortals(cursors, inputs[:]); err != nil {
 			return err
 		}
 	}
@@ -816,12 +713,8 @@ func (p *Procedure) RunBlockInto(ctx context.Context, values *[8]any, executor s
 	return nil
 }
 
-// BindLocals binds the current VM frame. Materialize text because the VM
-// reuses its scratch arena after the call and a transaction may retain data.
-func (p *Procedure) BindLocals(index int, locals []sqlfunc.Value, inputs, bound []any) ([]any, error) {
-	return bindProcedureSlots(p.sql[index].order, locals, inputs, bound)
-}
-
+// bindProcedureSlots binds the current VM frame. Materialize text because the
+// VM reuses its scratch arena after the call and a transaction may retain data.
 func bindProcedureSlots(order []int, locals []sqlfunc.Value, inputs, bound []any) ([]any, error) {
 	bound = bound[:len(order)]
 	for i, slot := range order {
@@ -854,22 +747,6 @@ func bindProcedureSlots(order []int, locals []sqlfunc.Value, inputs, bound []any
 // Steps returns the number of ordered SQL mutations, zero for scalar blocks.
 func (p *Procedure) Steps() int { return len(p.sql) }
 
-// StepSQL returns the placeholder-normalized statement at index.
-func (p *Procedure) StepSQL(index int) string { return p.sql[index].sql }
-
-// StepParams returns the number of slots BindStep needs at index.
-func (p *Procedure) StepParams(index int) int { return len(p.sql[index].order) }
-
-// BindStep populates caller storage using the compiled placeholder order.
-func (p *Procedure) BindStep(index int, values *[8]any, bound []any) []any {
-	order := p.sql[index].order
-	bound = bound[:len(order)]
-	for i, n := range order {
-		bound[i] = values[n-1]
-	}
-	return bound
-}
-
 func procedureInputBox(inputs []any, v sqlfunc.Value) (any, bool) {
 	if v.Kind != sqlfunc.KindInt64 && v.Kind != sqlfunc.KindText && v.Kind != sqlfunc.KindFloat64 {
 		return nil, false
@@ -892,6 +769,3 @@ func procedureInputBox(inputs []any, v sqlfunc.Value) (any, bool) {
 	}
 	return nil, false
 }
-
-// StepInto reports whether a static statement assigns result columns.
-func (p *Procedure) StepInto(index int) bool { return p.sql[index].into }
