@@ -1,0 +1,129 @@
+package driver
+
+import (
+	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store/durable"
+	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
+)
+
+// fileInsert turns the VALUES rows of one INSERT into a file table's
+// documents and keys. Autocommit, explicit transactions, secondary-unique
+// upserts and captured mutations all resolve rows here.
+type fileInsert struct {
+	rows         InsertRows
+	statement    *query.DMLStatement
+	insert       *sqlast.InsertStmt
+	args         []any
+	primary      vibejson.CompiledPointer
+	primaries    []vibejson.CompiledPointer
+	maxKeyBytes  int
+	rawValidated bool
+	// storeChecksTypes says the store validates each document as it writes
+	// it, so a row that breaks no other rule is not validated twice.
+	storeChecksTypes bool
+	// documents and keys are statement arenas that hold every resolved row.
+	// Nil gives each row its own allocation, for rows that outlive them.
+	documents, keys *[]byte
+}
+
+func (f *fileInsert) row(row *sqlast.InsertRow) ([]byte, string, error) {
+	doc, err := f.encode(row)
+	if err != nil {
+		return nil, "", err
+	}
+	if doc, err = f.rows.rewrite(doc); err != nil {
+		return nil, "", err
+	}
+	if len(doc) > f.rows.maxBytes {
+		return nil, "", durable.ErrDocumentTooLarge
+	}
+	if f.storeChecksTypes {
+		err = f.rows.checkConstraints(doc)
+	} else {
+		err = f.rows.check(doc)
+	}
+	if err != nil {
+		return nil, "", f.refuse(doc, err)
+	}
+	key, err := f.key(doc)
+	if err != nil {
+		return nil, "", f.refuse(doc, err)
+	}
+	return doc, key, nil
+}
+
+// refuse returns the error for a row that failed a later rule than its
+// column types. A type or NOT NULL failure the store has yet to find comes
+// first.
+func (f *fileInsert) refuse(doc []byte, err error) error {
+	if f.storeChecksTypes {
+		if typeErr := validateDocument(f.rows.schema, doc, f.rows.maxBytes, f.rows.tape); typeErr != nil {
+			return typeErr
+		}
+	}
+	return err
+}
+
+func (f *fileInsert) encode(row *sqlast.InsertRow) ([]byte, error) {
+	meta, limit := f.rows.meta, f.rows.maxBytes
+	if len(f.insert.Columns) == 0 {
+		return operandDocument(f.statement, row.Values[0], f.args)
+	}
+	if len(row.Exprs) > 0 {
+		return encodeFlatInsertDocumentWithExprs(f.statement.SQL(), f.insert, row, f.args, limit, f.rows.env, meta)
+	}
+	var arena []byte
+	if f.documents != nil {
+		arena = *f.documents
+	}
+	start := len(arena)
+	arena, err := encodeFlatInsertDocumentInto(
+		arena, f.statement.InsertFlatFieldOrdinals(), f.statement.InsertFlatKeyJSONBytes(),
+		f.insert, row, f.args, limit, f.rawValidated, meta,
+	)
+	if f.documents != nil {
+		if err != nil {
+			*f.documents = arena[:start]
+			return nil, err
+		}
+		*f.documents = arena
+	}
+	if err != nil {
+		return nil, err
+	}
+	return arena[start:len(arena):len(arena)], nil
+}
+
+func (f *fileInsert) key(doc []byte) (string, error) {
+	if f.keys == nil {
+		var scratch [128]byte
+		buf, err := f.appendKey(scratch[:0], doc)
+		return string(buf), err
+	}
+	start := len(*f.keys)
+	buf, err := f.appendKey(*f.keys, doc)
+	if err != nil {
+		*f.keys = buf[:start]
+		return "", err
+	}
+	*f.keys = buf
+	return byteview.String(buf[start:]), nil
+}
+
+func (f *fileInsert) appendKey(dst, doc []byte) ([]byte, error) {
+	if len(f.primaries) <= 1 {
+		dst, _, err := appendDocumentKey(dst, doc, f.rows.meta.PrimaryKey, f.primary, f.maxKeyBytes)
+		return dst, err
+	}
+	start := len(dst)
+	for i, primary := range f.primaries {
+		var err error
+		dst, _, err = appendDocumentKey(dst, doc, f.rows.meta.PrimaryKeys[i], primary, f.maxKeyBytes-(len(dst)-start))
+		if err != nil {
+			return dst, err
+		}
+	}
+	return dst, nil
+}

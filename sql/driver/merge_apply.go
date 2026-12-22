@@ -5,11 +5,11 @@ import (
 
 	"errors"
 	"fmt"
-	vibejson "github.com/thesyncim/vibejson"
 	"strings"
 	"time"
 
-	"github.com/thesyncim/vibedb/ext"
+	vibejson "github.com/thesyncim/vibejson"
+
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -577,11 +577,7 @@ func (t *tx) applyMerge(
 	}
 	rewrite := hasTriggerActions(meta)
 	env := t.conn.exprEnv(&t.conn.seqSession)
-	var extMgr *ext.Manager
-	var customFuncs *wasmFuncRegistry
-	if t.conn.db != nil {
-		extMgr, customFuncs = t.conn.db.extensions, t.conn.db.wasmFuncs
-	}
+	inserts := newInsertRows(meta, state.schema, sqlast.InsertOverridingNone, env, limits.MaxDocumentBytes, &state.validationTape)
 
 	clear(t.staged)
 	staged := t.staged[:0]
@@ -643,17 +639,9 @@ func (t *tx) applyMerge(
 			}
 			a.doc = doc
 		case sqlast.TriggerInsert:
-			doc, err := applyColumnDefaultsAndIdentityOnly(a.doc, meta, limits.MaxDocumentBytes, sqlast.InsertOverridingNone, env)
+			doc, err := inserts.rewrite(a.doc)
 			if err != nil {
 				return nil, err
-			}
-			if doc, err = applyGeneratedColumnsWithRuntime(doc, meta, limits.MaxDocumentBytes, true, extMgr, customFuncs); err != nil {
-				return nil, err
-			}
-			if rewrite {
-				if doc, err = rewriteTriggerRow(meta, doc, false, limits.MaxDocumentBytes); err != nil {
-					return nil, err
-				}
 			}
 			a.doc = doc
 		}
@@ -788,6 +776,8 @@ func (c *conn) applyMergeTemp(
 		defer plan.close()
 		plan.triggerOwner = owner
 	}
+	inserts := newInsertRows(meta, staged.schema, sqlast.InsertOverridingNone, env, limits.MaxDocumentBytes, &c.insertTape)
+	inserts.image = &c.triggerScratch
 	var tape []vibejson.IndexEntry
 	var fired []mergeFired
 	var images [][]byte
@@ -828,13 +818,8 @@ func (c *conn) applyMergeTemp(
 				return nil, err
 			}
 		case sqlast.TriggerInsert:
-			if a.doc, err = applyColumnDefaultsAndIdentity(a.doc, meta, limits.MaxDocumentBytes, sqlast.InsertOverridingNone, env); err != nil {
+			if a.doc, err = inserts.rewrite(a.doc); err != nil {
 				return nil, err
-			}
-			if rewrite {
-				if a.doc, err = c.rewriteMemoryRow(meta, a.doc, nil, a.event, limits.MaxDocumentBytes); err != nil {
-					return nil, err
-				}
 			}
 		}
 		if err := validateDocument(staged.schema, a.doc, limits.MaxDocumentBytes, &tape); err != nil {

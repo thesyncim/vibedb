@@ -1,12 +1,17 @@
 package gateway
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/sql/driver"
 )
 
 // Rows of a table whose rules read the clock carry the statement's times to
@@ -67,6 +72,75 @@ func TestReplicatedConflictDefaultTravelsAsAValue(t *testing.T) {
 		_, program, ok := replication.OpenConflictValue(target.Batches[0].Mutations[0].Value)
 		if !ok || !strings.Contains(string(program), "41") {
 			t.Fatalf("program %q does not carry the default", program)
+		}
+	}
+}
+
+type timedIntents struct {
+	*countingParticipants
+	timed map[bool]int
+}
+
+func (p timedIntents) record(intents []distributedtxn.WriteIntent) {
+	for _, w := range intents {
+		p.timed[w.Times != nil]++
+	}
+}
+
+func (p timedIntents) CommitSingleGroup(ctx context.Context, groupID, txnID uint64, readTS, commitTS hlc.Timestamp, readKeys [][]byte, intents []distributedtxn.WriteIntent) error {
+	p.record(intents)
+	return p.countingParticipants.CommitSingleGroup(ctx, groupID, txnID, readTS, commitTS, readKeys, intents)
+}
+
+func (p timedIntents) CommitSingleGroupSpans(ctx context.Context, groupID, txnID uint64, readTS, commitTS hlc.Timestamp, readKeys [][]byte, spans distributedtxn.ReadSpanSet, intents []distributedtxn.WriteIntent) error {
+	p.record(intents)
+	return p.countingParticipants.CommitSingleGroupSpans(ctx, groupID, txnID, readTS, commitTS, readKeys, spans, intents)
+}
+
+func (p timedIntents) StageIntents(ctx context.Context, groupID, txnID uint64, readTS, commitTS hlc.Timestamp, intents []distributedtxn.WriteIntent) error {
+	p.record(intents)
+	return p.countingParticipants.StageIntents(ctx, groupID, txnID, readTS, commitTS, intents)
+}
+
+// The table access writer stamps rows whether or not a Get worked out their
+// shard first.
+func TestClusterTableAccessStampsStatementTimes(t *testing.T) {
+	ctx := t.Context()
+	for check, want := range map[string]bool{"n >= 0": false, "now() > '2000-01-01T00:00:00Z'::timestamptz": true} {
+		exec, snap := buildFKTestSnapshot(t, []struct {
+			name string
+			ddl  string
+		}{{"items", `CREATE TABLE items (id TEXT PRIMARY KEY, n INTEGER CHECK (` + check + `))`}}, false)
+		parts := timedIntents{&countingParticipants{ShardParticipantAdapter: NewShardParticipantAdapter(distributedtxn.NewMemoryParticipantStore())}, map[bool]int{}}
+		coord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
+			Clock: hlc.NewClock(nil, 0), Decisions: distributedtxn.NewMemoryDecisionStore(),
+			Participants: parts, Isolation: distributedtxn.IsolationSerializable,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := exec.BeginDistributedTxInto(ctx, coord, driver.TxOptions{}, new(DistributedTxWorkspace))
+		if err != nil {
+			t.Fatal(err)
+		}
+		table, err := newClusterTable(s.txn, snap, "items")
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys := [][]byte{itemKey(1), itemKey(2)}
+		if err := table.Get(ctx, keys, new(tableaccess.RowBatch), make([]bool, len(keys))); err != nil {
+			t.Fatal(err)
+		}
+		for i := 1; i <= 3; i++ { // the third row was not looked up
+			if err := table.Put(ctx, itemKey(i), itemDoc(i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := s.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if parts.timed[want] != 3 || parts.timed[!want] != 0 {
+			t.Errorf("CHECK (%s): timed rows = %v, want 3 with times=%v", check, parts.timed, want)
 		}
 	}
 }

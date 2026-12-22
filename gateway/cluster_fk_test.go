@@ -156,7 +156,7 @@ func TestClusterForeignKeyInteractiveRestrictCascadeAndSetNull(t *testing.T) {
 	wireRequireOK(t, c.query(t, `ROLLBACK`), 'I')
 }
 
-func buildFKTestSnapshot(t *testing.T, tableSpecs []struct {
+func buildFKTestSnapshot(t testing.TB, tableSpecs []struct {
 	name string
 	ddl  string
 }, singleShard bool) (*Executor, *Snapshot) {

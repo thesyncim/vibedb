@@ -2347,6 +2347,7 @@ func (s *postgresSession) execEphemeralInsert(
 
 	constraints := target.constraints
 	seqProv := driver.ExprEnv{Sequences: s.sequenceSession(), Clock: s.clock.current}
+	rows := constraints.InsertRows(insert.Overriding, seqProv, defaultClusterEphemeralDocBytes, nil)
 	var docs [][]byte
 	switch {
 	case len(insert.Columns) > 0:
@@ -2360,25 +2361,8 @@ func (s *postgresSession) execEphemeralInsert(
 			if rowErr != nil {
 				return nil, rowErr
 			}
-			if constraints != nil && constraints.HasDefaults() {
-				doc, rowErr = constraints.ApplyDefaultsWithIdentity(doc, defaultClusterEphemeralDocBytes, insert.Overriding, seqProv)
-				if rowErr != nil {
-					return nil, rowErr
-				}
-			}
-			doc, rowErr = vibejson.AppendCanonicalize(nil, doc)
-			if rowErr != nil {
+			if doc, rowErr = rows.Prepare(doc, false); rowErr != nil {
 				return nil, rowErr
-			}
-			if constraints != nil && constraints.HasSchema() {
-				if err := constraints.ValidateSchema(doc, defaultClusterEphemeralDocBytes); err != nil {
-					return nil, err
-				}
-			}
-			if constraints != nil && constraints.HasChecks() {
-				if err := constraints.ValidateCheck(doc, sqlClockFrom(ctx)); err != nil {
-					return nil, err
-				}
 			}
 			docs = append(docs, doc)
 		}
@@ -2391,25 +2375,8 @@ func (s *postgresSession) execEphemeralInsert(
 			if rowErr != nil {
 				return nil, rowErr
 			}
-			if constraints != nil && constraints.HasDefaults() {
-				doc, rowErr = constraints.ApplyDefaultsWithIdentity(doc, defaultClusterEphemeralDocBytes, insert.Overriding, seqProv)
-				if rowErr != nil {
-					return nil, rowErr
-				}
-			}
-			doc, rowErr = vibejson.AppendCanonicalize(nil, doc)
-			if rowErr != nil {
+			if doc, rowErr = rows.Prepare(doc, false); rowErr != nil {
 				return nil, rowErr
-			}
-			if constraints != nil && constraints.HasSchema() {
-				if err := constraints.ValidateSchema(doc, defaultClusterEphemeralDocBytes); err != nil {
-					return nil, err
-				}
-			}
-			if constraints != nil && constraints.HasChecks() {
-				if err := constraints.ValidateCheck(doc, sqlClockFrom(ctx)); err != nil {
-					return nil, err
-				}
 			}
 			docs = append(docs, doc)
 		}

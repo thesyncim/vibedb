@@ -1635,10 +1635,18 @@ func (c *conn) insertLocked(
 		c.flatInsertBuf = c.flatInsertBuf[:0]
 		flatBufPtr = &c.flatInsertBuf
 	}
-	var keyBufPtr *[]byte
-	if len(t.primaries) <= 1 {
-		c.insertKeyRaw = c.insertKeyRaw[:0]
-		keyBufPtr = &c.insertKeyRaw
+	c.insertKeyRaw = c.insertKeyRaw[:0]
+	inserts := fileInsert{
+		rows:      newInsertRows(t.meta, t.schema, tree.Overriding, c.exprEnv(&c.seqSession), limits.MaxDocumentBytes, &c.insertTape),
+		statement: statement, insert: tree, args: args,
+		primary: t.primary, primaries: t.primaries, maxKeyBytes: limits.MaxKeyBytes,
+		rawValidated: c.argsRawValidated, storeChecksTypes: !tree.HasConflictAction(),
+		documents: flatBufPtr, keys: &c.insertKeyRaw,
+	}
+	if inserts.rows.triggers {
+		// Trigger tables insert through a transaction, which runs the rows'
+		// AFTER actions.
+		return nil, errTriggerShape
 	}
 	defer c.resetInsertScratch(returning == nil, useSeen, dropSeen)
 	for i := range tree.Rows {
@@ -1647,28 +1655,9 @@ func (c *conn) insertLocked(
 				return nil, err
 			}
 		}
-		document, key, err := resolveInsertRowIntoWithKeyBuf(
-			flatBufPtr,
-			keyBufPtr,
-			statement, tree, &tree.Rows[i], args,
-			t.meta, t.primary, limits, c.exprEnv(&c.seqSession),
-			c.argsRawValidated,
-		)
-		if err == nil && len(t.primaries) > 1 {
-			key, err = tableDocumentKey(t, document, limits.MaxKeyBytes)
-		}
+		document, key, err := inserts.row(&tree.Rows[i])
 		if err != nil {
 			return nil, err
-		}
-		if err := validateCheckConstraints(t.meta, document, c.sqlClock()); err != nil {
-			return nil, err
-		}
-		if tree.HasConflictAction() {
-			if err := validateDocument(
-				t.schema, document, limits.MaxDocumentBytes, &c.insertTape,
-			); err != nil {
-				return nil, err
-			}
 		}
 		if seen != nil {
 			if _, duplicate := seen[key]; duplicate {
@@ -1683,10 +1672,10 @@ func (c *conn) insertLocked(
 						)
 					}
 				}
-				return nil, fmt.Errorf(
+				return nil, inserts.refuse(document, fmt.Errorf(
 					"%w: %q appears twice in one VALUES batch",
 					ErrDuplicatePrimaryKey, key,
-				)
+				))
 			}
 			seen[key] = struct{}{}
 		}
@@ -2599,107 +2588,6 @@ func (c *conn) resetColScratch() {
 func (c *conn) tableHasUpdateForeignKeysLocked(tableName string, t *table) bool {
 	return (t.meta != nil && len(t.meta.ForeignKeys) > 0) ||
 		c.db.hasReferencingForeignKeysLocked(tableName)
-}
-
-func resolveInsertRow(
-	statement *query.DMLStatement,
-	insert *sqlast.InsertStmt,
-	row *sqlast.InsertRow,
-	args []any,
-	meta *tableMeta,
-	primary vibejson.CompiledPointer,
-	limits durable.Options,
-	env ExprEnv,
-) ([]byte, string, error) {
-	return resolveInsertRowInto(nil, statement, insert, row, args, meta, primary, limits, env, false)
-}
-
-func resolveInsertRowInto(
-	bufPtr *[]byte,
-	statement *query.DMLStatement,
-	insert *sqlast.InsertStmt,
-	row *sqlast.InsertRow,
-	args []any,
-	meta *tableMeta,
-	primary vibejson.CompiledPointer,
-	limits durable.Options,
-	env ExprEnv,
-	rawValidated bool,
-) ([]byte, string, error) {
-	return resolveInsertRowIntoWithKeyBuf(
-		bufPtr, nil, statement, insert, row, args, meta, primary, limits, env, rawValidated,
-	)
-}
-
-func resolveInsertRowIntoWithKeyBuf(
-	bufPtr *[]byte,
-	keyBufPtr *[]byte,
-	statement *query.DMLStatement,
-	insert *sqlast.InsertStmt,
-	row *sqlast.InsertRow,
-	args []any,
-	meta *tableMeta,
-	primary vibejson.CompiledPointer,
-	limits durable.Options,
-	env ExprEnv,
-	rawValidated bool,
-) ([]byte, string, error) {
-	var document []byte
-	var err error
-	if len(insert.Columns) == 0 {
-		document, err = operandDocument(statement, row.Values[0], args)
-	} else if len(row.Exprs) > 0 {
-		document, err = encodeFlatInsertDocumentWithExprs(
-			statement.SQL(), insert, row, args, limits.MaxDocumentBytes, env, meta,
-		)
-	} else if bufPtr != nil {
-		start := len(*bufPtr)
-		var next []byte
-		next, err = encodeFlatInsertDocumentInto(
-			*bufPtr,
-			statement.InsertFlatFieldOrdinals(), statement.InsertFlatKeyJSONBytes(),
-			insert, row, args,
-			limits.MaxDocumentBytes,
-			rawValidated, meta,
-		)
-		if err != nil {
-			*bufPtr = next[:start]
-			return nil, "", err
-		}
-		*bufPtr = next
-		document = next[start:len(next):len(next)]
-	} else {
-		document, err = encodeFlatInsertDocumentInto(
-			nil,
-			statement.InsertFlatFieldOrdinals(), statement.InsertFlatKeyJSONBytes(),
-			insert, row, args,
-			limits.MaxDocumentBytes,
-			rawValidated, meta,
-		)
-	}
-	if err != nil {
-		return nil, "", err
-	}
-	document, err = applyColumnDefaultsAndIdentity(
-		document, meta, limits.MaxDocumentBytes, insert.Overriding, env,
-	)
-	if err != nil {
-		return nil, "", err
-	}
-	if len(document) > limits.MaxDocumentBytes {
-		return nil, "", durable.ErrDocumentTooLarge
-	}
-	if keyBufPtr != nil {
-		var key string
-		*keyBufPtr, key, err = appendDocumentKey(
-			*keyBufPtr, document, meta.PrimaryKey, primary, limits.MaxKeyBytes,
-		)
-		return document, key, err
-	}
-	key, err := documentKey(
-		document, meta.PrimaryKey, primary, limits.MaxKeyBytes,
-	)
-	return document, key, err
 }
 
 type flatInsertDocument struct {

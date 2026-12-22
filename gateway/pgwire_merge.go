@@ -1719,6 +1719,7 @@ func evaluateClusterMerge(
 	pkPointers, _, maxDocBytes := tableMetaFromSnapshot(snap, table)
 	constraints := snap.declaredTableConstraints(table)
 	rowActions := constraints.HasRowActions()
+	inserts := constraints.InsertRows(sqlast.InsertOverridingNone, env, maxDocBytes, nil)
 	schema := snap.declaredTableSchema(table)
 	hasOutgoingFKs := len(constraints.ForeignKeys()) != 0
 	hasReferencingFKs := len(snap.referencingForeignKeys(table)) != 0
@@ -1976,31 +1977,8 @@ func evaluateClusterMerge(
 				if insErr != nil {
 					return nil, insErr
 				}
-				if constraints.HasDefaults() {
-					doc, insErr = constraints.ApplyDefaultsWithIdentity(doc, maxDocBytes, sqlast.InsertOverridingNone, env)
-					if insErr != nil {
-						return nil, insErr
-					}
-				}
-				if rowActions {
-					if doc, insErr = constraints.BeforeRow(doc, sqlast.TriggerInsert, maxDocBytes); insErr != nil {
-						return nil, insErr
-					}
-				}
-				doc, insErr = vibejson.AppendCanonicalize(nil, doc)
-				if insErr != nil {
+				if doc, insErr = inserts.Prepare(doc, false); insErr != nil {
 					return nil, insErr
-				}
-				if len(doc) > maxDocBytes {
-					return nil, durable.ErrDocumentTooLarge
-				}
-				if err := validateClusterDocumentSchema(schema, doc); err != nil {
-					return nil, err
-				}
-				if constraints.HasChecks() {
-					if err := constraints.ValidateCheck(doc, sqlClockFrom(ctx)); err != nil {
-						return nil, err
-					}
 				}
 				pkOrderedKey, pkKey, pkErr := extractDistributedPrimaryKey(doc, pkPointers)
 				if pkErr != nil {

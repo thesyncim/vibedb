@@ -1576,6 +1576,16 @@ func (t *tx) execMutationCore(
 		if len(tree.Rows) > 1 && len(tree.Columns) > 0 && cap(work.batch) == 0 {
 			work.batch = make([]byte, 0, min(len(tree.Rows)*128, 32<<10))
 		}
+		inserts := fileInsert{
+			rows:      newInsertRows(txTableMeta, state.schema, tree.Overriding, t.conn.exprEnv(&t.conn.seqSession), limits.MaxDocumentBytes, &state.validationTape),
+			statement: statement, insert: tree, args: args,
+			primary: state.primary, maxKeyBytes: limits.MaxKeyBytes,
+			rawValidated: t.conn.argsRawValidated,
+			documents:    &work.batch, keys: &work.keys,
+		}
+		if state.incarnation != nil {
+			inserts.primaries = state.incarnation.primaries
+		}
 		for i := range tree.Rows {
 			if cancellable {
 				if err := contextCheckpoint(ctx); err != nil {
@@ -1583,41 +1593,8 @@ func (t *tx) execMutationCore(
 					return nil, err
 				}
 			}
-			keyStart := len(work.keys)
-			document, key, err := resolveInsertRowIntoWithKeyBuf(
-				&work.batch, &work.keys,
-				statement, tree, &tree.Rows[i], args,
-				txTableMeta, state.primary, limits, t.conn.exprEnv(&t.conn.seqSession),
-				t.conn.argsRawValidated,
-			)
+			document, key, err := inserts.row(&tree.Rows[i])
 			if err != nil {
-				return nil, err
-			}
-			// The flat encoder appends the first primary-key component. Keep
-			// every component in the transaction's key arena so fan-out inserts
-			// sharing a prefix do not collide in pending or durable storage.
-			if tab := state.incarnation; tab != nil && len(tab.primaries) > 1 {
-				for j := 1; j < len(tab.primaries); j++ {
-					work.keys, _, err = appendDocumentKey(work.keys, document, tab.meta.PrimaryKeys[j], tab.primaries[j], limits.MaxKeyBytes-(len(work.keys)-keyStart))
-					if err != nil {
-						return nil, err
-					}
-				}
-				key = byteview.String(work.keys[keyStart:])
-			}
-			if actionMeta != nil {
-				document, err = rewriteTriggerRow(actionMeta, document, false, limits.MaxDocumentBytes)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if err := validateAfterBeforeRow(txTableMeta, document, t.conn.sqlClock()); err != nil {
-				return nil, err
-			}
-			if err := validateDocument(
-				state.schema, document, limits.MaxDocumentBytes,
-				&state.validationTape,
-			); err != nil {
 				return nil, err
 			}
 			if len(key) > limits.MaxBatchBytes-candidateBytes ||
