@@ -332,6 +332,8 @@ type postgresSession struct {
 	readPolicy  shardservice.ReadPolicy
 	staleness   time.Duration
 	lockTimeout time.Duration
+	// mutationReads keeps reads on the leader, as a write's own reads are.
+	mutationReads bool
 	// memory is the current statement's reservation against the node query
 	// share; active between beginStatement and endStatement when the process
 	// installed a node memory ledger.
@@ -1969,6 +1971,9 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		// always routes ReadStrong to the shard leader even when the session
 		// uses follower or stale reads.
 		profile.ReadPolicy, profile.Staleness = s.readPolicy, s.staleness
+	}
+	if s.mutationReads {
+		profile.ReadPolicy = profile.mutationReadPolicy()
 	}
 	profile.MaxConcurrency = min(profile.MaxConcurrency, 16)
 	profile.WorkMemBytes, profile.TempFileLimitBytes = max(s.intermediate, -1), max(s.tempFileLimit, -1)

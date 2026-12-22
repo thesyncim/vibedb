@@ -64,9 +64,14 @@ func startLiveRF3BundleShardGroup(
 		keyRange: spec.keyRange,
 	}
 
+	// A WAL takes its full size on disk when it is created, three to a group,
+	// and a materialized view starts a group each time it is filled.
+	const spare = 8 << 20
 	walOpts := raftstore.Options{
-		MaxFileBytes: 256 << 20, MaxRecordBytes: raftstore.DefaultMaxRecordBytes,
-		MaxRecords: 4096, MaxEntries: 16384, MaxLiveBytes: raftstore.DefaultMaxLiveBytes,
+		MaxFileBytes: int64(raftstore.HeaderBytes+raftstore.MaxSnapshotBaseRecordBytes+
+			raftstore.MinimumReadyRecordBytes) + raftstore.MinimumReadyLiveBytes + spare,
+		MaxRecordBytes: raftstore.MinimumReadyRecordBytes, MaxRecords: 16384,
+		MaxEntries: raftstore.MaxReadyEntries + 16384, MaxLiveBytes: raftstore.MinimumReadyLiveBytes + spare,
 	}
 	authority := sqldriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: 5, ProtectionEpoch: 7, OwnershipEpoch: 11,

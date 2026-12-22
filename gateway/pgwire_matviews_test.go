@@ -1033,6 +1033,14 @@ func TestLiveRF3MaterializedViewBatchChunkingAndDistributedTxnOnlyBackend(t *tes
 		t.Fatalf("SELECT * FROM mv_all_orders columns = %v, want 4 declared columns without %q", cols, clusterMatViewRowIDColumn)
 	}
 
+	// A temporary table hides orders from this session, not from the view.
+	wireRequireOK(t, c.query(t, `CREATE TEMP TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, cat TEXT, amount INTEGER)`), 'I')
+	wireRequireOK(t, c.query(t, `REFRESH MATERIALIZED VIEW mv_all_orders`), 'I')
+	if got := wireRows(t, c.query(t, `SELECT COUNT(*) FROM mv_all_orders`)); len(got) != 1 || got[0][0] != strconv.Itoa(totalRows) {
+		t.Fatalf("mv_all_orders count after REFRESH = %v, want [[%d]]", got, totalRows)
+	}
+	wireRequireOK(t, c.query(t, `DROP TABLE orders`), 'I')
+
 	// Also test local scalar materialized view (no base tables) + REFRESH.
 	wireRequireOK(t, c.query(t, `CREATE MATERIALIZED VIEW mv_const (k, v) AS SELECT 42, 'hello'`), 'I')
 	constRows := wireRows(t, c.query(t, `SELECT k, v FROM mv_const`))
