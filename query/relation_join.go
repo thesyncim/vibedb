@@ -295,7 +295,7 @@ func (s *Statement) prepareRelationJoin(
 					s.text, ref.Query, 0, s.cteCatalog(),
 					argBase+ref.Query.ParamBase,
 					s.parameterTypeHints,
-					unknownOutputPrepareMode{preserveDocument: s.preserveDocumentUnknown},
+					s.childPrepareMode(s.preserveDocumentUnknown, false),
 				)
 			}
 			if err != nil {

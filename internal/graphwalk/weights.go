@@ -6,6 +6,9 @@ import "encoding/binary"
 // improve the tie break. Signed comparisons also stop on invalid weights
 // with bit 63 set so the scalar decoder can report them.
 func skipWeightsScalar(data []byte, bound int64, stride int) int {
+	if stride < 64 || stride > len(data) {
+		return 0
+	}
 	i := 0
 	for len(data)-i >= stride {
 		b := data[i : i+64]

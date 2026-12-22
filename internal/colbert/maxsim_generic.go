@@ -215,6 +215,8 @@ func maxSim2BitStridedScalar(qPlanes []byte, qMeta []Q2Meta, dPlanes []byte, dMe
 		qHi := qPlanes[qBase : qBase+planeBytes]
 		qLo := qPlanes[qBase+planeBytes : qBase+tokBytes]
 		qm := qMeta[qi]
+		qmOffDim := dimF * qm.Offset
+		qmSum := qm.Scale * qm.SumCode
 		best := float32(-math.MaxFloat32)
 		for dj := 0; dj < nD; dj++ {
 			dBase := dj * tokBytes
@@ -225,7 +227,8 @@ func maxSim2BitStridedScalar(qPlanes []byte, qMeta []Q2Meta, dPlanes []byte, dMe
 			lh := popAndBytesScalar(qLo, dHi)
 			ll := popAndBytesScalar(qLo, dLo)
 			intDot := (hh << 2) + ((hl + lh) << 1) + ll
-			s := reconstruct2BitDot(dimF, qm, dMeta[dj], intDot)
+			dm := dMeta[dj]
+			s := qmOffDim*dm.Offset + qm.Offset*(dm.Scale*dm.SumCode) + dm.Offset*qmSum + qm.Scale*dm.Scale*float32(intDot)
 			if s > best {
 				best = s
 			}

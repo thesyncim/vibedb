@@ -287,7 +287,7 @@ func TestTransactionInsertSelectStagesExactNativeRecordSize(t *testing.T) {
 	var account insertSelectStageAccount
 	staged, err := tx.stageInsertSelect(
 		ctx, prepared.statement.mutation, nil, state,
-		prepared.statement.insertSource, nil, &account, nil, nil,
+		prepared.statement.insertSource, nil, &account, nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -314,7 +314,7 @@ func TestTransactionInsertSelectStagesExactNativeRecordSize(t *testing.T) {
 	_, err = session.conn.tx.stageInsertSelect(
 		ctx, prepared.statement.mutation, nil,
 		session.conn.tx.tables["publication_tx_target"],
-		prepared.statement.insertSource, nil, &below, nil, nil,
+		prepared.statement.insertSource, nil, &below, nil,
 	)
 	var intermediate *query.IntermediateBudgetError
 	if !errors.As(err, &intermediate) || intermediate.Bytes != exact ||
@@ -619,7 +619,7 @@ func probeInsertSelectReturningBudget(
 		var account insertSelectStageAccount
 		staged, err := tx.stageInsertSelect(
 			ctx, prepared.statement.mutation, nil, state,
-			prepared.statement.insertSource, nil, &account, nil, nil,
+			prepared.statement.insertSource, nil, &account, nil,
 		)
 		if err != nil {
 			tb.Fatal(err)

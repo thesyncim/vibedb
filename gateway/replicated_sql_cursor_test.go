@@ -373,7 +373,10 @@ func TestReplicatedSQLCursorReplicaLossRestartsStatement(t *testing.T) {
 // same sort runs when the limit is lifted.
 func TestReplicatedSQLCursorCarriesSessionSpillLimits(t *testing.T) {
 	h := newLiveRF3MultiShardHarness(t)
-	seedCursorRows(t, h, 600)
+	// Compact OrderedPages slab rows (#1218) fit 600 rows (~300/shard) inside
+	// 64 KiB work_mem; 1,200 rows reliably cross 64 KiB per shard and spill.
+	const rows = 1200
+	seedCursorRows(t, h, rows)
 	ctx, err := serviceauthz.WithAuthority(t.Context(), h.userAuth)
 	if err != nil {
 		t.Fatal(err)
@@ -388,7 +391,7 @@ func TestReplicatedSQLCursorCarriesSessionSpillLimits(t *testing.T) {
 	}
 	profile.TempFileLimitBytes = -1
 	res, err := h.executor.queryWithProfile(ctx, q, profile)
-	if err != nil || res.Rows.Len() != 600 {
+	if err != nil || res.Rows.Len() != rows {
 		t.Fatalf("unlimited spill: %v rows, %v", res, err)
 	}
 }

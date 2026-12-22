@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -17,7 +16,6 @@ import (
 // An upsert's updated row carries its OLD image.
 type memoryTriggerRow struct {
 	doc, old []byte
-	event    sqlast.TriggerEvent
 }
 
 func (c *conn) execUpdateTemp(
