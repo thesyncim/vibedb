@@ -1079,3 +1079,17 @@ func TestPlanEvacuationConstraintRefusalStaysBlocked(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanMovesStuckReplicaFirst(t *testing.T) {
+	for _, kind := range []gateway.ScalingKind{gateway.ScalingScaleOut, gateway.ScalingRebalance} {
+		fixture := newPlacementFixture(t, 1)
+		for index := range fixture.demands {
+			fixture.demands[index].Stuck = fixture.demands[index].ReplicaOrdinal == 2
+		}
+		request := placementRequest(kind, 4)
+		plan, err := Plan(PlacementInput{Snapshot: fixture.snapshot, Nodes: fixture.nodes, Request: request, Demands: fixture.demands})
+		if err != nil || len(plan.Moves) != 1 || plan.Moves[0].ReplicaOrdinal != 2 {
+			t.Fatalf("kind %v: plan = %+v err = %v, want the stuck replica to move", kind, plan, err)
+		}
+	}
+}

@@ -22,6 +22,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
+	"go.etcd.io/raft/v3/tracker"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -386,6 +387,11 @@ func AppendResponse(dst []byte, observation Observation) ([]byte, error) {
 	if observation.Progress.FlowPaused {
 		b[235] = 1
 	}
+	progressState := slices.Index(progressStates[:], observation.Progress.State)
+	if progressState < 0 {
+		return dst[:start], ErrControl
+	}
+	b[236] = byte(progressState)
 	binary.BigEndian.PutUint64(b[240:248], observation.Progress.Match)
 	binary.BigEndian.PutUint64(b[248:256], observation.Progress.Next)
 	binary.BigEndian.PutUint64(b[256:264], observation.Progress.PendingSnapshot)
@@ -399,10 +405,15 @@ func AppendResponse(dst []byte, observation Observation) ([]byte, error) {
 	return dst, nil
 }
 
+// progressStates encodes a leader's view of one member. The first entry is an
+// observation without progress.
+var progressStates = [...]string{"", tracker.StateProbe.String(),
+	tracker.StateReplicate.String(), tracker.StateSnapshot.String()}
+
 func OpenResponse(raw []byte) (Observation, error) {
 	if len(raw) < responseHeaderBytes || len(raw) > MaxResponseBytes ||
 		!bytes.Equal(raw[:8], responseMagic[:]) || raw[8] != 1 || raw[9] > 1 ||
-		!allZero(raw[10:16]) || !allZero(raw[152:168]) || !allZero(raw[236:240]) ||
+		!allZero(raw[10:16]) || !allZero(raw[152:168]) || int(raw[236]) >= len(progressStates) || !allZero(raw[237:240]) ||
 		!allZero(raw[276:280]) {
 		return Observation{}, ErrControl
 	}
@@ -432,6 +443,7 @@ func OpenResponse(raw []byte) (Observation, error) {
 	observation.Progress.Learner = raw[233] == 1
 	observation.Progress.RecentActive = raw[234] == 1
 	observation.Progress.FlowPaused = raw[235] == 1
+	observation.Progress.State = progressStates[raw[236]]
 	observation.Progress.Match = binary.BigEndian.Uint64(raw[240:248])
 	observation.Progress.Next = binary.BigEndian.Uint64(raw[248:256])
 	observation.Progress.PendingSnapshot = binary.BigEndian.Uint64(raw[256:264])

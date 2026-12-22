@@ -99,6 +99,10 @@ type ReplicaDemand struct {
 	// different from a missing observation: a cold, non-empty allocation must
 	// carry its measured storage and migration bytes.
 	KnownEmpty bool
+	// Stuck reports that the group's leader no longer holds the log this
+	// replica needs. Replacing it repairs the group, so it moves before any
+	// other replica and needs no capacity improvement.
+	Stuck bool
 }
 
 // PlacementInput is one immutable planning cut. Nodes may include durable
@@ -282,6 +286,7 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 			candidates = append(candidates, placementCandidate{
 				route: route, replica: replica, ordinal: uint8(ordinal),
 				demand: demand, migrationBytes: migration, demandOK: evidenceOK,
+				stuck: demandByKey[demandKey{group: route.Group, ordinal: uint8(ordinal)}].Stuck,
 			})
 		}
 	}
@@ -605,6 +610,7 @@ type placementCandidate struct {
 	demand          autosplit.CapacityVector
 	migrationBytes  uint64
 	demandOK        bool
+	stuck           bool
 	sourceNode      int
 	sourceOK        bool
 	initialPressure uint64
@@ -1061,6 +1067,12 @@ func initialSourcePressure(candidate placementCandidate, nodes []gateway.NodeRec
 }
 
 func compareCandidates(left, right placementCandidate, kind gateway.ScalingKind) int {
+	if left.stuck != right.stuck {
+		if left.stuck {
+			return -1
+		}
+		return 1
+	}
 	if kind == gateway.ScalingRebalance {
 		if order := cmp.Compare(right.initialRelief, left.initialRelief); order != 0 {
 			return order
@@ -1225,7 +1237,7 @@ func chooseTarget(
 		objective := max(sourceAfter, targetPressure)
 		before := max(sourceCurrent, pressureWithReservation(*node, target, state))
 		freshScaleOut := request.Kind == gateway.ScalingScaleOut && freshScaleOutTargets[target]
-		if request.Kind == gateway.ScalingRebalance || request.Kind == gateway.ScalingScaleOut && !freshScaleOut {
+		if !candidate.stuck && (request.Kind == gateway.ScalingRebalance || request.Kind == gateway.ScalingScaleOut && !freshScaleOut) {
 			threshold := max(request.HysteresisPPM, policy.MinImprovementPPM)
 			if !strictImprovement(before, objective, threshold) {
 				if firstNoImprovement.Code == "" {
