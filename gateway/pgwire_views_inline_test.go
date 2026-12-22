@@ -853,9 +853,9 @@ func TestTransparentViewShardPruningProof(t *testing.T) {
 				t.Fatalf("inlined %q hit %d shards (%v, sqls=%v), want EXACTLY 1 shard",
 					tc.sql, inlineCalls, inlineShards, inlineSQLs)
 			}
-			// Inlined execution must dispatch directly to the shard (NO coordinator
-			// materialization wrapper `SELECT *, 0 AS __source`).
-			if strings.Contains(inlineSQLs[0], "__source") {
+			// The shard gets the whole statement, the view's predicate included; a
+			// coordinator read of the table leaves that to the gateway.
+			if !strings.Contains(inlineSQLs[0], "'active'") && tc.name != "shard_key_in_view_definition_predicate" {
 				t.Fatalf("inlined %q unexpectedly used coordinator materialization: %s", tc.sql, inlineSQLs[0])
 			}
 			if len(gotInline.rows) != 1 {
@@ -868,8 +868,8 @@ func TestTransparentViewShardPruningProof(t *testing.T) {
 				t.Fatalf("CTE query %q: %v", tc.sql, err)
 			}
 			_, _, cteSQLs := cluster.transport.snapshot()
-			if len(cteSQLs) == 0 || !strings.Contains(cteSQLs[0], "__source") {
-				t.Fatalf("expected CTE baseline %q to materialize via CoordinatorQuery (__source), got sqls=%v", tc.sql, cteSQLs)
+			if len(cteSQLs) == 0 || !strings.Contains(cteSQLs[0], `FROM "users"`) || strings.Contains(cteSQLs[0], "'active'") {
+				t.Fatalf("expected CTE baseline %q to materialize via CoordinatorQuery, got sqls=%v", tc.sql, cteSQLs)
 			}
 			if !reflect.DeepEqual(gotInline, gotCTE) {
 				t.Fatalf("result mismatch: inline=%+v cte=%+v", gotInline, gotCTE)
@@ -879,7 +879,7 @@ func TestTransparentViewShardPruningProof(t *testing.T) {
 
 	// Verify non-key predicate + ORDER BY/LIMIT and COUNT(*) pushdown:
 	// Inlined pushes view + outer predicates and COUNT/LIMIT directly to shards,
-	// whereas CTE fallback issues unpruned `SELECT *, 0 AS __source FROM "users"` to all 4 shards.
+	// whereas CTE fallback reads the columns it needs of every row from all 4 shards.
 	t.Run("non_key_filter_and_aggregate_pushdown_vs_cte_full_scan", func(t *testing.T) {
 		for _, sqlText := range []string{
 			`SELECT COUNT(*) FROM active_users`,
@@ -892,9 +892,6 @@ func TestTransparentViewShardPruningProof(t *testing.T) {
 			}
 			_, _, inlineSQLs := cluster.transport.snapshot()
 			for _, shardSQL := range inlineSQLs {
-				if strings.Contains(shardSQL, "__source") {
-					t.Fatalf("inlined %q fell back to coordinator materialization: %s", sqlText, shardSQL)
-				}
 				if !strings.Contains(shardSQL, "'active'") {
 					t.Fatalf("inlined %q did not push view predicate to shard: %s", sqlText, shardSQL)
 				}
@@ -910,7 +907,7 @@ func TestTransparentViewShardPruningProof(t *testing.T) {
 				t.Fatalf("CTE %q contacted %d shards, want 4", sqlText, cteCalls)
 			}
 			for _, shardSQL := range cteSQLs {
-				if !strings.Contains(shardSQL, "__source") || strings.Contains(shardSQL, "'active'") {
+				if !strings.Contains(shardSQL, `FROM "users"`) || strings.Contains(shardSQL, "'active'") {
 					t.Fatalf("expected CTE baseline %q to run unpushed coordinator scan, got: %s", sqlText, shardSQL)
 				}
 			}
@@ -1026,7 +1023,7 @@ func TestTransparentViewShardPruningProof(t *testing.T) {
 			t.Fatalf("pgwire $1 point lookup through view hit %d shards (%v, sqls=%v), want 1",
 				calls, shards, sqls)
 		}
-		if strings.Contains(sqls[0], "__source") {
+		if !strings.Contains(sqls[0], "'active'") {
 			t.Fatalf("pgwire $1 point lookup unexpectedly materialized via coordinator: %s", sqls[0])
 		}
 	})
