@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -418,6 +419,7 @@ type workloadTracker struct {
 
 	mu              sync.Mutex
 	errorCounts     map[string]uint64
+	unknownErrors   map[string]string // first text of each category no fault explains
 	committedRing   [soakRecentTransferRingSize]string
 	committedCursor int
 	abortedRing     [soakRecentAbortedRingSize]string
@@ -438,6 +440,7 @@ func newWorkloadTracker(cfg SoakConfig, customers []CustomerRecord, accounts []A
 		accounts:             accounts,
 		customerLogicalBytes: custBytes,
 		errorCounts:          make(map[string]uint64, 24),
+		unknownErrors:        make(map[string]string),
 	}
 	t.logicalDataBytesCount.Store(custBytes + acctBytes)
 	return t
@@ -470,6 +473,35 @@ func (t *workloadTracker) recordError(category string) {
 	t.mu.Lock()
 	t.errorCounts[category]++
 	t.mu.Unlock()
+}
+
+// recordFailure counts err and keeps the first text of every category that the
+// injected faults and write conflicts do not explain. Those fail the soak.
+func (t *workloadTracker) recordFailure(category string, err error) {
+	t.recordError(category)
+	if classifySoakErrorKind(err) == errClassOther {
+		t.recordUnknown(category, err.Error())
+	}
+}
+
+func (t *workloadTracker) recordUnknown(category, text string) {
+	t.mu.Lock()
+	if _, ok := t.unknownErrors[category]; !ok {
+		t.unknownErrors[category] = text
+	}
+	t.mu.Unlock()
+}
+
+// unknownFailures describes every unexplained category, in name order.
+func (t *workloadTracker) unknownFailures() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]string, 0, len(t.unknownErrors))
+	for category, text := range t.unknownErrors {
+		out = append(out, fmt.Sprintf("%d operations failed as %s, first: %s", t.errorCounts[category], category, text))
+	}
+	slices.Sort(out)
+	return out
 }
 
 func (t *workloadTracker) recordCommittedTransfer(transferID string) {
@@ -715,13 +747,13 @@ func (r *SoakRunner) execWorkerTransfer(
 			tracker.recordError("disk_full_53100")
 		} else {
 			tracker.abortedTransient.Add(1)
-			tracker.recordError(classifySoakError(err))
+			tracker.recordFailure(classifySoakError(err), err)
 		}
 		tracker.recordAbortedTransfer(op.TransferID)
 	default:
 		// Ambiguous outcome during failover/crash/timeout: reconcile via immutable ledger_entries.
 		tracker.ambiguousChecked.Add(1)
-		tracker.recordError(scopedSoakErrorKey(errScopeAmbiguous, err))
+		tracker.recordFailure(scopedSoakErrorKey(errScopeAmbiguous, err), err)
 		r.reconcileAmbiguousTransfer(ctx, op.TransferID, tracker)
 	}
 }
@@ -763,11 +795,12 @@ func (r *SoakRunner) execWorkerPointRead(ctx context.Context, rng *rand.Rand, nu
 	}
 	tracker.recordOp(soakOpPointRead, latency)
 	if err != nil {
-		tracker.recordError(scopedSoakErrorKey(errScopePointRead, err))
+		tracker.recordFailure(scopedSoakErrorKey(errScopePointRead, err), err)
 		return
 	}
 	if !found || acct.Balance < 0 {
 		tracker.recordError("point_read_anomaly")
+		tracker.recordUnknown("point_read_anomaly", fmt.Sprintf("account %s: found=%t balance=%d", acctID, found, acct.Balance))
 	}
 }
 
@@ -789,7 +822,7 @@ func (r *SoakRunner) execWorkerSecondaryIndexRead(ctx context.Context, rng *rand
 	}
 	tracker.recordOp(soakOpSecondaryIndexRead, latency)
 	if err != nil {
-		tracker.recordError(scopedSoakErrorKey(errScopeSecondaryIndex, err))
+		tracker.recordFailure(scopedSoakErrorKey(errScopeSecondaryIndex, err), err)
 	}
 }
 
@@ -805,7 +838,7 @@ func (r *SoakRunner) execWorkerRangeScan(ctx context.Context, rng *rand.Rand, tr
 	}
 	tracker.recordOp(soakOpRangeScan, latency)
 	if err != nil {
-		tracker.recordError(scopedSoakErrorKey(errScopeRangeScan, err))
+		tracker.recordFailure(scopedSoakErrorKey(errScopeRangeScan, err), err)
 	}
 }
 
@@ -858,7 +891,7 @@ func (r *SoakRunner) execWorkerBatchCustomerUpdate(
 			tracker.recordError("batch_update_disk_full_53100")
 			return
 		}
-		tracker.recordError(scopedSoakErrorKey(errScopeBatchUpdate, err))
+		tracker.recordFailure(scopedSoakErrorKey(errScopeBatchUpdate, err), err)
 	}
 }
 

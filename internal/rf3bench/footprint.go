@@ -27,6 +27,8 @@ type DiskFootprintSample struct {
 	TotalBytes           uint64 `json:"total_bytes"`
 	AllocatedBytes       uint64 `json:"allocated_bytes"`
 	VJCBytes             uint64 `json:"vjc_bytes"`
+	VJCFiles             int    `json:"vjc_files"`
+	LargestVJCBytes      uint64 `json:"largest_vjc_bytes"`
 	RecoveryJournalBytes uint64 `json:"recovery_journal_bytes"`
 	RaftWALBytes         uint64 `json:"raft_wal_bytes"`
 	CheckpointBytes      uint64 `json:"checkpoint_bytes"`
@@ -62,6 +64,8 @@ func MeasureClusterDiskFootprint(roots ...string) (DiskFootprintSample, error) {
 			sample.RecoveryJournalBytes += apparent
 		case strings.HasSuffix(name, ".vjc"):
 			sample.VJCBytes += apparent
+			sample.VJCFiles++
+			sample.LargestVJCBytes = max(sample.LargestVJCBytes, apparent)
 		case (strings.HasPrefix(name, "segment-") && strings.HasSuffix(name, ".dat")) ||
 			strings.HasSuffix(name, ".wal"):
 			sample.RaftWALBytes += apparent

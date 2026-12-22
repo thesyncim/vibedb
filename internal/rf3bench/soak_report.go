@@ -28,6 +28,8 @@ type ResourceSample struct {
 	DiskBytes            uint64  `json:"disk_bytes"`
 	DiskAllocatedBytes   uint64  `json:"disk_allocated_bytes"`
 	VJCBytes             uint64  `json:"vjc_bytes"`
+	VJCFiles             int     `json:"vjc_files"`
+	LargestVJCBytes      uint64  `json:"largest_vjc_bytes"`
 	RecoveryJournalBytes uint64  `json:"recovery_journal_bytes"`
 	RaftWALBytes         uint64  `json:"raft_wal_bytes"`
 	CheckpointBytes      uint64  `json:"checkpoint_bytes"`
@@ -191,6 +193,8 @@ func captureResourceSample(started time.Time, tracker *workloadTracker, cluster 
 		DiskBytes:            disk.TotalBytes,
 		DiskAllocatedBytes:   disk.AllocatedBytes,
 		VJCBytes:             disk.VJCBytes,
+		VJCFiles:             disk.VJCFiles,
+		LargestVJCBytes:      disk.LargestVJCBytes,
 		RecoveryJournalBytes: disk.RecoveryJournalBytes,
 		RaftWALBytes:         disk.RaftWALBytes,
 		CheckpointBytes:      disk.CheckpointBytes,
@@ -566,6 +570,20 @@ func RenderSoakReportMarkdown(w io.Writer, report *SoakReport) error {
 		bytesToMiB(disk.FinalVJCBytes), bytesToMiB(disk.FinalRecoveryJournalBytes),
 		bytesToMiB(disk.FinalRaftWALBytes), bytesToMiB(disk.FinalCheckpointBytes),
 		bytesToMiB(disk.FinalSnapshotBytes))
+
+	fmt.Fprintf(&b, "| Elapsed (s) | Ops | Ranges | Disk (MiB) | Allocated (MiB) | `.vjc` (MiB) | `.vjc` files | Largest `.vjc` (MiB) | WAL (MiB) | WAL segments |\n")
+	fmt.Fprintf(&b, "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+	step := max(len(report.ResourceSamples)/16, 1)
+	for i, sample := range report.ResourceSamples {
+		if i%step != 0 && i != len(report.ResourceSamples)-1 {
+			continue
+		}
+		fmt.Fprintf(&b, "| %d | %d | %d | %.2f | %.2f | %.2f | %d | %.2f | %.2f | %d |\n",
+			sample.ElapsedMS/1000, sample.CommittedOps, sample.ActiveRanges, bytesToMiB(sample.DiskBytes),
+			bytesToMiB(sample.DiskAllocatedBytes), bytesToMiB(sample.VJCBytes), sample.VJCFiles,
+			bytesToMiB(sample.LargestVJCBytes), bytesToMiB(sample.RaftWALBytes), sample.WALSegmentCount)
+	}
+	fmt.Fprintf(&b, "\n")
 
 	enospc := report.ENOSPCSurvivability
 	fmt.Fprintf(&b, "## ENOSPC & Torn-WAL Durability Survivability\n\n")

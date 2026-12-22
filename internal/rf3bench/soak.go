@@ -491,6 +491,8 @@ func (r *SoakRunner) Run(ctx context.Context) (*SoakReport, error) {
 		report.FailureReasons = append(report.FailureReasons, diskEval.Reasons...)
 	}
 
+	report.FailureReasons = append(report.FailureReasons, tracker.unknownFailures()...)
+
 	report.ENOSPCSurvivability = summarizeENOSPCSurvivability(
 		report.FaultEvents,
 		r.cluster.DiskGuardStats(),
