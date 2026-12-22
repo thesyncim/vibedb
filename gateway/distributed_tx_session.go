@@ -1170,105 +1170,18 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 	}, nil
 }
 
+// collectSelectPhysicalTables lists the stored tables that tree reads, in any
+// clause, each once and those of its own FROM first.
 func collectSelectPhysicalTables(tree *sqlast.SelectStmt) []string {
-	if tree == nil {
-		return nil
-	}
 	var tables []string
-	seen := make(map[string]struct{})
-	var walk func(s *sqlast.SelectStmt, ctes map[string]struct{})
-	walk = func(s *sqlast.SelectStmt, ctes map[string]struct{}) {
-		if s == nil {
-			return
-		}
-		localCTEs := ctes
-		if s.With != nil && len(s.With.CTEs) > 0 {
-			localCTEs = make(map[string]struct{}, len(ctes)+len(s.With.CTEs))
-			for k := range ctes {
-				localCTEs[k] = struct{}{}
-			}
-			for i := range s.With.CTEs {
-				walk(s.With.CTEs[i].Query, localCTEs)
-				localCTEs[s.With.CTEs[i].Name] = struct{}{}
-			}
-		}
-		if s.Set != nil && s.Set.Root != nil {
-			var walkSet func(n *sqlast.SetExpr)
-			walkSet = func(n *sqlast.SetExpr) {
-				if n == nil {
-					return
-				}
-				if n.Select != nil {
-					walk(n.Select, localCTEs)
-				}
-				if n.First != nil {
-					walk(n.First, localCTEs)
-				}
-				if n.Table != nil && n.Table.Ref.Query != nil {
-					walk(n.Table.Ref.Query, localCTEs)
-				}
-				walkSet(n.Left)
-				walkSet(n.Right)
-				walkSet(n.Child)
-			}
-			walkSet(s.Set.Root)
-		}
-		var walkExpr func(e *sqlast.Expr)
-		var walkScalar func(se *sqlast.ScalarExpr)
-		walkScalar = func(se *sqlast.ScalarExpr) {
-			if se == nil {
-				return
-			}
-			walkScalar(se.Left)
-			walkScalar(se.Right)
-			walkScalar(se.Else)
-			for i := range se.Whens {
-				walkExpr(se.Whens[i].Predicate)
-				walkScalar(se.Whens[i].Match)
-				walkScalar(se.Whens[i].Result)
-			}
-		}
-		walkExpr = func(e *sqlast.Expr) {
-			if e == nil {
-				return
-			}
-			if e.Subquery != nil {
-				walk(e.Subquery, localCTEs)
-			}
-			walkScalar(e.ScalarLeft)
-			walkScalar(e.ScalarRight)
-			for _, kid := range e.Kids {
-				walkExpr(kid)
-			}
-		}
+	_ = sqlast.WalkSelectStatements(tree, func(s *sqlast.SelectStmt) error {
 		for i := range s.From {
-			rel := &s.From[i]
-			switch rel.Kind {
-			case sqlast.RelationTable:
-				if _, isCTE := localCTEs[rel.Name]; isCTE {
-					continue
-				}
-				if _, dup := seen[rel.Name]; !dup {
-					seen[rel.Name] = struct{}{}
-					tables = append(tables, rel.Name)
-				}
-			case sqlast.RelationDerived:
-				walk(rel.Query, localCTEs)
-			}
-			if rel.On != nil {
-				walkExpr(rel.On.Expr)
+			if ref := &s.From[i]; ref.Kind == sqlast.RelationTable && !slices.Contains(tables, ref.Name) {
+				tables = append(tables, ref.Name)
 			}
 		}
-		walkExpr(s.Where)
-		walkExpr(s.Having)
-		for i := range s.Columns {
-			walkScalar(s.Columns[i].Scalar)
-		}
-		for i := range s.OrderBy {
-			walkScalar(s.OrderBy[i].Scalar)
-		}
-	}
-	walk(tree, nil)
+		return nil
+	})
 	return tables
 }
 
