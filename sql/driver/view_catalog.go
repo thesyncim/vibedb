@@ -336,97 +336,15 @@ func selectReferencesCatalogView(
 	return exists
 }
 
-func firstCatalogViewReference(
-	tree *sqlast.SelectStmt,
-	views map[string]*viewMeta,
-) (string, int, bool) {
-	if tree == nil {
-		return "", 0, false
-	}
-	if tree.Set != nil {
-		return firstSetCatalogViewReference(tree.Set.Root, views)
-	}
-	if tree.With != nil {
-		for i := range tree.With.CTEs {
-			if name, pos, exists := firstCatalogViewReference(
-				tree.With.CTEs[i].Query, views,
-			); exists {
-				return name, pos, true
-			}
+func firstCatalogViewReference(tree *sqlast.SelectStmt, views map[string]*viewMeta) (name string, pos int, exists bool) {
+	exists = sqlast.AnyTable(tree, func(ref *sqlast.TableRef) bool {
+		if _, exists := views[ref.Name]; !exists {
+			return false
 		}
-	}
-	for i := range tree.From {
-		reference := &tree.From[i]
-		switch reference.Kind {
-		case sqlast.RelationTable:
-			if _, exists := views[reference.Name]; exists {
-				return reference.Name, reference.Pos, true
-			}
-		case sqlast.RelationDerived:
-			if name, pos, exists := firstCatalogViewReference(
-				reference.Query, views,
-			); exists {
-				return name, pos, true
-			}
-		}
-		if reference.On != nil {
-			if name, pos, exists := firstExprCatalogViewReference(
-				reference.On.Expr, views,
-			); exists {
-				return name, pos, true
-			}
-		}
-	}
-	if name, pos, exists := firstExprCatalogViewReference(tree.Where, views); exists {
-		return name, pos, true
-	}
-	return firstExprCatalogViewReference(tree.Having, views)
-}
-
-func firstSetCatalogViewReference(
-	expression *sqlast.SetExpr,
-	views map[string]*viewMeta,
-) (string, int, bool) {
-	if expression == nil {
-		return "", 0, false
-	}
-	switch expression.Kind {
-	case sqlast.SetSelectExpr, sqlast.SetTableExpr:
-		return firstCatalogViewReference(expression.Select, views)
-	case sqlast.SetBinaryExpr:
-		if name, pos, exists := firstSetCatalogViewReference(
-			expression.Left, views,
-		); exists {
-			return name, pos, true
-		}
-		return firstSetCatalogViewReference(expression.Right, views)
-	case sqlast.SetGroupExpr:
-		return firstSetCatalogViewReference(expression.Child, views)
-	default:
-		return "", 0, false
-	}
-}
-
-func firstExprCatalogViewReference(
-	expression *sqlast.Expr,
-	views map[string]*viewMeta,
-) (string, int, bool) {
-	if expression == nil {
-		return "", 0, false
-	}
-	if name, pos, exists := firstCatalogViewReference(
-		expression.Subquery, views,
-	); exists {
-		return name, pos, true
-	}
-	for i := range expression.Kids {
-		if name, pos, exists := firstExprCatalogViewReference(
-			expression.Kids[i], views,
-		); exists {
-			return name, pos, true
-		}
-	}
-	return "", 0, false
+		name, pos = ref.Name, ref.Pos
+		return true
+	})
+	return name, pos, exists
 }
 
 func rejectUnexpandedDMLViewReferences(

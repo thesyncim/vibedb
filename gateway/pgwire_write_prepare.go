@@ -58,19 +58,15 @@ func (s *postgresSession) prepareWrite(
 		return nil, sqlast.NewFeatureNotSupportedError(text, 0, "RF3 PostgreSQL supports INSERT, UPDATE and DELETE")
 	}
 	if s.backend != nil {
+		var filter *sqlast.SelectStmt
 		switch parsed.Kind {
 		case sqlast.KindUpdate:
-			if parsed.Update != nil && parsed.Update.Filter != nil {
-				if err := s.backend.viewRegistry().checkMatViewDependencies(parsed.Update.Filter); err != nil {
-					return nil, err
-				}
-			}
+			filter = parsed.Update.Filter
 		case sqlast.KindDelete:
-			if parsed.Delete != nil && parsed.Delete.Filter != nil {
-				if err := s.backend.viewRegistry().checkMatViewDependencies(parsed.Delete.Filter); err != nil {
-					return nil, err
-				}
-			}
+			filter = parsed.Delete.Filter
+		}
+		if err := s.backend.viewRegistry().checkViews(filter); err != nil {
+			return nil, err
 		}
 	}
 	requireDistributedTx := false
@@ -94,24 +90,20 @@ func (s *postgresSession) prepareWrite(
 		if extractErr != nil {
 			return nil, sqlast.NewFeatureNotSupportedError(text, 0, "RF3 PostgreSQL INSERT ... SELECT source could not be extracted")
 		}
-		if s.backend != nil {
-			expanded, changed, expErr := s.backend.viewRegistry().expandViewAndMatViewSQL(insertSelectSQL, parsed.Insert.Source)
-			if expErr != nil {
-				return nil, expErr
+		expanded, viewed, err := s.expandViews(parsed.Insert.Source)
+		if err != nil {
+			return nil, err
+		}
+		if viewed {
+			var source sqlast.Statement
+			if err := new(sqlast.Parser).ParseStatement(&source, expanded); err != nil {
+				return nil, err
 			}
-			if changed {
-				s.usedViews = true
-				var expParser sqlast.Parser
-				var expStmt sqlast.Statement
-				if parseErr := expParser.ParseStatement(&expStmt, expanded); parseErr == nil && expStmt.Kind == sqlast.KindSelect && expStmt.Select != nil {
-					if idx := strings.Index(text[parsed.Insert.SourcePos:], insertSelectSQL); idx >= 0 {
-						start := parsed.Insert.SourcePos + idx
-						text = text[:start] + expanded + text[start+len(insertSelectSQL):]
-					}
-					insertSelectSQL = expanded
-					parsed.Insert.Source = expStmt.Select
-				}
+			if idx := strings.Index(text[parsed.Insert.SourcePos:], insertSelectSQL); idx >= 0 {
+				start := parsed.Insert.SourcePos + idx
+				text = text[:start] + expanded + text[start+len(insertSelectSQL):]
 			}
+			insertSelectSQL, parsed.Insert.Source = expanded, source.Select
 		}
 		insertOnConflictDoNothing = parsed.Insert.OnConflictDoNothing
 		if len(parsed.Insert.Columns) > 0 {

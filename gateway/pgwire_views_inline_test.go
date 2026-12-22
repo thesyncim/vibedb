@@ -274,15 +274,46 @@ func newFourShardUsersCluster(tb testing.TB, rowCount int) *viewTestCluster {
 	}
 }
 
-func newViewTestBackend(executor *Executor, inline bool) *PostgreSQLBackend {
-	backend := &PostgreSQLBackend{
+func newViewTestBackend(executor *Executor) *PostgreSQLBackend {
+	return &PostgreSQLBackend{
 		Executor: executor,
 		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {
 			return serviceauthz.Authority{Node: rafttransport.NodeID{1}, Generation: 1}, nil
 		},
 	}
-	backend.viewRegistry().inlineTransparent = inline
-	return backend
+}
+
+// cteViewSession reads views the way PostgreSQL defines them: every view is a
+// WITH query in front of the statement. It is the oracle for expansion.
+type cteViewSession struct {
+	pgwire.BackendSession
+	with string
+}
+
+func newCTEViewSession(session pgwire.BackendSession, ddls ...string) cteViewSession {
+	views := make([]string, len(ddls))
+	for i, ddl := range ddls {
+		name, body, _ := strings.Cut(strings.TrimPrefix(ddl, "CREATE VIEW "), " AS ")
+		views[i] = name + " AS (" + body + ")"
+	}
+	return cteViewSession{BackendSession: session, with: "WITH " + strings.Join(views, ", ") + " "}
+}
+
+func (s cteViewSession) Prepare(ctx context.Context, text string) (pgwire.BackendStatement, error) {
+	if query, ok := strings.CutPrefix(text, "EXPLAIN "); ok {
+		return s.BackendSession.Prepare(ctx, "EXPLAIN "+s.with+query)
+	}
+	return s.BackendSession.Prepare(ctx, s.with+text)
+}
+
+// expandViewText expands the views that a statement's text names.
+func expandViewText(text string, expand func(*sqlast.SelectStmt) (string, bool, error)) (string, bool, error) {
+	parsed, err := sqlast.ParseStatement(text)
+	if err != nil {
+		return "", false, err
+	}
+	expanded, viewed, err := expand(parsed.Select)
+	return explainPrefix(parsed) + expanded, viewed, err
 }
 
 func createViewsOnSession(tb testing.TB, session pgwire.BackendSession, ddls ...string) {
@@ -417,202 +448,121 @@ func TestTransparentViewInlineRewriteUnit(t *testing.T) {
 		},
 	}
 
-	shouldInline := []struct {
-		name           string
-		sql            string
-		wantSubstrings []string
-	}{
-		{
-			name: "point_lookup_explicit_view",
-			sql:  `SELECT id, name FROM active_users WHERE id = 42`,
-			wantSubstrings: []string{
-				`FROM "users" AS "active_users"`,
-				`("active_users"."status" = 'active')`,
-				`AND (id = 42)`,
-			},
-		},
-		{
-			name: "select_star_explicit_view_expands_columns",
-			sql:  `SELECT * FROM active_users WHERE id = 42`,
-			wantSubstrings: []string{
-				`SELECT "active_users"."id", "active_users"."name", "active_users"."tenant_id", "active_users"."status", "active_users"."tier" FROM "users" AS "active_users"`,
-				`AND (id = 42)`,
-			},
-		},
-		{
-			name: "select_star_wildcard_view_keeps_star",
-			sql:  `SELECT * FROM all_users WHERE id = 42`,
-			wantSubstrings: []string{
-				`SELECT * FROM "users" AS "all_users"`,
-				`("all_users"."status" = 'active')`,
-				`AND (id = 42)`,
-			},
-		},
-		{
-			name: "or_precedence_with_alias",
-			sql:  `SELECT a.id FROM or_users AS a WHERE a.status = 'x' OR a.tier = 'gold'`,
-			wantSubstrings: []string{
-				`FROM "users" AS "a"`,
-				`(("a"."status" = 'active') OR ("a"."status" = 'x'))`,
-				`AND (a.status = 'x' OR a.tier = 'gold')`,
-			},
-		},
-		{
-			name: "view_internal_alias_remapped_to_outer_alias",
-			sql:  `SELECT x.id, x.name FROM aliased_source_view x WHERE x.tier = 'gold'`,
-			wantSubstrings: []string{
-				`FROM "users" AS "x"`,
-				`("x"."status" = 'active')`,
-				`AND (x.tier = 'gold')`,
-			},
-		},
-		{
-			name: "nested_2_level_transparent_view",
-			sql:  `SELECT id, name FROM active_gold WHERE id = 42`,
-			wantSubstrings: []string{
-				`FROM "users" AS "active_gold"`,
-				`("active_gold"."status" = 'active')`,
-				`("active_gold"."tier" = 'gold')`,
-				`AND (id = 42)`,
-			},
-		},
-		{
-			name: "nested_3_level_transparent_view_no_outer_where",
-			sql:  `SELECT * FROM tier3_view ORDER BY id LIMIT 3`,
-			wantSubstrings: []string{
-				`SELECT "tier3_view"."id" FROM "users" AS "tier3_view" WHERE`,
-				`("tier3_view"."status" = 'active')`,
-				`("tier3_view"."tier" = 'gold')`,
-				`("tier3_view"."id" > 10)`,
-				`ORDER BY id LIMIT 3`,
-			},
-		},
-		{
-			name: "parameterized_query_preserves_placeholders",
-			sql:  `SELECT id, name FROM active_users WHERE id = ? AND tier = ?`,
-			wantSubstrings: []string{
-				`FROM "users" AS "active_users"`,
-				`AND (id = ? AND tier = ?)`,
-			},
-		},
-		{
-			name: "explain_and_analyze_preserved",
-			sql:  `EXPLAIN ANALYZE SELECT id, name FROM active_users WHERE id = 42`,
-			wantSubstrings: []string{
-				`EXPLAIN ANALYZE SELECT id, name FROM "users" AS "active_users"`,
-				`AND (id = 42)`,
-			},
-		},
-		{
-			name: "as_of_system_time_without_outer_where",
-			sql:  `SELECT id FROM active_users AS OF SYSTEM TIME '-5s' ORDER BY id LIMIT 2`,
-			wantSubstrings: []string{
-				`FROM "users" AS "active_users" AS OF SYSTEM TIME '-5s' WHERE`,
-				`ORDER BY id LIMIT 2`,
-			},
-		},
-		{
-			name: "as_of_system_time_with_outer_where",
-			sql:  `SELECT id FROM active_users AS OF SYSTEM TIME '-5s' WHERE id = 42`,
-			wantSubstrings: []string{
-				`FROM "users" AS "active_users" AS OF SYSTEM TIME '-5s' WHERE`,
-				`AND (id = 42)`,
-			},
-		},
-		{
-			name: "trailing_line_comments_safe",
-			sql:  "SELECT id FROM active_users WHERE id = 42 -- keep comment",
-			wantSubstrings: []string{
-				`FROM "users" AS "active_users"`,
-				`AND (id = 42) -- keep comment`,
-			},
-		},
-		{
-			name: "trailing_line_comment_no_outer_where",
-			sql:  "SELECT id FROM active_users -- keep comment",
-			wantSubstrings: []string{
-				`FROM "users" AS "active_users" WHERE`,
-				`-- keep comment`,
-			},
-		},
-		{
-			name: "string_literal_with_clause_keywords_in_where",
-			sql:  `SELECT id FROM active_users WHERE name = 'ORDER BY GROUP LIMIT' ORDER BY id LIMIT 1`,
-			wantSubstrings: []string{
-				`AND (name = 'ORDER BY GROUP LIMIT') ORDER BY id LIMIT 1`,
-			},
-		},
-		{
-			name: "select_star_on_renamed_view_preserves_aliases",
-			sql:  `SELECT * FROM renamed_view`,
-			wantSubstrings: []string{
-				`SELECT "renamed_view"."id" AS "uid", "renamed_view"."name" AS "uname" FROM "users" AS "renamed_view" WHERE`,
-			},
-		},
-	}
-
-	for _, tc := range shouldInline {
-		t.Run("inline/"+tc.name, func(t *testing.T) {
-			expanded, changed := reg.expandViewSQL(tc.sql)
-			if !changed {
-				t.Fatalf("expandViewSQL(%q) changed=false, want true", tc.sql)
+	for _, tc := range []struct{ name, sql, want string }{
+		{"point_lookup_explicit_view",
+			`SELECT id, name FROM active_users WHERE id = 42`,
+			`SELECT "id", "name" FROM "users" WHERE "status" = 'active' AND "id" = 42`},
+		{"select_star_explicit_view_expands_columns",
+			`SELECT * FROM active_users WHERE id = 42`,
+			`SELECT "id", "name", "tenant_id", "status", "tier" FROM "users" WHERE "status" = 'active' AND "id" = 42`},
+		{"select_star_wildcard_view_keeps_star",
+			`SELECT * FROM all_users WHERE id = 42`,
+			`SELECT * FROM "users" WHERE "status" = 'active' AND "id" = 42`},
+		{"or_precedence_with_alias",
+			`SELECT a.id FROM or_users AS a WHERE a.status = 'x' OR a.tier = 'gold'`,
+			`SELECT "id" FROM "users" WHERE ("status" = 'active' OR "status" = 'x') AND ("status" = 'x' OR "tier" = 'gold')`},
+		{"view_internal_alias_remapped_to_outer_alias",
+			`SELECT x.id, x.name FROM aliased_source_view x WHERE x.tier = 'gold'`,
+			`SELECT "id", "name" FROM "users" WHERE "status" = 'active' AND "tier" = 'gold'`},
+		{"nested_2_level_transparent_view",
+			`SELECT id, name FROM active_gold WHERE id = 42`,
+			`SELECT "id", "name" FROM "users" WHERE "status" = 'active' AND "tier" = 'gold' AND "id" = 42`},
+		{"nested_3_level_transparent_view_no_outer_where",
+			`SELECT * FROM tier3_view ORDER BY id LIMIT 3`,
+			`SELECT "id" FROM "users" WHERE "status" = 'active' AND "tier" = 'gold' AND "id" > 10 ORDER BY "users"."id" LIMIT 3`},
+		{"parameterized_query_preserves_placeholders",
+			`SELECT id, name FROM active_users WHERE id = ? AND tier = ?`,
+			`SELECT "id", "name" FROM "users" WHERE "status" = 'active' AND "id" = ? AND "tier" = ?`},
+		{"explain_and_analyze_preserved",
+			`EXPLAIN ANALYZE SELECT id, name FROM active_users WHERE id = 42`,
+			`EXPLAIN ANALYZE SELECT "id", "name" FROM "users" WHERE "status" = 'active' AND "id" = 42`},
+		{"as_of_system_time_without_outer_where",
+			`SELECT id FROM active_users AS OF SYSTEM TIME '-5s' ORDER BY id LIMIT 2`,
+			`SELECT "id" FROM "users" AS OF SYSTEM TIME '-5s' WHERE "status" = 'active' ORDER BY "users"."id" LIMIT 2`},
+		{"as_of_system_time_with_outer_where",
+			`SELECT id FROM active_users AS OF SYSTEM TIME '-5s' WHERE id = 42`,
+			`SELECT "id" FROM "users" AS OF SYSTEM TIME '-5s' WHERE "status" = 'active' AND "id" = 42`},
+		{"trailing_line_comments_safe",
+			"SELECT id FROM active_users WHERE id = 42 -- keep comment",
+			`SELECT "id" FROM "users" WHERE "status" = 'active' AND "id" = 42`},
+		{"trailing_line_comment_no_outer_where",
+			"SELECT id FROM active_users -- keep comment",
+			`SELECT "id" FROM "users" WHERE "status" = 'active'`},
+		{"string_literal_with_clause_keywords_in_where",
+			`SELECT id FROM active_users WHERE name = 'ORDER BY GROUP LIMIT' ORDER BY id LIMIT 1`,
+			`SELECT "id" FROM "users" WHERE "status" = 'active' AND "name" = 'ORDER BY GROUP LIMIT' ORDER BY "users"."id" LIMIT 1`},
+		{"select_star_on_renamed_view_preserves_aliases",
+			`SELECT * FROM renamed_view`,
+			`SELECT "id" AS "uid", "name" AS "uname" FROM "users" WHERE "status" = 'active'`},
+		{"grouped_view",
+			`SELECT tenant_id, cnt FROM grouped_view`,
+			`SELECT "grouped_view"."tenant_id", "grouped_view"."cnt" FROM (SELECT "tenant_id", count(*) AS "cnt" FROM "users" GROUP BY "users"."tenant_id") AS "grouped_view"`},
+		{"limited_view",
+			`SELECT id FROM limited_view`,
+			`SELECT "limited_view"."id" FROM (SELECT "id", "name" FROM "users" ORDER BY "users"."id" LIMIT 5) AS "limited_view"`},
+		{"distinct_view",
+			`SELECT tenant_id FROM distinct_view`,
+			`SELECT "distinct_view"."tenant_id" FROM (SELECT DISTINCT "tenant_id" FROM "users") AS "distinct_view"`},
+		{"distinct_on_view",
+			`SELECT tenant_id, id FROM distinct_on_view`,
+			`SELECT "distinct_on_view"."tenant_id", "distinct_on_view"."id" FROM (SELECT DISTINCT ON ("users"."tenant_id") "tenant_id", "id" FROM "users" ORDER BY "users"."tenant_id", "users"."id") AS "distinct_on_view"`},
+		{"joined_view",
+			`SELECT id, total FROM joined_view`,
+			`SELECT "joined_view"."id", "joined_view"."total" FROM (SELECT "u"."id", "o"."total" FROM "users" AS "u" JOIN "orders" AS "o" ON "u"."id" = "o"."user_id") AS "joined_view"`},
+		{"computed_view",
+			`SELECT id, doubled FROM computed_view`,
+			`SELECT "computed_view"."id", "computed_view"."doubled" FROM (SELECT "id", "price" * 2 AS "doubled" FROM "users") AS "computed_view"`},
+		{"union_view",
+			`SELECT id FROM union_view`,
+			`SELECT "union_view"."id" FROM (SELECT "id" FROM "users" WHERE "status" = 'active' UNION ALL SELECT "id" FROM "users" WHERE "tier" = 'gold') AS "union_view"`},
+		{"window_view",
+			`SELECT id, rn FROM window_view`,
+			`SELECT "window_view"."id", "window_view"."rn" FROM (SELECT "id", row_number() OVER (ORDER BY "id") AS "rn" FROM "users") AS "window_view"`},
+		{"unprojected_column_access",
+			`SELECT secret FROM active_users WHERE id = 42`,
+			`SELECT "active_users"."secret" FROM (SELECT "id", "name", "tenant_id", "status", "tier" FROM "users" WHERE "status" = 'active') AS "active_users" WHERE "active_users"."id" = 42`},
+		{"renamed_column_referenced_in_outer",
+			`SELECT uid FROM renamed_view WHERE uid = 42`,
+			`SELECT "id" AS "uid" FROM "users" WHERE "status" = 'active' AND "id" = 42`},
+		{"outer_join",
+			`SELECT a.id, o.total FROM active_users a JOIN orders o ON a.id = o.user_id`,
+			`SELECT "a"."id", "o"."total" FROM (SELECT "id", "name", "tenant_id", "status", "tier" FROM "users" WHERE "status" = 'active') AS "a" JOIN "orders" AS "o" ON "a"."id" = "o"."user_id"`},
+		{"outer_with",
+			`WITH x AS (SELECT id FROM orders) SELECT id FROM active_users`,
+			`WITH "x" AS (SELECT "id" FROM "orders") SELECT "id" FROM "users" WHERE "status" = 'active'`},
+		{"outer_union",
+			`SELECT id FROM active_users UNION ALL SELECT id FROM active_users`,
+			`WITH "active_users" AS (SELECT "id", "name", "tenant_id", "status", "tier" FROM "users" WHERE "status" = 'active') SELECT "active_users"."id" FROM "active_users" AS "active_users" UNION ALL SELECT "active_users"."id" FROM "active_users" AS "active_users"`},
+		{"table_command",
+			`TABLE all_users`,
+			`SELECT * FROM "users" WHERE "status" = 'active'`},
+		{"table_command_in_union",
+			`SELECT id FROM orders UNION ALL TABLE tier3_view`,
+			`SELECT "id" FROM "orders" UNION ALL SELECT "id" FROM "users" WHERE "status" = 'active' AND "tier" = 'gold' AND "id" > 10`},
+		{"outer_subquery",
+			`SELECT id FROM active_users WHERE id IN (SELECT user_id FROM orders)`,
+			`SELECT "active_users"."id" FROM (SELECT "id", "name", "tenant_id", "status", "tier" FROM "users" WHERE "status" = 'active') AS "active_users" WHERE "active_users"."id" IN (SELECT "orders"."user_id" FROM "orders")`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expanded, changed, err := expandViewText(tc.sql, reg.expandViews)
+			if err != nil || !changed || expanded != tc.want {
+				t.Fatalf("expand %q = %v, %v\ngot  %s\nwant %s", tc.sql, changed, err, expanded, tc.want)
 			}
-			upper := strings.ToUpper(strings.TrimSpace(expanded))
-			if strings.HasPrefix(upper, "WITH ") || strings.Contains(upper, "EXPLAIN WITH ") || strings.Contains(upper, "ANALYZE WITH ") {
-				t.Fatalf("expected transparent inlining (no WITH), got: %s", expanded)
-			}
-			for _, sub := range tc.wantSubstrings {
-				if !strings.Contains(expanded, sub) {
-					t.Fatalf("inlined SQL missing %q:\n%s", sub, expanded)
-				}
-			}
-			var p sqlast.Parser
-			var st sqlast.Statement
-			if err := p.ParseStatement(&st, expanded); err != nil {
-				t.Fatalf("inlined SQL failed to parse: %v\nSQL: %s", err, expanded)
+			if _, err := sqlast.ParseStatement(expanded); err != nil {
+				t.Fatalf("%s: %v", expanded, err)
 			}
 		})
 	}
-
-	shouldFallbackToCTE := []struct {
-		name string
-		sql  string
-	}{
-		{"grouped_view", `SELECT tenant_id, cnt FROM grouped_view`},
-		{"limited_view", `SELECT id FROM limited_view`},
-		{"distinct_view", `SELECT tenant_id FROM distinct_view`},
-		{"distinct_on_view", `SELECT tenant_id, id FROM distinct_on_view`},
-		{"joined_view", `SELECT id, total FROM joined_view`},
-		{"computed_view", `SELECT id, doubled FROM computed_view`},
-		{"union_view", `SELECT id FROM union_view`},
-		{"window_view", `SELECT id, rn FROM window_view`},
-		{"unprojected_column_access", `SELECT secret FROM active_users WHERE id = 42`},
-		{"renamed_column_referenced_in_outer", `SELECT uid FROM renamed_view WHERE uid = 42`},
-		{"outer_join", `SELECT a.id, o.total FROM active_users a JOIN orders o ON a.id = o.user_id`},
-		{"outer_with", `WITH x AS (SELECT id FROM orders) SELECT id FROM active_users`},
-		{"outer_union", `SELECT id FROM active_users UNION ALL SELECT id FROM active_users`},
-		{"outer_subquery", `SELECT id FROM active_users WHERE id IN (SELECT user_id FROM orders)`},
-		{"cyclic_views", `SELECT id FROM cyc_a`},
-	}
-
-	for _, tc := range shouldFallbackToCTE {
-		t.Run("fallback/"+tc.name, func(t *testing.T) {
-			expanded, changed := reg.expandViewSQL(tc.sql)
-			if !changed {
-				t.Fatalf("expandViewSQL(%q) changed=false, want true", tc.sql)
-			}
-			if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(expanded)), "WITH ") {
-				t.Fatalf("expected WITH CTE fallback for %s, got: %s", tc.name, expanded)
-			}
-		})
+	if _, _, err := expandViewText(`SELECT id FROM cyc_a`, reg.expandViews); !errors.Is(err, query.ErrSQLViewCycle) {
+		t.Fatalf("cyclic views = %v", err)
 	}
 }
 
 func TestTransparentViewExecutionEquivalenceAgainstCTE(t *testing.T) {
 	cluster := newFourShardUsersCluster(t, 60)
 
-	inlinedBackend := newViewTestBackend(cluster.executor, true)
-	cteBackend := newViewTestBackend(cluster.executor, false)
+	inlinedBackend := newViewTestBackend(cluster.executor)
+	cteBackend := newViewTestBackend(cluster.executor)
 
 	inlinedSession, err := inlinedBackend.NewSession(context.Background(), pgwire.SessionIdentity{User: "local"})
 	if err != nil {
@@ -620,11 +570,11 @@ func TestTransparentViewExecutionEquivalenceAgainstCTE(t *testing.T) {
 	}
 	defer inlinedSession.Close()
 
-	cteSession, err := cteBackend.NewSession(context.Background(), pgwire.SessionIdentity{User: "local"})
+	plainSession, err := cteBackend.NewSession(context.Background(), pgwire.SessionIdentity{User: "local"})
 	if err != nil {
 		t.Fatalf("NewSession(cte): %v", err)
 	}
-	defer cteSession.Close()
+	defer plainSession.Close()
 
 	viewDDLs := []string{
 		`CREATE VIEW active_users AS SELECT id, name, tenant_id, status, tier FROM users WHERE status = 'active'`,
@@ -642,7 +592,7 @@ func TestTransparentViewExecutionEquivalenceAgainstCTE(t *testing.T) {
 		`CREATE VIEW doubled_prices AS SELECT id, price * 2 AS doubled FROM users`,
 	}
 	createViewsOnSession(t, inlinedSession, viewDDLs...)
-	createViewsOnSession(t, cteSession, viewDDLs...)
+	cteSession := newCTEViewSession(plainSession, viewDDLs...)
 
 	cases := []struct {
 		name         string
@@ -728,9 +678,9 @@ func TestTransparentViewExecutionEquivalenceAgainstCTE(t *testing.T) {
 			expectInline: true,
 		},
 		{
-			name:         "select_renamed_col_fallback_to_cte",
+			name:         "select_renamed_col",
 			sql:          `SELECT uid, uname FROM renamed_users WHERE uid = 42`,
-			expectInline: false,
+			expectInline: true,
 		},
 		{
 			name:         "non_transparent_group_by_view",
@@ -767,20 +717,24 @@ func TestTransparentViewExecutionEquivalenceAgainstCTE(t *testing.T) {
 	// Verify expandViewSQL classification and exact row+header equivalence on every case.
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			expanded, changed := inlinedBackend.viewRegistry().expandViewSQL(tc.sql)
-			if !changed {
-				t.Fatalf("expandViewSQL(%q) changed=false", tc.sql)
+			expanded, changed, err := expandViewText(tc.sql, inlinedBackend.viewRegistry().expandViews)
+			if err != nil || !changed {
+				t.Fatalf("expand %q = %q, %v, %v", tc.sql, expanded, changed, err)
 			}
-			isCTE := strings.HasPrefix(strings.ToUpper(strings.TrimSpace(expanded)), "WITH ")
-			if tc.expectInline && isCTE {
-				t.Fatalf("expected transparent inline, got CTE:\n%s", expanded)
-			}
-			if !tc.expectInline && !isCTE {
-				t.Fatalf("expected CTE fallback, got inlined:\n%s", expanded)
+			if merged := strings.Count(expanded, "SELECT") == 1; merged != tc.expectInline {
+				t.Fatalf("merged = %v: %s", merged, expanded)
 			}
 
+			cluster.transport.reset()
 			gotInline, errInline := runSessionQuery(t, inlinedSession, tc.sql, tc.args)
+			calls, _, sqls := cluster.transport.snapshot()
+			cluster.transport.reset()
 			gotCTE, errCTE := runSessionQuery(t, cteSession, tc.sql, tc.args)
+			if cteCalls, _, cteSQLs := cluster.transport.snapshot(); calls > cteCalls {
+				t.Fatalf("%d shard calls, as WITH queries %d\n%q\n%q", calls, cteCalls, sqls, cteSQLs)
+			} else {
+				_ = sqls
+			}
 			if errInline != nil || errCTE != nil {
 				t.Fatalf("errors differ or unexpected: inline=%v cte=%v (expanded=%s)", errInline, errCTE, expanded)
 			}
@@ -796,8 +750,8 @@ func TestTransparentViewExecutionEquivalenceAgainstCTE(t *testing.T) {
 	// Verify SELECT * over renamed view without outer WHERE/positional ORDER BY inlines and preserves headers.
 	t.Run("select_star_over_renamed_view_inlined", func(t *testing.T) {
 		sqlText := `SELECT * FROM renamed_users`
-		expanded, changed := inlinedBackend.viewRegistry().expandViewSQL(sqlText)
-		if !changed || strings.HasPrefix(strings.ToUpper(strings.TrimSpace(expanded)), "WITH ") {
+		expanded, changed, err := expandViewText(sqlText, inlinedBackend.viewRegistry().expandViews)
+		if err != nil || !changed || strings.HasPrefix(strings.ToUpper(strings.TrimSpace(expanded)), "WITH ") {
 			t.Fatalf("expected transparent inline for %q, got: %s", sqlText, expanded)
 		}
 		gotInline, err := runSessionQuery(t, inlinedSession, sqlText, nil)
@@ -835,8 +789,8 @@ func TestTransparentViewExecutionEquivalenceAgainstCTE(t *testing.T) {
 func TestTransparentViewShardPruningProof(t *testing.T) {
 	cluster := newFourShardUsersCluster(t, 60)
 
-	inlinedBackend := newViewTestBackend(cluster.executor, true)
-	cteBackend := newViewTestBackend(cluster.executor, false)
+	inlinedBackend := newViewTestBackend(cluster.executor)
+	cteBackend := newViewTestBackend(cluster.executor)
 
 	inlinedSession, err := inlinedBackend.NewSession(context.Background(), pgwire.SessionIdentity{User: "local"})
 	if err != nil {
@@ -844,11 +798,11 @@ func TestTransparentViewShardPruningProof(t *testing.T) {
 	}
 	defer inlinedSession.Close()
 
-	cteSession, err := cteBackend.NewSession(context.Background(), pgwire.SessionIdentity{User: "local"})
+	plainSession, err := cteBackend.NewSession(context.Background(), pgwire.SessionIdentity{User: "local"})
 	if err != nil {
 		t.Fatalf("NewSession(cte): %v", err)
 	}
-	defer cteSession.Close()
+	defer plainSession.Close()
 
 	viewDDLs := []string{
 		`CREATE VIEW active_users AS SELECT id, name, tenant_id, status, tier FROM users WHERE status = 'active'`,
@@ -856,7 +810,7 @@ func TestTransparentViewShardPruningProof(t *testing.T) {
 		`CREATE VIEW user_42_only AS SELECT id, name FROM users WHERE id = 42`,
 	}
 	createViewsOnSession(t, inlinedSession, viewDDLs...)
-	createViewsOnSession(t, cteSession, viewDDLs...)
+	cteSession := newCTEViewSession(plainSession, viewDDLs...)
 
 	prunedCases := []struct {
 		name string
@@ -1077,6 +1031,31 @@ func TestTransparentViewShardPruningProof(t *testing.T) {
 	})
 }
 
+func TestStarOfAnAliasReadsTheWholeDocument(t *testing.T) {
+	cluster := newFourShardUsersCluster(t, 8)
+	backend := newViewTestBackend(cluster.executor)
+	session, err := backend.NewSession(context.Background(), pgwire.SessionIdentity{User: "local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	createViewsOnSession(t, session, `CREATE VIEW everyone AS SELECT * FROM users`)
+	want, err := runSessionQuery(t, session, `SELECT * FROM users ORDER BY id`, nil)
+	if err != nil || len(want.rows) != 8 {
+		t.Fatalf("SELECT * = %v, %v", want, err)
+	}
+	for _, text := range []string{
+		`SELECT u.* FROM users u ORDER BY u.id`,
+		`SELECT "u".* FROM "users" AS "u" ORDER BY id`,
+		`SELECT * FROM everyone ORDER BY id`,
+		`SELECT e.* FROM everyone e ORDER BY e.id`,
+	} {
+		if got, err := runSessionQuery(t, session, text, nil); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s = %v, %v, want %v", text, got, err, want)
+		}
+	}
+}
+
 func BenchmarkDistributedViewPointLookup(b *testing.B) {
 	cluster := newFourShardUsersCluster(b, 400)
 	// Use unwrapped client for clean steady-state benchmark measurements.
@@ -1085,55 +1064,47 @@ func BenchmarkDistributedViewPointLookup(b *testing.B) {
 	const viewDDL = `CREATE VIEW active_users AS SELECT id, name, tenant_id, status, tier FROM users WHERE status = 'active'`
 	const querySQL = `SELECT id, name FROM active_users WHERE id = ?`
 
-	for _, tc := range []struct {
-		name   string
-		inline bool
-	}{
-		{name: "Inlined", inline: true},
-		{name: "CTEFallback", inline: false},
-	} {
-		b.Run(tc.name, func(b *testing.B) {
-			backend := newViewTestBackend(benchExec, tc.inline)
-			session, err := backend.NewSession(b.Context(), pgwire.SessionIdentity{User: "bench"})
-			if err != nil {
-				b.Fatalf("NewSession: %v", err)
-			}
-			defer session.Close()
-			createViewsOnSession(b, session, viewDDL)
+	b.Run("Inlined", func(b *testing.B) {
+		backend := newViewTestBackend(benchExec)
+		session, err := backend.NewSession(b.Context(), pgwire.SessionIdentity{User: "bench"})
+		if err != nil {
+			b.Fatalf("NewSession: %v", err)
+		}
+		defer session.Close()
+		createViewsOnSession(b, session, viewDDL)
 
-			stmt, err := session.Prepare(b.Context(), querySQL)
-			if err != nil {
-				b.Fatalf("Prepare: %v", err)
-			}
-			defer stmt.Close()
+		stmt, err := session.Prepare(b.Context(), querySQL)
+		if err != nil {
+			b.Fatalf("Prepare: %v", err)
+		}
+		defer stmt.Close()
 
-			args := []any{int64(42)}
-			var rows pgwire.BackendRows
-			run := func() {
-				if err := stmt.QueryInto(b.Context(), args, &rows); err != nil {
-					b.Fatalf("QueryInto: %v", err)
-				}
-				count := 0
-				for rows.Next() {
-					_ = rows.Cell(0)
-					_ = rows.Cell(1)
-					count++
-				}
-				if err := rows.Close(); err != nil {
-					b.Fatalf("rows.Close: %v", err)
-				}
-				if count != 1 {
-					b.Fatalf("row count = %d, want 1", count)
-				}
+		args := []any{int64(42)}
+		var rows pgwire.BackendRows
+		run := func() {
+			if err := stmt.QueryInto(b.Context(), args, &rows); err != nil {
+				b.Fatalf("QueryInto: %v", err)
 			}
+			count := 0
+			for rows.Next() {
+				_ = rows.Cell(0)
+				_ = rows.Cell(1)
+				count++
+			}
+			if err := rows.Close(); err != nil {
+				b.Fatalf("rows.Close: %v", err)
+			}
+			if count != 1 {
+				b.Fatalf("row count = %d, want 1", count)
+			}
+		}
+		run()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
 			run()
-			b.ReportAllocs()
-			b.ResetTimer()
-			for b.Loop() {
-				run()
-			}
-		})
-	}
+		}
+	})
 }
 
 func BenchmarkDistributedViewFilteredTopK(b *testing.B) {
@@ -1143,54 +1114,46 @@ func BenchmarkDistributedViewFilteredTopK(b *testing.B) {
 	const viewDDL = `CREATE VIEW active_users AS SELECT id, name, tenant_id, status, tier FROM users WHERE status = 'active'`
 	const querySQL = `SELECT id, name FROM active_users WHERE tier = 'gold' ORDER BY id LIMIT 3`
 
-	for _, tc := range []struct {
-		name   string
-		inline bool
-	}{
-		{name: "Inlined", inline: true},
-		{name: "CTEFallback", inline: false},
-	} {
-		b.Run(tc.name, func(b *testing.B) {
-			backend := newViewTestBackend(benchExec, tc.inline)
-			session, err := backend.NewSession(b.Context(), pgwire.SessionIdentity{User: "bench"})
-			if err != nil {
-				b.Fatalf("NewSession: %v", err)
-			}
-			defer session.Close()
-			createViewsOnSession(b, session, viewDDL)
+	b.Run("Inlined", func(b *testing.B) {
+		backend := newViewTestBackend(benchExec)
+		session, err := backend.NewSession(b.Context(), pgwire.SessionIdentity{User: "bench"})
+		if err != nil {
+			b.Fatalf("NewSession: %v", err)
+		}
+		defer session.Close()
+		createViewsOnSession(b, session, viewDDL)
 
-			stmt, err := session.Prepare(b.Context(), querySQL)
-			if err != nil {
-				b.Fatalf("Prepare: %v", err)
-			}
-			defer stmt.Close()
+		stmt, err := session.Prepare(b.Context(), querySQL)
+		if err != nil {
+			b.Fatalf("Prepare: %v", err)
+		}
+		defer stmt.Close()
 
-			var rows pgwire.BackendRows
-			run := func() {
-				if err := stmt.QueryInto(b.Context(), nil, &rows); err != nil {
-					b.Fatalf("QueryInto: %v", err)
-				}
-				count := 0
-				for rows.Next() {
-					_ = rows.Cell(0)
-					_ = rows.Cell(1)
-					count++
-				}
-				if err := rows.Close(); err != nil {
-					b.Fatalf("rows.Close: %v", err)
-				}
-				if count != 3 {
-					b.Fatalf("row count = %d, want 3", count)
-				}
+		var rows pgwire.BackendRows
+		run := func() {
+			if err := stmt.QueryInto(b.Context(), nil, &rows); err != nil {
+				b.Fatalf("QueryInto: %v", err)
 			}
+			count := 0
+			for rows.Next() {
+				_ = rows.Cell(0)
+				_ = rows.Cell(1)
+				count++
+			}
+			if err := rows.Close(); err != nil {
+				b.Fatalf("rows.Close: %v", err)
+			}
+			if count != 3 {
+				b.Fatalf("row count = %d, want 3", count)
+			}
+		}
+		run()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
 			run()
-			b.ReportAllocs()
-			b.ResetTimer()
-			for b.Loop() {
-				run()
-			}
-		})
-	}
+		}
+	})
 }
 
 func BenchmarkExpandViewSQLTransparentInline(b *testing.B) {
@@ -1209,8 +1172,8 @@ func BenchmarkExpandViewSQLTransparentInline(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		expanded, ok := reg.expandViewSQL(q)
-		if !ok || expanded == "" {
+		expanded, ok, err := expandViewText(q, reg.expandViews)
+		if err != nil || !ok || expanded == "" {
 			b.Fatal("expected inline expansion")
 		}
 	}

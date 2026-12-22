@@ -245,17 +245,20 @@ func (s *postgresSession) bindStatement(ctx context.Context, parser *sqlast.Pars
 // An unexpanded star has one document slot at the gateway. A shard can
 // have additional local schema information. Ask it for the document
 // explicitly so a physical read returns the same row as a CTE or view.
-func (s *Snapshot) documentProjection(text string, sel *sqlast.SelectStmt) (string, bool) {
+func (s *Snapshot) documentProjection(text string, parsed *sqlast.Statement) (string, bool) {
+	sel := parsed.Select
 	if s == nil || sel == nil || sel.Set != nil || len(sel.From) != 1 || sel.From[0].Kind != sqlast.RelationTable ||
-		len(sel.Columns) != 1 || !isViewWildcardColumn(&sel.Columns[0]) || sel.Columns[0].Alias != "" {
+		len(sel.Columns) != 1 || !isStarColumn(&sel.Columns[0]) {
 		return text, false
 	}
 	if _, ok := s.plannerTableOrdinal(sel.From[0].Name); !ok {
 		return text, false
 	}
-	start, end, ok := findWildcardSpan(text, sel.Columns[0].Pos)
-	if !ok {
-		return text, false
+	if star := sel.Columns[0].Pos; text[star] == '*' {
+		return text[:star] + `"$doc" AS "*"` + text[star+1:], true
 	}
-	return text[:start] + `"$doc" AS "*"` + text[end:], true
+	// The path of alias.* is already the document.
+	sel.Columns[0].Alias = "*"
+	document, err := sqlast.AppendSelect([]byte(explainPrefix(parsed)), sel)
+	return string(document), err == nil
 }

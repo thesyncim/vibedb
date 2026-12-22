@@ -147,15 +147,8 @@ func (r *distributedViewRegistry) firstDependentOrdinaryViewLocked(target string
 		if info.Materialized || info.Name == target {
 			continue
 		}
-		var p sqlast.Parser
-		var parsed sqlast.Statement
-		if err := p.ParseStatement(&parsed, info.Query); err == nil && parsed.Kind == sqlast.KindSelect && parsed.Select != nil {
-			if slices.Contains(coordinatorPhysicalTables(parsed.Select), target) {
-				dependents = append(dependents, info.Name)
-			}
-			continue
-		}
-		if sqlContainsIdentifier(info.Query, target) {
+		if read, err := sqlast.Parse(info.Query); err == nil &&
+			slices.Contains(coordinatorPhysicalTables(read), target) {
 			dependents = append(dependents, info.Name)
 		}
 	}
@@ -166,20 +159,14 @@ func (r *distributedViewRegistry) firstDependentOrdinaryViewLocked(target string
 	return dependents[0]
 }
 
-// tryExpandSingleTableMatViewWildcard expands `SELECT * FROM <rel>` or
-// `SELECT alias.* FROM <rel> [AS alias]` when <rel> is a registered
-// materialized view or a declared cluster table with known top-level columns.
-func tryExpandSingleTableMatViewWildcard(
-	reg *distributedViewRegistry,
-	snap *Snapshot,
-	querySQL string,
-	sel *sqlast.SelectStmt,
-) (string, bool) {
+// nameSingleRelationStar names the columns of `SELECT *` or `SELECT alias.*`
+// over one materialized view, or one table with declared top-level columns,
+// and reports whether it did.
+func nameSingleRelationStar(reg *distributedViewRegistry, snap *Snapshot, sel *sqlast.SelectStmt) bool {
 	if sel == nil || sel.With != nil || sel.Set != nil ||
 		len(sel.From) != 1 || sel.From[0].Kind != sqlast.RelationTable ||
-		len(sel.Columns) != 1 || !isViewWildcardColumn(&sel.Columns[0]) ||
-		sel.Columns[0].Alias != "" {
-		return querySQL, false
+		len(sel.Columns) != 1 || !isStarColumn(&sel.Columns[0]) {
+		return false
 	}
 	relName := sel.From[0].Name
 	var cols []string
@@ -193,40 +180,17 @@ func tryExpandSingleTableMatViewWildcard(
 				}
 				trimmed := strings.TrimPrefix(c.Path, "/")
 				if trimmed == "" || strings.Contains(trimmed, "/") {
-					return querySQL, false
+					return false
 				}
 				cols = append(cols, strings.ReplaceAll(strings.ReplaceAll(trimmed, "~1", "/"), "~0", "~"))
 			}
 		}
 	}
 	if len(cols) == 0 {
-		return querySQL, false
+		return false
 	}
-	wStart, wEnd, ok := findWildcardSpan(querySQL, sel.Columns[0].Pos)
-	if !ok {
-		return querySQL, false
-	}
-	qualifier := ""
-	if dot := strings.LastIndexByte(querySQL[wStart:wEnd], '.'); dot >= 0 {
-		qualifier = strings.TrimSpace(querySQL[wStart:wStart+dot]) + "."
-	}
-	var proj strings.Builder
-	for i, c := range cols {
-		if i > 0 {
-			proj.WriteString(", ")
-		}
-		proj.WriteString(qualifier)
-		writeViewProjectionColumn(&proj, c, c)
-	}
-	expanded, ok := applySQLTextEdits(querySQL, []sqlTextEdit{{
-		start:       wStart,
-		end:         wEnd,
-		replacement: proj.String(),
-	}})
-	if !ok {
-		return querySQL, false
-	}
-	return expanded, true
+	nameStars(sel, cols)
+	return true
 }
 
 func (s *postgresSession) resolveMatViewDefinition(
@@ -257,35 +221,32 @@ func (s *postgresSession) resolveMatViewDefinition(
 	if s.backend.Executor != nil && s.backend.Executor.catalog != nil {
 		snap = s.backend.Executor.catalog.Current()
 	}
-	if expandedStar, ok := tryExpandSingleTableMatViewWildcard(reg, snap, querySQL, parsed.Select); ok {
-		var p2 sqlast.Parser
-		var parsed2 sqlast.Statement
-		if err := p2.ParseStatement(&parsed2, expandedStar); err == nil && parsed2.Kind == sqlast.KindSelect && parsed2.Select != nil {
-			querySQL = expandedStar
-			parsed = parsed2
+	if nameSingleRelationStar(reg, snap, parsed.Select) {
+		named, err := sqlast.AppendSelect(nil, parsed.Select)
+		if err != nil {
+			return "", nil, err
+		}
+		querySQL = string(named)
+		if err := parser.ParseStatement(&parsed, querySQL); err != nil {
+			return "", nil, err
 		}
 	}
 
-	// Expand ordinary views and materialized views (allowing unpopulated parents
-	// during schema resolution so WITH NO DATA can validate columns cleanly).
-	expandedSQL, changed, err := reg.expandViewAndMatViewSQLWithOptions(querySQL, parsed.Select, true)
+	// A parent without rows has columns, which is enough to check this one.
+	reg.mu.RLock()
+	expanded, viewed, err := viewReader{views: reg.views, unpopulated: true}.expand(parsed.Select)
+	reg.mu.RUnlock()
 	if err != nil {
 		return "", nil, err
 	}
 	targetSQL := querySQL
-	targetTree := parsed.Select
-	if changed {
-		var ep sqlast.Parser
-		var epStmt sqlast.Statement
-		if err := ep.ParseStatement(&epStmt, expandedSQL); err != nil {
+	if viewed {
+		targetSQL = expanded
+		if err := parser.ParseStatement(&parsed, targetSQL); err != nil {
 			return "", nil, err
 		}
-		if epStmt.Kind != sqlast.KindSelect || epStmt.Select == nil {
-			return "", nil, ErrMalformedRequest
-		}
-		targetSQL = expandedSQL
-		targetTree = epStmt.Select
 	}
+	targetTree := parsed.Select
 
 	compiled, err := query.PrepareParsedStatement(targetSQL, targetTree)
 	if err != nil {
@@ -362,21 +323,15 @@ func (s *postgresSession) evaluateMatViewQuery(
 	if parsed.Kind != sqlast.KindSelect || parsed.Select == nil {
 		return colwire.Rows{}, ErrMalformedRequest
 	}
-	expandedSQL, changed, err := s.backend.expandViews(ctx, querySQL, parsed.Select)
+	expanded, viewed, err := s.backend.expandViews(ctx, querySQL, parsed.Select)
 	if err != nil {
 		return colwire.Rows{}, err
 	}
-	if changed {
-		var ep sqlast.Parser
-		var epStmt sqlast.Statement
-		if err := ep.ParseStatement(&epStmt, expandedSQL); err != nil {
+	if viewed {
+		querySQL = expanded
+		if err := parser.ParseStatement(&parsed, querySQL); err != nil {
 			return colwire.Rows{}, err
 		}
-		if epStmt.Kind != sqlast.KindSelect || epStmt.Select == nil {
-			return colwire.Rows{}, ErrMalformedRequest
-		}
-		querySQL = expandedSQL
-		parsed = epStmt
 	}
 
 	// Local scalar query (e.g. SELECT 1 AS a, 'ok' AS b) with no physical table references.
@@ -1007,20 +962,24 @@ func rewriteMatViewIndexDDL(text string, parsed *sqlast.Statement, backingTable 
 	if pos < 0 || pos >= len(text) {
 		return "", ErrMalformedRequest
 	}
-	sc := sqlViewScanner{src: text, pos: pos}
-	tok := sc.next()
-	if tok.kind != sqlTokWord && tok.kind != sqlTokQuotedIdent {
+	end := pos + 1
+	if text[pos] == '"' {
+		for end < len(text) && (text[end] != '"' || end+1 < len(text) && text[end+1] == '"') {
+			if text[end] == '"' {
+				end++
+			}
+			end++
+		}
+		end++
+	} else {
+		for end < len(text) && (isIdentByte(text[end]) || text[end] >= 0x80) {
+			end++
+		}
+	}
+	if end > len(text) {
 		return "", ErrMalformedRequest
 	}
-	rewritten, ok := applySQLTextEdits(text, []sqlTextEdit{{
-		start:       tok.start,
-		end:         tok.end,
-		replacement: quoteSQLIdentifier(backingTable),
-	}})
-	if !ok {
-		return "", ErrMalformedRequest
-	}
-	return rewritten, nil
+	return text[:pos] + quoteSQLIdentifier(backingTable) + text[end:], nil
 }
 
 // attachMatViewTableInfos filters internal materialized-view backing tables out
@@ -1120,42 +1079,12 @@ func expandVirtualPGMatviewsStar(text string, tree *sqlast.SelectStmt) (string, 
 	if relLower != "pg_matviews" && relLower != "pg_catalog.pg_matviews" {
 		return text, false
 	}
-	var edits []sqlTextEdit
-	for i := range tree.Columns {
-		col := &tree.Columns[i]
-		if !isOuterWildcardColumn(col) || col.Alias != "" {
-			continue
-		}
-		wStart, wEnd, ok := findWildcardSpan(text, col.Pos)
-		if !ok {
-			return text, false
-		}
-		qualifier := ""
-		if dot := strings.LastIndexByte(text[wStart:wEnd], '.'); dot >= 0 {
-			qualifier = strings.TrimSpace(text[wStart:wStart+dot]) + "."
-		}
-		var proj strings.Builder
-		for ci, name := range pgMatviewsColumns {
-			if ci > 0 {
-				proj.WriteString(", ")
-			}
-			proj.WriteString(qualifier)
-			proj.WriteString(name)
-		}
-		edits = append(edits, sqlTextEdit{
-			start:       wStart,
-			end:         wEnd,
-			replacement: proj.String(),
-		})
-	}
-	if len(edits) == 0 {
+	if !slices.ContainsFunc(tree.Columns, func(c sqlast.ResultColumn) bool { return isStarColumn(&c) }) {
 		return text, false
 	}
-	expanded, ok := applySQLTextEdits(text, edits)
-	if !ok {
-		return text, false
-	}
-	return expanded, true
+	nameStars(tree, pgMatviewsColumns)
+	named, err := sqlast.AppendSelect(nil, tree)
+	return string(named), err == nil
 }
 
 // IsRefreshBacking checks that a recovery record names a generated backing

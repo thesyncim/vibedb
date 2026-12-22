@@ -113,7 +113,7 @@ func TestFileViewStoreFsyncDirFailurePermissionsAndCleanup(t *testing.T) {
 	createErr := reg.createView(&sqlast.CreateViewStmt{
 		Name:     "v_failed",
 		QuerySQL: "SELECT 1",
-	}, "CREATE VIEW v_failed AS SELECT 1", nil)
+	}, nil)
 	if !errors.Is(createErr, errENOSPC) || !errors.Is(createErr, durable.ErrCommitOutcomeUnknown) {
 		t.Fatalf("createView on fsyncDir ENOSPC = %v, want ErrCommitOutcomeUnknown wrapping ENOSPC", createErr)
 	}
@@ -157,7 +157,7 @@ func TestFileViewStoreFsyncDirFailurePermissionsAndCleanup(t *testing.T) {
 	if err := reg.createView(&sqlast.CreateViewStmt{
 		Name:     "v_recovered",
 		QuerySQL: "SELECT 1",
-	}, "CREATE VIEW v_recovered AS SELECT 1", nil); err != nil {
+	}, nil); err != nil {
 		t.Fatalf("createView after recovery: %v", err)
 	}
 	assertStoreFileMode0600(t, viewPath)

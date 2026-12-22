@@ -176,21 +176,16 @@ func TestMatViewReadRewritingAndTransparency(t *testing.T) {
 	}
 
 	// 1. Single-table SELECT * on populated matview inlines directly and hides __vibedb_mv_row.
-	got, changed, err := reg.expandViewAndMatViewSQL(`SELECT * FROM mv_pop WHERE cat = 'books'`, nil)
+	got, changed, err := expandViewText(`SELECT * FROM mv_pop WHERE cat = 'books'`, reg.expandViews)
 	if err != nil || !changed {
 		t.Fatalf("expand SELECT * FROM mv_pop = (%q, %v, %v)", got, changed, err)
 	}
-	if strings.Contains(strings.ToUpper(got), "WITH ") {
-		t.Fatalf("expected transparent direct inlining without WITH CTE, got: %s", got)
-	}
-	if !strings.Contains(got, `"__vibedb_mv_mv_pop_12345678_g1"`) ||
-		!strings.Contains(got, `"mv_pop"."item_id"`) ||
-		strings.Contains(got, clusterMatViewRowIDColumn) {
+	if got != `SELECT "item_id", "cat", "price" FROM "__vibedb_mv_mv_pop_12345678_g1" WHERE "cat" = 'books'` {
 		t.Fatalf("unexpected inlined matview SQL: %s", got)
 	}
 
 	// 2. Ordinary view over populated matview peels directly onto backing table.
-	gotView, changed, err := reg.expandViewAndMatViewSQL(`SELECT * FROM v_over_pop WHERE price > 10`, nil)
+	gotView, changed, err := expandViewText(`SELECT * FROM v_over_pop WHERE price > 10`, reg.expandViews)
 	if err != nil || !changed {
 		t.Fatalf("expand v_over_pop = (%q, %v, %v)", gotView, changed, err)
 	}
@@ -199,12 +194,12 @@ func TestMatViewReadRewritingAndTransparency(t *testing.T) {
 		t.Fatalf("expected v_over_pop to inline onto matview backing table, got: %s", gotView)
 	}
 
-	// 3. JOIN falls back cleanly to CTE exposing only Outputs from backing table (not defining query!).
-	gotJoin, changed, err := reg.expandViewAndMatViewSQL(`SELECT i.id, m.price FROM items i JOIN mv_pop m ON i.id = m.item_id`, nil)
+	// 3. A JOIN reads only Outputs from the backing table (not defining query!).
+	gotJoin, changed, err := expandViewText(`SELECT i.id, m.price FROM items i JOIN mv_pop m ON i.id = m.item_id`, reg.expandViews)
 	if err != nil || !changed {
 		t.Fatalf("expand JOIN mv_pop = (%q, %v, %v)", gotJoin, changed, err)
 	}
-	if !strings.Contains(gotJoin, `"mv_pop" AS (SELECT "item_id", "cat", "price" FROM "__vibedb_mv_mv_pop_12345678_g1")`) {
+	if !strings.Contains(gotJoin, `JOIN (SELECT "item_id", "cat", "price" FROM "__vibedb_mv_mv_pop_12345678_g1") AS "m"`) {
 		t.Fatalf("unexpected JOIN expansion: %s", gotJoin)
 	}
 
@@ -215,26 +210,26 @@ func TestMatViewReadRewritingAndTransparency(t *testing.T) {
 		`SELECT i.id FROM items i JOIN mv_empty m ON i.id = m.id`,
 		`SELECT id FROM v_over_empty`,
 	} {
-		if _, _, err := reg.expandViewAndMatViewSQL(q, nil); !errors.Is(err, sqldriver.ErrMaterializedViewNotPopulated) {
+		if _, _, err := expandViewText(q, reg.expandViews); !errors.Is(err, sqldriver.ErrMaterializedViewNotPopulated) {
 			t.Fatalf("%s: err = %v, want ErrMaterializedViewNotPopulated", q, err)
 		}
 	}
 
 	// 5. Populated matview whose defining query originally referenced mv_empty STILL reads its own backing table!
-	gotIndependent, changed, err := reg.expandViewAndMatViewSQL(`SELECT id FROM mv_over_empty`, nil)
+	gotIndependent, changed, err := expandViewText(`SELECT id FROM mv_over_empty`, reg.expandViews)
 	if err != nil || !changed || !strings.Contains(gotIndependent, `"__vibedb_mv_mv_over_empty_abcdef01_g1"`) {
 		t.Fatalf("populated mv_over_empty should not fail on unpopulated parent mv_empty: got=(%q, %v, %v)", gotIndependent, changed, err)
 	}
 
 	// 6. CTE shadowing mv_empty must NOT trigger unpopulated matview error.
-	if _, changed, err := reg.expandViewAndMatViewSQL(`WITH mv_empty AS (SELECT 1 AS a) SELECT a FROM mv_empty`, nil); err != nil || changed {
+	if _, changed, err := expandViewText(`WITH mv_empty AS (SELECT 1 AS a) SELECT a FROM mv_empty`, reg.expandViews); err != nil || changed {
 		t.Fatalf("CTE shadowing mv_empty = (changed=%v, err=%v), want (false, nil)", changed, err)
 	}
 
 	// 7. WITH RECURSIVE combined with a populated matview keeps valid WITH RECURSIVE prefix.
-	gotRec, changed, err := reg.expandViewAndMatViewSQL(
+	gotRec, changed, err := expandViewText(
 		`WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 2) SELECT r.n, m.cat FROM r JOIN mv_pop m ON m.price = r.n`,
-		nil,
+		reg.expandViews,
 	)
 	if err != nil || !changed {
 		t.Fatalf("WITH RECURSIVE + matview = (%q, %v, %v)", gotRec, changed, err)
@@ -248,15 +243,12 @@ func TestMatViewReadRewritingAndTransparency(t *testing.T) {
 		t.Fatalf("re-parse expanded WITH RECURSIVE failed: %v (sql=%s)", err, gotRec)
 	}
 
-	// 8. list() excludes matviews; listMatViews() returns only matviews; ResolveSQLView skips matviews.
+	// 8. list() excludes matviews; listMatViews() returns only matviews.
 	if views := reg.list(); len(views) != 2 || views[0].Name != "v_over_empty" || views[1].Name != "v_over_pop" {
 		t.Fatalf("list() = %+v, want only ordinary views", views)
 	}
 	if mvs := reg.listMatViews(); len(mvs) != 3 {
 		t.Fatalf("listMatViews() count = %d, want 3", len(mvs))
-	}
-	if _, ok, _ := reg.ResolveSQLView("mv_pop"); ok {
-		t.Fatal("ResolveSQLView must not resolve materialized view as ordinary view")
 	}
 }
 

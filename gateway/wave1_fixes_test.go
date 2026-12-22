@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
 
+	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -40,7 +40,7 @@ func TestGatewaySentinelSQLStates(t *testing.T) {
 	}
 }
 
-func TestExpandViewSQLRespectsIdentifiersAndTopologicalOrder(t *testing.T) {
+func TestExpandViewSQLRespectsIdentifiersAndNesting(t *testing.T) {
 	reg := &distributedViewRegistry{
 		views: map[string]driver.ViewInfo{
 			// View "a" depends on view "z"; alphabetical order would emit "a" before "z".
@@ -52,22 +52,25 @@ func TestExpandViewSQLRespectsIdentifiersAndTopologicalOrder(t *testing.T) {
 	}
 
 	// Literal and substring must not trigger view expansion.
-	if expanded, ok := reg.expandViewSQL(`SELECT 'v', id FROM events`); ok {
+	if expanded, ok, err := expandViewText(`SELECT 'v', id FROM events`, reg.expandViews); err != nil || ok {
 		t.Fatalf("unexpected view expansion on literal/substring: %s", expanded)
 	}
 
-	// Querying "a" must transitively include "z" BEFORE "a" in the WITH clause.
-	expanded, ok := reg.expandViewSQL(`SELECT * FROM a`)
-	if !ok {
-		t.Fatal("expected view expansion for nested view a")
+	// "a" reads "z", which reads the table.
+	expanded, ok, err := expandViewText(`SELECT * FROM a`, reg.expandViews)
+	if err != nil || !ok {
+		t.Fatalf("expand nested view a: %v", err)
 	}
-	zPos := strings.Index(expanded, `"z" AS (`)
-	aPos := strings.Index(expanded, `"a" AS (`)
-	if zPos < 0 || aPos < 0 || zPos > aPos {
-		t.Fatalf("nested views must be emitted in topological order (z before a), got: %s", expanded)
+	if want := `SELECT * FROM "items"`; expanded != want {
+		t.Fatalf("nested views = %s, want %s", expanded, want)
 	}
-	if strings.Contains(expanded, `"v" AS (`) {
-		t.Fatalf("unrelated view v should not be expanded: %s", expanded)
+	// An UPDATE or DELETE filter may read a view of a star.
+	filter, err := sqlast.Parse(`SELECT id FROM events WHERE id IN (SELECT id FROM a)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.checkViews(filter); err != nil {
+		t.Fatalf("filter over a star view: %v", err)
 	}
 }
 
