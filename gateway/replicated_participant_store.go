@@ -1766,6 +1766,12 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 		var mut replication.Mutation
 		switch intent.Op {
 		case distributedtxn.WriteOpPut:
+			if intent.Times == nil && snap.TableReadsClock(table) {
+				// A rule that reads the clock was added after the row was
+				// staged. The replicas would refuse it; a retry carries times.
+				return nil, nil, 0, targetMutationBuildMeta{}, fmt.Errorf(
+					"%w: a CHECK constraint was added to table %q during the transaction", distributedtxn.ErrTxnRestartRequired, table)
+			}
 			if hasObs && obs.found && obs.canUseDigestCheck() {
 				mut = replication.Mutation{
 					Kind:                replication.MutationPutDigestEqual,

@@ -532,7 +532,11 @@ func TestReplicatedConflictUpdateSetDefault(t *testing.T) {
 		t.Fatal("ReplicatedConflictProgram rejected ON CONFLICT DO UPDATE SET col = DEFAULT")
 	}
 	candidate := []byte(`{"active":false,"city":"Porto","id":"employee-0001","name":"Candidate","score":1,"team":"Ops"}`)
-	payload, err := EncodeReplicatedConflictValue(candidate, parsed.Insert.OnConflictUpdate, []any{nil}, nil)
+	action, err := BindConflictDefaults(parsed.Insert.OnConflictUpdate, &ClusterTableConstraints{meta: v.meta}, 4096, ExprEnv{})
+	if err != nil {
+		t.Fatalf("BindConflictDefaults: %v", err)
+	}
+	payload, err := EncodeReplicatedConflictValue(candidate, action, []any{nil}, nil)
 	if err != nil {
 		t.Fatalf("EncodeReplicatedConflictValue: %v", err)
 	}

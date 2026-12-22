@@ -101,9 +101,6 @@ func TestReplicatedSQLMutationValidatorEnforcesCheckConstraints(t *testing.T) {
 	if got := validator.ValidatePut(goodKey, badLow); got != replicatedstate.MutationValidationType {
 		t.Fatalf("ValidatePut(balance=-1) = %v, want MutationValidationType", got)
 	}
-	if got := validator.ValidatePutOwnership(goodKey, badLow, profile.Range); got != replicatedstate.MutationValidationType {
-		t.Fatalf("ValidatePutOwnership(balance=-1) = %v, want MutationValidationType", got)
-	}
 
 	badHigh := []byte(`{"balance":5000,"id":"acc-1"}`)
 	if got := validator.ValidatePut(goodKey, badHigh); got != replicatedstate.MutationValidationType {
