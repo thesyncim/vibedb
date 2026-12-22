@@ -15,6 +15,7 @@ const (
 	compactPrimaryMagic         = "VCS1"
 	compactPrimaryHasOverflow   = 1 << 0
 	compactPrimaryHasStamps     = 1 << 1
+	compactPrimaryHasStructural = 1 << 3
 )
 
 type compactPrimaryBuildScratch struct {
@@ -341,7 +342,7 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 		payload[11] = compactPrimaryHasOverflow
 	}
 	keyStart := len(payload)
-	keyEncoding := scratch.stream.encode(keys)
+	keyEncoding := scratch.stream.encodeKeys(keys)
 	var err error
 	payload, err = keyEncoding.appendBinary(payload)
 	if err != nil {
@@ -418,6 +419,7 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 	}
 
 	shapeDataStart := len(payload)
+	hasStructural := false
 	for outShape := range outShapeCount {
 		shapeStart := uint16(0)
 		if outShape != 0 {
@@ -463,6 +465,7 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 				prev = end
 			}
 			stream := scratch.stream.encodeShape(values, shapeRows, rowCount)
+			hasStructural = hasStructural || stream.kind == compactStreamStructural
 			payload, err = stream.appendBinary(payload)
 			if err != nil {
 				return nil, err
@@ -512,6 +515,7 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 				values[ordinal] = canonical[span.Start:span.End]
 			}
 			stream := scratch.stream.encodeShape(values, shapeRows, rowCount)
+			hasStructural = hasStructural || stream.kind == compactStreamStructural
 			payload, err = stream.appendBinary(payload)
 			if err != nil {
 				return nil, err
@@ -541,6 +545,9 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 	}
 	if stamped {
 		payload[11] |= compactPrimaryHasStamps
+	}
+	if hasStructural {
+		payload[11] |= compactPrimaryHasStructural
 	}
 	scratch.payload = payload
 	if !builder.opaqueValues && shapeCount > 1 {
@@ -1160,6 +1167,7 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 	patch.patchStreams = patch.patchStreams[:0]
 	rankShape := -1
 	shapeRanks := patch.shapeOrder[:0]
+	patchHasStructural := false
 	for groupIndex := range patch.patchGroups {
 		group := &patch.patchGroups[groupIndex]
 		shape := int(group.shape)
@@ -1280,6 +1288,7 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 		encoded := patch.stream.encodeShapeWithRankContext(
 			patch.patchValues, ranks, v.rows, rankContextPtr, v,
 		)
+		patchHasStructural = patchHasStructural || encoded.kind == compactStreamStructural
 		if rankCandidateEligible && len(rankContext.ranks) != 0 {
 			shapeRanks = rankContext.ranks
 			patch.shapeOrder = shapeRanks
@@ -1335,6 +1344,9 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 		return nil, false, corrupt("assembly length")
 	}
 	if len(patch.patchGroups) != 0 {
+		if patchHasStructural {
+			payload[11] |= compactPrimaryHasStructural
+		}
 		shapeBytes := int64(binary.LittleEndian.Uint32(payload[24:])) + int64(delta)
 		if shapeBytes < 0 || shapeBytes > int64(^uint32(0)) {
 			return nil, false, corrupt("shape bytes")
@@ -1618,7 +1630,7 @@ func decodeCompactStripe(payload []byte, pageHeader PageHeader, storeID [16]byte
 	hasOverflow := flags&compactPrimaryHasOverflow != 0
 	hasStamps := flags&compactPrimaryHasStamps != 0
 	hasUnion := flags&compactPrimaryHasUnion != 0
-	if flags&^(compactPrimaryHasOverflow|compactPrimaryHasStamps|compactPrimaryHasUnion) != 0 ||
+	if flags&^(compactPrimaryHasOverflow|compactPrimaryHasStamps|compactPrimaryHasUnion|compactPrimaryHasStructural) != 0 ||
 		rows < 0 || rows > CompactPrimaryStripeMaxRows ||
 		(rows == 0 && (shapeCount != 0 || shapeWidth != 0)) ||
 		shapeCount > rows ||
@@ -1692,7 +1704,7 @@ func decodeCompactStripe(payload []byte, pageHeader PageHeader, storeID [16]byte
 			return corrupt("key stream")
 		}
 	}
-	if key.encoded != keyBytes || key.count != rows || key.kind == compactStreamRankAffine {
+	if key.encoded != keyBytes || key.count != rows || key.kind == compactStreamRankAffine || key.kind == compactStreamStructural {
 		return corrupt("key stream")
 	}
 	cursor += keyBytes
@@ -1831,7 +1843,8 @@ func (v *CompactPrimaryStripeView) validate(
 		streamRaw := entry.streamRaw
 		for range entry.template.holes {
 			stream, err := openCompactStream(streamRaw)
-			if err != nil || !stream.matchesShapeRows(entry.rows, v.rows) {
+			if err != nil || !stream.matchesShapeRows(entry.rows, v.rows) ||
+				(stream.kind == compactStreamStructural && v.payload[11]&compactPrimaryHasStructural == 0) {
 				return corrupt("shape stream")
 			}
 			streamRaw = streamRaw[stream.encoded:]

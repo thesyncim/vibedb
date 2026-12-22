@@ -180,6 +180,52 @@ func EncodeStructuralStringsInto(dst []byte, rows [][]byte, scratch *StructuralS
 	return dst, bestKind
 }
 
+// encodeStructuralBestInto tries structural encodings (Timestamp, UUID, IP,
+// FSST) without building the raw fallback buffer, accepting a candidate only
+// when its encoded size is strictly smaller than limit.
+func encodeStructuralBestInto(dst []byte, rows [][]byte, limit int, scratch *StructuralScratch) ([]byte, StructuralKind) {
+	if len(rows) == 0 || limit <= structuralHdrLen {
+		return dst, StructuralRaw
+	}
+	start := len(dst)
+	bestLen := limit
+	bestKind := StructuralRaw
+	if enc, ok := tryEncodeTimestamps(scratch.candBuf[:0], rows, scratch); ok {
+		scratch.candBuf = enc
+		if len(enc) < bestLen {
+			dst = append(dst[:start], enc...)
+			bestLen = len(enc)
+			bestKind = StructuralTimestamp
+		}
+	}
+	if enc, ok := tryEncodeUUIDs(scratch.candBuf[:0], rows, scratch); ok {
+		scratch.candBuf = enc
+		if len(enc) < bestLen {
+			dst = append(dst[:start], enc...)
+			bestLen = len(enc)
+			bestKind = StructuralUUID
+		}
+	}
+	if enc, ok := tryEncodeIPs(scratch.candBuf[:0], rows, scratch); ok {
+		scratch.candBuf = enc
+		if len(enc) < bestLen {
+			dst = append(dst[:start], enc...)
+			bestLen = len(enc)
+			bestKind = StructuralIP
+		}
+	}
+	if bestKind == StructuralRaw {
+		if enc, ok := tryEncodeFSST(scratch.candBuf[:0], rows, &scratch.fsst); ok {
+			scratch.candBuf = enc
+			if len(enc) < bestLen {
+				dst = append(dst[:start], enc...)
+				bestKind = StructuralFSST
+			}
+		}
+	}
+	return dst, bestKind
+}
+
 // DecodeStructuralColumn parses and strictly validates src. Any truncation,
 // unknown version/kind, overflow, or trailing bytes fails closed.
 func DecodeStructuralColumn(src []byte) (*StructuralColumn, error) {
@@ -194,6 +240,13 @@ func DecodeStructuralColumn(src []byte) (*StructuralColumn, error) {
 // caller-owned dst without allocating on the heap. Any truncation, unknown
 // version/kind, overflow, or trailing bytes fails closed and resets dst.
 func DecodeStructuralColumnInto(dst *StructuralColumn, src []byte) error {
+	return openStructuralColumnInto(dst, src, true)
+}
+
+// openStructuralColumnInto parses src into caller-owned dst without heap
+// allocation. When validate is false (admitted data), it skips full-column
+// walks such as FSST byte validation.
+func openStructuralColumnInto(dst *StructuralColumn, src []byte, validate bool) error {
 	if dst == nil {
 		return ErrStructuralCorrupt
 	}
@@ -223,7 +276,7 @@ func DecodeStructuralColumnInto(dst *StructuralColumn, src []byte) error {
 	case StructuralIP:
 		err = dst.parseIP(body)
 	case StructuralFSST:
-		err = dst.parseFSST(body)
+		err = dst.parseFSSTMode(body, validate)
 	default:
 		err = ErrStructuralCorrupt
 	}
@@ -260,6 +313,46 @@ func (c *StructuralColumn) resetMetadata() {
 	c.fsst.symCnt = 0
 	c.fsst.offsets = rawOffsetIndex{}
 	c.fsst.data = nil
+}
+
+// rowLen returns the exact decoded byte length of row without allocating.
+func (c *StructuralColumn) rowLen(row int) (int, bool) {
+	if row < 0 || row >= c.rows {
+		return 0, false
+	}
+	switch c.kind {
+	case StructuralRaw:
+		s, e, err := c.rawOff.rowSpan(row, len(c.rawData))
+		return e - s, err == nil
+	case StructuralTimestamp:
+		n := 19 + len(c.tsSuffix)
+		if c.tsFrac > 0 {
+			n += 1 + int(c.tsFrac)
+		}
+		return n, true
+	case StructuralUUID:
+		return 36, true
+	case StructuralIP:
+		var buf [40]byte
+		sz := int(c.ipSize)
+		off := row * sz
+		if sz == 4 {
+			var b [4]byte
+			copy(b[:], c.ipData[off:off+4])
+			return len(netip.AddrFrom4(b).AppendTo(buf[:0])), true
+		}
+		var b [16]byte
+		copy(b[:], c.ipData[off:off+16])
+		return len(netip.AddrFrom16(b).AppendTo(buf[:0])), true
+	case StructuralFSST:
+		s, e, err := c.fsst.offsets.rowSpan(row, len(c.fsst.data))
+		if err != nil {
+			return 0, false
+		}
+		return c.fsst.decodedLen(c.fsst.data[s:e]), true
+	default:
+		return 0, false
+	}
 }
 
 // DecodeRow appends row's exact original UTF-8 bytes to dst.
