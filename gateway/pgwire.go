@@ -127,8 +127,8 @@ type PostgreSQLBackend struct {
 	// DDLBatch executes an ordered transactional DDL batch serialized under the
 	// DDL owner lock with catalog-generation CAS conflict detection (40001).
 	DDLBatch func(ctx context.Context, actor serviceauthz.Authority, expectedCatalogGen uint64, statements []string) error
-	// ViewStore optionally persists CREATE VIEW / DROP VIEW definitions durably
-	// (e.g. a crash-safe file or replicated catalog store) across gateway restarts.
+	// ViewStore publishes views to the cluster catalog. A gateway without one
+	// refuses CREATE VIEW.
 	ViewStore DistributedViewStore
 	// StatsStore optionally persists ANALYZE statistics durably across gateway
 	// restarts.

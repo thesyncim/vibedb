@@ -62,7 +62,7 @@ type PGEndpointOptions struct {
 	IdleInTransactionSessionTimeout time.Duration
 	StatementTimeout                time.Duration
 	DistributedTxn                  *distributedtxn.InteractiveCoordinator
-	ViewStore                       gateway.DistributedViewStore
+	ExtensionStore                  gateway.DistributedExtensionStore
 	StatsStore                      gateway.DistributedStatisticsStore
 	NotificationBus                 pgwire.NotificationBroker
 	RBACStore                       sqldriver.RBACStore
@@ -158,7 +158,7 @@ func preparePGServer(
 		Write:                write,
 		DDLBatch:             opts.DDLBatch,
 		DistributedTxn:       opts.DistributedTxn,
-		ViewStore:            opts.ViewStore,
+		ExtensionStore:       opts.ExtensionStore,
 		StatsStore:           opts.StatsStore,
 		NotificationBus:      opts.NotificationBus,
 		RBACStore:            opts.RBACStore,

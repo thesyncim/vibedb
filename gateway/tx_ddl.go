@@ -2742,9 +2742,6 @@ func (s *postgresSession) commitShadowViews(st *sessionDDLState) (replaced bool,
 	reg := s.backend.viewRegistry()
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
-	if reg.loadErr != nil {
-		return false, reg.loadErr
-	}
 	saved := make(map[string]driver.ViewInfo, len(reg.views))
 	for k, v := range reg.views {
 		saved[k] = v
@@ -2763,13 +2760,10 @@ func (s *postgresSession) commitShadowViews(st *sessionDDLState) (replaced bool,
 			reg.views[name] = cloneViewInfo(info)
 		}
 	}
-	if reg.store != nil {
-		if err := reg.store.Save(context.Background(), reg.snapshotLocked()); err != nil {
-			reg.views = saved
-			return false, err
-		}
+	if err := reg.saveLocked(context.Background()); err != nil {
+		reg.views = saved
+		return false, err
 	}
-	reg.generation++
 	return replaced, nil
 }
 

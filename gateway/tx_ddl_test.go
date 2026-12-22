@@ -68,6 +68,7 @@ func TestTxDDLClusterCreateInsertSelectCommitAndIsolation(t *testing.T) {
 	var writeBatchCalls [][]Query
 
 	backend := &PostgreSQLBackend{
+		ViewStore: &memoryViews{},
 		Executor:  executor,
 		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return authority, nil },
 		DDLBatch: func(_ context.Context, got serviceauthz.Authority, expectedGen uint64, stmts []string) error {
@@ -190,6 +191,7 @@ func TestTxDDLClusterCreateInsertRollbackZeroRPCs(t *testing.T) {
 	ddlCalls := 0
 	writeCalls := 0
 	backend := &PostgreSQLBackend{
+		ViewStore: &memoryViews{},
 		Executor:  executor,
 		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return authority, nil },
 		DDLBatch: func(context.Context, serviceauthz.Authority, uint64, []string) error {
@@ -250,6 +252,7 @@ func TestTxDDLClusterSavepointNestedRollbackAndCommit(t *testing.T) {
 	var dispatchedDDL []string
 	var replayedRows int
 	backend := &PostgreSQLBackend{
+		ViewStore: &memoryViews{},
 		Executor:  executor,
 		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return authority, nil },
 		DDLBatch: func(_ context.Context, _ serviceauthz.Authority, _ uint64, stmts []string) error {
@@ -337,6 +340,7 @@ func TestTxDDLClusterCreateThenDropCoalescesNoOp(t *testing.T) {
 	ddlCalls := 0
 	writeCalls := 0
 	backend := &PostgreSQLBackend{
+		ViewStore: &memoryViews{},
 		Executor:  executor,
 		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return authority, nil },
 		DDLBatch: func(context.Context, serviceauthz.Authority, uint64, []string) error {
@@ -385,6 +389,7 @@ func TestTxDDLClusterAlterAndCreateIndexCommitAndRollback(t *testing.T) {
 
 	var batches [][]string
 	backend := &PostgreSQLBackend{
+		ViewStore: &memoryViews{},
 		Executor:  executor,
 		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return authority, nil },
 		DDLBatch: func(_ context.Context, _ serviceauthz.Authority, _ uint64, stmts []string) error {
@@ -463,6 +468,7 @@ func TestTxDDLClusterValidationErrorsAndSavepointRecovery(t *testing.T) {
 	authority := serviceauthz.Authority{Generation: 1}
 	authority.Node[0] = 1
 	backend := &PostgreSQLBackend{
+		ViewStore: &memoryViews{},
 		Executor:  executor,
 		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return authority, nil },
 		DDLBatch:  func(context.Context, serviceauthz.Authority, uint64, []string) error { return nil },
@@ -523,6 +529,7 @@ func TestTxDDLClusterConcurrentConflictAndReadOnlyRefusal(t *testing.T) {
 	authority := serviceauthz.Authority{Generation: 1}
 	authority.Node[0] = 1
 	backend := &PostgreSQLBackend{
+		ViewStore: &memoryViews{},
 		Executor:  executor,
 		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return authority, nil },
 		DDLBatch: func(_ context.Context, _ serviceauthz.Authority, expectedGen uint64, _ []string) error {
@@ -573,6 +580,7 @@ func TestTxDDLClusterViewsAndSequencesCommitRollbackAndSavepoint(t *testing.T) {
 	authority := serviceauthz.Authority{Generation: 1}
 	authority.Node[0] = 1
 	backend := &PostgreSQLBackend{
+		ViewStore:      &memoryViews{},
 		Executor:       executor,
 		ProcedureStore: new(procedureTestStore),
 		Authorize:      func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return authority, nil },
@@ -658,6 +666,7 @@ func TestTxDDLClusterActiveTransactionInvariantAndCompensatingRollback(t *testin
 	var observedActiveAtDDL int
 	var ddlLog [][]string
 	backend := &PostgreSQLBackend{
+		ViewStore:      &memoryViews{},
 		Executor:       executor,
 		Authorize:      func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return authority, nil },
 		DistributedTxn: coord,
