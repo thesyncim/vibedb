@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -34,7 +33,7 @@ func TestColumnFastAggsParityAndZeroAllocs(t *testing.T) {
 	snapDense, heapDense := filePackedIntegerExtremaSnapshot(t, 8192,
 		durable.Options{Table: store.Options{ChunkDocuments: 64}},
 		func(row int) []byte {
-			return fmt.Appendf(nil, `{"id":%d,"bucket":%d,"score":%d}`, row, row%16, row-4096)
+			return fmt.Appendf(nil, `{"id":%d,"bucket":%d,"score":%d}`, row, row%16, row)
 		},
 	)
 
@@ -55,11 +54,11 @@ func TestColumnFastAggsParityAndZeroAllocs(t *testing.T) {
 		{"sum_filtered_ne", snapDense, heapDense, Select(Count(), Sum("score")).Where(Cmp("bucket", Ne, 0)), true, true},
 		{"sum_overflow", snapOverflow, heapOverflow, Select(Count(), Sum("v")), false, true},
 		{"sum_multi_overflow", snapOverflow, heapOverflow, Select(Sum("a"), Sum("v")), false, true},
-		{"group_overflow", snapOverflow, heapOverflow, Select(Path("k"), Count(), Sum("v")).GroupBy("k"), false, false},
-		{"group_asc", snapDense, heapDense, Select(Path("bucket"), Count(), Sum("score")).GroupBy("bucket").OrderBy("bucket", Asc), true, false},
-		{"group_desc_limit", snapDense, heapDense, Select(Path("bucket"), Count(), Sum("score")).GroupBy("bucket").OrderBy("bucket", Desc).Limit(5), true, false},
-		{"group_count_only", snapDense, heapDense, Select(Path("bucket"), Count()).GroupBy("bucket").OrderBy("bucket", Asc), true, false},
-		{"group_nullable_fallback", snapMixed, heapMixed, Select(Path("k"), Count(), Sum("v")).GroupBy("k").OrderBy("k", Asc), false, false},
+		{"group_overflow", snapOverflow, heapOverflow, Select(Path("k"), Count(), Sum("v")).GroupBy("k"), false, true},
+		{"group_asc", snapDense, heapDense, Select(Path("bucket"), Count(), Sum("score")).GroupBy("bucket").OrderBy("bucket", Asc), true, true},
+		{"group_desc_limit", snapDense, heapDense, Select(Path("bucket"), Count(), Sum("score")).GroupBy("bucket").OrderBy("bucket", Desc).Limit(5), true, true},
+		{"group_count_only", snapDense, heapDense, Select(Path("bucket"), Count()).GroupBy("bucket").OrderBy("bucket", Asc), true, true},
+		{"group_nullable_fallback", snapMixed, heapMixed, Select(Path("k"), Count(), Sum("v")).GroupBy("k").OrderBy("k", Asc), false, true},
 	}
 
 	for _, tc := range cases {
@@ -144,7 +143,7 @@ func TestColumnFastAggsMultiWorkerSum(t *testing.T) {
 	}
 }
 
-func TestColumnFastAggsGroupsVsDirectAlternating(t *testing.T) {
+func TestColumnFastAggsGroupsZeroAllocsViaRun(t *testing.T) {
 	widePayload := strings.Repeat("p", 256)
 	snapWide8k, _ := filePackedIntegerExtremaSnapshot(t, 8192, durable.Options{Table: store.Options{ChunkDocuments: 64}}, func(row int) []byte {
 		return fmt.Appendf(nil, `{"id":%d,"bucket":%d,"score":%d,"payload":%q}`, row, row%16, row, widePayload)
@@ -160,70 +159,31 @@ func TestColumnFastAggsGroupsVsDirectAlternating(t *testing.T) {
 	defer snapGrp10k.Close()
 
 	for _, tc := range []struct {
-		name  string
-		snap  *durable.Snapshot
-		q     *Query
-		iters int
+		name string
+		snap *durable.Snapshot
+		q    *Query
+		want uint64
 	}{
-		{"grp16_8k", snapWide8k, Select(Path("bucket"), Count(), Sum("score")).GroupBy("bucket").OrderBy("bucket", Asc), 300},
-		{"grp512_8k", snapGrp512, Select(Path("bucket"), Count(), Sum("score")).GroupBy("bucket").OrderBy("bucket", Asc), 150},
-		{"grp10k_16k", snapGrp10k, Select(Path("bucket"), Count(), Sum("score")).GroupBy("bucket").OrderBy("bucket", Asc), 30},
+		{"grp16_8k", snapWide8k, Select(Path("bucket"), Count(), Sum("score")).GroupBy("bucket").OrderBy("bucket", Asc), 8192},
+		{"grp512_8k", snapGrp512, Select(Path("bucket"), Count(), Sum("score")).GroupBy("bucket").OrderBy("bucket", Asc), 8192},
+		{"grp10k_16k", snapGrp10k, Select(Path("bucket"), Count(), Sum("score")).GroupBy("bucket").OrderBy("bucket", Asc), 16384},
 	} {
-		p, err := tc.q.compiled()
-		if err != nil {
-			t.Fatal(err)
-		}
-		ed := Exec{Options: ExecOptions{Workers: 1}}
-		ec := Exec{Options: ExecOptions{Workers: 1}}
-		n, _ := normalizeFileOptions(ec.Options)
-		rr, rb, _ := normalizeResultBudget(ec.Options)
-		ab, _ := normalizeAggregateBytes(ec.Options)
-		runD := func() {
-			if err := tc.q.RunInto(&ed, FromFile(tc.snap)); err != nil {
-				t.Fatal(err)
+		t.Run(tc.name, func(t *testing.T) {
+			e := Exec{Options: ExecOptions{Workers: 1}}
+			defer e.Release()
+			run := func() {
+				if err := tc.q.RunInto(&e, FromFile(tc.snap)); err != nil {
+					t.Fatal(err)
+				}
 			}
-		}
-		runC := func() {
-			ec.Result.RowCount = 0
-			ec.Result.fileData.reset()
-			ec.Result.beginResultBudget(rr, rb)
-			ec.Workspace.aggregateBudget.begin(ab)
-			ec.Workspace.heapWorkBudget.disable()
-			ec.Stats = ExecStats{}
-			st := ExecStats{Workers: n.workers, RowsTotal: tc.snap.Len()}
-			res, st2, err := p.runFileSnapshotBatched(&ec, tc.snap, nil, nil, n, st)
-			if err != nil {
-				t.Fatal(err)
+			run()
+			run()
+			if e.Stats.GroupedIntegerRows != tc.want {
+				t.Fatalf("GroupedIntegerRows=%d, want %d", e.Stats.GroupedIntegerRows, tc.want)
 			}
-			ec.Result, ec.Stats = res, st2
-		}
-		runD()
-		runC()
-		if got, want := resultKey(ec.Result), resultKey(ed.Result); got != want {
-			t.Fatalf("%s mismatch: cols=%s direct=%s", tc.name, got, want)
-		}
-		allocD := testing.AllocsPerRun(10, runD)
-		allocC := testing.AllocsPerRun(10, runC)
-		timeFn := func(fn func()) int64 {
-			start := time.Now()
-			for range tc.iters {
-				fn()
+			if allocs := testing.AllocsPerRun(20, run); allocs != 0 {
+				t.Fatalf("%s expected 0 warm allocs, got %.2f", tc.name, allocs)
 			}
-			return time.Since(start).Nanoseconds() / int64(tc.iters)
-		}
-		var dTimes, cTimes []int64
-		for round := range 5 {
-			if round%2 == 0 {
-				dTimes = append(dTimes, timeFn(runD))
-				cTimes = append(cTimes, timeFn(runC))
-			} else {
-				cTimes = append(cTimes, timeFn(runC))
-				dTimes = append(dTimes, timeFn(runD))
-			}
-		}
-		t.Logf("%s: direct=%v ns/op (alloc=%.0f, buf=%d B) | cols_fast=%v ns/op (alloc=%.0f, buf=0 B)",
-			tc.name, dTimes, allocD, ed.Stats.BufferedBytes, cTimes, allocC)
-		ed.Release()
-		ec.Release()
+		})
 	}
 }

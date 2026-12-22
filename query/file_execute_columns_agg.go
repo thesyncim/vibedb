@@ -10,6 +10,82 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
+// integerGroupsPlan is the small proof the direct integer GROUP BY path needs
+// after compilation: one outer integer GROUP BY path, optional ORDER BY on that
+// path, and repeated COUNT(*) or non-float SUM of one shared outer path.
+type integerGroupsPlan struct {
+	group  compiledPath
+	sum    compiledPath
+	hasSum bool
+}
+
+func (p *plan) integerGroupsPlan() (integerGroupsPlan, bool) {
+	if p == nil || p.where != nil || !p.grouped || len(p.groupCols) != 1 ||
+		len(p.joins) != 0 || len(p.marks) != 0 || p.runtimeSQLPaths ||
+		p.requiresSQLDomainScan() {
+		return integerGroupsPlan{}, false
+	}
+	groupIndex := p.groupCols[0]
+	if groupIndex < 0 || groupIndex >= len(p.valuePaths) {
+		return integerGroupsPlan{}, false
+	}
+	group := p.valuePaths[groupIndex]
+	if group.join != joinPathOuter || group.indexPath() == "" ||
+		group.indexPath() == "/" {
+		return integerGroupsPlan{}, false
+	}
+	for _, order := range p.order {
+		if order.slot != 0 || order.value != groupIndex {
+			return integerGroupsPlan{}, false
+		}
+	}
+	result := integerGroupsPlan{group: group}
+	hasAggregate := false
+	for _, column := range p.columns {
+		switch column.agg {
+		case aggNone:
+			if column.value != groupIndex || column.slot != 0 {
+				return integerGroupsPlan{}, false
+			}
+		case aggCount:
+			hasAggregate = true
+			if column.value >= 0 {
+				return integerGroupsPlan{}, false
+			}
+		case aggSum:
+			hasAggregate = true
+			if column.num < 0 || column.num >= len(p.numPaths) || column.argType.IsFloat() {
+				return integerGroupsPlan{}, false
+			}
+			sum := p.numPaths[column.num]
+			if sum.join != joinPathOuter || sum.indexPath() == "" ||
+				sum.indexPath() == "/" {
+				return integerGroupsPlan{}, false
+			}
+			if !result.hasSum {
+				result.sum, result.hasSum = sum, true
+			} else if result.sum.indexPath() != sum.indexPath() {
+				return integerGroupsPlan{}, false
+			}
+		default:
+			return integerGroupsPlan{}, false
+		}
+	}
+	if !hasAggregate {
+		return integerGroupsPlan{}, false
+	}
+	return result, true
+}
+
+func integerGroupHash(key int64) uint64 {
+	x := uint64(key)
+	x ^= x >> 33
+	x *= 0xff51afd7ed558ccd
+	x ^= x >> 33
+	x *= 0xc4ceb9fe1a85ec53
+	return x ^ (x >> 33)
+}
+
 type fastColumnSumPlan struct {
 	hasFilter bool
 	filterCol int // index in fileColumns.wanted
@@ -314,6 +390,10 @@ func (g *fastIntGroupTable) grow() bool {
 	return true
 }
 
+func (g *fastIntGroupTable) residentBytes() int64 {
+	return int64(cap(g.slots))*16 + int64(cap(g.groups))*32
+}
+
 func (g *fastIntGroupTable) consume(b *tableaccess.RowBatch) error {
 	blocks := b.Columns()
 	if blocks == nil {
@@ -392,6 +472,9 @@ func (g *fastIntGroupTable) consume(b *tableaccess.RowBatch) error {
 	return nil
 }
 
+func compareFastIntGroupAsc(a, b fastIntGroupEntry) int  { return cmp.Compare(a.key, b.key) }
+func compareFastIntGroupDesc(a, b fastIntGroupEntry) int { return cmp.Compare(b.key, a.key) }
+
 // tryRunFastIntGroups executes a single-integer-key GROUP BY directly over
 // ColumnBlockInts on the calling goroutine without arenas, scalar boxing, or
 // byte-encoded keys. Returns handled=false if any block declines or overflows.
@@ -405,7 +488,10 @@ func (p *plan) tryRunFastIntGroups(
 	stats ExecStats,
 ) (Result, ExecStats, bool, error) {
 	shape, ok := p.integerGroupsPlan()
-	if !ok || p.hasLimit && p.limit == 0 {
+	if !ok || (p.hasLimit && p.limit == 0) {
+		return Result{}, ExecStats{}, false, nil
+	}
+	if n.memoryBytes > 0 && n.memoryBytes < 64*16+32 {
 		return Result{}, ExecStats{}, false, nil
 	}
 	groupColIdx := p.groupCols[0]
@@ -456,6 +542,7 @@ func (p *plan) tryRunFastIntGroups(
 		return Result{}, ExecStats{}, true, err
 	}
 	if g.declined || g.rows != snapshot.Len() {
+		g.release()
 		return Result{}, ExecStats{}, false, nil
 	}
 	if err := e.Workspace.checkCanceled(); err != nil {
@@ -465,13 +552,9 @@ func (p *plan) tryRunFastIntGroups(
 	groups := g.groups
 	if len(p.order) > 0 {
 		if p.order[0].dir == Desc {
-			slices.SortFunc(groups, func(a, b fastIntGroupEntry) int {
-				return cmp.Compare(b.key, a.key)
-			})
+			slices.SortFunc(groups, compareFastIntGroupDesc)
 		} else {
-			slices.SortFunc(groups, func(a, b fastIntGroupEntry) int {
-				return cmp.Compare(a.key, b.key)
-			})
+			slices.SortFunc(groups, compareFastIntGroupAsc)
 		}
 	}
 	outRows := len(groups)
@@ -505,6 +588,8 @@ func (p *plan) tryRunFastIntGroups(
 	}
 	stats.Workers = 1
 	stats.RowsScanned = g.rows
+	stats.GroupedIntegerRows = g.rows
+	stats.BufferedBytes = g.residentBytes()
 	stats.Batches = g.batches
 	stats.PeakBatchRows = g.peakRows
 	return e.Result, stats, true, nil
