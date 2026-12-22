@@ -68,7 +68,7 @@ func TestGraphProbeWire(t *testing.T) {
 		if err != nil || !bytes.Equal(page.IDs, ids) {
 			t.Fatal(err)
 		}
-		decoded.Rows[0][0].Null = true
+		decoded.Records[0][0].Null = true
 		if _, err = decoded.GraphPage(); err == nil {
 			t.Fatal("null graph result")
 		}
@@ -126,5 +126,20 @@ func TestGraphProjectionWire(t *testing.T) {
 	r.ReadAppliedFloor = 0
 	if ValidateRequest(&r) == nil {
 		t.Fatal("unfenced continuation")
+	}
+}
+
+// The graph reply is written by hand, so hold it to the codec's bytes.
+func TestGraphRowMatchesCodec(t *testing.T) {
+	for _, data := range [][]byte{{}, {1, 2, 3}, bytes.Repeat([]byte{7}, 300)} {
+		var want bytes.Buffer
+		if err := EncodeResponse(&want, &ShardResponse{
+			Kind: ResponseRecords, Columns: []Column{{Name: graphColumn, TypeOID: graphOID}}, Records: [][]Cell{{{Bytes: data}}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := encodeGraphRow(nil, data); !bytes.Equal(got, want.Bytes()) {
+			t.Fatalf("%x, want %x", got, want.Bytes())
+		}
 	}
 }

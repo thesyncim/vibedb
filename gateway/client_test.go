@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -108,13 +109,13 @@ func TestClientRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SELECT: %v", err)
 	}
-	if sel.Kind != shardservice.ResponseRows || len(sel.Rows) != 1 {
+	if sel.Kind != shardservice.ResponseRows || sel.Rows.Len() != 1 {
 		t.Fatalf("SELECT = %+v, want one row", sel)
 	}
 	if sel.HasReadPosition || !sel.ReadPosition.IsZero() {
 		t.Fatalf("strong read claimed unimplemented applied position %+v", sel.ReadPosition)
 	}
-	if got := string(sel.Rows[0][0].Bytes); got != `"keep"` {
+	if got := string(shardservice.JSONRow(&sel.Rows, 0)[0].Bytes); got != `"keep"` {
 		t.Fatalf("selected id = %s, want \"keep\"", got)
 	}
 }
@@ -152,8 +153,8 @@ func TestClientBoundedRowBatchesAndConnectionReuse(t *testing.T) {
 		} else if len(batch.Columns) != 0 {
 			t.Fatalf("continuation repeated schema: %+v", batch.Columns)
 		}
-		for i := range batch.Rows {
-			ids = append(ids, string(batch.Rows[i][0].Bytes))
+		for i := range batch.Rows.Len() {
+			ids = append(ids, string(shardservice.JSONRow(&batch.Rows, i)[0].Bytes))
 		}
 		return nil
 	})
@@ -177,7 +178,7 @@ func TestClientBoundedRowBatchesAndConnectionReuse(t *testing.T) {
 	read := ownedReq(`SELECT id FROM docs WHERE id = ?`, shardservice.StringParam("a"))
 	read.ExecutionMode = shardservice.ExecutionReadOnly
 	resp, err := c.Do(ctx, "shard-a", read)
-	if err != nil || len(resp.Rows) != 1 {
+	if err != nil || resp.Rows.Len() != 1 {
 		t.Fatalf("post-stream read = %+v, %v", resp, err)
 	}
 }
@@ -214,7 +215,7 @@ func TestRoundTripBatchesAppliesConsumerBackpressure(t *testing.T) {
 		first := &shardservice.ShardResponse{
 			Kind:    shardservice.ResponseRowBatch,
 			Columns: []shardservice.Column{{Name: "id", TypeOID: 114}},
-			Rows:    [][]shardservice.Cell{{{Bytes: []byte(`"a"`)}}},
+			Rows:    rowsOfJSON([][]shardservice.Cell{{{Bytes: []byte(`"a"`)}}}),
 			RowBatch: shardservice.RowBatchReply{
 				ColumnCount: 1,
 			},
@@ -225,7 +226,7 @@ func TestRoundTripBatchesAppliesConsumerBackpressure(t *testing.T) {
 		}
 		second := &shardservice.ShardResponse{
 			Kind: shardservice.ResponseRowBatch,
-			Rows: [][]shardservice.Cell{{{Bytes: []byte(`"b"`)}}},
+			Rows: rowsOfJSON([][]shardservice.Cell{{{Bytes: []byte(`"b"`)}}}),
 			RowBatch: shardservice.RowBatchReply{
 				Sequence: 1, ColumnCount: 1, Final: true,
 			},
@@ -279,9 +280,9 @@ func TestRoundTripBatchesRejectsNegotiatedLimitViolation(t *testing.T) {
 		served <- shardservice.EncodeResponse(server, &shardservice.ShardResponse{
 			Kind:    shardservice.ResponseRowBatch,
 			Columns: []shardservice.Column{{Name: "id", TypeOID: 114}},
-			Rows: [][]shardservice.Cell{
+			Rows: rowsOfJSON([][]shardservice.Cell{
 				{{Bytes: []byte(`"a"`)}}, {{Bytes: []byte(`"b"`)}},
-			},
+			}),
 			RowBatch: shardservice.RowBatchReply{ColumnCount: 1, Final: true},
 		})
 	}()
@@ -391,7 +392,7 @@ func TestRoundTripValidatesReadPositionProof(t *testing.T) {
 		}
 	}
 	rowsAt := func(p Position) *shardservice.ShardResponse {
-		resp := shardservice.RowsResponse(nil, nil)
+		resp := shardservice.RowsResponse(nil, colwire.Rows{})
 		resp.HasReadPosition = true
 		resp.ReadPosition = p
 		return resp
@@ -405,7 +406,7 @@ func TestRoundTripValidatesReadPositionProof(t *testing.T) {
 	}{
 		{
 			name:     "missing",
-			resp:     shardservice.RowsResponse(nil, nil),
+			resp:     shardservice.RowsResponse(nil, colwire.Rows{}),
 			wantKind: shardservice.ErrorPositionUnsupported,
 			wantIs:   ErrPositionUnsupported,
 		},

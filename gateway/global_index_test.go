@@ -379,7 +379,7 @@ func TestGlobalIndexBaseCallsCarrySortedNativePrimaryCandidates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	response := shardservice.RowsResponse(
+	response := shardservice.RecordsResponse(
 		[]shardservice.Column{{Name: "locator"}},
 		[][]shardservice.Cell{
 			{{Bytes: []byte(`["tenant-7","message-z"]`)}},

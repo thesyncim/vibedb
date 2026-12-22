@@ -1,7 +1,6 @@
 package shardservice
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"math"
@@ -12,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -542,7 +542,6 @@ type ftsConnScratch struct {
 	rowDocIDs []tin.DocID
 	scores    []float64
 	order     []int
-	numArena  []byte
 	statsCols [1]Column
 	statsCell [1]Cell
 	statsRow  [1][]Cell
@@ -639,7 +638,7 @@ func (c *shardConn) buildFTSCacheEntry(
 
 // executeFTSStats collects exact shard-local BM25 corpus statistics
 // (tin.ShardStats) for (Table, Path, Query) over the shard's snapshot and
-// returns the compact binary wire encoding in resp.Rows[0][0].Bytes.
+// returns the compact binary wire encoding in resp.Records[0][0].Bytes.
 //
 // On warm reads, stats are served directly from the generation-invalidated
 // cached tin.Index in O(query terms) with zero document scans. Concurrent cold
@@ -692,9 +691,9 @@ func (c *shardConn) executeFTSStats(req *ShardRequest) *ShardResponse {
 	c.fts.statsCell[0] = Cell{Bytes: c.fts.encBuf}
 	c.fts.statsRow[0] = c.fts.statsCell[:]
 	c.fts.statsResp = ShardResponse{
-		Kind:    ResponseRows,
+		Kind:    ResponseRecords,
 		Columns: c.fts.statsCols[:],
-		Rows:    c.fts.statsRow[:],
+		Records: c.fts.statsRow[:],
 	}
 	return &c.fts.statsResp
 }
@@ -721,7 +720,7 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 		return NewErrorResponse(ErrorMalformedRequest, "shardservice: invalid FTS GlobalStats: "+err.Error())
 	}
 
-	n := len(resp.Rows)
+	n := resp.Rows.Len()
 	textCol := int(cfg.TextCol)
 	if n == 0 {
 		if cfg.StripTextCol {
@@ -760,29 +759,8 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 				}
 				rowDocIDs := c.fts.rowDocIDs
 				allFound := true
-				for i, row := range resp.Rows {
-					if textCol >= len(row) || row[textCol].Null {
-						rowDocIDs[i] = ftsNoDocID
-						continue
-					}
-					raw := row[textCol].Bytes
-					if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
-						inner := raw[1 : len(raw)-1]
-						if bytes.IndexByte(inner, '\\') < 0 && bytes.IndexByte(inner, '"') < 0 {
-							if id, found := entry.textToDoc[string(inner)]; found {
-								rowDocIDs[i] = id
-								continue
-							}
-							allFound = false
-							break
-						}
-					}
-					val, parseErr := vibejson.Parse(raw)
-					if parseErr != nil {
-						rowDocIDs[i] = ftsNoDocID
-						continue
-					}
-					s, ok := val.Text()
+				for i, cell := range resp.Rows.Column(textCol) {
+					s, ok := cell.Text()
 					if !ok {
 						rowDocIDs[i] = ftsNoDocID
 						continue
@@ -813,7 +791,7 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 							} else {
 								cutoff := scored[searchK-1].Score
 								order := c.fts.order[:0]
-								for i := range resp.Rows {
+								for i := range n {
 									if scores[i] > cutoff {
 										order = append(order, i)
 									}
@@ -846,15 +824,8 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 			texts := make([]string, n)
 			hasText := make([]bool, n)
 			ix := tin.NewIndex()
-			for i, row := range resp.Rows {
-				if textCol >= len(row) || row[textCol].Null {
-					continue
-				}
-				val, err := vibejson.Parse(row[textCol].Bytes)
-				if err != nil {
-					continue
-				}
-				if s, ok := val.Text(); ok {
+			for i, cell := range resp.Rows.Column(textCol) {
+				if s, ok := cell.Text(); ok {
 					texts[i] = s
 					hasText[i] = true
 					ix.AddBytes(tin.DocID(i), byteview.Bytes(s))
@@ -893,7 +864,7 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 				}
 			}
 			if !scoredFast {
-				for i := range resp.Rows {
+				for i := range n {
 					if hasText[i] {
 						scores[i] = ftsScoreDocWithGlobalStats(byteview.Bytes(texts[i]), q, gs)
 					}
@@ -928,85 +899,52 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 		return c.finishFTSOrdered(resp, cfg, scores, order[:keep])
 	}
 
-	c.formatFTSScoreCols(resp.Rows, cfg.ScoreCols, scores)
-	if cfg.StripTextCol {
-		resp.Columns = removeColumnAt(resp.Columns, textCol)
-		for i := range resp.Rows {
-			resp.Rows[i] = removeCellAt(resp.Rows[i], textCol)
-		}
-	}
-	return resp
+	return finishFTSRows(resp, cfg, scores)
 }
 
-// finishFTSOrdered materializes the kept rows in order, formats ScoreCols only
-// for those kept rows, and strips TextCol when requested.
+// finishFTSOrdered keeps the rows of order, in that order.
 func (c *shardConn) finishFTSOrdered(
 	resp *ShardResponse,
 	cfg *FTSGlobalScoreRequest,
 	scores []float64,
 	order []int,
 ) *ShardResponse {
-	keep := len(order)
-	sorted := make([][]Cell, keep)
-	if len(cfg.ScoreCols) > 0 {
-		need := keep * 24
-		if cap(c.fts.numArena) < need {
-			c.fts.numArena = make([]byte, 0, need)
-		}
-		numArena := c.fts.numArena[:0]
-		for i, rowIdx := range order {
-			row := resp.Rows[rowIdx]
-			sc := scores[rowIdx]
-			if math.IsNaN(sc) || math.IsInf(sc, 0) {
-				sc = 0
+	resp.Rows = resp.Rows.Select(order)
+	kept := make([]float64, len(order))
+	for i, row := range order {
+		kept[i] = scores[row]
+	}
+	return finishFTSRows(resp, cfg, kept)
+}
+
+// finishFTSRows fills the score columns, one score per row, and drops the text
+// column when the caller does not want it.
+func finishFTSRows(resp *ShardResponse, cfg *FTSGlobalScoreRequest, scores []float64) *ShardResponse {
+	if len(cfg.ScoreCols) != 0 && len(scores) != 0 {
+		spelled := make([]byte, 0, len(scores)*24)
+		cells := make([]query.Cell, len(scores))
+		for i, score := range scores {
+			if math.IsNaN(score) || math.IsInf(score, 0) {
+				score = 0
 			}
-			start := len(numArena)
-			numArena = strconv.AppendFloat(numArena, sc, 'f', -1, 64)
-			formatted := numArena[start:len(numArena):len(numArena)]
-			for _, col := range cfg.ScoreCols {
-				row[col] = Cell{Bytes: formatted}
+			start := len(spelled)
+			spelled = strconv.AppendFloat(spelled, score, 'f', -1, 64)
+			cell, err := query.ParseJSONCell(spelled[start:len(spelled):len(spelled)])
+			if err != nil {
+				return classifyError(err)
 			}
-			sorted[i] = row
+			cells[i] = cell
 		}
-		c.fts.numArena = numArena
-	} else {
-		for i, rowIdx := range order {
-			sorted[i] = resp.Rows[rowIdx]
+		for _, col := range cfg.ScoreCols {
+			resp.Rows.SetColumn(int(col), cells)
 		}
 	}
-	resp.Rows = sorted
 	if cfg.StripTextCol {
 		textCol := int(cfg.TextCol)
 		resp.Columns = removeColumnAt(resp.Columns, textCol)
-		for i := range resp.Rows {
-			resp.Rows[i] = removeCellAt(resp.Rows[i], textCol)
-		}
+		resp.Rows = resp.Rows.DropColumn(textCol)
 	}
 	return resp
-}
-
-func (c *shardConn) formatFTSScoreCols(rows [][]Cell, scoreCols []int32, scores []float64) {
-	if len(scoreCols) == 0 {
-		return
-	}
-	need := len(rows) * 24
-	if cap(c.fts.numArena) < need {
-		c.fts.numArena = make([]byte, 0, need)
-	}
-	numArena := c.fts.numArena[:0]
-	for i := range rows {
-		sc := scores[i]
-		if math.IsNaN(sc) || math.IsInf(sc, 0) {
-			sc = 0
-		}
-		start := len(numArena)
-		numArena = strconv.AppendFloat(numArena, sc, 'f', -1, 64)
-		formatted := numArena[start:len(numArena):len(numArena)]
-		for _, col := range scoreCols {
-			rows[i][col] = Cell{Bytes: formatted}
-		}
-	}
-	c.fts.numArena = numArena
 }
 
 // ftsPopulateScoresFromHits maps tin.Scored hits from a cached index onto
@@ -1364,13 +1302,6 @@ func removeColumnAt(cols []Column, idx int) []Column {
 	out := make([]Column, 0, len(cols)-1)
 	out = append(out, cols[:idx]...)
 	out = append(out, cols[idx+1:]...)
-	return out
-}
-
-func removeCellAt(row []Cell, idx int) []Cell {
-	out := make([]Cell, 0, len(row)-1)
-	out = append(out, row[:idx]...)
-	out = append(out, row[idx+1:]...)
 	return out
 }
 

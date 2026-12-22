@@ -89,8 +89,11 @@ const (
 
 // jsonText is a top level column's JSON text and its record with shredding.
 type jsonText struct {
-	lens    []int64
-	data    []byte
+	lens []int64
+	data []byte
+	// held are values that stay in the caller's result until the batch is
+	// written, and so reach it in one copy. They stand in for data.
+	held    [][]byte
 	skip    int // batches left to send as text without trying
 	backoff int
 }
@@ -116,7 +119,12 @@ func (e *Encoder) addJSON(b *colBuilder, raw []byte) {
 		return // already kept as text, among the column's spelled values
 	}
 	t.lens = append(t.lens, int64(len(raw)))
-	t.data = append(t.data, raw...)
+	if e.holds && len(t.data) == 0 {
+		t.held = append(t.held, raw)
+	} else {
+		t.own()
+		t.data = append(t.data, raw...)
+	}
 	e.bound += len(raw) + 6
 }
 
@@ -165,7 +173,30 @@ func (e *Encoder) appendJSON(dst []byte, b *colBuilder) []byte {
 func (e *Encoder) appendJSONText(dst []byte, t *jsonText) []byte {
 	dst = append(dst, nodeText)
 	dst = e.appendVec(dst, t.lens)
-	return e.appendSection(dst, t.data)
+	if e.opts.LZ4 {
+		t.own()
+	}
+	if len(t.held) == 0 {
+		return e.appendSection(dst, t.data)
+	}
+	dst = append(dst, sectionStored)
+	for _, raw := range t.held {
+		dst = append(dst, raw...)
+	}
+	return dst
+}
+
+// own copies the held values, for a layout or a caller that needs them so.
+func (t *jsonText) own() {
+	for _, raw := range t.held {
+		t.data = append(t.data, raw...)
+	}
+	t.release()
+}
+
+func (t *jsonText) release() {
+	clear(t.held)
+	t.held = t.held[:0]
 }
 
 func (m *nodeMark) restore() {

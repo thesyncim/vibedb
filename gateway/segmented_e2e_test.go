@@ -64,7 +64,7 @@ func TestSegmentedExecBatchAcross65RealShardServers(t *testing.T) {
 		if readErr != nil {
 			t.Fatalf("verify shard %d: %v", index, readErr)
 		}
-		if got := decodeInts(t, response.Rows); !equalInts(got, []int64{int64(index + 1)}) {
+		if got := decodeInts(t, cellsOf(response.Rows)); !equalInts(got, []int64{int64(index + 1)}) {
 			t.Fatalf("shard %d rows = %v, want [%d]", index, got, index+1)
 		}
 	}

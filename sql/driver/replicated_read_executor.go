@@ -80,6 +80,17 @@ func (l *ReplicatedReadLease) QueryInto(
 	return l.slot.prepared.QueryInto(ctx, values, dst)
 }
 
+// QueryColumnsInto is QueryInto for a caller that takes stored columns; see
+// [Prepared.QueryColumnsInto].
+func (l *ReplicatedReadLease) QueryColumnsInto(
+	ctx context.Context, values []any, sink query.ColumnSink, dst *Cursor,
+) (streamed bool, err error) {
+	if err := l.live(); err != nil {
+		return false, err
+	}
+	return l.slot.prepared.QueryColumnsInto(ctx, values, sink, dst)
+}
+
 // QueryCandidateKeysInto runs the prepared read over caller-owned primary
 // keys. The key bytes are borrowed only for this synchronous call.
 func (l *ReplicatedReadLease) QueryCandidateKeysInto(

@@ -2,9 +2,10 @@ package gateway
 
 import (
 	"fmt"
-	"github.com/thesyncim/vibedb/query"
 	"testing"
 	"time"
+
+	"github.com/thesyncim/vibedb/query"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"

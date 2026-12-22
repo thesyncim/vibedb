@@ -3,11 +3,13 @@ package colwire
 import (
 	"fmt"
 	"math/rand"
+	"strconv"
 	"strings"
 	"testing"
 
 	cw "github.com/thesyncim/vibedb/internal/colwire/colwiretest"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibedb/store"
 )
 
 // TestMatchTemplate changes every byte of a pattern to every other value.
@@ -84,5 +86,67 @@ func TestAppendColumnMatchesCells(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestHeldStringCells reads back string columns whose first cells promise a
+// pattern or repeats that later cells do or do not keep.
+func TestHeldStringCells(t *testing.T) {
+	rng := rand.New(rand.NewSource(4))
+	stamp := func(i int) string {
+		return fmt.Sprintf("20%02d-%02d-%02dT%02d:%02d:%02d.%03dZ", i%100, 1+i%12, 1+i%28, i%24, i%60, i*7%60, rng.Intn(1000))
+	}
+	numbered := func(format string) func(int) string {
+		return func(i int) string { return fmt.Sprintf(format, i*7919%100_000) }
+	}
+	kinds := map[string]func(int) string{
+		"stamp": stamp, "day": func(i int) string { return stamp(i)[:10] },
+		"code": numbered("ab-%05d"), "long code": numbered("order %05d of the last quarter "), "digits": numbered("1234567890123%05d"),
+		"too many digits": numbered("12345678901234%05d"), "short": func(i int) string { return fmt.Sprintf("%02d", i%100) },
+		"repeat":      func(i int) string { return strings.Repeat("xy", i%13) + "z" },
+		"long repeat": func(i int) string { return "a string longer than sixteen bytes " + strconv.Itoa(i%5) },
+		"text":        func(i int) string { return strconv.FormatUint(rng.Uint64(), 36) },
+	}
+	breaks := []string{"", "2024-01-02T03:04:05,678Z", "2024-01-02T03:04:0a.678Z", "ab-0000:", "ab-0000/", "ab-00001x", `é\n`, "\x7f\x7f-\x7f\x7f\x7f\x7f\x7f", strings.Repeat("long", 80)}
+	for name, value := range kinds {
+		for _, at := range []int{-1, 3, 64, 700} {
+			for _, odd := range breaks {
+				var segment store.Segment
+				var want []string
+				for i := range 1000 {
+					spelled := `"` + value(i) + `"`
+					if i == at {
+						spelled = `"` + odd + `"`
+					} else if i%97 == 5 {
+						spelled = "null"
+					}
+					want = append(want, spelled)
+					if _, err := segment.Append([]byte(`{"c0":` + spelled + `}`)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				statement, err := query.PrepareStatement("SELECT c0 FROM docs")
+				if err != nil {
+					t.Fatal(err)
+				}
+				var exec query.Exec
+				cursor, err := statement.RunInto(&exec, query.FromSegment(&segment), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				again := cursor
+				w := NewStreamWriter(1, StreamOptions{BatchRows: 900})
+				if err := w.AppendCursor(&cursor, nil); err != nil {
+					t.Fatal(err)
+				}
+				if rows := checkWire(t, name, w.Finish(), again, 1); rows != len(want) {
+					t.Fatal(name, rows)
+				}
+				exec.Release()
+				if at < 0 {
+					break
+				}
+			}
+		}
 	}
 }

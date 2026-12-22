@@ -1,17 +1,15 @@
 package gateway
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedagg"
-	"github.com/thesyncim/vibedb/internal/filterterm"
+	queryengine "github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	vibejson "github.com/thesyncim/vibejson"
-	jsondoc "github.com/thesyncim/vibejson/document"
 )
 
 // The shard-result merge: a single-shard route streams through unchanged; a
@@ -20,11 +18,9 @@ import (
 // over the shards' already-ordered rows. Skip OFFSET while advancing the
 // cursors and retain only the global result window.
 //
-// The wire carries each cell as opaque JSON bytes with one type OID, so the
-// cross-shard sort comparator decodes the JSON of each sort-key column and
-// compares under the same total order the local executor sorts by: null < bool
-// < number < string < container, numbers by exact decimal value, strings by
-// decoded content, containers by raw source bytes.
+// Shard rows arrive as typed columns. The cross-shard comparator orders their
+// cells as the local executor does: null < bool < number < string < container,
+// numbers by exact decimal value, strings by content, containers by spelling.
 
 // OrderKey names one sort-key column of the shard result and its direction. The
 // merge decodes only these columns. Null placement matches the local executor,
@@ -52,233 +48,32 @@ var ErrMergeColumn = errors.New("gateway: order key column is out of range for t
 // into the wrong output columns.
 var ErrMergeSchema = errors.New("gateway: shard result schemas do not match")
 
-// ErrMergeValue reports an invalid JSON sort-key cell. Heap comparators cannot
-// return errors, so k-way merge validates every key once before heap admission.
-var ErrMergeValue = errors.New("gateway: shard result contains an invalid JSON merge key")
-
 // ErrMergeAggregate reports a malformed or non-algebraic shard aggregate
 // state. The gateway fails closed rather than treating partial states as rows.
 var ErrMergeAggregate = errors.New("gateway: shard aggregate states cannot be merged")
 
-// scalar kinds, ordered to match the local executor's cross-type total order.
-const (
-	ckNull uint8 = iota
-	ckBool
-	ckNumber
-	ckString
-	ckContainer
-)
-
-var groupedNullJSON = [...]byte{'n', 'u', 'l', 'l'}
-
-// cellValue is one decoded sort-key value: its kind and just enough of its
-// content to compare exactly. A number keeps its spelling and an int64 fast path.
-type cellValue struct {
-	kind  uint8
-	bval  bool
-	isInt bool
-	ival  int64
-	num   []byte
-	valid bool
-	sval  []byte
-	raw   []byte
-}
-
-// classifyCell decodes one wire cell into a comparable value under the query's
-// total order. An explicit null cell and a null literal are one value.
-func classifyCell(c shardservice.Cell) cellValue {
-	var text []byte
-	return classifyCellInto(c, &text)
-}
-
-func classifyCellInto(c shardservice.Cell, text *[]byte) cellValue {
-	if c.Null {
-		return cellValue{kind: ckNull, valid: true}
-	}
-	b := c.Bytes
-	// Only the four JSON whitespace bytes may surround a token. Empty
-	// non-null cells are malformed and cannot stand in for SQL NULL.
-	if len(b) != 0 && (b[0] <= ' ' || b[len(b)-1] <= ' ') {
-		b = bytes.Trim(b, " \t\r\n")
-	}
-	if len(b) == 0 || b[0] <= ' ' || b[len(b)-1] <= ' ' {
-		return cellValue{}
-	}
-	// Single-pass fast paths for the dominant canonical wire tokens: signed
-	// JSON integers fitting in int64, unescaped ASCII strings, null, and
-	// booleans. Any complex or invalid token falls through to vibejson.Valid.
-	switch b[0] {
-	case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-':
-		if i, ok := parseCanonicalJSONInt64(b); ok {
-			return cellValue{kind: ckNumber, isInt: true, ival: i, num: b, valid: true}
+// compareOrderedCells returns the sign of a - b under one sort key.
+func compareOrderedCells(a, b *queryengine.Cell, order OrderKey) int {
+	if order.Nulls != sqlast.WindowNullsDefault && (a.IsNull() || b.IsNull()) {
+		if a.IsNull() == b.IsNull() {
+			return 0
 		}
-	case '"':
-		if len(b) >= 2 && b[len(b)-1] == '"' {
-			inner := b[1 : len(b)-1]
-			plain := true
-			for i := 0; i < len(inner); i++ {
-				ch := inner[i]
-				if ch < 0x20 || ch >= 0x80 || ch == '"' || ch == '\\' {
-					plain = false
-					break
-				}
-			}
-			if plain {
-				return cellValue{kind: ckString, sval: inner, valid: true}
-			}
-		}
-	case 'n':
-		if len(b) == 4 && b[1] == 'u' && b[2] == 'l' && b[3] == 'l' {
-			return cellValue{kind: ckNull, valid: true}
-		}
-	case 't':
-		if len(b) == 4 && b[1] == 'r' && b[2] == 'u' && b[3] == 'e' {
-			return cellValue{kind: ckBool, bval: true, valid: true, raw: b}
-		}
-	case 'f':
-		if len(b) == 5 && b[1] == 'a' && b[2] == 'l' && b[3] == 's' && b[4] == 'e' {
-			return cellValue{kind: ckBool, bval: false, valid: true, raw: b}
-		}
-	}
-	valid := vibejson.Valid(b)
-	raw := vibejson.RawValue{Src: b}
-	switch raw.Kind() {
-	case jsondoc.Null:
-		return cellValue{kind: ckNull, valid: valid}
-	case jsondoc.Bool:
-		value, _ := raw.Bool()
-		return cellValue{kind: ckBool, bval: value, valid: valid, raw: b}
-	case jsondoc.String:
-		if !valid {
-			return cellValue{kind: ckString, valid: false, raw: b}
-		}
-		if value, clean := raw.StringBytes(); clean {
-			return cellValue{kind: ckString, sval: value, valid: true}
-		}
-		mark := len(*text)
-		value, ok, err := raw.AppendText(*text)
-		if err == nil && ok {
-			*text = value
-			return cellValue{kind: ckString, sval: value[mark:], valid: true}
-		}
-		return cellValue{kind: ckString, valid: false, raw: b}
-	case jsondoc.Number:
-		v := cellValue{kind: ckNumber, num: b, valid: valid}
-		if !v.valid {
-			return v
-		}
-		if i, ok := raw.Int64(); ok {
-			v.isInt, v.ival = true, i
-		}
-		return v
-	default:
-		return cellValue{kind: ckContainer, raw: b, valid: valid}
-	}
-}
-
-func parseCanonicalJSONInt64(b []byte) (int64, bool) {
-	if len(b) == 0 {
-		return 0, false
-	}
-	neg := false
-	i := 0
-	if b[0] == '-' {
-		neg = true
-		i = 1
-		if len(b) == 1 {
-			return 0, false
-		}
-	}
-	if b[i] == '0' {
-		return 0, len(b) == i+1
-	}
-	if b[i] < '1' || b[i] > '9' {
-		return 0, false
-	}
-	const maxPos = uint64(1<<63 - 1)
-	const maxNeg = uint64(1 << 63)
-	limit := maxPos
-	if neg {
-		limit = maxNeg
-	}
-	var mag uint64
-	for ; i < len(b); i++ {
-		c := b[i]
-		if c < '0' || c > '9' {
-			return 0, false
-		}
-		d := uint64(c - '0')
-		if mag > (limit-d)/10 {
-			return 0, false
-		}
-		mag = mag*10 + d
-	}
-	if neg {
-		return -int64(mag), true
-	}
-	return int64(mag), true
-}
-
-// compareCells returns the sign of a - b under the query's total order over JSON
-// values.
-func compareCells(a, b cellValue) int {
-	return compareCellPtrs(&a, &b)
-}
-
-func compareCellPtrs(a, b *cellValue) int {
-	if a.kind != b.kind {
-		if a.kind < b.kind {
+		if a.IsNull() == (order.Nulls == sqlast.WindowNullsFirst) {
 			return -1
 		}
 		return 1
 	}
-	switch a.kind {
-	case ckNull:
-		return 0
-	case ckBool:
-		switch {
-		case a.bval == b.bval:
-			return 0
-		case !a.bval:
-			return -1
-		default:
-			return 1
-		}
-	case ckNumber:
-		if !a.valid || !b.valid {
-			return bytes.Compare(a.num, b.num)
-		}
-		if a.isInt && b.isInt {
-			switch {
-			case a.ival < b.ival:
-				return -1
-			case a.ival > b.ival:
-				return 1
-			default:
-				return 0
-			}
-		}
-		return compareNumberSpelling(a.num, b.num)
-	case ckString:
-		return bytes.Compare(a.sval, b.sval)
-	default:
-		return bytes.Compare(a.raw, b.raw)
+	cmp := queryengine.CompareCells(a, b)
+	if order.Desc {
+		return -cmp
 	}
+	return cmp
 }
 
-// compareNumberSpelling compares two JSON numbers without expanding their
-// decimal exponents. A short hostile value such as 1e1000000000 therefore has
-// work proportional to its spelling rather than its mathematical magnitude.
-func compareNumberSpelling(a, b []byte) int {
-	return filterterm.CompareValidatedJSONNumbers(a, b)
-}
-
-// A shardRun keeps only its current head decoded. Escaped keys borrow
-// text until the next advance of this shard. idx breaks ties by shard.
+// A shardRun is the position of the merge in one shard's rows. idx breaks ties
+// by shard.
 type shardRun struct {
-	rows [][]shardservice.Cell
-	keys []cellValue
-	text []byte
+	rows colwire.Rows
 	pos  int
 	idx  int
 }
@@ -313,9 +108,8 @@ func mergeHeapSiftDown(runs []*shardRun, order []OrderKey, i int) {
 // compareHeads compares the current head rows of two runs across the sort keys,
 // negating each descending key, and returns the first non-zero sign.
 func compareHeads(a, b *shardRun, order []OrderKey) int {
-	ka, kb := a.keys, b.keys
-	for k := range order {
-		c := compareOrderedCellPtrs(&ka[k], &kb[k], order[k])
+	for _, key := range order {
+		c := compareOrderedCells(&a.rows.Column(key.Column)[a.pos], &b.rows.Column(key.Column)[b.pos], key)
 		if c != 0 {
 			return c
 		}
@@ -323,383 +117,158 @@ func compareHeads(a, b *shardRun, order []OrderKey) int {
 	return 0
 }
 
-func compareOrderedCellPtrs(a, b *cellValue, order OrderKey) int {
-	if order.Nulls != sqlast.WindowNullsDefault && (a.kind == ckNull || b.kind == ckNull) {
-		if a.kind == b.kind {
-			return 0
-		}
-		if (a.kind == ckNull) == (order.Nulls == sqlast.WindowNullsFirst) {
-			return -1
-		}
-		return 1
-	}
-	cmp := compareCellPtrs(a, b)
-	if order.Desc {
-		return -cmp
-	}
-	return cmp
+// rowSorter orders the positions of one result. Equal rows keep their order.
+type rowSorter struct {
+	keys  [][]queryengine.Cell // the column of each sort key
+	order []OrderKey
 }
 
-type groupedSortEntry struct {
-	row     []shardservice.Cell
-	keys    []cellValue
-	text    []byte
-	ordinal int
+func newRowSorter(rows *colwire.Rows, order []OrderKey) rowSorter {
+	sorter := rowSorter{keys: make([][]queryengine.Cell, len(order)), order: order}
+	for i, key := range order {
+		sorter.keys[i] = rows.Column(key.Column)
+	}
+	return sorter
 }
 
-func compareGroupedSortEntries(a, b *groupedSortEntry, order []OrderKey) int {
-	for key := range order {
-		comparison := compareOrderedCellPtrs(&a.keys[key], &b.keys[key], order[key])
-		if comparison != 0 {
-			return comparison
+func (s *rowSorter) compare(a, b int) int {
+	for i, cells := range s.keys {
+		if c := compareOrderedCells(&cells[a], &cells[b], s.order[i]); c != 0 {
+			return c
 		}
 	}
-	switch {
-	case a.ordinal < b.ordinal:
-		return -1
-	case a.ordinal > b.ordinal:
-		return 1
-	default:
-		return 0
-	}
+	return a - b
 }
 
-func groupedTopKSiftDown(entries []groupedSortEntry, order []OrderKey, i int) {
-	// Max-heap in requested order so the worst retained row is at entries[0].
-	n := len(entries)
-	moving := entries[i]
+// siftDown restores a max-heap, whose root is the worst position it retains.
+func (s *rowSorter) siftDown(heap []int, i int) {
+	moving := heap[i]
 	for {
-		left := 2*i + 1
-		if left >= n {
+		worst := 2*i + 1
+		if worst >= len(heap) {
 			break
 		}
-		worst := left
-		if right := left + 1; right < n &&
-			compareGroupedSortEntries(&entries[right], &entries[left], order) > 0 {
+		if right := worst + 1; right < len(heap) && s.compare(heap[right], heap[worst]) > 0 {
 			worst = right
 		}
-		if compareGroupedSortEntries(&entries[worst], &moving, order) <= 0 {
+		if s.compare(heap[worst], moving) <= 0 {
 			break
 		}
-		entries[i] = entries[worst]
+		heap[i] = heap[worst]
 		i = worst
 	}
-	entries[i] = moving
+	heap[i] = moving
+}
+
+// positions returns the first count of rows positions in order. It keeps no
+// more than count while it reads the rows.
+func (s *rowSorter) positions(rows, count int) []int {
+	out := make([]int, count)
+	for i := range out {
+		out[i] = i
+	}
+	if count < rows {
+		for i := count/2 - 1; i >= 0; i-- {
+			s.siftDown(out, i)
+		}
+		for row := count; row < rows; row++ {
+			if s.compare(row, out[0]) < 0 {
+				out[0] = row
+				s.siftDown(out, 0)
+			}
+		}
+	}
+	slices.SortFunc(out, s.compare)
+	return out
 }
 
 // finalizeGroupedRows applies the coordinator-only stage after exact grouped
-// aggregation. ORDER BY with a strict LIMIT retains only K decoded key tuples;
-// ORDER BY without LIMIT performs one bounded full sort. LIMIT without order
-// trims stable first-appearance order without allocating.
-func finalizeGroupedRows(
-	rows [][]shardservice.Cell,
-	order []OrderKey,
-	limit int,
-	maxBytes uint64,
-) ([][]shardservice.Cell, error) {
+// aggregation: ORDER BY, then LIMIT. A strict LIMIT retains only the positions
+// it returns.
+func finalizeGroupedRows(rows colwire.Rows, order []OrderKey, limit int, maxBytes uint64) (colwire.Rows, error) {
 	return finalizeGroupedRowsWindow(rows, order, 0, limit, limit > 0, maxBytes)
 }
 
 func finalizeGroupedRowsWindow(
-	rows [][]shardservice.Cell,
+	rows colwire.Rows,
 	order []OrderKey,
 	offset int,
 	limit int,
 	hasLimit bool,
 	maxBytes uint64,
-) ([][]shardservice.Cell, error) {
+) (colwire.Rows, error) {
 	if limit < 0 || offset < 0 {
-		return nil, fmt.Errorf("%w: grouped LIMIT is negative", ErrMergeAggregate)
-	}
-	if len(order) == 0 {
-		return sliceGroupedWindow(rows, offset, limit, hasLimit), nil
+		return colwire.Rows{}, fmt.Errorf("%w: grouped LIMIT is negative", ErrMergeAggregate)
 	}
 	for _, key := range order {
-		if key.Column < 0 || (len(rows) != 0 && key.Column >= len(rows[0])) {
-			return nil, ErrMergeColumn
+		if key.Column < 0 || (rows.Len() != 0 && key.Column >= rows.Columns()) {
+			return colwire.Rows{}, ErrMergeColumn
 		}
 	}
-	if len(rows) < 2 {
-		return sliceGroupedWindow(rows, offset, limit, hasLimit), nil
+	if len(order) == 0 || rows.Len() < 2 {
+		from, to := rowWindow(rows.Len(), offset, limit, hasLimit)
+		return rows.Slice(from, to), nil
 	}
-	retain := len(rows)
-	if hasLimit {
-		if offset > int(^uint(0)>>1)-limit {
-			return nil, fmt.Errorf("%w: grouped OFFSET + LIMIT overflows", ErrMergeAggregate)
-		}
-		retain = min(retain, offset+limit)
-		if retain == 0 {
-			return rows[:0], nil
-		}
+	from, to := rowWindow(rows.Len(), offset, limit, hasLimit)
+	if from == to {
+		return rows.Slice(0, 0), nil
 	}
-	if hasLimit && retain < len(rows) {
-		selected, err := groupedTopK(rows, order, retain, maxBytes)
-		if err != nil {
-			return nil, err
-		}
-		return sliceGroupedWindow(selected, offset, limit, true), nil
+	if state := uint64(to) * 8; maxBytes != 0 && state > maxBytes {
+		return colwire.Rows{}, fmt.Errorf("%w: grouped sort state %d bytes exceeds %d-byte cap",
+			ErrMergeAggregate, state, maxBytes)
 	}
-	ordered, err := groupedFullSort(rows, order, maxBytes)
-	if err != nil {
-		return nil, err
-	}
-	return sliceGroupedWindow(ordered, offset, limit, hasLimit), nil
+	sorter := newRowSorter(&rows, order)
+	return rows.Select(sorter.positions(rows.Len(), to)[from:]), nil
 }
 
-func sliceGroupedWindow(rows [][]shardservice.Cell, offset, limit int, hasLimit bool) [][]shardservice.Cell {
-	if offset >= len(rows) {
-		return rows[:0]
+// rowWindow returns the bounds of OFFSET and LIMIT within rows rows.
+func rowWindow(rows, offset, limit int, hasLimit bool) (from, to int) {
+	from = min(offset, rows)
+	if hasLimit && limit < rows-from {
+		return from, from + limit
 	}
-	rows = rows[offset:]
-	if hasLimit && limit < len(rows) {
-		rows = rows[:limit]
-	}
-	return rows
-}
-
-func groupedTopK(
-	rows [][]shardservice.Cell,
-	order []OrderKey,
-	limit int,
-	maxBytes uint64,
-) ([][]shardservice.Cell, error) {
-	maxText := 0
-	for _, row := range rows {
-		maxText = max(maxText, groupedEscapedTextBytes(row, order))
-	}
-	if err := admitGroupedSortState(limit+1, len(order), maxText, maxBytes); err != nil {
-		return nil, err
-	}
-	hasEscapedText := maxText > 0
-	keySlab := make([]cellValue, (limit+1)*len(order))
-	entries := make([]groupedSortEntry, limit)
-	for row := 0; row < limit; row++ {
-		entries[row].keys = keySlab[row*len(order) : (row+1)*len(order)]
-		if err := prepareGroupedSortEntry(&entries[row], rows[row], order, row, hasEscapedText); err != nil {
-			return nil, err
-		}
-	}
-	for i := limit/2 - 1; i >= 0; i-- {
-		groupedTopKSiftDown(entries, order, i)
-	}
-	candidate := groupedSortEntry{keys: keySlab[limit*len(order):]}
-	if len(order) == 1 && !hasEscapedText {
-		ord0 := order[0]
-		col0 := ord0.Column
-		for row := limit; row < len(rows); row++ {
-			if len(candidate.text) != 0 {
-				candidate.text = candidate.text[:0]
-			}
-			kv := classifyCellInto(rows[row][col0], &candidate.text)
-			if !kv.valid {
-				return nil, fmt.Errorf("%w: grouped row %d column %d", ErrMergeValue, row, col0)
-			}
-			cmp := compareOrderedCellPtrs(&kv, &entries[0].keys[0], ord0)
-			if cmp > 0 || (cmp == 0 && row >= entries[0].ordinal) {
-				continue
-			}
-			candidate.row = rows[row]
-			candidate.ordinal = row
-			candidate.keys[0] = kv
-			displaced := entries[0]
-			entries[0] = candidate
-			candidate = displaced
-			groupedTopKSiftDown(entries, order, 0)
-		}
-	} else {
-		for row := limit; row < len(rows); row++ {
-			if err := prepareGroupedSortEntry(&candidate, rows[row], order, row, hasEscapedText); err != nil {
-				return nil, err
-			}
-			if compareGroupedSortEntries(&candidate, &entries[0], order) >= 0 {
-				continue
-			}
-			displaced := entries[0]
-			entries[0] = candidate
-			candidate = displaced
-			groupedTopKSiftDown(entries, order, 0)
-		}
-	}
-	slices.SortFunc(entries, func(a, b groupedSortEntry) int {
-		return compareGroupedSortEntries(&a, &b, order)
-	})
-	out := make([][]shardservice.Cell, limit)
-	for row := range out {
-		out[row] = entries[row].row
-	}
-	return out, nil
-}
-
-func groupedFullSort(
-	rows [][]shardservice.Cell,
-	order []OrderKey,
-	maxBytes uint64,
-) ([][]shardservice.Cell, error) {
-	totalText := 0
-	for _, row := range rows {
-		text := groupedEscapedTextBytes(row, order)
-		if totalText > int(^uint(0)>>1)-text {
-			return nil, fmt.Errorf("%w: grouped sort text accounting overflow", ErrMergeAggregate)
-		}
-		totalText += text
-	}
-	if err := admitGroupedSortState(len(rows), len(order), totalText, maxBytes); err != nil {
-		return nil, err
-	}
-	entries := make([]groupedSortEntry, len(rows))
-	keySlab := make([]cellValue, len(rows)*len(order))
-	text := make([]byte, 0, totalText)
-	for row := range rows {
-		entries[row] = groupedSortEntry{
-			row: rows[row], keys: keySlab[row*len(order) : (row+1)*len(order)], ordinal: row,
-		}
-		for key := range order {
-			entries[row].keys[key] = classifyCellInto(rows[row][order[key].Column], &text)
-			if !entries[row].keys[key].valid {
-				return nil, fmt.Errorf("%w: grouped row %d column %d", ErrMergeValue, row, order[key].Column)
-			}
-		}
-	}
-	slices.SortFunc(entries, func(a, b groupedSortEntry) int {
-		return compareGroupedSortEntries(&a, &b, order)
-	})
-	out := make([][]shardservice.Cell, len(rows))
-	for row := range out {
-		out[row] = entries[row].row
-	}
-	return out, nil
-}
-
-func prepareGroupedSortEntry(
-	entry *groupedSortEntry,
-	row []shardservice.Cell,
-	order []OrderKey,
-	ordinal int,
-	hasEscapedText bool,
-) error {
-	if hasEscapedText {
-		textBytes := groupedEscapedTextBytes(row, order)
-		if cap(entry.text) < textBytes {
-			entry.text = make([]byte, 0, textBytes)
-		} else {
-			entry.text = entry.text[:0]
-		}
-	} else if len(entry.text) != 0 {
-		entry.text = entry.text[:0]
-	}
-	entry.row, entry.ordinal = row, ordinal
-	for key := range order {
-		entry.keys[key] = classifyCellInto(row[order[key].Column], &entry.text)
-		if !entry.keys[key].valid {
-			return fmt.Errorf("%w: grouped row %d column %d", ErrMergeValue, ordinal, order[key].Column)
-		}
-	}
-	return nil
-}
-
-func groupedEscapedTextBytes(row []shardservice.Cell, order []OrderKey) int {
-	total := 0
-	for _, key := range order {
-		cell := row[key.Column]
-		if cell.Null || len(cell.Bytes) < 2 {
-			continue
-		}
-		b := cell.Bytes
-		if b[0] <= ' ' {
-			b = bytes.TrimLeft(b, " \t\r\n")
-		}
-		if len(b) >= 2 && b[0] == '"' && bytes.IndexByte(b, '\\') >= 0 {
-			total += len(b)
-		}
-	}
-	return total
-}
-
-func admitGroupedSortState(rows, keys, textBytes int, maxBytes uint64) error {
-	if rows < 0 || keys < 0 || textBytes < 0 {
-		return fmt.Errorf("%w: grouped sort state is invalid", ErrMergeAggregate)
-	}
-	maxInt := int(^uint(0) >> 1)
-	if keys != 0 && rows > maxInt/keys {
-		return fmt.Errorf("%w: grouped sort key cardinality overflows address space", ErrMergeAggregate)
-	}
-	perRow := uint64(48)
-	if keys != 0 {
-		if uint64(keys) > (^uint64(0)-perRow)/96 {
-			return fmt.Errorf("%w: grouped sort state accounting overflow", ErrMergeAggregate)
-		}
-		perRow += uint64(keys) * 96
-	}
-	if uint64(rows) > (^uint64(0)-uint64(textBytes))/perRow {
-		return fmt.Errorf("%w: grouped sort state accounting overflow", ErrMergeAggregate)
-	}
-	stateBytes := uint64(rows)*perRow + uint64(textBytes)
-	if maxBytes != 0 && stateBytes > maxBytes {
-		return fmt.Errorf("%w: grouped sort state %d bytes exceeds %d-byte cap",
-			ErrMergeAggregate, stateBytes, maxBytes)
-	}
-	return nil
+	return from, rows
 }
 
 // mergeRows combines the shard responses into one ordered result. With no order
 // keys it concatenates in target order; with order keys it k-way merges the
 // already-ordered shards. A positive limit trims the merged rows. Columns come
 // from the first shard's row frame, and every response must be a row set.
-func mergeRows(results []*shardservice.ShardResponse, order []OrderKey, limit int) ([]shardservice.Column, [][]shardservice.Cell, error) {
+func mergeRows(results []*shardservice.ShardResponse, order []OrderKey, limit int) ([]shardservice.Column, colwire.Rows, error) {
 	return mergeRowsWindow(results, order, 0, limit, limit > 0)
 }
 
-func mergeRowsWindow(results []*shardservice.ShardResponse, order []OrderKey, offset, limit int, hasLimit bool) ([]shardservice.Column, [][]shardservice.Cell, error) {
+func mergeRowsWindow(results []*shardservice.ShardResponse, order []OrderKey, offset, limit int, hasLimit bool) ([]shardservice.Column, colwire.Rows, error) {
 	if len(results) == 0 {
-		return nil, nil, nil
+		return nil, colwire.Rows{}, nil
 	}
 	columns, err := validateRowResults(results)
 	if err != nil {
-		return nil, nil, err
+		return nil, colwire.Rows{}, err
 	}
 	if offset < 0 || limit < 0 {
-		return nil, nil, ErrMergeAggregate
-	}
-	if hasLimit && limit == 0 {
-		return columns, nil, nil
-	}
-	total := 0
-	for _, resp := range results {
-		if len(resp.Rows) > int(^uint(0)>>1)-total {
-			return nil, nil, ErrMergeSchema
-		}
-		total += len(resp.Rows)
-	}
-	size := total - min(total, offset)
-	if hasLimit {
-		size = min(size, limit)
-	}
-	if len(order) == 0 {
-		out := make([][]shardservice.Cell, 0, size)
-		for _, resp := range results {
-			if len(out) == size {
-				break
-			}
-			if offset >= len(resp.Rows) {
-				offset -= len(resp.Rows)
-				continue
-			}
-			part := resp.Rows[offset:]
-			offset = 0
-			out = append(out, part[:min(len(part), size-len(out))]...)
-		}
-		return columns, out, nil
+		return nil, colwire.Rows{}, ErrMergeAggregate
 	}
 	for _, key := range order {
 		if key.Column < 0 || key.Column >= len(columns) {
-			return nil, nil, ErrMergeColumn
+			return nil, colwire.Rows{}, ErrMergeColumn
 		}
 	}
-	rows, err := kwayMerge(results, order, offset, size)
-	if err != nil {
-		return nil, nil, err
+	total := 0
+	for _, resp := range results {
+		if resp.Rows.Len() > int(^uint(0)>>1)-total {
+			return nil, colwire.Rows{}, ErrMergeSchema
+		}
+		total += resp.Rows.Len()
 	}
-	return columns, rows, nil
+	from, to := rowWindow(total, offset, limit, hasLimit)
+	if from == to {
+		return columns, colwire.Rows{}, nil
+	}
+	if len(order) == 0 {
+		return columns, concatRows(results, from, to), nil
+	}
+	return columns, kwayMerge(results, order, from, to), nil
 }
 
 func validateRowResults(results []*shardservice.ShardResponse) ([]shardservice.Column, error) {
@@ -719,13 +288,60 @@ func validateRowResults(results []*shardservice.ShardResponse) ([]shardservice.C
 				return nil, ErrMergeSchema
 			}
 		}
-		for _, row := range resp.Rows {
-			if len(row) != len(columns) {
-				return nil, ErrMergeSchema
-			}
+		if resp.Rows.Len() != 0 && resp.Rows.Columns() != len(columns) {
+			return nil, ErrMergeSchema
 		}
 	}
 	return columns, nil
+}
+
+// rowSpeller spells one row at a time as JSON for distributedagg. The row it
+// returns is valid until the next call.
+type rowSpeller struct {
+	cells []shardservice.Cell
+	text  []byte
+}
+
+func (s *rowSpeller) row(rows *colwire.Rows, row int) []shardservice.Cell {
+	s.cells, s.text = s.cells[:0], s.text[:0]
+	for c := range rows.Columns() {
+		var cell shardservice.Cell
+		cell, s.text = shardservice.JSONCell(s.text, &rows.Column(c)[row])
+		s.cells = append(s.cells, cell)
+	}
+	return s.cells
+}
+
+// appendSpelledRow adds a row of JSON texts to rows, borrowing them.
+func appendSpelledRow(rows *colwire.Rows, cells []shardservice.Cell) error {
+	var stack [16]queryengine.Cell
+	row := stack[:0]
+	for i := range cells {
+		cell := queryengine.NullCell()
+		if !cells[i].Null {
+			var err error
+			if cell, err = queryengine.ParseJSONCell(cells[i].Bytes); err != nil {
+				return err
+			}
+		}
+		row = append(row, cell)
+	}
+	rows.AppendRow(row...)
+	return nil
+}
+
+// spelledRows returns a result of rows of columns JSON texts, borrowing them.
+func spelledRows(cells [][]shardservice.Cell, columns int) (colwire.Rows, error) {
+	rows := colwire.NewRows(columns, len(cells))
+	for _, row := range cells {
+		if len(row) != columns {
+			return colwire.Rows{}, ErrMergeSchema
+		}
+		if err := appendSpelledRow(&rows, row); err != nil {
+			return colwire.Rows{}, err
+		}
+	}
+	return rows, nil
 }
 
 // mergeAggregateRows combines one shard-local row per target. COUNT and SUM
@@ -735,24 +351,25 @@ func mergeAggregateRows(
 	kinds []sqlast.AggKind,
 	orders []aggregateArg,
 	maxBytes uint64,
-) ([]shardservice.Column, [][]shardservice.Cell, error) {
+) ([]shardservice.Column, colwire.Rows, error) {
 	columns, err := validateRowResults(results)
 	if err != nil {
-		return nil, nil, err
+		return nil, colwire.Rows{}, err
 	}
 	if len(columns) != len(kinds) {
-		return nil, nil, ErrMergeSchema
+		return nil, colwire.Rows{}, ErrMergeSchema
 	}
 	for _, response := range results {
-		if len(response.Rows) != 1 {
-			return nil, nil, fmt.Errorf("%w: shard returned %d aggregate rows, want one", ErrMergeAggregate, len(response.Rows))
+		if response.Rows.Len() != 1 {
+			return nil, colwire.Rows{}, fmt.Errorf("%w: shard returned %d aggregate rows, want one", ErrMergeAggregate, response.Rows.Len())
 		}
 	}
 	row := make([]shardservice.Cell, len(kinds))
+	cells := make([]shardservice.Cell, len(results))
+	var text []byte
 	for column, kind := range kinds {
-		cells := make([]shardservice.Cell, len(results))
 		for shard := range results {
-			cells[shard] = results[shard].Rows[0][column]
+			cells[shard], text = shardservice.JSONCell(text, &results[shard].Rows.Column(column)[0])
 		}
 		program, programErr := distributedAggregateKind(kind, extremeOrderAt(orders, column))
 		if programErr != nil || program == distributedagg.None {
@@ -761,14 +378,20 @@ func mergeAggregateRows(
 			row[column], err = distributedagg.MergeCells(program, cells, maxBytes)
 		}
 		if err != nil {
-			return nil, nil, errors.Join(ErrMergeAggregate, err)
+			return nil, colwire.Rows{}, errors.Join(ErrMergeAggregate, err)
 		}
 	}
-	return columns, [][]shardservice.Cell{row}, nil
+	rows, err := spelledRows([][]shardservice.Cell{row}, len(kinds))
+	if err != nil {
+		return nil, colwire.Rows{}, errors.Join(ErrMergeAggregate, err)
+	}
+	return columns, rows, nil
 }
 
 type groupedAggregateMerger struct {
-	shared *distributedagg.Merger
+	shared  *distributedagg.Merger
+	speller rowSpeller
+	columns int
 }
 
 func newGroupedAggregateMerger(
@@ -785,7 +408,7 @@ func newGroupedAggregateMerger(
 	if err != nil {
 		return nil, errors.Join(ErrMergeAggregate, err)
 	}
-	return &groupedAggregateMerger{shared: shared}, nil
+	return &groupedAggregateMerger{shared: shared, columns: len(kinds)}, nil
 }
 
 // mergeGroupedAggregateRows combines shard-local GROUP BY rows by the query
@@ -796,35 +419,31 @@ func mergeGroupedAggregateRows(
 	orders []aggregateArg,
 	groupKeys []int,
 	maxBytes uint64,
-) ([]shardservice.Column, [][]shardservice.Cell, error) {
+) ([]shardservice.Column, colwire.Rows, error) {
 	columns, err := validateRowResults(results)
 	if err != nil {
-		return nil, nil, err
+		return nil, colwire.Rows{}, err
 	}
 	if len(columns) != len(kinds) {
-		return nil, nil, ErrMergeSchema
+		return nil, colwire.Rows{}, ErrMergeSchema
 	}
 	merger, err := newGroupedAggregateMerger(kinds, orders, groupKeys, maxBytes)
 	if err != nil {
-		return nil, nil, err
+		return nil, colwire.Rows{}, err
 	}
 	hint := 0
 	for shard := range results {
-		if len(results[shard].Rows) > hint {
-			hint = len(results[shard].Rows)
-		}
+		hint = max(hint, results[shard].Rows.Len())
 	}
 	merger.reserve(hint)
 	for shard := range results {
-		for row := range results[shard].Rows {
-			if err := merger.add(results[shard].Rows[row]); err != nil {
-				return nil, nil, fmt.Errorf("%w: shard %d row %d: %v", ErrMergeAggregate, shard, row, err)
-			}
+		if row, err := merger.add(&results[shard].Rows); err != nil {
+			return nil, colwire.Rows{}, fmt.Errorf("%w: shard %d row %d: %v", ErrMergeAggregate, shard, row, err)
 		}
 	}
 	rows, err := merger.finish()
 	if err != nil {
-		return nil, nil, err
+		return nil, colwire.Rows{}, err
 	}
 	return columns, rows, nil
 }
@@ -836,100 +455,83 @@ func (m *groupedAggregateMerger) reserve(groupsHint int) {
 	m.shared.Reserve(groupsHint)
 }
 
-func (m *groupedAggregateMerger) add(row []shardservice.Cell) error {
+// add folds in every row, and names the row that failed.
+func (m *groupedAggregateMerger) add(rows *colwire.Rows) (int, error) {
 	if m == nil || m.shared == nil {
-		return ErrMergeAggregate
+		return 0, ErrMergeAggregate
 	}
-	if err := m.shared.Add(row); err != nil {
-		return errors.Join(ErrMergeAggregate, err)
+	for row := range rows.Len() {
+		if err := m.shared.Add(m.speller.row(rows, row)); err != nil {
+			return row, errors.Join(ErrMergeAggregate, err)
+		}
 	}
-	return nil
+	return 0, nil
 }
 
-func (m *groupedAggregateMerger) finish() ([][]shardservice.Cell, error) {
+func (m *groupedAggregateMerger) finish() (colwire.Rows, error) {
 	if m == nil || m.shared == nil {
-		return nil, ErrMergeAggregate
+		return colwire.Rows{}, ErrMergeAggregate
 	}
-	rows, err := m.shared.Finish()
+	cells, err := m.shared.Finish()
 	if err != nil {
-		return nil, errors.Join(ErrMergeAggregate, err)
+		return colwire.Rows{}, errors.Join(ErrMergeAggregate, err)
+	}
+	rows, err := spelledRows(cells, m.columns)
+	if err != nil {
+		return colwire.Rows{}, errors.Join(ErrMergeAggregate, err)
 	}
 	return rows, nil
 }
 
-// concatRows appends every shard's rows in target order, trimming at a positive
-// limit.
-func concatRows(results []*shardservice.ShardResponse, limit int) [][]shardservice.Cell {
-	var out [][]shardservice.Cell
+// concatRows returns rows [from, to) of the results in target order. Rows of
+// one shard are shared, not copied.
+func concatRows(results []*shardservice.ShardResponse, from, to int) colwire.Rows {
+	var out colwire.Rows
+	want := to - from
 	for _, resp := range results {
-		out = append(out, resp.Rows...)
-		if limit > 0 && len(out) >= limit {
-			return out[:limit]
+		n := resp.Rows.Len()
+		if from >= n {
+			from -= n
+			continue
+		}
+		take := min(n-from, want)
+		if out.Len() == 0 && take == want {
+			return resp.Rows.Slice(from, from+take)
+		}
+		if out.Columns() == 0 {
+			out = colwire.NewRows(resp.Rows.Columns(), want)
+		}
+		out.AppendRange(&resp.Rows, from, from+take)
+		from, want = 0, want-take
+		if want == 0 {
+			break
 		}
 	}
 	return out
 }
 
-func (run *shardRun) decode(order []OrderKey) error {
-	row := run.rows[run.pos]
-	run.text = run.text[:0]
-	for i, key := range order {
-		value := classifyCellInto(row[key.Column], &run.text)
-		if !value.valid {
-			return fmt.Errorf("%w: shard %d row %d column %d", ErrMergeValue, run.idx, run.pos, key.Column)
-		}
-		run.keys[i] = value
-	}
-	return nil
-}
-
-// kwayMerge keeps one decoded tuple per nonempty shard. Even after LIMIT,
-// validate all remaining keys so malformed data cannot be silently ignored.
-func kwayMerge(results []*shardservice.ShardResponse, order []OrderKey, offset, size int) ([][]shardservice.Cell, error) {
-	count := 0
-	for _, resp := range results {
-		if len(resp.Rows) > 0 {
-			count++
-		}
-	}
-	if count > int(^uint(0)>>1)/len(order) {
-		return nil, ErrMergeColumn
-	}
-	runs := make([]*shardRun, 0, count)
-	state := make([]shardRun, count)
-	keys := make([]cellValue, count*len(order))
+// kwayMerge returns rows [from, to) of the merge of already-ordered shards.
+func kwayMerge(results []*shardservice.ShardResponse, order []OrderKey, from, to int) colwire.Rows {
+	state := make([]shardRun, len(results))
+	runs := make([]*shardRun, 0, len(results))
 	for i, resp := range results {
-		if len(resp.Rows) == 0 {
-			continue
+		if resp.Rows.Len() != 0 {
+			state[i] = shardRun{rows: resp.Rows, idx: i}
+			runs = append(runs, &state[i])
 		}
-		run := &state[len(runs)]
-		run.idx, run.rows, run.keys = i, resp.Rows, keys[:len(order)]
-		keys = keys[len(order):]
-		if err := run.decode(order); err != nil {
-			return nil, err
-		}
-		runs = append(runs, run)
 	}
+	columns := runs[0].rows.Columns()
 	for i := len(runs)/2 - 1; i >= 0; i-- {
 		mergeHeapSiftDown(runs, order, i)
 	}
-	out := make([][]shardservice.Cell, 0, size)
-	for len(out) < size {
+	type pick struct{ run, row int }
+	picks := make([]pick, 0, to-from)
+	for at := 0; at < to; at++ {
 		top := runs[0]
-		if offset > 0 {
-			offset--
-		} else {
-			out = append(out, top.rows[top.pos])
+		if at >= from {
+			picks = append(picks, pick{top.idx, top.pos})
 		}
-		if len(out) == size {
-			break
-		}
-		top.pos++
-		if top.pos < len(top.rows) {
-			if err := top.decode(order); err != nil {
-				return nil, err
-			}
-		} else {
+		if top.pos++; top.pos == top.rows.Len() {
 			last := len(runs) - 1
 			runs[0] = runs[last]
 			runs = runs[:last]
@@ -938,12 +540,17 @@ func kwayMerge(results []*shardservice.ShardResponse, order []OrderKey, offset, 
 			mergeHeapSiftDown(runs, order, 0)
 		}
 	}
-	for _, run := range runs {
-		for run.pos++; run.pos < len(run.rows); run.pos++ {
-			if err := run.decode(order); err != nil {
-				return nil, err
-			}
+	var out colwire.Rows
+	sources := make([][]queryengine.Cell, len(results))
+	for c := range columns {
+		for i := range state {
+			sources[i] = state[i].rows.Column(c)
 		}
+		cells := make([]queryengine.Cell, len(picks))
+		for i, p := range picks {
+			cells[i] = sources[p.run][p.row]
+		}
+		out.SetColumn(c, cells)
 	}
-	return out, nil
+	return out
 }

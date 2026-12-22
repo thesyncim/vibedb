@@ -9,8 +9,12 @@
 //
 // Layout (integers little-endian, varints as encoding/binary):
 //
-//	batch   = u32 body length, u32 CRC-32C of body, body
-//	body    = uvarint rows, uvarint columns, column*
+//	batch   = u32 body length, u32 CRC-32C of body, body; the last batch of a
+//	          stream has the top bit of the length set and the CRC inverted
+//	body    = uvarint 2*rows, uvarint columns, column*
+//	          or, for under 16 rows, uvarint 2*rows+1, uvarint columns, and
+//	          every cell of each column in turn as a tag and its value (see
+//	          appendPlainCells)
 //	column  = u8 shape, [null bitmap], [kind vector], value set per kind
 //	shape   = bits 0-1 null mode (0 none, 1 bitmap, 2 all null),
 //	          bits 2-7 mask of the value kinds present among non-null rows
@@ -126,7 +130,6 @@ type colBuilder struct {
 	strMinLen int
 	strMaxLen int
 	strHeld   uint8   // how string values are held: strHeld*
-	strRepeat bool    // the previous batch's strings were best as a dictionary
 	strCodes  []int64 // dictionary codes or template digits when not plain
 	dict      strDictionary
 	tmpl      digitTemplate
@@ -191,6 +194,7 @@ func (b *colBuilder) reset() {
 	if b.text != nil {
 		b.text.lens = b.text.lens[:0]
 		b.text.data = b.text.data[:0]
+		b.text.release()
 	}
 }
 
@@ -201,6 +205,8 @@ type Encoder struct {
 	cols  []colBuilder
 	rows  int
 	bound int
+	// holds is set while values added stay valid until the batch is written.
+	holds bool
 
 	spell    []byte
 	runVals  []int64
@@ -224,6 +230,7 @@ type Encoder struct {
 	marks        []nodeMark
 	invested     int // catalog bytes the reader keeps from this column
 	jsonBuf      []byte
+	fromCells    bool // the batch holds a result's cells
 }
 
 // NewEncoder returns an encoder for batches of columns columns.
@@ -247,7 +254,7 @@ func (e *Encoder) Reset(columns int) {
 			e.cols[i].node, e.cols[i].text = nil, nil
 		}
 	}
-	e.rows = 0
+	e.rows, e.fromCells = 0, false
 	e.bound = batchOverhead(columns)
 }
 
@@ -257,6 +264,32 @@ func batchOverhead(columns int) int {
 
 // batchHeader is the u32 body length and the u32 CRC-32C of the body.
 const batchHeader = 8
+
+// lastBatch marks the length of a stream's last batch.
+const lastBatch = 1 << 31
+
+// markLast makes the sealed batch at the front of b the last of its stream.
+func markLast(b []byte) {
+	b[3] |= lastBatch >> 24
+	binary.LittleEndian.PutUint32(b[4:], ^binary.LittleEndian.Uint32(b[4:]))
+}
+
+// openBatch checks the frame of the batch at the front of src and returns its
+// body and whether it is the last of its stream.
+func openBatch(src []byte) (body []byte, last, ok bool) {
+	if len(src) < batchHeader {
+		return nil, false, false
+	}
+	size, sum := binary.LittleEndian.Uint32(src), binary.LittleEndian.Uint32(src[4:])
+	if last = size&lastBatch != 0; last {
+		size, sum = size&^lastBatch, ^sum
+	}
+	if uint64(size) > uint64(len(src)-batchHeader) {
+		return nil, false, false
+	}
+	body = src[batchHeader : batchHeader+int(size) : batchHeader+int(size)]
+	return body, last, crc32.Checksum(body, castagnoli) == sum
+}
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
@@ -505,15 +538,13 @@ func parseDecimal(raw []byte) (int64, int, bool) {
 func (e *Encoder) AppendBatch(dst []byte) []byte {
 	head := len(dst)
 	dst = append(dst, 0, 0, 0, 0, 0, 0, 0, 0)
-	dst = binary.AppendUvarint(dst, uint64(e.rows))
+	dst = binary.AppendUvarint(dst, uint64(e.rows)<<1)
 	dst = binary.AppendUvarint(dst, uint64(len(e.cols)))
 	for i := range e.cols {
 		dst = e.appendColumn(dst, &e.cols[i], e.rows)
 		e.cols[i].reset()
 	}
-	body := dst[head+batchHeader:]
-	binary.LittleEndian.PutUint32(dst[head:], uint32(len(body)))
-	binary.LittleEndian.PutUint32(dst[head+4:], crc32.Checksum(body, castagnoli))
+	sealBatch(dst, head)
 	e.rows = 0
 	e.bound = batchOverhead(len(e.cols))
 	return dst
@@ -602,8 +633,8 @@ func storedSectionSize(n int) int { return 1 + n }
 // layouts for the column's strings.
 func (e *Encoder) appendStrings(dst []byte, b *colBuilder) []byte {
 	count := len(b.strLens)
-	if count < 4 {
-		// Too few to repeat or share a pattern.
+	if count < 4 || e.fromCells && count < stringSample {
+		// Too few to repeat or share a pattern, or to repay the search for one.
 		dst = append(dst, strPlain)
 		dst = e.appendVec(dst, b.strLens)
 		return e.appendSection(dst, b.strData)
@@ -620,7 +651,6 @@ func (e *Encoder) appendStrings(dst []byte, b *colBuilder) []byte {
 	if dictOK && dictSize < best {
 		mode = strDict
 	}
-	b.strRepeat = mode == strDict
 	switch mode {
 	case strTemplate:
 		return e.appendTemplate(dst, b)
@@ -653,7 +683,6 @@ func (e *Encoder) appendHeldStrings(dst []byte, b *colBuilder) []byte {
 		return e.appendVec(dst, b.strCodes)
 	}
 	if 4*len(b.dict.lens) > 3*len(b.strCodes) {
-		b.strRepeat = false
 		b.flattenStrings()
 		return e.appendStrings(dst, b)
 	}

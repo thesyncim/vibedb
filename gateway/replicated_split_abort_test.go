@@ -2,10 +2,11 @@ package gateway
 
 import (
 	"context"
+	"testing"
+
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"testing"
 )
 
 func archivedAbortFixture(t testing.TB) (*CatalogDurableRequestRouteResolver, DurableRequestLogicalTarget, DurableRequestRecipe) {

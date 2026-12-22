@@ -31,7 +31,7 @@ func TestRF3SQLReadAdmissionBoundIsARetryableOverloadNotALostLeader(t *testing.T
 	client.admissionRefusals = 2
 	client.mu.Unlock()
 	result, err := executor.Query(ctx, query)
-	if err != nil || result == nil || len(result.Rows) != 1 {
+	if err != nil || result == nil || result.Rows.Len() != 1 {
 		t.Fatalf("query after two admission refusals=%+v err=%v", result, err)
 	}
 	client.mu.Lock()

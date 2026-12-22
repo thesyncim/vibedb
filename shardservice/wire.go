@@ -6,6 +6,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedagg"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/exchange"
@@ -1042,7 +1043,7 @@ type ResponseKind uint8
 const (
 	// ResponseInvalid is the zero value; the codec never encodes or decodes it.
 	ResponseInvalid ResponseKind = iota
-	// ResponseRows carries column metadata and materialized row cells.
+	// ResponseRows carries column metadata and a query result.
 	ResponseRows
 	// ResponseCompletion carries a DDL/DML affected-row count.
 	ResponseCompletion
@@ -1051,6 +1052,8 @@ const (
 	// ResponseRowBatch carries one sequence-checked fragment of an opt-in row
 	// stream. Sequence zero owns the schema; later batches carry only its count.
 	ResponseRowBatch
+	// ResponseRecords carries the raw stored bytes an internal command reads.
+	ResponseRecords
 )
 
 // String renders the kind name for diagnostics.
@@ -1064,13 +1067,21 @@ func (k ResponseKind) String() string {
 		return "Error"
 	case ResponseRowBatch:
 		return "RowBatch"
+	case ResponseRecords:
+		return "Records"
 	default:
 		return "Invalid"
 	}
 }
 
 // valid reports whether k names a real response member.
-func (k ResponseKind) valid() bool { return k >= ResponseRows && k <= ResponseRowBatch }
+// AnswersRead reports whether a reply of kind k answers a read-only request:
+// rows, records, or the error that stopped it.
+func (k ResponseKind) AnswersRead() bool {
+	return k == ResponseRows || k == ResponseRecords || k == ResponseError
+}
+
+func (k ResponseKind) valid() bool { return k >= ResponseRows && k <= ResponseRecords }
 
 // ErrorKind is the closed set of typed failures a shard reports in an error
 // frame. Each maps to exactly one admission or execution refusal.
@@ -1219,10 +1230,9 @@ type Column struct {
 	TypeOID int32
 }
 
-// Cell is one result value. It aliases the exchange block cell so a shard row
-// can move into a byte-native intermediate block without an adapter object.
-// When Null is true, Bytes is empty; otherwise Bytes holds the already-encoded
-// value (for example canonical vibejson bytes for a document column).
+// Cell is one field of a raw record or of an exchange row. When Null is true,
+// Bytes is empty; otherwise Bytes holds the encoded value. Query results hold
+// typed cells instead, see ShardResponse.Rows.
 type Cell = exchange.Cell
 
 // ShardResponse is a shard's reply to one request: a materialized row set, a
@@ -1236,10 +1246,15 @@ type ShardResponse struct {
 	// byte-for-byte unchanged on all architectures.
 	observedA observedSlotA
 
-	// Columns and Rows are set only for ResponseRows. Every row holds exactly
-	// len(Columns) cells.
+	// Columns names the columns of Rows or the fields of Records.
 	Columns []Column
-	Rows    [][]Cell
+	// Rows holds a query result by column. It is set only for ResponseRows and
+	// ResponseRowBatch, and a result with rows has as many columns as Columns.
+	Rows colwire.Rows
+	// Records holds the raw stored bytes an internal command reads: keys,
+	// documents, locators, and statistics, which are not SQL values. It is set
+	// only for ResponseRecords, and every record has len(Columns) fields.
+	Records [][]Cell
 	// RowBatch is present only for ResponseRowBatch. Sequence starts at zero and
 	// Final terminates the request stream. ColumnCount gives continuation frames
 	// an independently decodable row arity without repeating column names.
@@ -1325,8 +1340,13 @@ func (r DocumentScanReply) canonical() bool {
 }
 
 // RowsResponse builds a ResponseRows reply over columns and rows.
-func RowsResponse(columns []Column, rows [][]Cell) *ShardResponse {
+func RowsResponse(columns []Column, rows colwire.Rows) *ShardResponse {
 	return &ShardResponse{Kind: ResponseRows, Columns: columns, Rows: rows}
+}
+
+// RecordsResponse builds a ResponseRecords reply.
+func RecordsResponse(columns []Column, records [][]Cell) *ShardResponse {
+	return &ShardResponse{Kind: ResponseRecords, Columns: columns, Records: records}
 }
 
 // CompletionResponse builds a ResponseCompletion reply with the affected-row

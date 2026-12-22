@@ -86,9 +86,9 @@ func hedgeTestStaleRead(t *testing.T, executor *ReplicatedExecutor, client *hedg
 	req := followerReadTestRequest(client.route)
 	req.ReadPolicy, req.ReadCut = shardservice.ReadStale, hlc.Timestamp{WallTime: 1}
 	started := time.Now()
-	result, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, req, nil)
+	result, err := executor.QuerySQLDirect(followerReadContext(t), client.route, req, nil)
 	elapsed := time.Since(started)
-	if err != nil || result == nil || len(result.Rows) != 1 {
+	if err != nil || result == nil || result.Rows.Len() != 1 {
 		t.Fatalf("stale read result=%+v err=%v", result, err)
 	}
 	client.mu.Lock()
@@ -182,7 +182,7 @@ func TestReplicaReadHedgeKeepsAdmission(t *testing.T) {
 	req := followerReadTestRequest(client.route)
 	req.ReadPolicy, req.ReadCut = shardservice.ReadStale, hlc.Timestamp{WallTime: 1}
 	started := time.Now()
-	result, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, req, nil)
+	result, err := executor.QuerySQLDirect(followerReadContext(t), client.route, req, nil)
 	elapsed := time.Since(started)
 	// The hedged follower refuses the cut; the read falls through to the
 	// leader barrier and a follower leg at its floor, never past admission.
@@ -210,8 +210,8 @@ func TestReplicaReadFollowerPolicyHedges(t *testing.T) {
 	first := client.route.Replicas[0].Member
 	client.set(first, true, 0)
 	started := time.Now()
-	result, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
-	if err != nil || result == nil || string(result.Rows[0][0].Bytes) != `"follower"` || time.Since(started) > hedgeTestBound {
+	result, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
+	if err != nil || result == nil || string(shardservice.JSONRow(&result.Rows, 0)[0].Bytes) != `"follower"` || time.Since(started) > hedgeTestBound {
 		t.Fatalf("follower read result=%+v err=%v elapsed=%s", result, err, time.Since(started))
 	}
 	if got := executor.ReadServingSnapshot(); got.FollowerProbeHedges != 1 || got.FollowerProbeHedgeWins != 1 || got.FollowerServedFollower != 1 {

@@ -40,8 +40,8 @@ func TestReplicatedSQLCursorPagesScatterReads(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", shape, err)
 		}
-		out := make([][]string, len(res.Rows))
-		for i, row := range res.Rows {
+		out := make([][]string, res.Rows.Len())
+		for i, row := range shardservice.JSONRows(&res.Rows) {
 			for _, cell := range row {
 				out[i] = append(out[i], string(cell.Bytes))
 			}
@@ -142,7 +142,7 @@ func TestReplicatedSQLCursorReplicaLossRestartsStatement(t *testing.T) {
 		t.Fatal("no cursor step ran")
 	}
 	seen := make(map[string]bool, rows)
-	for _, row := range res.Rows {
+	for _, row := range shardservice.JSONRows(&res.Rows) {
 		id := string(row[0].Bytes)
 		if seen[id] {
 			t.Fatalf("row %s returned twice", id)
@@ -174,7 +174,7 @@ func TestReplicatedSQLCursorCarriesSessionSpillLimits(t *testing.T) {
 	}
 	profile.TempFileLimitBytes = -1
 	res, err := h.executor.queryWithProfile(ctx, q, profile)
-	if err != nil || len(res.Rows) != 600 {
+	if err != nil || res.Rows.Len() != 600 {
 		t.Fatalf("unlimited spill: %v rows, %v", res, err)
 	}
 }
@@ -270,7 +270,7 @@ func TestReplicatedSQLCursorStreamsMergedPages(t *testing.T) {
 			t.Fatalf("%s: materialized %v (stream %v)", shape, err, base != nil && base.stream != nil)
 		}
 		var want []string
-		for _, row := range base.Rows {
+		for _, row := range shardservice.JSONRows(&base.Rows) {
 			cells := make([]query.Cell, len(row))
 			for i, cell := range row {
 				cells[i] = query.NullCell()
@@ -321,8 +321,8 @@ func TestReplicatedSQLCursorStreamsMergedPages(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, err := h.executor.Query(withSQLStreamRequest(ctx), Query{SQL: shape, Class: ClassBatch})
-		if err != nil || got.stream != nil || len(got.Rows) != len(want.Rows) || len(want.Rows) == 0 {
-			t.Fatalf("%s: %v rows with stream request, want %d (%v)", shape, len(got.Rows), len(want.Rows), err)
+		if err != nil || got.stream != nil || got.Rows.Len() != want.Rows.Len() || want.Rows.Len() == 0 {
+			t.Fatalf("%s: %v rows with stream request, want %d (%v)", shape, got.Rows.Len(), want.Rows.Len(), err)
 		}
 	}
 	savedBatch := sqlStreamBatchRows

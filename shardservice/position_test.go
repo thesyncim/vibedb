@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/colwire"
 )
 
 func testPosition(distributionName, shard string, index uint64) Position {
@@ -84,7 +85,7 @@ func TestPositionWireRoundTrip(t *testing.T) {
 		t.Fatalf("minimum position = %+v, want %+v", gotReq.MinPosition, p)
 	}
 
-	resp := RowsResponse([]Column{{Name: "n"}}, nil)
+	resp := RowsResponse([]Column{{Name: "n"}}, colwire.Rows{})
 	resp.HasReadPosition = true
 	resp.ReadPosition = p
 	var response bytes.Buffer
@@ -141,7 +142,7 @@ func TestPositionWireStrictValidation(t *testing.T) {
 		t.Fatalf("request presence marker = %v, want errBadPresence", err)
 	}
 
-	response := encodeResponse(t, RowsResponse(nil, nil))
+	response := encodeResponse(t, RowsResponse(nil, colwire.Rows{}))
 	response[len(response)-1] = 2
 	if _, err := DecodeResponse(bytes.NewReader(response)); !errors.Is(err, errBadPresence) {
 		t.Fatalf("response presence marker = %v, want errBadPresence", err)

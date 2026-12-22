@@ -35,14 +35,18 @@ type columnStream struct {
 	blockFn  func(int, []storeio.ColumnBlock) error
 	rowFn    func([]byte) error
 	rowLimit int
+	// byteLimit bounds the cells a reader builds from the rows, as it bounds
+	// those of a result.
+	byteLimit int64
 }
 
 // StreamColumns binds args and runs s into sink without materializing a
 // result, and reports false, having delivered nothing, when s is not a plain
 // projection of stored rows; the caller then uses [Statement.RunInto]. It
 // serves unfiltered scans and primary ranges that cover their predicate, in
-// primary-key order. Rows are charged to ExecOptions.ResultRows as they are
-// delivered; the sink bounds the bytes. After an error the sink may hold a
+// primary-key order. Rows are charged to ExecOptions.ResultRows, and the cells
+// they decode to to ResultBytes, as they are delivered; the sink bounds the
+// values themselves. After an error the sink may hold a
 // prefix of the rows. e.Stats describes the scan, and e.Result is left empty.
 func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSink) (bool, error) {
 	if e == nil || s.nested != nil || s.distinctOn != nil || s.extAgg != nil ||
@@ -71,7 +75,7 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 	if len(p.columns) != s.outputs || !p.columnStreamEligible(span) {
 		return false, nil
 	}
-	resultRows, _, err := normalizeResultBudget(e.Options)
+	resultRows, resultBytes, err := normalizeResultBudget(e.Options)
 	if err != nil {
 		return false, err
 	}
@@ -82,8 +86,11 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 	clearExecBorrowedViews(e)
 	e.Result.RowCount = 0
 	e.Stats = ExecStats{Workers: 1, RowsTotal: src.file.Len(), PrimaryRangeBounded: span != nil}
-	c.sink, c.exec, c.plan, c.rows, c.rowLimit = sink, e, p, 0, resultRows
-	defer func() { c.sink, c.exec, c.plan = nil, nil, nil }()
+	c.sink, c.exec, c.plan, c.rows, c.rowLimit, c.byteLimit = sink, e, p, 0, resultRows, resultBytes
+	defer func() {
+		clear(c.spelled[:cap(c.spelled)])
+		c.sink, c.exec, c.plan = nil, nil, nil
+	}()
 	if c.blockFn == nil {
 		c.blockFn, c.rowFn = c.visitBlocks, c.visitRow
 	}
@@ -180,6 +187,17 @@ func (c *columnStream) admit(rows int) error {
 	if rows > math.MaxInt-c.rows || c.rowLimit >= 0 && c.rows+rows > c.rowLimit {
 		return &ResultBudgetError{Rows: c.rowLimit + 1, RowLimit: c.rowLimit}
 	}
+	if c.byteLimit >= 0 {
+		size := int64(math.MaxInt64)
+		if cells, ok := resultProduct(len(c.outputs), c.rows+rows); ok {
+			if bytes, ok := resultSize(cells, resultCellBytes); ok {
+				size = bytes
+			}
+		}
+		if size > c.byteLimit {
+			return &ResultBudgetError{Rows: c.rows + rows, RowLimit: c.rowLimit, Bytes: size, ByteLimit: c.byteLimit}
+		}
+	}
 	c.rows += rows
 	return nil
 }
@@ -213,4 +231,28 @@ func (c *columnStream) visitRow(raw []byte) error {
 		c.spelled = append(c.spelled, spelling)
 	}
 	return c.sink.AppendSpellings(c.spelled, c.outputs)
+}
+
+// resetForReuse drops what the last run borrowed and scrubs stored values from
+// the buffers it keeps, or drops those too when they exceed maxBytes. The path
+// filter stays: it belongs to the statement that is kept with it.
+func (c *columnStream) resetForReuse(maxBytes int64) {
+	if c.filter == nil || c.bytes() > maxBytes {
+		*c = columnStream{}
+		return
+	}
+	clear(c.spelled[:cap(c.spelled)])
+	c.sink, c.exec, c.plan = nil, nil, nil
+	c.scratch.Scrub()
+}
+
+func (c *columnStream) bytes() int64 {
+	if c.filter == nil {
+		return 0
+	}
+	n := c.scratch.Bytes() + 8*int64(cap(c.values)+cap(c.outputs)) + 16*int64(cap(c.paths)+cap(c.wanted)) + 24*int64(cap(c.spelled))
+	for _, path := range c.paths {
+		n += 4 * int64(len(path)) // in the names and twice in the filter
+	}
+	return n + 256 // the filter and the two callbacks
 }

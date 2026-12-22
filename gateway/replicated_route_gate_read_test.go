@@ -3,14 +3,15 @@ package gateway
 import (
 	"context"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/raftserve"
-	"github.com/thesyncim/vibedb/internal/routegate"
-	"github.com/thesyncim/vibedb/internal/serviceauthz"
-	"github.com/thesyncim/vibedb/shardservice"
 	"io"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/raftserve"
+	"github.com/thesyncim/vibedb/internal/routegate"
+	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/shardservice"
 )
 
 type routeGateReadClient struct {

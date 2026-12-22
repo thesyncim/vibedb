@@ -2,7 +2,6 @@ package colwire
 
 import (
 	"encoding/binary"
-	"hash/crc32"
 	"math"
 	"math/bits"
 	"unsafe"
@@ -32,6 +31,10 @@ func (r *reader) u8() byte {
 func (r *reader) uvarint() uint64 {
 	if r.bad {
 		return 0
+	}
+	if r.off < len(r.b) && r.b[r.off] < 0x80 {
+		r.off++
+		return uint64(r.b[r.off-1])
 	}
 	v, n := binary.Uvarint(r.b[r.off:])
 	if n <= 0 {
@@ -215,25 +218,35 @@ func (v *View) Spelled() *Strings { return &v.spelled }
 
 // Decode reads one batch from the front of src and returns the bytes after it.
 func (d *Decoder) Decode(src []byte) ([]byte, error) {
-	if len(src) < batchHeader {
+	body, _, ok := openBatch(src)
+	if !ok {
 		return nil, ErrCorrupt
 	}
-	size := binary.LittleEndian.Uint32(src)
-	if uint64(size) > uint64(len(src)-batchHeader) {
-		return nil, ErrCorrupt
-	}
-	body := src[batchHeader : batchHeader+int(size) : batchHeader+int(size)]
-	if crc32.Checksum(body, castagnoli) != binary.LittleEndian.Uint32(src[4:]) {
-		return nil, ErrCorrupt
-	}
+	d.arena, d.text, d.spent = d.arena[:0], d.text[:0], 0
 	if err := d.decodeBody(body); err != nil {
-		d.Release()
-		for i := range d.cols[:cap(d.cols)] {
-			d.cols[:cap(d.cols)][i].json = nil // a failed stream cannot resume
-		}
+		d.fail()
 		return nil, err
 	}
-	return src[batchHeader+int(size):], nil
+	return src[batchHeader+len(body):], nil
+}
+
+// fail releases the batch and ends the stream: it cannot resume.
+func (d *Decoder) fail() {
+	d.Release()
+	for i := range d.cols[:cap(d.cols)] {
+		d.cols[:cap(d.cols)][i].json = nil
+	}
+}
+
+// growCells returns the first n cells of buf, whose length covers every cell
+// used since the last Release.
+func growCells(buf *[]query.Cell, n int) []query.Cell {
+	if cap(*buf) < n {
+		*buf = make([]query.Cell, n)
+	} else if len(*buf) < n {
+		*buf = (*buf)[:n]
+	}
+	return (*buf)[:n]
 }
 
 // Release drops every reference the decoder holds into the last batch, so
@@ -243,15 +256,17 @@ func (d *Decoder) Release() {
 	for i := range d.cols[:cap(d.cols)] {
 		d.cols[:cap(d.cols)][i].release()
 	}
-	clear(d.kind[:cap(d.kind)])
-	clear(d.dict[:cap(d.dict)])
+	clear(d.kind)
+	clear(d.dict)
+	d.kind, d.dict = d.kind[:0], d.dict[:0]
 	d.rows = 0
 	d.cols = d.cols[:0]
 }
 
 func (d *Decoder) decodeBody(src []byte) error {
 	r := reader{b: src}
-	rows := r.uvarint()
+	form := r.uvarint()
+	rows := form >> 1
 	ncols := r.uvarint()
 	// Every column costs at least its shape byte.
 	if r.bad || ncols > uint64(len(src)) || rows > math.MaxInt32 ||
@@ -259,11 +274,11 @@ func (d *Decoder) decodeBody(src []byte) error {
 		(d.MaxRows > 0 && rows > uint64(d.MaxRows)) {
 		return ErrCorrupt
 	}
+	if form&1 != 0 {
+		return d.decodePlainBody(&r, int(rows), int(ncols))
+	}
 	d.rows = int(rows)
-	d.arena = d.arena[:0]
-	d.text = d.text[:0]
 	d.used = 0
-	d.spent = 0
 	if cap(d.cols) < int(ncols) {
 		next := make([]View, ncols)
 		copy(next, d.cols[:cap(d.cols)])
@@ -558,12 +573,7 @@ func (d *Decoder) readTemplate(r *reader, s *Strings, n int) error {
 	d.arena = d.arena[:base+n*stride+1]
 	text := d.arena[base : base+n*stride+1 : base+n*stride+1]
 	text[0] = '"'
-	for i := 0; i < n; i++ {
-		row := text[1+i*stride : 1+i*stride+stride]
-		copy(row, tmpl)
-		row[width] = '"'
-	}
-	for c := 0; c < nchunks; c++ {
+	for c := range nchunks {
 		digits := int(r.u8())
 		if r.bad || digits != min(templateChunk, nd-c*templateChunk) {
 			return ErrCorrupt
@@ -572,32 +582,63 @@ func (d *Decoder) readTemplate(r *reader, s *Strings, n int) error {
 		if r.bad {
 			return ErrCorrupt
 		}
+		limit := pow10u64[digits]
 		pos := digitPos[c*templateChunk : c*templateChunk+digits]
+		high, low := pos[:max(digits-8, 0)], pos[max(digits-8, 0):]
+		last := ^uint64(0)
 		for i, v := range vals {
-			if v < 0 {
-				return ErrCorrupt
-			}
-			row := text[1+i*stride:]
 			u := uint64(v)
-			j := digits - 1
-			for ; j >= 1; j -= 2 {
-				q := u / 100
-				r := u - q*100
-				row[pos[j]] = digitPairs[2*r+1]
-				row[pos[j-1]] = digitPairs[2*r]
-				u = q
-			}
-			if j == 0 {
-				row[pos[0]] = byte('0' + u%10)
-				u /= 10
-			}
-			if u != 0 {
+			if u >= limit {
 				return ErrCorrupt
+			}
+			row := text[1+i*stride:][:stride]
+			q := u / 1e8
+			if c == 0 {
+				// Neighbours mostly share their leading digits.
+				if i == 0 {
+					copy(row, tmpl)
+					row[width] = '"'
+				} else {
+					copyRow(row, text[1+(i-1)*stride:][:stride])
+				}
+			}
+			if c != 0 || q != last {
+				last = q
+				for j := len(high) - 1; j >= 0; j-- {
+					row[high[j]] = byte('0' + q%10)
+					q /= 10
+				}
+			}
+			word := spellDigits(uint32(u % 1e8)) // the last in the top byte
+			for j := len(low) - 1; j >= 0; j-- {
+				row[low[j]] = byte(word >> 56)
+				word <<= 8
 			}
 		}
 	}
 	s.data, s.stride = text, stride
 	return nil
+}
+
+// copyRow copies src over dst, which has its length.
+func copyRow(dst, src []byte) {
+	if n := len(dst); n >= 16 && n <= 32 && len(src) == n {
+		*(*[16]byte)(dst) = [16]byte(src)
+		*(*[16]byte)(dst[n-16:]) = [16]byte(src[n-16:])
+		return
+	}
+	copy(dst, src)
+}
+
+// spellDigits returns the eight decimal digits of v < 10^8 as text, the first
+// in the lowest byte.
+func spellDigits(v uint32) uint64 {
+	hi, lo := uint64(v/10000), uint64(v%10000)
+	w := hi | lo<<32
+	h := (w * 10486 >> 20) & (0x7f<<32 | 0x7f) // each half over 100
+	w = h | (w-100*h)<<16
+	t := (w * 103 >> 10) & 0x000f000f000f000f // each quarter over 10
+	return t | (w-10*t)<<8 | 0x3030303030303030
 }
 
 // readVarlen reads n values cut by lengths, with no separators.
@@ -670,10 +711,7 @@ func (d *Decoder) buildCells(v *View, cells []query.Cell) error {
 	direct := v.kinds == nil && v.bitmap == nil
 	out := cells
 	if !direct {
-		if cap(d.kind) < nonNull {
-			d.kind = make([]query.Cell, nonNull)
-		}
-		out = d.kind[:nonNull]
+		out = growCells(&d.kind, nonNull)
 	}
 	if direct && v.rows == 1 {
 		switch v.mask {
@@ -758,12 +796,16 @@ func (d *Decoder) decimalCells(v *View, out []query.Cell) {
 	// Sign, up to maxDecimalScale+1 digits, and the point.
 	d.reserve(len(out) * (maxDecimalScale + 3))
 	for i, m := range v.mantissas {
-		s := v.scales[i]
-		start := len(d.arena)
-		d.arena = appendDecimal(d.arena, m, int(s))
-		raw := d.arena[start:len(d.arena):len(d.arena)]
-		out[i] = query.FloatSpellingCell(float64(m)/pow10[s], raw)
+		out[i] = d.decimalCell(m, int(v.scales[i]))
 	}
+}
+
+// decimalCell spells m/10^scale into the arena, which has room for it.
+func (d *Decoder) decimalCell(m int64, scale int) query.Cell {
+	start := len(d.arena)
+	d.arena = appendDecimal(d.arena, m, scale)
+	raw := d.arena[start:len(d.arena):len(d.arena)]
+	return query.FloatSpellingCell(float64(m)/pow10[scale], raw)
 }
 
 // appendDecimal spells m/10^scale with exactly scale fraction digits.
@@ -796,10 +838,7 @@ func (d *Decoder) stringCells(s *Strings, out []query.Cell) {
 		}
 	case s.codes != nil:
 		size := len(s.ends)
-		if cap(d.dict) < size {
-			d.dict = make([]query.Cell, size)
-		}
-		dict := d.dict[:size]
+		dict := growCells(&d.dict, size)
 		quotedStringCells(s.data, s.ends, dict)
 		for i, c := range s.codes {
 			out[i] = dict[c]

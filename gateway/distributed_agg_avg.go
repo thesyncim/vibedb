@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -394,16 +395,16 @@ func planDistributedAVG(
 // columns, and restores the user's output column names.
 func finalizeAVGColumnsAndRows(
 	columns []shardservice.Column,
-	rows [][]shardservice.Cell,
+	rows colwire.Rows,
 	avg *preparedAVGPlan,
 	maxBytes uint64,
-) ([]shardservice.Column, [][]shardservice.Cell, error) {
+) ([]shardservice.Column, colwire.Rows, error) {
 	if avg == nil {
 		return columns, rows, nil
 	}
 	wantWidth := avg.outputWidth + len(avg.slots)
-	if len(columns) != wantWidth {
-		return nil, nil, ErrMergeSchema
+	if len(columns) != wantWidth || rows.Len() != 0 && rows.Columns() != wantWidth {
+		return nil, colwire.Rows{}, ErrMergeSchema
 	}
 
 	outCols := make([]shardservice.Column, avg.outputWidth)
@@ -411,34 +412,44 @@ func finalizeAVGColumnsAndRows(
 	for _, slot := range avg.slots {
 		outCols[slot.outputCol].Name = avg.outputHeaders[slot.outputCol]
 	}
+	if rows.Len() == 0 {
+		return outCols, colwire.Rows{}, nil
+	}
 
 	var avgBytes uint64
-	for r := range rows {
-		row := rows[r]
-		if len(row) != wantWidth {
-			return nil, nil, ErrMergeSchema
+	out := rows.Slice(0, rows.Len())
+	var text []byte
+	for _, slot := range avg.slots {
+		compute := computeExactAVGCell
+		if slot.float8 {
+			compute = computeFloat8AVGCell
 		}
-		for _, slot := range avg.slots {
-			compute := computeExactAVGCell
-			if slot.float8 {
-				compute = computeFloat8AVGCell
-			}
-			cell, err := compute(row[slot.sumCol], row[slot.countCol], maxBytes)
+		sums, counts := rows.Column(slot.sumCol), rows.Column(slot.countCol)
+		cells := make([]query.Cell, rows.Len())
+		for r := range cells {
+			var sum, count shardservice.Cell
+			sum, text = shardservice.JSONCell(text[:0], &sums[r])
+			count, text = shardservice.JSONCell(text, &counts[r])
+			cell, err := compute(sum, count, maxBytes)
 			if err != nil {
-				return nil, nil, err
+				return nil, colwire.Rows{}, err
 			}
 			if maxBytes != 0 {
 				cellLen := uint64(len(cell.Bytes))
 				if ^uint64(0)-avgBytes < cellLen || avgBytes+cellLen > maxBytes {
-					return nil, nil, fmt.Errorf("%w: AVG output exceeds aggregate byte cap", ErrMergeAggregate)
+					return nil, colwire.Rows{}, fmt.Errorf("%w: AVG output exceeds aggregate byte cap", ErrMergeAggregate)
 				}
 				avgBytes += cellLen
 			}
-			row[slot.outputCol] = cell
+			if cell.Null {
+				cells[r] = query.NullCell()
+			} else if cells[r], err = query.ParseJSONCell(cell.Bytes); err != nil {
+				return nil, colwire.Rows{}, errors.Join(ErrMergeAggregate, err)
+			}
 		}
-		rows[r] = row[:avg.outputWidth:avg.outputWidth]
+		out.SetColumn(slot.outputCol, cells)
 	}
-	return outCols, rows, nil
+	return outCols, out.Head(avg.outputWidth), nil
 }
 
 // computeExactAVGCell computes AVG = SUM / COUNT exactly as one node's

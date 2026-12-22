@@ -17,9 +17,9 @@ func TestDecodeReplicatedSQLResponseIntoZeroAlloc(t *testing.T) {
 		Columns: []Column{
 			{Name: "doc", TypeOID: 3802},
 		},
-		Rows: [][]Cell{
+		Rows: rowsOfJSON([][]Cell{
 			{{Bytes: []byte(`{"id":1,"v":"ok"}`)}},
-		},
+		}),
 	}
 	var enc FrameEncoder
 	var frameBuf bytes.Buffer
@@ -33,7 +33,7 @@ func TestDecodeReplicatedSQLResponseIntoZeroAlloc(t *testing.T) {
 	}
 	allocs := testing.AllocsPerRun(200, func() {
 		got, err := DecodeReplicatedSQLResponseInto(frame, &ws)
-		if err != nil || len(got.Rows) != 1 {
+		if err != nil || got.Rows.Len() != 1 {
 			t.Fatalf("decode failed: %v", err)
 		}
 	})

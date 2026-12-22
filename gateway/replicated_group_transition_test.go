@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"github.com/thesyncim/vibedb/distribution"
 	"testing"
+
+	"github.com/thesyncim/vibedb/distribution"
 )
 
 func testGroupTransitionIntent(t *testing.T, current *Snapshot, source ReplicatedShardDescriptor, target ReplicatedReplicaDescriptor, retiring uint64) GroupTransitionIntent {

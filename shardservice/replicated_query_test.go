@@ -335,8 +335,8 @@ func TestSQLExecutionQuotaPreservesNativeCapacity(t *testing.T) {
 func TestReplicatedSQLResponseSizeMatchesCodec(t *testing.T) {
 	responses := []*ShardResponse{
 		{Kind: ResponseRows},
-		{Kind: ResponseRows, Columns: []Column{{Name: "answer", TypeOID: 23}}, Rows: [][]Cell{{{Bytes: []byte("42")}}, {{Null: true}}, {{Bytes: []byte{}}}}},
-		{Kind: ResponseRows, Columns: []Column{{Name: strings.Repeat("column", 12000)}}, Rows: [][]Cell{{{Bytes: []byte(strings.Repeat("x", 70000))}}}},
+		{Kind: ResponseRows, Columns: []Column{{Name: "answer", TypeOID: 23}}, Rows: rowsOfJSON([][]Cell{{{Bytes: []byte("42")}}, {{Null: true}}, {{Bytes: []byte(`""`)}}})},
+		{Kind: ResponseRows, Columns: []Column{{Name: strings.Repeat("column", 12000)}}, Rows: rowsOfJSON([][]Cell{{{Bytes: []byte(`"` + strings.Repeat("x", 70000) + `"`)}}})},
 		NewErrorResponse(ErrorMalformedRequest, "invalid query"),
 		NewErrorResponse(ErrorMalformedRequest, strings.Repeat("error", 14000)),
 	}
@@ -345,13 +345,19 @@ func TestReplicatedSQLResponseSizeMatchesCodec(t *testing.T) {
 		if err := EncodeResponse(&encoded, response); err != nil {
 			t.Fatal(err)
 		}
-		for _, limit := range []int{-1, 0, encoded.Len() - 1, encoded.Len(), encoded.Len() + 1} {
-			if got, want := replicatedSQLResponseFits(response, limit), limit >= encoded.Len(); got != want {
-				t.Fatalf("response %d size %d limit %d fits=%v want=%v", i, encoded.Len(), limit, got, want)
+		size := encoded.Len()
+		if response.Rows.Len() != 0 {
+			// Only the head of a rows reply is charged.
+			name := len(response.Columns[0].Name)
+			size = 13 + uvarintSize(uint64(name)) + 1 + name
+		}
+		for _, limit := range []int{-1, 0, size - 1, size, size + 1} {
+			if got, want := replicatedSQLResponseFits(response, limit), limit >= size; got != want {
+				t.Fatalf("response %d size %d limit %d fits=%v want=%v", i, size, limit, got, want)
 			}
 		}
 	}
-	if replicatedSQLResponseFits(nil, 100) || replicatedSQLResponseFits(&ShardResponse{Kind: ResponseRows, Rows: [][]Cell{{{Null: true}}}}, 100) {
+	if replicatedSQLResponseFits(nil, 100) || replicatedSQLResponseFits(&ShardResponse{Kind: ResponseRows, Rows: rowsOfJSON([][]Cell{{{Null: true}}})}, 100) {
 		t.Fatal("invalid shape accepted")
 	}
 }

@@ -30,12 +30,16 @@ func TestNullOrderingDistributedMergeAndPlanner(t *testing.T) {
 			t.Fatalf("planner null placement = %+v", properties)
 		}
 		_, rows, err := mergeRows([]*shardservice.ShardResponse{rowsOf(tc.left...), rowsOf(tc.right...)}, order, 10)
-		if err != nil || len(rows) != len(tc.want) {
+		if err != nil || rows.Len() != len(tc.want) {
 			t.Fatalf("merge = %v/%v", rows, err)
 		}
-		for i := range rows {
-			if string(rows[i][0].Bytes) != tc.want[i] {
-				t.Fatalf("merge[%d] = %q, want %q", i, rows[i][0].Bytes, tc.want[i])
+		for i := range shardservice.JSONRows(&rows) {
+			got := "null"
+			if cell := shardservice.JSONRow(&rows, i)[0]; !cell.Null {
+				got = string(cell.Bytes)
+			}
+			if got != tc.want[i] {
+				t.Fatalf("merge[%d] = %q, want %q", i, got, tc.want[i])
 			}
 		}
 	}

@@ -1,6 +1,8 @@
 package colwire
 
 import (
+	"encoding/binary"
+
 	"github.com/thesyncim/vibedb/query"
 )
 
@@ -79,24 +81,79 @@ func (e *Encoder) appendDecimals(b *colBuilder, cells []query.Cell, i int) int {
 	return i
 }
 
-// appendCleanStrings adds the strings without escapes from cells[i] on. A
-// column whose last batch repeated its strings is coded as it arrives.
+// stringSample is how many strings decide how a column's are held.
+const stringSample = 64
+
+// holdStrings picks how an empty column holds its strings from the first of
+// them: as codes when they repeat, as numbers when only digits differ.
+func (e *Encoder) holdStrings(b *colBuilder, cells []query.Cell) {
+	b.dict.reset()
+	first := query.CleanStringSpelling(&cells[0])
+	if first == nil {
+		return
+	}
+	pattern := b.tmpl.learn(first[1 : len(first)-1])
+	for i := range cells {
+		raw := query.CleanStringSpelling(&cells[i])
+		if raw == nil {
+			return
+		}
+		raw = raw[1 : len(raw)-1]
+		b.dict.intern(raw, e.seed)
+	}
+	if 2*len(b.dict.lens) <= len(cells) {
+		b.strHeld = strHeldCodes
+	} else if pattern && len(b.tmpl.appendValues(b.strCodes, cells)) == len(cells) {
+		b.strHeld = strHeldDigits
+	}
+}
+
+// appendCleanStrings adds the strings without escapes from cells[i] on.
 func (e *Encoder) appendCleanStrings(b *colBuilder, cells []query.Cell, i int) int {
 	start := i
-	if b.strRepeat && len(cells)-i >= 64 && b.strHeld == strHeldPlain && len(b.strLens) == 0 {
-		b.strHeld = strHeldCodes
-		b.dict.reset()
+	if b.strHeld == strHeldPlain && len(cells)-i >= stringSample && len(b.strLens) == 0 {
+		e.holdStrings(b, cells[i:i+stringSample])
+	}
+	if b.strHeld == strHeldDigits && b.tmpl.prefix == spreadDigits {
+		at := len(b.strCodes)
+		b.strCodes = b.tmpl.appendValues(b.strCodes, cells[i:])
+		i += len(b.strCodes) - at
+		b.noteMany(kindString, i-start)
+		e.bound += (len(b.tmpl.text) + 10) * (i - start)
+		if i == len(cells) || query.CleanStringSpelling(&cells[i]) == nil {
+			return i
+		}
+		start = i // of another pattern
 	}
 	if b.strHeld == strHeldCodes {
-		size := 0
+		size, codes, seed := 0, b.strCodes, e.seed
 		for ; i < len(cells); i++ {
 			raw := query.CleanStringSpelling(&cells[i])
 			if raw == nil {
 				break
 			}
-			b.strCodes = append(b.strCodes, b.dict.intern(raw[1:len(raw)-1], e.seed))
 			size += len(raw)
+			s := raw[1 : len(raw)-1]
+			n := len(s)
+			var key stringKey
+			switch {
+			case n > 16:
+				codes = append(codes, b.dict.intern(s, seed))
+				continue
+			case n < 4:
+				key = keyOf(s, seed)
+			case n >= 8:
+				key = stringKey{binary.LittleEndian.Uint64(s), binary.LittleEndian.Uint64(s[n-8:])}
+			default:
+				key = stringKey{uint64(binary.LittleEndian.Uint32(s)), uint64(binary.LittleEndian.Uint32(s[n-4:]))}
+			}
+			r := &b.dict.recent[key.hash(n, seed)%uint32(len(b.dict.recent))]
+			if r.n != n || r.key != key {
+				*r = recentString{key, n, b.dict.intern(s, seed)}
+			}
+			codes = append(codes, r.id)
 		}
+		b.strCodes = codes
 		b.noteMany(kindString, i-start)
 		e.bound += size + 10*(i-start)
 		return i

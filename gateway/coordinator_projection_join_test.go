@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/query"
@@ -101,13 +102,13 @@ func (t *inspectingShardTransport) recordResp(resp *shardservice.ShardResponse) 
 		return
 	}
 	var bytes int64
-	for _, row := range resp.Rows {
+	for _, row := range shardservice.JSONRows(&resp.Rows) {
 		for _, cell := range row {
 			bytes += int64(len(cell.Bytes))
 		}
 	}
 	t.cellBytes.Add(bytes)
-	t.rowCount.Add(int64(len(resp.Rows)))
+	t.rowCount.Add(int64(resp.Rows.Len()))
 }
 
 func (t *inspectingShardTransport) Do(ctx context.Context, addr string, req *shardservice.ShardRequest) (*shardservice.ShardResponse, error) {
@@ -668,10 +669,10 @@ func TestCoordinatorWideTableProjectionPushdownEndToEnd(t *testing.T) {
 				t.Fatalf("columns mismatch: got=%+v want=%+v", gotRes.Columns, wantRes.Columns)
 			}
 			var gotRows, wantRows []string
-			for _, r := range gotRes.Rows {
+			for _, r := range shardservice.JSONRows(&gotRes.Rows) {
 				gotRows = append(gotRows, joinedSQLCells(r))
 			}
-			for _, r := range wantRes.Rows {
+			for _, r := range shardservice.JSONRows(&wantRes.Rows) {
 				wantRows = append(wantRows, joinedSQLCells(r))
 			}
 			if !reflect.DeepEqual(gotRows, wantRows) {
@@ -731,7 +732,7 @@ func TestCoordinatorJoinOrderingAndFilterPropagation(t *testing.T) {
 			cols[i] = c
 		}
 		for ord, row := range rows {
-			idx, ok := parseCoordinatorSourceIndex(row[1].Bytes, len(tables))
+			idx, ok := sourceIndex(row[1], len(tables))
 			if !ok {
 				t.Fatalf("bad source idx %q", row[1].Bytes)
 			}
@@ -761,7 +762,7 @@ func TestCoordinatorJoinOrderingAndFilterPropagation(t *testing.T) {
 		defer refCompiled.Release()
 
 		var cancel query.CancelFlag
-		gotRows, err := evalCoordinatorRows(t.Context(), optCompiled, parsed, tables, rows, DefaultProfiles()[ClassBatch], nil, &cancel, nil)
+		gotRows, err := evalCoordinatorRows(t.Context(), optCompiled, parsed, tables, rowsOfJSON(rows), DefaultProfiles()[ClassBatch], nil, &cancel, nil)
 		if err != nil {
 			t.Fatalf("evalCoordinatorRows: %v", err)
 		}
@@ -780,7 +781,7 @@ func TestCoordinatorJoinOrderingAndFilterPropagation(t *testing.T) {
 			t.Fatalf("output column names mismatch: got=%v want=%v", optCompiled.Columns(), refCompiled.Columns())
 		}
 		var gotStrs, wantStrs []string
-		for _, r := range gotRows {
+		for _, r := range shardservice.JSONRows(&gotRows) {
 			gotStrs = append(gotStrs, joinedSQLCells(r))
 		}
 		for cur.Next() {
@@ -918,7 +919,7 @@ func TestCoordinatorJoinOrderingAndFilterPropagation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(gotInner.Rows) != 1 || joinedSQLCells(gotInner.Rows[0]) != joinedSQLCells(wantInner.Rows[0]) {
+		if gotInner.Rows.Len() != 1 || joinedSQLCells(shardservice.JSONRow(&gotInner.Rows, 0)) != joinedSQLCells(shardservice.JSONRow(&wantInner.Rows, 0)) {
 			t.Fatalf("inner join propagated filter mismatch: got=%v want=%v", gotInner.Rows, wantInner.Rows)
 		}
 
@@ -934,7 +935,7 @@ func TestCoordinatorJoinOrderingAndFilterPropagation(t *testing.T) {
 		if !strings.Contains(leftSQLs, `FROM "users" WHERE "uid" = ?`) {
 			t.Fatalf("expected directional LEFT JOIN filter on users shard scan, got:\n%s", leftSQLs)
 		}
-		if len(gotLeft.Rows) != 1 || joinedSQLCells(gotLeft.Rows[0]) != "5|null" {
+		if gotLeft.Rows.Len() != 1 || joinedSQLCells(shardservice.JSONRow(&gotLeft.Rows, 0)) != "5|null" {
 			t.Fatalf("LEFT JOIN unmatched row = %v, want [5|null]", gotLeft.Rows)
 		}
 
@@ -944,7 +945,7 @@ func TestCoordinatorJoinOrderingAndFilterPropagation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(gotAnti.Rows) != 0 {
+		if gotAnti.Rows.Len() != 0 {
 			t.Fatalf("LEFT JOIN anti-join matched row should return 0 rows, got %v", gotAnti.Rows)
 		}
 	})
@@ -1095,7 +1096,7 @@ func TestLiveRF3CoordinatorProjectionAndJoinOrder(t *testing.T) {
 				t.Fatalf("EXPLAIN/result mismatch: exp=%+v res=%+v", exp, res)
 			}
 			var got []string
-			for _, r := range res.Rows {
+			for _, r := range shardservice.JSONRows(&res.Rows) {
 				got = append(got, joinedSQLCells(r))
 			}
 			if !reflect.DeepEqual(got, tc.wantRows) {
@@ -1118,7 +1119,7 @@ func BenchmarkCoordinatorWideTableProjectionPushdown(b *testing.B) {
 		exec := NewExecutor(tr, NewCatalogHolder(snap), Options{})
 		// Warm up once and measure exact per-op shard wire payload bytes.
 		tr.reset()
-		if res, err := exec.Query(context.Background(), q); err != nil || len(res.Rows) != 20 {
+		if res, err := exec.Query(context.Background(), q); err != nil || res.Rows.Len() != 20 {
 			b.Fatalf("warmup: res=%v err=%v", res, err)
 		}
 		wireBytes := float64(tr.cellBytes.Load())
@@ -1128,7 +1129,7 @@ func BenchmarkCoordinatorWideTableProjectionPushdown(b *testing.B) {
 		b.ResetTimer()
 		for b.Loop() {
 			res, err := exec.Query(context.Background(), q)
-			if err != nil || len(res.Rows) != 20 {
+			if err != nil || res.Rows.Len() != 20 {
 				b.Fatalf("Query: err=%v", err)
 			}
 		}
@@ -1139,7 +1140,7 @@ func BenchmarkCoordinatorWideTableProjectionPushdown(b *testing.B) {
 		tr := &inspectingShardTransport{inner: client}
 		exec := NewExecutor(tr, NewCatalogHolder(snap), Options{})
 		tr.reset()
-		if res, err := exec.Query(context.Background(), q); err != nil || len(res.Rows) != 20 {
+		if res, err := exec.Query(context.Background(), q); err != nil || res.Rows.Len() != 20 {
 			b.Fatalf("warmup: res=%v err=%v", res, err)
 		}
 		wireBytes := float64(tr.cellBytes.Load())
@@ -1149,7 +1150,7 @@ func BenchmarkCoordinatorWideTableProjectionPushdown(b *testing.B) {
 		b.ResetTimer()
 		for b.Loop() {
 			res, err := exec.Query(context.Background(), q)
-			if err != nil || len(res.Rows) != 20 {
+			if err != nil || res.Rows.Len() != 20 {
 				b.Fatalf("Query: err=%v", err)
 			}
 		}
@@ -1163,7 +1164,7 @@ func buildBenchNamedSnapshots(b *testing.B, tables []string, inputRows [][]shard
 	builders := make([]*store.Builder, len(tables))
 	collections := make([]*store.Table, len(tables))
 	for _, row := range inputRows {
-		idx, _ := parseCoordinatorSourceIndex(row[1].Bytes, len(tables))
+		idx, _ := sourceIndex(row[1], len(tables))
 		tableCounts[idx]++
 	}
 	for i := range tables {
@@ -1179,7 +1180,7 @@ func buildBenchNamedSnapshots(b *testing.B, tables []string, inputRows [][]shard
 	}
 	var keyBuf [24]byte
 	for ord, row := range inputRows {
-		idx, _ := parseCoordinatorSourceIndex(row[1].Bytes, len(tables))
+		idx, _ := sourceIndex(row[1], len(tables))
 		key := byteview.String(strconv.AppendInt(keyBuf[:0], int64(ord), 10))
 		if bld := builders[idx]; bld != nil {
 			if err := bld.Append(key, row[0].Bytes); err != nil {
@@ -1244,10 +1245,10 @@ func BenchmarkCoordinatorMultiWayJoinOrder(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			rows, err := materializeCoordinatorRows(&cur, nil, len(compiled.Columns()), exec.Result.RowCount)
+			rows, err := ownCursorRows(context.Background(), nil, &cur, len(compiled.Columns()))
 			runtime.KeepAlive(src)
-			if err != nil || len(rows) != 400 {
-				b.Fatalf("authored 3-way join: len=%d err=%v", len(rows), err)
+			if err != nil || rows.Len() != 400 {
+				b.Fatalf("authored 3-way join: len=%d err=%v", rows.Len(), err)
 			}
 		}
 	})
@@ -1275,10 +1276,10 @@ func BenchmarkCoordinatorMultiWayJoinOrder(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			rows, err := materializeCoordinatorRows(&cur, nil, len(compiled.Columns()), exec.Result.RowCount)
+			rows, err := ownCursorRows(context.Background(), nil, &cur, len(compiled.Columns()))
 			runtime.KeepAlive(src)
-			if err != nil || len(rows) != 400 {
-				b.Fatalf("optimized 3-way join: len=%d err=%v", len(rows), err)
+			if err != nil || rows.Len() != 400 {
+				b.Fatalf("optimized 3-way join: len=%d err=%v", rows.Len(), err)
 			}
 		}
 	})
@@ -1294,8 +1295,8 @@ func BenchmarkCoordinatorMultiWayJoinOrder(b *testing.B) {
 		b.ResetTimer()
 		for b.Loop() {
 			rows, err := evalCoordinatorRowsNoJoinOptBench(ctx, compiled, threeWayTables, threeWayInput, profile)
-			if err != nil || len(rows) != 400 {
-				b.Fatalf("authored 3-way join: len=%d err=%v", len(rows), err)
+			if err != nil || rows.Len() != 400 {
+				b.Fatalf("authored 3-way join: len=%d err=%v", rows.Len(), err)
 			}
 		}
 	})
@@ -1311,9 +1312,9 @@ func BenchmarkCoordinatorMultiWayJoinOrder(b *testing.B) {
 		b.ResetTimer()
 		for b.Loop() {
 			var cancel query.CancelFlag
-			rows, err := evalCoordinatorRows(ctx, compiled, threeWayParsed, threeWayTables, threeWayInput, profile, nil, &cancel, nil)
-			if err != nil || len(rows) != 400 {
-				b.Fatalf("optimized 3-way join: len=%d err=%v", len(rows), err)
+			rows, err := evalCoordinatorRows(ctx, compiled, threeWayParsed, threeWayTables, rowsOfJSON(threeWayInput), profile, nil, &cancel, nil)
+			if err != nil || rows.Len() != 400 {
+				b.Fatalf("optimized 3-way join: len=%d err=%v", rows.Len(), err)
 			}
 		}
 	})
@@ -1350,10 +1351,10 @@ func BenchmarkCoordinatorMultiWayJoinOrder(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			rows, err := materializeCoordinatorRows(&cur, nil, len(compiled.Columns()), exec.Result.RowCount)
+			rows, err := ownCursorRows(context.Background(), nil, &cur, len(compiled.Columns()))
 			runtime.KeepAlive(src)
-			if err != nil || len(rows) != 16 {
-				b.Fatalf("authored 2-way join: len=%d err=%v", len(rows), err)
+			if err != nil || rows.Len() != 16 {
+				b.Fatalf("authored 2-way join: len=%d err=%v", rows.Len(), err)
 			}
 		}
 	})
@@ -1381,10 +1382,10 @@ func BenchmarkCoordinatorMultiWayJoinOrder(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			rows, err := materializeCoordinatorRows(&cur, nil, len(compiled.Columns()), exec.Result.RowCount)
+			rows, err := ownCursorRows(context.Background(), nil, &cur, len(compiled.Columns()))
 			runtime.KeepAlive(src)
-			if err != nil || len(rows) != 16 {
-				b.Fatalf("optimized 2-way join: len=%d err=%v", len(rows), err)
+			if err != nil || rows.Len() != 16 {
+				b.Fatalf("optimized 2-way join: len=%d err=%v", rows.Len(), err)
 			}
 		}
 	})
@@ -1445,12 +1446,12 @@ func evalCoordinatorRowsNoJoinOptBench(
 	tables []string,
 	inputRows [][]shardservice.Cell,
 	profile Profile,
-) ([][]shardservice.Cell, error) {
+) (colwire.Rows, error) {
 	builders := make([]*store.Builder, len(tables))
 	collections := make([]*store.Table, len(tables))
 	tableCounts := make([]int, len(tables))
 	for _, row := range inputRows {
-		idx, _ := parseCoordinatorSourceIndex(row[1].Bytes, len(tables))
+		idx, _ := sourceIndex(row[1], len(tables))
 		tableCounts[idx]++
 	}
 	for i := range tables {
@@ -1458,7 +1459,7 @@ func evalCoordinatorRowsNoJoinOptBench(
 			var err error
 			builders[i], err = store.NewBuilder(store.Options{})
 			if err != nil {
-				return nil, err
+				return colwire.Rows{}, err
 			}
 		} else {
 			collections[i] = &store.Table{}
@@ -1466,15 +1467,15 @@ func evalCoordinatorRowsNoJoinOptBench(
 	}
 	var keyBuf [24]byte
 	for ord, row := range inputRows {
-		idx, _ := parseCoordinatorSourceIndex(row[1].Bytes, len(tables))
+		idx, _ := sourceIndex(row[1], len(tables))
 		key := byteview.String(strconv.AppendInt(keyBuf[:0], int64(ord), 10))
 		if b := builders[idx]; b != nil {
 			if err := b.Append(key, row[0].Bytes); err != nil {
-				return nil, err
+				return colwire.Rows{}, err
 			}
 		} else {
 			if _, err := collections[idx].Put(key, row[0].Bytes); err != nil {
-				return nil, err
+				return colwire.Rows{}, err
 			}
 		}
 	}
@@ -1485,12 +1486,12 @@ func evalCoordinatorRowsNoJoinOptBench(
 			var err error
 			col, err = builders[i].Build()
 			if err != nil {
-				return nil, err
+				return colwire.Rows{}, err
 			}
 		}
 		snap, err := col.Snapshot()
 		if err != nil {
-			return nil, err
+			return colwire.Rows{}, err
 		}
 		named[i] = query.NamedSnapshot{Name: table, Snapshot: snap}
 	}
@@ -1502,9 +1503,15 @@ func evalCoordinatorRowsNoJoinOptBench(
 	exec.Options.IntermediateBytes = exec.Options.ResultBytes
 	cur, err := compiled.RunInto(&exec, src, nil)
 	if err != nil {
-		return nil, err
+		return colwire.Rows{}, err
 	}
-	rows, err := materializeCoordinatorRows(&cur, nil, len(compiled.Columns()), exec.Result.RowCount)
+	rows, err := ownCursorRows(context.Background(), nil, &cur, len(compiled.Columns()))
 	runtime.KeepAlive(src)
 	return rows, err
+}
+
+// sourceIndex reads a source row's table ordinal.
+func sourceIndex(cell shardservice.Cell, tables int) (int, bool) {
+	n, err := strconv.Atoi(string(cell.Bytes))
+	return n, err == nil && n >= 0 && n < tables
 }

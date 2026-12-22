@@ -36,7 +36,7 @@ func TestClientReusesConnectionAfterCompleteFrames(t *testing.T) {
 		if err != nil {
 			t.Fatalf("healthy request: %v", err)
 		}
-		if resp.Kind != shardservice.ResponseRows || len(resp.Rows) != 1 {
+		if resp.Kind != shardservice.ResponseRows || resp.Rows.Len() != 1 {
 			t.Fatalf("healthy response = %+v, want one row", resp)
 		}
 	}

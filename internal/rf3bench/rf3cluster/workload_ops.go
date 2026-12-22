@@ -221,7 +221,7 @@ func (c *Cluster) CheckLedgerCommitted(ctx context.Context, transferID string) (
 	if err != nil {
 		return false, err
 	}
-	return len(res.Rows) > 0, nil
+	return res.Rows.Len() > 0, nil
 }
 
 // PointReadAccount executes a linearizable primary-key point read through the gateway.
@@ -240,10 +240,10 @@ func (c *Cluster) PointReadAccount(ctx context.Context, accountID string) (rf3be
 	if err != nil {
 		return rf3bench.AccountRecord{}, false, err
 	}
-	if len(res.Rows) == 0 {
+	if res.Rows.Len() == 0 {
 		return rf3bench.AccountRecord{}, false, nil
 	}
-	acct, err := decodeAccountRow(res.Rows[0])
+	acct, err := decodeAccountRow(shardservice.JSONRow(&res.Rows, 0))
 	if err != nil {
 		return rf3bench.AccountRecord{}, false, err
 	}
@@ -269,8 +269,8 @@ func (c *Cluster) RangeScanAccounts(ctx context.Context, limit int) ([]rf3bench.
 	if err != nil {
 		return nil, err
 	}
-	out := make([]rf3bench.AccountRecord, 0, len(res.Rows))
-	for _, row := range res.Rows {
+	out := make([]rf3bench.AccountRecord, 0, res.Rows.Len())
+	for _, row := range res.JSONRows() {
 		acct, err := decodeAccountRow(row)
 		if err != nil {
 			return nil, err
@@ -297,8 +297,8 @@ func (c *Cluster) SecondaryIndexReadAccountsByCustomer(ctx context.Context, cust
 	if err != nil {
 		return nil, err
 	}
-	out := make([]rf3bench.AccountRecord, 0, len(res.Rows))
-	for _, row := range res.Rows {
+	out := make([]rf3bench.AccountRecord, 0, res.Rows.Len())
+	for _, row := range res.JSONRows() {
 		acct, err := decodeAccountRow(row)
 		if err != nil {
 			return nil, err
@@ -325,8 +325,8 @@ func (c *Cluster) SecondaryIndexReadCustomersByTier(ctx context.Context, tier st
 	if err != nil {
 		return nil, err
 	}
-	out := make([]rf3bench.CustomerRecord, 0, len(res.Rows))
-	for _, row := range res.Rows {
+	out := make([]rf3bench.CustomerRecord, 0, res.Rows.Len())
+	for _, row := range res.JSONRows() {
 		cust, err := decodeCustomerRow(row)
 		if err != nil {
 			return nil, err

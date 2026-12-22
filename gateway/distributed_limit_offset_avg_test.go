@@ -42,7 +42,7 @@ func (r *recordingShardTransport) Do(
 	if req.SQL != "" {
 		rows := 0
 		if resp != nil {
-			rows = len(resp.Rows)
+			rows = resp.Rows.Len()
 		}
 		r.mu.Lock()
 		r.calls = append(r.calls, recordedShardCall{
@@ -66,7 +66,7 @@ func (r *recordingShardTransport) DoBatches(
 	totalRows := 0
 	err := r.base.DoBatches(ctx, address, req, func(batch *shardservice.ShardResponse) error {
 		if batch != nil {
-			totalRows += len(batch.Rows)
+			totalRows += batch.Rows.Len()
 		}
 		return onBatch(batch)
 	})
@@ -395,7 +395,7 @@ func distResultStrings(res *Result) ([]string, []string) {
 		cols[i] = c.Name
 	}
 	var rows []string
-	for _, row := range res.Rows {
+	for _, row := range shardservice.JSONRows(&res.Rows) {
 		rows = append(rows, joinedSQLCells(row))
 	}
 	return cols, rows
@@ -689,8 +689,8 @@ func TestDistributedLimitOffsetPushdownParityAndRowReduction(t *testing.T) {
 		if err != nil {
 			t.Fatalf("single-shard Query: %v", err)
 		}
-		if len(res.Rows) != 0 {
-			t.Fatalf("single-shard rows = %d, want 0", len(res.Rows))
+		if res.Rows.Len() != 0 {
+			t.Fatalf("single-shard rows = %d, want 0", res.Rows.Len())
 		}
 		calls := env.recorder.snapshot()
 		if len(calls) != 1 || calls[0].sql != sqlText {

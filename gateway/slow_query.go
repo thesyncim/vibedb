@@ -37,7 +37,7 @@ func (e *Executor) observeSlowQuery(op, sql string, dur time.Duration, res *Resu
 		ev.RouteKind = res.RouteKind
 		ev.Shards = res.ShardsFanned
 		if op == "read" {
-			ev.Rows = len(res.Rows)
+			ev.Rows = res.Rows.Len()
 		} else {
 			ev.Rows = int(res.RowsAffected)
 		}

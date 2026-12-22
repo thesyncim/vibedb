@@ -1068,6 +1068,26 @@ func (p *Prepared) QueryInto(
 	return p.queryInto(ctx, values, nil, nil, dst)
 }
 
+// QueryColumnsInto is QueryInto for a caller that takes stored columns: rows
+// of a plain projection inside a transaction go to sink, and it reports true
+// with dst unchanged. Any other SELECT opens dst. After an error the sink may
+// hold some of the rows.
+func (p *Prepared) QueryColumnsInto(
+	ctx context.Context,
+	values []any,
+	sink query.ColumnSink,
+	dst *Cursor,
+) (streamed bool, err error) {
+	if sink == nil || p == nil || p.backend != nil || p.session == nil || p.session.conn == nil {
+		return false, p.QueryInto(ctx, values, dst)
+	}
+	c := p.session.conn
+	c.columns, c.streamed = sink, false
+	defer func() { c.columns, c.streamed = nil, false }()
+	err = p.queryInto(ctx, values, nil, nil, dst)
+	return err == nil && c.streamed, err
+}
+
 // QueryCandidateKeysInto executes the original SELECT over an exact set of
 // native primary storage keys. It is the distributed-index handoff: candidate
 // keys replace only the physical table scan, while the prepared predicate,
@@ -1181,6 +1201,9 @@ func (p *Prepared) queryInto(
 	err = op.finish(err)
 	if err != nil {
 		return p.fail(err)
+	}
+	if p.session.conn.streamed {
+		return nil
 	}
 	*dst = Cursor{session: p.session, prepared: p, rows: rowset}
 	p.session.current = dst

@@ -6,13 +6,16 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"iter"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -269,8 +272,7 @@ type Result struct {
 	ObservedTimestamp hlc.Timestamp
 	Kind              shardservice.ResponseKind
 	Columns           []shardservice.Column
-	Rows              [][]shardservice.Cell
-	TypedCells        []query.Cell
+	Rows              colwire.Rows
 	// stream, when set, carries the rows instead of Rows: a read the
 	// caller asked to stream (withSQLStreamRequest). The caller closes it.
 	stream        *cursorStream
@@ -291,6 +293,12 @@ type Result struct {
 	// and bounded search/space counters without retaining the memo or AST.
 	PlanFingerprint string
 	Planning        queryplanner.OptimizerStatistics
+}
+
+// JSONRows spells the result's rows one at a time. The slice of cells is
+// reused; the bytes they refer to stay valid as long as the result does.
+func (r *Result) JSONRows() iter.Seq2[int, []shardservice.Cell] {
+	return shardservice.JSONRows(&r.Rows)
 }
 
 // Explanation is a no-dispatch distributed physical plan. It includes the
@@ -1238,7 +1246,7 @@ func (e *Executor) executeExplain(ctx context.Context, snap *Snapshot, q Query, 
 		}
 		analyzed = &explainAnalyzeStats{
 			Elapsed:      time.Since(started),
-			Rows:         len(res.Rows),
+			Rows:         res.Rows.Len(),
 			ShardsFanned: res.ShardsFanned,
 		}
 	}
@@ -1264,9 +1272,13 @@ func formatExplainResult(snap *Snapshot, exp *Explanation, analyzed *explainAnal
 			analyzed.Rows, analyzed.ShardsFanned, float64(analyzed.Elapsed.Nanoseconds())/1e6)
 	}
 	lines := strings.Split(b.String(), "\n")
-	rows := make([][]shardservice.Cell, 0, len(lines))
+	rows := colwire.NewRows(1, len(lines))
 	for _, line := range lines {
-		rows = append(rows, []shardservice.Cell{{Bytes: strconv.AppendQuote(nil, line)}})
+		_, cell, err := query.AppendTextCell(nil, line)
+		if err != nil {
+			cell = query.NullCell()
+		}
+		rows.AppendRow(cell)
 	}
 	return &Result{
 		Kind:            shardservice.ResponseRows,
@@ -1514,9 +1526,6 @@ func tightenTimeoutSignal(ctx context.Context, d time.Duration) (context.Context
 func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Result, error) {
 	opctx, cancel := tightenTimeout(ctx, p.PerShardDeadline)
 	defer cancel()
-	var resp *shardservice.ShardResponse
-	var typedCells []query.Cell
-	var err error
 	// The first page runs on the ordinary path; a larger result continues
 	// through the shard cursor that page opened.
 	var pin *sqlCursorPin
@@ -1528,13 +1537,7 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 		call.req.Cursor.Op, call.req.Cursor.PageBytes = shardservice.SQLCursorOpen, shardPageBytes
 		defer func() { call.req.Cursor = open }()
 	}
-	if typedClient, ok := e.client.(interface {
-		DoTyped(context.Context, string, *shardservice.ShardRequest) (*shardservice.ShardResponse, []query.Cell, error)
-	}); ok {
-		resp, typedCells, err = typedClient.DoTyped(opctx, call.address, call.req)
-	} else {
-		resp, err = e.client.Do(opctx, call.address, call.req)
-	}
+	resp, err := e.client.Do(opctx, call.address, call.req)
 	if err != nil {
 		return nil, err
 	}
@@ -1548,13 +1551,13 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 		whole.SetObservedTimestamp(resp.ObservedTimestamp())
 		err = transport.continueSQLCursor(opctx, call.address, call.req, resp.CursorID, shardPageBytes, len(resp.Columns),
 			func(page *shardservice.ShardResponse) error {
-				whole.Rows = append(whole.Rows, page.Rows...)
-				return checkAggregate(p, uint64(len(whole.Rows)), 0)
+				whole.Rows.AppendRange(&page.Rows, 0, page.Rows.Len())
+				return checkAggregate(p, uint64(whole.Rows.Len()), 0)
 			})
 		if err != nil {
 			return nil, err
 		}
-		resp, typedCells = whole, nil
+		resp = whole
 	}
 	obsTS := resp.ObservedTimestamp()
 	e.observeShardTimestamp(obsTS)
@@ -1569,7 +1572,7 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 		attempt.result = Result{Kind: resp.Kind, ReadCut: call.req.ReadCut, ObservedTimestamp: obsTS}
 		return &attempt.result, nil
 	}
-	rows := uint64(len(resp.Rows))
+	rows := uint64(resp.Rows.Len())
 	bytes := responseBytes(resp)
 	if err := checkAggregate(p, rows, bytes); err != nil {
 		return nil, err
@@ -1582,7 +1585,6 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 			ObservedTimestamp: obsTS,
 			Columns:           resp.Columns,
 			Rows:              resp.Rows,
-			TypedCells:        typedCells,
 			RowsAffected:      resp.RowsAffected,
 		}
 		return &attempt.result, nil
@@ -1593,7 +1595,6 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 		ObservedTimestamp: obsTS,
 		Columns:           resp.Columns,
 		Rows:              resp.Rows,
-		TypedCells:        typedCells,
 		RowsAffected:      resp.RowsAffected,
 	}, nil
 }
@@ -1614,27 +1615,27 @@ func (e *Executor) captureIndexedMutation(
 	if err != nil {
 		return err
 	}
-	if resp.Kind != shardservice.ResponseRows ||
+	if resp.Kind != shardservice.ResponseRecords ||
 		!validMutationImageCaptureColumns(resp.Columns) {
 		return &PlanError{
 			Table: bound.table, Reason: "base shard returned an invalid mutation capture response",
 			cause: ErrGlobalIndexMaintenanceUnsupported,
 		}
 	}
-	rows := uint64(len(resp.Rows))
+	rows := uint64(len(resp.Records))
 	resultBytes := responseBytes(resp)
 	if err := checkAggregate(p, rows, resultBytes); err != nil {
 		return err
 	}
-	for i := range resp.Rows {
-		if len(resp.Rows[i]) != 3 {
+	for i := range resp.Records {
+		if len(resp.Records[i]) != 3 {
 			return &PlanError{
 				Table: bound.table, Reason: "base shard returned a malformed mutation capture row",
 				cause: ErrGlobalIndexMaintenanceUnsupported,
 			}
 		}
 	}
-	return prepared.bindGlobalIndexCapture(bound, baseCall.target, resp.Rows)
+	return prepared.bindGlobalIndexCapture(bound, baseCall.target, resp.Records)
 }
 
 func validMutationImageCaptureColumns(columns []shardservice.Column) bool {
@@ -1656,86 +1657,13 @@ func (e *Executor) fanout(ctx context.Context, pl *plan, p Profile) (*Result, er
 	if len(pl.aggregates) != 0 && len(pl.groupKeys) != 0 {
 		return e.fanoutGroupedBatches(ctx, pl, p)
 	}
-	opctx, cancel := tightenTimeoutSignal(ctx, p.GlobalDeadline)
-	defer cancel()
-
-	results := make([]*shardservice.ShardResponse, len(pl.calls))
-
-	var (
-		mu            sync.Mutex
-		firstErr      error
-		totalRows     uint64
-		totalBytes    uint64
-		maxObservedTS hlc.Timestamp
-	)
-	fail := func(err error) {
-		mu.Lock()
-		if firstErr == nil {
-			firstErr = err
-		}
-		mu.Unlock()
-		cancel()
-	}
-
-	jobs := make(chan int)
-	workers := min(max(1, p.MaxConcurrency), len(pl.calls))
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for i := range jobs {
-				select {
-				case <-opctx.Done():
-					return
-				default:
-				}
-
-				sctx, sc := tightenTimeout(opctx, p.PerShardDeadline)
-				resp, err := e.doPaged(sctx, pl.calls[i].address, pl.calls[i].req)
-				sc()
-				if err != nil {
-					fail(err)
-					return
-				}
-				results[i] = resp
-				obsTS := resp.ObservedTimestamp()
-				e.observeShardTimestamp(obsTS)
-
-				rows := uint64(len(resp.Rows))
-				b := responseBytes(resp)
-				mu.Lock()
-				if maxObservedTS.Less(obsTS) {
-					maxObservedTS = obsTS
-				}
-				totalRows += rows
-				totalBytes += b
-				over := checkAggregate(p, totalRows, totalBytes)
-				mu.Unlock()
-				if over != nil {
-					fail(over)
-					return
-				}
-			}
-		})
-	}
-	go func() {
-		defer close(jobs)
-		for i := range pl.calls {
-			select {
-			case jobs <- i:
-			case <-opctx.Done():
-				return
-			}
-		}
-	}()
-	wg.Wait()
-
-	if firstErr != nil {
-		return nil, firstErr
+	results, totals, err := e.fanoutResponses(ctx, pl.calls, p)
+	if err != nil {
+		return nil, err
 	}
 
 	var columns []shardservice.Column
-	var rows [][]shardservice.Cell
-	var err error
+	var rows colwire.Rows
 	if len(pl.aggregates) != 0 {
 		if len(pl.groupKeys) != 0 {
 			columns, rows, err = mergeGroupedAggregateRows(
@@ -1761,14 +1689,100 @@ func (e *Executor) fanout(ctx context.Context, pl *plan, p Profile) (*Result, er
 	if err != nil {
 		return nil, err
 	}
-	e.metrics.observeResult(totalRows, totalBytes)
+	e.metrics.observeResult(totals.rows, totals.bytes)
 	return &Result{
 		Kind:              shardservice.ResponseRows,
 		ReadCut:           pl.readCut,
-		ObservedTimestamp: maxObservedTS,
+		ObservedTimestamp: totals.observed,
 		Columns:           columns,
 		Rows:              rows,
 	}, nil
+}
+
+// fanoutTotals is what the replies of one fanout add up to.
+type fanoutTotals struct {
+	rows, bytes uint64
+	observed    hlc.Timestamp
+}
+
+// fanoutResponses returns the reply of every call, in call order.
+func (e *Executor) fanoutResponses(ctx context.Context, calls []shardCall, p Profile) ([]*shardservice.ShardResponse, fanoutTotals, error) {
+	opctx, cancel := tightenTimeoutSignal(ctx, p.GlobalDeadline)
+	defer cancel()
+
+	results := make([]*shardservice.ShardResponse, len(calls))
+
+	var (
+		mu       sync.Mutex
+		firstErr error
+		totals   fanoutTotals
+	)
+	fail := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		mu.Unlock()
+		cancel()
+	}
+
+	jobs := make(chan int)
+	workers := min(max(1, p.MaxConcurrency), len(calls))
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for i := range jobs {
+				select {
+				case <-opctx.Done():
+					return
+				default:
+				}
+
+				sctx, sc := tightenTimeout(opctx, p.PerShardDeadline)
+				resp, err := e.doPaged(sctx, calls[i].address, calls[i].req)
+				sc()
+				if err != nil {
+					fail(err)
+					return
+				}
+				results[i] = resp
+				obsTS := resp.ObservedTimestamp()
+				e.observeShardTimestamp(obsTS)
+
+				rows := uint64(resp.Rows.Len() + len(resp.Records))
+				b := responseBytes(resp)
+				mu.Lock()
+				if totals.observed.Less(obsTS) {
+					totals.observed = obsTS
+				}
+				totals.rows += rows
+				totals.bytes += b
+				over := checkAggregate(p, totals.rows, totals.bytes)
+				mu.Unlock()
+				if over != nil {
+					fail(over)
+					return
+				}
+			}
+		})
+	}
+	go func() {
+		defer close(jobs)
+		for i := range calls {
+			select {
+			case jobs <- i:
+			case <-opctx.Done():
+				return
+			}
+		}
+	}()
+	wg.Wait()
+
+	if firstErr != nil {
+		return nil, totals, firstErr
+	}
+
+	return results, totals, nil
 }
 
 const (
@@ -1795,7 +1809,7 @@ func (e *Executor) fanoutGroupedBatches(
 
 	var merger *groupedAggregateMerger
 	var err error
-	var disjointRows [][]shardservice.Cell
+	var disjointRows colwire.Rows
 	var disjointBytes uint64
 	if !pl.groupLocal {
 		merger, err = newGroupedAggregateMerger(pl.aggregates, pl.extremeOrders, pl.groupKeys, p.MaxAggregateBytes)
@@ -1903,7 +1917,7 @@ func (e *Executor) fanoutGroupedBatches(
 						goto finished
 					}
 				}
-				batchRows := uint64(len(batch.Rows))
+				batchRows := uint64(batch.Rows.Len())
 				batchBytes := responseBytes(batch)
 				if ^uint64(0)-totalRows < batchRows || ^uint64(0)-totalBytes < batchBytes {
 					fail(ErrResultLimit)
@@ -1915,33 +1929,26 @@ func (e *Executor) fanoutGroupedBatches(
 					fail(limitErr)
 					goto finished
 				}
-				for row := range batch.Rows {
-					if pl.groupLocal {
-						if len(batch.Rows[row]) != len(pl.aggregates) {
-							fail(ErrMergeSchema)
-							goto finished
-						}
-						charge := uint64(48 + len(batch.Rows[row])*32)
-						for _, cell := range batch.Rows[row] {
-							charge += uint64(len(cell.Bytes))
-						}
-						if disjointBytes > p.MaxAggregateBytes || charge > p.MaxAggregateBytes-disjointBytes {
-							fail(ErrResultLimit)
-							goto finished
-						}
-						disjointBytes += charge
-						continue
-					}
-					if addErr := merger.add(batch.Rows[row]); addErr != nil {
-						fail(fmt.Errorf("%w: shard %d row %d: %v",
-							ErrMergeAggregate, shard, shardRows+row, addErr))
+				if pl.groupLocal {
+					if batchRows != 0 && batch.Rows.Columns() != len(pl.aggregates) {
+						fail(ErrMergeSchema)
 						goto finished
 					}
+					// The cells the coordinator holds, and the bytes they own.
+					charge := batchRows*uint64(len(pl.aggregates))*resultCellBytes + batchBytes
+					if charge > p.MaxAggregateBytes-disjointBytes {
+						fail(ErrResultLimit)
+						goto finished
+					}
+					disjointBytes += charge
+					owned := batch.Rows.Clone()
+					disjointRows.AppendRange(&owned, 0, owned.Len())
+				} else if row, addErr := merger.add(&batch.Rows); addErr != nil {
+					fail(fmt.Errorf("%w: shard %d row %d: %v",
+						ErrMergeAggregate, shard, shardRows+row, addErr))
+					goto finished
 				}
-				if pl.groupLocal {
-					disjointRows = appendGroupedBatch(disjointRows, batch.Rows)
-				}
-				shardRows += len(batch.Rows)
+				shardRows += batch.Rows.Len()
 			case <-opctx.Done():
 				goto finished
 			}
@@ -2012,7 +2019,7 @@ func (e *Executor) doPaged(ctx context.Context, address string, req *shardservic
 		if out == nil {
 			out = &shardservice.ShardResponse{Kind: shardservice.ResponseRows, Columns: batch.Columns, Rows: batch.Rows}
 		} else {
-			out.Rows = append(out.Rows, batch.Rows...)
+			out.Rows.AppendRange(&batch.Rows, 0, batch.Rows.Len())
 		}
 		if obs := batch.ObservedTimestamp(); !obs.IsEmpty() {
 			out.SetObservedTimestamp(obs)
@@ -2046,8 +2053,6 @@ func sameColumns(a, b []shardservice.Column) bool {
 	return true
 }
 
-var zeroCountCellBytes = []byte{'0'}
-
 func emptyAggregateResult(pl *plan) *Result {
 	const oidJSON int32 = 114
 	kinds := pl.aggregates
@@ -2063,15 +2068,15 @@ func emptyAggregateResult(pl *plan) *Result {
 	if len(pl.groupKeys) != 0 {
 		return &Result{Kind: shardservice.ResponseRows, Columns: columns}
 	}
-	row := make([]shardservice.Cell, len(kinds))
+	row := make([]query.Cell, len(kinds))
 	for i := range kinds {
 		if kinds[i] == sqlast.AggCount {
-			row[i].Bytes = zeroCountCellBytes
+			row[i] = query.Int64Cell(0)
 		} else {
-			row[i].Null = true
+			row[i] = query.NullCell()
 		}
 	}
-	return &Result{Kind: shardservice.ResponseRows, Columns: columns, Rows: [][]shardservice.Cell{row}}
+	return &Result{Kind: shardservice.ResponseRows, Columns: columns, Rows: colwire.RowsOf(row)}
 }
 
 // checkAggregate reports ErrResultLimit when the running row or byte total
@@ -2086,38 +2091,16 @@ func checkAggregate(p Profile, rows, bytes uint64) error {
 	return nil
 }
 
-// responseBytes sums the encoded cell bytes of a row response.
+// responseBytes is the size of a response's values as JSON text.
 func responseBytes(resp *shardservice.ShardResponse) uint64 {
-	var n uint64
-	for _, row := range resp.Rows {
-		for _, c := range row {
-			n += uint64(len(c.Bytes))
+	n := resp.Rows.PayloadBytes()
+	for _, record := range resp.Records {
+		for _, field := range record {
+			n += uint64(len(field.Bytes))
 		}
 	}
 	return n
 }
 
-// Shard-local groups need ownership, not a second hash table. Batch arenas
-// preserve contiguous cells and payload while avoiding two allocations per row.
-func appendGroupedBatch(dst [][]shardservice.Cell, rows [][]shardservice.Cell) [][]shardservice.Cell {
-	cells, bytes := 0, 0
-	for _, row := range rows {
-		cells += len(row)
-		for _, cell := range row {
-			bytes += len(cell.Bytes)
-		}
-	}
-	cellArena := make([]shardservice.Cell, cells)
-	payload := make([]byte, 0, bytes)
-	for _, row := range rows {
-		out := cellArena[:len(row):len(row)]
-		cellArena = cellArena[len(row):]
-		for i, cell := range row {
-			start := len(payload)
-			payload = append(payload, cell.Bytes...)
-			out[i] = shardservice.Cell{Null: cell.Null, Bytes: payload[start:len(payload):len(payload)]}
-		}
-		dst = append(dst, out)
-	}
-	return dst
-}
+// resultCellBytes is what the coordinator holds for a cell besides its text.
+const resultCellBytes = uint64(unsafe.Sizeof(query.Cell{}))

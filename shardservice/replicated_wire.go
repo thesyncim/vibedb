@@ -20,7 +20,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/routegate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
-	"github.com/thesyncim/vibedb/query"
 )
 
 const (
@@ -129,10 +128,16 @@ func DecodeReplicatedSQLResponse(frame []byte) (*ShardResponse, error) {
 // DecodeReplicatedSQLResponseInto decodes a nested SQL response frame into ws
 // when non-nil, reusing ws's backing slices to avoid per-call allocations.
 func DecodeReplicatedSQLResponseInto(frame []byte, ws *ResponseDecodeWorkspace) (*ShardResponse, error) {
+	return DecodeReplicatedSQLResponseUpTo(frame, 0, ws)
+}
+
+// DecodeReplicatedSQLResponseUpTo is DecodeReplicatedSQLResponseInto for a
+// request that asked for at most maxRows rows, any number when zero.
+func DecodeReplicatedSQLResponseUpTo(frame []byte, maxRows uint64, ws *ResponseDecodeWorkspace) (*ShardResponse, error) {
 	if !validReplicatedSQLFrame(frame, tagResponse, MaxReplicatedSQLResultBytes) {
 		return nil, ErrReplicatedWire
 	}
-	return decodeResponseBodyInto(frame[5:], ws)
+	return decodeResponseBodyInto(frame[5:], ws, replyLimits(maxRows, resultWindowFactor*MaxReplicatedSQLResultBytes))
 }
 
 func validReplicatedSQLFrame(frame []byte, tag byte, limit int) bool {
@@ -413,9 +418,8 @@ type ReplicatedResponse struct {
 	// sqlResult is populated only for an in-process semantic query. It is kept
 	// out of the wire grammar; remote callers receive Value encoded by the
 	// authenticated adapter instead.
-	sqlResult  *ShardResponse
-	typedCells []query.Cell
-	sqlOwned   bool
+	sqlResult *ShardResponse
+	sqlOwned  bool
 }
 
 // EncodeReplicatedRequest emits one canonical native request frame with a
@@ -1270,13 +1274,15 @@ func estimateShardResponseWireBytes(resp *ShardResponse) int {
 		for i := range resp.Columns {
 			hint += 8 + len(resp.Columns[i].Name)
 		}
-		for i := range resp.Rows {
-			for j := range resp.Rows[i] {
-				if resp.Rows[i][j].Null {
-					hint++
-				} else {
-					hint += 5 + len(resp.Rows[i][j].Bytes)
-				}
+		return hint + int(resp.Rows.PayloadBytes())
+	case ResponseRecords:
+		hint := 16
+		for i := range resp.Columns {
+			hint += 8 + len(resp.Columns[i].Name)
+		}
+		for _, record := range resp.Records {
+			for _, field := range record {
+				hint += 5 + len(field.Bytes)
 			}
 		}
 		return hint
@@ -1286,146 +1292,15 @@ func estimateShardResponseWireBytes(resp *ShardResponse) int {
 }
 
 // appendEncodedShardResponseFrame encodes resp directly as one canonical
-// tagResponse frame into e.b without an intermediate bytes.Buffer or arena.
+// tagResponse frame into e.b without an intermediate buffer.
 func appendEncodedShardResponseFrame(e *encbuf, resp *ShardResponse) error {
-	if resp == nil {
-		return errors.New("shardservice: EncodeResponse requires a non-nil response")
-	}
-	if !resp.Kind.valid() {
-		return errBadEnum
-	}
-	if resp.HasReadPosition && resp.Kind != ResponseRows &&
-		(resp.Kind != ResponseRowBatch || !resp.RowBatch.Final) {
-		return errUnexpectedReadPosition
-	}
-	if err := validateTransactionReply(resp.Transaction); err != nil {
-		return err
-	}
-	if resp.Kind == ResponseRowBatch && resp.Transaction.Role != TransactionRoleNone {
-		return errBadRowBatch
-	}
-	if !resp.DocumentScan.canonical() ||
-		(resp.DocumentScan.Present && resp.Kind != ResponseRows) {
-		return errBadDocumentScan
-	}
-	if !resp.Exchange.canonical() {
-		return errBadExchange
-	}
-	if resp.Exchange.present() && (resp.Kind != ResponseCompletion || resp.RowsAffected != 0 ||
-		resp.HasReadPosition || resp.DocumentScan.Present ||
-		resp.Transaction.Role != TransactionRoleNone || len(resp.Columns) != 0 || len(resp.Rows) != 0) {
-		return errBadExchange
-	}
-
 	frameStart := len(e.b)
 	e.b = append(e.b, tagResponse, 0, 0, 0, 0)
-	e.u8(wireVersion)
-	e.u8(uint8(resp.Kind))
-	switch resp.Kind {
-	case ResponseRows:
-		if len(resp.Columns) > maxColumns {
-			return errFieldTooLarge
-		}
-		if len(resp.Rows) > maxRows {
-			return errFieldTooLarge
-		}
-		e.u32(uint32(len(resp.Columns)))
-		for i := range resp.Columns {
-			e.str(resp.Columns[i].Name)
-			e.u32(uint32(resp.Columns[i].TypeOID))
-		}
-		e.u32(uint32(len(resp.Rows)))
-		for i := range resp.Rows {
-			if len(resp.Rows[i]) != len(resp.Columns) {
-				return errRowArity
-			}
-			for j := range resp.Rows[i] {
-				c := resp.Rows[i][j]
-				if c.Null {
-					e.u8(1)
-				} else {
-					e.u8(0)
-					e.bytes(c.Bytes)
-				}
-			}
-		}
-	case ResponseRowBatch:
-		batch := resp.RowBatch
-		if batch.ColumnCount == 0 || batch.ColumnCount > maxColumns ||
-			len(resp.Rows) > int(MaxRowBatchRows) ||
-			uint64(len(resp.Rows))*uint64(batch.ColumnCount) > uint64(MaxRowBatchCells) ||
-			(!batch.Final && len(resp.Rows) == 0) {
-			return errBadRowBatch
-		}
-		if batch.Sequence == 0 {
-			if len(resp.Columns) != int(batch.ColumnCount) {
-				return errBadRowBatch
-			}
-		} else if len(resp.Columns) != 0 {
-			return errBadRowBatch
-		}
-		e.u32(batch.Sequence)
-		if batch.Final {
-			e.u8(1)
-		} else {
-			e.u8(0)
-		}
-		e.u32(batch.ColumnCount)
-		if batch.Sequence == 0 {
-			for i := range resp.Columns {
-				e.str(resp.Columns[i].Name)
-				e.u32(uint32(resp.Columns[i].TypeOID))
-			}
-		}
-		e.u32(uint32(len(resp.Rows)))
-		for i := range resp.Rows {
-			if len(resp.Rows[i]) != int(batch.ColumnCount) {
-				return errRowArity
-			}
-			for j := range resp.Rows[i] {
-				c := resp.Rows[i][j]
-				if c.Null {
-					e.u8(1)
-				} else {
-					e.u8(0)
-					e.bytes(c.Bytes)
-				}
-			}
-		}
-	case ResponseCompletion:
-		e.u64(uint64(resp.RowsAffected))
-	case ResponseError:
-		if !resp.ErrorKind.valid() {
-			return errBadEnum
-		}
-		e.u8(uint8(resp.ErrorKind))
-		e.str(resp.ErrorMessage)
-	}
-	if err := e.position(resp.HasReadPosition, resp.ReadPosition); err != nil {
+	if err := appendShardResponse(e, resp); err != nil {
 		return err
 	}
-	if resp.DocumentScan.Present {
-		e.u8(documentScanMarker)
-		if resp.DocumentScan.Complete {
-			e.u8(1)
-		} else {
-			e.u8(0)
-		}
-		e.bytes(resp.DocumentScan.Next)
-	}
-	if resp.Exchange.present() {
-		e.u8(exchangeMarker)
-		encodeExchangeReply(e, resp.Exchange)
-	}
-	if resp.Transaction.Role != TransactionRoleNone {
-		e.u8(transactionMarker)
-		encodeTransactionReply(e, resp.Transaction)
-	}
-	if e.err != nil {
-		return e.err
-	}
 	frameLen := len(e.b) - frameStart
-	if frameLen < 5 || frameLen-5 > maxFrameBody {
+	if frameLen-5 > maxFrameBody {
 		return errFrameTooLarge
 	}
 	binary.BigEndian.PutUint32(e.b[frameStart+1:frameStart+5], uint32(frameLen-1))

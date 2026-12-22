@@ -195,8 +195,8 @@ func TestReplicatedServerRF3FollowerAsOfHistoricalSnapshot(t *testing.T) {
 		if resp.Kind != ReplicatedQueryResult || resp.sqlResult == nil || resp.sqlResult.Kind != ResponseRows {
 			t.Fatalf("query %q (policy=%v) = %+v (sql=%+v)", sql, policy, resp, resp.sqlResult)
 		}
-		out := make([][]string, len(resp.sqlResult.Rows))
-		for i, row := range resp.sqlResult.Rows {
+		out := make([][]string, resp.sqlResult.Rows.Len())
+		for i, row := range JSONRows(&resp.sqlResult.Rows) {
 			out[i] = make([]string, len(row))
 			for j, cell := range row {
 				out[i][j] = string(cell.Bytes)

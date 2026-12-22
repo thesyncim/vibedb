@@ -54,14 +54,14 @@ func ftsGlobalScoreReq(sqlText string, cfg FTSGlobalScoreRequest) *ShardRequest 
 
 func decodeFTSStatsResp(t testing.TB, resp *ShardResponse) tin.ShardStats {
 	t.Helper()
-	if resp.Kind != ResponseRows {
-		t.Fatalf("expected ResponseRows, got %v (err=%s: %s)", resp.Kind, resp.ErrorKind, resp.ErrorMessage)
+	if resp.Kind != ResponseRecords {
+		t.Fatalf("expected ResponseRecords, got %v (err=%s: %s)", resp.Kind, resp.ErrorKind, resp.ErrorMessage)
 	}
-	if len(resp.Rows) != 1 || len(resp.Rows[0]) != 1 {
-		t.Fatalf("expected 1x1 stats response, got %d rows", len(resp.Rows))
+	if len(resp.Records) != 1 || len(resp.Records[0]) != 1 {
+		t.Fatalf("expected 1x1 stats response, got %d records", len(resp.Records))
 	}
 	var ss tin.ShardStats
-	if err := ss.Decode(resp.Rows[0][0].Bytes); err != nil {
+	if err := ss.Decode(resp.Records[0][0].Bytes); err != nil {
 		t.Fatalf("decode ShardStats: %v", err)
 	}
 	return ss
@@ -311,10 +311,10 @@ func TestFTSCacheInvalidationParityOnMutations(t *testing.T) {
 		for _, h := range refHits {
 			wantScoreByID[idOrder[h.Doc]] = h.Score
 		}
-		if len(resp2.Rows) != len(wantScoreByID) {
-			t.Fatalf("%s Phase2 row count mismatch: got %d want %d", step, len(resp2.Rows), len(wantScoreByID))
+		if resp2.Rows.Len() != len(wantScoreByID) {
+			t.Fatalf("%s Phase2 row count mismatch: got %d want %d", step, resp2.Rows.Len(), len(wantScoreByID))
 		}
-		for _, row := range resp2.Rows {
+		for _, row := range JSONRows(&resp2.Rows) {
 			id := parseJSONStringCell(t, row[0])
 			sc := parseFloatCell(t, row[1])
 			wantSc, ok := wantScoreByID[id]
@@ -364,7 +364,7 @@ func TestFTSCacheInvalidationParityOnMutations(t *testing.T) {
 		`INSERT INTO docs (id, body, cat) VALUES (?, ?, ?) RETURNING id`,
 		StringParam("d05"), StringParam("quantum optics laser"), StringParam("optics"),
 	))
-	if retIns.Kind != ResponseRows || len(retIns.Rows) != 1 {
+	if retIns.Kind != ResponseRows || retIns.Rows.Len() != 1 {
 		t.Fatalf("INSERT RETURNING: expected 1 row, got %+v", retIns)
 	}
 	cur["d05"] = "quantum optics laser"
@@ -375,7 +375,7 @@ func TestFTSCacheInvalidationParityOnMutations(t *testing.T) {
 		`UPDATE docs SET body = ? WHERE id = ? RETURNING id`,
 		StringParam("quantum photonics interferometer"), StringParam("d02"),
 	))
-	if retUpd.Kind != ResponseRows || len(retUpd.Rows) != 1 {
+	if retUpd.Kind != ResponseRows || retUpd.Rows.Len() != 1 {
 		t.Fatalf("UPDATE RETURNING: expected 1 row, got %+v", retUpd)
 	}
 	cur["d02"] = "quantum photonics interferometer"
@@ -383,7 +383,7 @@ func TestFTSCacheInvalidationParityOnMutations(t *testing.T) {
 
 	// 6. DELETE ... RETURNING
 	retDel := exec(t, conn, ownedRequest(`DELETE FROM docs WHERE id = ? RETURNING id`, StringParam("d04")))
-	if retDel.Kind != ResponseRows || len(retDel.Rows) != 1 {
+	if retDel.Kind != ResponseRows || retDel.Rows.Len() != 1 {
 		t.Fatalf("DELETE RETURNING: expected 1 row, got %+v", retDel)
 	}
 	delete(cur, "d04")
@@ -458,18 +458,18 @@ func TestFTSGlobalScoreCachedBlockMaxWANDParity(t *testing.T) {
 		if len(cachedResp.Columns) != len(uncachedResp.Columns) {
 			t.Fatalf("%s columns mismatch: %+v vs %+v", name, cachedResp.Columns, uncachedResp.Columns)
 		}
-		if len(cachedResp.Rows) != len(uncachedResp.Rows) {
-			t.Fatalf("%s row count mismatch: cached=%d uncached=%d", name, len(cachedResp.Rows), len(uncachedResp.Rows))
+		if cachedResp.Rows.Len() != uncachedResp.Rows.Len() {
+			t.Fatalf("%s row count mismatch: cached=%d uncached=%d", name, cachedResp.Rows.Len(), uncachedResp.Rows.Len())
 		}
-		for i := range cachedResp.Rows {
-			if len(cachedResp.Rows[i]) != len(uncachedResp.Rows[i]) {
+		for i := range cachedResp.Rows.Len() {
+			if cachedResp.Rows.Columns() != uncachedResp.Rows.Columns() {
 				t.Fatalf("%s row %d arity mismatch", name, i)
 			}
-			for j := range cachedResp.Rows[i] {
-				if string(cachedResp.Rows[i][j].Bytes) != string(uncachedResp.Rows[i][j].Bytes) ||
-					cachedResp.Rows[i][j].Null != uncachedResp.Rows[i][j].Null {
+			for j := range JSONRow(&cachedResp.Rows, i) {
+				if string(JSONRow(&cachedResp.Rows, i)[j].Bytes) != string(JSONRow(&uncachedResp.Rows, i)[j].Bytes) ||
+					JSONRow(&cachedResp.Rows, i)[j].Null != JSONRow(&uncachedResp.Rows, i)[j].Null {
 					t.Fatalf("%s row %d col %d mismatch: cached=%q uncached=%q",
-						name, i, j, string(cachedResp.Rows[i][j].Bytes), string(uncachedResp.Rows[i][j].Bytes))
+						name, i, j, string(JSONRow(&cachedResp.Rows, i)[j].Bytes), string(JSONRow(&uncachedResp.Rows, i)[j].Bytes))
 				}
 			}
 		}
@@ -549,12 +549,12 @@ func TestFTSCacheConcurrentReadsAndWritesRace(t *testing.T) {
 					reportErr(fmt.Errorf("reader %d stats transport: %w", rid, err))
 					return
 				}
-				if resp1.Kind != ResponseRows {
+				if resp1.Kind != ResponseRecords {
 					reportErr(fmt.Errorf("reader %d stats error: %s: %s", rid, resp1.ErrorKind, resp1.ErrorMessage))
 					return
 				}
 				var ss tin.ShardStats
-				if err := ss.Decode(resp1.Rows[0][0].Bytes); err != nil {
+				if err := ss.Decode(resp1.Records[0][0].Bytes); err != nil {
 					reportErr(fmt.Errorf("reader %d decode stats: %w", rid, err))
 					return
 				}
@@ -642,8 +642,8 @@ func TestFTSCacheConcurrentReadsAndWritesRace(t *testing.T) {
 	// After all writers finished, verify cache reflects exact final DB state
 	// (no stale snapshot poisoned the cache during concurrent mutations).
 	finalRows := exec(t, setupConn, ownedRequest(`SELECT body FROM docs`))
-	expectedTexts := make([]string, len(finalRows.Rows))
-	for i, row := range finalRows.Rows {
+	expectedTexts := make([]string, finalRows.Rows.Len())
+	for i, row := range JSONRows(&finalRows.Rows) {
 		expectedTexts[i] = parseJSONStringCell(t, row[0])
 	}
 	gotFinal := decodeFTSStatsResp(t, roundTrip(t, setupConn, ftsStatsReq("docs", "/body", "quantum", 0)))
@@ -791,14 +791,14 @@ func TestFTSGlobalScoreJSONEscapedStringsParity(t *testing.T) {
 		t.Fatalf("uncached escaped strings error: %s: %s", uncachedResp.ErrorKind, uncachedResp.ErrorMessage)
 	}
 
-	if len(cachedResp.Rows) != len(uncachedResp.Rows) || len(cachedResp.Rows) != 3 {
-		t.Fatalf("row count mismatch: cached=%d uncached=%d", len(cachedResp.Rows), len(uncachedResp.Rows))
+	if cachedResp.Rows.Len() != uncachedResp.Rows.Len() || cachedResp.Rows.Len() != 3 {
+		t.Fatalf("row count mismatch: cached=%d uncached=%d", cachedResp.Rows.Len(), uncachedResp.Rows.Len())
 	}
-	for i := range cachedResp.Rows {
-		for j := range cachedResp.Rows[i] {
-			if string(cachedResp.Rows[i][j].Bytes) != string(uncachedResp.Rows[i][j].Bytes) {
+	for i := range cachedResp.Rows.Len() {
+		for j := range JSONRow(&cachedResp.Rows, i) {
+			if string(JSONRow(&cachedResp.Rows, i)[j].Bytes) != string(JSONRow(&uncachedResp.Rows, i)[j].Bytes) {
 				t.Fatalf("row %d col %d mismatch: cached=%q uncached=%q",
-					i, j, string(cachedResp.Rows[i][j].Bytes), string(uncachedResp.Rows[i][j].Bytes))
+					i, j, string(JSONRow(&cachedResp.Rows, i)[j].Bytes), string(JSONRow(&uncachedResp.Rows, i)[j].Bytes))
 			}
 		}
 	}
@@ -930,10 +930,10 @@ func TestFTSCacheTextCapFallback(t *testing.T) {
 			TopK:         2,
 		},
 	))
-	if resp.Kind != ResponseRows || len(resp.Rows) != 2 {
-		t.Fatalf("expected 2 rows from Phase2 fallback, got kind=%v len=%d", resp.Kind, len(resp.Rows))
+	if resp.Kind != ResponseRows || resp.Rows.Len() != 2 {
+		t.Fatalf("expected 2 rows from Phase2 fallback, got kind=%v len=%d", resp.Kind, resp.Rows.Len())
 	}
-	if gotID := parseJSONStringCell(t, resp.Rows[0][0]); gotID != "d02" {
+	if gotID := parseJSONStringCell(t, JSONRow(&resp.Rows, 0)[0]); gotID != "d02" {
 		t.Fatalf("expected top doc d02, got %q", gotID)
 	}
 }
@@ -1053,8 +1053,8 @@ func benchmarkFTSGlobalScoreTopK(b *testing.B, warmCache bool) {
 	b.Cleanup(func() { _ = prep.Close() })
 	cols := responseColumns(prep)
 	baseResp := sc.executeQuery(context.Background(), sqlText, prep, cols, nil, PrimaryKeyReadRequest{})
-	if baseResp.Kind != ResponseRows || len(baseResp.Rows) == 0 {
-		b.Fatalf("expected matching rows, got %d", len(baseResp.Rows))
+	if baseResp.Kind != ResponseRows || baseResp.Rows.Len() == 0 {
+		b.Fatalf("expected matching rows, got %d", baseResp.Rows.Len())
 	}
 
 	req := ftsGlobalScoreReq(sqlText, FTSGlobalScoreRequest{
@@ -1070,10 +1070,10 @@ func benchmarkFTSGlobalScoreTopK(b *testing.B, warmCache bool) {
 	// Clone base rows once per iter into a reusable scratch slice so StripTextCol
 	// does not mutate baseResp.
 	workCols := make([]Column, len(baseResp.Columns))
-	workRows := make([][]Cell, len(baseResp.Rows))
-	rowCells := make([][]Cell, len(baseResp.Rows))
-	for i := range baseResp.Rows {
-		rowCells[i] = make([]Cell, len(baseResp.Rows[i]))
+	workRows := make([][]Cell, baseResp.Rows.Len())
+	rowCells := make([][]Cell, baseResp.Rows.Len())
+	for i := range baseResp.Rows.Len() {
+		rowCells[i] = make([]Cell, baseResp.Rows.Columns())
 	}
 	resp := &ShardResponse{Kind: ResponseRows}
 
@@ -1081,15 +1081,15 @@ func benchmarkFTSGlobalScoreTopK(b *testing.B, warmCache bool) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		copy(workCols, baseResp.Columns)
-		for r := range baseResp.Rows {
-			copy(rowCells[r], baseResp.Rows[r])
+		for r := range baseResp.Rows.Len() {
+			copy(rowCells[r], JSONRow(&baseResp.Rows, r))
 			workRows[r] = rowCells[r]
 		}
 		resp.Columns = workCols
-		resp.Rows = workRows
+		resp.Rows = rowsOfJSON(workRows)
 		out := sc.applyFTSGlobalScore(req, resp)
-		if out.Kind != ResponseRows || len(out.Rows) != 10 {
-			b.Fatalf("expected 10 rows, got %d (kind=%v)", len(out.Rows), out.Kind)
+		if out.Kind != ResponseRows || out.Rows.Len() != 10 {
+			b.Fatalf("expected 10 rows, got %d (kind=%v)", out.Rows.Len(), out.Kind)
 		}
 	}
 }
@@ -1517,7 +1517,7 @@ func TestFTSPerTableWriteInvalidationKeepsUnrelatedTableWarm(t *testing.T) {
 	// 4. INSERT ... RETURNING on table_a (executeQuery)
 	retIns := exec(t, conn, ownedRequest(`INSERT INTO table_a (id, body) VALUES (?, ?) RETURNING id`,
 		StringParam("a4"), StringParam("quantum optics")))
-	if retIns.Kind != ResponseRows || len(retIns.Rows) != 1 {
+	if retIns.Kind != ResponseRows || retIns.Rows.Len() != 1 {
 		t.Fatalf("INSERT RETURNING: got %+v", retIns)
 	}
 	verifyTableBWarmAndTableARebuilt("INSERT RETURNING", 3, 2)
@@ -1525,14 +1525,14 @@ func TestFTSPerTableWriteInvalidationKeepsUnrelatedTableWarm(t *testing.T) {
 	// 5. UPDATE ... RETURNING on table_a with comment and quoted identifier (executeQuery)
 	retUpd := exec(t, conn, ownedRequest(`/* c */ UPDATE "table_a" SET body = ? WHERE id = ? RETURNING id`,
 		StringParam("classical only"), StringParam("a3")))
-	if retUpd.Kind != ResponseRows || len(retUpd.Rows) != 1 {
+	if retUpd.Kind != ResponseRows || retUpd.Rows.Len() != 1 {
 		t.Fatalf("UPDATE RETURNING: got %+v", retUpd)
 	}
 	verifyTableBWarmAndTableARebuilt("UPDATE RETURNING", 3, 1)
 
 	// 6. DELETE ... RETURNING on table_a (executeQuery)
 	retDel := exec(t, conn, ownedRequest(`DELETE FROM table_a WHERE id = ? RETURNING id`, StringParam("a4")))
-	if retDel.Kind != ResponseRows || len(retDel.Rows) != 1 {
+	if retDel.Kind != ResponseRows || retDel.Rows.Len() != 1 {
 		t.Fatalf("DELETE RETURNING: got %+v", retDel)
 	}
 	verifyTableBWarmAndTableARebuilt("DELETE RETURNING", 2, 0)

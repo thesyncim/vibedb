@@ -410,8 +410,8 @@ func TestNewGatewayReloadsCatalogAfterStaleRefusal(t *testing.T) {
 		t.Fatalf("generation/retries/current = %d/%d/%d, want 2/1/2",
 			res.Generation, res.Retries, holder.Current().Generation())
 	}
-	got := make([]int64, len(res.Rows))
-	for i, row := range res.Rows {
+	got := make([]int64, res.Rows.Len())
+	for i, row := range shardservice.JSONRows(&res.Rows) {
 		if len(row) != 1 {
 			t.Fatalf("row %d has %d cells, want 1", i, len(row))
 		}

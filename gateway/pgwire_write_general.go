@@ -45,7 +45,7 @@ func (p *postgresWriteStatement) execInsertSelect(
 	if err != nil {
 		return nil, err
 	}
-	if len(sourceRes.Rows) == 0 {
+	if sourceRes.Rows.Len() == 0 {
 		return &Result{Kind: shardservice.ResponseCompletion, RowsAffected: 0}, nil
 	}
 	var b strings.Builder
@@ -64,8 +64,8 @@ func (p *postgresWriteStatement) execInsertSelect(
 			colKeys[ci] = keyBytes
 		}
 	}
-	docParams := make([]shardservice.Param, 0, len(sourceRes.Rows))
-	for i, row := range sourceRes.Rows {
+	docParams := make([]shardservice.Param, 0, sourceRes.Rows.Len())
+	for i, row := range sourceRes.JSONRows() {
 		if i > 0 {
 			b.WriteString(", ")
 		}

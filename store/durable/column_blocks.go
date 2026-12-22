@@ -18,6 +18,14 @@ type ColumnBlockScratch struct {
 // document shape; see [storeio.ColumnBlockShapes].
 func (s *ColumnBlockScratch) SplitShapes(split bool) { s.storage.SplitShapes = split }
 
+// Scrub clears every stored value the scratch still holds, keeping its buffers.
+func (s *ColumnBlockScratch) Scrub() {
+	clear(s.lower[:cap(s.lower)])
+	clear(s.fallback[:cap(s.fallback)])
+	clear(s.overflow[:cap(s.overflow)])
+	s.storage.Scrub()
+}
+
 // Bytes reports the scratch's retained bytes.
 func (s *ColumnBlockScratch) Bytes() int64 {
 	return s.storage.Bytes() + int64(cap(s.lower)+cap(s.fallback)+cap(s.overflow))
@@ -46,6 +54,9 @@ func (s *Snapshot) VisitColumnBlocks(
 	}
 	if f == nil || f.inner == nil {
 		return ColumnBlockResult{}, fmt.Errorf("vibedb: invalid primary projection filter")
+	}
+	if s.collection.isColumnar() {
+		return ColumnBlockResult{}, fmt.Errorf("vibedb: a columnar table has no document leaves to read as blocks")
 	}
 	if lowerExclusive && len(lower) != 0 {
 		scratch.lower = append(append(scratch.lower[:0], lower...), 0)
