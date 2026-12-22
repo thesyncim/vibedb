@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"math"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
@@ -283,7 +284,8 @@ func (s *cursorStream) nextRows(limit int) (page *colwire.Rows, from, n int, err
 }
 
 // NextBatch implements pgwire.BatchStream. The returned cursor is valid
-// until the next call.
+// until the next call. Without an order it borrows a shard's page; an ordered
+// merge collects its rows, which alternate between pages.
 func (s *cursorStream) NextBatch() (query.Cursor, bool, error) {
 	if s.err != nil || s.closed {
 		return query.Cursor{}, false, s.err
@@ -293,12 +295,17 @@ func (s *cursorStream) NextBatch() (query.Cursor, bool, error) {
 		s.batch.Columns = make([]query.ResultColumn, cols)
 	}
 	s.batch.Columns = s.batch.Columns[:cols]
+	whole := len(s.order) == 0
+	batchRows := sqlStreamBatchRows
+	if whole {
+		batchRows = math.MaxInt
+	}
 	for c := range s.batch.Columns {
 		s.batch.Columns[c] = query.ResultColumn{Header: s.columns[c].Name, Cells: s.batch.Columns[c].Cells[:0]}
 	}
 	rows := 0
-	for rows < sqlStreamBatchRows && s.remaining != 0 {
-		limit := sqlStreamBatchRows - rows
+	for rows < batchRows && s.remaining != 0 {
+		limit := batchRows - rows
 		if s.offset > 0 {
 			limit = s.offset
 		} else if s.remaining > 0 {
@@ -321,11 +328,18 @@ func (s *cursorStream) NextBatch() (query.Cursor, bool, error) {
 		}
 		for c := range s.batch.Columns {
 			column := &s.batch.Columns[c]
-			column.Cells = append(column.Cells, page.Column(c)[from:from+n]...)
+			if cells := page.Column(c)[from : from+n : from+n]; whole {
+				column.Cells = cells
+			} else {
+				column.Cells = append(column.Cells, cells...)
+			}
 		}
 		rows += n
 		if s.remaining > 0 {
 			s.remaining -= n
+		}
+		if whole {
+			break
 		}
 	}
 	if rows == 0 {

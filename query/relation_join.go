@@ -649,7 +649,7 @@ func (j *statementRelationJoin) prepareExpr(expr *sqlast.Expr, stage *relationJo
 			return err
 		}
 	}
-	if expr.Kind == sqlast.ExprContains && expr.Value.Kind != sqlast.OperandParam {
+	if expr.Kind == sqlast.ExprContains && expr.Value.Kind == sqlast.OperandJSON {
 		needle, err := vibejson.ContainsIndex(byteview.Bytes(expr.Value.Text))
 		if err != nil {
 			return fmt.Errorf("query: invalid ON containment operand: %w", err)
@@ -2339,7 +2339,7 @@ func (j *statementRelationJoin) evalJoinExpr(
 			break
 		}
 		var needle vibejson.Index
-		if expr.Value.Kind == sqlast.OperandParam {
+		if expr.Value.Kind != sqlast.OperandJSON {
 			lit, known, err := j.joinOperand(expr.Value, args)
 			if err != nil {
 				return triFalse, err

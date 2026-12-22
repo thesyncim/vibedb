@@ -323,8 +323,13 @@ func (b *typeBinder) path(owner *SelectStmt, p *PathExpr) {
 		return
 	}
 	if owner == nil {
-		if b.fallbackTable != "" && len(p.Segments) == 1 && !p.Segments[0].IsIndex {
+		if b.fallbackTable == "" || p.Segments[0].IsIndex {
+			return
+		}
+		if len(p.Segments) == 1 {
 			p.Type = b.columnType(b.fallbackTable, p.Segments)
+		} else if p.JSONStep {
+			p.Type = jsonStepType(b.columnType(b.fallbackTable, p.Segments[:1]))
 		}
 		return
 	}
@@ -332,7 +337,24 @@ func (b *typeBinder) path(owner *SelectStmt, p *PathExpr) {
 		p.Type = t
 		return
 	}
-	p.Type = b.relationPath(owner, p.Source, p.Segments)
+	p.Type = b.pathType(owner, p.Source, p.Segments, p.JSONStep)
+}
+
+// pathType is the type of a path into source. A path no column declares whose
+// last step is -> or [ ] has the type of the JSON or JSONB column it reads.
+func (b *typeBinder) pathType(owner *SelectStmt, source int, segments []Segment, step bool) SQLType {
+	t := b.relationPath(owner, source, segments)
+	if t == SQLTypeUnknown && step && len(segments) > 1 {
+		return jsonStepType(b.relationPath(owner, source, segments[:1]))
+	}
+	return t
+}
+
+func jsonStepType(column SQLType) SQLType {
+	if column == SQLTypeJSON || column == SQLTypeJSONB {
+		return column
+	}
+	return SQLTypeUnknown
 }
 
 // capture types every outer reference of a correlated or LATERAL query about
@@ -348,7 +370,7 @@ func (b *typeBinder) capture(c *CorrelationSpec) {
 		bind := &c.Bindings[ref.Binding]
 		t := SQLTypeUnknown
 		if i := len(b.outer) - bind.Depth; i >= 0 && i < len(b.outer) {
-			t = b.relationPath(b.outer[i], bind.Source, bind.Segments)
+			t = b.pathType(b.outer[i], bind.Source, bind.Segments, ref.Path.JSONStep)
 		}
 		if b.captured == nil {
 			b.captured = make(map[*PathExpr]SQLType)

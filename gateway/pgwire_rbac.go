@@ -960,11 +960,13 @@ func (p *postgresRBACStatement) applyPostDDLCleanup(ctx context.Context) {
 	})
 }
 
-func cloneRBACRequirements(src []driver.RBACRequirement) []driver.RBACRequirement {
-	if len(src) == 0 {
-		return nil
+// selectRBACRequirements lists what a SELECT needs. A plan for superusers only
+// asks for a privilege that nobody can be granted, on no table.
+func selectRBACRequirements(plan driver.StatementRBACPlan) []driver.RBACRequirement {
+	if plan.Superuser {
+		return []driver.RBACRequirement{{Priv: ^uint8(0)}}
 	}
-	return slices.Clone(src)
+	return slices.Clone(plan.Checks)
 }
 
 // SessionDefaults implements pgwire.BackendSessionDefaults: the ALTER SYSTEM,

@@ -276,7 +276,8 @@ func newFourShardUsersCluster(tb testing.TB, rowCount int) *viewTestCluster {
 
 func newViewTestBackend(executor *Executor) *PostgreSQLBackend {
 	return &PostgreSQLBackend{
-		Executor: executor,
+		ViewStore: &memoryViews{},
+		Executor:  executor,
 		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {
 			return serviceauthz.Authority{Node: rafttransport.NodeID{1}, Generation: 1}, nil
 		},

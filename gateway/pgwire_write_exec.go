@@ -12,6 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -116,6 +117,10 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 	if s.state != driver.SessionIdle {
 		return driver.Result{}, nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed writes require auto-commit mode")
 	}
+	if p.kind == sqlast.KindInsert {
+		s.kept.active = true
+		defer func() { s.kept = keptInsertRows{} }()
+	}
 	result, err := p.execAutoCommitWrite(ctx, args)
 	if s.backend != nil && s.backend.DistributedTxn != nil && (p.autocommitNeedsTransaction(err) || p.refusedUnexplained(err)) {
 		return p.execDistributedWrite(ctx, args, image)
@@ -125,15 +130,17 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 
 // autocommitNeedsTransaction reports a one-request refusal that proves nothing
 // was staged and that the statement's own transaction does not share: its size,
-// an UPDATE or DELETE shape the request planner does not cover, or an UPDATE
-// in which one row takes a unique value that another gives up.
+// an expression as a key, an UPDATE or DELETE shape the request planner does
+// not cover, or a key written twice: an INSERT repeats it, or an UPDATE gives
+// one row a unique value that another row gives up.
 func (p *postgresWriteStatement) autocommitNeedsTransaction(err error) bool {
 	if err == nil || errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 		return false
 	}
 	return errors.Is(err, ErrTransactionMutationLimit) || errors.Is(err, ErrTransactionByteLimit) ||
-		p.kind != sqlast.KindInsert && errors.Is(err, ErrReplicatedSQLTransactionUnsupported) ||
-		p.kind == sqlast.KindUpdate && errors.Is(err, ErrReplicatedSQLTransactionDuplicate)
+		errors.Is(err, errInsertKeyExpression) ||
+		errors.Is(err, ErrReplicatedSQLTransactionDuplicate) ||
+		p.kind != sqlast.KindInsert && errors.Is(err, ErrReplicatedSQLTransactionUnsupported)
 }
 
 // refusedUnexplained reports an INSERT or UPDATE a shard refused for its data,
@@ -144,32 +151,28 @@ func (p *postgresWriteStatement) autocommitNeedsTransaction(err error) bool {
 // the conflict is gone by then. An unknown outcome proves nothing and is
 // never run again.
 //
-// A duplicate is already exact for one row. With a sequence, identity or
-// random default the rerun would draw other keys and miss the duplicate, so
-// there the refusal stands as well.
+// A duplicate is already exact for one row. The rerun stores the rows this
+// attempt completed (keptInsertRows), so new values cannot hide the error.
 //
 // The rerun goes away once the shard returns the row and rule it refused.
 func (p *postgresWriteStatement) refusedUnexplained(err error) bool {
+	if p.kind != sqlast.KindInsert && p.kind != sqlast.KindUpdate || errors.Is(err, durable.ErrCommitOutcomeUnknown) {
+		return false
+	}
+	if p.kind == sqlast.KindInsert && p.insertSelectSQL == "" && store.IsNotNullViolation(err) {
+		// The gateway found a NULL key before it sent any row. One row has no
+		// earlier error.
+		return !p.insertOneRow
+	}
 	var refusal *ReplicatedDataRefusalError
-	if p.kind != sqlast.KindInsert && p.kind != sqlast.KindUpdate || !errors.As(err, &refusal) || errors.Is(err, durable.ErrCommitOutcomeUnknown) {
+	if !errors.As(err, &refusal) {
 		return false
 	}
 	switch refusal.Code {
 	case replicatedstate.ResultKeyExists:
-		return !p.insertOneRow && !p.defaultsPerRow()
-	case replicatedstate.ResultUniqueIndexViolation:
-		return !p.defaultsPerRow()
+		return !p.insertOneRow
 	}
 	return true
-}
-
-// defaultsPerRow reports a table with a default that is new for every row.
-func (p *postgresWriteStatement) defaultsPerRow() bool {
-	if p.session == nil || p.session.backend == nil || p.session.backend.Executor == nil ||
-		p.session.backend.Executor.catalog == nil {
-		return false
-	}
-	return p.session.backend.Executor.catalog.Current().declaredTableConstraints(p.table).DefaultsPerRow()
 }
 
 // directReturningLosesRows reports a RETURNING statement the durable direct
@@ -241,9 +244,17 @@ func writesForeignKeys(snap *Snapshot, parsed *sqlast.Statement) bool {
 	return false
 }
 
-// updateReadsJoin reports UPDATE ... FROM or an UPDATE with a WITH clause.
-func updateReadsJoin(update *sqlast.UpdateStmt) bool {
-	return update.Filter != nil && (len(update.Filter.From) > 1 || update.Filter.With != nil)
+// changesJoinedRows reports UPDATE ... FROM, DELETE ... USING, and an UPDATE
+// or DELETE with a WITH clause.
+func changesJoinedRows(parsed *sqlast.Statement) bool {
+	var filter *sqlast.SelectStmt
+	switch {
+	case parsed.Update != nil:
+		filter = parsed.Update.Filter
+	case parsed.Delete != nil:
+		filter = parsed.Delete.Filter
+	}
+	return filter != nil && (len(filter.From) > 1 || filter.With != nil)
 }
 
 func computeDirectReturningLosesRows(statement *sqlast.Statement, snapshot *Snapshot) bool {
@@ -348,11 +359,6 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 		var snapshot *Snapshot
 		if s.backend != nil && s.backend.Executor != nil && s.backend.Executor.catalog != nil {
 			snapshot = s.backend.Executor.catalog.Current()
-		}
-		if p.insertOnConflictReturning {
-			if code, ok := DurableSQLAbortResultCode(err); ok && code == replicatedstate.ResultKeyExists {
-				return nil, errors.Join(driver.ErrTransactionConflict, err)
-			}
 		}
 		if refusal := replicatedDataRefusal(err, snapshot, p.table); refusal != nil {
 			return nil, refusal

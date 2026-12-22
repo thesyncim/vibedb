@@ -991,9 +991,9 @@ func TestDistributedPGWireAutocommitPipelinedInsertAndPointSelectBypassDistribut
 	}
 
 	// 2. Idle autocommit point SELECT (simple + extended) must NOT open a distributed txn.
-	wireRequireOK(t, client.query(t, `SELECT id, n FROM messages WHERE id = 'pipe-000001'`), 'I')
+	wireRequireOK(t, client.query(t, `SELECT id FROM messages WHERE id = 'pipe-000001'`), 'I')
 	typedProtocolPipeline(client.conn,
-		wireParseFrame("", `SELECT id, n FROM messages WHERE id = 'pipe-000002'`),
+		wireParseFrame("", `SELECT id FROM messages WHERE id = 'pipe-000002'`),
 		wireBindFrame("", ""),
 		wireDescribePortalFrame(""),
 		wireExecuteFrame("", 0),
@@ -1057,7 +1057,7 @@ func TestDistributedPGWireAutocommitPipelinedInsertAndPointSelectBypassDistribut
 	// wire-message ordering (no CloseComplete or ParameterDescription ahead of
 	// the earlier pipelined INSERT's ReadyForQuery).
 	typedProtocolPipeline(client.conn,
-		wireParseFrame("sel_one", `SELECT id, n FROM messages WHERE id = 'pipe-000001'`),
+		wireParseFrame("sel_one", `SELECT id FROM messages WHERE id = 'pipe-000001'`),
 		wireSyncFrame(),
 	)
 	wireRequireOK(t, sqlDiagnosticProtocolMessages(t, client.conn, client.reader), 'I')

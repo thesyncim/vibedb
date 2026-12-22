@@ -38,6 +38,9 @@ func (p *postgresWriteStatement) execInsertSelect(
 	params []shardservice.Param,
 ) (*Result, error) {
 	s := p.session
+	if docs := s.kept.rows(s.backend.Executor.catalog.Current(), p.table); docs != nil {
+		return p.writeInsertDocuments(ctx, docs)
+	}
 	sourceRes, err := s.backend.Executor.queryForMutation(ctx, Query{
 		SQL: p.insertSelectSQL, Params: params, ParamTypes: p.paramTypes, Class: ClassBatch,
 	})
@@ -61,6 +64,12 @@ func (p *postgresWriteStatement) execInsertSelect(
 	if err != nil {
 		return nil, err
 	}
+	s.kept.selected = true
+	return p.writeInsertDocuments(ctx, docs)
+}
+
+func (p *postgresWriteStatement) writeInsertDocuments(ctx context.Context, docs [][]byte) (*Result, error) {
+	s := p.session
 	var b strings.Builder
 	b.WriteString("INSERT INTO ")
 	b.WriteString(quoteSQLIdentifier(p.table))
@@ -114,13 +123,9 @@ func buildSelectFromDelete(text, table string) string {
 	if tail == "" {
 		return `SELECT "$doc" FROM ` + quoteSQLIdentifier(table)
 	}
-	// Rewrite PostgreSQL DELETE FROM t [alias] USING u ... into
-	// SELECT <target>."$doc" FROM t [alias] CROSS JOIN u ...
-	if usingIdx := findTopLevelKeyword(strings.ToUpper(tail), "USING"); usingIdx >= 0 {
-		beforeUsing := strings.TrimSpace(tail[:usingIdx])
-		afterUsing := strings.TrimSpace(tail[usingIdx+len("USING"):])
-		targetRef := extractTargetAliasOrTable(strings.TrimSpace(beforeUsing[len("FROM"):]), table)
-		return `SELECT ` + targetRef + `."$doc" ` + beforeUsing + ` CROSS JOIN ` + afterUsing
+	// DELETE ... USING runs in its own transaction.
+	if findTopLevelKeyword(strings.ToUpper(tail), "USING") >= 0 {
+		return ""
 	}
 	return `SELECT "$doc" ` + tail
 }

@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
@@ -168,13 +169,19 @@ func Lookup(doc []byte, path string, pointer vibejson.CompiledPointer) (vibejson
 }
 
 func present(found bool, value vibejson.RawValue, path string) error {
-	if !found {
-		return fmt.Errorf("vibedb: primary key path %q is missing", path)
-	}
-	if value.IsNull() {
-		return fmt.Errorf("vibedb: primary key path %q is null", path)
+	if !found || value.IsNull() {
+		return NotNull(path, found)
 	}
 	return nil
+}
+
+// NotNull is the error of a key column that is missing or, when found, null.
+// A key column is NOT NULL, so it is the error the schema check gives.
+func NotNull(path string, found bool) error {
+	return &store.SchemaViolationError{
+		Path: path, Expected: store.SchemaString | store.SchemaNumber | store.SchemaBool,
+		Actual: jsondoc.Null, Missing: !found,
+	}
 }
 
 // Size reports the encoded size of a key column value and refuses a value

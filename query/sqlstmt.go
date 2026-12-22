@@ -481,6 +481,24 @@ func prepareTreeInCorrelationContext(
 	if len(unknownModes) != 0 {
 		mode = unknownModes[0]
 	}
+	if tree.With != nil {
+		// The tree holds only the names such a write returns. A caller that
+		// can run the write replaces it before it gets here.
+		for i := range tree.With.CTEs {
+			if cte := &tree.With.CTEs[i]; cte.MutationSQL != "" {
+				return nil, sqlast.NewFeatureNotSupportedError(src, cte.Pos, sqlast.WriteInWithReason)
+			}
+		}
+	}
+	if len(tree.From) == 0 && tree.Set == nil {
+		// The parser refuses such a tree. One built elsewhere would answer
+		// one row of NULLs.
+		for i := range tree.Columns {
+			if path := tree.Columns[i].Path; path != nil {
+				return nil, sqlast.NewFeatureNotSupportedError(src, path.Pos, "a column needs a FROM item to read from")
+			}
+		}
+	}
 	staged, err := stageAggregateArguments(src, tree, correlation)
 	if err != nil {
 		return nil, err

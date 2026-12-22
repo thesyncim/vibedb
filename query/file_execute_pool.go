@@ -125,8 +125,8 @@ type fileJob struct {
 }
 
 // poolFor returns this workspace's pool, sized for workers and with every
-// goroutine it needs started.
-func (w *fileWorkspace) poolFor(workers int) *filePool {
+// goroutine it needs started. An inline execution uses only the scan state.
+func (w *fileWorkspace) poolFor(workers int, inline bool) *filePool {
 	if w.pool == nil {
 		w.pool = new(filePool)
 		// An Exec is normally released, and Release stops the pool. This covers
@@ -138,7 +138,9 @@ func (w *fileWorkspace) poolFor(workers int) *filePool {
 		runtime.AddCleanup(w, (*filePool).stop, w.pool)
 	}
 	pool := w.pool
-	pool.size(workers)
+	if !inline {
+		pool.size(workers)
+	}
 	return pool
 }
 
@@ -199,13 +201,11 @@ func (pool *filePool) stop() {
 	}
 }
 
-// start hands the pool an execution and wakes exactly the goroutines it needs.
-func (pool *filePool) start(job fileJob) {
-	pool.job = job
-	pool.stopped.Store(false)
-	pool.dropped.Store(0)
-	pool.done.Add(job.active)
-	for i := range job.active {
+// start wakes exactly the goroutines the pool's job needs.
+func (pool *filePool) start() {
+	active := pool.job.active
+	pool.done.Add(active)
+	for i := range active {
 		pool.wake[i] <- struct{}{}
 	}
 	pool.scanWake <- struct{}{}
@@ -350,16 +350,46 @@ func (c *scanContext) Err() error {
 // The buffers of the batch being filled belong to the reader, and its slot is
 // empty meanwhile: publish trades them for those of the next slot.
 func (pool *filePool) runScan(sink tableaccess.Sink) {
-	job, st := &pool.job, &pool.scan
-	st.seq, st.out = 0, fileScanResult{}
+	st := &pool.scan
+	st.seq = 0
+	st.reader().Buffer().Take(pool.slotDocs())
+	pool.scanRows(sink)
+	st.file.Buffer().Take(pool.slotDocs())
+	// One end-of-stream sentinel per worker this execution woke. It replaces
+	// closing the jobs channel, which a reused channel cannot offer twice, and
+	// it balances exactly: the scanner sends job.active of them and each woken
+	// worker takes one and parks.
+	for range pool.job.active {
+		pool.jobs <- fileBatch{}
+	}
+	pool.scanDone <- st.out
+}
+
+func (st *fileScan) reader() *tableaccess.DurableReader {
 	if st.file == nil {
 		st.file = tableaccess.NewDurableReader(nil)
 	}
-	st.file.Reset(job.snapshot)
+	return st.file
+}
+
+// next numbers batch b and counts it.
+func (st *fileScan) next(b *tableaccess.RowBatch) fileBatch {
+	batch := fileBatch{seq: st.seq, base: st.out.rows, bytes: int64(b.Bytes())}
+	st.out.rows += uint64(b.Len())
+	st.out.batches++
+	st.out.peakRows = max(st.out.peakRows, b.Len())
+	st.out.peakBytes = max(st.out.peakBytes, batch.bytes)
+	return batch
+}
+
+// scanRows reads the job's rows into sink and leaves the outcome in scan.out.
+func (pool *filePool) scanRows(sink tableaccess.Sink) {
+	job, st := &pool.job, &pool.scan
+	st.seq, st.out = 0, fileScanResult{}
+	st.reader().Reset(job.snapshot)
 	st.file.Narrow = tableaccess.Narrow{Masks: job.masks, Skip: job.skip}
 	maxBytes := int(min(job.opts.batchBytes, math.MaxInt))
 	st.file.MaxBytes = maxBytes
-	st.file.Buffer().Take(pool.slotDocs())
 
 	var staged tableaccess.Staged
 	if job.overlay != nil {
@@ -396,18 +426,9 @@ func (pool *filePool) runScan(sink tableaccess.Sink) {
 	}
 	st.out.err = err
 
-	st.file.Buffer().Take(pool.slotDocs())
 	st.file.Reset(nil)
 	st.file.Narrow = tableaccess.Narrow{}
 	st.merge.Reset(nil, nil)
-	// One end-of-stream sentinel per worker this execution woke. It replaces
-	// closing the jobs channel, which a reused channel cannot offer twice, and
-	// it balances exactly: the scanner sends job.active of them and each woken
-	// worker takes one and parks.
-	for range job.active {
-		pool.jobs <- fileBatch{}
-	}
-	pool.scanDone <- st.out
 }
 
 // slotDocs is the batch storage of the sequence being filled. See fileSlot for
@@ -423,13 +444,8 @@ func (pool *filePool) publish(b *tableaccess.RowBatch) error {
 		return err
 	}
 	st := &pool.scan
-	batch := fileBatch{
-		seq: st.seq, base: st.out.rows, docs: pool.slotDocs(), bytes: int64(b.Bytes()),
-	}
-	st.out.rows += uint64(b.Len())
-	st.out.batches++
-	st.out.peakRows = max(st.out.peakRows, b.Len())
-	st.out.peakBytes = max(st.out.peakBytes, batch.bytes)
+	batch := st.next(b)
+	batch.docs = pool.slotDocs()
 	b.Take(batch.docs)
 	// The credit and the batch are taken and sent with nothing between them that
 	// can fail. That is what makes the two counts equal at the end of the scan,

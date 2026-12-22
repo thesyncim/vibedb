@@ -851,7 +851,7 @@ func (s *stmt) execTemp(ctx context.Context, args []any) (sqldriver.Result, erro
 	}
 }
 
-func (s *stmt) queryTempRows(ctx context.Context, args []any, open *procedureCall) (*rows, error) {
+func (s *stmt) queryTempRows(ctx context.Context, args []any, open pagedReader) (*rows, error) {
 	if s == nil || s.tree == nil {
 		return nil, errors.New("vibedb: internal temp query is nil")
 	}
@@ -986,8 +986,10 @@ func (s *stmt) queryTempRows(ctx context.Context, args []any, open *procedureCal
 	}
 	if open != nil && s.pageCursorEligible() {
 		if tbl, _, _ := s.conn.temps.lookup(driving); tbl != nil && !tbl.meta.isUnpopulatedMatView() {
-			if used, err := s.openColumns(ctx, open, &tbl.rows); used {
-				return nil, err
+			if call, ok := open.(*procedureCall); ok {
+				if used, err := s.openColumns(ctx, call, &tbl.rows); used {
+					return nil, err
+				}
 			}
 			if tbl.rows.count <= cursorPageRows {
 				return s.openSmallPage(ctx, args, &tbl.rows, open)
@@ -2337,7 +2339,7 @@ func (p *Prepared) SessionLocal() bool {
 // A small OPEN can execute directly against the connection's transient
 // segment. Avoid building a database snapshot or opening merge runs for
 // a single input page. The portal copies its rows before the next query.
-func (s *stmt) openSmallPage(ctx context.Context, args []any, m *memoryRows, open *procedureCall) (*rows, error) {
+func (s *stmt) openSmallPage(ctx context.Context, args []any, m *memoryRows, open pagedReader) (*rows, error) {
 	c := s.conn
 	docs := &c.pointDocs
 	docs.Reset()

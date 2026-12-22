@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -141,6 +142,70 @@ func TestClusterTableAccessStampsStatementTimes(t *testing.T) {
 		}
 		if parts.timed[want] != 3 || parts.timed[!want] != 0 {
 			t.Errorf("CHECK (%s): timed rows = %v, want 3 with times=%v", check, parts.timed, want)
+		}
+	}
+}
+
+// A statement planned again stores the rows it completed the first time, so a
+// row that is checked, routed and returned is the row that is stored.
+func TestReplannedInsertKeepsItsRows(t *testing.T) {
+	const ddl = `CREATE TABLE messages (id TEXT PRIMARY KEY, u UUID DEFAULT gen_random_uuid(), at TIMESTAMPTZ DEFAULT clock_timestamp())`
+	for _, sql := range []string{
+		`INSERT INTO messages (id) VALUES (?), (?)`,
+		`INSERT INTO messages (id) VALUES (?), (?) RETURNING *`,
+		`INSERT INTO messages (id, u, at) VALUES (?, gen_random_uuid(), clock_timestamp()), (?, gen_random_uuid(), clock_timestamp())`,
+	} {
+		snapshot, executor, keys := replicatedSQLSplitTransactionFixture(t, ReplicatedTableDeclaration{Table: "messages", CreateTable: ddl})
+		q := Query{SQL: sql, Params: []shardservice.Param{shardservice.StringParam(keys[0]), shardservice.StringParam(keys[1])}}
+		plan := func(ctx context.Context) string {
+			t.Helper()
+			targets, handled, err := executor.planReplicatedSQLTransaction(ctx, snapshot, []Query{q}, executor.profileFor(ClassInteractive))
+			if err != nil || !handled || len(targets) != 2 {
+				t.Fatalf("%s: targets=%d handled=%v err=%v", sql, len(targets), handled, err)
+			}
+			var rows []string
+			for _, target := range targets {
+				for _, m := range target.Batches[0].Mutations {
+					rows = append(rows, string(m.Key)+string(m.Value))
+				}
+			}
+			return strings.Join(rows, "\n")
+		}
+		ctx := context.WithValue(t.Context(), keptInsertRowsKey{}, &keptInsertRows{active: true})
+		first := plan(ctx)
+		if again := plan(ctx); again != first {
+			t.Errorf("%s: planned again as\n%s\nafter\n%s", sql, again, first)
+		}
+		if other := plan(t.Context()); other == first {
+			t.Errorf("%s: another statement stored the same rows", sql)
+		}
+	}
+}
+
+// Rows a SELECT read are kept as well, although storing them draws nothing
+// new: the SELECT itself may answer differently the second time.
+func TestReplannedInsertSelectKeepsItsRows(t *testing.T) {
+	const ddl = `CREATE TABLE messages (id TEXT PRIMARY KEY, n INTEGER)`
+	snapshot, executor, keys := replicatedSQLSplitTransactionFixture(t, ReplicatedTableDeclaration{Table: "messages", CreateTable: ddl})
+	kept := &keptInsertRows{active: true, selected: true}
+	ctx := context.WithValue(t.Context(), keptInsertRowsKey{}, kept)
+	for n := range 2 {
+		var params []shardservice.Param
+		for _, key := range keys[:2] {
+			params = append(params, shardservice.DocumentBytesParam(fmt.Appendf(nil, `{"id":%q,"n":%d}`, key, n)))
+		}
+		targets, handled, err := executor.planReplicatedSQLTransaction(ctx, snapshot, []Query{{
+			SQL: `INSERT INTO messages VALUES (?), (?)`, Params: params,
+		}}, executor.profileFor(ClassInteractive))
+		if err != nil || !handled || len(targets) != 2 {
+			t.Fatalf("targets=%d handled=%v err=%v", len(targets), handled, err)
+		}
+		for _, target := range targets {
+			for _, m := range target.Batches[0].Mutations {
+				if !strings.Contains(string(m.Value), `"n":0`) {
+					t.Errorf("attempt %d stores %s", n+1, m.Value)
+				}
+			}
 		}
 	}
 }

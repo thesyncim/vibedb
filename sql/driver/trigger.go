@@ -52,8 +52,7 @@ func (c *conn) changeTrigger(ctx context.Context, s *ast.Statement) (driver.Resu
 		return nil, ErrDDLInTransaction
 	}
 	var tableName, name string
-	create := s.CreateTrigger
-	if create != nil {
+	if create := s.CreateTrigger; create != nil {
 		tableName, name = create.Table, create.Name
 	} else {
 		tableName, name = s.DropTrigger.Table, s.DropTrigger.Name
@@ -100,58 +99,37 @@ func (c *conn) changeTrigger(ctx context.Context, s *ast.Statement) (driver.Resu
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tableName)
 	}
 	prev := meta.Triggers
-	pos, found := slices.BinarySearchFunc(prev, name, func(t triggerMeta, n string) int { return strings.Compare(t.Name, n) })
-	var next []triggerMeta
-	if create == nil {
-		if !found {
-			if s.DropTrigger.IfExists {
-				return result{}, nil
-			}
-			return nil, &wasmFuncError{"42704", "trigger does not exist: " + name}
-		}
-		next = slices.Delete(slices.Clone(prev), pos, pos+1)
-	} else {
-		if found && !create.Replace {
-			return nil, &wasmFuncError{"42710", "trigger already exists: " + name}
-		}
-		if !found && len(prev) >= maxTableTriggers {
-			return nil, &wasmFuncError{"54000", "too many triggers on table"}
-		}
-		if meta.Schema == nil || meta.Columnar {
-			return nil, &wasmFuncError{"0A000", "trigger requires a declared row table"}
-		}
-		fn, err := c.lookupTriggerFunction(create.Function)
-		if err != nil {
-			return nil, err
-		}
-		for _, col := range fn.Columns {
-			matched := false
+	view := TriggerTable{
+		Triggers: prev, PrimaryKey: meta.PrimaryKey, PrimaryKeys: meta.PrimaryKeys,
+		Declared: meta.Schema != nil && !meta.Columnar, Generated: hasGeneratedColumns(meta),
+		Column: func(name string) (generated, found bool) {
 			for _, f := range meta.Schema.Fields {
-				if field, ok := unescapeTopLevelPointerKey(f.Path); ok && field == col {
-					if f.GeneratedExpr != "" {
-						return nil, &wasmFuncError{"0A000", "BEFORE trigger cannot read a generated column"}
-					}
-					matched = true
-					break
+				if field, ok := unescapeTopLevelPointerKey(f.Path); ok && field == name {
+					return f.GeneratedExpr != "", true
 				}
 			}
-			if !matched {
-				return nil, &wasmFuncError{"42703", "NEW has no column " + col}
-			}
-		}
-		tr, err := BindRowTrigger(create, fn, meta.PrimaryKey, meta.PrimaryKeys, hasGeneratedColumns(meta))
-		if err != nil {
-			return nil, err
-		}
-		if found {
-			next = slices.Clone(prev)
-			next[pos] = tr
-		} else {
-			next = make([]triggerMeta, len(prev)+1)
-			copy(next, prev[:pos])
-			next[pos] = tr
-			copy(next[pos+1:], prev[pos:])
-		}
+			return false, false
+		},
+	}
+	old, tr, err := view.Change(s, c.lookupTriggerFunction)
+	if err != nil {
+		return nil, err
+	}
+	if old == nil && tr == nil {
+		return result{}, nil
+	}
+	// Triggers fire in the order of their names.
+	pos, found := slices.BinarySearchFunc(prev, name, func(t triggerMeta, n string) int { return strings.Compare(t.Name, n) })
+	next := slices.Clone(prev)
+	switch {
+	case tr == nil:
+		next = slices.Delete(next, pos, pos+1)
+	case found:
+		next[pos] = *tr
+	default:
+		next = slices.Insert(next, pos, *tr)
+	}
+	if tr != nil {
 		if err := (&tableMeta{Schema: meta.Schema, PrimaryKey: meta.PrimaryKey, PrimaryKeys: meta.PrimaryKeys, Triggers: next}).validateRules(); err != nil {
 			return nil, err
 		}
@@ -167,9 +145,9 @@ func (c *conn) changeTrigger(ctx context.Context, s *ast.Statement) (driver.Resu
 	// Commit compares the table identity, not just its schema revision.
 	// Give the new incarnation its own conflict clock. Existing writers
 	// must retry before they can publish a row checked under the old rules.
-	old := d.tables[tableName]
-	replacement := cloneShadowTable(old)
-	replacement.file, replacement.collection = old.file, old.collection
+	current := d.tables[tableName]
+	replacement := cloneShadowTable(current)
+	replacement.file, replacement.collection = current.file, current.collection
 	replacement.meta.Triggers = next
 	d.catalog.Tables[tableName] = replacement.meta
 	published, err := d.persistCatalogLocked()

@@ -822,7 +822,7 @@ jobs:
         run: >-
           go test -race -p=4 -count=1 -timeout=30m
           ./gateway ./internal/multiraft ./internal/snapshottransfer
-          ./internal/raftservice ./internal/replicatedstate
+          ./internal/raftservice ./internal/replicatedstate ./shardservice
       - name: Save Go build cache
         if: ${{ always() && steps.go.outputs.cache-key != '' && steps.go.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
