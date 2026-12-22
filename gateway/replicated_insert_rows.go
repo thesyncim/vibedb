@@ -5,6 +5,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson"
 )
 
 // prepareReplicatedInsertRows turns the bound rows of an INSERT ... VALUES
@@ -46,13 +47,17 @@ func (executor *Executor) prepareReplicatedInsertRows(
 		docs = single[:]
 	}
 	maxBytes := int(table.MaxDocumentBytes)
-	scratch := acquireReplicatedSQLDocumentWorkspace()
-	defer releaseReplicatedSQLDocumentWorkspace(scratch)
-	rows := constraints.InsertRows(
-		insert.Overriding, sqldriver.ExprEnv{Sequences: sequences, Clock: sqlClockFrom(ctx)}, maxBytes, &scratch.entries,
-	)
 	// Rows the statement returns must be the bytes a later read gives.
 	returned := prepared.statement.ReturnsRows()
+	var tape *[]vibejson.IndexEntry
+	if returned {
+		scratch := acquireReplicatedSQLDocumentWorkspace()
+		defer releaseReplicatedSQLDocumentWorkspace(scratch)
+		tape = &scratch.entries
+	}
+	rows := constraints.InsertRows(
+		insert.Overriding, sqldriver.ExprEnv{Sequences: sequences, Clock: sqlClockFrom(ctx)}, maxBytes, tape,
+	)
 	var added uint64
 	for i := range docs {
 		doc, canonical := docs[i], false
@@ -61,7 +66,7 @@ func (executor *Executor) prepareReplicatedInsertRows(
 			if doc, err = encoder.Encode(&insert.Rows[i], args, maxBytes); err != nil {
 				return 0, err
 			}
-			canonical = len(insert.Rows[i].Exprs) == 0 && !distributedRowHasRawJSON(&insert.Rows[i], args)
+			canonical = returned && len(insert.Rows[i].Exprs) == 0 && !distributedRowHasRawJSON(&insert.Rows[i], args)
 		}
 		changed := returned || encoder != nil && len(insert.Rows[i].Exprs) != 0
 		if returned {

@@ -42,9 +42,6 @@ type InsertRows struct {
 // rules; rows are only canonicalized and bounded. tape is validation scratch
 // the caller may keep across statements; nil allocates one.
 func (c *ClusterTableConstraints) InsertRows(overriding sqlast.InsertOverriding, env ExprEnv, maxDocumentBytes int, tape *[]vibejson.IndexEntry) InsertRows {
-	if tape == nil {
-		tape = new([]vibejson.IndexEntry)
-	}
 	if c == nil {
 		return InsertRows{maxBytes: maxDocumentBytes, tape: tape}
 	}
@@ -133,7 +130,7 @@ func (r *InsertRows) rewrite(doc []byte) ([]byte, error) {
 		// Trigger programs read the row as trusted JSON. NEW holds typed
 		// values, and an explicit value for a generated column is refused
 		// before any trigger sees the row.
-		if err = validateDocument(nil, doc, r.maxBytes, r.tape); err != nil {
+		if err = validateDocument(nil, doc, r.maxBytes, r.entries()); err != nil {
 			return nil, err
 		}
 		if doc, err = coerceDeclaredColumns(doc, r.meta, r.maxBytes); err != nil {
@@ -161,7 +158,7 @@ func (r *InsertRows) rewrite(doc []byte) ([]byte, error) {
 // check applies every rule that only refuses the row. It also refuses doc
 // when it is not valid JSON, which a raw argument may not be.
 func (r *InsertRows) check(doc []byte) error {
-	if err := validateDocument(r.schema, doc, r.maxBytes, r.tape); err != nil {
+	if err := validateDocument(r.schema, doc, r.maxBytes, r.entries()); err != nil {
 		r.refused = store.IsNotNullViolation(err)
 		return err
 	}
@@ -172,6 +169,14 @@ func (r *InsertRows) checkConstraints(doc []byte) error {
 	err := validateRowChecks(r.meta, doc, !r.triggers, r.env)
 	r.refused = err != nil
 	return err
+}
+
+// entries returns the validation scratch. Rows without rules never need it.
+func (r *InsertRows) entries() *[]vibejson.IndexEntry {
+	if r.tape == nil {
+		r.tape = new([]vibejson.IndexEntry)
+	}
+	return r.tape
 }
 
 func sameBytes(a, b []byte) bool {
