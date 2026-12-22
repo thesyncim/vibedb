@@ -280,6 +280,9 @@ func TestPageMasks(t *testing.T) {
 }
 
 func TestPageJoinWidths(t *testing.T) {
+	prev := hashJoinDisabled
+	hashJoinDisabled = true
+	defer func() { hashJoinDisabled = prev }()
 	for _, on := range []string{" ON a0.k<a%d.k", " ON a0.k=a%d.k"} {
 		for n := 2; n <= 16; n++ {
 			text := "SELECT a0.k FROM t a0"

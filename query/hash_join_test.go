@@ -107,7 +107,7 @@ func TestHashJoinManyMatches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		e := Exec{Options: ExecOptions{IntermediateBytes: 256 << 10}}
+		e := Exec{Options: ExecOptions{IntermediateBytes: 256 << 10, ResultRows: -1}}
 		src := memoryPages{inputs: [][]string{docs, docs}}
 		got, err := drainPages(t, s, &e, &src, nil)
 		if err != nil || len(got) != 600*599 {
