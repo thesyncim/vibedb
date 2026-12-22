@@ -20,6 +20,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	vibejson "github.com/thesyncim/vibejson"
 )
@@ -956,7 +957,7 @@ func TestRF3DistributedDMLCASConflictOnConcurrentModification(t *testing.T) {
 	if err != nil || res.Rows.Len() != 2 {
 		t.Fatalf("post-conflict read: rows=%d err=%v", res.Rows.Len(), err)
 	}
-	for _, row := range shardservice.JSONRows(&res.Rows) {
+	for _, row := range shardtest.JSONRows(&res.Rows) {
 		if string(row[2].Bytes) != "true" {
 			t.Fatalf("row %s had active=%s after aborted CAS transaction, want true", row[0].Bytes, row[2].Bytes)
 		}

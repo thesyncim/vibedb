@@ -13,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -411,7 +412,7 @@ func TestNewGatewayReloadsCatalogAfterStaleRefusal(t *testing.T) {
 			res.Generation, res.Retries, holder.Current().Generation())
 	}
 	got := make([]int64, res.Rows.Len())
-	for i, row := range shardservice.JSONRows(&res.Rows) {
+	for i, row := range shardtest.JSONRows(&res.Rows) {
 		if len(row) != 1 {
 			t.Fatalf("row %d has %d cells, want 1", i, len(row))
 		}
