@@ -61,7 +61,7 @@ func TestPromotionConstraints(t *testing.T) {
 	}
 	checkPromotionRead(t, root, ports[0], shard,
 		promotionRead{"SELECT owner FROM pets WHERE id = 'p1'", "o1"},
-		promotionRead{"INSERT INTO pets (id, owner, age) VALUES ('p3', 'o1', -1)", "ERROR:  a value does not match its declared column type or CHECK constraint"},
+		promotionRead{"INSERT INTO pets (id, owner, age) VALUES ('p3', 'o1', -1)", "ERROR:  vibedb: CHECK constraint violated: (age >= 0)"},
 		promotionRead{"INSERT INTO pets (id, owner, age) VALUES ('p5', 'o1', 0)", "INSERT 0 1"},
 		promotionRead{"INSERT INTO pets (id, owner, age) VALUES ('p4', 'missing', 1)", "ERROR: violates foreign key constraint \"pets_owner_fkey\""},
 		promotionRead{"INSERT INTO owners (id) VALUES ('o3')", "INSERT 0 1"},
