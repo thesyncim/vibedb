@@ -64,11 +64,18 @@ func (s *stmt) validateMemoryViews(ctx context.Context) error {
 	return rejectReboundPreparedDMLViewReferences(s.tree, views)
 }
 
-func (tc *tempCatalog) checkViewDependents(name string, view bool) error {
+func (tc *tempCatalog) checkMatViewDependents(name string, view bool) error {
 	for _, tbl := range tc.tables {
 		if def := tbl.materialization; def != nil && ((view && slices.Contains(def.ViewDependencies, name)) || (!view && slices.Contains(def.TableDependencies, name))) {
 			return fmt.Errorf("%w: %q is required by materialized view %q", ErrDependentObjects, name, tbl.name)
 		}
+	}
+	return nil
+}
+
+func (tc *tempCatalog) checkViewDependents(name string, view bool) error {
+	if err := tc.checkMatViewDependents(name, view); err != nil {
+		return err
 	}
 	if dep := firstDependentView(tc.views, name, view); dep != "" {
 		return fmt.Errorf("%w: %q is required by view %q", ErrDependentObjects, name, dep)
@@ -165,7 +172,7 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 		}
 		return nil, fmt.Errorf("%w: relation %q already exists", ErrViewExists, name)
 	}
-	replacing := tc.views[name] != nil
+	oldMeta, replacing := tc.views[name]
 	if replacing && !def.OrReplace {
 		if def.IfNotExists {
 			return result{}, nil
@@ -193,7 +200,7 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 	var dependents map[string]*viewMeta
 	if replacing {
 		dependents, err = revalidateShadowDependentViews(ctx, c.exec.Options.Cancel, name, meta, tc.views, tc.tables)
-		if err != nil {
+		if err = validateReplaceViewColumns(name, oldMeta.Outputs, meta.Outputs, err); err != nil {
 			return nil, err
 		}
 	}
