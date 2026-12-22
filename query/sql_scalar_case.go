@@ -1378,7 +1378,7 @@ func (r *statementScalar) evalCasePredicate(
 				needleRaw = byteview.Bytes(right.value.sval)
 			}
 		}
-		if needleNull {
+		if needleNull || left.value.kind == kindNull {
 			value = triUnknown
 		} else {
 			raw := left.value.raw

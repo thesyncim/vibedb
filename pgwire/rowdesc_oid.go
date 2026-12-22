@@ -163,6 +163,7 @@ type rowDescCatalog struct {
 	viewsLoaded        bool
 	viewOIDs           []uint32
 	viewOIDDone        int
+	viewOrigins        map[int][]colOrigin
 	alloc              pgCatalogOIDAlloc
 }
 
@@ -373,6 +374,41 @@ func (c *rowDescCatalog) viewOID(idx int) uint32 {
 	return c.viewOIDs[idx]
 }
 
+// viewColumns answers the columns of a view: numbered in the view and typed by
+// the definition, as PostgreSQL records them when it creates the view.
+func (c *rowDescCatalog) viewColumns(idx, depth int) []colOrigin {
+	if out, ok := c.viewOrigins[idx]; ok {
+		return out
+	}
+	view := &c.views[idx]
+	var out []colOrigin
+	if tree, err := sqlast.Parse(view.Query); err == nil {
+		out, _ = c.resolveDerivedOutputs(tree, depth+1)
+	}
+	names := view.Outputs
+	if len(names) == 0 {
+		names = view.Columns
+	}
+	if len(out) < len(names) || len(view.Outputs) != 0 && len(out) != len(names) {
+		out = make([]colOrigin, len(names))
+	}
+	for i := range out {
+		if i < len(names) {
+			out[i].name = names[i]
+		}
+		// pg_attribute numbers a view's columns by its recorded outputs.
+		out[i].tableOID, out[i].attrNum = 0, 0
+		if i < len(view.Outputs) && i < math.MaxInt16 {
+			out[i].tableOID, out[i].attrNum = c.viewOID(idx), int16(i+1)
+		}
+	}
+	if c.viewOrigins == nil {
+		c.viewOrigins = make(map[int][]colOrigin)
+	}
+	c.viewOrigins[idx] = out
+	return out
+}
+
 func (c *rowDescCatalog) ensureTableCols(idx int) map[string]rowDescTableCol {
 	if idx < 0 || idx >= len(c.tables) {
 		return nil
@@ -543,26 +579,6 @@ func lookupTableColumn(info sqldriver.TableInfo, pointer string) (attrNum int16,
 	return 0, sqldriver.ColumnInfo{}, false, false
 }
 
-func lookupViewColumn(info sqldriver.ViewInfo, name string) (int16, bool) {
-	for i, out := range info.Outputs {
-		if out == name {
-			if i+1 > math.MaxInt16 {
-				return 0, false
-			}
-			return int16(i + 1), true
-		}
-	}
-	for i, out := range info.Outputs {
-		if strings.EqualFold(out, name) {
-			if i+1 > math.MaxInt16 {
-				return 0, false
-			}
-			return int16(i + 1), true
-		}
-	}
-	return 0, false
-}
-
 func appendColumnPointer(dst []byte, name string) []byte {
 	dst = append(dst, '/')
 	if !strings.ContainsAny(name, "~/") {
@@ -605,7 +621,6 @@ type sourceRelation struct {
 	kind         sourceRelKind
 	oid          uint32
 	tableIdx     int
-	viewIdx      int
 	derived      []colOrigin
 	virtualTable string
 }
@@ -975,7 +990,7 @@ func (c *rowDescCatalog) buildSourcesWithCTEs(
 				sources[i] = sourceRelation{
 					kind:    sourceRelView,
 					oid:     c.viewOID(vIdx),
-					viewIdx: vIdx,
+					derived: c.viewColumns(vIdx, depth),
 				}
 				any = true
 			} else if vt, ok := canonicalVirtualCatalogName(ref.Name); ok {
@@ -1127,19 +1142,8 @@ func (c *rowDescCatalog) resolveDerivedOutputsWithCTEs(
 				return nil, false
 			}
 			switch src.kind {
-			case sourceRelDerived:
+			case sourceRelDerived, sourceRelView:
 				out = append(out, src.derived...)
-			case sourceRelView:
-				for j, name := range c.views[src.viewIdx].Outputs {
-					if j+1 > math.MaxInt16 {
-						return nil, false
-					}
-					out = append(out, colOrigin{
-						name:     name,
-						tableOID: src.oid,
-						attrNum:  int16(j + 1),
-					})
-				}
 			case sourceRelTable:
 				// Unexpanded whole-document wildcard from a physical table.
 				name := field.Alias
@@ -1224,13 +1228,7 @@ func (c *rowDescCatalog) resolvePathOrigin(sel *sqlast.SelectStmt, sources []sou
 		if len(p.Segments) == 1 && !p.Segments[0].IsIndex && p.Segments[0].Key == sqlast.DocumentColumn {
 			return colOrigin{tableOID: src.oid, attrNum: 0}
 		}
-	case sourceRelView:
-		if len(p.Segments) == 1 && !p.Segments[0].IsIndex {
-			if attrNum, ok := lookupViewColumn(c.views[src.viewIdx], p.Segments[0].Key); ok {
-				return colOrigin{tableOID: src.oid, attrNum: attrNum}
-			}
-		}
-	case sourceRelDerived:
+	case sourceRelDerived, sourceRelView:
 		if len(p.Segments) == 1 && !p.Segments[0].IsIndex {
 			key := p.Segments[0].Key
 			for i := range src.derived {
@@ -1359,20 +1357,8 @@ func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dml
 			break
 		}
 		switch src.kind {
-		case sourceRelDerived:
+		case sourceRelDerived, sourceRelView:
 			expanded = append(expanded, src.derived...)
-		case sourceRelView:
-			for j, outName := range c.views[src.viewIdx].Outputs {
-				if j+1 > math.MaxInt16 {
-					aligned = false
-					break
-				}
-				expanded = append(expanded, colOrigin{
-					name:     outName,
-					tableOID: src.oid,
-					attrNum:  int16(j + 1),
-				})
-			}
 		case sourceRelTable:
 			if len(sel.Columns) == 1 {
 				// Single expanded table wildcard: match each output column name

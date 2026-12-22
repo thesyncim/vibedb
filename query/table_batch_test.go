@@ -1,0 +1,329 @@
+package query
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
+)
+
+var tableBatchColumns = map[string][]string{
+	"orders":    {"amount", "customer", "id", "meta", "note"},
+	"customers": {"id", "name", "region"},
+	"regions":   {"code", "title"},
+	"empty":     {"id"},
+}
+
+var tableBatchRows = map[string][][]string{
+	"orders": {
+		{`10`, `1`, `1`, `{"tags":["a","b"],"k":{"n":7}}`, `"plain"`},
+		{`2.50`, `2`, `2`, `{"tags":[]}`, `"quo\"te \u00e9"`},
+		{`-3`, `1`, `3`, `null`, `null`},
+		{`9223372036854775807`, `9`, `4`, `[1,2]`, `"é"`},
+		{`1.0`, `null`, `5`, `{"k":{"n":null}}`, `""`},
+		{`7`, `1.0`, `6`, `{"k":{"n":8}}`, `"plain"`},
+	},
+	"customers": {
+		{`1`, `"Ann"`, `"n"`},
+		{`2`, `"B\nob"`, `"s"`},
+		{`3`, `null`, `null`},
+	},
+	"regions": {{`"n"`, `"North"`}, {`"s"`, `"South"`}},
+	"empty":   nil,
+}
+
+// tableBatchSources returns the rows as columns, in batches of at most size
+// rows, and as stored documents.
+func tableBatchSources(t *testing.T, size int, driving string) (batches, documents Source) {
+	t.Helper()
+	var all []TableBatch
+	var named []NamedSnapshot
+	for _, table := range []string{"orders", "customers", "regions", "empty"} {
+		names, rows := tableBatchColumns[table], tableBatchRows[table]
+		stored := new(store.Table)
+		for i, row := range rows {
+			members := make([]string, len(names))
+			for c, name := range names {
+				members[c] = fmt.Sprintf("%q:%s", name, row[c])
+			}
+			if _, err := stored.Put(fmt.Sprintf("%04d", i), []byte("{"+strings.Join(members, ",")+"}")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		snapshot, err := stored.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		named = append(named, NamedSnapshot{Name: table, Snapshot: snapshot})
+		for part := range slices.Chunk(rows, size) {
+			batch := TableBatch{Table: table, Rows: len(part), Columns: make([][]Cell, len(names))}
+			for c := range names {
+				for _, row := range part {
+					cell, err := ParseJSONCell([]byte(row[c]))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if v, ok := cell.Int64(); ok && !strings.Contains(row[c], ".") {
+						cell = Int64Cell(v) // as the wire returns integers
+					}
+					batch.Columns[c] = append(batch.Columns[c], cell)
+				}
+			}
+			all = append(all, batch)
+		}
+	}
+	return FromTableBatches(all), FromNamedSnapshots(named, driving)
+}
+
+func tableBatchResult(t *testing.T, s *Statement, src Source, args []any) string {
+	t.Helper()
+	var exec Exec
+	defer exec.Release()
+	cursor, err := s.RunInto(&exec, src, args)
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	return tableBatchText(s, &cursor)
+}
+
+func tableBatchText(s *Statement, cursor *Cursor) string {
+	var out strings.Builder
+	for cursor.Next() {
+		for c := range s.Columns() {
+			out.WriteString(cursor.Cell(c).String() + "|")
+		}
+		out.WriteByte('\n')
+	}
+	return out.String()
+}
+
+func TestTableBatchJoinMatchesDocuments(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		args []any
+	}{
+		{sql: `SELECT o.id, c.name, o.note, o.amount FROM orders o JOIN customers c ON o.customer = c.id ORDER BY o.id`},
+		{sql: `SELECT o.id, c.name FROM orders o LEFT JOIN customers c ON o.customer = c.id ORDER BY o.id`},
+		{sql: `SELECT o.id, c.id FROM orders o RIGHT JOIN customers c ON o.customer = c.id ORDER BY c.id, o.id`},
+		{sql: `SELECT o.id, c.id FROM orders o FULL JOIN customers c ON o.customer = c.id ORDER BY c.id, o.id`},
+		{sql: `SELECT c.region, COUNT(*), SUM(o.amount), MIN(o.note) FROM orders o JOIN customers c ON o.customer = c.id GROUP BY c.region ORDER BY c.region`},
+		{sql: `SELECT c.region, SUM(o.amount) FROM orders o JOIN customers c ON o.customer = c.id GROUP BY c.region HAVING SUM(o.amount) > 5 ORDER BY c.region`},
+		{sql: `SELECT o.id, c.name, r.title FROM orders o JOIN customers c ON o.customer = c.id JOIN regions r ON c.region = r.code WHERE o.amount > ? ORDER BY o.id`, args: []any{int64(0)}},
+		{sql: `SELECT o.id, r.title FROM orders o JOIN customers c ON o.customer = c.id LEFT JOIN regions r ON c.region = r.code AND r.title = 'North' ORDER BY o.id`},
+		{sql: `SELECT o.id, o.meta.k.n, o.meta.tags[1], o.meta FROM orders o JOIN customers c ON o.customer = c.id ORDER BY o.id`},
+		{sql: `SELECT a.id, b.id FROM orders a JOIN orders b ON a.customer = b.customer AND a.id < b.id ORDER BY a.id, b.id`},
+		{sql: `SELECT id, o.note FROM orders o JOIN customers c USING (id) ORDER BY id`},
+		{sql: `SELECT o.id, r.code FROM orders o CROSS JOIN regions r WHERE o.id < 3 ORDER BY o.id, r.code`},
+		{sql: `SELECT o.id, c.name FROM orders o, customers c WHERE o.customer = c.id AND c.region = 'n' ORDER BY o.id`},
+		{sql: `SELECT o.id, UPPER(c.name), o.amount * 2 FROM orders o JOIN customers c ON o.customer = c.id ORDER BY o.amount * 2, o.id LIMIT 2`},
+		{sql: `SELECT COUNT(*) FROM orders o CROSS JOIN regions r`},
+		{sql: `SELECT o.id, e.id FROM orders o LEFT JOIN empty e ON o.id = e.id ORDER BY o.id`},
+		{sql: `SELECT o.id FROM orders o JOIN customers c ON o.note = c.id`}, // text = integer
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			tree, err := sqlast.Parse(tc.sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := PrepareParsedStatement(tc.sql, tree)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer want.Release()
+			got, err := PrepareTableBatchJoin(tc.sql, tree, nil, tableBatchColumns)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer got.Release()
+			if !got.ReadsTableBatches() {
+				t.Fatal("the join does not read batches")
+			}
+			if !slices.Equal(got.Columns(), want.Columns()) {
+				t.Fatalf("columns %q, want %q", got.Columns(), want.Columns())
+			}
+			for _, size := range []int{1, 2, 100} {
+				batches, documents := tableBatchSources(t, size, want.Table())
+				rows := tableBatchResult(t, want, documents, tc.args)
+				for range 2 { // a prepared statement runs again
+					if columns := tableBatchResult(t, got, batches, tc.args); columns != rows {
+						t.Fatalf("batches of %d rows:\n%swant\n%s", size, columns, rows)
+					}
+				}
+			}
+		})
+	}
+}
+
+// Other statements keep reading tables.
+func TestTableBatchJoinShapes(t *testing.T) {
+	for _, sql := range []string{
+		`SELECT id FROM orders`,
+		`SELECT o.id FROM orders o JOIN customers c ON o.customer = c.id WHERE EXISTS (SELECT 1 FROM regions)`,
+		`SELECT o.id FROM orders o JOIN (SELECT id FROM customers) c ON o.customer = c.id`,
+		`WITH c AS (SELECT id FROM customers) SELECT o.id FROM orders o JOIN c ON o.customer = c.id`,
+		`SELECT o.id, ROW_NUMBER() OVER (ORDER BY o.id) FROM orders o JOIN customers c ON o.customer = c.id`,
+		`SELECT DISTINCT ON (c.region) c.region, o.id FROM orders o JOIN customers c ON o.customer = c.id ORDER BY c.region, o.id`,
+		`SELECT c.region, string_agg(o.note, ',' ORDER BY o.id) FROM orders o JOIN customers c ON o.customer = c.id GROUP BY c.region`,
+	} {
+		tree, err := sqlast.Parse(sql)
+		if err != nil {
+			t.Fatal(sql, err)
+		}
+		s, err := PrepareTableBatchJoin(sql, tree, nil, tableBatchColumns)
+		if err != nil {
+			t.Fatal(sql, err)
+		}
+		if s.ReadsTableBatches() {
+			t.Fatalf("%s reads batches", sql)
+		}
+		_, documents := tableBatchSources(t, 1, s.Table())
+		if strings.Contains(sql, "other") {
+			s.Release()
+			continue // not stored
+		}
+		if got := tableBatchResult(t, s, documents, nil); strings.HasPrefix(got, "error") {
+			t.Fatalf("%s: %s", sql, got)
+		}
+		s.Release()
+	}
+}
+
+func int64Batch(table string, values ...int64) TableBatch {
+	cells := make([]Cell, len(values))
+	for i, v := range values {
+		cells[i] = Int64Cell(v)
+	}
+	return TableBatch{Table: table, Rows: len(values), Columns: [][]Cell{cells}}
+}
+
+// Both sides of a self join can hold rows of their own under private names, and
+// match bits number the rows a table keeps across its batches.
+func TestTableBatchPagedOuterJoin(t *testing.T) {
+	const (
+		sql   = `SELECT a.id, b.id FROM t a RIGHT JOIN t b ON a.id = b.id WHERE b.id > 1`
+		other = "\x00b"
+	)
+	tree, err := sqlast.Parse(sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree.From[1].Name = other
+	s, err := PrepareTableBatchJoin(sql, tree, nil, map[string][]string{"t": {"id"}, other: {"id"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Release()
+	if !s.ReadsTableBatches() {
+		t.Fatal("the join does not read batches")
+	}
+	s.ProveSQLPathComparisonDomains(func(string, string) SQLPathDomain { return SQLPathDomainNumeric })
+	right := []TableBatch{int64Batch(other, 1, 2), int64Batch(other, 3)}
+	pages := make([]MultiOuterPage, 2)
+	var got string
+	run := func(left TableBatch) {
+		var exec Exec
+		defer exec.Release()
+		cursor, err := s.RunMultiOuterInto(&exec, FromTableBatches(append([]TableBatch{left}, right...)), nil, pages)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got += tableBatchText(s, &cursor)
+	}
+	run(int64Batch("t", 1, 7))
+	run(int64Batch("t", 3))
+	if pages[1].RightMatches != 0b10 {
+		t.Fatalf("matched right rows %b, want only the last row", pages[1].RightMatches)
+	}
+	pages[1].Anti, pages[1].SkipRight = true, pages[1].RightMatches
+	run(int64Batch("t"))
+	if want := "3|3|\nnull|2|\n"; got != want {
+		t.Fatalf("got\n%swant\n%s", got, want)
+	}
+}
+
+func TestTableBatchJoinRefusesOtherSources(t *testing.T) {
+	const sql = `SELECT o.id FROM orders o JOIN customers c ON o.customer = c.id`
+	tree, err := sqlast.Parse(sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := PrepareTableBatchJoin(sql, tree, nil, tableBatchColumns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Release()
+	_, documents := tableBatchSources(t, 1, "orders")
+	short := []Cell{Int64Cell(1)}
+	for _, src := range []Source{
+		documents,
+		FromTableBatches([]TableBatch{{Table: "orders", Rows: 1, Columns: [][]Cell{short}}}),
+		FromTableBatches([]TableBatch{{Table: "orders", Rows: 2, Columns: [][]Cell{short, short, short, short, short}}}),
+	} {
+		var exec Exec
+		if _, err := s.RunInto(&exec, src, nil); !errors.Is(err, errTableBatch) {
+			t.Fatalf("got %v", err)
+		}
+		exec.Release()
+	}
+}
+
+// A join's rows cost their pairs and the columns the statement reads, not a
+// copy of both inputs. Reading documents, the same join is refused from 458 rows.
+func TestTableBatchFanOutJoin(t *testing.T) {
+	const (
+		rows = 460
+		sql  = `SELECT COUNT(*), SUM(a.n), MAX(b.doc.v) FROM t a JOIN t b ON a.k = b.k WHERE b.n >= 0`
+	)
+	tree, err := sqlast.Parse(sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := PrepareTableBatchJoin(sql, tree, nil, map[string][]string{"t": {"doc", "k", "n"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Release()
+	doc, err := ParseJSONCell([]byte(`{"v":3}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := TableBatch{Table: "t", Rows: rows, Columns: make([][]Cell, 3)}
+	for i := range rows {
+		for c, cell := range []Cell{doc, Int64Cell(1), Int64Cell(int64(i))} {
+			batch.Columns[c] = append(batch.Columns[c], cell)
+		}
+	}
+	src := FromTableBatches([]TableBatch{batch})
+	if got, want := tableBatchResult(t, s, src, nil), fmt.Sprintf("%d|%d|3|\n", rows*rows, rows*rows*(rows-1)/2); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	exec := Exec{Options: ExecOptions{JoinPairBytes: 16 << 20}}
+	defer exec.Release()
+	if _, err := s.RunInto(&exec, src, nil); !errors.Is(err, ErrJoinPairBudget) {
+		t.Fatalf("a join over JoinPairBytes: %v", err)
+	}
+}
+
+// Pairs without a column to read are counted, not limited like stored rows.
+func TestTableBatchCrossJoinWithoutColumns(t *testing.T) {
+	const (
+		rows = 1100
+		sql  = `SELECT COUNT(*) FROM t a CROSS JOIN t b`
+	)
+	tree, err := sqlast.Parse(sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := PrepareTableBatchJoin(sql, tree, nil, map[string][]string{"t": {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Release()
+	if got, want := tableBatchResult(t, s, FromTableBatches([]TableBatch{{Table: "t", Rows: rows}}), nil), fmt.Sprintf("%d|\n", rows*rows); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}

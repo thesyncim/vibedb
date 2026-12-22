@@ -81,7 +81,7 @@ func (c *conn) execUpdateTemp(
 		tree.Filter != nil && tree.Filter.Where != nil && len(assignments) > 0 && s.mutation.JoinFilter() == nil {
 		point := s.memoryMutationPoint(tbl, tree.Filter.Where)
 		if point != nil {
-			direct := tbl.incoming == 0 && tbl.directFKs() && (len(tbl.meta.Indexes) == 0 || !tableHasUniqueIndexes(tbl.asTableWrapper()))
+			direct := tbl.incoming == 0 && tbl.directFKs()
 			parent := tbl.incoming > 0 && len(tbl.fks) == 0 && tbl.rows.columns == nil
 			if direct || parent {
 				return c.updateMemoryPoint(ctx, s, tbl, point, args, returning, returned)
@@ -215,13 +215,15 @@ func (c *conn) execUpdateTemp(
 			defer plan.close()
 			plan.triggerOwner = s
 		}
-		staged = tbl.cloneRows()
 	}
-	// The unique check sees the rows in the order they change.
-	var changes []stagedTxMutation
-	unique := len(candidates) != 0 && tableHasUniqueIndexes(tbl.asTableWrapper())
+	unique := len(candidates) != 0 && hasUniqueIndex(tbl.meta.Indexes)
 	if unique {
-		changes = make([]stagedTxMutation, 0, len(candidates))
+		if _, err := tbl.rows.openUnique(ctx, tbl.meta.Indexes); err != nil {
+			return nil, err
+		}
+	}
+	if len(candidates) != 0 {
+		staged = tbl.cloneRows()
 	}
 	var firstDoc [1][]byte
 	returningDocs := firstDoc[:0]
@@ -260,15 +262,19 @@ func (c *conn) execUpdateTemp(
 					return nil, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, newKey)
 				}
 				changedKey = newKey
-				if unique {
-					changes = append(changes, stagedTxMutation{key: cand.oldKey, remove: true})
-				}
+			}
+		}
+		if unique {
+			directory, err := staged.rows.openUnique(ctx, staged.meta.Indexes)
+			if err != nil {
+				return nil, err
+			}
+			row, _ := staged.rows.readKey(changedKey, &c.pointRaw)
+			if err := directory.check(&staged.rows, changedKey, doc, row); err != nil {
+				return nil, err
 			}
 		}
 		changedKey, docCopy := staged.rows.put(changedKey, doc)
-		if unique {
-			changes = append(changes, stagedTxMutation{key: changedKey, document: docCopy})
-		}
 		if after {
 			// The replacement is owned by staged now. Reuse the candidate slot
 			// to pin OLD even when the foreign-key planner replaces the live rows.
@@ -284,15 +290,6 @@ func (c *conn) execUpdateTemp(
 		}
 		if returning != nil || after {
 			returningDocs = append(returningDocs, docCopy)
-		}
-	}
-	if unique {
-		indexes, err := compileUniqueIndexes(tbl.meta.Indexes)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := checkUniqueChanges(ctx, indexes, uniqueBase{rows: &tbl.rows}, changes); err != nil {
-			return nil, err
 		}
 	}
 	if returning != nil {

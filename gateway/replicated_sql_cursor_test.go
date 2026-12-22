@@ -2,8 +2,11 @@ package gateway
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"net"
 	"slices"
 	"strings"
 	"sync"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 )
@@ -162,6 +166,133 @@ func TestReplicatedSQLCursorOwnsItsRequest(t *testing.T) {
 			t.Errorf("%s: paged result differs: got %d rows, want %d; last %q", c.name, len(got), len(want[i]), first)
 		}
 	}
+}
+
+// Two clients of one gateway read results of several pages at once. Neither
+// sees the other's parameters or literals.
+func TestReplicatedSQLCursorTwoClients(t *testing.T) {
+	h := newLiveRF3MultiShardHarness(t)
+	for _, g := range []*liveRF3ShardGroup{h.left, h.right} {
+		for _, server := range g.servers {
+			// Smaller than each result, so that every read opens a cursor.
+			server.SetSQLCursorWholeReply(16 << 10)
+		}
+	}
+	saved := shardPageBytes
+	shardPageBytes = 32 << 10
+	t.Cleanup(func() { shardPageBytes = saved })
+	setup := openSQLDiagnosticWireSession(t, h.server)
+	// Random text: a page counts encoded bytes, and a repeated value encodes
+	// to almost nothing.
+	random := rand.New(rand.NewPCG(1, 2))
+	value := make([]byte, 75)
+	const rows = 6000
+	for base := 0; base < rows; base += 100 {
+		var b strings.Builder
+		b.WriteString("INSERT INTO messages (id, n, v) VALUES ")
+		for i := base; i < base+100; i++ {
+			if i > base {
+				b.WriteByte(',')
+			}
+			for j := range value {
+				value[j] = byte(random.Uint32())
+			}
+			fmt.Fprintf(&b, "('c-%04d', %d, '%s')", i, i, base64.StdEncoding.EncodeToString(value))
+		}
+		wireRequireOK(t, setup.query(t, b.String()), 'I')
+	}
+	type statement struct {
+		sql    string
+		params []string
+	}
+	shapes := func(tag, low string) []statement {
+		return []statement{
+			{`SELECT id, v, $1::text AS tag FROM messages WHERE n >= $2::bigint`, []string{tag, low}},
+			{`SELECT id, v, '` + tag + `' AS tag FROM messages WHERE v <> '` + tag + `' AND n >= ` + low, nil},
+			{`SELECT id, v FROM messages WHERE n >= $1::bigint ORDER BY v DESC, id`, []string{low}},
+			{`SELECT DISTINCT v FROM messages WHERE n >= $1::bigint AND v <> $2::text`, []string{low, tag}},
+			{`SELECT v, count(*), sum(n) FROM messages WHERE n >= $1::bigint AND v <> $2::text GROUP BY v`, []string{low, tag}},
+			{`SELECT count(*), sum(n), min(v) FROM messages WHERE n >= $1::bigint AND v <> $2::text`, []string{low, tag}},
+		}
+	}
+	clients := [2][]statement{shapes("tag-of-client-one", "1000"), shapes("tag-of-client-two", "2000")}
+	// The harness's own server has no Write, so it reads tables through a
+	// transaction. A gateway has one and reads through shard cursors.
+	server, err := pgwire.NewServerWithBackend(&PostgreSQLBackend{
+		Executor:       h.executor,
+		Authorize:      func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return h.userAuth, nil },
+		DistributedTxn: h.coord,
+		Write: func(context.Context, serviceauthz.Authority, Query) (*Result, error) {
+			return nil, errors.New("the test only reads")
+		},
+	}, pgwire.Options{Auth: pgwire.Trust(), Database: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	var sessions [2]sqlDiagnosticWireSession
+	for i := range sessions {
+		sessions[i] = openSQLDiagnosticWireSession(t, server)
+		sessions[i].conn = patientConn{sessions[i].conn}
+	}
+	pages := func() (n uint64) {
+		for _, g := range []*liveRF3ShardGroup{h.left, h.right} {
+			for _, server := range g.servers {
+				n += server.SQLCursorPages()
+			}
+		}
+		return n
+	}
+	run := func(client int, s statement) [][]string {
+		messages := sessions[client].query
+		if s.params != nil {
+			messages = func(t *testing.T, sql string) map[byte][][]byte {
+				return sessions[client].extendedQuery(t, sql, s.params...)
+			}
+		}
+		got := messages(t, s.sql)
+		if errs := got['E']; len(errs) != 0 {
+			t.Errorf("client %d: %s: %q", client+1, s.sql, errs[0])
+			return nil
+		}
+		return sortedRows(wireRows(t, got))
+	}
+	var want [2][][][]string
+	for client := range clients {
+		for i, s := range clients[client] {
+			before := pages()
+			rows := run(client, s)
+			want[client] = append(want[client], rows)
+			t.Logf("client %d: %d rows in %d later pages: %s", client+1, len(rows), pages()-before, s.sql)
+			// The other shapes are sorted or grouped before they are sent.
+			if i < 2 && pages()-before < 2 {
+				t.Errorf("client %d: %s: not served in several pages", client+1, s.sql)
+			}
+		}
+		if n := len(want[client][0]); n != rows-1000*(client+1) {
+			t.Fatalf("client %d: baseline has %d rows", client+1, n)
+		}
+	}
+	var wg sync.WaitGroup
+	for client := range clients {
+		wg.Go(func() {
+			for range 3 {
+				for i, s := range clients[client] {
+					if got := run(client, s); !slices.EqualFunc(got, want[client][i], slices.Equal[[]string]) {
+						t.Errorf("client %d: %s: got %d rows, want %d", client+1, s.sql, len(got), len(want[client][i]))
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// patientConn gives a loaded machine two minutes for each reply.
+type patientConn struct{ net.Conn }
+
+func (c patientConn) SetReadDeadline(time.Time) error {
+	return c.Conn.SetReadDeadline(time.Now().Add(2 * time.Minute))
 }
 
 func sortedRows(rows [][]string) [][]string {

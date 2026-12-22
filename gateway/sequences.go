@@ -160,6 +160,9 @@ func (c *clusterSequences) create(ctx context.Context, name string, state sequen
 // drop removes a sequence, if id is not 0 only that one. A tombstone keeps
 // its name's record so that no write computed before the drop can apply.
 func (c *clusterSequences) drop(ctx context.Context, name string, id uint64) (dropped bool, err error) {
+	if c.catalog == nil {
+		return false, nil
+	}
 	for range maxSequenceDirectoryOp {
 		stored, old, err := c.load(ctx, name)
 		if err != nil {

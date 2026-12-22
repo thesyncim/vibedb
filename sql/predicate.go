@@ -3303,10 +3303,15 @@ func (p *Parser) parseContainsTail(agg AggKind, path *PathExpr, pos int) (*Expr,
 		}
 		return e, nil
 	}
-	if i < len(p.lx.src) && (p.lx.src[i] == '\'' || p.lx.src[i] == '?') {
-		p.advance() // lex the SQL string literal or '?' placeholder
+	isNull := i+4 <= len(p.lx.src) && equalFoldASCII(p.lx.src[i:i+4], "NULL") &&
+		(i+4 == len(p.lx.src) || !isIdentPart(p.lx.src[i+4]))
+	if i < len(p.lx.src) && (p.lx.src[i] == '\'' || p.lx.src[i] == '?' || isNull) {
+		p.advance() // lex the SQL string literal, '?' placeholder or NULL
 		var val Operand
 		switch p.tok.kind {
+		case tokIdent:
+			val = Operand{Kind: OperandNull, Pos: p.tok.pos}
+			p.advance()
 		case tokString:
 			val = Operand{Kind: OperandJSON, Text: p.internToken(p.tok), Pos: p.tok.pos}
 			p.advance()

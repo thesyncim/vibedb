@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	sqldriver "database/sql/driver"
 	"encoding/binary"
@@ -8,9 +9,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/dbjob"
+	dml "github.com/thesyncim/vibedb/internal/stmt"
+	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -19,73 +23,249 @@ import (
 
 const matViewPrimaryKey = "/__vibedb_mv_row"
 
-func encodeMatViewRowKey(row uint64) []byte {
-	var buf [8]byte
-	binary.BigEndian.PutUint64(buf[:], row)
-	return buf[:]
+func appendMatViewRowKey(dst []byte, row uint64) []byte {
+	return binary.BigEndian.AppendUint64(dst, row)
 }
 
-func (c *conn) collectMaterializedViewRows(
-	ctx context.Context,
-	querySQL string,
-	outputs []string,
-) ([]seedDocument, error) {
-	s, err := c.prepareContext(ctx, querySQL)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = s.Close() }()
-
-	r, err := s.QueryContext(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = r.Close() }()
-
-	rs, ok := r.(*rows)
-	if !ok {
-		return nil, errors.New("vibedb: materialized view query did not return a driver cursor")
-	}
-	return c.encodeMaterializedRows(ctx, rs, outputs)
+// rowDrain hands a query's rows to a sink, a page at a time where the query
+// can page. A query that cannot is evaluated whole first.
+type rowDrain struct {
+	sink  pageRowSink
+	pages localCursorPages
 }
 
-func (c *conn) encodeMaterializedRows(ctx context.Context, rs *rows, outputs []string) ([]seedDocument, error) {
-	if gotCols := len(rs.Columns()); gotCols != len(outputs) {
-		return nil, fmt.Errorf(
-			"vibedb: materialized view query returned %d columns, expected %d",
-			gotCols, len(outputs),
-		)
+func (d *rowDrain) openPaged(ctx context.Context, s *stmt, args []any, m *memoryRows, t *txTable) error {
+	q := &d.pages
+	q.ctx, q.step, q.args, q.mem, q.disk = ctx, s, args, m, t
+	err := q.drainInto(d.sink)
+	if closeErr := q.Close(); err == nil {
+		err = closeErr
 	}
+	return err
+}
 
-	colKeyJSON := make([][]byte, len(outputs))
-	for i, col := range outputs {
-		colKeyJSON[i] = appendJSONString(nil, col)
+// run runs s, which takes no arguments. The sink may not use the connection.
+func (d *rowDrain) run(ctx context.Context, s *stmt, sink pageRowSink) error {
+	d.sink = sink
+	defer func() { d.sink = nil }()
+	r, err := s.queryRowsCandidates(ctx, nil, nil, nil, d)
+	if err != nil || r == nil {
+		return err
 	}
-
-	var (
-		docs      []seedDocument
-		rowDocBuf []byte
-		rowIdx    uint64
-	)
+	cancel := s.conn.exec.Options.Cancel
 	for {
-		next, nextErr := rs.cursor.NextWithCancel(c.exec.Options.Cancel)
-		if nextErr != nil {
-			return nil, nextErr
-		}
-		if !next {
+		var ok bool
+		if ok, err = r.cursor.NextWithCancel(cancel); err != nil || !ok {
 			break
 		}
-		if err := contextCheckpoint(ctx); err != nil {
-			return nil, err
+		if err = contextCheckpoint(ctx); err != nil {
+			break
 		}
-		rowDocBuf = appendMaterializedRow(rowDocBuf, &rs.cursor, colKeyJSON)
-		docs = append(docs, seedDocument{
-			key:      string(encodeMatViewRowKey(rowIdx)),
-			document: append([]byte(nil), rowDocBuf...),
-		})
-		rowIdx++
+		if err = sink.consume(&r.cursor); err != nil {
+			break
+		}
 	}
-	return docs, nil
+	if closeErr := r.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+// matViewRows produces the rows of a materialized view, numbered in the order
+// of its query, as the changes of one write statement.
+type matViewRows struct {
+	conn     *conn
+	query    string
+	outputs  []string
+	maxRows  int // to a batch
+	maxBytes int
+
+	keys    [][]byte
+	changes *tableaccess.Changes
+	emit    func() error
+	batch   []byte // the rows the changes lend
+	next    uint64
+}
+
+func (r *matViewRows) Each(ctx context.Context, c *tableaccess.Changes, emit func() error) error {
+	r.changes, r.emit = c, emit
+	r.keys = make([][]byte, len(r.outputs))
+	for i, name := range r.outputs {
+		r.keys[i] = appendJSONString(nil, name)
+	}
+	s, err := r.conn.prepareContext(ctx, r.query)
+	if err != nil {
+		return err
+	}
+	if got := len(s.query.Columns()); got != len(r.outputs) {
+		err = fmt.Errorf("vibedb: materialized view query returned %d columns, expected %d", got, len(r.outputs))
+	} else {
+		err = new(rowDrain).run(ctx, s, r)
+	}
+	if closeErr := s.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+func (r *matViewRows) consume(cursor *query.Cursor) error {
+	start := len(r.batch)
+	r.batch = appendMatViewRowKey(r.batch, r.next)
+	r.batch = appendMaterializedRow(r.batch, cursor, r.keys)
+	if n := r.changes.Len(); n == r.maxRows || n > 0 && len(r.batch) > r.maxBytes {
+		if err := r.emit(); err != nil {
+			return err
+		}
+		r.batch = append(r.batch[:0], r.batch[start:]...)
+		start = 0
+	}
+	key := start + 8
+	r.changes.Insert(r.batch[start:key:key], r.batch[key:len(r.batch):len(r.batch)])
+	r.next++
+	return nil
+}
+
+// privateTable writes a table that no catalog names yet, so each batch may
+// commit by itself.
+type privateTable struct{ *durable.Table }
+
+func (t privateTable) Apply(_ context.Context, c *tableaccess.Changes) (int, error) {
+	err := t.Update(func(batch *durable.WriteBatch) error {
+		for i := range c.Len() {
+			if err := batch.Put(c.New(i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return c.Len(), nil
+}
+
+func (privateTable) Touched(context.Context, tableaccess.Mark, [][]byte, []bool) error {
+	return tableaccess.ErrUnsupported
+}
+
+// matViewStore is a materialized view's storage before the catalog names it.
+type matViewStore struct {
+	table      *table
+	file       *os.File
+	collection *durable.Table
+	path       string
+	rows       int64
+}
+
+// buildMaterializedView stores the view's rows in a file of its own, a batch
+// at a time. It holds the database lock only to name the file.
+func (c *conn) buildMaterializedView(ctx context.Context, candidate *table) (*matViewStore, error) {
+	d, meta := c.db, candidate.meta
+	if err := lockContext(ctx, &d.mu); err != nil {
+		return nil, err
+	}
+	err := sqldriver.ErrBadConn
+	if !d.closed {
+		if meta.Storage, err = d.newStorageIdentityLocked(); err == nil {
+			if err = durable.ValidateOptions(durableOptions(candidate)); err == nil {
+				err = d.ensureDataDir()
+			}
+		}
+	}
+	path := d.tablePathForMeta(meta)
+	d.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	file, err := createPublishableTableTemp(d.dataDir, "."+filepath.Base(path)+".tmp-")
+	if err != nil {
+		return nil, err
+	}
+	b := &matViewStore{table: candidate, file: file, path: file.Name()}
+	b.collection, err = durable.Create(file, durableOptions(candidate))
+	if err == nil && meta.MaterializedView.Populated {
+		err = c.fillMaterializedView(ctx, b)
+	}
+	if err != nil {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return nil, errors.Join(err, b.discardLocked(d))
+	}
+	return b, nil
+}
+
+// fillMaterializedView reads the view's query in a transaction, whose scans
+// deliver pages.
+func (c *conn) fillMaterializedView(ctx context.Context, b *matViewStore) error {
+	if c.implicitTx == nil {
+		c.implicitTx = new(tx)
+	}
+	read, err := c.beginDriverTx(ctx, sqldriver.TxOptions{}, c.implicitTx)
+	if err != nil {
+		c.implicitTx = nil
+		return err
+	}
+	view := b.table.meta.MaterializedView
+	b.rows, err = new(dml.Write).Run(ctx, &matViewRows{
+		conn: c, query: view.Query, outputs: view.Outputs,
+		maxRows: b.collection.MaxBatchDocuments(), maxBytes: b.collection.MaxBatchBytes(),
+	}, dml.Target{Writer: privateTable{b.collection}})
+	if err != nil {
+		if undo := read.Rollback(); undo != nil {
+			err = errors.Join(err, undo)
+		}
+		return err
+	}
+	return read.Commit()
+}
+
+func (b *matViewStore) discardLocked(d *database) error {
+	return d.discardUnpublishedStorageLocked(b.collection, b.file, b.path)
+}
+
+// publishLocked moves the storage to its final name. The storage is gone if
+// it fails.
+func (b *matViewStore) publishLocked(d *database) error {
+	path := d.tablePathForMeta(b.table.meta)
+	if _, err := os.Lstat(path); err == nil || !os.IsNotExist(err) {
+		if err == nil {
+			err = errors.New("storage identity path already exists")
+		}
+		return errors.Join(err, b.discardLocked(d))
+	}
+	file, collection, err := d.publishTableStorageLocked(
+		b.path, path, b.file, b.collection, durableOptions(b.table),
+	)
+	if err != nil {
+		return fmt.Errorf("vibedb: publish materialized view SQL storage: %w", err)
+	}
+	b.table.file, b.table.collection = file, collection
+	b.table.meta.Materialized = true
+	return nil
+}
+
+// collectMaterializedViewRows holds the rows for a transaction, which stages
+// them only once the whole query succeeded.
+func (c *conn) collectMaterializedViewRows(ctx context.Context, querySQL string, outputs []string) ([]seedDocument, error) {
+	var docs matViewDocuments
+	_, err := new(dml.Write).Run(ctx, &matViewRows{
+		conn: c, query: querySQL, outputs: outputs, maxRows: tableaccess.DefaultBatchRows, maxBytes: 1 << 20,
+	}, dml.Target{Writer: &docs})
+	return docs, err
+}
+
+type matViewDocuments []seedDocument
+
+func (d *matViewDocuments) Apply(_ context.Context, c *tableaccess.Changes) (int, error) {
+	for i := range c.Len() {
+		key, doc := c.New(i)
+		*d = append(*d, seedDocument{key: string(key), document: bytes.Clone(doc)})
+	}
+	return c.Len(), nil
+}
+
+func (*matViewDocuments) Touched(context.Context, tableaccess.Mark, [][]byte, []bool) error {
+	return tableaccess.ErrUnsupported
 }
 
 func (c *conn) execCreateMaterializedView(
@@ -130,54 +310,12 @@ func (c *conn) execCreateMaterializedView(
 		return nil, err
 	}
 
-	var docs []seedDocument
-	if !definition.WithNoData {
-		docs, err = c.collectMaterializedViewRows(ctx, definition.QuerySQL, validated.Outputs)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	if err := lockContext(ctx, &c.db.mu); err != nil {
-		return nil, err
-	}
-	defer c.db.mu.Unlock()
-	if c.db.closed {
-		return nil, sqldriver.ErrBadConn
-	}
-	if err := c.db.settleCatalogLocked(); err != nil {
-		return nil, err
-	}
-	if err := contextCheckpoint(ctx); err != nil {
-		return nil, err
-	}
-	if t, exists := c.db.tables[name]; exists {
-		if t.meta.isMaterializedView() && definition.IfNotExists {
-			return result{}, nil
-		}
-		return nil, fmt.Errorf("%w: %q", ErrMaterializedViewExists, name)
-	}
-	if _, exists := c.db.catalog.Views[name]; exists {
-		return nil, fmt.Errorf("%w: relation %q is a view", ErrMaterializedViewExists, name)
-	}
-	if _, exists := c.db.catalog.PropertyGraphs[name]; exists {
-		return nil, fmt.Errorf("%w: relation %q is a property graph", ErrMaterializedViewExists, name)
-	}
-	if len(c.db.tables)+1 > maxCatalogTables {
-		return nil, fmt.Errorf("%w: maximum is %d", ErrTooManyTables, maxCatalogTables)
-	}
-
 	primary, err := vibejson.CompilePointer(matViewPrimaryKey)
 	if err != nil {
 		return nil, fmt.Errorf("vibedb: compile materialized view key pointer: %w", err)
 	}
-	identity, err := c.db.newStorageIdentityLocked()
-	if err != nil {
-		return nil, err
-	}
 	meta := &tableMeta{
 		PrimaryKey: matViewPrimaryKey,
-		Storage:    identity,
 		MaterializedView: &materializedViewMeta{
 			Query:     strings.Clone(definition.QuerySQL),
 			Columns:   cloneStrings(definition.Columns),
@@ -185,14 +323,22 @@ func (c *conn) execCreateMaterializedView(
 			Populated: !definition.WithNoData,
 		},
 	}
-	candidate := &table{
-		meta:    meta,
-		primary: primary,
+	candidate := &table{meta: meta, primary: primary}
+	built, err := c.buildMaterializedView(ctx, candidate)
+	if err != nil {
+		return nil, err
 	}
-	if err := durable.ValidateOptions(durableOptions(candidate)); err != nil {
-		return nil, fmt.Errorf("vibedb: CREATE MATERIALIZED VIEW %q: %w", name, err)
+
+	c.db.mu.Lock()
+	defer c.db.mu.Unlock()
+	if err := c.db.checkNewMaterializedViewLocked(ctx, name); err != nil {
+		err = errors.Join(err, built.discardLocked(c.db))
+		if t := c.db.tables[name]; t != nil && t.meta.isMaterializedView() && definition.IfNotExists && errors.Is(err, ErrMaterializedViewExists) {
+			return result{}, nil
+		}
+		return nil, err
 	}
-	if err := c.db.buildSeededTableLocked(ctx, candidate, docs); err != nil {
+	if err := built.publishLocked(c.db); err != nil {
 		return nil, err
 	}
 	if err := contextCheckpoint(ctx); err != nil {
@@ -242,118 +388,130 @@ func (c *conn) execCreateMaterializedView(
 	return result{}, nil
 }
 
+// checkNewMaterializedViewLocked checks again that name is free, now that the
+// view's rows are stored.
+func (d *database) checkNewMaterializedViewLocked(ctx context.Context, name string) error {
+	if d.closed {
+		return sqldriver.ErrBadConn
+	}
+	if err := d.settleCatalogLocked(); err != nil {
+		return err
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return err
+	}
+	if _, exists := d.tables[name]; exists {
+		return fmt.Errorf("%w: %q", ErrMaterializedViewExists, name)
+	}
+	if _, exists := d.catalog.Views[name]; exists {
+		return fmt.Errorf("%w: relation %q is a view", ErrMaterializedViewExists, name)
+	}
+	if _, exists := d.catalog.PropertyGraphs[name]; exists {
+		return fmt.Errorf("%w: relation %q is a property graph", ErrMaterializedViewExists, name)
+	}
+	if len(d.tables)+1 > maxCatalogTables {
+		return fmt.Errorf("%w: maximum is %d", ErrTooManyTables, maxCatalogTables)
+	}
+	return nil
+}
+
 func (c *conn) execRefreshMaterializedView(
 	ctx context.Context,
 	refresh *sqlast.RefreshMaterializedViewStmt,
 ) (sqldriver.Result, error) {
-	name := refresh.Name
-	if err := rlockContext(ctx, &c.db.mu); err != nil {
-		return nil, err
-	}
-	if c.db.closed {
-		c.db.mu.RUnlock()
-		return nil, sqldriver.ErrBadConn
-	}
-	if _, viewExists := c.db.catalog.Views[name]; viewExists {
-		c.db.mu.RUnlock()
-		return nil, wrongRefreshMaterializedViewObjectType(name, refresh.Pos, "view")
-	}
-	t, exists := c.db.tables[name]
-	if !exists {
-		c.db.mu.RUnlock()
-		return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, name)
-	}
-	if !t.meta.isMaterializedView() {
-		c.db.mu.RUnlock()
-		return nil, wrongRefreshMaterializedViewObjectType(name, refresh.Pos, "table")
-	}
-	querySQL := t.meta.MaterializedView.Query
-	outputs := cloneStrings(t.meta.MaterializedView.Outputs)
-	c.db.mu.RUnlock()
-
-	var (
-		docs []seedDocument
-		err  error
-	)
-	if !refresh.WithNoData {
-		docs, err = c.collectMaterializedViewRows(ctx, querySQL, outputs)
+	for {
+		done, err := c.refreshMaterializedView(ctx, refresh)
 		if err != nil {
 			return nil, err
 		}
+		if done {
+			return result{}, nil
+		}
 	}
-
-	if err := lockContext(ctx, &c.db.mu); err != nil {
-		return nil, err
-	}
-	defer c.db.mu.Unlock()
-	if c.db.closed {
-		return nil, sqldriver.ErrBadConn
-	}
-	if err := c.db.settleCatalogLocked(); err != nil {
-		return nil, err
-	}
-	if err := contextCheckpoint(ctx); err != nil {
-		return nil, err
-	}
-	if err := c.db.replaceMaterializedViewStorageLockedContext(
-		ctx, name, docs, !refresh.WithNoData,
-	); err != nil {
-		return nil, err
-	}
-	return result{}, nil
 }
 
-func (d *database) replaceMaterializedViewStorageLockedContext(
-	ctx context.Context,
-	name string,
-	docs []seedDocument,
-	populated bool,
-) error {
-	old, ok := d.tables[name]
-	if !ok {
-		return fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, name)
+// refreshMaterializedView builds the view's next rows beside the current ones
+// and swaps them in. It reports false when the view changed meanwhile: another
+// refresh finished, whose rows may be newer, or its indexes are others now.
+func (c *conn) refreshMaterializedView(ctx context.Context, refresh *sqlast.RefreshMaterializedViewStmt) (bool, error) {
+	d, name := c.db, refresh.Name
+	if err := rlockContext(ctx, &d.mu); err != nil {
+		return false, err
 	}
-	if !old.meta.isMaterializedView() {
-		return wrongRefreshMaterializedViewObjectType(name, 0, "table")
+	old, err := d.refreshTargetLocked(refresh)
+	if err != nil {
+		d.mu.RUnlock()
+		return false, err
 	}
-	if err := contextCheckpoint(ctx); err != nil {
-		return err
+	meta := cloneTableMeta(old.meta)
+	d.mu.RUnlock()
+	meta.Materialized = false
+	meta.MaterializedView.Populated = !refresh.WithNoData
+	if refresh.WithNoData {
+		meta.Stats = nil
 	}
+	built, err := c.buildMaterializedView(ctx, &table{
+		meta: meta, schema: old.schema, primary: old.primary, primaries: old.primaries,
+	})
+	if err != nil {
+		return false, err
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	current, err := d.refreshTargetLocked(refresh)
+	if err == nil {
+		err = d.settleCatalogLocked()
+	}
+	if err == nil {
+		err = contextCheckpoint(ctx)
+	}
+	if err != nil || current != old || !slices.EqualFunc(old.meta.Indexes, meta.Indexes, sameIndexMeta) {
+		return false, errors.Join(err, built.discardLocked(d))
+	}
+	if !refresh.WithNoData {
+		meta.Stats = old.meta.Stats
+	}
+	return true, d.replaceMaterializedViewLocked(ctx, name, old, built)
+}
+
+func sameIndexMeta(a, b indexMeta) bool {
+	return a.Name == b.Name && a.Unique == b.Unique && a.Method == b.Method && slices.Equal(a.Paths, b.Paths)
+}
+
+func (d *database) refreshTargetLocked(refresh *sqlast.RefreshMaterializedViewStmt) (*table, error) {
+	if d.closed {
+		return nil, sqldriver.ErrBadConn
+	}
+	if _, viewExists := d.catalog.Views[refresh.Name]; viewExists {
+		return nil, wrongRefreshMaterializedViewObjectType(refresh.Name, refresh.Pos, "view")
+	}
+	t := d.tables[refresh.Name]
+	if t == nil {
+		return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, refresh.Name)
+	}
+	if !t.meta.isMaterializedView() {
+		return nil, wrongRefreshMaterializedViewObjectType(refresh.Name, refresh.Pos, "table")
+	}
+	return t, nil
+}
+
+func (d *database) replaceMaterializedViewLocked(ctx context.Context, name string, old *table, built *matViewStore) error {
+	candidate, meta := built.table, built.table.meta
 	retire := old.collection != nil || old.file != nil
 	if retire {
 		if err := d.checkRetirementCapacityLocked(1); err != nil {
-			return err
+			return errors.Join(err, built.discardLocked(d))
 		}
 	}
-	identity, err := d.newStorageIdentityLocked()
-	if err != nil {
-		return err
-	}
-	meta := cloneTableMeta(old.meta)
-	meta.Storage = identity
-	meta.Materialized = false
-	meta.MaterializedView.Populated = populated
-	if !populated {
-		meta.Stats = nil
-	}
-
-	candidate := &table{
-		meta:      meta,
-		schema:    old.schema,
-		primary:   old.primary,
-		primaries: old.primaries,
-	}
-	if err := durable.ValidateOptions(durableOptions(candidate)); err != nil {
-		return fmt.Errorf("vibedb: refresh materialized view %q: %w", name, err)
-	}
-	if err := d.buildSeededTableLocked(ctx, candidate, docs); err != nil {
+	if err := built.publishLocked(d); err != nil {
 		return err
 	}
 	if err := contextCheckpoint(ctx); err != nil {
 		return errors.Join(err, d.discardTableStorageLocked(name, candidate))
 	}
 
-	if err := dbjob.Publish(ctx, uint64(len(docs))); err != nil {
+	if err := dbjob.Publish(ctx, uint64(built.rows)); err != nil {
 		return errors.Join(err, d.discardTableStorageLocked(name, candidate))
 	}
 	detachedOld := false
@@ -442,89 +600,6 @@ func (d *database) replaceMaterializedViewStorageLockedContext(
 		return persistErr
 	}
 	return d.settleDroppedTablesLocked()
-}
-
-func (d *database) buildSeededTableLocked(
-	ctx context.Context,
-	candidate *table,
-	docs []seedDocument,
-) error {
-	if err := d.ensureDataDir(); err != nil {
-		return err
-	}
-	path := d.tablePathForMeta(candidate.meta)
-	file, err := createPublishableTableTemp(
-		d.dataDir, "."+filepath.Base(path)+".tmp-",
-	)
-	if err != nil {
-		return err
-	}
-	tmpPath := file.Name()
-	collection, err := durable.Create(file, durableOptions(candidate))
-	if err == nil && len(docs) > 0 {
-		maxDocs := collection.MaxBatchDocuments()
-		maxBytes := collection.MaxBatchBytes()
-		i := 0
-		for i < len(docs) {
-			if checkpointErr := contextCheckpoint(ctx); checkpointErr != nil {
-				err = checkpointErr
-				break
-			}
-			end := i
-			batchBytes := 0
-			for end < len(docs) && end-i < maxDocs {
-				entryBytes := len(docs[end].key) + len(docs[end].document)
-				if entryBytes > maxBytes {
-					err = durable.ErrBatchTooLarge
-					break
-				}
-				if end > i && batchBytes > maxBytes-entryBytes {
-					break
-				}
-				batchBytes += entryBytes
-				end++
-			}
-			if err != nil {
-				break
-			}
-			chunk := docs[i:end]
-			if updateErr := collection.Update(func(write *durable.WriteBatch) error {
-				for j := range chunk {
-					if putErr := write.Put([]byte(chunk[j].key), chunk[j].document); putErr != nil {
-						return putErr
-					}
-				}
-				return nil
-			}); updateErr != nil {
-				err = updateErr
-				break
-			}
-			i = end
-		}
-	}
-	if err != nil {
-		return errors.Join(err, d.discardUnpublishedStorageLocked(
-			collection, file, tmpPath,
-		))
-	}
-	if _, statErr := os.Lstat(path); statErr == nil || !os.IsNotExist(statErr) {
-		if statErr == nil {
-			statErr = errors.New("storage identity path already exists")
-		}
-		return errors.Join(statErr, d.discardUnpublishedStorageLocked(
-			collection, file, tmpPath,
-		))
-	}
-	file, collection, err = d.publishTableStorageLocked(
-		tmpPath, path, file, collection, durableOptions(candidate),
-	)
-	if err != nil {
-		return fmt.Errorf("vibedb: publish materialized view SQL storage: %w", err)
-	}
-	candidate.file = file
-	candidate.collection = collection
-	candidate.meta.Materialized = true
-	return nil
 }
 
 func (d *database) dropMaterializedViewLocked(
@@ -623,7 +698,7 @@ func (d *database) dropMaterializedViewLocked(
 }
 
 func appendMaterializedRow(dst []byte, cursor *query.Cursor, colKeyJSON [][]byte) []byte {
-	dst = append(dst[:0], '{')
+	dst = append(dst, '{')
 	for ci, keyBytes := range colKeyJSON {
 		if ci > 0 {
 			dst = append(dst, ',')

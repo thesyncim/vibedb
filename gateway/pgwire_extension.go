@@ -184,13 +184,6 @@ func (b *PostgreSQLBackend) extensionManager() *clusterExtensionManager {
 			mgr = ext.NewManager()
 		}
 		store := b.ExtensionStore
-		if store == nil {
-			if fvs, ok := b.ViewStore.(*FileViewStore); ok && fvs != nil && fvs.path != "" {
-				if sibling, err := NewFileExtensionStore(fvs.path + ".extensions"); err == nil {
-					store = sibling
-				}
-			}
-		}
 		if store != nil {
 			if raw, err := store.Load(context.Background()); err == nil && len(raw) > 0 {
 				_ = mgr.Restore(raw)

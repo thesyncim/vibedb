@@ -29,7 +29,7 @@ func (b *RowBatch) Take(dst *RowBatch) {
 
 // full reports whether a batch filled by a scan has reached its bounds.
 func (b *RowBatch) full(rows, maxBytes int) bool {
-	return len(b.off) >= 3*rows || maxBytes > 0 && len(b.data) >= maxBytes || len(b.data) >= maxBatchBytes
+	return len(b.off) >= 3*rows || maxBytes > 0 && len(b.data) >= maxBytes || uint64(len(b.data)) >= maxBatchBytes
 }
 
 // Scrub empties the batch, drops its rows' bytes and clears the offsets it

@@ -252,12 +252,9 @@ func canonicalJSON[T any](v T) ([]byte, error) {
 }
 
 // catalogViewStore is a cluster gateway's view store: views are catalog
-// objects. The follower fills the registry, so Load returns nothing; Save
-// publishes the difference between the registry's views and the documents
-// this gateway holds.
+// objects. The follower fills the registry; Save publishes the difference
+// between the registry's views and the documents this gateway holds.
 type catalogViewStore struct{ b *PostgreSQLBackend }
-
-func (catalogViewStore) Load(context.Context) ([]driver.ViewInfo, error) { return nil, nil }
 
 func (s catalogViewStore) Save(ctx context.Context, views []driver.ViewInfo) error {
 	f := &s.b.objects
