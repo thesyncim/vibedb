@@ -109,6 +109,17 @@ func leaderCallCount(c gateway.LeaderCallCounters) uint64 {
 	return c.Barrier + c.Read + c.Proposal
 }
 
+// leaderHedgeSweeps returns how many sweeps one hedge can start within
+// elapsed: the first after at least 50ms, each later one after twice the
+// previous wait, for as long as its request is still unanswered.
+func leaderHedgeSweeps(elapsed time.Duration) (sweeps uint64) {
+	for wait := 50 * time.Millisecond; elapsed >= wait; wait *= 2 {
+		elapsed -= wait
+		sweeps++
+	}
+	return sweeps
+}
+
 func countDurableSQLWrites(
 	t *testing.T,
 	name string,
@@ -172,9 +183,9 @@ func countDurableSQLWrites(
 		redrove := counted[shardservice.ReplicatedTransactionRead] != 0 || hedgeWins != 0 || hedgeAborts != 0
 		probed := counted[shardservice.ReplicatedProbe] != 0
 		// A paused runner can cross the hedge floor with or without -race.
-		// Each first sweep can contact at most the two other RF3 voters.
-		// Reject unexplained probes and repeat sweeps as before.
-		hedgeOnly := !redrove && probed && uint64(counted[shardservice.ReplicatedProbe]) <= 2*hedges
+		// Each sweep can contact at most the two other RF3 voters. Reject
+		// probes that the hedges' sweeps cannot explain.
+		hedgeOnly := !redrove && probed && uint64(counted[shardservice.ReplicatedProbe]) <= 2*hedges*leaderHedgeSweeps(elapsed)
 		if redrove || (probed && !hedgeOnly) {
 			if redrives++; redrives > maxRedrives {
 				t.Fatalf("round %d re-drove from the request head or probed for a leader; %d of %d writes did",
