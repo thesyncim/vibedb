@@ -40,6 +40,13 @@ func statementContextOf(ctx context.Context) (*statementContext, bool) {
 	return nil, false
 }
 
+// EnterShared and LeaveShared implement distributedtxn.SharedContext.
+func (c *statementContext) EnterShared() { c.shared.Add(1) }
+func (c *statementContext) LeaveShared() { c.shared.Add(-1) }
+
+func (a *statementAttemptContext) EnterShared() { a.stmt.EnterShared() }
+func (a *statementAttemptContext) LeaveShared() { a.stmt.LeaveShared() }
+
 // enterSharedContext marks a statementContext as shared across concurrent
 // goroutines so workers fall back to standard per-call contexts and pooled RPC
 // workspaces instead of aliasing the session-owned scratch state.
@@ -48,10 +55,8 @@ func enterSharedContext(ctx context.Context) func() {
 	if !ok {
 		return noopCancel
 	}
-	sc.shared.Add(1)
-	return func() {
-		sc.shared.Add(-1)
-	}
+	sc.EnterShared()
+	return sc.LeaveShared
 }
 
 // statementWorkspace is the per-session RPC, SQL response decode, argument,
