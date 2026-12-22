@@ -1741,6 +1741,9 @@ func transactionBatchBlocked(
 	snapshot pointSnapshot,
 	batch replication.RelationBatchView,
 ) (bool, error) {
+	if batch.IsCompact() {
+		return transactionBatchBlockedCompact(snapshot, batch)
+	}
 	mutations := batch.Mutations()
 	for mutations.Next() {
 		_, found, err := lookupTransactionIntentOwner(snapshot, batch.Relation, mutations.Mutation().Key)
@@ -1749,6 +1752,70 @@ func transactionBatchBlocked(
 		}
 	}
 	return false, nil
+}
+
+func (m *Machine) transactionBatchBlockedCompact(
+	snapshot pointSnapshot,
+	batch replication.RelationBatchView,
+) (bool, error) {
+	if m.rmbCursor == nil {
+		m.rmbCursor = new(replication.CompactBatchCursor)
+	}
+	tail, err := m.rmbCursor.Open(batch.MutationBytes())
+	if err != nil || len(tail) != 0 {
+		return false, replication.ErrCompactBatchCorrupt
+	}
+	for {
+		mv, ok, decErr := m.rmbCursor.NextMutationInto(m.rmbRowKey[:0], m.rmbRowVal[:0], &m.rmbRowTimes)
+		if decErr != nil {
+			return false, decErr
+		}
+		if !ok {
+			return false, nil
+		}
+		m.rmbRowVal = mv.Value
+		_, found, lookErr := lookupTransactionIntentOwner(snapshot, batch.Relation, mv.Key)
+		if lookErr != nil || found {
+			return found, lookErr
+		}
+	}
+}
+
+func transactionBatchBlockedCompact(
+	snapshot pointSnapshot,
+	batch replication.RelationBatchView,
+) (bool, error) {
+	cur := replication.AcquireCompactBatchCursor()
+	defer replication.ReleaseCompactBatchCursor(cur)
+	return transactionBatchBlockedWithCursor(snapshot, batch, cur)
+}
+
+func transactionBatchBlockedWithCursor(
+	snapshot pointSnapshot,
+	batch replication.RelationBatchView,
+	cur *replication.CompactBatchCursor,
+) (bool, error) {
+	tail, err := cur.Open(batch.MutationBytes())
+	if err != nil || len(tail) != 0 {
+		return false, replication.ErrCompactBatchCorrupt
+	}
+	var keyBuf [replication.MaxMutationKeyBytes]byte
+	var valBuf []byte
+	var times hlc.StatementTimes
+	for {
+		mv, ok, decErr := cur.NextMutationInto(keyBuf[:0], valBuf[:0], &times)
+		if decErr != nil {
+			return false, decErr
+		}
+		if !ok {
+			return false, nil
+		}
+		valBuf = mv.Value
+		_, found, lookErr := lookupTransactionIntentOwner(snapshot, batch.Relation, mv.Key)
+		if lookErr != nil || found {
+			return found, lookErr
+		}
+	}
 }
 
 func stampTransactionWitness(

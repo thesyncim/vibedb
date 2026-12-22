@@ -24,6 +24,13 @@ const (
 	// fixed logical execution-pin command carried by schema-release evidence.
 	MaxExecutionPinCommandBytes = commandHeaderBytes + envelopeChecksumBytes +
 		executionpin.CommandBytes + 3*MaxIdentityBytes
+
+	// commandFlagCompactBatches marks src[14:16] when CommandMutationBatch
+	// carries per-relation RMB1 frames instead of raw mutation records.
+	commandFlagCompactBatches = uint16(1)
+	// compactBatchMinRows keeps small OLTP batches on the raw path with zero
+	// compression overhead.
+	compactBatchMinRows = 8
 )
 
 var commandMagic = [8]byte{'V', 'D', 'B', 'C', 'M', 'D', 0, 0}
@@ -166,6 +173,7 @@ type CommandView struct {
 	mutationCount         uint32
 	relationCount         uint16
 	inlineRelationID      RelationID
+	compactBatches        bool
 	transactionRole       distributedtxn.ReplicatedRole
 	transactionOp         distributedtxn.ReplicatedOperation
 }
@@ -365,13 +373,21 @@ func (v CommandView) MutationCount() int { return int(v.mutationCount) }
 // Session lifecycle commands always report zero.
 func (v CommandView) RelationCount() int { return int(v.relationCount) }
 
+// IsCompactBatches reports whether the command's relation payloads are RMB1
+// compact batch frames rather than raw mutation records.
+func (v CommandView) IsCompactBatches() bool { return v.compactBatches }
+
 // RelationBatchView is one borrowed relation batch. Its mutation bytes alias
 // the validated command envelope and remain read-only for the view's lifetime.
 type RelationBatchView struct {
 	Relation      RelationID
 	mutationBytes []byte
 	mutationCount uint32
+	compact       bool
 }
+
+// IsCompact reports whether MutationBytes contains a validated RMB1 frame.
+func (v RelationBatchView) IsCompact() bool { return v.compact }
 
 // MutationCount reports the number of mutations in this relation batch.
 func (v RelationBatchView) MutationCount() int { return int(v.mutationCount) }
@@ -443,6 +459,7 @@ type RelationBatchIterator struct {
 	b         []byte
 	inlineID  RelationID
 	inlineN   uint32
+	compact   bool
 	current   RelationBatchView
 }
 
@@ -454,6 +471,7 @@ func (v CommandView) RelationBatches() RelationBatchIterator {
 		b:         b[:len(b):len(b)],
 		inlineID:  v.inlineRelationID,
 		inlineN:   v.mutationCount,
+		compact:   v.compactBatches,
 	}
 }
 
@@ -464,7 +482,7 @@ func (i *RelationBatchIterator) Next() bool {
 	}
 	if i.inlineID != 0 {
 		i.current = RelationBatchView{
-			Relation: i.inlineID, mutationBytes: i.b, mutationCount: i.inlineN,
+			Relation: i.inlineID, mutationBytes: i.b, mutationCount: i.inlineN, compact: i.compact,
 		}
 		i.b = i.b[len(i.b):len(i.b):len(i.b)]
 		i.inlineID = 0
@@ -481,6 +499,7 @@ func (i *RelationBatchIterator) Next() bool {
 		Relation:      RelationID(binary.LittleEndian.Uint16(header[0:2])),
 		mutationBytes: i.b[start:end:end],
 		mutationCount: uint32(count),
+		compact:       i.compact,
 	}
 	i.b = i.b[end:len(i.b):len(i.b)]
 	i.remaining--
@@ -550,23 +569,92 @@ func (i *MutationIterator) Mutation() MutationView {
 // returns the original dst unchanged. A correctly pre-sized dst incurs no heap
 // allocation. Input slices must not overlap the writable append region in dst's
 // current backing array; such aliases are rejected before dst is modified.
-func AppendCommand(dst []byte, command Command) ([]byte, error) {
-	total, err := measureCommand(command)
-	if err != nil {
-		return dst, err
+// AppendCommandCompact encodes CommandMutationBatch using per-relation RMB1
+// frames whenever at least one batch has >= 8 rows and the compact payload is
+// strictly smaller than the raw command bytes. Smaller or incompressible
+// commands fall back transparently to AppendCommand (zero overhead on 1-row
+// OLTP). Returns compact=true when RMB1 framing was chosen. Zero allocs warm
+// when dst is pre-sized and enc is reused.
+func AppendCommandCompact(dst []byte, command Command, enc *CompactBatchEncoder) ([]byte, bool, error) {
+	if enc == nil || command.Kind != CommandMutationBatch {
+		out, err := AppendCommand(dst, command)
+		return out, false, err
 	}
-	if commandOverlapsAppendRegion(dst, total, command) {
-		return dst, semantic("command input aliases destination append region")
+	hasEligible := false
+	for i := range command.Batches {
+		if len(command.Batches[i].Mutations) >= compactBatchMinRows {
+			hasEligible = true
+			break
+		}
+	}
+	if !hasEligible {
+		out, err := AppendCommand(dst, command)
+		return out, false, err
+	}
+	rawTotal, err := measureCommand(command)
+	if err != nil {
+		return dst, false, err
+	}
+	if commandOverlapsAppendRegion(dst, rawTotal, command) {
+		return dst, false, semantic("command input aliases destination append region")
+	}
+	enc.cmdBuf = enc.cmdBuf[:0]
+	enc.cmdSpans = enc.cmdSpans[:0]
+	compactPayloadBytes := 0
+	if len(command.Batches) > 1 {
+		compactPayloadBytes = len(command.Batches) * relationBatchHeaderBytes
+	}
+	for i := range command.Batches {
+		off := len(enc.cmdBuf)
+		var encErr error
+		enc.cmdBuf, encErr = enc.EncodeInto(enc.cmdBuf, command.Batches[i].Mutations)
+		if encErr != nil {
+			out, rawErr := AppendCommand(dst, command)
+			return out, false, rawErr
+		}
+		frameLen := len(enc.cmdBuf) - off
+		enc.cmdSpans = append(enc.cmdSpans, rmbBytesSpan{off: uint32(off), len: uint32(frameLen)})
+		compactPayloadBytes += frameLen
+	}
+	fixedBytes := commandHeaderBytes + len(command.Tenant) + len(command.Distribution) + len(command.Shard) + envelopeChecksumBytes
+	compactTotal := fixedBytes + compactPayloadBytes
+	if compactTotal >= rawTotal {
+		out, rawErr := AppendCommand(dst, command)
+		return out, false, rawErr
 	}
 	start := len(dst)
-	dst = extendZeroed(dst, total)
+	dst = extendZeroed(dst, compactTotal)
 	frame := dst[start:]
+	writeCommandHeader(frame, command, compactTotal, commandFlagCompactBatches)
+	cursor := commandHeaderBytes
+	cursor += copy(frame[cursor:], command.Tenant)
+	cursor += copy(frame[cursor:], command.Distribution)
+	cursor += copy(frame[cursor:], command.Shard)
+	for i := range command.Batches {
+		sp := enc.cmdSpans[i]
+		rmbFrame := enc.cmdBuf[sp.off : sp.off+sp.len]
+		if len(command.Batches) > 1 {
+			appendU16(frame, cursor, uint16(command.Batches[i].Relation))
+			appendU16(frame, cursor+2, uint16(len(command.Batches[i].Mutations)))
+			appendU32(frame, cursor+4, sp.len)
+			cursor += relationBatchHeaderBytes
+		}
+		cursor += copy(frame[cursor:], rmbFrame)
+	}
+	if cursor != compactTotal-envelopeChecksumBytes {
+		panic("replication: measured compact command size diverged during encode")
+	}
+	sealEnvelope(frame)
+	return dst, true, nil
+}
 
+func writeCommandHeader(frame []byte, command Command, total int, flags uint16) {
 	copy(frame[0:8], commandMagic[:])
 	appendU16(frame, 8, commandCodecSentinel)
 	frame[10] = commandWireKind(command.Kind)
 	frame[11] = byte(command.AuthorityClass)
 	appendU16(frame, 12, commandHeaderBytes)
+	appendU16(frame, 14, flags)
 	appendU32(frame, 16, uint32(total))
 	appendU32(frame, 20, uint32(total-commandHeaderBytes-envelopeChecksumBytes))
 	mutationCount := commandMutationCount(command)
@@ -597,6 +685,20 @@ func AppendCommand(dst []byte, command Command) ([]byte, error) {
 	appendU16(frame, 242, uint16(len(command.Distribution)))
 	appendU16(frame, 244, uint16(len(command.Shard)))
 	appendU64(frame, 248, command.AckThrough)
+}
+
+func AppendCommand(dst []byte, command Command) ([]byte, error) {
+	total, err := measureCommand(command)
+	if err != nil {
+		return dst, err
+	}
+	if commandOverlapsAppendRegion(dst, total, command) {
+		return dst, semantic("command input aliases destination append region")
+	}
+	start := len(dst)
+	dst = extendZeroed(dst, total)
+	frame := dst[start:]
+	writeCommandHeader(frame, command, total, 0)
 
 	cursor := commandHeaderBytes
 	cursor += copy(frame[cursor:], command.Tenant)
@@ -1632,8 +1734,9 @@ func OpenCommand(src []byte) (CommandView, error) {
 	}
 	kind, ok := openCommandKind(src[10])
 	authorityClass := CommandAuthorityClass(src[11])
+	flags := binary.LittleEndian.Uint16(src[14:16])
 	if !ok || !validCommandAuthorityClass(authorityClass) ||
-		binary.LittleEndian.Uint16(src[14:16]) != 0 ||
+		(flags != 0 && !(kind == CommandMutationBatch && flags == commandFlagCompactBatches)) ||
 		binary.LittleEndian.Uint16(src[246:248]) != 0 {
 		return CommandView{}, semantic("command kind, flags, or reserved bytes")
 	}
@@ -1692,7 +1795,7 @@ func OpenCommand(src []byte) (CommandView, error) {
 		}
 	}
 
-	view := CommandView{kind: kind, AuthorityClass: authorityClass}
+	view := CommandView{kind: kind, AuthorityClass: authorityClass, compactBatches: flags == commandFlagCompactBatches}
 	copy(view.ClusterID[:], src[32:48])
 	copy(view.ClusterIncarnation[:], src[48:64])
 	view.TopologyRecoveryEpoch = binary.LittleEndian.Uint64(src[64:72])
@@ -1754,7 +1857,13 @@ func OpenCommand(src []byte) (CommandView, error) {
 			view.retainedPrune = proof
 			payload = payload[retainedPruneProofBytes:]
 		}
-		if err := validateRelationBytes(
+		if view.compactBatches {
+			if err := validateCompactRelationBytes(
+				payload, count, relationCount, inlineRelationID,
+			); err != nil {
+				return CommandView{}, err
+			}
+		} else if err := validateRelationBytes(
 			payload, count, relationCount, inlineRelationID,
 		); err != nil {
 			return CommandView{}, err
@@ -2098,6 +2207,106 @@ func validateMutationBytes(src []byte, count uint32) error {
 	}
 	if cursor != len(src) {
 		return corrupt("command body has trailing mutation bytes")
+	}
+	return nil
+}
+
+func validateCompactMutationBytes(src []byte, expectedCount uint32) error {
+	s := compactBatchCursorScratchPool.Get().(*compactBatchCursorScratch)
+	defer func() {
+		s.cursor.body = nil
+		s.cursor.keyPrefix = nil
+		s.cursor.staticBuf = nil
+		s.cursor.dictEntries = s.cursor.dictEntries[:0]
+		compactBatchCursorScratchPool.Put(s)
+	}()
+	tail, err := s.cursor.Open(src)
+	if err != nil || len(tail) != 0 {
+		return corrupt("compact RMB1 frame")
+	}
+	if uint32(s.cursor.Rows()) != expectedCount {
+		return semantic("compact RMB1 row count disagrees with command header")
+	}
+	var seen uint32
+	for {
+		mv, ok, decErr := s.cursor.NextMutationInto(s.key[:0], s.val[:0], &s.times)
+		if decErr != nil {
+			return corrupt("compact RMB1 row")
+		}
+		if !ok {
+			break
+		}
+		s.val = mv.Value
+		if err := validateMutation(Mutation{
+			Kind:                mv.Kind,
+			Key:                 mv.Key,
+			Value:               mv.Value,
+			ReturnDoc:           mv.ReturnDoc,
+			Times:               mv.Times,
+			ExpectedValueLength: mv.ExpectedValueLength,
+			ExpectedValueDigest: mv.ExpectedValueDigest,
+		}); err != nil {
+			return err
+		}
+		seen++
+	}
+	if seen != expectedCount {
+		return semantic("compact RMB1 row count disagrees with decoded rows")
+	}
+	return nil
+}
+
+func validateCompactRelationBytes(
+	src []byte,
+	totalMutations uint32,
+	relationCount uint16,
+	inlineRelationID RelationID,
+) error {
+	if relationCount == 1 {
+		if inlineRelationID == 0 || inlineRelationID > MaxRelationID {
+			return semantic("inline relation identity")
+		}
+		return validateCompactMutationBytes(src, totalMutations)
+	}
+	if relationCount < 2 || relationCount > MaxRelationBatches || inlineRelationID != 0 {
+		return semantic("relation batch count")
+	}
+	cursor := 0
+	mutations := uint32(0)
+	var previous RelationID
+	for ordinal := uint16(0); ordinal < relationCount; ordinal++ {
+		if len(src)-cursor < relationBatchHeaderBytes {
+			return corrupt("relation batch header overruns command body")
+		}
+		header := src[cursor : cursor+relationBatchHeaderBytes]
+		relation := RelationID(binary.LittleEndian.Uint16(header[0:2]))
+		count := binary.LittleEndian.Uint16(header[2:4])
+		payloadBytes64 := uint64(binary.LittleEndian.Uint32(header[4:8]))
+		if relation == 0 || relation > MaxRelationID ||
+			ordinal != 0 && relation <= previous || count == 0 {
+			return semantic("relation batch order, identity, or mutation count")
+		}
+		remaining := uint64(len(src) - cursor - relationBatchHeaderBytes)
+		if payloadBytes64 > remaining {
+			return corrupt("relation batch payload overruns command body")
+		}
+		cursor += relationBatchHeaderBytes
+		end := cursor + int(payloadBytes64)
+		if err := validateCompactMutationBytes(src[cursor:end], uint32(count)); err != nil {
+			return err
+		}
+		if mutations > uint32(MaxMutations)-uint32(count) {
+			return semantic("mutation count")
+		}
+		mutations += uint32(count)
+		cursor = end
+		previous = relation
+	}
+	if cursor != len(src) {
+		return corrupt("command body has trailing relation bytes")
+	}
+	if mutations != totalMutations {
+		return semantic("relation mutation count disagrees with command header")
 	}
 	return nil
 }
