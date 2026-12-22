@@ -1794,41 +1794,45 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 			}
 		}
 		prevMeta := next.meta.Schema
-		newMeta := schemaMetaFrom(schema)
-		preserveSchemaFieldMetadata(newMeta, prevMeta)
-		if alt != nil && alt.Column.Path != nil {
-			ptr := string(alt.Column.Path.AppendPointer(nil))
-			for i := range newMeta.Fields {
-				if newMeta.Fields[i].Path == ptr {
-					if alt.Column.HasDefault {
-						newMeta.Fields[i].DefaultSQL = alt.Column.DefaultSQL
-					}
-					if alt.Column.HasGenerated {
-						newMeta.Fields[i].GeneratedExpr = alt.Column.GeneratedSQL
-					}
-					newMeta.Fields[i].ExactNumeric = alt.Column.ExactNumeric
-					newMeta.Fields[i].SQLType = alt.Column.SQLType
-					break
-				}
-			}
-			if alt.Column.CheckSQL != "" {
-				next.meta.addCheckConstraint(alt.Column.CheckName, alt.Column.CheckSQL)
-			}
-		}
-		next.meta.Schema = newMeta
-		if err := next.meta.validateRules(); err != nil {
-			return nil, err
-		}
+		next.meta.Schema = schemaMetaFrom(schema)
+		preserveSchemaFieldMetadata(next.meta.Schema, prevMeta)
 		next.schema = schema
-
-		// Backfill DEFAULT/generated values on existing rows and validate.
-		if err := c.revalidateTempTableRows(next, limits); err != nil {
+		added, err := newAddedColumn(&alt.Column, c.exprEnv(c.activeSeqProvider()))
+		if err != nil {
 			return nil, err
+		}
+		if added.ownsSequence() {
+			sequence := c.temps.allocateOwnedSequenceName(bare, added.key, nil)
+			c.temps.seqGen++
+			if err := added.newSequence(sequence, bare, c.temps.seqGen); err != nil {
+				return nil, err
+			}
+		}
+		added.declare(next.meta)
+		if err := added.prepare(next.meta); err != nil {
+			return nil, err
+		}
+		for key, document := range next.rows.all {
+			row, err := added.rewrite(document, next.schema, limits.MaxDocumentBytes)
+			if err != nil {
+				return nil, err
+			}
+			next.rows.put(key, row)
 		}
 		if alt != nil && alt.Column.ForeignKey != nil {
 			if err := c.addMemoryForeignKey(ctx, next, bare, *alt.Column.ForeignKey); err != nil {
 				return nil, err
 			}
+		}
+		if sequence := added.sequence; sequence != nil {
+			state := &tempSeqState{meta: sequence.meta, curValue: sequence.curValue, curCalled: sequence.curCalled}
+			if c.memory != nil {
+				state.memory = &memorySequenceSession{name: sequence.name}
+			}
+			if c.temps.sequences == nil {
+				c.temps.sequences = make(map[string]*tempSeqState)
+			}
+			c.temps.sequences[sequence.name] = state
 		}
 
 	case sqlast.AlterDropColumn:
@@ -2140,14 +2144,8 @@ func mutateTempColumnField(tbl *tempTable, ptr string, mutate func(*store.Schema
 
 func (c *conn) revalidateTempTableRows(tbl *tempTable, limits durable.Options) error {
 	var tape []vibejson.IndexEntry
-	seqProv := c.exprEnv(c.activeSeqProvider())
 	for k, doc := range tbl.rows.all {
-		var err error
-		doc, err = applyColumnDefaultsAndIdentityOnly(doc, tbl.meta, limits.MaxDocumentBytes, sqlast.InsertOverridingNone, seqProv)
-		if err != nil {
-			return err
-		}
-		doc, err = applyGeneratedColumns(doc, tbl.meta, limits.MaxDocumentBytes, false)
+		doc, err := applyGeneratedColumns(doc, tbl.meta, limits.MaxDocumentBytes, false)
 		if err != nil {
 			return err
 		}
