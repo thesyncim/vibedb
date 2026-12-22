@@ -270,9 +270,6 @@ var engineParityScenarios = []engineParityScenario{
 			`CREATE TABLE {p}pairs (tenant TEXT, id INTEGER, v TEXT, PRIMARY KEY (tenant, id))`,
 		},
 		script: engineParityKeyScript,
-		known: map[string]string{
-			"err-numeric-in-batch": "cluster autocommit reports a repeated key in one statement as XX000",
-		},
 		postgres: map[string]string{
 			"err-numeric-spelling":  "23505",
 			"err-negative-zero":     "23505",

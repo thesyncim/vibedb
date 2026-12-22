@@ -131,16 +131,16 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 // autocommitNeedsTransaction reports a one-request refusal that proves nothing
 // was staged and that the statement's own transaction does not share: its size,
 // an expression as a key, an UPDATE or DELETE shape the request planner does
-// not cover, or an UPDATE in which one row takes a unique value that another
-// gives up.
+// not cover, or a key written twice: an INSERT repeats it, or an UPDATE gives
+// one row a unique value that another row gives up.
 func (p *postgresWriteStatement) autocommitNeedsTransaction(err error) bool {
 	if err == nil || errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 		return false
 	}
 	return errors.Is(err, ErrTransactionMutationLimit) || errors.Is(err, ErrTransactionByteLimit) ||
 		errors.Is(err, errInsertKeyExpression) ||
-		p.kind != sqlast.KindInsert && errors.Is(err, ErrReplicatedSQLTransactionUnsupported) ||
-		p.kind == sqlast.KindUpdate && errors.Is(err, ErrReplicatedSQLTransactionDuplicate)
+		errors.Is(err, ErrReplicatedSQLTransactionDuplicate) ||
+		p.kind != sqlast.KindInsert && errors.Is(err, ErrReplicatedSQLTransactionUnsupported)
 }
 
 // refusedUnexplained reports an INSERT or UPDATE a shard refused for its data,
