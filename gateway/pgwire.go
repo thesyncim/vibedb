@@ -1251,6 +1251,16 @@ func (s *postgresSession) prepareStatement(
 		return &liveGraphStatement{s: s, tree: &parsed}, nil
 	}
 	rbacPlan := driver.ExtractStatementRBAC(&parsed)
+	refusal := joinedReturningRefusal(&parsed, text)
+	if rbacPlan.WritesInWith {
+		refusal = sqlast.NewFeatureNotSupportedError(text, 0, sqlast.WriteInWithReason)
+	}
+	if refusal != nil {
+		if err := s.checkPlanRBAC(ctx, rbacPlan); err != nil {
+			return nil, err
+		}
+		return nil, refusal
+	}
 	columns := gatewayColumnResolver{snapshot: snapshot, session: s}
 	if snapshot == nil && s.txDDL == nil && s.backend != nil && s.backend.Executor != nil && s.backend.Executor.catalog != nil {
 		columns.snapshot = s.backend.Executor.catalog.Current()
