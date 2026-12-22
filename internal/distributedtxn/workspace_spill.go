@@ -375,8 +375,12 @@ func (stagedWrite) recordWidth() int { return 42 }
 
 func (w stagedWrite) encodeRecord(dst []byte) {
 	dst[0] = byte(w.op)
+	dst[1] = 0
 	if w.active {
 		dst[1] = 1
+	}
+	if w.timed {
+		dst[1] |= 2
 	}
 	putSpan(dst[2:18], w.key)
 	putSpan(dst[18:34], w.value)
@@ -385,7 +389,7 @@ func (w stagedWrite) encodeRecord(dst []byte) {
 
 func (stagedWrite) decodeRecord(src []byte) stagedWrite {
 	return stagedWrite{
-		op: WriteOp(src[0]), active: src[1] != 0,
+		op: WriteOp(src[0]), active: src[1]&1 != 0, timed: src[1]&2 != 0,
 		key: getSpan(src[2:18]), value: getSpan(src[18:34]),
 		seq: int(binary.LittleEndian.Uint64(src[34:42])),
 	}

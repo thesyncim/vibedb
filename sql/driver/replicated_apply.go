@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibedb/query"
 	"math"
 	"os"
 	"path/filepath"
@@ -1564,30 +1563,47 @@ func replicatedSchemaValidation(err error) replicatedstate.MutationValidation {
 func (v *replicatedSQLMutationValidator) ValidatePut(
 	key, value []byte,
 ) replicatedstate.MutationValidation {
-	return v.validatePut(key, value, v.placement.target, true)
+	return v.ValidatePutAt(key, value, nil)
 }
 
-// ValidateImageRow checks already committed data when auditing snapshots.
-// Trigger installation does not retroactively constrain existing rows.
-func (v *replicatedSQLMutationValidator) ValidateImageRow(key, value []byte) replicatedstate.MutationValidation {
-	return v.validatePut(key, value, v.placement.target, false)
-}
-
-func (v *replicatedSQLMutationValidator) validatePut(key, value []byte, owned distribution.KeyRange, fireTriggers bool) replicatedstate.MutationValidation {
+// ValidatePutAt judges a row being written. CHECK and predicate triggers read
+// only the row and the statement's times, never this replica's clock, so every
+// replica of the entry decides alike.
+func (v *replicatedSQLMutationValidator) ValidatePutAt(key, value []byte, times *hlc.StatementTimes) replicatedstate.MutationValidation {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if validation := v.validateRowLocked(key, value, v.placement.target); validation != replicatedstate.MutationValidationAccept {
+		return validation
+	}
+	if v.meta == nil || len(v.meta.Checks)+len(v.meta.Triggers) == 0 {
+		return replicatedstate.MutationValidationAccept
+	}
+	if err := validateRowChecks(v.meta, value, !hasTriggerActions(v.meta), replayEnv(times)); err != nil {
+		if errors.Is(err, ErrCheckViolation) {
+			return replicatedstate.MutationValidationType
+		}
+		return replicatedstate.MutationValidationInvalid
+	}
+	return replicatedstate.MutationValidationAccept
+}
+
+// ValidateImageRow checks a row that is already stored. CHECK constraints and
+// triggers are rules for writing a row: they do not apply to it again.
+func (v *replicatedSQLMutationValidator) ValidateImageRow(key, value []byte) replicatedstate.MutationValidation {
+	return v.validateRow(key, value, v.placement.target)
+}
+
+func (v *replicatedSQLMutationValidator) validateRow(key, value []byte, owned distribution.KeyRange) replicatedstate.MutationValidation {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.validateRowLocked(key, value, owned)
+}
+
+func (v *replicatedSQLMutationValidator) validateRowLocked(key, value []byte, owned distribution.KeyRange) replicatedstate.MutationValidation {
 
 	if v.schema != nil {
 		if err := validateDocument(v.schema, value, v.maxDocumentBytes, &v.schemaTape); err != nil {
 			return replicatedSchemaValidation(err)
-		}
-	}
-	if v.meta != nil && len(v.meta.Checks)+len(v.meta.Triggers) != 0 {
-		if err := validateRowChecks(v.meta, value, fireTriggers && !hasTriggerActions(v.meta), query.Clock{}); err != nil {
-			if errors.Is(err, ErrCheckViolation) {
-				return replicatedstate.MutationValidationType
-			}
-			return replicatedstate.MutationValidationInvalid
 		}
 	}
 	encoded, err := v.appendEncodedKeyLocked(value)
@@ -1607,11 +1623,13 @@ func (v *replicatedSQLMutationValidator) ValidateDelete(
 	return v.ValidateDeleteOwnership(key, current, found, v.placement.target)
 }
 
+// ValidatePutOwnership checks a row's schema, key and placement. The rules for
+// writing it are ValidatePutAt's, which apply runs first.
 func (v *replicatedSQLMutationValidator) ValidatePutOwnership(
 	key, value []byte,
 	owned distribution.KeyRange,
 ) replicatedstate.MutationValidation {
-	return v.validatePut(key, value, owned, true)
+	return v.validateRow(key, value, owned)
 }
 
 func (v *replicatedSQLMutationValidator) ValidateDeleteOwnership(
@@ -1620,7 +1638,7 @@ func (v *replicatedSQLMutationValidator) ValidateDeleteOwnership(
 	owned distribution.KeyRange,
 ) replicatedstate.MutationValidation {
 	if found {
-		return v.validatePut(key, current, owned, false)
+		return v.validateRow(key, current, owned)
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()

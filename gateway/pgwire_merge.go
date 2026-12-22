@@ -1066,6 +1066,7 @@ func (s *DistributedTxSession) applyPreparedMergeLocked(
 	var gidxWS GlobalIndexWorkspace
 	var stagedUpdates []stagedRowUpdate
 	var insertedForGidx [][]byte
+	constraints := snap.declaredTableConstraints(table)
 	for _, act := range eval.actions {
 		switch act.op {
 		case mergeRowDelete:
@@ -1078,7 +1079,7 @@ func (s *DistributedTxSession) applyPreparedMergeLocked(
 				}
 			}
 		case mergeRowUpdate:
-			if err := s.txn.Put(ctx, act.groupID, act.key, act.newDoc); err != nil {
+			if err := s.putRow(ctx, constraints, act.groupID, act.key, act.newDoc); err != nil {
 				return mergeExecStats{}, nil, wrapDistributedTxError(err)
 			}
 			if len(gidxPrograms) > 0 {
@@ -1096,7 +1097,7 @@ func (s *DistributedTxSession) applyPreparedMergeLocked(
 			if keyErr != nil {
 				return mergeExecStats{}, nil, keyErr
 			}
-			if err := s.txn.Put(ctx, groupID, key, act.newDoc); err != nil {
+			if err := s.putRow(ctx, constraints, groupID, key, act.newDoc); err != nil {
 				return mergeExecStats{}, nil, wrapDistributedTxError(err)
 			}
 			if len(gidxPrograms) > 0 {
@@ -1116,7 +1117,6 @@ func (s *DistributedTxSession) applyPreparedMergeLocked(
 	}
 
 	// 5. Enforce outgoing and incoming FOREIGN KEY constraints inside s.txn.
-	constraints := snap.declaredTableConstraints(table)
 	if len(constraints.ForeignKeys()) != 0 && len(eval.writtenDocs) > 0 {
 		if err := s.validateClusterForeignKeysInteractive(ctx, snap, table, eval.writtenDocs); err != nil {
 			return mergeExecStats{}, nil, err

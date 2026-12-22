@@ -213,6 +213,7 @@ type statementScalar struct {
 	groupedCardinality bool
 	hasAggregate       bool
 	hasExtOrCustom     bool
+	replay             bool // [ExecOptions.Replay] of the current execution
 	// scoreSlot is the ==> slot every SCORE() node evaluates against, or -1
 	// when the statement uses no SCORE(). The query package's post-compile
 	// score pass sets it once SCORE()'s exactly-one-==> rule is proven;
@@ -2391,8 +2392,10 @@ func (r *statementScalar) execute(
 	intermediateResource string,
 ) (cursor Cursor, err error) {
 	result := &exec.Result
-	options.Clock = options.Clock.resolved()
-	r.clock = options.Clock
+	if !options.Replay {
+		options.Clock = options.Clock.resolved()
+	}
+	r.clock, r.replay = options.Clock, options.Replay
 	r.sequences = options.Sequences
 	r.catalogFuncs = options.CatalogFuncs
 	if r.subqueries != nil {
@@ -2419,7 +2422,7 @@ func (r *statementScalar) execute(
 	defer func() {
 		r.sequences = nil
 		r.catalogFuncs = nil
-		r.clock = Clock{}
+		r.clock, r.replay = Clock{}, false
 		if r.subqueries != nil {
 			r.subqueries.ctx = scalarSubqueryExecContext{}
 			r.releaseSubqueryRelations(frame)

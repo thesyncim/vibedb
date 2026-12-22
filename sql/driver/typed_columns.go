@@ -202,6 +202,12 @@ func vectorInputError(col *typedColumn, format string, args ...any) error {
 // Values already in canonical form are left in place, so the common write
 // patches nothing.
 func coerceTypedColumns(document []byte, meta *tableMeta, maxDocumentBytes int) ([]byte, error) {
+	return coerceTypedColumnsAt(document, meta, maxDocumentBytes, time.Time{})
+}
+
+// coerceTypedColumnsAt reads 'now' and 'today' as the given time; the zero
+// time means the system clock.
+func coerceTypedColumnsAt(document []byte, meta *tableMeta, maxDocumentBytes int, now time.Time) ([]byte, error) {
 	cols := typedColumnsOf(meta)
 	if len(cols) == 0 {
 		return document, nil
@@ -222,7 +228,6 @@ func coerceTypedColumns(document []byte, meta *tableMeta, maxDocumentBytes int) 
 		vecScratch  [64]float32
 		keyText     = keyScratch[:0]
 		patches     []jsonObjectPatch
-		now         time.Time
 	)
 	for {
 		key, val, hasNext := iter.NextRaw()

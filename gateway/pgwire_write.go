@@ -263,6 +263,17 @@ func (s *postgresSession) prepareWrite(
 	directReturningLoses := false
 	if snapshot := s.backend.Executor.catalog.Current(); snapshot != nil {
 		catalogGeneration = snapshot.Generation()
+		if parsed.Kind != sqlast.KindDelete {
+			if err := snapshot.declaredTableConstraints(parsed.Table()).WriteRefusal(); err != nil {
+				if compiled != nil {
+					compiled.Release()
+				}
+				if returningStmt != nil {
+					returningStmt.Release()
+				}
+				return nil, err
+			}
+		}
 		if returningStmt != nil {
 			directReturningLoses = computeDirectReturningLosesRows(parsed, snapshot)
 		}

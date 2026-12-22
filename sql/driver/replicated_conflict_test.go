@@ -38,11 +38,11 @@ func TestReplicatedConflictPreservesCurrentColumnsAndCandidateBranch(t *testing.
 			if !ok {
 				t.Fatal("bad encoded payload")
 			}
-			value, _, code := validator.MaterializeConflict(key, row, program, current, true)
+			value, _, code := validator.MaterializeConflict(key, row, program, current, true, nil)
 			if code != replicatedstate.MutationValidationAccept || string(value) != tc.want {
 				t.Fatalf("value=%s code=%v", value, code)
 			}
-			value, _, code = validator.MaterializeConflict(key, row, program, nil, false)
+			value, _, code = validator.MaterializeConflict(key, row, program, nil, false, nil)
 			if code != replicatedstate.MutationValidationAccept || !bytes.Equal(value, candidate) {
 				t.Fatalf("insert evaluated conflict action: %s %v", value, code)
 			}
@@ -54,15 +54,15 @@ func TestReplicatedConflictPreservesCurrentColumnsAndCandidateBranch(t *testing.
 		t.Fatal(err)
 	}
 	row, program, _ := replication.OpenConflictValue(payload)
-	value, _, code := validator.MaterializeConflict(key, row, program, nil, false)
+	value, _, code := validator.MaterializeConflict(key, row, program, nil, false, nil)
 	if code != replicatedstate.MutationValidationAccept || !bytes.Equal(value, candidate) {
 		t.Fatal("unused NULL assignment affected the insert")
 	}
-	value, _, code = validator.MaterializeConflict(key, row, program, current, true)
+	value, _, code = validator.MaterializeConflict(key, row, program, current, true, nil)
 	if code != replicatedstate.MutationValidationAccept || validator.ValidatePut(key, value) != replicatedstate.MutationValidationNotNull {
 		t.Fatalf("postimage bypassed schema: %s %v", value, code)
 	}
-	if _, _, code = validator.MaterializeConflict(key, []byte(`{"id":"employee-0001"}`), program, current, true); code != replicatedstate.MutationValidationNotNull {
+	if _, _, code = validator.MaterializeConflict(key, []byte(`{"id":"employee-0001"}`), program, current, true, nil); code != replicatedstate.MutationValidationNotNull {
 		t.Fatalf("invalid candidate skipped on conflict: %v", code)
 	}
 	for _, set := range []string{`missing=1`, `score=EXCLUDED.missing`} {
@@ -72,7 +72,7 @@ func TestReplicatedConflictPreservesCurrentColumnsAndCandidateBranch(t *testing.
 			t.Fatal(err)
 		}
 		row, program, _ := replication.OpenConflictValue(payload)
-		if _, _, code = validator.MaterializeConflict(key, row, program, nil, false); code != replicatedstate.MutationValidationInvalid {
+		if _, _, code = validator.MaterializeConflict(key, row, program, nil, false, nil); code != replicatedstate.MutationValidationInvalid {
 			t.Fatalf("undeclared column accepted on insert: %s", set)
 		}
 	}
@@ -122,7 +122,7 @@ func TestReplicatedConflictConditionMatchesLocalAndSkipsLazyAssignments(t *testi
 				t.Fatal(err)
 			}
 			row, program, _ := replication.OpenConflictValue(payload)
-			got, matched, code := v.MaterializeConflict(key, row, program, current, true)
+			got, matched, code := v.MaterializeConflict(key, row, program, current, true, nil)
 			if code != replicatedstate.MutationValidationAccept || matched != tc.matched {
 				t.Fatalf("replica matched=%v code=%v", matched, code)
 			}
@@ -134,7 +134,7 @@ func TestReplicatedConflictConditionMatchesLocalAndSkipsLazyAssignments(t *testi
 			if err != nil || !bytes.Equal(got, want) {
 				t.Fatalf("got=%s want=%s err=%v", got, want, err)
 			}
-			got, matched, code = v.MaterializeConflict(key, row, program, nil, false)
+			got, matched, code = v.MaterializeConflict(key, row, program, nil, false, nil)
 			if code != replicatedstate.MutationValidationAccept || !matched || !bytes.Equal(got, candidate) {
 				t.Fatalf("insert evaluated condition: %s %v %v", got, matched, code)
 			}
@@ -150,7 +150,7 @@ func TestReplicatedConflictConditionMatchesLocalAndSkipsLazyAssignments(t *testi
 			t.Fatal(err)
 		}
 		row, program, _ := replication.OpenConflictValue(payload)
-		if _, _, code := v.MaterializeConflict(key, row, program, nil, false); code != replicatedstate.MutationValidationInvalid {
+		if _, _, code := v.MaterializeConflict(key, row, program, nil, false, nil); code != replicatedstate.MutationValidationInvalid {
 			t.Fatalf("undeclared condition accepted: %s", set)
 		}
 	}
@@ -170,7 +170,7 @@ func TestReplicatedConflictBoundsMaterializedCurrentRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	row, program, _ := replication.OpenConflictValue(payload)
-	value, _, code := validator.MaterializeConflict(key, row, program, current, true)
+	value, _, code := validator.MaterializeConflict(key, row, program, current, true, nil)
 	if code != replicatedstate.MutationValidationAccept || len(value) <= len(payload) || !bytes.Contains(value, []byte(large)) || validator.ValidatePut(key, value) != replicatedstate.MutationValidationAccept {
 		t.Fatalf("large current row lost or incorrectly bounded: size=%d code=%v", len(value), code)
 	}
@@ -183,7 +183,7 @@ func TestReplicatedConflictBoundsMaterializedCurrentRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	row, program, _ = replication.OpenConflictValue(payload)
-	if _, _, code = validator.MaterializeConflict(key, row, program, current, true); code != replicatedstate.MutationValidationTargetBound {
+	if _, _, code = validator.MaterializeConflict(key, row, program, current, true, nil); code != replicatedstate.MutationValidationTargetBound {
 		t.Fatalf("expanded conflict row escaped document bound: %v", code)
 	}
 }
@@ -232,7 +232,7 @@ func FuzzReplicatedConflictProgram(f *testing.F) {
 		if _, err := EncodeReplicatedConflictValue([]byte(`{"id":"a"}`), action, args, params); err != nil {
 			t.Fatalf("decoded program cannot encode: %v", err)
 		}
-		validator.MaterializeConflict(key, current, raw, current, true)
+		validator.MaterializeConflict(key, current, raw, current, true, nil)
 	})
 }
 
@@ -282,11 +282,11 @@ func TestReplicatedConflictExpressionsShareLocalSemantics(t *testing.T) {
 				t.Fatal(err)
 			}
 			row, program, _ := replication.OpenConflictValue(payload)
-			got, _, code := v.MaterializeConflict(key, row, program, current, true)
+			got, _, code := v.MaterializeConflict(key, row, program, current, true, nil)
 			if code != replicatedstate.MutationValidationAccept || !bytes.Equal(got, want) {
 				t.Fatalf("replica=%s code=%v local=%s", got, code, want)
 			}
-			got, _, code = v.MaterializeConflict(key, row, program, nil, false)
+			got, _, code = v.MaterializeConflict(key, row, program, nil, false, nil)
 			if code != replicatedstate.MutationValidationAccept || !bytes.Equal(got, row) {
 				t.Fatalf("insert=%s code=%v", got, code)
 			}
@@ -317,7 +317,7 @@ func TestReplicatedConflictTemplateRebindAndConcurrentAudit(t *testing.T) {
 		} else if !bytes.Equal(template, next) {
 			t.Fatal("binding changed template")
 		}
-		got, _, code := v.MaterializeConflict(key, row, program, current, true)
+		got, _, code := v.MaterializeConflict(key, row, program, current, true, nil)
 		if code != replicatedstate.MutationValidationAccept || !bytes.Contains(got, []byte(`"city":"Porto"`)) {
 			t.Fatalf("value=%s code=%v", got, code)
 		}
@@ -344,7 +344,7 @@ func TestReplicatedConflictTemplateRebindAndConcurrentAudit(t *testing.T) {
 			}
 			row, program, _ := replication.OpenConflictValue(payload)
 			for j := 0; j < 10; j++ {
-				if _, _, code := v.MaterializeConflict(key, row, program, current, true); code != replicatedstate.MutationValidationAccept {
+				if _, _, code := v.MaterializeConflict(key, row, program, current, true, nil); code != replicatedstate.MutationValidationAccept {
 					t.Errorf("audit=%v", code)
 				}
 			}
@@ -365,10 +365,10 @@ func TestReplicatedConflictExpressionProgramValidationAndLaziness(t *testing.T) 
 			t.Fatal(err)
 		}
 		row, program, _ := replication.OpenConflictValue(payload)
-		if _, _, code := v.MaterializeConflict(key, row, program, nil, false); code != replicatedstate.MutationValidationAccept {
+		if _, _, code := v.MaterializeConflict(key, row, program, nil, false, nil); code != replicatedstate.MutationValidationAccept {
 			t.Fatalf("unused branch=%v", code)
 		}
-		if _, _, code := v.MaterializeConflict(key, row, program, current, true); code != replicatedstate.MutationValidationInvalid {
+		if _, _, code := v.MaterializeConflict(key, row, program, current, true, nil); code != replicatedstate.MutationValidationInvalid {
 			t.Fatalf("division accepted=%v", code)
 		}
 	}
@@ -379,7 +379,7 @@ func TestReplicatedConflictExpressionProgramValidationAndLaziness(t *testing.T) 
 			t.Fatal(err)
 		}
 		row, program, _ := replication.OpenConflictValue(payload)
-		if _, _, code := v.MaterializeConflict(key, row, program, nil, false); code != replicatedstate.MutationValidationInvalid {
+		if _, _, code := v.MaterializeConflict(key, row, program, nil, false, nil); code != replicatedstate.MutationValidationInvalid {
 			t.Fatal("undeclared computed column accepted")
 		}
 	}
@@ -390,16 +390,16 @@ func TestReplicatedConflictExpressionProgramValidationAndLaziness(t *testing.T) 
 	}
 	row, program, _ := replication.OpenConflictValue(payload)
 	for n := 0; n < len(program); n++ {
-		if _, _, code := v.MaterializeConflict(key, row, program[:n], current, true); code != replicatedstate.MutationValidationInvalid {
+		if _, _, code := v.MaterializeConflict(key, row, program[:n], current, true, nil); code != replicatedstate.MutationValidationInvalid {
 			t.Fatalf("accepted truncation %d", n)
 		}
 	}
-	if _, _, code := v.MaterializeConflict(key, row, append(bytes.Clone(program), 0), current, true); code != replicatedstate.MutationValidationInvalid {
+	if _, _, code := v.MaterializeConflict(key, row, append(bytes.Clone(program), 0), current, true, nil); code != replicatedstate.MutationValidationInvalid {
 		t.Fatal("accepted trailing bytes")
 	}
 	malformed := bytes.Clone(program)
 	binary.LittleEndian.PutUint32(malformed, 0xffffffff)
-	if _, _, code := v.MaterializeConflict(key, row, malformed, current, true); code != replicatedstate.MutationValidationInvalid {
+	if _, _, code := v.MaterializeConflict(key, row, malformed, current, true, nil); code != replicatedstate.MutationValidationInvalid {
 		t.Fatal("accepted overflow")
 	}
 	expression := &sqlast.ScalarExpr{Kind: sqlast.ScalarNull}
@@ -440,13 +440,13 @@ func BenchmarkReplicatedConflictMaterialization(b *testing.B) {
 				b.Fatal(err)
 			}
 			row, program, _ := replication.OpenConflictValue(value)
-			if _, _, code := v.MaterializeConflict(key, row, program, current, true); code != replicatedstate.MutationValidationAccept {
+			if _, _, code := v.MaterializeConflict(key, row, program, current, true, nil); code != replicatedstate.MutationValidationAccept {
 				b.Fatal(code)
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				if _, _, code := v.MaterializeConflict(key, row, program, current, true); code != replicatedstate.MutationValidationAccept {
+				if _, _, code := v.MaterializeConflict(key, row, program, current, true, nil); code != replicatedstate.MutationValidationAccept {
 					b.Fatal(code)
 				}
 			}
@@ -471,7 +471,7 @@ func TestReplicatedConflictPreservesParameterTypes(t *testing.T) {
 	if err != nil || len(decoded) != 1 || decoded[0] != query.ParameterTypeBool {
 		t.Fatalf("types=%v err=%v", decoded, err)
 	}
-	got, _, code := v.MaterializeConflict(key, row, program, current, true)
+	got, _, code := v.MaterializeConflict(key, row, program, current, true, nil)
 	if code != replicatedstate.MutationValidationAccept || !bytes.Contains(got, []byte(`"active":false`)) {
 		t.Fatalf("typed result=%s code=%v", got, code)
 	}
@@ -532,7 +532,11 @@ func TestReplicatedConflictUpdateSetDefault(t *testing.T) {
 		t.Fatal("ReplicatedConflictProgram rejected ON CONFLICT DO UPDATE SET col = DEFAULT")
 	}
 	candidate := []byte(`{"active":false,"city":"Porto","id":"employee-0001","name":"Candidate","score":1,"team":"Ops"}`)
-	payload, err := EncodeReplicatedConflictValue(candidate, parsed.Insert.OnConflictUpdate, []any{nil}, nil)
+	action, err := BindConflictDefaults(parsed.Insert.OnConflictUpdate, &ClusterTableConstraints{meta: v.meta}, 4096, ExprEnv{})
+	if err != nil {
+		t.Fatalf("BindConflictDefaults: %v", err)
+	}
+	payload, err := EncodeReplicatedConflictValue(candidate, action, []any{nil}, nil)
 	if err != nil {
 		t.Fatalf("EncodeReplicatedConflictValue: %v", err)
 	}
@@ -540,7 +544,7 @@ func TestReplicatedConflictUpdateSetDefault(t *testing.T) {
 	if !ok {
 		t.Fatal("OpenConflictValue failed")
 	}
-	got, matched, code := v.MaterializeConflict(key, row, program, current, true)
+	got, matched, code := v.MaterializeConflict(key, row, program, current, true, nil)
 	if code != replicatedstate.MutationValidationAccept || !matched {
 		t.Fatalf("MaterializeConflict code=%v matched=%v got=%s", code, matched, got)
 	}

@@ -988,6 +988,9 @@ func (d *database) createTableLockedContextJob(
 		Storage:     storage,
 		Columnar:    columnar,
 	}
+	if err := meta.validateRules(); err != nil {
+		return nil, err
+	}
 	if ct := statement.Tree().CreateTable; ct != nil {
 		fkDefs := collectCreateTableForeignKeys(ct)
 		if len(fkDefs) > 0 {

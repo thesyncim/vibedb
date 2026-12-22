@@ -477,7 +477,8 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 		return newError(sqlstateInvalidParameterValue, err.Error())
 	case errors.Is(err, query.ErrSetTreeArity):
 		return newError(sqlstateSyntaxError, err.Error())
-	case errors.Is(err, query.ErrSQLViewCycle):
+	case errors.Is(err, query.ErrSQLViewCycle),
+		errors.Is(err, sqldriver.ErrNotImmutable):
 		return newError(sqlstateInvalidObjectDefinition, err.Error())
 	case errors.Is(err, query.ErrSQLViewColumnArity),
 		errors.Is(err, sqldriver.ErrInvalidTableDefinition):

@@ -58,7 +58,7 @@ func collectWriteSet(writes distributedtxn.WriteSet) ([]distributedtxn.WriteInte
 	intents := make([]distributedtxn.WriteIntent, 0, writes.Len())
 	err := writes.Range(func(w distributedtxn.WriteIntent) error {
 		intents = append(intents, distributedtxn.WriteIntent{
-			Op: w.Op, Key: bytes.Clone(w.Key), Value: bytes.Clone(w.Value),
+			Op: w.Op, Key: bytes.Clone(w.Key), Value: bytes.Clone(w.Value), Times: cloneStatementTimes(w.Times),
 		})
 		return nil
 	})
@@ -77,11 +77,17 @@ func (c *intentChunk) add(w distributedtxn.WriteIntent) {
 	c.arena = append(c.arena, w.Value...)
 	keyEnd := start + len(w.Key)
 	end := len(c.arena)
+	var times *hlc.StatementTimes
+	if w.Times != nil {
+		c.arena = append(c.arena, w.Times[:]...)
+		times = (*hlc.StatementTimes)(c.arena[end:])
+	}
 	// The arena may move while the chunk fills; slices are rebuilt below.
 	c.intents = append(c.intents, distributedtxn.WriteIntent{
 		Op:    w.Op,
 		Key:   c.arena[start:keyEnd:keyEnd],
 		Value: c.arena[keyEnd:end:end],
+		Times: times,
 	})
 }
 
@@ -93,6 +99,10 @@ func (c *intentChunk) seal() {
 		c.intents[i].Key = c.arena[off : off+k : off+k]
 		c.intents[i].Value = c.arena[off+k : off+k+v : off+k+v]
 		off += k + v
+		if c.intents[i].Times != nil {
+			c.intents[i].Times = (*hlc.StatementTimes)(c.arena[off:])
+			off += hlc.StatementTimesBytes
+		}
 	}
 }
 

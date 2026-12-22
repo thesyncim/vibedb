@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"hash/crc32"
 	"slices"
 	"unsafe"
@@ -328,6 +329,17 @@ func (kind MutationKind) carriesCompare() bool {
 	return kind.compareOnly() || kind == MutationPutDigestEqual
 }
 
+// StoresRow reports a kind that stores a row, and so may carry its
+// statement's times.
+func (kind MutationKind) StoresRow() bool {
+	switch kind {
+	case MutationPut, MutationPutAbsentOrEqual, MutationPutAbsent, MutationPutPresent,
+		MutationPutIfAbsent, MutationPutConflict, MutationPutDigestEqual, MutationJSONInt64Delta:
+		return true
+	}
+	return false
+}
+
 // Mutation is one caller-owned command mutation. Key and Value are borrowed
 // only for AppendCommand. Its ordinal is part of the command's identity:
 // order and duplicate keys are preserved exactly and are never normalized.
@@ -335,6 +347,10 @@ type Mutation struct {
 	Kind  MutationKind
 	Key   []byte
 	Value []byte
+	// Times are the writing statement's times. They are set, and cost
+	// hlc.StatementTimesBytes on the wire, only for a row whose table has a
+	// rule that reads the clock; a replica refuses such a row without them.
+	Times *hlc.StatementTimes
 
 	// ExpectedValueLength and ExpectedValueDigest are populated only by the
 	// digest-equal mutations, including MutationCheckDigestEqual. The closed compare operation makes stale deletes

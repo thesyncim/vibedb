@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"time"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
@@ -69,6 +71,11 @@ func ValidateReplicatedConflictAction(info TableInfo, action *sqlast.InsertConfl
 		})
 	}
 	if err := validateUpsertConflictAction(info.Name, info.Name, meta, action); err != nil {
+		return err
+	}
+	// A DEFAULT is bound per statement, by BindConflictDefaults.
+	action, err := BindConflictDefaults(action, nil, 0, ExprEnv{})
+	if err != nil {
 		return err
 	}
 	template, _, err := encodeConflictTemplate(action, nil)
@@ -289,8 +296,8 @@ func (v *replicatedSQLMutationValidator) conflictPlan(template []byte) (*replica
 // evaluation happens only after an existing row passes its condition. Every
 // RHS sees the same preimage; a skipped condition returns current and false.
 // The state machine independently validates/fences the final canonical document.
-func (v *replicatedSQLMutationValidator) MaterializeConflict(key, candidate, program, current []byte, found bool) ([]byte, bool, replicatedstate.MutationValidation) {
-	if validation := v.ValidatePut(key, candidate); validation != replicatedstate.MutationValidationAccept {
+func (v *replicatedSQLMutationValidator) MaterializeConflict(key, candidate, program, current []byte, found bool, times *hlc.StatementTimes) ([]byte, bool, replicatedstate.MutationValidation) {
+	if validation := v.ValidatePutAt(key, candidate, times); validation != replicatedstate.MutationValidationAccept {
 		return nil, false, validation
 	}
 	template, bindings, err := openConflictProgram(program)
@@ -315,7 +322,15 @@ func (v *replicatedSQLMutationValidator) MaterializeConflict(key, candidate, pro
 		}
 		return candidate, true, replicatedstate.MutationValidationAccept
 	}
-	value, matched, err := materializeConflictUpdateWithMeta(plan.statement, &plan.exec, current, candidate, plan.args, v.maxDocumentBytes, v.meta, ExprEnv{})
+	env := replayEnv(times)
+	env.bind(&plan.exec.Options)
+	value, matched, err := materializeConflictUpdateWithMeta(plan.statement, &plan.exec, current, candidate, plan.args, v.maxDocumentBytes, v.meta, env)
+	if err == nil && matched && v.meta != nil && v.meta.typedInputReadsClock() {
+		if times == nil {
+			return nil, false, replicatedstate.MutationValidationInvalid
+		}
+		value, err = coerceTypedColumnsAt(value, v.meta, v.maxDocumentBytes, time.UnixMicro(times.Transaction()).UTC())
+	}
 	if err == nil && matched && v.meta != nil {
 		value, err = applyGeneratedColumns(value, v.meta, v.maxDocumentBytes, false)
 	}

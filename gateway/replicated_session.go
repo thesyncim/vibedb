@@ -1596,7 +1596,11 @@ func nativeCommandFingerprint(command replication.Command) replication.Digest {
 		binary.LittleEndian.PutUint64(scalar[:], uint64(len(batch.Mutations)))
 		_, _ = hasher.Write(scalar[:])
 		for _, mutation := range batch.Mutations {
-			binary.LittleEndian.PutUint64(scalar[:], uint64(mutation.Kind))
+			kind := uint64(mutation.Kind)
+			if mutation.Times != nil {
+				kind |= 1 << 8
+			}
+			binary.LittleEndian.PutUint64(scalar[:], kind)
 			_, _ = hasher.Write(scalar[:])
 			binary.LittleEndian.PutUint64(scalar[:], uint64(len(mutation.Key)))
 			_, _ = hasher.Write(scalar[:])
@@ -1607,6 +1611,9 @@ func nativeCommandFingerprint(command replication.Command) replication.Digest {
 			binary.LittleEndian.PutUint64(scalar[:], mutation.ExpectedValueLength)
 			_, _ = hasher.Write(scalar[:])
 			_, _ = hasher.Write(mutation.ExpectedValueDigest[:])
+			if mutation.Times != nil {
+				_, _ = hasher.Write(mutation.Times[:])
+			}
 		}
 	}
 	var result replication.Digest
@@ -1709,7 +1716,11 @@ func nativeCommandViewFingerprint(command replication.CommandView) replication.D
 		mutations := batch.Mutations()
 		for mutations.Next() {
 			mutation := mutations.Mutation()
-			binary.LittleEndian.PutUint64(scalar[:], uint64(mutation.Kind))
+			kind := uint64(mutation.Kind)
+			if mutation.Times != nil {
+				kind |= 1 << 8
+			}
+			binary.LittleEndian.PutUint64(scalar[:], kind)
 			_, _ = hasher.Write(scalar[:])
 			binary.LittleEndian.PutUint64(scalar[:], uint64(len(mutation.Key)))
 			_, _ = hasher.Write(scalar[:])
@@ -1720,6 +1731,9 @@ func nativeCommandViewFingerprint(command replication.CommandView) replication.D
 			binary.LittleEndian.PutUint64(scalar[:], mutation.ExpectedValueLength)
 			_, _ = hasher.Write(scalar[:])
 			_, _ = hasher.Write(mutation.ExpectedValueDigest[:])
+			if mutation.Times != nil {
+				_, _ = hasher.Write(mutation.Times[:])
+			}
 		}
 	}
 	var result replication.Digest

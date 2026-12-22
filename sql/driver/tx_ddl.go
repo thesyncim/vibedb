@@ -939,6 +939,9 @@ func (t *tx) stageCreateTable(
 		CheckNames:  checkNames,
 		Columnar:    columnar,
 	}
+	if err := meta.validateRules(); err != nil {
+		return nil, err
+	}
 	if ct := statement.Tree().CreateTable; ct != nil {
 		fkDefs := collectCreateTableForeignKeys(ct)
 		if len(fkDefs) > 0 {
@@ -1535,6 +1538,9 @@ func (t *tx) stageAlterTable(
 			if col.CheckSQL != "" {
 				nextMeta.addCheckConstraint(col.CheckName, col.CheckSQL)
 			}
+			if err := nextMeta.validateRules(); err != nil {
+				return nil, err
+			}
 			if col.ForeignKey != nil {
 				fk, fkErr := buildShadowForeignKeyMeta(definition.Table, nextMeta, *col.ForeignKey, nextMeta.ForeignKeys, effTables)
 				if fkErr != nil {
@@ -1827,7 +1833,9 @@ func (t *tx) stageAlterTable(
 				nextMeta.ForeignKeys = append(nextMeta.ForeignKeys, fk)
 			} else if alt.Column.CheckSQL != "" {
 				nextMeta.addCheckConstraint(alt.NewName, alt.Column.CheckSQL)
-				nextMeta.invalidateCompiledConstraints()
+				if err := nextMeta.validateRules(); err != nil {
+					return nil, err
+				}
 				if err := visitVisibleTxRows(state, func(_ string, doc []byte) error {
 					return validateCheckConstraints(nextMeta, doc, t.conn.sqlClock())
 				}); err != nil {
