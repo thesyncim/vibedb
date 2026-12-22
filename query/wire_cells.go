@@ -2,6 +2,7 @@ package query
 
 import (
 	"math"
+	"unsafe"
 
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -51,3 +52,44 @@ func (c Cell) CleanSpelling() ([]byte, bool) {
 	}
 	return nil, false
 }
+
+// CleanStringSpelling is [Cell.CleanSpelling] for a loop over borrowed cells:
+// it returns nil unless c is a string whose spelling has no escape sequence.
+// It may also return nil for an empty string.
+func CleanStringSpelling(c *Cell) []byte {
+	if c.kind != TypeString || len(c.raw) < 2 || len(c.text) != len(c.raw)-2 ||
+		unsafe.StringData(c.text) != &c.raw[1] || c.raw[0] != '"' {
+		return nil
+	}
+	return c.raw
+}
+
+// NextRun advances c over up to limit surviving rows that are contiguous in
+// the result and returns their number, zero at the end. RunCells reads them.
+func (c *Cursor) NextRun(limit int, cancel *CancelFlag) (int, error) {
+	next, err := c.nextWithCancel(cancel)
+	if err != nil || !next {
+		return 0, err
+	}
+	n := 1
+	for n < limit && c.left != 0 && c.row < c.res.RowCount {
+		if c.st != nil && c.st.having.active && !c.st.having.keep(c.res, c.row) {
+			break
+		}
+		c.row++
+		n++
+		if c.left > 0 {
+			c.left--
+		}
+	}
+	return n, nil
+}
+
+// RunCells borrows output column col of the n rows NextRun just returned.
+func (c *Cursor) RunCells(col, n int) []Cell {
+	return c.res.Columns[col].Cells[c.cur : c.cur+n]
+}
+
+// Exhausted reports that no row follows the one the cursor is on, without
+// evaluating a pending HAVING: it may report false before the last row.
+func (c *Cursor) Exhausted() bool { return c.left == 0 || c.row >= c.res.RowCount }

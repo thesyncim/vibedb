@@ -55,22 +55,24 @@ func BenchmarkEncode(b *testing.B) {
 			b.Run(s.Name+"/"+mode.name, func(b *testing.B) {
 				enc := NewEncoder(s.Cols, mode.opts)
 				buf := make([]byte, 0, 4<<20)
+				columns := make([][]query.Cell, s.Cols)
 				for _, row := range rows {
 					for c, cell := range row {
-						enc.AppendCell(c, cell)
+						columns[c] = append(columns[c], cell)
 					}
-					enc.EndRow()
 				}
-				buf = enc.AppendBatch(buf[:0])
+				encode := func() {
+					for c, cells := range columns {
+						enc.AppendColumn(c, cells)
+					}
+					enc.EndRows(len(rows))
+					buf = enc.AppendBatch(buf[:0])
+				}
+				encode()
+				encode()
 				startTimer(b)
 				for range b.N {
-					for _, row := range rows {
-						for c, cell := range row {
-							enc.AppendCell(c, cell)
-						}
-						enc.EndRow()
-					}
-					buf = enc.AppendBatch(buf[:0])
+					encode()
 				}
 				reportRows(b, len(buf))
 			})

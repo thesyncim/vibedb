@@ -1,0 +1,119 @@
+package colwire
+
+import (
+	"errors"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/query"
+)
+
+// ErrStreamBytes reports a stream that would exceed StreamOptions.MaxBytes.
+var ErrStreamBytes = errors.New("colwire: stream exceeds its byte limit")
+
+// defaultStreamBatchRows is where a stream closes a batch by default.
+const defaultStreamBatchRows = 4096
+
+// StreamOptions configures a StreamWriter.
+type StreamOptions struct {
+	Options
+	// BatchRows closes a batch once it holds at least this many rows; zero
+	// selects 4096. A batch can exceed it by one stored leaf.
+	BatchRows int
+	// MaxBytes, when positive, refuses a result whose estimated size before
+	// compression is larger. The estimate is an upper bound, 10 bytes for an
+	// integer and 12 for a decimal of any length, so it bounds the stream and
+	// also what a reader must hold: a constant column of any length encodes to
+	// a few bytes. A result of one row is held to its encoded size.
+	MaxBytes int
+}
+
+// StreamWriter appends a result to one buffer as consecutive batches. It is
+// the sink a shard's scan writes into, and takes cells for every other plan.
+type StreamWriter struct {
+	enc  *Encoder
+	opts StreamOptions
+	dst  []byte
+	rows int
+	size int // uncompressed bytes of the closed batches
+}
+
+// NewStreamWriter returns a writer for results of columns columns.
+func NewStreamWriter(columns int, opts StreamOptions) *StreamWriter {
+	if opts.BatchRows <= 0 {
+		opts.BatchRows = defaultStreamBatchRows
+	}
+	return &StreamWriter{enc: NewEncoder(columns, opts.Options), opts: opts}
+}
+
+// Reset starts a new result appended to dst.
+func (w *StreamWriter) Reset(columns int, dst []byte) {
+	w.enc.Reset(columns)
+	w.dst, w.rows, w.size = dst, 0, 0
+}
+
+// Rows reports the rows written since Reset.
+func (w *StreamWriter) Rows() int { return w.rows + w.enc.Rows() }
+
+func (w *StreamWriter) endRows() error {
+	if w.opts.MaxBytes > 0 && w.enc.Bound() > w.opts.MaxBytes-w.size {
+		return ErrStreamBytes
+	}
+	if w.enc.Rows() >= w.opts.BatchRows {
+		w.flush()
+	}
+	return nil
+}
+
+func (w *StreamWriter) flush() {
+	w.rows += w.enc.Rows()
+	w.size += w.enc.Bound()
+	w.dst = w.enc.AppendBatch(w.dst)
+}
+
+// AppendBlocks implements [query.ColumnSink].
+func (w *StreamWriter) AppendBlocks(rows int, blocks []storeio.ColumnBlock, outputs []int) error {
+	w.enc.AppendBlocks(rows, blocks, outputs)
+	return w.endRows()
+}
+
+// AppendSpellings implements [query.ColumnSink].
+func (w *StreamWriter) AppendSpellings(values [][]byte, outputs []int) error {
+	w.enc.AppendSpellings(values, outputs)
+	return w.endRows()
+}
+
+// AppendCursor adds every remaining row of cursor.
+func (w *StreamWriter) AppendCursor(cursor *query.Cursor, cancel *query.CancelFlag) error {
+	for {
+		n, err := cursor.NextRun(w.opts.BatchRows-w.enc.Rows(), cancel)
+		if err != nil || n == 0 {
+			return err
+		}
+		if n == 1 && w.enc.Rows() == 0 && cursor.Exhausted() {
+			at := len(w.dst)
+			w.dst = w.enc.appendRowBatch(w.dst, cursor)
+			w.rows++
+			w.size += len(w.dst) - at
+			if w.opts.MaxBytes > 0 && w.size > w.opts.MaxBytes {
+				return ErrStreamBytes
+			}
+			return nil
+		}
+		for col := range w.enc.Columns() {
+			w.enc.AppendColumn(col, cursor.RunCells(col, n))
+		}
+		w.enc.EndRows(n)
+		if err := w.endRows(); err != nil {
+			return err
+		}
+	}
+}
+
+// Finish closes the last batch and returns the buffer. A result always has at
+// least one batch, so an empty one still carries its column count.
+func (w *StreamWriter) Finish() []byte {
+	if w.enc.Rows() != 0 || w.rows == 0 {
+		w.flush()
+	}
+	return w.dst
+}

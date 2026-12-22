@@ -191,7 +191,11 @@ func (v *View) JSON() *JSONColumn {
 func (v *View) Rows() int { return v.rows }
 
 // reset clears v for a new batch of rows, keeping its buffers.
-func (v *View) reset(rows int) { *v = View{rows: rows, cells: v.cells[:0], json: v.json} }
+func (v *View) reset(rows int) {
+	cells, json := v.cells[:0], v.json
+	*v = View{}
+	v.rows, v.cells, v.json = rows, cells, json
+}
 
 // release drops every reference into the batch, keeping buffers.
 func (v *View) release() {
@@ -659,6 +663,19 @@ func (d *Decoder) buildCells(v *View, cells []query.Cell) error {
 			d.kind = make([]query.Cell, nonNull)
 		}
 		out = d.kind[:nonNull]
+	}
+	if direct && v.rows == 1 {
+		switch v.mask {
+		case 1 << kindInt:
+			out[0] = query.Int64Cell(v.ints[0])
+			return nil
+		case 1 << kindDecimal:
+			d.decimalCells(v, out)
+			return nil
+		case 1 << kindString:
+			d.stringCells(&v.strs, out)
+			return nil
+		}
 	}
 	var starts [kindCount]int
 	at := 0

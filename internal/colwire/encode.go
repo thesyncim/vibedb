@@ -53,8 +53,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
-	"hash/maphash"
 	"math/bits"
+	"math/rand/v2"
 
 	"github.com/pierrec/lz4/v4"
 	"github.com/thesyncim/vibedb/query"
@@ -125,6 +125,11 @@ type colBuilder struct {
 	strData   []byte // '"' s0 '"' s1 '"' ...
 	strMinLen int
 	strMaxLen int
+	strHeld   uint8   // how string values are held: strHeld*
+	strRepeat bool    // the previous batch's strings were best as a dictionary
+	strCodes  []int64 // dictionary codes or template digits when not plain
+	dict      strDictionary
+	tmpl      digitTemplate
 	spellLens []int64
 	spellData []byte
 	node      *jsonNode // object and array values
@@ -160,8 +165,11 @@ func (b *colBuilder) noteSlow(k uint8) {
 }
 
 func (b *colBuilder) reset() {
+	if b.nullCount+b.nonNull == 0 && len(b.strData) == 1 {
+		return // already empty
+	}
 	b.nonNull = 0
-	clear(b.nulls)
+	b.nulls = b.nulls[:0]
 	b.nullCount = 0
 	b.mask = 0
 	b.kinds = b.kinds[:0]
@@ -173,6 +181,8 @@ func (b *colBuilder) reset() {
 	b.strData = append(b.strData[:0], '"')
 	b.strMinLen = 1 << 30
 	b.strMaxLen = 0
+	b.strHeld = strHeldPlain
+	b.strCodes = b.strCodes[:0]
 	b.spellLens = b.spellLens[:0]
 	b.spellData = b.spellData[:0]
 	if b.node != nil {
@@ -208,7 +218,8 @@ type Encoder struct {
 	codesPlan    vecPlan
 	lz4          lz4.Compressor
 	lz4Buf       []byte
-	seed         maphash.Seed
+	seed         uint64
+	remap        []int64
 	shredder     shredder
 	marks        []nodeMark
 	invested     int // catalog bytes the reader keeps from this column
@@ -217,7 +228,7 @@ type Encoder struct {
 
 // NewEncoder returns an encoder for batches of columns columns.
 func NewEncoder(columns int, opts Options) *Encoder {
-	e := &Encoder{opts: opts, seed: maphash.MakeSeed()}
+	e := &Encoder{opts: opts, seed: rand.Uint64() | 1}
 	e.Reset(columns)
 	return e
 }
@@ -388,6 +399,9 @@ func (e *Encoder) addSpelling(b *colBuilder, raw []byte) {
 
 // addString adds a string whose spelling raw has no escape sequence.
 func (e *Encoder) addString(b *colBuilder, raw []byte) {
+	if b.strHeld != strHeldPlain {
+		b.flattenStrings()
+	}
 	b.note(kindString)
 	n := len(raw) - 2
 	b.strLens = append(b.strLens, int64(n))
@@ -445,8 +459,19 @@ func parseDecimal(raw []byte) (int64, int, bool) {
 		return 0, 0, false
 	}
 	var u uint64
-	digits := 0
 	dot := -1
+	if len(raw) <= maxDecimalDigits+1 {
+		for ; i < len(raw); i++ {
+			if d := raw[i] - '0'; d <= 9 {
+				u = u*10 + uint64(d)
+			} else if raw[i] == '.' && dot < 0 {
+				dot = i
+			} else {
+				return 0, 0, false
+			}
+		}
+	}
+	digits := 0
 	for ; i < len(raw); i++ {
 		c := raw[i]
 		if d := c - '0'; d <= 9 {
@@ -529,7 +554,9 @@ func (e *Encoder) appendColumn(dst []byte, b *colBuilder, rows int) []byte {
 		dst = e.appendVec(dst, b.scales)
 		dst = e.appendVec(dst, b.mantissas)
 	}
-	if len(b.strLens) != 0 {
+	if len(b.strCodes) != 0 {
+		dst = e.appendHeldStrings(dst, b)
+	} else if len(b.strLens) != 0 {
 		dst = e.appendStrings(dst, b)
 	}
 	if len(b.spellLens) != 0 {
@@ -575,6 +602,12 @@ func storedSectionSize(n int) int { return 1 + n }
 // layouts for the column's strings.
 func (e *Encoder) appendStrings(dst []byte, b *colBuilder) []byte {
 	count := len(b.strLens)
+	if count < 4 {
+		// Too few to repeat or share a pattern.
+		dst = append(dst, strPlain)
+		dst = e.appendVec(dst, b.strLens)
+		return e.appendSection(dst, b.strData)
+	}
 	lensPlan := e.planVec(b.strLens)
 	plain := 1 + lensPlan.size + storedSectionSize(len(b.strData))
 	best, mode := plain, strPlain
@@ -587,6 +620,7 @@ func (e *Encoder) appendStrings(dst []byte, b *colBuilder) []byte {
 	if dictOK && dictSize < best {
 		mode = strDict
 	}
+	b.strRepeat = mode == strDict
 	switch mode {
 	case strTemplate:
 		return e.appendTemplate(dst, b)
@@ -603,14 +637,38 @@ func (e *Encoder) appendStrings(dst []byte, b *colBuilder) []byte {
 	}
 }
 
+// appendHeldStrings writes strings that arrived as codes. A dictionary whose
+// entries mostly appear once goes through the general size comparison.
+func (e *Encoder) appendHeldStrings(dst []byte, b *colBuilder) []byte {
+	if b.strHeld == strHeldDigits {
+		t := &b.tmpl
+		if t.fixed != 0 || t.scale != 1 {
+			for i, v := range b.strCodes {
+				b.strCodes[i] = v*t.scale + t.fixed
+			}
+		}
+		dst = append(dst, strTemplate, byte(len(t.text)))
+		dst = append(dst, t.text...)
+		dst = append(dst, 1, byte(t.digits))
+		return e.appendVec(dst, b.strCodes)
+	}
+	if 4*len(b.dict.lens) > 3*len(b.strCodes) {
+		b.strRepeat = false
+		b.flattenStrings()
+		return e.appendStrings(dst, b)
+	}
+	dst = append(dst, strDict)
+	dst = binary.AppendUvarint(dst, uint64(len(b.dict.lens)))
+	dst = e.appendVec(dst, b.dict.lens)
+	dst = e.appendSection(dst, b.dict.data)
+	return e.appendVec(dst, b.strCodes)
+}
+
 // buildDict fills e.dictLens, e.dictData, and e.codes and reports the
 // dictionary layout's size. It gives up once the dictionary cannot beat
 // limit bytes or a sample shows the strings rarely repeat.
 func (e *Encoder) buildDict(b *colBuilder, limit int) (int, bool) {
 	count := len(b.strLens)
-	if count < 4 {
-		return 0, false
-	}
 	slots := 1 << bits.Len(uint(count*2))
 	if cap(e.table) < slots {
 		e.table = make([]uint32, slots)
@@ -632,7 +690,7 @@ func (e *Encoder) buildDict(b *colBuilder, limit int) (int, bool) {
 	for i, l := range b.strLens {
 		s := data[pos : pos+int(l)]
 		pos += int(l) + 1
-		h := uint32(maphash.Bytes(e.seed, s))
+		h := uint32(hashBytes(s, e.seed))
 		slot := h & mask
 		for {
 			idx := table[slot]
@@ -695,44 +753,38 @@ func (e *Encoder) buildTemplate(b *colBuilder) (int, bool) {
 		e.chunks = append(e.chunks, nil)
 		e.chunkPlans = append(e.chunkPlans, vecPlan{})
 	}
+	stride := width + 1
+	if !matchTemplate(data[1:], tmpl, stride, count) {
+		return 0, false
+	}
 	for c := 0; c < nchunks; c++ {
 		if cap(e.chunks[c]) < count {
 			e.chunks[c] = make([]int64, count)
 		}
 		e.chunks[c] = e.chunks[c][:count]
-	}
-	var litPos [maxTemplateLen]uint8
-	nl := 0
-	for p := 0; p < width; p++ {
-		if tmpl[p]-'0' > 9 {
-			litPos[nl] = uint8(p)
-			nl++
-		}
-	}
-	lits := litPos[:nl]
-	digs := digitPos[:nd]
-	var digits [maxTemplateLen + 8]byte
-	stride := width + 1
-	for i := 0; i < count; i++ {
-		s := data[1+i*stride : 1+i*stride+width]
-		for _, p := range lits {
-			if s[p] != tmpl[p] {
-				return 0, false
+		// Adjacent digits are read two at a time.
+		digs := digitPos[c*templateChunk : min(nd, (c+1)*templateChunk)]
+		var steps [templateChunk]digitStep
+		n := 0
+		for j := 0; j < len(digs); j++ {
+			steps[n] = digitStep{at: int(digs[j])}
+			if j+1 < len(digs) && digs[j+1] == digs[j]+1 {
+				steps[n].pair = true
+				j++
 			}
+			n++
 		}
-		var bad byte
-		for j, p := range digs {
-			d := s[p] - '0'
-			if d > 9 {
-				bad = 1
+		for i := range e.chunks[c] {
+			s := data[1+i*stride:][:width]
+			v := int64(0)
+			for _, step := range steps[:n] {
+				if step.pair {
+					v = v*100 + int64(s[step.at])*10 + int64(s[step.at+1]) - '0'*11
+				} else {
+					v = v*10 + int64(s[step.at]) - '0'
+				}
 			}
-			digits[j] = d
-		}
-		if bad != 0 {
-			return 0, false
-		}
-		for c := 0; c < nchunks; c++ {
-			e.chunks[c][i] = parseDigits(digits[c*templateChunk : min(nd, (c+1)*templateChunk)])
+			e.chunks[c][i] = v
 		}
 	}
 	size := 3 + width
@@ -743,22 +795,61 @@ func (e *Encoder) buildTemplate(b *colBuilder) (int, bool) {
 	return size, true
 }
 
-// parseDigits reads digit values (0-9, most significant first) as one
-// integer, eight at a time.
-func parseDigits(d []byte) int64 {
-	var v uint64
-	for len(d) >= 8 {
-		w := binary.LittleEndian.Uint64(d)
-		w = (w*10 + w>>8) & 0x00FF00FF00FF00FF
-		w = (w*100 + w>>16) & 0x0000FFFF0000FFFF
-		w = (w*10000 + w>>32) & 0xFFFFFFFF
-		v = v*100000000 + w
-		d = d[8:]
+type digitStep struct {
+	at   int
+	pair bool
+}
+
+// matchTemplate reports whether each of count strings, stride bytes apart in
+// data, equals tmpl everywhere but at tmpl's digits, where it has digits too.
+func matchTemplate(data, tmpl []byte, stride, count int) bool {
+	width := len(tmpl)
+	if width < 8 {
+		for i := range count {
+			s := data[i*stride:][:width]
+			for p, c := range tmpl {
+				if c-'0' <= 9 && s[p]-'0' > 9 || c-'0' > 9 && s[p] != c {
+					return false
+				}
+			}
+		}
+		return true
 	}
-	for _, x := range d {
-		v = v*10 + uint64(x)
+	// Eight bytes at a time, the last word overlapping its predecessor.
+	type word struct {
+		at                      int
+		text, literals, numbers uint64
 	}
-	return int64(v)
+	var words [(maxTemplateLen + 7) / 8]word
+	n := 0
+	for at := 0; at < width; at += 8 {
+		w := &words[n]
+		n++
+		w.at = min(at, width-8)
+		w.text = binary.LittleEndian.Uint64(tmpl[w.at:])
+		for p := range 8 {
+			if tmpl[w.at+p]-'0' <= 9 {
+				w.numbers |= 0x80 << (8 * p)
+			} else {
+				w.literals |= 0xFF << (8 * p)
+			}
+		}
+	}
+	for i := range count {
+		s := data[i*stride:][:width]
+		bad := uint64(0)
+		for j := range words[:n] {
+			w := &words[j]
+			x := binary.LittleEndian.Uint64(s[w.at:])
+			d := x ^ 0x3030303030303030
+			// A digit leaves d's byte below 10, so adding 0x76 cannot reach 0x80.
+			bad |= (x^w.text)&w.literals | (d&0x7F7F7F7F7F7F7F7F+0x7676767676767676|d)&w.numbers
+		}
+		if bad != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (e *Encoder) appendTemplate(dst []byte, b *colBuilder) []byte {
@@ -780,4 +871,31 @@ func (e *Encoder) appendTemplate(dst []byte, b *colBuilder) []byte {
 		dst = e.appendPlanned(dst, e.chunks[c], &e.chunkPlans[c])
 	}
 	return dst
+}
+
+// hashBytes is a seeded multiply-xor hash for dictionary probing; equal
+// strings are confirmed by comparison, so it trades quality for speed. The
+// per-encoder seed keeps crafted values from forcing long probe chains.
+func hashBytes(s []byte, seed uint64) uint64 {
+	const m = 0x9E3779B97F4A7C15
+	n := len(s)
+	h := seed ^ uint64(n)*m
+	switch {
+	case n > 16:
+		for i := 0; i+8 < n; i += 8 {
+			h = (h ^ binary.LittleEndian.Uint64(s[i:])) * m
+			h ^= h >> 29
+		}
+		h = (h ^ binary.LittleEndian.Uint64(s[n-8:])) * m
+	case n >= 8:
+		h = (h ^ binary.LittleEndian.Uint64(s)) * m
+		h = (h ^ h>>29 ^ binary.LittleEndian.Uint64(s[n-8:])) * m
+	case n >= 4:
+		h = (h ^ uint64(binary.LittleEndian.Uint32(s))<<32 ^ uint64(binary.LittleEndian.Uint32(s[n-4:]))) * m
+	case n > 0:
+		h = (h ^ uint64(s[0]) ^ uint64(s[n/2])<<8 ^ uint64(s[n-1])<<16) * m
+	}
+	h ^= h >> 32
+	h *= m
+	return h ^ h>>29
 }
