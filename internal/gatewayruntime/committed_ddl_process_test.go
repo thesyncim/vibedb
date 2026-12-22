@@ -97,7 +97,7 @@ func TestCreateTableWithFrozenNodeReportsWhatHappened(t *testing.T) {
 	t.Logf("results by SQLSTATE: %v", seen)
 
 	// The other two nodes hold a quorum of every group.
-	if result := client.run(t, `INSERT INTO healthy VALUES (1)`); result.sqlstate != "" {
+	if result := client.run(t, `INSERT INTO healthy (id) VALUES (1)`); result.sqlstate != "" {
 		t.Errorf("INSERT with one node gone for good: %s", result)
 	}
 }
