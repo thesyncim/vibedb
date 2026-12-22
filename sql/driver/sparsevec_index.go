@@ -715,7 +715,8 @@ func (p *sparseQueryPlan) release() {
 }
 
 func compileSparseQueryPlan(src string, sel *sqlast.SelectStmt) *sparseQueryPlan {
-	if sel == nil || len(sel.From) != 1 || sel.Limit == nil || len(sel.OrderBy) == 0 || sel.OrderBy[0].Desc {
+	if sel == nil || len(sel.From) != 1 || sel.Limit == nil || len(sel.OrderBy) == 0 || sel.OrderBy[0].Desc ||
+		sel.OrderBy[0].Nulls == sqlast.WindowNullsFirst {
 		return nil
 	}
 	expr := unwrapScalarCast(sel.OrderBy[0].Scalar)
@@ -965,9 +966,10 @@ func (c *conn) sparseQuerySource(
 		entry.mu.RUnlock()
 		return query.Source{}, false, nil
 	}
-	// If fewer than searchK non-zero hits matched and table has additional rows
-	// (e.g. orthogonal/zero dot-product docs), fall back so SQL LIMIT K is exact.
-	if len(hits) < searchK && int(snap.Len()) > len(hits) && plan.filterStmt == nil {
+	// The index returns only rows with a nonzero product. Rows with a zero
+	// product come before negative ones and rows without a vector after them
+	// all, so scan the table when either kind can be among the first K.
+	if int(snap.Len()) > len(hits) && (len(hits) < searchK || hits[len(hits)-1].Score <= 0) {
 		entry.mu.RUnlock()
 		return query.Source{}, false, nil
 	}

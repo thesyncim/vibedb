@@ -1449,6 +1449,7 @@ type hnswQueryPlan struct {
 	tableName       string
 	colPath         string
 	metric          hnsw.Metric
+	nullsFirst      bool // NULL distances sort first, and the index has no NULL vectors
 	constVec        []float32
 	vecParamOrdinal int // -1 when constVec is used
 	constLimit      int
@@ -1840,6 +1841,7 @@ func compileHNSWQueryPlan(src string, sel *sqlast.SelectStmt) *hnswQueryPlan {
 		tableName:       sel.From[0].Name,
 		colPath:         colPath,
 		metric:          metric,
+		nullsFirst:      sel.OrderBy[0].Desc && sel.OrderBy[0].Nulls == sqlast.WindowNullsDefault,
 		vecParamOrdinal: -1,
 		limitOrdinal:    -1,
 		offsetOrdinal:   -1,
@@ -2113,6 +2115,10 @@ func (c *conn) hnswQuerySource(
 
 	indexedCount := idx.Len()
 	totalRows := int(snap.Len())
+	if plan.nullsFirst && indexedCount < totalRows {
+		entry.mu.RUnlock()
+		return query.Source{}, false, false, nil
+	}
 	ef := c.effectiveHNSWEfSearch()
 
 	var results []hnsw.SearchResult

@@ -118,12 +118,12 @@ func TestSQLUsingCoalescesGroupKeys(t *testing.T) {
 		{
 			name: "left",
 			join: "LEFT JOIN",
-			want: []string{"null,1", "1,1", "2,2", "4,1"},
+			want: []string{"1,1", "2,2", "4,1", "null,1"},
 		},
 		{
 			name: "right",
 			join: "RIGHT JOIN",
-			want: []string{"null,1", "2,2", "3,1"},
+			want: []string{"2,2", "3,1", "null,1"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

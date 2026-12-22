@@ -282,7 +282,7 @@ func TestValidatedRawSingleRowLimitsCancellationAndFallbackReuse(t *testing.T) {
 	}
 	copy(raw, original)
 
-	for _, direction := range []Direction{Asc, Desc, AscNullsLast, DescNullsFirst} {
+	for _, direction := range []Direction{Asc, Desc, AscNullsFirst, DescNullsLast} {
 		ordered := Select(Path("/id"), Path("/nullable")).Where(Cmp("/id", Eq, "a")).OrderBy("/nullable", direction).Limit(1)
 		oracle, err := ordered.Run(FromSegment(&docs))
 		if err != nil {

@@ -489,8 +489,17 @@ func refOrderKeys(q *Query, doc any) []refScalar {
 func refCompareOrder(q *Query, a, b []refScalar) int {
 	for i, o := range q.orderBy {
 		c := refCompare(a[i], b[i])
-		if o.dir == Desc {
+		if o.dir == Desc || o.dir == DescNullsLast {
 			c = -c
+		}
+		// Place NULL as each direction says, whatever refCompare makes of it.
+		aNull, bNull := a[i].kind == kindNull, b[i].kind == kindNull
+		if aNull != bNull {
+			nullFirst := o.dir == Desc || o.dir == AscNullsFirst
+			c = 1
+			if aNull == nullFirst {
+				c = -1
+			}
 		}
 		if c != 0 {
 			return c

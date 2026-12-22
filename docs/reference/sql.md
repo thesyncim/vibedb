@@ -503,6 +503,11 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
 [FOR {UPDATE | NO KEY UPDATE | SHARE | KEY SHARE} [OF table, ...] [NOWAIT | SKIP LOCKED]];
 ```
 
+`ORDER BY` puts NULL, and a field that a document doesn't have, last in
+`ASC` and first in `DESC`, as PostgreSQL does. `NULLS FIRST` and `NULLS
+LAST` override that for one key. The same rule applies inside `OVER`, in
+aggregates and in `DISTINCT ON`.
+
 ### Choose the result columns
 
 On a flat table with a declared schema, `SELECT * FROM scores` and

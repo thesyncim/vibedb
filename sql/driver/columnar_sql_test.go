@@ -849,26 +849,22 @@ func TestColumnarSQLBulkInsertTopNGroupByCountStar(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Top-N OFFSET query: %v", err)
 	}
-	var gotIDs []int64
+	// Every 2,000th amount is NULL, which DESC puts first, as in PostgreSQL.
+	var got []string
 	for rows.Next() {
 		var id int64
 		var amt sql.NullFloat64
 		if err := rows.Scan(&id, &amt); err != nil {
 			t.Fatalf("Scan Top-N: %v", err)
 		}
-		if !amt.Valid || amt.Float64 != 99.9 {
-			t.Fatalf("Top-N row id=%d amt=%+v, want 99.9", id, amt)
-		}
-		gotIDs = append(gotIDs, id)
+		got = append(got, fmt.Sprint(id, amt.Float64, amt.Valid))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
 	}
 	_ = rows.Close()
-	if len(gotIDs) != 5 {
-		t.Fatalf("Top-N OFFSET len=%d, want 5", len(gotIDs))
-	}
-	for i := 1; i < len(gotIDs); i++ {
-		if gotIDs[i] <= gotIDs[i-1] {
-			t.Fatalf("Top-N tie-breaker not ascending: %v", gotIDs)
-		}
+	if want := "[6000 0 false 8000 0 false 10000 0 false 129 99.9 true 1129 99.9 true]"; fmt.Sprint(got) != want {
+		t.Fatalf("Top-N OFFSET = %v, want %s", got, want)
 	}
 
 	// GROUP BY with composite (INT, TEXT) + NULLs + ORDER BY.

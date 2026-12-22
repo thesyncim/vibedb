@@ -1209,26 +1209,7 @@ func columnarCellAt(col *columnbatch.Column, row int, r *Result) Cell {
 
 func compareColumnarKeyVal(a, b *columnarGroupKeyVal, arenaA, arenaB []byte, dir Direction) int {
 	if a.isNull || b.isNull {
-		if a.isNull && b.isNull {
-			return 0
-		}
-		if dir >= AscNullsLast {
-			if a.isNull == (dir == DescNullsFirst) {
-				return -1
-			}
-			return 1
-		}
-		// Asc: NULLs first (-1); Desc: NULLs last (+1).
-		if a.isNull {
-			if dir == Desc {
-				return 1
-			}
-			return -1
-		}
-		if dir == Desc {
-			return -1
-		}
-		return 1
+		return compareOrderedNulls(a.isNull, b.isNull, dir)
 	}
 	var cmp int
 	switch a.typ {
@@ -1262,7 +1243,7 @@ func compareColumnarKeyVal(a, b *columnarGroupKeyVal, arenaA, arenaB []byte, dir
 	case columnbatch.TypeBytes:
 		cmp = bytes.Compare(arenaA[a.strOff:a.strOff+a.strLen], arenaB[b.strOff:b.strOff+b.strLen])
 	}
-	if dir == Desc || dir == DescNullsFirst {
+	if dir.descending() {
 		return -cmp
 	}
 	return cmp
@@ -1277,25 +1258,7 @@ func compareBatchCellToKeyVal(
 ) int {
 	aNull := col == nil || col.IsNull(row)
 	if aNull || kv.isNull {
-		if aNull && kv.isNull {
-			return 0
-		}
-		if dir >= AscNullsLast {
-			if aNull == (dir == DescNullsFirst) {
-				return -1
-			}
-			return 1
-		}
-		if aNull {
-			if dir == Desc {
-				return 1
-			}
-			return -1
-		}
-		if dir == Desc {
-			return -1
-		}
-		return 1
+		return compareOrderedNulls(aNull, kv.isNull, dir)
 	}
 	var cmp int
 	switch col.Type {
@@ -1330,7 +1293,7 @@ func compareBatchCellToKeyVal(
 	case columnbatch.TypeBytes:
 		cmp = bytes.Compare(col.Bytes(row), arena[kv.strOff:kv.strOff+kv.strLen])
 	}
-	if dir == Desc || dir == DescNullsFirst {
+	if dir.descending() {
 		return -cmp
 	}
 	return cmp
@@ -1708,7 +1671,7 @@ func (p *plan) runFileColumnarTopN(
 			switch col0.Type {
 			case columnbatch.TypeFloat64:
 				f64 := col0.F64
-				desc := dir0 == Desc || dir0 == DescNullsFirst
+				desc := dir0.descending()
 				for idx := 0; idx < active; idx++ {
 					row := idx
 					if filtered {
@@ -1747,7 +1710,7 @@ func (p *plan) runFileColumnarTopN(
 				return nil
 			case columnbatch.TypeInt64, columnbatch.TypeDecimal:
 				i64 := col0.I64
-				desc := dir0 == Desc || dir0 == DescNullsFirst
+				desc := dir0.descending()
 				for idx := 0; idx < active; idx++ {
 					row := idx
 					if filtered {
@@ -3589,31 +3552,8 @@ type compactPostEntry struct {
 	sumI64 int64
 }
 
-func compareOrderedNulls(aNull, bNull bool, dir Direction) int {
-	if aNull && bNull {
-		return 0
-	}
-	if dir >= AscNullsLast {
-		if aNull == (dir == DescNullsFirst) {
-			return -1
-		}
-		return 1
-	}
-	// Asc: NULLs first (-1); Desc: NULLs last (+1).
-	if aNull {
-		if dir == Desc {
-			return 1
-		}
-		return -1
-	}
-	if dir == Desc {
-		return -1
-	}
-	return 1
-}
-
 func applyOrderDir(cmp int, dir Direction) int {
-	if dir == Desc || dir == DescNullsFirst {
+	if dir.descending() {
 		return -cmp
 	}
 	return cmp
@@ -3892,7 +3832,7 @@ func (p *plan) materializeDenseGroupsPostOrder(
 			// Fast-reject specialization for ORDER BY SUM(f64) DESC ... LIMIT K
 			// (e.g. group_by_high_card): 99%+ of slots fail one float compare.
 			fastSumDesc := valSlot >= 0 && cols[order[0].colIdx].agg == aggSum &&
-				(order[0].dir == Desc || order[0].dir == DescNullsFirst)
+				order[0].dir.descending()
 			slots := d.f64Slots[:d.span]
 			if fastSumDesc {
 				for i := range slots {
@@ -3924,7 +3864,7 @@ func (p *plan) materializeDenseGroupsPostOrder(
 			}
 		case compactCountSumI64:
 			fastSumDesc := valSlot >= 0 && cols[order[0].colIdx].agg == aggSum &&
-				(order[0].dir == Desc || order[0].dir == DescNullsFirst)
+				order[0].dir.descending()
 			slots := d.i64Slots[:d.span]
 			if fastSumDesc {
 				for i := range slots {
@@ -4042,8 +3982,8 @@ func (p *plan) materializeDenseGroups(
 	nullFirst := false
 	if len(p.order) > 0 {
 		dir := p.order[0].dir
-		desc = dir == Desc || dir == DescNullsFirst
-		nullFirst = dir == Asc || dir == DescNullsFirst
+		desc = dir.descending()
+		nullFirst = dir.nullsFirst()
 	}
 
 	rowOut := 0
@@ -4172,7 +4112,7 @@ func (p *plan) materializeSparsePartsPostOrder(
 				}
 			case compactCountSumF64:
 				fastSumDesc := valSlot >= 0 && cols[order[0].colIdx].agg == aggSum &&
-					(order[0].dir == Desc || order[0].dir == DescNullsFirst)
+					order[0].dir.descending()
 				for _, s := range pt.f64Slots {
 					if s.count == 0 {
 						continue
@@ -4184,7 +4124,7 @@ func (p *plan) materializeSparsePartsPostOrder(
 				}
 			case compactCountSumI64:
 				fastSumDesc := valSlot >= 0 && cols[order[0].colIdx].agg == aggSum &&
-					(order[0].dir == Desc || order[0].dir == DescNullsFirst)
+					order[0].dir.descending()
 				for _, s := range pt.i64Slots {
 					if s.count == 0 {
 						continue
@@ -4366,8 +4306,8 @@ func (p *plan) materializeSparseParts(
 	sc.partOrder = order
 
 	dir := p.order[0].dir
-	desc := dir == Desc || dir == DescNullsFirst
-	nullFirst := dir == Asc || dir == DescNullsFirst
+	desc := dir.descending()
+	nullFirst := dir.nullsFirst()
 
 	keyOf := func(ref uint64) int64 {
 		pi := int(ref >> 32)

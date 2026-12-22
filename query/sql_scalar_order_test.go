@@ -66,7 +66,7 @@ func TestSQLScalarOrderByComputedAliasMixedKeysStableAndTail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for row, want := range [][2]string{{`"a"`, `4`}, {`"b"`, `2`}} {
+	for row, want := range [][2]string{{`"c"`, `4`}, {`"a"`, `4`}} {
 		if !cursor.Next() {
 			t.Fatalf("missing row %d", row)
 		}
@@ -89,7 +89,7 @@ func TestSQLScalarOrderByComputedAliasMixedKeysStableAndTail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for row, want := range []string{`"d"`, `"b"`, `"a"`, `"c"`} {
+	for row, want := range []string{`"b"`, `"a"`, `"c"`, `"d"`} {
 		if !cursor.Next() || string(cursor.Cell(0).JSON()) != want {
 			t.Fatalf("stable row %d != %s", row, want)
 		}
