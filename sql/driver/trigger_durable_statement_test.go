@@ -156,6 +156,35 @@ func TestTriggerDurableStatementRollbackZeroAlloc(t *testing.T) {
 	assertZeroAllocs(t, "durable rollback with statement audits", 1000, exec)
 }
 
+// A table without triggers pays nothing for them.
+func TestNoTriggerStatementZeroAlloc(t *testing.T) {
+	exec := prepareDurableRollback(t, "plain")
+	assertZeroAllocs(t, "durable rollback without triggers", 1000, exec)
+
+	ctx := t.Context()
+	s := NewMemorySession()
+	defer s.Close()
+	for _, q := range []string{"CREATE TABLE items(id INTEGER PRIMARY KEY, qty INTEGER)", "INSERT INTO items(id, qty) VALUES (1, 10)"} {
+		if _, err := s.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, q := range []string{"UPDATE items SET qty = 11 WHERE id = 1", "DELETE FROM items WHERE id = 9"} {
+		p, err := s.Prepare(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		exec := func() {
+			if _, err := p.Exec(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		exec()
+		assertZeroAllocs(t, q, 1000, exec)
+	}
+}
+
 func BenchmarkTriggerDurableStatementRollback(b *testing.B) {
 	for _, name := range []string{"plain", "manual", "before_after"} {
 		b.Run(name, func(b *testing.B) {

@@ -5,12 +5,12 @@ import (
 	"database/sql/driver"
 	"errors"
 
+	sqlstmt "github.com/thesyncim/vibedb/internal/stmt"
 	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
 )
 
-var errTriggerShape = &wasmFuncError{"0A000", "trigger actions require a plain INSERT, UPDATE or DELETE"}
-var errTriggerCycle = &wasmFuncError{"54001", "trigger nesting depth exceeded"}
+var errTriggerShape = sqlstmt.ErrTriggerShape
 
 const triggerMark = "\x00vibedb_trigger"
 
@@ -83,10 +83,10 @@ func (c *conn) triggerTargetLocked(m *query.DMLStatement) bool {
 // Cache the compiled insert on the owning prepared statement. Do not retain
 // row values or cancellation contexts between calls.
 type localTriggerPlan struct {
-	children   map[*ast.Statement]*transitionChild
-	aggregates *TransitionAggregates
-	// eventFrames hold the transition rows of each event of a multi-event
-	// statement (an upsert, MERGE) in fixed slots across executions.
+	children map[*ast.Statement]*transitionChild
+	// aggregates is the frame in use. eventFrames keep the transition rows of
+	// each of the statement's events apart, and warm across executions.
+	aggregates  *TransitionAggregates
 	eventFrames [3]*TransitionAggregates
 	steps       map[string]*stmt
 	ctx         context.Context
@@ -98,7 +98,7 @@ type localTriggerPlan struct {
 
 func (p *localTriggerPlan) emit(insert *ast.Statement, text string, args []any) error {
 	if scoped := p.children[insert]; scoped != nil {
-		if err := scoped.start(p.ctx); err != nil {
+		if err := scoped.stream.Start(p.ctx); err != nil {
 			return err
 		}
 		_, err := scoped.step.exec(p.ctx, args)
@@ -138,10 +138,27 @@ func (s *stmt) localTriggers() *localTriggerPlan {
 	return s.triggerPlan
 }
 
-func (s *stmt) fireLocalTrigger(ctx context.Context, meta *tableMeta, doc, old []byte, event ast.TriggerEvent) error {
-	if s.conn.triggerDepth >= 32 {
-		return errTriggerCycle
+// FireStatement runs the statement triggers for sqlstmt.Triggers.
+func (p *localTriggerPlan) FireStatement(ctx context.Context, meta *tableMeta, slot int, event ast.TriggerEvent, after bool) error {
+	p.aggregates = p.eventFrames[slot]
+	err := p.owner.fireLocalStatementTrigger(ctx, meta, event, after)
+	if !after {
+		p.eventFrames[slot] = p.aggregates
 	}
+	return err
+}
+
+// FireRow runs the AFTER ROW triggers for sqlstmt.Triggers.
+func (p *localTriggerPlan) FireRow(ctx context.Context, meta *tableMeta, slot int, event ast.TriggerEvent, doc, old []byte) error {
+	p.aggregates = p.eventFrames[slot]
+	return p.owner.fireLocalTrigger(ctx, meta, doc, old, event)
+}
+
+func (s *stmt) fireLocalTrigger(ctx context.Context, meta *tableMeta, doc, old []byte, event ast.TriggerEvent) error {
+	if err := sqlstmt.EnterTrigger(&s.conn.triggerDepth); err != nil {
+		return err
+	}
+	defer func() { s.conn.triggerDepth-- }()
 	p := s.localTriggers()
 	if p.aggregates != nil {
 		if err := p.aggregates.observe(meta, event, doc, old); err != nil {
@@ -150,23 +167,22 @@ func (s *stmt) fireLocalTrigger(ctx context.Context, meta *tableMeta, doc, old [
 		}
 	}
 	p.ctx = ctx
-	s.conn.triggerDepth++
 	err := fireAfterImages(meta, doc, old, event, p.callback, p)
-	s.conn.triggerDepth--
 	p.ctx = nil
 	return err
 }
 
 func (s *stmt) fireLocalStatementTrigger(ctx context.Context, meta *tableMeta, event ast.TriggerEvent, after bool) error {
+	p := s.localTriggers()
 	if !after {
-		if err := s.localTriggers().prepareTransitions(ctx, meta, event); err != nil {
+		if err := p.prepareTransitions(ctx, meta, event); err != nil {
 			return err
 		}
 	}
-	if s.conn.triggerDepth >= 32 {
-		return errTriggerCycle
+	if err := sqlstmt.EnterTrigger(&s.conn.triggerDepth); err != nil {
+		return err
 	}
-	p := s.localTriggers()
+	defer func() { s.conn.triggerDepth-- }()
 	if !after {
 		if hasTransitionAggregates(meta, event) {
 			if p.aggregates == nil {
@@ -181,9 +197,7 @@ func (s *stmt) fireLocalStatementTrigger(ctx context.Context, meta *tableMeta, e
 		defer p.aggregates.Reset()
 	}
 	p.ctx = ctx
-	s.conn.triggerDepth++
 	err := fireStatementTriggers(meta, event, after, p.callback, p.aggregates, p)
-	s.conn.triggerDepth--
 	p.ctx = nil
 	return err
 }

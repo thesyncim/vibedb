@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	sqlstmt "github.com/thesyncim/vibedb/internal/stmt"
 	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -64,17 +65,12 @@ func (p *txTriggerImages) event(i int, statement ast.TriggerEvent) ast.TriggerEv
 
 // dmlTriggers is one statement's trigger work, shared by every row selector:
 // key and join-selected UPDATE and DELETE, INSERT from VALUES or a query,
-// INSERT ... ON CONFLICT DO UPDATE and MERGE. A statement that performs
-// several events (an upsert: INSERT and UPDATE; MERGE: each action type its
-// WHEN clauses name, in INSERT, UPDATE, DELETE order) fires, as PostgreSQL
-// does, the BEFORE statement triggers of every event in that order, each
-// row's triggers for the event that wrote it, and the AFTER statement
-// triggers in the reverse order. Each event keeps its own transition rows.
+// INSERT ... ON CONFLICT DO UPDATE and MERGE. sqlstmt.Triggers decides the
+// order; the statement's trigger plan runs the bodies.
 type dmlTriggers struct {
-	owner  *stmt
-	meta   *tableMeta
-	events [3]ast.TriggerEvent
-	n      int
+	sqlstmt.Triggers[tableMeta]
+	owner *stmt
+	meta  *tableMeta
 
 	beforeStatement, afterStatement, afterRows bool
 }
@@ -87,52 +83,35 @@ func newDMLTriggers(owner *stmt, meta *tableMeta, event ast.TriggerEvent, upsert
 }
 
 // newEventTriggers selects the trigger work of a statement that performs
-// events, in firing order.
+// events, in INSERT, UPDATE, DELETE order.
 func newEventTriggers(owner *stmt, meta *tableMeta, events ...ast.TriggerEvent) dmlTriggers {
 	d := dmlTriggers{owner: owner, meta: meta}
-	d.n = copy(d.events[:], events)
+	d.Table = meta
+	// The parent's transition program starts and ends the statement triggers
+	// of a nested transition insert.
 	nested := owner.transitionChild != nil
-	for _, e := range d.events[:d.n] {
+	for _, e := range events {
+		statement := false
 		for i := range meta.Triggers {
 			tr := &meta.Triggers[i]
 			if !tr.matchesEvent(e) {
 				continue
 			}
-			switch {
-			case tr.Transition:
-				// A nested transition insert starts and ends its target's
-				// statement triggers from the parent's transition program.
-				d.afterRows = true
-				if !nested {
-					d.beforeStatement = true
-					d.afterStatement = true
-				}
-			case tr.Statement && nested:
-			case tr.Statement && tr.After:
-				d.afterStatement = true
-			case tr.Statement:
-				d.beforeStatement = true
-			case tr.After:
-				d.afterRows = true
+			if tr.Statement && !nested {
+				statement = true
+				// Transition rows open with the BEFORE triggers.
+				d.beforeStatement = d.beforeStatement || !tr.After || tr.Transition
+				d.afterStatement = d.afterStatement || tr.After
 			}
+			d.afterRows = d.afterRows || tr.Transition || tr.After && !tr.Statement
 		}
+		d.Add(e, statement)
+	}
+	// A table with only BEFORE ROW triggers needs no plan.
+	if d.beforeStatement || d.afterStatement || d.afterRows {
+		d.Engine = owner.localTriggers()
 	}
 	return d
-}
-
-// frame selects the transition frame of event i. A single-event statement
-// keeps using the plan's own frame; a multi-event statement gives each event
-// a fixed slot, so a failed execution can never leave two events sharing one.
-func (d *dmlTriggers) frame(p *localTriggerPlan, i int) {
-	if d.n > 1 {
-		p.aggregates = p.eventFrames[i]
-	}
-}
-
-func (d *dmlTriggers) keep(p *localTriggerPlan, i int) {
-	if d.n > 1 {
-		p.eventFrames[i] = p.aggregates
-	}
 }
 
 // fireBefore runs the BEFORE statement triggers and opens each event's
@@ -141,28 +120,15 @@ func (d *dmlTriggers) fireBefore(ctx context.Context) error {
 	if !d.beforeStatement {
 		return nil
 	}
-	p := d.owner.localTriggers()
-	for i := range d.n {
-		d.frame(p, i)
-		err := d.owner.fireLocalStatementTrigger(ctx, d.meta, d.events[i], false)
-		d.keep(p, i)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	return d.Before(ctx)
 }
 
 // fireRow runs the AFTER row triggers of the event that wrote one row.
 func (d *dmlTriggers) fireRow(ctx context.Context, doc, old []byte, event ast.TriggerEvent) error {
-	if d.beforeStatement {
-		i := 0
-		for i < d.n-1 && d.events[i] != event {
-			i++
-		}
-		d.frame(d.owner.localTriggers(), i)
+	if !d.afterRows {
+		return nil
 	}
-	return d.owner.fireLocalTrigger(ctx, d.meta, doc, old, event)
+	return d.Row(ctx, event, doc, old)
 }
 
 // fireAfter runs the AFTER statement triggers, the last event first.
@@ -170,16 +136,7 @@ func (d *dmlTriggers) fireAfter(ctx context.Context) error {
 	if !d.afterStatement {
 		return nil
 	}
-	p := d.owner.localTriggers()
-	for i := d.n - 1; i >= 0; i-- {
-		if d.beforeStatement {
-			d.frame(p, i)
-		}
-		if err := d.owner.fireLocalStatementTrigger(ctx, d.meta, d.events[i], true); err != nil {
-			return err
-		}
-	}
-	return nil
+	return d.Done(ctx)
 }
 
 // detachStagedDocuments moves staged rows out of connection scratch into one

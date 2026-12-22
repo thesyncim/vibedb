@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/stmt"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -36,49 +37,46 @@ func (s *DistributedTxSession) execTriggeredDMLInto(ctx context.Context, snap *S
 			popTransitionBatch(&s.batch)
 		}
 	}()
-	primary := c.HasStatementTriggers(event)
-	conflict := parsed.Insert != nil && parsed.Insert.OnConflictUpdate != nil && c.HasStatementTriggers(sqlast.TriggerUpdate)
-	if primary {
-		if err := s.runStatementTriggers(ctx, snap, c, event, false, nil); err != nil {
-			return driver.Result{}, nil, err
-		}
+	work := clusterTriggers{Table: c}
+	statement := c.HasStatementTriggers(event)
+	work.Add(event, statement)
+	if parsed.Insert != nil && parsed.Insert.OnConflictUpdate != nil {
+		conflict := c.HasStatementTriggers(sqlast.TriggerUpdate)
+		statement = statement || conflict
+		work.Add(sqlast.TriggerUpdate, conflict)
 	}
-	if conflict {
-		if err := s.runStatementTriggers(ctx, snap, c, sqlast.TriggerUpdate, false, nil); err != nil {
-			return driver.Result{}, nil, err
-		}
+	if !statement {
+		return s.execRows(ctx, snap, parsed, text, args, c, event, nil, nil, image)
 	}
-	var aggregate, onConflict *driver.TransitionAggregates
-	if primary && c.HasTransitionAggregates(event) {
-		aggregate = borrowTransitionAggregates()
-		defer releaseTransitionAggregates(aggregate)
+	e := s.borrowTriggerEmitter(ctx, snap)
+	defer e.release()
+	work.Engine = e
+	if err := work.Before(ctx); err != nil {
+		return driver.Result{}, nil, err
 	}
-	if conflict && c.HasTransitionAggregates(sqlast.TriggerUpdate) {
-		onConflict = borrowTransitionAggregates()
-		defer releaseTransitionAggregates(onConflict)
-	}
-	var res driver.Result
-	var docs [][]byte
-	var err error
-	switch event {
-	case sqlast.TriggerInsert:
-		res, docs, err = s.execInsertRows(ctx, snap, parsed, text, args, c, aggregate, onConflict, image)
-	case sqlast.TriggerUpdate:
-		res, docs, err = s.execUpdateRows(ctx, snap, parsed, text, args, c, aggregate)
-	case sqlast.TriggerDelete:
-		res, docs, err = s.execDeleteRows(ctx, snap, parsed, text, args, c, aggregate)
-	}
-	if err == nil && conflict {
-		err = s.runStatementTriggers(ctx, snap, c, sqlast.TriggerUpdate, true, onConflict)
-	}
-	if err == nil && primary {
-		err = s.runStatementTriggers(ctx, snap, c, event, true, aggregate)
+	res, docs, err := s.execRows(ctx, snap, parsed, text, args, c, event, e.frames[0], e.frames[1], image)
+	if err == nil {
+		err = work.Done(ctx)
 	}
 	if err != nil {
 		return driver.Result{}, nil, err
 	}
 	return res, docs, nil
 }
+
+func (s *DistributedTxSession) execRows(ctx context.Context, snap *Snapshot, parsed *sqlast.Statement, text string, args []any, c *driver.ClusterTableConstraints, event sqlast.TriggerEvent, aggregate, onConflict *driver.TransitionAggregates, image *returningImage) (driver.Result, [][]byte, error) {
+	switch event {
+	case sqlast.TriggerInsert:
+		return s.execInsertRows(ctx, snap, parsed, text, args, c, aggregate, onConflict, image)
+	case sqlast.TriggerUpdate:
+		return s.execUpdateRows(ctx, snap, parsed, text, args, c, aggregate)
+	default:
+		return s.execDeleteRows(ctx, snap, parsed, text, args, c, aggregate)
+	}
+}
+
+// clusterTriggers orders one statement's triggers on a cluster table.
+type clusterTriggers = stmt.Triggers[driver.ClusterTableConstraints]
 
 func (s *DistributedTxSession) fireStatementTriggers(ctx context.Context, snap *Snapshot, c *driver.ClusterTableConstraints, event sqlast.TriggerEvent, after bool) error {
 	if !c.HasStatementTriggers(event) {
@@ -114,7 +112,7 @@ func (s *DistributedTxSession) runStatementTriggers(ctx context.Context, snap *S
 	if after {
 		return nil
 	}
-	return s.openTransitionBatches(snap, c, event)
+	return s.openTransitionBatches(ctx, snap, c, event)
 }
 
 var errTriggerNeedsInteractive = sqlStateError{"0A000", "row trigger actions require interactive DML"}
@@ -138,14 +136,33 @@ type distributedTriggerEmitter struct {
 	ctx     context.Context
 	snap    *Snapshot
 	emit    func(*sqlast.Statement, string, []any) error
+	// frames hold the transition rows of each event of the statement that
+	// borrowed the emitter as its stmt.TriggerEngine.
+	frames [3]*driver.TransitionAggregates
+}
+
+// FireStatement runs the statement triggers for stmt.Triggers.
+func (e *distributedTriggerEmitter) FireStatement(ctx context.Context, c *driver.ClusterTableConstraints, slot int, event sqlast.TriggerEvent, after bool) error {
+	if err := e.session.runStatementTriggers(ctx, e.snap, c, event, after, e.frames[slot]); err != nil {
+		return err
+	}
+	if !after && c.HasTransitionAggregates(event) {
+		e.frames[slot] = borrowTransitionAggregates()
+	}
+	return nil
+}
+
+// FireRow runs the AFTER ROW triggers for stmt.Triggers.
+func (e *distributedTriggerEmitter) FireRow(ctx context.Context, c *driver.ClusterTableConstraints, slot int, event sqlast.TriggerEvent, doc, old []byte) error {
+	return e.session.observeAfterTriggerImages(ctx, e.snap, c, doc, old, event, e.frames[slot])
 }
 
 var distributedTriggerEmitters sync.Pool
 
 func newDistributedTriggerEmitter() *distributedTriggerEmitter {
 	e := new(distributedTriggerEmitter)
-	e.emit = func(stmt *sqlast.Statement, text string, args []any) error {
-		return e.session.emitTriggerInsert(e.ctx, e.snap, stmt, text, args)
+	e.emit = func(insert *sqlast.Statement, text string, args []any) error {
+		return e.session.emitTriggerInsert(e.ctx, e.snap, insert, text, args)
 	}
 	return e
 }
@@ -160,38 +177,42 @@ func (s *DistributedTxSession) borrowTriggerEmitter(ctx context.Context, snap *S
 }
 
 func (e *distributedTriggerEmitter) release() {
+	for i, frame := range e.frames {
+		if frame != nil {
+			releaseTransitionAggregates(frame)
+			e.frames[i] = nil
+		}
+	}
 	e.session, e.ctx, e.snap = nil, nil, nil
 	distributedTriggerEmitters.Put(e)
 }
 
-func (s *DistributedTxSession) emitTriggerInsert(ctx context.Context, snap *Snapshot, stmt *sqlast.Statement, text string, args []any) error {
-	if s.triggerDepth >= 32 {
-		return sqlStateError{"54001", "trigger nesting depth exceeded"}
-	}
+func (s *DistributedTxSession) emitTriggerInsert(ctx context.Context, snap *Snapshot, insert *sqlast.Statement, text string, args []any) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if stmt == nil || stmt.Kind != sqlast.KindInsert || stmt.Insert == nil || stmt.Insert.Source != nil || stmt.Insert.HasConflictAction() || stmt.ReturnsRows() {
-		return errTriggerNeedsInteractive
+	if insert == nil || insert.Kind != sqlast.KindInsert || insert.Insert == nil || insert.Insert.Source != nil || insert.Insert.HasConflictAction() || insert.ReturnsRows() {
+		return stmt.ErrTriggerShape
 	}
 	if invoker := s.triggerInvoker; invoker != nil {
-		if err := invoker.CheckTablePrivilege(ctx, stmt.Table(), sqlast.PrivInsert); err != nil {
+		if err := invoker.CheckTablePrivilege(ctx, insert.Table(), sqlast.PrivInsert); err != nil {
 			return err
 		}
 	}
+	depth := s.triggerDepth
+	if err := stmt.EnterTrigger(&s.triggerDepth); err != nil {
+		return err
+	}
+	defer func() { s.triggerDepth-- }()
 	for b := s.batch; b != nil; b = b.previous {
-		if b.stmt == stmt && b.depth == s.triggerDepth {
-			s.triggerDepth++
-			err := b.start(ctx, snap, s)
+		if b.insert == insert && b.depth == depth {
+			err := b.stream.Start(ctx)
 			if err == nil {
-				_, _, err = s.execInsertRows(ctx, snap, stmt, text, args, b.target, b.aggregate, nil, nil)
+				_, _, err = s.execInsertRows(ctx, snap, insert, text, args, b.stream.Table, b.engine.frames[0], nil, nil)
 			}
-			s.triggerDepth--
 			return err
 		}
 	}
-	s.triggerDepth++
-	_, _, err := s.execTriggeredDML(ctx, snap, stmt, text, args)
-	s.triggerDepth--
+	_, _, err := s.execTriggeredDML(ctx, snap, insert, text, args)
 	return err
 }

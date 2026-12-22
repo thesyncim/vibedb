@@ -32,18 +32,17 @@ func (s *DistributedTxSession) observeAfterTriggerImages(ctx context.Context, sn
 	return s.afterTriggerImages(ctx, snap, c, doc, old, event)
 }
 func (s *DistributedTxSession) afterCascadeDelete(ctx context.Context, snap *Snapshot, c *driver.ClusterTableConstraints, docs [][]byte) error {
-	var aggregate *driver.TransitionAggregates
+	e := s.borrowTriggerEmitter(ctx, snap)
+	defer e.release()
 	if c.HasTransitionAggregates(sqlast.TriggerDelete) {
-		aggregate = borrowTransitionAggregates()
-		defer releaseTransitionAggregates(aggregate)
+		e.frames[0] = borrowTransitionAggregates()
 	}
+	work := clusterTriggers{Table: c, Engine: e}
+	work.Add(sqlast.TriggerDelete, c.HasStatementTriggers(sqlast.TriggerDelete))
 	for _, doc := range docs {
-		if err := s.observeAfterTriggerImages(ctx, snap, c, nil, doc, sqlast.TriggerDelete, aggregate); err != nil {
+		if err := work.Row(ctx, sqlast.TriggerDelete, nil, doc); err != nil {
 			return err
 		}
 	}
-	if !c.HasStatementTriggers(sqlast.TriggerDelete) {
-		return nil
-	}
-	return s.runStatementTriggers(ctx, snap, c, sqlast.TriggerDelete, true, aggregate)
+	return work.Done(ctx)
 }
