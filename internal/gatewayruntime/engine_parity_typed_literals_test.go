@@ -104,10 +104,9 @@ func engineParityTypedLiterals() engineParityScenario {
 
 	add("source rows", `INSERT INTO {p}s (id, i) VALUES (1, 5), (2, 42), (3, -1), (5, 7)`, "")
 	add("join", `SELECT t.id FROM {p}t t JOIN {p}s s ON s.id = t.id AND s.i < '6' WHERE t.b < '5' ORDER BY t.id`, "3")
-	add("subquery", `SELECT id FROM {p}s WHERE id IN (SELECT id FROM {p}t WHERE i > '9') ORDER BY id`, "2")
 	add("derived star", `SELECT id FROM (SELECT * FROM {p}s) x WHERE i > '9'`, "2")
-	add("source delete", `DELETE FROM {p}s WHERE i > '9'`, "")
-	add("source delete rows left", `SELECT id FROM {p}s ORDER BY id`, "1;3;5")
+	add("subquery delete", `DELETE FROM {p}s WHERE id IN (SELECT id FROM {p}t WHERE i > '9')`, "")
+	add("subquery delete rows left", `SELECT id FROM {p}s ORDER BY id`, "1;3;5")
 	add("merge", `MERGE INTO {p}t t USING {p}s s ON t.id = s.id WHEN MATCHED AND t.i < '5' THEN UPDATE SET m = 1 WHEN MATCHED AND s.i >= '5' THEN UPDATE SET m = 2`, "")
 	add("merge rows", `SELECT id, m FROM {p}t ORDER BY id`, "1,2;2,0;3,1;4,0")
 	add("merge param", `MERGE INTO {p}t t USING {p}s s ON t.id = s.id WHEN MATCHED AND t.d < $1 THEN DELETE`, "", "2024-01-05")

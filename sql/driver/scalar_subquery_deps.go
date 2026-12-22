@@ -18,32 +18,6 @@ func appendSelectScalarSubqueryDependencies(
 	return w.deps
 }
 
-func appendDMLScalarSubqueryDependencies(
-	dst []physicalDependency,
-	statement *sqlast.Statement,
-) []physicalDependency {
-	if statement == nil {
-		return dst
-	}
-	switch statement.Kind {
-	case sqlast.KindInsert:
-		if statement.Insert != nil {
-			dst = appendSelectScalarSubqueryDependencies(dst, statement.Insert.Source)
-		}
-	case sqlast.KindUpdate:
-		if statement.Update != nil {
-			dst = appendSelectScalarSubqueryDependencies(dst, statement.Update.Filter)
-			dst = appendSelectScalarSubqueryDependencies(dst, statement.Update.Returning)
-		}
-	case sqlast.KindDelete:
-		if statement.Delete != nil {
-			dst = appendSelectScalarSubqueryDependencies(dst, statement.Delete.Filter)
-			dst = appendSelectScalarSubqueryDependencies(dst, statement.Delete.Returning)
-		}
-	}
-	return dst
-}
-
 type scalarSubqueryDepWalk struct {
 	deps    []physicalDependency
 	visited []*sqlast.SelectStmt
@@ -132,6 +106,10 @@ func (w *scalarSubqueryDepWalk) walkScalar(sc *sqlast.ScalarExpr) {
 		if sub := sc.Subquery(); sub != nil {
 			w.walkSelect(sub, true)
 		}
+		return
+	}
+	if sc.Kind == sqlast.ScalarPredicate {
+		w.walkExpr(sc.Predicate(), true)
 		return
 	}
 	w.walkScalar(sc.Left)

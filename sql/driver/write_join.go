@@ -17,9 +17,7 @@ func (c *conn) runJoinFilterLocked(
 	args []any,
 	t *table,
 ) (query.Cursor, error) {
-	deps := appendSelectScalarSubqueryDependencies(
-		selectExecutablePhysicalDependencies(filterTree), filterTree,
-	)
+	deps := selectExecutablePhysicalDependencies(filterTree)
 	clear(c.joinCatalog)
 	collections := c.joinCatalog[:0]
 	hasColumnarDep := false

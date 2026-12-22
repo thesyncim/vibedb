@@ -1095,7 +1095,9 @@ func coordinatorSourceFragment(table string, index int, liveCols map[string][]st
 			return b.String(), cols, true
 		}
 	}
-	return fmt.Sprintf(`SELECT "$doc", %d AS __source FROM %s`, index, quotedTable), nil, false
+	// Every source names its document alike: shards that hold different tables
+	// must still answer with one result schema.
+	return fmt.Sprintf(`SELECT "$doc" AS __doc, %d AS __source FROM %s`, index, quotedTable), nil, false
 }
 
 // coordinatorLiveColumns computes the sorted list of top-level column names

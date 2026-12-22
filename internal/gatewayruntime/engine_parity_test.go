@@ -162,6 +162,7 @@ var engineParityScenarios = []engineParityScenario{
 	engineParityTriggerOrder(),
 	engineParityTriggerCascade(),
 	engineParityTriggerNesting(),
+	engineParitySubqueryWrites(),
 	{
 		name: "computed_writes",
 		schema: []string{

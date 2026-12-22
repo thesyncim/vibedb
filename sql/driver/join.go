@@ -523,7 +523,7 @@ func selectExecutablePhysicalDependencies(
 		walk.dependencies = make([]physicalDependency, 0, len(statement.From))
 	}
 	walk.appendSelect(statement)
-	return walk.dependencies
+	return appendSelectScalarSubqueryDependencies(walk.dependencies, statement)
 }
 
 func dmlExecutablePhysicalDependencies(
