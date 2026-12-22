@@ -224,7 +224,7 @@ func (c *symbolCoder) note(s symbol) {
 
 // train builds a table for data and returns the coded size it expects,
 // table included. It gives up, returning len(data), when data holds too few
-// repeats to save an eighth.
+// repeats to halve.
 func (c *symbolCoder) train(data []byte) int {
 	c.sample = c.sample[:0]
 	want := min(symbolSample, max(symbolSample/2, len(data)/symbolSampleOf))
@@ -268,8 +268,8 @@ func (c *symbolCoder) train(data []byte) int {
 			i += n
 		}
 		c.choose()
-		// Bytes that do not repeat after two rounds will not later.
-		if round == 1 && c.estimate(len(data)) > len(data)-len(data)/8 {
+		// The first round finds pairs. Text they leave this long will not halve.
+		if round == 0 && c.estimate(len(data)) > len(data)*3/4 {
 			return len(data)
 		}
 	}
@@ -347,7 +347,7 @@ func (t *symbolTable) size() int {
 
 // estimateSection returns about how many bytes data takes as a section.
 func (e *Encoder) estimateSection(data []byte) int {
-	if len(data) < minSymbolSection {
+	if len(data) < e.symbolsFrom {
 		return len(data)
 	}
 	return e.coder().train(data)
@@ -360,10 +360,11 @@ func (e *Encoder) coder() *symbolCoder {
 	return e.symbols
 }
 
-// appendSymbols appends data as a symbol section when that saves an eighth of
-// it, and reports whether it did.
+// appendSymbols appends data as a symbol section when that halves it, and
+// reports whether it did. The work is per code, so text that needs a code for
+// every byte or two, such as random digits, costs most and saves least.
 func (e *Encoder) appendSymbols(dst, data []byte) ([]byte, bool) {
-	limit := len(data) - len(data)/8
+	limit := len(data) / 2
 	c := e.coder()
 	if c.train(data) > limit {
 		return dst, false

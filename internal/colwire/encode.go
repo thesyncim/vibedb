@@ -232,11 +232,12 @@ type Encoder struct {
 	jsonBuf      []byte
 	numbers      numberStrings
 	symbols      *symbolCoder
+	symbolsFrom  int // smallest section to train a symbol table for
 }
 
 // NewEncoder returns an encoder for batches of columns columns.
 func NewEncoder(columns int, opts Options) *Encoder {
-	e := &Encoder{opts: opts, seed: rand.Uint64() | 1}
+	e := &Encoder{opts: opts, seed: rand.Uint64() | 1, symbolsFrom: minSymbolSection}
 	e.Reset(columns)
 	return e
 }
@@ -590,7 +591,7 @@ func (e *Encoder) ints64(n int) []int64 {
 func (e *Encoder) appendSection(dst, data []byte) []byte {
 	at := len(dst)
 	coded := false
-	if len(data) >= minSymbolSection {
+	if len(data) >= e.symbolsFrom {
 		dst, coded = e.appendSymbols(dst, data)
 	}
 	if e.opts.LZ4 && len(data) >= lz4MinSection {

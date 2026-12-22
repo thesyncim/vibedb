@@ -106,7 +106,7 @@ func TestSymbolSections(t *testing.T) {
 	used := 0
 	for trial := range 400 {
 		alphabet := alphabets[trial%len(alphabets)]
-		data := make([]byte, minSymbolSection+rng.IntN(20_000))
+		data := make([]byte, 512+rng.IntN(20_000))
 		for i := range data {
 			data[i] = alphabet[rng.IntN(len(alphabet))]
 			if i > 40 && rng.IntN(3) != 0 {
@@ -125,7 +125,7 @@ func TestSymbolSections(t *testing.T) {
 			continue
 		}
 		used++
-		if len(out)-4 > len(data)-len(data)/8 {
+		if len(out)-4 > len(data)/2 {
 			t.Fatalf("%d bytes became %d", len(data), len(out)-4)
 		}
 		var dec Decoder
@@ -184,20 +184,31 @@ func bytesOf(n int, s string) []string {
 	return out
 }
 
-// The seeds must reach the readers they are there for.
+// encodeText encodes a column with symbols in sections of any size.
+func encodeText(rows *Rows) []byte {
+	enc := NewEncoder(1, Options{})
+	enc.symbolsFrom = 1
+	enc.AppendColumn(0, rows.Column(0))
+	enc.EndRows(rows.Len())
+	return enc.AppendBatch(nil)
+}
+
+// The seeds must reach the readers they are there for, and decode exactly.
 func TestTextSeedsUseTheirLayouts(t *testing.T) {
-	seeds := textSeeds()
-	if mode := stringMode(encodeRows(t, &seeds[0], 4096)); mode != strNumber {
-		t.Errorf("number seed took mode %d", mode)
-	}
-	for i := range seeds[1:] {
-		rows := &seeds[1+i]
-		var data []byte
-		for _, cell := range rows.Column(0) {
-			data = append(data, cell.Payload()[1:]...)
+	for i, rows := range textSeeds() {
+		batch := encodeText(&rows)
+		if i == 0 {
+			if mode := stringMode(batch); mode != strNumber {
+				t.Errorf("number seed took mode %d", mode)
+			}
+		} else if stored := encodeRows(t, &rows, 4096); len(batch) >= len(stored)*7/8 {
+			t.Errorf("text seed %d takes %d bytes, %d without symbols", i, len(batch), len(stored))
 		}
-		if _, ok := NewEncoder(1, Options{}).appendSymbols(nil, data); !ok {
-			t.Errorf("text seed %d of %d bytes takes no symbols", i, len(data))
+		var dec Decoder
+		var got Rows
+		if err := dec.DecodeRows(&got, batch, rowLimits(1)); err != nil {
+			t.Fatal(err)
 		}
+		sameRows(t, "seed", &got, &rows)
 	}
 }

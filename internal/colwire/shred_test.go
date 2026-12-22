@@ -198,6 +198,7 @@ func TestShredNeverExpands(t *testing.T) {
 		for _, lz := range []bool{false, true} {
 			for _, n := range []int{1, 2, 20, len(docs)} {
 				enc := NewEncoder(1, Options{Shred: true, LZ4: lz})
+				enc.symbolsFrom = 512
 				encodeDocs(enc, docs[:n])
 				got := len(enc.AppendBatch(nil))
 				text := &jsonText{}

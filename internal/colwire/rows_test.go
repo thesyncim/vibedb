@@ -206,7 +206,7 @@ func FuzzDecodeRows(f *testing.F) {
 		f.Add(encodeRows(f, &rows, 1+i*16), uint8(s.Cols))
 	}
 	for _, rows := range textSeeds() {
-		f.Add(encodeRows(f, &rows, 4096), uint8(1))
+		f.Add(encodeText(&rows), uint8(1))
 	}
 	f.Fuzz(func(t *testing.T, data []byte, columns uint8) {
 		sealed := bytes.Clone(data)
