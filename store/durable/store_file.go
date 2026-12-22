@@ -796,6 +796,7 @@ type Table struct {
 	batchOldRawArena             []byte
 	batchPrimaryReplacements     []storeio.CommonPrimaryUnifiedReplacement
 	batchPrimaryChanges          []storeio.CompactPrimaryChange
+	batchWaitingChanges          []storeio.CompactPrimaryChange
 	batchOverlayMutations        []primaryUnifiedOverlayBatchMutation
 	batchPrimarySplitKey         []byte
 	batchOverlayFilledEmpty      []storeio.ResidentPrimaryRoute
