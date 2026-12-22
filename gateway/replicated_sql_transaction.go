@@ -371,13 +371,20 @@ func (executor *Executor) planReplicatedSQLTransactionWithData(
 }
 
 type replicatedSQLPlanWorkspace struct {
-	argsBuf     []any
-	numArgsBuf  []query.Number
-	strArgsBuf  []string
-	boundWrites []BoundWritePlan
-	statements  []replicatedSQLBoundStatement
-	bindScratch sqldriver.ConstraintBindScratch
-	keyScalar   [replication.MaxMutationKeyBytes + 16]byte
+	argsBuf           []any
+	numArgsBuf        []query.Number
+	strArgsBuf        []string
+	boundWrites       []BoundWritePlan
+	statements        []replicatedSQLBoundStatement
+	bindScratch       sqldriver.ConstraintBindScratch
+	insertLayout      query.InsertFlatLayout
+	insertPlan        sqldriver.FlatInsertPlan
+	insertTape        []vibejson.IndexEntry
+	insertDocArena    []byte
+	insertDocs        [][]byte
+	insertDocBorrowed bool
+	insertReuse       insertBindBuffers
+	keyScalar         [replication.MaxMutationKeyBytes + 16]byte
 }
 
 func (ws *replicatedSQLPlanWorkspace) reset() {
@@ -420,6 +427,24 @@ func (ws *replicatedSQLPlanWorkspace) reset() {
 		ws.strArgsBuf = ws.strArgsBuf[:0]
 	}
 	ws.bindScratch.Reset()
+	ws.insertPlan.Reset()
+	clear(ws.insertDocs)
+	if cap(ws.insertDocs) > 1024 {
+		ws.insertDocs = nil
+	} else {
+		ws.insertDocs = ws.insertDocs[:0]
+	}
+	if cap(ws.insertTape)*32 > maxPooledInsertBytes {
+		ws.insertTape = nil
+	} else {
+		ws.insertTape = ws.insertTape[:0]
+	}
+	if ws.insertDocBorrowed || cap(ws.insertDocArena) > maxPooledInsertBytes {
+		ws.insertDocArena = nil
+	} else {
+		ws.insertDocArena = ws.insertDocArena[:0]
+	}
+	ws.insertDocBorrowed = false
 }
 
 func (ws *replicatedSQLPlanWorkspace) prepare(queryCount, totalParams int) {
@@ -645,8 +670,8 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 			}
 		} else {
 			bound = &ws.boundWrites[index]
-			if index == 0 && prepared.statement.Kind == sqlast.KindInsert && len(prepared.writeGlobalIndexes) > 0 && bound.reuse == nil {
-				bound.reuse = new(insertBindBuffers)
+			if index == 0 && prepared.statement.Kind == sqlast.KindInsert && bound.reuse == nil {
+				bound.reuse = &ws.insertReuse
 			}
 			if err = prepared.bindWriteAppendWithScratch(args, bound, &ws.bindScratch); err != nil {
 				return nil, false, err
@@ -741,7 +766,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 		if prepared.statement.Kind == sqlast.KindInsert && !isInsertSelect {
 			rowBytes, rowErr := executor.prepareReplicatedInsertRows(
 				ctx, snapshot, kept, queries[index].SQL,
-				prepared, bound, tableProfile, args, profile, insertBytes,
+				prepared, bound, tableProfile, args, profile, insertBytes, ws,
 			)
 			if rowErr != nil {
 				return nil, true, rowErr
@@ -1391,6 +1416,9 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 		if needsReturnDocs {
 			targets[0].NeedsReturnDocs = true
 		}
+	}
+	if len(targets) > 0 && len(ws.insertDocArena) > 0 {
+		ws.insertDocBorrowed = true
 	}
 	return targets, true, nil
 }

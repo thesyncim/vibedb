@@ -541,6 +541,157 @@ func (p *requiredParents) require(ctx context.Context, group uint64, key []byte,
 	return true, nil
 }
 
+// requiredParentsScratch holds reusable buffers for batched parent lookups so
+// a warmed call allocates nothing.
+type requiredParentsScratch struct {
+	groups    []uint64
+	keys      [][]byte
+	arena     []byte
+	ends      []int
+	ordered   []byte
+	colOrder  []int
+	scalars   []distribution.Scalar
+	exist     []bool
+	list      []requiredParentGroup
+	active    int
+	ctx       context.Context
+	txn       *distributedtxn.InteractiveTxn
+	hasReader bool
+	readFn    func(int)
+}
+
+type requiredParentGroup struct {
+	group   uint64
+	idx     []int
+	keys    [][]byte
+	found   []bool
+	err     error
+	latest  bool
+	scratch distributedtxn.ScanScratch
+}
+
+func (s *requiredParentsScratch) reset() {
+	clear(s.keys)
+	clear(s.scalars)
+	s.groups, s.keys = s.groups[:0], s.keys[:0]
+	s.arena, s.ends, s.ordered = s.arena[:0], s.ends[:0], s.ordered[:0]
+	s.colOrder, s.scalars, s.exist = s.colOrder[:0], s.scalars[:0], s.exist[:0]
+	for i := range s.list {
+		g := &s.list[i]
+		clear(g.keys)
+		g.idx, g.keys = g.idx[:0], g.keys[:0]
+		g.found, g.err, g.latest = nil, nil, false
+		g.scratch.Clear()
+	}
+	s.active, s.ctx, s.txn, s.hasReader = 0, nil, nil, false
+}
+
+func (s *requiredParentsScratch) readGroup(slot int) {
+	g := &s.list[slot]
+	if !s.hasReader || s.txn.ValidatesReadsWithWrites(g.group) {
+		_, g.found, g.err = s.txn.ReadBatchInto(s.ctx, g.group, g.keys, &g.scratch)
+		return
+	}
+	g.latest = true
+	for waits := 0; ; waits++ {
+		g.found, g.err = s.txn.ReadLatestBatchInto(s.ctx, g.group, g.keys, &g.scratch)
+		var conflict *distributedtxn.WriteConflictError
+		if !errors.As(g.err, &conflict) || conflict.ConflictTxnID != 0 || waits >= referencingIntentWaits {
+			return
+		}
+		if err := waitReferencingBackoff(s.ctx, waits); err != nil {
+			g.err = err
+			return
+		}
+	}
+}
+
+// requireBatch reports which of keys exist, reading all shard groups in one
+// parallel round trip and reusing s. If every key exists, parents in groups
+// that are not validated with writes are held until commit.
+func (p *requiredParents) requireBatch(ctx context.Context, s *requiredParentsScratch, groups []uint64, keys [][]byte, tuples [][]distribution.Scalar) ([]bool, error) {
+	n := len(keys)
+	s.exist = slices.Grow(s.exist[:0], n)[:n]
+	exist := s.exist
+	clear(exist)
+	if n == 0 {
+		return exist, nil
+	}
+	if n == 1 {
+		var err error
+		exist[0], err = p.require(ctx, groups[0], keys[0], tuples[0])
+		return exist, err
+	}
+	for i := range s.active {
+		g := &s.list[i]
+		g.idx, g.keys, g.found, g.err, g.latest = g.idx[:0], g.keys[:0], nil, nil, false
+	}
+	s.active = 0
+	for i, group := range groups {
+		slot := -1
+		for j := range s.active {
+			if s.list[j].group == group {
+				slot = j
+				break
+			}
+		}
+		if slot < 0 {
+			if s.active == len(s.list) {
+				s.list = append(s.list, requiredParentGroup{})
+			}
+			slot = s.active
+			s.list[slot].group = group
+			s.active++
+		}
+		g := &s.list[slot]
+		g.idx = append(g.idx, i)
+		g.keys = append(g.keys, keys[i])
+	}
+	if s.readFn == nil {
+		s.readFn = s.readGroup
+	}
+	s.ctx, s.txn, s.hasReader = ctx, p.session.txn, p.session.parentKeyReader() != nil
+	if s.active == 1 {
+		s.readGroup(0)
+	} else {
+		distributedtxn.VisitParticipants(ctx, s.active, s.readFn)
+	}
+	s.ctx, s.txn = nil, nil
+	for i := range s.active {
+		if err := s.list[i].err; err != nil {
+			return nil, wrapDistributedTxError(err)
+		}
+		g := &s.list[i]
+		for j, at := range g.idx {
+			exist[at] = g.found[j]
+		}
+	}
+	for at := range exist {
+		if !exist[at] {
+			clear(exist[at+1:])
+			return exist, nil
+		}
+	}
+	for i := range s.active {
+		g := &s.list[i]
+		if !g.latest {
+			continue
+		}
+		held := p.groups[g.group]
+		if held == nil {
+			var err error
+			if held, err = p.holdUntilCommit(ctx, g.group); err != nil {
+				return nil, err
+			}
+		}
+		for _, at := range g.idx {
+			held.keys = append(held.keys, bytes.Clone(keys[at]))
+			held.tuples = append(held.tuples, slices.Clone(tuples[at]))
+		}
+	}
+	return exist, nil
+}
+
 // holdUntilCommit registers one check for all parents of a group.
 func (p *requiredParents) holdUntilCommit(ctx context.Context, group uint64) (*requiredParentKeys, error) {
 	required := &requiredParentKeys{}

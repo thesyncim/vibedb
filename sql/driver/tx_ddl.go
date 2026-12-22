@@ -1116,11 +1116,13 @@ func (t *tx) stageDropTable(
 	if tbl.meta.isMaterializedView() {
 		return nil, wrongMaterializedViewTableTarget(statement.Tree(), effTables)
 	}
-	if dep := t.firstDependentShadowView(name, false); dep != "" {
-		return nil, fmt.Errorf(
-			"%w: table %q is required by view %q; DROP dependent views first",
-			ErrDependentObjects, name, dep,
-		)
+	if !drop.Cascade {
+		if dep := t.firstDependentShadowView(name, false); dep != "" {
+			return nil, fmt.Errorf(
+				"%w: table %q is required by view %q; DROP dependent views first",
+				ErrDependentObjects, name, dep,
+			)
+		}
 	}
 	if !drop.Cascade {
 		if dep := firstDependentPropertyGraph(t.effectivePropertyGraphsLocked(), name); dep != "" {
@@ -1147,6 +1149,18 @@ func (t *tx) stageDropTable(
 
 	// If CASCADE, remove referencing foreign keys from shadow copies of child tables.
 	if drop.Cascade {
+		if depViews := dependentViews(t.views, name, false); len(depViews) != 0 {
+			if !ddl.viewsCloned {
+				t.views = cloneViewMetaMap(t.views)
+				ddl.viewsCloned = true
+			}
+			for _, dep := range depViews {
+				t.recordBaseViewLocked(dep)
+				delete(t.views, dep)
+				delete(ddl.createdViews, dep)
+				ddl.droppedViews[dep] = true
+			}
+		}
 		for gName, gMeta := range cloneMap(t.effectivePropertyGraphsLocked()) {
 			if gMeta != nil && (gMeta.Vertices == name || gMeta.Edges == name) {
 				t.recordBasePropertyGraphLocked(gName)
@@ -2401,7 +2415,7 @@ func (t *tx) stageCreateView(
 		if tbl, exists := effTables[name]; exists {
 			return nil, wrongCreateOrReplaceViewObjectType(name, definition.Pos, tbl)
 		}
-		_, replacing := t.views[name]
+		oldMeta, replacing := t.views[name]
 		if !replacing {
 			if err := checkCatalogViewCount(len(t.views) + 1); err != nil {
 				return nil, fmt.Errorf("vibedb: CREATE OR REPLACE VIEW %q: %w", name, err)
@@ -2414,7 +2428,7 @@ func (t *tx) stageCreateView(
 		var updatedDependents map[string]*viewMeta
 		if replacing {
 			updatedDependents, err = revalidateShadowDependentViews(ctx, t.conn.exec.Options.Cancel, name, meta, t.views, effTables)
-			if err != nil {
+			if err = validateReplaceViewColumns(name, oldMeta.Outputs, meta.Outputs, err); err != nil {
 				return nil, err
 			}
 		}

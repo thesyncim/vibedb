@@ -27,6 +27,13 @@ type ColumnBlockScratch struct {
 // document shape; see [storeio.ColumnBlockShape].
 func (s *ColumnBlockScratch) SplitShapes(split bool) { s.storage.SplitShapes = split }
 
+// AppendKey appends the primary key of row i of the block being delivered, or
+// of the single row when i is 0 and a row is. It reports false outside
+// VisitColumnBlocks' callbacks.
+func (s *ColumnBlockScratch) AppendKey(dst []byte, i int) ([]byte, bool) {
+	return s.storage.AppendKey(dst, i)
+}
+
 // Scrub clears every stored value the scratch still holds, keeping its buffers.
 func (s *ColumnBlockScratch) Scrub() {
 	clear(s.lower[:cap(s.lower)])

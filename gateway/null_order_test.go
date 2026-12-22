@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -33,9 +34,9 @@ func TestNullOrderingDistributedMergeAndPlanner(t *testing.T) {
 		if err != nil || rows.Len() != len(tc.want) {
 			t.Fatalf("merge = %v/%v", rows, err)
 		}
-		for i := range shardservice.JSONRows(&rows) {
+		for i := range shardtest.JSONRows(&rows) {
 			got := "null"
-			if cell := shardservice.JSONRow(&rows, i)[0]; !cell.Null {
+			if cell := shardtest.JSONRow(&rows, i)[0]; !cell.Null {
 				got = string(cell.Bytes)
 			}
 			if got != tc.want[i] {

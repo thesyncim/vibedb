@@ -486,6 +486,18 @@ func (r *fileSpanReader) reduce(b *tableaccess.RowBatch) error {
 	p, ctx := job.p, &w.ctx
 	var err error
 	if blocks := b.Columns(); blocks != nil {
+		if job.hasFastSum {
+			slot := &job.slots[r.batch.seq%uint64(len(job.slots))]
+			handled, fastErr := p.tryReduceFastSum(job.columnPlan, job.fastSum, b.Len(), blocks, part, slot, job.budget)
+			if fastErr != nil {
+				part.err = fastErr
+				return fastErr
+			}
+			if handled {
+				r.rows += uint64(b.Len())
+				return nil
+			}
+		}
 		err = r.values.extract(ctx, p, job.columnPlan, b.Len(), blocks, w)
 	} else {
 		r.docs.Reset()

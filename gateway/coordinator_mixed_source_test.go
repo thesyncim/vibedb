@@ -9,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -75,7 +76,7 @@ func TestCoordinatorReadsWholeAndProjectedTablesFromDifferentShards(t *testing.T
 				continue
 			}
 			var ids []string
-			for _, row := range shardservice.JSONRows(&res.Rows) {
+			for _, row := range shardtest.JSONRows(&res.Rows) {
 				id := string(row[0].Bytes)
 				if rest, whole := strings.CutPrefix(id, `{"id":`); whole {
 					id, _, _ = strings.Cut(rest, ",")
@@ -100,7 +101,7 @@ func TestCoordinatorReadsWholeAndProjectedTablesFromDifferentShards(t *testing.T
 			continue
 		}
 		var got []string
-		for _, row := range shardservice.JSONRows(&res.Rows) {
+		for _, row := range shardtest.JSONRows(&res.Rows) {
 			for _, cell := range row {
 				got = append(got, string(cell.Bytes))
 			}

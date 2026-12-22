@@ -14,6 +14,7 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -395,7 +396,7 @@ func distResultStrings(res *Result) ([]string, []string) {
 		cols[i] = c.Name
 	}
 	var rows []string
-	for _, row := range shardservice.JSONRows(&res.Rows) {
+	for _, row := range shardtest.JSONRows(&res.Rows) {
 		rows = append(rows, joinedSQLCells(row))
 	}
 	return cols, rows

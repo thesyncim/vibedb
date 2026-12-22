@@ -20,6 +20,7 @@ import (
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
@@ -70,7 +71,7 @@ func (t *inspectingShardTransport) recordResp(resp *shardservice.ShardResponse) 
 		return
 	}
 	var bytes int64
-	for _, row := range shardservice.JSONRows(&resp.Rows) {
+	for _, row := range shardtest.JSONRows(&resp.Rows) {
 		for _, cell := range row {
 			bytes += int64(len(cell.Bytes))
 		}
@@ -473,7 +474,7 @@ func TestCoordinatorOrderedAggregatesAcrossShards(t *testing.T) {
 			continue
 		}
 		var got []string
-		for _, row := range shardservice.JSONRows(&res.Rows) {
+		for _, row := range shardtest.JSONRows(&res.Rows) {
 			got = append(got, joinedSQLCells(row))
 		}
 		if !slices.Equal(got, tc.want) {
@@ -493,7 +494,7 @@ func TestCoordinatorSubqueriesReadEveryShard(t *testing.T) {
 			return "error: " + err.Error()
 		}
 		var got []string
-		for _, row := range shardservice.JSONRows(&res.Rows) {
+		for _, row := range shardtest.JSONRows(&res.Rows) {
 			got = append(got, joinedSQLCells(row))
 		}
 		return strings.Join(got, ";")
@@ -566,6 +567,7 @@ func TestCoordinatorWideTableProjectionPushdownEndToEnd(t *testing.T) {
 			name:           "pure_count_star_zero_cols",
 			sql:            `SELECT COUNT(*) FROM wide_items HAVING COUNT(*) > 0`,
 			expectProj:     true,
+			expectColumns:  true,
 			expectContains: []string{`SELECT 0 AS __source FROM "wide_items"`},
 			expectAbsent:   []string{`payload`, `tenant_id`},
 		},
@@ -581,6 +583,7 @@ func TestCoordinatorWideTableProjectionPushdownEndToEnd(t *testing.T) {
 			name:           "group_by_having_agg_filter",
 			sql:            `SELECT cat, COUNT(*) FILTER (WHERE active = true), SUM(score) FROM wide_items GROUP BY cat HAVING SUM(score) >= 0 ORDER BY cat`,
 			expectProj:     true,
+			expectColumns:  true,
 			expectContains: []string{`"active"`, `"cat"`, `"score"`},
 			expectAbsent:   []string{`payload`},
 		},
@@ -602,6 +605,7 @@ func TestCoordinatorWideTableProjectionPushdownEndToEnd(t *testing.T) {
 			name:           "window_function",
 			sql:            `SELECT id, ROW_NUMBER() OVER (PARTITION BY cat ORDER BY sort_key DESC) AS rn FROM wide_items ORDER BY id`,
 			expectProj:     true,
+			expectColumns:  true,
 			expectContains: []string{`"cat"`, `"id"`, `"sort_key"`},
 			expectAbsent:   []string{`payload`},
 		},
@@ -609,6 +613,7 @@ func TestCoordinatorWideTableProjectionPushdownEndToEnd(t *testing.T) {
 			name:           "distinct_on",
 			sql:            `SELECT DISTINCT ON (cat) id, cat FROM wide_items ORDER BY cat, sort_key DESC`,
 			expectProj:     true,
+			expectColumns:  true,
 			expectContains: []string{`"cat"`, `"id"`, `"sort_key"`},
 			expectAbsent:   []string{`payload`},
 		},
@@ -816,10 +821,10 @@ func TestCoordinatorWideTableProjectionPushdownEndToEnd(t *testing.T) {
 				t.Fatalf("columns mismatch: got=%+v want=%+v", gotRes.Columns, wantRes.Columns)
 			}
 			var gotRows, wantRows []string
-			for _, r := range shardservice.JSONRows(&gotRes.Rows) {
+			for _, r := range shardtest.JSONRows(&gotRes.Rows) {
 				gotRows = append(gotRows, joinedSQLCells(r))
 			}
-			for _, r := range shardservice.JSONRows(&wantRes.Rows) {
+			for _, r := range shardtest.JSONRows(&wantRes.Rows) {
 				wantRows = append(wantRows, joinedSQLCells(r))
 			}
 			if !reflect.DeepEqual(gotRows, wantRows) {
@@ -928,7 +933,7 @@ func TestCoordinatorJoinOrderingAndFilterPropagation(t *testing.T) {
 			t.Fatalf("output column names mismatch: got=%v want=%v", optCompiled.Columns(), refCompiled.Columns())
 		}
 		var gotStrs, wantStrs []string
-		for _, r := range shardservice.JSONRows(&gotRows) {
+		for _, r := range shardtest.JSONRows(&gotRows) {
 			gotStrs = append(gotStrs, joinedSQLCells(r))
 		}
 		for cur.Next() {
@@ -1067,7 +1072,7 @@ func TestCoordinatorJoinOrderingAndFilterPropagation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if gotInner.Rows.Len() != 1 || joinedSQLCells(shardservice.JSONRow(&gotInner.Rows, 0)) != joinedSQLCells(shardservice.JSONRow(&wantInner.Rows, 0)) {
+		if gotInner.Rows.Len() != 1 || joinedSQLCells(shardtest.JSONRow(&gotInner.Rows, 0)) != joinedSQLCells(shardtest.JSONRow(&wantInner.Rows, 0)) {
 			t.Fatalf("inner join propagated filter mismatch: got=%v want=%v", gotInner.Rows, wantInner.Rows)
 		}
 
@@ -1083,7 +1088,7 @@ func TestCoordinatorJoinOrderingAndFilterPropagation(t *testing.T) {
 		if !strings.Contains(leftSQLs, `FROM "users" WHERE "uid" = ?`) {
 			t.Fatalf("expected directional LEFT JOIN filter on users shard scan, got:\n%s", leftSQLs)
 		}
-		if gotLeft.Rows.Len() != 1 || joinedSQLCells(shardservice.JSONRow(&gotLeft.Rows, 0)) != "5|null" {
+		if gotLeft.Rows.Len() != 1 || joinedSQLCells(shardtest.JSONRow(&gotLeft.Rows, 0)) != "5|null" {
 			t.Fatalf("LEFT JOIN unmatched row = %v, want [5|null]", gotLeft.Rows)
 		}
 
@@ -1244,7 +1249,7 @@ func TestLiveRF3CoordinatorProjectionAndJoinOrder(t *testing.T) {
 				t.Fatalf("EXPLAIN/result mismatch: exp=%+v res=%+v", exp, res)
 			}
 			var got []string
-			for _, r := range shardservice.JSONRows(&res.Rows) {
+			for _, r := range shardtest.JSONRows(&res.Rows) {
 				got = append(got, joinedSQLCells(r))
 			}
 			if !reflect.DeepEqual(got, tc.wantRows) {

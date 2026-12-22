@@ -1,26 +1,27 @@
 package durable
 
 import (
+	"bytes"
 	"errors"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 // canMergePrimaryBatchColumns reports whether a leaf's changes can be merged
-// into its stored columns. Exact indexes and tail lineages need the old rows,
-// and waiting overlay rows name slots that a merge renumbers.
+// into its stored columns. Exact indexes and tail lineages need the old rows.
 func (c *Table) canMergePrimaryBatchColumns(
 	state *fileStoreState, leaf *primaryBatchLeaf, stripe *storeio.CompactPrimaryStripeView,
 ) bool {
 	return !primarySlotGeometryMaintained(state.root) && !c.primaryExactActive() &&
 		c.primaryTailSplit == nil && !c.canSplitIndexedOverlay() &&
-		!(c.primaryUnifiedOverlay != nil && c.primaryUnifiedOverlay.pendingBucket(leaf.resident.Bucket)) &&
+		(c.absorbOverlayOnCOW || !c.primaryUnifiedOverlay.pendingBucket(leaf.resident.Bucket)) &&
 		storeio.CanMergeCompactPrimaryStripe(stripe, c.primaryUnifiedBuilder)
 }
 
-// mergePrimaryBatchColumns builds one leaf's new page from its stored columns
-// and the batch's changes, without rendering a row. If the result doesn't fit
-// one leaf, it returns the key to split at with errBatchLeafFull.
+// mergePrimaryBatchColumns builds one leaf's new page from its stored
+// columns, its waiting overlay rows and the batch's changes, without rendering
+// a row. A key in both takes the batch's change. If the result doesn't fit one
+// leaf, it returns the key to split at with errBatchLeafFull.
 func (c *Table) mergePrimaryBatchColumns(
 	baseGen uint64, leaf *primaryBatchLeaf, stripe *storeio.CompactPrimaryStripeView,
 	bounds storeio.CommonPrimaryLeafBounds, maintainSlots bool,
@@ -28,15 +29,39 @@ func (c *Table) mergePrimaryBatchColumns(
 	leaf.columnMerged, c.structuralRows = true, c.structuralRows[:0]
 	c.batchPrimaryChanges = c.batchPrimaryChanges[:0]
 	c.batchPrimaryReplacements = c.batchPrimaryReplacements[:0]
-	leaf.applied, leaf.docDelta, leaf.initialLen = 0, 0, stripe.Len()
+	c.batchWaitingChanges = c.batchWaitingChanges[:0]
+	overlay := c.primaryUnifiedOverlay
+	if overlay.pendingBucket(leaf.resident.Bucket) {
+		if c.batchWaitingChanges, err = overlay.appendBucketChanges(
+			c.batchWaitingChanges, leaf.resident.Bucket, baseGen,
+		); err != nil {
+			return nil, err
+		}
+	}
+	waiting := c.batchWaitingChanges
+	absorbs := len(waiting) != 0
+	_, waitingRows := overlay.pendingBucketDeltas(leaf.resident.Bucket)
+	leaf.applied, leaf.docDelta, leaf.initialLen = 0, 0, stripe.Len()+waitingRows
 	for at := leaf.mutationAt; at < leaf.mutationEnd; at++ {
 		mutation := &c.batchPrimaryMutations[at]
-		rank, found := stripe.FindKey(mutation.key)
+		for len(waiting) != 0 && bytes.Compare(waiting[0].Key, mutation.key) < 0 {
+			c.batchPrimaryChanges = append(c.batchPrimaryChanges, waiting[0])
+			waiting = waiting[1:]
+		}
+		rank, stored := stripe.FindKey(mutation.key)
+		found := stored
+		if len(waiting) != 0 && bytes.Equal(waiting[0].Key, mutation.key) {
+			if found = !waiting[0].Remove; !found && mutation.remove {
+				// The row is already deleted, but its leaf still holds it.
+				c.batchPrimaryChanges = append(c.batchPrimaryChanges, waiting[0])
+			}
+			waiting = waiting[1:]
+		}
 		if !found && mutation.remove {
 			continue
 		}
-		if found {
-			mutation.found = true
+		mutation.found = found
+		if stored {
 			mutation.oldSlot, _ = stripe.PostingSlot(rank)
 			if ref, overflow := stripe.OverflowRef(rank); overflow {
 				if err := c.retirePrimaryBatchOverflow(ref, bounds); err != nil {
@@ -61,14 +86,15 @@ func (c *Table) mergePrimaryBatchColumns(
 			Key: mutation.key, Value: mutation.stored, Remove: mutation.remove,
 		})
 	}
-	if leaf.applied == 0 {
+	c.batchPrimaryChanges = append(c.batchPrimaryChanges, waiting...)
+	if leaf.applied == 0 && !absorbs {
 		leaf.skip = true
 		return nil, nil
 	}
 	leaf.finalLen = leaf.initialLen + leaf.docDelta
 	leaf.frameGen = baseGen + 1
 	// A few updates that each change one value rewrite only those columns.
-	if len(c.batchPrimaryReplacements) == leaf.applied && leaf.applied <= stripe.Len()/8 {
+	if !absorbs && len(c.batchPrimaryReplacements) == leaf.applied && leaf.applied <= stripe.Len()/8 {
 		image, patched, err := stripe.PatchCompactPrimaryStripeReplacements(
 			c.primaryLeafScratch, leaf.frameGen, c.batchPrimaryReplacements, c.primaryUnifiedBuilder,
 		)

@@ -4,6 +4,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 )
 
 // rowsOfJSON builds the result whose cells have the given JSON texts.
@@ -34,7 +35,7 @@ func cellOfJSON(cell shardservice.Cell) query.Cell {
 func cellsOf(rows colwire.Rows) [][]shardservice.Cell {
 	out := make([][]shardservice.Cell, rows.Len())
 	for i := range out {
-		out[i] = shardservice.JSONRow(&rows, i)
+		out[i] = shardtest.JSONRow(&rows, i)
 	}
 	return out
 }

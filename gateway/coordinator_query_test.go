@@ -14,6 +14,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -65,7 +66,7 @@ func TestCoordinatorQueryMatchesGlobalSQLSemantics(t *testing.T) {
 				t.Fatal(err)
 			}
 			var got []string
-			for _, row := range shardservice.JSONRows(&result.Rows) {
+			for _, row := range shardtest.JSONRows(&result.Rows) {
 				got = append(got, joinedSQLCells(row))
 			}
 			if !reflect.DeepEqual(got, tc.want) {
@@ -156,7 +157,7 @@ func TestCoordinatorQueryPrunesNestedShardKeysWithoutCrossingLimit(t *testing.T)
 		profile := executor.profileFor(ClassBatch)
 		profile.PerShardRows = 1
 		result, err := executor.queryWithProfile(t.Context(), Query{SQL: `WITH c AS (SELECT tenant_id,n FROM messages) SELECT SUM(n)+1 FROM c WHERE tenant_id=?`, Params: []shardservice.Param{shardservice.StringParam(keys[0])}, Class: ClassBatch}, profile)
-		if err != nil || result == nil || result.ShardsFanned != 1 || result.Rows.Len() != 1 || joinedSQLCells(shardservice.JSONRow(&result.Rows, 0)) != "101" {
+		if err != nil || result == nil || result.ShardsFanned != 1 || result.Rows.Len() != 1 || joinedSQLCells(shardtest.JSONRow(&result.Rows, 0)) != "101" {
 			t.Fatalf("source filter: result=%+v err=%v", result, err)
 		}
 	})
@@ -211,7 +212,7 @@ func TestCoordinatorQueryPrunesNestedShardKeysWithoutCrossingLimit(t *testing.T)
 				t.Fatalf("EXPLAIN and execution disagree: explain=%+v result=%+v", explain, result)
 			}
 			var got []string
-			for _, row := range shardservice.JSONRows(&result.Rows) {
+			for _, row := range shardtest.JSONRows(&result.Rows) {
 				got = append(got, joinedSQLCells(row))
 			}
 			if !reflect.DeepEqual(got, tc.want) || result.ShardsFanned != tc.shards {
@@ -396,7 +397,7 @@ func TestCoordinatorQueryOutputArenaPacking(t *testing.T) {
 	if rows.Len() != numRows {
 		t.Fatalf("rows = %d, want %d", rows.Len(), numRows)
 	}
-	for r, row := range shardservice.JSONRows(&rows) {
+	for r, row := range shardtest.JSONRows(&rows) {
 		if got := joinedSQLCells(row); got != want[r] {
 			t.Fatalf("row[%d] = %q, want %q", r, got, want[r])
 		}
@@ -443,7 +444,7 @@ func TestCoordinatorQueryOutputArenaPacking(t *testing.T) {
 				t.Fatal(err)
 			}
 			var got []string
-			for _, row := range shardservice.JSONRows(&rows) {
+			for _, row := range shardtest.JSONRows(&rows) {
 				got = append(got, joinedSQLCells(row))
 			}
 			if !reflect.DeepEqual(got, tc.want) {
@@ -518,7 +519,7 @@ func TestCoordinatorQuerySourceIndexBudgetAndParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("tight 128KiB budget failed unexpectedly: %v", err)
 			}
-			if rows.Len() != 1 || joinedSQLCells(shardservice.JSONRow(&rows, 0)) != "100|4950" {
+			if rows.Len() != 1 || joinedSQLCells(shardtest.JSONRow(&rows, 0)) != "100|4950" {
 				t.Fatalf("got rows=%v, want [100|4950]", rows)
 			}
 
@@ -613,7 +614,7 @@ func TestCoordinatorQuerySourceIndexBudgetAndParity(t *testing.T) {
 				}
 				wantStrs = append(wantStrs, joinedSQLCells(cells))
 			}
-			for _, row := range shardservice.JSONRows(&gotRows) {
+			for _, row := range shardtest.JSONRows(&gotRows) {
 				gotStrs = append(gotStrs, joinedSQLCells(row))
 			}
 			if !reflect.DeepEqual(gotStrs, wantStrs) {

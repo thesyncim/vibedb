@@ -161,7 +161,6 @@ func TestTableBatchJoinMatchesDocuments(t *testing.T) {
 // Other statements keep reading tables.
 func TestTableBatchJoinShapes(t *testing.T) {
 	for _, sql := range []string{
-		`SELECT id FROM orders`,
 		`SELECT o.id FROM orders o JOIN customers c ON o.customer = c.id WHERE EXISTS (SELECT 1 FROM regions)`,
 		`SELECT o.id FROM orders o JOIN (SELECT id FROM customers) c ON o.customer = c.id`,
 		`WITH c AS (SELECT id FROM customers) SELECT o.id FROM orders o JOIN c ON o.customer = c.id`,
@@ -325,5 +324,111 @@ func TestTableBatchCrossJoinWithoutColumns(t *testing.T) {
 	defer s.Release()
 	if got, want := tableBatchResult(t, s, FromTableBatches([]TableBatch{{Table: "t", Rows: rows}}), nil), fmt.Sprintf("%d|\n", rows*rows); got != want {
 		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestSingleTableBatchMatchesDocuments(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		args []any
+	}{
+		{sql: `SELECT id FROM orders ORDER BY id`},
+		{sql: `SELECT id, note, amount FROM orders WHERE id >= 2 ORDER BY id`},
+		{sql: `SELECT id, note FROM orders WHERE customer = ? ORDER BY id`, args: []any{int64(1)}},
+		{sql: `SELECT id, note FROM orders WHERE note = ? ORDER BY id`, args: []any{"plain"}},
+		{sql: `SELECT id, amount FROM orders WHERE amount > 0 ORDER BY amount DESC, id ASC LIMIT 3 OFFSET 1`},
+		{sql: `SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM orders`},
+		{sql: `SELECT COUNT(*), SUM(id), MIN(note), MAX(note) FROM orders WHERE id >= 2`},
+		{sql: `SELECT customer, COUNT(*), SUM(amount), MIN(id), MAX(id) FROM orders GROUP BY customer ORDER BY customer`},
+		{sql: `SELECT customer, SUM(amount) FROM orders GROUP BY customer HAVING SUM(amount) > 5 ORDER BY customer`},
+		{sql: `SELECT id, id + 1, UPPER(note) FROM orders WHERE id > 1 ORDER BY id`},
+		{sql: `SELECT DISTINCT ON (customer) customer, id, note FROM orders ORDER BY customer, id`},
+		{sql: `SELECT customer, id, ROW_NUMBER() OVER (PARTITION BY customer ORDER BY id) FROM orders ORDER BY customer, id`},
+		{sql: `SELECT customer, string_agg(note, ',' ORDER BY id) FROM orders GROUP BY customer ORDER BY customer`},
+		{sql: `SELECT COUNT(*) FROM empty`},
+		{sql: `SELECT id FROM empty ORDER BY id`},
+		{sql: `SELECT id FROM orders WHERE false`},
+		{sql: `SELECT COUNT(*) FROM orders WHERE id > 999`},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			tree, err := sqlast.Parse(tc.sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := PrepareParsedStatement(tc.sql, tree)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer want.Release()
+			got, err := PrepareTableBatchJoin(tc.sql, tree, nil, tableBatchColumns)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer got.Release()
+			if !got.ReadsTableBatches() {
+				t.Fatalf("%s does not read table batches", tc.sql)
+			}
+			if !slices.Equal(got.Columns(), want.Columns()) {
+				t.Fatalf("columns %q, want %q", got.Columns(), want.Columns())
+			}
+			for _, size := range []int{1, 2, 100} {
+				batches, documents := tableBatchSources(t, size, want.Table())
+				rows := tableBatchResult(t, want, documents, tc.args)
+				for range 2 {
+					if columns := tableBatchResult(t, got, batches, tc.args); columns != rows {
+						t.Fatalf("batches of %d rows:\n%swant\n%s", size, columns, rows)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestSingleTableBatchWarmZeroAllocs(t *testing.T) {
+	batches, _ := tableBatchSources(t, 100, "orders")
+	for _, tc := range []struct {
+		name string
+		sql  string
+		args []any
+	}{
+		{"filter_order", `SELECT id, note, amount FROM orders WHERE id >= 2 ORDER BY id`, nil},
+		{"ungrouped_agg", `SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM orders`, nil},
+		{"grouped_agg", `SELECT customer, COUNT(*), SUM(id) FROM orders GROUP BY customer`, nil},
+		{"param_filter", `SELECT id, note FROM orders WHERE customer = ? ORDER BY id`, []any{int64(1)}},
+		{"scalar_expr", `SELECT id, id + 1 FROM orders WHERE id > 1 ORDER BY id`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree, err := sqlast.Parse(tc.sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := PrepareTableBatchJoin(tc.sql, tree, nil, tableBatchColumns)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Release()
+			if !s.ReadsTableBatches() {
+				t.Fatalf("%s does not read table batches", tc.sql)
+			}
+			var exec Exec
+			defer exec.Release()
+			// Warm up high-water marks.
+			for range 3 {
+				if _, err := s.RunInto(&exec, batches, tc.args); err != nil {
+					t.Fatal(err)
+				}
+			}
+			allocs := testing.AllocsPerRun(50, func() {
+				cur, err := s.RunInto(&exec, batches, tc.args)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for cur.Next() {
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("%s allocated %.2f allocs/run warm, want 0", tc.name, allocs)
+			}
+		})
 	}
 }
