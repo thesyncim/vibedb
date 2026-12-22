@@ -62,3 +62,18 @@ func TestReplicaConflictDefaultIsDeterministic(t *testing.T) {
 		})
 	}
 }
+
+// A CHECK is a rule for writing a row. PostgreSQL never applies it again to a
+// row already stored, so time passing cannot make one undeletable or a
+// snapshot invalid.
+func TestReplicaStoredRowOutlivesItsCheck(t *testing.T) {
+	v, key, row := employeeValidator(t)
+	// The row was written while this held; its time has passed since.
+	v.meta = determinismMeta(schemaFieldMeta{Path: "/name"}, `'2001-01-01T00:00:00Z'::timestamptz > now()`)
+	if got := v.ValidateDeleteOwnership(key, row, true, v.placement.target); got != replicatedstate.MutationValidationAccept {
+		t.Errorf("DELETE of a stored row: %v", got)
+	}
+	if got := v.ValidateImageRow(key, row); got != replicatedstate.MutationValidationAccept {
+		t.Errorf("snapshot audit of a stored row: %v", got)
+	}
+}
