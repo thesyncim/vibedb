@@ -226,7 +226,6 @@ func (snapshot *Snapshot) replicatedTableAtBytes(
 	if snapshot == nil || len(table) == 0 {
 		return replicatedCatalogTable{}, false
 	}
-	name := byteview.String(table)
 	low, high := 0, len(snapshot.replicatedTables)
 	for low < high {
 		middle := int(uint(low+high) >> 1)
@@ -234,7 +233,7 @@ func (snapshot *Snapshot) replicatedTableAtBytes(
 		if placement == nil {
 			return replicatedCatalogTable{}, false
 		}
-		if strings.Compare(name, placement.Table) > 0 {
+		if string(table) > placement.Table {
 			low = middle + 1
 		} else {
 			high = middle
@@ -245,7 +244,7 @@ func (snapshot *Snapshot) replicatedTableAtBytes(
 	}
 	entry := snapshot.replicatedTables[low]
 	placement := snapshot.replicatedTablePlacement(entry.planner)
-	return entry, placement != nil && name == placement.Table
+	return entry, placement != nil && string(table) == placement.Table
 }
 
 // ResolveReplicatedTableKey maps one already-canonical ordered primary key to
