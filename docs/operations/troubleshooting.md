@@ -14,7 +14,7 @@ client could confirm.
 | Topology command returned, process still draining | [Read the blockers](scaling.md#read-blockers) before stopping anything |
 
 For a first pass over a running cluster, point the doctor at each node's
-metrics listener. It checks endpoint health, quorum, leader balance,
+metrics listener. It checks endpoint health, quorum, replica agreement, leader balance,
 version skew, query errors, memory, backups and certificate expiry:
 
 ```sh
@@ -29,7 +29,7 @@ vibedb cluster doctor --cluster-root /abs/vibedb-dev
 ```
 
 ```text
-VibeDB Cluster Doctor — CRIT (targets=3 ok=17 warn=0 crit=3)
+VibeDB Cluster Doctor — CRIT (targets=3 ok=20 warn=0 crit=3)
 ------------------------------------------------------------------------------
 [OK  ] endpoint_health    http://127.0.0.1:19461       healthz and readyz OK
 [CRIT] memory_pagecache   http://127.0.0.1:19461       critical memory or page-cache pressure
@@ -84,6 +84,28 @@ If pressure persists, check `vibedb_txn_recovery_stuck` and
 head, plan and largest wave command until it reaches a terminal state.
 Compare the [budget](capacity-planning.md#request-ledger-budget)
 with the largest writes running together.
+
+### Replicas hold different rows
+
+`cluster doctor` reports `replica_digests` as critical, or
+`vibedb_rf3_divergent_replicas` or `vibedb_rf3_undecided_digest_groups` is
+above 0. Replicas that applied the same log hold different rows. That is a
+defect in the database or corrupted memory, not an overload.
+
+1. Find the line `RF3 replicas hold different rows` in the shard logs. It
+   names the group, the members, the first and latest check index and every
+   digest. `SIGUSR1` writes the same facts to the shard's diagnostics.
+2. Keep every replica's data directory and log. They are the evidence.
+3. With `divergent_members`, do not move, split or back up the group from
+   those members, and do not transfer leadership to them. If the leader
+   itself is named, transfer leadership to another member. Rows read from the
+   leader may have been wrong since `first_index`.
+4. With `undecided`, no majority agrees, often because a replica is down.
+   Bring it back: the next check can then name the odd one out.
+5. Report it with the log line. The database does not repair the replica.
+
+[Comparing replicas](../design/replication.md#comparing-replicas) explains the
+check and what it cannot see.
 
 ## Resolve an uncertain write
 

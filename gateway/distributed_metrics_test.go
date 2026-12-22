@@ -306,3 +306,28 @@ func TestDistributedMetricsAggregateSaturatesOverflow(t *testing.T) {
 		t.Fatalf("aggregate=%+v err=%v", aggregate, err)
 	}
 }
+
+// A node reports the divergence of every group it leads, so the cluster total
+// takes the node samples and not the group samples beside them.
+func TestDistributedMetricsCountDivergenceOncePerNode(t *testing.T) {
+	group := raftmember.GroupKey{ClusterID: [16]byte{1}, ClusterIncarnation: [16]byte{2},
+		TopologyRecoveryEpoch: 3, ShardIncarnation: [16]byte{4}, GroupID: [16]byte{5}}
+	metrics, err := NewDistributedMetrics(distributedMetricsTestOpener{}, []ReplicatedRoute{
+		{Group: group, Replicas: []ReplicatedEndpoint{{Member: 1, Node: rafttransport.NodeID{1}}, {Member: 2, Node: rafttransport.NodeID{2}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes := uint64(0)
+	for index := range metrics.slots {
+		metrics.slots[index].values[9].Store(1)
+		metrics.slots[index].values[10].Store(2)
+		if metrics.slots[index].nodeAggregate {
+			nodes++
+		}
+	}
+	aggregate, err := metrics.Aggregate()
+	if err != nil || nodes != 2 || aggregate.Cut.DivergentReplicas != nodes || aggregate.Cut.UndecidedDigestGroups != 2*nodes {
+		t.Fatalf("nodes=%d aggregate=%+v err=%v", nodes, aggregate, err)
+	}
+}

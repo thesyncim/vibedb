@@ -117,13 +117,13 @@ vibedb_tls_cert_not_after_seconds{profile="gateway",certificate="leaf"} %d
 	if report.Overall != DoctorOK || report.ExitCode != 0 || report.Counts.Warn != 0 || report.Counts.Crit != 0 {
 		t.Fatalf("unexpected healthy report: %+v", report)
 	}
-	// Verify all 8 check families are represented.
+	// Verify all 9 check families are represented.
 	seenChecks := map[string]bool{}
 	for _, f := range report.Findings {
 		seenChecks[f.Check] = true
 	}
 	for _, want := range []string{
-		"endpoint_health", "raft_quorum", "leader_balance", "version_skew",
+		"endpoint_health", "raft_quorum", "replica_digests", "leader_balance", "version_skew",
 		"memory_pagecache", "wal_backup", "tls_cert_expiry", "query_health",
 	} {
 		if !seenChecks[want] {
@@ -161,6 +161,8 @@ func TestClusterDoctorDegradedQuorumSkewMemoryWALAndSlowQueries(t *testing.T) {
 vibedb_raft_leader_groups 10
 vibedb_raft_groups_without_leader 1
 vibedb_raft_under_replicated_groups 2
+vibedb_rf3_divergent_replicas 1
+vibedb_rf3_undecided_digest_groups 1
 vibedb_resource_memory_bytes 980000000
 vibedb_resource_memory_limit_bytes 1000000000
 vibedb_memory_shedding 1
@@ -228,8 +230,9 @@ vibedb_raft_leader_groups 0
 
 	assertCheckStatus("endpoint_health", DoctorWARN) // /readyz 503 draining
 	assertCheckStatus("raft_quorum", DoctorCRIT)     // group without leader
-	assertCheckStatus("leader_balance", DoctorWARN)  // 10 vs 0 leaders across 2 nodes
-	assertCheckStatus("version_skew", DoctorWARN)    // compatible 1.0 + 1.1 skew
+	assertCheckStatus("replica_digests", DoctorCRIT)
+	assertCheckStatus("leader_balance", DoctorWARN) // 10 vs 0 leaders across 2 nodes
+	assertCheckStatus("version_skew", DoctorWARN)   // compatible 1.0 + 1.1 skew
 	assertCheckStatus("memory_pagecache", DoctorCRIT)
 	assertCheckStatus("wal_backup", DoctorCRIT)
 	assertCheckStatus("query_health", DoctorCRIT) // stuck 45s tx + 33% error rate

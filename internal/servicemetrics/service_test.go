@@ -55,7 +55,8 @@ func (*testConnection) TrafficClass() rafttransport.TrafficClass {
 func TestAuthenticatedMetricsServiceRoundTripAndCorruption(t *testing.T) {
 	want := raftservice.ProgressMetricsSnapshot{ProposalCommands: 1, ProposalBytes: 2,
 		AppliedEntries: 3, ReadyPersisted: 4, SnapshotsFinished: 5,
-		ReadCompletions: 6, Faults: 7, CommitAdvancements: 8, CommittedEntries: 9}
+		ReadCompletions: 6, Faults: 7, CommitAdvancements: 8, CommittedEntries: 9,
+		DivergentReplicas: 10, UndecidedDigestGroups: 11}
 	identity := rafttransport.PeerIdentity{Node: rafttransport.NodeID{1}}
 	service, err := NewService(ServiceOptions{Provider: testProvider{snapshot: want},
 		Authorize:     func(peer rafttransport.PeerIdentity) bool { return peer == identity },

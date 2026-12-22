@@ -119,6 +119,37 @@ stateDiagram-v2
 Quorum behavior: 3 or 2 reachable voters commit; 1 or 0 fail closed
 (`TestRF3AllThreeVoterQuorumCutsFailClosedOrCommit`).
 
+## Comparing replicas
+
+Replicas apply the same log, so they must hold the same rows. Each keeps a
+digest that chains every row change since the group began. If two replicas
+ever differ, their digests differ at every later index.
+
+1. The leader picks the newest entry it is appending as the check index and
+   names it in the append messages: 8 bytes.
+2. Each replica notes its digest when it applies exactly that entry. Its next
+   append response carries the index and 16 bytes of the digest. A replica
+   that had already applied past the index says so instead.
+3. Once all voters have answered, the leader compares them with its own. It
+   starts the next check at least 64 entries later. A stopped voter holds a
+   check open for at most 16,384 entries.
+4. When a group falls asleep, each follower's quiescence echo carries its
+   digest, so the last entries of an idle group are compared too.
+
+A comparison needs no message of its own and no timer. The digest that a
+majority of the voters holds is right, even against the leader. Without a
+majority the leader reports the difference and names nobody. A new leader
+starts over, so a report always comes from the current one.
+
+A difference is reported in three places. The shard logs the group, the
+members, both check indexes and every digest. The [gauges](../operations/observability.md)
+count divergent replicas and undecided groups. `vibedb cluster doctor` turns
+either into a critical finding. **Detection changes nothing by itself: a
+divergent replica keeps serving until an operator acts.**
+
+The digest covers changes the replicas applied. It does not read stored rows
+back, so it cannot see damage to a file on disk.
+
 ## Idle quiescence
 
 A quiet group can stop its Raft timers and heartbeats. All voters must
@@ -230,6 +261,7 @@ still counts against its queue limits.
 | Claim | Test |
 | --- | --- |
 | Three or two reachable voters commit, and one or none fail closed, for every cut of a three-voter group. | `TestRF3AllThreeVoterQuorumCutsFailClosedOrCommit` in [owner_rf3_multigroup_transaction_test.go](../../internal/raftservice/owner_rf3_multigroup_transaction_test.go) |
+| Replicas are compared while busy and when idle, and a differing one is named. | `TestThreeRealHostsCompareDigests` in [replica_digest_test.go](../../internal/multiraft/replica_digest_test.go) |
 | Three real hosts go quiet, stop heartbeats and wake at once on new work. | `TestThreeRealHostsQuiesceStopHeartbeatsAndWakeImmediately` in [quiescence_test.go](../../internal/multiraft/quiescence_test.go) |
 | A quiet group still fails over and recovers from a partition. | `TestThreeRealHostsFailoverAndPartitionRecoveryFromQuiescentState` |
 | A follower woken by a pre-vote elects only after its lease. | `TestThreeRealHostsQuiescentFollowerWokenByPreVoteElectsAfterItsLease` |

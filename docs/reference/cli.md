@@ -211,7 +211,7 @@ bulk mode helped and where it cost more.
 ### `cluster doctor`
 
 Check `/healthz`, `/readyz`, `/metrics` and TLS certificates on gateways
-and shards. Start with quorum, leader balance and version skew. Then
+and shards. Start with quorum, replica agreement, leader balance and version skew. Then
 look for certificate expiry, query failures, low disk space, memory or
 page-cache pressure, and lag in the WAL, archive or backups.
 
