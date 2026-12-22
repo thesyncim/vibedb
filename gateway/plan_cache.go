@@ -32,12 +32,19 @@ type executorPlanSlot struct {
 	used  atomic.Uint32
 }
 
+// executorPlanBucket pads each 4-way bucket to a 64-byte cache line so
+// unrelated buckets never false-share on concurrent updates.
+type executorPlanBucket struct {
+	ways [executorPlanCacheWays]atomic.Pointer[executorPlanSlot]
+	_    [32]byte
+}
+
 // executorPlanSnapshot is a fixed-size, lock-free 4-way set-associative
 // Clock-LRU table published once into Executor.planSnap. Updates mutate only a
 // single atomic slot pointer under Executor.planMu, eliminating O(N) maps.Copy
 // allocations on cache miss or replacement.
 type executorPlanSnapshot struct {
-	buckets [executorPlanCacheBuckets][executorPlanCacheWays]atomic.Pointer[executorPlanSlot]
+	buckets [executorPlanCacheBuckets]executorPlanBucket
 	hands   [executorPlanCacheBuckets]uint8 // mutated only under Executor.planMu
 }
 
@@ -149,7 +156,7 @@ func (s *executorPlanSnapshot) lookup(sqlText string, hash uint64) (*executorPla
 	}
 	bucket := &s.buckets[hash&(executorPlanCacheBuckets-1)]
 	for i := range executorPlanCacheWays {
-		slot := bucket[i].Load()
+		slot := bucket.ways[i].Load()
 		if slot != nil && slot.hash == hash && slot.key == sqlText {
 			if slot.used.Load() == 0 {
 				slot.used.Store(1)
@@ -283,7 +290,7 @@ func (e *Executor) publishPhysical(
 	// 1. Replace existing slot for the same key or claim an empty slot.
 	targetWay := -1
 	for i := range executorPlanCacheWays {
-		cur := bucket[i].Load()
+		cur := bucket.ways[i].Load()
 		if cur == nil {
 			if targetWay < 0 {
 				targetWay = i
@@ -302,7 +309,7 @@ func (e *Executor) publishPhysical(
 		hand := int(snap.hands[bucketIdx])
 		for step := 0; step < executorPlanCacheWays*2; step++ {
 			way := (hand + step) & (executorPlanCacheWays - 1)
-			cur := bucket[way].Load()
+			cur := bucket.ways[way].Load()
 			if cur == nil {
 				targetWay = way
 				break
@@ -315,7 +322,7 @@ func (e *Executor) publishPhysical(
 		}
 		if targetWay < 0 {
 			targetWay = hand
-			if cur := bucket[targetWay].Load(); cur != nil {
+			if cur := bucket.ways[targetWay].Load(); cur != nil {
 				delete(e.planCache, cur.key)
 			}
 		}
@@ -323,7 +330,7 @@ func (e *Executor) publishPhysical(
 	}
 
 	e.planCache[key] = entry
-	bucket[targetWay].Store(newSlot)
+	bucket.ways[targetWay].Store(newSlot)
 }
 
 // distributedPlanCacheKey uniquely identifies a distributed physical plan
@@ -354,15 +361,24 @@ type distributedPlanCacheSlot struct {
 	used     atomic.Uint32
 }
 
+type distributedPlanBucket struct {
+	ways [executorPlanCacheWays]atomic.Pointer[distributedPlanCacheSlot]
+	_    [32]byte
+}
+
+type distributedPlanBucketMeta struct {
+	mu   sync.Mutex
+	hand uint8
+	_    [48]byte
+}
+
 // distributedPlanCache is a 4-way set-associative Clock-LRU cache used by
 // optimizeDistributedAccessPlan to cache physical plans for aggregate and
-// GROUP BY queries. Reads (get) are completely lock-free and zero-allocation;
-// cold writes (put) serialize per bucket so concurrent misses never insert
-// duplicate slots for the same key across ways.
+// GROUP BY queries. Buckets and write metadata are cache-line padded so reads
+// are completely lock-free, zero-allocation, and free of cross-bucket false sharing.
 type distributedPlanCache struct {
-	buckets  [executorPlanCacheBuckets][executorPlanCacheWays]atomic.Pointer[distributedPlanCacheSlot]
-	bucketMu [executorPlanCacheBuckets]sync.Mutex
-	hands    [executorPlanCacheBuckets]uint8 // guarded by bucketMu[bucketIdx]
+	buckets [executorPlanCacheBuckets]distributedPlanBucket
+	meta    [executorPlanCacheBuckets]distributedPlanBucketMeta
 }
 
 var sharedAggregatePlanCache distributedPlanCache
@@ -439,7 +455,7 @@ func snapshotCatalogDigest(snap *Snapshot, route distribution.Route) uint64 {
 func (c *distributedPlanCache) get(key distributedPlanCacheKey) (*queryplanner.Plan, queryplanner.OptimizerStatistics, bool) {
 	bucket := &c.buckets[key.hash()&(executorPlanCacheBuckets-1)]
 	for i := range executorPlanCacheWays {
-		slot := bucket[i].Load()
+		slot := bucket.ways[i].Load()
 		if slot != nil && slot.key == key && slot.physical != nil {
 			if slot.used.Load() == 0 {
 				slot.used.Store(1)
@@ -459,13 +475,14 @@ func (c *distributedPlanCache) put(key distributedPlanCacheKey, physical *queryp
 	ns := &distributedPlanCacheSlot{key: key, physical: physical, planning: planning}
 	ns.used.Store(1)
 
-	c.bucketMu[bucketIdx].Lock()
-	defer c.bucketMu[bucketIdx].Unlock()
+	meta := &c.meta[bucketIdx]
+	meta.mu.Lock()
+	defer meta.mu.Unlock()
 
 	bucket := &c.buckets[bucketIdx]
 	targetWay := -1
 	for i := range executorPlanCacheWays {
-		cur := bucket[i].Load()
+		cur := bucket.ways[i].Load()
 		if cur == nil {
 			if targetWay < 0 {
 				targetWay = i
@@ -479,10 +496,10 @@ func (c *distributedPlanCache) put(key distributedPlanCacheKey, physical *queryp
 	}
 	if targetWay < 0 {
 		// Bucket is full: 2-pass Clock-LRU sweep starting from the bucket hand.
-		hand := int(c.hands[bucketIdx])
+		hand := int(meta.hand)
 		for step := 0; step < executorPlanCacheWays*2; step++ {
 			way := (hand + step) & (executorPlanCacheWays - 1)
-			cur := bucket[way].Load()
+			cur := bucket.ways[way].Load()
 			if cur == nil || cur.used.Swap(0) == 0 {
 				targetWay = way
 				break
@@ -491,9 +508,9 @@ func (c *distributedPlanCache) put(key distributedPlanCacheKey, physical *queryp
 		if targetWay < 0 {
 			targetWay = hand
 		}
-		c.hands[bucketIdx] = uint8((targetWay + 1) & (executorPlanCacheWays - 1))
+		meta.hand = uint8((targetWay + 1) & (executorPlanCacheWays - 1))
 	}
-	bucket[targetWay].Store(ns)
+	bucket.ways[targetWay].Store(ns)
 }
 
 func targetsDigest(targets []distribution.Target) uint64 {

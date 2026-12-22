@@ -730,9 +730,9 @@ func TestParticipantStoreScanSQLCacheStrictlyBoundedRace(t *testing.T) {
 		if got != want {
 			t.Fatalf("cachedScanSQL(%s) = %q, want %q", table, got, want)
 		}
-		store.mu.RLock()
+		store.mu.Lock()
 		size := len(store.scanSQLCache)
-		store.mu.RUnlock()
+		store.mu.Unlock()
 		if size > maxParticipantScanSQLCacheEntries {
 			t.Fatalf("scanSQLCache grew to %d > max %d", size, maxParticipantScanSQLCacheEntries)
 		}
@@ -756,9 +756,9 @@ func TestParticipantStoreScanSQLCacheStrictlyBoundedRace(t *testing.T) {
 	}
 	wg.Wait()
 
-	store.mu.RLock()
+	store.mu.Lock()
 	finalSize := len(store.scanSQLCache)
-	store.mu.RUnlock()
+	store.mu.Unlock()
 	if finalSize > maxParticipantScanSQLCacheEntries {
 		t.Fatalf("concurrent scanSQLCache size = %d > max %d", finalSize, maxParticipantScanSQLCacheEntries)
 	}
