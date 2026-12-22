@@ -62,6 +62,30 @@ func (b *RowBatch) AppendString(key string, doc []byte) {
 	b.off = append(b.off, start, mid, uint32(len(b.data)))
 }
 
+// moveRow makes row dst the row now at src, dst <= src. Only the row's
+// offsets or views move; an owned row's bytes stay where they are.
+func (b *RowBatch) moveRow(dst, src int) {
+	if dst == src {
+		return
+	}
+	if len(b.views) != 0 {
+		b.views[2*dst], b.views[2*dst+1] = b.views[2*src], b.views[2*src+1]
+		return
+	}
+	copy(b.off[3*dst:3*dst+3], b.off[3*src:3*src+3])
+}
+
+// truncate keeps the first n rows. An owned batch keeps its bytes until
+// Reset, so a filtered batch never copies a surviving row.
+func (b *RowBatch) truncate(n int) {
+	if len(b.views) != 0 {
+		clear(b.views[2*n:])
+		b.views = b.views[:2*n]
+		return
+	}
+	b.off = b.off[:3*n]
+}
+
 // adoptTail records a row whose key and document a backend already wrote
 // as the last bytes of the batch buffer: key data[start:mid], document
 // data[mid:]. It copies nothing.

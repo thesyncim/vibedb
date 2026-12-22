@@ -105,7 +105,7 @@ func seedRows(n int) map[string]string {
 func scanAll(t testing.TB, r Reader, span Span, batchRows int) []string {
 	t.Helper()
 	var out []string
-	if err := r.Scan(context.Background(), span, batchRows, func(b *RowBatch) error {
+	if err := r.Scan(context.Background(), span, nil, batchRows, func(b *RowBatch) error {
 		if b.Len() > batchRows && batchRows > 0 {
 			t.Fatalf("batch of %d rows, limit %d", b.Len(), batchRows)
 		}
@@ -160,7 +160,7 @@ func TestReaderContract(t *testing.T) {
 			}
 			// Early stop.
 			seen := 0
-			if err := r.Scan(context.Background(), Span{}, 10, func(b *RowBatch) error {
+			if err := r.Scan(context.Background(), Span{}, nil, 10, func(b *RowBatch) error {
 				seen += b.Len()
 				return ErrStop
 			}); err != nil || seen != 10 {
@@ -289,13 +289,24 @@ func TestWarmedReadsAllocateNothing(t *testing.T) {
 			var dst RowBatch
 			var total int
 			sink := func(b *RowBatch) error { total += b.Len(); return nil }
+			push, err := NewPushdown([]string{"n", "id"}, []Term{
+				{Column: 0, Op: OpGE, Kind: LitNumber, Lit: []byte("100")},
+				{Column: 1, Op: OpLT, Kind: LitString, Lit: []byte("k1900")},
+			}, []int{1})
+			if err != nil {
+				t.Fatal(err)
+			}
 			for _, r := range []Reader{base, view} {
 				run := func() {
 					dst.Reset()
 					if err := r.Get(ctx, keys, &dst, found); err != nil {
 						t.Fatal(err)
 					}
-					if err := r.Scan(ctx, Span{}, 0, sink); err != nil {
+					if err := r.Scan(ctx, Span{}, nil, 0, sink); err != nil {
+						t.Fatal(err)
+					}
+					// Filtered and projected at the source, still allocation-free.
+					if err := r.Scan(ctx, Span{}, push, 0, sink); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -328,7 +339,7 @@ func BenchmarkScan(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if err := r.Scan(ctx, Span{}, 0, sink); err != nil {
+				if err := r.Scan(ctx, Span{}, nil, 0, sink); err != nil {
 					b.Fatal(err)
 				}
 			}

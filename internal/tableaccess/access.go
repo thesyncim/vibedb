@@ -57,10 +57,13 @@ type Reader interface {
 	// while the reader's snapshot is open and, in a Txn, until the next
 	// write through it. Reset dst before reusing it with another reader.
 	Get(ctx context.Context, keys [][]byte, dst *RowBatch, found []bool) error
-	// Scan delivers every row inside span in batches of at most batchRows
-	// (DefaultBatchRows when zero). Rows arrive in key order when Ordered
-	// reports true.
-	Scan(ctx context.Context, span Span, batchRows int, sink Sink) error
+	// Scan delivers every row inside span that push keeps, in batches of at
+	// most batchRows (DefaultBatchRows when zero), projected as push says. A
+	// nil push keeps whole rows. The backend applies push before the sink
+	// runs, so a batch may hold fewer than batchRows rows before the end and
+	// an empty batch is never delivered. Rows arrive in key order when
+	// Ordered reports true.
+	Scan(ctx context.Context, span Span, push *Pushdown, batchRows int, sink Sink) error
 	// Ordered reports whether Scan delivers rows in primary-key order.
 	Ordered() bool
 }

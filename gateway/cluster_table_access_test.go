@@ -19,6 +19,7 @@ import (
 type countingParticipants struct {
 	*ShardParticipantAdapter
 	points, batches, pages atomic.Int64
+	wireBytes              atomic.Int64  // keys and values a reply carries
 	latency                time.Duration // simulated network round trip
 }
 
@@ -38,23 +39,37 @@ func (c *countingParticipants) ReadMVCCBatch(ctx context.Context, groupID uint64
 	c.batches.Add(1)
 	c.wait()
 	out := make([]distributedtxn.ParticipantReadResult, len(keys))
+	n := 0
 	for i, key := range keys {
 		res, err := c.ShardParticipantAdapter.ReadMVCC(ctx, groupID, key, cut, txnID)
 		if err != nil {
 			return nil, err
 		}
 		out[i] = res
+		n += len(res.Value) + 1
 	}
+	c.wireBytes.Add(int64(n))
 	return out, nil
 }
 
 func (c *countingParticipants) ScanKeyPageInto(ctx context.Context, groupID uint64, prefix, after []byte, limit int, scratch *distributedtxn.ScanScratch) ([][]byte, []byte, error) {
 	c.pages.Add(1)
 	c.wait()
-	return c.ShardParticipantAdapter.ScanKeyPageInto(ctx, groupID, prefix, after, limit, scratch)
+	keys, next, err := c.ShardParticipantAdapter.ScanKeyPageInto(ctx, groupID, prefix, after, limit, scratch)
+	n := len(next)
+	for _, k := range keys {
+		n += len(k)
+	}
+	c.wireBytes.Add(int64(n))
+	return keys, next, err
 }
 
-func (c *countingParticipants) reset() { c.points.Store(0); c.batches.Store(0); c.pages.Store(0) }
+func (c *countingParticipants) reset() {
+	c.points.Store(0)
+	c.batches.Store(0)
+	c.pages.Store(0)
+	c.wireBytes.Store(0)
+}
 
 type clusterAccessHarness struct {
 	exec  *Executor
@@ -155,7 +170,7 @@ func TestClusterTableAccessContract(t *testing.T) {
 	}
 	h.parts.reset()
 	seen := map[string]string{}
-	err := table.Scan(ctx, tableaccess.Span{}, 16, func(b *tableaccess.RowBatch) error {
+	err := table.Scan(ctx, tableaccess.Span{}, nil, 16, func(b *tableaccess.RowBatch) error {
 		if b.Len() > 16 {
 			t.Fatalf("batch of %d rows, want at most 16", b.Len())
 		}
@@ -183,7 +198,7 @@ func TestClusterTableAccessContract(t *testing.T) {
 	// A bounded span and an early stop.
 	n := 0
 	span := tableaccess.Span{Lower: itemKey(51), Upper: itemKey(61)}
-	if err := table.Scan(ctx, span, 0, func(b *tableaccess.RowBatch) error {
+	if err := table.Scan(ctx, span, nil, 0, func(b *tableaccess.RowBatch) error {
 		for i := range b.Len() {
 			if !span.Contains(b.Key(i)) {
 				t.Fatalf("row %q outside span", b.Key(i))
@@ -197,7 +212,7 @@ func TestClusterTableAccessContract(t *testing.T) {
 	if n != 5 {
 		t.Fatalf("span scan saw %d rows, want 5", n)
 	}
-	if err := table.Scan(ctx, tableaccess.Span{}, 1, func(*tableaccess.RowBatch) error { return tableaccess.ErrStop }); err != nil {
+	if err := table.Scan(ctx, tableaccess.Span{}, nil, 1, func(*tableaccess.RowBatch) error { return tableaccess.ErrStop }); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Rollback(ctx); err != nil {
@@ -309,7 +324,7 @@ func TestClusterTableAccessTxn(t *testing.T) {
 			t.Fatal(err)
 		}
 		n := 0
-		if err := r.Scan(ctx, tableaccess.Span{}, 0, func(b *tableaccess.RowBatch) error { n += b.Len(); return nil }); err != nil {
+		if err := r.Scan(ctx, tableaccess.Span{}, nil, 0, func(b *tableaccess.RowBatch) error { n += b.Len(); return nil }); err != nil {
 			t.Fatal(err)
 		}
 		return n
@@ -383,7 +398,7 @@ func BenchmarkClusterTableAccessScan(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			rows = 0
-			if err := table.Scan(ctx, tableaccess.Span{}, 0, func(batch *tableaccess.RowBatch) error {
+			if err := table.Scan(ctx, tableaccess.Span{}, nil, 0, func(batch *tableaccess.RowBatch) error {
 				rows += batch.Len()
 				return nil
 			}); err != nil {
@@ -409,4 +424,67 @@ func BenchmarkClusterTableAccessScan(b *testing.B) {
 		}
 		report(b, rows)
 	})
+}
+
+// wideDoc is a twelve-column row.
+func wideDoc(i int) []byte {
+	return []byte(fmt.Sprintf(`{"id":"k%04d","n":%d,"c2":"alpha-%04d","c3":%d,"c4":"bravo-%04d","c5":%d.5,`+
+		`"c6":"charlie-%04d","c7":true,"c8":"delta-%04d","c9":%d,"c10":"echo-%04d","c11":null}`,
+		i, i, i, i*3, i, i, i, i, i*7, i))
+}
+
+// BenchmarkClusterTableAccessScanPushdown scans 2048 twelve-column rows over
+// two shards at a simulated 200us round trip with a 1%-selective filter
+// (n < 21) projecting two of the twelve columns. wire-B/op counts the keys
+// and values participant replies carry.
+func BenchmarkClusterTableAccessScanPushdown(b *testing.B) {
+	ctx := context.Background()
+	h := newClusterAccessHarness(&testing.T{})
+	var ws DistributedTxWorkspace
+	s, table := h.begin(b, &ws)
+	const n = 2048
+	for i := range n {
+		if err := table.Put(ctx, itemKey(i), wideDoc(i)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if _, err := s.Commit(ctx); err != nil {
+		b.Fatal(err)
+	}
+	h.parts.latency = 200 * time.Microsecond
+	filter := []tableaccess.Term{{Column: 0, Op: tableaccess.OpLT, Kind: tableaccess.LitNumber, Lit: []byte("21")}}
+	push, _ := tableaccess.NewPushdown([]string{"n", "id"}, filter, nil)
+	project, _ := tableaccess.NewPushdown([]string{"n", "id"}, filter, []int{1, 0})
+	for _, c := range []struct {
+		name string
+		push *tableaccess.Pushdown
+	}{{"none", nil}, {"filter", push}, {"filter-project", project}} {
+		b.Run(c.name, func(b *testing.B) {
+			s, table := h.begin(b, &ws)
+			defer s.Rollback(ctx)
+			h.parts.reset()
+			rows, delivered := 0, 0
+			b.ReportAllocs()
+			for b.Loop() {
+				rows = 0
+				if err := table.Scan(ctx, tableaccess.Span{}, c.push, 0, func(batch *tableaccess.RowBatch) error {
+					rows += batch.Len()
+					for i := range batch.Len() {
+						delivered += len(batch.Key(i)) + len(batch.Doc(i))
+					}
+					return nil
+				}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if want := map[bool]int{true: n, false: 21}[c.push == nil]; rows != want {
+				b.Fatalf("scanned %d rows, want %d", rows, want)
+			}
+			trips := h.parts.batches.Load() + h.parts.points.Load() + h.parts.pages.Load()
+			b.ReportMetric(float64(trips)/float64(b.N), "roundtrips/op")
+			b.ReportMetric(float64(h.parts.wireBytes.Load())/float64(b.N), "wire-B/op")
+			b.ReportMetric(float64(delivered)/float64(b.N), "delivered-B/op")
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/row")
+		})
+	}
 }

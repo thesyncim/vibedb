@@ -270,11 +270,14 @@ type mergeState struct {
 	sink      Sink
 	ordered   bool
 	merge     Sink
+	push      *Pushdown
+	one       RowBatch // a staged row on its way through push
+	eval      PushEval
 }
 
-func (r *overlayReader) Scan(ctx context.Context, span Span, batchRows int, sink Sink) error {
+func (r *overlayReader) Scan(ctx context.Context, span Span, push *Pushdown, batchRows int, sink Sink) error {
 	if r.writes.Len() == 0 {
-		return r.base.Scan(ctx, span, batchRows, sink)
+		return r.base.Scan(ctx, span, push, batchRows, sink)
 	}
 	if batchRows <= 0 {
 		batchRows = DefaultBatchRows
@@ -287,12 +290,15 @@ func (r *overlayReader) Scan(ctx context.Context, span Span, batchRows int, sink
 		}
 	}
 	sort.Strings(m.staged)
-	m.next, m.batchRows, m.sink, m.ordered = 0, batchRows, sink, r.base.Ordered()
+	m.next, m.batchRows, m.sink, m.ordered, m.push = 0, batchRows, sink, r.base.Ordered(), push
 	m.out.Reset()
 	if m.merge == nil {
 		m.merge = r.mergeBatch
 	}
-	err := r.base.Scan(ctx, span, batchRows, m.merge)
+	// The base applies push to its own rows; staged rows pass through it in
+	// emit. A base row a staged write shadows is skipped whether or not the
+	// base kept it.
+	err := r.base.Scan(ctx, span, push, batchRows, m.merge)
 	if err == nil {
 		// Staged puts after the last base row (or every staged put when the
 		// base is unordered).
@@ -303,7 +309,7 @@ func (r *overlayReader) Scan(ctx context.Context, span Span, batchRows int, sink
 	if err == nil && m.out.Len() > 0 {
 		err = sink(&m.out)
 	}
-	m.sink = nil
+	m.sink, m.push = nil, nil
 	m.out.Reset()
 	m.staged = slices.Clip(m.staged[:0])
 	if err == ErrStop {
@@ -347,6 +353,17 @@ func (r *overlayReader) emit(key, doc []byte, fromWrites bool) error {
 	if fromWrites {
 		e, _ := r.writes.lookup(key)
 		doc = r.writes.doc(e)
+		if m.push != nil {
+			m.one.Reset()
+			m.one.Append(key, doc)
+			if err := m.eval.Apply(m.push, &m.one, 0); err != nil {
+				return err
+			}
+			if m.one.Len() == 0 {
+				return nil
+			}
+			key, doc = m.one.Key(0), m.one.Doc(0)
+		}
 	}
 	m.out.Append(key, doc)
 	if m.out.Len() < m.batchRows {

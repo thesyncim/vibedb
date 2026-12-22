@@ -26,6 +26,8 @@ type HeapReader struct {
 	sink      Sink
 	ctx       context.Context
 	err       error
+	push      *Pushdown
+	eval      PushEval
 }
 
 // NewHeapReader reads snap.
@@ -61,11 +63,11 @@ func (r *HeapReader) Get(ctx context.Context, keys [][]byte, dst *RowBatch, foun
 	return nil
 }
 
-func (r *HeapReader) Scan(ctx context.Context, span Span, batchRows int, sink Sink) error {
+func (r *HeapReader) Scan(ctx context.Context, span Span, push *Pushdown, batchRows int, sink Sink) error {
 	if batchRows <= 0 {
 		batchRows = DefaultBatchRows
 	}
-	r.span, r.batchRows, r.sink, r.ctx, r.err = span, batchRows, sink, ctx, nil
+	r.span, r.push, r.batchRows, r.sink, r.ctx, r.err = span, push, batchRows, sink, ctx, nil
 	r.bounded = span.Lower != nil || span.Upper != nil
 	r.rows = 0
 	r.batch.Reset()
@@ -82,9 +84,9 @@ func (r *HeapReader) Scan(ctx context.Context, span Span, batchRows int, sink Si
 	}
 	err := r.err
 	if err == nil && r.batch.Len() > 0 {
-		err = sink(&r.batch)
+		err = r.flush()
 	}
-	r.sink, r.ctx = nil, nil
+	r.sink, r.ctx, r.push = nil, nil, nil
 	r.batch.Reset()
 	if err == ErrStop {
 		return nil
@@ -106,12 +108,24 @@ func (r *HeapReader) visitRow(key string, value vibejson.RawValue) bool {
 		r.err = err
 		return false
 	}
-	if err := r.sink(&r.batch); err != nil {
+	if err := r.flush(); err != nil {
 		r.err = err
 		return false
 	}
 	r.batch.Reset()
 	return true
+}
+
+// flush applies the pushdown to the pending batch and hands the survivors
+// to the sink. Lent rows are dropped by moving views, never by copying.
+func (r *HeapReader) flush() error {
+	if err := r.eval.Apply(r.push, &r.batch, 0); err != nil {
+		return err
+	}
+	if r.batch.Len() == 0 {
+		return nil
+	}
+	return r.sink(&r.batch)
 }
 
 // HeapWriter writes an in-memory store table directly. Each call publishes
@@ -146,7 +160,7 @@ func (r *HeapReader) visitChunk(_ uint32, chunk *store.Chunk) bool {
 			r.err = err
 			return false
 		}
-		if err := r.sink(b); err != nil {
+		if err := r.flush(); err != nil {
 			r.err = err
 			return false
 		}
