@@ -88,7 +88,7 @@ func prepareRule(text string, column sqlast.ColumnTypeResolver) (*query.Statemen
 
 func errRelativeLiteral() error {
 	return sqlast.NewFeatureNotSupportedError("", 0,
-			"a constraint, generated column or trigger condition cannot use a date or time literal relative to now, such as 'today'; write the value out")
+		"a constraint, generated column or trigger condition cannot use a date or time literal relative to now, such as 'today'; write the value out")
 }
 
 // refuseRelativeLiteral refuses text for the reason prepareRule does. An
