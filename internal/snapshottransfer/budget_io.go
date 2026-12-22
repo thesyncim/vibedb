@@ -3,10 +3,21 @@ package snapshottransfer
 import (
 	"context"
 	"crypto/sha256"
+	"hash"
 	"io"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 )
+
+type sha256Scratch struct {
+	h   hash.Hash
+	sum [sha256.Size]byte
+}
+
+var sha256Pool = sync.Pool{
+	New: func() any { return &sha256Scratch{h: sha256.New()} },
+}
 
 // budgetedWriter accounts serialized snapshot bytes before they enter the
 // wrapped writer. It is intentionally small and allocation-free on the hot
@@ -109,23 +120,24 @@ func budgetedHashChunk(
 	if budget == nil {
 		return sha256.Sum256(chunk), nil
 	}
-	hash := sha256.New()
+	s := sha256Pool.Get().(*sha256Scratch)
+	s.h.Reset()
+	defer sha256Pool.Put(s)
 	for offset := 0; offset < len(chunk); {
-		count, err := consumeBudgetBytes(ctx, budget, nil, uint64(len(chunk)-offset), func(bytes uint64) migrationbudget.Cost {
-			return migrationbudget.Cost{CPU: bytes}
-		})
+		count, err := consumeBudgetBytes(ctx, budget, nil, uint64(len(chunk)-offset), cpuCost)
 		if err != nil {
 			return [sha256.Size]byte{}, err
 		}
-		if _, err := hash.Write(chunk[offset : offset+int(count)]); err != nil {
+		if _, err := s.h.Write(chunk[offset : offset+int(count)]); err != nil {
 			return [sha256.Size]byte{}, err
 		}
 		offset += int(count)
 	}
-	var result [sha256.Size]byte
-	copy(result[:], hash.Sum(nil))
-	return result, nil
+	s.h.Sum(s.sum[:0])
+	return s.sum, nil
 }
+
+func cpuCost(bytes uint64) migrationbudget.Cost { return migrationbudget.Cost{CPU: bytes} }
 
 // consumeBudgetBytes reserves at most requested bytes and converts the
 // per-resource result into one safe byte count for the real operation. Cost
@@ -159,23 +171,20 @@ func consumeBudgetBytes(
 	}
 	result := requested
 	perByte := costForBytes(1)
-	for _, resource := range []struct {
-		requested uint64
-		granted   uint64
-		unit      uint64
-	}{
-		{requestedCost.CPU, granted.CPU, perByte.CPU},
-		{requestedCost.DiskRead, granted.DiskRead, perByte.DiskRead},
-		{requestedCost.DiskWrite, granted.DiskWrite, perByte.DiskWrite},
-		{requestedCost.NetworkSend, granted.NetworkSend, perByte.NetworkSend},
-		{requestedCost.NetworkReceive, granted.NetworkReceive, perByte.NetworkReceive},
-	} {
-		if resource.requested == 0 {
-			continue
-		}
-		if resource.unit != 0 && resource.granted/resource.unit < result {
-			result = resource.granted / resource.unit
-		}
+	if requestedCost.CPU != 0 && perByte.CPU != 0 {
+		result = min(result, granted.CPU/perByte.CPU)
+	}
+	if requestedCost.DiskRead != 0 && perByte.DiskRead != 0 {
+		result = min(result, granted.DiskRead/perByte.DiskRead)
+	}
+	if requestedCost.DiskWrite != 0 && perByte.DiskWrite != 0 {
+		result = min(result, granted.DiskWrite/perByte.DiskWrite)
+	}
+	if requestedCost.NetworkSend != 0 && perByte.NetworkSend != 0 {
+		result = min(result, granted.NetworkSend/perByte.NetworkSend)
+	}
+	if requestedCost.NetworkReceive != 0 && perByte.NetworkReceive != 0 {
+		result = min(result, granted.NetworkReceive/perByte.NetworkReceive)
 	}
 	if result == 0 {
 		// A valid resource may charge more than one token per byte while its
