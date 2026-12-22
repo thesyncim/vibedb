@@ -415,7 +415,13 @@ func (c *conn) materializeJoinRows(
 		return query.Source{}, errors.New(
 			"vibedb: query has no physical driving table")
 	}
-	limit, err := driverQueryMemory(c.exec.Options)
+	return joinRows(c.exec.Options, dependencies, driving, rows)
+}
+
+// joinRows copies rows into one heap table for each dependency, within the
+// statement's memory.
+func joinRows(options query.ExecOptions, dependencies []physicalDependency, driving string, rows joinRowSource) (query.Source, error) {
+	limit, err := driverQueryMemory(options)
 	if err != nil {
 		return query.Source{}, err
 	}

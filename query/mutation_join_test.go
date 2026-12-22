@@ -114,7 +114,7 @@ func TestRelationKeysOnSecondOperand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := PrepareMutationJoin(text, tree)
+	st, err := PrepareMutationJoin(text, tree, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

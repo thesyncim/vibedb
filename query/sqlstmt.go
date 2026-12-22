@@ -429,10 +429,11 @@ type unknownOutputPrepareMode struct {
 // PrepareMutationJoin prepares a SELECT whose joined rows drive a mutation of
 // one of its table relations. Every join runs in the relation pipeline, so
 // [Statement.RunWithRelationKeysInto] can carry that table's physical keys
-// whatever the join shape. src and tree are as in [PrepareParsedStatement].
-func PrepareMutationJoin(src string, tree *sqlast.SelectStmt) (*Statement, error) {
+// whatever the join shape. The arguments are as in
+// [PrepareParsedStatementWithParameterTypes].
+func PrepareMutationJoin(src string, tree *sqlast.SelectStmt, parameterTypes []ParameterType) (*Statement, error) {
 	return prepareTreeInCorrelationContext(
-		src, tree, 0, nil, 0, nil, nil,
+		src, tree, 0, nil, 0, nil, parameterTypes,
 		unknownOutputPrepareMode{relationJoin: true},
 	)
 }
