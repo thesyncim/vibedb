@@ -76,10 +76,9 @@ type longSymbol struct {
 	drop  uint32
 }
 
-type pairSymbol struct {
-	key   uint32 // the two bytes and pairUsed; zero is empty
-	match uint32
-}
+// pairSymbol is a match and, from bit 32 on, the two bytes and pairUsed. Zero
+// is empty.
+type pairSymbol uint64
 
 const pairUsed = 1 << 16
 
@@ -115,13 +114,17 @@ type symbolCoder struct {
 	lanes  [symbolLanes][2*symbolLane + 2]byte
 }
 
+// symbolHash hashes the first three bytes of val and pairHash the first two:
+// the shift in the multiplier drops the rest.
 func symbolHash(val uint64) uint32 {
-	return uint32(val&0xFFFFFF) * 2654435761 >> (32 - 10)
+	return uint32(val) * (hashMultiplier << 8 & (1<<32 - 1)) >> (32 - 10)
 }
 
 func pairHash(val uint64) uint32 {
-	return uint32(uint16(val)) * 2654435761 >> (32 - 12)
+	return uint32(val) * (hashMultiplier << 16 & (1<<32 - 1)) >> (32 - 12)
 }
+
+const hashMultiplier = 2654435761
 
 func newSymbolCoder() *symbolCoder {
 	c := new(symbolCoder)
@@ -144,7 +147,7 @@ func (t *symbolTable) clear() {
 		switch s.n {
 		case 1:
 		case 2:
-			t.pair[pairHash(s.val)] = pairSymbol{}
+			t.pair[pairHash(s.val)] = 0
 		default:
 			t.long[symbolHash(s.val)] = longSymbol{val: emptyWord(symbolHash(s.val))}
 		}
@@ -161,7 +164,7 @@ func (t *symbolTable) add(s symbol) {
 	switch s.n {
 	case 1:
 	case 2:
-		if t.pair[pairHash(s.val)].key != 0 {
+		if t.pair[pairHash(s.val)] != 0 {
 			return
 		}
 	default:
@@ -181,22 +184,29 @@ func (t *symbolTable) set(code int) {
 	case 1:
 		t.one[s.val] = m
 	case 2:
-		t.pair[pairHash(s.val)] = pairSymbol{uint32(s.val) | pairUsed, m}
+		t.pair[pairHash(s.val)] = pairSymbol((s.val|pairUsed)<<32 | uint64(m))
 	default:
 		t.long[symbolHash(s.val)] = longSymbol{s.val, m, 64 - 8*uint32(s.n)}
 	}
 }
 
 // match returns the packed match of the longest symbol at the start of word.
+//
+// It stays out of line because the compiler turns its tests into branches when
+// it is inlined into the coding loop. Text mispredicts them about once a code,
+// which costs twice what the calls do.
+//
+//go:noinline
 func (t *symbolTable) match(word uint64) uint32 {
 	m := t.one[uint8(word)]
-	pair := &t.pair[pairHash(word)]
-	if pair.key == uint32(uint16(word))|pairUsed {
-		m = pair.match
+	pair, long := t.pair[pairHash(word)], &t.long[symbolHash(word)]
+	// Loaded ahead of its test, longMatch is a conditional move, not a branch.
+	longMatch := long.match
+	if pair>>32 == pairSymbol(uint16(word))|pairUsed {
+		m = uint32(pair)
 	}
-	long := &t.long[symbolHash(word)]
 	if (word^long.val)<<(long.drop&63) == 0 {
-		m = long.match
+		m = longMatch
 	}
 	return m
 }
