@@ -64,6 +64,19 @@ func CleanStringSpelling(c *Cell) []byte {
 	return c.raw
 }
 
+// CellPayloadSize is the length of c's JSON spelling, or 8 for a number that
+// carries none.
+func CellPayloadSize(c *Cell) int {
+	switch {
+	case c.raw != nil:
+		return len(c.raw)
+	case c.kind == TypeString:
+		return len(c.text) + 2
+	default:
+		return 8
+	}
+}
+
 // NextRun advances c over up to limit surviving rows that are contiguous in
 // the result and returns their number, zero at the end. RunCells reads them.
 func (c *Cursor) NextRun(limit int, cancel *CancelFlag) (int, error) {

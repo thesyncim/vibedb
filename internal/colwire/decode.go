@@ -226,14 +226,31 @@ func (d *Decoder) Decode(src []byte) ([]byte, error) {
 	if crc32.Checksum(body, castagnoli) != binary.LittleEndian.Uint32(src[4:]) {
 		return nil, ErrCorrupt
 	}
+	d.arena, d.text, d.spent = d.arena[:0], d.text[:0], 0
 	if err := d.decodeBody(body); err != nil {
-		d.Release()
-		for i := range d.cols[:cap(d.cols)] {
-			d.cols[:cap(d.cols)][i].json = nil // a failed stream cannot resume
-		}
+		d.fail()
 		return nil, err
 	}
 	return src[batchHeader+int(size):], nil
+}
+
+// fail releases the batch and ends the stream: it cannot resume.
+func (d *Decoder) fail() {
+	d.Release()
+	for i := range d.cols[:cap(d.cols)] {
+		d.cols[:cap(d.cols)][i].json = nil
+	}
+}
+
+// growCells returns the first n cells of buf, whose length covers every cell
+// used since the last Release.
+func growCells(buf *[]query.Cell, n int) []query.Cell {
+	if cap(*buf) < n {
+		*buf = make([]query.Cell, n)
+	} else if len(*buf) < n {
+		*buf = (*buf)[:n]
+	}
+	return (*buf)[:n]
 }
 
 // Release drops every reference the decoder holds into the last batch, so
@@ -243,8 +260,9 @@ func (d *Decoder) Release() {
 	for i := range d.cols[:cap(d.cols)] {
 		d.cols[:cap(d.cols)][i].release()
 	}
-	clear(d.kind[:cap(d.kind)])
-	clear(d.dict[:cap(d.dict)])
+	clear(d.kind)
+	clear(d.dict)
+	d.kind, d.dict = d.kind[:0], d.dict[:0]
 	d.rows = 0
 	d.cols = d.cols[:0]
 }
@@ -260,10 +278,7 @@ func (d *Decoder) decodeBody(src []byte) error {
 		return ErrCorrupt
 	}
 	d.rows = int(rows)
-	d.arena = d.arena[:0]
-	d.text = d.text[:0]
 	d.used = 0
-	d.spent = 0
 	if cap(d.cols) < int(ncols) {
 		next := make([]View, ncols)
 		copy(next, d.cols[:cap(d.cols)])
@@ -670,10 +685,7 @@ func (d *Decoder) buildCells(v *View, cells []query.Cell) error {
 	direct := v.kinds == nil && v.bitmap == nil
 	out := cells
 	if !direct {
-		if cap(d.kind) < nonNull {
-			d.kind = make([]query.Cell, nonNull)
-		}
-		out = d.kind[:nonNull]
+		out = growCells(&d.kind, nonNull)
 	}
 	if direct && v.rows == 1 {
 		switch v.mask {
@@ -796,10 +808,7 @@ func (d *Decoder) stringCells(s *Strings, out []query.Cell) {
 		}
 	case s.codes != nil:
 		size := len(s.ends)
-		if cap(d.dict) < size {
-			d.dict = make([]query.Cell, size)
-		}
-		dict := d.dict[:size]
+		dict := growCells(&d.dict, size)
 		quotedStringCells(s.data, s.ends, dict)
 		for i, c := range s.codes {
 			out[i] = dict[c]
