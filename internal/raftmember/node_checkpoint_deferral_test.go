@@ -6,6 +6,7 @@ import (
 	gort "runtime"
 	"slices"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -414,5 +415,82 @@ func TestNodeCheckpointAheadOfStoredCommitWaits(t *testing.T) {
 	}
 	if base, err := f.group.CheckpointIndex(); err != nil || base != commit {
 		t.Fatalf("published base %d (%v), want %d", base, err, commit)
+	}
+}
+
+// TestNodeCheckpointFileErrorDoesNotStopTheNode: a full disk fails the write
+// of a checkpoint object. The log refers to nothing new, so the runtime keeps
+// serving and publishes the same capture once there is room. An error after
+// the object got its final name leaves its durability unknown and stays fatal.
+func TestNodeCheckpointFileErrorDoesNotStopTheNode(t *testing.T) {
+	for _, phase := range []raftstore.CheckpointPhase{raftstore.CheckpointTempWritten, raftstore.CheckpointFileSynced} {
+		legacy := testWALIdentity(30)
+		f := newNodeCheckpointFixture(t, 30, []uint64{legacy.MemberID})
+		var failures atomic.Int32
+		f.store.SetCheckpointPhaseHookForTesting(func(got raftstore.CheckpointPhase) error {
+			if got == phase && failures.Load() < 3 {
+				failures.Add(1)
+				return syscall.ENOSPC
+			}
+			return nil
+		})
+		if err := f.runtime.Campaign(); err != nil {
+			t.Fatal(err)
+		}
+		f.drain(nil)
+		captured := f.apply.Applied()
+		for deadline := time.Now().Add(10 * time.Second); ; {
+			f.tick()
+			snapshot, err := f.group.Snapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if index := snapshot.GetMetadata().GetIndex(); index >= captured {
+				if index != captured {
+					t.Fatalf("published checkpoint %d, want the deferred capture at %d", index, captured)
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("checkpoint never published after %d failures", failures.Load())
+			}
+		}
+		if failures.Load() != 3 || len(f.reported) != 3 {
+			t.Fatalf("%d failures, reported %v; want 3 of each", failures.Load(), f.reported)
+		}
+		for _, report := range f.reported {
+			if !errors.Is(report, syscall.ENOSPC) {
+				t.Fatalf("reported %v", report)
+			}
+		}
+	}
+
+	legacy := testWALIdentity(31)
+	f := newNodeCheckpointFixture(t, 31, []uint64{legacy.MemberID})
+	f.store.SetCheckpointPhaseHookForTesting(func(got raftstore.CheckpointPhase) error {
+		if got == raftstore.CheckpointRenamed {
+			return syscall.EIO
+		}
+		return nil
+	})
+	if err := f.runtime.Campaign(); err != nil {
+		t.Fatal(err)
+	}
+	f.drain(nil)
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		err := f.runtime.Tick()
+		for err == nil && f.runtime.nodeCheckpoint.phase == nodeCheckpointSubmitted && time.Now().Before(deadline) {
+			gort.Gosched()
+			_, err = f.runtime.DriveReady(&f.workspace, func(OutboundMessage) error { return nil }, settleTestApplied)
+		}
+		if errors.Is(err, syscall.EIO) {
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("an error after the rename did not reach the owner")
+		}
 	}
 }

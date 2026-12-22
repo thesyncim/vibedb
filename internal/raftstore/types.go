@@ -48,9 +48,13 @@ const (
 )
 
 var (
-	ErrBounds                 = errors.New("raftstore: configured or encoded bound exceeded")
-	ErrClosed                 = errors.New("raftstore: store is closed")
-	ErrCorrupt                = errors.New("raftstore: WAL is corrupt")
+	ErrBounds  = errors.New("raftstore: configured or encoded bound exceeded")
+	ErrClosed  = errors.New("raftstore: store is closed")
+	ErrCorrupt = errors.New("raftstore: WAL is corrupt")
+	// ErrCheckpointUnwritten marks a checkpoint whose object could not be
+	// written, for example on a full disk. Nothing of it is left and nothing
+	// refers to it, so the same checkpoint may be written again from scratch.
+	ErrCheckpointUnwritten    = errors.New("raftstore: checkpoint object was not written")
 	ErrDurabilityBackpressure = errors.New("raftstore: node log capacity maintenance pending")
 	ErrFull                   = errors.New("raftstore: preallocated WAL has insufficient Ready headroom")
 	ErrIdentityMismatch       = errors.New("raftstore: immutable identity mismatch")

@@ -562,7 +562,8 @@ const (
 )
 
 // nodeCheckpointOutcome classifies a completed checkpoint submission. Capacity
-// backpressure defers the same capture; a store refusal because the group moved
+// backpressure and a checkpoint object that could not be written defer the same
+// capture; a store refusal because the group moved
 // past the capture (retired or replaced log key, newer base, removed local
 // member) declines it. Everything else, including an invalid transition,
 // corruption, and an unknown persistence outcome, fails the Runtime. A
@@ -578,7 +579,8 @@ func nodeCheckpointOutcome(err error) nodeCheckpointResult {
 		return nodeCheckpointFatal
 	case errors.Is(err, raftstore.ErrGroupSuperseded):
 		return nodeCheckpointSuperseded
-	case errors.Is(err, raftstore.ErrDurabilityBackpressure), errors.Is(err, raftstore.ErrSubmissionBackpressure):
+	case errors.Is(err, raftstore.ErrDurabilityBackpressure), errors.Is(err, raftstore.ErrSubmissionBackpressure),
+		errors.Is(err, raftstore.ErrCheckpointUnwritten):
 		return nodeCheckpointDeferred
 	default:
 		return nodeCheckpointFatal
