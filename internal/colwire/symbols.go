@@ -2,6 +2,7 @@ package colwire
 
 import (
 	"encoding/binary"
+	"math/bits"
 	"slices"
 )
 
@@ -26,8 +27,12 @@ const (
 	symbolSampleRun = 128
 	symbolRounds    = 4
 
-	symbolHashSlots  = 1 << 10
-	symbolCountSlots = 1 << 13 // more than the symbols and pairs of a sample
+	// Stretches coded side by side, and the bytes of each.
+	symbolLanes = 4
+	symbolLane  = 1 << 10
+
+	symbolHashSlots = 1 << 10
+	symbolPairSlots = 1 << 12
 )
 
 type symbol struct {
@@ -46,15 +51,15 @@ const (
 	matchNone        = symbolEscape | 1<<matchWidthShift | 1<<matchEscapeShift
 )
 
-func packMatch(code, n int) uint32 { return uint32(code) | uint32(n)<<matchWidthShift }
-
 // symbolTable finds the longest symbol at a position: one of three bytes or
 // more through a hash of its first three, else one of two, else one byte. The
-// lookup does not branch: which of the three it is cannot be predicted.
+// lookup does not branch, for which of the three it is cannot be predicted,
+// and the tables fit the first-level cache.
 type symbolTable struct {
-	syms  []symbol
-	long  [symbolHashSlots]longSymbol
-	short []uint32 // match by the first two bytes
+	syms []symbol
+	long [symbolHashSlots]longSymbol
+	pair [symbolPairSlots]pairSymbol
+	one  [256]uint32 // match
 }
 
 // longSymbol is empty when no word gives val under mask.
@@ -62,6 +67,13 @@ type longSymbol struct {
 	val, mask uint64
 	match     uint32
 }
+
+type pairSymbol struct {
+	key   uint32 // the two bytes and pairUsed; zero is empty
+	match uint32
+}
+
+const pairUsed = 1 << 16
 
 type symbolCount struct {
 	symbol
@@ -71,66 +83,82 @@ type symbolCount struct {
 type symbolCoder struct {
 	table  symbolTable
 	sample []byte
-	counts []symbolCount
+	counts []symbolCount // hash table, 1<<(64-shift) slots
+	shift  uint
 	found  []symbolCount
 	out    []byte
+	lanes  [symbolLanes][2*symbolLane + 2]byte
 }
 
 func symbolHash(val uint64) uint32 {
 	return uint32(val&0xFFFFFF) * 2654435761 >> (32 - 10)
 }
 
-func (t *symbolTable) clear() {
-	t.syms = t.syms[:0]
-	for i := range t.long {
-		t.long[i] = longSymbol{val: 1}
-	}
+func pairHash(val uint64) uint32 {
+	return uint32(uint16(val)) * 2654435761 >> (32 - 12)
 }
 
-// add gives s the next code. It reports false when a symbol with the same
-// first three bytes is there already.
-func (t *symbolTable) add(s symbol) bool {
-	code := len(t.syms)
-	if s.n >= 3 {
-		slot := &t.long[symbolHash(s.val)]
-		if slot.mask != 0 {
-			return false
+func (t *symbolTable) clear() {
+	for _, s := range t.syms {
+		switch s.n {
+		case 1:
+		case 2:
+			t.pair[pairHash(s.val)] = pairSymbol{}
+		default:
+			t.long[symbolHash(s.val)] = longSymbol{val: 1}
 		}
-		*slot = longSymbol{s.val, s.mask(), packMatch(code, s.n)}
+	}
+	if t.one[0] == 0 { // never used
+		for i := range t.long {
+			t.long[i] = longSymbol{val: 1}
+		}
+	}
+	for i := range t.one {
+		t.one[i] = matchNone
+	}
+	t.syms = t.syms[:0]
+}
+
+// add gives s the next code. It drops s when a symbol of its class has the
+// same hash.
+func (t *symbolTable) add(s symbol) {
+	switch s.n {
+	case 1:
+	case 2:
+		if t.pair[pairHash(s.val)].key != 0 {
+			return
+		}
+	default:
+		if t.long[symbolHash(s.val)].mask != 0 {
+			return
+		}
 	}
 	t.syms = append(t.syms, s)
-	return true
+	t.set(len(t.syms) - 1)
 }
 
-// index fills the table of short symbols. A two-byte symbol wins over the
-// one-byte symbol it starts with.
-func (t *symbolTable) index() {
-	var one [256]uint32
-	for i := range one {
-		one[i] = matchNone
-	}
-	for code, s := range t.syms {
-		if s.n == 1 {
-			one[s.val] = packMatch(code, 1)
-		}
-	}
-	if t.short == nil {
-		t.short = make([]uint32, 1<<16)
-	}
-	for hi := 0; hi < 1<<16; hi += 256 {
-		copy(t.short[hi:hi+256], one[:])
-	}
-	for code, s := range t.syms {
-		if s.n == 2 {
-			t.short[s.val] = packMatch(code, 2)
-		}
+// set enters the symbol with the given code into the lookup tables.
+func (t *symbolTable) set(code int) {
+	s := t.syms[code]
+	m := uint32(code) | uint32(s.n)<<matchWidthShift
+	switch s.n {
+	case 1:
+		t.one[s.val] = m
+	case 2:
+		t.pair[pairHash(s.val)] = pairSymbol{uint32(s.val) | pairUsed, m}
+	default:
+		t.long[symbolHash(s.val)] = longSymbol{s.val, s.mask(), m}
 	}
 }
 
 // match returns the packed match of the longest symbol at the start of word.
 func (t *symbolTable) match(word uint64) uint32 {
+	m := t.one[uint8(word)]
+	pair := &t.pair[pairHash(word)]
+	if pair.key == uint32(uint16(word))|pairUsed {
+		m = pair.match
+	}
 	long := &t.long[symbolHash(word)]
-	m := t.short[uint16(word)]
 	if word&long.mask == long.val {
 		m = long.match
 	}
@@ -155,7 +183,7 @@ func load(data []byte, i int) uint64 {
 }
 
 func (c *symbolCoder) note(s symbol) {
-	h := (s.val ^ uint64(s.n)<<59) * 0x9E3779B97F4A7C15 >> (64 - 13)
+	h := (s.val ^ uint64(s.n)<<59) * 0x9E3779B97F4A7C15 >> c.shift
 	for {
 		slot := &c.counts[h]
 		if slot.count == 0 {
@@ -166,7 +194,7 @@ func (c *symbolCoder) note(s symbol) {
 			slot.count++
 			return
 		}
-		h = (h + 1) % symbolCountSlots
+		h = (h + 1) & uint64(len(c.counts)-1)
 	}
 }
 
@@ -184,13 +212,17 @@ func (c *symbolCoder) train(data []byte) int {
 			c.sample = append(c.sample, data[at:at+symbolSampleRun]...)
 		}
 	}
-	if c.counts == nil {
-		c.counts = make([]symbolCount, symbolCountSlots)
-	}
 	sample := c.sample
+	// Every token of the sample can be counted once itself and once with its
+	// neighbour, and the tokens are symbols or single bytes.
+	c.shift = uint(64 - bits.Len(uint(len(sample)+maxSymbols+256)))
+	slots := 1 << (64 - c.shift)
+	if cap(c.counts) < slots {
+		c.counts = make([]symbolCount, slots)
+	}
+	c.counts = c.counts[:slots]
 	t := &c.table
 	t.clear()
-	t.index()
 	for round := range symbolRounds {
 		clear(c.counts)
 		var prev symbol
@@ -236,7 +268,6 @@ func (c *symbolCoder) train(data []byte) int {
 			}
 			t.add(f.symbol)
 		}
-		t.index()
 		// Bytes that do not repeat after two rounds will not later.
 		if round == 1 && c.estimate(len(data)) > len(data)-len(data)/8 {
 			return len(data)
@@ -288,37 +319,20 @@ func (e *Encoder) appendSymbols(dst, data []byte) ([]byte, bool) {
 	// Codes go out in the order the section lists the symbols.
 	t := &c.table
 	slices.SortStableFunc(t.syms, func(a, b symbol) int { return a.n - b.n })
-	for code, s := range t.syms {
-		if s.n >= 3 {
-			t.long[symbolHash(s.val)].match = packMatch(code, s.n)
+	for code := range t.syms {
+		t.set(code)
+	}
+	c.out = c.out[:0]
+	for rest := data; len(rest) != 0; {
+		if len(c.out) >= limit {
+			return dst, false
 		}
+		n := min(len(rest), symbolLanes*symbolLane)
+		c.code(rest[:n])
+		rest = rest[n:]
 	}
-	t.index()
-	if cap(c.out) < limit+2 {
-		c.out = make([]byte, limit+2)
-	}
-	out := c.out[:limit+2]
-	n, i := 0, 0
-	for i+8 <= len(data) && n < limit {
-		word := binary.LittleEndian.Uint64(data[i:])
-		m := t.match(word)
-		out[n+1] = byte(word)
-		out[n] = byte(m)
-		n += 1 + int(m>>matchEscapeShift)
-		i += int(m >> matchWidthShift & 15)
-	}
-	for i < len(data) && n < limit {
-		m := t.match(load(data, i))
-		width, ok := matchWidth(m, len(data)-i)
-		if !ok {
-			m, width = matchNone, 1
-		}
-		out[n+1] = data[i]
-		out[n] = byte(m)
-		n += 1 + int(m>>matchEscapeShift)
-		i += width
-	}
-	if i < len(data) || n+t.size()+uvarintLen(uint64(n)) >= limit {
+	n := len(c.out)
+	if n+t.size()+uvarintLen(uint64(n)) >= limit {
 		return dst, false
 	}
 	dst = append(dst, sectionSymbols, byte(len(t.syms)))
@@ -333,7 +347,57 @@ func (e *Encoder) appendSymbols(dst, data []byte) ([]byte, bool) {
 		dst = append(dst, w[:s.n]...)
 	}
 	dst = binary.AppendUvarint(dst, uint64(n))
-	return append(dst, out[:n]...), true
+	return append(dst, c.out...), true
+}
+
+// code appends the codes of data, at most symbolLanes*symbolLane bytes, to
+// c.out. Where a match starts depends on the one before it, so one stretch
+// leaves the processor waiting; four stretches side by side do not.
+func (c *symbolCoder) code(data []byte) {
+	t := &c.table
+	var in, end, out [symbolLanes]int
+	size := (len(data) + symbolLanes - 1) / symbolLanes
+	for l := range in {
+		in[l], end[l] = min(l*size, len(data)), min((l+1)*size, len(data))
+	}
+	if size > 8 && end[3]-in[3] > 8 {
+		b0, b1, b2, b3 := data[in[0]:end[0]], data[in[1]:end[1]], data[in[2]:end[2]], data[in[3]:end[3]]
+		o0, o1, o2, o3 := &c.lanes[0], &c.lanes[1], &c.lanes[2], &c.lanes[3]
+		var i0, i1, i2, i3, n0, n1, n2, n3 int
+		for i0+8 <= len(b0) && i1+8 <= len(b1) && i2+8 <= len(b2) && i3+8 <= len(b3) {
+			w0, w1 := binary.LittleEndian.Uint64(b0[i0:]), binary.LittleEndian.Uint64(b1[i1:])
+			w2, w3 := binary.LittleEndian.Uint64(b2[i2:]), binary.LittleEndian.Uint64(b3[i3:])
+			m0, m1, m2, m3 := t.match(w0), t.match(w1), t.match(w2), t.match(w3)
+			binary.LittleEndian.PutUint16(o0[n0:], uint16(m0&0xFF)|uint16(w0)<<8)
+			binary.LittleEndian.PutUint16(o1[n1:], uint16(m1&0xFF)|uint16(w1)<<8)
+			binary.LittleEndian.PutUint16(o2[n2:], uint16(m2&0xFF)|uint16(w2)<<8)
+			binary.LittleEndian.PutUint16(o3[n3:], uint16(m3&0xFF)|uint16(w3)<<8)
+			n0 += 1 + int(m0>>matchEscapeShift)
+			n1 += 1 + int(m1>>matchEscapeShift)
+			n2 += 1 + int(m2>>matchEscapeShift)
+			n3 += 1 + int(m3>>matchEscapeShift)
+			i0 += int(m0 >> matchWidthShift & 15)
+			i1 += int(m1 >> matchWidthShift & 15)
+			i2 += int(m2 >> matchWidthShift & 15)
+			i3 += int(m3 >> matchWidthShift & 15)
+		}
+		in[0], in[1], in[2], in[3] = in[0]+i0, in[1]+i1, in[2]+i2, in[3]+i3
+		out = [symbolLanes]int{n0, n1, n2, n3}
+	}
+	for l := range in {
+		i, n, o := in[l], out[l], &c.lanes[l]
+		for i < end[l] {
+			m := t.match(load(data, i))
+			width, ok := matchWidth(m, end[l]-i)
+			if !ok {
+				m, width = matchNone, 1
+			}
+			o[n], o[n+1] = byte(m), data[i]
+			n += 1 + int(m>>matchEscapeShift)
+			i += width
+		}
+		c.out = append(c.out, o[:n]...)
+	}
 }
 
 // readSymbols expands a symbol section of size bytes into the arena.

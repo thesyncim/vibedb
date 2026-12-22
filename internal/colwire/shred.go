@@ -143,7 +143,12 @@ func (e *Encoder) appendJSON(dst []byte, b *colBuilder) []byte {
 			t.backoff = 0
 			return dst
 		}
-		// Sections compress in both forms; compare like with like.
+		// Sections compress in both forms; compare like with like. Without
+		// LZ4, a sample tells whether the text can come out smaller.
+		if !e.opts.LZ4 && size < e.symbols.train(t.data) {
+			t.backoff = 0
+			return dst
+		}
 		e.jsonBuf = e.appendJSONText(e.jsonBuf[:0], t)
 		if size < len(e.jsonBuf) {
 			t.backoff = 0
