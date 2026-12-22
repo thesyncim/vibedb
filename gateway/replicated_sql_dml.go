@@ -15,11 +15,6 @@ import (
 	vibejson "github.com/thesyncim/vibejson"
 )
 
-type replicatedSQLScannedRow struct {
-	tuple    replicatedSQLKeyTuple
-	document []byte
-}
-
 func replicatedMaxDocBytesInt(tableMax uint32, remaining uint64) int {
 	limit := min(uint64(tableMax), remaining)
 	if limit > uint64(math.MaxInt) {
@@ -101,24 +96,6 @@ func (executor *Executor) executeReplicatedDMLRead(
 	return res, nil
 }
 
-func buildSelectFromUpdate(sqlText, table string) (string, int, bool) {
-	trimmed := strings.TrimSpace(sqlText)
-	_, whereTail, setParamCount, ok := splitUpdateForGeneralRewrite(trimmed, table)
-	if !ok {
-		return "", 0, false
-	}
-	upper := strings.ToUpper(trimmed)
-	updateIdx := findTopLevelKeyword(upper, "UPDATE")
-	setIdx := findTopLevelKeyword(upper, "SET")
-	if updateIdx < 0 || setIdx < updateIdx+len("UPDATE") {
-		return "", 0, false
-	}
-	targetRef := extractTargetAliasOrTable(
-		strings.TrimSpace(trimmed[updateIdx+len("UPDATE"):setIdx]), table,
-	)
-	return `SELECT ` + targetRef + `."$doc" FROM ` + whereTail, setParamCount, true
-}
-
 func bindReplicatedBypassWritePlan(
 	prepared *PreparedPlan,
 	args []any,
@@ -154,18 +131,6 @@ func bindReplicatedBypassWritePlan(
 		kind:         prepared.statement.Kind,
 		keyPointers:  pointers,
 	}
-	if prepared.statement.Kind == sqlast.KindUpdate {
-		if len(prepared.statement.Update.Assignments) == 0 {
-			doc, err := writeOperandDocument(prepared.statement.Update.Doc, args)
-			if err != nil {
-				return nil, fmt.Errorf("%w: %w", ErrPlanParameters, err)
-			}
-			bound.updateDoc = doc
-		} else {
-			bound.updateAssignments = prepared.statement.Update.Assignments
-			bound.updateArgs = args
-		}
-	}
 	return bound, nil
 }
 
@@ -182,120 +147,6 @@ func compileReplicatedKeyPointers(primaryKeys []string) ([]vibejson.CompiledPoin
 		pointers[i] = ptr
 	}
 	return pointers, nil
-}
-
-func (executor *Executor) scanReplicatedSQLStatement(
-	ctx context.Context,
-	snapshot *Snapshot,
-	data *ReplicatedExecutor,
-	query Query,
-	statement *replicatedSQLBoundStatement,
-	profile Profile,
-	remainingMutations uint64,
-	remainingBytes uint64,
-) (uint64, error) {
-	if statement == nil || statement.prepared == nil || statement.bound == nil {
-		return 0, ErrReplicatedSQLTransactionUnsupported
-	}
-	if data == nil {
-		return 0, ErrReplicatedSQLTransactionUnsupported
-	}
-	var (
-		selectSQL        string
-		selectParams     []shardservice.Param
-		selectParamTypes []sqldriver.ParamType
-		hasLimit         bool
-	)
-	switch statement.prepared.statement.Kind {
-	case sqlast.KindUpdate:
-		update := statement.prepared.statement.Update
-		if update == nil {
-			return 0, ErrReplicatedSQLTransactionUnsupported
-		}
-		var setParamCount int
-		var ok bool
-		selectSQL, setParamCount, ok = buildSelectFromUpdate(query.SQL, statement.prepared.table)
-		returningParamCount := 0
-		if update.Returning != nil && update.Returning.Params > 0 {
-			returningParamCount = update.Returning.Params
-		}
-		if !ok || setParamCount < 0 || setParamCount+returningParamCount > len(query.Params) {
-			return 0, ErrReplicatedSQLTransactionUnsupported
-		}
-		selectEnd := len(query.Params) - returningParamCount
-		selectParams = query.Params[setParamCount:selectEnd]
-		if len(query.ParamTypes) >= selectEnd && len(query.ParamTypes) > 0 {
-			selectParamTypes = query.ParamTypes[setParamCount:selectEnd]
-		}
-		hasLimit = update.Limit != nil
-	case sqlast.KindDelete:
-		del := statement.prepared.statement.Delete
-		if del == nil {
-			return 0, ErrReplicatedSQLTransactionUnsupported
-		}
-		selectSQL = buildSelectFromDelete(query.SQL, statement.prepared.table)
-		if selectSQL == "" {
-			return 0, ErrReplicatedSQLTransactionUnsupported
-		}
-		returningParamCount := 0
-		if del.Returning != nil && del.Returning.Params > 0 {
-			returningParamCount = del.Returning.Params
-		}
-		if returningParamCount > len(query.Params) {
-			return 0, ErrReplicatedSQLTransactionUnsupported
-		}
-		selectEnd := len(query.Params) - returningParamCount
-		selectParams = query.Params[:selectEnd]
-		if len(query.ParamTypes) >= selectEnd && len(query.ParamTypes) > 0 {
-			selectParamTypes = query.ParamTypes[:selectEnd]
-		}
-		hasLimit = del.Limit != nil
-	default:
-		return 0, ErrReplicatedSQLTransactionUnsupported
-	}
-
-	matched, err := executor.executeReplicatedDMLRead(
-		ctx, snapshot, data,
-		Query{
-			SQL:        selectSQL,
-			Params:     selectParams,
-			ParamTypes: selectParamTypes,
-			Class:      query.Class,
-		},
-		profile, remainingMutations, remainingBytes, hasLimit, false,
-	)
-	if err != nil {
-		return 0, err
-	}
-	if matched.Rows.Len() == 0 {
-		statement.scannedRows = nil
-		return 0, nil
-	}
-	docs, err := resultDocuments(&matched.Rows)
-	if err != nil {
-		return 0, err
-	}
-	rows := make([]replicatedSQLScannedRow, 0, len(docs))
-	var seenBytes uint64
-	for _, doc := range docs {
-		if uint64(len(doc)) > uint64(statement.profile.MaxDocumentBytes) {
-			return 0, ErrTransactionByteLimit
-		}
-		if uint64(len(doc)) > remainingBytes-seenBytes {
-			return 0, ErrTransactionByteLimit
-		}
-		seenBytes += uint64(len(doc))
-		tuple, tupleErr := replicatedSQLDocumentPrimaryTuple(doc, statement.profile.PrimaryKeys)
-		if tupleErr != nil {
-			return 0, tupleErr
-		}
-		rows = append(rows, replicatedSQLScannedRow{
-			tuple:    tuple,
-			document: doc,
-		})
-	}
-	statement.scannedRows = rows
-	return seenBytes, nil
 }
 
 func (executor *Executor) materializeReplicatedInsertSelect(
