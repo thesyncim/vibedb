@@ -321,7 +321,7 @@ func (df *compiledDefaultField) evalInto(
 	maxDocumentBytes int,
 	env ExprEnv,
 ) ([]byte, []byte, error) {
-	if df.isIdentitySeqDefault {
+	if df.isIdentitySeqDefault || df.identity != "" && df.identitySeq != "" {
 		if env.Sequences != nil {
 			v, seqErr := env.Sequences.NextVal(df.identitySeq)
 			if seqErr != nil {

@@ -146,7 +146,10 @@ type tx struct {
 	done           bool
 	staged         []stagedTxMutation
 	// spill backs the write sets that outgrew the heap; nil until one does.
-	spill                *txSpill
+	spill *txSpill
+	// stagingErr is an I/O failure that left a statement partly staged. Like
+	// a spill failure, it ends the transaction.
+	stagingErr           error
 	serialReadKeys       int
 	serialReadBytes      int
 	serialReadRetained   int
@@ -1854,6 +1857,9 @@ func (t *tx) trackHighWater(state *txTable) {
 // file, if any. A poisoned transaction runs no further statement and cannot
 // commit.
 func (t *tx) spillFailure() error {
+	if t.stagingErr != nil {
+		return t.stagingErr
+	}
 	if t.spill != nil {
 		return t.spill.err
 	}
@@ -2397,6 +2403,7 @@ func (t *tx) Rollback() error {
 
 func (t *tx) finish() {
 	t.done = true
+	t.stagingErr = nil
 	t.releaseSnapshots()
 	if t.spill != nil {
 		// Write sets that referenced the file are dropped below; a stray

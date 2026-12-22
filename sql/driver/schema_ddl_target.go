@@ -410,6 +410,7 @@ type schemaDDLTransform struct {
 	addDefaultKey string
 	addDefaultVal []byte
 	typeConv      *AlterTypeConverter
+	added         *addedColumn // local rewrites only
 }
 
 // copyDocument always returns owned bytes. The local replacement and shard

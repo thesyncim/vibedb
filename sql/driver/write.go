@@ -186,7 +186,7 @@ func (c *conn) execMutationCoreContext(
 				return nil, err
 			}
 		}
-		if err := d.alterTableAddColumnStorageLockedContext(ctx, statement); err != nil {
+		if err := d.alterTableLockedContext(ctx, statement, c.exprEnv(c.activeSeqProvider())); err != nil {
 			return nil, err
 		}
 		return result{}, nil

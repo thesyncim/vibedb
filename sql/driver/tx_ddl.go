@@ -33,11 +33,10 @@ type txDDLBaseSeq struct {
 }
 
 type txShadowTableMeta struct {
-	originName         string
-	altered            bool
-	truncated          bool
-	recomputeGenerated bool
-	renamedFrom        string
+	originName  string
+	altered     bool
+	truncated   bool
+	renamedFrom string
 }
 
 type txDDLState struct {
@@ -1349,13 +1348,11 @@ func validateVisibleRowsUnique(state *txTable, idx indexMeta) error {
 // does outside a transaction. Parent lookups include the transaction's own
 // writes. The caller holds db.mu.
 func (t *tx) validateVisibleRowsForForeignKeyLocked(ctx context.Context, childName string, state *txTable, fk foreignKeyMeta) error {
-	paths, err := compileFKPointers(fk.Columns)
+	check, done, err := t.foreignKeyRowCheck(childName, fk)
 	if err != nil {
 		return err
 	}
-	plan := newFKMutationPlan(t.conn.db, t, t.conn.exprEnv(&t.conn.seqSession))
-	defer plan.close()
-	var raw [store.MaxIndexColumns][]byte
+	defer done()
 	rows := 0
 	return visitVisibleTxRows(state, func(_ string, doc []byte) error {
 		if rows&1023 == 0 {
@@ -1364,6 +1361,20 @@ func (t *tx) validateVisibleRowsForForeignKeyLocked(ctx context.Context, childNa
 			}
 		}
 		rows++
+		return check(doc)
+	})
+}
+
+// foreignKeyRowCheck returns the check that one row of childName has its
+// parent under fk, and the release of what the check holds.
+func (t *tx) foreignKeyRowCheck(childName string, fk foreignKeyMeta) (check func([]byte) error, done func(), err error) {
+	paths, err := compileFKPointers(fk.Columns)
+	if err != nil {
+		return nil, nil, err
+	}
+	plan := newFKMutationPlan(t.conn.db, t, t.conn.exprEnv(&t.conn.seqSession))
+	raw := make([][]byte, 0, store.MaxIndexColumns)
+	return func(doc []byte) error {
 		values, null, err := extractFKRawValues(doc, paths, raw[:0])
 		if err != nil || null {
 			return err
@@ -1376,7 +1387,7 @@ func (t *tx) validateVisibleRowsForForeignKeyLocked(ctx context.Context, childNa
 			return fkViolationError(childName, fk.Name, fk.RefTable)
 		}
 		return nil
-	})
+	}, plan.close, nil
 }
 
 func visitVisibleTxRows(state *txTable, visit func(key string, doc []byte) error) error {
@@ -1462,11 +1473,10 @@ func (t *tx) stageAlterTable(
 	nextMeta := nextTable.meta
 	nextSchema := nextTable.schema
 	var rowRewrites []stagedTxMutation
-	var addedSeqName string
-	var addedSeqMeta *sequenceMeta
+	var added *addedColumn
+	var run *rewriteRun
 	var dropOwnedCol string
 	var renameColOld, renameColNew string
-	recomputeGenerated := false
 
 	switch definition.Action {
 	case sqlast.AlterAddColumn:
@@ -1474,100 +1484,64 @@ func (t *tx) stageAlterTable(
 		if err != nil || noOp {
 			return result{}, err
 		}
-		if alt != nil && alt.Column.HasGenerated {
+		if alt.Column.HasGenerated {
 			if err := validateAddedGeneratedColumn(nextMeta.Schema, alt.Column); err != nil {
 				return nil, err
 			}
-			recomputeGenerated = true
 		}
-		var prevFields []schemaFieldMeta
-		if nextMeta.Schema != nil {
-			prevFields = append(prevFields, nextMeta.Schema.Fields...)
+		if added, err = newAddedColumn(&alt.Column, t.conn.exprEnv(t.conn.activeSeqProvider())); err != nil {
+			return nil, err
 		}
-		nextMeta.Schema = schemaMetaFrom(schema)
-		preserveSchemaFieldMetadata(nextMeta.Schema, &schemaMeta{Fields: prevFields})
-		nextSchema = schema
-		nextTable.schema = schema
-
-		if alt != nil && alt.Column.Path != nil {
-			col := alt.Column
-			colPtr := string(col.Path.AppendPointer(nil))
-			colName := strings.TrimPrefix(colPtr, "/")
-			for i := range nextMeta.Schema.Fields {
-				if nextMeta.Schema.Fields[i].Path != colPtr {
-					continue
-				}
-				if col.HasDefault && col.DefaultSQL != "" {
-					nextMeta.Schema.Fields[i].DefaultSQL = col.DefaultSQL
-				}
-				if col.HasGenerated && col.GeneratedSQL != "" {
-					nextMeta.Schema.Fields[i].GeneratedExpr = col.GeneratedSQL
-				}
-				if col.ExactNumeric {
-					nextMeta.Schema.Fields[i].ExactNumeric = true
-				}
-				if col.SQLType != "" {
-					nextMeta.Schema.Fields[i].SQLType = col.SQLType
-				}
-				if col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone {
-					seqName := t.allocateShadowSequenceNameLocked(definition.Table, colName, nil, effTables)
-					var seqOpts sqlast.SequenceOptions
-					defaultDT := "BIGINT"
-					if col.Serial != sqlast.SerialNone {
-						defaultDT = serialDefaultDataType(col.Serial)
-					} else if col.IdentityOptions != nil {
-						seqOpts = *col.IdentityOptions
-					}
-					seqMeta, seqErr := buildSequenceMetaFromOptions(seqName, seqOpts, defaultDT, definition.Table, colName, 1)
-					if seqErr != nil {
-						return nil, seqErr
-					}
-					addedSeqName = seqName
-					addedSeqMeta = seqMeta
-					nextMeta.Schema.Fields[i].IdentitySequence = seqName
-					if col.Serial != sqlast.SerialNone {
-						nextMeta.Schema.Fields[i].DefaultSQL = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
-					} else if col.Identity == sqlast.IdentityAlways {
-						nextMeta.Schema.Fields[i].Identity = "always"
-					} else if col.Identity == sqlast.IdentityByDefault {
-						nextMeta.Schema.Fields[i].Identity = "by_default"
-					}
-				}
-				break
-			}
-			if col.CheckSQL != "" {
-				nextMeta.addCheckConstraint(col.CheckName, col.CheckSQL)
-			}
-			if err := nextMeta.validateRules(); err != nil {
+		if added.ownsSequence() {
+			name := t.allocateShadowSequenceNameLocked(definition.Table, added.key, nil, effTables)
+			if err := added.newSequence(name, definition.Table, 1); err != nil {
 				return nil, err
 			}
-			if col.ForeignKey != nil {
-				fk, fkErr := buildShadowForeignKeyMeta(definition.Table, nextMeta, *col.ForeignKey, nextMeta.ForeignKeys, effTables)
-				if fkErr != nil {
-					return nil, fkErr
-				}
-				if err := t.validateVisibleRowsForForeignKeyLocked(ctx, definition.Table, state, fk); err != nil {
-					return nil, err
-				}
-				nextMeta.ForeignKeys = append(nextMeta.ForeignKeys, fk)
-			}
 		}
-		// Validate all currently visible rows against the new schema (and compute generated columns if added).
-		var tape []vibejson.IndexEntry
-		if err := visitVisibleTxRows(state, func(key string, doc []byte) error {
-			candidateDoc := doc
-			if recomputeGenerated {
-				var genErr error
-				candidateDoc, genErr = applyGeneratedColumns(append([]byte(nil), doc...), nextMeta, state.limits.MaxDocumentBytes, false)
-				if genErr != nil {
-					return genErr
-				}
-				rowRewrites = append(rowRewrites, stagedTxMutation{key: key, document: candidateDoc})
+		prevMeta := nextMeta.Schema
+		nextMeta.Schema = schemaMetaFrom(schema)
+		preserveSchemaFieldMetadata(nextMeta.Schema, prevMeta)
+		nextSchema = schema
+		nextTable.schema = schema
+		added.declare(nextMeta)
+		if err := added.prepare(nextMeta); err != nil {
+			return nil, err
+		}
+		var checkForeignKey func([]byte) error
+		if alt.Column.ForeignKey != nil {
+			fk, err := buildShadowForeignKeyMeta(definition.Table, nextMeta, *alt.Column.ForeignKey, nextMeta.ForeignKeys, effTables)
+			if err != nil {
+				return nil, err
 			}
-			if err := validateDocument(nextSchema, candidateDoc, state.limits.MaxDocumentBytes, &tape); err != nil {
+			check, done, err := t.foreignKeyRowCheck(definition.Table, fk)
+			if err != nil {
+				return nil, err
+			}
+			defer done()
+			checkForeignKey = check
+			nextMeta.ForeignKeys = append(nextMeta.ForeignKeys, fk)
+		}
+		// Every row is rewritten and checked before any is staged, so a row
+		// that fails leaves the transaction as it was.
+		run = &rewriteRun{catalog: d.path}
+		defer run.close()
+		if err := visitVisibleTxRows(state, func(key string, document []byte) error {
+			if err := contextCheckpoint(ctx); err != nil {
 				return err
 			}
-			return validateCheckConstraints(nextMeta, candidateDoc, t.conn.sqlClock())
+			row, err := added.rewrite(document, nextSchema, state.limits.MaxDocumentBytes)
+			if err != nil {
+				return err
+			}
+			if checkForeignKey != nil {
+				if err := checkForeignKey(row); err != nil {
+					return err
+				}
+			}
+			if bytes.Equal(row, document) {
+				return nil
+			}
+			return run.add(key, row)
 		}); err != nil {
 			return nil, err
 		}
@@ -1983,6 +1957,7 @@ func (t *tx) stageAlterTable(
 	if err != nil {
 		return nil, err
 	}
+	nextLimits = stagedTransactionLimits(nextTable, nextLimits)
 
 	// Transform visible rows before publishing the replacement schema. Existing
 	// staged writes take precedence over the snapshot. No mutation becomes
@@ -2044,16 +2019,23 @@ func (t *tx) stageAlterTable(
 	if err := t.applyResolvedMutations(state, rowRewrites); err != nil {
 		return nil, err
 	}
-	if addedSeqMeta != nil {
-		t.recordBaseSequenceLocked(addedSeqName)
-		delete(ddl.droppedSequences, addedSeqName)
-		ddl.createdSequences[addedSeqName] = true
-		ddl.shadowSequences[addedSeqName] = &runtimeSequence{
-			name:      addedSeqName,
-			meta:      *addedSeqMeta,
-			curValue:  addedSeqMeta.Start,
-			curCalled: false,
+	if err := run.each(func(rows []stagedTxMutation) error {
+		// Only I/O can fail here, and it ends the transaction: the schema has
+		// already changed and some rows may be staged.
+		if err := t.resolveStagedMutationsContext(context.WithoutCancel(ctx), state, rows); err != nil {
+			return err
 		}
+		return t.applyResolvedMutations(state, rows)
+	}); err != nil {
+		t.stagingErr = err
+		return nil, err
+	}
+	if added != nil && added.sequence != nil {
+		name := added.sequence.name
+		t.recordBaseSequenceLocked(name)
+		delete(ddl.droppedSequences, name)
+		ddl.createdSequences[name] = true
+		ddl.shadowSequences[name] = added.sequence
 	}
 	if dropOwnedCol != "" {
 		for seqName, rt := range ddl.shadowSequences {
@@ -2082,9 +2064,6 @@ func (t *tx) stageAlterTable(
 		info = txShadowTableMeta{originName: definition.Table}
 	}
 	info.altered = true
-	if recomputeGenerated {
-		info.recomputeGenerated = true
-	}
 	ddl.tableInfo[definition.Table] = info
 	ddl.opCount++
 	return result{}, nil
@@ -3426,14 +3405,13 @@ func (t *tx) commitWithDDL() error {
 	// are absent from ddl.tableInfo & ddl.droppedOrigNames, so they coalesce to
 	// a clean no-op with zero I/O!
 	type ddlTablePlan struct {
-		finalName          string
-		originName         string
-		state              *txTable
-		oldTable           *table
-		candidate          *table
-		needsNewStorage    bool
-		copyExisting       bool
-		recomputeGenerated bool
+		finalName       string
+		originName      string
+		state           *txTable
+		oldTable        *table
+		candidate       *table
+		needsNewStorage bool
+		copyExisting    bool
 	}
 
 	var ddlPlans []ddlTablePlan
@@ -3513,13 +3491,12 @@ func (t *tx) commitWithDDL() error {
 		}
 
 		ddlPlans = append(ddlPlans, ddlTablePlan{
-			finalName:          name,
-			originName:         info.originName,
-			state:              state,
-			oldTable:           oldTbl,
-			needsNewStorage:    needsStorage,
-			copyExisting:       copyExisting,
-			recomputeGenerated: info.recomputeGenerated,
+			finalName:       name,
+			originName:      info.originName,
+			state:           state,
+			oldTable:        oldTbl,
+			needsNewStorage: needsStorage,
+			copyExisting:    copyExisting,
 		})
 	}
 
@@ -3596,7 +3573,7 @@ func (t *tx) commitWithDDL() error {
 		if plan.needsNewStorage {
 			if err := d.buildTxDDLStorageLocked(
 				backgroundContext, cand, plan.oldTable, plan.state,
-				plan.copyExisting, plan.recomputeGenerated,
+				plan.copyExisting,
 			); err != nil {
 				discardBuilt()
 				return transactionBatchError(err)
@@ -3947,7 +3924,6 @@ func (d *database) buildTxDDLStorageLocked(
 	old *table,
 	state *txTable,
 	copyExisting bool,
-	recomputeGenerated bool,
 ) error {
 	if err := d.ensureDataDir(); err != nil {
 		return err
@@ -4018,15 +3994,7 @@ func (d *database) buildTxDDLStorageLocked(
 						}
 						return emitDoc(ks, m.document())
 					}
-					docCopy := append([]byte(nil), document...)
-					if recomputeGenerated {
-						var genErr error
-						docCopy, genErr = applyGeneratedColumns(docCopy, candidate.meta, collection.MaxDocumentBytes(), false)
-						if genErr != nil {
-							return genErr
-						}
-					}
-					return emitDoc(ks, docCopy)
+					return emitDoc(ks, append([]byte(nil), document...))
 				})
 				if closeErr := snap.Close(); closeErr != nil {
 					err = errors.Join(err, closeErr)
