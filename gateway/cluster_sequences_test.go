@@ -596,8 +596,8 @@ func TestClusterSequencesDefaultNextvalOnInsert(t *testing.T) {
 	}
 	slices.Sort(autoDocs)
 	wantAuto := []string{
-		`{"name":"auto1","id":5}`,
-		`{"name":"auto2","id":6}`,
+		`{"id":5,"name":"auto1"}`,
+		`{"id":6,"name":"auto2"}`,
 	}
 	if !slices.Equal(autoDocs, wantAuto) {
 		t.Fatalf("autocommit DEFAULT nextval docs = %v, want %v", autoDocs, wantAuto)

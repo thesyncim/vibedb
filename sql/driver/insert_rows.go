@@ -1,6 +1,8 @@
 package driver
 
 import (
+	"slices"
+
 	"github.com/thesyncim/vibedb/ext"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -31,6 +33,9 @@ type InsertRows struct {
 	// output, for callers that keep the rows.
 	tape  *[]vibejson.IndexEntry
 	image *[]byte
+	// canonical holds the statement's rows that Prepare brought into canonical
+	// form, one after another.
+	canonical []byte
 }
 
 // InsertRows prepares rows of one INSERT into c's table. A nil c has no
@@ -82,9 +87,12 @@ func (r *InsertRows) Prepare(doc []byte, canonical bool) ([]byte, error) {
 		return nil, err
 	}
 	if !canonical || !sameBytes(rewritten, doc) {
-		if rewritten, err = vibejson.AppendCanonicalize(nil, rewritten); err != nil {
+		start := len(r.canonical)
+		r.canonical = slices.Grow(r.canonical, len(rewritten))
+		if r.canonical, err = vibejson.AppendCanonicalize(r.canonical, rewritten); err != nil {
 			return nil, err
 		}
+		rewritten = r.canonical[start:len(r.canonical):len(r.canonical)]
 	}
 	if r.schema == nil {
 		// Canonical form is valid JSON, and there are no types to check.
