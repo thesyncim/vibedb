@@ -171,7 +171,7 @@ func TestPGXClusterEndpoint(t *testing.T) {
 		t.Fatalf("standalone duplicate key took %s; a data refusal must not be retried", elapsed)
 	}
 	_, err = conn.Exec(ctx, `INSERT INTO accounts (id, owner, balance) VALUES ('typed', 'x', 'not a number')`)
-	expectCode(t, "standalone column type", "23514", err)
+	expectCode(t, "standalone column type", "22P02", err)
 	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM accounts WHERE id = 'typed'`, 0)
 
 	// 23505: a duplicate primary key inside a block.

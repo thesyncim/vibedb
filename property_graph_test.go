@@ -34,8 +34,8 @@ func openRail(t testing.TB, mode string) vibedb.DB {
 		}
 	})
 	for _, q := range []string{
-		"CREATE TABLE cities (id INTEGER PRIMARY KEY, name STRING NOT NULL)",
-		"CREATE TABLE services (id INTEGER PRIMARY KEY, origin INTEGER NOT NULL REFERENCES cities(id), destination INTEGER NOT NULL REFERENCES cities(id), minutes INTEGER NOT NULL)",
+		"CREATE TABLE cities (id BIGINT PRIMARY KEY, name STRING NOT NULL)",
+		"CREATE TABLE services (id BIGINT PRIMARY KEY, origin BIGINT NOT NULL REFERENCES cities(id), destination BIGINT NOT NULL REFERENCES cities(id), minutes INTEGER NOT NULL)",
 		"CREATE INDEX outgoing ON services(origin)",
 		railGraph,
 		"INSERT INTO cities (id,name) VALUES (10,'Porto'),(20,'Coimbra'),(30,'Lisbon'),(4294967295,'Island')",
@@ -284,8 +284,8 @@ func openPersistentRail(t testing.TB, mode string) vibedb.DB {
 		}
 	})
 	for _, q := range []string{
-		"CREATE TABLE cities (id INTEGER PRIMARY KEY, name STRING NOT NULL)",
-		"CREATE TABLE services (id INTEGER PRIMARY KEY, origin INTEGER NOT NULL REFERENCES cities(id), destination INTEGER NOT NULL REFERENCES cities(id), minutes INTEGER NOT NULL)",
+		"CREATE TABLE cities (id BIGINT PRIMARY KEY, name STRING NOT NULL)",
+		"CREATE TABLE services (id BIGINT PRIMARY KEY, origin BIGINT NOT NULL REFERENCES cities(id), destination BIGINT NOT NULL REFERENCES cities(id), minutes INTEGER NOT NULL)",
 		"CREATE INDEX outgoing ON services(origin)",
 		`CREATE PROPERTY GRAPH rail
 			VERTEX TABLES (cities KEY (id))
