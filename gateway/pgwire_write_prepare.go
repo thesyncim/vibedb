@@ -84,11 +84,10 @@ func (s *postgresSession) prepareWrite(
 	var insertColumns []string
 	var insertOnConflictDoNothing bool
 	if parsed.Kind == sqlast.KindInsert && parsed.Insert.Source != nil {
-		if parsed.Insert.OnConflictUpdate != nil {
-			if s.backend.DistributedTxn == nil {
-				return nil, sqlast.NewFeatureNotSupportedError(text, 0, "INSERT ... SELECT with ON CONFLICT DO UPDATE is not supported")
-			}
+		if s.backend.DistributedTxn != nil {
 			requireDistributedTx = true
+		} else if parsed.Insert.OnConflictUpdate != nil {
+			return nil, sqlast.NewFeatureNotSupportedError(text, 0, "INSERT ... SELECT with ON CONFLICT DO UPDATE is not supported")
 		}
 		var extractErr error
 		insertSelectSQL, extractErr = extractInsertSelectSource(text, parsed.Insert)

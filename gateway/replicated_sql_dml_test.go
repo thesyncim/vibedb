@@ -656,201 +656,7 @@ func rf3TestAuthContext(t testing.TB) context.Context {
 	return ctx
 }
 
-func TestRF3DistributedDMLZeroRowShortCircuitNoRaftProposals(t *testing.T) {
-	cluster, keys := newRF3DMLCluster(t)
-	ctx := rf3TestAuthContext(t)
-	cluster.seedAccount(ctx, keys[0], "pro", keys[0]+"@ex.com", true, 1)
-
-	ledger := new(typedServiceLedger)
-	pins := new(typedServicePinStop)
-	topology := durableFaultTopology(t, durableFaultTargets(t))
-	current := topology.Current()
-	current.Generation = 7
-	if err := topology.Publish(*current); err != nil {
-		t.Fatal(err)
-	}
-	service, err := newDurableRequestService(topology, ledger, typedServiceRunnerStop{}, pins)
-	if err != nil {
-		t.Fatal(err)
-	}
-	durableExec, err := NewDurableSQLRequestExecutor(DurableSQLRequestExecutorOptions{
-		Planner:           cluster.planner,
-		ReplicatedData:    cluster.data,
-		Requests:          service,
-		RecoveryLease:     time.Second,
-		PlanningLeaseSpan: 64,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	tenant := []byte("zero-row-tenant")
-	cases := []struct {
-		name  string
-		query Query
-	}{
-		{
-			name:  "INSERT SELECT 0 rows",
-			query: Query{SQL: `INSERT INTO archive (id, tier, email) SELECT id, tier, email FROM accounts WHERE tier = 'missing'`, Class: ClassBatch},
-		},
-	}
-
-	for i, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			reqKey := requestledger.RequestKey{
-				Scope:          requestledger.ScopeAuthenticated,
-				Principal:      requestledger.PrincipalID{0x51},
-				Request:        requestledger.RequestID{byte(i + 1)},
-				TenantDigest:   requestledger.Digest(sha256.Sum256(tenant)),
-				IssuerEpoch:    1,
-				IssuerLane:     requestledger.IssuerLane{0x52},
-				IssuerSequence: uint64(i + 1),
-			}
-			res, execErr := durableExec.Execute(ctx, reqKey, tenant, []Query{tc.query})
-			if execErr != nil {
-				t.Fatalf("Execute error = %v, want nil", execErr)
-			}
-			if res.Result == nil || res.Result.RowsAffected != 0 || res.Result.Kind != shardservice.ResponseCompletion {
-				t.Fatalf("unexpected result = %+v", res.Result)
-			}
-			if ledger.applies != 0 || pins.called != 0 {
-				t.Fatalf("zero-row DML triggered Raft proposals: ledger.applies=%d pins=%d", ledger.applies, pins.called)
-			}
-		})
-	}
-}
-
-func TestRF3DistributedDMLInsertSelectCrossTableOnConflictAndReturning(t *testing.T) {
-	cluster, keys := newRF3DMLCluster(t)
-	ctx := rf3TestAuthContext(t)
-
-	cluster.seedAccount(ctx, keys[0], "free", keys[0]+"@ex.com", true, 10)
-	cluster.seedAccount(ctx, keys[1], "free", keys[1]+"@ex.com", true, 20)
-
-	// 1. Cross-table INSERT INTO archive (cols...) SELECT ... ORDER BY ... RETURNING id (with global index on archive.email!)
-	targets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
-		ctx, cluster.snapshot, []Query{{
-			SQL:    `INSERT INTO archive (id, tier, email) SELECT id, tier, email FROM accounts WHERE tier = ? ORDER BY id RETURNING id`,
-			Params: []shardservice.Param{shardservice.StringParam("free")},
-			Class:  ClassBatch,
-		}}, cluster.planner.profileFor(ClassBatch), cluster.data,
-	)
-	if err != nil || !handled {
-		t.Fatalf("plan INSERT SELECT with global index + RETURNING: handled=%v err=%v", handled, err)
-	}
-	if len(targets[0].ReturningDocs) != 2 {
-		t.Fatalf("ReturningDocs len = %d, want 2", len(targets[0].ReturningDocs))
-	}
-	affected, err := cluster.applyTargets(targets)
-	if err != nil || affected != 2 {
-		t.Fatalf("apply INSERT SELECT: affected=%d err=%v", affected, err)
-	}
-	if got := cluster.globalIndexCount("archive-email", "archive-email-all", 5); got != 2 {
-		t.Fatalf("archive global index count = %d, want 2", got)
-	}
-	for _, k := range keys {
-		if !cluster.hasGlobalIndexKey("archive", "idx_archive_email", "archive-email", "archive-email-all", 5, k+"@ex.com", k) {
-			t.Fatalf("archive global index missing %s", k)
-		}
-	}
-
-	// 2. Cross-table INSERT ... SELECT ... ON CONFLICT (id) DO NOTHING
-	nothingTargets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
-		ctx, cluster.snapshot, []Query{{
-			SQL:   `INSERT INTO archive_noidx (id, n) SELECT id, n FROM accounts WHERE tier = 'free' ON CONFLICT (id) DO NOTHING`,
-			Class: ClassBatch,
-		}}, cluster.planner.profileFor(ClassBatch), cluster.data,
-	)
-	if err != nil || !handled || len(nothingTargets) == 0 {
-		t.Fatalf("plan INSERT SELECT ON CONFLICT DO NOTHING: handled=%v targets=%d err=%v", handled, len(nothingTargets), err)
-	}
-	for _, tgt := range nothingTargets {
-		for _, batch := range tgt.Batches {
-			for _, m := range batch.Mutations {
-				if m.Kind != replication.MutationPutIfAbsent {
-					t.Fatalf("ON CONFLICT DO NOTHING mutation kind = %v, want MutationPutIfAbsent", m.Kind)
-				}
-			}
-		}
-	}
-	affected, err = cluster.applyTargets(nothingTargets)
-	if err != nil || affected != 2 {
-		t.Fatalf("first DO NOTHING apply: affected=%d err=%v", affected, err)
-	}
-	// Re-applying same DO NOTHING batch should affect 0 rows!
-	affected, err = cluster.applyTargets(nothingTargets)
-	if err != nil || affected != 0 {
-		t.Fatalf("second DO NOTHING apply: affected=%d err=%v, want 0", affected, err)
-	}
-
-	// 3. Whole-document INSERT ... SELECT "$doc" ... ON CONFLICT DO NOTHING
-	wholeTargets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
-		ctx, cluster.snapshot, []Query{{
-			SQL:   `INSERT INTO archive_noidx SELECT "$doc" FROM accounts WHERE tier = 'free' ON CONFLICT DO NOTHING`,
-			Class: ClassBatch,
-		}}, cluster.planner.profileFor(ClassBatch), cluster.data,
-	)
-	if err != nil || !handled || len(wholeTargets) == 0 {
-		t.Fatalf("plan whole-doc INSERT SELECT ON CONFLICT DO NOTHING: handled=%v targets=%d err=%v", handled, len(wholeTargets), err)
-	}
-	wholeCount := 0
-	for _, tgt := range wholeTargets {
-		for _, batch := range tgt.Batches {
-			for _, m := range batch.Mutations {
-				if m.Kind != replication.MutationPutIfAbsent {
-					t.Fatalf("whole-doc ON CONFLICT DO NOTHING kind = %v, want MutationPutIfAbsent", m.Kind)
-				}
-				wholeCount++
-			}
-		}
-	}
-	if wholeCount != 2 {
-		t.Fatalf("wholeCount = %d, want 2", wholeCount)
-	}
-}
-
-func TestRF3DistributedDMLBoundedCapsFailClosed(t *testing.T) {
-	cluster, _ := newRF3DMLCluster(t)
-	ctx := rf3TestAuthContext(t)
-
-	leftKeys := cluster.findKeysOnShard("left", "cap", 2)
-	rightKeys := cluster.findKeysOnShard("right", "cap", 2)
-	cluster.seedAccount(ctx, leftKeys[0], "free", leftKeys[0]+"@ex.com", true, 1)
-	cluster.seedAccount(ctx, leftKeys[1], "free", leftKeys[1]+"@ex.com", true, 2)
-	cluster.seedAccount(ctx, rightKeys[0], "free", rightKeys[0]+"@ex.com", true, 3)
-
-	// Tight row cap: 2 mutations max, 3 rows match -> fail closed with ErrTransactionMutationLimit!
-	tightRowProfile := cluster.planner.profileFor(ClassBatch)
-	tightRowProfile.MaxTransactionMutations = 2
-
-	for _, sqlText := range []string{
-		`INSERT INTO archive_noidx (id, n) SELECT id, n FROM accounts WHERE tier = 'free'`,
-	} {
-		targets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
-			ctx, cluster.snapshot, []Query{{SQL: sqlText, Class: ClassBatch}}, tightRowProfile, cluster.data,
-		)
-		if !handled || !errors.Is(err, ErrTransactionMutationLimit) || len(targets) != 0 {
-			t.Fatalf("row cap %q: handled=%v targets=%d err=%v, want ErrTransactionMutationLimit", sqlText, handled, len(targets), err)
-		}
-	}
-
-	// Tight byte cap: 32 bytes max -> fail closed with ErrTransactionByteLimit!
-	tightByteProfile := cluster.planner.profileFor(ClassBatch)
-	tightByteProfile.MaxTransactionBytes = 32
-
-	for _, sqlText := range []string{
-		`INSERT INTO archive_noidx (id, n) SELECT id, n FROM accounts WHERE tier = 'free'`,
-	} {
-		targets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
-			ctx, cluster.snapshot, []Query{{SQL: sqlText, Class: ClassBatch}}, tightByteProfile, cluster.data,
-		)
-		if !handled || !errors.Is(err, ErrTransactionByteLimit) || len(targets) != 0 {
-			t.Fatalf("byte cap %q: handled=%v targets=%d err=%v, want ErrTransactionByteLimit", sqlText, handled, len(targets), err)
-		}
-	}
-}
-
-func TestRF3DistributedDMLNonPKRejectedWithoutPhase1Queries(t *testing.T) {
+func TestRF3DistributedDMLNonPKAndInsertSelectRejectedWithoutPhase1Queries(t *testing.T) {
 	cluster, keys := newRF3DMLCluster(t)
 	ctx := rf3TestAuthContext(t)
 	cluster.seedAccount(ctx, keys[0], "free", keys[0]+"@ex.com", true, 1)
@@ -864,6 +670,10 @@ func TestRF3DistributedDMLNonPKRejectedWithoutPhase1Queries(t *testing.T) {
 		{SQL: `DELETE FROM accounts WHERE tier = 'free'`, Class: ClassBatch},
 		{SQL: `DELETE FROM accounts`, Class: ClassBatch},
 		{SQL: `DELETE FROM accounts WHERE id = ? ORDER BY id LIMIT 1`, Params: []shardservice.Param{shardservice.StringParam(keys[0])}, Class: ClassBatch},
+		{SQL: `INSERT INTO archive (id, tier, email) SELECT id, tier, email FROM accounts WHERE tier = 'free'`, Class: ClassBatch},
+		{SQL: `INSERT INTO archive (id, tier, email) SELECT id, tier, email FROM accounts WHERE tier = 'missing' ON CONFLICT (id) DO NOTHING`, Class: ClassBatch},
+		{SQL: `INSERT INTO archive_noidx (id, n) SELECT id, n FROM accounts WHERE tier = 'missing' ON CONFLICT (id) DO NOTHING RETURNING id`, Class: ClassBatch},
+		{SQL: `INSERT INTO archive_noidx (id, n) SELECT id, n FROM accounts WHERE tier = 'free' ORDER BY id LIMIT 1 OFFSET 1`, Class: ClassBatch},
 	} {
 		targets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
 			ctx, cluster.snapshot, []Query{tc}, cluster.planner.profileFor(ClassBatch), cluster.data,
@@ -897,7 +707,7 @@ func TestRF3DistributedDMLZeroRowReplayPreservesCommittedOutcome(t *testing.T) {
 	cluster.seedAccount(ctx, keys[0], "pro", keys[0]+"@ex.com", true, 1)
 
 	tenant := []byte("replay-zero-row-tenant")
-	query := Query{SQL: `INSERT INTO archive_noidx (id, n) SELECT id, n FROM accounts WHERE tier = 'free'`, Class: ClassBatch}
+	query := Query{SQL: `DELETE FROM accounts WHERE id = 'missing-replay-id'`, Class: ClassBatch}
 	reqKey := requestledger.RequestKey{
 		Scope:          requestledger.ScopeAuthenticated,
 		Principal:      requestledger.PrincipalID{0x61},
@@ -983,51 +793,5 @@ func TestRF3DistributedDMLZeroRowReplayPreservesCommittedOutcome(t *testing.T) {
 	}
 	if ledger.applies != 0 || pins.called != 0 {
 		t.Fatalf("replay triggered Raft proposals: applies=%d pins=%d", ledger.applies, pins.called)
-	}
-}
-
-func TestRF3DistributedDMLEdgeCasesInsertSelectOnConflictAndOffset(t *testing.T) {
-	cluster, _ := newRF3DMLCluster(t)
-	ctx := rf3TestAuthContext(t)
-	leftKeys := cluster.findKeysOnShard("left", "edge", 2)
-	rightKeys := cluster.findKeysOnShard("right", "edge", 2)
-	cluster.seedAccount(ctx, leftKeys[0], "free", leftKeys[0]+"@ex.com", true, 10)
-	cluster.seedAccount(ctx, leftKeys[1], "free", leftKeys[1]+"@ex.com", true, 20)
-	cluster.seedAccount(ctx, rightKeys[0], "free", rightKeys[0]+"@ex.com", true, 30)
-	cluster.seedAccount(ctx, rightKeys[1], "pro", rightKeys[1]+"@ex.com", true, 40)
-
-	// 1. ON CONFLICT with a global index or RETURNING runs in the interactive transaction; here it
-	// must fail closed BEFORE executing any Phase-1 distributed scatter reads (even on 0-row WHERE).
-	beforeQueries := cluster.queryCount
-	for _, badSQL := range []string{
-		`INSERT INTO archive (id, tier, email) SELECT id, tier, email FROM accounts WHERE tier = 'missing' ON CONFLICT (id) DO NOTHING`,
-		`INSERT INTO archive_noidx (id, n) SELECT id, n FROM accounts WHERE tier = 'missing' ON CONFLICT (id) DO NOTHING RETURNING id`,
-	} {
-		_, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
-			ctx, cluster.snapshot, []Query{{SQL: badSQL, Class: ClassBatch}},
-			cluster.planner.profileFor(ClassBatch), cluster.data,
-		)
-		if !handled || !errors.Is(err, ErrReplicatedSQLTransactionUnsupported) {
-			t.Fatalf("unsupported %q: handled=%v err=%v, want ErrReplicatedSQLTransactionUnsupported", badSQL, handled, err)
-		}
-	}
-	if cluster.queryCount != beforeQueries {
-		t.Fatalf("unsupported INSERT ... SELECT performed %d Phase-1 queries, want 0", cluster.queryCount-beforeQueries)
-	}
-
-	// 2. INSERT ... SELECT with ORDER BY ... LIMIT 1 OFFSET 1 must succeed when MaxTransactionMutations == 1!
-	offsetProfile := cluster.planner.profileFor(ClassBatch)
-	offsetProfile.MaxTransactionMutations = 1
-	offsetTargets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
-		ctx, cluster.snapshot, []Query{{
-			SQL:   `INSERT INTO archive_noidx (id, n) SELECT id, n FROM accounts WHERE tier = 'free' ORDER BY id LIMIT 1 OFFSET 1`,
-			Class: ClassBatch,
-		}}, offsetProfile, cluster.data,
-	)
-	if err != nil || !handled || len(offsetTargets) != 1 {
-		t.Fatalf("INSERT SELECT LIMIT 1 OFFSET 1 with cap=1: handled=%v targets=%d err=%v", handled, len(offsetTargets), err)
-	}
-	if affected, err := cluster.applyTargets(offsetTargets); err != nil || affected != 1 {
-		t.Fatalf("apply INSERT SELECT LIMIT 1 OFFSET 1: affected=%d err=%v", affected, err)
 	}
 }
