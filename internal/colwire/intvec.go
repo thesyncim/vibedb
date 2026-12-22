@@ -97,6 +97,9 @@ func (e *Encoder) planVec(vals []int64) vecPlan {
 
 // appendVec appends vals in its smallest mode.
 func (e *Encoder) appendVec(dst []byte, vals []int64) []byte {
+	if len(vals) == 1 {
+		return binary.AppendVarint(append(dst, 0), vals[0]) // zero-width frame of reference
+	}
 	p := e.planVec(vals)
 	return e.appendPlanned(dst, vals, &p)
 }
@@ -167,6 +170,15 @@ func (d *Decoder) readVec(r *reader, n int) []int64 {
 		return nil
 	}
 	mode := r.u8()
+	if n == 1 && mode == 0 {
+		out := d.takeInts(r, 1)
+		v := r.varint()
+		if r.bad {
+			return nil
+		}
+		out[0] = v
+		return out
+	}
 	if mode == vecRLE {
 		runs := int(r.uvarint())
 		if r.bad || runs <= 0 || runs > n {

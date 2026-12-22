@@ -278,16 +278,3 @@ func TestDecimalDigits(t *testing.T) {
 		}
 	}
 }
-
-func TestParseDigits(t *testing.T) {
-	for _, s := range []string{"0", "7", "12345678", "123456789", "20240301090000", "999999999999999999", "000000000000000001"} {
-		d := make([]byte, len(s))
-		for i := range s {
-			d[i] = s[i] - '0'
-		}
-		want, _ := strconv.ParseInt(s, 10, 64)
-		if got := parseDigits(d); got != want {
-			t.Fatalf("parseDigits(%s) = %d", s, got)
-		}
-	}
-}

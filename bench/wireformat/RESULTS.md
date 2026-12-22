@@ -77,3 +77,162 @@ with load average 54-170, so compare rows of one run, not runs.
 | jsondoc    | arrow ipc+zstd       |   26.09 |   2969.0 |    901.3 |   4353 |    162 |
 | jsondoc    | clickhouse+lz4       |   37.85 |    432.2 |    253.9 |      0 |   4110 |
 | jsondoc    | clickhouse+zstd      |   23.74 |   1102.9 |    413.1 |      0 |   4134 |
+
+# Stored rows to shard reply
+
+The shard's whole cost of a reply, from stored leaves to finished reply bytes
+(`BenchmarkScanToWire`, `BenchmarkInsertedScanToWire` and `BenchmarkQueryToWire`
+in shardservice, 16,384-row tables, warm page cache). "json" builds query cells
+and appends the JSON row grammar. "colwire" is `Statement.StreamColumns` into a
+`colwire.StreamWriter`. Times are process CPU ns per row, the median of five
+passes with json and colwire next to each other in each pass; the ratio is the
+median of the per-pass ratios, with their range. Load average was 88-126 on 16
+cores at the end of the runs, so the ratios are more reliable than the times.
+
+Nothing here caches encoded leaves, and every path runs without allocations
+once warm.
+
+## Unfiltered scans and primary ranges
+
+"read" is a separate measurement that reads the stored columns and encodes
+nothing, so noise can put it above colwire's own time. The rest of colwire's
+time is encoding. sparse12 has twelve columns that are each absent in half the
+rows, so most rows of a leaf have their own document shape.
+
+Up to 4,096 rows are primary-key ranges on one worker. 16,384 rows is
+`SELECT ... FROM t` with no filter, with the worker count the SQL driver
+picks for that size (up to eight). On that parallel path json costs 1.3 to 3
+times more CPU per row than at 4,096 rows for six of the seven shapes, and half
+as much for jsondoc; colwire hardly changes. The cause was not investigated, so
+read the 4,096-row ratios as the format's gain.
+
+| shape | rows | json | colwire | read | json / colwire | B/row json | B/row colwire |
+|---|---|---|---|---|---|---|---|
+| ints3 | 1 | 5,131 | 5,005 | 4,141 | 1.00 (0.72-1.34) | 76.0 | 23.00 |
+| ints3 | 32 | 512 | 216 | 187 | 2.51 (2.38-2.59) | 31.2 | 4.12 |
+| ints3 | 256 | 370 | 41.2 | 33.9 | 8.28 (7.76-10.02) | 30.0 | 3.47 |
+| ints3 | 4,096 | 342 | 22.8 | 9.1 | 15.75 (13.25-16.64) | 29.8 | 3.38 |
+| ints3 | 16,384 | 1,015 | 20.9 | 8.0 | 48.59 (46.84-54.48) | 29.8 | 3.38 |
+| orders6 | 1 | 8,319 | 5,419 | 4,909 | 1.63 (1.39-1.72) | 187.0 | 106.00 |
+| orders6 | 32 | 1,802 | 464 | 294 | 3.47 (3.25-3.88) | 94.8 | 25.06 |
+| orders6 | 256 | 1,415 | 241 | 151 | 5.36 (5.02-5.88) | 94.0 | 23.12 |
+| orders6 | 4,096 | 1,375 | 209 | 120 | 5.61 (5.29-6.59) | 93.7 | 22.76 |
+| orders6 | 16,384 | 1,741 | 268 | 137 | 6.76 (6.45-7.03) | 93.6 | 22.72 |
+| wide12 | 1 | 11,149 | 6,472 | 5,791 | 1.71 (1.56-1.96) | 323.0 | 167.00 |
+| wide12 | 32 | 2,966 | 1,039 | 591 | 2.85 (2.52-2.96) | 197.7 | 72.09 |
+| wide12 | 256 | 2,834 | 664 | 297 | 4.26 (3.57-4.68) | 192.6 | 67.17 |
+| wide12 | 4,096 | 2,198 | 519 | 260 | 4.53 (4.24-4.96) | 191.6 | 66.19 |
+| wide12 | 16,384 | 4,020 | 561 | 281 | 7.32 (6.34-7.87) | 191.4 | 66.23 |
+| timestamps | 1 | 4,953 | 3,519 | 3,476 | 1.43 (1.35-1.71) | 53.0 | 37.00 |
+| timestamps | 32 | 432 | 206 | 144 | 2.13 (2.09-2.31) | 27.8 | 2.16 |
+| timestamps | 256 | 298 | 87.8 | 36.5 | 3.33 (3.12-4.44) | 27.1 | 1.68 |
+| timestamps | 4,096 | 266 | 68.7 | 25.0 | 3.84 (3.49-4.30) | 27.0 | 1.51 |
+| timestamps | 16,384 | 503 | 66.6 | 23.4 | 7.08 (6.47-8.02) | 27.0 | 1.51 |
+| lowcard | 1 | 4,533 | 2,943 | 2,736 | 1.38 (1.23-1.74) | 60.0 | 34.00 |
+| lowcard | 32 | 340 | 115 | 88.1 | 2.73 (2.66-2.95) | 24.7 | 4.34 |
+| lowcard | 256 | 212 | 24.1 | 15.3 | 8.86 (8.30-11.84) | 23.4 | 1.31 |
+| lowcard | 4,096 | 201 | 11.4 | 5.0 | 17.06 (14.13-17.54) | 23.4 | 0.90 |
+| lowcard | 16,384 | 523 | 12.5 | 4.5 | 47.61 (41.82-59.47) | 23.4 | 0.90 |
+| jsondoc | 1 | 8,642 | 5,620 | 5,426 | 1.54 (1.33-1.78) | 173.0 | 133.00 |
+| jsondoc | 32 | 3,953 | 478 | 399 | 7.29 (7.02-8.26) | 128.9 | 107.40 |
+| jsondoc | 256 | 2,630 | 246 | 195 | 10.69 (10.38-11.37) | 127.8 | 105.90 |
+| jsondoc | 4,096 | 2,462 | 211 | 162 | 11.78 (11.67-12.53) | 127.5 | 105.50 |
+| jsondoc | 16,384 | 1,282 | 218 | 178 | 5.58 (5.33-6.39) | 127.8 | 105.50 |
+| sparse12 | 1 | 8,752 | 4,975 | 4,519 | 1.59 (1.09-1.85) | 191.0 | 39.00 |
+| sparse12 | 32 | 2,758 | 835 | 860 | 3.30 (3.02-3.39) | 61.1 | 11.31 |
+| sparse12 | 256 | 2,793 | 918 | 826 | 3.10 (2.88-3.43) | 55.6 | 9.51 |
+| sparse12 | 4,096 | 2,324 | 1,913 | 2,067 | 1.36 (1.21-1.58) | 53.6 | 9.04 |
+| sparse12 | 16,384 | 4,064 | 1,614 | 2,087 | 2.33 (1.33-2.77) | 53.4 | 9.02 |
+
+One-row reads are dominated by finding the leaf; the spread between passes is
+as large as the difference on ints3.
+
+## Tables built by inserts
+
+The same reads over a table filled by batches of 64 inserted rows instead of a
+bulk load. Reply sizes are identical.
+
+| shape | rows | json | colwire | json / colwire |
+|---|---|---|---|---|
+| ints3 | 1 | 5,455 | 5,194 | 0.98 (0.85-1.05) |
+| ints3 | 32 | 489 | 195 | 2.51 (2.41-2.52) |
+| ints3 | 256 | 341 | 40.6 | 8.42 (8.08-8.83) |
+| ints3 | 4,096 | 317 | 19.2 | 16.76 (15.34-17.35) |
+| ints3 | 16,384 | 970 | 17.2 | 53.79 (52.39-56.32) |
+| orders6 | 1 | 7,497 | 5,642 | 1.42 (1.10-2.38) |
+| orders6 | 32 | 1,624 | 482 | 3.37 (3.22-3.45) |
+| orders6 | 256 | 1,568 | 299 | 5.20 (4.64-5.38) |
+| orders6 | 4,096 | 1,521 | 294 | 5.44 (5.09-5.54) |
+| orders6 | 16,384 | 2,045 | 271 | 7.27 (5.97-7.60) |
+| wide12 | 1 | 11,247 | 5,067 | 1.65 (1.06-2.46) |
+| wide12 | 32 | 1,886 | 568 | 3.13 (3.02-3.64) |
+| wide12 | 256 | 1,563 | 411 | 4.19 (3.60-4.45) |
+| wide12 | 4,096 | 2,263 | 521 | 4.31 (3.55-4.39) |
+| wide12 | 16,384 | 4,309 | 558 | 7.79 (7.59-8.10) |
+| timestamps | 1 | 4,546 | 2,750 | 1.35 (1.03-2.01) |
+| timestamps | 32 | 330 | 153 | 2.09 (1.92-2.17) |
+| timestamps | 256 | 207 | 60.2 | 3.37 (3.23-3.58) |
+| timestamps | 4,096 | 186 | 48.0 | 3.87 (3.30-3.95) |
+| timestamps | 16,384 | 387 | 54.0 | 7.16 (6.66-8.07) |
+| lowcard | 1 | 5,040 | 3,689 | 1.35 (1.08-1.56) |
+| lowcard | 32 | 450 | 167 | 2.72 (2.68-2.73) |
+| lowcard | 256 | 318 | 34.6 | 8.98 (8.66-9.56) |
+| lowcard | 4,096 | 290 | 17.0 | 17.36 (15.01-18.81) |
+| lowcard | 16,384 | 754 | 15.7 | 47.77 (40.56-52.12) |
+| jsondoc | 1 | 8,546 | 5,195 | 1.64 (1.32-1.70) |
+| jsondoc | 32 | 2,934 | 319 | 8.13 (7.31-9.23) |
+| jsondoc | 256 | 2,100 | 200 | 10.80 (9.83-11.21) |
+| jsondoc | 4,096 | 2,340 | 203 | 11.53 (10.69-12.54) |
+| jsondoc | 16,384 | 1,289 | 241 | 5.34 (4.77-5.41) |
+| sparse12 | 1 | 8,874 | 4,534 | 1.64 (1.46-2.34) |
+| sparse12 | 32 | 2,552 | 761 | 2.98 (2.82-3.35) |
+| sparse12 | 256 | 2,130 | 723 | 2.98 (2.63-3.37) |
+| sparse12 | 4,096 | 2,767 | 1,932 | 1.38 (1.20-1.43) |
+| sparse12 | 16,384 | 4,372 | 1,755 | 2.06 (2.01-3.11) |
+
+## Plans that produce cells
+
+Filters, expressions, joins, sorts and aggregates still produce query cells
+and encode those, on the orders6 table. Times are per stored row.
+
+| query | json | colwire | json / colwire | B/row json | B/row colwire |
+|---|---|---|---|---|---|
+| filter50 | 1,546 | 1,573 | 0.98 (0.94-1.00) | 94.2 | 23.10 |
+| filter1 | 1,134 | 1,140 | 0.99 (0.97-1.02) | 93.1 | 22.26 |
+| filter0.1 | 1,130 | 1,087 | 1.00 (0.98-1.04) | 98.0 | 31.29 |
+| expression | 1,962 | 2,249 | 0.95 (0.86-1.01) | 48.2 | 10.97 |
+| join | 1,058 | 1,046 | 0.97 (0.73-1.09) | 54.7 | 4.91 |
+| sort | 3,714 | 4,384 | 1.01 (0.76-1.16) | 93.6 | 23.87 |
+| topk | 1,336 | 1,325 | 0.99 (0.98-1.12) | 90.6 | 23.13 |
+| group | 1,259 | 1,280 | 1.00 (0.89-1.01) | 26.6 | 4.57 |
+| aggregate | 733 | 739 | 0.99 (0.98-1.03) | 88.0 | 25.00 |
+
+Producing the cells is nearly all of the time here, and the difference between
+the formats is within the spread of the passes: the medians are 0.95 to 1.01.
+
+## Small replies
+
+`BenchmarkReplyEncode` takes an already executed small result, in ns per row.
+This is what the format costs a point read, whose rows arrive as cells.
+"encode" is the shard's half; "round trip" is encode plus decode back to query
+cells.
+
+| shape | rows | encode json | encode colwire | json / colwire | round trip json | round trip colwire | json / colwire |
+|---|---|---|---|---|---|---|---|
+| ints3 | 1 | 80.2 | 77.9 | 1.02 (0.89-1.04) | 261 | 239 | 1.08 (0.85-1.09) |
+| ints3 | 32 | 45.4 | 31.7 | 1.47 (1.28-1.49) | 149 | 52.6 | 2.85 (2.83-3.26) |
+| orders6 | 1 | 137 | 148 | 0.91 (0.90-0.94) | 536 | 534 | 1.00 (0.92-1.00) |
+| orders6 | 32 | 87.5 | 167 | 0.52 (0.47-0.53) | 386 | 278 | 1.43 (1.36-1.49) |
+| wide12 | 1 | 238 | 224 | 1.06 (1.04-1.09) | 870 | 946 | 0.93 (0.92-1.04) |
+| wide12 | 32 | 152 | 324 | 0.47 (0.42-0.47) | 673 | 511 | 1.29 (1.27-1.33) |
+| timestamps | 1 | 41.3 | 48.2 | 0.82 (0.74-0.86) | 124 | 142 | 0.91 (0.87-0.93) |
+| timestamps | 32 | 17.4 | 49.0 | 0.36 (0.33-0.39) | 55.3 | 79.6 | 0.69 (0.60-0.77) |
+| lowcard | 1 | 56.2 | 63.2 | 0.87 (0.83-0.89) | 158 | 205 | 0.82 (0.77-0.83) |
+| lowcard | 32 | 27.1 | 66.5 | 0.42 (0.39-0.43) | 78.1 | 84.5 | 0.96 (0.88-0.97) |
+| jsondoc | 1 | 73.0 | 84.2 | 0.89 (0.87-0.92) | 352 | 301 | 1.17 (1.13-1.21) |
+| jsondoc | 32 | 44.9 | 95.5 | 0.51 (0.47-0.53) | 277 | 146 | 1.92 (1.85-2.00) |
+
+colwire is behind on the round trip of one-row wide12, timestamps and lowcard
+replies, by 18 to 77 ns, and on 32-row timestamps and lowcard replies, by 24 and
+6 ns a row. Encoding alone is slower at 32 rows for every shape but ints3;
+the decoder makes that back on orders6, wide12 and jsondoc.

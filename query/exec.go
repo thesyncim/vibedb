@@ -490,6 +490,9 @@ type Exec struct {
 	// candidate planning rather than nesting a second copy of one.
 	file fileWorkspace
 
+	// columns is the reusable state of StreamColumns.
+	columns columnStream
+
 	// overlayDocs is the retained materialization scratch [FromSnapshotOverlay]
 	// refills before handing the merged view to the Segment executor. Keeping
 	// it on Exec is what makes a warmed overlay read reuse Segment capacity
@@ -521,6 +524,7 @@ func (e *Exec) Release() {
 	e.file.release()
 	e.overlayDocs = store.Segment{}
 	e.overlayMerge = snapshotOverlayMerge{}
+	e.columns = columnStream{}
 	e.Stats = ExecStats{}
 }
 
