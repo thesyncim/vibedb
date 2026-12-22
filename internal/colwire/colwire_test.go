@@ -2,6 +2,9 @@ package colwire
 
 import (
 	"bytes"
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
 	"math"
 	"math/rand"
 	"strconv"
@@ -275,6 +278,49 @@ func TestDecimalDigits(t *testing.T) {
 		u := rand.Uint64() >> uint(rand.Intn(64))
 		if got, want := decimalDigits(u), len(strconv.FormatUint(u, 10)); got != want {
 			t.Fatalf("decimalDigits(%d) = %d, want %d", u, got, want)
+		}
+	}
+}
+
+// A few bytes can claim any number of NULL rows, which take no vector.
+func TestDecodeBoundsRows(t *testing.T) {
+	batch := func(rows uint64) []byte {
+		enc := NewEncoder(1, Options{})
+		enc.AppendNull(0)
+		enc.EndRow()
+		b := binary.AppendUvarint(make([]byte, batchHeader), rows)
+		b = append(b, enc.AppendBatch(nil)[batchHeader+1:]...)
+		binary.LittleEndian.PutUint32(b, uint32(len(b)-batchHeader))
+		binary.LittleEndian.PutUint32(b[4:], crc32.Checksum(b[batchHeader:], castagnoli))
+		return b
+	}
+	for _, tc := range []struct {
+		rows           uint64
+		maxRows, bytes int
+		decodes, cells bool
+	}{
+		{rows: 1000, bytes: 1 << 20, decodes: true, cells: true},
+		{rows: 1000, maxRows: 1000, decodes: true, cells: true},
+		{rows: 1001, maxRows: 1000},
+		{rows: 1 << 20, bytes: 1 << 20, decodes: true},
+		{rows: 1<<20 + 1, bytes: 1 << 20},
+		{rows: 30188125631, bytes: 1 << 20},
+		{rows: 1 << 31}, // rows are numbered in 32 bits
+	} {
+		dec := Decoder{MaxRows: tc.maxRows, MaxBytes: tc.bytes}
+		_, err := dec.Decode(batch(tc.rows))
+		if (err == nil) != tc.decodes || err != nil && !errors.Is(err, ErrCorrupt) {
+			t.Errorf("%+v: decode: %v", tc, err)
+		}
+		if err != nil {
+			continue
+		}
+		cells, err := dec.Column(0)
+		if (err == nil) != tc.cells || err != nil && !errors.Is(err, ErrCorrupt) {
+			t.Errorf("%+v: column: %v", tc, err)
+		}
+		if err == nil && len(cells) != int(tc.rows) {
+			t.Errorf("%+v: %d cells", tc, len(cells))
 		}
 	}
 }
