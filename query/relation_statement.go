@@ -213,7 +213,7 @@ func (s *Statement) prepareDerived(argBase int) error {
 		s.text, s.tree.From[0].Query, 0, s.cteCatalog(),
 		argBase+s.tree.From[0].Query.ParamBase,
 		s.parameterTypeHints,
-		unknownOutputPrepareMode{preserveDocument: s.preserveDocumentUnknown},
+		s.childPrepareMode(s.preserveDocumentUnknown, false),
 	)
 	if err != nil {
 		return err
