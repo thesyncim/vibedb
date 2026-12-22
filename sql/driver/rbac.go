@@ -680,209 +680,60 @@ func addRBACRequirement(reqs []rbacRequirement, table string, priv sqlast.TableP
 	return append(reqs, rbacRequirement{table: table, priv: mask})
 }
 
-// appendSelectRBACRequirements walks every physical relation reachable from
-// sel — including FROM/JOIN, WITH CTEs, set operations, WHERE/HAVING, ON,
-// scalar CASE subqueries in SELECT/ORDER BY/predicates, and aggregate
-// FILTER (WHERE ...) predicates — and records PrivSelect for each relation
-// (optionally skipping skipTable for UPDATE/DELETE self-filter tables).
-func appendSelectRBACRequirements(
-	reqs []rbacRequirement,
-	sel *sqlast.SelectStmt,
-	skipTable string,
-) []rbacRequirement {
-	if sel == nil {
-		return reqs
-	}
-	var walkExpr func(e *sqlast.Expr)
-	var walkScalar func(e *sqlast.ScalarExpr)
-	walkSelect := func(root *sqlast.SelectStmt) {
-		if root == nil {
-			return
-		}
-		_ = sqlast.WalkSelectStatements(root, func(st *sqlast.SelectStmt) error {
-			for i := range st.From {
-				rel := &st.From[i]
-				if rel.Kind == sqlast.RelationTable && rel.Name != "" && rel.Name != skipTable {
-					reqs = addRBACRequirement(reqs, rel.Name, sqlast.PrivSelect)
-				}
-			}
-			for i := range st.Columns {
-				if st.Columns[i].AggFilter != nil {
-					walkExpr(st.Columns[i].AggFilter)
-				}
-				for _, term := range st.Columns[i].AggOrder {
-					walkScalar(term.Scalar)
-				}
-			}
-			return nil
-		})
-	}
-	walkScalar = func(e *sqlast.ScalarExpr) {
-		if e == nil {
-			return
-		}
-		walkScalar(e.Left)
-		walkScalar(e.Right)
-		walkScalar(e.Else)
-		for i := range e.Whens {
-			walkExpr(e.Whens[i].Predicate)
-			walkScalar(e.Whens[i].Match)
-			walkScalar(e.Whens[i].Result)
-		}
-	}
-	walkExpr = func(e *sqlast.Expr) {
-		if e == nil {
-			return
-		}
-		if e.Subquery != nil {
-			walkSelect(e.Subquery)
-		}
-		walkScalar(e.ScalarLeft)
-		walkScalar(e.ScalarRight)
-		for _, kid := range e.Kids {
-			walkExpr(kid)
-		}
-	}
-	walkSelect(sel)
-	return reqs
-}
-
-func appendExprRBACRequirements(
-	reqs []rbacRequirement,
-	e *sqlast.Expr,
-	skipTable string,
-) []rbacRequirement {
-	if e == nil {
-		return reqs
-	}
-	var walkExpr func(ex *sqlast.Expr)
-	var walkScalar func(sc *sqlast.ScalarExpr)
-	walkScalar = func(sc *sqlast.ScalarExpr) {
-		if sc == nil {
-			return
-		}
-		walkScalar(sc.Left)
-		walkScalar(sc.Right)
-		walkScalar(sc.Else)
-		for i := range sc.Whens {
-			walkExpr(sc.Whens[i].Predicate)
-			walkScalar(sc.Whens[i].Match)
-			walkScalar(sc.Whens[i].Result)
-		}
-	}
-	walkExpr = func(ex *sqlast.Expr) {
-		if ex == nil {
-			return
-		}
-		if ex.Subquery != nil {
-			reqs = appendSelectRBACRequirements(reqs, ex.Subquery, skipTable)
-		}
-		walkScalar(ex.ScalarLeft)
-		walkScalar(ex.ScalarRight)
-		for _, kid := range ex.Kids {
-			walkExpr(kid)
-		}
-	}
-	walkExpr(e)
-	return reqs
-}
-
-func appendScalarRBACRequirements(
-	reqs []rbacRequirement,
-	sc *sqlast.ScalarExpr,
-	skipTable string,
-) []rbacRequirement {
-	if sc == nil {
-		return reqs
-	}
-	reqs = appendScalarRBACRequirements(reqs, sc.Left, skipTable)
-	reqs = appendScalarRBACRequirements(reqs, sc.Right, skipTable)
-	reqs = appendScalarRBACRequirements(reqs, sc.Else, skipTable)
-	for i := range sc.Whens {
-		reqs = appendExprRBACRequirements(reqs, sc.Whens[i].Predicate, skipTable)
-		reqs = appendScalarRBACRequirements(reqs, sc.Whens[i].Match, skipTable)
-		reqs = appendScalarRBACRequirements(reqs, sc.Whens[i].Result, skipTable)
-	}
-	return reqs
-}
-
 // populateStatementRBAC computes the statement's privilege requirements from
 // the authored AST (before view expansion so GRANT SELECT ON view works).
+//
+// Every table that a query of the statement reads, in any clause, needs
+// SELECT. The one exception is the reference by which the statement's own
+// WHERE and RETURNING name the target: the write privilege covers it.
 func populateStatementRBAC(s *stmt, tree *sqlast.Statement) {
 	if tree == nil {
 		return
 	}
+	var target string
+	var own [2]*sqlast.SelectStmt
 	switch tree.Kind {
 	case sqlast.KindSelect:
-		if tree.Select != nil {
-			s.rbacChecks = appendSelectRBACRequirements(s.rbacChecks, tree.Select, "")
-		}
 	case sqlast.KindInsert:
-		if tree.Insert != nil {
+		if ins := tree.Insert; ins != nil {
 			priv := sqlast.PrivInsert
-			if tree.Insert.OnConflictUpdate != nil {
+			if ins.OnConflictUpdate != nil {
 				priv |= sqlast.PrivUpdate
 			}
-			s.rbacChecks = addRBACRequirement(s.rbacChecks, tree.Insert.Table, priv)
-			if tree.Insert.Source != nil {
-				s.rbacChecks = appendSelectRBACRequirements(s.rbacChecks, tree.Insert.Source, "")
-			}
-			for i := range tree.Insert.Rows {
-				for _, sc := range tree.Insert.Rows[i].Exprs {
-					s.rbacChecks = appendScalarRBACRequirements(s.rbacChecks, sc, "")
-				}
-			}
-			if up := tree.Insert.OnConflictUpdate; up != nil {
-				s.rbacChecks = appendExprRBACRequirements(s.rbacChecks, up.Where, tree.Insert.Table)
-				for i := range up.Assignments {
-					s.rbacChecks = appendScalarRBACRequirements(s.rbacChecks, up.Assignments[i].Expr, tree.Insert.Table)
-				}
-			}
+			s.rbacChecks = addRBACRequirement(s.rbacChecks, ins.Table, priv)
+			target, own[0] = ins.Table, ins.Returning
 		}
 	case sqlast.KindUpdate:
-		if tree.Update != nil {
-			s.rbacChecks = addRBACRequirement(s.rbacChecks, tree.Update.Table, sqlast.PrivUpdate)
-			if tree.Update.Filter != nil {
-				s.rbacChecks = appendSelectRBACRequirements(s.rbacChecks, tree.Update.Filter, tree.Update.Table)
-			}
-			for i := range tree.Update.Assignments {
-				s.rbacChecks = appendScalarRBACRequirements(s.rbacChecks, tree.Update.Assignments[i].Expr, tree.Update.Table)
-			}
+		if up := tree.Update; up != nil {
+			s.rbacChecks = addRBACRequirement(s.rbacChecks, up.Table, sqlast.PrivUpdate)
+			target, own = up.Table, [2]*sqlast.SelectStmt{up.Filter, up.Returning}
 		}
 	case sqlast.KindDelete:
-		if tree.Delete != nil {
-			s.rbacChecks = addRBACRequirement(s.rbacChecks, tree.Delete.Table, sqlast.PrivDelete)
-			if tree.Delete.Filter != nil {
-				s.rbacChecks = appendSelectRBACRequirements(s.rbacChecks, tree.Delete.Filter, tree.Delete.Table)
-			}
+		if del := tree.Delete; del != nil {
+			s.rbacChecks = addRBACRequirement(s.rbacChecks, del.Table, sqlast.PrivDelete)
+			target, own = del.Table, [2]*sqlast.SelectStmt{del.Filter, del.Returning}
 		}
 	case sqlast.KindMerge:
 		if m := tree.Merge; m != nil {
-			var targetPriv sqlast.TablePrivilege
+			var priv sqlast.TablePrivilege
 			for i := range m.Clauses {
 				switch m.Clauses[i].Action {
 				case sqlast.MergeActionInsert:
-					targetPriv |= sqlast.PrivInsert
+					priv |= sqlast.PrivInsert
 				case sqlast.MergeActionUpdate:
-					targetPriv |= sqlast.PrivUpdate
+					priv |= sqlast.PrivUpdate
 				case sqlast.MergeActionDelete:
-					targetPriv |= sqlast.PrivDelete
+					priv |= sqlast.PrivDelete
 				}
-				s.rbacChecks = appendExprRBACRequirements(s.rbacChecks, m.Clauses[i].Condition, m.TargetTable)
 			}
-			if targetPriv == 0 {
+			if priv == 0 {
 				// MERGE with only DO NOTHING clauses still scans the target
 				// table to evaluate ON (and RETURNING if present).
-				targetPriv = sqlast.PrivSelect
+				priv = sqlast.PrivSelect
 			}
-			s.rbacChecks = addRBACRequirement(s.rbacChecks, m.TargetTable, targetPriv)
-			s.rbacChecks = appendExprRBACRequirements(s.rbacChecks, m.OnCond, m.TargetTable)
-			if m.SourceTable != "" {
-				s.rbacChecks = addRBACRequirement(s.rbacChecks, m.SourceTable, sqlast.PrivSelect)
-			}
-			if m.SourceQuery != nil {
-				s.rbacChecks = appendSelectRBACRequirements(s.rbacChecks, m.SourceQuery, "")
-			}
+			s.rbacChecks = addRBACRequirement(s.rbacChecks, m.TargetTable, priv)
+			s.rbacChecks = addRBACRequirement(s.rbacChecks, m.SourceTable, sqlast.PrivSelect)
+			target, own[0] = m.TargetTable, m.Returning
 		}
 	case sqlast.KindTruncate:
 		if tree.Truncate != nil {
@@ -906,17 +757,31 @@ func populateStatementRBAC(s *stmt, tree *sqlast.Statement) {
 		}
 		s.rbacSuperuser = true
 		s.rbacAction = tree.Kind.String()
-	case sqlast.KindCreateTable, sqlast.KindDropTable,
-		sqlast.KindCreateIndex, sqlast.KindDropIndex,
-		sqlast.KindCreatePropertyGraph, sqlast.KindDropPropertyGraph,
-		sqlast.KindCreateView, sqlast.KindDropView, sqlast.KindRefreshMaterializedView,
-		sqlast.KindCreateSequence, sqlast.KindDropSequence,
-		sqlast.KindAnalyze,
-		sqlast.KindCreateRole, sqlast.KindAlterRole, sqlast.KindDropRole,
-		sqlast.KindGrant, sqlast.KindRevoke:
+	case sqlast.KindSavepoint, sqlast.KindReleaseSavepoint, sqlast.KindRollbackToSavepoint,
+		sqlast.KindSetRole, sqlast.KindResetRole, sqlast.KindSetConfig, sqlast.KindAlterSetting,
+		sqlast.KindComment, sqlast.KindAlterOwner,
+		sqlast.KindCall, sqlast.KindDo, sqlast.KindFetch, sqlast.KindCloseCursor:
+		// These read no table themselves, or their execution checks the role.
+	default:
+		// Schema and role changes, and any kind this check does not know.
 		s.rbacSuperuser = true
 		s.rbacAction = tree.Kind.String()
 	}
+	_ = sqlast.WalkStatementSelects(tree, func(q *sqlast.SelectStmt) error {
+		covered := q == own[0] || q == own[1]
+		for i := range q.From {
+			ref := &q.From[i]
+			if ref.Kind != sqlast.RelationTable {
+				continue
+			}
+			if covered && ref.Name == target {
+				covered = false
+				continue
+			}
+			s.rbacChecks = addRBACRequirement(s.rbacChecks, ref.Name, sqlast.PrivSelect)
+		}
+		return nil
+	})
 }
 
 // --- Execution of RBAC statements --------------------------------------------

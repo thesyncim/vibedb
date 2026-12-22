@@ -483,116 +483,17 @@ func operandCanonicalJSON(op sqlast.Operand, args []any) (string, bool) {
 }
 
 // coordinatorCountTableRefs counts every physical table reference across
-// the entire SelectStmt graph, including nested subqueries in WHERE, HAVING,
-// SELECT scalar/window/FILTER expressions, JOIN ON, ORDER BY, GROUP BY scalars,
-// CTEs, derived tables, and UNION/set branches.
+// the entire SelectStmt graph.
 func coordinatorCountTableRefs(root *sqlast.SelectStmt) map[string]int {
 	counts := make(map[string]int)
-	seen := make(map[*sqlast.SelectStmt]bool)
-	var walkSelect func(*sqlast.SelectStmt)
-	var walkSet func(*sqlast.SetExpr)
-	var walkExpr func(*sqlast.Expr)
-	var walkScalar func(*sqlast.ScalarExpr)
-	var walkWindowSpec func(sqlast.WindowSpec)
-
-	walkScalar = func(s *sqlast.ScalarExpr) {
-		if s == nil {
-			return
-		}
-		walkScalar(s.Left)
-		walkScalar(s.Right)
-		walkScalar(s.Else)
-		for _, arm := range s.Whens {
-			walkExpr(arm.Predicate)
-			walkScalar(arm.Match)
-			walkScalar(arm.Result)
-		}
-	}
-	walkWindowSpec = func(spec sqlast.WindowSpec) {
-		for _, p := range spec.PartitionScalars {
-			walkScalar(p)
-		}
-		for _, o := range spec.OrderBy {
-			walkScalar(o.Scalar)
-		}
-	}
-	walkExpr = func(e *sqlast.Expr) {
-		if e == nil {
-			return
-		}
-		walkSelect(e.Subquery)
-		walkScalar(e.ScalarLeft)
-		walkScalar(e.ScalarRight)
-		for _, kid := range e.Kids {
-			walkExpr(kid)
-		}
-	}
-	walkSet = func(e *sqlast.SetExpr) {
-		if e == nil {
-			return
-		}
-		walkSelect(e.Select)
-		walkSelect(e.First)
-		if e.Table != nil {
-			ref := e.Table.Ref
-			if ref.Kind == sqlast.RelationTable {
-				counts[ref.Name]++
-			} else {
-				walkSelect(ref.Query)
+	_ = sqlast.WalkSelectStatements(root, func(s *sqlast.SelectStmt) error {
+		for i := range s.From {
+			if s.From[i].Kind == sqlast.RelationTable {
+				counts[s.From[i].Name]++
 			}
 		}
-		walkSet(e.Left)
-		walkSet(e.Right)
-		walkSet(e.Child)
-	}
-	walkSelect = func(s *sqlast.SelectStmt) {
-		if s == nil || seen[s] {
-			return
-		}
-		seen[s] = true
-		if s.With != nil {
-			for _, cte := range s.With.CTEs {
-				walkSelect(cte.Query)
-			}
-		}
-		if s.Set != nil {
-			walkSet(s.Set.Root)
-			return
-		}
-		for _, ref := range s.From {
-			if ref.Kind == sqlast.RelationTable {
-				counts[ref.Name]++
-			} else {
-				walkSelect(ref.Query)
-			}
-			if ref.On != nil {
-				walkExpr(ref.On.Expr)
-			}
-		}
-		walkExpr(s.Where)
-		walkExpr(s.Having)
-		for _, c := range s.Columns {
-			walkScalar(c.Scalar)
-			walkExpr(c.AggFilter)
-			for _, o := range c.AggOrder {
-				walkScalar(o.Scalar)
-			}
-			if c.Window != nil {
-				walkScalar(c.Window.ArgumentScalar)
-				walkWindowSpec(c.Window.Spec)
-			}
-		}
-		for _, w := range s.Windows {
-			walkWindowSpec(w.Spec)
-		}
-		for _, o := range s.OrderBy {
-			walkScalar(o.Scalar)
-		}
-		for _, gs := range s.GroupByScalarExprs() {
-			walkScalar(gs)
-		}
-	}
-	walkSelect(root)
+		return nil
+	})
 	return counts
 }
 

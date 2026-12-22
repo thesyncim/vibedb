@@ -13,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
+	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -96,11 +97,22 @@ func (c *sqlRF3TestTransport) DoReplicated(ctx context.Context, endpoint Replica
 	if strings.Contains(strings.ToUpper(inner.SQL), "COUNT(") {
 		name, value = "count(*)", "2"
 	}
-	var encoded bytes.Buffer
-	response := shardservice.RowsResponse([]shardservice.Column{{Name: name, TypeOID: 114}}, rowsOfJSON([][]shardservice.Cell{{{Bytes: []byte(value)}}}))
+	columns, row := []shardservice.Column{{Name: name, TypeOID: 114}}, []shardservice.Cell{{Bytes: []byte(value)}}
 	if c.nullResult {
-		response = shardservice.RowsResponse([]shardservice.Column{{Name: name, TypeOID: 114}}, rowsOfJSON([][]shardservice.Cell{{{Null: true}}}))
+		row[0] = shardservice.Cell{Null: true}
 	}
+	// The other columns of the SELECT list are NULL, or the constant written.
+	if tree, err := sqlast.ParseStatement(inner.SQL); err == nil && tree.Select != nil && tree.Select.Set == nil {
+		for i := 1; i < len(tree.Select.Columns); i++ {
+			cell := shardservice.Cell{Null: true}
+			if e := tree.Select.Columns[i].Scalar; e != nil && e.Kind == sqlast.ScalarLiteral && e.Value.Kind == sqlast.OperandNumber {
+				cell = shardservice.Cell{Bytes: []byte(e.Value.Text)}
+			}
+			columns, row = append(columns, shardservice.Column{Name: "n", TypeOID: 114}), append(row, cell)
+		}
+	}
+	var encoded bytes.Buffer
+	response := shardservice.RowsResponse(columns, rowsOfJSON([][]shardservice.Cell{row}))
 	if c.sqlError {
 		message := c.sqlErrorMessage
 		if message == "" {
