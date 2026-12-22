@@ -331,6 +331,8 @@ and [SIMD](../simd.md) for execution details. Remove an index with
   or 16 MiB. Use `DROP VIEW` to remove it.
 - A materialized view stores results. Use `CREATE MATERIALIZED VIEW`,
   `REFRESH MATERIALIZED VIEW` and `DROP MATERIALIZED VIEW` to manage it.
+  Rows are stored in batches as the query returns them. In an explicit
+  transaction they stay in memory until the commit.
 - `ANALYZE` uses fixed-memory HyperLogLog estimates for tables and columns.
   A memory session keeps exact row counts, so there `ANALYZE` only checks its
   target.

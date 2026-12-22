@@ -720,3 +720,22 @@ func coordinatorJoinTableStats(
 	}
 	return jts, hasStats
 }
+
+// ownCursorRows copies the rest of cursor into rows that own their bytes.
+func ownCursorRows(ctx context.Context, cancel *query.CancelFlag, cursor *query.Cursor, columns int) (colwire.Rows, error) {
+	var run, out colwire.Rows
+	for {
+		n, err := cursor.NextRun(4096, cancel)
+		if err != nil {
+			return colwire.Rows{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return colwire.Rows{}, err
+		}
+		if n == 0 {
+			return out, nil
+		}
+		run.SetRun(cursor, columns, n)
+		out.AppendOwned(&run, n)
+	}
+}
