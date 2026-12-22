@@ -754,6 +754,58 @@ func analyzeInt64StatsDense(vals []int64) (minV, maxV, deltaMin, deltaMax int64,
 	return minV, maxV, deltaMin, deltaMax, runs
 }
 
+func unpackFORInt64BW4(dst []int64, packed []byte, baseU uint64) {
+	if !archsimd.X86.AVX2() {
+		unpackFORInt64BW4Scalar(dst, packed, baseU)
+		return
+	}
+	n := len(dst)
+	mask0f := archsimd.BroadcastUint64x4(0x0f)
+	baseVec := archsimd.BroadcastUint64x4(baseU)
+	i := 0
+	for ; i+32 <= n; i += 32 {
+		b := archsimd.LoadUint8x16(packed[i>>1 : (i>>1)+16])
+		d := dst[i : i+32 : i+32]
+		for k := 0; k < 4; k++ {
+			var src archsimd.Uint8x16
+			switch k {
+			case 0:
+				src = b
+			case 1:
+				src = b.ConcatShiftBytesRight(b, 4)
+			case 2:
+				src = b.ConcatShiftBytesRight(b, 8)
+			default:
+				src = b.ConcatShiftBytesRight(b, 12)
+			}
+			v := src.ExtendLo4ToUint64()
+			lo := v.And(mask0f)
+			hi := v.ShiftAllRight(4).And(mask0f)
+			// Interleave [lo0, hi0, lo1, hi1] and [lo2, hi2, lo3, hi3].
+			var loA, hiA [4]uint64
+			lo.Store(loA[:])
+			hi.Store(hiA[:])
+			_ = loA
+			_ = hiA
+			base0 := archsimd.LoadUint64x4Array(&[4]uint64{loA[0], hiA[0], loA[1], hiA[1]})
+			base1 := archsimd.LoadUint64x4Array(&[4]uint64{loA[2], hiA[2], loA[3], hiA[3]})
+			base0.Add(baseVec).BitsToInt64().Store(d[k*8 : k*8+4])
+			base1.Add(baseVec).BitsToInt64().Store(d[k*8+4 : k*8+8])
+		}
+	}
+	if i < n {
+		unpackFORInt64BW4Scalar(dst[i:], packed[i>>1:], baseU)
+	}
+}
+
+func unpackFORInt64BW10(dst []int64, packed []byte, baseU uint64) {
+	unpackFORInt64BW10Scalar(dst, packed, baseU)
+}
+
+func unpackFORInt64BW12(dst []int64, packed []byte, baseU uint64) {
+	unpackFORInt64BW12Scalar(dst, packed, baseU)
+}
+
 func unpackFORInt64BW8(dst []int64, packed []byte, baseU uint64) {
 	if !archsimd.X86.AVX2() {
 		unpackFORInt64BW8Scalar(dst, packed, baseU)
