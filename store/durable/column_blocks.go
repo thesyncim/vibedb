@@ -14,6 +14,10 @@ type ColumnBlockScratch struct {
 	overflow []byte
 }
 
+// SplitShapes makes VisitColumnBlocks deliver objects and arrays split by
+// document shape; see [storeio.ColumnBlockShapes].
+func (s *ColumnBlockScratch) SplitShapes(split bool) { s.storage.SplitShapes = split }
+
 // Bytes reports the scratch's retained bytes.
 func (s *ColumnBlockScratch) Bytes() int64 {
 	return s.storage.Bytes() + int64(cap(s.lower)+cap(s.fallback)+cap(s.overflow))
