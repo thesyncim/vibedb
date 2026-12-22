@@ -78,6 +78,95 @@ with load average 54-170, so compare rows of one run, not runs.
 | jsondoc    | clickhouse+lz4       |   37.85 |    432.2 |    253.9 |      0 |   4110 |
 | jsondoc    | clickhouse+zstd      |   23.74 |   1102.9 |    413.1 |      0 |   4134 |
 
+## Shard replies on the cluster path
+
+Instructions per row to turn an executed result into a reply frame and the frame
+back into the cells pgwire reads, in the shard's and the gateway's own code.
+"JSON" is the commit before typed replies. "From cells" is a reply built from a
+materialized result: point reads, filters, sorts, joins, groups and aggregates.
+"From the scan" is a plain projection of a table or key range, which sends
+stored columns; its figure is the ratio of the whole read, execution included,
+to JSON's. Ratios below 1 are less than JSON. Bytes are the whole frame. Counts
+are one pass of at least 5 x 4,096 rows on an Apple M4 Max; a repeat moved them
+by up to 3%.
+
+| reply | rows | JSON | columns, from cells | columns, from the scan | bytes JSON | bytes from cells | bytes from the scan |
+|---|---|---|---|---|---|---|---|
+| ints3 | 1 | 2,918 | 2,438 (0.84) | 0.73 | 76 | 40 | 44 |
+| ints3 | 4 | 2,076 | 1,028 (0.50) | 0.65 | 165 | 67 | 58 |
+| ints3 | 32 | 1,834 | 526 (0.29) | 0.31 | 997 | 153 | 153 |
+| ints3 | 4,096 | 1,812 | 299 (0.17) | 0.08 | 122,152 | 13,870 | 13,870 |
+| orders6 | 1 | 5,658 | 4,055 (0.72) | 0.73 | 187 | 126 | 139 |
+| orders6 | 4 | 4,252 | 2,115 (0.50) | 0.54 | 456 | 316 | 278 |
+| orders6 | 32 | 3,877 | 2,020 (0.52) | 0.30 | 3,034 | 1,651 | 835 |
+| orders6 | 4,096 | 3,838 | 1,703 (0.44) | 0.20 | 383,943 | 93,254 | 93,254 |
+| wide12 | 1 | 9,610 | 6,632 (0.69) | 0.66 | 323 | 198 | 226 |
+| wide12 | 4 | 7,374 | 3,615 (0.49) | 0.58 | 900 | 613 | 560 |
+| wide12 | 32 | 6,826 | 3,766 (0.55) | 0.38 | 6,325 | 3,713 | 2,366 |
+| wide12 | 4,096 | 6,614 | 3,370 (0.51) | 0.26 | 784,651 | 271,180 | 271,180 |
+| timestamps | 1 | 1,439 | 1,652 (1.15) | 0.76 | 53 | 46 | 50 |
+| timestamps | 4 | 856 | 583 (0.68) | 0.66 | 134 | 115 | 113 |
+| timestamps | 32 | 681 | 372 (0.55) | 0.43 | 890 | 701 | 82 |
+| timestamps | 4,096 | 648 | 442 (0.68) | 0.33 | 110,618 | 6,202 | 6,202 |
+| lowcard | 1 | 1,767 | 2,067 (1.17) | 0.83 | 60 | 43 | 51 |
+| lowcard | 4 | 1,052 | 829 (0.79) | 0.76 | 132 | 91 | 84 |
+| lowcard | 32 | 841 | 650 (0.77) | 0.38 | 790 | 421 | 156 |
+| lowcard | 4,096 | 812 | 374 (0.46) | 0.09 | 95,773 | 3,713 | 3,713 |
+| jsondoc | 1 | 3,643 | 2,656 (0.73) | 0.61 | 173 | 145 | 154 |
+| jsondoc | 4 | 2,751 | 1,252 (0.46) | 0.31 | 554 | 487 | 478 |
+| jsondoc | 32 | 2,483 | 1,042 (0.42) | 0.12 | 4,126 | 3,505 | 3,458 |
+| jsondoc | 4,096 | 2,441 | 797 (0.33) | 0.08 | 522,168 | 432,093 | 432,093 |
+| events7 | 1 | 6,332 | 4,402 (0.70) | 0.62 | 157 | 75 | 82 |
+| events7 | 4 | 4,900 | 2,150 (0.44) | 0.48 | 361 | 149 | 108 |
+| events7 | 32 | 4,544 | 1,655 (0.36) | 0.22 | 2,303 | 311 | 311 |
+| events7 | 4,096 | 4,476 | 1,198 (0.27) | 0.14 | 283,986 | 30,291 | 30,291 |
+| text3 | 1 | 3,972 | 2,666 (0.67) | 0.70 | 215 | 188 | 200 |
+| text3 | 4 | 3,571 | 1,333 (0.37) | 0.62 | 887 | 826 | 824 |
+| text3 | 32 | 3,274 | 1,238 (0.38) | 0.41 | 6,609 | 6,084 | 6,084 |
+| text3 | 4,096 | 3,144 | 972 (0.31) | 0.27 | 808,798 | 741,730 | 741,730 |
+| logs | 1 | 3,547 | 2,387 (0.67) | 0.70 | 248 | 231 | 235 |
+| logs | 4 | 2,826 | 1,154 (0.41) | 0.40 | 897 | 856 | 845 |
+| logs | 32 | 2,601 | 958 (0.37) | 0.19 | 6,827 | 6,402 | 6,402 |
+| logs | 4,096 | 2,574 | 764 (0.30) | 0.15 | 869,200 | 814,420 | 814,420 |
+| api | 1 | 6,485 | 2,776 (0.43) | 0.76 | 622 | 605 | 609 |
+| api | 4 | 5,761 | 1,579 (0.27) | 0.73 | 2,385 | 2,344 | 2,332 |
+| api | 32 | 5,517 | 1,483 (0.27) | 0.70 | 18,880 | 18,451 | 18,451 |
+| api | 4,096 | 5,473 | 1,355 (0.25) | 0.69 | 2,421,191 | 2,366,411 | 2,366,411 |
+| wide | 1 | 10,111 | 3,072 (0.30) | 0.76 | 901 | 884 | 888 |
+| wide | 4 | 9,431 | 1,863 (0.20) | 0.73 | 3,521 | 3,480 | 3,470 |
+| wide | 32 | 9,262 | 1,963 (0.21) | 0.70 | 28,140 | 27,719 | 27,719 |
+| wide | 4,096 | 9,204 | 1,762 (0.19) | 0.70 | 3,584,989 | 3,531,233 | 3,531,233 |
+| numbers | 1 | 6,899 | 2,557 (0.37) | 0.68 | 413 | 396 | 400 |
+| numbers | 4 | 6,193 | 1,331 (0.21) | 0.33 | 1,559 | 1,518 | 1,507 |
+| numbers | 32 | 6,032 | 1,198 (0.20) | 0.17 | 12,265 | 11,836 | 11,836 |
+| numbers | 4,096 | 5,971 | 1,015 (0.17) | 0.17 | 1,566,997 | 1,512,217 | 1,512,217 |
+| sparse12 | 1 | 5,670 | 5,669 (1.00) | 0.63 | 191 | 91 | 98 |
+| sparse12 | 4 | 4,004 | 2,948 (0.74) | 0.47 | 379 | 167 | 154 |
+| sparse12 | 32 | 3,311 | 2,770 (0.84) | 0.33 | 1,954 | 421 | 421 |
+| sparse12 | 4,096 | 3,126 | 1,932 (0.62) | 0.55 | 219,375 | 37,105 | 37,105 |
+| filter50 | 2,050 | 3,502 | 1,800 (0.51) | - | 192,647 | 47,028 | - |
+| filter1 | 39 | 3,507 | 1,971 (0.56) | - | 3,671 | 1,999 | - |
+| filter.1 | 3 | 3,873 | 2,333 (0.60) | - | 329 | 220 | - |
+| none | 0 | 1,566 | 1,364 (0.87) | - | 76 | 37 | - |
+| expr | 4,096 | 2,646 | 2,396 (0.91) | - | 197,758 | 45,000 | - |
+| join | 4,096 | 2,868 | 1,229 (0.43) | - | 224,059 | 20,129 | - |
+| sort | 4,096 | 3,526 | 1,780 (0.50) | - | 384,092 | 96,497 | - |
+| topk | 100 | 3,487 | 2,492 (0.71) | - | 9,383 | 2,576 | - |
+| top1 | 1 | 4,936 | 4,059 (0.82) | - | 164 | 103 | - |
+| group | 3,686 | 2,143 | 873 (0.41) | - | 97,331 | 16,607 | - |
+| groupfew | 6 | 2,616 | 1,197 (0.46) | - | 275 | 188 | - |
+| aggregate | 1 | 3,378 | 2,662 (0.79) | - | 87 | 63 | - |
+| count | 1 | 1,459 | 1,643 (1.13) | - | 41 | 32 | - |
+
+One-row replies of a count, one timestamp or two short strings cost 184, 213
+and 300 instructions more than JSON. That is the batch's length, checksum and
+row count, which the JSON rows did not have; decoding the value is cheaper.
+Executing those reads takes 15,615, 32,616 and 33,374 instructions.
+
+Under 16 rows a reply is plain tagged cells: choosing encodings costs more than
+it saves. From 16 to 63 rows strings built from cells are sent as they are.
+Replies from the scan compress from the first row.
+
 ## Stored rows to shard reply
 
 The shard's whole cost of a reply, from stored leaves to finished reply bytes
@@ -209,30 +298,3 @@ and encode those, on the orders6 table. Times are per stored row.
 
 Producing the cells is nearly all of the time here, and the difference between
 the formats is within the spread of the passes: the medians are 0.95 to 1.01.
-
-### Small replies
-
-`BenchmarkReplyEncode` takes an already executed small result, in ns per row.
-This is what the format costs a point read, whose rows arrive as cells.
-"encode" is the shard's half; "round trip" is encode plus decode back to query
-cells.
-
-| shape | rows | encode json | encode colwire | json / colwire | round trip json | round trip colwire | json / colwire |
-|---|---|---|---|---|---|---|---|
-| ints3 | 1 | 80.2 | 77.9 | 1.02 (0.89-1.04) | 261 | 239 | 1.08 (0.85-1.09) |
-| ints3 | 32 | 45.4 | 31.7 | 1.47 (1.28-1.49) | 149 | 52.6 | 2.85 (2.83-3.26) |
-| orders6 | 1 | 137 | 148 | 0.91 (0.90-0.94) | 536 | 534 | 1.00 (0.92-1.00) |
-| orders6 | 32 | 87.5 | 167 | 0.52 (0.47-0.53) | 386 | 278 | 1.43 (1.36-1.49) |
-| wide12 | 1 | 238 | 224 | 1.06 (1.04-1.09) | 870 | 946 | 0.93 (0.92-1.04) |
-| wide12 | 32 | 152 | 324 | 0.47 (0.42-0.47) | 673 | 511 | 1.29 (1.27-1.33) |
-| timestamps | 1 | 41.3 | 48.2 | 0.82 (0.74-0.86) | 124 | 142 | 0.91 (0.87-0.93) |
-| timestamps | 32 | 17.4 | 49.0 | 0.36 (0.33-0.39) | 55.3 | 79.6 | 0.69 (0.60-0.77) |
-| lowcard | 1 | 56.2 | 63.2 | 0.87 (0.83-0.89) | 158 | 205 | 0.82 (0.77-0.83) |
-| lowcard | 32 | 27.1 | 66.5 | 0.42 (0.39-0.43) | 78.1 | 84.5 | 0.96 (0.88-0.97) |
-| jsondoc | 1 | 73.0 | 84.2 | 0.89 (0.87-0.92) | 352 | 301 | 1.17 (1.13-1.21) |
-| jsondoc | 32 | 44.9 | 95.5 | 0.51 (0.47-0.53) | 277 | 146 | 1.92 (1.85-2.00) |
-
-colwire is behind on the round trip of one-row wide12, timestamps and lowcard
-replies, by 18 to 77 ns, and on 32-row timestamps and lowcard replies, by 24 and
-6 ns a row. Encoding alone is slower at 32 rows for every shape but ints3;
-the decoder makes that back on orders6, wide12 and jsondoc.

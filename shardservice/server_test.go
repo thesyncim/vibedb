@@ -485,11 +485,11 @@ func cellText(t *testing.T, resp *ShardResponse, row, col int) string {
 	if resp.Kind != ResponseRows {
 		t.Fatalf("response kind = %s, want Rows", resp.Kind)
 	}
-	if row >= len(resp.Rows) || col >= len(resp.Rows[row]) {
+	if row >= resp.Rows.Len() || col >= resp.Rows.Columns() {
 		t.Fatalf("cell (%d,%d) out of range for %dx%d result",
-			row, col, len(resp.Rows), len(resp.Columns))
+			row, col, resp.Rows.Len(), len(resp.Columns))
 	}
-	c := resp.Rows[row][col]
+	c := JSONRow(&resp.Rows, row)[col]
 	if c.Null {
 		t.Fatalf("cell (%d,%d) is null", row, col)
 	}
@@ -515,19 +515,19 @@ func TestPartialAggregateFragmentRemovesFinalOrderAndLimit(t *testing.T) {
 	const statement = `SELECT n, COUNT(*) FROM docs GROUP BY n ORDER BY n LIMIT ? OFFSET 1`
 	final := ownedRequest(statement, NumberParam("1"))
 	final.ExecutionMode = ExecutionReadOnly
-	if got := exec(t, conn, final); len(got.Rows) != 1 {
-		t.Fatalf("final shard rows = %d, want 1", len(got.Rows))
+	if got := exec(t, conn, final); got.Rows.Len() != 1 {
+		t.Fatalf("final shard rows = %d, want 1", got.Rows.Len())
 	}
 
 	partial := ownedRequest(statement, NumberParam("1"))
 	partial.ExecutionMode = ExecutionReadOnly
 	partial.PartialAggregate = true
 	got := exec(t, conn, partial)
-	if len(got.Rows) != 2 {
-		t.Fatalf("partial shard rows = %d, want every 2 groups", len(got.Rows))
+	if got.Rows.Len() != 2 {
+		t.Fatalf("partial shard rows = %d, want every 2 groups", got.Rows.Len())
 	}
 	counts := map[string]string{}
-	for i := range got.Rows {
+	for i := range got.Rows.Len() {
 		counts[cellText(t, got, i, 0)] = cellText(t, got, i, 1)
 	}
 	if counts["1"] != "2" || counts["2"] != "1" {
@@ -553,7 +553,7 @@ func TestPartialAggregateFragmentRetainsLocalDistinct(t *testing.T) {
 	req.ExecutionMode = ExecutionReadOnly
 	req.PartialAggregate = true
 	got := exec(t, conn, req)
-	if len(got.Rows) != 2 || cellText(t, got, 0, 0) != "1" || cellText(t, got, 1, 0) != "2" {
+	if got.Rows.Len() != 2 || cellText(t, got, 0, 0) != "1" || cellText(t, got, 1, 0) != "2" {
 		t.Fatalf("partial DISTINCT rows = %+v, want [1 2]", got.Rows)
 	}
 }
@@ -749,7 +749,7 @@ func TestTransactionApplyPublishesMutationAndTargetStateTogether(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("released participant did not wake blocked read")
 	}
-	if query.Kind != ResponseRows || len(query.Rows) != 1 ||
+	if query.Kind != ResponseRows || query.Rows.Len() != 1 ||
 		cellText(t, query, 0, 0) != `"published"` || cellText(t, query, 0, 1) != "7" {
 		t.Fatalf("published row = %+v", query)
 	}
@@ -814,7 +814,7 @@ func TestScopedTargetBlocksOnlyIntersectingTraffic(t *testing.T) {
 	disjoint := ownedRequest(`SELECT n FROM docs WHERE id = ?`, StringParam("visible"))
 	disjoint.BucketBits = 8
 	disjoint.AccessScopes = []distributedtxn.IntentScope{{Start: 20, End: 21}}
-	if response := exec(t, conn, disjoint); response.Kind != ResponseRows || len(response.Rows) != 1 {
+	if response := exec(t, conn, disjoint); response.Kind != ResponseRows || response.Rows.Len() != 1 {
 		t.Fatalf("disjoint read = %+v", response)
 	}
 
@@ -850,7 +850,7 @@ func TestScopedTargetBlocksOnlyIntersectingTraffic(t *testing.T) {
 	exec(t, conn, abort)
 	select {
 	case response := <-blocked:
-		if response.Kind != ResponseRows || len(response.Rows) != 1 {
+		if response.Kind != ResponseRows || response.Rows.Len() != 1 {
 			t.Fatalf("released read = %+v", response)
 		}
 	case err := <-blockedErr:
@@ -928,7 +928,7 @@ func TestCoherentReadFenceBlocksOnlyIntersectingWrites(t *testing.T) {
 	read.BucketBits = 8
 	read.AccessScopes = scope
 	read.ReadFenceID = id
-	if response := exec(t, conn, read); response.Kind != ResponseRows || len(response.Rows) != 1 {
+	if response := exec(t, conn, read); response.Kind != ResponseRows || response.Rows.Len() != 1 {
 		t.Fatalf("fenced read = %+v", response)
 	}
 	widened := ownedRequest(`SELECT n FROM docs`)
@@ -1029,8 +1029,8 @@ func TestServerExecuteLifecycle(t *testing.T) {
 			t.Fatalf("column %d OID = %d, want %d", i, sel.Columns[i].TypeOID, pgOIDJSON)
 		}
 	}
-	if len(sel.Rows) != 2 {
-		t.Fatalf("rows = %d, want 2", len(sel.Rows))
+	if sel.Rows.Len() != 2 {
+		t.Fatalf("rows = %d, want 2", sel.Rows.Len())
 	}
 	if got := cellText(t, sel, 0, 0); got != `"a"` {
 		t.Fatalf("row 0 id = %s, want \"a\"", got)
@@ -1073,8 +1073,8 @@ func TestServerGlobalIndexLookupUsesRawBoundedLane(t *testing.T) {
 	}
 	response := exec(t, conn, lookup)
 	if len(response.Columns) != 1 || response.Columns[0].Name != "locator" ||
-		response.Columns[0].TypeOID != pgOIDJSON || len(response.Rows) != 1 ||
-		string(response.Rows[0][0].Bytes) != string(locator) {
+		response.Columns[0].TypeOID != pgOIDJSON || len(response.Records) != 1 ||
+		string(response.Records[0][0].Bytes) != string(locator) {
 		t.Fatalf("global index lookup = %+v, want locator %s", response, locator)
 	}
 
@@ -1113,7 +1113,7 @@ func TestServerAdmissionBeforeExecution(t *testing.T) {
 
 	// The table and its row must survive, proving DROP never ran.
 	sel := exec(t, conn, ownedRequest(`SELECT id FROM docs`))
-	if sel.Kind != ResponseRows || len(sel.Rows) != 1 {
+	if sel.Kind != ResponseRows || sel.Rows.Len() != 1 {
 		t.Fatalf("post-refusal SELECT = %+v, want the surviving row", sel)
 	}
 }
@@ -1168,7 +1168,7 @@ func TestServerResourceLimit(t *testing.T) {
 	// The connection remains usable: a request within the cap still succeeds.
 	within := ownedRequest(`SELECT id FROM docs WHERE id = ?`, StringParam("a"))
 	within.MaxRows = 1
-	if got := exec(t, conn, within); got.Kind != ResponseRows || len(got.Rows) != 1 {
+	if got := exec(t, conn, within); got.Kind != ResponseRows || got.Rows.Len() != 1 {
 		t.Fatalf("within-cap SELECT = %+v, want one row", got)
 	}
 }
@@ -1253,7 +1253,7 @@ func TestServerRestart(t *testing.T) {
 	t.Cleanup(func() { _ = srv2.Close() })
 	conn2 := dial(t, srv2)
 	sel := exec(t, conn2, ownedRequest(`SELECT id, name FROM docs`))
-	if sel.Kind != ResponseRows || len(sel.Rows) != 1 {
+	if sel.Kind != ResponseRows || sel.Rows.Len() != 1 {
 		t.Fatalf("post-restart SELECT = %+v, want the persisted row", sel)
 	}
 	if got := cellText(t, sel, 0, 0); got != `"a"` {
@@ -1547,8 +1547,8 @@ func TestServerWriteReturningCommits(t *testing.T) {
 	if resp.Kind != ResponseRows {
 		t.Fatalf("INSERT RETURNING kind = %s, want Rows", resp.Kind)
 	}
-	if len(resp.Rows) != 1 {
-		t.Fatalf("returned rows = %d, want 1", len(resp.Rows))
+	if resp.Rows.Len() != 1 {
+		t.Fatalf("returned rows = %d, want 1", resp.Rows.Len())
 	}
 	if got := cellText(t, resp, 0, 0); got != `"a"` {
 		t.Fatalf("returned id = %s, want \"a\"", got)
@@ -1559,7 +1559,7 @@ func TestServerWriteReturningCommits(t *testing.T) {
 
 	// The statement committed: a later read observes the row.
 	sel := exec(t, conn, ownedRequest(`SELECT id, n FROM docs WHERE id = 'a'`))
-	if sel.Kind != ResponseRows || len(sel.Rows) != 1 {
+	if sel.Kind != ResponseRows || sel.Rows.Len() != 1 {
 		t.Fatalf("post-write read = %+v, want the committed row", sel)
 	}
 	if got := cellText(t, sel, 0, 1); got != `7` {
@@ -1591,7 +1591,7 @@ func TestServerReadOnlyIntentRejectsMutations(t *testing.T) {
 	}
 
 	rows := exec(t, conn, ownedRequest(`SELECT id FROM docs WHERE id = 'blocked'`))
-	if rows.Kind != ResponseRows || len(rows.Rows) != 0 {
+	if rows.Kind != ResponseRows || rows.Rows.Len() != 0 {
 		t.Fatalf("blocked mutation left rows: %+v", rows)
 	}
 }

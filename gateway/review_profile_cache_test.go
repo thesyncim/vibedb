@@ -86,7 +86,7 @@ func TestReviewSharedPlanSameTargetParameterAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first query: %v", err)
 	}
-	if got := decodeInts(t, first.Rows); !equalInts(got, []int64{1}) {
+	if got := decodeInts(t, cellsOf(first.Rows)); !equalInts(got, []int64{1}) {
 		t.Fatalf("first rows = %v, want [1]", got)
 	}
 	executor.planMu.Lock()
@@ -107,7 +107,7 @@ func TestReviewSharedPlanSameTargetParameterAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second query: %v", err)
 	}
-	if got := decodeInts(t, second.Rows); len(got) != 0 {
+	if got := decodeInts(t, cellsOf(second.Rows)); len(got) != 0 {
 		t.Fatalf("second rows = %v, want no rows", got)
 	}
 	executor.planMu.Lock()

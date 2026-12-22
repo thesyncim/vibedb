@@ -140,8 +140,9 @@ func (discardColumns) AppendSpellings([][]byte, []int) error                { re
 
 // BenchmarkScanToWire is the shard's whole cost of a passthrough read, from
 // stored leaves to reply bytes, in process CPU time per row: a complete scan
-// and primary ranges of a few rows. "cells" and "blocks" stop before the
-// reply is encoded. The complete scan runs as a shard's SELECT does: cells
+// and primary ranges of a few rows. "reply" is what a shard sends for them;
+// "cursor" builds cells first, as other plans do. "cells" and "blocks" stop
+// before the reply is encoded. The complete scan runs as a shard's SELECT does: cells
 // from the whole-table source with the driver's worker count for its size.
 func BenchmarkScanToWire(b *testing.B) { benchmarkScanToWire(b, openWireShape) }
 
@@ -165,7 +166,7 @@ func benchmarkScanToWire(b *testing.B, fill func(testing.TB, colwiretest.Shape, 
 			if rows == scanWireRows {
 				source = query.FromFile(snapshot)
 			}
-			for _, wire := range []string{"cells", "json", "blocks", "columns"} {
+			for _, wire := range []string{"cells", "cursor", "blocks", "reply"} {
 				b.Run(fmt.Sprintf("%s/rows=%d/%s", shape.Name, rows, wire), func(b *testing.B) {
 					workers := 1
 					if rows == scanWireRows {
@@ -174,7 +175,6 @@ func benchmarkScanToWire(b *testing.B, fill func(testing.TB, colwiretest.Shape, 
 					exec := query.Exec{Options: query.ExecOptions{Workers: workers}}
 					defer exec.Release()
 					var frame []byte
-					stream := colwire.NewStreamWriter(shape.Cols, colwire.StreamOptions{})
 					run := func() {
 						if wire == "blocks" {
 							if served, err := statement.StreamColumns(&exec, source, nil, discardColumns{}); err != nil || !served {
@@ -182,13 +182,16 @@ func benchmarkScanToWire(b *testing.B, fill func(testing.TB, colwiretest.Shape, 
 							}
 							return
 						}
-						if wire == "columns" {
-							stream.Reset(shape.Cols, frame[:0])
-							served, err := statement.StreamColumns(&exec, source, nil, stream)
-							if err != nil || !served {
+						if wire == "reply" {
+							sink := &sqlReadSink{dst: frame, names: names, limit: MaxReplicatedSQLResultBytes}
+							served, err := statement.StreamColumns(&exec, source, nil, sink)
+							if err != nil || !served || !sink.started {
 								b.Fatal(served, err)
 							}
-							frame = stream.Finish()
+							encoded, n := sink.w.finishRead(nil)
+							if frame, err = finishSQLRead(encoded, n, nil, names, MaxReplicatedSQLResultBytes); err != nil {
+								b.Fatal(err)
+							}
 							if exec.Stats.RowsScanned != uint64(rows) {
 								b.Fatal(exec.Stats.RowsScanned)
 							}
@@ -361,7 +364,7 @@ func BenchmarkReplyEncode(b *testing.B) {
 							if err != nil {
 								b.Fatal(err)
 							}
-							for r, row := range response.Rows {
+							for r, row := range JSONRows(&response.Rows) {
 								for c, cell := range row {
 									if cell.Null {
 										parsed[c*rows+r] = query.NullCell()

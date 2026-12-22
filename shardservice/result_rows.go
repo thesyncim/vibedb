@@ -1,0 +1,246 @@
+package shardservice
+
+import (
+	"errors"
+	"sync"
+
+	"github.com/thesyncim/vibejson/x/byteview"
+
+	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/query"
+)
+
+// A result travels as a colwire stream after its column names. No rows is
+// four zero bytes, which no batch starts with.
+
+// resultDecodeBytes bounds the vectors and texts one frame may decode to. A
+// frame's values take at most maxFrameBody before compression, and a value of
+// a few bytes decodes to as many as three machine words.
+const resultDecodeBytes = 4 * maxFrameBody
+
+const emptyResult = "\x00\x00\x00\x00"
+
+var errBadResultRows = errors.New("shardservice: result rows are malformed")
+
+var resultWriterPool = sync.Pool{New: func() any {
+	return colwire.NewStreamWriter(0, colwire.StreamOptions{})
+}}
+
+// resultWriter is a pooled stream writer over a frame buffer: the values of
+// the result go straight into the frame.
+type resultWriter struct {
+	*colwire.StreamWriter
+	at int
+}
+
+// beginResultRows starts a result of columns columns at the end of dst. The
+// result fails with colwire.ErrStreamBytes beyond maxBytes before compression.
+func beginResultRows(dst []byte, columns, maxBytes int) resultWriter {
+	w := resultWriter{resultWriterPool.Get().(*colwire.StreamWriter), len(dst)}
+	w.SetMaxBytes(maxBytes)
+	w.Reset(columns, dst)
+	return w
+}
+
+// finish returns the frame with the result in place.
+func (w resultWriter) finish() []byte {
+	if w.Rows() == 0 {
+		return w.abandon()
+	}
+	b := w.Finish()
+	w.release()
+	return b
+}
+
+// abandon returns the frame buffer with an empty result.
+func (w resultWriter) abandon() []byte {
+	b := append(w.Buffer()[:w.at], emptyResult...)
+	w.release()
+	return b
+}
+
+// finishRead returns the frame with the result in place, or as far as it got
+// when the read failed with err, and the result's rows.
+func (w resultWriter) finishRead(err error) ([]byte, int) {
+	rows := w.Rows()
+	if err == nil {
+		return w.finish(), rows
+	}
+	b := w.Buffer()
+	w.release()
+	return b, rows
+}
+
+func (w resultWriter) release() {
+	w.Release()
+	resultWriterPool.Put(w.StreamWriter)
+}
+
+func appendResultRows(e *encbuf, rows *colwire.Rows, columns int) error {
+	if rows.Len() == 0 {
+		e.b = append(e.b, emptyResult...)
+		return nil
+	}
+	if rows.Columns() != columns {
+		return errRowArity
+	}
+	if rows.Len() > maxRows {
+		return errFieldTooLarge
+	}
+	w := beginResultRows(e.b, columns, maxFrameBody)
+	if err := w.EncodeRows(rows); err != nil {
+		e.b = w.abandon()
+		return errFrameTooLarge
+	}
+	e.b = w.finish()
+	return nil
+}
+
+var resultDecoderPool = sync.Pool{New: func() any { return new(colwire.Decoder) }}
+
+// resultRows decodes a result into resp. Its cells borrow the frame.
+func (d *deccur) resultRows(resp *ShardResponse, columns int, bounds resultBounds, ws *ResponseDecodeWorkspace) error {
+	if d.bad() {
+		return d.why
+	}
+	if len(d.b) >= len(emptyResult) && string(d.b[:len(emptyResult)]) == emptyResult {
+		d.b = d.b[len(emptyResult):]
+		return nil
+	}
+	if columns == 0 {
+		return errRowArity
+	}
+	limits := colwire.DecodeLimits{Columns: columns, Rows: bounds.rows, Cells: bounds.bytes, Bytes: resultDecodeBytes}
+	if ws != nil {
+		rest, err := ws.decoder.ReadRows(&ws.rows, d.b, limits)
+		if err != nil {
+			return errBadResultRows
+		}
+		d.b = rest
+		resp.Rows = ws.rows
+		return nil
+	}
+	decoder := resultDecoderPool.Get().(*colwire.Decoder)
+	rest, err := decoder.ReadRows(&resp.Rows, d.b, limits)
+	decoder.Detach()
+	resultDecoderPool.Put(decoder)
+	if err != nil {
+		return errBadResultRows
+	}
+	d.b = rest
+	return nil
+}
+
+func (d *deccur) responseColumns(ws *ResponseDecodeWorkspace) []Column {
+	n := int(d.uvarint32())
+	// Each column takes at least a byte each for its name length and type.
+	if n > maxColumns || n > len(d.b)/2 {
+		d.fail(errImpossibleCount)
+	}
+	if n == 0 || d.bad() {
+		return nil
+	}
+	var columns []Column
+	if ws != nil && cap(ws.Columns) >= n {
+		columns = ws.Columns[:n]
+	} else {
+		columns = make([]Column, n)
+	}
+	if ws != nil {
+		ws.Columns = columns
+	}
+	b := d.b
+	for i := range columns {
+		if len(b) < 2 || int(b[0]) > len(b)-2 || b[0]|b[int(b[0])+1] >= 0x80 {
+			d.b = b
+			d.longColumns(columns[i:])
+			return columns
+		}
+		n := int(b[0])
+		columns[i] = Column{Name: byteview.String(b[1 : n+1]), TypeOID: int32(b[n+1])}
+		b = b[n+2:]
+	}
+	d.b = b
+	return columns
+}
+
+// longColumns decodes columns whose name lengths or types may take more than a
+// byte.
+func (d *deccur) longColumns(columns []Column) {
+	for i := range columns {
+		size := d.uvarint32()
+		if uint64(size) > uint64(len(d.b)) {
+			d.fail(errTruncated)
+			return
+		}
+		name := d.b[:size]
+		d.b = d.b[size:]
+		columns[i] = Column{Name: byteview.String(name), TypeOID: int32(d.uvarint32())}
+	}
+}
+
+// records decodes raw records into resp. Their fields borrow the frame.
+func (d *deccur) records(resp *ShardResponse, ws *ResponseDecodeWorkspace) error {
+	fields := len(resp.Columns)
+	n := d.count(fields, maxRows) // a field occupies at least its null flag
+	if d.bad() {
+		return d.why
+	}
+	if fields == 0 && n != 0 {
+		return errRowArity
+	}
+	if n == 0 {
+		return nil
+	}
+	var cells []Cell
+	if ws != nil {
+		if cap(ws.Records) < n {
+			ws.Records = make([][]Cell, n)
+		}
+		if cap(ws.Cells) < n*fields {
+			ws.Cells = make([]Cell, n*fields)
+		}
+		ws.Records, ws.Cells = ws.Records[:n], ws.Cells[:n*fields]
+		resp.Records, cells = ws.Records, ws.Cells
+	} else {
+		resp.Records, cells = make([][]Cell, n), make([]Cell, n*fields)
+	}
+	for i := range resp.Records {
+		record := cells[i*fields : (i+1)*fields : (i+1)*fields]
+		for j := range record {
+			switch d.u8() {
+			case 0:
+				b := d.slice()
+				record[j] = Cell{Bytes: b[:len(b):len(b)]}
+			case 1:
+				record[j] = Cell{Null: true}
+			default:
+				return errBadEnum
+			}
+		}
+		if d.bad() {
+			return d.why
+		}
+		resp.Records[i] = record
+	}
+	return nil
+}
+
+// carriesReadPosition reports whether a reply of kind k may name the applied
+// log cut it was read from.
+func (k ResponseKind) carriesReadPosition(final bool) bool {
+	return k == ResponseRows || k == ResponseRecords || k == ResponseRowBatch && final
+}
+
+// ownResult copies the rest of cursor into a result that owns its bytes.
+func ownResult(cursor query.Cursor, columns int) colwire.Rows {
+	var run, rows colwire.Rows
+	for {
+		n, _ := cursor.NextRun(4096, nil)
+		if n == 0 {
+			return rows
+		}
+		run.SetRun(&cursor, columns, n)
+		rows.AppendOwned(&run, n)
+	}
+}

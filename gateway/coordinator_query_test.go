@@ -8,7 +8,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"unsafe"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/query"
@@ -64,7 +63,7 @@ func TestCoordinatorQueryMatchesGlobalSQLSemantics(t *testing.T) {
 				t.Fatal(err)
 			}
 			var got []string
-			for _, row := range result.Rows {
+			for _, row := range shardservice.JSONRows(&result.Rows) {
 				got = append(got, joinedSQLCells(row))
 			}
 			if !reflect.DeepEqual(got, tc.want) {
@@ -155,7 +154,7 @@ func TestCoordinatorQueryPrunesNestedShardKeysWithoutCrossingLimit(t *testing.T)
 		profile := executor.profileFor(ClassBatch)
 		profile.PerShardRows = 1
 		result, err := executor.queryWithProfile(t.Context(), Query{SQL: `WITH c AS (SELECT tenant_id,n FROM messages) SELECT SUM(n)+1 FROM c WHERE tenant_id=?`, Params: []shardservice.Param{shardservice.StringParam(keys[0])}, Class: ClassBatch}, profile)
-		if err != nil || result == nil || result.ShardsFanned != 1 || len(result.Rows) != 1 || joinedSQLCells(result.Rows[0]) != "101" {
+		if err != nil || result == nil || result.ShardsFanned != 1 || result.Rows.Len() != 1 || joinedSQLCells(shardservice.JSONRow(&result.Rows, 0)) != "101" {
 			t.Fatalf("source filter: result=%+v err=%v", result, err)
 		}
 	})
@@ -210,7 +209,7 @@ func TestCoordinatorQueryPrunesNestedShardKeysWithoutCrossingLimit(t *testing.T)
 				t.Fatalf("EXPLAIN and execution disagree: explain=%+v result=%+v", explain, result)
 			}
 			var got []string
-			for _, row := range result.Rows {
+			for _, row := range shardservice.JSONRows(&result.Rows) {
 				got = append(got, joinedSQLCells(row))
 			}
 			if !reflect.DeepEqual(got, tc.want) || result.ShardsFanned != tc.shards {
@@ -274,15 +273,14 @@ func BenchmarkCoordinatorQueryOutput(b *testing.B) {
 		b.Fatal(err)
 	}
 	numCols := len(compiled.Columns())
-	estRows := exec.Result.RowCount
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
 		cursor := baseCursor
-		rows, err := materializeCoordinatorRows(&cursor, nil, numCols, estRows)
-		if err != nil || len(rows) != numRows {
-			b.Fatalf("materializeCoordinatorRows: len=%d err=%v", len(rows), err)
+		rows, err := ownCursorRows(context.Background(), nil, &cursor, numCols)
+		if err != nil || rows.Len() != numRows {
+			b.Fatalf("ownCursorRows: len=%d err=%v", rows.Len(), err)
 		}
 	}
 }
@@ -309,9 +307,9 @@ func BenchmarkCoordinatorQueryIngestAndEval(b *testing.B) {
 		b.ResetTimer()
 		for b.Loop() {
 			var cancel query.CancelFlag
-			rows, err := evalCoordinatorRows(ctx, compiled, parsed, tables, input, profile, nil, &cancel, nil)
-			if err != nil || len(rows) != 256 {
-				b.Fatalf("evalCoordinatorRows: len=%d err=%v", len(rows), err)
+			rows, err := evalCoordinatorRows(ctx, compiled, parsed, tables, rowsOfJSON(input), profile, nil, &cancel, nil)
+			if err != nil || rows.Len() != 256 {
+				b.Fatalf("evalCoordinatorRows: len=%d err=%v", rows.Len(), err)
 			}
 		}
 	})
@@ -334,9 +332,9 @@ func BenchmarkCoordinatorQueryIngestAndEval(b *testing.B) {
 		b.ResetTimer()
 		for b.Loop() {
 			var cancel query.CancelFlag
-			rows, err := evalCoordinatorRows(ctx, compiled, parsed, tables, input, profile, nil, &cancel, nil)
-			if err != nil || len(rows) != 128 {
-				b.Fatalf("evalCoordinatorRows: len=%d err=%v", len(rows), err)
+			rows, err := evalCoordinatorRows(ctx, compiled, parsed, tables, rowsOfJSON(input), profile, nil, &cancel, nil)
+			if err != nil || rows.Len() != 128 {
+				b.Fatalf("evalCoordinatorRows: len=%d err=%v", rows.Len(), err)
 			}
 		}
 	})
@@ -388,65 +386,29 @@ func TestCoordinatorQueryOutputArenaPacking(t *testing.T) {
 	}
 	numCols := len(compiled.Columns())
 
-	// Exercise both underestimated estRows (forces growth) and exact estRows.
-	for _, est := range []int{0, 2, exec.Result.RowCount} {
-		cursor := baseCursor
-		rows, err := materializeCoordinatorRows(&cursor, nil, numCols, est)
-		if err != nil {
-			t.Fatalf("est=%d materializeCoordinatorRows: %v", est, err)
-		}
-		if len(rows) != numRows {
-			t.Fatalf("est=%d len(rows) = %d, want %d", est, len(rows), numRows)
-		}
-
-		// Verify exact content, full-slice caps, contiguous Cell backing slab,
-		// and a single contiguous JSON byte arena across all non-null cells.
-		baseCellPtr := uintptr(unsafe.Pointer(&rows[0][0]))
-		cellSize := unsafe.Sizeof(shardservice.Cell{})
-		var prevArenaEnd uintptr
-		for r, row := range rows {
-			if len(row) != numCols || cap(row) != numCols {
-				t.Fatalf("est=%d row[%d] len=%d cap=%d, want %d/%d", est, r, len(row), cap(row), numCols, numCols)
-			}
-			wantCellPtr := baseCellPtr + uintptr(r*numCols)*cellSize
-			if gotPtr := uintptr(unsafe.Pointer(&row[0])); gotPtr != wantCellPtr {
-				t.Fatalf("est=%d row[%d] is not packed into the flat Cell slab: got %#x want %#x", est, r, gotPtr, wantCellPtr)
-			}
-			if got := joinedSQLCells(row); got != want[r] {
-				t.Fatalf("est=%d row[%d] = %q, want %q", est, r, got, want[r])
-			}
-			for c, cell := range row {
-				if cell.Null || len(cell.Bytes) == 0 {
-					continue
-				}
-				if cap(cell.Bytes) != len(cell.Bytes) {
-					t.Fatalf("est=%d cell[%d][%d] cap=%d != len=%d", est, r, c, cap(cell.Bytes), len(cell.Bytes))
-				}
-				start := uintptr(unsafe.Pointer(&cell.Bytes[0]))
-				if prevArenaEnd != 0 && start != prevArenaEnd {
-					t.Fatalf("est=%d cell[%d][%d] bytes not contiguous in single arena: start=%#x prevEnd=%#x", est, r, c, start, prevArenaEnd)
-				}
-				prevArenaEnd = start + uintptr(len(cell.Bytes))
-			}
+	cursor := baseCursor
+	rows, err := ownCursorRows(context.Background(), nil, &cursor, numCols)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows.Len() != numRows {
+		t.Fatalf("rows = %d, want %d", rows.Len(), numRows)
+	}
+	for r, row := range shardservice.JSONRows(&rows) {
+		if got := joinedSQLCells(row); got != want[r] {
+			t.Fatalf("row[%d] = %q, want %q", r, got, want[r])
 		}
 	}
 
-	// Verify O(1) heap allocations when estRows matches RowCount (warm pool).
-	{
+	// The copy allocates once per column and run, not per row.
+	allocs := testing.AllocsPerRun(50, func() {
 		c := baseCursor
-		if _, err := materializeCoordinatorRows(&c, nil, numCols, exec.Result.RowCount); err != nil {
+		if _, err := ownCursorRows(context.Background(), nil, &c, numCols); err != nil {
 			t.Fatal(err)
 		}
-		allocs := testing.AllocsPerRun(50, func() {
-			c := baseCursor
-			rows, err := materializeCoordinatorRows(&c, nil, numCols, exec.Result.RowCount)
-			if err != nil || len(rows) != numRows {
-				t.Fatalf("materializeCoordinatorRows: len=%d err=%v", len(rows), err)
-			}
-		})
-		if !raceDetectorEnabled && allocs > 5 {
-			t.Fatalf("materializeCoordinatorRows allocs/op = %.1f, want <= 5 (O(1))", allocs)
-		}
+	})
+	if limit := float64(2*numCols + 4); !raceDetectorEnabled && allocs > limit {
+		t.Fatalf("ownCursorRows allocs/op = %.1f, want <= %v", allocs, limit)
 	}
 
 	// Verify 0-row and 1-row fast paths.
@@ -474,12 +436,12 @@ func TestCoordinatorQueryOutputArenaPacking(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			rows, err := materializeCoordinatorRows(&cur, nil, len(c.Columns()), ex.Result.RowCount)
+			rows, err := ownCursorRows(context.Background(), nil, &cur, len(c.Columns()))
 			if err != nil {
 				t.Fatal(err)
 			}
 			var got []string
-			for _, row := range rows {
+			for _, row := range shardservice.JSONRows(&rows) {
 				got = append(got, joinedSQLCells(row))
 			}
 			if !reflect.DeepEqual(got, tc.want) {
@@ -490,7 +452,6 @@ func TestCoordinatorQueryOutputArenaPacking(t *testing.T) {
 }
 
 func TestCoordinatorQuerySourceIndexBudgetAndParity(t *testing.T) {
-	// 1. parseCoordinatorSourceIndex edge cases.
 	for _, tc := range []struct {
 		in    string
 		limit int
@@ -501,16 +462,20 @@ func TestCoordinatorQuerySourceIndexBudgetAndParity(t *testing.T) {
 		{"0", 3, 0, true},
 		{"2", 3, 2, true},
 		{"3", 3, 0, false},
-		{"", 3, 0, false},
 		{"-1", 3, 0, false},
-		{"0a", 3, 0, false},
-		{" 0", 3, 0, false},
+		{"0.5", 3, 0, false},
+		{`"0"`, 3, 0, false},
+		{"null", 3, 0, false},
 		{"999999999999999999999999", 10, 0, false},
 		{"0", 0, 0, false},
 	} {
-		got, ok := parseCoordinatorSourceIndex([]byte(tc.in), tc.limit)
-		if got != tc.want || ok != tc.ok {
-			t.Fatalf("parseCoordinatorSourceIndex(%q, %d) = (%d, %v), want (%d, %v)", tc.in, tc.limit, got, ok, tc.want, tc.ok)
+		rows := rowsOfJSON([][]shardservice.Cell{{cell("{}"), cell(tc.in)}})
+		source, err := newCoordinatorSource(&rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, got, ok := source.row(0, tc.limit); got != tc.want || ok != tc.ok {
+			t.Fatalf("source index %s below %d = (%d, %v), want (%d, %v)", tc.in, tc.limit, got, ok, tc.want, tc.ok)
 		}
 	}
 
@@ -545,27 +510,27 @@ func TestCoordinatorQuerySourceIndexBudgetAndParity(t *testing.T) {
 			tight := DefaultProfiles()[ClassBatch]
 			tight.MaxAggregateBytes = 128 << 10
 			var cancel query.CancelFlag
-			rows, err := evalCoordinatorRows(ctx, compiled, parsed, tables, tc.rows, tight, nil, &cancel, nil)
+			rows, err := evalCoordinatorRows(ctx, compiled, parsed, tables, rowsOfJSON(tc.rows), tight, nil, &cancel, nil)
 			if err != nil {
 				t.Fatalf("tight 128KiB budget failed unexpectedly: %v", err)
 			}
-			if len(rows) != 1 || joinedSQLCells(rows[0]) != "100|4950" {
+			if rows.Len() != 1 || joinedSQLCells(shardservice.JSONRow(&rows, 0)) != "100|4950" {
 				t.Fatalf("got rows=%v, want [100|4950]", rows)
 			}
 
 			tooSmall := DefaultProfiles()[ClassBatch]
 			tooSmall.MaxAggregateBytes = 4 << 10
-			if _, err := evalCoordinatorRows(ctx, compiled, parsed, tables, tc.rows, tooSmall, nil, &cancel, nil); !errors.Is(err, ErrResultLimit) {
+			if _, err := evalCoordinatorRows(ctx, compiled, parsed, tables, rowsOfJSON(tc.rows), tooSmall, nil, &cancel, nil); !errors.Is(err, ErrResultLimit) {
 				t.Fatalf("4KiB budget err = %v, want ErrResultLimit", err)
 			}
 
 			// Malformed source rows must fail with ErrMalformedRequest.
 			badRows := [][]shardservice.Cell{{{Bytes: []byte(`{"n":1}`)}, {Bytes: []byte("99")}}}
-			if _, err := evalCoordinatorRows(ctx, compiled, parsed, tables, badRows, tight, nil, &cancel, nil); !errors.Is(err, ErrMalformedRequest) {
+			if _, err := evalCoordinatorRows(ctx, compiled, parsed, tables, rowsOfJSON(badRows), tight, nil, &cancel, nil); !errors.Is(err, ErrMalformedRequest) {
 				t.Fatalf("bad source index err = %v, want ErrMalformedRequest", err)
 			}
 			nullRows := [][]shardservice.Cell{{{Null: true}, {Bytes: []byte("0")}}}
-			if _, err := evalCoordinatorRows(ctx, compiled, parsed, tables, nullRows, tight, nil, &cancel, nil); !errors.Is(err, ErrMalformedRequest) {
+			if _, err := evalCoordinatorRows(ctx, compiled, parsed, tables, rowsOfJSON(nullRows), tight, nil, &cancel, nil); !errors.Is(err, ErrMalformedRequest) {
 				t.Fatalf("null payload err = %v, want ErrMalformedRequest", err)
 			}
 		})
@@ -584,7 +549,7 @@ func TestCoordinatorQuerySourceIndexBudgetAndParity(t *testing.T) {
 			cols[i] = c
 		}
 		for ord, row := range rows {
-			idx, ok := parseCoordinatorSourceIndex(row[1].Bytes, len(tables))
+			idx, ok := sourceIndex(row[1], len(tables))
 			if !ok {
 				t.Fatalf("bad idx %q", row[1].Bytes)
 			}
@@ -621,7 +586,7 @@ func TestCoordinatorQuerySourceIndexBudgetAndParity(t *testing.T) {
 			tables := coordinatorPhysicalTables(parsed)
 
 			var cancel query.CancelFlag
-			gotRows, err := evalCoordinatorRows(ctx, compiled, parsed, tables, tc.rows, DefaultProfiles()[ClassBatch], nil, &cancel, nil)
+			gotRows, err := evalCoordinatorRows(ctx, compiled, parsed, tables, rowsOfJSON(tc.rows), DefaultProfiles()[ClassBatch], nil, &cancel, nil)
 			if err != nil {
 				t.Fatalf("evalCoordinatorRows: %v", err)
 			}
@@ -644,7 +609,7 @@ func TestCoordinatorQuerySourceIndexBudgetAndParity(t *testing.T) {
 				}
 				wantStrs = append(wantStrs, joinedSQLCells(cells))
 			}
-			for _, row := range gotRows {
+			for _, row := range shardservice.JSONRows(&gotRows) {
 				gotStrs = append(gotStrs, joinedSQLCells(row))
 			}
 			if !reflect.DeepEqual(gotStrs, wantStrs) {

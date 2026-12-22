@@ -2,9 +2,12 @@ package colwire
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math/bits"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/query"
 )
 
 // How a colBuilder currently holds its string values.
@@ -19,14 +22,53 @@ type strDictionary struct {
 	data  []byte // '"' s0 '"' s1 '"' ...
 	offs  []uint32
 	lens  []int64
+	keys  []stringKey
 	table []uint32 // id+1, 0 when empty
 	slots []uint32 // each id's slot in table
+	// recent holds strings of up to 16 bytes met before, by hash.
+	recent [64]recentString
+}
+
+type recentString struct {
+	key stringKey
+	n   int   // length, 0 when empty
+	id  int64 // code
+}
+
+// stringKey is a string of up to 16 bytes, once its length is known, or else
+// a hash of it.
+type stringKey struct{ a, b uint64 }
+
+func keyOf(s []byte, seed uint64) stringKey {
+	n := len(s)
+	switch {
+	case n > 16:
+		return stringKey{hashBytes(s, seed), 0}
+	case n >= 8:
+		return stringKey{binary.LittleEndian.Uint64(s), binary.LittleEndian.Uint64(s[n-8:])}
+	case n >= 4:
+		return stringKey{uint64(binary.LittleEndian.Uint32(s)), uint64(binary.LittleEndian.Uint32(s[n-4:]))}
+	case n > 0:
+		return stringKey{uint64(s[0]) | uint64(s[n/2])<<8 | uint64(s[n-1])<<16, 0}
+	}
+	return stringKey{}
+}
+
+// hash mixes the key and a length under the encoder's seed, which keeps
+// crafted values from forcing long probe chains.
+func (k stringKey) hash(n int, seed uint64) uint32 {
+	const m = 0x9E3779B97F4A7C15
+	h := (k.a ^ seed ^ uint64(n)<<56) * m
+	h = (h ^ h>>29 ^ k.b) * m
+	return uint32(h >> 32)
 }
 
 func (d *strDictionary) reset() {
 	d.data = append(d.data[:0], '"')
 	d.offs = d.offs[:0]
 	d.lens = d.lens[:0]
+	d.keys = d.keys[:0]
+	clear(d.recent[:])
 	// A few strings after a large dictionary must not pay for its table.
 	if 8*len(d.slots) < len(d.table) {
 		for _, slot := range d.slots {
@@ -47,10 +89,11 @@ func (d *strDictionary) intern(s []byte, seed uint64) int64 {
 		d.grow(seed)
 	}
 	mask := uint32(len(d.table) - 1)
-	slot := uint32(hashBytes(s, seed)) & mask
+	key := keyOf(s, seed)
+	slot := key.hash(len(s), seed) & mask
 	for d.table[slot] != 0 {
 		id := int64(d.table[slot] - 1)
-		if bytes.Equal(d.at(id), s) {
+		if d.keys[id] == key && d.lens[id] == int64(len(s)) && (len(s) <= 16 || bytes.Equal(d.at(id), s)) {
 			return id
 		}
 		slot = (slot + 1) & mask
@@ -60,6 +103,7 @@ func (d *strDictionary) intern(s []byte, seed uint64) int64 {
 	d.slots = append(d.slots, slot)
 	d.offs = append(d.offs, uint32(len(d.data)))
 	d.lens = append(d.lens, int64(len(s)))
+	d.keys = append(d.keys, key)
 	d.data = append(append(d.data, s...), '"')
 	return int64(id)
 }
@@ -68,7 +112,7 @@ func (d *strDictionary) grow(seed uint64) {
 	d.table = make([]uint32, max(64, 2*len(d.table)))
 	mask := uint32(len(d.table) - 1)
 	for id := range d.lens {
-		slot := uint32(hashBytes(d.at(int64(id)), seed)) & mask
+		slot := d.keys[id].hash(int(d.lens[id]), seed) & mask
 		for d.table[slot] != 0 {
 			slot = (slot + 1) & mask
 		}
@@ -78,14 +122,115 @@ func (d *strDictionary) grow(seed uint64) {
 }
 
 // digitTemplate is a string column's fixed pattern: prefix, width digits,
-// suffix, without the quotes.
+// suffix, without the quotes. A pattern read from cells can have its digits
+// anywhere; its prefix is then spreadDigits and a value is all of them.
 type digitTemplate struct {
 	text   []byte // prefix, width zeros, suffix
+	words  []digitWord
 	prefix int
 	width  int
 	digits int   // digit positions in text, the affixes' own included
 	scale  int64 // a value's multiplier among all digit positions
 	fixed  int64 // the affixes' digits at their positions
+}
+
+const spreadDigits = -1
+
+// digitWord checks and reads eight bytes of a pattern with spread digits.
+type digitWord struct {
+	at                      int
+	text, literals, numbers uint64
+	// weights hold the place values of bytes j and j+4 in weights[j], so that
+	// a multiplication adds both products in its upper half.
+	weights [4]uint64
+	scale   int64 // moves the digits before this word past its own
+	own     int64 // the digits of text itself
+}
+
+// learn makes s the pattern: its digits stand for any digit. It reports
+// false for a string without digits or outside the lengths it can check fast.
+func (t *digitTemplate) learn(s []byte) bool {
+	if len(s) < 8 || len(s) > 32 {
+		return false
+	}
+	t.text = append(t.text[:0], s...)
+	t.words = t.words[:0]
+	t.prefix, t.width, t.digits, t.scale, t.fixed = spreadDigits, 0, 0, 1, 0
+	for at := 0; at < len(s); at += 8 {
+		w := digitWord{at: min(at, len(s)-8), scale: 1}
+		w.text = binary.LittleEndian.Uint64(s[w.at:])
+		for p := 7; p >= 0; p-- {
+			if s[w.at+p]-'0' > 9 {
+				w.literals |= 0xFF << (8 * p)
+				continue
+			}
+			w.numbers |= 0x80 << (8 * p)
+			if w.at+p >= at { // not read by the word before
+				w.own += int64(s[w.at+p]-'0') * w.scale
+				w.weights[p&3] |= uint64(w.scale) << (32 * (1 - p>>2))
+				w.scale *= 10
+				t.digits++
+			}
+		}
+		t.words = append(t.words, w)
+	}
+	return t.digits > 0 && t.digits <= templateChunk
+}
+
+// appendValues appends the digits of the leading cells that are plain strings
+// of the pattern, a word of all of them at a time.
+func (t *digitTemplate) appendValues(dst []int64, cells []query.Cell) []int64 {
+	n, size := 0, len(t.text)+2
+	for n < len(cells) && len(query.CleanStringSpelling(&cells[n])) == size {
+		n++
+	}
+	cells = cells[:n]
+	at := len(dst)
+	dst = slices.Grow(dst, n)[:at+n]
+	out := dst[at:]
+	clear(out)
+	for i := range t.words {
+		w := t.words[i]
+		m0, m1, m2, m3 := w.weights[0], w.weights[1], w.weights[2], w.weights[3]
+		// Neighbours often share a date: a word equal to the last is not read
+		// again.
+		last, sum := w.text, w.own
+		for k := range cells {
+			if x := binary.LittleEndian.Uint64(cells[k].Payload()[1+w.at:]); x != last {
+				d := x ^ 0x3030303030303030
+				// A digit leaves d's byte below 10, so adding 0x76 cannot
+				// reach 0x80.
+				if (x^w.text)&w.literals|(d&0x7F7F7F7F7F7F7F7F+0x7676767676767676|d)&w.numbers != 0 {
+					cells = cells[:k]
+					break
+				}
+				const pair = 0x000000FF000000FF
+				last = x
+				sum = int64(((d&pair)*m0 + (d>>8&pair)*m1 + (d>>16&pair)*m2 + (d>>24&pair)*m3) >> 32)
+			}
+			out[k] = out[k]*w.scale + sum
+		}
+		out = out[:len(cells)]
+	}
+	return dst[:at+len(cells)]
+}
+
+// appendText appends the string whose digits are v.
+func (t *digitTemplate) appendText(dst []byte, v int64) []byte {
+	if t.prefix != spreadDigits {
+		dst = append(dst, t.text[:t.prefix]...)
+		dst = appendPadded(dst, v, t.width)
+		return append(dst, t.text[t.prefix+t.width:]...)
+	}
+	at := len(dst)
+	dst = append(dst, t.text...)
+	for i := len(dst) - 1; i >= at; i-- {
+		if dst[i]-'0' <= 9 {
+			dst[i] = '0' + byte(v%10)
+			v /= 10
+		}
+	}
+	return dst
 }
 
 // set describes the template of affixes that hold the enclosing quotes and
@@ -118,7 +263,7 @@ func (t *digitTemplate) set(prefix, suffix []byte, width int) bool {
 
 func (t *digitTemplate) matches(prefix, suffix []byte, width int) bool {
 	at := t.prefix + t.width
-	return width == t.width && bytes.Equal(prefix[1:], t.text[:t.prefix]) &&
+	return t.prefix != spreadDigits && width == t.width && bytes.Equal(prefix[1:], t.text[:t.prefix]) &&
 		bytes.Equal(suffix[:len(suffix)-1], t.text[at:])
 }
 
@@ -312,10 +457,7 @@ func (b *colBuilder) flattenStrings() {
 		if held == strHeldCodes {
 			b.strData = append(b.strData, b.dict.at(code)...)
 		} else {
-			t := &b.tmpl
-			b.strData = append(b.strData, t.text[:t.prefix]...)
-			b.strData = appendPadded(b.strData, code, t.width)
-			b.strData = append(b.strData, t.text[t.prefix+t.width:]...)
+			b.strData = b.tmpl.appendText(b.strData, code)
 		}
 		n := len(b.strData) - at
 		b.strData = append(b.strData, '"')

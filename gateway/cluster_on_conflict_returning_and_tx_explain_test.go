@@ -808,7 +808,7 @@ func (tr *inMemConstraintReplicatedTransport) DoReplicated(
 		resp := &shardservice.ShardResponse{
 			Kind:    shardservice.ResponseRows,
 			Columns: []shardservice.Column{{Name: "id", TypeOID: 25}},
-			Rows:    outRows,
+			Rows:    rowsOfJSON(outRows),
 		}
 		var encoded bytes.Buffer
 		if err := shardservice.EncodeResponse(&encoded, resp); err != nil {

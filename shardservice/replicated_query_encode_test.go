@@ -2,6 +2,7 @@ package shardservice
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"testing"
@@ -30,7 +31,7 @@ func materializeSQLCursor(cursor query.Cursor, names []string) ([]byte, error) {
 		rows = append(rows, row)
 	}
 	var encoded bytes.Buffer
-	err := EncodeResponse(&encoded, RowsResponse(columns, rows))
+	err := EncodeResponse(&encoded, RowsResponse(columns, rowsOfJSON(rows)))
 	return encoded.Bytes(), err
 }
 
@@ -68,7 +69,7 @@ func TestSQLReadCursorEncodingMatchesCodec(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := encodeSQLReadCursor(cursor, statement.Columns(), len(want), nil)
+			got, err := encodeSQLReadCursor(cursor, statement.Columns(), MaxReplicatedSQLResultBytes, nil)
 			if err != nil || !bytes.Equal(got, want) || cap(got) != len(got) {
 				t.Fatalf("wire mismatch: %v\n got %x\nwant %x", err, got, want)
 			}
@@ -90,24 +91,24 @@ func TestSQLReadCursorEncodingMatchesCodec(t *testing.T) {
 }
 
 func TestOrdinaryResponseOwnsFrameAndClipsCells(t *testing.T) {
-	want := RowsResponse([]Column{{Name: "x", TypeOID: pgOIDJSON}}, [][]Cell{
-		{{Bytes: []byte(`"first"`)}}, {{Bytes: []byte(`"second"`)}}, {{Null: true}}, {{Bytes: []byte{}}},
-	})
+	want := RowsResponse([]Column{{Name: "x", TypeOID: pgOIDJSON}}, rowsOfJSON([][]Cell{
+		{{Bytes: []byte(`"first"`)}}, {{Bytes: []byte(`"second"`)}}, {{Null: true}}, {{Bytes: []byte(`""`)}},
+	}))
 	raw := encodeResponse(t, want)
 	got, err := DecodeResponse(bytes.NewReader(raw))
 	if err != nil {
 		t.Fatal(err)
 	}
 	clear(raw)
-	for i, row := range got.Rows {
+	for i, row := range JSONRows(&got.Rows) {
 		if cap(row) != len(row) || cap(row[0].Bytes) != len(row[0].Bytes) ||
-			row[0].Null != want.Rows[i][0].Null || !bytes.Equal(row[0].Bytes, want.Rows[i][0].Bytes) {
+			row[0].Null != JSONRow(&want.Rows, i)[0].Null || !bytes.Equal(row[0].Bytes, JSONRow(&want.Rows, i)[0].Bytes) {
 			t.Fatalf("owned row %d: %+v", i, row)
 		}
 	}
-	_ = append(got.Rows[0][0].Bytes, 'x')
-	_ = append(got.Rows[0], Cell{Null: true})
-	if string(got.Rows[1][0].Bytes) != `"second"` {
+	_ = append(JSONRow(&got.Rows, 0)[0].Bytes, 'x')
+	_ = append(JSONRow(&got.Rows, 0), Cell{Null: true})
+	if string(JSONRow(&got.Rows, 1)[0].Bytes) != `"second"` {
 		t.Fatal("append crossed an ownership boundary")
 	}
 }
@@ -178,7 +179,7 @@ func TestSQLReadCursorSinglePassBoundariesAndComputedCells(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := encodeSQLReadCursor(cursor, names, len(want), nil)
+			got, err := encodeSQLReadCursor(cursor, names, MaxReplicatedSQLResultBytes, nil)
 			if err != nil || !bytes.Equal(got, want) || cap(got) != len(got) {
 				t.Fatalf("rows=%d mismatch: err=%v len=%d cap=%d want=%d", rows, err, len(got), cap(got), len(want))
 			}
@@ -194,12 +195,12 @@ func TestSQLReadCursorSinglePassBoundariesAndComputedCells(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, err := encodeSQLReadCursor(cursor, nil, 15, nil); got != nil || !errors.Is(err, errSQLReadFrameBound) {
-			t.Fatalf("limit=15: got=%d err=%v", len(got), err)
+		if got, err := encodeSQLReadCursor(cursor, nil, 12, nil); got != nil || !errors.Is(err, errSQLReadFrameBound) {
+			t.Fatalf("limit=12: got=%d err=%v", len(got), err)
 		}
-		got, err := encodeSQLReadCursor(cursor, nil, 16, nil)
-		if err != nil || len(got) != 16 || cap(got) != 16 {
-			t.Fatalf("limit=16 empty: len=%d cap=%d err=%v", len(got), cap(got), err)
+		got, err := encodeSQLReadCursor(cursor, nil, 13, nil)
+		if err != nil || len(got) != 13 || cap(got) != 13 {
+			t.Fatalf("limit=13 empty: len=%d cap=%d err=%v", len(got), cap(got), err)
 		}
 		tooManyCols := make([]string, maxColumns+1)
 		if got, err := encodeSQLReadCursor(cursor, tooManyCols, MaxReplicatedSQLResultBytes, nil); got != nil || !errors.Is(err, errFieldTooLarge) {
@@ -210,7 +211,7 @@ func TestSQLReadCursorSinglePassBoundariesAndComputedCells(t *testing.T) {
 	t.Run("oversize_and_cancel_keep_pool_clean", func(t *testing.T) {
 		var docs store.Segment
 		for i := range 2600 {
-			raw := fmt.Sprintf(`{"id":%d,"label":"payload-%06d"}`, i, i)
+			raw := fmt.Sprintf(`{"id":%d,"label":"%x"}`, i, sha256.Sum256([]byte{byte(i), byte(i >> 8)}))
 			if _, err := docs.Append([]byte(raw)); err != nil {
 				t.Fatal(err)
 			}

@@ -217,7 +217,7 @@ func (c *followerReadTestTransport) DoReplicated(ctx context.Context, endpoint R
 	c.mu.Unlock()
 	var encoded bytes.Buffer
 	if err := shardservice.EncodeResponse(&encoded, shardservice.RowsResponse(
-		[]shardservice.Column{{Name: "id", TypeOID: 114}}, [][]shardservice.Cell{{{Bytes: []byte(value)}}},
+		[]shardservice.Column{{Name: "id", TypeOID: 114}}, rowsOfJSON([][]shardservice.Cell{{{Bytes: []byte(value)}}}),
 	)); err != nil {
 		return nil, err
 	}
@@ -268,8 +268,8 @@ func followerReadContext(t testing.TB) context.Context {
 func TestReplicatedFollowerReadTwoLegs(t *testing.T) {
 	executor, client := newFollowerReadTestExecutor(t, time.Second)
 	req := followerReadTestRequest(client.route)
-	result, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, req, nil)
-	if err != nil || result == nil || len(result.Rows) != 1 || string(result.Rows[0][0].Bytes) != `"follower"` {
+	result, err := executor.QuerySQLDirect(followerReadContext(t), client.route, req, nil)
+	if err != nil || result == nil || result.Rows.Len() != 1 || string(shardservice.JSONRow(&result.Rows, 0)[0].Bytes) != `"follower"` {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
 	client.mu.Lock()
@@ -300,9 +300,9 @@ func TestReplicatedFollowerReadFallsBackToLeader(t *testing.T) {
 			client.mode = mode
 			ctx, cancel := context.WithTimeout(followerReadContext(t), 10*time.Second)
 			defer cancel()
-			result, _, err := executor.QuerySQLDirect(ctx, client.route, followerReadTestRequest(client.route), nil)
+			result, err := executor.QuerySQLDirect(ctx, client.route, followerReadTestRequest(client.route), nil)
 			// A follower-lag condition is never surfaced while a leader answers.
-			if err != nil || result == nil || len(result.Rows) != 1 || string(result.Rows[0][0].Bytes) != `"leader"` {
+			if err != nil || result == nil || result.Rows.Len() != 1 || string(shardservice.JSONRow(&result.Rows, 0)[0].Bytes) != `"leader"` {
 				t.Fatalf("result=%+v err=%v, want the leader's read", result, err)
 			}
 			client.mu.Lock()
@@ -351,7 +351,7 @@ func TestReplicatedReadServingCounters(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(followerReadContext(t), 10*time.Second)
 			defer cancel()
-			if result, _, err := executor.QuerySQLDirect(ctx, client.route, req, nil); err != nil || result == nil {
+			if result, err := executor.QuerySQLDirect(ctx, client.route, req, nil); err != nil || result == nil {
 				t.Fatalf("result=%+v err=%v", result, err)
 			}
 			if got := executor.ReadServingSnapshot(); got != testCase.want {
@@ -362,7 +362,7 @@ func TestReplicatedReadServingCounters(t *testing.T) {
 	// A failed read counts nothing.
 	executor, client := newFollowerReadTestExecutor(t, time.Second)
 	client.leader = 0
-	if _, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil); err == nil {
+	if _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil); err == nil {
 		t.Fatal("leaderless follower read succeeded")
 	}
 	if got := executor.ReadServingSnapshot(); got != (ReplicatedReadServingSnapshot{}) {
@@ -376,8 +376,8 @@ func TestReplicatedReadServingCounters(t *testing.T) {
 func TestReplicatedFollowerReadRetriesMovedFollowerTermWithSameFloor(t *testing.T) {
 	executor, client := newFollowerReadTestExecutor(t, time.Second)
 	client.mode = followerTermMovesOnce
-	result, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
-	if err != nil || result == nil || string(result.Rows[0][0].Bytes) != `"follower"` {
+	result, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
+	if err != nil || result == nil || string(shardservice.JSONRow(&result.Rows, 0)[0].Bytes) != `"follower"` {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
 	client.mu.Lock()
@@ -395,8 +395,8 @@ func TestReplicatedFollowerReadBarrierFailureMapping(t *testing.T) {
 	t.Run("leader-change-during-barrier", func(t *testing.T) {
 		executor, client := newFollowerReadTestExecutor(t, time.Second)
 		client.barrierMovesLeader = 3
-		result, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
-		if err != nil || result == nil || string(result.Rows[0][0].Bytes) != `"follower"` {
+		result, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
+		if err != nil || result == nil || string(shardservice.JSONRow(&result.Rows, 0)[0].Bytes) != `"follower"` {
 			t.Fatalf("result=%+v err=%v", result, err)
 		}
 		client.mu.Lock()
@@ -411,7 +411,7 @@ func TestReplicatedFollowerReadBarrierFailureMapping(t *testing.T) {
 	t.Run("no-leader", func(t *testing.T) {
 		executor, client := newFollowerReadTestExecutor(t, 50*time.Millisecond)
 		client.leader = 0
-		_, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
+		_, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
 		if !errors.Is(err, ErrReplicatedLeader) {
 			t.Fatalf("no-leader err=%v, want retryable ErrReplicatedLeader", err)
 		}
@@ -425,7 +425,7 @@ func TestReplicatedFollowerReadBarrierFailureMapping(t *testing.T) {
 		executor, client := newFollowerReadTestExecutor(t, time.Second)
 		req := followerReadTestRequest(client.route)
 		req.ReadAppliedFloor = 99
-		if _, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, req, nil); !errors.Is(err, ErrReplicatedRoute) {
+		if _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, req, nil); !errors.Is(err, ErrReplicatedRoute) {
 			t.Fatalf("stale floor err=%v, want ErrReplicatedRoute", err)
 		}
 		client.mu.Lock()
@@ -446,7 +446,7 @@ func (c *encodingShardTransport) Do(_ context.Context, _ string, req *shardservi
 		return nil, err
 	}
 	return shardservice.RowsResponse([]shardservice.Column{{Name: "id", TypeOID: 114}},
-		[][]shardservice.Cell{{{Bytes: []byte(`"unfenced"`)}}}), nil
+		rowsOfJSON([][]shardservice.Cell{{{Bytes: []byte(`"unfenced"`)}}})), nil
 }
 
 func (c *encodingShardTransport) DoBatches(ctx context.Context, address string, req *shardservice.ShardRequest, consume func(*shardservice.ShardResponse) error) error {
@@ -521,7 +521,7 @@ func TestExecutorReadFollowerProfileThroughQuery(t *testing.T) {
 		client.barriers, client.barrierGroups, client.queries = nil, nil, nil
 		client.mu.Unlock()
 		result, err := executor.Query(ctx, Query{SQL: test.sql, Class: ClassBatch})
-		if err != nil || len(result.Rows) != 1 || string(result.Rows[0][0].Bytes) != `"follower"` {
+		if err != nil || result.Rows.Len() != 1 || string(shardservice.JSONRow(&result.Rows, 0)[0].Bytes) != `"follower"` {
 			t.Fatalf("%s: result=%+v err=%v", test.sql, result, err)
 		}
 		client.mu.Lock()
@@ -573,7 +573,7 @@ func TestReplicatedAsOfLostHistoryTriesTheLeaderOnceAndFailsClosed(t *testing.T)
 	client.staleHistoryLost = true
 	req := followerReadTestRequest(client.route)
 	req.ReadPolicy, req.ReadAsOf, req.ReadCut = shardservice.ReadStale, true, hlc.Timestamp{WallTime: 1}
-	_, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, req, nil)
+	_, err := executor.QuerySQLDirect(followerReadContext(t), client.route, req, nil)
 	if !errors.Is(err, ErrReadHistoryUnavailable) || errors.Is(err, ErrReadCutNotClosed) {
 		t.Fatalf("lost-history AS OF read = %v, want ErrReadHistoryUnavailable only", err)
 	}

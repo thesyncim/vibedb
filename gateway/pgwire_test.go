@@ -325,11 +325,11 @@ func TestPostgreSQLPreparedReadReusesPhysicalPlanAndResultStorage(t *testing.T) 
 	if transport.queries != 3 {
 		t.Fatalf("dispatched %d queries", transport.queries)
 	}
-	if cap(session.params) < 1 || cap(session.materialized.Columns) < 1 ||
-		cap(session.materialized.Columns[0].Cells) < 1 {
-		t.Fatal("session did not retain warmed parameter and result storage")
+	if cap(session.params) < 1 || cap(session.materialized.Columns) < 1 {
+		t.Fatal("session did not retain warmed parameter and column storage")
 	}
-	if len(session.materialized.Columns[0].Cells) != 0 {
+	// The reply's own cells served the rows, so none may outlive them here.
+	if session.materialized.Columns[:1][0].Cells != nil {
 		t.Fatal("closed rows retained response cells")
 	}
 }

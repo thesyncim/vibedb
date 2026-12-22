@@ -9,8 +9,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/query"
@@ -34,20 +34,9 @@ const (
 	// Table.Put (which rebuilds its chunk on every insert) to bulk
 	// store.Builder once a table has enough rows to amortize compaction.
 	coordinatorBuilderThreshold = 32
-
-	// coordinatorMaxArenaPrealloc caps the initial output JSON arena pre-sizing
-	// when a large Result has row-size skew or cursor-level HAVING/LIMIT pruning.
-	coordinatorMaxArenaPrealloc = 4 << 20
 )
 
 var coordinatorIndexEntryBytes = uint64(reflect.TypeFor[vibejson.IndexEntry]().Size())
-
-var coordinatorCellEndPool = sync.Pool{
-	New: func() any {
-		s := make([]int, 0, 256)
-		return &s
-	},
-}
 
 // coordinatorPhysicalTables follows resolved relation kinds, including nested
 // predicates and set TABLE leaves. CTE names are never mistaken for base tables.
@@ -231,21 +220,26 @@ func (e *Executor) queryCoordinator(ctx context.Context, snap *Snapshot, q Query
 	return result, nil
 }
 
-func parseCoordinatorSourceIndex(b []byte, limit int) (int, bool) {
-	if len(b) == 0 || limit <= 0 {
-		return 0, false
+// coordinatorSource is the input of a coordinator query: a document and the
+// ordinal of its table for each row.
+type coordinatorSource struct {
+	docs, tables []query.Cell
+}
+
+func newCoordinatorSource(rows *colwire.Rows) (coordinatorSource, error) {
+	if rows.Len() != 0 && rows.Columns() != 2 {
+		return coordinatorSource{}, ErrMalformedRequest
 	}
-	v := 0
-	for _, ch := range b {
-		if ch < '0' || ch > '9' {
-			return 0, false
-		}
-		v = v*10 + int(ch-'0')
-		if v >= limit {
-			return 0, false
-		}
+	return coordinatorSource{docs: rows.Column(0), tables: rows.Column(1)}, nil
+}
+
+// row returns row i's document and its table's ordinal below tables.
+func (s *coordinatorSource) row(i, tables int) (doc []byte, table int, ok bool) {
+	ordinal, ok := s.tables[i].Int64()
+	if !ok || ordinal < 0 || ordinal >= int64(tables) || s.docs[i].IsNull() {
+		return nil, 0, false
 	}
-	return v, true
+	return s.docs[i].JSON(), int(ordinal), true
 }
 
 // coordinatorCanUseDirectSegment reports whether the statement reads exactly one
@@ -281,12 +275,12 @@ func evalCoordinatorRows(
 	compiled *query.Statement,
 	root *sqlast.SelectStmt,
 	tables []string,
-	inputRows [][]shardservice.Cell,
+	inputRows colwire.Rows,
 	profile Profile,
 	memory *nodemem.Reservation,
 	cancel *query.CancelFlag,
 	args []any,
-) ([][]shardservice.Cell, error) {
+) (colwire.Rows, error) {
 	return evalCoordinatorRowsWithStats(ctx, compiled, root, nil, tables, nil, inputRows, profile, memory, cancel, args)
 }
 
@@ -297,14 +291,18 @@ func evalCoordinatorRowsWithStats(
 	snap *Snapshot,
 	tables []string,
 	fullyFiltered map[string]bool,
-	inputRows [][]shardservice.Cell,
+	inputRows colwire.Rows,
 	profile Profile,
 	memory *nodemem.Reservation,
 	cancel *query.CancelFlag,
 	args []any,
-) ([][]shardservice.Cell, error) {
+) (colwire.Rows, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return colwire.Rows{}, err
+	}
+	input, err := newCoordinatorSource(&inputRows)
+	if err != nil {
+		return colwire.Rows{}, err
 	}
 
 	var (
@@ -315,49 +313,48 @@ func evalCoordinatorRowsWithStats(
 	)
 
 	if coordinatorCanUseDirectSegment(root, compiled, tables) {
-		if len(inputRows) > 0 {
+		if inputRows.Len() > 0 {
 			var totalPayload int
-			for _, row := range inputRows {
-				if len(row) != 2 || row[0].Null || row[1].Null {
-					return nil, ErrMalformedRequest
+			for i := range input.docs {
+				doc, _, ok := input.row(i, 1)
+				if !ok {
+					return colwire.Rows{}, ErrMalformedRequest
 				}
-				if idx, ok := parseCoordinatorSourceIndex(row[1].Bytes, 1); !ok || idx != 0 {
-					return nil, ErrMalformedRequest
-				}
-				totalPayload += len(row[0].Bytes)
+				totalPayload += len(doc)
 			}
-			minFloor := uint64(totalPayload) + uint64(len(inputRows))*coordinatorSegmentRowOverhead
+			minFloor := uint64(totalPayload) + uint64(inputRows.Len())*coordinatorSegmentRowOverhead
 			if minFloor > profile.MaxAggregateBytes {
-				return nil, ErrResultLimit
+				return colwire.Rows{}, ErrResultLimit
 			}
-			estEntries := min(totalPayload/3+len(inputRows)*2, 64<<10)
-			seg.Reserve(len(inputRows), totalPayload, estEntries)
+			estEntries := min(totalPayload/3+inputRows.Len()*2, 64<<10)
+			seg.Reserve(inputRows.Len(), totalPayload, estEntries)
 
-			for i, row := range inputRows {
+			for i := range input.docs {
+				doc := input.docs[i].JSON()
 				if i&63 == 0 {
 					if err := ctx.Err(); err != nil {
-						return nil, err
+						return colwire.Rows{}, err
 					}
 				}
-				preCost := uint64(len(row[0].Bytes)) + coordinatorSegmentRowOverhead
+				preCost := uint64(len(doc)) + coordinatorSegmentRowOverhead
 				if preCost > profile.MaxAggregateBytes-sourceBytes {
-					return nil, ErrResultLimit
+					return colwire.Rows{}, ErrResultLimit
 				}
-				ord, appendErr := seg.Append(row[0].Bytes)
+				ord, appendErr := seg.Append(doc)
 				if appendErr != nil {
-					return nil, appendErr
+					return colwire.Rows{}, appendErr
 				}
 				// Charge exact document payload + structural tape bytes + header overhead.
-				actualCost := uint64(len(row[0].Bytes)) +
+				actualCost := uint64(len(doc)) +
 					uint64(len(seg.Doc(ord).Entries))*coordinatorIndexEntryBytes +
 					coordinatorSegmentRowOverhead
 				if actualCost > profile.MaxAggregateBytes-sourceBytes {
-					return nil, ErrResultLimit
+					return colwire.Rows{}, ErrResultLimit
 				}
 				sourceBytes += actualCost
 				if memory != nil {
 					if err := memory.RaiseOwned(&sourceMark, int64(sourceBytes)); err != nil {
-						return nil, err
+						return colwire.Rows{}, err
 					}
 				}
 			}
@@ -371,13 +368,10 @@ func evalCoordinatorRowsWithStats(
 		} else {
 			tableCounts = make([]int, len(tables))
 		}
-		for _, row := range inputRows {
-			if len(row) != 2 || row[0].Null || row[1].Null {
-				return nil, ErrMalformedRequest
-			}
-			idx, ok := parseCoordinatorSourceIndex(row[1].Bytes, len(tables))
+		for i := range input.docs {
+			_, idx, ok := input.row(i, len(tables))
 			if !ok {
-				return nil, ErrMalformedRequest
+				return colwire.Rows{}, ErrMalformedRequest
 			}
 			tableCounts[idx]++
 		}
@@ -387,7 +381,7 @@ func evalCoordinatorRowsWithStats(
 		// before selecting compiled.Table() as the driving relation.
 		if compiled.RequiresCatalog() {
 			if err := optimizeCoordinatorStatementJoins(compiled, snap, tables, tableCounts, fullyFiltered); err != nil {
-				return nil, err
+				return colwire.Rows{}, err
 			}
 		}
 
@@ -398,7 +392,7 @@ func evalCoordinatorRowsWithStats(
 				var err error
 				builders[i], err = store.NewBuilder(store.Options{})
 				if err != nil {
-					return nil, err
+					return colwire.Rows{}, err
 				}
 			} else {
 				collections[i] = &store.Table{}
@@ -406,22 +400,22 @@ func evalCoordinatorRowsWithStats(
 		}
 
 		var keyBuf [24]byte
-		for ordinal, row := range inputRows {
+		for ordinal := range input.docs {
 			if ordinal&63 == 0 {
 				if err := ctx.Err(); err != nil {
-					return nil, err
+					return colwire.Rows{}, err
 				}
 			}
-			index, _ := parseCoordinatorSourceIndex(row[1].Bytes, len(tables))
+			doc, index, _ := input.row(ordinal, len(tables))
 			// Reserve realistic source payload, structural tape, and key overhead.
-			cost := uint64(len(row[0].Bytes))*4 + coordinatorCatalogRowOverhead
+			cost := uint64(len(doc))*4 + coordinatorCatalogRowOverhead
 			if cost > profile.MaxAggregateBytes-sourceBytes {
-				return nil, ErrResultLimit
+				return colwire.Rows{}, ErrResultLimit
 			}
 			sourceBytes += cost
 			if memory != nil {
 				if err := memory.RaiseOwned(&sourceMark, int64(sourceBytes)); err != nil {
-					return nil, err
+					return colwire.Rows{}, err
 				}
 			}
 			// Both Builder.Append and Table.Put copy the key bytes before
@@ -429,12 +423,12 @@ func evalCoordinatorRowsWithStats(
 			keyBytes := strconv.AppendInt(keyBuf[:0], int64(ordinal), 10)
 			key := byteview.String(keyBytes)
 			if b := builders[index]; b != nil {
-				if err := b.Append(key, row[0].Bytes); err != nil {
-					return nil, err
+				if err := b.Append(key, doc); err != nil {
+					return colwire.Rows{}, err
 				}
 			} else {
-				if _, err := collections[index].Put(key, row[0].Bytes); err != nil {
-					return nil, err
+				if _, err := collections[index].Put(key, doc); err != nil {
+					return colwire.Rows{}, err
 				}
 			}
 		}
@@ -446,18 +440,18 @@ func evalCoordinatorRowsWithStats(
 				var err error
 				col, err = builders[i].Build()
 				if err != nil {
-					return nil, err
+					return colwire.Rows{}, err
 				}
 			}
 			snap, err := col.Snapshot()
 			if err != nil {
-				return nil, err
+				return colwire.Rows{}, err
 			}
 			named[i] = query.NamedSnapshot{Name: table, Snapshot: snap}
 		}
 		src = query.FromNamedSnapshots(named, compiled.Table())
 	}
-	inputRows = nil
+	input, inputRows = coordinatorSource{}, colwire.Rows{}
 
 	var exec query.Exec
 	defer exec.Release()
@@ -470,236 +464,31 @@ func evalCoordinatorRowsWithStats(
 	exec.Options.ResultBytes = int64(profile.MaxAggregateBytes - sourceBytes)
 	exec.Options.IntermediateBytes = exec.Options.ResultBytes
 	if exec.Options.ResultBytes <= 0 {
-		return nil, ErrResultLimit
+		return colwire.Rows{}, ErrResultLimit
 	}
 	cursor, err := compiled.RunInto(&exec, src, args)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return colwire.Rows{}, ctx.Err()
 		}
-		return nil, err
+		return colwire.Rows{}, err
 	}
-	rows, err := materializeCoordinatorRows(&cursor, cancel, len(compiled.Columns()), exec.Result.RowCount)
+	rows, err := ownCursorRows(ctx, cancel, &cursor, len(compiled.Columns()))
 	// Keep src (and any storeMappedDocs-backed snapshots it holds) alive until
-	// materializeCoordinatorRows has copied all borrowed cell views into the
+	// ownCursorRows has copied all borrowed cell views into the
 	// owned output arena; otherwise GC could finalize off-heap mapped blocks
 	// while the cursor still points into them.
 	runtime.KeepAlive(src)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return colwire.Rows{}, ctx.Err()
 		}
-		return nil, err
+		return colwire.Rows{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return colwire.Rows{}, err
 	}
 	return rows, nil
-}
-
-func cursorNextCoordinator(cursor *query.Cursor, cancel *query.CancelFlag) (bool, error) {
-	if cancel == nil {
-		return cursor.Next(), nil
-	}
-	return cursor.NextWithCancel(cancel)
-}
-
-// materializeCoordinatorRows packs all surviving cursor rows into one flat
-// []shardservice.Cell slab (sliced into per-row views) and one contiguous
-// []byte JSON arena (sliced into per-cell views), cutting output allocations
-// from O(rows * cols) down to O(1).
-func materializeCoordinatorRows(cursor *query.Cursor, cancel *query.CancelFlag, numCols, estRows int) ([][]shardservice.Cell, error) {
-	ok, err := cursorNextCoordinator(cursor, cancel)
-	if err != nil || !ok {
-		return nil, err
-	}
-	if numCols == 0 {
-		rowCount := 1
-		for {
-			ok, err = cursorNextCoordinator(cursor, cancel)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				break
-			}
-			rowCount++
-		}
-		return make([][]shardservice.Cell, rowCount), nil
-	}
-
-	// Capture row 0 into stack-backed scratch first so single-row queries (such
-	// as global aggregates) allocate exact-sized slices with zero slack, while
-	// multi-row queries get a per-row JSON size sample to pre-size the arena.
-	var firstNullsBuf [16]bool
-	var firstEndsBuf [16]int
-	var firstNulls []bool
-	var firstEnds []int
-	if numCols <= len(firstNullsBuf) {
-		firstNulls = firstNullsBuf[:numCols]
-		firstEnds = firstEndsBuf[:numCols]
-	} else {
-		firstNulls = make([]bool, numCols)
-		firstEnds = make([]int, numCols)
-	}
-	var firstJSONBuf [256]byte
-	firstJSON := firstJSONBuf[:0]
-	firstNullCount := 0
-	for i := range numCols {
-		cell := cursor.Cell(i)
-		if cell.IsNull() {
-			firstNulls[i] = true
-			firstNullCount++
-			firstEnds[i] = len(firstJSON)
-			continue
-		}
-		firstJSON = cell.AppendJSON(firstJSON)
-		firstEnds[i] = len(firstJSON)
-	}
-
-	// Check whether there is a second surviving row.
-	hasSecond, err := cursorNextCoordinator(cursor, cancel)
-	if err != nil {
-		return nil, err
-	}
-	if !hasSecond {
-		cells := make([]shardservice.Cell, numCols)
-		var arena []byte
-		if len(firstJSON) > 0 {
-			arena = make([]byte, len(firstJSON))
-			copy(arena, firstJSON)
-		}
-		prev := 0
-		for i := range numCols {
-			end := firstEnds[i]
-			if firstNulls[i] {
-				cells[i] = shardservice.Cell{Null: true}
-			} else if end == prev {
-				cells[i] = shardservice.Cell{Bytes: emptyNonNullCellBytes}
-			} else {
-				cells[i] = shardservice.Cell{Bytes: arena[prev:end:end]}
-			}
-			prev = end
-		}
-		return [][]shardservice.Cell{cells}, nil
-	}
-
-	if estRows < 2 {
-		estRows = 2
-	}
-	cellCap := numCols * 2
-	if estRows <= math.MaxInt/numCols {
-		cellCap = estRows * numCols
-	}
-	cells := make([]shardservice.Cell, numCols, cellCap)
-	for i := range numCols {
-		cells[i].Null = firstNulls[i]
-	}
-
-	var arena []byte
-	if len(firstJSON) > 0 {
-		// Add modest headroom for NULL cells or short integers in row 0 so the
-		// JSON arena usually completes in a single allocation without resizing.
-		perRowEst := len(firstJSON) + firstNullCount*8 + 8
-		arenaCap := coordinatorMaxArenaPrealloc
-		if estRows <= coordinatorMaxArenaPrealloc/perRowEst {
-			arenaCap = perRowEst * estRows
-		}
-		if arenaCap < len(firstJSON) {
-			arenaCap = len(firstJSON)
-		}
-		arena = make([]byte, len(firstJSON), arenaCap)
-		copy(arena, firstJSON)
-	}
-
-	var (
-		pooledEnds *[]int
-		poolSlice  []int
-	)
-	if cellCap <= 64 {
-		var stackEnds [64]int
-		ends := append(stackEnds[:0], firstEnds...)
-		cells, arena, ends, err = drainCoordinatorRows(cursor, cancel, numCols, cells, arena, ends)
-		if err != nil {
-			return nil, err
-		}
-		sliceCoordinatorCells(cells, arena, ends)
-	} else {
-		pooledEnds = coordinatorCellEndPool.Get().(*[]int)
-		poolSlice = (*pooledEnds)[:0]
-		if cap(poolSlice) < cellCap {
-			poolSlice = make([]int, 0, cellCap)
-		}
-		poolSlice = append(poolSlice, firstEnds...)
-		cells, arena, poolSlice, err = drainCoordinatorRows(cursor, cancel, numCols, cells, arena, poolSlice)
-		if err == nil {
-			sliceCoordinatorCells(cells, arena, poolSlice)
-		}
-		if cap(poolSlice) <= 65536 {
-			*pooledEnds = poolSlice[:0]
-			coordinatorCellEndPool.Put(pooledEnds)
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	rowCount := len(cells) / numCols
-	rows := make([][]shardservice.Cell, rowCount)
-	for r := range rows {
-		start := r * numCols
-		end := start + numCols
-		rows[r] = cells[start:end:end]
-	}
-	return rows, nil
-}
-
-// sliceCoordinatorCells slices every non-null cell against the final contiguous
-// arena so no superseded growth backing array is retained by any returned cell.
-func sliceCoordinatorCells(cells []shardservice.Cell, arena []byte, ends []int) {
-	prev := 0
-	for k := range cells {
-		end := ends[k]
-		if !cells[k].Null {
-			if end == prev {
-				cells[k].Bytes = emptyNonNullCellBytes
-			} else {
-				cells[k].Bytes = arena[prev:end:end]
-			}
-		}
-		prev = end
-	}
-}
-
-func drainCoordinatorRows(
-	cursor *query.Cursor,
-	cancel *query.CancelFlag,
-	numCols int,
-	cells []shardservice.Cell,
-	arena []byte,
-	ends []int,
-) ([]shardservice.Cell, []byte, []int, error) {
-	// Drain row 1 (already positioned by caller) and all remaining surviving rows.
-	for {
-		for i := range numCols {
-			cell := cursor.Cell(i)
-			if cell.IsNull() {
-				cells = append(cells, shardservice.Cell{Null: true})
-				ends = append(ends, len(arena))
-				continue
-			}
-			arena = cell.AppendJSON(arena)
-			cells = append(cells, shardservice.Cell{})
-			ends = append(ends, len(arena))
-		}
-		ok, err := cursorNextCoordinator(cursor, cancel)
-		if err != nil {
-			return nil, nil, ends, err
-		}
-		if !ok {
-			return cells, arena, ends, nil
-		}
-	}
 }
 
 func (snap *Snapshot) declaredSQLPathDomain(table, pointer string) query.SQLPathDomain {

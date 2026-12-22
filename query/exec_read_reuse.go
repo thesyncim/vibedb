@@ -3,7 +3,7 @@ package query
 import "unsafe"
 
 // ResetReadForReuse releases execution state while retaining bounded, scrubbed
-// result arrays and scalar scan buffers. It is only valid after the cursor has
+// result arrays, scalar scan buffers and column blocks. It is only valid after the cursor has
 // closed. No source, plan, cancellation hook, or document view survives.
 func (e *Exec) ResetReadForReuse(maxBytes int64) {
 	if e == nil {
@@ -37,8 +37,10 @@ func (e *Exec) ResetReadForReuse(maxBytes int64) {
 		small.slots[0].batch.ends = ends
 		e.file.small = nil
 	}
+	columns := e.columns
+	columns.resetForReuse(maxBytes - result.ReuseCapacityBytes() - smallReadReuseBytes(small))
 	e.Release()
-	*e = Exec{Result: result}
+	*e = Exec{Result: result, columns: columns}
 	e.file.small = small
 }
 
@@ -48,7 +50,7 @@ func (e *Exec) ReadReuseCapacityBytes() int64 {
 	if e == nil {
 		return 0
 	}
-	return readReuseAdd(e.Result.ReuseCapacityBytes(), smallReadReuseBytes(e.file.small))
+	return readReuseAdd(readReuseAdd(e.Result.ReuseCapacityBytes(), smallReadReuseBytes(e.file.small)), e.columns.bytes())
 }
 
 func scrubReadReuseColumns[T any](columns [][]T) [][]T {

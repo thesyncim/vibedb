@@ -134,7 +134,7 @@ func TestShardStmtCacheEndToEndInvalidation(t *testing.T) {
 	// columns; every response must carry the same column descriptor.
 	for i := range 3 {
 		got := exec(t, conn, read)
-		if len(got.Rows) != 1 || cellText(t, got, 0, 0) != "7" {
+		if got.Rows.Len() != 1 || cellText(t, got, 0, 0) != "7" {
 			t.Fatalf("point read rows = %+v, want one row with n = 7", got.Rows)
 		}
 		if len(got.Columns) != 1 || got.Columns[0].Name != "n" ||
@@ -153,7 +153,7 @@ func TestShardStmtCacheEndToEndInvalidation(t *testing.T) {
 		`INSERT INTO docs (id, name, n) VALUES (?, ?, ?)`,
 		StringParam("a"), StringParam("Ada"), NumberParam("7")))
 	got := exec(t, conn, read)
-	if len(got.Rows) != 1 || cellText(t, got, 0, 0) != "7" {
+	if got.Rows.Len() != 1 || cellText(t, got, 0, 0) != "7" {
 		t.Fatalf("post-recreate read rows = %+v, want one row with n = 7", got.Rows)
 	}
 }

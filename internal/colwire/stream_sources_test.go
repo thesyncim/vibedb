@@ -348,12 +348,14 @@ func TestAppendCursorMatchesCursor(t *testing.T) {
 	}
 }
 
-// TestLoneRowBatch holds the one-row path to the bytes of the general one.
-func TestLoneRowBatch(t *testing.T) {
+// TestFewStoredRows reads a few stored rows of awkward values back from a
+// plain batch.
+func TestFewStoredRows(t *testing.T) {
 	for _, shape := range append(append([]cw.Shape(nil), cw.Shapes...), hostile, sparse, documents) {
 		snapshot := openShape(t, shape, 400)
 		for offset := range 400 {
-			statement, err := query.PrepareStatement("SELECT " + columnList(shape.Cols) + " FROM docs LIMIT 1 OFFSET " + strconv.Itoa(offset))
+			limit := 1 + offset%(fewRows-1)
+			statement, err := query.PrepareStatement(fmt.Sprintf("SELECT %s FROM docs LIMIT %d OFFSET %d", columnList(shape.Cols), limit, offset))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -362,22 +364,26 @@ func TestLoneRowBatch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, opts := range []Options{{}, {LZ4: true}, {Shred: true}} {
-				writer := NewStreamWriter(shape.Cols, StreamOptions{Options: opts})
-				read := cursor
-				if err := writer.AppendCursor(&read, nil); err != nil {
-					t.Fatal(err)
-				}
-				enc := NewEncoder(shape.Cols, opts)
-				read = cursor
-				read.Next()
+			writer := NewStreamWriter(shape.Cols, StreamOptions{})
+			read := cursor
+			if err := writer.AppendCursor(&read, nil); err != nil {
+				t.Fatal(err)
+			}
+			var dec Decoder
+			var got Rows
+			if err := dec.DecodeRows(&got, writer.Finish(), rowLimits(shape.Cols)); err != nil {
+				t.Fatal(err)
+			}
+			for r := 0; cursor.Next(); r++ {
 				for c := range shape.Cols {
-					enc.AppendCell(c, read.Cell(c))
+					g, w := got.Cell(r, c), cursor.Cell(c)
+					if !bytes.Equal(g.AppendJSON(nil), w.AppendJSON(nil)) || g.Kind() != w.Kind() {
+						t.Fatalf("%s row %d column %d = %s, want %s", shape.Name, offset+r, c, g.AppendJSON(nil), w.AppendJSON(nil))
+					}
 				}
-				enc.EndRow()
-				if got, want := writer.Finish(), enc.AppendBatch(nil); !bytes.Equal(got, want) {
-					t.Fatalf("%s row %d %+v:\n%x\n%x", shape.Name, offset, opts, got, want)
-				}
+			}
+			if want := min(limit, 400-offset); got.Len() != want {
+				t.Fatalf("%d rows, want %d", got.Len(), want)
 			}
 			exec.Release()
 		}

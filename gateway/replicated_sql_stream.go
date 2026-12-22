@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 )
@@ -75,7 +76,8 @@ type cursorStream struct {
 	sources   []*cursorSource
 	order     []OrderKey
 	heap      []*shardRun
-	next      int // concatenation: the source being drained
+	taken     bool // the row at the top of heap was returned
+	next      int  // concatenation: the source being drained
 	offset    int
 	remaining int // rows still allowed by LIMIT; -1 for none
 	batch     query.Result
@@ -163,7 +165,6 @@ func (e *Executor) openCursorStream(ctx context.Context, pl *plan, p Profile) (*
 	for i, first := range firsts {
 		src := s.sources[i]
 		src.id, src.run.rows = first.CursorID, first.Rows
-		src.run.keys = make([]cellValue, len(s.order))
 		e.observeShardTimestamp(first.ObservedTimestamp())
 	}
 	if len(s.order) != 0 {
@@ -174,10 +175,6 @@ func (e *Executor) openCursorStream(ctx context.Context, pl *plan, p Profile) (*
 				return nil, err
 			}
 			if ok {
-				if err := src.run.decode(s.order); err != nil {
-					_ = s.Close()
-					return nil, err
-				}
 				s.heap = append(s.heap, &src.run)
 			}
 		}
@@ -212,7 +209,7 @@ func cloneParams(params []shardservice.Param) []shardservice.Param {
 // fill makes src's current page non-empty, pulling pages until one has a
 // row or the cursor ends. It reports whether src has a row.
 func (s *cursorStream) fill(src *cursorSource) (bool, error) {
-	for src.run.pos >= len(src.run.rows) {
+	for src.run.pos >= src.run.rows.Len() {
 		if src.id == 0 {
 			return false, nil
 		}
@@ -229,7 +226,7 @@ func (s *cursorStream) fill(src *cursorSource) (bool, error) {
 		if page.Kind == shardservice.ResponseError {
 			return false, shardError(page)
 		}
-		if len(page.Columns) != len(s.columns) {
+		if len(page.Columns) != len(s.columns) || page.Rows.Len() != 0 && page.Rows.Columns() != len(s.columns) {
 			src.id = page.CursorID
 			return false, ErrMergeSchema
 		}
@@ -238,48 +235,50 @@ func (s *cursorStream) fill(src *cursorSource) (bool, error) {
 	return true, nil
 }
 
-// nextRow returns the next merged row, or nil at the end.
-func (s *cursorStream) nextRow() ([]shardservice.Cell, error) {
+// nextRows returns the next rows of the merge, at most limit of them, as
+// consecutive rows of one shard's page; n is zero at the end.
+func (s *cursorStream) nextRows(limit int) (page *colwire.Rows, from, n int, err error) {
 	if len(s.order) == 0 {
 		for s.next < len(s.sources) {
 			src := s.sources[s.next]
 			ok, err := s.fill(src)
 			if err != nil {
-				return nil, err
+				return nil, 0, 0, err
 			}
 			if !ok {
 				s.next++
 				continue
 			}
-			row := src.run.rows[src.run.pos]
-			src.run.pos++
-			return row, nil
+			from, n = src.run.pos, min(limit, src.run.rows.Len()-src.run.pos)
+			src.run.pos += n
+			return &src.run.rows, from, n, nil
 		}
-		return nil, nil
+		return nil, 0, 0, nil
+	}
+	if s.taken {
+		// The page of the last row may be replaced only now that the caller
+		// has copied the row.
+		s.taken = false
+		ok, err := s.fill(s.sources[s.heap[0].idx])
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		if !ok {
+			last := len(s.heap) - 1
+			s.heap[0] = s.heap[last]
+			s.heap = s.heap[:last]
+		}
+		if len(s.heap) > 1 {
+			mergeHeapSiftDown(s.heap, s.order, 0)
+		}
 	}
 	if len(s.heap) == 0 {
-		return nil, nil
+		return nil, 0, 0, nil
 	}
 	top := s.heap[0]
-	row := top.rows[top.pos]
 	top.pos++
-	ok, err := s.fill(s.sources[top.idx])
-	if err != nil {
-		return nil, err
-	}
-	if ok {
-		if err := top.decode(s.order); err != nil {
-			return nil, err
-		}
-	} else {
-		last := len(s.heap) - 1
-		s.heap[0] = s.heap[last]
-		s.heap = s.heap[:last]
-	}
-	if len(s.heap) > 1 {
-		mergeHeapSiftDown(s.heap, s.order, 0)
-	}
-	return row, nil
+	s.taken = true
+	return &top.rows, top.pos - 1, 1, nil
 }
 
 // NextBatch implements pgwire.BatchStream. The returned cursor is valid
@@ -298,35 +297,31 @@ func (s *cursorStream) NextBatch() (query.Cursor, bool, error) {
 	}
 	rows := 0
 	for rows < sqlStreamBatchRows && s.remaining != 0 {
-		row, err := s.nextRow()
+		limit := sqlStreamBatchRows - rows
+		if s.offset > 0 {
+			limit = s.offset
+		} else if s.remaining > 0 {
+			limit = min(limit, s.remaining)
+		}
+		page, from, n, err := s.nextRows(limit)
 		if err != nil {
 			s.err = err
 			return query.Cursor{}, false, err
 		}
-		if row == nil {
+		if n == 0 {
 			break
 		}
 		if s.offset > 0 {
-			s.offset--
+			s.offset -= n
 			continue
 		}
-		if len(row) != cols {
-			s.err = ErrMergeSchema
-			return query.Cursor{}, false, s.err
+		for c := range s.batch.Columns {
+			column := &s.batch.Columns[c]
+			column.Cells = append(column.Cells, page.Column(c)[from:from+n]...)
 		}
-		for c, cell := range row {
-			value := query.NullCell()
-			if !cell.Null {
-				if value, err = query.ParseJSONCell(cell.Bytes); err != nil {
-					s.err = err
-					return query.Cursor{}, false, err
-				}
-			}
-			s.batch.Columns[c].Cells = append(s.batch.Columns[c].Cells, value)
-		}
-		rows++
+		rows += n
 		if s.remaining > 0 {
-			s.remaining--
+			s.remaining -= n
 		}
 	}
 	if rows == 0 {

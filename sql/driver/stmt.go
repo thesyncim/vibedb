@@ -898,6 +898,18 @@ func (s *stmt) queryRowsCandidates(
 			s.conn.exec.Options.Extensions = s.conn.db.hnsw.vectorFallbackExt(prevExt)
 			defer func() { s.conn.exec.Options.Extensions = prevExt }()
 		}
+		if sink := s.conn.columns; sink != nil {
+			// The source is the one a cursor would read, so ownership,
+			// staged rows and undo images decide here as they do there.
+			streamed, err := s.query.StreamColumns(&s.conn.exec, source, args, sink)
+			if err == nil && streamed {
+				err = contextCheckpoint(ctx)
+			}
+			if err != nil || streamed {
+				s.conn.streamed = streamed
+				return nil, err
+			}
+		}
 		cursor, err := s.query.RunInto(&s.conn.exec, source, args)
 		if err != nil {
 			return nil, err

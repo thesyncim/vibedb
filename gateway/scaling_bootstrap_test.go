@@ -2,9 +2,10 @@ package gateway
 
 import (
 	"errors"
+	"testing"
+
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/replication"
-	"testing"
 )
 
 func TestBootstrapNodeDirectoryPublishesCompleteCutAndDoesNotOverwrite(t *testing.T) {

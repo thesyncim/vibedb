@@ -186,6 +186,31 @@ func (w *ColumnBlockWorkspace) Release() {
 	}
 }
 
+// Scrub releases the workspace and clears the stored values its buffers hold.
+// The shape templates stay: they hold member names, not values.
+func (w *ColumnBlockWorkspace) Scrub() {
+	w.Release()
+	clear(w.keys[:])
+	clear(w.unpacked[:cap(w.unpacked)])
+	clear(w.codes[:cap(w.codes)])
+	clear(w.dictInts[:cap(w.dictInts)])
+	w.pieces.scrub()
+	for _, columns := range [][]columnBlockScratch{w.columns[:cap(w.columns)], w.holeData[:cap(w.holeData)]} {
+		for i := range columns {
+			columns[i].scrub()
+		}
+	}
+}
+
+func (c *columnBlockScratch) scrub() {
+	clear(c.present[:cap(c.present)])
+	clear(c.ints[:cap(c.ints)])
+	clear(c.entries[:cap(c.entries)])
+	clear(c.data[:cap(c.data)])
+	clear(c.spans[:cap(c.spans)])
+	clear(c.parts[:cap(c.parts)])
+}
+
 func columnGrow[T any](s []T, n int) []T {
 	if cap(s) < n {
 		return make([]T, n, n+n/4)
@@ -569,6 +594,28 @@ func columnBlockClass(v *compactStreamView) ColumnBlockKind {
 	return ColumnBlockJSON
 }
 
+// classify is columnBlockClass for rows [first, first+count) of v. Fewer rows
+// than a dictionary has entries are judged by the entries they use.
+func (w *ColumnBlockWorkspace) classify(v *compactStreamView, first, count int) ColumnBlockKind {
+	if v.kind != compactStreamDictionary || count >= v.dictCount {
+		return columnBlockClass(v)
+	}
+	w.dictInts = columnGrow(w.dictInts, count)
+	if !w.dictionaryCodes(w.dictInts, v, first) {
+		return ColumnBlockJSON
+	}
+	for _, code := range w.dictInts {
+		entry, ok := v.dictionaryEntry(int(code))
+		if !ok {
+			return ColumnBlockJSON
+		}
+		if _, ok = CanonicalIntValue(entry); !ok {
+			return ColumnBlockDict
+		}
+	}
+	return ColumnBlockInts
+}
+
 func sameDigitAffixes(a, b *compactStreamView) bool {
 	ap, _ := a.dictionaryEntry(0)
 	bp, _ := b.dictionaryEntry(0)
@@ -593,7 +640,7 @@ func (w *ColumnBlockWorkspace) loadColumn(col, start, rows int) bool {
 		var view *compactStreamView
 		if source.kind == columnPathScalar {
 			view = &w.views[source.view]
-			kind = columnBlockClass(view)
+			kind = w.classify(view, w.counts[s].first, w.counts[s].count)
 		}
 		if carriers == 0 {
 			b.Kind, lead = kind, view
@@ -789,6 +836,13 @@ func (w *ColumnBlockWorkspace) loadInts(
 	case compactStreamDictionary:
 		if !w.dictionaryCodes(out, v, first) {
 			return false
+		}
+		if kind == ColumnBlockInts && len(out) < v.dictCount {
+			for i, code := range out {
+				entry, _ := v.dictionaryEntry(int(code))
+				out[i], _ = CanonicalIntValue(entry)
+			}
+			return true
 		}
 		if kind == ColumnBlockInts {
 			w.dictInts = columnGrow(w.dictInts, v.dictCount)

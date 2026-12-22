@@ -35,7 +35,7 @@ func (remote *semanticRecordingRemote) DoReplicated(_ context.Context, endpoint 
 	state := remote.state
 	state.Fence.MemberID, state.Fence.StoreID, state.Fence.NodeIncarnation = endpoint.Member, endpoint.StoreID, endpoint.NodeIncarnation
 	var encoded bytes.Buffer
-	if err := shardservice.EncodeResponse(&encoded, shardservice.RowsResponse([]shardservice.Column{{Name: "value"}}, [][]shardservice.Cell{{{Bytes: []byte(`"remote"`)}}})); err != nil {
+	if err := shardservice.EncodeResponse(&encoded, shardservice.RowsResponse([]shardservice.Column{{Name: "value"}}, rowsOfJSON([][]shardservice.Cell{{{Bytes: []byte(`"remote"`)}}}))); err != nil {
 		return nil, err
 	}
 	return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedQueryResult, HasState: true, State: state, ReadApplied: state.Applied, Value: encoded.Bytes()}, nil
@@ -90,7 +90,7 @@ func TestReplicatedNodeClientPhysicalSelectionIdentityAndEncodingStats(t *testin
 	other := endpoint
 	other.Node[0] ^= 0x40 // Address is deliberately identical to the local listener.
 	reply, err := client.DoReplicatedCall(t.Context(), other, &call)
-	if err != nil || reply.SQL == nil || string(reply.SQL.Rows[0][0].Bytes) != `"remote"` {
+	if err != nil || reply.SQL == nil || string(shardservice.JSONRow(&reply.SQL.Rows, 0)[0].Bytes) != `"remote"` {
 		t.Fatalf("remote reply=%+v err=%v", reply, err)
 	}
 	if owner.probes != 1 || remote.request == nil || len(remote.request.Query) == 0 {

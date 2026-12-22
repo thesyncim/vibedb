@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/replication"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/replication"
 )
 
 func enrollmentMoveFixture(t *testing.T) (*ReplicatedCatalogAuthority, *catalogAuthorityClient, GroupEnrollmentIntent) {

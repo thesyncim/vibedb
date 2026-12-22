@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -192,8 +193,8 @@ func TestExecutorReadStaleClosedTimestampMultiShard(t *testing.T) {
 	for _, sh := range cluster.shards {
 		wantRows += len(sh.keys)
 	}
-	if len(res.Rows) != wantRows {
-		t.Fatalf("ReadStale rows = %d, want %d", len(res.Rows), wantRows)
+	if res.Rows.Len() != wantRows {
+		t.Fatalf("ReadStale rows = %d, want %d", res.Rows.Len(), wantRows)
 	}
 	if !res.ReadCut.Equal(closedTS) || !res.ObservedTimestamp.Equal(closedTS) {
 		t.Fatalf("ReadStale (ReadCut, ObservedTimestamp) = (%v, %v), want (%v, %v)",
@@ -367,9 +368,9 @@ func TestExecutorReadSessionCausalReadYourWrites(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadSession #1 = %v", err)
 	}
-	if len(q1.Rows) != 1 || q1.ObservedTimestamp.IsEmpty() {
+	if q1.Rows.Len() != 1 || q1.ObservedTimestamp.IsEmpty() {
 		t.Fatalf("ReadSession #1 = (%d rows, obs=%v), want 1 row + non-empty ObservedTimestamp",
-			len(q1.Rows), q1.ObservedTimestamp)
+			q1.Rows.Len(), q1.ObservedTimestamp)
 	}
 
 	// Second ReadSession passing q1.ObservedTimestamp advances monotonically.
@@ -523,7 +524,7 @@ func (m *mockReadStaleRoundTripper) DoReplicated(
 			Value:       buf.Bytes(),
 		}, nil
 	}
-	resp := shardservice.RowsResponse([]shardservice.Column{{Name: "id", TypeOID: 25}}, nil)
+	resp := shardservice.RowsResponse([]shardservice.Column{{Name: "id", TypeOID: 25}}, colwire.Rows{})
 	resp.SetObservedTimestamp(m.observedTS)
 	var buf bytes.Buffer
 	if err := shardservice.EncodeResponse(&buf, resp); err != nil {
@@ -603,7 +604,7 @@ func TestReplicatedExecutorReadStaleFollowerRoutingAndLeaderFallback(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, _, err := re.QuerySQLDirect(t.Context(), route, req, nil)
+		resp, err := re.QuerySQLDirect(t.Context(), route, req, nil)
 		if err != nil {
 			t.Fatalf("QuerySQLDirect(ReadStale) = %v", err)
 		}
@@ -627,7 +628,7 @@ func TestReplicatedExecutorReadStaleFollowerRoutingAndLeaderFallback(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, _, err := re.QuerySQLDirect(t.Context(), route, req, nil)
+		resp, err := re.QuerySQLDirect(t.Context(), route, req, nil)
 		if err != nil {
 			t.Fatalf("QuerySQLDirect(ReadStale fallback) = %v", err)
 		}
@@ -651,7 +652,7 @@ func TestReplicatedExecutorReadStaleFollowerRoutingAndLeaderFallback(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, _, err := re.QuerySQLDirect(t.Context(), route, req, nil)
+		resp, err := re.QuerySQLDirect(t.Context(), route, req, nil)
 		if err != nil {
 			t.Fatalf("QuerySQLDirect(ReadStale lagging follower) = %v", err)
 		}
@@ -675,7 +676,7 @@ func TestReplicatedExecutorReadStaleFollowerRoutingAndLeaderFallback(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, _, err := re.QuerySQLDirect(t.Context(), route, req, nil)
+		resp, err := re.QuerySQLDirect(t.Context(), route, req, nil)
 		if err != nil {
 			t.Fatalf("QuerySQLDirect(ReadStale read-behind follower) = %v", err)
 		}
@@ -703,7 +704,7 @@ func TestReplicatedExecutorReadStaleFollowerRoutingAndLeaderFallback(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, _, err := re.QuerySQLDirect(t.Context(), route, req, nil)
+		resp, err := re.QuerySQLDirect(t.Context(), route, req, nil)
 		if err != nil {
 			t.Fatalf("QuerySQLDirect(ReadStale all followers unclosed) = %v", err)
 		}
@@ -737,7 +738,7 @@ func TestReplicatedExecutorReadStaleFollowerRoutingAndLeaderFallback(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := re.QuerySQLDirect(t.Context(), route, req, nil); err != nil {
+		if _, err := re.QuerySQLDirect(t.Context(), route, req, nil); err != nil {
 			t.Fatalf("QuerySQLDirect(leader unclosed) = %v, want a leader-served result", err)
 		}
 		if rt.demandCalls.Load() != 1 {
@@ -763,7 +764,7 @@ func TestReplicatedExecutorReadStaleFollowerRoutingAndLeaderFallback(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := re.QuerySQLDirect(t.Context(), route, req, nil); err != nil {
+		if _, err := re.QuerySQLDirect(t.Context(), route, req, nil); err != nil {
 			t.Fatalf("QuerySQLDirect(all read-behind) = %v", err)
 		}
 		if rt.demandCalls.Load() != 1 || rt.leaderQueryCalls.Load() != 1 {

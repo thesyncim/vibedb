@@ -126,16 +126,17 @@ func TestSQLCursorFramesRoundTrip(t *testing.T) {
 	}
 	req.Cursor.WorkMemBytes = 0
 	resp := &ShardResponse{Kind: ResponseRows, Columns: []Column{{Name: "a", TypeOID: pgOIDJSON}},
-		Rows: [][]Cell{{{Bytes: []byte("1")}}}, CursorID: 99}
+		Rows: rowsOfJSON([][]Cell{{{Bytes: []byte("1")}}}), CursorID: 99}
 	b.Reset()
 	if err := EncodeResponse(&b, resp); err != nil {
 		t.Fatal(err)
 	}
-	if !replicatedSQLResponseFits(resp, b.Len()) || replicatedSQLResponseFits(resp, b.Len()-1) {
-		t.Fatalf("size accounting disagrees with the %d-byte frame", b.Len())
+	// Frame 8, cursor 9, counts 1+4, column 1+1+1.
+	if !replicatedSQLResponseFits(resp, 25) || replicatedSQLResponseFits(resp, 24) {
+		t.Fatal("a one-column page is not charged 25 bytes")
 	}
 	got, err := DecodeResponse(&b)
-	if err != nil || got.CursorID != 99 || len(got.Rows) != 1 {
+	if err != nil || got.CursorID != 99 || got.Rows.Len() != 1 {
 		t.Fatalf("decoded %+v, %v", got, err)
 	}
 }

@@ -194,11 +194,11 @@ func (e *Executor) RunGlobalIndexBackfillTask(
 	if err != nil {
 		return nil, err
 	}
-	if response.Kind != shardservice.ResponseRows || len(response.Columns) != 2 ||
+	if response.Kind != shardservice.ResponseRecords || len(response.Columns) != 2 ||
 		!response.DocumentScan.Present {
 		return nil, ErrIndexBackfillTask
 	}
-	groups, err := buildBackfillGroups(program, baseTarget, response.Rows)
+	groups, err := buildBackfillGroups(program, baseTarget, response.Records)
 	if err != nil {
 		return nil, err
 	}
@@ -209,7 +209,7 @@ func (e *Executor) RunGlobalIndexBackfillTask(
 	}
 	return &GlobalIndexBackfillResult{
 		Next: append([]byte(nil), response.DocumentScan.Next...),
-		Rows: len(response.Rows), Complete: response.DocumentScan.Complete,
+		Rows: len(response.Records), Complete: response.DocumentScan.Complete,
 	}, nil
 }
 

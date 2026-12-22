@@ -1,10 +1,11 @@
 package gateway
 
 import (
+	"testing"
+
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
-	"testing"
 )
 
 func splitLedgerFixture(t testing.TB) (*Snapshot, RequestLedgerSplit) {

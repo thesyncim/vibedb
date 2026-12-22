@@ -9,7 +9,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
-	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
@@ -31,7 +30,7 @@ import (
 func (executor *ReplicatedExecutor) queryFollowerSQLDirect(
 	ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest,
 	directTarget *shardservice.DirectSQLTarget,
-) (*shardservice.ShardResponse, []query.Cell, error) {
+) (*shardservice.ShardResponse, error) {
 	return executor.queryTwoLegSQLDirect(ctx, route, req, directTarget, false)
 }
 
@@ -46,18 +45,18 @@ func (executor *ReplicatedExecutor) queryFollowerSQLDirect(
 func (executor *ReplicatedExecutor) queryStaleThroughLeader(
 	ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest,
 	directTarget *shardservice.DirectSQLTarget,
-) (*shardservice.ShardResponse, []query.Cell, error) {
+) (*shardservice.ShardResponse, error) {
 	return executor.queryTwoLegSQLDirect(ctx, route, req, directTarget, true)
 }
 
 func (executor *ReplicatedExecutor) queryTwoLegSQLDirect(
 	ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest,
 	directTarget *shardservice.DirectSQLTarget, staleDemand bool,
-) (*shardservice.ShardResponse, []query.Cell, error) {
+) (*shardservice.ShardResponse, error) {
 	// A caller-supplied floor could only come from an earlier barrier, which
 	// may predate writes acknowledged before this read was invoked.
 	if req.ReadAppliedFloor != 0 {
-		return nil, nil, ErrReplicatedRoute
+		return nil, ErrReplicatedRoute
 	}
 	route.membershipStable = true
 	// The request shell is caller-owned and may be pooled: restore exactly the
@@ -68,29 +67,29 @@ func (executor *ReplicatedExecutor) queryTwoLegSQLDirect(
 	}()
 	floor, err := executor.replicatedReadBarrier(ctx, route, req.Authority, staleDemand)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	class := replicaReadFollower
 	if staleDemand {
 		class = replicaReadStale
 	}
-	resp, cells, served, legErr := executor.queryFollowerLeg(ctx, route, req, floor, deadline, directTarget, class)
+	resp, served, legErr := executor.queryFollowerLeg(ctx, route, req, floor, deadline, directTarget, class)
 	if served {
 		if legErr == nil {
 			executor.observeTwoLegServed(staleDemand, true)
 		}
-		return resp, cells, legErr
+		return resp, legErr
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, nil, errors.Join(err, legErr)
+		return nil, errors.Join(err, legErr)
 	}
 	// The leader's own linearizable read is at least as strong as the floor.
 	req.ReadPolicy, req.ReadAppliedFloor, req.Deadline = shardservice.ReadStrong, 0, deadline
-	resp, cells, err = executor.QuerySQLDirect(ctx, route, req, directTarget)
+	resp, err = executor.QuerySQLDirect(ctx, route, req, directTarget)
 	if err == nil {
 		executor.observeTwoLegServed(staleDemand, false)
 	}
-	return resp, cells, err
+	return resp, err
 }
 
 // observeTwoLegServed counts one successful two-leg read: a ReadStale
@@ -213,7 +212,7 @@ func (executor *ReplicatedExecutor) replicatedReadBarrier(ctx context.Context, r
 func (executor *ReplicatedExecutor) queryFollowerLeg(
 	ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest,
 	floor uint64, deadline time.Duration, directTarget *shardservice.DirectSQLTarget, class replicaReadClass,
-) (_ *shardservice.ShardResponse, _ []query.Cell, served bool, _ error) {
+) (_ *shardservice.ShardResponse, served bool, _ error) {
 	budget := executor.attemptTimeout
 	if parent, ok := ctx.Deadline(); ok {
 		if remaining := time.Until(parent) / 2; remaining < budget {
@@ -221,7 +220,7 @@ func (executor *ReplicatedExecutor) queryFollowerLeg(
 		}
 	}
 	if budget <= 0 {
-		return nil, nil, false, nil
+		return nil, false, nil
 	}
 	legCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
@@ -237,14 +236,14 @@ func (executor *ReplicatedExecutor) queryFollowerLeg(
 	}
 	size, err := shardservice.RequestFrameBytes(req)
 	if err != nil {
-		return nil, nil, true, err
+		return nil, true, err
 	}
 	if size > shardservice.MaxReplicatedSQLRequestBytes {
-		return nil, nil, true, ErrResultLimit
+		return nil, true, ErrResultLimit
 	}
 	endpoint, state, err := executor.discoverFollowerOrReplica(legCtx, route, 0, serviceauthz.CapabilityDataRead, nil, class)
 	if err != nil || state.LeaderID == state.Fence.MemberID {
-		return nil, nil, false, err
+		return nil, false, err
 	}
 	call := getReplicatedCall()
 	defer putReplicatedCall(call)
@@ -262,16 +261,16 @@ func (executor *ReplicatedExecutor) queryFollowerLeg(
 		call.Request.Fence = state.Fence
 		reply, err := executor.doReplicatedCall(legCtx, endpoint, call)
 		if err != nil || reply == nil {
-			return nil, nil, false, err
+			return nil, false, err
 		}
 		response := &reply.Response
 		if validReplicatedTerminalWithoutState(response) {
-			return nil, nil, true, replicatedResponseRefusal(response)
+			return nil, true, replicatedResponseRefusal(response)
 		}
 		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||
 			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
 			!replicatedObservedCommandMatches(route, response.State.Fence.Command) {
-			return nil, nil, false, nil
+			return nil, false, nil
 		}
 		switch response.Kind {
 		case shardservice.ReplicatedQueryResult:
@@ -280,43 +279,43 @@ func (executor *ReplicatedExecutor) queryFollowerLeg(
 				response.ReadApplied < floor || response.ReadApplied > response.State.Applied ||
 				(len(response.Value) != 0 && (len(response.Value) < 5 || len(response.Value) > shardservice.MaxReplicatedSQLResultBytes)) ||
 				reply.SQL == nil {
-				return nil, nil, true, ErrReplicatedRoute
+				return nil, true, ErrReplicatedRoute
 			}
 			result := reply.SQL
-			if result.Kind != shardservice.ResponseRows && result.Kind != shardservice.ResponseError {
-				return nil, nil, true, ErrReplicatedRoute
+			if !result.Kind.AnswersRead() {
+				return nil, true, ErrReplicatedRoute
 			}
 			if result.Kind == shardservice.ResponseError {
 				if result.ErrorKind == shardservice.ErrorUnsupportedReadPolicy {
-					return nil, nil, false, shardError(result)
+					return nil, false, shardError(result)
 				}
-				return nil, nil, true, shardError(result)
+				return nil, true, shardError(result)
 			}
 			if execution, ok := ctx.Value(replicatedSQLSnapshotKey{}).(*replicatedSQLAttempt); ok && !execution.skipObservations {
 				execution.mu.Lock()
 				execution.observations = append(execution.observations, ReplicatedGroupReadObservation{Group: route.Group, RouteID: replicatedRouteID(route), Applied: response.ReadApplied, Retries: retry})
 				execution.mu.Unlock()
 			}
-			return result, reply.TypedCells, true, nil
+			return result, true, nil
 		case shardservice.ReplicatedNotLeader:
 			if !validReplicatedNonterminalResponse(response) {
-				return nil, nil, true, ErrReplicatedRoute
+				return nil, true, ErrReplicatedRoute
 			}
 		case shardservice.ReplicatedRefusal:
 			if !validReplicatedReadRefusal(response, response.Refusal) {
-				return nil, nil, true, ErrReplicatedRoute
+				return nil, true, ErrReplicatedRoute
 			}
 			if response.Refusal == shardservice.ReplicatedRefusalUnauthorized {
-				return nil, nil, true, replicatedResponseRefusal(response)
+				return nil, true, replicatedResponseRefusal(response)
 			}
 			// ReadBehind, admission bounds and unavailability are follower
 			// conditions the leader does not share; a stale fence is the
 			// follower's fence moving after the probe.
 			if response.Refusal != shardservice.ReplicatedRefusalStaleFence {
-				return nil, nil, false, replicatedResponseRefusal(response)
+				return nil, false, replicatedResponseRefusal(response)
 			}
 		default:
-			return nil, nil, true, ErrReplicatedRoute
+			return nil, true, ErrReplicatedRoute
 		}
 		// Only a moved follower term reaches here.
 		if retry > 0 {
@@ -328,9 +327,9 @@ func (executor *ReplicatedExecutor) queryFollowerLeg(
 			probe.State.Fence.AllocationGeneration != route.AllocationGeneration ||
 			!replicatedObservedCommandMatches(route, probe.State.Fence.Command) ||
 			probe.State.LeaderID == probe.State.Fence.MemberID {
-			return nil, nil, false, err
+			return nil, false, err
 		}
 		endpoint, state = observed, probe.State
 	}
-	return nil, nil, false, nil
+	return nil, false, nil
 }

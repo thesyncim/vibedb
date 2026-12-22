@@ -953,10 +953,10 @@ func TestRF3DistributedDMLCASConflictOnConcurrentModification(t *testing.T) {
 	res, err := cluster.planner.Query(ctx, Query{
 		SQL: `SELECT id, tier, active FROM accounts ORDER BY id`, Class: ClassBatch,
 	})
-	if err != nil || len(res.Rows) != 2 {
-		t.Fatalf("post-conflict read: rows=%d err=%v", len(res.Rows), err)
+	if err != nil || res.Rows.Len() != 2 {
+		t.Fatalf("post-conflict read: rows=%d err=%v", res.Rows.Len(), err)
 	}
-	for _, row := range res.Rows {
+	for _, row := range shardservice.JSONRows(&res.Rows) {
 		if string(row[2].Bytes) != "true" {
 			t.Fatalf("row %s had active=%s after aborted CAS transaction, want true", row[0].Bytes, row[2].Bytes)
 		}

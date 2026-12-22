@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"math"
 	"math/rand"
@@ -288,7 +289,7 @@ func TestDecodeBoundsRows(t *testing.T) {
 		enc := NewEncoder(1, Options{})
 		enc.AppendNull(0)
 		enc.EndRow()
-		b := binary.AppendUvarint(make([]byte, batchHeader), rows)
+		b := binary.AppendUvarint(make([]byte, batchHeader), rows<<1)
 		b = append(b, enc.AppendBatch(nil)[batchHeader+1:]...)
 		binary.LittleEndian.PutUint32(b, uint32(len(b)-batchHeader))
 		binary.LittleEndian.PutUint32(b[4:], crc32.Checksum(b[batchHeader:], castagnoli))
@@ -322,5 +323,21 @@ func TestDecodeBoundsRows(t *testing.T) {
 		if err == nil && len(cells) != int(tc.rows) {
 			t.Errorf("%+v: %d cells", tc, len(cells))
 		}
+	}
+}
+
+func TestSpellDigits(t *testing.T) {
+	check := func(v uint32) {
+		if got := binary.LittleEndian.AppendUint64(nil, spellDigits(v)); string(got) != fmt.Sprintf("%08d", v) {
+			t.Fatalf("%d spells %q", v, got)
+		}
+	}
+	for v := range uint32(10000) {
+		check(v)
+		check(v * 10000)
+		check(v*10000 + 9999)
+	}
+	for range 100000 {
+		check(rand.Uint32() % 1e8)
 	}
 }

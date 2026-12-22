@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
@@ -141,6 +142,21 @@ func TestReplicatedAsOfReadSessionReconstructsHistoricalSnapshot(t *testing.T) {
 				t.Fatalf("unexpected second row for %q", tc.sql)
 			}
 		})
+	}
+
+	// The physical tree holds the newer rows, so stored columns must not leave it.
+	for _, sql := range []string{`SELECT id, value FROM docs`, `SELECT id, value FROM docs WHERE id >= 'a' AND id < 'z'`} {
+		p, err := reader.Prepare(ctx, sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, streamed := readBothWays(t, p)
+		if got := strings.Join(rows, " "); streamed || got != `"a"|10| "b"|20| "c"|30|` {
+			t.Fatalf("%s = %s (streamed %v)", sql, got, streamed)
+		}
+		if err := p.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Read-only enforcement on AsOf session.

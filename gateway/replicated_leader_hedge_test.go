@@ -45,7 +45,7 @@ func newLeaderHedgeTestExecutor(t testing.TB, attemptTimeout time.Duration) (*Re
 		t.Fatal(err)
 	}
 	// One follower read publishes the leader hint the tests start from.
-	if _, _, err := executor.QuerySQLDirect(followerReadContext(t), inner.route, followerReadTestRequest(inner.route), nil); err != nil {
+	if _, err := executor.QuerySQLDirect(followerReadContext(t), inner.route, followerReadTestRequest(inner.route), nil); err != nil {
 		t.Fatal(err)
 	}
 	if endpoint, state, ok := executor.leaderHints.lookup(inner.route); !ok || endpoint.Member != inner.leader || state.Fence.Term != 3 {
@@ -71,7 +71,7 @@ func TestLeaderRequestHedgesPastAFrozenHintedLeader(t *testing.T) {
 	client.freeze(old)
 	client.elect(1, 4)
 	started := time.Now()
-	result, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
+	result, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
 	elapsed := time.Since(started)
 	if err != nil || result == nil || elapsed > 500*time.Millisecond {
 		t.Fatalf("follower read after the hinted leader froze: result=%+v err=%v elapsed=%s", result, err, elapsed)
@@ -100,7 +100,7 @@ func TestLeaderRequestHedgesPastAFrozenHintedLeader(t *testing.T) {
 	// Later leader requests start from the new leader and never wait.
 	for range 5 {
 		started := time.Now()
-		if _, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil); err != nil || time.Since(started) > 100*time.Millisecond {
+		if _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil); err != nil || time.Since(started) > 100*time.Millisecond {
 			t.Fatalf("later follower read err=%v elapsed=%s", err, time.Since(started))
 		}
 	}
@@ -120,7 +120,7 @@ func TestLeaderRequestMovesOnceTheElectionEnds(t *testing.T) {
 	elected := time.AfterFunc(election, func() { client.elect(1, 4) })
 	defer elected.Stop()
 	started := time.Now()
-	result, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
+	result, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
 	elapsed := time.Since(started)
 	// The sweep interval backs off to at most 16 hedge delays (320 ms).
 	if err != nil || result == nil || elapsed < election || elapsed > election+time.Second {
@@ -144,7 +144,7 @@ func TestLeaderRequestAcrossALeaderlessTermMovesWhenElected(t *testing.T) {
 	elected := time.AfterFunc(election, func() { client.elect(1, 5) })
 	defer elected.Stop()
 	started := time.Now()
-	result, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
+	result, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
 	elapsed := time.Since(started)
 	if err != nil || result == nil || elapsed < election || elapsed > election+time.Second {
 		t.Fatalf("read across a leaderless term: result=%+v err=%v elapsed=%s", result, err, elapsed)
@@ -161,7 +161,7 @@ func TestLeaderRequestHedgeNeverRegressesTheHint(t *testing.T) {
 	client.mu.Lock()
 	client.barrierDelay = 80 * time.Millisecond
 	client.mu.Unlock()
-	if _, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil); err != nil {
+	if _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil); err != nil {
 		t.Fatal(err)
 	}
 	endpoint, state, ok := executor.leaderHints.lookup(client.route)
@@ -181,7 +181,7 @@ func TestLeaderRequestWithoutANewLeaderStillWaitsForTheElection(t *testing.T) {
 	client.freeze(client.leader)
 	// The others moved to a higher term but have elected no one yet.
 	client.elect(0, 4)
-	_, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
+	_, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil)
 	if !errors.Is(err, ErrReplicatedLeader) {
 		t.Fatalf("leaderless err=%v, want the documented retryable ErrReplicatedLeader", err)
 	}
@@ -349,7 +349,7 @@ func TestLeaderHedgeRespectsShorterCallerDeadline(t *testing.T) {
 	client.elect(1, 4)
 	ctx, cancel := context.WithTimeout(followerReadContext(t), 2*time.Second)
 	defer cancel()
-	result, _, err := executor.QuerySQLDirect(ctx, client.route, followerReadTestRequest(client.route), nil)
+	result, err := executor.QuerySQLDirect(ctx, client.route, followerReadTestRequest(client.route), nil)
 	if err != nil || result == nil || ctx.Err() != nil {
 		t.Fatalf("read failed after election: %v, caller: %v", err, ctx.Err())
 	}

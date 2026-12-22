@@ -356,10 +356,14 @@ func doRemoteReplicatedCallMeasured(ctx context.Context, client ReplicatedRoundT
 	if err != nil {
 		return nil, err
 	}
-	if hasStmtCtx {
-		return semanticReplyFromWireInto(response, &sc.ws.rpcReply, &sc.ws.sqlDecode)
+	var maxRows uint64
+	if call.SQL != nil {
+		maxRows = call.SQL.MaxRows
 	}
-	return semanticReplyFromWire(response)
+	if hasStmtCtx {
+		return semanticReplyFromWireInto(response, maxRows, &sc.ws.rpcReply, &sc.ws.sqlDecode)
+	}
+	return semanticReplyFromWireInto(response, maxRows, nil, nil)
 }
 
 func semanticCallToWire(call *shardservice.ReplicatedCall) (*shardservice.ReplicatedRequest, error) {
@@ -408,12 +412,11 @@ func semanticCallToWireIntoBuf(call *shardservice.ReplicatedCall, dst *shardserv
 	return nil
 }
 
-func semanticReplyFromWire(response *shardservice.ReplicatedResponse) (*shardservice.ReplicatedReply, error) {
-	return semanticReplyFromWireInto(response, nil, nil)
-}
-
+// semanticReplyFromWireInto decodes the reply to a request that asked for at
+// most maxRows rows, any number when zero.
 func semanticReplyFromWireInto(
 	response *shardservice.ReplicatedResponse,
+	maxRows uint64,
 	dstReply *shardservice.ReplicatedReply,
 	decodeWS *shardservice.ResponseDecodeWorkspace,
 ) (*shardservice.ReplicatedReply, error) {
@@ -430,9 +433,9 @@ func semanticReplyFromWireInto(
 	if response.Kind != shardservice.ReplicatedQueryResult {
 		return reply, nil
 	}
-	result, err := shardservice.DecodeReplicatedSQLResponseInto(response.Value, decodeWS)
+	result, err := shardservice.DecodeReplicatedSQLResponseUpTo(response.Value, maxRows, decodeWS)
 	if err != nil ||
-		(result.Kind != shardservice.ResponseRows && result.Kind != shardservice.ResponseError) {
+		!result.Kind.AnswersRead() {
 		return nil, ErrReplicatedRoute
 	}
 	reply.SQL = result

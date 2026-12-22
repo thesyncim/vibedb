@@ -328,12 +328,16 @@ type conn struct {
 	pointKeyEnds   []int
 	pointKeys      []string
 	fileRange      query.FileRangeSource
-	matchKeys      []string
-	insertSeeds    []seedDocument
-	insertKeyRaw   []byte
-	insertSeen     map[string]struct{}
-	insertStream   insertSelectStream
-	ingestSort     ingestSorter
+	// columns, set for one execution, takes the rows of a plain projection of
+	// stored rows as columns instead of result cells; streamed reports it did.
+	columns      query.ColumnSink
+	streamed     bool
+	matchKeys    []string
+	insertSeeds  []seedDocument
+	insertKeyRaw []byte
+	insertSeen   map[string]struct{}
+	insertStream insertSelectStream
+	ingestSort   ingestSorter
 	// returningStream is a streamed statement's RETURNING remainder, handed
 	// to the rows that the statement's caller builds next.
 	returningStream  *insertReturning

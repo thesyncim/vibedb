@@ -31,7 +31,7 @@ func TestSlowQueryObserverFiresOnlyAtOrAboveThreshold(t *testing.T) {
 	// Slow read at threshold must emit with metadata.
 	e.observeSlowQuery("read", "SELECT * FROM t", 12*time.Millisecond, &Result{
 		ShardsFanned: 3,
-		Rows:         [][]shardservice.Cell{{}, {}},
+		Rows:         rowsOfJSON([][]shardservice.Cell{{}, {}}),
 	}, nil)
 
 	// Slow failed write must also emit with error preserved.

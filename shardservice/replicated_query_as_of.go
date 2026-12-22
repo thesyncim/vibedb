@@ -83,6 +83,14 @@ func executeFencedSQLBudgetAsOf(
 	defer prepared.Close()
 	cursor := &frame.cursor
 	defer cursor.Close()
+	if !semanticDirect && !req.PrimaryKeyRead.present() {
+		encoded, err := encodeSQLReadInto(ctx, frame.encodedBuf, prepared, runtimeArgs(req.Params), cursor, budget.resultBytes, flag)
+		if err != nil {
+			return fencedSQLResult{}, err
+		}
+		frame.encodedBuf = encoded
+		return fencedSQLResult{encoded: encoded}, nil
+	}
 	if req.PrimaryKeyRead.present() {
 		err = prepared.QueryCandidateKeysInto(ctx, runtimeArgs(req.Params), req.PrimaryKeyRead.PrimaryPaths, req.PrimaryKeyRead.Keys, cursor)
 	} else {
@@ -98,8 +106,8 @@ func executeFencedSQLBudgetAsOf(
 			sem, matErr := materializeSQLReadCursorDirect(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag, frame.directSQL)
 			return fencedSQLResult{semantic: sem}, matErr
 		}
-		sem, typed, matErr := materializeSQLReadCursor(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
-		return fencedSQLResult{semantic: sem, typed: typed}, matErr
+		sem, matErr := materializeSQLReadCursor(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
+		return fencedSQLResult{semantic: sem}, matErr
 	}
 	encoded, encErr := encodeSQLReadCursorInto(frame.encodedBuf, cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
 	if encErr == nil {
