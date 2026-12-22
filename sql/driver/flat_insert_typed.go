@@ -1,0 +1,486 @@
+package driver
+
+import (
+	"strconv"
+
+	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibejson/x/scanner"
+)
+
+const maxInlineFlatInsertFields = 16
+
+type flatInsertField struct {
+	key         string
+	ordinal     int // >= 0: insert.Columns[ordinal]; -1: omitted static default
+	staticJSON  []byte
+	hasSchema   bool
+	schemaTypes store.SchemaType
+	typedKind   typedColumnKind
+	keyClean    bool
+}
+
+// FlatInsertPlan caches the compiled single-pass encoding and validation plan
+// for one flat INSERT statement so callers can reuse its storage across
+// statements without allocating. One FlatInsertPlan serves one statement at a
+// time; call Reset before reusing it for another statement.
+type FlatInsertPlan struct {
+	compiled bool
+	ok       bool
+	fields   []flatInsertField
+	inline   [maxInlineFlatInsertFields]flatInsertField
+}
+
+// Reset clears p so it can be reused for another INSERT statement while
+// keeping its inline storage.
+func (p *FlatInsertPlan) Reset() {
+	if p == nil {
+		return
+	}
+	p.compiled, p.ok = false, false
+	p.fields = nil
+}
+
+// PrepareFlatInto encodes a VALUES row with an explicit column list into dst,
+// applying defaults, typed-column checks, schema validation, and CHECK
+// constraints. It returns the updated dst buffer and the prepared row slice.
+//
+// When the statement and row fit the direct path, canonical JSON encoding,
+// static defaults, typed integer range checks, and top-level schema checks run
+// in one pass without parsing the JSON back. Any other case falls back to
+// encoder.EncodeInto and Prepare, preserving identical errors and priority.
+func (r *InsertRows) PrepareFlatInto(
+	dst []byte,
+	encoder *FlatInsertEncoder,
+	plan *FlatInsertPlan,
+	row *sqlast.InsertRow,
+	args []any,
+	canonical bool,
+) ([]byte, []byte, error) {
+	if r != nil && encoder != nil && plan != nil && row != nil && len(row.Exprs) == 0 && !r.triggers && r.meta != nil && (encoder.meta == nil || r.meta == encoder.meta) {
+		if out, doc, ok := encoder.encodePreparedFlat(dst, plan, row, args, r.meta, r.schema, r.maxBytes); ok {
+			if err := r.checkConstraints(doc); err != nil {
+				return out, nil, err
+			}
+			return out, doc, nil
+		}
+	}
+	start := len(dst)
+	dst, err := encoder.EncodeInto(dst, row, args, r.maxBytes)
+	if err != nil {
+		return dst[:start], nil, err
+	}
+	doc, err := r.Prepare(dst[start:len(dst):len(dst)], canonical)
+	if err != nil {
+		return dst, nil, err
+	}
+	return dst, doc, nil
+}
+
+// encodePreparedFlat writes row in canonical JSON order while enforcing
+// omitted static defaults, typed integer widths, and top-level schema types.
+// Returning ok=false leaves dst at its original length so the caller falls
+// back to the standard path without altering any error behavior.
+func (e *FlatInsertEncoder) encodePreparedFlat(
+	dst []byte,
+	plan *FlatInsertPlan,
+	row *sqlast.InsertRow,
+	args []any,
+	meta *tableMeta,
+	schema *store.Schema,
+	maxBytes int,
+) ([]byte, []byte, bool) {
+	if maxBytes < 0 || e.insert == nil || len(e.insert.Columns) != len(row.Values) {
+		return dst, nil, false
+	}
+	if !plan.compiled {
+		e.compileDirectPlan(plan, meta, schema)
+	}
+	if !plan.ok {
+		return dst, nil, false
+	}
+	start := len(dst)
+	dst = append(dst, '{')
+	for i := range plan.fields {
+		f := &plan.fields[i]
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		if f.keyClean {
+			dst = append(dst, '"')
+			dst = append(dst, f.key...)
+			dst = append(dst, '"', ':')
+		} else {
+			dst = appendJSONString(dst, f.key)
+			dst = append(dst, ':')
+		}
+		if f.ordinal < 0 {
+			dst = append(dst, f.staticJSON...)
+			continue
+		}
+		var ok bool
+		if dst, ok = appendFlatTypedValue(dst, &row.Values[f.ordinal], args, f); !ok {
+			return dst[:start], nil, false
+		}
+	}
+	dst = append(dst, '}')
+	if len(dst)-start > maxBytes {
+		return dst[:start], nil, false
+	}
+	return dst, dst[start:len(dst):len(dst)], true
+}
+
+func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableMeta, schema *store.Schema) {
+	plan.compiled = true
+	plan.ok = false
+	if meta == nil || e.insert == nil || e.insert.Source != nil {
+		return
+	}
+	if len(e.insert.Columns) == 0 || hasJSONColumns(meta) || hasArrayColumns(meta) || hasGeneratedColumns(meta) {
+		return
+	}
+	if schema != nil {
+		if root := schema.RootType(); root != 0 && root&store.SchemaObject == 0 {
+			return
+		}
+	} else if meta.Schema != nil && meta.Schema.Root != 0 && store.SchemaType(meta.Schema.Root)&store.SchemaObject == 0 {
+		return
+	}
+	cc := meta.compiledConstraintsFor()
+	if cc == nil || cc.triggers {
+		return
+	}
+	// Reject non-integer typed columns (dates, timestamps, UUIDs, bytea, vectors).
+	for i := range cc.typed {
+		if cc.typed[i].kind < typedInt2 {
+			return
+		}
+	}
+	nCols := len(e.insert.Columns)
+	total := nCols
+	for i := range cc.defaults {
+		df := &cc.defaults[i]
+		present := false
+		for j := range nCols {
+			col := e.insert.Columns[j]
+			if col == nil || len(col.Segments) != 1 || col.Segments[0].IsIndex {
+				return
+			}
+			if col.Segments[0].Key == df.key {
+				present = true
+				break
+			}
+		}
+		if present {
+			if df.identity != "" {
+				// Identity columns require OVERRIDING checks in the full path.
+				return
+			}
+			continue
+		}
+		if df.staticJSON == nil || df.identity != "" || df.isIdentitySeqDefault {
+			return
+		}
+		total++
+	}
+	if total <= maxInlineFlatInsertFields {
+		plan.fields = plan.inline[:0]
+	} else {
+		plan.fields = make([]flatInsertField, 0, total)
+	}
+	// Add explicit columns, rejecting duplicates.
+	for i := range nCols {
+		col := e.insert.Columns[i]
+		if col == nil || len(col.Segments) != 1 || col.Segments[0].IsIndex {
+			return
+		}
+		key := col.Segments[0].Key
+		for j := range plan.fields {
+			if plan.fields[j].key == key {
+				return
+			}
+		}
+		var tk typedColumnKind
+		for j := range cc.typed {
+			if cc.typed[j].key == key {
+				tk = cc.typed[j].kind
+				break
+			}
+		}
+		plan.fields = append(plan.fields, flatInsertField{
+			key:       key,
+			ordinal:   i,
+			typedKind: tk,
+			keyClean:  isCleanJSONString(key),
+		})
+	}
+	// Merge omitted static defaults.
+	for i := range cc.defaults {
+		df := &cc.defaults[i]
+		present := false
+		for j := range nCols {
+			if e.insert.Columns[j].Segments[0].Key == df.key {
+				present = true
+				break
+			}
+		}
+		if present {
+			continue
+		}
+		for j := range cc.typed {
+			if cc.typed[j].key == df.key {
+				// Verify static default fits the typed integer column via fallback.
+				return
+			}
+		}
+		plan.fields = append(plan.fields, flatInsertField{
+			key:        df.key,
+			ordinal:    -1,
+			staticJSON: df.staticJSON,
+			keyClean:   isCleanJSONString(df.key),
+		})
+	}
+	// Attach top-level schema constraints from the authoritative compiled
+	// store.Schema when present, else from meta.Schema entries that carry a
+	// non-zero type mask (CompileClusterTableConstraints stores Types=0).
+	attach := func(path string, types store.SchemaType, required bool) bool {
+		key, ok := unescapeTopLevelPointerKey(path)
+		if !ok {
+			return false
+		}
+		idx := -1
+		for j := range plan.fields {
+			if plan.fields[j].key == key {
+				idx = j
+				break
+			}
+		}
+		if idx < 0 {
+			return !required
+		}
+		f := &plan.fields[idx]
+		if f.ordinal < 0 {
+			return staticJSONMatchesSchema(f.staticJSON, types)
+		}
+		if !f.hasSchema {
+			f.hasSchema = true
+			f.schemaTypes = types
+		} else {
+			f.schemaTypes &= types
+		}
+		return true
+	}
+	if schema != nil {
+		for i := 0; ; i++ {
+			sf, ok := schema.FieldAt(i)
+			if !ok {
+				break
+			}
+			if !attach(sf.Path, sf.Types, sf.Required) {
+				return
+			}
+		}
+	} else if meta.Schema != nil {
+		for i := range meta.Schema.Fields {
+			sf := &meta.Schema.Fields[i]
+			if sf.Types == 0 && !sf.Required {
+				continue
+			}
+			if !attach(sf.Path, store.SchemaType(sf.Types), sf.Required) {
+				return
+			}
+		}
+	}
+	// Sort in canonical UTF-8 key order (matches InsertFlatLayout.Compile and
+	// vibejson.AppendCanonicalize).
+	for i := 1; i < len(plan.fields); i++ {
+		cur := plan.fields[i]
+		j := i - 1
+		for j >= 0 && plan.fields[j].key > cur.key {
+			plan.fields[j+1] = plan.fields[j]
+			j--
+		}
+		plan.fields[j+1] = cur
+	}
+	plan.ok = true
+}
+
+func isCleanJSONString(s string) bool {
+	raw := byteview.Bytes(s)
+	return scanner.IndexHTMLStringSpecial(raw, 0) == len(raw)
+}
+
+func staticJSONMatchesSchema(raw []byte, types store.SchemaType) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	switch raw[0] {
+	case 'n':
+		return types&store.SchemaNull != 0
+	case 't', 'f':
+		return types&store.SchemaBool != 0
+	case '"':
+		return types&store.SchemaString != 0
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		if types&store.SchemaNumber != 0 {
+			return true
+		}
+		if types&store.SchemaInteger != 0 {
+			_, ok := parseCanonicalPlainInt(raw)
+			return ok
+		}
+		return false
+	}
+	return false
+}
+
+// appendFlatTypedValue validates op against f's typed integer width and schema
+// type and appends its canonical JSON spelling to dst. Any non-trivial case
+// returns ok=false so the caller takes the full EncodeInto + Prepare path.
+func appendFlatTypedValue(dst []byte, op *sqlast.Operand, args []any, f *flatInsertField) ([]byte, bool) {
+	switch op.Kind {
+	case sqlast.OperandNull:
+		if f.hasSchema && f.schemaTypes&store.SchemaNull == 0 {
+			return dst, false
+		}
+		return append(dst, "null"...), true
+	case sqlast.OperandBool:
+		if f.hasSchema && f.schemaTypes&store.SchemaBool == 0 {
+			return dst, false
+		}
+		if op.Bool {
+			return append(dst, "true"...), true
+		}
+		return append(dst, "false"...), true
+	case sqlast.OperandString:
+		if op.Text == "null" || f.typedKind != typedNone {
+			return dst, false
+		}
+		if f.hasSchema && f.schemaTypes&store.SchemaString == 0 {
+			return dst, false
+		}
+		if !isCleanJSONString(op.Text) {
+			return dst, false
+		}
+		dst = append(dst, '"')
+		dst = append(dst, op.Text...)
+		return append(dst, '"'), true
+	case sqlast.OperandNumber:
+		raw := byteview.Bytes(op.Text)
+		v, ok := parseCanonicalPlainInt(raw)
+		if !ok {
+			return dst, false
+		}
+		if !typedIntFits(f.typedKind, v) {
+			return dst, false
+		}
+		if f.hasSchema && f.schemaTypes&(store.SchemaNumber|store.SchemaInteger) == 0 {
+			return dst, false
+		}
+		return append(dst, op.Text...), true
+	case sqlast.OperandParam:
+		if op.Ordinal >= len(args) {
+			return dst, false
+		}
+		switch v := args[op.Ordinal].(type) {
+		case nil:
+			if f.hasSchema && f.schemaTypes&store.SchemaNull == 0 {
+				return dst, false
+			}
+			return append(dst, "null"...), true
+		case bool:
+			if f.hasSchema && f.schemaTypes&store.SchemaBool == 0 {
+				return dst, false
+			}
+			if v {
+				return append(dst, "true"...), true
+			}
+			return append(dst, "false"...), true
+		case int:
+			if !typedIntFits(f.typedKind, int64(v)) {
+				return dst, false
+			}
+			if f.hasSchema && f.schemaTypes&(store.SchemaNumber|store.SchemaInteger) == 0 {
+				return dst, false
+			}
+			return strconv.AppendInt(dst, int64(v), 10), true
+		case int64:
+			if !typedIntFits(f.typedKind, v) {
+				return dst, false
+			}
+			if f.hasSchema && f.schemaTypes&(store.SchemaNumber|store.SchemaInteger) == 0 {
+				return dst, false
+			}
+			return strconv.AppendInt(dst, v, 10), true
+		case int32:
+			if !typedIntFits(f.typedKind, int64(v)) {
+				return dst, false
+			}
+			if f.hasSchema && f.schemaTypes&(store.SchemaNumber|store.SchemaInteger) == 0 {
+				return dst, false
+			}
+			return strconv.AppendInt(dst, int64(v), 10), true
+		case int16:
+			if !typedIntFits(f.typedKind, int64(v)) {
+				return dst, false
+			}
+			if f.hasSchema && f.schemaTypes&(store.SchemaNumber|store.SchemaInteger) == 0 {
+				return dst, false
+			}
+			return strconv.AppendInt(dst, int64(v), 10), true
+		case int8:
+			if !typedIntFits(f.typedKind, int64(v)) {
+				return dst, false
+			}
+			if f.hasSchema && f.schemaTypes&(store.SchemaNumber|store.SchemaInteger) == 0 {
+				return dst, false
+			}
+			return strconv.AppendInt(dst, int64(v), 10), true
+		case string:
+			if f.typedKind != typedNone {
+				return dst, false
+			}
+			if f.hasSchema && f.schemaTypes&store.SchemaString == 0 {
+				return dst, false
+			}
+			if !isCleanJSONString(v) {
+				return dst, false
+			}
+			dst = append(dst, '"')
+			dst = append(dst, v...)
+			return append(dst, '"'), true
+		}
+	}
+	return dst, false
+}
+
+func typedIntFits(kind typedColumnKind, v int64) bool {
+	switch kind {
+	case typedInt2:
+		return v >= -32768 && v <= 32767
+	case typedInt4:
+		return v >= -2147483648 && v <= 2147483647
+	default:
+		return true
+	}
+}
+
+// parseCanonicalPlainInt parses a canonical JSON integer that fits int64,
+// rejecting leading zeros, "-0", fractions, and exponents.
+func parseCanonicalPlainInt(src []byte) (int64, bool) {
+	if len(src) == 0 {
+		return 0, false
+	}
+	if src[0] == '-' {
+		if len(src) == 1 || src[1] == '0' {
+			return 0, false
+		}
+	} else if src[0] == '0' {
+		if len(src) == 1 {
+			return 0, true
+		}
+		return 0, false
+	}
+	return parsePlainJSONInt(src)
+}

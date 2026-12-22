@@ -296,6 +296,14 @@ func (s *Schema) Definition() SchemaDefinition {
 	return definition
 }
 
+// RootType returns the compiled root type mask (zero if s is nil).
+func (s *Schema) RootType() SchemaType {
+	if s == nil {
+		return 0
+	}
+	return s.root
+}
+
 // ValidateIndex checks an already-built document index. Success is
 // allocation-free; failures return a typed SchemaViolationError.
 func (s *Schema) ValidateIndex(index vibejson.Index) error {

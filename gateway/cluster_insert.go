@@ -37,6 +37,7 @@ type clusterInsert struct {
 
 	doc, key []byte // arenas
 	layout   query.InsertFlatLayout
+	flat     driver.FlatInsertPlan
 	tape     []vibejson.IndexEntry
 
 	write   stmt.Write
@@ -57,6 +58,7 @@ func (w *clusterInsert) release() {
 	w.keys, w.refused = nil, nil
 	clear(w.docs)
 	w.docs, w.ends, w.doc, w.key = w.docs[:0], w.ends[:0], w.doc[:0], w.key[:0]
+	w.flat.Reset()
 	w.table.release(maxPooledInsertBytes)
 	w.upsert.Release(maxPooledInsertBytes)
 	clear(w.txn.tables)
@@ -113,19 +115,17 @@ func (w *clusterInsert) prepareValues(
 				return ErrPlanParameters
 			}
 			doc, err = dml.Document(row.Values[0], args)
-		case image != nil:
-			doc, err = encoder.EncodeInto(image.buf[:0], row, args, maxDocBytes)
-			image.buf = doc[:0]
-		default:
-			start := len(w.doc)
-			if w.doc, err = encoder.EncodeInto(w.doc, row, args, maxDocBytes); err == nil {
-				doc = w.doc[start:len(w.doc):len(w.doc)]
+			if err == nil {
+				doc, err = rows.Prepare(doc, canonical)
 			}
+		case image != nil:
+			var buf []byte
+			buf, doc, err = rows.PrepareFlatInto(image.buf[:0], &encoder, &w.flat, row, args, canonical)
+			image.buf = buf[:0]
+		default:
+			w.doc, doc, err = rows.PrepareFlatInto(w.doc, &encoder, &w.flat, row, args, canonical)
 		}
 		if err != nil {
-			return err
-		}
-		if doc, err = rows.Prepare(doc, canonical); err != nil {
 			if !rows.Refused() {
 				return err
 			}
