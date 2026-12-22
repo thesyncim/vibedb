@@ -238,20 +238,32 @@ func TestReplicasApplyingOneLogAgree(t *testing.T) {
 		return replication.Mutation{Kind: kind, Key: key, Value: value, Times: times}
 	}
 	early, late := timesAt("2001-06-01T00:00:00Z"), timesAt("2101-06-01T00:00:00Z")
+	remove := func(id string) replication.Mutation {
+		return replication.Mutation{Kind: replication.MutationDelete, Key: testReplicatedApplyKey(t, a.db, []byte(`{"id":"`+id+`"}`))}
+	}
+	type mutations = []replication.Mutation
 	entries := []struct {
-		mutation replication.Mutation
-		want     uint32
+		mutations mutations
+		want      uint32
 	}{
 		// Still due when written in 2001; long past for both replicas' clocks.
-		{put(replication.MutationPut, early, `{"id":"a","due":"2002-01-01T00:00:00Z"}`), replicatedstate.ResultApplied},
-		{put(replication.MutationPut, late, `{"id":"b","due":"2100-01-01T00:00:00Z"}`), 0},
-		{put(replication.MutationPut, nil, `{"id":"c","due":"2100-01-01T00:00:00Z"}`), replicatedstate.ResultInvalidDocument},
-		{put(replication.MutationPutConflict, early, `{"id":"a"}`), replicatedstate.ResultApplied},
-		{replication.Mutation{Kind: replication.MutationDelete, Key: testReplicatedApplyKey(t, a.db, []byte(`{"id":"a"}`))}, replicatedstate.ResultApplied},
+		{mutations{put(replication.MutationPut, early, `{"id":"a","due":"2002-01-01T00:00:00Z"}`)}, replicatedstate.ResultApplied},
+		{mutations{put(replication.MutationPut, late, `{"id":"b","due":"2100-01-01T00:00:00Z"}`)}, 0},
+		{mutations{put(replication.MutationPut, nil, `{"id":"c","due":"2100-01-01T00:00:00Z"}`)}, replicatedstate.ResultInvalidDocument},
+		{mutations{put(replication.MutationPutConflict, early, `{"id":"a"}`)}, replicatedstate.ResultApplied},
+		{mutations{remove("a")}, replicatedstate.ResultApplied},
+		// Every row is judged by its own times, also when it replaces an
+		// earlier write of its key in the entry.
+		{mutations{
+			remove("z"),
+			put(replication.MutationPut, late, `{"id":"d","due":"2002-01-01T00:00:00Z"}`),
+			put(replication.MutationPut, late, `{"id":"e","due":"2102-01-01T00:00:00Z"}`),
+			put(replication.MutationPut, early, `{"id":"d","due":"2002-01-01T00:00:00Z"}`),
+		}, replicatedstate.ResultApplied},
 	}
 	for i, entry := range entries {
 		index := uint64(i + 3)
-		command := testReplicatedApplyCommand(a.base, epoch, uint64(i+2), entry.mutation)
+		command := testReplicatedApplyCommand(a.base, epoch, uint64(i+2), entry.mutations...)
 		x, err := a.claim.ApplyNormal(testReplicatedApplyMeta(index), command)
 		if err != nil {
 			t.Fatal(err)
@@ -269,7 +281,7 @@ func TestReplicasApplyingOneLogAgree(t *testing.T) {
 			t.Fatalf("entry %d: results %d and %d, want %d", i, got, other, entry.want)
 		}
 		if i == 3 {
-			raw, found, err := b.db.connector.db.tables["docs"].collection.AppendRaw(nil, entry.mutation.Key)
+			raw, found, err := b.db.connector.db.tables["docs"].collection.AppendRaw(nil, entry.mutations[0].Key)
 			if err != nil || !found || !slices.Contains(splitJSONStrings(raw), "2001-06-01") {
 				t.Fatalf("'today' was not the entry's day: %s %v", raw, err)
 			}
