@@ -231,7 +231,7 @@ type Encoder struct {
 	invested     int // catalog bytes the reader keeps from this column
 	jsonBuf      []byte
 	numbers      numberStrings
-	symbols      symbolCoder
+	symbols      *symbolCoder
 }
 
 // NewEncoder returns an encoder for batches of columns columns.

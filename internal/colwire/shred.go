@@ -145,7 +145,7 @@ func (e *Encoder) appendJSON(dst []byte, b *colBuilder) []byte {
 		}
 		// Sections compress in both forms; compare like with like. Without
 		// LZ4, a sample tells whether the text can come out smaller.
-		if !e.opts.LZ4 && size < e.symbols.train(t.data) {
+		if !e.opts.LZ4 && size < e.estimateSection(t.data) {
 			t.backoff = 0
 			return dst
 		}
