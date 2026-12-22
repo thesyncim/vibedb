@@ -2556,8 +2556,8 @@ func TestConcurrentPrimaryScratchIsFixedAndLargeInputFallsBack(t *testing.T) {
 	options.InlineValueBytes = storeio.CommonPrimaryLeafMaxExtentBytes
 	fixture := openConcurrentPrimaryTestFixture(t, 256, options)
 	pool := fixture.collection.primaryConcurrentContexts
-	if pool == nil || pool.rawLimit != primaryConcurrentRawScratchLimit {
-		t.Fatalf("concurrent raw scratch limit = %v, want %d", pool, primaryConcurrentRawScratchLimit)
+	if pool == nil || pool.rawLimit != ordinaryValueBytes {
+		t.Fatalf("concurrent raw scratch limit = %v, want %d", pool, ordinaryValueBytes)
 	}
 	before := fixture.collection.Stats()
 	if before.ConcurrentPrimaryScratchBytes == 0 {
@@ -2565,7 +2565,7 @@ func TestConcurrentPrimaryScratchIsFixedAndLargeInputFallsBack(t *testing.T) {
 	}
 
 	key := []byte(fixture.keys[0])
-	src := []byte(strings.Repeat(" ", primaryConcurrentRawScratchLimit+1) +
+	src := []byte(strings.Repeat(" ", ordinaryValueBytes+1) +
 		`{"bounded":true}`)
 	want := canonicalConcurrentPrimaryValue(t, src)
 	created, err := fixture.collection.Put(key, src)

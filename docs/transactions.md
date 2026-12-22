@@ -240,8 +240,8 @@ with an error instead of being applied.
 Before the commit record is written, `COMMIT` checks free disk space. The
 estimate is the space each new row takes in its table: twice its bytes
 plus a slot for a row stored inline, or whole pages for a document over
-the table's inline limit (512 bytes by default, so a 600-byte document
-takes a 4 KiB page). It subtracts the space the copy gives back as it
+the table's inline limit (3,964 bytes by default, what fits one 4 KiB page,
+so a 4,000-byte document takes two pages unless it compresses into one). It subtracts the space the copy gives back as it
 goes. If the space is not there, `COMMIT` returns an error wrapping
 `ENOSPC` and the transaction rolls back, with nothing written to any
 table.
