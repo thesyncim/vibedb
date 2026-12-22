@@ -75,7 +75,7 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 		}
 	}
 	localFilters, fullyFiltered := coordinatorLocalSourceFiltersWithStatus(prepared.statement.Select, args)
-	all := &plan{generation: snap.Generation()}
+	all := &plan{generation: snap.Generation(), apart: true}
 	var description strings.Builder
 	description.WriteString("CoordinatorQuery (shared SQL engine; bounded source materialization)")
 	var joinPlanPtr *queryplanner.JoinTreePlan
