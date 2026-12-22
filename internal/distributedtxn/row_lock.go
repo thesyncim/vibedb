@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sys/cpu"
+
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
 
@@ -817,20 +819,56 @@ type memRowLockWaiter struct {
 	wake     chan struct{}
 }
 
-type memRowLockTable struct {
+const (
+	memRowLockShardCount = 16
+	memRowLockShardMask  = memRowLockShardCount - 1
+)
+
+func hashLockKeyBytes(k []byte) int {
+	var h uint32 = 2166136261
+	for _, b := range k {
+		h ^= uint32(b)
+		h *= 16777619
+	}
+	return int(h & memRowLockShardMask)
+}
+
+func hashLockKeyString(k string) int {
+	var h uint32 = 2166136261
+	for i := range len(k) {
+		h ^= uint32(k[i])
+		h *= 16777619
+	}
+	return int(h & memRowLockShardMask)
+}
+
+type memRowLockShard struct {
 	mu        sync.Mutex
-	active    atomic.Int64
 	slots     map[string]*memRowLockSlot
-	ownerKeys map[uint64]map[string]struct{}
+	ownerKeys map[uint64][]string // flat slice per txn: avoids per-txn map header/bucket GC load
+	_         cpu.CacheLinePad
+}
+
+type memRowLockTable struct {
+	active atomic.Int64
+	_      cpu.CacheLinePad
+	shards [memRowLockShardCount]memRowLockShard
+
+	// waitMu guards wait-for edges for deadlock detection (rare contended path).
+	// Lock order: ascending shard.mu, then waitMu.
+	waitMu    sync.Mutex
 	waitingOn map[uint64]map[uint64]struct{}
 }
 
 func newMemRowLockTable() *memRowLockTable {
-	return &memRowLockTable{
-		slots:     make(map[string]*memRowLockSlot),
-		ownerKeys: make(map[uint64]map[string]struct{}),
+	t := &memRowLockTable{
 		waitingOn: make(map[uint64]map[uint64]struct{}),
 	}
+	for i := range t.shards {
+		t.shards[i].slots = make(map[string]*memRowLockSlot)
+		t.shards[i].ownerKeys = make(map[uint64][]string)
+	}
+	return t
 }
 
 func memOwnerOlder(tsA hlc.Timestamp, idA uint64, tsB hlc.Timestamp, idB uint64) bool {
@@ -840,7 +878,36 @@ func memOwnerOlder(tsA hlc.Timestamp, idA uint64, tsB hlc.Timestamp, idB uint64)
 	return idA < idB
 }
 
-func (t *memRowLockTable) reapSlotLocked(key string, slot *memRowLockSlot, now time.Time) bool {
+func (sh *memRowLockShard) removeOwnerKeyLocked(txnID uint64, key string) {
+	keys := sh.ownerKeys[txnID]
+	for i, k := range keys {
+		if k != key {
+			continue
+		}
+		last := len(keys) - 1
+		keys[i] = keys[last]
+		keys[last] = ""
+		keys = keys[:last]
+		if len(keys) == 0 {
+			delete(sh.ownerKeys, txnID)
+		} else {
+			sh.ownerKeys[txnID] = keys
+		}
+		return
+	}
+}
+
+func (sh *memRowLockShard) addOwnerKeyLocked(txnID uint64, key string) {
+	keys := sh.ownerKeys[txnID]
+	for _, k := range keys {
+		if k == key {
+			return
+		}
+	}
+	sh.ownerKeys[txnID] = append(keys, key)
+}
+
+func (t *memRowLockTable) reapSlotLocked(sh *memRowLockShard, key string, slot *memRowLockSlot, now time.Time) bool {
 	if slot == nil {
 		return true
 	}
@@ -848,12 +915,7 @@ func (t *memRowLockTable) reapSlotLocked(key string, slot *memRowLockSlot, now t
 	removed := false
 	for _, h := range slot.holders {
 		if !h.expires.IsZero() && !now.Before(h.expires) {
-			if okm := t.ownerKeys[h.txnID]; okm != nil {
-				delete(okm, key)
-				if len(okm) == 0 {
-					delete(t.ownerKeys, h.txnID)
-				}
-			}
+			sh.removeOwnerKeyLocked(h.txnID, key)
 			removed = true
 			continue
 		}
@@ -865,8 +927,8 @@ func (t *memRowLockTable) reapSlotLocked(key string, slot *memRowLockSlot, now t
 		t.wakeSlotWaitersLocked(slot)
 	}
 	if len(slot.holders) == 0 && len(slot.waiters) == 0 {
-		delete(t.slots, key)
-		t.active.Store(int64(len(t.slots)))
+		delete(sh.slots, key)
+		t.active.Add(-1)
 		return true
 	}
 	return false
@@ -893,22 +955,49 @@ func (t *memRowLockTable) slotConflictLocked(slot *memRowLockSlot, txnID uint64,
 	return false, memRowLockHolder{}
 }
 
-func (t *memRowLockTable) wouldCycleLocked(waiter uint64, blocker uint64) bool {
+func (t *memRowLockTable) wouldCycleWaitLocked(waiter uint64, blocker uint64) bool {
 	if waiter == blocker {
 		return true
 	}
-	visited := make(map[uint64]struct{}, 8)
-	stack := []uint64{blocker}
+	var visitedBuf [16]uint64
+	visitedLen := 0
+	var visitedMap map[uint64]struct{}
+	var stackBuf [16]uint64
+	stack := stackBuf[:1]
+	stack[0] = blocker
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		if cur == waiter {
 			return true
 		}
-		if _, seen := visited[cur]; seen {
-			continue
+		if visitedMap != nil {
+			if _, seen := visitedMap[cur]; seen {
+				continue
+			}
+			visitedMap[cur] = struct{}{}
+		} else {
+			seen := false
+			for i := range visitedLen {
+				if visitedBuf[i] == cur {
+					seen = true
+					break
+				}
+			}
+			if seen {
+				continue
+			}
+			if visitedLen < len(visitedBuf) {
+				visitedBuf[visitedLen] = cur
+				visitedLen++
+			} else {
+				visitedMap = make(map[uint64]struct{}, 32)
+				for i := range visitedLen {
+					visitedMap[visitedBuf[i]] = struct{}{}
+				}
+				visitedMap[cur] = struct{}{}
+			}
 		}
-		visited[cur] = struct{}{}
 		for next := range t.waitingOn[cur] {
 			stack = append(stack, next)
 		}
@@ -916,11 +1005,12 @@ func (t *memRowLockTable) wouldCycleLocked(waiter uint64, blocker uint64) bool {
 	return false
 }
 
-func (t *memRowLockTable) grantKeyLocked(key string, txnID uint64, ownerTS hlc.Timestamp, strength RowLockStrength, expires time.Time) {
-	slot := t.slots[key]
+func (t *memRowLockTable) grantKeyLocked(sh *memRowLockShard, key string, txnID uint64, ownerTS hlc.Timestamp, strength RowLockStrength, expires time.Time) {
+	slot := sh.slots[key]
 	if slot == nil {
 		slot = &memRowLockSlot{}
-		t.slots[key] = slot
+		sh.slots[key] = slot
+		t.active.Add(1)
 	}
 	for i := range slot.holders {
 		if slot.holders[i].txnID == txnID {
@@ -937,30 +1027,54 @@ func (t *memRowLockTable) grantKeyLocked(key string, txnID uint64, ownerTS hlc.T
 		strength: strength,
 		expires:  expires,
 	})
-	okm := t.ownerKeys[txnID]
-	if okm == nil {
-		okm = make(map[string]struct{}, 4)
-		t.ownerKeys[txnID] = okm
+	sh.addOwnerKeyLocked(txnID, key)
+}
+
+func (t *memRowLockTable) txnHasAnyLock(txnID uint64) bool {
+	for i := range t.shards {
+		sh := &t.shards[i]
+		sh.mu.Lock()
+		has := len(sh.ownerKeys[txnID]) > 0
+		sh.mu.Unlock()
+		if has {
+			return true
+		}
 	}
-	okm[key] = struct{}{}
-	t.active.Store(int64(len(t.slots)))
+	return false
+}
+
+func (t *memRowLockTable) lockShards(mask uint16) {
+	for i := range memRowLockShardCount {
+		if mask&(1<<uint(i)) != 0 {
+			t.shards[i].mu.Lock()
+		}
+	}
+}
+
+func (t *memRowLockTable) unlockShards(mask uint16) {
+	for i := memRowLockShardCount - 1; i >= 0; i-- {
+		if mask&(1<<uint(i)) != 0 {
+			t.shards[i].mu.Unlock()
+		}
+	}
 }
 
 func (s *MemoryParticipantStore) getOrCreateLockTable(g *memoryGroupStore) *memRowLockTable {
-	g.mu.Lock()
-	if g.locks == nil {
-		g.locks = newMemRowLockTable()
+	if lt := g.locks.Load(); lt != nil {
+		return lt
 	}
-	lt := g.locks
-	g.mu.Unlock()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if lt := g.locks.Load(); lt != nil {
+		return lt
+	}
+	lt := newMemRowLockTable()
+	g.locks.Store(lt)
 	return lt
 }
 
 func (s *MemoryParticipantStore) getLockTable(g *memoryGroupStore) *memRowLockTable {
-	g.mu.RLock()
-	lt := g.locks
-	g.mu.RUnlock()
-	return lt
+	return g.locks.Load()
 }
 
 // AcquireRowLocks implements ParticipantRowLocker on MemoryParticipantStore.
@@ -984,51 +1098,81 @@ func (s *MemoryParticipantStore) AcquireRowLocks(
 	g := s.getOrCreateGroup(groupID)
 	lt := s.getOrCreateLockTable(g)
 
-	// Deduplicate and canonicalize keys while preserving original index map.
-	type keyRef struct {
-		key     string
-		origIdx int
-	}
-	refs := make([]keyRef, len(req.Keys))
-	for i, k := range req.Keys {
-		refs[i] = keyRef{key: string(k), origIdx: i}
-	}
-	slices.SortFunc(refs, func(a, b keyRef) int {
-		if a.key < b.key {
-			return -1
+	var (
+		uniqueKeys []string
+		singleKey  [1]string
+		shardMask  uint16
+	)
+	if len(req.Keys) == 1 {
+		singleKey[0] = string(req.Keys[0])
+		uniqueKeys = singleKey[:]
+		shardMask = 1 << uint(hashLockKeyBytes(req.Keys[0]))
+	} else {
+		// Deduplicate and canonicalize keys while computing touched shard mask.
+		uniqueKeys = make([]string, len(req.Keys))
+		for i, k := range req.Keys {
+			uniqueKeys[i] = string(k)
+			shardMask |= 1 << uint(hashLockKeyBytes(k))
 		}
-		if a.key > b.key {
-			return 1
+		slices.Sort(uniqueKeys)
+		out := 1
+		for i := 1; i < len(uniqueKeys); i++ {
+			if uniqueKeys[i] != uniqueKeys[out-1] {
+				uniqueKeys[out] = uniqueKeys[i]
+				out++
+			}
 		}
-		return a.origIdx - b.origIdx
-	})
-	uniqueKeys := make([]string, 0, len(refs))
-	for i := range refs {
-		if i == 0 || refs[i].key != refs[i-1].key {
-			uniqueKeys = append(uniqueKeys, refs[i].key)
-		}
+		uniqueKeys = uniqueKeys[:out]
 	}
 
 	bitmapBytes := (len(req.Keys) + 7) / 8
 	bitmap := make([]byte, bitmapBytes)
 
 	if req.WaitMode == RowLockWaitSkipLocked {
-		lt.mu.Lock()
+		lt.lockShards(shardMask)
 		now := time.Now()
 		expires := now.Add(leaseTTL)
+		if len(uniqueKeys) == 1 {
+			k := uniqueKeys[0]
+			sh := &lt.shards[hashLockKeyString(k)]
+			slot := sh.slots[k]
+			lt.reapSlotLocked(sh, k, slot, now)
+			slot = sh.slots[k]
+			conflict, _ := lt.slotConflictLocked(slot, txnID, req.Strength)
+			count := 0
+			if !conflict {
+				lt.grantKeyLocked(sh, k, txnID, ownerTS, req.Strength, expires)
+				count = 1
+			}
+			lt.unlockShards(shardMask)
+			if count == 1 {
+				for i := range req.Keys {
+					bitmap[i>>3] |= 1 << (uint(i) & 7)
+				}
+				count = len(req.Keys)
+			}
+			return RowLockResult{
+				OwnerActive:   true,
+				Term:          1,
+				KeyCount:      len(req.Keys),
+				AcquiredCount: count,
+				AcquiredMask:  bitmap,
+			}, nil
+		}
 		acquiredSet := make(map[string]struct{}, len(uniqueKeys))
 		for _, k := range uniqueKeys {
-			slot := lt.slots[k]
-			lt.reapSlotLocked(k, slot, now)
-			slot = lt.slots[k]
+			sh := &lt.shards[hashLockKeyString(k)]
+			slot := sh.slots[k]
+			lt.reapSlotLocked(sh, k, slot, now)
+			slot = sh.slots[k]
 			conflict, _ := lt.slotConflictLocked(slot, txnID, req.Strength)
 			if conflict {
 				continue
 			}
-			lt.grantKeyLocked(k, txnID, ownerTS, req.Strength, expires)
+			lt.grantKeyLocked(sh, k, txnID, ownerTS, req.Strength, expires)
 			acquiredSet[k] = struct{}{}
 		}
-		lt.mu.Unlock()
+		lt.unlockShards(shardMask)
 		count := 0
 		for i, k := range req.Keys {
 			if _, ok := acquiredSet[string(k)]; ok {
@@ -1054,20 +1198,23 @@ func (s *MemoryParticipantStore) AcquireRowLocks(
 	}
 
 	for {
-		lt.mu.Lock()
+		lt.lockShards(shardMask)
 		now := time.Now()
 		expires := now.Add(leaseTTL)
 
 		var (
-			conflictKey     string
-			conflictSlot    *memRowLockSlot
-			conflictHolders []memRowLockHolder
-			earliestExpiry  time.Time
+			conflictKey      string
+			conflictShardIdx int
+			conflictFound    bool
+			conflictHolders  []memRowLockHolder
+			earliestExpiry   time.Time
 		)
 		for _, k := range uniqueKeys {
-			slot := lt.slots[k]
-			lt.reapSlotLocked(k, slot, now)
-			slot = lt.slots[k]
+			si := hashLockKeyString(k)
+			sh := &lt.shards[si]
+			slot := sh.slots[k]
+			lt.reapSlotLocked(sh, k, slot, now)
+			slot = sh.slots[k]
 			if slot == nil {
 				continue
 			}
@@ -1076,7 +1223,8 @@ func (s *MemoryParticipantStore) AcquireRowLocks(
 				continue
 			}
 			conflictKey = k
-			conflictSlot = slot
+			conflictShardIdx = si
+			conflictFound = true
 			for _, h := range slot.holders {
 				if h.txnID == txnID {
 					continue
@@ -1091,11 +1239,12 @@ func (s *MemoryParticipantStore) AcquireRowLocks(
 			break
 		}
 
-		if conflictSlot == nil {
+		if !conflictFound {
 			for _, k := range uniqueKeys {
-				lt.grantKeyLocked(k, txnID, ownerTS, req.Strength, expires)
+				sh := &lt.shards[hashLockKeyString(k)]
+				lt.grantKeyLocked(sh, k, txnID, ownerTS, req.Strength, expires)
 			}
-			lt.mu.Unlock()
+			lt.unlockShards(shardMask)
 			for i := range req.Keys {
 				bitmap[i>>3] |= 1 << (uint(i) & 7)
 			}
@@ -1109,43 +1258,59 @@ func (s *MemoryParticipantStore) AcquireRowLocks(
 		}
 
 		if req.WaitMode == RowLockWaitNoWait {
-			lt.mu.Unlock()
+			lt.unlockShards(shardMask)
 			if len(conflictHolders) != 0 {
 				return RowLockResult{}, &RowLockHolderError{Local: conflictHolders[0].txnID, Err: ErrRowLocked}
 			}
 			return RowLockResult{}, ErrRowLocked
 		}
 
+		lt.unlockShards(shardMask)
+
 		// Local cycle check + cross-shard Wait-Die when requester already holds locks.
-		hasPrior := req.HasPriorLocks || len(lt.ownerKeys[txnID]) > 0
+		hasPrior := req.HasPriorLocks || lt.txnHasAnyLock(txnID)
+		lt.waitMu.Lock()
 		for _, h := range conflictHolders {
-			if lt.wouldCycleLocked(txnID, h.txnID) {
-				lt.mu.Unlock()
+			if lt.wouldCycleWaitLocked(txnID, h.txnID) {
+				lt.waitMu.Unlock()
 				return RowLockResult{}, ErrDeadlockDetected
 			}
 			if hasPrior && !memOwnerOlder(ownerTS, txnID, h.ownerTS, h.txnID) {
-				lt.mu.Unlock()
+				lt.waitMu.Unlock()
 				return RowLockResult{}, ErrDeadlockDetected
 			}
 		}
+		lt.waitMu.Unlock()
 
-		// Register waiter and wait-for edges.
+		// Re-lock conflict shard and register waiter (lock order: shard.mu, then waitMu).
+		cSh := &lt.shards[conflictShardIdx]
+		cSh.mu.Lock()
+		curSlot := cSh.slots[conflictKey]
+		stillConflict, _ := lt.slotConflictLocked(curSlot, txnID, req.Strength)
+		if !stillConflict || curSlot == nil {
+			cSh.mu.Unlock()
+			continue
+		}
 		w := &memRowLockWaiter{
 			txnID:    txnID,
 			ownerTS:  ownerTS,
 			strength: req.Strength,
 			wake:     make(chan struct{}, 1),
 		}
-		conflictSlot.waiters = append(conflictSlot.waiters, w)
+		curSlot.waiters = append(curSlot.waiters, w)
+		lt.waitMu.Lock()
 		edges := lt.waitingOn[txnID]
 		if edges == nil {
 			edges = make(map[uint64]struct{}, len(conflictHolders))
 			lt.waitingOn[txnID] = edges
 		}
-		for _, h := range conflictHolders {
-			edges[h.txnID] = struct{}{}
+		for _, h := range curSlot.holders {
+			if h.txnID != txnID && h.strength.ConflictsWith(req.Strength) {
+				edges[h.txnID] = struct{}{}
+			}
 		}
-		lt.mu.Unlock()
+		lt.waitMu.Unlock()
+		cSh.mu.Unlock()
 
 		waitUntil := deadline
 		if !earliestExpiry.IsZero() && (waitUntil.IsZero() || earliestExpiry.Before(waitUntil)) {
@@ -1181,8 +1346,8 @@ func (s *MemoryParticipantStore) AcquireRowLocks(
 		}
 
 		// Cleanup waiter registration.
-		lt.mu.Lock()
-		if curSlot := lt.slots[conflictKey]; curSlot != nil {
+		cSh.mu.Lock()
+		if curSlot = cSh.slots[conflictKey]; curSlot != nil {
 			for i, cand := range curSlot.waiters {
 				if cand == w {
 					curSlot.waiters = append(curSlot.waiters[:i], curSlot.waiters[i+1:]...)
@@ -1190,12 +1355,14 @@ func (s *MemoryParticipantStore) AcquireRowLocks(
 				}
 			}
 			if len(curSlot.holders) == 0 && len(curSlot.waiters) == 0 {
-				delete(lt.slots, conflictKey)
-				lt.active.Store(int64(len(lt.slots)))
+				delete(cSh.slots, conflictKey)
+				lt.active.Add(-1)
 			}
 		}
+		lt.waitMu.Lock()
 		delete(lt.waitingOn, txnID)
-		lt.mu.Unlock()
+		lt.waitMu.Unlock()
+		cSh.mu.Unlock()
 
 		if waitErr != nil {
 			if errors.Is(waitErr, context.DeadlineExceeded) && ctx.Err() == nil {
@@ -1216,49 +1383,74 @@ func (s *MemoryParticipantStore) ReleaseRowLocks(_ context.Context, groupID uint
 	if lt == nil || lt.active.Load() == 0 {
 		return nil
 	}
-	lt.mu.Lock()
-	defer lt.mu.Unlock()
 	if len(keys) == 0 {
-		lt.releaseAllLocked(txnID)
+		for i := range lt.shards {
+			sh := &lt.shards[i]
+			sh.mu.Lock()
+			lt.releaseShardAllLocked(sh, txnID)
+			sh.mu.Unlock()
+		}
 		return nil
 	}
-	okm := lt.ownerKeys[txnID]
+	if len(keys) == 1 {
+		ks := string(keys[0])
+		sh := &lt.shards[hashLockKeyBytes(keys[0])]
+		sh.mu.Lock()
+		lt.releaseShardKeyLocked(sh, txnID, ks)
+		sh.mu.Unlock()
+		return nil
+	}
+	var shardMask uint16
+	for _, k := range keys {
+		shardMask |= 1 << uint(hashLockKeyBytes(k))
+	}
+	lt.lockShards(shardMask)
 	for _, k := range keys {
 		ks := string(k)
-		slot := lt.slots[ks]
-		if slot != nil {
-			n := 0
-			for _, h := range slot.holders {
-				if h.txnID == txnID {
-					continue
-				}
-				slot.holders[n] = h
-				n++
-			}
-			slot.holders = slot.holders[:n]
-			lt.wakeSlotWaitersLocked(slot)
-			if len(slot.holders) == 0 && len(slot.waiters) == 0 {
-				delete(lt.slots, ks)
-			}
-		}
-		if okm != nil {
-			delete(okm, ks)
-		}
+		sh := &lt.shards[hashLockKeyBytes(k)]
+		lt.releaseShardKeyLocked(sh, txnID, ks)
 	}
-	if okm != nil && len(okm) == 0 {
-		delete(lt.ownerKeys, txnID)
-	}
-	lt.active.Store(int64(len(lt.slots)))
+	lt.unlockShards(shardMask)
 	return nil
 }
 
-func (t *memRowLockTable) releaseAllLocked(txnID uint64) {
-	okm := t.ownerKeys[txnID]
-	if len(okm) == 0 {
+func (t *memRowLockTable) releaseShardKeyLocked(sh *memRowLockShard, txnID uint64, ks string) {
+	slot := sh.slots[ks]
+	if slot != nil {
+		n := 0
+		for _, h := range slot.holders {
+			if h.txnID == txnID {
+				continue
+			}
+			slot.holders[n] = h
+			n++
+		}
+		slot.holders = slot.holders[:n]
+		t.wakeSlotWaitersLocked(slot)
+		if len(slot.holders) == 0 && len(slot.waiters) == 0 {
+			delete(sh.slots, ks)
+			t.active.Add(-1)
+		}
+	}
+	sh.removeOwnerKeyLocked(txnID, ks)
+}
+
+func (t *memRowLockTable) releaseAll(txnID uint64) {
+	for i := range t.shards {
+		sh := &t.shards[i]
+		sh.mu.Lock()
+		t.releaseShardAllLocked(sh, txnID)
+		sh.mu.Unlock()
+	}
+}
+
+func (t *memRowLockTable) releaseShardAllLocked(sh *memRowLockShard, txnID uint64) {
+	keys := sh.ownerKeys[txnID]
+	if len(keys) == 0 {
 		return
 	}
-	for ks := range okm {
-		slot := t.slots[ks]
+	for _, ks := range keys {
+		slot := sh.slots[ks]
 		if slot == nil {
 			continue
 		}
@@ -1273,11 +1465,11 @@ func (t *memRowLockTable) releaseAllLocked(txnID uint64) {
 		slot.holders = slot.holders[:n]
 		t.wakeSlotWaitersLocked(slot)
 		if len(slot.holders) == 0 && len(slot.waiters) == 0 {
-			delete(t.slots, ks)
+			delete(sh.slots, ks)
+			t.active.Add(-1)
 		}
 	}
-	delete(t.ownerKeys, txnID)
-	t.active.Store(int64(len(t.slots)))
+	delete(sh.ownerKeys, txnID)
 }
 
 // RenewRowLocks implements ParticipantRowLocker on MemoryParticipantStore.
@@ -1293,28 +1485,39 @@ func (s *MemoryParticipantStore) RenewRowLocks(_ context.Context, groupID uint64
 	if leaseTTL <= 0 {
 		leaseTTL = DefaultRowLockLeaseTTL
 	}
-	lt.mu.Lock()
-	defer lt.mu.Unlock()
-	okm := lt.ownerKeys[txnID]
-	if len(okm) == 0 {
-		return false, nil
-	}
 	now := time.Now()
 	expires := now.Add(leaseTTL)
 	active := false
-	for ks := range okm {
-		slot := lt.slots[ks]
-		lt.reapSlotLocked(ks, slot, now)
-		slot = lt.slots[ks]
-		if slot == nil {
+	for i := range lt.shards {
+		sh := &lt.shards[i]
+		sh.mu.Lock()
+		keys := sh.ownerKeys[txnID]
+		if len(keys) == 0 {
+			sh.mu.Unlock()
 			continue
 		}
-		for i := range slot.holders {
-			if slot.holders[i].txnID == txnID {
-				slot.holders[i].expires = expires
-				active = true
+		// Copy slice length safely since reapSlotLocked may swap-remove expired keys.
+		for idx := 0; idx < len(keys); {
+			ks := keys[idx]
+			slot := sh.slots[ks]
+			before := len(sh.ownerKeys[txnID])
+			lt.reapSlotLocked(sh, ks, slot, now)
+			keys = sh.ownerKeys[txnID]
+			if len(keys) < before {
+				continue
 			}
+			slot = sh.slots[ks]
+			if slot != nil {
+				for j := range slot.holders {
+					if slot.holders[j].txnID == txnID {
+						slot.holders[j].expires = expires
+						active = true
+					}
+				}
+			}
+			idx++
 		}
+		sh.mu.Unlock()
 	}
 	return active, nil
 }
@@ -1329,16 +1532,21 @@ func (s *MemoryParticipantStore) VerifyRowLocks(_ context.Context, groupID uint6
 	if lt == nil {
 		return RowLockResult{KeyCount: len(keys)}, nil
 	}
-	lt.mu.Lock()
-	defer lt.mu.Unlock()
+	var shardMask uint16
+	for _, k := range keys {
+		shardMask |= 1 << uint(hashLockKeyBytes(k))
+	}
+	lt.lockShards(shardMask)
 	now := time.Now()
 	bitmap := make([]byte, (len(keys)+7)/8)
 	count := 0
+	ownerActive := false
 	for i, k := range keys {
 		ks := string(k)
-		slot := lt.slots[ks]
-		lt.reapSlotLocked(ks, slot, now)
-		slot = lt.slots[ks]
+		sh := &lt.shards[hashLockKeyBytes(k)]
+		slot := sh.slots[ks]
+		lt.reapSlotLocked(sh, ks, slot, now)
+		slot = sh.slots[ks]
 		if slot == nil {
 			continue
 		}
@@ -1346,12 +1554,17 @@ func (s *MemoryParticipantStore) VerifyRowLocks(_ context.Context, groupID uint6
 			if h.txnID == txnID {
 				bitmap[i>>3] |= 1 << (uint(i) & 7)
 				count++
+				ownerActive = true
 				break
 			}
 		}
 	}
+	lt.unlockShards(shardMask)
+	if !ownerActive {
+		ownerActive = lt.txnHasAnyLock(txnID)
+	}
 	return RowLockResult{
-		OwnerActive:   len(lt.ownerKeys[txnID]) > 0,
+		OwnerActive:   ownerActive,
 		Term:          1,
 		KeyCount:      len(keys),
 		AcquiredCount: count,
@@ -1589,23 +1802,30 @@ func (s *MemoryParticipantStore) gateMemoryRowLocks(ctx context.Context, groupID
 	if lt == nil || lt.active.Load() == 0 {
 		return nil
 	}
+	var shardMask uint16
+	for i := range intents {
+		shardMask |= 1 << uint(hashLockKeyBytes(intents[i].Key))
+	}
 	for {
-		lt.mu.Lock()
+		lt.lockShards(shardMask)
 		now := time.Now()
 		var (
-			conflictKey     string
-			conflictSlot    *memRowLockSlot
-			conflictHolders []memRowLockHolder
-			earliestExpiry  time.Time
+			conflictKey      string
+			conflictShardIdx int
+			conflictFound    bool
+			conflictHolders  []memRowLockHolder
+			earliestExpiry   time.Time
 		)
 		for i := range intents {
+			si := hashLockKeyBytes(intents[i].Key)
+			sh := &lt.shards[si]
 			ks := string(intents[i].Key)
-			slot := lt.slots[ks]
+			slot := sh.slots[ks]
 			if slot == nil {
 				continue
 			}
-			lt.reapSlotLocked(ks, slot, now)
-			slot = lt.slots[ks]
+			lt.reapSlotLocked(sh, ks, slot, now)
+			slot = sh.slots[ks]
 			if slot == nil {
 				continue
 			}
@@ -1614,7 +1834,8 @@ func (s *MemoryParticipantStore) gateMemoryRowLocks(ctx context.Context, groupID
 				continue
 			}
 			conflictKey = ks
-			conflictSlot = slot
+			conflictShardIdx = si
+			conflictFound = true
 			for _, h := range slot.holders {
 				if h.txnID == txnID {
 					continue
@@ -1626,20 +1847,31 @@ func (s *MemoryParticipantStore) gateMemoryRowLocks(ctx context.Context, groupID
 			}
 			break
 		}
-		if conflictSlot == nil {
-			lt.mu.Unlock()
+		lt.unlockShards(shardMask)
+		if !conflictFound {
 			return nil
 		}
-		hasPrior := len(lt.ownerKeys[txnID]) > 0
+		hasPrior := lt.txnHasAnyLock(txnID)
+		lt.waitMu.Lock()
 		for _, h := range conflictHolders {
-			if txnID != 0 && lt.wouldCycleLocked(txnID, h.txnID) {
-				lt.mu.Unlock()
+			if txnID != 0 && lt.wouldCycleWaitLocked(txnID, h.txnID) {
+				lt.waitMu.Unlock()
 				return ErrDeadlockDetected
 			}
 			if hasPrior && !memOwnerOlder(ownerTS, txnID, h.ownerTS, h.txnID) {
-				lt.mu.Unlock()
+				lt.waitMu.Unlock()
 				return ErrDeadlockDetected
 			}
+		}
+		lt.waitMu.Unlock()
+
+		cSh := &lt.shards[conflictShardIdx]
+		cSh.mu.Lock()
+		curSlot := cSh.slots[conflictKey]
+		stillConflict, _ := lt.slotConflictLocked(curSlot, txnID, RowLockStrengthUpdate)
+		if !stillConflict || curSlot == nil {
+			cSh.mu.Unlock()
+			continue
 		}
 		w := &memRowLockWaiter{
 			txnID:    txnID,
@@ -1647,18 +1879,22 @@ func (s *MemoryParticipantStore) gateMemoryRowLocks(ctx context.Context, groupID
 			strength: RowLockStrengthUpdate,
 			wake:     make(chan struct{}, 1),
 		}
-		conflictSlot.waiters = append(conflictSlot.waiters, w)
+		curSlot.waiters = append(curSlot.waiters, w)
 		if txnID != 0 {
+			lt.waitMu.Lock()
 			edges := lt.waitingOn[txnID]
 			if edges == nil {
 				edges = make(map[uint64]struct{}, len(conflictHolders))
 				lt.waitingOn[txnID] = edges
 			}
-			for _, h := range conflictHolders {
-				edges[h.txnID] = struct{}{}
+			for _, h := range curSlot.holders {
+				if h.txnID != txnID {
+					edges[h.txnID] = struct{}{}
+				}
 			}
+			lt.waitMu.Unlock()
 		}
-		lt.mu.Unlock()
+		cSh.mu.Unlock()
 
 		var waitErr error
 		if !earliestExpiry.IsZero() {
@@ -1681,8 +1917,8 @@ func (s *MemoryParticipantStore) gateMemoryRowLocks(ctx context.Context, groupID
 			}
 		}
 
-		lt.mu.Lock()
-		if curSlot := lt.slots[conflictKey]; curSlot != nil {
+		cSh.mu.Lock()
+		if curSlot = cSh.slots[conflictKey]; curSlot != nil {
 			for i, cand := range curSlot.waiters {
 				if cand == w {
 					curSlot.waiters = append(curSlot.waiters[:i], curSlot.waiters[i+1:]...)
@@ -1690,14 +1926,16 @@ func (s *MemoryParticipantStore) gateMemoryRowLocks(ctx context.Context, groupID
 				}
 			}
 			if len(curSlot.holders) == 0 && len(curSlot.waiters) == 0 {
-				delete(lt.slots, conflictKey)
-				lt.active.Store(int64(len(lt.slots)))
+				delete(cSh.slots, conflictKey)
+				lt.active.Add(-1)
 			}
 		}
 		if txnID != 0 {
+			lt.waitMu.Lock()
 			delete(lt.waitingOn, txnID)
+			lt.waitMu.Unlock()
 		}
-		lt.mu.Unlock()
+		cSh.mu.Unlock()
 
 		if waitErr != nil {
 			if errors.Is(waitErr, context.DeadlineExceeded) {
