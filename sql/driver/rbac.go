@@ -685,7 +685,8 @@ func addRBACRequirement(reqs []rbacRequirement, table string, priv sqlast.TableP
 //
 // Every table that a query of the statement reads, in any clause, needs
 // SELECT. The one exception is the reference by which the statement's own
-// WHERE and RETURNING name the target: the write privilege covers it.
+// WHERE and RETURNING name the target: it needs SELECT only when the
+// statement reads a column of it, as in PostgreSQL.
 func populateStatementRBAC(s *stmt, tree *sqlast.Statement) {
 	if tree == nil {
 		return
@@ -724,12 +725,10 @@ func populateStatementRBAC(s *stmt, tree *sqlast.Statement) {
 					priv |= sqlast.PrivUpdate
 				case sqlast.MergeActionDelete:
 					priv |= sqlast.PrivDelete
+				default:
+					// PostgreSQL asks for SELECT when a clause does nothing.
+					priv |= sqlast.PrivSelect
 				}
-			}
-			if priv == 0 {
-				// MERGE with only DO NOTHING clauses still scans the target
-				// table to evaluate ON (and RETURNING if present).
-				priv = sqlast.PrivSelect
 			}
 			s.rbacChecks = addRBACRequirement(s.rbacChecks, m.TargetTable, priv)
 			s.rbacChecks = addRBACRequirement(s.rbacChecks, m.SourceTable, sqlast.PrivSelect)
@@ -767,7 +766,10 @@ func populateStatementRBAC(s *stmt, tree *sqlast.Statement) {
 		s.rbacSuperuser = true
 		s.rbacAction = tree.Kind.String()
 	}
-	_ = sqlast.WalkStatementSelects(tree, func(q *sqlast.SelectStmt) error {
+	if target != "" && sqlast.ReadsTarget(tree) {
+		s.rbacChecks = addRBACRequirement(s.rbacChecks, target, sqlast.PrivSelect)
+	}
+	if err := sqlast.WalkStatementSelects(tree, func(q *sqlast.SelectStmt) error {
 		covered := q == own[0] || q == own[1]
 		for i := range q.From {
 			ref := &q.From[i]
@@ -781,7 +783,11 @@ func populateStatementRBAC(s *stmt, tree *sqlast.Statement) {
 			s.rbacChecks = addRBACRequirement(s.rbacChecks, ref.Name, sqlast.PrivSelect)
 		}
 		return nil
-	})
+	}); err != nil {
+		// The statement may read a table that was not found.
+		s.rbacSuperuser = true
+		s.rbacAction = "an expression without a privilege check"
+	}
 }
 
 // --- Execution of RBAC statements --------------------------------------------

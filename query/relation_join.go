@@ -43,6 +43,7 @@ type statementRelationJoin struct {
 	buildI64     []int64
 	buildIntOnly bool
 	matched      []uint32
+	keepPairs    bool // the stage leaves its result as pairs, see joinedPairs
 	pairLeft     []int32
 	pairRight    []int32
 	keyKinds     []uint8
@@ -86,6 +87,7 @@ type relationJoinExecPlan struct {
 type relationJoinOperand struct {
 	ref        *sqlast.TableRef
 	physical   bool
+	batched    bool // the table arrives as columns
 	captureKey bool
 	names      []string
 	offset     int
@@ -243,6 +245,7 @@ func requiresGeneralizedRelationJoin(tree *sqlast.SelectStmt) bool {
 func (s *Statement) prepareRelationJoin(
 	argBase int,
 	correlation *lateralPrepareFrame,
+	tableColumns map[string][]string,
 ) error {
 	if len(s.tree.From) <= 1 {
 		return nil
@@ -269,6 +272,10 @@ func (s *Statement) prepareRelationJoin(
 		switch ref.Kind {
 		case sqlast.RelationTable:
 			op.physical = true
+			if op.names, op.batched = tableColumns[ref.Name]; op.batched {
+				op.columns = len(op.names)
+				break
+			}
 			op.names = []string{"*"}
 			op.columns = 1
 			op.query = Select(Path(""))
@@ -336,7 +343,7 @@ func (s *Statement) prepareRelationJoin(
 		}
 		columns += op.columns
 		source := &j.sources[i]
-		source.physical = op.physical
+		source.physical = op.physical && !op.batched
 		source.names = op.names
 		source.schema = schema
 		source.offset = op.offset
@@ -642,7 +649,7 @@ func (j *statementRelationJoin) prepareExpr(expr *sqlast.Expr, stage *relationJo
 			return err
 		}
 	}
-	if expr.Kind == sqlast.ExprContains && expr.Value.Kind != sqlast.OperandParam {
+	if expr.Kind == sqlast.ExprContains && expr.Value.Kind == sqlast.OperandJSON {
 		needle, err := vibejson.ContainsIndex(byteview.Bytes(expr.Value.Text))
 		if err != nil {
 			return fmt.Errorf("query: invalid ON containment operand: %w", err)
@@ -738,6 +745,9 @@ func (j *statementRelationJoin) materializeOperand(
 	op.active = 0
 	if err := cancellationError(parent.Options.Cancel); err != nil {
 		return err
+	}
+	if op.batched {
+		return op.loadBatches(src, frame, parent.Options.Cancel)
 	}
 	if op.fn != nil {
 		if err := op.fn.fill(owner, nil, args, frame, parent.Options.Cancel, "FROM function relation"); err != nil {
@@ -905,7 +915,7 @@ func (j *statementRelationJoin) runStage(
 	if err != nil {
 		return 0, 0, buildRows, buildRight, hashed, err
 	}
-	charge = relationSpoolRetainedBytes(pairs, stage.outputColumns, payload)
+	charge = relationSpoolRetainedBytes(pairs, j.copiedColumns(stage), payload)
 	if charge == math.MaxInt64 {
 		return 0, 0, buildRows, buildRight, hashed, &IntermediateBudgetError{
 			Resource: "generalized join relation",
@@ -920,9 +930,19 @@ func (j *statementRelationJoin) runStage(
 		frame.intermediate.release(charge)
 		return 0, 0, buildRows, buildRight, hashed, err
 	}
-	if err := out.begin(pairs, stage.outputColumns, payload); err != nil {
+	if j.keepPairs {
+		err = out.beginPairs(
+			j, stage, left, right, pairs, payload, relationJoinPairBytes(baseBytes, pairs), pairLimit,
+		)
+	} else {
+		err = out.begin(pairs, stage.outputColumns, payload)
+	}
+	if err != nil {
 		frame.intermediate.release(charge)
 		return 0, 0, buildRows, buildRight, hashed, err
+	}
+	if j.keepPairs && j.copiedColumns(stage) == 0 {
+		return charge, pairs, buildRows, buildRight, hashed, nil
 	}
 	for row := 0; row < pairs; row++ {
 		if err := cancellationCheckpoint(options.Cancel, row); err != nil {
@@ -1616,6 +1636,7 @@ func (j *statementRelationJoin) walkStage(
 	j.pairRight = j.pairRight[:0]
 	pairs := 0
 	hasUsing := len(stage.using) != 0 && payload != nil
+	copied := j.copiedColumns(stage)
 	hasResidual := stage.ref.On != nil && stage.ref.On.Expr != nil && stage.ref.On.Residual
 	var page *MultiOuterPage
 	if j.multiPages != nil && (stage.ref.Join == sqlast.JoinLeft || stage.ref.Join == sqlast.JoinRight || stage.ref.Join == sqlast.JoinFull) {
@@ -1648,7 +1669,7 @@ func (j *statementRelationJoin) walkStage(
 			}
 		}
 		if intermediateLimit >= 0 {
-			charge := relationSpoolRetainedBytes(next, stage.outputColumns, nextPayload)
+			charge := relationSpoolRetainedBytes(next, copied, nextPayload)
 			required := saturatedBytes(intermediateUsed, charge)
 			if charge == math.MaxInt64 || required > intermediateLimit {
 				return &IntermediateBudgetError{
@@ -2041,6 +2062,9 @@ func (j *statementRelationJoin) writePair(
 	left, right, out *relationSpool,
 	row, lrow, rrow int,
 ) error {
+	if j.keepPairs {
+		return j.writeUsing(stage, left, right, out, row, lrow, rrow)
+	}
 	if len(stage.leftOutOffsets) != 0 {
 		for column, dst := range stage.leftOutOffsets {
 			if lrow < 0 {
@@ -2072,6 +2096,15 @@ func (j *statementRelationJoin) writePair(
 			out.columns[stage.rightOffset+column][row] = right.columns[column][rrow]
 		}
 	}
+	return j.writeUsing(stage, left, right, out, row, lrow, rrow)
+}
+
+// writeUsing writes the merged USING columns of one pair.
+func (j *statementRelationJoin) writeUsing(
+	stage *relationJoinStage,
+	left, right, out *relationSpool,
+	row, lrow, rrow int,
+) error {
 	for i := range stage.using {
 		value, err := j.usingValue(stage, left, right, i, lrow, rrow)
 		if err != nil {
@@ -2306,7 +2339,7 @@ func (j *statementRelationJoin) evalJoinExpr(
 			break
 		}
 		var needle vibejson.Index
-		if expr.Value.Kind == sqlast.OperandParam {
+		if expr.Value.Kind != sqlast.OperandJSON {
 			lit, known, err := j.joinOperand(expr.Value, args)
 			if err != nil {
 				return triFalse, err

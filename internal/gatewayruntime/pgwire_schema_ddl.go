@@ -42,6 +42,9 @@ type gatewaySchemaDDLRuntime struct {
 	refresh   func(context.Context) error
 	logf      func(string, ...any)
 	jobs      schemaJobs
+	// recovery finishes the changes that statements leave open. It is nil until
+	// the node serves.
+	recovery *schemaRecovery
 }
 
 type gatewaySchemaDDLBuilder interface {
@@ -799,11 +802,28 @@ func (r *gatewaySchemaDDLRuntime) releaseOrphanedDrains(ctx context.Context) err
 				return len(session.Name()) > len(prefix) && session.Name()[:len(prefix)] == prefix
 			})
 			if named {
-				releaseErr = errors.Join(releaseErr, r.releaseAbandonedDrain(ctx, operation, descriptor.Group))
+				releaseErr = errors.Join(releaseErr, r.releaseOrphanedDrain(ctx, operation, descriptor))
 			}
 		}
 	}
 	return releaseErr
+}
+
+// releaseOrphanedDrain releases the drain unless a statement of this gateway
+// has the table's lane: it then waits, and looks again whether the drain is
+// still an orphan.
+func (r *gatewaySchemaDDLRuntime) releaseOrphanedDrain(ctx context.Context, operation [32]byte,
+	descriptor gateway.ReplicatedShardDescriptor,
+) error {
+	lane, err := r.jobs.enter(ctx, descriptor.Distribution)
+	if err != nil {
+		return err
+	}
+	defer lane.leave()
+	if _, err = r.authority.ReadOperation(ctx, operation); !errors.Is(err, gateway.ErrReplicatedOperationMissing) {
+		return err
+	}
+	return r.releaseAbandonedDrain(ctx, operation, descriptor.Group)
 }
 
 // releaseCompletedSchemaGate reconciles the narrow crash cut where the target
@@ -881,11 +901,14 @@ func (r *gatewaySchemaDDLRuntime) releaseGate(ctx context.Context,
 	return errors.Join(releaseErr, session.RetireReleaseAndDestroy(ctx))
 }
 
-// Recover settles every nonterminal schema operation before PostgreSQL can
-// route through a stale catalog head. The replicated operation directory is
-// the bounded work list; an authenticated shard build receipt supplies the
-// exact retained SQL. Execute then revalidates all RF3 receipts and replays the
-// ordinary idempotent controller. There is no table scan or query-path branch.
+// Recover settles every nonterminal schema operation. It runs beside new
+// statements and takes the same lanes as they do; until a table's operation is
+// settled, its shards refuse the routes of the old catalog. One table that
+// can't be settled yet doesn't keep the others from being settled. The
+// replicated operation directory is the bounded work list; an authenticated
+// shard build receipt supplies the exact retained SQL. Execute then
+// revalidates all RF3 receipts and replays the ordinary idempotent controller.
+// There is no table scan or query-path branch.
 func (r *gatewaySchemaDDLRuntime) Recover(ctx context.Context) error {
 	if r == nil || ctx == nil {
 		return gateway.ErrSchemaRollout
@@ -894,18 +917,12 @@ func (r *gatewaySchemaDDLRuntime) Recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !r.jobs.startRecovery() {
-		return gateway.ErrSchemaRolloutConflict
+	drainErr := r.releaseOrphanedDrains(ctx)
+	if drainErr != nil {
+		drainErr = fmt.Errorf("release orphaned schema drains: %w", drainErr)
 	}
-	defer r.jobs.endRecovery()
-	if err := r.releaseOrphanedDrains(ctx); err != nil {
-		return fmt.Errorf("release orphaned schema drains: %w", err)
-	}
-	_, recoverErr := r.recoverPendingSchemaOperationsLocked(ctx, [32]byte{}, true)
-	if recoverErr != nil {
-		return recoverErr
-	}
-	return r.recoverRetainedTableDrop(ctx)
+	_, settleErr := r.recoverPendingSchemaOperationsLocked(ctx, [32]byte{}, false)
+	return errors.Join(drainErr, settleErr, r.recoverRetainedTableDrop(ctx))
 }
 
 func (r *gatewaySchemaDDLRuntime) recoverPendingSchemaOperationsLocked(
@@ -919,6 +936,7 @@ func (r *gatewaySchemaDDLRuntime) recoverPendingSchemaOperationsLocked(
 		return false, fmt.Errorf("read schema recovery directory: %w", err)
 	}
 	settled := false
+	var failed error
 	for _, operation := range operations {
 		if operation == skipOperation {
 			continue
@@ -941,38 +959,147 @@ func (r *gatewaySchemaDDLRuntime) recoverPendingSchemaOperationsLocked(
 			defer lane.leave()
 			return r.recoverPendingSchemaOperationsLocked(ctx, skipOperation, true)
 		}
-		current, readErr := r.authority.Read(ctx)
-		if readErr != nil {
-			return settled, fmt.Errorf("read schema recovery catalog: %w", readErr)
-		}
-		sql, findErr := r.recoverySQL(ctx, current.ReplicatedShardDescriptors(), operation)
-		if findErr != nil {
-			return settled, fmt.Errorf("recover schema operation %x: %w", operation, findErr)
-		}
-		table, resolveErr := gateway.ResolveReplicatedSchemaDDLTable(current, sql)
-		derived, operationErr := gatewaySchemaDDLOperation(current, table, sql)
-		_, legacyJournalErr := os.Stat(filepath.Join(r.journal, hex.EncodeToString(operation[:])))
-		legacyBound := legacyJournalErr == nil
-		if resolveErr != nil || operationErr != nil || table == "" || derived != operation && !legacyBound {
-			return settled, fmt.Errorf("recover schema operation %x SQL binding: %w",
-				operation, errors.Join(resolveErr, operationErr, legacyJournalErr, gateway.ErrSchemaRolloutConflict))
-		}
-		formattedSQL, uniqueIndexName, formatErr := gateway.FormatReplicatedSchemaDDLSQL(current, table, sql)
-		if formatErr != nil {
-			return settled, fmt.Errorf("format recovered schema operation %x: %w", operation, formatErr)
-		}
-		noOp, executeErr := r.executeSchemaRolloutLocked(ctx, formattedSQL, true)
-		if executeErr != nil {
-			return settled, fmt.Errorf("resume schema operation %x: %w", operation, executeErr)
-		}
-		if !noOp && uniqueIndexName != "" {
-			if completeErr := r.completeOnlineUniqueIndexLocked(ctx, table, uniqueIndexName, true); completeErr != nil {
-				return settled, fmt.Errorf("complete recovered unique index operation %x: %w", operation, completeErr)
+		settleErr := r.settleSchemaOperationLocked(ctx, operation)
+		if settleErr != nil && record.State == gateway.ReplicatedOperationPlanned && ctx.Err() == nil {
+			// No replica has acted on it yet, so it can be undone, and then it
+			// blocks nobody. Past that point it can only be finished.
+			if undoErr := r.undoPlannedOperationLocked(ctx, operation); undoErr != nil {
+				settleErr = errors.Join(settleErr, undoErr)
+			} else {
+				if r.logf != nil {
+					r.logf("gateway: undid schema change %x: %v", operation, settleErr)
+				}
+				settleErr = nil
 			}
+		}
+		if settleErr != nil {
+			failed = errors.Join(failed, settleErr)
+			continue
 		}
 		settled = true
 	}
-	return settled, nil
+	return settled, failed
+}
+
+// undoPlannedOperationLocked cancels an operation that never reached Running
+// and releases the traffic gates it holds.
+func (r *gatewaySchemaDDLRuntime) undoPlannedOperationLocked(ctx context.Context, operation [32]byte) error {
+	if _, err := r.authority.AbortSchemaRollout(ctx, operation); err != nil {
+		return fmt.Errorf("undo schema operation %x: %w", operation, err)
+	}
+	current, err := r.authority.Read(ctx)
+	if err != nil {
+		return err
+	}
+	for _, descriptor := range current.ReplicatedShardDescriptors() {
+		if descriptor.Distribution != gateway.ReplicatedCatalogDistribution && len(descriptor.RequestLedgerRanges) == 0 {
+			err = errors.Join(err, r.releaseAbandonedDrain(ctx, operation, descriptor.Group))
+		}
+	}
+	return err
+}
+
+// settleSchemaOperationLocked replays one open operation to its end.
+func (r *gatewaySchemaDDLRuntime) settleSchemaOperationLocked(ctx context.Context, operation [32]byte) error {
+	current, readErr := r.authority.Read(ctx)
+	if readErr != nil {
+		return fmt.Errorf("read schema recovery catalog: %w", readErr)
+	}
+	sql, findErr := r.recoverySQL(ctx, current.ReplicatedShardDescriptors(), operation)
+	if findErr != nil {
+		return fmt.Errorf("recover schema operation %x: %w", operation, findErr)
+	}
+	table, resolveErr := gateway.ResolveReplicatedSchemaDDLTable(current, sql)
+	derived, operationErr := gatewaySchemaDDLOperation(current, table, sql)
+	_, legacyJournalErr := os.Stat(filepath.Join(r.journal, hex.EncodeToString(operation[:])))
+	legacyBound := legacyJournalErr == nil
+	if resolveErr != nil || operationErr != nil || table == "" || derived != operation && !legacyBound {
+		return fmt.Errorf("recover schema operation %x SQL binding: %w",
+			operation, errors.Join(resolveErr, operationErr, legacyJournalErr, gateway.ErrSchemaRolloutConflict))
+	}
+	formattedSQL, uniqueIndexName, formatErr := gateway.FormatReplicatedSchemaDDLSQL(current, table, sql)
+	if formatErr != nil {
+		return fmt.Errorf("format recovered schema operation %x: %w", operation, formatErr)
+	}
+	noOp, executeErr := r.executeSchemaRolloutLocked(ctx, formattedSQL, true)
+	if executeErr != nil {
+		return fmt.Errorf("resume schema operation %x: %w", operation, executeErr)
+	}
+	if !noOp && uniqueIndexName != "" {
+		if completeErr := r.completeOnlineUniqueIndexLocked(ctx, table, uniqueIndexName, true); completeErr != nil {
+			return fmt.Errorf("complete recovered unique index operation %x: %w", operation, completeErr)
+		}
+	}
+	return nil
+}
+
+// settleOpenSchemaChanges finishes the open operations but skipOperation, for
+// a statement that can't go on before. A change can wait for a leader or a
+// node, so the statement tries again on each event that can unblock it, until
+// its own time ends, as it would wait for a lock.
+func (r *gatewaySchemaDDLRuntime) settleOpenSchemaChanges(
+	ctx context.Context, skipOperation [32]byte, exclusive bool,
+) (bool, error) {
+	settled := false
+	for {
+		// Taken before the attempt, so that no event during it is missed.
+		var event <-chan struct{}
+		if r.recovery != nil {
+			event = r.recovery.nextEvent()
+		}
+		some, err := r.recoverPendingSchemaOperationsLocked(ctx, skipOperation, exclusive)
+		settled = settled || some
+		if err == nil {
+			return settled, nil
+		}
+		// The recovery watches for the events, and goes on after this
+		// statement gave up.
+		r.recovery.request()
+		select {
+		case <-ctx.Done():
+			return settled, schemaWaitEnded(ctx, err)
+		case <-event:
+		}
+	}
+}
+
+// schemaWaitEnded classifies a wait for another schema change as PostgreSQL
+// does for a lock: 55P03 when its time ran out, else the cancellation.
+func schemaWaitEnded(ctx context.Context, last error) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return &schemaLockTimeout{last: last}
+	}
+	return fmt.Errorf("waiting for an unfinished schema change: %w", errors.Join(context.Cause(ctx), last))
+}
+
+type schemaLockTimeout struct{ last error }
+
+func (e *schemaLockTimeout) Error() string {
+	return "canceling statement due to lock timeout: an earlier schema change has not finished: " + e.last.Error()
+}
+func (e *schemaLockTimeout) SQLState() string { return "55P03" }
+func (e *schemaLockTimeout) Unwrap() error    { return sqldriver.ErrLockNotAvailable }
+
+// enterPublication takes the lane of the single catalog head for a change that
+// isn't a schema rollout. An open rollout is bound to the head it started
+// from, so it is finished first.
+func (r *gatewaySchemaDDLRuntime) enterPublication(ctx context.Context) (*schemaJob, error) {
+	lane, err := r.jobs.enter(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	if r.authority == nil {
+		return lane, nil
+	}
+	principal, err := serviceauthz.WithAuthority(ctx, r.principal)
+	if err == nil {
+		_, err = r.settleOpenSchemaChanges(principal, [32]byte{}, true)
+	}
+	if err != nil {
+		lane.leave()
+		return nil, err
+	}
+	return lane, nil
 }
 
 func (r *gatewaySchemaDDLRuntime) recoverRetainedTableDrop(ctx context.Context) error {
@@ -993,6 +1120,12 @@ func (r *gatewaySchemaDDLRuntime) recoverRetainedTableDrop(ctx context.Context) 
 			retained[entry.Name()] = struct{}{}
 		}
 	}
+	// No statement can start or finish a drop while this looks.
+	lane, err := r.jobs.enter(ctx, "")
+	if err != nil {
+		return err
+	}
+	defer lane.leave()
 	current, err := r.authority.Read(ctx)
 	if err != nil {
 		return err
@@ -1143,8 +1276,8 @@ func (r *gatewaySchemaDDLRuntime) Execute(ctx context.Context, sql string) (resu
 	// different operation before launching a new one. Without this barrier, a
 	// previous rollout that timed out after partial replica activation leaves
 	// members ahead of the catalog head and wedges subsequent DDL with 40001.
-	if settled, recoverErr := r.recoverPendingSchemaOperationsLocked(ctx, skipOperation, false); recoverErr != nil {
-		return fmt.Errorf("settle pending schema rollout: %w", recoverErr)
+	if settled, recoverErr := r.settleOpenSchemaChanges(ctx, skipOperation, false); recoverErr != nil {
+		return recoverErr
 	} else if settled {
 		current, err = r.authority.Read(ctx)
 		if err != nil {
@@ -1301,6 +1434,7 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 			// remain fenced until exact activation and catalog publication finish.
 			// Releasing here would admit a suffix the immutable target did not
 			// certify and make crash recovery impossible without weakening proof.
+			r.recovery.request()
 			return
 		}
 		if operationErr != nil && !errors.Is(operationErr, gateway.ErrReplicatedOperationMissing) {
@@ -1784,7 +1918,7 @@ func (r *gatewaySchemaDDLRuntime) DropTable(ctx context.Context, table string, i
 		}
 		defer job.leave()
 	}
-	lane, err := r.jobs.enter(ctx, "")
+	lane, err := r.enterPublication(ctx)
 	if err != nil {
 		return err
 	}

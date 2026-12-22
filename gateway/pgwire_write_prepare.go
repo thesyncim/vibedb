@@ -70,9 +70,13 @@ func (s *postgresSession) prepareWrite(
 		}
 	}
 	requireDistributedTx := false
-	insertOnConflictReturning := parsed.Kind == sqlast.KindInsert && parsed.ReturnsRows() &&
-		(parsed.Insert.OnConflictDoNothing || parsed.Insert.OnConflictUpdate != nil)
-	if insertOnConflictReturning && s.backend.DistributedTxn != nil {
+	if parsed.Kind == sqlast.KindInsert && parsed.ReturnsRows() && parsed.Insert.HasConflictAction() {
+		if s.backend.DistributedTxn == nil {
+			return nil, sqlast.NewFeatureNotSupportedError(
+				text, parsed.Insert.OnConflictPos,
+				"ON CONFLICT with RETURNING requires distributed transactions",
+			)
+		}
 		requireDistributedTx = true
 	}
 	var insertSelectSQL string
@@ -235,9 +239,10 @@ func (s *postgresSession) prepareWrite(
 			}
 			// A primary-key assignment moves the row, possibly across shards,
 			// which only the interactive transaction stages atomically.
-			// So does UPDATE ... FROM, whose assignments read the joined row.
-			if parsed.Kind == sqlast.KindUpdate && parsed.Update != nil &&
-				(updateAssignsPrimaryKey(parsed.Update, snapshot, tableName) || updateReadsJoin(parsed.Update)) {
+			// A join-selected UPDATE or DELETE runs there too: its assignments
+			// read the joined row, and a row matched twice changes once.
+			if parsed.Kind == sqlast.KindUpdate && parsed.Update != nil && updateAssignsPrimaryKey(parsed.Update, snapshot, tableName) ||
+				(parsed.Kind == sqlast.KindUpdate || parsed.Kind == sqlast.KindDelete) && changesJoinedRows(parsed) {
 				requireDistributedTx = true
 			}
 			if parsed.Kind == sqlast.KindInsert && parsed.Insert.OnConflictUpdate != nil {
@@ -260,7 +265,6 @@ func (s *postgresSession) prepareWrite(
 		insertSelectSQL:           insertSelectSQL,
 		insertColumns:             insertColumns,
 		insertOnConflictDoNothing: insertOnConflictDoNothing,
-		insertOnConflictReturning: insertOnConflictReturning,
 		insertOneRow:              parsed.Kind == sqlast.KindInsert && len(parsed.Insert.Rows) == 1,
 		params:                    parsed.Params(), compiled: compiled,
 		returning:               returningStmt,

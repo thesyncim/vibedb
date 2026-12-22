@@ -123,13 +123,9 @@ func buildSelectFromDelete(text, table string) string {
 	if tail == "" {
 		return `SELECT "$doc" FROM ` + quoteSQLIdentifier(table)
 	}
-	// Rewrite PostgreSQL DELETE FROM t [alias] USING u ... into
-	// SELECT <target>."$doc" FROM t [alias] CROSS JOIN u ...
-	if usingIdx := findTopLevelKeyword(strings.ToUpper(tail), "USING"); usingIdx >= 0 {
-		beforeUsing := strings.TrimSpace(tail[:usingIdx])
-		afterUsing := strings.TrimSpace(tail[usingIdx+len("USING"):])
-		targetRef := extractTargetAliasOrTable(strings.TrimSpace(beforeUsing[len("FROM"):]), table)
-		return `SELECT ` + targetRef + `."$doc" ` + beforeUsing + ` CROSS JOIN ` + afterUsing
+	// DELETE ... USING runs in its own transaction.
+	if findTopLevelKeyword(strings.ToUpper(tail), "USING") >= 0 {
+		return ""
 	}
 	return `SELECT "$doc" ` + tail
 }

@@ -820,7 +820,7 @@ func (p *postgresMergeStatement) execMerge(ctx context.Context, args []any) (mer
 			)
 		}
 		res, err := s.distTx.execPreparedMerge(ctx, p.plan, args, execOpts)
-		return res, s.statementError(err)
+		return res, s.statementError(postgresReadFailure(ctx, err))
 	}
 	if s.state != driver.SessionIdle {
 		return mergeExecStats{}, driver.ErrNoTransaction
@@ -835,17 +835,13 @@ func (p *postgresMergeStatement) execMerge(ctx context.Context, args []any) (mer
 	// from the rows it read, so the commit must fail if any of them changed,
 	// and its row actions must commit together.
 	if s.backend.DistributedTxn != nil {
-		dtx, err := s.beginStandaloneTx(ctx, driver.TxOptions{})
+		var res mergeExecStats
+		err := s.runStandaloneTx(ctx, func(dtx *DistributedTxSession) error {
+			var err error
+			res, err = dtx.execPreparedMerge(ctx, p.plan, args, execOpts)
+			return err
+		})
 		if err != nil {
-			return mergeExecStats{}, s.statementError(err)
-		}
-		res, err := dtx.execPreparedMerge(ctx, p.plan, args, execOpts)
-		if err != nil {
-			_ = dtx.Rollback(ctx)
-			return mergeExecStats{}, s.statementError(err)
-		}
-		if _, err := dtx.Commit(ctx); err != nil {
-			_ = dtx.Rollback(context.WithoutCancel(ctx))
 			return mergeExecStats{}, s.statementError(err)
 		}
 		return res, nil

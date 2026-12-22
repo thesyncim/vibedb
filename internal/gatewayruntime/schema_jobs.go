@@ -5,16 +5,14 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/gateway"
 )
 
 // Each physical distribution has a FIFO. The empty key sequences publication
 // of the single authenticated catalog head. Only the links are protected by
 // mu. Callers perform work in their own goroutine and own cancellation.
 type schemaJobs struct {
-	mu         sync.Mutex
-	tails      map[distribution.DistributionName]*schemaJob
-	recovering bool
+	mu    sync.Mutex
+	tails map[distribution.DistributionName]*schemaJob
 }
 type schemaJob struct {
 	queue      *schemaJobs
@@ -23,31 +21,11 @@ type schemaJob struct {
 	ready      chan struct{}
 }
 
-func (q *schemaJobs) startRecovery() bool {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.recovering || len(q.tails) != 0 {
-		return false
-	}
-	q.recovering = true
-	return true
-}
-
-func (q *schemaJobs) endRecovery() {
-	q.mu.Lock()
-	q.recovering = false
-	q.mu.Unlock()
-}
-
 func (q *schemaJobs) enter(ctx context.Context, key distribution.DistributionName) (*schemaJob, error) {
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
 	q.mu.Lock()
-	if q.recovering {
-		q.mu.Unlock()
-		return nil, gateway.ErrSchemaRolloutConflict
-	}
 	if q.tails == nil {
 		q.tails = make(map[distribution.DistributionName]*schemaJob)
 	}

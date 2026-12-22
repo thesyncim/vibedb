@@ -263,7 +263,7 @@ func (r *Registry) beginDurable(ctx context.Context, user string, spec Spec, sea
 			settled = predecessor
 			if err := r.RecoverOne(ctx, predecessor, r.Settle); err != nil {
 				err = fmt.Errorf("settle failed predecessor job %d on %s: %w", predecessor.ID, table, err)
-				return Job{}, errors.Join(err, (&Job{entry: entry{Info: a.Info}, registry: r}).Complete(ctx, err))
+				return Job{}, (&Job{entry: entry{Info: a.Info}, registry: r}).Complete(ctx, err)
 			}
 			continue
 		}
@@ -416,43 +416,52 @@ func Cleared(ctx context.Context) error {
 	})
 }
 
-// Recover settles abandoned statements without replaying SQL. The engine
-// resolves uncertain commits through its own catalog recovery protocol.
-func (r *Registry) Recover(ctx context.Context, discard Settle) error {
+// Recover hands the jobs a previous run of this coordinator left active to the
+// monitor, and ends those that left nothing behind. It reads and writes only
+// the job directory: settling a job can need every replica of its table, which
+// a starting node must not wait for.
+func (r *Registry) Recover(ctx context.Context) error {
 	if r.Store == nil {
 		return nil
 	}
-	d, _, err := load(ctx, r.Store)
-	if err != nil {
-		return err
-	}
-	for _, a := range d.Active {
-		if a.Coordinator != r.Coordinator {
-			continue
-		}
-		if a.Resumable() {
-			// Fence the old attempt before this node starts renewing jobs again.
-			if a.State == "resume_pending" {
+	return update(ctx, r.Store, func(d *directory) (bool, error) {
+		changed := false
+		for i := 0; i < len(d.Active); i++ {
+			a := &d.Active[i]
+			if a.Coordinator != r.Coordinator {
 				continue
 			}
-			if err := update(ctx, r.Store, func(cur *directory) (bool, error) {
-				i := cur.index(a.ID)
-				if i < 0 || cur.Active[i] != a {
-					return false, nil
-				}
-				cur.Active[i].State = "resume_pending"
-				cur.Active[i].Attempt = cur.Revision + 1
-				return true, nil
-			}); err != nil {
-				return err
+			state := a.State
+			switch {
+			case a.Resumable():
+				state = "resume_pending"
+			case a.Checkpoint == "" && a.State == "committing":
+				d.finish(i, "unknown")
+				i, changed = i-1, true
+				continue
+			case a.Checkpoint == "" && (a.State == "cancelling" || a.State == "recovering_cancel"):
+				d.finish(i, "cancelled")
+				i, changed = i-1, true
+				continue
+			case a.Checkpoint == "":
+				d.finish(i, "interrupted")
+				i, changed = i-1, true
+				continue
+			case a.State == "committing" || a.State == "recovering_commit":
+				state = "cleaning_commit"
+			case a.State == "cancelling":
+				state = "recovering_cancel"
+			case a.State == "running" || a.State == "recovering":
+				state = "cleaning"
 			}
-			continue
+			if state != a.State {
+				// The new attempt fences the old one before this node renews jobs.
+				a.State, a.Attempt = state, d.Revision+1
+				changed = true
+			}
 		}
-		if err := r.RecoverOne(ctx, a, discard); err != nil {
-			return err
-		}
-	}
-	return nil
+		return changed, nil
+	})
 }
 
 // Report records monotonic progress at an operation-selected batch boundary.

@@ -12,14 +12,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/dbjob"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/query"
-	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
-	"github.com/thesyncim/vibejson"
 )
 
 const (
@@ -307,255 +303,6 @@ func (s *postgresSession) resolveMatViewDefinition(
 	return querySQL, outputs, nil
 }
 
-func (s *postgresSession) evaluateMatViewQuery(
-	ctx context.Context,
-	querySQL string,
-	expectedCols int,
-) (colwire.Rows, error) {
-	if s.backend == nil || s.backend.Executor == nil {
-		return colwire.Rows{}, ErrNoCatalog
-	}
-	var parser sqlast.Parser
-	var parsed sqlast.Statement
-	if err := parser.ParseStatement(&parsed, querySQL); err != nil {
-		return colwire.Rows{}, err
-	}
-	if parsed.Kind != sqlast.KindSelect || parsed.Select == nil {
-		return colwire.Rows{}, ErrMalformedRequest
-	}
-	expanded, viewed, err := s.backend.expandViews(ctx, querySQL, parsed.Select)
-	if err != nil {
-		return colwire.Rows{}, err
-	}
-	if viewed {
-		querySQL = expanded
-		if err := parser.ParseStatement(&parsed, querySQL); err != nil {
-			return colwire.Rows{}, err
-		}
-	}
-
-	// Local scalar query (e.g. SELECT 1 AS a, 'ok' AS b) with no physical table references.
-	if !coordinatorHasPhysicalReferences(parsed.Select) {
-		compiled, err := query.PrepareParsedStatement(querySQL, parsed.Select)
-		if err != nil {
-			return colwire.Rows{}, err
-		}
-		defer compiled.Release()
-		if len(compiled.Columns()) != expectedCols {
-			return colwire.Rows{}, fmt.Errorf(
-				"gateway: materialized view query returned %d columns, expected %d",
-				len(compiled.Columns()), expectedCols,
-			)
-		}
-		exec := &query.Exec{Options: query.ExecOptions{
-			Clock:             s.clock.current,
-			Cancel:            s.flag,
-			Memory:            s.statementMemory(),
-			ResultRows:        s.rows,
-			ResultBytes:       s.bytes,
-			IntermediateBytes: s.intermediate,
-			SpillBytes:        s.tempFileLimit,
-			Sequences:         s.sequenceSession(),
-			Extensions:        s.queryExtensions(),
-		}}
-		defer exec.Release()
-		cursor, err := compiled.RunInto(exec, query.Source{}, nil)
-		if err != nil {
-			return colwire.Rows{}, err
-		}
-		return ownCursorRows(ctx, s.flag, &cursor, expectedCols)
-	}
-
-	// Distributed transaction read path when Write is nil and DistributedTxn is active.
-	if s.backend.DistributedTxn != nil && s.backend.Write == nil {
-		compiled, err := query.PrepareParsedStatement(querySQL, parsed.Select)
-		if err != nil {
-			return colwire.Rows{}, err
-		}
-		defer compiled.Release()
-		if len(compiled.Columns()) != expectedCols {
-			return colwire.Rows{}, fmt.Errorf(
-				"gateway: materialized view query returned %d columns, expected %d",
-				len(compiled.Columns()), expectedCols,
-			)
-		}
-		dtx, err := s.beginStandaloneTx(ctx, driver.TxOptions{ReadOnly: true})
-		if err != nil {
-			return colwire.Rows{}, err
-		}
-		cursor, release, queryErr := dtx.QueryPrepared(ctx, compiled, parsed.Select, nil, query.ExecOptions{
-			Clock:             s.clock.current,
-			Cancel:            s.flag,
-			Memory:            s.statementMemory(),
-			ResultRows:        s.rows,
-			ResultBytes:       s.bytes,
-			IntermediateBytes: s.intermediate,
-			SpillBytes:        s.tempFileLimit,
-			Extensions:        s.queryExtensions(),
-		})
-		_ = dtx.Rollback(ctx)
-		if queryErr != nil {
-			return colwire.Rows{}, queryErr
-		}
-		if release != nil {
-			defer func() { _ = release() }()
-		}
-		return ownCursorRows(ctx, s.flag, &cursor, expectedCols)
-	}
-
-	sourceRes, err := s.backend.Executor.queryForMutation(ctx, Query{
-		SQL:   querySQL,
-		Class: ClassBatch,
-	})
-	if err != nil {
-		return colwire.Rows{}, err
-	}
-	if len(sourceRes.Columns) != expectedCols {
-		return colwire.Rows{}, fmt.Errorf(
-			"gateway: materialized view query returned %d columns, expected %d",
-			len(sourceRes.Columns), expectedCols,
-		)
-	}
-	return sourceRes.Rows, nil
-}
-
-// ownCursorRows copies the rest of cursor into rows that own their bytes.
-func ownCursorRows(ctx context.Context, cancel *query.CancelFlag, cursor *query.Cursor, columns int) (colwire.Rows, error) {
-	var run, out colwire.Rows
-	for {
-		n, err := cursor.NextRun(4096, cancel)
-		if err != nil {
-			return colwire.Rows{}, err
-		}
-		if err := ctx.Err(); err != nil {
-			return colwire.Rows{}, err
-		}
-		if n == 0 {
-			return out, nil
-		}
-		run.SetRun(cursor, columns, n)
-		out.AppendOwned(&run, n)
-	}
-}
-
-func (s *postgresSession) insertMatViewRows(
-	ctx context.Context,
-	backingTable string,
-	outputs []string,
-	rows colwire.Rows,
-) error {
-	if rows.Len() == 0 {
-		return nil
-	}
-	if s.backend.Write == nil && s.backend.DistributedTxn == nil {
-		return sqlast.NewFeatureNotSupportedError(
-			"CREATE MATERIALIZED VIEW", 0,
-			"distributed materialized view population requires a write backend",
-		)
-	}
-	colKeys := make([][]byte, len(outputs))
-	for ci, colName := range outputs {
-		keyBytes, err := vibejson.Marshal(&colName)
-		if err != nil {
-			return err
-		}
-		colKeys[ci] = keyBytes
-	}
-	rowIDKeyBytes := []byte(`"` + clusterMatViewRowIDColumn + `"`)
-
-	maxRowsPerBatch := replicatedstate.MaxDistinctMutations
-	if maxRowsPerBatch < 1 {
-		maxRowsPerBatch = 64
-	}
-
-	var docBuf []byte
-	for start := 0; start < rows.Len(); {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		var insSQL strings.Builder
-		insSQL.WriteString("INSERT INTO ")
-		insSQL.WriteString(quoteSQLIdentifier(backingTable))
-		insSQL.WriteString(" VALUES ")
-
-		var docArena []byte
-		docParams := make([]shardservice.Param, 0, min(maxRowsPerBatch, rows.Len()-start))
-		var docArgs []any
-		if s.backend.Write == nil {
-			docArgs = make([]any, 0, min(maxRowsPerBatch, rows.Len()-start))
-		}
-		batchBytes := 0
-		end := start
-		for end < rows.Len() && end-start < maxRowsPerBatch {
-			docBuf = append(docBuf[:0], '{')
-			docBuf = append(docBuf, rowIDKeyBytes...)
-			docBuf = append(docBuf, ':')
-			docBuf = strconv.AppendInt(docBuf, int64(end), 10)
-			for ci := range outputs {
-				docBuf = append(docBuf, ',')
-				docBuf = append(docBuf, colKeys[ci]...)
-				docBuf = append(docBuf, ':')
-				docBuf = rows.Column(ci)[end].AppendJSON(docBuf)
-			}
-			docBuf = append(docBuf, '}')
-
-			if end > start && batchBytes+len(docBuf) > clusterMatViewMaxBatchBytes {
-				break
-			}
-			if end > start {
-				insSQL.WriteString(", ")
-			}
-			insSQL.WriteString("(?)")
-			arenaStart := len(docArena)
-			docArena = append(docArena, docBuf...)
-			arenaEnd := len(docArena)
-			if s.backend.Write != nil {
-				docParams = append(docParams, shardservice.DocumentBytesParam(docArena[arenaStart:arenaEnd:arenaEnd]))
-			} else {
-				docArgs = append(docArgs, string(docArena[arenaStart:arenaEnd]))
-			}
-			batchBytes += len(docBuf)
-			end++
-		}
-
-		if s.backend.Write != nil {
-			if _, err := s.backend.Write(ctx, s.authority, Query{
-				SQL:    insSQL.String(),
-				Params: docParams,
-				Class:  ClassBatch,
-			}); err != nil {
-				return err
-			}
-		} else {
-			dtx, err := s.beginStandaloneTx(ctx, driver.TxOptions{})
-			if err != nil {
-				return err
-			}
-			if _, _, err := s.execTriggerAwareWrite(ctx, dtx, insSQL.String(), docArgs, nil); err != nil {
-				_ = dtx.Rollback(ctx)
-				return err
-			}
-			if _, err := dtx.Commit(ctx); err != nil {
-				_ = dtx.Rollback(context.WithoutCancel(ctx))
-				return err
-			}
-		}
-		start = end
-		if dbjob.Tracking(ctx) && start < rows.Len() {
-			if err := dbjob.Report(ctx, uint64(start)); err != nil {
-				return err
-			}
-		}
-	}
-
-	if s.backend.DistributedTxn != nil && s.backend.DistributedTxn.ActiveTxnCount() == 0 {
-		if inv, ok := s.backend.DistributedTxn.Participants().(interface{ InvalidateTable(string) }); ok {
-			inv.InvalidateTable(backingTable)
-		}
-	}
-	return nil
-}
-
 func (s *postgresSession) recreateMatViewIndexes(
 	ctx context.Context,
 	oldBacking string,
@@ -639,13 +386,12 @@ func (p *postgresDDLStatement) execCreateMaterializedView(
 	reg.matviewMu.Lock()
 	defer reg.matviewMu.Unlock()
 
+	if reg.store == nil {
+		return driver.Result{}, errViewsNeedCatalog
+	}
 	reg.mu.RLock()
-	loadErr := reg.loadErr
 	existing, exists := reg.views[name]
 	reg.mu.RUnlock()
-	if loadErr != nil {
-		return driver.Result{}, loadErr
-	}
 	if exists {
 		if existing.Materialized {
 			if stmt.IfNotExists {
@@ -667,17 +413,10 @@ func (p *postgresDDLStatement) execCreateMaterializedView(
 		return driver.Result{}, err
 	}
 
-	var rows colwire.Rows
-	if !stmt.WithNoData {
-		if s.backend.Write == nil && s.backend.DistributedTxn == nil {
-			return driver.Result{}, sqlast.NewFeatureNotSupportedError(
-				p.text, 0, "distributed CREATE MATERIALIZED VIEW WITH DATA requires a write backend",
-			)
-		}
-		rows, err = s.evaluateMatViewQuery(ctx, resolvedQuerySQL, len(outputs))
-		if err != nil {
-			return driver.Result{}, err
-		}
+	if !stmt.WithNoData && s.backend.Write == nil && s.backend.DistributedTxn == nil {
+		return driver.Result{}, sqlast.NewFeatureNotSupportedError(
+			p.text, 0, "distributed CREATE MATERIALIZED VIEW WITH DATA requires a write backend",
+		)
 	}
 
 	backing := allocateBackingTableName(name, "", s.hasPhysicalClusterTable)
@@ -686,8 +425,8 @@ func (p *postgresDDLStatement) execCreateMaterializedView(
 		return driver.Result{}, err
 	}
 
-	if !stmt.WithNoData && rows.Len() > 0 {
-		if err := s.insertMatViewRows(ctx, backing, outputs, rows); err != nil {
+	if !stmt.WithNoData {
+		if _, err := s.populateMatView(ctx, backing, resolvedQuerySQL, outputs); err != nil {
 			s.dropMatViewBackingBestEffort(ctx, backing)
 			return driver.Result{}, err
 		}
@@ -704,12 +443,6 @@ func (p *postgresDDLStatement) execCreateMaterializedView(
 	}
 
 	reg.mu.Lock()
-	if reg.loadErr != nil {
-		err := reg.loadErr
-		reg.mu.Unlock()
-		s.dropMatViewBackingBestEffort(ctx, backing)
-		return driver.Result{}, err
-	}
 	if prev, dup := reg.views[name]; dup {
 		reg.mu.Unlock()
 		s.dropMatViewBackingBestEffort(ctx, backing)
@@ -719,15 +452,12 @@ func (p *postgresDDLStatement) execCreateMaterializedView(
 		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrMaterializedViewExists, name)
 	}
 	reg.views[name] = info
-	if reg.store != nil {
-		if err := reg.store.Save(ctx, reg.snapshotLocked()); err != nil {
-			delete(reg.views, name)
-			reg.mu.Unlock()
-			s.dropMatViewBackingBestEffort(ctx, backing)
-			return driver.Result{}, err
-		}
+	if err := reg.saveLocked(ctx); err != nil {
+		delete(reg.views, name)
+		reg.mu.Unlock()
+		s.dropMatViewBackingBestEffort(ctx, backing)
+		return driver.Result{}, err
 	}
-	reg.generation++
 	reg.mu.Unlock()
 	return driver.Result{}, nil
 }
@@ -751,12 +481,8 @@ func (p *postgresDDLStatement) execRefreshMaterializedView(
 	defer reg.matviewMu.Unlock()
 
 	reg.mu.RLock()
-	loadErr := reg.loadErr
 	prev, exists := reg.views[name]
 	reg.mu.RUnlock()
-	if loadErr != nil {
-		return driver.Result{}, loadErr
-	}
 	if !exists {
 		if s.hasUserClusterTable(name) {
 			return driver.Result{}, fmt.Errorf("%w: %q is a table, not a materialized view", driver.ErrWrongObjectType, name)
@@ -776,23 +502,19 @@ func (p *postgresDDLStatement) execRefreshMaterializedView(
 
 		reg.mu.Lock()
 		reg.views[name] = updated
-		if reg.store != nil {
-			if err := reg.store.Save(ctx, reg.snapshotLocked()); err != nil {
-				reg.views[name] = prev
-				reg.mu.Unlock()
-				return driver.Result{}, err
-			}
+		if err := reg.saveLocked(ctx); err != nil {
+			reg.views[name] = prev
+			reg.mu.Unlock()
+			return driver.Result{}, err
 		}
-		reg.generation++
 		reg.mu.Unlock()
 
 		if err := s.backend.DDL(ctx, s.authority, "TRUNCATE TABLE "+quoteSQLIdentifier(prev.BackingTable)); err != nil {
 			reg.mu.Lock()
 			reg.views[name] = prev
-			if reg.store != nil {
-				_ = reg.store.Save(context.WithoutCancel(ctx), reg.snapshotLocked())
+			if reg.saveLocked(context.WithoutCancel(ctx)) != nil {
+				reg.generation++
 			}
-			reg.generation++
 			reg.mu.Unlock()
 			return driver.Result{}, err
 		}
@@ -805,13 +527,8 @@ func (p *postgresDDLStatement) execRefreshMaterializedView(
 		)
 	}
 
-	// 1. Evaluate the defining query before mutating any backing storage.
-	rows, err := s.evaluateMatViewQuery(ctx, prev.Query, len(prev.Outputs))
-	if err != nil {
-		return driver.Result{}, err
-	}
-
-	// 2. Provision a fresh generation backing table, recreate any indexes, and populate it.
+	// 1. Provision a fresh generation backing table, recreate any indexes, and
+	// populate it. The query opens after the DDL, which waits for open reads.
 	newBacking := allocateBackingTableName(name, prev.BackingTable, s.hasPhysicalClusterTable)
 	// The private generation can be dropped until the view pointer changes.
 	child := dbjob.Child(ctx)
@@ -836,32 +553,30 @@ func (p *postgresDDLStatement) execRefreshMaterializedView(
 	if err := s.recreateMatViewIndexes(child, prev.BackingTable, newBacking); err != nil {
 		return abort(err)
 	}
-	if err := s.insertMatViewRows(ctx, newBacking, prev.Outputs, rows); err != nil {
+	rows, err := s.populateMatView(ctx, newBacking, prev.Query, prev.Outputs)
+	if err != nil {
 		return abort(err)
 	}
-	if err := dbjob.Publish(ctx, uint64(rows.Len())); err != nil {
+	if err := dbjob.Publish(ctx, uint64(rows)); err != nil {
 		return abort(err)
 	}
 
-	// 3. Atomically switch the live backing table pointer and persist durably.
+	// 2. Atomically switch the live backing table pointer and persist durably.
 	updated := cloneViewInfo(prev)
 	updated.BackingTable = newBacking
 	updated.Populated = true
 
 	reg.mu.Lock()
 	reg.views[name] = updated
-	if reg.store != nil {
-		if err := reg.store.Save(ctx, reg.snapshotLocked()); err != nil {
-			reg.views[name] = prev
-			reg.mu.Unlock()
-			s.dropMatViewBackingBestEffort(child, newBacking)
-			return driver.Result{}, err
-		}
+	if err := reg.saveLocked(ctx); err != nil {
+		reg.views[name] = prev
+		reg.mu.Unlock()
+		s.dropMatViewBackingBestEffort(child, newBacking)
+		return driver.Result{}, err
 	}
-	reg.generation++
 	reg.mu.Unlock()
 
-	// 4. Retire the old backing table after the new snapshot is live and durable.
+	// 3. Retire the old backing table after the new snapshot is live and durable.
 	if prev.BackingTable != "" && prev.BackingTable != newBacking {
 		s.dropMatViewBackingBestEffort(child, prev.BackingTable)
 	}
@@ -887,11 +602,6 @@ func (p *postgresDDLStatement) execDropMaterializedView(
 	defer reg.matviewMu.Unlock()
 
 	reg.mu.Lock()
-	if reg.loadErr != nil {
-		err := reg.loadErr
-		reg.mu.Unlock()
-		return driver.Result{}, err
-	}
 	prev, exists := reg.views[name]
 	if exists && !prev.Materialized {
 		reg.mu.Unlock()
@@ -915,24 +625,20 @@ func (p *postgresDDLStatement) execDropMaterializedView(
 		)
 	}
 	delete(reg.views, name)
-	if reg.store != nil {
-		if err := reg.store.Save(ctx, reg.snapshotLocked()); err != nil {
-			reg.views[name] = prev
-			reg.mu.Unlock()
-			return driver.Result{}, err
-		}
+	if err := reg.saveLocked(ctx); err != nil {
+		reg.views[name] = prev
+		reg.mu.Unlock()
+		return driver.Result{}, err
 	}
-	reg.generation++
 	reg.mu.Unlock()
 
 	if prev.BackingTable != "" {
 		if err := s.backend.DDL(ctx, s.authority, "DROP TABLE IF EXISTS "+quoteSQLIdentifier(prev.BackingTable)); err != nil {
 			reg.mu.Lock()
 			reg.views[name] = prev
-			if reg.store != nil {
-				_ = reg.store.Save(context.WithoutCancel(ctx), reg.snapshotLocked())
+			if reg.saveLocked(context.WithoutCancel(ctx)) != nil {
+				reg.generation++
 			}
-			reg.generation++
 			reg.mu.Unlock()
 			return driver.Result{}, err
 		}

@@ -244,9 +244,17 @@ func writesForeignKeys(snap *Snapshot, parsed *sqlast.Statement) bool {
 	return false
 }
 
-// updateReadsJoin reports UPDATE ... FROM or an UPDATE with a WITH clause.
-func updateReadsJoin(update *sqlast.UpdateStmt) bool {
-	return update.Filter != nil && (len(update.Filter.From) > 1 || update.Filter.With != nil)
+// changesJoinedRows reports UPDATE ... FROM, DELETE ... USING, and an UPDATE
+// or DELETE with a WITH clause.
+func changesJoinedRows(parsed *sqlast.Statement) bool {
+	var filter *sqlast.SelectStmt
+	switch {
+	case parsed.Update != nil:
+		filter = parsed.Update.Filter
+	case parsed.Delete != nil:
+		filter = parsed.Delete.Filter
+	}
+	return filter != nil && (len(filter.From) > 1 || filter.With != nil)
 }
 
 func computeDirectReturningLosesRows(statement *sqlast.Statement, snapshot *Snapshot) bool {
@@ -352,11 +360,6 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 		if s.backend != nil && s.backend.Executor != nil && s.backend.Executor.catalog != nil {
 			snapshot = s.backend.Executor.catalog.Current()
 		}
-		if p.insertOnConflictReturning {
-			if code, ok := DurableSQLAbortResultCode(err); ok && code == replicatedstate.ResultKeyExists {
-				return nil, errors.Join(driver.ErrTransactionConflict, err)
-			}
-		}
 		if refusal := replicatedDataRefusal(err, snapshot, p.table); refusal != nil {
 			return nil, refusal
 		}
@@ -366,6 +369,9 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 		return nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "RF3 writes require INSERT VALUES (optional primary-key ON CONFLICT without global indexes), primary-key UPDATE, or primary-key equality/IN DELETE")
 	}
 	if err != nil {
+		if s.backend != nil && s.backend.Executor != nil {
+			s.backend.Executor.noteSchemaRefusal(err)
+		}
 		return nil, postgresWriteFailure(ctx, err, singleRequest)
 	}
 	if result == nil || result.Kind != shardservice.ResponseCompletion {
@@ -398,26 +404,53 @@ func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args 
 		s.endStatement()
 	}()
 	if s.state == driver.SessionInTransaction && s.distTx != nil {
-		return s.execTriggerAwareWrite(ctx, s.distTx, p.text, args, image)
+		out, docs, err = s.execTriggerAwareWrite(ctx, s.distTx, p.text, args, image)
+		return out, docs, postgresReadFailure(ctx, err)
 	}
 	if s.state != driver.SessionIdle {
 		return driver.Result{}, nil, driver.ErrNoTransaction
 	}
-	dtx, err := s.beginStandaloneTx(ctx, driver.TxOptions{})
+	err = s.runStandaloneTx(ctx, func(dtx *DistributedTxSession) error {
+		var err error
+		out, docs, err = s.execTriggerAwareWrite(ctx, dtx, p.text, args, image)
+		return err
+	})
 	if err != nil {
 		return driver.Result{}, nil, err
 	}
-	res, returningDocs, err := s.execTriggerAwareWrite(ctx, dtx, p.text, args, image)
-	if err != nil {
+	return out, docs, nil
+}
+
+// runStandaloneTx runs one autocommit statement in its own transaction.
+// Nothing the statement does leaves the transaction before COMMIT. So when it
+// fails on a stale catalog generation it runs again under a newer one, for as
+// long as there is one, and any other failure of an unavailable group is as
+// harmless as for a read.
+func (s *postgresSession) runStandaloneTx(ctx context.Context, statement func(*DistributedTxSession) error) error {
+	executor := s.backend.Executor
+	for {
+		snap := executor.catalog.Current()
+		if snap == nil {
+			return ErrNoCatalog
+		}
+		dtx, err := s.beginStandaloneTx(ctx, driver.TxOptions{})
+		if err != nil {
+			return err
+		}
+		if err = statement(dtx); err == nil {
+			if _, err = dtx.Commit(ctx); err != nil {
+				// A cancellation before commit admission can leave the transaction active.
+				_ = dtx.Rollback(context.WithoutCancel(ctx))
+				return transactionCommitFailure(err)
+			}
+			return nil
+		}
 		_ = dtx.Rollback(ctx)
-		return driver.Result{}, nil, err
+		if !errors.Is(err, ErrStaleGeneration) || ctx.Err() != nil ||
+			executor.refreshAfterCatalogMiss(ctx, snap.Generation()) != nil {
+			return postgresReadFailure(ctx, err)
+		}
 	}
-	if _, err := dtx.Commit(ctx); err != nil {
-		// A cancellation before commit admission can leave the transaction active.
-		_ = dtx.Rollback(context.WithoutCancel(ctx))
-		return driver.Result{}, nil, err
-	}
-	return res, returningDocs, nil
 }
 
 // Keep the invoker scoped to one statement. CALL and direct writes use the

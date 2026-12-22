@@ -254,6 +254,8 @@ type fileWorkspace struct {
 	// across consecutive batches and keep its column, text, selection, and
 	// shape-cache storage warm for the whole execution.
 	workers []Workspace
+	// bound is how many of workers the last execution bound its joins to.
+	bound int
 	// segments is one scan Segment per worker goroutine, indexed like workers
 	// and reset rather than rebuilt between batches. It is a slice of pointers
 	// because a Segment carries a mutex, so a slice of values could not be grown
@@ -303,6 +305,8 @@ type fileWorkspace struct {
 	// goroutines have to outlive any one execution while holding nothing that
 	// points back at this workspace; see filePool.
 	pool *filePool
+	// merge is the consumer's side of an execution.
+	merge *fileMerge
 
 	// columnar holds reusable scratch buffers for direct "VCSB" columnar scans.
 	columnar *fileColumnarScratch
@@ -349,7 +353,7 @@ func (w *fileWorkspace) release() {
 	w.integerGroupPath = ""
 	w.integerGroupSumPath = ""
 	w.integerGroups.release()
-	w.workers = nil
+	w.workers, w.bound, w.merge = nil, 0, nil
 	w.segments = nil
 	w.arenas = nil
 	w.compact = [2]fileArena{}
@@ -963,7 +967,7 @@ func (p *plan) runFileSnapshotBatched(
 	// tails below stay one expression each; the caller stores it back into the
 	// Exec. Taking it from e keeps its retained cell and arena capacity.
 	result, stats = e.Result, base
-	orderedLimit := p.primaryOrderedLimit(rangeSource)
+	orderedLimit, oneBatch := p.primaryOrderedLimit(rangeSource), uint64(n.batchRows)
 	if orderedLimit {
 		// Small pages must not start by decoding a full 4096-row batch. The
 		// credit ring still bounds speculative work when filters reject rows.
@@ -1051,7 +1055,11 @@ func (p *plan) runFileSnapshotBatched(
 			return e.Result, stats, runErr
 		}
 	}
-	spills := newSpillManager(
+	m := e.file.mergeFor()
+	defer m.reset()
+	m.p, m.e, m.opts, m.orderedLimit = p, e, n, orderedLimit
+	spills := &m.spills
+	*spills = newSpillManager(
 		n.spillDir, e.file.spillFiles, p.columns, len(p.groupCols),
 		&e.Workspace.aggregateBudget, n.spillBytes, e.Options.Cancel,
 	)
@@ -1068,11 +1076,24 @@ func (p *plan) runFileSnapshotBatched(
 		}
 	}()
 
-	pool := e.file.poolFor(n.workers)
+	// Rows that fit in one batch leave nothing to overlap, and waking the
+	// pool for them costs more than reducing them. If they reach the byte
+	// bound first, they run as several batches.
+	inline := stats.RowsTotal <= oneBatch ||
+		overlay == nil && candidateMasks != nil && stats.CandidateRows <= oneBatch
+	if inline {
+		n.workers, stats.Workers = 1, 1
+	}
+	pool := e.file.poolFor(n.workers, inline)
+	m.pool = pool
 	// The ring is sized from the credit channel's capacity rather than from the
 	// worker count, because the capacity is what the soundness argument is
 	// actually about and the two are only equal by construction. See fileSlot.
-	slots := resize(e.file.slots, fileSlotCount(cap(pool.credits)))
+	slotCount := 1
+	if !inline {
+		slotCount = fileSlotCount(cap(pool.credits))
+	}
+	slots := resize(e.file.slots, slotCount)
 	e.file.slots = slots
 	e.file.workers = resize(e.file.workers, n.workers)
 	e.file.segments = resize(e.file.segments, n.workers)
@@ -1087,7 +1108,8 @@ func (p *plan) runFileSnapshotBatched(
 	byKey := &e.file.groupIndex
 	byKey.reset()
 	clear(e.file.groupSet)
-	groups := e.file.groupSet[:0]
+	m.groups = e.file.groupSet[:0]
+	m.rows, m.rowRuns, m.groupRuns = e.file.rows[:0], e.file.rowRuns[:0], e.file.groupRuns[:0]
 	// The arenas are rewound here, on the driver, before any worker is woken.
 	// This is the point at which nothing can still be reading them: the previous
 	// execution's Result copied every cell it kept into its own storage, and the
@@ -1120,6 +1142,16 @@ func (p *plan) runFileSnapshotBatched(
 	if len(p.marks) != 0 {
 		marks = e.Workspace.marks
 	}
+	// Workers this execution won't use must not keep the last one's bindings.
+	for worker := n.workers; worker < e.file.bound; worker++ {
+		eval := &e.file.workers[:e.file.bound][worker].eval
+		eval.setWork(nil)
+		eval.bindTo(nil)
+		eval.bindMarks(nil)
+		eval.bindMatches(nil)
+		eval.bindCorrelations(nil)
+	}
+	e.file.bound = n.workers
 	for worker := range e.file.workers {
 		e.file.workers[worker].heapWorkParent = work
 		e.file.workers[worker].heapWorkTextReserved = 0
@@ -1133,282 +1165,67 @@ func (p *plan) runFileSnapshotBatched(
 		e.file.workers[worker].eval.bindMatches(e.Workspace.matchQueries)
 		e.file.workers[worker].eval.bindCorrelations(e.Workspace.correlations)
 	}
-	pool.start(fileJob{
+	pool.job = fileJob{
 		p: p, snapshot: snapshot, overlay: overlay, masks: candidateMasks,
 		scanRange: rangeSource, skip: skipFilter, slots: slots,
 		spaces: e.file.workers, segments: e.file.segments,
 		arenas: e.file.arenas, opts: n, active: n.workers,
 		budget: &e.Workspace.aggregateBudget, cancel: e.Options.Cancel,
-	})
-	cancel := func() { pool.stopped.Store(true) }
-
-	var firstErr error
-	limitReached := false
-	orderedRows := 0 // survives spills that empty the in-memory frontier
-	rows := e.file.rows[:0]
-	var rowBytes int64
-	var resultRows int
-	var resultPayloadBytes int64
-	rowRuns := e.file.rowRuns[:0]
-	var accs []aggAcc
-	// compactAt alternates the consumer's own row arena; see the unordered
-	// LIMIT trim below.
-	compactAt := 0
-	var groupBytes int64
-	groupRuns := e.file.groupRuns[:0]
-
-	// nextSequence is the batch the consumer is working on, and it is declared
-	// out here because consume publishes it: every sequence up to and including
-	// it has been consumed, so when consume also drops their rows, that is the
-	// frontier the workers rewind their arenas against.
-	nextSequence := uint64(0)
-	consume := func(part filePartial) {
-		// Partials are consumed in source order. Once the ordered prefix is
-		// complete, drain speculative batches without retaining their rows.
-		if limitReached {
-			return
-		}
-		if part.err != nil {
-			if firstErr == nil {
-				firstErr = part.err
-			}
-			cancel()
-			return
-		}
-		if firstErr != nil {
-			return
-		}
-		if cancelErr := cancellationError(e.Options.Cancel); cancelErr != nil {
-			firstErr = cancelErr
-			cancel()
-			return
-		}
-		switch {
-		case p.grouped:
-			for i := range part.groups {
-				if cancelErr := cancellationCheckpoint(e.Options.Cancel, i); cancelErr != nil {
-					firstErr = cancelErr
-					cancel()
-					return
-				}
-				g := &part.groups[i]
-				h := keyhash.String(g.key)
-				id, pos, ok := byKey.lookupStringSlot(g.key, h, groups)
-				if ok {
-					dst := &groups[id]
-					if err := mergeAggs(
-						dst.accs, g.accs, p.columns, &e.Workspace.aggregateBudget,
-					); err != nil {
-						firstErr = err
-						cancel()
-						return
-					}
-					if g.first < dst.first {
-						dst.first = g.first
-					}
-					continue
-				}
-				byKey.insertAt(pos, h, len(groups))
-				groups = append(groups, *g)
-				groupBytes += g.bytes
-			}
-			if groupBytes >= n.mergeBytes && len(groups) != 0 {
-				run, spillErr := spills.writeGroups(groups)
-				if spillErr != nil {
-					firstErr = spillErr
-					cancel()
-				} else {
-					groupRuns = append(groupRuns, run)
-					// Clearing rather than replacing the index and the
-					// frontier keeps their capacity for the next fill while
-					// still dropping every reference to the spilled groups —
-					// handing that memory back is the whole point of the
-					// spill, and the arena retirement below is the other half
-					// of it. The index has to go with them: writeGroups sorted
-					// the frontier in place, so the positions it holds are no
-					// longer the groups they named.
-					byKey.reset()
-					clear(groups)
-					groups = groups[:0]
-					groupBytes = 0
-					pool.dropped.Store(nextSequence + 1)
-				}
-			}
-		case p.singleRow:
-			if cancelErr := cancellationError(e.Options.Cancel); cancelErr != nil {
-				firstErr = cancelErr
-				cancel()
-				return
-			}
-			if accs == nil {
-				accs = resize(e.file.accs, len(p.columns))
-				resetAggs(accs)
-				e.file.accs = accs
-			}
-			if err := mergeAggs(
-				accs, part.accs, p.columns, &e.Workspace.aggregateBudget,
-			); err != nil {
-				firstErr = err
-				cancel()
-				return
-			}
-		default:
-			if len(p.order) == 0 {
-				admit := len(part.rows)
-				if p.hasLimit {
-					admit = min(admit, max(p.limit-resultRows, 0))
-				}
-				for i := 0; i < admit; i++ {
-					if cancelErr := cancellationCheckpoint(e.Options.Cancel, i); cancelErr != nil {
-						firstErr = cancelErr
-						cancel()
-						return
-					}
-					payload, ok := fileResultPayloadBytes(part.rows[i])
-					if !ok || resultPayloadBytes > int64(^uint64(0)>>1)-payload {
-						firstErr = e.Result.resultByteBudgetError(
-							resultRows+1, int64(^uint64(0)>>1),
-						)
-						cancel()
-						return
-					}
-					resultPayloadBytes += payload
-				}
-				resultRows += admit
-				if _, err := e.Result.checkResultBudget(
-					len(p.columns), resultRows, resultPayloadBytes,
-				); err != nil {
-					firstErr = err
-					cancel()
-					return
-				}
-			}
-			if orderedLimit {
-				part.rows = part.rows[:min(len(part.rows), p.limit-orderedRows)]
-				orderedRows += len(part.rows)
-			}
-			if len(p.order) != 0 {
-				if len(part.rows) > math.MaxInt-resultRows {
-					firstErr = e.Result.resultByteBudgetError(math.MaxInt, math.MaxInt64)
-					cancel()
-					return
-				}
-				resultRows += len(part.rows)
-			}
-			rows = append(rows, part.rows...)
-			if orderedLimit && orderedRows == p.limit {
-				limitReached = true
-				cancel()
-			}
-			rowBytes += part.bytes
-			// An unordered LIMIT needs only the earliest source ordinals.
-			if len(p.order) == 0 && p.hasLimit &&
-				len(rows) > unorderedTrimThreshold(p.limit) {
-				slices.SortFunc(rows, compareFileOrdinal)
-				rows = rows[:p.limit]
-				// The rows just dropped are the majority, and their bytes live
-				// in the workers' arenas, which only their owning goroutine may
-				// touch. Re-detaching the few survivors into the consumer's own
-				// arena is what makes those generations abandonable — without
-				// it, a LIMIT over a corpus with many matches would accumulate
-				// every selected row it ever discarded, which is exactly the
-				// unbounded frontier the trim exists to prevent.
-				//
-				// The consumer's arena is double-buffered because the survivors
-				// are read out of the buffer the previous trim packed them into
-				// while the current trim is writing the next one. Both are
-				// bounded by the limit, so neither grows with the corpus.
-				survivors := &e.file.compact[compactAt]
-				compactAt ^= 1
-				survivors.rewind()
-				for i := range rows {
-					if cancelErr := cancellationCheckpoint(e.Options.Cancel, i); cancelErr != nil {
-						firstErr = cancelErr
-						cancel()
-						return
-					}
-					repacked, repackErr := repackRow(survivors, rows[i])
-					if repackErr != nil {
-						firstErr = repackErr
-						cancel()
-						return
-					}
-					rows[i] = repacked
-				}
-				pool.dropped.Store(nextSequence + 1)
-				rowBytes = estimateRows(rows)
-			}
-			if len(p.order) != 0 && rowBytes >= n.mergeBytes && len(rows) != 0 {
-				run, spillErr := spills.writeRows(p, rows)
-				if spillErr != nil {
-					firstErr = spillErr
-					cancel()
-				} else {
-					rowRuns = append(rowRuns, run)
-					// The spilled rows own the bytes they detached, so
-					// truncating alone would leave the retained header
-					// array pinning every one of them and the frontier
-					// would never actually shrink. Clearing first drops
-					// the references and keeps only the capacity, and
-					// retiring the arenas is the other half: the bytes
-					// themselves live in the workers' storage, and only
-					// their owning goroutine may abandon it.
-					clear(rows)
-					rows = rows[:0]
-					rowBytes = 0
-					pool.dropped.Store(nextSequence + 1)
-				}
-			}
-		}
-		if part.bytes > stats.BufferedBytes {
-			stats.BufferedBytes = part.bytes
-		}
-		if rowBytes+groupBytes > stats.BufferedBytes {
-			stats.BufferedBytes = rowBytes + groupBytes
-		}
 	}
-	// Partials arrive in completion order and must be consumed in sequence
-	// order. The reorder buffer is the batch ring rather than a map keyed by
-	// sequence: the credit protocol already bounds the number of in-flight
-	// sequences to the ring's length, so a slot is always free when its
-	// sequence arrives, and a fixed ring costs no hashing and no per-execution
-	// map.
-	//
-	// The loop ends when the scanner has reported how many batches it published
-	// and every one of them has been consumed. That is the same termination
-	// condition closing the partials channel used to express, restated as a
-	// count so the channel can outlive the execution — and it is what makes the
-	// balance argument on filePool a fact about this loop rather than a hope:
-	// every credit taken is released here, exactly once, before the loop can
-	// decide it is finished. scanDone is read through a local the receive nils
-	// out, so the arm stops being selectable once it has fired.
+	pool.stopped.Store(false)
+	pool.dropped.Store(0)
 	var scan fileScanResult
-	scanDone := pool.scanDone
-	for scanDone != nil || nextSequence < scan.batches {
-		select {
-		case part := <-pool.partials:
-			slots[part.seq%uint64(len(slots))].partial = part
-			slots[part.seq%uint64(len(slots))].ready = true
-			for {
-				slot := &slots[nextSequence%uint64(len(slots))]
-				if !slot.ready {
-					break
+	if inline {
+		pool.scanRows(m.sink)
+		scan = pool.scan.out
+		pool.job = fileJob{}
+	} else {
+		// Partials arrive in completion order and must be consumed in sequence
+		// order. The reorder buffer is the batch ring rather than a map keyed by
+		// sequence: the credit protocol already bounds the number of in-flight
+		// sequences to the ring's length, so a slot is always free when its
+		// sequence arrives, and a fixed ring costs no hashing and no per-execution
+		// map.
+		//
+		// The loop ends when the scanner has reported how many batches it published
+		// and every one of them has been consumed. That is the same termination
+		// condition closing the partials channel used to express, restated as a
+		// count so the channel can outlive the execution — and it is what makes the
+		// balance argument on filePool a fact about this loop rather than a hope:
+		// every credit taken is released here, exactly once, before the loop can
+		// decide it is finished. scanDone is read through a local the receive nils
+		// out, so the arm stops being selectable once it has fired.
+		pool.start()
+		scanDone := pool.scanDone
+		for scanDone != nil || m.seq < scan.batches {
+			select {
+			case part := <-pool.partials:
+				slots[part.seq%uint64(len(slots))].partial = part
+				slots[part.seq%uint64(len(slots))].ready = true
+				for {
+					slot := &slots[m.seq%uint64(len(slots))]
+					if !slot.ready {
+						break
+					}
+					slot.ready = false
+					part := slot.partial
+					slot.partial = filePartial{}
+					m.consume(part)
+					<-pool.credits
+					m.seq++
 				}
-				slot.ready = false
-				part := slot.partial
-				slot.partial = filePartial{}
-				consume(part)
-				<-pool.credits
-				nextSequence++
+			case done := <-scanDone:
+				scan, scanDone = done, nil
 			}
-		case done := <-scanDone:
-			scan, scanDone = done, nil
+		}
+		if !pool.finish() && m.err == nil {
+			m.err = errFileExecutionUnbalanced
 		}
 	}
-	if !pool.finish() && firstErr == nil {
-		firstErr = errFileExecutionUnbalanced
-	}
-	// The locals above grew by append; handing their backing arrays back to
+	firstErr, rows, groups, accs, resultRows := m.err, m.rows, m.groups, m.accs, m.resultRows
+	rowRuns, groupRuns := m.rowRuns, m.groupRuns
+	stats.BufferedBytes = m.buffered
+	// The frontier grew by append; handing its backing arrays back to
 	// the Exec is what makes the next execution of the same shape find them
 	// warm. The group frontier goes back here rather than in the grouped arm
 	// below, because the error return between the two would otherwise leave

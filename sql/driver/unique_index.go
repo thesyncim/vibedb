@@ -426,11 +426,12 @@ func checkTransactionUnique(ctx context.Context, state *txTable, changes []stage
 }
 
 func tableHasUniqueIndexes(table *table) bool {
-	if table == nil || table.meta == nil {
-		return false
-	}
-	for i := range table.meta.Indexes {
-		if table.meta.Indexes[i].Unique {
+	return table != nil && table.meta != nil && hasUniqueIndex(table.meta.Indexes)
+}
+
+func hasUniqueIndex(indexes []indexMeta) bool {
+	for i := range indexes {
+		if indexes[i].Unique {
 			return true
 		}
 	}

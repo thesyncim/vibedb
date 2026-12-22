@@ -1,6 +1,9 @@
 package sql
 
-import "slices"
+import (
+	"fmt"
+	"slices"
+)
 
 // WalkSelectStatements visits every statement in a SELECT graph once, including
 // CTE definitions, derived relations, set leaves, and subqueries in any
@@ -29,15 +32,31 @@ func EachSubquery(s *SelectStmt, visit func(*SelectStmt) error) error {
 // own query, the SELECTs that stand for its WHERE and RETURNING clauses, and
 // the subqueries of its expressions. A query that tree keeps as text only,
 // as a data-modifying CTE does, is not visited.
+//
+// It fails on a kind of relation or expression it does not know, because that
+// one may hold a query where the walk does not look.
 func WalkStatementSelects(tree *Statement, visit func(*SelectStmt) error) error {
-	w := selectWalk{visit: visit}
+	w := selectWalk{visit: visit, strict: true}
 	return w.statement(tree)
+}
+
+// The last kinds the walks in this file know. A kind added after one of them
+// needs a look at what it holds, and where, before the constant moves.
+const (
+	lastWalkedExpr     = ExprScalarTruth
+	lastWalkedScalar   = ScalarSubquery
+	lastWalkedRelation = RelationFunction
+)
+
+func unknownKindError(what string, kind uint8) error {
+	return fmt.Errorf("vibedb/sql: unknown %s kind %d", what, kind)
 }
 
 type selectWalk struct {
 	visit   func(*SelectStmt) error
 	scalars func(*ScalarExpr) error
 	shallow bool // stop at each query
+	strict  bool // fail on an unknown kind
 	first   *SelectStmt
 	seen    map[*SelectStmt]bool
 }
@@ -228,6 +247,9 @@ func (w *selectWalk) query(s *SelectStmt) error {
 		return w.set(s.Set.Root)
 	}
 	for i := range s.From {
+		if kind := s.From[i].Kind; w.strict && kind > lastWalkedRelation {
+			return unknownKindError("relation", uint8(kind))
+		}
 		if err := w.query(s.From[i].Query); err != nil {
 			return err
 		}
@@ -257,6 +279,9 @@ func (w *selectWalk) predicate(e *Expr) error {
 	if e == nil {
 		return nil
 	}
+	if w.strict && e.Kind > lastWalkedExpr {
+		return unknownKindError("condition", uint8(e.Kind))
+	}
 	if err := w.query(e.Subquery); err != nil {
 		return err
 	}
@@ -277,6 +302,9 @@ func (w *selectWalk) predicate(e *Expr) error {
 func (w *selectWalk) scalar(e *ScalarExpr) error {
 	if e == nil {
 		return nil
+	}
+	if w.strict && e.Kind > lastWalkedScalar {
+		return unknownKindError("expression", uint8(e.Kind))
 	}
 	if w.scalars != nil {
 		if err := w.scalars(e); err != nil {
@@ -448,11 +476,132 @@ func AnyPath(s *SelectStmt, visit func(column int, path *PathExpr) bool) bool {
 	return w.block(s)
 }
 
-// blockWalk walks for AnyTable, which follows every query, or for AnyPath,
-// which stays in one.
+// ReadsTarget reports whether an INSERT, UPDATE, DELETE or MERGE reads a
+// column of the table it writes. As in PostgreSQL, that takes the SELECT
+// privilege besides the one to write: a condition, an assigned expression, a
+// RETURNING column and the key ON CONFLICT names can each tell what a row
+// holds. A reference that cannot be told apart from one to the target counts.
+func ReadsTarget(tree *Statement) bool {
+	w := blockWalk{column: -1, path: inTarget, nested: nestedReadsTarget}
+	return w.statement(tree)
+}
+
+func inTarget(_ int, p *PathExpr) bool { return p.Source <= 0 }
+
+// inPostimage tells the new row, slot 0 of [postimage, source1, ...], from the
+// joined columns that follow it. See [UpdateStmt.ReturningSources].
+func inPostimage(_ int, p *PathExpr) bool {
+	return len(p.Segments) == 0 || !p.Segments[0].IsIndex || p.Segments[0].Index == 0
+}
+
+func (w *blockWalk) statement(tree *Statement) bool {
+	switch {
+	case tree == nil:
+		return false
+	case tree.Insert != nil:
+		s := tree.Insert
+		return s.OnConflictUpdate != nil || s.ConflictTarget != nil || len(s.ConflictTargets) != 0 ||
+			w.clause(s.Returning)
+	case tree.Update != nil:
+		s := tree.Update
+		for i := range s.Assignments {
+			if w.scalar(s.Assignments[i].Expr) {
+				return true
+			}
+		}
+		if w.clause(s.Filter) || w.sortKeys(s.OrderBy) {
+			return true
+		}
+		if len(s.ReturningSources) != 0 {
+			w.path = inPostimage
+		}
+		return w.clause(s.Returning)
+	case tree.Delete != nil:
+		s := tree.Delete
+		return w.clause(s.Filter) || w.sortKeys(s.OrderBy) || w.clause(s.Returning)
+	case tree.Merge != nil:
+		// MERGE binds its columns when it runs. Until then a path keeps the
+		// qualifier it was written with, and a query inside an expression does
+		// not say which of its paths are outer ones: it counts.
+		source := tree.Merge.SourceAlias
+		if source == "" {
+			source = tree.Merge.SourceTable
+		}
+		w.nested = nil
+		w.path = func(_ int, p *PathExpr) bool { return len(p.Segments) < 2 || p.Segments[0].Key != source }
+		return w.merge(tree.Merge)
+	}
+	return false
+}
+
+func (w *blockWalk) merge(s *MergeStmt) bool {
+	if w.expr(s.OnCond) || w.clause(s.Returning) {
+		return true
+	}
+	for i := range s.Clauses {
+		c := &s.Clauses[i]
+		// WHEN NOT MATCHED sees only the source row.
+		if !c.Matched {
+			continue
+		}
+		if w.expr(c.Condition) {
+			return true
+		}
+		for j := range c.Assignments {
+			if w.scalar(c.Assignments[j].Expr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// clause walks a SELECT that stands for a clause of the statement. The target
+// is the first relation of its FROM.
+func (w *blockWalk) clause(s *SelectStmt) bool {
+	if s == nil {
+		return false
+	}
+	for i := range s.From {
+		ref := &s.From[i]
+		if ref.Kind > lastWalkedRelation || ref.Lateral != nil && (bindsFirst(ref.Lateral) || w.query(ref.Query)) ||
+			ref.Function != nil && slices.ContainsFunc(ref.Function.Args, w.scalar) ||
+			ref.On != nil && (ref.On.Expr == nil || w.expr(ref.On.Expr)) {
+			return true
+		}
+	}
+	return w.block(s)
+}
+
+// bindsFirst reports a reference from a nested query to the first relation of
+// a query around it. Which query that is does not matter: a reference to the
+// target must not be missed, and a nested query's own first relation is rarely
+// referred to from deeper still.
+func bindsFirst(c *CorrelationSpec) bool {
+	return c != nil && slices.ContainsFunc(c.Bindings, func(b CorrelationBinding) bool { return b.Source <= 0 })
+}
+
+// nestedReadsTarget reports whether s, a query inside an expression, may refer
+// to the target of the statement around it.
+func nestedReadsTarget(s *SelectStmt) bool {
+	found := false
+	err := WalkSelectStatements(s, func(q *SelectStmt) error {
+		found = found || bindsFirst(q.Correlation)
+		for i := range q.From {
+			found = found || bindsFirst(q.From[i].Lateral)
+		}
+		return nil
+	})
+	return found || err != nil
+}
+
+// blockWalk walks for AnyTable, which follows every query, or for AnyPath and
+// ReadsTarget, which stay in one and ask nested, if set, about the others. The
+// latter two take an expression of a kind they do not know for a hit.
 type blockWalk struct {
 	table  func(*TableRef) bool
 	path   func(int, *PathExpr) bool
+	nested func(*SelectStmt) bool
 	column int
 }
 
@@ -461,7 +610,7 @@ func (w *blockWalk) query(s *SelectStmt) bool {
 		return false
 	}
 	if w.table == nil {
-		return true
+		return w.nested == nil || w.nested(s)
 	}
 	if s.With != nil {
 		for i := range s.With.CTEs {
@@ -519,12 +668,7 @@ func (w *blockWalk) block(s *SelectStmt) bool {
 			return true
 		}
 	}
-	for i := range s.OrderBy {
-		if w.read(s.OrderBy[i].Path) || w.scalar(s.OrderBy[i].Scalar) {
-			return true
-		}
-	}
-	return w.expr(s.Where) || w.expr(s.Having) ||
+	return w.sortKeys(s.OrderBy) || w.expr(s.Where) || w.expr(s.Having) ||
 		slices.ContainsFunc(s.GroupByScalarExprs(), w.scalar) || slices.ContainsFunc(s.DistinctOnExprs(), w.scalar)
 }
 
@@ -537,6 +681,15 @@ func (w *blockWalk) window(spec *WindowSpec) bool {
 		w.order(spec.OrderBy)
 }
 
+func (w *blockWalk) sortKeys(terms []OrderTerm) bool {
+	for i := range terms {
+		if w.read(terms[i].Path) || w.scalar(terms[i].Scalar) {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *blockWalk) order(terms []WindowOrderTerm) bool {
 	for i := range terms {
 		if w.read(terms[i].Path) || w.scalar(terms[i].Scalar) {
@@ -547,7 +700,7 @@ func (w *blockWalk) order(terms []WindowOrderTerm) bool {
 }
 
 func (w *blockWalk) expr(e *Expr) bool {
-	return e != nil && (w.read(e.Path) || w.read(e.RightPath) || w.scalar(e.ScalarLeft) || w.scalar(e.ScalarRight) ||
+	return e != nil && (w.table == nil && e.Kind > lastWalkedExpr || w.read(e.Path) || w.read(e.RightPath) || w.scalar(e.ScalarLeft) || w.scalar(e.ScalarRight) ||
 		w.query(e.Subquery) || slices.ContainsFunc(e.Kids, w.expr))
 }
 
@@ -555,7 +708,7 @@ func (w *blockWalk) scalar(e *ScalarExpr) bool {
 	if e == nil {
 		return false
 	}
-	if w.read(e.Path) || w.scalar(e.Left) || w.scalar(e.Right) || w.scalar(e.Else) {
+	if w.table == nil && e.Kind > lastWalkedScalar || w.read(e.Path) || w.scalar(e.Left) || w.scalar(e.Right) || w.scalar(e.Else) {
 		return true
 	}
 	for i := range e.Whens {
