@@ -9,6 +9,7 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
 )
 
 // writePlanBind prepares and binds one mutating statement against the standard
@@ -80,26 +81,28 @@ func TestBindInsertRowKeys(t *testing.T) {
 }
 
 // TestBindInsertRejects proves the write planner fails closed on the INSERT
-// shapes it cannot prove single-shard: a missing shard-key column, a document
-// without the shard key, a NULL shard key, and a query source.
+// shapes it cannot route: a row without a key and a query source.
 func TestBindInsertRejects(t *testing.T) {
 	snap := testSnapshot(t, 1)
 
-	// The shard-key column is absent from the flat column list, so the row's
-	// shard key is unknown at routing time.
-	writePlanBind(t, snap,
-		`INSERT INTO messages (n) VALUES (?)`,
-		[]shardservice.Param{shardservice.NumberParam("1")}, ErrDistributedWriteUnsupported)
-
-	// A whole-document row that omits the shard key cannot be routed.
-	writePlanBind(t, snap,
-		`INSERT INTO messages VALUES (?)`,
-		[]shardservice.Param{shardservice.DocumentParam(`{"n":1}`)}, ErrPlanParameters)
-
-	// A NULL shard key is not a placement scalar.
-	writePlanBind(t, snap,
-		`INSERT INTO messages (tenant_id, n) VALUES (?, ?)`,
-		[]shardservice.Param{shardservice.NullParam(), shardservice.NumberParam("1")}, ErrPlanParameters)
+	// A NULL key, a document without the key and a key column the statement does
+	// not name are all NOT NULL violations.
+	for _, tc := range []struct {
+		sql  string
+		args []shardservice.Param
+	}{
+		{`INSERT INTO messages (tenant_id, n) VALUES (?, 1)`, []shardservice.Param{shardservice.NullParam()}},
+		{`INSERT INTO messages VALUES (?)`, []shardservice.Param{shardservice.DocumentParam(`{"n":1}`)}},
+		{`INSERT INTO messages (n) VALUES (?)`, []shardservice.Param{shardservice.NumberParam("1")}},
+	} {
+		plan, err := snap.Prepare(context.Background(), tc.sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := plan.BindWrite(runtimeArgsFor(t, tc.args)); !store.IsNotNullViolation(err) {
+			t.Errorf("%s = %v, want a NOT NULL violation", tc.sql, err)
+		}
+	}
 
 	// A query source requires a distributed source plan the write path has no
 	// single-shard form for.
