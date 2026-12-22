@@ -225,6 +225,10 @@ func (m *Machine) schemaTransitionOutcome(transition SchemaTransitionView) (Tran
 // refuseTransitionLocked durably records a refused transition at meta. The
 // binding, data, sessions and transactions are unchanged; only the applied
 // index, the entry identity and the refusal record advance.
+//
+// A schema change refused under an active transaction also moves
+// State.ContentApplied: that reason ends with the transaction, and every copy
+// was prepared before this entry, so no member's copy can apply later.
 func (m *Machine) refuseTransitionLocked(
 	meta raftmodel.ApplyMeta,
 	digest [32]byte,
@@ -234,6 +238,9 @@ func (m *Machine) refuseTransitionLocked(
 	next := m.nextState(meta, RecordTransitionRefused, digest)
 	next.TransitionRefusal = TransitionRefusal{
 		Applied: meta.Index, Reason: reason, Digest: TransitionCommandDigest(data),
+	}
+	if reason == TransitionRefusedActiveTransactions && IsSchemaTransition(data) {
+		next.ContentApplied = meta.Index
 	}
 	if err := m.persistTransition(next, nil, commandPlan{}); err != nil {
 		return raftmodel.Publication{}, m.fail(err)

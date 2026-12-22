@@ -48,7 +48,8 @@ is part of the apply contract. Changing it today is a schema transition
    at or below the one it names, so elections, refused writes and aborts
    may follow the cut, and a write that commits after it may not. A
    refused transition changes nothing on any replica
-   (`TestSchemaChangeRefusesImageCutBeforeRelease`). Each entry is
+   (`TestSchemaChangeRefusesImageCutBeforeRelease`), and every later copy
+   of it is refused too (`TestRefusedSchemaChangeStaysRefused`). Each entry is
    classified by its kind and the group's fences, never by the rows it
    found, so every replica records the same index
    (`TestContentAppliedDoesNotDependOnRows`).

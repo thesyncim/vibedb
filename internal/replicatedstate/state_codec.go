@@ -148,7 +148,9 @@ type State struct {
 	// relation row or the schema. An image of the group taken at or after it
 	// still describes the group. It depends on the log alone, never on what a
 	// row holds: an entry counts by its kind and the fence and route gate it
-	// met (entryStagesRows), whatever its result. Snapshots carry it, and a
+	// met (entryStagesRows), whatever its result. A schema change refused under
+	// an active transaction counts as well, so that no later copy of it can
+	// apply (refuseTransitionLocked). Snapshots carry it, and a
 	// split child or a restored group starts at its own image's index.
 	ContentApplied uint64
 }

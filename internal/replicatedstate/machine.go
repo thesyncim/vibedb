@@ -2441,13 +2441,21 @@ func (m *Machine) ObserveSchemaTransition(command []byte) (uint64, bool, error) 
 		return 0, false, fmt.Errorf("%w: %v", ErrApplyPoisoned, poison)
 	}
 	state := m.state
-	if !m.schemaTransitioned && state.TransitionRefusal.Digest == TransitionCommandDigest(command) &&
-		state.Binding != schemaTransitionBinding(transition) {
-		// The exact command reached the log and was refused at apply: the
-		// source bundle is unchanged and this command can never commit. A
-		// target that already made the change refuses further copies too.
-		return state.Applied, false, fmt.Errorf("%w: schema transition at %d",
-			ErrTransitionRefused, state.TransitionRefusal.Applied)
+	if !m.schemaTransitioned && state.Binding == transition.From {
+		// This group is still on the change's source. The change can never
+		// commit once its exact bytes were refused at apply, or once an entry
+		// after its image counted as content, which every member's copy meets
+		// alike. A target that already made the change is past this check: it
+		// refuses further copies too.
+		refused := uint64(0)
+		if state.TransitionRefusal.Digest == TransitionCommandDigest(command) {
+			refused = state.TransitionRefusal.Applied
+		} else if state.ContentApplied > transition.SourceApplied {
+			refused = state.ContentApplied
+		}
+		if refused != 0 {
+			return state.Applied, false, fmt.Errorf("%w: schema transition at %d", ErrTransitionRefused, refused)
+		}
 	}
 	if !m.schemaTransitioned || state.LastKind != RecordSchema ||
 		state.LastEntryType != pb.EntryNormal || state.LastTerm == 0 ||
