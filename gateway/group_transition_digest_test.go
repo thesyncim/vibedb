@@ -3,8 +3,9 @@ package gateway
 import (
 	"crypto/sha256"
 	"encoding/binary"
-	"github.com/thesyncim/vibedb/internal/raftservice"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/raftservice"
 )
 
 func TestCommandFenceDigestStartsWithInteger(t *testing.T) {

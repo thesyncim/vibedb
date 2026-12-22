@@ -306,23 +306,26 @@ type postgresSession struct {
 	materialized        query.Result
 	materializedArena   []byte
 	materializedRelease func() error
-	directTarget        shardservice.DirectSQLTarget
-	cancelMu            sync.Mutex
-	cancel              context.CancelFunc
-	stmtCtx             *statementContext
-	stmtCtxActive       bool
-	txWrites            []Query
-	txReadOnly          bool
-	txBeganReadOnly     bool
-	savepoints          []postgresSavepoint
-	distTx              *DistributedTxSession
-	txDDL               *sessionDDLState
-	ddlSavepoints       []sessionDDLSavepoint
-	seqSession          *clusterSequenceSession
-	seqLazy             lazySessionSequences
-	tempSession         *driver.Session
-	tempSavepointNames  []string
-	clock               sessionClock
+	// materializedShared marks columns that belong to a Result, not to the
+	// session's reusable storage.
+	materializedShared bool
+	directTarget       shardservice.DirectSQLTarget
+	cancelMu           sync.Mutex
+	cancel             context.CancelFunc
+	stmtCtx            *statementContext
+	stmtCtxActive      bool
+	txWrites           []Query
+	txReadOnly         bool
+	txBeganReadOnly    bool
+	savepoints         []postgresSavepoint
+	distTx             *DistributedTxSession
+	txDDL              *sessionDDLState
+	ddlSavepoints      []sessionDDLSavepoint
+	seqSession         *clusterSequenceSession
+	seqLazy            lazySessionSequences
+	tempSession        *driver.Session
+	tempSavepointNames []string
+	clock              sessionClock
 	// readPolicy is the session's pgwire read policy, ReadStrong, ReadFollower,
 	// or ReadStale, and staleness its vibedb.read_staleness. They reach only
 	// the per-execute profile of a standalone SELECT, never a shared Executor
@@ -338,6 +341,10 @@ type postgresSession struct {
 }
 
 func (s *postgresSession) releaseMaterialized() error {
+	if s.materializedShared {
+		s.materializedShared = false
+		clear(s.materialized.Columns)
+	}
 	for i := range s.materialized.Columns {
 		clear(s.materialized.Columns[i].Cells)
 		s.materialized.Columns[i].Cells = s.materialized.Columns[i].Cells[:0]
@@ -2182,70 +2189,27 @@ func (s *postgresSession) materializeGatewayResult(result *Result, rows *pgwire.
 			_ = s.releaseMaterialized()
 		}
 	}()
-	if s.rows > 0 && len(result.Rows) > s.rows {
+	if s.rows > 0 && result.Rows.Len() > s.rows {
 		return ErrResultLimit
 	}
 	if s.bytes > 0 {
-		var payload uint64
-		for _, row := range result.Rows {
-			for _, cell := range row {
-				payload += uint64(len(cell.Bytes))
-			}
-		}
-		if retainedResultBytes(len(result.Rows), len(result.Columns), payload) > s.bytes {
+		if retainedResultBytes(result.Rows.Len(), len(result.Columns), result.Rows.PayloadBytes()) > s.bytes {
 			return ErrResultLimit
 		}
 	}
-	previousColumns := materialized.Columns
-	if cap(previousColumns) < len(result.Columns) {
-		for i := range previousColumns {
-			clear(previousColumns[i].Cells)
-		}
+	if result.Rows.Len() != 0 && result.Rows.Columns() != len(result.Columns) {
+		return ErrMergeSchema
+	}
+	// The result's own columns serve the client: no cell is copied.
+	s.materializedShared = true
+	if cap(materialized.Columns) < len(result.Columns) {
 		materialized.Columns = make([]query.ResultColumn, len(result.Columns))
-	} else {
-		for i := len(result.Columns); i < len(previousColumns); i++ {
-			clear(previousColumns[i].Cells)
-			previousColumns[i] = query.ResultColumn{}
-		}
-		materialized.Columns = previousColumns[:len(result.Columns)]
 	}
-	materialized.RowCount = len(result.Rows)
+	clear(materialized.Columns[:cap(materialized.Columns)])
+	materialized.Columns = materialized.Columns[:len(result.Columns)]
+	materialized.RowCount = result.Rows.Len()
 	for i, column := range result.Columns {
-		cells := materialized.Columns[i].Cells
-		if cap(cells) < len(result.Rows) {
-			clear(cells)
-			cells = make([]query.Cell, len(result.Rows))
-		} else {
-			cells = cells[:len(result.Rows)]
-			clear(cells)
-		}
-		materialized.Columns[i] = query.ResultColumn{Header: column.Name, Cells: cells}
-	}
-	cols := len(result.Columns)
-	if cols > 0 && len(result.TypedCells) == len(result.Rows)*cols {
-		for r := range result.Rows {
-			base := r * cols
-			for c := range cols {
-				materialized.Columns[c].Cells[r] = result.TypedCells[base+c]
-			}
-		}
-	} else {
-		for r, row := range result.Rows {
-			if len(row) != cols {
-				return ErrMergeSchema
-			}
-			for c, cell := range row {
-				if cell.Null {
-					materialized.Columns[c].Cells[r] = query.NullCell()
-				} else {
-					value, err := query.ParseJSONCell(cell.Bytes)
-					if err != nil {
-						return err
-					}
-					materialized.Columns[c].Cells[r] = value
-				}
-			}
-		}
+		materialized.Columns[i] = query.ResultColumn{Header: column.Name, Cells: result.Rows.Column(i)}
 	}
 	cursor, err := query.NewResultCursor(materialized)
 	if err != nil {

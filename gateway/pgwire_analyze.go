@@ -1195,8 +1195,8 @@ func (e *Executor) analyzeShard(
 				result.exactRows = rows
 				cellIdx = 1
 			}
-			if len(resp.Rows) > 0 {
-				row := resp.Rows[0]
+			if resp.Rows.Len() > 0 {
+				row := shardservice.JSONRow(&resp.Rows, 0)
 				for _, col := range chunk {
 					ca := result.columns[col]
 					ca.hasExactAgg = true
@@ -1241,7 +1241,7 @@ func (e *Executor) analyzeShard(
 			maxBytes,
 		)
 		if scanErr == nil {
-			result.census = uint64(len(scanResp.Rows)) >= result.exactRows
+			result.census = uint64(scanResp.Rows.Len()) >= result.exactRows
 		} else if !errors.Is(scanErr, ErrResultLimit) {
 			return nil, scanErr
 		}
@@ -1277,13 +1277,13 @@ func (e *Executor) analyzeShard(
 			}
 			projectedDoc = true
 		}
-		result.census = uint64(len(scanResp.Rows)) >= result.exactRows
+		result.census = uint64(scanResp.Rows.Len()) >= result.exactRows
 	}
 
 	allowDiscovery := !explicitCols && !hasDeclared
 	var scratch []byte
 	if projectedDoc {
-		for _, row := range scanResp.Rows {
+		for _, row := range shardservice.JSONRows(&scanResp.Rows) {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -1314,7 +1314,7 @@ func (e *Executor) analyzeShard(
 	}
 	seen := make([]uint64, (analyzeMaxDiscoveredColumns+63)/64)
 
-	for rowOrdinal, row := range scanResp.Rows {
+	for rowOrdinal, row := range shardservice.JSONRows(&scanResp.Rows) {
 		if rowOrdinal&1023 == 0 && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -1466,12 +1466,12 @@ func mergeColumnAcrossShards(
 ) (ColumnStatistics, GroupStatistics) {
 	if totalRows == 0 {
 		return ColumnStatistics{
-				Path:     colPath,
-				Distinct: queryplanner.ExactEstimate(0),
-			}, GroupStatistics{
-				Paths:    []string{colPath},
-				Distinct: queryplanner.ExactEstimate(0),
-			}
+			Path:     colPath,
+			Distinct: queryplanner.ExactEstimate(0),
+		}, GroupStatistics{
+			Paths:    []string{colPath},
+			Distinct: queryplanner.ExactEstimate(0),
+		}
 	}
 
 	mergedSketch := newAnalyzeDistinctSketch(analyzeDistinctSketchCap)
@@ -1618,17 +1618,17 @@ func mergeColumnAcrossShards(
 	}
 
 	return ColumnStatistics{
-			Path:          colPath,
-			Distinct:      distinct,
-			NullFraction:  nullFrac,
-			AvgValueBytes: avgValBytes,
-			MostCommon:    mostCommon,
-			Histogram:     histogram,
-		}, GroupStatistics{
-			Paths:      []string{colPath},
-			Distinct:   groupDistinct,
-			MostCommon: groupMCV,
-		}
+		Path:          colPath,
+		Distinct:      distinct,
+		NullFraction:  nullFrac,
+		AvgValueBytes: avgValBytes,
+		MostCommon:    mostCommon,
+		Histogram:     histogram,
+	}, GroupStatistics{
+		Paths:      []string{colPath},
+		Distinct:   groupDistinct,
+		MostCommon: groupMCV,
+	}
 }
 
 // scaleSampledDistinct applies the Haas-Stokes / PostgreSQL analyze.c
@@ -1894,14 +1894,17 @@ func buildAnalyzeHistogram(
 // --- JSON & Cell Helpers -----------------------------------------------------
 
 func parseAnalyzeUint64Cell(resp *shardservice.ShardResponse, rowIdx, colIdx int) (uint64, error) {
-	if resp == nil || rowIdx >= len(resp.Rows) || colIdx >= len(resp.Rows[rowIdx]) {
+	if resp == nil || rowIdx >= resp.Rows.Len() || colIdx >= resp.Rows.Columns() {
 		return 0, nil
 	}
-	cell := resp.Rows[rowIdx][colIdx]
-	if cell.Null || len(cell.Bytes) == 0 {
+	cell := resp.Rows.Cell(rowIdx, colIdx)
+	if cell.IsNull() {
 		return 0, nil
 	}
-	s := strings.TrimSpace(string(cell.Bytes))
+	if n, ok := cell.Int64(); ok && n >= 0 {
+		return uint64(n), nil
+	}
+	s := string(cell.JSON())
 	if u, err := strconv.ParseUint(s, 10, 64); err == nil {
 		return u, nil
 	}

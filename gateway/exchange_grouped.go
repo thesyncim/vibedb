@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedagg"
 	"github.com/thesyncim/vibedb/internal/exchange"
 	"github.com/thesyncim/vibedb/internal/hlc"
@@ -182,7 +183,7 @@ func (e *Executor) fanoutRepartitionGrouped(
 	repartition := input.repartitionRequest(
 		0, keys, limits.blockRows, limits.blockBytes, limits.producerMemory,
 	)
-	rowsByPartition := make([][][]shardservice.Cell, len(pl.calls))
+	rowsByPartition := make([]colwire.Rows, len(pl.calls))
 	var totals exchangeResultTotals
 	done := make(chan error, 3)
 	go func() {
@@ -241,10 +242,7 @@ func (e *Executor) fanoutRepartitionGrouped(
 		return nil, cleanupErr
 	}
 
-	rows := make([][]shardservice.Cell, 0, totals.rows)
-	for partition := range rowsByPartition {
-		rows = append(rows, rowsByPartition[partition]...)
-	}
+	rows := joinPartitions(rowsByPartition)
 	rows, err = finalizeGroupedRowsWindow(
 		rows, pl.order, pl.offset, pl.limit, pl.hasLimit, profile.MaxAggregateBytes,
 	)
@@ -283,7 +281,7 @@ func consumeReducedPartition(
 	columns int,
 	profile Profile,
 	totals *exchangeResultTotals,
-	rows *[][]shardservice.Cell,
+	rows *colwire.Rows,
 ) error {
 	decoder := groupedExchangeBlockDecoderPool.Get().(*exchange.BlockDecoder)
 	defer groupedExchangeBlockDecoderPool.Put(decoder)
@@ -308,7 +306,6 @@ func consumeReducedPartition(
 		}
 		cellCount := int(batch.Rows) * columns
 		cells := make([]shardservice.Cell, cellCount)
-		partitionRows := make([][]shardservice.Cell, 0, batch.Rows)
 		var valueBytes uint64
 		for row := 0; row < int(batch.Rows); row++ {
 			decoded := cells[row*columns : (row+1)*columns : (row+1)*columns]
@@ -321,7 +318,6 @@ func consumeReducedPartition(
 				}
 				valueBytes += uint64(len(decoded[column].Bytes))
 			}
-			partitionRows = append(partitionRows, decoded)
 		}
 		if err := totals.add(profile, uint64(batch.Rows), valueBytes); err != nil {
 			return err
@@ -348,7 +344,11 @@ func consumeReducedPartition(
 				offset += n
 			}
 		}
-		*rows = append(*rows, partitionRows...)
+		for ; len(cells) != 0; cells = cells[columns:] {
+			if err := appendSpelledRow(rows, cells[:columns]); err != nil {
+				return errors.Join(ErrMergeSchema, err)
+			}
+		}
 	}
 }
 
@@ -422,9 +422,11 @@ func (e *Executor) fanoutReplicatedRepartitionGrouped(
 	}
 	defaults := profile.withDefaults()
 	partitions := len(pl.calls)
-	mergers := make([]*distributedagg.Merger, partitions)
+	mergers := make([]*groupedAggregateMerger, partitions)
 	for i := range mergers {
-		mergers[i], err = distributedagg.NewMerger(program, keys, defaults.MaxWorkerAggregateBytes)
+		mergers[i], err = newGroupedAggregateMerger(
+			pl.aggregates, pl.extremeOrders, pl.groupKeys, defaults.MaxWorkerAggregateBytes,
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -435,9 +437,9 @@ func (e *Executor) fanoutReplicatedRepartitionGrouped(
 
 	// Each partition owns a buffered channel of small row batches so producers
 	// can hash-route without per-row channel contention.
-	partCh := make([]chan [][]shardservice.Cell, partitions)
+	partCh := make([]chan colwire.Rows, partitions)
 	for i := range partCh {
-		partCh[i] = make(chan [][]shardservice.Cell, 16)
+		partCh[i] = make(chan colwire.Rows, 16)
 	}
 
 	var (
@@ -461,20 +463,17 @@ func (e *Executor) fanoutReplicatedRepartitionGrouped(
 	}
 
 	// Start parallel hash-partition reducer workers.
-	rowsByPartition := make([][][]shardservice.Cell, partitions)
+	rowsByPartition := make([]colwire.Rows, partitions)
 	var reducerWG sync.WaitGroup
 	for p := range partitions {
 		reducerWG.Go(func() {
-			m := mergers[p]
 			for batch := range partCh[p] {
-				for _, row := range batch {
-					if err := m.Add(row); err != nil {
-						recordErr(err)
-						return
-					}
+				if _, err := mergers[p].add(&batch); err != nil {
+					recordErr(err)
+					return
 				}
 			}
-			out, err := m.Finish()
+			out, err := mergers[p].finish()
 			if err != nil {
 				recordErr(err)
 				return
@@ -497,6 +496,7 @@ func (e *Executor) fanoutReplicatedRepartitionGrouped(
 			defer stop()
 			var keyEnc query.JSONGroupKeyEncoder
 			var keyBuf []byte
+			buckets := make([][]int, partitions)
 			return e.client.DoBatches(sctx, pl.calls[idx].address, &req, func(batch *shardservice.ShardResponse) error {
 				if batch == nil {
 					return nil
@@ -516,30 +516,31 @@ func (e *Executor) fanoutReplicatedRepartitionGrouped(
 					}
 					columnsMu.Unlock()
 				}
-				if len(batch.Rows) == 0 {
+				if batch.Rows.Len() == 0 {
 					return nil
 				}
-				// Detach batch cells before handing rows to concurrent reducer goroutines.
-				ownedRows := appendGroupedBatch(nil, batch.Rows)
-				buckets := make([][][]shardservice.Cell, partitions)
-				for _, row := range ownedRows {
-					if len(row) != len(program) {
-						return ErrMergeSchema
-					}
+				if batch.Rows.Columns() != len(program) {
+					return ErrMergeSchema
+				}
+				// The batch outlives the callback in the reducers.
+				owned := batch.Rows.Clone()
+				var err error
+				for i := range buckets {
+					buckets[i] = buckets[i][:0]
+				}
+				for row := range owned.Len() {
 					var part uint32
-					var partErr error
-					part, keyBuf, partErr = partitionGroupedRow(&keyEnc, keyBuf, row, keys, uint32(partitions))
-					if partErr != nil {
-						return partErr
+					if part, keyBuf, err = partitionGroupedRow(&keyEnc, keyBuf, &owned, row, keys, uint32(partitions)); err != nil {
+						return err
 					}
 					buckets[part] = append(buckets[part], row)
 				}
-				for part, rows := range buckets {
-					if len(rows) == 0 {
+				for part, positions := range buckets {
+					if len(positions) == 0 {
 						continue
 					}
 					select {
-					case partCh[part] <- rows:
+					case partCh[part] <- owned.Select(positions):
 					case <-pctx.Done():
 						return pctx.Err()
 					}
@@ -561,21 +562,14 @@ func (e *Executor) fanoutReplicatedRepartitionGrouped(
 	}
 
 	var totalRows, totalBytes uint64
-	for _, partRows := range rowsByPartition {
-		for _, row := range partRows {
-			totalRows++
-			for _, cell := range row {
-				totalBytes += uint64(len(cell.Bytes))
-			}
-		}
+	for i := range rowsByPartition {
+		totalRows += uint64(rowsByPartition[i].Len())
+		totalBytes += rowsByPartition[i].PayloadBytes()
 	}
 	if err := checkAggregate(defaults, totalRows, totalBytes); err != nil {
 		return nil, err
 	}
-	rows := make([][]shardservice.Cell, 0, totalRows)
-	for _, partRows := range rowsByPartition {
-		rows = append(rows, partRows...)
-	}
+	rows := joinPartitions(rowsByPartition)
 	rows, err = finalizeGroupedRowsWindow(
 		rows, pl.order, pl.offset, pl.limit, pl.hasLimit, defaults.MaxAggregateBytes,
 	)
@@ -598,7 +592,14 @@ func (e *Executor) fanoutReplicatedRepartitionGrouped(
 	}, nil
 }
 
-var repartitionNullCellJSON = [...]byte{'n', 'u', 'l', 'l'}
+// joinPartitions concatenates the finished partitions.
+func joinPartitions(parts []colwire.Rows) colwire.Rows {
+	var out colwire.Rows
+	for i := range parts {
+		out.AppendRange(&parts[i], 0, parts[i].Len())
+	}
+	return out
+}
 
 // partitionGroupedRow hashes a partial-aggregate row using the canonical JSON
 // group key encoding (identical to shardservice/repartition.go and
@@ -607,22 +608,24 @@ var repartitionNullCellJSON = [...]byte{'n', 'u', 'l', 'l'}
 func partitionGroupedRow(
 	enc *query.JSONGroupKeyEncoder,
 	keyBuf []byte,
-	row []shardservice.Cell,
+	rows *colwire.Rows,
+	row int,
 	keys []uint16,
 	partitions uint32,
 ) (uint32, []byte, error) {
 	keyBuf = keyBuf[:0]
+	var spelled [32]byte
 	for _, col := range keys {
-		if int(col) >= len(row) {
+		if int(col) >= rows.Columns() {
 			return 0, keyBuf, ErrMergeSchema
 		}
-		c := row[col]
-		val := c.Bytes
-		if c.Null {
-			val = repartitionNullCellJSON[:]
+		cell := &rows.Column(int(col))[row]
+		value := cell.Payload()
+		if value == nil {
+			value = cell.AppendJSON(spelled[:0])
 		}
 		var ok bool
-		keyBuf, ok = enc.Append(keyBuf, val)
+		keyBuf, ok = enc.Append(keyBuf, value)
 		if !ok {
 			return 0, keyBuf, ErrMergeSchema
 		}

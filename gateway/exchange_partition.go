@@ -9,6 +9,8 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
+var groupedNullJSON = [...]byte{'n', 'u', 'l', 'l'}
+
 var ErrExchangePartitionKey = errors.New("gateway: exchange partition key is invalid")
 
 // exchangeRowPartitioner maps canonical result cells onto a fixed stage degree.

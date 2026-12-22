@@ -14,7 +14,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
-	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
@@ -53,17 +52,12 @@ func (a *replicatedSQLAttempt) resultObservations() []ReplicatedGroupReadObserva
 type ReplicatedSQLTransport struct{ Executor *ReplicatedExecutor }
 
 func (transport *ReplicatedSQLTransport) Do(ctx context.Context, _ string, req *shardservice.ShardRequest) (*shardservice.ShardResponse, error) {
-	resp, _, err := transport.DoTyped(ctx, "", req)
-	return resp, err
-}
-
-func (transport *ReplicatedSQLTransport) DoTyped(ctx context.Context, _ string, req *shardservice.ShardRequest) (*shardservice.ShardResponse, []query.Cell, error) {
 	if transport == nil || transport.Executor == nil || req == nil || ctx == nil {
-		return nil, nil, ErrReplicatedRoute
+		return nil, ErrReplicatedRoute
 	}
 	attempt, ok := ctx.Value(replicatedSQLSnapshotKey{}).(*replicatedSQLAttempt)
 	if !ok {
-		return nil, nil, ErrNoCatalog
+		return nil, ErrNoCatalog
 	}
 	var epSlice []ReplicatedEndpoint
 	if attempt.directTarget != nil {
@@ -81,7 +75,7 @@ func (transport *ReplicatedSQLTransport) DoTyped(ctx context.Context, _ string, 
 	planned := req.RoutingVersion
 	if !ok || route.AllocationGeneration != uint64(req.AllocationGeneration) ||
 		route.Command.RoutingVersion > uint64(planned) || route.Command.OwnershipEpoch != uint64(req.OwnershipEpoch) {
-		return nil, nil, ErrStaleGeneration
+		return nil, ErrStaleGeneration
 	}
 	// The shard admits the statement against its own fence. The shell is used
 	// synchronously, so the fence's version is stamped for this dispatch only.
@@ -89,9 +83,9 @@ func (transport *ReplicatedSQLTransport) DoTyped(ctx context.Context, _ string, 
 	// The shard evaluates with the extensions of the generation this
 	// statement routed against, never with state of its own.
 	req.Extensions = attempt.snapshot.extensionImage()
-	response, cells, err := transport.Executor.QuerySQLDirect(ctx, route, req, attempt.directTarget)
+	response, err := transport.Executor.QuerySQLDirect(ctx, route, req, attempt.directTarget)
 	req.RoutingVersion, req.Extensions = planned, ""
-	return response, cells, err
+	return response, err
 }
 
 // DoBatches pages a read-only statement through a shard cursor. Each page
@@ -120,7 +114,7 @@ func (transport *ReplicatedSQLTransport) DoBatches(ctx context.Context, address 
 	var sequence uint32
 	emit := func(page *shardservice.ShardResponse) error {
 		final := page.CursorID == 0
-		if len(page.Rows) == 0 && !final && sequence != 0 {
+		if page.Rows.Len() == 0 && !final && sequence != 0 {
 			return nil
 		}
 		batch := &shardservice.ShardResponse{Kind: shardservice.ResponseRowBatch, Rows: page.Rows,
@@ -204,10 +198,10 @@ type sqlCursorPin struct {
 // stepSQLCursor sends a cursor step to the replica that holds it, at the
 // fence it was opened under. Any change of that replica's serving state
 // loses the cursor; the statement then fails with a retryable error.
-func (executor *ReplicatedExecutor) stepSQLCursor(ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest, size int, pin *sqlCursorPin) (*shardservice.ShardResponse, []query.Cell, error) {
+func (executor *ReplicatedExecutor) stepSQLCursor(ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest, size int, pin *sqlCursorPin) (*shardservice.ShardResponse, error) {
 	if pin.member == 0 {
 		recordCursorLoss("missing_pin", pin, nil, nil)
-		return nil, nil, ErrSQLCursorLost
+		return nil, ErrSQLCursorLost
 	}
 	call := getReplicatedCall()
 	defer putReplicatedCall(call)
@@ -221,7 +215,7 @@ func (executor *ReplicatedExecutor) stepSQLCursor(ctx context.Context, route Rep
 	reply, err := executor.doReplicatedCall(ctx, pin.endpoint, call)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, nil, ctxErr
+			return nil, ctxErr
 		}
 		// A transport can return an admission error directly. Replaying a
 		// shed statement from page one increases pressure on the same node.
@@ -230,29 +224,29 @@ func (executor *ReplicatedExecutor) stepSQLCursor(ctx context.Context, route Rep
 			errors.Is(err, nodemem.ErrQueryMemory) || errors.Is(err, nodemem.ErrQueryShed) ||
 			errors.Is(err, ErrReplicatedUnauthorized) ||
 			(errors.As(err, &diagnostic) && diagnostic.SQLState() == nodemem.SQLStateOutOfMemory) {
-			return nil, nil, err
+			return nil, err
 		}
 		recordCursorLoss("transport", pin, nil, err)
-		return nil, nil, errors.Join(ErrSQLCursorLost, err)
+		return nil, errors.Join(ErrSQLCursorLost, err)
 	}
 	if reply == nil {
 		recordCursorLoss("empty_reply", pin, nil, nil)
-		return nil, nil, ErrSQLCursorLost
+		return nil, ErrSQLCursorLost
 	}
 	response := &reply.Response
 	if validReplicatedTerminalWithoutState(response) {
-		return nil, nil, replicatedResponseRefusal(response)
+		return nil, replicatedResponseRefusal(response)
 	}
 	if response.Kind != shardservice.ReplicatedQueryResult || reply.SQL == nil ||
 		!validReplicatedResponseState(response) || response.State.Fence.Group != route.Group {
 		recordCursorLoss("unexpected_reply", pin, response, nil)
-		return nil, nil, ErrSQLCursorLost
+		return nil, ErrSQLCursorLost
 	}
 	result := reply.SQL
 	if result.Kind != shardservice.ResponseRows && result.Kind != shardservice.ResponseError {
-		return nil, nil, ErrReplicatedRoute
+		return nil, ErrReplicatedRoute
 	}
-	return result, reply.TypedCells, nil
+	return result, nil
 }
 
 // replicatedCallPool recycles the ~750 B per-query call shell. QuerySQL
@@ -271,23 +265,18 @@ func putReplicatedCall(call *shardservice.ReplicatedCall) {
 }
 
 func (executor *ReplicatedExecutor) QuerySQL(ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest) (*shardservice.ShardResponse, error) {
-	resp, _, err := executor.QuerySQLTyped(ctx, route, req)
-	return resp, err
-}
-
-func (executor *ReplicatedExecutor) QuerySQLTyped(ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest) (*shardservice.ShardResponse, []query.Cell, error) {
 	return executor.QuerySQLDirect(ctx, route, req, nil)
 }
 
-func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest, directTarget *shardservice.DirectSQLTarget) (*shardservice.ShardResponse, []query.Cell, error) {
+func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest, directTarget *shardservice.DirectSQLTarget) (*shardservice.ShardResponse, error) {
 	return executor.querySQLDirect(ctx, route, req, directTarget, nil)
 }
 
 // observed receives the actual applied index of the data cut, which can
 // precede the serving state's latest applied index.
-func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest, directTarget *shardservice.DirectSQLTarget, observed *uint64) (*shardservice.ShardResponse, []query.Cell, error) {
+func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest, directTarget *shardservice.DirectSQLTarget, observed *uint64) (*shardservice.ShardResponse, error) {
 	if executor == nil || executor.client == nil || ctx == nil || req == nil || !validReplicatedRoute(route) {
-		return nil, nil, ErrReplicatedRoute
+		return nil, ErrReplicatedRoute
 	}
 	// A plan-owned shell outlives the statement, so the statement's SQL clock
 	// is stamped for this dispatch only, like the extension image.
@@ -315,10 +304,10 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 	}
 	size, err := shardservice.RequestFrameBytes(req)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if size > shardservice.MaxReplicatedSQLRequestBytes {
-		return nil, nil, ErrResultLimit
+		return nil, ErrResultLimit
 	}
 	// The call shell comes from a pool and is built once: attempts are
 	// sequential and restamp only the per-attempt fence in place. The pool
@@ -346,7 +335,7 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 	var joined error
 	for attempt := 0; attempt < executor.maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		var (
 			endpoint ReplicatedEndpoint
@@ -362,7 +351,7 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 		if err != nil {
 			joined = errors.Join(joined, err)
 			if terminalReplicatedDiscoveryError(err) {
-				return nil, nil, joined
+				return nil, joined
 			}
 			preferred = 0
 			continue
@@ -391,11 +380,11 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 			continue
 		}
 		if reply == nil {
-			return nil, nil, ErrReplicatedRoute
+			return nil, ErrReplicatedRoute
 		}
 		response := &reply.Response
 		if validReplicatedTerminalWithoutState(response) {
-			return nil, nil, replicatedResponseRefusal(response)
+			return nil, replicatedResponseRefusal(response)
 		}
 		if validReplicatedUnavailableWithoutState(response) {
 			if !targetedFollower {
@@ -407,7 +396,7 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 		}
 		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||
 			response.State.Fence.AllocationGeneration != route.AllocationGeneration || !replicatedObservedCommandMatches(route, response.State.Fence.Command) {
-			return nil, nil, ErrStaleGeneration
+			return nil, ErrStaleGeneration
 		}
 		switch response.Kind {
 		case shardservice.ReplicatedQueryResult:
@@ -415,17 +404,17 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 			// leader, fence and committed index proof as a bare barrier.
 			if observed != nil && req.GraphRead.Present() && req.ReadPolicy == shardservice.ReadStrong &&
 				(response.State.Fence != state.Fence || response.State.LeaderID != response.State.Fence.MemberID || response.ReadApplied > response.State.Commit) {
-				return nil, nil, ErrReplicatedRoute
+				return nil, ErrReplicatedRoute
 			}
 			if response.Refusal != shardservice.ReplicatedRefusalNone || response.RequestDigest != ([sha256.Size]byte{}) ||
 				response.Outcome != (raftserve.Outcome{}) || len(response.Completion) != 0 ||
 				response.ReadApplied == 0 || response.ReadApplied > response.State.Applied ||
 				(len(response.Value) != 0 && (len(response.Value) < 5 || len(response.Value) > shardservice.MaxReplicatedSQLResultBytes)) || reply.SQL == nil {
-				return nil, nil, ErrReplicatedRoute
+				return nil, ErrReplicatedRoute
 			}
 			result := reply.SQL
 			if result.Kind != shardservice.ResponseRows && result.Kind != shardservice.ResponseError {
-				return nil, nil, ErrReplicatedRoute
+				return nil, ErrReplicatedRoute
 			}
 			if result.Kind == shardservice.ResponseError {
 				if req.ReadPolicy == shardservice.ReadStale && result.ErrorKind == shardservice.ErrorReadHistoryUnavailable {
@@ -440,7 +429,7 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 						joined = errors.Join(joined, shardError(result))
 						continue
 					}
-					return nil, nil, shardError(result)
+					return nil, shardError(result)
 				}
 				if req.ReadPolicy == shardservice.ReadStale && result.ErrorKind == shardservice.ErrorReadCutNotClosed {
 					if targetedFollower && attempt+1 < executor.maxAttempts && skippedCount+1 < len(route.Replicas)-1 {
@@ -462,13 +451,13 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 							joined = errors.Join(joined, shardError(result))
 							continue
 						}
-						return nil, nil, shardError(result)
+						return nil, shardError(result)
 					}
 					// The last candidate, follower or leader replica, has not
 					// closed the cut: an idle group's watermark is frozen.
 					return executor.queryStaleThroughLeader(ctx, route, req, directTarget)
 				}
-				return nil, nil, shardError(result)
+				return nil, shardError(result)
 			}
 			if execution, ok := ctx.Value(replicatedSQLSnapshotKey{}).(*replicatedSQLAttempt); ok && !execution.skipObservations {
 				execution.mu.Lock()
@@ -494,10 +483,10 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 			if pin != nil && result.CursorID != 0 {
 				pin.member, pin.fence, pin.endpoint = response.State.Fence.MemberID, call.Request.Fence, endpoint
 			}
-			return result, reply.TypedCells, nil
+			return result, nil
 		case shardservice.ReplicatedNotLeader:
 			if !validReplicatedNonterminalResponse(response) {
-				return nil, nil, ErrReplicatedRoute
+				return nil, ErrReplicatedRoute
 			}
 			if targetedFollower {
 				fallbackToLeader = true
@@ -507,7 +496,7 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 			preferred = response.State.LeaderID
 		case shardservice.ReplicatedRefusal:
 			if !validReplicatedReadRefusal(response, response.Refusal) {
-				return nil, nil, ErrReplicatedRoute
+				return nil, ErrReplicatedRoute
 			}
 			if response.Refusal == shardservice.ReplicatedRefusalReadBehind && targetedFollower && attempt+1 < executor.maxAttempts {
 				if skippedCount < len(skippedFollowers) {
@@ -526,7 +515,7 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 						joined = errors.Join(joined, replicatedResponseRefusal(response))
 						continue
 					}
-					return nil, nil, replicatedResponseRefusal(response)
+					return nil, replicatedResponseRefusal(response)
 				}
 				// Follower lag on the last attempt is never surfaced while a
 				// leader can answer.
@@ -539,26 +528,26 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 				// bounded backoff and, once retries run out, is a retryable
 				// overload rather than a lost leader.
 				if attempt+1 >= executor.maxAttempts {
-					return nil, nil, newReplicatedReadOverloadError()
+					return nil, newReplicatedReadOverloadError()
 				}
 				preferred = endpoint.Member
 				if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
-					return nil, nil, errors.Join(replicatedResponseRefusal(response), err)
+					return nil, errors.Join(replicatedResponseRefusal(response), err)
 				}
 				continue
 			}
 			if response.Refusal != shardservice.ReplicatedRefusalStaleFence {
-				return nil, nil, replicatedResponseRefusal(response)
+				return nil, replicatedResponseRefusal(response)
 			}
 			if !targetedFollower {
 				executor.leaderHints.invalidate(route, endpoint, state)
 			}
 			preferred = response.State.LeaderID
 		default:
-			return nil, nil, ErrReplicatedRoute
+			return nil, ErrReplicatedRoute
 		}
 	}
-	return nil, nil, errors.Join(ErrReplicatedLeader, joined)
+	return nil, errors.Join(ErrReplicatedLeader, joined)
 }
 
 // discoverFollowerOrReplica probes replicas in route for a replica read,

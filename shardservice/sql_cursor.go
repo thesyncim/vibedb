@@ -597,7 +597,7 @@ fill:
 	response := ensureReplicatedResponse(dst)
 	*response = ReplicatedResponse{Kind: ReplicatedQueryResult, HasState: true, State: c.state, ReadApplied: c.readApplied}
 	if semanticDirect {
-		result := &ShardResponse{Kind: ResponseRows, Columns: c.columns, Rows: page.rows, CursorID: cursorID}
+		result := &ShardResponse{Kind: ResponseRows, Columns: c.columns, Rows: page.rows.Rows, CursorID: cursorID}
 		if !c.observed.IsEmpty() {
 			result.SetObservedTimestamp(c.observed)
 		}
@@ -618,8 +618,7 @@ type sqlCursorPage struct {
 	columns int
 	count   int
 	run     colwire.Rows
-	rows    colwire.Rows
-	arena   []byte
+	rows    colwire.OwnedRows
 	wire    resultWriter
 }
 
@@ -636,7 +635,7 @@ func (p *sqlCursorPage) add(cursor *query.Cursor, n int) error {
 		}
 		return nil
 	}
-	p.rows, p.arena = appendOwnedRun(p.rows, p.arena, cursor, p.columns, n)
+	p.rows.AppendRun(cursor, p.columns, n)
 	return nil
 }
 

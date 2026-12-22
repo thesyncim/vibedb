@@ -94,7 +94,7 @@ func (executor *Executor) executeReplicatedDMLRead(
 		}
 		return nil, err
 	}
-	if uint64(len(res.Rows)) > remainingMutations {
+	if uint64(res.Rows.Len()) > remainingMutations {
 		return nil, ErrTransactionMutationLimit
 	}
 	return res, nil
@@ -266,13 +266,13 @@ func (executor *Executor) scanReplicatedSQLStatement(
 	if err != nil {
 		return 0, err
 	}
-	if len(matched.Rows) == 0 {
+	if matched.Rows.Len() == 0 {
 		statement.scannedRows = nil
 		return 0, nil
 	}
-	rows := make([]replicatedSQLScannedRow, 0, len(matched.Rows))
+	rows := make([]replicatedSQLScannedRow, 0, matched.Rows.Len())
 	var seenBytes uint64
-	for _, row := range matched.Rows {
+	for _, row := range matched.JSONRows() {
 		if len(row) != 1 || row[0].Null || len(row[0].Bytes) == 0 {
 			return 0, ErrMalformedRequest
 		}
@@ -343,7 +343,7 @@ func (executor *Executor) materializeReplicatedInsertSelect(
 	if err != nil {
 		return 0, err
 	}
-	if len(sourceRes.Rows) == 0 {
+	if sourceRes.Rows.Len() == 0 {
 		statement.bound.rowKeys = nil
 		statement.bound.insertDoc = nil
 		statement.bound.insertDocs = nil
@@ -360,11 +360,11 @@ func (executor *Executor) materializeReplicatedInsertSelect(
 		}
 	}
 	constraints := snapshot.declaredTableConstraints(statement.profile.Table)
-	rowCount := len(sourceRes.Rows)
+	rowCount := sourceRes.Rows.Len()
 	rowKeys := make([][]distribution.Scalar, rowCount)
 	docs := make([][]byte, rowCount)
 	var materializedBytes uint64
-	for i, row := range sourceRes.Rows {
+	for i, row := range sourceRes.JSONRows() {
 		maxBytes := replicatedMaxDocBytesInt(
 			statement.profile.MaxDocumentBytes,
 			remainingBytes-materializedBytes,

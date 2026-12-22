@@ -290,7 +290,7 @@ func (e *Executor) queryGlobalIndex(
 		}
 		return globalIndexExecution{
 			result: result, baseTargets: targets, shardsFanned: len(baseCalls) + len(indexCalls),
-			routeKind: baseKind, candidateRows: len(response.Rows),
+			routeKind: baseKind, candidateRows: len(response.Records),
 		}, nil
 	}
 }
@@ -377,7 +377,7 @@ func (e *Executor) queryGlobalIndexReplicated(
 	}
 	return globalIndexExecution{
 		result: result, baseTargets: targets, shardsFanned: len(baseCalls) + len(indexCalls),
-		routeKind: baseKind, candidateRows: len(response.Rows),
+		routeKind: baseKind, candidateRows: len(response.Records),
 	}, nil
 }
 
@@ -546,18 +546,26 @@ func (e *Executor) globalIndexRoundTrip(
 		if err != nil {
 			return nil, err
 		}
-		if err := checkAggregate(profile, uint64(len(response.Rows)), responseBytes(response)); err != nil {
+		if err := checkAggregate(profile, uint64(len(response.Records)), responseBytes(response)); err != nil {
 			return nil, err
 		}
 		return response, nil
 	}
-	result, err := e.fanout(ctx, &plan{calls: calls}, profile)
+	replies, _, err := e.fanoutResponses(ctx, calls, profile)
 	if err != nil {
 		return nil, err
 	}
-	return &shardservice.ShardResponse{
-		Kind: result.Kind, Columns: result.Columns, Rows: result.Rows,
-	}, nil
+	merged := &shardservice.ShardResponse{Kind: shardservice.ResponseRecords, Columns: replies[0].Columns}
+	for _, reply := range replies {
+		if reply.Kind != shardservice.ResponseRecords {
+			return nil, ErrUnmergeableResult
+		}
+		if !slices.Equal(reply.Columns, merged.Columns) {
+			return nil, ErrMergeSchema
+		}
+		merged.Records = append(merged.Records, reply.Records...)
+	}
+	return merged, nil
 }
 
 func globalIndexBaseCalls(
@@ -566,7 +574,7 @@ func globalIndexBaseCalls(
 	query *Query,
 	profile Profile,
 ) ([]shardCall, []distribution.Target, error) {
-	if response == nil || response.Kind != shardservice.ResponseRows ||
+	if response == nil || response.Kind != shardservice.ResponseRecords ||
 		len(response.Columns) != 1 || response.Columns[0].Name != "locator" {
 		return nil, nil, ErrGlobalIndexResult
 	}
@@ -575,11 +583,11 @@ func globalIndexBaseCalls(
 		arena []byte
 		ends  []int
 	}
-	groups := make([]baseGroup, 0, min(len(response.Rows), program.baseManifest.ShardCount()))
+	groups := make([]baseGroup, 0, min(len(response.Records), program.baseManifest.ShardCount()))
 	positions := make(map[distribution.ShardID]int, cap(groups))
 	var workspace GlobalIndexWorkspace
-	for rowOrdinal := range response.Rows {
-		row := response.Rows[rowOrdinal]
+	for rowOrdinal := range response.Records {
+		row := response.Records[rowOrdinal]
 		if len(row) != 1 || row[0].Null || len(row[0].Bytes) == 0 {
 			return nil, nil, fmt.Errorf("%w: row %d", ErrGlobalIndexResult, rowOrdinal)
 		}

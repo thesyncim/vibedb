@@ -708,7 +708,7 @@ func roundTripBatches(
 		expectedSequence uint32
 		columnCount      uint32
 		totalRows        uint64
-		totalPayload     uint64
+		totalBytes       uint64
 	)
 	for {
 		resp, err := shardservice.DecodeResponse(conn)
@@ -732,18 +732,18 @@ func roundTripBatches(
 			return fmt.Errorf("%w: row-batch column count changed from %d to %d",
 				ErrUnexpectedError, columnCount, resp.RowBatch.ColumnCount)
 		}
-		batchRows, batchBytes, batchPayload := rowBatchSizes(resp)
+		batchRows, batchBytes := uint64(resp.Rows.Len()), resp.Rows.PayloadBytes()
 		if batchRows > uint64(req.RowBatch.BatchRows) ||
 			batchBytes > uint64(req.RowBatch.BatchBytes) {
 			return fmt.Errorf("%w: shard exceeded negotiated row-batch limits", ErrResultLimit)
 		}
-		if batchRows > req.MaxRows || batchPayload > req.MaxResultBytes ||
+		if batchRows > req.MaxRows || batchBytes > req.MaxResultBytes ||
 			totalRows > req.MaxRows-batchRows ||
-			totalPayload > req.MaxResultBytes-batchPayload {
+			totalBytes > req.MaxResultBytes-batchBytes {
 			return fmt.Errorf("%w: shard exceeded negotiated total result limits", ErrResultLimit)
 		}
 		totalRows += batchRows
-		totalPayload += batchPayload
+		totalBytes += batchBytes
 		if !resp.RowBatch.Final && resp.HasReadPosition {
 			return fmt.Errorf("%w: a non-final row batch carried a read proof", ErrUnexpectedError)
 		}
@@ -778,27 +778,6 @@ func validateBatchCall(
 		return fmt.Errorf("%w: row batches require a consumer", ErrMalformedRequest)
 	}
 	return nil
-}
-
-// rowBatchSizes returns negotiated accounting without converting any cell to a
-// string. Batch bytes match shardservice.RowBatchRequest (wire row data), while
-// payload bytes are a safe lower bound on the SQL engine's stricter logical
-// ResultBytes accounting.
-func rowBatchSizes(resp *shardservice.ShardResponse) (rows, batchBytes, payload uint64) {
-	rows = uint64(len(resp.Rows))
-	for i := range resp.Rows {
-		for j := range resp.Rows[i] {
-			cell := resp.Rows[i][j]
-			batchBytes++ // null/non-null marker
-			if cell.Null {
-				continue
-			}
-			n := uint64(len(cell.Bytes))
-			batchBytes += 4 + n
-			payload += n
-		}
-	}
-	return rows, batchBytes, payload
 }
 
 // validateRequestPosition binds a session minimum to the logical shard named

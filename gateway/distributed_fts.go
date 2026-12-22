@@ -9,11 +9,12 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // preparedFTSPlan holds the compile-once metadata for a multi-shard full-text
@@ -781,7 +782,7 @@ func (e *Executor) fanoutFTS(ctx context.Context, pl *plan, p Profile) (*Result,
 				}
 				results[i] = resp
 
-				rows := uint64(len(resp.Rows))
+				rows := uint64(resp.Rows.Len())
 				b := responseBytes(resp)
 				mu.Lock()
 				totalRows += rows
@@ -840,33 +841,28 @@ func (e *Executor) fanoutFTS(ctx context.Context, pl *plan, p Profile) (*Result,
 		return &Result{Kind: shardservice.ResponseRows, Columns: columns}, nil
 	}
 
-	var rows [][]shardservice.Cell
+	var rows colwire.Rows
 	if pl.fts.orderByScoreOnly && !pl.fts.scoreAsc {
 		rows, err = mergeFTSTopK(
-			scratch, results, int(pl.fts.mergeScoreCol),
-			pl.offset, pl.limit, pl.hasLimit, pl.fts.stripScoreCol,
+			scratch, results, int(pl.fts.mergeScoreCol), pl.offset, pl.limit, pl.hasLimit,
 		)
 	} else {
-		allRows := concatRows(results, 0)
-		if len(pl.order) > 0 {
-			rows, err = finalizeGroupedRowsWindow(
-				allRows, pl.order, pl.offset, pl.limit, pl.hasLimit, p.MaxAggregateBytes,
-			)
-		} else {
-			rows = sliceGroupedWindow(allRows, pl.offset, pl.limit, pl.hasLimit)
+		total := 0
+		for _, resp := range results {
+			total += resp.Rows.Len()
 		}
-		if err == nil && pl.fts.stripScoreCol {
-			stripCol := int(pl.fts.mergeScoreCol)
-			for i := range rows {
-				rows[i] = stripGatewayCellAt(rows[i], stripCol)
-			}
-		}
+		rows, err = finalizeGroupedRowsWindow(
+			concatRows(results, 0, total), pl.order, pl.offset, pl.limit, pl.hasLimit, p.MaxAggregateBytes,
+		)
 	}
 	if err != nil {
 		return nil, err
 	}
 	if pl.fts.stripScoreCol {
 		columns = stripGatewayColumnAt(columns, int(pl.fts.mergeScoreCol))
+		if score := int(pl.fts.mergeScoreCol); score >= 0 && score < rows.Columns() {
+			rows = rows.DropColumn(score)
+		}
 	}
 	e.metrics.observeResult(totalRows, totalBytes)
 	return &Result{Kind: shardservice.ResponseRows, Columns: columns, Rows: rows}, nil
@@ -940,12 +936,12 @@ func (e *Executor) fanoutFTSStats(
 					fail(err)
 					return
 				}
-				if resp == nil || resp.Kind != shardservice.ResponseRows ||
-					len(resp.Rows) != 1 || len(resp.Rows[0]) != 1 || resp.Rows[0][0].Null {
+				if resp == nil || resp.Kind != shardservice.ResponseRecords ||
+					len(resp.Records) != 1 || len(resp.Records[0]) != 1 || resp.Records[0][0].Null {
 					fail(ErrUnmergeableResult)
 					return
 				}
-				if decErr := scratch.shardStats[i].Decode(resp.Rows[0][0].Bytes); decErr != nil {
+				if decErr := scratch.shardStats[i].Decode(resp.Records[0][0].Bytes); decErr != nil {
 					fail(decErr)
 					return
 				}
@@ -981,14 +977,13 @@ func mergeFTSTopK(
 	offset int,
 	limit int,
 	hasLimit bool,
-	stripScoreCol bool,
-) ([][]shardservice.Cell, error) {
+) (colwire.Rows, error) {
 	total := 0
 	for _, resp := range results {
-		total += len(resp.Rows)
+		total += resp.Rows.Len()
 	}
 	if total == 0 {
-		return nil, nil
+		return colwire.Rows{}, nil
 	}
 
 	if cap(scratch.scoredBuf) < total {
@@ -1004,12 +999,16 @@ func mergeFTSTopK(
 
 	for s, resp := range results {
 		start := len(scratch.scoredBuf)
-		for r, row := range resp.Rows {
+		var scores []query.Cell
+		if scoreCol >= 0 && scoreCol < resp.Rows.Columns() {
+			scores = resp.Rows.Column(scoreCol)
+		}
+		for r := range resp.Rows.Len() {
 			var sc float64
-			if scoreCol >= 0 && scoreCol < len(row) && !row[scoreCol].Null {
-				v, err := strconv.ParseFloat(byteview.String(row[scoreCol].Bytes), 64)
-				if err != nil {
-					return nil, fmt.Errorf("%w: invalid FTS score cell: %v", ErrUnmergeableResult, err)
+			if scores != nil && !scores[r].IsNull() {
+				v, ok := scores[r].Float64()
+				if !ok {
+					return colwire.Rows{}, fmt.Errorf("%w: invalid FTS score cell", ErrUnmergeableResult)
 				}
 				sc = v
 			}
@@ -1027,7 +1026,7 @@ func mergeFTSTopK(
 	need := total
 	if hasLimit {
 		if offset >= total {
-			return nil, nil
+			return colwire.Rows{}, nil
 		}
 		if limit < total-offset {
 			need = offset + limit
@@ -1037,20 +1036,16 @@ func mergeFTSTopK(
 	hits := scratch.merger.Merge(scratch.shardResults, need, scratch.hits[:0])
 	scratch.hits = hits
 	if offset >= len(hits) {
-		return nil, nil
+		return colwire.Rows{}, nil
 	}
 	hits = hits[offset:]
 	if hasLimit && len(hits) > limit {
 		hits = hits[:limit]
 	}
 
-	out := make([][]shardservice.Cell, len(hits))
-	for i, h := range hits {
-		row := results[h.ShardID].Rows[h.Doc]
-		if stripScoreCol {
-			row = stripGatewayCellAt(row, scoreCol)
-		}
-		out[i] = row
+	out := colwire.NewRows(results[0].Rows.Columns(), len(hits))
+	for _, h := range hits {
+		out.AppendRange(&results[h.ShardID].Rows, int(h.Doc), int(h.Doc)+1)
 	}
 	return out, nil
 }
@@ -1062,15 +1057,5 @@ func stripGatewayColumnAt(cols []shardservice.Column, idx int) []shardservice.Co
 	out := make([]shardservice.Column, 0, len(cols)-1)
 	out = append(out, cols[:idx]...)
 	out = append(out, cols[idx+1:]...)
-	return out
-}
-
-func stripGatewayCellAt(row []shardservice.Cell, idx int) []shardservice.Cell {
-	if idx < 0 || idx >= len(row) {
-		return row
-	}
-	out := make([]shardservice.Cell, 0, len(row)-1)
-	out = append(out, row[:idx]...)
-	out = append(out, row[idx+1:]...)
 	return out
 }

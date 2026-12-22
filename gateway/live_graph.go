@@ -386,7 +386,7 @@ func (g *liveGraphCatalog) readPage(ctx context.Context, i int, probe graphwalk.
 	}
 
 	req.MaxRows, req.MaxResultBytes = 1, uint64(limit)
-	resp, _, err := g.data.querySQLDirect(ctx, route, req, direct, applied)
+	resp, err := g.data.querySQLDirect(ctx, route, req, direct, applied)
 	if err != nil {
 		return graphwalk.Page{}, err
 	}

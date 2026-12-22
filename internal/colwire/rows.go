@@ -47,8 +47,14 @@ func (r *Rows) Len() int { return r.n }
 // Columns reports the number of columns.
 func (r *Rows) Columns() int { return len(r.cols) }
 
-// Column borrows column c, one cell per row.
-func (r *Rows) Column(c int) []query.Cell { return r.cols[c][:r.n:r.n] }
+// Column borrows column c, one cell per row. An empty result may not know its
+// columns, so it returns nil for every one.
+func (r *Rows) Column(c int) []query.Cell {
+	if r.n == 0 {
+		return nil
+	}
+	return r.cols[c][:r.n:r.n]
+}
 
 // Cell returns the cell of one row and column.
 func (r *Rows) Cell(row, column int) query.Cell { return r.cols[column][row] }
@@ -144,6 +150,11 @@ func (r *Rows) SetColumn(c int, cells []query.Cell) {
 // DropColumn returns r without column c, sharing the other columns.
 func (r *Rows) DropColumn(c int) Rows {
 	return Rows{n: r.n, cols: slices.Delete(slices.Clone(r.cols), c, c+1)}
+}
+
+// Head returns the first columns columns of r, sharing them.
+func (r *Rows) Head(columns int) Rows {
+	return Rows{n: r.n, cols: r.cols[:columns:columns]}
 }
 
 // Clone returns a result that owns every byte its cells refer to.
@@ -313,4 +324,30 @@ func (w *StreamWriter) encodeRange(rows *Rows, from, to int) error {
 		from += n
 	}
 	return nil
+}
+
+// OwnedRows collects rows of a cursor and owns every byte they refer to.
+type OwnedRows struct {
+	Rows
+	run Rows
+}
+
+// AppendRun copies the n rows cursor's NextRun just returned.
+func (r *OwnedRows) AppendRun(cursor *query.Cursor, columns, n int) {
+	r.run.SetRun(cursor, columns, n)
+	size := int64(0)
+	for c := range columns {
+		for i := range r.run.cols[c] {
+			size += query.OwnedCellBytes(r.run.cols[c][i])
+		}
+	}
+	arena := make([]byte, 0, size)
+	at := r.n
+	r.AppendRange(&r.run, 0, n)
+	for c := range columns {
+		cells := r.cols[c][at:r.n]
+		for i := range cells {
+			cells[i], arena = query.OwnCellInto(arena, cells[i])
+		}
+	}
 }

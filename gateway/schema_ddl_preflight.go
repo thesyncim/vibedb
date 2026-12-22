@@ -260,7 +260,7 @@ func validateReplicatedAlterTypeData(
 				}
 				pageResp = resp
 				docIdx := len(pkCols)
-				for _, row := range resp.Rows {
+				for _, row := range shardservice.JSONRows(&resp.Rows) {
 					if len(row) < docIdx+1 || row[docIdx].Null || len(row[docIdx].Bytes) == 0 {
 						return ErrSchemaRollout
 					}
@@ -274,8 +274,8 @@ func validateReplicatedAlterTypeData(
 						}
 					}
 				}
-				if len(resp.Rows) > 0 {
-					lastRow := resp.Rows[len(resp.Rows)-1]
+				if resp.Rows.Len() > 0 {
+					lastRow := shardservice.JSONRow(&resp.Rows, resp.Rows.Len()-1)
 					if len(lastRow) < len(pkCols) {
 						return ErrSchemaRollout
 					}
@@ -298,7 +298,7 @@ func validateReplicatedAlterTypeData(
 			if !scanned {
 				return ErrReplicatedTransactionConflict
 			}
-			if pageResp == nil || uint64(len(pageResp.Rows)) < pageRows {
+			if pageResp == nil || uint64(pageResp.Rows.Len()) < pageRows {
 				break
 			}
 			afterParams = nextCursor
@@ -359,7 +359,7 @@ func replicatedTableAnyShardHasRow(
 			if resp.Kind == shardservice.ResponseError {
 				return false, shardError(resp)
 			}
-			if len(resp.Rows) > 0 {
+			if resp.Rows.Len() > 0 {
 				return true, nil
 			}
 			checked = true

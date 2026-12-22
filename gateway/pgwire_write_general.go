@@ -47,7 +47,7 @@ func (p *postgresWriteStatement) execInsertSelect(
 	if err != nil {
 		return nil, err
 	}
-	if len(sourceRes.Rows) == 0 {
+	if sourceRes.Rows.Len() == 0 {
 		return &Result{Kind: shardservice.ResponseCompletion, RowsAffected: 0}, nil
 	}
 	var b strings.Builder
@@ -66,8 +66,8 @@ func (p *postgresWriteStatement) execInsertSelect(
 			colKeys[ci] = keyBytes
 		}
 	}
-	docParams := make([]shardservice.Param, 0, len(sourceRes.Rows))
-	for i, row := range sourceRes.Rows {
+	docParams := make([]shardservice.Param, 0, sourceRes.Rows.Len())
+	for i, row := range sourceRes.JSONRows() {
 		if i > 0 {
 			b.WriteString(", ")
 		}
@@ -165,18 +165,18 @@ func (p *postgresWriteStatement) execGeneralDeleteOrUpdate(
 		if err != nil {
 			return nil, err
 		}
-		if len(matched.Rows) == 0 {
+		if matched.Rows.Len() == 0 {
 			return &Result{Kind: shardservice.ResponseCompletion, RowsAffected: 0}, nil
 		}
 		if len(pkPaths) == 1 {
-			pkParams := make([]shardservice.Param, 0, len(matched.Rows))
+			pkParams := make([]shardservice.Param, 0, matched.Rows.Len())
 			var b strings.Builder
 			b.WriteString("DELETE FROM ")
 			b.WriteString(quoteSQLIdentifier(p.table))
 			b.WriteString(" WHERE ")
 			b.WriteString(pkPaths[0])
 			b.WriteString(" IN (")
-			for i, row := range matched.Rows {
+			for i, row := range matched.JSONRows() {
 				if len(row) != 1 || row[0].Null {
 					return nil, ErrMalformedRequest
 				}
@@ -198,10 +198,10 @@ func (p *postgresWriteStatement) execGeneralDeleteOrUpdate(
 				SQL: b.String(), Params: pkParams, Class: ClassBatch,
 			})
 		}
-		if p.returning == nil && s.backend.WriteBatch != nil && len(matched.Rows) > 1 {
+		if p.returning == nil && s.backend.WriteBatch != nil && matched.Rows.Len() > 1 {
 			delSQL := "DELETE FROM " + quoteSQLIdentifier(p.table) + " WHERE " + pkWhere
-			batch := make([]Query, 0, len(matched.Rows))
-			for _, row := range matched.Rows {
+			batch := make([]Query, 0, matched.Rows.Len())
+			for _, row := range matched.JSONRows() {
 				if len(row) != 1 || row[0].Null {
 					return nil, ErrMalformedRequest
 				}
@@ -221,23 +221,23 @@ func (p *postgresWriteStatement) execGeneralDeleteOrUpdate(
 			}
 			return s.backend.WriteBatch(ctx, s.authority, batch)
 		}
-		pkParams := make([]shardservice.Param, 0, len(matched.Rows)*len(tableProfile.PrimaryKeys))
+		pkParams := make([]shardservice.Param, 0, matched.Rows.Len()*len(tableProfile.PrimaryKeys))
 		var b strings.Builder
 		b.WriteString("DELETE FROM ")
 		b.WriteString(quoteSQLIdentifier(p.table))
 		b.WriteString(" WHERE ")
-		for i, row := range matched.Rows {
+		for i, row := range matched.JSONRows() {
 			if len(row) != 1 || row[0].Null {
 				return nil, ErrMalformedRequest
 			}
 			if i > 0 {
 				b.WriteString(" OR ")
 			}
-			if len(matched.Rows) > 1 {
+			if matched.Rows.Len() > 1 {
 				b.WriteByte('(')
 			}
 			b.WriteString(pkWhere)
-			if len(matched.Rows) > 1 {
+			if matched.Rows.Len() > 1 {
 				b.WriteByte(')')
 			}
 			for _, pkPtr := range tableProfile.PrimaryKeys {
@@ -273,7 +273,7 @@ func (p *postgresWriteStatement) execGeneralDeleteOrUpdate(
 		if err != nil {
 			return nil, err
 		}
-		if len(matched.Rows) == 0 {
+		if matched.Rows.Len() == 0 {
 			return &Result{Kind: shardservice.ResponseCompletion, RowsAffected: 0}, nil
 		}
 		updateSQL := setPrefix + " WHERE " + pkWhere
@@ -289,9 +289,9 @@ func (p *postgresWriteStatement) execGeneralDeleteOrUpdate(
 		// When updating multiple matched rows without RETURNING, execute as one
 		// atomic batch via WriteBatch so a mid-update failure never leaves a
 		// partial commit.
-		if p.returning == nil && s.backend.WriteBatch != nil && len(matched.Rows) > 1 {
-			batch := make([]Query, 0, len(matched.Rows))
-			for _, row := range matched.Rows {
+		if p.returning == nil && s.backend.WriteBatch != nil && matched.Rows.Len() > 1 {
+			batch := make([]Query, 0, matched.Rows.Len())
+			for _, row := range matched.JSONRows() {
 				if len(row) != 1 || row[0].Null {
 					return nil, ErrMalformedRequest
 				}
@@ -319,7 +319,7 @@ func (p *postgresWriteStatement) execGeneralDeleteOrUpdate(
 			return s.backend.WriteBatch(ctx, s.authority, batch)
 		}
 		total := &Result{Kind: shardservice.ResponseCompletion}
-		for _, row := range matched.Rows {
+		for _, row := range matched.JSONRows() {
 			if len(row) != 1 || row[0].Null {
 				return nil, ErrMalformedRequest
 			}

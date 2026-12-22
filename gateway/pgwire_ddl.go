@@ -511,7 +511,7 @@ func (p *postgresDDLStatement) execCreateTableAsSelect(
 		}
 	}
 	pkType := "TEXT"
-	for _, row := range sourceRes.Rows {
+	for _, row := range sourceRes.JSONRows() {
 		if pkIdx < len(row) && !row[pkIdx].Null && len(row[pkIdx].Bytes) > 0 {
 			b := row[pkIdx].Bytes
 			if b[0] == '"' {
@@ -551,7 +551,7 @@ func (p *postgresDDLStatement) execCreateTableAsSelect(
 	if err := s.backend.DDL(ctx, s.authority, createSQL.String()); err != nil {
 		return driver.Result{}, err
 	}
-	if len(sourceRes.Rows) == 0 {
+	if sourceRes.Rows.Len() == 0 {
 		return driver.Result{}, nil
 	}
 	var insSQL strings.Builder
@@ -568,8 +568,8 @@ func (p *postgresDDLStatement) execCreateTableAsSelect(
 		colKeys[ci] = keyBytes
 	}
 	var docArena []byte
-	docParams := make([]shardservice.Param, 0, len(sourceRes.Rows))
-	for i, row := range sourceRes.Rows {
+	docParams := make([]shardservice.Param, 0, sourceRes.Rows.Len())
+	for i, row := range sourceRes.JSONRows() {
 		if i > 0 {
 			insSQL.WriteString(", ")
 		}

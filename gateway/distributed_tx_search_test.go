@@ -3,10 +3,11 @@ package gateway
 import (
 	"context"
 	"fmt"
-	"github.com/thesyncim/vibedb/internal/serviceauthz"
-	queryplanner "github.com/thesyncim/vibedb/planner"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	queryplanner "github.com/thesyncim/vibedb/planner"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"

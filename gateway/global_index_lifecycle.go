@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -409,11 +410,11 @@ func ExecuteReplicatedGlobalIndexBackfill(
 					return shardError(resp)
 				}
 				pageResp = resp
-				if len(resp.Rows) == 0 {
+				if resp.Rows.Len() == 0 {
 					committed = true
 					break
 				}
-				groups, groupErr := buildReplicatedBackfillGroups(program, baseRoute.Shard, len(pkCols), resp.Rows, unique, &workspace)
+				groups, groupErr := buildReplicatedBackfillGroups(program, baseRoute.Shard, len(pkCols), &resp.Rows, unique, &workspace)
 				if groupErr != nil {
 					return groupErr
 				}
@@ -463,7 +464,7 @@ func ExecuteReplicatedGlobalIndexBackfill(
 					}
 					continue
 				}
-				lastRow := resp.Rows[len(resp.Rows)-1]
+				lastRow := shardservice.JSONRow(&resp.Rows, resp.Rows.Len()-1)
 				if len(lastRow) < len(pkCols) {
 					return ErrIndexBackfillTask
 				}
@@ -485,7 +486,7 @@ func ExecuteReplicatedGlobalIndexBackfill(
 			if !committed {
 				return ErrReplicatedTransactionConflict
 			}
-			if pageResp == nil || uint64(len(pageResp.Rows)) < pageRows {
+			if pageResp == nil || uint64(pageResp.Rows.Len()) < pageRows {
 				break
 			}
 			afterParams = nextCursor
@@ -584,18 +585,17 @@ func buildReplicatedBackfillGroups(
 	program GlobalIndexProgram,
 	baseShard distribution.ShardID,
 	pkCount int,
-	rows [][]shardservice.Cell,
+	rows *colwire.Rows,
 	unique bool,
 	workspace *GlobalIndexWorkspace,
 ) ([]replicatedBackfillGroup, error) {
-	groups := make([]replicatedBackfillGroup, 0, min(len(rows), 4))
+	groups := make([]replicatedBackfillGroup, 0, min(rows.Len(), 4))
 	byTarget := make(map[distribution.ShardID]int, cap(groups))
 	var seenUnique map[string][]byte
 	if unique {
-		seenUnique = make(map[string][]byte, len(rows))
+		seenUnique = make(map[string][]byte, rows.Len())
 	}
-	for i := range rows {
-		row := rows[i]
+	for _, row := range shardservice.JSONRows(rows) {
 		if len(row) != pkCount+1 || row[pkCount].Null || len(row[pkCount].Bytes) == 0 {
 			return nil, ErrIndexBackfillTask
 		}

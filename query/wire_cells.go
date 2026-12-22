@@ -1,7 +1,10 @@
 package query
 
 import (
+	"bytes"
+	"cmp"
 	"math"
+	"strings"
 	"unsafe"
 
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -74,6 +77,43 @@ func CellPayloadSize(c *Cell) int {
 		return len(c.text) + 2
 	default:
 		return 8
+	}
+}
+
+// CompareCells returns the sign of a - b under the order ORDER BY uses across
+// types: null, boolean, number, string, then objects and arrays. Numbers
+// compare by exact value, strings by content, objects and arrays by spelling.
+func CompareCells(a, b *Cell) int {
+	if a.kind != b.kind {
+		return cmp.Compare(cellRank(a.kind), cellRank(b.kind))
+	}
+	switch a.kind {
+	case TypeNull:
+		return 0
+	case TypeNumber:
+		if a.flag&b.flag&cellInteger != 0 {
+			return cmp.Compare(int64(a.word), int64(b.word))
+		}
+	case TypeString:
+		return strings.Compare(a.text, b.text)
+	case TypeJSON:
+		return bytes.Compare(a.raw, b.raw)
+	}
+	return compareExtAggCells(*a, *b)
+}
+
+func cellRank(kind ValueType) int {
+	switch kind {
+	case TypeNull:
+		return 0
+	case TypeBool:
+		return 1
+	case TypeNumber:
+		return 2
+	case TypeString:
+		return 3
+	default:
+		return 4
 	}
 }
 

@@ -220,8 +220,8 @@ func materializeSQLReadCursor(cursor query.Cursor, names []string, limit int, ca
 	}
 	resp := &ShardResponse{Kind: ResponseRows, Columns: columns}
 	var (
-		run   colwire.Rows
-		arena []byte
+		run  colwire.Rows
+		rows colwire.OwnedRows
 	)
 	for {
 		n, err := cursor.NextRun(sqlCursorInputRows, cancel)
@@ -229,9 +229,10 @@ func materializeSQLReadCursor(cursor query.Cursor, names []string, limit int, ca
 			return nil, err
 		}
 		if n == 0 {
+			resp.Rows = rows.Rows
 			return resp, nil
 		}
-		if len(names) == 0 || resp.Rows.Len()+n > maxRows {
+		if len(names) == 0 || rows.Len()+n > maxRows {
 			return nil, errSQLReadFrameBound
 		}
 		run.SetRun(&cursor, len(names), n)
@@ -240,7 +241,7 @@ func materializeSQLReadCursor(cursor query.Cursor, names []string, limit int, ca
 		} else {
 			left -= int(size)
 		}
-		resp.Rows, arena = appendOwnedRun(resp.Rows, arena, &cursor, len(names), n)
+		rows.AppendRun(&cursor, len(names), n)
 	}
 }
 

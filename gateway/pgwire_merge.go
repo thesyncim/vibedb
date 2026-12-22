@@ -1197,8 +1197,8 @@ func (p *postgresMergeStatement) execMergeStandaloneWrite(
 	if err != nil {
 		return mergeExecStats{}, err
 	}
-	targetRows := make([]distributedCandidateRow, 0, len(targetRes.Rows))
-	for _, row := range targetRes.Rows {
+	targetRows := make([]distributedCandidateRow, 0, targetRes.Rows.Len())
+	for _, row := range targetRes.JSONRows() {
 		if len(row) != 1 || row[0].Null {
 			return mergeExecStats{}, ErrMalformedRequest
 		}
@@ -1370,8 +1370,8 @@ func (p *postgresMergeStatement) materializeMergeSourceStandalone(
 		if err != nil {
 			return nil, err
 		}
-		docs := make([][]byte, 0, len(srcRes.Rows))
-		for _, row := range srcRes.Rows {
+		docs := make([][]byte, 0, srcRes.Rows.Len())
+		for _, row := range srcRes.JSONRows() {
 			if len(row) != 1 || row[0].Null {
 				return nil, ErrMalformedRequest
 			}
@@ -1430,8 +1430,8 @@ func (p *postgresMergeStatement) materializeMergeSourceStandalone(
 		cols = m.SourceColumns
 	}
 	unwrapDoc := len(m.SourceColumns) == 0 && len(cols) == 1 && (cols[0] == "*" || cols[0] == sqlast.DocumentColumn)
-	docs := make([][]byte, 0, len(res.Rows))
-	for _, row := range res.Rows {
+	docs := make([][]byte, 0, res.Rows.Len())
+	for _, row := range res.JSONRows() {
 		if unwrapDoc && len(row) == 1 && !row[0].Null && len(row[0].Bytes) > 0 && row[0].Bytes[0] == '{' {
 			docs = append(docs, append([]byte(nil), row[0].Bytes...))
 			continue
@@ -1514,7 +1514,7 @@ func (p *postgresMergeStatement) validateStandaloneMergeForeignKeys(
 					}
 					return queryErr
 				}
-				for _, row := range res.Rows {
+				for _, row := range res.JSONRows() {
 					if key, ok := rowToCanonicalTupleKey(row, len(refCols)); ok {
 						found[key] = struct{}{}
 					}
@@ -1638,7 +1638,7 @@ func checkStandaloneReferencingChildren(
 		if err != nil {
 			return err
 		}
-		if len(res.Rows) == 0 {
+		if res.Rows.Len() == 0 {
 			continue
 		}
 		action := ref.fk.OnUpdate

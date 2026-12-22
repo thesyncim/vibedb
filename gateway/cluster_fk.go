@@ -484,7 +484,7 @@ func (e *Executor) validateClusterForeignKeysAutocommit(
 				}
 				return queryErr
 			}
-			for _, row := range res.Rows {
+			for _, row := range res.JSONRows() {
 				if key, ok := rowToCanonicalTupleKey(row, len(refCols)); ok {
 					found[key] = struct{}{}
 				}
@@ -604,7 +604,7 @@ func (e *Executor) validateClusterForeignKeysOnDeleteAutocommit(
 				if err != nil {
 					return err
 				}
-				for _, row := range parentRes.Rows {
+				for _, row := range parentRes.JSONRows() {
 					tup, key, ok := rowToScalarTuple(row, len(refCols))
 					if !ok {
 						continue
@@ -773,7 +773,7 @@ func (e *Executor) checkAutocommitReferencingChildren(
 		if err != nil {
 			return false, err
 		}
-		if len(res.Rows) > 0 {
+		if res.Rows.Len() > 0 {
 			return true, nil
 		}
 	}

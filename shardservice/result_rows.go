@@ -192,33 +192,12 @@ func (k ResponseKind) carriesReadPosition(final bool) bool {
 
 // ownResult copies the rest of cursor into a result that owns its bytes.
 func ownResult(cursor query.Cursor, columns int) colwire.Rows {
-	var (
-		rows  colwire.Rows
-		arena []byte
-	)
+	var rows colwire.OwnedRows
 	for {
 		n, _ := cursor.NextRun(4096, nil)
 		if n == 0 {
-			return rows
+			return rows.Rows
 		}
-		rows, arena = appendOwnedRun(rows, arena, &cursor, columns, n)
+		rows.AppendRun(&cursor, columns, n)
 	}
-}
-
-// appendOwnedRun adds the n rows cursor is on to rows, copying their bytes to
-// arena.
-func appendOwnedRun(rows colwire.Rows, arena []byte, cursor *query.Cursor, columns, n int) (colwire.Rows, []byte) {
-	var run colwire.Rows
-	for c := range columns {
-		run.SetColumn(c, cursor.RunCells(c, n))
-	}
-	at := rows.Len()
-	rows.AppendRange(&run, 0, n)
-	for c := range columns {
-		cells := rows.Column(c)[at:]
-		for i := range cells {
-			cells[i], arena = query.OwnCellInto(arena, cells[i])
-		}
-	}
-	return rows, arena
 }

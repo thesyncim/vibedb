@@ -3,8 +3,9 @@ package gateway
 import (
 	"bytes"
 	"crypto/sha256"
-	"github.com/thesyncim/vibedb/distribution"
 	"slices"
+
+	"github.com/thesyncim/vibedb/distribution"
 
 	"github.com/thesyncim/vibedb/internal/clusterrestore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
