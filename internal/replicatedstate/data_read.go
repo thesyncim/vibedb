@@ -1,7 +1,9 @@
 package replicatedstate
 
 import (
+	"bytes"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
 
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -88,6 +90,52 @@ func (m *Machine) DataReadCutInto(
 	ids []replication.RelationID, minimumApplied uint64, dst *DataReadCut,
 ) error {
 	return m.dataReadCutInto(ids, minimumApplied, dst, nil, false)
+}
+
+// CommittedRead captures committed rows although the group holds intents. The
+// zero value ignores every intent. With Transaction set, an intent on Relation
+// that another transaction owns refuses the read and is named; Transaction's
+// own intents are ignored, so its rows still show as committed.
+type CommittedRead struct {
+	Transaction distributedtxn.ID
+	Relation    replication.RelationID
+}
+
+// CommittedReadCutInto is DataReadCutInto of every relation under read's
+// intent rule.
+func (m *Machine) CommittedReadCutInto(
+	read CommittedRead, minimumApplied uint64, dst *DataReadCut,
+) error {
+	if err := m.dataReadCutInto(nil, minimumApplied, dst, nil, true); err != nil || read.Transaction.IsZero() {
+		return err
+	}
+	if _, ok := dst.Relation(read.Relation); !ok {
+		return errors.Join(ErrInvalidTable, dst.Close())
+	}
+	system, ok := dst.cut.TableHandle(m.system.Table)
+	if !ok || system == nil {
+		return errors.Join(ErrInconsistentSnapshot, dst.Close())
+	}
+	prefix := appendTransactionIntentRelationPrefix(nil, read.Relation)
+	var refusal error
+	err := pointSnapshot{value: system}.rangeFromRaw(prefix, func(key, value []byte) error {
+		if !bytes.HasPrefix(key, prefix) {
+			return errStopRangeCheck
+		}
+		intent, err := OpenTransactionIntent(value)
+		if err != nil || intent.Relation != read.Relation {
+			return ErrTransactionStateCorrupt
+		}
+		if intent.ID != read.Transaction {
+			refusal = &TransactionIntentActiveError{Owner: intent.ID}
+			return errStopRangeCheck
+		}
+		return nil
+	})
+	if err = errors.Join(refusal, err); err != nil {
+		return errors.Join(err, dst.Close())
+	}
+	return nil
 }
 
 // CommittedDataReadCutInto is DataReadCutInto for a change-capture consumer:

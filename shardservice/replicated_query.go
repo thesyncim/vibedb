@@ -782,8 +782,14 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.C
 		if directAuthorize != nil {
 			dataAuthorize = nil
 		}
+		var committed *replicatedstate.CommittedRead
+		if inner.CommittedRead {
+			committed = &replicatedstate.CommittedRead{
+				Transaction: inner.CommittedReadTransaction, Relation: inner.CommittedReadRelation,
+			}
+		}
 		err = dataOwner.ReadLinearizableDataInto(ctx, raftservice.LinearizableDataReadRequest{
-			Fence: dataFence, Capability: request.Capability,
+			Fence: dataFence, Capability: request.Capability, Committed: committed,
 			Authorize: dataAuthorize, ConcurrentAuthorize: directAuthorize,
 		}, cut)
 	}

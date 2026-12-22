@@ -174,7 +174,7 @@ func (owner *Owner) tryReadLinearizableDataInto(
 	if minimumApplied == 0 {
 		return true, ErrServingFence
 	}
-	if err := source.DataReadCutInto(request.Relations, minimumApplied, &dst.data); err != nil {
+	if err := request.capture(source, minimumApplied, &dst.data); err != nil {
 		if readAuthoritySourceFallback(err, false) {
 			view.generation.release()
 			pinned = false

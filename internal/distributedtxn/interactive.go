@@ -1248,6 +1248,7 @@ type savepointEntry struct {
 	writeLogLen int
 	readLogLen  int
 	lockLogLen  int
+	checks      int
 }
 
 const txnGroupLinearThreshold = 16
@@ -1287,7 +1288,17 @@ func (g *txnGroupState) reset() {
 	}
 }
 
+// CommitCheck is a condition a transaction verifies at commit, after every one
+// of its writes is staged. A transaction it conflicts with must stage its own
+// writes before it reads this one's, so that at least one of the two sees the
+// other. staged reports whether txn writes key in group. A
+// SerializationFailureError that names a conflicting transaction is settled
+// like a read conflict and the check runs again; a check that cannot decide
+// must return an error.
+type CommitCheck func(ctx context.Context, txn uint64, staged func(group uint64, key []byte) bool) error
+
 type txnWorkspace struct {
+	checks     []CommitCheck
 	fences     []ScanFence
 	wide       *wideDirectory
 	prefix     *writePrefix
@@ -1319,6 +1330,8 @@ type txnWorkspace struct {
 
 func (ws *txnWorkspace) reset() {
 	ws.closeSpill()
+	clear(ws.checks)
+	ws.checks = ws.checks[:0]
 	if cap(ws.fences) > 64 {
 		ws.fences = nil
 	} else {
@@ -2509,8 +2522,96 @@ func (t *InteractiveTxn) Savepoint(ctx context.Context, name string) error {
 		writeLogLen: ws.writeLog.Len(),
 		readLogLen:  ws.readLog.Len(),
 		lockLogLen:  len(ws.lockLog),
+		checks:      len(ws.checks),
 	})
 	return nil
+}
+
+// AddCommitCheck registers check, which runs at every isolation level.
+// Rolling back to an earlier savepoint drops it.
+func (t *InteractiveTxn) AddCommitCheck(ctx context.Context, check CommitCheck) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.checkActiveLocked(ctx); err != nil {
+		return err
+	}
+	ws := t.ensureWorkspaceLocked()
+	ws.checks = append(ws.checks, check)
+	return nil
+}
+
+func (t *InteractiveTxn) runCommitChecksLocked(ctx context.Context) error {
+	ws := t.ws
+	staged := func(group uint64, key []byte) bool {
+		g := ws.group(group)
+		return g != nil && groupWriteSet{ws: ws, g: g}.Has(key)
+	}
+	maxRetries := max(t.coord.cfg.IntentConflictRetries, 8)
+	for _, check := range ws.checks {
+		for attempt := 0; ; attempt++ {
+			err := check(ctx, t.id, staged)
+			if err == nil {
+				break
+			}
+			var conflict *SerializationFailureError
+			if attempt >= maxRetries || !errors.As(err, &conflict) || conflict.ConflictTxnID == 0 {
+				return err
+			}
+			resolved, rerr := t.coord.resolveConflictingIntent(ctx, conflict.GroupID, conflict.ConflictTxnID, conflict.ConflictTS, t.id, true)
+			if rerr != nil {
+				return rerr
+			}
+			if !resolved {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// ValidatesReadsWithWrites reports whether a read of group is validated in the
+// one command that commits the transaction, if the transaction ends as it is
+// now: it validates reads and writes to no other group.
+func (t *InteractiveTxn) ValidatesReadsWithWrites(group uint64) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.isolation != IsolationSerializable || t.ws == nil || len(t.ws.checks) != 0 {
+		return false
+	}
+	written := false
+	for i := range t.ws.groups {
+		if g := &t.ws.groups[i]; g.activeWrites > 0 {
+			if g.groupID != group {
+				return false
+			}
+			written = true
+		}
+	}
+	return written
+}
+
+// StagedWrites calls fn with the transaction's pending write of each key in
+// group that has prefix; a delete has a nil value. fn must not use the
+// transaction, and its arguments are borrowed until it returns.
+func (t *InteractiveTxn) StagedWrites(group uint64, prefix []byte, fn func(key, value []byte) error) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.ws == nil {
+		return nil
+	}
+	g := t.ws.group(group)
+	if g == nil || g.activeWrites == 0 {
+		return nil
+	}
+	return groupWriteSet{ws: t.ws, g: g}.Range(func(w WriteIntent) error {
+		if !bytes.HasPrefix(w.Key, prefix) {
+			return nil
+		}
+		if w.Op == WriteOpDelete {
+			return fn(w.Key, nil)
+		}
+		return fn(w.Key, w.Value)
+	})
 }
 
 // RollbackTo rolls back all staged writes and reads performed after the most
@@ -2542,6 +2643,8 @@ func (t *InteractiveTxn) RollbackTo(ctx context.Context, name string) error {
 		return ErrSavepointNotFound
 	}
 	sp := ws.savepoints[idx]
+	clear(ws.checks[sp.checks:])
+	ws.checks = ws.checks[:sp.checks]
 
 	// Undo staged writes back to sp.writeLogLen.
 	var undoErr error
@@ -2755,7 +2858,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 
 	// Single-shard 1PC fast path when all writes and (if serializable) all reads
 	// target the same single shard group and the participant supports atomic 1PC.
-	if len(ws.fences) == 0 && len(dirtyGroups) == 1 && t.canUseSingleGroupFastPathLocked(dirtyGroups[0]) && t.fitsSingleGroupLocked(dirtyGroups[0]) {
+	if len(ws.fences) == 0 && len(ws.checks) == 0 && len(dirtyGroups) == 1 && t.canUseSingleGroupFastPathLocked(dirtyGroups[0]) && t.fitsSingleGroupLocked(dirtyGroups[0]) {
 		if committer, ok := t.coord.cfg.Participants.(SingleGroupCommitter); ok {
 			gid := dirtyGroups[0]
 			intents := t.collectGroupIntentsLocked(gid, ws.intentsBuf[:0])
@@ -3243,6 +3346,10 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 			commitTS = t.coord.cfg.Clock.Absorb(floor)
 			*decisionTS = commitTS
 		}
+	}
+
+	if err := t.runCommitChecksLocked(ctx); err != nil {
+		return err
 	}
 
 	// Phase 1b: For Serializable isolation, validate all read keys across all

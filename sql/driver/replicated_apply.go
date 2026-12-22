@@ -2208,6 +2208,25 @@ func (a *ReplicatedApply) DataReadCutInto(
 	return a.machine.DataReadCutInto(relations, minimumApplied, dst)
 }
 
+// CommittedReadCutInto is DataReadCutInto of every relation under read's intent
+// rule.
+func (a *ReplicatedApply) CommittedReadCutInto(
+	read replicatedstate.CommittedRead, minimumApplied uint64, dst *replicatedstate.DataReadCut,
+) error {
+	if a == nil || a.database == nil {
+		return ErrReplicatedApplyClosed
+	}
+	a.database.mu.RLock()
+	defer a.database.mu.RUnlock()
+	if err := a.checkLocked(); err != nil {
+		return err
+	}
+	if err := a.checkActivationBaseLocked(); err != nil {
+		return err
+	}
+	return a.machine.CommittedReadCutInto(read, minimumApplied, dst)
+}
+
 // ArmAsOf arms the underlying replicated state machine's before-image history
 // window and returns its history floor timestamp.
 func (a *ReplicatedApply) ArmAsOf() (hlc.Timestamp, error) {

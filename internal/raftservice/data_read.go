@@ -61,6 +61,24 @@ type DataReadSource interface {
 	DataReadCutInto([]replication.RelationID, uint64, *replicatedstate.DataReadCut) error
 }
 
+// CommittedDataReadSource is an optional extension of DataReadSource that reads
+// committed rows although transactions hold intents.
+type CommittedDataReadSource interface {
+	CommittedReadCutInto(replicatedstate.CommittedRead, uint64, *replicatedstate.DataReadCut) error
+}
+
+// capture pins source's cut at minimumApplied under the request's intent rule.
+func (request *LinearizableDataReadRequest) capture(source DataReadSource, minimumApplied uint64, dst *replicatedstate.DataReadCut) error {
+	if request.Committed == nil {
+		return source.DataReadCutInto(request.Relations, minimumApplied, dst)
+	}
+	committed, ok := source.(CommittedDataReadSource)
+	if !ok || request.Relations != nil {
+		return ErrInvalidOwner
+	}
+	return committed.CommittedReadCutInto(*request.Committed, minimumApplied, dst)
+}
+
 // AsOfDataReadSource is an optional extension of DataReadSource that can pin
 // a timestamped historical cut using the replica's before-image window.
 type AsOfDataReadSource interface {
@@ -80,6 +98,9 @@ type LinearizableDataReadRequest struct {
 	Fence      ServingFence
 	Capability serviceauthz.Capability
 	Relations  []replication.RelationID
+	// Committed selects CommittedRead's intent rule. Nil refuses the read while
+	// any intent is active. It requires nil Relations.
+	Committed *replicatedstate.CommittedRead
 	// Authorize runs on the serialized owner cut immediately before the read
 	// is admitted, matching point reads and proposal admission.
 	Authorize ProposalAuthorization
@@ -445,7 +466,7 @@ func (owner *Owner) readLinearizableDataInto(
 			reply.read.generation.release()
 			return err
 		}
-		if err := source.DataReadCutInto(request.Relations, reply.read.minimumApplied, &dst.data); err != nil {
+		if err := request.capture(source, reply.read.minimumApplied, &dst.data); err != nil {
 			reply.read.generation.release()
 			if attempt == 0 && reply.read.authorityFast && readAuthoritySourceFallback(err, false) {
 				continue
