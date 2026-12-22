@@ -560,20 +560,6 @@ func (d *database) pgftsOnPutSeedsLocked(tableName string, t *table, seeds []see
 	}
 }
 
-func (d *database) pgftsOnPutSingleDocLocked(tableName string, t *table, keys []string, document []byte) {
-	if d.pgftsIdx == nil || len(keys) == 0 || !d.pgftsIdx.hasTableIndexes(tableName) {
-		return
-	}
-	for _, e := range d.pgftsIdx.tableEntries(tableName) {
-		e.mu.Lock()
-		for _, k := range keys {
-			e.upsertDocLocked(k, document)
-		}
-		d.maybeFlushPGFTSEntryLocked(e, t)
-		e.mu.Unlock()
-	}
-}
-
 func (d *database) pgftsOnDeleteKeysLocked(tableName string, t *table, keys []string) {
 	if d.pgftsIdx == nil || len(keys) == 0 || !d.pgftsIdx.hasTableIndexes(tableName) {
 		return

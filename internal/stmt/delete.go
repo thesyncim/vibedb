@@ -18,6 +18,9 @@ type Delete struct {
 func (d *Delete) Each(ctx context.Context, c *tableaccess.Changes, emit func() error) error {
 	if d.KeysOnly {
 		d.size = maxTargetRows
+		if d.Whole {
+			d.size = len(d.Keys)
+		}
 		for {
 			d.fill()
 			if len(d.keys) == 0 {
@@ -32,11 +35,11 @@ func (d *Delete) Each(ctx context.Context, c *tableaccess.Changes, emit func() e
 		}
 	}
 	for {
-		keys, err := d.next(ctx)
-		if err != nil || len(keys) == 0 {
+		more, err := d.next(ctx)
+		if err != nil || !more {
 			return err
 		}
-		for i := range keys {
+		for i := range d.old.Len() {
 			c.Delete(d.old.Key(i), d.old.Doc(i))
 		}
 		if err := emit(); err != nil {

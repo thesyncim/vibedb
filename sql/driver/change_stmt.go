@@ -10,7 +10,9 @@ import (
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -56,7 +58,7 @@ func (t *tx) changeRows(ctx context.Context, m *txStatement, args []any, returni
 	var source dml.Source = &w.remove
 	var rules dml.Rules
 	if statement.Kind() == query.DMLUpdate {
-		if err := c.beginUpdateRows(&w.rows, statement, args, m.tableName, state, limits); err != nil {
+		if err := c.beginUpdateRows(&w.rows, statement, args, state.incarnation, state.schema, &state.validationTape, limits); err != nil {
 			return nil, err
 		}
 		w.update.Table = &w.rows
@@ -88,7 +90,7 @@ func (t *tx) changeRows(ctx context.Context, m *txStatement, args []any, returni
 
 	outgoing, incoming := t.foreignKeysOf(m.tableName, meta)
 	if incoming || outgoing && statement.Kind() == query.DMLUpdate {
-		w.keys = changedForeignKeys{t: t, table: m.tableName, owner: m.prepared, incoming: incoming}
+		w.keys = changedForeignKeys{conn: c, t: t, table: m.tableName, owner: m.prepared, incoming: incoming}
 		w.after = append(w.after, &w.keys)
 	}
 	last := &w.after
@@ -167,17 +169,16 @@ func (t *tx) readJoinTargets(ctx context.Context, m *txStatement, join *query.St
 
 // beginUpdateRows checks what an UPDATE says before it reads any row, and
 // sets u up to compute the rows.
-func (c *conn) beginUpdateRows(u *updateRows, statement *query.DMLStatement, args []any, tableName string, state *txTable, limits durable.Options) error {
-	table := state.incarnation
+func (c *conn) beginUpdateRows(u *updateRows, statement *query.DMLStatement, args []any, table *table, schema *store.Schema, tape *[]vibejson.IndexEntry, limits durable.Options) error {
 	u.conn, u.statement, u.args = c, statement, args
-	u.meta, u.schema, u.limits, u.tape = table.meta, state.schema, limits, &state.validationTape
+	u.meta, u.schema, u.limits, u.tape = table.meta, schema, limits, tape
 	u.primary, u.primaries = table.primary, table.primaries
 	u.env = c.exprEnv()
 	if c.db != nil {
 		u.extensions, u.functions = c.db.extensions, c.db.wasmFuncs
 	}
 	u.triggers = hasTriggerActions(table.meta)
-	u.synthetic = isSyntheticRowID(state.primaryKey)
+	u.synthetic = isSyntheticRowID(table.meta.PrimaryKey)
 
 	update := statement.Tree().Update
 	if len(update.Assignments) == 0 {
@@ -191,7 +192,7 @@ func (c *conn) beginUpdateRows(u *updateRows, statement *query.DMLStatement, arg
 		u.document = document
 		return c.routeUpdate(statement, args, document)
 	}
-	if err := validateDeclaredColumnAssignments(tableName, table.meta, update.Assignments); err != nil {
+	if err := validateDeclaredColumnAssignments(statement.Table(), table.meta, update.Assignments); err != nil {
 		return err
 	}
 	if err := validateColumnAssignmentBindings(update.Assignments, args); err != nil {
@@ -218,8 +219,13 @@ func (t *tx) foreignKeysOf(name string, meta *tableMeta) (outgoing, incoming boo
 
 // changedForeignKeys runs once every row is changed. It checks that parents
 // exist and carries out the actions of the tables that reference this one.
+//
+// Outside a transaction t is nil and commit writes the statement's own changes
+// with those of the actions, foreign or not.
 type changedForeignKeys struct {
+	conn     *conn
 	t        *tx
+	foreign  bool
 	table    string
 	owner    *stmt
 	incoming bool
@@ -256,23 +262,50 @@ func (k *changedForeignKeys) keep(b []byte) []byte {
 	return k.arena[start:len(k.arena):len(k.arena)]
 }
 
-// record tells plan about a change the transaction already holds.
+// record tells plan about a change, which a transaction already holds.
 func (k *changedForeignKeys) record(plan *fkMutationPlan, key string, old, doc []byte) {
 	plan.recordEdit(k.table, key, old, doc, doc == nil, old != nil)
-	plan.edits[k.table][key].stored = true
+	if k.t != nil {
+		plan.edits[k.table][key].stored = true
+	}
 }
 
 func (k *changedForeignKeys) Done(ctx context.Context) error {
+	if len(k.changes) == 0 || k.t == nil {
+		return nil
+	}
+	db := k.conn.db
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	plan := newFKMutationPlan(db, k.t, k.conn.exprEnv())
+	defer plan.close()
+	if err := k.propagate(ctx, plan); err != nil {
+		return err
+	}
+	if plan.actions != nil {
+		return plan.applyTriggeredTx(ctx)
+	}
+	return plan.applyToTx(ctx)
+}
+
+// commit writes the changes of a statement outside a transaction. The caller
+// holds the database lock.
+func (k *changedForeignKeys) commit(ctx context.Context) error {
 	if len(k.changes) == 0 {
 		return nil
 	}
-	t, db := k.t, k.t.conn.db
-	db.mu.RLock()
-	defer db.mu.RUnlock()
-	plan := newFKMutationPlan(db, t, t.conn.exprEnv())
-	plan.triggerOwner = k.owner
+	plan := newFKMutationPlan(k.conn.db, nil, k.conn.exprEnv())
 	defer plan.close()
+	if err := k.propagate(ctx, plan); err != nil {
+		return err
+	}
+	return plan.commitAutocommitLocked(ctx)
+}
 
+// propagate records the changes in plan and adds what the referencing tables
+// do about them.
+func (k *changedForeignKeys) propagate(ctx context.Context, plan *fkMutationPlan) error {
+	plan.triggerOwner = k.owner
 	updated := make([]fkRowUpdate, 0, len(k.changes))
 	for i := range k.changes {
 		change := &k.changes[i]
@@ -290,22 +323,17 @@ func (k *changedForeignKeys) Done(ctx context.Context) error {
 		}
 		updated = append(updated, fkRowUpdate{oldDoc: change.old, newDoc: change.doc})
 	}
-	if k.incoming {
-		for i := range k.changes {
-			if change := &k.changes[i]; change.doc == nil {
-				if err := plan.propagateDelete(ctx, k.table, change.old, 0); err != nil {
-					return err
-				}
+	if !k.incoming {
+		return nil
+	}
+	for i := range k.changes {
+		if change := &k.changes[i]; change.doc == nil {
+			if err := plan.propagateDelete(ctx, k.table, change.old, 0); err != nil {
+				return err
 			}
 		}
-		if err := plan.propagateUpdateBatch(ctx, k.table, updated, 0); err != nil {
-			return err
-		}
 	}
-	if plan.actions != nil {
-		return plan.applyTriggeredTx(ctx)
-	}
-	return plan.applyToTx(ctx)
+	return plan.propagateUpdateBatch(ctx, k.table, updated, 0)
 }
 
 // changedTriggers fires the AFTER triggers of an UPDATE or DELETE.

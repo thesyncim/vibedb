@@ -1189,20 +1189,6 @@ func (d *database) hnswOnPutSeedsLocked(tableName string, t *table, seeds []seed
 	}
 }
 
-func (d *database) hnswOnPutSingleDocLocked(tableName string, t *table, keys []string, document []byte) {
-	if d.hnsw == nil || len(keys) == 0 || !d.hnsw.hasTableIndexes(tableName) {
-		return
-	}
-	for _, e := range d.hnsw.tableEntries(tableName) {
-		e.mu.Lock()
-		for _, k := range keys {
-			e.upsertKeyDocLocked(k, document)
-		}
-		e.mu.Unlock()
-		d.maybeFlushHNSWEntryLocked(e, t)
-	}
-}
-
 func (d *database) hnswOnDeleteKeysLocked(tableName string, t *table, keys []string) {
 	if d.hnsw == nil || len(keys) == 0 || !d.hnsw.hasTableIndexes(tableName) {
 		return

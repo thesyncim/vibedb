@@ -29,11 +29,11 @@ type Update struct {
 // Each implements Source.
 func (u *Update) Each(ctx context.Context, c *tableaccess.Changes, emit func() error) error {
 	for {
-		keys, err := u.next(ctx)
-		if err != nil || len(keys) == 0 {
+		more, err := u.next(ctx)
+		if err != nil || !more {
 			return err
 		}
-		for i := range keys {
+		for i := range u.old.Len() {
 			c.Update(u.old.Key(i), u.old.Doc(i), nil, nil)
 		}
 		if err := emit(); err != nil {
@@ -54,7 +54,7 @@ func (u *Update) Apply(ctx context.Context, in *tableaccess.Changes, from int, o
 		}
 		out.Update(key, old, newKey, doc)
 		u.row++
-		if bytes += len(doc); bytes >= targetBytes {
+		if bytes += len(doc); bytes >= targetBytes && !u.Whole {
 			return i + 1 - from, nil
 		}
 	}

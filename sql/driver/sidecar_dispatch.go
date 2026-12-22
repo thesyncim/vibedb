@@ -419,13 +419,6 @@ func (d *database) sidecarsOnPutSeedsLocked(tableName string, t *table, seeds []
 	d.pgftsOnPutSeedsLocked(tableName, t, seeds)
 }
 
-func (d *database) sidecarsOnPutSingleDocLocked(tableName string, t *table, keys []string, document []byte) {
-	d.rangeOnPutSingleDocLocked(tableName, t, keys, document)
-	d.trgmOnPutSingleDocLocked(tableName, t, keys, document)
-	d.sparseOnPutSingleDocLocked(tableName, t, keys, document)
-	d.pgftsOnPutSingleDocLocked(tableName, t, keys, document)
-}
-
 func (d *database) sidecarsOnDeleteKeysLocked(tableName string, t *table, keys []string) {
 	d.rangeOnDeleteKeysLocked(tableName, t, keys)
 	d.trgmOnDeleteKeysLocked(tableName, t, keys)

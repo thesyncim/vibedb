@@ -555,20 +555,6 @@ func (d *database) sparseOnPutSeedsLocked(tableName string, t *table, seeds []se
 	}
 }
 
-func (d *database) sparseOnPutSingleDocLocked(tableName string, t *table, keys []string, document []byte) {
-	if d.sparseIdx == nil || len(keys) == 0 || !d.sparseIdx.hasTableIndexes(tableName) {
-		return
-	}
-	for _, e := range d.sparseIdx.tableEntries(tableName) {
-		e.mu.Lock()
-		for _, k := range keys {
-			e.upsertDocLocked(k, document)
-		}
-		d.maybeFlushSparseEntryLocked(e, t)
-		e.mu.Unlock()
-	}
-}
-
 func (d *database) sparseOnDeleteKeysLocked(tableName string, t *table, keys []string) {
 	if d.sparseIdx == nil || len(keys) == 0 || !d.sparseIdx.hasTableIndexes(tableName) {
 		return

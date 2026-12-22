@@ -8,6 +8,7 @@ import (
 	"math/bits"
 
 	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
@@ -385,6 +386,35 @@ func checkTableUnique(ctx context.Context, table *table, rows []seedDocument) er
 	if len(rows) == 0 || !tableHasUniqueIndexes(table) {
 		return nil
 	}
+	u := uniqueClaimsPool.Get().(*uniqueClaims)
+	defer u.release()
+	for i := range rows {
+		u.own = append(u.own, stagedTxMutation{key: rows[i].key, document: rows[i].document, existed: true})
+	}
+	return u.checkTable(ctx, table)
+}
+
+// checkTableChanges is checkTableUnique for the first n changes of c.
+func checkTableChanges(ctx context.Context, table *table, c *tableaccess.Changes, n int) error {
+	if n == 0 || c.Kind(0) == tableaccess.Delete || !tableHasUniqueIndexes(table) {
+		return nil
+	}
+	u := uniqueClaimsPool.Get().(*uniqueClaims)
+	defer u.release()
+	for i := range n {
+		oldKey, _ := c.Old(i)
+		key, document := c.New(i)
+		moves := c.Moves(i)
+		if moves {
+			u.own = append(u.own, stagedTxMutation{key: byteview.String(oldKey), remove: true, existed: true})
+		}
+		u.own = append(u.own, stagedTxMutation{key: byteview.String(key), document: document, existed: c.Kind(i) == tableaccess.Update && !moves})
+	}
+	return u.checkTable(ctx, table)
+}
+
+// checkTable checks u.own against the table's stored rows.
+func (u *uniqueClaims) checkTable(ctx context.Context, table *table) error {
 	indexes, err := compileUniqueIndexes(table.meta.Indexes)
 	if err != nil {
 		return err
@@ -396,11 +426,6 @@ func checkTableUnique(ctx context.Context, table *table, rows []seedDocument) er
 			return err
 		}
 		defer base.snapshot.Close()
-	}
-	u := uniqueClaimsPool.Get().(*uniqueClaims)
-	defer u.release()
-	for i := range rows {
-		u.own = append(u.own, stagedTxMutation{key: rows[i].key, document: rows[i].document, existed: true})
 	}
 	u.indexes, u.base, u.changes = indexes, base, u.own
 	_, err = u.check(ctx)
