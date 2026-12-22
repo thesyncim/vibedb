@@ -202,9 +202,8 @@ func stageAggregateArguments(
 			col.AggDistinct = call.TypedConstant
 			col.AggFilter = call.Right.Predicate()
 			col.AggSeparator = call.Value.Text
-			col.AggOrder = decodeScalarAggOrderWhens(call.Whens)
-		}
-		if len(col.AggOrder) != 0 {
+			col.AggOrder = decodeScalarAggOrderWhens(call.Whens) // mapped above
+		} else if len(col.AggOrder) != 0 {
 			col.AggOrder = append([]sqlast.WindowOrderTerm(nil), col.AggOrder...)
 			for j := range col.AggOrder {
 				term := &col.AggOrder[j]

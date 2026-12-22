@@ -126,6 +126,9 @@ func coordinatorPhysicalTables(root *sqlast.SelectStmt) []string {
 		for _, column := range s.Columns {
 			scalar(column.Scalar)
 			predicate(column.AggFilter)
+			for _, o := range column.AggOrder {
+				scalar(o.Scalar)
+			}
 			if column.Window != nil {
 				scalar(column.Window.ArgumentScalar)
 				windowSpec(column.Window.Spec)

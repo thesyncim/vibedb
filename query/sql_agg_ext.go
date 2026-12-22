@@ -635,11 +635,13 @@ type extAggStrNode struct {
 	off    uint32
 	length uint32
 	next   uint32 // 1-based index into strNodes; 0 = end
+	order  uint32 // the row's first key in orderKeys
 }
 
 type extAggElemNode struct {
-	cell Cell
-	next uint32 // 1-based index into elemNodes; 0 = end
+	cell  Cell
+	next  uint32 // 1-based index into elemNodes; 0 = end
+	order uint32 // the row's first key in orderKeys
 }
 
 // extAggState holds one aggregate accumulator for one group. The zero value is
@@ -686,9 +688,8 @@ type statementExtAgg struct {
 	states        []extAggState
 	strArena      []byte
 	strNodes      []extAggStrNode
-	strOrderKeys  []Cell
 	elemNodes     []extAggElemNode
-	elemOrderKeys []Cell
+	orderKeys     []Cell // the ORDER BY keys of every collected value
 	sortScratch   []uint32
 	finalCells    []Cell
 	surviving     []int32
@@ -719,12 +720,10 @@ func (ext *statementExtAgg) release() {
 	ext.states = nil
 	ext.strArena = nil
 	ext.strNodes = nil
-	clear(ext.strOrderKeys)
-	ext.strOrderKeys = nil
 	clear(ext.elemNodes)
 	ext.elemNodes = nil
-	clear(ext.elemOrderKeys)
-	ext.elemOrderKeys = nil
+	clear(ext.orderKeys)
+	ext.orderKeys = nil
 	ext.sortScratch = nil
 	clear(ext.finalCells)
 	ext.finalCells = nil
@@ -1176,9 +1175,8 @@ func (ext *statementExtAgg) resetWorkingSlabs() {
 	ext.states = clearOrDropSlice(ext.states, extAggStateBytes)
 	ext.strArena = resetOrDropSlice(ext.strArena, 1)
 	ext.strNodes = resetOrDropSlice(ext.strNodes, extAggStrNodeBytes)
-	ext.strOrderKeys = clearOrDropSlice(ext.strOrderKeys, resultCellBytes)
 	ext.elemNodes = clearOrDropSlice(ext.elemNodes, extAggElemNodeBytes)
-	ext.elemOrderKeys = clearOrDropSlice(ext.elemOrderKeys, resultCellBytes)
+	ext.orderKeys = clearOrDropSlice(ext.orderKeys, resultCellBytes)
 	ext.sortScratch = resetOrDropSlice(ext.sortScratch, 4)
 	ext.finalCells = clearOrDropSlice(ext.finalCells, resultCellBytes)
 	ext.surviving = resetOrDropSlice(ext.surviving, int32Bytes)
@@ -1440,7 +1438,8 @@ func (s *Statement) runExtAggIntoFrame(
 				cell = Cell{kind: TypeJSON, raw: ext.valArena[objStart:len(ext.valArena):len(ext.valArena)]}
 			} else {
 				cell = cursor.Cell(sp.inputCol)
-				if cell.IsNull() {
+				// Only the aggregates that collect values see NULL.
+				if cell.IsNull() && sp.agg != sqlast.AggArrayAgg && sp.agg != sqlast.AggJsonAgg {
 					continue
 				}
 			}
@@ -1512,15 +1511,13 @@ func (s *Statement) runExtAggIntoFrame(
 				}
 				ln := uint32(len(ext.strArena)) - off
 				nodeID := uint32(len(ext.strNodes)) + 1
-				ext.strNodes = append(ext.strNodes, extAggStrNode{off: off, length: ln})
-				if len(sp.orderCols) > 0 {
-					for len(ext.strOrderKeys) < int(nodeID)-1 {
-						ext.strOrderKeys = append(ext.strOrderKeys, NullCell())
-					}
-					var oKey Cell
-					oKey, ext.valArena = ownResultCellInto(ext.valArena, cursor.Cell(sp.orderCols[0].colIdx))
-					ext.strOrderKeys = append(ext.strOrderKeys, oKey)
+				order := uint32(len(ext.orderKeys))
+				for o := range sp.orderCols {
+					var key Cell
+					key, ext.valArena = ownResultCellInto(ext.valArena, cursor.Cell(sp.orderCols[o].colIdx))
+					ext.orderKeys = append(ext.orderKeys, key)
 				}
+				ext.strNodes = append(ext.strNodes, extAggStrNode{off: off, length: ln, order: order})
 				if st.strHead == 0 {
 					st.strHead = nodeID
 				} else {
@@ -1542,15 +1539,13 @@ func (s *Statement) runExtAggIntoFrame(
 					detached, ext.valArena = ownResultCellInto(ext.valArena, cell)
 				}
 				nodeID := uint32(len(ext.elemNodes)) + 1
-				ext.elemNodes = append(ext.elemNodes, extAggElemNode{cell: detached})
-				if len(sp.orderCols) > 0 {
-					for len(ext.elemOrderKeys) < int(nodeID)-1 {
-						ext.elemOrderKeys = append(ext.elemOrderKeys, NullCell())
-					}
-					var oKey Cell
-					oKey, ext.valArena = ownResultCellInto(ext.valArena, cursor.Cell(sp.orderCols[0].colIdx))
-					ext.elemOrderKeys = append(ext.elemOrderKeys, oKey)
+				order := uint32(len(ext.orderKeys))
+				for o := range sp.orderCols {
+					var key Cell
+					key, ext.valArena = ownResultCellInto(ext.valArena, cursor.Cell(sp.orderCols[o].colIdx))
+					ext.orderKeys = append(ext.orderKeys, key)
 				}
+				ext.elemNodes = append(ext.elemNodes, extAggElemNode{cell: detached, order: order})
 				if st.elemHead == 0 {
 					st.elemHead = nodeID
 				} else {
@@ -1876,16 +1871,8 @@ func (ext *statementExtAgg) finalizeState(sp *extAggColumnSpec, st *extAggState)
 			for idx := st.strHead; idx != 0; idx = ext.strNodes[idx-1].next {
 				ordered = append(ordered, idx)
 			}
-			ord := sp.orderCols[0]
 			slices.SortStableFunc(ordered, func(a, b uint32) int {
-				var ca, cb Cell
-				if int(a-1) < len(ext.strOrderKeys) {
-					ca = ext.strOrderKeys[a-1]
-				}
-				if int(b-1) < len(ext.strOrderKeys) {
-					cb = ext.strOrderKeys[b-1]
-				}
-				return compareExtAggOrderCells(ca, cb, ord.desc, ord.nullsFirst)
+				return ext.compareOrderKeys(sp, ext.strNodes[a-1].order, ext.strNodes[b-1].order)
 			})
 			ext.sortScratch = ordered
 		}
@@ -1953,16 +1940,8 @@ func (ext *statementExtAgg) finalizeState(sp *extAggColumnSpec, st *extAggState)
 			for idx := st.elemHead; idx != 0; idx = ext.elemNodes[idx-1].next {
 				ordered = append(ordered, idx)
 			}
-			ord := sp.orderCols[0]
 			slices.SortStableFunc(ordered, func(a, b uint32) int {
-				var ca, cb Cell
-				if int(a-1) < len(ext.elemOrderKeys) {
-					ca = ext.elemOrderKeys[a-1]
-				}
-				if int(b-1) < len(ext.elemOrderKeys) {
-					cb = ext.elemOrderKeys[b-1]
-				}
-				return compareExtAggOrderCells(ca, cb, ord.desc, ord.nullsFirst)
+				return ext.compareOrderKeys(sp, ext.elemNodes[a-1].order, ext.elemNodes[b-1].order)
 			})
 			ext.sortScratch = ordered
 		}
@@ -2363,6 +2342,17 @@ func extExtremeReplaces(kind sqlast.AggKind, o ExtremeOrder, cell, cur Cell) boo
 	}
 	var scratchA, scratchB [64]byte
 	return !bytes.Equal(cell.AppendJSON(scratchA[:0]), cur.AppendJSON(scratchB[:0]))
+}
+
+// compareOrderKeys compares two collected values by the ORDER BY keys that
+// start at a and b.
+func (ext *statementExtAgg) compareOrderKeys(sp *extAggColumnSpec, a, b uint32) int {
+	for i, order := range sp.orderCols {
+		if c := compareExtAggOrderCells(ext.orderKeys[int(a)+i], ext.orderKeys[int(b)+i], order.desc, order.nullsFirst); c != 0 {
+			return c
+		}
+	}
+	return 0
 }
 
 func compareExtAggOrderCells(a, b Cell, desc, nullsFirst bool) int {

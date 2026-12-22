@@ -475,6 +475,38 @@ func newWideTwoShardCluster(tb testing.TB, rowsPerShard int, payloadBytes int) (
 	return client, snap, nodes
 }
 
+// Values collected from two shards take the ORDER BY of the whole statement and
+// keep their NULLs, as PostgreSQL 16 does.
+func TestCoordinatorOrderedAggregatesAcrossShards(t *testing.T) {
+	client, snap, _ := newWideTwoShardCluster(t, 6, 16)
+	exec := NewExecutor(client, NewCatalogHolder(snap), Options{})
+	for _, tc := range []struct {
+		sql  string
+		want []string
+	}{
+		{`SELECT string_agg(id::text, ',' ORDER BY n DESC) FROM wide_items`, []string{`"11,10,9,8,7,6,5,4,3,2,1,0"`}},
+		{`SELECT string_agg(id::text, ',' ORDER BY n % 2, n DESC) FROM wide_items`, []string{`"11,9,7,5,3,1,10,8,6,4,2,0"`}},
+		{`SELECT json_agg(n * 2 ORDER BY active, sort_key) FROM wide_items`, []string{`[24,20,16,12,8,4,22,18,14,10,6,2]`}},
+		{`SELECT cat, array_agg(note ORDER BY n DESC), string_agg(note, ',' ORDER BY n DESC) FROM wide_items GROUP BY cat ORDER BY cat`, []string{
+			`"cat-0"|["note-8",null,null]|"note-8"`, `"cat-1"|[null,"note-5",null]|"note-5"`,
+			`"cat-2"|[null,null,"note-2"]|"note-2"`, `"cat-3"|["note-11",null,null]|"note-11"`}},
+		{`SELECT array_agg(n ORDER BY n), string_agg(note, ',') FROM wide_items WHERE n > 100`, []string{`null|null`}},
+	} {
+		res, err := exec.Query(context.Background(), Query{SQL: tc.sql, Class: ClassBatch})
+		if err != nil {
+			t.Errorf("%s: %v", tc.sql, err)
+			continue
+		}
+		var got []string
+		for _, row := range shardservice.JSONRows(&res.Rows) {
+			got = append(got, joinedSQLCells(row))
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s =\n%q, want\n%q", tc.sql, got, tc.want)
+		}
+	}
+}
+
 func TestCoordinatorWideTableProjectionPushdownEndToEnd(t *testing.T) {
 	client, snap, _ := newWideTwoShardCluster(t, 12, 2048)
 	projTransport := &inspectingShardTransport{inner: client}

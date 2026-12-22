@@ -1403,6 +1403,11 @@ func validateOuterAgainstTransparentView(outer *sqlast.SelectStmt, resolved reso
 				!checkScalar(col.Scalar) {
 				return false, false
 			}
+			for j := range col.AggOrder {
+				if !checkPath(col.AggOrder[j].Path, false) || !checkScalar(col.AggOrder[j].Scalar) {
+					return false, false
+				}
+			}
 			if col.Window != nil {
 				if !checkPath(col.Window.Argument, false) ||
 					!checkScalar(col.Window.ArgumentScalar) ||
