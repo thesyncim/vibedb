@@ -2030,6 +2030,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			_ = result.stream.Close()
 			return err
 		}
+		result.stream.session = s
 		streaming = true
 		return nil
 	}

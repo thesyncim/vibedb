@@ -83,6 +83,7 @@ type cursorStream struct {
 	batch     query.Result
 	err       error
 	closed    bool
+	session   *postgresSession // its statement ends with the stream
 }
 
 // openCursorStream opens one cursor per routed shard and returns the merged
@@ -305,6 +306,9 @@ func (s *cursorStream) NextBatch() (query.Cursor, bool, error) {
 		}
 		page, from, n, err := s.nextRows(limit)
 		if err != nil {
+			if s.session != nil {
+				err = s.session.statementError(err)
+			}
 			s.err = err
 			return query.Cursor{}, false, err
 		}
@@ -350,6 +354,9 @@ func (s *cursorStream) Close() error {
 	}
 	s.stop()
 	s.cancel()
+	if s.session != nil {
+		s.session.endStatement()
+	}
 	return nil
 }
 

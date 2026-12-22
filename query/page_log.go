@@ -14,8 +14,9 @@ const (
 	pageLogMemory = 256 << 10
 	// pageLogWindow is the read buffer of one input over a spilled log.
 	pageLogWindow = 32 << 10
-	// pageLogRetain is the largest buffer that goes back to the pool.
-	pageLogRetain = 64 << 10
+	// pageLogRetain is the largest buffer that goes back to the pool: a full
+	// log, with room for the slack that append leaves.
+	pageLogRetain = 2 * pageLogMemory
 )
 
 var errPageLogCorrupt = errors.New("query: invalid join input log")

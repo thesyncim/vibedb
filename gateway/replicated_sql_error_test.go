@@ -115,3 +115,31 @@ func TestReplicatedSQLRefusesCorruptReply(t *testing.T) {
 	t.Log(err)
 	requireNoSQLCursors(t, h)
 }
+
+// A client that cancels a read which streams from shard cursors ends only
+// that statement: the session's next one starts on a live context.
+func TestReplicatedSQLStreamCancelEndsOnlyItsStatement(t *testing.T) {
+	s := nodeMemorySession()
+	for range 2 {
+		ctx, err := s.beginStatement(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ctx.Err(); err != nil {
+			t.Fatalf("the statement starts canceled: %v", err)
+		}
+		stream := &cursorStream{session: s, stop: context.AfterFunc(ctx, func() {}), cancel: func() {}}
+		s.Cancel()
+		if ctx.Err() == nil {
+			t.Fatal("the cancel did not reach the statement")
+		}
+		for range 2 {
+			if err := stream.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if s.stmtCtxActive {
+			t.Fatal("the closed stream left its statement open")
+		}
+	}
+}
