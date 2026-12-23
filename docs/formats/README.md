@@ -4,7 +4,7 @@
 
 This directory specifies the byte-level layouts of VibeDB's columnar storage
 leaves, sidecar bundles, binary WAL framing, secondary index formats, and
-distributed exchange/replication encodings at repository revision `a1b0e614f`.
+distributed exchange/replication encodings at repository revision `4d2a91f96`.
 Format 0 page envelopes, root slots, redo journals, cross-table markers, and
 replicated state records remain in [Format 0 on disk](../format.md).
 
@@ -112,6 +112,19 @@ against its authoritative source file.
 | `VSP1` | `0x31505356` | Split image archive or out-of-core spill block; see [context note](#context-disambiguation) | LE; archive checksum / spill header `[20, 24)` + trailer | [`internal/storeio/image_archive.go`](../../internal/storeio/image_archive.go), [`query/sota_out_of_core_exec.go`](../../query/sota_out_of_core_exec.go) |
 | `ISDM` | `0x4d445349` | Instant schema evolution DDL manifest (v1) | LE; trailing 4 B over `[0, len-4)` | [`sql/driver/instant_schema_ddl.go`](../../sql/driver/instant_schema_ddl.go) |
 | `VMH1` | `0x31484d56` | Inline MVCC horizon and version-folding state (v1) | LE; CRC32C validated | [`internal/storeio/mvcc_horizon_gc.go`](../../internal/storeio/mvcc_horizon_gc.go) |
+| `VAC1` | `0x31434156` | Algebraic prefix cube leaf summaries (v1) | LE; header `[20, 24)` + trailing 4 B over `[0, len-4)` | [`query/algebraic_cube_index.go`](../../query/algebraic_cube_index.go) (`AlgebraicCubeIndex`) |
+| `VRA1` | `0x31415256` | 8-way interleaved rANS column codec (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/rans_column_codec.go`](../../internal/storeio/rans_column_codec.go) (`EncodeRANSInto`, `DecodeRANSInto`) |
+| `VCDU` | `0x55444356` | Copy-on-write branch and dedup manifest (v1) | LE; per-leaf + trailing 4 B over `[0, TotalBytes-4)` | [`store/durable/cow_branch_manifest.go`](../../store/durable/cow_branch_manifest.go) (`CowBranchStore`) |
+| `VDR1` | `0x31524456` | Unified single-write commit delta record (v1) | LE; header + payload CRC32C | [`internal/delta/record.go`](../../internal/delta/record.go) (`MagicVDR1`, `EncodeRecordInto`) |
+| `CMDL` | `0x4c444d43` | MDL Bayes-net conditional code model epoch (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/codec/cond_mdl.go`](../../internal/codec/cond_mdl.go) (`OpenCondModel`) |
+| `CNCD` | `0x44434e43` | Parent-conditioned dictionary-code column (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/codec/cond.go`](../../internal/codec/cond.go) (`OpenCondColumn`) |
+| `GSH1` | `0x31485347` | Grammar-shredded string column frame (v1) | LE; header/body CRC32C | [`internal/codec/shred.go`](../../internal/codec/shred.go) (`ShredMagic`, `OpenShredFrame`) |
+| `DLOC` | `0x434f4c44` | Derived bit-packed leaf locator permutation (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/derive/locator.go`](../../internal/derive/locator.go) (`OpenLocatorInto`) |
+| `DRUN` | `0x4e555244` | Derived append-at-fold secondary index run (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/derive/run.go`](../../internal/derive/run.go) (`OpenRunInto`) |
+
+In-memory execution format (no serialized on-disk magic): `VSM1` is the
+register-fused superinstruction VM plan in [`query/fused_superop_vm.go`](../../query/fused_superop_vm.go)
+(`CompileFusedProgram`, `FusedProgram`).
 
 Format 0 envelope magics (`SJINL000`, `SJPAGE00`, `SGMIGR00`, `VJOURNAL`,
 `VRED`, `VTXNMRK\x00`, `VTMR`, `VPC2` checkpoint, `VSP1`, `VDBCAT\x00\x01`,
