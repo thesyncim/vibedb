@@ -43,7 +43,7 @@ go test ./internal/unsafeaudit
 <summary>Files that import unsafe</summary>
 
 <!-- unsafe-file-list:start -->
-The root module contains 138 non-test Go files that import `unsafe`:
+The root module contains 137 non-test Go files that import `unsafe`:
 
 ```text
 autosplit/recorder.go
@@ -60,7 +60,6 @@ graph/analysis.go
 graph/distance.go
 graph/shard_file.go
 graph/targets_arm64.go
-graph/traversal_stream.go
 graph/workspace.go
 internal/colbert/sealed_v2.go
 internal/colwire/decode.go
@@ -94,7 +93,6 @@ internal/storeio/compact_primary_stripe.go
 internal/storeio/generation_leases.go
 internal/storeio/global_tablet_catalog.go
 internal/storeio/index_term_leaf.go
-internal/storeio/page_cache_directory.go
 internal/storeio/page_cache_inplace.go
 internal/storeio/page_checksum_simd_amd64.go
 internal/storeio/page_checksum_simd_arm64.go
@@ -155,6 +153,7 @@ query/sql_scalar_statement.go
 query/sqlstmt_read_reuse.go
 query/table_batch.go
 query/window_kernel.go
+query/window_kernel_parallel.go
 query/wire_cells.go
 sql/driver/insert_select_exec.go
 sql/driver/replicated_point_read_session.go

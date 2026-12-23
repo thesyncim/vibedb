@@ -16,6 +16,7 @@ func TestScanFrames(t *testing.T) {
 	ids := make([]NodeID, scanPage+blockRows)
 	buf := make([]byte, responseHeader+4*(scanPage+expansionBatch))
 	var c lz4.Compressor
+	var raw []byte
 	for _, random := range []bool{false, true} {
 		for i := range ids {
 			ids[i] = NodeID(i % 32)
@@ -24,14 +25,17 @@ func TestScanFrames(t *testing.T) {
 			}
 		}
 		var wire bytes.Buffer
-		if err := writeScan(&wire, buf, ids, &c); err != nil {
+		var err error
+		raw, err = writeScan(&wire, buf, ids, &c, raw)
+		if err != nil {
 			t.Fatal(err)
 		}
 		zipped := binary.LittleEndian.Uint32(wire.Bytes()[4:])&compressedIDs != 0
-		if zipped == random && binary.NativeEndian.Uint16([]byte{1, 0}) == 1 {
+		if zipped == random {
 			t.Fatal("unexpected encoding", random, zipped)
 		}
-		got, err := readIDs(shortRead{bytes.NewReader(wire.Bytes())}, buf, responseHeader, nil, len(ids))
+		var got []NodeID
+		got, raw, err = readIDs(shortRead{bytes.NewReader(wire.Bytes())}, buf, responseHeader, nil, len(ids), raw)
 		if err != nil || !slices.Equal(got, ids) {
 			t.Fatal(err, len(got))
 		}
@@ -44,11 +48,11 @@ func TestScanFrames(t *testing.T) {
 		}{{4, compressedIDs | 1}, {4, compressedIDs | uint32(len(ids)+1)}, {4, compressedIDs | uint32(len(ids)-1)}, {16, 0}, {16, ^uint32(0)}} {
 			frame := bytes.Clone(wire.Bytes())
 			binary.LittleEndian.PutUint32(frame[patch.offset:], patch.value)
-			if _, err := readIDs(bytes.NewReader(frame), buf, responseHeader, nil, len(ids)); !errors.Is(err, ErrExpansion) {
+			if _, raw, err = readIDs(bytes.NewReader(frame), buf, responseHeader, nil, len(ids), raw); !errors.Is(err, ErrExpansion) {
 				t.Fatal(patch, err)
 			}
 		}
-		if _, err := readIDs(bytes.NewReader(wire.Bytes()), buf, responseHeader, nil, bulkPage+blockRows); !errors.Is(err, ErrExpansion) {
+		if _, raw, err = readIDs(bytes.NewReader(wire.Bytes()), buf, responseHeader, nil, bulkPage+blockRows, raw); !errors.Is(err, ErrExpansion) {
 			t.Fatal(err)
 		}
 	}
