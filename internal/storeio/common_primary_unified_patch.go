@@ -53,26 +53,6 @@ type CommonPrimaryUnifiedScalarPatch struct {
 	canonicalLength uint8
 }
 
-// RecoveryCanonicalPatch exposes the certificate's canonical splice
-// coordinates. The certificate is relative to its admitted immutable leaf;
-// callers must independently prove that the journal's immediate predecessor is
-// the same preimage before using these coordinates for sequential redo. The
-// opaque body coordinates remain private to the admitted-leaf validator.
-// rawDelta derives the replaced scalar's old length. Exact (byte-identical)
-// certificates deliberately decline.
-func (c CommonPrimaryUnifiedScalarPatch) RecoveryCanonicalPatch(
-	rawDelta int32,
-) (canonicalOffset uint16, oldLength, newLength uint8, ok bool) {
-	if !c.valid() || c.exact() || c.canonicalLength == 0 {
-		return 0, 0, 0, false
-	}
-	old := int64(c.canonicalLength) - int64(rawDelta)
-	if old <= 0 || old > int64(CanonicalIntMaxDigits+1) {
-		return 0, 0, 0, false
-	}
-	return c.canonicalOffset, uint8(old), c.canonicalLength, true
-}
-
 func (c CommonPrimaryUnifiedScalarPatch) valid() bool {
 	return c.bodyLength&commonPrimaryUnifiedScalarPatchValid != 0
 }

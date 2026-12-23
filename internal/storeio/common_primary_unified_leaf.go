@@ -1285,55 +1285,6 @@ func encodeCommonPrimaryUnifiedLeaf(
 	return page, nil
 }
 
-// EncodeBestCommonPrimaryUnifiedLeaf encodes the complete row set through the
-// class-5 planner. It remains an internal legacy-codec test helper; production
-// storage uses EncodeBestCompactPrimaryStripe.
-func EncodeBestCommonPrimaryUnifiedLeaf(
-	dst []byte,
-	header CommonPrimaryLeafHeader,
-	seed [16]byte,
-	records []CommonPrimaryLeafRecord,
-	bounds CommonPrimaryLeafBounds,
-	builder *UnifiedPrimaryLeafBuilder,
-) ([]byte, error) {
-	if builder == nil {
-		return nil, fmt.Errorf("%w: unified fold input", ErrInvalidWrite)
-	}
-	if err := builder.extract(records); err != nil {
-		return nil, err
-	}
-	if len(records) > builder.rawRenderCapacity(CommonPrimaryLeafMaxExtentBytes) {
-		return nil, ErrCommonPrimaryLeafFull
-	}
-	plan, err := builder.planPrefix(len(records))
-	if err != nil {
-		return nil, err
-	}
-	extent := 0
-	for _, candidate := range unifiedLeafExtents {
-		if candidate == CommonPrimaryLeafNarrowBytes &&
-			len(records) > unifiedNarrowExtentMaxRows {
-			continue
-		}
-		capacity := candidate - PageHeaderSize - PageTrailerSize
-		layout := commonPrimaryLeafLayoutFor(CommonPrimaryLeafWide, len(records), candidate)
-		if layout.heapStart != 0 && layout.heapStart+plan.contentBytes <= capacity {
-			extent = candidate
-			break
-		}
-	}
-	if extent == 0 {
-		return nil, ErrCommonPrimaryLeafFull
-	}
-	if extent > len(dst) {
-		return nil, fmt.Errorf("%w: unified fold destination", ErrInvalidWrite)
-	}
-	header.PageSize = uint32(extent)
-	return encodeCommonPrimaryUnifiedLeaf(
-		dst[:extent], header, seed, records, bounds, builder, false,
-	)
-}
-
 // CommonPrimaryUnifiedLeafView is the borrowed, allocation-free read view over
 // one class-5 leaf. env is the succinct envelope view constructed at the wide
 // slot geometry with its heap start advanced past the unified sections, so
@@ -1783,50 +1734,6 @@ func (v *CommonPrimaryUnifiedLeafView) Header() CommonPrimaryLeafHeader {
 		return CommonPrimaryLeafHeader{}
 	}
 	return v.env.Header()
-}
-
-// TrivialContentBytes returns the exact content bytes needed if every inline
-// row in this leaf lost all compression and used the trivial row spelling.
-func (v *CommonPrimaryUnifiedLeafView) TrivialContentBytes() int {
-	if v == nil {
-		return 0
-	}
-	return v.trivialBytes
-}
-
-// TemplateCount reports the leaf's template table size (census deliverable).
-func (v *CommonPrimaryUnifiedLeafView) TemplateCount() int {
-	if v == nil {
-		return 0
-	}
-	return v.templateCount
-}
-
-// DictionaryCount reports the leaf's dictionary size.
-func (v *CommonPrimaryUnifiedLeafView) DictionaryCount() int {
-	if v == nil {
-		return 0
-	}
-	return v.dictionaryCount
-}
-
-// TrivialRowCount scans the row directory and reports how many live rows are
-// stored in trivial form — the census's trivial fraction.
-func (v *CommonPrimaryUnifiedLeafView) TrivialRowCount() int {
-	if v == nil {
-		return 0
-	}
-	trivial := 0
-	for rank := 0; rank < v.env.Len(); rank++ {
-		_, valueStart, _, ok := v.env.keyBounds(rank)
-		if !ok || v.env.rankOverflow(rank) {
-			continue
-		}
-		if v.env.payload[valueStart] == unifiedRowTrivial {
-			trivial++
-		}
-	}
-	return trivial
 }
 
 // RowAt returns the borrowed key at lexical rank.
@@ -2531,27 +2438,6 @@ func (v *CommonPrimaryUnifiedLeafView) AppendRawRank(dst []byte, rank int) ([]by
 	return v.AppendRowBody(dst, body)
 }
 
-// LookupBodySlotHashed resolves key to its stable slot and raw row body (or
-// overflow descriptor) with the caller-supplied key hash. The body borrows the
-// admitted page.
-func (v *CommonPrimaryUnifiedLeafView) LookupBodySlotHashed(
-	hash uint64, key []byte,
-) (slot uint8, body []byte, overflow, ok bool) {
-	if v == nil {
-		return 0, nil, false, false
-	}
-	return v.env.LookupRawHashed(hash, key)
-}
-
-// LookupBodyHashed is the point-read hot path when the stable slot is not
-// needed.
-func (v *CommonPrimaryUnifiedLeafView) LookupBodyHashed(
-	hash uint64, key []byte,
-) (body []byte, overflow, ok bool) {
-	_, body, overflow, ok = v.LookupBodySlotHashed(hash, key)
-	return body, overflow, ok
-}
-
 // RankAtSlot resolves one admitted stable slot to its lexical base rank.
 // Overlay scans use it once per final edit; ordinary row iteration should keep
 // using AllRows rather than inverting the slot directory per row.
@@ -2609,62 +2495,6 @@ func (v *CommonPrimaryUnifiedLeafView) FirstRankFrom(lower []byte) int {
 		return 0
 	}
 	return v.env.LowerBound(lower)
-}
-
-// RenderRecords reconstructs every row as a raw CommonPrimaryLeafRecord for
-// the structural mutation rewrite. Canonical renders
-// are written contiguously into heap (grown as needed and returned); record
-// values borrow that heap, record keys borrow the admitted page, and overflow
-// rows keep their chain reference untouched.
-func (v *CommonPrimaryUnifiedLeafView) RenderRecords(
-	records []CommonPrimaryLeafRecord, heap []byte,
-) ([]CommonPrimaryLeafRecord, []byte, error) {
-	if v == nil {
-		return records, heap, ErrCommonPrimaryLeafCorrupt
-	}
-	records = records[:0]
-	heap = heap[:0]
-	n := v.env.Len()
-	slots, slotsOK := v.env.rankSlots()
-	if !slotsOK {
-		return records, heap, ErrCommonPrimaryLeafCorrupt
-	}
-	spans := make([][2]int, n)
-	overflowRefs := make([]PageRef, n)
-	for rank := 0; rank < n; rank++ {
-		_, body, overflow, ok := v.RowRawAt(rank)
-		if !ok {
-			return records, heap, ErrCommonPrimaryLeafCorrupt
-		}
-		if overflow {
-			overflowRefs[rank] = decodePageRef(body)
-			spans[rank] = [2]int{-1, -1}
-			continue
-		}
-		start := len(heap)
-		out, rendered := v.AppendRowBody(heap, body)
-		if !rendered {
-			return records, heap, ErrCommonPrimaryLeafCorrupt
-		}
-		heap = out
-		spans[rank] = [2]int{start, len(heap)}
-	}
-	for rank := 0; rank < n; rank++ {
-		key, ok := v.RowAt(rank)
-		if !ok {
-			return records, heap, ErrCommonPrimaryLeafCorrupt
-		}
-		value := CommonPrimaryLeafValue{}
-		if spans[rank][0] < 0 {
-			value.Overflow = overflowRefs[rank]
-		} else {
-			value.Inline = heap[spans[rank][0]:spans[rank][1]:spans[rank][1]]
-		}
-		records = append(records, CommonPrimaryLeafRecord{
-			Slot: slots[rank], Key: key, Value: value,
-		})
-	}
-	return records, heap, nil
 }
 
 // renderRecordsInto borrows the key from the leaf and decodes each
