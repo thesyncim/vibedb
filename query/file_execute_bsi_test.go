@@ -12,16 +12,17 @@ import (
 
 func buildFileBSITestTable(t testing.TB, rows int) (*durable.Table, *durable.Snapshot, [16]byte) {
 	t.Helper()
-	f, err := os.CreateTemp(t.TempDir(), "qbsi-*.vjc")
+	dbPath := t.TempDir() + "/qbsi.vjc"
+	vsbPath := dbPath + durable.AutoSidecarSuffix
+	f, err := os.Create(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = f.Close() })
 	tbl, err := durable.Create(f, durable.Options{ResidentBytes: 64 << 20, Backend: durable.BackendPortable, MaxBatchDocuments: 128})
 	if err != nil {
+		_ = f.Close()
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = tbl.Close() })
 
 	countries := []string{"AU", "BR", "CA", "DE", "ES", "FR", "GB", "IN", "JP", "NL", "SG", "US"}
 	plans := []string{"free", "starter", "pro", "team", "enterprise"}
@@ -50,19 +51,57 @@ func buildFileBSITestTable(t testing.TB, rows int) (*durable.Table, *durable.Sna
 			}
 			return nil
 		}); err != nil {
+			_ = tbl.Close()
+			_ = f.Close()
 			t.Fatal(err)
 		}
 	}
-	snap, err := tbl.Snapshot()
+	// Save a matching .vsb1 sidecar before closing and reopening read-write so
+	// tryLoadAutoSidecar() succeeds immediately and no debounced autoSidecarWorker
+	// goroutine allocates during testing.AllocsPerRun.
+	snap0, err := tbl.Snapshot()
+	if err != nil {
+		_ = tbl.Close()
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	sb, err := durable.BuildSidecarBundle(snap0, durable.SidecarBundleOptions{
+		IntCols:  []string{"/price"},
+		DictCols: []string{"/country", "/plan", "/endpoint"},
+		MaxCard:  128,
+	})
+	_ = snap0.Close()
+	if err != nil {
+		_ = tbl.Close()
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := durable.SaveSidecarBundle(vsbPath, sb); err != nil {
+		_ = tbl.Close()
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := tbl.Close(); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	f2, err := os.OpenFile(dbPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f2.Close() })
+	reopened, err := durable.Open(f2, durable.Options{ResidentBytes: 64 << 20, Backend: durable.BackendPortable, MaxBatchDocuments: 128})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	snap, err := reopened.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = snap.Close() })
-	bundle, err := BuildFileBSIBundle(snap, []string{"/price"}, []string{"/country", "/plan", "/endpoint"}, 128)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return tbl, snap, bundle.Identity().StoreID
+	return reopened, snap, sb.Identity.StoreID
 }
 
 func assertBSIResultsEqual(t *testing.T, name string, got, want *Result) {
@@ -245,6 +284,10 @@ func TestFileBSIQueryZeroAllocs(t *testing.T) {
 				Limit(10),
 		},
 	}
+	// Pin GOMAXPROCS(1) around both warm-up and AllocsPerRun so
+	// fileBSIScratchPool warms the same P that testing.AllocsPerRun measures.
+	prev := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prev)
 	for _, tc := range queries {
 		// Warm query compilation, Result slabs, and pooled scratch.
 		for range 3 {
