@@ -13,13 +13,27 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-// FileBSIBundle pairs optional snapshot-pinned numeric (BSI1) and
-// order-preserving string dictionary (VBD1) indexes built from a durable
-// Snapshot. Lookups strictly verify MatchesSnapshot so any write, compaction,
-// or generation change fails closed to standard query execution.
+// FileBSIBundle pairs optional snapshot-pinned numeric (BSI1),
+// order-preserving string dictionary (VBD1), and cross-column correlation
+// (VCC1) indexes built from a durable Snapshot. Lookups strictly verify
+// MatchesSnapshot so any write, compaction, or generation change fails closed
+// to standard query execution.
 type FileBSIBundle struct {
 	Int  *durable.TableBSIIndex
 	Dict *durable.TableDictBSIIndex
+	VCC  *durable.TableVCC1Index
+}
+
+// FileBSIBundleFromSidecar returns a zero-copy live FileBSIBundle backed by sb.
+func FileBSIBundleFromSidecar(sb *durable.SidecarBundle) *FileBSIBundle {
+	if sb == nil || (sb.Int == nil && sb.Dict == nil && sb.VCC == nil) {
+		return nil
+	}
+	return &FileBSIBundle{
+		Int:  sb.Int,
+		Dict: sb.Dict,
+		VCC:  sb.VCC,
+	}
 }
 
 // Identity returns the snapshot identity pinned to this bundle.
@@ -30,6 +44,9 @@ func (b *FileBSIBundle) Identity() durable.SnapshotIdentity {
 	if b.Dict != nil {
 		return b.Dict.Identity
 	}
+	if b.VCC != nil {
+		return b.VCC.Identity
+	}
 	return durable.SnapshotIdentity{}
 }
 
@@ -38,13 +55,16 @@ func (b *FileBSIBundle) MatchesSnapshot(s *durable.Snapshot) bool {
 	if b == nil || s == nil {
 		return false
 	}
-	if b.Int == nil && b.Dict == nil {
+	if b.Int == nil && b.Dict == nil && b.VCC == nil {
 		return false
 	}
 	if b.Int != nil && !b.Int.MatchesSnapshot(s) {
 		return false
 	}
 	if b.Dict != nil && !b.Dict.MatchesSnapshot(s) {
+		return false
+	}
+	if b.VCC != nil && !b.VCC.MatchesSnapshot(s) {
 		return false
 	}
 	return true
@@ -82,7 +102,7 @@ var (
 // AttachFileBSI registers (or replaces) a snapshot-pinned FileBSIBundle for
 // live zero-decode SQL dispatch in query.RunInto.
 func AttachFileBSI(b *FileBSIBundle) {
-	if b == nil || (b.Int == nil && b.Dict == nil) {
+	if b == nil || (b.Int == nil && b.Dict == nil && b.VCC == nil) {
 		return
 	}
 	id := b.Identity()
@@ -149,16 +169,26 @@ type fileBSIGroupRow struct {
 	sumNonNull bool
 }
 
+type fileBSIFDPred struct {
+	colA string
+	colB string
+	val  []byte
+}
+
 type fileBSIScratch struct {
 	topk      storeio.BSITopKScratch
 	dict      storeio.DictBSIScratch
+	vcc       storeio.VCC1Scratch
 	rp        storeio.RoaringScratch
 	dictPreds []storeio.CompoundDictPred
 	intPreds  []storeio.CompoundIntPred
+	fdPreds   []fileBSIFDPred
 	inBuf     [][]byte
 	maskBuf   []byte
+	maskBuf2  []byte
 	nullBuf   []byte
 	maskView  storeio.RoaringView
+	maskView2 storeio.RoaringView
 	nullView  storeio.RoaringView
 	topKOut   []storeio.BSITopKEntry
 	grpRows   []fileBSIGroupRow
@@ -172,6 +202,7 @@ var fileBSIScratchPool = sync.Pool{
 func (s *fileBSIScratch) resetPreds() {
 	s.dictPreds = s.dictPreds[:0]
 	s.intPreds = s.intPreds[:0]
+	s.fdPreds = s.fdPreds[:0]
 	s.inBuf = s.inBuf[:0]
 	s.grpRows = s.grpRows[:0]
 	s.keySlab = s.keySlab[:0]
@@ -211,18 +242,54 @@ func collectBSIPreds(p *plan, node *compiledPredicate, b *FileBSIBundle, sc *fil
 			return false
 		}
 		colPath := p.valuePaths[node.col].indexPath()
-		// String equality on VBD1 dictionary column.
-		if node.lit.kind == kindString && node.op == Eq && b.Dict != nil {
-			dv, ok := b.Dict.Column(colPath)
-			if !ok {
-				return false
+		// String equality on VBD1 dictionary column (or VFD1 dependent column via VCC1).
+		if node.lit.kind == kindString && node.op == Eq {
+			if b.Dict != nil {
+				if dv, ok := b.Dict.Column(colPath); ok {
+					sc.dictPreds = append(sc.dictPreds, storeio.CompoundDictPred{
+						View: dv,
+						Op:   storeio.DictOpEq,
+						Val:  byteview.Bytes(node.lit.sval),
+					})
+					return true
+				}
 			}
-			sc.dictPreds = append(sc.dictPreds, storeio.CompoundDictPred{
-				View: dv,
-				Op:   storeio.DictOpEq,
-				Val:  byteview.Bytes(node.lit.sval),
-			})
-			return true
+			if b.VCC != nil {
+				for i := range b.VCC.FDs {
+					f := &b.VCC.FDs[i]
+					if f.Supported && f.ColB == colPath {
+						// Zero-exception pure FD: rewrite directly into DictOpInSorted on
+						// determinant colA so CompoundCountSum runs zero-CRC32C NEON 8 KiB bitmaps!
+						if dictA, fd, ok := b.VCC.FDEntry(f.ColA, f.ColB); ok && fd.ExceptionCount() == 0 {
+							if targetCode, found := fd.LookupB(byteview.Bytes(node.lit.sval)); found {
+								tCode := uint32(targetCode)
+								start := len(sc.inBuf)
+								for ca := 0; ca < fd.CardA(); ca++ {
+									if fd.MappedCode(ca) == tCode {
+										sc.inBuf = append(sc.inBuf, dictA.EntryAt(ca))
+									}
+								}
+								sub := sc.inBuf[start:]
+								if len(sub) > 0 {
+									sc.dictPreds = append(sc.dictPreds, storeio.CompoundDictPred{
+										View:   dictA,
+										Op:     storeio.DictOpInSorted,
+										InVals: sub,
+									})
+									return true
+								}
+							}
+						}
+						sc.fdPreds = append(sc.fdPreds, fileBSIFDPred{
+							colA: f.ColA,
+							colB: f.ColB,
+							val:  byteview.Bytes(node.lit.sval),
+						})
+						return true
+					}
+				}
+			}
+			return false
 		}
 		// Exact int64 comparison on BSI1 integer column (merge bounds per column).
 		if node.lit.kind == kindNumber && node.lit.isInt && b.Int != nil {
@@ -345,31 +412,64 @@ func strictSimpleLikePrefix(pat string) (string, bool) {
 	return pfx, true
 }
 
-func (sc *fileBSIScratch) buildMaskView() (*storeio.RoaringView, bool, error) {
-	if len(sc.dictPreds) == 0 && len(sc.intPreds) == 0 {
+func (sc *fileBSIScratch) buildMaskView(b *FileBSIBundle) (*storeio.RoaringView, bool, error) {
+	if len(sc.dictPreds) == 0 && len(sc.intPreds) == 0 && len(sc.fdPreds) == 0 {
 		return nil, false, nil
 	}
 	var cur *storeio.RoaringView
 	var err error
-	for i := range sc.dictPreds {
-		dp := &sc.dictPreds[i]
-		switch dp.Op {
-		case storeio.DictOpEq:
-			sc.maskBuf, err = dp.View.EqStringInto(sc.maskBuf[:0], dp.Val, cur, &sc.dict)
-		case storeio.DictOpPrefix:
-			sc.maskBuf, err = dp.View.PrefixInto(sc.maskBuf[:0], dp.Val, cur, &sc.dict)
-		case storeio.DictOpInSorted:
-			sc.maskBuf, err = dp.View.InStringsInto(sc.maskBuf[:0], dp.InVals, cur, &sc.dict)
-		default:
-			return nil, false, nil
+	useA := true
+	step := func(fn func(dst []byte) ([]byte, error)) (*storeio.RoaringView, error) {
+		if useA {
+			sc.maskBuf, err = fn(sc.maskBuf[:0])
+			if err != nil {
+				return nil, err
+			}
+			if err := storeio.OpenVRP1Into(sc.maskBuf, &sc.maskView); err != nil {
+				return nil, err
+			}
+			useA = false
+			return &sc.maskView, nil
 		}
+		sc.maskBuf2, err = fn(sc.maskBuf2[:0])
+		if err != nil {
+			return nil, err
+		}
+		if err := storeio.OpenVRP1Into(sc.maskBuf2, &sc.maskView2); err != nil {
+			return nil, err
+		}
+		useA = true
+		return &sc.maskView2, nil
+	}
+	for i := range sc.fdPreds {
+		fp := &sc.fdPreds[i]
+		cur, err = step(func(dst []byte) ([]byte, error) {
+			return b.VCC.FilterFDEqInto(dst, fp.colA, fp.colB, fp.val, cur, &sc.vcc)
+		})
 		if err != nil {
 			return nil, false, err
 		}
-		if err := storeio.OpenVRP1Into(sc.maskBuf, &sc.maskView); err != nil {
+		if cur.Count() == 0 {
+			return cur, true, nil
+		}
+	}
+	for i := range sc.dictPreds {
+		dp := &sc.dictPreds[i]
+		cur, err = step(func(dst []byte) ([]byte, error) {
+			switch dp.Op {
+			case storeio.DictOpEq:
+				return dp.View.EqStringInto(dst, dp.Val, cur, &sc.dict)
+			case storeio.DictOpPrefix:
+				return dp.View.PrefixInto(dst, dp.Val, cur, &sc.dict)
+			case storeio.DictOpInSorted:
+				return dp.View.InStringsInto(dst, dp.InVals, cur, &sc.dict)
+			default:
+				return dst, nil
+			}
+		})
+		if err != nil {
 			return nil, false, err
 		}
-		cur = &sc.maskView
 		if cur.Count() == 0 {
 			return cur, true, nil
 		}
@@ -379,18 +479,15 @@ func (sc *fileBSIScratch) buildMaskView() (*storeio.RoaringView, bool, error) {
 		if ip.Lo > ip.Hi {
 			return nil, true, nil // empty result
 		}
-		if ip.Lo == ip.Hi {
-			sc.maskBuf, err = ip.View.EqInto(sc.maskBuf[:0], ip.Lo, cur, &sc.dict.BSI)
-		} else {
-			sc.maskBuf, err = ip.View.BetweenInto(sc.maskBuf[:0], ip.Lo, ip.Hi, true, true, cur, &sc.dict.BSI)
-		}
+		cur, err = step(func(dst []byte) ([]byte, error) {
+			if ip.Lo == ip.Hi {
+				return ip.View.EqInto(dst, ip.Lo, cur, &sc.dict.BSI)
+			}
+			return ip.View.BetweenInto(dst, ip.Lo, ip.Hi, true, true, cur, &sc.dict.BSI)
+		})
 		if err != nil {
 			return nil, false, err
 		}
-		if err := storeio.OpenVRP1Into(sc.maskBuf, &sc.maskView); err != nil {
-			return nil, false, err
-		}
-		cur = &sc.maskView
 		if cur.Count() == 0 {
 			return cur, true, nil
 		}
@@ -477,10 +574,10 @@ func (p *plan) runFileBSIScalarAgg(e *Exec, b *FileBSIBundle, sc *fileBSIScratch
 	var sumVal int64
 	var sumNN, sumOK bool = false, true
 	var maskV *storeio.RoaringView
-	if needMinMax {
+	if needMinMax || len(sc.fdPreds) > 0 {
 		var hasMask bool
 		var err error
-		maskV, hasMask, err = sc.buildMaskView()
+		maskV, hasMask, err = sc.buildMaskView(b)
 		if err != nil {
 			return true, err
 		}
@@ -637,7 +734,7 @@ func (p *plan) runFileBSIGroupBy(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, 
 		}
 	}
 
-	maskV, hasMask, err := sc.buildMaskView()
+	maskV, hasMask, err := sc.buildMaskView(b)
 	if err != nil {
 		return true, err
 	}
@@ -821,7 +918,7 @@ func (p *plan) runFileBSITopK(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, sta
 		e.Stats = stats
 		return true, prepareResult(&e.Result, p, 0)
 	}
-	maskV, hasMask, err := sc.buildMaskView()
+	maskV, hasMask, err := sc.buildMaskView(b)
 	if err != nil {
 		return true, err
 	}
