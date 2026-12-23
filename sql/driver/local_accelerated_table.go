@@ -9,9 +9,14 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/codec"
+	"github.com/thesyncim/vibedb/internal/compose"
+	"github.com/thesyncim/vibedb/internal/delta"
 	"github.com/thesyncim/vibedb/internal/exprjit"
+	"github.com/thesyncim/vibedb/internal/extent"
 	"github.com/thesyncim/vibedb/internal/index"
 	"github.com/thesyncim/vibedb/internal/ledger"
+	"github.com/thesyncim/vibedb/internal/pipe"
+	"github.com/thesyncim/vibedb/internal/sim"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -36,6 +41,12 @@ type LocalTableConfig struct {
 	// LedgerConfig configures deamortized maintenance debt accounting.
 	// Zero value uses ledger.DefaultConfig().
 	LedgerConfig ledger.Config
+	// SLMBackingPath enables an inline zero-bloat SLM1 slotted extent store
+	// backed by SLMBackingPath (synchronous tail ftruncate on delete).
+	// Optional; when empty, SLM1 operates in-memory without touching disk.
+	SLMBackingPath string
+	// DisableSLM disables the inline SLM1 mirror.
+	DisableSLM bool
 	// DurableOptions are passed directly to durable.Open.
 	DurableOptions durable.Options
 }
@@ -51,7 +62,13 @@ type LocalTableRow struct {
 // live durable *durable.Table with:
 //   - VAC1 inline algebraic prefix cube (query.AlgebraicCubeIndex)
 //   - TRG1 roaring trigram index (internal/index.TrigramIndex)
-//   - CTR1 columnar snapshot archival (internal/codec.EncodeTreeInto)
+//   - VART pointer-free SWAR adaptive radix tree (internal/index.ART)
+//   - SLM1 zero-bloat slotted extent store (internal/extent.SlottedExtentStore)
+//   - UltraEngine unified snapshot builder (WEL1+CWL1+IPM1+MBS1+MVB1+CPC1+BFF1+FRL1)
+//   - NVMeGroupCommitWAL optional synchronous group-commit WAL
+//   - CTR1 & XCR1 FD-quotient columnar archival (internal/codec)
+//   - Compressed-domain execution (RLE, DictJoin, FORRange in internal/pipe)
+//   - DPhyp hypergraph CBO join planning (query.OptimizeHypergraph)
 //   - Deamortized maintenance debt accounting (internal/ledger.Ledger)
 //   - Verified multi-arch native predicate+agg pushdown (internal/exprjit)
 //
@@ -69,8 +86,13 @@ type LocalAcceleratedTable struct {
 	jitHi   int64
 	hasJIT  bool
 
+	// Live pointer-free VART ordered key index & SLM1 zero-bloat extent store.
+	art     *index.ART
+	slm     *extent.SlottedExtentStore
+	nvmeWAL *delta.NVMeGroupCommitWAL
+
 	// Dense live columnar mirror maintained inline for O(1) swap-remove,
-	// TRG1 rebuilds, CTR1 archival, and zero-alloc exprjit scans.
+	// TRG1 rebuilds, CTR1/XCR1 archival, and zero-alloc exprjit scans.
 	slotByID    map[uint64]int
 	colIDs      []uint64
 	colMetrics  []int64
@@ -87,11 +109,17 @@ type LocalAcceleratedTable struct {
 	lastArchive []byte
 
 	// Reusable scratch buffers (0 B/op, 0 allocs/op warm).
-	keyBuf [8]byte
-	valBuf []byte
-	rawBuf []byte
-	jitIn  exprjit.EvalInput
-	closed bool
+	keyBuf     [8]byte
+	valBuf     []byte
+	rawBuf     []byte
+	jitIn      exprjit.EvalInput
+	xcrSc      codec.XCR1Scratch
+	xcrIDs     []int64
+	xcrCols    [3]codec.XCR1Column
+	rleSc      pipe.RLEGroupScratch
+	dictJoinSc pipe.DictJoinScratch
+	dphypSc    *query.HyperDPhypScratch
+	closed     bool
 }
 
 // OpenLocalAcceleratedTable opens file as a durable *durable.Table and
@@ -143,12 +171,29 @@ func OpenLocalAcceleratedTable(file *os.File, cfg LocalTableConfig) (*LocalAccel
 		return nil, err
 	}
 
+	var slm *extent.SlottedExtentStore
+	if !cfg.DisableSLM {
+		slm, err = extent.NewSlottedExtentStore(extent.SLMConfig{
+			ExtentSlots:     64,
+			InitialCapacity: 256,
+			ValBitWidth:     64,
+			BackingPath:     cfg.SLMBackingPath,
+		})
+		if err != nil {
+			_ = tbl.Close()
+			return nil, err
+		}
+	}
+
 	return &LocalAcceleratedTable{
 		table:      tbl,
 		cfg:        cfg,
 		cube:       cube,
 		led:        led,
 		jit:        exprjit.NewCodeCache(cfg.CodeCacheBytes),
+		art:        index.NewART(256),
+		slm:        slm,
+		dphypSc:    query.NewHyperDPhypScratch(64),
 		slotByID:   make(map[uint64]int, 256),
 		pendingSet: make(map[uint64]struct{}, 64),
 	}, nil
@@ -168,6 +213,14 @@ func (t *LocalAcceleratedTable) Close() error {
 	}
 	if t.jit != nil {
 		t.jit.Close()
+	}
+	if t.nvmeWAL != nil {
+		_ = t.nvmeWAL.Close()
+		t.nvmeWAL = nil
+	}
+	if t.slm != nil {
+		_ = t.slm.Close()
+		t.slm = nil
 	}
 	return t.table.Close()
 }
@@ -255,6 +308,15 @@ func (t *LocalAcceleratedTable) Put(id uint64, metric int64, text []byte) error 
 		t.colTexts = append(t.colTexts, cp)
 	}
 
+	if t.art != nil {
+		t.art.Put(key, uint64(metric))
+	}
+	if t.slm != nil {
+		if err := t.slm.Put(id, uint64(metric)); err != nil {
+			return err
+		}
+	}
+
 	if _, seen := t.pendingSet[id]; !seen {
 		t.pendingSet[id] = struct{}{}
 		t.pendingIDs = append(t.pendingIDs, id)
@@ -306,6 +368,15 @@ func (t *LocalAcceleratedTable) Delete(id uint64) (bool, error) {
 	delete(t.pendingSet, id)
 	if needRescan {
 		if err := t.rescanCubeLeaf(leaf); err != nil {
+			return false, err
+		}
+	}
+
+	if t.art != nil {
+		t.art.Delete(key)
+	}
+	if t.slm != nil {
+		if _, err := t.slm.Delete(id); err != nil {
 			return false, err
 		}
 	}
@@ -608,4 +679,170 @@ func (t *LocalAcceleratedTable) JITAgg(minMetric, maxMetric int64) (exprjit.Eval
 		return exprjit.EvalResult{}, false, err
 	}
 	return res, t.jitProg.IsNative(), nil
+}
+
+// SeekGEART returns the smallest live row ID >= minID and its metric using the
+// pointer-free VART SWAR adaptive radix tree (0 B/op, 0 allocs/op warm).
+func (t *LocalAcceleratedTable) SeekGEART(minID uint64) (id uint64, metric int64, ok bool) {
+	if t == nil || t.closed || t.art == nil {
+		return 0, 0, false
+	}
+	foundKey, val, found := t.art.SeekGE(t.encodeKey(minID))
+	if !found || len(foundKey) != 8 {
+		return 0, 0, false
+	}
+	return binary.BigEndian.Uint64(foundKey), int64(val), true
+}
+
+// RangeScanART scans [loID, hiID] in ascending key order via the VART SWAR
+// adaptive radix tree (0 B/op, 0 allocs/op warm).
+func (t *LocalAcceleratedTable) RangeScanART(loID, hiID uint64, fn func(id uint64, metric int64) bool) {
+	if t == nil || t.closed || t.art == nil || hiID < loID {
+		return
+	}
+	var loBuf, hiBuf [8]byte
+	binary.BigEndian.PutUint64(loBuf[:], loID)
+	binary.BigEndian.PutUint64(hiBuf[:], hiID)
+	t.art.RangeScan(loBuf[:], hiBuf[:], func(key []byte, val uint64) bool {
+		if len(key) != 8 {
+			return false
+		}
+		return fn(binary.BigEndian.Uint64(key), int64(val))
+	})
+}
+
+// SLMStats returns zero-bloat SLM1 slotted extent store metrics.
+func (t *LocalAcceleratedTable) SLMStats() extent.SLMStats {
+	if t == nil || t.slm == nil {
+		return extent.SLMStats{}
+	}
+	return t.slm.Stats()
+}
+
+// SLMGet reads metric directly from the inline SLM1 extent store.
+func (t *LocalAcceleratedTable) SLMGet(id uint64) (int64, bool) {
+	if t == nil || t.slm == nil {
+		return 0, false
+	}
+	v, ok := t.slm.Get(id)
+	return int64(v), ok
+}
+
+// SLMSeal seals and tail-reclaims the inline SLM1 extent store synchronously.
+func (t *LocalAcceleratedTable) SLMSeal() error {
+	if t == nil || t.closed {
+		return ErrLocalTableClosed
+	}
+	if t.slm == nil {
+		return nil
+	}
+	return t.slm.Seal()
+}
+
+// ArchiveXCR1 snapshots live rows into a CRC32C-authenticated XCR1 FD-quotient
+// columnar archive frame appended to dst[:0] (0 B/op, 0 allocs/op warm).
+func (t *LocalAcceleratedTable) ArchiveXCR1(dst []byte) ([]byte, error) {
+	if t == nil || t.closed {
+		return dst[:0], ErrLocalTableClosed
+	}
+	n := len(t.colIDs)
+	if cap(t.xcrIDs) < n {
+		t.xcrIDs = make([]int64, n)
+	} else {
+		t.xcrIDs = t.xcrIDs[:n]
+	}
+	for i, id := range t.colIDs {
+		t.xcrIDs[i] = int64(id)
+	}
+	t.xcrCols[0] = codec.XCR1Column{Kind: codec.XCR1Int64, Ints: t.xcrIDs}
+	t.xcrCols[1] = codec.XCR1Column{Kind: codec.XCR1Int64, Ints: t.colMetrics}
+	t.xcrCols[2] = codec.XCR1Column{Kind: codec.XCR1Bytes, Bytes: t.colTexts}
+	return codec.EncodeXCR1Into(dst[:0], t.xcrCols[:], &t.xcrSc)
+}
+
+// BuildUltraSnapshot builds a unified compose.UltraEngine snapshot composing
+// WEL1+CWL1+IPM1+MBS1+MVB1+CPC1+BFF1+FRL1 over the table's live numeric columns.
+func (t *LocalAcceleratedTable) BuildUltraSnapshot(disk *sim.Disk) (*compose.UltraEngine, error) {
+	if t == nil || t.closed {
+		return nil, ErrLocalTableClosed
+	}
+	n := len(t.colIDs)
+	if n == 0 {
+		return nil, ErrLocalTableConfig
+	}
+	col0 := make([]uint64, n)
+	col1 := make([]uint64, n)
+	for i := range n {
+		col0[i] = uint64(t.colMetrics[i])
+		col1[i] = t.colIDs[i]
+	}
+	return compose.NewUltraEngine(compose.Config{
+		Rows:      n,
+		ColWidths: []uint8{64, 64},
+	}, [][]uint64{col0, col1}, disk)
+}
+
+// AttachNVMeWAL opens a synchronous NVMeGroupCommitWAL on io (zero goroutines).
+func (t *LocalAcceleratedTable) AttachNVMeWAL(io delta.BlockIO, cfg delta.NVMeGroupCommitConfig) error {
+	if t == nil || t.closed {
+		return ErrLocalTableClosed
+	}
+	w, err := delta.OpenNVMeGroupCommitWAL(io, cfg)
+	if err != nil {
+		return err
+	}
+	if t.nvmeWAL != nil {
+		_ = t.nvmeWAL.Close()
+	}
+	t.nvmeWAL = w
+	return nil
+}
+
+// CommitNVMeWAL appends and commits one mutation through the attached NVMe WAL.
+func (t *LocalAcceleratedTable) CommitNVMeWAL(leafID uint32, key uint64, before, after []uint64) (uint64, error) {
+	if t == nil || t.closed {
+		return 0, ErrLocalTableClosed
+	}
+	if t.nvmeWAL == nil {
+		return 0, ErrLocalTableConfig
+	}
+	return t.nvmeWAL.CommitTx(leafID, key, before, after)
+}
+
+// NVMeWALStats returns counters from the attached NVMe group-commit WAL.
+func (t *LocalAcceleratedTable) NVMeWALStats() delta.NVMeGroupCommitStats {
+	if t == nil || t.nvmeWAL == nil {
+		return delta.NVMeGroupCommitStats{}
+	}
+	return t.nvmeWAL.Stats()
+}
+
+// RLEGroupSumCountMinMax runs compressed-domain O(runs) grouped aggregation
+// using reusable table scratch (0 B/op, 0 allocs/op warm).
+func (t *LocalAcceleratedTable) RLEGroupSumCountMinMax(runs []pipe.RLEGroupRun) []pipe.GroupAgg {
+	return pipe.RLEGroupSumCountMinMaxInto(runs, &t.rleSc)
+}
+
+// DictJoinCount executes compressed-domain dictionary-remapped equi-join
+// counting without materializing strings (0 B/op, 0 allocs/op warm).
+func (t *LocalAcceleratedTable) DictJoinCount(leftDict [][]byte, leftCodes []uint32, rightDict [][]byte, rightCodes []uint32) uint64 {
+	return pipe.DictDomainEquiJoinCountInto(leftDict, leftCodes, -1, rightDict, rightCodes, -1, &t.dictJoinSc)
+}
+
+// FORRangeSumCountU16 evaluates range SUM/COUNT directly over FOR-shifted
+// uint16 codes without unpacking to int64 (0 B/op, 0 allocs/op warm).
+func (t *LocalAcceleratedTable) FORRangeSumCountU16(codes []uint16, base, lo, hi int64) pipe.FORRangeResult {
+	return pipe.FORRangeSumCountU16Into(codes, base, nil, lo, hi)
+}
+
+// OptimizeJoinGraph computes an exact DPhyp join plan using reusable scratch
+// (0 B/op, 0 allocs/op warm).
+func (t *LocalAcceleratedTable) OptimizeJoinGraph(g *query.HyperGraph) (query.HyperPlan, error) {
+	if t == nil || t.closed {
+		return query.HyperPlan{}, ErrLocalTableClosed
+	}
+	if t.dphypSc == nil {
+		t.dphypSc = query.NewHyperDPhypScratch(64)
+	}
+	return query.OptimizeHypergraph(g, t.dphypSc)
 }

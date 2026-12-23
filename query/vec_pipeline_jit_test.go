@@ -699,3 +699,192 @@ func BenchmarkVecPipelineJIT100k(b *testing.B) {
 		}
 	})
 }
+
+func TestVecPipelineJITInBitsetZoneSkipPackedF64SemiJoin(t *testing.T) {
+	schema := testVecJITSchema()
+	exec := NewTieredExprExecutor(exprjit.DefaultCodeCacheBytes)
+	defer exec.Close()
+	var rwSc ComplexRewriteScratch
+	var sc VecPipelineScratch
+
+	// 1. Lower SQL IN (...) -> exprjit.OpInBitset64 + Optimize + Zone-Map PartialEvalInto.
+	stmt, err := sqlast.Parse(`SELECT SUM(val) FROM events WHERE grp IN (2, 5, 11, 31, 47)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := CompileVecPipeline(stmt, schema, VecPipelineOptions{JITExec: exec}, &rwSc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.JITProg == nil {
+		t.Fatalf("expected JIT program for IN list, reason=%s", plan.JITReason)
+	}
+	hasBitset := false
+	for _, n := range plan.JITProg.Nodes {
+		if n.Op == exprjit.OpInBitset64 {
+			hasBitset = true
+		}
+	}
+	if !hasBitset {
+		t.Fatalf("expected OpInBitset64 node in lowered IN plan, got %+v", plan.JITProg.Nodes)
+	}
+	rawCols, _ := buildVecJITFixture(4096, false)
+	jitCols := remapJITCols(plan, rawCols)
+	for range JITPromoteHits {
+		if _, err := plan.ExecuteJITColumnsInto(&jitCols, &sc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := plan.ExecuteJITColumnsInto(&jitCols, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantSum int64
+	var wantCnt uint64
+	for r := range 4096 {
+		g := rawCols.Cols[3][r]
+		if g == 2 || g == 5 || g == 11 || g == 31 || g == 47 {
+			wantCnt++
+			wantSum += rawCols.Cols[2][r]
+		}
+	}
+	if res.Eval.Count != wantCnt || res.Eval.Sum != wantSum {
+		t.Fatalf("IN bitset mismatch: got (%d,%d) want (%d,%d)", res.Eval.Count, res.Eval.Sum, wantCnt, wantSum)
+	}
+
+	// Zone-map skip proof (0 ns block skip when grp range [50,60] misses {2,5,11,31,47}).
+	var dstNodes [16]exprjit.Node
+	rangesSkip := make([]exprjit.ColRange, plan.JITNumCols)
+	for s := range plan.JITNumCols {
+		if plan.JITCols[s] == 3 {
+			rangesSkip[s] = exprjit.ColRange{Min: 50, Max: 60}
+		} else {
+			rangesSkip[s] = exprjit.ColRange{Min: -1000, Max: 1000}
+		}
+	}
+	_, st, err := plan.EvalJITZoneStatus(rangesSkip, dstNodes[:0])
+	if err != nil || st != exprjit.BlockSkip {
+		t.Fatalf("expected BlockSkip, got st=%v err=%v", st, err)
+	}
+
+	// 2. OLAPJITEngine: Float64 NEON/AVX2, InBitset64, SemiJoinSum, Packed uint8/uint16.
+	eng := NewOLAPJITEngine()
+	defer eng.Close()
+
+	const n = 2048
+	extF := make([]float64, n)
+	discF := make([]float64, n)
+	var wantF64 float64
+	for i := range n {
+		extF[i] = float64(100+i%50) * 1.25
+		discF[i] = float64(i%10) * 0.01
+		wantF64 += extF[i] * discF[i]
+	}
+	for range JITPromoteHits {
+		_, _, _ = eng.EvalTPCHQ6F64(extF, discF)
+	}
+	fCnt, fSum, err := eng.EvalTPCHQ6F64(extF, discF)
+	if err != nil || fCnt != n {
+		t.Fatalf("EvalTPCHQ6F64 cnt=%d err=%v", fCnt, err)
+	}
+	diff := fSum - wantF64
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > wantF64*1e-11 {
+		t.Fatalf("EvalTPCHQ6F64 sum=%v want=%v diff=%v", fSum, wantF64, diff)
+	}
+
+	// InBitset64Count.
+	colI := make([]int64, n)
+	valsI := make([]int64, n)
+	for i := range n {
+		colI[i] = int64(i % 64)
+		valsI[i] = int64(i*3 + 1)
+	}
+	const mask = uint64(1<<3 | 1<<17 | 1<<45)
+	var wantIn uint64
+	for _, v := range colI {
+		if (mask & (1 << uint(v))) != 0 {
+			wantIn++
+		}
+	}
+	for range JITPromoteHits {
+		if _, err := eng.EvalInBitset64Count(colI, 0, mask); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inCnt, err := eng.EvalInBitset64Count(colI, 0, mask)
+	if err != nil || inCnt != wantIn {
+		t.Fatalf("EvalInBitset64Count got %d want %d err=%v", inCnt, wantIn, err)
+	}
+
+	// SemiJoinSum (OpBitsetLookup).
+	bs := []uint64{mask}
+	var wantSJCnt uint64
+	var wantSJSum int64
+	for i := range n {
+		if (mask & (1 << uint(colI[i]))) != 0 {
+			wantSJCnt++
+			wantSJSum += valsI[i]
+		}
+	}
+	for range JITPromoteHits {
+		if _, _, err := eng.EvalSemiJoinSum(colI, valsI, bs, 64); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sjCnt, sjSum, err := eng.EvalSemiJoinSum(colI, valsI, bs, 64)
+	if err != nil || sjCnt != wantSJCnt || sjSum != wantSJSum {
+		t.Fatalf("EvalSemiJoinSum got (%d,%d) want (%d,%d) err=%v", sjCnt, sjSum, wantSJCnt, wantSJSum, err)
+	}
+
+	// Direct packed uint8 SIMD predicate without unpacking to int64.
+	packed := make([]byte, n)
+	var wantPCnt uint64
+	var wantPSum int64
+	for i := range n {
+		c := uint8(i % 200)
+		packed[i] = c
+		val := int64(1000) + int64(c)
+		if val >= 1050 && val <= 1120 {
+			wantPCnt++
+			wantPSum += val
+		}
+	}
+	pq := exprjit.PackedQuery{Width: 8, Op: exprjit.OpBetween, C0: 1050, C1: 1120, Base: 1000, Sink: exprjit.SinkSumI64}
+	pc := exprjit.PackedCol{Width: 8, Base: 1000, Data: packed}
+	var pRes exprjit.EvalResult
+	pNative, err := eng.EvalPacked(pq, pc, n, 0, nil, &pRes)
+	if err != nil || pRes.Count != wantPCnt || pRes.Sum != wantPSum {
+		t.Fatalf("EvalPacked(native=%v) got (%d,%d) want (%d,%d) err=%v", pNative, pRes.Count, pRes.Sum, wantPCnt, wantPSum, err)
+	}
+	if a := testing.AllocsPerRun(50, func() {
+		if _, err := eng.EvalPacked(pq, pc, n, 0, nil, &pRes); err != nil {
+			panic(err)
+		}
+	}); a != 0 {
+		t.Fatalf("EvalPacked warm allocs=%.2f want 0", a)
+	}
+	if a := testing.AllocsPerRun(50, func() {
+		if _, _, err := eng.EvalTPCHQ6F64(extF, discF); err != nil {
+			panic(err)
+		}
+	}); a != 0 {
+		t.Fatalf("EvalTPCHQ6F64 warm allocs=%.2f want 0", a)
+	}
+	if a := testing.AllocsPerRun(50, func() {
+		if _, err := eng.EvalInBitset64Count(colI, 0, mask); err != nil {
+			panic(err)
+		}
+	}); a != 0 {
+		t.Fatalf("EvalInBitset64Count warm allocs=%.2f want 0", a)
+	}
+	if a := testing.AllocsPerRun(50, func() {
+		if _, _, err := eng.EvalSemiJoinSum(colI, valsI, bs, 64); err != nil {
+			panic(err)
+		}
+	}); a != 0 {
+		t.Fatalf("EvalSemiJoinSum warm allocs=%.2f want 0", a)
+	}
+}

@@ -1,6 +1,8 @@
 package query
 
 import (
+	"sync"
+
 	"github.com/thesyncim/vibedb/internal/exprjit"
 	"github.com/thesyncim/vibedb/internal/pipe"
 )
@@ -14,7 +16,11 @@ import (
 type OLAPJITEngine struct {
 	exec        *TieredExprExecutor
 	tpchQ1      *exprjit.Program
+	tpchQ1VP    *exprjit.VerifiedProgram
 	tpchQ6      *exprjit.Program
+	tpchQ6VP    *exprjit.VerifiedProgram
+	tpchQ6F64   *exprjit.Program
+	semiJoinSum *exprjit.Program
 	hitsQ1      *exprjit.Program
 	hitsQ2A     *exprjit.Program
 	hitsQ2B     *exprjit.Program
@@ -25,6 +31,14 @@ type OLAPJITEngine struct {
 	divYearSum  *exprjit.Program
 	clampSum    *exprjit.Program
 	nonNullCnt  *exprjit.Program
+	cacheMu     sync.RWMutex
+	packedCache map[exprjit.PackedQuery]*exprjit.CompiledPacked
+	inSetCache  map[inBitsetKey]*exprjit.Program
+}
+
+type inBitsetKey struct {
+	base int64
+	mask uint64
 }
 
 // NewOLAPJITEngine constructs and registers the verified expression DAGs in a
@@ -219,10 +233,54 @@ func NewOLAPJITEngine() *OLAPJITEngine {
 		Sink:       exprjit.SinkCount,
 	}
 
+	// TPCH-Q6 Float64 NEON/AVX2 revenue kernel: SUM(ext_f64 * disc_f64).
+	tpchQ6F64 := &exprjit.Program{
+		NumCols: 2,
+		Nodes: []exprjit.Node{
+			exprjit.F64ColRef(0),
+			exprjit.F64ColRef(1),
+			exprjit.Binary(exprjit.OpF64Mul, 0, 1),
+		},
+		FilterNode: -1,
+		ValueNode:  2,
+		GroupCol:   -1,
+		Sink:       exprjit.SinkSumF64,
+	}
+
+	// Semi-join bitmap probe kernel: SELECT SUM(val) WHERE key IN bitset.
+	// Cols: 0=key, 1=val.
+	semiJoinSum := &exprjit.Program{
+		NumCols: 2,
+		Nodes: []exprjit.Node{
+			exprjit.ColRef(0),
+			exprjit.BitsetLookup(0),
+			exprjit.ColRef(1),
+		},
+		FilterNode: 1,
+		ValueNode:  2,
+		GroupCol:   -1,
+		Sink:       exprjit.SinkSumI64,
+	}
+
+	// Optimize TPCH-Q1 and TPCH-Q6 DAGs once and cache VerifiedPrograms for
+	// zero-alloc zone-map PartialEvalInto skipping.
+	if opt, err := exprjit.Optimize(tpchQ1); err == nil {
+		tpchQ1 = opt
+	}
+	if opt, err := exprjit.Optimize(tpchQ6); err == nil {
+		tpchQ6 = opt
+	}
+	tpchQ1VP, _ := exprjit.VerifyIR(tpchQ1)
+	tpchQ6VP, _ := exprjit.VerifyIR(tpchQ6)
+
 	return &OLAPJITEngine{
 		exec:        exec,
 		tpchQ1:      tpchQ1,
+		tpchQ1VP:    tpchQ1VP,
 		tpchQ6:      tpchQ6,
+		tpchQ6VP:    tpchQ6VP,
+		tpchQ6F64:   tpchQ6F64,
+		semiJoinSum: semiJoinSum,
 		hitsQ1:      hitsQ1,
 		hitsQ2A:     hitsQ2A,
 		hitsQ2B:     hitsQ2B,
@@ -233,15 +291,137 @@ func NewOLAPJITEngine() *OLAPJITEngine {
 		divYearSum:  divYearSum,
 		clampSum:    clampSum,
 		nonNullCnt:  nonNullCnt,
+		packedCache: make(map[exprjit.PackedQuery]*exprjit.CompiledPacked, 8),
+		inSetCache:  make(map[inBitsetKey]*exprjit.Program, 8),
 	}
 }
 
 // Close releases any cached executable mappings.
 func (e *OLAPJITEngine) Close() error {
-	if e == nil || e.exec == nil {
+	if e == nil {
+		return nil
+	}
+	e.cacheMu.Lock()
+	for k, cp := range e.packedCache {
+		cp.Release()
+		delete(e.packedCache, k)
+	}
+	e.cacheMu.Unlock()
+	if e.exec == nil {
 		return nil
 	}
 	return e.exec.Close()
+}
+
+// EvalTPCHQ1BlockStatus runs zero-alloc zone-map partial evaluation over
+// [shipRange, qtyRange] using exprjit.PartialEvalInto.
+func (e *OLAPJITEngine) EvalTPCHQ1BlockStatus(ranges []exprjit.ColRange, dstNodes []exprjit.Node) exprjit.BlockStatus {
+	if e == nil || e.tpchQ1VP == nil {
+		return exprjit.BlockPartial
+	}
+	_, st := exprjit.PartialEvalInto(e.tpchQ1VP, ranges, dstNodes)
+	return st
+}
+
+// EvalTPCHQ6BlockStatus runs zero-alloc zone-map partial evaluation over
+// [ship, disc, qty, ext] ranges using exprjit.PartialEvalInto.
+func (e *OLAPJITEngine) EvalTPCHQ6BlockStatus(ranges []exprjit.ColRange, dstNodes []exprjit.Node) exprjit.BlockStatus {
+	if e == nil || e.tpchQ6VP == nil {
+		return exprjit.BlockPartial
+	}
+	_, st := exprjit.PartialEvalInto(e.tpchQ6VP, ranges, dstNodes)
+	return st
+}
+
+// EvalTPCHQ6F64 evaluates Float64 NEON/AVX2 SUM(ext * disc) directly over
+// float64 columns via exprjit.SinkSumF64 (0 B/op, 0 allocs/op warm).
+func (e *OLAPJITEngine) EvalTPCHQ6F64(ext, disc []float64) (uint64, float64, error) {
+	var in exprjit.EvalInput
+	in.RowCount = len(ext)
+	in.F64Cols[0] = ext
+	in.F64Cols[1] = disc
+	var res exprjit.EvalResult
+	if err := e.exec.Eval(e.tpchQ6F64, &in, &res); err != nil {
+		return 0, 0, err
+	}
+	return res.Count, res.SumF64, nil
+}
+
+// EvalInBitset64Count counts rows where col is in the 64-value bitset
+// [base, base+63] via branchless exprjit.OpInBitset64 (0 B/op, 0 allocs/op warm).
+func (e *OLAPJITEngine) EvalInBitset64Count(col []int64, base int64, mask uint64) (uint64, error) {
+	k := inBitsetKey{base: base, mask: mask}
+	e.cacheMu.RLock()
+	prog, ok := e.inSetCache[k]
+	e.cacheMu.RUnlock()
+	if !ok {
+		prog = &exprjit.Program{
+			NumCols: 1,
+			Nodes: []exprjit.Node{
+				exprjit.ColRef(0),
+				exprjit.InBitset64(0, base, mask),
+			},
+			FilterNode: 1,
+			ValueNode:  -1,
+			GroupCol:   -1,
+			Sink:       exprjit.SinkCount,
+		}
+		e.cacheMu.Lock()
+		e.inSetCache[k] = prog
+		e.cacheMu.Unlock()
+	}
+	var in exprjit.EvalInput
+	in.RowCount = len(col)
+	in.Cols[0] = col
+	var res exprjit.EvalResult
+	if err := e.exec.Eval(prog, &in, &res); err != nil {
+		return 0, err
+	}
+	return res.Count, nil
+}
+
+// EvalSemiJoinSum executes a bounds-checked semi-join bitmap probe:
+// SELECT COUNT(*), SUM(vals) WHERE bitset[keys] == 1 (0 B/op, 0 allocs/op warm).
+func (e *OLAPJITEngine) EvalSemiJoinSum(keys, vals []int64, bitset []uint64, bitsetBits uint64) (uint64, int64, error) {
+	var in exprjit.EvalInput
+	in.RowCount = len(keys)
+	in.Cols[0] = keys
+	in.Cols[1] = vals
+	in.Bitset = bitset
+	in.BitsetBits = bitsetBits
+	var res exprjit.EvalResult
+	if err := e.exec.Eval(e.semiJoinSum, &in, &res); err != nil {
+		return 0, 0, err
+	}
+	return res.Count, res.Sum, nil
+}
+
+// EvalPacked executes a direct uint8/uint16 FOR or dictionary-code predicate
+// without unpacking to int64, caching the CompiledPacked handle per query spec
+// for 0 B/op, 0 allocs/op warm execution.
+func (e *OLAPJITEngine) EvalPacked(q exprjit.PackedQuery, col exprjit.PackedCol, rowCount, rowBase int, outIndices []uint32, res *exprjit.EvalResult) (bool, error) {
+	e.cacheMu.RLock()
+	cp, ok := e.packedCache[q]
+	e.cacheMu.RUnlock()
+	if !ok {
+		var err error
+		cp, err = exprjit.CompilePacked(q)
+		if err != nil {
+			return false, err
+		}
+		e.cacheMu.Lock()
+		if existing, exists := e.packedCache[q]; exists {
+			cp.Release()
+			cp = existing
+		} else {
+			e.packedCache[q] = cp
+		}
+		e.cacheMu.Unlock()
+	}
+	if err := cp.Eval(col, rowCount, rowBase, outIndices, res); err != nil {
+		return false, err
+	}
+	return cp.IsNative(), nil
 }
 
 // EvalTPCHQ1FilterSum runs TPCH-Q1's filter+sum verification via native JIT (or interpreter fallback).
