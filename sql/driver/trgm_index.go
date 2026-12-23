@@ -386,11 +386,11 @@ func (c *conn) execTrgmIndexDDL(ctx context.Context, ddl *preparedSidecarIndexDD
 		FileBase:   sidecarFileBase("trgm", ddl.tableName, ddl.indexName),
 	}
 	for _, p := range ddl.withParams {
-		switch strings.ToLower(p.Name) {
-		case "unaccent":
-			meta.Unaccent = strings.EqualFold(p.Value, "true") || strings.EqualFold(p.Value, "on") || p.Value == "1"
-		case "case_sensitive":
-			meta.CaseSensitive = strings.EqualFold(p.Value, "true") || strings.EqualFold(p.Value, "on") || p.Value == "1"
+		switch {
+		case sota5EqFoldASCII(p.Name, "unaccent"):
+			meta.Unaccent = sota5EqFoldASCII(p.Value, "true") || sota5EqFoldASCII(p.Value, "on") || p.Value == "1"
+		case sota5EqFoldASCII(p.Name, "case_sensitive"):
+			meta.CaseSensitive = sota5EqFoldASCII(p.Value, "true") || sota5EqFoldASCII(p.Value, "on") || p.Value == "1"
 		}
 	}
 	entry, err := newTrgmIndexEntry(c.db.dataDir, meta)
