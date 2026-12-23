@@ -112,15 +112,13 @@ func walBackedCut(groupID, lineage [sha256.Size]byte, applied uint64) RootVector
 			GroupID: groupID,
 		}
 	}
-	h := sha256.New()
-	_, _ = h.Write(walBackedCutDomain)
-	_, _ = h.Write(groupID[:])
-	_, _ = h.Write(lineage[:])
-	var buf [8]byte
-	binary.LittleEndian.PutUint64(buf[:], applied)
-	_, _ = h.Write(buf[:])
-	var digest [sha256.Size]byte
-	h.Sum(digest[:0])
+	var buf [128]byte
+	n := copy(buf[:], walBackedCutDomain)
+	n += copy(buf[n:], groupID[:])
+	n += copy(buf[n:], lineage[:])
+	binary.LittleEndian.PutUint64(buf[n:], applied)
+	n += 8
+	digest := sha256.Sum256(buf[:n])
 	return RootVectorCut{
 		Applied:     applied,
 		Term:        1,
@@ -1490,15 +1488,13 @@ func checkpointGroupMembersForWALBackedAdopt(
 var walBackedRetentionDomain = []byte("vibedb/checkpoint-group/wal-backed-retention/v1\x00")
 
 func walBackedRetentionCommitment(groupID, lineage [sha256.Size]byte, applied uint64) [24]byte {
-	h := sha256.New()
-	_, _ = h.Write(walBackedRetentionDomain)
-	_, _ = h.Write(groupID[:])
-	_, _ = h.Write(lineage[:])
-	var buf [8]byte
-	binary.LittleEndian.PutUint64(buf[:], applied)
-	_, _ = h.Write(buf[:])
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
+	var buf [128]byte
+	n := copy(buf[:], walBackedRetentionDomain)
+	n += copy(buf[n:], groupID[:])
+	n += copy(buf[n:], lineage[:])
+	binary.LittleEndian.PutUint64(buf[n:], applied)
+	n += 8
+	sum := sha256.Sum256(buf[:n])
 	var commitment [24]byte
 	copy(commitment[:], sum[:24])
 	if commitment == ([24]byte{}) {
@@ -1543,12 +1539,11 @@ func (g *CheckpointGroup) validateWALBackedRetentionWitnessLocked(witness Checkp
 const walBackedMembershipTempFilename = ExactRootVectorFilename + ".membership.tmp"
 
 func walBackedMarkerID(groupID, lineage [sha256.Size]byte) [16]byte {
-	h := sha256.New()
-	_, _ = h.Write(walBackedRetentionDomain)
-	_, _ = h.Write(groupID[:])
-	_, _ = h.Write(lineage[:])
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
+	var buf [128]byte
+	n := copy(buf[:], walBackedRetentionDomain)
+	n += copy(buf[n:], groupID[:])
+	n += copy(buf[n:], lineage[:])
+	sum := sha256.Sum256(buf[:n])
 	var id [16]byte
 	copy(id[:], sum[:16])
 	return id
