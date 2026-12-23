@@ -456,3 +456,110 @@ func mapWXExecutablePair(code, noNullCode []byte, pageSize int) ([]byte, uintptr
 	flushICacheHost(ptr, uintptr(total))
 	return mem, ptr, noNullPtr, nil
 }
+
+// CompiledPacked holds a verified native zero-decompression packed-column
+// SIMD kernel (or safe pure-Go fallback) with strict W^X lifecycle.
+type CompiledPacked struct {
+	q        PackedQuery
+	pl       packedPlan
+	mem      []byte
+	codePtr  uintptr
+	native   bool
+	released atomic.Bool
+}
+
+// IsNative reports whether cp executes verified native machine code.
+func (cp *CompiledPacked) IsNative() bool { return cp != nil && cp.native }
+
+// Release unmaps the executable page backing cp.
+func (cp *CompiledPacked) Release() {
+	if cp != nil && cp.released.CompareAndSwap(false, true) && cp.mem != nil {
+		_ = unix.Munmap(cp.mem)
+		cp.mem = nil
+		cp.codePtr = 0
+		cp.native = false
+	}
+}
+
+// CompilePacked builds, statically verifies, maps W^X, and oracle-self-checks
+// a zero-decompression uint8/uint16 FOR/dictionary SIMD kernel.
+func CompilePacked(q PackedQuery) (*CompiledPacked, error) {
+	pl, err := buildPackedPlan(q)
+	if err != nil {
+		return nil, err
+	}
+	if pl.kind == packedAlwaysFalse {
+		return &CompiledPacked{q: q, pl: pl, native: false}, nil
+	}
+	var raw []byte
+	switch runtime.GOARCH {
+	case "arm64":
+		_, raw, err = EmitARM64Packed(pl)
+	case "amd64":
+		if hostHasAVX2() {
+			raw, err = EmitAMD64Packed(pl)
+		} else {
+			return &CompiledPacked{q: q, pl: pl, native: false}, nil
+		}
+	case "riscv64":
+		_, raw, err = EmitRISCV64Packed(pl)
+	default:
+		return &CompiledPacked{q: q, pl: pl, native: false}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	mem, ptr, _, merr := mapWXExecutablePair(raw, nil, unix.Getpagesize())
+	if merr != nil {
+		return &CompiledPacked{q: q, pl: pl, native: false}, nil
+	}
+	cp := &CompiledPacked{q: q, pl: pl, mem: mem, codePtr: ptr, native: true}
+	if err := verifyPackedSelfCheck(q, cp.Eval); err != nil {
+		cp.Release()
+		return &CompiledPacked{q: q, pl: pl, native: false}, nil
+	}
+	runtime.SetFinalizer(cp, func(c *CompiledPacked) { c.Release() })
+	return cp, nil
+}
+
+// Eval evaluates q directly over compressed bytes with 0 B/op and 0 allocs/op warm.
+func (cp *CompiledPacked) Eval(col PackedCol, rowCount, rowBase int, outIndices []uint32, res *EvalResult) error {
+	if cp == nil || res == nil || rowCount < 0 {
+		return ErrBounds
+	}
+	if !cp.native {
+		return EvalPackedFallback(cp.q, col, rowCount, rowBase, outIndices, res)
+	}
+	if cp.q.Width != col.Width || cp.q.Base != col.Base {
+		return ErrInvalidIR
+	}
+	stride := int(cp.q.Width >> 3)
+	if len(col.Data) < rowCount*stride {
+		return ErrBounds
+	}
+	if cp.q.Sink == SinkFilterIndices && len(outIndices) < rowCount {
+		return ErrBounds
+	}
+	if rowCount == 0 || cp.pl.kind == packedAlwaysFalse {
+		return nil
+	}
+	var args packedArgs
+	args.DataPtr = uintptr(unsafe.Pointer(&col.Data[0]))
+	args.RowCount = uint64(rowCount)
+	args.RowBase = uint64(rowBase)
+	args.OutCount = res.Count
+	if cp.q.Sink == SinkFilterIndices && len(outIndices) > 0 {
+		args.OutIndices = uintptr(unsafe.Pointer(&outIndices[0]))
+	}
+	callJITCode(cp.codePtr, uintptr(unsafe.Pointer(&args)))
+	delta := args.OutCount - res.Count
+	res.Count = args.OutCount
+	if cp.q.Sink == SinkSumI64 {
+		res.Sum += int64(args.OutSum) + int64(delta)*cp.q.Base
+	}
+	runtime.KeepAlive(cp)
+	runtime.KeepAlive(col.Data)
+	runtime.KeepAlive(outIndices)
+	runtime.KeepAlive(&args)
+	return nil
+}

@@ -55,3 +55,28 @@ func (cp *CompiledProgram) IsNative() bool { return false }
 
 // Release is a no-op on fallback builds.
 func (cp *CompiledProgram) Release() {}
+
+// CompiledPacked wraps EvalPackedFallback on non-JIT targets.
+type CompiledPacked struct{ q PackedQuery }
+
+// CompilePacked validates q and returns a zero-alloc pure-Go packed handle.
+func CompilePacked(q PackedQuery) (*CompiledPacked, error) {
+	if _, err := buildPackedPlan(q); err != nil {
+		return nil, err
+	}
+	return &CompiledPacked{q: q}, nil
+}
+
+// IsNative reports false on fallback builds.
+func (cp *CompiledPacked) IsNative() bool { return false }
+
+// Release is a no-op on fallback builds.
+func (cp *CompiledPacked) Release() {}
+
+// Eval evaluates q directly over compressed uint8/uint16 bytes.
+func (cp *CompiledPacked) Eval(col PackedCol, rowCount, rowBase int, outIndices []uint32, res *EvalResult) error {
+	if cp == nil {
+		return ErrBounds
+	}
+	return EvalPackedFallback(cp.q, col, rowCount, rowBase, outIndices, res)
+}
