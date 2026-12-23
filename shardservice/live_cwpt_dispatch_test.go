@@ -1,0 +1,286 @@
+package shardservice
+
+import (
+	"fmt"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibedb/store/durable"
+)
+
+func openShardCWPTTestTable(t testing.TB, n int) *durable.Table {
+	t.Helper()
+	f, err := os.OpenFile(filepath.Join(t.TempDir(), "cwpt_dispatch.vjc"), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl, err := durable.Create(f, durable.Options{Durability: durable.DurabilityBufferedVisible})
+	if err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tbl.Close() })
+	rng := rand.New(rand.NewSource(42))
+	tenants := []string{"acme", "globex", "initech", "umbrella"}
+	statuses := []string{"ok", "ok", "warn", "err"}
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for base := 0; base < n; base += 64 {
+		end := min(base+64, n)
+		if err := tbl.Update(func(b *durable.WriteBatch) error {
+			for i := base; i < end; i++ {
+				ts := t0.Add(time.Duration(i) * time.Second).Format(time.RFC3339Nano)
+				cents := int64(50 + rng.Intn(99950))
+				uid := fmt.Sprintf("%08x-%04x-4%03x-a%03x-%012x", i, i&0xffff, i&0xfff, (i*7)&0xfff, uint64(i)*2654435761)
+				ip := fmt.Sprintf("10.%d.%d.%d", rng.Intn(256), rng.Intn(256), rng.Intn(256))
+				doc := fmt.Appendf(nil,
+					`{"id":%d,"ts":%q,"tenant":%q,"status":%q,"uid":%q,"ip":%q,"price":%d.%02d}`,
+					i+1, ts, tenants[i%len(tenants)], statuses[i%len(statuses)], uid, ip, cents/100, cents%100,
+				)
+				if err := b.Put(fmt.Appendf(nil, "k%08d", i), doc); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tbl.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	return tbl
+}
+
+func TestLiveCWPTDispatchZeroAllocs(t *testing.T) {
+	const n = 1024
+	tbl := openShardCWPTTestTable(t, n)
+	var snap durable.Snapshot
+	if err := tbl.SnapshotInto(&snap); err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+
+	names := []string{"id", "ts", "tenant", "status", "uid", "ip", "price"}
+	paths := []string{"/id", "/ts", "/tenant", "/status", "/uid", "/ip", "/price"}
+	pf, err := durable.NewProjectionFilter(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := sqlReadSinkPool.Get().(*sqlReadSink)
+	defer func() {
+		sink.w = resultWriter{}
+		sink.dst = nil
+		sink.names = nil
+		sink.limit = 0
+		sink.started = false
+		sink.cwptOut = nil
+		sink.cwptRows = 0
+		sink.cwptUsed = false
+		sqlReadSinkPool.Put(sink)
+	}()
+	dst := make([]byte, 0, 1<<20)
+	var ws ResponseDecodeWorkspace
+
+	run := func() error {
+		sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
+		sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
+		rows, handled, err := sink.TryStreamRaw(&snap, pf, nil, nil, false, -1, nil)
+		if err != nil || !handled || rows != n {
+			return fmt.Errorf("TryStreamRaw: rows=%d handled=%v err=%v", rows, handled, err)
+		}
+		out, err := finishSQLRead(sink.cwptOut, sink.cwptRows, nil, names, MaxReplicatedSQLResultBytes)
+		if err != nil {
+			return err
+		}
+		dst = out[:0]
+		ws.Reset()
+		ws.RawColwire = true
+		if _, err := DecodeReplicatedSQLResponseInto(out, &ws); err != nil {
+			return err
+		}
+		if !ws.RawIsCWPT {
+			return fmt.Errorf("expected RawIsCWPT=true")
+		}
+		return nil
+	}
+	if err := run(); err != nil {
+		t.Fatalf("warmup: %v", err)
+	}
+	if a := testing.AllocsPerRun(20, func() {
+		if err := run(); err != nil {
+			t.Fatal(err)
+		}
+	}); a != 0 {
+		t.Fatalf("TryStreamRaw + finishSQLRead + Decode allocated %.2f times, want 0", a)
+	}
+
+	// Verify rowLimit overflow cleanly declines so VisitColumnBlocks emits ResultBudgetError.
+	sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
+	sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
+	if _, handled, err := sink.TryStreamRaw(&snap, pf, nil, nil, false, 10, nil); err != nil || handled || sink.started {
+		t.Fatalf("expected clean decline on rowLimit: handled=%v started=%v err=%v", handled, sink.started, err)
+	}
+
+	// Verify cancel cleanly declines.
+	var cf query.CancelFlag
+	cf.Cancel()
+	sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
+	sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
+	if _, handled, err := sink.TryStreamRaw(&snap, pf, nil, nil, false, -1, &cf); err != nil || handled || sink.started {
+		t.Fatalf("expected clean decline on cancel: handled=%v started=%v err=%v", handled, sink.started, err)
+	}
+
+	// Verify bounded range cleanly declines so boundary leaves are filtered exactly.
+	sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
+	sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
+	if _, handled, err := sink.TryStreamRaw(&snap, pf, []byte("z"), nil, false, -1, nil); err != nil || handled || sink.started {
+		t.Fatalf("expected clean decline on bounded range: handled=%v started=%v err=%v", handled, sink.started, err)
+	}
+
+	// Verify empty table either declines cleanly or emits a clean empty (non-CWPT) frame.
+	emptyTbl := openShardCWPTTestTable(t, 0)
+	var emptySnap durable.Snapshot
+	if err := emptyTbl.SnapshotInto(&emptySnap); err != nil {
+		t.Fatal(err)
+	}
+	defer emptySnap.Close()
+	sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
+	sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
+	rows, handled, err := sink.TryStreamRaw(&emptySnap, pf, nil, nil, false, -1, nil)
+	if err != nil || rows != 0 {
+		t.Fatalf("empty table: rows=%d handled=%v err=%v", rows, handled, err)
+	}
+	if handled {
+		out, err := finishSQLRead(sink.cwptOut, sink.cwptRows, nil, names, MaxReplicatedSQLResultBytes)
+		if err != nil {
+			t.Fatalf("finish empty: %v", err)
+		}
+		ws.Reset()
+		ws.RawColwire = true
+		if _, err := DecodeReplicatedSQLResponseInto(out, &ws); err != nil {
+			t.Fatalf("decode empty: %v", err)
+		}
+		if ws.RawIsCWPT {
+			t.Fatal("expected RawIsCWPT=false for empty result")
+		}
+	} else if sink.started {
+		t.Fatal("expected sink.started=false when empty table declined")
+	}
+
+	// Verify encoded CWPT frame passes strict DecodeReplicatedSQLResponseInto round-trip.
+	sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
+	sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
+	if rows, handled, err := sink.TryStreamRaw(&snap, pf, nil, nil, false, -1, nil); err != nil || !handled || rows != n {
+		t.Fatalf("TryStreamRaw: rows=%d handled=%v err=%v", rows, handled, err)
+	}
+	out, err := finishSQLRead(sink.cwptOut, sink.cwptRows, nil, names, MaxReplicatedSQLResultBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws.Reset()
+	ws.RawColwire = true
+	if _, err := DecodeReplicatedSQLResponseInto(out, &ws); err != nil {
+		t.Fatalf("DecodeReplicatedSQLResponseInto: %v", err)
+	}
+	if !ws.RawIsCWPT {
+		t.Fatal("expected RawIsCWPT=true for non-empty CWPT frame")
+	}
+}
+
+func BenchmarkLiveCWPTDispatch(b *testing.B) {
+	const n = 4096
+	tbl := openShardCWPTTestTable(b, n)
+	var snap durable.Snapshot
+	if err := tbl.SnapshotInto(&snap); err != nil {
+		b.Fatal(err)
+	}
+	defer snap.Close()
+	names := []string{"id", "ts", "tenant", "status", "uid", "ip", "price"}
+	paths := []string{"/id", "/ts", "/tenant", "/status", "/uid", "/ip", "/price"}
+	pf, err := durable.NewProjectionFilter(paths)
+	if err != nil {
+		b.Fatal(err)
+	}
+	outputs := []int{0, 1, 2, 3, 4, 5, 6}
+
+	b.Run("CWPT_TryStreamRaw_4096x7", func(b *testing.B) {
+		sink := sqlReadSinkPool.Get().(*sqlReadSink)
+		defer func() {
+			sink.w = resultWriter{}
+			sink.dst = nil
+			sink.names = nil
+			sink.limit = 0
+			sink.started = false
+			sink.cwptOut = nil
+			sink.cwptRows = 0
+			sink.cwptUsed = false
+			sqlReadSinkPool.Put(sink)
+		}()
+		dst := make([]byte, 0, 1<<20)
+		var wireBytes int
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
+			sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
+			rows, handled, err := sink.TryStreamRaw(&snap, pf, nil, nil, false, -1, nil)
+			if err != nil || !handled || rows != n {
+				b.Fatalf("TryStreamRaw: rows=%d handled=%v err=%v", rows, handled, err)
+			}
+			out, err := finishSQLRead(sink.cwptOut, sink.cwptRows, nil, names, MaxReplicatedSQLResultBytes)
+			if err != nil {
+				b.Fatal(err)
+			}
+			wireBytes = len(out)
+			dst = out[:0]
+		}
+		b.ReportMetric(float64(wireBytes)/float64(n), "wireB/row")
+		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/row")
+	})
+
+	b.Run("RawColwire1262_VisitColumnBlocks_4096x7", func(b *testing.B) {
+		sink := sqlReadSinkPool.Get().(*sqlReadSink)
+		defer func() {
+			sink.w = resultWriter{}
+			sink.dst = nil
+			sink.names = nil
+			sink.limit = 0
+			sink.started = false
+			sink.cwptOut = nil
+			sink.cwptRows = 0
+			sink.cwptUsed = false
+			sqlReadSinkPool.Put(sink)
+		}()
+		var blkWS durable.ColumnBlockScratch
+		dst := make([]byte, 0, 1<<20)
+		var wireBytes int
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
+			sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
+			if _, err := snap.VisitColumnBlocks(pf, nil, nil, false, -1, 0, nil, &blkWS, func(rows int, blocks []storeio.ColumnBlock) error {
+				return sink.AppendBlocks(rows, blocks, outputs)
+			}, func(raw []byte) error {
+				b.Fatal("unexpected row fallback")
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+			buf, rows := sink.w.finishRead(nil)
+			out, err := finishSQLRead(buf, rows, nil, names, MaxReplicatedSQLResultBytes)
+			if err != nil {
+				b.Fatal(err)
+			}
+			wireBytes = len(out)
+			dst = out[:0]
+		}
+		b.ReportMetric(float64(wireBytes)/float64(n), "wireB/row")
+		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/row")
+	})
+}

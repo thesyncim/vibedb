@@ -22,6 +22,21 @@ type ColumnSink interface {
 	SplitShapes() bool
 }
 
+// RawColumnSink is an optional extension of [ColumnSink] that receives clean
+// zero-transcode raw leaf streams straight from stored snapshots before falling
+// back to [durable.Snapshot.VisitColumnBlocks]. Returning handled=false leaves
+// the sink empty so the caller falls back seamlessly.
+type RawColumnSink interface {
+	TryStreamRaw(
+		snap *durable.Snapshot,
+		filter *durable.ProjectionFilter,
+		lower, upper []byte,
+		lowerExclusive bool,
+		rowLimit int,
+		cancel *CancelFlag,
+	) (rows int, handled bool, err error)
+}
+
 // columnStream is the retained state of one Exec's StreamColumns runs.
 type columnStream struct {
 	filter   *durable.ProjectionFilter
@@ -108,6 +123,35 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 	}
 	if err := cancellationError(e.Options.Cancel); err != nil {
 		return true, err
+	}
+	if limit < 0 && len(lower) == 0 && len(upper) == 0 && !exclusive {
+		if raw, ok := sink.(RawColumnSink); ok {
+			identity := true
+			for i, out := range c.outputs {
+				if out != i {
+					identity = false
+					break
+				}
+			}
+			maxRows := resultRows
+			if resultBytes >= 0 && len(c.outputs) > 0 {
+				if capByBytes := resultBytes / (int64(len(c.outputs)) * resultCellBytes); maxRows < 0 || capByBytes < int64(maxRows) {
+					maxRows = int(min(capByBytes, math.MaxInt))
+				}
+			}
+			if identity && (resultBytes < 0 || maxRows > 0) {
+				rows, handled, rawErr := raw.TryStreamRaw(src.file, c.filter, lower, upper, exclusive, maxRows, e.Options.Cancel)
+				if rawErr != nil {
+					return true, rawErr
+				}
+				if handled {
+					e.Stats.RowsScanned = uint64(rows)
+					e.Stats.CandidateRows = uint64(rows)
+					e.Stats.ProjectedRows = uint64(rows)
+					return true, nil
+				}
+			}
+		}
 	}
 	c.scratch.SplitShapes(sink.SplitShapes())
 	read, err := src.file.VisitColumnBlocks(
