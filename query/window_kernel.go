@@ -1080,6 +1080,10 @@ type windowOutputWriter struct {
 	payload         int64
 	reservedPayload int64
 	initialCap      int
+	// local, when non-nil, captures payload-bearing cells into a worker-owned
+	// pointer-free (noscan) buffer so parallel partition workers never race on
+	// dst slab allocation or frame budget counters.
+	local *windowLocalBuf
 }
 
 func windowInitialDataHint(rows, functions int) int {
@@ -1149,6 +1153,9 @@ func (w *windowOutputWriter) allocSpan(need int) (slabID, off uint32, dst []byte
 }
 
 func (w *windowOutputWriter) put(column, row int, cell Cell) error {
+	if w.local != nil {
+		return w.local.put(w.dst, column, row, cell, w.cancel)
+	}
 	s := w.dst
 	col := s.columns[column].cells
 	if cell.kind == TypeNull && cell.flag&cellMissing != 0 {
