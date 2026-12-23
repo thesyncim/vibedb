@@ -102,22 +102,6 @@ func (p *plan) fileCandidateMasksBoundedWithStats(
 	return masks, planned, err
 }
 
-// fileExactCandidateMasksBounded is the direct-answer admission lane. Catalog
-// capacity is admitted before the catalog is copied; after that no-I/O catalog
-// proof identifies whether any selected probe is compound, so the much larger
-// document-tape bound is charged only when a compound verifier can actually
-// run. A refusal is a cost-based decline, never a query error.
-func (p *plan) fileExactCandidateMasksBounded(
-	snapshot *durable.Snapshot,
-	index *durable.IndexSession,
-	w *Workspace,
-	memoryBytes int64,
-) ([]store.Mask, uint64, uint64, int, bool, error) {
-	return p.fileExactCandidateMasksBoundedWithStats(
-		snapshot, index, w, memoryBytes, planner.TableStatistic{},
-	)
-}
-
 func (p *plan) fileExactCandidateMasksBoundedWithStats(
 	snapshot *durable.Snapshot,
 	index *durable.IndexSession,

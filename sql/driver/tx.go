@@ -2602,17 +2602,3 @@ func materializeFilteredOverlayInto(seg *store.Segment, state *txTable) error {
 		return err
 	})
 }
-
-// triggerOld resolves the transaction's current row, including earlier
-// uncommitted statements. The caller must consume it before reusing pointRaw.
-func (c *conn) triggerOld(state *txTable, key string) ([]byte, error) {
-	raw, ok, err := state.appendRaw(c.pointRaw[:0], key)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, ErrTransactionConflict
-	}
-	c.pointRaw = raw
-	return raw, nil
-}

@@ -64,17 +64,6 @@ func applyColumnAssignmentsWithExpressions(
 	)
 }
 
-func materializeColumnAssignments(
-	statement *query.DMLStatement,
-	exec *query.Exec,
-	document []byte,
-	assignments []sqlast.UpdateAssignment,
-	args []any,
-	maxBytes int,
-) ([]byte, error) {
-	return materializeColumnAssignmentsWithMeta(statement, exec, document, assignments, args, maxBytes, nil, ExprEnv{})
-}
-
 func materializeColumnAssignmentsWithMeta(
 	statement *query.DMLStatement,
 	exec *query.Exec,

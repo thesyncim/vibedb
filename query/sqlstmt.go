@@ -1160,34 +1160,6 @@ func applyDirectRelationColumnSchema(
 	output.Representation = schema[ordinal].Representation
 }
 
-// ResolveTimestampOutputs returns a per-output-column boolean slice aligned
-// with Columns() / AppendSchema() indicating which planned outputs produce
-// timestamp values.
-//
-// Returns nil when no output column is a timestamp (zero-allocation fast path).
-func (s *Statement) ResolveTimestampOutputs(
-	isTableTimestampCol func(tableName, jsonPtr string) bool,
-) []bool {
-	var kindFn func(tableName, jsonPtr string) sqlast.TimestampTypeKind
-	if isTableTimestampCol != nil {
-		kindFn = func(tableName, jsonPtr string) sqlast.TimestampTypeKind {
-			if isTableTimestampCol(tableName, jsonPtr) {
-				return sqlast.TimestampTypeWithTZ
-			}
-			return sqlast.TimestampTypeNone
-		}
-	}
-	kinds := s.ResolveTimestampKinds(kindFn)
-	if len(kinds) == 0 {
-		return nil
-	}
-	out := make([]bool, len(kinds))
-	for i, k := range kinds {
-		out[i] = k != sqlast.TimestampTypeNone
-	}
-	return out
-}
-
 // ResolveTimestampKinds returns a per-output-column TimestampTypeKind slice
 // aligned with Columns() / AppendSchema() distinguishing TIMESTAMP WITHOUT
 // TIME ZONE from TIMESTAMPTZ across expressions, base tables, derived tables,

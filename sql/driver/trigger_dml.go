@@ -134,19 +134,6 @@ func detachStagedDocuments(staged []stagedTxMutation) {
 	}
 }
 
-// txStatementTriggers selects the trigger work of a transactional DML
-// statement on its target, or reports that it has none.
-func txStatementTriggers(owner *stmt, state *txTable, event ast.TriggerEvent, upsert bool) (dmlTriggers, bool) {
-	if state.incarnation == nil {
-		return dmlTriggers{}, false
-	}
-	meta := state.incarnation.meta
-	if !hasTriggerActions(meta) || event == ast.TriggerDelete && !hasDeleteTriggers(meta) {
-		return dmlTriggers{}, false
-	}
-	return newDMLTriggers(owner, meta, event, upsert), true
-}
-
 // execTriggeredTempDependentMutation applies a join-selected UPDATE or DELETE
 // of a table with triggers whose filter reads a temporary table. It runs as
 // one statement, so statement triggers fire once and every row's triggers see

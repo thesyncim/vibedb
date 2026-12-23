@@ -83,15 +83,6 @@ const (
 	OutputSQLInterval
 )
 
-// IsSQLNumber reports every representation whose cells are SQL numbers.
-func (o OutputRepresentation) IsSQLNumber() bool {
-	switch o {
-	case OutputSQLNumber, OutputSQLInt2, OutputSQLInt4, OutputSQLInt8, OutputSQLNumeric, OutputSQLFloat8:
-		return true
-	}
-	return false
-}
-
 // numericRepresentation publishes a statically typed numeric expression.
 func numericRepresentation(t sqlast.SQLType) OutputRepresentation {
 	switch t {

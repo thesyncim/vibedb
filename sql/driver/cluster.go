@@ -191,11 +191,6 @@ func (c *conn) clusterRouter() *distribution.Router {
 // its physical shard and rejects a cross-shard batch before any dispatch. It is
 // a no-op for an unplaced table or a non-cluster connection.
 
-// routeInsertSeeds routes the staged seeds of a non-transactional placed insert.
-func (c *conn) routeInsertSeeds(table string, seeds []seedDocument) error {
-	return c.routeInsertSeedsWithBinding(c.clusterBinding(table), seeds)
-}
-
 func (c *conn) routeInsertSeedsWithBinding(
 	binding *placementBinding,
 	seeds []seedDocument,
@@ -211,11 +206,6 @@ func (c *conn) routeInsertSeedsWithBinding(
 		}
 	}
 	return nil
-}
-
-// routeInsertStaged routes the staged documents of a transactional placed insert.
-func (c *conn) routeInsertStaged(table string, staged []stagedTxMutation) error {
-	return c.routeInsertStagedWithBinding(c.clusterBinding(table), staged)
 }
 
 func (c *conn) routeInsertStagedWithBinding(

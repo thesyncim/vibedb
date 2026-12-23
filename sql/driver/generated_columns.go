@@ -561,18 +561,6 @@ func unescapeTopLevelPointerKey(path string) (string, bool) {
 	return strings.ReplaceAll(strings.ReplaceAll(trimmed, "~1", "/"), "~0", "~"), true
 }
 
-func isTimestampNoTZSQLType(sqlType string) bool {
-	return sqlast.ClassifyTimestampSQLType(sqlType) == sqlast.TimestampTypeNoTZ
-}
-
-func isTimestamptzSQLType(sqlType string) bool {
-	return sqlast.ClassifyTimestampSQLType(sqlType) == sqlast.TimestampTypeWithTZ
-}
-
-func isTimestampSQLType(sqlType string) bool {
-	return sqlast.ClassifyTimestampSQLType(sqlType) != sqlast.TimestampTypeNone
-}
-
 // applyGeneratedColumns evaluates all GENERATED ALWAYS AS (...) STORED columns
 // declared in meta against document and materializes their computed values into
 // the JSON object. When rejectExplicit is true (INSERT paths), any generated

@@ -144,17 +144,6 @@ func (r *PortalRegistry) remove(i int) {
 	clear(r.entries[len(r.entries) : len(r.entries)+1])
 }
 
-// NamesSince returns caller-owned names in declaration order.
-func (r *PortalRegistry) NamesSince(mark uint64) []string {
-	var names []string
-	for _, p := range r.entries {
-		if p.serial > mark {
-			names = append(names, strings.Clone(p.name))
-		}
-	}
-	return names
-}
-
 // AppendBorrowedNamesSince appends names in declaration order. The caller
 // must exclude registry mutations until it has finished reading the names.
 func (r *PortalRegistry) AppendBorrowedNamesSince(dst []string, mark uint64) []string {

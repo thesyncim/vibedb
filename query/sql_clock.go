@@ -60,12 +60,6 @@ func (r *statementScalar) replayError(name string) error {
 	return fmt.Errorf("%w: %s()", ErrNotReplayable, name)
 }
 
-// ClockNow returns a Clock whose transaction and statement both start now.
-func ClockNow() Clock {
-	now := time.Now().UnixMicro()
-	return Clock{Transaction: now, Statement: now}
-}
-
 // resolved fills unset fields: an unset statement time is now, and an unset
 // transaction time is the statement's.
 func (c Clock) resolved() Clock {

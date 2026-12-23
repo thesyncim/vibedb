@@ -142,23 +142,6 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 	return reader, nil
 }
 
-// NewPointReadSessionAtPath is the same bounded point session constructor with
-// the path beside the relation. It is a small spelling convenience for callers
-// whose request fields are ordered relation, path, key, found, value.
-func (a *ReplicatedApply) NewPointReadSessionAtPath(
-	ctx context.Context,
-	relation replication.RelationID,
-	primaryPaths [][]byte,
-	key []byte,
-	found bool,
-	raw []byte,
-	options query.ExecOptions,
-) (*ReplicatedReadSession, error) {
-	return a.NewPointReadSession(
-		ctx, relation, key, found, raw, primaryPaths, options,
-	)
-}
-
 // pointReadSessionLayoutLocked validates the complete live identity needed by
 // a one-table point session. The caller holds database.mu.RLock for the full
 // check and must not use the returned layout after changing the catalog.

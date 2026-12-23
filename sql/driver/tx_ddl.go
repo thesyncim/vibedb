@@ -161,14 +161,6 @@ func (t *tx) isShadowManagedTable(name string) bool {
 	return ok
 }
 
-func (t *tx) isCreatedTable(name string) bool {
-	if t == nil || t.ddl == nil {
-		return false
-	}
-	info, ok := t.ddl.tableInfo[name]
-	return ok && info.originName == ""
-}
-
 func (t *tx) shadowTableLocked(name string) (*table, bool) {
 	if t == nil {
 		return nil, false

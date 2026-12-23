@@ -205,19 +205,6 @@ func (m *ExchangeMerger) ReplaceTop(cols [][]Cell, rowCount int) {
 	}
 }
 
-// PopNext returns the next merged (runID, row) and advances the heap without
-// removing the run until its page is replaced via ReplaceTop or PopNext sees
-// exhaustion. For in-memory merges use MergePicks.
-func (m *ExchangeMerger) PopNext() (runID, row int, ok bool) {
-	if len(m.heap) == 0 {
-		return 0, 0, false
-	}
-	r := &m.runs[m.heap[0]]
-	runID, row = r.ID, r.Pos
-	m.AdvanceTop()
-	return runID, row, true
-}
-
 // MergePicks merges runs into m.picks for global row window [from, to) and
 // returns the slice. Backing storage is reused across calls.
 func (m *ExchangeMerger) MergePicks(from, to int) []ExchangePick {

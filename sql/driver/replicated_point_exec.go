@@ -34,12 +34,6 @@ func (p *replicatedPointExecution) reset() {
 	*p = replicatedPointExecution{key: key[:0], raw: raw[:0]}
 }
 
-func (a *ReplicatedApply) bindPointExecution(ctx context.Context, relation replication.RelationID,
-	key []byte, found bool, raw []byte, paths [][]byte, options query.ExecOptions, reader *ReplicatedReadSession,
-) error {
-	return a.bindPointExecutionChecked(ctx, relation, key, found, raw, paths, options, reader, false)
-}
-
 func (a *ReplicatedApply) bindPointExecutionChecked(ctx context.Context, relation replication.RelationID,
 	key []byte, found bool, raw []byte, paths [][]byte, options query.ExecOptions, reader *ReplicatedReadSession,
 	trustedPoint bool,

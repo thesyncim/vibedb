@@ -534,20 +534,6 @@ func firstDependentMemoryPropertyGraph(graphs map[string]*propertyGraph, tableNa
 	return first
 }
 
-func dropDependentPropertyGraphs(graphs map[string]*propertyGraphMeta, tableName string) []string {
-	var dropped []string
-	for name, meta := range graphs {
-		if meta != nil && (meta.Vertices == tableName || meta.Edges == tableName) {
-			dropped = append(dropped, name)
-		}
-	}
-	slices.Sort(dropped)
-	for _, name := range dropped {
-		delete(graphs, name)
-	}
-	return dropped
-}
-
 func (d *database) firstDependentPropertyGraphLocked(tableName string) string {
 	return firstDependentPropertyGraph(d.catalog.PropertyGraphs, tableName)
 }

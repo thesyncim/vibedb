@@ -2044,52 +2044,6 @@ func patchJSONDocumentFieldsInto(dst []byte,
 
 // --- Autocommit DML Integration Helpers --------------------------------------
 
-func (c *conn) commitUpdateWithFKAutocommitLocked(
-	ctx context.Context,
-	tableName string,
-	t *table,
-	seeds []seedDocument,
-) (bool, error) {
-	if len(seeds) == 0 {
-		return false, nil
-	}
-	hasOutgoing := t.meta != nil && len(t.meta.ForeignKeys) > 0
-	hasIncoming := c.db.hasReferencingForeignKeysLocked(tableName)
-	if !hasOutgoing && !hasIncoming {
-		return false, nil
-	}
-	plan := newFKMutationPlan(c.db, nil, c.exprEnv())
-	defer plan.close()
-
-	snap, err := plan.getSnapshot(tableName)
-	if err != nil {
-		return true, err
-	}
-	updates := make([]fkRowUpdate, 0, len(seeds))
-	for i := range seeds {
-		var oldDoc []byte
-		if snap != nil {
-			raw, found, rErr := snapshotAppendRawForTable(t, snap, nil, []byte(seeds[i].key))
-			if rErr != nil {
-				return true, rErr
-			}
-			if found {
-				oldDoc = raw
-			}
-		}
-		plan.recordEdit(tableName, seeds[i].key, oldDoc, seeds[i].document, false, oldDoc != nil)
-		if oldDoc != nil {
-			updates = append(updates, fkRowUpdate{oldDoc: oldDoc, newDoc: seeds[i].document})
-		}
-	}
-	if hasIncoming && len(updates) > 0 {
-		if err := plan.propagateUpdateBatch(ctx, tableName, updates, 0); err != nil {
-			return true, err
-		}
-	}
-	return true, plan.commitAutocommitLocked(ctx)
-}
-
 // commitTxStagedWithFK validates outgoing FKs and propagates incoming FK actions
 // for a transaction statement's staged mutations on tableName. When FKs apply,
 // it stages all primary + cascaded mutations atomically into t.tables and

@@ -81,19 +81,6 @@ func (c *conn) releaseSessionGraphs() {
 	}
 }
 
-// A regular CREATE would promise persistence. Only TEMP opts in to this
-// catalog. DROP resolves a session binding before any durable declaration.
-func (c *conn) sessionGraphDDL(tree *sqlast.Statement) bool {
-	switch tree.Kind {
-	case sqlast.KindCreatePropertyGraph:
-		return tree.CreatePropertyGraph.Temporary
-	case sqlast.KindDropPropertyGraph:
-		g := c.sessionGraphs()
-		return g != nil && !tree.DropPropertyGraph.Cascade && g.names[tree.DropPropertyGraph.Name] != nil
-	}
-	return false
-}
-
 func (c *conn) execSessionGraph(ctx context.Context, tree *sqlast.Statement) (result, error) {
 	if c.inActiveTx() {
 		return result{}, errors.New("vibedb: declare or drop a session graph outside a transaction")
