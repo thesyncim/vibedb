@@ -182,14 +182,18 @@ func (m *leafSelMask) count() int {
 // LateMatScratch holds reusable caller-owned buffers so ExecuteLateMat performs
 // zero heap allocations when warm.
 type LateMatScratch struct {
-	fsst      FSSTFilterScratch
-	rowIdx    []uint32
-	valBuf    []byte
-	vals      [][]byte
-	rawBuf    []byte
-	keyBuf    [256]byte
-	unqBuf    [256]byte
-	dictMatch [4]uint64
+	fsst         FSSTFilterScratch
+	rowIdx       []uint32
+	valBuf       []byte
+	vals         [][]byte
+	rawBuf       []byte
+	keyBuf       [256]byte
+	unqBuf       [256]byte
+	dictMatch    [4]uint64
+	vccDictMatch [4]uint64
+	vccRefs      [vccMaxRefHoles]compactStreamView
+	vccRefCount  int
+	vccRefValid  bool
 	// Cached shape-0 / union column bindings to keep repeated evaluations allocation-free.
 	stdStreams [64]compactStreamView
 	stdFound   [64]bool
@@ -255,13 +259,15 @@ func (v *CompactPrimaryStripeView) ExecuteLateMat(
 	}
 	sc.SkippedByTemplate = false
 	sc.ShortCircuited = false
+	sc.vccRefValid = false
+	sc.vccRefCount = 0
 	if len(query.Preds) > len(sc.predCols) || len(query.OrPreds) > len(sc.orCols) || len(query.Project) > len(sc.projCols) {
 		return 0, false, nil
 	}
 	if v.rows == 0 {
 		return 0, true, nil
 	}
-	if len(v.overflow) != 0 || (len(v.payload) >= 12 && v.payload[11]&compactPrimaryHasVCC1 != 0) {
+	if len(v.overflow) != 0 {
 		return 0, false, nil
 	}
 
@@ -364,6 +370,12 @@ func (v *CompactPrimaryStripeView) execLateMatStandard(
 	entry, ok := v.shapeEntry(0)
 	if !ok {
 		return 0, false, nil
+	}
+	if vcc1HasFlag(v) {
+		if !loadVCC1RefStreams(entry, v.rows, &sc.vccRefs, &sc.vccRefCount) {
+			return 0, false, nil
+		}
+		sc.vccRefValid = true
 	}
 	// Resolve all referenced keys in one template pass.
 	if !resolveStandardLeafQuery(entry, v.dict, query, sc) {
@@ -471,7 +483,7 @@ func (v *CompactPrimaryStripeView) execLateMatStandard(
 						}
 						start := len(sc.valBuf)
 						var ok bool
-						sc.valBuf, ok = sc.projStream[c].appendValue(sc.valBuf, row)
+						sc.valBuf, ok = appendStreamValueVCC1(sc.valBuf, &sc.projStream[c], row, sc)
 						if !ok {
 							return 0, false, nil
 						}
@@ -920,6 +932,14 @@ func (v *CompactPrimaryStripeView) evalStreamPredicateOnChunk(
 	}
 
 	// Sparse / masked path: ONLY evaluate rows whose bit is STILL 1 in mask!
+	if st.kind == compactStreamCrossFD {
+		evalCrossFDPredicateOnChunk(st, p, base, chunkRows, mask, sc)
+		return
+	}
+	if st.kind == compactStreamCrossDelta {
+		evalCrossDeltaPredicateOnChunk(st, p, base, chunkRows, mask, sc)
+		return
+	}
 	aw := mask.activeWords()
 	// Precompute dictionary ID bitmap once per chunk for dictionary streams.
 	if st.kind == compactStreamDictionary && st.dictCount <= 256 {
@@ -1423,7 +1443,7 @@ func evalPredicateOnStreamRow(st *compactStreamView, p *LeafPredicate, row int, 
 		}
 	}
 
-	raw, ok := st.appendValue(sc.rawBuf[:0], row)
+	raw, ok := appendStreamValueVCC1(sc.rawBuf[:0], st, row, sc)
 	if !ok {
 		return false
 	}
@@ -1623,11 +1643,19 @@ func (v *CompactPrimaryStripeView) readRowField(row int, key []byte, sc *LateMat
 			return nil, false, false
 		}
 		if holes == 1 && bytes.Equal(k, key) {
+			if vcc1HasFlag(v) {
+				if !loadVCC1RefStreams(entry, v.rows, &sc.vccRefs, &sc.vccRefCount) {
+					return nil, false, false
+				}
+				sc.vccRefValid = true
+			} else {
+				sc.vccRefValid = false
+			}
 			st, ok := compactProjectionStreamAt(entry, hole, entry.rows)
 			if !ok {
 				return nil, false, false
 			}
-			out, ok := st.appendValue(sc.rawBuf[:0], ord)
+			out, ok := appendStreamValueVCC1(sc.rawBuf[:0], &st, ord, sc)
 			if !ok {
 				return nil, false, false
 			}

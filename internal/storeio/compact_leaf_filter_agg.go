@@ -83,13 +83,15 @@ func (v *CompactPrimaryStripeView) ExecuteLateMatAgg(
 	}
 	sc.SkippedByTemplate = false
 	sc.ShortCircuited = false
+	sc.vccRefValid = false
+	sc.vccRefCount = 0
 	if query != nil && (len(query.Preds) > len(sc.predCols) || len(query.OrPreds) > len(sc.orCols)) {
 		return 0, false, nil
 	}
 	if v.rows == 0 {
 		return 0, true, nil
 	}
-	if len(v.overflow) != 0 || (len(v.payload) >= 12 && v.payload[11]&compactPrimaryHasVCC1 != 0) {
+	if len(v.overflow) != 0 {
 		return 0, false, nil
 	}
 	if len(specs) == 0 {
@@ -332,6 +334,12 @@ func (v *CompactPrimaryStripeView) execLateMatAggStandard(
 	entry, ok := v.shapeEntry(0)
 	if !ok {
 		return 0, false
+	}
+	if vcc1HasFlag(v) {
+		if !loadVCC1RefStreams(entry, v.rows, &sc.vccRefs, &sc.vccRefCount) {
+			return 0, false
+		}
+		sc.vccRefValid = true
 	}
 	if !resolveStandardAggHolesCached(entry, preds, orPreds, specs, sc) {
 		return 0, false
@@ -1294,6 +1302,9 @@ func aggStreamOnChunk(
 }
 
 func aggStreamRow(st *compactStreamView, sp *LeafAggSpec, row int, acc *LeafAggAcc, sc *LateMatScratch) bool {
+	if st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD {
+		return vcc1AggStreamRow(st, sp, row, acc, sc)
+	}
 	if sp.Op == LeafAggSumInt || sp.Op == LeafAggMinInt || sp.Op == LeafAggMaxInt {
 		if iv, ok := compactStreamIntegerValue(st, row); ok {
 			return aggAddInt(acc, iv, sp.Op)

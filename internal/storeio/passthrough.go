@@ -4,9 +4,17 @@ import (
 	"encoding/binary"
 	"errors"
 	"slices"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 )
+
+var vccUnpackPool = sync.Pool{
+	New: func() any {
+		b := make([]int64, 0, CompactPrimaryStripeMaxRows)
+		return &b
+	},
+}
 
 // RawStreamKind identifies a validated, self-delimiting compact column stream
 // extracted directly from a VCS1 primary leaf for zero-transcode wire
@@ -36,6 +44,12 @@ const (
 	// RawStreamAlphabet carries a compactStreamAlphabet fixed-alphabet string
 	// stream (e.g. uniform TIMESTAMPTZ/TIMESTAMP text, fixed-format codes).
 	RawStreamAlphabet
+	// RawStreamCrossDelta carries a VCC1 compactStreamCrossDelta stream.
+	// SubKind holds the referenced column index inside the same CWPT frame.
+	RawStreamCrossDelta
+	// RawStreamCrossFD carries a VCC1 compactStreamCrossFD stream.
+	// SubKind holds the referenced column index inside the same CWPT frame.
+	RawStreamCrossFD
 )
 
 // ErrRawStreamInvalid reports a corrupt, truncated, or unsupported raw column
@@ -149,6 +163,14 @@ func OpenRawColumnStreamInto(dst *RawStreamView, kind RawStreamKind, subKind uin
 		}
 	case RawStreamAlphabet:
 		if v.kind != compactStreamAlphabet || subKind != 0 {
+			return ErrRawStreamInvalid
+		}
+	case RawStreamCrossDelta:
+		if v.kind != compactStreamCrossDelta || !v.validateCrossDeltaSyntax() || subKind == 0xFF {
+			return ErrRawStreamInvalid
+		}
+	case RawStreamCrossFD:
+		if v.kind != compactStreamCrossFD || !v.validateCrossFDSyntax() || subKind == 0xFF {
 			return ErrRawStreamInvalid
 		}
 	default:
@@ -367,6 +389,192 @@ type RawStreamWorkspace struct {
 	keys    [256]byte
 }
 
+// ValidateRawCrossStreamsDAG strictly validates every RawStreamCrossDelta and
+// RawStreamCrossFD column in cols: its SubKind must name an in-bounds,
+// present, non-self reference column of the exact required kind (and matching
+// dictCount for CrossFD), with zero cycles and depth <= vccMaxRefHoles.
+func ValidateRawCrossStreamsDAG(cols []RawStreamView, maskModes []RawColMaskMode) bool {
+	n := len(cols)
+	for i := range n {
+		c := &cols[i]
+		if c.kind != RawStreamCrossDelta && c.kind != RawStreamCrossFD {
+			continue
+		}
+		if len(maskModes) != 0 && maskModes[i] != RawColAllPresent {
+			return false
+		}
+		cur := i
+		for depth := 0; ; depth++ {
+			if depth > vccMaxRefHoles {
+				return false
+			}
+			cc := &cols[cur]
+			if cc.kind != RawStreamCrossDelta && cc.kind != RawStreamCrossFD {
+				break
+			}
+			if len(maskModes) != 0 && maskModes[cur] != RawColAllPresent {
+				return false
+			}
+			refIdx := int(cc.subKind)
+			if refIdx >= n || refIdx == cur {
+				return false
+			}
+			if len(maskModes) != 0 && maskModes[refIdx] != RawColAllPresent {
+				return false
+			}
+			ref := &cols[refIdx]
+			if cc.rows != ref.rows {
+				return false
+			}
+			if cc.kind == RawStreamCrossDelta {
+				isDate := cc.view.data[3]&vccStreamFlagDate != 0
+				if isDate {
+					if ref.view.kind != compactStreamDate && ref.kind != RawStreamCrossDelta {
+						return false
+					}
+					if ref.kind == RawStreamCrossDelta && ref.view.data[3]&vccStreamFlagDate == 0 {
+						return false
+					}
+				} else {
+					if !isVCCIntBaseKind(ref.view.kind) && ref.kind != RawStreamCrossDelta {
+						return false
+					}
+					if ref.kind == RawStreamCrossDelta && ref.view.data[3]&vccStreamFlagDate != 0 {
+						return false
+					}
+				}
+			} else {
+				refDictCount := int(binary.LittleEndian.Uint16(cc.view.data[2:]))
+				if (ref.kind != RawStreamDictionary && ref.kind != RawStreamCrossFD) || ref.view.dictCount != refDictCount {
+					return false
+				}
+			}
+			cur = refIdx
+		}
+	}
+	return true
+}
+
+// CrossDeltaIsDate reports whether a RawStreamCrossDelta encodes YYYY-MM-DD
+// day offsets (true) or bare int64 values (false).
+func (r *RawStreamView) CrossDeltaIsDate() bool {
+	return r != nil && r.kind == RawStreamCrossDelta && len(r.view.data) >= vccCrossDeltaHdrBytes && r.view.data[3]&vccStreamFlagDate != 0
+}
+
+// DecodeCrossDeltaIntsInto reconstructs every row of a RawStreamCrossDelta
+// column using SIMD vadd (zero allocs warm) given its already-decoded refVals.
+func DecodeCrossDeltaIntsInto(dst []int64, r *RawStreamView, refVals []int64) ([]int64, bool, error) {
+	if r == nil || r.kind != RawStreamCrossDelta || len(refVals) < r.rows {
+		return nil, false, ErrRawStreamInvalid
+	}
+	n := r.rows
+	if cap(dst) < n {
+		dst = make([]int64, n)
+	} else {
+		dst = dst[:n]
+	}
+	isDate := r.CrossDeltaIsDate()
+	if n == 0 {
+		return dst, isDate, nil
+	}
+	if !decodeCrossDeltaIntsPooled(dst, r.view, refVals[:n], n) {
+		return nil, false, ErrRawStreamInvalid
+	}
+	return dst, isDate, nil
+}
+
+func decodeCrossDeltaIntsPooled(dst []int64, view compactStreamView, refVals []int64, n int) bool {
+	buf := vccUnpackPool.Get().(*[]int64)
+	if cap(*buf) < n {
+		*buf = make([]int64, n)
+	} else {
+		*buf = (*buf)[:n]
+	}
+	ok := view.decodeCrossDeltaBatchInto(dst, refVals, *buf)
+	vccUnpackPool.Put(buf)
+	return ok
+}
+
+// DecodeCrossFDCodesInto reconstructs every row's dictionary ID for a
+// RawStreamCrossFD column using a single linear exception cursor (zero allocs warm).
+func DecodeCrossFDCodesInto(dst []int64, r *RawStreamView, refCodes []int64) ([]int64, error) {
+	if r == nil || r.kind != RawStreamCrossFD || len(refCodes) < r.rows || len(r.view.data) < vccCrossFDHdrBytes {
+		return nil, ErrRawStreamInvalid
+	}
+	n := r.rows
+	if cap(dst) < n {
+		dst = make([]int64, n)
+	} else {
+		dst = dst[:n]
+	}
+	if n == 0 {
+		return dst, nil
+	}
+	refDictCount := int(binary.LittleEndian.Uint16(r.view.data[2:]))
+	excCount := int(binary.LittleEndian.Uint16(r.view.data[4:]))
+	mapWidth := int(r.view.data[6])
+	if mapWidth != 1 && mapWidth != 2 {
+		return nil, ErrRawStreamInvalid
+	}
+	mapLen := refDictCount * mapWidth
+	mapData := r.view.data[vccCrossFDHdrBytes : vccCrossFDHdrBytes+mapLen]
+	excData := r.view.data[vccCrossFDHdrBytes+mapLen:]
+	stride := 2 + mapWidth
+	excIdx := 0
+	for row := range n {
+		if excCount != 0 {
+			if bID, hit := vcc1CrossFDExcSeek(excData, excCount, stride, row, &excIdx); hit {
+				if bID >= r.view.dictCount {
+					return nil, ErrRawStreamInvalid
+				}
+				dst[row] = int64(bID)
+				continue
+			}
+		}
+		aID := refCodes[row]
+		if aID < 0 || int(aID) >= refDictCount {
+			return nil, ErrRawStreamInvalid
+		}
+		var bID int
+		if mapWidth == 1 {
+			bID = int(mapData[aID])
+		} else {
+			bID = int(binary.LittleEndian.Uint16(mapData[int(aID)*2:]))
+		}
+		if bID >= r.view.dictCount {
+			return nil, ErrRawStreamInvalid
+		}
+		dst[row] = int64(bID)
+	}
+	return dst, nil
+}
+
+// DecodeCrossFDDictionaryEntries exposes a RawStreamCrossFD column's zero-copy
+// dictionary entry slices directly from the wire buffer.
+func (r *RawStreamView) DecodeCrossFDDictionaryEntries(dst [][]byte) ([][]byte, error) {
+	if r == nil || r.kind != RawStreamCrossFD {
+		return nil, ErrRawStreamInvalid
+	}
+	dst = slices.Grow(dst[:0], r.view.dictCount)[:r.view.dictCount]
+	for id := range r.view.dictCount {
+		entry, ok := r.view.dictionaryEntry(id)
+		if !ok {
+			return nil, ErrRawStreamInvalid
+		}
+		dst[id] = entry
+	}
+	return dst, nil
+}
+
+// FormatCompactDateAppend appends canonical quoted JSON "YYYY-MM-DD" for day
+// offset d into dst with zero allocations.
+func FormatCompactDateAppend(dst []byte, d int32) ([]byte, bool) {
+	if d < 0 || int64(d) >= int64(compactDaysBeforeYear(10_000)) {
+		return dst, false
+	}
+	return appendCompactDate(dst, d), true
+}
+
 // ExtractRawColumnStreams borrows raw validated column streams directly from
 // a single-shape, overflow-free, non-union leaf for every path in f. Returns
 // ok=false when the leaf cannot take the zero-transcode passthrough lane (multi-
@@ -420,6 +628,15 @@ func (w *RawStreamWorkspace) ExtractRawColumnStreams(
 		off += st.encoded
 		raw = raw[st.encoded:]
 	}
+	var holeToCol [vccMaxRefHoles]int
+	for h := range holeToCol {
+		holeToCol[h] = -1
+	}
+	for i, p := range w.paths.paths {
+		if p.hole >= 0 && p.hole < vccMaxRefHoles && i < 255 {
+			holeToCol[p.hole] = i
+		}
+	}
 	w.streams = columnGrow(w.streams, len(w.paths.paths))
 	for i, p := range w.paths.paths {
 		s := w.offsets[p.hole]
@@ -428,6 +645,30 @@ func (w *RawStreamWorkspace) ExtractRawColumnStreams(
 		st, ok := admittedCompactStream(slice)
 		if !ok {
 			return 0, nil, false
+		}
+		if st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD {
+			if len(st.data) < vccCrossFDHdrBytes {
+				return 0, nil, false
+			}
+			refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
+			if refHole >= p.hole || refHole >= vccMaxRefHoles {
+				return 0, nil, false
+			}
+			refCol := holeToCol[refHole]
+			if refCol < 0 || refCol >= 255 || refCol == i {
+				return 0, nil, false
+			}
+			kind := RawStreamCrossDelta
+			if st.kind == compactStreamCrossFD {
+				kind = RawStreamCrossFD
+			}
+			w.streams[i] = RawColumnStream{
+				Kind:    kind,
+				SubKind: uint8(refCol),
+				Rows:    view.rows,
+				Raw:     slice,
+			}
+			continue
 		}
 		kind, subKind, ok := rawStreamClassify(&st)
 		if !ok {
@@ -467,6 +708,15 @@ func ExtractRawColumnStreamsByHoles(
 			maxHole = h
 		}
 	}
+	var holeToCol [vccMaxRefHoles]int
+	for h := range holeToCol {
+		holeToCol[h] = -1
+	}
+	for i, h := range holes {
+		if h >= 0 && h < vccMaxRefHoles && i < 255 {
+			holeToCol[h] = i
+		}
+	}
 	dst = columnGrow(dst, len(holes))
 	raw := entry.streamRaw
 	for h := 0; h <= maxHole; h++ {
@@ -477,6 +727,30 @@ func ExtractRawColumnStreamsByHoles(
 		slice := raw[:st.encoded:st.encoded]
 		for i, want := range holes {
 			if want != h {
+				continue
+			}
+			if st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD {
+				if len(st.data) < vccCrossFDHdrBytes {
+					return dst[:0], false
+				}
+				refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
+				if refHole >= h || refHole >= vccMaxRefHoles {
+					return dst[:0], false
+				}
+				refCol := holeToCol[refHole]
+				if refCol < 0 || refCol >= 255 || refCol == i {
+					return dst[:0], false
+				}
+				kind := RawStreamCrossDelta
+				if st.kind == compactStreamCrossFD {
+					kind = RawStreamCrossFD
+				}
+				dst[i] = RawColumnStream{
+					Kind:    kind,
+					SubKind: uint8(refCol),
+					Rows:    entry.rows,
+					Raw:     slice,
+				}
 				continue
 			}
 			kind, subKind, ok := rawStreamClassify(&st)

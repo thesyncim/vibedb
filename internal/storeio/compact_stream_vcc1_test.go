@@ -618,18 +618,19 @@ func TestCompactStreamVCC1DefaultOnMergeColumnBlockAndLateMatGuard(t *testing.T)
 		t.Fatal(err)
 	}
 
-	// 1. LateMat / LateMatAgg / LateMatGroupBy must fail closed cleanly on VCC1 leaves.
+	// 1. LateMat / LateMatAgg / LateMatGroupBy run natively on VCC1 leaves.
 	var lm LateMatScratch
 	var gb GroupByScratch
-	if _, ok, err := view.ExecuteLateMat(&LeafQuery{}, &lm, nil); err != nil || ok {
-		t.Fatalf("ExecuteLateMat got ok=%v err=%v, want false/nil", ok, err)
+	if m, ok, err := view.ExecuteLateMat(&LeafQuery{}, &lm, nil); err != nil || !ok || m != len(records) {
+		t.Fatalf("ExecuteLateMat got m=%d ok=%v err=%v, want %d/true/nil", m, ok, err, len(records))
 	}
 	var acc [1]LeafAggAcc
-	if _, ok, err := view.ExecuteLateMatAgg(&LeafQuery{}, []LeafAggSpec{{Op: LeafAggCountStar}}, acc[:], &lm); err != nil || ok {
-		t.Fatalf("ExecuteLateMatAgg got ok=%v err=%v, want false/nil", ok, err)
+	if m, ok, err := view.ExecuteLateMatAgg(&LeafQuery{}, []LeafAggSpec{{Op: LeafAggCountStar}}, acc[:], &lm); err != nil || !ok || m != len(records) || acc[0].Count != int64(len(records)) {
+		t.Fatalf("ExecuteLateMatAgg got m=%d ok=%v err=%v cnt=%d, want %d/true/nil", m, ok, err, acc[0].Count, len(records))
 	}
-	if _, ok, err := view.ExecuteLateMatGroupBy(&LeafQuery{}, LeafGroupKey{Key: []byte("country")}, []LeafAggSpec{{Op: LeafAggCountStar}}, &gb); err != nil || ok {
-		t.Fatalf("ExecuteLateMatGroupBy got ok=%v err=%v, want false/nil", ok, err)
+	gb.Reset(1)
+	if m, ok, err := view.ExecuteLateMatGroupBy(&LeafQuery{}, LeafGroupKey{Key: []byte("country")}, []LeafAggSpec{{Op: LeafAggCountStar}}, &gb); err != nil || !ok || m != len(records) {
+		t.Fatalf("ExecuteLateMatGroupBy got m=%d ok=%v err=%v, want %d/true/nil", m, ok, err, len(records))
 	}
 
 	// 2. ColumnBlockWorkspace.load must decode CrossDelta (int & date) and CrossFD (dict) accurately at 0 allocs warm.

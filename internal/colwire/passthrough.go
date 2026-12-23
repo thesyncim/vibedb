@@ -47,7 +47,7 @@ func AppendPassthroughBatch(dst []byte, rows int, cols []storeio.RawColumnStream
 	bodyLen := uint64(0)
 	for i := range cols {
 		c := &cols[i]
-		if c.Kind < storeio.RawStreamFOR || c.Kind > storeio.RawStreamAlphabet ||
+		if c.Kind < storeio.RawStreamFOR || c.Kind > storeio.RawStreamCrossFD ||
 			c.Rows != rows || len(c.Raw) == 0 || uint64(len(c.Raw)) > math.MaxUint32 {
 			return dst, ErrCorrupt
 		}
@@ -292,6 +292,10 @@ func (d *PassthroughDecoder) Decode(src []byte) ([]byte, error) {
 		d.Release()
 		return nil, ErrCorrupt
 	}
+	if !storeio.ValidateRawCrossStreamsDAG(d.cols, nil) {
+		d.Release()
+		return nil, ErrCorrupt
+	}
 	d.skipRows = skipRows
 	d.keepMask = keepMask
 	d.rows = takeRows
@@ -343,9 +347,14 @@ func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *Passt
 		ws.nulls = make([][]uint64, ncols)
 	}
 	masked := len(d.colMaskModes) != 0
+	var resolved [256]bool
+	var hasCross bool
 	for i := range ncols {
 		if masked && d.colMaskModes[i] == storeio.RawColAbsent {
 			dst[i] = storeio.ColumnBlock{Kind: storeio.ColumnBlockMissing}
+			if i < len(resolved) {
+				resolved[i] = true
+			}
 			continue
 		}
 		var nulls []uint64
@@ -397,6 +406,9 @@ func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *Passt
 				Count: count,
 				Ints:  ints,
 			}
+			if i < len(resolved) {
+				resolved[i] = true
+			}
 		case storeio.RawStreamDictionary:
 			entries, err := c.DecodeDictionaryEntries(ws.entries[i])
 			if err != nil {
@@ -417,6 +429,9 @@ func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *Passt
 				Count:   count,
 				Codes:   codes,
 				Entries: entries,
+			}
+			if i < len(resolved) {
+				resolved[i] = true
 			}
 		case storeio.RawStreamStructural, storeio.RawStreamAlphabet:
 			data := ws.data[i][:0]
@@ -443,8 +458,109 @@ func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *Passt
 				Data:  data,
 				Spans: spans,
 			}
+			if i < len(resolved) {
+				resolved[i] = true
+			}
+		case storeio.RawStreamCrossDelta, storeio.RawStreamCrossFD:
+			hasCross = true
 		default:
 			return nil, ErrCorrupt
+		}
+	}
+	if hasCross {
+		if ncols > len(resolved) || !storeio.ValidateRawCrossStreamsDAG(d.cols, d.colMaskModes) {
+			return nil, ErrCorrupt
+		}
+		for pass := 0; pass < ncols; pass++ {
+			progress := false
+			pending := false
+			for i := range ncols {
+				if resolved[i] {
+					continue
+				}
+				c := &d.cols[i]
+				refIdx := int(c.SubKind())
+				if !resolved[refIdx] {
+					pending = true
+					continue
+				}
+				count := d.rows
+				switch c.Kind() {
+				case storeio.RawStreamCrossDelta:
+					ints, isDate, err := storeio.DecodeCrossDeltaIntsInto(ws.ints[i], c, ws.ints[refIdx])
+					if err != nil {
+						return nil, ErrCorrupt
+					}
+					ws.ints[i] = ints
+					if isDate {
+						data := ws.data[i][:0]
+						var spans []storeio.ColumnSpan
+						if cap(ws.spans[i]) < count {
+							spans = make([]storeio.ColumnSpan, count)
+						} else {
+							spans = ws.spans[i][:count]
+						}
+						for row := range count {
+							start := len(data)
+							var ok bool
+							data, ok = storeio.FormatCompactDateAppend(data, int32(ints[d.skipRows+row]))
+							if !ok {
+								return nil, ErrCorrupt
+							}
+							spans[row] = storeio.ColumnSpan{Start: uint32(start), End: uint32(len(data))}
+						}
+						ws.data[i] = data
+						ws.spans[i] = spans
+						dst[i] = storeio.ColumnBlock{
+							Kind:  storeio.ColumnBlockJSON,
+							Count: count,
+							Data:  data,
+							Spans: spans,
+						}
+					} else {
+						viewInts := ints
+						if d.skipRows > 0 || count < len(ints) {
+							viewInts = ints[d.skipRows : d.skipRows+count]
+						}
+						dst[i] = storeio.ColumnBlock{
+							Kind:  storeio.ColumnBlockInts,
+							Count: count,
+							Ints:  viewInts,
+						}
+					}
+				case storeio.RawStreamCrossFD:
+					entries, err := c.DecodeCrossFDDictionaryEntries(ws.entries[i])
+					if err != nil {
+						return nil, ErrCorrupt
+					}
+					codes, err := storeio.DecodeCrossFDCodesInto(ws.ints[i], c, ws.ints[refIdx])
+					if err != nil {
+						return nil, ErrCorrupt
+					}
+					ws.entries[i] = entries
+					ws.ints[i] = codes
+					viewCodes := codes
+					if d.skipRows > 0 || count < len(codes) {
+						viewCodes = codes[d.skipRows : d.skipRows+count]
+					}
+					dst[i] = storeio.ColumnBlock{
+						Kind:    storeio.ColumnBlockDict,
+						Count:   count,
+						Codes:   viewCodes,
+						Entries: entries,
+					}
+				default:
+					return nil, ErrCorrupt
+				}
+				resolved[i] = true
+				progress = true
+			}
+			if !pending {
+				break
+			}
+			if !progress {
+				return nil, ErrCorrupt
+			}
 		}
 	}
 	return dst, nil
