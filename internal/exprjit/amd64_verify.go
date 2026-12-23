@@ -15,7 +15,8 @@ func x64AllowedReg(r uint8) bool {
 func isArgsPtrOffset(off uint32) bool {
 	return (off >= offCols && off < offOutCount && off%8 == 0) ||
 		off == offOutIndices || off == offGroupSums || off == offGroupCounts ||
-		off == offSpill || off == offGroupMins || off == offGroupMaxs
+		off == offSpill || off == offGroupMins || off == offGroupMaxs ||
+		off == offBitsetPtr || (off >= offF64Cols && off < batchArgsSize && off%8 == 0)
 }
 
 type x64InstKind uint8
@@ -127,10 +128,11 @@ func VerifyAMD64Code(code []byte) error {
 			inst := x64Inst{pc: start, kind: x64KindOther, isAVX2: true}
 
 			switch {
-			// VMOVDQU ymm, [R9 + idx*8]
-			case mmmmm == vexMap0F && w == 0 && vvvv == 0 && l == 1 && pp == vexPPF3 && op == 0x6F:
+			// VMOVDQU ymm, [R9 + idx*8] or VMOVUPD ymm, [R9 + idx*8]
+			case (mmmmm == vexMap0F && w == 0 && vvvv == 0 && l == 1 && pp == vexPPF3 && op == 0x6F) ||
+				(mmmmm == vexMap0F && w == 0 && vvvv == 0 && l == 1 && pp == vexPP66 && op == 0x10):
 				if pos+6 > len(code)-1 {
-					return fmt.Errorf("%w: pc=%d truncated VMOVDQU", ErrVerifyRejected, start)
+					return fmt.Errorf("%w: pc=%d truncated VMOVDQU/VMOVUPD", ErrVerifyRejected, start)
 				}
 				sib := code[pos+5]
 				end = pos + 6
@@ -138,10 +140,59 @@ func VerifyAMD64Code(code []byte) error {
 				idx := (rexX << 3) | ((sib >> 3) & 7)
 				base := (rexB << 3) | (sib & 7)
 				if mod != 0 || (m&7) != 4 || reg > 7 || base != x64R9 || !x64AllowedReg(idx) || scale != 3 {
-					return fmt.Errorf("%w: pc=%d invalid VMOVDQU ymm=%d base=R%d idx=R%d scale=%d", ErrVerifyRejected, start, reg, base, idx, scale)
+					return fmt.Errorf("%w: pc=%d invalid VMOVDQU/VMOVUPD ymm=%d base=R%d idx=R%d scale=%d", ErrVerifyRejected, start, reg, base, idx, scale)
 				}
 				inst.kind = x64KindDerefSIB
 				inst.src = base
+
+			// VBROADCASTSD ymm, xmm
+			case mmmmm == vexMap0F38 && w == 0 && vvvv == 0 && l == 1 && pp == vexPP66 && op == 0x19:
+				if mod != 3 || reg > 7 || rm > 7 {
+					return fmt.Errorf("%w: pc=%d invalid VBROADCASTSD dst=%d src=%d", ErrVerifyRejected, start, reg, rm)
+				}
+
+			// VADDPD, VSUBPD, VMULPD, VDIVPD, VXORPD, VANDPD
+			case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 &&
+				(op == 0x58 || op == 0x5C || op == 0x59 || op == 0x5E || op == 0x57 || op == 0x54):
+				if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 {
+					return fmt.Errorf("%w: pc=%d AVX2 FP uses forbidden YMM (d=%d v=%d m=%d)", ErrVerifyRejected, start, reg, vvvv, rm)
+				}
+
+			// VADDSD, VSUBSD, VMULSD, VDIVSD
+			case mmmmm == vexMap0F && w == 0 && l == 0 && pp == vexPPF2 &&
+				(op == 0x58 || op == 0x5C || op == 0x59 || op == 0x5E):
+				if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 {
+					return fmt.Errorf("%w: pc=%d scalar FP uses forbidden XMM (d=%d v=%d m=%d)", ErrVerifyRejected, start, reg, vvvv, rm)
+				}
+
+			// VCMPPD ymm, ymm, ymm, imm8 / VCMPSD xmm, xmm, xmm, imm8
+			case mmmmm == vexMap0F && w == 0 && op == 0xC2 && ((l == 1 && pp == vexPP66) || (l == 0 && pp == vexPPF2)):
+				if pos+6 > len(code)-1 {
+					return fmt.Errorf("%w: pc=%d truncated VCMPPD/VCMPSD", ErrVerifyRejected, start)
+				}
+				pred := code[pos+5]
+				end = pos + 6
+				okPred := pred == 0 || pred == 1 || pred == 2 || pred == 4 || pred == 13 || pred == 14
+				if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 || !okPred {
+					return fmt.Errorf("%w: pc=%d invalid VCMPPD/VCMPSD (d=%d v=%d m=%d pred=%d)", ErrVerifyRejected, start, reg, vvvv, rm, pred)
+				}
+
+			// VCVTSI2SD xmm, xmm, r64
+			case mmmmm == vexMap0F && w == 1 && l == 0 && pp == vexPPF2 && op == 0x2A:
+				if mod != 3 || reg > 7 || vvvv > 7 || !x64AllowedReg(rm) {
+					return fmt.Errorf("%w: pc=%d invalid VCVTSI2SD (d=%d v=%d r=R%d)", ErrVerifyRejected, start, reg, vvvv, rm)
+				}
+
+			// VEXTRACTF128 xd, ys, imm8
+			case mmmmm == vexMap0F3A && w == 0 && vvvv == 0 && l == 1 && pp == vexPP66 && op == 0x19:
+				if pos+6 > len(code)-1 {
+					return fmt.Errorf("%w: pc=%d truncated VEXTRACTF128", ErrVerifyRejected, start)
+				}
+				imm := code[pos+5]
+				end = pos + 6
+				if mod != 3 || reg > 7 || rm > 7 || imm > 1 {
+					return fmt.Errorf("%w: pc=%d invalid VEXTRACTF128 (s=%d d=%d imm=%d)", ErrVerifyRejected, start, reg, rm, imm)
+				}
 
 			// VMOVQ xmm, r64
 			case mmmmm == vexMap0F && w == 1 && vvvv == 0 && l == 0 && pp == vexPP66 && op == 0x6E:

@@ -10,6 +10,7 @@ import (
 
 func runRISCV64Emu(words []uint32, m *emuMem) error {
 	var regs [32]uint64
+	var fregs [32]uint64
 	regs[rvA0] = emuArgsBase
 	pc := 0
 	steps := 0
@@ -172,6 +173,74 @@ func runRISCV64Emu(words []uint32, m *emuMem) error {
 			if take {
 				pc += int(imm) / 4
 				continue
+			}
+		case rvOpFP:
+			checkFP := func(f uint32) error {
+				if f > 7 {
+					return fmt.Errorf("sandbox trap: RV64D touched forbidden F%d at pc=%d", f, pc)
+				}
+				return nil
+			}
+			switch funct7 {
+			case 0x01, 0x05, 0x09, 0x0D:
+				if err := checkFP(rd | rs1 | rs2); err != nil {
+					return err
+				}
+				fa, fb := math.Float64frombits(fregs[rs1]), math.Float64frombits(fregs[rs2])
+				switch funct7 {
+				case 0x01:
+					fregs[rd] = math.Float64bits(fa + fb)
+				case 0x05:
+					fregs[rd] = math.Float64bits(fa - fb)
+				case 0x09:
+					fregs[rd] = math.Float64bits(fa * fb)
+				case 0x0D:
+					fregs[rd] = math.Float64bits(fa / fb)
+				}
+			case 0x51:
+				if err := checkWrite(rd); err != nil {
+					return err
+				}
+				if err := checkFP(rs1 | rs2); err != nil {
+					return err
+				}
+				fa, fb := math.Float64frombits(fregs[rs1]), math.Float64frombits(fregs[rs2])
+				ok := false
+				switch funct3 {
+				case 2:
+					ok = fa == fb
+				case 1:
+					ok = fa < fb
+				case 0:
+					ok = fa <= fb
+				default:
+					return fmt.Errorf("unsupported RV64D cmp funct3=%d", funct3)
+				}
+				if ok {
+					regs[rd] = 1
+				} else {
+					regs[rd] = 0
+				}
+			case 0x69:
+				if err := checkFP(rd); err != nil {
+					return err
+				}
+				fregs[rd] = math.Float64bits(float64(int64(regs[rs1])))
+			case 0x79:
+				if err := checkFP(rd); err != nil {
+					return err
+				}
+				fregs[rd] = regs[rs1]
+			case 0x71:
+				if err := checkWrite(rd); err != nil {
+					return err
+				}
+				if err := checkFP(rs1); err != nil {
+					return err
+				}
+				regs[rd] = fregs[rs1]
+			default:
+				return fmt.Errorf("unsupported RV64D funct7=%#x", funct7)
 			}
 		default:
 			return fmt.Errorf("unsupported RV64IM opcode %#x word=%#08x", opcode, w)

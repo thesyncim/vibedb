@@ -682,6 +682,29 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 				if pl.loc[i] < 0 {
 					storeVal(i, dst)
 				}
+			case OpBitsetLookup:
+				ra := loadVal(int(n.A), a64TmpA)
+				if ra != a64TmpA {
+					a.orr(a64TmpA, a64XZR, ra)
+				}
+				a.ldrOff(a64TmpB, a64Args, offBitsetBits)
+				a.cmp(a64TmpA, a64TmpB)
+				oob := a.pos()
+				a.bCond(a64CondHS, 0)
+				a.ldrOff(a64TmpB, a64Args, offBitsetPtr)
+				a.lsrImm(a64TmpC, a64TmpA, 6)
+				a.ldrIdx8(a64TmpB, a64TmpB, a64TmpC)
+				a.lsrv(a64TmpB, a64TmpB, a64TmpA)
+				a.movZ(a64TmpC, 1, 0)
+				a.and(dst, a64TmpB, a64TmpC)
+				doneProbe := a.pos()
+				a.b(0)
+				a.patchBCond(oob, a64CondHS, a.pos())
+				a.movZ(dst, 0, 0)
+				a.patch(doneProbe, 0x14000000|(uint32(a.pos()-doneProbe)&0x03FFFFFF))
+				if pl.loc[i] < 0 {
+					storeVal(i, dst)
+				}
 			}
 		}
 

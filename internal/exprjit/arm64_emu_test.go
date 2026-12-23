@@ -345,6 +345,143 @@ func runARM64Emu(words []uint32, m *emuMem) error {
 				return err
 			}
 			v[rd][0], v[rd][1] = lo, hi
+		case (w & 0xFFFFFC00) == 0x9E660000: // FMOV Xd, Dn
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := setX(rd, v[rn][0]); err != nil {
+				return err
+			}
+		case (w & 0xFFFFFC00) == 0x9E670000: // FMOV Dd, Xn
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			v[rd][0] = getX(rn)
+		case (w & 0xFFFFFC00) == 0x9E620000: // SCVTF Dd, Xn
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			v[rd][0] = math.Float64bits(float64(int64(getX(rn))))
+		case (w & 0xFFE0FC00) == 0x1E602800: // FADD D
+			if err := checkV(rd | rn | rm); err != nil {
+				return err
+			}
+			v[rd][0] = math.Float64bits(math.Float64frombits(v[rn][0]) + math.Float64frombits(v[rm][0]))
+		case (w & 0xFFE0FC00) == 0x1E603800: // FSUB D
+			if err := checkV(rd | rn | rm); err != nil {
+				return err
+			}
+			v[rd][0] = math.Float64bits(math.Float64frombits(v[rn][0]) - math.Float64frombits(v[rm][0]))
+		case (w & 0xFFE0FC00) == 0x1E600800: // FMUL D
+			if err := checkV(rd | rn | rm); err != nil {
+				return err
+			}
+			v[rd][0] = math.Float64bits(math.Float64frombits(v[rn][0]) * math.Float64frombits(v[rm][0]))
+		case (w & 0xFFE0FC00) == 0x1E601800: // FDIV D
+			if err := checkV(rd | rn | rm); err != nil {
+				return err
+			}
+			v[rd][0] = math.Float64bits(math.Float64frombits(v[rn][0]) / math.Float64frombits(v[rm][0]))
+		case (w & 0xFFFFFC00) == 0x1E614000: // FNEG D
+			if err := checkV(rd | rn); err != nil {
+				return err
+			}
+			v[rd][0] = v[rn][0] ^ (uint64(1) << 63)
+		case (w & 0xFFFFFC00) == 0x1E60C000: // FABS D
+			if err := checkV(rd | rn); err != nil {
+				return err
+			}
+			v[rd][0] = v[rn][0] &^ (uint64(1) << 63)
+		case (w & 0xFFE0FC1F) == 0x1E602000: // FCMP Dn, Dm
+			if err := checkV(rn | rm); err != nil {
+				return err
+			}
+			a, b := math.Float64frombits(v[rn][0]), math.Float64frombits(v[rm][0])
+			switch {
+			case math.IsNaN(a) || math.IsNaN(b):
+				fl = a64Flags{n: false, z: false, c: true, v: true}
+			case a == b:
+				fl = a64Flags{n: false, z: true, c: true, v: false}
+			case a < b:
+				fl = a64Flags{n: true, z: false, c: false, v: false}
+			default:
+				fl = a64Flags{n: false, z: false, c: true, v: false}
+			}
+		case (w & 0xFFE0FC00) == 0x4E60D400: // FADD.2D
+			if err := checkV(rd | rn | rm); err != nil {
+				return err
+			}
+			for l := range 2 {
+				v[rd][l] = math.Float64bits(math.Float64frombits(v[rn][l]) + math.Float64frombits(v[rm][l]))
+			}
+		case (w & 0xFFE0FC00) == 0x4EE0D400: // FSUB.2D
+			if err := checkV(rd | rn | rm); err != nil {
+				return err
+			}
+			for l := range 2 {
+				v[rd][l] = math.Float64bits(math.Float64frombits(v[rn][l]) - math.Float64frombits(v[rm][l]))
+			}
+		case (w & 0xFFE0FC00) == 0x6E60DC00: // FMUL.2D
+			if err := checkV(rd | rn | rm); err != nil {
+				return err
+			}
+			for l := range 2 {
+				v[rd][l] = math.Float64bits(math.Float64frombits(v[rn][l]) * math.Float64frombits(v[rm][l]))
+			}
+		case (w & 0xFFE0FC00) == 0x6E60FC00: // FDIV.2D
+			if err := checkV(rd | rn | rm); err != nil {
+				return err
+			}
+			for l := range 2 {
+				v[rd][l] = math.Float64bits(math.Float64frombits(v[rn][l]) / math.Float64frombits(v[rm][l]))
+			}
+		case (w & 0xFFFFFC00) == 0x6EE0F800: // FNEG.2D
+			if err := checkV(rd | rn); err != nil {
+				return err
+			}
+			for l := range 2 {
+				v[rd][l] = v[rn][l] ^ (uint64(1) << 63)
+			}
+		case (w & 0xFFFFFC00) == 0x4EE0F800: // FABS.2D
+			if err := checkV(rd | rn); err != nil {
+				return err
+			}
+			for l := range 2 {
+				v[rd][l] = v[rn][l] &^ (uint64(1) << 63)
+			}
+		case (w & 0xFFE0FC00) == 0x4E60E400: // FCMEQ.2D
+			if err := checkV(rd | rn | rm); err != nil {
+				return err
+			}
+			for l := range 2 {
+				if math.Float64frombits(v[rn][l]) == math.Float64frombits(v[rm][l]) {
+					v[rd][l] = ^uint64(0)
+				} else {
+					v[rd][l] = 0
+				}
+			}
+		case (w & 0xFFE0FC00) == 0x6EE0E400: // FCMGT.2D
+			if err := checkV(rd | rn | rm); err != nil {
+				return err
+			}
+			for l := range 2 {
+				if math.Float64frombits(v[rn][l]) > math.Float64frombits(v[rm][l]) {
+					v[rd][l] = ^uint64(0)
+				} else {
+					v[rd][l] = 0
+				}
+			}
+		case (w & 0xFFE0FC00) == 0x6E60E400: // FCMGE.2D
+			if err := checkV(rd | rn | rm); err != nil {
+				return err
+			}
+			for l := range 2 {
+				if math.Float64frombits(v[rn][l]) >= math.Float64frombits(v[rm][l]) {
+					v[rd][l] = ^uint64(0)
+				} else {
+					v[rd][l] = 0
+				}
+			}
 		case (w & 0xFFE0FC00) == 0x4EE08400: // ADD.2D
 			if err := checkV(rd | rn | rm); err != nil {
 				return err

@@ -14,16 +14,18 @@ import (
 // emitted by EmitAMD64 and EmitAMD64NoNull on any host architecture (including
 // darwin/arm64), enforcing register-sandbox and memory-bounds invariants.
 const (
-	emuArgsBase  uint64 = 0x1000_0000
-	emuSpillBase uint64 = 0x2000_0000
-	emuOutBase   uint64 = 0x3000_0000
-	emuGSumBase  uint64 = 0x4000_0000
-	emuGCntBase  uint64 = 0x5000_0000
-	emuGMinBase  uint64 = 0x5100_0000
-	emuGMaxBase  uint64 = 0x5200_0000
-	emuColsBase  uint64 = 0x6000_0000
-	emuNullBase  uint64 = 0x7000_0000
-	emuStride    uint64 = 0x0010_0000 // 1 MiB per column slot
+	emuArgsBase    uint64 = 0x1000_0000
+	emuSpillBase   uint64 = 0x2000_0000
+	emuOutBase     uint64 = 0x3000_0000
+	emuGSumBase    uint64 = 0x4000_0000
+	emuGCntBase    uint64 = 0x5000_0000
+	emuGMinBase    uint64 = 0x5100_0000
+	emuGMaxBase    uint64 = 0x5200_0000
+	emuColsBase    uint64 = 0x6000_0000
+	emuNullBase    uint64 = 0x7000_0000
+	emuBitsetBase  uint64 = 0x7800_0000
+	emuF64ColsBase uint64 = 0x8000_0000
+	emuStride      uint64 = 0x0010_0000 // 1 MiB per column slot
 )
 
 type emuMem struct {
@@ -61,6 +63,19 @@ func (m *emuMem) readU64(addr uint64) (uint64, error) {
 			return 0, fmt.Errorf("OOB null read c=%d off=%d", c, off)
 		}
 		return m.in.ColNulls[c][off/8], nil
+	case addr >= emuBitsetBase && addr < emuBitsetBase+uint64(len(m.in.Bitset))*8:
+		off := addr - emuBitsetBase
+		if off%8 != 0 {
+			return 0, fmt.Errorf("unaligned bitset read off=%d", off)
+		}
+		return m.in.Bitset[off/8], nil
+	case addr >= emuF64ColsBase && addr < emuF64ColsBase+MaxCols*emuStride:
+		c := (addr - emuF64ColsBase) / emuStride
+		off := (addr - emuF64ColsBase) % emuStride
+		if int(c) >= m.p.NumCols || off%8 != 0 || int(off/8) >= len(m.in.F64Cols[c]) {
+			return 0, fmt.Errorf("OOB f64 col read c=%d off=%d", c, off)
+		}
+		return math.Float64bits(m.in.F64Cols[c][off/8]), nil
 	}
 	return 0, fmt.Errorf("OOB read64 addr=%#x", addr)
 }
@@ -103,22 +118,41 @@ func newEmuMem(p *Program, in *EvalInput, res *EvalResult) *emuMem {
 	put(offRowCount, uint64(in.RowCount))
 	put(offRowBase, uint64(in.RowBase))
 	for c := range p.NumCols {
-		put(offCols+c*8, emuColsBase+uint64(c)*emuStride)
+		if len(in.F64Cols[c]) > 0 {
+			put(offF64Cols+c*8, emuF64ColsBase+uint64(c)*emuStride)
+		}
+		if len(in.Cols[c]) > 0 {
+			put(offCols+c*8, emuColsBase+uint64(c)*emuStride)
+		}
 		if len(in.ColNulls[c]) > 0 {
 			put(offColNulls+c*8, emuNullBase+uint64(c)*emuStride)
 		}
 	}
+	if len(in.Bitset) > 0 {
+		put(offBitsetPtr, emuBitsetBase)
+		if in.BitsetBits > 0 {
+			put(offBitsetBits, in.BitsetBits)
+		} else {
+			put(offBitsetBits, uint64(len(in.Bitset))*64)
+		}
+	}
 	put(offOutCount, res.Count)
-	put(offOutSum, uint64(res.Sum))
-	put(offOutMin, uint64(res.Min))
-	put(offOutMax, uint64(res.Max))
+	if p.Sink == SinkSumF64 || p.Sink == SinkMinMaxSumCountF64 {
+		put(offOutSum, math.Float64bits(res.SumF64))
+		put(offOutMin, math.Float64bits(res.MinF64))
+		put(offOutMax, math.Float64bits(res.MaxF64))
+	} else {
+		put(offOutSum, uint64(res.Sum))
+		put(offOutMin, uint64(res.Min))
+		put(offOutMax, uint64(res.Max))
+	}
 	if res.HasMin {
 		put(offHasMin, 1)
 	}
 	if p.Sink == SinkFilterIndices && len(in.OutIndices) > 0 {
 		put(offOutIndices, emuOutBase)
 	}
-	if (p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount) && len(in.GroupSums) > 0 {
+	if (p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount || p.Sink == SinkGroupCodeSumF64) && len(in.GroupSums) > 0 {
 		put(offGroupSums, emuGSumBase)
 		put(offGroupCounts, emuGCntBase)
 		put(offMaxGroups, uint64(p.MaxGroups))
@@ -134,9 +168,15 @@ func newEmuMem(p *Program, in *EvalInput, res *EvalResult) *emuMem {
 func (m *emuMem) syncResult(res *EvalResult) {
 	get := func(off int) uint64 { return binary.LittleEndian.Uint64(m.args[off:]) }
 	res.Count = get(offOutCount)
-	res.Sum = int64(get(offOutSum))
-	res.Min = int64(get(offOutMin))
-	res.Max = int64(get(offOutMax))
+	if m.p.Sink == SinkSumF64 || m.p.Sink == SinkMinMaxSumCountF64 {
+		res.SumF64 = math.Float64frombits(get(offOutSum))
+		res.MinF64 = math.Float64frombits(get(offOutMin))
+		res.MaxF64 = math.Float64frombits(get(offOutMax))
+	} else {
+		res.Sum = int64(get(offOutSum))
+		res.Min = int64(get(offOutMin))
+		res.Max = int64(get(offOutMax))
+	}
 	res.HasMin = get(offHasMin) != 0
 }
 
@@ -245,7 +285,8 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 			nextPC := pc + 5
 
 			switch {
-			case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPPF3 && op == 0x6F: // VMOVDQU ymm, [base+idx*8]
+			case (mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPPF3 && op == 0x6F) ||
+				(mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 && op == 0x10): // VMOVDQU / VMOVUPD ymm, [base+idx*8]
 				sib := code[pc+5]
 				nextPC = pc + 6
 				idx := (rexX << 3) | ((sib >> 3) & 7)
@@ -266,6 +307,138 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 						return err
 					}
 					ymms[reg][lane] = val
+				}
+				ymmDirty = true
+			case mmmmm == vexMap0F38 && w == 0 && l == 1 && pp == vexPP66 && op == 0x19: // VBROADCASTSD ymm, xmm
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				if err := checkYMM(rm); err != nil {
+					return err
+				}
+				val := ymms[rm][0]
+				ymms[reg] = [4]uint64{val, val, val, val}
+				ymmDirty = true
+			case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 &&
+				(op == 0x58 || op == 0x5C || op == 0x59 || op == 0x5E || op == 0x57 || op == 0x54): // VADDPD/VSUBPD/VMULPD/VDIVPD/VXORPD/VANDPD
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				if err := checkYMM(vvvv); err != nil {
+					return err
+				}
+				if err := checkYMM(rm); err != nil {
+					return err
+				}
+				for lane := range 4 {
+					ua, ub := ymms[vvvv][lane], ymms[rm][lane]
+					fa, fb := math.Float64frombits(ua), math.Float64frombits(ub)
+					switch op {
+					case 0x58:
+						ymms[reg][lane] = math.Float64bits(fa + fb)
+					case 0x5C:
+						ymms[reg][lane] = math.Float64bits(fa - fb)
+					case 0x59:
+						ymms[reg][lane] = math.Float64bits(fa * fb)
+					case 0x5E:
+						ymms[reg][lane] = math.Float64bits(fa / fb)
+					case 0x57:
+						ymms[reg][lane] = ua ^ ub
+					case 0x54:
+						ymms[reg][lane] = ua & ub
+					}
+				}
+				ymmDirty = true
+			case mmmmm == vexMap0F && w == 0 && l == 0 && pp == vexPPF2 &&
+				(op == 0x58 || op == 0x5C || op == 0x59 || op == 0x5E): // VADDSD/VSUBSD/VMULSD/VDIVSD
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				if err := checkYMM(vvvv); err != nil {
+					return err
+				}
+				if err := checkYMM(rm); err != nil {
+					return err
+				}
+				fa, fb := math.Float64frombits(ymms[vvvv][0]), math.Float64frombits(ymms[rm][0])
+				var out float64
+				switch op {
+				case 0x58:
+					out = fa + fb
+				case 0x5C:
+					out = fa - fb
+				case 0x59:
+					out = fa * fb
+				case 0x5E:
+					out = fa / fb
+				}
+				ymms[reg][0] = math.Float64bits(out)
+			case mmmmm == vexMap0F && w == 0 && op == 0xC2 && ((l == 1 && pp == vexPP66) || (l == 0 && pp == vexPPF2)): // VCMPPD / VCMPSD
+				pred := code[pc+5]
+				nextPC = pc + 6
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				if err := checkYMM(vvvv); err != nil {
+					return err
+				}
+				if err := checkYMM(rm); err != nil {
+					return err
+				}
+				lanes := 1
+				if l == 1 {
+					lanes = 4
+					ymmDirty = true
+				}
+				for lane := range lanes {
+					fa, fb := math.Float64frombits(ymms[vvvv][lane]), math.Float64frombits(ymms[rm][lane])
+					ok := false
+					switch pred {
+					case 0:
+						ok = fa == fb
+					case 1:
+						ok = fa < fb
+					case 2:
+						ok = fa <= fb
+					case 4:
+						ok = fa != fb
+					case 13:
+						ok = fa >= fb
+					case 14:
+						ok = fa > fb
+					default:
+						return fmt.Errorf("unsupported VCMP pred %d", pred)
+					}
+					if ok {
+						ymms[reg][lane] = ^uint64(0)
+					} else {
+						ymms[reg][lane] = 0
+					}
+				}
+			case mmmmm == vexMap0F && w == 1 && l == 0 && pp == vexPPF2 && op == 0x2A: // VCVTSI2SD
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				if err := checkYMM(vvvv); err != nil {
+					return err
+				}
+				if err := checkAllowed(rm); err != nil {
+					return err
+				}
+				ymms[reg][0] = math.Float64bits(float64(int64(regs[rm])))
+			case mmmmm == vexMap0F3A && w == 0 && l == 1 && pp == vexPP66 && op == 0x19: // VEXTRACTF128
+				imm := code[pc+5]
+				nextPC = pc + 6
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				if err := checkYMM(rm); err != nil {
+					return err
+				}
+				if imm == 0 {
+					ymms[rm] = [4]uint64{ymms[reg][0], ymms[reg][1], 0, 0}
+				} else {
+					ymms[rm] = [4]uint64{ymms[reg][2], ymms[reg][3], 0, 0}
 				}
 				ymmDirty = true
 			case mmmmm == vexMap0F && w == 1 && l == 0 && pp == vexPP66 && op == 0x6E: // VMOVQ xmm, r64

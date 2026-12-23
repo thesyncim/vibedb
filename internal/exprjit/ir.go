@@ -3,6 +3,7 @@ package exprjit
 import (
 	"encoding/binary"
 	"errors"
+	"math"
 
 	"github.com/cespare/xxhash/v2"
 )
@@ -42,6 +43,7 @@ const (
 	TypeInvalid ValueType = iota
 	TypeInt64
 	TypeBool
+	TypeFloat64
 )
 
 // Op identifies one pure scalar DAG opcode.
@@ -77,9 +79,25 @@ const (
 	OpIsNotNull
 	OpMin2
 	OpMax2
-	OpDivConst   // Granlund-Montgomery signed magic division by Imm (Imm != 0)
-	OpModConst   // x - (x / Imm) * Imm using signed magic division (Imm != 0)
-	OpInBitset64 // branchless uint64(A - Imm) < 64 && ((Mask >> uint64(A - Imm)) & 1) != 0
+	OpDivConst     // Granlund-Montgomery signed magic division by Imm (Imm != 0)
+	OpModConst     // x - (x / Imm) * Imm using signed magic division (Imm != 0)
+	OpInBitset64   // branchless uint64(A - Imm) < 64 && ((Mask >> uint64(A - Imm)) & 1) != 0
+	OpBitsetLookup // bounds-checked semi-join bitmap probe on EvalInput.Bitset
+	OpF64ColRef
+	OpF64Const
+	OpF64Add
+	OpF64Sub
+	OpF64Mul
+	OpF64Div
+	OpF64Neg
+	OpF64Abs
+	OpF64Eq
+	OpF64Ne
+	OpF64Lt
+	OpF64Le
+	OpF64Gt
+	OpF64Ge
+	OpI64ToF64
 	opMax
 )
 
@@ -94,6 +112,9 @@ const (
 	SinkFilterIndices
 	SinkGroupCodeSum
 	SinkGroupMinMaxSumCount
+	SinkSumF64
+	SinkMinMaxSumCountF64
+	SinkGroupCodeSumF64
 	sinkMax
 )
 
@@ -126,12 +147,15 @@ type EvalInput struct {
 	RowCount    int
 	RowBase     int
 	Cols        [MaxCols][]int64
-	ColNulls    [MaxCols][]uint64 // optional LSB-first 64-bit word null masks (1 = NULL)
-	OutIndices  []uint32          // required for SinkFilterIndices (len >= RowCount)
-	GroupSums   []int64           // required for SinkGroupCodeSum / SinkGroupMinMaxSumCount
-	GroupCounts []uint64          // required for SinkGroupCodeSum / SinkGroupMinMaxSumCount
-	GroupMins   []int64           // required for SinkGroupMinMaxSumCount
-	GroupMaxs   []int64           // required for SinkGroupMinMaxSumCount
+	F64Cols     [MaxCols][]float64 // optional float64 columns for OpF64ColRef
+	ColNulls    [MaxCols][]uint64  // optional LSB-first 64-bit word null masks (1 = NULL)
+	Bitset      []uint64           // read-only semi-join bitmap for OpBitsetLookup
+	BitsetBits  uint64             // logical bit length (0 => len(Bitset)*64)
+	OutIndices  []uint32           // required for SinkFilterIndices (len >= RowCount)
+	GroupSums   []int64            // required for SinkGroupCodeSum / SinkGroupMinMaxSumCount / SinkGroupCodeSumF64 (float64 bits)
+	GroupCounts []uint64           // required for SinkGroupCodeSum / SinkGroupMinMaxSumCount / SinkGroupCodeSumF64
+	GroupMins   []int64            // required for SinkGroupMinMaxSumCount
+	GroupMaxs   []int64            // required for SinkGroupMinMaxSumCount
 }
 
 // EvalResult receives scalar aggregate outputs or written index count.
@@ -140,6 +164,9 @@ type EvalResult struct {
 	Sum    int64
 	Min    int64
 	Max    int64
+	SumF64 float64
+	MinF64 float64
+	MaxF64 float64
 	HasMin bool
 }
 
@@ -164,6 +191,9 @@ type batchArgs struct {
 	HasMin      uint64           // offset 232 (1 iff OutMin/OutMax initialized)
 	GroupMins   uintptr          // offset 240
 	GroupMaxs   uintptr          // offset 248
+	BitsetPtr   uintptr          // offset 256 (read-only semi-join bitmap)
+	BitsetBits  uint64           // offset 264 (bounds limit in bits)
+	F64Cols     [MaxCols]uintptr // offset 272 (64 B)
 }
 
 const (
@@ -184,7 +214,10 @@ const (
 	offHasMin      = 232
 	offGroupMins   = 240
 	offGroupMaxs   = 248
-	batchArgsSize  = 256
+	offBitsetPtr   = 256
+	offBitsetBits  = 264
+	offF64Cols     = 272
+	batchArgsSize  = 336
 )
 
 // Fingerprint returns a canonical 64-bit xxHash64 digest of the IR program.
@@ -229,20 +262,37 @@ func CheckBounds(p *Program, in *EvalInput) error {
 		return nil
 	}
 	needWords := (in.RowCount + 63) >> 6
+	var f64Mask uint8
+	usesBitset := false
+	for i := range p.Nodes {
+		switch p.Nodes[i].Op {
+		case OpF64ColRef:
+			f64Mask |= 1 << p.Nodes[i].Col
+		case OpBitsetLookup:
+			usesBitset = true
+		}
+	}
 	for c := range p.NumCols {
-		if len(in.Cols[c]) < in.RowCount {
+		if (f64Mask & (1 << uint8(c))) != 0 {
+			if len(in.F64Cols[c]) < in.RowCount {
+				return ErrBounds
+			}
+		} else if len(in.Cols[c]) < in.RowCount {
 			return ErrBounds
 		}
 		if len(in.ColNulls[c]) > 0 && len(in.ColNulls[c]) < needWords {
 			return ErrBounds
 		}
 	}
+	if usesBitset && in.BitsetBits > uint64(len(in.Bitset))*64 {
+		return ErrBounds
+	}
 	switch p.Sink {
 	case SinkFilterIndices:
 		if len(in.OutIndices) < in.RowCount {
 			return ErrBounds
 		}
-	case SinkGroupCodeSum:
+	case SinkGroupCodeSum, SinkGroupCodeSumF64:
 		if p.GroupCol < 0 || p.GroupCol >= p.NumCols ||
 			len(in.Cols[p.GroupCol]) < in.RowCount ||
 			len(in.GroupSums) < p.MaxGroups || len(in.GroupCounts) < p.MaxGroups {
@@ -278,4 +328,19 @@ func Ternary(op Op, a, b, c int32) Node { return Node{Op: op, A: a, B: b, C: c} 
 // uint64(a - base) < 64 && ((mask >> uint64(a - base)) & 1) != 0.
 func InBitset64(a int32, base int64, mask uint64) Node {
 	return Node{Op: OpInBitset64, A: a, B: -1, C: -1, Imm: base, Mask: mask}
+}
+
+// BitsetLookup returns a bounds-checked semi-join bitmap probe node on EvalInput.Bitset.
+func BitsetLookup(a int32) Node {
+	return Node{Op: OpBitsetLookup, A: a, B: -1, C: -1}
+}
+
+// F64ColRef returns a float64 column-load node.
+func F64ColRef(col uint8) Node {
+	return Node{Op: OpF64ColRef, Col: col, A: -1, B: -1, C: -1}
+}
+
+// F64Const returns a float64 literal node storing IEEE-754 bits in Imm.
+func F64Const(v float64) Node {
+	return Node{Op: OpF64Const, Imm: int64(math.Float64bits(v)), A: -1, B: -1, C: -1}
 }
