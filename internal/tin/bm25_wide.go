@@ -17,7 +17,9 @@ func bm25Wide(idf, avg, boost float64, tf, dl, out []float64) []float64 {
 	}
 	baseIdx := len(out)
 	out = extendN(out, total)
-	dst := out[baseIdx:]
+	dst := out[baseIdx : baseIdx+total]
+	tf = tf[:total]
+	dl = dl[:total]
 
 	k1 := archsimd.BroadcastFloat64x2(bm25K1)
 	base := archsimd.BroadcastFloat64x2(1 - bm25B)
@@ -28,10 +30,13 @@ func bm25Wide(idf, avg, boost float64, tf, dl, out []float64) []float64 {
 
 	i := 0
 	for ; i+4 <= total; i += 4 {
-		fv0 := archsimd.LoadFloat64x2(tf[i : i+2])
-		dv0 := archsimd.LoadFloat64x2(dl[i : i+2])
-		fv1 := archsimd.LoadFloat64x2(tf[i+2 : i+4])
-		dv1 := archsimd.LoadFloat64x2(dl[i+2 : i+4])
+		ptf := (*[4]float64)(tf[i : i+4])
+		pdl := (*[4]float64)(dl[i : i+4])
+		pd := (*[4]float64)(dst[i : i+4])
+		fv0 := archsimd.LoadFloat64x2Array((*[2]float64)(ptf[0:2]))
+		dv0 := archsimd.LoadFloat64x2Array((*[2]float64)(pdl[0:2]))
+		fv1 := archsimd.LoadFloat64x2Array((*[2]float64)(ptf[2:4]))
+		dv1 := archsimd.LoadFloat64x2Array((*[2]float64)(pdl[2:4]))
 
 		norm0 := base.Add(slope.Mul(dv0.Div(avgv)))
 		norm1 := base.Add(slope.Mul(dv1.Div(avgv)))
@@ -40,16 +45,16 @@ func bm25Wide(idf, avg, boost float64, tf, dl, out []float64) []float64 {
 		sc0 := boostIdfv.Mul(fv0).Mul(k1p1).Div(den0)
 		sc1 := boostIdfv.Mul(fv1).Mul(k1p1).Div(den1)
 
-		sc0.Store(dst[i : i+2])
-		sc1.Store(dst[i+2 : i+4])
+		sc0.StoreArray((*[2]float64)(pd[0:2]))
+		sc1.StoreArray((*[2]float64)(pd[2:4]))
 	}
 	for ; i+2 <= total; i += 2 {
-		fv := archsimd.LoadFloat64x2(tf[i : i+2])
-		dv := archsimd.LoadFloat64x2(dl[i : i+2])
+		fv := archsimd.LoadFloat64x2Array((*[2]float64)(tf[i : i+2]))
+		dv := archsimd.LoadFloat64x2Array((*[2]float64)(dl[i : i+2]))
 		norm := base.Add(slope.Mul(dv.Div(avgv)))
 		den := fv.Add(k1.Mul(norm))
 		sc := boostIdfv.Mul(fv).Mul(k1p1).Div(den)
-		sc.Store(dst[i : i+2])
+		sc.StoreArray((*[2]float64)(dst[i : i+2]))
 	}
 	if i < total {
 		// Odd tail: ride a stack-padded pair through identical lanes so
@@ -57,12 +62,12 @@ func bm25Wide(idf, avg, boost float64, tf, dl, out []float64) []float64 {
 		// batching.
 		var tfp, dlp, pair [2]float64
 		tfp[0], dlp[0] = tf[i], dl[i]
-		fv := archsimd.LoadFloat64x2(tfp[:])
-		dv := archsimd.LoadFloat64x2(dlp[:])
+		fv := archsimd.LoadFloat64x2Array(&tfp)
+		dv := archsimd.LoadFloat64x2Array(&dlp)
 		norm := base.Add(slope.Mul(dv.Div(avgv)))
 		den := fv.Add(k1.Mul(norm))
 		sc := boostIdfv.Mul(fv).Mul(k1p1).Div(den)
-		sc.Store(pair[:])
+		sc.StoreArray(&pair)
 		dst[i] = pair[0]
 	}
 	return out
