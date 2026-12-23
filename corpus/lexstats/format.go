@@ -373,8 +373,24 @@ func validateHeaderFields(h Header, maxBytes uint64) error {
 }
 
 func isAllZero(b []byte) bool {
-	for _, v := range b {
-		if v != 0 {
+	i := 0
+	n := len(b)
+	for ; i+32 <= n; i += 32 {
+		w := (*[32]byte)(b[i : i+32])
+		if binary.LittleEndian.Uint64(w[0:8])|
+			binary.LittleEndian.Uint64(w[8:16])|
+			binary.LittleEndian.Uint64(w[16:24])|
+			binary.LittleEndian.Uint64(w[24:32]) != 0 {
+			return false
+		}
+	}
+	for ; i+8 <= n; i += 8 {
+		if binary.LittleEndian.Uint64(b[i:i+8]) != 0 {
+			return false
+		}
+	}
+	for ; i < n; i++ {
+		if b[i] != 0 {
 			return false
 		}
 	}
