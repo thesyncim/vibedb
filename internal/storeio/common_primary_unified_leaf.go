@@ -762,12 +762,16 @@ func (b *UnifiedPrimaryLeafBuilder) planPrefix(count int) (*unifiedPrefixPlan, e
 // this exact routine after applying its changed-value deltas, preventing the
 // fast path and full planner from developing subtly different ranking rules.
 func (b *UnifiedPrimaryLeafBuilder) selectUnifiedDictionary() int {
-	if b.dictionaryID == nil {
-		b.dictionaryID = make(map[string]uint8, unifiedTokenDictLimit)
-	} else {
+	if len(b.dictionaryID) > 0 {
 		clear(b.dictionaryID)
 	}
 	b.dictionary = b.dictionary[:0]
+	if len(b.counts) == 0 {
+		return 0
+	}
+	if b.dictionaryID == nil {
+		b.dictionaryID = make(map[string]uint8, unifiedTokenDictLimit)
+	}
 	for value, n := range b.counts {
 		cost := unifiedTypedTokenCost(byteview.Bytes(value))
 		saving := n*cost - (n + 4 + len(value))
