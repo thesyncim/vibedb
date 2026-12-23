@@ -28,9 +28,27 @@ func ValidBlockLimits(columns, maxRows, maxBytes uint32) bool {
 		maxBytes <= MaxBatchBytes && uint64(columns)*uint64(maxRows) <= MaxBlockCells
 }
 
-// AppendBlock appends rows as one block of typed columns, the encoding of a
-// shard's result, and refuses a block of more than maxBytes.
+// AppendBlock appends rows as one block of typed columns, using XCB2/CSB2
+// when eligible and falling back cleanly to colwire v1 otherwise. It refuses
+// a block of more than maxBytes.
 func AppendBlock(dst []byte, rows *colwire.Rows, maxBytes uint32) ([]byte, error) {
+	start := len(dst)
+	if rows.Len() >= xcb2MinRows && rows.Columns() > 0 {
+		enc := csb2EncPool.Get().(*csb2EncState)
+		out, ok := enc.tryEncodeRows(dst, rows)
+		csb2EncPool.Put(enc)
+		if ok {
+			if uint64(len(out)-start) > uint64(maxBytes) {
+				return out[:start], ErrBlockLimit
+			}
+			return out, nil
+		}
+		dst = out[:start]
+	}
+	return appendLegacyBlock(dst, rows, maxBytes)
+}
+
+func appendLegacyBlock(dst []byte, rows *colwire.Rows, maxBytes uint32) ([]byte, error) {
 	w := writers.Get().(*colwire.StreamWriter)
 	defer putWriter(w)
 	start := len(dst)
@@ -61,6 +79,9 @@ func putWriter(w *colwire.StreamWriter) {
 // ReadBlock reads a batch's block of columns columns into rows. The cells
 // borrow batch.Data, and decoder until it is used again or detached.
 func ReadBlock(decoder *colwire.Decoder, rows *colwire.Rows, batch *Batch, columns int) error {
+	if isXCB2(batch.Data) {
+		return readXCB2(rows, batch, columns, nil)
+	}
 	err := decoder.DecodeRows(rows, batch.Data, colwire.DecodeLimits{
 		Columns: columns, Rows: int(batch.Rows), Cells: int(MaxBlockCells), Bytes: maxDecodedBlock,
 	})
@@ -109,20 +130,84 @@ func Fit(rows *colwire.Rows, from int, maxRows, maxBytes uint32) int {
 // for the encoder to choose how a column holds its strings.
 const heldRows = 256
 
-// block collects the rows of one partition until they are sent: the first few
-// as cells, whose texts are copied into arena, and all of them encoded once
-// they are heldRows.
+// block collects the rows of one partition until they are sent. Homogeneous
+// CSB2-eligible blocks stage rows in pointer-free noscan column buffers and
+// encode directly via CSB2; incompatible blocks fall back seamlessly to
+// colwire v1 held cells and StreamWriter.
 type block struct {
-	held   colwire.Rows
-	arena  []byte
-	writer *colwire.StreamWriter // nil while every row is held
-	rows   int
-	size   int // bounds the encoded rows
+	stage     []csb2ColStage // pointer-free noscan column buffers
+	staging   bool           // true while all rows live in stage
+	stageDead bool           // true once a cell disqualified this block from CSB2
+	held      colwire.Rows
+	arena     []byte
+	writer    *colwire.StreamWriter // nil while every row is staged or held
+	rows      int
+	size      int // bounds the encoded rows
 }
 
-// add copies rows. Every block of a producer shares dst: only finish writes to
-// it, and only one block is finished at a time.
-func (b *block) add(dst []byte, rows *colwire.Rows) error {
+// addIndexed appends rows[positions] directly into pointer-free staging when
+// eligible, falling back cleanly to held/StreamWriter if any cell is incompatible.
+func (b *block) addIndexed(dst []byte, rows *colwire.Rows, positions []int32, part *colwire.Rows) error {
+	if len(positions) == 0 {
+		return nil
+	}
+	if b.writer == nil && !b.stageDead {
+		wasEmpty := b.rows == 0
+		if wasEmpty {
+			b.staging = true
+		}
+		if b.staging {
+			if len(b.stage) == 0 {
+				b.stage = make([]csb2ColStage, rows.Columns())
+			}
+			// Save stage lengths in case a column fails mid-append.
+			ok := true
+			prevRows := b.rows
+			for c := range b.stage {
+				if !b.stage[c].appendCells(rows.Column(c), positions, wasEmpty) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				b.rows += len(positions)
+				return nil
+			}
+			// Roll back partial append on the failing column and earlier columns.
+			for c := range b.stage {
+				st := &b.stage[c]
+				if len(st.ints) > prevRows {
+					st.ints = st.ints[:prevRows]
+				}
+				if len(st.ends) > prevRows {
+					st.ends = st.ends[:prevRows]
+					if prevRows == 0 {
+						st.bytes = st.bytes[:0]
+					} else {
+						st.bytes = st.bytes[:st.ends[prevRows-1]]
+					}
+				}
+			}
+			// Materialize previously staged rows into held and switch to legacy path.
+			if prevRows > 0 {
+				var err error
+				b.arena, err = materializeStageToHeld(b.stage, prevRows, &b.held, b.arena[:0])
+				if err != nil {
+					return err
+				}
+			}
+			for c := range b.stage {
+				b.stage[c].reset()
+			}
+			b.staging = false
+			b.stageDead = true
+		}
+	}
+	part.Gather(rows, positions)
+	return b.addLegacy(dst, part)
+}
+
+func (b *block) addLegacy(dst []byte, rows *colwire.Rows) error {
 	b.rows += rows.Len()
 	if b.writer == nil {
 		if b.held.Len()+rows.Len() < heldRows {
@@ -149,7 +234,24 @@ func (b *block) release() {
 }
 
 // finish returns the encoded block.
-func (b *block) finish(dst []byte) ([]byte, error) {
+func (b *block) finish(dst []byte, csb2 *csb2EncState) ([]byte, error) {
+	if b.staging {
+		if b.rows >= xcb2MinRows && csb2 != nil {
+			if out, ok := csb2.encodeStages(dst, b.stage, b.rows); ok {
+				return out, nil
+			}
+		}
+		// Small block (< xcb2MinRows) or CSB2 encode decline: materialize once to legacy.
+		var err error
+		b.arena, err = materializeStageToHeld(b.stage, b.rows, &b.held, b.arena[:0])
+		if err != nil {
+			return nil, err
+		}
+		for c := range b.stage {
+			b.stage[c].reset()
+		}
+		b.staging = false
+	}
 	if b.writer == nil {
 		b.open(dst)
 		if err := b.writer.EncodeRows(&b.held); err != nil {
@@ -165,5 +267,10 @@ func (b *block) reset(columns int) {
 		putWriter(b.writer)
 		b.writer = nil
 	}
+	for c := range b.stage {
+		b.stage[c].reset()
+	}
+	b.staging = false
+	b.stageDead = false
 	b.rows, b.size = 0, colwire.EmptyBound(columns)
 }
