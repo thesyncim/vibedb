@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"math/bits"
+	"slices"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/hnsw"
@@ -314,12 +315,32 @@ func PlanMultiModal(spec MultiModalQuerySpec, params MultiModalCostParams) Multi
 
 	frontier, graphEdges := estimateGraphFrontier(spec)
 
-	// Cost 1: Exact BSI1/Roaring pre-filter -> RaBitQ-ex subset selection.
-	// Dominates ultra-selective regimes (0.1%, 5%) where scoring/selecting only
-	// relCount docs avoids IVF post-filter waste and guarantees 100% filtered recall.
+	// Cost 1: Exact BSI1/Roaring pre-filter -> RaBitQ-ex sparse block-skipping
+	// FastScan (TopKSubsetInto / TopKBitsetInto, #1515). Empty 16-vector blocks
+	// and empty 64-vector bitset words are skipped with zero LUT calls, so
+	// selective regimes (0.1%, 1%, 5%) touch only a fraction of the corpus while
+	// guaranteeing 100% filtered recall.
 	costBSIPre := math.Inf(1)
 	if spec.HasVector {
-		blockCost := n * params.RaBitQBlockVecCost
+		numBlocks := math.Ceil(n / 16.0)
+		touchedBlocks := numBlocks
+		if spec.HasRelFilter && relSel < 1.0 {
+			if relCount <= 0 {
+				touchedBlocks = 0
+			} else {
+				// Exact (1 - relSel)^16 in 4 multiplications (~10x faster than math.Pow).
+				p := 1.0 - relSel
+				p *= p
+				p *= p
+				p *= p
+				p *= p
+				touchedBlocks = numBlocks * (1.0 - p)
+				if touchedBlocks > relCount {
+					touchedBlocks = relCount
+				}
+			}
+		}
+		blockCost := touchedBlocks * 16.0 * params.RaBitQBlockVecCost
 		preFilterDecode := 0.0
 		if spec.HasRelFilter {
 			preFilterDecode = relCount * params.BSIPreFilterRowCost
@@ -493,20 +514,23 @@ type MultiModalExecutor struct {
 // to ExecuteInto and ExecuteForcedInto execute with 0 B/op, 0 allocs/op across
 // all four physical strategies.
 type MultiModalScratch struct {
-	rbqQuery    hnsw.RaBitQExQuery
-	rbqDists    []float32
-	ivfScratch  hnsw.IVFRaBitQExScratch
-	ivfOut      []hnsw.SearchResult
-	fusionSc    *hybrid.FilteredFusionScratch
-	graphSc     vgraph.TraverseScratch
-	graphNodes  []uint32
-	roaringIDs  []uint32
-	filterWords []uint64
-	activeWords []uint64
-	hasFastW    bool
-	bm25Scratch pgfts.BP128Scratch
-	bm25Hits    []pgfts.BM25Hit
-	out         []hybrid.Hit
+	rbqQuery      hnsw.RaBitQExQuery
+	rbqDists      []float32
+	topIDs        []int
+	topDists      []float32
+	ivfScratch    hnsw.IVFRaBitQExScratch
+	ivfOut        []hnsw.SearchResult
+	fusionSc      *hybrid.FilteredFusionScratch
+	graphSc       vgraph.TraverseScratch
+	graphNodes    []uint32
+	graphFiltered []uint32
+	roaringIDs    []uint32
+	filterWords   []uint64
+	activeWords   []uint64
+	hasFastW      bool
+	bm25Scratch   pgfts.BP128Scratch
+	bm25Hits      []pgfts.BM25Hit
+	out           []hybrid.Hit
 
 	activeFilter hybrid.DocFilter
 	filterFn     func(docID uint64) bool
@@ -518,14 +542,17 @@ type MultiModalScratch struct {
 // warm heap allocations across all 4 physical strategies.
 func NewMultiModalScratch() *MultiModalScratch {
 	sc := &MultiModalScratch{
-		rbqDists:    make([]float32, 0, 1024),
-		ivfOut:      make([]hnsw.SearchResult, 0, 128),
-		fusionSc:    hybrid.NewFilteredFusionScratch(),
-		graphNodes:  make([]uint32, 0, 256),
-		roaringIDs:  make([]uint32, 0, 512),
-		filterWords: make([]uint64, 0, 256),
-		bm25Hits:    make([]pgfts.BM25Hit, 0, 256),
-		out:         make([]hybrid.Hit, 0, 128),
+		rbqDists:      make([]float32, 0, 1024),
+		topIDs:        make([]int, 0, 128),
+		topDists:      make([]float32, 0, 128),
+		ivfOut:        make([]hnsw.SearchResult, 0, 128),
+		fusionSc:      hybrid.NewFilteredFusionScratch(),
+		graphNodes:    make([]uint32, 0, 256),
+		graphFiltered: make([]uint32, 0, 256),
+		roaringIDs:    make([]uint32, 0, 512),
+		filterWords:   make([]uint64, 0, 256),
+		bm25Hits:      make([]pgfts.BM25Hit, 0, 256),
+		out:           make([]hybrid.Hit, 0, 128),
 	}
 	sc.filterFn = sc.allowActive
 	return sc
@@ -564,7 +591,7 @@ func (sc *MultiModalScratch) allowActive(docID uint64) bool {
 
 const mmFlatFilterMaxWords = 4096 // 32 KiB -> up to 262,144 docs
 
-func (sc *MultiModalScratch) prepareFilter(f hybrid.DocFilter) (empty bool) {
+func (sc *MultiModalScratch) prepareFilter(f hybrid.DocFilter, needBitset bool) (empty bool) {
 	sc.activeFilter = f
 	sc.activeWords = nil
 	sc.hasFastW = false
@@ -576,6 +603,11 @@ func (sc *MultiModalScratch) prepareFilter(f hybrid.DocFilter) (empty bool) {
 		sc.roaringIDs = ids
 		if len(ids) == 0 {
 			return true
+		}
+		if !needBitset && f.DocBitset == nil && f.FilterSet == nil {
+			// Pure Roaring path feeds sorted roaringIDs directly into
+			// RaBitQExStore.TopKSubsetInto without scattering into filterWords.
+			return false
 		}
 		maxID := uint64(ids[len(ids)-1])
 		if maxID < uint64(mmFlatFilterMaxWords)<<6 {
@@ -607,6 +639,15 @@ func (sc *MultiModalScratch) prepareFilter(f hybrid.DocFilter) (empty bool) {
 						sc.filterWords[i] = 0
 					}
 				}
+				if rem := f.FilterSet.MaxOrd() & 63; rem != 0 {
+					lastW := int(f.FilterSet.MaxOrd() >> 6)
+					if lastW < nWords {
+						sc.filterWords[lastW] &= (uint64(1) << rem) - 1
+						clear(sc.filterWords[lastW+1:])
+					}
+				} else if maxW := int(f.FilterSet.MaxOrd() >> 6); maxW < nWords {
+					clear(sc.filterWords[maxW:])
+				}
 			}
 			var any uint64
 			for _, w := range sc.filterWords {
@@ -622,6 +663,74 @@ func (sc *MultiModalScratch) prepareFilter(f hybrid.DocFilter) (empty bool) {
 	}
 	if f.DocBitset != nil && f.FilterSet == nil {
 		sc.activeWords = f.DocBitset
+		sc.hasFastW = true
+		return false
+	}
+	if f.FilterSet != nil && f.DocBitset == nil {
+		fsW := f.FilterSet.Words()
+		maxOrd := uint64(f.FilterSet.MaxOrd())
+		nWords := len(fsW)
+		if maxOrd == 0 {
+			return true
+		}
+		needW := int((maxOrd + 63) >> 6)
+		if needW < nWords {
+			nWords = needW
+		}
+		if cap(sc.filterWords) < nWords {
+			sc.filterWords = make([]uint64, nWords)
+		} else {
+			sc.filterWords = sc.filterWords[:nWords]
+		}
+		copy(sc.filterWords, fsW[:nWords])
+		if rem := maxOrd & 63; rem != 0 && uint64(nWords)<<6 > maxOrd {
+			sc.filterWords[nWords-1] &= (uint64(1) << rem) - 1
+		}
+		var any uint64
+		for _, w := range sc.filterWords {
+			any |= w
+		}
+		if any == 0 {
+			return true
+		}
+		sc.activeWords = sc.filterWords
+		sc.hasFastW = true
+		return false
+	}
+	if f.FilterSet != nil && f.DocBitset != nil {
+		fsW := f.FilterSet.Words()
+		maxOrd := uint64(f.FilterSet.MaxOrd())
+		nWords := len(fsW)
+		if maxW := int((maxOrd + 63) >> 6); maxW < nWords {
+			nWords = maxW
+		}
+		if len(f.DocBitset) < nWords {
+			nWords = len(f.DocBitset)
+		}
+		if nWords == 0 {
+			return true
+		}
+		if cap(sc.filterWords) < nWords {
+			sc.filterWords = make([]uint64, nWords)
+		} else {
+			sc.filterWords = sc.filterWords[:nWords]
+		}
+		var any uint64
+		for i := range nWords {
+			w := fsW[i] & f.DocBitset[i]
+			sc.filterWords[i] = w
+			any |= w
+		}
+		if rem := maxOrd & 63; rem != 0 && uint64(nWords)<<6 > maxOrd {
+			sc.filterWords[nWords-1] &= (uint64(1) << rem) - 1
+			if nWords == 1 && sc.filterWords[0] == 0 {
+				return true
+			}
+		}
+		if any == 0 {
+			return true
+		}
+		sc.activeWords = sc.filterWords
 		sc.hasFastW = true
 		return false
 	}
@@ -768,7 +877,8 @@ func (e *MultiModalExecutor) ExecuteForcedInto(strategy MultiModalStrategy, q *M
 		return sc.out, nil
 	}
 
-	empty := sc.prepareFilter(q.Filter)
+	needBitset := strategy != MMPlanBSIPreFilterRaBitQ
+	empty := sc.prepareFilter(q.Filter, needBitset)
 	defer func() {
 		sc.activeFilter = hybrid.DocFilter{}
 		sc.activeWords = nil
@@ -792,6 +902,23 @@ func (e *MultiModalExecutor) ExecuteForcedInto(strategy MultiModalStrategy, q *M
 	}
 }
 
+func (e *MultiModalExecutor) writeTopKOut(sc *MultiModalScratch, topIDs []int, topDists []float32) []hybrid.Hit {
+	sc.topIDs = topIDs
+	sc.topDists = topDists
+	n := len(topIDs)
+	out := sc.out[:0]
+	if cap(out) < n {
+		out = make([]hybrid.Hit, n)
+	} else {
+		out = out[:n]
+	}
+	for i := range n {
+		out[i] = hybrid.Hit{DocID: uint64(topIDs[i]), Score: -topDists[i]}
+	}
+	sc.out = out
+	return out
+}
+
 func (e *MultiModalExecutor) execBSIPreFilterRaBitQ(q *MultiModalQuery, sc *MultiModalScratch) ([]hybrid.Hit, error) {
 	if e.RaBitQ == nil || len(q.Dense) == 0 {
 		return nil, ErrNoMultiModalEngine
@@ -799,43 +926,29 @@ func (e *MultiModalExecutor) execBSIPreFilterRaBitQ(q *MultiModalQuery, sc *Mult
 	if err := e.RaBitQ.PrepareQueryInto(&sc.rbqQuery, q.Dense); err != nil {
 		return nil, err
 	}
+
+	// Sparse 16-vector block-skipping FastScan (#1515):
+	// 1) Pure sorted Roaring ID list -> TopKSubsetInto (zero bitset scatter).
+	if q.Filter.Roaring != nil && len(sc.roaringIDs) > 0 && q.Filter.FilterSet == nil && q.Filter.DocBitset == nil {
+		topIDs, topDists := e.RaBitQ.TopKSubsetInto(&sc.rbqQuery, sc.roaringIDs, q.TopK, sc.topIDs[:0], sc.topDists[:0])
+		return e.writeTopKOut(sc, topIDs, topDists), nil
+	}
+	// 2) DocBitset, FilterSet, or intersected bitmap -> TopKBitsetInto (skips empty words & blocks).
+	if sc.hasFastW {
+		topIDs, topDists := e.RaBitQ.TopKBitsetInto(&sc.rbqQuery, sc.activeWords, q.TopK, sc.topIDs[:0], sc.topDists[:0])
+		return e.writeTopKOut(sc, topIDs, topDists), nil
+	}
+	// 3) Unfiltered -> native TopKInto.
+	if !q.Filter.HasAny() {
+		topIDs, topDists := e.RaBitQ.TopKInto(&sc.rbqQuery, q.TopK, sc.topIDs[:0], sc.topDists[:0])
+		return e.writeTopKOut(sc, topIDs, topDists), nil
+	}
+	// 4) Fallback for oversized sparse Roaring intersected with another filter.
 	dists := e.RaBitQ.BatchDistancesInto(sc.rbqDists, &sc.rbqQuery)
 	sc.rbqDists = dists
 	out := sc.out[:0]
-
-	if q.Filter.Roaring != nil && len(sc.roaringIDs) > 0 && q.Filter.FilterSet == nil && q.Filter.DocBitset == nil {
-		for _, id32 := range sc.roaringIDs {
-			id := int(id32)
-			if id >= len(dists) {
-				break
-			}
-			out = mmInsertTopK(out, q.TopK, hybrid.Hit{DocID: uint64(id), Score: -dists[id]})
-		}
-		sc.out = out
-		return out, nil
-	}
-	if sc.hasFastW {
-		for wi, w := range sc.activeWords {
-			base := wi << 6
-			if base >= len(dists) {
-				break
-			}
-			for w != 0 {
-				tz := bits.TrailingZeros64(w)
-				w &= w - 1
-				id := base + tz
-				if id >= len(dists) {
-					break
-				}
-				out = mmInsertTopK(out, q.TopK, hybrid.Hit{DocID: uint64(id), Score: -dists[id]})
-			}
-		}
-		sc.out = out
-		return out, nil
-	}
-	hasFilter := q.Filter.HasAny()
 	for id, d := range dists {
-		if hasFilter && !q.Filter.Allows(uint64(id)) {
+		if !q.Filter.Allows(uint64(id)) {
 			continue
 		}
 		out = mmInsertTopK(out, q.TopK, hybrid.Hit{DocID: uint64(id), Score: -d})
@@ -937,20 +1050,25 @@ func (e *MultiModalExecutor) execGraphFirst(q *MultiModalQuery, sc *MultiModalSc
 		if err := e.RaBitQ.PrepareQueryInto(&sc.rbqQuery, q.Dense); err != nil {
 			return nil, err
 		}
-		dists := e.RaBitQ.BatchDistancesInto(sc.rbqDists, &sc.rbqQuery)
-		sc.rbqDists = dists
+		nVec := uint32(e.RaBitQ.Len())
+		filtered := sc.graphFiltered[:0]
 		for _, nid := range nodes {
-			id := uint64(nid)
-			if int(id) >= len(dists) {
+			if nid >= nVec {
 				continue
 			}
-			if hasFilter && !sc.allowActive(id) {
+			if hasFilter && !sc.allowActive(uint64(nid)) {
 				continue
 			}
-			out = mmInsertTopK(out, q.TopK, hybrid.Hit{DocID: id, Score: -dists[id]})
+			filtered = append(filtered, nid)
 		}
-		sc.out = out
-		return out, nil
+		sc.graphFiltered = filtered
+		if len(filtered) == 0 {
+			return sc.out, nil
+		}
+		// TraverseTypedInto returns BFS order; sort ascending for TopKSubsetInto.
+		slices.Sort(filtered)
+		topIDs, topDists := e.RaBitQ.TopKSubsetInto(&sc.rbqQuery, filtered, q.TopK, sc.topIDs[:0], sc.topDists[:0])
+		return e.writeTopKOut(sc, topIDs, topDists), nil
 	}
 
 	if e.BM25 != nil && q.BM25Query != nil {
@@ -959,6 +1077,7 @@ func (e *MultiModalExecutor) execGraphFirst(q *MultiModalQuery, sc *MultiModalSc
 			return nil, err
 		}
 		sc.bm25Hits = raw
+		slices.Sort(nodes)
 		for _, h := range raw {
 			id := uint64(h.DocID)
 			if hasFilter && !sc.allowActive(id) {
