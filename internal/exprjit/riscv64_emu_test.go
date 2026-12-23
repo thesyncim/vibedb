@@ -162,6 +162,8 @@ func runRISCV64Emu(words []uint32, m *emuMem) error {
 				take = a != b
 			case 4:
 				take = int64(a) < int64(b)
+			case 5:
+				take = int64(a) >= int64(b)
 			case 7:
 				take = a >= b
 			default:
@@ -286,6 +288,60 @@ func TestRISCV64VerifierNegativeSecurity(t *testing.T) {
 	for _, tc := range cases {
 		if err := VerifyRISCV64Code(tc.words); err == nil {
 			t.Errorf("VerifyRISCV64Code(%s) unexpectedly accepted %x", tc.name, tc.words)
+		}
+	}
+}
+
+func TestRISCV64NoNullAllSinksAndTails(t *testing.T) {
+	cols := [MaxCols][]int64{}
+	cols[0] = []int64{math.MinInt64, -10, -1, 0, 1, 2, 3, 7, 15, 42, math.MaxInt64, 9, 11}
+	cols[1] = []int64{0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0}
+	sinks := []struct {
+		name string
+		p    *Program
+	}{
+		{"count", &Program{NumCols: 1, Nodes: []Node{{Op: OpColRef, Col: 0}, {Op: OpConstI64, Imm: 0}, {Op: OpGe, A: 0, B: 1}}, FilterNode: 2, ValueNode: -1, Sink: SinkCount}},
+		{"sum", &Program{NumCols: 1, Nodes: []Node{{Op: OpColRef, Col: 0}, {Op: OpConstI64, Imm: -1}, {Op: OpGt, A: 0, B: 1}}, FilterNode: 2, ValueNode: 0, Sink: SinkSumI64}},
+		{"minmaxsumcnt", &Program{NumCols: 1, Nodes: []Node{{Op: OpColRef, Col: 0}}, FilterNode: -1, ValueNode: 0, Sink: SinkMinMaxSumCount}},
+		{"filter_indices", &Program{NumCols: 1, Nodes: []Node{{Op: OpColRef, Col: 0}, {Op: OpConstI64, Imm: 0}, {Op: OpGt, A: 0, B: 1}}, FilterNode: 2, ValueNode: -1, Sink: SinkFilterIndices}},
+		{"group_sum", &Program{NumCols: 2, Nodes: []Node{{Op: OpColRef, Col: 0}}, FilterNode: -1, ValueNode: 0, GroupCol: 1, MaxGroups: 4, Sink: SinkGroupCodeSum}},
+		{"group_minmax", &Program{NumCols: 2, Nodes: []Node{{Op: OpColRef, Col: 0}}, FilterNode: -1, ValueNode: 0, GroupCol: 1, MaxGroups: 4, Sink: SinkGroupMinMaxSumCount}},
+	}
+	for _, sc := range sinks {
+		vp, err := VerifyIR(sc.p)
+		if err != nil {
+			t.Fatalf("%s VerifyIR: %v", sc.name, err)
+		}
+		words, _, err := EmitRISCV64NoNull(vp)
+		if err != nil {
+			t.Fatalf("%s EmitRISCV64NoNull: %v", sc.name, err)
+		}
+		for _, n := range []int{0, 1, 2, 3, 4, 5, 7, 8, 9, len(cols[0])} {
+			inA := EvalInput{RowCount: n, RowBase: 5, Cols: cols, OutIndices: make([]uint32, n), GroupSums: make([]int64, 4), GroupCounts: make([]uint64, 4), GroupMins: make([]int64, 4), GroupMaxs: make([]int64, 4)}
+			inB := EvalInput{RowCount: n, RowBase: 5, Cols: cols, OutIndices: make([]uint32, n), GroupSums: make([]int64, 4), GroupCounts: make([]uint64, 4), GroupMins: make([]int64, 4), GroupMaxs: make([]int64, 4)}
+			var want, got EvalResult
+			if err := EvalInterpreted(sc.p, &inA, &want); err != nil {
+				t.Fatalf("%s n=%d interp: %v", sc.name, n, err)
+			}
+			mem := newEmuMem(sc.p, &inB, &got)
+			if err := runRISCV64Emu(words, mem); err != nil {
+				t.Fatalf("%s n=%d emu: %v", sc.name, n, err)
+			}
+			mem.syncResult(&got)
+			if got != want {
+				t.Fatalf("%s n=%d got=%+v want=%+v", sc.name, n, got, want)
+			}
+			if sc.p.Sink == SinkFilterIndices && !slices.Equal(inA.OutIndices[:want.Count], inB.OutIndices[:got.Count]) {
+				t.Fatalf("%s n=%d OutIndices mismatch", sc.name, n)
+			}
+			if (sc.p.Sink == SinkGroupCodeSum || sc.p.Sink == SinkGroupMinMaxSumCount) &&
+				(!slices.Equal(inA.GroupSums, inB.GroupSums) || !slices.Equal(inA.GroupCounts, inB.GroupCounts)) {
+				t.Fatalf("%s n=%d GroupSums/Counts mismatch", sc.name, n)
+			}
+			if sc.p.Sink == SinkGroupMinMaxSumCount &&
+				(!slices.Equal(inA.GroupMins, inB.GroupMins) || !slices.Equal(inA.GroupMaxs, inB.GroupMaxs)) {
+				t.Fatalf("%s n=%d GroupMins/Maxs mismatch", sc.name, n)
+			}
 		}
 	}
 }

@@ -183,14 +183,22 @@ func (fl x64Flags) eval(cond uint8) bool {
 
 func runAMD64Emu(code []byte, m *emuMem) error {
 	var regs [16]uint64
+	var ymms [16][4]uint64
 	regs[x64RDI] = emuArgsBase
 	var fl x64Flags
+	ymmDirty := false
 	pc := 0
 	steps := 0
 	const maxSteps = 2_000_000
 	checkAllowed := func(r uint8) error {
 		if !x64AllowedReg(r) {
 			return fmt.Errorf("sandbox trap: touched forbidden register R%d at pc=%d", r, pc)
+		}
+		return nil
+	}
+	checkYMM := func(r uint8) error {
+		if r > 7 {
+			return fmt.Errorf("sandbox trap: touched forbidden YMM%d at pc=%d", r, pc)
 		}
 		return nil
 	}
@@ -204,7 +212,202 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 		}
 		b0 := code[pc]
 		if b0 == 0xC3 {
+			if ymmDirty {
+				return fmt.Errorf("sandbox trap: RET reached without VZEROUPPER while YMM upper lanes dirty at pc=%d", pc)
+			}
 			return nil
+		}
+		// VEX2: VZEROUPPER (C5 F8 77)
+		if b0 == 0xC5 {
+			if pc+3 > len(code) || code[pc+1] != x64VZeroUpperB1 || code[pc+2] != x64VZeroUpperB2 {
+				return fmt.Errorf("unexpected VEX2 instruction at pc=%d", pc)
+			}
+			for r := range 16 {
+				ymms[r][2], ymms[r][3] = 0, 0
+			}
+			ymmDirty = false
+			pc += 3
+			continue
+		}
+		// VEX3 AVX2
+		if b0 == 0xC4 {
+			b1, b2, op, modrm := code[pc+1], code[pc+2], code[pc+3], code[pc+4]
+			rexR := ((^b1) >> 7) & 1
+			rexX := ((^b1) >> 6) & 1
+			rexB := ((^b1) >> 5) & 1
+			mmmmm := b1 & 0x1F
+			w := (b2 >> 7) & 1
+			vvvv := ((^b2) >> 3) & 0x0F
+			l := (b2 >> 2) & 1
+			pp := b2 & 3
+			reg := (rexR << 3) | ((modrm >> 3) & 7)
+			rm := (rexB << 3) | (modrm & 7)
+			nextPC := pc + 5
+
+			switch {
+			case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPPF3 && op == 0x6F: // VMOVDQU ymm, [base+idx*8]
+				sib := code[pc+5]
+				nextPC = pc + 6
+				idx := (rexX << 3) | ((sib >> 3) & 7)
+				base := (rexB << 3) | (sib & 7)
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				if err := checkAllowed(base); err != nil {
+					return err
+				}
+				if err := checkAllowed(idx); err != nil {
+					return err
+				}
+				addr := regs[base] + (regs[idx] << (sib >> 6))
+				for lane := range 4 {
+					val, err := m.readU64(addr + uint64(lane)*8)
+					if err != nil {
+						return err
+					}
+					ymms[reg][lane] = val
+				}
+				ymmDirty = true
+			case mmmmm == vexMap0F && w == 1 && l == 0 && pp == vexPP66 && op == 0x6E: // VMOVQ xmm, r64
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				if err := checkAllowed(rm); err != nil {
+					return err
+				}
+				ymms[reg] = [4]uint64{regs[rm], 0, 0, 0}
+			case mmmmm == vexMap0F && w == 1 && l == 0 && pp == vexPP66 && op == 0x7E: // VMOVQ r64, xmm
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				if err := checkAllowed(rm); err != nil {
+					return err
+				}
+				regs[rm] = ymms[reg][0]
+			case mmmmm == vexMap0F38 && w == 0 && l == 1 && pp == vexPP66 && op == 0x59: // VPBROADCASTQ ymm, xmm
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				if err := checkYMM(rm); err != nil {
+					return err
+				}
+				val := ymms[rm][0]
+				ymms[reg] = [4]uint64{val, val, val, val}
+				ymmDirty = true
+			case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66: // VPADDQ/VPSUBQ/VPAND/VPOR/VPXOR
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				if err := checkYMM(vvvv); err != nil {
+					return err
+				}
+				if err := checkYMM(rm); err != nil {
+					return err
+				}
+				for lane := range 4 {
+					a, b := ymms[vvvv][lane], ymms[rm][lane]
+					switch op {
+					case 0xD4:
+						ymms[reg][lane] = a + b
+					case 0xFB:
+						ymms[reg][lane] = a - b
+					case 0xDB:
+						ymms[reg][lane] = a & b
+					case 0xEB:
+						ymms[reg][lane] = a | b
+					case 0xEF:
+						ymms[reg][lane] = a ^ b
+					default:
+						return fmt.Errorf("unsupported AVX2 0F op %#x", op)
+					}
+				}
+				ymmDirty = true
+			case mmmmm == vexMap0F38 && w == 0 && l == 1 && pp == vexPP66 && (op == 0x29 || op == 0x37): // VPCMPEQQ / VPCMPGTQ
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				if err := checkYMM(vvvv); err != nil {
+					return err
+				}
+				if err := checkYMM(rm); err != nil {
+					return err
+				}
+				for lane := range 4 {
+					a, b := ymms[vvvv][lane], ymms[rm][lane]
+					match := false
+					if op == 0x29 {
+						match = a == b
+					} else {
+						match = int64(a) > int64(b)
+					}
+					if match {
+						ymms[reg][lane] = ^uint64(0)
+					} else {
+						ymms[reg][lane] = 0
+					}
+				}
+				ymmDirty = true
+			case mmmmm == vexMap0F3A && w == 0 && l == 1 && pp == vexPP66 && op == 0x4C: // VPBLENDVB
+				imm := code[pc+5]
+				nextPC = pc + 6
+				maskReg := imm >> 4
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				if err := checkYMM(vvvv); err != nil {
+					return err
+				}
+				if err := checkYMM(rm); err != nil {
+					return err
+				}
+				if err := checkYMM(maskReg); err != nil {
+					return err
+				}
+				for lane := range 4 {
+					var out uint64
+					a, b, mk := ymms[vvvv][lane], ymms[rm][lane], ymms[maskReg][lane]
+					for bi := range 8 {
+						sh := uint(bi * 8)
+						if ((mk >> sh) & 0x80) != 0 {
+							out |= ((b >> sh) & 0xFF) << sh
+						} else {
+							out |= ((a >> sh) & 0xFF) << sh
+						}
+					}
+					ymms[reg][lane] = out
+				}
+				ymmDirty = true
+			case mmmmm == vexMap0F3A && w == 0 && l == 1 && pp == vexPP66 && op == 0x39: // VEXTRACTI128
+				imm := code[pc+5]
+				nextPC = pc + 6
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				if err := checkYMM(rm); err != nil {
+					return err
+				}
+				if imm == 0 {
+					ymms[rm] = [4]uint64{ymms[reg][0], ymms[reg][1], 0, 0}
+				} else {
+					ymms[rm] = [4]uint64{ymms[reg][2], ymms[reg][3], 0, 0}
+				}
+				ymmDirty = true
+			case mmmmm == vexMap0F && w == 0 && l == 0 && pp == vexPP66 && op == 0x6D: // VPUNPCKHQDQ xmm
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				if err := checkYMM(vvvv); err != nil {
+					return err
+				}
+				if err := checkYMM(rm); err != nil {
+					return err
+				}
+				ymms[reg] = [4]uint64{ymms[vvvv][1], ymms[rm][1], 0, 0}
+			default:
+				return fmt.Errorf("unsupported VEX3 map=%d w=%d l=%d pp=%d op=%#x at pc=%d", mmmmm, w, l, pp, op, pc)
+			}
+			pc = nextPC
+			continue
 		}
 		if b0 == 0xE9 {
 			rel := int32(binary.LittleEndian.Uint32(code[pc+1 : pc+5]))
