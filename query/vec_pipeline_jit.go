@@ -36,22 +36,29 @@ type VecPipelineJITResult struct {
 	OutIndices    []uint32
 	GroupSums     []int64
 	GroupCounts   []uint64
+	GroupMins     []int64
+	GroupMaxs     []int64
 	UsedNativeJIT bool
 }
 
 type vecJITLowerer struct {
-	schema  VecPipelineSchema
-	nodes   []exprjit.Node
-	colMap  [exprjit.MaxCols]int // jitSlot -> UVecBatch colIdx
-	colSlot map[int]uint8        // UVecBatch colIdx -> jitSlot
-	numCols int
+	schema   VecPipelineSchema
+	nodes    []exprjit.Node
+	colMap   [exprjit.MaxCols]int   // jitSlot -> UVecBatch colIdx
+	colNodes [exprjit.MaxCols]int32 // jitSlot -> cached OpColRef node index (-1 if none)
+	colSlot  map[int]uint8          // UVecBatch colIdx -> jitSlot
+	numCols  int
 }
 
 func newVecJITLowerer(schema VecPipelineSchema) *vecJITLowerer {
-	return &vecJITLowerer{
+	l := &vecJITLowerer{
 		schema:  schema,
 		colSlot: make(map[int]uint8, exprjit.MaxCols),
 	}
+	for i := range l.colNodes {
+		l.colNodes[i] = -1
+	}
+	return l
 }
 
 func (l *vecJITLowerer) addNode(n exprjit.Node) (int32, bool) {
@@ -83,7 +90,14 @@ func (l *vecJITLowerer) colRef(name string) (int32, uint8, bool) {
 		l.colSlot[col.ColIdx] = slot
 		l.numCols++
 	}
+	// Reuse existing OpColRef node so DAGs stay compact for ARM64 NEON (<= 6 nodes).
+	if l.colNodes[slot] >= 0 {
+		return l.colNodes[slot], slot, true
+	}
 	idx, ok := l.addNode(exprjit.ColRef(slot))
+	if ok {
+		l.colNodes[slot] = idx
+	}
 	return idx, slot, ok
 }
 
@@ -189,6 +203,28 @@ func (l *vecJITLowerer) lowerExpr(e *sqlast.Expr) (int32, bool) {
 		}
 		return acc, true
 
+	case sqlast.ExprIsNull:
+		a, _, ok := l.pathRef(e.Path)
+		if !ok {
+			return 0, false
+		}
+		jop := exprjit.OpIsNull
+		if e.Negated {
+			jop = exprjit.OpIsNotNull
+		}
+		return l.addNode(exprjit.Unary(jop, a))
+
+	case sqlast.ExprScalarIsNull:
+		a, ok := l.lowerScalar(e.ScalarLeft)
+		if !ok {
+			return 0, false
+		}
+		jop := exprjit.OpIsNull
+		if e.Negated {
+			jop = exprjit.OpIsNotNull
+		}
+		return l.addNode(exprjit.Unary(jop, a))
+
 	case sqlast.ExprCompare:
 		jop, ok := sqlCmpToJITOp(e.Op)
 		if !ok {
@@ -214,6 +250,10 @@ func (l *vecJITLowerer) lowerExpr(e *sqlast.Expr) (int32, bool) {
 		if !ok {
 			return 0, false
 		}
+		// Normalize (a < b) to (b > a) so eligible DAGs hit the ARM64 NEON CMGT.2D loop.
+		if jop == exprjit.OpLt {
+			return l.addNode(exprjit.Binary(exprjit.OpGt, b, a))
+		}
 		return l.addNode(exprjit.Binary(jop, a, b))
 
 	case sqlast.ExprScalarCompare:
@@ -228,6 +268,9 @@ func (l *vecJITLowerer) lowerExpr(e *sqlast.Expr) (int32, bool) {
 		b, ok := l.lowerScalar(e.ScalarRight)
 		if !ok {
 			return 0, false
+		}
+		if jop == exprjit.OpLt {
+			return l.addNode(exprjit.Binary(exprjit.OpGt, b, a))
 		}
 		return l.addNode(exprjit.Binary(jop, a, b))
 
@@ -289,6 +332,25 @@ func (l *vecJITLowerer) lowerScalar(s *sqlast.ScalarExpr) (int32, bool) {
 		}
 		return l.addNode(exprjit.Unary(exprjit.OpNeg, a))
 	case sqlast.ScalarBinary:
+		// Lower constant integer DIV/MOD to Granlund-Montgomery signed magic multiply-high.
+		if (s.Op == sqlast.ScalarDivide || s.Op == sqlast.ScalarModulo) &&
+			s.Right != nil && s.Right.Kind == sqlast.ScalarLiteral && s.Right.Value.Kind == sqlast.OperandNumber {
+			d, err := strconv.ParseInt(s.Right.Value.Text, 10, 64)
+			if err != nil || d == 0 {
+				return 0, false
+			}
+			a, ok := l.lowerScalar(s.Left)
+			if !ok {
+				return 0, false
+			}
+			jop := exprjit.OpDivConst
+			if s.Op == sqlast.ScalarModulo {
+				jop = exprjit.OpModConst
+			}
+			n := exprjit.Unary(jop, a)
+			n.Imm = d
+			return l.addNode(n)
+		}
 		a, ok := l.lowerScalar(s.Left)
 		if !ok {
 			return 0, false
@@ -307,6 +369,10 @@ func (l *vecJITLowerer) lowerScalar(s *sqlast.ScalarExpr) (int32, bool) {
 			jop = exprjit.OpMul
 		case sqlast.ScalarCoalesce:
 			jop = exprjit.OpCoalesce
+		case sqlast.ScalarLeast:
+			jop = exprjit.OpMin2
+		case sqlast.ScalarGreatest:
+			jop = exprjit.OpMax2
 		default:
 			return 0, false
 		}
@@ -504,7 +570,11 @@ func attachVecPipelineJIT(plan *VecPipelinePlan, schema VecPipelineSchema, opts 
 		}
 		groupCol = int(slot)
 		maxGroups = opts.GroupDomainHint
-		sink = exprjit.SinkGroupCodeSum
+		if hasMinMax {
+			sink = exprjit.SinkGroupMinMaxSumCount
+		} else {
+			sink = exprjit.SinkGroupCodeSum
+		}
 	} else if len(stmt.GroupBy) > 0 {
 		plan.JITReason = "group-unsupported"
 		return
@@ -570,6 +640,8 @@ func jitSinkName(s exprjit.SinkKind) string {
 		return "FilterIndices"
 	case exprjit.SinkGroupCodeSum:
 		return "GroupCodeSum"
+	case exprjit.SinkGroupMinMaxSumCount:
+		return "GroupMinMaxSumCount"
 	default:
 		return "None"
 	}
@@ -614,7 +686,7 @@ func (p *VecPipelinePlan) ExecuteJITColumnsInto(in *VecPipelineJITCols, sc *VecP
 		sc.jitIn.OutIndices = sc.jitOutIdx
 		sc.jitIn.GroupSums = nil
 		sc.jitIn.GroupCounts = nil
-	} else if prog.Sink == exprjit.SinkGroupCodeSum {
+	} else if prog.Sink == exprjit.SinkGroupCodeSum || prog.Sink == exprjit.SinkGroupMinMaxSumCount {
 		mg := prog.MaxGroups
 		if cap(sc.jitGSum) < mg {
 			sc.jitGSum = make([]int64, mg)
@@ -629,6 +701,23 @@ func (p *VecPipelinePlan) ExecuteJITColumnsInto(in *VecPipelineJITCols, sc *VecP
 		sc.jitIn.OutIndices = nil
 		sc.jitIn.GroupSums = sc.jitGSum
 		sc.jitIn.GroupCounts = sc.jitGCnt
+		if prog.Sink == exprjit.SinkGroupMinMaxSumCount {
+			if cap(sc.jitIn.GroupMins) < mg {
+				sc.jitIn.GroupMins = make([]int64, mg)
+			} else {
+				sc.jitIn.GroupMins = sc.jitIn.GroupMins[:mg]
+			}
+			if cap(sc.jitIn.GroupMaxs) < mg {
+				sc.jitIn.GroupMaxs = make([]int64, mg)
+			} else {
+				sc.jitIn.GroupMaxs = sc.jitIn.GroupMaxs[:mg]
+			}
+			clear(sc.jitIn.GroupMins)
+			clear(sc.jitIn.GroupMaxs)
+		} else {
+			sc.jitIn.GroupMins = sc.jitIn.GroupMins[:0]
+			sc.jitIn.GroupMaxs = sc.jitIn.GroupMaxs[:0]
+		}
 	} else {
 		sc.jitIn.OutIndices = nil
 		sc.jitIn.GroupSums = nil
@@ -645,9 +734,13 @@ func (p *VecPipelinePlan) ExecuteJITColumnsInto(in *VecPipelineJITCols, sc *VecP
 	if prog.Sink == exprjit.SinkFilterIndices {
 		out.OutIndices = sc.jitOutIdx[:ev.Count]
 	}
-	if prog.Sink == exprjit.SinkGroupCodeSum {
+	if prog.Sink == exprjit.SinkGroupCodeSum || prog.Sink == exprjit.SinkGroupMinMaxSumCount {
 		out.GroupSums = sc.jitGSum
 		out.GroupCounts = sc.jitGCnt
+	}
+	if prog.Sink == exprjit.SinkGroupMinMaxSumCount {
+		out.GroupMins = sc.jitIn.GroupMins
+		out.GroupMaxs = sc.jitIn.GroupMaxs
 	}
 	return out, nil
 }
@@ -716,10 +809,11 @@ func (p *VecPipelinePlan) tryExecuteBatchesJIT(batches []VecPipelineBatch, sc *V
 		}
 		return true, res, nil
 
-	case exprjit.SinkGroupCodeSum:
+	case exprjit.SinkGroupCodeSum, exprjit.SinkGroupMinMaxSumCount:
 		// Exact fast path when batch group values live in the int64 schema column
 		// (GroupCol) and there are no nullable MetricValid overrides.
 		mg := prog.MaxGroups
+		isMulti := prog.Sink == exprjit.SinkGroupMinMaxSumCount
 		if cap(sc.jitGSum) < mg {
 			sc.jitGSum = make([]int64, mg)
 		}
@@ -730,6 +824,20 @@ func (p *VecPipelinePlan) tryExecuteBatchesJIT(batches []VecPipelineBatch, sc *V
 		sc.jitGCnt = sc.jitGCnt[:mg]
 		clear(sc.jitGSum)
 		clear(sc.jitGCnt)
+		if isMulti {
+			if cap(sc.jitIn.GroupMins) < mg {
+				sc.jitIn.GroupMins = make([]int64, mg)
+			} else {
+				sc.jitIn.GroupMins = sc.jitIn.GroupMins[:mg]
+			}
+			if cap(sc.jitIn.GroupMaxs) < mg {
+				sc.jitIn.GroupMaxs = make([]int64, mg)
+			} else {
+				sc.jitIn.GroupMaxs = sc.jitIn.GroupMaxs[:mg]
+			}
+			clear(sc.jitIn.GroupMins)
+			clear(sc.jitIn.GroupMaxs)
+		}
 		var ev exprjit.EvalResult
 		for bi := range batches {
 			b := &batches[bi]
@@ -773,13 +881,18 @@ func (p *VecPipelinePlan) tryExecuteBatchesJIT(batches []VecPipelineBatch, sc *V
 			if sc.jitGCnt[g] == 0 {
 				continue
 			}
+			slot := DirectAggSlot{
+				CountAll: sc.jitGCnt[g],
+				CountVal: sc.jitGCnt[g],
+				Sum:      sc.jitGSum[g],
+			}
+			if isMulti {
+				slot.Min = sc.jitIn.GroupMins[g]
+				slot.Max = sc.jitIn.GroupMaxs[g]
+			}
 			sc.groups = append(sc.groups, DirectAggResult{
-				Code: uint32(g),
-				Stats: DirectAggSlot{
-					CountAll: sc.jitGCnt[g],
-					CountVal: sc.jitGCnt[g],
-					Sum:      sc.jitGSum[g],
-				},
+				Code:  uint32(g),
+				Stats: slot,
 			})
 		}
 		res.RowsMatched = ev.Count

@@ -313,6 +313,218 @@ func TestVecPipelineExprJITParityExplainAndZeroAllocs(t *testing.T) {
 	if likePlan.JITProg != nil || !strings.Contains(likePlan.Explain(), "exprjit=fallback(") {
 		t.Fatalf("expected string/LIKE query fallback, EXPLAIN:\n%s", likePlan.Explain())
 	}
+
+	// 5. JIT-MULTI-2 live SQL wiring:
+	//    (a) IS NULL / IS NOT NULL
+	nullSQL := `SELECT COUNT(*) FROM events WHERE a IS NOT NULL AND b IS NULL`
+	nullStmt, err := sqlast.Parse(nullSQL)
+	if err != nil {
+		t.Fatalf("Parse nullSQL: %v", err)
+	}
+	nullPlan, err := CompileVecPipeline(nullStmt, schema, VecPipelineOptions{JITExec: exec}, &rwSc)
+	if err != nil {
+		t.Fatalf("CompileVecPipeline nullSQL: %v", err)
+	}
+	if nullPlan.JITProg == nil {
+		t.Fatalf("expected nullSQL to lower to exprjit, reason=%q", nullPlan.JITReason)
+	}
+	nullQCols := remapJITCols(nullPlan, nullCols)
+	gotNullCnt, err := nullPlan.ExecuteJITColumnsInto(&nullQCols, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantNullCnt uint64
+	for r := range nullCols.Rows {
+		if !isNull(0, r) && isNull(1, r) {
+			wantNullCnt++
+		}
+	}
+	if gotNullCnt.Eval.Count != wantNullCnt {
+		t.Fatalf("IS [NOT] NULL mismatch: got=%d want=%d", gotNullCnt.Eval.Count, wantNullCnt)
+	}
+
+	//    (b) Constant DIV / MOD (Granlund-Montgomery magic multiply-high) & LEAST/GREATEST
+	mathSQL := `SELECT SUM(GREATEST(0, LEAST(50, val / 3 + val % 7))) FROM events WHERE a < 500`
+	mathStmt, err := sqlast.Parse(mathSQL)
+	if err != nil {
+		t.Fatalf("Parse mathSQL: %v", err)
+	}
+	mathPlan, err := CompileVecPipeline(mathStmt, schema, VecPipelineOptions{JITExec: exec}, &rwSc)
+	if err != nil {
+		t.Fatalf("CompileVecPipeline mathSQL: %v", err)
+	}
+	if mathPlan.JITProg == nil {
+		t.Fatalf("expected mathSQL to lower to exprjit, reason=%q", mathPlan.JITReason)
+	}
+	hasDiv, hasMod, hasMin2, hasMax2 := false, false, false, false
+	for _, n := range mathPlan.JITProg.Nodes {
+		switch n.Op {
+		case exprjit.OpDivConst:
+			hasDiv = true
+		case exprjit.OpModConst:
+			hasMod = true
+		case exprjit.OpMin2:
+			hasMin2 = true
+		case exprjit.OpMax2:
+			hasMax2 = true
+		}
+	}
+	if !hasDiv || !hasMod || !hasMin2 || !hasMax2 {
+		t.Fatalf("mathSQL missing JIT-MULTI-2 ops: div=%v mod=%v min2=%v max2=%v nodes=%+v", hasDiv, hasMod, hasMin2, hasMax2, mathPlan.JITProg.Nodes)
+	}
+	mathCols := remapJITCols(mathPlan, rawCols)
+	for range JITPromoteHits {
+		if _, err := mathPlan.ExecuteJITColumnsInto(&mathCols, &sc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gotMath, err := mathPlan.ExecuteJITColumnsInto(&mathCols, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantMathSum int64
+	for r := range rawCols.Rows {
+		if rawCols.Cols[0][r] < 500 {
+			v := rawCols.Cols[2][r]
+			x := v/3 + v%7
+			if x > 50 {
+				x = 50
+			}
+			if x < 0 {
+				x = 0
+			}
+			wantMathSum += x
+		}
+	}
+	if gotMath.Eval.Sum != wantMathSum {
+		t.Fatalf("mathSQL mismatch: got=%d want=%d", gotMath.Eval.Sum, wantMathSum)
+	}
+	if a := testing.AllocsPerRun(20, func() {
+		_, _ = mathPlan.ExecuteJITColumnsInto(&mathCols, &sc)
+	}); a != 0 {
+		t.Fatalf("ExecuteJITColumnsInto mathSQL allocs=%v want 0", a)
+	}
+
+	//    (c) Divisor 0 must gracefully decline JIT (fail-closed)
+	div0Stmt, err := sqlast.Parse(`SELECT SUM(val / 0) FROM events`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	div0Plan, err := CompileVecPipeline(div0Stmt, schema, VecPipelineOptions{JITExec: exec}, &rwSc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if div0Plan.JITProg != nil {
+		t.Fatalf("expected div-by-zero to decline JIT")
+	}
+
+	//    (d) Fused SinkGroupMinMaxSumCount via SQL GROUP BY
+	grpMMSQL := `SELECT grp, COUNT(*), SUM(val), MIN(val), MAX(val) FROM events WHERE a < 400 GROUP BY grp`
+	grpMMStmt, err := sqlast.Parse(grpMMSQL)
+	if err != nil {
+		t.Fatalf("Parse grpMMSQL: %v", err)
+	}
+	grpMMPlan, err := CompileVecPipeline(grpMMStmt, schema, VecPipelineOptions{
+		GroupDomainHint: 64,
+		JITExec:         exec,
+	}, &rwSc)
+	if err != nil {
+		t.Fatalf("CompileVecPipeline grpMMSQL: %v", err)
+	}
+	if grpMMPlan.JITProg == nil || grpMMPlan.JITProg.Sink != exprjit.SinkGroupMinMaxSumCount {
+		t.Fatalf("expected SinkGroupMinMaxSumCount JIT, reason=%q prog=%+v", grpMMPlan.JITReason, grpMMPlan.JITProg)
+	}
+	grpMMCols := remapJITCols(grpMMPlan, rawCols)
+	for range JITPromoteHits {
+		if _, err := grpMMPlan.ExecuteJITColumnsInto(&grpMMCols, &sc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gotMM, err := grpMMPlan.ExecuteJITColumnsInto(&grpMMCols, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wCnt [64]uint64
+	var wSum, wMin, wMax [64]int64
+	for r := range rawCols.Rows {
+		if rawCols.Cols[0][r] < 400 {
+			g := rawCols.Cols[3][r]
+			v := rawCols.Cols[2][r]
+			if wCnt[g] == 0 {
+				wMin[g], wMax[g] = v, v
+			} else {
+				if v < wMin[g] {
+					wMin[g] = v
+				}
+				if v > wMax[g] {
+					wMax[g] = v
+				}
+			}
+			wSum[g] += v
+			wCnt[g]++
+		}
+	}
+	for g := range 64 {
+		if gotMM.GroupCounts[g] != wCnt[g] || gotMM.GroupSums[g] != wSum[g] ||
+			(wCnt[g] > 0 && (gotMM.GroupMins[g] != wMin[g] || gotMM.GroupMaxs[g] != wMax[g])) {
+			t.Fatalf("grpMM[%d] mismatch: got=(cnt=%d,sum=%d,min=%d,max=%d) want=(%d,%d,%d,%d)",
+				g, gotMM.GroupCounts[g], gotMM.GroupSums[g], gotMM.GroupMins[g], gotMM.GroupMaxs[g],
+				wCnt[g], wSum[g], wMin[g], wMax[g])
+		}
+	}
+	if a := testing.AllocsPerRun(20, func() {
+		_, _ = grpMMPlan.ExecuteJITColumnsInto(&grpMMCols, &sc)
+	}); a != 0 {
+		t.Fatalf("ExecuteJITColumnsInto grpMMSQL allocs=%v want 0", a)
+	}
+
+	//    (e) NEON-eligible SQL query (CSE reuses ColRef so nodes <= 5)
+	neonSQL := `SELECT SUM(a + b) FROM events WHERE a + b > 50`
+	neonStmt, err := sqlast.Parse(neonSQL)
+	if err != nil {
+		t.Fatalf("Parse neonSQL: %v", err)
+	}
+	neonPlan, err := CompileVecPipeline(neonStmt, schema, VecPipelineOptions{JITExec: exec}, &rwSc)
+	if err != nil {
+		t.Fatalf("CompileVecPipeline neonSQL: %v", err)
+	}
+	if neonPlan.JITProg == nil || !exprjit.EligibleForARM64NEON(mustVerifyIR(t, neonPlan.JITProg)) {
+		t.Fatalf("expected neonSQL to be NEON-eligible, reason=%q prog=%+v", neonPlan.JITReason, neonPlan.JITProg)
+	}
+	neonCols := remapJITCols(neonPlan, rawCols)
+	for range JITPromoteHits {
+		if _, err := neonPlan.ExecuteJITColumnsInto(&neonCols, &sc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gotNeon, err := neonPlan.ExecuteJITColumnsInto(&neonCols, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantNeon int64
+	for r := range rawCols.Rows {
+		v := rawCols.Cols[0][r] + rawCols.Cols[1][r]
+		if v > 50 {
+			wantNeon += v
+		}
+	}
+	if gotNeon.Eval.Sum != wantNeon {
+		t.Fatalf("neonSQL mismatch: got=%d want=%d", gotNeon.Eval.Sum, wantNeon)
+	}
+	if a := testing.AllocsPerRun(20, func() {
+		_, _ = neonPlan.ExecuteJITColumnsInto(&neonCols, &sc)
+	}); a != 0 {
+		t.Fatalf("ExecuteJITColumnsInto neonSQL allocs=%v want 0", a)
+	}
+}
+
+func mustVerifyIR(t *testing.T, p *exprjit.Program) *exprjit.VerifiedProgram {
+	t.Helper()
+	vp, err := exprjit.VerifyIR(p)
+	if err != nil {
+		t.Fatalf("VerifyIR: %v", err)
+	}
+	return vp
 }
 
 func BenchmarkVecPipelineJIT100k(b *testing.B) {
@@ -432,6 +644,58 @@ func BenchmarkVecPipelineJIT100k(b *testing.B) {
 					cnt++
 				}
 			}
+		}
+	})
+
+	// NEON-eligible SQL: SUM(a + b) WHERE a + b > 50
+	neonStmt, _ := sqlast.Parse(`SELECT SUM(a + b) FROM events WHERE a + b > 50`)
+	neonJIT, _ := CompileVecPipeline(neonStmt, schema, VecPipelineOptions{JITExec: exec}, &rwSc)
+	neonCols := remapJITCols(neonJIT, rawCols)
+	for range JITPromoteHits {
+		_, _ = neonJIT.ExecuteJITColumnsInto(&neonCols, &sc)
+	}
+	b.Run("NEON_Tier2JIT_Columns", func(b *testing.B) {
+		for range b.N {
+			_, _ = neonJIT.ExecuteJITColumnsInto(&neonCols, &sc)
+		}
+	})
+	b.Run("NEON_HandCompiledGo", func(b *testing.B) {
+		ca, cb := rawCols.Cols[0], rawCols.Cols[1]
+		for range b.N {
+			var sum int64
+			for r := range rows {
+				v := ca[r] + cb[r]
+				if v > 50 {
+					sum += v
+				}
+			}
+			_ = sum
+		}
+	})
+
+	// Magic-div + LEAST/GREATEST SQL
+	mathStmt, _ := sqlast.Parse(`SELECT SUM(GREATEST(0, LEAST(50, val / 3 + val % 7))) FROM events WHERE a < 500`)
+	mathJIT, _ := CompileVecPipeline(mathStmt, schema, VecPipelineOptions{JITExec: exec}, &rwSc)
+	mathCols := remapJITCols(mathJIT, rawCols)
+	for range JITPromoteHits {
+		_, _ = mathJIT.ExecuteJITColumnsInto(&mathCols, &sc)
+	}
+	b.Run("MagicDivClamp_Tier2JIT_Columns", func(b *testing.B) {
+		for range b.N {
+			_, _ = mathJIT.ExecuteJITColumnsInto(&mathCols, &sc)
+		}
+	})
+
+	// Fused SinkGroupMinMaxSumCount SQL
+	grpMMStmt, _ := sqlast.Parse(`SELECT grp, COUNT(*), SUM(val), MIN(val), MAX(val) FROM events WHERE a < 400 GROUP BY grp`)
+	grpMMJIT, _ := CompileVecPipeline(grpMMStmt, schema, VecPipelineOptions{GroupDomainHint: 64, JITExec: exec}, &rwSc)
+	grpMMCols := remapJITCols(grpMMJIT, rawCols)
+	for range JITPromoteHits {
+		_, _ = grpMMJIT.ExecuteJITColumnsInto(&grpMMCols, &sc)
+	}
+	b.Run("GroupMultiAgg_Tier2JIT_Columns", func(b *testing.B) {
+		for range b.N {
+			_, _ = grpMMJIT.ExecuteJITColumnsInto(&grpMMCols, &sc)
 		}
 	})
 }

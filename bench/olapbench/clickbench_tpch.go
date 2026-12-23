@@ -1065,11 +1065,13 @@ func (r *OLAPRunner) RunHitsQ6(ds *HitsDataSet) QueryResult {
 	return QueryResult{Name: "CB-Q6", Rows: 1, Checksum: h}
 }
 
-// RunHitsQ7: SELECT AdvEngineID, COUNT(*) FROM hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC LIMIT 10 (verified native JIT SinkGroupCodeSum).
+// RunHitsQ7: SELECT AdvEngineID, COUNT(*) FROM hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC LIMIT 10 (verified native JIT SinkGroupMinMaxSumCount).
 func (r *OLAPRunner) RunHitsQ7(ds *HitsDataSet) (QueryResult, error) {
 	var gSums [16]int64
 	var gCnts [16]uint64
-	if err := r.JIT.EvalHitsQ7(ds.AdvEngineID, gSums[:], gCnts[:]); err != nil {
+	var gMins [16]int64
+	var gMaxs [16]int64
+	if err := r.JIT.EvalHitsQ7MultiAgg(ds.AdvEngineID, ds.ResWidth, gSums[:], gCnts[:], gMins[:], gMaxs[:]); err != nil {
 		return QueryResult{}, err
 	}
 	type pair struct {
