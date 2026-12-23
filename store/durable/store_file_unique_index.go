@@ -149,7 +149,14 @@ func (c *Table) validatePrimaryUniqueRecoveryBatch(
 	if len(indexIDs) == 0 {
 		return nil
 	}
-	ignored := make(map[uint32]uint64, len(entries))
+	var (
+		ignored   uniqueIgnoredSet
+		spansBuf  [16]primaryUniqueTermSpan
+		arenaBuf  [512]byte
+		workspace IndexWorkspace
+		maskBuf   [2]store.Mask
+	)
+	defer workspace.Release()
 	for i := range entries {
 		kind := entries[i].Kind
 		if kind != storeio.RecoveryRecordKindPut &&
@@ -166,16 +173,33 @@ func (c *Table) validatePrimaryUniqueRecoveryBatch(
 			return err
 		}
 		if found {
-			ignored[tileID] |= bits
+			ignored.add(tileID, bits)
 		}
 	}
 
+	state := c.state.Load()
+	if state == nil {
+		return storeio.ErrPrimaryExactIndexCorrupt
+	}
+	snapshot := Snapshot{
+		collection: c,
+		state:      state,
+		epoch:      c.primaryEpoch,
+		indexes:    c.options.indexes,
+	}
 	var components [store.MaxIndexColumns]storeio.IndexTermComponent
 	var canonical [storeio.IndexTermMaxKeyBytes]byte
 	for _, indexID := range indexIDs {
 		exact := c.options.indexes[indexID]
-		terms := make([]primaryUniqueTermSpan, 0, len(entries))
-		arena := make([]byte, 0, len(entries)*32)
+		if int(indexID) >= len(c.options.indexes) {
+			return storeio.ErrPrimaryExactIndexCorrupt
+		}
+		terms := spansBuf[:0]
+		arena := arenaBuf[:0]
+		if len(entries) > len(spansBuf) {
+			terms = make([]primaryUniqueTermSpan, 0, len(entries))
+			arena = make([]byte, 0, len(entries)*32)
+		}
 		for i := range entries {
 			entry := &entries[i]
 			if entry.Kind == storeio.RecoveryRecordKindDelete {
@@ -216,8 +240,8 @@ func (c *Table) validatePrimaryUniqueRecoveryBatch(
 		}
 		for _, span := range terms {
 			term := arena[span.offset : span.offset+span.length]
-			if err := c.rejectPrimaryUniqueTermConflict(
-				indexID, term, ^uint32(0), 0, ignored,
+			if err := rejectPrimaryUniqueTermConflictWith(
+				&snapshot, &workspace, maskBuf[:0], indexID, term, ^uint32(0), 0, &ignored,
 			); err != nil {
 				return err
 			}
@@ -298,7 +322,14 @@ func (c *Table) validatePrimaryUniqueBatch() error {
 	if len(indexIDs) == 0 {
 		return nil
 	}
-	ignored := make(map[uint32]uint64, len(c.batchPrimaryMutations))
+	var (
+		ignored   uniqueIgnoredSet
+		spansBuf  [16]primaryUniqueTermSpan
+		arenaBuf  [512]byte
+		workspace IndexWorkspace
+		maskBuf   [2]store.Mask
+	)
+	defer workspace.Release()
 	for i := range c.batchPrimaryMutations {
 		mutation := &c.batchPrimaryMutations[i]
 		if !mutation.found {
@@ -306,15 +337,32 @@ func (c *Table) validatePrimaryUniqueBatch() error {
 		}
 		tileID := uint32(mutation.resident.Bucket)<<2 |
 			uint32(mutation.oldSlot>>6)
-		ignored[tileID] |= uint64(1) << uint(mutation.oldSlot&63)
+		ignored.add(tileID, uint64(1)<<uint(mutation.oldSlot&63))
 	}
 
+	state := c.state.Load()
+	if state == nil {
+		return storeio.ErrPrimaryExactIndexCorrupt
+	}
+	snapshot := Snapshot{
+		collection: c,
+		state:      state,
+		epoch:      c.primaryEpoch,
+		indexes:    c.options.indexes,
+	}
 	var components [store.MaxIndexColumns]storeio.IndexTermComponent
 	var canonical [storeio.IndexTermMaxKeyBytes]byte
 	for _, indexID := range indexIDs {
+		if int(indexID) >= len(c.options.indexes) {
+			return storeio.ErrPrimaryExactIndexCorrupt
+		}
 		exact := c.options.indexes[indexID]
-		terms := make([]primaryUniqueTermSpan, 0, len(c.batchPrimaryMutations))
-		arena := make([]byte, 0, len(c.batchPrimaryMutations)*32)
+		terms := spansBuf[:0]
+		arena := arenaBuf[:0]
+		if len(c.batchPrimaryMutations) > len(spansBuf) {
+			terms = make([]primaryUniqueTermSpan, 0, len(c.batchPrimaryMutations))
+			arena = make([]byte, 0, len(c.batchPrimaryMutations)*32)
+		}
 		for i := range c.batchPrimaryMutations {
 			mutation := &c.batchPrimaryMutations[i]
 			if mutation.remove {
@@ -355,8 +403,8 @@ func (c *Table) validatePrimaryUniqueBatch() error {
 		}
 		for _, span := range terms {
 			term := arena[span.offset : span.offset+span.length]
-			if err := c.rejectPrimaryUniqueTermConflict(
-				indexID, term, ^uint32(0), 0, ignored,
+			if err := rejectPrimaryUniqueTermConflictWith(
+				&snapshot, &workspace, maskBuf[:0], indexID, term, ^uint32(0), 0, &ignored,
 			); err != nil {
 				return err
 			}
@@ -365,12 +413,126 @@ func (c *Table) validatePrimaryUniqueBatch() error {
 	return nil
 }
 
+type uniqueIgnoredEntry struct {
+	tileID uint32
+	bits   uint64
+}
+
+// uniqueIgnoredSet tracks subtracted posting masks per tile without heap
+// allocation for small batches (<= 16 distinct tiles) and without Go map
+// pointers when overflowing to an open-addressed table.
+type uniqueIgnoredSet struct {
+	inline [16]uniqueIgnoredEntry
+	count  int
+	slots  []uniqueIgnoredEntry
+	mask   uint32
+	used   []bool
+}
+
+func uniqueHashTile(tileID uint32) uint32 {
+	x := tileID
+	x ^= x >> 16
+	x *= 0x7feb352d
+	x ^= x >> 15
+	x *= 0x846ca68b
+	x ^= x >> 16
+	return x
+}
+
+func (s *uniqueIgnoredSet) add(tileID uint32, bits uint64) {
+	if s.slots == nil {
+		for i := range s.count {
+			if s.inline[i].tileID == tileID {
+				s.inline[i].bits |= bits
+				return
+			}
+		}
+		if s.count < len(s.inline) {
+			s.inline[s.count] = uniqueIgnoredEntry{tileID: tileID, bits: bits}
+			s.count++
+			return
+		}
+		s.spill(64)
+	}
+	if (s.count+1)*2 > len(s.slots) {
+		s.spill(len(s.slots) * 2)
+	}
+	idx := uniqueHashTile(tileID) & s.mask
+	for s.used[idx] {
+		if s.slots[idx].tileID == tileID {
+			s.slots[idx].bits |= bits
+			return
+		}
+		idx = (idx + 1) & s.mask
+	}
+	s.used[idx] = true
+	s.slots[idx] = uniqueIgnoredEntry{tileID: tileID, bits: bits}
+	s.count++
+}
+
+func (s *uniqueIgnoredSet) spill(size int) {
+	oldSlots := s.slots
+	oldUsed := s.used
+	newSlots := make([]uniqueIgnoredEntry, size)
+	newUsed := make([]bool, size)
+	mask := uint32(size - 1)
+	if oldSlots == nil {
+		for i := range s.count {
+			e := s.inline[i]
+			idx := uniqueHashTile(e.tileID) & mask
+			for newUsed[idx] {
+				idx = (idx + 1) & mask
+			}
+			newUsed[idx] = true
+			newSlots[idx] = e
+		}
+	} else {
+		for i := range oldSlots {
+			if !oldUsed[i] {
+				continue
+			}
+			e := oldSlots[i]
+			idx := uniqueHashTile(e.tileID) & mask
+			for newUsed[idx] {
+				idx = (idx + 1) & mask
+			}
+			newUsed[idx] = true
+			newSlots[idx] = e
+		}
+	}
+	s.slots = newSlots
+	s.used = newUsed
+	s.mask = mask
+}
+
+func (s *uniqueIgnoredSet) lookup(tileID uint32) uint64 {
+	if s.count == 0 {
+		return 0
+	}
+	if s.slots == nil {
+		for i := range s.count {
+			if s.inline[i].tileID == tileID {
+				return s.inline[i].bits
+			}
+		}
+		return 0
+	}
+	idx := uniqueHashTile(tileID) & s.mask
+	for s.used[idx] {
+		if s.slots[idx].tileID == tileID {
+			return s.slots[idx].bits
+		}
+		idx = (idx + 1) & s.mask
+	}
+	return 0
+}
+
 func (c *Table) rejectPrimaryUniqueTermConflict(
 	indexID uint32,
 	term []byte,
 	ignoredTile uint32,
 	ignoredBits uint64,
-	ignored map[uint32]uint64,
+	ignored *uniqueIgnoredSet,
 ) error {
 	state := c.state.Load()
 	if state == nil || int(indexID) >= len(c.options.indexes) {
@@ -384,10 +546,26 @@ func (c *Table) rejectPrimaryUniqueTermConflict(
 	}
 	var workspace IndexWorkspace
 	var maskStorage [2]store.Mask
-	masks, err := snapshot.appendPrimaryExactMasksKey(
-		maskStorage[:0], &workspace, indexID, term,
+	defer workspace.Release()
+	return rejectPrimaryUniqueTermConflictWith(
+		&snapshot, &workspace, maskStorage[:0],
+		indexID, term, ignoredTile, ignoredBits, ignored,
 	)
-	workspace.Release()
+}
+
+func rejectPrimaryUniqueTermConflictWith(
+	snapshot *Snapshot,
+	workspace *IndexWorkspace,
+	maskStorage []store.Mask,
+	indexID uint32,
+	term []byte,
+	ignoredTile uint32,
+	ignoredBits uint64,
+	ignored *uniqueIgnoredSet,
+) error {
+	masks, err := snapshot.appendPrimaryExactMasksKey(
+		maskStorage, workspace, indexID, term,
+	)
 	if err != nil {
 		return err
 	}
@@ -397,7 +575,7 @@ func (c *Table) rejectPrimaryUniqueTermConflict(
 			bits &^= ignoredBits
 		}
 		if ignored != nil {
-			bits &^= ignored[mask.Chunk]
+			bits &^= ignored.lookup(mask.Chunk)
 		}
 		if bits != 0 {
 			return fmt.Errorf(
@@ -409,21 +587,44 @@ func (c *Table) rejectPrimaryUniqueTermConflict(
 	return nil
 }
 
+func hashUniqueTermFNV(b []byte) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= prime64
+	}
+	return h
+}
+
 func validatePrimaryBulkUnique(
 	records []storeio.PrimaryGraphRecord,
 	options normalizedFileStoreOptions,
 ) error {
 	indexIDs := options.uniqueIndexIDs
-	if len(indexIDs) == 0 {
+	if len(indexIDs) == 0 || len(records) == 0 {
 		return nil
 	}
+	slotCount := 16
+	for slotCount < len(records)*2 {
+		slotCount <<= 1
+	}
+	mask := uint64(slotCount - 1)
+	slots := make([]uint32, slotCount)
+	spans := make([]primaryUniqueTermSpan, 0, len(records))
+	termArena := make([]byte, 0, len(records)*24)
 	var components [store.MaxIndexColumns]storeio.IndexTermComponent
 	var canonical [storeio.IndexTermMaxKeyBytes]byte
-	var termArena []byte
-	for _, indexID := range indexIDs {
+	for idxPos, indexID := range indexIDs {
 		exact := options.indexes[indexID]
-		termArena = termArena[:0]
-		seen := make(map[string]struct{}, len(records))
+		if idxPos > 0 {
+			clear(slots)
+			spans = spans[:0]
+			termArena = termArena[:0]
+		}
 		for i := range records {
 			term, present, termErr := appendPrimaryUniqueDocumentTerm(
 				canonical[:0], components[:], exact,
@@ -435,15 +636,26 @@ func validatePrimaryBulkUnique(
 			if !present {
 				continue
 			}
-			if _, exists := seen[string(term)]; exists {
-				return fmt.Errorf(
-					"%w: duplicate bulk term",
-					store.ErrUniqueIndexViolation,
-				)
+			h := hashUniqueTermFNV(term)
+			pos := h & mask
+			for {
+				entry := slots[pos]
+				if entry == 0 {
+					break
+				}
+				sp := spans[entry-1]
+				if sp.length == len(term) && bytes.Equal(termArena[sp.offset:sp.offset+sp.length], term) {
+					return fmt.Errorf(
+						"%w: duplicate bulk term",
+						store.ErrUniqueIndexViolation,
+					)
+				}
+				pos = (pos + 1) & mask
 			}
 			start := len(termArena)
 			termArena = append(termArena, term...)
-			seen[byteview.String(termArena[start:len(termArena):len(termArena)])] = struct{}{}
+			spans = append(spans, primaryUniqueTermSpan{offset: start, length: len(term)})
+			slots[pos] = uint32(len(spans))
 		}
 	}
 	return nil
