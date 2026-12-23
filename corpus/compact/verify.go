@@ -377,31 +377,51 @@ func verifyGraveyard(rep *EquivalenceReport, beforeLive, afterLive *liveSet, opt
 			return
 		}
 	}
-	live := make(map[uint64]struct{}, len(afterLive.docs))
+	live := make([]uint64, len(afterLive.docs))
 	for i := range afterLive.docs {
-		live[afterLive.docs[i].ExternalID] = struct{}{}
+		live[i] = afterLive.docs[i].ExternalID
 	}
-	inGrave := make(map[uint64]struct{}, len(grave))
+	slices.Sort(live)
+	// Linear two-pointer check: graveyard must be disjoint from live.
+	li := 0
 	for _, extID := range grave {
-		inGrave[extID] = struct{}{}
-		if _, isLive := live[extID]; isLive {
+		for li < len(live) && live[li] < extID {
+			li++
+		}
+		if li < len(live) && live[li] == extID {
 			fail("graveyard lists live external ID 0x%016x", extID)
 		}
 	}
-	expected := make(map[uint64]struct{}, len(opts.PreviousGraveyard)+len(beforeLive.removed))
-	for _, src := range [][]uint64{opts.PreviousGraveyard, beforeLive.removed} {
-		for _, extID := range src {
-			expected[extID] = struct{}{}
-			if _, isLive := live[extID]; isLive {
-				continue
-			}
-			if _, kept := inGrave[extID]; !kept {
-				fail("graveyard forgot removed external ID 0x%016x", extID)
-			}
+	expected := make([]uint64, 0, len(opts.PreviousGraveyard)+len(beforeLive.removed))
+	expected = append(expected, opts.PreviousGraveyard...)
+	expected = append(expected, beforeLive.removed...)
+	slices.Sort(expected)
+	// Linear two-pointer check: every non-live expected ID must appear in grave.
+	li, gi := 0, 0
+	for i, extID := range expected {
+		if i > 0 && expected[i-1] == extID {
+			continue
+		}
+		for li < len(live) && live[li] < extID {
+			li++
+		}
+		if li < len(live) && live[li] == extID {
+			continue
+		}
+		for gi < len(grave) && grave[gi] < extID {
+			gi++
+		}
+		if gi >= len(grave) || grave[gi] != extID {
+			fail("graveyard forgot removed external ID 0x%016x", extID)
 		}
 	}
+	// Linear two-pointer check: every graveyard ID must be in expected.
+	ei := 0
 	for _, extID := range grave {
-		if _, known := expected[extID]; !known {
+		for ei < len(expected) && expected[ei] < extID {
+			ei++
+		}
+		if ei >= len(expected) || expected[ei] != extID {
 			fail("graveyard lists external ID 0x%016x that was never removed", extID)
 		}
 	}
