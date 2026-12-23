@@ -35,7 +35,7 @@ const (
 // union-shape masked raw column streams (AllPresent, Masked, or AllAbsent).
 // Zero heap allocations when dst has capacity.
 func AppendMaskedPassthroughBatch(dst []byte, rows int, cols []storeio.RawMaskedColumnStream) ([]byte, error) {
-	if rows < 0 || rows > math.MaxUint32 || len(cols) > math.MaxUint16 {
+	if rows < 0 || uint64(rows) > math.MaxUint32 || len(cols) > math.MaxUint16 {
 		return dst, ErrCorrupt
 	}
 	maskBytes := (rows + 7) / 8
@@ -74,7 +74,7 @@ func AppendMaskedPassthroughBatch(dst []byte, rows int, cols []storeio.RawMasked
 // carrying per-shape raw column streams for a multi-shape, overflow-free leaf.
 // Zero heap allocations when dst has capacity.
 func AppendMultiShapePassthroughBatch(dst []byte, batch storeio.RawMultiShapeBatch) ([]byte, error) {
-	if batch.Rows <= 0 || batch.Rows > math.MaxUint32 ||
+	if batch.Rows <= 0 || uint64(batch.Rows) > math.MaxUint32 ||
 		batch.Cols <= 0 || batch.Cols > math.MaxUint16 ||
 		batch.ShapeCount < 2 || batch.ShapeCount > math.MaxUint16 ||
 		len(batch.ShapeRows) != batch.ShapeCount ||

@@ -41,7 +41,7 @@ func IsPassthrough(src []byte) bool {
 // containing cols directly to dst with a single copy per column and zero heap
 // allocations when dst has capacity.
 func AppendPassthroughBatch(dst []byte, rows int, cols []storeio.RawColumnStream) ([]byte, error) {
-	if rows < 0 || rows > math.MaxUint32 || len(cols) > math.MaxUint16 {
+	if rows < 0 || uint64(rows) > math.MaxUint32 || len(cols) > math.MaxUint16 {
 		return dst, ErrCorrupt
 	}
 	bodyLen := uint64(0)
