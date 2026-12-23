@@ -102,9 +102,79 @@ type CWPTDataRowWriter struct {
 	MaxRows  int
 	MaxBytes int
 
-	dec   colwire.PassthroughDecoder
-	plans []cwptColPlan
-	multi [][]cwptColPlan
+	dec       colwire.PassthroughDecoder
+	plans     []cwptColPlan
+	multi     [][]cwptColPlan
+	multiNext []int
+	oids      []int32
+	isMulti   bool
+	multiDec  *colwire.PassthroughDecoder
+}
+
+func (w *CWPTDataRowWriter) beginCWPT(dec *colwire.PassthroughDecoder, cols []column, formats []int16) error {
+	ncols := len(cols)
+	if dec.Columns() != ncols || ncols > maxResultColumns {
+		return rowWidthMismatch()
+	}
+	w.oids = slices.Grow(w.oids[:0], ncols)[:ncols]
+	for i := range ncols {
+		w.oids[i] = cols[i].typ.oid
+	}
+	w.isMulti = dec.IsMultiShape()
+	w.multiDec = dec
+	if dec.Rows() == 0 {
+		return nil
+	}
+	if w.isMulti {
+		sc := dec.ShapeCount()
+		if cap(w.multi) < sc {
+			w.multi = make([][]cwptColPlan, sc)
+		} else {
+			w.multi = w.multi[:sc]
+		}
+		w.multiNext = slices.Grow(w.multiNext[:0], sc)[:sc]
+		clear(w.multiNext)
+		for s := range sc {
+			if err := w.preparePlans(&w.multi[s], s, dec, w.oids, formats); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return w.preparePlans(&w.plans, -1, dec, w.oids, formats)
+}
+
+func (w *CWPTDataRowWriter) appendPlannedRange(dst []byte, from, to, limit int, largest *int) ([]byte, int, error) {
+	width := len(w.oids)
+	for row := from; row < to; row++ {
+		start := len(dst)
+		next := start + *largest + encodeSlack
+		if next > limit && start != 0 {
+			return dst, row, nil
+		}
+		if next > cap(dst) && cap(dst) < limit {
+			grown := make([]byte, start, min(limit, max(1024, 4*cap(dst), next)))
+			copy(grown, dst)
+			dst = grown
+		}
+		if cap(dst)-len(dst) < 7+width*24 {
+			dst = slices.Grow(dst, max(7+width*24, (to-row)*(7+width*16)))
+		}
+		var err error
+		if w.isMulti {
+			s := w.multiDec.RowShape(row)
+			sr := w.multiNext[s]
+			w.multiNext[s] = sr + 1
+			dst, err = w.emitRow(dst, w.multi[s], sr, false)
+		} else {
+			dst, err = w.emitRow(dst, w.plans, row, false)
+		}
+		if err != nil {
+			return dst[:start], row, err
+		}
+		*largest = max(*largest, len(dst)-start)
+	}
+	return dst, to, nil
 }
 
 // Release drops borrowed references into the last CWPT buffer while preserving
@@ -126,6 +196,8 @@ func (w *CWPTDataRowWriter) Release() {
 			w.multi[s][i].dictText = w.multi[s][i].dictText[:0]
 		}
 	}
+	w.isMulti = false
+	w.multiDec = nil
 	w.dec.Release()
 }
 

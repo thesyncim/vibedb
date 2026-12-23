@@ -26,6 +26,7 @@ import (
 type RawColwireTarget struct {
 	Buf       []byte
 	Populated bool
+	IsCWPT    bool
 	RowCount  int
 	Columns   int
 	Limits    colwire.DecodeLimits
