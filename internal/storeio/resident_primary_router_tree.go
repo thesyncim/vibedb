@@ -107,6 +107,9 @@ func (n *residentRouteNode) initSearchLeaves(owned []residentRouteEntry) {
 	}
 	n.searchSkip = skip
 	n.searchPrefix = a[:skip]
+	if n.vli1.buildASCIIDecimal(n.searchKeys, count, first, skip, n.searchPrefix, func(i int) []byte { return owned[i].fence }) {
+		return
+	}
 	for i := range count {
 		f := owned[i].fence
 		if len(f) >= skip {
@@ -135,6 +138,9 @@ func (n *residentRouteNode) initSearchBranches(children []*residentRouteNode) {
 	}
 	n.searchSkip = skip
 	n.searchPrefix = a[:skip]
+	if n.vli1.buildASCIIDecimal(n.searchKeys, count, first, skip, n.searchPrefix, func(i int) []byte { return children[i].first }) {
+		return
+	}
 	for i := range count {
 		f := children[i].first
 		if len(f) >= skip {
@@ -144,27 +150,62 @@ func (n *residentRouteNode) initSearchBranches(children []*residentRouteNode) {
 	n.vli1.build(n.searchKeys, first)
 }
 
+func matchSearchPrefix(key, prefix []byte, count int) (int, bool) {
+	skip := len(prefix)
+	if len(key) < skip {
+		if bytes.Compare(key, prefix) < 0 {
+			return 0, false
+		}
+		return count - 1, false
+	}
+	if skip == 1 {
+		if key[0] == prefix[0] {
+			return 0, true
+		}
+		if key[0] < prefix[0] {
+			return 0, false
+		}
+		return count - 1, false
+	}
+	if skip == 2 {
+		if key[0] == prefix[0] && key[1] == prefix[1] {
+			return 0, true
+		}
+	}
+	if c := bytes.Compare(key[:skip], prefix); c != 0 {
+		if c < 0 {
+			return 0, false
+		}
+		return count - 1, false
+	}
+	return 0, true
+}
+
 func (n *residentRouteNode) searchFloorBranches(key []byte, packed uint64) int {
 	count := len(n.children)
-	window := packed
-	if skip := n.searchSkip; skip != 0 {
-		if len(key) < skip {
-			if bytes.Compare(key, n.searchPrefix) < 0 {
-				return 0
-			}
-			return count - 1
+	skip := n.searchSkip
+	if skip != 0 {
+		if idx, ok := matchSearchPrefix(key, n.searchPrefix, count); !ok {
+			return idx
 		}
-		if c := bytes.Compare(key[:skip], n.searchPrefix); c != 0 {
-			if c < 0 {
-				return 0
-			}
-			return count - 1
-		}
-		window = packLexicalWindow(key[skip:])
 	}
 	keys := n.searchKeys
 	children := n.children
 	if n.vli1.active != 0 {
+		if n.vli1.mode == vli1ModeASCIIDecimal {
+			tail := key[skip:]
+			if len(tail) == int(n.vli1.digitLen) {
+				if val, ok := parseASCIIDecimal(tail); ok {
+					idx, _ := vli1SearchFloor(keys, &n.vli1, val)
+					return idx
+				}
+			}
+			return binarySearchBranchBytes(children, key)
+		}
+		window := packed
+		if skip != 0 {
+			window = packLexicalWindow(key[skip:])
+		}
 		idx, tie := vli1SearchFloor(keys, &n.vli1, window)
 		if !tie {
 			return idx
@@ -173,6 +214,10 @@ func (n *residentRouteNode) searchFloorBranches(key []byte, packed uint64) int {
 			idx--
 		}
 		return idx
+	}
+	window := packed
+	if skip != 0 {
+		window = packLexicalWindow(key[skip:])
 	}
 	lo, hi := 0, count
 	for lo < hi {
@@ -187,27 +232,71 @@ func (n *residentRouteNode) searchFloorBranches(key []byte, packed uint64) int {
 	return max(0, lo-1)
 }
 
+func binarySearchBranchBytes(children []*residentRouteNode, key []byte) int {
+	lo, hi := 0, len(children)
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if bytes.Compare(children[m].first, key) <= 0 {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return max(0, lo-1)
+}
+
+func binarySearchLeafBytes(leaves []residentRouteEntry, key []byte) int {
+	lo, hi := 0, len(leaves)
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if bytes.Compare(leaves[m].fence, key) <= 0 {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return max(0, lo-1)
+}
+
 func (n *residentRouteNode) searchFloorLeaves(key []byte, packed uint64) int {
 	count := len(n.leaves)
-	window := packed
-	if skip := n.searchSkip; skip != 0 {
-		if len(key) < skip {
-			if bytes.Compare(key, n.searchPrefix) < 0 {
-				return 0
-			}
-			return count - 1
+	skip := n.searchSkip
+	if skip != 0 {
+		if idx, ok := matchSearchPrefix(key, n.searchPrefix, count); !ok {
+			return idx
 		}
-		if c := bytes.Compare(key[:skip], n.searchPrefix); c != 0 {
-			if c < 0 {
-				return 0
-			}
-			return count - 1
-		}
-		window = packLexicalWindow(key[skip:])
 	}
 	keys := n.searchKeys
 	leaves := n.leaves
 	if n.vli1.active != 0 {
+		if n.vli1.mode == vli1ModeASCIIDecimal {
+			tail := key[skip:]
+			if len(tail) == int(n.vli1.digitLen) {
+				if val, ok := parseASCIIDecimal(tail); ok {
+					if n.vli1.maxErr == 0 && n.vli1.slope == 0 {
+						if val < n.vli1.base {
+							if n.vli1.start == 0 {
+								return 0
+							}
+							return int(n.vli1.start) - 1
+						}
+						d := val - n.vli1.base
+						start := int(n.vli1.start)
+						if d >= uint64(count-start) {
+							return count - 1
+						}
+						return start + int(d)
+					}
+					idx, _ := vli1SearchFloor(keys, &n.vli1, val)
+					return idx
+				}
+			}
+			return binarySearchLeafBytes(leaves, key)
+		}
+		window := packed
+		if skip != 0 {
+			window = packLexicalWindow(key[skip:])
+		}
 		idx, tie := vli1SearchFloor(keys, &n.vli1, window)
 		if !tie {
 			return idx
@@ -216,6 +305,10 @@ func (n *residentRouteNode) searchFloorLeaves(key []byte, packed uint64) int {
 			idx--
 		}
 		return idx
+	}
+	window := packed
+	if skip != 0 {
+		window = packLexicalWindow(key[skip:])
 	}
 	lo, hi := 0, count
 	for lo < hi {
