@@ -45,12 +45,9 @@ func TryPatchCompactLeafInPlace(
 	if header.StoreID != ([16]byte{}) && header.StoreID != stripe.header.StoreID {
 		return nil, 0, false, nil
 	}
-	// Pre-validate every change and collect bit-slot writes before touching dst.
 	var writeStack [64]inplaceColumnWrite
 	writes := writeStack[:0]
 	var valueBuf [256]byte
-	payloadLen := len(stripe.payload)
-
 	for i := range changes {
 		change := &changes[i]
 		if change.Remove || change.Value.IsOverflow() ||
@@ -60,105 +57,180 @@ func TryPatchCompactLeafInPlace(
 		if i != 0 && bytes.Compare(changes[i-1].Key, change.Key) >= 0 {
 			return nil, 0, false, nil
 		}
-		rank, found := stripe.FindKey(change.Key)
-		if !found || stripe.IsOverflow(rank) {
-			return nil, 0, false, nil
-		}
-		var shape, ordinal int
-		if stripe.shapeCount == 1 {
-			shape = 0
-			ordinal = rank
-		} else {
-			shape = stripe.rowShape(rank)
-			ordinal = stripe.shapeOrdinal(rank, shape)
-		}
-		entry, entryOK := stripe.shapeEntry(shape)
-		if !entryOK || ordinal < 0 || ordinal >= entry.rows {
-			return nil, 0, false, nil
-		}
-		canonical, canonOK, canonErr := builder.canonicalSpanIndex(change.Value.Inline)
-		if canonErr != nil {
-			return nil, 0, false, canonErr
-		}
-		if !canonOK {
-			return nil, 0, false, nil
-		}
-		spans := canonical.spans
-		if len(spans) != entry.template.holes {
-			return nil, 0, false, nil
-		}
-		shapeOff := 0
-		if shape != 0 {
-			shapeOff = int(binary.LittleEndian.Uint32(stripe.shapeDir[(shape-1)*4:]))
-		}
-		if shapeOff < 0 || shapeOff+compactPrimaryShapeHeader > len(stripe.shapeData) {
-			return nil, 0, false, nil
-		}
-		templateBytes := int(binary.LittleEndian.Uint32(stripe.shapeData[shapeOff+8:]))
-		streamBaseOff := stripe.shapeStart + shapeOff + compactPrimaryShapeHeader + templateBytes
-
-		previousCanonical, previousStatic := uint32(0), uint32(0)
-		streamRaw := entry.streamRaw
-		holeStreamOff := 0
-		for hole := 0; hole < entry.template.holes; hole++ {
-			staticEnd := binary.LittleEndian.Uint32(entry.template.ends[hole*4:])
-			span := spans[hole]
-			if staticEnd < previousStatic || span.Start < previousCanonical ||
-				span.End < span.Start || int(staticEnd) > len(entry.template.static) ||
-				int(span.End) > len(canonical.canonical) ||
-				!bytes.Equal(
-					entry.template.static[previousStatic:staticEnd],
-					canonical.canonical[previousCanonical:span.Start],
-				) {
-				return nil, 0, false, nil
-			}
-			stream, admitted := admittedCompactStreamWithDict(streamRaw, stripe.dict)
-			if !admitted {
-				return nil, 0, false, nil
-			}
-			if !stream.matchesShapeRows(entry.rows, stripe.rows) {
-				return nil, 0, false, nil
-			}
-			coord := ordinal
-			if stripe.shapeCount != 1 {
-				coord = stream.shapeCoordinate(rank, ordinal)
-			}
-			newValue := canonical.canonical[span.Start:span.End]
-			streamDataOff := streamBaseOff + holeStreamOff +
-				compactStreamHeader + 2*stream.dictCount + len(stream.dictData)
-			if streamDataOff < 0 || streamDataOff+len(stream.data) > payloadLen {
-				return nil, 0, false, nil
-			}
-
-			w, needsWrite, canPatch := computeInplaceColumnWrite(
-				&stream, streamDataOff, coord, newValue, valueBuf[:0],
-			)
-			if !canPatch {
-				return nil, 0, false, nil
-			}
-			if needsWrite {
-				writes = append(writes, w)
-			}
-			holeStreamOff += stream.encoded
-			streamRaw = streamRaw[stream.encoded:]
-			previousCanonical = span.End
-			previousStatic = staticEnd
-		}
-		lastStatic := binary.LittleEndian.Uint32(entry.template.ends[entry.template.holes*4:])
-		if lastStatic < previousStatic || int(lastStatic) != len(entry.template.static) ||
-			int(previousCanonical) > len(canonical.canonical) ||
-			!bytes.Equal(
-				entry.template.static[previousStatic:lastStatic],
-				canonical.canonical[previousCanonical:],
-			) {
-			return nil, 0, false, nil
+		var ok bool
+		var err error
+		writes, ok, err = collectInplaceColumnWrites(
+			stripe, change.Key, change.Value.Inline, builder, writes, valueBuf[:0],
+		)
+		if err != nil || !ok {
+			return nil, 0, false, err
 		}
 	}
+	return applyInplaceColumnWrites(dst, header.Generation, stripe, writes)
+}
 
-	page = dst[:len(stripe.page)]
+// TryPatchCompactLeafInPlaceReplacements is the unsorted-slice sibling of
+// TryPatchCompactLeafInPlace for parallel checkpoint fold workers whose
+// coalesced replacement slice retains overlay slot order. It rejects any
+// stamped/union stripe, duplicate key, non-zero stamp, insert, delete,
+// overflow, shape change, bit-width overflow, or missing dictionary entry.
+func TryPatchCompactLeafInPlaceReplacements(
+	dst []byte,
+	header CommonPrimaryLeafHeader,
+	stripe *CompactPrimaryStripeView,
+	replacements []CommonPrimaryUnifiedReplacement,
+	builder *UnifiedPrimaryLeafBuilder,
+) (page []byte, rows int, ok bool, err error) {
+	if stripe == nil || builder == nil || stripe.hasUnion || stripe.stamped ||
+		len(stripe.page) < PageHeaderSize+PageTrailerSize ||
+		len(dst) < len(stripe.page) || len(replacements) == 0 ||
+		header.Generation < stripe.header.Generation ||
+		header.Generation >= uint64(1)<<48 ||
+		commonPrimaryLeafOverlaps(dst[:len(stripe.page)], stripe.page) {
+		return nil, 0, false, nil
+	}
+	if header.StoreID != ([16]byte{}) && header.StoreID != stripe.header.StoreID {
+		return nil, 0, false, nil
+	}
+	var writeStack [64]inplaceColumnWrite
+	writes := writeStack[:0]
+	var valueBuf [256]byte
+	for i := range replacements {
+		rep := &replacements[i]
+		if len(rep.Key) == 0 || len(rep.Value) == 0 || !rep.Stamp.IsZero() {
+			return nil, 0, false, nil
+		}
+		for prev := 0; prev < i; prev++ {
+			if bytes.Equal(replacements[prev].Key, rep.Key) {
+				return nil, 0, false, nil
+			}
+		}
+		var ok bool
+		var err error
+		writes, ok, err = collectInplaceColumnWrites(
+			stripe, rep.Key, rep.Value, builder, writes, valueBuf[:0],
+		)
+		if err != nil || !ok {
+			return nil, 0, false, err
+		}
+	}
+	return applyInplaceColumnWrites(dst, header.Generation, stripe, writes)
+}
+
+func collectInplaceColumnWrites(
+	stripe *CompactPrimaryStripeView,
+	key, value []byte,
+	builder *UnifiedPrimaryLeafBuilder,
+	writes []inplaceColumnWrite,
+	valueBuf []byte,
+) ([]inplaceColumnWrite, bool, error) {
+	payloadLen := len(stripe.payload)
+	rank, found := stripe.FindKey(key)
+	if !found || stripe.IsOverflow(rank) {
+		return writes, false, nil
+	}
+	var shape, ordinal int
+	if stripe.shapeCount == 1 {
+		shape = 0
+		ordinal = rank
+	} else {
+		shape = stripe.rowShape(rank)
+		ordinal = stripe.shapeOrdinal(rank, shape)
+	}
+	entry, entryOK := stripe.shapeEntry(shape)
+	if !entryOK || ordinal < 0 || ordinal >= entry.rows {
+		return writes, false, nil
+	}
+	canonical, canonOK, canonErr := builder.canonicalSpanIndex(value)
+	if canonErr != nil {
+		return writes, false, canonErr
+	}
+	if !canonOK {
+		return writes, false, nil
+	}
+	spans := canonical.spans
+	if len(spans) != entry.template.holes {
+		return writes, false, nil
+	}
+	shapeOff := 0
+	if shape != 0 {
+		shapeOff = int(binary.LittleEndian.Uint32(stripe.shapeDir[(shape-1)*4:]))
+	}
+	if shapeOff < 0 || shapeOff+compactPrimaryShapeHeader > len(stripe.shapeData) {
+		return writes, false, nil
+	}
+	templateBytes := int(binary.LittleEndian.Uint32(stripe.shapeData[shapeOff+8:]))
+	streamBaseOff := stripe.shapeStart + shapeOff + compactPrimaryShapeHeader + templateBytes
+
+	previousCanonical, previousStatic := uint32(0), uint32(0)
+	streamRaw := entry.streamRaw
+	holeStreamOff := 0
+	for hole := 0; hole < entry.template.holes; hole++ {
+		staticEnd := binary.LittleEndian.Uint32(entry.template.ends[hole*4:])
+		span := spans[hole]
+		if staticEnd < previousStatic || span.Start < previousCanonical ||
+			span.End < span.Start || int(staticEnd) > len(entry.template.static) ||
+			int(span.End) > len(canonical.canonical) ||
+			!bytes.Equal(
+				entry.template.static[previousStatic:staticEnd],
+				canonical.canonical[previousCanonical:span.Start],
+			) {
+			return writes, false, nil
+		}
+		stream, admitted := admittedCompactStreamWithDict(streamRaw, stripe.dict)
+		if !admitted {
+			return writes, false, nil
+		}
+		if !stream.matchesShapeRows(entry.rows, stripe.rows) {
+			return writes, false, nil
+		}
+		coord := ordinal
+		if stripe.shapeCount != 1 {
+			coord = stream.shapeCoordinate(rank, ordinal)
+		}
+		newValue := canonical.canonical[span.Start:span.End]
+		streamDataOff := streamBaseOff + holeStreamOff +
+			compactStreamHeader + 2*stream.dictCount + len(stream.dictData)
+		if streamDataOff < 0 || streamDataOff+len(stream.data) > payloadLen {
+			return writes, false, nil
+		}
+
+		w, needsWrite, canPatch := computeInplaceColumnWrite(
+			&stream, streamDataOff, coord, newValue, valueBuf[:0],
+		)
+		if !canPatch {
+			return writes, false, nil
+		}
+		if needsWrite {
+			writes = append(writes, w)
+		}
+		holeStreamOff += stream.encoded
+		streamRaw = streamRaw[stream.encoded:]
+		previousCanonical = span.End
+		previousStatic = staticEnd
+	}
+	lastStatic := binary.LittleEndian.Uint32(entry.template.ends[entry.template.holes*4:])
+	if lastStatic < previousStatic || int(lastStatic) != len(entry.template.static) ||
+		int(previousCanonical) > len(canonical.canonical) ||
+		!bytes.Equal(
+			entry.template.static[previousStatic:lastStatic],
+			canonical.canonical[previousCanonical:],
+		) {
+		return writes, false, nil
+	}
+	return writes, true, nil
+}
+
+func applyInplaceColumnWrites(
+	dst []byte,
+	generation uint64,
+	stripe *CompactPrimaryStripeView,
+	writes []inplaceColumnWrite,
+) ([]byte, int, bool, error) {
+	page := dst[:len(stripe.page)]
 	copy(page, stripe.page)
-	binary.LittleEndian.PutUint64(page[24:32], header.Generation)
-	payload := page[PageHeaderSize : PageHeaderSize+payloadLen]
+	binary.LittleEndian.PutUint64(page[24:32], generation)
+	payload := page[PageHeaderSize : PageHeaderSize+len(stripe.payload)]
 	for i := range writes {
 		w := writes[i]
 		compactOverwriteBits(payload[w.dataOff:], w.bitOff, int(w.width), w.value)

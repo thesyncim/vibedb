@@ -186,6 +186,25 @@ func TestTryPatchCompactLeafInPlaceFailClosed(t *testing.T) {
 	}, builder); err != nil || ok {
 		t.Fatalf("overlapping dst accepted: ok=%v err=%v", ok, err)
 	}
+	// Unsorted replacements sibling must succeed and match sorted path.
+	reps := []CommonPrimaryUnifiedReplacement{
+		{Key: keys[17], Value: []byte(`{"date":"2024-06-30","id":17,"score":501,"tier":"team"}`)},
+		{Key: keys[5], Value: []byte(`{"date":"2024-06-30","id":5,"score":502,"tier":"pro"}`)},
+	}
+	gotRep, repRows, repOK, repErr := TryPatchCompactLeafInPlaceReplacements(dst, hdr, view, reps, builder)
+	if repErr != nil || !repOK || repRows != 128 {
+		t.Fatalf("TryPatchCompactLeafInPlaceReplacements = (%d,%v,%v)", repRows, repOK, repErr)
+	}
+	sortedChanges := []CompactPrimaryChange{
+		{Key: keys[5], Value: CommonPrimaryLeafValue{Inline: reps[1].Value}},
+		{Key: keys[17], Value: CommonPrimaryLeafValue{Inline: reps[0].Value}},
+	}
+	wantBuf := make([]byte, 65536)
+	wantPage, _, wantErr := MergeCompactPrimaryStripe(wantBuf, hdr, view, sortedChanges, CompactPrimaryStripeMaxRows, builder)
+	if wantErr != nil {
+		t.Fatalf("MergeCompactPrimaryStripe: %v", wantErr)
+	}
+	verifyStripeDecodedParity(t, gotRep, wantPage, storeID, 2)
 }
 
 func FuzzTryPatchCompactLeafInPlace(f *testing.F) {
