@@ -388,3 +388,52 @@ func BenchmarkReduceJoinStar100K(b *testing.B) {
 		})
 	}
 }
+
+func buildAllSurvivingStar131K() *JoinTree {
+	const factRows = 131_072
+	const dom = 1024
+	c0 := make([]uint32, factRows)
+	c1 := make([]uint32, factRows)
+	c2 := make([]uint32, factRows)
+	c3 := make([]uint32, factRows)
+	for i := range factRows {
+		c0[i] = uint32(i % dom)
+		c1[i] = uint32((i * 7) % dom)
+		c2[i] = uint32((i * 13) % dom)
+		c3[i] = uint32((i * 17) % dom)
+	}
+	makeDim := func() *JoinRelation {
+		col := make([]uint32, dom)
+		for i := range dom {
+			col[i] = uint32(i)
+		}
+		return NewJoinRelation("d", 64, [][]uint32{col}, nil)
+	}
+	return &JoinTree{
+		Relations: []*JoinRelation{
+			NewJoinRelation("fact", 1024, [][]uint32{c0, c1, c2, c3}, nil),
+			makeDim(),
+			makeDim(),
+			makeDim(),
+			makeDim(),
+		},
+		Edges: []JoinEdge{
+			{Parent: 0, ParentCol: 0, Child: 1, ChildCol: 0},
+			{Parent: 0, ParentCol: 1, Child: 2, ChildCol: 0},
+			{Parent: 0, ParentCol: 2, Child: 3, ChildCol: 0},
+			{Parent: 0, ParentCol: 3, Child: 4, ChildCol: 0},
+		},
+		Root: 0,
+	}
+}
+
+func BenchmarkReduceJoinStar131K_AllSurviving(b *testing.B) {
+	tree := buildAllSurvivingStar131K()
+	var sc ReduceScratch
+	_, _ = ReduceInto(tree, &sc)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_, _ = ReduceInto(tree, &sc)
+	}
+}
