@@ -448,6 +448,78 @@ func (s *stmt) QueryContext(
 // runtime. args must be connection-owned storage: it is cleared on return so an
 // idle session never pins caller values. Runtime callers copy interface headers
 // into conn.args before arriving here.
+func (s *stmt) tryFastDirectPointQuery(ctx context.Context, args []any) (*rows, bool, error) {
+	if err := s.checkPositionalArgumentCount(len(args)); err != nil {
+		return nil, true, err
+	}
+	if err := s.coerceArgs(args); err != nil {
+		return nil, true, err
+	}
+	if err := s.conn.usable(ctx); err != nil {
+		return nil, true, err
+	}
+	if s.conn.open {
+		return nil, true, errors.New("vibedb: close the current rows before querying again on this connection")
+	}
+	if err := s.checkRBAC(); err != nil {
+		return nil, true, err
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, true, err
+	}
+	c := s.conn
+	c.db.mu.RLock()
+	t, ok := c.db.tables[s.query.Table()]
+	if !ok || t == nil || t.meta.isUnpopulatedMatView() || t.collection == nil || s.pointPath != t.rowKeyPath() {
+		c.db.mu.RUnlock()
+		return nil, false, nil
+	}
+	limits, limitErr := tableMutationLimits(t)
+	if limitErr != nil {
+		c.db.mu.RUnlock()
+		return nil, false, nil
+	}
+	keys, keyErr := c.bindPointPredicateKeys(s.pointPredicate, args, limits.MaxKeyBytes)
+	if keyErr != nil || len(keys) != 1 {
+		c.db.mu.RUnlock()
+		return nil, false, nil
+	}
+	memLimit, memErr := driverQueryMemory(c.exec.Options)
+	if memErr != nil {
+		c.db.mu.RUnlock()
+		return nil, false, nil
+	}
+	document := c.pointRaw[:0]
+	var found bool
+	var readErr error
+	if t.isColumnar() {
+		document, found, readErr = getColumnarRowJSONFromTable(document, t.collection, byteview.Bytes(keys[0]))
+	} else {
+		document, found, readErr = t.collection.AppendRaw(document, byteview.Bytes(keys[0]))
+	}
+	c.pointRaw = document
+	c.db.mu.RUnlock()
+	if readErr != nil || !found {
+		return nil, false, nil
+	}
+	if memLimit >= 0 && int64(len(keys[0]))+int64(len(document)) > memLimit {
+		return nil, false, nil
+	}
+	c.pointSource.Bind(document)
+	cur, handled, runErr := s.query.RunDirectPointRaw(&c.exec, document, args, query.FromValidatedRaw(&c.pointSource))
+	if !handled {
+		return nil, false, nil
+	}
+	if runErr != nil {
+		return nil, true, runErr
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, true, err
+	}
+	c.open = true
+	return c.resetRows(s, cur, nil), true, nil
+}
+
 func (s *stmt) queryRows(ctx context.Context, args []any) (*rows, error) {
 	return s.queryRowsCandidates(ctx, args, nil, nil, nil)
 }
@@ -463,6 +535,17 @@ func (s *stmt) queryRowsCandidates(
 	candidateRead := candidateKeys != nil
 	if s.closed {
 		return nil, errors.New("vibedb: statement is closed")
+	}
+	if !candidateRead && s.query != nil && s.query.IsDirectPoint() &&
+		s.conn.pointRead == nil && s.conn.tx == nil && !s.conn.inExplicitTransaction() &&
+		s.conn.clock.depth == 0 && !s.mutationCTE && s.mutation == nil && !s.explain &&
+		!s.referencesGraph && !s.tempOp && !s.hasTempDep && s.portal == nil &&
+		s.outputProcedure() == nil && s.views == nil && s.conn.exec.Options.Graph == nil &&
+		s.pointCandidate && len(s.dependencies) <= 1 && s.conn.db != nil &&
+		(s.conn.db.wasmFuncs == nil || s.conn.db.wasmFuncs.Count() == 0) {
+		if r, ok, err := s.tryFastDirectPointQuery(ctx, args); ok {
+			return r, err
+		}
 	}
 	s.conn.enterStatement(ctx)
 	defer s.conn.leaveStatement()

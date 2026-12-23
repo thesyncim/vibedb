@@ -109,10 +109,12 @@ type Statement struct {
 	drivingPredicate        *sqlast.Expr
 	// correlation is immutable, cold metadata installed only on a LATERAL child.
 	// Live slot values belong to the child Exec.Workspace, never to Statement.
-	correlation *statementCorrelationPlan
-	extAgg      *statementExtAgg
-	distinctOn  *statementDistinctOn
-	tablePlan   *tableBatchPlan
+	correlation    *statementCorrelationPlan
+	extAgg         *statementExtAgg
+	distinctOn     *statementDistinctOn
+	tablePlan      *tableBatchPlan
+	directPoint    directPointProgram
+	hasDirectPoint bool
 
 	// c and q are this statement's own compiler and the Query it compiles
 	// into. They are values rather than pointers so a Statement is one
@@ -662,6 +664,7 @@ func prepareTreeInCorrelationContext(
 		return nil, err
 	}
 	s.prepareMode = false
+	s.hasDirectPoint = compileDirectPointProgram(s, &s.directPoint)
 	return s, nil
 }
 
@@ -1713,6 +1716,13 @@ func (s *Statement) runDirectInto(e *Exec, src Source, args []any) (Cursor, erro
 			"query: statement has %d placeholder(s) and %d argument(s) were bound",
 			s.params, len(args),
 		)
+	}
+	if src.kind == sourceValidatedRaw && s.hasDirectPoint {
+		if raw := (*ValidatedRawSource)(src.payload); raw != nil && len(raw.value) != 0 {
+			if cur, ok, err := s.tryRunDirectPointRaw(e, raw.value, args); ok {
+				return cur, err
+			}
+		}
 	}
 	if err := s.bind(args); err != nil {
 		return Cursor{}, err
