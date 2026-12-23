@@ -277,6 +277,17 @@ func TestLiveRF3CWPTTunnelSelectParity(t *testing.T) {
 	checkCWPTFlagExact(fullSelect+" WHERE id BETWEEN 100 AND 600 LIMIT 50", true, 50)
 	checkCWPTFlagExact("SELECT id, tenant FROM orders WHERE id >= 0", true, n)
 	checkCWPTFlagExact("SELECT id, id, tenant FROM orders", false, n)
+	// Compressed WHERE pushdown over live RF3 CWPT (single, compound AND, OR, IN, LIKE prefix, ALP1 decimal, NULL, + LIMIT).
+	checkCWPTFlagExact(fullSelect+" WHERE tenant = 'acme'", true, n/8)
+	checkCWPTFlagExact(fullSelect+" WHERE tenant = 'acme' LIMIT 10", true, 10)
+	checkCWPTFlagExact(fullSelect+" WHERE tenant = 'acme' AND status = 'err'", true, 25)
+	checkCWPTFlagExact(fullSelect+" WHERE tenant IN ('acme', 'globex')", true, n/4)
+	checkCWPTFlagExact(fullSelect+" WHERE url LIKE 'https://api.example.com/v1/tenants/acme/%'", true, n/8)
+	checkCWPTFlagExact(fullSelect+" WHERE note IS NULL", true, n-(n+4)/5)
+	checkCWPTFlagExact(fullSelect+" WHERE note IS NOT NULL", true, (n+4)/5)
+	checkCWPTFlagExact(fullSelect+" WHERE id BETWEEN 100 AND 600 AND tenant = 'acme'", true, 62)
+	// Fail-closed fallback on != (3-valued NULL safety).
+	checkCWPTFlagExact(fullSelect+" WHERE status != 'ok'", false, 0)
 	// LIMIT 0 returns 0 rows cleanly.
 	if zRows, _, _ := pgWireExecWithFormats(t, ln.Addr().String(), fullSelect+" LIMIT 0", []int16{0}); len(zRows) != 0 {
 		t.Fatalf("LIMIT 0 got %d rows, want 0", len(zRows))
@@ -366,7 +377,67 @@ func TestLiveRF3CWPTTunnelSelectParity(t *testing.T) {
 		})
 	}
 
-	// Measure live RF3 mTLS QuerySQLDirect A/B: 9/9 CWPT, BETWEEN, LIMIT 10 vs ORDER BY.
+	// Verify compressed WHERE pushdown parity byte-for-byte vs non-CWPT ORDER BY id DESC (reversed).
+	for _, tc := range []struct {
+		name string
+		sql  string
+		fmts []int16
+	}{
+		{"where_eq_text", fullSelect + " WHERE tenant = 'acme'", []int16{0}},
+		{"where_eq_binary", fullSelect + " WHERE tenant = 'acme'", []int16{1}},
+		{"where_eq_mixed", fullSelect + " WHERE tenant = 'acme'", []int16{1, 0, 0, 1, 1, 0, 0, 1, 0}},
+		{"where_decimal_ge_binary", fullSelect + " WHERE price >= 500.00", []int16{1}},
+		{"where_decimal_between_text", fullSelect + " WHERE price BETWEEN 100.00 AND 300.00", []int16{0}},
+		{"where_decimal_int_lit", fullSelect + " WHERE price >= 500", []int16{0}},
+		{"where_like_prefix_text", fullSelect + " WHERE url LIKE 'https://api.example.com/v1/tenants/acme/%'", []int16{0}},
+		{"where_and_binary", fullSelect + " WHERE tenant = 'acme' AND status = 'err'", []int16{1}},
+		{"where_and_limit10_binary", fullSelect + " WHERE tenant = 'acme' AND price >= 500.00 LIMIT 10", []int16{1}},
+		{"where_in_text", fullSelect + " WHERE tenant IN ('acme', 'globex')", []int16{0}},
+		{"where_or_binary", fullSelect + " WHERE status = 'err' OR tenant = 'wayne'", []int16{1}},
+		{"where_is_null_text", fullSelect + " WHERE note IS NULL", []int16{0}},
+		{"where_is_not_null_binary", fullSelect + " WHERE note IS NOT NULL", []int16{1}},
+		{"where_pk_and_tenant_mixed", fullSelect + " WHERE id BETWEEN 100 AND 600 AND tenant = 'acme'", []int16{1, 0, 0, 1, 1, 0, 0, 1, 0}},
+		{"where_ne_fallback_text", fullSelect + " WHERE status != 'ok'", []int16{0}},
+		{"where_no_match", fullSelect + " WHERE tenant = 'nobody'", []int16{0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotRows, gotNulls, gotOIDs := pgWireExecWithFormats(t, ln.Addr().String(), tc.sql, tc.fmts)
+			refSQL := tc.sql + " ORDER BY id DESC"
+			if strings.Contains(tc.sql, " LIMIT ") {
+				refSQL = strings.Replace(tc.sql, " LIMIT ", " ORDER BY id ASC LIMIT ", 1)
+				// Run ORDER BY id DESC on the non-limited query and compare prefix.
+				if idx := strings.Index(tc.sql, " LIMIT "); idx > 0 {
+					refSQL = tc.sql[:idx] + " ORDER BY id DESC"
+				}
+			}
+			refRows, refNulls, refOIDs := pgWireExecWithFormats(t, ln.Addr().String(), refSQL, tc.fmts)
+			// Reverse refRows so it's in ascending id order.
+			for i, j := 0, len(refRows)-1; i < j; i, j = i+1, j-1 {
+				refRows[i], refRows[j] = refRows[j], refRows[i]
+				refNulls[i], refNulls[j] = refNulls[j], refNulls[i]
+			}
+			if strings.Contains(tc.sql, " LIMIT 10") && len(refRows) > 10 {
+				refRows = refRows[:10]
+				refNulls = refNulls[:10]
+			}
+			if len(gotRows) != len(refRows) {
+				t.Fatalf("%s row count got=%d ref=%d", tc.name, len(gotRows), len(refRows))
+			}
+			if !equalUint32s(gotOIDs, refOIDs) {
+				t.Fatalf("%s OID mismatch got=%v ref=%v", tc.name, gotOIDs, refOIDs)
+			}
+			for r := range gotRows {
+				for col := range gotRows[r] {
+					if gotNulls[r][col] != refNulls[r][col] || !bytes.Equal(gotRows[r][col], refRows[r][col]) {
+						t.Fatalf("%s row %d col %d mismatch: got=(null=%v %q) ref=(null=%v %q)",
+							tc.name, r, col, gotNulls[r][col], gotRows[r][col], refNulls[r][col], refRows[r][col])
+					}
+				}
+			}
+		})
+	}
+
+	// Measure live RF3 mTLS QuerySQLDirect A/B: 9/9 CWPT, BETWEEN, WHERE pushdown, LIMIT 10 vs ORDER BY.
 	_ = checkCWPTFlag
 	for _, tc := range []struct {
 		name string
@@ -381,6 +452,14 @@ func TestLiveRF3CWPTTunnelSelectParity(t *testing.T) {
 		{"LiveRF3_OrderByDesc_BETWEEN_100_600", fullSelect + " WHERE id BETWEEN 100 AND 600 ORDER BY id DESC", false, 501},
 		{"LiveRF3_CWPT_LIMIT10", fullSelect + " LIMIT 10", true, 10},
 		{"LiveRF3_OrderBy_LIMIT10", fullSelect + " ORDER BY id LIMIT 10", false, 10},
+		{"LiveRF3_CWPT_WHERE_tenant_eq", fullSelect + " WHERE tenant = 'acme'", true, n / 8},
+		{"LiveRF3_OrderByDesc_WHERE_tenant_eq", fullSelect + " WHERE tenant = 'acme' ORDER BY id DESC", false, n / 8},
+		{"LiveRF3_CWPT_WHERE_price_ge500", fullSelect + " WHERE price >= 500.00", true, -1},
+		{"LiveRF3_OrderByDesc_WHERE_price_ge500", fullSelect + " WHERE price >= 500.00 ORDER BY id DESC", false, -1},
+		{"LiveRF3_CWPT_WHERE_like_pfx", fullSelect + " WHERE url LIKE 'https://api.example.com/v1/tenants/acme/%'", true, n / 8},
+		{"LiveRF3_OrderByDesc_WHERE_like_pfx", fullSelect + " WHERE url LIKE 'https://api.example.com/v1/tenants/acme/%' ORDER BY id DESC", false, n / 8},
+		{"LiveRF3_CWPT_WHERE_and_LIMIT10", fullSelect + " WHERE tenant = 'acme' AND price >= 500.00 LIMIT 10", true, 10},
+		{"LiveRF3_OrderByDesc_WHERE_and", fullSelect + " WHERE tenant = 'acme' AND price >= 500.00 ORDER BY id DESC", false, -1},
 	} {
 		var raw shardservice.RawColwireTarget
 		direct := &shardservice.DirectSQLTarget{RawColwire: &raw}
@@ -405,6 +484,10 @@ func TestLiveRF3CWPTTunnelSelectParity(t *testing.T) {
 		if raw.IsCWPT != tc.want {
 			t.Fatalf("%s: IsCWPT=%v want %v", tc.name, raw.IsCWPT, tc.want)
 		}
+		rows := tc.rows
+		if rows < 0 {
+			rows = raw.RowCount
+		}
 		const iters = 50
 		start := time.Now()
 		for range iters {
@@ -413,12 +496,13 @@ func TestLiveRF3CWPTTunnelSelectParity(t *testing.T) {
 			}
 		}
 		elapsed := time.Since(start)
-		t.Logf("%s: %.2f ms/op  %.0f ns/row  %d wireB (%.2f wireB/row)",
+		t.Logf("%s: %.2f ms/op  %.0f ns/row  %d wireB (%.2f wireB/row, %d rows)",
 			tc.name,
 			float64(elapsed.Microseconds())/float64(iters*1000),
-			float64(elapsed.Nanoseconds())/float64(iters*tc.rows),
+			float64(elapsed.Nanoseconds())/float64(iters*max(rows, 1)),
 			len(raw.Buf),
-			float64(len(raw.Buf))/float64(tc.rows))
+			float64(len(raw.Buf))/float64(max(rows, 1)),
+			rows)
 	}
 
 	// Dirty-txn fallback must see uncommitted writes.

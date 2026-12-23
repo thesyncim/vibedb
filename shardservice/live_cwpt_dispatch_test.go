@@ -234,6 +234,76 @@ func TestLiveCWPTDispatchZeroAllocs(t *testing.T) {
 	if !ws.RawIsCWPT {
 		t.Fatal("expected RawIsCWPT=true for non-empty CWPT frame")
 	}
+
+	// Verify filtered WHERE pushdown via TryStreamRawFiltered (0 allocs warm + exact counts + decodeCWPTToColwire fallback).
+	filtQueries := []struct {
+		name string
+		lq   storeio.LeafQuery
+		lim  int
+		want int
+	}{
+		{"tenant_eq", storeio.LeafQuery{Preds: []storeio.LeafPredicate{{Key: []byte("tenant"), Op: storeio.LeafPredEqString, Str: []byte("acme")}}}, -1, n / 4},
+		{"tenant_limit10", storeio.LeafQuery{Preds: []storeio.LeafPredicate{{Key: []byte("tenant"), Op: storeio.LeafPredEqString, Str: []byte("acme")}}}, 10, 10},
+		{"no_match_skip", storeio.LeafQuery{Preds: []storeio.LeafPredicate{{Key: []byte("tenant"), Op: storeio.LeafPredEqString, Str: []byte("missing_tenant")}}}, -1, 0},
+		{"tenant_in", storeio.LeafQuery{Preds: []storeio.LeafPredicate{{Key: []byte("tenant"), Op: storeio.LeafPredInStrings, Strs: [][]byte{[]byte("acme"), []byte("globex")}}}}, -1, n / 2},
+	}
+	for _, fq := range filtQueries {
+		t.Run("filtered_"+fq.name, func(t *testing.T) {
+			runFilt := func() error {
+				sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
+				sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
+				rows, handled, err := sink.TryStreamRawFiltered(&snap, pf, nil, nil, false, &fq.lq, fq.lim, -1, nil)
+				if err != nil || !handled || rows != fq.want {
+					return fmt.Errorf("TryStreamRawFiltered(%s): rows=%d handled=%v err=%v, want %d", fq.name, rows, handled, err, fq.want)
+				}
+				out, err := finishSQLRead(sink.cwptOut, sink.cwptRows, nil, names, MaxReplicatedSQLResultBytes)
+				if err != nil {
+					return err
+				}
+				dst = out[:0]
+				ws.Reset()
+				ws.RawColwire = true
+				if _, err := DecodeReplicatedSQLResponseInto(out, &ws); err != nil {
+					return err
+				}
+				if fq.want > 0 && (!ws.RawIsCWPT || ws.RawRows != fq.want) {
+					return fmt.Errorf("%s decoded: isCWPT=%v rows=%d, want true/%d", fq.name, ws.RawIsCWPT, ws.RawRows, fq.want)
+				}
+				return nil
+			}
+			if err := runFilt(); err != nil {
+				t.Fatal(err)
+			}
+			if a := testing.AllocsPerRun(20, func() {
+				if err := runFilt(); err != nil {
+					t.Fatal(err)
+				}
+			}); a != 0 {
+				t.Fatalf("filtered %s allocated %.2f times, want 0", fq.name, a)
+			}
+			// Verify non-RawColwire decodeCWPTToColwire path also handles row-masked CWPT identically.
+			if fq.want > 0 {
+				sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
+				sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
+				if _, handled, err := sink.TryStreamRawFiltered(&snap, pf, nil, nil, false, &fq.lq, fq.lim, -1, nil); err != nil || !handled {
+					t.Fatalf("fallback encode failed: %v %v", handled, err)
+				}
+				out, err := finishSQLRead(sink.cwptOut, sink.cwptRows, nil, names, MaxReplicatedSQLResultBytes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ws.Reset()
+				ws.RawColwire = false
+				resp, err := DecodeReplicatedSQLResponseInto(out, &ws)
+				if err != nil {
+					t.Fatalf("decodeCWPTToColwire(%s): %v", fq.name, err)
+				}
+				if resp.Rows.Len() != fq.want {
+					t.Fatalf("decodeCWPTToColwire(%s): got %d rows, want %d", fq.name, resp.Rows.Len(), fq.want)
+				}
+			}
+		})
+	}
 }
 
 func BenchmarkLiveCWPTDispatch(b *testing.B) {
@@ -326,5 +396,48 @@ func BenchmarkLiveCWPTDispatch(b *testing.B) {
 		}
 		b.ReportMetric(float64(wireBytes)/float64(n), "wireB/row")
 		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/row")
+	})
+
+	b.Run("CWPT_Filtered_tenant_acme_4096x7", func(b *testing.B) {
+		sink := sqlReadSinkPool.Get().(*sqlReadSink)
+		defer func() {
+			sink.w = resultWriter{}
+			sink.dst = nil
+			sink.names = nil
+			sink.limit = 0
+			sink.started = false
+			sink.cwptOut = nil
+			sink.cwptRows = 0
+			sink.cwptUsed = false
+			sqlReadSinkPool.Put(sink)
+		}()
+		lq := storeio.LeafQuery{
+			Preds: []storeio.LeafPredicate{
+				{Key: []byte("tenant"), Op: storeio.LeafPredEqString, Str: []byte("acme")},
+				{Key: []byte("price"), Op: storeio.LeafPredRangeDecimal, DecLo: storeio.ALPDecimal{Mant: 50000, Scale: 2}, DecHi: storeio.ALPDecimal{Mant: 100000, Scale: 2}, LoIncl: true, HiIncl: true},
+			},
+		}
+		dst := make([]byte, 0, 1<<20)
+		var wireBytes int
+		var gotRows int
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
+			sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
+			rows, handled, err := sink.TryStreamRawFiltered(&snap, pf, nil, nil, false, &lq, -1, -1, nil)
+			if err != nil || !handled {
+				b.Fatalf("TryStreamRawFiltered: rows=%d handled=%v err=%v", rows, handled, err)
+			}
+			out, err := finishSQLRead(sink.cwptOut, sink.cwptRows, nil, names, MaxReplicatedSQLResultBytes)
+			if err != nil {
+				b.Fatal(err)
+			}
+			wireBytes = len(out)
+			gotRows = rows
+			dst = out[:0]
+		}
+		b.ReportMetric(float64(wireBytes)/float64(max(gotRows, 1)), "wireB/row")
+		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/scan_row")
 	})
 }

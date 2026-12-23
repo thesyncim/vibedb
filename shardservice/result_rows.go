@@ -242,7 +242,8 @@ func decodeCWPTToColwire(src []byte, limits colwire.DecodeLimits) ([]byte, []byt
 			return nil, nil, errBadResultRows
 		}
 		total += rows
-		if !s.dec.IsMultiShape() && s.dec.SkipRows() == 0 {
+		keepMask := s.dec.KeepMask()
+		if !s.dec.IsMultiShape() && s.dec.SkipRows() == 0 && keepMask == nil {
 			blocks, err := s.dec.DecodeToBlocks(s.blocks, &s.blkWS)
 			if err != nil {
 				return nil, nil, errBadResultRows
@@ -274,10 +275,22 @@ func decodeCWPTToColwire(src []byte, limits colwire.DecodeLimits) ([]byte, []byt
 				s.spelled = s.spelled[:ncols]
 				s.spans = s.spans[:ncols]
 			}
-			for r := range rows {
+			totalLoop := rows
+			if keepMask != nil {
+				totalLoop = len(keepMask) * 8
+			}
+			emitted := 0
+			for r := range totalLoop {
+				if keepMask != nil && emitted >= rows {
+					break
+				}
 				sh := s.dec.RowShape(skip + r)
 				sr := s.shapeNext[sh]
 				s.shapeNext[sh] = sr + 1
+				if keepMask != nil && (keepMask[r>>3]>>(r&7))&1 == 0 {
+					continue
+				}
+				emitted++
 				s.cellBuf = s.cellBuf[:0]
 				for c := range ncols {
 					v, mode, mask := s.dec.ShapeColumn(sh, c)
