@@ -702,3 +702,129 @@ func BenchmarkMultiModalSelectivityRegimes(b *testing.B) {
 		}
 	})
 }
+
+func TestMultiModalPlannerVVR1AndZeroAllocs(t *testing.T) {
+	const (
+		n   = 512
+		dim = 64
+	)
+	rng := rand.New(rand.NewSource(17))
+	vecs := make([]float32, n*dim)
+	for i := range vecs {
+		vecs[i] = float32(rng.NormFloat64())
+	}
+	vvr, err := hnsw.BuildVamanaRaBitQ(hnsw.VamanaRaBitQConfig{
+		Dim:       dim,
+		Metric:    hnsw.MetricCosine,
+		Bits:      4,
+		MaxDegree: 24,
+		LBuild:    48,
+	}, vecs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	docIDs := make([]uint64, n)
+	for i := range n {
+		docIDs[i] = uint64(i)*10 + 7
+	}
+	qVec := vecs[:dim]
+
+	// Ensure PlanMultiModal picks MMPlanVVR1Vamana for unfiltered vector query
+	// when VVR1 is available, and preserves MMPlanBSIPreFilterRaBitQ when filtered.
+	unfiltered := PlanMultiModal(MultiModalQuerySpec{
+		CorpusRows:    100000,
+		TopK:          10,
+		HasVector:     true,
+		VectorDim:     dim,
+		HasVVR1:       true,
+		VVR1MaxDegree: 24,
+		VVR1Ef:        64,
+	}, DefaultMultiModalCostParams())
+	if unfiltered.Strategy != MMPlanVVR1Vamana {
+		t.Fatalf("expected MMPlanVVR1Vamana for unfiltered 100k corpus, got %s", unfiltered.Strategy)
+	}
+	filtered := PlanMultiModal(MultiModalQuerySpec{
+		CorpusRows:    100000,
+		TopK:          10,
+		HasRelFilter:  true,
+		RelExactCount: 500,
+		HasVector:     true,
+		VectorDim:     dim,
+		HasVVR1:       true,
+		VVR1MaxDegree: 24,
+		VVR1Ef:        64,
+	}, DefaultMultiModalCostParams())
+	if filtered.Strategy != MMPlanBSIPreFilterRaBitQ {
+		t.Fatalf("expected MMPlanBSIPreFilterRaBitQ for selective filtered query, got %s", filtered.Strategy)
+	}
+
+	exec := MultiModalExecutor{
+		VVR1:       vvr,
+		VVR1DocIDs: docIDs,
+		VVR1Ef:     64,
+	}
+	sc := NewMultiModalScratch()
+	q := &MultiModalQuery{Dense: qVec, TopK: 10}
+	hits, plan, err := exec.ExecuteInto(q, sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Strategy != MMPlanVVR1Vamana {
+		t.Fatalf("ExecuteInto picked %s, want MMPlanVVR1Vamana", plan.Strategy)
+	}
+	if len(hits) != 10 {
+		t.Fatalf("got %d hits, want 10", len(hits))
+	}
+	// Verify docID mapping matches VVR1 ordinal 0 -> 7.
+	if hits[0].DocID != 7 {
+		t.Fatalf("expected top hit DocID=7 (self), got %d", hits[0].DocID)
+	}
+	// Verify parity vs direct VVR1.SearchInto.
+	var directSc hnsw.VamanaRaBitQScratch
+	dIDs, dDists, err := vvr.SearchInto(qVec, 10, 64, &directSc, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range hits {
+		if hits[i].DocID != docIDs[dIDs[i]] || hits[i].Score != -dDists[i] {
+			t.Fatalf("hit %d mismatch: got=%+v want=(%d,%v)", i, hits[i], docIDs[dIDs[i]], -dDists[i])
+		}
+	}
+}
+
+func TestMultiModalPlannerVVR1ZeroAllocs(t *testing.T) {
+	const (
+		n   = 512
+		dim = 64
+	)
+	rng := rand.New(rand.NewSource(17))
+	vecs := make([]float32, n*dim)
+	for i := range vecs {
+		vecs[i] = float32(rng.NormFloat64())
+	}
+	vvr, err := hnsw.BuildVamanaRaBitQ(hnsw.VamanaRaBitQConfig{
+		Dim:       dim,
+		Metric:    hnsw.MetricCosine,
+		Bits:      4,
+		MaxDegree: 24,
+		LBuild:    48,
+	}, vecs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := MultiModalExecutor{VVR1: vvr, VVR1Ef: 64}
+	sc := NewMultiModalScratch()
+	q := &MultiModalQuery{Dense: vecs[:dim], TopK: 10}
+	for range 5 {
+		if _, _, err := exec.ExecuteInto(q, sc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if _, _, err := exec.ExecuteInto(q, sc); err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("MMPlanVVR1Vamana warm allocs = %.2f, want 0", allocs)
+	}
+}
