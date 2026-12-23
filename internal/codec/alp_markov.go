@@ -1,0 +1,637 @@
+package codec
+
+import (
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
+	"math"
+	"math/bits"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
+)
+
+const (
+	// ALPMagic identifies a lossless AFM1 float64 codec frame.
+	ALPMagic = "AFM1"
+	// ALPVersion is the canonical AFM1 frame version.
+	ALPVersion uint8 = 1
+
+	afmHdrLen = 24
+	afmCRCLen = 4
+
+	afmModeRaw           uint8 = 0
+	afmModeConst         uint8 = 1
+	afmModeRANS          uint8 = 2
+	afmModeByteXORRANS   uint8 = 3
+	afmModeByteDeltaRANS uint8 = 4
+	afmModeALP           uint8 = 5
+
+	afmSubFOR      uint8 = 0
+	afmSubDeltaFOR uint8 = 1
+
+	alpMaxExp = 18
+)
+
+var (
+	// ErrALPCorrupt reports any magic, version, CRC32C, or bounds failure.
+	ErrALPCorrupt = errors.New("codec: corrupt AFM1 float64 frame")
+	// ErrALPRange reports an out-of-range row index.
+	ErrALPRange = errors.New("codec: AFM1 row index out of range")
+
+	alpPow10 = [alpMaxExp + 1]float64{
+		1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+		1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18,
+	}
+)
+
+// ALPMode identifies the winning MDL strategy stored in an ALPFrame.
+type ALPMode uint8
+
+// ALPFrame is an immutable, validated read view over an AFM1 frame.
+// Safe for concurrent reads across goroutines.
+type ALPFrame struct {
+	body       []byte
+	mode       uint8
+	exp        uint8
+	fac        uint8
+	count      uint32
+	patchCount uint32
+	// Precomputed ALP body offsets.
+	subMode      uint8
+	forBase      uint64
+	forWidth     uint8 // bit width if bitPacked else byte width
+	bitPacked    bool
+	ransEncoded  bool
+	dataOff      uint32
+	dataLen      uint32
+	patchIdxOff  uint32
+	patchBitsOff uint32
+}
+
+// Count returns the number of float64 values in the frame.
+func (f *ALPFrame) Count() int { return int(f.count) }
+
+// Mode returns the MDL-selected encoding mode byte.
+func (f *ALPFrame) Mode() ALPMode { return ALPMode(f.mode) }
+
+// Params returns the selected ALP (exp, fac) parameters and exception patch count.
+func (f *ALPFrame) Params() (exp, fac uint8, patches uint32) {
+	return f.exp, f.fac, f.patchCount
+}
+
+// ALPDecodeScratch holds caller-owned reusable buffers for 0 B/op, 0 allocs/op
+// warm decoding. Not safe for concurrent use by multiple goroutines.
+type ALPDecodeScratch struct {
+	rans storeio.RANSScratch
+	tmp  []byte
+	ints []int64
+}
+
+func alpEncodeVal(v float64, exp, fac uint8) (int64, bool) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	// Scale using exact decimal powers: v * 10^exp / 10^fac == v * 10^(exp-fac).
+	scale := alpPow10[exp-fac]
+	sv := v * scale
+	if sv > 9e15 || sv < -9e15 {
+		return 0, false
+	}
+	enc := int64(math.RoundToEven(sv))
+	dec := alpDecodeVal(enc, exp, fac)
+	// Exact IEEE-754 bit comparison preserves -0.0, subnormals, and every mantissa bit.
+	if math.Float64bits(dec) != math.Float64bits(v) {
+		return 0, false
+	}
+	return enc, true
+}
+
+func alpDecodeVal(enc int64, exp, fac uint8) float64 {
+	return float64(enc) / alpPow10[exp-fac]
+}
+
+// MarshalALPInto encodes vals into a bit-exact, Castagnoli CRC32C-protected
+// AFM1 frame appended to dst[:0]. Strict MDL selection guarantees the output
+// never exceeds raw (8*len(vals) + 28 bytes).
+func MarshalALPInto(dst []byte, vals []float64) []byte {
+	n := len(vals)
+	if n == 0 {
+		out := growBytes(dst, afmHdrLen+afmCRCLen)
+		writeAFMHdr(out, afmModeRaw, 0, 0, 0, 0, 0)
+		return out
+	}
+
+	// Fast constant check (bit-exact so -0.0 vs +0.0 and NaN payloads stay exact).
+	b0 := math.Float64bits(vals[0])
+	allConst := true
+	for i := 1; i < n; i++ {
+		if math.Float64bits(vals[i]) != b0 {
+			allConst = false
+			break
+		}
+	}
+	if allConst {
+		out := growBytes(dst, afmHdrLen+8+afmCRCLen)
+		binary.LittleEndian.PutUint64(out[afmHdrLen:], b0)
+		writeAFMHdr(out, afmModeConst, 0, 0, uint32(n), 0, 8)
+		return out
+	}
+
+	// Baseline raw payload (always valid, guarantees zero expansion).
+	raw := make([]byte, n*8)
+	for i, v := range vals {
+		binary.LittleEndian.PutUint64(raw[i*8:], math.Float64bits(v))
+	}
+	bestMode := afmModeRaw
+	var bestExp, bestFac uint8
+	var bestPatches uint32
+	bestBody := raw
+
+	consider := func(mode, exp, fac uint8, patches uint32, body []byte) {
+		if len(body) > 0 && len(body) < len(bestBody) {
+			bestMode, bestExp, bestFac, bestPatches, bestBody = mode, exp, fac, patches, body
+		}
+	}
+
+	var rsc storeio.RANSScratch
+
+	// Candidate 1: direct VRA1 over raw IEEE-754 bytes.
+	if c, _, err := storeio.EncodeRANSInto(nil, raw, &rsc); err == nil {
+		consider(afmModeRANS, 0, 0, 0, c)
+	}
+
+	// Candidate 2: byte-transposed order-1 XOR + VRA1.
+	if n > 1 {
+		tx := make([]byte, n*8)
+		transposeXORBytes(tx, raw, n, false)
+		if c, _, err := storeio.EncodeRANSInto(nil, tx, &rsc); err == nil {
+			consider(afmModeByteXORRANS, 0, 0, 0, c)
+		}
+		transposeXORBytes(tx, raw, n, true)
+		if c, _, err := storeio.EncodeRANSInto(nil, tx, &rsc); err == nil {
+			consider(afmModeByteDeltaRANS, 0, 0, 0, c)
+		}
+	}
+
+	// Candidate 3: Lossless ALP decimal scaling + FOR/Delta-FOR + VRA1 + exact bit patches.
+	if body, exp, fac, pCnt, ok := tryEncodeALP(vals, &rsc); ok {
+		consider(afmModeALP, exp, fac, pCnt, body)
+	}
+
+	out := growBytes(dst, afmHdrLen+len(bestBody)+afmCRCLen)
+	copy(out[afmHdrLen:], bestBody)
+	writeAFMHdr(out, bestMode, bestExp, bestFac, uint32(n), bestPatches, uint32(len(bestBody)))
+	return out
+}
+
+func transposeXORBytes(dst, raw []byte, n int, delta bool) {
+	for lane := range 8 {
+		base := lane * n
+		prev := raw[lane]
+		dst[base] = prev
+		for i := 1; i < n; i++ {
+			cur := raw[i*8+lane]
+			if delta {
+				dst[base+i] = cur - prev
+			} else {
+				dst[base+i] = cur ^ prev
+			}
+			prev = cur
+		}
+	}
+}
+
+func untransposeXORBytes(dst, src []byte, n int, delta bool) {
+	for lane := range 8 {
+		base := lane * n
+		prev := src[base]
+		dst[lane] = prev
+		for i := 1; i < n; i++ {
+			var cur byte
+			if delta {
+				cur = prev + src[base+i]
+			} else {
+				cur = prev ^ src[base+i]
+			}
+			dst[i*8+lane] = cur
+			prev = cur
+		}
+	}
+}
+
+type alpCand struct {
+	exp  uint8
+	fac  uint8
+	hits int
+}
+
+func tryEncodeALP(vals []float64, rsc *storeio.RANSScratch) ([]byte, uint8, uint8, uint32, bool) {
+	n := len(vals)
+	sampleLen := min(n, 64)
+	step := max(1, n/sampleLen)
+
+	// Rank (exp, fac) pairs on evenly spaced sample; prefer smallest exp-fac diff.
+	var top [3]alpCand
+	for d := uint8(0); d <= 12; d++ {
+		hits := 0
+		for si := 0; si < n; si += step {
+			if _, ok := alpEncodeVal(vals[si], d, 0); ok {
+				hits++
+			}
+		}
+		if hits == 0 {
+			continue
+		}
+		c := alpCand{exp: d, fac: 0, hits: hits}
+		for slot := range 3 {
+			if c.hits > top[slot].hits {
+				top[slot], c = c, top[slot]
+			}
+		}
+	}
+	if top[0].hits < sampleLen/4 {
+		return nil, 0, 0, 0, false
+	}
+
+	var best []byte
+	var bestExp, bestFac uint8
+	var bestPatches uint32
+	encs := make([]int64, n)
+	deltas := make([]int64, n)
+	var patchIdx []uint32
+	var patchBits []uint64
+
+	for _, cand := range top {
+		if cand.hits == 0 {
+			continue
+		}
+		patchIdx = patchIdx[:0]
+		patchBits = patchBits[:0]
+		fillVal := int64(0)
+		haveFill := false
+		for i, v := range vals {
+			if ev, ok := alpEncodeVal(v, cand.exp, cand.fac); ok {
+				encs[i] = ev
+				if !haveFill {
+					fillVal = ev
+					haveFill = true
+				}
+			} else {
+				encs[i] = fillVal // keep exception slots inside value domain
+				patchIdx = append(patchIdx, uint32(i))
+				patchBits = append(patchBits, math.Float64bits(v))
+			}
+		}
+		// Backfill leading exceptions with first valid value to prevent range blowup.
+		if haveFill && len(patchIdx) > 0 && patchIdx[0] == 0 {
+			for _, pi := range patchIdx {
+				if encs[pi] == 0 {
+					encs[pi] = fillVal
+				} else {
+					break
+				}
+			}
+		}
+		// Skip if too many exceptions (patch overhead = 12 B/row!).
+		if len(patchIdx)*12 >= n*6 {
+			continue
+		}
+		// Race subFOR vs subDeltaFOR.
+		for _, sub := range []uint8{afmSubFOR, afmSubDeltaFOR} {
+			src := encs
+			if sub == afmSubDeltaFOR {
+				deltas[0] = encs[0]
+				for i := 1; i < n; i++ {
+					deltas[i] = encs[i] - encs[i-1]
+				}
+				src = deltas
+			}
+			pay := encodeALPIntStream(src, sub, rsc)
+			// Append exact patch table: [patchIdx u32...][patchBits u64...].
+			total := len(pay) + len(patchIdx)*12
+			if best != nil && total >= len(best) {
+				continue
+			}
+			buf := make([]byte, total)
+			copy(buf, pay)
+			po := len(pay)
+			for i, pi := range patchIdx {
+				binary.LittleEndian.PutUint32(buf[po+i*4:], pi)
+			}
+			bo := po + len(patchIdx)*4
+			for i, pb := range patchBits {
+				binary.LittleEndian.PutUint64(buf[bo+i*8:], pb)
+			}
+			best = buf
+			bestExp, bestFac, bestPatches = cand.exp, cand.fac, uint32(len(patchIdx))
+		}
+	}
+	if best == nil {
+		return nil, 0, 0, 0, false
+	}
+	return best, bestExp, bestFac, bestPatches, true
+}
+
+// encodeALPIntStream encodes src as [subMode:1][flags:1][base:8][width:1][dataLen:4][data].
+// flags bit0 = bit-packed, bit1 = VRA1-compressed byte-aligned deltas.
+func encodeALPIntStream(src []int64, subMode uint8, rsc *storeio.RANSScratch) []byte {
+	n := len(src)
+	mn, mx := src[0], src[0]
+	for _, v := range src[1:] {
+		if v < mn {
+			mn = v
+		}
+		if v > mx {
+			mx = v
+		}
+	}
+	span := uint64(mx) - uint64(mn)
+	bw := uint8(bits.Len64(span))
+	wb := uint8((int(bw) + 7) / 8)
+
+	var hdr [15]byte
+	hdr[0] = subMode
+	binary.LittleEndian.PutUint64(hdr[2:10], uint64(mn))
+	if wb == 0 {
+		hdr[1], hdr[10] = 0, 0
+		binary.LittleEndian.PutUint32(hdr[11:15], 0)
+		return hdr[:]
+	}
+
+	// Candidate A: exact bit-packed deltas.
+	bpLen := int(packedByteLen(uint64(n), bw))
+	bestFlags := uint8(0x01)
+	bestWidth := bw
+	var bestData []byte
+	deltasU := make([]uint64, n)
+	for i, v := range src {
+		deltasU[i] = uint64(v) - uint64(mn)
+	}
+	bestData = appendPackedU64(make([]byte, 0, bpLen), deltasU, bw)
+
+	// Candidate B: byte-aligned deltas + VRA1.
+	byteRaw := make([]byte, n*int(wb))
+	for i, d := range deltasU {
+		off := i * int(wb)
+		for b := range int(wb) {
+			byteRaw[off+b] = byte(d >> (uint(b) * 8))
+		}
+	}
+	if comp, _, err := storeio.EncodeRANSInto(nil, byteRaw, rsc); err == nil && len(comp) < len(bestData) {
+		bestFlags = 0x02
+		bestWidth = wb
+		bestData = comp
+	} else if len(byteRaw) < len(bestData) {
+		bestFlags = 0x00
+		bestWidth = wb
+		bestData = byteRaw
+	}
+
+	hdr[1] = bestFlags
+	hdr[10] = bestWidth
+	binary.LittleEndian.PutUint32(hdr[11:15], uint32(len(bestData)))
+	return append(hdr[:], bestData...)
+}
+
+func writeAFMHdr(out []byte, mode, exp, fac uint8, count, patches, bodyLen uint32) {
+	copy(out[0:4], ALPMagic)
+	out[4], out[5], out[6], out[7] = ALPVersion, mode, exp, fac
+	binary.LittleEndian.PutUint32(out[8:12], count)
+	binary.LittleEndian.PutUint32(out[12:16], patches)
+	binary.LittleEndian.PutUint32(out[16:20], bodyLen)
+	binary.LittleEndian.PutUint32(out[20:24], crc32.Checksum(out[:20], shredCRCTable))
+	binary.LittleEndian.PutUint32(out[afmHdrLen+int(bodyLen):], crc32.Checksum(out[afmHdrLen:afmHdrLen+int(bodyLen)], shredCRCTable))
+}
+
+// OpenALPFrame strictly validates an AFM1 frame (magic, version, header/body
+// Castagnoli CRC32C, bounds) and returns an immutable read view.
+func OpenALPFrame(data []byte) (*ALPFrame, error) {
+	if len(data) < afmHdrLen+afmCRCLen || string(data[:4]) != ALPMagic || data[4] != ALPVersion {
+		return nil, ErrALPCorrupt
+	}
+	if crc32.Checksum(data[:20], shredCRCTable) != binary.LittleEndian.Uint32(data[20:24]) {
+		return nil, ErrALPCorrupt
+	}
+	mode, exp, fac := data[5], data[6], data[7]
+	count := binary.LittleEndian.Uint32(data[8:12])
+	patchCount := binary.LittleEndian.Uint32(data[12:16])
+	bodyLen := binary.LittleEndian.Uint32(data[16:20])
+	if mode > afmModeALP || exp > alpMaxExp || fac > exp || patchCount > count {
+		return nil, ErrALPCorrupt
+	}
+	if uint64(afmHdrLen)+uint64(bodyLen)+uint64(afmCRCLen) != uint64(len(data)) {
+		return nil, ErrALPCorrupt
+	}
+	body := data[afmHdrLen : afmHdrLen+int(bodyLen)]
+	if crc32.Checksum(body, shredCRCTable) != binary.LittleEndian.Uint32(data[afmHdrLen+int(bodyLen):]) {
+		return nil, ErrALPCorrupt
+	}
+	f := &ALPFrame{body: body, mode: mode, exp: exp, fac: fac, count: count, patchCount: patchCount}
+	switch mode {
+	case afmModeRaw:
+		if uint64(count)*8 != uint64(bodyLen) {
+			return nil, ErrALPCorrupt
+		}
+	case afmModeConst:
+		if count > 0 && bodyLen != 8 {
+			return nil, ErrALPCorrupt
+		}
+	case afmModeALP:
+		if len(body) < 15 {
+			return nil, ErrALPCorrupt
+		}
+		f.subMode = body[0]
+		flags := body[1]
+		if f.subMode > afmSubDeltaFOR || flags&^0x03 != 0 {
+			return nil, ErrALPCorrupt
+		}
+		f.bitPacked = flags&0x01 != 0
+		f.ransEncoded = flags&0x02 != 0
+		f.forBase = binary.LittleEndian.Uint64(body[2:10])
+		f.forWidth = body[10]
+		f.dataLen = binary.LittleEndian.Uint32(body[11:15])
+		f.dataOff = 15
+		patchBytes := uint64(patchCount) * 12
+		if uint64(f.dataOff)+uint64(f.dataLen)+patchBytes != uint64(bodyLen) {
+			return nil, ErrALPCorrupt
+		}
+		f.patchIdxOff = f.dataOff + f.dataLen
+		f.patchBitsOff = f.patchIdxOff + patchCount*4
+	}
+	return f, nil
+}
+
+// DecodeALPBatchInto decodes all float64 values bit-exact into dst[:0],
+// achieving 0 B/op, 0 allocs/op warm when dst and sc are reused.
+func (f *ALPFrame) DecodeALPBatchInto(dst []float64, sc *ALPDecodeScratch) ([]float64, error) {
+	if sc == nil {
+		sc = &ALPDecodeScratch{}
+	}
+	n := int(f.count)
+	out := growFloat64(dst, n)
+	if n == 0 {
+		return out, nil
+	}
+	switch f.mode {
+	case afmModeRaw:
+		for i := range n {
+			out[i] = math.Float64frombits(binary.LittleEndian.Uint64(f.body[i*8:]))
+		}
+		return out, nil
+	case afmModeConst:
+		v := math.Float64frombits(binary.LittleEndian.Uint64(f.body[0:8]))
+		for i := range n {
+			out[i] = v
+		}
+		return out, nil
+	case afmModeRANS:
+		raw, _, err := storeio.DecodeRANSInto(sc.tmp[:0], f.body, n*8, &sc.rans)
+		if err != nil || len(raw) != n*8 {
+			return out[:0], ErrALPCorrupt
+		}
+		sc.tmp = raw
+		for i := range n {
+			out[i] = math.Float64frombits(binary.LittleEndian.Uint64(raw[i*8:]))
+		}
+		return out, nil
+	case afmModeByteXORRANS, afmModeByteDeltaRANS:
+		tr, _, err := storeio.DecodeRANSInto(sc.tmp[:0], f.body, n*8, &sc.rans)
+		if err != nil || len(tr) != n*8 {
+			return out[:0], ErrALPCorrupt
+		}
+		sc.tmp = tr
+		need := n * 8
+		// Decode directly into out via 8-byte stack assembly to avoid an extra slice.
+		var raw8 [8]byte
+		isDelta := f.mode == afmModeByteDeltaRANS
+		for i := range n {
+			if i == 0 {
+				for lane := range 8 {
+					raw8[lane] = tr[lane*n]
+				}
+			} else {
+				for lane := range 8 {
+					if isDelta {
+						raw8[lane] += tr[lane*n+i]
+					} else {
+						raw8[lane] ^= tr[lane*n+i]
+					}
+				}
+			}
+			out[i] = math.Float64frombits(binary.LittleEndian.Uint64(raw8[:]))
+		}
+		_ = need
+		return out, nil
+	case afmModeALP:
+		sc.ints = growInt64(sc.ints, n)
+		data := f.body[f.dataOff : f.dataOff+f.dataLen]
+		if f.forWidth == 0 {
+			for i := range n {
+				sc.ints[i] = int64(f.forBase)
+			}
+		} else if f.bitPacked {
+			if f.forWidth > 64 || uint64(len(data)) < packedByteLen(uint64(n), f.forWidth) {
+				return out[:0], ErrALPCorrupt
+			}
+			for i := range n {
+				sc.ints[i] = int64(f.forBase + readPackedU64(data, uint64(i), f.forWidth))
+			}
+		} else {
+			wb := int(f.forWidth)
+			if wb > 8 {
+				return out[:0], ErrALPCorrupt
+			}
+			raw := data
+			if f.ransEncoded {
+				var err error
+				raw, _, err = storeio.DecodeRANSInto(sc.tmp[:0], data, n*wb, &sc.rans)
+				if err != nil || len(raw) != n*wb {
+					return out[:0], ErrALPCorrupt
+				}
+				sc.tmp = raw
+			} else if len(raw) != n*wb {
+				return out[:0], ErrALPCorrupt
+			}
+			for i := range n {
+				var d uint64
+				off := i * wb
+				for b := range wb {
+					d |= uint64(raw[off+b]) << (uint(b) * 8)
+				}
+				sc.ints[i] = int64(f.forBase + d)
+			}
+		}
+		if f.subMode == afmSubDeltaFOR {
+			for i := 1; i < n; i++ {
+				sc.ints[i] += sc.ints[i-1]
+			}
+		}
+		scale := alpPow10[f.exp-f.fac]
+		for i := range n {
+			out[i] = float64(sc.ints[i]) / scale
+		}
+		// Apply exact IEEE-754 bit-pattern exception patches.
+		for p := range int(f.patchCount) {
+			idx := binary.LittleEndian.Uint32(f.body[int(f.patchIdxOff)+p*4:])
+			if idx >= f.count {
+				return out[:0], ErrALPCorrupt
+			}
+			bitsV := binary.LittleEndian.Uint64(f.body[int(f.patchBitsOff)+p*8:])
+			out[idx] = math.Float64frombits(bitsV)
+		}
+		return out, nil
+	}
+	return out[:0], ErrALPCorrupt
+}
+
+// DecodeALPAtInto returns the exact float64 value at row with 0 B/op, 0 allocs/op
+// warm. O(1) (plus O(log patches) if patched) for Raw, Const, and ALP-FOR modes.
+func (f *ALPFrame) DecodeALPAtInto(row int, sc *ALPDecodeScratch) (float64, error) {
+	if row < 0 || uint32(row) >= f.count {
+		return 0, ErrALPRange
+	}
+	switch f.mode {
+	case afmModeRaw:
+		return math.Float64frombits(binary.LittleEndian.Uint64(f.body[row*8:])), nil
+	case afmModeConst:
+		return math.Float64frombits(binary.LittleEndian.Uint64(f.body[0:8])), nil
+	case afmModeALP:
+		if f.subMode == afmSubFOR && !f.ransEncoded {
+			// Check sorted exception patch list via binary search.
+			lo, hi := 0, int(f.patchCount)
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				idx := int(binary.LittleEndian.Uint32(f.body[int(f.patchIdxOff)+mid*4:]))
+				if idx < row {
+					lo = mid + 1
+				} else if idx > row {
+					hi = mid
+				} else {
+					return math.Float64frombits(binary.LittleEndian.Uint64(f.body[int(f.patchBitsOff)+mid*8:])), nil
+				}
+			}
+			data := f.body[f.dataOff : f.dataOff+f.dataLen]
+			var enc int64
+			if f.forWidth == 0 {
+				enc = int64(f.forBase)
+			} else if f.bitPacked {
+				enc = int64(f.forBase + readPackedU64(data, uint64(row), f.forWidth))
+			} else {
+				wb := int(f.forWidth)
+				var d uint64
+				off := row * wb
+				for b := range wb {
+					d |= uint64(data[off+b]) << (uint(b) * 8)
+				}
+				enc = int64(f.forBase + d)
+			}
+			return alpDecodeVal(enc, f.exp, f.fac), nil
+		}
+	}
+	// Fallback for stream-entropy modes.
+	vals, err := f.DecodeALPBatchInto(nil, sc)
+	if err != nil {
+		return 0, err
+	}
+	return vals[row], nil
+}
