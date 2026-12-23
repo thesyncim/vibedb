@@ -337,7 +337,7 @@ func filterBitPackIntFast(dst []uint32, body []byte, rows int, op CascadePredOp,
 	base := int64(binary.LittleEndian.Uint64(body))
 	w := int(body[8])
 	packed := body[9:]
-	maxOff := cscBitMask(uint8(w))
+	maxOff := cascadeBitMask(uint8(w))
 	if w == 0 {
 		if evalOrderedPredInt(base, op, lo, hi) {
 			for i := range rows {
@@ -455,7 +455,7 @@ func filterBitPackIntFast(dst []uint32, body []byte, rows int, op CascadePredOp,
 			acc >>= uint(w)
 			accBits -= w
 		} else {
-			v = cscReadBits(packed, i*w, uint8(w))
+			v = cascadeReadBits(packed, i*w, uint8(w))
 		}
 		hit := v-loOff <= span
 		if hit != invert {
@@ -526,7 +526,7 @@ func filterDictBytesFast(dst []uint32, body []byte, rows int, op CascadePredOp, 
 		}
 		return dst, true, nil
 	}
-	mask := cscBitMask(uint8(w))
+	mask := cascadeBitMask(uint8(w))
 	var acc uint64
 	accBits := 0
 	pos := 0
@@ -550,7 +550,7 @@ func filterDictBytesFast(dst []uint32, body []byte, rows int, op CascadePredOp, 
 			acc >>= uint(w)
 			accBits -= w
 		} else {
-			off = cscReadBits(packed, i*w, uint8(w))
+			off = cascadeReadBits(packed, i*w, uint8(w))
 		}
 		id := uint64(base) + off
 		if id < 64 && matchMask&(1<<id) != 0 {
