@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
@@ -104,7 +105,7 @@ type txTable struct {
 	conflictRevision   uint64
 	statementRevision  uint64
 	serialReadCoarse   bool
-	serialReadSet      map[string]struct{}
+	serialReadSet      *bytemap.Set
 	serialReadOrder    []string
 	serialReadBytes    int
 	serialReadArena    []byte
@@ -404,6 +405,10 @@ func resetTableState(
 	writes := state.writes
 	reusable := writes.recycle(state.reusable)
 	serialReadOrder := state.serialReadOrder[:0]
+	serialReadSet := state.serialReadSet
+	if serialReadSet != nil {
+		serialReadSet.Reset()
+	}
 	serialReadChunks := state.serialReadChunks[:0]
 	keyChunks := state.keyChunks[:0]
 	existenceScratch := state.existenceScratch[:0]
@@ -428,6 +433,7 @@ func resetTableState(
 		snapshot:         snapshot,
 		refreshSnapshot:  refreshSnapshot,
 		writes:           writes,
+		serialReadSet:    serialReadSet,
 		serialReadOrder:  serialReadOrder,
 		serialReadChunks: serialReadChunks,
 		keyChunks:        keyChunks,
@@ -769,7 +775,7 @@ func (t *tx) trackSerializablePointReads(state *txTable, keys []string) {
 		return
 	}
 	for _, key := range keys {
-		if _, exists := state.serialReadSet[key]; exists {
+		if state.serialReadSet != nil && state.serialReadSet.Has(byteview.Bytes(key)) {
 			continue
 		}
 		if t.serialReadKeys >= txSerializableReadKeys ||
@@ -783,9 +789,9 @@ func (t *tx) trackSerializablePointReads(state *txTable, keys []string) {
 			return
 		}
 		if state.serialReadSet == nil {
-			state.serialReadSet = make(map[string]struct{})
+			state.serialReadSet = bytemap.NewSet(16)
 		}
-		state.serialReadSet[owned] = struct{}{}
+		state.serialReadSet.Add(byteview.Bytes(owned))
 		state.serialReadOrder = append(state.serialReadOrder, owned)
 		state.serialReadBytes += len(owned)
 		t.serialReadKeys++
