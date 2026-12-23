@@ -22,13 +22,20 @@ const (
 // without any per-slot metadata array. Staged references are not attached to a
 // serving cut until sync and namespace proof succeed. Evicting an older entry
 // early causes only a clean storage fallback.
+func ringOffset(cursor, arenaLen uint64) uint64 {
+	if arenaLen&(arenaLen-1) == 0 {
+		return cursor & (arenaLen - 1)
+	}
+	return cursor % arenaLen
+}
+
 func (s *NodeStore) cacheEntryPayloadLocked(entry *nodeTermCoordinate, data []byte) {
 	arenaLen := uint64(len(s.entryCacheArena))
 	n := uint64(len(data))
 	if arenaLen == 0 || n > nodeEntryCacheMaxPayloadBytes || n > arenaLen {
 		return
 	}
-	ringOff := s.entryCacheWriteCursor % arenaLen
+	ringOff := ringOffset(s.entryCacheWriteCursor, arenaLen)
 	skip := uint64(0)
 	if n != 0 && ringOff+n > arenaLen {
 		// Keep every cached payload contiguous in the ring so reads copy in
@@ -40,7 +47,7 @@ func (s *NodeStore) cacheEntryPayloadLocked(entry *nodeTermCoordinate, data []by
 	}
 	start := s.entryCacheWriteCursor + skip
 	if n != 0 {
-		copy(s.entryCacheArena[start%arenaLen:], data)
+		copy(s.entryCacheArena[ringOffset(start, arenaLen):], data)
 	}
 	s.entryCacheWriteCursor = start + n
 	entry.payloadGeneration = start + 1
@@ -61,7 +68,7 @@ func (s *NodeStore) cachedEntryValidLocked(entry nodeTermCoordinate) bool {
 	if age > arenaLen || n > age {
 		return false
 	}
-	if n != 0 && (pos%arenaLen)+n > arenaLen {
+	if n != 0 && ringOffset(pos, arenaLen)+n > arenaLen {
 		return false
 	}
 	return true
@@ -101,6 +108,7 @@ func (v *GroupView) cachedEntries(lo, hi, maxSize uint64) ([]*pb.Entry, bool, er
 	arenaLen := uint64(len(s.entryCacheArena))
 	count := 0
 	size := uint64(0)
+	totalPayload := 0
 	for index := lo; index < hi; index++ {
 		entry := cut.terms[index%nodeRecentTerms]
 		if entry.index != index || !s.cachedEntryValidLocked(entry) {
@@ -111,6 +119,7 @@ func (v *GroupView) cachedEntries(lo, hi, maxSize uint64) ([]*pb.Entry, bool, er
 			break
 		}
 		size += bytes
+		totalPayload += int(entry.payloadBytes)
 		count++
 	}
 	// No allocation until the whole selected prefix is proven resident. Payloads
@@ -118,10 +127,6 @@ func (v *GroupView) cachedEntries(lo, hi, maxSize uint64) ([]*pb.Entry, bool, er
 	// the publication lock.
 	if count == 0 {
 		return []*pb.Entry{}, true, nil
-	}
-	totalPayload := 0
-	for index := lo; index < lo+uint64(count); index++ {
-		totalPayload += int(cut.terms[index%nodeRecentTerms].payloadBytes)
 	}
 	var payloadArena []byte
 	if totalPayload > 0 {
@@ -140,7 +145,7 @@ func (v *GroupView) cachedEntries(lo, hi, maxSize uint64) ([]*pb.Entry, bool, er
 		slab.entry.Index = &slab.index
 		slab.entry.Type = &slab.entryType
 		if cached.payloadBytes > 0 {
-			offset := (cached.payloadGeneration - 1) % arenaLen
+			offset := ringOffset(cached.payloadGeneration-1, arenaLen)
 			n := copy(payloadArena[off:off+int(cached.payloadBytes)], s.entryCacheArena[offset:offset+uint64(cached.payloadBytes)])
 			slab.entry.Data = payloadArena[off : off+n : off+n]
 			off += n
