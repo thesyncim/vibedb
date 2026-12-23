@@ -107,6 +107,57 @@ func encodeUnifiedTestLeaf(
 	return page, count
 }
 
+func encodeBestUnifiedTestLeaf(
+	dst []byte,
+	header CommonPrimaryLeafHeader,
+	seed [16]byte,
+	records []CommonPrimaryLeafRecord,
+	bounds CommonPrimaryLeafBounds,
+	builder *UnifiedPrimaryLeafBuilder,
+) ([]byte, error) {
+	if err := builder.extract(records); err != nil {
+		return nil, err
+	}
+	if len(records) > builder.rawRenderCapacity(CommonPrimaryLeafMaxExtentBytes) {
+		return nil, ErrCommonPrimaryLeafFull
+	}
+	plan, err := builder.planPrefix(len(records))
+	if err != nil {
+		return nil, err
+	}
+	extent := 0
+	for _, candidate := range unifiedLeafExtents {
+		if candidate == CommonPrimaryLeafNarrowBytes &&
+			len(records) > unifiedNarrowExtentMaxRows {
+			continue
+		}
+		capacity := candidate - PageHeaderSize - PageTrailerSize
+		layout := commonPrimaryLeafLayoutFor(CommonPrimaryLeafWide, len(records), candidate)
+		if layout.heapStart != 0 && layout.heapStart+plan.contentBytes <= capacity {
+			extent = candidate
+			break
+		}
+	}
+	if extent == 0 {
+		return nil, ErrCommonPrimaryLeafFull
+	}
+	header.PageSize = uint32(extent)
+	return encodeCommonPrimaryUnifiedLeaf(
+		dst[:extent], header, seed, records, bounds, builder, false,
+	)
+}
+
+func unifiedTestTrivialRowCount(v *CommonPrimaryUnifiedLeafView) int {
+	n := 0
+	for rank := 0; rank < v.Len(); rank++ {
+		_, body, overflow, ok := v.RowRawAt(rank)
+		if ok && !overflow && len(body) > 0 && body[0] == unifiedRowTrivial {
+			n++
+		}
+	}
+	return n
+}
+
 func openUnifiedTestLeaf(
 	t testing.TB, page []byte,
 ) CommonPrimaryUnifiedLeafView {
@@ -143,13 +194,13 @@ func TestUnifiedLeafRoundTrip(t *testing.T) {
 	if view.Len() != count {
 		t.Fatalf("len = %d want %d", view.Len(), count)
 	}
-	if view.TemplateCount() == 0 {
+	if view.templateCount == 0 {
 		t.Fatal("expected at least one template")
 	}
-	if view.TrivialRowCount() == 0 {
+	if unifiedTestTrivialRowCount(&view) == 0 {
 		t.Fatal("expected trivial rows for the unique shapes")
 	}
-	if view.DictionaryCount() == 0 {
+	if view.dictionaryCount == 0 {
 		t.Fatal("expected dictionary entries for the categorical repeats")
 	}
 	storeID := unifiedTestStoreID()
@@ -162,10 +213,9 @@ func TestUnifiedLeafRoundTrip(t *testing.T) {
 		if !ok || !bytes.Equal(got, want[rank]) {
 			t.Fatalf("rank %d render: ok=%v\n got %q\nwant %q", rank, ok, got, want[rank])
 		}
-		body, overflow, found := view.LookupBodyHashed(
-			KeyHashBytes(storeID, records[rank].Key), records[rank].Key,
-		)
-		if !found || overflow {
+		foundRank := view.FirstRankFrom(records[rank].Key)
+		foundKey, body, overflow, found := view.RowRawAt(foundRank)
+		if !found || overflow || !bytes.Equal(foundKey, records[rank].Key) {
 			t.Fatalf("rank %d lookup found=%v overflow=%v", rank, found, overflow)
 		}
 		byKey, ok := view.AppendRowBody(nil, body)
@@ -207,14 +257,16 @@ func TestUnifiedLeafRoundTrip(t *testing.T) {
 	if count2 != count || !bytes.Equal(page, again) {
 		t.Fatalf("encode is not deterministic: count %d vs %d", count, count2)
 	}
-	// RenderRecords reproduces the canonical rows for the mutation path.
-	rendered, _, err := view.RenderRecords(nil, nil)
+	// RenderRecordsWithScratch reproduces the canonical rows for the mutation path.
+	rendered, err := view.RenderRecordsWithScratch(
+		NewPrimaryLeafMutationScratch(CommonPrimaryLeafMaxExtentBytes),
+	)
 	if err != nil {
-		t.Fatalf("RenderRecords: %v", err)
+		t.Fatalf("RenderRecordsWithScratch: %v", err)
 	}
 	for rank := range rendered {
 		if !bytes.Equal(rendered[rank].Value.Inline, want[rank]) {
-			t.Fatalf("RenderRecords rank %d mismatch", rank)
+			t.Fatalf("RenderRecordsWithScratch rank %d mismatch", rank)
 		}
 	}
 }
@@ -269,8 +321,8 @@ func TestUnifiedPrimaryRowRendererPlanCacheDifferential(t *testing.T) {
 		t.Fatalf("planned fixture encoded only %d/%d rows", count, len(records))
 	}
 	view := openUnifiedTestLeaf(t, page)
-	if view.TemplateCount() < 10 {
-		t.Fatalf("template count = %d, want at least 10", view.TemplateCount())
+	if view.templateCount < 10 {
+		t.Fatalf("template count = %d, want at least 10", view.templateCount)
 	}
 
 	admitted, ok := AdmittedCommonPrimaryUnifiedLeaf(
@@ -542,7 +594,7 @@ func TestUnifiedLeafPlanStableIntegerPatchMatchesFullPlanner(t *testing.T) {
 		t.Fatal(err)
 	}
 	fullRecords[replacementRank].Value.Inline = replacement.Value
-	full, err := EncodeBestCommonPrimaryUnifiedLeaf(
+	full, err := encodeBestUnifiedTestLeaf(
 		make([]byte, CommonPrimaryLeafMaxExtentBytes),
 		header, unifiedTestStoreID(), fullRecords, unifiedTestBounds(),
 		NewUnifiedPrimaryLeafBuilder(),
@@ -713,7 +765,7 @@ func TestUnifiedLeafPlanVariableWidthRejectsFullExtentAndCorruptBody(t *testing.
 	for rank := range records {
 		records[rank].Slot = baseRecords[rank].Slot
 	}
-	page, err := EncodeBestCommonPrimaryUnifiedLeaf(
+	page, err := encodeBestUnifiedTestLeaf(
 		make([]byte, CommonPrimaryLeafMaxExtentBytes),
 		CommonPrimaryLeafHeader{
 			StoreID: unifiedTestStoreID(), Generation: 1, Bucket: 0,
@@ -851,7 +903,7 @@ func TestUnifiedLeafPlanVariableWidthRejectsTrivialContentOverflow(t *testing.T)
 	); err != nil {
 		t.Fatalf("place fixture: %v", err)
 	}
-	page, err := EncodeBestCommonPrimaryUnifiedLeaf(
+	page, err := encodeBestUnifiedTestLeaf(
 		make([]byte, CommonPrimaryLeafMaxExtentBytes),
 		CommonPrimaryLeafHeader{
 			StoreID: unifiedTestStoreID(), Generation: 1, Bucket: 0,
@@ -863,13 +915,13 @@ func TestUnifiedLeafPlanVariableWidthRejectsTrivialContentOverflow(t *testing.T)
 		t.Fatalf("encode fixture: %v", err)
 	}
 	view := openUnifiedTestLeaf(t, page)
-	if view.TemplateCount() == 0 || view.TrivialRowCount() != 0 {
+	if view.templateCount == 0 || unifiedTestTrivialRowCount(&view) != 0 {
 		t.Fatalf(
 			"fixture templates/trivial rows = %d/%d",
-			view.TemplateCount(), view.TrivialRowCount(),
+			view.templateCount, unifiedTestTrivialRowCount(&view),
 		)
 	}
-	if got := view.TrivialContentBytes(); got != maxTrivialContent ||
+	if got := view.trivialBytes; got != maxTrivialContent ||
 		!CommonPrimaryUnifiedTrivialFits(count, got) ||
 		CommonPrimaryUnifiedTrivialFits(count, got+1) {
 		t.Fatalf("trivial certificate = %d cap %d", got, maxTrivialContent)
@@ -1039,10 +1091,10 @@ func TestUnifiedLeafPlannerDictionaryExcludesCanonicalIntegers(t *testing.T) {
 		t.Fatalf("encoded %d rows, want %d", count, len(records))
 	}
 	view := openUnifiedTestLeaf(t, page)
-	if view.DictionaryCount() == 0 {
+	if view.dictionaryCount == 0 {
 		t.Fatal("fixture did not produce a string dictionary entry")
 	}
-	for id := 0; id < view.DictionaryCount(); id++ {
+	for id := 0; id < view.dictionaryCount; id++ {
 		value := view.admittedDictionaryEntry(id)
 		if integer, ok := CanonicalIntValue(value); ok {
 			t.Fatalf("dictionary entry %d is canonical integer %d", id, integer)
@@ -1151,7 +1203,7 @@ func TestUnifiedLeafPlanStablePatchRandomizedMatchesFullPlanner(t *testing.T) {
 		for rank, value := range byRank {
 			fullRecords[rank].Value.Inline = value
 		}
-		full, err := EncodeBestCommonPrimaryUnifiedLeaf(
+		full, err := encodeBestUnifiedTestLeaf(
 			make([]byte, CommonPrimaryLeafMaxExtentBytes),
 			header, unifiedTestStoreID(), fullRecords, unifiedTestBounds(),
 			fullBuilder,
@@ -1306,7 +1358,7 @@ func BenchmarkUnifiedLeafPlanStableCheckpointFold(b *testing.B) {
 				b.Fatal(renderErr)
 			}
 			rows[replacementRank].Value.Inline = replacement.Value
-			if _, encodeErr := EncodeBestCommonPrimaryUnifiedLeaf(
+			if _, encodeErr := encodeBestUnifiedTestLeaf(
 				dst, header, storeID, rows, bounds, builder,
 			); encodeErr != nil {
 				b.Fatal(encodeErr)
@@ -1354,7 +1406,7 @@ func BenchmarkUnifiedLeafPlanStableCheckpointFold(b *testing.B) {
 				b.Fatal(renderErr)
 			}
 			rows[variableRank].Value.Inline = variableReplacement.Value
-			if _, encodeErr := EncodeBestCommonPrimaryUnifiedLeaf(
+			if _, encodeErr := encodeBestUnifiedTestLeaf(
 				dst, header, storeID, rows, bounds, builder,
 			); encodeErr != nil {
 				b.Fatal(encodeErr)
@@ -1386,15 +1438,15 @@ func TestUnifiedLeafSingleRow(t *testing.T) {
 	if !ok || string(got) != `{"a":1,"b":2}` {
 		t.Fatalf("render = %q ok=%v", got, ok)
 	}
-	if view.TrivialRowCount() != 1 || view.TemplateCount() != 0 {
+	if unifiedTestTrivialRowCount(&view) != 1 || view.templateCount != 0 {
 		t.Fatalf("singleton should be trivial: trivial=%d templates=%d",
-			view.TrivialRowCount(), view.TemplateCount())
+			unifiedTestTrivialRowCount(&view), view.templateCount)
 	}
 }
 
 func TestUnifiedLeafEmpty(t *testing.T) {
 	storeID := unifiedTestStoreID()
-	page, err := EncodeBestCommonPrimaryUnifiedLeaf(
+	page, err := encodeBestUnifiedTestLeaf(
 		make([]byte, CommonPrimaryLeafMaxExtentBytes),
 		CommonPrimaryLeafHeader{
 			StoreID: storeID, Generation: 1, Bucket: 0,
@@ -1409,15 +1461,13 @@ func TestUnifiedLeafEmpty(t *testing.T) {
 		t.Fatalf("empty leaf extent/class = %d/%d", len(page), PrimaryLeafClass(page))
 	}
 	view := openUnifiedTestLeaf(t, page)
-	if view.Len() != 0 || view.TrivialContentBytes() != commonPrimaryUnifiedHeaderBytes {
+	if view.Len() != 0 || view.trivialBytes != commonPrimaryUnifiedHeaderBytes {
 		t.Fatalf(
 			"empty leaf len/trivial bytes = %d/%d",
-			view.Len(), view.TrivialContentBytes(),
+			view.Len(), view.trivialBytes,
 		)
 	}
-	if _, _, found := view.LookupBodyHashed(
-		KeyHashBytes(storeID, []byte("missing")), []byte("missing"),
-	); found {
+	if view.FirstRankFrom([]byte("missing")) != view.Len() {
 		t.Fatal("empty leaf lookup found a row")
 	}
 }
@@ -1555,12 +1605,11 @@ func TestUnifiedLeafZeroAllocRead(t *testing.T) {
 	records, _ := unifiedTestCorpus(200)
 	page, count := encodeUnifiedTestLeaf(t, records)
 	view := openUnifiedTestLeaf(t, page)
-	storeID := unifiedTestStoreID()
 	dst := make([]byte, 0, 4096)
 	key := records[count/2].Key
-	hash := KeyHashBytes(storeID, key)
 	allocs := testing.AllocsPerRun(200, func() {
-		body, _, ok := view.LookupBodyHashed(hash, key)
+		rank := view.FirstRankFrom(key)
+		_, body, _, ok := view.RowRawAt(rank)
 		if !ok {
 			t.Fatal("lookup miss")
 		}
@@ -1884,12 +1933,12 @@ func BenchmarkUnifiedAppendRawByKey(b *testing.B) {
 		b.Fatal("admit")
 	}
 	key := records[count/2].Key
-	hash := KeyHashBytes(storeID, key)
 	out := make([]byte, 0, 4096)
 	docBytes := 0
 	b.ResetTimer()
 	for range b.N {
-		body, _, found := view.LookupBodyHashed(hash, key)
+		rank := view.FirstRankFrom(key)
+		_, body, _, found := view.RowRawAt(rank)
 		if !found {
 			b.Fatal("miss")
 		}
