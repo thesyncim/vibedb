@@ -104,10 +104,12 @@ func ExportPinnedSnapshot(plan SourceExportPlan) (
 	}
 	defer stage.abort()
 
-	digest := sha256.New()
+	scratch := sha256Pool.Get().(*sha256Scratch)
+	scratch.h.Reset()
+	defer sha256Pool.Put(scratch)
 	writer := singlePassExportWriter{
 		stage:     stage,
-		digest:    digest,
+		digest:    scratch.h,
 		workspace: plan.TransferWorkspace[:0],
 		ctx:       ctx,
 		budget:    plan.Budget,
@@ -129,7 +131,7 @@ func ExportPinnedSnapshot(plan SourceExportPlan) (
 	if writer.streamed != manifest.EncodedBytes {
 		return Descriptor{}, replicatedstate.SnapshotArtifactManifest{}, io.ErrUnexpectedEOF
 	}
-	descriptor := sourceDescriptor(plan, fence, manifest, digest)
+	descriptor := sourceDescriptorFromScratch(plan, fence, manifest, scratch)
 	if !descriptor.Valid() {
 		return Descriptor{}, replicatedstate.SnapshotArtifactManifest{}, ErrDescriptor
 	}
@@ -149,9 +151,11 @@ func exportPinnedSnapshotResumable(
 	lease *migrationbudget.Lease,
 	options replicatedstate.SnapshotArtifactOptions,
 ) (Descriptor, replicatedstate.SnapshotArtifactManifest, error) {
-	digest := sha256.New()
+	scratch := sha256Pool.Get().(*sha256Scratch)
+	scratch.h.Reset()
+	defer sha256Pool.Put(scratch)
 	firstPass := budgetedWriter{
-		ctx: ctx, budget: plan.Budget, lease: lease, writer: digest,
+		ctx: ctx, budget: plan.Budget, lease: lease, writer: scratch.h,
 		cost: func(bytes uint64) migrationbudget.Cost {
 			return migrationbudget.Cost{CPU: bytes}
 		},
@@ -160,7 +164,7 @@ func exportPinnedSnapshotResumable(
 	if err != nil {
 		return Descriptor{}, replicatedstate.SnapshotArtifactManifest{}, err
 	}
-	descriptor := sourceDescriptor(plan, fence, manifest, digest)
+	descriptor := sourceDescriptorFromScratch(plan, fence, manifest, scratch)
 	if !descriptor.Valid() {
 		return Descriptor{}, replicatedstate.SnapshotArtifactManifest{}, ErrDescriptor
 	}
@@ -239,6 +243,25 @@ func sourceDescriptor(
 ) Descriptor {
 	var artifactHash [sha256.Size]byte
 	copy(artifactHash[:], digest.Sum(nil))
+	return sourceDescriptorWithDigest(plan, fence, manifest, artifactHash)
+}
+
+func sourceDescriptorFromScratch(
+	plan SourceExportPlan,
+	fence replicatedstate.SnapshotFence,
+	manifest replicatedstate.SnapshotArtifactManifest,
+	digest *sha256Scratch,
+) Descriptor {
+	digest.h.Sum(digest.sum[:0])
+	return sourceDescriptorWithDigest(plan, fence, manifest, digest.sum)
+}
+
+func sourceDescriptorWithDigest(
+	plan SourceExportPlan,
+	fence replicatedstate.SnapshotFence,
+	manifest replicatedstate.SnapshotArtifactManifest,
+	artifactHash [sha256.Size]byte,
+) Descriptor {
 	return Descriptor{
 		Group: plan.Group, SourceMember: plan.SourceMember,
 		TargetMember: plan.TargetMember, TargetStore: plan.TargetStore,
