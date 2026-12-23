@@ -861,7 +861,7 @@ func (c *Table) commitPrimaryStructural(
 // its fresh cells. Other tablets can still share cells with that snapshot.
 // This proof never permits page retirement. Recheck under the reader fence.
 func (c *Table) columnarRoutesPrivate(tablet uint32) bool {
-	if !c.syncJournalLane() || c.readEpochs.AnyActive() {
+	if !c.syncJournalLane() || c.anyActiveReadEpochs() {
 		return false
 	}
 	since := c.primaryRouter.Load().TabletPrivateSince(tablet)
@@ -874,7 +874,7 @@ func (c *Table) columnarRoutesPrivate(tablet uint32) bool {
 func (c *Table) previousColumnarRouter(tablet uint32) *storeio.ResidentPrimaryRouter {
 	current := c.primaryRouter.Load()
 	previous := current.PreviousTabletRouter(tablet)
-	if previous == nil || c.readEpochs.AnyActive() || c.leases.Minimum(current.Generation()) < current.TabletPrivateSince(tablet) {
+	if previous == nil || c.anyActiveReadEpochs() || c.leases.Minimum(current.Generation()) < current.TabletPrivateSince(tablet) {
 		return nil
 	}
 	return previous
@@ -1466,6 +1466,7 @@ stageStructuralExactAndState:
 	c.installPrimaryExactResidentLocked(preparedExact)
 	if c.absorbOverlayStructuralPendingParent {
 		c.primaryPendingParents = c.primaryPendingParents[:0]
+		c.primaryPendingParentsNonEmpty.Store(false)
 		c.retirePrimaryVolatileRefLocked(c.absorbOverlayStructuralVolatile)
 		c.absorbOverlayStructuralPendingParent = false
 		c.absorbOverlayStructuralVolatile = storeio.PageRef{}

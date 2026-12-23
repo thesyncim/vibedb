@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/ext"
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/nodemem"
@@ -324,6 +325,9 @@ type postgresSession struct {
 	// session's reusable storage.
 	materializedShared bool
 	directTarget       shardservice.DirectSQLTarget
+	rawColwire         shardservice.RawColwireTarget
+	colwireDec         colwire.Decoder
+	colwireStream      gatewayColwireStream
 	cancelMu           sync.Mutex
 	cancel             context.CancelFunc
 	stmtCtx            *statementContext
@@ -2014,9 +2018,12 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		profile.MaxAggregateBytes = min(profile.MaxAggregateBytes, uint64(s.bytes))
 		profile.PerShardBytes = min(profile.PerShardBytes, profile.MaxAggregateBytes)
 	}
+	s.rawColwire.Populated = false
+	s.rawColwire.Buf = s.rawColwire.Buf[:0]
 	s.directTarget = shardservice.DirectSQLTarget{
-		Result: &s.materialized,
-		Arena:  &s.materializedArena,
+		Result:     &s.materialized,
+		Arena:      &s.materializedArena,
+		RawColwire: &s.rawColwire,
 	}
 	queryCtx := ctx
 	if rows.StreamingAllowed() && !p.explain {
@@ -2029,6 +2036,9 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 	}, profile, p.compiled.NumParams(), &p.execution, &s.directTarget)
 	if err != nil {
 		// A failed read exposes no rows or effects.
+		if s.rawColwire.Populated {
+			_ = s.releaseRawColwire()
+		}
 		if s.directTarget.Populated {
 			_ = s.releaseMaterialized()
 		}
@@ -2051,6 +2061,90 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		}
 		result.stream.session = s
 		streaming = true
+		return nil
+	}
+	if s.rawColwire.Populated {
+		if s.directTarget.Populated {
+			_ = s.releaseMaterialized()
+		}
+		raw := &s.rawColwire
+		if s.rows > 0 && raw.RowCount > s.rows ||
+			s.bytes > 0 && retainedResultBytes(raw.RowCount, raw.Columns, raw.WireBytes) > s.bytes {
+			_ = s.releaseRawColwire()
+			if handled, streamErr := s.streamAfterBound(ctx, p, args, rows); handled {
+				streaming = streamErr == nil
+				return streamErr
+			}
+			return ErrResultLimit
+		}
+		if raw.RowCount == 0 {
+			_ = s.releaseRawColwire()
+			return rows.SetMaterialized(query.Cursor{}, nil)
+		}
+		s.colwireDec.MaxRows = raw.Limits.Rows
+		s.colwireDec.MaxBytes = raw.Limits.Bytes
+		rest, decErr := s.colwireDec.Decode(raw.Buf)
+		if decErr != nil {
+			_ = s.releaseRawColwire()
+			return decErr
+		}
+		if len(rest) == 0 {
+			if err := rows.SetColwireBatch(&s.colwireDec, s.releaseRawColwire); err != nil {
+				_ = s.releaseRawColwire()
+				return err
+			}
+			return nil
+		}
+		if rows.StreamingAllowed() {
+			s.colwireStream = gatewayColwireStream{
+				dec:     &s.colwireDec,
+				rest:    rest,
+				first:   true,
+				release: s.releaseRawColwire,
+				session: s,
+			}
+			if err := rows.SetColwireStream(&s.colwireStream); err != nil {
+				_ = s.releaseRawColwire()
+				return err
+			}
+			streaming = true
+			return nil
+		}
+		// Multi-batch reply when caller disallowed streaming: fall back to materialized.
+		var cwRows colwire.Rows
+		if _, err := s.colwireDec.ReadRows(&cwRows, raw.Buf, raw.Limits); err != nil {
+			_ = s.releaseRawColwire()
+			return err
+		}
+		s.materializedShared = true
+		materialized := &s.materialized
+		if cap(materialized.Columns) < raw.Columns {
+			materialized.Columns = make([]query.ResultColumn, raw.Columns)
+		}
+		clear(materialized.Columns[:cap(materialized.Columns)])
+		materialized.Columns = materialized.Columns[:raw.Columns]
+		materialized.RowCount = cwRows.Len()
+		for i := range raw.Columns {
+			name := ""
+			if i < len(result.Columns) {
+				name = result.Columns[i].Name
+			}
+			materialized.Columns[i] = query.ResultColumn{Header: name, Cells: cwRows.Column(i)}
+		}
+		cursor, err := query.NewResultCursor(materialized)
+		if err != nil {
+			_ = s.releaseRawColwire()
+			_ = s.releaseMaterialized()
+			return err
+		}
+		if err := rows.SetMaterialized(cursor, func() error {
+			_ = s.releaseRawColwire()
+			return s.materializedRelease()
+		}); err != nil {
+			_ = s.releaseRawColwire()
+			_ = s.releaseMaterialized()
+			return err
+		}
 		return nil
 	}
 	materialized := &s.materialized
@@ -2272,4 +2366,62 @@ func (s *postgresSession) materializeGatewayResult(result *Result, rows *pgwire.
 // served it.
 func retainedResultBytes(rows, columns int, payload uint64) int64 {
 	return int64(rows)*int64(columns)*64 + 2*int64(min(payload, uint64(math.MaxInt64/4)))
+}
+
+type gatewayColwireStream struct {
+	dec     *colwire.Decoder
+	rest    []byte
+	first   bool
+	release func() error
+	session *postgresSession
+	err     error
+}
+
+func (s *gatewayColwireStream) NextColwireBatch() (*colwire.Decoder, bool, error) {
+	if s.err != nil {
+		return nil, false, s.err
+	}
+	if s.first {
+		s.first = false
+		return s.dec, true, nil
+	}
+	if len(s.rest) == 0 {
+		return nil, false, nil
+	}
+	rest, err := s.dec.Decode(s.rest)
+	if err != nil {
+		s.err = err
+		return nil, false, err
+	}
+	s.rest = rest
+	return s.dec, true, nil
+}
+
+func (s *gatewayColwireStream) Close() error {
+	s.rest = nil
+	s.first = false
+	var err error
+	if s.release != nil {
+		rel := s.release
+		s.release = nil
+		err = rel()
+	}
+	if s.session != nil {
+		sess := s.session
+		s.session = nil
+		sess.endStatement()
+	}
+	return err
+}
+
+func (s *postgresSession) releaseRawColwire() error {
+	s.colwireDec.Release()
+	s.colwireStream = gatewayColwireStream{}
+	s.rawColwire.Populated = false
+	if cap(s.rawColwire.Buf) > 1<<20 {
+		s.rawColwire.Buf = nil
+	} else {
+		s.rawColwire.Buf = s.rawColwire.Buf[:0]
+	}
+	return nil
 }

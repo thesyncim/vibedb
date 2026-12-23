@@ -729,9 +729,7 @@ func (runtime *Runtime) authorizeFrontendParticipantPeer(connection rafttranspor
 		return false
 	}
 	peer := connection.PeerIdentity()
-	runtime.controlRosterMu.RLock()
-	_, rostered := runtime.controlRoster[peer.Node]
-	runtime.controlRosterMu.RUnlock()
+	rostered := runtime.hasControlRosterNode(peer.Node)
 	if !rostered || runtime.config.Authorization == nil ||
 		runtime.config.Authorization.Check(peer.Node, serviceauthz.CapabilityTopology) != serviceauthz.DecisionAllow {
 		return false

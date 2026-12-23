@@ -7,11 +7,18 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/pierrec/lz4/v4"
 )
+
+func growBytes(dst []byte, n int) []byte {
+	start := len(dst)
+	dst = slices.Grow(dst, n)
+	return dst[:start+n]
+}
 
 const (
 	// DefaultDedupChunkBytes is the default content-addressed chunk size for
@@ -104,9 +111,8 @@ func encodeChunkBlob(
 			} else {
 				nextCompBuf = nextCompBuf[:bound]
 			}
-			var c lz4.Compressor
 			if comp == nil {
-				comp = &c
+				comp = new(lz4.Compressor)
 			}
 			n, compErr := comp.CompressBlock(raw, nextCompBuf)
 			if compErr == nil && n > 0 && n < len(raw) {
@@ -202,43 +208,49 @@ func decodeChunkBlob(encoded []byte, expectedRawHash [sha256.Size]byte, dstBuf [
 	return raw, hdr, nil
 }
 
+func validateChunkRecipe(recipe ChunkRecipe) (uint16, error) {
+	if recipe.ArtifactBytes == 0 || recipe.ArtifactHash == ([sha256.Size]byte{}) {
+		return 0, ErrArtifactEvidence
+	}
+	if recipe.HasParentRef {
+		if recipe.ParentRefDigest == ([sha256.Size]byte{}) || len(recipe.Chunks) != 0 {
+			return 0, ErrArtifactEvidence
+		}
+		return chunkRecipeFlagParentRef, nil
+	}
+	if recipe.ParentRefDigest != ([sha256.Size]byte{}) || recipe.ParentRefGroupIndex != 0 ||
+		len(recipe.Chunks) == 0 || len(recipe.Chunks) > AbsoluteMaxChunksPerArtifact {
+		return 0, ErrArtifactEvidence
+	}
+	var sum uint64
+	for _, entry := range recipe.Chunks {
+		if entry.ChunkHash == ([sha256.Size]byte{}) || entry.RawBytes == 0 ||
+			entry.RawBytes > MaxDedupChunkBytes || entry.StoredBytes < chunkBlobHeaderBytes+chunkBlobTrailerBytes+1 {
+			return 0, ErrArtifactEvidence
+		}
+		if uint64(entry.RawBytes) > recipe.ArtifactBytes-sum {
+			return 0, ErrArtifactEvidence
+		}
+		sum += uint64(entry.RawBytes)
+	}
+	if sum != recipe.ArtifactBytes {
+		return 0, ErrArtifactEvidence
+	}
+	return 0, nil
+}
+
 // AppendChunkRecipe encodes an authenticated ChunkRecipe with trailing SHA-256.
 func AppendChunkRecipe(dst []byte, recipe ChunkRecipe) ([]byte, error) {
-	if recipe.ArtifactBytes == 0 || recipe.ArtifactHash == ([sha256.Size]byte{}) {
-		return dst, ErrArtifactEvidence
-	}
-	var flags uint16
-	if recipe.HasParentRef {
-		flags = chunkRecipeFlagParentRef
-		if recipe.ParentRefDigest == ([sha256.Size]byte{}) || len(recipe.Chunks) != 0 {
-			return dst, ErrArtifactEvidence
-		}
-	} else {
-		if recipe.ParentRefDigest != ([sha256.Size]byte{}) || recipe.ParentRefGroupIndex != 0 ||
-			len(recipe.Chunks) == 0 || len(recipe.Chunks) > AbsoluteMaxChunksPerArtifact {
-			return dst, ErrArtifactEvidence
-		}
-		var sum uint64
-		for _, entry := range recipe.Chunks {
-			if entry.ChunkHash == ([sha256.Size]byte{}) || entry.RawBytes == 0 ||
-				entry.RawBytes > MaxDedupChunkBytes || entry.StoredBytes < chunkBlobHeaderBytes+chunkBlobTrailerBytes+1 {
-				return dst, ErrArtifactEvidence
-			}
-			if uint64(entry.RawBytes) > recipe.ArtifactBytes-sum {
-				return dst, ErrArtifactEvidence
-			}
-			sum += uint64(entry.RawBytes)
-		}
-		if sum != recipe.ArtifactBytes {
-			return dst, ErrArtifactEvidence
-		}
+	flags, err := validateChunkRecipe(recipe)
+	if err != nil {
+		return dst, err
 	}
 	size := chunkRecipeHeaderBytes + len(recipe.Chunks)*chunkRecipeEntryBytes + chunkRecipeTrailerBytes
 	if len(dst) > math.MaxInt-size {
 		return dst, ErrBound
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, size)...)
+	dst = growBytes(dst, size)
 	raw := dst[start:]
 	copy(raw[0:8], chunkRecipeMagic[:])
 	binary.BigEndian.PutUint16(raw[8:10], chunkRecipeVersion)
@@ -304,7 +316,7 @@ func OpenChunkRecipe(raw []byte) (ChunkRecipe, error) {
 			off += chunkRecipeEntryBytes
 		}
 	}
-	if _, err := AppendChunkRecipe(nil, recipe); err != nil {
+	if _, err := validateChunkRecipe(recipe); err != nil {
 		return ChunkRecipe{}, err
 	}
 	return recipe, nil
@@ -338,16 +350,23 @@ func appendResumableCheckpoint(dst []byte, cp resumableCheckpoint) ([]byte, erro
 		len(cp.Completed) > int(cp.GroupCount) {
 		return dst, ErrRepository
 	}
-	encodedRecipes := make([][]byte, len(cp.Completed))
+	var slab []byte
+	spans := make([]struct{ start, end int }, len(cp.Completed))
 	for i, item := range cp.Completed {
 		if item.GroupIndex >= cp.GroupCount || !item.Cut.Valid() {
 			return dst, ErrRepository
 		}
-		rawRecipe, err := AppendChunkRecipe(nil, item.Recipe)
+		start := len(slab)
+		var err error
+		slab, err = AppendChunkRecipe(slab, item.Recipe)
 		if err != nil {
 			return dst, err
 		}
-		encodedRecipes[i] = rawRecipe
+		spans[i] = struct{ start, end int }{start: start, end: len(slab)}
+	}
+	encodedRecipes := make([][]byte, len(cp.Completed))
+	for i, sp := range spans {
+		encodedRecipes[i] = slab[sp.start:sp.end]
 	}
 	return appendResumableCheckpointPayload(dst, cp, encodedRecipes)
 }
@@ -361,7 +380,7 @@ func appendResumableCheckpointPayload(dst []byte, cp resumableCheckpoint, encode
 		bodySize += resumeCheckpointGroupFixedBytes + len(rawRecipe)
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, bodySize)...)
+	dst = growBytes(dst, bodySize)
 	raw := dst[start:]
 	copy(raw[0:8], resumeCheckpointMagic[:])
 	binary.BigEndian.PutUint16(raw[8:10], resumeCheckpointVersion)
@@ -431,7 +450,14 @@ func openResumableCheckpoint(raw []byte) (resumableCheckpoint, error) {
 		return resumableCheckpoint{}, ErrRepository
 	}
 	cp.Completed = make([]resumableGroupState, completedCount)
-	seen := make(map[uint32]struct{}, completedCount)
+	words := (int(cp.GroupCount) + 63) / 64
+	var seenStack [8]uint64
+	var seen []uint64
+	if words <= len(seenStack) {
+		seen = seenStack[:words]
+	} else {
+		seen = make([]uint64, words)
+	}
 	off := resumeCheckpointHeaderSize
 	for i := range completedCount {
 		if trailerOff-off < resumeCheckpointGroupFixedBytes {
@@ -442,10 +468,11 @@ func openResumableCheckpoint(raw []byte) (resumableCheckpoint, error) {
 		if groupIdx >= cp.GroupCount {
 			return resumableCheckpoint{}, ErrRepository
 		}
-		if _, dup := seen[groupIdx]; dup {
+		w, bit := groupIdx>>6, uint64(1)<<(groupIdx&63)
+		if seen[w]&bit != 0 {
 			return resumableCheckpoint{}, ErrRepository
 		}
-		seen[groupIdx] = struct{}{}
+		seen[w] |= bit
 		cut := openGroupCut(raw[off : off+GroupCutBytes])
 		off += GroupCutBytes
 		if !cut.Valid() {
@@ -479,21 +506,47 @@ func openResumableCheckpoint(raw []byte) (resumableCheckpoint, error) {
 	return cp, nil
 }
 
-func chunkName(hash [sha256.Size]byte) string { return "k-" + digestText(hash) }
+func formatPrefixDigest(prefix string, hash [sha256.Size]byte) string {
+	var buf [96]byte
+	n := copy(buf[:], prefix)
+	hex.Encode(buf[n:n+sha256.Size*2], hash[:])
+	return string(buf[:n+sha256.Size*2])
+}
+
+func formatPrefixDigestSuffix(prefix string, hash [sha256.Size]byte, suffix string) string {
+	var buf [96]byte
+	n := copy(buf[:], prefix)
+	hex.Encode(buf[n:n+sha256.Size*2], hash[:])
+	n += sha256.Size * 2
+	n += copy(buf[n:], suffix)
+	return string(buf[:n])
+}
+
+func formatPrefixDigestIndex(prefix string, hash [sha256.Size]byte, index uint64) string {
+	var buf [96]byte
+	n := copy(buf[:], prefix)
+	hex.Encode(buf[n:n+sha256.Size*2], hash[:])
+	n += sha256.Size * 2
+	buf[n] = '-'
+	out := strconv.AppendUint(buf[:n+1], index, 16)
+	return string(out)
+}
+
+func chunkName(hash [sha256.Size]byte) string { return formatPrefixDigest("k-", hash) }
 func chunkTempName(hash [sha256.Size]byte, nonce uint64) string {
-	return "tk-" + digestText(hash) + "-" + strconv.FormatUint(nonce, 16)
+	return formatPrefixDigestIndex("tk-", hash, nonce)
 }
 func recipeName(digest [sha256.Size]byte, index int) string {
-	return "m-" + digestText(digest) + "-" + strconv.FormatUint(uint64(index), 16)
+	return formatPrefixDigestIndex("m-", digest, uint64(index))
 }
 func recipeTempName(digest [sha256.Size]byte, index int) string {
-	return "tm-" + digestText(digest) + "-" + strconv.FormatUint(uint64(index), 16)
+	return formatPrefixDigestIndex("tm-", digest, uint64(index))
 }
 func resumeName(operation [sha256.Size]byte) string {
-	return "resume-" + digestText(operation) + ".chk"
+	return formatPrefixDigestSuffix("resume-", operation, ".chk")
 }
 func resumeTempName(operation [sha256.Size]byte) string {
-	return "resume-" + digestText(operation) + ".chk.tmp"
+	return formatPrefixDigestSuffix("resume-", operation, ".chk.tmp")
 }
 
 func parseChunkTempName(name string) (digest [sha256.Size]byte, ok bool) {
@@ -506,8 +559,8 @@ func parseChunkTempName(name string) (digest [sha256.Size]byte, ok bool) {
 	if len(name) <= base+1 || !strings.HasPrefix(name, prefix) || name[base] != '-' {
 		return digest, false
 	}
-	n, err := hex.Decode(digest[:], []byte(name[len(prefix):base]))
-	if err != nil || n != sha256.Size || digestText(digest) != name[len(prefix):base] {
+	digest, ok = parseHexDigestLower(name[len(prefix):base])
+	if !ok {
 		return digest, false
 	}
 	if _, err := strconv.ParseUint(name[base+1:], 16, 64); err != nil {
@@ -530,11 +583,8 @@ func parseConsistentSidecarName(name string) (digest [sha256.Size]byte, temp boo
 	} else {
 		return digest, false, false
 	}
-	if len(rest) != sha256.Size*2 {
-		return digest, false, false
-	}
-	n, err := hex.Decode(digest[:], []byte(rest))
-	return digest, temp, err == nil && n == sha256.Size && digestText(digest) == rest
+	digest, ok = parseHexDigestLower(rest)
+	return digest, temp, ok
 }
 
 func parseResumeName(name string) (operation [sha256.Size]byte, temp bool, ok bool) {
@@ -551,11 +601,8 @@ func parseResumeName(name string) (operation [sha256.Size]byte, temp bool, ok bo
 	} else {
 		return operation, false, false
 	}
-	if len(rest) != sha256.Size*2 {
-		return operation, false, false
-	}
-	n, err := hex.Decode(operation[:], []byte(rest))
-	return operation, temp, err == nil && n == sha256.Size && digestText(operation) == rest
+	operation, ok = parseHexDigestLower(rest)
+	return operation, temp, ok
 }
 
 func normalizeDedupChunkBytes(requested int) (int, error) {

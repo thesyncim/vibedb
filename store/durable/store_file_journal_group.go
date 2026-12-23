@@ -2,6 +2,7 @@ package durable
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -81,12 +82,17 @@ type journalCommitGroup struct {
 	// deposited record but may advance both by much more than one.
 	depositedBytes     uint64
 	depositedMutations uint64
+	// syncedAtomic mirrors synced for wait-free fast return on already-covered
+	// tickets in journalGroupAwait without acquiring g.mu.
+	syncedAtomic atomic.Uint64
+
 	// synced is the highest deposited ticket a completed sync — or a checkpoint
 	// recycle, which folds every deposited record into the durable root — has
 	// proven durable. A waiter returns once synced >= its target.
 	synced          uint64
 	syncedBytes     uint64
 	syncedMutations uint64
+	waiters         int
 	// syncState tracks the group leader's explicit lifecycle:
 	//   journalSyncIdle      -> no sync leader active
 	//   journalSyncLingering -> leader elected, in coalescing window before capture
@@ -126,8 +132,10 @@ func (c *Table) initJournalGroupLocked() {
 	g.depositedBytes = 0
 	g.depositedMutations = 0
 	g.synced = 0
+	g.syncedAtomic.Store(0)
 	g.syncedBytes = 0
 	g.syncedMutations = 0
+	g.waiters = 0
 	g.syncState = journalSyncIdle
 	g.syncingThrough = 0
 	g.failedSyncThrough = 0
@@ -157,10 +165,13 @@ func (g *journalCommitGroup) recycleAdvance() {
 	g.mu.Lock()
 	if g.deposited > g.synced {
 		g.synced = g.deposited
+		g.syncedAtomic.Store(g.synced)
 		g.syncedBytes = g.depositedBytes
 		g.syncedMutations = g.depositedMutations
 	}
-	g.cond.Broadcast()
+	if g.waiters > 0 {
+		g.cond.Broadcast()
+	}
 	g.mu.Unlock()
 }
 
@@ -173,7 +184,9 @@ func (g *journalCommitGroup) fail(err error) {
 	if g.failed == nil {
 		g.failed = err
 	}
-	g.cond.Broadcast()
+	if g.waiters > 0 {
+		g.cond.Broadcast()
+	}
 	g.mu.Unlock()
 }
 
@@ -187,6 +200,9 @@ func (g *journalCommitGroup) fail(err error) {
 // preserving the device cause.
 func (c *Table) journalGroupAwait(target uint64) error {
 	g := &c.journalGroup
+	if g.syncedAtomic.Load() >= target {
+		return nil
+	}
 	g.mu.Lock()
 	for {
 		// Coverage is the waiter oracle. A later global poison cannot revoke a
@@ -207,7 +223,9 @@ func (c *Table) journalGroupAwait(target uint64) error {
 			// covered. Do not let the fallback race ahead of that fence result.
 			if g.syncState == journalSyncLingering ||
 				(g.syncState == journalSyncInFlight && target <= g.syncingThrough) {
+				g.waiters++
 				g.cond.Wait()
+				g.waiters--
 				continue
 			}
 			err := g.failed
@@ -215,7 +233,9 @@ func (c *Table) journalGroupAwait(target uint64) error {
 			return err
 		}
 		if g.syncState != journalSyncIdle {
+			g.waiters++
 			g.cond.Wait()
+			g.waiters--
 			continue
 		}
 		// Become the leader for one sync covering everything appended so far.
@@ -236,7 +256,9 @@ func (c *Table) journalGroupAwait(target uint64) error {
 		if g.deposited <= g.synced || g.failed != nil {
 			g.syncState = journalSyncIdle
 			g.syncingThrough = 0
-			g.cond.Broadcast()
+			if g.waiters > 0 {
+				g.cond.Broadcast()
+			}
 			continue
 		}
 		captured := g.deposited
@@ -268,7 +290,9 @@ func (c *Table) journalGroupAwait(target uint64) error {
 			}
 			g.syncState = journalSyncIdle
 			g.syncingThrough = 0
-			g.cond.Broadcast()
+			if g.waiters > 0 {
+				g.cond.Broadcast()
+			}
 			// Loop under the mutex: a concurrent recycle may already have made
 			// target durable, in which case successful coverage correctly wins.
 			continue
@@ -290,11 +314,16 @@ func (c *Table) journalGroupAwait(target uint64) error {
 		g.syncingThrough = 0
 		if captured > g.synced {
 			g.synced = captured
+			g.syncedAtomic.Store(captured)
 			g.syncedBytes = capturedBytes
 			g.syncedMutations = capturedMutations
 		}
-		g.cond.Broadcast()
-		// Loop: synced now covers target (target <= captured, since the caller
-		// appended before it became leader), so the next iteration returns nil.
+		if g.waiters > 0 {
+			g.cond.Broadcast()
+		}
+		if g.synced >= target {
+			g.mu.Unlock()
+			return nil
+		}
 	}
 }

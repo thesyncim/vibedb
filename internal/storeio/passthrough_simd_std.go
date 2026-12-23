@@ -1,0 +1,3 @@
+package storeio
+
+var filterStructuralRangeU32Impl = filterStructuralRangeU32Scalar

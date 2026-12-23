@@ -41,8 +41,9 @@
 //
 //	vector  = u8 mode, then FOR (mode 0-64 is the width: varint base, packed offsets),
 //	          delta (varint first, varint min step, u8 width, packed steps),
-//	          or RLE (uvarint runs, plain vector of values, plain vector of
-//	          run lengths minus one)
+//	          RLE (uvarint runs, plain vector of values, plain vector of
+//	          run lengths minus one), or FOR-delta (mode 67: u64 LE base,
+//	          u8 width, packed zigzag delta-1 residuals)
 //	section = u8 mode (0 stored, 1 LZ4), [uvarint compressed length], bytes;
 //	          the uncompressed length follows from the vectors before it
 //
@@ -223,21 +224,24 @@ type Encoder struct {
 	table    []uint32
 	chunks   [][]int64
 	// Plans computed while sizing the string layouts, reused when writing.
-	chunkPlans   []vecPlan
-	dictLensPlan vecPlan
-	codesPlan    vecPlan
-	lz4          lz4.Compressor
-	lz4Buf       []byte
-	seed         uint64
-	remap        []int64
-	shredder     shredder
-	marks        []nodeMark
-	invested     int // catalog bytes the reader keeps from this column
-	jsonBuf      []byte
-	fromCells    bool // the batch holds a result's cells
-	shapes       shapeWork
-	kept         storeio.ColumnBlock
-	keptNulls    []uint64
+	chunkPlans      []vecPlan
+	dictLensPlan    vecPlan
+	codesPlan       vecPlan
+	lz4             lz4.Compressor
+	lz4Buf          []byte
+	seed            uint64
+	remap           []int64
+	shredder        shredder
+	marks           []nodeMark
+	invested        int // catalog bytes the reader keeps from this column
+	jsonBuf         []byte
+	fromCells       bool // the batch holds a result's cells
+	shapes          shapeWork
+	kept            storeio.ColumnBlock
+	keptNulls       []uint64
+	keptNonNull     []uint64
+	keptIdx         []uint32
+	forDeltaScratch []uint64
 }
 
 // NewEncoder returns an encoder for batches of columns columns.
@@ -403,7 +407,7 @@ func (e *Encoder) AppendCell(col int, c query.Cell) {
 			raw = e.spell
 		}
 		n := len(raw)
-		if n >= 2 && raw[0] == '"' && raw[n-1] == '"' && bytes.IndexByte(raw[1:n-1], '\\') < 0 {
+		if n >= 2 && raw[0] == '"' && raw[n-1] == '"' && plainContent(raw[1:n-1]) {
 			e.addString(b, raw)
 			return
 		}
@@ -429,7 +433,7 @@ func (e *Encoder) addSpelling(b *colBuilder, raw []byte) {
 	case 't', 'f':
 		e.addBool(b, raw[0] == 't')
 	case '"':
-		if bytes.IndexByte(raw, '\\') < 0 {
+		if n := len(raw); n >= 2 && raw[n-1] == '"' && plainContent(raw[1:n-1]) {
 			e.addString(b, raw)
 		} else {
 			e.addSpelled(b, raw)

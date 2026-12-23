@@ -53,7 +53,7 @@ func (idx *TrigramIndex) SearchSubstringInto(
 	// Resolve posting lists and short-circuit immediately if any trigram is absent.
 	scratch.terms = scratch.terms[:0]
 	for _, t := range scratch.queryTrgms {
-		listIdx, ok := idx.dict[t]
+		listIdx, ok := idx.dict.get(t)
 		if !ok {
 			return scratch.docIDs
 		}
@@ -118,7 +118,7 @@ func (idx *TrigramIndex) searchSubstringCaseExpandedLocked(
 			for i1 := 0; i1 < n1; i1++ {
 				for i2 := 0; i2 < n2; i2++ {
 					vt := PackTrigram(v0[i0], v1[i1], v2[i2])
-					listIdx, ok := idx.dict[vt]
+					listIdx, ok := idx.dict.get(vt)
 					if !ok || idx.postings[listIdx].totalDocs == 0 {
 						continue
 					}
@@ -297,7 +297,7 @@ func (idx *TrigramIndex) SearchSimilarInto(
 
 	scratch.terms = scratch.terms[:0]
 	for _, t := range scratch.queryTrgms {
-		listIdx, ok := idx.dict[t]
+		listIdx, ok := idx.dict.get(t)
 		if !ok {
 			continue
 		}
@@ -509,7 +509,7 @@ func (idx *TrigramIndex) searchSimilarAllLiveLocked(qLen int, filter func(uint64
 
 	if qLen > 0 {
 		for _, t := range scratch.queryTrgms {
-			listIdx, ok := idx.dict[t]
+			listIdx, ok := idx.dict.get(t)
 			if !ok {
 				continue
 			}
@@ -589,7 +589,7 @@ func (idx *TrigramIndex) SearchTopKInto(
 
 	scratch.terms = scratch.terms[:0]
 	for _, t := range scratch.queryTrgms {
-		listIdx, ok := idx.dict[t]
+		listIdx, ok := idx.dict.get(t)
 		if !ok {
 			continue
 		}

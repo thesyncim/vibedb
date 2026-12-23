@@ -70,6 +70,13 @@ type Machine struct {
 	entryHasher        normalEntryHasher
 	mutationPlan       []finalMutation
 	mutationTimes      []*hlc.StatementTimes // planMutations scratch; empty between batches
+	rmbCursor          *replication.CompactBatchCursor
+	rmbKeyArena        []byte
+	rmbValArena        []byte
+	rmbTimesArena      []hlc.StatementTimes
+	rmbRowKey          [replication.MaxMutationKeyBytes]byte
+	rmbRowVal          []byte
+	rmbRowTimes        hlc.StatementTimes
 	canonicalMutations canonicalMutationScratch
 	commandPlanScratch commandPlanScratch
 	intentScratch      intentWorkspace
