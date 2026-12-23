@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/thesyncim/vibejson"
@@ -56,19 +57,35 @@ func CompileDocumentPointProgram(
 		}
 		pointers[ordinal] = pointer
 	}
-	h := sha256.New()
-	_, _ = h.Write(documentPointProgramDomain)
+	total := len(documentPointProgramDomain) + 8
+	for _, column := range columns {
+		total += 8 + len(column)
+	}
 	var fixed [8]byte
 	binary.LittleEndian.PutUint32(fixed[0:4], uint32(NativeMapperVersion))
 	fixed[4], fixed[5] = bucketBits, byte(len(columns))
+	program := &DocumentPointProgram{
+		mapper: NewNativeMapperWithBucketBits(len(columns), bucketBits), pointers: pointers,
+	}
+	if total <= 256 {
+		var buf [256]byte
+		n := copy(buf[:], documentPointProgramDomain)
+		n += copy(buf[n:], fixed[:])
+		for _, column := range columns {
+			binary.LittleEndian.PutUint64(buf[n:n+8], uint64(len(column)))
+			n += 8
+			n += copy(buf[n:], column)
+		}
+		program.digest = sha256.Sum256(buf[:n])
+		return program, nil
+	}
+	h := sha256.New()
+	_, _ = h.Write(documentPointProgramDomain)
 	_, _ = h.Write(fixed[:])
 	for _, column := range columns {
 		binary.LittleEndian.PutUint64(fixed[:], uint64(len(column)))
 		_, _ = h.Write(fixed[:])
-		_, _ = h.Write([]byte(column))
-	}
-	program := &DocumentPointProgram{
-		mapper: NewNativeMapperWithBucketBits(len(columns), bucketBits), pointers: pointers,
+		_, _ = io.WriteString(h, column)
 	}
 	_ = h.Sum(program.digest[:0])
 	return program, nil

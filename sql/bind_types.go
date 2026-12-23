@@ -135,12 +135,214 @@ type typeBinder struct {
 	fallbackTable string
 	err           error
 	outer         []*SelectStmt
+	inlineSeen    [8]*SelectStmt
+	inlineSeenN   uint8
 	seen          map[*SelectStmt]bool
+	inlineCTEs    [8]struct {
+		query *SelectStmt
+		cte   *CommonTableExpr
+	}
+	inlineCTEsN   uint8
 	ctes          map[*SelectStmt]*CommonTableExpr
-	outputs       map[*SelectStmt][]SQLType
-	stars         map[starColumn]SQLType
-	captured      map[*PathExpr]SQLType
-	ptr           []byte
+	inlineOutputs [8]struct {
+		query *SelectStmt
+		types []SQLType
+	}
+	inlineOutputsN uint8
+	outputs        map[*SelectStmt][]SQLType
+	inlineStars    [8]struct {
+		key starColumn
+		typ SQLType
+	}
+	inlineStarsN   uint8
+	stars          map[starColumn]SQLType
+	inlineCaptured [8]struct {
+		path *PathExpr
+		typ  SQLType
+	}
+	inlineCapturedN uint8
+	captured        map[*PathExpr]SQLType
+	ptr             []byte
+}
+
+func (b *typeBinder) markSeen(s *SelectStmt) bool {
+	if s == b.first {
+		return false
+	}
+	if b.first == nil {
+		b.first = s
+		return true
+	}
+	if b.seen != nil {
+		if b.seen[s] {
+			return false
+		}
+		b.seen[s] = true
+		return true
+	}
+	for i := uint8(0); i < b.inlineSeenN; i++ {
+		if b.inlineSeen[i] == s {
+			return false
+		}
+	}
+	if int(b.inlineSeenN) < len(b.inlineSeen) {
+		b.inlineSeen[b.inlineSeenN] = s
+		b.inlineSeenN++
+		return true
+	}
+	b.seen = make(map[*SelectStmt]bool, len(b.inlineSeen)*2)
+	for i := uint8(0); i < b.inlineSeenN; i++ {
+		b.seen[b.inlineSeen[i]] = true
+	}
+	b.seen[s] = true
+	return true
+}
+
+func (b *typeBinder) setCTE(q *SelectStmt, cte *CommonTableExpr) {
+	if b.ctes != nil {
+		b.ctes[q] = cte
+		return
+	}
+	for i := uint8(0); i < b.inlineCTEsN; i++ {
+		if b.inlineCTEs[i].query == q {
+			b.inlineCTEs[i].cte = cte
+			return
+		}
+	}
+	if int(b.inlineCTEsN) < len(b.inlineCTEs) {
+		b.inlineCTEs[b.inlineCTEsN].query = q
+		b.inlineCTEs[b.inlineCTEsN].cte = cte
+		b.inlineCTEsN++
+		return
+	}
+	b.ctes = make(map[*SelectStmt]*CommonTableExpr, len(b.inlineCTEs)*2)
+	for i := uint8(0); i < b.inlineCTEsN; i++ {
+		b.ctes[b.inlineCTEs[i].query] = b.inlineCTEs[i].cte
+	}
+	b.ctes[q] = cte
+}
+
+func (b *typeBinder) getCTE(q *SelectStmt) *CommonTableExpr {
+	if b.ctes != nil {
+		return b.ctes[q]
+	}
+	for i := uint8(0); i < b.inlineCTEsN; i++ {
+		if b.inlineCTEs[i].query == q {
+			return b.inlineCTEs[i].cte
+		}
+	}
+	return nil
+}
+
+func (b *typeBinder) getCaptured(p *PathExpr) (SQLType, bool) {
+	if b.captured != nil {
+		t, ok := b.captured[p]
+		return t, ok
+	}
+	for i := uint8(0); i < b.inlineCapturedN; i++ {
+		if b.inlineCaptured[i].path == p {
+			return b.inlineCaptured[i].typ, true
+		}
+	}
+	return SQLTypeUnknown, false
+}
+
+func (b *typeBinder) setCaptured(p *PathExpr, t SQLType) {
+	if b.captured != nil {
+		b.captured[p] = t
+		return
+	}
+	for i := uint8(0); i < b.inlineCapturedN; i++ {
+		if b.inlineCaptured[i].path == p {
+			b.inlineCaptured[i].typ = t
+			return
+		}
+	}
+	if int(b.inlineCapturedN) < len(b.inlineCaptured) {
+		b.inlineCaptured[b.inlineCapturedN].path = p
+		b.inlineCaptured[b.inlineCapturedN].typ = t
+		b.inlineCapturedN++
+		return
+	}
+	b.captured = make(map[*PathExpr]SQLType, len(b.inlineCaptured)*2)
+	for i := uint8(0); i < b.inlineCapturedN; i++ {
+		b.captured[b.inlineCaptured[i].path] = b.inlineCaptured[i].typ
+	}
+	b.captured[p] = t
+}
+
+func (b *typeBinder) getStar(k starColumn) (SQLType, bool) {
+	if b.stars != nil {
+		t, ok := b.stars[k]
+		return t, ok
+	}
+	for i := uint8(0); i < b.inlineStarsN; i++ {
+		if b.inlineStars[i].key == k {
+			return b.inlineStars[i].typ, true
+		}
+	}
+	return SQLTypeUnknown, false
+}
+
+func (b *typeBinder) setStar(k starColumn, t SQLType) {
+	if b.stars != nil {
+		b.stars[k] = t
+		return
+	}
+	for i := uint8(0); i < b.inlineStarsN; i++ {
+		if b.inlineStars[i].key == k {
+			b.inlineStars[i].typ = t
+			return
+		}
+	}
+	if int(b.inlineStarsN) < len(b.inlineStars) {
+		b.inlineStars[b.inlineStarsN].key = k
+		b.inlineStars[b.inlineStarsN].typ = t
+		b.inlineStarsN++
+		return
+	}
+	b.stars = make(map[starColumn]SQLType, len(b.inlineStars)*2)
+	for i := uint8(0); i < b.inlineStarsN; i++ {
+		b.stars[b.inlineStars[i].key] = b.inlineStars[i].typ
+	}
+	b.stars[k] = t
+}
+
+func (b *typeBinder) getOutput(q *SelectStmt) ([]SQLType, bool) {
+	if b.outputs != nil {
+		t, ok := b.outputs[q]
+		return t, ok
+	}
+	for i := uint8(0); i < b.inlineOutputsN; i++ {
+		if b.inlineOutputs[i].query == q {
+			return b.inlineOutputs[i].types, true
+		}
+	}
+	return nil, false
+}
+
+func (b *typeBinder) setOutput(q *SelectStmt, types []SQLType) {
+	if b.outputs != nil {
+		b.outputs[q] = types
+		return
+	}
+	for i := uint8(0); i < b.inlineOutputsN; i++ {
+		if b.inlineOutputs[i].query == q {
+			b.inlineOutputs[i].types = types
+			return
+		}
+	}
+	if int(b.inlineOutputsN) < len(b.inlineOutputs) {
+		b.inlineOutputs[b.inlineOutputsN].query = q
+		b.inlineOutputs[b.inlineOutputsN].types = types
+		b.inlineOutputsN++
+		return
+	}
+	b.outputs = make(map[*SelectStmt][]SQLType, len(b.inlineOutputs)*2)
+	for i := uint8(0); i < b.inlineOutputsN; i++ {
+		b.outputs[b.inlineOutputs[i].query] = b.inlineOutputs[i].types
+	}
+	b.outputs[q] = types
 }
 
 // starColumn is a column read through a query whose select list has a star.
@@ -150,17 +352,8 @@ type starColumn struct {
 }
 
 func (b *typeBinder) statement(s *SelectStmt) {
-	if s == nil || s == b.first || b.seen[s] {
+	if s == nil || !b.markSeen(s) {
 		return
-	}
-	// A single SELECT needs neither a visited map nor an outer scope.
-	if b.first == nil {
-		b.first = s
-	} else {
-		if b.seen == nil {
-			b.seen = make(map[*SelectStmt]bool)
-		}
-		b.seen[s] = true
 	}
 	if s.With != nil {
 		for i := range s.With.CTEs {
@@ -168,10 +361,7 @@ func (b *typeBinder) statement(s *SelectStmt) {
 			if cte.Query == nil {
 				continue
 			}
-			if b.ctes == nil {
-				b.ctes = make(map[*SelectStmt]*CommonTableExpr)
-			}
-			b.ctes[cte.Query] = cte
+			b.setCTE(cte.Query, cte)
 		}
 		for i := range s.With.CTEs {
 			b.statement(s.With.CTEs[i].Query)
@@ -333,7 +523,7 @@ func (b *typeBinder) path(owner *SelectStmt, p *PathExpr) {
 		}
 		return
 	}
-	if t, ok := b.captured[p]; ok {
+	if t, ok := b.getCaptured(p); ok {
 		p.Type = t
 		return
 	}
@@ -372,10 +562,7 @@ func (b *typeBinder) capture(c *CorrelationSpec) {
 		if i := len(b.outer) - bind.Depth; i >= 0 && i < len(b.outer) {
 			t = b.pathType(b.outer[i], bind.Source, bind.Segments, ref.Path.JSONStep)
 		}
-		if b.captured == nil {
-			b.captured = make(map[*PathExpr]SQLType)
-		}
-		b.captured[ref.Path] = t
+		b.setCaptured(ref.Path, t)
 	}
 }
 
@@ -452,7 +639,7 @@ func (b *typeBinder) outputType(q *SelectStmt, name string) SQLType {
 // list passes through from its FROM items.
 func (b *typeBinder) starType(q *SelectStmt, name string) SQLType {
 	key := starColumn{q, name}
-	if t, ok := b.stars[key]; ok {
+	if t, ok := b.getStar(key); ok {
 		return t
 	}
 	t := SQLTypeUnknown
@@ -464,10 +651,7 @@ func (b *typeBinder) starType(q *SelectStmt, name string) SQLType {
 			t = b.relationPath(q, i, segments)
 		}
 	}
-	if b.stars == nil {
-		b.stars = make(map[starColumn]SQLType)
-	}
-	b.stars[key] = t
+	b.setStar(key, t)
 	return t
 }
 
@@ -513,14 +697,14 @@ func (b *typeBinder) outputTypes(q *SelectStmt) ([]SQLType, []string) {
 	for i := range leaf.Columns {
 		names[i] = OutputColumnName(&leaf.Columns[i])
 	}
-	if cte := b.ctes[q]; cte != nil {
+	if cte := b.getCTE(q); cte != nil {
 		for i := range cte.Columns {
 			if i < len(names) {
 				names[i] = cte.Columns[i]
 			}
 		}
 	}
-	if cached, ok := b.outputs[q]; ok {
+	if cached, ok := b.getOutput(q); ok {
 		return cached, names
 	}
 	types := make([]SQLType, len(leaf.Columns))
@@ -536,10 +720,7 @@ func (b *typeBinder) outputTypes(q *SelectStmt) ([]SQLType, []string) {
 			}
 		}
 	}
-	if b.outputs == nil {
-		b.outputs = make(map[*SelectStmt][]SQLType)
-	}
-	b.outputs[q] = types
+	b.setOutput(q, types)
 	return types, names
 }
 
