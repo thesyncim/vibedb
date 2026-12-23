@@ -764,7 +764,7 @@ func (c *Table) buildFoldImage(bounds storeio.FreeLogBounds) ([]storeio.FreeExte
 func (c *Table) loadDirtySegments(
 	dst []storeio.FreeExtent, bounds storeio.FreeLogBounds,
 ) ([]storeio.FreeExtent, error) {
-	c.freeReadBack = append(c.freeReadBack[:0], make([]bool, len(c.freeSegments))...)
+	c.freeReadBack = resetBoolSlice(c.freeReadBack, len(c.freeSegments))
 	if c.freeDirtyAll {
 		// Rebuilding everything from memory is only correct when memory holds
 		// everything. Any segment the store never read has to be read now.
@@ -1604,7 +1604,7 @@ func (c *Table) retireFreeLogPages(state *fileStoreState, folded bool) error {
 			return err
 		}
 	}
-	c.freeRetired = append(c.freeRetired[:0], make([]bool, len(c.freeSegments))...)
+	c.freeRetired = resetBoolSlice(c.freeRetired, len(c.freeSegments))
 	return c.retireDirtyFreeSegments(state)
 }
 
@@ -1786,9 +1786,15 @@ func (c *Table) overlayFreeFoldEdits(
 
 // resetFreeDirty declares every published segment to match the in-memory set,
 // which is true exactly after a fold has written the ones that did not.
+func resetBoolSlice(dst []bool, n int) []bool {
+	dst = slices.Grow(dst[:0], n)[:n]
+	clear(dst)
+	return dst
+}
+
 func (c *Table) resetFreeDirty() {
-	c.freeDirty = append(c.freeDirty[:0], make([]bool, len(c.freeSegments))...)
-	c.freeNamed = append(c.freeNamed[:0], make([]bool, len(c.freeSegments))...)
+	c.freeDirty = resetBoolSlice(c.freeDirty, len(c.freeSegments))
+	c.freeNamed = resetBoolSlice(c.freeNamed, len(c.freeSegments))
 	c.freeDirtyCount = 0
 	c.freeDirtyAll = len(c.freeSegments) == 0
 	if len(c.freeResident) != len(c.freeSegments) {
@@ -1797,7 +1803,7 @@ func (c *Table) resetFreeDirty() {
 		// everything it carried forward it did not: the two lists are rebuilt
 		// together in commitFreeLog, and this is the fallback for the paths that
 		// do not go through it.
-		c.freeResident = append(c.freeResident[:0], make([]bool, len(c.freeSegments))...)
+		c.freeResident = resetBoolSlice(c.freeResident, len(c.freeSegments))
 	}
 }
 

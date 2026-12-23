@@ -8,6 +8,7 @@ package serviceauthz
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"slices"
 	"sync/atomic"
@@ -543,9 +544,106 @@ func (request ServiceRequest) fence() ServiceFence {
 }
 
 type directoryState struct {
-	cut           ServiceDirectoryCut
-	bindings      map[rafttransport.NodeID]ServiceBinding
-	continuations map[[32]byte]CommittedFrontendContinuationGrant
+	cut               ServiceDirectoryCut
+	bindingSlots      []int32 // 1-based index into cut.Bindings (0 = empty)
+	continuationSlots []int32 // 1-based index into cut.ContinuationGrants (0 = empty)
+}
+
+func hashNodeID(node rafttransport.NodeID) uint64 {
+	h := binary.LittleEndian.Uint64(node[:8]) ^ binary.LittleEndian.Uint64(node[8:])
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	return h
+}
+
+func buildBindingSlots(bindings []ServiceBinding) []int32 {
+	if len(bindings) <= 4 {
+		return nil
+	}
+	size := 16
+	for size < len(bindings)*2 {
+		size <<= 1
+	}
+	slots := make([]int32, size)
+	mask := uint64(size - 1)
+	for i := range bindings {
+		pos := hashNodeID(bindings[i].Principal) & mask
+		for slots[pos] != 0 {
+			pos = (pos + 1) & mask
+		}
+		slots[pos] = int32(i + 1)
+	}
+	return slots
+}
+
+func buildContinuationSlots(grants []CommittedFrontendContinuationGrant) []int32 {
+	if len(grants) <= 4 {
+		return nil
+	}
+	size := 16
+	for size < len(grants)*2 {
+		size <<= 1
+	}
+	slots := make([]int32, size)
+	mask := uint64(size - 1)
+	for i := range grants {
+		// GrantDigest is SHA-256, so the low word is already uniformly distributed.
+		pos := binary.LittleEndian.Uint64(grants[i].GrantDigest[:8]) & mask
+		for slots[pos] != 0 {
+			pos = (pos + 1) & mask
+		}
+		slots[pos] = int32(i + 1)
+	}
+	return slots
+}
+
+func (state *directoryState) lookupBindingPtr(node rafttransport.NodeID) (*ServiceBinding, bool) {
+	bindings := state.cut.Bindings
+	if len(state.bindingSlots) == 0 {
+		for i := range bindings {
+			if bindings[i].Principal == node {
+				return &bindings[i], true
+			}
+		}
+		return nil, false
+	}
+	slots := state.bindingSlots
+	mask := uint64(len(slots) - 1)
+	for pos := hashNodeID(node) & mask; ; pos = (pos + 1) & mask {
+		ref := slots[pos]
+		if ref == 0 {
+			return nil, false
+		}
+		b := &bindings[ref-1]
+		if b.Principal == node {
+			return b, true
+		}
+	}
+}
+
+func (state *directoryState) lookupContinuationPtr(digest [32]byte) (*CommittedFrontendContinuationGrant, bool) {
+	grants := state.cut.ContinuationGrants
+	if len(state.continuationSlots) == 0 {
+		for i := range grants {
+			if grants[i].GrantDigest == digest {
+				return &grants[i], true
+			}
+		}
+		return nil, false
+	}
+	slots := state.continuationSlots
+	mask := uint64(len(slots) - 1)
+	for pos := binary.LittleEndian.Uint64(digest[:8]) & mask; ; pos = (pos + 1) & mask {
+		ref := slots[pos]
+		if ref == 0 {
+			return nil, false
+		}
+		g := &grants[ref-1]
+		if g.GrantDigest == digest {
+			return g, true
+		}
+	}
 }
 
 // ServiceDirectoryGate atomically publishes complete committed cuts. It does
@@ -591,36 +689,39 @@ func newDirectoryState(cut ServiceDirectoryCut) (*directoryState, error) {
 	if !cut.Valid() {
 		return nil, ErrInvalidServiceDirectory
 	}
-	bindings := make(map[rafttransport.NodeID]ServiceBinding, len(cut.Bindings))
-	for index, binding := range owned {
-		if index > 0 && binding.Principal == owned[index-1].Principal {
+	for index := 1; index < len(owned); index++ {
+		if owned[index].Principal == owned[index-1].Principal {
 			return nil, ErrInvalidServiceDirectory
 		}
-		bindings[binding.Principal] = cloneServiceBinding(binding)
 	}
-	seenReplacementPrior := make(map[ServiceBindingIdentity]struct{}, len(cut.Replacements))
-	for _, replacement := range cut.Replacements {
-		nextBinding, found := bindings[replacement.Next.Principal]
-		if !found || nextBinding.Identity() != replacement.Next {
-			return nil, ErrInvalidServiceDirectory
-		}
-		if _, duplicate := seenReplacementPrior[replacement.Prior]; duplicate {
-			return nil, ErrInvalidServiceDirectory
-		}
-		seenReplacementPrior[replacement.Prior] = struct{}{}
+	state := &directoryState{
+		cut:               cut,
+		bindingSlots:      buildBindingSlots(owned),
+		continuationSlots: buildContinuationSlots(grants),
 	}
-	continuations := make(map[[32]byte]CommittedFrontendContinuationGrant, len(cut.ContinuationGrants))
-	for _, grant := range cut.ContinuationGrants {
-		binding, found := bindings[grant.GatewayServiceID]
-		if !found || grant.TrustDomain != cut.TrustDomain || !grantMatchesBinding(grant, binding) {
-			return nil, ErrInvalidServiceDirectory
+	if len(cut.Replacements) > 0 {
+		seenReplacementPrior := make(map[ServiceBindingIdentity]struct{}, len(cut.Replacements))
+		for _, replacement := range cut.Replacements {
+			nextBinding, found := state.lookupBindingPtr(replacement.Next.Principal)
+			if !found || nextBinding.Identity() != replacement.Next {
+				return nil, ErrInvalidServiceDirectory
+			}
+			if _, duplicate := seenReplacementPrior[replacement.Prior]; duplicate {
+				return nil, ErrInvalidServiceDirectory
+			}
+			seenReplacementPrior[replacement.Prior] = struct{}{}
 		}
-		if _, duplicate := continuations[grant.GrantDigest]; duplicate {
-			return nil, ErrInvalidServiceDirectory
-		}
-		continuations[grant.GrantDigest] = cloneContinuationGrant(grant)
 	}
-	return &directoryState{cut: cut, bindings: bindings, continuations: continuations}, nil
+	for index, grant := range cut.ContinuationGrants {
+		binding, found := state.lookupBindingPtr(grant.GatewayServiceID)
+		if !found || grant.TrustDomain != cut.TrustDomain || !grantMatchesBinding(grant, *binding) {
+			return nil, ErrInvalidServiceDirectory
+		}
+		if index > 0 && grant.GrantDigest == cut.ContinuationGrants[index-1].GrantDigest {
+			return nil, ErrInvalidServiceDirectory
+		}
+	}
+	return state, nil
 }
 
 func (gate *ServiceDirectoryGate) Revision() uint64 {
@@ -657,7 +758,7 @@ func (gate *ServiceDirectoryGate) ManagedPrincipal(node rafttransport.NodeID) bo
 	if state == nil {
 		return false
 	}
-	_, found := state.bindings[node]
+	_, found := state.lookupBindingPtr(node)
 	return found
 }
 
@@ -737,27 +838,27 @@ func (gate *ServiceDirectoryGate) ApplyCommittedCut(cut ServiceDirectoryCut) err
 				return ErrInvalidServiceDirectory
 			}
 		}
-		for principal, priorBinding := range prior.bindings {
-			nextBinding, found := next.bindings[principal]
+		for _, priorBinding := range prior.cut.Bindings {
+			nextBinding, found := next.lookupBindingPtr(priorBinding.Principal)
 			if !found {
 				if !replacementMatchesPrior(next.cut.Replacements, priorBinding) {
 					return ErrInvalidServiceDirectory
 				}
 				continue
 			}
-			if !validBindingTransition(priorBinding, nextBinding) &&
-				!replacementMatchesBindings(next.cut.Replacements, priorBinding, nextBinding) {
+			if !validBindingTransition(priorBinding, *nextBinding) &&
+				!replacementMatchesBindings(next.cut.Replacements, priorBinding, *nextBinding) {
 				return ErrInvalidServiceDirectory
 			}
 		}
 		for _, replacement := range next.cut.Replacements {
-			priorBinding, found := prior.bindings[replacement.Prior.Principal]
+			priorBinding, found := prior.lookupBindingPtr(replacement.Prior.Principal)
 			if !found || priorBinding.Identity() != replacement.Prior {
 				return ErrInvalidServiceDirectory
 			}
 		}
-		for digest, priorGrant := range prior.continuations {
-			nextGrant, found := next.continuations[digest]
+		for _, priorGrant := range prior.cut.ContinuationGrants {
+			nextGrant, found := next.lookupContinuationPtr(priorGrant.GrantDigest)
 			// Terminal proof compaction removes only a Retired child. A receiver
 			// that already saw it keeps its deny-only state; a fresh/restarted
 			// receiver has no matching grant and also denies the token. No live
@@ -772,12 +873,12 @@ func (gate *ServiceDirectoryGate) ApplyCommittedCut(cut ServiceDirectoryCut) err
 			// Decommissioned tombstone.  The grant is deliberately dropped, so
 			// the saved envelope becomes a deny on the very next lookup.
 			if !found && priorGrant.State == ContinuationGrantEnforcing {
-				if nextBinding, bindingFound := next.bindings[priorGrant.GatewayServiceID]; bindingFound &&
-					terminalCompactionMatchesEnforcingGrant(priorGrant, nextBinding, next.cut.TrustDomain) {
+				if nextBinding, bindingFound := next.lookupBindingPtr(priorGrant.GatewayServiceID); bindingFound &&
+					terminalCompactionMatchesEnforcingGrant(priorGrant, *nextBinding, next.cut.TrustDomain) {
 					continue
 				}
 			}
-			if !found || !validContinuationTransition(priorGrant, nextGrant) {
+			if !found || !validContinuationTransition(priorGrant, *nextGrant) {
 				return ErrInvalidServiceDirectory
 			}
 		}
@@ -877,19 +978,19 @@ func terminalCompactionMatchesEnforcingGrant(
 		grant.GatewaySessionID == binding.SessionID && grant.GatewaySessionRevision == binding.SessionRevision
 }
 
-func (gate *ServiceDirectoryGate) lookup(peer AuthenticatedPeer) (directoryState, ServiceBinding, bool) {
+func (gate *ServiceDirectoryGate) lookup(peer AuthenticatedPeer) (*directoryState, *ServiceBinding, bool) {
 	if gate == nil || !peer.Valid() {
-		return directoryState{}, ServiceBinding{}, false
+		return nil, nil, false
 	}
 	state := gate.current.Load()
 	if state == nil || state.cut.TrustDomain != peer.Identity.TrustDomain {
-		return directoryState{}, ServiceBinding{}, false
+		return nil, nil, false
 	}
-	binding, found := state.bindings[peer.Identity.Node]
+	binding, found := state.lookupBindingPtr(peer.Identity.Node)
 	if !found || binding.KeyDigest != peer.KeyDigest {
-		return directoryState{}, ServiceBinding{}, false
+		return nil, nil, false
 	}
-	return *state, binding, true
+	return state, binding, true
 }
 
 // CheckDelegate admits a TLS service principal to the forwarding boundary.
@@ -967,8 +1068,8 @@ func (gate *ServiceDirectoryGate) CheckInternal(
 	return state.checkInternal(binding, peer, authority, request)
 }
 
-func (state directoryState) checkInternal(
-	binding ServiceBinding, peer AuthenticatedPeer, authority Authority, request ServiceRequest,
+func (state *directoryState) checkInternal(
+	binding *ServiceBinding, peer AuthenticatedPeer, authority Authority, request ServiceRequest,
 ) DecisionCode {
 	if !authority.Valid() || authority.Node != peer.Identity.Node ||
 		authority.Generation != state.cut.PolicyGeneration {
@@ -978,7 +1079,7 @@ func (state directoryState) checkInternal(
 		request.Action != ServiceActionStorageBootstrapRead {
 		return DecisionDenyCapability
 	}
-	if !validInternalRequest(request) || !roleAllowsAction(binding, request.Action) {
+	if !validInternalRequest(request) || !roleAllowsAction(*binding, request.Action) {
 		return DecisionDenyCapability
 	}
 	if !binding.allowsInternalFence(request.fence()) {
@@ -1010,12 +1111,17 @@ func (state directoryState) checkInternal(
 }
 
 func (binding ServiceBinding) allowsInternalFence(request ServiceFence) bool {
-	for _, fence := range binding.InternalFences {
-		if sameServiceFence(fence, request) {
-			return true
+	fences := binding.InternalFences
+	if len(fences) <= 8 {
+		for _, fence := range fences {
+			if sameServiceFence(fence, request) {
+				return true
+			}
 		}
+		return false
 	}
-	return false
+	_, found := slices.BinarySearchFunc(fences, request, compareServiceFences)
+	return found
 }
 
 func roleAllowsAction(binding ServiceBinding, action ServiceAction) bool {

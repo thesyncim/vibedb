@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/thesyncim/vibedb/ext"
@@ -70,25 +69,38 @@ func classifyTypedSQLType(sqlType string) (typedColumnKind, int) {
 	case sqlast.TimestampTypeWithTZ:
 		return typedTimestampTZ, 0
 	}
-	switch {
-	case strings.EqualFold(sqlType, "DATE"):
-		return typedDate, 0
-	case strings.EqualFold(sqlType, "TIME"):
-		return typedTime, 0
-	case strings.EqualFold(sqlType, "TIMETZ"):
-		return typedTimeTZ, 0
-	case strings.EqualFold(sqlType, "INTERVAL"):
-		return typedInterval, 0
-	case strings.EqualFold(sqlType, "UUID"):
-		return typedUUID, 0
-	case strings.EqualFold(sqlType, "BYTEA"):
-		return typedBytea, 0
-	case strings.EqualFold(sqlType, "SMALLINT"):
-		return typedInt2, 0
-	case strings.EqualFold(sqlType, "INTEGER"):
-		return typedInt4, 0
-	case strings.EqualFold(sqlType, "BIGINT"):
-		return typedInt8, 0
+	switch len(sqlType) {
+	case 4:
+		switch {
+		case eqFoldASCII(sqlType, "DATE"):
+			return typedDate, 0
+		case eqFoldASCII(sqlType, "TIME"):
+			return typedTime, 0
+		case eqFoldASCII(sqlType, "UUID"):
+			return typedUUID, 0
+		}
+	case 5:
+		if eqFoldASCII(sqlType, "BYTEA") {
+			return typedBytea, 0
+		}
+	case 6:
+		switch {
+		case eqFoldASCII(sqlType, "TIMETZ"):
+			return typedTimeTZ, 0
+		case eqFoldASCII(sqlType, "BIGINT"):
+			return typedInt8, 0
+		}
+	case 7:
+		if eqFoldASCII(sqlType, "INTEGER") {
+			return typedInt4, 0
+		}
+	case 8:
+		switch {
+		case eqFoldASCII(sqlType, "INTERVAL"):
+			return typedInterval, 0
+		case eqFoldASCII(sqlType, "SMALLINT"):
+			return typedInt2, 0
+		}
 	}
 	if dim, ok := vectorSQLTypeDim(sqlType); ok {
 		return typedVector, dim
@@ -98,7 +110,7 @@ func classifyTypedSQLType(sqlType string) (typedColumnKind, int) {
 
 // vectorSQLTypeDim reports whether sqlType is VECTOR or VECTOR(n).
 func vectorSQLTypeDim(sqlType string) (int, bool) {
-	if len(sqlType) < 6 || !strings.EqualFold(sqlType[:6], "VECTOR") {
+	if len(sqlType) < 6 || !eqFoldASCII(sqlType[:6], "VECTOR") {
 		return 0, false
 	}
 	rest := sqlType[6:]

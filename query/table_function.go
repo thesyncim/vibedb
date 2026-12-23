@@ -262,43 +262,64 @@ func (t *statementTableFunction) rowPayload(rows int) int64 {
 func (t *statementTableFunction) writeRow(base, rows int, cancel *CancelFlag) error {
 	s := &t.elems
 	for k := range t.raws {
-		column := s.columns[k]
+		column := s.columns[k].cells
 		for i := 0; i < rows; i++ {
 			if i >= len(t.raws[k]) {
-				column[base+i] = scalar{kind: kindNull, raw: nullBytes}
+				column[base+i] = spoolNullBytesCell()
 				continue
 			}
-			owned, err := s.appendOwnedBytes(t.raws[k][i].Src, cancel)
+			slabID, off, owned, err := s.appendOwnedBytesSpan(t.raws[k][i].Src, cancel)
 			if err != nil {
 				return err
 			}
 			t.text = t.text[:0]
 			value := classifyRawInto(vibejson.RawValue{Src: owned}, &t.text)
-			if value.kind == kindString {
-				if _, clean := (vibejson.RawValue{Src: owned}).StringBytes(); !clean {
-					decoded, err := s.appendOwnedBytes(byteview.Bytes(value.sval), cancel)
+			switch value.kind {
+			case kindNull:
+				column[base+i] = spoolNullBytesCell()
+			case kindBool:
+				sc := s.makeCell(kindBool, len(owned) != 0, slabID, off, uint32(len(owned)))
+				if value.bval {
+					sc.flags |= spoolFlagBoolTrue
+				}
+				column[base+i] = sc
+			case kindNumber:
+				sc := s.makeCell(kindNumber, len(owned) != 0, slabID, off, uint32(len(owned)))
+				if value.isInt {
+					sc.flags |= spoolFlagIsInt
+					sc.ival = value.ival
+				}
+				column[base+i] = sc
+			case kindString:
+				sc := s.makeCell(kindString, len(owned) != 0, slabID, off, uint32(len(owned)))
+				if _, clean := (vibejson.RawValue{Src: owned}).StringBytes(); clean && len(owned) >= 2 {
+					sc.flags |= spoolFlagSameSval
+				} else if len(value.sval) != 0 {
+					dSlab, dOff, decoded, err := s.appendOwnedBytesSpan(byteview.Bytes(value.sval), cancel)
 					if err != nil {
 						return err
 					}
-					value.sval = byteview.String(decoded)
+					sc.ival = s.addExtString(dSlab, dOff, uint32(len(decoded)))
 				}
+				column[base+i] = sc
+			default:
+				column[base+i] = s.makeCell(kindContainer, len(owned) != 0, slabID, off, uint32(len(owned)))
 			}
-			if value.kind == kindNull {
-				value.raw = nullBytes
-			}
-			column[base+i] = value
 		}
 	}
 	if t.fn.Ordinality {
-		column := s.columns[len(t.raws)]
+		column := s.columns[len(t.raws)].cells
 		var digits [20]byte
 		for i := 0; i < rows; i++ {
 			text := strconv.AppendInt(digits[:0], int64(i+1), 10)
-			owned, err := s.appendOwnedBytes(text, cancel)
+			slabID, off, owned, err := s.appendOwnedBytesSpan(text, cancel)
 			if err != nil {
 				return err
 			}
-			column[base+i] = scalar{kind: kindNumber, num: owned, raw: owned, isInt: true, ival: int64(i + 1)}
+			sc := s.makeCell(kindNumber, len(owned) != 0, slabID, off, uint32(len(owned)))
+			sc.flags |= spoolFlagIsInt
+			sc.ival = int64(i + 1)
+			column[base+i] = sc
 		}
 	}
 	return nil

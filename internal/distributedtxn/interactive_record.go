@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"hash/crc32"
 	"math"
+	"slices"
 )
 
 // VTCI is the canonical replicated record of one interactive (BEGIN..COMMIT)
@@ -77,15 +78,12 @@ func AppendInteractiveCoordinator(dst []byte, record InteractiveCoordinatorRecor
 	}
 	total := InteractiveCoordinatorRecordBytes(count)
 	start := len(dst)
-	if total <= cap(dst)-start {
-		dst = dst[:start+total]
-		clear(dst[start:])
-	} else {
-		dst = append(dst, make([]byte, total)...)
-	}
+	dst = slices.Grow(dst, total)
+	dst = dst[:start+total]
 	out := dst[start:]
 	copy(out[0:4], interactiveCoordinatorMagic[:])
 	out[4] = FormatVersion
+	out[5], out[6], out[7] = 0, 0, 0
 	copy(out[8:24], record.ID[:])
 	binary.LittleEndian.PutUint64(out[24:32], record.LeaseNanos)
 	binary.LittleEndian.PutUint64(out[32:40], uint64(record.ExpiryWall))

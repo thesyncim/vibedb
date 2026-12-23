@@ -450,9 +450,12 @@ func semanticReplyFromWireTarget(
 	wantRaw := directTarget != nil && directTarget.RawColwire != nil && decodeWS != nil
 	if wantRaw {
 		directTarget.RawColwire.Populated = false
+		directTarget.RawColwire.IsCWPT = false
 		decodeWS.RawColwire = true
+		decodeWS.RawIsCWPT = false
 		defer func() {
 			decodeWS.RawColwire = false
+			decodeWS.RawIsCWPT = false
 			decodeWS.RawStream = nil
 		}()
 	}
@@ -478,6 +481,7 @@ func semanticReplyFromWireTarget(
 		raw.Columns = decodeWS.RawColumns
 		raw.Limits = decodeWS.RawLimits
 		raw.WireBytes = uint64(len(decodeWS.RawStream))
+		raw.IsCWPT = decodeWS.RawIsCWPT
 		raw.Populated = true
 	}
 	reply.SQL = result
@@ -485,6 +489,7 @@ func semanticReplyFromWireTarget(
 	if err := shardservice.ValidateReplicatedReply(reply); err != nil {
 		if wantRaw {
 			directTarget.RawColwire.Populated = false
+			directTarget.RawColwire.IsCWPT = false
 			directTarget.RawColwire.Buf = directTarget.RawColwire.Buf[:0]
 		}
 		return nil, err

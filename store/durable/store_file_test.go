@@ -37,14 +37,21 @@ func testFileStoreOptions() Options {
 	}
 }
 
-// appendWideJSONSafePattern appends a deterministic pattern spanning every
-// printable ASCII byte except the two bytes that JSON strings must escape.
-// Compression-boundary fixtures use it when their purpose depends on physical
-// size: its 93-symbol alphabet is deliberately wider than the compact scalar
-// alphabet codec, and changing seed gives adjacent rows no shared prefix.
+// appendWideJSONSafePattern appends a deterministic high-entropy pattern
+// spanning every printable ASCII byte except the two bytes that JSON strings
+// must escape. Compression-boundary fixtures use it when their purpose depends
+// on physical size: its 93-symbol pseudo-random stream resists dictionary,
+// front, alphabet, and FSST substring compression, and changing seed gives
+// adjacent rows independent bytes.
 func appendWideJSONSafePattern(dst []byte, length, seed int) []byte {
-	for at := range length {
-		position := (seed + at*17 + (at>>5)*13) % 93
+	state := uint64(seed) + 0x9e3779b97f4a7c15
+	for range length {
+		state += 0x9e3779b97f4a7c15
+		z := state
+		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+		z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+		z ^= z >> 31
+		position := int(z % 93)
 		value := byte(' ' + position)
 		if value >= '"' {
 			value++

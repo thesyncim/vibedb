@@ -833,8 +833,10 @@ func checkpointMembershipChecksummed(buf []byte) (int, bool) {
 		return 0, false
 	}
 	size := checkpointMembershipCertificateBytes(int(count))
+	var sum [sha256.Size]byte
 	h := sha256.New()
 	_, _ = h.Write(checkpointMembershipDigestDomain)
 	_, _ = h.Write(buf[:size-sha256.Size])
-	return size, slices.Equal(buf[size-sha256.Size:size], h.Sum(nil))
+	h.Sum(sum[:0])
+	return size, slices.Equal(buf[size-sha256.Size:size], sum[:])
 }

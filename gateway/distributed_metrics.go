@@ -417,26 +417,10 @@ func (metrics *DistributedMetrics) SnapshotInto(dst []DistributedMetricsSample) 
 		aggregate.Faults, aggregate.Overflow = saturatingAdd(aggregate.Faults, sample.Faults, aggregate.Overflow)
 		if sample.NodeAggregate {
 			mergeDistributedBudget(&aggregate.Budget, budgetValues, &aggregate.Overflow)
-			stageFields := []*uint64{&aggregate.Stages.CheckpointApplied, &aggregate.Stages.Checkpoints, &aggregate.Stages.PhysicalCheckpoints,
-				&aggregate.Stages.CheckpointBarrierSyncs, &aggregate.Stages.WALLiveBytes, &aggregate.Stages.WALEntries, &aggregate.Stages.WALSyncs,
-				&aggregate.Stages.BackupRequests, &aggregate.Stages.BackupFaults, &aggregate.Stages.BackupLogicalBytes, &aggregate.Stages.BackupScanBytes,
-				&aggregate.Stages.SnapshotTransferChunks, &aggregate.Stages.SnapshotTransferBytes, &aggregate.Stages.SnapshotResidentBytes,
-				&aggregate.Stages.ReplicaActionRequests, &aggregate.Stages.ReplicaActionCompletions, &aggregate.Stages.ReplicaActionFaults,
-				&aggregate.Stages.SplitControlRequests, &aggregate.Stages.SplitControlCompletions, &aggregate.Stages.SplitControlFaults,
-				&aggregate.Stages.BootstrapRequests, &aggregate.Stages.BootstrapChunks, &aggregate.Stages.BootstrapBytes,
-				&aggregate.Stages.BootstrapCompletions, &aggregate.Stages.BootstrapFaults, &aggregate.Stages.BootstrapResidentBytes, &aggregate.Stages.BootstrapInflight}
-			for field, value := range stageValues {
-				*stageFields[field], aggregate.Overflow = saturatingAdd(*stageFields[field], value, aggregate.Overflow)
-			}
+			mergeDistributedStages(&aggregate.Stages, stageValues, &aggregate.Overflow)
 			continue
 		}
-		fields := []*uint64{&aggregate.Cut.ProposalCommands, &aggregate.Cut.ProposalBytes,
-			&aggregate.Cut.AppliedEntries, &aggregate.Cut.ReadyPersisted, &aggregate.Cut.SnapshotsFinished,
-			&aggregate.Cut.ReadCompletions, &aggregate.Cut.Faults, &aggregate.Cut.CommitAdvancements,
-			&aggregate.Cut.CommittedEntries}
-		for field, value := range values {
-			*fields[field], aggregate.Overflow = saturatingAdd(*fields[field], value, aggregate.Overflow)
-		}
+		mergeDistributedCut(&aggregate.Cut, values, &aggregate.Overflow)
 	}
 	return dst, aggregate, nil
 }
@@ -464,25 +448,10 @@ func (metrics *DistributedMetrics) Aggregate() (DistributedMetricsAggregate, err
 		aggregate.Faults, aggregate.Overflow = saturatingAdd(aggregate.Faults, sample.Faults, aggregate.Overflow)
 		if sample.NodeAggregate {
 			mergeDistributedBudget(&aggregate.Budget, budgetValues, &aggregate.Overflow)
-			fields := []*uint64{&aggregate.Stages.CheckpointApplied, &aggregate.Stages.Checkpoints, &aggregate.Stages.PhysicalCheckpoints,
-				&aggregate.Stages.CheckpointBarrierSyncs, &aggregate.Stages.WALLiveBytes, &aggregate.Stages.WALEntries, &aggregate.Stages.WALSyncs,
-				&aggregate.Stages.BackupRequests, &aggregate.Stages.BackupFaults, &aggregate.Stages.BackupLogicalBytes, &aggregate.Stages.BackupScanBytes,
-				&aggregate.Stages.SnapshotTransferChunks, &aggregate.Stages.SnapshotTransferBytes, &aggregate.Stages.SnapshotResidentBytes,
-				&aggregate.Stages.ReplicaActionRequests, &aggregate.Stages.ReplicaActionCompletions, &aggregate.Stages.ReplicaActionFaults,
-				&aggregate.Stages.SplitControlRequests, &aggregate.Stages.SplitControlCompletions, &aggregate.Stages.SplitControlFaults,
-				&aggregate.Stages.BootstrapRequests, &aggregate.Stages.BootstrapChunks, &aggregate.Stages.BootstrapBytes,
-				&aggregate.Stages.BootstrapCompletions, &aggregate.Stages.BootstrapFaults, &aggregate.Stages.BootstrapResidentBytes, &aggregate.Stages.BootstrapInflight}
-			for field, value := range stageValues {
-				*fields[field], aggregate.Overflow = saturatingAdd(*fields[field], value, aggregate.Overflow)
-			}
+			mergeDistributedStages(&aggregate.Stages, stageValues, &aggregate.Overflow)
 			continue
 		}
-		fields := []*uint64{&aggregate.Cut.ProposalCommands, &aggregate.Cut.ProposalBytes, &aggregate.Cut.AppliedEntries,
-			&aggregate.Cut.ReadyPersisted, &aggregate.Cut.SnapshotsFinished, &aggregate.Cut.ReadCompletions, &aggregate.Cut.Faults,
-			&aggregate.Cut.CommitAdvancements, &aggregate.Cut.CommittedEntries}
-		for field, value := range values {
-			*fields[field], aggregate.Overflow = saturatingAdd(*fields[field], value, aggregate.Overflow)
-		}
+		mergeDistributedCut(&aggregate.Cut, values, &aggregate.Overflow)
 	}
 	return aggregate, nil
 }
@@ -529,6 +498,52 @@ func (metrics *DistributedMetrics) snapshotAt(index int) (DistributedMetricsSamp
 		}, values, stages, budget, nil
 	}
 	return DistributedMetricsSample{}, values, stages, budget, ErrDistributedMetrics
+}
+
+func mergeDistributedCut(dst *raftservice.ProgressMetricsSnapshot, values [9]uint64, overflow *bool) {
+	ov := *overflow
+	dst.ProposalCommands, ov = saturatingAdd(dst.ProposalCommands, values[0], ov)
+	dst.ProposalBytes, ov = saturatingAdd(dst.ProposalBytes, values[1], ov)
+	dst.AppliedEntries, ov = saturatingAdd(dst.AppliedEntries, values[2], ov)
+	dst.ReadyPersisted, ov = saturatingAdd(dst.ReadyPersisted, values[3], ov)
+	dst.SnapshotsFinished, ov = saturatingAdd(dst.SnapshotsFinished, values[4], ov)
+	dst.ReadCompletions, ov = saturatingAdd(dst.ReadCompletions, values[5], ov)
+	dst.Faults, ov = saturatingAdd(dst.Faults, values[6], ov)
+	dst.CommitAdvancements, ov = saturatingAdd(dst.CommitAdvancements, values[7], ov)
+	dst.CommittedEntries, ov = saturatingAdd(dst.CommittedEntries, values[8], ov)
+	*overflow = ov
+}
+
+func mergeDistributedStages(dst *servicemetrics.StageMetricsSnapshot, v [27]uint64, overflow *bool) {
+	ov := *overflow
+	dst.CheckpointApplied, ov = saturatingAdd(dst.CheckpointApplied, v[0], ov)
+	dst.Checkpoints, ov = saturatingAdd(dst.Checkpoints, v[1], ov)
+	dst.PhysicalCheckpoints, ov = saturatingAdd(dst.PhysicalCheckpoints, v[2], ov)
+	dst.CheckpointBarrierSyncs, ov = saturatingAdd(dst.CheckpointBarrierSyncs, v[3], ov)
+	dst.WALLiveBytes, ov = saturatingAdd(dst.WALLiveBytes, v[4], ov)
+	dst.WALEntries, ov = saturatingAdd(dst.WALEntries, v[5], ov)
+	dst.WALSyncs, ov = saturatingAdd(dst.WALSyncs, v[6], ov)
+	dst.BackupRequests, ov = saturatingAdd(dst.BackupRequests, v[7], ov)
+	dst.BackupFaults, ov = saturatingAdd(dst.BackupFaults, v[8], ov)
+	dst.BackupLogicalBytes, ov = saturatingAdd(dst.BackupLogicalBytes, v[9], ov)
+	dst.BackupScanBytes, ov = saturatingAdd(dst.BackupScanBytes, v[10], ov)
+	dst.SnapshotTransferChunks, ov = saturatingAdd(dst.SnapshotTransferChunks, v[11], ov)
+	dst.SnapshotTransferBytes, ov = saturatingAdd(dst.SnapshotTransferBytes, v[12], ov)
+	dst.SnapshotResidentBytes, ov = saturatingAdd(dst.SnapshotResidentBytes, v[13], ov)
+	dst.ReplicaActionRequests, ov = saturatingAdd(dst.ReplicaActionRequests, v[14], ov)
+	dst.ReplicaActionCompletions, ov = saturatingAdd(dst.ReplicaActionCompletions, v[15], ov)
+	dst.ReplicaActionFaults, ov = saturatingAdd(dst.ReplicaActionFaults, v[16], ov)
+	dst.SplitControlRequests, ov = saturatingAdd(dst.SplitControlRequests, v[17], ov)
+	dst.SplitControlCompletions, ov = saturatingAdd(dst.SplitControlCompletions, v[18], ov)
+	dst.SplitControlFaults, ov = saturatingAdd(dst.SplitControlFaults, v[19], ov)
+	dst.BootstrapRequests, ov = saturatingAdd(dst.BootstrapRequests, v[20], ov)
+	dst.BootstrapChunks, ov = saturatingAdd(dst.BootstrapChunks, v[21], ov)
+	dst.BootstrapBytes, ov = saturatingAdd(dst.BootstrapBytes, v[22], ov)
+	dst.BootstrapCompletions, ov = saturatingAdd(dst.BootstrapCompletions, v[23], ov)
+	dst.BootstrapFaults, ov = saturatingAdd(dst.BootstrapFaults, v[24], ov)
+	dst.BootstrapResidentBytes, ov = saturatingAdd(dst.BootstrapResidentBytes, v[25], ov)
+	dst.BootstrapInflight, ov = saturatingAdd(dst.BootstrapInflight, v[26], ov)
+	*overflow = ov
 }
 
 func mergeDistributedBudget(dst *servicemetrics.MigrationBudgetSnapshot, values [4]uint64, overflow *bool) {

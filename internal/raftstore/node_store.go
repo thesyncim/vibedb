@@ -177,7 +177,7 @@ type NodeStore struct {
 	groupNonce                                [12]byte
 	plainArena, packedArena, cipherArena      []byte
 	lz4Scratch                                []byte
-	lz4Compressor                             lz4.Compressor
+	lz4Compressor                             *lz4.Compressor
 	readSlots                                 chan *nodeReadWorkspace
 	readPlain                                 []byte
 	readyDigest                               readyDigestWorkspace
@@ -1819,6 +1819,9 @@ func (s *NodeStore) appendPackedEntry(raw []byte) {
 		bound := lz4.CompressBlockBound(len(raw))
 		if len(s.lz4Scratch) < bound {
 			s.lz4Scratch = make([]byte, bound)
+		}
+		if s.lz4Compressor == nil {
+			s.lz4Compressor = new(lz4.Compressor)
 		}
 		n, err := s.lz4Compressor.CompressBlock(raw, s.lz4Scratch[:bound])
 		if err == nil && n > 0 && nodeExtentHeaderLZ4Bytes+n < len(raw) {

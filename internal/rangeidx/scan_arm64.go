@@ -72,10 +72,12 @@ func scanPointBlockNEON(
 
 	i := 0
 	for ; i+16 <= n; i += 16 {
-		m0 := archsimd.LoadInt32x4(lowers[i : i+4]).LessEqual(vDay).And(vDay.Less(archsimd.LoadInt32x4(uppers[i : i+4]))).ToInt32x4().ToBits()
-		m1 := archsimd.LoadInt32x4(lowers[i+4 : i+8]).LessEqual(vDay).And(vDay.Less(archsimd.LoadInt32x4(uppers[i+4 : i+8]))).ToInt32x4().ToBits()
-		m2 := archsimd.LoadInt32x4(lowers[i+8 : i+12]).LessEqual(vDay).And(vDay.Less(archsimd.LoadInt32x4(uppers[i+8 : i+12]))).ToInt32x4().ToBits()
-		m3 := archsimd.LoadInt32x4(lowers[i+12 : i+16]).LessEqual(vDay).And(vDay.Less(archsimd.LoadInt32x4(uppers[i+12 : i+16]))).ToInt32x4().ToBits()
+		pl := (*[16]int32)(lowers[i : i+16])
+		pu := (*[16]int32)(uppers[i : i+16])
+		m0 := archsimd.LoadInt32x4Array((*[4]int32)(pl[0:4])).LessEqual(vDay).And(vDay.Less(archsimd.LoadInt32x4Array((*[4]int32)(pu[0:4])))).ToInt32x4().ToBits()
+		m1 := archsimd.LoadInt32x4Array((*[4]int32)(pl[4:8])).LessEqual(vDay).And(vDay.Less(archsimd.LoadInt32x4Array((*[4]int32)(pu[4:8])))).ToInt32x4().ToBits()
+		m2 := archsimd.LoadInt32x4Array((*[4]int32)(pl[8:12])).LessEqual(vDay).And(vDay.Less(archsimd.LoadInt32x4Array((*[4]int32)(pu[8:12])))).ToInt32x4().ToBits()
+		m3 := archsimd.LoadInt32x4Array((*[4]int32)(pl[12:16])).LessEqual(vDay).And(vDay.Less(archsimd.LoadInt32x4Array((*[4]int32)(pu[12:16])))).ToInt32x4().ToBits()
 
 		bm := m0.And(w0).Or(m1.And(w1)).Or(m2.And(w2).Or(m3.And(w3))).ReduceSum()
 		if bm != 0 {
@@ -83,7 +85,7 @@ func scanPointBlockNEON(
 		}
 	}
 	for ; i+4 <= n; i += 4 {
-		m := archsimd.LoadInt32x4(lowers[i : i+4]).LessEqual(vDay).And(vDay.Less(archsimd.LoadInt32x4(uppers[i : i+4]))).ToInt32x4().ToBits()
+		m := archsimd.LoadInt32x4Array((*[4]int32)(lowers[i : i+4])).LessEqual(vDay).And(vDay.Less(archsimd.LoadInt32x4Array((*[4]int32)(uppers[i : i+4])))).ToInt32x4().ToBits()
 		bm := m.And(w0).ReduceSum()
 		if bm != 0 {
 			dst = emitMask16(bm, i, docIDs, deleted, baseOff, dst)
@@ -121,10 +123,12 @@ func scanOverlapBlockNEON(
 
 	i := 0
 	for ; i+16 <= n; i += 16 {
-		m0 := archsimd.LoadInt32x4(lowers[i : i+4]).Less(vQU).And(vQL.Less(archsimd.LoadInt32x4(uppers[i : i+4]))).ToInt32x4().ToBits()
-		m1 := archsimd.LoadInt32x4(lowers[i+4 : i+8]).Less(vQU).And(vQL.Less(archsimd.LoadInt32x4(uppers[i+4 : i+8]))).ToInt32x4().ToBits()
-		m2 := archsimd.LoadInt32x4(lowers[i+8 : i+12]).Less(vQU).And(vQL.Less(archsimd.LoadInt32x4(uppers[i+8 : i+12]))).ToInt32x4().ToBits()
-		m3 := archsimd.LoadInt32x4(lowers[i+12 : i+16]).Less(vQU).And(vQL.Less(archsimd.LoadInt32x4(uppers[i+12 : i+16]))).ToInt32x4().ToBits()
+		pl := (*[16]int32)(lowers[i : i+16])
+		pu := (*[16]int32)(uppers[i : i+16])
+		m0 := archsimd.LoadInt32x4Array((*[4]int32)(pl[0:4])).Less(vQU).And(vQL.Less(archsimd.LoadInt32x4Array((*[4]int32)(pu[0:4])))).ToInt32x4().ToBits()
+		m1 := archsimd.LoadInt32x4Array((*[4]int32)(pl[4:8])).Less(vQU).And(vQL.Less(archsimd.LoadInt32x4Array((*[4]int32)(pu[4:8])))).ToInt32x4().ToBits()
+		m2 := archsimd.LoadInt32x4Array((*[4]int32)(pl[8:12])).Less(vQU).And(vQL.Less(archsimd.LoadInt32x4Array((*[4]int32)(pu[8:12])))).ToInt32x4().ToBits()
+		m3 := archsimd.LoadInt32x4Array((*[4]int32)(pl[12:16])).Less(vQU).And(vQL.Less(archsimd.LoadInt32x4Array((*[4]int32)(pu[12:16])))).ToInt32x4().ToBits()
 
 		bm := m0.And(w0).Or(m1.And(w1)).Or(m2.And(w2).Or(m3.And(w3))).ReduceSum()
 		if bm != 0 {
@@ -132,7 +136,7 @@ func scanOverlapBlockNEON(
 		}
 	}
 	for ; i+4 <= n; i += 4 {
-		m := archsimd.LoadInt32x4(lowers[i : i+4]).Less(vQU).And(vQL.Less(archsimd.LoadInt32x4(uppers[i : i+4]))).ToInt32x4().ToBits()
+		m := archsimd.LoadInt32x4Array((*[4]int32)(lowers[i : i+4])).Less(vQU).And(vQL.Less(archsimd.LoadInt32x4Array((*[4]int32)(uppers[i : i+4])))).ToInt32x4().ToBits()
 		bm := m.And(w0).ReduceSum()
 		if bm != 0 {
 			dst = emitMask16(bm, i, docIDs, deleted, baseOff, dst)
@@ -170,10 +174,12 @@ func scanContainedByBlockNEON(
 
 	i := 0
 	for ; i+16 <= n; i += 16 {
-		m0 := vQL.LessEqual(archsimd.LoadInt32x4(lowers[i : i+4])).And(archsimd.LoadInt32x4(uppers[i : i+4]).LessEqual(vQU)).ToInt32x4().ToBits()
-		m1 := vQL.LessEqual(archsimd.LoadInt32x4(lowers[i+4 : i+8])).And(archsimd.LoadInt32x4(uppers[i+4 : i+8]).LessEqual(vQU)).ToInt32x4().ToBits()
-		m2 := vQL.LessEqual(archsimd.LoadInt32x4(lowers[i+8 : i+12])).And(archsimd.LoadInt32x4(uppers[i+8 : i+12]).LessEqual(vQU)).ToInt32x4().ToBits()
-		m3 := vQL.LessEqual(archsimd.LoadInt32x4(lowers[i+12 : i+16])).And(archsimd.LoadInt32x4(uppers[i+12 : i+16]).LessEqual(vQU)).ToInt32x4().ToBits()
+		pl := (*[16]int32)(lowers[i : i+16])
+		pu := (*[16]int32)(uppers[i : i+16])
+		m0 := vQL.LessEqual(archsimd.LoadInt32x4Array((*[4]int32)(pl[0:4]))).And(archsimd.LoadInt32x4Array((*[4]int32)(pu[0:4])).LessEqual(vQU)).ToInt32x4().ToBits()
+		m1 := vQL.LessEqual(archsimd.LoadInt32x4Array((*[4]int32)(pl[4:8]))).And(archsimd.LoadInt32x4Array((*[4]int32)(pu[4:8])).LessEqual(vQU)).ToInt32x4().ToBits()
+		m2 := vQL.LessEqual(archsimd.LoadInt32x4Array((*[4]int32)(pl[8:12]))).And(archsimd.LoadInt32x4Array((*[4]int32)(pu[8:12])).LessEqual(vQU)).ToInt32x4().ToBits()
+		m3 := vQL.LessEqual(archsimd.LoadInt32x4Array((*[4]int32)(pl[12:16]))).And(archsimd.LoadInt32x4Array((*[4]int32)(pu[12:16])).LessEqual(vQU)).ToInt32x4().ToBits()
 
 		bm := m0.And(w0).Or(m1.And(w1)).Or(m2.And(w2).Or(m3.And(w3))).ReduceSum()
 		if bm != 0 {
@@ -181,7 +187,7 @@ func scanContainedByBlockNEON(
 		}
 	}
 	for ; i+4 <= n; i += 4 {
-		m := vQL.LessEqual(archsimd.LoadInt32x4(lowers[i : i+4])).And(archsimd.LoadInt32x4(uppers[i : i+4]).LessEqual(vQU)).ToInt32x4().ToBits()
+		m := vQL.LessEqual(archsimd.LoadInt32x4Array((*[4]int32)(lowers[i : i+4]))).And(archsimd.LoadInt32x4Array((*[4]int32)(uppers[i : i+4])).LessEqual(vQU)).ToInt32x4().ToBits()
 		bm := m.And(w0).ReduceSum()
 		if bm != 0 {
 			dst = emitMask16(bm, i, docIDs, deleted, baseOff, dst)
@@ -219,10 +225,12 @@ func scanContainsRangeBlockNEON(
 
 	i := 0
 	for ; i+16 <= n; i += 16 {
-		m0 := archsimd.LoadInt32x4(lowers[i : i+4]).LessEqual(vQL).And(vQU.LessEqual(archsimd.LoadInt32x4(uppers[i : i+4]))).ToInt32x4().ToBits()
-		m1 := archsimd.LoadInt32x4(lowers[i+4 : i+8]).LessEqual(vQL).And(vQU.LessEqual(archsimd.LoadInt32x4(uppers[i+4 : i+8]))).ToInt32x4().ToBits()
-		m2 := archsimd.LoadInt32x4(lowers[i+8 : i+12]).LessEqual(vQL).And(vQU.LessEqual(archsimd.LoadInt32x4(uppers[i+8 : i+12]))).ToInt32x4().ToBits()
-		m3 := archsimd.LoadInt32x4(lowers[i+12 : i+16]).LessEqual(vQL).And(vQU.LessEqual(archsimd.LoadInt32x4(uppers[i+12 : i+16]))).ToInt32x4().ToBits()
+		pl := (*[16]int32)(lowers[i : i+16])
+		pu := (*[16]int32)(uppers[i : i+16])
+		m0 := archsimd.LoadInt32x4Array((*[4]int32)(pl[0:4])).LessEqual(vQL).And(vQU.LessEqual(archsimd.LoadInt32x4Array((*[4]int32)(pu[0:4])))).ToInt32x4().ToBits()
+		m1 := archsimd.LoadInt32x4Array((*[4]int32)(pl[4:8])).LessEqual(vQL).And(vQU.LessEqual(archsimd.LoadInt32x4Array((*[4]int32)(pu[4:8])))).ToInt32x4().ToBits()
+		m2 := archsimd.LoadInt32x4Array((*[4]int32)(pl[8:12])).LessEqual(vQL).And(vQU.LessEqual(archsimd.LoadInt32x4Array((*[4]int32)(pu[8:12])))).ToInt32x4().ToBits()
+		m3 := archsimd.LoadInt32x4Array((*[4]int32)(pl[12:16])).LessEqual(vQL).And(vQU.LessEqual(archsimd.LoadInt32x4Array((*[4]int32)(pu[12:16])))).ToInt32x4().ToBits()
 
 		bm := m0.And(w0).Or(m1.And(w1)).Or(m2.And(w2).Or(m3.And(w3))).ReduceSum()
 		if bm != 0 {
@@ -230,7 +238,7 @@ func scanContainsRangeBlockNEON(
 		}
 	}
 	for ; i+4 <= n; i += 4 {
-		m := archsimd.LoadInt32x4(lowers[i : i+4]).LessEqual(vQL).And(vQU.LessEqual(archsimd.LoadInt32x4(uppers[i : i+4]))).ToInt32x4().ToBits()
+		m := archsimd.LoadInt32x4Array((*[4]int32)(lowers[i : i+4])).LessEqual(vQL).And(vQU.LessEqual(archsimd.LoadInt32x4Array((*[4]int32)(uppers[i : i+4])))).ToInt32x4().ToBits()
 		bm := m.And(w0).ReduceSum()
 		if bm != 0 {
 			dst = emitMask16(bm, i, docIDs, deleted, baseOff, dst)
@@ -268,10 +276,12 @@ func scanAdjacentBlockNEON(
 
 	i := 0
 	for ; i+16 <= n; i += 16 {
-		m0 := archsimd.LoadInt32x4(uppers[i : i+4]).Equal(vQL).Or(archsimd.LoadInt32x4(lowers[i : i+4]).Equal(vQU)).ToInt32x4().ToBits()
-		m1 := archsimd.LoadInt32x4(uppers[i+4 : i+8]).Equal(vQL).Or(archsimd.LoadInt32x4(lowers[i+4 : i+8]).Equal(vQU)).ToInt32x4().ToBits()
-		m2 := archsimd.LoadInt32x4(uppers[i+8 : i+12]).Equal(vQL).Or(archsimd.LoadInt32x4(lowers[i+8 : i+12]).Equal(vQU)).ToInt32x4().ToBits()
-		m3 := archsimd.LoadInt32x4(uppers[i+12 : i+16]).Equal(vQL).Or(archsimd.LoadInt32x4(lowers[i+12 : i+16]).Equal(vQU)).ToInt32x4().ToBits()
+		pl := (*[16]int32)(lowers[i : i+16])
+		pu := (*[16]int32)(uppers[i : i+16])
+		m0 := archsimd.LoadInt32x4Array((*[4]int32)(pu[0:4])).Equal(vQL).Or(archsimd.LoadInt32x4Array((*[4]int32)(pl[0:4])).Equal(vQU)).ToInt32x4().ToBits()
+		m1 := archsimd.LoadInt32x4Array((*[4]int32)(pu[4:8])).Equal(vQL).Or(archsimd.LoadInt32x4Array((*[4]int32)(pl[4:8])).Equal(vQU)).ToInt32x4().ToBits()
+		m2 := archsimd.LoadInt32x4Array((*[4]int32)(pu[8:12])).Equal(vQL).Or(archsimd.LoadInt32x4Array((*[4]int32)(pl[8:12])).Equal(vQU)).ToInt32x4().ToBits()
+		m3 := archsimd.LoadInt32x4Array((*[4]int32)(pu[12:16])).Equal(vQL).Or(archsimd.LoadInt32x4Array((*[4]int32)(pl[12:16])).Equal(vQU)).ToInt32x4().ToBits()
 
 		bm := m0.And(w0).Or(m1.And(w1)).Or(m2.And(w2).Or(m3.And(w3))).ReduceSum()
 		if bm != 0 {
@@ -279,7 +289,7 @@ func scanAdjacentBlockNEON(
 		}
 	}
 	for ; i+4 <= n; i += 4 {
-		m := archsimd.LoadInt32x4(uppers[i : i+4]).Equal(vQL).Or(archsimd.LoadInt32x4(lowers[i : i+4]).Equal(vQU)).ToInt32x4().ToBits()
+		m := archsimd.LoadInt32x4Array((*[4]int32)(uppers[i : i+4])).Equal(vQL).Or(archsimd.LoadInt32x4Array((*[4]int32)(lowers[i : i+4])).Equal(vQU)).ToInt32x4().ToBits()
 		bm := m.And(w0).ReduceSum()
 		if bm != 0 {
 			dst = emitMask16(bm, i, docIDs, deleted, baseOff, dst)
@@ -315,10 +325,11 @@ func scanUpperEqBlockNEON(
 
 	i := 0
 	for ; i+16 <= n; i += 16 {
-		m0 := archsimd.LoadInt32x4(uppers[i : i+4]).Equal(vT).ToInt32x4().ToBits()
-		m1 := archsimd.LoadInt32x4(uppers[i+4 : i+8]).Equal(vT).ToInt32x4().ToBits()
-		m2 := archsimd.LoadInt32x4(uppers[i+8 : i+12]).Equal(vT).ToInt32x4().ToBits()
-		m3 := archsimd.LoadInt32x4(uppers[i+12 : i+16]).Equal(vT).ToInt32x4().ToBits()
+		pu := (*[16]int32)(uppers[i : i+16])
+		m0 := archsimd.LoadInt32x4Array((*[4]int32)(pu[0:4])).Equal(vT).ToInt32x4().ToBits()
+		m1 := archsimd.LoadInt32x4Array((*[4]int32)(pu[4:8])).Equal(vT).ToInt32x4().ToBits()
+		m2 := archsimd.LoadInt32x4Array((*[4]int32)(pu[8:12])).Equal(vT).ToInt32x4().ToBits()
+		m3 := archsimd.LoadInt32x4Array((*[4]int32)(pu[12:16])).Equal(vT).ToInt32x4().ToBits()
 
 		bm := m0.And(w0).Or(m1.And(w1)).Or(m2.And(w2).Or(m3.And(w3))).ReduceSum()
 		if bm != 0 {
@@ -326,7 +337,7 @@ func scanUpperEqBlockNEON(
 		}
 	}
 	for ; i+4 <= n; i += 4 {
-		m := archsimd.LoadInt32x4(uppers[i : i+4]).Equal(vT).ToInt32x4().ToBits()
+		m := archsimd.LoadInt32x4Array((*[4]int32)(uppers[i : i+4])).Equal(vT).ToInt32x4().ToBits()
 		bm := m.And(w0).ReduceSum()
 		if bm != 0 {
 			dst = emitMask16(bm, i, docIDs, deleted, baseOff, dst)
@@ -363,10 +374,12 @@ func findFirstOverlapNEON(
 
 	i := 0
 	for ; i+16 <= n; i += 16 {
-		m0 := archsimd.LoadInt32x4(lowers[i : i+4]).Less(vQU).And(vQL.Less(archsimd.LoadInt32x4(uppers[i : i+4]))).ToInt32x4().ToBits()
-		m1 := archsimd.LoadInt32x4(lowers[i+4 : i+8]).Less(vQU).And(vQL.Less(archsimd.LoadInt32x4(uppers[i+4 : i+8]))).ToInt32x4().ToBits()
-		m2 := archsimd.LoadInt32x4(lowers[i+8 : i+12]).Less(vQU).And(vQL.Less(archsimd.LoadInt32x4(uppers[i+8 : i+12]))).ToInt32x4().ToBits()
-		m3 := archsimd.LoadInt32x4(lowers[i+12 : i+16]).Less(vQU).And(vQL.Less(archsimd.LoadInt32x4(uppers[i+12 : i+16]))).ToInt32x4().ToBits()
+		pl := (*[16]int32)(lowers[i : i+16])
+		pu := (*[16]int32)(uppers[i : i+16])
+		m0 := archsimd.LoadInt32x4Array((*[4]int32)(pl[0:4])).Less(vQU).And(vQL.Less(archsimd.LoadInt32x4Array((*[4]int32)(pu[0:4])))).ToInt32x4().ToBits()
+		m1 := archsimd.LoadInt32x4Array((*[4]int32)(pl[4:8])).Less(vQU).And(vQL.Less(archsimd.LoadInt32x4Array((*[4]int32)(pu[4:8])))).ToInt32x4().ToBits()
+		m2 := archsimd.LoadInt32x4Array((*[4]int32)(pl[8:12])).Less(vQU).And(vQL.Less(archsimd.LoadInt32x4Array((*[4]int32)(pu[8:12])))).ToInt32x4().ToBits()
+		m3 := archsimd.LoadInt32x4Array((*[4]int32)(pl[12:16])).Less(vQU).And(vQL.Less(archsimd.LoadInt32x4Array((*[4]int32)(pu[12:16])))).ToInt32x4().ToBits()
 
 		bm := m0.And(w0).Or(m1.And(w1)).Or(m2.And(w2).Or(m3.And(w3))).ReduceSum()
 		for bm != 0 {
@@ -379,7 +392,7 @@ func findFirstOverlapNEON(
 		}
 	}
 	for ; i+4 <= n; i += 4 {
-		m := archsimd.LoadInt32x4(lowers[i : i+4]).Less(vQU).And(vQL.Less(archsimd.LoadInt32x4(uppers[i : i+4]))).ToInt32x4().ToBits()
+		m := archsimd.LoadInt32x4Array((*[4]int32)(lowers[i : i+4])).Less(vQU).And(vQL.Less(archsimd.LoadInt32x4Array((*[4]int32)(uppers[i : i+4])))).ToInt32x4().ToBits()
 		bm := m.And(w0).ReduceSum()
 		for bm != 0 {
 			lane := bits.TrailingZeros32(bm)
@@ -421,10 +434,11 @@ func scanUpperGreaterBlockNEON(
 	_ = d[n-1]
 	if deleted == nil {
 		for i := 0; i+16 <= n; i += 16 {
-			m0 := archsimd.LoadInt32x4(u[i : i+4]).Greater(vT).ToInt32x4().ToBits()
-			m1 := archsimd.LoadInt32x4(u[i+4 : i+8]).Greater(vT).ToInt32x4().ToBits()
-			m2 := archsimd.LoadInt32x4(u[i+8 : i+12]).Greater(vT).ToInt32x4().ToBits()
-			m3 := archsimd.LoadInt32x4(u[i+12 : i+16]).Greater(vT).ToInt32x4().ToBits()
+			pu := (*[16]int32)(u[i : i+16])
+			m0 := archsimd.LoadInt32x4Array((*[4]int32)(pu[0:4])).Greater(vT).ToInt32x4().ToBits()
+			m1 := archsimd.LoadInt32x4Array((*[4]int32)(pu[4:8])).Greater(vT).ToInt32x4().ToBits()
+			m2 := archsimd.LoadInt32x4Array((*[4]int32)(pu[8:12])).Greater(vT).ToInt32x4().ToBits()
+			m3 := archsimd.LoadInt32x4Array((*[4]int32)(pu[12:16])).Greater(vT).ToInt32x4().ToBits()
 			bm := m0.And(w0).Or(m1.And(w1)).Or(m2.And(w2).Or(m3.And(w3))).ReduceSum()
 			if bm == 0xFFFF {
 				dst = append(dst, d[i:i+16]...)
@@ -439,10 +453,11 @@ func scanUpperGreaterBlockNEON(
 		return dst
 	}
 	for i := 0; i+16 <= n; i += 16 {
-		m0 := archsimd.LoadInt32x4(u[i : i+4]).Greater(vT).ToInt32x4().ToBits()
-		m1 := archsimd.LoadInt32x4(u[i+4 : i+8]).Greater(vT).ToInt32x4().ToBits()
-		m2 := archsimd.LoadInt32x4(u[i+8 : i+12]).Greater(vT).ToInt32x4().ToBits()
-		m3 := archsimd.LoadInt32x4(u[i+12 : i+16]).Greater(vT).ToInt32x4().ToBits()
+		pu := (*[16]int32)(u[i : i+16])
+		m0 := archsimd.LoadInt32x4Array((*[4]int32)(pu[0:4])).Greater(vT).ToInt32x4().ToBits()
+		m1 := archsimd.LoadInt32x4Array((*[4]int32)(pu[4:8])).Greater(vT).ToInt32x4().ToBits()
+		m2 := archsimd.LoadInt32x4Array((*[4]int32)(pu[8:12])).Greater(vT).ToInt32x4().ToBits()
+		m3 := archsimd.LoadInt32x4Array((*[4]int32)(pu[12:16])).Greater(vT).ToInt32x4().ToBits()
 		bm := m0.And(w0).Or(m1.And(w1)).Or(m2.And(w2).Or(m3.And(w3))).ReduceSum()
 		for bm != 0 {
 			lane := bits.TrailingZeros32(bm)
@@ -476,10 +491,11 @@ func scanUpperGreaterBlocksNEON(
 
 	b := startBlock
 	for ; b+16 <= interiorEnd; b += 16 {
-		m0 := archsimd.LoadInt32x4(blockMaxUpper[b : b+4]).Greater(vT).ToInt32x4().ToBits()
-		m1 := archsimd.LoadInt32x4(blockMaxUpper[b+4 : b+8]).Greater(vT).ToInt32x4().ToBits()
-		m2 := archsimd.LoadInt32x4(blockMaxUpper[b+8 : b+12]).Greater(vT).ToInt32x4().ToBits()
-		m3 := archsimd.LoadInt32x4(blockMaxUpper[b+12 : b+16]).Greater(vT).ToInt32x4().ToBits()
+		pm := (*[16]int32)(blockMaxUpper[b : b+16])
+		m0 := archsimd.LoadInt32x4Array((*[4]int32)(pm[0:4])).Greater(vT).ToInt32x4().ToBits()
+		m1 := archsimd.LoadInt32x4Array((*[4]int32)(pm[4:8])).Greater(vT).ToInt32x4().ToBits()
+		m2 := archsimd.LoadInt32x4Array((*[4]int32)(pm[8:12])).Greater(vT).ToInt32x4().ToBits()
+		m3 := archsimd.LoadInt32x4Array((*[4]int32)(pm[12:16])).Greater(vT).ToInt32x4().ToBits()
 
 		bm := m0.And(w0).Or(m1.And(w1)).Or(m2.And(w2).Or(m3.And(w3))).ReduceSum()
 		for bm != 0 {
@@ -560,10 +576,11 @@ func scanUpperGreaterEqualBlockNEON(
 	dst []uint64,
 ) []uint64 {
 	for i := 0; i+16 <= len(u); i += 16 {
-		m0 := archsimd.LoadInt32x4(u[i : i+4]).GreaterEqual(vQU).ToInt32x4().ToBits()
-		m1 := archsimd.LoadInt32x4(u[i+4 : i+8]).GreaterEqual(vQU).ToInt32x4().ToBits()
-		m2 := archsimd.LoadInt32x4(u[i+8 : i+12]).GreaterEqual(vQU).ToInt32x4().ToBits()
-		m3 := archsimd.LoadInt32x4(u[i+12 : i+16]).GreaterEqual(vQU).ToInt32x4().ToBits()
+		pu := (*[16]int32)(u[i : i+16])
+		m0 := archsimd.LoadInt32x4Array((*[4]int32)(pu[0:4])).GreaterEqual(vQU).ToInt32x4().ToBits()
+		m1 := archsimd.LoadInt32x4Array((*[4]int32)(pu[4:8])).GreaterEqual(vQU).ToInt32x4().ToBits()
+		m2 := archsimd.LoadInt32x4Array((*[4]int32)(pu[8:12])).GreaterEqual(vQU).ToInt32x4().ToBits()
+		m3 := archsimd.LoadInt32x4Array((*[4]int32)(pu[12:16])).GreaterEqual(vQU).ToInt32x4().ToBits()
 		bm := m0.And(w0).Or(m1.And(w1)).Or(m2.And(w2).Or(m3.And(w3))).ReduceSum()
 		if bm != 0 {
 			dst = emitMask16(bm, i, d, deleted, baseOff, dst)
@@ -593,10 +610,11 @@ func scanContainsRangeBlocksNEON(
 
 	b := startBlock
 	for ; b+16 <= interiorEnd; b += 16 {
-		m0 := archsimd.LoadInt32x4(blockMaxUpper[b : b+4]).GreaterEqual(vQU).ToInt32x4().ToBits()
-		m1 := archsimd.LoadInt32x4(blockMaxUpper[b+4 : b+8]).GreaterEqual(vQU).ToInt32x4().ToBits()
-		m2 := archsimd.LoadInt32x4(blockMaxUpper[b+8 : b+12]).GreaterEqual(vQU).ToInt32x4().ToBits()
-		m3 := archsimd.LoadInt32x4(blockMaxUpper[b+12 : b+16]).GreaterEqual(vQU).ToInt32x4().ToBits()
+		pm := (*[16]int32)(blockMaxUpper[b : b+16])
+		m0 := archsimd.LoadInt32x4Array((*[4]int32)(pm[0:4])).GreaterEqual(vQU).ToInt32x4().ToBits()
+		m1 := archsimd.LoadInt32x4Array((*[4]int32)(pm[4:8])).GreaterEqual(vQU).ToInt32x4().ToBits()
+		m2 := archsimd.LoadInt32x4Array((*[4]int32)(pm[8:12])).GreaterEqual(vQU).ToInt32x4().ToBits()
+		m3 := archsimd.LoadInt32x4Array((*[4]int32)(pm[12:16])).GreaterEqual(vQU).ToInt32x4().ToBits()
 
 		bm := m0.And(w0).Or(m1.And(w1)).Or(m2.And(w2).Or(m3.And(w3))).ReduceSum()
 		for bm != 0 {
@@ -643,10 +661,11 @@ func scanUpperEqBlocksNEON(
 
 	b := startBlock
 	for ; b+16 <= endBlock; b += 16 {
-		m0 := archsimd.LoadInt32x4(blockMaxUpper[b : b+4]).GreaterEqual(vT).ToInt32x4().ToBits()
-		m1 := archsimd.LoadInt32x4(blockMaxUpper[b+4 : b+8]).GreaterEqual(vT).ToInt32x4().ToBits()
-		m2 := archsimd.LoadInt32x4(blockMaxUpper[b+8 : b+12]).GreaterEqual(vT).ToInt32x4().ToBits()
-		m3 := archsimd.LoadInt32x4(blockMaxUpper[b+12 : b+16]).GreaterEqual(vT).ToInt32x4().ToBits()
+		pm := (*[16]int32)(blockMaxUpper[b : b+16])
+		m0 := archsimd.LoadInt32x4Array((*[4]int32)(pm[0:4])).GreaterEqual(vT).ToInt32x4().ToBits()
+		m1 := archsimd.LoadInt32x4Array((*[4]int32)(pm[4:8])).GreaterEqual(vT).ToInt32x4().ToBits()
+		m2 := archsimd.LoadInt32x4Array((*[4]int32)(pm[8:12])).GreaterEqual(vT).ToInt32x4().ToBits()
+		m3 := archsimd.LoadInt32x4Array((*[4]int32)(pm[12:16])).GreaterEqual(vT).ToInt32x4().ToBits()
 
 		bm := m0.And(w0).Or(m1.And(w1)).Or(m2.And(w2).Or(m3.And(w3))).ReduceSum()
 		for bm != 0 {

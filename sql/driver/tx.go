@@ -2006,7 +2006,13 @@ func (t *tx) Commit() error {
 		return err
 	}
 	if t.isolation == IsolationSerializable {
-		readNames := make([]string, 0, len(t.tables))
+		var readNamesBuf [8]string
+		var readNames []string
+		if len(t.tables) <= len(readNamesBuf) {
+			readNames = readNamesBuf[:0]
+		} else {
+			readNames = make([]string, 0, len(t.tables))
+		}
 		for name, state := range t.tables {
 			if state.serialReadCoarse || len(state.serialReadOrder) != 0 {
 				readNames = append(readNames, name)
@@ -2491,25 +2497,50 @@ func (c *conn) keepTable(spare *txTable) {
 	c.tableSpare = append(c.tableSpare, spare)
 }
 
+type closedSnapSet struct {
+	inline   [8]*durable.Snapshot
+	n        int
+	overflow map[*durable.Snapshot]struct{}
+}
+
+func (s *closedSnapSet) add(snap *durable.Snapshot) bool {
+	for i := range s.n {
+		if s.inline[i] == snap {
+			return false
+		}
+	}
+	if s.n < len(s.inline) {
+		s.inline[s.n] = snap
+		s.n++
+		return true
+	}
+	if s.overflow == nil {
+		s.overflow = make(map[*durable.Snapshot]struct{}, 8)
+	}
+	if _, done := s.overflow[snap]; done {
+		return false
+	}
+	s.overflow[snap] = struct{}{}
+	return true
+}
+
 func (t *tx) releaseSnapshots() {
 	if t.shellsKept {
 		return
 	}
 	t.shellsKept = true
-	closedSnaps := make(map[*durable.Snapshot]struct{}, len(t.tables))
+	var closedSnaps closedSnapSet
 	for _, table := range t.tables {
 		// Leases are closed but their objects stay attached to the shell:
 		// the next transaction rebinds them with SnapshotInto. Shells from
 		// borrowed-snapshot or DDL transactions are dropped instead.
 		if table.snapshot != nil && !t.borrowedSnapshots {
-			if _, done := closedSnaps[table.snapshot]; !done {
-				closedSnaps[table.snapshot] = struct{}{}
+			if closedSnaps.add(table.snapshot) {
 				_ = table.snapshot.Close()
 			}
 		}
 		if table.refreshSnapshot != nil {
-			if _, done := closedSnaps[table.refreshSnapshot]; !done {
-				closedSnaps[table.refreshSnapshot] = struct{}{}
+			if closedSnaps.add(table.refreshSnapshot) {
 				_ = table.refreshSnapshot.Close()
 			}
 		}
@@ -2523,16 +2554,19 @@ func (t *tx) releaseSnapshots() {
 			if snap == nil {
 				continue
 			}
-			if _, done := closedSnaps[snap]; !done {
-				closedSnaps[snap] = struct{}{}
+			if closedSnaps.add(snap) {
 				_ = snap.Close()
 			}
 		}
 		t.ddl.retainedSnapshots = nil
 	}
-	clear(t.refreshStates)
-	t.refreshStates = t.refreshStates[:0]
-	clear(t.refreshStaged)
+	if len(t.refreshStates) > 0 {
+		clear(t.refreshStates)
+		t.refreshStates = t.refreshStates[:0]
+	}
+	if len(t.refreshStaged) > 0 {
+		clear(t.refreshStaged)
+	}
 }
 
 // Keep implements visibility filtering for the RF3 read cut. Ordinary local

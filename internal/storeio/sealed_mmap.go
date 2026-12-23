@@ -754,6 +754,40 @@ type SealedContainerV2 struct {
 	sidecarMeta []byte
 }
 
+// sealedSectionSeen tracks unique section IDs without allocating a heap map
+// for typical sealed files (<= 32 sections).
+type sealedSectionSeen struct {
+	inline [32]uint32
+	n      int
+	m      map[uint32]struct{}
+}
+
+func (s *sealedSectionSeen) add(id uint32) bool {
+	if s.m != nil {
+		if _, dup := s.m[id]; dup {
+			return false
+		}
+		s.m[id] = struct{}{}
+		return true
+	}
+	for i := range s.n {
+		if s.inline[i] == id {
+			return false
+		}
+	}
+	if s.n < len(s.inline) {
+		s.inline[s.n] = id
+		s.n++
+		return true
+	}
+	s.m = make(map[uint32]struct{}, len(s.inline)*2)
+	for i := range s.n {
+		s.m[s.inline[i]] = struct{}{}
+	}
+	s.m[id] = struct{}{}
+	return true
+}
+
 // WriteSealedV2Atomic streams sections into a crash-safe, 64 KiB-aligned sealed
 // v2 container at path using temp file -> chmod 0600 -> write -> fsync -> close
 // -> rename -> dir fsync.
@@ -774,16 +808,15 @@ func WriteSealedV2Atomic(
 	if err := meta.Validate(); err != nil {
 		return err
 	}
-	seenIDs := make(map[uint32]struct{}, len(sections))
+	var seenIDs sealedSectionSeen
 	nonEmpty := make([]SealedSectionInput, 0, len(sections))
 	for i, s := range sections {
 		if s.ID == 0 {
 			return fmt.Errorf("%w: section %d has zero ID", ErrSealedCorrupt, i)
 		}
-		if _, dup := seenIDs[s.ID]; dup {
+		if !seenIDs.add(s.ID) {
 			return fmt.Errorf("%w: duplicate section ID %d", ErrSealedCorrupt, s.ID)
 		}
-		seenIDs[s.ID] = struct{}{}
 		if s.Flags != 0 {
 			return fmt.Errorf("%w: section %d has unsupported flags 0x%x", ErrSealedCorrupt, s.ID, s.Flags)
 		}
@@ -1048,7 +1081,7 @@ func parseAndVerifySealedContainer(region *MmapRegion, wantMagic [8]byte, opts S
 	}
 
 	descs := make([]SealedSectionDesc, hdr.SectionCount)
-	seenIDs := make(map[uint32]struct{}, hdr.SectionCount)
+	var seenIDs sealedSectionSeen
 	expectedOff := uint64(SectionAlign)
 	off := uint64(SealedHeaderSize)
 	for i := uint32(0); i < hdr.SectionCount; i++ {
@@ -1057,10 +1090,9 @@ func parseAndVerifySealedContainer(region *MmapRegion, wantMagic [8]byte, opts S
 		if d.ID == 0 {
 			return nil, fmt.Errorf("%w: section %d has zero ID", ErrSealedCorrupt, i)
 		}
-		if _, dup := seenIDs[d.ID]; dup {
+		if !seenIDs.add(d.ID) {
 			return nil, fmt.Errorf("%w: duplicate section ID %d", ErrSealedCorrupt, d.ID)
 		}
-		seenIDs[d.ID] = struct{}{}
 		if d.Flags != 0 {
 			return nil, fmt.Errorf("%w: section %d has non-zero flags 0x%x", ErrSealedCorrupt, d.ID, d.Flags)
 		}

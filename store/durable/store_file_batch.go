@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"hash/maphash"
+	"slices"
 )
 
 // ErrBatchTooLarge reports a batch whose mutations do not fit the reservation
@@ -292,7 +293,7 @@ func (b *WriteBatch) replaceValue(at int, src []byte) {
 	delta := len(src) - entry.valueLength
 	if delta > 0 {
 		oldLength := len(b.values)
-		b.values = append(b.values, make([]byte, delta)...)
+		b.values = slices.Grow(b.values, delta)[:oldLength+delta]
 		copy(b.values[oldEnd+delta:], b.values[oldEnd:oldLength])
 	} else if delta < 0 {
 		copy(b.values[start+len(src):], b.values[oldEnd:])

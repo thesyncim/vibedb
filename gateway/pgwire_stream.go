@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"slices"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -318,12 +319,16 @@ func (s *distributedRowStream) Rewind(int) bool { return false }
 // by a single-table SELECT. It returns ok=false on SELECT *, nested paths,
 // IS MISSING, subqueries, or any shape that needs raw documents.
 func streamLiveColumns(tree *sqlast.SelectStmt, input int) ([]string, bool) {
+	return streamLiveColumnsInto(nil, tree, input)
+}
+
+func streamLiveColumnsInto(dst []string, tree *sqlast.SelectStmt, input int) ([]string, bool) {
 	if tree == nil || tree.Set != nil || tree.With != nil ||
 		len(tree.From) != 1 || tree.From[0].Kind != sqlast.RelationTable || tree.From[0].Query != nil {
-		return nil, false
+		return dst[:0], false
 	}
-	var cols []string
-	seen := map[string]struct{}{}
+	cols := dst[:0]
+	var seen map[string]struct{}
 	addPath := func(p *sqlast.PathExpr) bool {
 		if p == nil {
 			return true
@@ -335,8 +340,21 @@ func streamLiveColumns(tree *sqlast.SelectStmt, input int) ([]string, bool) {
 		if name == "" {
 			return false
 		}
-		if _, ok := seen[name]; !ok {
-			seen[name] = struct{}{}
+		if seen != nil {
+			if _, ok := seen[name]; !ok {
+				seen[name] = struct{}{}
+				cols = append(cols, name)
+			}
+			return true
+		}
+		if !slices.Contains(cols, name) {
+			if len(cols) >= 32 {
+				seen = make(map[string]struct{}, len(cols)+8)
+				for _, existing := range cols {
+					seen[existing] = struct{}{}
+				}
+				seen[name] = struct{}{}
+			}
 			cols = append(cols, name)
 		}
 		return true
@@ -411,7 +429,7 @@ func (s *distributedRowStream) ReadPage(input, rows int, sink *query.PageSink) (
 	if !s.colInit && input == 0 {
 		s.colInit = true
 		if s.dtx.txn.SupportsColumnPages() {
-			s.colCols, s.colOK = streamLiveColumns(s.stmt.tree, 0)
+			s.colCols, s.colOK = streamLiveColumnsInto(s.colCols, s.stmt.tree, 0)
 		}
 	}
 	for len(scan.shards) > 0 && sink.Rows() == 0 {
@@ -528,7 +546,8 @@ func (s *distributedRowStream) Close() error {
 	}
 	p.session.endStatement()
 	if reuse {
-		*s = distributedRowStream{stmt: p, scan: s.scan, joined: s.joined, streamBuffers: s.streamBuffers}
+		clear(s.colCols)
+		*s = distributedRowStream{stmt: p, scan: s.scan, joined: s.joined, colCols: s.colCols[:0], streamBuffers: s.streamBuffers}
 		p.session.idleStream = s
 	} else {
 		s.streamBuffers = nil

@@ -5,21 +5,24 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // Registry holds compile-time registered Extension descriptors.
 // Most callers use the package-level Register and DefaultRegistry, following
 // Go's database/sql and Caddy module registration model.
+// Reads are wait-free via an immutable RCU snapshot published on Register.
 type Registry struct {
-	mu   sync.RWMutex
-	exts map[string]*Extension
+	mu   sync.Mutex
+	snap atomic.Pointer[map[string]*Extension]
 }
 
 // NewRegistry returns an empty isolated Registry.
 func NewRegistry() *Registry {
-	return &Registry{
-		exts: make(map[string]*Extension),
-	}
+	r := &Registry{}
+	empty := make(map[string]*Extension)
+	r.snap.Store(&empty)
+	return r
 }
 
 var defaultRegistry = NewRegistry()
@@ -106,22 +109,32 @@ func (r *Registry) Register(ext *Extension) error {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, exists := r.exts[name]; exists {
+	cur := r.loadMap()
+	if _, exists := cur[name]; exists {
 		return fmt.Errorf("duplicate extension %q", name)
 	}
-	r.exts[name] = &cp
+	next := make(map[string]*Extension, len(cur)+1)
+	for k, v := range cur {
+		next[k] = v
+	}
+	next[name] = &cp
+	r.snap.Store(&next)
 	return nil
 }
 
-// Get looks up a registered extension by name (case-insensitive).
+func (r *Registry) loadMap() map[string]*Extension {
+	if p := r.snap.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// Get looks up a registered extension by name (case-insensitive) without locks.
 func (r *Registry) Get(name string) (*Extension, bool) {
 	if r == nil {
 		return nil, false
 	}
-	r.mu.RLock()
-	ext, ok := lookupNormalizedMap(r.exts, name)
-	r.mu.RUnlock()
-	return ext, ok
+	return lookupNormalizedMap(r.loadMap(), name)
 }
 
 // List returns all registered extensions sorted deterministically by Name.
@@ -129,12 +142,11 @@ func (r *Registry) List() []*Extension {
 	if r == nil {
 		return nil
 	}
-	r.mu.RLock()
-	out := make([]*Extension, 0, len(r.exts))
-	for _, ext := range r.exts {
+	m := r.loadMap()
+	out := make([]*Extension, 0, len(m))
+	for _, ext := range m {
 		out = append(out, ext)
 	}
-	r.mu.RUnlock()
 	slices.SortFunc(out, func(a, b *Extension) int {
 		return strings.Compare(a.Name, b.Name)
 	})
@@ -149,11 +161,12 @@ func (r *Registry) Clone() *Registry {
 	if r == nil {
 		return clone
 	}
-	r.mu.RLock()
-	for k, v := range r.exts {
-		clone.exts[k] = v
+	cur := r.loadMap()
+	cp := make(map[string]*Extension, len(cur))
+	for k, v := range cur {
+		cp[k] = v
 	}
-	r.mu.RUnlock()
+	clone.snap.Store(&cp)
 	return clone
 }
 

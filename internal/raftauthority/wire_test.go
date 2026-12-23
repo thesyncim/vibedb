@@ -78,3 +78,49 @@ func TestAuthorityWireRejectsInactiveUnionArm(t *testing.T) {
 		t.Fatalf("inactive union arm append error = %v", err)
 	}
 }
+
+func TestAppendCanonicalZeroAllocs(t *testing.T) {
+	policy := authorityTestPolicy(true)
+	request := AuthorityRequest{
+		Group: authorityTestGroup(), Term: 9, Holder: 1, HolderIncarnation: 22,
+		Config: authorityTestConfig(), PolicyVersion: policy.PolicyVersion, PolicyDigest: policy.PolicyDigest(),
+		Nonce: 44, StartAt: 12 * time.Millisecond,
+	}
+	msg := Message{Kind: MessageGrant, Request: request, Grant: AuthorityGrant{
+		Request: request, Voter: 2, GrantedAt: 13 * time.Millisecond,
+		PromiseUntil: 1_013 * time.Millisecond,
+	}}
+	buf := make([]byte, 0, CanonicalMessageBytes)
+	if allocs := testing.AllocsPerRun(500, func() {
+		var err error
+		buf, err = AppendCanonical(buf[:0], msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("AppendCanonical allocated %.1f times, want 0", allocs)
+	}
+}
+
+func BenchmarkAppendCanonical(b *testing.B) {
+	policy := authorityTestPolicy(true)
+	request := AuthorityRequest{
+		Group: authorityTestGroup(), Term: 9, Holder: 1, HolderIncarnation: 22,
+		Config: authorityTestConfig(), PolicyVersion: policy.PolicyVersion, PolicyDigest: policy.PolicyDigest(),
+		Nonce: 44, StartAt: 12 * time.Millisecond,
+	}
+	msg := Message{Kind: MessageGrant, Request: request, Grant: AuthorityGrant{
+		Request: request, Voter: 2, GrantedAt: 13 * time.Millisecond,
+		PromiseUntil: 1_013 * time.Millisecond,
+	}}
+	buf := make([]byte, 0, CanonicalMessageBytes)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		var err error
+		buf, err = AppendCanonical(buf[:0], msg)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}

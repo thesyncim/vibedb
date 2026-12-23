@@ -1640,6 +1640,32 @@ func (e *Engine) LookupExact(group, index uint64) (location EntryLocation, term 
 // sealed-segment opens or route-block reads. When pinReader is true and
 // location.Bytes != 0, the returned *segmentReader has its lease incremented
 // and must be released by the caller via releaseReaderLease.
+func findEntryIndexGE(entries []EntryLocation, target uint64) int {
+	lo, hi := 0, len(entries)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if entries[mid].Index < target {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+func findEntryIndexGT(entries []EntryLocation, target uint64) int {
+	lo, hi := 0, len(entries)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if entries[mid].Index <= target {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
 func (e *Engine) lookupExactRef(group, index uint64, pinReader bool) (location EntryLocation, term uint64, compacted, ok bool, reader *segmentReader, err error) {
 	if e == nil {
 		return EntryLocation{}, 0, false, false, nil, ErrPoisoned
@@ -1686,7 +1712,7 @@ func (e *Engine) lookupExactRef(group, index uint64, pinReader bool) (location E
 			e.metaMu.RUnlock()
 			return EntryLocation{}, baseTerm, false, true, nil, nil
 		}
-		position := sort.Search(len(g.Entries), func(i int) bool { return g.Entries[i].Index >= index })
+		position := findEntryIndexGE(g.Entries, index)
 		if position < len(g.Entries) && g.Entries[position].Index == index {
 			loc := g.Entries[position]
 			if !pinReader || loc.Bytes == 0 {
@@ -1908,7 +1934,7 @@ func (e *Engine) LookupRangeInto(group, lo, hi uint64, dst []EntryLocation, leas
 		if limit := lo + uint64(len(dst)); limit > lo && limit < wantEnd {
 			wantEnd = limit
 		}
-		position := sort.Search(len(g.Entries), func(i int) bool { return g.Entries[i].Index >= lo })
+		position := findEntryIndexGE(g.Entries, lo)
 		if position < len(g.Entries) && g.Entries[position].Index == lo {
 			segID := g.Entries[position].SegmentID
 			count := 0
@@ -2357,6 +2383,7 @@ func (e *Engine) prepareWave(w Wave, validateState bool) ([]byte, [32]byte, []se
 	e.frameBuf = e.frameBuf[:72]
 	clear(e.frameBuf)
 	e.eventScratch = e.eventScratch[:0]
+	hasBlobEvents := false
 	previousGroup := uint64(0)
 	e.frameBuf = appendUvarint(e.frameBuf, uint64(len(w.Batches)))
 	for batchIndex := range w.Batches {
@@ -2484,6 +2511,7 @@ func (e *Engine) prepareWave(w Wave, validateState bool) ([]byte, [32]byte, []se
 			}
 		}
 		if validateState && flags&batchBlob != 0 {
+			hasBlobEvents = true
 			for _, entry := range batch.Entries {
 				e.eventScratch = append(e.eventScratch, segmentEvent{Kind: blobEventKind(entry.Type), GroupID: batch.GroupID, Index: entry.Index, Term: entry.Term, Offset: entry.ExtentOffset, Bytes: entry.ExtentBytes, DataOffset: entry.DataOffset, DataBytes: entry.DataBytes, ReadyID: entry.ExtentID, Reference: w.ID})
 			}
@@ -2502,22 +2530,26 @@ func (e *Engine) prepareWave(w Wave, validateState bool) ([]byte, [32]byte, []se
 	e.frameBuf = appendUvarint(e.frameBuf, uint64(len(w.Blob)))
 	blobOffset := uint64(len(e.frameBuf))
 	e.frameBuf = append(e.frameBuf, w.Blob...)
-	if validateState {
-		for i := range e.eventScratch {
-			if isBlobEvent(e.eventScratch[i].Kind) {
-				e.eventScratch[i].Offset += blobOffset
-			}
-		}
-	}
 	if len(e.frameBuf) > maxRecordBytes || len(e.frameBuf) > cap(e.frameBuf) {
 		return nil, [32]byte{}, nil, errBoundsRecordBytes
 	}
 	digest := e.waveDigest(e.frameBuf[72:], e.sequence+1, w.ID)
 	copy(e.frameBuf[40:72], digest[:])
 	if validateState {
-		for i := range e.eventScratch {
-			if e.eventScratch[i].Kind == eventWaveRef {
-				e.eventScratch[i].Digest = digest
+		if hasBlobEvents {
+			for i := range e.eventScratch {
+				switch {
+				case isBlobEvent(e.eventScratch[i].Kind):
+					e.eventScratch[i].Offset += blobOffset
+				case e.eventScratch[i].Kind == eventWaveRef:
+					e.eventScratch[i].Digest = digest
+				}
+			}
+		} else {
+			for i := range e.eventScratch {
+				if e.eventScratch[i].Kind == eventWaveRef {
+					e.eventScratch[i].Digest = digest
+				}
 			}
 		}
 		e.eventScratch = append(e.eventScratch, segmentEvent{Kind: eventWave, GroupID: engineWaveGroup, Index: e.sequence + 1, Reference: w.ID, Digest: digest})
@@ -2576,8 +2608,8 @@ func waveSize(w Wave) (int, int, error) {
 			bytes += uvarintBytes(b.BeginIncarnation)
 			events++
 		}
-		hasTypes := batchFlags(b)&batchTypes != 0
-		hasBlob := batchFlags(b)&batchBlob != 0
+		hasTypes := flags&batchTypes != 0
+		hasBlob := flags&batchBlob != 0
 		for j := range b.Entries {
 			entry := &b.Entries[j]
 			if len(entry.Data) > maxRecordBytes || bytes > maxRecordBytes-len(entry.Data) {
@@ -2877,7 +2909,7 @@ func replacementCount(entries []EntryLocation, from uint64) int {
 	if from == 0 {
 		return 0
 	}
-	cut := sort.Search(len(entries), func(i int) bool { return entries[i].Index >= from })
+	cut := findEntryIndexGE(entries, from)
 	return len(entries) - cut
 }
 func predecessorTerm(g *engineGroup, from uint64) (uint64, error) {
@@ -3049,7 +3081,7 @@ func (e *Engine) applyEvent(event segmentEvent, segmentID uint64, prevalidated b
 		if event.Index == 0 || event.Index <= g.Hard.Commit || event.Index > durableLast(g)+1 {
 			return ErrRaftState
 		}
-		cut := sort.Search(len(g.Entries), func(i int) bool { return g.Entries[i].Index >= event.Index })
+		cut := findEntryIndexGE(g.Entries, event.Index)
 		g.Entries = slices.Delete(g.Entries, cut, len(g.Entries))
 		g.clipSealedSuffix(event.Index - 1)
 		g.lastIndex, g.lastTerm = event.Index-1, event.Term
@@ -3076,7 +3108,7 @@ func (e *Engine) applyEvent(event segmentEvent, segmentID uint64, prevalidated b
 		if event.Index < g.TruncateIndex || event.Index > durableLast(g) {
 			return ErrRaftState
 		}
-		cut := sort.Search(len(g.Entries), func(i int) bool { return g.Entries[i].Index > event.Index })
+		cut := findEntryIndexGT(g.Entries, event.Index)
 		g.Entries = slices.Delete(g.Entries, 0, cut)
 		g.clipSealedThrough(event.Index)
 		g.TruncateIndex, g.TruncateTerm = event.Index, event.Term
@@ -3087,7 +3119,7 @@ func (e *Engine) applyEvent(event segmentEvent, segmentID uint64, prevalidated b
 		if event.Reference == ([16]byte{}) || event.Index < g.Checkpoint.Index || event.Term == 0 {
 			return ErrRaftState
 		}
-		cut := sort.Search(len(g.Entries), func(i int) bool { return g.Entries[i].Index > event.Index })
+		cut := findEntryIndexGT(g.Entries, event.Index)
 		g.Entries = slices.Delete(g.Entries, 0, cut)
 		g.clipSealedThrough(event.Index)
 		g.TruncateIndex, g.TruncateTerm = event.Index, event.Term
@@ -3371,10 +3403,10 @@ func (e *Engine) finishFrozenSeal(base metadataState, pending SegmentMeta, event
 		}
 		switch event.Kind {
 		case RecordTruncateSuffix:
-			cut := sort.Search(len(group.Entries), func(i int) bool { return group.Entries[i].Index >= event.Index })
+			cut := findEntryIndexGE(group.Entries, event.Index)
 			group.Entries = group.Entries[:cut]
 		case eventPrefix, eventCheckpoint:
-			cut := sort.Search(len(group.Entries), func(i int) bool { return group.Entries[i].Index > event.Index })
+			cut := findEntryIndexGT(group.Entries, event.Index)
 			group.Entries = group.Entries[cut:]
 		case eventWaveEntry, eventWaveEntryConf, eventWaveEntryConfV2, eventBlobEntry, eventBlobEntryConf, eventBlobEntryConfV2:
 			entryType, ok := typeForEventKind(event.Kind)
@@ -4222,18 +4254,19 @@ func inspectWaveHeader(header []byte) (uint64, error) {
 }
 
 func isAllZeroBytes(data []byte) bool {
-	for _, b := range data {
-		if b != 0 {
-			return false
-		}
-	}
-	return len(data) > 0
+	return len(data) > 0 && allZero(data)
 }
 
 func trailingZeroBytes(data []byte) int {
 	n := 0
-	for i := len(data) - 1; i >= 0 && data[i] == 0; i-- {
+	i := len(data)
+	for i >= 8 && binary.LittleEndian.Uint64(data[i-8:i]) == 0 {
+		n += 8
+		i -= 8
+	}
+	for i > 0 && data[i-1] == 0 {
 		n++
+		i--
 	}
 	return n
 }

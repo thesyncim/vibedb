@@ -248,14 +248,14 @@ func parseStaticDefaultLiteralJSON(defaultSQL string) ([]byte, bool) {
 	if s == "" {
 		return nil, false
 	}
-	if strings.EqualFold(s, "null") {
+	if eqFoldASCII(s, "null") {
 		return jsonNullBytes, true
 	}
-	if strings.EqualFold(s, "true") {
-		return []byte("true"), true
+	if eqFoldASCII(s, "true") {
+		return jsonTrueBytes, true
 	}
-	if strings.EqualFold(s, "false") {
-		return []byte("false"), true
+	if eqFoldASCII(s, "false") {
+		return jsonFalseBytes, true
 	}
 	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
 		inner := s[1 : len(s)-1]

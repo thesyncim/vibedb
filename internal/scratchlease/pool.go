@@ -4,16 +4,21 @@ package scratchlease
 
 import "sync/atomic"
 
+type poolSlot[T any] struct {
+	ptr atomic.Pointer[T]
+	_   [120]byte // 128-byte stride prevents false sharing on Apple Silicon and x86 prefetcher pairs
+}
+
 // Pool retains up to eight idle pointers. Its zero value is empty.
 // Like sync.Pool it must not be copied after first use.
 type Pool[T any] struct {
-	idle [8]atomic.Pointer[T]
+	idle [8]poolSlot[T]
 }
 
 // Get takes an idle buffer or returns nil without waiting.
 func (p *Pool[T]) Get() *T {
 	for i := range p.idle {
-		if v := p.idle[i].Load(); v != nil && p.idle[i].CompareAndSwap(v, nil) {
+		if v := p.idle[i].ptr.Load(); v != nil && p.idle[i].ptr.CompareAndSwap(v, nil) {
 			return v
 		}
 	}
@@ -27,7 +32,7 @@ func (p *Pool[T]) Put(t *T) bool {
 		return false
 	}
 	for i := range p.idle {
-		if p.idle[i].Load() == nil && p.idle[i].CompareAndSwap(nil, t) {
+		if p.idle[i].ptr.Load() == nil && p.idle[i].ptr.CompareAndSwap(nil, t) {
 			return true
 		}
 	}

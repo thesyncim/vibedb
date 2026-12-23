@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -186,6 +187,8 @@ func TestLocalPlanObservationProviderReadsDurableBoundedSourceState(t *testing.T
 	request.SourceTransition = &transition
 	for _, startup := range []raftservice.CommandFence{transition.From, transition.To} {
 		provider.groups[0].Command = startup
+		snap := slices.Clone(provider.groups)
+		provider.groupsSnap.Store(&snap)
 		for _, catalogCommand := range []raftservice.CommandFence{transition.From, transition.To} {
 			request.Command = catalogCommand
 			request.RequestDigest = planObservationRequestDigest(request)

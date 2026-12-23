@@ -1,9 +1,6 @@
 package sql
 
-import (
-	"fmt"
-	"strings"
-)
+import "fmt"
 
 // recursiveCTEClauseExtension recognizes the standard SEARCH/CYCLE clauses
 // without making either word globally reserved. They remain usable as JSON
@@ -13,9 +10,9 @@ func recursiveCTEClauseExtension(tok token) string {
 		return ""
 	}
 	switch {
-	case strings.EqualFold(tok.text, "search"):
+	case equalFoldASCII(tok.text, "search"):
 		return "SEARCH"
-	case strings.EqualFold(tok.text, "cycle"):
+	case equalFoldASCII(tok.text, "cycle"):
 		return "CYCLE"
 	default:
 		return ""

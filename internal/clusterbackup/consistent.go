@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -150,21 +151,45 @@ func resolveConsistentTimestamp(ctx context.Context, sources []ConsistentArtifac
 }
 
 func computeConsistentCertificateDigest(certDigest [sha256.Size]byte, snapTS hlc.Timestamp, groupTS []hlc.Timestamp) [sha256.Size]byte {
-	h := sha256.New()
-	_, _ = h.Write(consistentCertMagic[:])
-	_, _ = h.Write(certDigest[:])
-	var buf [16]byte
-	binary.BigEndian.PutUint64(buf[0:8], uint64(snapTS.WallTime))
-	binary.BigEndian.PutUint32(buf[8:12], uint32(snapTS.Logical))
-	binary.BigEndian.PutUint32(buf[12:16], uint32(len(groupTS)))
-	_, _ = h.Write(buf[:])
-	for _, ts := range groupTS {
-		binary.BigEndian.PutUint64(buf[0:8], uint64(ts.WallTime))
-		binary.BigEndian.PutUint32(buf[8:12], uint32(ts.Logical))
-		_, _ = h.Write(buf[:12])
+	const inlineGroups = 16
+	if len(groupTS) <= inlineGroups {
+		var buf [8 + sha256.Size + 16 + inlineGroups*12]byte
+		cursor := copy(buf[:], consistentCertMagic[:])
+		cursor += copy(buf[cursor:], certDigest[:])
+		binary.BigEndian.PutUint64(buf[cursor:cursor+8], uint64(snapTS.WallTime))
+		binary.BigEndian.PutUint32(buf[cursor+8:cursor+12], uint32(snapTS.Logical))
+		binary.BigEndian.PutUint32(buf[cursor+12:cursor+16], uint32(len(groupTS)))
+		cursor += 16
+		for _, ts := range groupTS {
+			binary.BigEndian.PutUint64(buf[cursor:cursor+8], uint64(ts.WallTime))
+			binary.BigEndian.PutUint32(buf[cursor+8:cursor+12], uint32(ts.Logical))
+			cursor += 12
+		}
+		return sha256.Sum256(buf[:cursor])
 	}
-	var out [sha256.Size]byte
-	h.Sum(out[:0])
+	bh := acquireBackupSHA256Hasher()
+	buf := &bh.buf
+	cursor := copy(buf[:], consistentCertMagic[:])
+	cursor += copy(buf[cursor:], certDigest[:])
+	binary.BigEndian.PutUint64(buf[cursor:cursor+8], uint64(snapTS.WallTime))
+	binary.BigEndian.PutUint32(buf[cursor+8:cursor+12], uint32(snapTS.Logical))
+	binary.BigEndian.PutUint32(buf[cursor+12:cursor+16], uint32(len(groupTS)))
+	cursor += 16
+	for _, ts := range groupTS {
+		if cursor+12 > len(buf) {
+			_, _ = bh.h.Write(buf[:cursor])
+			cursor = 0
+		}
+		binary.BigEndian.PutUint64(buf[cursor:cursor+8], uint64(ts.WallTime))
+		binary.BigEndian.PutUint32(buf[cursor+8:cursor+12], uint32(ts.Logical))
+		cursor += 12
+	}
+	if cursor > 0 {
+		_, _ = bh.h.Write(buf[:cursor])
+	}
+	bh.h.Sum(bh.sum[:0])
+	out := bh.sum
+	releaseBackupSHA256Hasher(bh)
 	return out
 }
 
@@ -197,6 +222,8 @@ func AppendConsistentCertificate(dst []byte, cc ConsistentCertificate) ([]byte, 
 	if err := VerifyConsistentCertificate(cc); err != nil {
 		return nil, err
 	}
+	need := consistentSidecarHeaderBytes + len(cc.GroupTimestamps)*consistentSidecarGroupBytes + consistentSidecarTrailerBytes
+	dst = slices.Grow(dst, need)
 	dst = append(dst, consistentCertMagic[:]...)
 	dst = append(dst, cc.Certificate.Digest[:]...)
 	dst = binary.BigEndian.AppendUint64(dst, uint64(cc.SnapshotTimestamp.WallTime))
@@ -253,7 +280,13 @@ func OpenConsistentCertificate(raw []byte, base Certificate) (ConsistentCertific
 }
 
 func consistentSidecarName(certDigest [sha256.Size]byte) string {
-	return "consistent-" + hex.EncodeToString(certDigest[:]) + ".cert"
+	const prefix = "consistent-"
+	const suffix = ".cert"
+	var buf [len(prefix) + sha256.Size*2 + len(suffix)]byte
+	copy(buf[:], prefix)
+	hex.Encode(buf[len(prefix):len(prefix)+sha256.Size*2], certDigest[:])
+	copy(buf[len(prefix)+sha256.Size*2:], suffix)
+	return string(buf[:])
 }
 
 // CollectConsistentLive coordinates a cluster-wide consistent backup at one

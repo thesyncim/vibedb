@@ -11,38 +11,67 @@ import (
 func encode(d *directory) ([]byte, error) {
 	return encodeInto(nil, d)
 }
-func encodeInto(buf []byte, d *directory) ([]byte, error) {
-	size := 13
-	for _, records := range [][]Record{d.Active, d.History} {
-		for i := range records {
-			a := &records[i]
-			size += 32 + 8*4 + len(a.Kind) + len(a.Table) + len(a.Operation) + len(a.State) + len(a.Owner) + len(a.Coordinator) + len(a.Checkpoint) + len(a.Plan)
-		}
+func encodeSize(d *directory) (int, error) {
+	if len(d.Active) > maxActive || len(d.History) > historyLimit {
+		return 0, ErrJobDirectory
 	}
-	if size > MaxBytes || len(d.Active) > maxActive || len(d.History) > historyLimit {
-		return nil, ErrJobDirectory
+	size := 13
+	for i := range d.Active {
+		a := &d.Active[i]
+		size += 32 + 8*4 + len(a.Kind) + len(a.Table) + len(a.Operation) + len(a.State) + len(a.Owner) + len(a.Coordinator) + len(a.Checkpoint) + len(a.Plan)
+	}
+	for i := range d.History {
+		a := &d.History[i]
+		size += 32 + 8*4 + len(a.Kind) + len(a.Table) + len(a.Operation) + len(a.State) + len(a.Owner) + len(a.Coordinator) + len(a.Checkpoint) + len(a.Plan)
+	}
+	if size > MaxBytes {
+		return 0, ErrJobDirectory
+	}
+	return size, nil
+}
+
+func putString(dst []byte, off int, s string) int {
+	binary.LittleEndian.PutUint32(dst[off:], uint32(len(s)))
+	off += 4
+	copy(dst[off:], s)
+	return off + len(s)
+}
+
+func putRecords(dst []byte, off int, records []Record) int {
+	for i := range records {
+		a := &records[i]
+		binary.LittleEndian.PutUint64(dst[off:], a.ID)
+		binary.LittleEndian.PutUint64(dst[off+8:], a.Progress)
+		binary.LittleEndian.PutUint64(dst[off+16:], a.Pulse)
+		binary.LittleEndian.PutUint64(dst[off+24:], a.Attempt)
+		off += 32
+		off = putString(dst, off, a.Kind)
+		off = putString(dst, off, a.Table)
+		off = putString(dst, off, a.Operation)
+		off = putString(dst, off, a.State)
+		off = putString(dst, off, a.Owner)
+		off = putString(dst, off, a.Coordinator)
+		off = putString(dst, off, a.Checkpoint)
+		off = putString(dst, off, a.Plan)
+	}
+	return off
+}
+
+func encodeInto(buf []byte, d *directory) ([]byte, error) {
+	size, err := encodeSize(d)
+	if err != nil {
+		return nil, err
 	}
 	if cap(buf) < size {
 		buf = make([]byte, size)
 	}
-	raw := buf[:1]
+	raw := buf[:size]
 	raw[0] = 3
-	raw = binary.LittleEndian.AppendUint64(raw, d.Revision)
-	raw = binary.LittleEndian.AppendUint16(raw, uint16(len(d.Active)))
-	raw = binary.LittleEndian.AppendUint16(raw, uint16(len(d.History)))
-	for _, records := range [][]Record{d.Active, d.History} {
-		for i := range records {
-			a := &records[i]
-			raw = binary.LittleEndian.AppendUint64(raw, a.ID)
-			raw = binary.LittleEndian.AppendUint64(raw, a.Progress)
-			raw = binary.LittleEndian.AppendUint64(raw, a.Pulse)
-			raw = binary.LittleEndian.AppendUint64(raw, a.Attempt)
-			for _, s := range [...]string{a.Kind, a.Table, a.Operation, a.State, a.Owner, a.Coordinator, a.Checkpoint, a.Plan} {
-				raw = binary.LittleEndian.AppendUint32(raw, uint32(len(s)))
-				raw = append(raw, s...)
-			}
-		}
-	}
+	binary.LittleEndian.PutUint64(raw[1:], d.Revision)
+	binary.LittleEndian.PutUint16(raw[9:], uint16(len(d.Active)))
+	binary.LittleEndian.PutUint16(raw[11:], uint16(len(d.History)))
+	off := putRecords(raw, 13, d.Active)
+	putRecords(raw, off, d.History)
 	return raw, nil
 }
 

@@ -574,6 +574,8 @@ func TestAsOfArmedApplyAddsNoAllocation(t *testing.T) {
 				i++
 			})
 		}
+		// Warm once so one-time overlay/leaf initialization does not inflate disarmed.
+		_ = measure()
 		disarmed := measure()
 		if _, err := d.fixture.machine.ArmAsOf(); err != nil {
 			t.Fatal(err)

@@ -73,22 +73,29 @@ type StreamingObjectStore interface {
 	Open(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error)
 }
 
+func validatePathSegments(s string) bool {
+	for i := range len(s) {
+		if s[i] == 0 || s[i] == '\\' {
+			return false
+		}
+	}
+	rest := s
+	for {
+		part, next, hasMore := strings.Cut(rest, "/")
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+		if !hasMore {
+			return true
+		}
+		rest = next
+	}
+}
+
 // ValidateKey validates an object key against path traversal and malformed segments.
 func ValidateKey(key string) error {
-	if key == "" {
+	if key == "" || key[0] == '/' || key[len(key)-1] == '/' || !validatePathSegments(key) {
 		return ErrInvalidKey
-	}
-	if strings.HasPrefix(key, "/") || strings.HasSuffix(key, "/") {
-		return ErrInvalidKey
-	}
-	if strings.ContainsRune(key, '\x00') || strings.ContainsRune(key, '\\') {
-		return ErrInvalidKey
-	}
-	parts := strings.Split(key, "/")
-	for _, part := range parts {
-		if part == "" || part == "." || part == ".." {
-			return ErrInvalidKey
-		}
 	}
 	return nil
 }
@@ -99,21 +106,12 @@ func ValidatePrefix(prefix string) error {
 	if prefix == "" {
 		return nil
 	}
-	if strings.HasPrefix(prefix, "/") {
-		return ErrInvalidKey
-	}
-	if strings.ContainsRune(prefix, '\x00') || strings.ContainsRune(prefix, '\\') {
+	if prefix[0] == '/' {
 		return ErrInvalidKey
 	}
 	trimmed := strings.TrimSuffix(prefix, "/")
-	if trimmed == "" {
+	if trimmed == "" || !validatePathSegments(trimmed) {
 		return ErrInvalidKey
-	}
-	parts := strings.Split(trimmed, "/")
-	for _, part := range parts {
-		if part == "" || part == "." || part == ".." {
-			return ErrInvalidKey
-		}
 	}
 	return nil
 }
