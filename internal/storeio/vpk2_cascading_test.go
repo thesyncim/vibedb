@@ -860,3 +860,148 @@ func BenchmarkVPK2VsVPK1(b *testing.B) {
 		}
 	})
 }
+
+func TestVPKUnifiedDoubleDeltaAndGorilla(t *testing.T) {
+	const rows = 512
+	pks := make([]int64, rows)
+	ts := make([]int64, rows)
+	// Repeated/jittered transcendental IEEE-754 floats (ALP falls back to raw, Gorilla crushes).
+	smooth := make([]float64, rows)
+	nanP := math.Float64frombits(0x7ff8000000005678)
+	negZero := math.Copysign(0, -1)
+	for i := range rows {
+		pks[i] = int64(i * 2)
+		// Jittered millisecond timestamps (~1e18 range -> 8 B/r raw, ~0.5 B/r DoubleDelta!).
+		ts[i] = int64(1_700_000_000_000_000_000) + int64(i)*1_000_000 + int64(i%7)*1000
+		// Quantized sin wave stepped every 4 rows creates repeating IEEE-754 bit patterns.
+		smooth[i] = math.Sin(float64(i/4) * 0.05)
+	}
+	smooth[5] = negZero
+	smooth[11] = nanP
+	smooth[17] = math.Inf(1)
+	smooth[18] = math.Inf(-1)
+	smooth[19] = math.SmallestNonzeroFloat64
+	smooth[20] = -math.SmallestNonzeroFloat64
+
+	schema := VPK1Schema{Cols: []VPK1ColSchema{
+		{Name: "id", Kind: VPK1Int64},
+		{Name: "ts", Kind: VPK1Int64},
+		{Name: "wave", Kind: VPK1Float64},
+	}}
+	cols := []VPK1ColumnInput{
+		{Ints: pks},
+		{Ints: ts},
+		{Floats: smooth},
+	}
+	var sc VPK1EncodeScratch
+	raw, err := EncodeVPK1Into(nil, schema, true, cols, &sc)
+	if err != nil {
+		t.Fatalf("EncodeVPK1Into: %v", err)
+	}
+	var view VPK1View
+	if err := OpenVPK1Into(raw, schema.Hash(), &view); err != nil {
+		t.Fatalf("OpenVPK1Into: %v", err)
+	}
+	tsChunk, _ := view.RawColumnChunk(1)
+	if tsChunk.Encoding != VPK1EncIntDoubleDelta {
+		t.Fatalf("ts col: got enc=%d, want VPK1EncIntDoubleDelta (%d)", tsChunk.Encoding, VPK1EncIntDoubleDelta)
+	}
+	waveChunk, _ := view.RawColumnChunk(2)
+	if waveChunk.Encoding != VPK1EncFloatGorilla && waveChunk.Encoding != VPK1EncFloatALP {
+		t.Fatalf("wave col: got enc=%d, want Gorilla or ALP", waveChunk.Encoding)
+	}
+	t.Logf("Unified VPK (%d rows): ts=%d B (%.2f B/r, enc=%d) | wave=%d B (%.2f B/r, enc=%d)",
+		rows, len(tsChunk.Data), float64(len(tsChunk.Data))/rows, tsChunk.Encoding,
+		len(waveChunk.Data), float64(len(waveChunk.Data))/rows, waveChunk.Encoding)
+
+	// Bit-exact round-trip via both bulk and point APIs.
+	var csc CascadeScratch
+	var intOut []int64
+	intOut, err = view.DecodeInt64ColumnInto(1, intOut[:0], &csc)
+	if err != nil {
+		t.Fatalf("DecodeInt64ColumnInto: %v", err)
+	}
+	for r, want := range ts {
+		if intOut[r] != want {
+			t.Fatalf("ts bulk[%d]=%d want %d", r, intOut[r], want)
+		}
+		if r%19 == 0 {
+			got, ok := view.GetInt64(1, r)
+			if !ok || got != want {
+				t.Fatalf("ts point[%d]=%d ok=%v want %d", r, got, ok, want)
+			}
+		}
+	}
+	var fltOut []float64
+	fltOut, err = view.DecodeFloat64ColumnInto(2, fltOut[:0], nil)
+	if err != nil {
+		t.Fatalf("DecodeFloat64ColumnInto: %v", err)
+	}
+	for r, want := range smooth {
+		if math.Float64bits(fltOut[r]) != math.Float64bits(want) {
+			t.Fatalf("wave bulk[%d]=%016x want %016x", r, math.Float64bits(fltOut[r]), math.Float64bits(want))
+		}
+		if r%19 == 0 || (r >= 17 && r <= 20) || r == 5 || r == 11 {
+			got, ok := view.GetFloat64(2, r)
+			if !ok || math.Float64bits(got) != math.Float64bits(want) {
+				t.Fatalf("wave point[%d]=%016x ok=%v want %016x", r, math.Float64bits(got), ok, math.Float64bits(want))
+			}
+		}
+	}
+
+	// Strict 0.00 allocs/run warm gates.
+	check := func(name string, fn func()) {
+		t.Helper()
+		fn()
+		if a := testing.AllocsPerRun(100, fn); a != 0 {
+			t.Fatalf("%s allocated %.2f allocs/run, want 0", name, a)
+		}
+	}
+	dst := make([]byte, 0, len(raw)+64)
+	check("EncodeUnifiedVPK", func() {
+		var e error
+		dst, e = EncodeVPK1Into(dst[:0], schema, true, cols, &sc)
+		if e != nil {
+			panic(e)
+		}
+	})
+	check("OpenUnifiedVPK", func() {
+		if e := OpenVPK1Into(dst, schema.Hash(), &view); e != nil {
+			panic(e)
+		}
+	})
+	check("DecodeInt64_DoubleDelta", func() {
+		var e error
+		intOut, e = view.DecodeInt64ColumnInto(1, intOut[:0], &csc)
+		if e != nil {
+			panic(e)
+		}
+	})
+	check("GetInt64_DoubleDelta", func() {
+		if v, ok := view.GetInt64(1, 255); !ok || v != ts[255] {
+			panic("bad dd")
+		}
+	})
+	check("DecodeFloat64_Gorilla", func() {
+		var e error
+		fltOut, e = view.DecodeFloat64ColumnInto(2, fltOut[:0], nil)
+		if e != nil {
+			panic(e)
+		}
+	})
+	check("GetFloat64_Gorilla", func() {
+		if v, ok := view.GetFloat64(2, 255); !ok || math.Float64bits(v) != math.Float64bits(smooth[255]) {
+			panic("bad gorilla")
+		}
+	})
+
+	// Fail-closed: corrupt DoubleDelta width byte inside CRC-recomputed leaf.
+	badDD := bytes.Clone(raw)
+	dirOff := vpk1HeaderLen + vpk1DirEntryLen
+	colOff := int(binary.LittleEndian.Uint32(badDD[dirOff+4 : dirOff+8]))
+	badDD[vpk1HeaderLen+colOff+24+24]++ // corrupt width byte after 24B zone map + 24B dd header
+	binary.LittleEndian.PutUint32(badDD[len(badDD)-vpk1TrailerLen:], crc32.Checksum(badDD[:len(badDD)-vpk1TrailerLen], vpk1CRCTable))
+	if err := OpenVPK1Into(badDD, schema.Hash(), &view); !errors.Is(err, ErrVPK1Corrupt) {
+		t.Fatalf("bad DoubleDelta width: got %v, want ErrVPK1Corrupt", err)
+	}
+}
