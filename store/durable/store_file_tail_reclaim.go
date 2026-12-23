@@ -22,21 +22,32 @@ const (
 	// band, keeping normal 2-generation COW turnover on small (~512-768 KiB)
 	// overwrite-churn files from thrashing leaf relocations.
 	tailRelocateQuarterMinFreeBytes = 256 << 10
-	// tailRelocateMaxLeaves bounds how many high-offset leaves one checkpoint
-	// boundary may relocate into low-offset holes so latency stays O(1).
-	tailRelocateMaxLeaves = 4
+	// tailRelocateMaxLeavesBase bounds opportunistic tail relocation in the
+	// 25%-50% waste band; tailRelocateMaxLeavesMid caps the top of that band;
+	// tailRelocateMaxLeavesHigh scales inline relocation up to 16 leaves/flush
+	// when waste >= 50%. Below 10% (and below tailRelocateThresholdMet) zero
+	// extra relocation work is performed.
+	tailRelocateMaxLeavesBase = 4
+	tailRelocateMaxLeavesMid  = 8
+	tailRelocateMaxLeavesHigh = 16
 	// tailOverflowScanMaxLeaves bounds how many resident leaves are inspected
 	// when searching for high-offset PageOverflow chains pinning the file tail.
-	tailOverflowScanMaxLeaves = 16
+	tailOverflowScanMaxLeaves     = 16
+	tailOverflowScanMaxLeavesHigh = 64
 	// tailRelocateMaxOverflowPages bounds how many PageOverflow extents one
 	// tail-relocation transaction may copy into low-offset holes.
-	tailRelocateMaxOverflowPages = 32
+	tailRelocateMaxOverflowPages     = 32
+	tailRelocateMaxOverflowPagesHigh = 128
 	// tailReclaimMaxRootAdvances bounds metadata-only root advances performed
 	// at one checkpoint boundary: enough to lift pending retirements after
 	// relocation, fold any high-offset free-log pages, trim the coalesced tail
 	// extent, and advance the alternate superblock slot so ftruncate is
 	// power-safe in a single Flush.
-	tailReclaimMaxRootAdvances = 5
+	tailReclaimMaxRootAdvances = 8
+	// tailReclaimHighWasteRounds bounds additional inline relocate+trim passes
+	// inside one Flush when waste remains >= 50%. Healthy tables (< 50% waste)
+	// never enter the extra rounds.
+	tailReclaimHighWasteRounds = 6
 )
 
 func (c *Table) canTrimTailFreeExtent(
@@ -234,6 +245,29 @@ func tailRelocateThresholdMet(reusableBytes, fileEnd uint64) bool {
 		reusableBytes >= fileEnd/4
 }
 
+// tailRelocateLeafBudget scales inline tail relocation strictly in proportion
+// to free-space waste:
+//   - 0 leaves when waste < 10% (or below tailRelocateThresholdMet)
+//   - 4..8 leaves/pass in the 25%-50% waste band
+//   - 16 leaves/pass when waste >= 50%
+func tailRelocateLeafBudget(reusableBytes, fileEnd uint64) int {
+	if fileEnd < tailReclaimMinFileBytes || reusableBytes < tailRelocateMinFreeBytes {
+		return 0
+	}
+	if reusableBytes*10 < fileEnd {
+		return 0
+	}
+	if reusableBytes*2 >= fileEnd {
+		return tailRelocateMaxLeavesHigh
+	}
+	if !tailRelocateThresholdMet(reusableBytes, fileEnd) {
+		return 0
+	}
+	pct := reusableBytes * 100 / fileEnd
+	extra := int(((pct - 25) * (tailRelocateMaxLeavesMid - tailRelocateMaxLeavesBase)) / 25)
+	return min(tailRelocateMaxLeavesMid, tailRelocateMaxLeavesBase+max(0, extra))
+}
+
 func (c *Table) canLiftPendingRetirementsLocked(stats storeio.ExtentReclaimerStats) bool {
 	if stats.Pending == 0 || stats.PendingBytes == 0 {
 		return false
@@ -275,11 +309,14 @@ func (c *Table) shouldAdvanceTailReclaimLocked(state *fileStoreState) bool {
 	return false
 }
 
-// reclaimTrailingSpaceLocked performs at most two bounded passes of
-// O(1) metadata-only root advances at a checkpoint boundary when bulk deletes
-// or churn left substantial unpinned space at the file tail. No background
-// goroutines are used, no live documents are scanned, and active snapshots
-// immediately veto the pass.
+// reclaimTrailingSpaceLocked performs bounded, synchronous, inline metadata-only
+// root advances and waste-proportional tail relocation at a checkpoint boundary
+// when bulk deletes or churn leave unpinned space in the file.
+//
+// Invariants:
+//   - Zero background goroutines and zero VACUUM scans.
+//   - Performs zero extra relocation work when waste < 10%.
+//   - Active snapshots immediately veto relocation and root advances.
 func (c *Table) reclaimTrailingSpaceLocked() {
 	if c == nil || c.closed || c.journalReplaying || c.file == nil || c.committer == nil ||
 		c.onlineMigrationObserver != nil ||
@@ -292,13 +329,49 @@ func (c *Table) reclaimTrailingSpaceLocked() {
 	c.primaryStructuralActive = true
 	defer func() { c.primaryStructuralActive = prev }()
 
-	// First lift any heavy pending retirements into c.reusable (at most 2
-	// passes: 1 to advance FallbackGeneration past RetiredGeneration and 1 to
-	// promote the unpinned extents into c.reusable) so low holes are visible
-	// before deciding whether tail leaves should relocate.
+	maxRounds := 1
+	for round := range maxRounds {
+		if !c.liftPendingTailRetirementsLocked() {
+			return
+		}
+		before := c.state.Load()
+		if before == nil {
+			return
+		}
+		beforeEnd := before.fileEnd
+		beforePending := c.reclaimer.Stats().PendingBytes
+		moved := c.relocateTailLeavesLocked()
+		if !c.advanceTailRootsLocked() {
+			return
+		}
+		after := c.state.Load()
+		if after == nil || after.fileEnd < tailReclaimMinFileBytes {
+			return
+		}
+		reusable := c.totalReusableBytesLocked()
+		pending := c.reclaimer.Stats().PendingBytes
+		highWaste := reusable+pending >= after.fileEnd/2
+		if round == 0 && highWaste {
+			maxRounds = tailReclaimHighWasteRounds
+		}
+		if !highWaste {
+			return
+		}
+		// Stop immediately if a high-waste pass made no measurable progress.
+		if !moved && after.fileEnd >= beforeEnd && pending >= beforePending {
+			return
+		}
+	}
+}
+
+func (c *Table) liftPendingTailRetirementsLocked() bool {
+	// Lift any heavy pending retirements into c.reusable (at most 2 passes:
+	// 1 to advance FallbackGeneration past RetiredGeneration and 1 to promote
+	// unpinned extents into c.reusable) so low holes are visible before
+	// deciding whether tail leaves should relocate.
 	for range 2 {
 		if c.closed || c.leases.AnyActive() {
-			return
+			return false
 		}
 		state := c.state.Load()
 		if state == nil || state.fileEnd < tailReclaimMinFileBytes {
@@ -328,28 +401,7 @@ func (c *Table) reclaimTrailingSpaceLocked() {
 			break
 		}
 	}
-
-	// Opportunistically pull up to tailRelocateMaxLeaves high-offset leaves
-	// (and their routing path) down into low-offset free holes when at least
-	// a quarter of the file is free space.
-	before := c.state.Load()
-	if before == nil {
-		return
-	}
-	end := before.fileEnd
-	c.relocateTailLeavesLocked()
-	if !c.advanceTailRootsLocked() {
-		return
-	}
-	// A large trim can release low holes that were still protected during
-	// relocation. Only revisit a shrinking file that remains mostly empty.
-	// Bound the extra work to one pass, even if it exposes more holes.
-	after := c.state.Load()
-	if after != nil && after.fileEnd < end && after.fileEnd >= tailReclaimMinFileBytes &&
-		c.totalReusableBytesLocked() >= after.fileEnd/2 {
-		c.relocateTailLeavesLocked()
-		c.advanceTailRootsLocked()
-	}
+	return true
 }
 
 // advanceTailRootsLocked reports whether reclamation can safely continue.
@@ -383,19 +435,28 @@ func (c *Table) advanceTailRootsLocked() bool {
 	return true
 }
 
-func (c *Table) relocateTailLeavesLocked() {
+func (c *Table) relocateTailLeavesLocked() bool {
 	if c.freeNonResident != 0 {
-		return
+		return false
 	}
 	pendingFlush := 0
+	movedAny := false
 	defer func() {
 		if pendingFlush > 0 && !c.closed {
 			_ = c.flushPublishedPhysicalLocked()
 		}
 	}()
-	for range tailRelocateMaxLeaves {
+	startState := c.state.Load()
+	if startState == nil {
+		return false
+	}
+	budget := tailRelocateLeafBudget(c.totalReusableBytesLocked(), startState.fileEnd)
+	if budget == 0 {
+		return false
+	}
+	for range budget {
 		if c.closed || c.leases.AnyActive() {
-			return
+			return movedAny
 		}
 		if pendingFlush > 0 {
 			retired := c.reclaimer.Stats()
@@ -404,7 +465,7 @@ func (c *Table) relocateTailLeavesLocked() {
 				retired.Pending+64 >= retired.Capacity {
 				if err := c.flushPublishedPhysicalLocked(); err != nil {
 					pendingFlush = 0
-					return
+					return movedAny
 				}
 				pendingFlush = 0
 			}
@@ -412,24 +473,30 @@ func (c *Table) relocateTailLeavesLocked() {
 		state := c.state.Load()
 		if state == nil || state.root.MigrationManifestOffset != 0 ||
 			state.root.PrimaryRoot == (storeio.PageRef{}) {
-			return
+			return movedAny
 		}
-		reusableBytes := c.totalReusableBytesLocked()
-		if !tailRelocateThresholdMet(reusableBytes, state.fileEnd) {
-			return
+		if tailRelocateLeafBudget(c.totalReusableBytesLocked(), state.fileEnd) == 0 {
+			return movedAny
 		}
 		moved, err := c.relocateHighestTailLeafLocked(state)
 		if err != nil || !moved {
-			return
+			return movedAny
 		}
+		movedAny = true
 		pendingFlush++
 	}
+	return movedAny
 }
 
 func (c *Table) hasLowerHoleForOverflowLocked(
 	head storeio.PageRef, fileEnd uint64,
 ) bool {
-	if head.Offset < fileEnd/2 {
+	reusable := c.totalReusableBytesLocked()
+	minOffset := fileEnd / 2
+	if reusable*2 >= fileEnd {
+		minOffset = fileEnd / 4
+	}
+	if head.Offset < minOffset {
 		return false
 	}
 	want := uint64(head.Length)
@@ -487,7 +554,11 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 		var maxOverflowEnd uint64
 		var overflowTarget storeio.ResidentPrimaryRoute
 		nLeaves := router.Len()
-		scanLimit := min(nLeaves, tailOverflowScanMaxLeaves)
+		overflowScanCap := tailOverflowScanMaxLeaves
+		if c.totalReusableBytesLocked()*2 >= state.fileEnd {
+			overflowScanCap = tailOverflowScanMaxLeavesHigh
+		}
+		scanLimit := min(nLeaves, overflowScanCap)
 		startRank := 0
 		if nLeaves > 0 {
 			startRank = c.tailOverflowScanCursor % nLeaves
@@ -627,7 +698,11 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 	leafBounds := c.primaryLeafBounds(state)
 	freeFoldReserve := c.freeFoldPageLimitFor(c.freeFoldLimit) +
 		storeio.FreeLogMaxIndexPages + storeio.FreeLogMaxDeltaPages + 12
-	overflowBudget := min(tailRelocateMaxOverflowPages, max(0, tx.RemainingPages()-freeFoldReserve))
+	maxOverflowPages := tailRelocateMaxOverflowPages
+	if c.totalReusableBytesLocked()*2 >= state.fileEnd {
+		maxOverflowPages = tailRelocateMaxOverflowPagesHigh
+	}
+	overflowBudget := min(maxOverflowPages, max(0, tx.RemainingPages()-freeFoldReserve))
 	srcLeafPage := path.leafLease.Page()
 	if storeio.PrimaryLeafClass(srcLeafPage) == storeio.CommonPrimaryLeafColumnar {
 		leafPage, err = tx.AllocateLow(
