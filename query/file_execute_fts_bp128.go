@@ -18,6 +18,7 @@ type FileBP128Bundle struct {
 	FieldPath  string
 	Router     *storeio.ResidentPrimaryRouter
 	Table      *durable.BP128TableIndex
+	BMW        *pgfts.BP128BMWIndex
 }
 
 func (b *FileBP128Bundle) matchesSnapshot(s *durable.Snapshot, fieldPath string) bool {
@@ -44,6 +45,8 @@ type fileBP128Term struct {
 type fileBP128Scratch struct {
 	tsq          pgfts.TSQuery
 	tableScratch durable.BP128TableScratch
+	bmwScratch   pgfts.BP128BMWScratch
+	bmwHits      []pgfts.BM25Hit
 	hits         []durable.BP128TableHit
 	docBuf       []byte
 	terms        []fileBP128Term
@@ -73,6 +76,7 @@ func AttachFileBP128(snapshot *durable.Snapshot, idx *durable.BP128TableIndex) b
 		FieldPath:  idx.FieldPath(),
 		Router:     router,
 		Table:      idx,
+		BMW:        pgfts.BuildBP128BMW(idx.Index()),
 	}
 	snapshot.UpdateAttachedBP128(func(cur any) any {
 		var old []*FileBP128Bundle
@@ -301,11 +305,48 @@ func translateFileTINQLToPGFTS(dst *pgfts.TSQuery, raw string, termsOut *[]fileB
 	return true
 }
 
+func (b *FileBP128Bundle) searchTopKInto(
+	q *pgfts.TSQuery,
+	need int,
+	sc *fileBP128Scratch,
+) (hits []durable.BP128TableHit, usedBMW bool, ok bool, err error) {
+	if b.BMW != nil {
+		raw, bmwOK, bmwErr := b.BMW.SearchTSQueryBMWInto(q, need, sc.bmwHits[:0], &sc.bmwScratch)
+		sc.bmwHits = raw
+		if bmwErr == nil && bmwOK {
+			if cap(sc.hits) < len(raw) {
+				sc.hits = make([]durable.BP128TableHit, len(raw))
+			} else {
+				sc.hits = sc.hits[:len(raw)]
+			}
+			valid := true
+			for i, h := range raw {
+				k := b.Table.Key(h.DocID)
+				if len(k) == 0 {
+					valid = false
+					break
+				}
+				sc.hits[i] = durable.BP128TableHit{
+					DocID: h.DocID,
+					Key:   k,
+					Score: h.Score,
+				}
+			}
+			if valid {
+				return sc.hits, true, true, nil
+			}
+		}
+	}
+	hits, ok, err = b.Table.SearchBP128TopKInto(q, need, sc.hits[:0], &sc.tableScratch)
+	sc.hits = hits
+	return hits, false, ok, err
+}
+
 // tryRunFileFTSBP128 serves eligible pure single-table SQL WHERE col ==> ?
 // ORDER BY SCORE() DESC LIMIT K [OFFSET O] queries directly from a
-// snapshot-pinned durable.BP128TableIndex. Any ineligible query, missing/stale
-// bundle, or unsupported shape returns handled=false so tryRunFileTinTopK runs
-// unchanged.
+// snapshot-pinned durable.BP128TableIndex (preferring Block-Max WAND over
+// BP128BMWIndex when eligible). Any ineligible query, missing/stale bundle, or
+// unsupported shape returns handled=false so tryRunFileTinTopK runs unchanged.
 func (p *plan) tryRunFileFTSBP128(
 	e *Exec,
 	snapshot *durable.Snapshot,
@@ -357,8 +398,7 @@ func (p *plan) tryRunFileFTSBP128(
 	if !translateFileTINQLToPGFTS(&sc.tsq, match.pattern, &sc.terms) {
 		return false, nil
 	}
-	hits, ok, searchErr := bundle.Table.SearchBP128TopKInto(&sc.tsq, need, sc.hits[:0], &sc.tableScratch)
-	sc.hits = hits
+	hits, _, ok, searchErr := bundle.searchTopKInto(&sc.tsq, need, sc)
 	if searchErr != nil || !ok {
 		return false, nil
 	}

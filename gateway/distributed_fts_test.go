@@ -909,3 +909,165 @@ func BenchmarkSearchDistributedBP128TopK(b *testing.B) {
 		}
 	}
 }
+
+func TestSearchDistributedBP128BMWParityAndZeroAllocs(t *testing.T) {
+	vocab := []string{
+		"quantum", "lattice", "storage", "columnar", "durable", "raft",
+		"consensus", "vector", "search", "posting", "bitmap", "index",
+	}
+	const numShards = 4
+	const totalDocs = 1024
+	shardBuilders := make([]*pgfts.BP128Builder, numShards)
+	for s := range numShards {
+		shardBuilders[s] = pgfts.NewBP128Builder(pgfts.ConfigEnglish)
+	}
+	for i := range totalDocs {
+		body := fmt.Sprintf("%s %s %s doc %d", vocab[(i*3)%len(vocab)], vocab[(i*5+1)%len(vocab)], vocab[(i*7+2)%len(vocab)], i)
+		if i%17 == 0 {
+			body += " quantum quantum lattice"
+		}
+		shardBuilders[i%numShards].AddDocBytes([]byte(body))
+	}
+	rawShards := make([]*pgfts.BP128Index, numShards)
+	bmwShards := make([]*pgfts.BP128BMWIndex, numShards)
+	for s := range numShards {
+		rawShards[s] = shardBuilders[s].Build()
+		bmwShards[s] = pgfts.BuildBP128BMW(rawShards[s])
+	}
+	sc := acquireBP128MergeScratch(numShards)
+	defer releaseBP128MergeScratch(sc)
+	var dstBMW, dstRaw []tin.ShardHit
+
+	// 1. Multi-shard bit-exact parity vs SearchDistributedBP128TopKInto.
+	for _, expr := range []string{"quantum", "quantum | lattice", "quantum & lattice"} {
+		var q pgfts.TSQuery
+		_ = pgfts.ToTSQueryInto(&q, pgfts.ConfigEnglish, expr)
+		for _, win := range []struct{ off, lim int }{{0, 10}, {3, 5}, {0, 0}, {5000, 10}} {
+			var okB, okR bool
+			var errB, errR error
+			dstBMW, okB, errB = SearchDistributedBP128BMWTopKInto(bmwShards, &q, win.off, win.lim, dstBMW[:0], sc)
+			dstRaw, okR, errR = SearchDistributedBP128TopKInto(rawShards, &q, win.off, win.lim, dstRaw[:0], sc)
+			if errB != nil || errR != nil || okB != okR || len(dstBMW) != len(dstRaw) {
+				t.Fatalf("multi-shard %q [%d:%d]: bmw=(%d,%v,%v) raw=(%d,%v,%v)",
+					expr, win.off, win.lim, len(dstBMW), okB, errB, len(dstRaw), okR, errR)
+			}
+			for i := range dstRaw {
+				if dstBMW[i].ShardID != dstRaw[i].ShardID || dstBMW[i].Doc != dstRaw[i].Doc ||
+					math.Float64bits(dstBMW[i].Score) != math.Float64bits(dstRaw[i].Score) {
+					t.Fatalf("multi-shard %q [%d:%d] rank %d: got %+v want %+v",
+						expr, win.off, win.lim, i, dstBMW[i], dstRaw[i])
+				}
+			}
+		}
+	}
+
+	// 2. Single-shard BMW fast path bit-exact parity + block skipping + 0 allocs warm.
+	oneRaw := []*pgfts.BP128Index{rawShards[0]}
+	oneBMW := []*pgfts.BP128BMWIndex{bmwShards[0]}
+	var qSingle pgfts.TSQuery
+	_ = pgfts.ToTSQueryInto(&qSingle, pgfts.ConfigEnglish, "quantum | lattice")
+	sc.bmwScratch.RecordStats = true
+	var okB, okR bool
+	var errB, errR error
+	dstBMW, okB, errB = SearchDistributedBP128BMWTopKInto(oneBMW, &qSingle, 0, 10, dstBMW[:0], sc)
+	dstRaw, okR, errR = SearchDistributedBP128TopKInto(oneRaw, &qSingle, 0, 10, dstRaw[:0], sc)
+	if errB != nil || errR != nil || !okB || !okR || len(dstBMW) != len(dstRaw) {
+		t.Fatalf("single-shard mismatch: bmw=(%d,%v,%v) raw=(%d,%v,%v)",
+			len(dstBMW), okB, errB, len(dstRaw), okR, errR)
+	}
+	for i := range dstRaw {
+		if dstBMW[i].ShardID != dstRaw[i].ShardID || dstBMW[i].Doc != dstRaw[i].Doc ||
+			math.Float64bits(dstBMW[i].Score) != math.Float64bits(dstRaw[i].Score) {
+			t.Fatalf("single-shard rank %d: got %+v want %+v", i, dstBMW[i], dstRaw[i])
+		}
+	}
+	t.Logf("single-shard BMW blocks: total=%d decoded=%d skipped=%d docsScored=%d",
+		sc.bmwScratch.Stats.BlocksTotal, sc.bmwScratch.Stats.BlocksDecoded,
+		sc.bmwScratch.Stats.BlocksSkipped, sc.bmwScratch.Stats.DocsScored)
+	sc.bmwScratch.RecordStats = false
+
+	// 3. Phrase/nil fail-closed fallback.
+	var qPhrase pgfts.TSQuery
+	_ = pgfts.ToTSQueryInto(&qPhrase, pgfts.ConfigEnglish, "quantum <-> lattice")
+	if _, handled, err := SearchDistributedBP128BMWTopKInto(bmwShards, &qPhrase, 0, 10, dstBMW[:0], sc); err != nil || handled {
+		t.Fatalf("expected fallback on phrase query, got handled=%v err=%v", handled, err)
+	}
+	if _, handled, err := SearchDistributedBP128BMWTopKInto([]*pgfts.BP128BMWIndex{bmwShards[0], nil}, &qSingle, 0, 10, dstBMW[:0], sc); err != nil || handled {
+		t.Fatalf("expected fallback on nil shard, got handled=%v err=%v", handled, err)
+	}
+
+	// 4. Warm 0 B/op, 0 allocs/op gate (both single-shard BMW and multi-shard).
+	dstBMW = make([]tin.ShardHit, 0, 10)
+	if allocs := testing.AllocsPerRun(50, func() {
+		var ok bool
+		var err error
+		dstBMW, ok, err = SearchDistributedBP128BMWTopKInto(oneBMW, &qSingle, 0, 10, dstBMW, sc)
+		if err != nil || !ok {
+			t.Fatalf("warm single-shard BMW failed: ok=%v err=%v", ok, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("single-shard BMW warm allocs=%v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		var ok bool
+		var err error
+		dstBMW, ok, err = SearchDistributedBP128BMWTopKInto(bmwShards, &qSingle, 0, 10, dstBMW, sc)
+		if err != nil || !ok {
+			t.Fatalf("warm multi-shard BMW failed: ok=%v err=%v", ok, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("multi-shard BMW warm allocs=%v, want 0", allocs)
+	}
+}
+
+func BenchmarkSearchDistributedBP128BMWVsExhaustive(b *testing.B) {
+	vocab := []string{
+		"quantum", "lattice", "storage", "columnar", "durable", "raft",
+		"consensus", "vector", "search", "posting", "bitmap", "index",
+		"photon", "electron", "boson", "fermion", "entropy", "gauge",
+	}
+	const docs = 8192
+	bd := pgfts.NewBP128Builder(pgfts.ConfigEnglish)
+	for i := range docs {
+		body := fmt.Sprintf("%s %s %s doc %d", vocab[i%len(vocab)], vocab[(i*5+1)%len(vocab)], vocab[(i*7+2)%len(vocab)], i)
+		if i%23 == 0 {
+			body += " quantum quantum lattice"
+		}
+		bd.AddDocBytes([]byte(body))
+	}
+	raw := bd.Build()
+	bmw := pgfts.BuildBP128BMW(raw)
+	rawOne := []*pgfts.BP128Index{raw}
+	bmwOne := []*pgfts.BP128BMWIndex{bmw}
+	sc := acquireBP128MergeScratch(1)
+	defer releaseBP128MergeScratch(sc)
+	dst := make([]tin.ShardHit, 0, 10)
+	for _, expr := range []string{"quantum", "quantum | lattice", "quantum & lattice"} {
+		var q pgfts.TSQuery
+		_ = pgfts.ToTSQueryInto(&q, pgfts.ConfigEnglish, expr)
+		b.Run(expr+"/exhaustive_bp128", func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				var ok bool
+				var err error
+				dst, ok, err = SearchDistributedBP128TopKInto(rawOne, &q, 0, 10, dst[:0], sc)
+				if err != nil || !ok {
+					b.Fatalf("ok=%v err=%v", ok, err)
+				}
+			}
+		})
+		b.Run(expr+"/bmw_live", func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				var ok bool
+				var err error
+				dst, ok, err = SearchDistributedBP128BMWTopKInto(bmwOne, &q, 0, 10, dst[:0], sc)
+				if err != nil || !ok {
+					b.Fatalf("ok=%v err=%v", ok, err)
+				}
+			}
+		})
+	}
+}

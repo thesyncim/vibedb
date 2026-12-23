@@ -233,3 +233,110 @@ func TestFileExecuteFTSBP128WarmZeroAllocs(t *testing.T) {
 		t.Fatalf("translate+SearchBP128TopKInto warm allocs=%v, want 0", allocs)
 	}
 }
+
+func TestFileExecuteFTSBP128BMWParityAndZeroAllocs(t *testing.T) {
+	tablePath, tbl, snap := buildFileBP128TestTable(t, 5120)
+	sidecar := durable.BP128SidecarPath(tablePath, "/body")
+	idx, _, err := durable.OpenOrBuildBP128TableIndex(tbl, sidecar, "/body", pgfts.ConfigSimple)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !AttachFileBP128(snap, idx) {
+		t.Fatalf("AttachFileBP128 returned false")
+	}
+	t.Cleanup(func() { DetachFileBP128(snap) })
+
+	bundle := lookupFileBP128(snap, "/body")
+	if bundle == nil || bundle.BMW == nil {
+		t.Fatalf("expected AttachFileBP128 to build and cache BMW index")
+	}
+
+	var sc fileBP128Scratch
+	sc.bmwScratch.RecordStats = true
+	for _, q := range []string{"quantum", "quantum lattice", "quantum OR photon", "quantum AND lattice"} {
+		if !translateFileTINQLToPGFTS(&sc.tsq, q, &sc.terms) {
+			t.Fatalf("translateFileTINQLToPGFTS declined %q", q)
+		}
+		got, usedBMW, ok, err := bundle.searchTopKInto(&sc.tsq, 10, &sc)
+		if err != nil || !ok || !usedBMW {
+			t.Fatalf("%q: usedBMW=%v ok=%v err=%v", q, usedBMW, ok, err)
+		}
+		want, okW, errW := bundle.Table.SearchBP128TopKInto(&sc.tsq, 10, nil, &sc.tableScratch)
+		if errW != nil || !okW {
+			t.Fatalf("%q exhaustive: ok=%v err=%v", q, okW, errW)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("%q len got=%d want=%d", q, len(got), len(want))
+		}
+		for i := range want {
+			if got[i].DocID != want[i].DocID || math.Float32bits(got[i].Score) != math.Float32bits(want[i].Score) {
+				t.Fatalf("%q rank %d: got (%d,%.9g) want (%d,%.9g)",
+					q, i, got[i].DocID, got[i].Score, want[i].DocID, want[i].Score)
+			}
+		}
+		t.Logf("BMW %q: blocks total=%d decoded=%d skipped=%d (%.1f%%) docsScored=%d",
+			q, sc.bmwScratch.Stats.BlocksTotal, sc.bmwScratch.Stats.BlocksDecoded,
+			sc.bmwScratch.Stats.BlocksSkipped,
+			100*float64(sc.bmwScratch.Stats.BlocksSkipped)/float64(max(1, sc.bmwScratch.Stats.BlocksTotal)),
+			sc.bmwScratch.Stats.DocsScored)
+	}
+
+	// Warm 0 B/op, 0 allocs/op gate on BMW path.
+	sc.bmwScratch.RecordStats = false
+	_ = translateFileTINQLToPGFTS(&sc.tsq, "quantum OR photon", &sc.terms)
+	if _, usedBMW, ok, err := bundle.searchTopKInto(&sc.tsq, 10, &sc); err != nil || !ok || !usedBMW {
+		t.Fatalf("warm setup failed: usedBMW=%v ok=%v err=%v", usedBMW, ok, err)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if !translateFileTINQLToPGFTS(&sc.tsq, "quantum OR photon", &sc.terms) {
+			t.Fatal("unexpected decline")
+		}
+		if _, usedBMW, ok, err := bundle.searchTopKInto(&sc.tsq, 10, &sc); err != nil || !ok || !usedBMW {
+			t.Fatalf("warm BMW failed: usedBMW=%v ok=%v err=%v", usedBMW, ok, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("BMW searchTopKInto warm allocs=%v, want 0", allocs)
+	}
+}
+
+func BenchmarkFileExecuteFTSBP128BMWVsExhaustive(b *testing.B) {
+	tablePath, tbl, snap := buildFileBP128TestTable(b, 8192)
+	sidecar := durable.BP128SidecarPath(tablePath, "/body")
+	idx, _, err := durable.OpenOrBuildBP128TableIndex(tbl, sidecar, "/body", pgfts.ConfigSimple)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if !AttachFileBP128(snap, idx) {
+		b.Fatal("AttachFileBP128 returned false")
+	}
+	b.Cleanup(func() { DetachFileBP128(snap) })
+	bundle := lookupFileBP128(snap, "/body")
+
+	for _, queryText := range []string{"quantum", "quantum OR photon", "quantum AND lattice"} {
+		var sc fileBP128Scratch
+		if !translateFileTINQLToPGFTS(&sc.tsq, queryText, &sc.terms) {
+			b.Fatal("unexpected decline")
+		}
+		b.Run(queryText+"/exhaustive_bp128", func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				hits, ok, err := bundle.Table.SearchBP128TopKInto(&sc.tsq, 10, sc.hits[:0], &sc.tableScratch)
+				sc.hits = hits
+				if err != nil || !ok {
+					b.Fatalf("ok=%v err=%v", ok, err)
+				}
+			}
+		})
+		b.Run(queryText+"/bmw_live", func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				_, usedBMW, ok, err := bundle.searchTopKInto(&sc.tsq, 10, &sc)
+				if err != nil || !ok || !usedBMW {
+					b.Fatalf("usedBMW=%v ok=%v err=%v", usedBMW, ok, err)
+				}
+			}
+		})
+	}
+}
