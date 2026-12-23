@@ -56,7 +56,7 @@ const (
 	frameFlagQuiescence byte = 1
 )
 
-var frameMagic = [4]byte{'V', 'D', 'R', 'F'}
+const frameMagicU32 uint32 = 'V'<<24 | 'D'<<16 | 'R'<<8 | 'F'
 
 // Inbound owns Message and detaches it from the caller's frame buffer. Exactly
 // one of Message, Authority and a nonzero Ping is set. Node is always the
@@ -150,10 +150,11 @@ func (registry *StaticRegistry) preflightOutbound(
 	fromNode, destination, fromOK, toOK, view, roster, hasRoster := registry.lookupGroupFrameContext(
 		outbound.Group, outbound.From, outbound.To,
 	)
-	if !fromOK || fromNode != registry.LocalNode() {
+	local := registry.LocalNode()
+	if !fromOK || fromNode != local {
 		return outboundFramePlan{}, fmt.Errorf("%w: source member is not local", ErrUnauthorized)
 	}
-	if !toOK || destination == registry.LocalNode() {
+	if !toOK || destination == local {
 		return outboundFramePlan{}, fmt.Errorf("%w: destination member is not remote", ErrUnauthorized)
 	}
 	if view == nil {
@@ -319,7 +320,8 @@ func (registry *StaticRegistry) appendOutbound(
 		return dst[:start], fmt.Errorf("%w: payload size changed during encode", ErrInvalidFrame)
 	}
 	header := dst[start : start+headerBytes]
-	copy(header[0:4], frameMagic[:])
+	_ = header[FrameHeaderBytes-1]
+	binary.BigEndian.PutUint32(header[0:4], frameMagicU32)
 	binary.BigEndian.PutUint16(header[4:6], frameCodecFormat)
 	header[6] = plan.kind
 	header[7] = plan.flags
@@ -332,7 +334,7 @@ func (registry *StaticRegistry) appendOutbound(
 		binary.BigEndian.PutUint64(header[132:140], plan.version)
 	}
 	if plan.flags == frameFlagQuiescence {
-		putQuiescenceMarker(header[100:132], outbound.Quiescence)
+		putQuiescenceMarker(header[100:QuiescenceFrameHeaderBytes], outbound.Quiescence)
 	}
 	return dst, nil
 }
@@ -349,7 +351,7 @@ func AppendPing(dst []byte, bootIncarnation uint64) ([]byte, error) {
 	dst = dst[:start+FrameHeaderBytes+PingPayloadBytes]
 	frame := dst[start:]
 	clear(frame)
-	copy(frame[0:4], frameMagic[:])
+	binary.BigEndian.PutUint32(frame[0:4], frameMagicU32)
 	binary.BigEndian.PutUint16(frame[4:6], frameCodecFormat)
 	frame[6] = frameKindPing
 	binary.BigEndian.PutUint32(frame[96:100], PingPayloadBytes)
@@ -358,6 +360,7 @@ func AppendPing(dst []byte, bootIncarnation uint64) ([]byte, error) {
 }
 
 func putQuiescenceMarker(dst []byte, marker raftmember.QuiescenceMarker) {
+	_ = dst[raftmember.QuiescenceMarkerBytes-1]
 	binary.BigEndian.PutUint64(dst[0:8], marker.Term)
 	binary.BigEndian.PutUint64(dst[8:16], marker.Commit)
 	binary.BigEndian.PutUint64(dst[16:24], marker.Leader)
@@ -366,6 +369,7 @@ func putQuiescenceMarker(dst []byte, marker raftmember.QuiescenceMarker) {
 }
 
 func openQuiescenceMarker(src []byte) raftmember.QuiescenceMarker {
+	_ = src[raftmember.QuiescenceMarkerBytes-1]
 	return raftmember.QuiescenceMarker{
 		Term:        binary.BigEndian.Uint64(src[0:8]),
 		Commit:      binary.BigEndian.Uint64(src[8:16]),
@@ -570,7 +574,8 @@ func parseFrame(frame []byte) (frameHeader, []byte, error) {
 	if len(frame) > MaxFrameBytes {
 		return frameHeader{}, nil, ErrFrameTooLarge
 	}
-	if !bytes.Equal(frame[0:4], frameMagic[:]) ||
+	_ = frame[FrameHeaderBytes-1]
+	if binary.BigEndian.Uint32(frame[0:4]) != frameMagicU32 ||
 		binary.BigEndian.Uint16(frame[4:6]) != frameCodecFormat ||
 		(frame[6] != frameKindOrdinary && frame[6] != frameKindAuthority && frame[6] != frameKindPing) ||
 		(frame[7] != 0 && !(frame[6] == frameKindOrdinary && frame[7] == frameFlagQuiescence)) {
@@ -630,10 +635,20 @@ func parsePingFrame(frame []byte) (frameHeader, []byte, error) {
 		binary.BigEndian.Uint32(frame[96:100]) != PingPayloadBytes {
 		return frameHeader{}, nil, fmt.Errorf("%w: ping frame length", ErrInvalidFrame)
 	}
-	for _, b := range frame[8:96] {
-		if b != 0 {
-			return frameHeader{}, nil, fmt.Errorf("%w: ping frame carries routing", ErrInvalidFrame)
-		}
+	_ = frame[95]
+	nonzero := binary.NativeEndian.Uint64(frame[8:16]) |
+		binary.NativeEndian.Uint64(frame[16:24]) |
+		binary.NativeEndian.Uint64(frame[24:32]) |
+		binary.NativeEndian.Uint64(frame[32:40]) |
+		binary.NativeEndian.Uint64(frame[40:48]) |
+		binary.NativeEndian.Uint64(frame[48:56]) |
+		binary.NativeEndian.Uint64(frame[56:64]) |
+		binary.NativeEndian.Uint64(frame[64:72]) |
+		binary.NativeEndian.Uint64(frame[72:80]) |
+		binary.NativeEndian.Uint64(frame[80:88]) |
+		binary.NativeEndian.Uint64(frame[88:96])
+	if nonzero != 0 {
+		return frameHeader{}, nil, fmt.Errorf("%w: ping frame carries routing", ErrInvalidFrame)
 	}
 	payload := frame[FrameHeaderBytes:]
 	if binary.BigEndian.Uint64(payload) == 0 {
@@ -643,6 +658,7 @@ func parsePingFrame(frame []byte) (frameHeader, []byte, error) {
 }
 
 func appendGroupKey(dst []byte, group raftmember.GroupKey) {
+	_ = dst[71]
 	copy(dst[0:16], group.ClusterID[:])
 	copy(dst[16:32], group.ClusterIncarnation[:])
 	binary.BigEndian.PutUint64(dst[32:40], group.TopologyRecoveryEpoch)
@@ -651,6 +667,7 @@ func appendGroupKey(dst []byte, group raftmember.GroupKey) {
 }
 
 func openGroupKey(src []byte) raftmember.GroupKey {
+	_ = src[71]
 	var group raftmember.GroupKey
 	copy(group.ClusterID[:], src[0:16])
 	copy(group.ClusterIncarnation[:], src[16:32])
@@ -838,13 +855,13 @@ func validateAuthorizedConfiguration(view *authorityView, entries []*pb.Entry) (
 }
 
 func grantConfigurationStage(view *authorityView) int {
-	switch view.roles[view.grant.TargetMember] {
+	switch view.roleOf(view.grant.TargetMember) {
 	case MemberEnrolled:
 		return 0
 	case MemberLearner:
 		return 1
 	case MemberVoter:
-		if view.roles[view.grant.SourceMember] == MemberVoter {
+		if view.roleOf(view.grant.SourceMember) == MemberVoter {
 			return 2
 		}
 		return 3
@@ -868,14 +885,17 @@ func authorizedCommittedConfReplay(
 	if grant == (membershipgrant.Grant{}) || grant.Digest() != digest {
 		return false
 	}
-	targetRole := view.roles[grant.TargetMember]
+	targetRole := view.roleOf(grant.TargetMember)
 	switch change {
 	case pb.ConfChangeAddLearnerNode:
 		return member == grant.TargetMember && (targetRole == MemberLearner || targetRole == MemberVoter)
 	case pb.ConfChangeAddNode:
 		return member == grant.TargetMember && targetRole == MemberVoter
 	case pb.ConfChangeRemoveNode:
-		_, sourcePresent := view.roles[grant.SourceMember]
+		sourcePresent := view.roleOf(grant.SourceMember) != MemberEnrolled
+		if !sourcePresent {
+			_, sourcePresent = view.roles[grant.SourceMember]
+		}
 		return member == grant.SourceMember && targetRole == MemberVoter && !sourcePresent
 	default:
 		return false
