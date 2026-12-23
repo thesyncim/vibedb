@@ -91,7 +91,7 @@ func (c *Table) resolvePrimaryGraphRouted(
 	router *storeio.ResidentPrimaryRouter,
 	admission ReadAdmission,
 ) (out []byte, found bool, superseded bool, err error) {
-	route, ok := router.Route(keyBytes)
+	route, ok := c.routePrimaryWithLCI(state.root.StoreID, router, generation, keyBytes)
 	if !ok {
 		return dst, false, false, fmt.Errorf(
 			"%w: resident primary route",
@@ -137,7 +137,7 @@ func (c *Table) containsPrimaryGraphRouted(
 	key []byte,
 	router *storeio.ResidentPrimaryRouter,
 ) (found bool, superseded bool, err error) {
-	route, ok := router.Route(key)
+	route, ok := c.routePrimaryWithLCI(state.root.StoreID, router, generation, key)
 	if !ok {
 		return false, false, fmt.Errorf(
 			"%w: resident primary route",

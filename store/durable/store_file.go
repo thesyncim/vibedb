@@ -259,6 +259,9 @@ type Table struct {
 	// transaction and mutated in place by ordinary COW UpdateLeaf. Lock-free
 	// point reads load it once; an atomic pointer keeps that swap race-free.
 	primaryRouter atomic.Pointer[storeio.ResidentPrimaryRouter]
+	// lciDir caches a lazily built LCI1 learned-CDF directory over the current
+	// primaryRouter generation when it holds >= 64 fixed-width/shared-prefix leaves.
+	lciDir atomic.Pointer[leafDirLCI]
 	// primaryEpoch is the resident exact-index epoch: the immutable fold base
 	// (encoded term leaves plus flat live table) under the generation-stamped
 	// overlay. Non-nil only for an indexed ordered-primary table. The
