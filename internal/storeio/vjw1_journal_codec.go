@@ -75,6 +75,15 @@ func vjw1LogicalKindFor(wireKind uint16) (uint16, bool) {
 	}
 }
 
+func appendVJW1Uvarint(dst []byte, v uint64) []byte {
+	if v < 0x80 {
+		return append(dst, byte(v))
+	}
+	var uvar [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(uvar[:], v)
+	return append(dst, uvar[:n]...)
+}
+
 // encodeVJW1BatchBody front-codes entries into rawScratch, compresses them with
 // a pooled *lz4.Compressor into compScratch, and returns the VJW1 payload.
 // ok is false when compression does not strictly reduce the padded record size
@@ -89,10 +98,12 @@ func encodeVJW1BatchBody(
 	if len(entries) < vjw1MinCompressEntries || uncompressedPadded <= int(sectorSize) {
 		return nil, rawScratch, compScratch, 0, false
 	}
+	if cap(rawScratch) < uncompressedPadded {
+		rawScratch = make([]byte, 0, uncompressedPadded)
+	}
 	raw := rawScratch[:0]
 	var prevKey []byte
 	var arenaLen uint64
-	var uvar [binary.MaxVarintLen64]byte
 
 	for i := range entries {
 		e := entries[i]
@@ -112,12 +123,9 @@ func encodeVJW1BatchBody(
 			arenaLen = nextArena
 		}
 		raw = append(raw, byte(e.Kind))
-		n := binary.PutUvarint(uvar[:], uint64(shared))
-		raw = append(raw, uvar[:n]...)
-		n = binary.PutUvarint(uvar[:], uint64(len(suffix)))
-		raw = append(raw, uvar[:n]...)
-		n = binary.PutUvarint(uvar[:], uint64(len(e.Value)))
-		raw = append(raw, uvar[:n]...)
+		raw = appendVJW1Uvarint(raw, uint64(shared))
+		raw = appendVJW1Uvarint(raw, uint64(len(suffix)))
+		raw = appendVJW1Uvarint(raw, uint64(len(e.Value)))
 		raw = append(raw, suffix...)
 		raw = append(raw, e.Value...)
 		if uint64(len(raw)) > RecoveryJournalMaxCapacityBytes {
@@ -192,6 +200,13 @@ func encodeRecoveryCompressedBatchRecord(
 		clear(buf[bodyEnd+8:])
 	}
 	return padded, nil
+}
+
+func readVJW1Uvarint(buf []byte) (uint64, int) {
+	if len(buf) > 0 && buf[0] < 0x80 {
+		return uint64(buf[0]), 1
+	}
+	return binary.Uvarint(buf)
 }
 
 // decodeRecoveryCompressedBatchRecord validates and decodes one VJW1 compressed
@@ -307,17 +322,17 @@ func decodeRecoveryCompressedBatchRecord(
 		if !recoveryBatchEntryKindAllowed(logicalKind, entryKind) {
 			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW1 entry kind")
 		}
-		sharedU, n := binary.Uvarint(rawBuf[cursor:])
+		sharedU, n := readVJW1Uvarint(rawBuf[cursor:])
 		if n <= 0 {
 			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW1 shared prefix length")
 		}
 		cursor += n
-		suffixU, n := binary.Uvarint(rawBuf[cursor:])
+		suffixU, n := readVJW1Uvarint(rawBuf[cursor:])
 		if n <= 0 {
 			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW1 key suffix length")
 		}
 		cursor += n
-		valU, n := binary.Uvarint(rawBuf[cursor:])
+		valU, n := readVJW1Uvarint(rawBuf[cursor:])
 		if n <= 0 {
 			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW1 value length")
 		}
