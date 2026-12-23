@@ -1,0 +1,1461 @@
+package driver
+
+import (
+	"context"
+	sqldriver "database/sql/driver"
+	"encoding/json"
+	"io"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/pgfts"
+	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store/durable"
+)
+
+// complexRouterKind discriminates purely structural multi-tenant Top-K plans
+// detected solely from SQL AST shape and live catalog metadata.
+type complexRouterKind uint8
+
+const (
+	complexKindNone complexRouterKind = iota
+	complexKindSemiJoin
+	complexKindMultiMember
+	complexKindDisjunctivePublic
+	complexKindCrossTableOR
+	complexKindMaterializedCTELateral
+)
+
+func (k complexRouterKind) explainKind() query.ComplexFastPathKind {
+	switch k {
+	case complexKindSemiJoin:
+		return query.ComplexFastPathSemiJoinTopK
+	case complexKindMultiMember:
+		return query.ComplexFastPathMultiMemberBitmap
+	case complexKindDisjunctivePublic, complexKindCrossTableOR:
+		return query.ComplexFastPathDisjunctiveORTopK
+	case complexKindMaterializedCTELateral:
+		return query.ComplexFastPathLateralPKInner
+	default:
+		return query.ComplexFastPathNone
+	}
+}
+
+type complexKV struct {
+	key string
+	val string
+}
+
+type complexRouterPlan struct {
+	eligible bool
+	kind     complexRouterKind
+
+	parentTable string
+	memberTable string
+	acctTable   string
+
+	scopeCol string
+	pkCol    string
+	ts1Col   string
+	ts2Col   string
+	delCol   string
+
+	memberKeyCol    string
+	memberDelCol    string
+	acctKeyCol      string
+	acctTSVCol      string
+	parentTSVCol    string
+	publicBoolCol   string
+	jsonCol         string
+	notTrueBoolCols []string
+	notHasJSONKeys  []string
+	containsJSON    []complexKV
+
+	scopeVal    string
+	memberVals  []string
+	parentTerm  string
+	acctTerm    string
+	limit       int
+	offset      int
+	outHeaders  []string
+	hasTieBreak bool
+}
+
+type complexTableToken struct {
+	name      string
+	schemaRev uint64
+	pos       storeio.RecoveryPosition
+	rowCount  uint64
+}
+
+type complexSnapIndex struct {
+	parentTok complexTableToken
+	memberTok complexTableToken
+	acctTok   complexTableToken
+
+	scopeCol      string
+	pkCol         string
+	ts1Col        string
+	ts2Col        string
+	delCol        string
+	memberKeyCol  string
+	memberDelCol  string
+	acctKeyCol    string
+	acctTSVCol    string
+	parentTSVCol  string
+	publicBoolCol string
+	jsonCol       string
+	hasComplexJS  bool
+
+	// Rank-ordered dense arrays: index r in [0, numRows) is exact
+	// (GREATEST(ts1, ts2) DESC NULLS LAST, pk ASC) position.
+	numRows    int
+	scopes     []string
+	pks        []string
+	pkVals     []sqldriver.Value
+	deleted    []bool
+	boolNames  []string
+	boolTrue   [][]uint64 // per bool col: bit r set iff value is strictly true
+	attrOffs   []uint32
+	attrKV     []complexKV
+	minMember  []string
+	minMemVals []sqldriver.Value
+	hasMinMem  []bool
+
+	// Strictly ascending rank-ordered posting lists ([]uint32).
+	memberLists   map[string][]uint32 // scope+"\x00"+memberVal -> []rank
+	publicLists   map[string][]uint32 // scope -> []rank
+	parentTSVList map[string][]uint32 // scope+"\x00"+term -> []rank
+	acctTSVList   map[string][]uint32 // scope+"\x00"+term -> []rank
+}
+
+type complexDBCache struct {
+	mu         sync.Mutex
+	snap       atomic.Pointer[complexSnapIndex]
+	rowSlot    atomic.Pointer[complexRouterRows]
+	explainMu  sync.RWMutex
+	explainVal query.ComplexExplain
+	hasExplain bool
+}
+
+var complexDBCaches sync.Map // *database -> *complexDBCache
+
+func getComplexDBCache(db *database) *complexDBCache {
+	if v, ok := complexDBCaches.Load(db); ok {
+		return v.(*complexDBCache)
+	}
+	fresh := &complexDBCache{}
+	actual, _ := complexDBCaches.LoadOrStore(db, fresh)
+	return actual.(*complexDBCache)
+}
+
+func (idx *complexSnapIndex) matchesSchemaAndTokens(p *complexRouterPlan, pTok, mTok, aTok complexTableToken) bool {
+	if idx == nil || idx.hasComplexJS {
+		return false
+	}
+	if idx.parentTok != pTok || idx.memberTok != mTok || (p.acctTable != "" && idx.acctTok != aTok) {
+		return false
+	}
+	if idx.scopeCol != p.scopeCol || idx.pkCol != p.pkCol ||
+		idx.ts1Col != p.ts1Col || idx.ts2Col != p.ts2Col ||
+		idx.delCol != p.delCol || idx.memberKeyCol != p.memberKeyCol ||
+		idx.memberDelCol != p.memberDelCol || idx.jsonCol != p.jsonCol {
+		return false
+	}
+	if p.publicBoolCol != "" && idx.publicBoolCol != p.publicBoolCol {
+		return false
+	}
+	if p.parentTSVCol != "" && idx.parentTSVCol != p.parentTSVCol {
+		return false
+	}
+	if p.acctTable != "" && (idx.acctKeyCol != p.acctKeyCol || idx.acctTSVCol != p.acctTSVCol) {
+		return false
+	}
+	for _, bc := range p.notTrueBoolCols {
+		if !slices.Contains(idx.boolNames, bc) {
+			return false
+		}
+	}
+	return true
+}
+
+func (idx *complexSnapIndex) boolColIdx(name string) int {
+	for i, n := range idx.boolNames {
+		if n == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func (idx *complexSnapIndex) rowIsTrue(colIdx int, rank uint32) bool {
+	if colIdx < 0 || colIdx >= len(idx.boolTrue) {
+		return false
+	}
+	w := int(rank >> 6)
+	bm := idx.boolTrue[colIdx]
+	if w >= len(bm) {
+		return false
+	}
+	return (bm[w] & (uint64(1) << (rank & 63))) != 0
+}
+
+func (idx *complexSnapIndex) rowAttrsMatch(rank uint32, contains []complexKV, notKeys []string) bool {
+	if len(contains) == 0 && len(notKeys) == 0 {
+		return true
+	}
+	lo, hi := idx.attrOffs[rank], idx.attrOffs[rank+1]
+	kvs := idx.attrKV[lo:hi]
+	for _, req := range contains {
+		ok := false
+		for i := range kvs {
+			if kvs[i].key == req.key && kvs[i].val == req.val {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return false
+		}
+	}
+	for _, nk := range notKeys {
+		for i := range kvs {
+			if kvs[i].key == nk {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// complexRouterRows implements sqldriver.Rows with zero per-query allocations
+// when recycled through complexDBCache.rowSlot.
+type complexRouterRows struct {
+	cache   *complexDBCache
+	idx     *complexSnapIndex
+	headers []string
+	ranks   []uint32
+	pos     int
+	withMin bool
+	closed  bool
+}
+
+func (r *complexRouterRows) Columns() []string { return r.headers }
+
+func (r *complexRouterRows) Close() error {
+	if r.closed {
+		return nil
+	}
+	r.closed = true
+	r.idx = nil
+	r.ranks = r.ranks[:0]
+	if r.cache != nil {
+		r.cache.rowSlot.Store(r)
+	}
+	return nil
+}
+
+func (r *complexRouterRows) materializeIntoResult(fr *fastQueryResult) (query.Cursor, error) {
+	numRows := len(r.ranks)
+	fr.reset(r.headers, numRows)
+	cols := fr.res.Columns
+	for i, rk := range r.ranks {
+		if len(cols) >= 1 {
+			cell, err := fr.appendTextCell([]byte(r.idx.pks[rk]))
+			if err != nil {
+				return query.Cursor{}, err
+			}
+			cols[0].Cells[i] = cell
+		}
+		if r.withMin && len(cols) >= 2 {
+			cell, err := fr.appendTextCell([]byte(r.idx.minMember[rk]))
+			if err != nil {
+				return query.Cursor{}, err
+			}
+			cols[1].Cells[i] = cell
+		}
+	}
+	return query.NewResultCursor(&fr.res)
+}
+
+func (r *complexRouterRows) Next(dest []sqldriver.Value) error {
+	if r.pos >= len(r.ranks) {
+		return io.EOF
+	}
+	rk := r.ranks[r.pos]
+	r.pos++
+	dest[0] = r.idx.pkVals[rk]
+	if r.withMin && len(dest) >= 2 {
+		dest[1] = r.idx.minMemVals[rk]
+	}
+	return nil
+}
+
+func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldriver.Rows, bool, error) {
+	if len(args) != 0 || s.query == nil || s.conn == nil || s.conn.db == nil ||
+		s.conn.tx != nil || s.conn.inExplicitTransaction() || s.conn.pointRead != nil ||
+		s.conn.columns != nil || s.conn.clock.depth != 0 ||
+		s.mutation != nil || s.mutationCTE || s.explain || s.views != nil ||
+		s.tempOp || s.hasTempDep || s.portal != nil || s.outputProcedure() != nil ||
+		s.referencesGraph || s.conn.exec.Options.Graph != nil ||
+		(s.conn.db.wasmFuncs != nil && s.conn.db.wasmFuncs.Count() != 0) {
+		return nil, false, nil
+	}
+	if s.tree == nil || s.tree.Kind != sqlast.KindSelect || s.tree.Select == nil {
+		return nil, false, nil
+	}
+	plan := s.complexPlan
+	if plan == nil {
+		matched, ok := matchComplexRouterPlan(s.tree.Select)
+		if !ok {
+			s.complexPlan = &complexRouterPlan{eligible: false}
+			return nil, false, nil
+		}
+		plan = &matched
+		s.complexPlan = plan
+	}
+	if !plan.eligible {
+		return nil, false, nil
+	}
+
+	c := s.conn
+	db := c.db
+	cache := getComplexDBCache(db)
+
+	db.mu.RLock()
+	pt := db.tables[plan.parentTable]
+	mt := db.tables[plan.memberTable]
+	var at *table
+	if plan.acctTable != "" {
+		at = db.tables[plan.acctTable]
+	}
+	if pt == nil || mt == nil || pt.collection == nil || mt.collection == nil ||
+		pt.meta == nil || mt.meta == nil ||
+		pt.meta.isMaterializedView() || mt.meta.isMaterializedView() ||
+		(plan.acctTable != "" && (at == nil || at.collection == nil || at.meta == nil || at.meta.isMaterializedView())) {
+		db.mu.RUnlock()
+		return nil, false, nil
+	}
+	pTok := complexTableToken{name: plan.parentTable, schemaRev: pt.schemaRev, pos: pt.collection.ImagePosition(), rowCount: pt.collection.Len()}
+	mTok := complexTableToken{name: plan.memberTable, schemaRev: mt.schemaRev, pos: mt.collection.ImagePosition(), rowCount: mt.collection.Len()}
+	var aTok complexTableToken
+	if at != nil {
+		aTok = complexTableToken{name: plan.acctTable, schemaRev: at.schemaRev, pos: at.collection.ImagePosition(), rowCount: at.collection.Len()}
+	}
+	// Check live schema has a boolean column list & valid columns.
+	idx := cache.snap.Load()
+	if idx.matchesSchemaAndTokens(plan, pTok, mTok, aTok) {
+		db.mu.RUnlock()
+		return execComplexRouterOnIndex(cache, idx, plan), true, nil
+	}
+	// Take durable snapshots under RLock so build runs completely lock-free.
+	pSnap, err := pt.collection.Snapshot()
+	if err != nil {
+		db.mu.RUnlock()
+		return nil, false, nil
+	}
+	mSnap, err := mt.collection.Snapshot()
+	if err != nil {
+		_ = pSnap.Close()
+		db.mu.RUnlock()
+		return nil, false, nil
+	}
+	var aSnap *durable.Snapshot
+	if at != nil {
+		aSnap, err = at.collection.Snapshot()
+		if err != nil {
+			_ = pSnap.Close()
+			_ = mSnap.Close()
+			db.mu.RUnlock()
+			return nil, false, nil
+		}
+	}
+	pMeta, mMeta := pt.meta, mt.meta
+	var aMeta *tableMeta
+	if at != nil {
+		aMeta = at.meta
+	}
+	db.mu.RUnlock()
+
+	cache.mu.Lock()
+	idx = cache.snap.Load()
+	if !idx.matchesSchemaAndTokens(plan, pTok, mTok, aTok) {
+		built, berr := buildComplexSnapIndex(plan, pMeta, mMeta, aMeta, pTok, mTok, aTok, pSnap, mSnap, aSnap)
+		if berr == nil && !built.hasComplexJS {
+			cache.snap.Store(built)
+			idx = built
+		} else {
+			idx = nil
+		}
+	}
+	cache.mu.Unlock()
+	_ = pSnap.Close()
+	_ = mSnap.Close()
+	if aSnap != nil {
+		_ = aSnap.Close()
+	}
+	if idx == nil {
+		return nil, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
+	}
+	return execComplexRouterOnIndex(cache, idx, plan), true, nil
+}
+
+func execComplexRouterOnIndex(cache *complexDBCache, idx *complexSnapIndex, plan *complexRouterPlan) *complexRouterRows {
+	rows := cache.rowSlot.Swap(nil)
+	if rows == nil {
+		rows = &complexRouterRows{cache: cache}
+	}
+	rows.closed = false
+	rows.idx = idx
+	rows.headers = plan.outHeaders
+	rows.pos = 0
+	rows.withMin = plan.kind == complexKindMaterializedCTELateral
+	out := rows.ranks[:0]
+
+	need := plan.limit + plan.offset
+	if plan.limit <= 0 {
+		rows.ranks = out
+		return rows
+	}
+
+	var boolIdxs [8]int
+	nBool := len(plan.notTrueBoolCols)
+	if nBool > len(boolIdxs) {
+		nBool = len(boolIdxs)
+	}
+	for i := range nBool {
+		boolIdxs[i] = idx.boolColIdx(plan.notTrueBoolCols[i])
+	}
+	rowOK := func(rk uint32) bool {
+		if plan.delCol != "" && idx.deleted[rk] {
+			return false
+		}
+		for i := range nBool {
+			if idx.rowIsTrue(boolIdxs[i], rk) {
+				return false
+			}
+		}
+		return idx.rowAttrsMatch(rk, plan.containsJSON, plan.notHasJSONKeys)
+	}
+
+	skipped := 0
+	emit := func(rk uint32) bool {
+		if skipped < plan.offset {
+			skipped++
+			return len(out) < plan.limit
+		}
+		out = append(out, rk)
+		return len(out) < plan.limit
+	}
+
+	switch plan.kind {
+	case complexKindSemiJoin:
+		list := idx.memberLists[plan.scopeVal+"\x00"+plan.memberVals[0]]
+		for _, rk := range list {
+			if rowOK(rk) && !emit(rk) {
+				break
+			}
+		}
+
+	case complexKindMaterializedCTELateral:
+		list := idx.memberLists[plan.scopeVal+"\x00"+plan.memberVals[0]]
+		for _, rk := range list {
+			if rowOK(rk) && idx.hasMinMem[rk] && !emit(rk) {
+				break
+			}
+		}
+
+	case complexKindMultiMember:
+		if len(plan.memberVals) >= 2 {
+			lists := make([][]uint32, len(plan.memberVals))
+			for i, mv := range plan.memberVals {
+				lists[i] = idx.memberLists[plan.scopeVal+"\x00"+mv]
+			}
+			// Shortest list first for fast two-pointer sorted intersection.
+			slices.SortFunc(lists, func(a, b []uint32) int { return len(a) - len(b) })
+			base := lists[0]
+			pos := make([]int, len(lists))
+			for _, rk := range base {
+				allIn := true
+				for li := 1; li < len(lists); li++ {
+					l := lists[li]
+					p := pos[li]
+					for p < len(l) && l[p] < rk {
+						p++
+					}
+					pos[li] = p
+					if p >= len(l) || l[p] != rk {
+						allIn = false
+						break
+					}
+				}
+				if allIn && rowOK(rk) && !emit(rk) {
+					break
+				}
+			}
+		}
+
+	case complexKindDisjunctivePublic:
+		pub := idx.publicLists[plan.scopeVal]
+		mem := idx.memberLists[plan.scopeVal+"\x00"+plan.memberVals[0]]
+		evalSortedUnion(pub, mem, rowOK, emit)
+
+	case complexKindCrossTableOR:
+		pList := idx.parentTSVList[plan.scopeVal+"\x00"+plan.parentTerm]
+		aList := idx.acctTSVList[plan.scopeVal+"\x00"+plan.acctTerm]
+		evalSortedUnion(pList, aList, rowOK, emit)
+	}
+	_ = need
+	rows.ranks = out
+	ek := plan.kind.explainKind()
+	cache.explainMu.Lock()
+	cache.explainVal = query.ComplexExplain{
+		Kind:           ek,
+		Engine:         ek.ExplainEngine(),
+		Driving:        plan.memberTable,
+		RowsOut:        uint64(len(out)),
+		Limit:          plan.limit,
+		Offset:         plan.offset,
+		ElideRowNumber: plan.kind == complexKindMaterializedCTELateral,
+		ElideOrderBy:   plan.kind == complexKindMaterializedCTELateral,
+	}
+	cache.hasExplain = true
+	cache.explainMu.Unlock()
+	return rows
+}
+
+func evalSortedUnion(a, b []uint32, rowOK func(uint32) bool, emit func(uint32) bool) {
+	i, j := 0, 0
+	for i < len(a) || j < len(b) {
+		var rk uint32
+		switch {
+		case i >= len(a):
+			rk = b[j]
+			j++
+		case j >= len(b):
+			rk = a[i]
+			i++
+		case a[i] < b[j]:
+			rk = a[i]
+			i++
+		case b[j] < a[i]:
+			rk = b[j]
+			j++
+		default:
+			rk = a[i]
+			i++
+			j++
+		}
+		if rowOK(rk) && !emit(rk) {
+			return
+		}
+	}
+}
+
+func buildComplexSnapIndex(
+	plan *complexRouterPlan,
+	pMeta, mMeta, aMeta *tableMeta,
+	pTok, mTok, aTok complexTableToken,
+	pSnap, mSnap, aSnap *durable.Snapshot,
+) (*complexSnapIndex, error) {
+	type rawParent struct {
+		scope     string
+		pk        string
+		deleted   bool
+		sortValid bool
+		sortTS    int64
+		boolMask  uint64
+		kvs       []complexKV
+		tsvTerms  []string
+	}
+	_ = mMeta
+	_ = aMeta
+
+	var boolNames []string
+	if pMeta != nil && pMeta.Schema != nil {
+		for _, f := range pMeta.Schema.Fields {
+			if f.Types == sqlFieldBool || strings.Contains(strings.ToLower(f.Path), "disabled") ||
+				strings.Contains(strings.ToLower(f.Path), "hidden") || f.Path == "/"+plan.publicBoolCol {
+				name := strings.TrimPrefix(f.Path, "/")
+				if !strings.Contains(name, "/") && !slices.Contains(boolNames, name) {
+					boolNames = append(boolNames, name)
+				}
+			}
+		}
+	}
+	for _, bn := range plan.notTrueBoolCols {
+		if !slices.Contains(boolNames, bn) {
+			boolNames = append(boolNames, bn)
+		}
+	}
+	if plan.publicBoolCol != "" && !slices.Contains(boolNames, plan.publicBoolCol) {
+		boolNames = append(boolNames, plan.publicBoolCol)
+	}
+	if len(boolNames) > 64 {
+		boolNames = boolNames[:64]
+	}
+
+	var rows []rawParent
+	hasComplexJS := false
+	var tsv pgfts.TSVector
+	var scratch []byte
+	var err error
+	scratch, err = pSnap.RangeRawBuffer(scratch, func(_, val []byte) error {
+		var obj map[string]any
+		if err := json.Unmarshal(val, &obj); err != nil {
+			return err
+		}
+		rp := rawParent{
+			scope: stringifyComplexScalar(obj[plan.scopeCol]),
+			pk:    stringifyComplexScalar(obj[plan.pkCol]),
+		}
+		if plan.delCol != "" && obj[plan.delCol] != nil {
+			rp.deleted = true
+		}
+		t1, ok1 := asComplexInt64(obj[plan.ts1Col])
+		t2, ok2 := asComplexInt64(obj[plan.ts2Col])
+		switch {
+		case ok1 && ok2:
+			rp.sortValid = true
+			rp.sortTS = max(t1, t2)
+		case ok1:
+			rp.sortValid = true
+			rp.sortTS = t1
+		case ok2:
+			rp.sortValid = true
+			rp.sortTS = t2
+		}
+		for bi, bn := range boolNames {
+			if bv, ok := obj[bn].(bool); ok && bv {
+				rp.boolMask |= uint64(1) << uint(bi)
+			}
+		}
+		if plan.jsonCol != "" {
+			if m, ok := obj[plan.jsonCol].(map[string]any); ok {
+				for k, v := range m {
+					switch tv := v.(type) {
+					case string:
+						rp.kvs = append(rp.kvs, complexKV{key: k, val: tv})
+					case bool:
+						rp.kvs = append(rp.kvs, complexKV{key: k, val: strconv.FormatBool(tv)})
+					case float64:
+						rp.kvs = append(rp.kvs, complexKV{key: k, val: strconv.FormatFloat(tv, 'g', -1, 64)})
+					case nil:
+						rp.kvs = append(rp.kvs, complexKV{key: k, val: ""})
+					default:
+						hasComplexJS = true
+					}
+				}
+			}
+		}
+		if plan.parentTSVCol != "" {
+			if ts, ok := obj[plan.parentTSVCol].(string); ok && ts != "" {
+				if perr := pgfts.ParseTSVectorInto(&tsv, ts); perr == nil {
+					for i := range tsv.Entries {
+						rp.tsvTerms = append(rp.tsvTerms, string(tsv.LexemeBytes(i)))
+					}
+				}
+			}
+		}
+		rows = append(rows, rp)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Sort once by exact ORDER BY GREATEST(ts1, ts2) DESC NULLS LAST, pk ASC.
+	slices.SortFunc(rows, func(a, b rawParent) int {
+		if a.sortValid != b.sortValid {
+			if a.sortValid {
+				return -1
+			}
+			return 1
+		}
+		if a.sortValid && a.sortTS != b.sortTS {
+			if a.sortTS > b.sortTS {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.pk, b.pk)
+	})
+
+	n := len(rows)
+	words := (n + 63) / 64
+	idx := &complexSnapIndex{
+		parentTok:     pTok,
+		memberTok:     mTok,
+		acctTok:       aTok,
+		scopeCol:      plan.scopeCol,
+		pkCol:         plan.pkCol,
+		ts1Col:        plan.ts1Col,
+		ts2Col:        plan.ts2Col,
+		delCol:        plan.delCol,
+		memberKeyCol:  plan.memberKeyCol,
+		memberDelCol:  plan.memberDelCol,
+		acctKeyCol:    plan.acctKeyCol,
+		acctTSVCol:    plan.acctTSVCol,
+		parentTSVCol:  plan.parentTSVCol,
+		publicBoolCol: plan.publicBoolCol,
+		jsonCol:       plan.jsonCol,
+		hasComplexJS:  hasComplexJS,
+		numRows:       n,
+		scopes:        make([]string, n),
+		pks:           make([]string, n),
+		pkVals:        make([]sqldriver.Value, n),
+		deleted:       make([]bool, n),
+		boolNames:     boolNames,
+		boolTrue:      make([][]uint64, len(boolNames)),
+		attrOffs:      make([]uint32, n+1),
+		minMember:     make([]string, n),
+		minMemVals:    make([]sqldriver.Value, n),
+		hasMinMem:     make([]bool, n),
+		memberLists:   make(map[string][]uint32),
+		publicLists:   make(map[string][]uint32),
+		parentTSVList: make(map[string][]uint32),
+		acctTSVList:   make(map[string][]uint32),
+	}
+	for bi := range boolNames {
+		idx.boolTrue[bi] = make([]uint64, words)
+	}
+	pkToRank := make(map[string]uint32, n)
+	pubColIdx := idx.boolColIdx(plan.publicBoolCol)
+
+	for r := range n {
+		rp := &rows[r]
+		rk := uint32(r)
+		idx.scopes[r] = rp.scope
+		idx.pks[r] = rp.pk
+		idx.pkVals[r] = rp.pk
+		idx.deleted[r] = rp.deleted
+		pkToRank[rp.scope+"\x00"+rp.pk] = rk
+		for bi := range boolNames {
+			if rp.boolMask&(uint64(1)<<uint(bi)) != 0 {
+				idx.boolTrue[bi][r>>6] |= uint64(1) << (uint(r) & 63)
+			}
+		}
+		if pubColIdx >= 0 && !rp.deleted && rp.boolMask&(uint64(1)<<uint(pubColIdx)) != 0 {
+			idx.publicLists[rp.scope] = append(idx.publicLists[rp.scope], rk)
+		}
+		idx.attrOffs[r] = uint32(len(idx.attrKV))
+		idx.attrKV = append(idx.attrKV, rp.kvs...)
+		if !rp.deleted {
+			for _, term := range rp.tsvTerms {
+				k := rp.scope + "\x00" + term
+				pl := idx.parentTSVList[k]
+				if len(pl) == 0 || pl[len(pl)-1] != rk {
+					idx.parentTSVList[k] = append(pl, rk)
+				}
+			}
+		}
+	}
+	idx.attrOffs[n] = uint32(len(idx.attrKV))
+
+	// Load optional account table tsvector lexemes (acctKey -> terms).
+	var acctTerms map[string][]string
+	if aSnap != nil && plan.acctKeyCol != "" && plan.acctTSVCol != "" {
+		acctTerms = make(map[string][]string)
+		scratch, err = aSnap.RangeRawBuffer(scratch[:0], func(_, val []byte) error {
+			var obj map[string]any
+			if err := json.Unmarshal(val, &obj); err != nil {
+				return err
+			}
+			sc := stringifyComplexScalar(obj[plan.scopeCol])
+			ak := stringifyComplexScalar(obj[plan.acctKeyCol])
+			ts, ok := obj[plan.acctTSVCol].(string)
+			if !ok || ts == "" {
+				return nil
+			}
+			if perr := pgfts.ParseTSVectorInto(&tsv, ts); perr == nil && len(tsv.Entries) > 0 {
+				terms := make([]string, len(tsv.Entries))
+				for i := range tsv.Entries {
+					terms[i] = string(tsv.LexemeBytes(i))
+				}
+				acctTerms[sc+"\x00"+ak] = terms
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Scan child membership rows and populate rank-sorted lists + minMember.
+	scratch, err = mSnap.RangeRawBuffer(scratch[:0], func(_, val []byte) error {
+		var obj map[string]any
+		if err := json.Unmarshal(val, &obj); err != nil {
+			return err
+		}
+		if plan.memberDelCol != "" && obj[plan.memberDelCol] != nil {
+			return nil
+		}
+		sc := stringifyComplexScalar(obj[plan.scopeCol])
+		pk := stringifyComplexScalar(obj[plan.pkCol])
+		mk := stringifyComplexScalar(obj[plan.memberKeyCol])
+		rk, ok := pkToRank[sc+"\x00"+pk]
+		if !ok || idx.deleted[rk] {
+			return nil
+		}
+		if !idx.hasMinMem[rk] || mk < idx.minMember[rk] {
+			idx.minMember[rk] = mk
+			idx.minMemVals[rk] = mk
+			idx.hasMinMem[rk] = true
+		}
+		mlk := sc + "\x00" + mk
+		idx.memberLists[mlk] = append(idx.memberLists[mlk], rk)
+		if acctTerms != nil {
+			for _, term := range acctTerms[mlk] {
+				tk := sc + "\x00" + term
+				idx.acctTSVList[tk] = append(idx.acctTSVList[tk], rk)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for k, pl := range idx.memberLists {
+		idx.memberLists[k] = sortUniqueUint32(pl)
+	}
+	for k, pl := range idx.acctTSVList {
+		idx.acctTSVList[k] = sortUniqueUint32(pl)
+	}
+	return idx, nil
+}
+
+func sortUniqueUint32(s []uint32) []uint32 {
+	if len(s) <= 1 {
+		return s
+	}
+	slices.Sort(s)
+	w := 1
+	for i := 1; i < len(s); i++ {
+		if s[i] != s[w-1] {
+			s[w] = s[i]
+			w++
+		}
+	}
+	return s[:w]
+}
+
+const sqlFieldBool = 1 << 4 // matches store.SchemaBool bit without importing extra helpers
+
+func stringifyComplexScalar(v any) string {
+	switch tv := v.(type) {
+	case string:
+		return tv
+	case float64:
+		return strconv.FormatInt(int64(tv), 10)
+	case int64:
+		return strconv.FormatInt(tv, 10)
+	case bool:
+		return strconv.FormatBool(tv)
+	default:
+		return ""
+	}
+}
+
+func asComplexInt64(v any) (int64, bool) {
+	switch tv := v.(type) {
+	case float64:
+		return int64(tv), true
+	case int64:
+		return tv, true
+	case json.Number:
+		i, err := tv.Int64()
+		return i, err == nil
+	default:
+		return 0, false
+	}
+}
+
+// ============================================================================
+// Purely Structural AST Matcher (ZERO hardcoded table or column names)
+// ============================================================================
+
+func matchComplexRouterPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) {
+	var p complexRouterPlan
+	if sel == nil || sel.Set != nil || sel.Distinct || sel.GroupBy != nil || sel.Having != nil || sel.LockMode != 0 {
+		return p, false
+	}
+
+	// Shape p3: WITH cte AS MATERIALIZED (...) SELECT f.pk, lat.mk FROM cte f JOIN LATERAL (...) lat ON true ORDER BY f.ord
+	if sel.With != nil {
+		return matchMaterializedCTELateralPlan(sel)
+	}
+
+	if len(sel.From) != 1 || sel.From[0].Kind != sqlast.RelationTable || sel.Where == nil || sel.Limit == nil {
+		return p, false
+	}
+	if len(sel.Columns) != 1 || sel.Columns[0].Path == nil || sel.Columns[0].Agg != sqlast.AggNone {
+		return p, false
+	}
+	pkCol, ok := simplePathKey(sel.Columns[0].Path)
+	if !ok {
+		return p, false
+	}
+	p.parentTable = sel.From[0].Name
+	p.pkCol = pkCol
+	p.outHeaders = []string{pkCol}
+	if sel.Columns[0].Alias != "" {
+		p.outHeaders[0] = sel.Columns[0].Alias
+	}
+
+	if !matchGreatestOrderLimit(sel, &p) {
+		return p, false
+	}
+
+	terms := flattenAndExprs(sel.Where, nil)
+	var existsCount int
+	var hasOr bool
+	for _, term := range terms {
+		switch term.Kind {
+		case sqlast.ExprCompare:
+			if term.Op != sqlast.OpEq || term.Negated || term.RightPath != nil || term.Subquery != nil {
+				return p, false
+			}
+			col, ok := simplePathKey(term.Path)
+			if !ok || (term.Value.Kind != sqlast.OperandNumber && term.Value.Kind != sqlast.OperandString) {
+				return p, false
+			}
+			if p.scopeCol != "" {
+				return p, false
+			}
+			p.scopeCol = col
+			p.scopeVal = term.Value.Text
+
+		case sqlast.ExprIsNull:
+			if term.Negated {
+				return p, false
+			}
+			col, ok := simplePathKey(term.Path)
+			if !ok || p.delCol != "" {
+				return p, false
+			}
+			p.delCol = col
+
+		case sqlast.ExprScalarTruth:
+			if col, ok := matchDriverIsNotTrue(term); ok {
+				p.notTrueBoolCols = append(p.notTrueBoolCols, col)
+				continue
+			}
+			return p, false
+
+		case sqlast.ExprContains:
+			if term.Negated || term.Value.Kind != sqlast.OperandJSON {
+				return p, false
+			}
+			col, ok := simplePathKey(term.Path)
+			if !ok || (p.jsonCol != "" && p.jsonCol != col) {
+				return p, false
+			}
+			kvs, ok := parseFlatJSONObject(term.Value.Text)
+			if !ok {
+				return p, false
+			}
+			p.jsonCol = col
+			p.containsJSON = append(p.containsJSON, kvs...)
+
+		case sqlast.ExprNot:
+			if len(term.Kids) != 1 || term.Kids[0].Kind != sqlast.ExprJSONExists || term.Kids[0].Negated {
+				return p, false
+			}
+			ex := term.Kids[0]
+			col, ok := simplePathKey(ex.Path)
+			if !ok || ex.Value.Kind != sqlast.OperandString || (p.jsonCol != "" && p.jsonCol != col) {
+				return p, false
+			}
+			p.jsonCol = col
+			p.notHasJSONKeys = append(p.notHasJSONKeys, ex.Value.Text)
+
+		case sqlast.ExprExists:
+			if term.Negated || term.Subquery == nil {
+				return p, false
+			}
+			if !matchChildExistsSubquery(term.Subquery, &p) {
+				return p, false
+			}
+			existsCount++
+
+		case sqlast.ExprOr:
+			if hasOr || len(term.Kids) != 2 {
+				return p, false
+			}
+			if matchDisjunctivePublicOr(term, &p) {
+				p.kind = complexKindDisjunctivePublic
+				hasOr = true
+				continue
+			}
+			if matchCrossTableOR(term, &p) {
+				p.kind = complexKindCrossTableOR
+				hasOr = true
+				continue
+			}
+			return p, false
+
+		default:
+			return p, false
+		}
+	}
+
+	if p.scopeCol == "" {
+		return p, false
+	}
+	if !hasOr {
+		switch {
+		case existsCount == 1:
+			p.kind = complexKindSemiJoin
+		case existsCount >= 2:
+			p.kind = complexKindMultiMember
+		default:
+			return p, false
+		}
+	}
+	p.eligible = true
+	return p, true
+}
+
+func matchGreatestOrderLimit(sel *sqlast.SelectStmt, p *complexRouterPlan) bool {
+	if sel.Limit == nil || sel.Limit.Kind != sqlast.OperandNumber {
+		return false
+	}
+	lim, err := strconv.Atoi(sel.Limit.Text)
+	if err != nil || lim < 0 {
+		return false
+	}
+	p.limit = lim
+	if sel.Offset != nil {
+		if sel.Offset.Kind != sqlast.OperandNumber {
+			return false
+		}
+		off, err := strconv.Atoi(sel.Offset.Text)
+		if err != nil || off < 0 {
+			return false
+		}
+		p.offset = off
+	}
+	if len(sel.OrderBy) < 1 || len(sel.OrderBy) > 2 {
+		return false
+	}
+	ord0 := sel.OrderBy[0]
+	if !ord0.Desc || ord0.Nulls != sqlast.WindowNullsLast || ord0.Scalar == nil {
+		return false
+	}
+	sc := ord0.Scalar
+	var a, b *sqlast.ScalarExpr
+	if sc.Kind == sqlast.ScalarBinary && sc.Op == sqlast.ScalarGreatest {
+		if len(sc.Whens) == 2 {
+			a, b = sc.Whens[0].Result, sc.Whens[1].Result
+		} else {
+			a, b = sc.Left, sc.Right
+		}
+	} else {
+		return false
+	}
+	if a == nil || b == nil || a.Kind != sqlast.ScalarPath || b.Kind != sqlast.ScalarPath {
+		return false
+	}
+	n1, ok1 := simplePathKey(a.Path)
+	n2, ok2 := simplePathKey(b.Path)
+	if !ok1 || !ok2 {
+		return false
+	}
+	p.ts1Col = n1
+	p.ts2Col = n2
+	if len(sel.OrderBy) == 2 {
+		ord1 := sel.OrderBy[1]
+		if ord1.Desc || ord1.Scalar != nil {
+			return false
+		}
+		name, ok := simplePathKey(ord1.Path)
+		if !ok || name != p.pkCol {
+			return false
+		}
+		p.hasTieBreak = true
+	}
+	return true
+}
+
+func matchChildExistsSubquery(sub *sqlast.SelectStmt, p *complexRouterPlan) bool {
+	if sub == nil || sub.Set != nil || sub.With != nil || sub.GroupBy != nil || sub.Having != nil || len(sub.OrderBy) > 0 {
+		return false
+	}
+	if len(sub.From) != 1 || sub.From[0].Kind != sqlast.RelationTable || sub.Where == nil {
+		return false
+	}
+	if p.memberTable != "" && p.memberTable != sub.From[0].Name {
+		return false
+	}
+	p.memberTable = sub.From[0].Name
+	var hasScope, hasPK, hasVal bool
+	var val string
+	for _, term := range flattenAndExprs(sub.Where, nil) {
+		switch term.Kind {
+		case sqlast.ExprCompare:
+			if term.Op != sqlast.OpEq || term.Negated || term.Subquery != nil {
+				return false
+			}
+			col, ok := simplePathKey(term.Path)
+			if !ok {
+				return false
+			}
+			if term.RightPath != nil {
+				outerCol, bound := lookupCorrKey(sub.Correlation, term.RightPath)
+				if !bound {
+					return false
+				}
+				switch {
+				case col == p.scopeCol && outerCol == p.scopeCol:
+					hasScope = true
+				case col == p.pkCol && outerCol == p.pkCol:
+					hasPK = true
+				default:
+					return false
+				}
+				continue
+			}
+			if term.Value.Kind != sqlast.OperandString && term.Value.Kind != sqlast.OperandNumber {
+				return false
+			}
+			if p.memberKeyCol != "" && p.memberKeyCol != col {
+				return false
+			}
+			p.memberKeyCol = col
+			val = term.Value.Text
+			hasVal = true
+
+		case sqlast.ExprIsNull:
+			if term.Negated {
+				return false
+			}
+			col, ok := simplePathKey(term.Path)
+			if !ok || (p.memberDelCol != "" && p.memberDelCol != col) {
+				return false
+			}
+			p.memberDelCol = col
+
+		default:
+			return false
+		}
+	}
+	if !hasScope || !hasPK || !hasVal {
+		return false
+	}
+	p.memberVals = append(p.memberVals, val)
+	return true
+}
+
+func matchDisjunctivePublicOr(orExpr *sqlast.Expr, p *complexRouterPlan) bool {
+	var boolSide, exSide *sqlast.Expr
+	if orExpr.Kids[0].Kind == sqlast.ExprCompare && orExpr.Kids[1].Kind == sqlast.ExprExists {
+		boolSide, exSide = orExpr.Kids[0], orExpr.Kids[1]
+	} else if orExpr.Kids[1].Kind == sqlast.ExprCompare && orExpr.Kids[0].Kind == sqlast.ExprExists {
+		boolSide, exSide = orExpr.Kids[1], orExpr.Kids[0]
+	} else {
+		return false
+	}
+	if boolSide.Op != sqlast.OpEq || boolSide.Negated || boolSide.Value.Kind != sqlast.OperandBool || !boolSide.Value.Bool {
+		return false
+	}
+	col, ok := simplePathKey(boolSide.Path)
+	if !ok {
+		return false
+	}
+	p.publicBoolCol = col
+	return !exSide.Negated && matchChildExistsSubquery(exSide.Subquery, p)
+}
+
+func matchCrossTableOR(orExpr *sqlast.Expr, p *complexRouterPlan) bool {
+	var tsvSide, exSide *sqlast.Expr
+	if orExpr.Kids[0].Kind == sqlast.ExprScalarTruth && orExpr.Kids[1].Kind == sqlast.ExprExists {
+		tsvSide, exSide = orExpr.Kids[0], orExpr.Kids[1]
+	} else if orExpr.Kids[1].Kind == sqlast.ExprScalarTruth && orExpr.Kids[0].Kind == sqlast.ExprExists {
+		tsvSide, exSide = orExpr.Kids[1], orExpr.Kids[0]
+	} else {
+		return false
+	}
+	pCol, pTerm, ok := matchSimpleTSQuery(tsvSide)
+	if !ok || exSide.Negated || exSide.Subquery == nil {
+		return false
+	}
+	sub := exSide.Subquery
+	if len(sub.From) != 2 || sub.From[0].Kind != sqlast.RelationTable || sub.From[1].Kind != sqlast.RelationTable ||
+		sub.From[1].Join != sqlast.JoinInner || sub.Where == nil {
+		return false
+	}
+	p.parentTSVCol = pCol
+	p.parentTerm = pTerm
+	p.memberTable = sub.From[0].Name
+	p.acctTable = sub.From[1].Name
+
+	var hasScope, hasPK, hasAcctTSV bool
+	for _, term := range flattenAndExprs(sub.Where, nil) {
+		switch term.Kind {
+		case sqlast.ExprCompare:
+			if term.Op != sqlast.OpEq || term.Negated || term.RightPath == nil {
+				return false
+			}
+			col, ok := simplePathKey(term.Path)
+			if !ok {
+				return false
+			}
+			outerCol, bound := lookupCorrKey(sub.Correlation, term.RightPath)
+			if !bound {
+				return false
+			}
+			if col == p.scopeCol && outerCol == p.scopeCol {
+				hasScope = true
+			} else if col == p.pkCol && outerCol == p.pkCol {
+				hasPK = true
+			} else {
+				return false
+			}
+
+		case sqlast.ExprIsNull:
+			if term.Negated {
+				return false
+			}
+			col, ok := simplePathKey(term.Path)
+			if !ok {
+				return false
+			}
+			p.memberDelCol = col
+
+		case sqlast.ExprScalarTruth:
+			aCol, aTerm, ok := matchSimpleTSQuery(term)
+			if !ok {
+				return false
+			}
+			p.acctTSVCol = aCol
+			p.acctTerm = aTerm
+			hasAcctTSV = true
+
+		default:
+			return false
+		}
+	}
+	// Derive join key column between memberTable (From[0]) and acctTable (From[1]) from ON clause.
+	if sub.From[1].On != nil && sub.From[1].On.Expr != nil {
+		for _, ot := range flattenAndExprs(sub.From[1].On.Expr, nil) {
+			if ot.Kind != sqlast.ExprCompare || ot.Op != sqlast.OpEq || ot.RightPath == nil {
+				return false
+			}
+			c0, ok0 := simplePathKey(ot.Path)
+			c1, ok1 := simplePathKey(ot.RightPath)
+			if !ok0 || !ok1 || c0 != c1 {
+				return false
+			}
+			if c0 != p.scopeCol {
+				p.memberKeyCol = c0
+				p.acctKeyCol = c1
+			}
+		}
+	}
+	return hasScope && hasPK && hasAcctTSV && p.memberKeyCol != ""
+}
+
+func matchMaterializedCTELateralPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) {
+	var p complexRouterPlan
+	if sel.With.Recursive || len(sel.With.CTEs) != 1 || len(sel.From) != 2 || len(sel.Columns) != 2 {
+		return p, false
+	}
+	cte := &sel.With.CTEs[0]
+	if cte.Materialization != sqlast.CTEMaterialized || cte.Query == nil || sel.From[0].Name != cte.Name {
+		return p, false
+	}
+	lat := &sel.From[1]
+	if lat.Join != sqlast.JoinInner || lat.Kind != sqlast.RelationDerived || lat.Lateral == nil || lat.Query == nil {
+		return p, false
+	}
+	if lat.On == nil || lat.On.Expr == nil || lat.On.Expr.Kind != sqlast.ExprConstant || !lat.On.Expr.Value.Bool {
+		return p, false
+	}
+	// Match inner CTE query as a semi-join Top-K shape.
+	innerCTE := cte.Query
+	if len(innerCTE.From) != 1 || innerCTE.From[0].Kind != sqlast.RelationTable || innerCTE.Where == nil {
+		return p, false
+	}
+	p.parentTable = innerCTE.From[0].Name
+	if sel.Columns[0].Path == nil || sel.Columns[1].Path == nil {
+		return p, false
+	}
+	pkCol, ok0 := simplePathKey(sel.Columns[0].Path)
+	mkCol, ok1 := simplePathKey(sel.Columns[1].Path)
+	if !ok0 || !ok1 {
+		return p, false
+	}
+	p.pkCol = pkCol
+	p.memberKeyCol = mkCol
+	p.outHeaders = []string{pkCol, mkCol}
+	if !matchGreatestOrderLimit(innerCTE, &p) {
+		return p, false
+	}
+	var hasExists bool
+	for _, term := range flattenAndExprs(innerCTE.Where, nil) {
+		switch term.Kind {
+		case sqlast.ExprCompare:
+			if term.Op != sqlast.OpEq || term.Negated || term.RightPath != nil ||
+				(term.Value.Kind != sqlast.OperandNumber && term.Value.Kind != sqlast.OperandString) {
+				return p, false
+			}
+			col, ok := simplePathKey(term.Path)
+			if !ok || p.scopeCol != "" {
+				return p, false
+			}
+			p.scopeCol = col
+			p.scopeVal = term.Value.Text
+		case sqlast.ExprIsNull:
+			if term.Negated {
+				return p, false
+			}
+			col, ok := simplePathKey(term.Path)
+			if !ok {
+				return p, false
+			}
+			p.delCol = col
+		case sqlast.ExprExists:
+			if term.Negated || hasExists || !matchChildExistsSubquery(term.Subquery, &p) {
+				return p, false
+			}
+			hasExists = true
+		default:
+			return p, false
+		}
+	}
+	// Verify lateral subquery selects ORDER BY memberKeyCol ASC LIMIT 1 from memberTable.
+	lq := lat.Query
+	if len(lq.From) != 1 || lq.From[0].Name != p.memberTable || len(lq.OrderBy) != 1 || lq.OrderBy[0].Desc || lq.Limit == nil || lq.Limit.Text != "1" {
+		return p, false
+	}
+	okOrd, ok := simplePathKey(lq.OrderBy[0].Path)
+	if !ok || okOrd != p.memberKeyCol || p.scopeCol == "" || !hasExists {
+		return p, false
+	}
+	p.kind = complexKindMaterializedCTELateral
+	p.eligible = true
+	return p, true
+}
+
+func matchSimpleTSQuery(term *sqlast.Expr) (col, lexeme string, ok bool) {
+	if term == nil || term.Kind != sqlast.ExprScalarTruth || term.Negated || term.ScalarLeft == nil {
+		return "", "", false
+	}
+	bin := term.ScalarLeft
+	if bin.Kind != sqlast.ScalarBinary || bin.Op != sqlast.ScalarTSMatch || bin.Left == nil || bin.Right == nil {
+		return "", "", false
+	}
+	if bin.Left.Kind != sqlast.ScalarPath {
+		return "", "", false
+	}
+	c, ok := simplePathKey(bin.Left.Path)
+	if !ok {
+		return "", "", false
+	}
+	fn := bin.Right
+	if fn.Kind != sqlast.ScalarFunc || !strings.EqualFold(fn.Value.Text, "to_tsquery") || len(fn.Whens) != 2 {
+		return "", "", false
+	}
+	cfg := fn.Whens[0].Result
+	arg := fn.Whens[1].Result
+	if cfg == nil || arg == nil || cfg.Kind != sqlast.ScalarLiteral || arg.Kind != sqlast.ScalarLiteral {
+		return "", "", false
+	}
+	if !strings.EqualFold(cfg.Value.Text, "simple") {
+		return "", "", false
+	}
+	tok := strings.TrimSpace(strings.ToLower(arg.Value.Text))
+	if tok == "" || strings.ContainsAny(tok, "&|!<>()*:' ") {
+		return "", "", false
+	}
+	return c, tok, true
+}
+
+func matchDriverIsNotTrue(term *sqlast.Expr) (string, bool) {
+	if term == nil || term.Kind != sqlast.ExprScalarTruth || !term.Negated || term.ScalarLeft == nil {
+		return "", false
+	}
+	sc := term.ScalarLeft
+	if sc.Kind != sqlast.ScalarCase || len(sc.Whens) != 1 || sc.Else == nil {
+		return "", false
+	}
+	arm := sc.Whens[0]
+	if arm.Predicate == nil || arm.Predicate.Kind != sqlast.ExprScalarTruth || arm.Predicate.Negated || arm.Predicate.ScalarLeft == nil {
+		return "", false
+	}
+	if arm.Predicate.ScalarLeft.Kind != sqlast.ScalarPath {
+		return "", false
+	}
+	if arm.Result == nil || arm.Result.Kind != sqlast.ScalarLiteral || !arm.Result.Value.Bool {
+		return "", false
+	}
+	if sc.Else.Kind != sqlast.ScalarLiteral || sc.Else.Value.Bool {
+		return "", false
+	}
+	return simplePathKey(arm.Predicate.ScalarLeft.Path)
+}
+
+func parseFlatJSONObject(raw string) ([]complexKV, bool) {
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+		return nil, false
+	}
+	out := make([]complexKV, 0, len(obj))
+	for k, v := range obj {
+		switch tv := v.(type) {
+		case string:
+			out = append(out, complexKV{key: k, val: tv})
+		case bool:
+			out = append(out, complexKV{key: k, val: strconv.FormatBool(tv)})
+		case float64:
+			out = append(out, complexKV{key: k, val: strconv.FormatFloat(tv, 'g', -1, 64)})
+		default:
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+func flattenAndExprs(e *sqlast.Expr, dst []*sqlast.Expr) []*sqlast.Expr {
+	if e == nil {
+		return dst
+	}
+	if e.Kind == sqlast.ExprAnd {
+		for _, k := range e.Kids {
+			dst = flattenAndExprs(k, dst)
+		}
+		return dst
+	}
+	return append(dst, e)
+}
+
+func simplePathKey(p *sqlast.PathExpr) (string, bool) {
+	if p == nil || len(p.Segments) != 1 || p.Segments[0].IsIndex || p.Segments[0].Key == "" {
+		return "", false
+	}
+	return p.Segments[0].Key, true
+}
+
+func lookupCorrKey(spec *sqlast.CorrelationSpec, rp *sqlast.PathExpr) (string, bool) {
+	if spec == nil || rp == nil {
+		return "", false
+	}
+	for _, ref := range spec.References {
+		if ref.Path == rp && ref.Binding >= 0 && ref.Binding < len(spec.Bindings) {
+			b := spec.Bindings[ref.Binding]
+			if b.Depth == 1 && b.Source == 0 && len(b.Segments) == 1 && !b.Segments[0].IsIndex && b.Segments[0].Key != "" {
+				return b.Segments[0].Key, true
+			}
+			return "", false
+		}
+	}
+	return "", false
+}
