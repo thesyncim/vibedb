@@ -9,7 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tin"
@@ -397,7 +397,7 @@ func marshalTinSidecarMeta(storeID [16]byte, build *tinSnapshotBuild, remap []ui
 	build.forEachLeafRef(func(b storeio.BucketID, _ storeio.PageRef) {
 		buckets = append(buckets, b)
 	})
-	sort.Slice(buckets, func(i, j int) bool { return buckets[i] < buckets[j] })
+	slices.Sort(buckets)
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(buckets)))
 	for _, b := range buckets {
 		ref, _ := build.leafRefAt(b)
