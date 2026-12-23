@@ -726,17 +726,6 @@ func (e *pgftsIndexEntry) deleteKeyLocked(key string) {
 	e.dirtyOps++
 }
 
-func (d *database) maybeFlushPGFTSEntryLocked(e *pgftsIndexEntry, t *table) {
-	if !e.dirty || e.dirtyOps < sidecarFlushDirtyThreshold {
-		return
-	}
-	var tableGen uint64
-	if t != nil && t.collection != nil {
-		tableGen = t.collection.Generation()
-	}
-	_ = e.persistLocked(tableGen, d.directorySync)
-}
-
 func (d *database) pgftsOnPutSeedsLocked(tableName string, t *table, seeds []seedDocument) {
 	if d.pgftsIdx == nil || len(seeds) == 0 || !d.pgftsIdx.hasTableIndexes(tableName) {
 		return
@@ -746,7 +735,6 @@ func (d *database) pgftsOnPutSeedsLocked(tableName string, t *table, seeds []see
 		for i := range seeds {
 			e.upsertDocLocked(seeds[i].key, seeds[i].document)
 		}
-		d.maybeFlushPGFTSEntryLocked(e, t)
 		e.mu.Unlock()
 	}
 }
@@ -760,7 +748,6 @@ func (d *database) pgftsOnDeleteKeysLocked(tableName string, t *table, keys []st
 		for _, k := range keys {
 			e.deleteKeyLocked(k)
 		}
-		d.maybeFlushPGFTSEntryLocked(e, t)
 		e.mu.Unlock()
 	}
 }
@@ -775,7 +762,6 @@ func (d *database) pgftsOnTxTableCommitLocked(tableName string, t *table, state 
 			e.mu.Lock()
 			e.dirty = true
 			e.dirtyOps = sidecarFlushDirtyThreshold
-			d.maybeFlushPGFTSEntryLocked(e, t)
 			e.mu.Unlock()
 			continue
 		}
@@ -791,7 +777,6 @@ func (d *database) pgftsOnTxTableCommitLocked(tableName string, t *table, state 
 				e.upsertDocLocked(k, mut.document())
 			}
 		}
-		d.maybeFlushPGFTSEntryLocked(e, t)
 		e.mu.Unlock()
 	}
 }
@@ -813,7 +798,6 @@ func (d *database) pgftsOnFKEditsLocked(tableName string, t *table, keys []strin
 				e.upsertDocLocked(k, ed.newDoc)
 			}
 		}
-		d.maybeFlushPGFTSEntryLocked(e, t)
 		e.mu.Unlock()
 	}
 }
