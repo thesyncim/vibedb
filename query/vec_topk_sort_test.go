@@ -305,3 +305,166 @@ func BenchmarkVecTopKVsFullSort(b *testing.B) {
 		})
 	}
 }
+
+func TestVecTopKSelectScalarsParityAndZeroAllocs(t *testing.T) {
+	rng := rand.New(rand.NewPCG(2026, 42))
+	const n = 2000
+	col := make([]scalar, n)
+	baseSel := make([]int, n)
+	for i := range n {
+		baseSel[i] = i
+		if i%10 == 0 {
+			col[i] = scalar{kind: kindNull}
+		} else {
+			col[i] = scalar{kind: kindNumber, isInt: true, ival: int64(rng.IntN(100) - 50)}
+		}
+	}
+	// Also test mostly-null column (exercises hasFullNulls path).
+	mostlyNull := make([]scalar, n)
+	for i := range n {
+		if i%200 == 0 {
+			mostlyNull[i] = scalar{kind: kindNumber, isInt: true, ival: int64(i)}
+		} else {
+			mostlyNull[i] = scalar{kind: kindNull}
+		}
+	}
+	// Also test mixed int64 + decimal fallback (must return ok=false without mutating selected).
+	mixed := slices.Clone(col)
+	mixed[n/2] = scalar{kind: kindNumber, num: []byte("12.5")}
+
+	var sc vecTopKScratch
+	got := make([]int, n)
+	want := make([]int, n)
+	for _, dataset := range []struct {
+		name string
+		vals []scalar
+	}{{"nullable", col}, {"mostly_null", mostlyNull}} {
+		for _, dir := range []Direction{Asc, AscNullsFirst, Desc, DescNullsLast} {
+			for _, k := range []int{1, 5, 20, 64, 250} {
+				copy(got, baseSel)
+				copy(want, baseSel)
+				res, ok, err := vecTopKSelectScalars(got, dataset.vals, dir, k, nil, &sc)
+				if err != nil || !ok {
+					t.Fatalf("%s dir=%d k=%d: ok=%v err=%v", dataset.name, dir, k, ok, err)
+				}
+				wantRes, err := topNFuncCancelable(want, k, nil, func(a, b int) int {
+					if c := compareOrderedScalar(dataset.vals[a], dataset.vals[b], dir); c != 0 {
+						return c
+					}
+					if a < b {
+						return -1
+					}
+					if a > b {
+						return 1
+					}
+					return 0
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(res, wantRes) {
+					t.Fatalf("%s dir=%d k=%d mismatch:\ngot  %v\nwant %v", dataset.name, dir, k, res[:min(10, len(res))], wantRes[:min(10, len(wantRes))])
+				}
+			}
+		}
+	}
+	// Mixed column fallback leaves selected unmodified.
+	copy(got, baseSel)
+	if _, ok, err := vecTopKSelectScalars(got, mixed, DescNullsLast, 20, nil, &sc); err != nil || ok {
+		t.Fatalf("mixed expected ok=false err=nil, got ok=%v err=%v", ok, err)
+	}
+	if !slices.Equal(got, baseSel) {
+		t.Fatal("mixed fallback mutated selected")
+	}
+
+	// Zero-NULL warm zero-alloc gate.
+	dense := make([]scalar, n)
+	for i := range n {
+		dense[i] = scalar{kind: kindNumber, isInt: true, ival: int64(rng.IntN(10000))}
+	}
+	copy(got, baseSel)
+	if _, ok, err := vecTopKSelectScalars(got, dense, Desc, 20, nil, &sc); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		copy(got, baseSel)
+		_, _, _ = vecTopKSelectScalars(got, dense, Desc, 20, nil, &sc)
+	}); allocs != 0 {
+		t.Fatalf("vecTopKSelectScalars allocated %.2f times per run, want 0", allocs)
+	}
+}
+
+func BenchmarkLiveOrderByLimit20(b *testing.B) {
+	rng := rand.New(rand.NewPCG(19, 71))
+	const n = 10_000 // matches pgcompare DefaultConfig().Items
+	col := make([]scalar, n)
+	baseSel := make([]int, n)
+	descs := make([]orderedRowDesc, n)
+	for i := range n {
+		v := int64(rng.IntN(1_000_000))
+		col[i] = scalar{kind: kindNumber, isInt: true, ival: v}
+		baseSel[i] = i
+		k, cls := orderedPrimaryKey(col[i], Desc)
+		descs[i] = orderedRowDesc{key: k, ordinal: uint64(i), lenAndKey: cls << slabKeyShift}
+	}
+	sel := make([]int, n)
+	b.Run("execute/generic_topN", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			copy(sel, baseSel)
+			_, _ = topNFuncCancelable(sel, 20, nil, func(a, b int) int {
+				if c := compareOrderedScalar(col[a], col[b], Desc); c != 0 {
+					return c
+				}
+				if a < b {
+					return -1
+				}
+				if a > b {
+					return 1
+				}
+				return 0
+			})
+		}
+	})
+	b.Run("execute/vecTopKSelectScalars", func(b *testing.B) {
+		var sc vecTopKScratch
+		copy(sel, baseSel)
+		_, _, _ = vecTopKSelectScalars(sel, col, Desc, 20, nil, &sc)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			copy(sel, baseSel)
+			_, _, _ = vecTopKSelectScalars(sel, col, Desc, 20, nil, &sc)
+		}
+	})
+	dwork := make([]orderedRowDesc, n)
+	b.Run("ordered_pages/generic_topN", func(b *testing.B) {
+		cmpFn := func(a, b orderedRowDesc) int {
+			if a.key < b.key {
+				return -1
+			}
+			if a.key > b.key {
+				return 1
+			}
+			if a.ordinal < b.ordinal {
+				return -1
+			}
+			if a.ordinal > b.ordinal {
+				return 1
+			}
+			return 0
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			copy(dwork, descs)
+			_, _ = topNFuncCancelable(dwork, 20, nil, cmpFn)
+		}
+	})
+	b.Run("ordered_pages/trimSingleIntDesc", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			copy(dwork, descs)
+			_, _, _ = trimSingleIntDesc(dwork, 20, true, nil)
+		}
+	})
+}

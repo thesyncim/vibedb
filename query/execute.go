@@ -45,6 +45,7 @@ type Workspace struct {
 	// Shared across short-lived mutation plans on this single-consumer workspace.
 	pointFilterDocs *store.Segment
 	orderedPages    *OrderedPages // installed only during a streamed ordered projection
+	topKScratch     vecTopKScratch
 
 	ctx execCtx
 
@@ -1926,14 +1927,25 @@ func (p *plan) runProjectionInto(dst *Result, ctx *execCtx, selected []int, w *W
 		}
 		if p.hasLimit && p.limit < len(selected) {
 			var err error
-			selected, err = topNFuncCancelable(selected, p.limit, w.cancel, func(a, b int) int {
-				if c := p.compareRows(ctx, a, b); c != 0 {
-					return c
+			var ok bool
+			if len(p.order) == 1 && len(selected) > 32 && p.limit > 0 && p.limit <= len(selected)/4 {
+				selected, ok, err = vecTopKSelectScalars(
+					selected, ctx.values[p.order[0].value], p.order[0].dir, p.limit, w.cancel, &w.topKScratch,
+				)
+				if err != nil {
+					return err
 				}
-				return cmp.Compare(a, b)
-			})
-			if err != nil {
-				return err
+			}
+			if !ok {
+				selected, err = topNFuncCancelable(selected, p.limit, w.cancel, func(a, b int) int {
+					if c := p.compareRows(ctx, a, b); c != 0 {
+						return c
+					}
+					return cmp.Compare(a, b)
+				})
+				if err != nil {
+					return err
+				}
 			}
 		} else {
 			slices.SortStableFunc(selected, func(a, b int) int {
