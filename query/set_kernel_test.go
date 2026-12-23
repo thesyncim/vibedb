@@ -171,7 +171,7 @@ func TestSetKernelArityAndMalformedInputsPublishNothing(t *testing.T) {
 	}
 
 	malformed := buildSetTestSpool(t, [][]string{{`1`}, {`2`}})
-	malformed.columns[0] = malformed.columns[0][:1]
+	malformed.columns[0].cells = malformed.columns[0].cells[:1]
 	if _, err := executor.execute(
 		setUnionAll, &one, &malformed, &frame, nil,
 	); !errors.Is(err, errSetInput) {
@@ -676,7 +676,7 @@ func buildSetTestSpoolColumns(
 			if err != nil {
 				t.Fatal(err)
 			}
-			spool.columns[column][row] = owned
+			spool.columns[column].cells[row] = owned
 		}
 	}
 	if spool.dataBytes() != spool.plannedData {
@@ -700,7 +700,7 @@ func setTestRows(spool *relationSpool) [][]string {
 	for row := 0; row < spool.rows; row++ {
 		rows[row] = make([]string, len(spool.columns))
 		for column := range spool.columns {
-			value := spool.columns[column][row]
+			value := spool.scalarAt(column, row)
 			if value.kind == kindNull && value.raw == nil {
 				rows[row][column] = setTestMissing
 				continue
@@ -753,7 +753,7 @@ func referenceSetRows(
 	key := func(relation *relationSpool, row int) string {
 		var encoded []byte
 		for column := range relation.columns {
-			encoded = appendGroupKey(encoded, relation.columns[column][row])
+			encoded = appendGroupKey(encoded, relation.scalarAt(column, row))
 		}
 		return string(encoded)
 	}
@@ -846,7 +846,7 @@ func rowsForSetRefs(
 func setTestRowsAt(spool *relationSpool, row int) []string {
 	result := make([]string, len(spool.columns))
 	for column := range spool.columns {
-		value := spool.columns[column][row]
+		value := spool.scalarAt(column, row)
 		if value.kind == kindNull && value.raw == nil {
 			result[column] = setTestMissing
 		} else {

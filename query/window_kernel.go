@@ -11,7 +11,6 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/filterterm"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // windowFunctionKind is independent of the SQL AST. Lowering supplies only
@@ -341,10 +340,10 @@ func measureWindowExecution(
 		return windowExecutionShape{}, errWindowInput
 	}
 	for column := range input.columns {
-		if len(input.columns[column]) != input.rows {
+		if len(input.columns[column].cells) != input.rows {
 			return windowExecutionShape{}, fmt.Errorf(
 				"%w: column %d has %d cells for %d rows",
-				errWindowInput, column, len(input.columns[column]), input.rows,
+				errWindowInput, column, len(input.columns[column].cells), input.rows,
 			)
 		}
 	}
@@ -403,11 +402,12 @@ func measureWindowExecution(
 				)
 			}
 			if function.hasFilter {
-				for row, value := range input.columns[function.filterColumn] {
+				for row := range input.columns[function.filterColumn].cells {
 					if err := cancellationCheckpoint(cancel, row); err != nil {
 						return windowExecutionShape{}, err
 					}
-					if value.kind != kindNull && value.kind != kindBool {
+					kind := input.kindAt(function.filterColumn, row)
+					if kind != kindNull && kind != kindBool {
 						return windowExecutionShape{}, fmt.Errorf(
 							"%w: FILTER row %d is not boolean", errWindowPlan, row,
 						)
@@ -468,16 +468,17 @@ func measureWindowExecution(
 			}
 			if function.kind != windowMin && function.kind != windowMax {
 				needsExact = true
-				for row, value := range input.columns[function.column] {
+				for row := range input.columns[function.column].cells {
 					if err := cancellationCheckpoint(cancel, row); err != nil {
 						return windowExecutionShape{}, err
 					}
-					if value.kind != kindNumber {
+					if input.kindAt(function.column, row) != kindNumber {
 						continue
 					}
+					num := input.rawAt(function.column, row)
 					sawNumber = true
-					maxNumberBytes = max(maxNumberBytes, len(value.num))
-					d := filterterm.ParseDecimal(value.num)
+					maxNumberBytes = max(maxNumberBytes, len(num))
+					d := filterterm.ParseDecimal(num)
 					if !d.Zero && !d.Weight.Wide {
 						weight := d.Weight.Compact
 						if weight < 0 {
@@ -526,20 +527,21 @@ func measureWindowExecution(
 		}
 		needsExact = true
 		needsNumberBuffers = true
-		orderColumn := input.columns[plan.order[0].column]
-		for row, value := range orderColumn {
+		orderCol := plan.order[0].column
+		for row := range input.columns[orderCol].cells {
 			if err := cancellationCheckpoint(cancel, row); err != nil {
 				return windowExecutionShape{}, err
 			}
-			if value.kind == kindNull {
+			kind := input.kindAt(orderCol, row)
+			if kind == kindNull {
 				continue
 			}
-			if value.kind != kindNumber {
+			if kind != kindNumber {
 				return windowExecutionShape{}, fmt.Errorf(
 					"%w: RANGE ORDER BY row %d is not numeric", errWindowPlan, row,
 				)
 			}
-			measureWindowNumber(value, &sawNumber, &maxNumberBytes, &maxCompactWeight)
+			measureWindowNumber(input.scalarAt(orderCol, row), &sawNumber, &maxNumberBytes, &maxCompactWeight)
 		}
 		if function.frame.start.kind == windowPreceding ||
 			function.frame.start.kind == windowFollowing {
@@ -968,8 +970,10 @@ func compareWindowRows(
 		if err := cancellationCheckpoint(cancel, at); err != nil {
 			return 0, err
 		}
-		if comparison := compareScalar(
-			input.columns[column][left], input.columns[column][right],
+		col := input.columns[column].cells
+		owner := input.colOwner(column)
+		if comparison := compareSpoolCells(
+			owner, col[left], owner, col[right],
 		); comparison != 0 {
 			return comparison, nil
 		}
@@ -978,13 +982,36 @@ func compareWindowRows(
 		if err := cancellationCheckpoint(cancel, at); err != nil {
 			return 0, err
 		}
-		if comparison := compareWindowOrderValues(
-			input.columns[key.column][left], input.columns[key.column][right], key,
+		col := input.columns[key.column].cells
+		owner := input.colOwner(key.column)
+		if comparison := compareWindowOrderCells(
+			owner, col[left], col[right], key,
 		); comparison != 0 {
 			return comparison, nil
 		}
 	}
 	return 0, cancellationError(cancel)
+}
+
+func compareWindowOrderCells(owner *relationSpool, left, right spoolCell, key windowOrderKey) int {
+	if (left.flags|right.flags)&spoolFlagExternal != 0 {
+		return compareWindowOrderValues(owner.scalarOf(left), owner.scalarOf(right), key)
+	}
+	lk, rk := left.kind(), right.kind()
+	if lk == kindNull || rk == kindNull {
+		if lk == rk {
+			return 0
+		}
+		if (lk == kindNull) == (key.nulls == windowNullsFirst) {
+			return -1
+		}
+		return 1
+	}
+	comparison := compareSpoolCells(owner, left, owner, right)
+	if key.descending {
+		return -comparison
+	}
+	return comparison
 }
 
 func compareWindowOrderValues(left, right scalar, key windowOrderKey) int {
@@ -1015,7 +1042,9 @@ func windowPartitionEqual(
 		if err := cancellationCheckpoint(cancel, at); err != nil {
 			return false, err
 		}
-		if compareScalar(input.columns[column][left], input.columns[column][right]) != 0 {
+		col := input.columns[column].cells
+		owner := input.colOwner(column)
+		if compareSpoolCells(owner, col[left], owner, col[right]) != 0 {
 			return false, nil
 		}
 	}
@@ -1032,9 +1061,9 @@ func windowPeers(
 		if err := cancellationCheckpoint(cancel, at); err != nil {
 			return false, err
 		}
-		if compareWindowOrderValues(
-			input.columns[key.column][left], input.columns[key.column][right], key,
-		) != 0 {
+		col := input.columns[key.column].cells
+		owner := input.colOwner(key.column)
+		if compareWindowOrderCells(owner, col[left], col[right], key) != 0 {
 			return false, nil
 		}
 	}
@@ -1115,37 +1144,48 @@ func (w *windowOutputWriter) alloc(need int) []byte {
 	return w.dst.allocGrowHint(need, w.initialCap, w.remainingBudget())
 }
 
+func (w *windowOutputWriter) allocSpan(need int) (slabID, off uint32, dst []byte) {
+	return w.dst.allocGrowHintSpan(need, w.initialCap, w.remainingBudget())
+}
+
 func (w *windowOutputWriter) put(column, row int, cell Cell) error {
 	s := w.dst
+	col := s.columns[column].cells
 	if cell.kind == TypeNull && cell.flag&cellMissing != 0 {
-		s.columns[column][row] = scalar{kind: kindNull}
+		col[row] = spoolMissingCell()
 		return nil
 	}
 	if len(cell.raw) == 0 {
 		switch cell.kind {
 		case TypeNull:
-			s.columns[column][row] = scalar{kind: kindNull}
+			col[row] = spoolMissingCell()
 			return nil
 		case TypeBool:
-			value, _ := cell.Bool()
-			s.columns[column][row] = scalar{kind: kindBool, bval: value}
+			sc := spoolCell{flags: uint8(kindBool), slabID: spoolSlabNone, ival: -1}
+			if value, _ := cell.Bool(); value {
+				sc.flags |= spoolFlagBoolTrue
+			}
+			col[row] = sc
 			return nil
 		case TypeNumber:
 			need := encodedCellJSONBytes(cell)
 			if err := w.reservePayload(int64(need)); err != nil {
 				return err
 			}
-			dst := w.alloc(need)
+			slabID, off, dst := w.allocSpan(need)
 			written := cell.AppendJSON(dst[:0])
 			if len(written) != need {
 				return s.sizingError(0)
 			}
-			raw := written[:need:need]
-			value := scalar{kind: kindNumber, num: raw, raw: raw}
+			sc := s.makeCell(kindNumber, need != 0, slabID, off, uint32(need))
 			if integer, ok := cell.Int64(); ok {
-				value.isInt, value.ival = true, integer
+				sc.flags |= spoolFlagIsInt
+				sc.ival = integer
+			} else if packed, ok := packCompactDecimal(written); ok {
+				sc.flags |= spoolFlagCompactDec
+				sc.ival = packed
 			}
-			s.columns[column][row] = value
+			col[row] = sc
 			return nil
 		case TypeString:
 			text, _ := cell.Text()
@@ -1166,30 +1206,27 @@ func (w *windowOutputWriter) put(column, row int, cell Cell) error {
 			if err := w.reservePayload(int64(totalNeed)); err != nil {
 				return err
 			}
-			raw := w.alloc(encoded)
+			slabID, off, raw := w.allocSpan(encoded)
 			if err := encodeJSONStringInto(raw, text, escaped, w.cancel); err != nil {
 				return err
 			}
+			sc := s.makeCell(kindString, len(raw) != 0, slabID, off, uint32(len(raw)))
 			if !escaped && len(raw) >= 2 {
-				s.columns[column][row] = scalar{
-					kind: kindString,
-					sval: byteview.String(raw[1 : len(raw)-1]),
-					raw:  raw,
-				}
+				sc.flags |= spoolFlagSameSval
+				col[row] = sc
 				return nil
 			}
-			decoded := w.alloc(len(text))
-			if err := copyStringCancelable(decoded, text, w.cancel); err != nil {
-				return err
+			if len(text) != 0 {
+				dSlab, dOff, decoded := w.allocSpan(len(text))
+				if err := copyStringCancelable(decoded, text, w.cancel); err != nil {
+					return err
+				}
+				sc.ival = s.addExtString(dSlab, dOff, uint32(len(decoded)))
 			}
-			s.columns[column][row] = scalar{
-				kind: kindString,
-				sval: byteview.String(decoded),
-				raw:  raw,
-			}
+			col[row] = sc
 			return nil
 		default:
-			s.columns[column][row] = scalar{kind: kindContainer}
+			col[row] = spoolCell{flags: uint8(kindContainer), slabID: spoolSlabNone, ival: -1}
 			return nil
 		}
 	}
@@ -1212,27 +1249,24 @@ func (w *windowOutputWriter) put(column, row int, cell Cell) error {
 		if err := w.reservePayload(int64(totalNeed)); err != nil {
 			return err
 		}
-		raw := w.alloc(len(cell.raw))
+		slabID, off, raw := w.allocSpan(len(cell.raw))
 		if err := copyBytesCancelable(raw, cell.raw, w.cancel); err != nil {
 			return err
 		}
+		sc := s.makeCell(kindString, len(raw) != 0, slabID, off, uint32(len(raw)))
 		if !needsDecoded {
-			s.columns[column][row] = scalar{
-				kind: kindString,
-				sval: byteview.String(raw[1 : len(raw)-1]),
-				raw:  raw,
-			}
+			sc.flags |= spoolFlagSameSval
+			col[row] = sc
 			return nil
 		}
-		decoded := w.alloc(len(text))
-		if err := copyStringCancelable(decoded, text, w.cancel); err != nil {
-			return err
+		if len(text) != 0 {
+			dSlab, dOff, decoded := w.allocSpan(len(text))
+			if err := copyStringCancelable(decoded, text, w.cancel); err != nil {
+				return err
+			}
+			sc.ival = s.addExtString(dSlab, dOff, uint32(len(decoded)))
 		}
-		s.columns[column][row] = scalar{
-			kind: kindString,
-			sval: byteview.String(decoded),
-			raw:  raw,
-		}
+		col[row] = sc
 		return nil
 	}
 
@@ -1240,24 +1274,31 @@ func (w *windowOutputWriter) put(column, row int, cell Cell) error {
 	if err := w.reservePayload(int64(need)); err != nil {
 		return err
 	}
-	raw := w.alloc(need)
+	slabID, off, raw := w.allocSpan(need)
 	if err := copyBytesCancelable(raw, cell.raw, w.cancel); err != nil {
 		return err
 	}
 	switch cell.kind {
 	case TypeNull:
-		s.columns[column][row] = scalar{kind: kindNull, raw: raw}
+		col[row] = s.makeCell(kindNull, need != 0, slabID, off, uint32(need))
 	case TypeBool:
-		value, _ := cell.Bool()
-		s.columns[column][row] = scalar{kind: kindBool, bval: value, raw: raw}
-	case TypeNumber:
-		value := scalar{kind: kindNumber, num: raw, raw: raw}
-		if integer, ok := cell.Int64(); ok {
-			value.isInt, value.ival = true, integer
+		sc := s.makeCell(kindBool, need != 0, slabID, off, uint32(need))
+		if value, _ := cell.Bool(); value {
+			sc.flags |= spoolFlagBoolTrue
 		}
-		s.columns[column][row] = value
+		col[row] = sc
+	case TypeNumber:
+		sc := s.makeCell(kindNumber, need != 0, slabID, off, uint32(need))
+		if integer, ok := cell.Int64(); ok {
+			sc.flags |= spoolFlagIsInt
+			sc.ival = integer
+		} else if packed, ok := packCompactDecimal(raw); ok {
+			sc.flags |= spoolFlagCompactDec
+			sc.ival = packed
+		}
+		col[row] = sc
 	default:
-		s.columns[column][row] = scalar{kind: kindContainer, raw: raw}
+		col[row] = s.makeCell(kindContainer, need != 0, slabID, off, uint32(need))
 	}
 	return nil
 }
@@ -1423,7 +1464,7 @@ func (e *windowExecutor) walkPartition(
 			}
 			cell := nullCell()
 			if ok {
-				cell = cellFromScalar(input.columns[function.column][e.order[start+target]])
+				cell = cellFromScalar(input.scalarAt(function.column, e.order[start+target]))
 			} else if function.hasDefault {
 				cell = cellFromScalar(function.defaultVal)
 			}
@@ -1462,7 +1503,7 @@ func (e *windowExecutor) walkPartition(
 			target, ok := windowValuePosition(function, selection, e.nonNull)
 			cell := nullCell()
 			if ok {
-				cell = cellFromScalar(input.columns[function.column][e.order[start+target]])
+				cell = cellFromScalar(input.scalarAt(function.column, e.order[start+target]))
 			}
 			if err := writer.put(outputColumn, e.order[start+position], cell); err != nil {
 				return err
@@ -1651,7 +1692,7 @@ func (e *windowExecutor) buildWindowNonNull(
 		if err := cancellationCheckpoint(cancel, position); err != nil {
 			return err
 		}
-		if input.columns[column][e.order[start+position]].kind != kindNull {
+		if input.kindAt(column, e.order[start+position]) != kindNull {
 			e.nonNull = append(e.nonNull, position)
 		}
 	}
@@ -1865,7 +1906,7 @@ func (e *windowExecutor) resolveWindowRangeBound(
 	}
 
 	key := order[0]
-	current := input.columns[key.column][e.order[partitionStart+position]]
+	current := input.scalarAt(key.column, e.order[partitionStart+position])
 	if current.kind == kindNull {
 		if start {
 			return e.groups[group], nil
@@ -1888,7 +1929,7 @@ func (e *windowExecutor) resolveWindowRangeBound(
 			return 0, err
 		}
 		middle := lo + (hi-lo)/2
-		candidate := input.columns[key.column][e.order[partitionStart+middle]]
+		candidate := input.scalarAt(key.column, e.order[partitionStart+middle])
 		comparison := 0
 		if wideTarget {
 			comparison, err = e.compareWideWindowRangeTarget(candidate, key, cancel)
@@ -2337,15 +2378,35 @@ func windowAggregateValue(
 	row int,
 ) (scalar, bool) {
 	if function.hasFilter {
-		filter := input.columns[function.filterColumn][row]
-		if filter.kind != kindBool || !filter.bval {
+		fc := input.columns[function.filterColumn].cells[row]
+		if fc.flags&spoolFlagExternal != 0 {
+			f := input.colOwner(function.filterColumn).extScalars[fc.rawOff]
+			if f.kind != kindBool || !f.bval {
+				return scalar{}, false
+			}
+		} else if fc.kind() != kindBool || !fc.bval() {
 			return scalar{}, false
 		}
 	}
 	if function.kind == windowCount && function.column < 0 {
 		return scalar{}, true
 	}
-	value := input.columns[function.column][row]
+	vc := input.columns[function.column].cells[row]
+	if vc.flags&spoolFlagExternal == 0 {
+		vk := vc.kind()
+		if vk == kindNull {
+			return scalar{}, false
+		}
+		if function.kind == windowMin || function.kind == windowMax {
+			if !function.order.accepts(vk) {
+				return scalar{}, false
+			}
+		} else if function.kind != windowCount && vk != kindNumber {
+			return scalar{}, false
+		}
+		return input.colOwner(function.column).scalarOf(vc), true
+	}
+	value := input.colOwner(function.column).extScalars[vc.rawOff]
 	if value.kind == kindNull {
 		return scalar{}, false
 	}
@@ -2402,7 +2463,7 @@ func (e *windowExecutor) findWindowDistinct(
 			if entry.hash == hash {
 				var existing scalar
 				if column >= 0 {
-					existing = input.columns[column][entry.row]
+					existing = input.scalarAt(column, entry.row)
 				}
 				if compareScalar(existing, value) == 0 {
 					return entry, true, nil
@@ -2491,7 +2552,7 @@ func (e *windowExecutor) removeWindowDistinct(
 	if function == windowSum || function == windowAvg {
 		var existing scalar
 		if column >= 0 {
-			existing = input.columns[column][entry.row]
+			existing = input.scalarAt(column, entry.row)
 		}
 		if err := e.subtractWindowNumber(existing); err != nil {
 			return err
@@ -3187,7 +3248,7 @@ func (e *windowExecutor) walkExtreme(
 			if value, include := windowAggregateValue(input, function, row); include {
 				for len(e.deque) > head {
 					lastPosition := e.deque[len(e.deque)-1]
-					last := input.columns[function.column][e.order[partitionStart+lastPosition]]
+					last := input.scalarAt(function.column, e.order[partitionStart+lastPosition])
 					comparison := compareWindowExtreme(function.order, last, value)
 					if function.kind == windowMax {
 						comparison = -comparison
@@ -3220,7 +3281,7 @@ func (e *windowExecutor) walkExtreme(
 				continue
 			}
 			row := e.order[partitionStart+position]
-			cell = cellFromScalar(input.columns[function.column][row])
+			cell = cellFromScalar(input.scalarAt(function.column, row))
 			break
 		}
 		if err := writer.put(outputColumn, e.order[partitionStart+position], cell); err != nil {
@@ -3303,7 +3364,7 @@ func (e *windowExecutor) walkExcludedExtreme(
 		cell := nullCell()
 		if best >= 0 {
 			row := e.order[partitionStart+best]
-			cell = cellFromScalar(input.columns[function.column][row])
+			cell = cellFromScalar(input.scalarAt(function.column, row))
 		}
 		if err := writer.put(outputColumn, e.order[partitionStart+position], cell); err != nil {
 			return err
@@ -3351,8 +3412,8 @@ func (e *windowExecutor) chooseWindowExtreme(
 	if right < 0 {
 		return left
 	}
-	leftValue := input.columns[function.column][e.order[partitionStart+left]]
-	rightValue := input.columns[function.column][e.order[partitionStart+right]]
+	leftValue := input.scalarAt(function.column, e.order[partitionStart+left])
+	rightValue := input.scalarAt(function.column, e.order[partitionStart+right])
 	comparison := compareWindowExtreme(function.order, leftValue, rightValue)
 	if function.kind == windowMax {
 		comparison = -comparison

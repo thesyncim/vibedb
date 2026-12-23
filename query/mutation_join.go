@@ -2,6 +2,7 @@ package query
 
 import (
 	"fmt"
+	"unsafe"
 
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -72,18 +73,22 @@ func (op *relationJoinOperand) materializeMutationTarget(src Source, cancel *Can
 		if err := cancellationCheckpoint(cancel, spool.rows); err != nil {
 			return err
 		}
-		if err := reserveSpoolBytes(frame, resource, &op.active, int64(scalarStructBytes)); err != nil {
+		if err := reserveSpoolBytes(frame, resource, &op.active, int64(unsafe.Sizeof(spoolCell{}))); err != nil {
 			return err
 		}
-		raw, err := spool.appendOwnedBytesGrow(doc, cancel, frame, resource, &op.active)
+		rawSlab, rawOff, raw, err := spool.appendOwnedBytesGrowSpan(doc, cancel, frame, resource, &op.active)
 		if err != nil {
 			return err
 		}
-		id, err := spool.appendOwnedBytesGrow(key, cancel, frame, resource, &op.active)
+		idSlab, idOff, id, err := spool.appendOwnedBytesGrowSpan(key, cancel, frame, resource, &op.active)
 		if err != nil {
 			return err
 		}
-		spool.columns[0] = append(spool.columns[0], scalar{kind: kindContainer, raw: raw, sval: byteview.String(id)})
+		sc := spool.makeCell(kindContainer, len(raw) != 0, rawSlab, rawOff, uint32(len(raw)))
+		if len(id) != 0 {
+			sc.ival = spool.addExtString(idSlab, idOff, uint32(len(id)))
+		}
+		spool.columns[0].cells = append(spool.columns[0].cells, sc)
 		spool.rows++
 		return nil
 	}

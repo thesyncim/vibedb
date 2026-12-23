@@ -111,7 +111,7 @@ func (ctx *execCtx) extractRelationValues(
 			return err
 		}
 		if root {
-			if ctx.values[column], err = spool.column(ordinal, w); err != nil {
+			if ctx.values[column], err = spool.columnInto(ctx.values[column], ordinal, w); err != nil {
 				return err
 			}
 			continue
@@ -184,7 +184,7 @@ func (ctx *execCtx) extractRelationNums(
 			return err
 		}
 		if root {
-			if ctx.nums[column].vals, err = spool.column(ordinal, w); err != nil {
+			if ctx.nums[column].vals, err = spool.columnInto(ctx.nums[column].vals, ordinal, w); err != nil {
 				return err
 			}
 			ctx.nums[column].denseInt = false
@@ -242,7 +242,7 @@ func appendRelationPathColumn(
 	pointer vibejson.CompiledPointer,
 	cancel *CancelFlag,
 ) ([]vibejson.RawValue, error) {
-	values, rows := spool.input(ordinal)
+	values, owner, rows := spool.input(ordinal)
 	dst = resize(dst, spool.rows)
 	for row := range dst {
 		if err := cancellationCheckpoint(cancel, row); err != nil {
@@ -255,19 +255,20 @@ func appendRelationPathColumn(
 				continue
 			}
 		}
-		value := &values[at]
-		if value.kind == kindNull {
-			if len(value.raw) == 0 {
+		value := values[at]
+		kind := value.kind()
+		raw := owner.rawOf(value)
+		if kind == kindNull {
+			if len(raw) == 0 {
 				dst[row] = vibejson.RawValue{}
 			} else {
 				// SQL outer extension is an explicit NULL. Propagate it
 				// through every suffix instead of turning null.field into a
 				// document-missing value.
-				dst[row] = vibejson.RawValue{Src: value.raw}
+				dst[row] = vibejson.RawValue{Src: raw}
 			}
 			continue
 		}
-		raw := value.raw
 		resolved, ok, err := pointer.GetRawTrusted(raw)
 		if err != nil {
 			return dst[:row], err
@@ -284,12 +285,14 @@ func appendRelationPathColumn(
 func (p *plan) unbindRelationRoots(ctx *execCtx) {
 	for column, path := range p.valuePaths {
 		if len(path.pointer.Tokens) == 1 && column < len(ctx.values) {
-			ctx.values[column] = nil
+			clear(ctx.values[column])
+			ctx.values[column] = ctx.values[column][:0]
 		}
 	}
 	for column, path := range p.numPaths {
 		if len(path.pointer.Tokens) == 1 && column < len(ctx.nums) {
-			ctx.nums[column].vals = nil
+			clear(ctx.nums[column].vals)
+			ctx.nums[column].vals = ctx.nums[column].vals[:0]
 			ctx.nums[column].denseInt = false
 		}
 	}

@@ -60,21 +60,21 @@ func TestRelationSpoolPublicationExactlyMatchesSizingPass(t *testing.T) {
 		string(large), "", "null", string(escapedRaw),
 	}
 	for column := range wantRaw {
-		if got := string(spool.columns[column][0].raw); got != wantRaw[column] {
+		if got := string(spool.scalarAt(column, 0).raw); got != wantRaw[column] {
 			t.Fatalf("column %d raw = %q, want %q", column, got, wantRaw[column])
 		}
 	}
-	if got := spool.columns[0][0].sval; got != "computed α" {
+	if got := spool.scalarAt(0, 0).sval; got != "computed α" {
 		t.Fatalf("computed string text = %q", got)
 	}
-	if got := spool.columns[1][0].sval; got != "line\n\"slash\\" {
+	if got := spool.scalarAt(1, 0).sval; got != "line\n\"slash\\" {
 		t.Fatalf("escaped computed string text = %q", got)
 	}
-	if got := spool.columns[7][0].sval; got != "raw\nstring" {
+	if got := spool.scalarAt(7, 0).sval; got != "raw\nstring" {
 		t.Fatalf("escaped raw string text = %q", got)
 	}
-	if spool.columns[5][0].raw != nil {
-		t.Fatalf("missing raw = %q, want nil", spool.columns[5][0].raw)
+	if spool.scalarAt(5, 0).raw != nil {
+		t.Fatalf("missing raw = %q, want nil", spool.scalarAt(5, 0).raw)
 	}
 }
 
@@ -117,10 +117,10 @@ func TestRelationSpoolSinglePassControlCharsEmptyAndTightBudget(t *testing.T) {
 		}
 		frame.intermediate.release(exactCharge)
 		wantRaw := `"\u0000\u0001\u001f\b\f\n\r\t\"\\"`
-		if got := string(spool.columns[0][0].raw); got != wantRaw {
+		if got := string(spool.scalarAt(0, 0).raw); got != wantRaw {
 			t.Fatalf("raw = %q, want %q", got, wantRaw)
 		}
-		if got := spool.columns[0][0].sval; got != text {
+		if got := spool.scalarAt(0, 0).sval; got != text {
 			t.Fatalf("sval = %q, want %q", got, text)
 		}
 		if spool.dataBytes() != spool.plannedData {
@@ -315,10 +315,10 @@ func TestSQLRelationSpoolPreservesExactOwnedValuesAndMissing(t *testing.T) {
 		}
 	}
 	d := stmt.derived()
-	if d.spool.columns[0][0].raw != nil {
-		t.Fatalf("missing output raw = %q, want nil missing marker", d.spool.columns[0][0].raw)
+	if d.spool.scalarAt(0, 0).raw != nil {
+		t.Fatalf("missing output raw = %q, want nil missing marker", d.spool.scalarAt(0, 0).raw)
 	}
-	if got := string(d.spool.columns[1][0].raw); got != "null" {
+	if got := string(d.spool.scalarAt(1, 0).raw); got != "null" {
 		t.Fatalf("explicit null raw = %q, want null", got)
 	}
 	text, ok := cursor.Cell(4).Text()
@@ -409,8 +409,8 @@ func TestSQLRelationSpoolStaleViewsInvalidateAndRecover(t *testing.T) {
 			spool.rows, spool.dataBytes(), exec.Result.RowCount)
 	}
 	for column := range spool.columns {
-		if len(spool.columns[column]) != 0 {
-			t.Fatalf("stale spool column %d retained %d rows", column, len(spool.columns[column]))
+		if len(spool.columns[column].cells) != 0 {
+			t.Fatalf("stale spool column %d retained %d rows", column, len(spool.columns[column].cells))
 		}
 	}
 
@@ -536,8 +536,8 @@ func TestRelationSpoolSinglePassHintBounds(t *testing.T) {
 		if spool.dataCapacity() > 4096 {
 			t.Fatalf("LIMIT 1 over-allocated data cap=%d (resultBytesUsed=%d)", spool.dataCapacity(), res.resultBytesUsed)
 		}
-		if cap(spool.columns[0]) > 4 {
-			t.Fatalf("LIMIT 1 over-allocated column cap=%d", cap(spool.columns[0]))
+		if cap(spool.columns[0].cells) > 4 {
+			t.Fatalf("LIMIT 1 over-allocated column cap=%d", cap(spool.columns[0].cells))
 		}
 	})
 
@@ -577,9 +577,9 @@ func TestRelationSpoolSinglePassHintBounds(t *testing.T) {
 		if spool.rows != 0 {
 			t.Fatalf("rows = %d, want 0", spool.rows)
 		}
-		if cap(spool.columns[0]) != 0 || spool.dataCapacity() != 0 {
+		if cap(spool.columns[0].cells) != 0 || spool.dataCapacity() != 0 {
 			t.Fatalf("0-row HAVING pre-allocated columns=%d data=%d, want 0/0",
-				cap(spool.columns[0]), spool.dataCapacity())
+				cap(spool.columns[0].cells), spool.dataCapacity())
 		}
 	})
 
@@ -667,7 +667,7 @@ func buildRelationSpoolForTest(t testing.TB, rows [][]string) relationSpool {
 			if err != nil {
 				t.Fatal(err)
 			}
-			spool.columns[column][row] = value
+			spool.columns[column].cells[row] = value
 		}
 	}
 	return spool
@@ -799,23 +799,23 @@ func TestRelationSpoolSlabArenaGrowthOversizedAndExactBudget(t *testing.T) {
 	}
 
 	for i := range rowCount {
-		if got := spool.columns[0][i]; got.kind != kindNumber || !got.isInt || got.ival != int64(i) {
+		if got := spool.scalarAt(0, i); got.kind != kindNumber || !got.isInt || got.ival != int64(i) {
 			t.Fatalf("row %d col 0 = %+v, want int %d", i, got, i)
 		}
-		if got := spool.columns[1][i]; got.kind != kindString || got.sval != wantBody[i] {
+		if got := spool.scalarAt(1, i); got.kind != kindString || got.sval != wantBody[i] {
 			t.Fatalf("row %d col 1 mismatch: len=%d want=%d", i, len(got.sval), len(wantBody[i]))
 		}
 		switch i % 4 {
 		case 0, 1:
-			if got := spool.columns[2][i]; got.kind != kindString || got.sval != wantNote[i] {
+			if got := spool.scalarAt(2, i); got.kind != kindString || got.sval != wantNote[i] {
 				t.Fatalf("row %d col 2 = %q, want %q", i, got.sval, wantNote[i])
 			}
 		case 2:
-			if got := spool.columns[2][i]; got.kind != kindNull || string(got.raw) != "null" {
+			if got := spool.scalarAt(2, i); got.kind != kindNull || string(got.raw) != "null" {
 				t.Fatalf("row %d col 2 explicit null = %+v", i, got)
 			}
 		case 3:
-			if got := spool.columns[2][i]; got.kind != kindNull || got.raw != nil {
+			if got := spool.scalarAt(2, i); got.kind != kindNull || got.raw != nil {
 				t.Fatalf("row %d col 2 missing null = %+v", i, got)
 			}
 		}
@@ -888,7 +888,7 @@ func TestRelationSpoolSlabResetReuseZeroAliasingAndZeroWarmAllocs(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := spool.columns[1][100].sval; len(got) != relationSpoolMaxSlabBytes+1024 || got[0] != 'A' {
+	if got := spool.scalarAt(1, 100).sval; len(got) != relationSpoolMaxSlabBytes+1024 || got[0] != 'A' {
 		t.Fatalf("pass A oversized cell mismatch")
 	}
 	frame.intermediate.release(chargeA)
@@ -899,11 +899,11 @@ func TestRelationSpoolSlabResetReuseZeroAliasingAndZeroWarmAllocs(t *testing.T) 
 		t.Fatal(err)
 	}
 	for i := range 450 {
-		s0 := spool.columns[0][i].sval
+		s0 := spool.scalarAt(0, i).sval
 		if len(s0) == 0 || s0[0] != 'B' || strings.ContainsRune(s0, 'A') {
 			t.Fatalf("pass B row %d col 0 corrupted: %q", i, s0)
 		}
-		s1 := spool.columns[1][i].sval
+		s1 := spool.scalarAt(1, i).sval
 		if len(s1) == 0 || s1[0] != 'B' || strings.ContainsRune(s1, 'A') {
 			t.Fatalf("pass B row %d col 1 corrupted (len=%d)", i, len(s1))
 		}
@@ -935,7 +935,7 @@ func TestRelationSpoolSlabResetReuseZeroAliasingAndZeroWarmAllocs(t *testing.T) 
 	if err != nil {
 		t.Fatalf("materialize after release: %v", err)
 	}
-	if spool.rows != 450 || spool.columns[1][400].sval[0] != 'B' {
+	if spool.rows != 450 || spool.scalarAt(1, 400).sval[0] != 'B' {
 		t.Fatalf("post-release content mismatch")
 	}
 	frame.intermediate.release(chargeAfter)
@@ -1107,11 +1107,11 @@ func TestRelationSpoolWindowGrowMultiSlabAndExactBudget(t *testing.T) {
 	if got := relationSpoolRetainedBytes(rowCount, 1, int64(exec.result.dataBytes())); exactCharge != got {
 		t.Fatalf("window charge = %d, want %d", exactCharge, got)
 	}
-	if exec.result.columns[0][0].kind != kindNull {
-		t.Fatalf("row 0 LAG = %+v, want NULL", exec.result.columns[0][0])
+	if exec.result.kindAt(0, 0) != kindNull {
+		t.Fatalf("row 0 LAG = %+v, want NULL", exec.result.scalarAt(0, 0))
 	}
 	for i := 1; i < rowCount; i++ {
-		if got, want := exec.result.columns[0][i].sval, input.columns[1][i-1].sval; got != want {
+		if got, want := exec.result.scalarAt(0, i).sval, input.scalarAt(1, i-1).sval; got != want {
 			t.Fatalf("row %d LAG sval mismatch: len=%d want=%d", i, len(got), len(want))
 		}
 	}

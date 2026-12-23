@@ -124,7 +124,7 @@ func TestRecursiveCTEUnionDistinctExactIdentityAndOwnedSnapshot(t *testing.T) {
 	})
 	// The first NULL is the engine's missing marker. DISTINCT must treat it as
 	// not distinct from explicit NULL while preserving the first spelling.
-	input.columns[0][3] = scalar{kind: kindNull}
+	input.columns[0].cells[3] = spoolMissingCell()
 	descriptor := prepareRecursiveEchoDescriptor(
 		t, RecursiveUnionDistinct, RecursiveCTEReferenceLocal,
 	)
