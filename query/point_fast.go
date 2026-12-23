@@ -5,6 +5,7 @@ import (
 	"strconv"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -93,6 +94,141 @@ func compileDirectPointProgram(s *Statement, dst *directPointProgram) bool {
 // projection program (SELECT col1[, col2...] FROM tbl WHERE keyCol = ?).
 func (s *Statement) IsDirectPoint() bool {
 	return s != nil && s.hasDirectPoint
+}
+
+// DirectPointSpec returns the equality key, placeholder ordinal, and projected
+// column names of a compiled direct point SELECT.
+func (s *Statement) DirectPointSpec() (whereKey string, whereParam int, projKeys []string, ok bool) {
+	if s == nil || !s.hasDirectPoint {
+		return "", 0, nil, false
+	}
+	p := &s.directPoint
+	return p.whereKey, p.whereParam, p.projKeys[:p.colCount], true
+}
+
+// FillDirectPointValues populates Exec.Result directly from typed scalar values
+// decoded from a compact primary leaf without rendering or re-parsing JSON.
+func (s *Statement) FillDirectPointValues(
+	e *Exec,
+	whereVal durable.PointFieldValue,
+	vals []durable.PointFieldValue,
+	args []any,
+) (Cursor, bool, error) {
+	if s == nil || !s.hasDirectPoint || e == nil || e.Result.rootIntermediateActive {
+		return Cursor{}, false, nil
+	}
+	if e.Options.Cancel != nil && e.Options.Cancel.Canceled() {
+		return Cursor{}, false, nil
+	}
+	prog := &s.directPoint
+	if len(args) != s.params || len(vals) < prog.colCount {
+		return Cursor{}, false, nil
+	}
+	// Verify exact typed equality on whereVal against args[whereParam].
+	var argOK bool
+	switch v := args[prog.whereParam].(type) {
+	case int64:
+		argOK = prog.paramType == ParameterTypeUnspecified &&
+			whereVal.Kind == durable.PointFieldInt64 && whereVal.IntVal == v
+	case *int64:
+		argOK = v != nil && prog.paramType == ParameterTypeUnspecified &&
+			whereVal.Kind == durable.PointFieldInt64 && whereVal.IntVal == *v
+	case string:
+		argOK = (prog.paramType == ParameterTypeUnspecified || prog.paramType == ParameterTypeText ||
+			prog.paramType == ParameterTypeVarchar || prog.paramType == ParameterTypeName || prog.paramType == ParameterTypeBPChar) &&
+			whereVal.Kind == durable.PointFieldString && byteview.String(whereVal.Text) == v
+	case *string:
+		argOK = v != nil && (prog.paramType == ParameterTypeUnspecified || prog.paramType == ParameterTypeText ||
+			prog.paramType == ParameterTypeVarchar || prog.paramType == ParameterTypeName || prog.paramType == ParameterTypeBPChar) &&
+			whereVal.Kind == durable.PointFieldString && byteview.String(whereVal.Text) == *v
+	case bool:
+		argOK = (prog.paramType == ParameterTypeUnspecified || prog.paramType == ParameterTypeBool) &&
+			whereVal.Kind == durable.PointFieldBool && whereVal.BoolVal == v
+	case *bool:
+		argOK = v != nil && (prog.paramType == ParameterTypeUnspecified || prog.paramType == ParameterTypeBool) &&
+			whereVal.Kind == durable.PointFieldBool && whereVal.BoolVal == *v
+	default:
+		return Cursor{}, false, nil
+	}
+	if !argOK {
+		return Cursor{}, false, nil
+	}
+
+	resultRows, resultBytes, limitErr := normalizeResultBudget(e.Options)
+	if limitErr != nil {
+		return Cursor{}, true, limitErr
+	}
+	if resultRows >= 0 && resultRows < 1 {
+		return Cursor{}, false, nil
+	}
+	nCols := prog.colCount
+	if resultBytes >= 0 {
+		var used int64
+		for i := 0; i < nCols; i++ {
+			switch vals[i].Kind {
+			case durable.PointFieldString:
+				used += int64(len(vals[i].Raw)) + int64(len(vals[i].Text))
+			case durable.PointFieldInt64:
+				if len(vals[i].Raw) != 0 {
+					used += int64(len(vals[i].Raw))
+				} else {
+					used += 20
+				}
+			default:
+				used += int64(len(nullBytes))
+			}
+		}
+		if used > resultBytes {
+			return Cursor{}, false, nil
+		}
+	}
+
+	clearExecBorrowedViews(e)
+	res := &e.Result
+	res.borrowed = resultBorrow{}
+	res.beginResultBudget(resultRows, resultBytes)
+	if cap(res.Columns) < nCols {
+		res.Columns = make([]ResultColumn, nCols)
+	} else {
+		res.Columns = res.Columns[:nCols]
+	}
+	for i := 0; i < nCols; i++ {
+		col := &res.Columns[i]
+		col.Header = prog.projHeaders[i]
+		if cap(col.Cells) < 1 {
+			col.Cells = make([]Cell, 1)
+		} else {
+			col.Cells = col.Cells[:1]
+		}
+		val := vals[i]
+		switch val.Kind {
+		case durable.PointFieldInt64:
+			col.Cells[0] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(val.IntVal), raw: val.Raw}
+		case durable.PointFieldString:
+			col.Cells[0] = Cell{kind: TypeString, text: byteview.String(val.Text), raw: val.Raw}
+		case durable.PointFieldBool:
+			if val.BoolVal {
+				col.Cells[0] = Cell{kind: TypeBool, flag: cellTrue, raw: trueBytes}
+			} else {
+				col.Cells[0] = Cell{kind: TypeBool, raw: falseBytes}
+			}
+		case durable.PointFieldNull:
+			col.Cells[0] = Cell{kind: TypeNull, raw: nullBytes}
+		case durable.PointFieldMissing:
+			col.Cells[0] = Cell{kind: TypeNull, flag: cellMissing, raw: nullBytes}
+		default:
+			return Cursor{}, false, nil
+		}
+	}
+	res.RowCount = 1
+	e.Stats = ExecStats{
+		Workers:       1,
+		RowsTotal:     1,
+		RowsScanned:   1,
+		CandidateRows: 1,
+		PeakBatchRows: 1,
+	}
+	return s.cursor(res), true, nil
 }
 
 // RunDirectPointRaw executes a compiled direct point SELECT directly against
