@@ -1634,6 +1634,10 @@ func (j *statementRelationJoin) runWithINLJ(
 		j.lastProbes[i] = probes
 
 		if leftSlot >= 0 && leftSlot != target && !j.keepPairs {
+			if err := j.spools[target].detachOwner(&j.spools[leftSlot], parent.Options.Cancel, frame, &j.activeBytes[target]); err != nil {
+				j.releaseExecution(frame)
+				return Source{}, err
+			}
 			frame.intermediate.release(j.activeBytes[leftSlot])
 			j.activeBytes[leftSlot] = 0
 			j.spools[leftSlot].reset()

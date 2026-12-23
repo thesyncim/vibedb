@@ -37,22 +37,25 @@ type statementRelationJoin struct {
 	activeBytes [2]int64
 	final       *relationSpool
 
-	buckets      []int32
-	next         []int32
-	hashes       []uint64
-	buildI64     []int64
-	buildIntOnly bool
-	matched      []uint32
-	keepPairs    bool // the stage leaves its result as pairs, see joinedPairs
-	pairLeft     []int32
-	pairRight    []int32
-	keyKinds     []uint8
-	probeKeys    []scalar
-	probeText    []byte
-	epoch        uint32
-	seed         maphash.Seed
-	intSeed      uint64
-	seeded       bool
+	buckets        []int32
+	next           []int32
+	hashes         []uint64
+	buildI64       []int64
+	swissCtrl      []byte
+	swissSlots     []int32
+	swissGroupMask uint64
+	buildIntOnly   bool
+	matched        []uint32
+	keepPairs      bool // the stage leaves its result as pairs, see joinedPairs
+	pairLeft       []int32
+	pairRight      []int32
+	keyKinds       []uint8
+	probeKeys      []scalar
+	probeText      []byte
+	epoch          uint32
+	seed           maphash.Seed
+	intSeed        uint64
+	seeded         bool
 
 	leftText    []byte
 	rightText   []byte
@@ -867,6 +870,32 @@ var relationJoinEmpty16 = [16]int32{
 	relationJoinEmpty, relationJoinEmpty, relationJoinEmpty, relationJoinEmpty,
 }
 
+var relationJoinSwissEmpty16 = [16]byte{
+	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
+	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
+	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
+	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
+}
+
+func fillRelationJoinSwissEmpty(ctrl []byte) {
+	i := 0
+	for ; i+16 <= len(ctrl); i += 16 {
+		copy(ctrl[i:i+16], relationJoinSwissEmpty16[:])
+	}
+	for ; i < len(ctrl); i++ {
+		ctrl[i] = swissCtrlEmpty
+	}
+}
+
+func (j *statementRelationJoin) ensureBuckets(bucketCount int) {
+	if cap(j.buckets) < bucketCount {
+		j.buckets = make([]int32, bucketCount)
+	} else {
+		j.buckets = j.buckets[:bucketCount]
+	}
+	fillRelationJoinBucketsEmpty(j.buckets)
+}
+
 func fillRelationJoinBucketsEmpty(buckets []int32) {
 	i := 0
 	for ; i+16 <= len(buckets); i += 16 {
@@ -1006,10 +1035,17 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 		if err != nil {
 			return 0, err
 		}
+		dirBytes := saturatedProduct(int64(bucketCount), int64(unsafe.Sizeof(int32(0))))
+		if len(stage.keys) == 1 {
+			swissSlots := swissGroupCountForCapHint(buildRows) * swissGroupWidth
+			swissBytes := saturatedProduct(int64(swissSlots), int64(unsafe.Sizeof(int32(0))+1))
+			if swissBytes > dirBytes {
+				dirBytes = swissBytes
+			}
+		}
 		base = saturatedBytes(base,
 			saturatedProduct(int64(buildRows), int64(unsafe.Sizeof(uint64(0))+unsafe.Sizeof(int32(0)))))
-		base = saturatedBytes(base,
-			saturatedProduct(int64(bucketCount), int64(unsafe.Sizeof(int32(0)))))
+		base = saturatedBytes(base, dirBytes)
 		if limit >= 0 && base > limit {
 			return 0, &JoinPairBudgetError{Bytes: base, Limit: limit}
 		}
@@ -1024,17 +1060,12 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 			j.seeded = true
 		}
 		j.next = resize(j.next, buildRows)
-		if cap(j.buckets) < bucketCount {
-			j.buckets = make([]int32, bucketCount)
-		} else {
-			j.buckets = j.buckets[:bucketCount]
-		}
-		fillRelationJoinBucketsEmpty(j.buckets)
 		mask := uint64(bucketCount - 1)
 
 		// Single-key exact-int64 fast build: stores compact 8B/row int64 keys
-		// directly in j.buildI64 (replacing j.hashes with zero extra memory)
-		// and seamlessly bails out to the general hash builder if any non-int64
+		// directly in j.buildI64 and indexes distinct keys with a 16-way SIMD
+		// SwissTable (duplicate rows chain via j.next in ascending row order).
+		// Seamlessly bails out to the general bucket builder if any non-int64
 		// value appears.
 		builtFastInt := false
 		if len(stage.keys) == 1 {
@@ -1100,19 +1131,60 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 				break
 			}
 			if allInt {
+				groups := swissGroupCountForCapHint(buildRows)
+				slotCount := groups * swissGroupWidth
+				j.swissGroupMask = uint64(groups - 1)
+				if cap(j.swissCtrl) < slotCount {
+					j.swissCtrl = make([]byte, slotCount)
+				} else {
+					j.swissCtrl = j.swissCtrl[:slotCount]
+				}
+				if cap(j.swissSlots) < slotCount {
+					j.swissSlots = make([]int32, slotCount)
+				} else {
+					j.swissSlots = j.swissSlots[:slotCount]
+				}
+				fillRelationJoinSwissEmpty(j.swissCtrl)
+				ctrl := j.swissCtrl
+				slots := j.swissSlots
+				buildI64 := j.buildI64
+				nextChain := j.next
 				intSeed := j.intSeed
+				groupMask := j.swissGroupMask
 				for row := buildRows - 1; row >= 0; row-- {
-					if j.next[row] == relationJoinEmpty {
+					if nextChain[row] == relationJoinEmpty {
 						continue
 					}
-					slot := mixGroupInt64(intSeed, j.buildI64[row]) & mask
-					j.next[row] = j.buckets[slot]
-					j.buckets[slot] = int32(row)
+					key := buildI64[row]
+					h := swissHashInt64(key, intSeed)
+					h2 := byte(h & 0x7f)
+					for g := (h >> 7) & groupMask; ; g = (g + 1) & groupMask {
+						base := g * swissGroupWidth
+						grp := (*[16]byte)(ctrl[base:])
+						for match := swissMatchH2(grp, h2); match != 0; match &= match - 1 {
+							slot := base + uint64(bits.TrailingZeros16(match))
+							head := slots[slot]
+							if buildI64[head] == key {
+								nextChain[row] = head
+								slots[slot] = int32(row)
+								goto swissInserted
+							}
+						}
+						if empty := swissMatchEmpty(grp); empty != 0 {
+							slot := base + uint64(bits.TrailingZeros16(empty))
+							ctrl[slot] = h2
+							nextChain[row] = relationJoinEmpty
+							slots[slot] = int32(row)
+							goto swissInserted
+						}
+					}
+				swissInserted:
 				}
 				j.buildIntOnly = true
 				builtFastInt = true
 			} else {
 				// Backfill hashes for [0, bailAt) and continue general build from bailAt.
+				j.ensureBuckets(bucketCount)
 				j.hashes = resize(j.hashes, buildRows)
 				for prev := 0; prev < bailAt; prev++ {
 					if j.next[prev] == relationJoinEmpty {
@@ -1154,6 +1226,7 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 		}
 
 		if !builtFastInt {
+			j.ensureBuckets(bucketCount)
 			j.hashes = resize(j.hashes, buildRows)
 			for row := 0; row < buildRows; row++ {
 				if err := cancellationCheckpoint(cancel, row); err != nil {
@@ -1789,9 +1862,6 @@ func (j *statementRelationJoin) walkStage(
 				probeCol = right.columns[probePath.column].cells
 				probeOwner = right.colOwner(probePath.column)
 			}
-			intSeed := j.intSeed
-			buildI64 := j.buildI64
-			buckets := j.buckets
 			nextChain := j.next
 			for rrow := 0; rrow < right.rows; rrow++ {
 				if cancel != nil {
@@ -1843,10 +1913,25 @@ func (j *statementRelationJoin) walkStage(
 						probeKey, keyOK = scalarExactInt64(val)
 					}
 					if keyOK {
-						for at := buckets[mixGroupInt64(intSeed, probeKey)&mask]; at != relationJoinEmpty; at = nextChain[at] {
-							if buildI64[at] != probeKey {
-								continue
+						h := swissHashInt64(probeKey, j.intSeed)
+						h2 := byte(h & 0x7f)
+						head := int32(relationJoinEmpty)
+						for g := (h >> 7) & j.swissGroupMask; ; g = (g + 1) & j.swissGroupMask {
+							base := g * swissGroupWidth
+							grp := (*[16]byte)(j.swissCtrl[base:])
+							for match := swissMatchH2(grp, h2); match != 0; match &= match - 1 {
+								cand := j.swissSlots[base+uint64(bits.TrailingZeros16(match))]
+								if j.buildI64[cand] == probeKey {
+									head = cand
+									goto foundRightSwiss
+								}
 							}
+							if swissMatchEmpty(grp) != 0 {
+								break
+							}
+						}
+					foundRightSwiss:
+						for at := head; at != relationJoinEmpty; at = nextChain[at] {
 							if hasResidual {
 								ok, err := evalResidual(int(at), rrow)
 								if err != nil {
@@ -1947,7 +2032,6 @@ func (j *statementRelationJoin) walkStage(
 			}
 		}
 	} else if j.buildIntOnly {
-		mask := uint64(len(j.buckets) - 1)
 		probePath := stage.keys[0].left
 		var probeCol []spoolCell
 		var probeOwner *relationSpool
@@ -1956,9 +2040,6 @@ func (j *statementRelationJoin) walkStage(
 			probeCol = left.columns[probePath.column].cells
 			probeOwner = left.colOwner(probePath.column)
 		}
-		intSeed := j.intSeed
-		buildI64 := j.buildI64
-		buckets := j.buckets
 		nextChain := j.next
 		isFull := stage.ref.Join == sqlast.JoinFull
 		emitUnmatchedLeft := stage.ref.Join == sqlast.JoinLeft || isFull
@@ -1970,7 +2051,23 @@ func (j *statementRelationJoin) walkStage(
 			}
 			var val scalar
 			if useRoot {
-				val = probeOwner.scalarOf(probeCol[lrow])
+				c := probeCol[lrow]
+				if c.flags&spoolFlagExternal == 0 {
+					switch c.kind() {
+					case kindNull:
+						val = scalar{kind: kindNull}
+					case kindNumber:
+						if c.isInt() {
+							val = scalar{kind: kindNumber, isInt: true, ival: c.ival}
+						} else {
+							val = probeOwner.scalarOf(c)
+						}
+					default:
+						val = probeOwner.scalarOf(c)
+					}
+				} else {
+					val = probeOwner.scalarOf(c)
+				}
 			} else {
 				j.leftText = j.leftText[:0]
 				var err error
@@ -1996,10 +2093,25 @@ func (j *statementRelationJoin) walkStage(
 					probeKey, keyOK = scalarExactInt64(val)
 				}
 				if keyOK {
-					for at := buckets[mixGroupInt64(intSeed, probeKey)&mask]; at != relationJoinEmpty; at = nextChain[at] {
-						if buildI64[at] != probeKey {
-							continue
+					h := swissHashInt64(probeKey, j.intSeed)
+					h2 := byte(h & 0x7f)
+					head := int32(relationJoinEmpty)
+					for g := (h >> 7) & j.swissGroupMask; ; g = (g + 1) & j.swissGroupMask {
+						base := g * swissGroupWidth
+						grp := (*[16]byte)(j.swissCtrl[base:])
+						for match := swissMatchH2(grp, h2); match != 0; match &= match - 1 {
+							cand := j.swissSlots[base+uint64(bits.TrailingZeros16(match))]
+							if j.buildI64[cand] == probeKey {
+								head = cand
+								goto foundLeftSwiss
+							}
 						}
+						if swissMatchEmpty(grp) != 0 {
+							break
+						}
+					}
+				foundLeftSwiss:
+					for at := head; at != relationJoinEmpty; at = nextChain[at] {
 						if hasResidual {
 							ok, err := evalResidual(lrow, int(at))
 							if err != nil {
@@ -2645,6 +2757,9 @@ func (j *statementRelationJoin) resetTransientBuffers() {
 	j.next = resetOrDropSlice(j.next, int32Bytes)
 	j.hashes = resetOrDropSlice(j.hashes, uint64Bytes)
 	j.buildI64 = resetOrDropSlice(j.buildI64, int64Bytes)
+	j.swissCtrl = resetOrDropSlice(j.swissCtrl, 1)
+	j.swissSlots = resetOrDropSlice(j.swissSlots, int32Bytes)
+	j.swissGroupMask = 0
 	j.buildIntOnly = false
 	if int64(cap(j.matched))*uint32Bytes > maxRetainedOperatorSlabBytes {
 		j.matched = nil

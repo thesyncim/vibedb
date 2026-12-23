@@ -231,6 +231,35 @@ func (s *relationSpool) cellFromOwnedScalar(v scalar) spoolCell {
 	return s.setExternal(v)
 }
 
+// detachOwner copies any cells in s that still reference old into s's own
+// slabs before old is reset during multi-stage join ping-pong.
+func (s *relationSpool) detachOwner(old *relationSpool, cancel *CancelFlag, frame *statementFrame, charge *int64) error {
+	for col := range s.columns {
+		if s.columns[col].owner != old {
+			continue
+		}
+		cells := s.columns[col].cells
+		for row, c := range cells {
+			if c.flags&spoolFlagExternal == 0 && (c.slabID == spoolSlabNone || c.slabID == spoolSlabNullBytes || c.rawLen == 0) && !(c.kind() == kindString && c.ival >= 0) {
+				continue
+			}
+			var sc scalar
+			if c.flags&spoolFlagExternal != 0 {
+				sc = old.extScalars[c.rawOff]
+			} else {
+				sc = old.scalarOf(c)
+			}
+			owned, err := s.ownCellGrow(cellFromScalar(sc), cancel, frame, "relation spool detach", charge)
+			if err != nil {
+				return err
+			}
+			cells[row] = owned
+		}
+		s.columns[col].owner = nil
+	}
+	return nil
+}
+
 var compactDecPow10 = [16]int64{
 	1,
 	10,
