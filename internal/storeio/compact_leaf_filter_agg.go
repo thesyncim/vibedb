@@ -994,6 +994,56 @@ func aggStreamOnChunk(
 						}
 						return aggAddInt(acc, mx, sp.Op)
 					}
+				case LeafAggSumInt:
+					if st.width == 8 || st.width == 16 {
+						fBase := int64(binary.LittleEndian.Uint64(st.data))
+						var sumD uint64
+						if st.width == 8 {
+							sumD, _, _ = sumMinMaxPacked8SIMD(st.data[8:], st.count)
+						} else {
+							sumD, _, _ = sumMinMaxPacked16SIMD(st.data[8:], st.count)
+						}
+						if sumD > math.MaxInt64 {
+							return false
+						}
+						cur := int64(0)
+						if acc.HasValue {
+							cur = acc.IntVal
+						}
+						baseTotal, ok := checkedMulAddInt64(cur, fBase, st.count)
+						if !ok {
+							return false
+						}
+						total, ok := checkedAddInt64(baseTotal, int64(sumD))
+						if !ok {
+							return false
+						}
+						acc.HasValue = true
+						acc.IntVal = total
+						return true
+					}
+				}
+			}
+		case compactStreamDictionary:
+			if sp.Op == LeafAggCount && st.width == 1 && st.dictCount == 2 {
+				e0, ok0 := st.dictionaryEntry(0)
+				e1, ok1 := st.dictionaryEntry(1)
+				if ok0 && ok1 {
+					n0 := bytes.Equal(e0, []byte("null"))
+					n1 := bytes.Equal(e1, []byte("null"))
+					switch {
+					case !n0 && !n1:
+						acc.Count += int64(st.count)
+					case n0 && n1:
+					default:
+						ones := int64(popcountBytesMasked(st.data, st.count))
+						if n0 {
+							acc.Count += ones
+						} else {
+							acc.Count += int64(st.count) - ones
+						}
+					}
+					return true
 				}
 			}
 		case compactStreamStructural:
@@ -1131,6 +1181,44 @@ func aggStreamOnChunk(
 				}
 				return true
 			}
+		}
+	}
+
+	// Fast 1-bit dictionary COUNT via word-wide POPCNT (zero row-by-row bit extraction!).
+	if sp.Op == LeafAggCount && st.kind == compactStreamDictionary && st.width == 1 && st.dictCount == 2 && (base&63) == 0 {
+		e0, ok0 := st.dictionaryEntry(0)
+		e1, ok1 := st.dictionaryEntry(1)
+		if ok0 && ok1 {
+			n0 := bytes.Equal(e0, []byte("null"))
+			n1 := bytes.Equal(e1, []byte("null"))
+			switch {
+			case !n0 && !n1:
+				acc.Count += int64(surv)
+			case n0 && n1:
+			default:
+				aw := mask.activeWords()
+				baseByte := base >> 3
+				for wi := range aw {
+					w := mask.words[wi]
+					if w == 0 {
+						continue
+					}
+					off := baseByte + wi*8
+					var dw uint64
+					if off+8 <= len(st.data) {
+						dw = binary.LittleEndian.Uint64(st.data[off : off+8])
+					} else {
+						for b := 0; off+b < len(st.data) && b < 8; b++ {
+							dw |= uint64(st.data[off+b]) << uint(b*8)
+						}
+					}
+					if !n0 {
+						dw = ^dw
+					}
+					acc.Count += int64(bits.OnesCount64(w & dw))
+				}
+			}
+			return true
 		}
 	}
 
@@ -1340,4 +1428,18 @@ func parseDecimalAtScale(raw []byte, targetScale uint8) (int64, bool) {
 		return -int64(mant), true
 	}
 	return int64(mant), true
+}
+
+func popcountBytesMasked(data []byte, bitCount int) uint64 {
+	if bitCount <= 0 {
+		return 0
+	}
+	fullBytes := bitCount >> 3
+	remBits := bitCount & 7
+	total := popcountBytesSIMD(data[:fullBytes])
+	if remBits != 0 && fullBytes < len(data) {
+		m := byte((1 << uint(remBits)) - 1)
+		total += uint64(bits.OnesCount8(data[fullBytes] & m))
+	}
+	return total
 }
