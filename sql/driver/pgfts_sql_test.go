@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPGFTSSQLAndGINIndexEndToEnd(t *testing.T) {
@@ -334,4 +335,195 @@ func TestPGFTSBP128LiveParityAndInvalidation(t *testing.T) {
 	if err := db.QueryRow(`SELECT COUNT(*) FROM docs_idx WHERE tsv @@ to_tsquery('english', 'consensus & raft')`).Scan(&afterTrunc); err != nil || afterTrunc != 0 {
 		t.Fatalf("after truncate count=%d err=%v", afterTrunc, err)
 	}
+}
+
+func TestPGFTSDeferredFlushCrashRecoveryParity(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "pgfts_crash.vdb")
+
+	openDB := func() *sql.DB {
+		db, err := sql.Open("vibedb", dbPath)
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		return db
+	}
+	db := openDB()
+
+	if _, err := db.Exec(`CREATE TABLE items (
+		id BIGINT PRIMARY KEY,
+		body TEXT NOT NULL,
+		tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', body)) STORED
+	)`); err != nil {
+		_ = db.Close()
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX items_tsv_gin ON items USING gin (tsv)`); err != nil {
+		_ = db.Close()
+		t.Fatalf("create index: %v", err)
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("begin: %v", err)
+	}
+	want := 0
+	for i := 1; i <= 320; i++ {
+		body := "columnar scan execution"
+		if i%5 == 0 {
+			body = "consensus raft quorum durability"
+			want++
+		}
+		if _, err := tx.Exec(`INSERT INTO items (id, body) VALUES (?, ?)`, int64(i), body); err != nil {
+			_ = tx.Rollback()
+			_ = db.Close()
+			t.Fatalf("insert %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		_ = db.Close()
+		t.Fatalf("commit: %v", err)
+	}
+
+	// Verify sidecar files were not synchronously flushed during DML (>256 ops).
+	rawConn, err := db.Conn(context.Background())
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("conn: %v", err)
+	}
+	var mapPath string
+	if err := rawConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		if c.db.pgftsIdx == nil {
+			t.Fatalf("expected pgftsIdx registry")
+		}
+		entries := c.db.pgftsIdx.tableEntries("items")
+		if len(entries) != 1 {
+			t.Fatalf("expected 1 pgfts entry, got %d", len(entries))
+		}
+		entries[0].mu.RLock()
+		dirty := entries[0].dirty
+		dirtyOps := entries[0].dirtyOps
+		mapPath = entries[0].mapPath
+		entries[0].mu.RUnlock()
+		if !dirty || dirtyOps != 320 {
+			t.Fatalf("expected dirty=true dirtyOps=320 before close, got dirty=%v dirtyOps=%d", dirty, dirtyOps)
+		}
+		return nil
+	}); err != nil {
+		_ = rawConn.Close()
+		_ = db.Close()
+		t.Fatalf("raw: %v", err)
+	}
+	_ = rawConn.Close()
+
+	// Capture the pre-close (stale) .vfmap bytes, then check live query parity.
+	staleMap, err := os.ReadFile(mapPath)
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("read initial vfmap: %v", err)
+	}
+	var got int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM items WHERE tsv @@ to_tsquery('english', 'consensus & raft')`).Scan(&got); err != nil || got != want {
+		_ = db.Close()
+		t.Fatalf("live count=%d want=%d err=%v", got, want, err)
+	}
+
+	// Clean close flushes the dirty sidecar.
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+	db = openDB()
+	if err := db.QueryRow(`SELECT COUNT(*) FROM items WHERE tsv @@ to_tsquery('english', 'consensus & raft')`).Scan(&got); err != nil || got != want {
+		_ = db.Close()
+		t.Fatalf("after clean reopen count=%d want=%d err=%v", got, want, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db 2: %v", err)
+	}
+
+	// Simulate crash before sidecar flush: restore the stale pre-insert .vfmap.
+	if err := os.WriteFile(mapPath, staleMap, 0o600); err != nil {
+		t.Fatalf("restore stale vfmap: %v", err)
+	}
+	db = openDB()
+	defer db.Close()
+	if err := db.QueryRow(`SELECT COUNT(*) FROM items WHERE tsv @@ to_tsquery('english', 'consensus & raft')`).Scan(&got); err != nil || got != want {
+		t.Fatalf("after crash-recovery reopen count=%d want=%d err=%v", got, want, err)
+	}
+}
+
+func BenchmarkPGFTSAutocommitWrites(b *testing.B) {
+	const numOps = 600
+	runPhase := func(b *testing.B, isUpdate bool) {
+		dir := b.TempDir()
+		dbPath := filepath.Join(dir, "pgfts_ac.vdb")
+		db, err := sql.Open("vibedb", dbPath)
+		if err != nil {
+			b.Fatalf("open db: %v", err)
+		}
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+
+		if _, err := db.Exec(`CREATE TABLE items (
+			id BIGINT PRIMARY KEY,
+			body TEXT NOT NULL,
+			tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', body)) STORED
+		)`); err != nil {
+			b.Fatalf("create table: %v", err)
+		}
+		if _, err := db.Exec(`CREATE INDEX items_tsv_gin ON items USING gin (tsv)`); err != nil {
+			b.Fatalf("create index: %v", err)
+		}
+		if isUpdate {
+			tx, err := db.Begin()
+			if err != nil {
+				b.Fatalf("begin seed: %v", err)
+			}
+			for i := 1; i <= numOps; i++ {
+				if _, err := tx.Exec(`INSERT INTO items (id, body) VALUES (?, ?)`, int64(i), "consensus raft initial document"); err != nil {
+					_ = tx.Rollback()
+					b.Fatalf("seed %d: %v", i, err)
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				b.Fatalf("commit seed: %v", err)
+			}
+		}
+
+		b.ResetTimer()
+		var maxDur time.Duration
+		startAll := time.Now()
+		for i := 1; i <= numOps; i++ {
+			t0 := time.Now()
+			if isUpdate {
+				if _, err := db.Exec(`UPDATE items SET body = ? WHERE id = ?`, fmt.Sprintf("consensus raft updated %d", i), int64(i)); err != nil {
+					b.Fatalf("update %d: %v", i, err)
+				}
+			} else {
+				if _, err := db.Exec(`INSERT INTO items (id, body) VALUES (?, ?)`, int64(i), fmt.Sprintf("consensus raft inserted %d", i)); err != nil {
+					b.Fatalf("insert %d: %v", i, err)
+				}
+			}
+			if d := time.Since(t0); d > maxDur && i > 1 {
+				maxDur = d
+			}
+		}
+		total := time.Since(startAll)
+		b.StopTimer()
+		b.ReportMetric(float64(numOps)/total.Seconds(), "ops/s")
+		b.ReportMetric(float64(maxDur)/float64(time.Millisecond), "max_ms")
+	}
+
+	b.Run("insert_600", func(b *testing.B) {
+		for range b.N {
+			runPhase(b, false)
+		}
+	})
+	b.Run("update_600", func(b *testing.B) {
+		for range b.N {
+			runPhase(b, true)
+		}
+	})
 }
