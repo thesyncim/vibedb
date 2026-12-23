@@ -197,6 +197,7 @@ type Instance struct {
 	funcs     []api.Function // Indexed directly by FuncHandle.slot (0-alloc O(1) dispatch).
 	wasiState *wasiInstanceState
 	callStack [16]uint64 // Embedded stack reused by CallWithStack (0 B/op, 0 allocs/op!).
+	poolSlot  int
 	poisoned  bool
 	closed    bool
 

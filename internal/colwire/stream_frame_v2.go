@@ -336,6 +336,103 @@ func parseCSB2Header(frame []byte) (colCount, rowCount int, seq uint32, dirOff, 
 	return colCount, int(rows), seq, dirOff, bodyOff, payloadLen, nil
 }
 
+// CSB2FrameView is a CRC32C-validated, zero-alloc view over one CSB2 frame so
+// downstream renderers (such as pgwire DataRow writers) can stream each column
+// directly from its compressed representation without decoding intermediate rows.
+type CSB2FrameView struct {
+	RowCount int
+	ColCount int
+	FrameSeq uint32
+	raw      []byte
+	dirOff   int
+	offs     []int // length ColCount+1 byte offsets into raw
+}
+
+// OpenCSB2FrameView validates frame's CRC32C, header, and directory once,
+// populating dst with zero heap allocations once dst is warm.
+func OpenCSB2FrameView(frame []byte, dst *CSB2FrameView) error {
+	if dst == nil {
+		return ErrStreamBatchCorrupt
+	}
+	colCount, rowCount, seq, dirOff, bodyOff, _, err := parseCSB2Header(frame)
+	if err != nil {
+		return err
+	}
+	need := colCount + 1
+	if cap(dst.offs) < need {
+		dst.offs = make([]int, need)
+	} else {
+		dst.offs = dst.offs[:need]
+	}
+	pos := bodyOff
+	dst.offs[0] = pos
+	for i := range colCount {
+		off := dirOff + i*streamBatchDirEntryLen
+		pos += int(binary.LittleEndian.Uint32(frame[off+1 : off+5]))
+		dst.offs[i+1] = pos
+	}
+	dst.RowCount = rowCount
+	dst.ColCount = colCount
+	dst.FrameSeq = seq
+	dst.raw = frame
+	dst.dirOff = dirOff
+	return nil
+}
+
+// Column returns the wire encoding tag and validated payload slice for col.
+func (v *CSB2FrameView) Column(col int) (StreamColEnc, []byte) {
+	enc := StreamColEnc(v.raw[v.dirOff+col*streamBatchDirEntryLen])
+	s, e := v.offs[col], v.offs[col+1]
+	return enc, v.raw[s:e:e]
+}
+
+// BeginDictSnapshots starts an atomic snapshot window for streaming CSD1 columns.
+func (d *StreamBatchDecoder) BeginDictSnapshots() {
+	d.dictSnaps = d.dictSnaps[:0]
+}
+
+// RollbackDictSnapshots reverts all CSD1 columns decoded since BeginDictSnapshots.
+func (d *StreamBatchDecoder) RollbackDictSnapshots() {
+	for _, sn := range d.dictSnaps {
+		dd := d.dicts[sn.col]
+		dd.ends = dd.ends[:sn.count]
+		dd.data = dd.data[:sn.dataLen]
+		dd.generation = sn.gen
+	}
+	d.dictSnaps = d.dictSnaps[:0]
+}
+
+// CommitFrame completes a validated frame decode and advances FrameSeq.
+func (d *StreamBatchDecoder) CommitFrame() {
+	d.dictSnaps = d.dictSnaps[:0]
+	d.frameSeq++
+}
+
+// DecodeDictColumnIDsInto validates and applies a CSD1 column payload inside a
+// BeginDictSnapshots/CommitFrame window, unpacking row IDs into dstIDs without
+// materializing a [][]byte slice (0 allocs warm).
+func (d *StreamBatchDecoder) DecodeDictColumnIDsInto(col int, dstIDs []uint32, payload []byte) ([]uint32, error) {
+	if d == nil || col < 0 || col >= len(d.dicts) || d.dicts[col] == nil {
+		return dstIDs[:0], ErrStreamBatchSchema
+	}
+	dd := d.dicts[col]
+	d.dictSnaps = append(d.dictSnaps, dictSnap{
+		col:     col,
+		count:   len(dd.ends),
+		dataLen: len(dd.data),
+		gen:     dd.generation,
+	})
+	return dd.DecodeFrameIDsInto(dstIDs, payload)
+}
+
+// DictEntry returns the bytes of dictionary entry id for column col in O(1).
+func (d *StreamBatchDecoder) DictEntry(col int, id uint32) ([]byte, bool) {
+	if d == nil || col < 0 || col >= len(d.dicts) || d.dicts[col] == nil {
+		return nil, false
+	}
+	return d.dicts[col].Entry(id)
+}
+
 // OpenBatchColumn validates frame's CRC32C and directory, returning the encoded
 // payload slice for one column without decoding any other column. When the
 // column is ALP1 float64 or decimal, callers can run direct compressed range

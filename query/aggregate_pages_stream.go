@@ -40,6 +40,10 @@ func releasePageGroup(b *aggregateBudget, g fileGroup) {
 
 // At most fanIn-1 runs live at each level, just as in OrderedPages.
 func (r *groupPageStream) flush(g *pageGroups, b *heapWorkBudget) error {
+	fromSlab := g.slab.active() && len(g.slab.descs) > 0
+	if fromSlab {
+		g.materializeAll()
+	}
 	if len(g.groups) == 0 {
 		return nil
 	}
@@ -54,6 +58,10 @@ func (r *groupPageStream) flush(g *pageGroups, b *heapWorkBudget) error {
 	}
 	clear(g.groups)
 	g.groups = g.groups[:0]
+	clear(g.scratchScalars)
+	g.scratchScalars = g.scratchScalars[:0]
+	clear(g.scratchAccs)
+	g.scratchAccs = g.scratchAccs[:0]
 	if b != nil {
 		b.rollback(b.checkpoint() - g.bytes)
 	}
@@ -62,6 +70,9 @@ func (r *groupPageStream) flush(g *pageGroups, b *heapWorkBudget) error {
 	clear(g.arena.accs)
 	g.arena.rewind()
 	g.index.reset()
+	if fromSlab {
+		g.slab.reset()
+	}
 	batch := r.manager.batch[r.manager.phase]
 	if batch.used == maxSpillFanIn {
 		return batch.promote(&r.manager)
@@ -75,6 +86,41 @@ func (r *groupPageStream) flush(g *pageGroups, b *heapWorkBudget) error {
 // used by the in-memory executor even when the cursor spills.
 func (r *groupPageStream) start(g *pageGroups) error {
 	if r.manager.batch[0] == nil {
+		if g.slab.active() {
+			n := len(g.slab.descs)
+			if r.order != nil && n > 1 {
+				if cap(g.slab.order) < n {
+					g.slab.order = make([]uint32, n)
+				} else {
+					g.slab.order = g.slab.order[:n]
+				}
+				for i := range n {
+					g.slab.order[i] = uint32(i)
+				}
+				sc := g.slab.scalarCount
+				if cap(g.sortBufA) < sc {
+					g.sortBufA = make([]scalar, sc)
+				} else {
+					g.sortBufA = g.sortBufA[:sc]
+				}
+				if cap(g.sortBufB) < sc {
+					g.sortBufB = make([]scalar, sc)
+				} else {
+					g.sortBufB = g.sortBufB[:sc]
+				}
+				slices.SortFunc(g.slab.order, func(ai, bi uint32) int {
+					g.slab.decodeScalarsInto(int(ai), g.sortBufA)
+					g.slab.decodeScalarsInto(int(bi), g.sortBufB)
+					return r.order.compareFileGroups(
+						fileGroup{scalars: g.sortBufA, first: g.slab.descs[ai].first},
+						fileGroup{scalars: g.sortBufB, first: g.slab.descs[bi].first},
+					)
+				})
+			} else {
+				g.slab.order = g.slab.order[:0]
+			}
+			return nil
+		}
 		if r.order != nil {
 			slices.SortFunc(g.groups, r.order.compareFileGroups)
 		}
@@ -125,6 +171,12 @@ func (r *groupPageStream) start(g *pageGroups) error {
 
 func (r *groupPageStream) page(g *pageGroups, n int) ([]fileGroup, error) {
 	if r.heap == nil {
+		if g.slab.active() {
+			end := r.at + min(n, len(g.slab.descs)-r.at)
+			g.materializeRange(r.at, end, len(g.slab.order) > 0)
+			r.at = end
+			return g.groups, nil
+		}
 		end := r.at + min(n, len(g.groups)-r.at)
 		groups := g.groups[r.at:end]
 		r.at = end

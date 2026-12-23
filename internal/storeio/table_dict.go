@@ -29,8 +29,12 @@ const (
 
 	// tableDictFSSTColMagic identifies an FSST column encoded with a shared
 	// TableDict ID instead of an inline symbol table ("VFD1").
-	tableDictFSSTColMagic       = "VFD1"
-	tableDictFSSTColHeaderBytes = 4 + 2 + 4 // magic(4) + dictID(2) + rows(4)
+	tableDictFSSTColMagic = "VFD1"
+	// tableDictFSSTColCanonicalMagic identifies a VFD1-layout FSST column
+	// produced exclusively by deterministic greedy fsstTable.encodeRow ("VFC1"),
+	// enabling exact compressed-domain EQ/IN comparison without decoding.
+	tableDictFSSTColCanonicalMagic = "VFC1"
+	tableDictFSSTColHeaderBytes    = 4 + 2 + 4 // magic(4) + dictID(2) + rows(4)
 )
 
 var (
@@ -58,6 +62,8 @@ type TableDict struct {
 
 	tplData []byte
 	tplEnds []uint32
+	tplHash []int32 // 0 = empty, id+1 = occupied; populated on Build or buildEncoders
+	keys    tableDictKeyIndex
 
 	fsstData []byte
 	fsstEnds []uint32
@@ -115,18 +121,130 @@ func (d *TableDict) FSSTDecoder(id uint16) (*fsstDecoder, bool) {
 // TableDictFSSTColumn is a parsed zero-copy view of a string column encoded
 // with EncodeFSSTColumnInto against a shared TableDict entry.
 type TableDictFSSTColumn struct {
-	dictID uint16
-	rows   int
-	dec    *fsstDecoder
-	idx    rawOffsetIndex
-	data   []byte
+	dictID    uint16
+	rows      int
+	canonical bool
+	dec       *fsstDecoder
+	idx       rawOffsetIndex
+	data      []byte
 }
+
+// Canonical reports whether the column guarantees canonical greedy encoding
+// ("VFC1") enabling exact compressed-domain EQ/IN matching.
+func (c *TableDictFSSTColumn) Canonical() bool { return c != nil && c.canonical }
 
 // DictID returns the referenced TableDict FSST entry ID.
 func (c *TableDictFSSTColumn) DictID() uint16 { return c.dictID }
 
 // Rows returns the number of rows in the encoded column.
 func (c *TableDictFSSTColumn) Rows() int { return c.rows }
+
+// LookupTemplate finds raw in d's template table in O(1) with zero
+// allocations. Requires d to have been built by TableDictBuilder.Build or
+// decoded with buildEncoders=true.
+func (d *TableDict) LookupTemplate(raw []byte) (uint16, bool) {
+	if d == nil || len(d.tplHash) == 0 || len(d.tplEnds) == 0 {
+		return 0, false
+	}
+	mask := uint64(len(d.tplHash) - 1)
+	slot := tableDictFNV64(raw) & mask
+	for {
+		v := d.tplHash[slot]
+		if v == 0 {
+			return 0, false
+		}
+		id := uint16(v - 1)
+		if tpl, ok := d.Template(id); ok && bytes.Equal(tpl, raw) {
+			return id, true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+// PickFSSTID selects the pre-trained FSST entry in d that compresses a sample
+// of rows (up to 8 evenly spaced rows) best using scratch with zero heap
+// allocations warm. Returns the possibly grown scratch, winning ID, and false
+// if no entry beats raw length.
+func (d *TableDict) PickFSSTID(rows [][]byte, scratch []byte) ([]byte, uint16, bool) {
+	if d == nil || len(d.fsstEncs) == 0 || len(rows) == 0 {
+		return scratch, 0, false
+	}
+	const maxSample = 8
+	step := max(1, len(rows)/maxSample)
+	if step > 1 && step&1 == 0 {
+		step--
+	}
+	rawTotal := 0
+	for i, cnt := 0, 0; i < len(rows) && cnt < maxSample; i, cnt = i+step, cnt+1 {
+		rawTotal += len(rows[i])
+	}
+	if rawTotal < 32 {
+		return scratch, 0, false
+	}
+	bestID := uint16(0)
+	bestLen := rawTotal
+	found := false
+	for id := range d.fsstEncs {
+		enc := &d.fsstEncs[id]
+		buf := scratch[:0]
+		for i, cnt := 0, 0; i < len(rows) && cnt < maxSample; i, cnt = i+step, cnt+1 {
+			buf = enc.encodeRow(buf, rows[i])
+			if len(buf) >= bestLen {
+				break
+			}
+		}
+		scratch = buf
+		if len(buf) < bestLen {
+			bestLen = len(buf)
+			bestID = uint16(id)
+			found = true
+		}
+	}
+	return scratch, bestID, found
+}
+
+// decodedLen returns the exact decoded byte length of row without allocating.
+func (c *TableDictFSSTColumn) decodedLen(row int) (int, bool) {
+	if c == nil || c.dec == nil || row < 0 || row >= c.rows {
+		return 0, false
+	}
+	s, e, err := c.idx.rowSpan(row, len(c.data))
+	if err != nil {
+		return 0, false
+	}
+	return c.dec.decodedLen(c.data[s:e]), true
+}
+
+// openFSSTColumnAdmitted opens an already-validated VFD1/VFC1 column without
+// re-walking every code byte.
+func (d *TableDict) openFSSTColumnAdmitted(encoded []byte, out *TableDictFSSTColumn) bool {
+	if d == nil || out == nil || len(encoded) < tableDictFSSTColHeaderBytes {
+		return false
+	}
+	magic := string(encoded[:4])
+	canonical := magic == tableDictFSSTColCanonicalMagic
+	if !canonical && magic != tableDictFSSTColMagic {
+		return false
+	}
+	dictID := binary.LittleEndian.Uint16(encoded[4:6])
+	rows := int(binary.LittleEndian.Uint32(encoded[6:10]))
+	if rows < 0 || int(dictID) >= len(d.fsstDecs) {
+		return false
+	}
+	idx, data, err := parseRawOffsets(encoded[tableDictFSSTColHeaderBytes:], rows)
+	if err != nil {
+		return false
+	}
+	*out = TableDictFSSTColumn{
+		dictID:    dictID,
+		rows:      rows,
+		canonical: canonical,
+		dec:       &d.fsstDecs[dictID],
+		idx:       idx,
+		data:      data,
+	}
+	return true
+}
 
 // DecodeRowInto appends row's exact original bytes to dst using the shared
 // TableDict FSST decoder (SIMD escape scanning on >=32 B runs) with zero
@@ -175,7 +293,7 @@ func (d *TableDict) EncodeFSSTColumnInto(dst []byte, id uint16, rows [][]byte, s
 	sc.compBuf = compBuf
 
 	var hdr [tableDictFSSTColHeaderBytes]byte
-	copy(hdr[:4], tableDictFSSTColMagic)
+	copy(hdr[:4], tableDictFSSTColCanonicalMagic)
 	binary.LittleEndian.PutUint16(hdr[4:6], id)
 	binary.LittleEndian.PutUint32(hdr[6:10], uint32(len(rows)))
 	dst = append(dst, hdr[:]...)
@@ -193,7 +311,9 @@ func (d *TableDict) OpenFSSTColumn(encoded []byte, out *TableDictFSSTColumn) err
 	if len(encoded) < tableDictFSSTColHeaderBytes {
 		return ErrTableDictCorrupt
 	}
-	if string(encoded[:4]) != tableDictFSSTColMagic {
+	magic := string(encoded[:4])
+	canonical := magic == tableDictFSSTColCanonicalMagic
+	if !canonical && magic != tableDictFSSTColMagic {
 		return ErrTableDictCorrupt
 	}
 	dictID := binary.LittleEndian.Uint16(encoded[4:6])
@@ -233,11 +353,12 @@ func (d *TableDict) OpenFSSTColumn(encoded []byte, out *TableDictFSSTColumn) err
 		}
 	}
 	*out = TableDictFSSTColumn{
-		dictID: dictID,
-		rows:   rows,
-		dec:    dec,
-		idx:    idx,
-		data:   data,
+		dictID:    dictID,
+		rows:      rows,
+		canonical: canonical,
+		dec:       dec,
+		idx:       idx,
+		data:      data,
 	}
 	return nil
 }
@@ -377,11 +498,13 @@ func (b *TableDictBuilder) Build() *TableDict {
 		generation: b.generation,
 		tplData:    bytes.Clone(b.tplData),
 		tplEnds:    cloneSlice(b.tplEnds),
+		tplHash:    cloneSlice(b.tplHash),
 		fsstData:   bytes.Clone(b.fsstData),
 		fsstEnds:   cloneSlice(b.fsstEnds),
 		fsstDecs:   cloneSlice(b.fsstDecs),
 		fsstEncs:   cloneSlice(b.fsstEncs),
 	}
+	d.keys.build(d.tplData, d.tplEnds)
 	return d
 }
 
@@ -554,6 +677,28 @@ func DecodeTableDictInto(dst *TableDict, encoded []byte, buildEncoders bool) err
 	dst.generation = generation
 	dst.tplData = tplData
 	dst.fsstData = fsstData
+	if buildEncoders && tplCount > 0 {
+		size := nextPow2(max(tplCount*2, 16))
+		if cap(dst.tplHash) < size {
+			dst.tplHash = make([]int32, size)
+		} else {
+			dst.tplHash = dst.tplHash[:size]
+			clear(dst.tplHash)
+		}
+		mask := uint64(size - 1)
+		for i := range tplCount {
+			tpl, _ := dst.Template(uint16(i))
+			slot := tableDictFNV64(tpl) & mask
+			for dst.tplHash[slot] != 0 {
+				slot = (slot + 1) & mask
+			}
+			dst.tplHash[slot] = int32(i) + 1
+		}
+		dst.keys.build(dst.tplData, dst.tplEnds)
+	} else {
+		dst.tplHash = dst.tplHash[:0]
+		dst.keys.reset()
+	}
 	return nil
 }
 

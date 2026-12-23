@@ -233,23 +233,54 @@ const (
 )
 
 // registry is the complete table. It is built once and read-only afterwards.
-var registry = func() map[string]*Setting {
-	m := make(map[string]*Setting, len(definitions))
-	for i := range definitions {
-		s := &definitions[i]
-		key := strings.ToLower(s.Name)
-		if _, dup := m[key]; dup {
-			panic("settings: duplicate definition " + s.Name)
+var (
+	registry = func() map[string]*Setting {
+		m := make(map[string]*Setting, len(definitions))
+		for i := range definitions {
+			s := &definitions[i]
+			key := strings.ToLower(s.Name)
+			if _, dup := m[key]; dup {
+				panic("settings: duplicate definition " + s.Name)
+			}
+			m[key] = s
 		}
-		m[key] = s
-	}
-	return m
-}()
+		return m
+	}()
+	sortedDefinitions = func() []*Setting {
+		out := make([]*Setting, len(definitions))
+		for i := range definitions {
+			out[i] = &definitions[i]
+		}
+		slices.SortFunc(out, func(a, b *Setting) int {
+			return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+		})
+		return out
+	}()
+)
 
 // Lookup finds a registered setting by its case-insensitive name.
 func Lookup(name string) (*Setting, bool) {
 	if s, ok := registry[name]; ok {
 		return s, true
+	}
+	if len(name) <= 64 {
+		var buf [64]byte
+		ascii := true
+		for i := 0; i < len(name); i++ {
+			c := name[i]
+			if c >= 0x80 {
+				ascii = false
+				break
+			}
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[i] = c
+		}
+		if ascii {
+			s, found := registry[string(buf[:len(name)])]
+			return s, found
+		}
 	}
 	s, ok := registry[strings.ToLower(name)]
 	return s, ok
@@ -257,14 +288,7 @@ func Lookup(name string) (*Setting, bool) {
 
 // All returns every registered setting sorted by name.
 func All() []*Setting {
-	out := make([]*Setting, 0, len(definitions))
-	for i := range definitions {
-		out = append(out, &definitions[i])
-	}
-	slices.SortFunc(out, func(a, b *Setting) int {
-		return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
-	})
-	return out
+	return slices.Clone(sortedDefinitions)
 }
 
 // IsCustomName reports whether name is a valid custom placeholder name: two or

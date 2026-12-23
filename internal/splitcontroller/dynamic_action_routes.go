@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -31,8 +33,9 @@ type admittedPlanRoutes struct {
 // PlanIntent and the exact catalog endpoint directory; no DNS or manifest
 // fallback exists. A route becomes visible only after RF3 admission settles.
 type DynamicShardActionRoutes struct {
-	mu    sync.RWMutex
+	mu    sync.Mutex
 	plans map[admittedPlanRouteKey]admittedPlanRoutes
+	snap  atomic.Pointer[map[admittedPlanRouteKey]admittedPlanRoutes]
 	limit int
 }
 
@@ -40,9 +43,10 @@ func NewDynamicShardActionRoutes(limit int) (*DynamicShardActionRoutes, error) {
 	if limit <= 0 || limit > AbsoluteMaxShardActionGrants {
 		return nil, ErrShardControlRoute
 	}
-	return &DynamicShardActionRoutes{
-		plans: make(map[admittedPlanRouteKey]admittedPlanRoutes, min(limit, 64)), limit: limit,
-	}, nil
+	plans := make(map[admittedPlanRouteKey]admittedPlanRoutes, min(limit, 64))
+	routes := &DynamicShardActionRoutes{plans: plans, limit: limit}
+	routes.snap.Store(&plans)
+	return routes, nil
 }
 
 func (directory *DynamicShardActionRoutes) InstallPlanRoutes(
@@ -70,6 +74,8 @@ func (directory *DynamicShardActionRoutes) InstallPlanRoutes(
 		return ErrShardControlRoute
 	}
 	directory.plans[key] = admittedPlanRoutes{routes: routes, sealedSource: sealed}
+	next := maps.Clone(directory.plans)
+	directory.snap.Store(&next)
 	return nil
 }
 
@@ -81,23 +87,24 @@ func (directory *DynamicShardActionRoutes) ResolveShardControl(
 		return gateway.ReplicatedRoute{}, fmt.Errorf("%w: request names no operation, plan or valid target", ErrShardControlRoute)
 	}
 	key := admittedPlanRouteKey{operation: OperationID(request.Operation), digest: request.PlanDigest}
-	directory.mu.RLock()
-	set, found := directory.plans[key]
+	snapPtr := directory.snap.Load()
+	var set admittedPlanRoutes
+	var found bool
+	if snapPtr != nil {
+		set, found = (*snapPtr)[key]
+	}
 	if found {
 		// These control-only coordinates are derived from the admitted plan,
 		// not published as a client route before the certified catalog CAS.
 		if sourceSealedActionMask()&actionBit(action.Kind) != 0 && targetMatchesRoute(target, set.sealedSource) {
-			directory.mu.RUnlock()
 			return cloneReplicatedRoute(set.sealedSource), nil
 		}
 		for _, route := range set.routes {
 			if targetMatchesRoute(target, route) {
-				directory.mu.RUnlock()
 				return cloneReplicatedRoute(route), nil
 			}
 		}
 	}
-	directory.mu.RUnlock()
 	if !found {
 		return gateway.ReplicatedRoute{}, fmt.Errorf("%w: operation has no admitted route set", ErrShardControlRoute)
 	}
@@ -112,7 +119,12 @@ func (directory *DynamicShardActionRoutes) retire(operation OperationID, digest 
 		return
 	}
 	directory.mu.Lock()
-	delete(directory.plans, admittedPlanRouteKey{operation: operation, digest: digest})
+	key := admittedPlanRouteKey{operation: operation, digest: digest}
+	if _, found := directory.plans[key]; found {
+		delete(directory.plans, key)
+		next := maps.Clone(directory.plans)
+		directory.snap.Store(&next)
+	}
 	directory.mu.Unlock()
 }
 

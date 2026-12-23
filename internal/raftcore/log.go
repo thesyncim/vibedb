@@ -131,6 +131,14 @@ func (l *raftLog) maybeAppend(a logSlice, committed uint64) (lastnewi uint64, ok
 	return lastnewi, true
 }
 
+func (l *raftLog) appendOne(e *pb.Entry) uint64 {
+	if after := e.GetIndex() - 1; after < l.committed {
+		l.logger.Panicf("after(%d) is out of range [committed(%d)]", after, l.committed)
+	}
+	l.unstable.appendOne(e)
+	return l.lastIndex()
+}
+
 func (l *raftLog) append(ents ...*pb.Entry) uint64 {
 	if len(ents) == 0 {
 		return l.lastIndex()

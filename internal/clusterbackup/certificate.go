@@ -247,7 +247,7 @@ func AppendCertificate(dst []byte, certificate Certificate) ([]byte, error) {
 		return dst, ErrCertificate
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, HeaderBytes+count*GroupCutBytes+TrailerBytes)...)
+	dst = growBytes(dst, HeaderBytes+count*GroupCutBytes+TrailerBytes)
 	raw := dst[start:]
 	copy(raw[:8], certificateMagic[:])
 	copy(raw[8:40], certificate.Operation[:])

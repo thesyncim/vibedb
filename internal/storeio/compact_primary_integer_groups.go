@@ -1066,7 +1066,7 @@ func compactIntegerStreamRawAt(
 	}
 	raw := entry.streamRaw
 	for at := 0; at <= hole; at++ {
-		stream, admitted := admittedCompactStream(raw)
+		stream, admitted := admittedCompactStreamWithDict(raw, entry.dict)
 		if !admitted || !stream.matchesShapeRows(entry.rows, leafRows) {
 			return compactStreamView{}, false
 		}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -60,16 +61,22 @@ func (s *ReplicatedStore) fullKey(key string) string {
 	return s.prefix + key
 }
 
-func encodeCheckedLease(rec LeaseRecord) ([]byte, error) {
-	payload, err := rec.MarshalBinary()
-	if err != nil {
-		return nil, err
+func appendCheckedLease(dst []byte, rec LeaseRecord) ([]byte, error) {
+	if !rec.Valid() {
+		return dst, ErrInvalidRecord
 	}
-	sum := sha256.Sum256(payload)
-	frame := make([]byte, len(payload)+len(sum))
-	copy(frame, payload)
-	copy(frame[len(payload):], sum[:])
-	return frame, nil
+	start := len(dst)
+	dst = slices.Grow(dst, 19+len(rec.Holder)+sha256.Size)
+	dst, err := rec.AppendBinary(dst)
+	if err != nil {
+		return dst[:start], err
+	}
+	sum := sha256.Sum256(dst[start:])
+	return append(dst, sum[:]...), nil
+}
+
+func encodeCheckedLease(rec LeaseRecord) ([]byte, error) {
+	return appendCheckedLease(nil, rec)
 }
 
 func decodeCheckedLease(raw []byte) (LeaseRecord, error) {
@@ -246,13 +253,15 @@ func HTTPHandler(store Store) http.Handler {
 			return
 		}
 		if current.Valid() {
-			frame, err := encodeCheckedLease(current)
+			var stack [1 + 19 + maxHolderBytes + sha256.Size]byte
+			stack[0] = 1
+			out, err := appendCheckedLease(stack[:1], current)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
 			w.WriteHeader(http.StatusConflict)
-			_, _ = w.Write(append([]byte{1}, frame...))
+			_, _ = w.Write(out)
 			return
 		}
 		w.WriteHeader(http.StatusConflict)
