@@ -208,6 +208,11 @@ canonical JSON payload. The payload can occupy up to 1 MiB. An
 
 ## Source map
 
+Binary format specifications:
+
+- [Wire protocols, binary COPY, and transport negotiation](../formats/wire-protocols.md) — `VBPW`, `VZW1`, `VTR1`, `PGCOPY`, and `_vibedb_wire` handshake.
+- [Distributed exchange and replication binary formats](../formats/distributed-and-replication.md) — `VCR1`, `VZT1`, and `XCB2`.
+
 | If you are checking | Read |
 | --- | --- |
 | JSON envelope and point reads | [Gateway dispatcher](../../internal/gatewayruntime/serve.go), [request decoder](../../internal/gatewayruntime/serve_request_wire.go), [key format](../../internal/gatewayruntime/data_wire.go) |
