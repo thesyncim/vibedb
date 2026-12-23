@@ -1,0 +1,323 @@
+package query
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"testing"
+
+	"github.com/thesyncim/vibedb/store/durable"
+)
+
+func buildFileBSITestTable(t testing.TB, rows int) (*durable.Table, *durable.Snapshot, [16]byte) {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "qbsi-*.vjc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	tbl, err := durable.Create(f, durable.Options{ResidentBytes: 64 << 20, Backend: durable.BackendPortable, MaxBatchDocuments: 128})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tbl.Close() })
+
+	countries := []string{"AU", "BR", "CA", "DE", "ES", "FR", "GB", "IN", "JP", "NL", "SG", "US"}
+	plans := []string{"free", "starter", "pro", "team", "enterprise"}
+	endpoints := []string{"/api/v1/users", "/api/v1/orders", "/api/v2/events", "/auth/login", "/health/live"}
+	rng := rand.New(rand.NewPCG(2026, 42))
+
+	for at := 0; at < rows; at += 128 {
+		end := min(at+128, rows)
+		if err := tbl.Update(func(batch *durable.WriteBatch) error {
+			for i := at; i < end; i++ {
+				cc := countries[rng.IntN(len(countries))]
+				pl := plans[rng.IntN(len(plans))]
+				ep := endpoints[rng.IntN(len(endpoints))]
+				price := rng.IntN(100_000) - 5_000
+				var doc []byte
+				if i%17 == 0 {
+					doc = fmt.Appendf(nil, `{"id":%d,"plan":%q,"endpoint":%q,"price":%d}`, i, pl, ep, price) // country omitted
+				} else if i%23 == 0 {
+					doc = fmt.Appendf(nil, `{"id":%d,"country":null,"plan":%q,"endpoint":%q,"price":null}`, i, pl, ep)
+				} else {
+					doc = fmt.Appendf(nil, `{"id":%d,"country":%q,"plan":%q,"endpoint":%q,"price":%d}`, i, cc, pl, ep, price)
+				}
+				if err := batch.Put(fmt.Appendf(nil, "k-%06d", i), doc); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = snap.Close() })
+	bundle, err := BuildFileBSIBundle(snap, []string{"/price"}, []string{"/country", "/plan", "/endpoint"}, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tbl, snap, bundle.Identity().StoreID
+}
+
+func assertResultsEqual(t *testing.T, name string, got, want *Result) {
+	t.Helper()
+	if got.RowCount != want.RowCount {
+		t.Fatalf("%s: RowCount got %d want %d", name, got.RowCount, want.RowCount)
+	}
+	if len(got.Columns) != len(want.Columns) {
+		t.Fatalf("%s: cols got %d want %d", name, len(got.Columns), len(want.Columns))
+	}
+	for r := range got.RowCount {
+		for c := range len(got.Columns) {
+			gc := got.Columns[c].Cells[r]
+			wc := want.Columns[c].Cells[r]
+			if gc.Kind() != wc.Kind() {
+				t.Fatalf("%s [%d,%d]: kind got %v want %v (g=%v w=%v)", name, r, c, gc.Kind(), wc.Kind(), gc, wc)
+			}
+			switch gc.Kind() {
+			case TypeNumber:
+				gi, gok := gc.Int64()
+				wi, wok := wc.Int64()
+				if gok != wok || gi != wi {
+					t.Fatalf("%s [%d,%d]: int got (%d,%v) want (%d,%v)", name, r, c, gi, gok, wi, wok)
+				}
+			case TypeString:
+				gt, gok := gc.Text()
+				wt, wok := wc.Text()
+				if gok != wok || gt != wt {
+					t.Fatalf("%s [%d,%d]: text got (%q,%v) want (%q,%v)", name, r, c, gt, gok, wt, wok)
+				}
+			case TypeNull:
+			default:
+				t.Fatalf("%s [%d,%d]: unexpected kind %v", name, r, c, gc.Kind())
+			}
+		}
+	}
+}
+
+func TestFileBSIQueryParityAndStaleness(t *testing.T) {
+	const rows = 8192
+	tbl, snap, storeID := buildFileBSITestTable(t, rows)
+	bundle, err := BuildFileBSIBundle(snap, []string{"/price"}, []string{"/country", "/plan", "/endpoint"}, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer DetachFileBSI(storeID)
+
+	queries := []struct {
+		name string
+		q    *Query
+	}{
+		{
+			"scalar_count_sum_compound",
+			Select(Count(), Sum("price"), Min("price"), Max("price")).
+				Where(And(
+					In("country", "BR", "DE", "US"),
+					Like("endpoint", "/api/v1/%"),
+					Cmp("price", Ge, 1000),
+					Cmp("price", Le, 50000),
+				)),
+		},
+		{
+			"scalar_empty_match",
+			Select(Count(), Sum("price"), Min("price"), Max("price")).
+				Where(Cmp("country", Eq, "ZZ")),
+		},
+		{
+			"scalar_unfiltered",
+			Select(Count(), Sum("price")),
+		},
+		{
+			"groupby_country_count_sum_asc",
+			Select(Path("country"), Count(), Sum("price")).
+				GroupBy("country").
+				OrderBy("country", Asc),
+		},
+		{
+			"groupby_country_filtered_desc_nf_limit",
+			Select(Path("country"), Count(), Sum("price")).
+				Where(And(Cmp("plan", Eq, "pro"), Cmp("price", Ge, 0))).
+				GroupBy("country").
+				OrderBy("country", Desc).
+				Limit(5),
+		},
+		{
+			"topk_price_desc_nulls_last",
+			Select(Path("price")).
+				OrderBy("price", DescNullsLast).
+				Limit(10),
+		},
+		{
+			"topk_price_asc_nulls_first_filtered",
+			Select(Path("price")).
+				Where(Cmp("country", Eq, "US")).
+				OrderBy("price", AscNullsFirst).
+				Limit(12),
+		},
+		{
+			"topk_limit_0",
+			Select(Path("price")).OrderBy("price", Desc).Limit(0),
+		},
+	}
+
+	var execBase, execBSI Exec
+	for _, tc := range queries {
+		// Baseline without BSI attached.
+		DetachFileBSI(storeID)
+		if err := tc.q.RunInto(&execBase, FromFile(snap)); err != nil {
+			t.Fatalf("%s baseline: %v", tc.name, err)
+		}
+		// Live BSI dispatch!
+		AttachFileBSI(bundle)
+		if err := tc.q.RunInto(&execBSI, FromFile(snap)); err != nil {
+			t.Fatalf("%s bsi: %v", tc.name, err)
+		}
+		assertResultsEqual(t, tc.name, &execBSI.Result, &execBase.Result)
+	}
+
+	// Staleness fail-closed: mutate table -> new snapshot MUST NOT use old bundle.
+	if err := tbl.Update(func(batch *durable.WriteBatch) error {
+		return batch.Put([]byte("k-999999"), []byte(`{"id":999999,"country":"ZZ","plan":"pro","endpoint":"/api/v1/users","price":999999}`))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snap2, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap2.Close()
+	if lookupFileBSI(snap2) != nil {
+		t.Fatal("stale FileBSIBundle matched mutated snapshot")
+	}
+	qCheck := Select(Count()).Where(Cmp("country", Eq, "ZZ"))
+	if err := qCheck.RunInto(&execBSI, FromFile(snap2)); err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := execBSI.Result.Columns[0].Cells[0].Int64(); !ok || n != 1 {
+		t.Fatalf("stale query returned (%d,%v), want (1,true)", n, ok)
+	}
+}
+
+func TestFileBSIQueryZeroAllocs(t *testing.T) {
+	const rows = 8192
+	_, snap, storeID := buildFileBSITestTable(t, rows)
+	bundle, err := BuildFileBSIBundle(snap, []string{"/price"}, []string{"/country", "/plan", "/endpoint"}, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	AttachFileBSI(bundle)
+	defer DetachFileBSI(storeID)
+
+	src := FromFile(snap)
+	var e Exec
+	queries := []struct {
+		name string
+		q    *Query
+	}{
+		{
+			"CompoundCountSum",
+			Select(Count(), Sum("price")).
+				Where(And(
+					In("country", "BR", "DE", "US"),
+					Like("endpoint", "/api/v1/%"),
+					Cmp("price", Ge, 1000),
+					Cmp("price", Le, 50000),
+				)),
+		},
+		{
+			"GroupByCountrySum",
+			Select(Path("country"), Count(), Sum("price")).
+				GroupBy("country").
+				OrderBy("country", Asc),
+		},
+		{
+			"TopK10Price",
+			Select(Path("price")).
+				OrderBy("price", DescNullsLast).
+				Limit(10),
+		},
+	}
+	for _, tc := range queries {
+		// Warm query compilation, Result slabs, and pooled scratch.
+		for range 3 {
+			if err := tc.q.RunInto(&e, src); err != nil {
+				t.Fatalf("%s warm: %v", tc.name, err)
+			}
+		}
+		if a := testing.AllocsPerRun(50, func() {
+			if err := tc.q.RunInto(&e, src); err != nil {
+				t.Fatal(err)
+			}
+		}); a != 0 {
+			t.Fatalf("%s: got %.2f allocs/run, want 0", tc.name, a)
+		}
+	}
+}
+
+func BenchmarkFileBSIQuery(b *testing.B) {
+	const rows = 32768
+	_, snap, storeID := buildFileBSITestTable(b, rows)
+	bundle, err := BuildFileBSIBundle(snap, []string{"/price"}, []string{"/country", "/plan", "/endpoint"}, 128)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer DetachFileBSI(storeID)
+	src := FromFile(snap)
+
+	queries := []struct {
+		name string
+		q    *Query
+	}{
+		{
+			"CompoundCountSum",
+			Select(Count(), Sum("price")).
+				Where(And(
+					In("country", "BR", "DE", "US"),
+					Like("endpoint", "/api/v1/%"),
+					Cmp("price", Ge, 1000),
+					Cmp("price", Le, 50000),
+				)),
+		},
+		{
+			"GroupByCountrySum",
+			Select(Path("country"), Count(), Sum("price")).
+				GroupBy("country").
+				OrderBy("country", Asc),
+		},
+		{
+			"TopK10Price",
+			Select(Path("price")).
+				OrderBy("price", DescNullsLast).
+				Limit(10),
+		},
+	}
+
+	var e Exec
+	for _, tc := range queries {
+		b.Run(tc.name+"_BSI", func(b *testing.B) {
+			AttachFileBSI(bundle)
+			_ = tc.q.RunInto(&e, src)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := tc.q.RunInto(&e, src); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(tc.name+"_Fallback", func(b *testing.B) {
+			DetachFileBSI(storeID)
+			_ = tc.q.RunInto(&e, src)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := tc.q.RunInto(&e, src); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

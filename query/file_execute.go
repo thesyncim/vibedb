@@ -753,6 +753,11 @@ func (p *plan) runFileInto(
 			return topKErr
 		}
 	}
+	if rangeSource == nil && len(p.joins) == 0 && len(p.marks) == 0 && snapshot.Len() > 0 && e.Options.Cancel == nil {
+		if handled, bsiErr := p.tryRunFileBSI(e, snapshot, stats); handled {
+			return bsiErr
+		}
+	}
 	if rangeSource == nil && len(p.joins) == 0 && len(p.marks) == 0 && snapshot.Len() > 0 {
 		if handled, colErr := p.tryRunFileColumnar(e, snapshot, nil, stats); handled {
 			return colErr
