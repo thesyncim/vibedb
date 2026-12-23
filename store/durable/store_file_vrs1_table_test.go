@@ -247,3 +247,81 @@ func TestTableVRS1ZeroAllocs(t *testing.T) {
 		t.Fatalf("project ops allocs=%v want=0", a)
 	}
 }
+
+func TestTableVRS1PooledBuildIsolation(t *testing.T) {
+	f, err := os.Create(filepath.Join(t.TempDir(), "docs.vjc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	tbl, err := Create(f, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tbl.Close()
+	schema, err := CompileTypedTupleSchema([]TypedColumnSpec{
+		{Name: "id", Kind: TypedColInt64},
+		{Name: "tag", Kind: TypedColText},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Build 1: rows with NULLs and longer text strings.
+	for i := range 20 {
+		var doc string
+		if i%2 == 0 {
+			doc = fmt.Sprintf(`{"id":%d,"tag":null}`, i+1)
+		} else {
+			doc = fmt.Sprintf(`{"id":%d,"tag":"first-build-tag-%03d"}`, i+1, i)
+		}
+		if _, err := tbl.Put([]byte(fmt.Sprintf("%03d", i+1)), []byte(doc)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap1, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx1, err := BuildTableVRS1FromSnapshot(snap1, schema, 0)
+	_ = snap1.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Build 2: replace all rows with non-null values and short text strings; pooled null bitmaps and text arena must reset cleanly.
+	for i := range 20 {
+		doc := fmt.Sprintf(`{"id":%d,"tag":"s%d"}`, i+1, i)
+		if _, err := tbl.Put([]byte(fmt.Sprintf("%03d", i+1)), []byte(doc)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap2, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx2, err := BuildTableVRS1FromSnapshot(snap2, schema, 0)
+	_ = snap2.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sc storeio.VRT1StripeScratch
+	var buf []byte
+	for i := range 20 {
+		var isNull bool
+		buf, isNull, err = idx2.ReadRowText(buf[:0], 1, i, &sc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := fmt.Sprintf("s%d", i)
+		if isNull || string(buf) != want {
+			t.Fatalf("row %d: got null=%v val=%q, want %q", i, isNull, buf, want)
+		}
+	}
+	// Ensure build 1 remains intact after build 2 reused the pool.
+	if idx1.RowCount != 20 {
+		t.Fatalf("idx1 row count changed: %d", idx1.RowCount)
+	}
+	buf, isNull, err := idx1.ReadRowText(buf[:0], 1, 0, &sc)
+	if err != nil || !isNull {
+		t.Fatalf("idx1 row 0: got null=%v val=%q err=%v, want null", isNull, buf, err)
+	}
+}

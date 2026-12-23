@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -112,6 +113,9 @@ type txSpill struct {
 	// keep is set once the file is a committed stage: closing it then
 	// leaves the file for apply or recovery to remove.
 	keep bool
+	// sets tracks write sets allocated on this spill so close returns any
+	// unflushed append buffers to the shared pools.
+	sets []*txSpillSet
 }
 
 func txSpillPath(catalog string) string {
@@ -161,6 +165,10 @@ func (s *txSpill) close() error {
 	if s == nil || s.file == nil {
 		return nil
 	}
+	for _, set := range s.sets {
+		set.releaseBuffers()
+	}
+	s.sets = nil
 	for _, region := range s.regions {
 		retireSpillRegion(region.mem)
 	}
@@ -403,21 +411,114 @@ type txSpillSet struct {
 	// data region, ebuf holds the entries from ordinal ebufFirst. A read
 	// that hands out a view of buffered bytes writes them first; reads that
 	// only compare or decode use the buffer directly.
-	dbuf      []byte
-	dbufAt    uint64
-	ebuf      []byte
-	ebufFirst uint64
+	dbuf       []byte
+	dbufAt     uint64
+	dbufHolder *txSpillBuf
+	ebuf       []byte
+	ebufFirst  uint64
+	ebufHolder *txSpillBuf
 
 	scratch [txSpillEntryBytes]byte
 }
 
-// txSpillDataBuffer and txSpillEntryBuffer size the append buffers: large
+type txSpillBuf struct {
+	b []byte
+}
+
+var (
+	txSpillDataBufPool  sync.Pool
+	txSpillEntryBufPool sync.Pool
+)
+
+// txSpillDataBuffer and txSpillEntryBuffer cap the append buffers: large
 // enough that the file system allocates and writes in big extents, small
-// enough to stay a fixed cost per spilled table.
+// enough to stay a fixed cost per spilled table. Buffers start smaller and
+// double on demand so small batches avoid pinning full-sized slabs.
 const (
+	txSpillDataInit    = 64 << 10
 	txSpillDataBuffer  = 1 << 20
+	txSpillEntryInit   = 512 * txSpillEntryBytes
 	txSpillEntryBuffer = 4096 * txSpillEntryBytes
 )
+
+func (w *txSpillSet) acquireDataBuf(need int) {
+	if p, ok := txSpillDataBufPool.Get().(*txSpillBuf); ok {
+		w.dbufHolder = p
+		w.dbuf = p.b[:0]
+		return
+	}
+	size := txSpillDataInit
+	if need > size {
+		size = min(need, txSpillDataBuffer)
+	}
+	h := &txSpillBuf{b: make([]byte, 0, size)}
+	w.dbufHolder = h
+	w.dbuf = h.b
+}
+
+func (w *txSpillSet) ensureDataBufCap(need int) {
+	if need <= cap(w.dbuf) {
+		return
+	}
+	size := cap(w.dbuf) * 2
+	if size < need {
+		size = need
+	}
+	if size > txSpillDataBuffer {
+		size = txSpillDataBuffer
+	}
+	grown := make([]byte, len(w.dbuf), size)
+	copy(grown, w.dbuf)
+	w.dbuf = grown
+	w.dbufHolder.b = grown
+}
+
+func (w *txSpillSet) acquireEntryBuf() {
+	if p, ok := txSpillEntryBufPool.Get().(*txSpillBuf); ok {
+		w.ebufHolder = p
+		w.ebuf = p.b[:0]
+		return
+	}
+	h := &txSpillBuf{b: make([]byte, 0, txSpillEntryInit)}
+	w.ebufHolder = h
+	w.ebuf = h.b
+}
+
+func (w *txSpillSet) ensureEntryBufCap(need int) {
+	if need <= cap(w.ebuf) {
+		return
+	}
+	size := cap(w.ebuf) * 2
+	if size < need {
+		size = need
+	}
+	if size > txSpillEntryBuffer {
+		size = txSpillEntryBuffer
+	}
+	grown := make([]byte, len(w.ebuf), size)
+	copy(grown, w.ebuf)
+	w.ebuf = grown
+	w.ebufHolder.b = grown
+}
+
+func (w *txSpillSet) releaseBuffers() {
+	if w.dbufHolder != nil {
+		if cap(w.dbuf) <= txSpillDataBuffer {
+			w.dbufHolder.b = w.dbuf[:0]
+			txSpillDataBufPool.Put(w.dbufHolder)
+		}
+		w.dbufHolder = nil
+		w.dbuf = nil
+	}
+	if w.ebufHolder != nil {
+		if cap(w.ebuf) <= txSpillEntryBuffer {
+			w.ebufHolder.b = w.ebuf[:0]
+			txSpillEntryBufPool.Put(w.ebufHolder)
+		}
+		w.ebufHolder = nil
+		w.ebuf = nil
+	}
+}
 
 type txSpillEntry struct {
 	hash, region, off, docLen, docCap, rev uint64
@@ -425,7 +526,11 @@ type txSpillEntry struct {
 }
 
 func newTxSpillSet(sp *txSpill) (*txSpillSet, error) {
-	return &txSpillSet{sp: sp, seed: maphash.MakeSeed(), ascending: true}, sp.err
+	set := &txSpillSet{sp: sp, seed: maphash.MakeSeed(), ascending: true}
+	if sp != nil {
+		sp.sets = append(sp.sets, set)
+	}
+	return set, sp.err
 }
 
 // Every region is a multiple of txSpillAlign. Shared read-only source for pwrite.
@@ -511,7 +616,9 @@ func (w *txSpillSet) writeEntry(i uint64, e txSpillEntry) error {
 			}
 		}
 		if w.ebuf == nil {
-			w.ebuf = make([]byte, 0, txSpillEntryBuffer)
+			w.acquireEntryBuf()
+		} else {
+			w.ensureEntryBufCap(len(w.ebuf) + txSpillEntryBytes)
 		}
 		if len(w.ebuf) == 0 {
 			w.ebufFirst = i
@@ -570,12 +677,17 @@ func (w *txSpillSet) flushData() error {
 	return nil
 }
 
-// flush writes every buffered append, so the file holds the whole set.
+// flush writes every buffered append, so the file holds the whole set, and
+// returns the staging buffers to the shared pools.
 func (w *txSpillSet) flush() error {
 	if err := w.flushData(); err != nil {
 		return err
 	}
-	return w.flushEntries()
+	if err := w.flushEntries(); err != nil {
+		return err
+	}
+	w.releaseBuffers()
+	return nil
 }
 
 // bytesAt returns n bytes of data region r at off without writing buffered
@@ -729,7 +841,9 @@ func (w *txSpillSet) appendData(ordinal uint64, key string, doc []byte, docCap u
 			}
 		}
 		if w.dbuf == nil {
-			w.dbuf = make([]byte, 0, txSpillDataBuffer)
+			w.acquireDataBuf(int(need))
+		} else {
+			w.ensureDataBufCap(len(w.dbuf) + int(need))
 		}
 		w.dbuf = append(w.dbuf, key...)
 		w.dbuf = append(w.dbuf, doc...)

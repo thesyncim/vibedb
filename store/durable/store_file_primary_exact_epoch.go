@@ -1784,6 +1784,76 @@ func foldStripePlanFor(
 	return nil
 }
 
+const (
+	primaryExactFoldPoolMaxEntries = 65536
+	primaryExactFoldPoolMaxArena   = 1 << 20
+)
+
+type primaryExactFoldScratch struct {
+	terms      []storeio.IndexTermLeafTerm
+	postings   []storeio.IndexTermLeafPosting
+	keyArena   []byte
+	keyOffsets []int
+}
+
+var (
+	primaryExactFoldHot         atomic.Pointer[primaryExactFoldScratch]
+	primaryExactFoldScratchPool sync.Pool
+)
+
+func getPrimaryExactFoldScratch() *primaryExactFoldScratch {
+	if p := primaryExactFoldHot.Swap(nil); p != nil {
+		return p
+	}
+	if p, ok := primaryExactFoldScratchPool.Get().(*primaryExactFoldScratch); ok {
+		return p
+	}
+	return &primaryExactFoldScratch{}
+}
+
+func putPrimaryExactFoldScratch(sc *primaryExactFoldScratch) {
+	if sc == nil {
+		return
+	}
+	if len(sc.terms) > 0 {
+		clear(sc.terms)
+	}
+	if cap(sc.terms) > primaryExactFoldPoolMaxEntries {
+		sc.terms = nil
+	} else {
+		sc.terms = sc.terms[:0]
+	}
+	if len(sc.postings) > 0 {
+		clear(sc.postings)
+	}
+	if cap(sc.postings) > primaryExactFoldPoolMaxEntries {
+		sc.postings = nil
+	} else {
+		sc.postings = sc.postings[:0]
+	}
+	if cap(sc.keyArena) > primaryExactFoldPoolMaxArena {
+		sc.keyArena = nil
+	} else {
+		sc.keyArena = sc.keyArena[:0]
+	}
+	if cap(sc.keyOffsets) > primaryExactFoldPoolMaxEntries {
+		sc.keyOffsets = nil
+	} else {
+		sc.keyOffsets = sc.keyOffsets[:0]
+	}
+	if primaryExactFoldHot.CompareAndSwap(nil, sc) {
+		return
+	}
+	primaryExactFoldScratchPool.Put(sc)
+}
+
+func growFoldCap(cur, need int) int {
+	if cur*2 > need {
+		return cur * 2
+	}
+	return need
+}
+
 // foldPatchGiantTerm re-emits one still-giant term's pieces: untouched
 // stripes carry their leaves forward; touched stripes resolve base+overlay
 // and re-cut through the same rule-2/rule-3 path the full cutter uses, so
@@ -1796,6 +1866,8 @@ func (c *Table) foldPatchGiantTerm(
 	budget int,
 	out []primaryExactLeaf,
 ) ([]primaryExactLeaf, error) {
+	sc := getPrimaryExactFoldScratch()
+	defer putPrimaryExactFoldScratch(sc)
 	overlay := overlaySlab[plan.overlayLo:plan.overlayHi]
 	pieceAt := plan.pieceLo
 	oi := 0
@@ -1844,7 +1916,7 @@ func (c *Table) foldPatchGiantTerm(
 		}
 		// Touched stripe: merge base masks with the overlay's absolute tiles
 		// and re-cut the stripe.
-		postings := c.foldPostingScratch[:0]
+		postings := sc.postings[:0]
 		stripeOverlay := overlay[oi:overlayEnd]
 		soi := 0
 		emit := func(tileID uint32, maskBits uint64) error {
@@ -1918,7 +1990,7 @@ func (c *Table) foldPatchGiantTerm(
 		}
 		pieceAt = basePieceEnd
 		oi = overlayEnd
-		c.foldPostingScratch = postings[:0]
+		sc.postings = postings
 		if len(postings) == 0 {
 			continue // stripe emptied; its pieces drop
 		}
@@ -1987,22 +2059,24 @@ func (c *Table) foldRebuildRange(
 		maxPostings += runPlans[at].newPostings
 		maxTerms++
 	}
-	if cap(c.foldPostingScratch) < maxPostings {
-		c.foldPostingScratch = make([]storeio.IndexTermLeafPosting, 0, maxPostings)
+	sc := getPrimaryExactFoldScratch()
+	defer putPrimaryExactFoldScratch(sc)
+	if cap(sc.postings) < maxPostings {
+		sc.postings = make([]storeio.IndexTermLeafPosting, 0, growFoldCap(cap(sc.postings), maxPostings))
 	}
-	if cap(c.foldTermScratch) < maxTerms {
-		c.foldTermScratch = make([]storeio.IndexTermLeafTerm, 0, maxTerms)
+	if cap(sc.terms) < maxTerms {
+		sc.terms = make([]storeio.IndexTermLeafTerm, 0, growFoldCap(cap(sc.terms), maxTerms))
 	}
-	if cap(c.foldKeyArena) < maxKeyBytes {
-		c.foldKeyArena = make([]byte, 0, maxKeyBytes)
+	if cap(sc.keyArena) < maxKeyBytes {
+		sc.keyArena = make([]byte, 0, growFoldCap(cap(sc.keyArena), maxKeyBytes))
 	}
-	if cap(c.foldKeyOffsets) < maxTerms {
-		c.foldKeyOffsets = make([]int, 0, maxTerms)
+	if cap(sc.keyOffsets) < maxTerms {
+		sc.keyOffsets = make([]int, 0, growFoldCap(cap(sc.keyOffsets), maxTerms))
 	}
-	terms := c.foldTermScratch[:0]
-	postings := c.foldPostingScratch[:0]
-	keyArena := c.foldKeyArena[:0]
-	keyOffsets := c.foldKeyOffsets[:0]
+	terms := sc.terms[:0]
+	postings := sc.postings[:0]
+	keyArena := sc.keyArena[:0]
+	keyOffsets := sc.keyOffsets[:0]
 
 	emit := func(tileID uint32, maskBits uint64) error {
 		if _, ok := fresh.live.lookupWord(tileID); !ok {
@@ -2158,14 +2232,13 @@ func (c *Table) foldRebuildRange(
 		length := len(terms[i].Key.Canonical)
 		terms[i].Key.Canonical = keyArena[keyOffsets[i] : keyOffsets[i]+length]
 	}
-	c.foldTermScratch = terms[:0]
-	c.foldPostingScratch = postings[:0]
-	c.foldKeyArena = keyArena[:0]
-	c.foldKeyOffsets = keyOffsets[:0]
+	sc.terms = terms
+	sc.postings = postings
+	sc.keyArena = keyArena
+	sc.keyOffsets = keyOffsets
 	if len(terms) == 0 {
 		return out, nil
 	}
-	defer clear(terms) // Release borrowed keys and live posting slices after encoding.
 	// A byte-capped run may span many leaves. Retain the durable
 	// identity of unchanged subdivisions, including after a cut shifts.
 	// Keep the new view because it is bound to the new live-slot table.

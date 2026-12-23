@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -250,6 +251,194 @@ func (idx *TableVRS1Index) ProjectTextColumnInto(dstBytes []byte, dstSpans [][]b
 	return idx.stripe.ProjectTextColumnInto(dstBytes, dstSpans, nullsDst, col, scratch)
 }
 
+const (
+	vrs1PoolMaxRows      = 65536
+	vrs1PoolMaxTextArena = 4 << 20
+	vrs1PoolMaxTextSpans = 262144
+)
+
+type vrs1TextSpan struct {
+	col, row, off, n uint32
+}
+
+type vrs1ByteBuf struct {
+	b []byte
+}
+
+type vrs1BuildScratch struct {
+	nullBits      [][]byte
+	hasNull       []bool
+	ints          [][]int64
+	floats        [][]float64
+	bools         [][]bool
+	texts         [][][]byte
+	textArena     []byte
+	textSpans     []vrs1TextSpan
+	colIdx        []int
+	unescBuf      []byte
+	inputs        []storeio.VRT1ColumnInput
+	stripeScratch storeio.VRT1StripeScratch
+}
+
+var (
+	vrs1BuildScratchPool sync.Pool
+	vrs1PKNullBufPool    sync.Pool
+)
+
+func getVRS1PKNullBuf(n int) *vrs1ByteBuf {
+	if p, ok := vrs1PKNullBufPool.Get().(*vrs1ByteBuf); ok {
+		if cap(p.b) < n {
+			p.b = make([]byte, n)
+		} else {
+			p.b = p.b[:n]
+			clear(p.b)
+		}
+		return p
+	}
+	return &vrs1ByteBuf{b: make([]byte, n)}
+}
+
+func putVRS1PKNullBuf(p *vrs1ByteBuf) {
+	if p == nil || cap(p.b) > (vrs1PoolMaxRows+7)/8 {
+		return
+	}
+	vrs1PKNullBufPool.Put(p)
+}
+
+func getVRS1BuildScratch() *vrs1BuildScratch {
+	if p, ok := vrs1BuildScratchPool.Get().(*vrs1BuildScratch); ok {
+		return p
+	}
+	return &vrs1BuildScratch{}
+}
+
+func putVRS1BuildScratch(sc *vrs1BuildScratch) {
+	if sc == nil {
+		return
+	}
+	for i := range sc.texts {
+		clear(sc.texts[i])
+		if cap(sc.texts[i]) > vrs1PoolMaxRows {
+			sc.texts[i] = nil
+		} else {
+			sc.texts[i] = sc.texts[i][:0]
+		}
+	}
+	for i := range sc.ints {
+		if cap(sc.ints[i]) > vrs1PoolMaxRows {
+			sc.ints[i] = nil
+		} else {
+			sc.ints[i] = sc.ints[i][:0]
+		}
+	}
+	for i := range sc.floats {
+		if cap(sc.floats[i]) > vrs1PoolMaxRows {
+			sc.floats[i] = nil
+		} else {
+			sc.floats[i] = sc.floats[i][:0]
+		}
+	}
+	for i := range sc.bools {
+		if cap(sc.bools[i]) > vrs1PoolMaxRows {
+			sc.bools[i] = nil
+		} else {
+			sc.bools[i] = sc.bools[i][:0]
+		}
+	}
+	for i := range sc.nullBits {
+		if cap(sc.nullBits[i]) > (vrs1PoolMaxRows+7)/8 {
+			sc.nullBits[i] = nil
+		} else {
+			sc.nullBits[i] = sc.nullBits[i][:0]
+		}
+	}
+	clear(sc.hasNull)
+	sc.hasNull = sc.hasNull[:0]
+	clear(sc.inputs)
+	sc.inputs = sc.inputs[:0]
+	if cap(sc.textArena) > vrs1PoolMaxTextArena {
+		sc.textArena = nil
+	} else {
+		sc.textArena = sc.textArena[:0]
+	}
+	if cap(sc.textSpans) > vrs1PoolMaxTextSpans {
+		sc.textSpans = nil
+	} else {
+		sc.textSpans = sc.textSpans[:0]
+	}
+	if cap(sc.unescBuf) > vrs1PoolMaxTextArena {
+		sc.unescBuf = nil
+	} else {
+		sc.unescBuf = sc.unescBuf[:0]
+	}
+	sc.colIdx = sc.colIdx[:0]
+	vrs1BuildScratchPool.Put(sc)
+}
+
+func (sc *vrs1BuildScratch) prepare(ncols int) {
+	if cap(sc.nullBits) < ncols {
+		sc.nullBits = make([][]byte, ncols)
+	} else {
+		sc.nullBits = sc.nullBits[:ncols]
+	}
+	if cap(sc.hasNull) < ncols {
+		sc.hasNull = make([]bool, ncols)
+	} else {
+		sc.hasNull = sc.hasNull[:ncols]
+		clear(sc.hasNull)
+	}
+	if cap(sc.ints) < ncols {
+		sc.ints = make([][]int64, ncols)
+	} else {
+		sc.ints = sc.ints[:ncols]
+	}
+	if cap(sc.floats) < ncols {
+		sc.floats = make([][]float64, ncols)
+	} else {
+		sc.floats = sc.floats[:ncols]
+	}
+	if cap(sc.bools) < ncols {
+		sc.bools = make([][]bool, ncols)
+	} else {
+		sc.bools = sc.bools[:ncols]
+	}
+	if cap(sc.texts) < ncols {
+		sc.texts = make([][][]byte, ncols)
+	} else {
+		sc.texts = sc.texts[:ncols]
+	}
+	if cap(sc.inputs) < ncols {
+		sc.inputs = make([]storeio.VRT1ColumnInput, ncols)
+	} else {
+		sc.inputs = sc.inputs[:ncols]
+		clear(sc.inputs)
+	}
+}
+
+func (sc *vrs1BuildScratch) setNull(col, row int) {
+	byteIdx := row >> 3
+	bm := sc.nullBits[col]
+	if byteIdx >= len(bm) {
+		need := byteIdx + 1
+		if cap(bm) < need {
+			size := cap(bm) * 2
+			if size < need {
+				size = need
+			}
+			grown := make([]byte, need, size)
+			copy(grown, bm)
+			bm = grown
+		} else {
+			prev := len(bm)
+			bm = bm[:need]
+			clear(bm[prev:need])
+		}
+		sc.nullBits[col] = bm
+	}
+	bm[byteIdx] |= 1 << (uint(row) & 7)
+	sc.hasNull[col] = true
+}
+
 func finalizeTableVRS1Index(id SnapshotIdentity, schema *TypedTupleSchema, pkCol int, rawStripe []byte) (*TableVRS1Index, error) {
 	stripe, err := OpenTypedTupleStripe(rawStripe, schema)
 	if err != nil {
@@ -261,7 +450,8 @@ func finalizeTableVRS1Index(id SnapshotIdentity, schema *TypedTupleSchema, pkCol
 	if pkCol >= 0 && pkCol < len(schema.cols) {
 		k := schema.cols[pkCol].kind
 		if (k == TypedColInt64 || k == TypedColTimestamp) && rowCount > 0 {
-			vals, nulls, pErr := stripe.ProjectInt64ColumnInto(make([]int64, rowCount), make([]byte, (rowCount+7)/8), pkCol)
+			nullBuf := getVRS1PKNullBuf((rowCount + 7) / 8)
+			vals, nulls, pErr := stripe.ProjectInt64ColumnInto(make([]int64, rowCount), nullBuf.b, pkCol)
 			if pErr == nil && len(vals) == rowCount {
 				ok := true
 				for r := range rowCount {
@@ -279,6 +469,7 @@ func finalizeTableVRS1Index(id SnapshotIdentity, schema *TypedTupleSchema, pkCol
 					pkVals = vals
 				}
 			}
+			putVRS1PKNullBuf(nullBuf)
 		} else if (k == TypedColInt64 || k == TypedColTimestamp) && rowCount == 0 {
 			effectivePK = pkCol
 		}
@@ -333,37 +524,75 @@ func BuildTableVRS1FromSnapshot(
 		estRows = 0
 	}
 	ncols := len(schema.cols)
-	nulls := make([][]bool, ncols)
-	ints := make([][]int64, ncols)
-	floats := make([][]float64, ncols)
-	bools := make([][]bool, ncols)
-	texts := make([][][]byte, ncols)
-	var textArena []byte
-	type textSpan struct {
-		col, row, off, n int
-	}
-	var textSpans []textSpan
+	sc := getVRS1BuildScratch()
+	defer putVRS1BuildScratch(sc)
+	sc.prepare(ncols)
+	estNullBytes := (estRows + 7) / 8
+	textCols := 0
 	for i, c := range schema.cols {
-		nulls[i] = make([]bool, 0, estRows)
+		if cap(sc.nullBits[i]) < estNullBytes {
+			sc.nullBits[i] = make([]byte, estNullBytes)
+		} else {
+			sc.nullBits[i] = sc.nullBits[i][:estNullBytes]
+			clear(sc.nullBits[i])
+		}
 		switch c.kind {
 		case TypedColInt64, TypedColTimestamp:
-			ints[i] = make([]int64, 0, estRows)
+			if cap(sc.ints[i]) < estRows {
+				sc.ints[i] = make([]int64, 0, estRows)
+			} else {
+				sc.ints[i] = sc.ints[i][:0]
+			}
 		case TypedColFloat64:
-			floats[i] = make([]float64, 0, estRows)
+			if cap(sc.floats[i]) < estRows {
+				sc.floats[i] = make([]float64, 0, estRows)
+			} else {
+				sc.floats[i] = sc.floats[i][:0]
+			}
 		case TypedColBool:
-			bools[i] = make([]bool, 0, estRows)
+			if cap(sc.bools[i]) < estRows {
+				sc.bools[i] = make([]bool, 0, estRows)
+			} else {
+				sc.bools[i] = sc.bools[i][:0]
+			}
 		case TypedColText:
-			texts[i] = make([][]byte, 0, estRows)
+			textCols++
+			if cap(sc.texts[i]) < estRows {
+				sc.texts[i] = make([][]byte, 0, estRows)
+			} else {
+				sc.texts[i] = sc.texts[i][:0]
+			}
 		default:
 			return nil, fmt.Errorf("%w: snapshot build does not support kind %d", ErrTableVRS1Schema, c.kind)
 		}
 	}
+	if textCols > 0 && estRows > 0 {
+		estArena := min(estRows*16*textCols, vrs1PoolMaxTextArena)
+		if cap(sc.textArena) < estArena {
+			sc.textArena = make([]byte, 0, estArena)
+		}
+		estSpans := min(estRows*textCols, vrs1PoolMaxTextSpans)
+		if cap(sc.textSpans) < estSpans {
+			sc.textSpans = make([]vrs1TextSpan, 0, estSpans)
+		}
+	}
+	ints := sc.ints
+	floats := sc.floats
+	bools := sc.bools
+	texts := sc.texts
+	textArena := sc.textArena[:0]
+	textSpans := sc.textSpans[:0]
 
 	rowCount := 0
 	if s.collection.isColumnar() {
 		batch := columnbatch.GetBatch()
 		defer columnbatch.PutBatch(batch)
-		colIdx := make([]int, ncols)
+		if cap(sc.colIdx) < ncols {
+			sc.colIdx = make([]int, ncols)
+		} else {
+			sc.colIdx = sc.colIdx[:ncols]
+		}
+		colIdx := sc.colIdx
 		for i, name := range schema.names {
 			found := -1
 			for bi, spec := range s.collection.options.ColumnarCols {
@@ -382,7 +611,7 @@ func BuildTableVRS1FromSnapshot(
 				for i, c := range schema.cols {
 					bc := &b.Cols[i]
 					if bc.IsNull(r) {
-						nulls[i] = append(nulls[i], true)
+						sc.setNull(i, rowCount)
 						switch c.kind {
 						case TypedColInt64, TypedColTimestamp:
 							ints[i] = append(ints[i], 0)
@@ -395,7 +624,6 @@ func BuildTableVRS1FromSnapshot(
 						}
 						continue
 					}
-					nulls[i] = append(nulls[i], false)
 					switch c.kind {
 					case TypedColInt64, TypedColTimestamp:
 						if bc.Type != columnbatch.TypeInt64 {
@@ -422,8 +650,11 @@ func BuildTableVRS1FromSnapshot(
 						}
 						raw := bc.Bytes(r)
 						off := len(textArena)
+						if uint64(off)+uint64(len(raw)) > math.MaxUint32 || uint64(rowCount) > math.MaxUint32 {
+							return ErrTableVRS1Schema
+						}
 						textArena = append(textArena, raw...)
-						textSpans = append(textSpans, textSpan{col: i, row: rowCount, off: off, n: len(raw)})
+						textSpans = append(textSpans, vrs1TextSpan{col: uint32(i), row: uint32(rowCount), off: uint32(off), n: uint32(len(raw))})
 						texts[i] = append(texts[i], nil)
 					}
 				}
@@ -431,12 +662,14 @@ func BuildTableVRS1FromSnapshot(
 			}
 			return nil
 		})
+		sc.textArena = textArena
+		sc.textSpans = textSpans
 		if err != nil {
 			return nil, err
 		}
 	} else {
 		var entries [32]vibejson.IndexEntry
-		var unescBuf []byte
+		unescBuf := sc.unescBuf[:0]
 		err := s.RangeRaw(func(_, doc []byte) error {
 			idx, err := vibejson.BuildIndex(doc, entries[:])
 			var root vibejson.Node
@@ -454,7 +687,7 @@ func BuildTableVRS1FromSnapshot(
 			for i, c := range schema.cols {
 				node, ok := root.Get(schema.names[i])
 				if !ok || node.Kind() == document.Null {
-					nulls[i] = append(nulls[i], true)
+					sc.setNull(i, rowCount)
 					switch c.kind {
 					case TypedColInt64, TypedColTimestamp:
 						ints[i] = append(ints[i], 0)
@@ -476,7 +709,6 @@ func BuildTableVRS1FromSnapshot(
 					if !ok {
 						return ErrTableVRS1Schema
 					}
-					nulls[i] = append(nulls[i], false)
 					ints[i] = append(ints[i], v)
 				case TypedColFloat64:
 					if node.Kind() != document.Number {
@@ -486,7 +718,6 @@ func BuildTableVRS1FromSnapshot(
 					if !ok {
 						return ErrTableVRS1Schema
 					}
-					nulls[i] = append(nulls[i], false)
 					floats[i] = append(floats[i], f)
 				case TypedColBool:
 					if node.Kind() != document.Bool {
@@ -496,7 +727,6 @@ func BuildTableVRS1FromSnapshot(
 					if !ok {
 						return ErrTableVRS1Schema
 					}
-					nulls[i] = append(nulls[i], false)
 					bools[i] = append(bools[i], b)
 				case TypedColText:
 					if node.Kind() != document.String {
@@ -514,15 +744,20 @@ func BuildTableVRS1FromSnapshot(
 						raw = unescBuf
 					}
 					off := len(textArena)
+					if uint64(off)+uint64(len(raw)) > math.MaxUint32 || uint64(rowCount) > math.MaxUint32 {
+						return ErrTableVRS1Schema
+					}
 					textArena = append(textArena, raw...)
-					textSpans = append(textSpans, textSpan{col: i, row: rowCount, off: off, n: len(raw)})
-					nulls[i] = append(nulls[i], false)
+					textSpans = append(textSpans, vrs1TextSpan{col: uint32(i), row: uint32(rowCount), off: uint32(off), n: uint32(len(raw))})
 					texts[i] = append(texts[i], nil)
 				}
 			}
 			rowCount++
 			return nil
 		})
+		sc.unescBuf = unescBuf
+		sc.textArena = textArena
+		sc.textSpans = textSpans
 		if err != nil {
 			return nil, err
 		}
@@ -534,22 +769,23 @@ func BuildTableVRS1FromSnapshot(
 	}
 
 	// Pack per-column NULL bitmaps and VRT1ColumnInputs.
-	inputs := make([]storeio.VRT1ColumnInput, ncols)
+	inputs := sc.inputs
 	nb := (rowCount + 7) / 8
 	for i, c := range schema.cols {
 		var bm []byte
-		anyNull := false
-		for r, isNull := range nulls[i] {
-			if isNull {
-				if bm == nil {
-					bm = make([]byte, nb)
+		if sc.hasNull[i] {
+			if len(sc.nullBits[i]) < nb {
+				prev := len(sc.nullBits[i])
+				if cap(sc.nullBits[i]) < nb {
+					grown := make([]byte, nb)
+					copy(grown, sc.nullBits[i])
+					sc.nullBits[i] = grown
+				} else {
+					sc.nullBits[i] = sc.nullBits[i][:nb]
+					clear(sc.nullBits[i][prev:nb])
 				}
-				bm[r>>3] |= 1 << (uint(r) & 7)
-				anyNull = true
 			}
-		}
-		if !anyNull {
-			bm = nil
+			bm = sc.nullBits[i][:nb]
 		}
 		switch c.kind {
 		case TypedColInt64, TypedColTimestamp:
@@ -563,8 +799,7 @@ func BuildTableVRS1FromSnapshot(
 		}
 	}
 
-	var sc storeio.VRT1StripeScratch
-	rawStripe, err := storeio.EncodeCompactVRT1StripeInto(nil, schema.stripe, rowCount, inputs, &sc)
+	rawStripe, err := storeio.EncodeCompactVRT1StripeInto(nil, schema.stripe, rowCount, inputs, &sc.stripeScratch)
 	if err != nil {
 		return nil, err
 	}

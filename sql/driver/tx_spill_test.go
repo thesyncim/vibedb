@@ -530,6 +530,56 @@ func TestTxSpillRecycledHash(t *testing.T) {
 	}
 }
 
+func TestTxSpillPooledBufferGrowthAndRelease(t *testing.T) {
+	requireTxSpill(t)
+	sp, err := openTxSpill(filepath.Join(t.TempDir(), "catalog.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	set, err := newTxSpillSet(sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, 512)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	// Exceed txSpillDataInit (64 KiB) and txSpillEntryInit (512 entries) to verify doubling.
+	const count = 600
+	for i := range count {
+		k := fmt.Sprintf("k-%04d", i)
+		if _, _, err := set.put(k, payload, false, false, uint64(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := set.flush(); err != nil {
+		t.Fatal(err)
+	}
+	if set.dbuf != nil || set.dbufHolder != nil || set.ebuf != nil || set.ebufHolder != nil {
+		t.Fatalf("expected buffers released after flush")
+	}
+	for i := range count {
+		k := fmt.Sprintf("k-%04d", i)
+		m, ok := set.get(k)
+		if !ok || len(m.bytes) != len(payload) || m.bytes[7] != payload[7] {
+			t.Fatalf("entry %s mismatch: ok=%v len=%d", k, ok, len(m.bytes))
+		}
+	}
+	// Append after flush should re-acquire from pool cleanly.
+	if _, _, err := set.put("k-extra", payload[:16], false, false, 999); err != nil {
+		t.Fatal(err)
+	}
+	if set.dbufHolder == nil || set.ebufHolder == nil {
+		t.Fatalf("expected buffers re-acquired on post-flush append")
+	}
+	if err := sp.close(); err != nil {
+		t.Fatal(err)
+	}
+	if set.dbuf != nil || set.dbufHolder != nil || set.ebuf != nil || set.ebufHolder != nil {
+		t.Fatalf("expected buffers released on spill close")
+	}
+}
+
 func BenchmarkTxSpillInsertUndo(b *testing.B) {
 	sp, err := openTxSpill(filepath.Join(b.TempDir(), "catalog.vdb"))
 	if err != nil {
