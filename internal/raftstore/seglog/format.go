@@ -2,13 +2,13 @@
 package seglog
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
 	"slices"
-	"sort"
 )
 
 const (
@@ -121,9 +121,9 @@ func pendingSegment(s SegmentMeta) bool {
 	return s.State == SegmentFrozenPending && s.Bytes >= segmentHeaderBytes && s.IndexOffset == 0 && s.IndexBytes == 0 && s.Hash != ([32]byte{})
 }
 
-func marshalSegmentHeader(h segmentHeader) []byte {
-	b := make([]byte, segmentIdentityBytes)
-	copy(b, headerMagic[:])
+func marshalSegmentHeaderInto(b *[segmentIdentityBytes]byte, h segmentHeader) {
+	clear(b[:])
+	copy(b[:], headerMagic[:])
 	binary.LittleEndian.PutUint16(b[8:10], canonicalFormatMarker)
 	binary.LittleEndian.PutUint16(b[10:12], segmentIdentityBytes)
 	binary.LittleEndian.PutUint64(b[16:24], h.ID)
@@ -133,8 +133,18 @@ func marshalSegmentHeader(h segmentHeader) []byte {
 	copy(b[72:88], h.LogID[:])
 	copy(b[88:104], h.FileID[:])
 	binary.LittleEndian.PutUint64(b[104:112], h.Capacity)
-	putCRC(b)
+	binary.LittleEndian.PutUint32(b[segmentIdentityBytes-4:], crc32.Checksum(b[:segmentIdentityBytes-4], crcTable))
+}
+
+func marshalSegmentHeaderArray(h segmentHeader) [segmentIdentityBytes]byte {
+	var b [segmentIdentityBytes]byte
+	marshalSegmentHeaderInto(&b, h)
 	return b
+}
+
+func marshalSegmentHeader(h segmentHeader) []byte {
+	b := marshalSegmentHeaderArray(h)
+	return b[:]
 }
 
 func unmarshalSegmentHeader(b []byte) (segmentHeader, error) {
@@ -156,9 +166,9 @@ func unmarshalSegmentHeader(b []byte) (segmentHeader, error) {
 	return h, nil
 }
 
-func marshalSegmentFooter(f segmentFooter) []byte {
-	b := make([]byte, segmentFooterBytes)
-	copy(b, footerMagic[:])
+func marshalSegmentFooterInto(b *[segmentFooterBytes]byte, f segmentFooter) {
+	clear(b[:])
+	copy(b[:], footerMagic[:])
 	binary.LittleEndian.PutUint16(b[8:10], canonicalFormatMarker)
 	binary.LittleEndian.PutUint16(b[10:12], segmentFooterBytes)
 	binary.LittleEndian.PutUint64(b[16:24], f.ID)
@@ -170,8 +180,18 @@ func marshalSegmentFooter(f segmentFooter) []byte {
 	binary.LittleEndian.PutUint64(b[112:120], f.IndexOffset)
 	binary.LittleEndian.PutUint64(b[120:128], f.IndexBytes)
 	binary.LittleEndian.PutUint64(b[128:136], f.Events)
-	putCRC(b)
+	binary.LittleEndian.PutUint32(b[segmentFooterBytes-4:], crc32.Checksum(b[:segmentFooterBytes-4], crcTable))
+}
+
+func marshalSegmentFooterArray(f segmentFooter) [segmentFooterBytes]byte {
+	var b [segmentFooterBytes]byte
+	marshalSegmentFooterInto(&b, f)
 	return b
+}
+
+func marshalSegmentFooter(f segmentFooter) []byte {
+	b := marshalSegmentFooterArray(f)
+	return b[:]
 }
 
 func unmarshalSegmentFooter(b []byte) (segmentFooter, error) {
@@ -192,11 +212,14 @@ func unmarshalSegmentFooter(b []byte) (segmentFooter, error) {
 
 func canonicalEventOrder(events []segmentEvent) []segmentEvent {
 	ordered := slices.Clone(events)
-	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].GroupID < ordered[j].GroupID })
+	slices.SortStableFunc(ordered, func(a, b segmentEvent) int { return cmp.Compare(a.GroupID, b.GroupID) })
 	return ordered
 }
 
 func appendUvarint(dst []byte, value uint64) []byte {
+	if value < 0x80 {
+		return append(dst, byte(value))
+	}
 	var buf [10]byte
 	n := binary.PutUvarint(buf[:], value)
 	return append(dst, buf[:n]...)
@@ -227,12 +250,12 @@ func (c *canonicalCursor) uvarint() (uint64, error) {
 	if c.off >= len(c.data) {
 		return 0, io.ErrUnexpectedEOF
 	}
-	value, n := binary.Uvarint(c.data[c.off:])
-	if n <= 0 {
-		return 0, ErrCorrupt
+	if b := c.data[c.off]; b < 0x80 {
+		c.off++
+		return uint64(b), nil
 	}
-	var canonical [10]byte
-	if binary.PutUvarint(canonical[:], value) != n {
+	value, n := binary.Uvarint(c.data[c.off:])
+	if n <= 0 || c.data[c.off+n-1] == 0 {
 		return 0, ErrCorrupt
 	}
 	c.off += n
@@ -241,8 +264,14 @@ func (c *canonicalCursor) uvarint() (uint64, error) {
 func (c *canonicalCursor) empty() bool { return c.off == len(c.data) }
 
 func allZero(b []byte) bool {
-	for _, v := range b {
-		if v != 0 {
+	i := 0
+	for ; i+8 <= len(b); i += 8 {
+		if binary.LittleEndian.Uint64(b[i:]) != 0 {
+			return false
+		}
+	}
+	for ; i < len(b); i++ {
+		if b[i] != 0 {
 			return false
 		}
 	}
