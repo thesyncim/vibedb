@@ -1,0 +1,444 @@
+package driver
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"strconv"
+
+	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibedb/store/durable"
+	vibejsonsimd "github.com/thesyncim/vibejson/simd"
+	"github.com/thesyncim/vibejson/x/byteview"
+)
+
+// WriteBatch encodes one column-major batch directly into canonical JSON rows
+// and stages them atomically into the transaction overlay.
+func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
+	if w == nil || w.closed || rows == 0 {
+		return nil
+	}
+	if w.tx.done {
+		return errors.New("vibedb: bulk COPY transaction state is no longer active")
+	}
+	if w.firstBatch {
+		for i := range w.cols {
+			cm := &w.cols[i]
+			if cm.inputIdx < 0 {
+				continue
+			}
+			cb := &cols[cm.inputIdx]
+			switch cm.schemaTyp {
+			case store.SchemaInteger:
+				if cb.Kind != CopyColumnInt64 {
+					return fmt.Errorf("vibedb: COPY column %q kind mismatch", cm.jsonKey)
+				}
+			case store.SchemaNumber, store.SchemaInteger | store.SchemaNumber:
+				if cb.Kind != CopyColumnFloat64 && cb.Kind != CopyColumnInt64 {
+					return fmt.Errorf("vibedb: COPY column %q kind mismatch", cm.jsonKey)
+				}
+			case store.SchemaBool:
+				if cb.Kind != CopyColumnBool {
+					return fmt.Errorf("vibedb: COPY column %q kind mismatch", cm.jsonKey)
+				}
+			case store.SchemaString:
+				if cb.Kind != CopyColumnBytes {
+					return fmt.Errorf("vibedb: COPY column %q kind mismatch", cm.jsonKey)
+				}
+			}
+		}
+		if w.state.writes.pending == nil {
+			w.state.writes.pending = make(map[string]*txMutation, max(rows, 4096))
+		}
+		w.firstBatch = false
+	}
+
+	// Fast NOT NULL check over each column's null bitset before encoding rows.
+	for i := range w.cols {
+		cm := &w.cols[i]
+		if cm.inputIdx < 0 || cm.nullable {
+			continue
+		}
+		if cols[cm.inputIdx].NullCount > 0 {
+			for r := range rows {
+				if cols[cm.inputIdx].IsNull(r) {
+					return fmt.Errorf("null value in column %q of relation %q violates not-null constraint", cm.jsonKey, w.table)
+				}
+			}
+		}
+	}
+
+	keyArena := make([]byte, 0, max(rows*12, 64))
+	docArena := make([]byte, 0, max(rows*88, 256))
+	keyOffs := w.keyOffs[:0]
+	docOffs := w.docOffs[:0]
+	keyOffs = append(keyOffs, 0)
+	docOffs = append(docOffs, 0)
+
+	w.prevKey = w.prevKey[:0]
+	w.batchAsc = true
+	if w.seenLocal != nil {
+		clear(w.seenLocal)
+	}
+	pending := w.state.writes.pending
+	snap := w.state.snapshot
+
+	for r := range rows {
+		doc := w.docBuf[:0]
+		doc = append(doc, '{')
+		var pkBytes []byte
+		var pkInt int64
+		var pkFloat float64
+		var pkBool bool
+		wroteField := false
+		for i := range w.cols {
+			cm := &w.cols[i]
+			if cm.inputIdx < 0 {
+				continue
+			}
+			cb := &cols[cm.inputIdx]
+			if wroteField {
+				doc = append(doc, ',')
+			}
+			doc = append(doc, cm.quotedKey...)
+			wroteField = true
+			if cb.NullCount > 0 && cb.IsNull(r) {
+				doc = append(doc, "null"...)
+				continue
+			}
+			switch cb.Kind {
+			case CopyColumnInt64:
+				v := cb.Ints[r]
+				doc = strconv.AppendInt(doc, v, 10)
+				if cm.isPK {
+					pkInt = v
+				}
+			case CopyColumnFloat64:
+				v := cb.Floats[r]
+				if math.IsNaN(v) || math.IsInf(v, 0) {
+					return errors.New("non-finite float value is not supported")
+				}
+				if v == 0 {
+					v = 0
+				}
+				encoded, ok := vibejsonsimd.AppendFloat64(w.valBuf[:0], v)
+				if !ok {
+					encoded = strconv.AppendFloat(w.valBuf[:0], v, 'g', -1, 64)
+				}
+				w.valBuf = encoded
+				doc = append(doc, encoded...)
+				if cm.isPK {
+					pkFloat = v
+				}
+			case CopyColumnBool:
+				b := cb.Bools[r]
+				if b {
+					doc = append(doc, "true"...)
+				} else {
+					doc = append(doc, "false"...)
+				}
+				if cm.isPK {
+					pkBool = b
+				}
+			case CopyColumnBytes:
+				raw := cb.BytesAt(r)
+				if cm.typed.kind == typedNone {
+					doc = appendJSONStringBytes(doc, raw)
+					if cm.isPK {
+						pkBytes = raw
+					}
+				} else {
+					if cm.typed.kind == typedTimestamp || cm.typed.kind == typedTimestampTZ {
+						if out, ok := appendFastCanonicalTimestamp27(w.valBuf[:0], raw, cm.typed.kind == typedTimestampTZ); ok {
+							w.valBuf = out
+							doc = appendJSONStringBytes(doc, w.valBuf)
+							if cm.isPK {
+								pkBytes = w.valBuf
+							}
+							break
+						}
+					}
+					var err error
+					w.valBuf, err = appendCanonicalTypedText(w.valBuf[:0], &cm.typed, byteview.String(raw), w.now)
+					if err != nil {
+						return err
+					}
+					doc = appendJSONStringBytes(doc, w.valBuf)
+					if cm.isPK {
+						pkBytes = w.valBuf
+					}
+				}
+			}
+		}
+		doc = append(doc, '}')
+		w.docBuf = doc
+		if w.limits.MaxDocumentBytes > 0 && len(doc) > w.limits.MaxDocumentBytes {
+			return durable.ErrDocumentTooLarge
+		}
+
+		// Encode ordered primary key.
+		kb := w.keyBuf[:0]
+		switch w.pkKind {
+		case CopyColumnInt64:
+			nb := strconv.AppendInt(w.numBuf[:0], pkInt, 10)
+			if sz, ok := orderedkey.NumberEncodedSize(nb); !ok || sz > w.limits.MaxKeyBytes {
+				return durable.ErrKeyTooLarge
+			}
+			kb, _ = orderedkey.AppendNumber(kb, nb, orderedkey.Ascending)
+		case CopyColumnFloat64:
+			nb := strconv.AppendFloat(w.numBuf[:0], pkFloat, 'g', -1, 64)
+			if sz, ok := orderedkey.NumberEncodedSize(nb); !ok || sz > w.limits.MaxKeyBytes {
+				return durable.ErrKeyTooLarge
+			}
+			kb, _ = orderedkey.AppendNumber(kb, nb, orderedkey.Ascending)
+		case CopyColumnBool:
+			if w.limits.MaxKeyBytes < 1 {
+				return durable.ErrKeyTooLarge
+			}
+			kb, _ = orderedkey.AppendBool(kb, pkBool, orderedkey.Ascending)
+		default:
+			if len(pkBytes)+2 > w.limits.MaxKeyBytes {
+				return durable.ErrKeyTooLarge
+			}
+			kb, _ = orderedkey.AppendString(kb, pkBytes, orderedkey.Ascending)
+			if len(kb) > w.limits.MaxKeyBytes {
+				return durable.ErrKeyTooLarge
+			}
+		}
+		w.keyBuf = kb
+
+		// Check duplicates against prior batches in this transaction.
+		// Keys strictly above w.maxKey cannot collide with any prior batch.
+		if !w.hasMaxKey || bytes.Compare(kb, w.maxKey) <= 0 {
+			if w.state.writes.spill != nil {
+				if _, ok := w.state.writes.spill.get(byteview.String(kb)); ok {
+					return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(kb))
+				}
+			} else if _, exists := pending[byteview.String(kb)]; exists {
+				return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(kb))
+			}
+		}
+		// Check intra-batch duplicates (O(1) zero-alloc while sorted ascending).
+		if r > 0 {
+			if w.batchAsc {
+				cmp := bytes.Compare(w.prevKey, kb)
+				if cmp == 0 {
+					return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(kb))
+				}
+				if cmp > 0 {
+					w.batchAsc = false
+					if w.seenLocal == nil {
+						w.seenLocal = make(map[string]struct{}, rows)
+					}
+					for prev := range r {
+						w.seenLocal[string(keyArena[keyOffs[prev]:keyOffs[prev+1]])] = struct{}{}
+					}
+					if _, dup := w.seenLocal[byteview.String(kb)]; dup {
+						return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(kb))
+					}
+					w.seenLocal[string(kb)] = struct{}{}
+				}
+			} else {
+				if _, dup := w.seenLocal[byteview.String(kb)]; dup {
+					return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(kb))
+				}
+				w.seenLocal[string(kb)] = struct{}{}
+			}
+		}
+		if w.batchAsc {
+			w.prevKey = append(w.prevKey[:0], kb...)
+		}
+		if w.checkDisk && snap != nil {
+			found, err := snap.ContainsKey(kb)
+			if err != nil {
+				return err
+			}
+			if found {
+				return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(kb))
+			}
+		}
+
+		keyArena = append(keyArena, kb...)
+		docArena = append(docArena, doc...)
+		keyOffs = append(keyOffs, uint32(len(keyArena)))
+		docOffs = append(docOffs, uint32(len(docArena)))
+	}
+
+	w.keyOffs = keyOffs
+	w.docOffs = docOffs
+	for r := range rows {
+		kb := keyArena[keyOffs[r]:keyOffs[r+1]]
+		if !w.hasMaxKey || bytes.Compare(kb, w.maxKey) > 0 {
+			w.maxKey = append(w.maxKey[:0], kb...)
+			w.hasMaxKey = true
+		}
+	}
+	if w.state.writes.spill == nil {
+		allKeys := string(keyArena)
+		muts := make([]txMutation, rows)
+		baseOrder := len(w.state.writes.order)
+		rev := w.state.statementRevision
+		w.state.writes.order = slices.Grow(w.state.writes.order, rows)[:baseOrder+rows]
+		order := w.state.writes.order[baseOrder : baseOrder+rows]
+		for r := range rows {
+			ks := allKeys[keyOffs[r]:keyOffs[r+1]]
+			m := &muts[r]
+			m.bytes = docArena[docOffs[r]:docOffs[r+1]:docOffs[r+1]]
+			m.conflictRevision = rev
+			m.at = baseOrder + r
+			pending[ks] = m
+			order[r] = ks
+		}
+		w.bytesAdded += uint64(len(keyArena) + len(docArena))
+		estHeap := w.bytesAdded + uint64(w.state.writes.count())*txSpillHeapBytesPerKey
+		if txSpillSupported && estHeap > uint64(txSpillThreshold) {
+			if err := w.tx.spillWrites(w.state); err != nil {
+				return err
+			}
+		}
+	} else {
+		rev := w.state.statementRevision
+		set := w.state.writes.spill
+		for r := range rows {
+			ks := string(keyArena[keyOffs[r]:keyOffs[r+1]])
+			doc := docArena[docOffs[r]:docOffs[r+1]:docOffs[r+1]]
+			if _, existed, err := set.put(ks, doc, false, false, rev); err != nil {
+				return err
+			} else if !existed {
+				w.state.writes.delta++
+			}
+		}
+		w.bytesAdded += uint64(len(keyArena) + len(docArena))
+	}
+	return nil
+}
+
+// appendFastCanonicalTimestamp27 parses common ISO/PG timestamps directly into
+// canonical 27-byte `YYYY-MM-DDTHH:MM:SS.ffffffZ` form with zero allocations.
+// Non-UTC offsets and non-standard formats return ok=false so the caller falls
+// back to appendCanonicalTypedText.
+func appendFastCanonicalTimestamp27(dst, raw []byte, needUTC bool) ([]byte, bool) {
+	n := len(raw)
+	if n < 19 {
+		return dst, false
+	}
+	if raw[4] != '-' || raw[7] != '-' || (raw[10] != ' ' && raw[10] != 'T') || raw[13] != ':' || raw[16] != ':' {
+		return dst, false
+	}
+	digit2 := func(i int) (int, bool) {
+		a, b := raw[i]-'0', raw[i+1]-'0'
+		if a > 9 || b > 9 {
+			return 0, false
+		}
+		return int(a)*10 + int(b), true
+	}
+	y1, ok := digit2(0)
+	if !ok {
+		return dst, false
+	}
+	y2, ok := digit2(2)
+	if !ok {
+		return dst, false
+	}
+	year := y1*100 + y2
+	mon, ok := digit2(5)
+	if !ok || mon < 1 || mon > 12 {
+		return dst, false
+	}
+	day, ok := digit2(8)
+	if !ok || day < 1 {
+		return dst, false
+	}
+	var maxDay int
+	switch mon {
+	case 2:
+		if (year%4 == 0 && year%100 != 0) || year%400 == 0 {
+			maxDay = 29
+		} else {
+			maxDay = 28
+		}
+	case 4, 6, 9, 11:
+		maxDay = 30
+	default:
+		maxDay = 31
+	}
+	if day > maxDay {
+		return dst, false
+	}
+	hour, ok := digit2(11)
+	if !ok || hour > 23 {
+		return dst, false
+	}
+	min, ok := digit2(14)
+	if !ok || min > 59 {
+		return dst, false
+	}
+	sec, ok := digit2(17)
+	if !ok || sec > 59 {
+		return dst, false
+	}
+	pos := 19
+	micro := 0
+	if pos < n && raw[pos] == '.' {
+		pos++
+		scale := 100000
+		digits := 0
+		for pos < n && raw[pos] >= '0' && raw[pos] <= '9' {
+			if digits < 6 {
+				micro += int(raw[pos]-'0') * scale
+				scale /= 10
+			} else {
+				return dst, false
+			}
+			digits++
+			pos++
+		}
+		if digits == 0 {
+			return dst, false
+		}
+	}
+	tail := raw[pos:]
+	switch len(tail) {
+	case 0:
+		if needUTC {
+			return dst, false
+		}
+	case 1:
+		if tail[0] != 'Z' && tail[0] != 'z' {
+			return dst, false
+		}
+	case 3:
+		if (tail[0] != '+' && tail[0] != '-') || tail[1] != '0' || tail[2] != '0' {
+			return dst, false
+		}
+	case 6:
+		if (tail[0] != '+' && tail[0] != '-') || tail[1] != '0' || tail[2] != '0' || tail[3] != ':' || tail[4] != '0' || tail[5] != '0' {
+			return dst, false
+		}
+	default:
+		return dst, false
+	}
+	return appendCanonicalTimestamp27(dst, year, mon, day, hour, min, sec, micro), true
+}
+
+// Close releases temporary scratch buffers retained on w.
+func (w *CopyBulkWriter) Close() {
+	if w == nil || w.closed {
+		return
+	}
+	w.closed = true
+	w.seenLocal = nil
+	w.docBuf = nil
+	w.keyBuf = nil
+	w.valBuf = nil
+	w.prevKey = nil
+	w.maxKey = nil
+	w.hasMaxKey = false
+	w.keyOffs = nil
+	w.docOffs = nil
+	w.keyArena = nil
+	w.docArena = nil
+}
