@@ -1,11 +1,16 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"path/filepath"
+	"strconv"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/orderedkey"
 )
 
 func execBulkSQL(t *testing.T, ctx context.Context, sess *Session, q string) {
@@ -378,5 +383,56 @@ func TestCopyBulkDirectSlabDuplicateRollbackAndFloatReject(t *testing.T) {
 
 	if got := queryCountSQL(t, ctx, sess, `SELECT COUNT(*) FROM events`); got != 0 {
 		t.Fatalf("expected 0 rows after rollbacks, got %d", got)
+	}
+}
+
+func TestCopySmashFastInt64OrderedKeyAndFloatParity(t *testing.T) {
+	// Byte-exact parity for orderedkey.AppendInt64Ascending across extremes, powers of 10, and random values.
+	checkInt := func(v int64) {
+		t.Helper()
+		var nb [24]byte
+		want, ok := orderedkey.AppendNumber(nil, strconv.AppendInt(nb[:0], v, 10), orderedkey.Ascending)
+		if !ok {
+			t.Fatalf("AppendNumber failed for %d", v)
+		}
+		got := orderedkey.AppendInt64Ascending(nil, v)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("v=%d: got=%x want=%x", v, got, want)
+		}
+	}
+	for _, v := range []int64{math.MinInt64, math.MinInt64 + 1, -1, 0, 1, math.MaxInt64 - 1, math.MaxInt64} {
+		checkInt(v)
+	}
+	for v := int64(-2000); v <= 2000; v++ {
+		checkInt(v)
+	}
+	p := int64(1)
+	for range 19 {
+		checkInt(p)
+		checkInt(-p)
+		checkInt(p - 1)
+		checkInt(-(p - 1))
+		p *= 10
+	}
+	rng := rand.New(rand.NewPCG(0xc0ffee, 0x12345678))
+	for range 20_000 {
+		checkInt(int64(rng.Uint64()))
+	}
+
+	// Clinger parseFloat64Fast exact parity vs strconv.ParseFloat.
+	for _, s := range []string{"0", "-0", "0.0", "0.125", "12345.6789", "-999999999999999", "0.000000000000123", "1.5"} {
+		want, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			t.Fatalf("ParseFloat(%q): %v", s, err)
+		}
+		got, ok := parseFloat64Fast([]byte(s))
+		if !ok || math.Float64bits(got) != math.Float64bits(want) {
+			t.Fatalf("parseFloat64Fast(%q): ok=%v got=%v (%x) want=%v (%x)", s, ok, got, math.Float64bits(got), want, math.Float64bits(want))
+		}
+	}
+	for _, s := range []string{"1e10", "1.2345678901234567", "NaN", "Inf", "-"} {
+		if _, ok := parseFloat64Fast([]byte(s)); ok {
+			t.Fatalf("expected fallback for %q", s)
+		}
 	}
 }
