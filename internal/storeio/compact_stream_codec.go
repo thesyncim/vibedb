@@ -104,6 +104,7 @@ type compactStreamScratch struct {
 	dictionarySeed   uint64
 	dictionaryReady  bool
 	noStructural     bool
+	skipHighCardDict bool
 	fsstHintView     *CompactPrimaryStripeView
 	fsstHintBody     []byte
 	structuralBuf    []byte
@@ -196,7 +197,13 @@ func (s *compactStreamScratch) encodeShapeWithRankContext(
 		// The caller emits this encoding before reusing the input.
 		return compactStreamEncoding{kind: compactStreamDictionary, count: len(values), dict: values[:1:1]}
 	}
-	dictionaryBytes := s.measureDictionary(values)
+	var dictionaryBytes int
+	if s.skipHighCardDict && len(values) > 128 && highCardinalitySample(values, 64, 48) {
+		dictionaryBytes = int(^uint(0) >> 2)
+		s.dict[0] = s.dict[0][:0]
+	} else {
+		dictionaryBytes = s.measureDictionary(values)
+	}
 	frontBytes := measureCompactFront(values)
 	n := 3
 	alphabetLimit := min(
@@ -208,7 +215,7 @@ func (s *compactStreamScratch) encodeShapeWithRankContext(
 	// dictionary census already built above when duplicates are present, while
 	// keeping the original slice as the common all-unique case.
 	alphabetSpellings := values
-	if len(s.dict[0]) < len(values) {
+	if len(s.dict[0]) > 0 && len(s.dict[0]) < len(values) {
 		alphabetSpellings = s.dict[0]
 	}
 	alphabet, hasAlphabet := s.measureAlphabetWithSpellings(
@@ -282,10 +289,10 @@ func (s *compactStreamScratch) encodeShapeWithRankContext(
 	// A small dictionary scans packed IDs much faster than spelling-oriented
 	// codecs. Keep it when its exact size is within 25% of the byte minimum;
 	// this is a representation choice, not a posting index or row-skipping path.
-	preferDictionaryScan := len(s.dict[0]) <= compactDictionaryScanPreferred &&
+	preferDictionaryScan := len(s.dict[0]) > 0 && len(s.dict[0]) <= compactDictionaryScanPreferred &&
 		dictionaryBytes <= bestBytes+bestBytes/4
 	if !s.noStructural && len(values) >= 4 && !allDates &&
-		!(len(s.dict[0]) <= compactDictionaryHashThreshold && preferDictionaryScan) {
+		!(len(s.dict[0]) > 0 && len(s.dict[0]) <= compactDictionaryHashThreshold && preferDictionaryScan) {
 		structuralLimit := min(bestBytes, dictionaryBytes)
 		if len(values[0]) >= 2 && values[0][0] == '"' && values[0][len(values[0])-1] == '"' {
 			if st, ok := s.tryEncodeStructuralOrDictFSST(values, structuralLimit); ok {
@@ -298,7 +305,7 @@ func (s *compactStreamScratch) encodeShapeWithRankContext(
 			}
 		}
 	}
-	if dictionaryBytes <= bestBytes || preferDictionaryScan {
+	if len(s.dict[0]) > 0 && (dictionaryBytes <= bestBytes || preferDictionaryScan) {
 		return s.finishDictionary(values)
 	}
 	if bestSlot < 0 {
@@ -477,6 +484,37 @@ func constantStream(values [][]byte) bool {
 		}
 	}
 	return true
+}
+
+// highCardinalitySample checks the first sample values and returns true when
+// more than threshold distinct values are observed, allowing bulk encoders to
+// skip full open-addressed dictionary hashing on high-cardinality columns.
+func highCardinalitySample(values [][]byte, sample, threshold int) bool {
+	if sample > len(values) {
+		sample = len(values)
+	}
+	var seen [64][]byte
+	distinct := 0
+	for i := range sample {
+		v := values[i]
+		dup := false
+		for j := range distinct {
+			if len(seen[j]) == len(v) && bytes.Equal(seen[j], v) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			if distinct >= threshold {
+				return true
+			}
+			if distinct < len(seen) {
+				seen[distinct] = v
+			}
+			distinct++
+		}
+	}
+	return distinct > threshold
 }
 
 func (s *compactStreamScratch) measureDictionary(values [][]byte) int {
