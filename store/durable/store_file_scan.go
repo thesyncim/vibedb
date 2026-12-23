@@ -402,7 +402,7 @@ func (c *Table) rangeRawCurrentAt(
 	}
 
 	overlay := c.primaryUnifiedOverlay
-	var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
+	var indexStack [storeio.CommonPrimaryLeafWideSlots]uint16
 	var baseKeyScratch [storeio.CommonPrimaryLeafMaxKeyBytes]byte
 	var visited uint64
 	for {
@@ -431,10 +431,10 @@ func (c *Table) rangeRawCurrentAt(
 			}
 			continue
 		}
-		overlayCount := 0
+		indexes := indexStack[:0]
 		if overlay != nil {
-			overlayCount, err = overlay.latestBucketRecordsFromHead(
-				&indexes, bucket, head,
+			indexes, err = overlay.appendLatestBucketRecordsFromHead(
+				indexes, bucket, head,
 				state.root.PrimaryRoot.Generation,
 				view.generation,
 			)
@@ -446,7 +446,7 @@ func (c *Table) rangeRawCurrentAt(
 		}
 		leafVisible := int64(leaf.Len())
 		var previousKey []byte
-		for at, index := range indexes[:overlayCount] {
+		for at, index := range indexes {
 			if int(index) >= len(overlay.records) {
 				return scratch, fmt.Errorf(
 					"%w: current overlay record bucket=%d index=%d",
