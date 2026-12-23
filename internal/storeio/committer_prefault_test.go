@@ -110,6 +110,29 @@ func TestArenaPoolBoundsEnforced(t *testing.T) {
 		t.Fatalf("pool exceeded cap: count=%d (max %d) bytes=%d (max %d)",
 			count, arenaPoolMaxEntries, idleBytes, arenaPoolMaxBytes)
 	}
+
+	// Verify 3 MiB small-table arenas also pool and MRU eviction retains the
+	// newest size while dropping older entries under cap.
+	const smallTableSize = 3 << 20
+	aSmall, err := allocateArena(smallTableSize)
+	if err != nil {
+		t.Fatalf("allocateArena(3MiB): %v", err)
+	}
+	if err := releaseArena(aSmall); err != nil {
+		t.Fatalf("releaseArena(3MiB): %v", err)
+	}
+	_, _, hitsBefore, _ := PooledArenaStats()
+	aSmall2, err := allocateArena(smallTableSize)
+	if err != nil {
+		t.Fatalf("allocateArena(3MiB) #2: %v", err)
+	}
+	_, _, hitsAfter, _ := PooledArenaStats()
+	if hitsAfter != hitsBefore+1 {
+		t.Fatalf("expected 3 MiB arena pool hit: before=%d after=%d", hitsBefore, hitsAfter)
+	}
+	if err := releaseArena(aSmall2); err != nil {
+		t.Fatalf("releaseArena(3MiB) #2: %v", err)
+	}
 }
 
 func BenchmarkArenaReuse4MiB(b *testing.B) {
