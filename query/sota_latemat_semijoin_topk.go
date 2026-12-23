@@ -294,52 +294,19 @@ func (sc *SemiJoinTopKScratch) dedupInsert(rowID uint32, mask uint64) bool {
 // entityRanksBetter reports whether candidate a precedes candidate b under
 // GREATEST(last_event_at, created_at) DESC NULLS LAST, entity_id ASC.
 func entityRanksBetter(aValid uint8, aTS int64, aID uint64, bValid uint8, bTS int64, bID uint64) bool {
-	if aValid != bValid {
-		return aValid > bValid // non-null (1) beats null (0)
-	}
-	if aValid != 0 && aTS != bTS {
-		return aTS > bTS // DESC
-	}
-	return aID < bID // deterministic ASC tie-breaker
+	return DefaultRecencyOrder().Outranks(aTS, aValid != 0, aID, bTS, bValid != 0, bID)
 }
 
-// entityHeapLess defines the min-heap ordering where heap[0] is the WORST
-// (lowest-ranked) entry among the retained Top-(Limit+Offset) winners.
-func entityHeapLess(a, b semiJoinHeapEntry) bool {
-	return entityRanksBetter(b.sortValid, b.sortTS, b.entityID, a.sortValid, a.sortTS, a.entityID)
+func semiJoinEntryBetter(a, b semiJoinHeapEntry) bool {
+	return DefaultRecencyOrder().Outranks(a.sortTS, a.sortValid != 0, a.entityID, b.sortTS, b.sortValid != 0, b.entityID)
 }
 
 func entitySiftUp(h []semiJoinHeapEntry, i int) {
-	item := h[i]
-	for i > 0 {
-		p := (i - 1) >> 1
-		if !entityHeapLess(item, h[p]) {
-			break
-		}
-		h[i] = h[p]
-		i = p
-	}
-	h[i] = item
+	TopKSiftUp(h, i, semiJoinEntryBetter)
 }
 
 func entitySiftDown(h []semiJoinHeapEntry, i int) {
-	n := len(h)
-	item := h[i]
-	for {
-		c := i*2 + 1
-		if c >= n {
-			break
-		}
-		if r := c + 1; r < n && entityHeapLess(h[r], h[c]) {
-			c = r
-		}
-		if !entityHeapLess(h[c], item) {
-			break
-		}
-		h[i] = h[c]
-		i = c
-	}
-	h[i] = item
+	TopKSiftDown(h, i, semiJoinEntryBetter)
 }
 
 func entityBitIsSet(bm []uint64, row uint32) bool {
@@ -375,21 +342,18 @@ func colIsTrue(valid, val []uint64, row uint32) bool {
 func greatestPair(aVal []int64, aValid []uint64, bVal []int64, bValid []uint64, row uint32) (uint8, int64) {
 	hasA := int(row) < len(aVal) && (aValid == nil || entityBitIsSet(aValid, row))
 	hasB := int(row) < len(bVal) && (bValid == nil || entityBitIsSet(bValid, row))
-	if hasA && hasB {
-		av := aVal[row]
-		bv := bVal[row]
-		if bv > av {
-			return 1, bv
-		}
-		return 1, av
-	}
+	var av, bv int64
 	if hasA {
-		return 1, aVal[row]
+		av = aVal[row]
 	}
 	if hasB {
-		return 1, bVal[row]
+		bv = bVal[row]
 	}
-	return 0, 0
+	k, ok := GreatestTS(av, hasA, bv, hasB)
+	if !ok {
+		return 0, 0
+	}
+	return 1, k
 }
 
 func attrPairsContain(offs []uint32, data []AttrPair, row uint32, required []AttrPair) bool {

@@ -3,19 +3,16 @@ package query
 import (
 	"errors"
 	"math/bits"
-	"slices"
 
+	"github.com/thesyncim/vibedb/internal/bitmap"
 	"github.com/thesyncim/vibedb/internal/jsonb"
 )
 
 const (
-	mmMaxMembers   = 8
-	mmMaxPosTerms  = 32
-	mmMaxNegTerms  = 16
-	mmChunkBits    = 16
-	mmChunkWords   = 1024
-	mmMaxArrayCard = 4096
-	mmSparseProbe  = 1024
+	mmMaxMembers  = 8
+	mmMaxPosTerms = 32
+	mmMaxNegTerms = 16
+	mmSparseProbe = 1024
 )
 
 // ErrMultiMemberLimit reports a query exceeding the bounded member or term caps.
@@ -80,11 +77,11 @@ type MultiMemberStats struct {
 // MultiMemberScratch owns reusable buffers so QueryInto runs at 0 B/op,
 // 0 allocs/op warm.
 type MultiMemberScratch struct {
-	workWords [mmChunkWords]uint64
+	workWords [bitmap.ChunkWords]uint64
 	hitBuf    []uint16
-	posTerms  [mmMaxPosTerms]*mmBitmap
-	negTerms  [mmMaxNegTerms]*mmBitmap
-	memTerms  [mmMaxMembers]*mmBitmap
+	posTerms  [mmMaxPosTerms]*bitmap.Bitmap
+	negTerms  [mmMaxNegTerms]*bitmap.Bitmap
+	memTerms  [mmMaxMembers]*bitmap.Bitmap
 	dedupMem  [mmMaxMembers]string
 	heap      []MultiMemberRow
 	jsonbBuf  []byte
@@ -100,312 +97,6 @@ func (sc *MultiMemberScratch) reset() {
 	sc.keyBuf = sc.keyBuf[:0]
 }
 
-type mmChunkKind uint8
-
-const (
-	mmChunkArray mmChunkKind = iota
-	mmChunkBitmap
-	mmChunkRun
-)
-
-type mmChunk struct {
-	key    uint16
-	kind   mmChunkKind
-	card   uint32
-	arrOff uint32
-	arrLen uint16
-	bmpOff uint32
-	runOff uint32
-	runLen uint16
-}
-
-// mmBitmap stores a sorted set of uint32 doc IDs partitioned into 64K-doc
-// adaptive chunks backed by flat pointer-free slabs.
-type mmBitmap struct {
-	card   uint32
-	chunks []mmChunk
-	arrs   []uint16
-	bmps   []uint64
-	runs   []uint32 // packed start | ((end-start) << 16)
-}
-
-func buildMMBitmap(rawIDs []uint32) *mmBitmap {
-	if len(rawIDs) == 0 {
-		return nil
-	}
-	slices.Sort(rawIDs)
-	// Deduplicate in place.
-	n := 1
-	for i := 1; i < len(rawIDs); i++ {
-		if rawIDs[i] != rawIDs[n-1] {
-			rawIDs[n] = rawIDs[i]
-			n++
-		}
-	}
-	ids := rawIDs[:n]
-	bm := &mmBitmap{card: uint32(n)}
-	var runBuf []uint32
-	i := 0
-	for i < n {
-		ck := uint16(ids[i] >> mmChunkBits)
-		j := i + 1
-		for j < n && uint16(ids[j]>>mmChunkBits) == ck {
-			j++
-		}
-		card := j - i
-		// Count runs inside chunk [i, j).
-		runBuf = runBuf[:0]
-		start := uint16(ids[i])
-		prev := start
-		for k := i + 1; k < j; k++ {
-			v := uint16(ids[k])
-			if v == prev+1 {
-				prev = v
-				continue
-			}
-			runBuf = append(runBuf, uint32(start)|uint32(prev-start)<<16)
-			start, prev = v, v
-		}
-		runBuf = append(runBuf, uint32(start)|uint32(prev-start)<<16)
-
-		runBytes := len(runBuf) * 4
-		arrBytes := card * 2
-		bmpBytes := mmChunkWords * 8
-
-		ch := mmChunk{key: ck, card: uint32(card)}
-		switch {
-		case runBytes <= arrBytes && runBytes <= bmpBytes:
-			ch.kind = mmChunkRun
-			ch.runOff = uint32(len(bm.runs))
-			ch.runLen = uint16(len(runBuf))
-			bm.runs = append(bm.runs, runBuf...)
-		case card <= mmMaxArrayCard:
-			ch.kind = mmChunkArray
-			ch.arrOff = uint32(len(bm.arrs))
-			ch.arrLen = uint16(card)
-			for k := i; k < j; k++ {
-				bm.arrs = append(bm.arrs, uint16(ids[k]))
-			}
-		default:
-			ch.kind = mmChunkBitmap
-			ch.bmpOff = uint32(len(bm.bmps))
-			bm.bmps = append(bm.bmps, make([]uint64, mmChunkWords)...)
-			words := bm.bmps[ch.bmpOff : ch.bmpOff+mmChunkWords]
-			for k := i; k < j; k++ {
-				lo := uint16(ids[k])
-				words[lo>>6] |= 1 << (lo & 63)
-			}
-		}
-		bm.chunks = append(bm.chunks, ch)
-		i = j
-	}
-	return bm
-}
-
-func (b *mmBitmap) findChunk(key uint16) int {
-	lo, hi := 0, len(b.chunks)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if b.chunks[mid].key < key {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if lo < len(b.chunks) && b.chunks[lo].key == key {
-		return lo
-	}
-	return -1
-}
-
-func (b *mmBitmap) chunkContains(cIdx int, lo uint16) bool {
-	ch := &b.chunks[cIdx]
-	switch ch.kind {
-	case mmChunkArray:
-		arr := b.arrs[ch.arrOff : ch.arrOff+uint32(ch.arrLen)]
-		l, r := 0, len(arr)
-		for l < r {
-			m := int(uint(l+r) >> 1)
-			if arr[m] < lo {
-				l = m + 1
-			} else {
-				r = m
-			}
-		}
-		return l < len(arr) && arr[l] == lo
-	case mmChunkBitmap:
-		return b.bmps[ch.bmpOff+uint32(lo>>6)]&(1<<(lo&63)) != 0
-	case mmChunkRun:
-		runs := b.runs[ch.runOff : ch.runOff+uint32(ch.runLen)]
-		l, r := 0, len(runs)
-		for l < r {
-			m := int(uint(l+r) >> 1)
-			if uint16(runs[m]) <= lo {
-				l = m + 1
-			} else {
-				r = m
-			}
-		}
-		if l == 0 {
-			return false
-		}
-		packed := runs[l-1]
-		s := uint16(packed)
-		e := s + uint16(packed>>16)
-		return lo <= e
-	default:
-		return false
-	}
-}
-
-func (b *mmBitmap) contains(docID uint32) bool {
-	cIdx := b.findChunk(uint16(docID >> mmChunkBits))
-	if cIdx < 0 {
-		return false
-	}
-	return b.chunkContains(cIdx, uint16(docID))
-}
-
-func (b *mmBitmap) loadChunkInto(dst *[mmChunkWords]uint64, cIdx int) {
-	ch := &b.chunks[cIdx]
-	switch ch.kind {
-	case mmChunkBitmap:
-		copy(dst[:], b.bmps[ch.bmpOff:ch.bmpOff+mmChunkWords])
-	case mmChunkArray:
-		clear(dst[:])
-		arr := b.arrs[ch.arrOff : ch.arrOff+uint32(ch.arrLen)]
-		for _, lo := range arr {
-			dst[lo>>6] |= 1 << (lo & 63)
-		}
-	case mmChunkRun:
-		clear(dst[:])
-		runs := b.runs[ch.runOff : ch.runOff+uint32(ch.runLen)]
-		for _, packed := range runs {
-			setRunBits(dst, int(uint16(packed)), int(uint16(packed)+uint16(packed>>16)))
-		}
-	}
-}
-
-func (b *mmBitmap) andChunkInto(dst *[mmChunkWords]uint64, cIdx int, hitBuf []uint16) ([]uint16, bool) {
-	ch := &b.chunks[cIdx]
-	switch ch.kind {
-	case mmChunkBitmap:
-		src := b.bmps[ch.bmpOff : ch.bmpOff+mmChunkWords]
-		var any uint64
-		for i := range mmChunkWords {
-			w := dst[i] & src[i]
-			dst[i] = w
-			any |= w
-		}
-		return hitBuf, any != 0
-	case mmChunkArray:
-		// Collect surviving positions into reusable hitBuf instead of zeroing
-		// and copying a second 8 KiB stack bitmap.
-		arr := b.arrs[ch.arrOff : ch.arrOff+uint32(ch.arrLen)]
-		hits := hitBuf[:0]
-		for _, lo := range arr {
-			if dst[lo>>6]&(uint64(1)<<(lo&63)) != 0 {
-				hits = append(hits, lo)
-			}
-		}
-		if len(hits) == 0 {
-			return hits, false
-		}
-		clear(dst[:])
-		for _, lo := range hits {
-			dst[lo>>6] |= uint64(1) << (lo & 63)
-		}
-		return hits, true
-	case mmChunkRun:
-		// Mask out gaps directly in place in dst without a second 8 KiB buffer.
-		runs := b.runs[ch.runOff : ch.runOff+uint32(ch.runLen)]
-		var any uint64
-		prevWord := 0
-		prevMask := uint64(0)
-		for _, packed := range runs {
-			s := int(uint16(packed))
-			e := s + int(uint16(packed>>16))
-			w0, w1 := s>>6, e>>6
-			if prevWord < w0 {
-				w := dst[prevWord] & prevMask
-				dst[prevWord] = w
-				any |= w
-				clear(dst[prevWord+1 : w0])
-				prevMask = 0
-				prevWord = w0
-			}
-			if w0 == w1 {
-				prevMask |= (^uint64(0) << uint(s&63)) & (^uint64(0) >> uint(63-(e&63)))
-				continue
-			}
-			w := dst[w0] & (prevMask | (^uint64(0) << uint(s&63)))
-			dst[w0] = w
-			any |= w
-			for wi := w0 + 1; wi < w1; wi++ {
-				any |= dst[wi]
-			}
-			prevWord = w1
-			prevMask = ^uint64(0) >> uint(63-(e&63))
-		}
-		if prevWord < mmChunkWords {
-			w := dst[prevWord] & prevMask
-			dst[prevWord] = w
-			any |= w
-			clear(dst[prevWord+1:])
-		}
-		return hitBuf, any != 0
-	default:
-		return hitBuf, false
-	}
-}
-
-func (b *mmBitmap) andNotChunkInto(dst *[mmChunkWords]uint64, cIdx int) {
-	ch := &b.chunks[cIdx]
-	switch ch.kind {
-	case mmChunkBitmap:
-		src := b.bmps[ch.bmpOff : ch.bmpOff+mmChunkWords]
-		for i := range mmChunkWords {
-			dst[i] &^= src[i]
-		}
-	case mmChunkArray:
-		arr := b.arrs[ch.arrOff : ch.arrOff+uint32(ch.arrLen)]
-		for _, lo := range arr {
-			dst[lo>>6] &^= 1 << (lo & 63)
-		}
-	case mmChunkRun:
-		runs := b.runs[ch.runOff : ch.runOff+uint32(ch.runLen)]
-		for _, packed := range runs {
-			clearRunBits(dst, int(uint16(packed)), int(uint16(packed)+uint16(packed>>16)))
-		}
-	}
-}
-
-func setRunBits(dst *[mmChunkWords]uint64, s, e int) {
-	w0, w1 := s>>6, e>>6
-	if w0 == w1 {
-		dst[w0] |= (^uint64(0) << uint(s&63)) & (^uint64(0) >> uint(63-(e&63)))
-		return
-	}
-	dst[w0] |= ^uint64(0) << uint(s&63)
-	for wi := w0 + 1; wi < w1; wi++ {
-		dst[wi] = ^uint64(0)
-	}
-	dst[w1] |= ^uint64(0) >> uint(63-(e&63))
-}
-
-func clearRunBits(dst *[mmChunkWords]uint64, s, e int) {
-	w0, w1 := s>>6, e>>6
-	if w0 == w1 {
-		dst[w0] &^= (^uint64(0) << uint(s&63)) & (^uint64(0) >> uint(63-(e&63)))
-		return
-	}
-	dst[w0] &^= ^uint64(0) << uint(s&63)
-	for wi := w0 + 1; wi < w1; wi++ {
-		dst[wi] = 0
-	}
-	dst[w1] &^= ^uint64(0) >> uint(63-(e&63))
-}
-
 // MultiMemberIndex indexes entities and membership links with compressed
 // hybrid bitmaps for zero-row-touch JSONB containment, key-existence negation,
 // and multi-member intersection followed by Top-K selection.
@@ -417,13 +108,13 @@ type MultiMemberIndex struct {
 	attrsOff    []uint32
 	attrsSlab   []byte
 
-	objectDocs    *mmBitmap
-	tenantBitmaps map[string]*mmBitmap
-	kindBitmaps   map[string]*mmBitmap
-	memberBitmaps map[string]*mmBitmap
-	keyExists     map[string]*mmBitmap
-	keyVal        map[string]*mmBitmap
-	keyArrayElem  map[string]*mmBitmap
+	objectDocs    *bitmap.Bitmap
+	tenantBitmaps map[string]*bitmap.Bitmap
+	kindBitmaps   map[string]*bitmap.Bitmap
+	memberBitmaps map[string]*bitmap.Bitmap
+	keyExists     map[string]*bitmap.Bitmap
+	keyVal        map[string]*bitmap.Bitmap
+	keyArrayElem  map[string]*bitmap.Bitmap
 }
 
 // NumEntities returns the number of indexed entities.
@@ -439,12 +130,12 @@ func BuildMultiMemberIndex(entities []MultiMemberEntity, links []MultiMemberLink
 		tsValues:      make([]int64, n),
 		tsValid:       make([]uint64, (n+63)>>6),
 		attrsOff:      make([]uint32, n+1),
-		tenantBitmaps: make(map[string]*mmBitmap),
-		kindBitmaps:   make(map[string]*mmBitmap),
-		memberBitmaps: make(map[string]*mmBitmap),
-		keyExists:     make(map[string]*mmBitmap),
-		keyVal:        make(map[string]*mmBitmap),
-		keyArrayElem:  make(map[string]*mmBitmap),
+		tenantBitmaps: make(map[string]*bitmap.Bitmap),
+		kindBitmaps:   make(map[string]*bitmap.Bitmap),
+		memberBitmaps: make(map[string]*bitmap.Bitmap),
+		keyExists:     make(map[string]*bitmap.Bitmap),
+		keyVal:        make(map[string]*bitmap.Bitmap),
+		keyArrayElem:  make(map[string]*bitmap.Bitmap),
 	}
 
 	entityToDoc := make(map[uint64]uint32, n)
@@ -538,24 +229,24 @@ func BuildMultiMemberIndex(entities []MultiMemberEntity, links []MultiMemberLink
 		memberRaw[acct] = append(memberRaw[acct], docID)
 	}
 
-	idx.objectDocs = buildMMBitmap(objDocs)
+	idx.objectDocs = bitmap.Build(objDocs)
 	for k, ids := range tenantRaw {
-		idx.tenantBitmaps[k] = buildMMBitmap(ids)
+		idx.tenantBitmaps[k] = bitmap.Build(ids)
 	}
 	for k, ids := range kindRaw {
-		idx.kindBitmaps[k] = buildMMBitmap(ids)
+		idx.kindBitmaps[k] = bitmap.Build(ids)
 	}
 	for k, ids := range memberRaw {
-		idx.memberBitmaps[k] = buildMMBitmap(ids)
+		idx.memberBitmaps[k] = bitmap.Build(ids)
 	}
 	for k, ids := range keyExistsRaw {
-		idx.keyExists[k] = buildMMBitmap(ids)
+		idx.keyExists[k] = bitmap.Build(ids)
 	}
 	for k, ids := range keyValRaw {
-		idx.keyVal[k] = buildMMBitmap(ids)
+		idx.keyVal[k] = bitmap.Build(ids)
 	}
 	for k, ids := range keyArrRaw {
-		idx.keyArrayElem[k] = buildMMBitmap(ids)
+		idx.keyArrayElem[k] = bitmap.Build(ids)
 	}
 	return idx, nil
 }
@@ -564,17 +255,12 @@ func BuildMultiMemberIndex(entities []MultiMemberEntity, links []MultiMemberLink
 // bitmap index and column slabs.
 func (idx *MultiMemberIndex) EstimatedBytes() int {
 	total := len(idx.entityIDs)*8 + len(idx.tsValues)*8 + len(idx.tsValid)*8 + len(idx.attrsOff)*4 + len(idx.attrsSlab)
-	addMap := func(m map[string]*mmBitmap) {
+	addMap := func(m map[string]*bitmap.Bitmap) {
 		for _, bm := range m {
-			if bm == nil {
-				continue
-			}
-			total += len(bm.chunks)*24 + len(bm.arrs)*2 + len(bm.bmps)*8 + len(bm.runs)*4
+			total += bm.EstimatedBytes()
 		}
 	}
-	if idx.objectDocs != nil {
-		total += len(idx.objectDocs.chunks)*24 + len(idx.objectDocs.arrs)*2 + len(idx.objectDocs.bmps)*8 + len(idx.objectDocs.runs)*4
-	}
+	total += idx.objectDocs.EstimatedBytes()
 	addMap(idx.tenantBitmaps)
 	addMap(idx.kindBitmaps)
 	addMap(idx.memberBitmaps)
@@ -752,93 +438,7 @@ func (idx *MultiMemberIndex) rowAt(docID uint32) MultiMemberRow {
 // betterMMRow reports whether a ranks strictly ahead of b under
 // ORDER BY ts DESC NULLS LAST, entity_id ASC.
 func betterMMRow(a, b MultiMemberRow) bool {
-	if a.TimestampNull != b.TimestampNull {
-		return !a.TimestampNull
-	}
-	if !a.TimestampNull && a.Timestamp != b.Timestamp {
-		return a.Timestamp > b.Timestamp
-	}
-	return a.EntityID < b.EntityID
-}
-
-func pushMMTopK(heap []MultiMemberRow, limit int, cand MultiMemberRow) []MultiMemberRow {
-	if len(heap) < limit {
-		heap = append(heap, cand)
-		i := len(heap) - 1
-		// Min-heap by betterMMRow: root holds the worst element currently kept.
-		for i > 0 {
-			p := (i - 1) >> 1
-			if betterMMRow(heap[p], heap[i]) {
-				heap[p], heap[i] = heap[i], heap[p]
-				i = p
-				continue
-			}
-			break
-		}
-		return heap
-	}
-	if !betterMMRow(cand, heap[0]) {
-		return heap
-	}
-	heap[0] = cand
-	i := 0
-	n := len(heap)
-	for {
-		l := (i << 1) + 1
-		if l >= n {
-			break
-		}
-		worst := l
-		if r := l + 1; r < n && betterMMRow(heap[worst], heap[r]) {
-			worst = r
-		}
-		if betterMMRow(heap[i], heap[worst]) {
-			heap[i], heap[worst] = heap[worst], heap[i]
-			i = worst
-			continue
-		}
-		break
-	}
-	return heap
-}
-
-func drainMMTopK(dst, heap []MultiMemberRow) []MultiMemberRow {
-	n := len(heap)
-	if n == 0 {
-		return dst
-	}
-	start := len(dst)
-	if cap(dst)-start < n {
-		grown := make([]MultiMemberRow, start+n)
-		copy(grown, dst)
-		dst = grown
-	} else {
-		dst = dst[:start+n]
-	}
-	for out := n - 1; out >= 0; out-- {
-		dst[start+out] = heap[0]
-		last := len(heap) - 1
-		heap[0] = heap[last]
-		heap = heap[:last]
-		i := 0
-		for {
-			l := (i << 1) + 1
-			if l >= last {
-				break
-			}
-			worst := l
-			if r := l + 1; r < last && betterMMRow(heap[worst], heap[r]) {
-				worst = r
-			}
-			if betterMMRow(heap[i], heap[worst]) {
-				heap[i], heap[worst] = heap[worst], heap[i]
-				i = worst
-				continue
-			}
-			break
-		}
-	}
-	return dst
+	return DefaultRecencyOrder().Outranks(a.Timestamp, !a.TimestampNull, a.EntityID, b.Timestamp, !b.TimestampNull, b.EntityID)
 }
 
 // QueryInto executes q strictly in compressed bitmap space before reading any
@@ -882,8 +482,8 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 	}
 
 	posN := 0
-	addPos := func(bm *mmBitmap) bool {
-		if bm == nil || bm.card == 0 {
+	addPos := func(bm *bitmap.Bitmap) bool {
+		if bm == nil || bm.Card == 0 {
 			return false
 		}
 		sc.posTerms[posN] = bm
@@ -924,7 +524,7 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 	negN := 0
 	for _, nk := range q.NotHasKeys {
 		bm := idx.keyExists[nk]
-		if bm == nil || bm.card == 0 {
+		if bm == nil || bm.Card == 0 {
 			continue
 		}
 		if negN >= mmMaxNegTerms {
@@ -1020,7 +620,7 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 	if memCount > 0 {
 		for i := range memCount {
 			bm := idx.memberBitmaps[sc.dedupMem[i]]
-			if bm != nil && bm.card > 0 {
+			if bm != nil && bm.Card > 0 {
 				sc.memTerms[memPresent] = bm
 				memPresent++
 			}
@@ -1051,7 +651,7 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 	for i := 1; i < posN; i++ {
 		cur := pos[i]
 		j := i - 1
-		for j >= 0 && pos[j].card > cur.card {
+		for j >= 0 && pos[j].Card > cur.Card {
 			pos[j+1] = pos[j]
 			j--
 		}
@@ -1063,20 +663,20 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 	rarest := pos[0]
 	var cIdx [mmMaxPosTerms]int
 	var negIdx [mmMaxNegTerms]int
-	for rc := range rarest.chunks {
-		ck := rarest.chunks[rc].key
+	for rc := range rarest.Chunks {
+		ck := rarest.Chunks[rc].Key
 		cIdx[0] = rc
 		missing := false
 		driverPos := 0
-		minCard := rarest.chunks[rc].card
+		minCard := rarest.Chunks[rc].Card
 		for t := 1; t < posN; t++ {
-			ci := pos[t].findChunk(ck)
+			ci := pos[t].FindChunk(ck)
 			if ci < 0 {
 				missing = true
 				break
 			}
 			cIdx[t] = ci
-			if cCard := pos[t].chunks[ci].card; cCard < minCard {
+			if cCard := pos[t].Chunks[ci].Card; cCard < minCard {
 				minCard = cCard
 				driverPos = t
 			}
@@ -1087,33 +687,33 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 		}
 		sc.Stats.ChunksScanned++
 		for ni := range neg {
-			negIdx[ni] = neg[ni].findChunk(ck)
+			negIdx[ni] = neg[ni].FindChunk(ck)
 		}
 
 		driverBM := pos[driverPos]
-		driverCh := &driverBM.chunks[cIdx[driverPos]]
-		baseDoc := uint32(ck) << mmChunkBits
+		driverCh := &driverBM.Chunks[cIdx[driverPos]]
+		baseDoc := uint32(ck) << bitmap.ChunkBits
 
 		// Sparse driver: avoid clearing 8 KiB. When a second Array chunk is
 		// present, merge both sorted arrays linearly before probing the rest.
-		if driverCh.kind == mmChunkArray && driverCh.card <= mmSparseProbe {
+		if driverCh.Kind == bitmap.ChunkArray && driverCh.Card <= mmSparseProbe {
 			secondPos := -1
 			var secondCard uint32
 			for t := range posN {
 				if t == driverPos {
 					continue
 				}
-				ch := &pos[t].chunks[cIdx[t]]
-				if ch.kind == mmChunkArray && (secondPos < 0 || ch.card < secondCard) {
+				ch := &pos[t].Chunks[cIdx[t]]
+				if ch.Kind == bitmap.ChunkArray && (secondPos < 0 || ch.Card < secondCard) {
 					secondPos = t
-					secondCard = ch.card
+					secondCard = ch.Card
 				}
 			}
-			arrA := driverBM.arrs[driverCh.arrOff : driverCh.arrOff+uint32(driverCh.arrLen)]
+			arrA := driverBM.Arrays[driverCh.ArrOff : driverCh.ArrOff+uint32(driverCh.ArrLen)]
 			if secondPos >= 0 {
 				secondBM := pos[secondPos]
-				secondCh := &secondBM.chunks[cIdx[secondPos]]
-				arrB := secondBM.arrs[secondCh.arrOff : secondCh.arrOff+uint32(secondCh.arrLen)]
+				secondCh := &secondBM.Chunks[cIdx[secondPos]]
+				arrB := secondBM.Arrays[secondCh.ArrOff : secondCh.ArrOff+uint32(secondCh.ArrLen)]
 				ia, ib := 0, 0
 				for ia < len(arrA) && ib < len(arrB) {
 					va, vb := arrA[ia], arrB[ib]
@@ -1132,7 +732,7 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 						if t == driverPos || t == secondPos {
 							continue
 						}
-						if !pos[t].chunkContains(cIdx[t], va) {
+						if !pos[t].ChunkContains(cIdx[t], va) {
 							ok = false
 							break
 						}
@@ -1142,7 +742,7 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 					}
 					excluded := false
 					for ni := range neg {
-						if negIdx[ni] >= 0 && neg[ni].chunkContains(negIdx[ni], va) {
+						if negIdx[ni] >= 0 && neg[ni].ChunkContains(negIdx[ni], va) {
 							excluded = true
 							break
 						}
@@ -1160,7 +760,7 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 					if t == driverPos {
 						continue
 					}
-					if !pos[t].chunkContains(cIdx[t], lo) {
+					if !pos[t].ChunkContains(cIdx[t], lo) {
 						ok = false
 						break
 					}
@@ -1170,7 +770,7 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 				}
 				excluded := false
 				for ni := range neg {
-					if negIdx[ni] >= 0 && neg[ni].chunkContains(negIdx[ni], lo) {
+					if negIdx[ni] >= 0 && neg[ni].ChunkContains(negIdx[ni], lo) {
 						excluded = true
 						break
 					}
@@ -1184,14 +784,14 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 		}
 
 		// Dense driver: intersect in reusable L1D word-bitset scratch.
-		driverBM.loadChunkInto(&sc.workWords, cIdx[driverPos])
+		driverBM.LoadChunkInto(&sc.workWords, cIdx[driverPos])
 		nonEmpty := true
 		for t := range posN {
 			if t == driverPos {
 				continue
 			}
 			var ok bool
-			sc.hitBuf, ok = pos[t].andChunkInto(&sc.workWords, cIdx[t], sc.hitBuf)
+			sc.hitBuf, ok = pos[t].AndChunkInto(&sc.workWords, cIdx[t], sc.hitBuf)
 			if !ok {
 				nonEmpty = false
 				break
@@ -1202,10 +802,10 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 		}
 		for ni := range neg {
 			if negIdx[ni] >= 0 {
-				neg[ni].andNotChunkInto(&sc.workWords, negIdx[ni])
+				neg[ni].AndNotChunkInto(&sc.workWords, negIdx[ni])
 			}
 		}
-		for wi := range mmChunkWords {
+		for wi := range bitmap.ChunkWords {
 			w := sc.workWords[wi]
 			for w != 0 {
 				tz := bits.TrailingZeros64(w)
@@ -1215,13 +815,13 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 		}
 	}
 
-	return drainMMTopK(dst, sc.heap), nil
+	return TopKDrainAppend(dst, sc.heap, betterMMRow), nil
 }
 
 func (idx *MultiMemberIndex) considerDoc(
 	sc *MultiMemberScratch,
 	docID uint32,
-	mem []*mmBitmap,
+	mem []*bitmap.Bitmap,
 	having int,
 	useHavingCheck, needVerify bool,
 	needle jsonb.Value,
@@ -1232,7 +832,7 @@ func (idx *MultiMemberIndex) considerDoc(
 		hits := 0
 		rem := len(mem)
 		for i := range mem {
-			if mem[i].contains(docID) {
+			if mem[i].Contains(docID) {
 				hits++
 				if hits >= having {
 					break
@@ -1253,5 +853,5 @@ func (idx *MultiMemberIndex) considerDoc(
 			return
 		}
 	}
-	sc.heap = pushMMTopK(sc.heap, limit, idx.rowAt(docID))
+	sc.heap, _ = TopKPush(sc.heap, limit, idx.rowAt(docID), betterMMRow)
 }
