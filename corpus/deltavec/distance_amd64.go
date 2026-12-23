@@ -38,6 +38,8 @@ func dotF32U8AVX2(q []float32, codes []uint8) float64 {
 	if n < 16 {
 		return dotF32U8Scalar(q, codes)
 	}
+	q = q[:n]
+	codes = codes[:n]
 	var sum float64
 	for off := 0; off < n; {
 		end := off + avx2BlockSize
@@ -48,11 +50,12 @@ func dotF32U8AVX2(q []float32, codes []uint8) float64 {
 		acc1 := archsimd.BroadcastFloat32x8(0)
 		i := off
 		for ; i+16 <= end; i += 16 {
-			w16 := archsimd.LoadUint8x16(codes[i : i+16]).ExtendToUint16()
+			w16 := archsimd.LoadUint8x16Array((*[16]uint8)(codes[i : i+16])).ExtendToUint16()
+			pq := (*[16]float32)(q[i : i+16])
 			f0 := w16.GetLo().ExtendToUint32().BitsToInt32().ConvertToFloat32()
 			f1 := w16.GetHi().ExtendToUint32().BitsToInt32().ConvertToFloat32()
-			acc0 = archsimd.LoadFloat32x8(q[i:i+8]).MulAdd(f0, acc0)
-			acc1 = archsimd.LoadFloat32x8(q[i+8:i+16]).MulAdd(f1, acc1)
+			acc0 = archsimd.LoadFloat32x8Array((*[8]float32)(pq[0:8])).MulAdd(f0, acc0)
+			acc1 = archsimd.LoadFloat32x8Array((*[8]float32)(pq[8:16])).MulAdd(f1, acc1)
 		}
 		sum += sumF32x8ToF64(acc0.Add(acc1))
 		for ; i < end; i++ {
@@ -71,6 +74,8 @@ func dotAndStatsF32U8AVX2(q []float32, codes []uint8) (dot float64, sumC, sumC2 
 	if n < 16 {
 		return dotAndStatsF32U8Scalar(q, codes)
 	}
+	q = q[:n]
+	codes = codes[:n]
 
 	ones16 := archsimd.BroadcastInt16x16(1)
 	// Process in blocks of at most 4096 elements so both float32 FMA lanes
@@ -88,15 +93,16 @@ func dotAndStatsF32U8AVX2(q []float32, codes []uint8) (dot float64, sumC, sumC2 
 
 		i := off
 		for ; i+16 <= end; i += 16 {
-			w16 := archsimd.LoadUint8x16(codes[i : i+16]).ExtendToUint16()
+			w16 := archsimd.LoadUint8x16Array((*[16]uint8)(codes[i : i+16])).ExtendToUint16()
+			pq := (*[16]float32)(q[i : i+16])
 			i16 := w16.AsInt16x16()
 			c1Acc = c1Acc.Add(i16.DotProductPairs(ones16))
 			c2Acc = c2Acc.Add(i16.DotProductPairs(i16))
 
 			f0 := w16.GetLo().ExtendToUint32().BitsToInt32().ConvertToFloat32()
 			f1 := w16.GetHi().ExtendToUint32().BitsToInt32().ConvertToFloat32()
-			acc0 = archsimd.LoadFloat32x8(q[i:i+8]).MulAdd(f0, acc0)
-			acc1 = archsimd.LoadFloat32x8(q[i+8:i+16]).MulAdd(f1, acc1)
+			acc0 = archsimd.LoadFloat32x8Array((*[8]float32)(pq[0:8])).MulAdd(f0, acc0)
+			acc1 = archsimd.LoadFloat32x8Array((*[8]float32)(pq[8:16])).MulAdd(f1, acc1)
 		}
 		dot += sumF32x8ToF64(acc0.Add(acc1))
 		sumC += sumI32x8ToU64(c1Acc)
@@ -120,6 +126,8 @@ func l2SqF32U8AVX2(q []float32, codes []uint8, minVal, scale float32) float64 {
 	if n < 16 {
 		return l2SqF32U8Scalar(q, codes, minVal, scale)
 	}
+	q = q[:n]
+	codes = codes[:n]
 	vMin := archsimd.BroadcastFloat32x8(minVal)
 	vScale := archsimd.BroadcastFloat32x8(scale)
 	m64, s64 := float64(minVal), float64(scale)
@@ -133,11 +141,12 @@ func l2SqF32U8AVX2(q []float32, codes []uint8, minVal, scale float32) float64 {
 		acc1 := archsimd.BroadcastFloat32x8(0)
 		i := off
 		for ; i+16 <= end; i += 16 {
-			w16 := archsimd.LoadUint8x16(codes[i : i+16]).ExtendToUint16()
+			w16 := archsimd.LoadUint8x16Array((*[16]uint8)(codes[i : i+16])).ExtendToUint16()
+			pq := (*[16]float32)(q[i : i+16])
 			r0 := w16.GetLo().ExtendToUint32().BitsToInt32().ConvertToFloat32().MulAdd(vScale, vMin)
 			r1 := w16.GetHi().ExtendToUint32().BitsToInt32().ConvertToFloat32().MulAdd(vScale, vMin)
-			d0 := archsimd.LoadFloat32x8(q[i : i+8]).Sub(r0)
-			d1 := archsimd.LoadFloat32x8(q[i+8 : i+16]).Sub(r1)
+			d0 := archsimd.LoadFloat32x8Array((*[8]float32)(pq[0:8])).Sub(r0)
+			d1 := archsimd.LoadFloat32x8Array((*[8]float32)(pq[8:16])).Sub(r1)
 			acc0 = d0.MulAdd(d0, acc0)
 			acc1 = d1.MulAdd(d1, acc1)
 		}

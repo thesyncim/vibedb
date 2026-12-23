@@ -7,7 +7,6 @@ import (
 	"math"
 	"math/bits"
 	"slices"
-	"sort"
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -806,9 +805,16 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 		newFloors[0] = c.primaryTailSplit.leaves[len(c.primaryTailSplit.leaves)-1].localFloor
 	}
 	for at, cut := range cuts {
-		position := sort.Search(len(unionKeys), func(i int) bool {
-			return bytes.Compare(unionKeys[i], cut) >= 0
-		})
+		lo, hi := 0, len(unionKeys)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if bytes.Compare(unionKeys[mid], cut) < 0 {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		position := lo
 		if position <= 0 || position >= len(unionKeys) ||
 			!bytes.Equal(unionKeys[position], cut) {
 			return stagedPrimaryBatch{}, storeio.ErrInvalidWrite

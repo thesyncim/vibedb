@@ -84,8 +84,10 @@ func AppendOperation(dst []byte, operation Operation) ([]byte, error) {
 		return dst, errors.Join(ErrOperation, err)
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, operationHeaderBytes+len(certificateRaw)+count*targetGroupBytes+operationTrailerBytes)...)
+	total := operationHeaderBytes + len(certificateRaw) + count*targetGroupBytes + operationTrailerBytes
+	dst = slices.Grow(dst, total)[:start+total]
 	raw := dst[start:]
+	clear(raw)
 	copy(raw[:8], operationMagic[:])
 	binary.BigEndian.PutUint16(raw[8:10], 1)
 	binary.BigEndian.PutUint32(raw[12:16], uint32(count))

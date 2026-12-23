@@ -227,7 +227,7 @@ type Encoder struct {
 	chunkPlans      []vecPlan
 	dictLensPlan    vecPlan
 	codesPlan       vecPlan
-	lz4             lz4.Compressor
+	lz4             *lz4.Compressor
 	lz4Buf          []byte
 	seed            uint64
 	remap           []int64
@@ -633,6 +633,9 @@ func (e *Encoder) appendSection(dst, data []byte) []byte {
 		need := lz4.CompressBlockBound(len(data))
 		if cap(e.lz4Buf) < need {
 			e.lz4Buf = make([]byte, need)
+		}
+		if e.lz4 == nil {
+			e.lz4 = new(lz4.Compressor)
 		}
 		n, err := e.lz4.CompressBlock(data, e.lz4Buf[:need])
 		if err == nil && n > 0 && n <= len(data)-len(data)/8 {

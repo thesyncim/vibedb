@@ -463,6 +463,44 @@ func storeIndexMaskBranchBuild(entries []storeIndexChunkMask, level uint8) *stor
 	return node
 }
 
+// setFresh OR-merges a non-zero chunk mask into an unshared, freshly
+// constructed wide vector without path-copying existing nodes.
+func (v storeIndexMaskVector) setFresh(id uint32, mask uint64) storeIndexMaskVector {
+	if mask == 0 {
+		return v
+	}
+	if v.depth == 0 {
+		v.depth = storeIndexMaskMinDepth
+	}
+	for uint64(id) >= storeIndexMaskCapacity(v.depth) {
+		v.root = &storeIndexMaskBranch{children: [32]*storeIndexMaskBranch{v.root}}
+		v.depth++
+	}
+	if v.root == nil {
+		v.root = new(storeIndexMaskBranch)
+	}
+	node := v.root
+	for level := v.depth; level > 1; level-- {
+		i := (id >> (uint(level) * 5)) & 31
+		if node.children[i] == nil {
+			node.children[i] = new(storeIndexMaskBranch)
+		}
+		node = node.children[i]
+	}
+	li := (id >> 5) & 31
+	leaf := node.leaves[li]
+	if leaf == nil {
+		leaf = new(storeIndexMaskLeaf)
+		node.leaves[li] = leaf
+	}
+	slot := id & 31
+	if leaf.masks[slot] == 0 {
+		v.words++
+	}
+	leaf.masks[slot] |= mask
+	return v
+}
+
 // mergeSorted OR-merges strictly ascending non-zero changes into v in one
 // recursive radix pass without allocating an intermediate merged slice.
 // Untouched subtrees of v are shared directly by pointer; touched nodes are

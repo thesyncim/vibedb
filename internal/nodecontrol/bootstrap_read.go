@@ -256,7 +256,8 @@ func AppendBootstrapReadRequest(dst []byte, request BootstrapReadRequest) ([]byt
 		return dst, ErrBootstrapRead
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, bootstrapReadRequestHeader)...)
+	var header [bootstrapReadRequestHeader]byte
+	dst = append(dst, header[:]...)
 	raw := dst[start:]
 	copy(raw[:8], bootstrapReadRequestMagic[:])
 	raw[8] = bootstrapReadVersion
@@ -287,7 +288,8 @@ func OpenBootstrapReadRequest(raw []byte) (BootstrapReadRequest, error) {
 }
 
 func WriteBootstrapReadRequest(writer io.Writer, request BootstrapReadRequest) error {
-	raw, err := AppendBootstrapReadRequest(nil, request)
+	var buf [bootstrapReadRequestHeader]byte
+	raw, err := AppendBootstrapReadRequest(buf[:0], request)
 	if err != nil {
 		return err
 	}
@@ -315,8 +317,10 @@ func AppendBootstrapReadReply(dst []byte, reply BootstrapReadReply) ([]byte, err
 		return dst, errors.Join(ErrBootstrapRead, err)
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, bootstrapReadResponseHeader+len(payload))...)
+	total := bootstrapReadResponseHeader + len(payload)
+	dst = slices.Grow(dst, total)[:start+total]
 	raw := dst[start:]
+	clear(raw[:bootstrapReadResponseHeader])
 	copy(raw[:8], bootstrapReadResponseMagic[:])
 	raw[8] = bootstrapReadVersion
 	raw[9] = bootstrapReadResponseSuccess

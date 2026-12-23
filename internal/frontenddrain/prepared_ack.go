@@ -299,6 +299,80 @@ func serviceDirectoryDigest(directory serviceauthz.ServiceDirectoryCut) [32]byte
 	return sha256.Sum256(raw)
 }
 
+// extractCanonicalObjectField locates a top-level object field value inside
+// canonical JSON emitted by vibejson.Marshal (no whitespace, exact key order).
+// Because callers verify bytes.Equal(canonical, cutRaw), the returned slice is
+// byte-for-byte identical to marshaling that field value independently.
+func extractCanonicalObjectField(canonical, keyToken []byte) ([]byte, bool) {
+	idx := bytes.Index(canonical, keyToken)
+	if idx < 0 {
+		return nil, false
+	}
+	start := idx + len(keyToken)
+	if start >= len(canonical) || canonical[start] != '{' {
+		return nil, false
+	}
+	depth := 0
+	inStr := false
+	esc := false
+	for i := start; i < len(canonical); i++ {
+		c := canonical[i]
+		if inStr {
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return canonical[start : i+1], true
+			}
+		}
+	}
+	return nil, false
+}
+
+var serviceDirectoryFieldKey = []byte(`,"ServiceDirectory":`)
+
+// verifyCanonicalCut verifies cutRaw against the unmarshaled cut in a single
+// vibejson.Marshal(&cut) pass by hashing the canonical ServiceDirectory slice
+// directly from cutRaw once exact byte equality is proven.
+func (cut PreparedAckCut) verifyCanonicalCut(cutRaw []byte) (replication.Digest, [32]byte, error) {
+	if !cut.validStructure() || cut.ServiceDirectoryDigest == (replication.Digest{}) {
+		return replication.Digest{}, [32]byte{}, ErrPreparedAckWire
+	}
+	canonicalCut := cut
+	if len(canonicalCut.SourceRoster) == 0 {
+		canonicalCut.SourceRoster = nil
+	}
+	if len(canonicalCut.Subjects) == 0 {
+		canonicalCut.Subjects = nil
+	}
+	canonical, err := vibejson.Marshal(&canonicalCut)
+	if err != nil || len(canonical) == 0 || len(canonical) > MaxPreparedAckCutBytes || !bytes.Equal(canonical, cutRaw) {
+		return replication.Digest{}, [32]byte{}, ErrPreparedAckWire
+	}
+	svcRaw, ok := extractCanonicalObjectField(cutRaw, serviceDirectoryFieldKey)
+	if !ok {
+		return replication.Digest{}, [32]byte{}, ErrPreparedAckWire
+	}
+	sdDigest := replication.Digest(sha256.Sum256(svcRaw))
+	if sdDigest != cut.ServiceDirectoryDigest {
+		return replication.Digest{}, [32]byte{}, ErrPreparedAckWire
+	}
+	return sdDigest, sha256.Sum256(cutRaw), nil
+}
+
 // canonicalizeAndMarshal validates cut, computes ServiceDirectoryDigest once,
 // encodes canonical JSON once, and computes its SHA-256 cut digest once.
 func (cut PreparedAckCut) canonicalizeAndMarshal() (
@@ -433,8 +507,7 @@ func OpenPreparedAckRequest(raw []byte) (PreparedAckRequest, error) {
 		request.SourceCut.ServiceDirectoryDigest != serviceDigest {
 		return PreparedAckRequest{}, ErrPreparedAckWire
 	}
-	_, canonical, _, _, err := request.SourceCut.canonicalizeAndMarshal()
-	if err != nil || !bytes.Equal(canonical, cutRaw) {
+	if _, _, err := request.SourceCut.verifyCanonicalCut(cutRaw); err != nil {
 		return PreparedAckRequest{}, ErrPreparedAckWire
 	}
 	return request, nil

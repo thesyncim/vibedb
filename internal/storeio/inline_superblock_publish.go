@@ -17,7 +17,9 @@ func (b *Batch) SetInlineSuperblock(root InlineSuperblock) error {
 		return ErrInvalidWrite
 	}
 	page := buffer[:root.PageSize]
-	clear(page)
+	if len(page) > InlineSuperblockSize {
+		clear(page[InlineSuperblockSize:])
+	}
 	if _, err := EncodeInlineSuperblock(page, root); err != nil {
 		return err
 	}

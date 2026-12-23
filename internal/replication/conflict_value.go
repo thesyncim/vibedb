@@ -1,7 +1,6 @@
 package replication
 
 import (
-	"bytes"
 	"encoding/binary"
 )
 
@@ -21,7 +20,7 @@ func AppendConflictValue(dst, candidate, program []byte) ([]byte, error) {
 // OpenConflictValue lends capacity-clamped candidate/program slices from one
 // bounded payload. The relation validator owns the program's closed grammar.
 func OpenConflictValue(value []byte) (candidate, program []byte, ok bool) {
-	if len(value) < 10 || len(value) > MaxMutationValueBytes || !bytes.Equal(value[:4], []byte("VUC3")) {
+	if len(value) < 10 || len(value) > MaxMutationValueBytes || string(value[:4]) != "VUC3" {
 		return nil, nil, false
 	}
 	n := uint64(binary.LittleEndian.Uint32(value[4:8]))

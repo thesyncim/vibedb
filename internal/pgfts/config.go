@@ -1,7 +1,6 @@
 package pgfts
 
 import (
-	"bytes"
 	"fmt"
 	"unicode"
 	"unicode/utf8"
@@ -141,35 +140,147 @@ func foldRune(r rune) byte {
 
 // --- Zero-Alloc English Stopword Table (PG english.stop) ---------------------
 
-// englishStopwords is strictly sorted lexicographically for O(log N) zero-alloc
-// binary search over []byte.
-var englishStopwords = [...][]byte{
-	[]byte("a"), []byte("about"), []byte("above"), []byte("after"), []byte("again"),
-	[]byte("against"), []byte("all"), []byte("am"), []byte("an"), []byte("and"),
-	[]byte("any"), []byte("are"), []byte("as"), []byte("at"), []byte("be"),
-	[]byte("because"), []byte("been"), []byte("before"), []byte("being"), []byte("below"),
-	[]byte("between"), []byte("both"), []byte("but"), []byte("by"), []byte("can"),
-	[]byte("did"), []byte("do"), []byte("does"), []byte("doing"), []byte("don"),
-	[]byte("down"), []byte("during"), []byte("each"), []byte("few"), []byte("for"),
-	[]byte("from"), []byte("further"), []byte("had"), []byte("has"), []byte("have"),
-	[]byte("having"), []byte("he"), []byte("her"), []byte("here"), []byte("hers"),
-	[]byte("herself"), []byte("him"), []byte("himself"), []byte("his"), []byte("how"),
-	[]byte("i"), []byte("if"), []byte("in"), []byte("into"), []byte("is"),
-	[]byte("it"), []byte("its"), []byte("itself"), []byte("just"), []byte("me"),
-	[]byte("more"), []byte("most"), []byte("my"), []byte("myself"), []byte("no"),
-	[]byte("nor"), []byte("not"), []byte("now"), []byte("of"), []byte("off"),
-	[]byte("on"), []byte("once"), []byte("only"), []byte("or"), []byte("other"),
-	[]byte("our"), []byte("ours"), []byte("ourselves"), []byte("out"), []byte("over"),
-	[]byte("own"), []byte("s"), []byte("same"), []byte("she"), []byte("should"),
-	[]byte("so"), []byte("some"), []byte("such"), []byte("t"), []byte("than"),
-	[]byte("that"), []byte("the"), []byte("their"), []byte("theirs"), []byte("them"),
-	[]byte("themselves"), []byte("then"), []byte("there"), []byte("these"), []byte("they"),
-	[]byte("this"), []byte("those"), []byte("through"), []byte("to"), []byte("too"),
-	[]byte("under"), []byte("until"), []byte("up"), []byte("very"), []byte("was"),
-	[]byte("we"), []byte("were"), []byte("what"), []byte("when"), []byte("where"),
-	[]byte("which"), []byte("while"), []byte("who"), []byte("whom"), []byte("why"),
-	[]byte("will"), []byte("with"), []byte("you"), []byte("your"), []byte("yours"),
-	[]byte("yourself"), []byte("yourselves"),
+// Zero-pointer stopword tables indexed by first ASCII letter ('a'..'z').
+// Eliminates global []byte slice headers and narrows binary search to one letter bucket.
+var (
+	enStopDataStr string
+	enStopCount   int
+	enStopOff     [128]uint16
+	enStopBucket  [26][2]uint16
+
+	ptStopDataStr string
+	ptStopCount   int
+	ptStopOff     [203]uint16
+	ptStopBucket  [26][2]uint16
+)
+
+func initStopwordIndex(words []string, offs []uint16, buckets *[26][2]uint16) (string, int) {
+	var total int
+	for _, w := range words {
+		total += len(w)
+	}
+	buf := make([]byte, 0, total)
+	for i, w := range words {
+		offs[i] = uint16(len(buf))
+		buf = append(buf, w...)
+		b := w[0] - 'a'
+		if buckets[b][1] == 0 {
+			buckets[b][0] = uint16(i)
+		}
+		buckets[b][1] = uint16(i + 1)
+	}
+	offs[len(words)] = uint16(len(buf))
+	return string(buf), len(words)
+}
+
+func compareStrBytes(s string, b []byte) int {
+	n := len(s)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		if s[i] != b[i] {
+			if s[i] < b[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	if len(s) < len(b) {
+		return -1
+	}
+	if len(s) > len(b) {
+		return 1
+	}
+	return 0
+}
+
+func hasPrefixStrBytes(s string, prefix []byte) bool {
+	if len(s) < len(prefix) {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		if s[i] != prefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func init() {
+	enWords := [...]string{
+		"a", "about", "above", "after", "again",
+		"against", "all", "am", "an", "and",
+		"any", "are", "as", "at", "be",
+		"because", "been", "before", "being", "below",
+		"between", "both", "but", "by", "can",
+		"did", "do", "does", "doing", "don",
+		"down", "during", "each", "few", "for",
+		"from", "further", "had", "has", "have",
+		"having", "he", "her", "here", "hers",
+		"herself", "him", "himself", "his", "how",
+		"i", "if", "in", "into", "is",
+		"it", "its", "itself", "just", "me",
+		"more", "most", "my", "myself", "no",
+		"nor", "not", "now", "of", "off",
+		"on", "once", "only", "or", "other",
+		"our", "ours", "ourselves", "out", "over",
+		"own", "s", "same", "she", "should",
+		"so", "some", "such", "t", "than",
+		"that", "the", "their", "theirs", "them",
+		"themselves", "then", "there", "these", "they",
+		"this", "those", "through", "to", "too",
+		"under", "until", "up", "very", "was",
+		"we", "were", "what", "when", "where",
+		"which", "while", "who", "whom", "why",
+		"will", "with", "you", "your", "yours",
+		"yourself", "yourselves",
+	}
+	enStopDataStr, enStopCount = initStopwordIndex(enWords[:], enStopOff[:], &enStopBucket)
+
+	ptWords := [...]string{
+		"a", "ao", "aos", "aquela", "aquelas",
+		"aquele", "aqueles", "aquilo", "as", "ate",
+		"com", "como", "da", "das", "de",
+		"dela", "delas", "dele", "deles", "depois",
+		"do", "dos", "e", "ela", "elas",
+		"ele", "eles", "em", "entre", "era",
+		"eram", "eramos", "essa", "essas", "esse",
+		"esses", "esta", "estamos", "estao", "estas",
+		"estava", "estavam", "estavamos", "este", "esteja",
+		"estejam", "estejamos", "estes", "esteve", "estive",
+		"estivemos", "estiver", "estivera", "estiveram", "estiveramos",
+		"estiverem", "estivermos", "estivesse", "estivessem", "estivessemos",
+		"estou", "eu", "foi", "fomos", "for",
+		"fora", "foram", "foramos", "forem", "formos",
+		"fosse", "fossem", "fossemos", "fui", "ha",
+		"haja", "hajam", "hajamos", "hao", "havemos",
+		"hei", "houve", "houvemos", "houver", "houvera",
+		"houveram", "houveramos", "houverao", "houverei", "houverem",
+		"houveremos", "houveria", "houveriam", "houveriamos", "houvermos",
+		"houvesse", "houvessem", "houvessemos", "isso", "isto",
+		"ja", "lhe", "lhes", "mais", "mas",
+		"me", "mesmo", "meu", "meus", "minha",
+		"minhas", "muito", "na", "nao", "nas",
+		"nem", "no", "nos", "nossa", "nossas",
+		"nosso", "nossos", "num", "numa", "o",
+		"os", "ou", "para", "pela", "pelas",
+		"pelo", "pelos", "por", "qual", "quando",
+		"que", "quem", "sao", "se", "seja",
+		"sejam", "sejamos", "sem", "sera", "serao",
+		"serei", "seremos", "seria", "seriam", "seriamos",
+		"seu", "seus", "so", "somos", "sou",
+		"sua", "suas", "tambem", "te", "tem",
+		"temos", "tenha", "tenham", "tenhamos", "tenho",
+		"tera", "terao", "terei", "teremos", "teria",
+		"teriam", "teriamos", "teu", "teus", "teve",
+		"tinha", "tinham", "tinhamos", "tive", "tivemos",
+		"tiver", "tivera", "tiveram", "tiveramos", "tiverem",
+		"tivermos", "tivesse", "tivessem", "tivessemos", "tu",
+		"tua", "tuas", "um", "uma", "voce",
+		"voces", "vos",
+	}
+	ptStopDataStr, ptStopCount = initStopwordIndex(ptWords[:], ptStopOff[:], &ptStopBucket)
 }
 
 // IsEnglishStopword reports whether foldedWord (lowercase ASCII) is a standard
@@ -178,10 +289,18 @@ func IsEnglishStopword(foldedWord []byte) bool {
 	if len(foldedWord) == 0 || len(foldedWord) > 10 {
 		return false
 	}
-	lo, hi := 0, len(englishStopwords)
+	first := foldedWord[0]
+	if first < 'a' || first > 'z' {
+		return false
+	}
+	bucket := enStopBucket[first-'a']
+	lo, hi := int(bucket[0]), int(bucket[1])
+	if lo == hi {
+		return false
+	}
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
-		cmp := bytes.Compare(englishStopwords[mid], foldedWord)
+		cmp := compareStrBytes(enStopDataStr[enStopOff[mid]:enStopOff[mid+1]], foldedWord)
 		if cmp == 0 {
 			return true
 		}
@@ -206,69 +325,32 @@ func IsStopword(cfg Config, foldedWord []byte) bool {
 	}
 }
 
-// portugueseStopwordsPrefix is the sorted Portuguese stopword table mirroring
-// internal/tin, used solely for O(log N) zero-alloc prefix-collision detection
-// in CompileToTINQLInto (e.g. 'd:*' or 'de:*' colliding with stopwords kept by
-// tin.AnalyzerPortuguese).
-var portugueseStopwordsPrefix = [...][]byte{
-	[]byte("a"), []byte("ao"), []byte("aos"), []byte("aquela"), []byte("aquelas"),
-	[]byte("aquele"), []byte("aqueles"), []byte("aquilo"), []byte("as"), []byte("ate"),
-	[]byte("com"), []byte("como"), []byte("da"), []byte("das"), []byte("de"),
-	[]byte("dela"), []byte("delas"), []byte("dele"), []byte("deles"), []byte("depois"),
-	[]byte("do"), []byte("dos"), []byte("e"), []byte("ela"), []byte("elas"),
-	[]byte("ele"), []byte("eles"), []byte("em"), []byte("entre"), []byte("era"),
-	[]byte("eram"), []byte("eramos"), []byte("essa"), []byte("essas"), []byte("esse"),
-	[]byte("esses"), []byte("esta"), []byte("estamos"), []byte("estao"), []byte("estas"),
-	[]byte("estava"), []byte("estavam"), []byte("estavamos"), []byte("este"), []byte("esteja"),
-	[]byte("estejam"), []byte("estejamos"), []byte("estes"), []byte("esteve"), []byte("estive"),
-	[]byte("estivemos"), []byte("estiver"), []byte("estivera"), []byte("estiveram"), []byte("estiveramos"),
-	[]byte("estiverem"), []byte("estivermos"), []byte("estivesse"), []byte("estivessem"), []byte("estivessemos"),
-	[]byte("estou"), []byte("eu"), []byte("foi"), []byte("fomos"), []byte("for"),
-	[]byte("fora"), []byte("foram"), []byte("foramos"), []byte("forem"), []byte("formos"),
-	[]byte("fosse"), []byte("fossem"), []byte("fossemos"), []byte("fui"), []byte("ha"),
-	[]byte("haja"), []byte("hajam"), []byte("hajamos"), []byte("hao"), []byte("havemos"),
-	[]byte("hei"), []byte("houve"), []byte("houvemos"), []byte("houver"), []byte("houvera"),
-	[]byte("houveram"), []byte("houveramos"), []byte("houverao"), []byte("houverei"), []byte("houverem"),
-	[]byte("houveremos"), []byte("houveria"), []byte("houveriam"), []byte("houveriamos"), []byte("houvermos"),
-	[]byte("houvesse"), []byte("houvessem"), []byte("houvessemos"), []byte("isso"), []byte("isto"),
-	[]byte("ja"), []byte("lhe"), []byte("lhes"), []byte("mais"), []byte("mas"),
-	[]byte("me"), []byte("mesmo"), []byte("meu"), []byte("meus"), []byte("minha"),
-	[]byte("minhas"), []byte("muito"), []byte("na"), []byte("nao"), []byte("nas"),
-	[]byte("nem"), []byte("no"), []byte("nos"), []byte("nossa"), []byte("nossas"),
-	[]byte("nosso"), []byte("nossos"), []byte("num"), []byte("numa"), []byte("o"),
-	[]byte("os"), []byte("ou"), []byte("para"), []byte("pela"), []byte("pelas"),
-	[]byte("pelo"), []byte("pelos"), []byte("por"), []byte("qual"), []byte("quando"),
-	[]byte("que"), []byte("quem"), []byte("sao"), []byte("se"), []byte("seja"),
-	[]byte("sejam"), []byte("sejamos"), []byte("sem"), []byte("sera"), []byte("serao"),
-	[]byte("serei"), []byte("seremos"), []byte("seria"), []byte("seriam"), []byte("seriamos"),
-	[]byte("seu"), []byte("seus"), []byte("so"), []byte("somos"), []byte("sou"),
-	[]byte("sua"), []byte("suas"), []byte("tambem"), []byte("te"), []byte("tem"),
-	[]byte("temos"), []byte("tenha"), []byte("tenham"), []byte("tenhamos"), []byte("tenho"),
-	[]byte("tera"), []byte("terao"), []byte("terei"), []byte("teremos"), []byte("teria"),
-	[]byte("teriam"), []byte("teriamos"), []byte("teu"), []byte("teus"), []byte("teve"),
-	[]byte("tinha"), []byte("tinham"), []byte("tinhamos"), []byte("tive"), []byte("tivemos"),
-	[]byte("tiver"), []byte("tivera"), []byte("tiveram"), []byte("tiveramos"), []byte("tiverem"),
-	[]byte("tivermos"), []byte("tivesse"), []byte("tivessem"), []byte("tivessemos"), []byte("tu"),
-	[]byte("tua"), []byte("tuas"), []byte("um"), []byte("uma"), []byte("voce"),
-	[]byte("voces"), []byte("vos"),
-}
-
 // hasPortugueseStopwordWithPrefix reports whether any Portuguese stopword
-// starts with prefix (0 allocs, O(log N) lower-bound binary search).
+// starts with prefix (0 allocs, O(log B) lower-bound binary search within the
+// first-letter bucket).
 func hasPortugueseStopwordWithPrefix(prefix []byte) bool {
 	if len(prefix) == 0 || len(prefix) > 12 {
 		return false
 	}
-	lo, hi := 0, len(portugueseStopwordsPrefix)
+	first := prefix[0]
+	if first < 'a' || first > 'z' {
+		return false
+	}
+	bucket := ptStopBucket[first-'a']
+	lo, hi := int(bucket[0]), int(bucket[1])
+	if lo == hi {
+		return false
+	}
+	end := hi
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
-		if bytes.Compare(portugueseStopwordsPrefix[mid], prefix) < 0 {
+		if compareStrBytes(ptStopDataStr[ptStopOff[mid]:ptStopOff[mid+1]], prefix) < 0 {
 			lo = mid + 1
 		} else {
 			hi = mid
 		}
 	}
-	return lo < len(portugueseStopwordsPrefix) && bytes.HasPrefix(portugueseStopwordsPrefix[lo], prefix)
+	return lo < end && hasPrefixStrBytes(ptStopDataStr[ptStopOff[lo]:ptStopOff[lo+1]], prefix)
 }
 
 // --- Zero-Alloc English Porter Stemmer ---------------------------------------
@@ -360,51 +442,6 @@ func replaceSuffix(w []byte, sufLen int, repl string) []byte {
 	return append(w, repl...)
 }
 
-type enStemRule struct {
-	suf  string
-	repl string
-}
-
-var enStep2Rules = [...]enStemRule{
-	{"ational", "ate"},
-	{"tional", "tion"},
-	{"enci", "ence"},
-	{"anci", "ance"},
-	{"izer", "ize"},
-	{"bli", "ble"},
-	{"alli", "al"},
-	{"entli", "ent"},
-	{"eli", "e"},
-	{"ousli", "ous"},
-	{"ization", "ize"},
-	{"ation", "ate"},
-	{"ator", "ate"},
-	{"alism", "al"},
-	{"iveness", "ive"},
-	{"fulness", "ful"},
-	{"ousness", "ous"},
-	{"aliti", "al"},
-	{"iviti", "ive"},
-	{"biliti", "ble"},
-	{"logi", "log"},
-}
-
-var enStep3Rules = [...]enStemRule{
-	{"icate", "ic"},
-	{"ative", ""},
-	{"alize", "al"},
-	{"iciti", "ic"},
-	{"ical", "ic"},
-	{"ful", ""},
-	{"ness", ""},
-}
-
-var enStep4Suffixes = [...]string{
-	"al", "ance", "ence", "er", "ic", "able", "ible", "ant",
-	"ement", "ment", "ent", "ou", "ism", "ate", "iti", "ous",
-	"ive", "ize",
-}
-
 // stemEnglishInPlace runs the classic Porter stemmer in place on a lowercase
 // ASCII word slice with 0 heap allocations. Numeric/identifier tokens and
 // words shorter than 3 bytes pass through untouched.
@@ -466,53 +503,19 @@ func stemEnglishInPlace(w []byte) []byte {
 		w[len(w)-1] = 'i'
 	}
 
-	// Step 2: double suffixes.
+	// Step 2: double suffixes (dispatched by final byte).
 	if len(w) >= 4 {
-		for _, rule := range enStep2Rules {
-			if hasSuffixStr(w, rule.suf) {
-				stem := len(w) - len(rule.suf)
-				if enMeasure(w, stem) > 0 {
-					w = replaceSuffix(w, len(rule.suf), rule.repl)
-				}
-				break
-			}
-		}
+		w = enApplyStep2(w)
 	}
 
-	// Step 3: -icate, -ative, -alize, -iciti, -ical, -ful, -ness.
+	// Step 3: -icate, -ative, -alize, -iciti, -ical, -ful, -ness (dispatched by final byte).
 	if len(w) >= 4 {
-		for _, rule := range enStep3Rules {
-			if hasSuffixStr(w, rule.suf) {
-				stem := len(w) - len(rule.suf)
-				if enMeasure(w, stem) > 0 {
-					w = replaceSuffix(w, len(rule.suf), rule.repl)
-				}
-				break
-			}
-		}
+		w = enApplyStep3(w)
 	}
 
-	// Step 4: derivational suffixes in m > 1.
+	// Step 4: derivational suffixes in m > 1 (dispatched by final byte).
 	if len(w) >= 4 {
-		matched := false
-		if hasSuffixStr(w, "ion") {
-			stem := len(w) - 3
-			if stem > 0 && (w[stem-1] == 's' || w[stem-1] == 't') && enMeasure(w, stem) > 1 {
-				w = w[:stem]
-			}
-			matched = true
-		}
-		if !matched {
-			for _, suf := range enStep4Suffixes {
-				if hasSuffixStr(w, suf) {
-					stem := len(w) - len(suf)
-					if enMeasure(w, stem) > 1 {
-						w = w[:stem]
-					}
-					break
-				}
-			}
-		}
+		w = enApplyStep4(w)
 	}
 
 	// Step 5a: trailing -e.
@@ -530,6 +533,193 @@ func stemEnglishInPlace(w []byte) []byte {
 	}
 
 	return w
+}
+
+func enTryReplaceM0(w []byte, suf, repl string) ([]byte, bool) {
+	if !hasSuffixStr(w, suf) {
+		return w, false
+	}
+	if enMeasure(w, len(w)-len(suf)) > 0 {
+		return replaceSuffix(w, len(suf), repl), true
+	}
+	return w, true
+}
+
+func enTryStripM1(w []byte, suf string) ([]byte, bool) {
+	if !hasSuffixStr(w, suf) {
+		return w, false
+	}
+	if enMeasure(w, len(w)-len(suf)) > 1 {
+		return w[:len(w)-len(suf)], true
+	}
+	return w, true
+}
+
+func enApplyStep2(w []byte) []byte {
+	switch w[len(w)-1] {
+	case 'l':
+		if out, ok := enTryReplaceM0(w, "ational", "ate"); ok {
+			return out
+		}
+		out, _ := enTryReplaceM0(w, "tional", "tion")
+		return out
+	case 'i':
+		if out, ok := enTryReplaceM0(w, "enci", "ence"); ok {
+			return out
+		}
+		if out, ok := enTryReplaceM0(w, "anci", "ance"); ok {
+			return out
+		}
+		if out, ok := enTryReplaceM0(w, "bli", "ble"); ok {
+			return out
+		}
+		if out, ok := enTryReplaceM0(w, "alli", "al"); ok {
+			return out
+		}
+		if out, ok := enTryReplaceM0(w, "entli", "ent"); ok {
+			return out
+		}
+		if out, ok := enTryReplaceM0(w, "eli", "e"); ok {
+			return out
+		}
+		if out, ok := enTryReplaceM0(w, "ousli", "ous"); ok {
+			return out
+		}
+		if out, ok := enTryReplaceM0(w, "aliti", "al"); ok {
+			return out
+		}
+		if out, ok := enTryReplaceM0(w, "iviti", "ive"); ok {
+			return out
+		}
+		if out, ok := enTryReplaceM0(w, "biliti", "ble"); ok {
+			return out
+		}
+		out, _ := enTryReplaceM0(w, "logi", "log")
+		return out
+	case 'r':
+		if out, ok := enTryReplaceM0(w, "izer", "ize"); ok {
+			return out
+		}
+		out, _ := enTryReplaceM0(w, "ator", "ate")
+		return out
+	case 'n':
+		if out, ok := enTryReplaceM0(w, "ization", "ize"); ok {
+			return out
+		}
+		out, _ := enTryReplaceM0(w, "ation", "ate")
+		return out
+	case 'm':
+		out, _ := enTryReplaceM0(w, "alism", "al")
+		return out
+	case 's':
+		if out, ok := enTryReplaceM0(w, "iveness", "ive"); ok {
+			return out
+		}
+		if out, ok := enTryReplaceM0(w, "fulness", "ful"); ok {
+			return out
+		}
+		out, _ := enTryReplaceM0(w, "ousness", "ous")
+		return out
+	default:
+		return w
+	}
+}
+
+func enApplyStep3(w []byte) []byte {
+	switch w[len(w)-1] {
+	case 'e':
+		if out, ok := enTryReplaceM0(w, "icate", "ic"); ok {
+			return out
+		}
+		if out, ok := enTryReplaceM0(w, "ative", ""); ok {
+			return out
+		}
+		out, _ := enTryReplaceM0(w, "alize", "al")
+		return out
+	case 'i':
+		out, _ := enTryReplaceM0(w, "iciti", "ic")
+		return out
+	case 'l':
+		if out, ok := enTryReplaceM0(w, "ical", "ic"); ok {
+			return out
+		}
+		out, _ := enTryReplaceM0(w, "ful", "")
+		return out
+	case 's':
+		out, _ := enTryReplaceM0(w, "ness", "")
+		return out
+	default:
+		return w
+	}
+}
+
+func enApplyStep4(w []byte) []byte {
+	switch w[len(w)-1] {
+	case 'n':
+		if hasSuffixStr(w, "ion") {
+			stem := len(w) - 3
+			if stem > 0 && (w[stem-1] == 's' || w[stem-1] == 't') && enMeasure(w, stem) > 1 {
+				return w[:stem]
+			}
+		}
+		return w
+	case 'l':
+		out, _ := enTryStripM1(w, "al")
+		return out
+	case 'e':
+		if out, ok := enTryStripM1(w, "ance"); ok {
+			return out
+		}
+		if out, ok := enTryStripM1(w, "ence"); ok {
+			return out
+		}
+		if out, ok := enTryStripM1(w, "able"); ok {
+			return out
+		}
+		if out, ok := enTryStripM1(w, "ible"); ok {
+			return out
+		}
+		if out, ok := enTryStripM1(w, "ate"); ok {
+			return out
+		}
+		if out, ok := enTryStripM1(w, "ive"); ok {
+			return out
+		}
+		out, _ := enTryStripM1(w, "ize")
+		return out
+	case 'r':
+		out, _ := enTryStripM1(w, "er")
+		return out
+	case 'c':
+		out, _ := enTryStripM1(w, "ic")
+		return out
+	case 't':
+		if out, ok := enTryStripM1(w, "ant"); ok {
+			return out
+		}
+		if out, ok := enTryStripM1(w, "ement"); ok {
+			return out
+		}
+		if out, ok := enTryStripM1(w, "ment"); ok {
+			return out
+		}
+		out, _ := enTryStripM1(w, "ent")
+		return out
+	case 'u':
+		out, _ := enTryStripM1(w, "ou")
+		return out
+	case 'm':
+		out, _ := enTryStripM1(w, "ism")
+		return out
+	case 'i':
+		out, _ := enTryStripM1(w, "iti")
+		return out
+	case 's':
+		out, _ := enTryStripM1(w, "ous")
+		return out
+	default:
+		return w
+	}
 }
 
 // --- Zero-Alloc Multi-Config Query Tokenizers --------------------------------

@@ -559,20 +559,82 @@ func chooseReplicaMoveTarget(
 	workspace *ReplicaMoveWorkspace,
 	enrolled distribution.EndpointID,
 ) (int, bool) {
-	bestNode := -1
-	best := placementScore{pressure: ^uint64(0)}
-	for nodeIndex := range nodes {
-		node := &nodes[nodeIndex]
-		if enrolled != "" && node.Endpoint != enrolled {
-			continue
+	// Pre-resolve the shard's current leader ordinals and remaining failure
+	// domains once per candidate rather than re-hashing and probing for every
+	// candidate target node.
+	metadata, hasMeta := manifest.ShardMetadataAt(shard)
+	var leaderNodes [MaxPlacementReplicas]int
+	var remDomains [MaxPlacementReplicas]uint32
+	leaderCount := 0
+	remDomainCount := 0
+	if hasMeta {
+		for leader := 0; leader < metadata.LeaderCount && leader < MaxPlacementReplicas; leader++ {
+			endpoint, ok := manifest.ShardLeaderAt(shard, leader)
+			if !ok {
+				if leader >= 1 && policy.DistinctFailureDomains {
+					return -1, false
+				}
+				continue
+			}
+			ord, found := placementNodeOrdinal(&workspace.placement, nodes, endpoint)
+			if !found {
+				if leader >= 1 && policy.DistinctFailureDomains {
+					return -1, false
+				}
+				continue
+			}
+			leaderNodes[leaderCount] = ord
+			leaderCount++
+			if leader >= 1 && policy.DistinctFailureDomains {
+				remDomains[remDomainCount] = nodes[ord].FailureDomain
+				remDomainCount++
+			}
 		}
+	}
+
+	startNode, endNode := 0, len(nodes)
+	if enrolled != "" {
+		enrolledOrd, ok := placementNodeOrdinal(&workspace.placement, nodes, enrolled)
+		if !ok {
+			return -1, false
+		}
+		startNode, endNode = enrolledOrd, enrolledOrd+1
+	}
+
+	bestNode := -1
+	bestPressure := ^uint64(0)
+	bestReplicas := uint16(0)
+	bestEndpoint := distribution.EndpointID("")
+	for nodeIndex := startNode; nodeIndex < endNode; nodeIndex++ {
+		node := &nodes[nodeIndex]
 		if nodeIndex == sourceNode || node.Flags&NodePlacementReady == 0 ||
 			workspace.placement.replicas[nodeIndex] >= uint16(policy.MaxMovesPerTargetNode) ||
 			uint32(node.ActiveReceives)+uint32(workspace.placement.receives[nodeIndex]) >=
-				uint32(node.MaxReceives) || manifestHasLeader(manifest, shard, node.Endpoint) ||
-			(policy.DistinctFailureDomains &&
-				remainingReplicaDomain(manifest, shard, node.FailureDomain, nodes, workspace)) {
+				uint32(node.MaxReceives) {
 			continue
+		}
+		hasLeader := false
+		for i := 0; i < leaderCount; i++ {
+			if leaderNodes[i] == nodeIndex {
+				hasLeader = true
+				break
+			}
+		}
+		if hasLeader {
+			continue
+		}
+		if policy.DistinctFailureDomains {
+			shared := false
+			domain := node.FailureDomain
+			for i := 0; i < remDomainCount; i++ {
+				if remDomains[i] == domain {
+					shared = true
+					break
+				}
+			}
+			if shared {
+				continue
+			}
 		}
 		steady, migration, ok := projectedReplicaMoveTarget(
 			node, nodeIndex, candidate, workspace,
@@ -586,13 +648,15 @@ func chooseReplicaMoveTarget(
 			sourceCurrent-objective < policy.MinProjectedReliefPPM {
 			continue
 		}
-		score := placementScore{
-			pressure: objective,
-			replicas: workspace.placement.replicas[nodeIndex] + 1,
-			endpoint: node.Endpoint,
-		}
-		if bestNode < 0 || comparePlacementScore(score, best) < 0 {
-			bestNode, best = nodeIndex, score
+		replicas := workspace.placement.replicas[nodeIndex] + 1
+		if bestNode < 0 ||
+			objective < bestPressure ||
+			(objective == bestPressure && (replicas < bestReplicas ||
+				(replicas == bestReplicas && node.Endpoint < bestEndpoint))) {
+			bestNode = nodeIndex
+			bestPressure = objective
+			bestReplicas = replicas
+			bestEndpoint = node.Endpoint
 		}
 	}
 	return bestNode, bestNode >= 0

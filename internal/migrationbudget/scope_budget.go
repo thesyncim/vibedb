@@ -88,6 +88,7 @@ type ConcurrencyBudget struct {
 
 	mu           sync.Mutex
 	closed       bool
+	waiters      int
 	wake         chan struct{}
 	activeSplits int
 	activeMoves  int
@@ -162,8 +163,11 @@ func (lease *ScopeLease) Release() {
 			decrementNodeCounter(budget.nodeMoves, lease.targetNode)
 		}
 	}
-	close(budget.wake)
-	budget.wake = make(chan struct{})
+	if budget.waiters > 0 {
+		budget.waiters = 0
+		close(budget.wake)
+		budget.wake = make(chan struct{})
+	}
 	budget.mu.Unlock()
 }
 
@@ -224,6 +228,7 @@ func (budget *ConcurrencyBudget) AcquireSplit(ctx context.Context, table string)
 			}
 			continue
 		}
+		budget.waiters++
 		wake := budget.wake
 		budget.mu.Unlock()
 		select {
@@ -308,6 +313,7 @@ func (budget *ConcurrencyBudget) AcquireMove(ctx context.Context, sourceNode, ta
 			}
 			continue
 		}
+		budget.waiters++
 		wake := budget.wake
 		budget.mu.Unlock()
 		select {
@@ -362,6 +368,7 @@ func (budget *ConcurrencyBudget) Close() error {
 	budget.mu.Lock()
 	if !budget.closed {
 		budget.closed = true
+		budget.waiters = 0
 		close(budget.wake)
 		budget.wake = make(chan struct{})
 	}

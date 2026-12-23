@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"slices"
 )
 
 const (
@@ -42,7 +43,8 @@ func AppendCommand(dst []byte, c Command) ([]byte, error) {
 	}
 	total := headerBytes + len(c.Spec) + checksumBytes
 	start := len(dst)
-	dst = append(dst, make([]byte, total)...)
+	dst = slices.Grow(dst, total)[:start+total]
+	clear(dst[start+headerBytes-4 : start+headerBytes])
 	f := dst[start:]
 	copy(f[:8], magic[:])
 	binary.LittleEndian.PutUint16(f[8:10], 1)

@@ -1145,7 +1145,7 @@ func (op *relationJoinOperand) loadBatches(src Source, frame *statementFrame, ca
 		err = spool.beginGrow(rows, op.columns)
 	}
 	for c := 0; c < op.columns && err == nil; c++ {
-		out := spool.columns[c]
+		out := spool.columns[c].cells
 		for i := range batches {
 			if batches[i].Table != op.ref.Name {
 				continue
@@ -1169,7 +1169,7 @@ func (op *relationJoinOperand) loadBatches(src Source, frame *statementFrame, ca
 
 // borrowCells is ownCellGrow for a column whose spellings outlive the spool.
 func (s *relationSpool) borrowCells(
-	dst []scalar, cells []Cell, frame *statementFrame, cancel *CancelFlag, resource string, charge *int64,
+	dst []spoolCell, cells []Cell, frame *statementFrame, cancel *CancelFlag, resource string, charge *int64,
 ) error {
 	for i := range cells {
 		if err := cancellationCheckpoint(cancel, i); err != nil {
@@ -1184,18 +1184,18 @@ func (s *relationSpool) borrowCells(
 			}
 			dst[i] = value
 		case cell.kind == TypeString:
-			dst[i] = scalar{kind: kindString, sval: cell.text, raw: cell.raw}
+			dst[i] = s.setExternal(scalar{kind: kindString, sval: cell.text, raw: cell.raw})
 		case cell.kind == TypeNumber:
 			value := scalar{kind: kindNumber, num: cell.raw, raw: cell.raw}
 			value.ival, value.isInt = cell.Int64()
-			dst[i] = value
+			dst[i] = s.setExternal(value)
 		case cell.kind == TypeBool:
 			value, _ := cell.Bool()
-			dst[i] = scalar{kind: kindBool, bval: value, raw: cell.raw}
+			dst[i] = s.setExternal(scalar{kind: kindBool, bval: value, raw: cell.raw})
 		case cell.kind == TypeNull:
-			dst[i] = scalar{kind: kindNull, raw: cell.raw}
+			dst[i] = s.setExternal(scalar{kind: kindNull, raw: cell.raw})
 		default:
-			dst[i] = scalar{kind: kindContainer, raw: cell.raw}
+			dst[i] = s.setExternal(scalar{kind: kindContainer, raw: cell.raw})
 		}
 	}
 	return nil

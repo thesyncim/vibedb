@@ -3,7 +3,6 @@ package tableaccess
 import (
 	"context"
 	"slices"
-	"sort"
 
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -377,7 +376,7 @@ func (r *overlayReader) Scan(ctx context.Context, span Span, push *Pushdown, bat
 			m.staged = append(m.staged, key)
 		}
 	}
-	sort.Strings(m.staged)
+	slices.Sort(m.staged)
 	m.next, m.batchRows, m.sink, m.ordered, m.push = 0, batchRows, sink, r.base.Ordered(), push
 	m.out.Reset()
 	if m.merge == nil {

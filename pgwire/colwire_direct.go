@@ -61,10 +61,22 @@ type ColwireDataRowWriter struct {
 	fallback      bool
 	fallbackReady bool
 	verifyBuf     []byte
+	cwptActive    bool
+	cwpt          CWPTDataRowWriter
+}
+
+func (w *ColwireDataRowWriter) beginCWPTBatch(dec *colwire.PassthroughDecoder, cols []column, formats []int16) error {
+	w.fallback = false
+	w.cwptActive = true
+	return w.cwpt.beginCWPT(dec, cols, formats)
 }
 
 // Release drops references to the last decoded batch while keeping capacities.
 func (w *ColwireDataRowWriter) Release() {
+	if w.cwptActive {
+		w.cwptActive = false
+		w.cwpt.Release()
+	}
 	for i := range w.plans {
 		w.plans[i].view = nil
 		w.plans[i].bools = nil
@@ -172,6 +184,9 @@ func (w *ColwireDataRowWriter) skipTo(target int, scratch []byte) error {
 }
 
 func (w *ColwireDataRowWriter) appendPlannedRange(dst []byte, from, to, limit int, largest *int) ([]byte, int, error) {
+	if w.cwptActive {
+		return w.cwpt.appendPlannedRange(dst, from, to, limit, largest)
+	}
 	if w.fallback {
 		if err := w.ensureFallback(); err != nil {
 			return dst, from, err

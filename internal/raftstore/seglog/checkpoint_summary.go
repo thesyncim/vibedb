@@ -88,8 +88,11 @@ func readCanonicalUvarint(reader io.ByteReader) (uint64, error) {
 		}
 		raw[i] = b
 		if b < 0x80 {
+			if i > 0 && b == 0 {
+				return 0, ErrCorrupt
+			}
 			value, n := binary.Uvarint(raw[:i+1])
-			if n != i+1 || binary.PutUvarint(raw[:], value) != i+1 {
+			if n != i+1 {
 				return 0, ErrCorrupt
 			}
 			return value, nil

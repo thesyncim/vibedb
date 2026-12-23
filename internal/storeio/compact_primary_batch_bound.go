@@ -89,7 +89,7 @@ func (v *CompactPrimaryStripeView) ConservativeScalarReplacementBatchPayload(
 		streamRaw := entry.streamRaw
 		var target compactStreamView
 		for at := 0; at <= hole; at++ {
-			stream, admitted := admittedCompactStream(streamRaw)
+			stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 			if !admitted {
 				return 0, false, fmt.Errorf(
 					"%w: scalar batch source stream", ErrCommonPrimaryLeafCorrupt,
@@ -127,7 +127,7 @@ func (v *CompactPrimaryStripeView) ConservativeScalarReplacementBatchPayload(
 		}
 		streamRaw := entry.streamRaw
 		for hole := 0; hole <= changedStream.hole; hole++ {
-			stream, admitted := admittedCompactStream(streamRaw)
+			stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 			if !admitted {
 				return 0, false, fmt.Errorf(
 					"%w: scalar batch stream directory", ErrCommonPrimaryLeafCorrupt,
@@ -206,7 +206,7 @@ func (v *CompactPrimaryStripeView) ScalarReplacementColumn(
 	}
 	streamRaw := entry.streamRaw
 	for at := 0; at <= hole; at++ {
-		stream, admitted := admittedCompactStream(streamRaw)
+		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 		if !admitted {
 			return 0, 0, false, fmt.Errorf(
 				"%w: scalar replacement stream", ErrCommonPrimaryLeafCorrupt,
