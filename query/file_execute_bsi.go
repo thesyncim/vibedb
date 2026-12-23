@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -93,70 +92,37 @@ func BuildFileBSIBundle(s *durable.Snapshot, intCols, dictCols []string, maxCard
 	return bundle, nil
 }
 
-// Wait-free snapshot-pinned BSI registry (zero mutex on hot read path).
-var (
-	fileBSIRegistryMu sync.Mutex
-	fileBSIRegistry   atomic.Pointer[[]*FileBSIBundle]
-)
-
-// AttachFileBSI registers (or replaces) a snapshot-pinned FileBSIBundle for
-// live zero-decode SQL dispatch in query.RunInto.
-func AttachFileBSI(b *FileBSIBundle) {
-	if b == nil || (b.Int == nil && b.Dict == nil && b.VCC == nil) {
+// AttachFileBSI registers (or replaces) a snapshot-pinned FileBSIBundle on s's
+// Table instance (wait-free RCU publish, zero global registry or cross-DB
+// leakage). Automatically cleared on Table.Close.
+func AttachFileBSI(s *durable.Snapshot, b *FileBSIBundle) {
+	if s == nil || b == nil || (b.Int == nil && b.Dict == nil && b.VCC == nil) {
 		return
 	}
-	id := b.Identity()
-	fileBSIRegistryMu.Lock()
-	defer fileBSIRegistryMu.Unlock()
-	var old []*FileBSIBundle
-	if p := fileBSIRegistry.Load(); p != nil {
-		old = *p
-	}
-	next := make([]*FileBSIBundle, 0, len(old)+1)
-	for _, cur := range old {
-		if cur.Identity().StoreID == id.StoreID {
-			continue
-		}
-		next = append(next, cur)
-	}
-	next = append(next, b)
-	fileBSIRegistry.Store(&next)
+	s.SetAttachedBSI(b)
 }
 
-// DetachFileBSI removes any registered FileBSIBundle belonging to storeID.
-func DetachFileBSI(storeID [16]byte) {
-	fileBSIRegistryMu.Lock()
-	defer fileBSIRegistryMu.Unlock()
-	p := fileBSIRegistry.Load()
-	if p == nil {
+// DetachFileBSI removes any registered FileBSIBundle on s's Table instance.
+func DetachFileBSI(s *durable.Snapshot) {
+	if s == nil {
 		return
 	}
-	old := *p
-	next := make([]*FileBSIBundle, 0, len(old))
-	for _, cur := range old {
-		if cur.Identity().StoreID == storeID {
-			continue
-		}
-		next = append(next, cur)
-	}
-	if len(next) == 0 {
-		fileBSIRegistry.Store(nil)
-		return
-	}
-	fileBSIRegistry.Store(&next)
+	s.SetAttachedBSI(nil)
 }
 
 func lookupFileBSI(s *durable.Snapshot) *FileBSIBundle {
-	p := fileBSIRegistry.Load()
-	if p == nil {
+	if s == nil {
 		return nil
 	}
-	for _, b := range *p {
-		if b.MatchesSnapshot(s) {
-			return b
-		}
+	v := s.AttachedBSI()
+	if v == nil {
+		return nil
 	}
-	return nil
+	b, ok := v.(*FileBSIBundle)
+	if !ok || !b.MatchesSnapshot(s) {
+		return nil
+	}
+	return b
 }
 
 // fileBSIGroupRow holds one emitted GROUP BY result row in caller-owned scratch
@@ -764,6 +730,11 @@ func (p *plan) runFileBSIScalarAgg(e *Exec, b *FileBSIBundle, sc *fileBSIScratch
 		}
 		e.Result.Columns[c].Cells[0] = cell
 	}
+	if sc.usedVCCFD {
+		e.Options.EngineStats.SetEngine(ExplainEngineVCC1)
+	} else {
+		e.Options.EngineStats.SetEngine(ExplainEngineBSI1)
+	}
 	stats.Workers = 1
 	e.Stats = stats
 	return true, nil
@@ -982,6 +953,11 @@ func (p *plan) runFileBSIGroupBy(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, 
 			e.Result.Columns[c].Cells[r] = cell
 		}
 	}
+	if sc.usedVCCFD {
+		e.Options.EngineStats.SetEngine(ExplainEngineVCC1)
+	} else {
+		e.Options.EngineStats.SetEngine(ExplainEngineVBD1)
+	}
 	stats.Workers = 1
 	e.Stats = stats
 	return true, nil
@@ -1046,6 +1022,11 @@ func (p *plan) runFileBSITopK(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, sta
 			return true, err
 		}
 		e.Result.Columns[0].Cells[r] = cell
+	}
+	if sc.usedVCCFD {
+		e.Options.EngineStats.SetEngine(ExplainEngineVCC1)
+	} else {
+		e.Options.EngineStats.SetEngine(ExplainEngineBSI1)
 	}
 	stats.Workers = 1
 	e.Stats = stats

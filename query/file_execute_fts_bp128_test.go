@@ -147,7 +147,7 @@ func TestFileExecuteFTSBP128ParityAndFallbacks(t *testing.T) {
 	}
 
 	// Capture baseline results without BP128 attached.
-	DetachFileBP128(snap.PrimaryRouter())
+	DetachFileBP128(snap)
 	baselines := make(map[string][]bp128Row, len(queries))
 	for _, tc := range queries {
 		res, _ := runBP128SQL(t, snap, tc.sql)
@@ -158,7 +158,7 @@ func TestFileExecuteFTSBP128ParityAndFallbacks(t *testing.T) {
 	if !AttachFileBP128(snap, reloaded) {
 		t.Fatalf("AttachFileBP128 returned false")
 	}
-	t.Cleanup(func() { DetachFileBP128(snap.PrimaryRouter()) })
+	t.Cleanup(func() { DetachFileBP128(snap) })
 
 	for _, tc := range queries {
 		got, stats := runBP128SQL(t, snap, tc.sql)
@@ -209,7 +209,7 @@ func TestFileExecuteFTSBP128WarmZeroAllocs(t *testing.T) {
 	if !AttachFileBP128(snap, idx) {
 		t.Fatalf("AttachFileBP128 returned false")
 	}
-	t.Cleanup(func() { DetachFileBP128(snap.PrimaryRouter()) })
+	t.Cleanup(func() { DetachFileBP128(snap) })
 
 	var sc fileBP128Scratch
 	if !translateFileTINQLToPGFTS(&sc.tsq, "quantum lattice", &sc.terms) {

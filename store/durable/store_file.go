@@ -165,6 +165,9 @@ type Table struct {
 	autoSidecar          atomic.Pointer[SidecarBundle]
 	autoSidecarPath      string
 	autoSidecarRetired   []*SidecarBundle
+	attachedBSI          atomic.Pointer[attachedIndexSlot]
+	attachedBP128        atomic.Pointer[attachedIndexSlot]
+	closeHooks           atomic.Pointer[[]func([16]byte)]
 	closed               bool
 	closeDone            bool
 	closePhase           collectionClosePhase

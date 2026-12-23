@@ -14,6 +14,7 @@ const (
 	ExplainEngineVCC1
 	ExplainEngineLateMat
 	ExplainEngineDirectPoint
+	ExplainEngineBP128
 	ExplainEngineSwissHashJoin
 	ExplainEngineRowScan
 )
@@ -35,6 +36,8 @@ func (e ExplainEngine) String() string {
 		return "LateMat"
 	case ExplainEngineDirectPoint:
 		return "DirectPoint"
+	case ExplainEngineBP128:
+		return "BP128"
 	case ExplainEngineSwissHashJoin:
 		return "SwissHashJoin"
 	case ExplainEngineRowScan:

@@ -3,9 +3,10 @@ package durable
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibejson"
@@ -123,11 +124,86 @@ func parseStrictJSONString(raw []byte) (val []byte, ok, isNull bool) {
 	if !hasEscape {
 		return inner, true, false
 	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err != nil {
+	out, ok := unescapeStrictJSONString(inner)
+	if !ok {
 		return nil, false, false
 	}
-	return []byte(s), true, false
+	return out, true, false
+}
+
+func parseHex4(b []byte) (rune, bool) {
+	if len(b) < 4 {
+		return 0, false
+	}
+	var v rune
+	for i := range 4 {
+		c := b[i]
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v |= rune(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= rune(c - 'a' + 10)
+		case c >= 'A' && c <= 'F':
+			v |= rune(c - 'A' + 10)
+		default:
+			return 0, false
+		}
+	}
+	return v, true
+}
+
+func unescapeStrictJSONString(inner []byte) ([]byte, bool) {
+	out := make([]byte, 0, len(inner))
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if c < 0x20 {
+			return nil, false
+		}
+		if c != '\\' {
+			out = append(out, c)
+			continue
+		}
+		i++
+		if i >= len(inner) {
+			return nil, false
+		}
+		switch inner[i] {
+		case '"', '\\', '/':
+			out = append(out, inner[i])
+		case 'b':
+			out = append(out, '\b')
+		case 'f':
+			out = append(out, '\f')
+		case 'n':
+			out = append(out, '\n')
+		case 'r':
+			out = append(out, '\r')
+		case 't':
+			out = append(out, '\t')
+		case 'u':
+			r1, ok := parseHex4(inner[i+1:])
+			if !ok {
+				return nil, false
+			}
+			i += 4
+			if utf16.IsSurrogate(r1) {
+				if !utf16.IsSurrogate(r1) || r1 >= 0xdc00 || i+6 >= len(inner) || inner[i+1] != '\\' || inner[i+2] != 'u' {
+					return nil, false
+				}
+				r2, ok := parseHex4(inner[i+3:])
+				if !ok || r2 < 0xdc00 || r2 > 0xdfff {
+					return nil, false
+				}
+				i += 6
+				r1 = utf16.DecodeRune(r1, r2)
+			}
+			out = utf8.AppendRune(out, r1)
+		default:
+			return nil, false
+		}
+	}
+	return out, true
 }
 
 // BuildTableDictBSI scans s once sequentially via VisitColumnBlocks and builds

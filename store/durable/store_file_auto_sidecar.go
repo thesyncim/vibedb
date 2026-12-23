@@ -2,13 +2,11 @@ package durable
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"os"
 	"sort"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -30,10 +28,16 @@ const (
 	autoSidecarMaxDictCols   = 16
 )
 
+// attachedIndexSlot wraps an opaque upper-layer index bundle pointer (such as
+// query's FileBSIBundle or []FileBP128Bundle) on a Table instance so lookups are
+// wait-free, lock-free, zero-allocation, and isolated per Table with zero global
+// registries or cross-DB leakage.
+type attachedIndexSlot struct {
+	val any
+}
+
 var (
-	autoSidecarCloseHooksMu sync.Mutex
-	autoSidecarCloseHooks   atomic.Pointer[[]func([16]byte)]
-	autoSidecarWorkers      sync.Map // map[*Table]*autoSidecarWorker (deleted in closeAutoSidecar)
+	autoSidecarWorkers sync.Map // map[*Table]*autoSidecarWorker (deleted in closeAutoSidecar)
 )
 
 // autoSidecarWorker coalesces checkpoint/flush refresh triggers into a single
@@ -203,34 +207,138 @@ func (c *Table) waitAutoSidecarIdle() {
 	w.mu.Unlock()
 }
 
-// RegisterAutoSidecarCloseHook registers a callback invoked with a table's
-// StoreID immediately before its auto-loaded VSB1 mmap sidecar is unmapped on
-// Table.Close, allowing upper layers (such as query's FileBSIBundle registry)
-// to detach borrowed views cleanly.
-func RegisterAutoSidecarCloseHook(fn func([16]byte)) {
-	if fn == nil {
+// RegisterCloseHook registers a callback invoked with c's StoreID immediately
+// before c's auto-loaded VSB1 mmap sidecar is unmapped on Table.Close. Hooks
+// are instance-owned on c so independent tables never leak across DBs.
+func (c *Table) RegisterCloseHook(fn func([16]byte)) {
+	if c == nil || fn == nil {
 		return
 	}
-	autoSidecarCloseHooksMu.Lock()
-	defer autoSidecarCloseHooksMu.Unlock()
+	c.autoSidecarMu.Lock()
+	defer c.autoSidecarMu.Unlock()
+	if c.closed {
+		return
+	}
 	var old []func([16]byte)
-	if p := autoSidecarCloseHooks.Load(); p != nil {
+	if p := c.closeHooks.Load(); p != nil {
 		old = *p
 	}
 	next := make([]func([16]byte), len(old)+1)
 	copy(next, old)
 	next[len(old)] = fn
-	autoSidecarCloseHooks.Store(&next)
+	c.closeHooks.Store(&next)
 }
 
-func runAutoSidecarCloseHooks(storeID [16]byte) {
-	p := autoSidecarCloseHooks.Load()
+func (c *Table) runCloseHooks() {
+	p := c.closeHooks.Swap(nil)
 	if p == nil {
 		return
 	}
 	for _, fn := range *p {
-		fn(storeID)
+		fn(c.storeID)
 	}
+}
+
+// SetAttachedBSI stores an opaque snapshot-pinned BSI bundle on c (wait-free
+// RCU publish). Passing nil detaches it. Automatically cleared on Table.Close.
+func (c *Table) SetAttachedBSI(v any) {
+	if c == nil {
+		return
+	}
+	if v == nil {
+		c.attachedBSI.Store(nil)
+		return
+	}
+	c.attachedBSI.Store(&attachedIndexSlot{val: v})
+}
+
+// AttachedBSI returns the opaque BSI bundle attached to c, or nil.
+func (c *Table) AttachedBSI() any {
+	if c == nil {
+		return nil
+	}
+	slot := c.attachedBSI.Load()
+	if slot == nil {
+		return nil
+	}
+	return slot.val
+}
+
+// SetAttachedBSI stores an opaque snapshot-pinned BSI bundle on s's table.
+func (s *Snapshot) SetAttachedBSI(v any) {
+	if s == nil || s.collection == nil {
+		return
+	}
+	s.collection.SetAttachedBSI(v)
+}
+
+// AttachedBSI returns the opaque BSI bundle attached to s's table, or nil.
+func (s *Snapshot) AttachedBSI() any {
+	if s == nil || s.collection == nil {
+		return nil
+	}
+	return s.collection.AttachedBSI()
+}
+
+// SetAttachedBP128 stores an opaque snapshot-pinned BP128 bundle slice on c.
+// Passing nil detaches it. Automatically cleared on Table.Close.
+func (c *Table) SetAttachedBP128(v any) {
+	if c == nil {
+		return
+	}
+	if v == nil {
+		c.attachedBP128.Store(nil)
+		return
+	}
+	c.attachedBP128.Store(&attachedIndexSlot{val: v})
+}
+
+// AttachedBP128 returns the opaque BP128 bundle slice attached to c, or nil.
+func (c *Table) AttachedBP128() any {
+	if c == nil {
+		return nil
+	}
+	slot := c.attachedBP128.Load()
+	if slot == nil {
+		return nil
+	}
+	return slot.val
+}
+
+// SetAttachedBP128 stores an opaque snapshot-pinned BP128 bundle slice on s's table.
+func (s *Snapshot) SetAttachedBP128(v any) {
+	if s == nil || s.collection == nil {
+		return
+	}
+	s.collection.SetAttachedBP128(v)
+}
+
+// AttachedBP128 returns the opaque BP128 bundle slice attached to s's table, or nil.
+func (s *Snapshot) AttachedBP128() any {
+	if s == nil || s.collection == nil {
+		return nil
+	}
+	return s.collection.AttachedBP128()
+}
+
+// AttachBP128Mu serializes copy-on-write updates to c's attachedBP128 slot.
+func (s *Snapshot) UpdateAttachedBP128(fn func(cur any) any) {
+	if s == nil || s.collection == nil || fn == nil {
+		return
+	}
+	c := s.collection
+	c.autoSidecarMu.Lock()
+	defer c.autoSidecarMu.Unlock()
+	var cur any
+	if slot := c.attachedBP128.Load(); slot != nil {
+		cur = slot.val
+	}
+	next := fn(cur)
+	if next == nil {
+		c.attachedBP128.Store(nil)
+		return
+	}
+	c.attachedBP128.Store(&attachedIndexSlot{val: next})
 }
 
 func autoSidecarPath(primaryPath string) string {
@@ -341,7 +449,9 @@ func (c *Table) closeAutoSidecar() {
 	}
 	c.drainAutoSidecarWorker(false)
 	autoSidecarWorkers.Delete(c)
-	runAutoSidecarCloseHooks(c.storeID)
+	c.attachedBSI.Store(nil)
+	c.attachedBP128.Store(nil)
+	c.runCloseHooks()
 	c.autoSidecarMu.Lock()
 	cur := c.autoSidecar.Swap(nil)
 	retired := c.autoSidecarRetired
@@ -523,41 +633,7 @@ func discoverAutoSidecarOptions(s *Snapshot) (SidecarBundleOptions, bool) {
 				continue
 			}
 			sampled++
-			dec := json.NewDecoder(bytes.NewReader(docBuf))
-			dec.UseNumber()
-			var obj map[string]any
-			if err := dec.Decode(&obj); err != nil {
-				continue
-			}
-			for k, v := range obj {
-				if v == nil || k == "" || k[0] == '_' {
-					continue
-				}
-				cur := kinds[k]
-				if cur == sampleKindMixed {
-					continue
-				}
-				switch tv := v.(type) {
-				case json.Number:
-					if _, err := strconv.ParseInt(tv.String(), 10, 64); err != nil {
-						kinds[k] = sampleKindMixed
-					} else if cur == sampleKindUnknown || cur == sampleKindInt {
-						kinds[k] = sampleKindInt
-					} else {
-						kinds[k] = sampleKindMixed
-					}
-				case string:
-					if len(tv) > 64 {
-						kinds[k] = sampleKindMixed
-					} else if cur == sampleKindUnknown || cur == sampleKindStr {
-						kinds[k] = sampleKindStr
-					} else {
-						kinds[k] = sampleKindMixed
-					}
-				default:
-					kinds[k] = sampleKindMixed
-				}
-			}
+			scanTopLevelJSONKinds(docBuf, kinds)
 		}
 		if err := cursor.NextLeaf(); err != nil {
 			break
@@ -592,4 +668,154 @@ func discoverAutoSidecarOptions(s *Snapshot) (SidecarBundleOptions, bool) {
 		return SidecarBundleOptions{}, false
 	}
 	return opts, true
+}
+
+func skipAutoJSONWS(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func scanAutoJSONString(b []byte, i int) (end int, hasEsc bool, ok bool) {
+	if i >= len(b) || b[i] != '"' {
+		return 0, false, false
+	}
+	for j := i + 1; j < len(b); j++ {
+		c := b[j]
+		if c == '"' {
+			return j + 1, hasEsc, true
+		}
+		if c == '\\' {
+			hasEsc = true
+			j++
+			if j >= len(b) {
+				return 0, false, false
+			}
+			continue
+		}
+		if c < 0x20 {
+			return 0, false, false
+		}
+	}
+	return 0, false, false
+}
+
+func skipAutoJSONValue(b []byte, i int) (int, bool) {
+	i = skipAutoJSONWS(b, i)
+	if i >= len(b) {
+		return 0, false
+	}
+	switch b[i] {
+	case '"':
+		end, _, ok := scanAutoJSONString(b, i)
+		return end, ok
+	case '{', '[':
+		depth := 0
+		for i < len(b) {
+			switch b[i] {
+			case '"':
+				end, _, ok := scanAutoJSONString(b, i)
+				if !ok {
+					return 0, false
+				}
+				i = end
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1, true
+				}
+			}
+			i++
+		}
+		return 0, false
+	default:
+		j := i
+		for j < len(b) {
+			switch b[j] {
+			case ',', '}', ']', ' ', '\t', '\n', '\r':
+				return j, j > i
+			}
+			j++
+		}
+		return j, j > i
+	}
+}
+
+func scanTopLevelJSONKinds(doc []byte, kinds map[string]sampleColKind) {
+	i := skipAutoJSONWS(doc, 0)
+	if i >= len(doc) || doc[i] != '{' {
+		return
+	}
+	i = skipAutoJSONWS(doc, i+1)
+	if i < len(doc) && doc[i] == '}' {
+		return
+	}
+	for i < len(doc) {
+		kEnd, kEsc, ok := scanAutoJSONString(doc, i)
+		if !ok {
+			return
+		}
+		keyRaw := doc[i+1 : kEnd-1]
+		i = skipAutoJSONWS(doc, kEnd)
+		if i >= len(doc) || doc[i] != ':' {
+			return
+		}
+		vStart := skipAutoJSONWS(doc, i+1)
+		vEnd, ok := skipAutoJSONValue(doc, vStart)
+		if !ok {
+			return
+		}
+		i = skipAutoJSONWS(doc, vEnd)
+		if !kEsc && len(keyRaw) > 0 && keyRaw[0] != '_' {
+			val := doc[vStart:vEnd]
+			if !bytes.Equal(val, bsiNullLiteral) && len(val) > 0 {
+				k := string(keyRaw)
+				cur := kinds[k]
+				if cur != sampleKindMixed {
+					switch val[0] {
+					case '"':
+						// Bound automatic dict string length to <= 64 bytes.
+						if len(val) <= 66 && !bytes.ContainsRune(val[1:len(val)-1], '\\') {
+							if cur == sampleKindUnknown || cur == sampleKindStr {
+								kinds[k] = sampleKindStr
+							} else {
+								kinds[k] = sampleKindMixed
+							}
+						} else {
+							kinds[k] = sampleKindMixed
+						}
+					case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+						if _, err := strconv.ParseInt(string(val), 10, 64); err != nil {
+							kinds[k] = sampleKindMixed
+						} else if cur == sampleKindUnknown || cur == sampleKindInt {
+							kinds[k] = sampleKindInt
+						} else {
+							kinds[k] = sampleKindMixed
+						}
+					default:
+						kinds[k] = sampleKindMixed
+					}
+				}
+			}
+		}
+		if i >= len(doc) {
+			return
+		}
+		if doc[i] == '}' {
+			return
+		}
+		if doc[i] != ',' {
+			return
+		}
+		i = skipAutoJSONWS(doc, i+1)
+	}
 }
