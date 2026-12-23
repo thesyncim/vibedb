@@ -1078,3 +1078,68 @@ func AppendMultiShapePassthroughBatchTake(dst []byte, takeRows int, batch storei
 	}
 	return applyPassthroughTake(dst, start, batch.Rows, takeRows)
 }
+
+// applyPassthroughRowMask wraps the frame starting at start with
+// passthroughFlagRowMask and a 4-byte keepRows count plus LSB-first row bitmap
+// over [0, rows) inside the CRC32C-protected body.
+func applyPassthroughRowMask(dst []byte, start, rows, keepRows int, mask []byte) ([]byte, error) {
+	if rows <= 0 || keepRows <= 0 || keepRows > rows {
+		return dst[:start], ErrCorrupt
+	}
+	pop, ok := popcountValidMask(mask, rows)
+	if !ok || pop != keepRows {
+		return dst[:start], ErrCorrupt
+	}
+	if keepRows == rows {
+		return dst, nil
+	}
+	prefixLen := 4 + len(mask)
+	bodyLen := uint64(len(dst) - start - passthroughHdrLen)
+	if bodyLen+uint64(prefixLen) > math.MaxUint32 {
+		return dst[:start], ErrCorrupt
+	}
+	dst = slices.Grow(dst, prefixLen)[:len(dst)+prefixLen]
+	bodyStart := start + passthroughHdrLen
+	copy(dst[bodyStart+prefixLen:], dst[bodyStart:len(dst)-prefixLen])
+	binary.LittleEndian.PutUint32(dst[bodyStart:bodyStart+4], uint32(keepRows))
+	copy(dst[bodyStart+4:bodyStart+prefixLen], mask)
+	dst[start+5] |= passthroughFlagRowMask
+	newBodyLen := uint32(bodyLen + uint64(prefixLen))
+	binary.LittleEndian.PutUint32(dst[start+12:start+16], newBodyLen)
+	body := dst[bodyStart : bodyStart+int(newBodyLen)]
+	binary.LittleEndian.PutUint32(dst[start+16:start+20], crc32.Checksum(body, castagnoli))
+	return dst, nil
+}
+
+// AppendPassthroughBatchRowMask appends a single-shape CWPT frame filtered by
+// an LSB-first row bitmap without re-encoding or copying column payloads.
+func AppendPassthroughBatchRowMask(dst []byte, rows, keepRows int, mask []byte, cols []storeio.RawColumnStream) ([]byte, error) {
+	start := len(dst)
+	dst, err := AppendPassthroughBatch(dst, rows, cols)
+	if err != nil {
+		return dst, err
+	}
+	return applyPassthroughRowMask(dst, start, rows, keepRows, mask)
+}
+
+// AppendMaskedPassthroughBatchRowMask appends a masked single-shape CWPT frame
+// filtered by an LSB-first row bitmap without re-encoding column payloads.
+func AppendMaskedPassthroughBatchRowMask(dst []byte, rows, keepRows int, mask []byte, cols []storeio.RawMaskedColumnStream) ([]byte, error) {
+	start := len(dst)
+	dst, err := AppendMaskedPassthroughBatch(dst, rows, cols)
+	if err != nil {
+		return dst, err
+	}
+	return applyPassthroughRowMask(dst, start, rows, keepRows, mask)
+}
+
+// AppendMultiShapePassthroughBatchRowMask appends a multi-shape CWPT frame
+// filtered by an LSB-first row bitmap without re-encoding column payloads.
+func AppendMultiShapePassthroughBatchRowMask(dst []byte, keepRows int, mask []byte, batch storeio.RawMultiShapeBatch) ([]byte, error) {
+	start := len(dst)
+	dst, err := AppendMultiShapePassthroughBatch(dst, batch)
+	if err != nil {
+		return dst, err
+	}
+	return applyPassthroughRowMask(dst, start, batch.Rows, keepRows, mask)
+}

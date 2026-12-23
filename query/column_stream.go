@@ -38,6 +38,23 @@ type RawColumnSink interface {
 	) (rows int, handled bool, err error)
 }
 
+// RawFilteredColumnSink is an optional extension of [RawColumnSink] that
+// evaluates a compiled compressed-domain [storeio.LeafQuery] directly on stored
+// leaves and streams only matching rows as row-masked CWPT frames. Returning
+// handled=false leaves the sink empty so the caller falls back to RunInto.
+type RawFilteredColumnSink interface {
+	TryStreamRawFiltered(
+		snap *durable.Snapshot,
+		filter *durable.ProjectionFilter,
+		lower, upper []byte,
+		lowerExclusive bool,
+		leafQuery *storeio.LeafQuery,
+		sqlLimit int,
+		rowLimit int,
+		cancel *CancelFlag,
+	) (rows int, handled bool, err error)
+}
+
 // columnStream is the retained state of one Exec's StreamColumns runs.
 type columnStream struct {
 	filter   *durable.ProjectionFilter
@@ -57,6 +74,11 @@ type columnStream struct {
 	// byteLimit bounds the cells a reader builds from the rows, as it bounds
 	// those of a result.
 	byteLimit int64
+	// Reusable buffers for zero-alloc compiled WHERE -> storeio.LeafQuery lowering.
+	leafPreds    [32]storeio.LeafPredicate
+	leafOrPreds  [32]storeio.LeafPredicate
+	leafInStrs   [64][]byte
+	leafKeyBytes [1024]byte
 }
 
 // StreamColumns binds args and runs s into sink without materializing a
@@ -91,7 +113,7 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 	if err != nil {
 		return false, err
 	}
-	if len(p.columns) != s.outputs || !p.columnStreamEligible(span) {
+	if len(p.columns) != s.outputs || !p.columnStreamEligible(span, sink) {
 		return false, nil
 	}
 	resultRows, resultBytes, err := normalizeResultBudget(e.Options)
@@ -124,6 +146,44 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 	}
 	if err := cancellationError(e.Options.Cancel); err != nil {
 		return true, err
+	}
+	needLeafFilter := p.where != nil && (span == nil || span.predicatePath == "" || span.predicatePath != span.orderedPath)
+	if needLeafFilter {
+		rawFilt, ok := sink.(RawFilteredColumnSink)
+		if !ok {
+			return false, nil
+		}
+		var lq storeio.LeafQuery
+		if !c.compileLeafQuery(p, &lq) {
+			return false, nil
+		}
+		identity := true
+		for i, out := range c.outputs {
+			if out != i {
+				identity = false
+				break
+			}
+		}
+		maxRows := resultRows
+		if resultBytes >= 0 && len(c.outputs) > 0 {
+			if capByBytes := resultBytes / (int64(len(c.outputs)) * resultCellBytes); maxRows < 0 || capByBytes < int64(maxRows) {
+				maxRows = int(min(capByBytes, math.MaxInt))
+			}
+		}
+		if !identity || (limit != 0 && resultBytes >= 0 && maxRows <= 0) || (limit >= 0 && maxRows >= 0 && limit > maxRows) {
+			return false, nil
+		}
+		rows, handled, rawErr := rawFilt.TryStreamRawFiltered(src.file, c.filter, lower, upper, exclusive, &lq, limit, maxRows, e.Options.Cancel)
+		if rawErr != nil {
+			return true, rawErr
+		}
+		if !handled {
+			return false, nil
+		}
+		e.Stats.RowsScanned = uint64(rows)
+		e.Stats.CandidateRows = uint64(rows)
+		e.Stats.ProjectedRows = uint64(rows)
+		return true, nil
 	}
 	if raw, ok := sink.(RawColumnSink); ok {
 		identity := true
@@ -165,13 +225,15 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 
 // columnStreamEligible proves that p returns stored paths unchanged, in
 // primary order, from every row of span or of the whole table.
-func (p *plan) columnStreamEligible(span *FileRangeSource) bool {
+func (p *plan) columnStreamEligible(span *FileRangeSource, sink ColumnSink) bool {
 	if p.grouped || p.hasAggregate || len(p.joins) != 0 || len(p.marks) != 0 ||
 		p.matchCount != 0 || p.requiresSQLDomainScan() || len(p.columns) == 0 {
 		return false
 	}
 	if p.where != nil && (span == nil || span.predicatePath == "" || span.predicatePath != span.orderedPath) {
-		return false
+		if _, ok := sink.(RawFilteredColumnSink); !ok {
+			return false
+		}
 	}
 	if len(p.order) != 0 {
 		if len(p.order) != 1 || span == nil || p.order[0].dir != Asc ||
@@ -306,4 +368,326 @@ func (c *columnStream) bytes() int64 {
 		n += 4 * int64(len(path)) // in the names and twice in the filter
 	}
 	return n + 256 // the filter and the two callbacks
+}
+
+type leafQueryBuilder struct {
+	c       *columnStream
+	p       *plan
+	keyOff  int
+	inOff   int
+	predLen int
+	orLen   int
+	hasOr   bool
+}
+
+func (b *leafQueryBuilder) allocBytes(s string) ([]byte, bool) {
+	if len(s) > len(b.c.leafKeyBytes)-b.keyOff {
+		return nil, false
+	}
+	dst := b.c.leafKeyBytes[b.keyOff : b.keyOff+len(s)]
+	copy(dst, s)
+	b.keyOff += len(s)
+	return dst, true
+}
+
+func (b *leafQueryBuilder) topKey(col int) ([]byte, bool) {
+	if col < 0 || col >= len(b.p.valuePaths) || b.p.valuePaths[col].join != joinPathOuter {
+		return nil, false
+	}
+	name, ok := rawTopLevelPointerName(b.p.valuePaths[col].indexPath())
+	if !ok {
+		return nil, false
+	}
+	return b.allocBytes(name)
+}
+
+func parsePlainALPDecimal(lit scalar) (storeio.ALPDecimal, bool) {
+	if lit.kind != kindNumber {
+		return storeio.ALPDecimal{}, false
+	}
+	if lit.isInt {
+		return storeio.ALPDecimal{Mant: lit.ival, Scale: 0}, true
+	}
+	raw := lit.num
+	if len(raw) == 0 {
+		return storeio.ALPDecimal{}, false
+	}
+	neg := false
+	i := 0
+	if raw[0] == '-' {
+		neg = true
+		i = 1
+	} else if raw[0] == '+' {
+		i = 1
+	}
+	if i >= len(raw) {
+		return storeio.ALPDecimal{}, false
+	}
+	var mant uint64
+	const maxPos = uint64(math.MaxInt64)
+	seenDigit := false
+	seenDot := false
+	scale := uint8(0)
+	for ; i < len(raw); i++ {
+		ch := raw[i]
+		if ch == '.' && !seenDot {
+			seenDot = true
+			continue
+		}
+		if ch < '0' || ch > '9' {
+			return storeio.ALPDecimal{}, false
+		}
+		seenDigit = true
+		d := uint64(ch - '0')
+		if mant > (maxPos-d)/10 {
+			return storeio.ALPDecimal{}, false
+		}
+		mant = mant*10 + d
+		if seenDot {
+			scale++
+			if scale > 18 {
+				return storeio.ALPDecimal{}, false
+			}
+		}
+	}
+	if !seenDigit {
+		return storeio.ALPDecimal{}, false
+	}
+	val := int64(mant)
+	if neg {
+		val = -val
+	}
+	return storeio.ALPDecimal{Mant: val, Scale: scale}, true
+}
+
+func likeSimplePrefix(pattern string) (string, bool) {
+	if len(pattern) == 0 || pattern[len(pattern)-1] != '%' {
+		return "", false
+	}
+	pfx := pattern[:len(pattern)-1]
+	for i := range len(pfx) {
+		ch := pfx[i]
+		if ch == '%' || ch == '_' || ch == '\\' || ch == '"' || ch < 0x20 {
+			return "", false
+		}
+	}
+	return pfx, true
+}
+
+func (b *leafQueryBuilder) compileAtom(cp *compiledPredicate, dst *storeio.LeafPredicate) bool {
+	if cp == nil {
+		return false
+	}
+	switch cp.kind {
+	case predIsNull:
+		key, ok := b.topKey(cp.col)
+		if !ok {
+			return false
+		}
+		*dst = storeio.LeafPredicate{Key: key, Op: storeio.LeafPredIsNull}
+		return true
+	case predNot:
+		if len(cp.kids) != 1 || cp.kids[0] == nil || cp.kids[0].kind != predIsNull {
+			return false
+		}
+		key, ok := b.topKey(cp.kids[0].col)
+		if !ok {
+			return false
+		}
+		*dst = storeio.LeafPredicate{Key: key, Op: storeio.LeafPredIsNotNull}
+		return true
+	case predLike:
+		if cp.insensitive {
+			return false
+		}
+		pfx, ok := likeSimplePrefix(cp.pattern)
+		if !ok {
+			return false
+		}
+		key, ok := b.topKey(cp.col)
+		if !ok {
+			return false
+		}
+		sbytes, ok := b.allocBytes(pfx)
+		if !ok {
+			return false
+		}
+		*dst = storeio.LeafPredicate{Key: key, Op: storeio.LeafPredPrefixString, Str: sbytes}
+		return true
+	case predIn:
+		if len(cp.lits) == 0 || len(cp.lits) > len(b.c.leafInStrs)-b.inOff {
+			return false
+		}
+		key, ok := b.topKey(cp.col)
+		if !ok {
+			return false
+		}
+		start := b.inOff
+		for _, lit := range cp.lits {
+			if lit.kind != kindString || !isUnescapedJSONString(lit.sval) {
+				return false
+			}
+			sb, ok := b.allocBytes(lit.sval)
+			if !ok {
+				return false
+			}
+			b.c.leafInStrs[b.inOff] = sb
+			b.inOff++
+		}
+		*dst = storeio.LeafPredicate{Key: key, Op: storeio.LeafPredInStrings, Strs: b.c.leafInStrs[start:b.inOff]}
+		return true
+	case predCmp:
+		// Never lower != to Negate=true: evalPredicateOnValue flips missing/null to true.
+		if cp.op != Eq && cp.op != Lt && cp.op != Le && cp.op != Gt && cp.op != Ge {
+			return false
+		}
+		key, ok := b.topKey(cp.col)
+		if !ok {
+			return false
+		}
+		switch cp.lit.kind {
+		case kindString:
+			if cp.op != Eq || !isUnescapedJSONString(cp.lit.sval) {
+				return false
+			}
+			sb, ok := b.allocBytes(cp.lit.sval)
+			if !ok {
+				return false
+			}
+			*dst = storeio.LeafPredicate{Key: key, Op: storeio.LeafPredEqString, Str: sb}
+			return true
+		case kindNumber:
+			dec, ok := parsePlainALPDecimal(cp.lit)
+			if !ok {
+				return false
+			}
+			if cp.op == Eq {
+				*dst = storeio.LeafPredicate{Key: key, Op: storeio.LeafPredEqDecimal, DecLo: dec, DecHi: dec, LoIncl: true, HiIncl: true}
+				return true
+			}
+			lo := storeio.ALPDecimal{Mant: math.MinInt64, Scale: 0}
+			hi := storeio.ALPDecimal{Mant: math.MaxInt64, Scale: 0}
+			loIncl, hiIncl := true, true
+			switch cp.op {
+			case Gt:
+				lo, loIncl = dec, false
+			case Ge:
+				lo, loIncl = dec, true
+			case Lt:
+				hi, hiIncl = dec, false
+			case Le:
+				hi, hiIncl = dec, true
+			}
+			*dst = storeio.LeafPredicate{
+				Key: key, Op: storeio.LeafPredRangeDecimal,
+				DecLo: lo, DecHi: hi, LoIncl: loIncl, HiIncl: hiIncl,
+			}
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+func (b *leafQueryBuilder) collectAnd(cp *compiledPredicate) bool {
+	if cp == nil {
+		return false
+	}
+	if cp.kind == predAnd {
+		// Record columns covered by a predLike in this conjunction so SQL's
+		// companion predIsString(col) guard can be safely folded away.
+		var likeCols [32]int
+		nLike := 0
+		for _, kid := range cp.kids {
+			if kid != nil && kid.kind == predLike && !kid.insensitive {
+				if _, ok := likeSimplePrefix(kid.pattern); ok && nLike < len(likeCols) {
+					likeCols[nLike] = kid.col
+					nLike++
+				}
+			}
+		}
+		for _, kid := range cp.kids {
+			if kid == nil {
+				return false
+			}
+			if kid.kind == predIsString {
+				guarded := false
+				for i := range nLike {
+					if likeCols[i] == kid.col {
+						guarded = true
+						break
+					}
+				}
+				if !guarded {
+					return false
+				}
+				continue
+			}
+			if !b.collectAnd(kid) {
+				return false
+			}
+		}
+		return true
+	}
+	if cp.kind == predOr {
+		if b.hasOr || len(cp.kids) == 0 || len(cp.kids) > len(b.c.leafOrPreds) {
+			return false
+		}
+		b.hasOr = true
+		for _, kid := range cp.kids {
+			if !b.compileAtom(kid, &b.c.leafOrPreds[b.orLen]) {
+				return false
+			}
+			b.orLen++
+		}
+		return true
+	}
+	if b.predLen >= len(b.c.leafPreds) {
+		return false
+	}
+	var lp storeio.LeafPredicate
+	if !b.compileAtom(cp, &lp) {
+		return false
+	}
+	// Merge complementary lower/upper decimal bounds on the same key (e.g. BETWEEN).
+	if lp.Op == storeio.LeafPredRangeDecimal {
+		isMin := lp.DecLo.Mant == math.MinInt64 && lp.DecLo.Scale == 0 && lp.LoIncl
+		isMax := lp.DecHi.Mant == math.MaxInt64 && lp.DecHi.Scale == 0 && lp.HiIncl
+		for i := range b.predLen {
+			prev := &b.c.leafPreds[i]
+			if prev.Op != storeio.LeafPredRangeDecimal || string(prev.Key) != string(lp.Key) {
+				continue
+			}
+			prevMin := prev.DecLo.Mant == math.MinInt64 && prev.DecLo.Scale == 0 && prev.LoIncl
+			prevMax := prev.DecHi.Mant == math.MaxInt64 && prev.DecHi.Scale == 0 && prev.HiIncl
+			if isMax && !isMin && prevMin && !prevMax {
+				prev.DecLo, prev.LoIncl = lp.DecLo, lp.LoIncl
+				return true
+			}
+			if isMin && !isMax && prevMax && !prevMin {
+				prev.DecHi, prev.HiIncl = lp.DecHi, lp.HiIncl
+				return true
+			}
+		}
+	}
+	b.c.leafPreds[b.predLen] = lp
+	b.predLen++
+	return true
+}
+
+func (c *columnStream) compileLeafQuery(p *plan, dst *storeio.LeafQuery) bool {
+	if p == nil || p.where == nil {
+		return false
+	}
+	b := leafQueryBuilder{c: c, p: p}
+	if !b.collectAnd(p.where) || (b.predLen == 0 && b.orLen == 0) {
+		return false
+	}
+	dst.Preds = c.leafPreds[:b.predLen]
+	dst.OrPreds = c.leafOrPreds[:b.orLen]
+	dst.Project = nil
+	dst.Limit = 0
+	return true
 }

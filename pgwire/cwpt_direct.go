@@ -3,6 +3,7 @@ package pgwire
 import (
 	"encoding/binary"
 	"math"
+	"math/bits"
 	"slices"
 	"strconv"
 
@@ -104,14 +105,47 @@ type CWPTDataRowWriter struct {
 	MaxRows  int
 	MaxBytes int
 
-	dec       colwire.PassthroughDecoder
-	plans     []cwptColPlan
-	multi     [][]cwptColPlan
-	multiNext []int
-	oids      []int32
-	isMulti   bool
-	multiDec  *colwire.PassthroughDecoder
-	skipBase  int
+	dec             colwire.PassthroughDecoder
+	plans           []cwptColPlan
+	multi           [][]cwptColPlan
+	multiNext       []int
+	oids            []int32
+	isMulti         bool
+	multiDec        *colwire.PassthroughDecoder
+	skipBase        int
+	keepMask        []byte
+	keepMaskWord    int
+	keepMaskCur     uint64
+	keepMaskLeafRow int
+}
+
+func (w *CWPTDataRowWriter) resetKeepMask(mask []byte) {
+	w.keepMask = mask
+	w.keepMaskWord = 0
+	w.keepMaskCur = 0
+	w.keepMaskLeafRow = 0
+}
+
+func (w *CWPTDataRowWriter) nextKeepMaskRow() int {
+	for w.keepMaskCur == 0 {
+		off := w.keepMaskWord * 8
+		if off >= len(w.keepMask) {
+			return -1
+		}
+		var word uint64
+		if off+8 <= len(w.keepMask) {
+			word = binary.LittleEndian.Uint64(w.keepMask[off:])
+		} else {
+			for i := off; i < len(w.keepMask); i++ {
+				word |= uint64(w.keepMask[i]) << uint((i-off)*8)
+			}
+		}
+		w.keepMaskCur = word
+		w.keepMaskWord++
+	}
+	tz := bits.TrailingZeros64(w.keepMaskCur)
+	w.keepMaskCur &= w.keepMaskCur - 1
+	return (w.keepMaskWord-1)*64 + tz
 }
 
 func (w *CWPTDataRowWriter) beginCWPT(dec *colwire.PassthroughDecoder, cols []column, formats []int16) error {
@@ -126,6 +160,7 @@ func (w *CWPTDataRowWriter) beginCWPT(dec *colwire.PassthroughDecoder, cols []co
 	w.isMulti = dec.IsMultiShape()
 	w.multiDec = dec
 	w.skipBase = dec.SkipRows()
+	w.resetKeepMask(dec.KeepMask())
 	if dec.Rows() == 0 {
 		return nil
 	}
@@ -168,14 +203,33 @@ func (w *CWPTDataRowWriter) appendPlannedRange(dst []byte, from, to, limit int, 
 			dst = slices.Grow(dst, max(7+width*24, (to-row)*(7+width*16)))
 		}
 		var err error
-		leafRow := w.skipBase + row
-		if w.isMulti {
-			s := w.multiDec.RowShape(leafRow)
-			sr := w.multiNext[s]
-			w.multiNext[s] = sr + 1
-			dst, err = w.emitRow(dst, w.multi[s], sr, false)
+		if w.keepMask != nil {
+			leafRow := w.nextKeepMaskRow()
+			if leafRow < 0 {
+				return dst, to, nil
+			}
+			if w.isMulti {
+				for r := w.keepMaskLeafRow; r < leafRow; r++ {
+					w.multiNext[w.multiDec.RowShape(r)]++
+				}
+				w.keepMaskLeafRow = leafRow + 1
+				s := w.multiDec.RowShape(leafRow)
+				sr := w.multiNext[s]
+				w.multiNext[s] = sr + 1
+				dst, err = w.emitRow(dst, w.multi[s], sr, true)
+			} else {
+				dst, err = w.emitRow(dst, w.plans, leafRow, true)
+			}
 		} else {
-			dst, err = w.emitRow(dst, w.plans, leafRow, false)
+			leafRow := w.skipBase + row
+			if w.isMulti {
+				s := w.multiDec.RowShape(leafRow)
+				sr := w.multiNext[s]
+				w.multiNext[s] = sr + 1
+				dst, err = w.emitRow(dst, w.multi[s], sr, false)
+			} else {
+				dst, err = w.emitRow(dst, w.plans, leafRow, false)
+			}
 		}
 		if err != nil {
 			return dst[:start], row, err
@@ -207,6 +261,7 @@ func (w *CWPTDataRowWriter) Release() {
 	w.isMulti = false
 	w.multiDec = nil
 	w.skipBase = 0
+	w.resetKeepMask(nil)
 	w.dec.Release()
 }
 
@@ -295,6 +350,23 @@ func (w *CWPTDataRowWriter) AppendFrame(
 		}
 		return dst, nil
 	}
+	if keep == nil {
+		if km := dec.KeepMask(); km != nil {
+			w.resetKeepMask(km)
+			for range rows {
+				leafRow := w.nextKeepMaskRow()
+				if leafRow < 0 {
+					break
+				}
+				var err error
+				if dst, err = w.emitRow(dst, w.plans, leafRow, true); err != nil {
+					return dst, err
+				}
+			}
+			w.resetKeepMask(nil)
+			return dst, nil
+		}
+	}
 	for row := range rows {
 		var err error
 		if dst, err = w.emitRow(dst, w.plans, skip+row, false); err != nil {
@@ -357,6 +429,31 @@ func (w *CWPTDataRowWriter) appendMultiShape(
 			return dst, newError(sqlstateInternalError, "cwpt row index out of range")
 		}
 		return dst, nil
+	}
+	if keep == nil {
+		if km := dec.KeepMask(); km != nil {
+			w.resetKeepMask(km)
+			prev := 0
+			for range rows {
+				leafRow := w.nextKeepMaskRow()
+				if leafRow < 0 {
+					break
+				}
+				for r := prev; r < leafRow; r++ {
+					shapeNext[dec.RowShape(r)]++
+				}
+				prev = leafRow + 1
+				s := dec.RowShape(leafRow)
+				sr := shapeNext[s]
+				shapeNext[s] = sr + 1
+				var err error
+				if dst, err = w.emitRow(dst, w.multi[s], sr, true); err != nil {
+					return dst, err
+				}
+			}
+			w.resetKeepMask(nil)
+			return dst, nil
+		}
 	}
 	for row := range rows {
 		s := dec.RowShape(skip + row)

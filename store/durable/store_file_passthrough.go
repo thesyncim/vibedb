@@ -26,13 +26,15 @@ const (
 // pinned primary .vjc leaf page. Slices remain valid only during the visit
 // callback.
 type RawStreamFrame struct {
-	Kind    RawStreamFrameKind
-	Rows    int
-	Skip    int // leading rows excluded on a clipped lower-boundary leaf
-	Take    int // rows to emit from [Skip, Skip+Take); 0 means all Rows
-	Streams []storeio.RawColumnStream
-	Masked  []storeio.RawMaskedColumnStream
-	Multi   storeio.RawMultiShapeBatch
+	Kind     RawStreamFrameKind
+	Rows     int
+	Skip     int    // leading rows excluded on a clipped lower-boundary leaf
+	Take     int    // rows to emit from [Skip, Skip+Take), or KeepRows when KeepMask != nil
+	KeepRows int    // popcount of KeepMask when non-nil
+	KeepMask []byte // optional LSB-first row mask over [0, Rows)
+	Streams  []storeio.RawColumnStream
+	Masked   []storeio.RawMaskedColumnStream
+	Multi    storeio.RawMultiShapeBatch
 }
 
 // RawStreamResult summarizes a VisitRawColumnStreams walk. Handled is false
@@ -48,11 +50,14 @@ type RawStreamResult struct {
 // RawStreamScratch holds reusable cursor, snapshot, and extraction workspace so
 // repeated VisitRawColumnStreams calls perform zero heap allocations warm.
 type RawStreamScratch struct {
-	snap   Snapshot
-	cursor storeio.PrimaryGraphCursor
-	raw    storeio.RawStreamWorkspace
-	union  storeio.UnionRawStreamWorkspace
-	lower  []byte
+	snap        Snapshot
+	cursor      storeio.PrimaryGraphCursor
+	raw         storeio.RawStreamWorkspace
+	union       storeio.UnionRawStreamWorkspace
+	lateMat     storeio.LateMatScratch
+	keepMaskBuf [32]byte
+	keepMask    []byte
+	lower       []byte
 }
 
 // Close releases any retained snapshot binding held by scratch.
@@ -106,6 +111,24 @@ func (s *Snapshot) VisitRawColumnStreams(
 	f *ProjectionFilter,
 	lower, upper []byte,
 	lowerExclusive bool,
+	skip *DataSkippingFilter,
+	scratch *RawStreamScratch,
+	visit func(frame RawStreamFrame) error,
+) (RawStreamResult, error) {
+	return s.VisitRawColumnStreamsFiltered(f, lower, upper, lowerExclusive, nil, skip, scratch, visit)
+}
+
+// VisitRawColumnStreamsFiltered walks the snapshot's primary .vjc leaves in key
+// order directly through PageCache. When leafQuery is non-nil, each leaf is
+// filtered in compressed space via ExecuteLateMat (zero projection decode);
+// leaves with zero matches are skipped completely, all-match leaves emit
+// unmasked frames, and partial-match leaves emit a row-masked RawStreamFrame.
+// Returns Handled=false cleanly if any leaf cannot take the zero-transcode lane.
+func (s *Snapshot) VisitRawColumnStreamsFiltered(
+	f *ProjectionFilter,
+	lower, upper []byte,
+	lowerExclusive bool,
+	leafQuery *storeio.LeafQuery,
 	skip *DataSkippingFilter,
 	scratch *RawStreamScratch,
 	visit func(frame RawStreamFrame) error,
@@ -185,6 +208,45 @@ func (s *Snapshot) VisitRawColumnStreams(
 				continue
 			}
 		}
+		var keepMask []byte
+		var keepCount int
+		if leafQuery != nil {
+			leafLen := leaf.Len()
+			maskBytes := (leafLen + 7) / 8
+			if maskBytes <= len(scratch.keepMaskBuf) {
+				keepMask = scratch.keepMaskBuf[:maskBytes]
+			} else {
+				if cap(scratch.keepMask) < maskBytes {
+					scratch.keepMask = make([]byte, maskBytes)
+				}
+				keepMask = scratch.keepMask[:maskBytes]
+			}
+			clear(keepMask)
+			_, supported, lerr := leaf.ExecuteLateMat(leafQuery, &scratch.lateMat, func(row int, _ [][]byte, _ uint64) error {
+				if row >= start && row < end {
+					keepMask[row>>3] |= 1 << uint(row&7)
+					keepCount++
+				}
+				return nil
+			})
+			if lerr != nil {
+				return res, lerr
+			}
+			if !supported {
+				res.Handled = false
+				return res, nil
+			}
+			if keepCount == 0 {
+				if isLast {
+					res.Handled = true
+					return res, nil
+				}
+				if err := cursor.NextLeaf(); err != nil {
+					return res, err
+				}
+				continue
+			}
+		}
 		var frame RawStreamFrame
 		var extracted bool
 		if rows, streams, ok := scratch.raw.ExtractRawColumnStreams(&leaf, f.inner); ok {
@@ -200,6 +262,12 @@ func (s *Snapshot) VisitRawColumnStreams(
 		if !extracted {
 			res.Handled = false
 			return res, nil
+		}
+		if leafQuery != nil && keepCount < end-start {
+			frame.Skip = 0
+			frame.Take = keepCount
+			frame.KeepRows = keepCount
+			frame.KeepMask = keepMask
 		}
 		if err := visit(frame); err != nil {
 			return res, err

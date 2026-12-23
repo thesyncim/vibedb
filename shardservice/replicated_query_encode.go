@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"math/bits"
 	"runtime/trace"
 	"slices"
 	"strings"
@@ -134,6 +135,7 @@ type sqlReadSink struct {
 	cwptOut  []byte
 	cwptRows int
 	cwptUsed bool
+	trimMask []byte
 }
 
 var sqlReadSinkPool = sync.Pool{New: func() any { return new(sqlReadSink) }}
@@ -177,6 +179,19 @@ func (s *sqlReadSink) TryStreamRaw(
 	rowLimit int,
 	cancel *query.CancelFlag,
 ) (int, bool, error) {
+	return s.TryStreamRawFiltered(snap, filter, lower, upper, lowerExclusive, nil, sqlLimit, rowLimit, cancel)
+}
+
+func (s *sqlReadSink) TryStreamRawFiltered(
+	snap *durable.Snapshot,
+	filter *durable.ProjectionFilter,
+	lower, upper []byte,
+	lowerExclusive bool,
+	leafQuery *storeio.LeafQuery,
+	sqlLimit int,
+	rowLimit int,
+	cancel *query.CancelFlag,
+) (int, bool, error) {
 	if s.started || snap == nil || filter == nil || len(s.names) == 0 {
 		return 0, false, nil
 	}
@@ -197,41 +212,103 @@ func (s *sqlReadSink) TryStreamRaw(
 	}
 	total := 0
 	hitLimit := false
-	res, err := snap.VisitRawColumnStreams(filter, lower, upper, lowerExclusive, nil, &s.raw, func(frame durable.RawStreamFrame) error {
+	res, err := snap.VisitRawColumnStreamsFiltered(filter, lower, upper, lowerExclusive, leafQuery, nil, &s.raw, func(frame durable.RawStreamFrame) error {
 		if cancel != nil && cancel.Canceled() {
 			return errSQLReadFrameBound
 		}
-		skip := frame.Skip
-		take := frame.Take
-		if skip == 0 && take == 0 {
-			take = frame.Rows
-		}
-		if sqlLimit >= 0 && take >= sqlLimit-total {
-			take = sqlLimit - total
-			if take <= 0 {
-				hitLimit = true
-				return errCWPTLimitReached
-			}
-			hitLimit = true
-		}
-		if rowLimit >= 0 && take > rowLimit-total {
-			return errSQLReadFrameBound
-		}
 		var aerr error
-		switch frame.Kind {
-		case durable.RawFrameSingle:
-			b, aerr = colwire.AppendPassthroughBatchSlice(b, frame.Rows, skip, take, frame.Streams)
-		case durable.RawFrameMasked:
-			b, aerr = colwire.AppendMaskedPassthroughBatchSlice(b, frame.Rows, skip, take, frame.Masked)
-		case durable.RawFrameMultiShape:
-			b, aerr = colwire.AppendMultiShapePassthroughBatchSlice(b, skip, take, frame.Multi)
-		default:
-			return errSQLReadFrameBound
+		var emitted int
+		if frame.KeepMask != nil {
+			keepRows := frame.KeepRows
+			mask := frame.KeepMask
+			if sqlLimit >= 0 && keepRows >= sqlLimit-total {
+				rem := sqlLimit - total
+				if rem <= 0 {
+					hitLimit = true
+					return errCWPTLimitReached
+				}
+				if rem < keepRows {
+					if cap(s.trimMask) < len(mask) {
+						s.trimMask = make([]byte, len(mask))
+					}
+					trimmed := s.trimMask[:len(mask)]
+					copy(trimmed, mask)
+					seen := 0
+					for i := range trimmed {
+						if seen >= rem {
+							trimmed[i] = 0
+							continue
+						}
+						v := trimmed[i]
+						if v == 0 {
+							continue
+						}
+						pc := bits.OnesCount8(v)
+						if seen+pc <= rem {
+							seen += pc
+							continue
+						}
+						var out byte
+						for v != 0 && seen < rem {
+							bit := bits.TrailingZeros8(v)
+							out |= 1 << uint(bit)
+							v &= v - 1
+							seen++
+						}
+						trimmed[i] = out
+					}
+					mask = trimmed
+					keepRows = rem
+				}
+				hitLimit = true
+			}
+			if rowLimit >= 0 && keepRows > rowLimit-total {
+				return errSQLReadFrameBound
+			}
+			switch frame.Kind {
+			case durable.RawFrameSingle:
+				b, aerr = colwire.AppendPassthroughBatchRowMask(b, frame.Rows, keepRows, mask, frame.Streams)
+			case durable.RawFrameMasked:
+				b, aerr = colwire.AppendMaskedPassthroughBatchRowMask(b, frame.Rows, keepRows, mask, frame.Masked)
+			case durable.RawFrameMultiShape:
+				b, aerr = colwire.AppendMultiShapePassthroughBatchRowMask(b, keepRows, mask, frame.Multi)
+			default:
+				return errSQLReadFrameBound
+			}
+			emitted = keepRows
+		} else {
+			skip := frame.Skip
+			take := frame.Take
+			if skip == 0 && take == 0 {
+				take = frame.Rows
+			}
+			if sqlLimit >= 0 && take >= sqlLimit-total {
+				take = sqlLimit - total
+				if take <= 0 {
+					hitLimit = true
+					return errCWPTLimitReached
+				}
+				hitLimit = true
+			}
+			if rowLimit >= 0 && take > rowLimit-total {
+				return errSQLReadFrameBound
+			}
+			switch frame.Kind {
+			case durable.RawFrameSingle:
+				b, aerr = colwire.AppendPassthroughBatchSlice(b, frame.Rows, skip, take, frame.Streams)
+			case durable.RawFrameMasked:
+				b, aerr = colwire.AppendMaskedPassthroughBatchSlice(b, frame.Rows, skip, take, frame.Masked)
+			case durable.RawFrameMultiShape:
+				b, aerr = colwire.AppendMultiShapePassthroughBatchSlice(b, skip, take, frame.Multi)
+			default:
+				return errSQLReadFrameBound
+			}
+			emitted = take
 		}
 		if aerr != nil {
 			return aerr
 		}
-		total += take
+		total += emitted
 		if len(b) > s.limit {
 			return errSQLReadFrameBound
 		}

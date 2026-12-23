@@ -50,10 +50,12 @@ func ScanPassthroughStream(src []byte, limits DecodeLimits) (rows int, rest []by
 			return 0, nil, ErrCorrupt
 		}
 		flags := src[5]
+		hasRowMask := flags&passthroughFlagRowMask != 0
 		hasLimit := flags&passthroughFlagLimit != 0
 		hasSlice := flags&passthroughFlagSlice != 0
-		baseFlags := flags &^ (passthroughFlagLimit | passthroughFlagSlice)
-		if (hasLimit && hasSlice) || (baseFlags != 0 && baseFlags != passthroughFlagMasked && baseFlags != passthroughFlagMultiShape) {
+		baseFlags := flags &^ (passthroughFlagRowMask | passthroughFlagLimit | passthroughFlagSlice)
+		if (hasLimit && hasSlice) || (hasRowMask && (hasLimit || hasSlice)) ||
+			(baseFlags != 0 && baseFlags != passthroughFlagMasked && baseFlags != passthroughFlagMultiShape) {
 			return 0, nil, ErrCorrupt
 		}
 		ncols := int(binary.LittleEndian.Uint16(src[6:8]))
@@ -70,7 +72,18 @@ func ScanPassthroughStream(src []byte, limits DecodeLimits) (rows int, rest []by
 			return 0, nil, ErrCorrupt
 		}
 		emitRows := nrows
-		if hasSlice {
+		if hasRowMask {
+			maskBytes := (int(nrows) + 7) / 8
+			if nrows == 0 || uint64(len(body)) < uint64(4+maskBytes) {
+				return 0, nil, ErrCorrupt
+			}
+			kr := binary.LittleEndian.Uint32(body[0:4])
+			pop, ok := popcountValidMask(body[4:4+maskBytes], int(nrows))
+			if !ok || kr == 0 || uint64(pop) != uint64(kr) {
+				return 0, nil, ErrCorrupt
+			}
+			emitRows = kr
+		} else if hasSlice {
 			if len(body) < 8 {
 				return 0, nil, ErrCorrupt
 			}
