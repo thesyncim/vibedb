@@ -180,7 +180,34 @@ const (
 	pageCacheFrameNeedsReseal
 	pageCacheFrameBufferedOwned
 	pageCacheFrameCompactKeyChecked
+	pageCacheFrameInMain
+	pageCacheFrameS3FreqShift = 7
+	pageCacheFrameS3FreqMask  = uint32(3) << pageCacheFrameS3FreqShift
 )
+
+type pageCacheS3Ring struct {
+	buf   []uint64 // packed (uint32(epoch)<<32) | uint32(frameIndex)
+	head  uint32
+	tail  uint32
+	count uint32
+}
+
+type pageCacheS3State struct {
+	small       pageCacheS3Ring
+	main        pageCacheS3Ring
+	ghostKeys   []uint64
+	ghostLive   []uint8
+	ghostTable  []uint32
+	ghostMask   uint64
+	ghostHead   int
+	ghostCount  int
+	ghostTombs  int
+	ghostCap    int
+	promotions  uint64
+	ghostHits   uint64
+	smallEvicts uint64
+	mainEvicts  uint64
+}
 
 type pageCacheFrame struct {
 	// The pin fast path (tryPinFrameReady) runs without frame.lock, so every
@@ -285,11 +312,15 @@ type PageCache struct {
 	frameBlocks []atomic.Pointer[pageCacheFrameBlock]
 	// Exclusive upper bound of all slots ever assigned under mu. Stats,
 	// hash rebuild and close must not touch the unused metadata suffix.
-	frameHigh int
-	table     []atomic.Uint32
-	blocks    pageCacheBlocks
-	tombs     int
-	hand      int
+	frameHigh     int
+	table         []atomic.Uint32
+	tableView     atomic.Pointer[pageCacheTable]
+	fullTableSize int
+	tableLive     int
+	blocks        pageCacheBlocks
+	tombs         int
+	hand          int
+	s3            pageCacheS3State
 	// evictionScratch holds the head-frame indexes in one exact-span victim
 	// window. It is fixed at construction so reservation-driven replacement
 	// remains allocation-free.
@@ -1047,6 +1078,7 @@ func (c *PageCache) MarkUnreachable(refs []PageRef) {
 		}
 		if frame.flags.Load()&pageCacheFrameWritePinned != 0 {
 			frame.flags.Or(pageCacheFrameDoomed)
+			frame.flags.And(^(uint32(pageCacheFrameInMain) | pageCacheFrameS3FreqMask))
 			frame.referenced.Store(false)
 			frame.lock.Unlock()
 			continue
@@ -1064,6 +1096,7 @@ func (c *PageCache) MarkUnreachable(refs []PageRef) {
 				frame.dirty = 0
 			}
 			frame.flags.Or(pageCacheFrameDoomed)
+			frame.flags.And(^(uint32(pageCacheFrameInMain) | pageCacheFrameS3FreqMask))
 			frame.referenced.Store(false)
 			// Takeover: a lock-free last unpin can slip between the check
 			// above and this doom-set, leaving no outstanding pins and no
@@ -1194,6 +1227,7 @@ func (c *PageCache) load(ref PageRef, pin, prefetch bool) (PageLease, error) {
 				}
 				frame.pins.Add(1)
 				frame.referenced.Store(true)
+				recordS3FrameHit(frame)
 				c.recordFrameHit(frame)
 				if frame.flags.Load()&pageCacheFramePrefetched != 0 {
 					frame.flags.And(^uint32(pageCacheFramePrefetched))
@@ -1598,6 +1632,9 @@ func (c *PageCache) finishEvictWindowLocked(count int) bool {
 }
 
 func (c *PageCache) reserveClockLocked(span int) (int, bool) {
+	if start, ok := c.reserveS3FIFOLocked(span); ok {
+		return start, true
+	}
 	pageSize := c.options.PageSize
 	shrunk := c.maxActiveSlots < c.frameCount
 	for scanned := 0; scanned < c.frameCount*2; scanned++ {
@@ -1719,9 +1756,20 @@ func (c *PageCache) beginExtentLocked(index, reservedSpan int, key pageCacheKey,
 	// No pins.Store(0): the drain proved zero, and racing announcements are
 	// balanced Add/undo pairs that return the count to zero by themselves;
 	// storing would clobber one side of a pair and corrupt the count.
+	// Insert into the lookup table while state is still pageCacheEmpty so a
+	// table grow/rebuild triggered by insertLocked never double-inserts index.
+	// Lock-free readers check state == pageCacheReady and ignore empty slots.
+	c.insertLocked(hash, index)
 	frame.state.Store(pageCacheLoading)
 	frame.referenced.Store(false)
-	frame.flags.Store(0)
+	if c.s3GhostPopLocked(pageCacheGhostKey(key)) {
+		frame.flags.Store(pageCacheFrameInMain)
+		c.s3.ghostHits++
+		c.s3PushLocked(&c.s3.main, true, uint32(frame.epoch.Load()), uint32(index))
+	} else {
+		frame.flags.Store(0)
+		c.s3PushLocked(&c.s3.small, false, uint32(frame.epoch.Load()), uint32(index))
+	}
 	for slot := 1; slot < reservedSpan; slot++ {
 		tail := c.frameAt(index + slot)
 		tail.dirty = 0
@@ -1732,7 +1780,6 @@ func (c *PageCache) beginExtentLocked(index, reservedSpan int, key pageCacheKey,
 		tail.referenced.Store(false)
 		tail.flags.Store(0)
 	}
-	c.insertLocked(hash, index)
 }
 
 // resetExtentLocked removes one complete extent. The caller holds c.mu and
@@ -1802,9 +1849,14 @@ func (c *PageCache) tryPinReady(hash uint64, key pageCacheKey, lease *PageLease)
 	if c.closing.Load() {
 		return false
 	}
-	mask := uint64(len(c.table) - 1)
-	for probe := uint64(0); probe < uint64(len(c.table)); probe++ {
-		entry := c.table[(hash+probe)&mask].Load()
+	tbl := c.tableView.Load()
+	if tbl == nil {
+		return false
+	}
+	slots := tbl.slots
+	mask := tbl.mask
+	for probe := uint64(0); probe < uint64(len(slots)); probe++ {
+		entry := slots[(hash+probe)&mask].Load()
 		if entry == cacheTableEmpty {
 			return false
 		}
@@ -1970,6 +2022,7 @@ func (c *PageCache) tryPinFrameReady(
 	if !frame.referenced.Load() {
 		frame.referenced.Store(true)
 	}
+	recordS3FrameHit(frame)
 	if usedSlot {
 		// tok exclusively owns slot, so a plain atomic Store avoids a costly
 		// LOCK XADD / LDADDAL RMW while remaining exact and -race clean.
@@ -2018,9 +2071,16 @@ func (c *PageCache) lookupLocked(hash uint64, key pageCacheKey) (int, bool) {
 }
 
 func (c *PageCache) insertLocked(hash uint64, index int) {
-	if c.tombs > len(c.table)/4 {
+	if c.tableLive*2 >= len(c.table) && len(c.table) < c.fullTableSize {
+		c.growTableLocked()
+	} else if c.tombs > len(c.table)/4 {
 		c.rebuildTableLocked()
 	}
+	c.insertTableSlotLocked(hash, index)
+	c.tableLive++
+}
+
+func (c *PageCache) insertTableSlotLocked(hash uint64, index int) {
 	mask := uint64(len(c.table) - 1)
 	firstTomb := -1
 	for probe := uint64(0); probe < uint64(len(c.table)); probe++ {
@@ -2058,16 +2118,24 @@ func (c *PageCache) removeLocked(hash uint64, key pageCacheKey) {
 		if entry != cacheTableTombstone && c.frameAt(int(entry-1)).loadKey() == key {
 			c.table[slot].Store(cacheTableTombstone)
 			c.tombs++
+			if c.tableLive > 0 {
+				c.tableLive--
+			}
 			return
 		}
 	}
 }
 
 func (c *PageCache) rebuildTableLocked() {
+	if c.tableLive*2 >= len(c.table) && len(c.table) < c.fullTableSize {
+		c.growTableLocked()
+		return
+	}
 	for index := range c.table {
 		c.table[index].Store(cacheTableEmpty)
 	}
 	c.tombs = 0
+	c.tableLive = 0
 	for index := range c.frameHigh {
 		frame := c.residentFrame(index)
 		if frame == nil {
@@ -2075,7 +2143,8 @@ func (c *PageCache) rebuildTableLocked() {
 		}
 		state := frame.state.Load()
 		if state == pageCacheLoading || state == pageCacheReady {
-			c.insertLocked(cacheKeyHash(frame.loadKey()), index)
+			c.insertTableSlotLocked(cacheKeyHash(frame.loadKey()), index)
+			c.tableLive++
 		}
 	}
 }
@@ -2875,6 +2944,8 @@ func (c *PageCache) Close() error {
 		c.table[i].Store(cacheTableEmpty)
 	}
 	c.tombs = 0
+	c.tableLive = 0
+	c.s3 = pageCacheS3State{}
 	c.reservedSlots = 0
 	c.dirtyBytes = 0
 	c.dirtyReservedBytes = 0
