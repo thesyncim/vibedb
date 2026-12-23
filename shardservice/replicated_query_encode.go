@@ -177,8 +177,7 @@ func (s *sqlReadSink) TryStreamRaw(
 	rowLimit int,
 	cancel *query.CancelFlag,
 ) (int, bool, error) {
-	if s.started || snap == nil || filter == nil || len(s.names) == 0 ||
-		len(lower) != 0 || len(upper) != 0 || lowerExclusive {
+	if s.started || snap == nil || filter == nil || len(s.names) == 0 {
 		return 0, false, nil
 	}
 	if cancel != nil && cancel.Canceled() {
@@ -202,7 +201,11 @@ func (s *sqlReadSink) TryStreamRaw(
 		if cancel != nil && cancel.Canceled() {
 			return errSQLReadFrameBound
 		}
-		take := frame.Rows
+		skip := frame.Skip
+		take := frame.Take
+		if skip == 0 && take == 0 {
+			take = frame.Rows
+		}
 		if sqlLimit >= 0 && take >= sqlLimit-total {
 			take = sqlLimit - total
 			if take <= 0 {
@@ -217,23 +220,11 @@ func (s *sqlReadSink) TryStreamRaw(
 		var aerr error
 		switch frame.Kind {
 		case durable.RawFrameSingle:
-			if take < frame.Rows {
-				b, aerr = colwire.AppendPassthroughBatchTake(b, frame.Rows, take, frame.Streams)
-			} else {
-				b, aerr = colwire.AppendPassthroughBatch(b, frame.Rows, frame.Streams)
-			}
+			b, aerr = colwire.AppendPassthroughBatchSlice(b, frame.Rows, skip, take, frame.Streams)
 		case durable.RawFrameMasked:
-			if take < frame.Rows {
-				b, aerr = colwire.AppendMaskedPassthroughBatchTake(b, frame.Rows, take, frame.Masked)
-			} else {
-				b, aerr = colwire.AppendMaskedPassthroughBatch(b, frame.Rows, frame.Masked)
-			}
+			b, aerr = colwire.AppendMaskedPassthroughBatchSlice(b, frame.Rows, skip, take, frame.Masked)
 		case durable.RawFrameMultiShape:
-			if take < frame.Rows {
-				b, aerr = colwire.AppendMultiShapePassthroughBatchTake(b, take, frame.Multi)
-			} else {
-				b, aerr = colwire.AppendMultiShapePassthroughBatch(b, frame.Multi)
-			}
+			b, aerr = colwire.AppendMultiShapePassthroughBatchSlice(b, skip, take, frame.Multi)
 		default:
 			return errSQLReadFrameBound
 		}

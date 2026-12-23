@@ -7,6 +7,7 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -150,6 +151,29 @@ func (d *deccur) resultRows(resp *ShardResponse, columns int, bounds resultBound
 		resp.Rows = colwire.Rows{}
 		return nil
 	}
+	if colwire.IsPassthrough(d.b) {
+		cw, rest, err := decodeCWPTToColwire(d.b, limits)
+		if err != nil {
+			return errBadResultRows
+		}
+		if ws != nil {
+			if _, err := ws.decoder.ReadRows(&ws.rows, cw, limits); err != nil {
+				return errBadResultRows
+			}
+			d.b = rest
+			resp.Rows = ws.rows
+			return nil
+		}
+		decoder := resultDecoderPool.Get().(*colwire.Decoder)
+		_, err = decoder.ReadRows(&resp.Rows, cw, limits)
+		decoder.Detach()
+		resultDecoderPool.Put(decoder)
+		if err != nil {
+			return errBadResultRows
+		}
+		d.b = rest
+		return nil
+	}
 	if ws != nil {
 		rest, err := ws.decoder.ReadRows(&ws.rows, d.b, limits)
 		if err != nil {
@@ -168,6 +192,148 @@ func (d *deccur) resultRows(resp *ShardResponse, columns int, bounds resultBound
 	}
 	d.b = rest
 	return nil
+}
+
+type cwptToColwireScratch struct {
+	dec       colwire.PassthroughDecoder
+	blkWS     colwire.PassthroughBlockScratch
+	blocks    []storeio.ColumnBlock
+	outputs   []int
+	spelled   [][]byte
+	spans     [][2]int
+	cellBuf   []byte
+	shapeNext []int
+	buf       []byte
+}
+
+var cwptToColwirePool = sync.Pool{New: func() any { return new(cwptToColwireScratch) }}
+
+func decodeCWPTToColwire(src []byte, limits colwire.DecodeLimits) ([]byte, []byte, error) {
+	s := cwptToColwirePool.Get().(*cwptToColwireScratch)
+	defer func() {
+		s.dec.Release()
+		s.blkWS.Release()
+		clear(s.blocks)
+		clear(s.spelled)
+		cwptToColwirePool.Put(s)
+	}()
+	s.dec.MaxRows = limits.Rows
+	s.dec.MaxBytes = limits.Bytes
+	ncols := limits.Columns
+	if cap(s.outputs) < ncols {
+		s.outputs = make([]int, ncols)
+	} else {
+		s.outputs = s.outputs[:ncols]
+	}
+	for i := range ncols {
+		s.outputs[i] = i
+	}
+	w := beginResultRows(s.buf[:0], ncols, limits.Bytes)
+	rem := src
+	total := 0
+	for colwire.IsPassthrough(rem) {
+		var err error
+		rem, err = s.dec.Decode(rem)
+		if err != nil || s.dec.Columns() != ncols {
+			return nil, nil, errBadResultRows
+		}
+		rows := s.dec.Rows()
+		if limits.Rows > 0 && rows > limits.Rows-total {
+			return nil, nil, errBadResultRows
+		}
+		total += rows
+		if !s.dec.IsMultiShape() && s.dec.SkipRows() == 0 {
+			blocks, err := s.dec.DecodeToBlocks(s.blocks, &s.blkWS)
+			if err != nil {
+				return nil, nil, errBadResultRows
+			}
+			s.blocks = blocks
+			if err := w.AppendBlocks(rows, blocks, s.outputs); err != nil {
+				return nil, nil, errBadResultRows
+			}
+		} else {
+			sc := s.dec.ShapeCount()
+			if cap(s.shapeNext) < sc {
+				s.shapeNext = make([]int, sc)
+			} else {
+				s.shapeNext = s.shapeNext[:sc]
+			}
+			clear(s.shapeNext)
+			skip := s.dec.SkipRows()
+			if s.dec.IsMultiShape() {
+				for r := range skip {
+					s.shapeNext[s.dec.RowShape(r)]++
+				}
+			} else {
+				s.shapeNext[0] = skip
+			}
+			if cap(s.spelled) < ncols {
+				s.spelled = make([][]byte, ncols)
+				s.spans = make([][2]int, ncols)
+			} else {
+				s.spelled = s.spelled[:ncols]
+				s.spans = s.spans[:ncols]
+			}
+			for r := range rows {
+				sh := s.dec.RowShape(skip + r)
+				sr := s.shapeNext[sh]
+				s.shapeNext[sh] = sr + 1
+				s.cellBuf = s.cellBuf[:0]
+				for c := range ncols {
+					v, mode, mask := s.dec.ShapeColumn(sh, c)
+					switch mode {
+					case storeio.RawColAbsent:
+						s.spans[c] = [2]int{-1, -1}
+					case storeio.RawColAllPresent:
+						start := len(s.cellBuf)
+						var ok bool
+						if s.cellBuf, ok = v.AppendRow(s.cellBuf, sr); !ok {
+							return nil, nil, errBadResultRows
+						}
+						s.spans[c] = [2]int{start, len(s.cellBuf)}
+					case storeio.RawColMasked:
+						if (mask[sr>>3]>>(sr&7))&1 == 0 {
+							s.spans[c] = [2]int{-1, -1}
+							continue
+						}
+						dense := 0
+						for k := range sr {
+							if (mask[k>>3]>>(k&7))&1 != 0 {
+								dense++
+							}
+						}
+						start := len(s.cellBuf)
+						var ok bool
+						if s.cellBuf, ok = v.AppendRow(s.cellBuf, dense); !ok {
+							return nil, nil, errBadResultRows
+						}
+						s.spans[c] = [2]int{start, len(s.cellBuf)}
+					default:
+						return nil, nil, errBadResultRows
+					}
+				}
+				for c := range ncols {
+					if s.spans[c][0] < 0 {
+						s.spelled[c] = nil
+					} else {
+						s.spelled[c] = s.cellBuf[s.spans[c][0]:s.spans[c][1]]
+					}
+				}
+				if err := w.AppendSpellings(s.spelled, s.outputs); err != nil {
+					return nil, nil, errBadResultRows
+				}
+			}
+		}
+	}
+	out, _ := w.finishRead(nil)
+	s.buf = out
+	if limits.Bytes > 0 && len(out) > limits.Bytes {
+		return nil, nil, errBadResultRows
+	}
+	// Copy to an owned slice so resp.Rows outlives the pooled scratch buffer.
+	owned := make([]byte, len(out))
+	copy(owned, out)
+	return owned, rem, nil
 }
 
 func (d *deccur) responseColumns(ws *ResponseDecodeWorkspace) []Column {

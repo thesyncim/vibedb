@@ -111,6 +111,7 @@ type CWPTDataRowWriter struct {
 	oids      []int32
 	isMulti   bool
 	multiDec  *colwire.PassthroughDecoder
+	skipBase  int
 }
 
 func (w *CWPTDataRowWriter) beginCWPT(dec *colwire.PassthroughDecoder, cols []column, formats []int16) error {
@@ -124,6 +125,7 @@ func (w *CWPTDataRowWriter) beginCWPT(dec *colwire.PassthroughDecoder, cols []co
 	}
 	w.isMulti = dec.IsMultiShape()
 	w.multiDec = dec
+	w.skipBase = dec.SkipRows()
 	if dec.Rows() == 0 {
 		return nil
 	}
@@ -136,6 +138,9 @@ func (w *CWPTDataRowWriter) beginCWPT(dec *colwire.PassthroughDecoder, cols []co
 		}
 		w.multiNext = slices.Grow(w.multiNext[:0], sc)[:sc]
 		clear(w.multiNext)
+		for r := range w.skipBase {
+			w.multiNext[dec.RowShape(r)]++
+		}
 		for s := range sc {
 			if err := w.preparePlans(&w.multi[s], s, dec, w.oids, formats); err != nil {
 				return err
@@ -163,13 +168,14 @@ func (w *CWPTDataRowWriter) appendPlannedRange(dst []byte, from, to, limit int, 
 			dst = slices.Grow(dst, max(7+width*24, (to-row)*(7+width*16)))
 		}
 		var err error
+		leafRow := w.skipBase + row
 		if w.isMulti {
-			s := w.multiDec.RowShape(row)
+			s := w.multiDec.RowShape(leafRow)
 			sr := w.multiNext[s]
 			w.multiNext[s] = sr + 1
 			dst, err = w.emitRow(dst, w.multi[s], sr, false)
 		} else {
-			dst, err = w.emitRow(dst, w.plans, row, false)
+			dst, err = w.emitRow(dst, w.plans, leafRow, false)
 		}
 		if err != nil {
 			return dst[:start], row, err
@@ -200,6 +206,7 @@ func (w *CWPTDataRowWriter) Release() {
 	}
 	w.isMulti = false
 	w.multiDec = nil
+	w.skipBase = 0
 	w.dec.Release()
 }
 
@@ -274,6 +281,7 @@ func (w *CWPTDataRowWriter) AppendFrame(
 	}
 	// Pre-grow once per batch to avoid per-cell growth checks on warm buffers.
 	dst = slices.Grow(dst, rows*(7+ncols*16))
+	skip := dec.SkipRows()
 	if keep != nil {
 		for _, r := range keep {
 			row := int(r)
@@ -281,7 +289,7 @@ func (w *CWPTDataRowWriter) AppendFrame(
 				return dst, newError(sqlstateInternalError, "cwpt row index out of range")
 			}
 			var err error
-			if dst, err = w.emitRow(dst, w.plans, row, true); err != nil {
+			if dst, err = w.emitRow(dst, w.plans, skip+row, true); err != nil {
 				return dst, err
 			}
 		}
@@ -289,7 +297,7 @@ func (w *CWPTDataRowWriter) AppendFrame(
 	}
 	for row := range rows {
 		var err error
-		if dst, err = w.emitRow(dst, w.plans, row, false); err != nil {
+		if dst, err = w.emitRow(dst, w.plans, skip+row, false); err != nil {
 			return dst, err
 		}
 	}
@@ -322,11 +330,15 @@ func (w *CWPTDataRowWriter) appendMultiShape(
 		shapeNext = make([]int, sc)
 	}
 	rows := dec.Rows()
+	skip := dec.SkipRows()
+	for r := range skip {
+		shapeNext[dec.RowShape(r)]++
+	}
 	dst = slices.Grow(dst, rows*(7+len(oids)*16))
 	if keep != nil {
 		pos := 0
 		for row := range rows {
-			s := dec.RowShape(row)
+			s := dec.RowShape(skip + row)
 			sr := shapeNext[s]
 			shapeNext[s] = sr + 1
 			if pos >= len(keep) {
@@ -347,7 +359,7 @@ func (w *CWPTDataRowWriter) appendMultiShape(
 		return dst, nil
 	}
 	for row := range rows {
-		s := dec.RowShape(row)
+		s := dec.RowShape(skip + row)
 		sr := shapeNext[s]
 		shapeNext[s] = sr + 1
 		var err error

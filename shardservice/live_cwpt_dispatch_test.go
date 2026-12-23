@@ -135,11 +135,30 @@ func TestLiveCWPTDispatchZeroAllocs(t *testing.T) {
 		t.Fatalf("expected clean decline on cancel: handled=%v started=%v err=%v", handled, sink.started, err)
 	}
 
-	// Verify bounded range cleanly declines so boundary leaves are filtered exactly.
+	// Verify bounded range clips boundary leaves cleanly and returns exact row count.
 	sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
 	sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
-	if _, handled, err := sink.TryStreamRaw(&snap, pf, []byte("z"), nil, false, -1, -1, nil); err != nil || handled || sink.started {
-		t.Fatalf("expected clean decline on bounded range: handled=%v started=%v err=%v", handled, sink.started, err)
+	rngRows, rngHandled, err := sink.TryStreamRaw(&snap, pf, []byte("z"), nil, false, -1, -1, nil)
+	if err != nil || !rngHandled || rngRows != 0 {
+		t.Fatalf("empty upper tail range: rows=%d handled=%v err=%v", rngRows, rngHandled, err)
+	}
+	sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
+	sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
+	midRows, midHandled, err := sink.TryStreamRaw(&snap, pf, []byte("k00000010"), []byte("k00000210"), true, -1, -1, nil)
+	if err != nil || !midHandled || midRows != 199 {
+		t.Fatalf("exclusive range (10,210): rows=%d handled=%v err=%v, want true/199", midRows, midHandled, err)
+	}
+	midOut, err := finishSQLRead(sink.cwptOut, sink.cwptRows, nil, names, MaxReplicatedSQLResultBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws.Reset()
+	ws.RawColwire = true
+	if _, err := DecodeReplicatedSQLResponseInto(midOut, &ws); err != nil {
+		t.Fatalf("decode exclusive range: %v", err)
+	}
+	if !ws.RawIsCWPT || ws.RawRows != 199 {
+		t.Fatalf("exclusive range decoded: isCWPT=%v rows=%d, want true/199", ws.RawIsCWPT, ws.RawRows)
 	}
 
 	// Verify empty table either declines cleanly or emits a clean empty (non-CWPT) frame.

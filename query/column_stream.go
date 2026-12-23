@@ -125,32 +125,30 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 	if err := cancellationError(e.Options.Cancel); err != nil {
 		return true, err
 	}
-	if len(lower) == 0 && len(upper) == 0 && !exclusive {
-		if raw, ok := sink.(RawColumnSink); ok {
-			identity := true
-			for i, out := range c.outputs {
-				if out != i {
-					identity = false
-					break
-				}
+	if raw, ok := sink.(RawColumnSink); ok {
+		identity := true
+		for i, out := range c.outputs {
+			if out != i {
+				identity = false
+				break
 			}
-			maxRows := resultRows
-			if resultBytes >= 0 && len(c.outputs) > 0 {
-				if capByBytes := resultBytes / (int64(len(c.outputs)) * resultCellBytes); maxRows < 0 || capByBytes < int64(maxRows) {
-					maxRows = int(min(capByBytes, math.MaxInt))
-				}
+		}
+		maxRows := resultRows
+		if resultBytes >= 0 && len(c.outputs) > 0 {
+			if capByBytes := resultBytes / (int64(len(c.outputs)) * resultCellBytes); maxRows < 0 || capByBytes < int64(maxRows) {
+				maxRows = int(min(capByBytes, math.MaxInt))
 			}
-			if identity && (limit == 0 || resultBytes < 0 || maxRows > 0) && (limit < 0 || maxRows < 0 || limit <= maxRows) {
-				rows, handled, rawErr := raw.TryStreamRaw(src.file, c.filter, lower, upper, exclusive, limit, maxRows, e.Options.Cancel)
-				if rawErr != nil {
-					return true, rawErr
-				}
-				if handled {
-					e.Stats.RowsScanned = uint64(rows)
-					e.Stats.CandidateRows = uint64(rows)
-					e.Stats.ProjectedRows = uint64(rows)
-					return true, nil
-				}
+		}
+		if identity && (limit == 0 || resultBytes < 0 || maxRows > 0) && (limit < 0 || maxRows < 0 || limit <= maxRows) {
+			rows, handled, rawErr := raw.TryStreamRaw(src.file, c.filter, lower, upper, exclusive, limit, maxRows, e.Options.Cancel)
+			if rawErr != nil {
+				return true, rawErr
+			}
+			if handled {
+				e.Stats.RowsScanned = uint64(rows)
+				e.Stats.CandidateRows = uint64(rows)
+				e.Stats.ProjectedRows = uint64(rows)
+				return true, nil
 			}
 		}
 	}

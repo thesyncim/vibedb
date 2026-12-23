@@ -51,8 +51,9 @@ func ScanPassthroughStream(src []byte, limits DecodeLimits) (rows int, rest []by
 		}
 		flags := src[5]
 		hasLimit := flags&passthroughFlagLimit != 0
-		baseFlags := flags &^ passthroughFlagLimit
-		if baseFlags != 0 && baseFlags != passthroughFlagMasked && baseFlags != passthroughFlagMultiShape {
+		hasSlice := flags&passthroughFlagSlice != 0
+		baseFlags := flags &^ (passthroughFlagLimit | passthroughFlagSlice)
+		if (hasLimit && hasSlice) || (baseFlags != 0 && baseFlags != passthroughFlagMasked && baseFlags != passthroughFlagMultiShape) {
 			return 0, nil, ErrCorrupt
 		}
 		ncols := int(binary.LittleEndian.Uint16(src[6:8]))
@@ -69,7 +70,17 @@ func ScanPassthroughStream(src []byte, limits DecodeLimits) (rows int, rest []by
 			return 0, nil, ErrCorrupt
 		}
 		emitRows := nrows
-		if hasLimit {
+		if hasSlice {
+			if len(body) < 8 {
+				return 0, nil, ErrCorrupt
+			}
+			sk := binary.LittleEndian.Uint32(body[0:4])
+			tk := binary.LittleEndian.Uint32(body[4:8])
+			if tk == 0 || uint64(sk)+uint64(tk) > uint64(nrows) {
+				return 0, nil, ErrCorrupt
+			}
+			emitRows = tk
+		} else if hasLimit {
 			if len(body) < 4 {
 				return 0, nil, ErrCorrupt
 			}

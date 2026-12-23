@@ -351,6 +351,25 @@ func (c *PrimaryGraphCursor) CurrentUnifiedLeaf() (
 	return c.leafBucket, c.leaf, true
 }
 
+// CurrentUnifiedLeafRange returns the [start, end) row slice inside the
+// cursor's current leaf bounded by the cursor's lower and upper keys.
+func (c *PrimaryGraphCursor) CurrentUnifiedLeafRange() (start, end int, ok bool) {
+	if c == nil || c.done || c.leafLease.Page() == nil {
+		return 0, 0, false
+	}
+	end = c.leaf.Len()
+	if len(c.upper) != 0 {
+		var err error
+		if end, err = c.upperRankFromCurrent(c.upper); err != nil {
+			return 0, 0, false
+		}
+	}
+	if c.row < 0 || end < c.row || end > c.leaf.Len() {
+		return 0, 0, false
+	}
+	return c.row, end, true
+}
+
 // CurrentUnifiedLeafPage returns the admitted bytes selected by the cursor and
 // their stable bucket identity. The page borrows the cursor's current lease and
 // remains valid only until NextLeaf or Close. It is the rooted sparse-scan

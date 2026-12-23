@@ -28,6 +28,8 @@ const (
 type RawStreamFrame struct {
 	Kind    RawStreamFrameKind
 	Rows    int
+	Skip    int // leading rows excluded on a clipped lower-boundary leaf
+	Take    int // rows to emit from [Skip, Skip+Take); 0 means all Rows
 	Streams []storeio.RawColumnStream
 	Masked  []storeio.RawMaskedColumnStream
 	Multi   storeio.RawMultiShapeBatch
@@ -151,12 +153,32 @@ func (s *Snapshot) VisitRawColumnStreams(
 			res.Handled = true
 			return res, nil
 		}
+		start, end, rok := cursor.CurrentUnifiedLeafRange()
+		if !rok {
+			res.Handled = false
+			return res, nil
+		}
+		if start == end {
+			if len(upper) != 0 && end < leaf.Len() {
+				res.Handled = true
+				return res, nil
+			}
+			if err := cursor.NextLeaf(); err != nil {
+				return res, err
+			}
+			continue
+		}
+		isLast := len(upper) != 0 && end < leaf.Len()
 		if skipper != nil {
-			skipped, err := skipper.SkipLeaf(&leaf, leaf.Len())
+			skipped, err := skipper.SkipLeaf(&leaf, end-start)
 			if err != nil {
 				return res, err
 			}
 			if skipped {
+				if isLast {
+					res.Handled = true
+					return res, nil
+				}
 				if err := cursor.NextLeaf(); err != nil {
 					return res, err
 				}
@@ -166,13 +188,13 @@ func (s *Snapshot) VisitRawColumnStreams(
 		var frame RawStreamFrame
 		var extracted bool
 		if rows, streams, ok := scratch.raw.ExtractRawColumnStreams(&leaf, f.inner); ok {
-			frame = RawStreamFrame{Kind: RawFrameSingle, Rows: rows, Streams: streams}
+			frame = RawStreamFrame{Kind: RawFrameSingle, Rows: rows, Skip: start, Take: end - start, Streams: streams}
 			extracted = true
 		} else if rows, masked, ok := scratch.union.ExtractRawUnionStreams(&leaf, f.inner); ok {
-			frame = RawStreamFrame{Kind: RawFrameMasked, Rows: rows, Masked: masked}
+			frame = RawStreamFrame{Kind: RawFrameMasked, Rows: rows, Skip: start, Take: end - start, Masked: masked}
 			extracted = true
 		} else if multi, ok := scratch.union.ExtractRawMultiShapeStreams(&leaf, f.inner); ok {
-			frame = RawStreamFrame{Kind: RawFrameMultiShape, Rows: multi.Rows, Multi: multi}
+			frame = RawStreamFrame{Kind: RawFrameMultiShape, Rows: multi.Rows, Skip: start, Take: end - start, Multi: multi}
 			extracted = true
 		}
 		if !extracted {
@@ -183,7 +205,11 @@ func (s *Snapshot) VisitRawColumnStreams(
 			return res, err
 		}
 		res.Leaves++
-		res.Rows += frame.Rows
+		res.Rows += frame.Take
+		if isLast {
+			res.Handled = true
+			return res, nil
+		}
 		if err := cursor.NextLeaf(); err != nil {
 			return res, err
 		}

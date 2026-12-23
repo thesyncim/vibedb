@@ -1005,6 +1005,69 @@ func AppendMaskedPassthroughBatchTake(dst []byte, rows, takeRows int, cols []sto
 	return applyPassthroughTake(dst, start, rows, takeRows)
 }
 
+// applyPassthroughSlice wraps the frame starting at start with either
+// passthroughFlagLimit (4B takeRows when skip==0) or passthroughFlagSlice
+// (8B skipRows+takeRows when skip>0) inside the CRC32C-protected body.
+func applyPassthroughSlice(dst []byte, start, rows, skipRows, takeRows int) ([]byte, error) {
+	if skipRows < 0 || takeRows <= 0 || uint64(skipRows)+uint64(takeRows) > uint64(rows) {
+		return dst[:start], ErrCorrupt
+	}
+	if skipRows == 0 && takeRows == rows {
+		return dst, nil
+	}
+	if skipRows == 0 {
+		return applyPassthroughTake(dst, start, rows, takeRows)
+	}
+	bodyLen := uint64(len(dst) - start - passthroughHdrLen)
+	if bodyLen+8 > math.MaxUint32 {
+		return dst[:start], ErrCorrupt
+	}
+	dst = slices.Grow(dst, 8)[:len(dst)+8]
+	bodyStart := start + passthroughHdrLen
+	copy(dst[bodyStart+8:], dst[bodyStart:len(dst)-8])
+	binary.LittleEndian.PutUint32(dst[bodyStart:bodyStart+4], uint32(skipRows))
+	binary.LittleEndian.PutUint32(dst[bodyStart+4:bodyStart+8], uint32(takeRows))
+	dst[start+5] |= passthroughFlagSlice
+	newBodyLen := uint32(bodyLen + 8)
+	binary.LittleEndian.PutUint32(dst[start+12:start+16], newBodyLen)
+	body := dst[bodyStart : bodyStart+int(newBodyLen)]
+	binary.LittleEndian.PutUint32(dst[start+16:start+20], crc32.Checksum(body, castagnoli))
+	return dst, nil
+}
+
+// AppendPassthroughBatchSlice appends a single-shape CWPT frame clipped to
+// [skipRows, skipRows+takeRows) without re-encoding or copying columns.
+func AppendPassthroughBatchSlice(dst []byte, rows, skipRows, takeRows int, cols []storeio.RawColumnStream) ([]byte, error) {
+	start := len(dst)
+	dst, err := AppendPassthroughBatch(dst, rows, cols)
+	if err != nil {
+		return dst, err
+	}
+	return applyPassthroughSlice(dst, start, rows, skipRows, takeRows)
+}
+
+// AppendMaskedPassthroughBatchSlice appends a masked single-shape CWPT frame
+// clipped to [skipRows, skipRows+takeRows) without re-encoding columns.
+func AppendMaskedPassthroughBatchSlice(dst []byte, rows, skipRows, takeRows int, cols []storeio.RawMaskedColumnStream) ([]byte, error) {
+	start := len(dst)
+	dst, err := AppendMaskedPassthroughBatch(dst, rows, cols)
+	if err != nil {
+		return dst, err
+	}
+	return applyPassthroughSlice(dst, start, rows, skipRows, takeRows)
+}
+
+// AppendMultiShapePassthroughBatchSlice appends a multi-shape CWPT frame
+// clipped to [skipRows, skipRows+takeRows) without re-encoding columns.
+func AppendMultiShapePassthroughBatchSlice(dst []byte, skipRows, takeRows int, batch storeio.RawMultiShapeBatch) ([]byte, error) {
+	start := len(dst)
+	dst, err := AppendMultiShapePassthroughBatch(dst, batch)
+	if err != nil {
+		return dst, err
+	}
+	return applyPassthroughSlice(dst, start, batch.Rows, skipRows, takeRows)
+}
+
 // AppendMultiShapePassthroughBatchTake appends a multi-shape CWPT frame capped
 // to takeRows without re-encoding columns.
 func AppendMultiShapePassthroughBatchTake(dst []byte, takeRows int, batch storeio.RawMultiShapeBatch) ([]byte, error) {
