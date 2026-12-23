@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 
 func main() {
 	cfg := pgcompare.DefaultConfig()
+	walSync := "auto"
 	flag.IntVar(&cfg.Items, "items", cfg.Items, "number of items rows")
 	flag.IntVar(&cfg.Groups, "groups", cfg.Groups, "number of groups rows")
 	flag.IntVar(&cfg.Orders, "orders", cfg.Orders, "number of orders rows")
@@ -23,7 +25,26 @@ func main() {
 	flag.IntVar(&cfg.OLAPIters, "olap-iters", cfg.OLAPIters, "OLAP query iterations")
 	flag.IntVar(&cfg.FTSIters, "fts-iters", cfg.FTSIters, "FTS query iterations")
 	flag.IntVar(&cfg.WriteOps, "write-ops", cfg.WriteOps, "durable write ops")
+	flag.StringVar(&walSync, "wal-sync", walSync, "PostgreSQL wal_sync_method mode: auto (both on darwin, fsync elsewhere), both, fsync, or fsync_writethrough")
 	flag.Parse()
+
+	if walSync == "auto" {
+		if runtime.GOOS == "darwin" {
+			walSync = "both"
+		} else {
+			walSync = "fsync"
+		}
+	}
+	switch walSync {
+	case "fsync", "fsync_writethrough", "both":
+	default:
+		fmt.Fprintf(os.Stderr, "pgcompare: invalid -wal-sync %q (want auto, both, fsync, or fsync_writethrough)\n", walSync)
+		os.Exit(2)
+	}
+	if (walSync == "both" || walSync == "fsync_writethrough") && runtime.GOOS != "darwin" {
+		fmt.Fprintf(os.Stderr, "pgcompare: -wal-sync=%s is only supported on darwin\n", walSync)
+		os.Exit(2)
+	}
 
 	if _, _, err := pgcompare.FindPostgresBinaries(); err != nil {
 		fmt.Fprintf(os.Stderr, "pgcompare: %v\n", err)
@@ -54,18 +75,51 @@ func main() {
 		fmt.Fprintf(os.Stderr, "pgcompare vibedb: %v\n", err)
 		os.Exit(1)
 	}
-	pgRep, err := runEngine("postgres", func() (*pgcompare.ServerProcess, error) {
-		return pgcompare.StartNativePostgres(tmpDir)
-	}, cfg)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "pgcompare postgres: %v\n", err)
-		os.Exit(1)
-	}
 
 	uptimeOut, _ := exec.Command("uptime").Output()
-	fmt.Printf("Dataset: items=%d groups=%d orders=%d (load: %s)\n\n",
+	fmt.Printf("Dataset: items=%d groups=%d orders=%d (load: %s)\n",
 		cfg.Items, cfg.Groups, cfg.Orders, strings.TrimSpace(string(uptimeOut)))
-	fmt.Print(pgcompare.FormatComparisonTable(vibeRep, pgRep))
+	if runtime.GOOS == "darwin" {
+		fmt.Println("Durability note: macOS default wal_sync_method=fsync does not issue F_FULLFSYNC; fsync_writethrough matches VibeDB full-fsync commit durability.")
+	}
+	fmt.Println()
+
+	switch walSync {
+	case "fsync":
+		pgRep, err := runEngine("PG (fsync)", func() (*pgcompare.ServerProcess, error) {
+			return pgcompare.StartNativePostgres(tmpDir)
+		}, cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "pgcompare postgres (fsync): %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Print(pgcompare.FormatComparisonTable(vibeRep, pgRep))
+	case "fsync_writethrough":
+		pgRep, err := runEngine("PG (fsync_writethrough)", func() (*pgcompare.ServerProcess, error) {
+			return pgcompare.StartNativePostgresWithSync(tmpDir, "fsync_writethrough")
+		}, cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "pgcompare postgres (fsync_writethrough): %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Print(pgcompare.FormatComparisonTable(vibeRep, pgRep))
+	case "both":
+		pgDef, err := runEngine("PG (fsync)", func() (*pgcompare.ServerProcess, error) {
+			return pgcompare.StartNativePostgres(tmpDir)
+		}, cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "pgcompare postgres (fsync): %v\n", err)
+			os.Exit(1)
+		}
+		pgFull, err := runEngine("PG (fsync_writethrough)", func() (*pgcompare.ServerProcess, error) {
+			return pgcompare.StartNativePostgresWithSync(tmpDir, "fsync_writethrough")
+		}, cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "pgcompare postgres (fsync_writethrough): %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Print(pgcompare.FormatMatchedComparisonTable(vibeRep, pgDef, pgFull))
+	}
 }
 
 func runEngine(name string, start func() (*pgcompare.ServerProcess, error), cfg pgcompare.Config) (pgcompare.EngineReport, error) {
