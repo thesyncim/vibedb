@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -51,15 +52,14 @@ func TestTempTablePGWireLifecycleCopyAndDiscard(t *testing.T) {
 	// COPY TO STDOUT from pg_temp.shared_tbl.
 	outMsgs := c1.query(`COPY pg_temp.shared_tbl (id, v) TO STDOUT`)
 	wireOK(t, outMsgs)
-	hasCopyData := false
+	var copyOut strings.Builder
 	for _, m := range outMsgs {
 		if m.tag == msgCopyData {
-			hasCopyData = true
-			break
+			copyOut.Write(m.body)
 		}
 	}
-	if !hasCopyData {
-		t.Fatalf("expected CopyData from COPY pg_temp.shared_tbl TO STDOUT")
+	if copyOut.String() != "10\ttemp-a\n20\ttemp-b\n" {
+		t.Fatalf("COPY pg_temp.shared_tbl TO STDOUT = %q, want %q", copyOut.String(), "10\ttemp-a\n20\ttemp-b\n")
 	}
 
 	// DISCARD ALL drops session temp tables, exposing permanent shared_tbl again.

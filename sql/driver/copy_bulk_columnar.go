@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/thesyncim/vibedb/store"
@@ -106,7 +107,8 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 	if t.done || t.readOnly || t.hasPendingDDL() || t.isolation == IsolationSerializable ||
 		t.primaryMutationGuard != nil || len(t.savepoints) > 0 ||
 		db.replicatedApplyTable != nil || db.replicatedChildStageClaim != nil ||
-		c.clusterBinding(tableName) != nil {
+		c.clusterBinding(tableName) != nil ||
+		(c.temps != nil && c.temps.tables[strings.ToLower(tableName)] != nil) {
 		return nil, false, nil
 	}
 
