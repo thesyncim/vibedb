@@ -4,41 +4,47 @@
 
 How do VibeDB's existing binary formats collapse into 9 layers and 8 surviving
 on-disk/wire magics? This document records the source-verified magic inventory
-at revision `3c78c8d71`, states the storage and durability invariants each layer
+at revision `0f0953eab`, states the storage and durability invariants each layer
 must satisfy, and maps every existing tag to the single target magic that
 absorbs it once callers migrate.
 
-**Status: partial standalone landing (live storage-engine wiring pending).** At
-`3c78c8d71`, standalone packages exist for `internal/delta` (`e59dd3de8`),
-`internal/codec` (`c026ba78c`, `1680d4ced`, `ee6c03df5`), `internal/derive`
-(`09ebc09c2`), `internal/index` learned-CDF directory (`2a0c9c91d`),
-`internal/ledger` (`dc2a53365`), `internal/pipe` (`392804155`, `2478f3395`),
-`internal/wire` (`b642e0d9b`), `internal/sim` (`8fd4f1693`), `internal/compose`
-(`02510ef1a`), and `internal/exprjit` (`b0c5abdfb`), plus `query/composed_olap.go`
-(`cf281edd2`). Target packages `internal/extent`, `internal/leaf`, and
-`internal/plan` remain planned. None of the new target packages are wired into
-the default storage engine path yet. All formats are unstable development
-formats; once a layer replaces its predecessors in live default paths, the
-absorbed magics and encoders are deleted with no backward compatibility shims.
+**Status: 8 of 9 target layer packages landed (Trains 156–160, `#1727–#1763`);
+`internal/plan` remains planned.** At `0f0953eab`, target packages exist for
+`internal/extent` (`CPC1`, `#1755`), `internal/delta` (`VDR1`, `CWL1`, `WEL1`,
+`MVB1`), `internal/leaf` (`MBS1`, `IPM1`), `internal/codec` (`CMDL`, `CNCD`,
+`GSH1`, `CTR1`, `HXP1`, `AFM1`, `FRL1`), `internal/derive` (`DLOC`, `DRUN`),
+`internal/index` (`LCI1`, `TRG1`, `EF01`, `GCR1`, `BFF1`), `internal/ledger`,
+`internal/pipe` (`reduce`, `radix_hash`, `CoExec64Q`, `packed_swar_exec`),
+`internal/wire` (`VWF1`, `VWS1`), `internal/sim`, `internal/compose`,
+`internal/bytemap` (`#1763`), and multi-arch `internal/exprjit` (ARM64 NEON,
+AMD64 NOT-NULL, RV64IM, `#1731`/`#1739`). Only `internal/plan` (`L7 Planner`)
+remains planned. Live wiring now spans `VWF1` (`shardservice`, `pgwire`,
+`gateway`), `LCI1` (`store/durable/leaf_directory_lci.go`), `VRA1` (`VPC2`,
+`codec`, `delta`, `extent`, `wire`), `AFM1` (`CTR1`), and all-layer
+unification facades (`LocalAcceleratedTable`, `memory_fast_exec.go`,
+`columnar_wire_transport.go`/`remote_stream_codec.go`,
+`distributed_unified_exec.go`). All formats are unstable development formats;
+once a layer replaces its predecessors in live default paths, the absorbed
+magics and encoders are deleted with no backward compatibility shims.
 
 ## Target architecture (9 layers, 8 magics)
 
 Every persistent byte and wire frame belongs to one of 8 self-describing,
-Castagnoli-CRC32C-protected magics across 9 cohesive layers, plus one
-cross-cutting deterministic simulation package.
+Castagnoli-CRC32C-protected magics across 9 cohesive layers, plus cross-cutting
+deterministic simulation and pointer-free container packages.
 
-| Layer | Target package | Status at `3c78c8d71` | Responsibility | Surviving magic(s) |
+| Layer | Target package | Status at `0f0953eab` | Responsibility | Surviving magic(s) |
 | --- | --- | --- | --- | --- |
-| L0 Extent | `internal/extent` | Planned | Inline page/extent allocation, free-list tracking, tail relocation, checksummed framing, zero-`VACUUM` reclaim | **1. Extent frame** |
-| L1 Delta | `internal/delta` | Merged (standalone, `e59dd3de8`; composed proof `02510ef1a`) | Append-only compressed write-ahead records (`VDR1`), group-commit batching, MVCC patch/undo logs, row/leaf delta chains | **2. Delta record** |
-| L2 Leaf | `internal/leaf` | Planned | Sorted key/value leaves with inline buffered deltas, delete bitmaps, hot-update absorption, and zonemaps | **3. Leaf** |
-| L3 Codec Tree | `internal/codec` | Merged (standalone, cond/shred/tree/hex: `c026ba78c`, `1680d4ced`, `ee6c03df5`) | Recursive typed columnar codecs (`CTR1`, `HXP1`, `CNCD`, `GSH1`, `FOR`, `ALP`, `FSST`, `BitWeaving/V`) and shared models (`CMDL`) | **4. Codec tree**, **5. Model epoch** |
-| L4 Derived State | `internal/derive` | Merged (standalone, `09ebc09c2`; composed proof `02510ef1a`; `LCI1` in `internal/index` `2a0c9c91d`) | Secondary index locators (`DLOC`) and fold runs (`DRUN`), learned indexes (`LCI1`), filters, postings, vector graphs, stats, sketches | **6. Derived run** |
+| L0 Extent | `internal/extent` | Merged (standalone, `CPC1` `#1755`) | Inline page/extent allocation, two-tier compressed resident cache (S3-FIFO + W-TinyLFU, LZ4/`VRA1`), checksummed framing, zero-`VACUUM` reclaim | **1. Extent frame** |
+| L1 Delta | `internal/delta` | Merged (`VDR1`, `CWL1` `#1751`, `WEL1` `#1752`, `MVB1` `#1754`) | Append-only compressed write-ahead records, column-transposed WAL, write-elision XOR delta buffer, sparse MVCC visibility bitsets | **2. Delta record** |
+| L2 Leaf | `internal/leaf` | Merged (`MBS1` `#1750`, `IPM1` `#1753`) | 64-row micro-block direct-addressable leaves, in-place packed-column GF(2) CRC32C patching, delete bitmaps, zonemaps | **3. Leaf** |
+| L3 Codec Tree | `internal/codec` | Merged (`CTR1`, `HXP1`, `CNCD`, `GSH1`, `AFM1` wired into `CTR1` `#1724`, `FRL1` `#1735`) | Recursive typed columnar codecs, cross-column formula synthesis, `VRA1`/ALP/FixedRaw/FixedHex (`VPC2` `#1728`), shared models (`CMDL`) | **4. Codec tree**, **5. Model epoch** |
+| L4 Derived State | `internal/derive`, `internal/index` | Merged (`LCI1` live-wired `#1732`/`#1743`; `TRG1`, `EF01` `#1756`, `GCR1` `#1761`, `BFF1` `#1762`) | Secondary locators (`DLOC`), fold runs (`DRUN`), learned-CDF routing (`LCI1`), Elias-Fano (`EF01`), CSR graphs (`GCR1`), Binary Fuse (`BFF1`), postings, vector graphs, stats, sketches | **6. Derived run** |
 | L5 Ledger | `internal/ledger` | Merged (standalone, `dc2a53365`; composed proof `02510ef1a`) | Atomic root/checkpoint manifest, snapshot leases, instant schema evolution, MVCC watermarks, deamortized debt accounting | **7. Manifest** |
-| L6 Pipeline | `internal/pipe` | Merged (standalone, `392804155`, `2478f3395`; `composed_olap.go` `cf281edd2`; `exprjit` `b0c5abdfb`) | Yannakakis semi-join reduction, WCB radix-hash join/agg (`radix_hash.go`), composed star HTAP, native expression JIT, bounded spill | *(none; spills reuse Extent frame or Wire frame)* |
+| L6 Pipeline | `internal/pipe`, `internal/exprjit` | Merged (`CoExec64Q` `#1730`, `packed_swar_exec` `#1748`, multi-arch `exprjit` `#1731`/`#1739`, `INMEM` `#1760`) | Yannakakis reduction, WCB radix-hash, 64-query shared-scan, packed SWAR predicates/Top-K, multi-arch W^X JIT (ARM64 NEON, AMD64, RV64IM), bounded spill | *(none; spills reuse Extent frame or Wire frame)* |
 | L7 Planner | `internal/plan` | Planned | Cost-based join ordering, filter/index pushdown, cardinality estimates, and distributed physical plan selection | *(none; persisted stats reuse Derived run)* |
-| L8 Wire | `internal/wire` | Merged (standalone, `b642e0d9b`) | Unified columnar wire frame (`VWF1`), zero-alloc PG v3 edge transcoder, exchange shuffle, replication deltas, predicate transfer | **8. Wire frame** |
-| Cross-cutting | `internal/sim` | Merged (standalone, `8fd4f1693`; composed proof `02510ef1a`) | Deterministic clock/I/O scheduler, torn-tail fault injection, and differential fuzz/oracle harness | *(none)* |
+| L8 Wire | `internal/wire` | Merged (`VWF1` live-wired `#1758`/`#1757`; `VWS1` `#1738`) | Unified columnar wire frame (`VWF1`), stateful dict wire stream (`VWS1`), zero-alloc PG v3 edge transcoder, exchange shuffle, replication deltas | **8. Wire frame** |
+| Cross-cutting | `internal/sim`, `internal/bytemap` | Merged (`sim` `8fd4f1693`; `bytemap` `#1763`) | Deterministic clock/I/O scheduler and fault injection; pointer-free 8-way carry-free SWAR `Table`, `Set`, and `OrderedSlab` | *(none)* |
 
 ## Physics and trade-off invariants
 
@@ -107,7 +113,7 @@ type Maintainer interface {
 ## Current magic inventory and wiring status
 
 Wiring status below is measured directly from non-test Go file cross-references
-at revision `3c78c8d71`:
+at revision `0f0953eab`:
 
 - **Wired (multi-file)**: referenced by multiple non-test production files across
   its caller path.
@@ -118,17 +124,18 @@ at revision `3c78c8d71`:
 
 ### L0 Extent candidates
 
-| Current magic | Defining file | Status at `3c78c8d71` | Notes |
+| Current magic | Defining file | Status at `0f0953eab` | Notes |
 | --- | --- | --- | --- |
 | `SJPAGE00` | [`internal/storeio/page.go`](../../internal/storeio/page.go) | Wired | Format 0 page envelope |
 | `SJINL000` | [`internal/storeio/inline_superblock.go`](../../internal/storeio/inline_superblock.go) | Wired | Format 0 inline superblock |
 | `VER1` | [`store/durable/extent_reclaim.go`](../../store/durable/extent_reclaim.go) | Standalone | Inline extent allocator + CRC32C manifest |
 | `VPR1` | [`internal/storeio/piggyback_repack.go`](../../internal/storeio/piggyback_repack.go) | Standalone | Piggyback inline repack metadata |
 | `VSP1` (archive) | [`internal/storeio/image_archive.go`](../../internal/storeio/image_archive.go) | Wired | Format 0 split image archive; see [context disambiguation](#context-disambiguation) |
+| `CPC1` | [`internal/extent/compressed_cache.go`](../../internal/extent/compressed_cache.go) | Standalone | Two-tier compressed resident cache policy domain (S3-FIFO + W-TinyLFU, LZ4/`VRA1`, `#1755`) |
 
 ### L1 Delta candidates
 
-| Current magic | Defining file | Status at `3c78c8d71` | Notes |
+| Current magic | Defining file | Status at `0f0953eab` | Notes |
 | --- | --- | --- | --- |
 | `VJOURNAL` | [`internal/storeio/recovery_journal.go`](../../internal/storeio/recovery_journal.go) | Wired | Format 0 redo journal header |
 | `VRED` | [`internal/storeio/recovery_journal.go`](../../internal/storeio/recovery_journal.go) | Wired | Format 0 redo record frame |
@@ -140,10 +147,13 @@ at revision `3c78c8d71`:
 | `TTD1` | [`store/durable/columnar_delta_log.go`](../../store/durable/columnar_delta_log.go) | Standalone | Columnar XOR time-travel / MVCC delta log |
 | `SJMTRL00` | [`internal/storeio/materialization_journal.go`](../../internal/storeio/materialization_journal.go) | Wired | Materialization journal capsule |
 | `VDR1` | [`internal/delta/record.go`](../../internal/delta/record.go) | Standalone | Unified single-write commit delta record (`e59dd3de8`) |
+| `CWL1` | [`internal/delta/columnar_wal.go`](../../internal/delta/columnar_wal.go) | Standalone | Column-transposed differential WAL frame (`#1751`) |
+| `WEL1` | [`internal/delta/write_elision.go`](../../internal/delta/write_elision.go) | Standalone | Write-elision, hot-key coalescing, minimal-column XOR delta frame (`#1752`) |
+| `MVB1` | [`internal/delta/mvcc_bitset.go`](../../internal/delta/mvcc_bitset.go) | Standalone | Sparse visibility-delta zero-header MVCC bitset frame (`#1754`) |
 
 ### L2 Leaf candidates
 
-| Current magic | Defining file | Status at `3c78c8d71` | Notes |
+| Current magic | Defining file | Status at `0f0953eab` | Notes |
 | --- | --- | --- | --- |
 | `VCS1` (leaf) | [`internal/storeio/compact_primary_stripe.go`](../../internal/storeio/compact_primary_stripe.go) | Wired | Compact primary leaf stripe; see [context disambiguation](#context-disambiguation) |
 | `VCSB` | [`internal/storeio/columnar_primary_leaf.go`](../../internal/storeio/columnar_primary_leaf.go), [`internal/columnbatch/stripe_codec.go`](../../internal/columnbatch/stripe_codec.go) | Wired | Columnar primary leaf / stripe codec |
@@ -159,13 +169,15 @@ at revision `3c78c8d71`:
 | `VXP1` | [`internal/storeio/primary_exact_pack.go`](../../internal/storeio/primary_exact_pack.go) | Wired | Primary exact leaf pack |
 | `VJTL` | [`internal/storeio/index_term_leaf.go`](../../internal/storeio/index_term_leaf.go) | Wired | Exact-term index leaf |
 | `VJDS` | [`internal/storeio/index_term_dense.go`](../../internal/storeio/index_term_dense.go) | Wired | Dense single-row exact-term leaf |
+| `MBS1` | [`internal/leaf/microblock.go`](../../internal/leaf/microblock.go) | Standalone | 64-row micro-block direct-addressable columnar store (`#1750`) |
+| `IPM1` | [`internal/leaf/inplace_crc_patch.go`](../../internal/leaf/inplace_crc_patch.go) | Standalone | Zero-bloat in-place packed-column GF(2) CRC32C leaf (`#1753`) |
 
 ### L3 Codec Tree and Model Epoch candidates
 
-| Current magic | Defining file | Status at `3c78c8d71` | Notes |
+| Current magic | Defining file | Status at `0f0953eab` | Notes |
 | --- | --- | --- | --- |
 | `CSC1` | [`internal/storeio/cascade_codec.go`](../../internal/storeio/cascade_codec.go) | Wired | Recursive cascading column codec frame |
-| `VPC2` (codec) | [`internal/storeio/cascade_frame_codec.go`](../../internal/storeio/cascade_frame_codec.go) | Wired | Per-column codec cascade frame; see [context disambiguation](#context-disambiguation) |
+| `VPC2` (codec) | [`internal/storeio/cascade_frame_codec.go`](../../internal/storeio/cascade_frame_codec.go) | Wired | Per-column codec cascade frame (`VRA1` wrap, `FixedRaw`/`FixedHex`, `ALP`, `#1728`); see [context disambiguation](#context-disambiguation) |
 | `ALP1` | [`internal/storeio/alp_codec.go`](../../internal/storeio/alp_codec.go) | Wired | Adaptive lossless float64 / decimal block |
 | `BWV1` | [`internal/storeio/bwv1_byteslice.go`](../../internal/storeio/bwv1_byteslice.go), [`internal/storeio/bitweaving.go`](../../internal/storeio/bitweaving.go) | Wired | ByteSlice bank or BitWeaving/V column; see [context disambiguation](#context-disambiguation) |
 | `VS` | [`internal/storeio/structural_column.go`](../../internal/storeio/structural_column.go) | Wired | 2-byte structural string/FSST column header |
@@ -177,17 +189,18 @@ at revision `3c78c8d71`:
 | `VFD1` | [`internal/storeio/vcc1_correlation.go`](../../internal/storeio/vcc1_correlation.go), [`internal/storeio/table_dict.go`](../../internal/storeio/table_dict.go) | Wired | FD dict fold or shared-`TableDict` FSST col; see [context disambiguation](#context-disambiguation) |
 | `VCC2` | [`internal/storeio/vcc2_correlation_mst.go`](../../internal/storeio/vcc2_correlation_mst.go) | Wired | Model epoch: multi-column MST correlation frame |
 | `TVC1` | [`store/durable/store_file_vcc1.go`](../../store/durable/store_file_vcc1.go) | Wired | Snapshot-pinned table `VCD1`/`VFD1` section |
-| `VRA1` | [`internal/storeio/rans_column_codec.go`](../../internal/storeio/rans_column_codec.go) | Standalone | 8-way interleaved rANS column codec (`e876795ae`) |
+| `VRA1` | [`internal/storeio/rans_column_codec.go`](../../internal/storeio/rans_column_codec.go) | Wired (multi-file) | 8-way interleaved rANS column codec (used by `VPC2`, `codec`, `delta`, `extent`, `wire`) |
 | `CMDL` | [`internal/codec/cond_mdl.go`](../../internal/codec/cond_mdl.go) | Standalone | Model epoch: MDL Bayes-net conditional code model (`c026ba78c`) |
 | `CNCD` | [`internal/codec/cond.go`](../../internal/codec/cond.go) | Standalone | Parent-conditioned dictionary-code column (`c026ba78c`) |
 | `GSH1` | [`internal/codec/shred.go`](../../internal/codec/shred.go) | Standalone | Grammar-shredded string column frame (`1680d4ced`) |
-| `CTR1` | [`internal/codec/tree.go`](../../internal/codec/tree.go) | Standalone | Unified MDL columnar tree codec frame (`ee6c03df5`) |
+| `CTR1` | [`internal/codec/tree.go`](../../internal/codec/tree.go) | Standalone | Unified MDL columnar tree codec frame (`ee6c03df5`, wraps `AFM1` `#1724`) |
 | `HXP1` | [`internal/codec/hex_pack.go`](../../internal/codec/hex_pack.go) | Standalone | 4-bit hex/UUID nibble-packed column frame (`ee6c03df5`) |
-| `AFM1` | [`internal/codec/alp_markov.go`](../../internal/codec/alp_markov.go) | Standalone | Lossless ALP float64 and order-1 Markov VRA1 codec (`352ee241e`) |
+| `AFM1` | [`internal/codec/alp_markov.go`](../../internal/codec/alp_markov.go) | Single-consumer | Lossless ALP float64 and order-1 Markov VRA1 codec (wired into `CTR1`, `#1724`) |
+| `FRL1` | [`internal/codec/formula_synth.go`](../../internal/codec/formula_synth.go) | Standalone | Cross-column formula synthesis codec frame (`#1735`) |
 
 ### L4 Derived State candidates
 
-| Current magic | Defining file | Status at `3c78c8d71` | Notes |
+| Current magic | Defining file | Status at `0f0953eab` | Notes |
 | --- | --- | --- | --- |
 | `VLI2` | [`internal/storeio/vli2_pgm_index.go`](../../internal/storeio/vli2_pgm_index.go) | Wired | Multi-level PGM learned index |
 | `RS01` | [`query/sota_radix_spline_index.go`](../../query/sota_radix_spline_index.go) | Standalone | Single-pass RadixSpline learned index |
@@ -218,16 +231,19 @@ at revision `3c78c8d71`:
 | `VAC1` | [`query/algebraic_cube_index.go`](../../query/algebraic_cube_index.go) | Standalone | Algebraic prefix cube leaf summaries (`040ad9798`) |
 | `DLOC` | [`internal/derive/locator.go`](../../internal/derive/locator.go) | Standalone | Derived bit-packed leaf locator permutation (`09ebc09c2`) |
 | `DRUN` | [`internal/derive/run.go`](../../internal/derive/run.go) | Standalone | Derived append-at-fold secondary index run (`09ebc09c2`) |
-| `LCI1` | [`internal/index/learned_cdf.go`](../../internal/index/learned_cdf.go) | Standalone | Learned-CDF monotone leaf directory (`2a0c9c91d`) |
+| `LCI1` | [`internal/index/learned_cdf.go`](../../internal/index/learned_cdf.go) | Single-consumer | Learned-CDF monotone leaf directory (lazy snapshot routing `#1732`, `ResidentPrimaryRankView` `#1743`) |
 | `HVQ1` | [`internal/hnsw/hybrid_cascade.go`](../../internal/hnsw/hybrid_cascade.go) | Standalone | Binary + 4-bit asymmetric filtered vector cascade (`083669049`) |
 | `TRG1` | [`internal/index/trigram_roaring.go`](../../internal/index/trigram_roaring.go) | Standalone | Roaring trigram substring `LIKE` index (`bff337956`) |
 | `HLL1` | [`query/streaming_sketches.go`](../../query/streaming_sketches.go) | Standalone | Streaming HyperLogLog++ 16K sketch (`af97549df`) |
 | `DDS1` | [`query/streaming_sketches.go`](../../query/streaming_sketches.go) | Standalone | Streaming collapsing DDSketch quantile sketch (`af97549df`) |
 | `IVH1` | [`internal/hnsw/ivf_hybrid.go`](../../internal/hnsw/ivf_hybrid.go) | Standalone | Voronoi IVF + 1-bit binary filtered ANN index (`e41b8fd10`) |
+| `EF01` | [`internal/index/elias_fano.go`](../../internal/index/elias_fano.go) | Standalone | Succinct Elias-Fano monotone sequence and posting store (`#1756`) |
+| `GCR1` | [`internal/index/graph_csr.go`](../../internal/index/graph_csr.go) | Standalone | CSR graph engine with Beamer BFS and triangle counting (`#1761`) |
+| `BFF1` | [`internal/index/binary_fuse.go`](../../internal/index/binary_fuse.go) | Standalone | Graf-Lemire 3-wise Binary Fuse filter, 8-bit / 16-bit (`#1762`) |
 
 ### L5 Ledger candidates
 
-| Current magic | Defining file | Status at `3c78c8d71` | Notes |
+| Current magic | Defining file | Status at `0f0953eab` | Notes |
 | --- | --- | --- | --- |
 | `SMF1` | [`store/durable/wal_vjw.go`](../../store/durable/wal_vjw.go) | Standalone | Columnar checkpoint manifest |
 | `VSB1` | [`internal/storeio/vsb1_sidecar_bundle.go`](../../internal/storeio/vsb1_sidecar_bundle.go) | Wired | Snapshot-pinned sidecar bundle |
@@ -241,7 +257,7 @@ at revision `3c78c8d71`:
 
 ### L8 Wire candidates
 
-| Current magic | Defining file | Status at `3c78c8d71` | Notes |
+| Current magic | Defining file | Status at `0f0953eab` | Notes |
 | --- | --- | --- | --- |
 | `CSB2` | [`internal/colwire/stream_frame_v2.go`](../../internal/colwire/stream_frame_v2.go) | Wired | Columnar streaming wire frame |
 | `CSD1` / `CSW1` | [`internal/colwire/stream_dict.go`](../../internal/colwire/stream_dict.go), [`pgwire/csb2_direct.go`](../../pgwire/csb2_direct.go) | Wired | Streaming dictionary and direct wire frame |
@@ -252,7 +268,8 @@ at revision `3c78c8d71`:
 | `VDS1` | [`replication/sota_delta_snapshot_stream.go`](../../replication/sota_delta_snapshot_stream.go) | Single-consumer | Merkle leaf delta snapshot stream frame |
 | `VDSQ` | [`replication/deterministic_sequencer.go`](../../replication/deterministic_sequencer.go) | Single-consumer | Deterministic cross-shard batch envelope |
 | `PAR1` | [`internal/parquet/sota_parquet.go`](../../internal/parquet/sota_parquet.go) | Wired | External Parquet interchange (kept as import/export boundary) |
-| `VWF1` | [`internal/wire/frame.go`](../../internal/wire/frame.go) | Standalone | Unified columnar wire frame (`b642e0d9b`) |
+| `VWF1` | [`internal/wire/frame.go`](../../internal/wire/frame.go) | Wired (multi-file) | Unified columnar wire frame (`shardservice/columnar_wire_transport.go`, `pgwire/remote_stream_codec.go`, `gateway/distributed_unified_exec.go`) |
+| `VWS1` | [`internal/wire/stateful_stream.go`](../../internal/wire/stateful_stream.go) | Standalone | Stateful synchronized dictionary wire stream (`#1738`) |
 | *(reuses `VDR1`)* | [`replication/delta_catchup.go`](../../replication/delta_catchup.go) | Standalone | RF3 verbatim `VDR1` replication and Merkle catch-up (`a679224c0`) |
 
 Note: subsystem-local journal/control magics (`VRL*`, `VRG*`, `VSC1`, `VMB1`,
@@ -263,29 +280,28 @@ their owning subsystem until Phase 2 consolidation evaluates merging them into
 
 ## Context disambiguation
 
-Five 4-byte ASCII tags collide across unrelated contexts at `3c78c8d71`. See
+Five 4-byte ASCII tags collide across unrelated contexts at `0f0953eab`. See
 [master registry disambiguation](README.md#context-disambiguation) for full
 header details: `BWV1`, `VCS1`, `VFD1`, `VPC2`, and `VSP1` (Format 0 split
 archive in [`internal/storeio/image_archive.go`](../../internal/storeio/image_archive.go)
 vs out-of-core query spill block in [`query/sota_out_of_core_exec.go`](../../query/sota_out_of_core_exec.go)).
 Consolidating to 8 distinct magics eliminates every collision.
 
-## Deprecation and collapse mapping
+## Superseded legacy magics and consolidation audit
 
-Each surviving magic absorbs the section tags listed below using an explicit
-typed `sectionKind` / `recordKind` enum byte inside its header. Old magics are
-deleted once live default paths switch over.
+Summary of how legacy, standalone, and prototype magics at `0f0953eab` map
+toward the 8 surviving internal magics (external `PAR1` excluded).
 
-| Surviving magic | Target layer | Absorbs and deletes (once wired) |
-| --- | --- | --- |
-| **1. Extent frame** | `internal/extent` | `VER1`, `VPR1`, `VSP1` (archive & spill), `SJPAGE00` / `SJINL000` (after Format 0 cutover) |
-| **2. Delta record** | `internal/delta` | `VJW1`, `VJW2`, `VDW1`, `VGCB`, `DML1`, `TTD1`, `VJOURNAL`/`VRED` (after Format 0 cutover) *(prototype: `VDR1`)* |
-| **3. Leaf** | `internal/leaf` | `VPK1`, `VPT2`, `VRS1`, `VRT1`, `VBF1`, `VDP1`, `VHA1`, `VCSW`, `VDV1`, `VCS1` (leaf), `VCSB`, `VXP1`, `VJTL`, `VJDS` |
-| **4. Codec tree** | `internal/codec` | `CSC1`, `VPC2` (codec), `ALP1`, `BWV1` (both layouts), `VS`, `VJS1`, `VRA1`, `VFC1`, `VCD1`, `VFD1` (both layouts) *(prototypes: `CNCD`, `GSH1`, `CTR1`, `HXP1`, `AFM1`)* |
-| **5. Model epoch** | `internal/codec` | `VPTD`, `VTD1`, `VCC2`, `TVC1` *(prototype: `CMDL`)* |
-| **6. Derived run** | `internal/derive` | `VLI2`, `RS01`, `VPKQ`, `VLD1`, `VBM1`, `VRP1`, `BSI1`, `VBD1`, `TBI1`, `TDI1`, `VZM1`, `VZM2`, `HLC1`, `VSK1`, `VRB1`, `SRF1`, `DRF1`, `VCS1` (stats), `VDBSTAT1`, `SBF1`, `HCS1`, `HK1\x01`, `VVR1`, `PGB1`, `BP1S`, `VAC1`, `LCI1`, `HVQ1`, `TRG1`, `HLL1`, `DDS1`, `IVH1` *(prototypes: `DLOC`, `DRUN`)* |
-| **7. Manifest** | `internal/ledger` | `SMF1`, `VSB1`, `TVR1`, `ISDM`, `VMH1`, `VCDU`, `SGMIGR00` |
-| **8. Wire frame** | `internal/wire` | `CSB2`, `CSD1`, `CSW1`, `XCB2`, `DBLM1`, `VBPW`, `VCR1`, `VDS1`, `VDSQ` *(prototype: `VWF1`)* |
+| Surviving magic | Target package | Current legacy/standalone magics absorbed | Next cutover step |
+| --- | --- | --- | --- |
+| **1. Extent frame** | `internal/extent` | `VER1`, `VPR1`, `VSP1` (archive & spill), `SJPAGE00`/`SJINL000` *(in-RAM domain: `CPC1`)* | Route `store/durable` page cache & allocator through `internal/extent` |
+| **2. Delta record** | `internal/delta` | `VJW1`, `VJW2`, `VDW1`, `VGCB`, `DML1`, `TTD1`, `VJOURNAL`/`VRED` *(prototypes: `VDR1`, `CWL1`, `WEL1`, `MVB1`)* | Replace legacy WAL/MVCC logs with unified `VDR1`/`CWL1` framing |
+| **3. Leaf** | `internal/leaf` | `VPK1`, `VPT2`, `VRS1`, `VRT1`, `VBF1`, `VDP1`, `VHA1`, `VCSW`, `VDV1`, `VCS1` (leaf), `VCSB`, `VXP1`, `VJTL`, `VJDS` *(prototypes: `MBS1`, `IPM1`)* | Unify fixed-schema & packed leaf codecs into `internal/leaf` |
+| **4. Codec tree** | `internal/codec` | `CSC1`, `VPC2` (codec), `ALP1`, `BWV1` (both), `VS`, `VJS1`, `VRA1`, `VFC1`, `VCD1`, `VFD1` (both) *(prototypes: `CNCD`, `GSH1`, `CTR1`, `HXP1`, `AFM1`, `FRL1`)* | Fold `VPC2`/`CSC1` dispatch into `CTR1` (`AFM1` already wrapped) |
+| **5. Model epoch** | `internal/codec` | `VPTD`, `VTD1`, `VCC2`, `TVC1` *(prototype: `CMDL`)* | Consolidate shared dict & correlation models under `CMDL` |
+| **6. Derived run** | `internal/derive`, `internal/index` | `VLI2`, `RS01`, `VPKQ`, `VLD1`, `VBM1`, `VRP1`, `BSI1`, `VBD1`, `TBI1`, `TDI1`, `VZM1`, `VZM2`, `HLC1`, `VSK1`, `VRB1`, `SRF1`, `DRF1`, `VCS1` (stats), `VDBSTAT1`, `SBF1`, `HCS1`, `HK1\x01`, `VVR1`, `PGB1`, `BP1S`, `VAC1`, `LCI1`, `HVQ1`, `TRG1`, `HLL1`, `DDS1`, `IVH1`, `EF01`, `GCR1`, `BFF1` *(prototypes: `DLOC`, `DRUN`)* | Wire `EF01`/`BFF1`/`GCR1` into `DRUN` and retire duplicate filters |
+| **7. Manifest** | `internal/ledger` | `SMF1`, `VSB1`, `TVR1`, `ISDM`, `VMH1`, `VCDU`, `SGMIGR00` | Cut over table root/sidecar manifests to `internal/ledger` |
+| **8. Wire frame** | `internal/wire` | `CSB2`, `CSD1`, `CSW1`, `XCB2`, `DBLM1`, `VBPW`, `VCR1`, `VDS1`, `VDSQ` *(live: `VWF1`; prototype: `VWS1`)* | Migrate remaining `CSB2`/`XCB2`/`VCR1` callers onto `VWF1`/`VWS1` |
 
 External interchange exception: `PAR1` (`internal/parquet/sota_parquet.go`) stays
 an import/export codec and does not count against the 8 internal magics.

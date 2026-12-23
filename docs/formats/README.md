@@ -4,7 +4,7 @@
 
 This directory specifies the byte-level layouts of VibeDB's columnar storage
 leaves, sidecar bundles, binary WAL framing, secondary index formats, and
-distributed exchange/replication encodings at repository revision `3c78c8d71`.
+distributed exchange/replication encodings at repository revision `0f0953eab`.
 Format 0 page envelopes, root slots, redo journals, cross-table markers, and
 replicated state records remain in [Format 0 on disk](../format.md).
 
@@ -131,16 +131,40 @@ against its authoritative source file.
 | `HLL1` | `0x314c4c48` | Streaming HyperLogLog++ 16K sketch (p=14, v1) | LE; trailing 4 B CRC32C (`8 B` hdr, `16,384 B` regs) | [`query/streaming_sketches.go`](../../query/streaming_sketches.go) (`HLL16K`) |
 | `DDS1` | `0x31534444` | Streaming collapsing DDSketch quantile sketch (v1) | LE; trailing 4 B CRC32C (`64 B` hdr, `2,048 B` payload+hdr) | [`query/streaming_sketches.go`](../../query/streaming_sketches.go) (`DDSketch`) |
 | `IVH1` | `0x31485649` | Voronoi IVF + 1-bit binary filtered ANN index (v1) | LE; CRC32C validated (`40 B` hdr) | [`internal/hnsw/ivf_hybrid.go`](../../internal/hnsw/ivf_hybrid.go) (`IVFHybrid`, `OpenIVFHybrid`) |
+| `FRL1` | `0x314c5246` | Cross-column formula synthesis codec frame (v1) | LE; dual CRC32C (`24 B` hdr `[20, 24)` + `4 B` body trailer) | [`internal/codec/formula_synth.go`](../../internal/codec/formula_synth.go) (`FormulaMagic`, `OpenFormulaFrame`) |
+| `CWL1` | `0x314c5743` | Column-transposed differential WAL frame (v1) | LE; dual CRC32C (`32 B` hdr `[28, 32)` + `4 B` body trailer) | [`internal/delta/columnar_wal.go`](../../internal/delta/columnar_wal.go) (`CWL1Magic`, `EncodeCWL1Into`, `DecodeCWL1Into`) |
+| `VWS1` | `0x31535756` | Stateful synchronized dictionary wire stream (v1) | LE; dual CRC32C (`28 B` hdr `[24, 28)` + `4 B` trailing over `[0, len-4)`) | [`internal/wire/stateful_stream.go`](../../internal/wire/stateful_stream.go) (`StreamMagic`, `StatefulStreamMaxDictBytes`) |
+| `MBS1` | `0x3153424d` | 64-row micro-block direct-addressable columnar store (v1) | LE; dual CRC32C (`20 B` hdr `[16, 20)` + `4 B` trailing over `[0, len-4)`) | [`internal/leaf/microblock.go`](../../internal/leaf/microblock.go) (`mbsMagic`, `LeafMaxRows`) |
+| `IPM1` | `0x314d5049` | In-place packed-column GF(2) CRC32C leaf (v1) | LE; `32 B` hdr + `16 B`/col dir + `4 B` trailing over `[0, len-4)` | [`internal/leaf/inplace_crc_patch.go`](../../internal/leaf/inplace_crc_patch.go) (`MagicIPM1`) |
+| `WEL1` | `0x314c4557` | Write-elision, hot-key coalescing, minimal-column XOR delta frame (v1) | LE; `24 B` hdr + `4 B` trailing over `[0, len-4)` | [`internal/delta/write_elision.go`](../../internal/delta/write_elision.go) (`MagicWEL1`, `ApplyWEL1`) |
+| `MVB1` | `0x3142564d` | Sparse visibility-delta zero-header MVCC bitset frame (v1) | LE; `24 B` hdr + `4 B` trailing over `[0, len-4)` | [`internal/delta/mvcc_bitset.go`](../../internal/delta/mvcc_bitset.go) (`MagicMVB1`) |
+| `EF01` | `0x31304645` | Succinct Elias-Fano monotone sequence and posting store (v1) | LE; `64 B` hdr + `4 B` trailing over `[0, len-4)` | [`internal/index/elias_fano.go`](../../internal/index/elias_fano.go) (`MarshalInto`, `UnmarshalEliasFano`) |
+| `GCR1` | `0x31524347` | CSR graph engine with Beamer BFS and triangle counting (v1) | LE; `24 B` hdr + `4 B` trailing over `[0, len-4)` | [`internal/index/graph_csr.go`](../../internal/index/graph_csr.go) (`MarshalInto`, `OpenGCR1`) |
+| `BFF1` | `0x31464642` | Graf-Lemire 3-wise Binary Fuse filter, 8-bit / 16-bit (v1) | LE; `32 B` hdr + fingerprints + `4 B` trailing over `[0, len-4)` | [`internal/index/binary_fuse.go`](../../internal/index/binary_fuse.go) (`OpenBinaryFuse8`, `OpenBinaryFuse16`) |
+| `CPC1` | `0x31435043` | Two-tier compressed resident cache policy domain (S3-FIFO + W-TinyLFU, LZ4/`VRA1`) | In-RAM pointer-free cache domain (no on-disk frame header) | [`internal/extent/compressed_cache.go`](../../internal/extent/compressed_cache.go) (`MagicCPC1`, `NewCompressedCache`) |
 
 In-memory execution and composition modules (no serialized on-disk magic):
 - `VSM1`: register-fused superinstruction VM plan in [`query/fused_superop_vm.go`](../../query/fused_superop_vm.go) (`CompileFusedProgram`, `FusedProgram`).
 - `internal/compose`: end-to-end storage spine proof over `sim`, `delta`, `ledger`, and `derive` in [`internal/compose/engine.go`](../../internal/compose/engine.go).
-- `internal/exprjit` / `TieredExprExecutor`: native W^X expression JIT (including ARM64 NOT-NULL fast entry point in [`internal/exprjit/arm64_nonull.go`](../../internal/exprjit/arm64_nonull.go)) and tiered bridge in [`internal/exprjit/ir.go`](../../internal/exprjit/ir.go) and [`query/jit_bridge.go`](../../query/jit_bridge.go).
+- `internal/exprjit` / `TieredExprExecutor`: multi-arch W^X native expression JIT — ARM64 (`arm64_emit.go`, `arm64_nonull.go`, `arm64_neon.go`), AMD64 (`amd64_emit.go`, `amd64_nonull.go`), and RV64IM (`riscv64_emit.go`) with magic-division (`magicdiv.go`), `IS NULL`/`MIN`/`MAX`/multi-agg, and tiered bridge in [`query/jit_bridge.go`](../../query/jit_bridge.go) and [`query/vec_pipeline_jit.go`](../../query/vec_pipeline_jit.go).
 - `ComposedStarEngine`: star-schema HTAP pipeline over `pipe`, `VAC1`, and `VSM1` in [`query/composed_olap.go`](../../query/composed_olap.go).
 - WCB radix-partitioned SWAR hash join/agg in [`internal/pipe/radix_hash.go`](../../internal/pipe/radix_hash.go).
-- Vectorized `ASOF JOIN` and monotonic-deque window engine in [`query/asof_window_engine.go`](../../query/asof_window_engine.go) (`ASOFDirection`, `ASOFWindowScratch`).
+- `CoExec64Q`: bit-parallel 64-query shared-scan engine in [`internal/pipe/coexec_64q.go`](../../internal/pipe/coexec_64q.go).
+- Bit-parallel packed SWAR predicates and order-preserving dictionary Top-K in [`internal/pipe/packed_swar_exec.go`](../../internal/pipe/packed_swar_exec.go).
+- Pointer-free 8-way carry-free SWAR `Table`, `Set`, and `OrderedSlab` in [`internal/bytemap/table.go`](../../internal/bytemap/table.go), [`internal/bytemap/set.go`](../../internal/bytemap/set.go), and [`internal/bytemap/slab.go`](../../internal/bytemap/slab.go).
+- Self-reordering 64-row `AdaptiveBitMatrix` predicate pushdown in [`internal/storeio/adaptive_bitmatrix.go`](../../internal/storeio/adaptive_bitmatrix.go).
+- Pure-Go `GF(2)` Castagnoli shift-matrix `CRC32CPatchBytes` in [`internal/storeio/crc32c_gf2_patch.go`](../../internal/storeio/crc32c_gf2_patch.go), wired into [`internal/storeio/compact_primary_inplace_patch.go`](../../internal/storeio/compact_primary_inplace_patch.go).
+- `VPC2` cascade upgrades (`VRA1` rANS wrap, `FixedRaw`/`FixedHex`, `ALP`) in [`internal/storeio/cascade_frame_codec.go`](../../internal/storeio/cascade_frame_codec.go), [`internal/storeio/cascade_frame_encode.go`](../../internal/storeio/cascade_frame_encode.go), [`internal/storeio/cascade_frame_decode.go`](../../internal/storeio/cascade_frame_decode.go), and [`internal/storeio/cascade_frame_select.go`](../../internal/storeio/cascade_frame_select.go).
+- Live `LCI1` snapshot routing and O(1) `ResidentPrimaryRankView` in [`store/durable/leaf_directory_lci.go`](../../store/durable/leaf_directory_lci.go) and [`internal/storeio/resident_primary_router_tree.go`](../../internal/storeio/resident_primary_router_tree.go).
+- All-layer unification facades:
+  - Durable local: `LocalAcceleratedTable` in [`sql/driver/local_accelerated_table.go`](../../sql/driver/local_accelerated_table.go).
+  - In-memory columnar SQL (JIT, radix `GROUP BY`, HLL/DDSketch, ASOF/window): [`sql/driver/memory_fast_exec.go`](../../sql/driver/memory_fast_exec.go) and [`sql/driver/memory_column_sql.go`](../../sql/driver/memory_column_sql.go).
+  - Remote columnar `VWF1` transport + PG v3 edge transcoder: [`shardservice/columnar_wire_transport.go`](../../shardservice/columnar_wire_transport.go) and [`pgwire/remote_stream_codec.go`](../../pgwire/remote_stream_codec.go).
+  - Distributed 8-shard execution plane: [`gateway/distributed_unified_exec.go`](../../gateway/distributed_unified_exec.go).
+- Vectorized `ASOF JOIN` and monotonic-deque window engine in [`query/asof_window_engine.go`](../../query/asof_window_engine.go) (`ASOFDirection`, `ASOFWindowScratch`), plus bounded O(1) Lemire int64 monotonic deque and skip-zero-entropy LSD radix sort in `query/window_kernel.go`.
+- Zero-materialization `VRS1` column-stripe export/streaming in [`sql/driver/vrs1_export_fast.go`](../../sql/driver/vrs1_export_fast.go).
+- Zero-JSON fixed-schema bulk sorted `COPY` ingest path in [`store/durable/copy_bulk_ingest.go`](../../store/durable/copy_bulk_ingest.go) (`CopyBulkRow`, `CopyBulkIterSource.SetFixedSchema`).
 - RF3 verbatim `VDR1` replication and Merkle catch-up in [`replication/delta_catchup.go`](../../replication/delta_catchup.go) (`DeltaReplica`).
-- Bulk sorted `COPY` ingest path in [`store/durable/copy_bulk_ingest.go`](../../store/durable/copy_bulk_ingest.go) (`CopyBulkRow`).
 - Dual-heap sweep-line temporal interval-overlap join in [`query/temporal_interval_join.go`](../../query/temporal_interval_join.go) (`IntervalMode`, `IntervalPair`).
 - AoS SWAR fast radix aggregation with partition-sharded API in [`internal/pipe/radix_hash_fast.go`](../../internal/pipe/radix_hash_fast.go).
 - Yannakakis + verified native JIT star-OLAP bridge in [`query/jit_olap_bridge.go`](../../query/jit_olap_bridge.go) (`StarJITScratch`).
