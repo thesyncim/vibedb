@@ -1,11 +1,7 @@
 package pgwire
 
 import (
-	"strconv"
-	"strings"
-
 	sqlast "github.com/thesyncim/vibedb/sql"
-	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // JDBC sometimes processes these raw rows into its own DatabaseMetaData
@@ -15,13 +11,13 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 	cols := discoveryResultColumns(shape)
 	var rows [][]*string
 	var buildErr error
-	var bytes int64
-	add := func(v ...*string) {
+	var totalBytes int64
+	add := func(v ...*string) bool {
 		if buildErr != nil {
-			return
+			return false
 		}
 		if buildErr = s.cancellationError(); buildErr != nil {
-			return
+			return false
 		}
 		charge := int64(24 + len(v)*24)
 		for _, x := range v {
@@ -29,95 +25,122 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 				charge += int64(len(*x))
 			}
 		}
-		if (s.server.opts.MaxResultRows >= 0 && len(rows) >= s.server.opts.MaxResultRows) || (s.server.opts.MaxResultBytes >= 0 && charge > s.server.opts.MaxResultBytes-bytes) {
+		if (s.server.opts.MaxResultRows >= 0 && len(rows) >= s.server.opts.MaxResultRows) || (s.server.opts.MaxResultBytes >= 0 && charge > s.server.opts.MaxResultBytes-totalBytes) {
 			buildErr = newError(sqlstateProgramLimitExceeded, "catalog discovery exceeds its result budget")
-			return
+			return false
 		}
-		bytes += charge
+		totalBytes += charge
 		rows = append(rows, v)
-	}
-	row := func(v ...string) {
-		r := make([]*string, len(v))
-		for i, x := range v {
-			r[i] = strPtr(x)
-		}
-		add(r...)
+		return true
 	}
 	switch shape.Name {
 	case "JDBC catalogs":
-		row(a.database)
+		add(strPtr(a.database))
 	case "JDBC schemas", "JDBC public schemas":
 		if !f.hasSchemaName || discoveryLike("public", f.schemaName) {
-			add(strPtr("public"), nil)
+			add(dPtrPublic, nil)
 		}
 	case "JDBC all tables":
-		for _, t := range a.tables {
+		rows = make([][]*string, 0, len(a.tables))
+		for ti := range a.tables {
+			t := &a.tables[ti]
 			if !f.includes(t.Name) {
 				continue
 			}
-			add(nil, strPtr("public"), strPtr(t.Name), strPtr("TABLE"), nil, strPtr(""), strPtr(""), strPtr(""), strPtr(""), strPtr(""))
+			if !add(nil, dPtrPublic, strPtr(t.Name), dPtrTable, nil, dPtrEmpty, dPtrEmpty, dPtrEmpty, dPtrEmpty, dPtrEmpty) {
+				break
+			}
 		}
 	case "JDBC columns documents":
-		for _, t := range a.tables {
+		for ti := range a.tables {
+			t := &a.tables[ti]
 			if !f.includes(t.Name) {
 				continue
 			}
-			for i, c := range discoveryColumns(&t) {
-				name := pointerDisplayName(c.Path)
+			tNamePtr := strPtr(t.Name)
+			discoveryColumnsVisit(t, func(pos int, path string, required bool, types sqlast.JSONType) {
+				if buildErr != nil {
+					return
+				}
+				name := pointerDisplayName(path)
 				if f.hasColumnPattern && !discoveryLike(name, f.columnPattern) {
-					continue
+					return
 				}
-				notnull := "f"
-				if c.Required && c.Types&sqlast.TypeNull == 0 {
-					notnull = "t"
-				}
-				add(strPtr("public"), strPtr(t.Name), strPtr(name), strPtr("114"), strPtr(notnull), strPtr("-1"), strPtr("-1"), strPtr("-1"), strPtr(strconv.Itoa(i+1)), nil, nil, nil, nil, strPtr("0"), strPtr("b"))
+				add(dPtrPublic, tNamePtr, strPtr(name), dPtrJSONOID, dBoolPtr(required && types&sqlast.TypeNull == 0), dPtrNegOne, dPtrNegOne, dPtrNegOne, dSmallIntPtr(pos), nil, nil, nil, nil, dPtrZero, dPtrB)
+			})
+			if buildErr != nil {
+				break
 			}
 		}
 	case "JDBC primary keys":
-		for _, t := range a.tables {
+		rows = make([][]*string, 0, len(a.tables))
+		for ti := range a.tables {
+			t := &a.tables[ti]
 			if f.includes(t.Name) {
-				add(nil, strPtr("public"), strPtr(t.Name), strPtr(pointerDisplayName(t.PrimaryKey)), strPtr("1"), strPtr(t.Name+"_pkey"))
+				if !add(nil, dPtrPublic, strPtr(t.Name), strPtr(pointerDisplayName(t.PrimaryKey)), dPtrOne, strPtr(t.Name+"_pkey")) {
+					break
+				}
 			}
 		}
 	case "JDBC indexes":
-		uniqueOnly := strings.Contains(strings.Join(shape.tokens, " "), "and i . indisunique")
-		for _, t := range a.tables {
+		uniqueOnly := shape.uniqueOnly
+		for ti := range a.tables {
+			t := &a.tables[ti]
 			if !f.includes(t.Name) {
 				continue
 			}
-			indexes := append([]sqldriver.IndexInfo{{Name: t.Name + "_pkey", Paths: []string{t.PrimaryKey}, Unique: true}}, t.Indexes...)
-			for _, index := range indexes {
+			tNamePtr := strPtr(t.Name)
+			if !add(nil, dPtrPublic, tNamePtr, dPtrFalse, nil, strPtr(t.Name+"_pkey"), dPtrThree, dPtrOne, strPtr(pointerDisplayName(t.PrimaryKey)), nil, nil, nil, nil) {
+				break
+			}
+			for ii := range t.Indexes {
+				index := &t.Indexes[ii]
 				if uniqueOnly && !index.Unique {
 					continue
 				}
-				nonunique := "t"
-				if index.Unique {
-					nonunique = "f"
-				}
+				idxNamePtr := strPtr(index.Name)
+				nonUniquePtr := dBoolPtr(!index.Unique)
 				for k, path := range index.Paths {
-					add(nil, strPtr("public"), strPtr(t.Name), strPtr(nonunique), nil, strPtr(index.Name), strPtr("3"), strPtr(strconv.Itoa(k+1)), strPtr(pointerDisplayName(path)), nil, nil, nil, nil)
+					if !add(nil, dPtrPublic, tNamePtr, nonUniquePtr, nil, idxNamePtr, dPtrThree, dSmallIntPtr(k+1), strPtr(pointerDisplayName(path)), nil, nil, nil, nil) {
+						break
+					}
 				}
+				if buildErr != nil {
+					break
+				}
+			}
+			if buildErr != nil {
+				break
 			}
 		}
 	case "JDBC best row identifier":
-		for _, t := range a.tables {
+		rows = make([][]*string, 0, len(a.tables))
+		for ti := range a.tables {
+			t := &a.tables[ti]
 			if f.includes(t.Name) {
-				row(pointerDisplayName(t.PrimaryKey), "114", "-1")
+				if !add(strPtr(pointerDisplayName(t.PrimaryKey)), dPtrJSONOID, dPtrNegOne) {
+					break
+				}
 			}
 		}
 	case "JDBC imported keys":
-		row("4") // supported exact-index key arity
+		add(dPtrFour) // supported exact-index key arity
 	case "JDBC client info properties":
-		row("-1") // no PostgreSQL name-width constraint
+		add(dPtrNegOne) // no PostgreSQL name-width constraint
 	case "JDBC type info":
-		for _, t := range []struct{ name, oid string }{{"bool", "16"}, {"int8", "20"}, {"int4", "23"}, {"text", "25"}, {"json", "114"}, {"numeric", "1700"}} {
-			row(t.name, t.oid)
-		}
+		add(dPtrBool, dPtrOIDBool)
+		add(dPtrInt8, dPtrOIDInt8)
+		add(dPtrInt4, dPtrOIDInt4)
+		add(dPtrText, dPtrOIDText)
+		add(dPtrJSON, dPtrJSONOID)
+		add(dPtrNumeric, dPtrOIDNumeric)
 	case "JDBC type cache":
-		for _, t := range []struct{ name, oid string }{{"bool", "16"}, {"int8", "20"}, {"int4", "23"}, {"text", "25"}, {"json", "114"}, {"numeric", "1700"}} {
-			row("f", "b", t.name, t.oid)
-		}
+		add(dPtrFalse, dPtrB, dPtrBool, dPtrOIDBool)
+		add(dPtrFalse, dPtrB, dPtrInt8, dPtrOIDInt8)
+		add(dPtrFalse, dPtrB, dPtrInt4, dPtrOIDInt4)
+		add(dPtrFalse, dPtrB, dPtrText, dPtrOIDText)
+		add(dPtrFalse, dPtrB, dPtrJSON, dPtrJSONOID)
+		add(dPtrFalse, dPtrB, dPtrNumeric, dPtrOIDNumeric)
 	case "JDBC version columns":
 		// There is no xmin/MVCC system column. No such PostgreSQL type is
 		// exported by this catalog; returning a synthetic xid would make JDBC

@@ -34,10 +34,91 @@ var golandIncrementalQueriesJSON string
 var golandAuxQueriesJSON string
 
 type discoveryShape struct {
-	Name    string
-	SQL     string
-	Columns []string
-	tokens  []string
+	Name       string
+	SQL        string
+	Columns    []string
+	tokens     []string
+	resultCols []column
+	colIndex   map[string]int
+	uniqueOnly bool
+}
+
+var (
+	dPtrEmpty        = strPtr("")
+	dPtrZero         = strPtr("0")
+	dPtrNegOne       = strPtr("-1")
+	dPtrOne          = strPtr("1")
+	dPtrThree        = strPtr("3")
+	dPtrFour         = strPtr("4")
+	dPtrTrue         = strPtr("t")
+	dPtrFalse        = strPtr("f")
+	dPtrPublic       = strPtr("public")
+	dPtrPublicArray  = strPtr("{public}")
+	dPtrTable        = strPtr("TABLE")
+	dPtrRelKindR     = strPtr("r")
+	dPtrPersistenceP = strPtr("p")
+	dPtrIndexTypeI   = strPtr("i")
+	dPtrOnActionA    = strPtr("a")
+	dPtrMatchTypeS   = strPtr("s")
+	dPtrB            = strPtr("b")
+	dPtrUTC          = strPtr("UTC")
+	dPtrExact        = strPtr("exact")
+	dPtrJSON         = strPtr("json")
+	dPtrJSONOID      = strPtr("114")
+	dPtrSchemaOID    = strPtr("2200")
+	dPtrAMID         = strPtr("9000")
+	dPtrBool         = strPtr("bool")
+	dPtrInt8         = strPtr("int8")
+	dPtrInt4         = strPtr("int4")
+	dPtrText         = strPtr("text")
+	dPtrNumeric      = strPtr("numeric")
+	dPtrOIDBool      = strPtr("16")
+	dPtrOIDInt8      = strPtr("20")
+	dPtrOIDInt4      = strPtr("23")
+	dPtrOIDText      = strPtr("25")
+	dPtrOIDNumeric   = strPtr("1700")
+	dPtrSmallInts    = func() [65]*string {
+		var a [65]*string
+		for i := range a {
+			a[i] = strPtr(strconv.Itoa(i))
+		}
+		return a
+	}()
+	dPtrBracedInts = func() [65]*string {
+		var a [65]*string
+		for i := range a {
+			a[i] = strPtr("{" + strconv.Itoa(i) + "}")
+		}
+		return a
+	}()
+)
+
+func dSmallIntPtr(n int) *string {
+	if n >= 0 && n < len(dPtrSmallInts) {
+		return dPtrSmallInts[n]
+	}
+	return strPtr(strconv.Itoa(n))
+}
+
+func dBracedIntPtr(n int) *string {
+	if n >= 0 && n < len(dPtrBracedInts) {
+		return dPtrBracedInts[n]
+	}
+	return strPtr("{" + strconv.Itoa(n) + "}")
+}
+
+func dBoolPtr(b bool) *string {
+	if b {
+		return dPtrTrue
+	}
+	return dPtrFalse
+}
+
+func (s *discoveryShape) slot(name string) int {
+	if idx, ok := s.colIndex[name]; ok {
+		return idx
+	}
+	return -1
 }
 
 type discoveryQuery struct {
@@ -68,6 +149,15 @@ var discoveryShapes = func() []discoveryShape {
 	shapes = append(shapes, aux...)
 	for i := range shapes {
 		shapes[i].tokens, _ = discoveryTokens(shapes[i].SQL, nil)
+		shapes[i].resultCols = buildDiscoveryResultColumns(&shapes[i])
+		idx := make(map[string]int, len(shapes[i].resultCols))
+		for ci, c := range shapes[i].resultCols {
+			idx[c.name] = ci
+		}
+		shapes[i].colIndex = idx
+		if strings.HasPrefix(shapes[i].Name, "JDBC ") {
+			shapes[i].uniqueOnly = strings.Contains(strings.Join(shapes[i].tokens, " "), "and i . indisunique")
+		}
 	}
 	return shapes
 }()
@@ -144,32 +234,24 @@ func discoveryTokens(sql string, check func() error) ([]string, error) {
 			out = append(out, sql[start:i])
 			continue
 		}
-		marker := ""
-		for _, m := range []string{":schema_name", ":table_name", ":table_pattern", ":column_pattern", ":state"} {
-			if strings.HasPrefix(sql[i:], m) {
-				marker = m
-				break
+		if c == ':' {
+			marker := ""
+			for _, m := range [...]string{":schema_name", ":table_name", ":table_pattern", ":column_pattern", ":state", ":[*f_names]", ":[*schema_ids]", ":schema_id"} {
+				if strings.HasPrefix(sql[i:], m) {
+					marker = m
+					break
+				}
 			}
-		}
-		if marker != "" {
-			out = append(out, marker)
-			i += len(marker)
-			continue
-		}
-		if strings.HasPrefix(sql[i:], ":[*f_names]") {
-			out = append(out, ":[*f_names]")
-			i += len(":[*f_names]")
-			continue
-		}
-		if strings.HasPrefix(sql[i:], ":[*schema_ids]") {
-			out = append(out, ":[*schema_ids]")
-			i += len(":[*schema_ids]")
-			continue
-		}
-		if strings.HasPrefix(sql[i:], ":schema_id") {
-			out = append(out, ":schema_id")
-			i += len(":schema_id")
-			continue
+			if marker != "" {
+				out = append(out, marker)
+				i += len(marker)
+				continue
+			}
+			if strings.HasPrefix(sql[i:], "::") {
+				out = append(out, "::")
+				i += 2
+				continue
+			}
 		}
 		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= '0' && c <= '9' {
 			i++
@@ -177,11 +259,6 @@ func discoveryTokens(sql string, check func() error) ([]string, error) {
 				i++
 			}
 			out = append(out, toLowerASCIIIfNeeded(sql[start:i]))
-			continue
-		}
-		if strings.HasPrefix(sql[i:], "::") {
-			out = append(out, "::")
-			i += 2
 			continue
 		}
 		out = append(out, sql[i:i+1])
@@ -407,7 +484,10 @@ func (s *session) executeDiscovery(q *discoveryQuery, args []any) (*fixedResult,
 			return nil, newError(sqlstateProgramLimitExceeded, "catalog identity budget exhausted")
 		}
 		oids[t.Name] = oid
-		for _, idx := range append([]sqldriver.IndexInfo{{Name: t.Name + "_pkey"}}, t.Indexes...) {
+		if s.server.discoveryOID("index\x00"+t.Name+"\x00"+t.Name+"_pkey") == 0 {
+			return nil, newError(sqlstateProgramLimitExceeded, "catalog identity budget exhausted")
+		}
+		for _, idx := range t.Indexes {
 			if s.server.discoveryOID("index\x00"+t.Name+"\x00"+idx.Name) == 0 {
 				return nil, newError(sqlstateProgramLimitExceeded, "catalog identity budget exhausted")
 			}
@@ -495,7 +575,60 @@ func discoveryColumns(t *sqldriver.TableInfo) []sqldriver.ColumnInfo {
 	return append(cols, sqldriver.ColumnInfo{Path: "/$doc", Required: true})
 }
 
+// discoveryColumnsVisit iterates a table's declared columns, synthetic primary
+// key (if absent from declared columns), and trailing /$doc pseudo-column with
+// zero slice allocation.
+func discoveryColumnsVisit(t *sqldriver.TableInfo, fn func(pos int, path string, required bool, types sqlast.JSONType)) {
+	foundPK := false
+	pos := 1
+	for i := range t.Columns {
+		c := t.Columns[i]
+		if c.Path == t.PrimaryKey {
+			foundPK = true
+		}
+		fn(pos, c.Path, c.Required, c.Types)
+		pos++
+	}
+	if !foundPK && t.PrimaryKey != "" {
+		fn(pos, t.PrimaryKey, true, 0)
+		pos++
+	}
+	fn(pos, "/$doc", true, 0)
+}
+
+func discoveryColumnPosition(t *sqldriver.TableInfo, path string) int {
+	pos := 1
+	foundPK := false
+	for i := range t.Columns {
+		cp := t.Columns[i].Path
+		if cp == path {
+			return pos
+		}
+		if cp == t.PrimaryKey {
+			foundPK = true
+		}
+		pos++
+	}
+	if !foundPK && t.PrimaryKey != "" {
+		if path == t.PrimaryKey {
+			return pos
+		}
+		pos++
+	}
+	if path == "/$doc" {
+		return pos
+	}
+	return 0
+}
+
 func discoveryResultColumns(shape *discoveryShape) []column {
+	if shape.resultCols != nil {
+		return shape.resultCols
+	}
+	return buildDiscoveryResultColumns(shape)
+}
+
+func buildDiscoveryResultColumns(shape *discoveryShape) []column {
 	cols := textCols(shape.Columns...)
 	if shape.Name == "GoLand search path" {
 		cols[1].typ = columnType{oid: 1009, size: -1}
@@ -520,120 +653,331 @@ func discoveryResultColumns(shape *discoveryShape) []column {
 
 func (s *session) answerDiscovery(shape *discoveryShape, f discoveryFilter, a *catalogAnswer) (*fixedResult, error) {
 	cols := discoveryResultColumns(shape)
+	ncols := len(cols)
 	var rows [][]*string
 	var buildErr error
-	var bytes int64
-	add := func(values map[string]string) {
+	var totalBytes int64
+	addRow := func(row []*string) bool {
 		if buildErr != nil {
-			return
+			return false
 		}
 		if err := s.cancellationError(); err != nil {
 			buildErr = err
-			return
+			return false
 		}
-		charge := int64(24 + len(cols)*16)
-		for _, v := range values {
-			charge += int64(len(v))
-		}
-		if (s.server.opts.MaxResultRows >= 0 && len(rows) >= s.server.opts.MaxResultRows) || (s.server.opts.MaxResultBytes >= 0 && charge > s.server.opts.MaxResultBytes-bytes) {
-			buildErr = newError(sqlstateProgramLimitExceeded, "catalog discovery exceeds its result budget")
-			return
-		}
-		bytes += charge
-		row := make([]*string, len(cols))
-		for i, c := range cols {
-			if v, ok := values[c.name]; ok {
-				row[i] = strPtr(v)
+		charge := int64(24 + ncols*16)
+		for _, v := range row {
+			if v != nil {
+				charge += int64(len(*v))
 			}
 		}
+		if (s.server.opts.MaxResultRows >= 0 && len(rows) >= s.server.opts.MaxResultRows) || (s.server.opts.MaxResultBytes >= 0 && charge > s.server.opts.MaxResultBytes-totalBytes) {
+			buildErr = newError(sqlstateProgramLimitExceeded, "catalog discovery exceeds its result budget")
+			return false
+		}
+		totalBytes += charge
 		rows = append(rows, row)
+		return true
 	}
+	set := func(row []*string, slot int, val *string) {
+		if slot >= 0 {
+			row[slot] = val
+		}
+	}
+	newRow := func() []*string { return make([]*string, ncols) }
+	ownerPtr := strPtr(a.user)
+	dbPtr := strPtr(a.database)
+
 	switch shape.Name {
 	case "GoLand search path":
-		add(map[string]string{"a": a.database, "b": "{public}"})
+		r := newRow()
+		set(r, shape.slot("a"), dbPtr)
+		set(r, shape.slot("b"), dPtrPublicArray)
+		addRow(r)
 	case "ServerStartupTime":
-		add(map[string]string{"startup_time": strconv.FormatInt((s.server.started.UnixMilli()+500)/1000, 10)})
+		r := newRow()
+		set(r, shape.slot("startup_time"), strPtr(strconv.FormatInt((s.server.started.UnixMilli()+500)/1000, 10)))
+		addRow(r)
 	case "IsSuperUser":
-		add(map[string]string{"usesuper": "f"})
+		r := newRow()
+		set(r, shape.slot("usesuper"), dPtrFalse)
+		addRow(r)
 	case "ListDatabases":
-		add(map[string]string{"id": "1", "name": a.database, "is_template": "f", "allow_connections": "t", "owner": a.user})
+		r := newRow()
+		set(r, shape.slot("id"), dPtrOne)
+		set(r, shape.slot("name"), dbPtr)
+		set(r, shape.slot("is_template"), dPtrFalse)
+		set(r, shape.slot("allow_connections"), dPtrTrue)
+		set(r, shape.slot("owner"), ownerPtr)
+		addRow(r)
 	case "ListSchemas":
-		add(map[string]string{"id": "2200", "name": "public", "owner": a.user})
+		r := newRow()
+		set(r, shape.slot("id"), dPtrSchemaOID)
+		set(r, shape.slot("name"), dPtrPublic)
+		set(r, shape.slot("owner"), ownerPtr)
+		addRow(r)
 	case "StateNumber", "CurrentXid":
-		add(nil)
+		addRow(newRow())
 	case "RetrieveTimeZones":
-		add(map[string]string{"name": "UTC", "is_dst": "f"})
+		r := newRow()
+		set(r, shape.slot("name"), dPtrUTC)
+		set(r, shape.slot("is_dst"), dPtrFalse)
+		addRow(r)
 	case "RetrieveAccessMethods":
-		add(map[string]string{"access_method_id": "9000", "access_method_name": "exact", "access_method_type": "i"})
+		r := newRow()
+		set(r, shape.slot("access_method_id"), dPtrAMID)
+		set(r, shape.slot("access_method_name"), dPtrExact)
+		set(r, shape.slot("access_method_type"), dPtrIndexTypeI)
+		addRow(r)
 	case "RetrieveExistentAccessMethods":
-		add(map[string]string{"oid": "9000"})
-	case "RetrieveExistentTables", "RetrieveTables", "L1_ListAllExistentObjects", "L1_ListAllMajorNames", "RetrieveColumns", "L1_RetrieveColumnNames", "RetrieveExistentIndices", "RetrieveIndices", "RetrieveIndexColumns", "RetrieveExistentConstraints", "RetrieveConstraints":
+		r := newRow()
+		set(r, shape.slot("oid"), dPtrAMID)
+		addRow(r)
+	case "RetrieveExistentTables":
+		sOID := shape.slot("oid")
+		rows = make([][]*string, 0, len(a.tables))
 		for ti := range a.tables {
 			t := &a.tables[ti]
 			if !f.includes(t.Name) {
 				continue
 			}
 			oid, _ := a.oidByName(t.Name)
-			id := strconv.FormatUint(uint64(oid), 10)
+			r := newRow()
+			set(r, sOID, strPtr(strconv.FormatUint(uint64(oid), 10)))
+			if !addRow(r) {
+				break
+			}
+		}
+	case "RetrieveTables":
+		sKind := shape.slot("table_kind")
+		sName := shape.slot("table_name")
+		sID := shape.slot("table_id")
+		sWithOIDs := shape.slot("table_with_oids")
+		sTS := shape.slot("tablespace_id")
+		sPers := shape.slot("persistence")
+		sPart := shape.slot("is_partition")
+		sAM := shape.slot("am_id")
+		sOwner := shape.slot("owner")
+		rows = make([][]*string, 0, len(a.tables))
+		for ti := range a.tables {
+			t := &a.tables[ti]
+			if !f.includes(t.Name) {
+				continue
+			}
+			oid, _ := a.oidByName(t.Name)
+			r := newRow()
+			set(r, sKind, dPtrRelKindR)
+			set(r, sName, strPtr(t.Name))
+			set(r, sID, strPtr(strconv.FormatUint(uint64(oid), 10)))
+			set(r, sWithOIDs, dPtrFalse)
+			set(r, sTS, dPtrZero)
+			set(r, sPers, dPtrPersistenceP)
+			set(r, sPart, dPtrFalse)
+			set(r, sAM, dPtrZero)
+			set(r, sOwner, ownerPtr)
+			if !addRow(r) {
+				break
+			}
+		}
+	case "L1_ListAllExistentObjects", "L1_ListAllMajorNames":
+		sOID := shape.slot("oid")
+		sSchema := shape.slot("schemaid")
+		sKind := shape.slot("kind")
+		sName := shape.slot("name")
+		rows = make([][]*string, 0, len(a.tables))
+		for ti := range a.tables {
+			t := &a.tables[ti]
+			if !f.includes(t.Name) {
+				continue
+			}
+			oid, _ := a.oidByName(t.Name)
+			r := newRow()
+			set(r, sOID, strPtr(strconv.FormatUint(uint64(oid), 10)))
+			set(r, sSchema, dPtrSchemaOID)
+			set(r, sKind, dPtrRelKindR)
+			set(r, sName, strPtr(t.Name))
+			if !addRow(r) {
+				break
+			}
+		}
+	case "RetrieveColumns", "L1_RetrieveColumnNames":
+		sTableID := shape.slot("table_id")
+		sColPos := shape.slot("column_position")
+		sColName := shape.slot("column_name")
+		sTypeMod := shape.slot("type_mod")
+		sDims := shape.slot("dimensions_number")
+		sTypeSpec := shape.slot("type_spec")
+		sTypeID := shape.slot("type_id")
+		sMandatory := shape.slot("mandatory")
+		sInherited := shape.slot("column_is_inherited")
+		sDropped := shape.slot("column_is_dropped")
+		sIdent := shape.slot("identity_kind")
+		sGen := shape.slot("generated")
+		sSchema := shape.slot("schemaid")
+		sMajor := shape.slot("majoroid")
+		sKind := shape.slot("kind")
+		sPos := shape.slot("position")
+		sName := shape.slot("name")
+		for ti := range a.tables {
+			t := &a.tables[ti]
+			if !f.includes(t.Name) {
+				continue
+			}
+			oid, _ := a.oidByName(t.Name)
+			idPtr := strPtr(strconv.FormatUint(uint64(oid), 10))
+			discoveryColumnsVisit(t, func(pos int, path string, required bool, types sqlast.JSONType) {
+				if buildErr != nil {
+					return
+				}
+				posPtr := dSmallIntPtr(pos)
+				namePtr := strPtr(pointerDisplayName(path))
+				r := newRow()
+				set(r, sTableID, idPtr)
+				set(r, sColPos, posPtr)
+				set(r, sColName, namePtr)
+				set(r, sTypeMod, dPtrNegOne)
+				set(r, sDims, dPtrZero)
+				set(r, sTypeSpec, dPtrJSON)
+				set(r, sTypeID, dPtrJSONOID)
+				set(r, sMandatory, dBoolPtr(required && types&sqlast.TypeNull == 0))
+				set(r, sInherited, dPtrFalse)
+				set(r, sDropped, dPtrFalse)
+				set(r, sIdent, dPtrEmpty)
+				set(r, sGen, dPtrEmpty)
+				set(r, sSchema, dPtrSchemaOID)
+				set(r, sMajor, idPtr)
+				set(r, sKind, dPtrRelKindR)
+				set(r, sPos, posPtr)
+				set(r, sName, namePtr)
+				addRow(r)
+			})
+			if buildErr != nil {
+				break
+			}
+		}
+	case "RetrieveExistentIndices", "RetrieveIndices", "RetrieveIndexColumns", "RetrieveExistentConstraints", "RetrieveConstraints":
+		sIdxRelID := shape.slot("indexrelid")
+		sTableID := shape.slot("table_id")
+		sTableKind := shape.slot("table_kind")
+		sIdxName := shape.slot("index_name")
+		sIdxID := shape.slot("index_id")
+		sUnique := shape.slot("is_unique")
+		sPrimary := shape.slot("is_primary")
+		sNulls := shape.slot("nulls_not_distinct")
+		sTS := shape.slot("tablespace_id")
+		sAM := shape.slot("access_method_id")
+		sColIdx := shape.slot("col_idx")
+		sInKey := shape.slot("in_key")
+		sColPos := shape.slot("column_position")
+		sColOpts := shape.slot("column_options")
+		sCanOrder := shape.slot("can_order")
+		sOID := shape.slot("oid")
+		sConID := shape.slot("con_id")
+		sConName := shape.slot("con_name")
+		sConKind := shape.slot("con_kind")
+		sConCols := shape.slot("con_columns")
+		sRefTable := shape.slot("ref_table_id")
+		sDefer := shape.slot("is_deferrable")
+		sInitDef := shape.slot("is_init_deferred")
+		sNotEnf := shape.slot("is_not_enforced")
+		sNotVal := shape.slot("is_not_validated")
+		sPeriod := shape.slot("is_defined_with_period")
+		sNoInh := shape.slot("no_inherit")
+		sOnUpd := shape.slot("on_update")
+		sOnDel := shape.slot("on_delete")
+		sMatch := shape.slot("match_type")
+		emitIndex := func(t *sqldriver.TableInfo, idPtr *string, name string, paths []string, unique, primary bool) {
+			if buildErr != nil {
+				return
+			}
+			indexIDPtr := strPtr(strconv.FormatUint(uint64(s.server.discoveryOID("index\x00"+t.Name+"\x00"+name)), 10))
 			switch shape.Name {
-			case "RetrieveExistentTables":
-				add(map[string]string{"oid": id})
-			case "RetrieveTables":
-				add(map[string]string{"table_kind": "r", "table_name": t.Name, "table_id": id, "table_with_oids": "f", "tablespace_id": "0", "persistence": "p", "is_partition": "f", "am_id": "0", "owner": a.user})
-			case "L1_ListAllExistentObjects", "L1_ListAllMajorNames":
-				add(map[string]string{"oid": id, "schemaid": "2200", "kind": "r", "name": t.Name})
-			case "RetrieveColumns", "L1_RetrieveColumnNames":
-				for i, c := range discoveryColumns(t) {
-					pos := strconv.Itoa(i + 1)
-					mandatory := "f"
-					if c.Required && c.Types&sqlast.TypeNull == 0 {
-						mandatory = "t"
-					}
-					add(map[string]string{"table_id": id, "column_position": pos, "column_name": pointerDisplayName(c.Path), "type_mod": "-1", "dimensions_number": "0", "type_spec": "json", "type_id": "114", "mandatory": mandatory, "column_is_inherited": "f", "column_is_dropped": "f", "identity_kind": "", "generated": "", "schemaid": "2200", "majoroid": id, "kind": "r", "position": pos, "name": pointerDisplayName(c.Path)})
-				}
-			default:
-				indices := append([]sqldriver.IndexInfo{{Name: t.Name + "_pkey", Paths: []string{t.PrimaryKey}, Unique: true}}, t.Indexes...)
-				for ii, index := range indices {
-					// The table's reserved block separates index/constraint identities.
-					indexID := strconv.FormatUint(uint64(s.server.discoveryOID("index\x00"+t.Name+"\x00"+index.Name)), 10)
-					primary := "f"
-					if ii == 0 {
-						primary = "t"
-					}
-					switch shape.Name {
-					case "RetrieveExistentIndices":
-						add(map[string]string{"indexrelid": indexID})
-					case "RetrieveIndices":
-						unique := "f"
-						if index.Unique {
-							unique = "t"
-						}
-						add(map[string]string{"table_id": id, "table_kind": "r", "index_name": index.Name, "index_id": indexID, "is_unique": unique, "is_primary": primary, "nulls_not_distinct": "f", "tablespace_id": "0", "access_method_id": "9000"})
-					case "RetrieveIndexColumns":
-						for k, path := range index.Paths {
-							for ci, c := range discoveryColumns(t) {
-								if c.Path == path {
-									add(map[string]string{"index_id": indexID, "col_idx": strconv.Itoa(k + 1), "in_key": "t", "column_position": strconv.Itoa(ci + 1), "column_options": "0", "can_order": "f"})
-									break
-								}
-							}
-						}
-					case "RetrieveExistentConstraints":
-						if ii == 0 {
-							add(map[string]string{"oid": indexID})
-						}
-					case "RetrieveConstraints":
-						if ii == 0 {
-							pos := 0
-							for ci, c := range discoveryColumns(t) {
-								if c.Path == t.PrimaryKey {
-									pos = ci + 1
-								}
-							}
-							add(map[string]string{"table_id": id, "table_kind": "r", "con_id": indexID, "con_name": index.Name, "con_kind": "p", "con_columns": "{" + strconv.Itoa(pos) + "}", "index_id": indexID, "ref_table_id": "0", "is_deferrable": "f", "is_init_deferred": "f", "is_not_enforced": "f", "is_not_validated": "f", "is_defined_with_period": "f", "no_inherit": "t", "on_update": "a", "on_delete": "a", "match_type": "s"})
+			case "RetrieveExistentIndices":
+				r := newRow()
+				set(r, sIdxRelID, indexIDPtr)
+				addRow(r)
+			case "RetrieveIndices":
+				r := newRow()
+				set(r, sTableID, idPtr)
+				set(r, sTableKind, dPtrRelKindR)
+				set(r, sIdxName, strPtr(name))
+				set(r, sIdxID, indexIDPtr)
+				set(r, sUnique, dBoolPtr(unique))
+				set(r, sPrimary, dBoolPtr(primary))
+				set(r, sNulls, dPtrFalse)
+				set(r, sTS, dPtrZero)
+				set(r, sAM, dPtrAMID)
+				addRow(r)
+			case "RetrieveIndexColumns":
+				for k, path := range paths {
+					if pos := discoveryColumnPosition(t, path); pos > 0 {
+						r := newRow()
+						set(r, sIdxID, indexIDPtr)
+						set(r, sColIdx, dSmallIntPtr(k+1))
+						set(r, sInKey, dPtrTrue)
+						set(r, sColPos, dSmallIntPtr(pos))
+						set(r, sColOpts, dPtrZero)
+						set(r, sCanOrder, dPtrFalse)
+						if !addRow(r) {
+							return
 						}
 					}
 				}
+			case "RetrieveExistentConstraints":
+				if primary {
+					r := newRow()
+					set(r, sOID, indexIDPtr)
+					addRow(r)
+				}
+			case "RetrieveConstraints":
+				if primary {
+					pos := discoveryColumnPosition(t, t.PrimaryKey)
+					r := newRow()
+					set(r, sTableID, idPtr)
+					set(r, sTableKind, dPtrRelKindR)
+					set(r, sConID, indexIDPtr)
+					set(r, sConName, strPtr(name))
+					set(r, sConKind, dPtrPersistenceP)
+					set(r, sConCols, dBracedIntPtr(pos))
+					set(r, sIdxID, indexIDPtr)
+					set(r, sRefTable, dPtrZero)
+					set(r, sDefer, dPtrFalse)
+					set(r, sInitDef, dPtrFalse)
+					set(r, sNotEnf, dPtrFalse)
+					set(r, sNotVal, dPtrFalse)
+					set(r, sPeriod, dPtrFalse)
+					set(r, sNoInh, dPtrTrue)
+					set(r, sOnUpd, dPtrOnActionA)
+					set(r, sOnDel, dPtrOnActionA)
+					set(r, sMatch, dPtrMatchTypeS)
+					addRow(r)
+				}
+			}
+		}
+		var pkPath [1]string
+		for ti := range a.tables {
+			t := &a.tables[ti]
+			if !f.includes(t.Name) {
+				continue
+			}
+			oid, _ := a.oidByName(t.Name)
+			idPtr := strPtr(strconv.FormatUint(uint64(oid), 10))
+			pkPath[0] = t.PrimaryKey
+			emitIndex(t, idPtr, t.Name+"_pkey", pkPath[:], true, true)
+			if buildErr != nil {
+				break
+			}
+			if shape.Name != "RetrieveExistentConstraints" && shape.Name != "RetrieveConstraints" {
+				for ii := range t.Indexes {
+					idx := &t.Indexes[ii]
+					emitIndex(t, idPtr, idx.Name, idx.Paths, idx.Unique, false)
+					if buildErr != nil {
+						break
+					}
+				}
+			}
+			if buildErr != nil {
+				break
 			}
 		}
 		// All other recognized requests describe object classes VibeDB does not

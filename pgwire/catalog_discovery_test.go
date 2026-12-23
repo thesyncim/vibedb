@@ -295,3 +295,61 @@ func TestGoLandPreparedSchemaDiscovery(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkDiscoveryCatalog(b *testing.B) {
+	const tableCount = 32
+	tables := make([]sqldriver.TableInfo, tableCount)
+	oids := make(map[string]uint32, tableCount)
+	srv := &Server{opts: Options{MaxResultRows: -1, MaxResultBytes: -1}}
+	for i := range tables {
+		name := fmt.Sprintf("tbl_%02d", i)
+		oids[name] = uint32(16384 + i)
+		srv.discoveryOID(name)
+		srv.discoveryOID("index\x00" + name + "\x00" + name + "_pkey")
+		idxName := fmt.Sprintf("idx_%02d_email", i)
+		srv.discoveryOID("index\x00" + name + "\x00" + idxName)
+		tables[i] = sqldriver.TableInfo{
+			Name:       name,
+			PrimaryKey: "/id",
+			Columns: []sqldriver.ColumnInfo{
+				{Path: "/id", Required: true, Types: sqlast.TypeInteger},
+				{Path: "/email", Required: true, Types: sqlast.TypeString},
+				{Path: "/tier", Required: false, Types: sqlast.TypeString | sqlast.TypeNull},
+				{Path: "/score", Required: false, Types: sqlast.TypeInteger | sqlast.TypeNull},
+			},
+			Indexes: []sqldriver.IndexInfo{
+				{Name: idxName, Paths: []string{"/email"}, Unique: true},
+			},
+		}
+	}
+	s := session{server: srv, database: "vibedb", user: "vibedb"}
+	a := catalogAnswer{database: "vibedb", user: "vibedb", tables: tables, oidMap: oids}
+
+	for _, name := range []string{"RetrieveTables", "RetrieveColumns", "RetrieveIndices", "RetrieveIndexColumns", "RetrieveConstraints", "JDBC columns documents", "JDBC indexes"} {
+		var shape *discoveryShape
+		for i := range discoveryShapes {
+			if discoveryShapes[i].Name == name {
+				shape = &discoveryShapes[i]
+				break
+			}
+		}
+		if shape == nil {
+			b.Fatalf("missing shape %q", name)
+		}
+		b.Run(strings.ReplaceAll(name, " ", "_"), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var err error
+				if strings.HasPrefix(name, "JDBC ") {
+					_, err = s.answerJDBCDiscovery(shape, discoveryFilter{}, &a, nil)
+				} else {
+					_, err = s.answerDiscovery(shape, discoveryFilter{}, &a)
+				}
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
