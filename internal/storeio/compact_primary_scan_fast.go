@@ -61,30 +61,40 @@ func contiguousAlphabetBase(alpha []byte) uint16 {
 	return uint16(base) + 1
 }
 
+// compactDateYearPrefix packs "\"YYYY" in bytes 0..4 (bytes 5..7 zero) for
+// years 1900..2103 so writeCompactDate12Fast writes all 12 bytes in two stores
+// and fits cleanly inside Go's inlining budget.
+var compactDateYearPrefix = func() (out [204]uint64) {
+	for i := range len(out) {
+		y := 1900 + i
+		out[i] = uint64('"') |
+			uint64('0'+y/1000)<<8 |
+			uint64('0'+(y/100)%10)<<16 |
+			uint64('0'+(y/10)%10)<<24 |
+			uint64('0'+y%10)<<32
+	}
+	return
+}()
+
 // writeCompactDate12Fast writes exact 12 bytes "\"YYYY-MM-DD\"" into dst[:12].
 func writeCompactDate12Fast(dst []byte, ordinal int32) {
 	_ = dst[11]
-	if ordinal >= 694020 && ordinal < 767009 {
-		// 1900-03-01..2099-12-31 has an exact 1461-day 4-year cycle (2000 is leap)
-		// and century in {19, 20}. 2939745 == floor(2^32 / 1461) + 1 is exact.
+	if uint32(ordinal-694020) < 767009-694020 {
+		// 1900-03-01..2099-12-31 has an exact 1461-day 4-year cycle (2000 is leap).
+		// 2939745 == floor(2^32 / 1461) + 1 is exact across this range.
 		d := uint64(ordinal - 694020)
 		cycle := (d * 2939745) >> 32
 		packed := compactDateTail6[d-cycle*1461]
-		year := uint(1900 + cycle*4 + (packed >> 56))
-		cent := uint(19)
-		suf := year - 1900
-		if year >= 2000 {
-			cent = 20
-			suf = year - 2000
-		}
-		dst[0] = '"'
-		binary.LittleEndian.PutUint16(dst[1:], canonicalDecimalPairU16[cent])
-		binary.LittleEndian.PutUint16(dst[3:], canonicalDecimalPairU16[suf])
-		binary.LittleEndian.PutUint32(dst[5:], uint32(packed))
-		binary.LittleEndian.PutUint16(dst[9:], uint16(packed>>32))
-		dst[11] = '"'
+		yr := compactDateYearPrefix[cycle*4+(packed>>56)]
+		binary.LittleEndian.PutUint64(dst, yr|packed<<40)
+		binary.LittleEndian.PutUint32(dst[8:], uint32(packed>>24))
 		return
 	}
+	writeCompactDate12Slow(dst, ordinal)
+}
+
+func writeCompactDate12Slow(dst []byte, ordinal int32) {
+	_ = dst[11]
 	z := int(ordinal) - 60
 	var era int
 	var day uint
@@ -138,20 +148,17 @@ func writeCanonicalUint9Fast(dst []byte, v uint64) int {
 }
 
 func writeCanonicalIntFast(dst []byte, v int64) int {
-	if v >= 0 {
-		if v < 1_000_000 {
-			return writeCanonicalUint6Fast(dst, uint64(v))
-		}
-		return writeCanonicalIntSlow(dst, v)
-	}
-	if v > -1_000_000 {
-		dst[0] = '-'
-		return 1 + writeCanonicalUint6Fast(dst[1:], uint64(-v))
+	if uint64(v) < 1_000_000 {
+		return writeCanonicalUint6Fast(dst, uint64(v))
 	}
 	return writeCanonicalIntSlow(dst, v)
 }
 
 func writeCanonicalIntSlow(dst []byte, v int64) int {
+	if v < 0 && v > -1_000_000 {
+		dst[0] = '-'
+		return 1 + writeCanonicalUint6Fast(dst[1:], uint64(-v))
+	}
 	if v >= 0 {
 		if v < 1_000_000_000 {
 			return writeCanonicalUint9Fast(dst, uint64(v))
@@ -291,10 +298,71 @@ type scanExtStreamState struct {
 }
 
 const (
-	scanSkeletonBytes     = 8 << 10
+	scanSkeletonBytes     = 16 << 10
 	scanSkeletonMaxShapes = compactPrimaryScanShapes
 	scanSkeletonMaxHoles  = compactPrimaryScanHoles
+	scanCompiledMaxShapes = 16
 )
+
+const (
+	cmpOpDict16Exact uint8 = iota + 1
+	cmpOpDict32Exact
+	cmpOpDict64Exact
+	cmpOpDict128Exact
+	cmpOpDict16
+	cmpOpDict32
+	cmpOpDict64
+	cmpOpDict128
+	cmpOpDictVar
+	cmpOpDictRef
+	cmpOpFusedDict16Exact
+	cmpOpFusedDict32Exact
+	cmpOpFusedDict64Exact
+	cmpOpFusedDict128Exact
+	cmpOpFusedDict16
+	cmpOpFusedDict32
+	cmpOpFusedDict64
+	cmpOpFusedDict128
+	cmpOpFOR
+	cmpOpFOR1000
+	cmpOpFORUint6
+	cmpOpDate
+	cmpOpDate1900
+	cmpOpRankAffine
+	cmpOpRankAffinePad8
+	cmpOpPrefixIntLinear
+	cmpOpPrefixIntLinearPad8
+	cmpOpCrossFD16
+	cmpOpCrossFD32
+	cmpOpCrossFD64
+)
+
+type scanCompiledOp struct {
+	kind      uint8
+	width     uint8
+	staticLen uint8
+	staticOff uint16
+	dFirst    uint16
+	dCount    uint16
+	extra     uint16
+	extraOff  uint16
+	mask      uint64
+	base      int64
+	step      int64
+	data      []byte
+	aux       []byte
+}
+
+type scanCompiledPlan struct {
+	safeOrd   int32
+	shapeRows int32
+	tailOff   uint16
+	tailLen   uint16
+	tailByte  byte
+	fastID    uint8
+	opCount   uint8
+	ops       [scanSkeletonMaxHoles]scanCompiledOp
+}
 
 // CompactPrimaryScanFast holds pre-rendered fixed-offset template skeletons,
 // packed dictionary offset+length tables, and extended hole descriptors
@@ -303,31 +371,34 @@ const (
 // it alongside CompactPrimaryScanDecoder and invoke ClearBorrowed before
 // returning it.
 type CompactPrimaryScanFast struct {
-	bucket      BucketID
-	generation  uint64
-	prepared    bool
-	keyArith    bool
-	maxRowBytes int
-	fixedMask   uint64
-	extMask     uint64
-	extDynMask  uint64
-	shapesUsed  uint8
-	opsUsed     uint8
-	extOpsUsed  uint8
-	extSeqUsed  uint8
-	skelLen     [scanSkeletonMaxShapes]uint16
-	skelOff     [scanSkeletonMaxShapes]uint16
-	fixedHoles  [scanSkeletonMaxShapes]uint8
-	extHoles    [scanSkeletonMaxShapes]uint8
-	extRefNeed  [scanSkeletonMaxShapes]uint16
-	shapeSeen   [compactPrimaryScanShapes]uint8
-	dictOL      [compactPrimaryScanDictionaryBounds]uint32
-	refInt      [vccMaxRefHoles]int64
-	refDict     [vccMaxRefHoles]uint32
-	skelBuf     [scanSkeletonBytes]byte
-	fixedOps    [scanSkeletonMaxShapes * scanSkeletonMaxHoles]scanSkeletonHole
-	extOps      [scanSkeletonMaxShapes * scanSkeletonMaxHoles]scanExtHole
-	extState    [compactPrimaryScanStreams]scanExtStreamState
+	bucket          BucketID
+	generation      uint64
+	prepared        bool
+	keyArith        bool
+	maxRowBytes     int
+	fixedMask       uint64
+	extMask         uint64
+	extDynMask      uint64
+	extCompiledMask uint16
+	shapesUsed      uint8
+	compiledUsed    uint8
+	opsUsed         uint8
+	extOpsUsed      uint8
+	extSeqUsed      uint8
+	skelLen         [scanSkeletonMaxShapes]uint16
+	skelOff         [scanSkeletonMaxShapes]uint16
+	fixedHoles      [scanSkeletonMaxShapes]uint8
+	extHoles        [scanSkeletonMaxShapes]uint8
+	extRefNeed      [scanSkeletonMaxShapes]uint16
+	shapeSeen       [compactPrimaryScanShapes]uint8
+	dictOL          [compactPrimaryScanDictionaryBounds]uint32
+	refInt          [vccMaxRefHoles]int64
+	refDict         [vccMaxRefHoles]uint32
+	skelBuf         [scanSkeletonBytes]byte
+	fixedOps        [scanSkeletonMaxShapes * scanSkeletonMaxHoles]scanSkeletonHole
+	extOps          [scanSkeletonMaxShapes * scanSkeletonMaxHoles]scanExtHole
+	extState        [compactPrimaryScanStreams]scanExtStreamState
+	extCompiled     [scanCompiledMaxShapes]scanCompiledPlan
 }
 
 // ClearBorrowed drops all borrowed slice views into a leaf page lease and
@@ -341,7 +412,12 @@ func (f *CompactPrimaryScanFast) ClearBorrowed() {
 	f.fixedMask = 0
 	f.extMask = 0
 	f.extDynMask = 0
+	f.extCompiledMask = 0
 	f.maxRowBytes = 0
+	if f.compiledUsed != 0 {
+		clear(f.extCompiled[:f.compiledUsed])
+		f.compiledUsed = 0
+	}
 	if f.opsUsed != 0 {
 		clear(f.fixedOps[:f.opsUsed])
 		f.opsUsed = 0
@@ -374,6 +450,7 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 	f.fixedMask = 0
 	f.extMask = 0
 	f.extDynMask = 0
+	f.extCompiledMask = 0
 	f.maxRowBytes = 0
 	if f.extSeqUsed != 0 {
 		clear(f.extState[:f.extSeqUsed])
@@ -752,6 +829,23 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 							fdPackOff = uint16(base)
 							skelUsed = base + sv.dictCount*32
 						}
+					} else if maxStaticEntry <= 63 && sv.dictCount <= 64 {
+						needPack := sv.dictCount*64 + 1
+						if skelUsed+needPack <= len(f.skelBuf) && skelUsed >= pos {
+							base := skelUsed
+							prevD := 0
+							for id := range sv.dictCount {
+								curEnd := int(binary.LittleEndian.Uint16(sv.dictDir[id*2:]))
+								p := base + id*64
+								el := copy(f.skelBuf[p+1:p+64], static)
+								el += copy(f.skelBuf[p+1+el:p+64], sv.dictData[prevD:curEnd])
+								f.skelBuf[p] = byte(el)
+								prevD = curEnd
+							}
+							fdPackPad = 3
+							fdPackOff = uint16(base)
+							skelUsed = base + sv.dictCount*64
+						}
 					}
 					eOps[h] = scanExtHole{
 						kind: scanExtCrossFD, pad: fdPackPad, width: uint8(mapWidth),
@@ -805,6 +899,8 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 					if sl := int(f.skelLen[s]); sl > maxRow {
 						maxRow = sl
 					}
+				} else if !hasDyn && seqEnd == 0 && s < scanCompiledMaxShapes {
+					skelUsed = f.compileExtShape(d, s, eOps[:holes], tail, refNeed, skelUsed)
 				}
 			}
 			continue
@@ -947,7 +1043,7 @@ func (f *CompactPrimaryScanFast) drainLeaf(
 	kpLen := len(kp)
 	ksLen := len(ks)
 	keyEnd := kpLen + keyDigits + ksLen
-	need := keyEnd + f.maxRowBytes + 32
+	need := keyEnd + f.maxRowBytes + 128
 	if cap(dst) < need {
 		dst = make([]byte, need)
 	}
@@ -961,6 +1057,8 @@ func (f *CompactPrimaryScanFast) drainLeaf(
 	dictOL := f.dictOL[:]
 	dateLimit := int32(compactDaysBeforeYear(10_000))
 	fixedMask := f.fixedMask
+	extCompiledMask := f.extCompiledMask
+	skel := f.skelBuf[:]
 	keyVal := firstKey
 	keyStep := d.keyStep
 	row := startRow
@@ -968,6 +1066,147 @@ func (f *CompactPrimaryScanFast) drainLeaf(
 	fastShape2 := shapeWidth == 2
 	shapeMask := uint64(1<<uint(shapeWidth)) - 1
 	var rankBase [compactPrimaryScanShapes]uint16
+
+	// Hoist constant key prefix and suffix once per leaf; fn receives a
+	// read-only borrowed slice and only out[kpLen:kpLen+keyDigits] varies.
+	switch kpLen {
+	case 0:
+	case 4:
+		binary.LittleEndian.PutUint32(out, binary.LittleEndian.Uint32(kp))
+	case 12:
+		binary.LittleEndian.PutUint64(out, binary.LittleEndian.Uint64(kp))
+		binary.LittleEndian.PutUint32(out[8:], binary.LittleEndian.Uint32(kp[8:]))
+	default:
+		scanCopyFast(out, kp)
+	}
+	if ksLen != 0 {
+		scanCopyFast(out[kpLen+keyDigits:], ks)
+	}
+
+	if singleShape && fixedMask&1 == 0 && extCompiledMask&1 != 0 && limit <= int(d.shapeRows[0]) {
+		plan := &f.extCompiled[0]
+		safeLimit := limit
+		if int(plan.safeOrd) < safeLimit {
+			safeLimit = int(plan.safeOrd)
+		}
+		if keyDigits == 8 {
+			for row+4 <= safeLimit {
+				writeFixedUint8Fast(out[kpLen:], uint32(keyVal))
+				pos, ok := f.emitCompiledRowFast(out, keyEnd, plan, row, row, dictOL, frags, skel)
+				if !ok {
+					break
+				}
+				keyVal += keyStep
+				if err := fn(out[:keyEnd:keyEnd], out[keyEnd:pos]); err != nil {
+					d.keyState.value = keyVal - keyStep
+					d.keyState.next = row + 1
+					d.lastRow = row
+					return out, row + 1, true, err
+				}
+				row++
+
+				writeFixedUint8Fast(out[kpLen:], uint32(keyVal))
+				pos, ok = f.emitCompiledRowFast(out, keyEnd, plan, row, row, dictOL, frags, skel)
+				if !ok {
+					break
+				}
+				keyVal += keyStep
+				if err := fn(out[:keyEnd:keyEnd], out[keyEnd:pos]); err != nil {
+					d.keyState.value = keyVal - keyStep
+					d.keyState.next = row + 1
+					d.lastRow = row
+					return out, row + 1, true, err
+				}
+				row++
+
+				writeFixedUint8Fast(out[kpLen:], uint32(keyVal))
+				pos, ok = f.emitCompiledRowFast(out, keyEnd, plan, row, row, dictOL, frags, skel)
+				if !ok {
+					break
+				}
+				keyVal += keyStep
+				if err := fn(out[:keyEnd:keyEnd], out[keyEnd:pos]); err != nil {
+					d.keyState.value = keyVal - keyStep
+					d.keyState.next = row + 1
+					d.lastRow = row
+					return out, row + 1, true, err
+				}
+				row++
+
+				writeFixedUint8Fast(out[kpLen:], uint32(keyVal))
+				pos, ok = f.emitCompiledRowFast(out, keyEnd, plan, row, row, dictOL, frags, skel)
+				if !ok {
+					break
+				}
+				keyVal += keyStep
+				if err := fn(out[:keyEnd:keyEnd], out[keyEnd:pos]); err != nil {
+					d.keyState.value = keyVal - keyStep
+					d.keyState.next = row + 1
+					d.lastRow = row
+					return out, row + 1, true, err
+				}
+				row++
+			}
+		} else {
+			for row+4 <= safeLimit {
+				writeFixedUint9Fast(out[kpLen:], uint32(keyVal))
+				pos, ok := f.emitCompiledRowFast(out, keyEnd, plan, row, row, dictOL, frags, skel)
+				if !ok {
+					break
+				}
+				keyVal += keyStep
+				if err := fn(out[:keyEnd:keyEnd], out[keyEnd:pos]); err != nil {
+					d.keyState.value = keyVal - keyStep
+					d.keyState.next = row + 1
+					d.lastRow = row
+					return out, row + 1, true, err
+				}
+				row++
+
+				writeFixedUint9Fast(out[kpLen:], uint32(keyVal))
+				pos, ok = f.emitCompiledRowFast(out, keyEnd, plan, row, row, dictOL, frags, skel)
+				if !ok {
+					break
+				}
+				keyVal += keyStep
+				if err := fn(out[:keyEnd:keyEnd], out[keyEnd:pos]); err != nil {
+					d.keyState.value = keyVal - keyStep
+					d.keyState.next = row + 1
+					d.lastRow = row
+					return out, row + 1, true, err
+				}
+				row++
+
+				writeFixedUint9Fast(out[kpLen:], uint32(keyVal))
+				pos, ok = f.emitCompiledRowFast(out, keyEnd, plan, row, row, dictOL, frags, skel)
+				if !ok {
+					break
+				}
+				keyVal += keyStep
+				if err := fn(out[:keyEnd:keyEnd], out[keyEnd:pos]); err != nil {
+					d.keyState.value = keyVal - keyStep
+					d.keyState.next = row + 1
+					d.lastRow = row
+					return out, row + 1, true, err
+				}
+				row++
+
+				writeFixedUint9Fast(out[kpLen:], uint32(keyVal))
+				pos, ok = f.emitCompiledRowFast(out, keyEnd, plan, row, row, dictOL, frags, skel)
+				if !ok {
+					break
+				}
+				keyVal += keyStep
+				if err := fn(out[:keyEnd:keyEnd], out[keyEnd:pos]); err != nil {
+					d.keyState.value = keyVal - keyStep
+					d.keyState.next = row + 1
+					d.lastRow = row
+					return out, row + 1, true, err
+				}
+				row++
+			}
+		}
+	}
 
 	for row < limit {
 		block := row >> 6
@@ -1021,23 +1260,10 @@ func (f *CompactPrimaryScanFast) drainLeaf(
 				return out, row, false, nil
 			}
 
-			switch kpLen {
-			case 0:
-			case 4:
-				binary.LittleEndian.PutUint32(out, binary.LittleEndian.Uint32(kp))
-			case 12:
-				binary.LittleEndian.PutUint64(out, binary.LittleEndian.Uint64(kp))
-				binary.LittleEndian.PutUint32(out[8:], binary.LittleEndian.Uint32(kp[8:]))
-			default:
-				scanCopyFast(out, kp)
-			}
 			if keyDigits == 8 {
 				writeFixedUint8Fast(out[kpLen:], uint32(keyVal))
 			} else {
 				writeFixedUint9Fast(out[kpLen:], uint32(keyVal))
-			}
-			if ksLen != 0 {
-				scanCopyFast(out[kpLen+keyDigits:], ks)
 			}
 
 			var pos int
@@ -1119,6 +1345,32 @@ func (f *CompactPrimaryScanFast) drainLeaf(
 					}
 				}
 				pos = keyEnd + sl
+			} else if shape < scanCompiledMaxShapes && extCompiledMask&(1<<uint(shape)) != 0 {
+				plan := &f.extCompiled[shape]
+				if ordinal < int(plan.safeOrd) {
+					var okCmp bool
+					switch plan.fastID {
+					case 1:
+						pos, okCmp = emitCompiledShape10F32(out, keyEnd, plan, row, ordinal, dictOL, frags, skel)
+					case 2:
+						pos, okCmp = emitCompiledShape10F64(out, keyEnd, plan, row, ordinal, dictOL, frags, skel)
+					default:
+						pos, okCmp = f.emitCompiledRowFast(out, keyEnd, plan, row, ordinal, dictOL, frags, skel)
+					}
+					if !okCmp {
+						d.keyState.next = row
+						d.lastRow = row - 1
+						return out, row, false, nil
+					}
+				} else {
+					var okExt bool
+					out, pos, okExt = f.appendExtRow(d, out, keyEnd, shape, row, ordinal, dictOL, frags, dateLimit)
+					if !okExt {
+						d.keyState.next = row
+						d.lastRow = row - 1
+						return out, row, false, nil
+					}
+				}
 			} else if shape < 64 && extMask&(1<<uint(shape)) != 0 {
 				var okExt bool
 				out, pos, okExt = f.appendExtRow(d, out, keyEnd, shape, row, ordinal, dictOL, frags, dateLimit)
@@ -2019,6 +2271,13 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 					pos += el
 					continue
 				}
+				if op.pad == 3 {
+					p := int(op.alphaBase) + bID*64
+					el := int(f.skelBuf[p])
+					*(*[64]byte)(out[pos:]) = *(*[64]byte)(f.skelBuf[p+1:])
+					pos += el
+					continue
+				}
 			}
 			dStart := 0
 			if bID != 0 {
@@ -2059,4 +2318,1084 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 		pos += scanCopyTiny(out[pos:], tail)
 	}
 	return out, pos, true
+}
+
+var scanPow10 = [7]int64{1, 10, 100, 1_000, 10_000, 100_000, 1_000_000}
+
+// affineNoPad returns true when a padded affine hole never needs leading zeros
+// across [startVal, endVal], allowing the unpadded canonical uint6 emitter.
+func affineNoPad(pad, width uint8, startVal, endVal int64) bool {
+	if pad == 0 {
+		return startVal >= 0 && startVal < 1_000_000 && endVal >= 0 && endVal < 1_000_000
+	}
+	if width == 0 || width > 6 {
+		return false
+	}
+	lo := scanPow10[width-1]
+	hi := scanPow10[width]
+	return startVal >= lo && startVal < hi && endVal >= lo && endVal < hi
+}
+
+func safeBitOrdinalLimit(dataLen, width int) int32 {
+	if width == 0 {
+		return 1<<31 - 1
+	}
+	if dataLen < 8 {
+		return 0
+	}
+	return int32(((dataLen-8)*8)/width + 1)
+}
+
+func (f *CompactPrimaryScanFast) compileExtShape(
+	d *CompactPrimaryScanDecoder,
+	shape int,
+	eOps []scanExtHole,
+	tail []byte,
+	refNeed uint16,
+	skelUsed int,
+) int {
+	holes := len(eOps)
+	if holes > scanSkeletonMaxHoles {
+		return skelUsed
+	}
+	// Pre-validate holes and track the last hole index referencing each hole.
+	var lastRef [scanSkeletonMaxHoles]int8
+	for i := range holes {
+		lastRef[i] = -1
+	}
+	shapeRows := int(d.shapeRows[shape])
+	leafRows := int(d.leafRows)
+	dateLimit := int64(compactDaysBeforeYear(10_000))
+	for h := range holes {
+		e := &eOps[h]
+		switch e.kind {
+		case scanExtDictFrag:
+		case scanExtFOR:
+			if len(e.static) > 32 {
+				return skelUsed
+			}
+		case scanExtDate:
+			if len(e.static) > 32 || e.base < 0 || e.base+int64(e.mask) >= dateLimit || e.base < -1<<30 {
+				return skelUsed
+			}
+		case scanExtRankAffine:
+			if len(e.static)+len(e.prefix) > 32 || len(e.suffix) > 1 {
+				return skelUsed
+			}
+			maxIdx := int64(max(leafRows-1, 0))
+			endVal := e.base + e.step*maxIdx
+			if e.pad != 0 && e.width == 8 {
+				if e.base < 0 || e.base >= 100_000_000 || endVal < 0 || endVal >= 100_000_000 {
+					return skelUsed
+				}
+			} else if !affineNoPad(e.pad, e.width, e.base, endVal) {
+				return skelUsed
+			}
+		case scanExtPrefixIntLinear:
+			if len(e.static)+len(e.prefix) > 32 || len(e.suffix) > 1 {
+				return skelUsed
+			}
+			maxIdx := int64(max(shapeRows-1, 0))
+			endVal := e.base + e.step*maxIdx
+			if e.pad != 0 && e.width == 8 {
+				if e.base < 0 || e.base >= 100_000_000 || endVal < 0 || endVal >= 100_000_000 {
+					return skelUsed
+				}
+			} else if !affineNoPad(e.pad, e.width, e.base, endVal) {
+				return skelUsed
+			}
+		case scanExtCrossFD:
+			if e.pad == 0 || (e.width != 1 && e.width != 2) {
+				return skelUsed
+			}
+			refHole := int(e.dFirst)
+			if refHole >= h || refHole >= holes {
+				return skelUsed
+			}
+			if int8(h) > lastRef[refHole] {
+				lastRef[refHole] = int8(h)
+			}
+			refDictCount := int(e.mask)
+			excCount := int(e.step)
+			mapWidth := int(e.width)
+			mapData := e.suffix
+			dCount := int(e.dCount)
+			for rID := range refDictCount {
+				var bID int
+				if mapWidth == 1 {
+					bID = int(mapData[rID])
+				} else {
+					bID = int(binary.LittleEndian.Uint16(mapData[rID*2:]))
+				}
+				if bID >= dCount {
+					return skelUsed
+				}
+			}
+			if excCount != 0 {
+				stride := 2 + mapWidth
+				if excCount*stride > len(e.data) {
+					return skelUsed
+				}
+				for ex := range excCount {
+					var bID int
+					if mapWidth == 1 {
+						bID = int(e.data[ex*stride+2])
+					} else {
+						bID = int(binary.LittleEndian.Uint16(e.data[ex*stride+2:]))
+					}
+					if bID >= dCount {
+						return skelUsed
+					}
+				}
+			}
+		default:
+			return skelUsed
+		}
+	}
+	if len(tail) > 32 {
+		return skelUsed
+	}
+
+	var plan scanCompiledPlan
+	plan.shapeRows = int32(shapeRows)
+	plan.safeOrd = int32(shapeRows)
+	if len(tail) == 1 {
+		plan.tailLen = 1
+		plan.tailByte = tail[0]
+	} else if len(tail) > 1 {
+		if skelUsed+32 > len(f.skelBuf) {
+			return skelUsed
+		}
+		copy(f.skelBuf[skelUsed:skelUsed+32], tail)
+		plan.tailOff = uint16(skelUsed)
+		plan.tailLen = uint16(len(tail))
+		skelUsed += 32
+	}
+
+	localSkel := skelUsed
+	fragsLen := len(d.fragments)
+	outOps := 0
+	for h := 0; h < holes; {
+		e := &eOps[h]
+		switch e.kind {
+		case scanExtDictFrag:
+			if lim := safeBitOrdinalLimit(len(e.data), int(e.width)); lim < plan.safeOrd {
+				plan.safeOrd = lim
+			}
+			// Try to fuse consecutive zero-exception CrossFD holes referencing
+			// this dict chain into a single fixed-stride entry table in skelBuf.
+			endH := h
+			for next := h + 1; next < holes; next++ {
+				ce := &eOps[next]
+				if ce.kind != scanExtCrossFD || ce.step != 0 || int(ce.dFirst) < h || int(ce.dFirst) >= next {
+					break
+				}
+				endH = next
+			}
+			if endH > h && int(e.dCount) <= 64 {
+				// Confirm no hole strictly after endH references anything in [h..endH].
+				canFuse := true
+				for r := h; r <= endH; r++ {
+					if int(lastRef[r]) > endH {
+						canFuse = false
+						break
+					}
+				}
+				cnt := int(e.dCount)
+				first := int(e.dFirst)
+				maxComb := 0
+				if canFuse {
+					var chainID [scanSkeletonMaxHoles]int
+					for id := range cnt {
+						chainID[0] = id
+						ol := f.dictOL[first+id]
+						total := int(ol >> 16)
+						for sub := h + 1; sub <= endH; sub++ {
+							ce := &eOps[sub]
+							rID := chainID[int(ce.dFirst)-h]
+							if rID >= int(ce.mask) {
+								canFuse = false
+								break
+							}
+							var bID int
+							if ce.width == 1 {
+								bID = int(ce.suffix[rID])
+							} else {
+								bID = int(binary.LittleEndian.Uint16(ce.suffix[rID*2:]))
+							}
+							chainID[sub-h] = bID
+							dStart := 0
+							if bID != 0 {
+								dStart = int(binary.LittleEndian.Uint16(ce.alpha[(bID-1)*2:]))
+							}
+							dEnd := int(binary.LittleEndian.Uint16(ce.alpha[bID*2:]))
+							if dEnd < dStart || dEnd > len(ce.prefix) {
+								canFuse = false
+								break
+							}
+							total += len(ce.static) + (dEnd - dStart)
+						}
+						if !canFuse {
+							break
+						}
+						if total > maxComb {
+							maxComb = total
+						}
+					}
+				}
+				if canFuse {
+					var stride int
+					var opKind uint8
+					exact := e.pad&4 != 0
+					switch {
+					case maxComb <= 15:
+						stride = 16
+						if exact {
+							opKind = cmpOpFusedDict16Exact
+						} else {
+							opKind = cmpOpFusedDict16
+						}
+					case maxComb <= 31:
+						stride = 32
+						if exact {
+							opKind = cmpOpFusedDict32Exact
+						} else {
+							opKind = cmpOpFusedDict32
+						}
+					case maxComb <= 63:
+						stride = 64
+						if exact {
+							opKind = cmpOpFusedDict64Exact
+						} else {
+							opKind = cmpOpFusedDict64
+						}
+					case maxComb <= 127:
+						stride = 128
+						if exact {
+							opKind = cmpOpFusedDict128Exact
+						} else {
+							opKind = cmpOpFusedDict128
+						}
+					}
+					if stride != 0 && localSkel+cnt*stride+1 <= len(f.skelBuf) {
+						base := localSkel
+						var chainID [scanSkeletonMaxHoles]int
+						for id := range cnt {
+							chainID[0] = id
+							p := base + id*stride
+							ol := f.dictOL[first+id]
+							fs, fl := int(ol&0xffff), int(ol>>16)
+							el := copy(f.skelBuf[p+1:p+stride], d.fragments[fs:fs+fl])
+							for sub := h + 1; sub <= endH; sub++ {
+								ce := &eOps[sub]
+								rID := chainID[int(ce.dFirst)-h]
+								var bID int
+								if ce.width == 1 {
+									bID = int(ce.suffix[rID])
+								} else {
+									bID = int(binary.LittleEndian.Uint16(ce.suffix[rID*2:]))
+								}
+								chainID[sub-h] = bID
+								dStart := 0
+								if bID != 0 {
+									dStart = int(binary.LittleEndian.Uint16(ce.alpha[(bID-1)*2:]))
+								}
+								dEnd := int(binary.LittleEndian.Uint16(ce.alpha[bID*2:]))
+								el += copy(f.skelBuf[p+1+el:p+stride], ce.static)
+								el += copy(f.skelBuf[p+1+el:p+stride], ce.prefix[dStart:dEnd])
+							}
+							f.skelBuf[p] = byte(el)
+						}
+						localSkel = base + cnt*stride
+						plan.ops[outOps] = scanCompiledOp{
+							kind:      opKind,
+							width:     e.width,
+							staticOff: uint16(base),
+							dCount:    e.dCount,
+							mask:      e.mask,
+							data:      e.data,
+						}
+						outOps++
+						h = endH + 1
+						continue
+					}
+				}
+			}
+
+			if refNeed&(1<<uint(h)) != 0 {
+				plan.ops[outOps] = scanCompiledOp{
+					kind:   cmpOpDictRef,
+					width:  e.width,
+					dFirst: e.dFirst,
+					dCount: e.dCount,
+					extra:  uint16(h),
+					mask:   e.mask,
+					data:   e.data,
+				}
+				outOps++
+				h++
+				continue
+			}
+			first := int(e.dFirst)
+			cnt := int(e.dCount)
+			maxFrag := 0
+			maxFS := 0
+			for id := range cnt {
+				ol := f.dictOL[first+id]
+				fs, fl := int(ol&0xffff), int(ol>>16)
+				if fl > maxFrag {
+					maxFrag = fl
+				}
+				if fs > maxFS {
+					maxFS = fs
+				}
+			}
+			exact := e.pad&4 != 0
+			var opKind uint8
+			switch {
+			case maxFrag <= 16 && maxFS+16 <= fragsLen:
+				if exact {
+					opKind = cmpOpDict16Exact
+				} else {
+					opKind = cmpOpDict16
+				}
+			case maxFrag <= 32 && maxFS+32 <= fragsLen:
+				if exact {
+					opKind = cmpOpDict32Exact
+				} else {
+					opKind = cmpOpDict32
+				}
+			case maxFrag <= 64 && maxFS+64 <= fragsLen:
+				if exact {
+					opKind = cmpOpDict64Exact
+				} else {
+					opKind = cmpOpDict64
+				}
+			case maxFrag <= 128 && maxFS+128 <= fragsLen:
+				if exact {
+					opKind = cmpOpDict128Exact
+				} else {
+					opKind = cmpOpDict128
+				}
+			default:
+				opKind = cmpOpDictVar
+			}
+			plan.ops[outOps] = scanCompiledOp{
+				kind:   opKind,
+				width:  e.width,
+				dFirst: e.dFirst,
+				dCount: e.dCount,
+				mask:   e.mask,
+				data:   e.data,
+			}
+			outOps++
+			h++
+		case scanExtFOR:
+			if lim := safeBitOrdinalLimit(len(e.data), int(e.width)); lim < plan.safeOrd {
+				plan.safeOrd = lim
+			}
+			if localSkel+32 > len(f.skelBuf) {
+				return skelUsed
+			}
+			sLen := copy(f.skelBuf[localSkel:localSkel+32], e.static)
+			opKind := cmpOpFOR
+			if e.base >= 0 {
+				if e.base+int64(e.mask) < 1000 && e.base+int64(e.mask) >= e.base {
+					opKind = cmpOpFOR1000
+				} else if e.base+int64(e.mask) < 1_000_000 && e.base+int64(e.mask) >= e.base {
+					opKind = cmpOpFORUint6
+				}
+			}
+			plan.ops[outOps] = scanCompiledOp{
+				kind:      opKind,
+				width:     e.width,
+				staticLen: uint8(sLen),
+				staticOff: uint16(localSkel),
+				mask:      e.mask,
+				base:      e.base,
+				data:      e.data,
+			}
+			localSkel += 32
+			outOps++
+			h++
+		case scanExtDate:
+			if lim := safeBitOrdinalLimit(len(e.data), int(e.width)); lim < plan.safeOrd {
+				plan.safeOrd = lim
+			}
+			if localSkel+32 > len(f.skelBuf) {
+				return skelUsed
+			}
+			sLen := copy(f.skelBuf[localSkel:localSkel+32], e.static)
+			opKind := cmpOpDate
+			if e.base >= 694020 && e.base+int64(e.mask) < 767009 {
+				opKind = cmpOpDate1900
+			}
+			plan.ops[outOps] = scanCompiledOp{
+				kind:      opKind,
+				width:     e.width,
+				staticLen: uint8(sLen),
+				staticOff: uint16(localSkel),
+				mask:      e.mask,
+				base:      e.base,
+				data:      e.data,
+			}
+			localSkel += 32
+			outOps++
+			h++
+		case scanExtRankAffine, scanExtPrefixIntLinear:
+			if localSkel+32 > len(f.skelBuf) {
+				return skelUsed
+			}
+			sLen := copy(f.skelBuf[localSkel:localSkel+32], e.static)
+			sLen += copy(f.skelBuf[localSkel+sLen:localSkel+32], e.prefix)
+			var opKind uint8
+			if e.kind == scanExtRankAffine {
+				if e.pad != 0 && e.width == 8 {
+					opKind = cmpOpRankAffinePad8
+				} else {
+					opKind = cmpOpRankAffine
+				}
+			} else {
+				if e.pad != 0 && e.width == 8 {
+					opKind = cmpOpPrefixIntLinearPad8
+				} else {
+					opKind = cmpOpPrefixIntLinear
+				}
+			}
+			var sfxLen, sfxByte uint16
+			if len(e.suffix) == 1 {
+				sfxLen = 1
+				sfxByte = uint16(e.suffix[0])
+			}
+			plan.ops[outOps] = scanCompiledOp{
+				kind:      opKind,
+				staticLen: uint8(sLen),
+				staticOff: uint16(localSkel),
+				extra:     sfxLen,
+				extraOff:  sfxByte,
+				base:      e.base,
+				step:      e.step,
+			}
+			localSkel += 32
+			outOps++
+			h++
+		case scanExtCrossFD:
+			var opKind uint8
+			switch e.pad {
+			case 1:
+				opKind = cmpOpCrossFD16
+			case 2:
+				opKind = cmpOpCrossFD32
+			case 3:
+				opKind = cmpOpCrossFD64
+			default:
+				return skelUsed
+			}
+			plan.ops[outOps] = scanCompiledOp{
+				kind:      opKind,
+				width:     e.width,
+				staticOff: e.alphaBase,
+				dFirst:    e.dFirst,
+				dCount:    uint16(e.step),
+				extra:     uint16(e.mask),
+				data:      e.data,
+				aux:       e.suffix,
+			}
+			outOps++
+			h++
+		}
+	}
+	plan.opCount = uint8(outOps)
+	if outOps == 10 && plan.tailLen == 2 &&
+		plan.ops[0].kind == cmpOpDict16Exact &&
+		plan.ops[1].kind == cmpOpDict16 && plan.ops[1].width != 0 &&
+		plan.ops[2].kind == cmpOpRankAffine && plan.ops[2].staticLen <= 16 && plan.ops[2].extra == 0 &&
+		plan.ops[3].kind == cmpOpRankAffine && plan.ops[3].staticLen <= 16 && plan.ops[3].extra == 1 &&
+		plan.ops[4].kind == cmpOpDict128Exact &&
+		plan.ops[5].kind == cmpOpDate1900 &&
+		plan.ops[6].kind == cmpOpDict32 && plan.ops[6].width != 0 &&
+		plan.ops[7].kind == cmpOpDict32Exact &&
+		plan.ops[8].kind == cmpOpFOR1000 && plan.ops[8].width != 0 && plan.ops[8].staticLen <= 16 {
+		switch plan.ops[9].kind {
+		case cmpOpFusedDict32Exact:
+			plan.fastID = 1
+		case cmpOpFusedDict64Exact:
+			plan.fastID = 2
+		}
+	}
+	f.extCompiled[shape] = plan
+	if shape+1 > int(f.compiledUsed) {
+		f.compiledUsed = uint8(shape + 1)
+	}
+	f.extCompiledMask |= 1 << uint(shape)
+	return localSkel
+}
+
+func emitCompiledShape10F32(
+	out []byte,
+	pos int,
+	plan *scanCompiledPlan,
+	row, ordinal int,
+	dictOL []uint32,
+	frags, skel []byte,
+) (int, bool) {
+	// 0: dict16 exact
+	o0 := &plan.ops[0]
+	bp := ordinal * int(o0.width)
+	id := int((binary.LittleEndian.Uint64(o0.data[bp>>3:]) >> uint(bp&7)) & o0.mask)
+	ol := dictOL[int(o0.dFirst)+id]
+	*(*[16]byte)(out[pos:]) = *(*[16]byte)(frags[ol&0xffff:])
+	pos += int(ol >> 16)
+
+	// 1: dict16 checked
+	o1 := &plan.ops[1]
+	bp = ordinal * int(o1.width)
+	id = int((binary.LittleEndian.Uint64(o1.data[bp>>3:]) >> uint(bp&7)) & o1.mask)
+	if id >= int(o1.dCount) {
+		return pos, false
+	}
+	ol = dictOL[int(o1.dFirst)+id]
+	*(*[16]byte)(out[pos:]) = *(*[16]byte)(frags[ol&0xffff:])
+	pos += int(ol >> 16)
+
+	// 2: rankAffine (unpadded, no suffix)
+	o2 := &plan.ops[2]
+	*(*[16]byte)(out[pos:]) = *(*[16]byte)(skel[o2.staticOff:])
+	pos += int(o2.staticLen)
+	pos += writeCanonicalUint6Fast(out[pos:], uint64(o2.base+o2.step*int64(row)))
+
+	// 3: rankAffine (unpadded, 1-byte suffix)
+	o3 := &plan.ops[3]
+	*(*[16]byte)(out[pos:]) = *(*[16]byte)(skel[o3.staticOff:])
+	pos += int(o3.staticLen)
+	pos += writeCanonicalUint6Fast(out[pos:], uint64(o3.base+o3.step*int64(row)))
+	out[pos] = byte(o3.extraOff)
+	pos++
+
+	// 4: dict128 exact
+	o4 := &plan.ops[4]
+	bp = ordinal * int(o4.width)
+	id = int((binary.LittleEndian.Uint64(o4.data[bp>>3:]) >> uint(bp&7)) & o4.mask)
+	ol = dictOL[int(o4.dFirst)+id]
+	fs := int(ol & 0xffff)
+	*(*[64]byte)(out[pos:]) = *(*[64]byte)(frags[fs:])
+	*(*[64]byte)(out[pos+64:]) = *(*[64]byte)(frags[fs+64:])
+	pos += int(ol >> 16)
+
+	// 5: date1900 inline
+	o5 := &plan.ops[5]
+	var off uint64
+	if o5.width != 0 {
+		bp = ordinal * int(o5.width)
+		off = (binary.LittleEndian.Uint64(o5.data[bp>>3:]) >> uint(bp&7)) & o5.mask
+	}
+	*(*[32]byte)(out[pos:]) = *(*[32]byte)(skel[o5.staticOff:])
+	pos += int(o5.staticLen)
+	d := uint64(int32(o5.base) + int32(off) - 694020)
+	cycle := (d * 2939745) >> 32
+	packed := compactDateTail6[d-cycle*1461]
+	yr := compactDateYearPrefix[cycle*4+(packed>>56)]
+	binary.LittleEndian.PutUint64(out[pos:], yr|packed<<40)
+	binary.LittleEndian.PutUint32(out[pos+8:], uint32(packed>>24))
+	pos += 12
+
+	// 6: dict32 checked
+	o6 := &plan.ops[6]
+	bp = ordinal * int(o6.width)
+	id = int((binary.LittleEndian.Uint64(o6.data[bp>>3:]) >> uint(bp&7)) & o6.mask)
+	if id >= int(o6.dCount) {
+		return pos, false
+	}
+	ol = dictOL[int(o6.dFirst)+id]
+	*(*[32]byte)(out[pos:]) = *(*[32]byte)(frags[ol&0xffff:])
+	pos += int(ol >> 16)
+
+	// 7: dict32 exact
+	o7 := &plan.ops[7]
+	bp = ordinal * int(o7.width)
+	id = int((binary.LittleEndian.Uint64(o7.data[bp>>3:]) >> uint(bp&7)) & o7.mask)
+	ol = dictOL[int(o7.dFirst)+id]
+	*(*[32]byte)(out[pos:]) = *(*[32]byte)(frags[ol&0xffff:])
+	pos += int(ol >> 16)
+
+	// 8: FOR < 1000 inline
+	o8 := &plan.ops[8]
+	bp = ordinal * int(o8.width)
+	off = (binary.LittleEndian.Uint64(o8.data[bp>>3:]) >> uint(bp&7)) & o8.mask
+	*(*[16]byte)(out[pos:]) = *(*[16]byte)(skel[o8.staticOff:])
+	pos += int(o8.staticLen)
+	pDigits := canonicalDigits1000[o8.base+int64(off)]
+	binary.LittleEndian.PutUint32(out[pos:], pDigits)
+	pos += int(pDigits >> 24)
+
+	// 9: fused dict32 exact
+	o9 := &plan.ops[9]
+	bp = ordinal * int(o9.width)
+	id = int((binary.LittleEndian.Uint64(o9.data[bp>>3:]) >> uint(bp&7)) & o9.mask)
+	p := int(o9.staticOff) + id*32
+	*(*[32]byte)(out[pos:]) = *(*[32]byte)(skel[p+1:])
+	pos += int(skel[p])
+
+	// tail (2 bytes)
+	binary.LittleEndian.PutUint16(out[pos:], binary.LittleEndian.Uint16(skel[plan.tailOff:]))
+	return pos + 2, true
+}
+
+func emitCompiledShape10F64(
+	out []byte,
+	pos int,
+	plan *scanCompiledPlan,
+	row, ordinal int,
+	dictOL []uint32,
+	frags, skel []byte,
+) (int, bool) {
+	// 0: dict16 exact
+	o0 := &plan.ops[0]
+	bp := ordinal * int(o0.width)
+	id := int((binary.LittleEndian.Uint64(o0.data[bp>>3:]) >> uint(bp&7)) & o0.mask)
+	ol := dictOL[int(o0.dFirst)+id]
+	*(*[16]byte)(out[pos:]) = *(*[16]byte)(frags[ol&0xffff:])
+	pos += int(ol >> 16)
+
+	// 1: dict16 checked
+	o1 := &plan.ops[1]
+	bp = ordinal * int(o1.width)
+	id = int((binary.LittleEndian.Uint64(o1.data[bp>>3:]) >> uint(bp&7)) & o1.mask)
+	if id >= int(o1.dCount) {
+		return pos, false
+	}
+	ol = dictOL[int(o1.dFirst)+id]
+	*(*[16]byte)(out[pos:]) = *(*[16]byte)(frags[ol&0xffff:])
+	pos += int(ol >> 16)
+
+	// 2: rankAffine (unpadded, no suffix)
+	o2 := &plan.ops[2]
+	*(*[16]byte)(out[pos:]) = *(*[16]byte)(skel[o2.staticOff:])
+	pos += int(o2.staticLen)
+	pos += writeCanonicalUint6Fast(out[pos:], uint64(o2.base+o2.step*int64(row)))
+
+	// 3: rankAffine (unpadded, 1-byte suffix)
+	o3 := &plan.ops[3]
+	*(*[16]byte)(out[pos:]) = *(*[16]byte)(skel[o3.staticOff:])
+	pos += int(o3.staticLen)
+	pos += writeCanonicalUint6Fast(out[pos:], uint64(o3.base+o3.step*int64(row)))
+	out[pos] = byte(o3.extraOff)
+	pos++
+
+	// 4: dict128 exact
+	o4 := &plan.ops[4]
+	bp = ordinal * int(o4.width)
+	id = int((binary.LittleEndian.Uint64(o4.data[bp>>3:]) >> uint(bp&7)) & o4.mask)
+	ol = dictOL[int(o4.dFirst)+id]
+	fs := int(ol & 0xffff)
+	*(*[64]byte)(out[pos:]) = *(*[64]byte)(frags[fs:])
+	*(*[64]byte)(out[pos+64:]) = *(*[64]byte)(frags[fs+64:])
+	pos += int(ol >> 16)
+
+	// 5: date1900 inline
+	o5 := &plan.ops[5]
+	var off uint64
+	if o5.width != 0 {
+		bp = ordinal * int(o5.width)
+		off = (binary.LittleEndian.Uint64(o5.data[bp>>3:]) >> uint(bp&7)) & o5.mask
+	}
+	*(*[32]byte)(out[pos:]) = *(*[32]byte)(skel[o5.staticOff:])
+	pos += int(o5.staticLen)
+	d := uint64(int32(o5.base) + int32(off) - 694020)
+	cycle := (d * 2939745) >> 32
+	packed := compactDateTail6[d-cycle*1461]
+	yr := compactDateYearPrefix[cycle*4+(packed>>56)]
+	binary.LittleEndian.PutUint64(out[pos:], yr|packed<<40)
+	binary.LittleEndian.PutUint32(out[pos+8:], uint32(packed>>24))
+	pos += 12
+
+	// 6: dict32 checked
+	o6 := &plan.ops[6]
+	bp = ordinal * int(o6.width)
+	id = int((binary.LittleEndian.Uint64(o6.data[bp>>3:]) >> uint(bp&7)) & o6.mask)
+	if id >= int(o6.dCount) {
+		return pos, false
+	}
+	ol = dictOL[int(o6.dFirst)+id]
+	*(*[32]byte)(out[pos:]) = *(*[32]byte)(frags[ol&0xffff:])
+	pos += int(ol >> 16)
+
+	// 7: dict32 exact
+	o7 := &plan.ops[7]
+	bp = ordinal * int(o7.width)
+	id = int((binary.LittleEndian.Uint64(o7.data[bp>>3:]) >> uint(bp&7)) & o7.mask)
+	ol = dictOL[int(o7.dFirst)+id]
+	*(*[32]byte)(out[pos:]) = *(*[32]byte)(frags[ol&0xffff:])
+	pos += int(ol >> 16)
+
+	// 8: FOR < 1000 inline
+	o8 := &plan.ops[8]
+	bp = ordinal * int(o8.width)
+	off = (binary.LittleEndian.Uint64(o8.data[bp>>3:]) >> uint(bp&7)) & o8.mask
+	*(*[16]byte)(out[pos:]) = *(*[16]byte)(skel[o8.staticOff:])
+	pos += int(o8.staticLen)
+	pDigits := canonicalDigits1000[o8.base+int64(off)]
+	binary.LittleEndian.PutUint32(out[pos:], pDigits)
+	pos += int(pDigits >> 24)
+
+	// 9: fused dict64 exact
+	o9 := &plan.ops[9]
+	bp = ordinal * int(o9.width)
+	id = int((binary.LittleEndian.Uint64(o9.data[bp>>3:]) >> uint(bp&7)) & o9.mask)
+	p := int(o9.staticOff) + id*64
+	*(*[64]byte)(out[pos:]) = *(*[64]byte)(skel[p+1:])
+	pos += int(skel[p])
+
+	// tail (2 bytes)
+	binary.LittleEndian.PutUint16(out[pos:], binary.LittleEndian.Uint16(skel[plan.tailOff:]))
+	return pos + 2, true
+}
+
+func (f *CompactPrimaryScanFast) emitCompiledRowFast(
+	out []byte,
+	pos int,
+	plan *scanCompiledPlan,
+	row, ordinal int,
+	dictOL []uint32,
+	frags, skel []byte,
+) (int, bool) {
+	ops := plan.ops[:plan.opCount]
+	for i := range ops {
+		op := &ops[i]
+		switch op.kind {
+		case cmpOpDict16Exact:
+			bitPos := ordinal * int(op.width)
+			id := int((binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask)
+			ol := dictOL[int(op.dFirst)+id]
+			*(*[16]byte)(out[pos:]) = *(*[16]byte)(frags[ol&0xffff:])
+			pos += int(ol >> 16)
+		case cmpOpDict32Exact:
+			bitPos := ordinal * int(op.width)
+			id := int((binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask)
+			ol := dictOL[int(op.dFirst)+id]
+			*(*[32]byte)(out[pos:]) = *(*[32]byte)(frags[ol&0xffff:])
+			pos += int(ol >> 16)
+		case cmpOpDict64Exact:
+			bitPos := ordinal * int(op.width)
+			id := int((binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask)
+			ol := dictOL[int(op.dFirst)+id]
+			*(*[64]byte)(out[pos:]) = *(*[64]byte)(frags[ol&0xffff:])
+			pos += int(ol >> 16)
+		case cmpOpDict128Exact:
+			bitPos := ordinal * int(op.width)
+			id := int((binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask)
+			ol := dictOL[int(op.dFirst)+id]
+			fs := int(ol & 0xffff)
+			*(*[64]byte)(out[pos:]) = *(*[64]byte)(frags[fs:])
+			*(*[64]byte)(out[pos+64:]) = *(*[64]byte)(frags[fs+64:])
+			pos += int(ol >> 16)
+		case cmpOpDict16:
+			id := 0
+			if op.width != 0 {
+				bitPos := ordinal * int(op.width)
+				id = int((binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask)
+				if id >= int(op.dCount) {
+					return pos, false
+				}
+			}
+			ol := dictOL[int(op.dFirst)+id]
+			*(*[16]byte)(out[pos:]) = *(*[16]byte)(frags[ol&0xffff:])
+			pos += int(ol >> 16)
+		case cmpOpDict32:
+			id := 0
+			if op.width != 0 {
+				bitPos := ordinal * int(op.width)
+				id = int((binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask)
+				if id >= int(op.dCount) {
+					return pos, false
+				}
+			}
+			ol := dictOL[int(op.dFirst)+id]
+			*(*[32]byte)(out[pos:]) = *(*[32]byte)(frags[ol&0xffff:])
+			pos += int(ol >> 16)
+		case cmpOpDict64:
+			id := 0
+			if op.width != 0 {
+				bitPos := ordinal * int(op.width)
+				id = int((binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask)
+				if id >= int(op.dCount) {
+					return pos, false
+				}
+			}
+			ol := dictOL[int(op.dFirst)+id]
+			*(*[64]byte)(out[pos:]) = *(*[64]byte)(frags[ol&0xffff:])
+			pos += int(ol >> 16)
+		case cmpOpDict128:
+			id := 0
+			if op.width != 0 {
+				bitPos := ordinal * int(op.width)
+				id = int((binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask)
+				if id >= int(op.dCount) {
+					return pos, false
+				}
+			}
+			ol := dictOL[int(op.dFirst)+id]
+			fs := int(ol & 0xffff)
+			*(*[64]byte)(out[pos:]) = *(*[64]byte)(frags[fs:])
+			*(*[64]byte)(out[pos+64:]) = *(*[64]byte)(frags[fs+64:])
+			pos += int(ol >> 16)
+		case cmpOpFusedDict16Exact:
+			bitPos := ordinal * int(op.width)
+			id := int((binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask)
+			p := int(op.staticOff) + id*16
+			*(*[16]byte)(out[pos:]) = *(*[16]byte)(skel[p+1:])
+			pos += int(skel[p])
+		case cmpOpFusedDict32Exact:
+			bitPos := ordinal * int(op.width)
+			id := int((binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask)
+			p := int(op.staticOff) + id*32
+			*(*[32]byte)(out[pos:]) = *(*[32]byte)(skel[p+1:])
+			pos += int(skel[p])
+		case cmpOpFusedDict64Exact:
+			bitPos := ordinal * int(op.width)
+			id := int((binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask)
+			p := int(op.staticOff) + id*64
+			*(*[64]byte)(out[pos:]) = *(*[64]byte)(skel[p+1:])
+			pos += int(skel[p])
+		case cmpOpFusedDict128Exact:
+			bitPos := ordinal * int(op.width)
+			id := int((binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask)
+			p := int(op.staticOff) + id*128
+			*(*[64]byte)(out[pos:]) = *(*[64]byte)(skel[p+1:])
+			*(*[64]byte)(out[pos+64:]) = *(*[64]byte)(skel[p+65:])
+			pos += int(skel[p])
+		case cmpOpFusedDict16:
+			id := 0
+			if op.width != 0 {
+				bitPos := ordinal * int(op.width)
+				id = int((binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask)
+				if id >= int(op.dCount) {
+					return pos, false
+				}
+			}
+			p := int(op.staticOff) + id*16
+			*(*[16]byte)(out[pos:]) = *(*[16]byte)(skel[p+1:])
+			pos += int(skel[p])
+		case cmpOpFusedDict32:
+			id := 0
+			if op.width != 0 {
+				bitPos := ordinal * int(op.width)
+				id = int((binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask)
+				if id >= int(op.dCount) {
+					return pos, false
+				}
+			}
+			p := int(op.staticOff) + id*32
+			*(*[32]byte)(out[pos:]) = *(*[32]byte)(skel[p+1:])
+			pos += int(skel[p])
+		case cmpOpFusedDict64:
+			id := 0
+			if op.width != 0 {
+				bitPos := ordinal * int(op.width)
+				id = int((binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask)
+				if id >= int(op.dCount) {
+					return pos, false
+				}
+			}
+			p := int(op.staticOff) + id*64
+			*(*[64]byte)(out[pos:]) = *(*[64]byte)(skel[p+1:])
+			pos += int(skel[p])
+		case cmpOpFusedDict128:
+			id := 0
+			if op.width != 0 {
+				bitPos := ordinal * int(op.width)
+				id = int((binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask)
+				if id >= int(op.dCount) {
+					return pos, false
+				}
+			}
+			p := int(op.staticOff) + id*128
+			*(*[64]byte)(out[pos:]) = *(*[64]byte)(skel[p+1:])
+			*(*[64]byte)(out[pos+64:]) = *(*[64]byte)(skel[p+65:])
+			pos += int(skel[p])
+		case cmpOpDictVar:
+			id := 0
+			if op.width != 0 {
+				bitPos := ordinal * int(op.width)
+				id = int((binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask)
+				if id >= int(op.dCount) {
+					return pos, false
+				}
+			}
+			ol := dictOL[int(op.dFirst)+id]
+			fs, fl := int(ol&0xffff), int(ol>>16)
+			pos += scanCopyFast(out[pos:], frags[fs:fs+fl])
+		case cmpOpDictRef:
+			id := 0
+			if op.width != 0 {
+				bitPos := ordinal * int(op.width)
+				id = int((binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask)
+				if id >= int(op.dCount) {
+					return pos, false
+				}
+			}
+			f.refDict[op.extra] = uint32(id)
+			ol := dictOL[int(op.dFirst)+id]
+			fs, fl := int(ol&0xffff), int(ol>>16)
+			if fl <= 16 && fs+16 <= len(frags) {
+				*(*[16]byte)(out[pos:]) = *(*[16]byte)(frags[fs:])
+				pos += fl
+			} else if fl <= 32 && fs+32 <= len(frags) {
+				*(*[32]byte)(out[pos:]) = *(*[32]byte)(frags[fs:])
+				pos += fl
+			} else {
+				pos += scanCopyFast(out[pos:], frags[fs:fs+fl])
+			}
+		case cmpOpFOR:
+			var offset uint64
+			if op.width != 0 {
+				bitPos := ordinal * int(op.width)
+				offset = (binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask
+			}
+			*(*[32]byte)(out[pos:]) = *(*[32]byte)(skel[op.staticOff:])
+			pos += int(op.staticLen)
+			pos += writeCanonicalIntFast(out[pos:], op.base+int64(offset))
+		case cmpOpFOR1000:
+			var offset uint64
+			if op.width != 0 {
+				bitPos := ordinal * int(op.width)
+				offset = (binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask
+			}
+			*(*[32]byte)(out[pos:]) = *(*[32]byte)(skel[op.staticOff:])
+			pos += int(op.staticLen)
+			pDigits := canonicalDigits1000[op.base+int64(offset)]
+			binary.LittleEndian.PutUint32(out[pos:], pDigits)
+			pos += int(pDigits >> 24)
+		case cmpOpFORUint6:
+			var offset uint64
+			if op.width != 0 {
+				bitPos := ordinal * int(op.width)
+				offset = (binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask
+			}
+			*(*[32]byte)(out[pos:]) = *(*[32]byte)(skel[op.staticOff:])
+			pos += int(op.staticLen)
+			pos += writeCanonicalUint6Fast(out[pos:], uint64(op.base+int64(offset)))
+		case cmpOpDate:
+			var offset uint64
+			if op.width != 0 {
+				bitPos := ordinal * int(op.width)
+				offset = (binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask
+			}
+			*(*[32]byte)(out[pos:]) = *(*[32]byte)(skel[op.staticOff:])
+			pos += int(op.staticLen)
+			writeCompactDate12Fast(out[pos:], int32(op.base)+int32(offset))
+			pos += 12
+		case cmpOpDate1900:
+			var offset uint64
+			if op.width != 0 {
+				bitPos := ordinal * int(op.width)
+				offset = (binary.LittleEndian.Uint64(op.data[bitPos>>3:]) >> uint(bitPos&7)) & op.mask
+			}
+			*(*[32]byte)(out[pos:]) = *(*[32]byte)(skel[op.staticOff:])
+			pos += int(op.staticLen)
+			d := uint64(int32(op.base) + int32(offset) - 694020)
+			cycle := (d * 2939745) >> 32
+			packed := compactDateTail6[d-cycle*1461]
+			yr := compactDateYearPrefix[cycle*4+(packed>>56)]
+			binary.LittleEndian.PutUint64(out[pos:], yr|packed<<40)
+			binary.LittleEndian.PutUint32(out[pos+8:], uint32(packed>>24))
+			pos += 12
+		case cmpOpRankAffine:
+			*(*[32]byte)(out[pos:]) = *(*[32]byte)(skel[op.staticOff:])
+			pos += int(op.staticLen)
+			pos += writeCanonicalUint6Fast(out[pos:], uint64(op.base+op.step*int64(row)))
+			if op.extra == 1 {
+				out[pos] = byte(op.extraOff)
+				pos++
+			}
+		case cmpOpRankAffinePad8:
+			*(*[32]byte)(out[pos:]) = *(*[32]byte)(skel[op.staticOff:])
+			pos += int(op.staticLen)
+			writeFixedUint8Fast(out[pos:], uint32(op.base+op.step*int64(row)))
+			pos += 8
+			if op.extra == 1 {
+				out[pos] = byte(op.extraOff)
+				pos++
+			}
+		case cmpOpPrefixIntLinear:
+			*(*[32]byte)(out[pos:]) = *(*[32]byte)(skel[op.staticOff:])
+			pos += int(op.staticLen)
+			pos += writeCanonicalUint6Fast(out[pos:], uint64(op.base+op.step*int64(ordinal)))
+			if op.extra == 1 {
+				out[pos] = byte(op.extraOff)
+				pos++
+			}
+		case cmpOpPrefixIntLinearPad8:
+			*(*[32]byte)(out[pos:]) = *(*[32]byte)(skel[op.staticOff:])
+			pos += int(op.staticLen)
+			writeFixedUint8Fast(out[pos:], uint32(op.base+op.step*int64(ordinal)))
+			pos += 8
+			if op.extra == 1 {
+				out[pos] = byte(op.extraOff)
+				pos++
+			}
+		case cmpOpCrossFD16, cmpOpCrossFD32, cmpOpCrossFD64:
+			excCount := int(op.dCount)
+			mapWidth := int(op.width)
+			var bID int
+			foundExc := false
+			if excCount != 0 {
+				stride := 2 + mapWidth
+				excData := op.data
+				lo, hi := 0, excCount
+				for lo < hi {
+					mid := int(uint(lo+hi) >> 1)
+					if int(binary.LittleEndian.Uint16(excData[mid*stride:])) < ordinal {
+						lo = mid + 1
+					} else {
+						hi = mid
+					}
+				}
+				if lo < excCount && int(binary.LittleEndian.Uint16(excData[lo*stride:])) == ordinal {
+					if mapWidth == 1 {
+						bID = int(excData[lo*stride+2])
+					} else {
+						bID = int(binary.LittleEndian.Uint16(excData[lo*stride+2:]))
+					}
+					foundExc = true
+				}
+			}
+			if !foundExc {
+				refID := int(f.refDict[op.dFirst])
+				if refID >= int(op.extra) {
+					return pos, false
+				}
+				if mapWidth == 1 {
+					bID = int(op.aux[refID])
+				} else {
+					bID = int(binary.LittleEndian.Uint16(op.aux[refID*2:]))
+				}
+			}
+			switch op.kind {
+			case cmpOpCrossFD16:
+				p := int(op.staticOff) + bID*16
+				*(*[16]byte)(out[pos:]) = *(*[16]byte)(skel[p+1:])
+				pos += int(skel[p])
+			case cmpOpCrossFD32:
+				p := int(op.staticOff) + bID*32
+				*(*[32]byte)(out[pos:]) = *(*[32]byte)(skel[p+1:])
+				pos += int(skel[p])
+			default:
+				p := int(op.staticOff) + bID*64
+				*(*[64]byte)(out[pos:]) = *(*[64]byte)(skel[p+1:])
+				pos += int(skel[p])
+			}
+		}
+	}
+	if plan.tailLen == 1 {
+		out[pos] = plan.tailByte
+		pos++
+	} else if plan.tailLen == 2 {
+		binary.LittleEndian.PutUint16(out[pos:], binary.LittleEndian.Uint16(skel[plan.tailOff:]))
+		pos += 2
+	} else if plan.tailLen != 0 {
+		*(*[32]byte)(out[pos:]) = *(*[32]byte)(skel[plan.tailOff:])
+		pos += int(plan.tailLen)
+	}
+	return pos, true
 }
