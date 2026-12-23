@@ -587,6 +587,7 @@ func (d *database) rebuildPGFTSEntryLocked(e *pgftsIndexEntry, t *table) error {
 	if err != nil {
 		return err
 	}
+	e.idx.Seal()
 	e.bp128 = builder.Build()
 	return nil
 }
@@ -735,6 +736,9 @@ func (d *database) pgftsOnPutSeedsLocked(tableName string, t *table, seeds []see
 		for i := range seeds {
 			e.upsertDocLocked(seeds[i].key, seeds[i].document)
 		}
+		if len(seeds) >= 64 && e.idx != nil && e.idx.Docs() >= 256 {
+			e.idx.Seal()
+		}
 		e.mu.Unlock()
 	}
 }
@@ -861,6 +865,9 @@ func (d *database) flushPGFTSIndexesLocked() error {
 		}
 		e.mu.Lock()
 		if e.dirty {
+			if e.dirtyOps >= 64 && e.idx != nil && e.idx.Docs() >= 256 {
+				e.idx.Seal()
+			}
 			if err := e.persistLocked(tableGen, d.directorySync); err != nil && firstErr == nil {
 				firstErr = err
 			}
