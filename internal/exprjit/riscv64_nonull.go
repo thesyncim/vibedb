@@ -193,6 +193,29 @@ func emitRISCV64NoNullMode(vp *VerifiedProgram, unroll bool) ([]uint32, []byte, 
 				a.addi(rvT0, rvZero, 0)
 				a.patchB(doneP, len(a.w))
 				a.sd(rvA5, rvT0, off)
+			case OpPrefixEq, OpPrefixLt:
+				a.ld(rvT0, rvA5, int32(n.A)*8)
+				a.ld(rvT1, rvA5, int32(n.B)*8)
+				if n.Op == OpPrefixEq {
+					a.xor(rvT0, rvT0, rvT1)
+					a.sltiu(rvT0, rvT0, 1)
+				} else {
+					a.sltu(rvT0, rvT0, rvT1)
+				}
+				a.sd(rvA5, rvT0, off)
+			case OpHashMix64:
+				a.ld(rvT0, rvA5, int32(n.A)*8)
+				a.srli(rvT1, rvT0, 30)
+				a.xor(rvT0, rvT0, rvT1)
+				a.loadImm64(rvT1, -4658895280553007687) // 0xbf58476d1ce4e5b9
+				a.mul(rvT0, rvT0, rvT1)
+				a.srli(rvT1, rvT0, 27)
+				a.xor(rvT0, rvT0, rvT1)
+				a.loadImm64(rvT1, -7723592293110705685) // 0x94d049bb133111eb
+				a.mul(rvT0, rvT0, rvT1)
+				a.srli(rvT1, rvT0, 31)
+				a.xor(rvT0, rvT0, rvT1)
+				a.sd(rvA5, rvT0, off)
 			}
 		}
 

@@ -132,6 +132,7 @@ func VerifyCompiledAgainstOracle(cp *CompiledProgram, vp *VerifiedProgram) error
 	}
 
 	runCase := func(name string, rowCount int, nulls [MaxCols][]uint64) error {
+		const selfHashCap = 128 // power of 2 covering 65 rows with collisions
 		makeInput := func() EvalInput {
 			in := EvalInput{RowCount: rowCount, RowBase: 17, Bitset: bitset, BitsetBits: bitsetBits}
 			for c := range p.NumCols {
@@ -156,6 +157,11 @@ func VerifyCompiledAgainstOracle(cp *CompiledProgram, vp *VerifiedProgram) error
 				in.GroupMins = make([]int64, p.MaxGroups)
 				in.GroupMaxs = make([]int64, p.MaxGroups)
 			}
+			if p.Sink == SinkHashGroupSum {
+				in.HashKeys = make([]int64, selfHashCap)
+				in.HashSums = make([]int64, selfHashCap)
+				in.HashCounts = make([]uint64, selfHashCap)
+			}
 			return in
 		}
 
@@ -169,10 +175,20 @@ func VerifyCompiledAgainstOracle(cp *CompiledProgram, vp *VerifiedProgram) error
 			return fmt.Errorf("selfcheck %s: oracle eval failed: %w", name, err)
 		}
 		if got.Count != want.Count || got.Sum != want.Sum || got.Min != want.Min || got.Max != want.Max || got.HasMin != want.HasMin ||
+			got.HashOverflow != want.HashOverflow ||
 			!f64Match(got.SumF64, want.SumF64, vp.UsesF64) ||
 			!f64Match(got.MinF64, want.MinF64, false) ||
 			!f64Match(got.MaxF64, want.MaxF64, false) {
 			return fmt.Errorf("selfcheck %s: result mismatch got=%+v want=%+v", name, got, want)
+		}
+		if p.Sink == SinkHashGroupSum {
+			for s := range selfHashCap {
+				if inGot.HashCounts[s] != inWant.HashCounts[s] || inGot.HashKeys[s] != inWant.HashKeys[s] || inGot.HashSums[s] != inWant.HashSums[s] {
+					return fmt.Errorf("selfcheck %s: hash slot %d got=(k=%d c=%d s=%d) want=(k=%d c=%d s=%d)",
+						name, s, inGot.HashKeys[s], inGot.HashCounts[s], inGot.HashSums[s],
+						inWant.HashKeys[s], inWant.HashCounts[s], inWant.HashSums[s])
+				}
+			}
 		}
 		if p.Sink == SinkFilterIndices && rowCount > 0 {
 			for i := range int(want.Count) {

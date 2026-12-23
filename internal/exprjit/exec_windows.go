@@ -133,6 +133,15 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 		args.GroupMins = uintptr(unsafe.Pointer(&in.GroupMins[0]))
 		args.GroupMaxs = uintptr(unsafe.Pointer(&in.GroupMaxs[0]))
 	}
+	if p.Sink == SinkHashGroupSum && len(in.HashKeys) > 0 {
+		args.HashKeysPtr = uintptr(unsafe.Pointer(&in.HashKeys[0]))
+		args.HashSumsPtr = uintptr(unsafe.Pointer(&in.HashSums[0]))
+		args.HashCountsPtr = uintptr(unsafe.Pointer(&in.HashCounts[0]))
+		args.HashCap = uint64(len(in.HashKeys))
+	}
+	if res.HashOverflow {
+		args.HashOverflow = 1
+	}
 
 	codePtr := cp.entry.codePtr
 	noNullPtr := cp.entry.codeNoNullPtr
@@ -183,6 +192,7 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 		res.Max = args.OutMax
 	}
 	res.HasMin = args.HasMin != 0
+	res.HashOverflow = args.HashOverflow != 0
 
 	runtime.KeepAlive(cp)
 	runtime.KeepAlive(in)
@@ -340,6 +350,10 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 func emitAndVerifyHost(vp *VerifiedProgram) ([]byte, []byte, error) {
 	switch runtime.GOARCH {
 	case "arm64":
+		if vp.Program.Sink == SinkHashGroupSum {
+			_, raw, noNullRaw, err := EmitARM64Hash(vp)
+			return raw, noNullRaw, err
+		}
 		if vp.UsesF64 {
 			_, raw, err := EmitARM64F64(vp)
 			if err != nil {
@@ -367,6 +381,10 @@ func emitAndVerifyHost(vp *VerifiedProgram) ([]byte, []byte, error) {
 		}
 		return raw, noNullRaw, nil
 	case "amd64":
+		if vp.Program.Sink == SinkHashGroupSum {
+			raw, err := EmitAMD64Hash(vp)
+			return raw, nil, err
+		}
 		if vp.UsesF64 {
 			raw, err := EmitAMD64F64(vp)
 			if err != nil {

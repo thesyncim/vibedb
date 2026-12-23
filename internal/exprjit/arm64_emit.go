@@ -646,6 +646,41 @@ func EmitARM64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			}
 			a.getNull(a64TmpA, int(n.A))
 			a.setNull(i, a64TmpA)
+
+		case OpPrefixEq, OpPrefixLt:
+			ra := loadVal(int(n.A), a64TmpA)
+			rb := loadVal(int(n.B), a64TmpB)
+			a.cmp(ra, rb)
+			cond := a64CondEQ
+			if n.Op == OpPrefixLt {
+				cond = a64CondCC // unsigned <
+			}
+			a.cset(dst, cond)
+			if loc[i] < 0 {
+				storeVal(i, dst)
+			}
+			a.getNull(a64TmpA, int(n.A))
+			a.getNull(a64TmpB, int(n.B))
+			a.orr(a64TmpA, a64TmpA, a64TmpB)
+			a.setNull(i, a64TmpA)
+
+		case OpHashMix64:
+			ra := loadVal(int(n.A), a64TmpA)
+			a.lsrImm(a64TmpB, ra, 30)
+			a.eor(a64TmpA, ra, a64TmpB)
+			a.loadImm64(a64TmpB, -4658895280553007687) // 0xbf58476d1ce4e5b9
+			a.mul(a64TmpA, a64TmpA, a64TmpB)
+			a.lsrImm(a64TmpB, a64TmpA, 27)
+			a.eor(a64TmpA, a64TmpA, a64TmpB)
+			a.loadImm64(a64TmpB, -7723592293110705685) // 0x94d049bb133111eb
+			a.mul(a64TmpA, a64TmpA, a64TmpB)
+			a.lsrImm(a64TmpB, a64TmpA, 31)
+			a.eor(dst, a64TmpA, a64TmpB)
+			if loc[i] < 0 {
+				storeVal(i, dst)
+			}
+			a.getNull(a64TmpA, int(n.A))
+			a.setNull(i, a64TmpA)
 		}
 	}
 

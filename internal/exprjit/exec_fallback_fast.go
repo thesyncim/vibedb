@@ -25,7 +25,7 @@ func evalFallbackFastNoNull(p *Program, in *EvalInput, res *EvalResult) bool {
 		switch nodes[i].Op {
 		case OpColRef, OpConstI64, OpAdd, OpSub, OpMul, OpBitAnd, OpBitOr, OpBitXor,
 			OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpNot, OpSelect, OpBetween,
-			OpMin2, OpMax2, OpInBitset64:
+			OpMin2, OpMax2, OpInBitset64, OpPrefixEq, OpPrefixLt, OpHashMix64:
 		default:
 			return false
 		}
@@ -115,6 +115,16 @@ func evalFallbackFastNoNull(p *Program, in *EvalInput, res *EvalResult) bool {
 				if d < 64 && ((n.Mask>>d)&1) != 0 {
 					vals[i] = 1
 				}
+			case OpPrefixEq:
+				if uint64(vals[n.A]) == uint64(vals[n.B]) {
+					vals[i] = 1
+				}
+			case OpPrefixLt:
+				if uint64(vals[n.A]) < uint64(vals[n.B]) {
+					vals[i] = 1
+				}
+			case OpHashMix64:
+				vals[i] = int64(HashMix64(uint64(vals[n.A])))
 			}
 		}
 		if filtIdx < 0 || vals[filtIdx] != 0 {
