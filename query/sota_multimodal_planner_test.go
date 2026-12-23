@@ -157,6 +157,7 @@ func buildMMFixture(tb testing.TB, n, dim int) *mmFixture {
 		hi   int64
 	}{
 		{"0.1%", 0},
+		{"1%", 9},
 		{"5%", 49},
 		{"50%", 499},
 		{"95%", 949},
@@ -216,6 +217,7 @@ func TestMultiModalSelectivityMeasurement(t *testing.T) {
 		wantS float64
 	}{
 		{"0.1%", 0, 0.001},
+		{"1%", 9, 0.01},
 		{"5%", 49, 0.05},
 		{"50%", 499, 0.50},
 		{"95%", 949, 0.95},
@@ -264,6 +266,16 @@ func TestMultiModalPlannerRegimeSelection(t *testing.T) {
 			spec: MultiModalQuerySpec{
 				CorpusRows: N, TopK: 10,
 				HasRelFilter: true, RelExactCount: 100,
+				HasVector: true, VectorDim: 64,
+				HasIVF: true, IVFLists: 64, IVFNProbe: 8,
+			},
+			want: MMPlanBSIPreFilterRaBitQ,
+		},
+		{
+			name: "1%_vector_bsi",
+			spec: MultiModalQuerySpec{
+				CorpusRows: N, TopK: 10,
+				HasRelFilter: true, RelExactCount: 1_000,
 				HasVector: true, VectorDim: 64,
 				HasIVF: true, IVFLists: 64, IVFNProbe: 8,
 			},
@@ -363,8 +375,8 @@ func TestMultiModalEndToEndParityAcrossRegimes(t *testing.T) {
 	}
 	refDists := f.rbq.BatchDistancesInto(nil, &rbqQ)
 
-	// 1. Parity of BSIPreFilter->RaBitQEx and IVFRaBitQExPostFilter across 0.1%, 5%, 50%, 95%.
-	for _, regime := range []string{"0.1%", "5%", "50%", "95%"} {
+	// 1. Parity of BSIPreFilter->RaBitQEx (TopKSubsetInto + TopKBitsetInto) and IVFRaBitQExPostFilter across 0.1%, 1%, 5%, 50%, 95%.
+	for _, regime := range []string{"0.1%", "1%", "5%", "50%", "95%"} {
 		mv := f.masks[regime]
 		q := &MultiModalQuery{
 			Dense:     f.query,
@@ -381,6 +393,7 @@ func TestMultiModalEndToEndParityAcrossRegimes(t *testing.T) {
 			}
 		}
 
+		// 1a) Roaring -> TopKSubsetInto sparse block-skipping FastScan.
 		t0 := time.Now()
 		gotPre, err := f.exec.ExecuteForcedInto(MMPlanBSIPreFilterRaBitQ, q, sc)
 		dPre := time.Since(t0)
@@ -388,7 +401,25 @@ func TestMultiModalEndToEndParityAcrossRegimes(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !slices.Equal(gotPre, ref) {
-			t.Fatalf("regime %s BSIPreFilter parity mismatch:\n  got=%v\n  ref=%v", regime, gotPre, ref)
+			t.Fatalf("regime %s BSIPreFilter (TopKSubsetInto) parity mismatch:\n  got=%v\n  ref=%v", regime, gotPre, ref)
+		}
+
+		// 1b) DocBitset -> TopKBitsetInto sparse word+block skipping FastScan.
+		bs := make([]uint64, (f.n+63)>>6)
+		for _, id := range mv.AppendIDsInto(nil) {
+			bs[id>>6] |= uint64(1) << uint(id&63)
+		}
+		qBit := &MultiModalQuery{
+			Dense:  f.query,
+			TopK:   topK,
+			Filter: hybrid.DocFilter{DocBitset: bs},
+		}
+		gotBit, err := f.exec.ExecuteForcedInto(MMPlanBSIPreFilterRaBitQ, qBit, sc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(gotBit, ref) {
+			t.Fatalf("regime %s BSIPreFilter (TopKBitsetInto) parity mismatch:\n  got=%v\n  ref=%v", regime, gotBit, ref)
 		}
 
 		// Exact IVFRaBitQEx reference.
@@ -532,13 +563,27 @@ func TestMultiModalWarmZeroAllocs(t *testing.T) {
 		GraphDir:     vgraph.DirBoth,
 	}
 
+	bs5 := make([]uint64, (f.n+63)>>6)
+	for _, id := range mv5.AppendIDsInto(nil) {
+		bs5[id>>6] |= uint64(1) << uint(id&63)
+	}
+	qPreBit := &MultiModalQuery{
+		Dense:  f.query,
+		TopK:   10,
+		Filter: hybrid.DocFilter{DocBitset: bs5},
+	}
 	checks := []struct {
 		name string
 		fn   func()
 	}{
 		{"MeasureRoaringSelectivity", func() { _, _ = MeasureRoaringSelectivity(&mv5, uint64(f.n)) }},
-		{"BSIPreFilter->RaBitQEx", func() {
+		{"BSIPreFilter->TopKSubsetInto", func() {
 			if _, err := f.exec.ExecuteForcedInto(MMPlanBSIPreFilterRaBitQ, qPre, sc); err != nil {
+				panic(err)
+			}
+		}},
+		{"BSIPreFilter->TopKBitsetInto", func() {
+			if _, err := f.exec.ExecuteForcedInto(MMPlanBSIPreFilterRaBitQ, qPreBit, sc); err != nil {
 				panic(err)
 			}
 		}},
@@ -589,7 +634,7 @@ func BenchmarkMultiModalSelectivityRegimes(b *testing.B) {
 	defer f.close()
 
 	sc := NewMultiModalScratch()
-	for _, regime := range []string{"0.1%", "5%", "50%", "95%"} {
+	for _, regime := range []string{"0.1%", "1%", "5%", "50%", "95%"} {
 		mv := f.masks[regime]
 		q := &MultiModalQuery{
 			Dense:     f.query,
