@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"errors"
 
+	"github.com/pierrec/lz4/v4"
+
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -52,6 +54,9 @@ const (
 	StreamEncALPDecimal
 	StreamEncDict
 	StreamEncStructural
+	// StreamEncTextLZ4 stores raw, front-coded, or CSW1-FSST string blocks
+	// compressed with LZ4 inside the outer CSB2 CRC32C envelope.
+	StreamEncTextLZ4
 )
 
 // StreamColSpec defines one column of a CSB2 multi-column stream.
@@ -106,6 +111,10 @@ type csb2FastScratch struct {
 	packed   []byte
 	codeToID []uint32
 	ids      []uint32
+	lz4Comp  *lz4.Compressor
+	lz4Src   []byte
+	lz4Dst   []byte
+	cswTmp   []byte
 }
 
 // StreamDictIndexed lets callers supplying already-dictionary-coded columns
@@ -273,10 +282,11 @@ func (e *StreamBatchEncoder) EncodeBatchIndexedInto(dst []byte, cols []StreamCol
 				return dst[:start], err
 			}
 		case StreamColStructural:
-			enc = StreamEncStructural
 			var ok bool
-			if dst, ok = appendCSW1StructuralFast(dst, cols[i].Strings, &e.fast); !ok {
-				dst, _ = EncodeStructuralWireInto(dst, cols[i].Strings, &e.sc)
+			if dst, ok = appendCSW1StructuralFast(dst, cols[i].Strings, &e.fast); ok {
+				enc = StreamEncStructural
+			} else {
+				dst, enc = encodeStructuralOrTextLZ4Into(dst, cols[i].Strings, &e.sc, &e.fast)
 			}
 		}
 		colLen := len(dst) - colStart
@@ -308,6 +318,7 @@ type StreamBatchDecoder struct {
 	dicts      []*StreamDictDecoder
 	sc         StreamDictScratch
 	u64Scratch []uint64
+	lz4Scratch []byte
 	dictSnaps  []dictSnap
 	frameSeq   uint32
 }
@@ -527,7 +538,7 @@ func (d *StreamBatchDecoder) DecodeBatchInto(dst *StreamBatchOutput, frame []byt
 	// Verify every column encoding matches declared schema before mutating state.
 	for i, s := range d.spec {
 		enc := StreamColEnc(frame[dirOff+i*streamBatchDirEntryLen])
-		if enc != expectedStreamEnc(s.Type) {
+		if !validStreamEnc(s.Type, enc) {
 			return ErrStreamBatchSchema
 		}
 	}
@@ -606,10 +617,18 @@ func (d *StreamBatchDecoder) DecodeBatchInto(dst *StreamBatchOutput, frame []byt
 			dst.Cols[i].Strings = r
 
 		case StreamColStructural:
-			b, r, _, err := DecodeStructuralWireInto(dst.StringBytes[i][:0], dst.Cols[i].Strings[:0], payload, &d.sc)
-			if err != nil {
+			enc := StreamColEnc(frame[off])
+			var b []byte
+			var r [][]byte
+			var derr error
+			if enc == StreamEncTextLZ4 {
+				b, r, d.lz4Scratch, derr = DecodeTextLZ4Into(dst.StringBytes[i][:0], dst.Cols[i].Strings[:0], d.lz4Scratch, payload, rowCount)
+			} else {
+				b, r, _, derr = DecodeStructuralWireInto(dst.StringBytes[i][:0], dst.Cols[i].Strings[:0], payload, &d.sc)
+			}
+			if derr != nil {
 				rollback()
-				return err
+				return derr
 			}
 			dst.StringBytes[i] = b
 			dst.Cols[i].Strings = r
@@ -619,6 +638,13 @@ func (d *StreamBatchDecoder) DecodeBatchInto(dst *StreamBatchOutput, frame []byt
 	d.dictSnaps = d.dictSnaps[:0]
 	d.frameSeq++
 	return nil
+}
+
+func validStreamEnc(t StreamColType, enc StreamColEnc) bool {
+	if t == StreamColStructural {
+		return enc == StreamEncStructural || enc == StreamEncTextLZ4
+	}
+	return enc == expectedStreamEnc(t)
 }
 
 func expectedStreamEnc(t StreamColType) StreamColEnc {
