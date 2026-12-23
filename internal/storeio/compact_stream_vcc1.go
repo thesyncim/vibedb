@@ -914,17 +914,15 @@ func (v compactStreamView) decodeCrossDeltaBatchInto(dst, colA, unpackTmp []int6
 	return true
 }
 
-func (v compactStreamView) appendCrossFDAt(dst []byte, ordinal int, refID uint32) ([]byte, bool) {
+func (v compactStreamView) crossFDIDAt(ordinal int, refID uint32) (int, bool) {
 	if ordinal < 0 || ordinal >= v.count || len(v.data) < vccCrossFDHdrBytes {
-		return dst, false
+		return 0, false
 	}
 	refDictCount := int(binary.LittleEndian.Uint16(v.data[2:]))
 	excCount := int(binary.LittleEndian.Uint16(v.data[4:]))
 	mapWidth := int(v.data[6])
 	mapLen := refDictCount * mapWidth
 	stride := 2 + mapWidth
-	var bID int
-	foundExc := false
 	if excCount != 0 {
 		excData := v.data[vccCrossFDHdrBytes+mapLen:]
 		lo, hi := 0, excCount
@@ -938,24 +936,38 @@ func (v compactStreamView) appendCrossFDAt(dst []byte, ordinal int, refID uint32
 			}
 		}
 		if lo < excCount && int(binary.LittleEndian.Uint16(excData[lo*stride:])) == ordinal {
+			var bID int
 			if mapWidth == 1 {
 				bID = int(excData[lo*stride+2])
 			} else {
 				bID = int(binary.LittleEndian.Uint16(excData[lo*stride+2:]))
 			}
-			foundExc = true
+			if bID >= v.dictCount {
+				return 0, false
+			}
+			return bID, true
 		}
 	}
-	if !foundExc {
-		if int(refID) >= refDictCount {
-			return dst, false
-		}
-		mapData := v.data[vccCrossFDHdrBytes : vccCrossFDHdrBytes+mapLen]
-		if mapWidth == 1 {
-			bID = int(mapData[refID])
-		} else {
-			bID = int(binary.LittleEndian.Uint16(mapData[int(refID)*2:]))
-		}
+	if int(refID) >= refDictCount {
+		return 0, false
+	}
+	mapData := v.data[vccCrossFDHdrBytes : vccCrossFDHdrBytes+mapLen]
+	var bID int
+	if mapWidth == 1 {
+		bID = int(mapData[refID])
+	} else {
+		bID = int(binary.LittleEndian.Uint16(mapData[int(refID)*2:]))
+	}
+	if bID >= v.dictCount {
+		return 0, false
+	}
+	return bID, true
+}
+
+func (v compactStreamView) appendCrossFDAt(dst []byte, ordinal int, refID uint32) ([]byte, bool) {
+	bID, ok := v.crossFDIDAt(ordinal, refID)
+	if !ok {
+		return dst, false
 	}
 	entry, ok := v.dictionaryEntry(bID)
 	if !ok {

@@ -599,7 +599,7 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 				values[ordinal] = canonical[span.Start:span.End]
 			}
 			stream := scratch.stream.encodeShape(values, shapeRows, rowCount)
-			if scratch.enableVCC1 && len(shapeRows) >= vccMinShapeRows {
+			if len(shapeRows) >= vccMinShapeRows {
 				if vccStream, used := scratch.vcc.maybeEncodeShapeVCC1(hole, stream); used {
 					stream = vccStream
 					hasVCC1 = true

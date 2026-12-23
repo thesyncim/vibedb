@@ -540,3 +540,187 @@ func BenchmarkCompactStreamVCC1(b *testing.B) {
 		}
 	})
 }
+
+func TestCompactStreamVCC1ScanParityAndZeroAllocs(t *testing.T) {
+	records := buildVCC1TestLeafRecords(1024, 0x7777)
+	_, payload, view := buildVCC1LeafView(t, records, 1)
+	if payload[11]&compactPrimaryHasVCC1 == 0 {
+		t.Fatal("expected compactPrimaryHasVCC1")
+	}
+	var dec CompactPrimaryScanDecoder
+	var fast CompactPrimaryScanFast
+	dst := make([]byte, 0, 2048)
+
+	seen := 0
+	var handled bool
+	var err error
+	dst, seen, handled, err = fast.drainLeaf(&dec, dst, &view, 0, 0, len(records), func(k, v []byte) error {
+		if !bytes.Equal(k, records[seen].Key) || !bytes.Equal(v, records[seen].Value.Inline) {
+			return fmt.Errorf("drainLeaf row %d got (%q,%q) want (%q,%q)", seen, k, v, records[seen].Key, records[seen].Value.Inline)
+		}
+		seen++
+		return nil
+	})
+	if err != nil || !handled || seen != len(records) {
+		t.Fatalf("drainLeaf handled=%v seen=%d err=%v", handled, seen, err)
+	}
+	if allocs := testing.AllocsPerRun(20, func() {
+		var n int
+		var ok bool
+		var e error
+		dst, n, ok, e = fast.drainLeaf(&dec, dst, &view, 0, 0, len(records), func(_, _ []byte) error { return nil })
+		if e != nil || !ok || n != len(records) {
+			t.Fatalf("warm drainLeaf failed: ok=%v n=%d err=%v", ok, n, e)
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm VCC1 drainLeaf allocs = %v, want 0", allocs)
+	}
+
+	// Verify CompactPrimaryScanDecoder.appendValue fallback also handles VCC1 identically.
+	dec.ClearBorrowed()
+	buf := make([]byte, 0, 512)
+	for i, rec := range records {
+		var ok bool
+		buf, ok = dec.appendValue(buf[:0], &view, 0, i, 0, i)
+		if !ok || !bytes.Equal(buf, rec.Value.Inline) {
+			t.Fatalf("decoder appendValue row %d got (%q,%v) want %q", i, buf, ok, rec.Value.Inline)
+		}
+	}
+}
+
+func TestCompactStreamVCC1DefaultOnMergeColumnBlockAndLateMatGuard(t *testing.T) {
+	records := buildVCC1TestLeafRecords(1024, 0x8888)
+	builder := NewUnifiedPrimaryLeafBuilder()
+	payload, err := BuildCompactPrimaryStripePayload(records, builder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if payload[11]&compactPrimaryHasVCC1 == 0 {
+		t.Fatal("expected default BuildCompactPrimaryStripePayload to enable VCC1")
+	}
+	extent := int(physicalPageQuantum)
+	for extent < PageHeaderSize+len(payload)+PageTrailerSize {
+		extent <<= 1
+	}
+	storeID := unifiedTestStoreID()
+	hdr := CommonPrimaryLeafHeader{StoreID: storeID, Generation: 1, Bucket: 0, PageSize: uint32(extent)}
+	page, err := EncodeCompactPrimaryStripe(make([]byte, extent), hdr, records, builder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logicalID, _ := CommonPrimaryLeafLogicalID(0)
+	view, err := OpenCompactPrimaryStripe(
+		page, storeID, 0,
+		PageRef{Offset: 4096, Length: uint32(extent), LogicalID: logicalID, Generation: 1, Kind: PagePrimaryLeaf},
+		1, unifiedTestBounds(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. LateMat / LateMatAgg / LateMatGroupBy must fail closed cleanly on VCC1 leaves.
+	var lm LateMatScratch
+	var gb GroupByScratch
+	if _, ok, err := view.ExecuteLateMat(&LeafQuery{}, &lm, nil); err != nil || ok {
+		t.Fatalf("ExecuteLateMat got ok=%v err=%v, want false/nil", ok, err)
+	}
+	var acc [1]LeafAggAcc
+	if _, ok, err := view.ExecuteLateMatAgg(&LeafQuery{}, []LeafAggSpec{{Op: LeafAggCountStar}}, acc[:], &lm); err != nil || ok {
+		t.Fatalf("ExecuteLateMatAgg got ok=%v err=%v, want false/nil", ok, err)
+	}
+	if _, ok, err := view.ExecuteLateMatGroupBy(&LeafQuery{}, LeafGroupKey{Key: []byte("country")}, []LeafAggSpec{{Op: LeafAggCountStar}}, &gb); err != nil || ok {
+		t.Fatalf("ExecuteLateMatGroupBy got ok=%v err=%v, want false/nil", ok, err)
+	}
+
+	// 2. ColumnBlockWorkspace.load must decode CrossDelta (int & date) and CrossFD (dict) accurately at 0 allocs warm.
+	cols := []string{"country", "created_at", "currency", "order_date", "region", "ship_date", "tz", "updated_at"}
+	resolvers := make([]UnifiedHoleResolver, len(cols))
+	for i, c := range cols {
+		if err := resolvers[i].SetPath([]byte("/" + c)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var ws ColumnBlockWorkspace
+	if !ws.load(&view, resolvers, 0, len(records)) {
+		t.Fatal("ColumnBlockWorkspace.load returned false on VCC1 leaf")
+	}
+	if ws.blocks[1].Kind != ColumnBlockInts || ws.blocks[7].Kind != ColumnBlockInts {
+		t.Fatalf("expected int blocks for created_at/updated_at, got %v/%v", ws.blocks[1].Kind, ws.blocks[7].Kind)
+	}
+	if ws.blocks[2].Kind != ColumnBlockDict || ws.blocks[6].Kind != ColumnBlockDict {
+		t.Fatalf("expected dict blocks for currency/tz, got %v/%v", ws.blocks[2].Kind, ws.blocks[6].Kind)
+	}
+	if ws.blocks[5].Kind != ColumnBlockJSON {
+		t.Fatalf("expected json block for ship_date, got %v", ws.blocks[5].Kind)
+	}
+	for i, rec := range records {
+		want := fmt.Sprintf(
+			`{"country":%q,"created_at":%d,"currency":%q,"order_date":%s,"region":%q,"ship_date":%s,"tz":%q,"updated_at":%d}`,
+			string(ws.blocks[0].Entries[ws.blocks[0].Codes[i]][1:len(ws.blocks[0].Entries[ws.blocks[0].Codes[i]])-1]),
+			ws.blocks[1].Ints[i],
+			string(ws.blocks[2].Entries[ws.blocks[2].Codes[i]][1:len(ws.blocks[2].Entries[ws.blocks[2].Codes[i]])-1]),
+			string(ws.blocks[3].Data[ws.blocks[3].Spans[i].Start:ws.blocks[3].Spans[i].End]),
+			string(ws.blocks[4].Entries[ws.blocks[4].Codes[i]][1:len(ws.blocks[4].Entries[ws.blocks[4].Codes[i]])-1]),
+			string(ws.blocks[5].Data[ws.blocks[5].Spans[i].Start:ws.blocks[5].Spans[i].End]),
+			string(ws.blocks[6].Entries[ws.blocks[6].Codes[i]][1:len(ws.blocks[6].Entries[ws.blocks[6].Codes[i]])-1]),
+			ws.blocks[7].Ints[i],
+		)
+		if want != string(rec.Value.Inline) {
+			t.Fatalf("ColumnBlock row %d:\n got: %s\nwant: %s", i, want, rec.Value.Inline)
+		}
+	}
+	if allocs := testing.AllocsPerRun(20, func() {
+		if !ws.load(&view, resolvers, 0, len(records)) {
+			t.Fatal("warm load failed")
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm VCC1 ColumnBlockWorkspace.load allocs = %v, want 0", allocs)
+	}
+
+	// 3. MergeCompactPrimaryStripe must round-trip updates, deletes, and inserts cleanly.
+	updatedDoc := []byte(`{"country":"JP","created_at":1705000000,"currency":"JPY","order_date":"2024-06-15","region":"ap-northeast-1","ship_date":"2024-06-17","tz":"Asia/Tokyo","updated_at":1705000123}`)
+	changes := []CompactPrimaryChange{
+		{Key: records[10].Key, Remove: true},
+		{Key: records[50].Key, Value: CommonPrimaryLeafValue{Inline: updatedDoc}},
+		{Key: []byte("ord:99999999"), Value: CommonPrimaryLeafValue{Inline: updatedDoc}},
+	}
+	mergeHdr := CommonPrimaryLeafHeader{StoreID: storeID, Generation: 2, Bucket: 0, PageSize: uint32(extent)}
+	mergedPage, mergedRows, err := MergeCompactPrimaryStripe(make([]byte, extent), mergeHdr, &view, changes, len(records)+16, builder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mergedRows != len(records) {
+		t.Fatalf("mergedRows = %d, want %d", mergedRows, len(records))
+	}
+	mergedView, err := OpenCompactPrimaryStripe(
+		mergedPage, storeID, 0,
+		PageRef{Offset: 4096, Length: uint32(extent), LogicalID: logicalID, Generation: 2, Kind: PagePrimaryLeaf},
+		2, unifiedTestBounds(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []CommonPrimaryLeafRecord
+	for i, r := range records {
+		if i == 10 {
+			continue
+		}
+		if i == 50 {
+			want = append(want, CommonPrimaryLeafRecord{Key: r.Key, Value: CommonPrimaryLeafValue{Inline: updatedDoc}})
+			continue
+		}
+		want = append(want, r)
+	}
+	want = append(want, CommonPrimaryLeafRecord{Key: []byte("ord:99999999"), Value: CommonPrimaryLeafValue{Inline: updatedDoc}})
+	var buf []byte
+	for i, w := range want {
+		k, ok := mergedView.AppendKey(buf[:0], i)
+		if !ok || !bytes.Equal(k, w.Key) {
+			t.Fatalf("merged row %d key got (%q,%v) want %q", i, k, ok, w.Key)
+		}
+		v, ok := mergedView.AppendValue(buf[:0], i)
+		if !ok || !bytes.Equal(v, w.Value.Inline) {
+			t.Fatalf("merged row %d val got (%q,%v) want %q", i, v, ok, w.Value.Inline)
+		}
+	}
+}

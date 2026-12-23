@@ -2,6 +2,7 @@ package storeio
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"slices"
@@ -336,7 +337,7 @@ func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumns(base *CompactPrimaryStrip
 			}
 			streamRaw = streamRaw[stream.encoded:]
 			spans := b.spans[int(m.first[shape])+hole:]
-			if err := b.decodeMergeColumn(base, &stream, shape, entry.rows, holes, spans); err != nil {
+			if err := b.decodeMergeColumn(base, entry.streamRaw, &stream, shape, hole, entry.rows, holes, spans); err != nil {
 				return err
 			}
 		}
@@ -346,9 +347,12 @@ func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumns(base *CompactPrimaryStrip
 
 // decodeMergeColumn decodes one stream into every holes-th element of spans.
 func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumn(
-	base *CompactPrimaryStripeView, stream *compactStreamView, shape, rows, holes int, spans []UnifiedTokenSpan,
+	base *CompactPrimaryStripeView, shapeStreamRaw []byte, stream *compactStreamView, shape, hole, rows, holes int, spans []UnifiedTokenSpan,
 ) error {
 	var state compactStreamSequentialState
+	if stream.kind == compactStreamCrossDelta || stream.kind == compactStreamCrossFD {
+		return b.decodeMergeColumnVCC1(base, shapeStreamRaw, stream, hole, rows, holes, spans)
+	}
 	if stream.kind == compactStreamRankAffine {
 		// These values follow the row in the leaf, not the row in the shape.
 		at := 0
@@ -375,6 +379,73 @@ func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumn(
 		spans[row*holes] = UnifiedTokenSpan{Start: uint32(start), End: uint32(len(b.heap))}
 	}
 	return nil
+}
+
+// decodeMergeColumnVCC1 decodes a cross-column delta or FD stream into every
+// holes-th element of spans by resolving its referenced prior hole.
+func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumnVCC1(
+	base *CompactPrimaryStripeView, shapeStreamRaw []byte, stream *compactStreamView, hole, rows, holes int, spans []UnifiedTokenSpan,
+) error {
+	if stream.kind == compactStreamCrossDelta {
+		if len(stream.data) < vccCrossDeltaHdrBytes {
+			return ErrCommonPrimaryLeafCorrupt
+		}
+		refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
+		refStream, ok := compactStreamAtHole(shapeStreamRaw, base.dict, refHole)
+		if !ok || !stream.validateCrossDeltaRef(hole, &refStream) {
+			return ErrCommonPrimaryLeafCorrupt
+		}
+		for row := range rows {
+			refVal, rok := refStream.vccIntAt(row)
+			if !rok {
+				return ErrCommonPrimaryLeafCorrupt
+			}
+			start := len(b.heap)
+			if b.heap, ok = stream.appendCrossDeltaAt(b.heap, row, refVal); !ok {
+				return ErrCommonPrimaryLeafCorrupt
+			}
+			spans[row*holes] = UnifiedTokenSpan{Start: uint32(start), End: uint32(len(b.heap))}
+		}
+		return nil
+	}
+	if len(stream.data) < vccCrossFDHdrBytes {
+		return ErrCommonPrimaryLeafCorrupt
+	}
+	refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
+	refStream, ok := compactStreamAtHole(shapeStreamRaw, base.dict, refHole)
+	if !ok || !stream.validateCrossFDRef(hole, &refStream) {
+		return ErrCommonPrimaryLeafCorrupt
+	}
+	for row := range rows {
+		refID, rok := refStream.vccDictIDAt(row)
+		if !rok {
+			return ErrCommonPrimaryLeafCorrupt
+		}
+		start := len(b.heap)
+		if b.heap, ok = stream.appendCrossFDAt(b.heap, row, refID); !ok {
+			return ErrCommonPrimaryLeafCorrupt
+		}
+		spans[row*holes] = UnifiedTokenSpan{Start: uint32(start), End: uint32(len(b.heap))}
+	}
+	return nil
+}
+
+func compactStreamAtHole(streamRaw []byte, dict *TableDict, target int) (compactStreamView, bool) {
+	if target < 0 {
+		return compactStreamView{}, false
+	}
+	raw := streamRaw
+	for i := 0; i <= target; i++ {
+		s, ok := admittedCompactStreamWithDict(raw, dict)
+		if !ok {
+			return compactStreamView{}, false
+		}
+		if i == target {
+			return s, true
+		}
+		raw = raw[s.encoded:]
+	}
+	return compactStreamView{}, false
 }
 
 // adoptShape maps a stored shape to a builder shape: an equal one that a

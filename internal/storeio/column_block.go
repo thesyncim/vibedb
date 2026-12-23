@@ -621,7 +621,7 @@ func columnBlockClass(v *compactStreamView) ColumnBlockKind {
 		if v.data[0]&1 != 0 && len(prefix) != 0 && len(suffix) != 0 && prefix[0] == '"' {
 			return ColumnBlockDigits
 		}
-	case compactStreamDictionary:
+	case compactStreamDictionary, compactStreamCrossFD:
 		if v.dictCount == 0 {
 			return ColumnBlockJSON
 		}
@@ -635,6 +635,10 @@ func columnBlockClass(v *compactStreamView) ColumnBlockKind {
 			}
 		}
 		return ColumnBlockInts
+	case compactStreamCrossDelta:
+		if len(v.data) >= vccCrossDeltaHdrBytes && v.data[3]&vccStreamFlagDate == 0 {
+			return ColumnBlockInts
+		}
 	}
 	return ColumnBlockJSON
 }
@@ -742,9 +746,9 @@ func (w *ColumnBlockWorkspace) loadColumn(col, start, rows int) bool {
 		case source.kind == columnPathContainer:
 			ok = w.loadContainer(scratch, source, s, start, scratch.spans[at:at+n])
 		case b.Kind == ColumnBlockJSON:
-			ok = w.loadSpans(scratch, &w.views[source.view], s, start, scratch.spans[at:at+n])
+			ok = w.loadSpans(scratch, &w.views[source.view], w.views[source.view-source.hole:], source.hole, s, start, scratch.spans[at:at+n])
 		default:
-			ok = w.loadInts(scratch, b.Kind, &w.views[source.view], s, start, scratch.ints[at:at+n])
+			ok = w.loadInts(scratch, b.Kind, &w.views[source.view], w.views[source.view-source.hole:], source.hole, s, start, scratch.ints[at:at+n])
 		}
 		if !ok {
 			return false
@@ -806,6 +810,7 @@ func (w *ColumnBlockWorkspace) loadShape(b *ColumnBlock, source *columnSource, s
 	b.Shape.Static = source.static[source.from:source.to]
 	holes, columns := len(w.holes), len(w.holeCols)
 	last := 0
+	shapeBase := source.view - source.hole
 	for h := range source.holes {
 		at := int(readUint32(source.ends[(source.hole+h)*4:])) - source.from
 		if at < last || at > len(b.Shape.Static) {
@@ -813,7 +818,7 @@ func (w *ColumnBlockWorkspace) loadShape(b *ColumnBlock, source *columnSource, s
 		}
 		last = at
 		w.holes = append(w.holes, uint32(at))
-		if !w.loadHole(&w.views[source.view+h], shape, start) {
+		if !w.loadHole(&w.views[source.view+h], w.views[shapeBase:], source.hole+h, shape, start) {
 			return false
 		}
 	}
@@ -822,7 +827,7 @@ func (w *ColumnBlockWorkspace) loadShape(b *ColumnBlock, source *columnSource, s
 }
 
 // loadHole appends one stream's values for shape's rows to w.holeCols.
-func (w *ColumnBlockWorkspace) loadHole(view *compactStreamView, shape, start int) bool {
+func (w *ColumnBlockWorkspace) loadHole(view *compactStreamView, shapeViews []compactStreamView, hole, shape, start int) bool {
 	if w.holesUsed == len(w.holeData) {
 		w.holeData = append(w.holeData, columnBlockScratch{})
 	}
@@ -834,13 +839,13 @@ func (w *ColumnBlockWorkspace) loadHole(view *compactStreamView, shape, start in
 	ok := false
 	if b.Kind == ColumnBlockJSON {
 		scratch.spans = columnGrow(scratch.spans, n)
-		ok = w.loadSpans(scratch, view, shape, start, scratch.spans)
+		ok = w.loadSpans(scratch, view, shapeViews, hole, shape, start, scratch.spans)
 	} else {
 		if b.Kind == ColumnBlockDigits {
 			b.setAffixes(view)
 		}
 		scratch.ints = columnGrow(scratch.ints, n)
-		ok = w.loadInts(scratch, b.Kind, view, shape, start, scratch.ints)
+		ok = w.loadInts(scratch, b.Kind, view, shapeViews, hole, shape, start, scratch.ints)
 	}
 	b.lend(scratch)
 	w.holeCols = append(w.holeCols, b)
@@ -864,42 +869,56 @@ func mergeShapeRuns[T any](vals []T, rowShape []uint16, next []int) {
 
 // loadInts decodes one shape's integers, digit values, or dictionary codes.
 func (w *ColumnBlockWorkspace) loadInts(
-	scratch *columnBlockScratch, kind ColumnBlockKind, v *compactStreamView, shape, start int, out []int64,
+	scratch *columnBlockScratch, kind ColumnBlockKind, v *compactStreamView, shapeViews []compactStreamView, hole, shape, start int, out []int64,
 ) bool {
 	first := w.counts[shape].first
 	switch v.kind {
+	case compactStreamCrossDelta:
+		if len(v.data) < vccCrossDeltaHdrBytes {
+			return false
+		}
+		refHole := int(binary.LittleEndian.Uint16(v.data[0:]))
+		if refHole >= hole || refHole >= len(shapeViews) || !v.validateCrossDeltaRef(hole, &shapeViews[refHole]) {
+			return false
+		}
+		ref := &shapeViews[refHole]
+		for i := range out {
+			refVal, ok := ref.vccIntAt(first + i)
+			if !ok {
+				return false
+			}
+			val, _, ok := v.decodeCrossDeltaAt(first+i, refVal)
+			if !ok {
+				return false
+			}
+			out[i] = val
+		}
+		return true
+	case compactStreamCrossFD:
+		if len(v.data) < vccCrossFDHdrBytes {
+			return false
+		}
+		refHole := int(binary.LittleEndian.Uint16(v.data[0:]))
+		if refHole >= hole || refHole >= len(shapeViews) || !v.validateCrossFDRef(hole, &shapeViews[refHole]) {
+			return false
+		}
+		ref := &shapeViews[refHole]
+		if !w.dictionaryCodes(out, ref, first) {
+			return false
+		}
+		for i, refID := range out {
+			bID, ok := v.crossFDIDAt(first+i, uint32(refID))
+			if !ok {
+				return false
+			}
+			out[i] = int64(bID)
+		}
+		return finishDictionaryLoad(w, scratch, kind, v, out)
 	case compactStreamDictionary:
 		if !w.dictionaryCodes(out, v, first) {
 			return false
 		}
-		if kind == ColumnBlockInts && len(out) < v.dictCount {
-			for i, code := range out {
-				entry, _ := v.dictionaryEntry(int(code))
-				out[i], _ = CanonicalIntValue(entry)
-			}
-			return true
-		}
-		if kind == ColumnBlockInts {
-			w.dictInts = columnGrow(w.dictInts, v.dictCount)
-			for id := range w.dictInts {
-				entry, _ := v.dictionaryEntry(id)
-				w.dictInts[id], _ = CanonicalIntValue(entry)
-			}
-			for i, code := range out {
-				out[i] = w.dictInts[code]
-			}
-			return true
-		}
-		if shift := int64(len(scratch.entries)); shift != 0 {
-			for i := range out {
-				out[i] += shift
-			}
-		}
-		for id := range v.dictCount {
-			entry, _ := v.dictionaryEntry(id)
-			scratch.entries = append(scratch.entries, entry)
-		}
-		return true
+		return finishDictionaryLoad(w, scratch, kind, v, out)
 	case compactStreamFOR:
 		base := int64(binary.LittleEndian.Uint64(v.data))
 		if base > 0 && uint64(1)<<v.width-1 > uint64(1<<63-1)-uint64(base) {
@@ -945,6 +964,37 @@ func (w *ColumnBlockWorkspace) loadInts(
 		}
 	}
 	return false
+}
+
+func finishDictionaryLoad(w *ColumnBlockWorkspace, scratch *columnBlockScratch, kind ColumnBlockKind, v *compactStreamView, out []int64) bool {
+	if kind == ColumnBlockInts && len(out) < v.dictCount {
+		for i, code := range out {
+			entry, _ := v.dictionaryEntry(int(code))
+			out[i], _ = CanonicalIntValue(entry)
+		}
+		return true
+	}
+	if kind == ColumnBlockInts {
+		w.dictInts = columnGrow(w.dictInts, v.dictCount)
+		for id := range w.dictInts {
+			entry, _ := v.dictionaryEntry(id)
+			w.dictInts[id], _ = CanonicalIntValue(entry)
+		}
+		for i, code := range out {
+			out[i] = w.dictInts[code]
+		}
+		return true
+	}
+	if shift := int64(len(scratch.entries)); shift != 0 {
+		for i := range out {
+			out[i] += shift
+		}
+	}
+	for id := range v.dictCount {
+		entry, _ := v.dictionaryEntry(id)
+		scratch.entries = append(scratch.entries, entry)
+	}
+	return true
 }
 
 func (w *ColumnBlockWorkspace) dictionaryCodes(out []int64, v *compactStreamView, first int) bool {
@@ -1047,11 +1097,62 @@ func packedDeltaInts(out []int64, data []byte, count, first, prefix int) bool {
 
 // loadSpans renders one shape's exact spellings into scratch.data.
 func (w *ColumnBlockWorkspace) loadSpans(
-	scratch *columnBlockScratch, v *compactStreamView, shape, start int, spans []ColumnSpan,
+	scratch *columnBlockScratch, v *compactStreamView, shapeViews []compactStreamView, hole, shape, start int, spans []ColumnSpan,
 ) bool {
 	first := w.counts[shape].first
 	data := scratch.data
 	switch v.kind {
+	case compactStreamCrossDelta:
+		if len(v.data) < vccCrossDeltaHdrBytes {
+			return false
+		}
+		refHole := int(binary.LittleEndian.Uint16(v.data[0:]))
+		if refHole >= hole || refHole >= len(shapeViews) || !v.validateCrossDeltaRef(hole, &shapeViews[refHole]) {
+			return false
+		}
+		ref := &shapeViews[refHole]
+		for i := range spans {
+			refVal, ok := ref.vccIntAt(first + i)
+			if !ok {
+				return false
+			}
+			begin := len(data)
+			if data, ok = v.appendCrossDeltaAt(data, first+i, refVal); !ok {
+				return false
+			}
+			spans[i] = ColumnSpan{uint32(begin), uint32(len(data))}
+		}
+	case compactStreamCrossFD:
+		if len(v.data) < vccCrossFDHdrBytes {
+			return false
+		}
+		refHole := int(binary.LittleEndian.Uint16(v.data[0:]))
+		if refHole >= hole || refHole >= len(shapeViews) || !v.validateCrossFDRef(hole, &shapeViews[refHole]) {
+			return false
+		}
+		ref := &shapeViews[refHole]
+		w.codes = columnGrow(w.codes, len(spans))
+		if !w.dictionaryCodes(w.codes, ref, first) {
+			return false
+		}
+		base := uint32(len(data))
+		scratch.data = append(data, v.dictData...)
+		for i, refID := range w.codes {
+			code, ok := v.crossFDIDAt(first+i, uint32(refID))
+			if !ok {
+				return false
+			}
+			begin := uint32(0)
+			if code != 0 {
+				begin = uint32(binary.LittleEndian.Uint16(v.dictDir[(code-1)*2:]))
+			}
+			end := uint32(binary.LittleEndian.Uint16(v.dictDir[code*2:]))
+			if end < begin || int(end) > len(v.dictData) {
+				return false
+			}
+			spans[i] = ColumnSpan{base + begin, base + end}
+		}
+		return true
 	case compactStreamDictionary:
 		w.codes = columnGrow(w.codes, len(spans))
 		if !w.dictionaryCodes(w.codes, v, first) {
@@ -1116,13 +1217,14 @@ func (w *ColumnBlockWorkspace) loadContainer(
 	pieces.spans = columnGrow(pieces.spans, rows*source.holes)
 	w.bounds = columnGrow(w.bounds, source.holes)
 	from := source.from
+	shapeBase := source.view - source.hole
 	for i := range w.bounds {
 		to := int(readUint32(source.ends[(source.hole+i)*4:]))
 		if to < from || to > source.to {
 			return false
 		}
 		rendered := pieces.spans[i*rows : (i+1)*rows]
-		if !w.loadSpans(pieces, &w.views[source.view+i], shape, start, rendered) {
+		if !w.loadSpans(pieces, &w.views[source.view+i], w.views[shapeBase:], source.hole+i, shape, start, rendered) {
 			return false
 		}
 		w.bounds[i] = columnPiece{spans: rendered, from: from, to: to}
