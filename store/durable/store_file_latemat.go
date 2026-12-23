@@ -12,13 +12,15 @@ import (
 // Handled=false and a nil error so callers can fall back seamlessly.
 var ErrLateMatUnsupported = errors.New("vibedb: late materialization unsupported on leaf")
 
-// DurableLateMatScratch holds reusable caller-owned state so Table.ExecuteLateMat
-// and Snapshot.ExecuteLateMat perform zero heap allocations when warm.
+// DurableLateMatScratch holds reusable caller-owned state so Table.ExecuteLateMat,
+// Snapshot.ExecuteLateMat, Table.ExecuteLateMatAgg, and Snapshot.ExecuteLateMatAgg
+// perform zero heap allocations when warm.
 type DurableLateMatScratch struct {
-	Snap     Snapshot
-	Cursor   storeio.PrimaryGraphCursor
-	Fallback []byte
-	LateMat  storeio.LateMatScratch
+	Snap      Snapshot
+	Cursor    storeio.PrimaryGraphCursor
+	Fallback  []byte
+	LateMat   storeio.LateMatScratch
+	TableDict *storeio.TableDict
 	// Proven-absent single-key cache stamped by (storeID, primaryRoot) for
 	// immutable clean generations (zero false negatives, zero allocations).
 	absentStore [16]byte
@@ -182,6 +184,9 @@ func (s *Snapshot) ExecuteLateMat(
 		} else {
 			leafQuery.Limit = 0
 		}
+		if sc.TableDict != nil {
+			view = view.WithTableDict(sc.TableDict)
+		}
 		m, supported, err := view.ExecuteLateMat(&leafQuery, &sc.LateMat, visit)
 		if err != nil {
 			res.Leaves++
@@ -213,6 +218,153 @@ func (s *Snapshot) ExecuteLateMat(
 		}
 		if err := cursor.NextLeaf(); err != nil {
 			return res, err
+		}
+	}
+}
+
+// ExecuteLateMatAgg evaluates query directly over clean compact .vjc leaves of c
+// and accumulates COUNT/SUM/MIN/MAX aggregates into acc with zero row
+// materialization and zero heap allocations warm.
+// Callers must zero-initialize acc before starting a query.
+func (c *Table) ExecuteLateMatAgg(
+	query *storeio.LeafQuery,
+	specs []storeio.LeafAggSpec,
+	acc []storeio.LeafAggAcc,
+	sc *DurableLateMatScratch,
+) (DurableLateMatResult, error) {
+	if c == nil {
+		return DurableLateMatResult{}, ErrClosed
+	}
+	if sc == nil || len(specs) != len(acc) || len(specs) > 32 {
+		return DurableLateMatResult{Handled: false}, nil
+	}
+	if c.isColumnar() || c.primaryUnifiedOverlay.hasPending() {
+		return DurableLateMatResult{Handled: false}, nil
+	}
+	if err := c.SnapshotInto(&sc.Snap); err != nil {
+		return DurableLateMatResult{}, err
+	}
+	defer sc.Snap.Close()
+	return sc.Snap.ExecuteLateMatAgg(query, specs, acc, sc)
+}
+
+// ExecuteLateMatAgg evaluates query over clean compact .vjc leaves pinned by s
+// and accumulates specs into acc directly over compressed streams.
+// On unsupported leaf/column/overflow, restores acc and returns Handled=false.
+func (s *Snapshot) ExecuteLateMatAgg(
+	query *storeio.LeafQuery,
+	specs []storeio.LeafAggSpec,
+	acc []storeio.LeafAggAcc,
+	sc *DurableLateMatScratch,
+) (DurableLateMatResult, error) {
+	if s == nil || s.collection == nil || s.state == nil {
+		return DurableLateMatResult{}, ErrClosed
+	}
+	if sc == nil || len(specs) != len(acc) || len(specs) > 32 {
+		return DurableLateMatResult{Handled: false}, nil
+	}
+	if s.collection.isColumnar() || s.collection.primaryUnifiedOverlay.hasPending() {
+		return DurableLateMatResult{Handled: false}, nil
+	}
+	var preds, orPreds []storeio.LeafPredicate
+	if query != nil {
+		if len(query.Preds) > 32 || len(query.OrPreds) > 32 {
+			return DurableLateMatResult{Handled: false}, nil
+		}
+		preds = query.Preds
+		orPreds = query.OrPreds
+	}
+	root := &s.state.root
+	// Exact proven-absent key fast skip for immutable clean generations.
+	if sc.absentStore != root.StoreID || sc.absentRoot != root.PrimaryRoot {
+		sc.absentStore = root.StoreID
+		sc.absentRoot = root.PrimaryRoot
+		sc.absentCount = 0
+	} else if sc.absentCount > 0 {
+		for i := range preds {
+			p := &preds[i]
+			if p.Negate || !p.Op.RequiresPresence() || len(p.Key) == 0 || len(p.Key) > 64 {
+				continue
+			}
+			for j := range sc.absentCount {
+				if int(sc.absentLen[j]) == len(p.Key) && string(sc.absentKeys[j][:sc.absentLen[j]]) == string(p.Key) {
+					return DurableLateMatResult{Handled: true}, nil
+				}
+			}
+		}
+	}
+
+	leafBounds := storeio.CommonPrimaryLeafBounds{
+		FileEnd:           s.state.fileEnd,
+		NextLogicalID:     root.NextLogicalID,
+		AllocationQuantum: root.PageSize,
+	}
+	cursor := &sc.Cursor
+	if err := storeio.InitPrimaryGraphCursor(
+		cursor, s.collection.cache, root.PrimaryRoot, s.catalogBounds(), leafBounds, nil, nil,
+	); err != nil {
+		return DurableLateMatResult{}, err
+	}
+	cursor.AdoptSpliceScratch(sc.Fallback)
+	defer func() {
+		sc.Fallback = cursor.ReleaseSpliceScratch()
+		cursor.Close()
+		*cursor = storeio.PrimaryGraphCursor{}
+	}()
+
+	var saved [32]storeio.LeafAggAcc
+	copy(saved[:len(acc)], acc)
+
+	var res DurableLateMatResult
+	for {
+		_, view, ok := cursor.CurrentUnifiedLeaf()
+		if !ok {
+			if res.Leaves > 0 && res.SkippedLeaves == res.Leaves &&
+				len(preds) == 1 && len(orPreds) == 0 &&
+				!preds[0].Negate && preds[0].Op.RequiresPresence() &&
+				len(preds[0].Key) > 0 && len(preds[0].Key) <= 64 &&
+				sc.absentCount < len(sc.absentKeys) {
+				k := preds[0].Key
+				dup := false
+				for j := range sc.absentCount {
+					if int(sc.absentLen[j]) == len(k) && string(sc.absentKeys[j][:sc.absentLen[j]]) == string(k) {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					slot := sc.absentCount
+					sc.absentLen[slot] = uint8(len(k))
+					copy(sc.absentKeys[slot][:len(k)], k)
+					sc.absentCount++
+				}
+			}
+			res.Handled = true
+			return res, nil
+		}
+		if sc.TableDict != nil {
+			view = view.WithTableDict(sc.TableDict)
+		}
+		m, supported, err := view.ExecuteLateMatAgg(query, specs, acc, &sc.LateMat)
+		if err != nil {
+			copy(acc, saved[:len(acc)])
+			return DurableLateMatResult{Handled: false}, err
+		}
+		if !supported {
+			copy(acc, saved[:len(acc)])
+			return DurableLateMatResult{Handled: false}, nil
+		}
+		res.Leaves++
+		res.Matched += m
+		if sc.LateMat.SkippedByTemplate {
+			res.SkippedLeaves++
+		}
+		if sc.LateMat.ShortCircuited {
+			res.ShortCircuitLeaves++
+		}
+		if err := cursor.NextLeaf(); err != nil {
+			copy(acc, saved[:len(acc)])
+			return DurableLateMatResult{Handled: false}, err
 		}
 	}
 }

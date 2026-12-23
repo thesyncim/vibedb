@@ -3,6 +3,7 @@ package storeio
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 	"math/bits"
 
 	"github.com/thesyncim/vibejson"
@@ -213,6 +214,20 @@ type LateMatScratch struct {
 	order      [32]int
 	colCache   StructuralColumn
 	dictCol    TableDictFSSTColumn
+	// Cross-leaf template hole cache for identical shape templates (zero allocs).
+	tplStatic    []byte
+	tplEnds      []byte
+	tplPredHoles [32]int
+	tplOrHoles   [32]int
+	tplAggHoles  [32]int
+	tplConstBuf  []byte
+	tplConstOff  [128]int32
+	tplConstLen  [128]int32
+	tplPredSig   uint64
+	tplOrSig     uint64
+	tplAggSig    uint64
+	tplHasCache  bool
+	tplHasNested bool
 	// Stats recorded on the most recent ExecuteLateMat call.
 	SkippedByTemplate bool
 	ShortCircuited    bool
@@ -1072,6 +1087,109 @@ func (v *CompactPrimaryStripeView) tryCompressedFullColumn(
 	pm.clear(chunkRows)
 
 	switch st.kind {
+	case compactStreamPrefixInt:
+		if p.Op != LeafPredEqInt && p.Op != LeafPredRangeInt {
+			return false
+		}
+		first, step, ok := st.barePrefixIntegerArithmetic()
+		if !ok || chunkRows <= 0 {
+			return false
+		}
+		last := first + step*int64(chunkRows-1)
+		mn, mx := first, last
+		if step < 0 {
+			mn, mx = last, first
+		}
+		if p.Op == LeafPredEqInt {
+			target := p.IntLo
+			if target < mn || target > mx {
+				mask.clear(chunkRows)
+				return true
+			}
+			if step == 0 {
+				return true
+			}
+			diff := target - first
+			if diff%step != 0 {
+				mask.clear(chunkRows)
+				return true
+			}
+			row := int(diff / step)
+			if row >= 0 && row < chunkRows {
+				pm.setBit(row)
+			}
+			mask.andWith(&pm)
+			return true
+		}
+		lo, hi := p.IntLo, p.IntHi
+		if !p.LoIncl {
+			if lo == math.MaxInt64 {
+				mask.clear(chunkRows)
+				return true
+			}
+			lo++
+		}
+		if !p.HiIncl {
+			if hi == math.MinInt64 {
+				mask.clear(chunkRows)
+				return true
+			}
+			hi--
+		}
+		if lo > hi || hi < mn || lo > mx {
+			mask.clear(chunkRows)
+			return true
+		}
+		if lo <= mn && hi >= mx {
+			return true
+		}
+		if step == 0 {
+			return true
+		}
+		var rLo, rHi int
+		if step > 0 {
+			if lo <= first {
+				rLo = 0
+			} else {
+				uDiff := uint64(lo - first)
+				uStep := uint64(step)
+				rLo = int((uDiff + uStep - 1) / uStep)
+			}
+			if hi >= last {
+				rHi = chunkRows - 1
+			} else {
+				rHi = int(uint64(hi-first) / uint64(step))
+			}
+		} else {
+			absStep := uint64(-step)
+			if hi >= first {
+				rLo = 0
+			} else {
+				uDiff := uint64(first - hi)
+				rLo = int((uDiff + absStep - 1) / absStep)
+			}
+			if lo <= last {
+				rHi = chunkRows - 1
+			} else {
+				rHi = int(uint64(first-lo) / absStep)
+			}
+		}
+		if rLo < 0 {
+			rLo = 0
+		}
+		if rHi >= chunkRows {
+			rHi = chunkRows - 1
+		}
+		if rLo > rHi {
+			mask.clear(chunkRows)
+			return true
+		}
+		for r := rLo; r <= rHi; r++ {
+			pm.setBit(r)
+		}
+		mask.andWith(&pm)
+		return true
+
 	case compactStreamDictFSST:
 		if st.dict == nil || !st.dict.openFSSTColumnAdmitted(st.data, &sc.dictCol) {
 			return false
