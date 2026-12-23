@@ -183,6 +183,7 @@ type fileBSIScratch struct {
 	dictPreds []storeio.CompoundDictPred
 	intPreds  []storeio.CompoundIntPred
 	fdPreds   []fileBSIFDPred
+	usedVCCFD bool
 	inBuf     [][]byte
 	maskBuf   []byte
 	maskBuf2  []byte
@@ -203,6 +204,7 @@ func (s *fileBSIScratch) resetPreds() {
 	s.dictPreds = s.dictPreds[:0]
 	s.intPreds = s.intPreds[:0]
 	s.fdPreds = s.fdPreds[:0]
+	s.usedVCCFD = false
 	s.inBuf = s.inBuf[:0]
 	s.grpRows = s.grpRows[:0]
 	s.keySlab = s.keySlab[:0]
@@ -276,6 +278,7 @@ func collectBSIPreds(p *plan, node *compiledPredicate, b *FileBSIBundle, sc *fil
 										Op:     storeio.DictOpInSorted,
 										InVals: sub,
 									})
+									sc.usedVCCFD = true
 									return true
 								}
 							}
@@ -285,6 +288,7 @@ func collectBSIPreds(p *plan, node *compiledPredicate, b *FileBSIBundle, sc *fil
 							colB: f.ColB,
 							val:  byteview.Bytes(node.lit.sval),
 						})
+						sc.usedVCCFD = true
 						return true
 					}
 				}
@@ -495,6 +499,92 @@ func (sc *fileBSIScratch) buildMaskView(b *FileBSIBundle) (*storeio.RoaringView,
 	return cur, true, nil
 }
 
+type bsiQueryShape uint8
+
+const (
+	bsiShapeScalarAgg bsiQueryShape = iota
+	bsiShapeGroupBy
+	bsiShapeTopK
+)
+
+type bsiCostReason uint8
+
+const (
+	bsiCostAllowBitmap bsiCostReason = iota
+	bsiCostAllowVCCFD
+	bsiCostAllowNullableScalarAgg
+	bsiCostAllowLarge
+	bsiCostDeclineSmallEliasFano
+)
+
+// bsiLargeTableRows is the chunk boundary (65,536 rows per VRP1 Roaring chunk).
+// Above one chunk, BSI1/VBD1 skips dead chunks and beats LateMat across shapes.
+const bsiLargeTableRows = 65536
+
+func accumulateBSICostStats(v *storeio.BSIView, efSlices, totalSlices *int, anyNulls *bool) {
+	if v == nil {
+		return
+	}
+	rows := v.Rows()
+	if rows <= 0 {
+		return
+	}
+	if v.NonNullCount() < uint64(rows) {
+		*anyNulls = true
+	}
+	bw := v.BitWidth()
+	for b := range bw {
+		sv := v.Slice(b)
+		if sv == nil || sv.Chunks() == 0 {
+			continue
+		}
+		*totalSlices++
+		// Inspect container 0: tables <= 65,536 rows occupy a single chunk.
+		// When card <= vrpMaxArr (4,096), VRP1 chooses RoaringEliasFano, forcing
+		// fillChunkBM to clear 8 KiB and run efDecodeInto + bit scatter on every
+		// slice probe instead of returning a zero-copy RoaringBitmap slice.
+		if sv.ContainerKind(0) == storeio.RoaringEliasFano {
+			*efSlices++
+		}
+	}
+}
+
+// shouldUseFileBSI is a zero-alloc O(1) cost gate deciding whether BSI1/VBD1
+// beats the standard LateMat / columnar scan path for the compiled query.
+func shouldUseFileBSI(sc *fileBSIScratch, stats ExecStats, shape bsiQueryShape, targetInt *storeio.BSIView, groupDict *storeio.DictBSIView) (bool, bsiCostReason) {
+	if stats.RowsTotal >= bsiLargeTableRows {
+		return true, bsiCostAllowLarge
+	}
+	if sc.usedVCCFD {
+		return true, bsiCostAllowVCCFD
+	}
+	var efSlices, totalSlices int
+	var anyNulls bool
+	accumulateBSICostStats(targetInt, &efSlices, &totalSlices, &anyNulls)
+	if groupDict != nil {
+		accumulateBSICostStats(groupDict.BSI(), &efSlices, &totalSlices, &anyNulls)
+	}
+	for i := range sc.dictPreds {
+		if sc.dictPreds[i].View != nil {
+			accumulateBSICostStats(sc.dictPreds[i].View.BSI(), &efSlices, &totalSlices, &anyNulls)
+		}
+	}
+	for i := range sc.intPreds {
+		accumulateBSICostStats(sc.intPreds[i].View, &efSlices, &totalSlices, &anyNulls)
+	}
+	// On nullable/heterogeneous schemas, LateMat declines compound scalar aggs
+	// and falls back to full row decoding (BSI1 wins ~24x even at 8,192 rows).
+	if shape == bsiShapeScalarAgg && anyNulls {
+		return true, bsiCostAllowNullableScalarAgg
+	}
+	// When >= 25% of single-chunk bit-slices are Elias-Fano encoded, LateMat
+	// avoids the per-probe fillChunkBM/efDecodeInto tax and runs 1.3x-6x faster.
+	if totalSlices > 0 && efSlices*4 >= totalSlices {
+		return false, bsiCostDeclineSmallEliasFano
+	}
+	return true, bsiCostAllowBitmap
+}
+
 // tryRunFileBSI dispatches supported single-table queries directly onto an
 // attached snapshot-pinned FileBSIBundle. Returns (false, nil) on any
 // unsupported query shape or stale/missing bundle so execution fails closed
@@ -536,6 +626,7 @@ func (p *plan) runFileBSIScalarAgg(e *Exec, b *FileBSIBundle, sc *fileBSIScratch
 		return true, prepareResult(&e.Result, p, 0)
 	}
 	var sumView *storeio.BSIView
+	var costTarget *storeio.BSIView
 	needCount := false
 	needMinMax := false
 	for _, col := range p.columns {
@@ -557,17 +648,25 @@ func (p *plan) runFileBSIScalarAgg(e *Exec, b *FileBSIBundle, sc *fileBSIScratch
 				return false, nil
 			}
 			sumView = iv
+			costTarget = iv
 		case aggMin, aggMax:
 			if col.num < 0 || col.num >= len(p.numPaths) || b.Int == nil {
 				return false, nil
 			}
-			if _, ok := b.Int.Column(p.numPaths[col.num].indexPath()); !ok {
+			iv, ok := b.Int.Column(p.numPaths[col.num].indexPath())
+			if !ok {
 				return false, nil
+			}
+			if costTarget == nil {
+				costTarget = iv
 			}
 			needMinMax = true
 		default:
 			return false, nil
 		}
+	}
+	if ok, _ := shouldUseFileBSI(sc, stats, bsiShapeScalarAgg, costTarget, nil); !ok {
+		return false, nil
 	}
 
 	var matchCnt uint64
@@ -732,6 +831,9 @@ func (p *plan) runFileBSIGroupBy(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, 
 		default:
 			return false, nil
 		}
+	}
+	if ok, _ := shouldUseFileBSI(sc, stats, bsiShapeGroupBy, aggView, dv); !ok {
+		return false, nil
 	}
 
 	maskV, hasMask, err := sc.buildMaskView(b)
@@ -917,6 +1019,9 @@ func (p *plan) runFileBSITopK(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, sta
 	if p.limit == 0 {
 		e.Stats = stats
 		return true, prepareResult(&e.Result, p, 0)
+	}
+	if ok, _ := shouldUseFileBSI(sc, stats, bsiShapeTopK, iv, nil); !ok {
+		return false, nil
 	}
 	maskV, hasMask, err := sc.buildMaskView(b)
 	if err != nil {
