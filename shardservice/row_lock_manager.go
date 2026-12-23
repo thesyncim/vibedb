@@ -14,6 +14,7 @@ import (
 
 	"golang.org/x/sys/cpu"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
@@ -564,15 +565,62 @@ func (s *rowLockSlot) conflictsWithWrite(proposer RowLockOwnerID) bool {
 	return false
 }
 
+const (
+	ownerLockInlineKeyCap = 24
+	rowLockSlotPoolMax    = 128
+)
+
 type ownerLockRef struct {
-	rel replication.RelationID
-	key string
+	rel       replication.RelationID
+	keyLen    uint8
+	inlineKey [ownerLockInlineKeyCap]byte
+	keyBytes  []byte
+}
+
+func makeOwnerLockRef(rel replication.RelationID, key []byte) ownerLockRef {
+	ref := ownerLockRef{rel: rel}
+	if len(key) <= ownerLockInlineKeyCap {
+		ref.keyLen = uint8(len(key))
+		copy(ref.inlineKey[:], key)
+	} else {
+		ref.keyBytes = bytes.Clone(key)
+	}
+	return ref
+}
+
+func (r *ownerLockRef) key() []byte {
+	if r.keyBytes != nil {
+		return r.keyBytes
+	}
+	return r.inlineKey[:r.keyLen]
+}
+
+func (r *ownerLockRef) matches(rel replication.RelationID, key []byte) bool {
+	return r.rel == rel && bytes.Equal(r.key(), key)
 }
 
 type shardOwnerEntry struct {
 	lease      *rowLockOwnerLease
 	locks      []ownerLockRef
 	inlineLock [1]ownerLockRef
+}
+
+func (sh *rowLockShard) acquireSlotLocked() *rowLockSlot {
+	if n := len(sh.slotPool); n > 0 {
+		slot := sh.slotPool[n-1]
+		sh.slotPool[n-1] = nil
+		sh.slotPool = sh.slotPool[:n-1]
+		return slot
+	}
+	return &rowLockSlot{}
+}
+
+func (sh *rowLockShard) releaseSlotLocked(slot *rowLockSlot) {
+	if slot.waitCh != nil || cap(slot.shared) != 0 || len(sh.slotPool) >= rowLockSlotPoolMax {
+		return
+	}
+	*slot = rowLockSlot{}
+	sh.slotPool = append(sh.slotPool, slot)
 }
 
 func (sh *rowLockShard) deleteOwnerEntryLocked(owner RowLockOwnerID, entry *shardOwnerEntry) {
@@ -592,10 +640,11 @@ type rowLockShard struct {
 	term      uint64
 	active    atomic.Int64
 	opCounter uint64
-	// Dense array indexed by RelationID [1..MaxRelationID] so GateWrite and
-	// point lookups use Go's zero-alloc map[string] lookup with string([]byte).
-	byRel      [replication.MaxRelationID + 1]map[string]*rowLockSlot
+	// Dense array indexed by RelationID [1..MaxRelationID] backed by
+	// pointer-free bytemap.Table instances keyed directly by []byte.
+	byRel      [replication.MaxRelationID + 1]*bytemap.Table[*rowLockSlot]
 	ownerLocks map[RowLockOwnerID]*shardOwnerEntry
+	slotPool   []*rowLockSlot
 	_          cpu.CacheLinePad
 }
 
@@ -834,10 +883,13 @@ func (m *RowLockManager) dropAllShardsLocked(gt *groupLockTable, nextTerm uint64
 	for i := range gt.shards {
 		sh := &gt.shards[i]
 		for rel := range sh.byRel {
-			for _, slot := range sh.byRel[rel] {
-				slot.notifyWaiters()
+			if tbl := sh.byRel[rel]; tbl != nil {
+				tbl.Iterate(func(_ []byte, slot *rowLockSlot) bool {
+					slot.notifyWaiters()
+					return true
+				})
+				tbl.Reset()
 			}
-			sh.byRel[rel] = nil
 		}
 		for owner, entry := range sh.ownerLocks {
 			if n := len(entry.locks); n > 0 {
@@ -965,12 +1017,14 @@ func (m *RowLockManager) releaseOwnerInShardLocked(
 		return 0, retired
 	}
 	released := 0
-	for _, ref := range entry.locks {
+	for i := range entry.locks {
+		ref := &entry.locks[i]
 		relMap := sh.byRel[ref.rel]
 		if relMap == nil {
 			continue
 		}
-		slot := relMap[ref.key]
+		rk := ref.key()
+		slot, _ := relMap.Get(rk)
 		if slot == nil {
 			continue
 		}
@@ -992,7 +1046,8 @@ func (m *RowLockManager) releaseOwnerInShardLocked(
 			released++
 			slot.notifyWaiters()
 			if slot.empty() {
-				delete(relMap, ref.key)
+				relMap.Delete(rk)
+				sh.releaseSlotLocked(slot)
 				sh.active.Add(-1)
 				m.totalActive.Add(-1)
 			}
@@ -1068,7 +1123,7 @@ func (m *RowLockManager) releaseOwnerKeysInShardsLocked(
 		if relMap == nil {
 			continue
 		}
-		slot := relMap[string(k.Key)]
+		slot, _ := relMap.Get(k.Key)
 		if slot == nil {
 			continue
 		}
@@ -1090,13 +1145,14 @@ func (m *RowLockManager) releaseOwnerKeysInShardsLocked(
 			released++
 			slot.notifyWaiters()
 			if slot.empty() {
-				delete(relMap, string(k.Key))
+				relMap.Delete(k.Key)
+				sh.releaseSlotLocked(slot)
 				sh.active.Add(-1)
 				gt.activeCount.Add(-1)
 				m.totalActive.Add(-1)
 			}
 			for j := len(entry.locks) - 1; j >= 0; j-- {
-				if entry.locks[j].rel == k.Relation && len(entry.locks[j].key) == len(k.Key) && entry.locks[j].key == string(k.Key) {
+				if entry.locks[j].matches(k.Relation, k.Key) {
 					last := len(entry.locks) - 1
 					entry.locks[j] = entry.locks[last]
 					entry.locks[last] = ownerLockRef{}
@@ -1139,14 +1195,13 @@ func (m *RowLockManager) grantKeyInShardLocked(
 	}
 	relMap := sh.byRel[rel]
 	if relMap == nil {
-		relMap = make(map[string]*rowLockSlot, 16)
+		relMap = bytemap.NewTable[*rowLockSlot](16)
 		sh.byRel[rel] = relMap
 	}
-	slot := relMap[string(key)]
+	slot, _ := relMap.Get(key)
 	if slot == nil {
-		keyStr := string(key)
-		slot = &rowLockSlot{}
-		relMap[keyStr] = slot
+		slot = sh.acquireSlotLocked()
+		relMap.Put(key, slot)
 		sh.active.Add(1)
 		gt.activeCount.Add(1)
 		m.totalActive.Add(1)
@@ -1158,7 +1213,7 @@ func (m *RowLockManager) grantKeyInShardLocked(
 			slot.shared = append(slot.shared, rowLockHolder{owner: lease.id, lease: lease, strength: strength})
 		}
 		lease.state.Add(1)
-		entry.locks = append(entry.locks, ownerLockRef{rel: rel, key: keyStr})
+		entry.locks = append(entry.locks, makeOwnerLockRef(rel, key))
 		return
 	}
 	if strength.isExclusive() {
@@ -1181,7 +1236,7 @@ func (m *RowLockManager) grantKeyInShardLocked(
 		slot.exclusiveStr = strength
 		if !hadShared {
 			lease.state.Add(1)
-			entry.locks = append(entry.locks, ownerLockRef{rel: rel, key: string(key)})
+			entry.locks = append(entry.locks, makeOwnerLockRef(rel, key))
 		}
 		return
 	}
@@ -1197,7 +1252,7 @@ func (m *RowLockManager) grantKeyInShardLocked(
 	}
 	slot.shared = append(slot.shared, rowLockHolder{owner: lease.id, lease: lease, strength: strength})
 	lease.state.Add(1)
-	entry.locks = append(entry.locks, ownerLockRef{rel: rel, key: string(key)})
+	entry.locks = append(entry.locks, makeOwnerLockRef(rel, key))
 }
 
 func collectBlockers(waiter RowLockOwnerID, slot *rowLockSlot, strength RowLockStrength, buf []RowLockOwnerID) []RowLockOwnerID {
@@ -1595,7 +1650,7 @@ func (m *RowLockManager) Acquire(
 			}
 			sh := &gt.shards[hashRowLockKey(sorted[i].rel, sorted[i].key)]
 			if relMap := sh.byRel[sorted[i].rel]; relMap != nil {
-				if slot := relMap[string(sorted[i].key)]; slot != nil {
+				if slot, _ := relMap.Get(sorted[i].key); slot != nil {
 					before := sh.active.Load()
 					retired = m.reapSlotExpiredInShardLocked(sh, slot, nowNs, retired)
 					if delta := sh.active.Load() - before; delta != 0 {
@@ -1628,7 +1683,7 @@ func (m *RowLockManager) Acquire(
 				sh := &gt.shards[hashRowLockKey(item.rel, item.key)]
 				var slot *rowLockSlot
 				if relMap := sh.byRel[item.rel]; relMap != nil {
-					slot = relMap[string(item.key)]
+					slot, _ = relMap.Get(item.key)
 				}
 				if slot != nil && !slot.canAcquire(req.OwnerID, req.Strength) {
 					continue
@@ -1680,7 +1735,7 @@ func (m *RowLockManager) Acquire(
 			sh := &gt.shards[hashRowLockKey(item.rel, item.key)]
 			var slot *rowLockSlot
 			if relMap := sh.byRel[item.rel]; relMap != nil {
-				slot = relMap[string(item.key)]
+				slot, _ = relMap.Get(item.key)
 			}
 			if slot == nil {
 				newSlots++
@@ -1955,7 +2010,7 @@ func (m *RowLockManager) Verify(
 				}
 				sh := &gt.shards[hashRowLockKey(k.Relation, k.Key)]
 				if relMap := sh.byRel[k.Relation]; relMap != nil {
-					if slot := relMap[string(k.Key)]; slot != nil && slot.heldBy(ownerID) {
+					if slot, _ := relMap.Get(k.Key); slot != nil && slot.heldBy(ownerID) {
 						setBitmapBit(bitmap, i)
 						held++
 					}
@@ -2058,8 +2113,8 @@ func (m *RowLockManager) GateWrite(
 
 		if isSingle {
 			sh := &gt.shards[firstIdx]
-			if relMap := sh.byRel[singleRel]; len(relMap) > 0 {
-				if slot := relMap[string(singleKey)]; slot != nil && slot.conflictsWithWrite(proposerOwnerID) {
+			if relMap := sh.byRel[singleRel]; relMap != nil && relMap.Len() > 0 {
+				if slot, _ := relMap.Get(singleKey); slot != nil && slot.conflictsWithWrite(proposerOwnerID) {
 					now = m.now()
 					nowNs = timeToUnixNano(now)
 					nowInit = true
@@ -2086,10 +2141,10 @@ func (m *RowLockManager) GateWrite(
 					}
 					sh := &gt.shards[hashRowLockKey(batch.Relation, mut.Key)]
 					relMap := sh.byRel[batch.Relation]
-					if len(relMap) == 0 {
+					if relMap == nil || relMap.Len() == 0 {
 						continue
 					}
-					slot := relMap[string(mut.Key)]
+					slot, _ := relMap.Get(mut.Key)
 					if slot == nil || !slot.conflictsWithWrite(proposerOwnerID) {
 						continue
 					}
