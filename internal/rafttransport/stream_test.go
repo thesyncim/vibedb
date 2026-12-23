@@ -92,6 +92,7 @@ func TestOrdinaryReceiverServeTLSAuthenticatesBeforeDelivery(t *testing.T) {
 		ServiceKeyDigest: clientTLS.LocalPeerKeyDigest(), State: PeerEnrolled,
 	}
 	registry.peerDigest = physicalPeerDigest(registry.physical)
+	registry.publishDynamic(registry.dynamic.Load())
 	message := frameTestMessage(pb.MsgHeartbeat, from, to)
 	frame := frameTestEncode(t, sender, group, message)
 	stream, err := appendStreamRecord(helloStreamRecord(t), frame)
@@ -211,6 +212,7 @@ func TestOrdinaryReceiverRechecksPeerKeyOnEveryPooledFrame(t *testing.T) {
 		Incarnation: 1, Revision: 1, ServiceKeyDigest: key, State: PeerEnrolled,
 	}
 	registry.peerDigest = physicalPeerDigest(registry.physical)
+	registry.publishDynamic(registry.dynamic.Load())
 	message := frameTestMessage(pb.MsgHeartbeat, from, to)
 	frame := frameTestEncode(t, sender, group, message)
 	stream, err := appendStreamRecord(helloStreamRecord(t), frame)
@@ -231,6 +233,7 @@ func TestOrdinaryReceiverRechecksPeerKeyOnEveryPooledFrame(t *testing.T) {
 			peer.ServiceKeyDigest = rotated
 			registry.physical[remote] = peer
 			registry.peerDigest = physicalPeerDigest(registry.physical)
+			registry.publishDynamic(registry.dynamic.Load())
 		}
 		return nil
 	})
