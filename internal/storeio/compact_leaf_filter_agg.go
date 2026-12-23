@@ -89,7 +89,7 @@ func (v *CompactPrimaryStripeView) ExecuteLateMatAgg(
 	if v.rows == 0 {
 		return 0, true, nil
 	}
-	if len(v.overflow) != 0 {
+	if len(v.overflow) != 0 || (len(v.payload) >= 12 && v.payload[11]&compactPrimaryHasVCC1 != 0) {
 		return 0, false, nil
 	}
 	if len(specs) == 0 {

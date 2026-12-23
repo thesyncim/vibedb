@@ -374,6 +374,9 @@ func computeInplaceColumnWrite(
 			value:   uint64(id),
 		}, true, true
 
+	case compactStreamCrossDelta, compactStreamCrossFD:
+		return inplaceColumnWrite{}, false, false
+
 	default:
 		// RankAffine, PrefixInt, Delta, DeltaPack, Front, Alphabet, Structural,
 		// DictFSST: accept cleanly when the row's stored value is unchanged.

@@ -609,6 +609,9 @@ func (d *CompactPrimaryScanDecoder) appendValue(
 	if holes > compactPrimaryScanHoles {
 		return dst, false
 	}
+	if len(v.payload) >= 12 && v.payload[11]&compactPrimaryHasVCC1 != 0 {
+		return v.appendValueOrdinal(dst, row, shape, ordinal)
+	}
 	start := len(dst)
 	if !d.hasRankAffine {
 		previous := uint32(0)
@@ -1122,6 +1125,10 @@ func (d *CompactPrimaryScanDecoder) skipValue(
 				d.streams[streamAt].next = ordinal + 1
 			}
 		}
+		return true
+	}
+	if len(v.payload) >= 12 && v.payload[11]&compactPrimaryHasVCC1 != 0 {
+		d.lastRow = row
 		return true
 	}
 	var discard [256]byte

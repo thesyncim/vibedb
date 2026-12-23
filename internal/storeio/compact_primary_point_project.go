@@ -883,13 +883,24 @@ func (v *CompactPrimaryStripeView) ProjectPointFields(
 	// Walk compact column streams ONLY up to maxHole, decoding ONLY needed holes.
 	sc.valueBuf = sc.valueBuf[:0]
 	streamRaw := entry.streamRaw
+	hasVCC1 := len(v.payload) >= 12 && v.payload[11]&compactPrimaryHasVCC1 != 0
+	var vccRefs [vccMaxRefHoles]compactStreamView
 	for h := 0; h <= maxHole; h++ {
 		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 		if !admitted {
 			return CompactPointValue{}, false, false
 		}
+		if hasVCC1 && h < vccMaxRefHoles {
+			vccRefs[h] = stream
+		}
 		if sc.needed[h] != 0 {
-			val, ok := decodeCompactPointCell(stream, rank, sc)
+			var val CompactPointValue
+			var ok bool
+			if hasVCC1 && (stream.kind == compactStreamCrossDelta || stream.kind == compactStreamCrossFD) {
+				val, ok = decodeCompactPointCellVCC1(stream, h, rank, &vccRefs, sc)
+			} else {
+				val, ok = decodeCompactPointCell(stream, rank, sc)
+			}
 			if !ok {
 				return CompactPointValue{}, false, false
 			}
@@ -907,6 +918,27 @@ func (v *CompactPrimaryStripeView) ProjectPointFields(
 		}
 	}
 	return whereVal, true, true
+}
+
+func decodeCompactPointCellVCC1(stream compactStreamView, hole, row int, vccRefs *[vccMaxRefHoles]compactStreamView, sc *CompactPointScratch) (CompactPointValue, bool) {
+	if stream.kind == compactStreamCrossDelta && len(stream.data) >= vccCrossDeltaHdrBytes && stream.data[3]&vccStreamFlagDate == 0 {
+		refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
+		if refHole < hole && refHole < vccMaxRefHoles {
+			if refVal, ok := vccRefs[refHole].vccIntAt(row); ok {
+				if iv, _, ok := stream.decodeCrossDeltaAt(row, refVal); ok {
+					return CompactPointValue{Kind: CompactPointInt64, IntVal: iv}, true
+				}
+			}
+		}
+		return CompactPointValue{}, false
+	}
+	start := len(sc.valueBuf)
+	out, ok := appendStreamHoleWithOldRefs(sc.valueBuf, stream, hole, row, vccRefs)
+	if !ok {
+		return CompactPointValue{}, false
+	}
+	sc.valueBuf = out
+	return parseCompactPointRaw(out[start:])
 }
 
 func decodeCompactPointCell(stream compactStreamView, row int, sc *CompactPointScratch) (CompactPointValue, bool) {
@@ -936,7 +968,10 @@ func decodeCompactPointCell(stream compactStreamView, row int, sc *CompactPointS
 		return CompactPointValue{}, false
 	}
 	sc.valueBuf = out
-	raw := out[start:]
+	return parseCompactPointRaw(out[start:])
+}
+
+func parseCompactPointRaw(raw []byte) (CompactPointValue, bool) {
 	if len(raw) == 0 {
 		return CompactPointValue{}, false
 	}

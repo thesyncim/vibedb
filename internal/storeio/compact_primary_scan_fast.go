@@ -214,6 +214,8 @@ const (
 	scanExtPrefixIntPacked
 	scanExtPrefixIntRestart
 	scanExtAlphabet
+	scanExtCrossDelta
+	scanExtCrossFD
 )
 
 // scanExtHole stores a self-contained hole descriptor for shapes that
@@ -573,6 +575,49 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 					}
 					if sa+1 > seqEnd {
 						seqEnd = sa + 1
+					}
+					okFixed = false
+				case sv.kind == compactStreamCrossDelta && len(sv.data) >= vccCrossDeltaHdrBytes:
+					refHole := int(binary.LittleEndian.Uint16(sv.data[0:]))
+					if refHole >= h || refHole >= vccMaxRefHoles {
+						okExt = false
+						break
+					}
+					isDate := sv.data[3]&vccStreamFlagDate != 0
+					if isDate {
+						estMax += len(static) + 12
+					} else {
+						estMax += len(static) + 21
+					}
+					eOps[h] = scanExtHole{
+						kind: scanExtCrossDelta, pad: sv.data[3], width: sv.data[2],
+						dFirst: uint16(refHole),
+						dCount: uint16(binary.LittleEndian.Uint32(sv.data[12:])),
+						base:   int64(binary.LittleEndian.Uint64(sv.data[4:])),
+						static: static, data: sv.data,
+					}
+					okFixed = false
+				case sv.kind == compactStreamCrossFD && len(sv.data) >= vccCrossFDHdrBytes && sv.dictCount > 0:
+					refHole := int(binary.LittleEndian.Uint16(sv.data[0:]))
+					if refHole >= h || refHole >= vccMaxRefHoles {
+						okExt = false
+						break
+					}
+					maxFrag := 0
+					prevEndD := 0
+					for id := range sv.dictCount {
+						curEnd := int(binary.LittleEndian.Uint16(sv.dictDir[id*2:]))
+						if curEnd-prevEndD > maxFrag {
+							maxFrag = curEnd - prevEndD
+						}
+						prevEndD = curEnd
+					}
+					estMax += len(static) + maxFrag
+					eOps[h] = scanExtHole{
+						kind: scanExtCrossFD, width: sv.data[6],
+						dFirst: uint16(refHole), dCount: uint16(sv.dictCount),
+						static: static, data: sv.data,
+						alpha: sv.dictDir, prefix: sv.dictData,
 					}
 					okFixed = false
 				default:
@@ -1175,6 +1220,9 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 	opsBase := shape * scanSkeletonMaxHoles
 	eOps := f.extOps[opsBase : opsBase+holes]
 	firstStream := int(meta.first)
+	var refInt [vccMaxRefHoles]int64
+	var refDict [vccMaxRefHoles]uint32
+	var refIntMask, refDictMask uint16
 	for i := range eOps {
 		op := &eOps[i]
 		switch op.kind {
@@ -1195,6 +1243,10 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 			}
 			if id >= int(op.dCount) {
 				return out, pos, false
+			}
+			if i < vccMaxRefHoles {
+				refDict[i] = uint32(id)
+				refDictMask |= 1 << uint(i)
 			}
 			ol := dictOL[int(op.dFirst)+id]
 			fs, fl := int(ol&0xffff), int(ol>>16)
@@ -1442,6 +1494,10 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 				}
 			}
 			st.next = ordinal + 1
+			if i < vccMaxRefHoles {
+				refInt[i] = st.value
+				refIntMask |= 1 << uint(i)
+			}
 			if need := pos + len(op.static) + 21 + 32; need > len(out) {
 				out = growScanFastOut(out, need)
 			}
@@ -1464,9 +1520,14 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 					}
 				}
 			}
+			val := op.base + int64(offset)
+			if i < vccMaxRefHoles {
+				refInt[i] = val
+				refIntMask |= 1 << uint(i)
+			}
 			out = growScanFastOut(out, pos+len(op.static)+21+32)
-			pos += scanCopyFast(out[pos:], op.static)
-			pos += writeCanonicalIntFast(out[pos:], op.base+int64(offset))
+			pos += scanCopyTiny(out[pos:], op.static)
+			pos += writeCanonicalIntFast(out[pos:], val)
 		case scanExtDate:
 			var offset uint64
 			if width := int(op.width); width != 0 {
@@ -1485,6 +1546,10 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 			out = growScanFastOut(out, pos+len(op.static)+12+32)
 			pos += scanCopyFast(out[pos:], op.static)
 			day := int32(op.base) + int32(offset)
+			if i < vccMaxRefHoles {
+				refInt[i] = int64(day)
+				refIntMask |= 1 << uint(i)
+			}
 			if day >= 0 && day < dateLimit {
 				writeCompactDate12Fast(out[pos:], day)
 				pos += 12
@@ -1646,6 +1711,145 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 				pos++
 			} else if len(op.suffix) != 0 {
 				pos += scanCopyFast(out[pos:], op.suffix)
+			}
+		case scanExtCrossDelta:
+			refHole := int(op.dFirst)
+			if refHole >= i || refHole >= vccMaxRefHoles || refIntMask&(1<<uint(refHole)) == 0 {
+				return out, pos, false
+			}
+			isDate := op.pad&vccStreamFlagDate != 0
+			excCount := int(op.dCount)
+			bw := int(op.width)
+			packedLen := vccCrossDeltaPackedBytes(int(d.shapeRows[shape]), op.width)
+			var val int64
+			foundExc := false
+			if excCount != 0 {
+				exc := op.data[vccCrossDeltaHdrBytes+packedLen:]
+				lo, hi := 0, excCount
+				for lo < hi {
+					mid := int(uint(lo+hi) >> 1)
+					r := int(binary.LittleEndian.Uint16(exc[mid*vccCrossDeltaExcBytes:]))
+					if r < ordinal {
+						lo = mid + 1
+					} else {
+						hi = mid
+					}
+				}
+				if lo < excCount && int(binary.LittleEndian.Uint16(exc[lo*vccCrossDeltaExcBytes:])) == ordinal {
+					val = int64(binary.LittleEndian.Uint64(exc[lo*vccCrossDeltaExcBytes+2:]))
+					foundExc = true
+				}
+			}
+			if !foundExc {
+				var u uint64
+				if bw != 0 {
+					packed := op.data[vccCrossDeltaHdrBytes : vccCrossDeltaHdrBytes+packedLen]
+					bitPos := ordinal * bw
+					byteAt := bitPos >> 3
+					var mask uint64
+					if bw == 64 {
+						mask = ^uint64(0)
+					} else {
+						mask = uint64(1)<<uint(bw) - 1
+					}
+					if byteAt+8 <= len(packed) {
+						u = (binary.LittleEndian.Uint64(packed[byteAt:]) >> uint(bitPos&7)) & mask
+					} else {
+						var ok bool
+						u, ok = scanReadBitsAt(packed, bitPos, bw)
+						if !ok {
+							return out, pos, false
+						}
+					}
+				}
+				val = refInt[refHole] + op.base + int64(u)
+			}
+			if isDate {
+				if val < 0 || val >= int64(dateLimit) {
+					return out, pos, false
+				}
+				if need := pos + len(op.static) + 12 + 32; need > len(out) {
+					out = growScanFastOut(out, need)
+				}
+				if len(op.static) != 0 {
+					pos += scanCopyTiny(out[pos:], op.static)
+				}
+				writeCompactDate12Fast(out[pos:], int32(val))
+				pos += 12
+			} else {
+				if need := pos + len(op.static) + 21 + 32; need > len(out) {
+					out = growScanFastOut(out, need)
+				}
+				if len(op.static) != 0 {
+					pos += scanCopyTiny(out[pos:], op.static)
+				}
+				pos += writeCanonicalIntFast(out[pos:], val)
+			}
+		case scanExtCrossFD:
+			refHole := int(op.dFirst)
+			if refHole >= i || refHole >= vccMaxRefHoles || refDictMask&(1<<uint(refHole)) == 0 {
+				return out, pos, false
+			}
+			refDictCount := int(binary.LittleEndian.Uint16(op.data[2:]))
+			excCount := int(binary.LittleEndian.Uint16(op.data[4:]))
+			mapWidth := int(op.width)
+			mapLen := refDictCount * mapWidth
+			stride := 2 + mapWidth
+			var bID int
+			foundExc := false
+			if excCount != 0 {
+				excData := op.data[vccCrossFDHdrBytes+mapLen:]
+				lo, hi := 0, excCount
+				for lo < hi {
+					mid := int(uint(lo+hi) >> 1)
+					r := int(binary.LittleEndian.Uint16(excData[mid*stride:]))
+					if r < ordinal {
+						lo = mid + 1
+					} else {
+						hi = mid
+					}
+				}
+				if lo < excCount && int(binary.LittleEndian.Uint16(excData[lo*stride:])) == ordinal {
+					if mapWidth == 1 {
+						bID = int(excData[lo*stride+2])
+					} else {
+						bID = int(binary.LittleEndian.Uint16(excData[lo*stride+2:]))
+					}
+					foundExc = true
+				}
+			}
+			if !foundExc {
+				refID := int(refDict[refHole])
+				if refID >= refDictCount {
+					return out, pos, false
+				}
+				mapData := op.data[vccCrossFDHdrBytes : vccCrossFDHdrBytes+mapLen]
+				if mapWidth == 1 {
+					bID = int(mapData[refID])
+				} else {
+					bID = int(binary.LittleEndian.Uint16(mapData[refID*2:]))
+				}
+			}
+			if bID >= int(op.dCount) {
+				return out, pos, false
+			}
+			dStart := 0
+			if bID != 0 {
+				dStart = int(binary.LittleEndian.Uint16(op.alpha[(bID-1)*2:]))
+			}
+			dEnd := int(binary.LittleEndian.Uint16(op.alpha[bID*2:]))
+			if dEnd < dStart || dEnd > len(op.prefix) {
+				return out, pos, false
+			}
+			entryLen := dEnd - dStart
+			if need := pos + len(op.static) + entryLen + 32; need > len(out) {
+				out = growScanFastOut(out, need)
+			}
+			if len(op.static) != 0 {
+				pos += scanCopyTiny(out[pos:], op.static)
+			}
+			if entryLen != 0 {
+				pos += scanCopyTiny(out[pos:], op.prefix[dStart:dEnd])
 			}
 		default:
 			return out, pos, false
