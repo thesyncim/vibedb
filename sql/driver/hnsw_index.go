@@ -78,12 +78,37 @@ type hnswIndexEntry struct {
 	dirtyOps   int
 }
 
+type hnswRegistrySnap struct {
+	byTable map[string][]*hnswIndexEntry
+}
+
+type hnswVectorFallback struct {
+	gen uint64
+	mgr *ext.Manager
+}
+
 type hnswRegistry struct {
 	mu                sync.RWMutex
+	snap              atomic.Pointer[hnswRegistrySnap]
+	vectorFallback    atomic.Pointer[hnswVectorFallback]
 	byName            map[string]*hnswIndexEntry   // indexName -> entry
 	byTable           map[string][]*hnswIndexEntry // tableName -> entries
 	vectorFallbackGen uint64
 	vectorFallbackM   *ext.Manager // cached ext.Manager with "vector" enabled
+}
+
+func (r *hnswRegistry) publishLocked() {
+	if len(r.byTable) == 0 {
+		r.snap.Store(nil)
+		return
+	}
+	byTable := make(map[string][]*hnswIndexEntry, len(r.byTable))
+	for k, v := range r.byTable {
+		cp := make([]*hnswIndexEntry, len(v))
+		copy(cp, v)
+		byTable[k] = cp[:len(cp):len(cp)]
+	}
+	r.snap.Store(&hnswRegistrySnap{byTable: byTable})
 }
 
 func newHNSWRegistry() *hnswRegistry {
@@ -101,12 +126,8 @@ func (r *hnswRegistry) vectorFallbackExt(base *ext.Manager) *ext.Manager {
 	if base != nil {
 		gen = base.Generation() + 1
 	}
-	r.mu.RLock()
-	cached := r.vectorFallbackM
-	cachedGen := r.vectorFallbackGen
-	r.mu.RUnlock()
-	if cached != nil && cachedGen == gen {
-		return cached
+	if cached := r.vectorFallback.Load(); cached != nil && cached.gen == gen {
+		return cached.mgr
 	}
 	r.mu.Lock()
 	if r.vectorFallbackM == nil || r.vectorFallbackGen != gen {
@@ -119,8 +140,9 @@ func (r *hnswRegistry) vectorFallbackExt(base *ext.Manager) *ext.Manager {
 		_ = m.CreateExtension("vector", ext.CreateOptions{IfNotExists: true})
 		r.vectorFallbackM = m
 		r.vectorFallbackGen = gen
+		r.vectorFallback.Store(&hnswVectorFallback{gen: gen, mgr: m})
 	}
-	cached = r.vectorFallbackM
+	cached := r.vectorFallbackM
 	r.mu.Unlock()
 	return cached
 }
@@ -153,49 +175,45 @@ func (r *hnswRegistry) lookupForQuery(tableName, colPath string, metric hnsw.Met
 	if r == nil {
 		return nil
 	}
-	r.mu.RLock()
-	entries := r.byTable[tableName]
-	var matched *hnswIndexEntry
-	for _, e := range entries {
+	snap := r.snap.Load()
+	if snap == nil {
+		return nil
+	}
+	for _, e := range snap.byTable[tableName] {
 		if e.meta.ColumnPath == colPath && e.metric == metric {
-			matched = e
-			break
+			return e
 		}
 	}
-	r.mu.RUnlock()
-	return matched
+	return nil
 }
 
 func (r *hnswRegistry) hasTableIndexes(tableName string) bool {
 	if r == nil {
 		return false
 	}
-	r.mu.RLock()
-	n := len(r.byTable[tableName])
-	r.mu.RUnlock()
-	return n > 0
+	snap := r.snap.Load()
+	if snap == nil {
+		return false
+	}
+	return len(snap.byTable[tableName]) > 0
 }
 
 func (r *hnswRegistry) tableEntries(tableName string) []*hnswIndexEntry {
 	if r == nil {
 		return nil
 	}
-	r.mu.RLock()
-	entries := r.byTable[tableName]
-	if len(entries) == 0 {
-		r.mu.RUnlock()
+	snap := r.snap.Load()
+	if snap == nil {
 		return nil
 	}
-	cp := make([]*hnswIndexEntry, len(entries))
-	copy(cp, entries)
-	r.mu.RUnlock()
-	return cp
+	return snap.byTable[tableName]
 }
 
 func (r *hnswRegistry) addEntryLocked(e *hnswIndexEntry) {
 	r.mu.Lock()
 	r.byName[e.meta.Name] = e
 	r.byTable[e.meta.Table] = append(r.byTable[e.meta.Table], e)
+	r.publishLocked()
 	r.mu.Unlock()
 }
 
@@ -219,6 +237,7 @@ func (r *hnswRegistry) removeEntryLocked(name string) *hnswIndexEntry {
 	} else {
 		r.byTable[e.meta.Table] = list
 	}
+	r.publishLocked()
 	return e
 }
 
