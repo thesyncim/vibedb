@@ -3397,21 +3397,38 @@ func (r *vrs1Rows) materializeIntoResult(fr *fastQueryResult) (query.Cursor, err
 		switch cb.kind {
 		case durable.TypedColInt64, durable.TypedColTimestamp:
 			ints := cb.ints
-			for outRow := range numRows {
-				var row int
-				if r.reverseSeq {
-					row = r.end - 1 - outRow
-				} else {
-					pos := r.cur + outRow
-					row = pos
-					if r.useRowList {
-						row = r.rowList[pos]
+			if !r.reverseSeq && !r.useRowList && !hasNulls {
+				base := r.cur
+				for outRow := range numRows {
+					dst[outRow] = query.Int64Cell(ints[base+outRow])
+				}
+			} else if !r.reverseSeq && !r.useRowList {
+				base := r.cur
+				for outRow := range numRows {
+					row := base + outRow
+					if (nulls[row>>3] & (1 << (uint(row) & 7))) != 0 {
+						dst[outRow] = query.NullCell()
+					} else {
+						dst[outRow] = query.Int64Cell(ints[row])
 					}
 				}
-				if hasNulls && (nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
-					dst[outRow] = query.NullCell()
-				} else {
-					dst[outRow] = query.Int64Cell(ints[row])
+			} else {
+				for outRow := range numRows {
+					var row int
+					if r.reverseSeq {
+						row = r.end - 1 - outRow
+					} else {
+						pos := r.cur + outRow
+						row = pos
+						if r.useRowList {
+							row = r.rowList[pos]
+						}
+					}
+					if hasNulls && (nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
+						dst[outRow] = query.NullCell()
+					} else {
+						dst[outRow] = query.Int64Cell(ints[row])
+					}
 				}
 			}
 		case durable.TypedColFloat64:
