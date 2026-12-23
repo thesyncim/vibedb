@@ -131,7 +131,7 @@ func (b *SOTATableBridge) Update(row *durable.SOTARow) (uint64, bool, error) {
 	return lsn, true, nil
 }
 
-// Delete removes pk via a binary VJW2OpDelete record.
+// Delete removes pk via a binary VJWOpDelete record.
 func (b *SOTATableBridge) Delete(pk int64) (uint64, error) {
 	lsn, err := b.engine.Delete(pk)
 	if err != nil {
@@ -363,7 +363,7 @@ func (b *SOTATableBridge) ensureRangePKs() []int64 {
 	walPath := filepath.Join(b.dir, "wal.vjw2")
 	if rawWAL, rerr := os.ReadFile(walPath); rerr == nil {
 		ckptLSN := b.engine.Stats().CheckpointLSN
-		_, _, _ = storeio.ScanVJW2Stream(rawWAL, func(rec storeio.VJW2Record) error {
+		_, _, _ = storeio.ScanVJWStream(rawWAL, func(rec storeio.VJWRecord) error {
 			if rec.LSN <= ckptLSN {
 				return nil
 			}
@@ -372,9 +372,9 @@ func (b *SOTATableBridge) ensureRangePKs() []int64 {
 			}
 			pk := int64(binary.LittleEndian.Uint64(rec.Key))
 			switch rec.Op {
-			case storeio.VJW2OpPut:
+			case storeio.VJWOpPut:
 				seen[pk] = true
-			case storeio.VJW2OpDelete:
+			case storeio.VJWOpDelete:
 				delete(seen, pk)
 			}
 			return nil

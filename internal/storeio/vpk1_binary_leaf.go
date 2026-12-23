@@ -69,7 +69,6 @@ const (
 	VPK1EncIntU16         = vpk1IntU16
 	VPK1EncIntU32         = vpk1IntU32
 	VPK1EncIntU64         = vpk1IntU64
-	VPK1EncIntBitpack     = vpk1IntBitpack
 	VPK1EncIntBWV1        = vpk1IntBWV1
 	VPK1EncIntDoubleDelta = vpk1IntDoubleDelta
 
@@ -81,8 +80,6 @@ const (
 	VPK1EncBoolBitset = vpk1BoolBitset
 
 	VPK1EncStrRaw        = vpk1StrRaw
-	VPK1EncStrDict8      = vpk1StrDict8
-	VPK1EncStrDict16     = vpk1StrDict16
 	VPK1EncStrFSST       = vpk1StrFSST
 	VPK1EncStrSharedFSST = vpk1StrSharedFSST
 )
