@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
@@ -22,6 +25,9 @@ func (t *InteractiveTxn) AddCommitCheck(ctx context.Context, check CommitCheck) 
 
 func (t *InteractiveTxn) runCommitChecksLocked(ctx context.Context) error {
 	ws := t.ws
+	if len(ws.checks) == 0 {
+		return nil
+	}
 	staged := func(group uint64, key []byte) bool {
 		g := ws.group(group)
 		return g != nil && groupWriteSet{ws: ws, g: g}.Has(key)
@@ -182,12 +188,14 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 
 	// Multi-shard Atomic 2-Phase Parallel-Commit / Write-Intent Protocol.
 	// Phase 0: Durably record PENDING decision with exact sorted participant list.
-	participantsCopy := slices.Clone(dirtyGroups)
+	// dirtyGroups stays owned by t.ws until clearLocalStateLocked runs after
+	// PutDecision and resolveDecision return, and DecisionStore implementations
+	// encode rec.Participants synchronously.
 	pendingRec := DecisionRecord{
 		TxnID:        t.id,
 		Status:       TxnDecisionPending,
 		CommitTS:     commitTS,
-		Participants: participantsCopy,
+		Participants: dirtyGroups,
 	}
 	if err := t.coord.cfg.Decisions.PutDecision(ctx, pendingRec); err != nil {
 		t.clearLocalStateLocked()
@@ -230,7 +238,10 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 		t.observeConflictError(phase1Err)
 	}
 	if decisionErr != nil {
-		cleanupCtx := context.WithoutCancel(ctx)
+		cleanupCtx := ctx
+		if ctx.Done() != nil {
+			cleanupCtx = context.WithoutCancel(ctx)
+		}
 		confirmedAbort := false
 		if phase1Err != nil || !errors.Is(decisionErr, ErrDecisionConflict) {
 			decision.Status = TxnDecisionAborted
@@ -265,7 +276,10 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 
 	// Phase 3: Transaction is durably COMMITTED; resolve intents forward across all participants.
 	// Use WithoutCancel so a late caller timeout cannot leave intents unresolved after commit.
-	resolveCtx := context.WithoutCancel(ctx)
+	resolveCtx := ctx
+	if ctx.Done() != nil {
+		resolveCtx = context.WithoutCancel(ctx)
+	}
 	_ = t.coord.resolveDecision(resolveCtx, decision, nil)
 	t.clearLocalStateLocked()
 	t.state.Store(uint32(txnCommitted))
@@ -475,8 +489,18 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 			return err
 		}
 	} else {
-		phaseCtx, cancel := context.WithCancel(sharedFanoutContext{Context: ctx})
-		defer cancel()
+		var (
+			phaseCtx context.Context
+			cancel   context.CancelFunc
+		)
+		if ctx.Done() == nil {
+			pooled := acquirePooledFanoutCtx(ctx)
+			defer releasePooledFanoutCtx(pooled)
+			phaseCtx, cancel = pooled, pooled.cancel
+		} else {
+			phaseCtx, cancel = context.WithCancel(sharedFanoutContext{Context: ctx})
+			defer cancel()
+		}
 		var w participantWindow
 		if !streams {
 			ws.intentsBuf = slices.Grow(ws.intentsBuf[:0], t.writeKeys)
@@ -603,6 +627,85 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 // concurrent goroutines.
 type sharedFanoutContext struct {
 	context.Context
+}
+
+// pooledFanoutCtx eliminates the sharedFanoutContext + context.WithCancel
+// allocations on multi-shard phase-1 fan-outs when the caller context cannot
+// be cancelled. It intentionally does not implement SharedContext.
+type pooledFanoutCtx struct {
+	parent   context.Context
+	canceled atomic.Bool
+	mu       sync.Mutex
+	closed   bool
+	done     chan struct{}
+	cancel   context.CancelFunc
+}
+
+var pooledFanoutCtxPool = sync.Pool{
+	New: func() any {
+		p := &pooledFanoutCtx{}
+		p.cancel = p.triggerCancel
+		return p
+	},
+}
+
+func acquirePooledFanoutCtx(parent context.Context) *pooledFanoutCtx {
+	p := pooledFanoutCtxPool.Get().(*pooledFanoutCtx)
+	p.parent = parent
+	p.canceled.Store(false)
+	p.closed = false
+	p.done = nil
+	return p
+}
+
+func releasePooledFanoutCtx(p *pooledFanoutCtx) {
+	p.parent = nil
+	p.canceled.Store(false)
+	p.mu.Lock()
+	p.closed = false
+	p.done = nil
+	p.mu.Unlock()
+	pooledFanoutCtxPool.Put(p)
+}
+
+func (p *pooledFanoutCtx) triggerCancel() {
+	p.canceled.Store(true)
+	p.mu.Lock()
+	if !p.closed {
+		p.closed = true
+		if p.done != nil {
+			close(p.done)
+		}
+	}
+	p.mu.Unlock()
+}
+
+func (p *pooledFanoutCtx) Deadline() (time.Time, bool) {
+	return p.parent.Deadline()
+}
+
+func (p *pooledFanoutCtx) Done() <-chan struct{} {
+	p.mu.Lock()
+	if p.done == nil {
+		p.done = make(chan struct{})
+		if p.closed {
+			close(p.done)
+		}
+	}
+	ch := p.done
+	p.mu.Unlock()
+	return ch
+}
+
+func (p *pooledFanoutCtx) Err() error {
+	if p.canceled.Load() {
+		return context.Canceled
+	}
+	return p.parent.Err()
+}
+
+func (p *pooledFanoutCtx) Value(key any) any {
+	return p.parent.Value(key)
 }
 
 func (t *InteractiveTxn) observeConflictError(err error) {

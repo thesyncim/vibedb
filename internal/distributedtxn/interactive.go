@@ -215,6 +215,8 @@ type inFlightCommitEntry struct {
 
 type commitWaiterShard struct {
 	mu      sync.Mutex
+	id      uint64
+	first   inFlightCommitEntry
 	entries map[uint64]*inFlightCommitEntry
 	_       [coordCacheLinePad]byte
 }
@@ -530,6 +532,12 @@ func (c *InteractiveCoordinator) unregisterActive(txnID uint64) {
 func (c *InteractiveCoordinator) startInFlightCommit(txnID uint64) {
 	shard := &c.commitShards[txnID&(activeTxnShards-1)]
 	shard.mu.Lock()
+	if shard.id == 0 {
+		shard.id = txnID
+		shard.first = inFlightCommitEntry{}
+		shard.mu.Unlock()
+		return
+	}
 	if shard.entries == nil {
 		shard.entries = make(map[uint64]*inFlightCommitEntry)
 	}
@@ -541,7 +549,11 @@ func (c *InteractiveCoordinator) finishInFlightCommit(txnID uint64) {
 	shard := &c.commitShards[txnID&(activeTxnShards-1)]
 	shard.mu.Lock()
 	var done chan struct{}
-	if shard.entries != nil {
+	if shard.id == txnID {
+		done = shard.first.done
+		shard.first = inFlightCommitEntry{}
+		shard.id = 0
+	} else if shard.entries != nil {
 		if entry := shard.entries[txnID]; entry != nil {
 			done = entry.done
 			delete(shard.entries, txnID)
@@ -556,7 +568,7 @@ func (c *InteractiveCoordinator) finishInFlightCommit(txnID uint64) {
 func (c *InteractiveCoordinator) isInFlightCommit(txnID uint64) bool {
 	shard := &c.commitShards[txnID&(activeTxnShards-1)]
 	shard.mu.Lock()
-	present := shard.entries != nil && shard.entries[txnID] != nil
+	present := shard.id == txnID || (shard.entries != nil && shard.entries[txnID] != nil)
 	shard.mu.Unlock()
 	return present
 }
@@ -568,7 +580,12 @@ func (c *InteractiveCoordinator) waitForInFlightCommit(ctx context.Context, conf
 	shard := &c.commitShards[conflictTxnID&(activeTxnShards-1)]
 	shard.mu.Lock()
 	var done chan struct{}
-	if shard.entries != nil {
+	if shard.id == conflictTxnID {
+		if shard.first.done == nil {
+			shard.first.done = make(chan struct{})
+		}
+		done = shard.first.done
+	} else if shard.entries != nil {
 		if entry := shard.entries[conflictTxnID]; entry != nil {
 			if entry.done == nil {
 				entry.done = make(chan struct{})
