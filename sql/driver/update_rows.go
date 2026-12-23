@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 
@@ -121,7 +122,7 @@ func (u *updateRows) UpdateRow(_ context.Context, row int, key, old []byte) ([]b
 			return nil, nil, err
 		}
 		newKey = u.keys[start:len(u.keys):len(u.keys)]
-		if len(assignments) == 0 && string(newKey) != string(key) {
+		if len(assignments) == 0 && !bytes.Equal(newKey, key) {
 			return nil, nil, fmt.Errorf("%w: replacement key %q does not match selected key %q", ErrUpdatePrimaryKey, newKey, key)
 		}
 	}

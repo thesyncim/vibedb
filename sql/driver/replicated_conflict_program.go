@@ -8,6 +8,7 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // VUC3 templates contain only closed scalar/predicate instructions. Parameters
@@ -182,7 +183,7 @@ func (c *conflictProgramCodec) operand(value sqlast.Operand, excluded bool) sqla
 		if value.Kind == sqlast.OperandNumber && !validJSONNumber(value.Text) {
 			c.fail()
 		}
-		if value.Kind == sqlast.OperandJSON && vibejson.Validate([]byte(value.Text)) != nil {
+		if value.Kind == sqlast.OperandJSON && vibejson.Validate(byteview.Bytes(value.Text)) != nil {
 			c.fail()
 		}
 		return value
@@ -458,15 +459,30 @@ func encodeConflictTemplate(action *sqlast.InsertConflictUpdate, parameterTypes 
 	if !ReplicatedConflictProgram(action) {
 		return nil, nil, errReplicatedConflictProgram
 	}
+	const inlineSeenLimit = 8
 	c := conflictProgramCodec{writing: true}
-	seen := make(map[string]bool, len(action.Assignments))
+	var seen map[string]bool
+	if len(action.Assignments) > inlineSeenLimit {
+		seen = make(map[string]bool, len(action.Assignments))
+	}
 	c.number(len(action.Assignments), 2)
 	c.number(0, 2)
-	for _, assignment := range action.Assignments {
-		if assignment.Column == "" || seen[assignment.Column] {
+	for i, assignment := range action.Assignments {
+		if assignment.Column == "" {
 			c.fail()
+		} else if seen != nil {
+			if seen[assignment.Column] {
+				c.fail()
+			}
+			seen[assignment.Column] = true
+		} else {
+			for j := range i {
+				if action.Assignments[j].Column == assignment.Column {
+					c.fail()
+					break
+				}
+			}
 		}
-		seen[assignment.Column] = true
 		c.text(assignment.Column, 2)
 		kind := 0
 		if assignment.Expr != nil {
@@ -507,14 +523,29 @@ func decodeConflictTemplate(template []byte) (*sqlast.InsertConflictUpdate, []qu
 	if count > replicatedConflictAssignmentLimit || c.params > replicatedConflictAssignmentLimit {
 		return nil, nil, errReplicatedConflictProgram
 	}
+	const inlineSeenLimit = 8
 	assignments := make([]sqlast.UpdateAssignment, count)
-	seen := make(map[string]bool, count)
+	var seen map[string]bool
+	if count > inlineSeenLimit {
+		seen = make(map[string]bool, count)
+	}
 	for i := range assignments {
 		column := c.text("", 2)
-		if column == "" || seen[column] {
+		if column == "" {
 			c.fail()
+		} else if seen != nil {
+			if seen[column] {
+				c.fail()
+			}
+			seen[column] = true
+		} else {
+			for j := range i {
+				if assignments[j].Column == column {
+					c.fail()
+					break
+				}
+			}
 		}
-		seen[column] = true
 		assignments[i].Column = column
 		switch c.number(0, 1) {
 		case 0:
