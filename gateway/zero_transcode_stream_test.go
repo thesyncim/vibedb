@@ -19,7 +19,7 @@ import (
 )
 
 func TestVZT1ZeroUnsafeAudit(t *testing.T) {
-	data, err := os.ReadFile("sota_zero_transcode_stream.go")
+	data, err := os.ReadFile("zero_transcode_stream.go")
 	if err != nil {
 		t.Fatal(err)
 	}

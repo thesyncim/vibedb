@@ -228,13 +228,13 @@ at revision `98c64c427`:
 | `VSK1` | [`internal/storeio/vsk1_smart_skip_index.go`](../../internal/storeio/vsk1_smart_skip_index.go) | Single-consumer | Smart skip index with Binary-Fuse/XOR filters |
 | `VCS1` (stats) | [`internal/storeio/vcs1_stats.go`](../../internal/storeio/vcs1_stats.go) | Wired | Table/column statistics block inside `VSB1` |
 | `VDBSTAT1` | [`planner/analyze_wire.go`](../../planner/analyze_wire.go) | Wired | Persisted `ANALYZE` statistics blob |
-| `SBF1` | [`query/sota_safebound_stats.go`](../../query/sota_safebound_stats.go) | Single-consumer | SafeBound join cardinality upper-bound stats |
-| `HCS1` | [`query/sota_homomorphic_sketches.go`](../../query/sota_homomorphic_sketches.go) | Wired | Homomorphic sketch bundle |
+| `SBF1` | [`query/safebound_stats.go`](../../query/safebound_stats.go) | Single-consumer | SafeBound join cardinality upper-bound stats |
+| `HCS1` | [`query/homomorphic_sketches.go`](../../query/homomorphic_sketches.go) | Wired | Homomorphic sketch bundle |
 | `HK1\x01` | [`query/heavy_keeper.go`](../../query/heavy_keeper.go) | Single-consumer | HeavyKeeper exponential-decay Top-K sketch |
 | `VVR1` | [`internal/hnsw/vamana_rabitq_flat.go`](../../internal/hnsw/vamana_rabitq_flat.go) | Wired | Flat Vamana + RaBitQ-ex vector graph |
 | `PGB1` | [`internal/pgfts/bm25_bp128.go`](../../internal/pgfts/bm25_bp128.go) | Wired | BP128 inverted BM25 full-text index |
 | `BP1S` | [`store/durable/store_file_fts_bp128.go`](../../store/durable/store_file_fts_bp128.go) | Standalone | Snapshot-pinned durable `PGB1` sidecar |
-| `VSP1` (spill) | [`query/sota_out_of_core_exec.go`](../../query/sota_out_of_core_exec.go) | Single-consumer | Out-of-core query spill block (`ooc_spill_pipeline.go`) |
+| `VSP1` (spill) | [`query/out_of_core_exec.go`](../../query/out_of_core_exec.go) | Single-consumer | Out-of-core query spill block (`ooc_spill_pipeline.go`) |
 | `VAC1` | [`query/algebraic_cube_index.go`](../../query/algebraic_cube_index.go) | Standalone | Algebraic prefix cube leaf summaries (`040ad9798`) |
 | `DLOC` | [`internal/derive/locator.go`](../../internal/derive/locator.go) | Standalone | Derived bit-packed leaf locator permutation (`09ebc09c2`) |
 | `DRUN` | [`internal/derive/run.go`](../../internal/derive/run.go) | Standalone | Derived append-at-fold secondary index run (`09ebc09c2`) |
@@ -270,8 +270,8 @@ at revision `98c64c427`:
 | `CSB2` | [`internal/colwire/stream_frame_v2.go`](../../internal/colwire/stream_frame_v2.go) | Wired | Columnar streaming wire frame |
 | `CSD1` / `CSW1` | [`internal/colwire/stream_dict.go`](../../internal/colwire/stream_dict.go), [`pgwire/csb2_direct.go`](../../pgwire/csb2_direct.go) | Wired | Streaming dictionary and direct wire frame |
 | `XCB2` | [`internal/exchange/block_csb2.go`](../../internal/exchange/block_csb2.go) | Wired | Distributed shuffle exchange block |
-| `DBLM1` | [`gateway/sota_distributed_predicate_transfer.go`](../../gateway/sota_distributed_predicate_transfer.go) | Wired | Distributed predicate-transfer Bloom filter |
-| `VBPW` | [`pgwire/sota_vbp_wire.go`](../../pgwire/sota_vbp_wire.go) | Standalone | Vectorized `pgwire` binary frame |
+| `DBLM1` | [`gateway/distributed_predicate_transfer.go`](../../gateway/distributed_predicate_transfer.go) | Wired | Distributed predicate-transfer Bloom filter |
+| `VBPW` | [`pgwire/vbp_wire.go`](../../pgwire/vbp_wire.go) | Standalone | Vectorized `pgwire` binary frame |
 | `VCR1` | [`internal/replication/compact_batch_codec.go`](../../internal/replication/compact_batch_codec.go) | Wired | Columnar Raft mutation batch envelope |
 | `VDS1` | [`replication/sota_delta_snapshot_stream.go`](../../replication/sota_delta_snapshot_stream.go) | Single-consumer | Merkle leaf delta snapshot stream frame |
 | `VDSQ` | [`replication/deterministic_sequencer.go`](../../replication/deterministic_sequencer.go) | Single-consumer | Deterministic cross-shard batch envelope |
@@ -293,7 +293,7 @@ Five 4-byte ASCII tags collide across unrelated contexts at `0f0953eab`. See
 [master registry disambiguation](README.md#context-disambiguation) for full
 header details: `BWV1`, `VCS1`, `VFD1`, `VPC2`, and `VSP1` (Format 0 split
 archive in [`internal/storeio/image_archive.go`](../../internal/storeio/image_archive.go)
-vs out-of-core query spill block in [`query/sota_out_of_core_exec.go`](../../query/sota_out_of_core_exec.go)).
+vs out-of-core query spill block in [`query/out_of_core_exec.go`](../../query/out_of_core_exec.go)).
 Consolidating to 8 distinct magics eliminates every collision.
 
 ## Superseded legacy magics and consolidation audit

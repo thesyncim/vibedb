@@ -227,10 +227,10 @@ so partial state is never exposed.
 ## `VZT1`: zero-transcode shard streaming
 
 Implemented in
-[`gateway/sota_zero_transcode_stream.go`](../../gateway/sota_zero_transcode_stream.go)
+[`gateway/zero_transcode_stream.go`](../../gateway/zero_transcode_stream.go)
 with consumer integration in
 [`gateway/exchange_grouped.go`](../../gateway/exchange_grouped.go) and
-[`gateway/sota_distributed_agg.go`](../../gateway/sota_distributed_agg.go).
+[`gateway/distributed_agg.go`](../../gateway/distributed_agg.go).
 
 `VZT1` wraps raw encoded storage chunks (or validated `CWPT` passthrough
 frames, or flat partial-aggregate columns) with optional pushdown filters and
@@ -273,7 +273,7 @@ Unknown flag bits return `ErrVZT1BadFlags`.
    (`bloomLen > 0`):
    - `[0..3]`: ASCII magic `"DBL1"` (`vzt1BloomMagic0..3`). Note: the standalone
      predicate-transfer wire format in
-     [`gateway/sota_distributed_predicate_transfer.go`](../../gateway/sota_distributed_predicate_transfer.go)
+     [`gateway/distributed_predicate_transfer.go`](../../gateway/distributed_predicate_transfer.go)
      uses the 5-byte magic `"DBLM1"`, whereas the embedded `VZT1` sub-header
      writes and validates the 4-byte magic `"DBL1"`.
    - `[4]`: `kHashes` (`uint8`)
@@ -426,10 +426,10 @@ Wire encoding after `headerCRC` depends on `xcb2FlagLZ4`, `sideLen`, and
 | `VDS1` Merkle delta snapshot stream | [`replication/sota_delta_snapshot_stream.go`](../../replication/sota_delta_snapshot_stream.go) |
 | `VDSQ` deterministic cross-shard batch envelope | [`replication/deterministic_sequencer.go`](../../replication/deterministic_sequencer.go) |
 | Replication limits | [`internal/replication/types.go`](../../internal/replication/types.go) |
-| `VZT1` stream framing | [`gateway/sota_zero_transcode_stream.go`](../../gateway/sota_zero_transcode_stream.go) |
-| `VZT1` grouped and aggregate consumers | [`gateway/exchange_grouped.go`](../../gateway/exchange_grouped.go), [`gateway/sota_distributed_agg.go`](../../gateway/sota_distributed_agg.go) |
+| `VZT1` stream framing | [`gateway/zero_transcode_stream.go`](../../gateway/zero_transcode_stream.go) |
+| `VZT1` grouped and aggregate consumers | [`gateway/exchange_grouped.go`](../../gateway/exchange_grouped.go), [`gateway/distributed_agg.go`](../../gateway/distributed_agg.go) |
 | `RawStreamKind` tags | [`internal/storeio/passthrough.go`](../../internal/storeio/passthrough.go) |
-| `DBLM1` standalone predicate transfer | [`gateway/sota_distributed_predicate_transfer.go`](../../gateway/sota_distributed_predicate_transfer.go) |
+| `DBLM1` standalone predicate transfer | [`gateway/distributed_predicate_transfer.go`](../../gateway/distributed_predicate_transfer.go) |
 | `XCB2` exchange envelope | [`internal/exchange/block_csb2.go`](../../internal/exchange/block_csb2.go), [`internal/exchange/block.go`](../../internal/exchange/block.go) |
 | Exchange bounds | [`internal/exchange/mailbox.go`](../../internal/exchange/mailbox.go) |
 | Embedded `CSB2` stream framing | [`internal/colwire/stream_frame_v2.go`](../../internal/colwire/stream_frame_v2.go) |
