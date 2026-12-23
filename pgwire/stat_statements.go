@@ -22,9 +22,31 @@ const (
 	// fingerprint so oversized ad-hoc statements cannot inflate memory.
 	maxStatementStatQueryBytes = 4096
 
+	// rawSQLCacheSize bounds the lock-free direct-mapped rawSQL -> queryID
+	// cache used to skip scanNormalizedSQL on repeated prepared statements.
+	rawSQLCacheSize = 64
+
 	fnvOffset64 = 14695981039346656037
 	fnvPrime64  = 1099511628211
 )
+
+type stmtRawCacheSlot struct {
+	raw     string
+	queryID int64
+	ok      bool
+}
+
+func rawSQLCacheIndex(s string) uint64 {
+	n := len(s)
+	if n == 0 {
+		return 0
+	}
+	h := uint64(n) * 0x9e3779b97f4a7c15
+	h ^= uint64(s[0])<<8 | uint64(s[n-1])
+	h ^= uint64(s[n>>1]) << 16
+	h ^= h >> 32
+	return h & (rawSQLCacheSize - 1)
+}
 
 type stmtStatsKey struct {
 	database string
@@ -85,6 +107,7 @@ type stmtStatsTable struct {
 // evictions, and resets publish a new copy-on-write snapshot under mu.
 type stmtStatsRegistry struct {
 	table      atomic.Pointer[stmtStatsTable]
+	rawCache   [rawSQLCacheSize]atomic.Pointer[stmtRawCacheSlot]
 	mu         sync.Mutex
 	maxEntries int
 }
@@ -116,7 +139,25 @@ func (r *stmtStatsRegistry) record(database, user, rawSQL string, dur time.Durat
 	if r == nil || r.maxEntries <= 0 || rawSQL == "" {
 		return
 	}
-	queryID, ok := hashNormalizedSQL(rawSQL)
+	var queryID int64
+	var ok bool
+	cacheable := len(rawSQL) <= maxStatementStatQueryBytes
+	var cacheIdx uint64
+	if cacheable {
+		cacheIdx = rawSQLCacheIndex(rawSQL)
+		if slot := r.rawCache[cacheIdx].Load(); slot != nil && slot.raw == rawSQL {
+			queryID, ok = slot.queryID, slot.ok
+		} else {
+			queryID, ok = hashNormalizedSQL(rawSQL)
+			r.rawCache[cacheIdx].Store(&stmtRawCacheSlot{
+				raw:     rawSQL,
+				queryID: queryID,
+				ok:      ok,
+			})
+		}
+	} else {
+		queryID, ok = hashNormalizedSQL(rawSQL)
+	}
 	if !ok {
 		return
 	}
@@ -195,6 +236,9 @@ func (r *stmtStatsRegistry) reset() {
 	}
 	r.mu.Lock()
 	r.table.Store(&stmtStatsTable{})
+	for i := range r.rawCache {
+		r.rawCache[i].Store(nil)
+	}
 	r.mu.Unlock()
 }
 

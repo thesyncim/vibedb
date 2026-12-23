@@ -1,11 +1,14 @@
 package driver
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/thesyncim/vibedb/query"
 )
 
 func seedVRS1EventsDB(t testing.TB, dir string, rows int, columnar bool) (*Database, *sql.DB, string) {
@@ -497,4 +500,212 @@ func BenchmarkVRS1LiveSQLVsJSON(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestVRS1RangePKOrderByAscDescParityAndZeroAllocs(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "vrs1_range_ord.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	if _, err := sess.Exec(ctx, `CREATE TABLE items (id BIGINT PRIMARY KEY, val BIGINT NOT NULL, body TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for i := -20; i < 200; i++ {
+		if _, err := sess.Exec(ctx, fmt.Sprintf("INSERT INTO items (id, val, body) VALUES (%d, %d, 'row-%d')", i, i*11+3, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := sess.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.RefreshTableVRS1("items"); err != nil {
+		t.Fatal(err)
+	}
+
+	queries := []struct {
+		name string
+		sql  string
+		want vrs1QueryShape
+		asc  bool
+		lim  int
+	}{
+		{"implicit_asc", "SELECT id, val FROM items WHERE id BETWEEN $1 AND $2 ORDER BY id", vrs1ShapeRangePK, true, 0},
+		{"explicit_asc", "SELECT id, val FROM items WHERE id BETWEEN $1 AND $2 ORDER BY id ASC", vrs1ShapeRangePK, true, 0},
+		{"explicit_desc", "SELECT id, val FROM items WHERE id BETWEEN $1 AND $2 ORDER BY id DESC", vrs1ShapeRangePK, false, 0},
+		{"asc_limit_10", "SELECT id, val FROM items WHERE id BETWEEN $1 AND $2 ORDER BY id ASC LIMIT 10", vrs1ShapeOrderLimit, true, 10},
+		{"desc_limit_10", "SELECT id, val FROM items WHERE id BETWEEN $1 AND $2 ORDER BY id DESC LIMIT 10", vrs1ShapeOrderLimit, false, 10},
+	}
+
+	bounds := [][2]any{
+		{int64(10), int64(73)},
+		{int64(-15), int64(-5)},
+		{int64(42), int64(42)},
+		{int64(100), int64(50)},
+		{nil, int64(50)},
+		{int64(10), nil},
+	}
+
+	for _, q := range queries {
+		t.Run(q.name, func(t *testing.T) {
+			p, err := sess.Prepare(ctx, q.sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			var cur Cursor
+			for _, bnd := range bounds {
+				if err := p.QueryInto(ctx, []any{bnd[0], bnd[1]}, &cur); err != nil {
+					t.Fatalf("QueryInto(%v): %v", bnd, err)
+				}
+				var got [][2]int64
+				rc := cur.Runs()
+				if rc != nil {
+					for {
+						n, err := rc.NextRun(1024, nil)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if n == 0 {
+							break
+						}
+						c0 := rc.RunCells(0, n)
+						c1 := rc.RunCells(1, n)
+						for i := range n {
+							id, ok0 := query.CellInt64(&c0[i])
+							val, ok1 := query.CellInt64(&c1[i])
+							if !ok0 || !ok1 {
+								t.Fatalf("non-int64 cell at %d", i)
+							}
+							got = append(got, [2]int64{id, val})
+						}
+					}
+				}
+				_ = cur.Close()
+
+				// Verify plan shape routed to vrs1ShapeRangePK for non-LIMIT queries.
+				if p.statement.vrs1Cache == nil || !p.statement.vrs1Cache.eligible || p.statement.vrs1Cache.plan.shape != q.want {
+					t.Fatalf("unexpected vrs1 plan cache: %+v (want shape %d)", p.statement.vrs1Cache, q.want)
+				}
+
+				// Compute exact expected rows.
+				var want [][2]int64
+				if bnd[0] != nil && bnd[1] != nil {
+					lo, hi := bnd[0].(int64), bnd[1].(int64)
+					if q.asc {
+						for i := max(lo, int64(-20)); i <= min(hi, int64(199)); i++ {
+							want = append(want, [2]int64{i, i*11 + 3})
+						}
+					} else {
+						for i := min(hi, int64(199)); i >= max(lo, int64(-20)); i-- {
+							want = append(want, [2]int64{i, i*11 + 3})
+						}
+					}
+					if q.lim > 0 && len(want) > q.lim {
+						want = want[:q.lim]
+					}
+				}
+				if len(got) != len(want) {
+					t.Fatalf("bounds %v: got %d rows, want %d", bnd, len(got), len(want))
+				}
+				for i := range want {
+					if got[i] != want[i] {
+						t.Fatalf("bounds %v row %d: got %v, want %v", bnd, i, got[i], want[i])
+					}
+				}
+			}
+
+			// Warm zero-alloc gate on 64-row range query.
+			if q.want == vrs1ShapeRangePK && q.asc {
+				args := []any{int64(10), int64(73)}
+				if err := p.QueryInto(ctx, args, &cur); err != nil {
+					t.Fatal(err)
+				}
+				_ = cur.Close()
+				if a := testing.AllocsPerRun(100, func() {
+					if err := p.QueryInto(ctx, args, &cur); err != nil {
+						t.Fatal(err)
+					}
+					rc := cur.Runs()
+					if rc != nil {
+						if _, err := rc.NextRun(1024, nil); err != nil {
+							t.Fatal(err)
+						}
+					}
+					_ = cur.Close()
+				}); a != 0 {
+					t.Fatalf("%s warm allocs/run = %.2f, want 0", q.name, a)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkVRS1RangePKOrderBy64r(b *testing.B) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(b.TempDir(), "bench_vrs1_rng_ord.vdb"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer sess.Close()
+	if _, err := sess.Exec(ctx, `CREATE TABLE items (id BIGINT PRIMARY KEY, val BIGINT NOT NULL, body TEXT NOT NULL)`); err != nil {
+		b.Fatal(err)
+	}
+	if err := sess.Begin(ctx, TxOptions{}); err != nil {
+		b.Fatal(err)
+	}
+	for i := 1; i <= 10000; i++ {
+		if _, err := sess.Exec(ctx, fmt.Sprintf("INSERT INTO items (id, val, body) VALUES (%d, %d, 'row-%d')", i, i*7, i)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := sess.Commit(ctx); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := db.RefreshTableVRS1("items"); err != nil {
+		b.Fatal(err)
+	}
+	p, err := sess.Prepare(ctx, "SELECT id, val FROM items WHERE id BETWEEN $1 AND $2 ORDER BY id")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer p.Close()
+	var cur Cursor
+	args := []any{int64(100), int64(163)}
+	for range 16 {
+		if err := p.QueryInto(ctx, args, &cur); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := cur.Runs().NextRun(1024, nil); err != nil {
+			b.Fatal(err)
+		}
+		_ = cur.Close()
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if err := p.QueryInto(ctx, args, &cur); err != nil {
+			b.Fatal(err)
+		}
+		rc := cur.Runs()
+		n, err := rc.NextRun(1024, nil)
+		if err != nil || n != 64 {
+			b.Fatalf("n=%d err=%v", n, err)
+		}
+		_ = cur.Close()
+	}
 }
