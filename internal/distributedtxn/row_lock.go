@@ -808,8 +808,9 @@ type memRowLockHolder struct {
 }
 
 type memRowLockSlot struct {
-	holders []memRowLockHolder
-	waiters []*memRowLockWaiter
+	holders   []memRowLockHolder
+	holderBuf [1]memRowLockHolder
+	waiters   []*memRowLockWaiter
 }
 
 type memRowLockWaiter struct {
@@ -842,11 +843,64 @@ func hashLockKeyString(k string) int {
 	return int(h & memRowLockShardMask)
 }
 
+const (
+	memRowLockPoolMax   = 128
+	memRowLockKeyCapMax = 16
+)
+
 type memRowLockShard struct {
-	mu        sync.Mutex
-	slots     map[string]*memRowLockSlot
-	ownerKeys map[uint64][]string // flat slice per txn: avoids per-txn map header/bucket GC load
-	_         cpu.CacheLinePad
+	mu           sync.Mutex
+	slots        map[string]*memRowLockSlot
+	ownerKeys    map[uint64][]string // flat slice per txn: avoids per-txn map header/bucket GC load
+	slotPool     []*memRowLockSlot
+	keySlicePool [][]string
+	_            cpu.CacheLinePad
+}
+
+func (sh *memRowLockShard) acquireSlotLocked() *memRowLockSlot {
+	n := len(sh.slotPool)
+	if n > 0 {
+		slot := sh.slotPool[n-1]
+		sh.slotPool[n-1] = nil
+		sh.slotPool = sh.slotPool[:n-1]
+		slot.holders = slot.holderBuf[:0]
+		return slot
+	}
+	slot := new(memRowLockSlot)
+	slot.holders = slot.holderBuf[:0]
+	return slot
+}
+
+func (sh *memRowLockShard) releaseSlotLocked(key string, slot *memRowLockSlot, active *atomic.Int64) {
+	delete(sh.slots, key)
+	active.Add(-1)
+	if len(sh.slotPool) < memRowLockPoolMax && cap(slot.holders) <= 1 && cap(slot.waiters) == 0 {
+		slot.holderBuf[0] = memRowLockHolder{}
+		slot.holders = nil
+		slot.waiters = nil
+		sh.slotPool = append(sh.slotPool, slot)
+	}
+}
+
+func (sh *memRowLockShard) releaseKeySliceLocked(keys []string) {
+	clear(keys)
+	if len(sh.keySlicePool) < memRowLockPoolMax && cap(keys) <= memRowLockKeyCapMax {
+		sh.keySlicePool = append(sh.keySlicePool, keys[:0])
+	}
+}
+
+func (sh *memRowLockShard) appendOwnerKeyLocked(txnID uint64, key string) {
+	keys := sh.ownerKeys[txnID]
+	if keys == nil {
+		if n := len(sh.keySlicePool); n > 0 {
+			keys = sh.keySlicePool[n-1]
+			sh.keySlicePool[n-1] = nil
+			sh.keySlicePool = sh.keySlicePool[:n-1]
+		} else {
+			keys = make([]string, 0, 2)
+		}
+	}
+	sh.ownerKeys[txnID] = append(keys, key)
 }
 
 type memRowLockTable struct {
@@ -890,6 +944,7 @@ func (sh *memRowLockShard) removeOwnerKeyLocked(txnID uint64, key string) {
 		keys = keys[:last]
 		if len(keys) == 0 {
 			delete(sh.ownerKeys, txnID)
+			sh.releaseKeySliceLocked(keys)
 		} else {
 			sh.ownerKeys[txnID] = keys
 		}
@@ -904,7 +959,7 @@ func (sh *memRowLockShard) addOwnerKeyLocked(txnID uint64, key string) {
 			return
 		}
 	}
-	sh.ownerKeys[txnID] = append(keys, key)
+	sh.appendOwnerKeyLocked(txnID, key)
 }
 
 func (t *memRowLockTable) reapSlotLocked(sh *memRowLockShard, key string, slot *memRowLockSlot, now time.Time) bool {
@@ -927,8 +982,7 @@ func (t *memRowLockTable) reapSlotLocked(sh *memRowLockShard, key string, slot *
 		t.wakeSlotWaitersLocked(slot)
 	}
 	if len(slot.holders) == 0 && len(slot.waiters) == 0 {
-		delete(sh.slots, key)
-		t.active.Add(-1)
+		sh.releaseSlotLocked(key, slot, &t.active)
 		return true
 	}
 	return false
@@ -1008,7 +1062,7 @@ func (t *memRowLockTable) wouldCycleWaitLocked(waiter uint64, blocker uint64) bo
 func (t *memRowLockTable) grantKeyLocked(sh *memRowLockShard, key string, txnID uint64, ownerTS hlc.Timestamp, strength RowLockStrength, expires time.Time) {
 	slot := sh.slots[key]
 	if slot == nil {
-		slot = &memRowLockSlot{}
+		slot = sh.acquireSlotLocked()
 		sh.slots[key] = slot
 		t.active.Add(1)
 	}
@@ -1428,8 +1482,7 @@ func (t *memRowLockTable) releaseShardKeyLocked(sh *memRowLockShard, txnID uint6
 		slot.holders = slot.holders[:n]
 		t.wakeSlotWaitersLocked(slot)
 		if len(slot.holders) == 0 && len(slot.waiters) == 0 {
-			delete(sh.slots, ks)
-			t.active.Add(-1)
+			sh.releaseSlotLocked(ks, slot, &t.active)
 		}
 	}
 	sh.removeOwnerKeyLocked(txnID, ks)
@@ -1465,11 +1518,11 @@ func (t *memRowLockTable) releaseShardAllLocked(sh *memRowLockShard, txnID uint6
 		slot.holders = slot.holders[:n]
 		t.wakeSlotWaitersLocked(slot)
 		if len(slot.holders) == 0 && len(slot.waiters) == 0 {
-			delete(sh.slots, ks)
-			t.active.Add(-1)
+			sh.releaseSlotLocked(ks, slot, &t.active)
 		}
 	}
 	delete(sh.ownerKeys, txnID)
+	sh.releaseKeySliceLocked(keys)
 }
 
 // RenewRowLocks implements ParticipantRowLocker on MemoryParticipantStore.
