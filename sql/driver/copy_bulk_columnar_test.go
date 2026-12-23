@@ -200,3 +200,88 @@ func TestCopyBulkWriterFailClosedFallbacks(t *testing.T) {
 		_ = sess.Rollback(ctx)
 	}
 }
+
+func TestCopyBulkWriterRotatedDuplicateRollback(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "copyrot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	st, err := sess.Prepare(ctx, `CREATE TABLE items (id BIGINT PRIMARY KEY, v BIGINT)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Exec(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	makeBatch := func(ids, vs []int64) []CopyColumnBatch {
+		n, nc := copyTestNulls(len(ids), func(int) bool { return false })
+		return []CopyColumnBatch{
+			{Kind: CopyColumnInt64, Ints: ids, Nulls: n, NullCount: nc},
+			{Kind: CopyColumnInt64, Ints: vs, Nulls: n, NullCount: nc},
+		}
+	}
+	cols := []string{"id", "v"}
+
+	// Case 1: duplicate inside one unsorted/rotated batch.
+	if err := sess.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	bw, ok, err := sess.BeginCopyBulk(ctx, "items", cols)
+	if err != nil || !ok {
+		t.Fatalf("BeginCopyBulk: ok=%v err=%v", ok, err)
+	}
+	if err := bw.WriteBatch(makeBatch([]int64{50, 10, 30, 10}, []int64{1, 2, 3, 4}), 4); err == nil {
+		t.Fatal("expected intra-batch duplicate PK error")
+	}
+	bw.Close()
+	if err := sess.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 2: duplicate across two rotated batches ([50,60,70] then [10,60,20]).
+	if err := sess.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	bw, ok, err = sess.BeginCopyBulk(ctx, "items", cols)
+	if err != nil || !ok {
+		t.Fatalf("BeginCopyBulk 2: ok=%v err=%v", ok, err)
+	}
+	if err := bw.WriteBatch(makeBatch([]int64{50, 60, 70}, []int64{1, 2, 3}), 3); err != nil {
+		t.Fatalf("batch 1: %v", err)
+	}
+	if err := bw.WriteBatch(makeBatch([]int64{10, 60, 20}, []int64{4, 5, 6}), 3); err == nil {
+		t.Fatal("expected cross-batch duplicate PK error")
+	}
+	bw.Close()
+	if err := sess.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	qst, err := sess.Prepare(ctx, `SELECT COUNT(*) FROM items`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer qst.Close()
+	cur, err := qst.Query(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cur.Close()
+	if !cur.Next() {
+		t.Fatal("expected COUNT row")
+	}
+	if got, ok := cur.Cell(0).Int64(); !ok || got != 0 {
+		t.Fatalf("expected 0 committed rows after rollbacks, got %d (ok=%v)", got, ok)
+	}
+}

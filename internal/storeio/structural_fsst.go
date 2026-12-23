@@ -14,7 +14,7 @@ const (
 	fsstMaxSymLen   = 8
 	fsstSampleCap   = 16 << 10 // 16 KiB training sample (matches FSST paper)
 	fsstGenerations = 5
-	fsstHashBits    = 10
+	fsstHashBits    = 11
 	fsstHashSize    = 1 << fsstHashBits
 	fsstHashMask    = fsstHashSize - 1
 )
@@ -668,20 +668,37 @@ func appendStructuralFSSTQuotedAdmitted(dst, src []byte, row int) (out []byte, h
 
 type fsstTable struct {
 	vals  [fsstMaxSymbols]uint64
+	masks [fsstMaxSymbols]uint64
 	lens  [fsstMaxSymbols]uint8
 	count int
 
 	// Fast lookup tables:
 	//   short1[b] = code for 1-byte symbol {b}, or 255 if none.
 	//   short2[uint16] = code for 2-byte symbol {b0,b1}, or 255 if none.
-	//   hash[] = open-addressed slot for 3..8-byte symbols (indexed by 3-byte hash).
+	//   hash[] = head of length-descending chain for 3..8-byte symbols.
 	short1 [256]uint8
 	short2 [65536]uint8
 	hash   [fsstHashSize]uint8 // code, or 255 if empty
-	// Per-bucket chain for exact lookup when 3-byte prefix hashes collide.
+	// Per-bucket chain sorted by descending symbol length (ties: newest first).
 	next [fsstMaxSymbols]uint8
 	// Longest symbol starting with byte b (0 if none, else 1..8).
 	maxByFirst [256]uint8
+	// Track written short2 slots so reset clears only <= 255 entries instead of 64 KiB.
+	short2Used [fsstMaxSymbols]uint16
+	short2Len  int
+	short2Init bool
+}
+
+var fsstMasks = [9]uint64{
+	0,
+	0x00000000000000FF,
+	0x000000000000FFFF,
+	0x0000000000FFFFFF,
+	0x00000000FFFFFFFF,
+	0x000000FFFFFFFFFF,
+	0x0000FFFFFFFFFFFF,
+	0x00FFFFFFFFFFFFFF,
+	0xFFFFFFFFFFFFFFFF,
 }
 
 var fsstAllEscape [65536]uint8
@@ -695,7 +712,15 @@ func init() {
 func (t *fsstTable) reset() {
 	t.count = 0
 	copy(t.short1[:], fsstAllEscape[:len(t.short1)])
-	copy(t.short2[:], fsstAllEscape[:])
+	if !t.short2Init {
+		copy(t.short2[:], fsstAllEscape[:])
+		t.short2Init = true
+	} else {
+		for i := range t.short2Len {
+			t.short2[t.short2Used[i]] = fsstEscapeCode
+		}
+	}
+	t.short2Len = 0
 	copy(t.hash[:], fsstAllEscape[:len(t.hash)])
 	clear(t.maxByFirst[:])
 }
@@ -707,19 +732,18 @@ func fsstHash3(v uint64) uint32 {
 }
 
 func fsstMask(l uint8) uint64 {
-	if l >= 8 {
-		return ^uint64(0)
-	}
-	return 1<<(uint(l)*8) - 1
+	return fsstMasks[l]
 }
 
 func (t *fsstTable) add(sym fsstSymbol) bool {
 	if t.count >= fsstMaxSymbols || sym.len == 0 || sym.len > fsstMaxSymLen {
 		return false
 	}
-	v := sym.val & fsstMask(sym.len)
+	mask := fsstMasks[sym.len]
+	v := sym.val & mask
 	code := uint8(t.count)
 	t.vals[code] = v
+	t.masks[code] = mask
 	t.lens[code] = sym.len
 	t.next[code] = fsstEscapeCode
 	first := byte(v)
@@ -730,11 +754,30 @@ func (t *fsstTable) add(sym fsstSymbol) bool {
 	case 1:
 		t.short1[first] = code
 	case 2:
-		t.short2[uint16(v)] = code
+		idx := uint16(v)
+		if t.short2[idx] == fsstEscapeCode && t.short2Len < len(t.short2Used) {
+			t.short2Used[t.short2Len] = idx
+			t.short2Len++
+		}
+		t.short2[idx] = code
 	default:
+		// Keep bucket chains sorted descending by length (ties: newest first)
+		// so findLongest returns on the very first match with bit-identical output.
 		h := fsstHash3(v)
-		t.next[code] = t.hash[h]
-		t.hash[h] = code
+		head := t.hash[h]
+		if head == fsstEscapeCode || sym.len >= t.lens[head] {
+			t.next[code] = head
+			t.hash[h] = code
+		} else {
+			prev := head
+			cur := t.next[prev]
+			for cur != fsstEscapeCode && t.lens[cur] > sym.len {
+				prev = cur
+				cur = t.next[cur]
+			}
+			t.next[code] = cur
+			t.next[prev] = code
+		}
 	}
 	t.count++
 	return true
@@ -763,25 +806,21 @@ func (t *fsstTable) findLongest(src []byte) (uint8, int) {
 		ml = rem
 	}
 	if ml >= 3 {
-		word := loadUpTo8(src)
+		var word uint64
+		if rem >= 8 {
+			word = binary.LittleEndian.Uint64(src)
+		} else {
+			word = loadUpTo8(src)
+		}
 		h := fsstHash3(word)
-		bestCode := uint8(fsstEscapeCode)
-		bestLen := 0
 		for c := t.hash[h]; c != fsstEscapeCode; c = t.next[c] {
 			l := int(t.lens[c])
-			if l > rem || l <= bestLen {
+			if l > rem {
 				continue
 			}
-			if (word & fsstMask(uint8(l))) == t.vals[c] {
-				bestCode = c
-				bestLen = l
-				if l == ml {
-					return bestCode, bestLen
-				}
+			if (word & t.masks[c]) == t.vals[c] {
+				return c, l
 			}
-		}
-		if bestCode != fsstEscapeCode {
-			return bestCode, bestLen
 		}
 	}
 	if ml >= 2 && rem >= 2 {
@@ -797,14 +836,50 @@ func (t *fsstTable) findLongest(src []byte) (uint8, int) {
 
 func (t *fsstTable) encodeRow(dst, src []byte) []byte {
 	i := 0
-	for i < len(src) {
-		code, n := t.findLongest(src[i:])
+	n := len(src)
+	for i+8 <= n {
+		first := src[i]
+		ml := t.maxByFirst[first]
+		if ml == 0 {
+			dst = append(dst, fsstEscapeCode, first)
+			i++
+			continue
+		}
+		if ml >= 3 {
+			word := binary.LittleEndian.Uint64(src[i : i+8])
+			h := fsstHash3(word)
+			for c := t.hash[h]; c != fsstEscapeCode; c = t.next[c] {
+				if (word & t.masks[c]) == t.vals[c] {
+					dst = append(dst, c)
+					i += int(t.lens[c])
+					goto nextByte
+				}
+			}
+		}
+		if ml >= 2 {
+			if c := t.short2[binary.LittleEndian.Uint16(src[i:i+2])]; c != fsstEscapeCode {
+				dst = append(dst, c)
+				i += 2
+				continue
+			}
+		}
+		if c := t.short1[first]; c != fsstEscapeCode {
+			dst = append(dst, c)
+			i++
+			continue
+		}
+		dst = append(dst, fsstEscapeCode, first)
+		i++
+	nextByte:
+	}
+	for i < n {
+		code, step := t.findLongest(src[i:])
 		if code == fsstEscapeCode {
 			dst = append(dst, fsstEscapeCode, src[i])
 			i++
 		} else {
 			dst = append(dst, code)
-			i += n
+			i += step
 		}
 	}
 	return dst
@@ -891,9 +966,66 @@ func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
 		pairCount.reset()
 		for _, r := range sample {
 			i := 0
+			nr := len(r)
 			prevSym := fsstSymbol{}
-			for i < len(r) {
-				code, n := table.findLongest(r[i:])
+			if gen == 0 {
+				// Generation 0 contains only 1-byte symbols; index short1 directly.
+				for ; i < nr; i++ {
+					b := r[i]
+					code := table.short1[b]
+					if code != fsstEscapeCode {
+						singleCount[code]++
+					}
+					curSym := fsstSymbol{val: uint64(b), len: 1}
+					if prevSym.len > 0 {
+						pairCount.inc(fsstSymbol{
+							val: prevSym.val | (curSym.val << 8),
+							len: 2,
+						})
+					}
+					prevSym = curSym
+				}
+				continue
+			}
+			for i < nr {
+				var code uint8
+				var n int
+				if i+8 <= nr {
+					first := r[i]
+					ml := table.maxByFirst[first]
+					if ml == 0 {
+						code, n = fsstEscapeCode, 1
+					} else {
+						if ml >= 3 {
+							word := binary.LittleEndian.Uint64(r[i : i+8])
+							h := fsstHash3(word)
+							code = fsstEscapeCode
+							for c := table.hash[h]; c != fsstEscapeCode; c = table.next[c] {
+								if (word & table.masks[c]) == table.vals[c] {
+									code = c
+									n = int(table.lens[c])
+									break
+								}
+							}
+						} else {
+							code = fsstEscapeCode
+						}
+						if code == fsstEscapeCode && ml >= 2 {
+							if c := table.short2[binary.LittleEndian.Uint16(r[i:i+2])]; c != fsstEscapeCode {
+								code, n = c, 2
+							}
+						}
+						if code == fsstEscapeCode {
+							if c := table.short1[first]; c != fsstEscapeCode {
+								code, n = c, 1
+							} else {
+								n = 1
+							}
+						}
+					}
+				} else {
+					code, n = table.findLongest(r[i:])
+				}
 				var curSym fsstSymbol
 				if code == fsstEscapeCode {
 					curSym = fsstSymbol{val: uint64(r[i]), len: 1}
