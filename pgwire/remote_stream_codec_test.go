@@ -169,6 +169,154 @@ func TestRemoteStreamZeroAllocsWarm(t *testing.T) {
 	}
 }
 
+func TestRemoteStreamVWS1TCPDesyncResetAndZeroAllocs(t *testing.T) {
+	const pages = 5
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	errCh := make(chan error, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			errCh <- err
+			return
+		}
+		defer c.Close()
+		rw := NewRemoteStreamWriter(c, RemoteStreamConfig{Mode: RemoteModeVWS1})
+		for p := range pages {
+			if p == 3 {
+				rw.ResetEpoch()
+			}
+			if err := rw.WriteFrame(makePGClientFrame(512, p, true)); err != nil {
+				errCh <- err
+				return
+			}
+			if p >= 2 && p != 3 && rw.LastDictDeltaBytes() != 0 {
+				errCh <- errors.New("expected 0 B dict delta on warm VWS1 frame")
+				return
+			}
+		}
+		errCh <- nil
+	}()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	rr := NewRemoteStreamReader(conn, RemoteStreamConfig{Mode: RemoteModeVWS1})
+	var got wire.Frame
+	for p := range pages {
+		if err := rr.ReadFrameInto(&got); err != nil {
+			t.Fatalf("VWS1 read page %d: %v", p, err)
+		}
+		want := makePGClientFrame(512, p, true)
+		if got.Rows != want.Rows || len(got.Cols) != len(want.Cols) {
+			t.Fatalf("shape mismatch page %d", p)
+		}
+		for r := range want.Rows {
+			if got.Cols[0].Valid[r] != want.Cols[0].Valid[r] {
+				t.Fatalf("page %d row %d valid mismatch", p, r)
+			}
+			if want.Cols[0].Valid[r] && got.Cols[0].Ints[r] != want.Cols[0].Ints[r] {
+				t.Fatalf("page %d row %d int mismatch", p, r)
+			}
+			if !bytes.Equal(got.Cols[4].Bytes[r], want.Cols[4].Bytes[r]) {
+				t.Fatalf("page %d row %d bytes mismatch", p, r)
+			}
+		}
+	}
+	if rr.EpochID() != 2 {
+		t.Fatalf("expected epoch 2 after ResetEpoch, got %d", rr.EpochID())
+	}
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+
+	// Transparent VWS1 -> PG v3 edge transcode parity.
+	f0 := makePGClientFrame(256, 0, true)
+	f1 := makePGClientFrame(256, 1, true)
+	var directBuf, edgeBuf bytes.Buffer
+	pgDirect := NewRemoteStreamWriter(&directBuf, RemoteStreamConfig{Mode: RemoteModePGv3})
+	_ = pgDirect.WriteFrame(f0)
+	_ = pgDirect.WriteFrame(f1)
+
+	vwsW := NewRemoteStreamWriter(io.Discard, RemoteStreamConfig{Mode: RemoteModeVWS1})
+	raw0, err := vwsW.EncodeInto(nil, f0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw1, err := vwsW.EncodeInto(nil, f1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pgEdge := NewRemoteStreamWriter(&edgeBuf, RemoteStreamConfig{Mode: RemoteModePGv3})
+	if err := pgEdge.WriteVWS1AsPGv3(raw0); err != nil {
+		t.Fatalf("WriteVWS1AsPGv3(0): %v", err)
+	}
+	if err := pgEdge.WriteVWS1AsPGv3(raw1); err != nil {
+		t.Fatalf("WriteVWS1AsPGv3(1): %v", err)
+	}
+	if !bytes.Equal(directBuf.Bytes(), edgeBuf.Bytes()) {
+		t.Fatalf("VWS1->PGv3 edge transcode differs: edge=%d direct=%d", edgeBuf.Len(), directBuf.Len())
+	}
+
+	// Desync + ResetEpoch recovery + MemLimitBytes fail-closed.
+	freshEdge := NewRemoteStreamWriter(io.Discard, RemoteStreamConfig{Mode: RemoteModePGv3})
+	if err := freshEdge.WriteVWS1AsPGv3(raw1); !errors.Is(err, ErrRemoteStreamDesync) {
+		t.Fatalf("expected ErrRemoteStreamDesync, got %v", err)
+	}
+	vwsW.ResetEpoch()
+	raw2, err := vwsW.EncodeInto(nil, f1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := freshEdge.WriteVWS1AsPGv3(raw2); err != nil {
+		t.Fatalf("ResetEpoch recovery failed: %v", err)
+	}
+	limEdge := NewRemoteStreamWriter(io.Discard, RemoteStreamConfig{Mode: RemoteModePGv3, MemLimitBytes: 64})
+	if err := limEdge.WriteVWS1AsPGv3(raw2); !errors.Is(err, ErrRemoteStreamLimit) {
+		t.Fatalf("expected ErrRemoteStreamLimit, got %v", err)
+	}
+
+	// Warm 0.00 allocs/run on VWS1 encode + decode.
+	fWarm := makePGClientFrame(4096, 0, false)
+	wWarm := NewRemoteStreamWriter(io.Discard, RemoteStreamConfig{Mode: RemoteModeVWS1})
+	rWarm := NewRemoteStreamReader(nil, RemoteStreamConfig{Mode: RemoteModeVWS1})
+	buf := make([]byte, 0, 1<<20)
+	buf, err = wWarm.EncodeInto(buf[:0], fWarm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rWarm.DecodeEnvelopeInto(&got, buf); err != nil {
+		t.Fatal(err)
+	}
+	buf, err = wWarm.EncodeInto(buf[:0], fWarm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rWarm.DecodeEnvelopeInto(&got, buf); err != nil {
+		t.Fatal(err)
+	}
+	if a := testing.AllocsPerRun(20, func() {
+		buf, err = wWarm.EncodeInto(buf[:0], fWarm)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}); a != 0 {
+		t.Fatalf("VWS1 EncodeInto allocs=%.2f, want 0.00", a)
+	}
+	if a := testing.AllocsPerRun(20, func() {
+		if err := rWarm.DecodeEnvelopeInto(&got, buf); err != nil {
+			t.Fatal(err)
+		}
+	}); a != 0 {
+		t.Fatalf("VWS1 DecodeEnvelopeInto allocs=%.2f, want 0.00", a)
+	}
+}
+
 func BenchmarkRemoteStreamTCP100k(b *testing.B) {
 	const totalRows = 100000
 	const chunkRows = 4096
@@ -179,14 +327,58 @@ func BenchmarkRemoteStreamTCP100k(b *testing.B) {
 	pgW := NewRemoteStreamWriter(io.Discard, RemoteStreamConfig{Mode: RemoteModePGv3})
 	vwfCfg := RemoteStreamConfig{Mode: RemoteModeVWF1, EncodeOpts: wire.EncodeOptions{DisableShred: true}}
 	vwfW := NewRemoteStreamWriter(io.Discard, vwfCfg)
+	vwsCfg := RemoteStreamConfig{Mode: RemoteModeVWS1}
+	vwsW := NewRemoteStreamWriter(io.Discard, vwsCfg)
 	for _, f := range frames {
 		_ = pgW.WriteFrame(f)
 		_ = vwfW.WriteFrame(f)
+		_ = vwsW.WriteFrame(f)
 	}
 	pgBytes := int64(pgW.Stats().WireBytes)
 	vwfBytes := int64(vwfW.Stats().WireBytes)
-	b.Logf("100k x 8 rows: PGv3=%d B (%.2f B/r) | VWF1=%d B (%.2f B/r, %.2fx smaller)",
-		pgBytes, float64(pgBytes)/totalRows, vwfBytes, float64(vwfBytes)/totalRows, float64(pgBytes)/float64(vwfBytes))
+	vwsBytes := int64(vwsW.Stats().WireBytes)
+	b.Logf("100k x 8 rows: PGv3=%d B (%.2f B/r) | VWF1=%d B (%.2f B/r, %.2fx) | VWS1=%d B (%.2f B/r, %.2fx smaller)",
+		pgBytes, float64(pgBytes)/totalRows,
+		vwfBytes, float64(vwfBytes)/totalRows, float64(pgBytes)/float64(vwfBytes),
+		vwsBytes, float64(vwsBytes)/totalRows, float64(pgBytes)/float64(vwsBytes))
+
+	b.Run("vws1_stateful_tcp_100k", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(pgBytes)
+		for range b.N {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				b.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				rw := NewRemoteStreamWriter(c, vwsCfg)
+				for _, f := range frames {
+					_ = rw.WriteFrame(f)
+				}
+			}()
+			c, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				b.Fatal(err)
+			}
+			rr := NewRemoteStreamReader(c, vwsCfg)
+			var out wire.Frame
+			for range frames {
+				if err := rr.ReadFrameInto(&out); err != nil {
+					b.Fatal(err)
+				}
+			}
+			_ = c.Close()
+			_ = ln.Close()
+			<-done
+		}
+	})
 
 	b.Run("vwf1_direct_tcp_100k", func(b *testing.B) {
 		b.ReportAllocs()

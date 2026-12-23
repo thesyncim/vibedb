@@ -174,6 +174,138 @@ func TestColumnarWireZeroAllocsWarm(t *testing.T) {
 	}
 }
 
+func TestColumnarWireStatefulVWS1TCPDesyncResetAndZeroAllocs(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	const pages = 6
+	errCh := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			errCh <- err
+			return
+		}
+		defer conn.Close()
+		cw := NewColumnarWireWriter(conn, ColumnarWireConfig{Stateful: true})
+		for p := range pages {
+			if p == 4 {
+				cw.ResetEpoch()
+			}
+			if err := cw.WriteFrame(makeRemoteTestFrame(512, p)); err != nil {
+				errCh <- err
+				return
+			}
+			if p >= 2 && p != 4 && cw.LastDictDeltaBytes() != 0 {
+				errCh <- errors.New("expected 0 B dict delta on warm VWS1 frame")
+				return
+			}
+		}
+		if cw.DictBytes() > wire.StatefulStreamMaxDictBytes {
+			errCh <- errors.New("dict ring exceeded 256 KiB cap")
+			return
+		}
+		errCh <- nil
+	}()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	cr := NewColumnarWireReader(conn, ColumnarWireConfig{Stateful: true})
+	var got wire.Frame
+	for p := range pages {
+		if err := cr.ReadFrameInto(&got); err != nil {
+			t.Fatalf("read VWS1 page %d: %v", p, err)
+		}
+		assertWireFramesEqual(t, &got, makeRemoteTestFrame(512, p))
+	}
+	if cr.EpochID() != 2 {
+		t.Fatalf("expected epoch 2 after ResetEpoch, got %d", cr.EpochID())
+	}
+	if err := cr.ReadFrameInto(&got); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected EOF, got %v", err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+
+	// Desync + ResetEpoch recovery + MemLimitBytes + CRC fail-closed.
+	cw := NewColumnarWireWriter(io.Discard, ColumnarWireConfig{Stateful: true})
+	f0 := makeRemoteTestFrame(256, 0)
+	f1 := makeRemoteTestFrame(256, 1)
+	if _, err := cw.EncodeEnvelopeInto(nil, f0); err != nil {
+		t.Fatal(err)
+	}
+	env1, err := cw.EncodeEnvelopeInto(nil, f1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := NewColumnarWireReader(bytes.NewReader(env1), ColumnarWireConfig{Stateful: true})
+	if err := fresh.ReadFrameInto(&got); !errors.Is(err, ErrColumnarWireDesync) {
+		t.Fatalf("expected ErrColumnarWireDesync, got %v", err)
+	}
+	cw.ResetEpoch()
+	env2, err := cw.EncodeEnvelopeInto(nil, f1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fresh.DecodeEnvelopeInto(&got, env2); err != nil {
+		t.Fatalf("ResetEpoch recovery failed: %v", err)
+	}
+	assertWireFramesEqual(t, &got, f1)
+
+	bad := append([]byte(nil), env2...)
+	bad[25] ^= 0xff
+	if err := fresh.DecodeEnvelopeInto(&got, bad); !errors.Is(err, ErrColumnarWireCorrupt) {
+		t.Fatalf("expected ErrColumnarWireCorrupt on bad VWS1 header CRC, got %v", err)
+	}
+	lim := NewColumnarWireReader(bytes.NewReader(env2), ColumnarWireConfig{Stateful: true, MemLimitBytes: 64})
+	if err := lim.ReadFrameInto(&got); !errors.Is(err, ErrColumnarWireTooLarge) {
+		t.Fatalf("expected ErrColumnarWireTooLarge, got %v", err)
+	}
+
+	// Warm 0.00 allocs/run on VWS1 encode + decode.
+	fWarm := makeRemoteTestFrame(4096, 0)
+	wWarm := NewColumnarWireWriter(io.Discard, ColumnarWireConfig{Stateful: true})
+	rWarm := NewColumnarWireReader(nil, ColumnarWireConfig{Stateful: true})
+	buf := make([]byte, 0, 1<<20)
+	buf, err = wWarm.EncodeEnvelopeInto(buf[:0], fWarm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rWarm.DecodeEnvelopeInto(&got, buf); err != nil {
+		t.Fatal(err)
+	}
+	// Second pass warms dict delta to 0 B.
+	buf, err = wWarm.EncodeEnvelopeInto(buf[:0], fWarm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rWarm.DecodeEnvelopeInto(&got, buf); err != nil {
+		t.Fatal(err)
+	}
+	if a := testing.AllocsPerRun(20, func() {
+		buf, err = wWarm.EncodeEnvelopeInto(buf[:0], fWarm)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}); a != 0 {
+		t.Fatalf("VWS1 EncodeEnvelopeInto allocs=%.2f, want 0.00", a)
+	}
+	if a := testing.AllocsPerRun(20, func() {
+		if err := rWarm.DecodeEnvelopeInto(&got, buf); err != nil {
+			t.Fatal(err)
+		}
+	}); a != 0 {
+		t.Fatalf("VWS1 DecodeEnvelopeInto allocs=%.2f, want 0.00", a)
+	}
+}
+
 func BenchmarkColumnarWireTCP100k(b *testing.B) {
 	const totalRows = 100000
 	const chunkRows = 4096
@@ -188,18 +320,61 @@ func BenchmarkColumnarWireTCP100k(b *testing.B) {
 	cfg := ColumnarWireConfig{EncodeOpts: wire.EncodeOptions{DisableShred: true}}
 	cwCount := NewColumnarWireWriter(io.Discard, cfg)
 	cwShred := NewColumnarWireWriter(io.Discard, ColumnarWireConfig{})
+	cwVWS := NewColumnarWireWriter(io.Discard, ColumnarWireConfig{Stateful: true})
 	for _, f := range frames {
 		pgBuf, _ = wire.TranscodeToPGv3DataRowsInto(pgBuf[:0], f, nil, &pgSc)
 		pgTotal += int64(len(pgBuf))
 		_ = cwCount.WriteFrame(f)
 		_ = cwShred.WriteFrame(f)
+		_ = cwVWS.WriteFrame(f)
 	}
 	vwfTotal = int64(cwCount.Stats().WireBytes)
 	vwfShredTotal := int64(cwShred.Stats().WireBytes)
-	b.Logf("100k x 8 rows: PGv3=%d B (%.2f B/r) | VWF1_env=%d B (%.2f B/r, %.2fx smaller) | VWF1_shred=%d B (%.2f B/r)",
+	vwsTotal := int64(cwVWS.Stats().WireBytes)
+	b.Logf("100k x 8 rows: PGv3=%d B (%.2f B/r) | VWF1_env=%d B (%.2f B/r, %.2fx) | VWF1_shred=%d B (%.2f B/r) | VWS1=%d B (%.2f B/r, %.2fx smaller)",
 		pgTotal, float64(pgTotal)/totalRows,
 		vwfTotal, float64(vwfTotal)/totalRows, float64(pgTotal)/float64(vwfTotal),
-		vwfShredTotal, float64(vwfShredTotal)/totalRows)
+		vwfShredTotal, float64(vwfShredTotal)/totalRows,
+		vwsTotal, float64(vwsTotal)/totalRows, float64(pgTotal)/float64(vwsTotal))
+
+	b.Run("vws1_stateful_tcp_100k", func(b *testing.B) {
+		vwsCfg := ColumnarWireConfig{Stateful: true}
+		b.ReportAllocs()
+		b.SetBytes(pgTotal)
+		for range b.N {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				b.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				cw := NewColumnarWireWriter(c, vwsCfg)
+				for _, f := range frames {
+					_ = cw.WriteFrame(f)
+				}
+			}()
+			c, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				b.Fatal(err)
+			}
+			cr := NewColumnarWireReader(c, vwsCfg)
+			var out wire.Frame
+			for range frames {
+				if err := cr.ReadFrameInto(&out); err != nil {
+					b.Fatal(err)
+				}
+			}
+			_ = c.Close()
+			_ = ln.Close()
+			<-done
+		}
+	})
 
 	b.Run("vwf1_tcp_100k", func(b *testing.B) {
 		b.ReportAllocs()
