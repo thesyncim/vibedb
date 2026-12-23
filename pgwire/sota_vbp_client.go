@@ -8,30 +8,35 @@ import (
 	"time"
 )
 
-// VBP1ClientConfig configures DialVBP1 and NewVBP1Client.
-type VBP1ClientConfig struct {
+// VBPClientConfig configures DialVBP and NewVBPClient.
+type VBPClientConfig struct {
 	User          string
 	Database      string
 	MaxFrameBytes int
 	ReadTimeout   time.Duration
 	WriteTimeout  time.Duration
+	// Stateful enables lockstep connection-scoped ring-dictionary and temporal
+	// anchor delta coding across batches (0 extra RTTs).
+	Stateful bool
 }
 
-func (c VBP1ClientConfig) maxFrame() int {
+func (c VBPClientConfig) maxFrame() int {
 	if c.MaxFrameBytes <= 0 {
 		return maxMessageBody
 	}
 	return c.MaxFrameBytes
 }
 
-// VBP1Client speaks the VBP1 compact binary pipeline protocol over a live
+// VBPClient speaks the unified VBP compact binary pipeline protocol over a live
 // net.Conn with single-write request framing and zero heap allocations warm.
 // Not safe for concurrent use.
-type VBP1Client struct {
+type VBPClient struct {
 	conn         net.Conn
 	maxFrame     int
 	readTimeout  time.Duration
 	writeTimeout time.Duration
+	reqSess      *VBPSession
+	respSess     *VBPSession
 
 	lenHdr   [4]byte
 	reqBuf   []byte
@@ -40,9 +45,9 @@ type VBP1Client struct {
 	lastResp int
 }
 
-// DialVBP1 connects to addr over TCP, enables TCP_NODELAY, and negotiates
-// _vibedb_wire=vbp1 during PostgreSQL v3 startup.
-func DialVBP1(addr string, cfg VBP1ClientConfig) (*VBP1Client, error) {
+// DialVBP connects to addr over TCP, enables TCP_NODELAY, and negotiates
+// _vibedb_wire=vbp during PostgreSQL v3 startup.
+func DialVBP(addr string, cfg VBPClientConfig) (*VBPClient, error) {
 	d := net.Dialer{Timeout: cfg.ReadTimeout}
 	conn, err := d.Dial("tcp", addr)
 	if err != nil {
@@ -51,7 +56,7 @@ func DialVBP1(addr string, cfg VBP1ClientConfig) (*VBP1Client, error) {
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
-	c, err := NewVBP1Client(conn, cfg)
+	c, err := NewVBPClient(conn, cfg)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -59,41 +64,48 @@ func DialVBP1(addr string, cfg VBP1ClientConfig) (*VBP1Client, error) {
 	return c, nil
 }
 
-// NewVBP1Client negotiates _vibedb_wire=vbp1 on an already-connected net.Conn.
-func NewVBP1Client(conn net.Conn, cfg VBP1ClientConfig) (*VBP1Client, error) {
+// NewVBPClient negotiates _vibedb_wire=vbp on an already-connected net.Conn.
+func NewVBPClient(conn net.Conn, cfg VBPClientConfig) (*VBPClient, error) {
 	if conn == nil {
 		return nil, ErrSOTAWireProtocol
 	}
-	if err := sendVBP1Startup(conn, cfg); err != nil {
+	if err := sendVBPStartup(conn, cfg); err != nil {
 		return nil, err
 	}
-	if err := expectVBP1StartupOK(conn, cfg.ReadTimeout); err != nil {
+	if err := expectVBPStartupOK(conn, cfg.ReadTimeout); err != nil {
 		return nil, err
 	}
 	initCap := min(sotaWireDefaultBufBytes, cfg.maxFrame()) + 4
-	return &VBP1Client{
+	var reqSess, respSess *VBPSession
+	if cfg.Stateful {
+		reqSess = NewVBPSession(0)
+		respSess = NewVBPSession(0)
+	}
+	return &VBPClient{
 		conn:         conn,
 		maxFrame:     cfg.maxFrame(),
 		readTimeout:  cfg.ReadTimeout,
 		writeTimeout: cfg.WriteTimeout,
+		reqSess:      reqSess,
+		respSess:     respSess,
 		reqBuf:       make([]byte, 4, initCap),
 		respBuf:      make([]byte, 0, initCap),
 	}, nil
 }
 
-// DoBatchInto encodes req into a single length-prefixed VBP1 frame, emits it
-// in one Write syscall, reads the response frame, and decodes it into decSc.
+// DoBatchInto encodes req into a single length-prefixed VBP frame, emits it in
+// one Write syscall, reads the response frame, and decodes it into decSc.
 // Warm calls allocate 0 B/op and 0 allocs/op.
-func (c *VBP1Client) DoBatchInto(req *VBP1Request, encSc, decSc *VBP1Scratch) (*VBP1Response, error) {
+func (c *VBPClient) DoBatchInto(req *VBPRequest, encSc, decSc *VBPScratch) (*VBPResponse, error) {
 	if c == nil || c.conn == nil {
 		return nil, ErrSOTAWireProtocol
 	}
-	out, err := EncodeVBP1RequestInto(c.reqBuf[:4], req, encSc)
+	out, err := EncodeVBPRequestInto(c.reqBuf[:4], req, c.reqSess, encSc)
 	if err != nil {
 		return nil, err
 	}
 	payloadLen := len(out) - 4
-	if payloadLen < vbp1HeaderBytes || payloadLen > c.maxFrame {
+	if payloadLen < vbpBaseHdrBytes || payloadLen > c.maxFrame {
 		return nil, ErrSOTAWireFrameLimit
 	}
 	binary.LittleEndian.PutUint32(out[0:4], uint32(payloadLen))
@@ -101,7 +113,7 @@ func (c *VBP1Client) DoBatchInto(req *VBP1Request, encSc, decSc *VBP1Scratch) (*
 	c.lastReq = len(out)
 
 	setSOTADeadline(c.conn, c.conn.SetWriteDeadline, c.writeTimeout)
-	if err := WriteVBP1Frame(c.conn, out); err != nil {
+	if err := WriteVBPFrame(c.conn, out); err != nil {
 		return nil, err
 	}
 
@@ -110,7 +122,7 @@ func (c *VBP1Client) DoBatchInto(req *VBP1Request, encSc, decSc *VBP1Scratch) (*
 		return nil, err
 	}
 	respLen := int(binary.LittleEndian.Uint32(c.lenHdr[:]))
-	if respLen < vbp1HeaderBytes || respLen > c.maxFrame {
+	if respLen < vbpBaseHdrBytes || respLen > c.maxFrame {
 		return nil, ErrSOTAWireFrameLimit
 	}
 	if cap(c.respBuf) < respLen {
@@ -121,19 +133,19 @@ func (c *VBP1Client) DoBatchInto(req *VBP1Request, encSc, decSc *VBP1Scratch) (*
 		return nil, err
 	}
 	c.lastResp = 4 + respLen
-	return DecodeVBP1ResponseViewInto(frame, decSc)
+	return DecodeVBPResponseViewInto(frame, c.respSess, decSc)
 }
 
 // LastReqBytes returns the wire size (including the 4-byte length prefix) of
 // the most recent request frame sent.
-func (c *VBP1Client) LastReqBytes() int { return c.lastReq }
+func (c *VBPClient) LastReqBytes() int { return c.lastReq }
 
 // LastRespBytes returns the wire size (including the 4-byte length prefix) of
 // the most recent response frame received.
-func (c *VBP1Client) LastRespBytes() int { return c.lastResp }
+func (c *VBPClient) LastRespBytes() int { return c.lastResp }
 
 // Close sends a 4-byte zero sentinel best-effort and closes the connection.
-func (c *VBP1Client) Close() error {
+func (c *VBPClient) Close() error {
 	if c == nil || c.conn == nil {
 		return nil
 	}
@@ -144,7 +156,7 @@ func (c *VBP1Client) Close() error {
 	return err
 }
 
-func sendVBP1Startup(conn net.Conn, cfg VBP1ClientConfig) error {
+func sendVBPStartup(conn net.Conn, cfg VBPClientConfig) error {
 	user := cfg.User
 	if user == "" {
 		user = "postgres"
@@ -155,15 +167,15 @@ func sendVBP1Startup(conn net.Conn, cfg VBP1ClientConfig) error {
 	}
 	var buf [256]byte
 	out := buf[:0]
-	out = append(out, 0, 0, 0, 0) // length placeholder
+	out = append(out, 0, 0, 0, 0)
 	out = binary.BigEndian.AppendUint32(out, protocolVersion30)
 	out = appendStartupKV(out, "user", user)
 	out = appendStartupKV(out, "database", db)
-	out = appendStartupKV(out, SOTAWireParam, SOTAWireVBP1)
+	out = appendStartupKV(out, SOTAWireParam, SOTAWireVBP)
 	out = append(out, 0)
 	binary.BigEndian.PutUint32(out[0:4], uint32(len(out)))
 	setSOTADeadline(conn, conn.SetWriteDeadline, cfg.WriteTimeout)
-	return WriteVBP1Frame(conn, out)
+	return WriteVBPFrame(conn, out)
 }
 
 func appendStartupKV(dst []byte, k, v string) []byte {
@@ -174,11 +186,11 @@ func appendStartupKV(dst []byte, k, v string) []byte {
 	return dst
 }
 
-func expectVBP1StartupOK(conn net.Conn, timeout time.Duration) error {
+func expectVBPStartupOK(conn net.Conn, timeout time.Duration) error {
 	var hdr [5]byte
 	var buf [256]byte
 	sawAuthOK := false
-	sawVBP1 := false
+	sawVBP := false
 
 	for {
 		setSOTADeadline(conn, conn.SetReadDeadline, timeout)
@@ -214,18 +226,17 @@ func expectVBP1StartupOK(conn net.Conn, timeout time.Duration) error {
 			if !ok {
 				return ErrSOTAWireProtocol
 			}
-			if k == SOTAWireParam && v == SOTAWireVBP1 {
-				sawVBP1 = true
+			if k == SOTAWireParam && v == SOTAWireVBP {
+				sawVBP = true
 			}
 		case msgBackendKeyData:
-			// Ignore optional BackendKeyData.
 		case msgReadyForQuery:
-			if !sawAuthOK || !sawVBP1 || len(body) != 1 || body[0] != statusIdle {
+			if !sawAuthOK || !sawVBP || len(body) != 1 || body[0] != statusIdle {
 				return ErrSOTAWireUnsupported
 			}
 			return nil
 		case msgErrorResponse:
-			return errors.New("pgwire: server rejected VBP1 startup")
+			return errors.New("pgwire: server rejected VBP startup")
 		default:
 			return ErrSOTAWireProtocol
 		}
@@ -243,7 +254,5 @@ func splitKV(body []byte) (key, val string, ok bool) {
 	if i >= len(body)-1 {
 		return "", "", false
 	}
-	key = string(body[:i])
-	val = string(body[i+1 : len(body)-1])
-	return key, val, true
+	return string(body[:i]), string(body[i+1 : len(body)-1]), true
 }
