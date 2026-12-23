@@ -537,9 +537,11 @@ func (r *statementScalar) evalFunc(
 				return statementScalarValue{}, err
 			}
 		}
-		formatted := formatPGType(typeOID, typmod)
+		if formatted, ok := formatPGTypeStatic(typeOID, typmod); ok {
+			return statementScalarValue{value: scalar{kind: kindString, sval: formatted}}, nil
+		}
 		start := len(*arena)
-		*arena = append(*arena, formatted...)
+		*arena = appendFormatPGType(*arena, typeOID, typmod)
 		return arenaStringValue(arena, start), nil
 	case "obj_description":
 		if argc != 1 && argc != 2 {
@@ -1123,12 +1125,22 @@ func (r *statementScalar) evalFunc(
 		}
 		return statementScalarValue{value: arenaFloatScalar(arena, math.Abs(n))}, nil
 	case "ceil", "ceiling":
+		if argc == 1 {
+			if arg0 := r.values[argIdx[0]]; arg0.value.kind == kindNumber && arg0.value.isInt {
+				return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: arg0.value.ival}}, nil
+			}
+		}
 		n, err := r.requireOneNumber(name, argIdx)
 		if err != nil {
 			return statementScalarValue{}, err
 		}
 		return statementScalarValue{value: arenaFloatScalar(arena, math.Ceil(n))}, nil
 	case "floor":
+		if argc == 1 {
+			if arg0 := r.values[argIdx[0]]; arg0.value.kind == kindNumber && arg0.value.isInt {
+				return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: arg0.value.ival}}, nil
+			}
+		}
 		n, err := r.requireOneNumber(name, argIdx)
 		if err != nil {
 			return statementScalarValue{}, err
@@ -1136,7 +1148,11 @@ func (r *statementScalar) evalFunc(
 		return statementScalarValue{value: arenaFloatScalar(arena, math.Floor(n))}, nil
 	case "round":
 		if argc == 1 {
-			n, err := requireNumberArg(name, r.values[argIdx[0]])
+			arg0 := r.values[argIdx[0]]
+			if arg0.value.kind == kindNumber && arg0.value.isInt {
+				return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: arg0.value.ival}}, nil
+			}
+			n, err := requireNumberArg(name, arg0)
 			if err != nil {
 				return statementScalarValue{}, err
 			}
@@ -1160,7 +1176,11 @@ func (r *statementScalar) evalFunc(
 		return statementScalarValue{}, fmt.Errorf("%w: round takes 1 or 2 arguments", ErrScalarType)
 	case "trunc":
 		if argc == 1 {
-			n, err := requireNumberArg(name, r.values[argIdx[0]])
+			arg0 := r.values[argIdx[0]]
+			if arg0.value.kind == kindNumber && arg0.value.isInt {
+				return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: arg0.value.ival}}, nil
+			}
+			n, err := requireNumberArg(name, arg0)
 			if err != nil {
 				return statementScalarValue{}, err
 			}
@@ -1212,11 +1232,18 @@ func (r *statementScalar) evalFunc(
 		if argc != 2 {
 			return statementScalarValue{}, fmt.Errorf("%w: mod requires 2 arguments", ErrScalarType)
 		}
-		a, err := requireNumberArg(name, r.values[argIdx[0]])
+		arg0, arg1 := r.values[argIdx[0]], r.values[argIdx[1]]
+		if arg0.value.kind == kindNumber && arg0.value.isInt && arg1.value.kind == kindNumber && arg1.value.isInt {
+			if arg1.value.ival == 0 {
+				return statementScalarValue{}, ErrScalarDivisionByZero
+			}
+			return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: arg0.value.ival % arg1.value.ival}}, nil
+		}
+		a, err := requireNumberArg(name, arg0)
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		b, err := requireNumberArg(name, r.values[argIdx[1]])
+		b, err := requireNumberArg(name, arg1)
 		if err != nil {
 			return statementScalarValue{}, err
 		}
@@ -1229,6 +1256,17 @@ func (r *statementScalar) evalFunc(
 		}
 		return statementScalarValue{value: arenaFloatScalar(arena, res)}, nil
 	case "sign":
+		if argc == 1 {
+			if arg0 := r.values[argIdx[0]]; arg0.value.kind == kindNumber && arg0.value.isInt {
+				var out int64
+				if arg0.value.ival > 0 {
+					out = 1
+				} else if arg0.value.ival < 0 {
+					out = -1
+				}
+				return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: out}}, nil
+			}
+		}
 		n, err := r.requireOneNumber(name, argIdx)
 		if err != nil {
 			return statementScalarValue{}, err
@@ -1375,30 +1413,29 @@ func (r *statementScalar) evalFunc(
 			return statementScalarValue{}, fmt.Errorf("%w: %v", ErrScalarInvalidText, err)
 		}
 		tm = tm.UTC()
-		var out float64
 		switch {
 		case strings.EqualFold(field, "year"):
-			out = float64(tm.Year())
+			return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: int64(tm.Year())}}, nil
 		case strings.EqualFold(field, "month"):
-			out = float64(tm.Month())
+			return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: int64(tm.Month())}}, nil
 		case strings.EqualFold(field, "day"):
-			out = float64(tm.Day())
+			return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: int64(tm.Day())}}, nil
 		case strings.EqualFold(field, "hour"):
-			out = float64(tm.Hour())
+			return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: int64(tm.Hour())}}, nil
 		case strings.EqualFold(field, "minute"):
-			out = float64(tm.Minute())
+			return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: int64(tm.Minute())}}, nil
 		case strings.EqualFold(field, "second"):
-			out = float64(tm.Second())
+			return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: int64(tm.Second())}}, nil
 		case strings.EqualFold(field, "dow"):
-			out = float64(tm.Weekday())
+			return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: int64(tm.Weekday())}}, nil
 		case strings.EqualFold(field, "doy"):
-			out = float64(tm.YearDay())
+			return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: int64(tm.YearDay())}}, nil
 		case strings.EqualFold(field, "epoch"):
-			out = float64(tm.Unix()) + float64(tm.Nanosecond())/1e9
+			out := float64(tm.Unix()) + float64(tm.Nanosecond())/1e9
+			return statementScalarValue{value: arenaFloatScalar(arena, out)}, nil
 		default:
 			return statementScalarValue{}, fmt.Errorf("%w: unsupported extract field %q", ErrScalarInvalidText, field)
 		}
-		return statementScalarValue{value: arenaFloatScalar(arena, out)}, nil
 	case "json_array_length", "jsonb_array_length":
 		if argc != 1 {
 			return statementScalarValue{}, fmt.Errorf("%w: %s requires 1 argument", ErrScalarType, name)
@@ -1638,8 +1675,8 @@ func (r *statementScalar) evalFunc(
 				}
 				cur = next
 			case document.Array:
-				idx, convErr := strconv.Atoi(key)
-				if convErr != nil || idx < 0 {
+				idx, ok := parseASCIIInt(key)
+				if !ok || idx < 0 {
 					return nullScalarValue(), nil
 				}
 				var next vibejson.RawValue
@@ -2041,6 +2078,9 @@ func scalarDisplayLen(v statementScalarValue) int64 {
 		}
 		return 5
 	case kindNumber:
+		if len(v.value.num) == 0 && v.value.isInt {
+			return intDisplayLen(v.value.ival)
+		}
 		return int64(len(v.value.num))
 	default:
 		if v.direct || v.exact {
@@ -2060,6 +2100,9 @@ func scalarDisplayJSONStringLen(v statementScalarValue) int64 {
 		}
 		return 7 // "false"
 	case kindNumber:
+		if len(v.value.num) == 0 && v.value.isInt {
+			return intDisplayLen(v.value.ival) + 2
+		}
 		return saturatedBytes(int64(len(v.value.num)), 2)
 	default:
 		if v.direct || v.exact {
@@ -2090,6 +2133,9 @@ func scalarJSONEncodedLen(v statementScalarValue) int64 {
 		}
 		return 5
 	case kindNumber:
+		if len(v.value.num) == 0 && v.value.isInt {
+			return intDisplayLen(v.value.ival)
+		}
 		return int64(len(v.value.num))
 	default:
 		return 4
@@ -2109,7 +2155,7 @@ func scalarJSONBytesBounded(
 	if (v.direct || v.exact) && v.cell.raw != nil {
 		return v.cell.raw, nil
 	}
-	if v.value.kind == kindNumber && v.value.num != nil {
+	if v.value.kind == kindNumber && len(v.value.num) != 0 {
 		return v.value.num, nil
 	}
 	if v.value.kind == kindBool {
@@ -3624,8 +3670,8 @@ func appendJSONSetPath(
 		*arena = append(*arena, '}')
 		return nil
 	case document.Array:
-		idx, convErr := strconv.Atoi(key)
-		if convErr != nil {
+		idx, ok := parseASCIIInt(key)
+		if !ok {
 			tb := target.Bytes()
 			if err := reserveScalarArena(intermediate, charge, arena, int64(len(tb)), resource); err != nil {
 				return err
@@ -3813,10 +3859,62 @@ func (v statementScalarValue) isNull() bool {
 	return v.value.kind == kindNull && !v.exact
 }
 
-func arenaIntScalar(arena *[]byte, n int64) scalar {
-	start := len(*arena)
-	*arena = strconv.AppendInt(*arena, n, 10)
-	return scalar{kind: kindNumber, num: (*arena)[start:len(*arena):len(*arena)], isInt: true, ival: n}
+func intDisplayLen(v int64) int64 {
+	n := int64(intDigits64(v))
+	if v < 0 {
+		n++
+	}
+	return n
+}
+
+func parseASCIIInt64(raw []byte) (int64, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	i := 0
+	neg := false
+	switch raw[0] {
+	case '-':
+		neg = true
+		i = 1
+	case '+':
+		i = 1
+	}
+	if i == len(raw) {
+		return 0, false
+	}
+	const maxPos = uint64(math.MaxInt64)
+	limit := maxPos
+	if neg {
+		limit = maxPos + 1
+	}
+	var acc uint64
+	for ; i < len(raw); i++ {
+		d := raw[i] - '0'
+		if d > 9 {
+			return 0, false
+		}
+		if acc > (limit-uint64(d))/10 {
+			return 0, false
+		}
+		acc = acc*10 + uint64(d)
+	}
+	if neg {
+		return int64(-acc), true
+	}
+	return int64(acc), true
+}
+
+func parseASCIIInt(s string) (int, bool) {
+	n, ok := parseASCIIInt64(byteview.Bytes(s))
+	if !ok || n < math.MinInt || n > math.MaxInt {
+		return 0, false
+	}
+	return int(n), true
+}
+
+func arenaIntScalar(_ *[]byte, n int64) scalar {
+	return scalar{kind: kindNumber, isInt: true, ival: n}
 }
 
 func arenaFloatScalar(arena *[]byte, f float64) scalar {
@@ -3824,7 +3922,7 @@ func arenaFloatScalar(arena *[]byte, f float64) scalar {
 		f = 0 // normalize -0 to +0
 	}
 	if math.Trunc(f) == f && f >= math.MinInt64 && f <= 9223372036854774784 {
-		return arenaIntScalar(arena, int64(f))
+		return scalar{kind: kindNumber, isInt: true, ival: int64(f)}
 	}
 	start := len(*arena)
 	*arena = strconv.AppendFloat(*arena, f, 'f', -1, 64)
@@ -3857,20 +3955,21 @@ func requireInt64Arg(name string, v statementScalarValue) (int64, error) {
 		if v.value.isInt {
 			return v.value.ival, nil
 		}
-		n, err := strconv.ParseInt(byteview.String(v.value.num), 10, 64)
-		if err != nil {
-			return 0, fmt.Errorf("%w: %s requires an integer argument", ErrScalarNumericRange, name)
+		if n, ok := parseASCIIInt64(v.value.num); ok {
+			return n, nil
 		}
-		return n, nil
+		return 0, fmt.Errorf("%w: %s requires an integer argument", ErrScalarNumericRange, name)
 	}
 	if v.exact && v.cell.kind == TypeNumber {
+		if v.cell.flag&cellInteger != 0 {
+			return int64(v.cell.word), nil
+		}
 		var buf [64]byte
 		raw := v.cell.AppendJSON(buf[:0])
-		n, err := strconv.ParseInt(byteview.String(raw), 10, 64)
-		if err != nil {
-			return 0, fmt.Errorf("%w: %s requires an integer argument", ErrScalarNumericRange, name)
+		if n, ok := parseASCIIInt64(raw); ok {
+			return n, nil
 		}
-		return n, nil
+		return 0, fmt.Errorf("%w: %s requires an integer argument", ErrScalarNumericRange, name)
 	}
 	return 0, fmt.Errorf("%w: %s requires an integer argument", ErrScalarType, name)
 }
@@ -3888,22 +3987,92 @@ func requireBoolArg(name string, v statementScalarValue) (bool, error) {
 	return false, fmt.Errorf("%w: %s requires a boolean argument", ErrScalarType, name)
 }
 
+var pow10Exact = [23]float64{
+	1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+	1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
+	1e20, 1e21, 1e22,
+}
+
+func parseScalarFloat64(raw []byte) (float64, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	i := 0
+	neg := false
+	switch raw[0] {
+	case '-':
+		neg = true
+		i = 1
+	case '+':
+		i = 1
+	}
+	if i == len(raw) {
+		return 0, false
+	}
+	const maxExactMant = uint64(1) << 53
+	var mant uint64
+	fracDigits := 0
+	seenDot := false
+	digits := 0
+	fast := true
+	for ; i < len(raw); i++ {
+		c := raw[i]
+		d := c - '0'
+		if d <= 9 {
+			digits++
+			if seenDot {
+				fracDigits++
+			}
+			if mant > (maxExactMant-uint64(d))/10 {
+				fast = false
+				break
+			}
+			mant = mant*10 + uint64(d)
+			continue
+		}
+		if c == '.' && !seenDot {
+			seenDot = true
+			continue
+		}
+		fast = false
+		break
+	}
+	if fast && digits > 0 && fracDigits < len(pow10Exact) {
+		f := float64(mant)
+		if fracDigits != 0 {
+			f /= pow10Exact[fracDigits]
+		}
+		if neg {
+			f = -f
+		}
+		return f, true
+	}
+	f, err := strconv.ParseFloat(byteview.String(raw), 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return f, true
+}
+
 func requireNumberArg(name string, v statementScalarValue) (float64, error) {
 	if v.value.kind == kindNumber {
 		if v.value.isInt {
 			return float64(v.value.ival), nil
 		}
-		f, err := strconv.ParseFloat(byteview.String(v.value.num), 64)
-		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		f, ok := parseScalarFloat64(v.value.num)
+		if !ok {
 			return 0, ErrScalarNumericRange
 		}
 		return f, nil
 	}
 	if v.exact && v.cell.kind == TypeNumber {
+		if v.cell.flag&cellInteger != 0 {
+			return float64(int64(v.cell.word)), nil
+		}
 		var buf [64]byte
 		raw := v.cell.AppendJSON(buf[:0])
-		f, err := strconv.ParseFloat(byteview.String(raw), 64)
-		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		f, ok := parseScalarFloat64(raw)
+		if !ok {
 			return 0, ErrScalarNumericRange
 		}
 		return f, nil
@@ -3921,6 +4090,9 @@ func appendScalarDisplay(dst []byte, v statementScalarValue) []byte {
 		}
 		return append(dst, falseBytes...)
 	case kindNumber:
+		if len(v.value.num) == 0 && v.value.isInt {
+			return strconv.AppendInt(dst, v.value.ival, 10)
+		}
 		return append(dst, v.value.num...)
 	default:
 		if v.direct || v.exact {
@@ -3946,6 +4118,9 @@ func appendScalarJSON(dst []byte, v statementScalarValue) []byte {
 		}
 		return append(dst, falseBytes...)
 	case kindNumber:
+		if len(v.value.num) == 0 && v.value.isInt {
+			return strconv.AppendInt(dst, v.value.ival, 10)
+		}
 		return append(dst, v.value.num...)
 	default:
 		return append(dst, nullBytes...)
@@ -3959,7 +4134,7 @@ func scalarJSONBytes(v statementScalarValue, arena *[]byte) []byte {
 	if (v.direct || v.exact) && v.cell.raw != nil {
 		return v.cell.raw
 	}
-	if v.value.kind == kindNumber && v.value.num != nil {
+	if v.value.kind == kindNumber && len(v.value.num) != 0 {
 		return v.value.num
 	}
 	if v.value.kind == kindBool {
@@ -4064,7 +4239,7 @@ func parseFlexibleTimestamp(s string) (time.Time, error) {
 func requireOIDOrInt64Arg(name string, v statementScalarValue) (int64, error) {
 	if v.value.kind == kindString {
 		s := strings.TrimSpace(v.value.sval)
-		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if n, ok := parseASCIIInt64(byteview.Bytes(s)); ok {
 			return n, nil
 		}
 		return 0, fmt.Errorf("%w: %s requires an integer OID argument", ErrScalarType, name)
@@ -4087,152 +4262,202 @@ func normalizePGIdentArg(raw string) string {
 	return strings.ToLower(s)
 }
 
+// formatPGTypeStatic returns the canonical PostgreSQL SQL type name when the
+// result is a fixed string literal that requires no formatting.
+func formatPGTypeStatic(oid, typmod int64) (string, bool) {
+	switch oid {
+	case 0:
+		return "-", true
+	case 16:
+		return "boolean", true
+	case 17:
+		return "bytea", true
+	case 18:
+		return `"char"`, true
+	case 19:
+		return "name", true
+	case 20:
+		return "bigint", true
+	case 21:
+		return "smallint", true
+	case 23:
+		return "integer", true
+	case 25:
+		return "text", true
+	case 26:
+		return "oid", true
+	case 114:
+		return "json", true
+	case 142:
+		return "xml", true
+	case 199:
+		return "json[]", true
+	case 650:
+		return "cidr", true
+	case 700:
+		return "real", true
+	case 701:
+		return "double precision", true
+	case 790:
+		return "money", true
+	case 829:
+		return "macaddr", true
+	case 869:
+		return "inet", true
+	case 1000:
+		return "boolean[]", true
+	case 1001:
+		return "bytea[]", true
+	case 1003:
+		return "name[]", true
+	case 1005:
+		return "smallint[]", true
+	case 1007:
+		return "integer[]", true
+	case 1009:
+		return "text[]", true
+	case 1014:
+		return "character[]", true
+	case 1015:
+		return "character varying[]", true
+	case 1016:
+		return "bigint[]", true
+	case 1021:
+		return "real[]", true
+	case 1022:
+		return "double precision[]", true
+	case 1028:
+		return "oid[]", true
+	case 1042:
+		if typmod <= 4 {
+			return "character", true
+		}
+	case 1043:
+		if typmod <= 4 {
+			return "character varying", true
+		}
+	case 1082:
+		return "date", true
+	case 1083:
+		if typmod < 0 {
+			return "time without time zone", true
+		}
+	case 1114:
+		if typmod < 0 {
+			return "timestamp without time zone", true
+		}
+	case 1115:
+		return "timestamp without time zone[]", true
+	case 1182:
+		return "date[]", true
+	case 1183:
+		return "time without time zone[]", true
+	case 1184:
+		if typmod < 0 {
+			return "timestamp with time zone", true
+		}
+	case 1185:
+		return "timestamp with time zone[]", true
+	case 1186:
+		return "interval", true
+	case 1231:
+		return "numeric[]", true
+	case 1266:
+		if typmod < 0 {
+			return "time with time zone", true
+		}
+	case 1560:
+		if typmod <= 0 {
+			return "bit", true
+		}
+	case 1562:
+		if typmod <= 0 {
+			return "bit varying", true
+		}
+	case 1700:
+		if typmod <= 4 {
+			return "numeric", true
+		}
+	case 2205:
+		return "regclass", true
+	case 2206:
+		return "regtype", true
+	case 2950:
+		return "uuid", true
+	case 2951:
+		return "uuid[]", true
+	case 3614:
+		return "tsvector", true
+	case 3615:
+		return "tsquery", true
+	case 3802:
+		return "jsonb", true
+	case 3807:
+		return "jsonb[]", true
+	}
+	return "", false
+}
+
+// appendFormatPGType appends the canonical PostgreSQL SQL type name matching
+// pg_catalog.format_type(oid, typmod) without allocating.
+func appendFormatPGType(dst []byte, oid, typmod int64) []byte {
+	if s, ok := formatPGTypeStatic(oid, typmod); ok {
+		return append(dst, s...)
+	}
+	switch oid {
+	case 1042:
+		dst = append(dst, "character("...)
+		dst = strconv.AppendInt(dst, typmod-4, 10)
+		return append(dst, ')')
+	case 1043:
+		dst = append(dst, "character varying("...)
+		dst = strconv.AppendInt(dst, typmod-4, 10)
+		return append(dst, ')')
+	case 1083:
+		dst = append(dst, "time("...)
+		dst = strconv.AppendInt(dst, typmod, 10)
+		return append(dst, ") without time zone"...)
+	case 1114:
+		dst = append(dst, "timestamp("...)
+		dst = strconv.AppendInt(dst, typmod, 10)
+		return append(dst, ") without time zone"...)
+	case 1184:
+		dst = append(dst, "timestamp("...)
+		dst = strconv.AppendInt(dst, typmod, 10)
+		return append(dst, ") with time zone"...)
+	case 1266:
+		dst = append(dst, "time("...)
+		dst = strconv.AppendInt(dst, typmod, 10)
+		return append(dst, ") with time zone"...)
+	case 1560:
+		dst = append(dst, "bit("...)
+		dst = strconv.AppendInt(dst, typmod, 10)
+		return append(dst, ')')
+	case 1562:
+		dst = append(dst, "bit varying("...)
+		dst = strconv.AppendInt(dst, typmod, 10)
+		return append(dst, ')')
+	case 1700:
+		precision := ((typmod - 4) >> 16) & 0xffff
+		scale := (typmod - 4) & 0xffff
+		dst = append(dst, "numeric("...)
+		dst = strconv.AppendInt(dst, precision, 10)
+		dst = append(dst, ',')
+		dst = strconv.AppendInt(dst, scale, 10)
+		return append(dst, ')')
+	default:
+		return strconv.AppendInt(dst, oid, 10)
+	}
+}
+
 // formatPGType maps a PostgreSQL type OID and optional typmod onto its canonical
 // PostgreSQL SQL type name, matching pg_catalog.format_type(oid, typmod).
 func formatPGType(oid, typmod int64) string {
-	switch oid {
-	case 0:
-		return "-"
-	case 16:
-		return "boolean"
-	case 17:
-		return "bytea"
-	case 18:
-		return `"char"`
-	case 19:
-		return "name"
-	case 20:
-		return "bigint"
-	case 21:
-		return "smallint"
-	case 23:
-		return "integer"
-	case 25:
-		return "text"
-	case 26:
-		return "oid"
-	case 114:
-		return "json"
-	case 142:
-		return "xml"
-	case 199:
-		return "json[]"
-	case 650:
-		return "cidr"
-	case 700:
-		return "real"
-	case 701:
-		return "double precision"
-	case 790:
-		return "money"
-	case 829:
-		return "macaddr"
-	case 869:
-		return "inet"
-	case 1000:
-		return "boolean[]"
-	case 1001:
-		return "bytea[]"
-	case 1003:
-		return "name[]"
-	case 1005:
-		return "smallint[]"
-	case 1007:
-		return "integer[]"
-	case 1009:
-		return "text[]"
-	case 1014:
-		return "character[]"
-	case 1015:
-		return "character varying[]"
-	case 1016:
-		return "bigint[]"
-	case 1021:
-		return "real[]"
-	case 1022:
-		return "double precision[]"
-	case 1028:
-		return "oid[]"
-	case 1042:
-		if typmod > 4 {
-			return fmt.Sprintf("character(%d)", typmod-4)
-		}
-		return "character"
-	case 1043:
-		if typmod > 4 {
-			return fmt.Sprintf("character varying(%d)", typmod-4)
-		}
-		return "character varying"
-	case 1082:
-		return "date"
-	case 1083:
-		if typmod >= 0 {
-			return fmt.Sprintf("time(%d) without time zone", typmod)
-		}
-		return "time without time zone"
-	case 1114:
-		if typmod >= 0 {
-			return fmt.Sprintf("timestamp(%d) without time zone", typmod)
-		}
-		return "timestamp without time zone"
-	case 1115:
-		return "timestamp without time zone[]"
-	case 1182:
-		return "date[]"
-	case 1183:
-		return "time without time zone[]"
-	case 1184:
-		if typmod >= 0 {
-			return fmt.Sprintf("timestamp(%d) with time zone", typmod)
-		}
-		return "timestamp with time zone"
-	case 1185:
-		return "timestamp with time zone[]"
-	case 1186:
-		return "interval"
-	case 1231:
-		return "numeric[]"
-	case 1266:
-		if typmod >= 0 {
-			return fmt.Sprintf("time(%d) with time zone", typmod)
-		}
-		return "time with time zone"
-	case 1560:
-		if typmod > 0 {
-			return fmt.Sprintf("bit(%d)", typmod)
-		}
-		return "bit"
-	case 1562:
-		if typmod > 0 {
-			return fmt.Sprintf("bit varying(%d)", typmod)
-		}
-		return "bit varying"
-	case 1700:
-		if typmod > 4 {
-			precision := ((typmod - 4) >> 16) & 0xffff
-			scale := (typmod - 4) & 0xffff
-			return fmt.Sprintf("numeric(%d,%d)", precision, scale)
-		}
-		return "numeric"
-	case 2205:
-		return "regclass"
-	case 2206:
-		return "regtype"
-	case 2950:
-		return "uuid"
-	case 2951:
-		return "uuid[]"
-	case 3614:
-		return "tsvector"
-	case 3615:
-		return "tsquery"
-	case 3802:
-		return "jsonb"
-	case 3807:
-		return "jsonb[]"
-	default:
-		return strconv.FormatInt(oid, 10)
+	if s, ok := formatPGTypeStatic(oid, typmod); ok {
+		return s
 	}
+	var buf [64]byte
+	return string(appendFormatPGType(buf[:0], oid, typmod))
 }
 
 // sqlValueFuncNow returns the transaction start for CURRENT_TIME,

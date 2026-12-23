@@ -1712,9 +1712,6 @@ func (r *statementScalar) evalNodes(
 				return err
 			}
 		case statementScalarFunc:
-			for _, arg := range node.funcArgs {
-				materializeIntScalar(&r.values[arg], arena)
-			}
 			var err error
 			value, err = r.evalFunc(node, arena, intermediate, intermediateCharge, cancel)
 			if err != nil {
@@ -1749,12 +1746,8 @@ func (r *statementScalar) evalNodes(
 				value.value = scalar{kind: kindNumber, isInt: true, ival: -left.value.ival}
 				break
 			}
-			leftNum := left.value.num
-			if len(leftNum) == 0 && left.value.isInt {
-				tmpStart := len(*arena)
-				*arena = strconv.AppendInt(*arena, left.value.ival, 10)
-				leftNum = (*arena)[tmpStart:len(*arena):len(*arena)]
-			}
+			var leftBuf [24]byte
+			leftNum := scalarIntNum(left.value, &leftBuf)
 			start := len(*arena)
 			var err error
 			*arena, _, err = r.decimal.binary(sqlScalarSubtract, zeroNumberBytes, leftNum, node.pos, *arena, budget)
@@ -1910,21 +1903,9 @@ func (r *statementScalar) evalNodes(
 			if op == sqlScalarDivide && node.sqlType.IsInteger() {
 				op = sqlScalarIntegerDivide
 			}
-			leftNum, rightNum := left.value.num, right.value.num
-			leftStart, leftEnd := -1, -1
-			if len(leftNum) == 0 && left.value.isInt {
-				leftStart = len(*arena)
-				*arena = strconv.AppendInt(*arena, left.value.ival, 10)
-				leftEnd = len(*arena)
-			}
-			if len(rightNum) == 0 && right.value.isInt {
-				rightStart := len(*arena)
-				*arena = strconv.AppendInt(*arena, right.value.ival, 10)
-				rightNum = (*arena)[rightStart:len(*arena):len(*arena)]
-			}
-			if leftStart >= 0 {
-				leftNum = (*arena)[leftStart:leftEnd:leftEnd]
-			}
+			var leftBuf, rightBuf [24]byte
+			leftNum := scalarIntNum(left.value, &leftBuf)
+			rightNum := scalarIntNum(right.value, &rightBuf)
 			start := len(*arena)
 			var err error
 			*arena, _, err = r.decimal.binary(op, leftNum, rightNum, node.pos, *arena, budget)
@@ -1934,7 +1915,9 @@ func (r *statementScalar) evalNodes(
 			value.value = classifyComputedNumber((*arena)[start:])
 		case statementScalarCast:
 			left := r.values[node.left]
-			materializeIntScalar(&left, arena)
+			if node.cast != sqlast.ScalarCastNumeric || !node.sqlType.IsInteger() {
+				materializeIntScalar(&left, arena)
+			}
 			var err error
 			value, err = r.evalCast(
 				node, left, arena, budget,
@@ -2074,6 +2057,13 @@ func evalInt64Binary(op sqlast.ScalarOp, a, b int64) (int64, bool) {
 	}
 }
 
+func scalarIntNum(v scalar, buf *[24]byte) []byte {
+	if len(v.num) == 0 && v.isInt {
+		return strconv.AppendInt(buf[:0], v.ival, 10)
+	}
+	return v.num
+}
+
 func materializeIntScalar(v *statementScalarValue, arena *[]byte) {
 	if v.value.kind == kindNumber && v.value.isInt && len(v.value.num) == 0 {
 		start := len(*arena)
@@ -2155,22 +2145,10 @@ func scalarFromResultCell(cell Cell, scratch *[]byte) scalar {
 
 func classifyComputedNumber(raw []byte) scalar {
 	value := scalar{kind: kindNumber, num: raw, raw: raw}
-	plain := len(raw) != 0
-	for index, digit := range raw {
-		if digit == '-' && index == 0 {
-			continue
+	if len(raw) != 0 && raw[0] != '+' {
+		if integer, ok := parseASCIIInt64(raw); ok {
+			value.isInt, value.ival = true, integer
 		}
-		if digit < '0' || digit > '9' {
-			plain = false
-			break
-		}
-	}
-	if plain {
-		integer, err := strconv.ParseInt(byteview.String(raw), 10, 64)
-		if err != nil {
-			return value
-		}
-		value.isInt, value.ival = true, integer
 	}
 	return value
 }

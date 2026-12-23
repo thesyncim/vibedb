@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -899,5 +900,254 @@ func TestSQLScalarFuncORMCompatibility(t *testing.T) {
 	}
 	if !curProv.Cell(4).IsNull() {
 		t.Fatalf("missing serial sequence = %s, want NULL", curProv.Cell(4).JSON())
+	}
+}
+
+func TestTypedZeroAllocScalarEvalParityAndZeroAllocs(t *testing.T) {
+	// 1. parseASCIIInt64 matches strconv.ParseInt on boundaries and invalid forms.
+	intCases := []string{
+		"", "-", "+", "0", "-0", "+0", "42", "-42", "+42", "000123",
+		"9223372036854775807", "-9223372036854775808", "+9223372036854775807",
+		"9223372036854775808", "-9223372036854775809", "+9223372036854775808",
+		"12.3", "1e5", " 1", "1 ", "1_000", "abc",
+	}
+	for _, s := range intCases {
+		want, wantErr := strconv.ParseInt(s, 10, 64)
+		got, gotOK := parseASCIIInt64([]byte(s))
+		if (wantErr == nil) != gotOK || (gotOK && got != want) {
+			t.Fatalf("parseASCIIInt64(%q) = (%d, %v), want (%d, %v)", s, got, gotOK, want, wantErr == nil)
+		}
+	}
+	floatCases := []string{
+		"", "-", "+", ".", "-.", "0", "-0", "0.0", "-0.0", "42", "-42.5", "+3.141592653589",
+		".5", "1.", "000.00123", "1234567890.12345", "9007199254740992", "9007199254740993",
+		"1.230000000000000000", "1e5", "1e-5", "NaN", "Inf", "-Inf", "abc",
+	}
+	for _, s := range floatCases {
+		want, wantErr := strconv.ParseFloat(s, 64)
+		wantOK := wantErr == nil && !math.IsNaN(want) && !math.IsInf(want, 0)
+		got, gotOK := parseScalarFloat64([]byte(s))
+		if gotOK != wantOK || (gotOK && math.Float64bits(got) != math.Float64bits(want)) {
+			t.Fatalf("parseScalarFloat64(%q) = (%v/%x, %v), want (%v/%x, %v)",
+				s, got, math.Float64bits(got), gotOK, want, math.Float64bits(want), wantOK)
+		}
+	}
+
+	// 2. formatPGType / appendFormatPGType parity across every parameterized and static branch.
+	type fmtCase struct {
+		oid, typmod int64
+		want        string
+	}
+	fmtCases := []fmtCase{
+		{0, -1, "-"},
+		{16, -1, "boolean"},
+		{23, -1, "integer"},
+		{1042, -1, "character"},
+		{1042, 4, "character"},
+		{1042, 14, "character(10)"},
+		{1043, 4, "character varying"},
+		{1043, 259, "character varying(255)"},
+		{1083, -1, "time without time zone"},
+		{1083, 0, "time(0) without time zone"},
+		{1083, 3, "time(3) without time zone"},
+		{1114, -1, "timestamp without time zone"},
+		{1114, 6, "timestamp(6) without time zone"},
+		{1184, -1, "timestamp with time zone"},
+		{1184, 6, "timestamp(6) with time zone"},
+		{1266, -1, "time with time zone"},
+		{1266, 2, "time(2) with time zone"},
+		{1560, 0, "bit"},
+		{1560, 8, "bit(8)"},
+		{1562, 0, "bit varying"},
+		{1562, 16, "bit varying(16)"},
+		{1700, 4, "numeric"},
+		{1700, 655364, "numeric(10,0)"},
+		{1700, (12<<16 | 3) + 4, "numeric(12,3)"},
+		{99999, -1, "99999"},
+	}
+	var fmtBuf [64]byte
+	for _, tc := range fmtCases {
+		if got := formatPGType(tc.oid, tc.typmod); got != tc.want {
+			t.Fatalf("formatPGType(%d, %d) = %q, want %q", tc.oid, tc.typmod, got, tc.want)
+		}
+		if got := string(appendFormatPGType(fmtBuf[:0], tc.oid, tc.typmod)); got != tc.want {
+			t.Fatalf("appendFormatPGType(%d, %d) = %q, want %q", tc.oid, tc.typmod, got, tc.want)
+		}
+	}
+
+	// 3. Lazy int scalars round-trip through math, concat, JSON, and casts with exact values.
+	docs := []string{
+		`{"a":-42,"b":7,"s":"x"}`,
+		`{"a":-9223372036854775808,"b":-1,"s":"y"}`,
+	}
+	res := mustRunScalarSQL(t, docs, `SELECT
+		ABS(a),
+		CONCAT(s, ':', a, ':', SIGN(a), ':', MOD(a, b)),
+		CONCAT_WS(',', s, a, FLOOR(b), CEIL(b), ROUND(b), TRUNC(b)),
+		JSON_BUILD_OBJECT('a', a, 'm', MOD(a, b)),
+		JSON_BUILD_ARRAY(a, SIGN(a), ABS(a)),
+		TO_JSON(SIGN(a)),
+		CAST(ABS(-42) AS BIGINT),
+		CAST(ABS(-42) AS TEXT),
+		format_type(1700, 655366)
+	FROM docs`)
+	if res.RowCount != 2 {
+		t.Fatalf("RowCount = %d, want 2", res.RowCount)
+	}
+	if got := string(res.Columns[0].Cells[0].JSON()); got != "42" {
+		t.Fatalf("row0 ABS = %s, want 42", got)
+	}
+	if got := string(res.Columns[0].Cells[1].JSON()); got != "9223372036854775808" {
+		t.Fatalf("row1 ABS(MinInt64) = %s, want 9223372036854775808", got)
+	}
+	if got, _ := res.Columns[1].Cells[0].Text(); got != "x:-42:-1:0" {
+		t.Fatalf("row0 CONCAT = %q, want x:-42:-1:0", got)
+	}
+	if got, _ := res.Columns[1].Cells[1].Text(); got != "y:-9223372036854775808:-1:0" {
+		t.Fatalf("row1 CONCAT(MinInt64) = %q, want y:-9223372036854775808:-1:0", got)
+	}
+	if got := string(res.Columns[3].Cells[1].JSON()); got != `{"a":-9223372036854775808,"m":0}` {
+		t.Fatalf("row1 JSON_BUILD_OBJECT = %s", got)
+	}
+	if got := string(res.Columns[4].Cells[0].JSON()); got != `[-42,-1,42]` {
+		t.Fatalf("row0 JSON_BUILD_ARRAY = %s", got)
+	}
+	if got := string(res.Columns[5].Cells[0].JSON()); got != `-1` {
+		t.Fatalf("row0 TO_JSON = %s", got)
+	}
+	if got := string(res.Columns[6].Cells[0].JSON()); got != `42` {
+		t.Fatalf("row0 CAST BIGINT = %s", got)
+	}
+	if got, _ := res.Columns[7].Cells[0].Text(); got != `42` {
+		t.Fatalf("row0 CAST TEXT = %q", got)
+	}
+	if got, _ := res.Columns[8].Cells[0].Text(); got != `numeric(10,2)` {
+		t.Fatalf("row0 format_type = %q, want numeric(10,2)", got)
+	}
+
+	// 4. requireInt64Arg / requireNumberArg exact cellInteger fast path (> 2^53).
+	const bigInt int64 = 9007199254740993 // 2^53 + 1
+	exactBig := statementScalarValue{
+		exact: true,
+		cell:  Cell{kind: TypeNumber, flag: cellInteger, word: uint64(bigInt)},
+	}
+	if got, err := requireInt64Arg("f", exactBig); err != nil || got != bigInt {
+		t.Fatalf("requireInt64Arg(exactBig) = (%d, %v), want (%d, nil)", got, err, bigInt)
+	}
+	if got, err := requireNumberArg("f", exactBig); err != nil || got != float64(bigInt) {
+		t.Fatalf("requireNumberArg(exactBig) = (%v, %v), want (%v, nil)", got, err, float64(bigInt))
+	}
+
+	// 5. classifyComputedNumber extremes.
+	for _, tc := range []struct {
+		raw   string
+		isInt bool
+		ival  int64
+	}{
+		{"", false, 0},
+		{"0", true, 0},
+		{"-0", true, 0},
+		{"+1", false, 0},
+		{"9223372036854775807", true, math.MaxInt64},
+		{"-9223372036854775808", true, math.MinInt64},
+		{"9223372036854775808", false, 0},
+		{"-9223372036854775809", false, 0},
+		{"1.5", false, 0},
+		{"1e2", false, 0},
+	} {
+		got := classifyComputedNumber([]byte(tc.raw))
+		if got.isInt != tc.isInt || (tc.isInt && got.ival != tc.ival) {
+			t.Fatalf("classifyComputedNumber(%q) = (isInt=%v, ival=%d), want (isInt=%v, ival=%d)",
+				tc.raw, got.isInt, got.ival, tc.isInt, tc.ival)
+		}
+	}
+
+	// 6. Strict warm 0 allocs/run gates.
+	var dst [64]byte
+	rawNum := []byte("-9223372036854775808")
+	lazyMin := statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: math.MinInt64}}
+	assertZero := func(label string, fn func()) {
+		t.Helper()
+		fn()
+		if allocs := testing.AllocsPerRun(100, fn); allocs != 0 {
+			t.Fatalf("%s: allocs/run = %.2f, want 0", label, allocs)
+		}
+	}
+	assertZero("appendFormatPGType", func() {
+		_ = appendFormatPGType(dst[:0], 1700, (12<<16|3)+4)
+		_ = appendFormatPGType(dst[:0], 1043, 259)
+		_ = appendFormatPGType(dst[:0], 1184, 6)
+	})
+	assertZero("parseASCIIInt64", func() {
+		_, _ = parseASCIIInt64(rawNum)
+	})
+	assertZero("classifyComputedNumber", func() {
+		_ = classifyComputedNumber(rawNum)
+	})
+	assertZero("requireInt64Arg(exact)", func() {
+		_, _ = requireInt64Arg("f", exactBig)
+	})
+	assertZero("requireNumberArg(exact)", func() {
+		_, _ = requireNumberArg("f", exactBig)
+	})
+	assertZero("appendScalarDisplay(lazyInt)", func() {
+		_ = appendScalarDisplay(dst[:0], lazyMin)
+	})
+	assertZero("appendScalarJSON(lazyInt)", func() {
+		_ = appendScalarJSON(dst[:0], lazyMin)
+	})
+
+	seg := FromSegment(mustSegment(t, docs...))
+	stmt, err := PrepareStatement(`SELECT ABS(a), ROUND(b), MOD(a, b), SIGN(a), format_type(1700, 655364) FROM docs`)
+	if err != nil {
+		t.Fatalf("PrepareStatement: %v", err)
+	}
+	defer stmt.Release()
+	var exec Exec
+	exec.Options.Workers = 1
+	defer exec.Release()
+	assertZero("RunInto(typedLazyInt+format_type)", func() {
+		if _, err := stmt.RunInto(&exec, seg, nil); err != nil {
+			t.Fatalf("RunInto: %v", err)
+		}
+	})
+}
+
+func BenchmarkScalarFormatPGType(b *testing.B) {
+	benchmarkScalarFuncQuery(b, 256, `
+		SELECT format_type(1700, 655364),
+		       format_type(1043, 259),
+		       format_type(1184, 6),
+		       format_type(1042, 14),
+		       format_type(23, -1)
+		FROM docs
+	`)
+}
+
+func BenchmarkScalarTypedIntChain(b *testing.B) {
+	benchmarkScalarFuncQuery(b, 256, `
+		SELECT ABS(id - 10) + MOD(ABS(id), 7) + SIGN(10 - id) + ROUND(id) + FLOOR(id) + CEIL(id)
+		FROM docs
+	`)
+}
+
+func BenchmarkScalarClassifyAndFormatHelpers(b *testing.B) {
+	var buf [64]byte
+	raw := []byte("-123456789012345")
+	exact := statementScalarValue{
+		exact: true,
+		cell:  Cell{kind: TypeNumber, flag: cellInteger, word: uint64(424242)},
+	}
+	var sink int64
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		s := classifyComputedNumber(raw)
+		n, _ := requireInt64Arg("f", exact)
+		out := appendFormatPGType(buf[:0], 1700, (12<<16|3)+4)
+		sink += s.ival + n + int64(len(out))
+	}
+	if sink == 0 {
+		b.Fatal("unexpected zero sink")
 	}
 }
