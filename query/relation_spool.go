@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/filterterm"
@@ -19,7 +20,58 @@ const (
 	// slack stays bounded while avoiding per-cell allocations. Single cells
 	// larger than this get exact-sized dedicated slices in largeSlabs.
 	relationSpoolMaxSlabBytes = 256 << 10
+
+	// Bounded caps for pooling warmed relationSpool backing buffers across
+	// short-lived statements. Oversized outlier spools are dropped to GC.
+	relationSpoolPoolMaxDataCap = 4 << 20
+	relationSpoolPoolMaxCols    = 64
+	relationSpoolPoolMaxCells   = 128 << 10
+	relationSpoolPoolMaxExt     = 4096
+	relationSpoolPoolMaxPairs   = 128 << 10
 )
+
+var (
+	relationSpoolPool        sync.Pool
+	relationSpoolWrapperPool sync.Pool
+)
+
+func (s *relationSpool) isEmptyStorage() bool {
+	return cap(s.columns) == 0 && s.dataCap == 0 && len(s.slabs) == 0 &&
+		len(s.largeSlabs) == 0 && cap(s.extScalars) == 0 &&
+		cap(s.extStrings) == 0 && cap(s.pairs.from) == 0
+}
+
+func (s *relationSpool) acquirePooled() {
+	if s == nil || !s.isEmptyStorage() {
+		return
+	}
+	p, _ := relationSpoolPool.Get().(*relationSpool)
+	if p == nil {
+		return
+	}
+	*s = *p
+	*p = relationSpool{}
+	relationSpoolWrapperPool.Put(p)
+}
+
+func (s *relationSpool) withinPoolCap() bool {
+	if s.dataCap > relationSpoolPoolMaxDataCap ||
+		cap(s.columns) > relationSpoolPoolMaxCols ||
+		cap(s.extScalars) > relationSpoolPoolMaxExt ||
+		cap(s.extStrings) > relationSpoolPoolMaxExt ||
+		cap(s.pairs.from) > relationSpoolPoolMaxPairs {
+		return false
+	}
+	totalCells := 0
+	for i := range s.columns {
+		c := cap(s.columns[i].cells)
+		if c > relationSpoolPoolMaxCells-totalCells {
+			return false
+		}
+		totalCells += c
+	}
+	return true
+}
 
 var errRelationSpoolSizing = errors.New(
 	"query: relation spool publication exceeded its sizing pass",
@@ -640,8 +692,24 @@ func (s *relationSpool) release() {
 	if s == nil {
 		return
 	}
-	clear(s.extScalars)
+	if s.isEmptyStorage() {
+		*s = relationSpool{}
+		return
+	}
+	s.reset()
+	if !s.withinPoolCap() {
+		*s = relationSpool{}
+		return
+	}
+	// Detach wrapper from s so callers see a fully zeroed spool while the
+	// pool retains only cleared, bounded backing buffers.
+	p, _ := relationSpoolWrapperPool.Get().(*relationSpool)
+	if p == nil {
+		p = new(relationSpool)
+	}
+	*p = *s
 	*s = relationSpool{}
+	relationSpoolPool.Put(p)
 }
 
 // materialize streams cursor rows into owned columnar storage in a single pass,
@@ -655,6 +723,7 @@ func (s *relationSpool) materialize(
 	cancel *CancelFlag,
 	resource string,
 ) (int64, error) {
+	s.acquirePooled()
 	wasEmpty := cap(s.columns) == 0 && s.dataCap == 0
 	s.reset()
 	if columns < 0 {
@@ -1096,6 +1165,7 @@ func (s *relationSpool) begin(rows, columns int, payload int64) error {
 	if payload > int64(math.MaxInt) {
 		return fmt.Errorf("query: relation spool payload exceeds address space")
 	}
+	s.acquirePooled()
 	if cap(s.columns) < columns {
 		s.columns = make([]spoolColumn, columns)
 	} else {
@@ -1118,11 +1188,23 @@ func (s *relationSpool) begin(rows, columns int, payload int64) error {
 	s.resetSlabs()
 	if need > 0 {
 		if len(s.slabs) == 0 || cap(s.slabs[0]) < need {
-			// Pre-sized exact publication: allocate one exact-sized backing
-			// slab so zero growth copies or internal slack occur.
-			s.slabs = [][]byte{make([]byte, 0, need)}
-			s.largeSlabs = nil
-			s.dataCap = need
+			// Reuse any already-warmed slab that fits before allocating.
+			found := -1
+			for i := 1; i < len(s.slabs); i++ {
+				if cap(s.slabs[i]) >= need {
+					found = i
+					break
+				}
+			}
+			if found >= 0 {
+				s.slabs[0], s.slabs[found] = s.slabs[found], s.slabs[0]
+			} else {
+				// Pre-sized exact publication: allocate one exact-sized backing
+				// slab so zero growth copies or internal slack occur.
+				s.slabs = [][]byte{make([]byte, 0, need)}
+				s.largeSlabs = nil
+				s.dataCap = need
+			}
 			s.activeSlab = 0
 		}
 	}
@@ -1138,6 +1220,7 @@ func (s *relationSpool) beginGrow(rows, columns int) error {
 	if rows < 0 || columns < 0 {
 		return fmt.Errorf("query: invalid relation spool dimensions %d x %d", rows, columns)
 	}
+	s.acquirePooled()
 	if cap(s.columns) < columns {
 		s.columns = make([]spoolColumn, columns)
 	} else {

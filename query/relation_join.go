@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/filterterm"
@@ -85,6 +86,180 @@ type relationJoinExecPlan struct {
 	stages       []relationJoinStage
 	rightOperand []int
 	buildRight   []bool
+}
+
+const (
+	relationJoinExecPoolMaxBytes    = 8 << 20
+	relationJoinScratchPoolMaxBytes = 4 << 20
+)
+
+var (
+	relationJoinExecBufPool        sync.Pool
+	relationJoinExecBufWrapperPool sync.Pool
+	relationJoinScratchPool        sync.Pool
+	relationJoinScratchWrapperPool sync.Pool
+)
+
+// relationJoinExecBufs holds reusable high-water slice storage detached from a
+// child operand's Exec without copying Exec's atomic/noCopy fields.
+type relationJoinExecBufs struct {
+	columns []ResultColumn
+	values  [][]scalar
+	raws    [][]vibejson.RawValue
+	numRaws []vibejson.RawValue
+}
+
+// relationJoinScratch holds pointer-free transient slices recycled across
+// short-lived statementRelationJoin instances.
+type relationJoinScratch struct {
+	buckets     []int32
+	next        []int32
+	hashes      []uint64
+	buildI64    []int64
+	swissCtrl   []byte
+	swissSlots  []int32
+	pairLeft    []int32
+	pairRight   []int32
+	probeText   []byte
+	leftText    []byte
+	rightText   []byte
+	literalText []byte
+}
+
+func acquireJoinExecInto(dst *Exec) {
+	if dst == nil || cap(dst.Result.Columns) != 0 || cap(dst.Workspace.ctx.values) != 0 ||
+		cap(dst.Workspace.raws) != 0 || cap(dst.Workspace.numRaws) != 0 {
+		return
+	}
+	b, ok := relationJoinExecBufPool.Get().(*relationJoinExecBufs)
+	if !ok || b == nil {
+		return
+	}
+	dst.Result.Columns = b.columns
+	dst.Workspace.ctx.values = b.values
+	dst.Workspace.raws = b.raws
+	dst.Workspace.numRaws = b.numRaws
+	*b = relationJoinExecBufs{}
+	relationJoinExecBufWrapperPool.Put(b)
+}
+
+func joinExecWithinPoolCap(e *Exec) bool {
+	var total int64
+	for i := range e.Result.Columns {
+		total += int64(cap(e.Result.Columns[i].Cells)) * int64(unsafe.Sizeof(Cell{}))
+		if total > relationJoinExecPoolMaxBytes {
+			return false
+		}
+	}
+	for i := range e.Workspace.ctx.values {
+		total += int64(cap(e.Workspace.ctx.values[i])) * scalarStructBytes
+		if total > relationJoinExecPoolMaxBytes {
+			return false
+		}
+	}
+	for i := range e.Workspace.raws {
+		total += int64(cap(e.Workspace.raws[i])) * int64(unsafe.Sizeof(vibejson.RawValue{}))
+		if total > relationJoinExecPoolMaxBytes {
+			return false
+		}
+	}
+	total += int64(cap(e.Workspace.numRaws)) * int64(unsafe.Sizeof(vibejson.RawValue{}))
+	return total <= relationJoinExecPoolMaxBytes
+}
+
+func releaseJoinExecFrom(src *Exec) {
+	if src == nil {
+		return
+	}
+	clearExecBorrowedViews(src)
+	var b relationJoinExecBufs
+	if joinExecWithinPoolCap(src) {
+		cols := src.Result.Columns
+		for i := range cols {
+			cells := cols[i].Cells
+			if len(cells) != 0 {
+				clear(cells)
+			}
+			cols[i] = ResultColumn{Cells: cells[:0]}
+		}
+		b.columns = cols[:0]
+		b.values = src.Workspace.ctx.values
+		b.raws = src.Workspace.raws
+		b.numRaws = src.Workspace.numRaws
+		src.Result.Columns = nil
+		src.Workspace.ctx.values = nil
+		src.Workspace.raws = nil
+		src.Workspace.numRaws = nil
+	}
+	src.Release()
+	if cap(b.columns) == 0 && cap(b.values) == 0 && cap(b.raws) == 0 && cap(b.numRaws) == 0 {
+		return
+	}
+	w, _ := relationJoinExecBufWrapperPool.Get().(*relationJoinExecBufs)
+	if w == nil {
+		w = new(relationJoinExecBufs)
+	}
+	*w = b
+	relationJoinExecBufPool.Put(w)
+}
+
+func (j *statementRelationJoin) acquireScratch() {
+	if cap(j.buckets) != 0 || cap(j.next) != 0 || cap(j.pairLeft) != 0 || cap(j.pairRight) != 0 {
+		return
+	}
+	sc, _ := relationJoinScratchPool.Get().(*relationJoinScratch)
+	if sc == nil {
+		return
+	}
+	j.buckets = sc.buckets
+	j.next = sc.next
+	j.hashes = sc.hashes
+	j.buildI64 = sc.buildI64
+	j.swissCtrl = sc.swissCtrl
+	j.swissSlots = sc.swissSlots
+	j.pairLeft = sc.pairLeft
+	j.pairRight = sc.pairRight
+	j.probeText = sc.probeText
+	j.leftText = sc.leftText
+	j.rightText = sc.rightText
+	j.literalText = sc.literalText
+	*sc = relationJoinScratch{}
+	relationJoinScratchWrapperPool.Put(sc)
+}
+
+func (j *statementRelationJoin) releaseScratch() {
+	total := int64(cap(j.buckets))*int32Bytes +
+		int64(cap(j.next))*int32Bytes +
+		int64(cap(j.hashes))*uint64Bytes +
+		int64(cap(j.buildI64))*int64Bytes +
+		int64(cap(j.swissCtrl)) +
+		int64(cap(j.swissSlots))*int32Bytes +
+		int64(cap(j.pairLeft))*int32Bytes +
+		int64(cap(j.pairRight))*int32Bytes +
+		int64(cap(j.probeText)) +
+		int64(cap(j.leftText)) +
+		int64(cap(j.rightText)) +
+		int64(cap(j.literalText))
+	if total == 0 || total > relationJoinScratchPoolMaxBytes {
+		return
+	}
+	sc, _ := relationJoinScratchWrapperPool.Get().(*relationJoinScratch)
+	if sc == nil {
+		sc = new(relationJoinScratch)
+	}
+	sc.buckets = j.buckets[:0]
+	sc.next = j.next[:0]
+	sc.hashes = j.hashes[:0]
+	sc.buildI64 = j.buildI64[:0]
+	sc.swissCtrl = j.swissCtrl[:0]
+	sc.swissSlots = j.swissSlots[:0]
+	sc.pairLeft = j.pairLeft[:0]
+	sc.pairRight = j.pairRight[:0]
+	sc.probeText = j.probeText[:0]
+	sc.leftText = j.leftText[:0]
+	sc.rightText = j.rightText[:0]
+	sc.literalText = j.literalText[:0]
+	relationJoinScratchPool.Put(sc)
 }
 
 type relationJoinOperand struct {
@@ -781,6 +956,7 @@ func (j *statementRelationJoin) materializeOperand(
 		return nil
 	}
 
+	acquireJoinExecInto(&op.exec)
 	var cursor Cursor
 	if op.physical {
 		nestedSource, err := src.subquerySource(owner.Table(), op.ref.Name)
@@ -1022,6 +1198,7 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 	); err != nil {
 		return 0, err
 	}
+	j.acquireScratch()
 	j.buildIntOnly = false
 	matchedBytes := int64(0)
 	if stage.ref.Join == sqlast.JoinFull {
@@ -2760,6 +2937,7 @@ func (j *statementRelationJoin) resetTransientBuffers() {
 	j.swissCtrl = resetOrDropSlice(j.swissCtrl, 1)
 	j.swissSlots = resetOrDropSlice(j.swissSlots, int32Bytes)
 	j.swissGroupMask = 0
+	j.acquireScratch()
 	j.buildIntOnly = false
 	if int64(cap(j.matched))*uint32Bytes > maxRetainedOperatorSlabBytes {
 		j.matched = nil
@@ -2849,7 +3027,7 @@ func (j *statementRelationJoin) release() {
 		if op.stmt != nil {
 			op.stmt.Release()
 		}
-		op.exec.Release()
+		releaseJoinExecFrom(&op.exec)
 		op.spool.release()
 		if op.lateral != nil {
 			op.lateral.release()
@@ -2858,6 +3036,7 @@ func (j *statementRelationJoin) release() {
 	for i := range j.spools {
 		j.spools[i].release()
 	}
+	j.releaseScratch()
 	j.inlj.release()
 	for i := range j.stages {
 		j.stages[i].onScalars.release()

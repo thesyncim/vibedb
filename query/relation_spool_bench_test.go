@@ -189,3 +189,116 @@ func BenchmarkRelationSpoolGrowNoHint(b *testing.B) {
 	b.ReportMetric(capBytes, "cap_B")
 	b.ReportMetric(liveHeap, "live_heap_B")
 }
+
+func BenchmarkRelationSpoolThreeWayJoin(b *testing.B) {
+	// Matches the 1000 x 50 x 2000 3-way JOIN shape (customers x regions x orders).
+	const (
+		customerRows = 1000
+		regionRows   = 50
+		orderRows    = 2000
+	)
+	db, resolve := buildJoinOptimizeTestDB(b, orderRows, customerRows, regionRows)
+	snap := db.Snapshot()
+	sqlText := `SELECT h.id, m.tag, t.label, h.val FROM huge h JOIN mid m ON h.m_id = m.id JOIN tiny t ON m.t_id = t.id WHERE h.val >= 0`
+
+	runSub := func(name string, reuseStmt bool) {
+		b.Run(name, func(b *testing.B) {
+			var stmt *Statement
+			var exec Exec
+			var err error
+			if reuseStmt {
+				stmt, err = PrepareStatement(sqlText)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if err := stmt.OptimizeJoins(resolve); err != nil {
+					b.Fatal(err)
+				}
+				defer stmt.Release()
+				// Warm once.
+				cur, err := stmt.RunInto(&exec, FromDatabase(snap, stmt.Table()), nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				for cur.Next() {
+					sqlSink++
+				}
+			}
+			runtime.GC()
+			var m0, m1 runtime.MemStats
+			runtime.ReadMemStats(&m0)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if !reuseStmt {
+					s, err := PrepareStatement(sqlText)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if err := s.OptimizeJoins(resolve); err != nil {
+						b.Fatal(err)
+					}
+					var e Exec
+					cur, err := s.RunInto(&e, FromDatabase(snap, s.Table()), nil)
+					if err != nil {
+						b.Fatal(err)
+					}
+					rows := 0
+					for cur.Next() {
+						rows++
+					}
+					sqlSink += rows
+					e.Release()
+					s.Release()
+					continue
+				}
+				cur, err := stmt.RunInto(&exec, FromDatabase(snap, stmt.Table()), nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				rows := 0
+				for cur.Next() {
+					rows++
+				}
+				sqlSink += rows
+			}
+			b.StopTimer()
+			runtime.ReadMemStats(&m1)
+			b.ReportMetric(float64(m1.NumGC-m0.NumGC), "gc_cycles")
+			b.ReportMetric(float64(m1.HeapSys)/(1<<20), "heap_sys_MiB")
+		})
+	}
+	runSub("fresh-stmt", false)
+	runSub("reused-stmt", true)
+	b.Run("fresh-stmt-reused-exec", func(b *testing.B) {
+		var e Exec
+		runtime.GC()
+		var m0, m1 runtime.MemStats
+		runtime.ReadMemStats(&m0)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			s, err := PrepareStatement(sqlText)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := s.OptimizeJoins(resolve); err != nil {
+				b.Fatal(err)
+			}
+			cur, err := s.RunInto(&e, FromDatabase(snap, s.Table()), nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			rows := 0
+			for cur.Next() {
+				rows++
+			}
+			sqlSink += rows
+			s.Release()
+		}
+		b.StopTimer()
+		runtime.ReadMemStats(&m1)
+		b.ReportMetric(float64(m1.NumGC-m0.NumGC), "gc_cycles")
+		b.ReportMetric(float64(m1.HeapSys)/(1<<20), "heap_sys_MiB")
+	})
+}

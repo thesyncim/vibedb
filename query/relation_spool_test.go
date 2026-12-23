@@ -6,6 +6,7 @@ import (
 	"math"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/thesyncim/vibedb/store"
@@ -1181,5 +1182,103 @@ func TestRelationSpoolZeroAllocs(t *testing.T) {
 	spool.reset()
 	if allocs := testing.AllocsPerRun(50, func() { spool.reset() }); allocs != 0 {
 		t.Fatalf("relationSpool.reset allocated %.2f allocs/run, want 0", allocs)
+	}
+}
+
+func TestRelationSpoolPoolIsolationAndCap(t *testing.T) {
+	// 1. release() must leave caller's spool logically zeroed while recycling
+	// bounded backing buffers cleanly with zero pointers retained.
+	var s relationSpool
+	if err := s.begin(16, 2, 128); err != nil {
+		t.Fatal(err)
+	}
+	s.columns[0].owner = &s
+	s.setExternal(scalar{kind: kindString, sval: "secret", raw: []byte(`"secret"`)})
+	s.release()
+	if !s.isEmptyStorage() || s.rows != 0 || s.dataLen != 0 || s.dataCap != 0 {
+		t.Fatalf("released spool not zeroed: rows=%d dataLen=%d dataCap=%d", s.rows, s.dataLen, s.dataCap)
+	}
+
+	// 2. begin() reuses a larger warmed slab in s.slabs[1:] instead of
+	// allocating a replacement slab.
+	var multi relationSpool
+	multi.slabs = [][]byte{make([]byte, 0, 64), make([]byte, 0, 512)}
+	multi.dataCap = 576
+	ptr := &multi.slabs[1][:1][0]
+	if err := multi.begin(4, 1, 256); err != nil {
+		t.Fatal(err)
+	}
+	if &multi.slabs[0][:1][0] != ptr || multi.dataCap != 576 {
+		t.Fatalf("begin did not reuse warmed slab[1]: dataCap=%d", multi.dataCap)
+	}
+	multi.release()
+
+	// 3. Oversized spool exceeds pool cap and must be dropped.
+	var big relationSpool
+	big.dataCap = relationSpoolPoolMaxDataCap + 1
+	if big.withinPoolCap() {
+		t.Fatal("oversized spool unexpectedly eligible for pooling")
+	}
+
+	// 4. Concurrent fresh-statement 3-way JOINs must stay race-free and exact.
+	db, resolve := buildJoinOptimizeTestDB(t, 200, 50, 10)
+	snap := db.Snapshot()
+	sqlText := `SELECT h.id, m.tag, t.label, h.val FROM huge h JOIN mid m ON h.m_id = m.id JOIN tiny t ON m.t_id = t.id WHERE h.val >= 0`
+	refStmt, err := PrepareStatement(sqlText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := refStmt.OptimizeJoins(resolve); err != nil {
+		t.Fatal(err)
+	}
+	wantRows, _ := runSQLRows(t, snap, refStmt)
+	refStmt.Release()
+
+	const workers = 8
+	const iters = 16
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range iters {
+				stmt, err := PrepareStatement(sqlText)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if err := stmt.OptimizeJoins(resolve); err != nil {
+					stmt.Release()
+					errs <- err
+					return
+				}
+				var e Exec
+				cur, err := stmt.RunInto(&e, FromDatabase(snap, stmt.Table()), nil)
+				if err != nil {
+					e.Release()
+					stmt.Release()
+					errs <- err
+					return
+				}
+				rows := 0
+				for cur.Next() {
+					rows++
+				}
+				if rows != len(wantRows) {
+					e.Release()
+					stmt.Release()
+					errs <- fmt.Errorf("row count = %d, want %d", rows, len(wantRows))
+					return
+				}
+				e.Release()
+				stmt.Release()
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
 	}
 }
