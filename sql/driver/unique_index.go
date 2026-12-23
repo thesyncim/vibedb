@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+	"strings"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
@@ -24,6 +26,98 @@ type compiledUniqueIndex struct {
 	paths []vibejson.CompiledPointer
 }
 
+type cachedUniqueIndex struct {
+	name     string
+	paths    []string
+	compiled compiledUniqueIndex
+}
+
+const uniqueIndexCacheSlots = 128
+
+var uniqueIndexCache [uniqueIndexCacheSlots]atomic.Pointer[cachedUniqueIndex]
+
+func uniqueIndexCacheHash(meta *indexMeta) uint64 {
+	var h uint64 = 14695981039346656037
+	for i := range len(meta.Name) {
+		h ^= uint64(meta.Name[i])
+		h *= 1099511628211
+	}
+	h ^= 0xff
+	h *= 1099511628211
+	for _, p := range meta.Paths {
+		for i := range len(p) {
+			h ^= uint64(p[i])
+			h *= 1099511628211
+		}
+		h ^= 0xfe
+		h *= 1099511628211
+	}
+	return h
+}
+
+func cachedUniqueIndexMatches(c *cachedUniqueIndex, meta *indexMeta) bool {
+	if c == nil || c.name != meta.Name || len(c.paths) != len(meta.Paths) {
+		return false
+	}
+	for i := range meta.Paths {
+		if c.paths[i] != meta.Paths[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func compileOneUniqueIndex(meta *indexMeta) (compiledUniqueIndex, error) {
+	cacheable := len(meta.Name) <= 128 && len(meta.Paths) <= store.MaxIndexColumns
+	if cacheable {
+		for _, p := range meta.Paths {
+			if len(p) > 128 {
+				cacheable = false
+				break
+			}
+		}
+	}
+	if cacheable {
+		slot := &uniqueIndexCache[uniqueIndexCacheHash(meta)&(uniqueIndexCacheSlots-1)]
+		if cached := slot.Load(); cachedUniqueIndexMatches(cached, meta) {
+			return cached.compiled, nil
+		}
+		pathsCopy := make([]string, len(meta.Paths))
+		compiledPaths := make([]vibejson.CompiledPointer, len(meta.Paths))
+		for column := range meta.Paths {
+			pointer, err := vibejson.CompilePointer(meta.Paths[column])
+			if err != nil {
+				return compiledUniqueIndex{}, fmt.Errorf(
+					"vibedb: compile unique index %q path %q: %w",
+					meta.Name, meta.Paths[column], err,
+				)
+			}
+			pathsCopy[column] = strings.Clone(meta.Paths[column])
+			compiledPaths[column] = pointer
+		}
+		nameCopy := strings.Clone(meta.Name)
+		entry := &cachedUniqueIndex{
+			name:     nameCopy,
+			paths:    pathsCopy,
+			compiled: compiledUniqueIndex{name: nameCopy, paths: compiledPaths},
+		}
+		slot.Store(entry)
+		return entry.compiled, nil
+	}
+	paths := make([]vibejson.CompiledPointer, len(meta.Paths))
+	for column := range meta.Paths {
+		pointer, err := vibejson.CompilePointer(meta.Paths[column])
+		if err != nil {
+			return compiledUniqueIndex{}, fmt.Errorf(
+				"vibedb: compile unique index %q path %q: %w",
+				meta.Name, meta.Paths[column], err,
+			)
+		}
+		paths[column] = pointer
+	}
+	return compiledUniqueIndex{name: meta.Name, paths: paths}, nil
+}
+
 func compileUniqueIndexes(indexes []indexMeta) ([]compiledUniqueIndex, error) {
 	count := 0
 	for i := range indexes {
@@ -40,20 +134,11 @@ func compileUniqueIndexes(indexes []indexMeta) ([]compiledUniqueIndex, error) {
 		if !meta.Unique {
 			continue
 		}
-		definition := compiledUniqueIndex{
-			name: meta.Name, paths: make([]vibejson.CompiledPointer, len(meta.Paths)),
+		c, err := compileOneUniqueIndex(meta)
+		if err != nil {
+			return nil, err
 		}
-		for column := range meta.Paths {
-			pointer, err := vibejson.CompilePointer(meta.Paths[column])
-			if err != nil {
-				return nil, fmt.Errorf(
-					"vibedb: compile unique index %q path %q: %w",
-					meta.Name, meta.Paths[column], err,
-				)
-			}
-			definition.paths[column] = pointer
-		}
-		compiled = append(compiled, definition)
+		compiled = append(compiled, c)
 	}
 	return compiled, nil
 }
@@ -190,9 +275,31 @@ func validateUniquePostimages(
 	postimages []seedDocument,
 	affectedKeys []string,
 ) error {
-	compiled, err := compileUniqueIndexes(indexes)
-	if err != nil || len(compiled) == 0 {
-		return err
+	uniqueCount := 0
+	for i := range indexes {
+		if indexes[i].Unique {
+			uniqueCount++
+		}
+	}
+	if uniqueCount == 0 {
+		return nil
+	}
+	var idxBuf [8]compiledUniqueIndex
+	var compiled []compiledUniqueIndex
+	if uniqueCount <= len(idxBuf) {
+		compiled = idxBuf[:0]
+	} else {
+		compiled = make([]compiledUniqueIndex, 0, uniqueCount)
+	}
+	for i := range indexes {
+		if !indexes[i].Unique {
+			continue
+		}
+		c, err := compileOneUniqueIndex(&indexes[i])
+		if err != nil {
+			return err
+		}
+		compiled = append(compiled, c)
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -202,6 +309,7 @@ func validateUniquePostimages(
 	defer workspace.Release()
 	var masks []store.Mask
 	var raw []byte
+	var err error
 
 	// Fast path for single-row INSERT/UPDATE (the dominant OLTP path):
 	// avoid finalByKey, affected, owners, representatives, and oldCounts maps
@@ -269,6 +377,10 @@ func validateUniquePostimages(
 			}
 		}
 		return nil
+	}
+
+	if len(postimages) <= 16 && len(affectedKeys) <= 16 {
+		return validateUniquePostimagesSmall(ctx, compiled, snapshot, postimages, affectedKeys, raw, &masks, &workspace)
 	}
 
 	finalByKey := make(map[string][]byte, len(postimages))
@@ -344,13 +456,13 @@ func validateUniquePostimages(
 			}
 		}
 
+		var values [store.MaxIndexColumns]vibejson.Index
+		var entries [store.MaxIndexColumns]vibejson.IndexEntry
 		for i := range reps {
 			if err := contextCheckpoint(ctx); err != nil {
 				return err
 			}
 			representative := &reps[i]
-			var values [store.MaxIndexColumns]vibejson.Index
-			var entries [store.MaxIndexColumns]vibejson.IndexEntry
 			probe, present, probeErr := uniqueProbeValues(
 				representative.document, index, &values, &entries,
 			)
@@ -375,6 +487,213 @@ func validateUniquePostimages(
 			if matches > representative.oldCount {
 				return uniqueConstraintError(index.name, representative.key)
 			}
+		}
+	}
+	return nil
+}
+
+type uniqueInlineTupleSpan struct {
+	off uint32
+	len uint32
+}
+
+func validateUniquePostimagesSmall(
+	ctx context.Context,
+	compiled []compiledUniqueIndex,
+	snapshot *durable.Snapshot,
+	postimages []seedDocument,
+	affectedKeys []string,
+	raw []byte,
+	masks *[]store.Mask,
+	workspace *durable.IndexWorkspace,
+) error {
+	var tupleBuf [128]byte
+	var finalBuf [16]seedDocument
+	finalCount := 0
+	for i := range postimages {
+		k := postimages[i].key
+		replaced := false
+		for j := range finalCount {
+			if finalBuf[j].key == k {
+				finalBuf[j].document = postimages[i].document
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			finalBuf[finalCount] = postimages[i]
+			finalCount++
+		}
+	}
+	finalDocs := finalBuf[:finalCount]
+
+	var affectedBuf [16]string
+	affectedCount := 0
+	if snapshot != nil {
+		if len(affectedKeys) == 0 {
+			for i := range finalDocs {
+				affectedBuf[i] = finalDocs[i].key
+			}
+			affectedCount = len(finalDocs)
+		} else {
+			for _, k := range affectedKeys {
+				seen := false
+				for j := range affectedCount {
+					if affectedBuf[j] == k {
+						seen = true
+						break
+					}
+				}
+				if !seen {
+					affectedBuf[affectedCount] = k
+					affectedCount++
+				}
+			}
+		}
+	}
+	affected := affectedBuf[:affectedCount]
+
+	var arenaBuf [512]byte
+	var spanBuf [16]uniqueInlineTupleSpan
+	var repBuf [16]uniquePostimageRep
+	var overflowArena []byte
+	for _, index := range compiled {
+		if err := contextCheckpoint(ctx); err != nil {
+			return err
+		}
+		arena := arenaBuf[:0]
+		overflowArena = overflowArena[:0]
+		usingOverflow := false
+		repCount := 0
+		for i := range finalDocs {
+			doc := finalDocs[i]
+			tuple, present, err := appendUniqueTupleKey(tupleBuf[:0], doc.document, index)
+			if err != nil {
+				return err
+			}
+			if !present {
+				continue
+			}
+			dupIdx := -1
+			for j := range repCount {
+				sp := spanBuf[j]
+				var existing []byte
+				if usingOverflow {
+					existing = overflowArena[sp.off : sp.off+sp.len]
+				} else {
+					existing = arena[sp.off : sp.off+sp.len]
+				}
+				if bytes.Equal(existing, tuple) {
+					dupIdx = j
+					break
+				}
+			}
+			if dupIdx >= 0 {
+				if repBuf[dupIdx].key != doc.key {
+					return uniqueConstraintError(index.name, doc.key)
+				}
+				repBuf[dupIdx].document = doc.document
+				continue
+			}
+			if !usingOverflow && len(arena)+len(tuple) > len(arenaBuf) {
+				overflowArena = append(overflowArena[:0], arena...)
+				usingOverflow = true
+			}
+			var off int
+			if usingOverflow {
+				off = len(overflowArena)
+				overflowArena = append(overflowArena, tuple...)
+			} else {
+				off = len(arena)
+				arena = append(arena, tuple...)
+			}
+			spanBuf[repCount] = uniqueInlineTupleSpan{off: uint32(off), len: uint32(len(tuple))}
+			repBuf[repCount] = uniquePostimageRep{key: doc.key, document: doc.document}
+			repCount++
+		}
+		if snapshot == nil || repCount == 0 {
+			continue
+		}
+		for _, key := range affected {
+			if err := contextCheckpoint(ctx); err != nil {
+				return err
+			}
+			var found bool
+			var err error
+			raw, found, err = snapshot.AppendRaw(raw[:0], byteview.Bytes(key))
+			if err != nil {
+				return err
+			}
+			if !found {
+				continue
+			}
+			tuple, present, tupleErr := appendUniqueTupleKey(tupleBuf[:0], raw, index)
+			if tupleErr != nil {
+				return tupleErr
+			}
+			if !present {
+				continue
+			}
+			for j := range repCount {
+				sp := spanBuf[j]
+				var existing []byte
+				if usingOverflow {
+					existing = overflowArena[sp.off : sp.off+sp.len]
+				} else {
+					existing = arena[sp.off : sp.off+sp.len]
+				}
+				if bytes.Equal(existing, tuple) {
+					repBuf[j].oldCount++
+					break
+				}
+			}
+		}
+		if err := probeUniquePostimageReps(ctx, snapshot, index, repBuf[:repCount], masks, workspace); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func probeUniquePostimageReps(
+	ctx context.Context,
+	snapshot *durable.Snapshot,
+	index compiledUniqueIndex,
+	reps []uniquePostimageRep,
+	masks *[]store.Mask,
+	workspace *durable.IndexWorkspace,
+) error {
+	var values [store.MaxIndexColumns]vibejson.Index
+	var entries [store.MaxIndexColumns]vibejson.IndexEntry
+	for i := range reps {
+		if err := contextCheckpoint(ctx); err != nil {
+			return err
+		}
+		representative := &reps[i]
+		probe, present, probeErr := uniqueProbeValues(
+			representative.document, index, &values, &entries,
+		)
+		if probeErr != nil {
+			return probeErr
+		}
+		if !present {
+			continue
+		}
+		var err error
+		*masks, err = snapshot.AppendIndexMasksInto(
+			(*masks)[:0], workspace, index.name, probe...,
+		)
+		if err != nil {
+			return fmt.Errorf(
+				"vibedb: probe unique index %q: %w", index.name, err,
+			)
+		}
+		matches := 0
+		for _, mask := range *masks {
+			matches += bits.OnesCount64(mask.Bits)
+		}
+		if matches > representative.oldCount {
+			return uniqueConstraintError(index.name, representative.key)
 		}
 	}
 	return nil
@@ -467,6 +786,13 @@ func transactionUniqueImage(
 	state *txTable,
 	staged []stagedTxMutation,
 ) ([]seedDocument, []string) {
+	if state.writes.count() == 0 && len(staged) == 1 {
+		m := &staged[0]
+		if m.remove {
+			return nil, []string{m.key}
+		}
+		return []seedDocument{{key: m.key, document: m.document}}, []string{m.key}
+	}
 	final := make(map[string][]byte, state.writes.count()+len(staged))
 	affected := make(map[string]struct{}, state.writes.count()+len(staged))
 	for wi := range state.writes.count() {
@@ -534,14 +860,35 @@ func validateTransactionUniqueStatement(
 	}
 	// Partition unique indexes into those physically present in snap and those
 	// staged by transactional CREATE UNIQUE INDEX (not yet built in snap).
-	snapInfos := snap.AppendIndexes(nil)
-	inSnap := make(map[string]struct{}, len(snapInfos))
-	for _, info := range snapInfos {
-		inSnap[info.Name] = struct{}{}
+	var infoBuf [8]store.IndexInfo
+	snapInfos := snap.AppendIndexes(infoBuf[:0])
+	hasStagedOnly := false
+	for _, idx := range state.uniqueIndexes {
+		found := false
+		for _, info := range snapInfos {
+			if info.Name == idx.Name {
+				found = true
+				break
+			}
+		}
+		if !found {
+			hasStagedOnly = true
+			break
+		}
+	}
+	if !hasStagedOnly {
+		return validateUniquePostimages(ctx, state.uniqueIndexes, snap, postimages, affected)
 	}
 	var backed, stagedOnly []indexMeta
 	for _, idx := range state.uniqueIndexes {
-		if _, ok := inSnap[idx.Name]; ok {
+		found := false
+		for _, info := range snapInfos {
+			if info.Name == idx.Name {
+				found = true
+				break
+			}
+		}
+		if found {
 			backed = append(backed, idx)
 		} else {
 			stagedOnly = append(stagedOnly, idx)
@@ -575,9 +922,24 @@ func validateStagedUniqueIndexesAgainstSnapshot(
 	if len(compiled) == 0 {
 		return nil
 	}
-	affected := make(map[string]struct{}, len(affectedKeys))
-	for _, k := range affectedKeys {
-		affected[k] = struct{}{}
+	var affected map[string]struct{}
+	if len(affectedKeys) > 16 {
+		affected = make(map[string]struct{}, len(affectedKeys))
+		for _, k := range affectedKeys {
+			affected[k] = struct{}{}
+		}
+	}
+	isAffected := func(key []byte) bool {
+		if affected != nil {
+			_, ok := affected[string(key)]
+			return ok
+		}
+		for _, k := range affectedKeys {
+			if len(k) == len(key) && k == string(key) {
+				return true
+			}
+		}
+		return false
 	}
 	var tupleBuf [128]byte
 	for _, idx := range compiled {
@@ -603,7 +965,7 @@ func validateStagedUniqueIndexesAgainstSnapshot(
 			if err := contextCheckpoint(ctx); err != nil {
 				return err
 			}
-			if _, shadowed := affected[string(key)]; shadowed {
+			if isAffected(key) {
 				return nil
 			}
 			tuple, present, err := appendUniqueTupleKey(tupleBuf[:0], doc, idx)
