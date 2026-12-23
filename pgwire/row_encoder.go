@@ -232,6 +232,94 @@ func (e *rowEncoder) appendRows(dst []byte, from, to, limit int) ([]byte, int, e
 	return dst, to, nil
 }
 
+// appendBlitBatch encodes nRows of already-columnar binary stripes directly
+// into PostgreSQL binary DataRow messages via BlitBinaryDataRowsInto (zero
+// intermediate cell boxing or staging copies).
+func (e *rowEncoder) appendBlitBatch(dst []byte, cols []BlitColumn, nRows int) ([]byte, error) {
+	return BlitBinaryDataRowsInto(dst, cols, nRows)
+}
+
+var uuidHexLUT = func() (lut [256]byte) {
+	for i := range lut {
+		lut[i] = 0xff
+	}
+	for c := byte('0'); c <= '9'; c++ {
+		lut[c] = c - '0'
+	}
+	for c := byte('a'); c <= 'f'; c++ {
+		lut[c] = c - 'a' + 10
+	}
+	for c := byte('A'); c <= 'F'; c++ {
+		lut[c] = c - 'A' + 10
+	}
+	return lut
+}()
+
+// parseCanonicalUUIDBytes decodes a standard 36-byte hyphenated RFC 4122 UUID
+// directly into dst (16 bytes) using uuidHexLUT without intermediate copying or
+// hex.Decode overhead. Falls back to parseUUIDBytes for non-canonical spellings.
+func parseCanonicalUUIDBytes(text []byte, dst []byte) bool {
+	if len(text) == 36 && text[8] == '-' && text[13] == '-' && text[18] == '-' && text[23] == '-' {
+		_ = dst[15]
+		var invalid byte
+		hi, lo := uuidHexLUT[text[0]], uuidHexLUT[text[1]]
+		dst[0] = (hi << 4) | lo
+		invalid |= hi | lo
+		hi, lo = uuidHexLUT[text[2]], uuidHexLUT[text[3]]
+		dst[1] = (hi << 4) | lo
+		invalid |= hi | lo
+		hi, lo = uuidHexLUT[text[4]], uuidHexLUT[text[5]]
+		dst[2] = (hi << 4) | lo
+		invalid |= hi | lo
+		hi, lo = uuidHexLUT[text[6]], uuidHexLUT[text[7]]
+		dst[3] = (hi << 4) | lo
+		invalid |= hi | lo
+		hi, lo = uuidHexLUT[text[9]], uuidHexLUT[text[10]]
+		dst[4] = (hi << 4) | lo
+		invalid |= hi | lo
+		hi, lo = uuidHexLUT[text[11]], uuidHexLUT[text[12]]
+		dst[5] = (hi << 4) | lo
+		invalid |= hi | lo
+		hi, lo = uuidHexLUT[text[14]], uuidHexLUT[text[15]]
+		dst[6] = (hi << 4) | lo
+		invalid |= hi | lo
+		hi, lo = uuidHexLUT[text[16]], uuidHexLUT[text[17]]
+		dst[7] = (hi << 4) | lo
+		invalid |= hi | lo
+		hi, lo = uuidHexLUT[text[19]], uuidHexLUT[text[20]]
+		dst[8] = (hi << 4) | lo
+		invalid |= hi | lo
+		hi, lo = uuidHexLUT[text[21]], uuidHexLUT[text[22]]
+		dst[9] = (hi << 4) | lo
+		invalid |= hi | lo
+		hi, lo = uuidHexLUT[text[24]], uuidHexLUT[text[25]]
+		dst[10] = (hi << 4) | lo
+		invalid |= hi | lo
+		hi, lo = uuidHexLUT[text[26]], uuidHexLUT[text[27]]
+		dst[11] = (hi << 4) | lo
+		invalid |= hi | lo
+		hi, lo = uuidHexLUT[text[28]], uuidHexLUT[text[29]]
+		dst[12] = (hi << 4) | lo
+		invalid |= hi | lo
+		hi, lo = uuidHexLUT[text[30]], uuidHexLUT[text[31]]
+		dst[13] = (hi << 4) | lo
+		invalid |= hi | lo
+		hi, lo = uuidHexLUT[text[32]], uuidHexLUT[text[33]]
+		dst[14] = (hi << 4) | lo
+		invalid |= hi | lo
+		hi, lo = uuidHexLUT[text[34]], uuidHexLUT[text[35]]
+		dst[15] = (hi << 4) | lo
+		invalid |= hi | lo
+		return invalid < 16
+	}
+	var value [16]byte
+	if !parseUUIDBytes(text, &value) {
+		return false
+	}
+	copy(dst, value[:])
+	return true
+}
+
 // encodeSlack is the room appendRow keeps free for a fixed-width value.
 const encodeSlack = 32
 
@@ -424,6 +512,18 @@ func (e *rowEncoder) appendRow(dst []byte, row int) ([]byte, error) {
 				return dst, rowTooLarge()
 			}
 			dst = appendPGNumericBinarySpec(appendUint32(dst, uint32(spec.wireLen)), spec)
+
+		case opUUIDBinary:
+			text, ok := query.CellText(cell)
+			if !ok {
+				return dst, cellTypeMismatch()
+			}
+			at := len(dst)
+			dst = dst[:at+20]
+			dst[at], dst[at+1], dst[at+2], dst[at+3] = 0, 0, 0, 16
+			if !parseCanonicalUUIDBytes(text, dst[at+4:at+20]) {
+				return dst[:at], cellNotBinary()
+			}
 
 		default:
 			text, ok := query.CellText(cell)
@@ -784,7 +884,7 @@ func appendParsedField(dst, text []byte, op wireOp, end int) ([]byte, error) {
 
 	case opUUIDBinary:
 		var value [16]byte
-		if !parseUUIDBytes(text, &value) {
+		if !parseCanonicalUUIDBytes(text, value[:]) {
 			return dst, cellNotBinary()
 		}
 		return append(append(dst, 0, 0, 0, 16), value[:]...), nil
