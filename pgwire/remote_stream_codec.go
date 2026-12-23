@@ -430,3 +430,83 @@ func (rr *RemoteStreamReader) ReadFrameInto(dst *wire.Frame) error {
 	rr.stats.WireBytes += uint64(remoteHdrLen) + uint64(pLen)
 	return nil
 }
+
+// WriteXCR1Frame writes a compressed XCR1 snapshot payload wrapped in a
+// 12-byte Castagnoli CRC32C envelope in a single Write call.
+func (rw *RemoteStreamWriter) WriteXCR1Frame(rawXCR1 []byte) error {
+	return rw.writeSnapshotEnvelope([4]byte{'X', 'C', 'R', '1'}, rawXCR1)
+}
+
+// WriteFRL1Frame writes a compressed FRL1 snapshot payload wrapped in a
+// 12-byte Castagnoli CRC32C envelope in a single Write call.
+func (rw *RemoteStreamWriter) WriteFRL1Frame(rawFRL1 []byte) error {
+	return rw.writeSnapshotEnvelope([4]byte{'F', 'R', 'L', '1'}, rawFRL1)
+}
+
+func (rw *RemoteStreamWriter) writeSnapshotEnvelope(magic [4]byte, payload []byte) error {
+	if rw == nil || rw.w == nil || len(payload) < 4 {
+		return ErrRemoteStreamInvalid
+	}
+	if payload[0] != magic[0] || payload[1] != magic[1] || payload[2] != magic[2] || payload[3] != magic[3] {
+		return ErrRemoteStreamCorrupt
+	}
+	if uint64(len(payload)) > uint64(rw.cfg.MaxFrameBytes) {
+		return ErrRemoteStreamLimit
+	}
+	total := remoteHdrLen + len(payload)
+	if cap(rw.payloadBuf) < total {
+		rw.payloadBuf = make([]byte, total)
+	} else {
+		rw.payloadBuf = rw.payloadBuf[:total]
+	}
+	env := rw.payloadBuf
+	copy(env[:4], magic[:])
+	binary.LittleEndian.PutUint32(env[4:8], uint32(len(payload)))
+	binary.LittleEndian.PutUint32(env[8:12], crc32.Checksum(env[:8], remoteCRCTable))
+	copy(env[remoteHdrLen:], payload)
+	if _, err := rw.w.Write(env); err != nil {
+		return err
+	}
+	rw.stats.Frames++
+	rw.stats.WireBytes += uint64(total)
+	return nil
+}
+
+// ReadSnapshotFrameInto reads a 12-byte CRC32C-framed XCR1 or FRL1 snapshot
+// payload into dst[:0], validating magic, header CRC32C, and MaxFrameBytes
+// before growing dst.
+func (rr *RemoteStreamReader) ReadSnapshotFrameInto(dst []byte) (magic [4]byte, payload []byte, err error) {
+	if rr == nil || rr.r == nil {
+		return magic, dst[:0], ErrRemoteStreamInvalid
+	}
+	if _, err := io.ReadFull(rr.r, rr.hdr[:remoteHdrLen]); err != nil {
+		return magic, dst[:0], err
+	}
+	copy(magic[:], rr.hdr[:4])
+	isXCR := magic == [4]byte{'X', 'C', 'R', '1'}
+	isFRL := magic == [4]byte{'F', 'R', 'L', '1'}
+	if !isXCR && !isFRL {
+		return magic, dst[:0], ErrRemoteStreamCorrupt
+	}
+	if crc32.Checksum(rr.hdr[:8], remoteCRCTable) != binary.LittleEndian.Uint32(rr.hdr[8:12]) {
+		return magic, dst[:0], ErrRemoteStreamCorrupt
+	}
+	pLen := binary.LittleEndian.Uint32(rr.hdr[4:8])
+	if pLen > rr.cfg.MaxFrameBytes {
+		return magic, dst[:0], ErrRemoteStreamLimit
+	}
+	if cap(dst) < int(pLen) {
+		dst = make([]byte, pLen)
+	} else {
+		dst = dst[:pLen]
+	}
+	if _, err := io.ReadFull(rr.r, dst); err != nil {
+		return magic, dst[:0], err
+	}
+	if len(dst) < 4 || dst[0] != magic[0] || dst[1] != magic[1] || dst[2] != magic[2] || dst[3] != magic[3] {
+		return magic, dst[:0], ErrRemoteStreamCorrupt
+	}
+	rr.stats.Frames++
+	rr.stats.WireBytes += uint64(remoteHdrLen) + uint64(pLen)
+	return magic, dst, nil
+}
