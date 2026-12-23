@@ -1,6 +1,7 @@
 package query
 
 import (
+	"bytes"
 	"errors"
 	"slices"
 	"strconv"
@@ -1183,17 +1184,31 @@ func (s *relationSpool) borrowCells(
 				return err
 			}
 			dst[i] = value
+		case cell.kind == TypeNull:
+			// Pack NULL/missing inline into the pointer-free spoolCell with
+			// zero slab bytes and zero extScalars GC pointers.
+			if cell.flag&cellMissing != 0 {
+				dst[i] = spoolMissingCell()
+			} else if bytes.Equal(cell.raw, nullBytes) {
+				dst[i] = spoolNullBytesCell()
+			} else {
+				value, err := s.ownCellGrow(*cell, cancel, frame, resource, charge)
+				if err != nil {
+					return err
+				}
+				dst[i] = value
+			}
+		case cell.kind == TypeBool, cell.kind == TypeNumber:
+			// Pack primitive bools and numbers (int64 / compact decimal) into
+			// pointer-free spoolCell + byte slab instead of extScalars []scalar
+			// (avoids 3 GC pointers / 88 B per cell).
+			value, err := s.ownCellGrow(*cell, cancel, frame, resource, charge)
+			if err != nil {
+				return err
+			}
+			dst[i] = value
 		case cell.kind == TypeString:
 			dst[i] = s.setExternal(scalar{kind: kindString, sval: cell.text, raw: cell.raw})
-		case cell.kind == TypeNumber:
-			value := scalar{kind: kindNumber, num: cell.raw, raw: cell.raw}
-			value.ival, value.isInt = cell.Int64()
-			dst[i] = s.setExternal(value)
-		case cell.kind == TypeBool:
-			value, _ := cell.Bool()
-			dst[i] = s.setExternal(scalar{kind: kindBool, bval: value, raw: cell.raw})
-		case cell.kind == TypeNull:
-			dst[i] = s.setExternal(scalar{kind: kindNull, raw: cell.raw})
 		default:
 			dst[i] = s.setExternal(scalar{kind: kindContainer, raw: cell.raw})
 		}

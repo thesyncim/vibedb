@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -459,4 +460,110 @@ func TestSingleTableBatchWarmZeroAllocs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBorrowCellsPointerFreePrimitives(t *testing.T) {
+	const n = 256
+	numCells := make([]Cell, n)
+	boolCells := make([]Cell, n)
+	nullCells := make([]Cell, n)
+	rawNums := make([][]byte, n)
+	for i := range n {
+		rawNums[i] = strconv.AppendInt(nil, int64(i*17+3), 10)
+		numCells[i] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(i*17 + 3), raw: rawNums[i]}
+		if i&1 == 0 {
+			boolCells[i] = Cell{kind: TypeBool, flag: cellTrue, raw: []byte("true")}
+		} else {
+			boolCells[i] = Cell{kind: TypeBool, raw: []byte("false")}
+		}
+		if i&1 == 0 {
+			nullCells[i] = Cell{kind: TypeNull, raw: nullBytes}
+		} else {
+			nullCells[i] = Cell{kind: TypeNull, flag: cellMissing}
+		}
+	}
+
+	var spool relationSpool
+	frame := statementFrame{intermediate: intermediateBudget{limit: 16 << 20}}
+	if err := spool.beginGrow(n, 3); err != nil {
+		t.Fatal(err)
+	}
+	var charge int64
+	if err := spool.borrowCells(spool.columns[0].cells, numCells, &frame, nil, "test", &charge); err != nil {
+		t.Fatal(err)
+	}
+	if err := spool.borrowCells(spool.columns[1].cells, boolCells, &frame, nil, "test", &charge); err != nil {
+		t.Fatal(err)
+	}
+	if err := spool.borrowCells(spool.columns[2].cells, nullCells, &frame, nil, "test", &charge); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(spool.extScalars); got != 0 {
+		t.Fatalf("expected 0 extScalars entries for borrowed primitive cells, got %d", got)
+	}
+	for i := range n {
+		sc := spool.scalarAt(0, i)
+		if sc.kind != kindNumber || !sc.isInt || sc.ival != int64(i*17+3) || string(sc.raw) != string(rawNums[i]) {
+			t.Fatalf("num[%d] mismatch: %+v", i, sc)
+		}
+		bc := spool.scalarAt(1, i)
+		if bc.kind != kindBool || bc.bval != (i&1 == 0) {
+			t.Fatalf("bool[%d] mismatch: %+v", i, bc)
+		}
+		nc := spool.scalarAt(2, i)
+		if nc.kind != kindNull {
+			t.Fatalf("null[%d] mismatch: %+v", i, nc)
+		}
+		if i&1 == 0 && len(nc.raw) == 0 {
+			t.Fatalf("null[%d] lost nullBytes raw", i)
+		}
+		if i&1 == 1 && len(nc.raw) != 0 {
+			t.Fatalf("missing[%d] gained unexpected raw %q", i, nc.raw)
+		}
+	}
+	spool.release()
+}
+
+func BenchmarkBorrowCellsPrimitives(b *testing.B) {
+	const n = 4096
+	numCells := make([]Cell, n)
+	boolCells := make([]Cell, n)
+	nullCells := make([]Cell, n)
+	for i := range n {
+		raw := strconv.AppendInt(nil, int64(i*17+3), 10)
+		numCells[i] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(i*17 + 3), raw: raw}
+		if i&1 == 0 {
+			boolCells[i] = Cell{kind: TypeBool, flag: cellTrue, raw: []byte("true")}
+			nullCells[i] = Cell{kind: TypeNull, raw: nullBytes}
+		} else {
+			boolCells[i] = Cell{kind: TypeBool, raw: []byte("false")}
+			nullCells[i] = Cell{kind: TypeNull, flag: cellMissing}
+		}
+	}
+	var spool relationSpool
+	frame := statementFrame{intermediate: intermediateBudget{limit: 16 << 20}}
+	if err := spool.beginGrow(n, 3); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		spool.reset()
+		frame.intermediate.used = 0
+		if err := spool.beginGrow(n, 3); err != nil {
+			b.Fatal(err)
+		}
+		var charge int64
+		if err := spool.borrowCells(spool.columns[0].cells, numCells, &frame, nil, "bench", &charge); err != nil {
+			b.Fatal(err)
+		}
+		if err := spool.borrowCells(spool.columns[1].cells, boolCells, &frame, nil, "bench", &charge); err != nil {
+			b.Fatal(err)
+		}
+		if err := spool.borrowCells(spool.columns[2].cells, nullCells, &frame, nil, "bench", &charge); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(len(spool.extScalars)), "extScalars")
+	spool.release()
 }
