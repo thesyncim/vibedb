@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 
@@ -424,25 +425,34 @@ func populateReplicatedPrimaryKeyRead(
 	}
 }
 
-// selectUsesFullText reports a ==> predicate in any WHERE or HAVING of the
-// SELECT graph.
-func selectUsesFullText(root *sqlast.SelectStmt) bool {
-	var match func(*sqlast.Expr) bool
-	match = func(e *sqlast.Expr) bool {
-		if e == nil {
-			return false
-		}
-		if e.Kind == sqlast.ExprMatch {
+var errSelectUsesFullText = errors.New("full-text predicate")
+
+func exprUsesFullText(e *sqlast.Expr) bool {
+	if e == nil {
+		return false
+	}
+	if e.Kind == sqlast.ExprMatch {
+		return true
+	}
+	for _, kid := range e.Kids {
+		if exprUsesFullText(kid) {
 			return true
 		}
-		return slices.ContainsFunc(e.Kids, match)
 	}
-	found := false
-	_ = sqlast.WalkSelectStatements(root, func(s *sqlast.SelectStmt) error {
-		found = found || match(s.Where) || match(s.Having)
-		return nil
-	})
-	return found
+	return false
+}
+
+func visitSelectFullText(s *sqlast.SelectStmt) error {
+	if exprUsesFullText(s.Where) || exprUsesFullText(s.Having) {
+		return errSelectUsesFullText
+	}
+	return nil
+}
+
+// selectUsesFullText reports a ==> predicate in any WHERE or HAVING of the
+// SELECT graph without allocating closures.
+func selectUsesFullText(root *sqlast.SelectStmt) bool {
+	return sqlast.WalkSelectStatements(root, visitSelectFullText) == errSelectUsesFullText
 }
 
 func pressureSourceForTarget(

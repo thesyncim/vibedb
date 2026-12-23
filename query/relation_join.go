@@ -1101,7 +1101,10 @@ func (j *statementRelationJoin) materializeOperand(
 			return err
 		}
 		if nestedSource.kind == sourceDatabase {
-			if snap, ok := nestedSource.catalog.Table(op.ref.Name); ok && snap.Len() > 0 {
+			// Only immutable published tables (Generation >= 1) may stamp
+			// relationJoinDimCache. Transient store.ScanBatch snapshots always
+			// carry Generation == 0 and reuse mutable *store.Chunk pointers.
+			if snap, ok := nestedSource.catalog.Table(op.ref.Name); ok && snap.Len() > 0 && snap.Generation() != 0 {
 				var chunk0 *store.Chunk
 				snap.EachChunk(func(_ uint32, c *store.Chunk) bool {
 					chunk0 = c
@@ -1407,7 +1410,7 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 			}
 			var dimCacheKey PinnedDimCacheKey
 			var dimCacheable bool
-			if buildOp := j.findDimBuildOperand(buildSpool); buildOp != nil && buildOp.dimLen == buildRows && buildPath.spec != "" {
+			if buildOp := j.findDimBuildOperand(buildSpool); buildOp != nil && buildOp.dimGen != 0 && buildOp.dimLen == buildRows && buildPath.spec != "" {
 				tableID := relationJoinDimIDReg.lookup(buildOp.dimChunk)
 				if tableID != 0 {
 					keyMask := hashDimKeySpec(buildPath.spec)
