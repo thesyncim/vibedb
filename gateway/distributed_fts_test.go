@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibedb/shardservice/shardtest"
@@ -752,3 +753,159 @@ func BenchmarkGatewayDistributedFTS(b *testing.B) {
 }
 
 var _ net.Conn
+
+func TestSearchDistributedBP128TopKParityAndZeroAllocs(t *testing.T) {
+	vocab := []string{
+		"quantum", "lattice", "storage", "columnar", "durable", "raft",
+		"consensus", "vector", "search", "posting", "bitmap", "index",
+	}
+	const numShards = 3
+	const totalDocs = 300
+	type docIDRef struct {
+		shard uint32
+		docID uint32
+	}
+	singleBuilder := pgfts.NewBP128Builder(pgfts.ConfigEnglish)
+	shardBuilders := make([]*pgfts.BP128Builder, numShards)
+	for s := range numShards {
+		shardBuilders[s] = pgfts.NewBP128Builder(pgfts.ConfigEnglish)
+	}
+	globalToShard := make([]docIDRef, totalDocs)
+	shardToGlobal := make([][]uint32, numShards)
+	for i := range totalDocs {
+		w1 := vocab[(i*3)%len(vocab)]
+		w2 := vocab[(i*5+1)%len(vocab)]
+		w3 := vocab[(i*7+2)%len(vocab)]
+		extra := ""
+		if i%9 == 0 {
+			extra = " quantum quantum lattice"
+		}
+		if i%13 == 0 {
+			extra += " raft consensus"
+		}
+		body := fmt.Sprintf("%s %s %s doc %d%s", w1, w2, w3, i, extra)
+		gID := singleBuilder.AddDocBytes([]byte(body))
+		s := i % numShards
+		sID := shardBuilders[s].AddDocBytes([]byte(body))
+		globalToShard[gID] = docIDRef{shard: uint32(s), docID: sID}
+		shardToGlobal[s] = append(shardToGlobal[s], gID)
+	}
+	single := singleBuilder.Build()
+	shards := make([]*pgfts.BP128Index, numShards)
+	for s := range numShards {
+		shards[s] = shardBuilders[s].Build()
+	}
+
+	var singleSc pgfts.BP128Scratch
+	sc := acquireBP128MergeScratch(numShards)
+	defer releaseBP128MergeScratch(sc)
+	dst := make([]tin.ShardHit, 0, 15)
+
+	for _, expr := range []string{
+		"quantum | lattice",
+		"quantum & lattice",
+		"quantum & !raft",
+		"(storage | columnar) & !bitmap",
+	} {
+		var q pgfts.TSQuery
+		if err := pgfts.ToTSQueryInto(&q, pgfts.ConfigEnglish, expr); err != nil {
+			t.Fatal(err)
+		}
+		for _, win := range []struct{ off, lim int }{{0, 10}, {3, 7}} {
+			got, handled, err := SearchDistributedBP128TopKInto(shards, &q, win.off, win.lim, dst[:0], sc)
+			if err != nil || !handled {
+				t.Fatalf("query %q [%d:%d]: handled=%v err=%v", expr, win.off, win.lim, handled, err)
+			}
+			wantAll, _, err := single.SearchBM25ExactInto(&q, win.off+win.lim, nil, &singleSc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if win.off >= len(wantAll) {
+				wantAll = nil
+			} else {
+				wantAll = wantAll[win.off:]
+				if len(wantAll) > win.lim {
+					wantAll = wantAll[:win.lim]
+				}
+			}
+			if len(got) != len(wantAll) {
+				t.Fatalf("query %q [%d:%d] len=%d want %d", expr, win.off, win.lim, len(got), len(wantAll))
+			}
+			for i := range wantAll {
+				gotGlobal := shardToGlobal[got[i].ShardID][got[i].Doc]
+				if gotGlobal != wantAll[i].DocID || math.Abs(got[i].Score-float64(wantAll[i].Score)) > 1e-4 {
+					t.Fatalf("query %q [%d:%d] rank %d: got (g=%d sc=%.6f) want (g=%d sc=%.6f)",
+						expr, win.off, win.lim, i, gotGlobal, got[i].Score, wantAll[i].DocID, wantAll[i].Score)
+				}
+			}
+		}
+	}
+
+	// Nil shard or phrase query fails closed (handled=false).
+	var qOk, qPhrase pgfts.TSQuery
+	_ = pgfts.ToTSQueryInto(&qOk, pgfts.ConfigEnglish, "quantum & lattice")
+	_ = pgfts.ToTSQueryInto(&qPhrase, pgfts.ConfigEnglish, "quantum <-> lattice")
+	badShards := []*pgfts.BP128Index{shards[0], nil, shards[2]}
+	if _, handled, err := SearchDistributedBP128TopKInto(badShards, &qOk, 0, 10, dst[:0], sc); err != nil || handled {
+		t.Fatalf("expected fallback on nil shard, got handled=%v err=%v", handled, err)
+	}
+	if _, handled, err := SearchDistributedBP128TopKInto(shards, &qPhrase, 0, 10, dst[:0], sc); err != nil || handled {
+		t.Fatalf("expected fallback on phrase query, got handled=%v err=%v", handled, err)
+	}
+
+	// Warm zero-alloc gate.
+	dst = make([]tin.ShardHit, 0, 10)
+	run := func() {
+		var ok bool
+		var err error
+		dst, ok, err = SearchDistributedBP128TopKInto(shards, &qOk, 0, 10, dst, sc)
+		if err != nil || !ok {
+			t.Fatalf("warm distributed BP128 failed: ok=%v err=%v", ok, err)
+		}
+	}
+	for range 4 {
+		run()
+	}
+	if allocs := testing.AllocsPerRun(50, run); allocs != 0 {
+		t.Fatalf("SearchDistributedBP128TopKInto warm allocs=%v, want 0", allocs)
+	}
+}
+
+func BenchmarkSearchDistributedBP128TopK(b *testing.B) {
+	vocab := []string{
+		"quantum", "lattice", "storage", "columnar", "durable", "raft",
+		"consensus", "vector", "search", "posting", "bitmap", "index",
+	}
+	const numShards = 4
+	const totalDocs = 2000
+	shardBuilders := make([]*pgfts.BP128Builder, numShards)
+	for s := range numShards {
+		shardBuilders[s] = pgfts.NewBP128Builder(pgfts.ConfigEnglish)
+	}
+	for i := range totalDocs {
+		body := fmt.Sprintf("%s %s %s doc %d", vocab[(i*3)%len(vocab)], vocab[(i*5+1)%len(vocab)], vocab[(i*7+2)%len(vocab)], i)
+		if i%11 == 0 {
+			body += " quantum quantum lattice"
+		}
+		shardBuilders[i%numShards].AddDocBytes([]byte(body))
+	}
+	shards := make([]*pgfts.BP128Index, numShards)
+	for s := range numShards {
+		shards[s] = shardBuilders[s].Build()
+	}
+	var q pgfts.TSQuery
+	_ = pgfts.ToTSQueryInto(&q, pgfts.ConfigEnglish, "quantum & lattice")
+	sc := acquireBP128MergeScratch(numShards)
+	defer releaseBP128MergeScratch(sc)
+	dst := make([]tin.ShardHit, 0, 10)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		var ok bool
+		var err error
+		dst, ok, err = SearchDistributedBP128TopKInto(shards, &q, 0, 10, dst, sc)
+		if err != nil || !ok {
+			b.Fatalf("ok=%v err=%v", ok, err)
+		}
+	}
+}

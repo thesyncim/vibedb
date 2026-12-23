@@ -74,12 +74,13 @@ type BP128Index struct {
 	postings      []byte       // concatenated BP128 blocks
 }
 
-// BP128Builder collects documents via AddTSVector and seals them into an
-// immutable, 100% noscan BP128Index.
+// BP128Builder collects documents via AddTSVector or AddDocBytes and seals them
+// into an immutable, 100% noscan BP128Index.
 type BP128Builder struct {
 	cfg     Config
 	docLens []uint32
 	terms   map[string][]bp128Posting
+	scratch TSVector
 }
 
 type bp128Posting struct {
@@ -87,15 +88,59 @@ type bp128Posting struct {
 	tf    uint32
 }
 
-// BP128Scratch holds reusable query state so SearchBM25Into executes with
-// 0 B/op, 0 allocs/op warm.
+// BP128GlobalParams supplies exact cluster-wide statistics for distributed
+// Okapi BM25 scoring across multiple shard BP128Index instances.
+// Callers may supply either sorted parallel Terms/TermDFs slices (zero-alloc,
+// closure-free) or a TermDF callback.
+type BP128GlobalParams struct {
+	TotalDocs uint64
+	AvgDocLen float64
+	Terms     [][]byte
+	TermDFs   []uint64
+	TermDF    func(term []byte) uint64
+}
+
+func (g *BP128GlobalParams) lookupDF(term []byte) uint64 {
+	if g.TermDF != nil {
+		return g.TermDF(term)
+	}
+	if len(g.Terms) > 0 && len(g.Terms) == len(g.TermDFs) {
+		lo, hi := 0, len(g.Terms)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			c := bytes.Compare(term, g.Terms[mid])
+			if c > 0 {
+				lo = mid + 1
+			} else if c < 0 {
+				hi = mid
+			} else {
+				return g.TermDFs[mid]
+			}
+		}
+		return 0
+	}
+	return 0
+}
+
+// BP128ShardStats captures one shard's exact Phase-1 statistics for a query so
+// a coordinator can merge cluster-wide DocCount, AvgDocLen, and per-term DF.
+type BP128ShardStats struct {
+	DocCount    uint64
+	TotalDocLen uint64
+	Terms       [][]byte
+	TermDFs     []uint64
+}
+
+// BP128Scratch holds reusable query state so SearchBM25Into,
+// SearchBM25ExactInto, and SearchBM25GlobalInto execute with 0 B/op, 0 allocs/op warm.
 type BP128Scratch struct {
-	docBuf  [bp128BlockDocs]uint32
-	tfBuf   [bp128BlockDocs]uint32
-	cursors []bp128Cursor
-	terms   []int
-	topIDs  []uint32
-	topSc   []float32
+	docBuf   [bp128BlockDocs]uint32
+	tfBuf    [bp128BlockDocs]uint32
+	cursors  []bp128Cursor
+	terms    []int
+	nodeTerm []int // maps TSQuery node index -> cursor index (-1 if none)
+	topIDs   []uint32
+	topSc    []float32
 }
 
 type bp128Cursor struct {
@@ -109,6 +154,7 @@ type bp128Cursor struct {
 	curDoc     uint32
 	curTF      uint32
 	blockMax   float64
+	positive   bool
 	exhausted  bool
 	docs       [bp128BlockDocs]uint32
 	tfs        [bp128BlockDocs]uint32
@@ -120,6 +166,13 @@ func NewBP128Builder(cfg Config) *BP128Builder {
 		cfg:   cfg,
 		terms: make(map[string][]bp128Posting),
 	}
+}
+
+// AddDocBytes tokenizes raw text under the builder's Config using reusable
+// scratch storage and appends it as the next sequential DocID.
+func (b *BP128Builder) AddDocBytes(raw []byte) uint32 {
+	ToTSVectorBytesInto(&b.scratch, b.cfg, raw)
+	return b.AddTSVector(&b.scratch)
 }
 
 // AddTSVector appends doc v as the next sequential DocID (0, 1, 2, ...).
@@ -257,6 +310,144 @@ func (idx *BP128Index) NumDocs() int { return idx.numDocs }
 
 // NumTerms returns the number of distinct indexed lexemes.
 func (idx *BP128Index) NumTerms() int { return len(idx.termDF) }
+
+// Config returns the text-search analyzer configuration used to build idx.
+func (idx *BP128Index) Config() Config { return idx.cfg }
+
+// TotalDocLen returns the sum of document lengths across all indexed docs.
+func (idx *BP128Index) TotalDocLen() uint64 { return idx.totalDocLen }
+
+// AvgDocLen returns the mean document length across all indexed docs.
+func (idx *BP128Index) AvgDocLen() float64 { return idx.avgDocLen }
+
+// DocLen returns the stored token count for docID, or 0 if out of range.
+func (idx *BP128Index) DocLen(docID uint32) uint32 {
+	if idx == nil || int(docID) >= len(idx.docLens) {
+		return 0
+	}
+	return idx.docLens[docID]
+}
+
+// TermDF returns the exact document frequency of term in idx (0 if absent).
+func (idx *BP128Index) TermDF(term []byte) uint32 {
+	if idx == nil || len(term) == 0 {
+		return 0
+	}
+	ti := idx.findTerm(term)
+	if ti < 0 {
+		return 0
+	}
+	return idx.termDF[ti]
+}
+
+// TermBytes returns the slice backing term index ti (read-only).
+func (idx *BP128Index) termBytes(ti int) []byte {
+	return idx.termData[idx.termOffs[ti]:idx.termOffs[ti+1]]
+}
+
+// MarshalSize returns the exact byte length produced by MarshalAppend.
+func (idx *BP128Index) MarshalSize() int {
+	numTerms := len(idx.termDF)
+	numBlocks := len(idx.blockMeta)
+	return bp128HdrLen +
+		idx.numDocs*4 +
+		(numTerms+1)*4 +
+		len(idx.termData) +
+		(numTerms+1)*4 +
+		numTerms*4 +
+		numBlocks*16 +
+		len(idx.postings)
+}
+
+// CollectQueryTermsInto appends the sorted, deduplicated unique term strings
+// referenced by positive (non-negated) unweighted non-prefix lexemes of q.
+// Returns ok=false if q contains phrases, prefixes, or weight filters.
+func SupportsExactBP128Query(q *TSQuery) bool {
+	if q == nil || q.Empty() || int(q.Root) >= len(q.Nodes) {
+		return false
+	}
+	return supportsExactBP128Node(q, q.Root, false)
+}
+
+func supportsExactBP128Node(q *TSQuery, nodeIdx int32, negated bool) bool {
+	if nodeIdx < 0 || int(nodeIdx) >= len(q.Nodes) {
+		return false
+	}
+	n := q.Nodes[nodeIdx]
+	switch n.Op {
+	case OpLexeme:
+		return !n.Prefix && n.WeightMask == 0
+	case OpNot:
+		return supportsExactBP128Node(q, n.Left, !negated)
+	case OpAnd, OpOr:
+		return supportsExactBP128Node(q, n.Left, negated) &&
+			supportsExactBP128Node(q, n.Right, negated)
+	default:
+		// OpPhrase or unknown ops fall back cleanly.
+		return false
+	}
+}
+
+func isPureDisjunctiveBP128Node(q *TSQuery, nodeIdx int32) bool {
+	n := q.Nodes[nodeIdx]
+	switch n.Op {
+	case OpLexeme:
+		return !n.Prefix && n.WeightMask == 0
+	case OpOr:
+		return isPureDisjunctiveBP128Node(q, n.Left) && isPureDisjunctiveBP128Node(q, n.Right)
+	default:
+		return false
+	}
+}
+
+// ShardStatsInto populates dst with idx's exact Phase-1 document count, total
+// document length, and per-term document frequencies for every positive lexeme
+// in q. Returns ok=false when q is unsupported for exact BP128 scoring.
+func (idx *BP128Index) ShardStatsInto(q *TSQuery, dst *BP128ShardStats) bool {
+	if idx == nil || dst == nil || !SupportsExactBP128Query(q) {
+		return false
+	}
+	dst.DocCount = uint64(idx.numDocs)
+	dst.TotalDocLen = idx.totalDocLen
+	dst.Terms = dst.Terms[:0]
+	dst.TermDFs = dst.TermDFs[:0]
+	collectUniqueQueryLexemes(q, q.Root, &dst.Terms)
+	slices.SortFunc(dst.Terms, bytes.Compare)
+	u := 0
+	for _, term := range dst.Terms {
+		if u == 0 || !bytes.Equal(dst.Terms[u-1], term) {
+			dst.Terms[u] = term
+			u++
+		}
+	}
+	dst.Terms = dst.Terms[:u]
+	if cap(dst.TermDFs) < u {
+		dst.TermDFs = make([]uint64, u)
+	} else {
+		dst.TermDFs = dst.TermDFs[:u]
+	}
+	for i, term := range dst.Terms {
+		if ti := idx.findTerm(term); ti >= 0 {
+			dst.TermDFs[i] = uint64(idx.termDF[ti])
+		} else {
+			dst.TermDFs[i] = 0
+		}
+	}
+	return true
+}
+
+func collectUniqueQueryLexemes(q *TSQuery, nodeIdx int32, out *[][]byte) {
+	n := q.Nodes[nodeIdx]
+	switch n.Op {
+	case OpLexeme:
+		*out = append(*out, q.Arena[n.LexOff:n.LexOff+n.LexLen])
+	case OpNot:
+		collectUniqueQueryLexemes(q, n.Left, out)
+	case OpAnd, OpOr:
+		collectUniqueQueryLexemes(q, n.Left, out)
+		collectUniqueQueryLexemes(q, n.Right, out)
+	}
+}
 
 // TotalPostings returns the total number of (docID, tf) postings stored.
 func (idx *BP128Index) TotalPostings() int {
@@ -486,6 +677,271 @@ func (idx *BP128Index) SearchBM25Into(q *TSQuery, k int, dst []BM25Hit, sc *BP12
 		}
 	}
 	return dst, nil
+}
+
+// SearchBM25ExactInto evaluates an exact PostgreSQL boolean TSQuery
+// (OpLexeme, OpAnd, OpOr, OpNot — no phrases, prefixes, or weights) against idx
+// and returns the top-k matching documents scored by exact Okapi BM25 over
+// positive matching terms. Returns handled=false for unsupported query shapes
+// so callers fall back cleanly to pgfts.Match or tin.
+func (idx *BP128Index) SearchBM25ExactInto(q *TSQuery, k int, dst []BM25Hit, sc *BP128Scratch) ([]BM25Hit, bool, error) {
+	return idx.searchBM25ExactInternal(q, k, nil, dst, sc)
+}
+
+// SearchBM25GlobalInto evaluates an exact boolean TSQuery using exact
+// cluster-wide global BM25 statistics (global.TotalDocs, global.AvgDocLen, and
+// global.TermDF) with exact Block-Max WAND pruning. Returns handled=false for
+// unsupported query shapes. Warm calls execute with 0 B/op, 0 allocs/op.
+func (idx *BP128Index) SearchBM25GlobalInto(q *TSQuery, k int, global *BP128GlobalParams, dst []BM25Hit, sc *BP128Scratch) ([]BM25Hit, bool, error) {
+	if global == nil || global.TotalDocs == 0 {
+		return dst[:0], true, nil
+	}
+	return idx.searchBM25ExactInternal(q, k, global, dst, sc)
+}
+
+func (idx *BP128Index) searchBM25ExactInternal(q *TSQuery, k int, global *BP128GlobalParams, dst []BM25Hit, sc *BP128Scratch) ([]BM25Hit, bool, error) {
+	if idx == nil {
+		return dst[:0], false, nil
+	}
+	if q == nil || q.Empty() || k <= 0 || idx.numDocs == 0 {
+		return dst[:0], true, nil
+	}
+	if !SupportsExactBP128Query(q) {
+		return dst[:0], false, nil
+	}
+	// Pure disjunctive OR queries run the fastest WAND loop directly.
+	if global == nil && isPureDisjunctiveBP128Node(q, q.Root) {
+		hits, err := idx.SearchBM25Into(q, k, dst, sc)
+		return hits, true, err
+	}
+	if sc == nil {
+		var local BP128Scratch
+		sc = &local
+	}
+	nNodes := len(q.Nodes)
+	if cap(sc.nodeTerm) < nNodes {
+		sc.nodeTerm = make([]int, nNodes)
+	} else {
+		sc.nodeTerm = sc.nodeTerm[:nNodes]
+	}
+	for i := range sc.nodeTerm {
+		sc.nodeTerm[i] = -1
+	}
+	if cap(sc.cursors) < nNodes {
+		sc.cursors = make([]bp128Cursor, nNodes)
+	} else {
+		sc.cursors = sc.cursors[:0]
+	}
+	totalDocs := float64(idx.numDocs)
+	avgDocLen := idx.avgDocLen
+	if global != nil {
+		totalDocs = float64(global.TotalDocs)
+		avgDocLen = global.AvgDocLen
+	}
+	active := 0
+	var bind func(nodeIdx int32, negated bool)
+	bind = func(nodeIdx int32, negated bool) {
+		n := q.Nodes[nodeIdx]
+		switch n.Op {
+		case OpLexeme:
+			lex := q.Arena[n.LexOff : n.LexOff+n.LexLen]
+			ti := idx.findTerm(lex)
+			if ti < 0 {
+				sc.nodeTerm[nodeIdx] = -1
+				return
+			}
+			// Reuse an existing cursor for the same termIdx if already bound.
+			for ci := range active {
+				if sc.cursors[ci].termIdx == ti {
+					if !negated {
+						sc.cursors[ci].positive = true
+					}
+					sc.nodeTerm[nodeIdx] = ci
+					return
+				}
+			}
+			bs := int(idx.termBlockOffs[ti])
+			be := int(idx.termBlockOffs[ti+1])
+			if bs >= be {
+				sc.nodeTerm[nodeIdx] = -1
+				return
+			}
+			df := float64(idx.termDF[ti])
+			if global != nil && (global.TermDF != nil || len(global.Terms) > 0) {
+				df = float64(global.lookupDF(lex))
+			}
+			idf := 0.0
+			if df > 0 && totalDocs > 0 {
+				idf = math.Log1p((totalDocs - df + 0.5) / (df + 0.5))
+				if idf < 0 {
+					idf = 0
+				}
+			}
+			if active == len(sc.cursors) {
+				sc.cursors = sc.cursors[:active+1]
+			}
+			c := &sc.cursors[active]
+			c.termIdx = ti
+			c.idf = idf
+			c.blockStart = bs
+			c.blockEnd = be
+			c.positive = !negated
+			c.exhausted = false
+			idx.loadBlock(c, bs)
+			if avgDocLen != idx.avgDocLen {
+				blk := idx.blockMeta[bs]
+				c.blockMax = bm25Score(c.idf, uint32(blk.maxTF), uint32(blk.minDocLen), avgDocLen)
+			}
+			sc.nodeTerm[nodeIdx] = active
+			active++
+		case OpNot:
+			bind(n.Left, !negated)
+		case OpAnd, OpOr:
+			bind(n.Left, negated)
+			bind(n.Right, negated)
+		}
+	}
+	bind(q.Root, false)
+	cursors := sc.cursors[:active]
+
+	// Determine whether the query can match any document without a positive cursor
+	// (e.g. `!missing`). Refuse top-K global scan if root matches empty set of cursors.
+	if !bp128HasMatchableDoc(q, q.Root, sc.nodeTerm) {
+		return dst[:0], true, nil
+	}
+	// If root can match a doc with NO positive terms (e.g. pure negation `!foo`),
+	// decline cleanly to fallback so caller preserves full document set semantics.
+	if !bp128RequiresPositiveMatch(q, q.Root, false) {
+		return dst[:0], false, nil
+	}
+
+	if cap(dst) < k {
+		dst = make([]BM25Hit, 0, k)
+	} else {
+		dst = dst[:0]
+	}
+	threshold := 0.0
+	for {
+		minDoc := uint32(math.MaxUint32)
+		totalMax := 0.0
+		livePos := 0
+		for i := range cursors {
+			c := &cursors[i]
+			if c.exhausted || !c.positive {
+				continue
+			}
+			livePos++
+			if c.curDoc < minDoc {
+				minDoc = c.curDoc
+			}
+			totalMax += c.blockMax
+		}
+		if livePos == 0 || (len(dst) == k && totalMax <= threshold) {
+			break
+		}
+		// Advance any negated cursors up to minDoc so exact AST eval sees their state.
+		for i := range cursors {
+			c := &cursors[i]
+			if !c.positive && !c.exhausted && c.curDoc < minDoc {
+				idx.advanceCursorWithAvg(c, minDoc, avgDocLen)
+			}
+		}
+		matched := evalBP128Node(q, q.Root, sc.nodeTerm, cursors, minDoc)
+		docScore := 0.0
+		if matched {
+			dl := idx.docLens[minDoc]
+			for i := range cursors {
+				c := &cursors[i]
+				if c.positive && !c.exhausted && c.curDoc == minDoc {
+					docScore += bm25Score(c.idf, c.curTF, dl, avgDocLen)
+				}
+			}
+			if len(dst) < k || docScore > threshold {
+				dst, threshold = insertBM25Hit(dst, k, minDoc, float32(docScore))
+			}
+		}
+		// Advance all positive cursors sitting on minDoc.
+		for i := range cursors {
+			c := &cursors[i]
+			if c.positive && !c.exhausted && c.curDoc == minDoc {
+				idx.advanceCursorWithAvg(c, minDoc+1, avgDocLen)
+			}
+		}
+	}
+	return dst, true, nil
+}
+
+func (idx *BP128Index) advanceCursorWithAvg(c *bp128Cursor, target uint32, avgDocLen float64) {
+	if c.exhausted || c.curDoc >= target {
+		return
+	}
+	oldBlock := c.blockIdx
+	idx.advanceCursor(c, target)
+	if !c.exhausted && c.blockIdx != oldBlock && avgDocLen != idx.avgDocLen {
+		blk := idx.blockMeta[c.blockIdx]
+		c.blockMax = bm25Score(c.idf, uint32(blk.maxTF), uint32(blk.minDocLen), avgDocLen)
+	}
+}
+
+func bp128HasMatchableDoc(q *TSQuery, nodeIdx int32, nodeTerm []int) bool {
+	n := q.Nodes[nodeIdx]
+	switch n.Op {
+	case OpLexeme:
+		return nodeTerm[nodeIdx] >= 0
+	case OpNot:
+		return true
+	case OpAnd:
+		return bp128HasMatchableDoc(q, n.Left, nodeTerm) && bp128HasMatchableDoc(q, n.Right, nodeTerm)
+	case OpOr:
+		return bp128HasMatchableDoc(q, n.Left, nodeTerm) || bp128HasMatchableDoc(q, n.Right, nodeTerm)
+	default:
+		return false
+	}
+}
+
+func bp128RequiresPositiveMatch(q *TSQuery, nodeIdx int32, negated bool) bool {
+	n := q.Nodes[nodeIdx]
+	switch n.Op {
+	case OpLexeme:
+		return !negated
+	case OpNot:
+		return bp128RequiresPositiveMatch(q, n.Left, !negated)
+	case OpAnd:
+		if negated {
+			return bp128RequiresPositiveMatch(q, n.Left, true) && bp128RequiresPositiveMatch(q, n.Right, true)
+		}
+		return bp128RequiresPositiveMatch(q, n.Left, false) || bp128RequiresPositiveMatch(q, n.Right, false)
+	case OpOr:
+		if negated {
+			return bp128RequiresPositiveMatch(q, n.Left, true) || bp128RequiresPositiveMatch(q, n.Right, true)
+		}
+		return bp128RequiresPositiveMatch(q, n.Left, false) && bp128RequiresPositiveMatch(q, n.Right, false)
+	default:
+		return false
+	}
+}
+
+func evalBP128Node(q *TSQuery, nodeIdx int32, nodeTerm []int, cursors []bp128Cursor, docID uint32) bool {
+	n := q.Nodes[nodeIdx]
+	switch n.Op {
+	case OpLexeme:
+		ci := nodeTerm[nodeIdx]
+		if ci < 0 {
+			return false
+		}
+		c := &cursors[ci]
+		return !c.exhausted && c.curDoc == docID
+	case OpNot:
+		return !evalBP128Node(q, n.Left, nodeTerm, cursors, docID)
+	case OpAnd:
+		return evalBP128Node(q, n.Left, nodeTerm, cursors, docID) &&
+			evalBP128Node(q, n.Right, nodeTerm, cursors, docID)
+	case OpOr:
+		return evalBP128Node(q, n.Left, nodeTerm, cursors, docID) ||
+			evalBP128Node(q, n.Right, nodeTerm, cursors, docID)
+	default:
+		return false
+	}
 }
 
 func collectBM25Terms(idx *BP128Index, q *TSQuery, nodeIdx int32, out *[]int) {
@@ -745,7 +1201,8 @@ func UnmarshalBP128Index(src []byte) (*BP128Index, error) {
 	postingsLen := int(binary.LittleEndian.Uint32(src[24:28]))
 	totalDocLen := uint64(binary.LittleEndian.Uint32(src[28:32]))
 	wantCRC := binary.LittleEndian.Uint32(src[32:36])
-	if numDocs < 0 || numTerms < 0 || numBlocks < 0 || termDataLen < 0 || postingsLen < 0 {
+	if numDocs < 0 || numTerms < 0 || numBlocks < 0 || termDataLen < 0 || postingsLen < 0 ||
+		uint64(numTerms) >= math.MaxUint32 {
 		return nil, ErrBP128Corrupt
 	}
 	payloadLen := uint64(numDocs)*4 +
