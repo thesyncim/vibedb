@@ -414,7 +414,7 @@ func signedComponentsInto(
 					}
 				} else {
 					if fixedCap {
-						if deg := delta.liveOutDeg[u]; deg > uint64(cap(scratch.edgeBuf)) {
+						if deg := delta.liveOutDeg.get(u); deg > uint64(cap(scratch.edgeBuf)) {
 							scratch.clearBuckets()
 							scratch.pendingNeg = pendingNeg[:0]
 							return SignedResult{}, fmt.Errorf("%w: node %d out-degree %d exceeds edge buffer capacity %d",

@@ -9,10 +9,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"runtime"
 	"runtime/trace"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/hlc"
@@ -1044,7 +1046,8 @@ type Owner struct {
 	inboundDropped atomic.Uint64
 
 	mu                    sync.Mutex
-	publishMu             sync.RWMutex
+	_                     [64]byte
+	publishGate           [publishGateShards]publishGateShard
 	ingressItems          atomic.Int64
 	ingressBytes          atomic.Int64
 	pendingProposalItems  int
@@ -4618,7 +4621,6 @@ func (owner *Owner) stop(cause error) error {
 	// callbacks resolve queued proposals and terminate admitted attempts that
 	// can no longer apply locally before Done becomes observable.
 	cause = errors.Join(cause, owner.host.Close())
-	owner.publishMu.Lock()
 	owner.mu.Lock()
 	if owner.state != ownerClosed {
 		owner.state = ownerClosed
@@ -4627,7 +4629,9 @@ func (owner *Owner) stop(cause error) error {
 		close(owner.done)
 	}
 	owner.mu.Unlock()
-	owner.publishMu.Unlock()
+	// Mark every publish stripe closed and wait for in-flight non-blocking
+	// enqueues to exit before draining owner.ingress.
+	owner.closePublishGate()
 	closedErr := ownerReply{err: errors.Join(ErrOwnerClosed, cause)}
 	for key, delivery := range owner.pendingReads {
 		delete(owner.pendingReads, key)
@@ -5293,6 +5297,68 @@ func (owner *Owner) releasePendingRead(bytes int64) {
 	owner.pendingReadItems.Add(-1)
 }
 
+const (
+	publishGateShards = 16
+	publishClosedBit  = uint64(1) << 63
+)
+
+// publishGateShard tracks in-flight Owner.publish calls on one cache-line-
+// padded stripe so concurrent producers never contend on a shared RWMutex.
+type publishGateShard struct {
+	state atomic.Uint64
+	_     [120]byte
+}
+
+func (owner *Owner) publishShard(request *ownerRequest) *publishGateShard {
+	h := uint64(request.kind)*0x9e3779b97f4a7c15 ^
+		uint64(request.group.GroupID[0])<<8 ^
+		uint64(request.group.GroupID[15]) ^
+		uint64(request.targetMember)*0xbf58476d1ce4e5b9 ^
+		uint64(request.bytes)*0x94d049bb133111eb
+	if request.reply != nil {
+		h ^= uint64(uintptr(unsafe.Pointer(request.reply))) >> 4
+	} else if request.read.delivery != nil {
+		h ^= uint64(uintptr(unsafe.Pointer(request.read.delivery))) >> 4
+	} else if request.delivery != nil {
+		h ^= uint64(uintptr(unsafe.Pointer(request.delivery))) >> 4
+	}
+	return &owner.publishGate[h&(publishGateShards-1)]
+}
+
+func (owner *Owner) enterPublish(shard *publishGateShard) bool {
+	for {
+		v := shard.state.Load()
+		if v&publishClosedBit != 0 {
+			return false
+		}
+		if shard.state.CompareAndSwap(v, v+1) {
+			return true
+		}
+	}
+}
+
+func (owner *Owner) leavePublish(shard *publishGateShard) {
+	shard.state.Add(^uint64(0))
+}
+
+func (owner *Owner) closePublishGate() {
+	for i := range owner.publishGate {
+		owner.publishGate[i].state.Or(publishClosedBit)
+	}
+	for i := range owner.publishGate {
+		for owner.publishGate[i].state.Load()&^publishClosedBit != 0 {
+			runtime.Gosched()
+		}
+	}
+}
+
+func (owner *Owner) closedError() error {
+	owner.mu.Lock()
+	failure := owner.failure
+	owner.mu.Unlock()
+	return errors.Join(ErrOwnerClosed, failure)
+}
+
 func bestEffortIngressLimit(limit int64) int64 {
 	if limit <= 1 {
 		return limit
@@ -5318,20 +5384,23 @@ func (owner *Owner) publish(request ownerRequest) error {
 		itemLimit = bestEffortIngressLimit(itemLimit)
 		byteLimit = bestEffortIngressLimit(byteLimit)
 	}
-	owner.publishMu.RLock()
+	shard := owner.publishShard(&request)
+	if !owner.enterPublish(shard) {
+		return owner.closedError()
+	}
 	if owner.stateAtomic.Load() != uint32(ownerRunning) {
 		owner.mu.Lock()
 		running := owner.state == ownerRunning
 		failure := owner.failure
 		owner.mu.Unlock()
 		if !running {
-			owner.publishMu.RUnlock()
+			owner.leavePublish(shard)
 			return errors.Join(ErrOwnerClosed, failure)
 		}
 	}
 	if owner.ingressItems.Add(1) > itemLimit {
 		owner.ingressItems.Add(-1)
-		owner.publishMu.RUnlock()
+		owner.leavePublish(shard)
 		return ErrIngressFull
 	}
 	if bytes > 0 {
@@ -5339,7 +5408,7 @@ func (owner *Owner) publish(request ownerRequest) error {
 			cur := owner.ingressBytes.Load()
 			if cur >= byteLimit || bytes > byteLimit-cur {
 				owner.ingressItems.Add(-1)
-				owner.publishMu.RUnlock()
+				owner.leavePublish(shard)
 				return ErrIngressFull
 			}
 			if owner.ingressBytes.CompareAndSwap(cur, cur+bytes) {
@@ -5355,7 +5424,7 @@ func (owner *Owner) publish(request ownerRequest) error {
 					owner.ingressBytes.Add(-bytes)
 				}
 				owner.ingressItems.Add(-1)
-				owner.publishMu.RUnlock()
+				owner.leavePublish(shard)
 				return ErrIngressFull
 			}
 			if owner.readAdmissionSequence.CompareAndSwap(cur, cur+1) {
@@ -5366,14 +5435,14 @@ func (owner *Owner) publish(request ownerRequest) error {
 	}
 	select {
 	case owner.ingress <- request:
-		owner.publishMu.RUnlock()
+		owner.leavePublish(shard)
 		return nil
 	default:
 		if bytes > 0 {
 			owner.ingressBytes.Add(-bytes)
 		}
 		owner.ingressItems.Add(-1)
-		owner.publishMu.RUnlock()
+		owner.leavePublish(shard)
 		return errors.Join(ErrInvalidOwner, ErrIngressFull)
 	}
 }

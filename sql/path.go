@@ -111,6 +111,49 @@ func (p *PathExpr) AppendPointer(dst []byte) []byte {
 	return dst
 }
 
+// IsPointer reports whether AppendPointer would write pointer.
+func (p *PathExpr) IsPointer(pointer string) bool {
+	if p == nil {
+		return pointer == ""
+	}
+	next := func(c byte) bool {
+		if pointer == "" || pointer[0] != c {
+			return false
+		}
+		pointer = pointer[1:]
+		return true
+	}
+	for i := range p.Segments {
+		if !next('/') {
+			return false
+		}
+		segment := &p.Segments[i]
+		if segment.IsIndex {
+			token, _, _ := strings.Cut(pointer, "/")
+			if index, err := strconv.Atoi(token); err != nil || index != segment.Index {
+				return false
+			}
+			pointer = pointer[len(token):]
+			continue
+		}
+		for j := 0; j < len(segment.Key); j++ {
+			ok := false
+			switch c := segment.Key[j]; c {
+			case '~':
+				ok = next('~') && next('0')
+			case '/':
+				ok = next('~') && next('1')
+			default:
+				ok = next(c)
+			}
+			if !ok {
+				return false
+			}
+		}
+	}
+	return pointer == ""
+}
+
 // needsPointer reports whether segs can only be spelled as a JSON Pointer.
 //
 // An array index forces one because the dotted language has no subscript. A key

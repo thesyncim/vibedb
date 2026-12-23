@@ -517,6 +517,7 @@ type database struct {
 	tables           map[string]*table
 	propertyGraphs   map[string]*propertyGraph
 	seqMu            sync.RWMutex
+	seqSnap          atomic.Pointer[map[string]*sequence.Sequence]
 	seqPersistMu     sync.Mutex
 	sequences        map[string]*sequence.Sequence
 	seqPersisted     map[string]seqStateEntry
@@ -1075,6 +1076,7 @@ func openDatabaseWithShardStorePolicy(
 	if err := d.loadSequenceCatalog(); err != nil {
 		return nil, err
 	}
+	d.publishSequencesLocked()
 	if err := d.validatePropertyGraphCatalog(); err != nil {
 		return nil, err
 	}

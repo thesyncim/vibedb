@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/filterset"
 )
@@ -69,12 +70,73 @@ type Layered struct {
 	memo    dfMemo
 }
 
-// dfMemo caches |dead ∩ base.postings(t)| per term for one build. A derived
-// build inherits its parent's exact entries marked stale and advances each
-// on first touch by probing only its own newly dead ordinals.
+// dfMemo caches |dead ∩ base.postings(t)| per term for one build. Readers take
+// the wait-free atomic snapshot (pointer-free noscan open-addressed table) with
+// zero RWMutex contention; writers update under mu and publish a new snapshot.
 type dfMemo struct {
-	mu sync.RWMutex
-	m  map[uint64]dfEntry
+	snap atomic.Pointer[dfMemoSnap]
+	mu   sync.RWMutex
+	m    map[uint64]dfEntry
+}
+
+// dfMemoSnap is an immutable pointer-free open-addressed hash table over cached
+// exact df entries. Only non-stale entries are stored in the snapshot so a
+// lookup hit returns immediately without touching mu.
+type dfMemoSnap struct {
+	slots []dfMemoSlot
+	mask  uint64
+}
+
+type dfMemoSlot struct {
+	key  uint64
+	dead uint32
+	used uint32
+}
+
+func (s *dfMemoSnap) lookup(term uint64) (uint32, bool) {
+	if s == nil || len(s.slots) == 0 {
+		return 0, false
+	}
+	idx := (term * 0x9e3779b97f4a7c15) >> 32
+	for {
+		sl := s.slots[idx&s.mask]
+		if sl.used == 0 {
+			return 0, false
+		}
+		if sl.key == term {
+			return sl.dead, true
+		}
+		idx++
+	}
+}
+
+func buildDFMemoSnap(m map[uint64]dfEntry) *dfMemoSnap {
+	exact := 0
+	for _, e := range m {
+		if !e.stale {
+			exact++
+		}
+	}
+	if exact == 0 {
+		return nil
+	}
+	size := 16
+	for size < exact*2 {
+		size *= 2
+	}
+	slots := make([]dfMemoSlot, size)
+	mask := uint64(size - 1)
+	for term, e := range m {
+		if e.stale {
+			continue
+		}
+		idx := (term * 0x9e3779b97f4a7c15) >> 32
+		for slots[idx&mask].used != 0 {
+			idx++
+		}
+		slots[idx&mask] = dfMemoSlot{key: term, dead: e.dead, used: 1}
+	}
+	return &dfMemoSnap{slots: slots, mask: mask}
 }
 
 type dfEntry struct {
@@ -300,8 +362,12 @@ func (l *Layered) livePosted(term uint64, rs *SealedReadScratch) (bool, error) {
 	return n > 0, err
 }
 
-// deadHits returns |dead ∩ base.postings(term)| through the memo.
+// deadHits returns |dead ∩ base.postings(term)| through the wait-free memo
+// snapshot, falling back to mu only on a cold/stale miss.
 func (l *Layered) deadHits(term uint64, entry streamTermEntry, rs *SealedReadScratch) (int, error) {
+	if dead, ok := l.memo.snap.Load().lookup(term); ok {
+		return int(dead), nil
+	}
 	l.memo.mu.RLock()
 	e, ok := l.memo.m[term]
 	l.memo.mu.RUnlock()
@@ -325,6 +391,7 @@ func (l *Layered) deadHits(term uint64, entry streamTermEntry, rs *SealedReadScr
 		l.memo.m = make(map[uint64]dfEntry)
 	}
 	l.memo.m[term] = dfEntry{dead: uint32(hits)}
+	l.memo.snap.Store(buildDFMemoSnap(l.memo.m))
 	l.memo.mu.Unlock()
 	return hits, nil
 }
@@ -1199,8 +1266,16 @@ func (d *layeredDict) expandFuzzy(spell string, prefix, dist int) []uint64 {
 	if prefix > len(spell) {
 		prefix = len(spell)
 	}
+	var dpBuf [128]int
+	var prev, cur []int
 	need := len(spell) + 1
-	prev, cur := make([]int, need), make([]int, need)
+	if need*2 <= len(dpBuf) {
+		prev = dpBuf[:need]
+		cur = dpBuf[need : need*2]
+	} else {
+		prev = make([]int, need)
+		cur = make([]int, need)
+	}
 	spellPrefix := spell[:prefix]
 	return d.expand(func(sp []byte) bool {
 		if len(sp) < prefix || !equalBytesString(sp[:prefix], spellPrefix) {

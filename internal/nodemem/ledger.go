@@ -67,14 +67,70 @@ func (e *QueryShareError) Unwrap() error { return ErrQueryMemory }
 // SQLState classifies the refusal as out_of_memory.
 func (e *QueryShareError) SQLState() string { return SQLStateOutOfMemory }
 
-// Share is one named share of the plan. Charge and release are lock-free
-// atomic operations; hot counters are isolated on separate 128-byte cache
-// lines to eliminate false sharing on both x86-64 and arm64.
+const (
+	creditShards    = 16
+	creditShardMask = creditShards - 1
+	maxCreditBatch  = int64(4 << 20)
+)
+
+type shardToken struct {
+	idx uint8
+}
+
+var (
+	shardTokens = func() [registryShards]shardToken {
+		var t [registryShards]shardToken
+		for i := range t {
+			t[i].idx = uint8(i)
+		}
+		return t
+	}()
+	shardSeed atomic.Uint64
+	shardPool = sync.Pool{
+		New: func() any {
+			return &shardTokens[shardSeed.Add(1)&registryShardMask]
+		},
+	}
+)
+
+// pickShard returns a P-local shard hint in [0, registryShards) with zero
+// heap allocations and zero cross-core atomic contention on the warm path.
+func pickShard() uint8 {
+	tok := shardPool.Get().(*shardToken)
+	idx := tok.idx
+	shardPool.Put(tok)
+	return idx
+}
+
+// creditStripe is one 128-byte cache-line-isolated per-CPU-style credit bucket.
+// avail holds pre-reserved bytes already counted in Share.committed; active
+// holds live caller bytes charged through this stripe (direct + sum(active) == Used()).
+type creditStripe struct {
+	avail  atomic.Int64
+	active atomic.Int64
+	_      [112]byte
+}
+
+// Share is one named share of the plan. Charge and release use 16 cache-line-
+// isolated credit stripes with strict zero-overshoot accounting: committed
+// bounds direct + sum(active) + sum(avail) <= limit at all times (except
+// ReserveAtLeast minimum grants).
 type Share struct {
-	limit int64
-	_     [120]byte
-	used  atomic.Int64
-	_     [120]byte
+	limit        int64
+	cacheBatch   int64
+	cacheCeiling int64
+	contended    atomic.Bool
+	_            [103]byte
+
+	committed atomic.Int64
+	_         [120]byte
+
+	direct atomic.Int64
+	_      [120]byte
+
+	stripes [creditShards]creditStripe
+
+	drainMu sync.Mutex
 
 	refused atomic.Uint64
 	// overShareLogged is the excess grant last written to the log (see
@@ -154,6 +210,13 @@ func (s *Share) init(limit uint64) {
 		limit = math.MaxInt64
 	}
 	s.limit = int64(limit)
+	if s.limit >= creditShards*Quantum*4 {
+		batch := min(maxCreditBatch, (s.limit/(creditShards*4))&^quantumMask)
+		if batch >= Quantum {
+			s.cacheBatch = batch
+			s.cacheCeiling = s.limit - s.limit/4
+		}
+	}
 }
 
 // Limit is the share's size in bytes.
@@ -165,12 +228,26 @@ func (s *Share) Limit() int64 {
 }
 
 // Used is the bytes currently charged (enforced shares) or reported (gauge
-// shares).
+// shares). Pre-reserved stripe credits are excluded so Used reflects live
+// caller charges accurately.
 func (s *Share) Used() int64 {
 	if s == nil {
 		return 0
 	}
-	return s.used.Load()
+	if s.cacheBatch == 0 {
+		return s.direct.Load()
+	}
+	sum := s.direct.Load()
+	for i := range s.stripes {
+		sum += s.stripes[i].active.Load()
+	}
+	if sum <= 0 {
+		return 0
+	}
+	if c := s.committed.Load(); sum > c {
+		return c
+	}
+	return sum
 }
 
 // Refused counts refused reservations.
@@ -188,75 +265,194 @@ func (s *Share) OverShare() int64 {
 	if s == nil {
 		return 0
 	}
-	return max(s.used.Load()-s.limit, 0)
+	return max(s.Used()-s.limit, 0)
 }
 
-// tryCharge charges n bytes if the result stays within the limit. It is a
-// compare-and-swap loop, so the charge is never above the limit even
-// transiently. The uncontended single-CAS path stays small enough to inline.
+func (s *Share) drainCredits() int64 {
+	s.drainMu.Lock()
+	defer s.drainMu.Unlock()
+	var total int64
+	for i := range s.stripes {
+		st := &s.stripes[i]
+		if st.avail.Load() > 0 {
+			if got := st.avail.Swap(0); got > 0 {
+				s.committed.Add(-got)
+				total += got
+			}
+		}
+	}
+	return total
+}
+
+// tryCharge charges n bytes if the result stays within the limit.
 func (s *Share) tryCharge(n int64) bool {
 	if s == nil || n <= 0 {
 		return true
 	}
-	used := s.used.Load()
-	if n <= s.limit-used && s.used.CompareAndSwap(used, used+n) {
-		return true
+	if s.cacheBatch == 0 || n > s.cacheBatch {
+		return s.tryChargeDirect(n, true)
 	}
-	return s.tryChargeSlow(n)
+	var idx uint8
+	if s.contended.Load() {
+		idx = pickShard() & creditShardMask
+	}
+	return s.tryChargeStripe(n, idx, true)
 }
 
-func (s *Share) tryChargeSlow(n int64) bool {
-	limit := s.limit
-	used := s.used.Load()
-	for spins := 0; ; spins++ {
-		if n > limit-used {
-			s.refused.Add(1)
-			return false
-		}
-		if s.used.CompareAndSwap(used, used+n) {
-			return true
-		}
-		if spins >= 4 && spins&3 == 0 {
-			runtime.Gosched()
-		}
-		used = s.used.Load()
-	}
-}
-
-// tryChargeNoCount attempts to charge n bytes without bumping refused on
-// failure; used by TryReserveOrReclaim before trying reclamation.
 func (s *Share) tryChargeNoCount(n int64) bool {
 	if s == nil || n <= 0 {
 		return true
 	}
-	used := s.used.Load()
-	if n <= s.limit-used && s.used.CompareAndSwap(used, used+n) {
-		return true
+	if s.cacheBatch == 0 || n > s.cacheBatch {
+		return s.tryChargeDirect(n, false)
 	}
-	return s.tryChargeNoCountSlow(n)
+	var idx uint8
+	if s.contended.Load() {
+		idx = pickShard() & creditShardMask
+	}
+	return s.tryChargeStripe(n, idx, false)
 }
 
-func (s *Share) tryChargeNoCountSlow(n int64) bool {
+func (s *Share) tryChargeStripe(n int64, idx uint8, countRefused bool) bool {
+	if s == nil || n <= 0 {
+		return true
+	}
+	if s.cacheBatch == 0 || n > s.cacheBatch {
+		return s.tryChargeDirect(n, countRefused)
+	}
+	st := &s.stripes[idx]
+	for {
+		av := st.avail.Load()
+		if av < n {
+			break
+		}
+		if st.avail.CompareAndSwap(av, av-n) {
+			st.active.Add(n)
+			return true
+		}
+		if !s.contended.Load() {
+			s.contended.Store(true)
+		}
+	}
+	return s.tryChargeRefill(n, idx, countRefused)
+}
+
+func (s *Share) tryChargeRefill(n int64, idx uint8, countRefused bool) bool {
 	limit := s.limit
-	used := s.used.Load()
+	ceiling := s.cacheCeiling
+	batch := s.cacheBatch
+	drained := false
 	for spins := 0; ; spins++ {
-		if n > limit-used {
+		committed := s.committed.Load()
+		if n > limit-committed {
+			if !drained {
+				drained = true
+				s.drainCredits()
+				if n <= limit-s.committed.Load() {
+					continue
+				}
+			}
+			if countRefused {
+				s.refused.Add(1)
+			}
 			return false
 		}
-		if s.used.CompareAndSwap(used, used+n) {
+		grant := n
+		if committed < ceiling {
+			if want := min(batch, ceiling-committed); want > grant {
+				grant = want
+			}
+		}
+		if s.committed.CompareAndSwap(committed, committed+grant) {
+			st := &s.stripes[idx]
+			st.active.Add(n)
+			if extra := grant - n; extra > 0 {
+				st.avail.Add(extra)
+			}
+			return true
+		}
+		if spins == 0 && !s.contended.Load() {
+			s.contended.Store(true)
+		}
+		if spins >= 4 && spins&3 == 0 {
+			runtime.Gosched()
+		}
+	}
+}
+
+func (s *Share) tryChargeDirect(n int64, countRefused bool) bool {
+	limit := s.limit
+	committed := s.committed.Load()
+	if n <= limit-committed && s.committed.CompareAndSwap(committed, committed+n) {
+		s.direct.Add(n)
+		return true
+	}
+	if !s.contended.Load() {
+		s.contended.Store(true)
+	}
+	return s.tryChargeDirectSlow(n, countRefused)
+}
+
+func (s *Share) tryChargeDirectSlow(n int64, countRefused bool) bool {
+	limit := s.limit
+	drained := s.cacheBatch == 0
+	for spins := 0; ; spins++ {
+		committed := s.committed.Load()
+		if n > limit-committed {
+			if !drained {
+				drained = true
+				s.drainCredits()
+				if n <= limit-s.committed.Load() {
+					continue
+				}
+			}
+			if countRefused {
+				s.refused.Add(1)
+			}
+			return false
+		}
+		if s.committed.CompareAndSwap(committed, committed+n) {
+			s.direct.Add(n)
 			return true
 		}
 		if spins >= 4 && spins&3 == 0 {
 			runtime.Gosched()
 		}
-		used = s.used.Load()
 	}
 }
 
 func (s *Share) release(n int64) {
-	if s != nil && n > 0 {
-		s.used.Add(-n)
+	if s == nil || n <= 0 {
+		return
 	}
+	if s.cacheBatch == 0 || n > s.cacheBatch {
+		s.direct.Add(-n)
+		s.committed.Add(-n)
+		return
+	}
+	var idx uint8
+	if s.contended.Load() {
+		idx = pickShard() & creditShardMask
+	}
+	s.releaseStripe(n, idx)
+}
+
+func (s *Share) releaseStripe(n int64, idx uint8) {
+	if s == nil || n <= 0 {
+		return
+	}
+	if s.cacheBatch == 0 || n > s.cacheBatch {
+		s.direct.Add(-n)
+		s.committed.Add(-n)
+		return
+	}
+	st := &s.stripes[idx]
+	st.active.Add(-n)
+	if st.avail.Load() < s.cacheBatch {
+		st.avail.Add(n)
+		return
+	}
+	s.committed.Add(-n)
 }
 
 // ReserveAtLeast grants the largest amount in [minimum, want] that fits the
@@ -275,15 +471,22 @@ func (s *Share) ReserveAtLeast(want, minimum int64) (int64, error) {
 		return want, nil
 	}
 	limit := s.limit
+	drained := s.cacheBatch == 0
 	for {
-		used := s.used.Load()
-		grant := max(min(want, max(limit-used, 0)), minimum)
-		if !s.used.CompareAndSwap(used, used+grant) {
+		committed := s.committed.Load()
+		if !drained && limit-committed < want {
+			drained = true
+			s.drainCredits()
+			committed = s.committed.Load()
+		}
+		grant := max(min(want, max(limit-committed, 0)), minimum)
+		if !s.committed.CompareAndSwap(committed, committed+grant) {
 			continue
 		}
-		if over := used + grant - limit; over > 0 {
+		s.direct.Add(grant)
+		if over := committed + grant - limit; over > 0 {
 			s.refused.Add(1)
-			s.noteOverShare(over, used+grant)
+			s.noteOverShare(over, s.Used())
 		}
 		return grant, nil
 	}
@@ -337,7 +540,8 @@ func (s *Share) Release(n int64) {
 // Add adjusts a reported share's gauge. Reported shares never refuse.
 func (s *Share) Add(n int64) {
 	if s != nil {
-		s.used.Add(n)
+		s.direct.Add(n)
+		s.committed.Add(n)
 	}
 }
 
@@ -375,15 +579,12 @@ type Ledger struct {
 	sample func()
 
 	// regShards distributes large-statement register/unregister across
-	// independent mutexes. Lock ordering: shedMu -> regShards[0..15].mu.
+	// independent mutexes. Lock ordering: shedMu -> regShards[0..31].mu.
 	regShards [registryShards]registryShard
-
-	_         [120]byte
-	nextShard atomic.Uint64
-	_         [120]byte
 
 	pendingShed atomic.Int64
 	shedTarget  atomic.Int64
+	_           [112]byte
 
 	// shedMu serializes Observe pressure transitions and shed passes.
 	shedMu sync.Mutex
@@ -699,7 +900,7 @@ func (l *Ledger) register(r *Reservation) {
 	if r.shardAssigned {
 		idx = r.shard
 	} else {
-		idx = uint8(l.nextShard.Add(1) & registryShardMask)
+		idx = pickShard()
 		r.shard = idx
 		r.shardAssigned = true
 	}

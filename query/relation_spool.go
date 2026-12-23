@@ -119,10 +119,14 @@ func (s *relationSpool) reset() {
 		return
 	}
 	for i := range s.columns {
-		clear(s.columns[i])
-		s.columns[i] = s.columns[i][:0]
+		if len(s.columns[i]) != 0 {
+			clear(s.columns[i])
+			s.columns[i] = s.columns[i][:0]
+		}
 	}
-	clear(s.pairs.from)
+	if len(s.pairs.from) != 0 {
+		clear(s.pairs.from)
+	}
 	s.pairs = joinedPairs{from: s.pairs.from[:0]}
 	s.resetSlabs()
 	s.rows = 0
@@ -589,8 +593,10 @@ func (s *relationSpool) begin(rows, columns int, payload int64) error {
 		if cap(s.columns[i]) < rows {
 			s.columns[i] = make([]scalar, rows)
 		} else {
+			if len(s.columns[i]) != 0 {
+				clear(s.columns[i])
+			}
 			s.columns[i] = s.columns[i][:rows]
-			clear(s.columns[i])
 		}
 	}
 	need := int(payload)
@@ -626,8 +632,10 @@ func (s *relationSpool) beginGrow(rows, columns int) error {
 		if cap(s.columns[i]) < rows {
 			s.columns[i] = make([]scalar, rows)
 		} else {
+			if len(s.columns[i]) != 0 {
+				clear(s.columns[i])
+			}
 			s.columns[i] = s.columns[i][:rows]
-			clear(s.columns[i])
 		}
 	}
 	s.resetSlabs()
@@ -690,10 +698,14 @@ func (s *relationSpool) ownCellGrow(
 		return value, nil
 	case TypeString:
 		if !escapedKnown {
-			var err error
-			escaped, err = relationJSONStringEscapedCancelable(raw, cancel)
-			if err != nil {
-				return scalar{}, err
+			if cancel == nil {
+				escaped = bytes.IndexByte(raw, '\\') >= 0
+			} else {
+				var err error
+				escaped, err = relationJSONStringEscapedCancelable(raw, cancel)
+				if err != nil {
+					return scalar{}, err
+				}
 			}
 		}
 		if len(raw) >= 2 && !escaped {
@@ -834,6 +846,10 @@ func (s *relationSpool) appendOwnedBytesGrow(
 		return nil, cancellationError(cancel)
 	}
 	dst := s.allocGrow(len(src), frame)
+	if cancel == nil {
+		copy(dst, src)
+		return dst, nil
+	}
 	if err := copyBytesCancelable(dst, src, cancel); err != nil {
 		return nil, err
 	}
@@ -990,10 +1006,14 @@ func (s *relationSpool) ownCell(cell Cell, cancel *CancelFlag) (scalar, error) {
 		return value, nil
 	case TypeString:
 		if !escapedKnown {
-			var err error
-			escaped, err = relationJSONStringEscapedCancelable(raw, cancel)
-			if err != nil {
-				return scalar{}, err
+			if cancel == nil {
+				escaped = bytes.IndexByte(raw, '\\') >= 0
+			} else {
+				var err error
+				escaped, err = relationJSONStringEscapedCancelable(raw, cancel)
+				if err != nil {
+					return scalar{}, err
+				}
 			}
 		}
 		if len(raw) >= 2 && !escaped {

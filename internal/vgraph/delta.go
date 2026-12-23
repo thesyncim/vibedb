@@ -54,8 +54,8 @@ type DeltaOverlay struct {
 
 	// Precomputed O(1) live outgoing degree for every node with hasDelta set,
 	// avoiding O(degree) tombstone scans per PPR enqueue check on hub nodes.
-	liveOutDeg   map[uint32]uint64
-	tombOutCount map[uint32]uint64
+	liveOutDeg   u32U64Map
+	tombOutCount u32U64Map
 
 	// Fixed-seed open-addressing hash-index delta.
 	// KeyHash == 0 -> empty slot (fall through to base).
@@ -126,7 +126,7 @@ type DeltaBuilder struct {
 
 	outTombstones *Tombstones
 	inTombstones  *Tombstones
-	tombOutCount  map[uint32]uint64
+	tombOutCount  u32U64Map
 
 	addedNodes        []NodeMeta
 	amendedNodes      map[uint32]NodeMeta
@@ -185,7 +185,7 @@ func newDeltaBuilderFromPinnedBase(base *Reader, sha [32]byte, generation uint64
 		basePinned:    true,
 		outTombstones: (&Tombstones{}).Derive(),
 		inTombstones:  (&Tombstones{}).Derive(),
-		tombOutCount:  make(map[uint32]uint64),
+		tombOutCount:  u32U64Map{},
 		amendedNodes:  make(map[uint32]NodeMeta),
 		addedBaseAnc:  make(map[uint32]uint32),
 		hashEntries:   make(map[uint64]uint32),
@@ -231,7 +231,7 @@ func DeriveDeltaBuilder(parent *DeltaOverlay, generation uint64) (*DeltaBuilder,
 		basePinned:    true,
 		outTombstones: parent.outTombstones.Derive(),
 		inTombstones:  parent.inTombstones.Derive(),
-		tombOutCount:  make(map[uint32]uint64, len(parent.tombOutCount)),
+		tombOutCount:  newU32U64Map(parent.tombOutCount.len()),
 		addedNodes:    append([]NodeMeta(nil), parent.addedNodes...),
 		amendedNodes:  make(map[uint32]NodeMeta, len(parent.amendedNodes)),
 		addedBaseAnc:  make(map[uint32]uint32, len(parent.addedBaseAncExplicit)),
@@ -247,9 +247,9 @@ func DeriveDeltaBuilder(parent *DeltaOverlay, generation uint64) (*DeltaBuilder,
 		deltaNodes:    make(map[uint32]struct{}),
 	}
 
-	for id, cnt := range parent.tombOutCount {
-		b.tombOutCount[id] = cnt
-	}
+	parent.tombOutCount.forEach(func(id uint32, cnt uint64) {
+		b.tombOutCount.set(id, cnt)
+	})
 	for id, m := range parent.amendedNodes {
 		b.amendedNodes[id] = m
 		b.deltaNodes[id] = struct{}{}
@@ -912,7 +912,7 @@ func (b *DeltaBuilder) TombstoneBaseEdge(src uint32, baseOutPos uint64) error {
 
 	b.outTombstones.Set(baseOutPos)
 	b.inTombstones.Set(matchedIn)
-	b.tombOutCount[src]++
+	b.tombOutCount.inc(src)
 	b.deltaNodes[src] = struct{}{}
 	b.deltaNodes[target] = struct{}{}
 	return nil
@@ -1148,11 +1148,11 @@ func (b *DeltaBuilder) Build() (*DeltaOverlay, error) {
 	baseN := b.base.header.NodeCount
 	totalN := b.totalNodes()
 	var hasDelta []uint64
-	var liveOutDeg map[uint32]uint64
+	var liveOutDeg u32U64Map
 	if len(b.deltaNodes) > 0 && totalN > 0 {
 		words := (uint64(totalN) + 63) >> 6
 		hasDelta = make([]uint64, words)
-		liveOutDeg = make(map[uint32]uint64, len(b.deltaNodes))
+		liveOutDeg = newU32U64Map(len(b.deltaNodes))
 		for id := range b.deltaNodes {
 			if id >= totalN {
 				continue
@@ -1161,13 +1161,13 @@ func (b *DeltaBuilder) Build() (*DeltaOverlay, error) {
 			var deg uint64
 			if id < baseN && len(b.base.outOffsets) > 0 {
 				baseDeg := b.base.outOffsets[id+1] - b.base.outOffsets[id]
-				dead := b.tombOutCount[id]
+				dead := b.tombOutCount.get(id)
 				if baseDeg >= dead {
 					deg = baseDeg - dead
 				}
 			}
 			deg += uint64(len(b.addedOut[id]))
-			liveOutDeg[id] = deg
+			liveOutDeg.set(id, deg)
 		}
 	}
 

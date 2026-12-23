@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 )
 
 var (
@@ -50,7 +51,12 @@ const (
 type generationLeaseSlot struct {
 	token      atomic.Uint64
 	generation atomic.Uint64
+	// Pad to a full 128-byte cache line (x86-64 64 B + Apple Silicon 128 B)
+	// so adjacent active readers never bounce the same coherence line.
+	_ [112]byte
 }
+
+var _ [128]byte = [unsafe.Sizeof(generationLeaseSlot{})]byte{}
 
 // A reservation already blocks reclamation. Until its owner publishes
 // the generation, zero is the conservative floor.
@@ -85,8 +91,11 @@ const (
 // that no reader can still dereference a retired extent.
 type GenerationLeases struct {
 	slots   []generationLeaseSlot
+	_       [104]byte
 	state   atomic.Uint32
+	_       [124]byte
 	scanned atomic.Uint32
+	_       [124]byte
 }
 
 // NewGenerationLeases allocates the complete fixed lease table.
@@ -173,21 +182,11 @@ func (l *GenerationLeases) Minimum(current uint64) uint64 {
 		return generationSuccessor(current)
 	}
 	minimum := generationSuccessor(current)
-	// Most slots are idle. Check a cache line at a time before reading
-	// any generations. A busy line falls back to the same scan as the tail.
-	for slots := l.scanSlots(); len(slots) != 0; {
-		n := min(len(slots), 4)
-		if n == 4 && (slots[0].token.Load()|slots[1].token.Load()|
-			slots[2].token.Load()|slots[3].token.Load())&leasePhaseMask == 0 {
-			slots = slots[4:]
-			continue
+	slots := l.scanSlots()
+	for i := range slots {
+		if gen, active := slots[i].load(); active && gen < minimum {
+			minimum = gen
 		}
-		for i := range n {
-			if gen, active := slots[i].load(); active && gen < minimum {
-				minimum = gen
-			}
-		}
-		slots = slots[n:]
 	}
 	return minimum
 }

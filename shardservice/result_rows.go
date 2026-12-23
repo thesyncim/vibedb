@@ -98,12 +98,21 @@ func appendResultRows(e *encbuf, rows *colwire.Rows, columns int) error {
 
 var resultDecoderPool = sync.Pool{New: func() any { return new(colwire.Decoder) }}
 
-// resultRows decodes a result into resp. Its cells borrow the frame.
-func (d *deccur) resultRows(resp *ShardResponse, columns int, bounds resultBounds, ws *ResponseDecodeWorkspace) error {
+// resultRows decodes a result into resp. Its cells borrow the frame. When
+// allowRaw and ws.RawColwire are set, it validates the colwire stream headers
+// and CRC32C checksums without building [][]query.Cell, recording the raw
+// stream slice in ws.RawStream.
+func (d *deccur) resultRows(resp *ShardResponse, columns int, bounds resultBounds, ws *ResponseDecodeWorkspace, allowRaw bool) error {
 	if d.bad() {
 		return d.why
 	}
 	if len(d.b) >= len(emptyResult) && string(d.b[:len(emptyResult)]) == emptyResult {
+		if allowRaw && ws != nil && ws.RawColwire {
+			ws.RawStream = nil
+			ws.RawRows = 0
+			ws.RawColumns = columns
+			ws.RawLimits = colwire.DecodeLimits{Columns: columns, Rows: bounds.rows, Cells: bounds.bytes, Bytes: resultDecodeBytes}
+		}
 		d.b = d.b[len(emptyResult):]
 		return nil
 	}
@@ -111,6 +120,19 @@ func (d *deccur) resultRows(resp *ShardResponse, columns int, bounds resultBound
 		return errRowArity
 	}
 	limits := colwire.DecodeLimits{Columns: columns, Rows: bounds.rows, Cells: bounds.bytes, Bytes: resultDecodeBytes}
+	if allowRaw && ws != nil && ws.RawColwire && !colwire.IsPlainBatch(d.b) {
+		rows, rest, err := colwire.ScanStream(d.b, limits)
+		if err != nil {
+			return errBadResultRows
+		}
+		ws.RawStream = d.b[:len(d.b)-len(rest)]
+		ws.RawRows = rows
+		ws.RawColumns = columns
+		ws.RawLimits = limits
+		d.b = rest
+		resp.Rows = colwire.Rows{}
+		return nil
+	}
 	if ws != nil {
 		rest, err := ws.decoder.ReadRows(&ws.rows, d.b, limits)
 		if err != nil {
