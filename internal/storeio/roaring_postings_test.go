@@ -43,8 +43,19 @@ func makeContainerKindIDs(kind RoaringKind, key uint16, seed uint64) []uint32 {
 		}
 		return out
 	case RoaringArray:
-		m := make(map[uint16]struct{}, 500)
-		for len(m) < 500 {
+		m := make(map[uint16]struct{}, 16)
+		for len(m) < 16 {
+			m[uint16(rng.IntN(65536))] = struct{}{}
+		}
+		out := make([]uint32, 0, len(m))
+		for k := range m {
+			out = append(out, high|uint32(k))
+		}
+		slices.Sort(out)
+		return out
+	case RoaringEliasFano:
+		m := make(map[uint16]struct{}, 650)
+		for len(m) < 650 {
 			m[uint16(rng.IntN(65536))] = struct{}{}
 		}
 		out := make([]uint32, 0, len(m))
@@ -116,8 +127,8 @@ func refSetAndNot(a, b []uint32) []uint32 {
 }
 
 func TestRoaringPostingsAllPairsAndOps(t *testing.T) {
-	kinds := []RoaringKind{RoaringArray, RoaringBitmap, RoaringRun}
-	kindNames := []string{"Array", "Bitmap", "Run"}
+	kinds := []RoaringKind{RoaringArray, RoaringBitmap, RoaringRun, RoaringEliasFano}
+	kindNames := []string{"Array", "Bitmap", "Run", "EF"}
 	var sc RoaringScratch
 
 	for i, ka := range kinds {
@@ -281,8 +292,10 @@ func TestRoaringPostingsFailClosed(t *testing.T) {
 func TestRoaringPostingsZeroAllocs(t *testing.T) {
 	idsA := append(makeContainerKindIDs(RoaringRun, 0, 1), makeContainerKindIDs(RoaringBitmap, 1, 2)...)
 	idsA = append(idsA, makeContainerKindIDs(RoaringArray, 2, 3)...)
+	idsA = append(idsA, makeContainerKindIDs(RoaringEliasFano, 3, 7)...)
 	idsB := append(makeContainerKindIDs(RoaringRun, 0, 4), makeContainerKindIDs(RoaringBitmap, 1, 5)...)
 	idsB = append(idsB, makeContainerKindIDs(RoaringArray, 2, 6)...)
+	idsB = append(idsB, makeContainerKindIDs(RoaringEliasFano, 3, 8)...)
 
 	var sc RoaringScratch
 	bufA := make([]byte, 0, 64<<10)
@@ -510,6 +523,9 @@ func BenchmarkRoaringPostings(b *testing.B) {
 		vdB := encodeVarintDelta(c.idsB)
 		_ = rawA
 		_ = rawB
+		// Pre-warm outBuf to avoid reporting cold growth in b.Loop().
+		outBuf, _ = AndInto(outBuf[:0], &vA, &vB, &sc)
+		outBuf, _ = OrInto(outBuf[:0], &vA, &vB, &sc)
 
 		b.Run(c.name+"/VRP1_CountAnd", func(b *testing.B) {
 			b.ReportAllocs()
