@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/bits"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 )
 
@@ -107,10 +108,13 @@ type GroupByScratch struct {
 	local       [MaxLateMatGroupCardinality]leafGroupLocalSlot
 	activeCodes [MaxLateMatGroupCardinality]uint32
 	activeCount int
-	// Global cross-leaf open-addressed table (zero Go maps!).
+	// Global cross-leaf open-addressed tables (zero Go maps!):
+	// integer keys use the flat L1 table; byte/string keys use pointer-free
+	// 8-way carry-free SWAR bytemap.Table[int32] (Wyhash-style hashing).
 	table     [groupGlobalTableSlots]int32 // 0 = empty, else 1-based index into Groups
 	usedSlots [MaxLateMatGroupCardinality]uint16
 	usedCount int
+	byteTable bytemap.Table[int32]
 	Groups    []LeafGroupRow
 	keyBuf    []byte
 	nullIdx   int32 // -1 if no NULL group yet
@@ -129,6 +133,7 @@ func (g *GroupByScratch) Reset(aggCount int) {
 		g.table[g.usedSlots[i]] = 0
 	}
 	g.usedCount = 0
+	g.byteTable.Reset()
 	g.Groups = g.Groups[:0]
 	g.keyBuf = g.keyBuf[:0]
 	g.nullIdx = -1
@@ -214,7 +219,28 @@ func (g *GroupByScratch) mergeGroup(
 		g.Groups = append(g.Groups, LeafGroupRow{IsNull: true, Matched: matched, Aggs: *aggs})
 		return true
 	}
-	h := groupKeyHash(false, isInt, keyInt, keyRaw)
+	if !isInt {
+		if idx, ok := g.byteTable.Get(keyRaw); ok {
+			dst := &g.Groups[idx]
+			dst.Matched += matched
+			return mergeGroupAggs(&dst.Aggs, aggs, specs)
+		}
+		if len(g.Groups) >= maxCard {
+			return false
+		}
+		idx := int32(len(g.Groups))
+		row := LeafGroupRow{
+			KeyOff:  int32(len(g.keyBuf)),
+			KeyLen:  int32(len(keyRaw)),
+			Matched: matched,
+			Aggs:    *aggs,
+		}
+		g.keyBuf = append(g.keyBuf, keyRaw...)
+		g.Groups = append(g.Groups, row)
+		g.byteTable.Put(keyRaw, idx)
+		return true
+	}
+	h := groupKeyHash(false, true, keyInt, nil)
 	slot := int(h & (groupGlobalTableSlots - 1))
 	for {
 		entry := g.table[slot]
@@ -222,18 +248,12 @@ func (g *GroupByScratch) mergeGroup(
 			if len(g.Groups) >= maxCard {
 				return false
 			}
-			row := LeafGroupRow{
-				IsIntKey: isInt,
+			g.Groups = append(g.Groups, LeafGroupRow{
+				IsIntKey: true,
 				KeyInt:   keyInt,
 				Matched:  matched,
 				Aggs:     *aggs,
-			}
-			if !isInt {
-				row.KeyOff = int32(len(g.keyBuf))
-				row.KeyLen = int32(len(keyRaw))
-				g.keyBuf = append(g.keyBuf, keyRaw...)
-			}
-			g.Groups = append(g.Groups, row)
+			})
 			g.table[slot] = int32(len(g.Groups))
 			g.usedSlots[g.usedCount] = uint16(slot)
 			g.usedCount++
@@ -241,15 +261,9 @@ func (g *GroupByScratch) mergeGroup(
 		}
 		idx := entry - 1
 		dst := &g.Groups[idx]
-		if !dst.IsNull && dst.IsIntKey == isInt {
-			if isInt && dst.KeyInt == keyInt {
-				dst.Matched += matched
-				return mergeGroupAggs(&dst.Aggs, aggs, specs)
-			}
-			if !isInt && int(dst.KeyLen) == len(keyRaw) && bytes.Equal(g.keyBuf[dst.KeyOff:dst.KeyOff+dst.KeyLen], keyRaw) {
-				dst.Matched += matched
-				return mergeGroupAggs(&dst.Aggs, aggs, specs)
-			}
+		if !dst.IsNull && dst.IsIntKey && dst.KeyInt == keyInt {
+			dst.Matched += matched
+			return mergeGroupAggs(&dst.Aggs, aggs, specs)
 		}
 		slot = (slot + 1) & (groupGlobalTableSlots - 1)
 	}

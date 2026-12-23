@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/filterterm"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -30,7 +31,7 @@ type extAggColumnSpec struct {
 	orderCols     []extAggOrderSpec
 	subscript     int // 1-based PostgreSQL array subscript (0 = none)
 	wholeRowCols  []int
-	wholeRowNames []string
+	wholeRowNames bytemap.OrderedSlab
 	argType       sqlast.SQLType // the argument path's static type
 }
 
@@ -989,8 +990,9 @@ func prepareExtendedAggregateStatement(
 						if !hasSameCol {
 							wholeRowHandled = true
 							spec.wholeRowCols = make([]int, len(outNames))
-							spec.wholeRowNames = outNames
+							spec.wholeRowNames.Reset()
 							for k, nm := range outNames {
+								spec.wholeRowNames.Append(byteview.Bytes(nm))
 								idx := len(inputTree.Columns)
 								inputTree.Columns = append(inputTree.Columns, sqlast.ResultColumn{
 									Path: &sqlast.PathExpr{
@@ -1435,7 +1437,7 @@ func (s *Statement) runExtAggIntoFrame(
 						ext.valArena = append(ext.valArena, ',')
 					}
 					ext.valArena = append(ext.valArena, '"')
-					ext.valArena, _ = appendJSONStringContent(ext.valArena, byteview.Bytes(sp.wholeRowNames[k]))
+					ext.valArena, _ = appendJSONStringContent(ext.valArena, sp.wholeRowNames.Get(k))
 					ext.valArena = append(ext.valArena, '"', ':')
 					ext.valArena = cursor.Cell(cIdx).AppendJSON(ext.valArena)
 				}
