@@ -67,6 +67,25 @@ func TestCompactPrimaryScanSkeletonHelpersParity(t *testing.T) {
 				t.Fatalf("writeCompactDate12Fast(%d): got %q want %q", day, exact[:], want)
 			}
 		}
+		for day := int32(694018); day <= 767070; day++ {
+			want = appendCompactDate(want[:0], day)
+			writeCompactDate12Fast(exact[:], day)
+			if !bytes.Equal(exact[:], want) {
+				t.Fatalf("writeCompactDate12Fast(%d): got %q want %q", day, exact[:], want)
+			}
+		}
+	})
+
+	t.Run("fixed_uint9_and_shape_block_invalidation", func(t *testing.T) {
+		var fast [16]byte
+		var want []byte
+		for _, v := range []uint32{0, 1, 42, 99999, 99999999, 100000000, 123456789, 999999999} {
+			want = []byte(fmt.Sprintf("%09d", v))
+			writeFixedUint9Fast(fast[:9], v)
+			if !bytes.Equal(fast[:9], want) {
+				t.Fatalf("writeFixedUint9Fast(%d): got %q want %q", v, fast[:9], want)
+			}
+		}
 	})
 
 	t.Run("canonical_uint6_and_int_and_fixed_uint8", func(t *testing.T) {
@@ -434,4 +453,133 @@ func TestCompactPrimaryScanSkeletonPrefixIntPaths(t *testing.T) {
 			t.Fatalf("warm delta prefixInt drainLeaf allocs = %v, want 0", allocs)
 		}
 	})
+
+	t.Run("key_width9_and_delta_pack_ext", func(t *testing.T) {
+		const count = 256
+		records := make([]CommonPrimaryLeafRecord, count)
+		for at := range count {
+			records[at] = CommonPrimaryLeafRecord{
+				Key:   []byte(fmt.Sprintf("primary-key-%09d", at)),
+				Value: CommonPrimaryLeafValue{Inline: []byte(fmt.Sprintf(`{"group":%d,"id":%d,"name":"primary row %d"}`, at%997, at, at))},
+			}
+		}
+		_, view := buildCompactPrimaryTestStripeView(t, records, 1)
+		var dec CompactPrimaryScanDecoder
+		var fast CompactPrimaryScanFast
+		dst := make([]byte, 0, 2048)
+
+		seen := 0
+		var handled bool
+		var err error
+		dst, seen, handled, err = fast.drainLeaf(&dec, dst, &view, 0, 0, count, func(k, v []byte) error {
+			if !bytes.Equal(k, records[seen].Key) || !bytes.Equal(v, records[seen].Value.Inline) {
+				return fmt.Errorf("row %d got (%q,%q) want (%q,%q)", seen, k, v, records[seen].Key, records[seen].Value.Inline)
+			}
+			seen++
+			return nil
+		})
+		if err != nil || !handled || seen != count {
+			t.Fatalf("drainLeaf keyWidth=9 handled=%v seen=%d err=%v", handled, seen, err)
+		}
+		if allocs := testing.AllocsPerRun(20, func() {
+			var n int
+			var ok bool
+			var e error
+			dst, n, ok, e = fast.drainLeaf(&dec, dst, &view, 0, 0, count, func(_, _ []byte) error { return nil })
+			if e != nil || !ok || n != count {
+				t.Fatalf("warm keyWidth=9 drainLeaf failed: ok=%v n=%d err=%v", ok, n, e)
+			}
+		}); allocs != 0 {
+			t.Fatalf("warm keyWidth=9 drainLeaf allocs = %v, want 0", allocs)
+		}
+	})
+}
+
+func TestCompactPrimaryScanFastInvalidatesCursorShapeBlock(t *testing.T) {
+	// Multi-shape leaf reproducing the sequence where row 0 seeds cursor.shapeBlock = 0
+	// via the fallback path, rows 1..6 advance via fast.drainLeaf, and row 7 returns
+	// to the cursor's sequentialShapeOrdinal. Without invalidating c.shapeBlock,
+	// row 7 would reuse a stale shapeSeen count from row 0 and emit row 2's ordinal.
+	const count = 128
+	records := make([]CommonPrimaryLeafRecord, count)
+	for i := range count {
+		tags := `["a","b"]`
+		switch {
+		case i == 2 || i == 7 || i%5 == 2:
+			tags = `["a","b","c","d"]`
+		case i == 0 || i == 10:
+			tags = `["a","b","c"]`
+		}
+		doc := fmt.Sprintf(`{"country":"%c%c","id":%d,"score":%d,"tags":%s}`,
+			'A'+byte(i%10), 'A'+byte((i*3)%10), i, (i*37)%1000, tags)
+		records[i] = CommonPrimaryLeafRecord{
+			Key:   []byte(fmt.Sprintf("doc:%08d", i)),
+			Value: CommonPrimaryLeafValue{Inline: []byte(doc)},
+		}
+	}
+	_, view := buildCompactPrimaryTestStripeView(t, records, 1)
+	cursor := PrimaryGraphCursor{
+		leaf:       view,
+		leafBucket: 0,
+		shapeBlock: -1,
+	}
+	var dec CompactPrimaryScanDecoder
+	var fast CompactPrimaryScanFast
+
+	checkRow := func(idx int, k, v []byte) error {
+		if !bytes.Equal(k, records[idx].Key) || !bytes.Equal(v, records[idx].Value.Inline) {
+			return fmt.Errorf("row %d got (%q,%q) want (%q,%q)", idx, k, v, records[idx].Key, records[idx].Value.Inline)
+		}
+		return nil
+	}
+	// Step 1: prime cursor.shapeBlock = 0 at row 0 via fallback (fast == nil).
+	seen := 0
+	if _, _, err := cursor.VisitCurrentLeafInlineUntilFast(&dec, nil, 1, func(k, v []byte) error {
+		err := checkRow(seen, k, v)
+		seen++
+		return err
+	}); err != nil {
+		t.Fatalf("step 1 err = %v", err)
+	}
+	if cursor.shapeBlock != 0 || cursor.row != 1 {
+		t.Fatalf("step 1 state: shapeBlock=%d row=%d, want 0, 1", cursor.shapeBlock, cursor.row)
+	}
+	// Step 2: advance rows 1..6 (crossing row 2 of the 4-tag shape) via fast.drainLeaf.
+	if _, _, err := cursor.VisitCurrentLeafInlineUntilFast(&dec, &fast, 7, func(k, v []byte) error {
+		err := checkRow(seen, k, v)
+		seen++
+		return err
+	}); err != nil {
+		t.Fatalf("step 2 err = %v", err)
+	}
+	if cursor.shapeBlock != -1 || cursor.row != 7 {
+		t.Fatalf("step 2 state: shapeBlock=%d row=%d (supported=%v keyArith=%v maxRow=%d extMask=%#x fixedMask=%#x keyNext=%d lastRow=%d shapeCount=%d shapeMax=%v), want -1, 7",
+			cursor.shapeBlock, cursor.row, dec.supported, fast.keyArith, fast.maxRowBytes, fast.extMask, fast.fixedMask, dec.keyState.next, dec.lastRow, view.shapeCount, dec.shapeMaxRow[:view.shapeCount])
+	}
+	// Step 3: read row 7 (4-tag shape) via fallback; must emit row 7, NOT row 2.
+	if _, _, err := cursor.VisitCurrentLeafInlineUntilFast(&dec, nil, 8, func(k, v []byte) error {
+		err := checkRow(seen, k, v)
+		seen++
+		return err
+	}); err != nil {
+		t.Fatalf("step 3 err = %v", err)
+	}
+	if seen != 8 {
+		t.Fatalf("seen = %d, want 8", seen)
+	}
+}
+
+func TestCompactPrimaryScanFastNonContiguousAlphabetRejected(t *testing.T) {
+	if got := contiguousAlphabetBase([]byte{'a', 'x', 'c'}); got != 0 {
+		t.Fatalf("non-contiguous alphabet got alphaBase=%d, want 0", got)
+	}
+	if got := contiguousAlphabetBase([]byte{'a', 'b', 'c'}); got != uint16('a')+1 {
+		t.Fatalf("contiguous alphabet got alphaBase=%d, want %d", got, uint16('a')+1)
+	}
+	if got := contiguousAlphabetBase([]byte{'z'}); got != uint16('z')+1 {
+		t.Fatalf("singleton alphabet got alphaBase=%d, want %d", got, uint16('z')+1)
+	}
+	if got := contiguousAlphabetBase(nil); got != 0 {
+		t.Fatalf("empty alphabet got alphaBase=%d, want 0", got)
+	}
 }

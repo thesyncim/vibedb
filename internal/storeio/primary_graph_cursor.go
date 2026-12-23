@@ -427,11 +427,18 @@ func (c *PrimaryGraphCursor) VisitCurrentLeafInlineUntilFast(
 	}
 	if fast != nil && !c.keysOnly && c.accumulate == nil && decoder != nil &&
 		len(c.leaf.overflow) == 0 && limit >= c.row && limit <= c.leaf.Len() {
+		prevRow := c.row
 		buf, nextRow, handled, err := fast.drainLeaf(
 			decoder, c.spliceScratch, &c.leaf, c.leafBucket, c.row, limit, fn,
 		)
 		c.spliceScratch = buf
 		c.row = nextRow
+		if nextRow != prevRow {
+			// fast.drainLeaf maintains its own shapeSeen state; invalidate the
+			// cursor's cached block so any later fallback or overlay consume
+			// recomputes an exact ordinal instead of reusing a stale count.
+			c.shapeBlock = -1
+		}
 		if err != nil {
 			return nil, PageRef{}, err
 		}
