@@ -19,6 +19,7 @@ const (
 	compactPrimaryHasStamps     = 1 << 1
 	compactPrimaryHasStructural = 1 << 3
 	compactPrimaryHasTableDict  = 1 << 4
+	compactPrimaryHasVCC1       = 1 << 5
 	compactShapeDictTpl         = 2
 )
 
@@ -44,6 +45,8 @@ type compactPrimaryBuildScratch struct {
 	rawDocs      []byte
 	rawEnds      []uint32
 	union        compactPrimaryUnionScratch
+	vcc          vccShapeScratch
+	enableVCC1   bool
 }
 
 type compactPrimaryReplacementPatch struct {
@@ -86,6 +89,39 @@ func BuildCompactPrimaryStripePayloadWithDict(
 		return nil, err
 	}
 	return buildPreparedCompactPrimaryStripePayloadWithDict(records, builder, dict)
+}
+
+// BuildCompactPrimaryStripePayloadWithVCC1 builds the class-6 VCS1 payload with
+// inline VCC1 cross-column delta (compactStreamCrossDelta) and functional
+// dependency dictionary folding (compactStreamCrossFD) enabled, choosing a
+// cross-column stream only when strictly smaller than independent encoding.
+// Kept explicit until CompactPrimaryScanDecoder/Fast handle the two stream kinds.
+func BuildCompactPrimaryStripePayloadWithVCC1(
+	records []CommonPrimaryLeafRecord,
+	builder *UnifiedPrimaryLeafBuilder,
+	dict *TableDict,
+) ([]byte, error) {
+	if err := prepareCompactPrimaryStripe(records, builder); err != nil {
+		return nil, err
+	}
+	prev := builder.compact.enableVCC1
+	builder.compact.enableVCC1 = true
+	defer func() { builder.compact.enableVCC1 = prev }()
+	return buildPreparedCompactPrimaryStripePayloadWithDict(records, builder, dict)
+}
+
+// EncodeCompactPrimaryStripeWithVCC1 writes a sealed primary leaf page with
+// inline VCC1 cross-column compression enabled.
+func EncodeCompactPrimaryStripeWithVCC1(
+	dst []byte,
+	header CommonPrimaryLeafHeader,
+	records []CommonPrimaryLeafRecord,
+	builder *UnifiedPrimaryLeafBuilder,
+) ([]byte, error) {
+	prev := builder.compact.enableVCC1
+	builder.compact.enableVCC1 = true
+	defer func() { builder.compact.enableVCC1 = prev }()
+	return EncodeCompactPrimaryStripe(dst, header, records, builder)
 }
 
 func prepareCompactPrimaryStripe(
@@ -453,6 +489,7 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 	shapeDataStart := len(payload)
 	hasStructural := false
 	hasTableDict := false
+	hasVCC1 := false
 	prevDict := scratch.stream.tableDict
 	scratch.stream.tableDict = dict
 	defer func() { scratch.stream.tableDict = prevDict }()
@@ -551,6 +588,7 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 		scratch.streamValues = slices.Grow(
 			scratch.streamValues[:0], len(shapeRows),
 		)[:len(shapeRows)]
+		scratch.vcc.reset()
 		for hole := range plan.holes {
 			values := scratch.streamValues
 			for ordinal, encodedRow := range shapeRows {
@@ -561,6 +599,12 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 				values[ordinal] = canonical[span.Start:span.End]
 			}
 			stream := scratch.stream.encodeShape(values, shapeRows, rowCount)
+			if scratch.enableVCC1 && len(shapeRows) >= vccMinShapeRows {
+				if vccStream, used := scratch.vcc.maybeEncodeShapeVCC1(hole, stream); used {
+					stream = vccStream
+					hasVCC1 = true
+				}
+			}
 			hasStructural = hasStructural || stream.kind == compactStreamStructural
 			hasTableDict = hasTableDict || stream.kind == compactStreamDictFSST
 			payload, err = stream.appendBinary(payload)
@@ -599,8 +643,11 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 	if hasTableDict {
 		payload[11] |= compactPrimaryHasTableDict
 	}
+	if hasVCC1 {
+		payload[11] |= compactPrimaryHasVCC1
+	}
 	scratch.payload = payload
-	if !builder.opaqueValues && shapeCount > 1 {
+	if !builder.opaqueValues && shapeCount > 1 && !hasVCC1 {
 		if unionPayload, used, uErr := tryBuildUnionStripePayload(rowCount, shapeCount, outShapeCount, hasOverflow, builder, payload, dict); uErr != nil {
 			return nil, uErr
 		} else if used {
@@ -917,6 +964,10 @@ func (v *CompactPrimaryStripeView) PatchStableCanonicalReplacementScalarPatchAtR
 	previousCanonical, previousStatic := uint32(0), uint32(0)
 	streamRaw := entry.streamRaw
 	changedHole := -1
+	hasVCC1Flag := v.payload[11]&compactPrimaryHasVCC1 != 0
+	var refInt [vccMaxRefHoles]int64
+	var refDict [vccMaxRefHoles]uint32
+	var refIntMask, refDictMask uint16
 	for hole := 0; hole < entry.template.holes; hole++ {
 		staticEnd := binary.LittleEndian.Uint32(entry.template.ends[hole*4:])
 		span := spans[hole]
@@ -938,14 +989,18 @@ func (v *CompactPrimaryStripeView) PatchStableCanonicalReplacementScalarPatchAtR
 		if v.shapeCount != 1 {
 			coord = stream.shapeCoordinate(rank, ordinal)
 		}
-		if stream.kind == compactStreamDictionary && stream.dictCount == 1 && stream.width == 0 {
+		if hasVCC1Flag {
+			out, admitted = appendStreamHoleVCC1(
+				out[:0], stream, hole, coord, true, &refInt, &refDict, &refIntMask, &refDictMask,
+			)
+		} else if stream.kind == compactStreamDictionary && stream.dictCount == 1 && stream.width == 0 {
 			out = append(out[:0], stream.dictData...)
 		} else {
 			out, admitted = stream.appendValue(out[:0], coord)
-			if !admitted {
-				return CommonPrimaryUnifiedScalarPatch{}, out, false,
-					fmt.Errorf("%w: compact patch source value", ErrCommonPrimaryLeafCorrupt)
-			}
+		}
+		if !admitted {
+			return CommonPrimaryUnifiedScalarPatch{}, out, false,
+				fmt.Errorf("%w: compact patch source value", ErrCommonPrimaryLeafCorrupt)
 		}
 		newValue := canonical.canonical[span.Start:span.End]
 		if !bytes.Equal(out, newValue) {
@@ -1083,10 +1138,15 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 			}
 			streamRaw := candidate.streamRaw
 			var oldStream compactStreamView
+			var oldRefs [vccMaxRefHoles]compactStreamView
+			hasVCC1Flag := v.payload[11]&compactPrimaryHasVCC1 != 0
 			for at := 0; at <= hole; at++ {
 				stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 				if !admitted {
 					return nil, false, corrupt("certified source stream")
+				}
+				if hasVCC1Flag && at < vccMaxRefHoles {
+					oldRefs[at] = stream
 				}
 				if at == hole {
 					oldStream = stream
@@ -1105,9 +1165,15 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 				) {
 				return nil, false, nil
 			}
-			patch.patchHeap, decoded = oldStream.appendValue(
-				patch.patchHeap, oldStream.shapeCoordinate(rank, ordinal),
-			)
+			if hasVCC1Flag {
+				patch.patchHeap, decoded = appendStreamHoleWithOldRefs(
+					patch.patchHeap, oldStream, hole, oldStream.shapeCoordinate(rank, ordinal), &oldRefs,
+				)
+			} else {
+				patch.patchHeap, decoded = oldStream.appendValue(
+					patch.patchHeap, oldStream.shapeCoordinate(rank, ordinal),
+				)
+			}
 			oldValue := patch.patchHeap[baseBytes:]
 			newValue := replacement.Value[start:end:end]
 			_, oldScalar := unifiedScalarPatchValueClass(oldValue)
@@ -1149,6 +1215,10 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 		streamRaw := candidate.streamRaw
 		changedHole := -1
 		var changedValue []byte
+		hasVCC1Flag := v.payload[11]&compactPrimaryHasVCC1 != 0
+		var refInt [vccMaxRefHoles]int64
+		var refDict [vccMaxRefHoles]uint32
+		var refIntMask, refDictMask uint16
 		for hole := 0; hole < candidate.template.holes; hole++ {
 			staticEnd := binary.LittleEndian.Uint32(candidate.template.ends[hole*4:])
 			span := spans[hole]
@@ -1166,7 +1236,14 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 				return nil, false, corrupt("source stream")
 			}
 			start := len(patch.patchHeap)
-			patch.patchHeap, admitted = stream.appendValue(patch.patchHeap, stream.shapeCoordinate(rank, ordinal))
+			if hasVCC1Flag {
+				patch.patchHeap, admitted = appendStreamHoleVCC1(
+					patch.patchHeap, stream, hole, stream.shapeCoordinate(rank, ordinal),
+					true, &refInt, &refDict, &refIntMask, &refDictMask,
+				)
+			} else {
+				patch.patchHeap, admitted = stream.appendValue(patch.patchHeap, stream.shapeCoordinate(rank, ordinal))
+			}
 			if !admitted {
 				return nil, false, corrupt("source value")
 			}
@@ -1268,6 +1345,31 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 			)
 		}
 	}
+	hasVCC1Source := v.payload[11]&compactPrimaryHasVCC1 != 0
+	if hasVCC1Source {
+		// Expand every modified shape to replan all holes 0..holes-1 so
+		// cross-column references stay exact and byte-identical to full build.
+		for _, m := range patch.patchMods {
+			entry, entryOK := v.shapeEntry(int(m.shape))
+			if !entryOK {
+				return nil, false, corrupt("group shape")
+			}
+			for h := range entry.template.holes {
+				seen := false
+				for _, g := range patch.patchGroups {
+					if g.shape == m.shape && int(g.hole) == h {
+						seen = true
+						break
+					}
+				}
+				if !seen {
+					patch.patchGroups = append(patch.patchGroups, compactPrimaryStreamPatch{
+						shape: m.shape, hole: uint16(h),
+					})
+				}
+			}
+		}
+	}
 	slices.SortFunc(patch.patchGroups, func(a, b compactPrimaryStreamPatch) int {
 		if a.shape != b.shape {
 			return int(a.shape) - int(b.shape)
@@ -1278,9 +1380,16 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 	rankShape := -1
 	shapeRanks := patch.shapeOrder[:0]
 	patchHasStructural := false
+	patchHasVCC1 := false
+	vccShapeCur := -1
+	var oldShapeRefs [vccMaxRefHoles]compactStreamView
 	for groupIndex := range patch.patchGroups {
 		group := &patch.patchGroups[groupIndex]
 		shape := int(group.shape)
+		if hasVCC1Source && shape != vccShapeCur {
+			patch.vcc.reset()
+			vccShapeCur = shape
+		}
 		entry, entryOK := v.shapeEntry(shape)
 		if !entryOK || int(group.hole) >= entry.template.holes {
 			return nil, false, corrupt("group shape")
@@ -1297,6 +1406,9 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 			stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 			if !admitted {
 				return nil, false, corrupt("group stream")
+			}
+			if hasVCC1Source && hole < vccMaxRefHoles {
+				oldShapeRefs[hole] = stream
 			}
 			if hole == int(group.hole) {
 				oldStream = stream
@@ -1365,9 +1477,15 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 		} else {
 			for row := 0; row < entry.rows; row++ {
 				var decoded bool
-				patch.patchHeap, decoded = oldStream.appendValue(
-					patch.patchHeap, row,
-				)
+				if hasVCC1Source {
+					patch.patchHeap, decoded = appendStreamHoleWithOldRefs(
+						patch.patchHeap, oldStream, int(group.hole), row, &oldShapeRefs,
+					)
+				} else {
+					patch.patchHeap, decoded = oldStream.appendValue(
+						patch.patchHeap, row,
+					)
+				}
 				if !decoded || uint64(len(patch.patchHeap)) > uint64(^uint32(0)) {
 					return nil, false, corrupt("group value")
 				}
@@ -1398,6 +1516,16 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 		encoded := patch.stream.encodeShapeWithRankContext(
 			patch.patchValues, ranks, v.rows, rankContextPtr, v,
 		)
+		if hasVCC1Source || entry.rows >= vccMinShapeRows {
+			// Re-evaluate VCC1 whenever patching a VCC1 leaf so the result stays
+			// byte-identical to EncodeBestCompactPrimaryStripe.
+			if hasVCC1Source {
+				if vccStream, used := patch.vcc.maybeEncodeShapeVCC1(int(group.hole), encoded); used {
+					encoded = vccStream
+					patchHasVCC1 = true
+				}
+			}
+		}
 		patchHasStructural = patchHasStructural || encoded.kind == compactStreamStructural
 		if rankCandidateEligible && len(rankContext.ranks) != 0 {
 			shapeRanks = rankContext.ranks
@@ -1456,6 +1584,48 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 	if len(patch.patchGroups) != 0 {
 		if patchHasStructural {
 			payload[11] |= compactPrimaryHasStructural
+		}
+		if hasVCC1Source {
+			// Keep compactPrimaryHasVCC1 if any replanned OR untouched shape still
+			// contains a CrossDelta/CrossFD stream.
+			if !patchHasVCC1 {
+				for s := range v.shapeCount {
+					replanned := false
+					for _, g := range patch.patchGroups {
+						if int(g.shape) == s {
+							replanned = true
+							break
+						}
+					}
+					if replanned {
+						continue
+					}
+					se, ok := v.shapeEntry(s)
+					if !ok {
+						continue
+					}
+					sr := se.streamRaw
+					for range se.template.holes {
+						st, adm := admittedCompactStreamWithDict(sr, v.dict)
+						if !adm {
+							break
+						}
+						if st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD {
+							patchHasVCC1 = true
+							break
+						}
+						sr = sr[st.encoded:]
+					}
+					if patchHasVCC1 {
+						break
+					}
+				}
+			}
+			if patchHasVCC1 {
+				payload[11] |= compactPrimaryHasVCC1
+			} else {
+				payload[11] &^= compactPrimaryHasVCC1
+			}
 		}
 		shapeBytes := int64(binary.LittleEndian.Uint32(payload[24:])) + int64(delta)
 		if shapeBytes < 0 || shapeBytes > int64(^uint32(0)) {
@@ -1683,7 +1853,10 @@ func AdmittedCachedCompactPrimaryStripe(
 	return cachedCompactStripe(pageHeader, payload, storeID, bucket, false)
 }
 
-const compactStripeHeaderCacheSlots = 1024
+const (
+	compactStripeHeaderCacheSlots = 1024
+	compactStripeHeaderCacheWays  = 4
+)
 
 // compactStripeHeaderCacheEntry holds pointer-free pre-parsed geometry and key
 // stream metadata for one immutable PageCache frame. Every slice returned in
@@ -1745,7 +1918,7 @@ type compactStripeHeaderCacheEntry struct {
 	stampIdxLen  int
 }
 
-var compactStripeHeaderCache [compactStripeHeaderCacheSlots]atomic.Pointer[compactStripeHeaderCacheEntry]
+var compactStripeHeaderCache [compactStripeHeaderCacheSlots][compactStripeHeaderCacheWays]atomic.Pointer[compactStripeHeaderCacheEntry]
 
 func compactStripeHeaderCacheSlot(cachePtr, payloadPtr uintptr, epoch, generation uint64, bucket BucketID) uint64 {
 	h := uint64(cachePtr)*0x9e3779b97f4a7c15 ^
@@ -1865,6 +2038,16 @@ func buildCompactStripeHeaderCacheEntry(
 	if !(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9) {
 		return nil, false
 	}
+	var wOff, wLen, lOff, lLen, iOff, iLen int
+	if v.stamped {
+		var okW, okL, okI bool
+		wOff, wLen, okW = compactStripeSliceSpan(payload, v.stamps.walls)
+		lOff, lLen, okL = compactStripeSliceSpan(payload, v.stamps.logicals)
+		iOff, iLen, okI = compactStripeSliceSpan(payload, v.stamps.indexes)
+		if !(okW && okL && okI) {
+			return nil, false
+		}
+	}
 	e := &compactStripeHeaderCacheEntry{
 		cachePtr:     cachePtr,
 		payloadPtr:   payloadPtr,
@@ -1909,12 +2092,6 @@ func buildCompactStripeHeaderCacheEntry(
 		keyDataLen:   kDataLen,
 	}
 	if v.stamped {
-		wOff, wLen, okW := compactStripeSliceSpan(payload, v.stamps.walls)
-		lOff, lLen, okL := compactStripeSliceSpan(payload, v.stamps.logicals)
-		iOff, iLen, okI := compactStripeSliceSpan(payload, v.stamps.indexes)
-		if !(okW && okL && okI) {
-			return nil, false
-		}
 		e.stampBase = v.stamps.base
 		e.stampWallW = v.stamps.wallWidth
 		e.stampLogW = v.stamps.logicalWidth
@@ -1952,21 +2129,32 @@ func (l *PageLease) CompactPrimaryStripe(storeID [16]byte, bucket BucketID) (Com
 	payloadPtr := uintptr(unsafe.Pointer(&payload[0]))
 	slot := compactStripeHeaderCacheSlot(cachePtr, payloadPtr, epoch, header.Generation, bucket)
 	checked := frame.flags.Load()&pageCacheFrameCompactKeyChecked != 0
+	set := &compactStripeHeaderCache[slot]
 	if checked {
-		if e := compactStripeHeaderCache[slot].Load(); e.matches(cachePtr, payloadPtr, epoch, header, len(payload), storeID, bucket) {
-			var view CompactPrimaryStripeView
-			e.materializeInto(&view, payload, header, storeID, bucket)
-			return view, true
+		for way := range compactStripeHeaderCacheWays {
+			if e := set[way].Load(); e.matches(cachePtr, payloadPtr, epoch, header, len(payload), storeID, bucket) {
+				var view CompactPrimaryStripeView
+				e.materializeInto(&view, payload, header, storeID, bucket)
+				return view, true
+			}
 		}
 	}
 	v, ok := cachedCompactStripe(header, payload, storeID, bucket, checked)
 	if !ok {
 		return CompactPrimaryStripeView{}, false
 	}
-	if e, cacheOK := buildCompactStripeHeaderCacheEntry(cachePtr, payloadPtr, epoch, payload, header, storeID, bucket, &v); cacheOK {
-		compactStripeHeaderCache[slot].Store(e)
-	}
-	if !checked {
+	if checked {
+		if e, cacheOK := buildCompactStripeHeaderCacheEntry(cachePtr, payloadPtr, epoch, payload, header, storeID, bucket, &v); cacheOK {
+			target := int(uint64(bucket) & (compactStripeHeaderCacheWays - 1))
+			for way := range compactStripeHeaderCacheWays {
+				if set[way].Load() == nil {
+					target = way
+					break
+				}
+			}
+			set[target].Store(e)
+		}
+	} else {
 		frame.flags.Or(pageCacheFrameCompactKeyChecked)
 	}
 	return v, true
@@ -2053,7 +2241,7 @@ func decodeCompactStripeWithDict(payload []byte, pageHeader PageHeader, storeID 
 	if hasTableDict && dict == nil {
 		return corrupt("missing table dictionary")
 	}
-	if flags&^(compactPrimaryHasOverflow|compactPrimaryHasStamps|compactPrimaryHasUnion|compactPrimaryHasStructural|compactPrimaryHasTableDict) != 0 ||
+	if flags&^(compactPrimaryHasOverflow|compactPrimaryHasStamps|compactPrimaryHasUnion|compactPrimaryHasStructural|compactPrimaryHasTableDict|compactPrimaryHasVCC1) != 0 ||
 		rows < 0 || rows > CompactPrimaryStripeMaxRows ||
 		(rows == 0 && (shapeCount != 0 || shapeWidth != 0)) ||
 		shapeCount > rows ||
@@ -2127,7 +2315,7 @@ func decodeCompactStripeWithDict(payload []byte, pageHeader PageHeader, storeID 
 			return corrupt("key stream")
 		}
 	}
-	if key.encoded != keyBytes || key.count != rows || key.kind == compactStreamRankAffine || key.kind == compactStreamStructural || key.kind == compactStreamDictFSST {
+	if key.encoded != keyBytes || key.count != rows || key.kind == compactStreamRankAffine || key.kind == compactStreamStructural || key.kind == compactStreamDictFSST || key.kind == compactStreamCrossDelta || key.kind == compactStreamCrossFD {
 		return corrupt("key stream")
 	}
 	cursor += keyBytes
@@ -2264,12 +2452,29 @@ func (v *CompactPrimaryStripeView) validate(
 			return corrupt("shape entry")
 		}
 		streamRaw := entry.streamRaw
-		for range entry.template.holes {
+		var vccRefs [vccMaxRefHoles]compactStreamView
+		hasVCC1Flag := v.payload[11]&compactPrimaryHasVCC1 != 0
+		for hole := range entry.template.holes {
 			stream, err := openCompactStreamWithDict(streamRaw, v.dict)
 			if err != nil || !stream.matchesShapeRows(entry.rows, v.rows) ||
 				(stream.kind == compactStreamStructural && v.payload[11]&compactPrimaryHasStructural == 0) ||
-				(stream.kind == compactStreamDictFSST && v.payload[11]&compactPrimaryHasTableDict == 0) {
+				(stream.kind == compactStreamDictFSST && v.payload[11]&compactPrimaryHasTableDict == 0) ||
+				((stream.kind == compactStreamCrossDelta || stream.kind == compactStreamCrossFD) && !hasVCC1Flag) {
 				return corrupt("shape stream")
+			}
+			if stream.kind == compactStreamCrossDelta {
+				refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
+				if refHole >= hole || refHole >= vccMaxRefHoles || !stream.validateCrossDeltaRef(hole, &vccRefs[refHole]) {
+					return corrupt("cross-delta ref")
+				}
+			} else if stream.kind == compactStreamCrossFD {
+				refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
+				if refHole >= hole || refHole >= vccMaxRefHoles || !stream.validateCrossFDRef(hole, &vccRefs[refHole]) {
+					return corrupt("cross-fd ref")
+				}
+			}
+			if hasVCC1Flag && hole < vccMaxRefHoles {
+				vccRefs[hole] = stream
 			}
 			streamRaw = streamRaw[stream.encoded:]
 		}
@@ -2638,6 +2843,9 @@ func (v *CompactPrimaryStripeView) appendValueSingleShape(
 	if !ok || row < 0 || row >= entry.rows {
 		return dst, false
 	}
+	if v.payload[11]&compactPrimaryHasVCC1 != 0 {
+		return v.appendValueOrdinalVCC1(dst, entry, row, row)
+	}
 	start := len(dst)
 	streamRaw := entry.streamRaw
 	previous := uint32(0)
@@ -2686,6 +2894,9 @@ func (v *CompactPrimaryStripeView) valueLength(row int) (int, bool) {
 	ordinal := v.shapeOrdinal(row, shape)
 	if ordinal < 0 || ordinal >= entry.rows || len(entry.template.ends) < (entry.template.holes+1)*4 {
 		return 0, false
+	}
+	if v.payload[11]&compactPrimaryHasVCC1 != 0 {
+		return v.valueLengthVCC1(entry, row, ordinal)
 	}
 	length := 0
 	previous := uint32(0)
@@ -2741,6 +2952,9 @@ func (v *CompactPrimaryStripeView) appendValueOrdinal(
 	entry, ok := v.shapeEntry(shape)
 	if !ok || ordinal < 0 || ordinal >= entry.rows {
 		return dst, false
+	}
+	if v.payload[11]&compactPrimaryHasVCC1 != 0 {
+		return v.appendValueOrdinalVCC1(dst, entry, row, ordinal)
 	}
 	start := len(dst)
 	streamRaw := entry.streamRaw
