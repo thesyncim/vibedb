@@ -34,6 +34,7 @@ type CSB2StreamEmitter struct {
 	enc        *colwire.StreamBatchEncoder
 	scanSc     durable.ColumnBlockScratch
 	cols       []colwire.StreamColData
+	dictIdx    []colwire.StreamDictIndexed
 	nullWords  [][]uint64
 	nullActive [][]uint64
 	strBuf     [][]byte
@@ -64,6 +65,7 @@ func NewCSB2StreamEmitter(spec []colwire.StreamColSpec, maxChunk int) *CSB2Strea
 		spec:       specCopy,
 		enc:        colwire.NewStreamBatchEncoder(specCopy),
 		cols:       make([]colwire.StreamColData, len(specCopy)),
+		dictIdx:    make([]colwire.StreamDictIndexed, len(specCopy)),
 		nullWords:  make([][]uint64, len(specCopy)),
 		nullActive: make([][]uint64, len(specCopy)),
 		strBuf:     make([][]byte, len(specCopy)),
@@ -104,6 +106,8 @@ func (e *CSB2StreamEmitter) encodeBlock(rows int, blocks []storeio.ColumnBlock) 
 	anyNull := false
 	words := (rows + 63) >> 6
 	for c := range colCount {
+		e.dictIdx[c].Unique = e.dictIdx[c].Unique[:0]
+		e.dictIdx[c].Codes = nil
 		hasNull, err := e.fillColumn(c, rows, words, &blocks[c])
 		if err != nil {
 			return nil, err
@@ -116,7 +120,7 @@ func (e *CSB2StreamEmitter) encodeBlock(rows int, blocks []storeio.ColumnBlock) 
 		}
 	}
 	var err error
-	e.frame, err = e.enc.EncodeBatchInto(e.frame[:0], e.cols)
+	e.frame, err = e.enc.EncodeBatchIndexedInto(e.frame[:0], e.cols, e.dictIdx)
 	if err != nil {
 		return nil, err
 	}
@@ -471,6 +475,48 @@ func (e *CSB2StreamEmitter) fillColumn(col, rows, words int, blk *storeio.Column
 			return hasNull, nil
 		}
 		if blk.Kind == storeio.ColumnBlockDict && blk.Nulls == nil {
+			if spec.Type == colwire.StreamColDict {
+				// Fast path: intern only the unique block dictionary entries
+				// instead of hashing and unquoting every row.
+				anyNullEntry := false
+				for _, entry := range blk.Entries {
+					if bytes.Equal(entry, csb2NullJSON) {
+						anyNullEntry = true
+						break
+					}
+				}
+				if !anyNullEntry {
+					uLen := len(blk.Entries)
+					uniq := e.dictIdx[col].Unique
+					if cap(uniq) < uLen {
+						uniq = make([][]byte, uLen)
+					} else {
+						uniq = uniq[:uLen]
+					}
+					for u, raw := range blk.Entries {
+						if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+							inner := raw[1 : len(raw)-1]
+							if bytes.IndexByte(inner, '\\') < 0 {
+								uniq[u] = inner
+								continue
+							}
+							var uerr error
+							scratch, uniq[u], uerr = csb2AppendUnescapeJSON(scratch, inner)
+							if uerr != nil {
+								return false, uerr
+							}
+							continue
+						}
+						uniq[u] = raw
+					}
+					e.strBuf[col] = scratch
+					e.dictIdx[col] = colwire.StreamDictIndexed{
+						Unique: uniq,
+						Codes:  blk.Codes,
+					}
+					return false, nil
+				}
+			}
 			for r := range rows {
 				raw := blk.Entries[blk.Codes[r]]
 				if bytes.Equal(raw, csb2NullJSON) {
