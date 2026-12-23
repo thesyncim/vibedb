@@ -278,6 +278,7 @@ func (c *Table) Close() error {
 	if err := c.rejectActiveCheckpointGroupOwner(); err != nil {
 		return err
 	}
+	c.drainAutoSidecarWorker(true)
 	c.writer.Lock()
 	if err := c.rejectActiveCheckpointGroupOwner(); err != nil {
 		c.writer.Unlock()
