@@ -80,12 +80,11 @@ const (
 )
 
 func storeOwnedDocIsTemplate(kind uint8) bool {
-	return kind == storeOwnedDocTemplate || kind == storeOwnedDocTemplate8 || kind == storeOwnedDocTemplateLength8
+	return kind >= storeOwnedDocTemplate && kind <= storeOwnedDocTemplateLength8
 }
 
 func storeOwnedDocIsNarrow(kind uint8) bool {
-	return kind == storeOwnedDocNarrow || kind == storeOwnedDocNarrowLength8 ||
-		kind == storeOwnedDocNarrow8 || kind == storeOwnedDocNarrow9
+	return kind == storeOwnedDocNarrow || (kind >= storeOwnedDocNarrowLength8 && kind <= storeOwnedDocNarrow9)
 }
 
 func storeOwnedTemplateSpanWidth(kind uint8) uint64 {
@@ -99,9 +98,13 @@ func storeOwnedTemplateSpanWidth(kind uint8) uint64 {
 	}
 }
 
+func storeMappedCompactTapeOffset(sourceEnd uint64) uint64 {
+	return (sourceEnd + 1) &^ 1
+}
+
 func storeMappedTapeOffset(sourceEnd uint64, kind uint8) uint64 {
 	if storeOwnedDocIsNarrow(kind) || storeOwnedDocIsTemplate(kind) {
-		return (sourceEnd + 1) &^ 1
+		return storeMappedCompactTapeOffset(sourceEnd)
 	}
 	return persistAlign8(sourceEnd)
 }
@@ -338,7 +341,11 @@ func (s *Segment) RawAt(i int) []byte {
 // child spans, while navigation and checkpoint expansion pay this bounded
 // leading/trailing whitespace scan only when they need the root entry.
 func storeRootSpan(src []byte) (uint32, uint32) {
-	start, end := 0, len(src)
+	n := len(src)
+	if n >= 2 && src[0] > ' ' && src[n-1] > ' ' {
+		return 0, uint32(n)
+	}
+	start, end := 0, n
 	for start < end && isJSONWhitespace(src[start]) {
 		start++
 	}
@@ -371,30 +378,29 @@ func (s *Segment) NarrowAt(i int, ref ShapeTapeRef, ordinal int) ShapeNarrowValu
 		srcOff, srcLen, kind = r.sourceOff, r.srcLen, r.kind
 	}
 	srcEnd := srcOff + uint64(srcLen)
-	off := storeMappedTapeOffset(srcEnd, kind)
 	var value ShapeNarrowValue
 	switch kind {
 	case storeOwnedDocNarrow8:
-		off += uint64(ordinal) * storeOwnedNarrow8ValueLen
+		off := storeMappedCompactTapeOffset(srcEnd) + uint64(ordinal)*storeOwnedNarrow8ValueLen
 		value.Span = uint32(s.source[off]) | uint32(s.source[off+1])<<16
 		value.Info = uint32(s.source[off+2]) << document.InfoKindShift
 	case storeOwnedDocNarrow9:
-		off += uint64(ordinal) * storeOwnedNarrow9ValueLen
+		off := storeMappedCompactTapeOffset(srcEnd) + uint64(ordinal)*storeOwnedNarrow9ValueLen
 		packed := uint32(s.source[off]) | uint32(s.source[off+1])<<8 | uint32(s.source[off+2])<<16
 		start := packed & 0x1ff
 		value.Span = start | (start+((packed>>9)&0xff))<<16
 		value.Info = packed >> 17 << document.InfoKindShift
 	case storeOwnedDocNarrowLength8:
-		off += uint64(ordinal) * storeOwnedNarrowLength8ValueLen
+		off := storeMappedCompactTapeOffset(srcEnd) + uint64(ordinal)*storeOwnedNarrowLength8ValueLen
 		start := uint32(binary.LittleEndian.Uint16(s.source[off : off+2]))
 		value.Span = start | (start+uint32(s.source[off+2]))<<16
 		value.Info = uint32(s.source[off+3]) << document.InfoKindShift
 	case storeOwnedDocNarrow:
-		off += uint64(ordinal) * storeOwnedNarrowValueLen
+		off := storeMappedCompactTapeOffset(srcEnd) + uint64(ordinal)*storeOwnedNarrowValueLen
 		value.Span = binary.LittleEndian.Uint32(s.source[off : off+4])
 		value.Info = uint32(s.source[off+4]) << document.InfoKindShift
 	default:
-		off += uint64(ordinal) * uint64(unsafe.Sizeof(ShapeNarrowValue{}))
+		off := persistAlign8(srcEnd) + uint64(ordinal)*uint64(unsafe.Sizeof(ShapeNarrowValue{}))
 		value = *(*ShapeNarrowValue)(unsafe.Pointer(&s.source[off]))
 	}
 	runtime.KeepAlive(s.mappedDocs)
