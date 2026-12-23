@@ -27,12 +27,16 @@ const (
 	xcb2HeaderFixed = 8 // magic(4)+ver(1)+flags(1)+colCount(2)
 	xcb2CRCBytes    = 4
 	xcb2LZ4MinBytes = 256
-	xcb2MinRows     = 8 // small blocks stay on colwire v1 plain framing
+	xcb2MinRows     = 2 // handle small batches (2..7 rows) in XCB2; 1-row plain v1 stays smaller & passes TestBlockLimits
 
 	xcbColInt64      uint8 = 0
 	xcbColDecimal    uint8 = 1
 	xcbColDict       uint8 = 2
 	xcbColStructural uint8 = 3
+	xcbColBool       uint8 = 4
+	xcbColNull       uint8 = 5
+	xcbColKindMask   uint8 = 0x7f
+	xcbColHasNullBit uint8 = 0x80
 )
 
 var (
@@ -60,14 +64,23 @@ func xcbColType(kind uint8) colwire.StreamColType {
 	}
 }
 
+func isCSB2SideOnlyKind(kind uint8) bool {
+	base := kind & xcbColKindMask
+	return base == xcbColBool || base == xcbColNull
+}
+
 func fillCSB2Spec(dst []colwire.StreamColSpec, kinds []uint8) []colwire.StreamColSpec {
-	dst = slices.Grow(dst[:0], len(kinds))[:len(kinds)]
-	for i, k := range kinds {
-		s := colwire.StreamColSpec{Type: xcbColType(k)}
-		if k == xcbColDict {
+	dst = dst[:0]
+	for _, k := range kinds {
+		base := k & xcbColKindMask
+		if base == xcbColBool || base == xcbColNull {
+			continue
+		}
+		s := colwire.StreamColSpec{Type: xcbColType(base)}
+		if base == xcbColDict {
 			s.MaxDictEntries = colwire.DefaultStreamDictMaxEntries
 		}
-		dst[i] = s
+		dst = append(dst, s)
 	}
 	return dst
 }
@@ -128,6 +141,12 @@ func isCSB2CleanString(c *query.Cell) ([]byte, bool) {
 // classifyCSB2Cell returns the XCB2 column class for a single cell (using
 // xcbColStructural as the generic clean-string class before cardinality choice).
 func classifyCSB2Cell(c *query.Cell) (uint8, bool) {
+	if c.IsNull() {
+		return xcbColNull, true
+	}
+	if _, ok := c.Bool(); ok {
+		return xcbColBool, true
+	}
 	if _, ok := isCSB2Int(c); ok {
 		return xcbColInt64, true
 	}
@@ -230,7 +249,19 @@ func pickStringColKindStaged(st *csb2ColStage) uint8 {
 	if n == 0 {
 		return xcbColStructural
 	}
-	if looksStructural(st.bytes[:st.ends[0]]) {
+	if st.hasNull {
+		var start uint32
+		for i := range n {
+			end := st.ends[i]
+			if !bitmapGet(st.nulls, i) {
+				if looksStructural(st.bytes[start:end]) {
+					return xcbColStructural
+				}
+				break
+			}
+			start = end
+		}
+	} else if looksStructural(st.bytes[:st.ends[0]]) {
 		return xcbColStructural
 	}
 	const sampleCap = 128
@@ -240,6 +271,10 @@ func pickStringColKindStaged(st *csb2ColStage) uint8 {
 	var start uint32
 	for i := range sample {
 		end := st.ends[i]
+		if st.hasNull && bitmapGet(st.nulls, i) {
+			start = end
+			continue
+		}
 		h := fnv1a64(st.bytes[start:end])
 		start = end
 		idx := uint8(h ^ (h >> 8))
@@ -262,20 +297,164 @@ func pickStringColKindStaged(st *csb2ColStage) uint8 {
 	return xcbColDict
 }
 
+func bitmapBytes(n int) int { return (n + 7) >> 3 }
+
+func bitmapGet(b []byte, i int) bool {
+	return b[i>>3]&(1<<uint(i&7)) != 0
+}
+
+func bitmapSet(b []byte, i int) {
+	b[i>>3] |= 1 << uint(i&7)
+}
+
+func growZeroBitmap(b []byte, n int) []byte {
+	need := bitmapBytes(n)
+	if cap(b) < need {
+		grown := make([]byte, need)
+		copy(grown, b)
+		return grown
+	}
+	if len(b) < need {
+		old := len(b)
+		b = b[:need]
+		clear(b[old:])
+	}
+	return b
+}
+
 // csb2ColStage is a pointer-free (noscan) per-column staging buffer used by
 // Producer blocks so staged rows never incur GC pointer scanning.
 type csb2ColStage struct {
-	kind  uint8
-	ints  []int64
-	bytes []byte
-	ends  []uint32
+	kind    uint8
+	hasNull bool
+	rows    int
+	ints    []int64
+	bytes   []byte
+	ends    []uint32
+	nulls   []byte // LSB-first null bitmap (allocated lazily only when hasNull)
+	bools   []byte // LSB-first bool bitmap (used when kind == xcbColBool)
 }
 
 func (s *csb2ColStage) reset() {
 	s.kind = 0
+	s.hasNull = false
+	s.rows = 0
 	s.ints = s.ints[:0]
 	s.bytes = s.bytes[:0]
 	s.ends = s.ends[:0]
+	s.nulls = s.nulls[:0]
+	s.bools = s.bools[:0]
+}
+
+func (s *csb2ColStage) truncate(prevRows int) {
+	s.rows = prevRows
+	if len(s.ints) > prevRows {
+		s.ints = s.ints[:prevRows]
+	}
+	if len(s.ends) > prevRows {
+		s.ends = s.ends[:prevRows]
+		if prevRows == 0 {
+			s.bytes = s.bytes[:0]
+		} else {
+			s.bytes = s.bytes[:s.ends[prevRows-1]]
+		}
+	}
+	needBits := bitmapBytes(prevRows)
+	if len(s.nulls) > needBits {
+		s.nulls = s.nulls[:needBits]
+	}
+	if needBits > 0 && len(s.nulls) == needBits && prevRows&7 != 0 {
+		s.nulls[needBits-1] &= (1 << uint(prevRows&7)) - 1
+	}
+	if len(s.bools) > needBits {
+		s.bools = s.bools[:needBits]
+	}
+	if needBits > 0 && len(s.bools) == needBits && prevRows&7 != 0 {
+		s.bools[needBits-1] &= (1 << uint(prevRows&7)) - 1
+	}
+	if prevRows == 0 {
+		s.hasNull = false
+	}
+}
+
+func (s *csb2ColStage) markNullAt(row int) {
+	s.hasNull = true
+	s.nulls = growZeroBitmap(s.nulls, row+1)
+	bitmapSet(s.nulls, row)
+}
+
+// upgradeFromNull promotes an all-NULL staged column of s.rows rows into realKind.
+func (s *csb2ColStage) upgradeFromNull(realKind uint8) {
+	n := s.rows
+	s.kind = realKind
+	s.hasNull = true
+	s.nulls = growZeroBitmap(s.nulls, n)
+	for i := range n {
+		bitmapSet(s.nulls, i)
+	}
+	switch realKind {
+	case xcbColInt64:
+		s.ints = slices.Grow(s.ints[:0], n)[:n]
+		clear(s.ints)
+	case xcbColDecimal:
+		s.bytes = s.bytes[:0]
+		s.ends = slices.Grow(s.ends[:0], n)[:n]
+		for i := range n {
+			s.bytes = append(s.bytes, '0')
+			s.ends[i] = uint32(len(s.bytes))
+		}
+	case xcbColDict, xcbColStructural:
+		s.bytes = s.bytes[:0]
+		s.ends = slices.Grow(s.ends[:0], n)[:n]
+		clear(s.ends)
+	case xcbColBool:
+		s.bools = growZeroBitmap(s.bools[:0], n)
+		clear(s.bools)
+	}
+}
+
+func (s *csb2ColStage) appendNullDummy() bool {
+	row := s.rows
+	s.markNullAt(row)
+	switch s.kind {
+	case xcbColNull:
+		s.rows++
+		return true
+	case xcbColInt64:
+		s.ints = append(s.ints, 0)
+		s.rows++
+		return true
+	case xcbColDecimal:
+		if uint64(len(s.bytes))+1 > math.MaxUint32 {
+			return false
+		}
+		s.bytes = append(s.bytes, '0')
+		s.ends = append(s.ends, uint32(len(s.bytes)))
+		s.rows++
+		return true
+	case xcbColDict, xcbColStructural:
+		// Reuse last non-null value so structural codecs (UUID/TS/IPv4) stay homogeneous.
+		if len(s.ends) > 0 {
+			var start uint32
+			if len(s.ends) > 1 {
+				start = s.ends[len(s.ends)-2]
+			}
+			prev := s.bytes[start:s.ends[len(s.ends)-1]]
+			if uint64(len(s.bytes))+uint64(len(prev)) > math.MaxUint32 {
+				return false
+			}
+			s.bytes = append(s.bytes, prev...)
+		}
+		s.ends = append(s.ends, uint32(len(s.bytes)))
+		s.rows++
+		return true
+	case xcbColBool:
+		s.bools = growZeroBitmap(s.bools, row+1)
+		s.rows++
+		return true
+	default:
+		return false
+	}
 }
 
 // appendCells gathers rows at positions from col into s, failing cleanly if any
@@ -285,54 +464,64 @@ func (s *csb2ColStage) appendCells(col []query.Cell, positions []int32, setKind 
 		return true
 	}
 	if setKind {
-		k, ok := classifyCSB2Cell(&col[positions[0]])
-		if !ok {
-			return false
-		}
-		s.kind = k
+		s.reset()
+		s.kind = xcbColNull
 	}
-	switch s.kind {
-	case xcbColInt64:
-		s.ints = slices.Grow(s.ints, len(positions))
-		for _, pos := range positions {
-			v, ok := isCSB2Int(&col[pos])
+	if s.hasNull {
+		s.nulls = growZeroBitmap(s.nulls, s.rows+len(positions))
+	}
+	for _, pos := range positions {
+		cell := &col[pos]
+		if cell.IsNull() {
+			if !s.appendNullDummy() {
+				return false
+			}
+			continue
+		}
+		if s.kind == xcbColNull {
+			k, ok := classifyCSB2Cell(cell)
+			if !ok || k == xcbColNull {
+				return false
+			}
+			s.upgradeFromNull(k)
+			s.nulls = growZeroBitmap(s.nulls, s.rows+len(positions))
+		}
+		switch s.kind {
+		case xcbColInt64:
+			v, ok := isCSB2Int(cell)
 			if !ok {
 				return false
 			}
 			s.ints = append(s.ints, v)
-		}
-		return true
-	case xcbColDecimal:
-		s.ends = slices.Grow(s.ends, len(positions))
-		for _, pos := range positions {
-			raw, ok := isCSB2Decimal(&col[pos])
-			if !ok {
-				return false
-			}
-			if uint64(len(s.bytes))+uint64(len(raw)) > math.MaxUint32 {
+		case xcbColDecimal:
+			raw, ok := isCSB2Decimal(cell)
+			if !ok || uint64(len(s.bytes))+uint64(len(raw)) > math.MaxUint32 {
 				return false
 			}
 			s.bytes = append(s.bytes, raw...)
 			s.ends = append(s.ends, uint32(len(s.bytes)))
-		}
-		return true
-	case xcbColDict, xcbColStructural:
-		s.ends = slices.Grow(s.ends, len(positions))
-		for _, pos := range positions {
-			raw, ok := isCSB2CleanString(&col[pos])
-			if !ok {
-				return false
-			}
-			if uint64(len(s.bytes))+uint64(len(raw)) > math.MaxUint32 {
+		case xcbColDict, xcbColStructural:
+			raw, ok := isCSB2CleanString(cell)
+			if !ok || uint64(len(s.bytes))+uint64(len(raw)) > math.MaxUint32 {
 				return false
 			}
 			s.bytes = append(s.bytes, raw...)
 			s.ends = append(s.ends, uint32(len(s.bytes)))
+		case xcbColBool:
+			bv, ok := cell.Bool()
+			if !ok {
+				return false
+			}
+			s.bools = growZeroBitmap(s.bools, s.rows+1)
+			if bv {
+				bitmapSet(s.bools, s.rows)
+			}
+		default:
+			return false
 		}
-		return true
-	default:
-		return false
+		s.rows++
 	}
+	return true
 }
 
 // appendAllCells appends every cell in col into s (used by AppendBlock fast path).
@@ -340,26 +529,75 @@ func (s *csb2ColStage) appendAllCells(col []query.Cell) bool {
 	if len(col) == 0 {
 		return false
 	}
-	k, ok := classifyCSB2Cell(&col[0])
-	if !ok {
+	s.reset()
+	s.kind = xcbColNull
+	// Fast non-null path: scan first non-null row and keep s.nulls untouched if no nulls occur.
+	firstNonNull := -1
+	for i := range col {
+		if !col[i].IsNull() {
+			firstNonNull = i
+			break
+		}
+	}
+	if firstNonNull < 0 {
+		s.rows = len(col)
+		return true
+	}
+	k, ok := classifyCSB2Cell(&col[firstNonNull])
+	if !ok || k == xcbColNull {
 		return false
 	}
 	s.kind = k
+	if firstNonNull > 0 {
+		s.hasNull = true
+		s.nulls = growZeroBitmap(s.nulls, len(col))
+		clear(s.nulls)
+		for i := range firstNonNull {
+			bitmapSet(s.nulls, i)
+		}
+	}
 	switch k {
 	case xcbColInt64:
 		s.ints = slices.Grow(s.ints[:0], len(col))[:len(col)]
-		for i := range col {
+		clear(s.ints[:firstNonNull])
+		for i := firstNonNull; i < len(col); i++ {
+			if col[i].IsNull() {
+				if !s.hasNull {
+					s.hasNull = true
+					s.nulls = growZeroBitmap(s.nulls, len(col))
+					clear(s.nulls)
+				}
+				bitmapSet(s.nulls, i)
+				s.ints[i] = 0
+				continue
+			}
 			v, ok := isCSB2Int(&col[i])
 			if !ok {
 				return false
 			}
 			s.ints[i] = v
 		}
+		s.rows = len(col)
 		return true
 	case xcbColDecimal:
 		s.bytes = s.bytes[:0]
 		s.ends = slices.Grow(s.ends[:0], len(col))[:len(col)]
-		for i := range col {
+		for i := range firstNonNull {
+			s.bytes = append(s.bytes, '0')
+			s.ends[i] = uint32(len(s.bytes))
+		}
+		for i := firstNonNull; i < len(col); i++ {
+			if col[i].IsNull() {
+				if !s.hasNull {
+					s.hasNull = true
+					s.nulls = growZeroBitmap(s.nulls, len(col))
+					clear(s.nulls)
+				}
+				bitmapSet(s.nulls, i)
+				s.bytes = append(s.bytes, '0')
+				s.ends[i] = uint32(len(s.bytes))
+				continue
+			}
 			raw, ok := isCSB2Decimal(&col[i])
 			if !ok || uint64(len(s.bytes))+uint64(len(raw)) > math.MaxUint32 {
 				return false
@@ -367,18 +605,75 @@ func (s *csb2ColStage) appendAllCells(col []query.Cell) bool {
 			s.bytes = append(s.bytes, raw...)
 			s.ends[i] = uint32(len(s.bytes))
 		}
+		s.rows = len(col)
 		return true
 	case xcbColStructural:
 		s.bytes = s.bytes[:0]
 		s.ends = slices.Grow(s.ends[:0], len(col))[:len(col)]
-		for i := range col {
+		firstRaw, ok := isCSB2CleanString(&col[firstNonNull])
+		if !ok || uint64(firstNonNull+1)*uint64(len(firstRaw)) > math.MaxUint32 {
+			return false
+		}
+		for i := range firstNonNull {
+			s.bytes = append(s.bytes, firstRaw...)
+			s.ends[i] = uint32(len(s.bytes))
+		}
+		var lastStart uint32
+		lastEnd := uint32(len(s.bytes))
+		for i := firstNonNull; i < len(col); i++ {
+			if col[i].IsNull() {
+				if !s.hasNull {
+					s.hasNull = true
+					s.nulls = growZeroBitmap(s.nulls, len(col))
+					clear(s.nulls)
+				}
+				bitmapSet(s.nulls, i)
+				if lastEnd > lastStart {
+					prev := s.bytes[lastStart:lastEnd]
+					if uint64(len(s.bytes))+uint64(len(prev)) > math.MaxUint32 {
+						return false
+					}
+					prevStart := uint32(len(s.bytes))
+					s.bytes = append(s.bytes, prev...)
+					lastStart = prevStart
+					lastEnd = uint32(len(s.bytes))
+				}
+				s.ends[i] = lastEnd
+				continue
+			}
 			raw, ok := isCSB2CleanString(&col[i])
 			if !ok || uint64(len(s.bytes))+uint64(len(raw)) > math.MaxUint32 {
 				return false
 			}
+			lastStart = uint32(len(s.bytes))
 			s.bytes = append(s.bytes, raw...)
-			s.ends[i] = uint32(len(s.bytes))
+			lastEnd = uint32(len(s.bytes))
+			s.ends[i] = lastEnd
 		}
+		s.rows = len(col)
+		return true
+	case xcbColBool:
+		s.bools = growZeroBitmap(s.bools[:0], len(col))
+		clear(s.bools)
+		for i := firstNonNull; i < len(col); i++ {
+			if col[i].IsNull() {
+				if !s.hasNull {
+					s.hasNull = true
+					s.nulls = growZeroBitmap(s.nulls, len(col))
+					clear(s.nulls)
+				}
+				bitmapSet(s.nulls, i)
+				continue
+			}
+			bv, ok := col[i].Bool()
+			if !ok {
+				return false
+			}
+			if bv {
+				bitmapSet(s.bools, i)
+			}
+		}
+		s.rows = len(col)
 		return true
 	default:
 		return false
@@ -410,32 +705,67 @@ func (e *csb2EncState) ensureEncoder(kinds []uint8) *colwire.StreamBatchEncoder 
 	return e.enc
 }
 
+func xcb2SideBytes(kinds []uint8, n int) int {
+	bm := bitmapBytes(n)
+	total := 0
+	for _, k := range kinds {
+		base := k & xcbColKindMask
+		if base == xcbColNull {
+			continue
+		}
+		if k&xcbColHasNullBit != 0 {
+			total += bm
+		}
+		if base == xcbColBool {
+			total += bm
+		}
+	}
+	return total
+}
+
 func (e *csb2EncState) encodeStages(dst []byte, stages []csb2ColStage, n int) ([]byte, bool) {
 	numCols := len(stages)
 	if numCols == 0 || numCols > int(MaxBlockColumns) || n < xcb2MinRows {
 		return dst, false
 	}
 	e.kinds = slices.Grow(e.kinds[:0], numCols)[:numCols]
-	e.cols = slices.Grow(e.cols[:0], numCols)[:numCols]
+	e.cols = e.cols[:0]
 
 	totalStrRows := 0
+	csbCols := 0
 	for c := range stages {
-		k := stages[c].kind
+		st := &stages[c]
+		k := st.kind
 		if k == xcbColStructural || k == xcbColDict {
-			k = pickStringColKindStaged(&stages[c])
+			k = pickStringColKindStaged(st)
+		}
+		if k != xcbColNull && st.hasNull {
+			k |= xcbColHasNullBit
 		}
 		e.kinds[c] = k
-		if k != xcbColInt64 {
+		base := k & xcbColKindMask
+		if base == xcbColBool || base == xcbColNull {
+			continue
+		}
+		csbCols++
+		if base != xcbColInt64 {
 			totalStrRows += n
 		}
 	}
 
+	e.cols = slices.Grow(e.cols[:0], csbCols)[:csbCols]
 	e.strRows = slices.Grow(e.strRows[:0], totalStrRows)[:totalStrRows]
+	colIdx := 0
 	rowOff := 0
 	for c := range stages {
 		st := &stages[c]
-		if e.kinds[c] == xcbColInt64 {
-			e.cols[c] = colwire.StreamColData{Ints: st.ints[:n]}
+		base := e.kinds[c] & xcbColKindMask
+		if base == xcbColBool || base == xcbColNull {
+			continue
+		}
+		if base == xcbColInt64 {
+			e.cols[colIdx] = colwire.StreamColData{Ints: st.ints[:n]}
+			colIdx++
 			continue
 		}
 		chunk := e.strRows[rowOff : rowOff+n]
@@ -447,7 +777,59 @@ func (e *csb2EncState) encodeStages(dst []byte, stages []csb2ColStage, n int) ([
 			chunk[i] = b[start:end:end]
 			start = end
 		}
-		e.cols[c] = colwire.StreamColData{Strings: chunk}
+		e.cols[colIdx] = colwire.StreamColData{Strings: chunk}
+		colIdx++
+	}
+
+	// Build raw payload: optional side bitmaps (nulls + bools) + optional CSB2 frame.
+	// If side-only (all bool/null columns), store rowCount(4) + side bitmaps.
+	bm := bitmapBytes(n)
+	sideLen := xcb2SideBytes(e.kinds, n)
+	rawBuf := e.rawBuf[:0]
+	if csbCols == 0 {
+		var rcBuf [4]byte
+		binary.LittleEndian.PutUint32(rcBuf[:], uint32(n))
+		rawBuf = append(rawBuf, rcBuf[:]...)
+	}
+	if sideLen > 0 {
+		rawBuf = slices.Grow(rawBuf, sideLen)
+		for c, k := range e.kinds {
+			st := &stages[c]
+			base := k & xcbColKindMask
+			if base == xcbColNull {
+				continue
+			}
+			if k&xcbColHasNullBit != 0 {
+				rawBuf = append(rawBuf, st.nulls[:bm]...)
+			}
+			if base == xcbColBool {
+				rawBuf = append(rawBuf, st.bools[:bm]...)
+			}
+		}
+	}
+	if csbCols > 0 {
+		enc := e.ensureEncoder(e.kinds)
+		var err error
+		rawBuf, err = enc.EncodeBatchInto(rawBuf, e.cols)
+		if err != nil {
+			return dst, false
+		}
+	}
+	e.rawBuf = rawBuf
+
+	flags := uint8(0)
+	payload := rawBuf
+	var rawLenPrefix [4]byte
+	if len(rawBuf) >= xcb2LZ4MinBytes {
+		bound := lz4.CompressBlockBound(len(rawBuf))
+		e.lz4Buf = slices.Grow(e.lz4Buf[:0], bound)[:bound]
+		nComp, cerr := e.lz4Comp.CompressBlock(rawBuf, e.lz4Buf)
+		// Only apply LZ4 when it saves at least 12.5% (including the 4-byte raw length prefix).
+		if cerr == nil && nComp > 0 && nComp+4 < len(rawBuf)-len(rawBuf)/8 {
+			flags = xcb2FlagLZ4
+			binary.LittleEndian.PutUint32(rawLenPrefix[:], uint32(len(rawBuf)))
+			payload = e.lz4Buf[:nComp]
+		}
 	}
 
 	start := len(dst)
@@ -459,29 +841,6 @@ func (e *csb2EncState) encodeStages(dst []byte, stages []csb2ColStage, n int) ([
 	} else {
 		dst = dst[:start+hdrLen]
 	}
-
-	enc := e.ensureEncoder(e.kinds)
-	rawFrame, err := enc.EncodeBatchInto(e.rawBuf[:0], e.cols)
-	if err != nil {
-		return dst[:start], false
-	}
-	e.rawBuf = rawFrame
-
-	flags := uint8(0)
-	payload := rawFrame
-	var rawLenPrefix [4]byte
-	if len(rawFrame) >= xcb2LZ4MinBytes {
-		bound := lz4.CompressBlockBound(len(rawFrame))
-		e.lz4Buf = slices.Grow(e.lz4Buf[:0], bound)[:bound]
-		nComp, cerr := e.lz4Comp.CompressBlock(rawFrame, e.lz4Buf)
-		// Only apply LZ4 when it saves at least 12.5% (including the 4-byte raw length prefix).
-		if cerr == nil && nComp > 0 && nComp+4 < len(rawFrame)-len(rawFrame)/8 {
-			flags = xcb2FlagLZ4
-			binary.LittleEndian.PutUint32(rawLenPrefix[:], uint32(len(rawFrame)))
-			payload = e.lz4Buf[:nComp]
-		}
-	}
-
 	hdr := dst[start : start+xcb2HeaderFixed+numCols]
 	copy(hdr[:4], xcb2Magic)
 	hdr[4] = xcb2Version
@@ -497,6 +856,14 @@ func (e *csb2EncState) encodeStages(dst []byte, stages []csb2ColStage, n int) ([
 		var bodyCRC [xcb2CRCBytes]byte
 		binary.LittleEndian.PutUint32(bodyCRC[:], crc32.Checksum(dst[bodyStart-4:], xcb2CRCTable))
 		dst = append(dst, bodyCRC[:]...)
+		return dst, true
+	}
+	if sideLen > 0 || csbCols == 0 {
+		bodyStart := len(dst)
+		dst = append(dst, payload...)
+		var sideCRC [xcb2CRCBytes]byte
+		binary.LittleEndian.PutUint32(sideCRC[:], crc32.Checksum(dst[bodyStart:], xcb2CRCTable))
+		dst = append(dst, sideCRC[:]...)
 		return dst, true
 	}
 	dst = append(dst, payload...)
@@ -536,11 +903,7 @@ func parseXCB2Header(data []byte, wantCols int) (kinds []uint8, flags uint8, bod
 	}
 	hdrEnd := xcb2HeaderFixed + colCount
 	frameStart := hdrEnd + xcb2CRCBytes
-	minBody := 20
-	if flags&xcb2FlagLZ4 != 0 {
-		minBody = 4 + 1 + xcb2CRCBytes
-	}
-	if len(data) < frameStart+minBody {
+	if len(data) < frameStart+4 {
 		return nil, 0, nil, ErrBlockData
 	}
 	wantCRC := binary.LittleEndian.Uint32(data[hdrEnd:frameStart])
@@ -548,10 +911,33 @@ func parseXCB2Header(data []byte, wantCols int) (kinds []uint8, flags uint8, bod
 		return nil, 0, nil, ErrBlockData
 	}
 	kinds = data[xcb2HeaderFixed:hdrEnd]
+	csbCols := 0
+	hasSide := false
 	for _, k := range kinds {
-		if k > xcbColStructural {
+		base := k & xcbColKindMask
+		if base > xcbColNull {
 			return nil, 0, nil, ErrBlockData
 		}
+		if base == xcbColNull && k&xcbColHasNullBit != 0 {
+			return nil, 0, nil, ErrBlockData
+		}
+		if base == xcbColBool || k&xcbColHasNullBit != 0 {
+			hasSide = true
+		}
+		if base != xcbColBool && base != xcbColNull {
+			csbCols++
+		}
+	}
+	minBody := 20
+	if flags&xcb2FlagLZ4 != 0 {
+		minBody = 4 + 1 + xcb2CRCBytes
+	} else if csbCols == 0 {
+		minBody = 4 + xcb2CRCBytes
+	} else if hasSide {
+		minBody = 20 + xcb2CRCBytes
+	}
+	if len(data) < frameStart+minBody {
+		return nil, 0, nil, ErrBlockData
 	}
 	return kinds, flags, data[frameStart:], nil
 }
@@ -697,8 +1083,19 @@ func readXCB2WithState(st *csb2DecState, rows *colwire.Rows, batch *Batch, colum
 	if err != nil {
 		return err
 	}
+	n := int(batch.Rows)
+	if n <= 0 || uint64(columns)*uint64(n) > MaxBlockCells {
+		return ErrBlockData
+	}
+	csbCols := 0
+	for _, k := range kinds {
+		if !isCSB2SideOnlyKind(k) {
+			csbCols++
+		}
+	}
+	sideLen := xcb2SideBytes(kinds, n)
 
-	frame := body
+	rawPayload := body
 	if flags&xcb2FlagLZ4 != 0 {
 		bodyPayloadLen := len(body) - xcb2CRCBytes
 		wantBodyCRC := binary.LittleEndian.Uint32(body[bodyPayloadLen:])
@@ -706,7 +1103,7 @@ func readXCB2WithState(st *csb2DecState, rows *colwire.Rows, batch *Batch, colum
 			return ErrBlockData
 		}
 		rawLen := int(binary.LittleEndian.Uint32(body[:4]))
-		if rawLen < 20 || rawLen > maxDecodedBlock {
+		if rawLen < sideLen || rawLen > maxDecodedBlock {
 			return ErrBlockData
 		}
 		st.lz4Buf = slices.Grow(st.lz4Buf[:0], rawLen)[:rawLen]
@@ -714,31 +1111,89 @@ func readXCB2WithState(st *csb2DecState, rows *colwire.Rows, batch *Batch, colum
 		if uerr != nil || uncomp != rawLen {
 			return ErrBlockData
 		}
-		frame = st.lz4Buf[:uncomp]
+		rawPayload = st.lz4Buf[:uncomp]
+	} else if sideLen > 0 || csbCols == 0 {
+		bodyPayloadLen := len(body) - xcb2CRCBytes
+		wantBodyCRC := binary.LittleEndian.Uint32(body[bodyPayloadLen:])
+		if crc32.Checksum(body[:bodyPayloadLen], xcb2CRCTable) != wantBodyCRC {
+			return ErrBlockData
+		}
+		rawPayload = body[:bodyPayloadLen]
 	}
 
-	dec := st.ensureDecoder(kinds)
-	if err := dec.DecodeBatchInto(&st.out, frame); err != nil {
-		return errors.Join(ErrBlockData, err)
+	off := 0
+	if csbCols == 0 {
+		if len(rawPayload) < 4 {
+			return ErrBlockData
+		}
+		if int(binary.LittleEndian.Uint32(rawPayload[:4])) != n {
+			return ErrBlockData
+		}
+		off = 4
 	}
-	n := st.out.RowCount
-	if uint32(n) != batch.Rows || uint64(columns)*uint64(n) > MaxBlockCells {
+	if len(rawPayload)-off < sideLen {
 		return ErrBlockData
 	}
+	side := rawPayload[off : off+sideLen]
+	frame := rawPayload[off+sideLen:]
+	if csbCols == 0 {
+		if len(frame) != 0 {
+			return ErrBlockData
+		}
+	} else {
+		dec := st.ensureDecoder(kinds)
+		if err := dec.DecodeBatchInto(&st.out, frame); err != nil {
+			return errors.Join(ErrBlockData, err)
+		}
+		if st.out.RowCount != n {
+			return ErrBlockData
+		}
+	}
 
-	// Pre-compute total flat byte slab needed for decimals and quoted strings.
+	// Pre-compute total flat byte slab needed for non-null decimals and quoted strings.
+	bm := bitmapBytes(n)
+	sideOff := 0
+	colIdx := 0
 	totalBytes := 0
-	for c, k := range kinds {
-		switch k {
+	for _, k := range kinds {
+		base := k & xcbColKindMask
+		var nulls []byte
+		if k&xcbColHasNullBit != 0 {
+			nulls = side[sideOff : sideOff+bm]
+			sideOff += bm
+		}
+		if base == xcbColBool {
+			sideOff += bm
+			continue
+		}
+		if base == xcbColNull {
+			continue
+		}
+		switch base {
 		case xcbColDecimal:
-			for _, raw := range st.out.Cols[c].Strings {
+			strs := st.out.Cols[colIdx].Strings
+			if len(strs) != n {
+				return ErrBlockData
+			}
+			for i, raw := range strs {
+				if nulls != nil && bitmapGet(nulls, i) {
+					continue
+				}
 				totalBytes += len(raw)
 			}
 		case xcbColDict, xcbColStructural:
-			for _, raw := range st.out.Cols[c].Strings {
+			strs := st.out.Cols[colIdx].Strings
+			if len(strs) != n {
+				return ErrBlockData
+			}
+			for i, raw := range strs {
+				if nulls != nil && bitmapGet(nulls, i) {
+					continue
+				}
 				totalBytes += len(raw) + 2
 			}
 		}
+		colIdx++
 	}
 	if totalBytes > maxDecodedBlock {
 		return ErrBlockData
@@ -754,23 +1209,61 @@ func readXCB2WithState(st *csb2DecState, rows *colwire.Rows, batch *Batch, colum
 	}
 
 	st.ensureScratch(columns, n)
+	sideOff = 0
+	colIdx = 0
 	for c, k := range kinds {
+		base := k & xcbColKindMask
 		cells := st.colBufs[c][:n]
-		switch k {
+		var nulls []byte
+		if k&xcbColHasNullBit != 0 {
+			nulls = side[sideOff : sideOff+bm]
+			sideOff += bm
+		}
+		switch base {
+		case xcbColNull:
+			for i := range n {
+				cells[i] = query.NullCell()
+			}
+		case xcbColBool:
+			bools := side[sideOff : sideOff+bm]
+			sideOff += bm
+			for i := range n {
+				if nulls != nil && bitmapGet(nulls, i) {
+					cells[i] = query.NullCell()
+					continue
+				}
+				cells[i] = query.BoolCell(bitmapGet(bools, i))
+			}
 		case xcbColInt64:
-			vals := st.out.Cols[c].Ints
+			vals := st.out.Cols[colIdx].Ints
+			colIdx++
 			if len(vals) != n {
 				return ErrBlockData
 			}
-			for i, v := range vals {
-				cells[i] = query.Int64Cell(v)
+			if nulls == nil {
+				for i, v := range vals {
+					cells[i] = query.Int64Cell(v)
+				}
+			} else {
+				for i, v := range vals {
+					if bitmapGet(nulls, i) {
+						cells[i] = query.NullCell()
+					} else {
+						cells[i] = query.Int64Cell(v)
+					}
+				}
 			}
 		case xcbColDecimal:
-			strs := st.out.Cols[c].Strings
+			strs := st.out.Cols[colIdx].Strings
+			colIdx++
 			if len(strs) != n {
 				return ErrBlockData
 			}
 			for i, raw := range strs {
+				if nulls != nil && bitmapGet(nulls, i) {
+					cells[i] = query.NullCell()
+					continue
+				}
 				f, ok := fastParseDecimalFloat64(raw)
 				if !ok {
 					return ErrBlockData
@@ -780,11 +1273,16 @@ func readXCB2WithState(st *csb2DecState, rows *colwire.Rows, batch *Batch, colum
 				cells[i] = query.FloatSpellingCell(f, arena[start:len(arena):len(arena)])
 			}
 		case xcbColDict, xcbColStructural:
-			strs := st.out.Cols[c].Strings
+			strs := st.out.Cols[colIdx].Strings
+			colIdx++
 			if len(strs) != n {
 				return ErrBlockData
 			}
 			for i, raw := range strs {
+				if nulls != nil && bitmapGet(nulls, i) {
+					cells[i] = query.NullCell()
+					continue
+				}
 				if !isValidCleanStringContent(raw) {
 					return ErrBlockData
 				}
@@ -848,9 +1346,25 @@ func materializeStageToHeld(stages []csb2ColStage, n int, held *colwire.Rows, ar
 		st := &stages[c]
 		cells := make([]query.Cell, n)
 		switch st.kind {
+		case xcbColNull:
+			for i := range n {
+				cells[i] = query.NullCell()
+			}
+		case xcbColBool:
+			for i := range n {
+				if st.hasNull && bitmapGet(st.nulls, i) {
+					cells[i] = query.NullCell()
+				} else {
+					cells[i] = query.BoolCell(bitmapGet(st.bools, i))
+				}
+			}
 		case xcbColInt64:
 			for i := range n {
-				cells[i] = query.Int64Cell(st.ints[i])
+				if st.hasNull && bitmapGet(st.nulls, i) {
+					cells[i] = query.NullCell()
+				} else {
+					cells[i] = query.Int64Cell(st.ints[i])
+				}
 			}
 		case xcbColDecimal:
 			var start uint32
@@ -858,6 +1372,10 @@ func materializeStageToHeld(stages []csb2ColStage, n int, held *colwire.Rows, ar
 				end := st.ends[i]
 				raw := st.bytes[start:end]
 				start = end
+				if st.hasNull && bitmapGet(st.nulls, i) {
+					cells[i] = query.NullCell()
+					continue
+				}
 				f, ok := fastParseDecimalFloat64(raw)
 				if !ok {
 					return arena, ErrBlockData
@@ -872,6 +1390,10 @@ func materializeStageToHeld(stages []csb2ColStage, n int, held *colwire.Rows, ar
 				end := st.ends[i]
 				raw := st.bytes[start:end]
 				start = end
+				if st.hasNull && bitmapGet(st.nulls, i) {
+					cells[i] = query.NullCell()
+					continue
+				}
 				off := len(arena)
 				arena = append(arena, '"')
 				arena = append(arena, raw...)

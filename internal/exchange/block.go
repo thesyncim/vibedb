@@ -175,18 +175,7 @@ func (b *block) addIndexed(dst []byte, rows *colwire.Rows, positions []int32, pa
 			}
 			// Roll back partial append on the failing column and earlier columns.
 			for c := range b.stage {
-				st := &b.stage[c]
-				if len(st.ints) > prevRows {
-					st.ints = st.ints[:prevRows]
-				}
-				if len(st.ends) > prevRows {
-					st.ends = st.ends[:prevRows]
-					if prevRows == 0 {
-						st.bytes = st.bytes[:0]
-					} else {
-						st.bytes = st.bytes[:st.ends[prevRows-1]]
-					}
-				}
+				b.stage[c].truncate(prevRows)
 			}
 			// Materialize previously staged rows into held and switch to legacy path.
 			if prevRows > 0 {

@@ -2,10 +2,12 @@ package query
 
 import (
 	"math"
+	"strings"
 
 	"github.com/thesyncim/vibejson"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
+	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -89,9 +91,33 @@ type columnStream struct {
 // they decode to to ResultBytes, as they are delivered; the sink bounds the
 // values themselves. After an error the sink may hold a
 // prefix of the rows. e.Stats describes the scan, and e.Result is left empty.
+func (s *Statement) onlyScalarWhere() bool {
+	if s == nil || s.nested == nil || s.nested.scalar == nil {
+		return false
+	}
+	n := s.nested
+	if n.scalar.ordered != nil || n.derived != nil || n.relationJoin != nil ||
+		n.tableBatch != nil || n.window != nil || n.set != nil || n.ctes != nil ||
+		n.cte != nil || len(n.subqueries) != 0 || len(n.decorrelated) != 0 {
+		return false
+	}
+	t := s.tree
+	if t == nil || t.Where == nil || t.Distinct || len(t.DistinctOnExprs()) != 0 ||
+		len(t.GroupBy) != 0 || t.Having != nil || len(t.Columns) == 0 {
+		return false
+	}
+	for i := range t.Columns {
+		if t.Columns[i].Scalar != nil {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSink) (bool, error) {
-	if e == nil || s.nested != nil || s.distinctOn != nil || s.extAgg != nil ||
-		s.having.active || s.offset != 0 || s.driverLimit ||
+	scalarWhere := s != nil && s.onlyScalarWhere()
+	if e == nil || (s.nested != nil && !scalarWhere) || s.distinctOn != nil || s.extAgg != nil ||
+		s.having.active || s.offset != 0 || (s.driverLimit && !scalarWhere) ||
 		s.sourceIndependent() || len(args) != s.params || src.file == nil {
 		return false, nil
 	}
@@ -113,7 +139,7 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 	if err != nil {
 		return false, err
 	}
-	if len(p.columns) != s.outputs || !p.columnStreamEligible(span, sink) {
+	if len(p.columns) != s.outputs || !p.columnStreamEligible(span, sink, scalarWhere) {
 		return false, nil
 	}
 	resultRows, resultBytes, err := normalizeResultBudget(e.Options)
@@ -138,6 +164,8 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 	limit := -1
 	if p.hasLimit {
 		limit = p.limit
+	} else if scalarWhere && s.hasLimit {
+		limit = s.limit
 	}
 	var lower, upper []byte
 	exclusive := false
@@ -147,14 +175,14 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 	if err := cancellationError(e.Options.Cancel); err != nil {
 		return true, err
 	}
-	needLeafFilter := p.where != nil && (span == nil || span.predicatePath == "" || span.predicatePath != span.orderedPath)
+	needLeafFilter := scalarWhere || (p.where != nil && (span == nil || span.predicatePath == "" || span.predicatePath != span.orderedPath))
 	if needLeafFilter {
 		rawFilt, ok := sink.(RawFilteredColumnSink)
 		if !ok {
 			return false, nil
 		}
 		var lq storeio.LeafQuery
-		if !c.compileLeafQuery(p, &lq) {
+		if !c.compileLeafQueryForStmt(s, p, args, &lq) {
 			return false, nil
 		}
 		identity := true
@@ -225,12 +253,12 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 
 // columnStreamEligible proves that p returns stored paths unchanged, in
 // primary order, from every row of span or of the whole table.
-func (p *plan) columnStreamEligible(span *FileRangeSource, sink ColumnSink) bool {
+func (p *plan) columnStreamEligible(span *FileRangeSource, sink ColumnSink, scalarWhere bool) bool {
 	if p.grouped || p.hasAggregate || len(p.joins) != 0 || len(p.marks) != 0 ||
 		p.matchCount != 0 || p.requiresSQLDomainScan() || len(p.columns) == 0 {
 		return false
 	}
-	if p.where != nil && (span == nil || span.predicatePath == "" || span.predicatePath != span.orderedPath) {
+	if scalarWhere || (p.where != nil && (span == nil || span.predicatePath == "" || span.predicatePath != span.orderedPath)) {
 		if _, ok := sink.(RawFilteredColumnSink); !ok {
 			return false
 		}
@@ -644,6 +672,41 @@ func (b *leafQueryBuilder) collectAnd(cp *compiledPredicate) bool {
 		}
 		return true
 	}
+	if cp.kind == predCmp && cp.op == Ne {
+		// Lower `col != lit` to `(col IS NOT NULL) AND (NOT (col = lit))` so
+		// NULL and missing values stay FALSE under PostgreSQL 3-valued logic.
+		if b.predLen+2 > len(b.c.leafPreds) {
+			return false
+		}
+		key, ok := b.topKey(cp.col)
+		if !ok {
+			return false
+		}
+		var neg storeio.LeafPredicate
+		switch cp.lit.kind {
+		case kindString:
+			if !isUnescapedJSONString(cp.lit.sval) {
+				return false
+			}
+			sb, ok := b.allocBytes(cp.lit.sval)
+			if !ok {
+				return false
+			}
+			neg = storeio.LeafPredicate{Key: key, Op: storeio.LeafPredEqString, Str: sb, Negate: true}
+		case kindNumber:
+			dec, ok := parsePlainALPDecimal(cp.lit)
+			if !ok {
+				return false
+			}
+			neg = storeio.LeafPredicate{Key: key, Op: storeio.LeafPredEqDecimal, DecLo: dec, DecHi: dec, LoIncl: true, HiIncl: true, Negate: true}
+		default:
+			return false
+		}
+		b.c.leafPreds[b.predLen] = storeio.LeafPredicate{Key: key, Op: storeio.LeafPredIsNotNull}
+		b.c.leafPreds[b.predLen+1] = neg
+		b.predLen += 2
+		return true
+	}
 	if b.predLen >= len(b.c.leafPreds) {
 		return false
 	}
@@ -678,11 +741,25 @@ func (b *leafQueryBuilder) collectAnd(cp *compiledPredicate) bool {
 }
 
 func (c *columnStream) compileLeafQuery(p *plan, dst *storeio.LeafQuery) bool {
-	if p == nil || p.where == nil {
+	return c.compileLeafQueryForStmt(nil, p, nil, dst)
+}
+
+func (c *columnStream) compileLeafQueryForStmt(s *Statement, p *plan, args []any, dst *storeio.LeafQuery) bool {
+	if p == nil {
 		return false
 	}
 	b := leafQueryBuilder{c: c, p: p}
-	if !b.collectAnd(p.where) || (b.predLen == 0 && b.orLen == 0) {
+	if p.where != nil {
+		if !b.collectAnd(p.where) {
+			return false
+		}
+	}
+	if s != nil && s.onlyScalarWhere() {
+		if !b.collectScalarWhere(s.tree.Where, args) {
+			return false
+		}
+	}
+	if b.predLen == 0 && b.orLen == 0 {
 		return false
 	}
 	dst.Preds = c.leafPreds[:b.predLen]
@@ -690,4 +767,307 @@ func (c *columnStream) compileLeafQuery(p *plan, dst *storeio.LeafQuery) bool {
 	dst.Project = nil
 	dst.Limit = 0
 	return true
+}
+
+func (b *leafQueryBuilder) pushPred(lp storeio.LeafPredicate) bool {
+	if b.predLen >= len(b.c.leafPreds) {
+		return false
+	}
+	b.c.leafPreds[b.predLen] = lp
+	b.predLen++
+	return true
+}
+
+func (b *leafQueryBuilder) setOrPair(a, c storeio.LeafPredicate) bool {
+	if b.hasOr || b.orLen+2 > len(b.c.leafOrPreds) {
+		return false
+	}
+	b.hasOr = true
+	b.c.leafOrPreds[b.orLen] = a
+	b.c.leafOrPreds[b.orLen+1] = c
+	b.orLen += 2
+	return true
+}
+
+func (b *leafQueryBuilder) collectScalarWhere(expr *sqlast.Expr, args []any) bool {
+	if expr == nil {
+		return false
+	}
+	if expr.Kind == sqlast.ExprAnd {
+		for _, kid := range expr.Kids {
+			if !exprHasScalar(kid) {
+				continue
+			}
+			if !b.collectScalarWhere(kid, args) {
+				return false
+			}
+		}
+		return true
+	}
+	if !exprHasScalar(expr) {
+		return true
+	}
+	if expr.Kind != sqlast.ExprScalarCompare || expr.Negated || expr.ScalarLeft == nil || expr.ScalarRight == nil {
+		return false
+	}
+	op := expr.Op
+	fn, litExpr := expr.ScalarLeft, expr.ScalarRight
+	if litExpr.Kind == sqlast.ScalarBinary || litExpr.Kind == sqlast.ScalarFunc {
+		fn, litExpr = litExpr, fn
+		switch op {
+		case sqlast.OpLt:
+			op = sqlast.OpGt
+		case sqlast.OpLe:
+			op = sqlast.OpGe
+		case sqlast.OpGt:
+			op = sqlast.OpLt
+		case sqlast.OpGe:
+			op = sqlast.OpLe
+		}
+	}
+	if fn.Kind == sqlast.ScalarFunc && strings.EqualFold(fn.Value.Text, "lower") {
+		return b.compileLowerEq(fn, op, litExpr, args)
+	}
+	if fn.Kind == sqlast.ScalarBinary && fn.Op == sqlast.ScalarCoalesce {
+		return b.compileCoalesceCmp(fn, op, litExpr, args)
+	}
+	return false
+}
+
+func scalarTopKey(e *sqlast.ScalarExpr, b *leafQueryBuilder) ([]byte, bool) {
+	if e == nil || e.Kind != sqlast.ScalarPath || e.Path == nil {
+		return nil, false
+	}
+	p := e.Path
+	if p.Source != 0 || p.MergedUsing != 0 || p.JSONStep || len(p.Segments) != 1 || p.Segments[0].IsIndex {
+		return nil, false
+	}
+	key := p.Segments[0].Key
+	if len(key) == 0 || strings.ContainsAny(key, "/~") {
+		return nil, false
+	}
+	return b.allocBytes(key)
+}
+
+func resolveScalarLit(e *sqlast.ScalarExpr, args []any) (strVal string, isStr bool, decVal storeio.ALPDecimal, isDec bool, ok bool) {
+	if e == nil || e.Kind != sqlast.ScalarLiteral {
+		return "", false, storeio.ALPDecimal{}, false, false
+	}
+	switch e.Value.Kind {
+	case sqlast.OperandString:
+		if e.Value.Type != sqlast.SQLTypeUnknown && e.Value.Type != sqlast.SQLTypeText {
+			return "", false, storeio.ALPDecimal{}, false, false
+		}
+		if !isUnescapedJSONString(e.Value.Text) {
+			return "", false, storeio.ALPDecimal{}, false, false
+		}
+		return e.Value.Text, true, storeio.ALPDecimal{}, false, true
+	case sqlast.OperandNumber:
+		dec, dok := parsePlainALPDecimal(scalar{kind: kindNumber, num: []byte(e.Value.Text)})
+		if !dok {
+			return "", false, storeio.ALPDecimal{}, false, false
+		}
+		return "", false, dec, true, true
+	case sqlast.OperandParam:
+		if e.Value.Ordinal < 0 || e.Value.Ordinal >= len(args) {
+			return "", false, storeio.ALPDecimal{}, false, false
+		}
+		switch v := args[e.Value.Ordinal].(type) {
+		case string:
+			if !isUnescapedJSONString(v) {
+				return "", false, storeio.ALPDecimal{}, false, false
+			}
+			return v, true, storeio.ALPDecimal{}, false, true
+		case int:
+			return "", false, storeio.ALPDecimal{Mant: int64(v), Scale: 0}, true, true
+		case int64:
+			return "", false, storeio.ALPDecimal{Mant: v, Scale: 0}, true, true
+		default:
+			return "", false, storeio.ALPDecimal{}, false, false
+		}
+	default:
+		return "", false, storeio.ALPDecimal{}, false, false
+	}
+}
+
+func compareALPDecimalsExact(a, b storeio.ALPDecimal) (int, bool) {
+	am, bm := a.Mant, b.Mant
+	as, bs := int(a.Scale), int(b.Scale)
+	for as < bs {
+		if am > math.MaxInt64/10 || am < math.MinInt64/10 {
+			return 0, false
+		}
+		am *= 10
+		as++
+	}
+	for bs < as {
+		if bm > math.MaxInt64/10 || bm < math.MinInt64/10 {
+			return 0, false
+		}
+		bm *= 10
+		bs++
+	}
+	switch {
+	case am < bm:
+		return -1, true
+	case am > bm:
+		return 1, true
+	default:
+		return 0, true
+	}
+}
+
+func (b *leafQueryBuilder) compileLowerEq(fn *sqlast.ScalarExpr, op sqlast.CmpOp, litExpr *sqlast.ScalarExpr, args []any) bool {
+	if op != sqlast.OpEq || len(fn.Whens) != 1 {
+		return false
+	}
+	key, ok := scalarTopKey(fn.Whens[0].Result, b)
+	if !ok {
+		return false
+	}
+	lit, isStr, _, _, ok := resolveScalarLit(litExpr, args)
+	if !ok || !isStr {
+		return false
+	}
+	// Restrict strictly to ASCII (< 0x80) so Unicode case-folding falls back cleanly.
+	var alphaPos [6]int
+	alphaCount := 0
+	for i := range len(lit) {
+		ch := lit[i]
+		if ch >= 0x80 {
+			return false
+		}
+		if ch >= 'A' && ch <= 'Z' {
+			// LOWER(x) can never produce an uppercase ASCII letter: match 0 rows.
+			return b.pushPred(storeio.LeafPredicate{Key: key, Op: storeio.LeafPredIsNull}) &&
+				b.pushPred(storeio.LeafPredicate{Key: key, Op: storeio.LeafPredIsNotNull})
+		}
+		if ch >= 'a' && ch <= 'z' {
+			if alphaCount >= len(alphaPos) {
+				return false
+			}
+			alphaPos[alphaCount] = i
+			alphaCount++
+		}
+	}
+	perms := 1 << uint(alphaCount)
+	if perms == 1 {
+		sb, ok := b.allocBytes(lit)
+		if !ok {
+			return false
+		}
+		return b.pushPred(storeio.LeafPredicate{Key: key, Op: storeio.LeafPredEqString, Str: sb})
+	}
+	if perms > len(b.c.leafInStrs)-b.inOff {
+		return false
+	}
+	start := b.inOff
+	for mask := range perms {
+		if len(lit) > len(b.c.leafKeyBytes)-b.keyOff {
+			return false
+		}
+		dst := b.c.leafKeyBytes[b.keyOff : b.keyOff+len(lit)]
+		copy(dst, lit)
+		for j := range alphaCount {
+			if mask&(1<<uint(j)) != 0 {
+				dst[alphaPos[j]] -= 'a' - 'A'
+			}
+		}
+		b.keyOff += len(lit)
+		b.c.leafInStrs[b.inOff] = dst
+		b.inOff++
+	}
+	return b.pushPred(storeio.LeafPredicate{
+		Key:  key,
+		Op:   storeio.LeafPredInStrings,
+		Strs: b.c.leafInStrs[start:b.inOff],
+	})
+}
+
+func (b *leafQueryBuilder) compileCoalesceCmp(fn *sqlast.ScalarExpr, op sqlast.CmpOp, valExpr *sqlast.ScalarExpr, args []any) bool {
+	if fn.Left == nil || fn.Right == nil {
+		return false
+	}
+	key, ok := scalarTopKey(fn.Left, b)
+	if !ok {
+		return false
+	}
+	litStr, litIsStr, litDec, litIsDec, ok := resolveScalarLit(fn.Right, args)
+	if !ok {
+		return false
+	}
+	valStr, valIsStr, valDec, valIsDec, ok := resolveScalarLit(valExpr, args)
+	if !ok {
+		return false
+	}
+	if litIsStr && valIsStr {
+		if op != sqlast.OpEq && op != sqlast.OpNe {
+			return false
+		}
+		vb, ok := b.allocBytes(valStr)
+		if !ok {
+			return false
+		}
+		eq := storeio.LeafPredicate{Key: key, Op: storeio.LeafPredEqString, Str: vb}
+		isNull := storeio.LeafPredicate{Key: key, Op: storeio.LeafPredIsNull}
+		if op == sqlast.OpEq {
+			if litStr == valStr {
+				return b.setOrPair(eq, isNull)
+			}
+			return b.pushPred(eq)
+		}
+		// op == OpNe
+		negEq := storeio.LeafPredicate{Key: key, Op: storeio.LeafPredEqString, Str: vb, Negate: true}
+		if litStr == valStr {
+			return b.pushPred(storeio.LeafPredicate{Key: key, Op: storeio.LeafPredIsNotNull}) && b.pushPred(negEq)
+		}
+		return b.setOrPair(isNull, negEq)
+	}
+	if litIsDec && valIsDec {
+		cmpVal, cok := compareALPDecimalsExact(litDec, valDec)
+		if !cok {
+			return false
+		}
+		isNull := storeio.LeafPredicate{Key: key, Op: storeio.LeafPredIsNull}
+		switch op {
+		case sqlast.OpEq:
+			eq := storeio.LeafPredicate{Key: key, Op: storeio.LeafPredEqDecimal, DecLo: valDec, DecHi: valDec, LoIncl: true, HiIncl: true}
+			if cmpVal == 0 {
+				return b.setOrPair(eq, isNull)
+			}
+			return b.pushPred(eq)
+		case sqlast.OpNe:
+			negEq := storeio.LeafPredicate{Key: key, Op: storeio.LeafPredEqDecimal, DecLo: valDec, DecHi: valDec, LoIncl: true, HiIncl: true, Negate: true}
+			if cmpVal == 0 {
+				return b.pushPred(storeio.LeafPredicate{Key: key, Op: storeio.LeafPredIsNotNull}) && b.pushPred(negEq)
+			}
+			return b.setOrPair(isNull, negEq)
+		case sqlast.OpLt, sqlast.OpLe, sqlast.OpGt, sqlast.OpGe:
+			lo := storeio.ALPDecimal{Mant: math.MinInt64, Scale: 0}
+			hi := storeio.ALPDecimal{Mant: math.MaxInt64, Scale: 0}
+			loIncl, hiIncl := true, true
+			var litMatches bool
+			switch op {
+			case sqlast.OpGt:
+				lo, loIncl, litMatches = valDec, false, cmpVal > 0
+			case sqlast.OpGe:
+				lo, loIncl, litMatches = valDec, true, cmpVal >= 0
+			case sqlast.OpLt:
+				hi, hiIncl, litMatches = valDec, false, cmpVal < 0
+			case sqlast.OpLe:
+				hi, hiIncl, litMatches = valDec, true, cmpVal <= 0
+			}
+			rng := storeio.LeafPredicate{
+				Key: key, Op: storeio.LeafPredRangeDecimal,
+				DecLo: lo, DecHi: hi, LoIncl: loIncl, HiIncl: hiIncl,
+			}
+			if litMatches {
+				return b.setOrPair(isNull, rng)
+			}
+			return b.pushPred(rng)
+		default:
+			return false
+		}
+	}
+	return false
 }
