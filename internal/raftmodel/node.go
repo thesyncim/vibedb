@@ -571,9 +571,17 @@ func (n *Node) PublishedApplied() uint64 {
 	return n.published.Applied
 }
 
-// Status returns the allocation-free core status. It remains subject to the
-// Node's single-owner contract.
+// Status returns the core BasicStatus, which allocates a pb.HardState on the
+// heap. Prefer ScalarStatus when only fixed-width fields are needed. It remains
+// subject to the Node's single-owner contract.
 func (n *Node) Status() raft.BasicStatus { return n.raw.BasicStatus() }
+
+// ScalarStatus returns the node's member ID and fixed-width core status
+// without allocating a pb.HardState on the heap. It remains subject to the
+// Node's single-owner contract.
+func (n *Node) ScalarStatus() (uint64, core.ScalarStatus) {
+	return n.id, n.raw.ScalarStatus()
+}
 
 // CommitMetrics returns counters recorded where RawNode actually changed its
 // commit index. Node's single-owner contract makes this a plain fixed-width
