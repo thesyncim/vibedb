@@ -1454,6 +1454,146 @@ func appendDriverJSONString(dst []byte, s string) []byte {
 	return append(dst, '"')
 }
 
+// txCleanDurableCatalogEligible reports whether a prepared statement inside an
+// open transaction can execute directly against a generation-verified
+// durable.DatabaseSnapshot (preserving all durable B-tree, GIN, and full-text
+// indexes) because every referenced physical table is a clean, non-columnar,
+// full-ownership snapshot with zero uncommitted writes and no pending tx DDL.
+func (s *stmt) txCleanDurableCatalogEligible() bool {
+	if s == nil || s.conn == nil || s.conn.tx == nil || s.conn.db == nil || s.query == nil {
+		return false
+	}
+	if len(s.dependencies) == 0 || !s.usesDirectDurableCatalog() || s.conn.tx.ddl != nil {
+		return false
+	}
+	if driving := s.query.Table(); driving != "" && !hasPhysicalDependency(s.dependencies, driving) {
+		return false
+	}
+	for _, dep := range s.dependencies {
+		st, ok := s.conn.tx.tables[dep.name]
+		if !ok || st == nil || st.incarnation == nil || st.incarnation.isColumnar() {
+			return false
+		}
+		if st.snapshot == nil || st.truncated || st.pointBacked || st.writes.count() != 0 {
+			return false
+		}
+		if st.readCut != nil && !st.readCut.FullOwnership() {
+			return false
+		}
+		if st.incarnation.collection == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// txIncarnationsMatchLocked reports whether every physical dependency in the
+// live catalog still refers to the exact table incarnation pinned by the open
+// transaction. Caller must hold s.conn.db.mu for reading.
+func (s *stmt) txIncarnationsMatchLocked() bool {
+	if s.conn.db.closed {
+		return false
+	}
+	for _, dep := range s.dependencies {
+		st, ok := s.conn.tx.tables[dep.name]
+		if !ok || st == nil || st.incarnation == nil || st.incarnation.collection == nil {
+			return false
+		}
+		dt, ok := s.conn.db.tables[dep.name]
+		if !ok || dt != st.incarnation || dt.collection == nil || dt.isColumnar() || dt.meta.isUnpopulatedMatView() {
+			return false
+		}
+	}
+	return true
+}
+
+// txSnapshotMatchesCatalog reports whether every dependency captured in catalog
+// matches the exact durable generation and row count pinned by the transaction,
+// preserving REPEATABLE READ / SERIALIZABLE / READ COMMITTED snapshot parity.
+func (s *stmt) txSnapshotMatchesCatalog(catalog *durable.DatabaseSnapshot) bool {
+	if catalog == nil {
+		return false
+	}
+	for _, dep := range s.dependencies {
+		st, ok := s.conn.tx.tables[dep.name]
+		if !ok || st == nil || st.snapshot == nil {
+			return false
+		}
+		snap, ok := catalog.Table(dep.name)
+		if !ok || snap == nil {
+			return false
+		}
+		if snap.Generation() != st.snapshot.Generation() || snap.Len() != st.snapshot.Len() {
+			return false
+		}
+	}
+	return true
+}
+
+// tryRunTxCleanDurableCatalog executes a clean explicit-transaction catalog
+// query directly against durable.DatabaseSnapshot when every dependency matches
+// the transaction's pinned generation cut. It closes catalog before returning
+// on every exit path and returns (nil, false, nil) to fall back seamlessly on
+// any concurrent commit, incarnation change, or snapshot race.
+func (s *stmt) tryRunTxCleanDurableCatalog(
+	ctx context.Context,
+	args []any,
+) (cursor query.Cursor, handled bool, err error) {
+	if !s.txCleanDurableCatalogEligible() {
+		return query.Cursor{}, false, nil
+	}
+	if err := rlockContext(ctx, &s.conn.db.mu); err != nil {
+		return query.Cursor{}, true, err
+	}
+	if !s.txIncarnationsMatchLocked() {
+		s.conn.db.mu.RUnlock()
+		return query.Cursor{}, false, nil
+	}
+	s.conn.prepareJoinIndexSourceMetaLocked(s.dependencies)
+	catalog, snapErr := s.snapshotCatalogDependenciesLocked(ctx)
+	s.conn.db.mu.RUnlock()
+	if snapErr != nil {
+		s.conn.unbindJoinIndexSource()
+		if ctx.Err() != nil {
+			return query.Cursor{}, true, snapErr
+		}
+		return query.Cursor{}, false, nil
+	}
+	if !s.txSnapshotMatchesCatalog(catalog) {
+		s.conn.unbindJoinIndexSource()
+		if closeErr := catalog.Close(); closeErr != nil {
+			return query.Cursor{}, true, closeErr
+		}
+		return query.Cursor{}, false, nil
+	}
+	joinIdxSrc := s.conn.bindDurableJoinIndexSource(catalog)
+	catalogRows := maxCatalogDependencyRows(catalog, s.dependencies)
+	prevWorkers := s.conn.exec.Options.Workers
+	if w := driverDynamicWorkers(prevWorkers, catalogRows, false); w != prevWorkers {
+		s.conn.exec.Options.Workers = w
+	}
+	s.conn.exec.Options.JoinIndexSource = joinIdxSrc
+	cursor, runErr := s.query.RunInto(
+		&s.conn.exec,
+		query.FromFileDatabase(*catalog, s.query.Table()),
+		args,
+	)
+	s.conn.exec.Options.JoinIndexSource = nil
+	s.conn.exec.Options.Workers = prevWorkers
+	s.conn.unbindJoinIndexSource()
+	closeErr := catalog.Close()
+	if runErr != nil {
+		if closeErr != nil {
+			return query.Cursor{}, true, errors.Join(runErr, closeErr)
+		}
+		return query.Cursor{}, true, runErr
+	}
+	if closeErr != nil {
+		return query.Cursor{}, true, closeErr
+	}
+	return cursor, true, nil
+}
+
 // txDirectJoinEligible reports whether a prepared statement inside an open
 // transaction can run directly via JoinIndexSource + JoinTableSourceProvider
 // over the transaction's pinned snapshots and staged overlays without copying
