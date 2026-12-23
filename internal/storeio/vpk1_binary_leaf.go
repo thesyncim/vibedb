@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"math"
 	"math/bits"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 )
@@ -30,17 +31,19 @@ const (
 	vpk1ColFlagAllValid   uint8 = 1 << 0
 	vpk1ColFlagHasZoneMap uint8 = 1 << 1
 
-	vpk1IntConst   uint8 = 0
-	vpk1IntU8      uint8 = 1
-	vpk1IntU16     uint8 = 2
-	vpk1IntU32     uint8 = 3
-	vpk1IntU64     uint8 = 4
-	vpk1IntBitpack uint8 = 5
-	vpk1IntBWV1    uint8 = 6
+	vpk1IntConst       uint8 = 0
+	vpk1IntU8          uint8 = 1
+	vpk1IntU16         uint8 = 2
+	vpk1IntU32         uint8 = 3
+	vpk1IntU64         uint8 = 4
+	vpk1IntBitpack     uint8 = 5
+	vpk1IntBWV1        uint8 = 6
+	vpk1IntDoubleDelta uint8 = 7
 
-	vpk1FloatRaw   uint8 = 0
-	vpk1FloatConst uint8 = 1
-	vpk1FloatALP   uint8 = 2
+	vpk1FloatRaw     uint8 = 0
+	vpk1FloatConst   uint8 = 1
+	vpk1FloatALP     uint8 = 2
+	vpk1FloatGorilla uint8 = 3
 
 	vpk1BoolBitset uint8 = 0
 
@@ -61,17 +64,19 @@ const (
 
 // Public encoding tags exposed via RawColumnChunk for zero-transcode consumers.
 const (
-	VPK1EncIntConst   = vpk1IntConst
-	VPK1EncIntU8      = vpk1IntU8
-	VPK1EncIntU16     = vpk1IntU16
-	VPK1EncIntU32     = vpk1IntU32
-	VPK1EncIntU64     = vpk1IntU64
-	VPK1EncIntBitpack = vpk1IntBitpack
-	VPK1EncIntBWV1    = vpk1IntBWV1
+	VPK1EncIntConst       = vpk1IntConst
+	VPK1EncIntU8          = vpk1IntU8
+	VPK1EncIntU16         = vpk1IntU16
+	VPK1EncIntU32         = vpk1IntU32
+	VPK1EncIntU64         = vpk1IntU64
+	VPK1EncIntBitpack     = vpk1IntBitpack
+	VPK1EncIntBWV1        = vpk1IntBWV1
+	VPK1EncIntDoubleDelta = vpk1IntDoubleDelta
 
-	VPK1EncFloatRaw   = vpk1FloatRaw
-	VPK1EncFloatConst = vpk1FloatConst
-	VPK1EncFloatALP   = vpk1FloatALP
+	VPK1EncFloatRaw     = vpk1FloatRaw
+	VPK1EncFloatConst   = vpk1FloatConst
+	VPK1EncFloatALP     = vpk1FloatALP
+	VPK1EncFloatGorilla = vpk1FloatGorilla
 
 	VPK1EncBoolBitset = vpk1BoolBitset
 
@@ -361,6 +366,10 @@ type VPK1EncodeScratch struct {
 	alp        ALPScratch
 	alpBuf     []byte
 	bwv1Buf    []byte
+	cascade    CascadeScratch
+	ddBuf      []byte
+	gorillaBuf []byte
+	u64Work    []uint64
 	sharedLens []int
 	sharedComp []byte
 	sharedBuf  []byte
@@ -593,6 +602,36 @@ func vpk1EncodeColumn(kind VPK1ColKind, in *VPK1ColumnInput, rows int, skipBWV1 
 			}
 		}
 		bw = uint8(bits.Len64(span))
+		// Try unified DoubleDelta+FOR (timestamps/counters) guided by the <2 µs sampler.
+		if allValid && rows >= 16 && !skipBWV1 && !sc.PreferBWV1 {
+			fixedBytes := 8 + rows*8
+			switch {
+			case bw <= 8:
+				fixedBytes = 8 + rows
+			case bw <= 16:
+				fixedBytes = 8 + rows*2
+			case bw <= 32:
+				fixedBytes = 8 + rows*4
+			}
+			sel := SelectInt64Codec(in.Ints, &sc.cascade)
+			if sel == CascadeCodecDoubleDelta || sel == CascadeCodecDeltaFOR {
+				if cap(sc.u64Work) < rows {
+					sc.u64Work = make([]uint64, rows)
+				}
+				u := sc.u64Work[:rows]
+				for r, v := range in.Ints {
+					u[r] = uint64(v)
+				}
+				if cap(sc.ddBuf) < fixedBytes {
+					sc.ddBuf = make([]byte, 0, fixedBytes)
+				}
+				if encoded, ok := tryEncodeU64DoubleDelta(sc.ddBuf[:0], u, &sc.cascade, fixedBytes); ok {
+					sc.ddBuf = encoded
+					sc.payload = append(sc.payload, sc.ddBuf...)
+					return vpk1IntDoubleDelta, flags, sc.ddBuf[24], nonNull
+				}
+			}
+		}
 		sc.payload = binary.LittleEndian.AppendUint64(sc.payload, uint64(minV))
 		switch {
 		case bw <= 8:
@@ -674,11 +713,45 @@ func vpk1EncodeColumn(kind VPK1ColKind, in *VPK1ColumnInput, rows int, skipBWV1 
 			return vpk1FloatConst, flags, 0, nonNull
 		}
 		if allValid && rows >= 8 {
+			rawLen := rows * 8
+			bestEnc := vpk1FloatRaw
+			bestBW := uint8(64)
+			var bestBuf []byte
+
 			var mode ALPMode
 			sc.alpBuf, mode = EncodeALPFloat64Into(sc.alpBuf[:0], in.Floats, false, &sc.alp)
-			if mode != ALPModeFloat64Raw && len(sc.alpBuf) < rows*8 {
-				sc.payload = append(sc.payload, sc.alpBuf...)
-				return vpk1FloatALP, flags, uint8(mode), nonNull
+			if mode != ALPModeFloat64Raw && len(sc.alpBuf) < rawLen {
+				bestEnc = vpk1FloatALP
+				bestBW = uint8(mode)
+				bestBuf = sc.alpBuf
+			}
+			// Try bit-exact Gorilla/Chimp XOR when ALP falls back to raw or the <2 µs
+			// sampler selects Gorilla on smooth IEEE-754 streams.
+			if bestEnc == vpk1FloatRaw || SelectFloat64Codec(in.Floats, &sc.cascade) == CascadeCodecGorilla {
+				maxB := rawLen
+				if bestBuf != nil && len(bestBuf) < maxB {
+					maxB = len(bestBuf)
+				}
+				if cap(sc.u64Work) < rows {
+					sc.u64Work = make([]uint64, rows)
+				}
+				u := sc.u64Work[:rows]
+				for r, f := range in.Floats {
+					u[r] = math.Float64bits(f)
+				}
+				if cap(sc.gorillaBuf) < maxB+16 {
+					sc.gorillaBuf = make([]byte, 0, maxB+16)
+				}
+				if gBuf, ok := tryEncodeGorillaXOR(sc.gorillaBuf[:0], u, maxB); ok {
+					sc.gorillaBuf = gBuf
+					bestEnc = vpk1FloatGorilla
+					bestBW = 0
+					bestBuf = sc.gorillaBuf
+				}
+			}
+			if bestBuf != nil {
+				sc.payload = append(sc.payload, bestBuf...)
+				return bestEnc, flags, bestBW, nonNull
 			}
 		}
 		start := len(sc.payload)
@@ -1119,6 +1192,17 @@ func OpenVPK1WithDictInto(src []byte, expectedSchemaHash uint64, dict *VPKTableD
 				cm.bodyOff = uint32(cur)
 				break
 			}
+			if enc == vpk1IntDoubleDelta {
+				if flags&vpk1ColFlagAllValid == 0 || rows < 3 || cur+25 > end {
+					return ErrVPK1Corrupt
+				}
+				w := int(payload[cur+24])
+				if w > 64 || w != int(bw) || cur+25+vpc2PackedBytes(rows-2, w) != end {
+					return ErrVPK1Corrupt
+				}
+				cm.bodyOff = uint32(cur)
+				break
+			}
 			if cur+8 > end {
 				return ErrVPK1Corrupt
 			}
@@ -1174,6 +1258,10 @@ func OpenVPK1WithDictInto(src []byte, expectedSchemaHash uint64, dict *VPKTableD
 				}
 				rest, err := OpenALP(payload[cur:end], &cm.alp)
 				if err != nil || len(rest) != 0 || cm.alp.Rows() != rows || cm.alp.Mode() >= ALPModeDecimalRaw {
+					return ErrVPK1Corrupt
+				}
+			case vpk1FloatGorilla:
+				if flags&vpk1ColFlagAllValid == 0 || validateGorillaStream(payload[cur:end], rows) != nil {
 					return ErrVPK1Corrupt
 				}
 			default:
@@ -1347,9 +1435,53 @@ func (v *VPK1View) GetInt64(col, row int) (int64, bool) {
 		return cm.baseInt + int64(binary.LittleEndian.Uint32(p[row*4:])), true
 	case vpk1IntBWV1:
 		return cm.bwv1.DecodeInt64At(row), true
+	case vpk1IntDoubleDelta:
+		u, ok := decodeDoubleDeltaAt(v.payload[cm.bodyOff:cm.dataEnd], row)
+		return int64(u), ok
 	default:
 		return cm.baseInt + int64(binary.LittleEndian.Uint64(p[row*8:])), true
 	}
+}
+
+// DecodeInt64ColumnInto decodes an entire dense VPK1Int64 column into dst
+// (reusing capacity and sc), reusing the unified DoubleDelta+FOR decoder when
+// encoded as vpk1IntDoubleDelta. Zero allocs warm.
+func (v *VPK1View) DecodeInt64ColumnInto(col int, dst []int64, sc *CascadeScratch) ([]int64, error) {
+	if col < 0 || col >= v.colCount {
+		return dst[:0], ErrVPK1InvalidInput
+	}
+	cm := &v.cols[col]
+	if cm.kind != VPK1Int64 || cm.flags&vpk1ColFlagAllValid == 0 {
+		return dst[:0], ErrVPK1InvalidInput
+	}
+	n := v.rows
+	if cap(dst) < n {
+		dst = make([]int64, n)
+	} else {
+		dst = dst[:n]
+	}
+	if n == 0 {
+		return dst, nil
+	}
+	if cm.enc == vpk1IntDoubleDelta {
+		if sc == nil {
+			var local CascadeScratch
+			sc = &local
+		}
+		u := slices.Grow(sc.u64Buf[:0], n)[:n]
+		if err := decodeU64Body(u, v.payload[cm.bodyOff:cm.dataEnd], CascadeCodecDoubleDelta, sc); err != nil {
+			return dst[:0], err
+		}
+		sc.u64Buf = u
+		for i, x := range u {
+			dst[i] = int64(x)
+		}
+		return dst, nil
+	}
+	for i := range n {
+		dst[i], _ = v.GetInt64(col, i)
+	}
+	return dst, nil
 }
 
 func alpDecodeScalar(q int64, exp, fac uint8) float64 {
@@ -1378,6 +1510,9 @@ func (v *VPK1View) GetFloat64(col, row int) (float64, bool) {
 	switch cm.enc {
 	case vpk1FloatConst:
 		return math.Float64frombits(binary.LittleEndian.Uint64(p)), true
+	case vpk1FloatGorilla:
+		u, ok := decodeGorillaAt(v.payload[cm.bodyOff:cm.dataEnd], row)
+		return math.Float64frombits(u), ok
 	case vpk1FloatALP:
 		av := &cm.alp
 		if av.mode == ALPModeFloat64Raw {
@@ -1427,6 +1562,21 @@ func (v *VPK1View) DecodeFloat64ColumnInto(col int, dst []float64, sc *ALPScratc
 	}
 	if cm.enc == vpk1FloatALP {
 		return cm.alp.DecodeALPFloat64Into(dst, sc)
+	}
+	if cm.enc == vpk1FloatGorilla {
+		n := v.rows
+		if cap(dst) < n {
+			dst = make([]float64, n)
+		} else {
+			dst = dst[:n]
+		}
+		if n == 0 {
+			return dst, nil
+		}
+		if err := decodeGorillaFloat64Into(dst, v.payload[cm.bodyOff:cm.dataEnd], n); err != nil {
+			return dst[:0], err
+		}
+		return dst, nil
 	}
 	n := v.rows
 	if cap(dst) < n {
