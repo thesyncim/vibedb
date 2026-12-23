@@ -1,0 +1,453 @@
+package driver
+
+import (
+	"context"
+	stdsql "database/sql"
+	"fmt"
+	"math"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/hnsw"
+)
+
+func makeClusteredUnitVectors(n, dim, clusters int, seed int64) [][]float32 {
+	rng := rand.New(rand.NewSource(seed))
+	centers := make([][]float32, clusters)
+	for c := range clusters {
+		v := make([]float32, dim)
+		var s float64
+		for d := range dim {
+			x := float32(rng.NormFloat64())
+			v[d] = x
+			s += float64(x) * float64(x)
+		}
+		inv := float32(1.0 / math.Sqrt(s))
+		for d := range dim {
+			v[d] *= inv
+		}
+		centers[c] = v
+	}
+	vecs := make([][]float32, n)
+	for i := range n {
+		c := centers[i%clusters]
+		v := make([]float32, dim)
+		var s float64
+		for d := range dim {
+			x := c[d] + float32(0.18*rng.NormFloat64())
+			v[d] = x
+			s += float64(x) * float64(x)
+		}
+		inv := float32(1.0 / math.Sqrt(s))
+		for d := range dim {
+			v[d] *= inv
+		}
+		vecs[i] = v
+	}
+	return vecs
+}
+
+func findSidecarFile(t *testing.T, tablesDir, suffix string) string {
+	t.Helper()
+	entries, err := os.ReadDir(tablesDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", tablesDir, err)
+	}
+	for _, ent := range entries {
+		if len(ent.Name()) >= len(suffix) && ent.Name()[len(ent.Name())-len(suffix):] == suffix {
+			return filepath.Join(tablesDir, ent.Name())
+		}
+	}
+	return ""
+}
+
+func TestHNSWSQLRaBitQExRecallPersistAndRebuild(t *testing.T) {
+	const (
+		numVecs  = 1024
+		dim      = 128
+		clusters = 16
+		topK     = 10
+		numQ     = 20
+	)
+	vecs := makeClusteredUnitVectors(numVecs, dim, clusters, 707)
+	queries := makeClusteredUnitVectors(numQ, dim, clusters, 808)
+
+	for _, tc := range []struct {
+		name      string
+		quant     string
+		metric    string
+		op        string
+		hnswM     hnsw.Metric
+		keepF32   bool
+		minRecall float64
+	}{
+		{"rabitq4_cosine_rerank", "rabitq4", "cosine", "<=>", hnsw.MetricCosine, true, 0.99},
+		{"rabitq4_l2_rerank", "rabitq4", "l2", "<->", hnsw.MetricL2, true, 0.99},
+		{"rabitq2_cosine_rerank", "rabitq2", "cosine", "<=>", hnsw.MetricCosine, true, 0.99},
+		{"rabitq4_cosine_raw", "rabitq4", "cosine", "<=>", hnsw.MetricCosine, false, 0.85},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.name+".db")
+			db, err := stdsql.Open("vibedb", path)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			db.SetMaxOpenConns(1)
+			defer func() {
+				if db != nil {
+					_ = db.Close()
+				}
+			}()
+
+			if _, err := db.Exec(`CREATE EXTENSION vector`); err != nil {
+				t.Fatalf("CREATE EXTENSION vector: %v", err)
+			}
+			if _, err := db.Exec(`CREATE TABLE docs (id INTEGER PRIMARY KEY, category TEXT, embedding VECTOR(128))`); err != nil {
+				t.Fatalf("CREATE TABLE: %v", err)
+			}
+			insertVectorDataset(t, db, vecs, 8)
+
+			ddl := fmt.Sprintf(
+				`CREATE INDEX idx_docs_rbq ON docs (embedding) USING hnsw WITH (m = 16, ef_construction = 64, quantization = '%s', metric = '%s', keep_float32 = %t)`,
+				tc.quant, tc.metric, tc.keepF32,
+			)
+			if _, err := db.Exec(ddl); err != nil {
+				t.Fatalf("CREATE INDEX %s: %v", ddl, err)
+			}
+
+			tablesDir := path + ".tables"
+			rbqFile := findSidecarFile(t, tablesDir, ".rbq2")
+			if rbqFile == "" {
+				t.Fatalf("expected .rbq2 sidecar in %s", tablesDir)
+			}
+			fi, err := os.Stat(rbqFile)
+			if err != nil {
+				t.Fatalf("stat .rbq2: %v", err)
+			}
+
+			querySQL := fmt.Sprintf(`SELECT id FROM docs ORDER BY embedding %s ? LIMIT %d`, tc.op, topK)
+			checkRecall := func(label string) float64 {
+				var sum float64
+				for _, q := range queries {
+					qText := formatVecText(q)
+					truth := bruteForceTopK(vecs, q, tc.hnswM, topK, nil)
+					rows, err := db.Query(querySQL, qText)
+					if err != nil {
+						t.Fatalf("%s query: %v", label, err)
+					}
+					var got []int
+					for rows.Next() {
+						var id int
+						if err := rows.Scan(&id); err != nil {
+							_ = rows.Close()
+							t.Fatalf("scan: %v", err)
+						}
+						got = append(got, id)
+					}
+					_ = rows.Close()
+					if len(got) != topK {
+						t.Fatalf("%s returned %d rows, want %d", label, len(got), topK)
+					}
+					sum += computeRecall(got, truth)
+				}
+				return sum / float64(len(queries))
+			}
+
+			r1 := checkRecall("initial")
+			t.Logf("%s: recall@10=%.4f rbq2=%d bytes (%.1f B/vec)", tc.name, r1, fi.Size(), float64(fi.Size())/float64(numVecs))
+			if r1 < tc.minRecall {
+				t.Fatalf("%s initial recall@10=%.4f < %.2f", tc.name, r1, tc.minRecall)
+			}
+
+			// Verify close/reopen loads valid .rbq2 cleanly.
+			if err := db.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			db, err = stdsql.Open("vibedb", path)
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
+			db.SetMaxOpenConns(1)
+			r2 := checkRecall("reopen")
+			if r2 < tc.minRecall {
+				t.Fatalf("%s reopen recall@10=%.4f < %.2f", tc.name, r2, tc.minRecall)
+			}
+
+			// Corrupt .rbq2 (bit flip in payload) -> fail-closed detect & auto-rebuild.
+			if err := db.Close(); err != nil {
+				t.Fatalf("Close before corrupt: %v", err)
+			}
+			raw, err := os.ReadFile(rbqFile)
+			if err != nil {
+				t.Fatalf("ReadFile .rbq2: %v", err)
+			}
+			raw[len(raw)-1] ^= 0xff
+			if err := os.WriteFile(rbqFile, raw, 0o600); err != nil {
+				t.Fatalf("WriteFile corrupt .rbq2: %v", err)
+			}
+			db, err = stdsql.Open("vibedb", path)
+			if err != nil {
+				t.Fatalf("reopen after corrupt: %v", err)
+			}
+			db.SetMaxOpenConns(1)
+			r3 := checkRecall("after_corrupt_rebuild")
+			if r3 < tc.minRecall {
+				t.Fatalf("%s after-corrupt recall@10=%.4f < %.2f", tc.name, r3, tc.minRecall)
+			}
+			if _, err := hnsw.LoadIVFRaBitQExFromFile(rbqFile); err != nil {
+				t.Fatalf("rebuilt .rbq2 failed fail-closed validation: %v", err)
+			}
+
+			// Verify DROP INDEX removes .rbq2.
+			if _, err := db.Exec(`DROP INDEX idx_docs_rbq`); err != nil {
+				t.Fatalf("DROP INDEX: %v", err)
+			}
+			if left := findSidecarFile(t, tablesDir, ".rbq2"); left != "" {
+				t.Fatalf("expected .rbq2 removed after DROP INDEX, found %s", left)
+			}
+		})
+	}
+}
+
+func TestHNSWSQLRaBitQExLiveDMLConsistency(t *testing.T) {
+	const (
+		numVecs = 256
+		dim     = 64
+	)
+	vecs := makeClusteredUnitVectors(numVecs, dim, 8, 919)
+	path := filepath.Join(t.TempDir(), "rbq_dml.db")
+	db, err := stdsql.Open("vibedb", path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	defer func() {
+		if db != nil {
+			_ = db.Close()
+		}
+	}()
+
+	if _, err := db.Exec(`CREATE EXTENSION vector`); err != nil {
+		t.Fatalf("CREATE EXTENSION vector: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE docs (id INTEGER PRIMARY KEY, category TEXT, embedding VECTOR(64))`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	insertVectorDataset(t, db, vecs, 4)
+	if _, err := db.Exec(`CREATE INDEX idx_docs_rbq ON docs (embedding) USING hnsw WITH (quantization = 'rabitq4', metric = 'l2')`); err != nil {
+		t.Fatalf("CREATE INDEX: %v", err)
+	}
+
+	// Insert exact match vector id=999, update id=1 away, delete id=2.
+	target := make([]float32, dim)
+	target[0] = 1.0
+	targetText := formatVecText(target)
+	if _, err := db.Exec(`INSERT INTO docs (id, category, embedding) VALUES (999, 'new', ?)`, targetText); err != nil {
+		t.Fatalf("INSERT 999: %v", err)
+	}
+	away := make([]float32, dim)
+	away[1] = 1.0
+	if _, err := db.Exec(`UPDATE docs SET embedding = ? WHERE id = 1`, formatVecText(away)); err != nil {
+		t.Fatalf("UPDATE 1: %v", err)
+	}
+	if _, err := db.Exec(`DELETE FROM docs WHERE id = 2`); err != nil {
+		t.Fatalf("DELETE 2: %v", err)
+	}
+
+	var topID int
+	if err := db.QueryRow(`SELECT id FROM docs ORDER BY embedding <-> ? LIMIT 1`, targetText).Scan(&topID); err != nil {
+		t.Fatalf("query after DML: %v", err)
+	}
+	if topID != 999 {
+		t.Fatalf("topID after DML = %d, want 999", topID)
+	}
+
+	// Close & reopen: stale .rbq2 must be rebuilt cleanly with id=999 present and id=2 gone.
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	db, err = stdsql.Open("vibedb", path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	if err := db.QueryRow(`SELECT id FROM docs ORDER BY embedding <-> ? LIMIT 1`, targetText).Scan(&topID); err != nil {
+		t.Fatalf("query after reopen: %v", err)
+	}
+	if topID != 999 {
+		t.Fatalf("topID after reopen = %d, want 999", topID)
+	}
+	rbqFile := findSidecarFile(t, path+".tables", ".rbq2")
+	if rbqFile == "" {
+		t.Fatalf("expected rebuilt .rbq2 after reopen")
+	}
+	rbq, err := hnsw.LoadIVFRaBitQExFromFile(rbqFile)
+	if err != nil {
+		t.Fatalf("LoadIVFRaBitQExFromFile: %v", err)
+	}
+	if rbq.Len() != numVecs { // +1 insert (999) -1 delete (2) = numVecs
+		t.Fatalf("rebuilt rbq.Len() = %d, want %d", rbq.Len(), numVecs)
+	}
+}
+
+func TestHNSWRaBitQExSearchZeroAllocsWarm(t *testing.T) {
+	const (
+		numVecs = 1024
+		dim     = 128
+	)
+	vecs := makeClusteredUnitVectors(numVecs, dim, 16, 333)
+	path := filepath.Join(t.TempDir(), "rbq_zero.db")
+	db, err := stdsql.Open("vibedb", path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE EXTENSION vector`); err != nil {
+		t.Fatalf("CREATE EXTENSION vector: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE docs (id INTEGER PRIMARY KEY, category TEXT, embedding VECTOR(128))`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	insertVectorDataset(t, db, vecs, 4)
+	if _, err := db.Exec(`CREATE INDEX idx_docs_rbq ON docs (embedding) USING hnsw WITH (quantization = 'rabitq4', metric = 'cosine', keep_float32 = true)`); err != nil {
+		t.Fatalf("CREATE INDEX: %v", err)
+	}
+
+	rawConn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("Conn: %v", err)
+	}
+	defer func() { _ = rawConn.Close() }()
+
+	var entry *hnswIndexEntry
+	if err := rawConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		entry = c.db.hnsw.lookupForQuery("docs", "/embedding", hnsw.MetricCosine)
+		return nil
+	}); err != nil {
+		t.Fatalf("Raw: %v", err)
+	}
+	if entry == nil || entry.rbqEx == nil || entry.rbqDirty {
+		t.Fatalf("expected clean entry.rbqEx")
+	}
+
+	q := vecs[0]
+	var scratch rbqEntryScratch
+	dst := make([]hnsw.SearchResult, 0, 64)
+	dst, err = entry.searchRBQExWithScratch(q, 10, 0, &scratch, dst)
+	if err != nil {
+		t.Fatalf("warm searchRBQExWithScratch: %v", err)
+	}
+	allocs := testing.AllocsPerRun(200, func() {
+		var err error
+		dst, err = entry.searchRBQExWithScratch(q, 10, 0, &scratch, dst)
+		if err != nil {
+			t.Fatalf("searchRBQExWithScratch: %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("entry.searchRBQExWithScratch allocs/run = %.2f, want 0", allocs)
+	}
+}
+
+func BenchmarkHNSWRaBitQExVsF32(b *testing.B) {
+	const (
+		numVecs  = 2048
+		dim      = 128
+		clusters = 32
+		topK     = 10
+	)
+	all := makeClusteredUnitVectors(numVecs+64, dim, clusters, 555)
+	vecs := all[:numVecs]
+	queries := all[numVecs:]
+
+	for _, tc := range []struct {
+		name    string
+		quant   string
+		keepF32 bool
+	}{
+		{"sq8_keepf32", "sq8", true},
+		{"rabitq4_keepf32", "rabitq4", true},
+		{"rabitq2_keepf32", "rabitq2", true},
+		{"rabitq4_raw", "rabitq4", false},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			path := filepath.Join(b.TempDir(), tc.name+".db")
+			db, err := stdsql.Open("vibedb", path)
+			if err != nil {
+				b.Fatalf("Open: %v", err)
+			}
+			db.SetMaxOpenConns(1)
+			defer func() { _ = db.Close() }()
+			if _, err := db.Exec(`CREATE EXTENSION vector`); err != nil {
+				b.Fatalf("CREATE EXTENSION: %v", err)
+			}
+			if _, err := db.Exec(`CREATE TABLE docs (id INTEGER PRIMARY KEY, category TEXT, embedding VECTOR(128))`); err != nil {
+				b.Fatalf("CREATE TABLE: %v", err)
+			}
+			insertVectorDataset(b, db, vecs, 8)
+			ddl := fmt.Sprintf(`CREATE INDEX idx_b ON docs (embedding) USING hnsw WITH (m = 16, ef_construction = 64, quantization = '%s', metric = 'cosine', keep_float32 = %t)`, tc.quant, tc.keepF32)
+			if _, err := db.Exec(ddl); err != nil {
+				b.Fatalf("CREATE INDEX: %v", err)
+			}
+
+			rawConn, err := db.Conn(context.Background())
+			if err != nil {
+				b.Fatalf("Conn: %v", err)
+			}
+			defer func() { _ = rawConn.Close() }()
+			var entry *hnswIndexEntry
+			_ = rawConn.Raw(func(driverConn any) error {
+				c := driverConn.(*conn)
+				entry = c.db.hnsw.lookupForQuery("docs", "/embedding", hnsw.MetricCosine)
+				return nil
+			})
+			var recallSum float64
+			dst := make([]hnsw.SearchResult, 0, 128)
+			for i := range 32 {
+				q := queries[i]
+				truth := bruteForceTopK(vecs, q, hnsw.MetricCosine, topK, nil)
+				if entry.rbqEx != nil {
+					dst, err = entry.searchRBQExInto(q, topK, 0, dst[:0])
+				} else {
+					dst, err = entry.idx.SearchInto(q, topK, 0, dst[:0])
+				}
+				if err != nil {
+					b.Fatalf("recall search: %v", err)
+				}
+				got := make([]int, len(dst))
+				for j, r := range dst {
+					got[j] = int(r.ID)
+				}
+				recallSum += computeRecall(got, truth)
+			}
+			b.ReportMetric(recallSum/32.0, "recall@10")
+			if fi, err := os.Stat(entry.vhnswPath); err == nil {
+				b.ReportMetric(float64(fi.Size()), "vhnswB")
+			}
+			if entry.rbqEx != nil {
+				b.ReportMetric(float64(entry.rbqEx.ApproxBytes()), "rbqB")
+				if fi, err := os.Stat(entry.rbqPath); err == nil {
+					b.ReportMetric(float64(fi.Size()), "rbqDiskB")
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				q := queries[i%len(queries)]
+				if entry.rbqEx != nil {
+					dst, err = entry.searchRBQExInto(q, topK, 0, dst[:0])
+				} else {
+					dst, err = entry.idx.SearchInto(q, topK, 0, dst[:0])
+				}
+				if err != nil {
+					b.Fatalf("search: %v", err)
+				}
+			}
+		})
+	}
+}

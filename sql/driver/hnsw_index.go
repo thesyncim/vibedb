@@ -51,6 +51,7 @@ type hnswIndexMeta struct {
 	M              int    `json:"m"`
 	EfConstruction int    `json:"ef_construction"`
 	EfSearch       int    `json:"ef_search"`
+	RaBitQBits     int    `json:"rabitq_bits,omitempty"`
 	FileBase       string `json:"file_base"`
 }
 
@@ -59,23 +60,35 @@ type hnswCatalogFile struct {
 	Indexes []hnswIndexMeta `json:"indexes,omitempty"`
 }
 
+type rbqEntryScratch struct {
+	ivf       hnsw.IVFRaBitQExScratch
+	candIDs   []uint64
+	candDists []float32
+	candFound []bool
+	hnsw      hnsw.SearchScratch
+}
+
 type hnswIndexEntry struct {
-	mu         sync.RWMutex
-	meta       hnswIndexMeta
-	metric     hnsw.Metric
-	quant      hnsw.Quantization
-	vhnswPath  string
-	mapPath    string
-	colPtr     vibejson.CompiledPointer
-	idx        *hnsw.Index
-	nextDocID  uint64
-	docIDToKey []string // dense 1-based docID -> storage key (slot 0 unused)
-	keyToDocID map[string]uint64
-	parseBuf   []float32
-	strBuf     []byte
-	dirty      bool
-	metaDirty  bool
-	dirtyOps   int
+	mu             sync.RWMutex
+	meta           hnswIndexMeta
+	metric         hnsw.Metric
+	quant          hnsw.Quantization
+	vhnswPath      string
+	mapPath        string
+	rbqPath        string
+	colPtr         vibejson.CompiledPointer
+	idx            *hnsw.Index
+	rbqEx          *hnsw.IVFRaBitQEx
+	rbqDirty       bool
+	rbqScratchPool sync.Pool
+	nextDocID      uint64
+	docIDToKey     []string // dense 1-based docID -> storage key (slot 0 unused)
+	keyToDocID     map[string]uint64
+	parseBuf       []float32
+	strBuf         []byte
+	dirty          bool
+	metaDirty      bool
+	dirtyOps       int
 }
 
 type hnswRegistrySnap struct {
@@ -269,17 +282,158 @@ func parseHNSWMetricName(s string) (hnsw.Metric, string, error) {
 }
 
 func parseHNSWQuantName(s string) (hnsw.Quantization, string, error) {
+	q, _, norm, err := parseHNSWQuantAndRBQ(s)
+	return q, norm, err
+}
+
+func parseHNSWQuantAndRBQ(s string) (hnsw.Quantization, int, string, error) {
 	trimmed := strings.TrimSpace(s)
 	switch {
 	case trimmed == "" || sota5EqFoldASCII(trimmed, "sq8"):
-		return hnsw.QuantSQ8, "sq8", nil
+		return hnsw.QuantSQ8, 0, "sq8", nil
 	case sota5EqFoldASCII(trimmed, "sq4"):
-		return hnsw.QuantSQ4, "sq4", nil
+		return hnsw.QuantSQ4, 0, "sq4", nil
 	case sota5EqFoldASCII(trimmed, "f32") || sota5EqFoldASCII(trimmed, "float32") || sota5EqFoldASCII(trimmed, "none"):
-		return hnsw.QuantNone, "f32", nil
+		return hnsw.QuantNone, 0, "f32", nil
+	case sota5EqFoldASCII(trimmed, "rabitq2") || sota5EqFoldASCII(trimmed, "rbq2"):
+		return hnsw.QuantSQ4, 2, "rabitq2", nil
+	case sota5EqFoldASCII(trimmed, "rabitq4") || sota5EqFoldASCII(trimmed, "rbq4") || sota5EqFoldASCII(trimmed, "rabitq"):
+		return hnsw.QuantSQ4, 4, "rabitq4", nil
 	default:
-		return 0, "", fmt.Errorf("vibedb: unsupported HNSW quantization %q (expected 'sq8', 'sq4', or 'f32')", s)
+		return 0, 0, "", fmt.Errorf("vibedb: unsupported HNSW quantization %q (expected 'sq8', 'sq4', 'f32', 'rabitq2', or 'rabitq4')", s)
 	}
+}
+
+func hnswRBQLists(n int) int {
+	if n < 64 {
+		return 1
+	}
+	k := int(math.Sqrt(float64(n)))
+	if k < 1 {
+		return 1
+	}
+	if k > 256 {
+		return 256
+	}
+	return k
+}
+
+func hnswRBQNProbe(kLists, ef, searchK int) int {
+	if kLists <= 1 {
+		return kLists
+	}
+	var nprobe int
+	if ef > 0 {
+		nprobe = ef / 2
+		if nprobe < 4 {
+			nprobe = 4
+		}
+	} else {
+		nprobe = max(32, (kLists+3)/4)
+	}
+	if minForK := max(1, (searchK+7)/8); nprobe < minForK {
+		nprobe = minForK
+	}
+	if nprobe > kLists {
+		return kLists
+	}
+	return nprobe
+}
+
+func cmpHNSWSearchResult(a, b hnsw.SearchResult) int {
+	if a.Distance < b.Distance {
+		return -1
+	}
+	if a.Distance > b.Distance {
+		return 1
+	}
+	if a.ID < b.ID {
+		return -1
+	}
+	if a.ID > b.ID {
+		return 1
+	}
+	return 0
+}
+
+func (e *hnswIndexEntry) acquireRBQScratch() *rbqEntryScratch {
+	if v := e.rbqScratchPool.Get(); v != nil {
+		return v.(*rbqEntryScratch)
+	}
+	return &rbqEntryScratch{}
+}
+
+func (e *hnswIndexEntry) releaseRBQScratch(s *rbqEntryScratch) {
+	e.rbqScratchPool.Put(s)
+}
+
+func (e *hnswIndexEntry) searchRBQExInto(query []float32, searchK, ef int, dst []hnsw.SearchResult) ([]hnsw.SearchResult, error) {
+	s := e.acquireRBQScratch()
+	defer e.releaseRBQScratch(s)
+	return e.searchRBQExWithScratch(query, searchK, ef, s, dst)
+}
+
+func (e *hnswIndexEntry) searchRBQExWithScratch(query []float32, searchK, ef int, s *rbqEntryScratch, dst []hnsw.SearchResult) ([]hnsw.SearchResult, error) {
+	rbq := e.rbqEx
+	if rbq == nil {
+		return dst[:0], nil
+	}
+
+	nprobe := hnswRBQNProbe(rbq.Lists(), ef, searchK)
+	if !e.meta.KeepFloat32 || e.idx == nil {
+		return rbq.SearchInto(query, nprobe, searchK, nil, &s.ivf, dst)
+	}
+
+	rerankK := max(searchK*4, 64)
+	if rbq.Bits() == 2 {
+		rerankK = max(searchK*8, 96)
+	}
+	if rerankK > rbq.Len() {
+		rerankK = rbq.Len()
+	}
+	cands, err := rbq.SearchInto(query, nprobe, rerankK, nil, &s.ivf, dst)
+	if err != nil {
+		return cands[:0], err
+	}
+	nc := len(cands)
+	if nc == 0 {
+		return cands, nil
+	}
+	if cap(s.candIDs) < nc {
+		s.candIDs = make([]uint64, nc)
+	} else {
+		s.candIDs = s.candIDs[:nc]
+	}
+	if cap(s.candDists) < nc {
+		s.candDists = make([]float32, nc)
+	} else {
+		s.candDists = s.candDists[:nc]
+	}
+	if cap(s.candFound) < nc {
+		s.candFound = make([]bool, nc)
+	} else {
+		s.candFound = s.candFound[:nc]
+	}
+	for i := range nc {
+		s.candIDs[i] = cands[i].ID
+	}
+	if err := e.idx.ScoreExactBatchWithScratch(query, s.candIDs, &s.hnsw, s.candDists, s.candFound); err != nil {
+		return cands[:0], err
+	}
+	out := 0
+	for i := range nc {
+		if !s.candFound[i] {
+			continue
+		}
+		cands[out] = hnsw.SearchResult{ID: s.candIDs[i], Distance: s.candDists[i]}
+		out++
+	}
+	cands = cands[:out]
+	slices.SortFunc(cands, cmpHNSWSearchResult)
+	if len(cands) > searchK {
+		cands = cands[:searchK]
+	}
+	return cands, nil
 }
 
 func hnswFileBase(tableName, indexName string) string {
@@ -454,6 +608,13 @@ func (e *hnswIndexEntry) persistLocked(tableGen uint64, syncDirFn func(string) e
 	} else {
 		_ = os.Remove(e.vhnswPath)
 	}
+	if e.rbqEx != nil && !e.rbqDirty {
+		if err := e.rbqEx.SaveToFile(e.rbqPath); err != nil {
+			return fmt.Errorf("vibedb: save RaBitQ-ex index %q: %w", e.meta.Name, err)
+		}
+	} else {
+		_ = os.Remove(e.rbqPath)
+	}
 	if err := e.saveMapFileLocked(tableGen, syncDirFn); err != nil {
 		return fmt.Errorf("vibedb: save HNSW map %q: %w", e.meta.Name, err)
 	}
@@ -487,6 +648,7 @@ func (d *database) hnswRegistryLocked() (*hnswRegistry, error) {
 		if !exists {
 			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vhnsw"))
 			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vhnsw.map"))
+			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".rbq2"))
 			catalogChanged = true
 			continue
 		}
@@ -512,6 +674,18 @@ func (d *database) hnswRegistryLocked() (*hnswRegistry, error) {
 				entry.keyToDocID = keyToID
 				entry.meta.Dim = idx.Config().Dim
 				loaded = true
+				if entry.meta.RaBitQBits > 0 && idx.Len() > 0 {
+					if rbq, rbqErr := hnsw.LoadIVFRaBitQExFromFile(entry.rbqPath); rbqErr == nil &&
+						rbq.Bits() == entry.meta.RaBitQBits &&
+						rbq.Dim() == entry.meta.Dim &&
+						rbq.Metric() == entry.metric &&
+						rbq.Len() == idx.Len() {
+						entry.rbqEx = rbq
+						entry.rbqDirty = false
+					} else {
+						loaded = false
+					}
+				}
 			}
 		}
 		if !loaded {
@@ -545,7 +719,7 @@ func (d *database) newHNSWEntryFromMeta(meta hnswIndexMeta) (*hnswIndexEntry, er
 	if err != nil {
 		return nil, err
 	}
-	quant, normQuant, err := parseHNSWQuantName(meta.Quantization)
+	quant, rbqBits, normQuant, err := parseHNSWQuantAndRBQ(meta.Quantization)
 	if err != nil {
 		return nil, err
 	}
@@ -555,6 +729,9 @@ func (d *database) newHNSWEntryFromMeta(meta hnswIndexMeta) (*hnswIndexEntry, er
 	}
 	meta.Metric = normMetric
 	meta.Quantization = normQuant
+	if rbqBits > 0 {
+		meta.RaBitQBits = rbqBits
+	}
 	if meta.M <= 0 {
 		meta.M = hnsw.DefaultM
 	}
@@ -573,6 +750,7 @@ func (d *database) newHNSWEntryFromMeta(meta hnswIndexMeta) (*hnswIndexEntry, er
 		quant:      quant,
 		vhnswPath:  filepath.Join(d.dataDir, meta.FileBase+".vhnsw"),
 		mapPath:    filepath.Join(d.dataDir, meta.FileBase+".vhnsw.map"),
+		rbqPath:    filepath.Join(d.dataDir, meta.FileBase+".rbq2"),
 		colPtr:     colPtr,
 		docIDToKey: make([]string, 1),
 		keyToDocID: make(map[string]uint64),
@@ -691,6 +869,8 @@ func (d *database) rebuildHNSWEntryLocked(e *hnswIndexEntry, t *table) error {
 	e.docIDToKey = make([]string, 1)
 	e.keyToDocID = make(map[string]uint64)
 	e.idx = nil
+	e.rbqEx = nil
+	e.rbqDirty = false
 
 	if t == nil || t.collection == nil {
 		if e.meta.Dim > 0 {
@@ -785,19 +965,30 @@ func (d *database) rebuildHNSWEntryLocked(e *hnswIndexEntry, t *table) error {
 		}
 		e.idx = idx
 	}
+	if e.meta.RaBitQBits > 0 && dim > 0 && len(b.rbqDocIDs) > 0 {
+		kLists := hnswRBQLists(len(b.rbqDocIDs))
+		rbq, rbqErr := hnsw.BuildIVFRaBitQEx(b.rbqVecs, b.rbqDocIDs, dim, e.meta.RaBitQBits, kLists, 8, e.metric, hnsw.DefaultSeed)
+		if rbqErr != nil {
+			return rbqErr
+		}
+		e.rbqEx = rbq
+		e.rbqDirty = false
+	}
 	return nil
 }
 
 // hnswRebuild is the state of one rebuildHNSWEntryLocked call, owned by the
 // processing goroutine.
 type hnswRebuild struct {
-	e       *hnswIndexEntry
-	estRows int
-	dim     int
-	workers []hnswExtractWorker
-	builder *hnsw.ParallelBuilder
-	ids     []uint64
-	vecs    [][]float32
+	e         *hnswIndexEntry
+	estRows   int
+	dim       int
+	workers   []hnswExtractWorker
+	builder   *hnsw.ParallelBuilder
+	ids       []uint64
+	vecs      [][]float32
+	rbqDocIDs []uint64
+	rbqVecs   []float32
 }
 
 // processChunk extracts c's vectors in parallel, assigns docIDs in row order
@@ -878,6 +1069,10 @@ func (b *hnswRebuild) processChunk(c *hnswBuildChunk) error {
 		e.keyToDocID[keyStr] = docID
 		b.ids = append(b.ids, docID)
 		b.vecs = append(b.vecs, vec)
+		if e.meta.RaBitQBits > 0 {
+			b.rbqDocIDs = append(b.rbqDocIDs, docID)
+			b.rbqVecs = append(b.rbqVecs, vec...)
+		}
 	}
 	if len(b.ids) == 0 {
 		return nil
@@ -967,11 +1162,12 @@ func (c *conn) execHNSWIndexDDL(ctx context.Context, ddl *preparedHNSWIndexDDL) 
 			}
 			meta.EfSearch = n
 		case "quantization", "quant":
-			_, normQuant, err := parseHNSWQuantName(val)
+			_, rbqBits, normQuant, err := parseHNSWQuantAndRBQ(val)
 			if err != nil {
 				return nil, err
 			}
 			meta.Quantization = normQuant
+			meta.RaBitQBits = rbqBits
 		case "keep_float32":
 			b, err := strconv.ParseBool(sota5ToLowerASCIIFast(val))
 			if err != nil {
@@ -1061,6 +1257,7 @@ func (c *conn) execHNSWIndexDDL(ctx context.Context, ddl *preparedHNSWIndexDDL) 
 		reg.removeEntryLocked(idxName)
 		_ = os.Remove(entry.vhnswPath)
 		_ = os.Remove(entry.mapPath)
+		_ = os.Remove(entry.rbqPath)
 		return nil, err
 	}
 	return result{}, nil
@@ -1115,6 +1312,7 @@ func (d *database) tryDropHNSWIndexLocked(drop *sqlast.DropIndexStmt) (bool, err
 	}
 	_ = os.Remove(removed.vhnswPath)
 	_ = os.Remove(removed.mapPath)
+	_ = os.Remove(removed.rbqPath)
 	_ = d.directorySync(d.dataDir)
 	return true, nil
 }
@@ -1154,6 +1352,12 @@ func (e *hnswIndexEntry) upsertKeyDocLocked(key string, doc []byte) {
 		e.keyToDocID[keyCopy] = docID
 	}
 	if err := e.idx.Insert(docID, vec); err == nil {
+		if exists && e.rbqEx != nil {
+			e.rbqEx.MarkDeleted(docID)
+		}
+		if e.meta.RaBitQBits > 0 {
+			e.rbqDirty = true
+		}
 		e.dirty = true
 		e.dirtyOps++
 	}
@@ -1166,6 +1370,12 @@ func (e *hnswIndexEntry) deleteKeyLocked(key string) {
 	}
 	if e.idx != nil {
 		e.idx.Delete(docID)
+	}
+	if e.rbqEx != nil {
+		e.rbqEx.MarkDeleted(docID)
+	}
+	if e.meta.RaBitQBits > 0 {
+		e.rbqDirty = true
 	}
 	delete(e.keyToDocID, key)
 	if docID < uint64(len(e.docIDToKey)) {
@@ -1281,6 +1491,8 @@ func (d *database) hnswOnTruncateTableLocked(tableName string, t *table) {
 		e.nextDocID = 0
 		e.docIDToKey = make([]string, 1)
 		e.keyToDocID = make(map[string]uint64)
+		e.rbqEx = nil
+		e.rbqDirty = false
 		if e.meta.Dim > 0 {
 			if idx, err := hnsw.New(e.hnswConfig(e.meta.Dim, 0)); err == nil {
 				e.idx = idx
@@ -1304,6 +1516,7 @@ func (d *database) hnswOnDropTableLocked(tableName string) {
 		d.hnsw.removeEntryLocked(e.meta.Name)
 		_ = os.Remove(e.vhnswPath)
 		_ = os.Remove(e.mapPath)
+		_ = os.Remove(e.rbqPath)
 	}
 	_ = d.persistHNSWCatalogLocked()
 	_ = d.directorySync(d.dataDir)
@@ -2144,7 +2357,9 @@ func (c *conn) hnswQuerySource(
 
 	var results []hnsw.SearchResult
 	var searchErr error
-	if plan.filterStmt == nil {
+	if plan.filterStmt == nil && entry.rbqEx != nil && !entry.rbqDirty {
+		results, searchErr = entry.searchRBQExInto(qvec, searchK, ef, c.hnswResults[:0])
+	} else if plan.filterStmt == nil {
 		results, searchErr = idx.SearchInto(qvec, searchK, ef, c.hnswResults[:0])
 	} else {
 		// For filtered hybrid queries, expand ef slightly when caller left it default
