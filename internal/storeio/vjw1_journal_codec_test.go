@@ -228,7 +228,7 @@ func TestVJW1JournalRoundTripCompressionAndFallback(t *testing.T) {
 	}
 }
 
-func resignVJW1(rec []byte) {
+func resignVJW(rec []byte) {
 	bodyEnd := RecoveryJournalRecordPrefixSize + int(binary.LittleEndian.Uint32(rec[28:32]))
 	cs := PageChecksum(rec[:bodyEnd])
 	binary.LittleEndian.PutUint32(rec[bodyEnd:bodyEnd+4], cs)
@@ -262,7 +262,7 @@ func TestVJW1JournalFailClosedCorruptionAndTornTail(t *testing.T) {
 	}
 	// Bit-flip without CRC resign: truncatable tail.
 	badCRC := bytes.Clone(orig)
-	badCRC[RecoveryJournalRecordPrefixSize+vjw1HeaderSize+2] ^= 0xff
+	badCRC[RecoveryJournalRecordPrefixSize+vjwBatchHeaderSize+2] ^= 0xff
 	if _, _, err := DecodeRecoveryRecord(badCRC, RecoveryJournalMinSectorSize, 1); !errors.Is(err, errRecoveryJournalTruncatableTail) {
 		t.Fatalf("bad crc err=%v, want truncatable tail", err)
 	}
@@ -299,7 +299,7 @@ func TestVJW1JournalFailClosedCorruptionAndTornTail(t *testing.T) {
 			binary.LittleEndian.PutUint64(b[16:24], 1)
 		}},
 		{"corrupt_lz4_stream", func(b []byte) {
-			b[32+vjw1HeaderSize+1] ^= 0x55
+			b[32+vjwBatchHeaderSize+1] ^= 0x55
 		}},
 		{"nonzero_reserved", func(b []byte) {
 			b[6] = 1
@@ -309,7 +309,7 @@ func TestVJW1JournalFailClosedCorruptionAndTornTail(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mut := bytes.Clone(orig)
 			tc.mutate(mut)
-			resignVJW1(mut)
+			resignVJW(mut)
 			_, _, err := DecodeRecoveryRecord(mut, RecoveryJournalMinSectorSize, 1)
 			if !errors.Is(err, ErrRecoveryJournalRecord) || errors.Is(err, errRecoveryJournalTruncatableTail) {
 				t.Fatalf("%s: err=%v, want hard ErrRecoveryJournalRecord", tc.name, err)
@@ -372,7 +372,7 @@ func FuzzVJW1JournalDecode(f *testing.F) {
 	if !ok {
 		f.Fatal("prepareRecoveryBatch failed")
 	}
-	body, _, _, compPadded, ok := encodeVJW1BatchBody(entries, RecoveryJournalMinSectorSize, plan.padded, nil, nil)
+	body, _, _, compPadded, ok := encodeVJWBatchBody(entries, RecoveryJournalMinSectorSize, plan.padded, nil, nil)
 	if ok {
 		buf := make([]byte, compPadded)
 		if _, err := encodeRecoveryCompressedBatchRecord(
@@ -382,13 +382,13 @@ func FuzzVJW1JournalDecode(f *testing.F) {
 			f.Add(body)
 		}
 	}
-	f.Fuzz(func(t *testing.T, vjw1Body []byte) {
-		if len(vjw1Body) > 64<<10 {
+	f.Fuzz(func(t *testing.T, vjwBody []byte) {
+		if len(vjwBody) > 64<<10 {
 			return
 		}
 		padded, ok := checkedRecoveryPadRaw(
 			RecoveryJournalMinSectorSize,
-			uint64(RecoveryJournalRecordPrefixSize)+uint64(len(vjw1Body))+uint64(RecoveryJournalRecordTrailerSize),
+			uint64(RecoveryJournalRecordPrefixSize)+uint64(len(vjwBody))+uint64(RecoveryJournalRecordTrailerSize),
 		)
 		if !ok {
 			return
@@ -399,9 +399,9 @@ func FuzzVJW1JournalDecode(f *testing.F) {
 		binary.LittleEndian.PutUint64(rec[8:16], 1)
 		binary.LittleEndian.PutUint64(rec[16:24], 1)
 		binary.LittleEndian.PutUint32(rec[24:28], 8)
-		binary.LittleEndian.PutUint32(rec[28:32], uint32(len(vjw1Body)))
-		copy(rec[32:], vjw1Body)
-		resignVJW1(rec)
+		binary.LittleEndian.PutUint32(rec[28:32], uint32(len(vjwBody)))
+		copy(rec[32:], vjwBody)
+		resignVJW(rec)
 		_, _, _ = DecodeRecoveryRecord(rec, RecoveryJournalMinSectorSize, 1)
 	})
 }
@@ -435,7 +435,7 @@ func BenchmarkVJW1Journal(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			var body []byte
 			var ok bool
-			body, rawSc, compSc, compPadded, ok = encodeVJW1BatchBody(entries, RecoveryJournalMinSectorSize, rawPadded, rawSc, compSc)
+			body, rawSc, compSc, compPadded, ok = encodeVJWBatchBody(entries, RecoveryJournalMinSectorSize, rawPadded, rawSc, compSc)
 			if !ok {
 				b.Fatal("expected compression")
 			}

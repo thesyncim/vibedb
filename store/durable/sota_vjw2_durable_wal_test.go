@@ -287,7 +287,7 @@ func TestSOTAEngineCrashRecoveryWALReplayAndTornTailAndBitFlip(t *testing.T) {
 	if err := os.WriteFile(walPath, corruptWAL, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := OpenSOTAEngine(SOTAEngineOptions{Dir: dir, Schema: schema}); !errors.Is(err, storeio.ErrVJW2Corrupt) {
+	if _, err := OpenSOTAEngine(SOTAEngineOptions{Dir: dir, Schema: schema}); !errors.Is(err, storeio.ErrVJWCorrupt) {
 		t.Fatalf("mid-log bit-flip got %v, want ErrVJW2Corrupt", err)
 	}
 

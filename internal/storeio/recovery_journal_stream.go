@@ -26,7 +26,7 @@ type recoveryRecordStream struct {
 	discard  bool   // opening validates entries without materializing them
 	file     *os.File
 	scratch  *spill.Scratch
-	vjw1     vjw1DecodeScratch
+	vjw      vjwDecodeScratch
 	capacity uint64
 	start    uint64
 	buffer   []byte
@@ -93,13 +93,13 @@ func (s *recoveryRecordStream) record(cursor uint64, sector uint32, sequence uin
 	}
 	if uint64(len(prefix)) >= needed {
 		s.raw = prefix
-		return scanRecoveryRecordWithVJW1(prefix, sector, sequence, s.entries, &s.vjw1, s.discard)
+		return scanRecoveryRecordWithVJW(prefix, sector, sequence, s.entries, &s.vjw, s.discard)
 	}
 	if err := s.fill(cursor, int(needed)); err != nil {
 		return RecoveryRecord{}, 0, err
 	}
 	s.raw = s.buffer
-	return scanRecoveryRecordWithVJW1(s.buffer, sector, sequence, s.entries, &s.vjw1, s.discard)
+	return scanRecoveryRecordWithVJW(s.buffer, sector, sequence, s.entries, &s.vjw, s.discard)
 }
 
 func (s *recoveryRecordStream) fill(cursor uint64, needed int) error {

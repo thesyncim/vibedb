@@ -1005,10 +1005,10 @@ func decodeRecoveryInto(src []byte, sectorSize uint32, expectedSequence uint64, 
 // scanRecoveryRecord validates the same framing and semantics for replay and
 // image publication. The latter needs only the length, never the row views.
 func scanRecoveryRecord(src []byte, sectorSize uint32, expectedSequence uint64, scratch []RecoveryBatchEntry, discard bool) (RecoveryRecord, int, error) {
-	return scanRecoveryRecordWithVJW1(src, sectorSize, expectedSequence, scratch, nil, discard)
+	return scanRecoveryRecordWithVJW(src, sectorSize, expectedSequence, scratch, nil, discard)
 }
 
-func scanRecoveryRecordWithVJW1(src []byte, sectorSize uint32, expectedSequence uint64, scratch []RecoveryBatchEntry, vjw1Sc *vjw1DecodeScratch, discard bool) (RecoveryRecord, int, error) {
+func scanRecoveryRecordWithVJW(src []byte, sectorSize uint32, expectedSequence uint64, scratch []RecoveryBatchEntry, vjwSc *vjwDecodeScratch, discard bool) (RecoveryRecord, int, error) {
 	if expectedSequence == 0 {
 		return RecoveryRecord{}, 0, recoveryJournalSemanticError(
 			"record sequence space exhausted",
@@ -1036,7 +1036,7 @@ func scanRecoveryRecordWithVJW1(src []byte, sectorSize uint32, expectedSequence 
 	if kind == recoveryRecordKindCompressedBatch ||
 		kind == recoveryRecordKindCompressedDeltaBatch {
 		return decodeRecoveryCompressedBatchRecord(
-			src, sectorSize, expectedSequence, kind, scratch, vjw1Sc, discard,
+			src, sectorSize, expectedSequence, kind, scratch, vjwSc, discard,
 		)
 	}
 	if kind == recoveryRecordKindConditionalBatch {
@@ -1520,8 +1520,8 @@ type RecoveryJournal struct {
 	// GrowCapacity write the opposite slot and flip this after sync succeeds.
 	headerSlot    uint32
 	scratch       []byte
-	vjw1Raw       []byte
-	vjw1Comp      []byte
+	vjwRaw        []byte
+	vjwComp       []byte
 	replayScratch recoveryReplayScratch
 	// journalSync and journalDataSync are injected so a fault seam can wrap the
 	// real barriers; production wires the platform sync helpers.
@@ -2779,16 +2779,16 @@ func (rj *RecoveryJournal) appendPreparedBatch(
 	if err := rj.ensureAppendCapacity(end); err != nil {
 		return 0, err
 	}
-	// Prefer VJW1 front-coded + LZ4 encoding whenever it strictly saves at
+	// Prefer VJW front-coded + LZ4 encoding whenever it strictly saves at
 	// least one full sector on disk; otherwise fall back cleanly to the
 	// uncompressed batch record with zero overhead on tiny commits.
 	written := plan.padded
-	if wireKind, ok := vjw1WireKindFor(recordKind); ok {
-		var vjw1Body []byte
+	if wireKind, ok := vjwWireKindFor(recordKind); ok {
+		var vjwBody []byte
 		var compPadded int
 		var compressed bool
-		vjw1Body, rj.vjw1Raw, rj.vjw1Comp, compPadded, compressed = encodeVJW1BatchBody(
-			entries, rj.header.SectorSize, plan.padded, rj.vjw1Raw, rj.vjw1Comp,
+		vjwBody, rj.vjwRaw, rj.vjwComp, compPadded, compressed = encodeVJWBatchBody(
+			entries, rj.header.SectorSize, plan.padded, rj.vjwRaw, rj.vjwComp,
 		)
 		if compressed {
 			if cap(rj.scratch) < compPadded {
@@ -2796,7 +2796,7 @@ func (rj *RecoveryJournal) appendPreparedBatch(
 			}
 			if _, err := encodeRecoveryCompressedBatchRecord(
 				rj.scratch[:compPadded], rj.header.SectorSize, wireKind,
-				rec.Sequence, rec.Generation, uint32(len(entries)), vjw1Body, compPadded,
+				rec.Sequence, rec.Generation, uint32(len(entries)), vjwBody, compPadded,
 			); err != nil {
 				return 0, err
 			}
@@ -3218,7 +3218,7 @@ func (rj *RecoveryJournal) Replay(baseGeneration uint64, fn func(RecoveryRecord)
 	stream := recoveryRecordStream{
 		buffer:  rj.replayScratch.take(),
 		entries: rj.replayScratch.takeEntries(),
-		vjw1:    rj.replayScratch.takeVJW1(),
+		vjw:     rj.replayScratch.takeVJW(),
 	}
 	var pooledEntries *[16]RecoveryBatchEntry
 	if cap(stream.entries) == 0 {
@@ -3245,7 +3245,7 @@ func (rj *RecoveryJournal) Replay(baseGeneration uint64, fn func(RecoveryRecord)
 	if pooledEntries != nil {
 		replayEntries.Release(pooledEntries)
 	}
-	rj.replayScratch.putVJW1(stream.vjw1)
+	rj.replayScratch.putVJW(stream.vjw)
 	return err
 }
 

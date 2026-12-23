@@ -10,49 +10,48 @@ import (
 
 const (
 	// recoveryRecordKindCompressedBatch stores an atomic batch record (same
-	// logical semantics as recoveryRecordKindBatch) using a VJW1 front-coded
+	// logical semantics as recoveryRecordKindBatch) using a VJW front-coded
 	// LZ4 body inside the standard VRED sector-padded CRC32C envelope.
 	recoveryRecordKindCompressedBatch = uint16(7)
 	// recoveryRecordKindCompressedDeltaBatch stores a consecutive-generation
 	// delta batch record (same logical semantics as recoveryRecordKindDeltaBatch)
-	// using a VJW1 front-coded LZ4 body inside the standard VRED envelope.
+	// using a VJW front-coded LZ4 body inside the standard VRED envelope.
 	recoveryRecordKindCompressedDeltaBatch = uint16(8)
 
 	// RecoveryRecordKindCompressedBatch and RecoveryRecordKindCompressedDeltaBatch
-	// are the wire kinds used for VJW1-compressed batch records. Decode surfaces
+	// are the wire kinds used for VJW-compressed batch records. Decode surfaces
 	// them as RecoveryRecordKindBatch / RecoveryRecordKindDeltaBatch so replay
 	// callers keep identical logical semantics.
 	RecoveryRecordKindCompressedBatch      = recoveryRecordKindCompressedBatch
 	RecoveryRecordKindCompressedDeltaBatch = recoveryRecordKindCompressedDeltaBatch
 
-	vjw1Magic      = uint32(0x31574a56) // "VJW1", little-endian.
-	vjw1HeaderSize = 16
-	// vjw1MinCompressEntries skips compression on single-row records unless the
+	vjwBatchHeaderSize = 16
+	// vjwBatchMinCompressEntries skips compression on single-row records unless the
 	// record already spans more than one sector (enforced by plan.padded > sectorSize).
-	vjw1MinCompressEntries = 1
+	vjwBatchMinCompressEntries = 1
 )
 
-// vjw1CompressorPool lazily pools *lz4.Compressor instances so RecoveryJournal
+// vjwCompressorPool lazily pools *lz4.Compressor instances so RecoveryJournal
 // carries zero unconditional 139 KiB embedded compressor state while steady-state
 // compressed appends run with 0 allocs/op.
-var vjw1CompressorPool = sync.Pool{
+var vjwCompressorPool = sync.Pool{
 	New: func() any { return new(lz4.Compressor) },
 }
 
-// vjw1DecodeScratch owns reusable decompression and front-code key reconstruction
+// vjwDecodeScratch owns reusable decompression and front-code key reconstruction
 // buffers for RecoveryJournal replay and OpenRecoveryJournal tail scans.
-type vjw1DecodeScratch struct {
+type vjwDecodeScratch struct {
 	raw   []byte
 	arena []byte
 }
 
-func (s *vjw1DecodeScratch) reset() {
+func (s *vjwDecodeScratch) reset() {
 	s.raw = s.raw[:0]
 	s.arena = s.arena[:0]
 }
 
-// vjw1WireKindFor returns the compressed wire kind for a batch record kind.
-func vjw1WireKindFor(logicalKind uint16) (uint16, bool) {
+// vjwWireKindFor returns the compressed wire kind for a batch record kind.
+func vjwWireKindFor(logicalKind uint16) (uint16, bool) {
 	switch logicalKind {
 	case recoveryRecordKindBatch:
 		return recoveryRecordKindCompressedBatch, true
@@ -63,8 +62,8 @@ func vjw1WireKindFor(logicalKind uint16) (uint16, bool) {
 	}
 }
 
-// vjw1LogicalKindFor maps a compressed wire kind back to its logical batch kind.
-func vjw1LogicalKindFor(wireKind uint16) (uint16, bool) {
+// vjwLogicalKindFor maps a compressed wire kind back to its logical batch kind.
+func vjwLogicalKindFor(wireKind uint16) (uint16, bool) {
 	switch wireKind {
 	case recoveryRecordKindCompressedBatch:
 		return recoveryRecordKindBatch, true
@@ -75,27 +74,18 @@ func vjw1LogicalKindFor(wireKind uint16) (uint16, bool) {
 	}
 }
 
-func appendVJW1Uvarint(dst []byte, v uint64) []byte {
-	if v < 0x80 {
-		return append(dst, byte(v))
-	}
-	var uvar [binary.MaxVarintLen64]byte
-	n := binary.PutUvarint(uvar[:], v)
-	return append(dst, uvar[:n]...)
-}
-
-// encodeVJW1BatchBody front-codes entries into rawScratch, compresses them with
-// a pooled *lz4.Compressor into compScratch, and returns the VJW1 payload.
+// encodeVJWBatchBody front-codes entries into rawScratch, compresses them with
+// a pooled *lz4.Compressor into compScratch, and returns the VJW batch payload.
 // ok is false when compression does not strictly reduce the padded record size
 // below uncompressedPadded (or when rawScratch exceeds the journal ceiling).
-func encodeVJW1BatchBody(
+func encodeVJWBatchBody(
 	entries []RecoveryBatchEntry,
 	sectorSize uint32,
 	uncompressedPadded int,
 	rawScratch []byte,
 	compScratch []byte,
 ) (payload []byte, outRaw []byte, outComp []byte, compressedPadded int, ok bool) {
-	if len(entries) < vjw1MinCompressEntries || uncompressedPadded <= int(sectorSize) {
+	if len(entries) < vjwBatchMinCompressEntries || uncompressedPadded <= int(sectorSize) {
 		return nil, rawScratch, compScratch, 0, false
 	}
 	if cap(rawScratch) < uncompressedPadded {
@@ -112,7 +102,7 @@ func encodeVJW1BatchBody(
 		}
 		shared := 0
 		if i > 0 {
-			shared = vjw1CommonPrefix(prevKey, e.Key)
+			shared = vjwCommonPrefix(prevKey, e.Key)
 		}
 		suffix := e.Key[shared:]
 		if shared > 0 {
@@ -123,9 +113,9 @@ func encodeVJW1BatchBody(
 			arenaLen = nextArena
 		}
 		raw = append(raw, byte(e.Kind))
-		raw = appendVJW1Uvarint(raw, uint64(shared))
-		raw = appendVJW1Uvarint(raw, uint64(len(suffix)))
-		raw = appendVJW1Uvarint(raw, uint64(len(e.Value)))
+		raw = appendVJWVarint(raw, uint64(shared))
+		raw = appendVJWVarint(raw, uint64(len(suffix)))
+		raw = appendVJWVarint(raw, uint64(len(e.Value)))
 		raw = append(raw, suffix...)
 		raw = append(raw, e.Value...)
 		if uint64(len(raw)) > RecoveryJournalMaxCapacityBytes {
@@ -134,26 +124,26 @@ func encodeVJW1BatchBody(
 		prevKey = e.Key
 	}
 	rawLen := len(raw)
-	if rawLen == 0 || rawLen <= vjw1HeaderSize {
+	if rawLen == 0 || rawLen <= vjwBatchHeaderSize {
 		return nil, raw, compScratch, 0, false
 	}
 	bound := lz4.CompressBlockBound(rawLen)
 	if bound <= 0 {
 		return nil, raw, compScratch, 0, false
 	}
-	needComp := vjw1HeaderSize + bound
+	needComp := vjwBatchHeaderSize + bound
 	if cap(compScratch) < needComp {
 		compScratch = make([]byte, needComp)
 	}
 	comp := compScratch[:needComp]
 
-	compressor := vjw1CompressorPool.Get().(*lz4.Compressor)
-	n, err := compressor.CompressBlock(raw, comp[vjw1HeaderSize:])
-	vjw1CompressorPool.Put(compressor)
+	compressor := vjwCompressorPool.Get().(*lz4.Compressor)
+	n, err := compressor.CompressBlock(raw, comp[vjwBatchHeaderSize:])
+	vjwCompressorPool.Put(compressor)
 	if err != nil || n <= 0 || n >= rawLen {
 		return nil, raw, compScratch, 0, false
 	}
-	bodyLen := vjw1HeaderSize + n
+	bodyLen := vjwBatchHeaderSize + n
 	padded, padOK := checkedRecoveryPadRaw(
 		sectorSize,
 		uint64(RecoveryJournalRecordPrefixSize)+uint64(bodyLen)+uint64(RecoveryJournalRecordTrailerSize),
@@ -161,14 +151,14 @@ func encodeVJW1BatchBody(
 	if !padOK || padded >= uncompressedPadded {
 		return nil, raw, compScratch, 0, false
 	}
-	binary.LittleEndian.PutUint32(comp[0:4], vjw1Magic)
+	binary.LittleEndian.PutUint32(comp[0:4], vjwBatchMagic)
 	binary.LittleEndian.PutUint32(comp[4:8], uint32(rawLen))
 	binary.LittleEndian.PutUint32(comp[8:12], uint32(arenaLen))
 	binary.LittleEndian.PutUint32(comp[12:16], 0)
 	return comp[:bodyLen], raw, compScratch, padded, true
 }
 
-// encodeRecoveryCompressedBatchRecord writes a complete VRED-framed VJW1
+// encodeRecoveryCompressedBatchRecord writes a complete VRED-framed VJW
 // compressed batch or delta-batch record into dst and returns its padded size.
 func encodeRecoveryCompressedBatchRecord(
 	dst []byte,
@@ -177,7 +167,7 @@ func encodeRecoveryCompressedBatchRecord(
 	sequence uint64,
 	generation uint64,
 	entryCount uint32,
-	vjw1Body []byte,
+	vjwBody []byte,
 	padded int,
 ) (int, error) {
 	if len(dst) < padded {
@@ -190,10 +180,10 @@ func encodeRecoveryCompressedBatchRecord(
 	binary.LittleEndian.PutUint64(buf[8:16], sequence)
 	binary.LittleEndian.PutUint64(buf[16:24], generation)
 	binary.LittleEndian.PutUint32(buf[24:28], entryCount)
-	binary.LittleEndian.PutUint32(buf[28:32], uint32(len(vjw1Body)))
-	bodyEnd := RecoveryJournalRecordPrefixSize + len(vjw1Body)
-	copy(buf[RecoveryJournalRecordPrefixSize:bodyEnd], vjw1Body)
-	checksum := PageChecksum(buf[:bodyEnd])
+	binary.LittleEndian.PutUint32(buf[28:32], uint32(len(vjwBody)))
+	bodyEnd := RecoveryJournalRecordPrefixSize + len(vjwBody)
+	copy(buf[RecoveryJournalRecordPrefixSize:bodyEnd], vjwBody)
+	checksum := vjwChecksum(buf[:bodyEnd])
 	binary.LittleEndian.PutUint32(buf[bodyEnd:bodyEnd+4], checksum)
 	binary.LittleEndian.PutUint32(buf[bodyEnd+4:bodyEnd+8], ^checksum)
 	if bodyEnd+8 < padded {
@@ -202,14 +192,7 @@ func encodeRecoveryCompressedBatchRecord(
 	return padded, nil
 }
 
-func readVJW1Uvarint(buf []byte) (uint64, int) {
-	if len(buf) > 0 && buf[0] < 0x80 {
-		return uint64(buf[0]), 1
-	}
-	return binary.Uvarint(buf)
-}
-
-// decodeRecoveryCompressedBatchRecord validates and decodes one VJW1 compressed
+// decodeRecoveryCompressedBatchRecord validates and decodes one VJW compressed
 // batch or delta-batch record at the start of src. On success it returns a
 // RecoveryRecord whose Kind is the logical kind (Batch or DeltaBatch).
 func decodeRecoveryCompressedBatchRecord(
@@ -218,10 +201,10 @@ func decodeRecoveryCompressedBatchRecord(
 	expectedSequence uint64,
 	wireKind uint16,
 	scratch []RecoveryBatchEntry,
-	vjw1Sc *vjw1DecodeScratch,
+	vjwSc *vjwDecodeScratch,
 	discard bool,
 ) (RecoveryRecord, int, error) {
-	logicalKind, kindOK := vjw1LogicalKindFor(wireKind)
+	logicalKind, kindOK := vjwLogicalKindFor(wireKind)
 	if !kindOK {
 		return RecoveryRecord{}, 0, recoveryJournalSemanticError("unsupported compressed batch record kind")
 	}
@@ -236,7 +219,7 @@ func decodeRecoveryCompressedBatchRecord(
 	if bodyEnd+RecoveryJournalRecordTrailerSize > uint64(len(src)) {
 		return RecoveryRecord{}, 0, recoveryJournalTailError("compressed batch length overruns region")
 	}
-	checksum := PageChecksum(src[:bodyEnd])
+	checksum := vjwChecksum(src[:bodyEnd])
 	stored := binary.LittleEndian.Uint32(src[bodyEnd : bodyEnd+4])
 	if stored != checksum ||
 		binary.LittleEndian.Uint32(src[bodyEnd+4:bodyEnd+8]) != ^checksum {
@@ -257,25 +240,25 @@ func decodeRecoveryCompressedBatchRecord(
 	if logicalKind == recoveryRecordKindDeltaBatch && generation < uint64(entryCount) {
 		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid compressed delta batch generation range")
 	}
-	if bodyLen <= vjw1HeaderSize {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW1 header truncated")
+	if bodyLen <= vjwBatchHeaderSize {
+		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch header truncated")
 	}
 	body := src[RecoveryJournalRecordPrefixSize:bodyEnd]
-	if binary.LittleEndian.Uint32(body[0:4]) != vjw1Magic ||
+	if binary.LittleEndian.Uint32(body[0:4]) != vjwBatchMagic ||
 		binary.LittleEndian.Uint32(body[12:16]) != 0 {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW1 header magic or flags")
+		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch header magic or flags")
 	}
 	rawLen := uint64(binary.LittleEndian.Uint32(body[4:8]))
 	arenaLen := uint64(binary.LittleEndian.Uint32(body[8:12]))
-	compData := body[vjw1HeaderSize:]
+	compData := body[vjwBatchHeaderSize:]
 	if rawLen == 0 || rawLen > RecoveryJournalMaxCapacityBytes ||
 		arenaLen > RecoveryJournalMaxCapacityBytes ||
 		uint64(len(compData)) >= rawLen {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW1 length bounds")
+		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch length bounds")
 	}
 	// Every encoded entry needs at least 1 byte kind + 3 varint bytes + 1 byte key.
 	if uint64(entryCount) > rawLen/5 {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW1 entry count overruns raw stream")
+		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch entry count overruns raw stream")
 	}
 	padded, ok := checkedRecoveryPadRaw(
 		sectorSize, bodyEnd+RecoveryJournalRecordTrailerSize,
@@ -285,16 +268,16 @@ func decodeRecoveryCompressedBatchRecord(
 	}
 
 	var rawBuf, arenaBuf []byte
-	if vjw1Sc != nil {
-		if uint64(cap(vjw1Sc.raw)) < rawLen {
-			vjw1Sc.raw = make([]byte, int(rawLen))
+	if vjwSc != nil {
+		if uint64(cap(vjwSc.raw)) < rawLen {
+			vjwSc.raw = make([]byte, int(rawLen))
 		}
-		rawBuf = vjw1Sc.raw[:int(rawLen)]
+		rawBuf = vjwSc.raw[:int(rawLen)]
 		if arenaLen > 0 {
-			if uint64(cap(vjw1Sc.arena)) < arenaLen {
-				vjw1Sc.arena = make([]byte, int(arenaLen))
+			if uint64(cap(vjwSc.arena)) < arenaLen {
+				vjwSc.arena = make([]byte, int(arenaLen))
 			}
-			arenaBuf = vjw1Sc.arena[:0]
+			arenaBuf = vjwSc.arena[:0]
 		}
 	} else {
 		rawBuf = make([]byte, int(rawLen))
@@ -304,7 +287,7 @@ func decodeRecoveryCompressedBatchRecord(
 	}
 	decompressed, err := lz4.UncompressBlock(compData, rawBuf)
 	if err != nil || uint64(decompressed) != rawLen {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW1 LZ4 decompress failed")
+		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch LZ4 decompress failed")
 	}
 
 	entries := scratch[:0]
@@ -315,38 +298,38 @@ func decodeRecoveryCompressedBatchRecord(
 	var prevKey []byte
 	for i := uint32(0); i < entryCount; i++ {
 		if cursor >= len(rawBuf) {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW1 entry kind overruns")
+			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch entry kind overruns")
 		}
 		entryKind := uint16(rawBuf[cursor])
 		cursor++
 		if !recoveryBatchEntryKindAllowed(logicalKind, entryKind) {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW1 entry kind")
+			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch entry kind")
 		}
-		sharedU, n := readVJW1Uvarint(rawBuf[cursor:])
+		sharedU, n := readVJWVarint(rawBuf[cursor:])
 		if n <= 0 {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW1 shared prefix length")
-		}
-		cursor += n
-		suffixU, n := readVJW1Uvarint(rawBuf[cursor:])
-		if n <= 0 {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW1 key suffix length")
+			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch shared prefix length")
 		}
 		cursor += n
-		valU, n := readVJW1Uvarint(rawBuf[cursor:])
+		suffixU, n := readVJWVarint(rawBuf[cursor:])
 		if n <= 0 {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW1 value length")
+			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch key suffix length")
+		}
+		cursor += n
+		valU, n := readVJWVarint(rawBuf[cursor:])
+		if n <= 0 {
+			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch value length")
 		}
 		cursor += n
 		if (i == 0 && sharedU != 0) || sharedU > uint64(len(prevKey)) {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW1 shared prefix exceeds previous key")
+			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch shared prefix exceeds previous key")
 		}
 		keyLenU := sharedU + suffixU
 		if keyLenU == 0 || keyLenU < sharedU || keyLenU > uint64(^uint32(0)) || valU > uint64(^uint32(0)) {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW1 key or value length")
+			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch key or value length")
 		}
 		rem := uint64(len(rawBuf) - cursor)
 		if suffixU > rem || valU > rem-suffixU {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW1 payload overruns raw stream")
+			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch payload overruns raw stream")
 		}
 		suffix := rawBuf[cursor : cursor+int(suffixU)]
 		cursor += int(suffixU)
@@ -354,7 +337,7 @@ func decodeRecoveryCompressedBatchRecord(
 		cursor += int(valU)
 
 		if !recoveryBatchEntryWellFormed(entryKind, val) {
-			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW1 stamped entry value")
+			return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch stamped entry value")
 		}
 
 		var key []byte
@@ -362,7 +345,7 @@ func decodeRecoveryCompressedBatchRecord(
 			key = suffix
 		} else {
 			if uint64(len(arenaBuf))+keyLenU > arenaLen {
-				return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW1 key arena overrun")
+				return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch key arena overrun")
 			}
 			start := len(arenaBuf)
 			arenaBuf = append(arenaBuf, prevKey[:int(sharedU)]...)
@@ -378,7 +361,7 @@ func decodeRecoveryCompressedBatchRecord(
 		}
 	}
 	if cursor != len(rawBuf) || uint64(len(arenaBuf)) != arenaLen {
-		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW1 trailing bytes or arena length mismatch")
+		return RecoveryRecord{}, 0, recoveryJournalSemanticError("checksum-valid VJW batch trailing bytes or arena length mismatch")
 	}
 	return RecoveryRecord{
 		Sequence:   sequence,
@@ -386,19 +369,4 @@ func decodeRecoveryCompressedBatchRecord(
 		Kind:       logicalKind,
 		Entries:    entries,
 	}, padded, nil
-}
-
-func vjw1CommonPrefix(a, b []byte) int {
-	limit := min(len(a), len(b))
-	i := 0
-	for i+8 <= limit {
-		if binary.LittleEndian.Uint64(a[i:]) != binary.LittleEndian.Uint64(b[i:]) {
-			break
-		}
-		i += 8
-	}
-	for i < limit && a[i] == b[i] {
-		i++
-	}
-	return i
 }

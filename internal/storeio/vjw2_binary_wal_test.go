@@ -14,7 +14,7 @@ import (
 	"testing"
 )
 
-func vjw2RaceEnabled() bool {
+func vjwRaceEnabled() bool {
 	bi, ok := debug.ReadBuildInfo()
 	if !ok {
 		return false
@@ -27,41 +27,41 @@ func vjw2RaceEnabled() bool {
 	return false
 }
 
-func TestVJW2CodecRoundTripAndTypedFields(t *testing.T) {
+func TestVJWCodecRoundTripAndTypedFields(t *testing.T) {
 	t.Parallel()
 	var payload []byte
-	payload = AppendVJW2Null(payload)
-	payload = AppendVJW2Bool(payload, true)
-	payload = AppendVJW2Bool(payload, false)
-	payload = AppendVJW2Int64(payload, -9876543210123)
-	payload = AppendVJW2Float64(payload, 3.141592653589793)
-	payload = AppendVJW2String(payload, "orders/us-east/2026")
-	payload = AppendVJW2Bytes(payload, []byte{0x00, 0x7f, 0x80, 0xff})
+	payload = AppendVJWNull(payload)
+	payload = AppendVJWBool(payload, true)
+	payload = AppendVJWBool(payload, false)
+	payload = AppendVJWInt64(payload, -9876543210123)
+	payload = AppendVJWFloat64(payload, 3.141592653589793)
+	payload = AppendVJWString(payload, "orders/us-east/2026")
+	payload = AppendVJWBytes(payload, []byte{0x00, 0x7f, 0x80, 0xff})
 
 	cases := []struct {
-		op  VJW2Op
+		op  VJWOp
 		lsn uint64
 		key []byte
 		val []byte
 	}{
-		{VJW2OpPut, 1, []byte("k1"), payload},
-		{VJW2OpDelete, 2, []byte("orders:42"), nil},
-		{VJW2OpBatch, 1 << 40, nil, []byte{1, 2, 3, 4, 5}},
-		{VJW2OpPut, 99, []byte("odd"), bytes.Repeat([]byte{0xab}, 777)},
+		{VJWOpPut, 1, []byte("k1"), payload},
+		{VJWOpDelete, 2, []byte("orders:42"), nil},
+		{VJWOpBatch, 1 << 40, nil, []byte{1, 2, 3, 4, 5}},
+		{VJWOpPut, 99, []byte("odd"), bytes.Repeat([]byte{0xab}, 777)},
 	}
 
 	buf := make([]byte, 0, 4096)
 	var err error
 	for _, tc := range cases {
-		buf, err = EncodeVJW2Into(buf, tc.op, tc.lsn, tc.key, tc.val)
+		buf, err = EncodeVJWInto(buf, tc.op, tc.lsn, tc.key, tc.val)
 		if err != nil {
-			t.Fatalf("EncodeVJW2Into(%v): %v", tc.op, err)
+			t.Fatalf("EncodeVJWInto(%v): %v", tc.op, err)
 		}
 	}
 
-	var got []VJW2Record
-	validEnd, count, err := ScanVJW2Stream(buf, func(rec VJW2Record) error {
-		cp := VJW2Record{
+	var got []VJWRecord
+	validEnd, count, err := ScanVJWStream(buf, func(rec VJWRecord) error {
+		cp := VJWRecord{
 			Op:    rec.Op,
 			Flags: rec.Flags,
 			LSN:   rec.LSN,
@@ -72,7 +72,7 @@ func TestVJW2CodecRoundTripAndTypedFields(t *testing.T) {
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("ScanVJW2Stream: %v", err)
+		t.Fatalf("ScanVJWStream: %v", err)
 	}
 	if validEnd != len(buf) || count != uint64(len(cases)) {
 		t.Fatalf("got validEnd=%d count=%d, want %d %d", validEnd, count, len(buf), len(cases))
@@ -85,16 +85,16 @@ func TestVJW2CodecRoundTripAndTypedFields(t *testing.T) {
 	}
 }
 
-func TestVJW2FailClosedAndTornTailRecovery(t *testing.T) {
+func TestVJWFailClosedAndTornTailRecovery(t *testing.T) {
 	t.Parallel()
 	stream := make([]byte, 0, 512)
 	var err error
-	stream, err = EncodeVJW2Into(stream, VJW2OpPut, 10, []byte("alpha"), []byte("one"))
+	stream, err = EncodeVJWInto(stream, VJWOpPut, 10, []byte("alpha"), []byte("one"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	boundary1 := len(stream)
-	stream, err = EncodeVJW2Into(stream, VJW2OpPut, 11, []byte("beta"), []byte("two-payload"))
+	stream, err = EncodeVJWInto(stream, VJWOpPut, 11, []byte("beta"), []byte("two-payload"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,13 +102,13 @@ func TestVJW2FailClosedAndTornTailRecovery(t *testing.T) {
 
 	// Clean trailing zeros (preallocated WAL tail).
 	withZeros := append(append([]byte(nil), stream...), make([]byte, 64)...)
-	if end, cnt, err := ScanVJW2Stream(withZeros, nil); err != nil || end != boundary2 || cnt != 2 {
+	if end, cnt, err := ScanVJWStream(withZeros, nil); err != nil || end != boundary2 || cnt != 2 {
 		t.Fatalf("zero tail: end=%d cnt=%d err=%v, want %d 2 nil", end, cnt, err, boundary2)
 	}
 
 	// Torn tail truncation at every byte offset inside frame 2 (including partial magic).
 	for cut := boundary1 + 1; cut < boundary2; cut++ {
-		end, cnt, err := ScanVJW2Stream(stream[:cut], nil)
+		end, cnt, err := ScanVJWStream(stream[:cut], nil)
 		if err != nil {
 			t.Fatalf("torn tail cut=%d unexpected err: %v", cut, err)
 		}
@@ -117,87 +117,87 @@ func TestVJW2FailClosedAndTornTailRecovery(t *testing.T) {
 		}
 	}
 
-	// Every single-byte bit-flip inside a complete frame must fail closed with ErrVJW2Corrupt.
+	// Every single-byte bit-flip inside a complete frame must fail closed with ErrVJWCorrupt.
 	for pos := 0; pos < len(stream); pos++ {
 		corrupt := append([]byte(nil), stream...)
 		corrupt[pos] ^= 0x01
-		if _, _, err := ScanVJW2Stream(corrupt, nil); !errors.Is(err, ErrVJW2Corrupt) {
-			t.Fatalf("bit-flip at %d: got err=%v, want ErrVJW2Corrupt", pos, err)
+		if _, _, err := ScanVJWStream(corrupt, nil); !errors.Is(err, ErrVJWCorrupt) {
+			t.Fatalf("bit-flip at %d: got err=%v, want ErrVJWCorrupt", pos, err)
 		}
 	}
 
 	// Reserved flags != 0 must fail closed even with valid CRCs.
 	badFlags := append([]byte(nil), stream...)
 	binary.LittleEndian.PutUint16(badFlags[6:8], 1)
-	binary.LittleEndian.PutUint32(badFlags[vjw2HeaderBody:vjw2HeaderSize], PageChecksum(badFlags[:vjw2HeaderBody]))
+	binary.LittleEndian.PutUint32(badFlags[vjwWALHeaderBody:vjwWALHeaderSize], PageChecksum(badFlags[:vjwWALHeaderBody]))
 	binary.LittleEndian.PutUint32(badFlags[boundary1-4:boundary1], PageChecksum(badFlags[:boundary1-4]))
-	if _, _, err := ScanVJW2Stream(badFlags, nil); !errors.Is(err, ErrVJW2Corrupt) {
-		t.Fatalf("bad flags: got %v, want ErrVJW2Corrupt", err)
+	if _, _, err := ScanVJWStream(badFlags, nil); !errors.Is(err, ErrVJWCorrupt) {
+		t.Fatalf("bad flags: got %v, want ErrVJWCorrupt", err)
 	}
 
 	// Short buffer on encode and invalid op.
 	tiny := make([]byte, 0, 8)
-	if _, err := EncodeVJW2Into(tiny, VJW2OpPut, 1, []byte("k"), []byte("v")); !errors.Is(err, ErrVJW2ShortBuffer) {
-		t.Fatalf("short buf: got %v, want ErrVJW2ShortBuffer", err)
+	if _, err := EncodeVJWInto(tiny, VJWOpPut, 1, []byte("k"), []byte("v")); !errors.Is(err, ErrVJWShortBuffer) {
+		t.Fatalf("short buf: got %v, want ErrVJWShortBuffer", err)
 	}
-	if _, err := EncodeVJW2Into(make([]byte, 0, 64), VJW2Op(99), 1, []byte("k"), []byte("v")); !errors.Is(err, ErrVJW2InvalidOp) {
-		t.Fatalf("invalid op: got %v, want ErrVJW2InvalidOp", err)
+	if _, err := EncodeVJWInto(make([]byte, 0, 64), VJWOp(99), 1, []byte("k"), []byte("v")); !errors.Is(err, ErrVJWInvalidOp) {
+		t.Fatalf("invalid op: got %v, want ErrVJWInvalidOp", err)
 	}
 
 	// Oversized length guard.
-	if _, err := VJW2EncodedSize(vjw2MaxRecordBytes, 1); !errors.Is(err, ErrVJW2RecordTooLarge) {
-		t.Fatalf("oversized: got %v, want ErrVJW2RecordTooLarge", err)
+	if _, err := VJWEncodedSize(vjwMaxRecordBytes, 1); !errors.Is(err, ErrVJWRecordTooLarge) {
+		t.Fatalf("oversized: got %v, want ErrVJWRecordTooLarge", err)
 	}
 
 	// Non-zero garbage byte in trailing zero tail must fail closed.
 	dirtyZero := append(append([]byte(nil), stream...), make([]byte, 16)...)
 	dirtyZero[boundary2+5] = 0x42
-	if _, _, err := ScanVJW2Stream(dirtyZero, nil); !errors.Is(err, ErrVJW2Corrupt) {
-		t.Fatalf("dirty zero tail: got %v, want ErrVJW2Corrupt", err)
+	if _, _, err := ScanVJWStream(dirtyZero, nil); !errors.Is(err, ErrVJWCorrupt) {
+		t.Fatalf("dirty zero tail: got %v, want ErrVJWCorrupt", err)
 	}
 }
 
-func TestVJW2CodecZeroAllocsWarm(t *testing.T) {
-	if vjw2RaceEnabled() {
+func TestVJWCodecZeroAllocsWarm(t *testing.T) {
+	if vjwRaceEnabled() {
 		t.Skip("alloc count checks run without -race")
 	}
 	key := []byte("tbl:orders:pk:123456789")
 	val := bytes.Repeat([]byte("payload-"), 16)
 	buf := make([]byte, 0, 512)
-	var rec VJW2Record
+	var rec VJWRecord
 
 	encAllocs := testing.AllocsPerRun(1000, func() {
-		out, err := EncodeVJW2Into(buf[:0], VJW2OpPut, 42, key, val)
+		out, err := EncodeVJWInto(buf[:0], VJWOpPut, 42, key, val)
 		if err != nil {
 			t.Fatal(err)
 		}
 		buf = out
 	})
 	if encAllocs != 0 {
-		t.Fatalf("EncodeVJW2Into allocs/run = %.2f, want 0", encAllocs)
+		t.Fatalf("EncodeVJWInto allocs/run = %.2f, want 0", encAllocs)
 	}
 
 	decAllocs := testing.AllocsPerRun(1000, func() {
-		if _, err := DecodeVJW2Into(buf, &rec); err != nil {
+		if _, err := DecodeVJWInto(buf, &rec); err != nil {
 			t.Fatal(err)
 		}
 	})
 	if decAllocs != 0 {
-		t.Fatalf("DecodeVJW2Into allocs/run = %.2f, want 0", decAllocs)
+		t.Fatalf("DecodeVJWInto allocs/run = %.2f, want 0", decAllocs)
 	}
 
-	// Build a multi-frame buffer and confirm ScanVJW2Stream runs with 0 allocs warm.
+	// Build a multi-frame buffer and confirm ScanVJWStream runs with 0 allocs warm.
 	multi := make([]byte, 0, 16*len(buf))
 	for i := 0; i < 16; i++ {
 		var err error
-		multi, err = EncodeVJW2Into(multi, VJW2OpPut, uint64(i+1), key, val)
+		multi, err = EncodeVJWInto(multi, VJWOpPut, uint64(i+1), key, val)
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
 	scanAllocs := testing.AllocsPerRun(500, func() {
 		var seen uint64
-		_, cnt, err := ScanVJW2Stream(multi, func(r VJW2Record) error {
+		_, cnt, err := ScanVJWStream(multi, func(r VJWRecord) error {
 			seen += r.LSN
 			return nil
 		})
@@ -206,20 +206,20 @@ func TestVJW2CodecZeroAllocsWarm(t *testing.T) {
 		}
 	})
 	if scanAllocs != 0 {
-		t.Fatalf("ScanVJW2Stream allocs/run = %.2f, want 0", scanAllocs)
+		t.Fatalf("ScanVJWStream allocs/run = %.2f, want 0", scanAllocs)
 	}
 }
 
-func TestVJW2GroupWALConcurrentStressAndReopen(t *testing.T) {
+func TestVJWGroupWALConcurrentStressAndReopen(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	path := filepath.Join(dir, "wal.vjw2")
+	path := filepath.Join(dir, "wal.vjw")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	w, err := NewVJW2GroupWAL(f, VJW2Options{
+	w, err := NewVJWGroupWAL(f, VJWOptions{
 		RingBytes: 1 << 20,
 		MaxSlots:  256,
 		PowerSafe: true,
@@ -248,7 +248,7 @@ func TestVJW2GroupWALConcurrentStressAndReopen(t *testing.T) {
 				binary.LittleEndian.PutUint64(key[0:8], uint64(gid))
 				binary.LittleEndian.PutUint64(key[8:16], uint64(i))
 				binary.LittleEndian.PutUint64(val[0:8], uint64(gid*1000+i))
-				lsn, aerr := w.Append(VJW2OpPut, key[:], val[:])
+				lsn, aerr := w.Append(VJWOpPut, key[:], val[:])
 				if aerr != nil {
 					errCh <- aerr
 					return
@@ -283,13 +283,13 @@ func TestVJW2GroupWALConcurrentStressAndReopen(t *testing.T) {
 	t.Logf("stress: writers=%d records=%d syncs=%d ops/sync=%.2f bytes=%d",
 		writers, stats.Records, stats.Syncs, float64(stats.Records)/float64(stats.Syncs), stats.BytesWritten)
 
-	// Reopen and verify every single record via ScanVJW2Stream.
+	// Reopen and verify every single record via ScanVJWStream.
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	found := make(map[uint64]bool, total)
-	validEnd, count, err := ScanVJW2Stream(raw, func(rec VJW2Record) error {
+	validEnd, count, err := ScanVJWStream(raw, func(rec VJWRecord) error {
 		if len(rec.Key) != 16 || len(rec.Val) != 64 {
 			return fmt.Errorf("bad lens k=%d v=%d", len(rec.Key), len(rec.Val))
 		}
@@ -311,16 +311,16 @@ func TestVJW2GroupWALConcurrentStressAndReopen(t *testing.T) {
 	}
 }
 
-func TestVJW2GroupWALPoisonOnSyncFailure(t *testing.T) {
+func TestVJWGroupWALPoisonOnSyncFailure(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	f, err := os.OpenFile(filepath.Join(dir, "poison.vjw2"), os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	f, err := os.OpenFile(filepath.Join(dir, "poison.vjw"), os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
 	sentinel := errors.New("injected fsync failure")
 	var calls atomic.Int32
-	w, err := NewVJW2GroupWAL(f, VJW2Options{
+	w, err := NewVJWGroupWAL(f, VJWOptions{
 		RingBytes: 64 << 10,
 		MaxSlots:  32,
 		OwnsFile:  true,
@@ -334,11 +334,11 @@ func TestVJW2GroupWALPoisonOnSyncFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.Append(VJW2OpPut, []byte("k"), []byte("v")); !errors.Is(err, sentinel) {
+	if _, err := w.Append(VJWOpPut, []byte("k"), []byte("v")); !errors.Is(err, sentinel) {
 		t.Fatalf("first Append: got %v, want %v", err, sentinel)
 	}
 	// Subsequent appends must remain poisoned and fail closed.
-	if _, err := w.Append(VJW2OpPut, []byte("k2"), []byte("v2")); !errors.Is(err, sentinel) {
+	if _, err := w.Append(VJWOpPut, []byte("k2"), []byte("v2")); !errors.Is(err, sentinel) {
 		t.Fatalf("second Append: got %v, want %v", err, sentinel)
 	}
 	if err := w.Close(); !errors.Is(err, sentinel) {
@@ -346,19 +346,19 @@ func TestVJW2GroupWALPoisonOnSyncFailure(t *testing.T) {
 	}
 }
 
-func FuzzVJW2Codec(f *testing.F) {
+func FuzzVJWCodec(f *testing.F) {
 	seed := make([]byte, 0, 256)
-	seed, _ = EncodeVJW2Into(seed, VJW2OpPut, 1, []byte("k"), []byte("val"))
-	seed, _ = EncodeVJW2Into(seed, VJW2OpDelete, 2, []byte("k2"), nil)
+	seed, _ = EncodeVJWInto(seed, VJWOpPut, 1, []byte("k"), []byte("val"))
+	seed, _ = EncodeVJWInto(seed, VJWOpDelete, 2, []byte("k2"), nil)
 	f.Add(seed)
 	f.Add([]byte("VJW"))
 	f.Add([]byte{0, 0, 0, 0, 0})
-	f.Add([]byte("VJW2\x01\x01\x00\x00"))
+	f.Add([]byte("VJW\x01\x01\x00\x00"))
 
-	var rec VJW2Record
+	var rec VJWRecord
 	var rt []byte
 	f.Fuzz(func(t *testing.T, data []byte) {
-		n, err := DecodeVJW2Into(data, &rec)
+		n, err := DecodeVJWInto(data, &rec)
 		if err == nil {
 			if n <= 0 || n > len(data) {
 				t.Fatalf("invalid consumed=%d len=%d", n, len(data))
@@ -366,7 +366,7 @@ func FuzzVJW2Codec(f *testing.F) {
 			if cap(rt) < n {
 				rt = make([]byte, 0, n)
 			}
-			rt, err = EncodeVJW2Into(rt[:0], rec.Op, rec.LSN, rec.Key, rec.Val)
+			rt, err = EncodeVJWInto(rt[:0], rec.Op, rec.LSN, rec.Key, rec.Val)
 			if err != nil {
 				t.Fatalf("re-encode valid frame failed: %v", err)
 			}
@@ -374,7 +374,7 @@ func FuzzVJW2Codec(f *testing.F) {
 				t.Fatalf("round-trip byte mismatch")
 			}
 		}
-		_, _, _ = ScanVJW2Stream(data, nil)
+		_, _, _ = ScanVJWStream(data, nil)
 	})
 }
 
@@ -388,7 +388,7 @@ type jsonWALRecord struct {
 	Note  string  `json:"note"`
 }
 
-func BenchmarkVJW2CodecEncodeDecode(b *testing.B) {
+func BenchmarkVJWCodecEncodeDecode(b *testing.B) {
 	key := []byte("orders:2026:000123456")
 	jrec := jsonWALRecord{
 		Op:    "put",
@@ -405,22 +405,22 @@ func BenchmarkVJW2CodecEncodeDecode(b *testing.B) {
 	}
 
 	var binVal []byte
-	binVal = AppendVJW2Int64(binVal, jrec.ID)
-	binVal = AppendVJW2Float64(binVal, jrec.Price)
-	binVal = AppendVJW2Bool(binVal, jrec.Paid)
-	binVal = AppendVJW2String(binVal, jrec.Note)
+	binVal = AppendVJWInt64(binVal, jrec.ID)
+	binVal = AppendVJWFloat64(binVal, jrec.Price)
+	binVal = AppendVJWBool(binVal, jrec.Paid)
+	binVal = AppendVJWString(binVal, jrec.Note)
 
-	vjw2Frame := make([]byte, 0, 256)
-	vjw2Frame, err = EncodeVJW2Into(vjw2Frame, VJW2OpPut, jrec.LSN, key, binVal)
+	vjwFrame := make([]byte, 0, 256)
+	vjwFrame, err = EncodeVJWInto(vjwFrame, VJWOpPut, jrec.LSN, key, binVal)
 	if err != nil {
 		b.Fatal(err)
 	}
 
-	// Compare against a single-entry VJW1 VRED record for baseline sizing.
-	vjw1Padded := alignSector(len(key)+len(binVal)+vjw1HeaderSize+RecoveryJournalRecordPrefixSize+RecoveryJournalRecordTrailerSize, 4096)
+	// Compare against a single-entry VJW batch VRED record for baseline sizing.
+	vjwBatchPadded := alignSector(len(key)+len(binVal)+vjwBatchHeaderSize+RecoveryJournalRecordPrefixSize+RecoveryJournalRecordTrailerSize, 4096)
 	b.ReportMetric(float64(len(jsonBytes)), "json_B/rec")
-	b.ReportMetric(float64(len(vjw2Frame)), "vjw2_B/rec")
-	b.ReportMetric(float64(vjw1Padded), "vjw1_sector_B/rec")
+	b.ReportMetric(float64(len(vjwFrame)), "vjw_B/rec")
+	b.ReportMetric(float64(vjwBatchPadded), "vjw_batch_sector_B/rec")
 
 	b.Run("JSONMarshal", func(b *testing.B) {
 		b.ReportAllocs()
@@ -433,26 +433,26 @@ func BenchmarkVJW2CodecEncodeDecode(b *testing.B) {
 		}
 	})
 
-	b.Run("VJW2EncodeInto", func(b *testing.B) {
+	b.Run("VJWEncodeInto", func(b *testing.B) {
 		dst := make([]byte, 0, 256)
 		b.ReportAllocs()
-		b.SetBytes(int64(len(vjw2Frame)))
+		b.SetBytes(int64(len(vjwFrame)))
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			out, err := EncodeVJW2Into(dst[:0], VJW2OpPut, uint64(i), key, binVal)
+			out, err := EncodeVJWInto(dst[:0], VJWOpPut, uint64(i), key, binVal)
 			if err != nil || len(out) == 0 {
 				b.Fatal(err)
 			}
 		}
 	})
 
-	b.Run("VJW2DecodeInto", func(b *testing.B) {
-		var rec VJW2Record
+	b.Run("VJWDecodeInto", func(b *testing.B) {
+		var rec VJWRecord
 		b.ReportAllocs()
-		b.SetBytes(int64(len(vjw2Frame)))
+		b.SetBytes(int64(len(vjwFrame)))
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			if _, err := DecodeVJW2Into(vjw2Frame, &rec); err != nil {
+			if _, err := DecodeVJWInto(vjwFrame, &rec); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -466,21 +466,21 @@ func alignSector(n, sector int) int {
 	return n + (sector - n%sector)
 }
 
-func BenchmarkVJW2GroupCommitStrictFsync(b *testing.B) {
+func BenchmarkVJWGroupCommitStrictFsync(b *testing.B) {
 	key := []byte("tbl:orders:pk:000012345")
 	val := bytes.Repeat([]byte("v"), 96)
 
 	for _, clients := range []int{1, 8, 32, 64} {
 		clients := clients
 		b.Run(fmt.Sprintf("clients=%d", clients), func(b *testing.B) {
-			path := filepath.Join(b.TempDir(), "bench.vjw2")
+			path := filepath.Join(b.TempDir(), "bench.vjw")
 			f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 			if err != nil {
 				b.Fatal(err)
 			}
-			w, err := NewVJW2GroupWAL(f, VJW2Options{
-				RingBytes: DefaultVJW2RingBytes,
-				MaxSlots:  DefaultVJW2MaxSlots,
+			w, err := NewVJWGroupWAL(f, VJWOptions{
+				RingBytes: DefaultVJWRingBytes,
+				MaxSlots:  DefaultVJWMaxSlots,
 				PowerSafe: true,
 				OwnsFile:  true,
 			})
@@ -501,7 +501,7 @@ func BenchmarkVJW2GroupCommitStrictFsync(b *testing.B) {
 				go func() {
 					defer wg.Done()
 					for i := 0; i < perClient; i++ {
-						if _, err := w.Append(VJW2OpPut, key, val); err != nil {
+						if _, err := w.Append(VJWOpPut, key, val); err != nil {
 							b.Error(err)
 							return
 						}
