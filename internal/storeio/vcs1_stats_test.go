@@ -136,8 +136,8 @@ func TestVCS1RoundTripAndAccuracy(t *testing.T) {
 		t.Fatalf("unexpected empty view: %+v", ev)
 	}
 
-	// Ensure embedding VCS1 inside VSB1 works seamlessly.
-	bundle, err := AppendVSB1Into(nil, VSB1Identity{Generation: 7, RowCount: 10_000}, VSB1Sections{TVC1: raw})
+	// Ensure embedding VCS1 inside VSB1's dedicated VCS1 section works seamlessly.
+	bundle, err := AppendVSB1Into(nil, VSB1Identity{Generation: 7, RowCount: 10_000}, VSB1Sections{VCS1: raw})
 	if err != nil {
 		t.Fatalf("AppendVSB1Into: %v", err)
 	}
@@ -146,11 +146,20 @@ func TestVCS1RoundTripAndAccuracy(t *testing.T) {
 		t.Fatalf("OpenVSB1Into: %v", err)
 	}
 	var embedded VCS1StatsView
-	if err := OpenVCS1Into(bv.Sections.TVC1, &embedded); err != nil {
-		t.Fatalf("OpenVCS1Into(embedded): %v", err)
+	hasVCS1, err := bv.OpenVCS1Stats(&embedded)
+	if err != nil || !hasVCS1 {
+		t.Fatalf("OpenVCS1Stats: has=%v err=%v", hasVCS1, err)
 	}
 	if embedded.RowCount != view.RowCount || embedded.ColCount != view.ColCount {
 		t.Fatalf("embedded mismatch: %+v", embedded)
+	}
+	// Verify zero-alloc reload from VSB1View.
+	if a := testing.AllocsPerRun(50, func() {
+		if ok, err := bv.OpenVCS1Stats(&embedded); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+	}); a != 0 {
+		t.Fatalf("OpenVCS1Stats allocs/run = %.2f, want 0", a)
 	}
 }
 

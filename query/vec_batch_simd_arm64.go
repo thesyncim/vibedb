@@ -1,0 +1,266 @@
+//go:build go1.27 && !go1.28 && goexperiment.simd && arm64
+
+package query
+
+import "simd/archsimd"
+
+var (
+	vecAddInt64Impl        = vecAddInt64NEON
+	vecSubInt64Impl        = vecSubInt64NEON
+	vecAddFloat64Impl      = vecAddFloat64NEON
+	vecSubFloat64Impl      = vecSubFloat64NEON
+	vecMulFloat64Impl      = vecMulFloat64NEON
+	vecDivFloat64Impl      = vecDivFloat64NEON
+	vecFilterInt64GTImpl   = vecFilterInt64GTNEON
+	vecFilterInt64EQImpl   = vecFilterInt64EQNEON
+	vecFilterInt64LTImpl   = vecFilterInt64LTNEON
+	vecFilterFloat64GTImpl = vecFilterFloat64GTNEON
+	vecSumInt64AllImpl     = vecSumInt64AllNEON
+	vecSumFloat64AllImpl   = vecSumFloat64AllNEON
+)
+
+func vecAddInt64NEON(dst, a, b []int64) {
+	n := len(a)
+	dst, a, b = dst[:n], a[:n], b[:n]
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		ap := (*[4]int64)(a[i : i+4])
+		bp := (*[4]int64)(b[i : i+4])
+		dp := (*[4]int64)(dst[i : i+4])
+		v0 := archsimd.LoadInt64x2Array((*[2]int64)(ap[0:2])).Add(archsimd.LoadInt64x2Array((*[2]int64)(bp[0:2])))
+		v1 := archsimd.LoadInt64x2Array((*[2]int64)(ap[2:4])).Add(archsimd.LoadInt64x2Array((*[2]int64)(bp[2:4])))
+		v0.StoreArray((*[2]int64)(dp[0:2]))
+		v1.StoreArray((*[2]int64)(dp[2:4]))
+	}
+	for ; i < n; i++ {
+		dst[i] = a[i] + b[i]
+	}
+}
+
+func vecSubInt64NEON(dst, a, b []int64) {
+	n := len(a)
+	dst, a, b = dst[:n], a[:n], b[:n]
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		ap := (*[4]int64)(a[i : i+4])
+		bp := (*[4]int64)(b[i : i+4])
+		dp := (*[4]int64)(dst[i : i+4])
+		v0 := archsimd.LoadInt64x2Array((*[2]int64)(ap[0:2])).Sub(archsimd.LoadInt64x2Array((*[2]int64)(bp[0:2])))
+		v1 := archsimd.LoadInt64x2Array((*[2]int64)(ap[2:4])).Sub(archsimd.LoadInt64x2Array((*[2]int64)(bp[2:4])))
+		v0.StoreArray((*[2]int64)(dp[0:2]))
+		v1.StoreArray((*[2]int64)(dp[2:4]))
+	}
+	for ; i < n; i++ {
+		dst[i] = a[i] - b[i]
+	}
+}
+
+func vecAddFloat64NEON(dst, a, b []float64) {
+	n := len(a)
+	dst, a, b = dst[:n], a[:n], b[:n]
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		ap := (*[4]float64)(a[i : i+4])
+		bp := (*[4]float64)(b[i : i+4])
+		dp := (*[4]float64)(dst[i : i+4])
+		v0 := archsimd.LoadFloat64x2Array((*[2]float64)(ap[0:2])).Add(archsimd.LoadFloat64x2Array((*[2]float64)(bp[0:2])))
+		v1 := archsimd.LoadFloat64x2Array((*[2]float64)(ap[2:4])).Add(archsimd.LoadFloat64x2Array((*[2]float64)(bp[2:4])))
+		v0.StoreArray((*[2]float64)(dp[0:2]))
+		v1.StoreArray((*[2]float64)(dp[2:4]))
+	}
+	for ; i < n; i++ {
+		dst[i] = a[i] + b[i]
+	}
+}
+
+func vecSubFloat64NEON(dst, a, b []float64) {
+	n := len(a)
+	dst, a, b = dst[:n], a[:n], b[:n]
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		ap := (*[4]float64)(a[i : i+4])
+		bp := (*[4]float64)(b[i : i+4])
+		dp := (*[4]float64)(dst[i : i+4])
+		v0 := archsimd.LoadFloat64x2Array((*[2]float64)(ap[0:2])).Sub(archsimd.LoadFloat64x2Array((*[2]float64)(bp[0:2])))
+		v1 := archsimd.LoadFloat64x2Array((*[2]float64)(ap[2:4])).Sub(archsimd.LoadFloat64x2Array((*[2]float64)(bp[2:4])))
+		v0.StoreArray((*[2]float64)(dp[0:2]))
+		v1.StoreArray((*[2]float64)(dp[2:4]))
+	}
+	for ; i < n; i++ {
+		dst[i] = a[i] - b[i]
+	}
+}
+
+func vecMulFloat64NEON(dst, a, b []float64) {
+	n := len(a)
+	dst, a, b = dst[:n], a[:n], b[:n]
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		ap := (*[4]float64)(a[i : i+4])
+		bp := (*[4]float64)(b[i : i+4])
+		dp := (*[4]float64)(dst[i : i+4])
+		v0 := archsimd.LoadFloat64x2Array((*[2]float64)(ap[0:2])).Mul(archsimd.LoadFloat64x2Array((*[2]float64)(bp[0:2])))
+		v1 := archsimd.LoadFloat64x2Array((*[2]float64)(ap[2:4])).Mul(archsimd.LoadFloat64x2Array((*[2]float64)(bp[2:4])))
+		v0.StoreArray((*[2]float64)(dp[0:2]))
+		v1.StoreArray((*[2]float64)(dp[2:4]))
+	}
+	for ; i < n; i++ {
+		dst[i] = a[i] * b[i]
+	}
+}
+
+func vecDivFloat64NEON(dst, a, b []float64) {
+	n := len(a)
+	dst, a, b = dst[:n], a[:n], b[:n]
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		ap := (*[4]float64)(a[i : i+4])
+		bp := (*[4]float64)(b[i : i+4])
+		dp := (*[4]float64)(dst[i : i+4])
+		v0 := archsimd.LoadFloat64x2Array((*[2]float64)(ap[0:2])).Div(archsimd.LoadFloat64x2Array((*[2]float64)(bp[0:2])))
+		v1 := archsimd.LoadFloat64x2Array((*[2]float64)(ap[2:4])).Div(archsimd.LoadFloat64x2Array((*[2]float64)(bp[2:4])))
+		v0.StoreArray((*[2]float64)(dp[0:2]))
+		v1.StoreArray((*[2]float64)(dp[2:4]))
+	}
+	for ; i < n; i++ {
+		dst[i] = a[i] / b[i]
+	}
+}
+
+func vecFilterInt64GTNEON(vals []int64, thresh int64, mask *[VecMaskWords]uint64) {
+	n := len(vals)
+	tv := archsimd.BroadcastInt64x2(thresh)
+	fullWords := n >> 6
+	for w := 0; w < fullWords; w++ {
+		base := w << 6
+		var m uint64
+		for k := 0; k < 64; k += 4 {
+			p := (*[4]int64)(vals[base+k : base+k+4])
+			m0 := archsimd.LoadInt64x2Array((*[2]int64)(p[0:2])).Greater(tv).ToInt64x2()
+			m1 := archsimd.LoadInt64x2Array((*[2]int64)(p[2:4])).Greater(tv).ToInt64x2()
+			bits4 := (uint64(m0.GetElem(0)) & 1) |
+				(uint64(m0.GetElem(1)) & 2) |
+				(uint64(m1.GetElem(0)) & 4) |
+				(uint64(m1.GetElem(1)) & 8)
+			m |= bits4 << uint(k)
+		}
+		mask[w] = m
+	}
+	for i := fullWords << 6; i < n; i++ {
+		if vals[i] > thresh {
+			mask[i>>6] |= uint64(1) << uint(i&63)
+		}
+	}
+}
+
+func vecFilterInt64EQNEON(vals []int64, thresh int64, mask *[VecMaskWords]uint64) {
+	n := len(vals)
+	tv := archsimd.BroadcastInt64x2(thresh)
+	fullWords := n >> 6
+	for w := 0; w < fullWords; w++ {
+		base := w << 6
+		var m uint64
+		for k := 0; k < 64; k += 4 {
+			p := (*[4]int64)(vals[base+k : base+k+4])
+			m0 := archsimd.LoadInt64x2Array((*[2]int64)(p[0:2])).Equal(tv).ToInt64x2()
+			m1 := archsimd.LoadInt64x2Array((*[2]int64)(p[2:4])).Equal(tv).ToInt64x2()
+			bits4 := (uint64(m0.GetElem(0)) & 1) |
+				(uint64(m0.GetElem(1)) & 2) |
+				(uint64(m1.GetElem(0)) & 4) |
+				(uint64(m1.GetElem(1)) & 8)
+			m |= bits4 << uint(k)
+		}
+		mask[w] = m
+	}
+	for i := fullWords << 6; i < n; i++ {
+		if vals[i] == thresh {
+			mask[i>>6] |= uint64(1) << uint(i&63)
+		}
+	}
+}
+
+func vecFilterInt64LTNEON(vals []int64, thresh int64, mask *[VecMaskWords]uint64) {
+	n := len(vals)
+	tv := archsimd.BroadcastInt64x2(thresh)
+	fullWords := n >> 6
+	for w := 0; w < fullWords; w++ {
+		base := w << 6
+		var m uint64
+		for k := 0; k < 64; k += 4 {
+			p := (*[4]int64)(vals[base+k : base+k+4])
+			m0 := archsimd.LoadInt64x2Array((*[2]int64)(p[0:2])).Less(tv).ToInt64x2()
+			m1 := archsimd.LoadInt64x2Array((*[2]int64)(p[2:4])).Less(tv).ToInt64x2()
+			bits4 := (uint64(m0.GetElem(0)) & 1) |
+				(uint64(m0.GetElem(1)) & 2) |
+				(uint64(m1.GetElem(0)) & 4) |
+				(uint64(m1.GetElem(1)) & 8)
+			m |= bits4 << uint(k)
+		}
+		mask[w] = m
+	}
+	for i := fullWords << 6; i < n; i++ {
+		if vals[i] < thresh {
+			mask[i>>6] |= uint64(1) << uint(i&63)
+		}
+	}
+}
+
+func vecFilterFloat64GTNEON(vals []float64, thresh float64, mask *[VecMaskWords]uint64) {
+	n := len(vals)
+	tv := archsimd.BroadcastFloat64x2(thresh)
+	fullWords := n >> 6
+	for w := 0; w < fullWords; w++ {
+		base := w << 6
+		var m uint64
+		for k := 0; k < 64; k += 4 {
+			p := (*[4]float64)(vals[base+k : base+k+4])
+			m0 := archsimd.LoadFloat64x2Array((*[2]float64)(p[0:2])).Greater(tv).ToInt64x2()
+			m1 := archsimd.LoadFloat64x2Array((*[2]float64)(p[2:4])).Greater(tv).ToInt64x2()
+			bits4 := (uint64(m0.GetElem(0)) & 1) |
+				(uint64(m0.GetElem(1)) & 2) |
+				(uint64(m1.GetElem(0)) & 4) |
+				(uint64(m1.GetElem(1)) & 8)
+			m |= bits4 << uint(k)
+		}
+		mask[w] = m
+	}
+	for i := fullWords << 6; i < n; i++ {
+		if vals[i] > thresh {
+			mask[i>>6] |= uint64(1) << uint(i&63)
+		}
+	}
+}
+
+func vecSumInt64AllNEON(vals []int64) int64 {
+	n := len(vals)
+	var acc0, acc1 archsimd.Int64x2
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		p := (*[4]int64)(vals[i : i+4])
+		acc0 = acc0.Add(archsimd.LoadInt64x2Array((*[2]int64)(p[0:2])))
+		acc1 = acc1.Add(archsimd.LoadInt64x2Array((*[2]int64)(p[2:4])))
+	}
+	acc0 = acc0.Add(acc1)
+	sum := acc0.GetElem(0) + acc0.GetElem(1)
+	for ; i < n; i++ {
+		sum += vals[i]
+	}
+	return sum
+}
+
+func vecSumFloat64AllNEON(vals []float64) float64 {
+	n := len(vals)
+	var acc0, acc1 archsimd.Float64x2
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		p := (*[4]float64)(vals[i : i+4])
+		acc0 = acc0.Add(archsimd.LoadFloat64x2Array((*[2]float64)(p[0:2])))
+		acc1 = acc1.Add(archsimd.LoadFloat64x2Array((*[2]float64)(p[2:4])))
+	}
+	acc0 = acc0.Add(acc1)
+	sum := acc0.GetElem(0) + acc0.GetElem(1)
+	for ; i < n; i++ {
+		sum += vals[i]
+	}
+	return sum
+}

@@ -110,6 +110,16 @@ type CBOJoinChoice struct {
 	Cost       float64
 }
 
+// OpenCBOStatsFromVSB1 validates and opens the embedded VCS1 stats section from
+// a verified VSB1 sidecar bundle with zero allocations. Returns (false, nil)
+// when the bundle contains no VCS1 section.
+func OpenCBOStatsFromVSB1(bundle *storeio.VSB1View, dst *storeio.VCS1StatsView) (bool, error) {
+	if bundle == nil {
+		return false, nil
+	}
+	return bundle.OpenVCS1Stats(dst)
+}
+
 // CBOSelectivity estimates the fraction of rows matching pred in [0, 1] with
 // zero allocations. Missing stats fall back to standard database defaults.
 func CBOSelectivity(stats *storeio.VCS1StatsView, pred CBOPredicate) float64 {

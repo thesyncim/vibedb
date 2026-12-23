@@ -14,17 +14,18 @@ import (
 //   - TBI1 (numeric BSI1 bit-sliced indexes)
 //   - TDI1 (order-preserving VBD1 string dictionary BSI indexes)
 //   - TVC1 (VCC1 cross-column delta & FD dictionary folding)
+//   - VCS1 (table/column cardinality, histogram, MCV, and correlation stats)
 //
 // Layout (little-endian):
 //
 //	Header (88 B):
-//	  magic("VSB1", 4B) | ver(u8=1) | flags(u8=0) | reserved(u16=0) |
+//	  magic("VSB1", 4B) | ver(u8=2) | flags(u8=0) | reserved(u16=0) |
 //	  storeID(16B) | generation(u64) |
 //	  primaryRoot.Offset(u64) | primaryRoot.LogicalID(u64) | primaryRoot.Generation(u64) |
 //	  primaryRoot.Length(u32) | primaryRoot.Kind(u8) | pad(3B) |
 //	  fileEnd(u64) | rowCount(u64)
-//	Section table (32 B = 4 * {offset u32, length u32}):
-//	  [0] VZM1, [1] TBI1, [2] TDI1, [3] TVC1
+//	Section table (40 B = 5 * {offset u32, length u32}):
+//	  [0] VZM1, [1] TBI1, [2] TDI1, [3] TVC1, [4] VCS1
 //	Payloads: contiguous sections matching table exactly (no gaps, no trailing bytes).
 //	Trailer: 4-byte Castagnoli CRC32C over header + table + payloads.
 const (
@@ -32,11 +33,11 @@ const (
 	vsbMagic1     = 'S'
 	vsbMagic2     = 'B'
 	vsbMagic3     = '1'
-	vsbVer        = 1
+	vsbVer        = 2
 	vsbBaseHdrLen = 88
-	vsbSecCount   = 4
+	vsbSecCount   = 5
 	vsbSecTblLen  = vsbSecCount * 8
-	vsbHdrLen     = vsbBaseHdrLen + vsbSecTblLen // 120 B
+	vsbHdrLen     = vsbBaseHdrLen + vsbSecTblLen // 128 B
 	vsbCRCLen     = 4
 
 	vsbMaxFileBytes = (1 << 31) - 1 // fits in signed int32 on 32-bit targets
@@ -55,12 +56,13 @@ type VSB1Identity struct {
 	RowCount    uint64
 }
 
-// VSB1Sections holds the four optional encoded sub-sections of a VSB1 bundle.
+// VSB1Sections holds the five optional encoded sub-sections of a VSB1 bundle.
 type VSB1Sections struct {
 	VZM1 []byte
 	TBI1 []byte
 	TDI1 []byte
 	TVC1 []byte
+	VCS1 []byte
 }
 
 // VSB1View is a zero-copy validated view directly over VSB1 file/mmap bytes.
@@ -71,9 +73,21 @@ type VSB1View struct {
 	Verified bool
 }
 
+// OpenVCS1Stats validates and opens the embedded VCS1 stats section, if present.
+// Returns (false, nil) when the bundle carries no VCS1 section.
+func (v *VSB1View) OpenVCS1Stats(dst *VCS1StatsView) (bool, error) {
+	if v == nil || !v.Verified || len(v.Sections.VCS1) == 0 {
+		return false, nil
+	}
+	if err := OpenVCS1Into(v.Sections.VCS1, dst); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // AppendVSB1Into encodes id and sections into a single CRC32C-protected VSB1 block.
 func AppendVSB1Into(dst []byte, id VSB1Identity, sec VSB1Sections) ([]byte, error) {
-	parts := [vsbSecCount][]byte{sec.VZM1, sec.TBI1, sec.TDI1, sec.TVC1}
+	parts := [vsbSecCount][]byte{sec.VZM1, sec.TBI1, sec.TDI1, sec.TVC1, sec.VCS1}
 	total := uint64(vsbHdrLen) + uint64(vsbCRCLen)
 	for _, p := range parts {
 		total += uint64(len(p))
@@ -172,6 +186,7 @@ func OpenVSB1Into(raw []byte, dst *VSB1View) error {
 		TBI1: slices[1],
 		TDI1: slices[2],
 		TVC1: slices[3],
+		VCS1: slices[4],
 	}
 	dst.Raw = raw
 	dst.Verified = true
