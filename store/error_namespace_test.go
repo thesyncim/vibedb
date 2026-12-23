@@ -5,6 +5,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -43,11 +44,16 @@ func TestPublicErrorsUseVibeDBNamespace(t *testing.T) {
 // store, and their private I/O layer. Errors returned by the vibejson parser
 // keep their dependency namespace; only locally-authored strings are covered.
 func TestOwnedSourceHasNoLegacyErrorNamespace(t *testing.T) {
-	_, thisFile, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("runtime.Caller could not locate the store package")
+	storeDir := "."
+	if _, thisFile, _, ok := runtime.Caller(0); ok {
+		dir := filepath.Dir(thisFile)
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			storeDir = dir
+		}
 	}
-	storeDir := filepath.Dir(thisFile)
+	if info, err := os.Stat(filepath.Join(storeDir, "durable")); err != nil || !info.IsDir() {
+		t.Fatalf("could not locate store source directory from %q", storeDir)
+	}
 	directories := []string{
 		storeDir,
 		filepath.Join(storeDir, "durable"),

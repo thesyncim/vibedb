@@ -173,7 +173,7 @@ func EncodeTypedTupleInto(dst []byte, schema *TypedTupleSchema, vals []TypedValu
 			return nil, fmt.Errorf("%w: column %d got kind %d want %d", ErrTypedTupleType, i, v.Kind, c.kind)
 		}
 		if c.kind == TypedColText {
-			if len(v.Text) > math.MaxUint32-varBytes {
+			if uint64(len(v.Text)) > math.MaxUint32-uint64(varBytes) {
 				return nil, fmt.Errorf("%w: text payload overflow", ErrTypedTupleCorrupt)
 			}
 			varBytes += len(v.Text)
