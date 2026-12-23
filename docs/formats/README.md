@@ -4,7 +4,7 @@
 
 This directory specifies the byte-level layouts of VibeDB's columnar storage
 leaves, sidecar bundles, binary WAL framing, secondary index formats, and
-distributed exchange/replication encodings at repository revision `891cf706c`.
+distributed exchange/replication encodings at repository revision `3c78c8d71`.
 Format 0 page envelopes, root slots, redo journals, cross-table markers, and
 replicated state records remain in [Format 0 on disk](../format.md).
 
@@ -128,6 +128,9 @@ against its authoritative source file.
 | `HVQ1` | `0x31515648` | Binary + 4-bit asymmetric filtered vector cascade (v1) | LE; CRC32C validated (`32 B` hdr) | [`internal/hnsw/hybrid_cascade.go`](../../internal/hnsw/hybrid_cascade.go) (`HybridCascade`, `OpenHybridCascade`) |
 | `AFM1` | `0x314d4641` | Lossless ALP float64 and order-1 Markov VRA1 codec (v1) | LE; CRC32C validated (`24 B` hdr, `4 B` trailer) | [`internal/codec/alp_markov.go`](../../internal/codec/alp_markov.go) (`ALPMagic`, `OpenALPFrame`) |
 | `TRG1` | `0x31475254` | Roaring trigram substring `LIKE` index (v1) | LE; CRC32C validated (`36 B` hdr, `4 B` trailer) | [`internal/index/trigram_roaring.go`](../../internal/index/trigram_roaring.go) (`TrigramIndex`, `OpenTRG1`) |
+| `HLL1` | `0x314c4c48` | Streaming HyperLogLog++ 16K sketch (p=14, v1) | LE; trailing 4 B CRC32C (`8 B` hdr, `16,384 B` regs) | [`query/streaming_sketches.go`](../../query/streaming_sketches.go) (`HLL16K`) |
+| `DDS1` | `0x31534444` | Streaming collapsing DDSketch quantile sketch (v1) | LE; trailing 4 B CRC32C (`64 B` hdr, `2,048 B` payload+hdr) | [`query/streaming_sketches.go`](../../query/streaming_sketches.go) (`DDSketch`) |
+| `IVH1` | `0x31485649` | Voronoi IVF + 1-bit binary filtered ANN index (v1) | LE; CRC32C validated (`40 B` hdr) | [`internal/hnsw/ivf_hybrid.go`](../../internal/hnsw/ivf_hybrid.go) (`IVFHybrid`, `OpenIVFHybrid`) |
 
 In-memory execution and composition modules (no serialized on-disk magic):
 - `VSM1`: register-fused superinstruction VM plan in [`query/fused_superop_vm.go`](../../query/fused_superop_vm.go) (`CompileFusedProgram`, `FusedProgram`).
@@ -138,6 +141,10 @@ In-memory execution and composition modules (no serialized on-disk magic):
 - Vectorized `ASOF JOIN` and monotonic-deque window engine in [`query/asof_window_engine.go`](../../query/asof_window_engine.go) (`ASOFDirection`, `ASOFWindowScratch`).
 - RF3 verbatim `VDR1` replication and Merkle catch-up in [`replication/delta_catchup.go`](../../replication/delta_catchup.go) (`DeltaReplica`).
 - Bulk sorted `COPY` ingest path in [`store/durable/copy_bulk_ingest.go`](../../store/durable/copy_bulk_ingest.go) (`CopyBulkRow`).
+- Dual-heap sweep-line temporal interval-overlap join in [`query/temporal_interval_join.go`](../../query/temporal_interval_join.go) (`IntervalMode`, `IntervalPair`).
+- AoS SWAR fast radix aggregation with partition-sharded API in [`internal/pipe/radix_hash_fast.go`](../../internal/pipe/radix_hash_fast.go).
+- Yannakakis + verified native JIT star-OLAP bridge in [`query/jit_olap_bridge.go`](../../query/jit_olap_bridge.go) (`StarJITScratch`).
+- L1 bitset edge-code projection in [`internal/pipe/reduce.go`](../../internal/pipe/reduce.go) (`JoinTree`).
 
 Format 0 envelope magics (`SJINL000`, `SJPAGE00`, `SGMIGR00`, `VJOURNAL`,
 `VRED`, `VTXNMRK\x00`, `VTMR`, `VPC2` checkpoint, `VSP1`, `VDBCAT\x00\x01`,
