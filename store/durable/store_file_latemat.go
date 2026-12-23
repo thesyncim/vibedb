@@ -368,3 +368,173 @@ func (s *Snapshot) ExecuteLateMatAgg(
 		}
 	}
 }
+
+// DurableGroupByScratch holds reusable caller-owned state so
+// Table.ExecuteLateMatGroupBy and Snapshot.ExecuteLateMatGroupBy perform zero
+// heap allocations when warm and zero Go map / GC overhead.
+type DurableGroupByScratch struct {
+	Snap      Snapshot
+	Cursor    storeio.PrimaryGraphCursor
+	Fallback  []byte
+	TableDict *storeio.TableDict
+	GroupBy   storeio.GroupByScratch
+	// Proven-absent single-key cache stamped by (storeID, primaryRoot).
+	absentStore [16]byte
+	absentRoot  storeio.PageRef
+	absentCount int
+	absentLen   [8]uint8
+	absentKeys  [8][64]byte
+}
+
+// Close releases retained snapshot/cursor handles while keeping buffer capacities.
+func (s *DurableGroupByScratch) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.Cursor.Close()
+	s.Cursor = storeio.PrimaryGraphCursor{}
+	return s.Snap.Close()
+}
+
+// ExecuteLateMatGroupBy runs a zero-decode hash-free GROUP BY directly over
+// clean compact .vjc leaves of c, returning the finalized group rows borrowed
+// from gs. Cleanly declines (Handled=false, err=nil) on columnar tables, dirty
+// primaryUnifiedOverlay, overflow rows, high cardinality, or unsupported encodings.
+func (c *Table) ExecuteLateMatGroupBy(
+	query *storeio.LeafQuery,
+	group storeio.LeafGroupKey,
+	specs []storeio.LeafAggSpec,
+	gs *DurableGroupByScratch,
+) ([]storeio.LeafGroupRow, DurableLateMatResult, error) {
+	if c == nil {
+		return nil, DurableLateMatResult{}, ErrClosed
+	}
+	if gs == nil || len(specs) > storeio.MaxLateMatGroupAggs {
+		return nil, DurableLateMatResult{Handled: false}, nil
+	}
+	if c.isColumnar() || c.primaryUnifiedOverlay.hasPending() {
+		return nil, DurableLateMatResult{Handled: false}, nil
+	}
+	if err := c.SnapshotInto(&gs.Snap); err != nil {
+		return nil, DurableLateMatResult{}, err
+	}
+	defer gs.Snap.Close()
+	return gs.Snap.ExecuteLateMatGroupBy(query, group, specs, gs)
+}
+
+// ExecuteLateMatGroupBy runs a zero-decode hash-free GROUP BY directly over
+// clean compact .vjc leaves pinned by s into gs.
+func (s *Snapshot) ExecuteLateMatGroupBy(
+	query *storeio.LeafQuery,
+	group storeio.LeafGroupKey,
+	specs []storeio.LeafAggSpec,
+	gs *DurableGroupByScratch,
+) ([]storeio.LeafGroupRow, DurableLateMatResult, error) {
+	if s == nil || s.collection == nil || s.state == nil {
+		return nil, DurableLateMatResult{}, ErrClosed
+	}
+	if gs == nil || len(specs) > storeio.MaxLateMatGroupAggs {
+		return nil, DurableLateMatResult{Handled: false}, nil
+	}
+	if s.collection.isColumnar() || s.collection.primaryUnifiedOverlay.hasPending() {
+		return nil, DurableLateMatResult{Handled: false}, nil
+	}
+	var preds, orPreds []storeio.LeafPredicate
+	if query != nil {
+		if len(query.Preds) > 32 || len(query.OrPreds) > 32 {
+			return nil, DurableLateMatResult{Handled: false}, nil
+		}
+		preds = query.Preds
+		orPreds = query.OrPreds
+	}
+	gs.GroupBy.Reset(len(specs))
+	root := &s.state.root
+	if gs.absentStore != root.StoreID || gs.absentRoot != root.PrimaryRoot {
+		gs.absentStore = root.StoreID
+		gs.absentRoot = root.PrimaryRoot
+		gs.absentCount = 0
+	} else if gs.absentCount > 0 {
+		for i := range preds {
+			p := &preds[i]
+			if p.Negate || !p.Op.RequiresPresence() || len(p.Key) == 0 || len(p.Key) > 64 {
+				continue
+			}
+			for j := range gs.absentCount {
+				if int(gs.absentLen[j]) == len(p.Key) && string(gs.absentKeys[j][:gs.absentLen[j]]) == string(p.Key) {
+					return nil, DurableLateMatResult{Handled: true}, nil
+				}
+			}
+		}
+	}
+
+	leafBounds := storeio.CommonPrimaryLeafBounds{
+		FileEnd:           s.state.fileEnd,
+		NextLogicalID:     root.NextLogicalID,
+		AllocationQuantum: root.PageSize,
+	}
+	cursor := &gs.Cursor
+	if err := storeio.InitPrimaryGraphCursor(
+		cursor, s.collection.cache, root.PrimaryRoot, s.catalogBounds(), leafBounds, nil, nil,
+	); err != nil {
+		return nil, DurableLateMatResult{}, err
+	}
+	cursor.AdoptSpliceScratch(gs.Fallback)
+	defer func() {
+		gs.Fallback = cursor.ReleaseSpliceScratch()
+		cursor.Close()
+		*cursor = storeio.PrimaryGraphCursor{}
+	}()
+
+	var res DurableLateMatResult
+	for {
+		_, view, ok := cursor.CurrentUnifiedLeaf()
+		if !ok {
+			if res.Leaves > 0 && res.SkippedLeaves == res.Leaves &&
+				len(preds) == 1 && len(orPreds) == 0 &&
+				!preds[0].Negate && preds[0].Op.RequiresPresence() &&
+				len(preds[0].Key) > 0 && len(preds[0].Key) <= 64 &&
+				gs.absentCount < len(gs.absentKeys) {
+				k := preds[0].Key
+				dup := false
+				for j := range gs.absentCount {
+					if int(gs.absentLen[j]) == len(k) && string(gs.absentKeys[j][:gs.absentLen[j]]) == string(k) {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					slot := gs.absentCount
+					gs.absentLen[slot] = uint8(len(k))
+					copy(gs.absentKeys[slot][:len(k)], k)
+					gs.absentCount++
+				}
+			}
+			res.Handled = true
+			return gs.GroupBy.Finalize(), res, nil
+		}
+		if gs.TableDict != nil {
+			view = view.WithTableDict(gs.TableDict)
+		}
+		m, supported, err := view.ExecuteLateMatGroupBy(query, group, specs, &gs.GroupBy)
+		if err != nil {
+			gs.GroupBy.Reset(len(specs))
+			return nil, DurableLateMatResult{Handled: false}, err
+		}
+		if !supported {
+			gs.GroupBy.Reset(len(specs))
+			return nil, DurableLateMatResult{Handled: false}, nil
+		}
+		res.Leaves++
+		res.Matched += m
+		if gs.GroupBy.LateMat.SkippedByTemplate {
+			res.SkippedLeaves++
+		}
+		if gs.GroupBy.LateMat.ShortCircuited {
+			res.ShortCircuitLeaves++
+		}
+		if err := cursor.NextLeaf(); err != nil {
+			gs.GroupBy.Reset(len(specs))
+			return nil, DurableLateMatResult{Handled: false}, err
+		}
+	}
+}
