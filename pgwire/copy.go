@@ -651,7 +651,6 @@ const (
 	defaultCopyBatchRows      = 4096
 	copyBatchSavepointName    = "__vibedb_copy_batch"
 	copyBatchMaxRetainedArena = 2 << 20
-	copyOutFrameBytes         = 60 << 10
 )
 
 func formatCopyTableRef(schema, table string) string {
@@ -1490,7 +1489,13 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 	defer rows.Close()
 
 	colNames := stmt.Columns()
-	colKinds := make([]copyBinaryKind, len(colNames))
+	var stackKinds [32]copyBinaryKind
+	var colKinds []copyBinaryKind
+	if len(colNames) <= len(stackKinds) {
+		colKinds = stackKinds[:len(colNames)]
+	} else {
+		colKinds = make([]copyBinaryKind, len(colNames))
+	}
 	srcTable := cmd.table
 	srcSchema := cmd.schema
 	if srcTable == "" && cmd.query != "" {
@@ -1514,21 +1519,24 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 	}
 	s.w.copyOutResponse(wireFormat, len(colNames))
 
-	cellScratch := make([]byte, 0, 64)
-	s.w.begin(msgCopyData)
+	exp := acquireCopyExportBuffer()
+	defer releaseCopyExportBuffer(exp)
+	buf := beginCopyDataFrame(exp.frame)
+	cellScratch := exp.cell
+	safe := computeCopyExportSafeOptions(cmd)
+
 	if cmd.format == copyFormatBinary {
-		s.w.buf = appendCopyBinaryHeader(s.w.buf)
+		buf = appendCopyBinaryHeader(buf)
 	} else if cmd.header {
-		s.w.buf = appendCopyHeaderRow(s.w.buf, colNames, cmd)
-		if len(s.w.buf) >= copyOutFrameBytes+5 {
-			s.w.end()
-			if cap(s.w.buf) > retainedBuffer {
-				s.w.buf = nil
+		buf = appendCopyHeaderRow(buf, colNames, cmd)
+		if len(buf) >= copyExportFrameBytes+5 {
+			var fErr error
+			buf, fErr = flushCopyDataFrame(s.w, buf)
+			if fErr != nil {
+				exp.frame, exp.cell = buf, cellScratch
+				return fErr
 			}
-			if s.w.err != nil {
-				return s.w.err
-			}
-			s.w.begin(msgCopyData)
+			buf = beginCopyDataFrame(buf)
 		}
 	}
 
@@ -1539,87 +1547,81 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 		for rows.Next() {
 			if count&255 == 0 {
 				if s.w.err != nil {
-					s.w.buf = s.w.buf[:0]
+					exp.frame, exp.cell = buf, cellScratch
 					return s.w.err
 				}
 				if s.takeCancel() {
-					s.w.buf = s.w.buf[:0]
+					exp.frame, exp.cell = buf, cellScratch
 					return s.queryCanceledError()
 				}
 			}
-			s.w.buf = append(s.w.buf, fcBuf[:]...)
+			buf = append(buf, fcBuf[:]...)
 			for i := range colNames {
 				var encErr error
-				s.w.buf, cellScratch, encErr = appendCopyBinaryCell(s.w.buf, cellScratch, rows.Cell(i), colKinds[i])
+				buf, cellScratch, encErr = appendCopyBinaryCellFast(buf, cellScratch, rows.Cell(i), colKinds[i])
 				if encErr != nil {
-					s.w.buf = s.w.buf[:0]
+					exp.frame, exp.cell = buf, cellScratch
 					return encErr
 				}
 			}
 			count++
-			if len(s.w.buf) >= copyOutFrameBytes+5 {
-				s.w.end()
-				if cap(s.w.buf) > retainedBuffer {
-					s.w.buf = nil
+			if len(buf) >= copyExportFrameBytes+5 {
+				var fErr error
+				buf, fErr = flushCopyDataFrame(s.w, buf)
+				if fErr != nil {
+					exp.frame, exp.cell = buf, cellScratch
+					return fErr
 				}
-				if s.w.err != nil {
-					return s.w.err
-				}
-				s.w.begin(msgCopyData)
+				buf = beginCopyDataFrame(buf)
 			}
 		}
-		s.w.buf = appendCopyBinaryTrailer(s.w.buf)
+		buf = appendCopyBinaryTrailer(buf)
 	} else {
+		delim := cmd.delimiter
 		for rows.Next() {
 			if count&255 == 0 {
 				if s.w.err != nil {
-					s.w.buf = s.w.buf[:0]
+					exp.frame, exp.cell = buf, cellScratch
 					return s.w.err
 				}
 				if s.takeCancel() {
-					s.w.buf = s.w.buf[:0]
+					exp.frame, exp.cell = buf, cellScratch
 					return s.queryCanceledError()
 				}
 			}
 			for i := range colNames {
 				if i > 0 {
-					s.w.buf = append(s.w.buf, cmd.delimiter)
+					buf = append(buf, delim)
 				}
-				s.w.buf, cellScratch = appendCopyCellTyped(s.w.buf, cellScratch, rows.Cell(i), colKinds[i], cmd)
+				buf, cellScratch = appendCopyCellExportFast(buf, cellScratch, rows.Cell(i), colKinds[i], cmd, safe)
 			}
-			s.w.buf = append(s.w.buf, '\n')
+			buf = append(buf, '\n')
 			count++
-			if len(s.w.buf) >= copyOutFrameBytes+5 {
-				s.w.end()
-				if cap(s.w.buf) > retainedBuffer {
-					s.w.buf = nil
+			if len(buf) >= copyExportFrameBytes+5 {
+				var fErr error
+				buf, fErr = flushCopyDataFrame(s.w, buf)
+				if fErr != nil {
+					exp.frame, exp.cell = buf, cellScratch
+					return fErr
 				}
-				if s.w.err != nil {
-					return s.w.err
-				}
-				s.w.begin(msgCopyData)
+				buf = beginCopyDataFrame(buf)
 			}
 		}
 	}
 	if err := rows.Close(); err != nil {
-		s.w.buf = s.w.buf[:0]
+		exp.frame, exp.cell = buf, cellScratch
 		_ = s.takeCancel()
 		return s.backendError(err, selectSQL)
 	}
 	if s.takeCancel() {
-		s.w.buf = s.w.buf[:0]
+		exp.frame, exp.cell = buf, cellScratch
 		return s.queryCanceledError()
 	}
-	if len(s.w.buf) > 5 {
-		s.w.end()
-		if cap(s.w.buf) > retainedBuffer {
-			s.w.buf = nil
-		}
-		if s.w.err != nil {
-			return s.w.err
-		}
-	} else {
-		s.w.buf = s.w.buf[:0]
+	var fErr error
+	buf, fErr = flushCopyDataFrame(s.w, buf)
+	exp.frame, exp.cell = buf, cellScratch
+	if fErr != nil {
+		return fErr
 	}
 	s.w.copyDone()
 	s.w.commandCompleteCopy(count)
