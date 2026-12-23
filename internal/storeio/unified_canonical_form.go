@@ -435,11 +435,40 @@ func appendCanonicalTapeString(dst, src []byte, entries []vibejson.IndexEntry, i
 // replacement-rune branch
 // of the original is unreachable here and deliberately omitted — the
 // differential tests would catch any drift.
+const (
+	swarLSB = 0x0101010101010101
+	swarMSB = 0x8080808080808080
+)
+
+func swarLoadUint64(b []byte) uint64 {
+	_ = b[7]
+	return uint64(b[0]) | uint64(b[1])<<8 | uint64(b[2])<<16 | uint64(b[3])<<24 |
+		uint64(b[4])<<32 | uint64(b[5])<<40 | uint64(b[6])<<48 | uint64(b[7])<<56
+}
+
+func swarHasByteASCII(w uint64, b byte) bool {
+	x := w ^ (uint64(b) * swarLSB)
+	return ((x - swarLSB) &^ x & swarMSB) != 0
+}
+
+func swarAllPlainQuotedASCII(w uint64) bool {
+	return (w&swarMSB) == 0 &&
+		((w-0x20*swarLSB)&^w&swarMSB) == 0 &&
+		!swarHasByteASCII(w, '"') &&
+		!swarHasByteASCII(w, '\\')
+}
+
 func appendCanonicalQuoted(dst, text []byte) []byte {
 	const hex = "0123456789abcdef"
 	dst = append(dst, '"')
 	start := 0
 	for i := 0; i < len(text); {
+		for i+8 <= len(text) && swarAllPlainQuotedASCII(swarLoadUint64(text[i:])) {
+			i += 8
+		}
+		if i >= len(text) {
+			break
+		}
 		c := text[i]
 		if c >= 0x80 {
 			if c == 0xe2 && i+2 < len(text) && text[i+1] == 0x80 &&
@@ -491,6 +520,16 @@ func rawQuotedStringIsCanonical(raw []byte) bool {
 	i := 1
 	end := len(raw) - 1
 	for i < end {
+		for i+8 <= end {
+			w := swarLoadUint64(raw[i:])
+			if (w&swarMSB) != 0 || swarHasByteASCII(w, '\\') {
+				break
+			}
+			i += 8
+		}
+		if i >= end {
+			break
+		}
 		c := raw[i]
 		if c != '\\' {
 			if c == 0xe2 && i+2 < end && raw[i+1] == 0x80 &&
@@ -533,6 +572,25 @@ func rawQuotedStringIsCanonical(raw []byte) bool {
 	return true
 }
 
+// hex4LowerTable maps ASCII bytes to: 0..15 for lowercase hex, 16..21 for
+// uppercase A..F, and -1 for non-hex.
+var hex4LowerTable = func() [256]int8 {
+	var t [256]int8
+	for i := range t {
+		t[i] = -1
+	}
+	for c := '0'; c <= '9'; c++ {
+		t[c] = int8(c - '0')
+	}
+	for c := 'a'; c <= 'f'; c++ {
+		t[c] = int8(c-'a') + 10
+	}
+	for c := 'A'; c <= 'F'; c++ {
+		t[c] = int8(c-'A') + 16
+	}
+	return t
+}()
+
 // hex4Lower parses four hex digits, reporting the value and whether every
 // alphabetic digit is lowercase (the canonical encoder emits lowercase hex).
 // A short or non-hex input reports -1.
@@ -540,23 +598,31 @@ func hex4Lower(b []byte) (v int, lower bool) {
 	if len(b) < 4 {
 		return -1, false
 	}
-	lower = true
-	for k := 0; k < 4; k++ {
-		c := b[k]
-		v <<= 4
-		switch {
-		case c >= '0' && c <= '9':
-			v |= int(c - '0')
-		case c >= 'a' && c <= 'f':
-			v |= int(c-'a') + 10
-		case c >= 'A' && c <= 'F':
-			v |= int(c-'A') + 10
-			lower = false
-		default:
-			return -1, false
-		}
+	d0 := hex4LowerTable[b[0]]
+	d1 := hex4LowerTable[b[1]]
+	d2 := hex4LowerTable[b[2]]
+	d3 := hex4LowerTable[b[3]]
+	if (d0 | d1 | d2 | d3) < 0 {
+		return -1, false
 	}
-	return v, lower
+	lower = true
+	if d0 >= 16 {
+		d0 -= 6
+		lower = false
+	}
+	if d1 >= 16 {
+		d1 -= 6
+		lower = false
+	}
+	if d2 >= 16 {
+		d2 -= 6
+		lower = false
+	}
+	if d3 >= 16 {
+		d3 -= 6
+		lower = false
+	}
+	return int(d0)<<12 | int(d1)<<8 | int(d2)<<4 | int(d3), lower
 }
 
 // IndexIsCanonical reports whether the document behind index is already in
@@ -660,7 +726,6 @@ func canonicalCheckObject(src []byte, entries []vibejson.IndexEntry, i int, ws *
 		return e.End, e.End == e.Start+2
 	}
 	scratchBase := len(ws.scratch)
-	defer func() { ws.scratch = ws.scratch[:scratchBase] }()
 	var prev canonicalMember
 	key := i + 1
 	p := e.Start + 1
@@ -670,18 +735,22 @@ func canonicalCheckObject(src []byte, entries []vibejson.IndexEntry, i int, ws *
 		}
 		ke := &entries[key]
 		if ke.Start != p {
+			ws.scratch = ws.scratch[:scratchBase]
 			return 0, false
 		}
 		if ke.Flags()&document.TapeFlagEscaped == 0 {
 			text := src[ke.Start+1 : ke.End-1]
 			if validatedUTF8 {
 				if hasRawJSONLineSeparator(text) {
+					ws.scratch = ws.scratch[:scratchBase]
 					return 0, false
 				}
 			} else if !scanner.ValidUTF8NoLineSeparator(text) {
+				ws.scratch = ws.scratch[:scratchBase]
 				return 0, false
 			}
 		} else if !rawQuotedStringIsCanonical(src[ke.Start:ke.End]) {
+			ws.scratch = ws.scratch[:scratchBase]
 			return 0, false
 		}
 		cur := canonicalMember{keyEntry: int32(key)}
@@ -698,6 +767,7 @@ func canonicalCheckObject(src []byte, entries []vibejson.IndexEntry, i int, ws *
 			cur.length = int32(len(ws.scratch) - off)
 		}
 		if m > 0 && canonicalKeyCompare(src, entries, ws, prev, cur) > 0 {
+			ws.scratch = ws.scratch[:scratchBase]
 			return 0, false
 		}
 		// Only prev needs to survive to the next iteration. Keeping every
@@ -715,10 +785,12 @@ func canonicalCheckObject(src []byte, entries []vibejson.IndexEntry, i int, ws *
 		var ok bool
 		p, ok = canonicalCheckEntry(src, entries, value, p, ws, validatedUTF8)
 		if !ok {
+			ws.scratch = ws.scratch[:scratchBase]
 			return 0, false
 		}
 		key = value + int(entries[value].Next)
 	}
+	ws.scratch = ws.scratch[:scratchBase]
 	return e.End, e.End == p+1
 }
 

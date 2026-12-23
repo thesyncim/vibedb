@@ -51,18 +51,19 @@ func CanonicalIntValue(spelling []byte) (int64, bool) {
 		}
 		return 0, true
 	}
-	var v int64
+	var v uint64
 	for _, c := range digits {
-		if c < '0' || c > '9' {
+		d := uint64(c - '0')
+		if d > 9 {
 			return 0, false
 		}
 		// No overflow possible: 18 digits max stays under 2^63.
-		v = v*10 + int64(c-'0')
+		v = v*10 + d
 	}
 	if neg {
-		v = -v
+		return -int64(v), true
 	}
-	return v, true
+	return int64(v), true
 }
 
 // exactDecimalInt64Value reports whether a validated JSON number denotes an
@@ -278,9 +279,33 @@ func AppendZigzagVarint(dst []byte, v int64) []byte {
 // because a token stream is trusted only as far as its checksummed page and
 // a bad length here would misframe every following token.
 func DecodeZigzagVarint(b []byte) (v int64, n int) {
-	var u uint64
-	var shift uint
-	for i := 0; i < len(b); i++ {
+	if len(b) == 0 {
+		return 0, 0
+	}
+	c0 := b[0]
+	if c0 < 0x80 {
+		u := uint64(c0)
+		return int64(u>>1) ^ -int64(u&1), 1
+	}
+	if len(b) < 2 {
+		return 0, 0
+	}
+	c1 := b[1]
+	if c1 < 0x80 {
+		u := uint64(c0&0x7f) | uint64(c1)<<7
+		return int64(u>>1) ^ -int64(u&1), 2
+	}
+	if len(b) < 3 {
+		return 0, 0
+	}
+	c2 := b[2]
+	if c2 < 0x80 {
+		u := uint64(c0&0x7f) | uint64(c1&0x7f)<<7 | uint64(c2)<<14
+		return int64(u>>1) ^ -int64(u&1), 3
+	}
+	u := uint64(c0&0x7f) | uint64(c1&0x7f)<<7 | uint64(c2&0x7f)<<14
+	shift := uint(21)
+	for i := 3; i < len(b); i++ {
 		c := b[i]
 		if shift == 63 && c > 1 {
 			// The tenth byte may only contribute the top bit of a uint64.
