@@ -47,7 +47,7 @@ func initOwnedResidentRouteLeaf(n *residentRouteNode, owned []residentRouteEntry
 	if len(owned) > 0 {
 		n.first = owned[0].fence
 	}
-	n.initSearch(len(owned), func(i int) []byte { return owned[i].fence })
+	n.initSearchLeaves(owned)
 	n.bytes = int(unsafe.Sizeof(*n)) + cap(n.leaves)*int(unsafe.Sizeof(residentRouteEntry{})) + cap(n.searchKeys)*8
 	// Structural images may share these immutable fences and coherent cells.
 	// Count their logical reachable size per image, which is conservative when
@@ -77,7 +77,7 @@ func newResidentRouteBranch(children []*residentRouteNode) *residentRouteNode {
 	if len(children) > 0 {
 		n.first = children[0].first
 	}
-	n.initSearch(len(children), func(i int) []byte { return children[i].first })
+	n.initSearchBranches(children)
 	for i, c := range children {
 		n.total += c.total
 		n.counts[i] = n.total
@@ -87,52 +87,118 @@ func newResidentRouteBranch(children []*residentRouteNode) *residentRouteNode {
 	return n
 }
 
-func (n *residentRouteNode) initSearch(count int, fence func(int) []byte) {
+func (n *residentRouteNode) initSearchLeaves(owned []residentRouteEntry) {
+	count := len(owned)
 	if n.searchKeys == nil {
 		n.searchKeys = make([]uint64, count)
 	}
 	first := 0
-	for first < count && len(fence(first)) == 0 {
+	for first < count && len(owned[first].fence) == 0 {
 		first++
 	}
 	if first == count {
 		return
 	}
-	a, b := fence(first), fence(count-1)
-	for n.searchSkip < len(a) && n.searchSkip < len(b) && a[n.searchSkip] == b[n.searchSkip] {
-		n.searchSkip++
+	a, b := owned[first].fence, owned[count-1].fence
+	skip := 0
+	for skip < len(a) && skip < len(b) && a[skip] == b[skip] {
+		skip++
 	}
-	n.searchPrefix = a[:n.searchSkip]
+	n.searchSkip = skip
+	n.searchPrefix = a[:skip]
 	for i := range count {
-		f := fence(i)
-		if len(f) >= n.searchSkip {
-			n.searchKeys[i] = packLexicalWindow(f[n.searchSkip:])
+		f := owned[i].fence
+		if len(f) >= skip {
+			n.searchKeys[i] = packLexicalWindow(f[skip:])
 		}
 	}
 }
 
-func (n *residentRouteNode) searchFloor(key []byte, count int, fence func(int) []byte) int {
-	if n.searchSkip != 0 {
-		head := key
-		if len(head) > n.searchSkip {
-			head = head[:n.searchSkip]
+func (n *residentRouteNode) initSearchBranches(children []*residentRouteNode) {
+	count := len(children)
+	if n.searchKeys == nil {
+		n.searchKeys = make([]uint64, count)
+	}
+	first := 0
+	for first < count && len(children[first].first) == 0 {
+		first++
+	}
+	if first == count {
+		return
+	}
+	a, b := children[first].first, children[count-1].first
+	skip := 0
+	for skip < len(a) && skip < len(b) && a[skip] == b[skip] {
+		skip++
+	}
+	n.searchSkip = skip
+	n.searchPrefix = a[:skip]
+	for i := range count {
+		f := children[i].first
+		if len(f) >= skip {
+			n.searchKeys[i] = packLexicalWindow(f[skip:])
 		}
-		if c := bytes.Compare(head, n.searchPrefix); c != 0 {
+	}
+}
+
+func (n *residentRouteNode) searchFloorBranches(key []byte, packed uint64) int {
+	count := len(n.children)
+	window := packed
+	if skip := n.searchSkip; skip != 0 {
+		if len(key) < skip {
+			if bytes.Compare(key, n.searchPrefix) < 0 {
+				return 0
+			}
+			return count - 1
+		}
+		if c := bytes.Compare(key[:skip], n.searchPrefix); c != 0 {
 			if c < 0 {
 				return 0
 			}
 			return count - 1
 		}
-		if len(key) < n.searchSkip {
-			return 0
-		}
+		window = packLexicalWindow(key[skip:])
 	}
-	window := packLexicalWindow(key[n.searchSkip:])
+	keys := n.searchKeys
+	children := n.children
 	lo, hi := 0, count
 	for lo < hi {
 		m := int(uint(lo+hi) >> 1)
-		packed := n.searchKeys[m]
-		if packed < window || packed == window && bytes.Compare(fence(m), key) <= 0 {
+		w := keys[m]
+		if w < window || w == window && bytes.Compare(children[m].first, key) <= 0 {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return max(0, lo-1)
+}
+
+func (n *residentRouteNode) searchFloorLeaves(key []byte, packed uint64) int {
+	count := len(n.leaves)
+	window := packed
+	if skip := n.searchSkip; skip != 0 {
+		if len(key) < skip {
+			if bytes.Compare(key, n.searchPrefix) < 0 {
+				return 0
+			}
+			return count - 1
+		}
+		if c := bytes.Compare(key[:skip], n.searchPrefix); c != 0 {
+			if c < 0 {
+				return 0
+			}
+			return count - 1
+		}
+		window = packLexicalWindow(key[skip:])
+	}
+	keys := n.searchKeys
+	leaves := n.leaves
+	lo, hi := 0, count
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		w := keys[m]
+		if w < window || w == window && bytes.Compare(leaves[m].fence, key) <= 0 {
 			lo = m + 1
 		} else {
 			hi = m
@@ -188,15 +254,22 @@ func (n *residentRouteNode) floor(key []byte) (residentRouteEntry, int, bool) {
 	if n == nil {
 		return residentRouteEntry{}, 0, false
 	}
+	return n.floorWithWindow(key, packLexicalWindow(key))
+}
+
+func (n *residentRouteNode) floorWithWindow(key []byte, packed uint64) (residentRouteEntry, int, bool) {
+	if n == nil {
+		return residentRouteEntry{}, 0, false
+	}
 	base := 0
 	for len(n.children) != 0 {
-		i := n.searchFloor(key, len(n.children), func(i int) []byte { return n.children[i].first })
+		i := n.searchFloorBranches(key, packed)
 		if i > 0 {
 			base += n.counts[i-1]
 		}
 		n = n.children[i]
 	}
-	i := n.searchFloor(key, len(n.leaves), func(i int) []byte { return n.leaves[i].fence })
+	i := n.searchFloorLeaves(key, packed)
 	return n.leaves[i], base + i, true
 }
 
