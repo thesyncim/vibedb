@@ -855,6 +855,16 @@ func (s *stmt) queryRowsCandidates(
 			if open != nil && s.pageJoinEligible(false) {
 				return nil, open.openPaged(ctx, s, args, nil, nil)
 			}
+			if cursor, handled, err := s.tryRunTxCleanDurableCatalog(ctx, args); handled {
+				if err != nil {
+					return nil, err
+				}
+				if err := contextCheckpoint(ctx); err != nil {
+					return nil, err
+				}
+				s.conn.open = true
+				return s.conn.resetRows(s, cursor, nil), nil
+			}
 			if s.txDirectJoinEligible() {
 				txJoinSrc := s.conn.bindTransactionJoinIndexSource(s.conn.tx, s.dependencies)
 				txJoinRows := maxTransactionDependencyRows(s.conn.tx, s.dependencies)
