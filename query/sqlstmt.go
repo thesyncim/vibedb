@@ -113,6 +113,7 @@ type Statement struct {
 	extAgg         *statementExtAgg
 	distinctOn     *statementDistinctOn
 	tablePlan      *tableBatchPlan
+	sotaPlan       *SOTAStatementPlan
 	directPoint    directPointProgram
 	hasDirectPoint bool
 
