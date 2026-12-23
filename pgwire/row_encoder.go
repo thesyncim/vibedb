@@ -210,6 +210,11 @@ func (e *rowEncoder) appendRows(dst []byte, from, to, limit int) ([]byte, int, e
 		dst, next, err := e.cw.appendPlannedRange(dst, e.cwFrom+from, e.cwFrom+to, limit, &e.largest)
 		return dst, next - e.cwFrom, err
 	}
+	if width := len(e.cols); width > 0 && width <= 8 && to-from >= 2 {
+		if fastDst, next, handled := e.tryAppendAllInt8Rows(dst, from, to, limit); handled {
+			return fastDst, next, nil
+		}
+	}
 	for row := from; row < to; row++ {
 		start := len(dst)
 		next := start + e.largest + encodeSlack
@@ -230,6 +235,202 @@ func (e *rowEncoder) appendRows(dst []byte, from, to, limit int) ([]byte, int, e
 		e.largest = max(e.largest, len(dst)-start)
 	}
 	return dst, to, nil
+}
+
+// tryAppendAllInt8Rows emits a contiguous run of all-opInt8 or all-opInt8Binary
+// rows directly into dst with a single upfront capacity check and zero per-row
+// appendRow call overhead. On any NULL, non-int64 cell, or limit boundary it
+// stops cleanly at the last completed row so the caller's general loop handles
+// the remainder identically.
+func (e *rowEncoder) tryAppendAllInt8Rows(dst []byte, from, to, limit int) ([]byte, int, bool) {
+	cols := e.cols
+	width := len(cols)
+	op0 := cols[0].op
+	if op0 != opInt8 && op0 != opInt8Binary {
+		return dst, from, false
+	}
+	for i := 1; i < width; i++ {
+		if cols[i].op != op0 {
+			return dst, from, false
+		}
+	}
+	count := to - from
+	wHi, wLo := byte(width>>8), byte(width)
+
+	if op0 == opInt8Binary {
+		rowBytes := 7 + width*12
+		if rowBytes > limit && len(dst) != 0 {
+			return dst, from, true
+		}
+		avail := limit - len(dst)
+		if avail < rowBytes {
+			return dst, from, false
+		}
+		fit := count
+		if fit > avail/rowBytes {
+			fit = avail / rowBytes
+		}
+		need := len(dst) + fit*rowBytes
+		if cap(dst) < need {
+			grown := make([]byte, len(dst), min(limit, max(1024, 4*cap(dst), need)))
+			copy(grown, dst)
+			dst = grown
+		}
+		buf := dst[:need]
+		pos := len(dst)
+		msgLen := uint32(rowBytes - 1)
+		var i int
+		for i = 0; i < fit; i++ {
+			row := from + i
+			start := pos
+			buf[pos] = msgDataRow
+			binary.BigEndian.PutUint32(buf[pos+1:pos+5], msgLen)
+			buf[pos+5] = wHi
+			buf[pos+6] = wLo
+			pos += 7
+			ok := true
+			for ci := range width {
+				cell := &cols[ci].cells[row]
+				if query.CellKind(cell) == query.TypeNull {
+					ok = false
+					break
+				}
+				v, valid := query.CellInt64(cell)
+				if !valid {
+					ok = false
+					break
+				}
+				buf[pos] = 0
+				buf[pos+1] = 0
+				buf[pos+2] = 0
+				buf[pos+3] = 8
+				binary.BigEndian.PutUint64(buf[pos+4:pos+12], uint64(v))
+				pos += 12
+			}
+			if !ok {
+				if i == 0 {
+					return dst, from, false
+				}
+				return buf[:start], from + i, true
+			}
+		}
+		e.largest = max(e.largest, rowBytes)
+		return buf[:pos], from + i, true
+	}
+
+	// Text format (opInt8): max 24 bytes per column ([4B len]["-9223372036854775808"]).
+	maxRowBytes := 7 + width*24
+	if maxRowBytes > limit {
+		return dst, from, false
+	}
+	needCap := len(dst) + count*maxRowBytes
+	if needCap > limit {
+		needCap = limit
+	}
+	if cap(dst) < needCap {
+		grown := make([]byte, len(dst), min(limit, max(1024, 4*cap(dst), needCap)))
+		copy(grown, dst)
+		dst = grown
+	}
+	buf := dst[:cap(dst)]
+	pos := len(dst)
+	rowLimit := min(limit, cap(buf))
+	var largest int
+	var i int
+	for i = 0; i < count; i++ {
+		if pos+maxRowBytes > rowLimit && pos != 0 {
+			break
+		}
+		if pos+maxRowBytes > cap(buf) {
+			break
+		}
+		row := from + i
+		start := pos
+		buf[pos] = msgDataRow
+		buf[pos+5] = wHi
+		buf[pos+6] = wLo
+		pos += 7
+		ok := true
+		for ci := range width {
+			cell := &cols[ci].cells[row]
+			if query.CellKind(cell) == query.TypeNull {
+				ok = false
+				break
+			}
+			v, valid := query.CellInt64(cell)
+			if !valid {
+				ok = false
+				break
+			}
+			pos = writeInt64TextAt(buf, pos, v)
+		}
+		if !ok {
+			e.largest = max(e.largest, largest)
+			if i == 0 {
+				return dst, from, false
+			}
+			return buf[:start], from + i, true
+		}
+		rowLen := pos - start
+		binary.BigEndian.PutUint32(buf[start+1:start+5], uint32(rowLen-1))
+		if rowLen > largest {
+			largest = rowLen
+		}
+	}
+	e.largest = max(e.largest, largest)
+	return buf[:pos], from + i, true
+}
+
+func writeInt64TextAt(buf []byte, pos int, v int64) int {
+	if uint64(v) < 100 {
+		if v < 10 {
+			buf[pos] = 0
+			buf[pos+1] = 0
+			buf[pos+2] = 0
+			buf[pos+3] = 1
+			buf[pos+4] = byte('0' + v)
+			return pos + 5
+		}
+		r := v * 2
+		buf[pos] = 0
+		buf[pos+1] = 0
+		buf[pos+2] = 0
+		buf[pos+3] = 2
+		buf[pos+4] = digitPairs[r]
+		buf[pos+5] = digitPairs[r+1]
+		return pos + 6
+	}
+	u, sign := uint64(v), 0
+	if v < 0 {
+		u, sign = -u, 1
+	}
+	n := bits.Len64(u|1) * 1233 >> 12
+	if u >= pow10[n] {
+		n++
+	}
+	n = max(n, 1) + sign
+	buf[pos] = 0
+	buf[pos+1] = 0
+	buf[pos+2] = 0
+	buf[pos+3] = byte(n)
+	out := buf[pos+4 : pos+4+n]
+	if sign != 0 {
+		out[0] = '-'
+	}
+	i := len(out)
+	for u >= 100 {
+		q := u / 100
+		r := (u - q*100) * 2
+		u = q
+		i -= 2
+		out[i], out[i+1] = digitPairs[r], digitPairs[r+1]
+	}
+	if u >= 10 {
+		out[i-2], out[i-1] = digitPairs[u*2], digitPairs[u*2+1]
+	} else {
+		out[i-1] = byte('0' + u)
+	}
+	return pos + 4 + n
 }
 
 // appendBlitBatch encodes nRows of already-columnar binary stripes directly
