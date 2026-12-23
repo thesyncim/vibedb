@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/distributedagg"
@@ -245,27 +246,17 @@ func (s *exchangeStage) parallel(
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	jobs := make(chan uint32)
-	var (
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		firstErr error
-	)
-	fail := func(err error) {
-		if err == nil {
-			return
-		}
-		errMu.Lock()
-		if firstErr == nil {
-			firstErr = err
-			cancel()
-		}
-		errMu.Unlock()
-	}
+	var wg sync.WaitGroup
+	errs := make([]error, len(s.targets))
+	var failed atomic.Bool
 	for range s.concurrency {
 		wg.Go(func() {
 			for partition := range jobs {
 				if err := operation(workCtx, partition); err != nil {
-					fail(err)
+					errs[partition] = err
+					if failed.CompareAndSwap(false, true) {
+						cancel()
+					}
 					return
 				}
 			}
@@ -282,11 +273,10 @@ func (s *exchangeStage) parallel(
 		}
 	}()
 	wg.Wait()
-	errMu.Lock()
-	err := firstErr
-	errMu.Unlock()
-	if err != nil {
-		return err
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
 	}
 	return ctx.Err()
 }

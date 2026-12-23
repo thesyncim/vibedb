@@ -1100,12 +1100,13 @@ func (c *Table) resolvePrimaryExactState(
 		for indexID := range contribution {
 			terms := byIndex[indexID]
 			contrib := &contribution[indexID]
-			for term, termID := range contrib.index {
+			for termID := range contrib.masks {
 				masks := contrib.masks[termID]
-				tiles := terms[term]
-				if tiles == nil {
+				termBytes := contrib.termBytes(uint16(termID))
+				tiles, ok := terms[string(termBytes)]
+				if !ok {
 					tiles = make(map[uint32]uint64, 1)
-					terms[term] = tiles
+					terms[string(termBytes)] = tiles
 				}
 				for quadrant := uint32(0); quadrant < 4; quadrant++ {
 					if masks[quadrant] != 0 {

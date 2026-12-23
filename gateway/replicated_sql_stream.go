@@ -62,7 +62,9 @@ type cursorSource struct {
 	address string
 	step    shardservice.ShardRequest
 	id      uint64
-	run     shardRun
+	rows    colwire.Rows
+	cols    [][]query.Cell
+	pos     int
 }
 
 // cursorStream merges shard cursor pages into batches. Each shard's next
@@ -76,8 +78,8 @@ type cursorStream struct {
 	columns   []shardservice.Column
 	sources   []*cursorSource
 	order     []OrderKey
-	heap      []*shardRun
-	taken     bool // the row at the top of heap was returned
+	merger    query.ExchangeMerger
+	taken     bool // the row at the top of merger heap was returned
 	next      int  // concatenation: the source being drained
 	offset    int
 	remaining int // rows still allowed by LIMIT; -1 for none
@@ -116,7 +118,6 @@ func (e *Executor) openCursorStream(ctx context.Context, pl *plan, p Profile) (*
 		}
 		src.step.Params = cloneParams(src.step.Params)
 		src.step.Cursor.Op, src.step.Cursor.PageBytes = shardservice.SQLCursorOpen, shardPageBytes
-		src.run.idx = i
 		s.sources[i] = src
 		wg.Add(1)
 		go func(i int, src *cursorSource) {
@@ -166,23 +167,25 @@ func (e *Executor) openCursorStream(ctx context.Context, pl *plan, p Profile) (*
 	}
 	for i, first := range firsts {
 		src := s.sources[i]
-		src.id, src.run.rows = first.CursorID, first.Rows
+		src.id, src.rows, src.pos = first.CursorID, first.Rows, 0
+		if n := src.rows.Len(); n > 0 {
+			src.cols = rowCols(&src.rows, len(s.columns), src.cols)
+		}
 		e.observeShardTimestamp(first.ObservedTimestamp())
 	}
 	if len(s.order) != 0 {
-		for _, src := range s.sources {
+		s.merger.Reset(s.order, len(s.sources))
+		for i, src := range s.sources {
 			ok, err := s.fill(src)
 			if err != nil {
 				_ = s.Close()
 				return nil, err
 			}
 			if ok {
-				s.heap = append(s.heap, &src.run)
+				s.merger.AddRun(i, src.cols, src.rows.Len())
 			}
 		}
-		for i := len(s.heap)/2 - 1; i >= 0; i-- {
-			mergeHeapSiftDown(s.heap, s.order, i)
-		}
+		s.merger.BuildHeap()
 	}
 	return &Result{Kind: shardservice.ResponseRows, Columns: s.columns, stream: s}, nil
 }
@@ -211,7 +214,7 @@ func cloneParams(params []shardservice.Param) []shardservice.Param {
 // fill makes src's current page non-empty, pulling pages until one has a
 // row or the cursor ends. It reports whether src has a row.
 func (s *cursorStream) fill(src *cursorSource) (bool, error) {
-	for src.run.pos >= src.run.rows.Len() {
+	for src.pos >= src.rows.Len() {
 		if src.id == 0 {
 			return false, nil
 		}
@@ -232,7 +235,10 @@ func (s *cursorStream) fill(src *cursorSource) (bool, error) {
 			src.id = page.CursorID
 			return false, ErrMergeSchema
 		}
-		src.id, src.run.rows, src.run.pos = page.CursorID, page.Rows, 0
+		src.id, src.rows, src.pos = page.CursorID, page.Rows, 0
+		if n := src.rows.Len(); n > 0 {
+			src.cols = rowCols(&src.rows, len(s.columns), src.cols)
+		}
 	}
 	return true, nil
 }
@@ -251,9 +257,9 @@ func (s *cursorStream) nextRows(limit int) (page *colwire.Rows, from, n int, err
 				s.next++
 				continue
 			}
-			from, n = src.run.pos, min(limit, src.run.rows.Len()-src.run.pos)
-			src.run.pos += n
-			return &src.run.rows, from, n, nil
+			from, n = src.pos, min(limit, src.rows.Len()-src.pos)
+			src.pos += n
+			return &src.rows, from, n, nil
 		}
 		return nil, 0, 0, nil
 	}
@@ -261,26 +267,35 @@ func (s *cursorStream) nextRows(limit int) (page *colwire.Rows, from, n int, err
 		// The page of the last row may be replaced only now that the caller
 		// has copied the row.
 		s.taken = false
-		ok, err := s.fill(s.sources[s.heap[0].idx])
-		if err != nil {
-			return nil, 0, 0, err
-		}
-		if !ok {
-			last := len(s.heap) - 1
-			s.heap[0] = s.heap[last]
-			s.heap = s.heap[:last]
-		}
-		if len(s.heap) > 1 {
-			mergeHeapSiftDown(s.heap, s.order, 0)
+		top := s.merger.PeekRun()
+		src := s.sources[top.ID]
+		src.pos = top.Pos
+		if src.pos >= src.rows.Len() {
+			ok, err := s.fill(src)
+			if err != nil {
+				return nil, 0, 0, err
+			}
+			if !ok {
+				s.merger.ReplaceTop(nil, 0)
+			} else {
+				s.merger.ReplaceTop(src.cols, src.rows.Len())
+			}
+		} else {
+			s.merger.AdvanceTop()
 		}
 	}
-	if len(s.heap) == 0 {
+	top := s.merger.PeekRun()
+	if top == nil {
 		return nil, 0, 0, nil
 	}
-	top := s.heap[0]
-	top.pos++
+	src := s.sources[top.ID]
+	from = top.Pos
 	s.taken = true
-	return &top.rows, top.pos - 1, 1, nil
+	if from+1 >= src.rows.Len() {
+		src.pos = from + 1
+		top.Pos = from + 1
+	}
+	return &src.rows, from, 1, nil
 }
 
 // NextBatch implements pgwire.BatchStream. The returned cursor is valid
@@ -391,7 +406,7 @@ func newSingleCursorStream(
 		address: call.address, step: *call.req, id: first.CursorID,
 	}
 	src.step.Params = cloneParams(src.step.Params)
-	src.run.rows = first.Rows
+	src.rows = first.Rows
 	s.sources = []*cursorSource{src}
 	return &Result{Kind: shardservice.ResponseRows, ReadCut: call.req.ReadCut,
 		ObservedTimestamp: first.ObservedTimestamp(), Columns: first.Columns, stream: s}

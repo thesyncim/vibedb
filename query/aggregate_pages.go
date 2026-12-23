@@ -293,7 +293,7 @@ func (a *AggregatePages) reduce(p *plan, docs *store.Segment, e *Exec) error {
 
 func (g *pageGroups) retainedBytes() uint64 {
 	return uint64(cap(g.groups))*uint64(unsafe.Sizeof(fileGroup{})) +
-		uint64(cap(g.index.slots))*uint64(unsafe.Sizeof(fileGroupIndexSlot{})) +
+		g.index.retainedBytes() +
 		uint64(cap(g.arena.bytes)) +
 		uint64(cap(g.arena.heads))*uint64(unsafe.Sizeof(scalar{})) +
 		uint64(cap(g.arena.accs))*uint64(unsafe.Sizeof(aggAcc{}))
@@ -387,6 +387,6 @@ func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream)
 }
 
 func keyGroupFixedBytes(n int) int64 {
-	return int64(3*unsafe.Sizeof(fileGroup{})+6*unsafe.Sizeof(fileGroupIndexSlot{})) +
+	return int64(3*unsafe.Sizeof(fileGroup{})+6*(unsafe.Sizeof(fileGroupIndexSlot{})+1)) +
 		saturatedProduct(int64(n), int64(4*unsafe.Sizeof(scalar{})))
 }

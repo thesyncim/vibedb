@@ -25,20 +25,50 @@ func findJSONEscapeNEON(b []byte) int {
 	vQuote := archsimd.BroadcastUint8x16('"')
 	vBack := archsimd.BroadcastUint8x16('\\')
 	i := 0
+	for n-i >= 64 {
+		v0 := archsimd.LoadUint8x16Array((*[16]uint8)(b[i:]))
+		v1 := archsimd.LoadUint8x16Array((*[16]uint8)(b[i+16:]))
+		v2 := archsimd.LoadUint8x16Array((*[16]uint8)(b[i+32:]))
+		v3 := archsimd.LoadUint8x16Array((*[16]uint8)(b[i+48:]))
+		m0 := v0.Less(vCtrl).Or(v0.Equal(vQuote)).Or(v0.Equal(vBack))
+		m1 := v1.Less(vCtrl).Or(v1.Equal(vQuote)).Or(v1.Equal(vBack))
+		m2 := v2.Less(vCtrl).Or(v2.Equal(vQuote)).Or(v2.Equal(vBack))
+		m3 := v3.Less(vCtrl).Or(v3.Equal(vQuote)).Or(v3.Equal(vBack))
+		if m0.Or(m1).Or(m2).Or(m3).ToInt8x16().ToBits().ReduceMax() != 0 {
+			if pos := maskFirstByte(m0); pos >= 0 {
+				return i + pos
+			}
+			if pos := maskFirstByte(m1); pos >= 0 {
+				return i + 16 + pos
+			}
+			if pos := maskFirstByte(m2); pos >= 0 {
+				return i + 32 + pos
+			}
+			return i + 48 + maskFirstByte(m3)
+		}
+		i += 64
+	}
 	for n-i >= 16 {
 		v := archsimd.LoadUint8x16Array((*[16]uint8)(b[i:]))
 		m := v.Less(vCtrl).Or(v.Equal(vQuote)).Or(v.Equal(vBack))
-		w := m.ToInt8x16().ToBits().ReshapeToUint64s()
-		if lo := w.GetElem(0); lo != 0 {
-			return i + bits.TrailingZeros64(lo)/8
-		}
-		if hi := w.GetElem(1); hi != 0 {
-			return i + 8 + bits.TrailingZeros64(hi)/8
+		if pos := maskFirstByte(m); pos >= 0 {
+			return i + pos
 		}
 		i += 16
 	}
 	if tail := findJSONEscapeScalar(b[i:]); tail >= 0 {
 		return i + tail
+	}
+	return -1
+}
+
+func maskFirstByte(m archsimd.Mask8x16) int {
+	w := m.ToInt8x16().ToBits().ReshapeToUint64s()
+	if lo := w.GetElem(0); lo != 0 {
+		return bits.TrailingZeros64(lo) >> 3
+	}
+	if hi := w.GetElem(1); hi != 0 {
+		return 8 + (bits.TrailingZeros64(hi) >> 3)
 	}
 	return -1
 }

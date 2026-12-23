@@ -805,9 +805,11 @@ type Table struct {
 	// overlay belongs to the leaf being split. The structural commit applies
 	// those rows into the replacement leaves and marks the overlay folded
 	// instead of checkpoint-folding an intermediate leaf first.
-	absorbOverlayOnStructural     bool
-	absorbOverlayStructuralSingle bool
-	absorbOverlayStructuralBucket storeio.BucketID
+	absorbOverlayOnStructural            bool
+	absorbOverlayStructuralSingle        bool
+	absorbOverlayStructuralBucket        storeio.BucketID
+	absorbOverlayStructuralPendingParent bool
+	absorbOverlayStructuralVolatile      storeio.PageRef
 	// absorbOverlayOnCOW folds pending overlay bucket(s) into the copy-on-write
 	// leaf image so a full overlay window does not checkpoint before the
 	// compressed leaf is published dirty.

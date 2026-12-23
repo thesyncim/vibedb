@@ -662,9 +662,13 @@ func (h *hashJoin) hash(side int, doc []byte) (uint64, bool, error) {
 			}
 		case c == '-' || c >= '0' && c <= '9':
 			kind = kindNumber
-			f, err := strconv.ParseFloat(string(v), 64)
-			if err != nil && !errors.Is(err, strconv.ErrRange) {
-				return 0, false, err
+			f, ok := parseFastIntFloat64(v)
+			if !ok {
+				var perr error
+				f, perr = strconv.ParseFloat(string(v), 64)
+				if perr != nil && !errors.Is(perr, strconv.ErrRange) {
+					return 0, false, perr
+				}
 			}
 			key = appendHashNumber(key, f)
 		case c == 't' || c == 'f':
@@ -680,6 +684,37 @@ func (h *hashJoin) hash(side int, doc []byte) (uint64, bool, error) {
 		return 0, false, nil
 	}
 	return maphash.Bytes(h.seeds[h.depth], key), true, nil
+}
+
+// parseFastIntFloat64 parses plain decimal integers up to 15 digits (exact in
+// IEEE-754 float64) without calling strconv.ParseFloat.
+func parseFastIntFloat64(b []byte) (float64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	neg := false
+	i := 0
+	if b[0] == '-' {
+		neg = true
+		i = 1
+	}
+	digits := len(b) - i
+	if digits == 0 || digits > 15 {
+		return 0, false
+	}
+	var n uint64
+	for ; i < len(b); i++ {
+		d := b[i] - '0'
+		if d > 9 {
+			return 0, false
+		}
+		n = n*10 + uint64(d)
+	}
+	f := float64(n)
+	if neg {
+		f = -f
+	}
+	return f, true
 }
 
 func appendHashNumber(dst []byte, f float64) []byte {
@@ -732,13 +767,59 @@ func (h *hashJoin) route(side int, doc []byte) error {
 	return h.put(int(hash%hashJoinFanout), doc)
 }
 
-func (h *hashJoin) routeArena() error {
-	start := 0
-	for _, end := range h.ends {
-		if err := h.route(h.build, h.arena[start:end]); err != nil {
+// hashBatch hashes every document in docs into hashes/oks using caller-owned
+// scratch buffers. Zero allocations warm.
+func (h *hashJoin) hashBatch(side int, docs [][]byte, hashes []uint64, oks []bool) error {
+	for i, doc := range docs {
+		hash, ok, err := h.hash(side, doc)
+		if err != nil {
 			return err
 		}
+		hashes[i], oks[i] = hash, ok
+	}
+	return nil
+}
+
+func (h *hashJoin) routeArena() error {
+	const batchSize = 64
+	var docs [batchSize][]byte
+	var hashes [batchSize]uint64
+	var oks [batchSize]bool
+	start, n := 0, 0
+	flush := func() error {
+		if n == 0 {
+			return nil
+		}
+		if err := h.hashBatch(h.build, docs[:n], hashes[:n], oks[:n]); err != nil {
+			return err
+		}
+		for i := range n {
+			hash := hashes[i]
+			if !oks[i] {
+				if !h.preserves(h.build) {
+					continue
+				}
+				hash = 0
+			}
+			if err := h.put(int(hash&(hashJoinFanout-1)), docs[i]); err != nil {
+				return err
+			}
+		}
+		n = 0
+		return nil
+	}
+	for _, end := range h.ends {
+		docs[n] = h.arena[start:end]
 		start = end
+		n++
+		if n == batchSize {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+	}
+	if err := flush(); err != nil {
+		return err
 	}
 	h.resetArena()
 	return nil

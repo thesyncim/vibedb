@@ -193,7 +193,7 @@ func TestUpsertExpressionsNoConflictIsLazyAndLaterErrorIsAtomic(t *testing.T) {
 	}
 }
 
-func TestUpsertExpressionsMaintainIndexesAndRejectIdentityMoves(t *testing.T) {
+func TestUpsertExpressionsMaintainIndexesAndMoveKeys(t *testing.T) {
 	db := openTestDB(t)
 	for _, source := range []string{
 		`CREATE TABLE upsert_expression_indexed (` +
@@ -268,10 +268,10 @@ func TestUpsertExpressionsMaintainIndexesAndRejectIdentityMoves(t *testing.T) {
 		`{"id":"a","handle":"ignored","next_handle":"unused",`+
 			`"suffix":"-moved","score":0,"delta":0}`,
 	)
-	if !errors.Is(err, ErrUpdatePrimaryKey) {
-		t.Fatalf("computed conflict primary-key move = %v, want ErrUpdatePrimaryKey", err)
+	if err != nil {
+		t.Fatalf("computed conflict primary-key move: %v", err)
 	}
-	assertUpsertExpressionIndexRow(t, db, "a", "alpha-v2", 11)
+	assertUpsertExpressionIndexRow(t, db, "a-moved", "alpha-v2", 12)
 }
 
 func TestUpsertExpressionsTransactionUsesVisibleCurrentRowAndSavepoints(t *testing.T) {

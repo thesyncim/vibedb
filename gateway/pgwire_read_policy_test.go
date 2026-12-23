@@ -445,12 +445,13 @@ func testReadPolicyKeepsWritesOnTheLeader(t *testing.T, policy string, profiles 
 		{sql: `INSERT INTO messages VALUES ('{"id":"b"}')`},
 		{sql: `UPDATE messages SET body = 'x' WHERE id = 'a'`},
 		{sql: `DELETE FROM messages WHERE id = 'a'`},
-		// A write by another condition than the key reads its rows in its own
-		// transaction; INSERT ... SELECT reads its source through the Executor.
+		// Writes by another condition than the key and INSERT ... SELECT read
+		// their source rows in their own transaction.
 		{sql: `UPDATE messages SET body = 'x' WHERE body = 'y'`, reads: 2, tx: true,
 			left: []string{`{"body":"x","id":"a"}`, `{"body":"x","id":"a"}`}},
 		{sql: `DELETE FROM messages WHERE body = 'y'`, reads: 2, tx: true},
-		{sql: `INSERT INTO messages SELECT id FROM messages`, reads: 2},
+		{sql: `INSERT INTO messages (id) SELECT id FROM messages ON CONFLICT (id) DO NOTHING`, reads: 2, tx: true,
+			left: []string{`{"body":"y","id":"a"}`, `{"body":"y","id":"a"}`}},
 		{sql: `CREATE TABLE copies AS SELECT id FROM messages`, reads: 2, ddl: true},
 		{sql: `CREATE TABLE other (id TEXT PRIMARY KEY)`, ddl: true},
 	} {

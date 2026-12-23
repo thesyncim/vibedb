@@ -3,6 +3,7 @@ package durable
 import (
 	"errors"
 	mathbits "math/bits"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
@@ -163,7 +164,7 @@ func (b *onlineIndexBuild) validateUniqueDelta(
 		if containsNull || arity != int(b.exact.N) {
 			continue
 		}
-		if owner, ok := b.uniqueOwners[term]; ok {
+		if owner, ok := b.uniqueOwners.get(byteview.Bytes(term)); ok {
 			if _, moved := changed[owner]; !moved {
 				count++
 			}
@@ -176,8 +177,9 @@ func (b *onlineIndexBuild) validateUniqueDelta(
 	// checked against the state this one accepted.
 	for i := range changes {
 		for term := range changes[i].before.terms {
-			if b.uniqueOwners[term] == changes[i].bucket {
-				delete(b.uniqueOwners, term)
+			tb := byteview.Bytes(term)
+			if owner, ok := b.uniqueOwners.get(tb); ok && owner == changes[i].bucket {
+				b.uniqueOwners.del(tb)
 			}
 		}
 	}
@@ -186,7 +188,7 @@ func (b *onlineIndexBuild) validateUniqueDelta(
 		if containsNull || arity != int(b.exact.N) {
 			continue
 		}
-		b.uniqueOwners[term] = holder[term]
+		b.uniqueOwners.set(byteview.Bytes(term), holder[term])
 	}
 	return nil
 }
@@ -265,12 +267,8 @@ func (b *onlineIndexBuild) closeLocked(
 	beforeByIndex, afterByIndex := byIndex[:targetID+1], byIndex[targetID+1:]
 	for i := range changes {
 		change := &changes[i]
-		beforeByIndex[targetID] = exactBucketIndexContribution{
-			index: change.before.terms, masks: change.before.termMasks,
-		}
-		afterByIndex[targetID] = exactBucketIndexContribution{
-			index: change.after.terms, masks: change.after.termMasks,
-		}
+		fillExactContribFromMap(&beforeByIndex[targetID], change.before.terms, change.before.termMasks)
+		fillExactContribFromMap(&afterByIndex[targetID], change.after.terms, change.after.termMasks)
 		cost := countExactContributionDiff(
 			change.before.live, change.after.live, beforeByIndex, afterByIndex,
 		)
@@ -401,6 +399,37 @@ func (e *onlineIndexDeltaEmitter) foldOnce(
 // posting is retried after a fold without rewriting those already folded.
 // records progress in e.cursor, so a refused record is retried after a fold
 // without rewriting the ones already folded.
+// unionSortedExactDiffTerms lists every term present on either side of an
+// online-index bucket diff in byte order, so diff emission is deterministic.
+func unionSortedExactDiffTerms(
+	scratch []string,
+	finalTerms, baseTerms map[string]uint16,
+) []string {
+	union := slices.Grow(scratch[:0], len(finalTerms)+len(baseTerms))
+	for term := range finalTerms {
+		union = append(union, term)
+	}
+	for term := range baseTerms {
+		if _, ok := finalTerms[term]; !ok {
+			union = append(union, term)
+		}
+	}
+	slices.Sort(union)
+	return union
+}
+
+func fillExactContribFromMap(
+	dst *exactBucketIndexContribution,
+	terms map[string]uint16,
+	masks [][4]uint64,
+) {
+	dst.reset()
+	for term, id := range terms {
+		slotID := dst.intern(byteview.Bytes(term), len(terms), len(dst.masks)+1)
+		dst.masks[slotID] = masks[id]
+	}
+}
+
 func (e *onlineIndexDeltaEmitter) terms(
 	epoch *primaryExactEpoch, change *onlineIndexBucketChange, resume bool,
 ) bool {

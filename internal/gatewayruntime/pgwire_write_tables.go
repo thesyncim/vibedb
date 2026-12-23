@@ -22,9 +22,12 @@ import (
 // Keep legacy recovery identities and allow bounded concurrent direct writes.
 // The local endpoint has the same fixed 64-table bound as its data processes.
 const (
-	maxPostgresTableWriters  = 64
-	postgresTableCacheSlots  = 256
-	postgresTableCacheMaxSQL = 4096
+	maxPostgresTableWriters   = 64
+	postgresTableCacheSlots   = 256
+	postgresTableCacheMaxSQL  = 4096
+	postgresTableActiveShards = 16
+	postgresTableClosingBit   = int64(1) << 62
+	postgresTableCountMask    = postgresTableClosingBit - 1
 )
 
 type postgresTableCacheEntry struct {
@@ -32,25 +35,76 @@ type postgresTableCacheEntry struct {
 	table string
 }
 
+type postgresTablePair struct {
+	lane *postgresDurableWriter
+	gate *postgresTableGate
+}
+
+type postgresTableDir struct {
+	tables map[string]postgresTablePair
+	closed bool
+}
+
+type postgresTableActiveShard struct {
+	state atomic.Int64
+	_     [56]byte
+}
+
 type postgresTableWriters struct {
-	mu           sync.RWMutex
+	mu           sync.Mutex
+	drained      sync.Cond
 	path         string
 	authority    serviceauthz.Authority
 	service      postgresDurableService
 	writers      map[string]*postgresDurableWriter
+	dir          atomic.Pointer[postgresTableDir]
+	activeShards [postgresTableActiveShards]postgresTableActiveShard
 	ctx          context.Context
 	cancel       context.CancelFunc
 	childCtxs    [postgresDirectLanes]context.Context
 	childCancels [postgresDirectLanes]context.CancelFunc
 	ctxPick      atomic.Uint64
 	workers      sync.WaitGroup
-	active       sync.WaitGroup
 	gates        map[string]*postgresTableGate
 	direct       *postgresDirectPool
 	closeDone    chan struct{}
 	closeErr     error
 	closed       bool
 	tableCache   [postgresTableCacheSlots]atomic.Pointer[postgresTableCacheEntry]
+}
+
+func (w *postgresTableWriters) publishDirLocked() {
+	if w.closed {
+		w.dir.Store(&postgresTableDir{closed: true})
+		return
+	}
+	tables := make(map[string]postgresTablePair, len(w.writers))
+	for name, lane := range w.writers {
+		if gate := w.gates[name]; gate != nil {
+			tables[name] = postgresTablePair{lane: lane, gate: gate}
+		}
+	}
+	w.dir.Store(&postgresTableDir{tables: tables})
+}
+
+func (w *postgresTableWriters) acquireActive(shard *postgresTableActiveShard) bool {
+	for {
+		s := shard.state.Load()
+		if s&postgresTableClosingBit != 0 {
+			return false
+		}
+		if shard.state.CompareAndSwap(s, s+1) {
+			return true
+		}
+	}
+}
+
+func (w *postgresTableWriters) releaseActive(shard *postgresTableActiveShard) {
+	if shard.state.Add(-1) == postgresTableClosingBit {
+		w.mu.Lock()
+		w.drained.Broadcast()
+		w.mu.Unlock()
+	}
 }
 
 func postgresTableSQLHash(s string) uint64 {
@@ -99,6 +153,7 @@ func openPostgresTableWriters(path string, authority serviceauthz.Authority, ser
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &postgresTableWriters{path: path + ".tables", authority: authority, service: service,
 		writers: make(map[string]*postgresDurableWriter), gates: make(map[string]*postgresTableGate), closeDone: make(chan struct{}), ctx: ctx, cancel: cancel}
+	w.drained.L = &w.mu
 	for i := range w.childCtxs {
 		w.childCtxs[i], w.childCancels[i] = context.WithCancel(ctx)
 	}
@@ -185,6 +240,7 @@ func openPostgresTableWriters(path string, authority serviceauthz.Authority, ser
 	for _, lane := range w.writers {
 		w.start(lane)
 	}
+	w.publishDirLocked()
 	return w, nil
 }
 
@@ -203,20 +259,22 @@ func (w *postgresTableWriters) Write(ctx context.Context, authority serviceauthz
 	if err != nil {
 		return nil, err
 	}
+	shard := &w.activeShards[postgresTableSQLHash(table)&(postgresTableActiveShards-1)]
 	var lane *postgresDurableWriter
 	var gate *postgresTableGate
-	w.mu.RLock()
-	if w.closed {
-		w.mu.RUnlock()
+	dir := w.dir.Load()
+	if dir != nil && dir.closed {
 		return nil, errInvalidDurableRequestAdapter
 	}
-	lane = w.writers[table]
-	gate = w.gates[table]
-	if lane != nil && gate != nil {
-		w.active.Add(1)
-		w.mu.RUnlock()
-	} else {
-		w.mu.RUnlock()
+	if dir != nil {
+		if pair, ok := dir.tables[table]; ok {
+			if !w.acquireActive(shard) {
+				return nil, errInvalidDurableRequestAdapter
+			}
+			lane, gate = pair.lane, pair.gate
+		}
+	}
+	if lane == nil {
 		w.mu.Lock()
 		if w.closed {
 			w.mu.Unlock()
@@ -243,10 +301,14 @@ func (w *postgresTableWriters) Write(ctx context.Context, authority serviceauthz
 			gate = &postgresTableGate{}
 			w.gates[table] = gate
 		}
-		w.active.Add(1)
+		w.publishDirLocked()
+		if !w.acquireActive(shard) {
+			w.mu.Unlock()
+			return nil, errInvalidDurableRequestAdapter
+		}
 		w.mu.Unlock()
 	}
-	defer w.active.Done()
+	defer w.releaseActive(shard)
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(w.childCtxs[w.ctxPick.Add(1)&(postgresDirectLanes-1)], cancel)
 	defer func() { stop(); cancel() }()
@@ -290,14 +352,30 @@ func (w *postgresTableWriters) Close() error {
 		return w.closeErr
 	}
 	w.closed = true
+	w.publishDirLocked()
+	for i := range w.activeShards {
+		w.activeShards[i].state.Or(postgresTableClosingBit)
+	}
 	w.cancel()
 	for _, cancelChild := range w.childCancels {
 		if cancelChild != nil {
 			cancelChild()
 		}
 	}
+	for {
+		busy := false
+		for i := range w.activeShards {
+			if w.activeShards[i].state.Load()&postgresTableCountMask != 0 {
+				busy = true
+				break
+			}
+		}
+		if !busy {
+			break
+		}
+		w.drained.Wait()
+	}
 	w.mu.Unlock()
-	w.active.Wait()
 	w.workers.Wait()
 	var err error
 	if w.direct != nil {

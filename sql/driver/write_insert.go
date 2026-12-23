@@ -17,30 +17,6 @@ import (
 	"github.com/thesyncim/vibejson/x/scanner"
 )
 
-func insertConflictTargetMatchesPrimary(insert *sqlast.InsertStmt, meta *tableMeta) bool {
-	if insert.ConflictTarget == nil && len(insert.ConflictTargets) == 0 {
-		return true
-	}
-	if meta == nil || len(meta.PrimaryKeys) > 1 {
-		return false
-	}
-	target := insert.ConflictTarget
-	if len(insert.ConflictTargets) == 1 {
-		target = insert.ConflictTargets[0]
-	} else if len(insert.ConflictTargets) > 1 || target == nil {
-		return false
-	}
-	pk := meta.PrimaryKey
-	if len(meta.PrimaryKeys) == 1 {
-		pk = meta.PrimaryKeys[0]
-	}
-	if pk == "" {
-		return false
-	}
-	var scratch [256]byte
-	return string(target.AppendPointer(scratch[:0])) == pk
-}
-
 func (c *conn) insertLocked(
 	ctx context.Context,
 	statement *query.DMLStatement,
@@ -51,14 +27,6 @@ func (c *conn) insertLocked(
 	returned *query.Cursor,
 ) (sqldriver.Result, error) {
 	tree := statement.Tree().Insert
-	var targetUniqueIdx *indexMeta
-	if !insertConflictTargetMatchesPrimary(tree, t.meta) {
-		var targetErr error
-		targetUniqueIdx, targetErr = resolveInsertConflictTarget(statement.SQL(), tree, t.meta)
-		if targetErr != nil {
-			return nil, targetErr
-		}
-	}
 	limits, err := tableMutationLimits(t)
 	if err != nil {
 		return nil, err
@@ -80,209 +48,31 @@ func (c *conn) insertLocked(
 			len(tree.Rows), maxInsertRows, durable.ErrBatchTooLarge,
 		)
 	}
-	if source != nil {
+	if source != nil && !tree.HasConflictAction() {
 		return c.insertSelectLocked(
 			ctx, statement, args, t, limits, source, returning, returned,
 		)
 	}
-	if t.isColumnar() && returning == nil {
+	if t.isColumnar() && returning == nil && source == nil {
 		if res, handled, directErr := c.tryInsertColumnarValuesDirect(ctx, tree, args, t, limits); handled {
 			return res, directErr
 		}
 	}
+	limits.MaxBatchDocuments, limits.MaxBatchBytes = maxInsertRows, maxInsertBytes
 	if !tree.HasConflictAction() {
-		limits.MaxBatchBytes = maxInsertBytes
 		return c.insertValuesLocked(ctx, statement, args, t, limits, returning, returned)
 	}
-	conflictUpdate := tree.OnConflictUpdate
-	if err := validateConflictAction(statement, tree.Table, t.meta, args); err != nil {
-		return nil, err
-	}
-
-	// Resolve and validate every candidate before deciding which conflict
-	// branch it takes. Besides matching SQL constraint order, this lets routing
-	// preflight the authored INSERT batch rather than a set of post-images whose
-	// conflict updates could conceal a cross-shard candidate.
-	clear(c.insertSeeds)
-	c.insertSeeds = c.insertSeeds[:0]
-	useSeen := len(tree.Rows) > 1
-	everyIndex := arbitratesEveryIndex(tree, t.meta)
-	dropSeen := len(tree.Rows) > maxRetainedInsertSeen
-	var seen map[string]struct{}
-	if useSeen {
-		if c.insertSeen == nil {
-			c.insertSeen = make(map[string]struct{}, len(tree.Rows))
-		} else {
-			clear(c.insertSeen)
-		}
-		seen = c.insertSeen
-	}
-	candidateBytes := 0
-	cancellable := contextCanCancel(ctx)
-	var flatBufPtr *[]byte
-	if returning == nil {
-		c.flatInsertBuf = c.flatInsertBuf[:0]
-		flatBufPtr = &c.flatInsertBuf
-	}
-	c.insertKeyRaw = c.insertKeyRaw[:0]
-	inserts := valuesInsert{
-		rows:      newInsertRows(len(tree.Rows), t.meta, t.schema, tree.Overriding, c.exprEnv(), limits.MaxDocumentBytes, &c.insertTape),
-		statement: statement, insert: tree, args: args,
-		primary: t.primary, primaries: t.primaries, maxKeyBytes: limits.MaxKeyBytes,
-		rawValidated: c.argsRawValidated,
-		documents:    flatBufPtr, keys: &c.insertKeyRaw,
-	}
-	if inserts.rows.triggers {
-		// Trigger tables insert through a transaction, which runs the rows'
-		// AFTER actions.
-		return nil, errTriggerShape
-	}
-	defer c.resetInsertScratch(returning == nil, useSeen, dropSeen)
-	for i := range tree.Rows {
-		if cancellable {
-			if err := contextCheckpoint(ctx); err != nil {
-				return nil, err
-			}
-		}
-		document, key, err := inserts.row(&tree.Rows[i])
+	var selected [][]byte
+	if source != nil {
+		cursor, retained, err := c.runInsertSourceLocked(ctx, source, args)
 		if err != nil {
 			return nil, err
 		}
-		if seen != nil {
-			if _, duplicate := seen[key]; duplicate && !everyIndex {
-				if targetUniqueIdx == nil {
-					if tree.OnConflictDoNothing {
-						continue
-					}
-					return nil, fmt.Errorf(
-						"%w: candidate key %q appears twice in one VALUES batch",
-						ErrUpsertCardinality, key,
-					)
-				}
-				return nil, fmt.Errorf(
-					"%w: %q appears twice in one VALUES batch",
-					ErrDuplicatePrimaryKey, key,
-				)
-			}
-			seen[key] = struct{}{}
-		}
-		if len(key) > maxInsertBytes-candidateBytes ||
-			len(document) > maxInsertBytes-candidateBytes-len(key) {
-			return nil, fmt.Errorf(
-				"vibedb: INSERT exceeds the %d-byte durable batch limit: %w",
-				maxInsertBytes, durable.ErrBatchTooLarge,
-			)
-		}
-		candidateBytes += len(key) + len(document)
-		c.insertSeeds = append(c.insertSeeds, seedDocument{key: key, document: document})
-	}
-	if err := c.routeInsertSeeds(tree.Table, c.insertSeeds); err != nil {
-		return nil, err
-	}
-
-	seeds := c.insertSeeds
-	if targetUniqueIdx != nil || everyIndex || conflictUpdate != nil && t.collection != nil {
-		seeds, err = c.resolveConflictSeeds(ctx, statement, args, t, targetUniqueIdx, seeds, limits)
-		if err != nil {
-			return nil, err
-		}
-	} else if tree.OnConflictDoNothing && t.collection != nil {
-		if snapshotErr := t.collection.SnapshotInto(&c.insertSnapshot); snapshotErr != nil {
-			return nil, snapshotErr
-		}
-		defer c.insertSnapshot.Close()
-		candidates := seeds
-		seeds = candidates[:0]
-		for _, candidate := range candidates {
-			if cancellable {
-				if err := contextCheckpoint(ctx); err != nil {
-					return nil, err
-				}
-			}
-			found, err := snapshotContainsKeyForTable(t, &c.insertSnapshot, byteview.Bytes(candidate.key))
-			if err != nil {
-				return nil, err
-			}
-			if !found {
-				seeds = append(seeds, candidate)
-			}
-		}
-		_ = c.insertSnapshot.Close()
-	}
-	if err := checkTableUnique(ctx, t, seeds); err != nil {
-		return nil, err
-	}
-	if err := c.db.validateExcludeConstraintsLocked(tree.Table, seeds, nil, true); err != nil {
-		return nil, err
-	}
-	fkUpsertCascade := conflictUpdate != nil && c.db.hasReferencingForeignKeysLocked(tree.Table)
-	if !fkUpsertCascade {
-		if err := c.db.validateInsertForeignKeysAutocommitLocked(ctx, tree.Table, t, seeds); err != nil {
+		if selected, err = c.collectInsertRows(ctx, source, tree, &cursor, retained, limits); err != nil {
 			return nil, err
 		}
 	}
-	if returning != nil {
-		if returned == nil {
-			return nil, errors.New("vibedb: internal RETURNING cursor is nil")
-		}
-		c.pointDocs.Reset()
-		for i := range seeds {
-			if _, err := c.pointDocs.Append(seeds[i].document); err != nil {
-				return nil, err
-			}
-		}
-		cursor, err := returning.RunInto(
-			&c.exec, query.FromSegment(&c.pointDocs), nil,
-		)
-		if err != nil {
-			return nil, err
-		}
-		*returned = cursor
-	}
-	if fkUpsertCascade {
-		if err := contextCheckpoint(ctx); err != nil {
-			return nil, err
-		}
-		if handled, fkErr := c.commitUpdateWithFKAutocommitLocked(ctx, tree.Table, t, seeds); handled {
-			if fkErr != nil {
-				return nil, fkErr
-			}
-			return affectedResult(int64(len(seeds))), nil
-		}
-	}
-	if t.collection == nil {
-		if err := contextCheckpoint(ctx); err != nil {
-			return nil, err
-		}
-		_, err := c.db.materializeLocked(tree.Table, seeds)
-		if t.collection != nil {
-			// materializeLocked retains the live table when the file was
-			// published but its namespace fence could not be acknowledged.
-			// Such an unknown outcome is still a logical write for every
-			// transaction that began before it.
-			t.conflicts.recordSeeds(seeds)
-			c.db.hnswOnPutSeedsLocked(tree.Table, t, seeds)
-			c.db.sidecarsOnPutSeedsLocked(tree.Table, t, seeds)
-		}
-		if err != nil {
-			return nil, err
-		}
-		return affectedResult(int64(len(seeds))), nil
-	}
-	if err := contextCheckpoint(ctx); err != nil {
-		return nil, err
-	}
-	beforeGeneration := t.collection.Generation()
-	err = putSeedsAtomicForTable(t, seeds)
-	if collectionMutationPublished(t.collection, beforeGeneration, err) {
-		t.conflicts.recordSeeds(seeds)
-		c.db.hnswOnPutSeedsLocked(tree.Table, t, seeds)
-		c.db.sidecarsOnPutSeedsLocked(tree.Table, t, seeds)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return affectedResult(int64(len(seeds))), nil
+	return c.upsertLocked(ctx, statement, args, t, limits, selected, returning, returned)
 }
 
 func (c *conn) rejectExistingSeedsForTable(
@@ -371,22 +161,13 @@ func (c *conn) resetInsertKeyRaw() {
 	}
 }
 
-func (c *conn) resetInsertScratch(resetFlatBuf, resetSeen, dropSeen bool) {
+func (c *conn) resetInsertScratch() {
 	c.resetInsertSeeds()
 	c.resetInsertKeyRaw()
-	if resetFlatBuf {
-		if cap(c.flatInsertBuf) > maxRetainedFlatInsertBuf {
-			c.flatInsertBuf = nil
-		} else {
-			c.flatInsertBuf = c.flatInsertBuf[:0]
-		}
-	}
-	if resetSeen && c.insertSeen != nil {
-		if dropSeen || len(c.insertSeen) > maxRetainedInsertSeen {
-			c.insertSeen = nil
-		} else {
-			clear(c.insertSeen)
-		}
+	if cap(c.flatInsertBuf) > maxRetainedFlatInsertBuf {
+		c.flatInsertBuf = nil
+	} else {
+		c.flatInsertBuf = c.flatInsertBuf[:0]
 	}
 }
 

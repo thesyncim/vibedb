@@ -166,7 +166,13 @@ func (ix *Index) expandWildcard(folded string) ([]uint64, error) {
 // The pattern is already folded, so literal bytes match spellings exactly;
 // regex metacharacters in literals are quoted.
 func globToRegexp(folded string) (*regexp.Regexp, error) {
+	var stack [64]byte
 	var sb []byte
+	if len(folded)+2 <= len(stack) {
+		sb = stack[:0]
+	} else {
+		sb = make([]byte, 0, len(folded)+2)
+	}
 	sb = append(sb, '^')
 	for i := 0; i < len(folded); {
 		switch c := folded[i]; c {
@@ -180,9 +186,8 @@ func globToRegexp(folded string) (*regexp.Regexp, error) {
 			sb = append(sb, '\\', c)
 			i++
 		default:
-			r, size := utf8.DecodeRuneInString(folded[i:])
+			_, size := utf8.DecodeRuneInString(folded[i:])
 			sb = append(sb, folded[i:i+size]...)
-			_ = r
 			i += size
 		}
 	}
@@ -207,6 +212,8 @@ func (ix *Index) expandRegexp(re *regexp.Regexp) ([]uint64, error) {
 
 // expandFuzzy returns hashes of posted terms within edit distance dist of
 // spell, sharing its first prefix bytes (the stable prefix, default 1).
+// Because spellIdx is maintained in sorted spelling order, we binary-search
+// the contiguous prefix range instead of scanning the entire vocabulary.
 func (ix *Index) expandFuzzy(spell string, prefix, dist int) []uint64 {
 	if prefix > len(spell) {
 		prefix = len(spell)
@@ -222,11 +229,27 @@ func (ix *Index) expandFuzzy(spell string, prefix, dist int) []uint64 {
 		cur = make([]int, need)
 	}
 	spellPrefix := spell[:prefix]
+	start := 0
+	if prefix > 0 {
+		start = sort.Search(len(ix.spellIdx), func(i int) bool {
+			e := ix.spellIdx[i]
+			return compareBytesString(ix.spellArena[e.off:e.off+e.length], spellPrefix) >= 0
+		})
+	}
 	var out []uint64
-	for _, e := range ix.spellIdx {
+	for i := start; i < len(ix.spellIdx); i++ {
+		e := ix.spellIdx[i]
 		sp := ix.spellArena[e.off : e.off+e.length]
-		if len(sp) < prefix || !equalBytesString(sp[:prefix], spellPrefix) {
-			continue
+		if prefix > 0 {
+			if len(sp) < prefix {
+				if compareBytesString(sp, spellPrefix) > 0 {
+					break
+				}
+				continue
+			}
+			if !equalBytesString(sp[:prefix], spellPrefix) {
+				break
+			}
 		}
 		if d := len(sp) - len(spell); d < -dist || d > dist {
 			continue
@@ -239,22 +262,11 @@ func (ix *Index) expandFuzzy(spell string, prefix, dist int) []uint64 {
 }
 
 func equalBytesString(b []byte, s string) bool {
-	if len(b) != len(s) {
-		return false
-	}
-	for i := 0; i < len(b); i++ {
-		if b[i] != s[i] {
-			return false
-		}
-	}
-	return true
+	return string(b) == s
 }
 
 func compareBytesString(b []byte, s string) int {
-	n := len(b)
-	if len(s) < n {
-		n = len(s)
-	}
+	n := min(len(b), len(s))
 	for i := 0; i < n; i++ {
 		if b[i] != s[i] {
 			if b[i] < s[i] {
