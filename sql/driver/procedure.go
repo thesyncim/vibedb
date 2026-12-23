@@ -70,10 +70,10 @@ func (c *conn) procedureRegistry() (*procedureCatalog, string) {
 
 // ProcedureName returns the canonical catalog key.
 func ProcedureName(schema, name string) (string, error) {
-	if schema != "" && !strings.EqualFold(schema, "public") {
+	if schema != "" && !sota5EqFoldASCII(schema, "public") {
 		return "", &wasmFuncError{"3F000", "only public procedures are supported"}
 	}
-	return strings.ToLower(name), nil
+	return sota5ToLowerASCIIFast(name), nil
 }
 
 // CompileProcedure validates the body and resolves parameter ordinals.
@@ -88,7 +88,7 @@ func CompileProcedure(spec sqlfunc.FuncSpec) (*Procedure, error) {
 			return nil, &wasmFuncError{"0A000", "unsupported procedure input type " + x.Type}
 		}
 		for _, prev := range spec.Params[:i] {
-			if x.Name != "" && strings.EqualFold(x.Name, prev.Name) {
+			if x.Name != "" && sota5EqFoldASCII(x.Name, prev.Name) {
 				return nil, &wasmFuncError{"42P13", "duplicate procedure argument"}
 			}
 		}

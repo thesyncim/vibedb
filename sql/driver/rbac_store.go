@@ -225,7 +225,7 @@ func (s RBACCatalogSnapshot) Validate() error {
 	roleMap := make(map[string]*RBACRole, len(s.Roles))
 	for i := range s.Roles {
 		r := &s.Roles[i]
-		if r.Name == "" || len(r.Name) > maxCatalogTableNameBytes || strings.EqualFold(r.Name, sqlast.PublicRole) {
+		if r.Name == "" || len(r.Name) > maxCatalogTableNameBytes || sota5EqFoldASCII(r.Name, sqlast.PublicRole) {
 			return fmt.Errorf("vibedb: invalid SQL role name %q", r.Name)
 		}
 		if _, dup := roleMap[r.Name]; dup {
@@ -488,7 +488,7 @@ func scramHMACSHA256(key []byte, msg string) []byte {
 // "infinity" (case-insensitive) clears expiration and returns (nil, nil).
 func ParseValidUntil(raw string) (*time.Time, error) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.EqualFold(trimmed, "infinity") {
+	if trimmed == "" || sota5EqFoldASCII(trimmed, "infinity") {
 		return nil, nil
 	}
 	layouts := []string{
@@ -1226,7 +1226,7 @@ func ApplyCreateRole(cur RBACCatalogSnapshot, s *sqlast.CreateRoleStmt) (RBACCat
 	if s == nil {
 		return cur, false, errors.New("vibedb: internal CREATE ROLE statement is nil")
 	}
-	if strings.EqualFold(s.Name, sqlast.PublicRole) {
+	if sota5EqFoldASCII(s.Name, sqlast.PublicRole) {
 		return cur, false, errors.New("vibedb: role name cannot be PUBLIC")
 	}
 	next := cur.Clone()
