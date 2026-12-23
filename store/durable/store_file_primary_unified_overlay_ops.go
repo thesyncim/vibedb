@@ -2,6 +2,7 @@ package durable
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -17,6 +18,31 @@ func (c *Table) canonicalPrimaryMutationValue(src []byte) ([]byte, error) {
 	if c != nil && c.options.OpaqueValues {
 		return src, nil
 	}
+	if c != nil && len(src) > 0 && src[0] == '{' {
+		maxDepth := c.options.Table.IndexOptions.MaxDepth
+		if maxDepth <= 0 {
+			maxDepth = asciiCanonMaxDepth
+		} else if maxDepth > asciiCanonMaxDepth {
+			maxDepth = asciiCanonMaxDepth
+		}
+		if cap(c.primaryUnifiedCanonical) < len(src) {
+			c.primaryUnifiedCanonical = make([]byte, 0, len(src))
+		}
+		out, isCanon, ok := tryCanonicalizeASCIIObject(
+			c.primaryUnifiedCanonical[:0], src, maxDepth,
+		)
+		if ok {
+			if isCanon {
+				return src, nil
+			}
+			c.primaryUnifiedCanonical = out
+			return out, nil
+		}
+	}
+	return c.canonicalPrimaryMutationValueSlow(src)
+}
+
+func (c *Table) canonicalPrimaryMutationValueSlow(src []byte) ([]byte, error) {
 	estimate := max(64, len(src)/8+8)
 	for cap(c.primaryUnifiedIndexScratch) < estimate {
 		c.primaryUnifiedIndexScratch = make([]vibejson.IndexEntry, 0, estimate)
@@ -148,15 +174,24 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 			if _, overflow := stripe.OverflowRef(baseRank); overflow {
 				return false, false, false, nil
 			}
-			var decoded bool
-			c.overflowValueScratch, decoded = stripe.AppendValue(
-				c.overflowValueScratch[:0], baseRank,
-			)
-			if !decoded {
-				return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
+			if c.primaryEpoch != nil ||
+				route.Ref.Length == storeio.CommonPrimaryLeafMaxExtentBytes {
+				var decoded bool
+				c.overflowValueScratch, decoded = stripe.AppendValue(
+					c.overflowValueScratch[:0], baseRank,
+				)
+				if !decoded {
+					return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
+				}
+				oldLen = len(c.overflowValueScratch)
+				oldRaw = c.overflowValueScratch
+			} else {
+				var lenOK bool
+				oldLen, lenOK = stripe.ValueLength(baseRank)
+				if !lenOK {
+					return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
+				}
 			}
-			oldLen = len(c.overflowValueScratch)
-			oldRaw = c.overflowValueScratch
 		}
 	default:
 		return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
@@ -351,15 +386,23 @@ func (c *Table) tryPrimaryUnifiedOverlayDelete(
 		if _, overflow := stripe.OverflowRef(baseRank); overflow {
 			return false, false, false, nil
 		}
-		var decoded bool
-		c.overflowValueScratch, decoded = stripe.AppendValue(
-			c.overflowValueScratch[:0], baseRank,
-		)
-		if !decoded {
-			return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
+		if c.primaryEpoch != nil {
+			var decoded bool
+			c.overflowValueScratch, decoded = stripe.AppendValue(
+				c.overflowValueScratch[:0], baseRank,
+			)
+			if !decoded {
+				return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
+			}
+			oldLen = len(c.overflowValueScratch)
+			oldRaw = c.overflowValueScratch
+		} else {
+			var lenOK bool
+			oldLen, lenOK = stripe.ValueLength(baseRank)
+			if !lenOK {
+				return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
+			}
 		}
-		oldLen = len(c.overflowValueScratch)
-		oldRaw = c.overflowValueScratch
 	default:
 		return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
@@ -519,4 +562,348 @@ func (c *Table) publishOverlayState(state *fileStoreState, cut, generation uint6
 	}
 	c.pageValidator.update(state)
 	c.publishFileState(state)
+}
+
+const (
+	asciiCanonMaxDepth   = 4
+	asciiCanonMaxMembers = 16
+	asciiCanonMaxNodes   = 32
+	asciiCanonMaxBytes   = 65535
+)
+
+type asciiCanonMember struct {
+	keyStart uint16
+	keyEnd   uint16
+	valStart uint16
+	valEnd   uint16
+	childIdx int16 // >= 0: index into objs[] for nested object; -1: primitive/array
+	kind     uint8 // 0: primitive/array, 1: object
+}
+
+type asciiCanonNode struct {
+	first uint8
+	count uint8
+}
+
+type asciiCanonState struct {
+	members [asciiCanonMaxNodes]asciiCanonMember
+	objs    [8]asciiCanonNode
+	nMem    int
+	nObj    int
+}
+
+// tryCanonicalizeASCIIObject validates and canonicalizes a compact (no
+// whitespace) printable-ASCII JSON object in a single byte scan with 8-byte
+// SWAR string scanning and zero heap allocations.
+//
+// If ok && isCanon, src is already strictly canonical and callers may return src
+// without copying. If ok && !isCanon, dst holds the exact canonical bytes
+// matching storeio.IndexIsCanonical / AppendCanonicalIndexed (stable key sort
+// preserving duplicate-key order). Any escape, non-ASCII byte, whitespace,
+// control byte, syntax error, or structural limit returns ok=false for exact
+// fallback to vibejson.
+func tryCanonicalizeASCIIObject(dst, src []byte, maxDepth int) (out []byte, isCanon, ok bool) {
+	if len(src) < 2 || len(src) > asciiCanonMaxBytes || src[0] != '{' || src[len(src)-1] != '}' || maxDepth < 1 {
+		return dst, false, false
+	}
+	var st asciiCanonState
+	rootIdx, end, allSorted, valid := st.parseObject(src, 0, 1, maxDepth)
+	if !valid || end != len(src) {
+		return dst, false, false
+	}
+	if allSorted {
+		return src, true, true
+	}
+	if cap(dst) < len(src) {
+		dst = make([]byte, 0, len(src))
+	}
+	dst = st.emitObject(dst[:0], src, rootIdx)
+	return dst, false, true
+}
+
+func scanPlainASCIIStringSWAR(src []byte, pos int) (end int, ok bool) {
+	i := pos + 1 // skip opening '"'
+	for i+8 <= len(src) {
+		w := binary.LittleEndian.Uint64(src[i : i+8])
+		// Reject any non-ASCII byte (>= 0x80) or control byte (< 0x20).
+		if (w & 0x8080808080808080) != 0 {
+			return 0, false
+		}
+		if ((w - 0x2020202020202020) & ^w & 0x8080808080808080) != 0 {
+			return 0, false
+		}
+		// Detect '"' (0x22) or '\\' (0x5c) in any of the 8 lanes.
+		xq := w ^ 0x2222222222222222
+		hasQ := (xq - 0x0101010101010101) & ^xq & 0x8080808080808080
+		xb := w ^ 0x5c5c5c5c5c5c5c5c
+		hasB := (xb - 0x0101010101010101) & ^xb & 0x8080808080808080
+		if (hasQ | hasB) != 0 {
+			break
+		}
+		i += 8
+	}
+	for i < len(src) {
+		b := src[i]
+		if b == '"' {
+			return i + 1, true
+		}
+		if b < 0x20 || b >= 0x80 || b == '\\' {
+			return 0, false
+		}
+		i++
+	}
+	return 0, false
+}
+
+func validateASCIINumber(src []byte, pos int) (end int, ok bool) {
+	i := pos
+	if i < len(src) && src[i] == '-' {
+		i++
+	}
+	if i >= len(src) {
+		return 0, false
+	}
+	if src[i] == '0' {
+		i++
+	} else if src[i] >= '1' && src[i] <= '9' {
+		i++
+		for i < len(src) && src[i] >= '0' && src[i] <= '9' {
+			i++
+		}
+	} else {
+		return 0, false
+	}
+	if i < len(src) && src[i] == '.' {
+		i++
+		if i >= len(src) || src[i] < '0' || src[i] > '9' {
+			return 0, false
+		}
+		for i < len(src) && src[i] >= '0' && src[i] <= '9' {
+			i++
+		}
+	}
+	if i < len(src) && (src[i] == 'e' || src[i] == 'E') {
+		i++
+		if i < len(src) && (src[i] == '+' || src[i] == '-') {
+			i++
+		}
+		if i >= len(src) || src[i] < '0' || src[i] > '9' {
+			return 0, false
+		}
+		for i < len(src) && src[i] >= '0' && src[i] <= '9' {
+			i++
+		}
+	}
+	return i, true
+}
+
+func (st *asciiCanonState) parseObject(src []byte, pos, depth, maxDepth int) (objIdx int, end int, allSorted bool, ok bool) {
+	if pos >= len(src) || src[pos] != '{' || st.nObj >= len(st.objs) {
+		return 0, 0, false, false
+	}
+	objIdx = st.nObj
+	st.nObj++
+	first := st.nMem
+	i := pos + 1
+	if i < len(src) && src[i] == '}' {
+		st.objs[objIdx] = asciiCanonNode{first: uint8(first), count: 0}
+		return objIdx, i + 1, true, true
+	}
+	// Reserve contiguous member slots for this object; nested objects allocate
+	// after this object finishes parsing? No: to keep members contiguous per
+	// object without shifting, store nested objects only via childIdx and keep
+	// a small local buffer copied to st.members on close!
+	var local [asciiCanonMaxMembers]asciiCanonMember
+	count := 0
+	allSorted = true
+	var prevKey []byte
+	for {
+		if count >= asciiCanonMaxMembers || i >= len(src) || src[i] != '"' {
+			return 0, 0, false, false
+		}
+		kStart := i + 1
+		kEnd, strOK := scanPlainASCIIStringSWAR(src, i)
+		if !strOK || kEnd >= len(src) || src[kEnd] != ':' {
+			return 0, 0, false, false
+		}
+		curKey := src[kStart : kEnd-1]
+		if count > 0 && bytes.Compare(prevKey, curKey) > 0 {
+			allSorted = false
+		}
+		prevKey = curKey
+		vStart := kEnd + 1
+		var vEnd int
+		var childIdx int16 = -1
+		var kind uint8
+		var vSorted, vOK bool
+		if vStart >= len(src) {
+			return 0, 0, false, false
+		}
+		switch src[vStart] {
+		case '"':
+			vEnd, vOK = scanPlainASCIIStringSWAR(src, vStart)
+			vSorted = true
+		case '{':
+			if depth >= maxDepth {
+				return 0, 0, false, false
+			}
+			var ci int
+			ci, vEnd, vSorted, vOK = st.parseObject(src, vStart, depth+1, maxDepth)
+			childIdx = int16(ci)
+			kind = 1
+		case '[':
+			if depth >= maxDepth {
+				return 0, 0, false, false
+			}
+			vEnd, vSorted, vOK = st.parseFlatArray(src, vStart, depth+1, maxDepth)
+			kind = 2
+		case 't':
+			if vStart+4 <= len(src) && string(src[vStart:vStart+4]) == "true" {
+				vEnd, vSorted, vOK = vStart+4, true, true
+			}
+		case 'f':
+			if vStart+5 <= len(src) && string(src[vStart:vStart+5]) == "false" {
+				vEnd, vSorted, vOK = vStart+5, true, true
+			}
+		case 'n':
+			if vStart+4 <= len(src) && string(src[vStart:vStart+4]) == "null" {
+				vEnd, vSorted, vOK = vStart+4, true, true
+			}
+		case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			vEnd, vOK = validateASCIINumber(src, vStart)
+			vSorted = true
+		}
+		if !vOK || vEnd >= len(src) {
+			return 0, 0, false, false
+		}
+		if !vSorted {
+			allSorted = false
+		}
+		local[count] = asciiCanonMember{
+			keyStart: uint16(kStart),
+			keyEnd:   uint16(kEnd - 1),
+			valStart: uint16(vStart),
+			valEnd:   uint16(vEnd),
+			childIdx: childIdx,
+			kind:     kind,
+		}
+		count++
+		i = vEnd
+		if src[i] == ',' {
+			i++
+			continue
+		}
+		if src[i] == '}' {
+			i++
+			break
+		}
+		return 0, 0, false, false
+	}
+	if st.nMem+count > len(st.members) {
+		return 0, 0, false, false
+	}
+	base := st.nMem
+	st.nMem += count
+	copy(st.members[base:base+count], local[:count])
+	st.objs[objIdx] = asciiCanonNode{first: uint8(base), count: uint8(count)}
+	return objIdx, i, allSorted, true
+}
+
+// parseFlatArray validates an array of plain ASCII primitives (strings,
+// numbers, booleans, null) with zero whitespace or escapes. Any nested object
+// or array returns ok=false so vibejson handles it.
+func (st *asciiCanonState) parseFlatArray(src []byte, pos, depth, maxDepth int) (end int, sorted bool, ok bool) {
+	i := pos + 1
+	if i < len(src) && src[i] == ']' {
+		return i + 1, true, true
+	}
+	for {
+		if i >= len(src) {
+			return 0, false, false
+		}
+		switch src[i] {
+		case '"':
+			i, ok = scanPlainASCIIStringSWAR(src, i)
+		case 't':
+			if i+4 <= len(src) && string(src[i:i+4]) == "true" {
+				i += 4
+				ok = true
+			} else {
+				return 0, false, false
+			}
+		case 'f':
+			if i+5 <= len(src) && string(src[i:i+5]) == "false" {
+				i += 5
+				ok = true
+			} else {
+				return 0, false, false
+			}
+		case 'n':
+			if i+4 <= len(src) && string(src[i:i+4]) == "null" {
+				i += 4
+				ok = true
+			} else {
+				return 0, false, false
+			}
+		case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			i, ok = validateASCIINumber(src, i)
+		default:
+			return 0, false, false
+		}
+		if !ok || i >= len(src) {
+			return 0, false, false
+		}
+		if src[i] == ',' {
+			i++
+			continue
+		}
+		if src[i] == ']' {
+			return i + 1, true, true
+		}
+		return 0, false, false
+	}
+}
+
+func (st *asciiCanonState) emitObject(dst, src []byte, objIdx int) []byte {
+	node := st.objs[objIdx]
+	count := int(node.count)
+	if count == 0 {
+		return append(dst, '{', '}')
+	}
+	members := st.members[int(node.first) : int(node.first)+count]
+	// Stable insertion sort (preserves duplicate-key sequence order).
+	for a := 1; a < count; a++ {
+		cur := members[a]
+		curKey := src[cur.keyStart:cur.keyEnd]
+		b := a - 1
+		for b >= 0 {
+			pk := src[members[b].keyStart:members[b].keyEnd]
+			if len(pk) > 0 && len(curKey) > 0 && pk[0] != curKey[0] {
+				if pk[0] < curKey[0] {
+					break
+				}
+			} else if bytes.Compare(pk, curKey) <= 0 {
+				break
+			}
+			members[b+1] = members[b]
+			b--
+		}
+		members[b+1] = cur
+	}
+	dst = append(dst, '{')
+	for m := range count {
+		if m > 0 {
+			dst = append(dst, ',')
+		}
+		mem := members[m]
+		dst = append(dst, '"')
+		dst = append(dst, src[mem.keyStart:mem.keyEnd]...)
+		dst = append(dst, '"', ':')
+		if mem.kind == 1 {
+			dst = st.emitObject(dst, src, int(mem.childIdx))
+		} else {
+			dst = append(dst, src[mem.valStart:mem.valEnd]...)
+		}
+	}
+	return append(dst, '}')
 }
