@@ -251,6 +251,7 @@ type Workspace struct {
 	// on first use so plans without them pay one pointer.
 	numeric        *sqlScalarDecimal
 	aggregateLease aggregateLease
+	liveComplex    *liveComplexScratch
 }
 
 func (w *Workspace) activeHeapWorkBudget() *heapWorkBudget {
@@ -843,6 +844,14 @@ func (p *plan) runSnapshotInto(e *Exec, snapshot store.Snapshot, catalog heapCat
 		}
 		e.Stats = ExecStats{}
 		return prepareResult(&e.Result, p, 0)
+	}
+	if e.Workspace.liveComplex != nil {
+		if handled, err := p.tryRunLiveComplexSnapshot(e, snapshot, catalog); err != nil {
+			return err
+		} else if handled {
+			e.Workspace.collectJoinStats(p, &e.Stats)
+			return nil
+		}
 	}
 	if err := p.bindMatches(&e.Workspace, snapshot, catalog); err != nil {
 		return err
