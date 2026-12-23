@@ -4,7 +4,7 @@
 
 This directory specifies the byte-level layouts of VibeDB's columnar storage
 leaves, sidecar bundles, binary WAL framing, secondary index formats, and
-distributed exchange/replication encodings at repository revision `0473501d1`.
+distributed exchange/replication encodings at repository revision `891cf706c`.
 Format 0 page envelopes, root slots, redo journals, cross-table markers, and
 replicated state records remain in [Format 0 on disk](../format.md).
 
@@ -125,13 +125,19 @@ against its authoritative source file.
 | `HXP1` | `0x31505848` | 4-bit hex/UUID nibble-packed column frame (v1) | LE; header/body CRC32C (`28 B` hdr, `4 B` trailer) | [`internal/codec/hex_pack.go`](../../internal/codec/hex_pack.go) (`HexPackMagic`, `OpenHexPack`) |
 | `LCI1` | `0x3149434c` | Learned-CDF monotone leaf directory (v1) | LE; CRC32C validated (`48 B` hdr, `4 B` trailer) | [`internal/index/learned_cdf.go`](../../internal/index/learned_cdf.go) (`LearnedCDF`, `OpenLCI1`) |
 | `VWF1` | `0x31465756` | Unified columnar wire frame (v1) | LE; CRC32C validated (`32 B` hdr, `4 B` trailer) | [`internal/wire/frame.go`](../../internal/wire/frame.go) (`FrameMagic`, `EncodeFrameInto`) |
+| `HVQ1` | `0x31515648` | Binary + 4-bit asymmetric filtered vector cascade (v1) | LE; CRC32C validated (`32 B` hdr) | [`internal/hnsw/hybrid_cascade.go`](../../internal/hnsw/hybrid_cascade.go) (`HybridCascade`, `OpenHybridCascade`) |
+| `AFM1` | `0x314d4641` | Lossless ALP float64 and order-1 Markov VRA1 codec (v1) | LE; CRC32C validated (`24 B` hdr, `4 B` trailer) | [`internal/codec/alp_markov.go`](../../internal/codec/alp_markov.go) (`ALPMagic`, `OpenALPFrame`) |
+| `TRG1` | `0x31475254` | Roaring trigram substring `LIKE` index (v1) | LE; CRC32C validated (`36 B` hdr, `4 B` trailer) | [`internal/index/trigram_roaring.go`](../../internal/index/trigram_roaring.go) (`TrigramIndex`, `OpenTRG1`) |
 
 In-memory execution and composition modules (no serialized on-disk magic):
 - `VSM1`: register-fused superinstruction VM plan in [`query/fused_superop_vm.go`](../../query/fused_superop_vm.go) (`CompileFusedProgram`, `FusedProgram`).
 - `internal/compose`: end-to-end storage spine proof over `sim`, `delta`, `ledger`, and `derive` in [`internal/compose/engine.go`](../../internal/compose/engine.go).
-- `internal/exprjit` / `TieredExprExecutor`: native W^X expression JIT and tiered bridge in [`internal/exprjit/ir.go`](../../internal/exprjit/ir.go) and [`query/jit_bridge.go`](../../query/jit_bridge.go).
+- `internal/exprjit` / `TieredExprExecutor`: native W^X expression JIT (including ARM64 NOT-NULL fast entry point in [`internal/exprjit/arm64_nonull.go`](../../internal/exprjit/arm64_nonull.go)) and tiered bridge in [`internal/exprjit/ir.go`](../../internal/exprjit/ir.go) and [`query/jit_bridge.go`](../../query/jit_bridge.go).
 - `ComposedStarEngine`: star-schema HTAP pipeline over `pipe`, `VAC1`, and `VSM1` in [`query/composed_olap.go`](../../query/composed_olap.go).
 - WCB radix-partitioned SWAR hash join/agg in [`internal/pipe/radix_hash.go`](../../internal/pipe/radix_hash.go).
+- Vectorized `ASOF JOIN` and monotonic-deque window engine in [`query/asof_window_engine.go`](../../query/asof_window_engine.go) (`ASOFDirection`, `ASOFWindowScratch`).
+- RF3 verbatim `VDR1` replication and Merkle catch-up in [`replication/delta_catchup.go`](../../replication/delta_catchup.go) (`DeltaReplica`).
+- Bulk sorted `COPY` ingest path in [`store/durable/copy_bulk_ingest.go`](../../store/durable/copy_bulk_ingest.go) (`CopyBulkRow`).
 
 Format 0 envelope magics (`SJINL000`, `SJPAGE00`, `SGMIGR00`, `VJOURNAL`,
 `VRED`, `VTXNMRK\x00`, `VTMR`, `VPC2` checkpoint, `VSP1`, `VDBCAT\x00\x01`,
