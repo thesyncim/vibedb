@@ -175,10 +175,7 @@ func (runtime *Runtime) serveClusterNotifyConnection(
 		runtime.config.Authorization.Check(binding.Identity.Node, serviceauthz.CapabilityTopology) != serviceauthz.DecisionAllow {
 		return errFrontendParticipantAuth
 	}
-	runtime.controlRosterMu.RLock()
-	_, inRoster := runtime.controlRoster[binding.Identity.Node]
-	runtime.controlRosterMu.RUnlock()
-	if !inRoster {
+	if !runtime.hasControlRosterNode(binding.Identity.Node) {
 		return errFrontendParticipantAuth
 	}
 	if runtime.serviceDirectory != nil {
