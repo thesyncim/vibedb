@@ -1,9 +1,11 @@
 package storeio
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/binary"
 	"slices"
+	"sync/atomic"
 )
 
 const (
@@ -367,6 +369,10 @@ func (d *fsstDecoder) decodedLen(src []byte) int {
 // Uses SIMD escape-byte scanning to run branchless 8-byte stores across
 // escape-free runs of codes.
 func (d *fsstDecoder) decode(dst, src []byte) []byte {
+	return fsstDecodeWithTables(dst, src, &d.syms, &d.lens)
+}
+
+func fsstDecodeWithTables(dst, src []byte, syms *[256]uint64, lens *[256]uint8) []byte {
 	// Pre-grow dst generously (average expansion <= 4x; grow dynamically if needed).
 	pos := len(dst)
 	need := len(src) * 3
@@ -388,8 +394,8 @@ func (d *fsstDecoder) decode(dst, src []byte) []byte {
 					buf = nd[:cap(nd)]
 				}
 				code := src[i]
-				binary.LittleEndian.PutUint64(buf[pos:], d.syms[code])
-				pos += int(d.lens[code])
+				binary.LittleEndian.PutUint64(buf[pos:], syms[code])
+				pos += int(lens[code])
 				i++
 			}
 			if i < len(src) {
@@ -416,11 +422,135 @@ func (d *fsstDecoder) decode(dst, src []byte) []byte {
 			i += 2
 			continue
 		}
-		binary.LittleEndian.PutUint64(buf[pos:], d.syms[code])
-		pos += int(d.lens[code])
+		binary.LittleEndian.PutUint64(buf[pos:], syms[code])
+		pos += int(lens[code])
 		i++
 	}
 	return buf[:pos]
+}
+
+const (
+	fsstDecCacheSlots  = 64   // power of 2
+	fsstDecCacheMaxHdr = 2304 // >= max valid FSST symbol header (1 + 255 + 255*8 = 2296 B)
+)
+
+// fsstCachedDecoder is an immutable, pointer-free (noscan) parsed FSST symbol
+// table shared lock-free across readers. Every lookup verifies exact byte
+// equality against the serialized symbol header, eliminating any possibility
+// of address reuse or hash-collision aliasing.
+type fsstCachedDecoder struct {
+	syms   [256]uint64
+	lens   [256]uint8
+	hdr    [fsstDecCacheMaxHdr]byte
+	hdrLen uint16
+	symCnt uint8
+}
+
+var fsstDecCache [fsstDecCacheSlots]atomic.Pointer[fsstCachedDecoder]
+
+func hashFSSTSymHeader(symHdr []byte, symCnt int) uint64 {
+	n := len(symHdr)
+	h := uint64(n)*0x9e3779b97f4a7c15 ^ uint64(symCnt)*0xff51afd7ed558ccd
+	if n >= 8 {
+		h ^= binary.LittleEndian.Uint64(symHdr[0:]) * 0xc4ceb9fe1a85ec53
+		h ^= binary.LittleEndian.Uint64(symHdr[n/4:]) * 0x9e3779b97f4a7c15
+		h ^= binary.LittleEndian.Uint64(symHdr[n/2:]) * 0xff51afd7ed558ccd
+		h ^= binary.LittleEndian.Uint64(symHdr[(3*n)/4:]) * 0xc4ceb9fe1a85ec53
+		h ^= binary.LittleEndian.Uint64(symHdr[n-8:])
+	} else {
+		h ^= loadUpTo8(symHdr)
+	}
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	return h
+}
+
+// lookupOrCacheFSSTDecoder returns a verified immutable FSST symbol decoder
+// matching body's serialized symbol header, plus parsed row offsets and data.
+// Returns handled=false when the symbol header exceeds fsstDecCacheMaxHdr so
+// callers fall back to the stack-based openStructuralColumnInto path.
+func lookupOrCacheFSSTDecoder(body []byte, rowCount int) (dec *fsstCachedDecoder, offsets rawOffsetIndex, data []byte, handled bool, err error) {
+	if len(body) < 1 {
+		return nil, rawOffsetIndex{}, nil, true, ErrStructuralCorrupt
+	}
+	symCnt := int(body[0])
+	if symCnt > fsstMaxSymbols || len(body) < 1+symCnt {
+		return nil, rawOffsetIndex{}, nil, true, ErrStructuralCorrupt
+	}
+	lens := body[1 : 1+symCnt]
+	totalSymBytes := 0
+	for _, l := range lens {
+		if l == 0 || l > fsstMaxSymLen {
+			return nil, rawOffsetIndex{}, nil, true, ErrStructuralCorrupt
+		}
+		totalSymBytes += int(l)
+	}
+	hdrLen := 1 + symCnt + totalSymBytes
+	if len(body) < hdrLen {
+		return nil, rawOffsetIndex{}, nil, true, ErrStructuralCorrupt
+	}
+	offsets, data, err = parseRawOffsets(body[hdrLen:], rowCount)
+	if err != nil {
+		return nil, rawOffsetIndex{}, nil, true, err
+	}
+	if hdrLen > fsstDecCacheMaxHdr {
+		return nil, rawOffsetIndex{}, nil, false, nil
+	}
+	symHdr := body[:hdrLen]
+	slot := &fsstDecCache[hashFSSTSymHeader(symHdr, symCnt)&(fsstDecCacheSlots-1)]
+	if cached := slot.Load(); cached != nil && int(cached.hdrLen) == hdrLen && bytes.Equal(cached.hdr[:hdrLen], symHdr) {
+		return cached, offsets, data, true, nil
+	}
+	entry := &fsstCachedDecoder{
+		hdrLen: uint16(hdrLen),
+		symCnt: uint8(symCnt),
+	}
+	copy(entry.hdr[:hdrLen], symHdr)
+	symBytes := symHdr[1+symCnt:]
+	for i := range symCnt {
+		l := int(lens[i])
+		entry.lens[i] = uint8(l)
+		if len(symBytes) >= 8 {
+			entry.syms[i] = binary.LittleEndian.Uint64(symBytes)
+		} else {
+			entry.syms[i] = loadUpTo8(symBytes[:l])
+		}
+		symBytes = symBytes[l:]
+	}
+	slot.Store(entry)
+	return entry, offsets, data, true, nil
+}
+
+// appendStructuralFSSTQuotedAdmitted decodes one row of an admitted
+// StructuralFSST column directly into dst wrapped in double quotes using the
+// lock-free content-verified FSST symbol-table cache, avoiding per-row
+// StructuralColumn stack reset and symbol-table reparsing.
+func appendStructuralFSSTQuotedAdmitted(dst, src []byte, row int) (out []byte, handled bool, ok bool) {
+	if len(src) < structuralHdrLen ||
+		src[0] != structuralMagic0 || src[1] != structuralMagic1 ||
+		src[2] != structuralVersion ||
+		StructuralKind(src[3]) != StructuralFSST {
+		return dst, false, false
+	}
+	rowCount := int(binary.LittleEndian.Uint32(src[4:8]))
+	if rowCount > structuralMaxRows || row < 0 || row >= rowCount {
+		return dst, true, false
+	}
+	dec, offsets, data, cachedOK, err := lookupOrCacheFSSTDecoder(src[structuralHdrLen:], rowCount)
+	if !cachedOK {
+		return dst, false, false
+	}
+	if err != nil {
+		return dst, true, false
+	}
+	s, e, err := offsets.rowSpan(row, len(data))
+	if err != nil {
+		return dst, true, false
+	}
+	dst = append(dst, '"')
+	dst = fsstDecodeWithTables(dst, data[s:e], &dec.syms, &dec.lens)
+	return append(dst, '"'), true, true
 }
 
 // --- FSST Encoder & Trainer (bounded 5-generation greedy optimizer) ---
