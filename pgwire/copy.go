@@ -1454,6 +1454,9 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 				return asPGError(err)
 			}
 		}
+		if handled, err := s.executeCopyToStdoutDirect(cmd); handled || err != nil {
+			return err
+		}
 	}
 	var selectSQL string
 	if cmd.query != "" {
