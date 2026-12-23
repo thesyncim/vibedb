@@ -3,8 +3,22 @@ package storeio
 import (
 	"bytes"
 	"fmt"
+	"runtime/debug"
 	"testing"
 )
+
+func compactInPlaceRaceEnabled() bool {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, s := range bi.Settings {
+		if s.Key == "-race" && s.Value == "true" {
+			return true
+		}
+	}
+	return false
+}
 
 func buildInplacePatchFixture(t testing.TB, rows int, multiShape bool) (*CompactPrimaryStripeView, []byte, [][]byte, [16]byte, *UnifiedPrimaryLeafBuilder) {
 	t.Helper()
@@ -511,7 +525,7 @@ func TestTryPatchCompactLeafInPlaceScalarPatchFastPath(t *testing.T) {
 	}
 
 	// Warm 0 B/op, 0 allocs/op gate on ScalarPatch fast path (non-race: -race instruments sync.Pool).
-	if !vjw2RaceEnabled() {
+	if !compactInPlaceRaceEnabled() {
 		if allocs := testing.AllocsPerRun(50, func() {
 			_, _, ok, err := TryPatchCompactLeafInPlaceReplacements(dstFast, hdr, &view, repsFast, builder)
 			if err != nil || !ok {
