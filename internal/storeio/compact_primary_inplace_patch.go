@@ -1,0 +1,348 @@
+package storeio
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"math"
+)
+
+type inplaceColumnWrite struct {
+	dataOff int   // byte offset of packed bit-array relative to page payload start
+	bitOff  int   // bit offset within page[PageHeaderSize+dataOff:]
+	width   uint8 // bit width (> 0)
+	value   uint64
+}
+
+// TryPatchCompactLeafInPlace patches pure same-shape inline updates directly
+// into a copy of stripe.page when every modified column value fits inside its
+// existing fixed-width FOR, Date, or Dictionary bit-slot without widening,
+// adding dictionary entries, changing shapes, inserting, deleting, or touching
+// overflow rows. On success it updates the page header generation, recomputes
+// the page CRC32C trailer, and returns the patched page slice and row count
+// with zero full-leaf decode or retraining.
+//
+// Any ineligible change (insert, delete, overflow, shape change, bit-width
+// overflow, missing dictionary entry, stamped/union stripe, duplicate/unsorted
+// key, or invalid metadata) fails closed and returns (nil, 0, false, nil) so
+// callers fall back cleanly to PatchCompactPrimaryStripeReplacements or
+// MergeCompactPrimaryStripe without mutating dst.
+func TryPatchCompactLeafInPlace(
+	dst []byte,
+	header CommonPrimaryLeafHeader,
+	stripe *CompactPrimaryStripeView,
+	changes []CompactPrimaryChange,
+	builder *UnifiedPrimaryLeafBuilder,
+) (page []byte, rows int, ok bool, err error) {
+	if stripe == nil || builder == nil || stripe.hasUnion || stripe.stamped ||
+		len(stripe.page) < PageHeaderSize+PageTrailerSize ||
+		len(dst) < len(stripe.page) || len(changes) == 0 ||
+		header.Generation < stripe.header.Generation ||
+		header.Generation >= uint64(1)<<48 ||
+		commonPrimaryLeafOverlaps(dst[:len(stripe.page)], stripe.page) {
+		return nil, 0, false, nil
+	}
+	if header.StoreID != ([16]byte{}) && header.StoreID != stripe.header.StoreID {
+		return nil, 0, false, nil
+	}
+	// Pre-validate every change and collect bit-slot writes before touching dst.
+	var writeStack [64]inplaceColumnWrite
+	writes := writeStack[:0]
+	var valueBuf [256]byte
+	payloadLen := len(stripe.payload)
+
+	for i := range changes {
+		change := &changes[i]
+		if change.Remove || change.Value.IsOverflow() ||
+			len(change.Key) == 0 || len(change.Value.Inline) == 0 {
+			return nil, 0, false, nil
+		}
+		if i != 0 && bytes.Compare(changes[i-1].Key, change.Key) >= 0 {
+			return nil, 0, false, nil
+		}
+		rank, found := stripe.FindKey(change.Key)
+		if !found || stripe.IsOverflow(rank) {
+			return nil, 0, false, nil
+		}
+		var shape, ordinal int
+		if stripe.shapeCount == 1 {
+			shape = 0
+			ordinal = rank
+		} else {
+			shape = stripe.rowShape(rank)
+			ordinal = stripe.shapeOrdinal(rank, shape)
+		}
+		entry, entryOK := stripe.shapeEntry(shape)
+		if !entryOK || ordinal < 0 || ordinal >= entry.rows {
+			return nil, 0, false, nil
+		}
+		canonical, canonOK, canonErr := builder.canonicalSpanIndex(change.Value.Inline)
+		if canonErr != nil {
+			return nil, 0, false, canonErr
+		}
+		if !canonOK {
+			return nil, 0, false, nil
+		}
+		spans := canonical.spans
+		if len(spans) != entry.template.holes {
+			return nil, 0, false, nil
+		}
+		shapeOff := 0
+		if shape != 0 {
+			shapeOff = int(binary.LittleEndian.Uint32(stripe.shapeDir[(shape-1)*4:]))
+		}
+		if shapeOff < 0 || shapeOff+compactPrimaryShapeHeader > len(stripe.shapeData) {
+			return nil, 0, false, nil
+		}
+		templateBytes := int(binary.LittleEndian.Uint32(stripe.shapeData[shapeOff+8:]))
+		streamBaseOff := stripe.shapeStart + shapeOff + compactPrimaryShapeHeader + templateBytes
+
+		previousCanonical, previousStatic := uint32(0), uint32(0)
+		streamRaw := entry.streamRaw
+		holeStreamOff := 0
+		for hole := 0; hole < entry.template.holes; hole++ {
+			staticEnd := binary.LittleEndian.Uint32(entry.template.ends[hole*4:])
+			span := spans[hole]
+			if staticEnd < previousStatic || span.Start < previousCanonical ||
+				span.End < span.Start || int(staticEnd) > len(entry.template.static) ||
+				int(span.End) > len(canonical.canonical) ||
+				!bytes.Equal(
+					entry.template.static[previousStatic:staticEnd],
+					canonical.canonical[previousCanonical:span.Start],
+				) {
+				return nil, 0, false, nil
+			}
+			stream, admitted := admittedCompactStreamWithDict(streamRaw, stripe.dict)
+			if !admitted {
+				return nil, 0, false, nil
+			}
+			if !stream.matchesShapeRows(entry.rows, stripe.rows) {
+				return nil, 0, false, nil
+			}
+			coord := ordinal
+			if stripe.shapeCount != 1 {
+				coord = stream.shapeCoordinate(rank, ordinal)
+			}
+			newValue := canonical.canonical[span.Start:span.End]
+			streamDataOff := streamBaseOff + holeStreamOff +
+				compactStreamHeader + 2*stream.dictCount + len(stream.dictData)
+			if streamDataOff < 0 || streamDataOff+len(stream.data) > payloadLen {
+				return nil, 0, false, nil
+			}
+
+			w, needsWrite, canPatch := computeInplaceColumnWrite(
+				&stream, streamDataOff, coord, newValue, valueBuf[:0],
+			)
+			if !canPatch {
+				return nil, 0, false, nil
+			}
+			if needsWrite {
+				writes = append(writes, w)
+			}
+			holeStreamOff += stream.encoded
+			streamRaw = streamRaw[stream.encoded:]
+			previousCanonical = span.End
+			previousStatic = staticEnd
+		}
+		lastStatic := binary.LittleEndian.Uint32(entry.template.ends[entry.template.holes*4:])
+		if lastStatic < previousStatic || int(lastStatic) != len(entry.template.static) ||
+			int(previousCanonical) > len(canonical.canonical) ||
+			!bytes.Equal(
+				entry.template.static[previousStatic:lastStatic],
+				canonical.canonical[previousCanonical:],
+			) {
+			return nil, 0, false, nil
+		}
+	}
+
+	page = dst[:len(stripe.page)]
+	copy(page, stripe.page)
+	binary.LittleEndian.PutUint64(page[24:32], header.Generation)
+	payload := page[PageHeaderSize : PageHeaderSize+payloadLen]
+	for i := range writes {
+		w := writes[i]
+		compactOverwriteBits(payload[w.dataOff:], w.bitOff, int(w.width), w.value)
+	}
+	if _, err := sealPage(page, false); err != nil {
+		return nil, 0, false, fmt.Errorf("%w: inplace compact patch seal: %v", ErrInvalidWrite, err)
+	}
+	return page, stripe.rows, true, nil
+}
+
+// compactOverwriteBits clears the existing width-bit field at bit before
+// writing value (unlike compactPutBits, which assumes zero-initialized memory).
+func compactOverwriteBits(dst []byte, bit, width int, value uint64) {
+	if width <= 0 {
+		return
+	}
+	byteAt := bit >> 3
+	shift := uint(bit & 7)
+	val := value
+	rem := width
+	for rem > 0 {
+		bitsHere := min(8-int(shift), rem)
+		byteMask := byte(((uint16(1) << uint(bitsHere)) - 1) << shift)
+		dst[byteAt] = (dst[byteAt] &^ byteMask) | ((byte(val) << shift) & byteMask)
+		val >>= uint(bitsHere)
+		rem -= bitsHere
+		byteAt++
+		shift = 0
+	}
+}
+
+func computeInplaceColumnWrite(
+	stream *compactStreamView,
+	streamDataOff int,
+	coord int,
+	newValue []byte,
+	scratch []byte,
+) (write inplaceColumnWrite, needsWrite bool, ok bool) {
+	if coord < 0 || coord >= stream.count {
+		return inplaceColumnWrite{}, false, false
+	}
+	width := int(stream.width)
+	switch stream.kind {
+	case compactStreamFOR:
+		if len(stream.data) < 8 || width > 64 {
+			return inplaceColumnWrite{}, false, false
+		}
+		val, valid := CanonicalIntValue(newValue)
+		if !valid {
+			return inplaceColumnWrite{}, false, false
+		}
+		lo := int64(binary.LittleEndian.Uint64(stream.data))
+		if val < lo {
+			return inplaceColumnWrite{}, false, false
+		}
+		delta := uint64(val) - uint64(lo)
+		var maxDelta uint64
+		if width > 0 {
+			maxDelta = ^uint64(0) >> (64 - uint(width))
+		}
+		if delta > maxDelta {
+			return inplaceColumnWrite{}, false, false
+		}
+		if width == 0 {
+			return inplaceColumnWrite{}, false, true
+		}
+		bitOff := coord * width
+		if (bitOff+width+7)/8 > len(stream.data)-8 {
+			return inplaceColumnWrite{}, false, false
+		}
+		if compactReadBits(stream.data[8:], bitOff, width) == delta {
+			return inplaceColumnWrite{}, false, true
+		}
+		return inplaceColumnWrite{
+			dataOff: streamDataOff + 8,
+			bitOff:  bitOff,
+			width:   uint8(width),
+			value:   delta,
+		}, true, true
+
+	case compactStreamDate:
+		if len(stream.data) < 4 || width > 32 {
+			return inplaceColumnWrite{}, false, false
+		}
+		ordinal, valid := compactDateOrdinal(newValue)
+		if !valid {
+			return inplaceColumnWrite{}, false, false
+		}
+		lo := int32(binary.LittleEndian.Uint32(stream.data))
+		if ordinal < lo {
+			return inplaceColumnWrite{}, false, false
+		}
+		delta := uint64(uint32(ordinal) - uint32(lo))
+		var maxDelta uint64
+		if width > 0 {
+			maxDelta = uint64(math.MaxUint32) >> (32 - uint(width))
+		}
+		if delta > maxDelta {
+			return inplaceColumnWrite{}, false, false
+		}
+		if width == 0 {
+			return inplaceColumnWrite{}, false, true
+		}
+		bitOff := coord * width
+		if (bitOff+width+7)/8 > len(stream.data)-4 {
+			return inplaceColumnWrite{}, false, false
+		}
+		if compactReadBits(stream.data[4:], bitOff, width) == delta {
+			return inplaceColumnWrite{}, false, true
+		}
+		return inplaceColumnWrite{
+			dataOff: streamDataOff + 4,
+			bitOff:  bitOff,
+			width:   uint8(width),
+			value:   delta,
+		}, true, true
+
+	case compactStreamDictionary:
+		if stream.dictCount <= 0 {
+			return inplaceColumnWrite{}, false, false
+		}
+		if width == 0 {
+			entry, valid := stream.dictionaryEntry(0)
+			return inplaceColumnWrite{}, false, valid && bytes.Equal(entry, newValue)
+		}
+		id, found := findCompactDictionaryID(stream, newValue)
+		if !found {
+			return inplaceColumnWrite{}, false, false
+		}
+		bitOff := coord * width
+		if (bitOff+width+7)/8 > len(stream.data) {
+			return inplaceColumnWrite{}, false, false
+		}
+		if compactReadBits(stream.data, bitOff, width) == uint64(id) {
+			return inplaceColumnWrite{}, false, true
+		}
+		return inplaceColumnWrite{
+			dataOff: streamDataOff,
+			bitOff:  bitOff,
+			width:   uint8(width),
+			value:   uint64(id),
+		}, true, true
+
+	default:
+		// RankAffine, PrefixInt, Delta, DeltaPack, Front, Alphabet, Structural,
+		// DictFSST: accept cleanly when the row's stored value is unchanged.
+		oldVal, valid := stream.appendValue(scratch[:0], coord)
+		if !valid || !bytes.Equal(oldVal, newValue) {
+			return inplaceColumnWrite{}, false, false
+		}
+		return inplaceColumnWrite{}, false, true
+	}
+}
+
+func findCompactDictionaryID(stream *compactStreamView, needle []byte) (int, bool) {
+	n := stream.dictCount
+	if n <= 16 {
+		for id := 0; id < n; id++ {
+			entry, ok := stream.dictionaryEntry(id)
+			if !ok {
+				return 0, false
+			}
+			if bytes.Equal(entry, needle) {
+				return id, true
+			}
+		}
+		return 0, false
+	}
+	lo, hi := 0, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		entry, ok := stream.dictionaryEntry(mid)
+		if !ok {
+			return 0, false
+		}
+		cmp := bytes.Compare(entry, needle)
+		if cmp == 0 {
+			return mid, true
+		}
+		if cmp < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return 0, false
+}

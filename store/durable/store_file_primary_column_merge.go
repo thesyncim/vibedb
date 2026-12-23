@@ -93,6 +93,27 @@ func (c *Table) mergePrimaryBatchColumns(
 	}
 	leaf.finalLen = leaf.initialLen + leaf.docDelta
 	leaf.frameGen = baseGen + 1
+	// Patch only modified fixed-width bit-slots in place when every change is a
+	// pure same-shape update that fits existing column bit widths (including
+	// absorbed waiting rows and >1/8 leaf update ratios).
+	if leaf.docDelta == 0 && len(c.batchPrimaryChanges) != 0 {
+		image, rows, patched, err := storeio.TryPatchCompactLeafInPlace(
+			c.primaryLeafScratch,
+			storeio.CommonPrimaryLeafHeader{
+				StoreID: c.storeID, Generation: leaf.frameGen, Bucket: leaf.resident.Bucket,
+			},
+			stripe, c.batchPrimaryChanges, c.primaryUnifiedBuilder,
+		)
+		c.primaryCompactColumnPatchAttempts.Add(1)
+		if err != nil {
+			return nil, err
+		}
+		if patched && rows == leaf.finalLen {
+			c.primaryCompactColumnPatches.Add(1)
+			c.keepPrimaryBatchLeafImage(leaf, stripe, image, nil)
+			return nil, nil
+		}
+	}
 	// A few updates that each change one value rewrite only those columns.
 	if !absorbs && len(c.batchPrimaryReplacements) == leaf.applied && leaf.applied <= stripe.Len()/8 {
 		image, patched, err := stripe.PatchCompactPrimaryStripeReplacements(
@@ -163,6 +184,13 @@ func (c *Table) foldPrimaryColumns(
 		return image, stripe.Len(), nil, err == nil, err
 	}
 	header.Generation = generation
+	if patched, rows, ok, patchErr := storeio.TryPatchCompactLeafInPlace(
+		c.primaryLeafScratch, header, stripe, c.batchPrimaryChanges, c.primaryUnifiedBuilder,
+	); patchErr != nil {
+		return nil, 0, nil, false, patchErr
+	} else if ok {
+		return patched, rows, nil, true, nil
+	}
 	image, rows, err = storeio.MergeCompactPrimaryStripe(
 		c.primaryLeafScratch, header, stripe, c.batchPrimaryChanges, storeio.CompactPrimaryStripeMaxRows, c.primaryUnifiedBuilder,
 	)
