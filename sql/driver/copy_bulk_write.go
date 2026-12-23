@@ -80,9 +80,6 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 
 	w.prevKey = w.prevKey[:0]
 	w.batchAsc = true
-	if w.seenLocal != nil {
-		clear(w.seenLocal)
-	}
 	pending := w.state.writes.pending
 	snap := w.state.snapshot
 
@@ -211,45 +208,33 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 		w.keyBuf = kb
 
 		// Check duplicates against prior batches in this transaction.
-		// Keys strictly above w.maxKey cannot collide with any prior batch.
-		if !w.hasMaxKey || bytes.Compare(kb, w.maxKey) <= 0 {
-			if w.hasMaxKey {
+		// Keys outside [w.minKey, w.maxKey] cannot collide with any prior batch
+		// (handles both monotonic ascending and rotated bulk COPY streams).
+		if w.hasMaxKey {
+			cmpMax := bytes.Compare(kb, w.maxKey)
+			if cmpMax <= 0 {
 				w.allAscending = false
-			}
-			if w.state.writes.spill != nil {
-				if _, ok := w.state.writes.spill.get(byteview.String(kb)); ok {
-					return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(kb))
-				}
-			} else if _, exists := pending[byteview.String(kb)]; exists {
-				return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(kb))
-			}
-		}
-		// Check intra-batch duplicates (O(1) zero-alloc while sorted ascending).
-		if r > 0 {
-			if w.batchAsc {
-				cmp := bytes.Compare(w.prevKey, kb)
-				if cmp == 0 {
-					return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(kb))
-				}
-				if cmp > 0 {
-					w.batchAsc = false
-					w.allAscending = false
-					if w.seenLocal == nil {
-						w.seenLocal = make(map[string]struct{}, rows)
-					}
-					for prev := range r {
-						w.seenLocal[string(keyArena[keyOffs[prev]:keyOffs[prev+1]])] = struct{}{}
-					}
-					if _, dup := w.seenLocal[byteview.String(kb)]; dup {
+				if bytes.Compare(kb, w.minKey) >= 0 {
+					if w.state.writes.spill != nil {
+						if _, ok := w.state.writes.spill.get(byteview.String(kb)); ok {
+							return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(kb))
+						}
+					} else if _, exists := pending[byteview.String(kb)]; exists {
 						return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(kb))
 					}
-					w.seenLocal[string(kb)] = struct{}{}
 				}
-			} else {
-				if _, dup := w.seenLocal[byteview.String(kb)]; dup {
-					return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(kb))
-				}
-				w.seenLocal[string(kb)] = struct{}{}
+			}
+		}
+		// Check intra-batch monotonicity; if out of order, verify intra-batch
+		// uniqueness once after encoding via zero-map sort of w.orderIdx.
+		if r > 0 && w.batchAsc {
+			cmp := bytes.Compare(w.prevKey, kb)
+			if cmp == 0 {
+				return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(kb))
+			}
+			if cmp > 0 {
+				w.batchAsc = false
+				w.allAscending = false
 			}
 		}
 		if w.batchAsc {
@@ -273,11 +258,40 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 
 	w.keyOffs = keyOffs
 	w.docOffs = docOffs
+	// Zero-map intra-batch duplicate detection when keys were not strictly ascending.
+	if !w.batchAsc {
+		idx := w.orderIdx[:0]
+		if cap(idx) < rows {
+			idx = make([]int, rows)
+		} else {
+			idx = idx[:rows]
+		}
+		for r := range rows {
+			idx[r] = r
+		}
+		slices.SortFunc(idx, func(a, b int) int {
+			return bytes.Compare(keyArena[keyOffs[a]:keyOffs[a+1]], keyArena[keyOffs[b]:keyOffs[b+1]])
+		})
+		for i := 1; i < rows; i++ {
+			ka := keyArena[keyOffs[idx[i-1]]:keyOffs[idx[i-1]+1]]
+			kb := keyArena[keyOffs[idx[i]]:keyOffs[idx[i]+1]]
+			if bytes.Equal(ka, kb) {
+				w.orderIdx = idx
+				return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(kb))
+			}
+		}
+		w.orderIdx = idx
+	}
 	for r := range rows {
 		kb := keyArena[keyOffs[r]:keyOffs[r+1]]
-		if !w.hasMaxKey || bytes.Compare(kb, w.maxKey) > 0 {
+		if !w.hasMaxKey {
+			w.minKey = append(w.minKey[:0], kb...)
 			w.maxKey = append(w.maxKey[:0], kb...)
 			w.hasMaxKey = true
+		} else if bytes.Compare(kb, w.minKey) < 0 {
+			w.minKey = append(w.minKey[:0], kb...)
+		} else if bytes.Compare(kb, w.maxKey) > 0 {
+			w.maxKey = append(w.maxKey[:0], kb...)
 		}
 	}
 	if w.state.writes.spill == nil {
@@ -440,11 +454,12 @@ func (w *CopyBulkWriter) Close() {
 		return
 	}
 	w.closed = true
-	w.seenLocal = nil
+	w.orderIdx = nil
 	w.docBuf = nil
 	w.keyBuf = nil
 	w.valBuf = nil
 	w.prevKey = nil
+	w.minKey = nil
 	w.maxKey = nil
 	w.hasMaxKey = false
 	w.keyOffs = nil

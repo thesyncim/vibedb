@@ -76,10 +76,11 @@ type CopyBulkWriter struct {
 	valBuf       []byte
 	numBuf       [64]byte
 	prevKey      []byte
+	minKey       []byte
 	maxKey       []byte
 	hasMaxKey    bool
 	allAscending bool
-	seenLocal    map[string]struct{}
+	orderIdx     []int
 	batchAsc     bool
 	keyOffs      []uint32
 	docOffs      []uint32
