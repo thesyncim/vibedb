@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/thesyncim/vibejson/x/byteview"
 
@@ -228,7 +227,7 @@ func (c *conn) snapshotTables(
 			return nil, missingTableDependency(dep.name, dep.pos, c.inActiveTx())
 		}
 		if isVirtualCatalogTable(dep.name) {
-			if strings.HasPrefix(strings.ToLower(dep.name), "pg_catalog.") || c.db == nil {
+			if hasPrefixFoldASCII(dep.name, "pg_catalog.") || c.db == nil {
 				virtualDeps = append(virtualDeps, dep.name)
 				continue
 			}
