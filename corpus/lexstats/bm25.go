@@ -151,6 +151,17 @@ func BM25Batch(tfs, docLens []uint32, idf, avgDocLen, k1, b float64, dst []float
 		clear(out)
 		return out
 	}
+	bm25BatchImpl(tfs[:n], docLens[:n], idf, avgDocLen, k1, b, out)
+	return out
+}
+
+func bm25BatchScalar(tfs, docLens []uint32, idf, avgDocLen, k1, b float64, out []float64) {
+	n := len(out)
+	if n == 0 {
+		return
+	}
+	tfs = tfs[:n]
+	docLens = docLens[:n]
 	oneMinusB := 1 - b
 	k1p1 := k1 + 1
 	for i := 0; i < n; i++ {
@@ -169,7 +180,6 @@ func BM25Batch(tfs, docLens []uint32, idf, avgDocLen, k1, b float64, dst []float
 		}
 		out[i] = res
 	}
-	return out
 }
 
 // BM25PlusBatch evaluates BM25+ over parallel (tfs, docLens) slices into dst,
@@ -195,6 +205,17 @@ func BM25PlusBatch(tfs, docLens []uint32, idf, avgDocLen, k1, b, deltaParam floa
 		clear(out)
 		return out
 	}
+	bm25PlusBatchImpl(tfs[:n], docLens[:n], idf, avgDocLen, k1, b, deltaParam, out)
+	return out
+}
+
+func bm25PlusBatchScalar(tfs, docLens []uint32, idf, avgDocLen, k1, b, deltaParam float64, out []float64) {
+	n := len(out)
+	if n == 0 {
+		return
+	}
+	tfs = tfs[:n]
+	docLens = docLens[:n]
 	oneMinusB := 1 - b
 	k1p1 := k1 + 1
 	for i := 0; i < n; i++ {
@@ -213,7 +234,6 @@ func BM25PlusBatch(tfs, docLens []uint32, idf, avgDocLen, k1, b, deltaParam floa
 		}
 		out[i] = res
 	}
-	return out
 }
 
 // bm25ScaledTermFactor computes f*(k1+1)/(f+k1*norm) in a scaled form that
