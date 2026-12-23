@@ -82,7 +82,7 @@ type verifyIndexCheck struct {
 	state   []verifyIndexState
 	// live is the posting live map derived from the walked rows exactly as
 	// derivePrimaryLiveFromRouter derives it at Open: tile -> chunk-0 bits.
-	live   map[uint32]uint64
+	live   u32MaskTable
 	routes map[storeio.BucketID]storeio.SegmentedTabletRouterRoute
 	// unverifiable buckets had a row whose term could not be derived; their
 	// digests are not compared.
@@ -141,7 +141,6 @@ func newVerifyIndexCheck(w *verifyWalker) *verifyIndexCheck {
 	check := &verifyIndexCheck{
 		indexes:          compiled,
 		state:            make([]verifyIndexState, len(compiled)),
-		live:             make(map[uint32]uint64),
 		routes:           make(map[storeio.BucketID]storeio.SegmentedTabletRouterRoute),
 		unverifiable:     make(map[storeio.BucketID]struct{}),
 		maxDocumentBytes: uint64(w.root.MaxDocumentBytes),
@@ -329,7 +328,7 @@ func (x *verifyIndexCheck) observeLeaf(
 	}
 	for quadrant, mask := range bucketLive {
 		if mask != 0 {
-			x.live[uint32(route.Bucket)<<2|uint32(quadrant)] = mask
+			x.live.set(uint32(route.Bucket)<<2|uint32(quadrant), mask)
 		}
 	}
 }
@@ -350,7 +349,7 @@ func (x *verifyIndexCheck) unverifiableRow(
 // liveLookup is the admission lookup OpenIndexTermLeaf checks postings against
 // in place of an all-ones mask. Only chunk 0 is ever populated.
 func (x *verifyIndexCheck) liveLookup(tile uint32) *[storeio.TermPostingTileChunks]uint64 {
-	mask, ok := x.live[tile]
+	mask, ok := x.live.get(tile)
 	if !ok {
 		return nil
 	}
@@ -366,7 +365,7 @@ func (x *verifyIndexCheck) isLive(tile uint32, chunk uint8, bit uint8) bool {
 	if chunk != 0 {
 		return false
 	}
-	mask, ok := x.live[tile]
+	mask, ok := x.live.get(tile)
 	return ok && mask&(uint64(1)<<bit) != 0
 }
 

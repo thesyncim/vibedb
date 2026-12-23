@@ -371,30 +371,18 @@ func (s *Snapshot) FilterIntegerExtrema(
 	}, nil
 }
 
-// fieldProbeKey identifies one (leaf epoch, template) resolution. Pages are
-// immutable per (LogicalID, Generation) — the page cache's own identity — so
-// a cached hole ordinal can never go stale within a table; a rewritten
-// leaf arrives under a new generation and misses.
-type fieldProbeKey struct {
-	generation uint64
-	logicalID  uint64
-	template   uint8
-}
-
 // FieldProbe reads one field's canonical spelling from documents by key
 // without copying or parsing the rest of the document. A probe is
 // single-consumer, bound to one
-// table, and reusable across snapshots; per-(leaf, template) hole
-// resolutions are cached, so a warmed probe allocates nothing.
+// table, and reusable across snapshots.
 type FieldProbe struct {
 	resolver storeio.UnifiedHoleResolver
-	cache    map[fieldProbeKey]int16
 	doc      []byte
 }
 
 // NewFieldProbe builds a probe for a "/a/b" field path.
 func NewFieldProbe(path string) (*FieldProbe, error) {
-	p := &FieldProbe{cache: make(map[fieldProbeKey]int16, 64)}
+	p := &FieldProbe{}
 	if err := p.resolver.SetPath([]byte(path)); err != nil {
 		return nil, err
 	}
