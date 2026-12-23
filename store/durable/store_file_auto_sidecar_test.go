@@ -63,8 +63,24 @@ func TestAutoSidecarLifecycleAndFailClosed(t *testing.T) {
 		t.Fatal("small table unexpectedly attached AutoSidecarBundle")
 	}
 
-	// 2. Grow past AutoSidecarMinRows (4096 rows): Flush schedules async debounced refresh.
+	// 2. Grow past AutoSidecarMinRows (4096 rows): unpromoted pure-OLTP table
+	// must NOT spawn a background worker or create a .vsb1 sidecar on Flush.
 	seedAutoSidecarTable(t, tbl, 4096)
+	if err := tbl.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if tbl.isOLAPActive() {
+		t.Fatal("unpromoted OLTP table must stay OLAP-inactive after Flush")
+	}
+	if _, ok := autoSidecarWorkers.Load(tbl); ok {
+		t.Fatal("unpromoted OLTP table unexpectedly allocated autoSidecarWorker")
+	}
+	if _, err := os.Stat(sidePath); !os.IsNotExist(err) {
+		t.Fatalf("unpromoted OLTP table unexpectedly created sidecar: err=%v", err)
+	}
+
+	// 2b. Promote to OLAP: Flush now schedules async debounced refresh.
+	tbl.PromoteOLAP()
 	if err := tbl.Flush(); err != nil {
 		t.Fatal(err)
 	}
@@ -246,6 +262,7 @@ func TestAutoSidecarAsyncCoalescingAndNoLeak(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedAutoSidecarTable(t, tbl, 2048)
+	tbl.PromoteOLAP()
 
 	// Burst of back-to-back Flush calls must stay non-blocking and coalesce into
 	// a single background worker goroutine with zero leaks after Close.
@@ -296,9 +313,11 @@ func BenchmarkAutoSidecarReopen(b *testing.B) {
 		b.Fatal(err)
 	}
 	seedAutoSidecarTable(b, tbl, 8192)
+	tbl.PromoteOLAP()
 	if err := tbl.Flush(); err != nil {
 		b.Fatal(err)
 	}
+	tbl.waitAutoSidecarIdle()
 	_ = tbl.Close()
 	_ = f.Close()
 

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -45,6 +46,7 @@ var (
 // critical path on a full-corpus .vsb1 rebuild.
 type autoSidecarWorker struct {
 	mu          sync.Mutex
+	olapActive  atomic.Bool
 	started     bool
 	closing     bool
 	flushOnStop bool
@@ -64,6 +66,75 @@ func getOrCreateAutoSidecarWorker(c *Table) *autoSidecarWorker {
 	w.idle = sync.NewCond(&w.mu)
 	actual, _ := autoSidecarWorkers.LoadOrStore(c, w)
 	return actual.(*autoSidecarWorker)
+}
+
+func (c *Table) isOLAPActive() bool {
+	if c == nil {
+		return false
+	}
+	v, ok := autoSidecarWorkers.Load(c)
+	if !ok {
+		return false
+	}
+	return v.(*autoSidecarWorker).olapActive.Load()
+}
+
+// PromoteOLAP marks c as an analytical table so subsequent Flush/Checkpoint
+// cycles keep its persisted VSB1 sidecar bundle fresh in the background.
+// Pure OLTP KV tables never call PromoteOLAP and pay zero sidecar overhead.
+func (c *Table) PromoteOLAP() {
+	if c == nil || c.isColumnar() {
+		return
+	}
+	getOrCreateAutoSidecarWorker(c).olapActive.Store(true)
+}
+
+// PromoteOLAP marks s's backing table as an analytical table.
+func (s *Snapshot) PromoteOLAP() {
+	if s == nil || s.collection == nil {
+		return
+	}
+	s.collection.PromoteOLAP()
+}
+
+// PromoteAndRefreshAutoSidecar promotes c to OLAP mode and schedules a
+// coalesced background VSB1 refresh if c does not already have a matching
+// sidecar attached.
+func (c *Table) PromoteAndRefreshAutoSidecar() {
+	if c == nil || c.isColumnar() {
+		return
+	}
+	w := getOrCreateAutoSidecarWorker(c)
+	first := !w.olapActive.Swap(true)
+	if !first && c.autoSidecar.Load() != nil {
+		return
+	}
+	if c.primaryUnifiedOverlay != nil && c.primaryUnifiedOverlay.hasPending() {
+		return
+	}
+	w.trigger(c)
+}
+
+// PromoteAndRefreshAutoSidecar promotes s's backing table to OLAP mode and
+// schedules a background VSB1 refresh when no matching sidecar is attached.
+func (s *Snapshot) PromoteAndRefreshAutoSidecar() {
+	if s == nil || s.collection == nil {
+		return
+	}
+	c := s.collection
+	if c.isColumnar() {
+		return
+	}
+	w := getOrCreateAutoSidecarWorker(c)
+	if w.olapActive.Swap(true) {
+		if cur := c.autoSidecar.Load(); cur != nil && cur.MatchesSnapshot(s) {
+			return
+		}
+	}
+	if c.primaryUnifiedOverlay != nil && c.primaryUnifiedOverlay.hasPending() {
+		return
+	}
+	w.trigger(c)
 }
 
 func (w *autoSidecarWorker) trigger(c *Table) {
@@ -412,6 +483,9 @@ func (c *Table) tryLoadAutoSidecar() {
 	if _, err := os.Stat(path); err != nil {
 		return
 	}
+	// An existing sidecar file marks this table as OLAP-promoted so even a
+	// stale or corrupt .vsb1 heals automatically on the next Flush/Checkpoint.
+	c.PromoteOLAP()
 	if c.primaryUnifiedOverlay != nil && c.primaryUnifiedOverlay.hasPending() {
 		return
 	}
@@ -469,7 +543,7 @@ func (c *Table) closeAutoSidecar() {
 // of c's VSB1 sidecar bundle without blocking Flush or Checkpoint on the write
 // critical path.
 func (c *Table) maybeRefreshAutoSidecar() {
-	if c == nil || c.isColumnar() {
+	if c == nil || c.isColumnar() || !c.isOLAPActive() {
 		return
 	}
 	if c.primaryUnifiedOverlay != nil && c.primaryUnifiedOverlay.hasPending() {
@@ -585,6 +659,7 @@ func (c *Table) refreshAutoSidecarWithSnapshotReturn(snap *Snapshot, explicit *S
 	if err != nil {
 		return nil, err
 	}
+	c.PromoteOLAP()
 	c.swapAutoSidecarLocked(mapped)
 	c.autoSidecarLoaded.Store(true)
 	return mapped, nil

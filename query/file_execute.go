@@ -769,10 +769,14 @@ func (p *plan) runFileInto(
 		}
 	}
 	if rangeSource == nil && len(p.joins) == 0 && len(p.marks) == 0 && snapshot.Len() > 0 && e.Options.Cancel == nil {
-		if sb := snapshot.AutoSidecarBundle(); sb != nil && lookupFileBSI(snapshot) == nil {
+		sb := snapshot.AutoSidecarBundle()
+		if sb != nil && lookupFileBSI(snapshot) == nil {
 			if fb := FileBSIBundleFromSidecar(sb); fb != nil {
 				AttachFileBSI(snapshot, fb)
 			}
+		} else if sb == nil && snapshot.Len() >= durable.AutoSidecarMinRows &&
+			((p.singleRow && !p.grouped) || p.grouped || (p.hasLimit && len(p.order) == 1)) {
+			snapshot.PromoteAndRefreshAutoSidecar()
 		}
 		if handled, bsiErr := p.tryRunFileBSI(e, snapshot, stats); handled {
 			return bsiErr
