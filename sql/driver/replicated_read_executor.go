@@ -226,19 +226,19 @@ type replicatedReadReuseSlot struct {
 }
 
 type replicatedReadReuseCache struct {
-	mu           sync.Mutex
-	closed       bool
+	mu             sync.Mutex
+	closed         bool
 	closedAtomic   atomic.Bool
 	retained       int64
 	retainedAtomic atomic.Int64
 	nextGen        atomic.Uint64
-	hits         atomic.Uint64
-	misses       atomic.Uint64
-	evictions    atomic.Uint64
-	slotState    [replicatedReadReuseSlotCount]readReuseSlotState
-	liveGen      [replicatedReadReuseSlotCount]atomic.Uint64
-	liveLease    [replicatedReadReuseSlotCount]atomic.Pointer[ReplicatedReadLease]
-	slots        [replicatedReadReuseSlotCount]replicatedReadReuseSlot
+	hits           atomic.Uint64
+	misses         atomic.Uint64
+	evictions      atomic.Uint64
+	slotState      [replicatedReadReuseSlotCount]readReuseSlotState
+	liveGen        [replicatedReadReuseSlotCount]atomic.Uint64
+	liveLease      [replicatedReadReuseSlotCount]atomic.Pointer[ReplicatedReadLease]
+	slots          [replicatedReadReuseSlotCount]replicatedReadReuseSlot
 }
 
 type replicatedReadReuseStats struct {
