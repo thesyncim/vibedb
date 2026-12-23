@@ -101,7 +101,7 @@ type compactStreamScratch struct {
 	dictionaryTable  []uint32
 	dictionaryStamp  []uint32
 	dictionaryEpoch  uint32
-	dictionarySeed   maphash.Seed
+	dictionarySeed   uint64
 	dictionaryReady  bool
 	noStructural     bool
 	fsstHintView     *CompactPrimaryStripeView
@@ -628,14 +628,39 @@ func (s *compactStreamScratch) resetDictionaryTable(entries int) {
 		}
 	}
 	if !s.dictionaryReady {
-		s.dictionarySeed = maphash.MakeSeed()
+		var h maphash.Hash
+		h.SetSeed(maphash.MakeSeed())
+		s.dictionarySeed = h.Sum64() ^ 0x9e3779b97f4a7c15
 		s.dictionaryReady = true
 	}
 }
 
+func compactDictHash(seed uint64, b []byte) uint64 {
+	n := len(b)
+	h := seed ^ uint64(n)*0x9e3779b97f4a7c15
+	if n <= 8 {
+		h ^= loadUpTo8(b)
+	} else if n <= 16 {
+		h ^= binary.LittleEndian.Uint64(b) * 0xbf58476d1ce4e5b9
+		h ^= binary.LittleEndian.Uint64(b[n-8:]) * 0x94d049bb133111eb
+	} else {
+		i := 0
+		for i+8 <= n {
+			h = (h ^ binary.LittleEndian.Uint64(b[i:])) * 0x9e3779b97f4a7c15
+			h ^= h >> 32
+			i += 8
+		}
+		h ^= binary.LittleEndian.Uint64(b[n-8:])
+	}
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	return h ^ (h >> 31)
+}
+
 func (s *compactStreamScratch) dictionaryFindOrInsert(value []byte, nextID uint32) (uint32, bool) {
 	mask := uint64(len(s.dictionaryTable) - 1)
-	at := maphash.Bytes(s.dictionarySeed, value) & mask
+	at := compactDictHash(s.dictionarySeed, value) & mask
 	for s.dictionaryStamp[at] == s.dictionaryEpoch {
 		id := s.dictionaryTable[at]
 		existing := s.dict[0][id]
@@ -651,7 +676,7 @@ func (s *compactStreamScratch) dictionaryFindOrInsert(value []byte, nextID uint3
 
 func (s *compactStreamScratch) dictionaryInsert(value []byte, id uint32) {
 	mask := uint64(len(s.dictionaryTable) - 1)
-	at := maphash.Bytes(s.dictionarySeed, value) & mask
+	at := compactDictHash(s.dictionarySeed, value) & mask
 	for s.dictionaryStamp[at] == s.dictionaryEpoch {
 		at = (at + 1) & mask
 	}

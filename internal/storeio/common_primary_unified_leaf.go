@@ -554,7 +554,10 @@ func (b *UnifiedPrimaryLeafBuilder) extractRow(i, count int) error {
 	// buildIndex validates raw UTF-8. This check is deliberately adjacent
 	// to that successful admission so the private checker can skip a
 	// second UTF-8 validation pass over each unescaped string.
-	canonicalInput := indexIsCanonicalValidatedTape(index, &b.ws)
+	canonicalInput := b.compact.bulkCanonical
+	if !canonicalInput {
+		canonicalInput = indexIsCanonicalValidatedTape(index, &b.ws)
+	}
 	if err := b.addCompactPrimarySummaryRow(inline); err != nil {
 		return err
 	}

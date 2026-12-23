@@ -117,8 +117,9 @@ type ingestRowSpan struct {
 // reused across steps and calls, so steady-state ingest allocates nothing per
 // row.
 type ingestWorkspace struct {
-	src   IngestSource
-	stats IngestStats
+	src       IngestSource
+	stats     IngestStats
+	canonical bool
 
 	// head is the next unconsumed source row, borrowed from the source.
 	headKey, headValue []byte
@@ -237,7 +238,17 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 			return IngestStats{}, err
 		}
 	}
-	defer func() { ws.src = nil }()
+	defer func() {
+		ws.src = nil
+		if c.primaryUnifiedBuilder != nil {
+			c.primaryUnifiedBuilder.SetBulkFSSTHints(false)
+			c.primaryUnifiedBuilder.SetBulkCanonical(false)
+		}
+	}()
+	if c.primaryUnifiedBuilder != nil {
+		c.primaryUnifiedBuilder.SetBulkFSSTHints(true)
+		c.primaryUnifiedBuilder.SetBulkCanonical(ws.canonical)
+	}
 	if err := c.ingestAdvance(ws, true); err != nil {
 		return ws.stats, err
 	}
@@ -324,6 +335,11 @@ func (c *Table) ingestRestore(ws *ingestWorkspace) error {
 
 func (ws *ingestWorkspace) reset(src IngestSource) {
 	ws.src, ws.stats = src, IngestStats{}
+	if cs, ok := src.(interface{ PrevalidatedCanonical() bool }); ok {
+		ws.canonical = cs.PrevalidatedCanonical()
+	} else {
+		ws.canonical = false
+	}
 	ws.headOK, ws.srcDone = false, false
 	ws.lastKey = ws.lastKey[:0]
 	ws.spans, ws.arena = ws.spans[:0], ws.arena[:0]
@@ -362,7 +378,7 @@ func (c *Table) ingestAdvance(ws *ingestWorkspace, count bool) error {
 		if len(value) == 0 || len(value) > c.options.MaxDocumentBytes {
 			return ErrDocumentTooLarge
 		}
-		if !c.options.OpaqueValues {
+		if !c.options.OpaqueValues && !ws.canonical {
 			if err := c.validatePrimarySchema(value); err != nil {
 				return err
 			}
@@ -912,7 +928,23 @@ func (ws *ingestWorkspace) freeLocal() (uint16, bool) {
 // the page.
 func (c *Table) ingestEncode(ws *ingestWorkspace, bucket storeio.BucketID, rows []storeio.CommonPrimaryLeafRecord) (storeio.PageRef, error) {
 	if ws.payload != nil && len(rows) == ws.payloadRows {
-		image, err := storeio.EncodeCompactPrimaryStripeImage(c.primaryLeafScratch,
+		need := storeio.PageHeaderSize + len(ws.payload) + storeio.PageTrailerSize
+		extent := storeio.CompactPrimaryStripeExtentClass(need)
+		if extent > storeio.CommonPrimaryLeafMaxExtentBytes {
+			ws.payload = nil
+			return storeio.PageRef{}, storeio.ErrCommonPrimaryLeafFull
+		}
+		logicalID, ok := storeio.CommonPrimaryLeafLogicalID(bucket)
+		if !ok {
+			ws.payload = nil
+			return storeio.PageRef{}, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		page, err := ws.tx.Allocate(storeio.PagePrimaryLeaf, uint32(extent), logicalID)
+		if err != nil {
+			ws.payload = nil
+			return storeio.PageRef{}, err
+		}
+		image, err := storeio.EncodeCompactPrimaryStripeImage(page.Bytes(),
 			storeio.CommonPrimaryLeafHeader{StoreID: c.storeID, Generation: ws.generation, Bucket: bucket},
 			ws.payload)
 		ws.payload = nil
@@ -925,15 +957,6 @@ func (c *Table) ingestEncode(ws *ingestWorkspace, bucket storeio.BucketID, rows 
 		}); err != nil {
 			return storeio.PageRef{}, err
 		}
-		logicalID, ok := storeio.CommonPrimaryLeafLogicalID(bucket)
-		if !ok {
-			return storeio.PageRef{}, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		page, err := ws.tx.Allocate(storeio.PagePrimaryLeaf, uint32(len(image)), logicalID)
-		if err != nil {
-			return storeio.PageRef{}, err
-		}
-		copy(page.Bytes(), image)
 		if err := page.Stage(); err != nil {
 			return storeio.PageRef{}, err
 		}

@@ -24,29 +24,84 @@ const (
 )
 
 type compactPrimaryBuildScratch struct {
-	payload      []byte
-	shapeOrder   []uint16
-	shapeEnds    []uint16
-	shapeCodes   []byte
-	streamValues [][]byte
-	counts       []uint16
-	overflow     []byte
-	stream       compactStreamScratch
-	patchHeap    []byte
-	patchEnds    []uint32
-	patchValues  [][]byte
-	patchMods    []compactPrimaryReplacementPatch
-	patchGroups  []compactPrimaryStreamPatch
-	patchStreams []byte
-	shapeDeltas  []int
-	stamp        compactPrimaryStampScratch
-	shapeRemap   []int32
-	shapeRaw     []bool
-	rawDocs      []byte
-	rawEnds      []uint32
-	union        compactPrimaryUnionScratch
-	vcc          vccShapeScratch
-	enableVCC1   bool
+	payload         []byte
+	shapeOrder      []uint16
+	shapeEnds       []uint16
+	shapeCodes      []byte
+	streamValues    [][]byte
+	counts          []uint16
+	overflow        []byte
+	stream          compactStreamScratch
+	patchHeap       []byte
+	patchEnds       []uint32
+	patchValues     [][]byte
+	patchMods       []compactPrimaryReplacementPatch
+	patchGroups     []compactPrimaryStreamPatch
+	patchStreams    []byte
+	shapeDeltas     []int
+	stamp           compactPrimaryStampScratch
+	shapeRemap      []int32
+	shapeRaw        []bool
+	rawDocs         []byte
+	rawEnds         []uint32
+	union           compactPrimaryUnionScratch
+	vcc             vccShapeScratch
+	enableVCC1      bool
+	bulkFSSTEnabled bool
+	bulkCanonical   bool
+	bulkFSSTHints   [][]byte
+}
+
+// SetBulkCanonical marks incoming rows as already validated canonical JSON
+// during bulk sorted ingest so extractRow skips the redundant
+// indexIsCanonicalValidatedTape pass while still running full JSON tape
+// building and UTF-8 validation.
+func (b *UnifiedPrimaryLeafBuilder) SetBulkCanonical(enabled bool) {
+	if b == nil {
+		return
+	}
+	b.compact.bulkCanonical = enabled
+}
+
+// SetBulkFSSTHints toggles cross-leaf FSST symbol-table reuse during bulk
+// sorted ingest. Disabling clears all cached headers so hints never leak
+// across tables or unrelated builds.
+func (b *UnifiedPrimaryLeafBuilder) SetBulkFSSTHints(enabled bool) {
+	if b == nil {
+		return
+	}
+	b.compact.bulkFSSTEnabled = enabled
+	if !enabled {
+		for i := range b.compact.bulkFSSTHints {
+			b.compact.bulkFSSTHints[i] = b.compact.bulkFSSTHints[i][:0]
+		}
+	}
+}
+
+func fsstSerializedHeader(data []byte) ([]byte, bool) {
+	if len(data) < structuralHdrLen+1 ||
+		data[0] != structuralMagic0 ||
+		data[1] != structuralMagic1 ||
+		data[2] != structuralVersion ||
+		StructuralKind(data[3]) != StructuralFSST {
+		return nil, false
+	}
+	symCnt := int(data[structuralHdrLen])
+	if symCnt == 0 || symCnt > fsstMaxSymbols || len(data) < structuralHdrLen+1+symCnt {
+		return nil, false
+	}
+	total := 0
+	for _, l := range data[structuralHdrLen+1 : structuralHdrLen+1+symCnt] {
+		if l == 0 || l > fsstMaxSymLen {
+			return nil, false
+		}
+		total += int(l)
+	}
+	end := structuralHdrLen + 1 + symCnt + total
+	if len(data) < end {
+		return nil, false
+	}
+	return data[:end], true
 }
 
 type compactPrimaryReplacementPatch struct {
@@ -609,6 +664,8 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 				} else {
 					hintActive = false
 				}
+			} else if scratch.bulkFSSTEnabled && outShape == 0 && hole < len(scratch.bulkFSSTHints) && len(scratch.bulkFSSTHints[hole]) > 0 {
+				scratch.stream.fsstHintBody = scratch.bulkFSSTHints[hole]
 			}
 			values := scratch.streamValues
 			for ordinal, encodedRow := range shapeRows {
@@ -620,6 +677,16 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 			}
 			stream := scratch.stream.encodeShape(values, shapeRows, rowCount)
 			scratch.stream.fsstHintBody = nil
+			if scratch.bulkFSSTEnabled && outShape == 0 && hole < 64 && stream.kind == compactStreamStructural {
+				if hdr, ok := fsstSerializedHeader(stream.data); ok {
+					for len(scratch.bulkFSSTHints) <= hole {
+						scratch.bulkFSSTHints = append(scratch.bulkFSSTHints, nil)
+					}
+					if !bytes.Equal(scratch.bulkFSSTHints[hole], hdr) {
+						scratch.bulkFSSTHints[hole] = append(scratch.bulkFSSTHints[hole][:0], hdr...)
+					}
+				}
+			}
 			if len(shapeRows) >= vccMinShapeRows {
 				if vccStream, used := scratch.vcc.maybeEncodeShapeVCC1(hole, stream); used {
 					stream = vccStream
@@ -779,7 +846,7 @@ func encodeCompactPrimaryStripePayload(
 		len(payloadBytes) > extent-PageHeaderSize-PageTrailerSize {
 		return nil, fmt.Errorf("%w: compact stripe page", ErrInvalidWrite)
 	}
-	payload, err := InitPage(dst, PageHeader{
+	payload, err := initPageAroundPayload(dst, PageHeader{
 		StoreID: header.StoreID, Generation: header.Generation,
 		LogicalID: logicalID, PageSize: header.PageSize,
 		PayloadLength: uint32(len(payloadBytes)), Kind: PagePrimaryLeaf,
