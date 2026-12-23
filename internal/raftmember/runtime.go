@@ -1554,19 +1554,19 @@ func (runtime *Runtime) Status() (RuntimeStatus, error) {
 		return RuntimeStatus{}, err
 	}
 	runtime.refreshLeaderTransfer()
-	status := runtime.node.Status()
+	memberID, status := runtime.node.ScalarStatus()
 	publishedApplied := runtime.node.PublishedApplied()
 	checkpointApplied := runtime.checkpointAppliedForStatus()
-	if status.Applied > publishedApplied || publishedApplied > status.GetCommit() ||
+	if status.Applied > publishedApplied || publishedApplied > status.Commit ||
 		checkpointApplied > publishedApplied {
 		return RuntimeStatus{}, runtime.fail(fmt.Errorf(
 			"runtime status cuts are inconsistent: raw applied %d, published %d, checkpoint %d, commit %d",
-			status.Applied, publishedApplied, checkpointApplied, status.GetCommit(),
+			status.Applied, publishedApplied, checkpointApplied, status.Commit,
 		))
 	}
 	return RuntimeStatus{
-		MemberID: status.ID, LeaderID: status.Lead, Term: status.GetTerm(),
-		Commit: status.GetCommit(), Applied: publishedApplied,
+		MemberID: memberID, LeaderID: status.Lead, Term: status.Term,
+		Commit: status.Commit, Applied: publishedApplied,
 		CheckpointApplied: checkpointApplied,
 		LeadTransferee:    status.LeadTransferee, RaftState: status.RaftState,
 		CommitClock: runtime.node.CommitClock(), ClosedTimestamp: runtime.node.ClosedTimestamp(),
@@ -1583,16 +1583,16 @@ func (runtime *Runtime) StatusReadOnly() (RuntimeStatus, bool, error) {
 	if runtime.leaderTransfer != nil {
 		return RuntimeStatus{}, false, nil
 	}
-	status := runtime.node.Status()
+	memberID, status := runtime.node.ScalarStatus()
 	publishedApplied := runtime.node.PublishedApplied()
 	checkpointApplied := runtime.checkpointAppliedForStatus()
-	if status.Applied > publishedApplied || publishedApplied > status.GetCommit() ||
+	if status.Applied > publishedApplied || publishedApplied > status.Commit ||
 		checkpointApplied > publishedApplied {
 		return RuntimeStatus{}, false, nil
 	}
 	return RuntimeStatus{
-		MemberID: status.ID, LeaderID: status.Lead, Term: status.GetTerm(),
-		Commit: status.GetCommit(), Applied: publishedApplied,
+		MemberID: memberID, LeaderID: status.Lead, Term: status.Term,
+		Commit: status.Commit, Applied: publishedApplied,
 		CheckpointApplied: checkpointApplied,
 		LeadTransferee:    status.LeadTransferee, RaftState: status.RaftState,
 		CommitClock: runtime.node.CommitClock(), ClosedTimestamp: runtime.node.ClosedTimestamp(),

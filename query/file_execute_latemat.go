@@ -11,7 +11,6 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 var disableLateMatForBench atomic.Bool
@@ -556,7 +555,7 @@ func (p *plan) tryRunLateMatGroupBy(
 	for row := range outRows {
 		g := &groups[row]
 		if !g.IsNull && !g.IsIntKey && len(g.KeyRaw) >= 2 && g.KeyRaw[0] == '"' && g.KeyRaw[len(g.KeyRaw)-1] == '"' {
-			textNeed += len(g.KeyRaw) - 2
+			textNeed += len(g.KeyRaw)
 		}
 	}
 	if cap(e.Workspace.groupKey) < textNeed {
@@ -577,10 +576,10 @@ func (p *plan) tryRunLateMatGroupBy(
 				case g.IsIntKey:
 					cells[row] = Int64Cell(g.KeyInt)
 				case len(g.KeyRaw) >= 2 && g.KeyRaw[0] == '"' && g.KeyRaw[len(g.KeyRaw)-1] == '"':
-					inner := g.KeyRaw[1 : len(g.KeyRaw)-1]
 					start := len(keyArena)
-					keyArena = append(keyArena, inner...)
-					cells[row] = Cell{kind: TypeString, text: byteview.String(keyArena[start:])}
+					keyArena = append(keyArena, g.KeyRaw...)
+					end := len(keyArena)
+					cells[row] = QuotedStringCell(keyArena[start:end:end])
 				default:
 					return Result{}, ExecStats{}, false, nil
 				}
