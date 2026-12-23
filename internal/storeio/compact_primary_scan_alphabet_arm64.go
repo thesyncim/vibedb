@@ -37,6 +37,24 @@ func compactScanAlphabetSIMD(dst, data []byte, bit, width, cardinality int, base
 	mask := archsimd.BroadcastUint8x16(byte(1<<width - 1))
 	first := archsimd.BroadcastUint8x16(base)
 	char, at := 0, bit/8
+	step := 2 * width
+	for len(dst)-char >= 32 && len(data)-at >= 32 {
+		packed0 := archsimd.LoadUint8x16Array((*[16]byte)(data[at:]))
+		packed1 := archsimd.LoadUint8x16Array((*[16]byte)(data[at+step:]))
+		codes0 := packed0.LookupOrZero(lo).Shift(right).Or(packed0.LookupOrZero(hi).Shift(left)).And(mask)
+		codes1 := packed1.LookupOrZero(lo).Shift(right).Or(packed1.LookupOrZero(hi).Shift(left)).And(mask)
+		if int(codes0.Max(codes1).ReduceMax()) >= cardinality {
+			if int(codes0.ReduceMax()) >= cardinality {
+				return char, false
+			}
+			codes0.Add(first).StoreArray((*[16]byte)(dst[char:]))
+			return char + 16, false
+		}
+		codes0.Add(first).StoreArray((*[16]byte)(dst[char:]))
+		codes1.Add(first).StoreArray((*[16]byte)(dst[char+16:]))
+		char += 32
+		at += 2 * step
+	}
 	for len(dst)-char >= 16 && len(data)-at >= 16 {
 		packed := archsimd.LoadUint8x16Array((*[16]byte)(data[at:]))
 		codes := packed.LookupOrZero(lo).Shift(right).Or(packed.LookupOrZero(hi).Shift(left)).And(mask)
@@ -45,7 +63,7 @@ func compactScanAlphabetSIMD(dst, data []byte, bit, width, cardinality int, base
 		}
 		codes.Add(first).StoreArray((*[16]byte)(dst[char:]))
 		char += 16
-		at += 2 * width
+		at += step
 	}
 	return char, true
 }
