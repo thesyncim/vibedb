@@ -1,0 +1,109 @@
+package storeio
+
+import (
+	"bytes"
+	"testing"
+)
+
+func TestCompactPrimaryScanFastHelpersParity(t *testing.T) {
+	t.Run("copy_lengths_0_to_160", func(t *testing.T) {
+		src := make([]byte, 160)
+		for i := range src {
+			src[i] = byte(i*37 + 11)
+		}
+		dst := make([]byte, 160)
+		for n := range 161 {
+			clear(dst)
+			if got := scanCopyFast(dst, src[:n]); got != n {
+				t.Fatalf("scanCopyFast(%d) = %d", n, got)
+			}
+			if !bytes.Equal(dst[:n], src[:n]) {
+				t.Fatalf("scanCopyFast(%d) mismatch", n)
+			}
+			if n < len(dst) && dst[n] != 0 {
+				t.Fatalf("scanCopyFast(%d) overwrote byte %d", n, n)
+			}
+			clear(dst)
+			if got := scanBlitSmall(dst, src[:n]); got != n {
+				t.Fatalf("scanBlitSmall(%d) = %d", n, got)
+			}
+			if !bytes.Equal(dst[:n], src[:n]) {
+				t.Fatalf("scanBlitSmall(%d) mismatch", n)
+			}
+			clear(dst)
+			if got := scanBlitLarge(dst, src[:n]); got != n {
+				t.Fatalf("scanBlitLarge(%d) = %d", n, got)
+			}
+			if !bytes.Equal(dst[:n], src[:n]) {
+				t.Fatalf("scanBlitLarge(%d) mismatch", n)
+			}
+		}
+	})
+
+	t.Run("fixed_uint8_and_canonical_uint6", func(t *testing.T) {
+		var fast [32]byte
+		var want []byte
+		for _, v := range []uint32{0, 1, 9, 10, 42, 99, 100, 999, 1000, 9999, 10000, 99999, 100000, 999999, 12345678, 99999999} {
+			want = appendFixedUint8(want[:0], v)
+			scanWriteFixedUint8(fast[:], v)
+			if !bytes.Equal(fast[:8], want) {
+				t.Fatalf("fixedUint8(%d): got %q want %q", v, fast[:8], want)
+			}
+		}
+		for _, v := range []uint64{0, 1, 9, 10, 99, 100, 512, 999, 1000, 4321, 9999, 10000, 54321, 99999, 100000, 999999} {
+			want = appendCanonicalUint6(want[:0], v)
+			n := scanWriteCanonicalUint6(fast[:], v)
+			if !bytes.Equal(fast[:n], want) {
+				t.Fatalf("canonicalUint6(%d): got %q want %q", v, fast[:n], want)
+			}
+		}
+		for _, v := range []int64{-12345678, -999999, -42, -1, 0, 1, 42, 999999, 12345678} {
+			want = AppendCanonicalInt(want[:0], v)
+			n := scanWriteCanonicalInt(fast[:], v)
+			if !bytes.Equal(fast[:n], want) {
+				t.Fatalf("canonicalInt(%d): got %q want %q", v, fast[:n], want)
+			}
+		}
+	})
+
+	t.Run("compact_date12", func(t *testing.T) {
+		var fast [16]byte
+		var want []byte
+		for _, day := range []int32{0, 1, 59, 60, 365, 366, 719528, 737060, 739000, int32(compactDaysBeforeYear(10_000)) - 1} {
+			want = appendCompactDate(want[:0], day)
+			scanWriteCompactDate12(fast[:], day)
+			if !bytes.Equal(fast[:12], want) {
+				t.Fatalf("date(%d): got %q want %q", day, fast[:12], want)
+			}
+		}
+	})
+
+	t.Run("read_bits_tail_parity", func(t *testing.T) {
+		data := []byte{0b10110100, 0b11001010, 0b01110001, 0b11110000, 0b00001111, 0b10101010}
+		for _, width := range []int{0, 1, 3, 5, 7, 10, 13, 16} {
+			for bit := 0; bit+width <= len(data)*8; bit += 3 {
+				got, ok := scanReadBitsAt(data, bit, width)
+				if !ok {
+					t.Fatalf("scanReadBitsAt(bit=%d, width=%d) failed", bit, width)
+				}
+				want := compactReadBits(data, bit, width)
+				if got != want {
+					t.Fatalf("scanReadBitsAt(bit=%d, width=%d) = %x, want %x", bit, width, got, want)
+				}
+			}
+		}
+	})
+}
+
+func TestCompactPrimaryScanFastHelpersZeroAllocs(t *testing.T) {
+	src := bytes.Repeat([]byte("abcdefgh"), 16)
+	dst := make([]byte, 160)
+	if allocs := testing.AllocsPerRun(50, func() {
+		scanCopyFast(dst, src[:23])
+		scanWriteFixedUint8(dst, 123456)
+		scanWriteCanonicalUint6(dst, 98765)
+		scanWriteCompactDate12(dst, 737500)
+	}); allocs != 0 {
+		t.Fatalf("scan fast helpers allocs = %v, want 0", allocs)
+	}
+}

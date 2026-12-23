@@ -19,6 +19,23 @@ const (
 	compactPrimaryScanDictionaryFragmentBytes = 8 << 10
 )
 
+const (
+	scanHoleGeneric uint8 = iota
+	scanHoleDictFrag
+	scanHoleDictFrag16
+	scanHoleDictFrag32
+	scanHoleRankAffine
+	scanHoleFOR
+	scanHoleDate
+)
+
+var canonicalDecimalPairU16 = func() (out [100]uint16) {
+	for i := range 100 {
+		out[i] = uint16(canonicalDecimalPairs[i*2]) | uint16(canonicalDecimalPairs[i*2+1])<<8
+	}
+	return
+}()
+
 type compactPrimaryScanShape struct {
 	first  uint16
 	holes  uint16
@@ -30,6 +47,38 @@ type compactPrimaryScanStream struct {
 	dictionaryFirst uint16
 	dictionaryCount uint16
 }
+
+type compactScanHoleOp struct {
+	data   []byte
+	prefix []byte
+	suffix []byte
+	mask   uint64
+	base   int64
+	step   int64
+	kind   uint8
+	pad    uint8
+	width  uint8
+	dCount uint16
+	dFirst uint16
+}
+
+type compactPrimaryScanFast struct {
+	kind        uint8
+	pad         uint8
+	width       uint8
+	extraIdx    uint8
+	staticStart uint16
+	staticEnd   uint16
+}
+
+type compactPrimaryScanExtra struct {
+	base   int64
+	step   int64
+	prefix []byte
+	suffix []byte
+}
+
+const compactPrimaryScanExtras = 16
 
 type compactStreamSequentialState struct {
 	next         int
@@ -58,14 +107,64 @@ type CompactPrimaryScanDecoder struct {
 	supported     bool
 	hasRankAffine bool
 	shapes        [compactPrimaryScanShapes]compactPrimaryScanShape
+	shapeMaxRow   [compactPrimaryScanShapes]uint32
+	shapeRows     [compactPrimaryScanShapes]int32
+	leafRows      int32
 	streamView    [compactPrimaryScanStreams]compactStreamView
 	streamPlan    [compactPrimaryScanStreams]compactPrimaryScanStream
+	streamFast    [compactPrimaryScanStreams]compactPrimaryScanFast
+	holeOps       [compactPrimaryScanStreams]compactScanHoleOp
+	extras        [compactPrimaryScanExtras]compactPrimaryScanExtra
 	streams       [compactPrimaryScanStreams]compactStreamSequentialState
 	dictionary    [compactPrimaryScanDictionaryBounds]uint16
 	fragments     [compactPrimaryScanDictionaryFragmentBytes]byte
 	key           compactStreamView
 	keyState      compactStreamSequentialState
 	keyPrior      [CommonPrimaryLeafMaxKeyBytes]byte
+	shapesUsed    uint8
+	streamsUsed   uint8
+	extrasUsed    uint8
+	keyArith      bool
+	keyPad        bool
+	keyWidth      uint8
+	keyBase       int64
+	keyStep       int64
+	keyPrefix     []byte
+	keySuffix     []byte
+}
+
+// ClearBorrowed drops every borrowed slice view into a leaf page lease and
+// resets preparation state without zeroing the fixed-size scratch arrays.
+// Callers pooling CompactPrimaryScanDecoder invoke this before returning it.
+func (d *CompactPrimaryScanDecoder) ClearBorrowed() {
+	if d == nil {
+		return
+	}
+	d.prepared = false
+	d.supported = false
+	d.hasRankAffine = false
+	d.lastRow = -1
+	d.key = compactStreamView{}
+	d.keyArith = false
+	d.keyPad = false
+	d.keyWidth = 0
+	d.keyBase = 0
+	d.keyStep = 0
+	d.keyPrefix = nil
+	d.keySuffix = nil
+	if d.shapesUsed != 0 {
+		clear(d.shapes[:d.shapesUsed])
+		d.shapesUsed = 0
+	}
+	if d.streamsUsed != 0 {
+		clear(d.streamView[:d.streamsUsed])
+		clear(d.holeOps[:d.streamsUsed])
+		d.streamsUsed = 0
+	}
+	if d.extrasUsed != 0 {
+		clear(d.extras[:d.extrasUsed])
+		d.extrasUsed = 0
+	}
 }
 
 func (d *CompactPrimaryScanDecoder) prepare(
@@ -84,15 +183,51 @@ func (d *CompactPrimaryScanDecoder) prepare(
 	d.prepared = true
 	d.supported = false
 	d.hasRankAffine = false
+	d.leafRows = int32(v.rows)
 	d.key = v.key
 	d.keyState = compactStreamSequentialState{}
+	d.keyArith = false
+	d.keyPad = false
+	d.keyWidth = 0
+	d.keyBase = 0
+	d.keyStep = 0
+	d.keyPrefix = nil
+	d.keySuffix = nil
+	if d.key.kind == compactStreamPrefixInt && len(d.key.data) == 18 && d.key.data[0]&2 != 0 {
+		if kp, ok1 := d.key.dictionaryEntry(0); ok1 {
+			if ks, ok2 := d.key.dictionaryEntry(1); ok2 {
+				d.keyArith = true
+				d.keyPad = d.key.data[0]&1 != 0
+				d.keyWidth = d.key.data[1]
+				d.keyBase = int64(binary.LittleEndian.Uint64(d.key.data[2:]))
+				d.keyStep = int64(binary.LittleEndian.Uint64(d.key.data[10:]))
+				d.keyPrefix = kp
+				d.keySuffix = ks
+			}
+		}
+	}
 	if v.shapeCount > len(d.shapes) {
 		return
 	}
-	clear(d.streamPlan[:])
 	streamCount := 0
 	dictionaryCount := 0
 	fragmentCount := 0
+	extraCount := 0
+	defer func() {
+		if v.shapeCount <= len(d.shapes) && uint8(v.shapeCount) > d.shapesUsed {
+			d.shapesUsed = uint8(v.shapeCount)
+		}
+		if d.streamsUsed < uint8(len(d.streamView)) && streamCount+compactPrimaryScanHoles > int(d.streamsUsed) {
+			if n := streamCount + compactPrimaryScanHoles; n <= len(d.streamView) {
+				d.streamsUsed = uint8(n)
+			} else {
+				d.streamsUsed = uint8(len(d.streamView))
+			}
+		}
+		if extraCount <= len(d.extras) && uint8(extraCount) > d.extrasUsed {
+			d.extrasUsed = uint8(extraCount)
+		}
+	}()
 	for shape := 0; shape < v.shapeCount; shape++ {
 		entry, ok := v.shapeEntry(shape)
 		if !ok || entry.template.holes > compactPrimaryScanHoles ||
@@ -108,16 +243,18 @@ func (d *CompactPrimaryScanDecoder) prepare(
 				entry.template.ends[segment*4:],
 			)
 		}
-		d.shapes[shape] = meta
+		allFast := entry.template.holes <= compactPrimaryScanHoles
+		var maxRow uint64
 		streamRaw := entry.streamRaw
 		for hole := 0; hole < entry.template.holes; hole++ {
 			stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 			if !admitted || !stream.matchesShapeRows(entry.rows, v.rows) {
 				return
 			}
-			if stream.kind == compactStreamRankAffine {
-				d.hasRankAffine = true
-			}
+			plan := &d.streamPlan[streamCount+hole]
+			*plan = compactPrimaryScanStream{}
+			fast := &d.streamFast[streamCount+hole]
+			*fast = compactPrimaryScanFast{}
 			d.streamView[streamCount+hole] = stream
 			prefixStart := uint32(0)
 			if hole != 0 {
@@ -126,33 +263,152 @@ func (d *CompactPrimaryScanDecoder) prepare(
 			prefixEnd := meta.ends[hole]
 			prefixBytes := int(prefixEnd - prefixStart)
 			fragmentBytes := prefixBytes*stream.dictCount + len(stream.dictData)
-			if stream.kind == compactStreamDictionary &&
+			if prefixStart <= 65535 && prefixEnd <= 65535 {
+				fast.staticStart = uint16(prefixStart)
+				fast.staticEnd = uint16(prefixEnd)
+			}
+			switch {
+			case stream.kind == compactStreamDictionary &&
 				stream.dictCount > 0 &&
 				stream.dictCount+1 <= len(d.dictionary)-dictionaryCount &&
-				fragmentBytes <= len(d.fragments)-fragmentCount {
-				plan := &d.streamPlan[streamCount+hole]
+				fragmentBytes <= len(d.fragments)-fragmentCount:
 				plan.dictionaryFirst = uint16(dictionaryCount)
 				plan.dictionaryCount = uint16(stream.dictCount)
 				d.dictionary[dictionaryCount] = uint16(fragmentCount)
 				dictionaryStart := 0
+				maxFrag := 0
 				for id := 0; id < stream.dictCount; id++ {
 					dictionaryEnd := int(binary.LittleEndian.Uint16(stream.dictDir[id*2:]))
+					fragStart := fragmentCount
 					fragmentCount += copy(
 						d.fragments[fragmentCount:], meta.static[prefixStart:prefixEnd],
 					)
 					fragmentCount += copy(
 						d.fragments[fragmentCount:], stream.dictData[dictionaryStart:dictionaryEnd],
 					)
+					if fl := fragmentCount - fragStart; fl > maxFrag {
+						maxFrag = fl
+					}
 					d.dictionary[dictionaryCount+id+1] = uint16(fragmentCount)
 					dictionaryStart = dictionaryEnd
 				}
 				dictionaryCount += stream.dictCount + 1
+				if stream.width <= 16 {
+					switch {
+					case maxFrag <= 16:
+						fast.kind = scanHoleDictFrag16
+					case maxFrag <= 32:
+						fast.kind = scanHoleDictFrag32
+					default:
+						fast.kind = scanHoleDictFrag
+					}
+					fast.width = uint8(stream.width)
+					maxRow += uint64(maxFrag)
+				} else {
+					allFast = false
+				}
+			case stream.kind == compactStreamRankAffine && len(stream.data) == 18:
+				d.hasRankAffine = true
+				prefixValue, ok1 := stream.dictionaryEntry(0)
+				suffixValue, ok2 := stream.dictionaryEntry(1)
+				if ok1 && ok2 && extraCount < len(d.extras) && prefixEnd <= 65535 {
+					fast.kind = scanHoleRankAffine
+					fast.pad = stream.data[0] & 1
+					fast.width = stream.data[1]
+					fast.extraIdx = uint8(extraCount)
+					ex := &d.extras[extraCount]
+					ex.base = int64(binary.LittleEndian.Uint64(stream.data[2:]))
+					ex.step = int64(binary.LittleEndian.Uint64(stream.data[10:]))
+					ex.suffix = suffixValue
+					fusedLen := prefixBytes + len(prefixValue)
+					if fusedLen <= len(d.fragments)-fragmentCount {
+						fragStart := fragmentCount
+						fragmentCount += copy(d.fragments[fragmentCount:], meta.static[prefixStart:prefixEnd])
+						fragmentCount += copy(d.fragments[fragmentCount:], prefixValue)
+						ex.prefix = d.fragments[fragStart:fragmentCount]
+						fast.staticStart = 0
+						fast.staticEnd = 0
+					} else {
+						ex.prefix = prefixValue
+					}
+					extraCount++
+					digitsMax := uint64(20)
+					if fast.pad != 0 && uint64(fast.width) > digitsMax {
+						digitsMax = uint64(fast.width)
+					}
+					maxRow += uint64(fusedLen) + digitsMax + uint64(len(suffixValue))
+				} else {
+					allFast = false
+				}
+			case stream.kind == compactStreamFOR && len(stream.data) >= 8 && stream.width <= 56 && extraCount < len(d.extras) && prefixEnd <= 65535:
+				fast.kind = scanHoleFOR
+				fast.width = uint8(stream.width)
+				fast.extraIdx = uint8(extraCount)
+				d.extras[extraCount].base = int64(binary.LittleEndian.Uint64(stream.data))
+				extraCount++
+				maxRow += uint64(prefixBytes) + 21
+			case stream.kind == compactStreamDate && len(stream.data) >= 4 && stream.width <= 56 && extraCount < len(d.extras) && prefixEnd <= 65535:
+				fast.kind = scanHoleDate
+				fast.width = uint8(stream.width)
+				fast.extraIdx = uint8(extraCount)
+				d.extras[extraCount].base = int64(int32(binary.LittleEndian.Uint32(stream.data)))
+				extraCount++
+				maxRow += uint64(prefixBytes) + 12
+			default:
+				allFast = false
 			}
 			streamRaw = streamRaw[stream.encoded:]
 		}
 		if len(streamRaw) != 0 {
 			return
 		}
+		d.shapeMaxRow[shape] = 0
+		d.shapeRows[shape] = int32(entry.rows)
+		if allFast {
+			tailStart := uint32(0)
+			if entry.template.holes != 0 {
+				tailStart = meta.ends[entry.template.holes-1]
+			}
+			maxRow += uint64(meta.ends[entry.template.holes] - tailStart)
+			if maxRow <= 65536 {
+				d.shapeMaxRow[shape] = uint32(maxRow)
+				for hole := 0; hole < entry.template.holes; hole++ {
+					streamAt := streamCount + hole
+					fast := &d.streamFast[streamAt]
+					sv := &d.streamView[streamAt]
+					plan := d.streamPlan[streamAt]
+					op := compactScanHoleOp{
+						kind:   fast.kind,
+						pad:    fast.pad,
+						width:  fast.width,
+						dFirst: plan.dictionaryFirst,
+						dCount: plan.dictionaryCount,
+						mask:   uint64(1)<<uint(fast.width) - 1,
+					}
+					switch fast.kind {
+					case scanHoleDictFrag16, scanHoleDictFrag32, scanHoleDictFrag:
+						op.data = sv.data
+					case scanHoleRankAffine:
+						ex := &d.extras[fast.extraIdx]
+						op.data = meta.static[fast.staticStart:fast.staticEnd]
+						op.prefix = ex.prefix
+						op.suffix = ex.suffix
+						op.base = ex.base
+						op.step = ex.step
+					case scanHoleFOR:
+						op.data = sv.data[8:]
+						op.prefix = meta.static[fast.staticStart:fast.staticEnd]
+						op.base = d.extras[fast.extraIdx].base
+					case scanHoleDate:
+						op.data = sv.data[4:]
+						op.prefix = meta.static[fast.staticStart:fast.staticEnd]
+						op.base = d.extras[fast.extraIdx].base
+					}
+					d.holeOps[streamAt] = op
+				}
+			}
+		}
+		d.shapes[shape] = meta
 		streamCount += entry.template.holes
 	}
 	clear(d.streams[:streamCount])
@@ -164,6 +420,50 @@ func (d *CompactPrimaryScanDecoder) prepare(
 // private prefix copy keeps the next key independent from callback mutations.
 // Bounded starts prime the nearest restart once; numeric keys use the scalar
 // sequential decoder. Other representations retain admitted random-rank decoding.
+func (d *CompactPrimaryScanDecoder) appendKeyAndValue(
+	dst []byte,
+	v *CompactPrimaryStripeView,
+	bucket BucketID,
+	row, shape, ordinal int,
+) ([]byte, int, bool) {
+	if d.prepared && d.bucket == bucket &&
+		d.generation == v.header.Generation && row > d.lastRow {
+		if d.keyArith && row >= 0 && row < d.key.count && row == d.keyState.next && d.supported && shape >= 0 && shape < v.shapeCount {
+			if need := d.shapeMaxRow[shape]; need != 0 {
+				value := d.keyBase + int64(row)*d.keyStep
+				if value >= 0 && d.keyPad && d.keyWidth == 8 && value < 100_000_000 {
+					start := len(dst)
+					keyNeed := len(d.keyPrefix) + 8 + len(d.keySuffix)
+					if cap(dst)-start < keyNeed+int(need) {
+						grown := make([]byte, start, max(cap(dst)*2, start+keyNeed+int(need)))
+						copy(grown, dst[:start])
+						dst = grown
+					}
+					out := dst[:start+keyNeed]
+					pos := start + copy(out[start:], d.keyPrefix)
+					scanWriteFixedUint8(out[pos:], uint32(value))
+					pos += 8
+					pos += copy(out[pos:], d.keySuffix)
+					d.keyState.value = value
+					d.keyState.next++
+					d.lastRow = row
+					keyEnd := pos
+					res, ok := d.appendFastRow(out[:pos], &d.shapes[shape], need, shape, row, ordinal)
+					return res, keyEnd, ok
+				}
+			}
+		}
+	}
+	var ok bool
+	dst, ok = d.appendKey(dst, v, bucket, row)
+	if !ok {
+		return dst, 0, false
+	}
+	keyEnd := len(dst)
+	dst, ok = d.appendValue(dst, v, bucket, row, shape, ordinal)
+	return dst, keyEnd, ok
+}
+
 func (d *CompactPrimaryScanDecoder) appendKey(
 	dst []byte,
 	v *CompactPrimaryStripeView,
@@ -181,6 +481,27 @@ func (d *CompactPrimaryScanDecoder) appendKey(
 	d.prepare(v, bucket)
 	var out []byte
 	var ok bool
+	if d.keyArith && row >= 0 && row < d.key.count && row == d.keyState.next {
+		value := d.keyBase + int64(row)*d.keyStep
+		if value < 0 {
+			return dst, false
+		}
+		d.keyState.value = value
+		d.keyState.next++
+		if d.keyPad && d.keyWidth == 8 && value < 100_000_000 {
+			start := len(dst)
+			need := len(d.keyPrefix) + 8 + len(d.keySuffix)
+			if cap(dst)-start >= need {
+				out := dst[:start+need]
+				pos := start + copy(out[start:], d.keyPrefix)
+				scanWriteFixedUint8(out[pos:], uint32(value))
+				pos += 8
+				pos += copy(out[pos:], d.keySuffix)
+				return out[:pos], true
+			}
+		}
+		return d.appendCachedArithmeticKey(dst, value)
+	}
 	if d.key.kind == compactStreamFront {
 		if row >= 0 && row < d.key.count && row != d.keyState.next {
 			d.keyState = compactStreamSequentialState{next: row / compactStreamRestart * compactStreamRestart}
@@ -281,6 +602,9 @@ func (d *CompactPrimaryScanDecoder) appendValue(
 	// targets the shape is 96 bytes and each stream view is 104 bytes, so copying
 	// either inside the row/hole loop would turn metadata into scan bandwidth.
 	meta := &d.shapes[shape]
+	if need := d.shapeMaxRow[shape]; need != 0 {
+		return d.appendFastRow(dst, meta, need, shape, row, ordinal)
+	}
 	holes := int(meta.holes)
 	if holes > compactPrimaryScanHoles {
 		return dst, false
@@ -313,6 +637,512 @@ func (d *CompactPrimaryScanDecoder) appendValue(
 		return append(dst, meta.static[previous:end]...), true
 	}
 	return d.appendRankAffineValue(dst, meta, row, ordinal)
+}
+
+func (d *CompactPrimaryScanDecoder) appendCachedArithmeticKey(dst []byte, value int64) ([]byte, bool) {
+	digitsMax := 20
+	if d.keyPad && int(d.keyWidth) > digitsMax {
+		digitsMax = int(d.keyWidth)
+	}
+	need := len(d.keyPrefix) + digitsMax + len(d.keySuffix)
+	start := len(dst)
+	if cap(dst)-start < need {
+		grown := make([]byte, start, max(cap(dst)*2, start+need))
+		copy(grown, dst[:start])
+		dst = grown
+	}
+	out := dst[:start+need]
+	pos := start
+	pos += scanBlitBytes(out[pos:], d.keyPrefix)
+	digits := pos
+	if d.keyPad && d.keyWidth == 8 && value < 100_000_000 {
+		scanWriteFixedUint8(out[pos:], uint32(value))
+		pos += 8
+	} else if value < 1_000_000 {
+		pos += scanWriteCanonicalUint6(out[pos:], uint64(value))
+	} else {
+		pos = len(strconv.AppendUint(out[:pos], uint64(value), 10))
+	}
+	if d.keyPad && d.keyWidth != 8 {
+		width := int(d.keyWidth)
+		n := pos - digits
+		if n > width {
+			return out[:start], false
+		}
+		if n < width {
+			gap := width - n
+			copy(out[digits+gap:pos+gap], out[digits:pos])
+			for at := digits; at < digits+gap; at++ {
+				out[at] = '0'
+			}
+			pos += gap
+		}
+	}
+	pos += scanBlitBytes(out[pos:], d.keySuffix)
+	return out[:pos], true
+}
+
+func scanBlitSmall(dst, src []byte) int {
+	n := len(src)
+	if n <= 16 {
+		if n >= 8 {
+			binary.LittleEndian.PutUint64(dst, binary.LittleEndian.Uint64(src))
+			binary.LittleEndian.PutUint64(dst[n-8:], binary.LittleEndian.Uint64(src[n-8:]))
+			return n
+		}
+		if n >= 4 {
+			binary.LittleEndian.PutUint32(dst, binary.LittleEndian.Uint32(src))
+			binary.LittleEndian.PutUint32(dst[n-4:], binary.LittleEndian.Uint32(src[n-4:]))
+			return n
+		}
+		if n >= 2 {
+			binary.LittleEndian.PutUint16(dst, binary.LittleEndian.Uint16(src))
+			binary.LittleEndian.PutUint16(dst[n-2:], binary.LittleEndian.Uint16(src[n-2:]))
+			return n
+		}
+		if n == 1 {
+			dst[0] = src[0]
+		}
+		return n
+	}
+	if n <= 32 {
+		*(*[16]byte)(dst) = *(*[16]byte)(src)
+		*(*[16]byte)(dst[n-16:]) = *(*[16]byte)(src[n-16:])
+		return n
+	}
+	return scanBlitLarge(dst, src)
+}
+
+func scanBlitLarge(dst, src []byte) int {
+	n := len(src)
+	if n <= 32 {
+		return scanCopyFast(dst, src)
+	}
+	if n <= 64 {
+		*(*[32]byte)(dst) = *(*[32]byte)(src)
+		*(*[32]byte)(dst[n-32:]) = *(*[32]byte)(src[n-32:])
+		return n
+	}
+	if n <= 128 {
+		*(*[32]byte)(dst) = *(*[32]byte)(src)
+		*(*[32]byte)(dst[32:]) = *(*[32]byte)(src[32:])
+		if n > 96 {
+			*(*[32]byte)(dst[64:]) = *(*[32]byte)(src[64:])
+		}
+		*(*[32]byte)(dst[n-32:]) = *(*[32]byte)(src[n-32:])
+		return n
+	}
+	return copy(dst[:n], src)
+}
+
+func scanBlitBytes(dst, src []byte) int {
+	return scanBlitSmall(dst, src)
+}
+
+func scanWriteFixedUint8(dst []byte, v uint32) {
+	_ = dst[7]
+	hi := v / 10_000
+	lo := v - hi*10_000
+	a := hi / 100
+	c := lo / 100
+	binary.LittleEndian.PutUint16(dst[0:], canonicalDecimalPairU16[a])
+	binary.LittleEndian.PutUint16(dst[2:], canonicalDecimalPairU16[hi-a*100])
+	binary.LittleEndian.PutUint16(dst[4:], canonicalDecimalPairU16[c])
+	binary.LittleEndian.PutUint16(dst[6:], canonicalDecimalPairU16[lo-c*100])
+}
+
+func scanWriteCanonicalUint6(dst []byte, v uint64) int {
+	if v < 100 {
+		if v < 10 {
+			dst[0] = byte(v) + '0'
+			return 1
+		}
+		binary.LittleEndian.PutUint16(dst, canonicalDecimalPairU16[v])
+		return 2
+	}
+	if v < 10_000 {
+		q := v / 100
+		if v < 1_000 {
+			dst[0] = byte(q) + '0'
+			binary.LittleEndian.PutUint16(dst[1:], canonicalDecimalPairU16[v-q*100])
+			return 3
+		}
+		binary.LittleEndian.PutUint16(dst[0:], canonicalDecimalPairU16[q])
+		binary.LittleEndian.PutUint16(dst[2:], canonicalDecimalPairU16[v-q*100])
+		return 4
+	}
+	leading := v / 10_000
+	rest := v - leading*10_000
+	mid := rest / 100
+	if v < 100_000 {
+		dst[0] = byte(leading) + '0'
+		binary.LittleEndian.PutUint16(dst[1:], canonicalDecimalPairU16[mid])
+		binary.LittleEndian.PutUint16(dst[3:], canonicalDecimalPairU16[rest-mid*100])
+		return 5
+	}
+	binary.LittleEndian.PutUint16(dst[0:], canonicalDecimalPairU16[leading])
+	binary.LittleEndian.PutUint16(dst[2:], canonicalDecimalPairU16[mid])
+	binary.LittleEndian.PutUint16(dst[4:], canonicalDecimalPairU16[rest-mid*100])
+	return 6
+}
+
+func scanWriteCanonicalInt(dst []byte, v int64) int {
+	if v >= 0 {
+		if v < 1_000_000 {
+			return scanWriteCanonicalUint6(dst, uint64(v))
+		}
+		return len(strconv.AppendUint(dst[:0], uint64(v), 10))
+	}
+	if v > -1_000_000 {
+		dst[0] = '-'
+		return 1 + scanWriteCanonicalUint6(dst[1:], uint64(-v))
+	}
+	return len(strconv.AppendInt(dst[:0], v, 10))
+}
+
+func scanWriteCompactDate12(dst []byte, ordinal int32) {
+	_ = dst[11]
+	z := int(ordinal) - 60
+	var era int
+	var day uint
+	if z >= 0 {
+		era = int(uint(z) / 146097)
+		day = uint(z) - uint(era)*146097
+	} else {
+		era = -1
+		day = uint(z + 146097)
+	}
+	day += min(day/36524, 3)
+	cycle := day / 1461
+	date := compactDateFourYear[day-cycle*1461]
+	year := uint(era*400 + int(cycle)*4 + int(date>>9))
+	month, dom := uint(date>>5&15), uint(date&31)
+	cent := year / 100
+	suf := year - cent*100
+	dst[0] = '"'
+	binary.LittleEndian.PutUint16(dst[1:], canonicalDecimalPairU16[cent])
+	binary.LittleEndian.PutUint16(dst[3:], canonicalDecimalPairU16[suf])
+	dst[5] = '-'
+	binary.LittleEndian.PutUint16(dst[6:], canonicalDecimalPairU16[month])
+	dst[8] = '-'
+	binary.LittleEndian.PutUint16(dst[9:], canonicalDecimalPairU16[dom])
+	dst[11] = '"'
+}
+
+func scanReadBitsAt(data []byte, bitPos, width int) (uint64, bool) {
+	if width == 0 {
+		return 0, true
+	}
+	byteAt := bitPos >> 3
+	shift := uint(bitPos & 7)
+	mask := uint64(1)<<uint(width) - 1
+	if byteAt+8 <= len(data) {
+		return (binary.LittleEndian.Uint64(data[byteAt:]) >> shift) & mask, true
+	}
+	var out uint64
+	rem := width
+	got := uint(0)
+	cur := byteAt
+	s := shift
+	for rem > 0 {
+		if cur >= len(data) {
+			return 0, false
+		}
+		out |= uint64(data[cur]>>s) << got
+		take := 8 - int(s)
+		if take > rem {
+			take = rem
+		}
+		got += uint(take)
+		rem -= take
+		s = 0
+		cur++
+	}
+	return out & mask, true
+}
+
+func scanCopyFast(dst, src []byte) int {
+	n := len(src)
+	if n == 0 {
+		return 0
+	}
+	if n <= 16 {
+		if n >= 8 {
+			binary.LittleEndian.PutUint64(dst, binary.LittleEndian.Uint64(src))
+			binary.LittleEndian.PutUint64(dst[n-8:], binary.LittleEndian.Uint64(src[n-8:]))
+			return n
+		}
+		if n >= 4 {
+			binary.LittleEndian.PutUint32(dst, binary.LittleEndian.Uint32(src))
+			binary.LittleEndian.PutUint32(dst[n-4:], binary.LittleEndian.Uint32(src[n-4:]))
+			return n
+		}
+		dst[0] = src[0]
+		if n > 1 {
+			dst[n-1] = src[n-1]
+			if n == 3 {
+				dst[1] = src[1]
+			}
+		}
+		return n
+	}
+	if n <= 32 {
+		*(*[16]byte)(dst) = *(*[16]byte)(src)
+		*(*[16]byte)(dst[n-16:]) = *(*[16]byte)(src[n-16:])
+		return n
+	}
+	return scanBlitLarge(dst, src)
+}
+
+func (d *CompactPrimaryScanDecoder) appendFastRow(
+	dst []byte,
+	meta *compactPrimaryScanShape,
+	maxRow uint32,
+	shape, row, ordinal int,
+) ([]byte, bool) {
+	if row < 0 || row >= int(d.leafRows) || ordinal < 0 || ordinal >= int(d.shapeRows[shape]) {
+		return dst, false
+	}
+	start := len(dst)
+	need := int(maxRow)
+	if cap(dst)-start < need {
+		grown := make([]byte, start, max(cap(dst)*2, start+need))
+		copy(grown, dst[:start])
+		dst = grown
+	}
+	out := dst[:start+need]
+	pos := start
+	holes := int(meta.holes)
+	ops := d.holeOps[meta.first : int(meta.first)+holes]
+	static := meta.static
+	dateLimit := int32(compactDaysBeforeYear(10_000))
+	frags := d.fragments[:]
+	fragsLen := len(frags)
+	outLen := len(out)
+	dict := d.dictionary[:]
+	for i := range ops {
+		op := &ops[i]
+		switch op.kind {
+		case scanHoleDictFrag16:
+			id := 0
+			if width := int(op.width); width != 0 {
+				bitPos := ordinal * width
+				byteAt := bitPos >> 3
+				if byteAt+8 <= len(op.data) {
+					id = int((binary.LittleEndian.Uint64(op.data[byteAt:]) >> uint(bitPos&7)) & op.mask)
+				} else {
+					rawID, ok := scanReadBitsAt(op.data, bitPos, width)
+					if !ok {
+						return out[:start], false
+					}
+					id = int(rawID)
+				}
+			}
+			if id >= int(op.dCount) {
+				return out[:start], false
+			}
+			dictAt := int(op.dFirst) + id
+			fs, fe := int(dict[dictAt]), int(dict[dictAt+1])
+			if fs+16 <= fragsLen && pos+16 <= outLen {
+				*(*[16]byte)(out[pos:]) = *(*[16]byte)(frags[fs:])
+				pos += fe - fs
+			} else {
+				pos += scanCopyFast(out[pos:], frags[fs:fe])
+			}
+		case scanHoleDictFrag32:
+			id := 0
+			if width := int(op.width); width != 0 {
+				bitPos := ordinal * width
+				byteAt := bitPos >> 3
+				if byteAt+8 <= len(op.data) {
+					id = int((binary.LittleEndian.Uint64(op.data[byteAt:]) >> uint(bitPos&7)) & op.mask)
+				} else {
+					rawID, ok := scanReadBitsAt(op.data, bitPos, width)
+					if !ok {
+						return out[:start], false
+					}
+					id = int(rawID)
+				}
+			}
+			if id >= int(op.dCount) {
+				return out[:start], false
+			}
+			dictAt := int(op.dFirst) + id
+			fs, fe := int(dict[dictAt]), int(dict[dictAt+1])
+			if fs+32 <= fragsLen && pos+32 <= outLen {
+				*(*[32]byte)(out[pos:]) = *(*[32]byte)(frags[fs:])
+				pos += fe - fs
+			} else {
+				pos += scanCopyFast(out[pos:], frags[fs:fe])
+			}
+		case scanHoleDictFrag:
+			id := 0
+			if width := int(op.width); width != 0 {
+				bitPos := ordinal * width
+				byteAt := bitPos >> 3
+				if byteAt+8 <= len(op.data) {
+					id = int((binary.LittleEndian.Uint64(op.data[byteAt:]) >> uint(bitPos&7)) & op.mask)
+				} else {
+					rawID, ok := scanReadBitsAt(op.data, bitPos, width)
+					if !ok {
+						return out[:start], false
+					}
+					id = int(rawID)
+				}
+			}
+			if id >= int(op.dCount) {
+				return out[:start], false
+			}
+			dictAt := int(op.dFirst) + id
+			fs, fe := int(dict[dictAt]), int(dict[dictAt+1])
+			fragLen := fe - fs
+			if fragLen <= 128 && fs+fragLen <= fragsLen {
+				pos += scanBlitLarge(out[pos:], frags[fs:fe])
+			} else {
+				pos += copy(out[pos:], frags[fs:fe])
+			}
+		case scanHoleRankAffine:
+			value := op.base + op.step*int64(row)
+			if value < 0 {
+				return out[:start], false
+			}
+			if len(op.data) != 0 {
+				pos += scanCopyFast(out[pos:], op.data)
+			}
+			pos += scanCopyFast(out[pos:], op.prefix)
+			digits := pos
+			if op.pad != 0 && op.width == 8 && value < 100_000_000 {
+				scanWriteFixedUint8(out[pos:], uint32(value))
+				pos += 8
+			} else if value < 1_000_000 {
+				pos += scanWriteCanonicalUint6(out[pos:], uint64(value))
+			} else {
+				pos = len(strconv.AppendUint(out[:pos], uint64(value), 10))
+			}
+			if op.pad != 0 && op.width != 8 {
+				width := int(op.width)
+				n := pos - digits
+				if n > width {
+					return out[:start], false
+				}
+				if n < width {
+					gap := width - n
+					copy(out[digits+gap:pos+gap], out[digits:pos])
+					for at := digits; at < digits+gap; at++ {
+						out[at] = '0'
+					}
+					pos += gap
+				}
+			}
+			if len(op.suffix) == 1 {
+				out[pos] = op.suffix[0]
+				pos++
+			} else if len(op.suffix) != 0 {
+				pos += scanCopyFast(out[pos:], op.suffix)
+			}
+		case scanHoleFOR:
+			var offset uint64
+			if width := int(op.width); width != 0 {
+				bitPos := ordinal * width
+				byteAt := bitPos >> 3
+				if byteAt+8 <= len(op.data) {
+					offset = (binary.LittleEndian.Uint64(op.data[byteAt:]) >> uint(bitPos&7)) & op.mask
+				} else {
+					var ok bool
+					offset, ok = scanReadBitsAt(op.data, bitPos, width)
+					if !ok {
+						return out[:start], false
+					}
+				}
+			}
+			pos += scanCopyFast(out[pos:], op.prefix)
+			pos += scanWriteCanonicalInt(out[pos:], op.base+int64(offset))
+		case scanHoleDate:
+			var offset uint64
+			if width := int(op.width); width != 0 {
+				bitPos := ordinal * width
+				byteAt := bitPos >> 3
+				if byteAt+8 <= len(op.data) {
+					offset = (binary.LittleEndian.Uint64(op.data[byteAt:]) >> uint(bitPos&7)) & op.mask
+				} else {
+					var ok bool
+					offset, ok = scanReadBitsAt(op.data, bitPos, width)
+					if !ok {
+						return out[:start], false
+					}
+				}
+			}
+			pos += scanCopyFast(out[pos:], op.prefix)
+			day := int32(op.base) + int32(offset)
+			if day >= 0 && day < dateLimit {
+				scanWriteCompactDate12(out[pos:], day)
+				pos += 12
+			} else {
+				tmp := appendCompactDateArithmetic(out[:pos], day)
+				if len(tmp) > len(out) {
+					out = tmp
+				}
+				pos = len(tmp)
+			}
+		default:
+			return out[:start], false
+		}
+	}
+	tailStart := uint32(0)
+	if holes != 0 {
+		tailStart = meta.ends[holes-1]
+	}
+	pos += scanCopyFast(out[pos:], static[tailStart:meta.ends[holes]])
+	return out[:pos], true
+}
+
+// skipValue advances sequential stream state for one row without rendering its
+// JSON bytes. Used by ConsumeCurrentLeafBaseDecoded when an overlay entry
+// replaces or deletes a base row.
+func (d *CompactPrimaryScanDecoder) skipValue(
+	v *CompactPrimaryStripeView,
+	bucket BucketID,
+	row, shape, ordinal int,
+) bool {
+	if d == nil || v == nil {
+		return true
+	}
+	if d.prepared && d.bucket == bucket &&
+		d.generation == v.header.Generation && row <= d.lastRow {
+		d.prepared = false
+	}
+	d.prepare(v, bucket)
+	if !d.supported || shape < 0 || shape >= v.shapeCount {
+		var discard [256]byte
+		_, ok := d.appendValue(discard[:0], v, bucket, row, shape, ordinal)
+		return ok
+	}
+	meta := &d.shapes[shape]
+	if d.shapeMaxRow[shape] != 0 {
+		d.lastRow = row
+		firstStream := int(meta.first)
+		holes := int(meta.holes)
+		for hole := range holes {
+			streamAt := firstStream + hole
+			fast := &d.streamFast[streamAt]
+			sv := &d.streamView[streamAt]
+			if fast.kind == scanHoleRankAffine {
+				if row < 0 || row >= sv.count {
+					return false
+				}
+				d.streams[streamAt].next = row + 1
+			} else {
+				if ordinal < 0 || ordinal >= sv.count {
+					return false
+				}
+				d.streams[streamAt].next = ordinal + 1
+			}
+		}
+		return true
+	}
+	var discard [256]byte
+	_, ok := d.appendValue(discard[:0], v, bucket, row, shape, ordinal)
+	return ok
 }
 
 // Keep the rank-aware renderer out of the legacy scan loop's frame and

@@ -487,11 +487,7 @@ func (c *PrimaryGraphCursor) consumeCurrentLeafBase(
 		if !ok || !bytes.Equal(c.spliceScratch, key) {
 			return ErrCommonPrimaryLeafCorrupt
 		}
-		c.spliceScratch, ok = decoder.appendValue(
-			c.spliceScratch[:0], &c.leaf, c.leafBucket,
-			c.row, shape, ordinal,
-		)
-		if !ok {
+		if !decoder.skipValue(&c.leaf, c.leafBucket, c.row, shape, ordinal) {
 			return ErrCommonPrimaryLeafCorrupt
 		}
 	}
@@ -749,6 +745,41 @@ func (c *PrimaryGraphCursor) visitCurrentLeafInlineUntil(
 ) (overflowKey []byte, overflow PageRef, err error) {
 	if limit < c.row || limit > c.leaf.Len() {
 		return nil, PageRef{}, ErrCommonPrimaryLeafCorrupt
+	}
+	if !c.keysOnly && c.accumulate == nil && decoder != nil && len(c.leaf.overflow) == 0 {
+		singleShape := c.leaf.shapeCount == 1
+		buf := c.spliceScratch
+		for c.row < limit {
+			buf = buf[:0]
+			var ok bool
+			var shape, ordinal int
+			if singleShape {
+				shape = 0
+				ordinal = c.row
+			} else {
+				shape = c.leaf.rowShape(c.row)
+				ordinal = c.sequentialShapeOrdinal(c.row, shape)
+			}
+			var keyEnd int
+			buf, keyEnd, ok = decoder.appendKeyAndValue(
+				buf, &c.leaf, c.leafBucket,
+				c.row, shape, ordinal,
+			)
+			if !ok {
+				c.spliceScratch = buf
+				return nil, PageRef{}, fmt.Errorf(
+					"%w: compact value bucket=%d row=%d shape=%d ordinal=%d",
+					ErrCommonPrimaryLeafCorrupt, c.leafBucket, c.row, shape, ordinal,
+				)
+			}
+			c.row++
+			if err := fn(buf[:keyEnd:keyEnd], buf[keyEnd:]); err != nil {
+				c.spliceScratch = buf
+				return nil, PageRef{}, err
+			}
+		}
+		c.spliceScratch = buf
+		return nil, PageRef{}, nil
 	}
 	for c.row < limit {
 		if c.keysOnly {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
@@ -308,6 +309,19 @@ func (c *Table) capturePrimaryCurrentScanWriterHeld(
 	return view, primaryCurrentScanPin{lease: lease}, true, nil
 }
 
+var compactPrimaryScanDecoderPool = sync.Pool{
+	New: func() any { return new(storeio.CompactPrimaryScanDecoder) },
+}
+
+func acquireCompactPrimaryScanDecoder() *storeio.CompactPrimaryScanDecoder {
+	return compactPrimaryScanDecoderPool.Get().(*storeio.CompactPrimaryScanDecoder)
+}
+
+func releaseCompactPrimaryScanDecoder(d *storeio.CompactPrimaryScanDecoder) {
+	d.ClearBorrowed()
+	compactPrimaryScanDecoderPool.Put(d)
+}
+
 // rangeRawCurrentAt visits the captured cut in key order. A non-empty seek
 // starts at the first row of the leaf that holds seek instead of the first
 // leaf; every overlay record of that leaf or a later one is still merged, and
@@ -331,7 +345,8 @@ func (c *Table) rangeRawCurrentAt(
 	}
 	bounds := c.primaryLeafBounds(state)
 	var cursor storeio.PrimaryGraphCursor
-	var decoder storeio.CompactPrimaryScanDecoder
+	decoder := acquireCompactPrimaryScanDecoder()
+	defer releaseCompactPrimaryScanDecoder(decoder)
 	if err := storeio.InitPrimaryGraphCursorLeafAt(
 		&cursor, c.cache, state.root.PrimaryRoot,
 		catalogBounds, bounds, seek,
@@ -343,7 +358,7 @@ func (c *Table) rangeRawCurrentAt(
 	if view.generation == state.root.PrimaryRoot.Generation {
 		cursor.AdoptSpliceScratch(scratch)
 		for {
-			key, ref, err := cursor.VisitInlineDecoded(&decoder, fn)
+			key, ref, err := cursor.VisitInlineDecoded(decoder, fn)
 			scratch = cursor.ReleaseSpliceScratch()
 			if err != nil {
 				return scratch, fmt.Errorf("current rooted scan: %w", err)
@@ -483,7 +498,7 @@ func (c *Table) rangeRawCurrentAt(
 			}
 
 			scratch, err = c.visitRangeRawCurrentBaseUntil(
-				&cursor, &decoder, rank, scratch, bounds, fn,
+				&cursor, decoder, rank, scratch, bounds, fn,
 			)
 			if err != nil {
 				return scratch, fmt.Errorf(
@@ -494,7 +509,7 @@ func (c *Table) rangeRawCurrentAt(
 			if matchesBase {
 				cursor.AdoptSpliceScratch(scratch)
 				consumeErr := cursor.ConsumeCurrentLeafBaseDecoded(
-					&decoder, key,
+					decoder, key,
 				)
 				scratch = cursor.ReleaseSpliceScratch()
 				if consumeErr != nil {
@@ -516,7 +531,7 @@ func (c *Table) rangeRawCurrentAt(
 			}
 		}
 		scratch, err = c.visitRangeRawCurrentBaseUntil(
-			&cursor, &decoder, leaf.Len(), scratch, bounds, fn,
+			&cursor, decoder, leaf.Len(), scratch, bounds, fn,
 		)
 		if err != nil {
 			return scratch, fmt.Errorf(
