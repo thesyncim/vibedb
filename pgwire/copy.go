@@ -10,6 +10,7 @@ import (
 	"math/bits"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/pginput"
@@ -824,7 +825,7 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) (resultErr error) {
 	// Fast path: stream COPY TEXT/CSV/BINARY directly through CopyColumnarStage
 	// into sql/driver's direct typed bulk overlay writer, bypassing per-row []any
 	// boxing, SQL INSERT AST walking, savepoints, and vibejson tape validation.
-	if startedTx && chunkLimit == 0 && len(cmd.forceNull) == 0 && len(cmd.forceNotNull) == 0 {
+	if cmd.schema != "pg_temp" && startedTx && chunkLimit == 0 && len(cmd.forceNull) == 0 && len(cmd.forceNotNull) == 0 {
 		if bulkSess, ok := s.sql.(interface {
 			BeginCopyBulk(context.Context, string, []string) (*sqldriver.CopyBulkWriter, bool, error)
 		}); ok {
@@ -1352,9 +1353,13 @@ func (s *session) executeCopyFromStdinColumnar(
 	}
 	bulkCols := make([]sqldriver.CopyColumnBatch, len(specs))
 	var rowCount int64
+	lastJobReport := time.Now()
 	onBatch := func(cols []CopyColumnSlab, rows int) error {
 		if s.takeCancel() {
 			return s.queryCanceledError()
+		}
+		if err := ctx.Err(); err != nil {
+			return asPGError(err)
 		}
 		if rowLimit > 0 && rowCount+int64(rows) > int64(rowLimit) {
 			return newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
@@ -1365,10 +1370,11 @@ func (s *session) executeCopyFromStdinColumnar(
 		if diskErr := resourceguard.CheckDiskWatermark(); diskErr != nil {
 			return asPGError(diskErr)
 		}
-		if job != nil && rowCount > 0 {
+		if job != nil && rowCount > 0 && time.Since(lastJobReport) >= 250*time.Millisecond {
 			if e := job.Report(ctx, uint64(rowCount)); e != nil {
 				return asPGError(e)
 			}
+			lastJobReport = time.Now()
 		}
 		for i := range cols {
 			c := &cols[i]

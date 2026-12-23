@@ -423,17 +423,21 @@ func TestOLAPSuiteZeroAllocWarmVecVMQueries(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner := NewOLAPRunner(1)
-	if _, err := runner.RunHitsQ1(hits); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := runner.RunHitsQ2(hits); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := runner.RunHitsQ7(hits); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := runner.RunHitsQ23(hits); err != nil {
-		t.Fatal(err)
+	// Warm past JITPromoteHits (4) so Tier-2 promotion and compile-time oracle
+	// selfcheck finish before measuring steady-state allocations.
+	for range 8 {
+		if _, err := runner.RunHitsQ1(hits); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runner.RunHitsQ2(hits); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runner.RunHitsQ7(hits); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runner.RunHitsQ23(hits); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for _, tc := range []struct {
 		name string
