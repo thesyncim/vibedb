@@ -26,6 +26,10 @@ type coordinatorSourcePlan struct {
 	dispatch      *plan
 	explanation   Explanation
 	joinPlan      *queryplanner.JoinTreePlan
+	distJoinPlan  *DistributedPhysicalPlan
+	twoStageAgg   bool
+	twoStageSpec  PartialAggSpec
+	windowMode    DistributedWindowMode
 	sources       coordinatorSources
 	fullyFiltered map[string]bool
 }
@@ -94,6 +98,35 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 		}
 		fmt.Fprintf(&description, "\n  JoinPlan algorithm=%s est_rows=%.1f strategy=%s pairs=%d order=[%s]",
 			jp.Algorithm, jp.Root.EstimatedRows, jp.Root.Strategy, jp.CsgCmpPairs, strings.Join(orderNames, ","))
+	}
+	var distJoinPlanPtr *DistributedPhysicalPlan
+	if dp, ok := planCoordinatorDistributedPhysicalJoin(snap, prepared.statement.Select, profile); ok && dp.Root >= 0 {
+		distJoinPlanPtr = &dp
+		for i := int16(0); i < dp.Len; i++ {
+			node := &dp.Nodes[i]
+			if node.DistMode == DistJoinNone {
+				continue
+			}
+			modeLabel := node.DistMode.String()
+			if node.Flags&DistFlagPredicateTransfer != 0 {
+				modeLabel += "+DBLM1"
+			}
+			fmt.Fprintf(&description, "\n  DistJoin mode=%s est_rows=%.1f net_bytes=%.0f bloom_bytes=%d total_cost=%.1f",
+				modeLabel, node.EstRows, node.NetBytes, node.BloomBytes, node.TotalCost)
+		}
+	}
+	twoStageSpec, twoStageAgg := planCoordinatorTwoStageAgg(prepared.statement.Select)
+	if twoStageAgg {
+		fmt.Fprintf(&description, "\n  TwoStagePartialAgg groups=%d aggs=%d wire=XCB2",
+			len(twoStageSpec.GroupKeyCols), len(twoStageSpec.Aggs))
+	}
+	winMode, hasWindow := planCoordinatorWindowMode(snap, prepared.statement.Select)
+	if hasWindow {
+		if winMode == WindowModeAligned {
+			fmt.Fprintf(&description, "\n  AlignedWindow mode=%s", winMode)
+		} else {
+			fmt.Fprintf(&description, "\n  RepartitionXCB2Window mode=%s", winMode)
+		}
 	}
 	scanReadCut := q.ReadCut
 	scanReadCutPinned := q.ReadCutPinned
@@ -208,6 +241,10 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 		dispatch:      all,
 		explanation:   explanation,
 		joinPlan:      joinPlanPtr,
+		distJoinPlan:  distJoinPlanPtr,
+		twoStageAgg:   twoStageAgg,
+		twoStageSpec:  twoStageSpec,
+		windowMode:    winMode,
 		sources:       sources,
 		fullyFiltered: fullyFiltered,
 	}, nil

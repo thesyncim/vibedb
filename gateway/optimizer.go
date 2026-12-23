@@ -6,9 +6,12 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/storeio"
 	queryplanner "github.com/thesyncim/vibedb/planner"
+	queryengine "github.com/thesyncim/vibedb/query"
 	bootstrap "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -749,6 +752,311 @@ func optimizeCoordinatorJoinPlan(
 	hg.Objective = queryplanner.DefaultObjective()
 	hg.Objective.MaxMemory = float64(effProfile.MaxAggregateBytes)
 	return queryplanner.PlanJoinTree(hg), true
+}
+
+type coordinatorDistColKey struct {
+	table int
+	col   string
+}
+
+type coordinatorDistCBOScratch struct {
+	planner    DistributedCBOPlanner
+	relsBuf    [8]DistRelation
+	statsBuf   [8]storeio.VCS1StatsView
+	groupNames [8]distribution.DistributionName
+	edgesBuf   [16]DistJoinEdge
+	colKeysBuf [32]coordinatorDistColKey
+}
+
+var sharedDistCBOPlannerPool = sync.Pool{
+	New: func() any { return &coordinatorDistCBOScratch{} },
+}
+
+// planCoordinatorDistributedPhysicalJoin runs SD1's zero-alloc
+// PlanDistributedPhysicalJoin over a multi-table SELECT statement using catalog
+// placements, shard counts, and statistics to select Colocated, BroadcastCSB2,
+// RepartitionXCB2(+DBLM1), or CoordinatorGather(+DBLM1) physical join modes.
+func planCoordinatorDistributedPhysicalJoin(
+	snap *Snapshot,
+	stmt *bootstrap.SelectStmt,
+	profile Profile,
+) (DistributedPhysicalPlan, bool) {
+	if snap == nil || stmt == nil || stmt.Set != nil || len(stmt.From) < 2 || len(stmt.From) > MaxDistributedPlanNodes/2 {
+		return DistributedPhysicalPlan{}, false
+	}
+	n := len(stmt.From)
+	for i := range n {
+		if stmt.From[i].Kind != bootstrap.RelationTable || stmt.From[i].Name == "" {
+			return DistributedPhysicalPlan{}, false
+		}
+	}
+
+	sc := sharedDistCBOPlannerPool.Get().(*coordinatorDistCBOScratch)
+	defer sharedDistCBOPlannerPool.Put(sc)
+
+	rels := sc.relsBuf[:0]
+	if n > len(sc.relsBuf) {
+		rels = make([]DistRelation, 0, n)
+	}
+	stats := sc.statsBuf[:n]
+	if n > len(sc.statsBuf) {
+		stats = make([]storeio.VCS1StatsView, n)
+	}
+	groupNames := sc.groupNames[:0]
+	colKeys := sc.colKeysBuf[:0]
+
+	internGroup := func(name distribution.DistributionName) uint16 {
+		for i := range groupNames {
+			if groupNames[i] == name {
+				return uint16(i + 1)
+			}
+		}
+		groupNames = append(groupNames, name)
+		return uint16(len(groupNames))
+	}
+	internCol := func(table int, col string) uint32 {
+		for i := range colKeys {
+			if colKeys[i].table == table && colKeys[i].col == col {
+				return uint32(i + 1)
+			}
+		}
+		colKeys = append(colKeys, coordinatorDistColKey{table: table, col: col})
+		return uint32(len(colKeys))
+	}
+
+	var maxShards uint16 = 1
+	for i, ref := range stmt.From {
+		var rowBytes uint32 = 128
+		var rowCount uint64 = 1000
+		var ts TableStatistic
+		var hasTS bool
+		if stat, ok := snap.Statistics(ref.Name); ok {
+			ts = stat
+			hasTS = true
+			if rb := ts.RowBytes().Normalize(128).Value; rb > 0 {
+				rowBytes = uint32(max(16, math.Round(rb)))
+			}
+			if rc := ts.Rows().Normalize(1000).Value; rc > 0 {
+				rowCount = uint64(max(1, math.Round(rc)))
+			}
+		}
+		stats[i] = storeio.VCS1StatsView{RowCount: rowCount, Verified: true}
+
+		pl := DistTablePlacement{
+			ShardCount:    1,
+			PartitionKind: ShardPartitionSingle,
+			RowBytes:      rowBytes,
+		}
+		if placement, _, manifest, ok := snap.plannerTableFor(ref.Name); ok {
+			shards := uint16(max(1, manifest.ShardCount()))
+			pl.ShardCount = shards
+			pl.PlacementGroupID = internGroup(placement.Distribution)
+			if shards > maxShards {
+				maxShards = shards
+			}
+			switch {
+			case shards > 1 && len(placement.Columns) == 1:
+				pl.PartitionKind = ShardPartitionHash
+				colName := stripLeadingSlash(placement.Columns[0])
+				pl.PartitionColID = internCol(i, colName)
+				if hasTS {
+					if cs, ok := ts.Column(placement.Columns[0]); ok {
+						if ndv := cs.Distinct().Normalize(0).Value; ndv > 0 {
+							pl.JoinKeyNDV = uint64(max(1, math.Round(ndv)))
+						}
+					}
+				}
+			case shards > 1 && len(placement.Columns) > 1:
+				pl.PartitionKind = ShardPartitionHash
+			case shards > 1:
+				pl.PartitionKind = ShardPartitionRandom
+			default:
+				pl.PartitionKind = ShardPartitionSingle
+			}
+		}
+		rels = append(rels, DistRelation{
+			TableID:   uint32(i + 1),
+			Stats:     &stats[i],
+			Caps:      queryengineCaps(rowBytes),
+			Placement: pl,
+		})
+	}
+
+	edges := sc.edgesBuf[:0]
+	addEdge := func(lSrc, rSrc int, lCol, rCol string) {
+		if lSrc < 0 || lSrc >= n || rSrc < 0 || rSrc >= n || lSrc == rSrc {
+			return
+		}
+		if lSrc > rSrc {
+			lSrc, rSrc = rSrc, lSrc
+			lCol, rCol = rCol, lCol
+		}
+		lID := internCol(lSrc, lCol)
+		rID := internCol(rSrc, rCol)
+		for i := range edges {
+			if int(edges[i].Left) == lSrc && int(edges[i].Right) == rSrc &&
+				edges[i].LeftColID == lID && edges[i].RightColID == rID {
+				return
+			}
+		}
+		edges = append(edges, DistJoinEdge{
+			Left:       uint8(lSrc),
+			Right:      uint8(rSrc),
+			LeftColID:  lID,
+			RightColID: rID,
+			EquiJoin:   true,
+		})
+	}
+	for i := 1; i < n; i++ {
+		ref := stmt.From[i]
+		if ref.On != nil {
+			for _, key := range ref.On.Keys {
+				if key.Left == nil || key.Right == nil || len(key.Left.Segments) == 0 || len(key.Right.Segments) == 0 {
+					continue
+				}
+				addEdge(key.Left.Source, key.Right.Source, key.Left.Segments[0].Key, key.Right.Segments[0].Key)
+			}
+		}
+		jt := mapSQLJoinType(ref.Join)
+		if jt == queryplanner.JoinInner || jt == queryplanner.JoinCross {
+			whereEdges := extractCoordinatorJoinEdgesForSource(stmt.Where, i)
+			for _, we := range whereEdges {
+				addEdge(we.Left, we.Right, we.LeftCol, we.RightCol)
+			}
+		}
+	}
+
+	// Prefer the actual join-edge column's NDV for DBLM1 Bloom survival
+	// estimation (falling back to the distribution key's NDV only if absent).
+	for i := range edges {
+		lIdx := int(edges[i].Left)
+		rIdx := int(edges[i].Right)
+		if lCol := colKeys[edges[i].LeftColID-1].col; lCol != "" {
+			if ts, ok := snap.Statistics(stmt.From[lIdx].Name); ok {
+				if cs, ok := ts.Column("/" + lCol); ok {
+					if ndv := cs.Distinct().Normalize(0).Value; ndv > 0 {
+						rels[lIdx].Placement.JoinKeyNDV = uint64(max(1, math.Round(ndv)))
+					}
+				}
+			}
+		}
+		if rCol := colKeys[edges[i].RightColID-1].col; rCol != "" {
+			if ts, ok := snap.Statistics(stmt.From[rIdx].Name); ok {
+				if cs, ok := ts.Column("/" + rCol); ok {
+					if ndv := cs.Distinct().Normalize(0).Value; ndv > 0 {
+						rels[rIdx].Placement.JoinKeyNDV = uint64(max(1, math.Round(ndv)))
+					}
+				}
+			}
+		}
+	}
+
+	_ = profile
+	in := DistCBOInput{
+		Relations:         rels,
+		Edges:             edges,
+		NodeCount:         maxShards,
+		Params:            DefaultDistCBOCostParams(),
+		AllowCrossProduct: len(edges) == 0,
+	}
+	return PlanDistributedPhysicalJoin(in, &sc.planner)
+}
+
+func queryengineCaps(rowBytes uint32) queryengine.CBOStorageCaps {
+	return queryengine.CBOStorageCaps{RowBytes: rowBytes}
+}
+
+// planCoordinatorTwoStageAgg reports whether stmt is eligible for SD2
+// two-stage partial-to-final aggregation (COUNT, SUM, MIN, MAX, AVG as
+// (sum, count) over XCB2/CSB2 blocks).
+func planCoordinatorTwoStageAgg(stmt *bootstrap.SelectStmt) (PartialAggSpec, bool) {
+	if stmt == nil || stmt.Set != nil || stmt.Distinct || len(stmt.Windows) != 0 {
+		return PartialAggSpec{}, false
+	}
+	var spec PartialAggSpec
+	hasAgg := false
+	for i := range stmt.Columns {
+		c := &stmt.Columns[i]
+		if c.Window != nil {
+			return PartialAggSpec{}, false
+		}
+		if c.Agg == bootstrap.AggNone {
+			continue
+		}
+		if c.AggDistinct || c.AggFilter != nil || c.Scalar != nil {
+			return PartialAggSpec{}, false
+		}
+		hasAgg = true
+		var op PartialAggOp
+		inputCol := -1
+		if c.Path != nil && len(c.Path.Segments) > 0 {
+			inputCol = i
+		}
+		switch c.Agg {
+		case bootstrap.AggCount:
+			op = PartialAggCount
+		case bootstrap.AggSum:
+			if inputCol < 0 {
+				return PartialAggSpec{}, false
+			}
+			op = PartialAggSum
+		case bootstrap.AggMin:
+			if inputCol < 0 {
+				return PartialAggSpec{}, false
+			}
+			op = PartialAggMin
+		case bootstrap.AggMax:
+			if inputCol < 0 {
+				return PartialAggSpec{}, false
+			}
+			op = PartialAggMax
+		case bootstrap.AggAvg:
+			if inputCol < 0 {
+				return PartialAggSpec{}, false
+			}
+			op = PartialAggAvg
+		default:
+			return PartialAggSpec{}, false
+		}
+		spec.Aggs = append(spec.Aggs, PartialAggField{Op: op, InputCol: inputCol})
+	}
+	if !hasAgg {
+		return PartialAggSpec{}, false
+	}
+	for i := range stmt.GroupBy {
+		if stmt.GroupBy[i] == nil || len(stmt.GroupBy[i].Segments) == 0 {
+			return PartialAggSpec{}, false
+		}
+		spec.GroupKeyCols = append(spec.GroupKeyCols, i)
+	}
+	return spec, true
+}
+
+// planCoordinatorWindowMode classifies a SELECT with window functions as
+// WindowModeAligned (zero-shuffle) or WindowModeRepartition (XCB2 shuffle)
+// using SD2's PlanDistributedWindowModeFromSQL against the driving table's
+// shard distribution key pointers.
+func planCoordinatorWindowMode(snap *Snapshot, stmt *bootstrap.SelectStmt) (DistributedWindowMode, bool) {
+	if snap == nil || stmt == nil || stmt.Set != nil || len(stmt.From) == 0 {
+		return 0, false
+	}
+	hasWindow := false
+	for i := range stmt.Columns {
+		if stmt.Columns[i].Window != nil {
+			hasWindow = true
+			break
+		}
+	}
+	if !hasWindow {
+		return 0, false
+	}
+	var distKeys []string
+	if stmt.From[0].Kind == bootstrap.RelationTable && stmt.From[0].Name != "" {
+		if placement, _, _, ok := snap.plannerTableFor(stmt.From[0].Name); ok {
+			distKeys = placement.Columns
+		}
+	}
+	return PlanDistributedWindowModeFromSQL(stmt, distKeys), true
 }
 
 func pointerTopLevelColumn(pointer string) (string, bool) {
