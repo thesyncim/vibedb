@@ -2389,7 +2389,7 @@ func TestBufferedJournalDeltaIneligibleMutationsPhysicallyFold(t *testing.T) {
 			options: journalDeltaTestOptions,
 			mutate: func(t *testing.T, coll *Table) {
 				raw := []byte(fmt.Sprintf(
-					`{"group":55,"pad":%q}`, strings.Repeat("i", 900),
+					`{"group":55,"pad":%q}`, strings.Repeat("i", coll.options.InlineValueBytes+128),
 				))
 				created, err := coll.Put([]byte("fresh-growing-key"), raw)
 				if err != nil || !created {
