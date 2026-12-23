@@ -25,6 +25,10 @@ import (
 	"github.com/thesyncim/vibejson/x/keyhash"
 )
 
+func init() {
+	durable.RegisterAutoSidecarCloseHook(DetachFileBSI)
+}
+
 // ExecOptions controls execution resource bounds. The zero value selects one
 // worker per GOMAXPROCS, the default batch, memory, result, exact-aggregate,
 // spill, and join budgets, so a caller who does not care never has to fill it
@@ -757,6 +761,11 @@ func (p *plan) runFileInto(
 		}
 	}
 	if rangeSource == nil && len(p.joins) == 0 && len(p.marks) == 0 && snapshot.Len() > 0 && e.Options.Cancel == nil {
+		if sb := snapshot.AutoSidecarBundle(); sb != nil && lookupFileBSI(snapshot) == nil {
+			if fb := FileBSIBundleFromSidecar(sb); fb != nil {
+				AttachFileBSI(fb)
+			}
+		}
 		if handled, bsiErr := p.tryRunFileBSI(e, snapshot, stats); handled {
 			return bsiErr
 		}

@@ -160,6 +160,11 @@ type Table struct {
 	tinUseClock          uint64          // orders tinBuilds by recency of use
 	tinCompactor         tinCompactor    // layered builds onto scratch bases, off the query path
 	tinSaver             tinSidecarSaver // durable builds to tinSidecarPath, off the query path
+	autoSidecarMu        sync.Mutex
+	autoSidecarLoaded    atomic.Bool
+	autoSidecar          atomic.Pointer[SidecarBundle]
+	autoSidecarPath      string
+	autoSidecarRetired   []*SidecarBundle
 	closed               bool
 	closeDone            bool
 	closePhase           collectionClosePhase
