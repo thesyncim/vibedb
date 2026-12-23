@@ -204,6 +204,7 @@ func TestRF3ReadAuthorityIncarnationCacheIsMonotonicBoundedAndExpiring(t *testin
 	value := cache.values[target.key]
 	value.seen -= 2 * time.Minute
 	cache.values[target.key] = value
+	cache.publishEntriesLocked()
 	cache.mu.Unlock()
 	if incarnation, ok, err := cache.Lookup(group, 2); err != nil || ok || incarnation != 0 {
 		t.Fatalf("expired incarnation remained usable: incarnation=%d ok=%v err=%v", incarnation, ok, err)
