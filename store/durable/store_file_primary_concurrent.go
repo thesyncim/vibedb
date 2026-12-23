@@ -328,11 +328,16 @@ func (p *primaryConcurrentContextPool) release(
 	}
 	if p.waiters.Load() != 0 ||
 		p.free.Load()&primaryConcurrentPoolClosed != 0 {
-		// Locking around Signal closes the check/sleep race: a waiter either
-		// observes the returned bit while holding waitMu or is already queued
-		// when this signal is issued.
+		// Locking around Signal/Broadcast closes the check/sleep race: a waiter
+		// either observes the returned bit while holding waitMu or is already
+		// queued. Signal wakes exactly one waiter for the single returned slot;
+		// Broadcast is reserved for close().
 		p.waitMu.Lock()
-		p.wait.Broadcast()
+		if p.free.Load()&primaryConcurrentPoolClosed != 0 {
+			p.wait.Broadcast()
+		} else {
+			p.wait.Signal()
+		}
 		p.waitMu.Unlock()
 	}
 }
@@ -768,24 +773,11 @@ func (c *Table) tryConcurrentPrimaryPut(
 		return false, false, storeio.ErrSegmentedTabletRouterCorrupt
 	}
 
-	stripe := &c.primaryConcurrentStripes[primaryConcurrentStripeIndex(route.Bucket)]
-	if !stripe.mu.TryLock() {
-		// Wait only for this bounded leaf stripe. Falling back to the exclusive
-		// writer here makes Go's RWMutex writer preference convoy every unrelated
-		// shared writer behind a single same-leaf collision.
-		if concurrentPrimaryStripeContendedHook != nil {
-			concurrentPrimaryStripeContendedHook(route.Bucket)
-		}
-		started := time.Now()
-		stripe.mu.Lock()
-		c.concurrentPrimaryStripeWaitNS.observe(uint64(time.Since(started)))
-	}
-	defer stripe.mu.Unlock()
-
-	// A prior writer for this bucket publishes state before releasing the same
-	// stripe. Reload after acquiring it so overlay lookup includes that writer;
-	// unrelated buckets may continue to advance the global generation without
-	// invalidating this bucket-local size calculation.
+	// Acquire the immutable compact leaf and locate the base key BEFORE taking
+	// the per-bucket stripe lock. Because c.writer.RLock() is held throughout,
+	// router and leaf contents cannot change; keeping this read-only work
+	// outside stripe.mu sharply reduces same-leaf lock hold time under 32–64
+	// concurrent writers.
 	logicalView, logicalOK := c.writerLogicalView()
 	state = logicalView.state
 	if !logicalOK || state == nil {
@@ -826,6 +818,29 @@ func (c *Table) tryConcurrentPrimaryPut(
 			"concurrent put posting slot bucket=%d rank=%d: %w",
 			route.Bucket, baseRank, storeio.ErrCommonPrimaryLeafCorrupt,
 		)
+	}
+
+	stripe := &c.primaryConcurrentStripes[primaryConcurrentStripeIndex(route.Bucket)]
+	if !stripe.mu.TryLock() {
+		// Wait only for this bounded leaf stripe. Falling back to the exclusive
+		// writer here makes Go's RWMutex writer preference convoy every unrelated
+		// shared writer behind a single same-leaf collision.
+		if concurrentPrimaryStripeContendedHook != nil {
+			concurrentPrimaryStripeContendedHook(route.Bucket)
+		}
+		started := time.Now()
+		stripe.mu.Lock()
+		c.concurrentPrimaryStripeWaitNS.observe(uint64(time.Since(started)))
+	}
+	defer stripe.mu.Unlock()
+
+	// Reload logical generation after acquiring stripe.mu so overlay lookup
+	// observes any prior writer that just published on this bucket; state/router
+	// remain pinned by c.writer.RLock().
+	logicalView, logicalOK = c.writerLogicalView()
+	if !logicalOK || logicalView.state == nil {
+		leafLease.Release()
+		return false, false, ErrClosed
 	}
 	current, disposition, overlaySlot, previousWide := c.primaryUnifiedOverlay.lookupWithWide(
 		route.Bucket, route.Hash, key, logicalView.generation,
