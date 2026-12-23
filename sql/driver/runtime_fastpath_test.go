@@ -106,6 +106,200 @@ func seedRuntimeFastPathDB(tb testing.TB, withTSVector bool, withGIN bool, rows 
 	return db, sqlDB, dbPath
 }
 
+func TestRuntimeQueryIntoVRS1JoinParity(t *testing.T) {
+	ctx := context.Background()
+	db, sqlDB := seedVRS1JoinDB(t, 2000, 400, 25, false)
+	for _, tbl := range []string{"orders", "items", "categories"} {
+		if _, err := db.RefreshTableVRS1(tbl); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fastSess, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fastSess.Close()
+
+	// Explicit transaction bypasses VRS1Join fast path while preserving query.Cell types.
+	refSess, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer refSess.Close()
+	if err := refSess.Begin(ctx, TxOptions{Isolation: IsolationReadCommitted}); err != nil {
+		t.Fatal(err)
+	}
+	defer refSess.Rollback(ctx)
+
+	run := func(sess *Session, sqlText string, args []any, checkSnap bool) ([][]capturedCell, []string) {
+		t.Helper()
+		p, err := sess.Prepare(ctx, sqlText)
+		if err != nil {
+			t.Fatalf("Prepare(%s): %v", sqlText, err)
+		}
+		defer p.Close()
+		var cur Cursor
+		if err := p.QueryInto(ctx, args, &cur); err != nil {
+			t.Fatalf("QueryInto(%s): %v", sqlText, err)
+		}
+		defer cur.Close()
+		if checkSnap {
+			snap := cur.Snapshot()
+			snapCount := 0
+			for snap.Next() {
+				snapCount++
+			}
+			got, cols := captureCursorRows(t, &cur)
+			if snapCount != len(got) {
+				t.Fatalf("%s: snapshot rows=%d cursor rows=%d", sqlText, snapCount, len(got))
+			}
+			return got, cols
+		}
+		return captureCursorRows(t, &cur)
+	}
+
+	cases := []struct {
+		name string
+		sql  string
+		args []any
+	}{
+		{"3way_sum_limit", `SELECT c.name, SUM(o.amount) FROM orders o INNER JOIN items i ON o.item_id = i.id INNER JOIN categories c ON i.cat_id = c.id GROUP BY c.name ORDER BY 2 DESC LIMIT 10`, nil},
+		{"3way_all_aggs", `SELECT c.name, COUNT(*), COUNT(o.amount), SUM(o.amount), AVG(o.amount), MIN(o.amount), MAX(o.amount) FROM orders o INNER JOIN items i ON o.item_id = i.id INNER JOIN categories c ON i.cat_id = c.id GROUP BY c.name ORDER BY 1 ASC NULLS FIRST`, nil},
+		{"3way_filters", `SELECT c.name, SUM(o.amount), COUNT(*) FROM orders o INNER JOIN items i ON o.item_id = i.id INNER JOIN categories c ON i.cat_id = c.id WHERE o.amount > $1 AND i.active = true AND c.tier IN (1, 3, 5) GROUP BY c.name ORDER BY 2 DESC LIMIT 5`, []any{int64(2500)}},
+		{"2way_bool_groupby", `SELECT i.active, COUNT(*), SUM(o.amount), AVG(i.price) FROM orders o INNER JOIN items i ON o.item_id = i.id GROUP BY i.active ORDER BY 1 ASC`, nil},
+		{"ungrouped_3way", `SELECT COUNT(*), SUM(o.amount), AVG(o.amount), MIN(o.qty), MAX(o.qty) FROM orders o INNER JOIN items i ON o.item_id = i.id INNER JOIN categories c ON i.cat_id = c.id`, nil},
+		{"ungrouped_empty", `SELECT COUNT(*), SUM(o.amount), AVG(o.amount) FROM orders o INNER JOIN items i ON o.item_id = i.id INNER JOIN categories c ON i.cat_id = c.id WHERE o.amount < 0`, nil},
+		{"dim_agg_general", `SELECT c.name, SUM(i.price), COUNT(*) FROM orders o INNER JOIN items i ON o.item_id = i.id INNER JOIN categories c ON i.cat_id = c.id GROUP BY c.name ORDER BY 2 DESC`, nil},
+	}
+	for _, qc := range cases {
+		want, wantCols := run(refSess, qc.sql, qc.args, false)
+		got, gotCols := run(fastSess, qc.sql, qc.args, true)
+		if len(gotCols) != len(wantCols) {
+			t.Fatalf("%s: cols got=%v want=%v", qc.name, gotCols, wantCols)
+		}
+		assertCapturedEqual(t, qc.name, got, want)
+	}
+
+	// Verify write invalidation is live through Prepared.QueryInto.
+	if _, err := sqlDB.Exec("INSERT INTO orders (id, item_id, amount, qty, discount, note) VALUES (99999, 2, 500000, 1, 0.0, 'fresh')"); err != nil {
+		t.Fatal(err)
+	}
+	_ = refSess.Rollback(ctx)
+	if err := refSess.Begin(ctx, TxOptions{Isolation: IsolationReadCommitted}); err != nil {
+		t.Fatal(err)
+	}
+	qMut := `SELECT c.name, SUM(o.amount), COUNT(*) FROM orders o INNER JOIN items i ON o.item_id = i.id INNER JOIN categories c ON i.cat_id = c.id GROUP BY c.name ORDER BY 2 DESC LIMIT 10`
+	want, _ := run(refSess, qMut, nil, false)
+	got, _ := run(fastSess, qMut, nil, true)
+	assertCapturedEqual(t, "after_insert", got, want)
+}
+
+func TestRuntimeQueryIntoVRS1JoinZeroAllocs(t *testing.T) {
+	ctx := context.Background()
+	db, _ := seedVRS1JoinDB(t, 2000, 400, 25, false)
+	for _, tbl := range []string{"orders", "items", "categories"} {
+		if _, err := db.RefreshTableVRS1(tbl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fastSess, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fastSess.Close()
+	q := `SELECT c.name, SUM(o.amount) FROM orders o INNER JOIN items i ON o.item_id = i.id INNER JOIN categories c ON i.cat_id = c.id GROUP BY c.name ORDER BY 2 DESC LIMIT 10`
+	p, err := fastSess.Prepare(ctx, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	var cur Cursor
+	warm := func() {
+		if err := p.QueryInto(ctx, nil, &cur); err != nil {
+			t.Fatal(err)
+		}
+		for cur.Next() {
+		}
+		_ = cur.Close()
+	}
+	for range 5 {
+		warm()
+	}
+	if allocs := testing.AllocsPerRun(50, warm); allocs != 0 {
+		t.Fatalf("expected 0 allocs/run warm on live Prepared.QueryInto VRS1Join, got %.2f", allocs)
+	}
+}
+
+func BenchmarkRuntimeQueryIntoVRS1Join(b *testing.B) {
+	ctx := context.Background()
+	db, _ := seedVRS1JoinDB(b, 20000, 10000, 200, false)
+	for _, tbl := range []string{"orders", "items", "categories"} {
+		if _, err := db.RefreshTableVRS1(tbl); err != nil {
+			b.Fatal(err)
+		}
+	}
+	q := `SELECT c.name, SUM(o.amount) FROM orders o INNER JOIN items i ON o.item_id = i.id INNER JOIN categories c ON i.cat_id = c.id GROUP BY c.name ORDER BY 2 DESC LIMIT 10`
+
+	b.Run("baseline-explicit-tx", func(b *testing.B) {
+		sess, err := db.NewSession(ctx)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer sess.Close()
+		if err := sess.Begin(ctx, TxOptions{Isolation: IsolationReadCommitted}); err != nil {
+			b.Fatal(err)
+		}
+		defer sess.Rollback(ctx)
+		p, err := sess.Prepare(ctx, q)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer p.Close()
+		var cur Cursor
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if err := p.QueryInto(ctx, nil, &cur); err != nil {
+				b.Fatal(err)
+			}
+			for cur.Next() {
+			}
+			_ = cur.Close()
+		}
+	})
+
+	b.Run("vrs1-join-live", func(b *testing.B) {
+		sess, err := db.NewSession(ctx)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer sess.Close()
+		p, err := sess.Prepare(ctx, q)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer p.Close()
+		var cur Cursor
+		if err := p.QueryInto(ctx, nil, &cur); err != nil {
+			b.Fatal(err)
+		}
+		for cur.Next() {
+		}
+		_ = cur.Close()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if err := p.QueryInto(ctx, nil, &cur); err != nil {
+				b.Fatal(err)
+			}
+			for cur.Next() {
+			}
+			_ = cur.Close()
+		}
+	})
+}
+
 type capturedCell struct {
 	kind query.ValueType
 	i64  int64
