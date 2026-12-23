@@ -170,6 +170,7 @@ func (r *RawStreamView) Clear() {
 	r.st.ipData = nil
 	r.st.fsst.offsets = rawOffsetIndex{}
 	r.st.fsst.data = nil
+	r.st.alp = ALPView{}
 }
 
 // DecodeInts unpacks every int64 value of a FOR, Delta, or DeltaPack stream
@@ -244,12 +245,18 @@ func (r *RawStreamView) AppendRow(dst []byte, row int) ([]byte, bool) {
 	}
 	if r.kind == RawStreamStructural {
 		start := len(dst)
-		dst = append(dst, '"')
+		quoted := r.st.kind != StructuralALP
+		if quoted {
+			dst = append(dst, '"')
+		}
 		var err error
 		if dst, err = r.st.DecodeRow(dst, row); err != nil {
 			return dst[:start], false
 		}
-		return append(dst, '"'), true
+		if quoted {
+			dst = append(dst, '"')
+		}
+		return dst, true
 	}
 	return r.view.appendValue(dst, row)
 }
@@ -315,7 +322,7 @@ func rawStreamClassify(v *compactStreamView) (RawStreamKind, uint8, bool) {
 			return RawStreamNone, 0, false
 		}
 		sk := StructuralKind(v.data[3])
-		if sk == StructuralRaw || sk > StructuralFSST {
+		if sk == StructuralRaw || sk > StructuralALP {
 			return RawStreamNone, 0, false
 		}
 		return RawStreamStructural, uint8(sk), true

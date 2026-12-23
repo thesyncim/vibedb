@@ -954,3 +954,158 @@ func (r *RawStreamView) FilterUUIDEqInto(dst []uint32, uuid [16]byte) ([]uint32,
 	}
 	return dst, nil
 }
+
+// CountALPDecimalRange counts rows whose exact JSON decimal (StructuralALP)
+// lies in [lo, hi] directly over the compressed ALP1 stream with zero ASCII
+// formatting, zero scratch slice, and zero heap allocations.
+func (r *RawStreamView) CountALPDecimalRange(lo, hi ALPDecimal, loIncl, hiIncl bool) (int, error) {
+	if r == nil || r.kind != RawStreamStructural || r.st.kind != StructuralALP {
+		return 0, ErrRawStreamInvalid
+	}
+	return countALPDecimalRange(&r.st.alp, lo, hi, loIncl, hiIncl)
+}
+
+// FilterALPDecimalRangeInto appends ascending row indices whose exact JSON
+// decimal (StructuralALP) lies in [lo, hi] directly into dst[:0], reusing dst
+// capacity with zero ASCII formatting and zero heap allocations warm.
+func (r *RawStreamView) FilterALPDecimalRangeInto(dst []uint32, lo, hi ALPDecimal, loIncl, hiIncl bool) ([]uint32, error) {
+	if r == nil || r.kind != RawStreamStructural || r.st.kind != StructuralALP {
+		return dst[:0], ErrRawStreamInvalid
+	}
+	return r.st.alp.FilterALPDecimalRangeInto(dst, lo, hi, loIncl, hiIncl)
+}
+
+func countALPDecimalRange(v *ALPView, lo, hi ALPDecimal, loIncl, hiIncl bool) (int, error) {
+	if v == nil || v.mode < ALPModeDecimalRaw {
+		return 0, ErrALPWrongMode
+	}
+	if v.rows == 0 || lo.Scale > alpMaxScale || hi.Scale > alpMaxScale {
+		return 0, nil
+	}
+	if v.mode == ALPModeDecimalRaw {
+		matched := 0
+		off := 0
+		for range v.rows {
+			l := int(binary.LittleEndian.Uint16(v.raw[off : off+2]))
+			if decimalSpellingInRange(v.raw[off+2:off+2+l], lo, hi, loIncl, hiIncl) {
+				matched++
+			}
+			off += 2 + l
+		}
+		return matched, nil
+	}
+	mLo, okLo := alignDecimalBoundLo(lo, v.scale, loIncl, v.minVal, v.maxVal)
+	mHi, okHi := alignDecimalBoundHi(hi, v.scale, hiIncl, v.minVal, v.maxVal)
+	if !okLo || !okHi || mLo > mHi {
+		matched := 0
+		excOff := 0
+		for i := range v.excCount {
+			l := int(binary.LittleEndian.Uint16(v.excLens[i*2:]))
+			if decimalSpellingInRange(v.excData[excOff:excOff+l], lo, hi, loIncl, hiIncl) {
+				matched++
+			}
+			excOff += l
+		}
+		return matched, nil
+	}
+	if mLo == v.minVal && mHi == v.maxVal {
+		if v.excCount == 0 {
+			return v.rows, nil
+		}
+		matched := v.rows - v.excCount
+		excOff := 0
+		for i := range v.excCount {
+			l := int(binary.LittleEndian.Uint16(v.excLens[i*2:]))
+			if decimalSpellingInRange(v.excData[excOff:excOff+l], lo, hi, loIncl, hiIncl) {
+				matched++
+			}
+			excOff += l
+		}
+		return matched, nil
+	}
+	span := uint64(mHi) - uint64(mLo)
+	loU := uint64(mLo)
+	matched := 0
+	excAt := 0
+	excOff := 0
+	nextExc := uint32(math.MaxUint32)
+	if v.excCount > 0 {
+		nextExc = v.excPosAt(0)
+	}
+	var buf [64]int64
+	if v.mode == ALPModeDecimalFOR {
+		w := int(v.width)
+		for start := 0; start < v.rows; start += len(buf) {
+			n := min(len(buf), v.rows-start)
+			at := (start / 8) * w
+			bn := columnbatch.PackedByteLen(n, w)
+			columnbatch.UnpackFORInt64(buf[:n], v.packed[at:at+bn], v.base, w)
+			for i := range n {
+				row := uint32(start + i)
+				if row == nextExc {
+					l := int(binary.LittleEndian.Uint16(v.excLens[excAt*2:]))
+					if decimalSpellingInRange(v.excData[excOff:excOff+l], lo, hi, loIncl, hiIncl) {
+						matched++
+					}
+					excOff += l
+					excAt++
+					if excAt < v.excCount {
+						nextExc = v.excPosAt(excAt)
+					} else {
+						nextExc = math.MaxUint32
+					}
+					continue
+				}
+				if uint64(buf[i])-loU <= span {
+					matched++
+				}
+			}
+		}
+		return matched, nil
+	}
+	w := int(v.width)
+	val := v.base
+	if uint32(0) == nextExc {
+		l := int(binary.LittleEndian.Uint16(v.excLens[0:2]))
+		if decimalSpellingInRange(v.excData[:l], lo, hi, loIncl, hiIncl) {
+			matched++
+		}
+		excOff += l
+		excAt++
+		if excAt < v.excCount {
+			nextExc = v.excPosAt(excAt)
+		} else {
+			nextExc = math.MaxUint32
+		}
+	} else if uint64(val)-loU <= span {
+		matched++
+	}
+	for start := 0; start < v.rows-1; start += len(buf) {
+		n := min(len(buf), v.rows-1-start)
+		at := (start / 8) * w
+		bn := columnbatch.PackedByteLen(n, w)
+		columnbatch.UnpackFORInt64(buf[:n], v.packed[at:at+bn], v.dBase, w)
+		for i := range n {
+			val += buf[i]
+			row := uint32(start + i + 1)
+			if row == nextExc {
+				l := int(binary.LittleEndian.Uint16(v.excLens[excAt*2:]))
+				if decimalSpellingInRange(v.excData[excOff:excOff+l], lo, hi, loIncl, hiIncl) {
+					matched++
+				}
+				excOff += l
+				excAt++
+				if excAt < v.excCount {
+					nextExc = v.excPosAt(excAt)
+				} else {
+					nextExc = math.MaxUint32
+				}
+				continue
+			}
+			if uint64(val)-loU <= span {
+				matched++
+			}
+		}
+	}
+	return matched, nil
+}
