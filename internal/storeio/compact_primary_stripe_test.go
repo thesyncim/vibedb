@@ -2246,6 +2246,96 @@ func TestCompactPrimaryStripeLeaseAdmission(t *testing.T) {
 	}
 }
 
+func TestCompactPrimaryStripeHeaderCacheZeroAllocsAndParity(t *testing.T) {
+	page, want, _ := compactPrimaryTestPage(t, 256, false)
+	header, _, err := OpenPage(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := &PageCache{options: PageCacheOptions{StoreID: header.StoreID}, frameCount: 1, firstFrames: make([]pageCacheFrame, 1)}
+	l := PageLease{cache: cache, key: pageCacheKey{logicalID: header.LogicalID, generation: header.Generation, length: header.PageSize, kind: header.Kind}, page: page, payloadLength: header.PayloadLength}
+	got1, ok := l.CompactPrimaryStripe(header.StoreID, 0)
+	if !ok || got1.rows != want.rows || got1.shapeCount != want.shapeCount || got1.key.kind != want.key.kind || got1.key.count != want.key.count {
+		t.Fatalf("cold CompactPrimaryStripe mismatch: ok=%v got=%+v want=%+v", ok, got1.rows, want.rows)
+	}
+	got2, ok := l.CompactPrimaryStripe(header.StoreID, 0)
+	if !ok || got2.rows != want.rows || got2.shapeCount != want.shapeCount || got2.shapeStart != want.shapeStart ||
+		len(got2.shapeData) != len(want.shapeData) || len(got2.summaryRaw) != len(want.summaryRaw) ||
+		got2.key.kind != want.key.kind || got2.key.count != want.key.count || got2.key.encoded != want.key.encoded ||
+		!bytes.Equal(got2.key.data, want.key.data) || !bytes.Equal(got2.key.dictDir, want.key.dictDir) || !bytes.Equal(got2.key.dictData, want.key.dictData) {
+		t.Fatalf("warm cached CompactPrimaryStripe mismatch")
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		v, ok := l.CompactPrimaryStripe(header.StoreID, 0)
+		if !ok || v.rows != want.rows {
+			t.Fatalf("warm hit failed: ok=%v", ok)
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm CompactPrimaryStripe allocs = %v, want 0", allocs)
+	}
+	if _, ok := l.CompactPrimaryStripe(header.StoreID, 1); ok {
+		t.Fatal("wrong bucket admitted from header cache")
+	}
+	// Concurrent readers hit cleanly with no data races.
+	done := make(chan struct{}, 8)
+	for range 8 {
+		go func() {
+			defer func() { done <- struct{}{} }()
+			for range 200 {
+				v, ok := l.CompactPrimaryStripe(header.StoreID, 0)
+				if !ok || v.rows != want.rows {
+					t.Errorf("concurrent hit failed: ok=%v", ok)
+					return
+				}
+			}
+		}()
+	}
+	for range 8 {
+		<-done
+	}
+}
+
+func BenchmarkCompactPrimaryStripeLeaseCached(b *testing.B) {
+	page, want, _ := compactPrimaryTestPage(b, 256, false)
+	header, payload, err := OpenPage(page)
+	if err != nil {
+		b.Fatal(err)
+	}
+	cache := &PageCache{options: PageCacheOptions{StoreID: header.StoreID}, frameCount: 1, firstFrames: make([]pageCacheFrame, 1)}
+	l := PageLease{cache: cache, key: pageCacheKey{logicalID: header.LogicalID, generation: header.Generation, length: header.PageSize, kind: header.Kind}, page: page, payloadLength: header.PayloadLength}
+	if _, ok := l.CompactPrimaryStripe(header.StoreID, 0); !ok {
+		b.Fatal("warmup failed")
+	}
+	b.Run("uncached", func(b *testing.B) {
+		b.ReportAllocs()
+		sink := 0
+		for range b.N {
+			v, ok := cachedCompactStripe(header, payload, header.StoreID, 0, true)
+			if !ok {
+				b.Fatal("lookup failed")
+			}
+			sink += v.rows
+		}
+		if sink != b.N*want.rows {
+			b.Fatalf("sink=%d", sink)
+		}
+	})
+	b.Run("cached", func(b *testing.B) {
+		b.ReportAllocs()
+		sink := 0
+		for range b.N {
+			v, ok := l.CompactPrimaryStripe(header.StoreID, 0)
+			if !ok {
+				b.Fatal("lookup failed")
+			}
+			sink += v.rows
+		}
+		if sink != b.N*want.rows {
+			b.Fatalf("sink=%d", sink)
+		}
+	})
+}
+
 func TestCompactPrimaryStripeScratchGrowth(t *testing.T) {
 	_, v, want := compactPrimaryTestPage(t, 1000, false)
 	s := &PrimaryLeafMutationScratch{}

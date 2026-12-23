@@ -281,4 +281,157 @@ func TestCompactPrimaryScanSkeletonBenchCorpusParityAndZeroAllocs(t *testing.T) 
 			t.Fatalf("warm multi-shape drainLeaf allocs = %v, want 0", allocs)
 		}
 	})
+
+	for _, high := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ext_256_high=%t", high), func(t *testing.T) {
+			_, view, records := compactPrimaryTestPage(t, 256, high)
+			var refDec CompactPrimaryScanDecoder
+			var refBuf []byte
+			var dec CompactPrimaryScanDecoder
+			var fast CompactPrimaryScanFast
+			dst := make([]byte, 0, 4096)
+
+			seen := 0
+			var handled bool
+			var err error
+			dst, seen, handled, err = fast.drainLeaf(&dec, dst, &view, 0, 0, len(records), func(k, v []byte) error {
+				shape := view.rowShape(seen)
+				ordinal := view.shapeOrdinal(seen, shape)
+				var keyEnd int
+				var ok bool
+				refBuf, keyEnd, ok = refDec.appendKeyAndValue(refBuf[:0], &view, 0, seen, shape, ordinal)
+				if !ok {
+					return fmt.Errorf("row %d ref appendKeyAndValue failed", seen)
+				}
+				if !bytes.Equal(k, refBuf[:keyEnd]) {
+					return fmt.Errorf("row %d key got %q want %q", seen, k, refBuf[:keyEnd])
+				}
+				if !bytes.Equal(v, refBuf[keyEnd:]) {
+					return fmt.Errorf("row %d val got %q want %q", seen, v, refBuf[keyEnd:])
+				}
+				seen++
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("drainLeaf err = %v", err)
+			}
+			if !handled || seen != len(records) {
+				t.Fatalf("drainLeaf handled=%v seen=%d want true,%d", handled, seen, len(records))
+			}
+			if !high && fast.extMask == 0 {
+				t.Fatalf("expected extMask != 0 for 256-row benchcorpus with alphabet stream")
+			}
+			if high {
+				// high=true has high-cardinality columns; only verify parity if handled.
+				return
+			}
+			if allocs := testing.AllocsPerRun(20, func() {
+				var n int
+				var ok bool
+				var e error
+				dst, n, ok, e = fast.drainLeaf(&dec, dst, &view, 0, 0, len(records), func(_, _ []byte) error { return nil })
+				if e != nil || !ok || n != len(records) {
+					t.Fatalf("warm ext drainLeaf failed: ok=%v n=%d err=%v", ok, n, e)
+				}
+			}); allocs != 0 {
+				t.Fatalf("warm ext drainLeaf allocs = %v, want 0", allocs)
+			}
+		})
+	}
+}
+
+func TestCompactPrimaryScanSkeletonPrefixIntPaths(t *testing.T) {
+	regions := []string{"AAA", "BBB", "CCC", "DDD"}
+	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	t.Run("linear_fixed_skeleton", func(t *testing.T) {
+		const count = 128
+		records := make([]CommonPrimaryLeafRecord, count)
+		for i := range count {
+			day := base.AddDate(0, 0, i*2).Format("2006-01-02")
+			doc := fmt.Sprintf(`{"code":"%s","day":"%s","seq":"%08d"}`, regions[i%len(regions)], day, i+1)
+			records[i] = CommonPrimaryLeafRecord{
+				Key:   []byte(fmt.Sprintf("doc:%08d", i)),
+				Value: CommonPrimaryLeafValue{Inline: []byte(doc)},
+			}
+		}
+		_, view := buildCompactPrimaryTestStripeView(t, records, 1)
+		var dec CompactPrimaryScanDecoder
+		var fast CompactPrimaryScanFast
+		dst := make([]byte, 0, 2048)
+
+		seen := 0
+		var handled bool
+		var err error
+		dst, seen, handled, err = fast.drainLeaf(&dec, dst, &view, 0, 0, count, func(k, v []byte) error {
+			if !bytes.Equal(k, records[seen].Key) || !bytes.Equal(v, records[seen].Value.Inline) {
+				return fmt.Errorf("row %d got (%q,%q) want (%q,%q)", seen, k, v, records[seen].Key, records[seen].Value.Inline)
+			}
+			seen++
+			return nil
+		})
+		if err != nil || !handled || seen != count {
+			t.Fatalf("drainLeaf handled=%v seen=%d err=%v", handled, seen, err)
+		}
+		if fast.fixedMask == 0 || fast.extMask == 0 {
+			t.Fatalf("expected fixedMask!=0 && extMask!=0 for single-shape prefixInt, got fixed=%#x ext=%#x", fast.fixedMask, fast.extMask)
+		}
+		if allocs := testing.AllocsPerRun(20, func() {
+			var n int
+			var ok bool
+			var e error
+			dst, n, ok, e = fast.drainLeaf(&dec, dst, &view, 0, 0, count, func(_, _ []byte) error { return nil })
+			if e != nil || !ok || n != count {
+				t.Fatalf("warm prefixInt fixed drainLeaf failed: ok=%v n=%d err=%v", ok, n, e)
+			}
+		}); allocs != 0 {
+			t.Fatalf("warm prefixInt fixed drainLeaf allocs = %v, want 0", allocs)
+		}
+	})
+
+	t.Run("nonlinear_delta_prefixint", func(t *testing.T) {
+		const count = 160
+		records := make([]CommonPrimaryLeafRecord, count)
+		seq := 10
+		for i := range count {
+			seq += 1 + (i*7)%13
+			doc := fmt.Sprintf(`{"code":"%s","seq":"id-%06d"}`, regions[i%len(regions)], seq)
+			records[i] = CommonPrimaryLeafRecord{
+				Key:   []byte(fmt.Sprintf("doc:%08d", i)),
+				Value: CommonPrimaryLeafValue{Inline: []byte(doc)},
+			}
+		}
+		_, view := buildCompactPrimaryTestStripeView(t, records, 1)
+		var dec CompactPrimaryScanDecoder
+		var fast CompactPrimaryScanFast
+		dst := make([]byte, 0, 2048)
+
+		seen := 0
+		var handled bool
+		var err error
+		dst, seen, handled, err = fast.drainLeaf(&dec, dst, &view, 0, 0, count, func(k, v []byte) error {
+			if !bytes.Equal(k, records[seen].Key) || !bytes.Equal(v, records[seen].Value.Inline) {
+				return fmt.Errorf("row %d got (%q,%q) want (%q,%q)", seen, k, v, records[seen].Key, records[seen].Value.Inline)
+			}
+			seen++
+			return nil
+		})
+		if err != nil || !handled || seen != count {
+			t.Fatalf("drainLeaf handled=%v seen=%d err=%v", handled, seen, err)
+		}
+		if fast.extMask == 0 {
+			t.Fatalf("expected extMask!=0 for delta prefixInt")
+		}
+		if allocs := testing.AllocsPerRun(20, func() {
+			var n int
+			var ok bool
+			var e error
+			dst, n, ok, e = fast.drainLeaf(&dec, dst, &view, 0, 0, count, func(_, _ []byte) error { return nil })
+			if e != nil || !ok || n != count {
+				t.Fatalf("warm delta prefixInt drainLeaf failed: ok=%v n=%d err=%v", ok, n, e)
+			}
+		}); allocs != 0 {
+			t.Fatalf("warm delta prefixInt drainLeaf allocs = %v, want 0", allocs)
+		}
+	})
 }
