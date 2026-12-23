@@ -451,11 +451,15 @@ var fsstDecCache [fsstDecCacheSlots]atomic.Pointer[fsstCachedDecoder]
 func hashFSSTSymHeader(symHdr []byte, symCnt int) uint64 {
 	n := len(symHdr)
 	h := uint64(n)*0x9e3779b97f4a7c15 ^ uint64(symCnt)*0xff51afd7ed558ccd
-	if n >= 8 {
+	if n >= 32 {
 		h ^= binary.LittleEndian.Uint64(symHdr[0:]) * 0xc4ceb9fe1a85ec53
 		h ^= binary.LittleEndian.Uint64(symHdr[n/4:]) * 0x9e3779b97f4a7c15
 		h ^= binary.LittleEndian.Uint64(symHdr[n/2:]) * 0xff51afd7ed558ccd
 		h ^= binary.LittleEndian.Uint64(symHdr[(3*n)/4:]) * 0xc4ceb9fe1a85ec53
+		h ^= binary.LittleEndian.Uint64(symHdr[n-8:])
+	} else if n >= 8 {
+		h ^= binary.LittleEndian.Uint64(symHdr[0:]) * 0xc4ceb9fe1a85ec53
+		h ^= binary.LittleEndian.Uint64(symHdr[n/2-4:]) * 0xff51afd7ed558ccd
 		h ^= binary.LittleEndian.Uint64(symHdr[n-8:])
 	} else {
 		h ^= loadUpTo8(symHdr)
