@@ -855,7 +855,29 @@ func (v *CompactPrimaryStripeView) PatchStableCanonicalReplacementScalarPatch(
 		return CommonPrimaryUnifiedScalarPatch{}, out, false, nil
 	}
 	rank, found := v.FindKey(key)
-	if !found || v.IsOverflow(rank) {
+	if !found {
+		return CommonPrimaryUnifiedScalarPatch{}, out, false, nil
+	}
+	return v.PatchStableCanonicalReplacementScalarPatchAtRank(rank, slot, canonical, out)
+}
+
+// PatchStableCanonicalReplacementScalarPatchAtRank is the pre-routed sibling of
+// PatchStableCanonicalReplacementScalarPatch for callers that already resolved
+// rank with FindKey on this exact immutable stripe view.
+func (v *CompactPrimaryStripeView) PatchStableCanonicalReplacementScalarPatchAtRank(
+	rank int,
+	slot uint8,
+	canonical CanonicalSpanIndex,
+	scratch []byte,
+) (
+	patch CommonPrimaryUnifiedScalarPatch,
+	out []byte,
+	resolved bool,
+	err error,
+) {
+	out = scratch[:0]
+	if v == nil || v.hasUnion || rank < 0 || rank >= v.rows || !canonical.valid ||
+		len(canonical.canonical) == 0 || v.IsOverflow(rank) {
 		return CommonPrimaryUnifiedScalarPatch{}, out, false, nil
 	}
 	if v.rows <= CommonPrimaryLeafWideSlots {
@@ -868,7 +890,14 @@ func (v *CompactPrimaryStripeView) PatchStableCanonicalReplacementScalarPatch(
 			return CommonPrimaryUnifiedScalarPatch{}, out, false, nil
 		}
 	}
-	shape := v.rowShape(rank)
+	var shape, ordinal int
+	if v.shapeCount == 1 {
+		shape = 0
+		ordinal = rank
+	} else {
+		shape = v.rowShape(rank)
+		ordinal = v.shapeOrdinal(rank, shape)
+	}
 	entry, entryOK := v.shapeEntry(shape)
 	if !entryOK {
 		return CommonPrimaryUnifiedScalarPatch{}, out, false,
@@ -878,7 +907,6 @@ func (v *CompactPrimaryStripeView) PatchStableCanonicalReplacementScalarPatch(
 	if len(spans) != entry.template.holes {
 		return CommonPrimaryUnifiedScalarPatch{}, out, true, nil
 	}
-	ordinal := v.shapeOrdinal(rank, shape)
 	if ordinal < 0 || ordinal >= entry.rows {
 		return CommonPrimaryUnifiedScalarPatch{}, out, false,
 			fmt.Errorf("%w: compact patch shape ordinal", ErrCommonPrimaryLeafCorrupt)
@@ -904,11 +932,18 @@ func (v *CompactPrimaryStripeView) PatchStableCanonicalReplacementScalarPatch(
 			return CommonPrimaryUnifiedScalarPatch{}, out, false,
 				fmt.Errorf("%w: compact patch source stream", ErrCommonPrimaryLeafCorrupt)
 		}
-		out = out[:0]
-		out, admitted = stream.appendValue(out, stream.shapeCoordinate(rank, ordinal))
-		if !admitted {
-			return CommonPrimaryUnifiedScalarPatch{}, out, false,
-				fmt.Errorf("%w: compact patch source value", ErrCommonPrimaryLeafCorrupt)
+		coord := ordinal
+		if v.shapeCount != 1 {
+			coord = stream.shapeCoordinate(rank, ordinal)
+		}
+		if stream.kind == compactStreamDictionary && stream.dictCount == 1 && stream.width == 0 {
+			out = append(out[:0], stream.dictData...)
+		} else {
+			out, admitted = stream.appendValue(out[:0], coord)
+			if !admitted {
+				return CommonPrimaryUnifiedScalarPatch{}, out, false,
+					fmt.Errorf("%w: compact patch source value", ErrCommonPrimaryLeafCorrupt)
+			}
 		}
 		newValue := canonical.canonical[span.Start:span.End]
 		if !bytes.Equal(out, newValue) {
@@ -2541,7 +2576,9 @@ func (v *CompactPrimaryStripeView) FindKey(key []byte) (int, bool) {
 		return max(0, rank), exact
 	}
 	switch v.key.kind {
-	case compactStreamDelta, compactStreamDeltaPack, compactStreamAlphabet:
+	case compactStreamAlphabet:
+		return v.findAlphabetKey(key)
+	case compactStreamDelta, compactStreamDeltaPack:
 		return v.findRestartKey(key)
 	}
 	var scratch [CommonPrimaryLeafMaxKeyBytes]byte
@@ -2662,6 +2699,207 @@ func (v *CompactPrimaryStripeView) frontLowerBound(key []byte) (int, bool) {
 		matched = prefix + same
 	}
 	return rowEnd, false
+}
+
+// findAlphabetKey compares compactStreamAlphabet keys directly from their
+// bit-packed symbol stream without reconstructing candidate bytes. When a
+// restart block has constant middle length (lengthWidth==0), it binary-searches
+// inside the block in O(log compactStreamRestart) probes.
+func (v *CompactPrimaryStripeView) findAlphabetKey(key []byte) (int, bool) {
+	kv := &v.key
+	if len(kv.dictDir) < 2 || kv.dictCount < 2 || kv.dictCount > 3 {
+		return v.findRestartKey(key)
+	}
+	alphabetEnd := int(binary.LittleEndian.Uint16(kv.dictDir))
+	prefixEnd := alphabetEnd
+	if kv.dictCount == 3 {
+		if len(kv.dictDir) < 4 {
+			return v.findRestartKey(key)
+		}
+		prefixEnd = int(binary.LittleEndian.Uint16(kv.dictDir[2:]))
+	}
+	if alphabetEnd <= 0 || prefixEnd < alphabetEnd || prefixEnd > len(kv.dictData) {
+		return v.findRestartKey(key)
+	}
+	alphabet := kv.dictData[:alphabetEnd]
+	prefix := kv.dictData[alphabetEnd:prefixEnd]
+	suffix := kv.dictData[prefixEnd:]
+
+	if len(key) < len(prefix) {
+		return 0, false
+	}
+	if !bytes.Equal(prefix, key[:len(prefix)]) {
+		return 0, false
+	}
+	keyAfterPrefix := key[len(prefix):]
+
+	numBlocks := (v.rows + compactStreamRestart - 1) / compactStreamRestart
+	if numBlocks*4 > len(kv.data) {
+		return 0, false
+	}
+	symWidth := int(kv.width)
+	dataBits := len(kv.data) * 8
+
+	cmpAt := func(bitPos int, length int) (int, bool) {
+		endBit := bitPos + length*symWidth
+		if endBit > dataBits {
+			return 0, false
+		}
+		cmpLen := min(length, len(keyAfterPrefix))
+		if symWidth == 0 {
+			ch := alphabet[0]
+			for i := 0; i < cmpLen; i++ {
+				if ch != keyAfterPrefix[i] {
+					if ch < keyAfterPrefix[i] {
+						return -1, true
+					}
+					return 1, true
+				}
+			}
+		} else {
+			bp := bitPos
+			for i := 0; i < cmpLen; i++ {
+				code := compactReadBits(kv.data, bp, symWidth)
+				bp += symWidth
+				if int(code) >= len(alphabet) {
+					return 0, false
+				}
+				ch := alphabet[code]
+				if ch != keyAfterPrefix[i] {
+					if ch < keyAfterPrefix[i] {
+						return -1, true
+					}
+					return 1, true
+				}
+			}
+		}
+		// Middle matched cmpLen bytes.
+		if length > len(keyAfterPrefix) {
+			// Candidate middle is strictly longer than remaining key (even before suffix).
+			return 1, true
+		}
+		// Compare suffix against keyAfterPrefix[length:].
+		rest := keyAfterPrefix[length:]
+		return bytes.Compare(suffix, rest), true
+	}
+
+	loBlock, hiBlock := 0, numBlocks
+	for loBlock < hiBlock {
+		midBlock := int(uint(loBlock+hiBlock) >> 1)
+		cursor := int(binary.LittleEndian.Uint32(kv.data[midBlock*4:]))
+		if cursor < 0 || cursor >= len(kv.data) {
+			return 0, false
+		}
+		base, n, ok := readCompactUvarint(kv.data[cursor:])
+		if !ok || cursor+n >= len(kv.data) {
+			return 0, false
+		}
+		lengthWidth := int(kv.data[cursor+n])
+		rowsInBlock := min(compactStreamRestart, v.rows-midBlock*compactStreamRestart)
+		lengthBytes := (rowsInBlock*lengthWidth + 7) / 8
+		headerEnd := cursor + n + 1
+		if lengthBytes > len(kv.data)-headerEnd {
+			return 0, false
+		}
+		length := uint64(base)
+		if lengthWidth != 0 {
+			length += compactReadBits(kv.data, headerEnd*8, lengthWidth)
+		}
+		if length > CommonPrimaryLeafMaxExtentBytes {
+			return 0, false
+		}
+		cmp, valid := cmpAt((headerEnd+lengthBytes)*8, int(length))
+		if !valid {
+			return 0, false
+		}
+		if cmp == 0 {
+			return midBlock * compactStreamRestart, true
+		}
+		if cmp < 0 {
+			loBlock = midBlock + 1
+		} else {
+			hiBlock = midBlock
+		}
+	}
+	if loBlock == 0 {
+		return 0, false
+	}
+	block := loBlock - 1
+	rowStart := block * compactStreamRestart
+	rowEnd := min(rowStart+compactStreamRestart, v.rows)
+	if rowStart+1 >= rowEnd {
+		return 0, false
+	}
+	cursor := int(binary.LittleEndian.Uint32(kv.data[block*4:]))
+	if cursor < 0 || cursor >= len(kv.data) {
+		return 0, false
+	}
+	base, n, ok := readCompactUvarint(kv.data[cursor:])
+	if !ok || cursor+n >= len(kv.data) {
+		return 0, false
+	}
+	lengthWidth := int(kv.data[cursor+n])
+	rowsInBlock := rowEnd - rowStart
+	lengthBytes := (rowsInBlock*lengthWidth + 7) / 8
+	headerEnd := cursor + n + 1
+	if lengthBytes > len(kv.data)-headerEnd {
+		return 0, false
+	}
+	lengthBit := headerEnd * 8
+	dataBit := (headerEnd + lengthBytes) * 8
+
+	// Fast path: constant middle length inside block -> binary search in <= 4 probes.
+	if lengthWidth == 0 {
+		if base > CommonPrimaryLeafMaxExtentBytes {
+			return 0, false
+		}
+		middleLen := int(base)
+		strideBits := middleLen * symWidth
+		lo, hi := 1, rowsInBlock
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			cmp, valid := cmpAt(dataBit+mid*strideBits, middleLen)
+			if !valid {
+				return 0, false
+			}
+			if cmp == 0 {
+				return rowStart + mid, true
+			}
+			if cmp < 0 {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		return 0, false
+	}
+
+	// Variable middle length inside block: skip row 0's bits, then compare linearly.
+	len0 := uint64(base) + compactReadBits(kv.data, lengthBit, lengthWidth)
+	if len0 > CommonPrimaryLeafMaxExtentBytes {
+		return 0, false
+	}
+	lengthBit += lengthWidth
+	bitPos := dataBit + int(len0)*symWidth
+	for offset := 1; offset < rowsInBlock; offset++ {
+		length := uint64(base) + compactReadBits(kv.data, lengthBit, lengthWidth)
+		lengthBit += lengthWidth
+		if length > CommonPrimaryLeafMaxExtentBytes {
+			return 0, false
+		}
+		cmp, valid := cmpAt(bitPos, int(length))
+		if !valid {
+			return 0, false
+		}
+		if cmp == 0 {
+			return rowStart + offset, true
+		}
+		if cmp > 0 {
+			return 0, false
+		}
+		bitPos += int(length) * symWidth
+	}
+	return 0, false
 }
 
 func (v *CompactPrimaryStripeView) findRestartKey(key []byte) (int, bool) {

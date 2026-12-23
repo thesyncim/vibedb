@@ -950,8 +950,8 @@ func (c *Table) tryConcurrentPrimaryPut(
 		c.concurrentPrimaryScalarPatchAttempts.Add(1)
 		var resolved bool
 		scalarPatch, context.value, resolved, err =
-			leaf.PatchStableCanonicalReplacementScalarPatch(
-				key, stableSlot, canonicalIndex, context.value[:0],
+			leaf.PatchStableCanonicalReplacementScalarPatchAtRank(
+				baseRank, stableSlot, canonicalIndex, context.value[:0],
 			)
 		if err != nil {
 			leafLease.Release()
