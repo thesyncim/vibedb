@@ -856,96 +856,35 @@ func (sc *OrUnionTopKScratch) hasMember(mask uint64, epoch uint32, eid int64) bo
 func greatestTS(e *EntitiesColumnar, r int) (ts int64, isNull bool) {
 	leValid := len(e.LastEventValid) == 0 || e.LastEventValid[r]
 	crValid := len(e.CreatedValid) == 0 || e.CreatedValid[r]
-	if !leValid && !crValid {
-		return 0, true
+	var a, b int64
+	if leValid {
+		a = e.LastEventAt[r]
 	}
-	if leValid && !crValid {
-		return e.LastEventAt[r], false
+	if crValid {
+		b = e.CreatedAt[r]
 	}
-	if !leValid && crValid {
-		return e.CreatedAt[r], false
-	}
-	a, b := e.LastEventAt[r], e.CreatedAt[r]
-	if a >= b {
-		return a, false
-	}
-	return b, false
+	k, ok := GreatestTS(a, leValid, b, crValid)
+	return k, !ok
 }
+
+var orUnionOrder = OrderSpec{Desc: true, NullsLast: true, TieBreakAsc: false}
 
 // orUnionBetter reports whether candidate a ranks strictly ahead of b under
 // ORDER BY sort_ts DESC NULLS LAST, entity_id DESC.
 func orUnionBetter(aTS int64, aNull bool, aID int64, bTS int64, bNull bool, bID int64) bool {
-	if aNull != bNull {
-		return !aNull
-	}
-	if !aNull && aTS != bTS {
-		return aTS > bTS
-	}
-	return aID > bID
+	return orUnionOrder.Outranks(aTS, !aNull, uint64(aID), bTS, !bNull, uint64(bID))
 }
 
-func orUnionHeapSiftUp(h []OrUnionTopKRow, i int) {
-	for i > 0 {
-		p := (i - 1) >> 1
-		// Min-heap puts the WORST row at index 0: parent must be worse than child.
-		if !orUnionBetter(h[p].SortTS, h[p].SortNull, h[p].EntityID, h[i].SortTS, h[i].SortNull, h[i].EntityID) {
-			break
-		}
-		h[p], h[i] = h[i], h[p]
-		i = p
-	}
-}
-
-func orUnionHeapSiftDown(h []OrUnionTopKRow, i int) {
-	n := len(h)
-	for {
-		l := (i << 1) + 1
-		if l >= n {
-			break
-		}
-		worst := l
-		if r := l + 1; r < n && orUnionBetter(h[l].SortTS, h[l].SortNull, h[l].EntityID, h[r].SortTS, h[r].SortNull, h[r].EntityID) {
-			worst = r
-		}
-		if !orUnionBetter(h[i].SortTS, h[i].SortNull, h[i].EntityID, h[worst].SortTS, h[worst].SortNull, h[worst].EntityID) {
-			break
-		}
-		h[i], h[worst] = h[worst], h[i]
-		i = worst
-	}
+func orUnionRowBetter(a, b OrUnionTopKRow) bool {
+	return orUnionOrder.Outranks(a.SortTS, !a.SortNull, uint64(a.EntityID), b.SortTS, !b.SortNull, uint64(b.EntityID))
 }
 
 func orUnionPush(h []OrUnionTopKRow, k int, cand OrUnionTopKRow) ([]OrUnionTopKRow, bool) {
-	if len(h) < k {
-		h = append(h, cand)
-		orUnionHeapSiftUp(h, len(h)-1)
-		return h, true
-	}
-	root := h[0]
-	if !orUnionBetter(cand.SortTS, cand.SortNull, cand.EntityID, root.SortTS, root.SortNull, root.EntityID) {
-		return h, false
-	}
-	h[0] = cand
-	orUnionHeapSiftDown(h, 0)
-	return h, true
+	return TopKPush(h, k, cand, orUnionRowBetter)
 }
 
 func orUnionDrainDesc(dst []OrUnionTopKRow, h []OrUnionTopKRow) []OrUnionTopKRow {
-	n := len(h)
-	if cap(dst) < n {
-		dst = make([]OrUnionTopKRow, n)
-	}
-	dst = dst[:n]
-	for i := n - 1; i >= 0; i-- {
-		dst[i] = h[0]
-		last := len(h) - 1
-		h[0] = h[last]
-		h = h[:last]
-		if len(h) > 1 {
-			orUnionHeapSiftDown(h, 0)
-		}
-	}
-	return dst
+	return TopKDrainInto(dst, h, orUnionRowBetter)
 }
 
 // EvalOrUnionTopKInto computes:

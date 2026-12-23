@@ -141,18 +141,14 @@ type DisjunctiveScratch struct {
 	RecordStats bool
 	Stats       DisjunctiveStats
 
-	seenEpoch []uint32
-	epoch     uint32
-
-	profileSeen  []uint32
-	profileEpoch uint32
+	seenEpoch   EpochSeen
+	profileSeen EpochSeen
 
 	// Scratch for multi-term AND intersection (allocated only if needed).
 	andSeen      []uint32
 	andCount     []uint32
 	andEpoch     uint32
-	andStepStamp uint32
-	andStepSeen  []uint32
+	andStepStamp EpochSeen
 	andCands     []uint32
 
 	// Bounded max-heap of candidate entityRanks (root = worst rank in Top-M).
@@ -186,31 +182,13 @@ var ErrDisjunctiveInvalidInput = errors.New("query: invalid disjunctive OR Top-K
 // DisjunctiveSortKey implements PostgreSQL GREATEST(last_event_at, created_at):
 // NULL inputs are ignored, and valid=false is returned only when both are NULL.
 func DisjunctiveSortKey(lastEventAt int64, lastEventValid bool, createdAt int64, createdValid bool) (key int64, valid bool) {
-	if lastEventValid && createdValid {
-		if lastEventAt >= createdAt {
-			return lastEventAt, true
-		}
-		return createdAt, true
-	}
-	if lastEventValid {
-		return lastEventAt, true
-	}
-	if createdValid {
-		return createdAt, true
-	}
-	return 0, false
+	return GreatestTS(lastEventAt, lastEventValid, createdAt, createdValid)
 }
 
 // DisjunctiveOutranks reports whether entity a strictly outranks entity b
 // under GREATEST(last_event_at, created_at) DESC NULLS LAST, entity_id ASC.
 func DisjunctiveOutranks(aKey int64, aValid bool, aID uint32, bKey int64, bValid bool, bID uint32) bool {
-	if aValid != bValid {
-		return aValid
-	}
-	if aValid && aKey != bKey {
-		return aKey > bKey
-	}
-	return aID < bID
+	return DefaultRecencyOrder().Outranks(aKey, aValid, uint64(aID), bKey, bValid, uint64(bID))
 }
 
 // recencyTermIndex is a 100% pointer-free sorted term dictionary + flat posting
@@ -546,24 +524,8 @@ func (idx *DisjunctiveORTopKIndex) matchesEntityPreds(rank uint32, tenantID, req
 
 func (sc *DisjunctiveScratch) prepare(numEntities, numProfiles, heapCap int) {
 	sc.Stats = DisjunctiveStats{}
-	if len(sc.seenEpoch) < numEntities {
-		sc.seenEpoch = make([]uint32, numEntities)
-		sc.epoch = 0
-	}
-	sc.epoch++
-	if sc.epoch == 0 {
-		clear(sc.seenEpoch[:numEntities])
-		sc.epoch = 1
-	}
-	if len(sc.profileSeen) < numProfiles {
-		sc.profileSeen = make([]uint32, numProfiles)
-		sc.profileEpoch = 0
-	}
-	sc.profileEpoch++
-	if sc.profileEpoch == 0 {
-		clear(sc.profileSeen[:numProfiles])
-		sc.profileEpoch = 1
-	}
+	sc.seenEpoch.Reset(numEntities)
+	sc.profileSeen.Reset(numProfiles)
 	if cap(sc.heap) < heapCap {
 		sc.heap = make([]uint32, 0, heapCap)
 	} else {
@@ -575,9 +537,7 @@ func (sc *DisjunctiveScratch) prepareAND(numEntities int) {
 	if len(sc.andSeen) < numEntities {
 		sc.andSeen = make([]uint32, numEntities)
 		sc.andCount = make([]uint32, numEntities)
-		sc.andStepSeen = make([]uint32, numEntities)
 		sc.andEpoch = 0
-		sc.andStepStamp = 0
 	}
 	sc.andEpoch++
 	if sc.andEpoch == 0 {
@@ -585,79 +545,24 @@ func (sc *DisjunctiveScratch) prepareAND(numEntities int) {
 		clear(sc.andCount[:numEntities])
 		sc.andEpoch = 1
 	}
+	sc.andStepStamp.Reset(numEntities)
 	sc.andCands = sc.andCands[:0]
-}
-
-func (sc *DisjunctiveScratch) nextANDStep() uint32 {
-	sc.andStepStamp++
-	if sc.andStepStamp == 0 {
-		clear(sc.andStepSeen)
-		sc.andStepStamp = 1
-	}
-	return sc.andStepStamp
-}
-
-// pushRank inserts an unseen, predicate-matching entityRank into the bounded
-// max-heap (root = worst rank in Top-M) and returns the updated cutoff rank
-// (math.MaxUint32 until the heap reaches capacity M).
-func pushRank(heap []uint32, maxK int, rank uint32) ([]uint32, uint32) {
-	if len(heap) < maxK {
-		heap = append(heap, rank)
-		// Sift up (max-heap by rank).
-		i := len(heap) - 1
-		for i > 0 {
-			p := (i - 1) >> 1
-			if heap[p] >= heap[i] {
-				break
-			}
-			heap[p], heap[i] = heap[i], heap[p]
-			i = p
-		}
-		if len(heap) == maxK {
-			return heap, heap[0]
-		}
-		return heap, math.MaxUint32
-	}
-	if rank >= heap[0] {
-		return heap, heap[0]
-	}
-	heap[0] = rank
-	// Sift down (max-heap by rank).
-	i := 0
-	n := len(heap)
-	for {
-		l := i*2 + 1
-		if l >= n {
-			break
-		}
-		largest := l
-		if r := l + 1; r < n && heap[r] > heap[l] {
-			largest = r
-		}
-		if heap[i] >= heap[largest] {
-			break
-		}
-		heap[i], heap[largest] = heap[largest], heap[i]
-		i = largest
-	}
-	return heap, heap[0]
 }
 
 func (sc *DisjunctiveScratch) tryAcceptEntity(idx *DisjunctiveORTopKIndex, rank uint32, maxK int, tenantID, reqFlags, forbidFlags uint64, residualFn func(uint32) bool, cutoff uint32) uint32 {
 	if rank >= cutoff {
 		return cutoff
 	}
-	if sc.seenEpoch[rank] == sc.epoch {
+	if !sc.seenEpoch.Mark(rank) {
 		if sc.RecordStats {
 			sc.Stats.DuplicatesSkipped++
 		}
 		return cutoff
 	}
-	sc.seenEpoch[rank] = sc.epoch
 	if !idx.matchesEntityPreds(rank, tenantID, reqFlags, forbidFlags, residualFn) {
 		return cutoff
 	}
-	sc.heap, cutoff = pushRank(sc.heap, maxK, rank)
+	sc.heap, cutoff = TopKPushMaxUint32(sc.heap, maxK, rank)
 	return cutoff
 }
 
@@ -934,7 +839,6 @@ func (idx *DisjunctiveORTopKIndex) runTitleAND(ranges []disjTermRange, q Disjunc
 		ranges[0], ranges[best] = ranges[best], ranges[0]
 	}
 	sc.prepareAND(idx.numEntities)
-	step := sc.nextANDStep()
 	for ti := ranges[0].lo; ti < ranges[0].hi; ti++ {
 		for _, r := range idx.titleIdx.termPostings(ti) {
 			if r >= cutoff {
@@ -943,8 +847,7 @@ func (idx *DisjunctiveORTopKIndex) runTitleAND(ranges []disjTermRange, q Disjunc
 			if sc.RecordStats {
 				sc.Stats.TitlePostingsSeen++
 			}
-			if sc.andStepSeen[r] != step {
-				sc.andStepSeen[r] = step
+			if sc.andStepStamp.Mark(r) {
 				sc.andSeen[r] = sc.andEpoch
 				sc.andCount[r] = 1
 				sc.andCands = append(sc.andCands, r)
@@ -956,7 +859,7 @@ func (idx *DisjunctiveORTopKIndex) runTitleAND(ranges []disjTermRange, q Disjunc
 	}
 	want := uint32(len(ranges))
 	for i := 1; i < len(ranges); i++ {
-		step = sc.nextANDStep()
+		sc.andStepStamp.Reset(idx.numEntities)
 		needPrev := uint32(i)
 		found := 0
 		for ti := ranges[i].lo; ti < ranges[i].hi; ti++ {
@@ -967,8 +870,7 @@ func (idx *DisjunctiveORTopKIndex) runTitleAND(ranges []disjTermRange, q Disjunc
 				if sc.RecordStats {
 					sc.Stats.TitlePostingsSeen++
 				}
-				if sc.andSeen[r] == sc.andEpoch && sc.andCount[r] == needPrev && sc.andStepSeen[r] != step {
-					sc.andStepSeen[r] = step
+				if sc.andSeen[r] == sc.andEpoch && sc.andCount[r] == needPrev && sc.andStepStamp.Mark(r) {
 					sc.andCount[r] = needPrev + 1
 					found++
 					if needPrev+1 == want {
@@ -985,10 +887,9 @@ func (idx *DisjunctiveORTopKIndex) runTitleAND(ranges []disjTermRange, q Disjunc
 }
 
 func (idx *DisjunctiveORTopKIndex) expandProfile(pi uint32, q DisjunctiveQuery, maxK int, tenantID uint64, cutoff uint32, sc *DisjunctiveScratch) uint32 {
-	if sc.profileSeen[pi] == sc.profileEpoch {
+	if !sc.profileSeen.Mark(pi) {
 		return cutoff
 	}
-	sc.profileSeen[pi] = sc.profileEpoch
 	if sc.RecordStats {
 		sc.Stats.ProfilesExpanded++
 	}
@@ -1074,14 +975,12 @@ func (idx *DisjunctiveORTopKIndex) runProfileBranch(q DisjunctiveQuery, maxK int
 		ranges[0], ranges[best] = ranges[best], ranges[0]
 	}
 	sc.prepareAND(idx.numProfiles)
-	step := sc.nextANDStep()
 	for ti := ranges[0].lo; ti < ranges[0].hi; ti++ {
 		for _, pi := range idx.profileIdx.termPostings(ti) {
 			if idx.profileMinRank[pi] >= cutoff {
 				break
 			}
-			if sc.andStepSeen[pi] != step {
-				sc.andStepSeen[pi] = step
+			if sc.andStepStamp.Mark(pi) {
 				sc.andSeen[pi] = sc.andEpoch
 				sc.andCount[pi] = 1
 				sc.andCands = append(sc.andCands, pi)
@@ -1093,7 +992,7 @@ func (idx *DisjunctiveORTopKIndex) runProfileBranch(q DisjunctiveQuery, maxK int
 	}
 	want := uint32(len(ranges))
 	for i := 1; i < len(ranges); i++ {
-		step = sc.nextANDStep()
+		sc.andStepStamp.Reset(idx.numProfiles)
 		needPrev := uint32(i)
 		found := 0
 		for ti := ranges[i].lo; ti < ranges[i].hi; ti++ {
@@ -1101,8 +1000,7 @@ func (idx *DisjunctiveORTopKIndex) runProfileBranch(q DisjunctiveQuery, maxK int
 				if idx.profileMinRank[pi] >= cutoff {
 					break
 				}
-				if sc.andSeen[pi] == sc.andEpoch && sc.andCount[pi] == needPrev && sc.andStepSeen[pi] != step {
-					sc.andStepSeen[pi] = step
+				if sc.andSeen[pi] == sc.andEpoch && sc.andCount[pi] == needPrev && sc.andStepStamp.Mark(pi) {
 					sc.andCount[pi] = needPrev + 1
 					found++
 					if needPrev+1 == want {

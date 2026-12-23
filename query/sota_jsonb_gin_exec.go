@@ -11,32 +11,25 @@ import (
 	"slices"
 	"strconv"
 	"unicode/utf8"
+
+	"github.com/thesyncim/vibedb/internal/bitmap"
 )
 
 // JSONBGinIndex is a compressed, pointer-free (noscan), zero-unsafe inverted
 // bitmap index accelerating PostgreSQL JSONB operators (@>, ?, ?|, ?&, ->>,
 // NOT (attrs ? k)) and text-array operators (&&, @> ARRAY[...]).
 //
-// Postings use roaring-style 65,536-doc chunks:
-//   - sparse chunks (<= 4096 docs): sorted uint16 array container (2 B/doc)
-//   - dense chunks  (>  4096 docs): 1024 x uint64 bitmap container (8 KiB)
-//
-// All dictionaries, document bytes, null masks, and posting containers live in
-// contiguous flat primitive slices so GC scan cost is O(1).
+// Postings live in a shared internal/bitmap.Arena (64K-doc adaptive Array,
+// Run, and dense Bitmap containers) so GC scan cost is O(1).
 const (
 	ginMagic0          = 'J'
 	ginMagic1          = 'G'
 	ginMagic2          = 'I'
 	ginMagic3          = 'N'
 	ginVersion    byte = 1
-	ginHdrLen          = 56
-	ginHdrCRCOff       = 52
+	ginHdrLen          = 60
+	ginHdrCRCOff       = 56
 	ginTrailerLen      = 4
-
-	ginContainerArray  uint8 = 1
-	ginContainerBitmap uint8 = 2
-	ginArrayMaxLen           = 4096
-	ginBitmapWords           = 1024 // 65536 / 64
 
 	ginPathSep = byte(0x1f)
 	ginValSep  = byte(0x00)
@@ -60,15 +53,6 @@ var (
 type ginSpan struct {
 	off uint32
 	len uint32
-}
-
-type ginChunkDesc struct {
-	hi    uint16
-	kind  uint8
-	_     uint8
-	count uint32
-	off   uint32
-	_     uint32
 }
 
 type ginDictTable struct {
@@ -200,12 +184,10 @@ type JSONBGinIndex struct {
 	existDict ginDictTable
 	pvDict    ginDictTable
 
-	existPost []ginSpan // span into chunks[]
-	pvPost    []ginSpan // span into chunks[]
+	existPost []bitmap.Span
+	pvPost    []bitmap.Span
 
-	chunks   []ginChunkDesc
-	arrArena []uint16
-	bmpArena []uint64
+	arena bitmap.Arena
 }
 
 // DocCount returns the total number of indexed rows (including SQL NULL rows).
@@ -314,9 +296,10 @@ func BuildJSONBGinIndex(docs [][]byte) (*JSONBGinIndex, error) {
 	}
 	slices.Sort(existTerms)
 	idx.existDict.init(existTerms)
-	idx.existPost = make([]ginSpan, len(existTerms))
+	var runBuf []uint32
+	idx.existPost = make([]bitmap.Span, len(existTerms))
 	for i, k := range existTerms {
-		idx.existPost[i] = idx.appendPosting(existBuilder[k])
+		idx.existPost[i], runBuf = idx.arena.AppendSorted(existBuilder[k], runBuf)
 	}
 
 	pvTerms := make([]string, 0, len(pvBuilder))
@@ -325,48 +308,12 @@ func BuildJSONBGinIndex(docs [][]byte) (*JSONBGinIndex, error) {
 	}
 	slices.Sort(pvTerms)
 	idx.pvDict.init(pvTerms)
-	idx.pvPost = make([]ginSpan, len(pvTerms))
+	idx.pvPost = make([]bitmap.Span, len(pvTerms))
 	for i, k := range pvTerms {
-		idx.pvPost[i] = idx.appendPosting(pvBuilder[k])
+		idx.pvPost[i], runBuf = idx.arena.AppendSorted(pvBuilder[k], runBuf)
 	}
 
 	return idx, nil
-}
-
-func (idx *JSONBGinIndex) appendPosting(docIDs []uint32) ginSpan {
-	start := uint32(len(idx.chunks))
-	i := 0
-	for i < len(docIDs) {
-		hi := uint16(docIDs[i] >> 16)
-		j := i + 1
-		for j < len(docIDs) && uint16(docIDs[j]>>16) == hi {
-			j++
-		}
-		cnt := j - i
-		if cnt <= ginArrayMaxLen {
-			off := uint32(len(idx.arrArena))
-			for k := i; k < j; k++ {
-				idx.arrArena = append(idx.arrArena, uint16(docIDs[k]))
-			}
-			idx.chunks = append(idx.chunks, ginChunkDesc{
-				hi: hi, kind: ginContainerArray, count: uint32(cnt), off: off,
-			})
-		} else {
-			off := uint32(len(idx.bmpArena))
-			base := len(idx.bmpArena)
-			idx.bmpArena = slices.Grow(idx.bmpArena, ginBitmapWords)[:base+ginBitmapWords]
-			clear(idx.bmpArena[base : base+ginBitmapWords])
-			for k := i; k < j; k++ {
-				lo := docIDs[k] & 0xffff
-				idx.bmpArena[base+int(lo>>6)] |= uint64(1) << uint(lo&63)
-			}
-			idx.chunks = append(idx.chunks, ginChunkDesc{
-				hi: hi, kind: ginContainerBitmap, count: uint32(cnt), off: off,
-			})
-		}
-		i = j
-	}
-	return ginSpan{off: start, len: uint32(len(idx.chunks)) - start}
 }
 
 // --- JSON lexer / canonicalizer for indexing & zero-alloc extraction --------
@@ -662,93 +609,7 @@ func ginIndexValue(raw []byte, isRoot bool, path []byte, scratch *[]byte, existO
 	}
 }
 
-// --- Zero-alloc bitmap helpers ----------------------------------------------
-
-func (idx *JSONBGinIndex) loadPostingBitmap(post ginSpan, dst []uint64) {
-	clear(dst)
-	end := post.off + post.len
-	for ci := post.off; ci < end; ci++ {
-		ch := idx.chunks[ci]
-		wordBase := int(ch.hi) * ginBitmapWords
-		if wordBase >= len(dst) {
-			break
-		}
-		if ch.kind == ginContainerArray {
-			arr := idx.arrArena[ch.off : ch.off+ch.count]
-			for _, lo := range arr {
-				w := wordBase + int(lo>>6)
-				if w < len(dst) {
-					dst[w] |= uint64(1) << uint(lo&63)
-				}
-			}
-		} else {
-			src := idx.bmpArena[ch.off : ch.off+ginBitmapWords]
-			copyLen := len(dst) - wordBase
-			if copyLen > ginBitmapWords {
-				copyLen = ginBitmapWords
-			}
-			for w := 0; w < copyLen; w++ {
-				dst[wordBase+w] |= src[w]
-			}
-		}
-	}
-}
-
-func (idx *JSONBGinIndex) orPostingBitmap(post ginSpan, dst []uint64) {
-	end := post.off + post.len
-	for ci := post.off; ci < end; ci++ {
-		ch := idx.chunks[ci]
-		wordBase := int(ch.hi) * ginBitmapWords
-		if wordBase >= len(dst) {
-			break
-		}
-		if ch.kind == ginContainerArray {
-			arr := idx.arrArena[ch.off : ch.off+ch.count]
-			for _, lo := range arr {
-				w := wordBase + int(lo>>6)
-				if w < len(dst) {
-					dst[w] |= uint64(1) << uint(lo&63)
-				}
-			}
-		} else {
-			src := idx.bmpArena[ch.off : ch.off+ginBitmapWords]
-			copyLen := len(dst) - wordBase
-			if copyLen > ginBitmapWords {
-				copyLen = ginBitmapWords
-			}
-			for w := 0; w < copyLen; w++ {
-				dst[wordBase+w] |= src[w]
-			}
-		}
-	}
-}
-
-func (idx *JSONBGinIndex) intersectPostingBitmap(post ginSpan, dst, tmp []uint64) {
-	idx.loadPostingBitmap(post, tmp)
-	for w := range dst {
-		dst[w] &= tmp[w]
-	}
-}
-
-func (idx *JSONBGinIndex) materializeIDs(bm []uint64, dst []uint32) []uint32 {
-	out := dst[:0]
-	limit := idx.docCount
-	for w, word := range bm {
-		if word == 0 {
-			continue
-		}
-		base := uint32(w << 6)
-		for word != 0 {
-			tz := uint32(bits.TrailingZeros64(word))
-			id := base + tz
-			if id < limit {
-				out = append(out, id)
-			}
-			word &= word - 1
-		}
-	}
-	return out
-}
+// --- Zero-alloc bitmap helpers (backed by internal/bitmap.Arena) ------------
 
 func (idx *JSONBGinIndex) keyBytes(sc *JSONBGinScratch, s string) []byte {
 	sc.keyBuf = append(sc.keyBuf[:0], s...)
@@ -768,11 +629,11 @@ func (idx *JSONBGinIndex) EvalExists(key string, sc *JSONBGinScratch) []uint32 {
 		sc.ids = sc.ids[:0]
 		return sc.ids
 	}
-	idx.loadPostingBitmap(idx.existPost[termID], cand)
+	idx.arena.LoadSpanBitmap(idx.existPost[termID], cand)
 	for w := range words {
 		cand[w] &^= idx.nullMask[w]
 	}
-	sc.ids = idx.materializeIDs(cand, sc.ids)
+	sc.ids = bitmap.MaterializeIDsInto(cand, idx.docCount, sc.ids)
 	return sc.ids
 }
 
@@ -787,12 +648,12 @@ func (idx *JSONBGinIndex) EvalNotExists(key string, sc *JSONBGinScratch) []uint3
 		cand[w] = ^idx.nullMask[w]
 	}
 	if termID, ok := idx.existDict.lookupBytes(idx.keyBytes(sc, key)); ok {
-		idx.loadPostingBitmap(idx.existPost[termID], tmp)
+		idx.arena.LoadSpanBitmap(idx.existPost[termID], tmp)
 		for w := range words {
 			cand[w] &^= tmp[w]
 		}
 	}
-	sc.ids = idx.materializeIDs(cand, sc.ids)
+	sc.ids = bitmap.MaterializeIDsInto(cand, idx.docCount, sc.ids)
 	return sc.ids
 }
 
@@ -810,13 +671,13 @@ func (idx *JSONBGinIndex) EvalExistsAny(keys []string, sc *JSONBGinScratch) []ui
 	clear(cand)
 	for _, k := range keys {
 		if termID, ok := idx.existDict.lookupBytes(idx.keyBytes(sc, k)); ok {
-			idx.orPostingBitmap(idx.existPost[termID], cand)
+			idx.arena.OrSpanBitmap(idx.existPost[termID], cand)
 		}
 	}
 	for w := range words {
 		cand[w] &^= idx.nullMask[w]
 	}
-	sc.ids = idx.materializeIDs(cand, sc.ids)
+	sc.ids = bitmap.MaterializeIDsInto(cand, idx.docCount, sc.ids)
 	return sc.ids
 }
 
@@ -831,7 +692,7 @@ func (idx *JSONBGinIndex) EvalExistsAll(keys []string, sc *JSONBGinScratch) []ui
 		for w := range words {
 			cand[w] = ^idx.nullMask[w]
 		}
-		sc.ids = idx.materializeIDs(cand, sc.ids)
+		sc.ids = bitmap.MaterializeIDsInto(cand, idx.docCount, sc.ids)
 		return sc.ids
 	}
 	for i, k := range keys {
@@ -841,15 +702,15 @@ func (idx *JSONBGinIndex) EvalExistsAll(keys []string, sc *JSONBGinScratch) []ui
 			return sc.ids
 		}
 		if i == 0 {
-			idx.loadPostingBitmap(idx.existPost[termID], cand)
+			idx.arena.LoadSpanBitmap(idx.existPost[termID], cand)
 		} else {
-			idx.intersectPostingBitmap(idx.existPost[termID], cand, tmp)
+			idx.arena.AndSpanBitmap(idx.existPost[termID], cand, tmp)
 		}
 	}
 	for w := range words {
 		cand[w] &^= idx.nullMask[w]
 	}
-	sc.ids = idx.materializeIDs(cand, sc.ids)
+	sc.ids = bitmap.MaterializeIDsInto(cand, idx.docCount, sc.ids)
 	return sc.ids
 }
 
@@ -900,9 +761,9 @@ func (idx *JSONBGinIndex) EvalContains(probeJSON []byte, sc *JSONBGinScratch) ([
 				return sc.ids, nil
 			}
 			if i == 0 {
-				idx.loadPostingBitmap(idx.pvPost[termID], cand)
+				idx.arena.LoadSpanBitmap(idx.pvPost[termID], cand)
 			} else {
-				idx.intersectPostingBitmap(idx.pvPost[termID], cand, tmp)
+				idx.arena.AndSpanBitmap(idx.pvPost[termID], cand, tmp)
 			}
 		}
 		for w := range words {
@@ -1297,6 +1158,13 @@ func (idx *JSONBGinIndex) MarshalAppend(dst []byte) []byte {
 			body = binary.LittleEndian.AppendUint32(body, sp.len)
 		}
 	}
+	appendBitmapSpans := func(s []bitmap.Span) {
+		for _, sp := range s {
+			body = binary.LittleEndian.AppendUint32(body, sp.Off)
+			body = binary.LittleEndian.AppendUint32(body, sp.Len)
+			body = binary.LittleEndian.AppendUint32(body, sp.Card)
+		}
+	}
 	appendU64Slice(idx.nullMask)
 	appendSpans(idx.docSpans)
 	body = append(body, idx.docBytes...)
@@ -1304,19 +1172,31 @@ func (idx *JSONBGinIndex) MarshalAppend(dst []byte) []byte {
 	body = append(body, idx.existDict.bytes...)
 	appendSpans(idx.pvDict.spans)
 	body = append(body, idx.pvDict.bytes...)
-	appendSpans(idx.existPost)
-	appendSpans(idx.pvPost)
-	for _, ch := range idx.chunks {
-		body = binary.LittleEndian.AppendUint16(body, ch.hi)
-		body = append(body, ch.kind, 0)
-		body = binary.LittleEndian.AppendUint32(body, ch.count)
-		body = binary.LittleEndian.AppendUint32(body, ch.off)
-		body = binary.LittleEndian.AppendUint32(body, 0)
+	appendBitmapSpans(idx.existPost)
+	appendBitmapSpans(idx.pvPost)
+	for _, ch := range idx.arena.Chunks {
+		body = binary.LittleEndian.AppendUint16(body, ch.Key)
+		body = append(body, byte(ch.Kind), 0)
+		body = binary.LittleEndian.AppendUint32(body, ch.Card)
+		switch ch.Kind {
+		case bitmap.ChunkArray:
+			body = binary.LittleEndian.AppendUint32(body, ch.ArrOff)
+			body = binary.LittleEndian.AppendUint32(body, uint32(ch.ArrLen))
+		case bitmap.ChunkBitmap:
+			body = binary.LittleEndian.AppendUint32(body, ch.BmpOff)
+			body = binary.LittleEndian.AppendUint32(body, bitmap.ChunkWords)
+		case bitmap.ChunkRun:
+			body = binary.LittleEndian.AppendUint32(body, ch.RunOff)
+			body = binary.LittleEndian.AppendUint32(body, uint32(ch.RunLen))
+		}
 	}
-	for _, v := range idx.arrArena {
+	for _, v := range idx.arena.Arrays {
 		body = binary.LittleEndian.AppendUint16(body, v)
 	}
-	appendU64Slice(idx.bmpArena)
+	appendU64Slice(idx.arena.Bitmaps)
+	for _, v := range idx.arena.Runs {
+		body = binary.LittleEndian.AppendUint32(body, v)
+	}
 
 	start := len(dst)
 	total := ginHdrLen + len(body) + ginTrailerLen
@@ -1332,11 +1212,12 @@ func (idx *JSONBGinIndex) MarshalAppend(dst []byte) []byte {
 	binary.LittleEndian.PutUint32(hdr[20:24], uint32(len(idx.existDict.bytes)))
 	binary.LittleEndian.PutUint32(hdr[24:28], uint32(len(idx.pvDict.spans)))
 	binary.LittleEndian.PutUint32(hdr[28:32], uint32(len(idx.pvDict.bytes)))
-	binary.LittleEndian.PutUint32(hdr[32:36], uint32(len(idx.chunks)))
-	binary.LittleEndian.PutUint32(hdr[36:40], uint32(len(idx.arrArena)))
-	binary.LittleEndian.PutUint32(hdr[40:44], uint32(len(idx.bmpArena)))
-	binary.LittleEndian.PutUint32(hdr[44:48], uint32(len(body)))
-	binary.LittleEndian.PutUint32(hdr[48:52], 0)
+	binary.LittleEndian.PutUint32(hdr[32:36], uint32(len(idx.arena.Chunks)))
+	binary.LittleEndian.PutUint32(hdr[36:40], uint32(len(idx.arena.Arrays)))
+	binary.LittleEndian.PutUint32(hdr[40:44], uint32(len(idx.arena.Bitmaps)))
+	binary.LittleEndian.PutUint32(hdr[44:48], uint32(len(idx.arena.Runs)))
+	binary.LittleEndian.PutUint32(hdr[48:52], uint32(len(body)))
+	binary.LittleEndian.PutUint32(hdr[52:56], 0)
 	binary.LittleEndian.PutUint32(hdr[ginHdrCRCOff:ginHdrLen], crc32.Checksum(hdr[:ginHdrCRCOff], ginCRCTable))
 	copy(dst[start+ginHdrLen:], body)
 	trailerOff := start + ginHdrLen + len(body)
@@ -1366,7 +1247,8 @@ func OpenJSONBGinIndex(raw []byte) (*JSONBGinIndex, error) {
 	chunkCount := uint64(binary.LittleEndian.Uint32(raw[32:36]))
 	arrCount := uint64(binary.LittleEndian.Uint32(raw[36:40]))
 	bmpCount := uint64(binary.LittleEndian.Uint32(raw[40:44]))
-	bodyLen := uint64(binary.LittleEndian.Uint32(raw[44:48]))
+	runCount := uint64(binary.LittleEndian.Uint32(raw[44:48]))
+	bodyLen := uint64(binary.LittleEndian.Uint32(raw[48:52]))
 
 	totalU64 := uint64(ginHdrLen) + bodyLen + uint64(ginTrailerLen)
 	if totalU64 != uint64(len(raw)) {
@@ -1382,8 +1264,8 @@ func OpenJSONBGinIndex(raw []byte) (*JSONBGinIndex, error) {
 		uint64(docCount)*8 + docByteLen +
 		existTerms*8 + existByteLen +
 		pvTerms*8 + pvByteLen +
-		existTerms*8 + pvTerms*8 +
-		chunkCount*16 + arrCount*2 + bmpCount*8
+		existTerms*12 + pvTerms*12 +
+		chunkCount*16 + arrCount*2 + bmpCount*8 + runCount*4
 	if need != bodyLen {
 		return nil, ErrJSONBGinCorrupt
 	}
@@ -1406,6 +1288,18 @@ func OpenJSONBGinIndex(raw []byte) (*JSONBGinIndex, error) {
 				len: binary.LittleEndian.Uint32(body[pos+4 : pos+8]),
 			}
 			pos += 8
+		}
+		return out
+	}
+	readBitmapSpans := func(n uint64) []bitmap.Span {
+		out := make([]bitmap.Span, n)
+		for i := range out {
+			out[i] = bitmap.Span{
+				Off:  binary.LittleEndian.Uint32(body[pos : pos+4]),
+				Len:  binary.LittleEndian.Uint32(body[pos+4 : pos+8]),
+				Card: binary.LittleEndian.Uint32(body[pos+8 : pos+12]),
+			}
+			pos += 12
 		}
 		return out
 	}
@@ -1433,45 +1327,66 @@ func OpenJSONBGinIndex(raw []byte) (*JSONBGinIndex, error) {
 	pos += int(pvByteLen)
 	idx.pvDict.rebuildHash()
 
-	idx.existPost = readSpans(existTerms)
-	idx.pvPost = readSpans(pvTerms)
+	idx.existPost = readBitmapSpans(existTerms)
+	idx.pvPost = readBitmapSpans(pvTerms)
 	for _, sp := range idx.existPost {
-		if uint64(sp.off)+uint64(sp.len) > chunkCount {
+		if uint64(sp.Off)+uint64(sp.Len) > chunkCount {
 			return nil, ErrJSONBGinCorrupt
 		}
 	}
 	for _, sp := range idx.pvPost {
-		if uint64(sp.off)+uint64(sp.len) > chunkCount {
+		if uint64(sp.Off)+uint64(sp.Len) > chunkCount {
 			return nil, ErrJSONBGinCorrupt
 		}
 	}
 
-	idx.chunks = make([]ginChunkDesc, chunkCount)
-	for i := range idx.chunks {
-		hi := binary.LittleEndian.Uint16(body[pos : pos+2])
-		kind := body[pos+2]
-		cnt := binary.LittleEndian.Uint32(body[pos+4 : pos+8])
+	idx.arena.Chunks = make([]bitmap.ChunkMeta, chunkCount)
+	for i := range idx.arena.Chunks {
+		key := binary.LittleEndian.Uint16(body[pos : pos+2])
+		kind := bitmap.ChunkKind(body[pos+2])
+		rsv := body[pos+3]
+		card := binary.LittleEndian.Uint32(body[pos+4 : pos+8])
 		off := binary.LittleEndian.Uint32(body[pos+8 : pos+12])
+		cnt := binary.LittleEndian.Uint32(body[pos+12 : pos+16])
 		pos += 16
-		if kind == ginContainerArray {
-			if uint64(off)+uint64(cnt) > arrCount {
-				return nil, ErrJSONBGinCorrupt
-			}
-		} else if kind == ginContainerBitmap {
-			if uint64(off)+uint64(ginBitmapWords) > bmpCount {
-				return nil, ErrJSONBGinCorrupt
-			}
-		} else {
+		if rsv != 0 || card == 0 || card > bitmap.ChunkSize {
 			return nil, ErrJSONBGinCorrupt
 		}
-		idx.chunks[i] = ginChunkDesc{hi: hi, kind: kind, count: cnt, off: off}
+		ch := bitmap.ChunkMeta{Key: key, Kind: kind, Card: card}
+		switch kind {
+		case bitmap.ChunkArray:
+			if cnt == 0 || cnt > bitmap.MaxArrayCard || uint64(off)+uint64(cnt) > arrCount {
+				return nil, ErrJSONBGinCorrupt
+			}
+			ch.ArrOff = off
+			ch.ArrLen = uint16(cnt)
+		case bitmap.ChunkBitmap:
+			if cnt != bitmap.ChunkWords || uint64(off)+bitmap.ChunkWords > bmpCount {
+				return nil, ErrJSONBGinCorrupt
+			}
+			ch.BmpOff = off
+		case bitmap.ChunkRun:
+			if cnt == 0 || cnt > math.MaxUint16 || uint64(off)+uint64(cnt) > runCount {
+				return nil, ErrJSONBGinCorrupt
+			}
+			ch.RunOff = off
+			ch.RunLen = uint16(cnt)
+		default:
+			return nil, ErrJSONBGinCorrupt
+		}
+		idx.arena.Chunks[i] = ch
 	}
 
-	idx.arrArena = make([]uint16, arrCount)
-	for i := range idx.arrArena {
-		idx.arrArena[i] = binary.LittleEndian.Uint16(body[pos : pos+2])
+	idx.arena.Arrays = make([]uint16, arrCount)
+	for i := range idx.arena.Arrays {
+		idx.arena.Arrays[i] = binary.LittleEndian.Uint16(body[pos : pos+2])
 		pos += 2
 	}
-	idx.bmpArena = readU64Slice(bmpCount)
+	idx.arena.Bitmaps = readU64Slice(bmpCount)
+	idx.arena.Runs = make([]uint32, runCount)
+	for i := range idx.arena.Runs {
+		idx.arena.Runs[i] = binary.LittleEndian.Uint32(body[pos : pos+4])
+		pos += 4
+	}
 	return idx, nil
 }
