@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"errors"
 	"fmt"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -591,26 +590,6 @@ type stagedRowUpdate struct {
 	newDoc []byte
 }
 
-// stageGlobalIndexUpdates maintains all global indexes for a batch of row
-// updates; see globalIndexUpdates.
-func (s *DistributedTxSession) stageGlobalIndexUpdates(
-	ctx context.Context,
-	table string,
-	programs []GlobalIndexProgram,
-	updates []stagedRowUpdate,
-) error {
-	if len(programs) == 0 || len(updates) == 0 {
-		return nil
-	}
-	g := globalIndexUpdates{table: table, programs: programs}
-	for _, u := range updates {
-		if err := g.release(ctx, s, u.row.doc, u.newDoc); err != nil {
-			return err
-		}
-	}
-	return g.claim(ctx, s)
-}
-
 // globalIndexUpdates maintains global index entries in two phases: release
 // deletes each changed or nulled old entry, and claim checks uniqueness and
 // writes the new entries. UPDATE runs both for each row in key order, as
@@ -995,16 +974,4 @@ func replicatedParticipantDataRefusalForIntents(
 		return newReplicatedDataRefusal(code, snap, refusal.Table, errReplicatedParticipantRefused)
 	}
 	return refusal
-}
-
-// isUniqueViolationErr reports whether err is a 23505 unique or PK violation.
-func isUniqueViolationErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, driver.ErrUniqueConstraint) || errors.Is(err, driver.ErrDuplicatePrimaryKey) {
-		return true
-	}
-	var refusal *ReplicatedDataRefusalError
-	return errors.As(err, &refusal) && refusal.SQLState() == "23505"
 }

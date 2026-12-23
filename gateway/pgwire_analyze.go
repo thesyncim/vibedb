@@ -419,16 +419,6 @@ func (s *postgresSession) prepareAnalyze(
 	return p, nil
 }
 
-func (r *distributedViewRegistry) hasView(name string) bool {
-	if r == nil || name == "" {
-		return false
-	}
-	r.mu.RLock()
-	info, ok := r.views[name]
-	r.mu.RUnlock()
-	return ok && !info.Materialized
-}
-
 func (e *Executor) snapshotForTableWithRefresh(ctx context.Context, table string) (*Snapshot, error) {
 	if e == nil || e.catalog == nil {
 		return nil, ErrNoCatalog

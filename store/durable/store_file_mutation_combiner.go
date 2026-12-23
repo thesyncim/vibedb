@@ -435,18 +435,6 @@ func (c *Table) validatePrimaryMutationPayload(
 	return nil
 }
 
-func (c *Table) validatePrimaryMutationRequest(
-	request *primaryMutationRequest,
-) error {
-	if err := c.validatePrimaryMutationPayload(request); err != nil {
-		return err
-	}
-	if request.kind == primaryMutationPut && !c.options.OpaqueValues {
-		return c.validatePrimarySchema(request.value)
-	}
-	return nil
-}
-
 // primaryKeyPresentLocked reads logical presence from the writer's newest
 // state. It is deliberately narrower than AppendRaw: the combiner only needs
 // Put/Delete result semantics, and this avoids taking a reader lease while the

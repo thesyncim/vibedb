@@ -2266,15 +2266,6 @@ func primaryLeafIsUnderfilled(rows, payloadBytes, extentBytes int) bool {
 	return payloadBytes*8 <= extentBytes*3
 }
 
-func (c *Table) recordEmptyPrimaryLeafLocked(key []byte) {
-	if len(key) == 0 || c.primaryEmptyCount >= primaryLeafEmptyReclaimBudgetPerFold {
-		return
-	}
-	slot := c.primaryEmptyCount
-	c.primaryEmptyKeys[slot] = append(c.primaryEmptyKeys[slot][:0], key...)
-	c.primaryEmptyCount++
-}
-
 // reclaimEmptyPrimaryLeavesLocked removes up to
 // primaryLeafEmptyReclaimBudgetPerFold leaves that became empty during the
 // preceding batch or overlay fold. Best-effort: a skipped or failed removal

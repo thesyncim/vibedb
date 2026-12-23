@@ -352,21 +352,6 @@ func (e *Executor) queryWithProfile(ctx context.Context, q Query, profile Profil
 	return e.queryWithProfileValidation(ctx, q, profile, -1, nil)
 }
 
-// queryPreparedWithProfile is the pgwire read path. postgresStatement already
-// performed the full typed semantic prepare and retains that compiled statement,
-// so execution only needs to validate the bound transport values and arity.
-// Keeping this entry point private prevents general Executor callers from
-// bypassing validateTypedQuery.
-func (e *Executor) queryPreparedWithProfile(
-	ctx context.Context,
-	q Query,
-	profile Profile,
-	preparedParams int,
-	cache *preparedQueryExecution,
-) (*Result, error) {
-	return e.queryWithProfileValidation(ctx, q, profile, preparedParams, nil, cache)
-}
-
 func (e *Executor) queryPreparedWithProfileInto(
 	ctx context.Context,
 	q Query,

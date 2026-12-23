@@ -317,15 +317,6 @@ func (s *Snapshot) indexMetadataForOrdinal(ordinal uint32) IndexMetadata {
 
 const plannerIndexDefinitionMask = plannerIndexFlagsMask | plannerIndexPathCountMask | plannerIndexLocatorCountMask
 
-func samePlannerIndexLogicalIdentity(
-	aSnapshot *Snapshot,
-	a plannerIndex,
-	bSnapshot *Snapshot,
-	b plannerIndex,
-) bool {
-	return samePlannerIndexLogicalIdentityWithRename(aSnapshot, a, bSnapshot, b, "", "")
-}
-
 func samePlannerIndexLogicalIdentityWithRename(
 	aSnapshot *Snapshot,
 	a plannerIndex,
@@ -337,15 +328,6 @@ func samePlannerIndexLogicalIdentityWithRename(
 	bTable := bSnapshot.config.Placements[b.placement].Table
 	sameTable := aTable == bTable || (renameOld != "" && aTable == renameOld && bTable == renameNew)
 	return sameTable && aSnapshot.indexName(a.name) == bSnapshot.indexName(b.name)
-}
-
-func samePlannerIndexDefinition(
-	aSnapshot *Snapshot, aOrdinal uint32,
-	a plannerIndex,
-	bSnapshot *Snapshot, bOrdinal uint32,
-	b plannerIndex,
-) bool {
-	return samePlannerIndexDefinitionWithRename(aSnapshot, aOrdinal, a, bSnapshot, bOrdinal, b, "", "")
 }
 
 func samePlannerIndexDefinitionWithRename(

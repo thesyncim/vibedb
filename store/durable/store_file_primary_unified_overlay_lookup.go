@@ -586,46 +586,6 @@ func (o *primaryUnifiedOverlay) batchBucketSlotFast(
 	return 0, -1, false, false
 }
 
-// batchBucketSlot resolves a bucket against both the published directory and
-// the private bucket set being prepared. The published directory cannot be
-// touched until the whole batch is ready, so ordinary bucketSlot would return
-// the same first empty slot for two distinct new buckets in one batch.
-func (o *primaryUnifiedOverlay) batchBucketSlot(
-	bucket storeio.BucketID,
-	private []primaryUnifiedOverlayBatchBucket,
-) (slot uint32, found bool, ok bool) {
-	if o == nil || !o.directoryReady.Load() {
-		return 0, false, false
-	}
-	mask := uint32(primaryUnifiedOverlayBucketTable - 1)
-	slot = primaryUnifiedOverlayBucketHash(bucket) & mask
-	for range primaryUnifiedOverlayBucketTable {
-		privateSlot := -1
-		for index := range private {
-			if private[index].slot == slot {
-				privateSlot = index
-				break
-			}
-		}
-		if privateSlot >= 0 {
-			if private[privateSlot].bucket == uint32(bucket) {
-				return slot, true, true
-			}
-			slot = (slot + 1) & mask
-			continue
-		}
-		entry := &o.buckets[slot]
-		if entry.head.Load() == 0 && entry.foldedGen.Load() == 0 {
-			return slot, false, true
-		}
-		if entry.bucket.Load() == uint32(bucket) {
-			return slot, true, true
-		}
-		slot = (slot + 1) & mask
-	}
-	return 0, false, false
-}
-
 // prepareBatch reserves and fills a complete same-generation row-overlay
 // batch. Every record and arena byte is written into an unpublished suffix;
 // count, used, heads, bucket aggregates, and dirtyBytes remain unchanged until

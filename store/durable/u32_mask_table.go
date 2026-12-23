@@ -140,27 +140,3 @@ func (t *u32MaskTable) set(key uint32, val uint64) {
 		}
 	}
 }
-
-// termSeenSlot is one 16-byte pointer-free slot in an open-addressed set of
-// byte slices stored inside a single contiguous arena. hash=0 denotes empty.
-type termSeenSlot struct {
-	off  uint32
-	len  uint32
-	hash uint64
-}
-
-func hashUniqueTerm(b []byte) uint64 {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	h := uint64(offset64)
-	for _, c := range b {
-		h ^= uint64(c)
-		h *= prime64
-	}
-	if h == 0 {
-		return 1
-	}
-	return h
-}

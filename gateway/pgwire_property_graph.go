@@ -9,13 +9,6 @@ import (
 	"github.com/thesyncim/vibedb/sql/driver"
 )
 
-func (b *PostgreSQLBackend) propertyGraphCatalogSnapshot() (*Snapshot, bool) {
-	if b == nil || b.Executor == nil || b.Executor.catalog == nil {
-		return nil, false
-	}
-	return b.Executor.catalog.Current(), b.propertyGraphCatalog != nil
-}
-
 func (b *PostgreSQLBackend) refreshPropertyGraphCatalog(ctx context.Context, generation uint64) bool {
 	if b == nil || b.Executor == nil || generation == 0 {
 		return false

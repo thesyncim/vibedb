@@ -315,47 +315,6 @@ func (s *Snapshot) PrimaryRouter() *storeio.ResidentPrimaryRouter {
 	return s.primaryRouter
 }
 
-// tinSlotWalk visits every occupied stable slot of the snapshot's leaves
-// in rank order, reporting (key, chunk, bit). It reads the leaves the
-// snapshot's own router names; a rewritten leaf, a missing rank, or a
-// non-compact stripe declines rather than misreads. Values are never
-// decoded: the walk only needs keys to join on.
-func tinSlotWalk(
-	snap *Snapshot,
-	fn func(key []byte, chunk uint32, bit uint8) error,
-) error {
-	router := snap.primaryRouter
-	if router == nil || snap.state == nil {
-		return storeio.ErrSegmentedTabletRouterCorrupt
-	}
-	c := snap.collection
-	state := snap.state
-	bounds := c.primaryLeafBounds(state)
-	var scratch []byte
-	for rank := 0; rank < router.Len(); rank++ {
-		route, ok := router.RouteAtRank(rank)
-		if !ok {
-			return storeio.ErrSegmentedTabletRouterCorrupt
-		}
-		lease, err := router.AcquireLeaf(c.cache, route)
-		if err != nil {
-			return err
-		}
-		bucket := uint32(route.Bucket)
-		scratch, err = storeio.VisitPrimaryLeafPostingRows(
-			lease.Page(), state.root.StoreID, route.Bucket, bounds, scratch,
-			func(slot uint8, key, _ []byte, _ bool) error {
-				return fn(key, bucket<<2|uint32(slot>>6), slot&63)
-			},
-		)
-		lease.Release()
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // joinTinSlotsWithLeaves builds the ordinal-to-slot table by joining the leaf
 // walk against the indexed key sequence, and also captures the per-bucket leaf
 // PageRefs and key sets when the snapshot's primary router stayed pinned to
@@ -451,13 +410,6 @@ func joinTinSlotsWithLeaves(
 		return slotMap, nil, nil, nil
 	}
 	return slotMap, keyToOrdinal, leafRefs, bucketKeys
-}
-
-// joinTinSlots builds the ordinal-to-slot table by joining the leaf walk
-// against the indexed key sequence.
-func joinTinSlots(keys [][]byte, snap *Snapshot) *tinSlotMap {
-	slotMap, _, _, _ := joinTinSlotsWithLeaves(keys, snap)
-	return slotMap
 }
 
 // AppendCandidateMasks maps ascending match ordinals to strictly ascending

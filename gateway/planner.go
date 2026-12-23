@@ -597,12 +597,6 @@ func (s *Snapshot) prepareGlobalIndexReads(
 	return nil
 }
 
-func (p *PreparedPlan) bindGlobalIndexRead(
-	args []any,
-) (*boundGlobalIndexRead, bool, error) {
-	return p.bindGlobalIndexReadWithScratch(args, nil)
-}
-
 func (p *PreparedPlan) bindGlobalIndexReadWithScratch(
 	args []any,
 	scratch *sqldriver.ConstraintBindScratch,

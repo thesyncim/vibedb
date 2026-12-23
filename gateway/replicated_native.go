@@ -1211,14 +1211,6 @@ func (e *ReplicatedRefusalError) Error() string {
 	return fmt.Sprintf("gateway: replicated shard refusal %d", e.Code)
 }
 
-// replicatedRetryRetired reports the typed durable session-window refusal:
-// the exact command's sequence was retired after an earlier settlement.
-func replicatedRetryRetired(err error) bool {
-	var refusal *ReplicatedRefusalError
-	return err != nil && errors.As(err, &refusal) &&
-		refusal.Code == shardservice.ReplicatedRefusalRetryRetired
-}
-
 // replicatedRouteGateDrainingRefusal is a proposal refusal (every
 // pre-admission retry boundary already waits on one) that also names the
 // drain, so callers neither rediscover the leader nor wait for a catalog
