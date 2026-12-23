@@ -887,7 +887,12 @@ func (s *session) handleExecute() error {
 		return newError(sqlstateInvalidCursorName,
 			fmt.Sprintf("portal %q does not exist", m.portal))
 	}
-	if err := s.beforeExtendedExecute(p.stmt); err != nil {
+	if p.state == portalActiveRuntime && s.sql != nil && s.sql.State() == sqldriver.SessionIdle &&
+		!s.extendedStandalone && !s.extendedSessionChange {
+		// Resuming a read-only portal that started at SessionIdle stays at
+		// SessionIdle instead of wrapping its remaining rows in a new implicit
+		// transaction.
+	} else if err := s.beforeExtendedExecute(p.stmt); err != nil {
 		return err
 	}
 	// Only the extended-protocol path answers through finishExtendedBatch, so
@@ -961,6 +966,18 @@ func (s *session) beforeExtendedExecute(stmt *prepared) error {
 	}
 	if s.sql.State() == sqldriver.SessionIdle {
 		if directAutocommit(s.sql) {
+			s.extendedSQL = true
+			return nil
+		}
+		if kind == sqlast.KindSelect {
+			// Match simpleQuery's single-SELECT fast path: keep read-only
+			// SELECTs at SessionIdle unless an implicit transaction has
+			// already been started for this Sync batch. This lets single
+			// extended SELECTs use the idle durable index plan instead of
+			// entering the transaction overlay path, and keeps suspended
+			// portal error semantics identical when another SELECT runs in
+			// the same batch. finishExtendedBatch closes any suspended
+			// runtime portal at Sync.
 			s.extendedSQL = true
 			return nil
 		}

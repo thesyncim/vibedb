@@ -1441,7 +1441,6 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 			c.open = true
 			return r, true, nil
 		}
-		clear(args)
 		if !ok || idx.PKCol < 0 {
 			return nil, false, nil
 		}
@@ -1449,6 +1448,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		if err != nil {
 			return nil, false, nil
 		}
+		clear(args)
 		r := vrs1RowsPool.Get().(*vrs1Rows)
 		if !found {
 			r.reset(c, s, idx, plan, 0, 0)
@@ -1479,7 +1479,6 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		}
 		loVal, ok1 := extractVRS1Int64Operand(plan.pkOp1, args)
 		hiVal, ok2 := extractVRS1Int64Operand(plan.pkOp2, args)
-		clear(args)
 		if !ok1 || !ok2 || idx.PKCol < 0 {
 			return nil, false, nil
 		}
@@ -1487,6 +1486,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		if err != nil {
 			return nil, false, nil
 		}
+		clear(args)
 		r := vrs1RowsPool.Get().(*vrs1Rows)
 		r.reset(c, s, idx, plan, lo, hi)
 		if lo < hi {
@@ -1568,7 +1568,6 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 			predsBuf = make([]vrs1BoundPred, 0, len(plan.preds))
 		}
 		preds, alwaysNone, ok := vrs1BindPredicates(plan.preds, args, predsBuf, r)
-		clear(args)
 		if !ok {
 			r.releaseToPool()
 			return nil, false, nil
@@ -1577,6 +1576,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 			r.releaseToPool()
 			return nil, false, nil
 		}
+		clear(args)
 		c.open = true
 		return r, true, nil
 
