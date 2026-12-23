@@ -114,6 +114,7 @@ type Statement struct {
 	distinctOn     *statementDistinctOn
 	tablePlan      *tableBatchPlan
 	sotaPlan       *SOTAStatementPlan
+	complexRouter  *ComplexFastPathRouter
 	directPoint    directPointProgram
 	hasDirectPoint bool
 
@@ -1693,6 +1694,13 @@ func (s *Statement) runDirectInto(e *Exec, src Source, args []any) (Cursor, erro
 			s.params, len(args),
 		)
 	}
+	if s.complexRouter != nil {
+		if cur, handled, err := s.tryRunComplexFastPath(e, src, args); err != nil {
+			return Cursor{}, err
+		} else if handled {
+			return cur, nil
+		}
+	}
 	if src.kind == sourceValidatedRaw && s.hasDirectPoint {
 		if raw := (*ValidatedRawSource)(src.payload); raw != nil && len(raw.value) != 0 {
 			if cur, ok, err := s.tryRunDirectPointRaw(e, raw.value, args); ok {
@@ -1786,6 +1794,13 @@ func (s *Statement) runIntoFrameMode(
 		return Cursor{}, fmt.Errorf(
 			"query: statement has %d placeholder(s) and %d argument(s) were bound",
 			s.params, len(args))
+	}
+	if s.complexRouter != nil {
+		if cur, handled, err := s.tryRunComplexFastPath(e, src, args); err != nil {
+			return Cursor{}, err
+		} else if handled {
+			return cur, nil
+		}
 	}
 	if s.distinctOn != nil {
 		cur, _, err := s.runDistinctOnIntoFrame(e, src, args, frame, false, correlations, bindPlan)
