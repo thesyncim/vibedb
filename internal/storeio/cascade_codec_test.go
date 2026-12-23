@@ -146,7 +146,7 @@ func TestCascadeCodecRoundTripAndFilterParity(t *testing.T) {
 						if tc.ok != nil && !tc.ok[i] {
 							continue
 						}
-						if evalIntPred(tc.vals[i], op, lo, hi, inSet) {
+						if evalOrderedPred(tc.vals[i], op, lo, hi, inSet) {
 							want = append(want, uint32(i))
 						}
 					}
@@ -220,7 +220,7 @@ func TestCascadeCodecRoundTripAndFilterParity(t *testing.T) {
 						if tc.ok != nil && !tc.ok[i] {
 							continue
 						}
-						if evalFloatPred(tc.vals[i], op, lo, hi, inSet) {
+						if evalOrderedPred(tc.vals[i], op, lo, hi, inSet) {
 							want = append(want, uint32(i))
 						}
 					}

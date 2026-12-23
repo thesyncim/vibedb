@@ -47,7 +47,7 @@ against its authoritative source file.
 | `VPK1` | `0x314b5056` | Binary relational columnar leaf (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/vpk1_binary_leaf.go`](../../internal/storeio/vpk1_binary_leaf.go) |
 | `VPTD` | `0x44545056` | Table-shared FSST dictionary (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/vpk1_binary_leaf.go`](../../internal/storeio/vpk1_binary_leaf.go) |
 | `VPT2` | `0x32545056` | Multi-leaf `VPK1` + `VLI2` table container (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/vpk2_vli2_table.go`](../../internal/storeio/vpk2_vli2_table.go) |
-| `VPC2` | `0x32435056` | Per-column codec cascade frame (v1); see [context note](#context-disambiguation) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/vpk2_codec_cascade.go`](../../internal/storeio/vpk2_codec_cascade.go) |
+| `VPC2` | `0x32435056` | Per-column codec cascade frame (v1); see [context note](#context-disambiguation) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/cascade_frame_codec.go`](../../internal/storeio/cascade_frame_codec.go) |
 | `ALP1` | `0x31504c41` | Adaptive lossless float64 / decimal block (v1) | LE; optional trailing 4 B (`flags & 1`) over `[0, len-4)` | [`internal/storeio/alp_codec.go`](../../internal/storeio/alp_codec.go) |
 | `BWV1` | `0x31565742` | MSB-first byte-sliced integer column (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/bwv1_byteslice.go`](../../internal/storeio/bwv1_byteslice.go) |
 | `VS` | `0x5356` (2 B) | Structural string column header (v1, incl. FSST) | LE; validated by enclosing container | [`internal/storeio/structural_column.go`](../../internal/storeio/structural_column.go) |
@@ -98,4 +98,4 @@ before matching magic bytes.
 | --- | --- | --- |
 | `VCS1` | Compact primary leaf stripe ([format.md](../format.md#read-a-compact-leaf), [`compact_primary_stripe.go`](../../internal/storeio/compact_primary_stripe.go)) | Table/column statistics block inside `VSB1` section 4 ([`vcs1_stats.go`](../../internal/storeio/vcs1_stats.go)) |
 | `VFD1` | Functional-dependency dictionary fold inside `TVC1` ([`vcc1_correlation.go`](../../internal/storeio/vcc1_correlation.go)) | Shared-`TableDict` FSST string column inside a compact leaf ([`table_dict.go`](../../internal/storeio/table_dict.go)) |
-| `VPC2` | Per-column codec cascade frame ([`vpk2_codec_cascade.go`](../../internal/storeio/vpk2_codec_cascade.go)) | Local publisher checkpoint file `.publisher-v1` ([format.md](../format.md#local-publisher-checkpoint)) |
+| `VPC2` | Per-column codec cascade frame ([`cascade_frame_codec.go`](../../internal/storeio/cascade_frame_codec.go)) | Local publisher checkpoint file `.publisher-v1` ([format.md](../format.md#local-publisher-checkpoint)) |
