@@ -38,8 +38,9 @@ func main() {
 		os.Exit(1)
 	}
 	srv, err := pgwire.NewServer(db, pgwire.Options{
-		Auth:     pgwire.Trust(),
-		Database: "bench",
+		Auth:                pgwire.Trust(),
+		Database:            "bench",
+		DefaultTypedResults: true,
 	})
 	if err != nil {
 		_ = db.Close()
