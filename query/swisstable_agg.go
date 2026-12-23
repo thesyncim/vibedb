@@ -123,14 +123,17 @@ type SwissInt64Agg struct {
 	mins      []int64
 	maxs      []int64
 
-	cap       int
-	groupMask uint64
-	len       int
-	maxLoad   int
-	seed      uint64
-	hasNull   bool
-	nullAgg   SwissAgg
-	trackMM   bool
+	cap         int
+	groupMask   uint64
+	len         int
+	maxLoad     int
+	seed        uint64
+	hasNull     bool
+	nullAgg     SwissAgg
+	trackMM     bool
+	hyperArena  *HyperAggArena
+	hyperGroups []HyperAggGroup
+	hyperMode   bool
 }
 
 // NewSwissInt64Agg constructs an empty pointer-free SwissInt64Agg sized for
@@ -174,10 +177,14 @@ func (t *SwissInt64Agg) SetSeed(seed uint64) { t.seed = seed }
 
 // Len returns the number of distinct groups (including the NULL group if seen).
 func (t *SwissInt64Agg) Len() int {
-	if t.hasNull {
-		return t.len + 1
+	n := t.len
+	if t.hyperMode {
+		n = len(t.hyperGroups)
 	}
-	return t.len
+	if t.hasNull {
+		return n + 1
+	}
+	return n
 }
 
 // BytesUsed returns the total backing slice memory in bytes (0 Go pointers).
@@ -195,6 +202,79 @@ func (t *SwissInt64Agg) Reset() {
 	t.len = 0
 	t.hasNull = false
 	t.nullAgg = SwissAgg{}
+	t.hyperGroups = t.hyperGroups[:0]
+	t.hyperMode = false
+}
+
+func (t *SwissInt64Agg) ensureHyperArena() *HyperAggArena {
+	if t.hyperArena == nil {
+		t.hyperArena = &HyperAggArena{}
+	}
+	return t.hyperArena
+}
+
+// flushHyper materializes finalized unique hyperGroups into the SwissTable
+// directory so subsequent point lookups and incremental single-row inserts
+// run in O(1) with exact parity.
+func (t *SwissInt64Agg) flushHyper() {
+	if !t.hyperMode {
+		return
+	}
+	t.hyperMode = false
+	groups := t.hyperGroups
+	if len(groups) == 0 {
+		return
+	}
+	needGroups := swissGroupCountForCapHint(len(groups))
+	if t.cap/swissGroupWidth < needGroups {
+		t.alloc(needGroups)
+	} else {
+		for i := range t.ctrl {
+			t.ctrl[i] = swissCtrlEmpty
+		}
+		t.len = 0
+	}
+	ctrl := t.ctrl
+	keys := t.keys
+	counts := t.counts
+	sums := t.sums
+	mins := t.mins
+	maxs := t.maxs
+	gMask := t.groupMask
+	cCap := t.cap
+	trackMM := t.trackMM
+	seed := t.seed
+
+	for i := range groups {
+		gr := groups[i]
+		h := swissHashInt64(gr.Key, seed)
+		h2 := byte(h & 0x7f)
+		g := (h >> 7) & gMask
+		step := uint64(1)
+		for {
+			base := int(g * swissGroupWidth)
+			grp := (*[16]byte)(ctrl[base:])
+			if empty := swissMatchEmpty(grp); empty != 0 {
+				idx := base + bits.TrailingZeros16(empty)
+				ctrl[idx] = h2
+				if idx < swissGroupWidth {
+					ctrl[cCap+idx] = h2
+				}
+				keys[idx] = gr.Key
+				counts[idx] = gr.Count
+				sums[idx] = gr.Sum
+				if trackMM {
+					mins[idx] = gr.Min
+					maxs[idx] = gr.Max
+				}
+				t.len++
+				break
+			}
+			g = (g + step) & gMask
+			step++
+		}
+	}
+	t.hyperGroups = t.hyperGroups[:0]
 }
 
 func (t *SwissInt64Agg) ensureValCounts() {
@@ -266,6 +346,9 @@ func (t *SwissInt64Agg) grow() {
 }
 
 func (t *SwissInt64Agg) findOrInsertSlot(k int64) (idx int, inserted bool) {
+	if t.hyperMode {
+		t.flushHyper()
+	}
 	if t.cap == 0 {
 		t.alloc(1)
 	}
@@ -351,9 +434,35 @@ func (t *SwissInt64Agg) AddInt64(key, val int64) {
 	}
 }
 
+// AddInt64BatchHyper executes a high-cardinality non-NULL (keys, vals) GROUP BY
+// directly through HyperExecAgg (8-way SWAR + automatic L1/L2 radix partitioning)
+// and returns the finalized unique groups without rehashing into the SwissTable
+// directory. Warm single-worker calls allocate 0 B/op, 0 allocs/op.
+func (t *SwissInt64Agg) AddInt64BatchHyper(keys, vals []int64, cfg HyperConfig) ([]HyperAggGroup, error) {
+	t.Reset()
+	groups, err := HyperExecAgg(t.ensureHyperArena(), keys, vals, cfg)
+	if err != nil {
+		return nil, err
+	}
+	t.hyperGroups = groups
+	t.hyperMode = true
+	return groups, nil
+}
+
 // AddInt64Batch aggregates a batch of keys and optional vals (nil for
 // COUNT(*)/DISTINCT), filtered by optional selection vector sel.
+// Fresh high-cardinality non-NULL (keys, vals) batches (> hyperDefaultRadixThreshold)
+// dispatch live to radix-partitioned HyperExecAgg (0 B/op, 0 allocs/op warm 1w).
 func (t *SwissInt64Agg) AddInt64Batch(keys, vals []int64, sel []uint32) {
+	if sel == nil && vals != nil && len(keys) == len(vals) &&
+		len(keys) > hyperDefaultRadixThreshold &&
+		t.len == 0 && !t.hyperMode && !t.hasNull && len(t.valCounts) == 0 {
+		if groups, err := HyperExecAgg(t.ensureHyperArena(), keys, vals, HyperConfig{Workers: 1}); err == nil {
+			t.hyperGroups = groups
+			t.hyperMode = true
+			return
+		}
+	}
 	if sel != nil {
 		if vals == nil {
 			for _, row := range sel {
@@ -381,6 +490,9 @@ func (t *SwissInt64Agg) AddInt64Batch(keys, vals []int64, sel []uint32) {
 // (bit i set means row i is NULL). NULL keys group together in a single NULL
 // group; NULL values increment Count without affecting ValCount/Sum/Min/Max.
 func (t *SwissInt64Agg) AddInt64BatchNullable(keys, vals []int64, keyNulls, valNulls []uint64, sel []uint32) {
+	if t.hyperMode {
+		t.flushHyper()
+	}
 	if valNulls != nil {
 		t.ensureValCounts()
 	}
@@ -488,6 +600,9 @@ func (t *SwissInt64Agg) aggAt(idx int) SwissAgg {
 
 // LookupInt64 returns the aggregate for key and whether key exists.
 func (t *SwissInt64Agg) LookupInt64(key int64) (SwissAgg, bool) {
+	if t.hyperMode {
+		t.flushHyper()
+	}
 	if t.cap == 0 {
 		return SwissAgg{}, false
 	}
@@ -522,6 +637,22 @@ func (t *SwissInt64Agg) LookupNull() (SwissAgg, bool) {
 
 // ForEachInt64 visits every non-NULL group.
 func (t *SwissInt64Agg) ForEachInt64(fn func(key int64, agg SwissAgg)) {
+	if t.hyperMode {
+		for i := range t.hyperGroups {
+			gr := t.hyperGroups[i]
+			a := SwissAgg{
+				Count:    gr.Count,
+				ValCount: gr.Count,
+				Sum:      gr.Sum,
+			}
+			if t.trackMM && gr.Count > 0 {
+				a.Min = gr.Min
+				a.Max = gr.Max
+			}
+			fn(gr.Key, a)
+		}
+		return
+	}
 	for i := 0; i < t.cap; i++ {
 		if t.ctrl[i] != swissCtrlEmpty {
 			fn(t.keys[i], t.aggAt(i))

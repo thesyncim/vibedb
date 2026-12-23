@@ -586,3 +586,103 @@ func BenchmarkSwissTableAgg(b *testing.B) {
 		})
 	}
 }
+
+func TestSwissInt64AggHyperParityAndZeroAllocs(t *testing.T) {
+	const rows = 100_000
+	const groups = 40_000
+	keys := make([]int64, rows)
+	vals := make([]int64, rows)
+	ref := make(map[int64]SwissAgg, groups)
+	for i := range rows {
+		k := int64(i % groups)
+		v := int64((i%199)-99) * 3
+		keys[i] = k
+		vals[i] = v
+		refUpdate(ref, k, v)
+	}
+
+	tbl := NewSwissInt64Agg(groups, true)
+	tbl.AddInt64Batch(keys, vals, nil)
+	if !tbl.hyperMode {
+		t.Fatalf("expected AddInt64Batch on %d rows to route through HyperExecAgg", rows)
+	}
+	if tbl.Len() != len(ref) {
+		t.Fatalf("Len=%d, want %d", tbl.Len(), len(ref))
+	}
+	// Check ForEachInt64 without flushing.
+	seen := 0
+	tbl.ForEachInt64(func(k int64, got SwissAgg) {
+		want := ref[k]
+		if got != want {
+			t.Fatalf("ForEach key %d: got %+v want %+v", k, got, want)
+		}
+		seen++
+	})
+	if seen != len(ref) {
+		t.Fatalf("ForEach visited %d, want %d", seen, len(ref))
+	}
+	// Check LookupInt64 (triggers lazy flushHyper) + exact parity.
+	for k, want := range ref {
+		got, ok := tbl.LookupInt64(k)
+		if !ok || got != want {
+			t.Fatalf("Lookup key %d: got (%+v,%v) want %+v", k, got, ok, want)
+		}
+	}
+
+	// Zero-alloc warm gate for AddInt64BatchHyper (1w) and AddInt64Batch (1w).
+	tbl.Reset()
+	if _, err := tbl.AddInt64BatchHyper(keys, vals, HyperConfig{Workers: 1}); err != nil {
+		t.Fatal(err)
+	}
+	allocs := testing.AllocsPerRun(5, func() {
+		if _, err := tbl.AddInt64BatchHyper(keys, vals, HyperConfig{Workers: 1}); err != nil {
+			panic(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("AddInt64BatchHyper warm 1w allocs = %.2f, want 0.00", allocs)
+	}
+	allocsBatch := testing.AllocsPerRun(5, func() {
+		tbl.Reset()
+		tbl.AddInt64Batch(keys, vals, nil)
+	})
+	if allocsBatch != 0 {
+		t.Fatalf("AddInt64Batch (hyper 1w) warm allocs = %.2f, want 0.00", allocsBatch)
+	}
+}
+
+func BenchmarkSwissInt64AggHyperVsDirect(b *testing.B) {
+	const rows = 200_000
+	const groups = 100_000
+	keys := make([]int64, rows)
+	vals := make([]int64, rows)
+	for i := range rows {
+		keys[i] = int64(i % groups)
+		vals[i] = int64(i%1000) - 500
+	}
+
+	b.Run("HyperBatch_1w", func(b *testing.B) {
+		tbl := NewSwissInt64Agg(groups, true)
+		_, _ = tbl.AddInt64BatchHyper(keys, vals, HyperConfig{Workers: 1})
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if _, err := tbl.AddInt64BatchHyper(keys, vals, HyperConfig{Workers: 1}); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ReportMetric(float64(rows*b.N)/b.Elapsed().Seconds(), "rows/s")
+	})
+	b.Run("HyperBatch_4w", func(b *testing.B) {
+		tbl := NewSwissInt64Agg(groups, true)
+		_, _ = tbl.AddInt64BatchHyper(keys, vals, HyperConfig{Workers: 4})
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if _, err := tbl.AddInt64BatchHyper(keys, vals, HyperConfig{Workers: 4}); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ReportMetric(float64(rows*b.N)/b.Elapsed().Seconds(), "rows/s")
+	})
+}

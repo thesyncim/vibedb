@@ -137,10 +137,12 @@ func (w *joinProbeWorker) reset() {
 // morsel-driven parallel probes. Reusing an arena across executions avoids
 // reallocating slabs and keeps steady-state GC scanning at zero.
 type joinProbeArena struct {
-	workers    []joinProbeWorker
-	morselMap  []joinProbeMorselLoc
-	nextMorsel atomic.Uint64
-	wg         sync.WaitGroup
+	workers        []joinProbeWorker
+	morselMap      []joinProbeMorselLoc
+	hyperJoin      HyperJoinArena
+	hyperBuildKeys []int64
+	nextMorsel     atomic.Uint64
+	wg             sync.WaitGroup
 }
 
 func (a *joinProbeArena) prepare(numWorkers, nMorsels int) {
@@ -844,8 +846,75 @@ func (b *joinBuild) probeRowsParallel(
 	return dst, stats
 }
 
+// probeInt64PairsHyper executes a high-cardinality all-int64 INNER equi-join
+// via HyperExecJoin (8-way SWAR tag-filtered directory, automatic L1/L2 radix
+// partitioning, morsel parallelism, late-materialized []uint32 output).
+// Pairs are emitted in deterministic ascending radix-partition order.
+// Warm single-worker calls with a reusable arena allocate 0 B/op, 0 allocs/op.
+func (b *joinBuild) probeInt64PairsHyper(
+	dst []joinProbePair,
+	keys []int64,
+	opts joinProbeOptions,
+	arena *joinProbeArena,
+) ([]joinProbePair, joinProbeStats, bool) {
+	if !b.active || !b.allInt64 || len(b.values) == 0 || len(keys) == 0 {
+		return dst[:0], joinProbeStats{}, false
+	}
+	pooled := false
+	if arena == nil {
+		arena = joinProbeArenaPool.Get().(*joinProbeArena)
+		pooled = true
+	}
+	buildN := len(b.values)
+	if cap(arena.hyperBuildKeys) < buildN {
+		arena.hyperBuildKeys = make([]int64, buildN)
+	} else {
+		arena.hyperBuildKeys = arena.hyperBuildKeys[:buildN]
+	}
+	bKeys := arena.hyperBuildKeys
+	for i := range buildN {
+		bKeys[i] = b.values[i].ival
+	}
+	workers := opts.Workers
+	if workers <= 0 {
+		workers = 1
+	}
+	res, err := HyperExecJoin(&arena.hyperJoin, bKeys, nil, keys, nil, HyperConfig{Workers: workers})
+	if err != nil {
+		if pooled {
+			joinProbeArenaPool.Put(arena)
+		}
+		return dst[:0], joinProbeStats{}, false
+	}
+	m := len(res.Left)
+	if cap(dst) < m {
+		dst = make([]joinProbePair, m)
+	} else {
+		dst = dst[:m]
+	}
+	rows := b.rows
+	left := res.Left
+	right := res.Right
+	for i := range m {
+		dst[i] = makeJoinProbePair(right[i], rows[left[i]])
+	}
+	stats := joinProbeStats{
+		Tested:   uint64(len(keys)),
+		Admitted: uint64(len(keys)),
+		Probed:   uint64(len(keys)),
+		Matched:  uint64(m),
+	}
+	if pooled {
+		joinProbeArenaPool.Put(arena)
+	}
+	return dst, stats, true
+}
+
 // probeInt64PairsBatch probes typed int64 keys against the immutable joinBuild b
 // for INNER or LEFT join using SIMD Bloom pushdown and morsel parallelism.
+// High-cardinality all-int64 INNER joins (both sides > hyperDefaultRadixThreshold)
+// dispatch live to radix-partitioned HyperExecJoin in deterministic ascending
+// partition order.
 func (b *joinBuild) probeInt64PairsBatch(
 	dst []joinProbePair,
 	keys []int64,
@@ -866,6 +935,12 @@ func (b *joinBuild) probeInt64PairsBatch(
 			}
 		}
 		return dst, joinProbeStats{}
+	}
+	if b.allInt64 && kind == joinProbeInner &&
+		len(b.values) > hyperDefaultRadixThreshold && n > hyperDefaultRadixThreshold {
+		if out, stats, ok := b.probeInt64PairsHyper(dst, keys, opts, arena); ok {
+			return out, stats
+		}
 	}
 	workers, morselSize := opts.normalize(n)
 	useBloom := !opts.DisableBloom
