@@ -359,7 +359,8 @@ func compileLateMatAggColumns(p *plan, dst []storeio.LeafAggSpec, groupSlot int,
 // Returns false on any unsupported plan/predicate/type or dirty overlay so the
 // caller falls back seamlessly to scanSpans.
 func (p *plan) tryRunLateMatAgg(pool *filePool, m *fileMerge) bool {
-	if disableLateMatForBench.Load() || p == nil || !p.singleRow || p.grouped || len(p.columns) > 32 {
+	if disableLateMatForBench.Load() || p == nil || !p.singleRow || p.grouped ||
+		p.where == nil || pool.job.hasFastSum || len(p.columns) > 32 {
 		return false
 	}
 	sp := acquireLateMatScratch()
