@@ -1223,3 +1223,73 @@ func TestRecoveryJournalZeroMagicAuthenticatedRecord(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 }
+
+func TestRecoveryJournalOrderedSplitEmptyAndAdaptive(t *testing.T) {
+	// 1. Empty journal (cursor == 0) must use barrier ordering (0 DataSyncs),
+	// and the subsequent append's Sync(true) must persist both header and record.
+	rj, path := createTestJournal(t, 64*RecoveryJournalMinSectorSize)
+	fj := NewFaultJournal(rj)
+	ordered, err := rj.OrderRecycleBeforeBatch(3)
+	if err != nil || !ordered || fj.DataSyncs() != 0 {
+		t.Fatalf("empty OrderRecycleBeforeBatch: ordered=%v err=%v dataSyncs=%d", ordered, err, fj.DataSyncs())
+	}
+	appendPut(t, rj, 4, "after-empty", "value")
+	if err := rj.Sync(true); err != nil || fj.DataSyncs() != 1 {
+		t.Fatalf("post-ordered Sync: err=%v dataSyncs=%d", err, fj.DataSyncs())
+	}
+	if err := rj.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := reopenTestJournal(t, path)
+	if got := reopened.BaseGeneration(); got != 3 {
+		_ = reopened.Close()
+		t.Fatalf("reopened base=%d, want 3", got)
+	}
+	recs := replayAll(t, reopened, 3)
+	if len(recs) != 1 || recs[0].Generation != 4 {
+		_ = reopened.Close()
+		t.Fatalf("reopened records=%+v, want [gen=4]", recs)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Adaptive journal grown past InitialCapacity must use barrier ordering
+	// and retain its working capacity across an ordered split recycle.
+	rj2, path2 := createTestAdaptiveJournal(t, RecoveryJournalAdaptiveInitialCapacityBytes, 2<<20)
+	bigVal := bytes.Repeat([]byte("a"), 128<<10)
+	if _, err := rj2.Append(RecoveryRecordKindPut, 2, []byte("big"), bigVal); err != nil {
+		t.Fatal(err)
+	}
+	if err := rj2.Sync(true); err != nil {
+		t.Fatal(err)
+	}
+	grownCap := rj2.Capacity()
+	if grownCap <= RecoveryJournalAdaptiveInitialCapacityBytes {
+		t.Fatalf("expected adaptive growth above initial capacity, got %d", grownCap)
+	}
+	fj2 := NewFaultJournal(rj2)
+	ordered, err = rj2.OrderRecycleBeforeBatch(3)
+	if err != nil || !ordered || fj2.DataSyncs() != 0 {
+		t.Fatalf("adaptive OrderRecycleBeforeBatch: ordered=%v err=%v dataSyncs=%d", ordered, err, fj2.DataSyncs())
+	}
+	if rj2.Capacity() != grownCap {
+		t.Fatalf("ordered split shrunk adaptive capacity %d -> %d", grownCap, rj2.Capacity())
+	}
+	appendPut(t, rj2, 4, "post-split", "ok")
+	if err := rj2.Sync(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := rj2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened2 := reopenTestJournal(t, path2)
+	defer reopened2.Close()
+	if reopened2.BaseGeneration() != 3 || reopened2.Capacity() != grownCap {
+		t.Fatalf("reopened adaptive base=%d cap=%d, want 3/%d", reopened2.BaseGeneration(), reopened2.Capacity(), grownCap)
+	}
+	recs2 := replayAll(t, reopened2, 3)
+	if len(recs2) != 1 || recs2[0].Generation != 4 {
+		t.Fatalf("reopened adaptive records=%+v, want [gen=4]", recs2)
+	}
+}

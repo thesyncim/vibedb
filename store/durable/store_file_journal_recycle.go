@@ -31,15 +31,25 @@ func (c *Table) recycleRecoveryJournalLocked(baseGeneration uint64) error {
 		// The durable generation never regressed; nothing to recycle past.
 		return nil
 	}
-	if runtime.GOOS == "darwin" && c.orderSplitHeader && c.pendingSplitFence == 0 && !c.closed {
-		ordered, err := c.journal.OrderRecycleBeforeBatch(baseGeneration)
-		if ordered {
-			c.pendingSplitFence = baseGeneration
+	if runtime.GOOS == "darwin" && !c.closed && c.journalPowerSafe && c.pendingSplitFence == 0 {
+		if c.orderSplitHeader {
+			ordered, err := c.journal.OrderRecycleBeforeBatch(baseGeneration)
+			if ordered {
+				c.pendingSplitFence = baseGeneration
+			}
+			return c.finishRecoveryJournalRecycleLocked(baseGeneration, err, ordered)
 		}
-		return c.finishRecoveryJournalRecycleLocked(baseGeneration, err)
+		// On an already-empty sync journal with a durably synced root, order
+		// the BaseGeneration advance with F_BARRIERFSYNC instead of a second
+		// F_FULLFSYNC. The next append's F_FULLFSYNC persists both header and
+		// record together, and no older logical suffix exists for recovery.
+		if c.syncJournalLane() && !c.journalBypass && c.journal.Cursor() == 0 && c.imageSplit.Load() == nil {
+			ordered, err := c.journal.OrderRecycleBeforeBatch(baseGeneration)
+			return c.finishRecoveryJournalRecycleLocked(baseGeneration, err, ordered)
+		}
 	}
 	if c.closed && c.syncJournalLane() {
-		return c.finishRecoveryJournalRecycleLocked(baseGeneration, c.journal.RecycleForClose(baseGeneration, c.journalPowerSafe))
+		return c.finishRecoveryJournalRecycleLocked(baseGeneration, c.journal.RecycleForClose(baseGeneration, c.journalPowerSafe), false)
 	}
 	var capture *storeio.ImageSplit
 	if !c.closed && !c.journalBypass && c.journal.Cursor() != 0 && baseGeneration == c.journal.LiveEndGeneration() {
@@ -51,6 +61,7 @@ func (c *Table) recycleRecoveryJournalLocked(baseGeneration uint64) error {
 	err := c.finishRecoveryJournalRecycleLocked(
 		baseGeneration,
 		c.journal.Recycle(baseGeneration, c.journalPowerSafe),
+		false,
 	)
 	if capture != nil && err == nil {
 		c.confirmImageSplit(capture, baseGeneration)
@@ -72,6 +83,7 @@ func (c *Table) recycleRecoveryJournalResolvedLocked(
 		c.journal.RecycleResolved(
 			baseGeneration, c.journalPowerSafe, resolve,
 		),
+		false,
 	)
 }
 
@@ -89,11 +101,12 @@ func (c *Table) recycleRecoveryJournalCertifiedPrefixLocked(
 		c.journal.RecycleCertifiedPrefix(
 			baseGeneration, c.journalPowerSafe, resolve,
 		),
+		false,
 	)
 }
 
 func (c *Table) finishRecoveryJournalRecycleLocked(
-	baseGeneration uint64, recycleErr error,
+	baseGeneration uint64, recycleErr error, skipShrink bool,
 ) error {
 	if recycleErr != nil {
 		// A failed recycle is a device write or sync failure on the journal
@@ -107,10 +120,12 @@ func (c *Table) finishRecoveryJournalRecycleLocked(
 		c.journalGroup.fail(poisoned)
 		return poisoned
 	}
-	if shrinkErr := c.shrinkRecoveryJournalIfGrownLocked(); shrinkErr != nil {
-		poisoned := c.poisonJournal(shrinkErr)
-		c.journalGroup.fail(poisoned)
-		return poisoned
+	if !skipShrink {
+		if shrinkErr := c.shrinkRecoveryJournalIfGrownLocked(); shrinkErr != nil {
+			poisoned := c.poisonJournal(shrinkErr)
+			c.journalGroup.fail(poisoned)
+			return poisoned
+		}
 	}
 	c.journalDeltaGeneration.Store(baseGeneration)
 	c.journalDeltaAppendedGeneration.Store(baseGeneration)
