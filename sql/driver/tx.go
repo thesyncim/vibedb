@@ -130,6 +130,7 @@ type txTable struct {
 	copyHoleLens   []uint16
 	copyHoleLensOK bool
 	copyHoleCount  int
+	copySlab       *txCopyBulkSlab
 }
 
 // tx owns one coherent generation-leased cut. Read Committed replaces its base
@@ -409,6 +410,7 @@ func resetTableState(
 	serialReadArena := state.serialReadArena[:0]
 	keyChunk := state.keyChunk[:0]
 	validationTape := state.validationTape[:0]
+	releaseCopySlab(state.copySlab)
 	*state = txTable{
 		reusable:         reusable,
 		work:             state.work,
@@ -1173,6 +1175,11 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 	if err := t.spillFailure(); err != nil {
 		return query.Source{}, err
 	}
+	if state.copySlab != nil {
+		if err := state.materializeCopyBulkSlab(); err != nil {
+			return query.Source{}, err
+		}
+	}
 	if state.snapshot != nil && !state.truncated {
 		if state.readCut != nil && !state.readCut.FullOwnership() {
 			if state.writes.count() == 0 {
@@ -1233,6 +1240,9 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 // for the execution: the connection refuses another statement while rows are
 // open.
 func (s *txTable) Lookup(key []byte) (value []byte, present, shadowed bool) {
+	if s.copySlab != nil {
+		_ = s.materializeCopyBulkSlab()
+	}
 	mutation, ok := s.writes.get(string(key))
 	if !ok {
 		return nil, false, false
@@ -1244,6 +1254,11 @@ func (s *txTable) Lookup(key []byte) (value []byte, present, shadowed bool) {
 }
 
 func (s *txTable) RangeInserts(visit func(value []byte) error) error {
+	if s.copySlab != nil {
+		if err := s.materializeCopyBulkSlab(); err != nil {
+			return err
+		}
+	}
 	for wi := range s.writes.count() {
 		_, mutation := s.writes.at(wi)
 		if mutation.existed || mutation.remove {
@@ -1257,6 +1272,11 @@ func (s *txTable) RangeInserts(visit func(value []byte) error) error {
 }
 
 func (s *txTable) RangePresent(visit func(key, value []byte) error) error {
+	if s.copySlab != nil {
+		if err := s.materializeCopyBulkSlab(); err != nil {
+			return err
+		}
+	}
 	for wi := range s.writes.count() {
 		key, mutation := s.writes.at(wi)
 		if mutation.remove {
@@ -1269,7 +1289,12 @@ func (s *txTable) RangePresent(visit func(key, value []byte) error) error {
 	return nil
 }
 
-func (s *txTable) LenDelta() int64 { return s.writes.lenDelta() }
+func (s *txTable) LenDelta() int64 {
+	if s.copySlab != nil {
+		return s.writes.lenDelta() + int64(s.copySlab.rows)
+	}
+	return s.writes.lenDelta()
+}
 
 // appendRaw appends the transaction-visible document for key into dst.
 func (s *txTable) appendRaw(dst []byte, key string) ([]byte, bool, error) {
@@ -1281,6 +1306,11 @@ func (s *txTable) appendRaw(dst []byte, key string) ([]byte, bool, error) {
 			return dst, false, nil
 		}
 		return append(dst, s.pointDocument...), true, nil
+	}
+	if s.copySlab != nil {
+		if err := s.materializeCopyBulkSlab(); err != nil {
+			return dst, false, err
+		}
 	}
 	if mutation, ok := s.writes.get(key); ok {
 		if mutation.remove {
@@ -1300,6 +1330,11 @@ func (s *txTable) appendRaw(dst []byte, key string) ([]byte, bool, error) {
 func (s *txTable) contains(key string) (bool, error) {
 	if s.pointBacked {
 		return s.pointFound && key == s.pointKey, nil
+	}
+	if s.copySlab != nil {
+		if err := s.materializeCopyBulkSlab(); err != nil {
+			return false, err
+		}
 	}
 	if mutation, ok := s.writes.get(key); ok {
 		return !mutation.remove, nil
@@ -1671,6 +1706,11 @@ func (t *tx) consumePrimaryMutationGuard(relation string, selected []string) err
 }
 
 func (t *tx) stage(state *txTable, key string, document []byte, remove bool) error {
+	if state.copySlab != nil {
+		if err := state.materializeCopyBulkSlab(); err != nil {
+			return err
+		}
+	}
 	existed := false
 	if entry, present := state.writes.get(key); present {
 		existed = entry.existed
@@ -1724,6 +1764,11 @@ func (t *tx) resolveStagedMutationsContext(
 	state *txTable,
 	staged []stagedTxMutation,
 ) error {
+	if state.copySlab != nil {
+		if err := state.materializeCopyBulkSlab(); err != nil {
+			return err
+		}
+	}
 	cancellable := ctx.Done() != nil
 	for i := range staged {
 		if cancellable {
@@ -2079,6 +2124,11 @@ func (t *tx) Commit() error {
 		// per-key checks, which cost one lookup per written row.
 		unchanged := state.conflicts != nil && !state.conflicts.changedSince(state.conflictRevision)
 		if !unchanged {
+			if state.copySlab != nil {
+				if err := state.materializeCopyBulkSlab(); err != nil {
+					return err
+				}
+			}
 			key, historyOverflow, conflict := t.writeConflict(state)
 			if conflict {
 				if historyOverflow {
@@ -2116,7 +2166,17 @@ func (t *tx) Commit() error {
 		}
 	}
 
-	singleEmptySortedIngest := len(dirty) == 1 && t.distributedTarget == nil && dirty[0].state.copyBulk && dirty[0].state.writes.spill == nil && len(dirty[0].state.writes.order) >= 256 && dirty[0].state.copyBytes <= 12<<20 && dirty[0].table.collection.IsEmpty() && dirty[0].table.collection.CanIngestSorted()
+	singleEmptySlabIngest := len(dirty) == 1 && t.distributedTarget == nil && dirty[0].state.copySlab != nil && dirty[0].state.copySlab.rows > 0 && dirty[0].state.writes.count() == 0 && dirty[0].table.collection.IsEmpty() && dirty[0].table.collection.CanIngestSorted()
+	if !singleEmptySlabIngest {
+		for i := range dirty {
+			if dirty[i].state.copySlab != nil {
+				if err := dirty[i].state.materializeCopyBulkSlab(); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	singleEmptySortedIngest := singleEmptySlabIngest || (len(dirty) == 1 && t.distributedTarget == nil && dirty[0].state.copyBulk && dirty[0].state.writes.spill == nil && len(dirty[0].state.writes.order) >= 256 && dirty[0].state.copyBytes <= 12<<20 && dirty[0].table.collection.IsEmpty() && dirty[0].table.collection.CanIngestSorted())
 	for i := range dirty {
 		if dirty[i].unchanged {
 			continue
@@ -2213,7 +2273,13 @@ func (t *tx) dirtyTableNames(names []string) []string {
 }
 
 func stateHasDirtyOverlay(state *txTable) bool {
-	if state == nil || state.writes.count() == 0 {
+	if state == nil {
+		return false
+	}
+	if state.copySlab != nil && state.copySlab.rows > 0 {
+		return true
+	}
+	if state.writes.count() == 0 {
 		return false
 	}
 	for wi := range state.writes.count() {
@@ -2239,7 +2305,20 @@ func (t *tx) commitOneTable(name string, table *table, state *txTable) error {
 		err = state.applyWrites(collection)
 	}
 	if collectionMutationPublished(collection, beforeGeneration, err) {
-		table.conflicts.recordTransaction(state)
+		if state.copySlab != nil {
+			cc := &table.conflicts
+			if state.conflicts == cc && len(cc.clock.Active) == 1 && cc.clock.Active[state.conflictRevision] == 1 {
+				cc.finish(state.conflictRevision)
+				state.conflicts = nil
+			}
+			if !cc.recordWriteIfNoActive() {
+				cc.recordBinary(&copySlabBinaryKeys{slab: state.copySlab})
+			}
+			releaseCopySlab(state.copySlab)
+			state.copySlab = nil
+		} else {
+			table.conflicts.recordTransaction(state)
+		}
 		t.conn.db.hnswOnTxTableCommitLocked(name, table, state)
 		t.conn.db.sidecarsOnTxTableCommitLocked(name, table, state)
 	}
@@ -2306,6 +2385,19 @@ func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
 }
 
 func (state *txTable) applyWrites(table *durable.Table) error {
+	if state.copySlab != nil && state.copySlab.rows > 0 && state.writes.count() == 0 && table.IsEmpty() && table.CanIngestSorted() {
+		src, err := state.copySlab.buildTypedIngestSource()
+		if err != nil {
+			return err
+		}
+		_, err = table.CopyBulkIngestTyped(src)
+		return err
+	}
+	if state.copySlab != nil {
+		if err := state.materializeCopyBulkSlab(); err != nil {
+			return err
+		}
+	}
 	if state.copyBulk && state.writes.spill == nil && len(state.writes.order) >= 256 && table.CanIngestSorted() {
 		if !state.copySorted {
 			slices.Sort(state.writes.order)
