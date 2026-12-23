@@ -266,6 +266,20 @@ func (s *Snapshot) ExecuteLateMatAgg(
 	if s.collection.isColumnar() || s.collection.primaryUnifiedOverlay.hasPending() {
 		return DurableLateMatResult{Handled: false}, nil
 	}
+	if s.Len() >= LateMatParallelMinRows {
+		if w := resolveLateMatWorkers(s, 0); w > 1 {
+			return s.ExecuteLateMatAggWorkers(query, specs, acc, sc, w)
+		}
+	}
+	return s.executeLateMatAggSerial(query, specs, acc, sc)
+}
+
+func (s *Snapshot) executeLateMatAggSerial(
+	query *storeio.LeafQuery,
+	specs []storeio.LeafAggSpec,
+	acc []storeio.LeafAggAcc,
+	sc *DurableLateMatScratch,
+) (DurableLateMatResult, error) {
 	var preds, orPreds []storeio.LeafPredicate
 	if query != nil {
 		if len(query.Preds) > 32 || len(query.OrPreds) > 32 {
@@ -439,6 +453,20 @@ func (s *Snapshot) ExecuteLateMatGroupBy(
 	if s.collection.isColumnar() || s.collection.primaryUnifiedOverlay.hasPending() {
 		return nil, DurableLateMatResult{Handled: false}, nil
 	}
+	if s.Len() >= LateMatParallelMinRows {
+		if w := resolveLateMatWorkers(s, 0); w > 1 {
+			return s.ExecuteLateMatGroupByWorkers(query, group, specs, gs, w)
+		}
+	}
+	return s.executeLateMatGroupBySerial(query, group, specs, gs)
+}
+
+func (s *Snapshot) executeLateMatGroupBySerial(
+	query *storeio.LeafQuery,
+	group storeio.LeafGroupKey,
+	specs []storeio.LeafAggSpec,
+	gs *DurableGroupByScratch,
+) ([]storeio.LeafGroupRow, DurableLateMatResult, error) {
 	var preds, orPreds []storeio.LeafPredicate
 	if query != nil {
 		if len(query.Preds) > 32 || len(query.OrPreds) > 32 {
