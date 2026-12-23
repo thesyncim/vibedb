@@ -358,25 +358,31 @@ func convertCopyBinaryFieldSlot(raw []byte, kind copyBinaryKind, slot *copyValue
 		slot.str = bs.text
 		return &slot.str, nil
 	case copyBinDate:
-		var bs boundValueSlot
-		if _, err := bindBinaryDate(raw, &bs, arena); err != nil {
+		start := len(*arena)
+		decoded, err := appendPGDateDaysDirect(*arena, raw)
+		if err != nil {
 			return nil, err
 		}
-		slot.str = bs.text
+		*arena = decoded
+		slot.str = byteview.String(decoded[start:len(decoded):len(decoded)])
 		return &slot.str, nil
 	case copyBinTimestamp:
-		var bs boundValueSlot
-		if _, err := bindBinaryTimestamp(raw, false, &bs, arena); err != nil {
+		start := len(*arena)
+		decoded, err := appendPGTimestampMicrosDirect(*arena, raw, false)
+		if err != nil {
 			return nil, err
 		}
-		slot.str = bs.text
+		*arena = decoded
+		slot.str = byteview.String(decoded[start:len(decoded):len(decoded)])
 		return &slot.str, nil
 	case copyBinTimestamptz:
-		var bs boundValueSlot
-		if _, err := bindBinaryTimestamp(raw, true, &bs, arena); err != nil {
+		start := len(*arena)
+		decoded, err := appendPGTimestampMicrosDirect(*arena, raw, true)
+		if err != nil {
 			return nil, err
 		}
-		slot.str = bs.text
+		*arena = decoded
+		slot.str = byteview.String(decoded[start:len(decoded):len(decoded)])
 		return &slot.str, nil
 	case copyBinJSON:
 		if vibejson.Validate(raw) != nil {
@@ -606,43 +612,5 @@ func copyCellFloat64(cell query.Cell) (float64, bool) {
 // allocations or function-call overhead, returning false on overflow or
 // non-canonical input so callers can fall back to pginput.Integer.
 func parseCopyInt64Fast(raw []byte) (int64, bool) {
-	n := len(raw)
-	if n == 0 || n > 20 {
-		return 0, false
-	}
-	neg := false
-	i := 0
-	if raw[0] == '-' {
-		neg = true
-		i = 1
-	} else if raw[0] == '+' {
-		i = 1
-	}
-	if i == n {
-		return 0, false
-	}
-	var u uint64
-	for ; i < n; i++ {
-		d := raw[i] - '0'
-		if d > 9 {
-			return 0, false
-		}
-		if u > (math.MaxInt64+1)/10 {
-			return 0, false
-		}
-		u = u*10 + uint64(d)
-	}
-	if neg {
-		if u > math.MaxInt64+1 {
-			return 0, false
-		}
-		if u == math.MaxInt64+1 {
-			return math.MinInt64, true
-		}
-		return -int64(u), true
-	}
-	if u > math.MaxInt64 {
-		return 0, false
-	}
-	return int64(u), true
+	return parseInt64Fast(raw)
 }

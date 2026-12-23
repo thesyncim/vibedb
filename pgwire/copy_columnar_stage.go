@@ -1,7 +1,6 @@
 package pgwire
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math/bits"
@@ -292,52 +291,15 @@ func (s *CopyColumnarStage) Feed(chunk []byte, onBatch func(cols []CopyColumnSla
 		return nil
 	}
 	if s.opts.Format == CopyStageBinary {
-		return s.feedBinary(chunk, onBatch)
+		return s.feedBinaryFast(chunk, onBatch)
 	}
 	if s.eofSeen {
 		return nil
 	}
-	var buf []byte
-	usingPending := len(s.pending) > 0
-	if usingPending {
-		s.pending = append(s.pending, chunk...)
-		buf = s.pending
-	} else {
-		buf = chunk
+	if s.opts.Format == CopyStageText {
+		return s.feedTextFast(chunk, onBatch)
 	}
-	consumed := 0
-	for consumed < len(buf) {
-		var nl int
-		if s.opts.Format == CopyStageCSV {
-			nl = scanCSVRecord(buf[consumed:], s.opts.Delimiter, s.opts.Quote, s.opts.Escape)
-		} else {
-			nl = bytes.IndexByte(buf[consumed:], '\n')
-		}
-		if nl < 0 {
-			break
-		}
-		line := buf[consumed : consumed+nl]
-		consumed += nl + 1
-		if err := s.consumeLine(line, onBatch); err != nil {
-			s.pending = s.pending[:0]
-			return err
-		}
-		if s.eofSeen {
-			s.pending = s.pending[:0]
-			return nil
-		}
-	}
-	if usingPending {
-		if consumed == len(s.pending) {
-			s.pending = s.pending[:0]
-		} else if consumed > 0 {
-			rem := copy(s.pending, s.pending[consumed:])
-			s.pending = s.pending[:rem]
-		}
-	} else if consumed < len(chunk) {
-		s.pending = append(s.pending[:0], chunk[consumed:]...)
-	}
-	return nil
+	return s.feedCSVFast(chunk, onBatch)
 }
 
 // Finish completes the COPY stream, validating binary framing or unterminated
@@ -411,6 +373,178 @@ func (s *CopyColumnarStage) consumeLine(line []byte, onBatch func(cols []CopyCol
 	return nil
 }
 
+func (s *CopyColumnarStage) rollbackPartialRow(row, colsWritten int) {
+	word := row >> 6
+	bit := uint64(1) << (uint(row) & 63)
+	for c := range colsWritten {
+		slab := &s.slabs[c]
+		if (slab.Nulls[word] & bit) != 0 {
+			slab.Nulls[word] &^= bit
+			slab.NullCount--
+		}
+		if slab.Kind == CopyStageBytes {
+			slab.Offsets = slab.Offsets[:row+1]
+			slab.Data = slab.Data[:slab.Offsets[row]]
+		}
+	}
+}
+
+func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyColumnSlab, rows int) error) error {
+	var buf []byte
+	usingPending := len(s.pending) > 0
+	if usingPending {
+		s.pending = append(s.pending, chunk...)
+		buf = s.pending
+	} else {
+		buf = chunk
+	}
+	delim := s.opts.Delimiter
+	nullStr := s.opts.NullStr
+	numCols := len(s.specs)
+	n := len(buf)
+	consumed := 0
+
+	for consumed < n {
+		if s.opts.Header && !s.headerSkipped {
+			nl := swarFindTextNewline(buf[consumed:])
+			if nl < 0 {
+				break
+			}
+			line := buf[consumed : consumed+nl]
+			if len(line) > 0 && line[len(line)-1] == '\r' {
+				line = line[:len(line)-1]
+			}
+			s.lineNum++
+			if len(line) == 2 && line[0] == '\\' && line[1] == '.' {
+				s.eofSeen = true
+				s.pending = s.pending[:0]
+				return nil
+			}
+			s.headerSkipped = true
+			consumed += nl + 1
+			continue
+		}
+		if n-consumed >= 2 && buf[consumed] == '\\' && buf[consumed+1] == '.' {
+			if n-consumed == 2 || (n-consumed == 3 && buf[consumed+2] == '\r') {
+				break
+			}
+			if buf[consumed+2] == '\n' || (buf[consumed+2] == '\r' && buf[consumed+3] == '\n') {
+				s.lineNum++
+				s.eofSeen = true
+				s.pending = s.pending[:0]
+				return nil
+			}
+		}
+
+		rowStart := consumed
+		i := consumed
+		start := consumed
+		colIdx := 0
+		hasBackslash := false
+		row := s.rowsInBatch
+		complete := false
+
+		for i < n {
+			for n-i >= 8 {
+				w := binary.LittleEndian.Uint64(buf[i : i+8])
+				m := swarMatchByte(w, delim) | swarMatchByte(w, '\\') | swarMatchByte(w, '\n')
+				if m != 0 {
+					i += bits.TrailingZeros64(m) >> 3
+					break
+				}
+				i += 8
+			}
+			for i < n && buf[i] != delim && buf[i] != '\\' && buf[i] != '\n' {
+				i++
+			}
+			if i >= n {
+				break
+			}
+			c := buf[i]
+			if c == delim {
+				if colIdx >= numCols {
+					s.lineNum++
+					s.pending = s.pending[:0]
+					return newError(sqlstateCopyDataException, fmt.Sprintf("extra data after last expected column at line %d", s.lineNum))
+				}
+				if err := s.storeTextField(colIdx, row, buf[start:i], hasBackslash, nullStr, true); err != nil {
+					s.pending = s.pending[:0]
+					return err
+				}
+				colIdx++
+				start = i + 1
+				hasBackslash = false
+				i++
+				continue
+			}
+			if c == '\n' {
+				fieldEnd := i
+				if fieldEnd > start && buf[fieldEnd-1] == '\r' {
+					fieldEnd--
+				}
+				s.lineNum++
+				if colIdx != numCols-1 {
+					s.pending = s.pending[:0]
+					return newError(sqlstateCopyDataException, fmt.Sprintf("missing or extra data for columns at line %d: got %d, expected %d", s.lineNum, colIdx+1, numCols))
+				}
+				if err := s.storeTextField(colIdx, row, buf[start:fieldEnd], hasBackslash, nullStr, true); err != nil {
+					s.pending = s.pending[:0]
+					return err
+				}
+				consumed = i + 1
+				complete = true
+				break
+			}
+			// c == '\\'
+			if i+1 >= n {
+				break
+			}
+			if buf[i+1] == '\n' {
+				s.lineNum++
+				s.pending = s.pending[:0]
+				return newError(sqlstateCopyDataException, "invalid TEXT line: trailing backslash at end of line")
+			}
+			if buf[i+1] == '\r' {
+				if i+2 >= n {
+					break
+				}
+				if buf[i+2] == '\n' {
+					s.lineNum++
+					s.pending = s.pending[:0]
+					return newError(sqlstateCopyDataException, "invalid TEXT line: trailing backslash at end of line")
+				}
+			}
+			hasBackslash = true
+			i += 2
+		}
+
+		if !complete {
+			s.rollbackPartialRow(row, colIdx)
+			consumed = rowStart
+			break
+		}
+		s.rowsInBatch = row + 1
+		if s.rowsInBatch >= s.batchRows {
+			if err := s.flushBatch(onBatch); err != nil {
+				s.pending = s.pending[:0]
+				return err
+			}
+		}
+	}
+
+	if usingPending {
+		if consumed == len(s.pending) {
+			s.pending = s.pending[:0]
+		} else if consumed > 0 {
+			rem := copy(s.pending, s.pending[consumed:])
+			s.pending = s.pending[:rem]
+		}
+	} else if consumed < len(chunk) {
+		s.pending = append(s.pending[:0], chunk[consumed:]...)
+	}
+	return nil
+}
+
 func (s *CopyColumnarStage) decodeTextLineInto(line []byte, row int) error {
 	delim := s.opts.Delimiter
 	nullStr := s.opts.NullStr
@@ -423,9 +557,9 @@ func (s *CopyColumnarStage) decodeTextLineInto(line []byte, row int) error {
 	for i < n {
 		for n-i >= 8 {
 			w := binary.LittleEndian.Uint64(line[i : i+8])
-			mask := swarHasByte(w, delim) | swarHasByte(w, '\\')
-			if mask != 0 {
-				i += bits.TrailingZeros64(mask) / 8
+			m := swarMatchByte(w, delim) | swarMatchByte(w, '\\')
+			if m != 0 {
+				i += bits.TrailingZeros64(m) >> 3
 				break
 			}
 			i += 8
