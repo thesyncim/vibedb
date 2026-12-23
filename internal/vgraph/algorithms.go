@@ -41,9 +41,15 @@ type ShortestPathScratch struct {
 
 type pathHeapEntry struct {
 	cost uint64
-	hops uint32
-	node uint32
+	tie  uint64 // (uint64(hops) << 32) | uint64(node)
 }
+
+func makePathHeapEntry(cost uint64, hops, node uint32) pathHeapEntry {
+	return pathHeapEntry{cost: cost, tie: (uint64(hops) << 32) | uint64(node)}
+}
+
+func (e pathHeapEntry) hops() uint32 { return uint32(e.tie >> 32) }
+func (e pathHeapEntry) node() uint32 { return uint32(e.tie) }
 
 // Prepare sizes the per-node arrays for graphs of up to nodeCount nodes and
 // gives the heaps and edge buffer an initial capacity, so unweighted queries
@@ -336,51 +342,66 @@ func pathKeyLess(ac uint64, ah uint64, bc uint64, bh uint64) bool {
 }
 
 func pathHeapLess(a, b pathHeapEntry) bool {
-	if a.cost != b.cost {
-		return a.cost < b.cost
-	}
-	if a.hops != b.hops {
-		return a.hops < b.hops
-	}
-	return a.node < b.node
+	return a.cost < b.cost || (a.cost == b.cost && a.tie < b.tie)
 }
 
+// 4-ary min-heap with sift-hole (one move per level instead of 3-copy swap).
+// Four 16-byte entries fill a single 64-byte cache line and halve tree height.
 func pathHeapPush(h []pathHeapEntry, x pathHeapEntry) []pathHeapEntry {
 	h = append(h, x)
 	i := len(h) - 1
 	for i > 0 {
-		parent := (i - 1) >> 1
-		if !pathHeapLess(h[i], h[parent]) {
+		parent := (i - 1) >> 2
+		p := h[parent]
+		if !pathHeapLess(x, p) {
 			break
 		}
-		h[i], h[parent] = h[parent], h[i]
+		h[i] = p
 		i = parent
 	}
+	h[i] = x
 	return h
 }
 
 func pathHeapPop(h []pathHeapEntry) ([]pathHeapEntry, pathHeapEntry) {
 	top := h[0]
 	last := len(h) - 1
-	h[0] = h[last]
+	x := h[last]
 	h = h[:last]
 	n := len(h)
+	if n == 0 {
+		return h, top
+	}
 	i := 0
 	for {
-		l := (i << 1) + 1
-		if l >= n {
+		c0 := (i << 2) + 1
+		if c0 >= n {
 			break
 		}
-		best := l
-		if rr := l + 1; rr < n && pathHeapLess(h[rr], h[l]) {
-			best = rr
+		best := c0
+		bestVal := h[c0]
+		if c1 := c0 + 1; c1 < n {
+			if v := h[c1]; pathHeapLess(v, bestVal) {
+				best, bestVal = c1, v
+			}
+			if c2 := c0 + 2; c2 < n {
+				if v := h[c2]; pathHeapLess(v, bestVal) {
+					best, bestVal = c2, v
+				}
+				if c3 := c0 + 3; c3 < n {
+					if v := h[c3]; pathHeapLess(v, bestVal) {
+						best, bestVal = c3, v
+					}
+				}
+			}
 		}
-		if !pathHeapLess(h[best], h[i]) {
+		if !pathHeapLess(bestVal, x) {
 			break
 		}
-		h[i], h[best] = h[best], h[i]
+		h[i] = bestVal
 		i = best
 	}
+	h[i] = x
 	return h, top
 }
 
@@ -389,7 +410,8 @@ func pathHeapPop(h []pathHeapEntry) ([]pathHeapEntry, pathHeapEntry) {
 func pathHeapClean(h []pathHeapEntry, state []uint32, cost []uint64, hops []uint32, settled uint32) []pathHeapEntry {
 	for len(h) > 0 {
 		t := h[0]
-		if state[t.node] != settled && cost[t.node] == t.cost && hops[t.node] == t.hops {
+		node := t.node()
+		if state[node] != settled && cost[node] == t.cost && hops[node] == t.hops() {
 			return h
 		}
 		h, _ = pathHeapPop(h)
@@ -636,11 +658,11 @@ func (p *pathSearch) dijkstra(src, dst uint32, path []uint32) ([]uint32, uint64,
 	fState[src] = e
 	fCost[src] = 0
 	fHops[src] = 0
-	fHeap := pathHeapPush(s.fHeap[:0], pathHeapEntry{node: src})
+	fHeap := pathHeapPush(s.fHeap[:0], makePathHeapEntry(0, 0, src))
 	bState[dst] = e
 	bCost[dst] = 0
 	bHops[dst] = 0
-	bHeap := pathHeapPush(s.bHeap[:0], pathHeapEntry{node: dst})
+	bHeap := pathHeapPush(s.bHeap[:0], makePathHeapEntry(0, 0, dst))
 
 	found := false
 	var muC, muH uint64
@@ -655,14 +677,14 @@ func (p *pathSearch) dijkstra(src, dst uint32, path []uint32) ([]uint32, uint64,
 			if tf.cost >= math.MaxUint64-tb.cost {
 				break
 			}
-			if !pathKeyLess(tf.cost+tb.cost, uint64(tf.hops)+uint64(tb.hops), muC, muH) {
+			if !pathKeyLess(tf.cost+tb.cost, uint64(tf.hops())+uint64(tb.hops()), muC, muH) {
 				break
 			}
 		}
 		if len(fHeap) <= len(bHeap) {
 			var top pathHeapEntry
 			fHeap, top = pathHeapPop(fHeap)
-			u := top.node
+			u := top.node()
 			fState[u] = settled
 			kc, kh := fCost[u], fHops[u]
 			for k := range 2 {
@@ -697,14 +719,14 @@ func (p *pathSearch) dijkstra(src, dst uint32, path []uint32) ([]uint32, uint64,
 						fState[v] = e
 						fCost[v] = nc
 						fHops[v] = nh
-						fHeap = pathHeapPush(fHeap, pathHeapEntry{cost: nc, hops: nh, node: v})
+						fHeap = pathHeapPush(fHeap, makePathHeapEntry(nc, nh, v))
 					}
 				}
 			}
 		} else {
 			var top pathHeapEntry
 			bHeap, top = pathHeapPop(bHeap)
-			u := top.node
+			u := top.node()
 			bState[u] = settled
 			bSettled[nb] = u
 			nb++
@@ -741,7 +763,7 @@ func (p *pathSearch) dijkstra(src, dst uint32, path []uint32) ([]uint32, uint64,
 						bState[v] = e
 						bCost[v] = nc
 						bHops[v] = nh
-						bHeap = pathHeapPush(bHeap, pathHeapEntry{cost: nc, hops: nh, node: v})
+						bHeap = pathHeapPush(bHeap, makePathHeapEntry(nc, nh, v))
 					}
 				}
 			}
@@ -910,6 +932,14 @@ func stronglyConnectedComponentsInto(
 	filterZero := filter.IsZero()
 	next := uint32(1)
 
+	sealed := delta == nil && base != nil && len(base.outOffsets) > 0
+	var outOffsets []uint64
+	var outEdges []CSREdge
+	if sealed {
+		outOffsets = base.outOffsets
+		outEdges = base.outEdges
+	}
+
 	for root := range n {
 		if index[root] != 0 {
 			continue
@@ -924,33 +954,74 @@ func stronglyConnectedComponentsInto(
 			top := len(frames) - 1
 			u := frames[top].node
 			cur := frames[top].cursor
-			oc := newOutCursor(base, delta, u)
-			total := oc.len()
+			lowU := low[u]
 			pushed := false
-			for cur < total {
-				ed := oc.at(cur)
-				cur++
-				if ed == nil || (!filterZero && !filter.Matches(*ed)) {
-					continue
+			if sealed && u < base.header.NodeCount {
+				start, end := outOffsets[u], outOffsets[u+1]
+				if cur < end-start {
+					edges := outEdges[start+cur : end]
+					for i := range edges {
+						cur++
+						if !filterZero && !filter.Matches(edges[i]) {
+							continue
+						}
+						v := edges[i].Target
+						if v >= n {
+							continue
+						}
+						iv := index[v]
+						if iv == 0 {
+							low[u] = lowU
+							frames[top].cursor = cur
+							index[v] = next
+							low[v] = next
+							next++
+							stack[sp] = v
+							sp++
+							frames = append(frames, componentFrame{node: v})
+							pushed = true
+							break
+						}
+						if iv < lowU {
+							lowU = iv
+						}
+					}
+					if !pushed {
+						low[u] = lowU
+					}
 				}
-				v := ed.Target
-				if v >= n {
-					continue
+			} else if !sealed {
+				oc := newOutCursor(base, delta, u)
+				total := oc.len()
+				for cur < total {
+					ed := oc.at(cur)
+					cur++
+					if ed == nil || (!filterZero && !filter.Matches(*ed)) {
+						continue
+					}
+					v := ed.Target
+					if v >= n {
+						continue
+					}
+					iv := index[v]
+					if iv == 0 {
+						low[u] = lowU
+						frames[top].cursor = cur
+						index[v] = next
+						low[v] = next
+						next++
+						stack[sp] = v
+						sp++
+						frames = append(frames, componentFrame{node: v})
+						pushed = true
+						break
+					}
+					if iv < lowU {
+						lowU = iv
+					}
 				}
-				iv := index[v]
-				if iv == 0 {
-					frames[top].cursor = cur
-					index[v] = next
-					low[v] = next
-					next++
-					stack[sp] = v
-					sp++
-					frames = append(frames, componentFrame{node: v})
-					pushed = true
-					break
-				}
-				if iv < low[u] {
-					low[u] = iv
+				if !pushed {
+					low[u] = lowU
 				}
 			}
 			if pushed {
@@ -1017,29 +1088,86 @@ func weaklyConnectedComponentsInto(
 		return x
 	}
 	filterZero := filter.IsZero()
-	for u := range n {
-		oc := newOutCursor(base, delta, u)
-		total := oc.len()
-		for i := uint64(0); i < total; i++ {
-			ed := oc.at(i)
-			if ed == nil || (!filterZero && !filter.Matches(*ed)) {
-				continue
+	if delta == nil && base != nil && len(base.outOffsets) > 0 {
+		outOffsets := base.outOffsets
+		outEdges := base.outEdges
+		limit := min(n, base.header.NodeCount)
+		if filterZero {
+			for u := range limit {
+				ru := find(u)
+				edges := outEdges[outOffsets[u]:outOffsets[u+1]]
+				for i := range edges {
+					v := edges[i].Target
+					if v >= n || v == u {
+						continue
+					}
+					rv := find(v)
+					if ru == rv {
+						continue
+					}
+					if size[ru] < size[rv] {
+						ru, rv = rv, ru
+					}
+					parent[rv] = ru
+					size[ru] += size[rv]
+					if minMember[rv] < minMember[ru] {
+						minMember[ru] = minMember[rv]
+					}
+				}
 			}
-			v := ed.Target
-			if v >= n || v == u {
-				continue
+		} else {
+			for u := range limit {
+				ru := find(u)
+				edges := outEdges[outOffsets[u]:outOffsets[u+1]]
+				for i := range edges {
+					if !filter.Matches(edges[i]) {
+						continue
+					}
+					v := edges[i].Target
+					if v >= n || v == u {
+						continue
+					}
+					rv := find(v)
+					if ru == rv {
+						continue
+					}
+					if size[ru] < size[rv] {
+						ru, rv = rv, ru
+					}
+					parent[rv] = ru
+					size[ru] += size[rv]
+					if minMember[rv] < minMember[ru] {
+						minMember[ru] = minMember[rv]
+					}
+				}
 			}
-			ru, rv := find(u), find(v)
-			if ru == rv {
-				continue
-			}
-			if size[ru] < size[rv] {
-				ru, rv = rv, ru
-			}
-			parent[rv] = ru
-			size[ru] += size[rv]
-			if minMember[rv] < minMember[ru] {
-				minMember[ru] = minMember[rv]
+		}
+	} else {
+		for u := range n {
+			ru := find(u)
+			oc := newOutCursor(base, delta, u)
+			total := oc.len()
+			for i := uint64(0); i < total; i++ {
+				ed := oc.at(i)
+				if ed == nil || (!filterZero && !filter.Matches(*ed)) {
+					continue
+				}
+				v := ed.Target
+				if v >= n || v == u {
+					continue
+				}
+				rv := find(v)
+				if ru == rv {
+					continue
+				}
+				if size[ru] < size[rv] {
+					ru, rv = rv, ru
+				}
+				parent[rv] = ru
+				size[ru] += size[rv]
+				if minMember[rv] < minMember[ru] {
+					minMember[ru] = minMember[rv]
+				}
 			}
 		}
 	}
