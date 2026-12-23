@@ -51,8 +51,8 @@ func (n *Node) finishSingle(states []raft.ReadState) ([]ReadOutcome, bool) {
 	if s == nil || s.issue.context == nil {
 		return nil, false
 	}
-	status := n.raw.BasicStatus()
-	if s.issue.term == status.GetTerm() && s.issue.incarnation == n.incarnation && status.RaftState == raft.StateLeader && status.Lead == n.id {
+	status := n.raw.ScalarStatus()
+	if s.issue.term == status.Term && s.issue.incarnation == n.incarnation && status.RaftState == raft.StateLeader && status.Lead == n.id {
 		if len(states) == 0 {
 			return nil, true
 		}

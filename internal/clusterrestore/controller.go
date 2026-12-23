@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 )
@@ -277,15 +278,17 @@ func makeCatalogWitness(operation Operation, roots []RootWitness) CatalogWitness
 func makeServingPermit(operation Operation, catalog CatalogWitness) ServingPermit {
 	permit := ServingPermit{Operation: operation.Digest, CatalogWitness: catalog.CatalogDigest,
 		Groups: uint32(len(operation.Targets))}
-	raw := appendServingPermit(nil, permit)
+	var buf [128]byte
+	raw := appendServingPermit(buf[:0], permit)
 	permit.Digest = sha256.Sum256(raw[:len(raw)-sha256.Size])
 	return permit
 }
 
 func appendServingPermit(dst []byte, permit ServingPermit) []byte {
 	start := len(dst)
-	dst = append(dst, make([]byte, 128)...)
+	dst = slices.Grow(dst, 128)[:start+128]
 	raw := dst[start:]
+	clear(raw)
 	copy(raw[:8], []byte("VBRSSERV"))
 	binary.BigEndian.PutUint16(raw[8:10], 1)
 	copy(raw[16:48], permit.Operation[:])

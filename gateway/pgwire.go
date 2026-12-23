@@ -2019,6 +2019,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		profile.PerShardBytes = min(profile.PerShardBytes, profile.MaxAggregateBytes)
 	}
 	s.rawColwire.Populated = false
+	s.rawColwire.IsCWPT = false
 	s.rawColwire.Buf = s.rawColwire.Buf[:0]
 	s.directTarget = shardservice.DirectSQLTarget{
 		Result:     &s.materialized,
@@ -2080,6 +2081,13 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		if raw.RowCount == 0 {
 			_ = s.releaseRawColwire()
 			return rows.SetMaterialized(query.Cursor{}, nil)
+		}
+		if raw.IsCWPT {
+			if err := rows.SetCWPTStream(raw.Buf, s.releaseRawColwire); err != nil {
+				_ = s.releaseRawColwire()
+				return err
+			}
+			return nil
 		}
 		s.colwireDec.MaxRows = raw.Limits.Rows
 		s.colwireDec.MaxBytes = raw.Limits.Bytes
@@ -2418,6 +2426,7 @@ func (s *postgresSession) releaseRawColwire() error {
 	s.colwireDec.Release()
 	s.colwireStream = gatewayColwireStream{}
 	s.rawColwire.Populated = false
+	s.rawColwire.IsCWPT = false
 	if cap(s.rawColwire.Buf) > 1<<20 {
 		s.rawColwire.Buf = nil
 	} else {

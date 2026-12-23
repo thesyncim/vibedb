@@ -138,6 +138,24 @@ func (r *Rows) Select(positions []int) Rows {
 	return out
 }
 
+// SelectInto makes r hold the rows of src at positions, in their order,
+// sharing their cells' bytes and reusing r's storage. src must not alias r.
+func (r *Rows) SelectInto(src *Rows, positions []int) {
+	cols := len(src.cols)
+	if cap(r.cols) < cols {
+		r.cols = make([][]query.Cell, cols)
+	}
+	r.cols, r.n = r.cols[:cols], len(positions)
+	for c := range r.cols {
+		from := src.cols[c]
+		to := slices.Grow(r.cols[c][:0], len(positions))[:len(positions)]
+		for i, at := range positions {
+			to[i] = from[at]
+		}
+		r.cols[c] = to
+	}
+}
+
 // SetColumn replaces column c, or adds it when c is the column count. cells
 // must hold one cell per row.
 func (r *Rows) SetColumn(c int, cells []query.Cell) {
@@ -153,8 +171,36 @@ func (r *Rows) SetColumn(c int, cells []query.Cell) {
 }
 
 // DropColumn returns r without column c, sharing the other columns.
+// Dropping the first or last column returns a full-slice view with zero allocations.
 func (r *Rows) DropColumn(c int) Rows {
+	nCols := len(r.cols)
+	if c == 0 && nCols > 0 {
+		return Rows{n: r.n, cols: r.cols[1:nCols:nCols]}
+	}
+	if c == nCols-1 && nCols > 0 {
+		return Rows{n: r.n, cols: r.cols[:c:c]}
+	}
 	return Rows{n: r.n, cols: slices.Delete(slices.Clone(r.cols), c, c+1)}
+}
+
+// DropColumnInto makes r hold src without column c, sharing the other columns
+// and reusing r's column slice storage. Safe when r == src.
+func (r *Rows) DropColumnInto(src *Rows, c int) {
+	nCols := len(src.cols)
+	_ = src.cols[c]
+	want := nCols - 1
+	if r == src {
+		copy(r.cols[c:], r.cols[c+1:])
+		r.cols[want] = nil
+		r.cols = r.cols[:want]
+		return
+	}
+	if cap(r.cols) < want {
+		r.cols = make([][]query.Cell, want)
+	}
+	r.cols, r.n = r.cols[:want], src.n
+	copy(r.cols[:c], src.cols[:c])
+	copy(r.cols[c:], src.cols[c+1:])
 }
 
 // Head returns the first columns columns of r, sharing them.

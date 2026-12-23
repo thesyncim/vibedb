@@ -6,17 +6,21 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
+
+var walHashPool = sync.Pool{New: func() any { return sha256.New() }}
 
 // Position identifies a durable commit in a particular immutable snapshot.
 // Pass String() to Restore to select exactly this version.
@@ -151,10 +155,12 @@ func (l *walLog) appendRecord(name string, off uint64, data []byte) error {
 		return l.append()
 	}
 
-	h := sha256.New()
+	h := walHashPool.Get().(hash.Hash)
+	h.Reset()
 	h.Write(header)
 	h.Write(data)
 	digest := h.Sum(b[len(header):len(header)])
+	walHashPool.Put(h)
 	// A crash between writes leaves a short final frame. The durable
 	// position advances only after the checksum and the sync succeed.
 	at := l.pos.End
@@ -258,7 +264,9 @@ func (l *walLog) streamFrame(r io.Reader, size int, mode walReadMode) (err error
 	if !ok {
 		return errWAL
 	}
-	h := sha256.New()
+	h := walHashPool.Get().(hash.Hash)
+	h.Reset()
+	defer walHashPool.Put(h)
 	written := 0
 	if receive {
 		defer func() {

@@ -19,7 +19,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -74,20 +77,29 @@ func (r LeaseRecord) IsExpired(now time.Time) bool {
 	return r.Holder == "" || now.UnixNano() >= r.ExpiresAtUnixNano
 }
 
-// MarshalBinary encodes r into a canonical, self-delimiting binary frame:
-//
-//	[version:1][epoch:8 LE][expiresAtUnixNano:8 LE][holderLen:2 LE][holder:holderLen]
-func (r LeaseRecord) MarshalBinary() ([]byte, error) {
+// AppendBinary appends the canonical binary lease frame to dst, allocating
+// nothing when dst has sufficient capacity.
+func (r LeaseRecord) AppendBinary(dst []byte) ([]byte, error) {
 	if !r.Valid() {
-		return nil, ErrInvalidRecord
+		return dst, ErrInvalidRecord
 	}
-	buf := make([]byte, 1+8+8+2+len(r.Holder))
+	n := 1 + 8 + 8 + 2 + len(r.Holder)
+	start := len(dst)
+	dst = slices.Grow(dst, n)[:start+n]
+	buf := dst[start:]
 	buf[0] = binaryMagicVersion
 	binary.LittleEndian.PutUint64(buf[1:9], r.Epoch)
 	binary.LittleEndian.PutUint64(buf[9:17], uint64(r.ExpiresAtUnixNano))
 	binary.LittleEndian.PutUint16(buf[17:19], uint16(len(r.Holder)))
 	copy(buf[19:], r.Holder)
-	return buf, nil
+	return dst, nil
+}
+
+// MarshalBinary encodes r into a canonical, self-delimiting binary frame:
+//
+//	[version:1][epoch:8 LE][expiresAtUnixNano:8 LE][holderLen:2 LE][holder:holderLen]
+func (r LeaseRecord) MarshalBinary() ([]byte, error) {
+	return r.AppendBinary(nil)
 }
 
 // UnmarshalBinary decodes a canonical binary LeaseRecord frame.
@@ -130,25 +142,32 @@ type Store interface {
 }
 
 // MemoryStore is a race-free in-memory Store for deterministic tests and
-// single-process multi-frontend topologies.
+// single-process multi-frontend topologies. Reads are wait-free via an RCU
+// snapshot pointer; writes copy-on-write under mu.
 type MemoryStore struct {
 	mu      sync.Mutex
 	records map[string]LeaseRecord
+	snap    atomic.Pointer[map[string]LeaseRecord]
 }
 
 // NewMemoryStore creates an empty MemoryStore.
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{records: make(map[string]LeaseRecord)}
+	m := make(map[string]LeaseRecord)
+	s := &MemoryStore{records: m}
+	s.snap.Store(&m)
+	return s
 }
 
-// Read implements Store.
+// Read implements Store without locking.
 func (s *MemoryStore) Read(ctx context.Context, key string) (LeaseRecord, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return LeaseRecord{}, false, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rec, ok := s.records[key]
+	m := s.snap.Load()
+	if m == nil {
+		return LeaseRecord{}, false, nil
+	}
+	rec, ok := (*m)[key]
 	return rec, ok, nil
 }
 
@@ -172,7 +191,11 @@ func (s *MemoryStore) CompareAndSwap(
 		if exists {
 			return false, current, nil
 		}
-		s.records[key] = next
+		updated := make(map[string]LeaseRecord, len(s.records)+1)
+		maps.Copy(updated, s.records)
+		updated[key] = next
+		s.records = updated
+		s.snap.Store(&updated)
 		return true, next, nil
 	}
 	if !exists || current != *expected {
@@ -182,7 +205,11 @@ func (s *MemoryStore) CompareAndSwap(
 	if next.Epoch < current.Epoch {
 		return false, current, ErrStaleEpoch
 	}
-	s.records[key] = next
+	updated := make(map[string]LeaseRecord, len(s.records))
+	maps.Copy(updated, s.records)
+	updated[key] = next
+	s.records = updated
+	s.snap.Store(&updated)
 	return true, next, nil
 }
 
@@ -247,11 +274,35 @@ type Status struct {
 	Retired bool
 }
 
+type electorSnap struct {
+	retired           bool
+	holding           bool
+	epoch             uint64
+	expiresAtUnixNano int64
+	localDeadline     time.Time
+	leaderContext     context.Context
+}
+
+func (s *electorSnap) localExpired(now time.Time) bool {
+	if s == nil || s.retired || !s.holding || s.expiresAtUnixNano <= 0 || now.UnixNano() >= s.expiresAtUnixNano {
+		return true
+	}
+	if !s.localDeadline.IsZero() && now.Sub(s.localDeadline) >= 0 {
+		return true
+	}
+	return false
+}
+
 // Elector manages CAS-fenced leadership acquisition, renewal, deadline-bounded
 // step-down, and graceful Release handoff for one controller frontend.
+// Hot read checks (Lease, VerifyEpoch, Status, BindEpoch) are wait-free via an
+// immutable RCU snapshot pointer.
 type Elector struct {
 	store Store
 	cfg   Config
+
+	snap atomic.Pointer[electorSnap]
+	_    [120]byte
 
 	// opMu serializes Step and Release so a renewal in flight cannot rewrite
 	// the store record after Release has decided which record to clear.
@@ -275,10 +326,23 @@ func NewElector(store Store, cfg Config) (*Elector, error) {
 	if err := cfg.normalize(); err != nil {
 		return nil, err
 	}
-	return &Elector{
+	e := &Elector{
 		store: store,
 		cfg:   cfg,
-	}, nil
+	}
+	e.snap.Store(&electorSnap{})
+	return e, nil
+}
+
+func (e *Elector) publishSnapLocked() {
+	e.snap.Store(&electorSnap{
+		retired:           e.retired,
+		holding:           e.holding && e.record.Holder != "",
+		epoch:             e.record.Epoch,
+		expiresAtUnixNano: e.record.ExpiresAtUnixNano,
+		localDeadline:     e.localDeadline,
+		leaderContext:     e.leaderContext,
+	})
 }
 
 func (e *Elector) localExpiredLocked(now time.Time) bool {
@@ -299,12 +363,11 @@ func (e *Elector) localExpiredLocked(now time.Time) bool {
 // and returns its monotonic fencing epoch. It fails closed as soon as either
 // the wall-clock deadline or the monotonic local deadline elapses.
 func (e *Elector) Lease() (uint64, bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.localExpiredLocked(e.cfg.Clock()) {
+	s := e.snap.Load()
+	if s.localExpired(e.cfg.Clock()) {
 		return 0, false
 	}
-	return e.record.Epoch, true
+	return s.epoch, true
 }
 
 // BindEpoch interrupts a long control operation on step-down, preserving
@@ -314,11 +377,12 @@ func (e *Elector) BindEpoch(ctx context.Context, epoch uint64) (context.Context,
 	if ctx == nil || e == nil || epoch == 0 {
 		return nil, nil, ErrStaleEpoch
 	}
-	e.mu.Lock()
-	leader := e.leaderContext
-	active := leader != nil && !e.localExpiredLocked(e.cfg.Clock()) && e.record.Epoch == epoch
-	e.mu.Unlock()
-	if !active || leader.Err() != nil {
+	s := e.snap.Load()
+	if s == nil || s.leaderContext == nil || s.epoch != epoch || s.localExpired(e.cfg.Clock()) {
+		return nil, nil, ErrStaleEpoch
+	}
+	leader := s.leaderContext
+	if leader.Err() != nil {
 		return nil, nil, ErrStaleEpoch
 	}
 	child, cancel := context.WithCancel(WithEpoch(ctx, epoch))
@@ -348,16 +412,17 @@ func (e *Elector) VerifyEpoch(expectedEpoch uint64) error {
 // Status returns a snapshot of the Elector's current leadership state suitable
 // for observability (/metrics) and control-plane diagnostics.
 func (e *Elector) Status() Status {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	s := e.snap.Load()
+	if s == nil {
+		return Status{Holder: e.cfg.Holder}
+	}
 	now := e.cfg.Clock()
-	leader := !e.localExpiredLocked(now)
 	return Status{
 		Holder:            e.cfg.Holder,
-		Epoch:             e.record.Epoch,
-		Leader:            leader,
-		ExpiresAtUnixNano: e.record.ExpiresAtUnixNano,
-		Retired:           e.retired,
+		Epoch:             s.epoch,
+		Leader:            !s.localExpired(now),
+		ExpiresAtUnixNano: s.expiresAtUnixNano,
+		Retired:           s.retired,
 	}
 }
 
@@ -434,6 +499,7 @@ func (e *Elector) Step(ctx context.Context) (bool, uint64, error) {
 				return false, 0, ErrRetired
 			}
 			e.localDeadline = localDeadline
+			e.publishSnapLocked()
 			epoch := next.Epoch
 			e.mu.Unlock()
 			return true, epoch, nil
@@ -504,6 +570,7 @@ func (e *Elector) becomeLeader(parent context.Context, rec LeaseRecord, localDea
 	e.leaderCancel = cancel
 	e.leaderContext = leaderCtx
 	e.leaderDone = done
+	e.publishSnapLocked()
 	onAcquire := e.cfg.OnAcquire
 	e.mu.Unlock()
 
@@ -531,6 +598,7 @@ func (e *Elector) stepDown() {
 	e.leaderCancel = nil
 	e.leaderContext = nil
 	e.leaderDone = nil
+	e.publishSnapLocked()
 	onLose := e.cfg.OnLose
 	e.mu.Unlock()
 
@@ -590,6 +658,7 @@ func (e *Elector) Release(ctx context.Context) error {
 func (e *Elector) Retire(ctx context.Context) error {
 	e.mu.Lock()
 	e.retired = true
+	e.publishSnapLocked()
 	e.mu.Unlock()
 	return e.Release(ctx)
 }

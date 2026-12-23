@@ -141,11 +141,11 @@ func (n *Node) ReadIndex(context []byte) error {
 	if n.readSeq == math.MaxUint64 {
 		return fmt.Errorf("%w: ReadIndex sequence exhausted", ErrAdmissionBound)
 	}
-	status := n.raw.BasicStatus()
+	status := n.raw.ScalarStatus()
 	if status.RaftState != raft.StateLeader || status.Lead != n.id {
 		return ErrNotLeader
 	}
-	if n.issueSingle(context, status.GetTerm()) {
+	if n.issueSingle(context, status.Term) {
 		n.observeCommitAdvancement()
 		n.recordProtocolInput(1, 0)
 		return nil
@@ -164,7 +164,7 @@ func (n *Node) ReadIndex(context []byte) error {
 	copyOfContext := append([]byte(nil), context...)
 	n.readSeq++
 	n.issuedReads[key] = readIssue{
-		term:        status.GetTerm(),
+		term:        status.Term,
 		incarnation: n.incarnation,
 		context:     copyOfContext,
 		sequence:    n.readSeq,
@@ -202,7 +202,7 @@ func (n *Node) cancelStaleIssuedReads() []ReadOutcome {
 	if len(n.issuedReads) == 0 {
 		return nil
 	}
-	status := n.raw.BasicStatus()
+	status := n.raw.ScalarStatus()
 	type staleRead struct {
 		key   readContextKey
 		issue readIssue
@@ -210,7 +210,7 @@ func (n *Node) cancelStaleIssuedReads() []ReadOutcome {
 	var stale []staleRead
 	for key, issue := range n.issuedReads {
 		currentLeadership := issue.incarnation == n.incarnation &&
-			issue.term == status.GetTerm() &&
+			issue.term == status.Term &&
 			status.RaftState == raft.StateLeader &&
 			status.Lead == n.id
 		if currentLeadership {
@@ -299,12 +299,12 @@ func (n *Node) releaseReads() []ReadOutcome {
 	if len(n.pendingReads) == 0 {
 		return nil
 	}
-	status := n.raw.BasicStatus()
+	status := n.raw.ScalarStatus()
 	outcomes := make([]ReadOutcome, 0, len(n.pendingReads))
 	retained := n.pendingReads[:0]
 	for _, barrier := range n.pendingReads {
 		currentLeadership := barrier.Incarnation == n.incarnation &&
-			barrier.Term == status.GetTerm() &&
+			barrier.Term == status.Term &&
 			status.RaftState == raft.StateLeader &&
 			status.Lead == n.id
 		if !currentLeadership {

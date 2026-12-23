@@ -362,6 +362,11 @@ type ColwireBatchStream interface {
 	Close() error
 }
 
+// cwptSentinelDecoder marks rowEncoder.cwDec non-nil when encoding directly
+// from a CWPT passthrough frame via ColwireDataRowWriter.cwpt. It is never
+// dereferenced while ColwireDataRowWriter.cwptActive is true.
+var cwptSentinelDecoder = new(colwire.Decoder)
+
 type BackendRows struct {
 	allowStream  bool
 	stream       BatchStream
@@ -374,6 +379,12 @@ type BackendRows struct {
 	cwStream     ColwireBatchStream
 	cwPos        int
 	cwDone       bool
+	cwptActive   bool
+	cwptRest     []byte
+	cwptDec      colwire.PassthroughDecoder
+	cwptLoaded   bool
+	cwptPlanned  bool
+	cwptPos      int
 	open         bool
 	remote       bool
 }
@@ -452,11 +463,70 @@ func (rows *BackendRows) SetColwireStream(stream ColwireBatchStream) error {
 	return nil
 }
 
+// SetCWPTStream transfers one or more consecutive CWPT passthrough frames
+// directly into pgwire's zero-alloc CWPTDataRowWriter without building
+// colwire.Decoder vectors or query.Cell slices.
+func (rows *BackendRows) SetCWPTStream(data []byte, release func() error) error {
+	if err := rows.CheckDestination(); err != nil {
+		return err
+	}
+	if len(data) == 0 || !colwire.IsPassthrough(data) {
+		return errors.New("pgwire: invalid CWPT stream")
+	}
+	rows.cwptActive = true
+	rows.cwptRest = data
+	rows.cwptLoaded = false
+	rows.cwptPlanned = false
+	rows.cwptPos = 0
+	rows.release = release
+	rows.open, rows.remote = true, true
+	return nil
+}
+
 // nextRun advances over up to limit consecutive rows, loads them into e and
 // returns their number, zero at the end.
 func (rows *BackendRows) nextRun(limit int, e *rowEncoder) (int, error) {
 	if rows == nil || !rows.open {
 		return 0, nil
+	}
+	if rows.cwptActive {
+		for {
+			if !rows.cwptLoaded || rows.cwptPos >= rows.cwptDec.Rows() {
+				if len(rows.cwptRest) == 0 {
+					e.last = true
+					return 0, nil
+				}
+				rest, err := rows.cwptDec.Decode(rows.cwptRest)
+				if err != nil {
+					return 0, err
+				}
+				rows.cwptRest = rest
+				rows.cwptLoaded = true
+				rows.cwptPlanned = false
+				rows.cwptPos = 0
+			}
+			if rows.cwptDec.Rows() == 0 {
+				rows.cwptLoaded = false
+				continue
+			}
+			if !rows.cwptPlanned {
+				if e.cw == nil {
+					e.cw = new(ColwireDataRowWriter)
+				}
+				if err := e.cw.beginCWPTBatch(&rows.cwptDec, e.schema, e.formats); err != nil {
+					return 0, err
+				}
+				e.cwDec = cwptSentinelDecoder
+				rows.cwptPlanned = true
+			}
+			avail := min(limit, rows.cwptDec.Rows()-rows.cwptPos)
+			e.cwFrom = rows.cwptPos
+			rows.cwptPos += avail
+			if rows.cwptPos >= rows.cwptDec.Rows() && len(rows.cwptRest) == 0 {
+				e.last = true
+			}
+			return avail, nil
+		}
 	}
 	if rows.cwActive {
 		for {
@@ -580,6 +650,20 @@ func (rows *BackendRows) Close() error {
 	rows.open = false
 	if !rows.remote {
 		return rows.local.Close()
+	}
+	if rows.cwptActive {
+		rows.cwptActive = false
+		rows.cwptRest = nil
+		rows.cwptLoaded = false
+		rows.cwptPlanned = false
+		rows.cwptPos = 0
+		rows.cwptDec.Release()
+		release := rows.release
+		rows.release = nil
+		if release != nil {
+			return release()
+		}
+		return nil
 	}
 	if rows.cwActive {
 		rows.cwActive = false

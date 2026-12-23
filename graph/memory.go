@@ -48,7 +48,7 @@ type MemoryBuilder struct {
 	generation       uint64
 	hashSeed         uint64
 	nodes            []NodeMeta
-	hashIndex        map[uint64]NodeID
+	hashIndex        u64NodeMap
 	outEdges         [][]Edge
 	inEdges          [][]Edge
 	payloadWidths    [256]uint8
@@ -72,7 +72,6 @@ func NewMemoryBuilder(generation uint64) *MemoryBuilder {
 	return &MemoryBuilder{
 		generation: generation,
 		hashSeed:   vgraph.DefaultHashSeed,
-		hashIndex:  make(map[uint64]NodeID),
 		hypers:     make(map[NodeID][]HyperTuple),
 	}
 }
@@ -146,10 +145,10 @@ func (b *MemoryBuilder) AddNode(meta NodeMeta) (NodeID, error) {
 		return InvalidNodeID, fmt.Errorf("%w: node capacity exhausted", ErrInvalidNodeID)
 	}
 	if meta.KeyHash != 0 {
-		if _, exists := b.hashIndex[meta.KeyHash]; exists {
+		if _, exists := b.hashIndex.get(meta.KeyHash); exists {
 			return InvalidNodeID, fmt.Errorf("%w: 0x%x", ErrDuplicateKeyHash, meta.KeyHash)
 		}
-		if len(b.hashIndex) >= vgraph.MaxKeyedNodes {
+		if b.hashIndex.len() >= vgraph.MaxKeyedNodes {
 			return InvalidNodeID, fmt.Errorf("%w: keyed node capacity %d exhausted", ErrInvalidNodeID, vgraph.MaxKeyedNodes)
 		}
 	}
@@ -173,7 +172,7 @@ func (b *MemoryBuilder) AddNode(meta NodeMeta) (NodeID, error) {
 		b.cold = append(b.cold, nil)
 	}
 	if meta.KeyHash != 0 {
-		b.hashIndex[meta.KeyHash] = id
+		b.hashIndex.set(meta.KeyHash, id)
 	}
 	return id, nil
 }
@@ -350,7 +349,7 @@ func (b *MemoryBuilder) Build() (*MemoryReader, error) {
 		onClose:       b.onClose,
 	}
 	b.nodes = nil
-	b.hashIndex = nil
+	b.hashIndex = u64NodeMap{}
 	b.outEdges = nil
 	b.inEdges = nil
 	b.outPayloads = nil
@@ -415,7 +414,7 @@ type MemoryReader struct {
 	generation    uint64
 	hashSeed      uint64
 	nodes         []NodeMeta
-	hashIndex     map[uint64]NodeID
+	hashIndex     u64NodeMap
 	outEdges      [][]Edge
 	inEdges       [][]Edge
 	payloadWidths [256]uint8
@@ -465,7 +464,7 @@ func (r *MemoryReader) LookupByHash(keyHash uint64) (NodeID, bool) {
 	if r == nil || keyHash == 0 {
 		return InvalidNodeID, false
 	}
-	id, ok := r.hashIndex[keyHash]
+	id, ok := r.hashIndex.get(keyHash)
 	if !ok {
 		return InvalidNodeID, false
 	}

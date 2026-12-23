@@ -73,21 +73,21 @@ func (v Version) String() string {
 	return fmt.Sprintf("%d.%d", v.Major, v.Minor)
 }
 
-// ParseVersion parses a canonical "major.minor" version string.
+// ParseVersion parses a canonical "major.minor" version string with zero heap allocations.
 func ParseVersion(s string) (Version, error) {
-	parts := strings.Split(s, ".")
-	if len(parts) != 2 {
+	dot := strings.IndexByte(s, '.')
+	if dot <= 0 || dot >= len(s)-1 || strings.IndexByte(s[dot+1:], '.') >= 0 {
 		return Version{}, fmt.Errorf("%w: %q", ErrInvalidVersion, s)
 	}
-	maj, err := strconv.ParseUint(parts[0], 10, 16)
+	maj, err := strconv.ParseUint(s[:dot], 10, 16)
 	if err != nil {
 		return Version{}, fmt.Errorf("%w: %q", ErrInvalidVersion, s)
 	}
-	min, err := strconv.ParseUint(parts[1], 10, 16)
+	minor, err := strconv.ParseUint(s[dot+1:], 10, 16)
 	if err != nil {
 		return Version{}, fmt.Errorf("%w: %q", ErrInvalidVersion, s)
 	}
-	v := Version{Major: uint16(maj), Minor: uint16(min)}
+	v := Version{Major: uint16(maj), Minor: uint16(minor)}
 	if !v.Valid() {
 		return Version{}, fmt.Errorf("%w: zero version", ErrInvalidVersion)
 	}
