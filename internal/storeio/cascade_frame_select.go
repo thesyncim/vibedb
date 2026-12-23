@@ -47,6 +47,7 @@ const (
 	vpc2HeaderLen           = 24
 	vpc2TrailerLen          = 4
 	vpc2FlagLZ4      uint8  = 1 << 0
+	vpc2FlagRANS     uint8  = 1 << 1
 	vpc2MaxRows      uint32 = 1 << 20
 	vpc2MaxFrameLen  uint32 = 64 << 20
 	vpc2MaxRawBody   uint32 = 64 << 20
@@ -89,6 +90,9 @@ const (
 	CascadeCodecDoubleDelta CascadeCodec = 4
 	CascadeCodecGorilla     CascadeCodec = 5
 	CascadeCodecDict        CascadeCodec = 6
+	CascadeCodecFixedRaw    CascadeCodec = 7
+	CascadeCodecFixedHex    CascadeCodec = 8
+	CascadeCodecALP         CascadeCodec = 9
 )
 
 // String returns a human-readable codec name.
@@ -108,6 +112,12 @@ func (c CascadeCodec) String() string {
 		return "gorilla_xor"
 	case CascadeCodecDict:
 		return "dict"
+	case CascadeCodecFixedRaw:
+		return "fixed_raw"
+	case CascadeCodecFixedHex:
+		return "fixed_hex"
+	case CascadeCodecALP:
+		return "alp"
 	default:
 		return "unknown"
 	}
@@ -132,6 +142,11 @@ type CascadeScratch struct {
 	rawBuf    []byte
 	lz4Buf    []byte
 	lz4Comp   lz4.Compressor
+	ransBuf   []byte
+	rans      RANSScratch
+	alpBuf    []byte
+	alp       ALPScratch
+	hexBuf    []byte
 	u64Buf    []uint64
 	packBuf   []uint64
 	codes     []uint32
