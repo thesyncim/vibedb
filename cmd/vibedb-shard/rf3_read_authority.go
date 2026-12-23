@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/raftauthority"
@@ -466,12 +467,22 @@ const (
 	rf3ReadAuthorityProbeGroupRefused
 )
 
+// rf3ReadAuthoritySnapshot is an immutable wait-free view of the live
+// read-authority incarnation and registration tables. Lookup and
+// RegistrationFor read a single map without acquiring cache.mu.
+type rf3ReadAuthoritySnapshot struct {
+	closed        bool
+	entries       map[rf3ReadAuthorityGroupMember]rf3ReadAuthorityCacheValue
+	registrations map[raftmember.GroupKey]rf3ReadAuthorityRegistration
+}
+
 // rf3ReadAuthorityIncarnationCache retains exact serving targets for the
 // process lifetime. Local values are seeded from the durable Runtime identity;
 // remote values are populated only by authenticated native ReplicatedProbe
 // responses. Runtime callbacks are read-only and never dial or call an Owner;
 // a miss simply keeps ReadIndex as the safe path.
 type rf3ReadAuthorityIncarnationCache struct {
+	snap             atomic.Pointer[rf3ReadAuthoritySnapshot]
 	mu               sync.RWMutex
 	values           map[rf3ReadAuthorityCacheKey]rf3ReadAuthorityCacheValue
 	targets          map[rf3ReadAuthorityGroupMember]rf3ReadAuthorityProbeTarget
@@ -765,7 +776,51 @@ func (cache *rf3ReadAuthorityIncarnationCache) RegisterGroups(
 		}
 	}
 	cache.nextGeneration = nextGeneration
+	cache.publishSnapshotLocked()
 	return registrations, nil
+}
+
+func (cache *rf3ReadAuthorityIncarnationCache) buildEntriesLocked() map[rf3ReadAuthorityGroupMember]rf3ReadAuthorityCacheValue {
+	entries := make(map[rf3ReadAuthorityGroupMember]rf3ReadAuthorityCacheValue, len(cache.targets))
+	for lookup, target := range cache.targets {
+		if value, ok := cache.values[target.key]; ok && value.incarnation != 0 {
+			entries[lookup] = value
+		}
+	}
+	return entries
+}
+
+func (cache *rf3ReadAuthorityIncarnationCache) publishSnapshotLocked() {
+	if cache.closed {
+		cache.snap.Store(&rf3ReadAuthoritySnapshot{closed: true})
+		return
+	}
+	registrations := make(map[raftmember.GroupKey]rf3ReadAuthorityRegistration, len(cache.groups))
+	for group, generation := range cache.groups {
+		if registration, ok := cache.registrations[generation]; ok {
+			registrations[group] = registration
+		}
+	}
+	cache.snap.Store(&rf3ReadAuthoritySnapshot{
+		entries:       cache.buildEntriesLocked(),
+		registrations: registrations,
+	})
+}
+
+func (cache *rf3ReadAuthorityIncarnationCache) publishEntriesLocked() {
+	if cache.closed {
+		cache.snap.Store(&rf3ReadAuthoritySnapshot{closed: true})
+		return
+	}
+	prev := cache.snap.Load()
+	if prev == nil || prev.closed {
+		cache.publishSnapshotLocked()
+		return
+	}
+	cache.snap.Store(&rf3ReadAuthoritySnapshot{
+		entries:       cache.buildEntriesLocked(),
+		registrations: prev.registrations,
+	})
 }
 
 func (cache *rf3ReadAuthorityIncarnationCache) hasTargetsForGroupLocked(group raftmember.GroupKey) bool {
@@ -782,6 +837,13 @@ func (cache *rf3ReadAuthorityIncarnationCache) RegistrationFor(
 ) (rf3ReadAuthorityRegistration, bool) {
 	if cache == nil {
 		return rf3ReadAuthorityRegistration{}, false
+	}
+	if snap := cache.snap.Load(); snap != nil {
+		if snap.closed {
+			return rf3ReadAuthorityRegistration{}, false
+		}
+		registration, registered := snap.registrations[group]
+		return registration, registered && registration.allocation == allocation
 	}
 	cache.mu.RLock()
 	if cache.closed {
@@ -847,6 +909,7 @@ func (cache *rf3ReadAuthorityIncarnationCache) UnregisterGroups(
 		delete(cache.groups, registration.group)
 		delete(cache.registrations, registration.generation)
 	}
+	cache.publishSnapshotLocked()
 	return nil
 }
 
@@ -922,6 +985,7 @@ func (cache *rf3ReadAuthorityIncarnationCache) putProbe(
 		return false
 	}
 	cache.putValueLocked(target.key, incarnation, now)
+	cache.publishEntriesLocked()
 	return true
 }
 
@@ -929,15 +993,25 @@ func (cache *rf3ReadAuthorityIncarnationCache) Lookup(group raftmember.GroupKey,
 	if cache == nil || member == 0 {
 		return 0, false, nil
 	}
-	cache.mu.RLock()
-	if cache.closed {
+	var value rf3ReadAuthorityCacheValue
+	var ok bool
+	if snap := cache.snap.Load(); snap != nil {
+		if snap.closed {
+			return 0, false, nil
+		}
+		value, ok = snap.entries[rf3ReadAuthorityGroupMember{group: group, member: member}]
+	} else {
+		cache.mu.RLock()
+		if cache.closed {
+			cache.mu.RUnlock()
+			return 0, false, nil
+		}
+		lookupKey := rf3ReadAuthorityGroupMember{group: group, member: member}
+		target, found := cache.targets[lookupKey]
+		value = cache.values[target.key]
+		ok = found
 		cache.mu.RUnlock()
-		return 0, false, nil
 	}
-	lookupKey := rf3ReadAuthorityGroupMember{group: group, member: member}
-	target, ok := cache.targets[lookupKey]
-	value := cache.values[target.key]
-	cache.mu.RUnlock()
 	if !ok || value.incarnation == 0 {
 		return 0, false, nil
 	}
@@ -1198,6 +1272,7 @@ func (cache *rf3ReadAuthorityIncarnationCache) Close() error {
 		return nil
 	}
 	cache.closed = true
+	cache.snap.Store(&rf3ReadAuthoritySnapshot{closed: true})
 	cancel, done := cache.cancel, cache.done
 	cache.mu.Unlock()
 	if cancel != nil {
