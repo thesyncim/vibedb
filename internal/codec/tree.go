@@ -55,6 +55,7 @@ const (
 	StratShredRANS
 	StratCondRANS
 	StratDotQuad
+	StratAFM1
 )
 
 // TreeColumn describes one input column passed to EncodeTreeInto.
@@ -103,6 +104,7 @@ type TreeFrame struct {
 // warm column decoding.
 type TreeDecodeScratch struct {
 	rans   storeio.RANSScratch
+	alp    ALPDecodeScratch
 	tmp    []byte
 	p0Ints []int64
 	p1Ints []int64
@@ -537,6 +539,11 @@ func encodeBestFloat64(vals []float64, sc *storeio.RANSScratch) (TreeStrategy, [
 			consider(StratScaledInt, append(sh[:], encodeFORBytes(scaled, true, sc)...))
 			break
 		}
+	}
+	// Lossless AFM1 (ALP decimal scaling + Delta-FOR + byte-transposed XOR/Delta
+	// + VRA1 + sorted exact IEEE-754 exception patches for -0.0/NaN/±Inf/subnormal).
+	if afm := MarshalALPInto(nil, vals); len(afm) > 0 {
+		consider(StratAFM1, afm)
 	}
 	return bestStrat, best
 }
@@ -1001,8 +1008,71 @@ func (f *TreeFrame) DecodeColumnFloat64Into(dst []float64, colIdx int, sc *TreeD
 			out[i] = float64(sc.p0Ints[i]) / scale
 		}
 		return out, nil
+	case StratAFM1:
+		var af ALPFrame
+		if err := openALPFrameValue(&af, pay); err != nil || af.Count() != n {
+			return out[:0], ErrTreeCorrupt
+		}
+		return af.DecodeALPBatchInto(out, &sc.alp)
 	}
 	return out[:0], ErrTreeCorrupt
+}
+
+// openALPFrameValue validates an AFM1 frame into a caller-provided ALPFrame
+// value so CTR1 -> AFM1 warm decoding performs zero heap allocations.
+func openALPFrameValue(f *ALPFrame, data []byte) error {
+	if len(data) < afmHdrLen+afmCRCLen || string(data[:4]) != ALPMagic || data[4] != ALPVersion {
+		return ErrALPCorrupt
+	}
+	if crc32.Checksum(data[:20], shredCRCTable) != binary.LittleEndian.Uint32(data[20:24]) {
+		return ErrALPCorrupt
+	}
+	mode, exp, fac := data[5], data[6], data[7]
+	count := binary.LittleEndian.Uint32(data[8:12])
+	patchCount := binary.LittleEndian.Uint32(data[12:16])
+	bodyLen := binary.LittleEndian.Uint32(data[16:20])
+	if mode > afmModeALP || exp > alpMaxExp || fac > exp || patchCount > count {
+		return ErrALPCorrupt
+	}
+	if uint64(afmHdrLen)+uint64(bodyLen)+uint64(afmCRCLen) != uint64(len(data)) {
+		return ErrALPCorrupt
+	}
+	body := data[afmHdrLen : afmHdrLen+int(bodyLen)]
+	if crc32.Checksum(body, shredCRCTable) != binary.LittleEndian.Uint32(data[afmHdrLen+int(bodyLen):]) {
+		return ErrALPCorrupt
+	}
+	*f = ALPFrame{body: body, mode: mode, exp: exp, fac: fac, count: count, patchCount: patchCount}
+	switch mode {
+	case afmModeRaw:
+		if uint64(count)*8 != uint64(bodyLen) {
+			return ErrALPCorrupt
+		}
+	case afmModeConst:
+		if count > 0 && bodyLen != 8 {
+			return ErrALPCorrupt
+		}
+	case afmModeALP:
+		if len(body) < 15 {
+			return ErrALPCorrupt
+		}
+		f.subMode = body[0]
+		flags := body[1]
+		if f.subMode > afmSubDeltaFOR || flags&^0x03 != 0 {
+			return ErrALPCorrupt
+		}
+		f.bitPacked = flags&0x01 != 0
+		f.ransEncoded = flags&0x02 != 0
+		f.forBase = binary.LittleEndian.Uint64(body[2:10])
+		f.forWidth = body[10]
+		f.dataLen = binary.LittleEndian.Uint32(body[11:15])
+		f.dataOff = 15
+		if uint64(f.dataOff)+uint64(f.dataLen)+uint64(patchCount)*12 != uint64(bodyLen) {
+			return ErrALPCorrupt
+		}
+		f.patchIdxOff = f.dataOff + f.dataLen
+		f.patchBitsOff = f.patchIdxOff + patchCount*4
+	}
+	return nil
 }
 
 // DecodeColumnBytesInto decodes a Bytes column into dst[:0] backed by arena[:0].
