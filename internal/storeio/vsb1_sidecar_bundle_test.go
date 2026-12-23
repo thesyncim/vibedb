@@ -21,6 +21,7 @@ func TestVSB1RoundTripMmapAndCorruption(t *testing.T) {
 		TBI1: []byte("tbi1-payload-bytes"),
 		TDI1: []byte("tdi1-payload-bytes-extra"),
 		TVC1: []byte("tvc1-payload"),
+		VCS1: []byte("vcs1-payload-stats"),
 	}
 	raw, err := AppendVSB1Into(nil, id, sec)
 	if err != nil {
@@ -36,7 +37,8 @@ func TestVSB1RoundTripMmapAndCorruption(t *testing.T) {
 	if !bytes.Equal(v.Sections.VZM1, sec.VZM1) ||
 		!bytes.Equal(v.Sections.TBI1, sec.TBI1) ||
 		!bytes.Equal(v.Sections.TDI1, sec.TDI1) ||
-		!bytes.Equal(v.Sections.TVC1, sec.TVC1) {
+		!bytes.Equal(v.Sections.TVC1, sec.TVC1) ||
+		!bytes.Equal(v.Sections.VCS1, sec.VCS1) {
 		t.Fatal("section payload mismatch")
 	}
 
@@ -49,7 +51,7 @@ func TestVSB1RoundTripMmapAndCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenVSB1Mmap: %v", err)
 	}
-	if mf.View.Identity != id || !bytes.Equal(mf.View.Sections.TVC1, sec.TVC1) {
+	if mf.View.Identity != id || !bytes.Equal(mf.View.Sections.TVC1, sec.TVC1) || !bytes.Equal(mf.View.Sections.VCS1, sec.VCS1) {
 		t.Fatal("mmap view mismatch")
 	}
 	if err := mf.Close(); err != nil {
