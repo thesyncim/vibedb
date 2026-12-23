@@ -18,18 +18,20 @@ type BSITopKEntry struct {
 // 0 B/op, 0 allocs/op warm across arbitrary row counts.
 type BSITopKScratch struct {
 	// Per-chunk active/win slabs (nChunks * 8192 B, fits in L1/L2 cache).
-	curBM      [][8192]byte
-	winBM      [][8192]byte
-	candBM     [8192]byte
-	tmpBM      [8192]byte
-	maskBM     [8192]byte
-	ebmBM      [8192]byte
-	sliceBM    [][8192]byte
-	slicePtrs  [][]byte
-	chunkKeys  []uint16
-	chunkAlive []bool
-	chunkCnts  []int
-	arrScratch []uint16
+	curBM         [][8192]byte
+	winBM         [][8192]byte
+	candBM        [8192]byte
+	tmpBM         [8192]byte
+	maskBM        [8192]byte
+	ebmBM         [8192]byte
+	sliceBM       [][8192]byte
+	slicePtrs     [][]byte
+	liveSliceBM   [][8192]byte
+	liveSlicePtrs [][]byte
+	chunkKeys     []uint16
+	chunkAlive    []bool
+	chunkCnts     []int
+	arrScratch    []uint16
 	// Multi-chunk CountDistinct bitset (ceil(card/64) uint64s).
 	seenBits []uint64
 	// Scratch for compound dict-predicate mapping & per-chunk traversal.
@@ -77,6 +79,40 @@ func (sc *BSITopKScratch) ensureSlices(bw int) {
 		sc.slicePtrs = make([][]byte, bw)
 	}
 	sc.slicePtrs = sc.slicePtrs[:bw]
+}
+
+func (sc *BSITopKScratch) ensureLiveSlices(live int) {
+	if cap(sc.liveSliceBM) < live {
+		sc.liveSliceBM = make([][8192]byte, live)
+	}
+	sc.liveSliceBM = sc.liveSliceBM[:live]
+	if cap(sc.liveSlicePtrs) < live {
+		sc.liveSlicePtrs = make([][]byte, live)
+	}
+	sc.liveSlicePtrs = sc.liveSlicePtrs[:live]
+}
+
+func topkFillChunkBM(dst *[8192]byte, kind RoaringKind, card uint32, elemCount uint16, data []byte, arrScratch *[]uint16) []byte {
+	if kind == RoaringBitmap {
+		return data
+	}
+	if kind == RoaringEliasFano {
+		efScatterIntoBitmap(dst, data, int(card))
+		return dst[:]
+	}
+	return fillChunkBM(dst, kind, card, elemCount, data, arrScratch)
+}
+
+func topkResolveChunkBM(dst *[8192]byte, rv *RoaringView, key uint16, arrScratch *[]uint16) []byte {
+	if rv == nil || rv.Chunks() == 0 {
+		return nil
+	}
+	idx := rv.findChunk(key)
+	if idx < 0 {
+		return nil
+	}
+	_, kind, card, elemCount, data := rv.chunkMeta(idx)
+	return topkFillChunkBM(dst, kind, card, elemCount, data, arrScratch)
 }
 
 func (sc *BSITopKScratch) ensureGrpSlices(bw int) {
@@ -262,17 +298,17 @@ func (v *BSIView) topKNonNullInto(dst []BSITopKEntry, mask *RoaringView, k int, 
 		key, eKind, eCard, eCount, eData := v.ebm.chunkMeta(ci)
 		var cnt int
 		if mask != nil {
-			mBM := resolveChunkBM(&sc.maskBM, mask, key, &sc.arrScratch)
+			mBM := topkResolveChunkBM(&sc.maskBM, mask, key, &sc.arrScratch)
 			if mBM == nil {
 				continue
 			}
-			eBM := fillChunkBM(&sc.ebmBM, eKind, eCard, eCount, eData, &sc.arrScratch)
+			eBM := topkFillChunkBM(&sc.ebmBM, eKind, eCard, eCount, eData, &sc.arrScratch)
 			cnt = rpBitmapAndInto(sc.curBM[live][:], eBM, mBM)
 			if cnt == 0 {
 				continue
 			}
 		} else {
-			bm := fillChunkBM(&sc.ebmBM, eKind, eCard, eCount, eData, &sc.arrScratch)
+			bm := topkFillChunkBM(&sc.ebmBM, eKind, eCard, eCount, eData, &sc.arrScratch)
 			copy(sc.curBM[live][:], bm)
 			cnt = int(eCard)
 		}
@@ -293,7 +329,12 @@ func (v *BSIView) topKNonNullInto(dst []BSITopKEntry, mask *RoaringView, k int, 
 	// Single-pass MSB->LSB bit-sliced selection:
 	// - curBM holds active candidate rows tied on the current threshold prefix.
 	// - winBM collects strictly-better winning rows (always <= k total rows).
-	// Wait: when curCnt <= rem we can stop early and collect ALL of curBM.
+	// Cache decoded bit-slices so each container is decoded at most once per
+	// pass (and once total when live == 1, covering all tables <= 65,536 rows).
+	if live > 1 {
+		sc.ensureLiveSlices(live)
+	}
+	cachedLow := bw
 	rem := k
 	var threshU uint64
 	hasStrict := false
@@ -301,25 +342,45 @@ func (v *BSIView) topKNonNullInto(dst []BSITopKEntry, mask *RoaringView, k int, 
 		if totalCnt <= rem {
 			break
 		}
-		// Compute preferred-branch popcount across live chunks.
+		// Compute preferred-branch popcount across live chunks while caching sb.
 		prefCnt := 0
-		for i := range live {
-			if !sc.chunkAlive[i] {
-				continue
-			}
-			sb := resolveChunkBM(&sc.sliceBM[b], &v.slices[b], sc.chunkKeys[i], &sc.arrScratch)
+		if live == 1 {
+			sb := topkResolveChunkBM(&sc.sliceBM[b], &v.slices[b], sc.chunkKeys[0], &sc.arrScratch)
+			sc.slicePtrs[b] = sb
+			cachedLow = b
 			if sb == nil {
-				// All rows in this chunk have bit b == 0.
 				if !desc {
-					prefCnt += sc.chunkCnts[i]
+					prefCnt = sc.chunkCnts[0]
 				}
-				continue
-			}
-			withB := rpBitmapAndCount(sc.curBM[i][:], sb)
-			if desc {
-				prefCnt += withB
 			} else {
-				prefCnt += sc.chunkCnts[i] - withB
+				withB := rpBitmapAndCount(sc.curBM[0][:], sb)
+				if desc {
+					prefCnt = withB
+				} else {
+					prefCnt = sc.chunkCnts[0] - withB
+				}
+			}
+		} else {
+			for i := range live {
+				if !sc.chunkAlive[i] {
+					sc.liveSlicePtrs[i] = nil
+					continue
+				}
+				sb := topkResolveChunkBM(&sc.liveSliceBM[i], &v.slices[b], sc.chunkKeys[i], &sc.arrScratch)
+				sc.liveSlicePtrs[i] = sb
+				if sb == nil {
+					// All rows in this chunk have bit b == 0.
+					if !desc {
+						prefCnt += sc.chunkCnts[i]
+					}
+					continue
+				}
+				withB := rpBitmapAndCount(sc.curBM[i][:], sb)
+				if desc {
+					prefCnt += withB
+				} else {
+					prefCnt += sc.chunkCnts[i] - withB
+				}
 			}
 		}
 
@@ -333,7 +394,12 @@ func (v *BSIView) topKNonNullInto(dst []BSITopKEntry, mask *RoaringView, k int, 
 				if !sc.chunkAlive[i] {
 					continue
 				}
-				sb := resolveChunkBM(&sc.sliceBM[b], &v.slices[b], sc.chunkKeys[i], &sc.arrScratch)
+				var sb []byte
+				if live == 1 {
+					sb = sc.slicePtrs[b]
+				} else {
+					sb = sc.liveSlicePtrs[i]
+				}
 				if sb == nil {
 					if desc {
 						sc.chunkAlive[i] = false
@@ -370,7 +436,12 @@ func (v *BSIView) topKNonNullInto(dst []BSITopKEntry, mask *RoaringView, k int, 
 				if !sc.chunkAlive[i] {
 					continue
 				}
-				sb := resolveChunkBM(&sc.sliceBM[b], &v.slices[b], sc.chunkKeys[i], &sc.arrScratch)
+				var sb []byte
+				if live == 1 {
+					sb = sc.slicePtrs[b]
+				} else {
+					sb = sc.liveSlicePtrs[i]
+				}
 				if sb == nil {
 					if !desc {
 						// All rows in this chunk have bit b == 0 -> all strictly better (ASC).
@@ -413,8 +484,15 @@ func (v *BSIView) topKNonNullInto(dst []BSITopKEntry, mask *RoaringView, k int, 
 			if rpBitmapPopCount(wBM) == 0 {
 				continue
 			}
-			for b := range bw {
-				sc.slicePtrs[b] = resolveChunkBM(&sc.sliceBM[b], &v.slices[b], key, &sc.arrScratch)
+			if live == 1 {
+				for b := range cachedLow {
+					sc.slicePtrs[b] = topkResolveChunkBM(&sc.sliceBM[b], &v.slices[b], key, &sc.arrScratch)
+				}
+				cachedLow = 0
+			} else {
+				for b := range bw {
+					sc.slicePtrs[b] = topkResolveChunkBM(&sc.sliceBM[b], &v.slices[b], key, &sc.arrScratch)
+				}
 			}
 			base := uint32(key) << 16
 			minU := uint64(v.minVal)
@@ -454,8 +532,15 @@ func (v *BSIView) topKNonNullInto(dst []BSITopKEntry, mask *RoaringView, k int, 
 			cBM := sc.curBM[i][:]
 			base := uint32(key) << 16
 			if earlyStop && bw > 0 {
-				for b := range bw {
-					sc.slicePtrs[b] = resolveChunkBM(&sc.sliceBM[b], &v.slices[b], key, &sc.arrScratch)
+				if live == 1 {
+					for b := range cachedLow {
+						sc.slicePtrs[b] = topkResolveChunkBM(&sc.sliceBM[b], &v.slices[b], key, &sc.arrScratch)
+					}
+					cachedLow = 0
+				} else {
+					for b := range bw {
+						sc.slicePtrs[b] = topkResolveChunkBM(&sc.sliceBM[b], &v.slices[b], key, &sc.arrScratch)
+					}
 				}
 				minU := uint64(v.minVal)
 				for w := 0; w < 1024 && rem > 0; w++ {
