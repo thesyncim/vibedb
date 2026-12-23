@@ -148,9 +148,10 @@ func appendJSONDocumentToColumnarBatch(
 	return textBuf, nil
 }
 
-func appendColumnarJSONStringBytes(dst []byte, raw []byte) []byte {
+func appendColumnarJSONString[S ~[]byte | ~string](dst []byte, raw S) []byte {
 	dst = append(dst, '"')
-	for _, c := range raw {
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
 		switch c {
 		case '"':
 			dst = append(dst, '\\', '"')
@@ -175,40 +176,7 @@ func appendColumnarJSONStringBytes(dst []byte, raw []byte) []byte {
 			}
 		}
 	}
-	dst = append(dst, '"')
-	return dst
-}
-
-func appendColumnarJSONStringName(dst []byte, name string) []byte {
-	dst = append(dst, '"')
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		switch c {
-		case '"':
-			dst = append(dst, '\\', '"')
-		case '\\':
-			dst = append(dst, '\\', '\\')
-		case '\b':
-			dst = append(dst, '\\', 'b')
-		case '\f':
-			dst = append(dst, '\\', 'f')
-		case '\n':
-			dst = append(dst, '\\', 'n')
-		case '\r':
-			dst = append(dst, '\\', 'r')
-		case '\t':
-			dst = append(dst, '\\', 't')
-		default:
-			if c < 0x20 {
-				const hex = "0123456789abcdef"
-				dst = append(dst, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xf])
-			} else {
-				dst = append(dst, c)
-			}
-		}
-	}
-	dst = append(dst, '"')
-	return dst
+	return append(dst, '"')
 }
 
 func appendColumnarFloat64JSON(dst []byte, f float64) []byte {
@@ -252,7 +220,7 @@ func appendColumnarBatchRowJSON(dst []byte, b *columnbatch.Batch, row int) []byt
 		if ci > 0 {
 			dst = append(dst, ',')
 		}
-		dst = appendColumnarJSONStringName(dst, col.Name)
+		dst = appendColumnarJSONString(dst, col.Name)
 		dst = append(dst, ':')
 		if col.IsNull(row) {
 			dst = append(dst, "null"...)
@@ -277,7 +245,7 @@ func appendColumnarBatchRowJSON(dst []byte, b *columnbatch.Batch, row int) []byt
 		case columnbatch.TypeDecimal:
 			dst = appendColumnarScaledInt64(dst, col.I64[row], int(col.Scale))
 		case columnbatch.TypeBytes:
-			dst = appendColumnarJSONStringBytes(dst, col.Bytes(row))
+			dst = appendColumnarJSONString(dst, col.Bytes(row))
 		case columnbatch.TypeDynamic:
 			kind := columnbatch.DynamicKind(col.Kinds[row])
 			word := col.Words[row]
@@ -301,7 +269,7 @@ func appendColumnarBatchRowJSON(dst []byte, b *columnbatch.Batch, row int) []byt
 				}
 			case columnbatch.DynBytes:
 				off, length := columnbatch.UnpackRef(word)
-				dst = appendColumnarJSONStringBytes(dst, col.Arena[off:off+length])
+				dst = appendColumnarJSONString(dst, col.Arena[off:off+length])
 			case columnbatch.DynJSON:
 				off, length := columnbatch.UnpackRef(word)
 				raw := col.Arena[off : off+length]
@@ -635,7 +603,13 @@ func (c *Table) buildColumnarPrimaryBatchLeaf(
 				return bytes.Clone(mergedKeys[len(mergedKeys)/2]), errBatchLeafFull
 			}
 		}
+		cmp := 1
 		if mi >= leaf.mutationEnd {
+			cmp = -1
+		} else if ei < len(existingKeys) {
+			cmp = bytes.Compare(existingKeys[ei], c.batchPrimaryMutations[mi].key)
+		}
+		if cmp < 0 {
 			mergedKeys = append(mergedKeys, existingKeys[ei])
 			if err := mergedBatch.AppendRowForEncoding(existingBatch, ei); err != nil {
 				return nil, err
@@ -644,54 +618,25 @@ func (c *Table) buildColumnarPrimaryBatchLeaf(
 			continue
 		}
 		mut := &c.batchPrimaryMutations[mi]
-		if ei >= len(existingKeys) {
-			mut.found = false
-			if !mut.remove {
-				applied++
-				mergedKeys = append(mergedKeys, mut.key)
-				var encErr error
-				textBuf, encErr = appendJSONDocumentToColumnarBatch(mergedBatch, cols, mut.value, textBuf)
-				if encErr != nil {
-					return nil, encErr
-				}
-			}
-			mi++
-			continue
-		}
-		cmp := bytes.Compare(existingKeys[ei], mut.key)
-		switch {
-		case cmp < 0:
-			mergedKeys = append(mergedKeys, existingKeys[ei])
-			if err := mergedBatch.AppendRowForEncoding(existingBatch, ei); err != nil {
-				return nil, err
-			}
-			ei++
-		case cmp == 0:
+		if cmp == 0 {
 			mut.found = true
 			applied++
-			if !mut.remove {
-				mergedKeys = append(mergedKeys, mut.key)
-				var encErr error
-				textBuf, encErr = appendJSONDocumentToColumnarBatch(mergedBatch, cols, mut.value, textBuf)
-				if encErr != nil {
-					return nil, encErr
-				}
-			}
 			ei++
-			mi++
-		default:
+		} else {
 			mut.found = false
 			if !mut.remove {
 				applied++
-				mergedKeys = append(mergedKeys, mut.key)
-				var encErr error
-				textBuf, encErr = appendJSONDocumentToColumnarBatch(mergedBatch, cols, mut.value, textBuf)
-				if encErr != nil {
-					return nil, encErr
-				}
 			}
-			mi++
 		}
+		if !mut.remove {
+			mergedKeys = append(mergedKeys, mut.key)
+			var encErr error
+			textBuf, encErr = appendJSONDocumentToColumnarBatch(mergedBatch, cols, mut.value, textBuf)
+			if encErr != nil {
+				return nil, encErr
+			}
+		}
+		mi++
 	}
 
 	leaf.initialLen = len(existingKeys)
