@@ -174,10 +174,11 @@ func (r *reader) body(size int) []byte {
 func (r *reader) next(max int) (byte, []byte, error) {
 	r.discardPending()
 	// Fast path for pipelined or coalesced messages: borrow the complete frame
-	// straight out of bufio.Reader with zero copy and zero io.ReadFull calls.
+	// straight out of bufio.Reader with a single Peek, zero copy, and zero
+	// io.ReadFull calls.
 	if avail := r.br.Buffered(); avail >= 5 {
-		if hdr, err := r.br.Peek(5); err == nil {
-			length := int32(binary.BigEndian.Uint32(hdr[1:]))
+		if frame, err := r.br.Peek(avail); err == nil && len(frame) >= 5 {
+			length := int32(binary.BigEndian.Uint32(frame[1:5]))
 			if length < 4 {
 				return 0, nil, errBadLength
 			}
@@ -186,15 +187,13 @@ func (r *reader) next(max int) (byte, []byte, error) {
 			}
 			size := int(length) - 4
 			total := 5 + size
-			if total <= avail {
-				if frame, err := r.br.Peek(total); err == nil {
-					r.pending = total
-					r.received += int64(length) + 1
-					if size == 0 {
-						return frame[0], nil, nil
-					}
-					return frame[0], frame[5:total], nil
+			if total <= len(frame) {
+				r.pending = total
+				r.received += int64(length) + 1
+				if size == 0 {
+					return frame[0], nil, nil
 				}
+				return frame[0], frame[5:total], nil
 			}
 		}
 	}

@@ -390,6 +390,10 @@ func (e *rowEncoder) appendRow(dst []byte, row int) ([]byte, error) {
 			dst = append(dst, 0, 0, 0, 1, b)
 
 		case opFloat8:
+			if v, ok := query.CellInt64(cell); ok {
+				dst = appendIntField(dst, v)
+				break
+			}
 			v, ok := query.CellFloat64(cell)
 			if !ok {
 				return dst, cellTypeMismatch()
@@ -541,7 +545,7 @@ func (e *rowEncoder) admits(from, to int) bool {
 }
 
 func appendField(dst, value []byte) []byte {
-	dst = append(dst, byte(len(value)>>24), byte(len(value)>>16), byte(len(value)>>8), byte(len(value)))
+	dst = binary.BigEndian.AppendUint32(dst, uint32(len(value)))
 	return append(dst, value...)
 }
 
@@ -563,6 +567,13 @@ var pow10 = [20]uint64{
 // appendIntField appends v's length word and decimal digits, writing the
 // digits where they stay. dst has room for them.
 func appendIntField(dst []byte, v int64) []byte {
+	if uint64(v) < 100 {
+		if v < 10 {
+			return append(dst, 0, 0, 0, 1, byte('0'+v))
+		}
+		r := v * 2
+		return append(dst, 0, 0, 0, 2, digitPairs[r], digitPairs[r+1])
+	}
 	u, sign := uint64(v), 0
 	if v < 0 {
 		u, sign = -u, 1
@@ -671,6 +682,21 @@ func appendJSONField(dst []byte, cell *query.Cell, op wireOp, end int) ([]byte, 
 			value = value[1:] // numeric has no negative zero
 		}
 	} else if value == nil {
+		if op == opJSON {
+			switch query.CellKind(cell) {
+			case query.TypeNumber:
+				if v, ok := query.CellInt64(cell); ok {
+					return appendIntField(dst, v), nil
+				}
+			case query.TypeBool:
+				if v, ok := query.CellBool(cell); ok {
+					if v {
+						return append(dst, 0, 0, 0, 4, 't', 'r', 'u', 'e'), nil
+					}
+					return append(dst, 0, 0, 0, 5, 'f', 'a', 'l', 's', 'e'), nil
+				}
+			}
+		}
 		value = cell.AppendJSON(scratch[:0])
 	}
 	if len(value) == 0 && op != opNumeric {
