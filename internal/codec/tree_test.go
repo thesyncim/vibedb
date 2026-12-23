@@ -214,3 +214,69 @@ func TestTreeRoundtripAllStrategiesAndFailClosed(t *testing.T) {
 		t.Fatal("expected error for truncated CTR1 frame")
 	}
 }
+
+func TestTreeAFM1WiringAndZeroAllocs(t *testing.T) {
+	const n = 4096
+	fin := make([]float64, n)
+	gps := make([]float64, n)
+	sparse := make([]float64, n)
+	for i := range n {
+		fin[i] = math.Round(10000+float64((i*73)%50000)) / 100.0
+		gps[i] = math.Round(37_774929+float64((i%5000)-2500)) / 1_000_000.0
+		switch i {
+		case 0:
+			sparse[i] = math.Copysign(0, -1) // -0.0
+		case 7:
+			sparse[i] = math.Float64frombits(0x7ff800000000abcd) // NaN payload
+		case 19:
+			sparse[i] = math.Inf(1)
+		case 41:
+			sparse[i] = math.Inf(-1)
+		case 113:
+			sparse[i] = math.SmallestNonzeroFloat64
+		default:
+			sparse[i] = math.Round(float64(1000+i%1000)) / 100.0
+		}
+	}
+	cols := []TreeColumn{
+		{Kind: TreeFloat64, Floats: fin},
+		{Kind: TreeFloat64, Floats: gps},
+		{Kind: TreeFloat64, Floats: sparse},
+	}
+	framed, st, err := EncodeTreeInto(nil, cols)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Every float column here should select StratAFM1 over ScaledInt/Raw.
+	for ci, cs := range st.Cols {
+		if cs.Strategy != StratAFM1 {
+			t.Fatalf("col %d strategy=%d, want StratAFM1 (%d)", ci, cs.Strategy, StratAFM1)
+		}
+	}
+	tf, err := OpenTree(framed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sc TreeDecodeScratch
+	buf := make([]float64, 0, n)
+	for ci, col := range cols {
+		buf, err = tf.DecodeColumnFloat64Into(buf, ci, &sc)
+		if err != nil {
+			t.Fatalf("col %d decode: %v", ci, err)
+		}
+		for i, want := range col.Floats {
+			if math.Float64bits(buf[i]) != math.Float64bits(want) {
+				t.Fatalf("col %d row %d bit mismatch got=%x want=%x", ci, i, math.Float64bits(buf[i]), math.Float64bits(want))
+			}
+		}
+	}
+	// Warm zero-alloc decode gate through CTR1 -> AFM1.
+	for ci := range cols {
+		buf, _ = tf.DecodeColumnFloat64Into(buf, ci, &sc)
+		if allocs := testing.AllocsPerRun(50, func() {
+			buf, _ = tf.DecodeColumnFloat64Into(buf, ci, &sc)
+		}); allocs != 0 {
+			t.Fatalf("CTR1->AFM1 col %d warm allocs=%.2f, want 0.00", ci, allocs)
+		}
+	}
+}

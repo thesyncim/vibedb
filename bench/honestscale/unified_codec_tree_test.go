@@ -22,6 +22,42 @@ func corpusToTreeCols(c *corpusTable) []codec.TreeColumn {
 	return cols
 }
 
+func makeTelemetryFloatsCorpus(rows int) *corpusTable {
+	fin := make([]float64, rows)
+	gpsLat := make([]float64, rows)
+	gpsLon := make([]float64, rows)
+	sensor := make([]float64, rows)
+	sparse := make([]float64, rows)
+	devID := make([]int64, rows)
+	for i := range rows {
+		devID[i] = int64(1 + (i % 64))
+		fin[i] = math.Round(10000+float64((i*73)%50000)) / 100.0
+		gpsLat[i] = math.Round(37_774929+float64((i%5000)-2500)) / 1_000_000.0
+		gpsLon[i] = math.Round(-122_419416+float64((i%4000)-2000)) / 1_000_000.0
+		sensor[i] = math.Round((21.5+math.Sin(float64(i)*0.01)*3.0)*1000) / 1000.0
+		switch i {
+		case 0:
+			sparse[i] = math.Copysign(0, -1) // -0.0
+		case 7:
+			sparse[i] = math.Float64frombits(0x7ff8000000001234) // NaN payload
+		case 19:
+			sparse[i] = math.Inf(1)
+		case 41:
+			sparse[i] = math.Inf(-1)
+		case 113:
+			sparse[i] = math.SmallestNonzeroFloat64
+		default:
+			sparse[i] = math.Round(float64(1000+i%1000)) / 100.0
+		}
+	}
+	return &corpusTable{
+		name:   "telemetry_floats",
+		rows:   rows,
+		ints:   [][]int64{devID},
+		floats: [][]float64{fin, gpsLat, gpsLon, sensor, sparse},
+	}
+}
+
 func TestUnifiedCodecTreeBeatsGzipAllCorpora(t *testing.T) {
 	rows := *honestRows
 	if rows > 65536 {
@@ -31,10 +67,11 @@ func TestUnifiedCodecTreeBeatsGzipAllCorpora(t *testing.T) {
 		makeWebAnalyticsCorpus(rows),
 		makeStarSchemaCorpus(rows),
 		makeAPILogsCorpus(rows),
+		makeTelemetryFloatsCorpus(rows),
 		makeIncompressibleCorpus(rows),
 	}
 
-	t.Logf("=== Unified CTR1 Tree vs Raw / LZ4 / gzip / VPC2+VCC (%d rows/corpus) ===", rows)
+	t.Logf("=== Unified CTR1+AFM1 Tree vs Raw / LZ4 / gzip / VPC2+VCC (%d rows/corpus) ===", rows)
 	t.Logf("%-20s | %10s | %12s | %12s | %12s | %12s",
 		"Corpus", "Raw (B)", "LZ4 (x)", "gzip (x)", "VPC2+VCC(x)", "CTR1 (x)")
 
@@ -117,6 +154,9 @@ func TestUnifiedCodecTreeBeatsGzipAllCorpora(t *testing.T) {
 		if len(framed) >= gB {
 			t.Errorf("%s: CTR1 (%d B, %.2fx) did not beat gzip (%d B, %.2fx)", c.name, len(framed), cr, gB, gr)
 		}
+		if len(framed) >= lB {
+			t.Errorf("%s: CTR1 (%d B, %.2fx) did not beat LZ4 (%d B, %.2fx)", c.name, len(framed), cr, lB, lr)
+		}
 	}
 
 	geoMean := func(xs []float64) float64 {
@@ -126,10 +166,10 @@ func TestUnifiedCodecTreeBeatsGzipAllCorpora(t *testing.T) {
 		}
 		return math.Exp(sum / float64(len(xs)))
 	}
-	t.Logf("GEO-MEAN (all 4, incl. uuid_hex_ctrl): LZ4=%.2fx | gzip=%.2fx | VPC2+VCC=%.2fx | CTR1=%.2fx",
+	t.Logf("GEO-MEAN (all 5, incl. uuid_hex_ctrl): LZ4=%.2fx | gzip=%.2fx | VPC2+VCC=%.2fx | CTR1=%.2fx",
 		geoMean(lz4All), geoMean(gzAll), geoMean(vccAll), geoMean(ctrAll))
-	t.Logf("GEO-MEAN (3 compressible corpora)     : LZ4=%.2fx | gzip=%.2fx | VPC2+VCC=%.2fx | CTR1=%.2fx",
-		geoMean(lz4All[:3]), geoMean(gzAll[:3]), geoMean(vccAll[:3]), geoMean(ctrAll[:3]))
+	t.Logf("GEO-MEAN (4 compressible corpora)     : LZ4=%.2fx | gzip=%.2fx | VPC2+VCC=%.2fx | CTR1=%.2fx",
+		geoMean(lz4All[:4]), geoMean(gzAll[:4]), geoMean(vccAll[:4]), geoMean(ctrAll[:4]))
 	if gm := geoMean(ctrAll); gm < 6.0 {
 		t.Errorf("CTR1 geo-mean=%.2fx below 6.00x target", gm)
 	}
