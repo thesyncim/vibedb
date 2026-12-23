@@ -3,6 +3,7 @@ package pgcompare
 import (
 	"errors"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +32,53 @@ func TestFormatComparisonTable(t *testing.T) {
 	for _, want := range []string{"| Point SELECT |", "2.00x", "| INSERT |", "4.00x smaller", "2.00x smaller"} {
 		if !strings.Contains(tbl, want) {
 			t.Fatalf("table missing %q:\n%s", want, tbl)
+		}
+	}
+}
+
+func TestFormatMatchedComparisonTable(t *testing.T) {
+	vibe := EngineReport{
+		Engine: "vibedb",
+		Metrics: []Metric{
+			{Name: "Point SELECT", Unit: "us/op", Value: 50, Rows: 1},
+			{Name: "INSERT", Unit: "ops/s", Value: 400, Rows: 100, Higher: true},
+		},
+		DataDirKB: 2048,
+		PeakRSSKB: 32768,
+	}
+	pgDef := EngineReport{
+		Engine: "PG (fsync)",
+		Metrics: []Metric{
+			{Name: "Point SELECT", Unit: "us/op", Value: 100, Rows: 1},
+			{Name: "INSERT", Unit: "ops/s", Value: 800, Rows: 100, Higher: true},
+		},
+		DataDirKB: 8192,
+		PeakRSSKB: 65536,
+	}
+	pgFull := EngineReport{
+		Engine: "PG (fsync_writethrough)",
+		Metrics: []Metric{
+			{Name: "Point SELECT", Unit: "us/op", Value: 150, Rows: 1},
+			{Name: "INSERT", Unit: "ops/s", Value: 200, Rows: 100, Higher: true},
+		},
+		DataDirKB: 10240,
+		PeakRSSKB: 98304,
+	}
+	tbl := FormatMatchedComparisonTable(vibe, pgDef, pgFull)
+	for _, want := range []string{
+		"PG (fsync)",
+		"PG (fsync_writethrough)",
+		"| Point SELECT |",
+		"2.00x",
+		"3.00x",
+		"| INSERT |",
+		"0.50x",
+		"4.00x smaller",
+		"5.00x smaller",
+		"3.00x smaller",
+	} {
+		if !strings.Contains(tbl, want) {
+			t.Fatalf("matched table missing %q:\n%s", want, tbl)
 		}
 	}
 }
@@ -100,16 +148,29 @@ func TestPGCompareLive(t *testing.T) {
 	vibeRep := run("vibedb", func() (*ServerProcess, error) {
 		return StartVibeDBServer(vibeBin, tmpDir)
 	})
-	pgRep := run("postgres", func() (*ServerProcess, error) {
+	pgRep := run("PG (fsync)", func() (*ServerProcess, error) {
 		return StartNativePostgres(tmpDir)
 	})
 
 	// Verify exact row-count parity across every workload.
 	for i := range vibeRep.Metrics {
 		if vibeRep.Metrics[i].Rows != pgRep.Metrics[i].Rows {
-			t.Errorf("parity mismatch on %s: vibedb=%d pg=%d",
+			t.Errorf("parity mismatch on %s: vibedb=%d pg(fsync)=%d",
 				vibeRep.Metrics[i].Name, vibeRep.Metrics[i].Rows, pgRep.Metrics[i].Rows)
 		}
+	}
+	if runtime.GOOS == "darwin" {
+		pgFullRep := run("PG (fsync_writethrough)", func() (*ServerProcess, error) {
+			return StartNativePostgresWithSync(tmpDir, "fsync_writethrough")
+		})
+		for i := range vibeRep.Metrics {
+			if vibeRep.Metrics[i].Rows != pgFullRep.Metrics[i].Rows {
+				t.Errorf("parity mismatch on %s: vibedb=%d pg(fsync_writethrough)=%d",
+					vibeRep.Metrics[i].Name, vibeRep.Metrics[i].Rows, pgFullRep.Metrics[i].Rows)
+			}
+		}
+		t.Log("\n" + FormatMatchedComparisonTable(vibeRep, pgRep, pgFullRep))
+		return
 	}
 	t.Log("\n" + FormatComparisonTable(vibeRep, pgRep))
 }

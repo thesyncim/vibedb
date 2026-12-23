@@ -69,17 +69,28 @@ func freeLoopbackAddr() (string, int, error) {
 }
 
 // StartNativePostgres initializes an ephemeral cluster inside baseDir and
-// starts postgres on a free loopback port with full fsync durability.
+// starts postgres on a free loopback port with default wal_sync_method and
+// fsync=on, synchronous_commit=on.
 func StartNativePostgres(baseDir string) (*ServerProcess, error) {
+	return StartNativePostgresWithSync(baseDir, "")
+}
+
+// StartNativePostgresWithSync initializes an ephemeral cluster inside baseDir
+// and starts postgres on a free loopback port with fsync=on,
+// synchronous_commit=on, and an optional wal_sync_method (e.g.
+// "fsync_writethrough" on macOS for F_FULLFSYNC durability parity with VibeDB).
+func StartNativePostgresWithSync(baseDir, walSyncMethod string) (*ServerProcess, error) {
 	initdbPath, postgresPath, err := FindPostgresBinaries()
 	if err != nil {
 		return nil, err
 	}
-	dataDir := filepath.Join(baseDir, "pgdata")
-	sockDir := filepath.Join(baseDir, "pgsock")
-	if err := os.MkdirAll(sockDir, 0o700); err != nil {
-		return nil, err
+	subSuffix := ""
+	name := "postgres"
+	if walSyncMethod != "" {
+		subSuffix = "-" + walSyncMethod
+		name = "postgres (" + walSyncMethod + ")"
 	}
+	dataDir := filepath.Join(baseDir, "pgdata"+subSuffix)
 
 	var initOut bytes.Buffer
 	initCmd := exec.Command(initdbPath,
@@ -100,19 +111,23 @@ func StartNativePostgres(baseDir string) (*ServerProcess, error) {
 	if err != nil {
 		return nil, err
 	}
-	var pgLog bytes.Buffer
-	cmd := exec.Command(postgresPath,
+	args := []string{
 		"-D", dataDir,
 		"-h", "127.0.0.1",
 		"-p", strconv.Itoa(port),
-		"-k", sockDir,
+		"-k", "",
 		"-c", "fsync=on",
 		"-c", "synchronous_commit=on",
 		"-c", "max_connections=16",
 		"-c", "shared_buffers=128MB",
 		"-c", "work_mem=16MB",
 		"-c", "logging_collector=off",
-	)
+	}
+	if walSyncMethod != "" {
+		args = append(args, "-c", "wal_sync_method="+walSyncMethod)
+	}
+	var pgLog bytes.Buffer
+	cmd := exec.Command(postgresPath, args...)
 	cmd.Stdout = &pgLog
 	cmd.Stderr = &pgLog
 	if err := cmd.Start(); err != nil {
@@ -120,7 +135,7 @@ func StartNativePostgres(baseDir string) (*ServerProcess, error) {
 	}
 
 	sp := &ServerProcess{
-		Name:     "postgres",
+		Name:     name,
 		Addr:     addr,
 		DataDir:  dataDir,
 		Database: "postgres",

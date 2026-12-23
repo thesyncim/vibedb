@@ -316,7 +316,11 @@ func seedData(c *PGClient, cfg Config) error {
 // FormatComparisonTable renders a Markdown side-by-side comparison table.
 func FormatComparisonTable(vibe, pg EngineReport) string {
 	var sb strings.Builder
-	sb.WriteString("| Workload | VibeDB | PG 18.6 | Ratio | Rows |\n")
+	pgHeader := pg.Engine
+	if pgHeader == "" || pgHeader == "postgres" {
+		pgHeader = "PG 18.6"
+	}
+	fmt.Fprintf(&sb, "| Workload | VibeDB | %s | Ratio | Rows |\n", pgHeader)
 	sb.WriteString("|---|---:|---:|---:|---:|\n")
 	for i := range vibe.Metrics {
 		vm := vibe.Metrics[i]
@@ -324,16 +328,8 @@ func FormatComparisonTable(vibe, pg EngineReport) string {
 			break
 		}
 		pm := pg.Metrics[i]
-		ratio := ""
-		if vm.Value > 0 && pm.Value > 0 {
-			if vm.Higher {
-				ratio = fmt.Sprintf("%.2fx", vm.Value/pm.Value)
-			} else {
-				ratio = fmt.Sprintf("%.2fx", pm.Value/vm.Value)
-			}
-		}
 		fmt.Fprintf(&sb, "| %s | %.1f %s | %.1f %s | %s | %d |\n",
-			vm.Name, vm.Value, vm.Unit, pm.Value, pm.Unit, ratio, vm.Rows)
+			vm.Name, vm.Value, vm.Unit, pm.Value, pm.Unit, formatMetricRatio(vm, pm), vm.Rows)
 	}
 	if vibe.DataDirKB > 0 || pg.DataDirKB > 0 {
 		ratio := ""
@@ -352,4 +348,60 @@ func FormatComparisonTable(vibe, pg EngineReport) string {
 			float64(vibe.PeakRSSKB)/1024.0, float64(pg.PeakRSSKB)/1024.0, ratio)
 	}
 	return sb.String()
+}
+
+// FormatMatchedComparisonTable renders a Markdown 3-way comparison table
+// placing VibeDB alongside default PostgreSQL (fsync) and matched-durability
+// PostgreSQL (fsync_writethrough).
+func FormatMatchedComparisonTable(vibe, pgDefault, pgFullSync EngineReport) string {
+	var sb strings.Builder
+	sb.WriteString("| Workload | VibeDB | PG (fsync) | Ratio vs fsync | PG (fsync_writethrough) | Ratio vs writethrough | Rows |\n")
+	sb.WriteString("|---|---:|---:|---:|---:|---:|---:|\n")
+	for i := range vibe.Metrics {
+		vm := vibe.Metrics[i]
+		if i >= len(pgDefault.Metrics) || i >= len(pgFullSync.Metrics) {
+			break
+		}
+		dm := pgDefault.Metrics[i]
+		fm := pgFullSync.Metrics[i]
+		fmt.Fprintf(&sb, "| %s | %.1f %s | %.1f %s | %s | %.1f %s | %s | %d |\n",
+			vm.Name,
+			vm.Value, vm.Unit,
+			dm.Value, dm.Unit, formatMetricRatio(vm, dm),
+			fm.Value, fm.Unit, formatMetricRatio(vm, fm),
+			vm.Rows)
+	}
+	if vibe.DataDirKB > 0 || pgDefault.DataDirKB > 0 || pgFullSync.DataDirKB > 0 {
+		rDef, rFull := "", ""
+		if vibe.DataDirKB > 0 {
+			rDef = fmt.Sprintf("%.2fx smaller", float64(pgDefault.DataDirKB)/float64(vibe.DataDirKB))
+			rFull = fmt.Sprintf("%.2fx smaller", float64(pgFullSync.DataDirKB)/float64(vibe.DataDirKB))
+		}
+		fmt.Fprintf(&sb, "| Storage: Data dir (`du -sk`) | %.2f MiB | %.2f MiB | %s | %.2f MiB | %s | - |\n",
+			float64(vibe.DataDirKB)/1024.0,
+			float64(pgDefault.DataDirKB)/1024.0, rDef,
+			float64(pgFullSync.DataDirKB)/1024.0, rFull)
+	}
+	if vibe.PeakRSSKB > 0 || pgDefault.PeakRSSKB > 0 || pgFullSync.PeakRSSKB > 0 {
+		rDef, rFull := "", ""
+		if vibe.PeakRSSKB > 0 {
+			rDef = fmt.Sprintf("%.2fx smaller", float64(pgDefault.PeakRSSKB)/float64(vibe.PeakRSSKB))
+			rFull = fmt.Sprintf("%.2fx smaller", float64(pgFullSync.PeakRSSKB)/float64(vibe.PeakRSSKB))
+		}
+		fmt.Fprintf(&sb, "| Memory: Server peak RSS | %.2f MiB | %.2f MiB | %s | %.2f MiB | %s | - |\n",
+			float64(vibe.PeakRSSKB)/1024.0,
+			float64(pgDefault.PeakRSSKB)/1024.0, rDef,
+			float64(pgFullSync.PeakRSSKB)/1024.0, rFull)
+	}
+	return sb.String()
+}
+
+func formatMetricRatio(vibe, pg Metric) string {
+	if vibe.Value <= 0 || pg.Value <= 0 {
+		return ""
+	}
+	if vibe.Higher {
+		return fmt.Sprintf("%.2fx", vibe.Value/pg.Value)
+	}
+	return fmt.Sprintf("%.2fx", pg.Value/vibe.Value)
 }
