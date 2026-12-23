@@ -248,6 +248,49 @@ func TestJoinBloomBatchZeroAllocs(t *testing.T) {
 	}); n != 0 {
 		t.Fatalf("admitsBatch allocated %.2f times per run, want 0", n)
 	}
+	selected := make([]uint32, len(hashes))
+	if n := testing.AllocsPerRun(50, func() {
+		filter.selectAdmitted(hashes, selected, &pr)
+	}); n != 0 {
+		t.Fatalf("selectAdmitted allocated %.2f times per run, want 0", n)
+	}
+}
+
+func TestJoinBloomSelectBatchMatchesScalar(t *testing.T) {
+	rng := rand.New(rand.NewPCG(131, 419))
+	sizes := []int{0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 129, 1024}
+	all := make([]uint64, 2048)
+	for i := range all {
+		all[i] = rng.Uint64()
+	}
+	var filter joinBloom
+	filter.reset(1024)
+	filter.insertBatch(all[:1024])
+	for _, pct := range []int{0, 1, 10, 50, 100} {
+		for _, n := range sizes {
+			hashes := make([]uint64, n)
+			for i := range n {
+				if (i*37)%100 < pct {
+					hashes[i] = all[i%1024]
+				} else {
+					hashes[i] = all[1024+i%1024]
+				}
+			}
+			wantIdx := make([]uint32, n)
+			gotIdx := make([]uint32, n)
+			wantHits := joinBloomTestSelectBatchScalar(filter.blocks, filter.mask, hashes, wantIdx)
+			var pr joinProbe
+			got := filter.selectAdmitted(hashes, gotIdx, &pr)
+			if len(got) != wantHits || pr.tested != uint64(n) || pr.admitted != uint64(wantHits) {
+				t.Fatalf("pct=%d n=%d: got=%d want=%d probe=%+v", pct, n, len(got), wantHits, pr)
+			}
+			for i := range wantHits {
+				if got[i] != wantIdx[i] {
+					t.Fatalf("pct=%d n=%d pos=%d: got=%d want=%d", pct, n, i, got[i], wantIdx[i])
+				}
+			}
+		}
+	}
 }
 
 func BenchmarkJoinBloomBatch(b *testing.B) {
@@ -282,17 +325,23 @@ func BenchmarkJoinBloomBatch(b *testing.B) {
 				probeKeys[i] = keys[20000+i%12000]
 			}
 		}
-		for _, impl := range []string{"scalar", "dispatch"} {
+		for _, impl := range []string{"scalar", "dispatch", "select"} {
 			b.Run(tc.name+"/"+impl, func(b *testing.B) {
 				var pr joinProbe
+				selected := make([]uint32, n)
 				b.ReportAllocs()
-				if impl == "scalar" {
+				switch impl {
+				case "scalar":
 					for b.Loop() {
 						joinBloomTestBatchScalar(filter.blocks, filter.mask, probeKeys, admitted[:n])
 					}
-				} else {
+				case "dispatch":
 					for b.Loop() {
 						filter.admitsBatch(probeKeys, admitted[:n], &pr)
+					}
+				case "select":
+					for b.Loop() {
+						filter.selectAdmitted(probeKeys, selected, &pr)
 					}
 				}
 			})

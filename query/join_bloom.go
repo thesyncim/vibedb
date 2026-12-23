@@ -214,6 +214,23 @@ func (b *joinBloom) admitsBatch(hashes []uint64, admitted []bool, pr *joinProbe)
 	return hits
 }
 
+// selectAdmitted probes every hash in hashes, writing the ascending indices of
+// admitted keys into dst (cap(dst) >= len(hashes)), returning dst[:hits], and
+// updating pr.tested and pr.admitted once per batch.
+//
+// Zero allocations warm. The filter is read-only here.
+func (b *joinBloom) selectAdmitted(hashes []uint64, dst []uint32, pr *joinProbe) []uint32 {
+	if len(hashes) == 0 {
+		return dst[:0]
+	}
+	hits := joinBloomTestSelectBatch(b.blocks, b.mask, hashes, dst[:len(hashes)])
+	if pr != nil {
+		pr.tested += uint64(len(hashes))
+		pr.admitted += uint64(hits)
+	}
+	return dst[:hits]
+}
+
 func joinBloomInsertBatchScalar(blocks []joinBloomBlock, mask uint32, hashes []uint64) {
 	for _, hash := range hashes {
 		joinBloomInsertScalar(&blocks[uint32(hash>>32)&mask], uint32(hash))
@@ -226,6 +243,17 @@ func joinBloomTestBatchScalar(blocks []joinBloomBlock, mask uint32, hashes []uin
 		ok := joinBloomTestBlock(&blocks[uint32(hash>>32)&mask], uint32(hash))
 		admitted[i] = ok
 		if ok {
+			hits++
+		}
+	}
+	return hits
+}
+
+func joinBloomTestSelectBatchScalar(blocks []joinBloomBlock, mask uint32, hashes []uint64, dst []uint32) int {
+	hits := 0
+	for i, hash := range hashes {
+		if joinBloomTestBlock(&blocks[uint32(hash>>32)&mask], uint32(hash)) {
+			dst[hits] = uint32(i)
 			hits++
 		}
 	}
