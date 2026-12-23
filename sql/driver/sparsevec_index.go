@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/sparsevec"
 	"github.com/thesyncim/vibedb/query"
@@ -55,10 +56,37 @@ type sparseIndexEntry struct {
 	dirtyOps   int
 }
 
-type sparseRegistry struct {
-	mu      sync.RWMutex
+type sparseRegistrySnap struct {
 	byName  map[string]*sparseIndexEntry
 	byTable map[string][]*sparseIndexEntry
+}
+
+type sparseRegistry struct {
+	mu      sync.RWMutex
+	snap    atomic.Pointer[sparseRegistrySnap]
+	byName  map[string]*sparseIndexEntry
+	byTable map[string][]*sparseIndexEntry
+}
+
+func (r *sparseRegistry) publishLocked() {
+	if len(r.byName) == 0 {
+		r.snap.Store(nil)
+		return
+	}
+	byName := make(map[string]*sparseIndexEntry, len(r.byName))
+	for k, v := range r.byName {
+		byName[k] = v
+	}
+	var byTable map[string][]*sparseIndexEntry
+	if len(r.byTable) != 0 {
+		byTable = make(map[string][]*sparseIndexEntry, len(r.byTable))
+		for k, v := range r.byTable {
+			cp := make([]*sparseIndexEntry, len(v))
+			copy(cp, v)
+			byTable[k] = cp[:len(cp):len(cp)]
+		}
+	}
+	r.snap.Store(&sparseRegistrySnap{byName: byName, byTable: byTable})
 }
 
 func newSparseRegistry() *sparseRegistry {
@@ -72,9 +100,11 @@ func (r *sparseRegistry) hasIndexName(name string) bool {
 	if r == nil {
 		return false
 	}
-	r.mu.RLock()
-	_, ok := r.byName[name]
-	r.mu.RUnlock()
+	snap := r.snap.Load()
+	if snap == nil {
+		return false
+	}
+	_, ok := snap.byName[name]
 	return ok
 }
 
@@ -82,47 +112,45 @@ func (r *sparseRegistry) hasTableIndexes(tableName string) bool {
 	if r == nil {
 		return false
 	}
-	r.mu.RLock()
-	n := len(r.byTable[tableName])
-	r.mu.RUnlock()
-	return n > 0
+	snap := r.snap.Load()
+	if snap == nil {
+		return false
+	}
+	return len(snap.byTable[tableName]) > 0
 }
 
 func (r *sparseRegistry) tableEntries(tableName string) []*sparseIndexEntry {
 	if r == nil {
 		return nil
 	}
-	r.mu.RLock()
-	list := r.byTable[tableName]
-	if len(list) == 0 {
-		r.mu.RUnlock()
+	snap := r.snap.Load()
+	if snap == nil {
 		return nil
 	}
-	cp := append([]*sparseIndexEntry(nil), list...)
-	r.mu.RUnlock()
-	return cp
+	return snap.byTable[tableName]
 }
 
 func (r *sparseRegistry) lookup(tableName, colPath string) *sparseIndexEntry {
 	if r == nil {
 		return nil
 	}
-	r.mu.RLock()
-	var matched *sparseIndexEntry
-	for _, e := range r.byTable[tableName] {
+	snap := r.snap.Load()
+	if snap == nil {
+		return nil
+	}
+	for _, e := range snap.byTable[tableName] {
 		if e.meta.ColumnPath == colPath {
-			matched = e
-			break
+			return e
 		}
 	}
-	r.mu.RUnlock()
-	return matched
+	return nil
 }
 
 func (r *sparseRegistry) addEntry(e *sparseIndexEntry) {
 	r.mu.Lock()
 	r.byName[e.meta.Name] = e
 	r.byTable[e.meta.Table] = append(r.byTable[e.meta.Table], e)
+	r.publishLocked()
 	r.mu.Unlock()
 }
 
@@ -146,6 +174,7 @@ func (r *sparseRegistry) removeEntry(name string) *sparseIndexEntry {
 	} else {
 		r.byTable[e.meta.Table] = list
 	}
+	r.publishLocked()
 	return e
 }
 
