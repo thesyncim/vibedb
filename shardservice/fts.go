@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"golang.org/x/sys/cpu"
 
+	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -65,6 +67,7 @@ type ftsFlightCall struct {
 // mapping each distinct document text to its smallest DocID in ix.
 type ftsCacheEntry struct {
 	ix          *tin.Index
+	bp128       *pgfts.BP128Index
 	textToDoc   map[string]tin.DocID
 	approxBytes int64
 	lastAccess  atomic.Uint64
@@ -90,6 +93,9 @@ func estimateFTSEntryBytes(entry *ftsCacheEntry) int64 {
 	bytes := int64(ftsEntryBaseApproxBytes)
 	if entry.ix != nil {
 		bytes += int64(entry.ix.Docs()) * 32
+	}
+	if entry.bp128 != nil {
+		bytes += int64(entry.bp128.MarshalSize())
 	}
 	for text := range entry.textToDoc {
 		bytes += int64(len(text)) + 48
@@ -546,29 +552,42 @@ type ftsDocScoreEntry struct {
 	gen   uint32
 }
 
+type ftsBP128TermInfo struct {
+	hash uint64
+	idf  float64
+	tf   uint32
+}
+
 // ftsConnScratch holds per-connection reusable buffers for FTS Phase-1 stats
 // and Phase-2 global scoring. Each shardConn is single-goroutine, so no locks
 // are needed.
 type ftsConnScratch struct {
-	ss          tin.ShardStats
-	gs          tin.GlobalStats
-	encBuf      []byte
-	scoredBuf   []tin.Scored
-	rowDocIDs   []tin.DocID
-	scores      []float64
-	order       []int
-	keptBuf     []float64
-	spelledBuf  []byte
-	cellsBuf    []query.Cell
-	colsBuf     []Column
-	textsBuf    []string
-	hasTextBuf  []bool
-	docScores   []ftsDocScoreEntry
-	docScoreGen uint32
-	statsCols   [1]Column
-	statsCell   [1]Cell
-	statsRow    [1][]Cell
-	statsResp   ShardResponse
+	ss           tin.ShardStats
+	gs           tin.GlobalStats
+	encBuf       []byte
+	scoredBuf    []tin.Scored
+	rowDocIDs    []tin.DocID
+	scores       []float64
+	order        []int
+	keptBuf      []float64
+	spelledBuf   []byte
+	cellsBuf     []query.Cell
+	colsBuf      []Column
+	textsBuf     []string
+	hasTextBuf   []bool
+	docScores    []ftsDocScoreEntry
+	docScoreGen  uint32
+	bp128Query   pgfts.TSQuery
+	bp128Scratch pgfts.BP128Scratch
+	bp128Stats   pgfts.BP128ShardStats
+	bp128Hits    []pgfts.BM25Hit
+	bp128DFs     []uint64
+	bp128Terms   []ftsBP128TermInfo
+	bp128TokBuf  []int32
+	statsCols    [1]Column
+	statsCell    [1]Cell
+	statsRow     [1][]Cell
+	statsResp    ShardResponse
 }
 
 // buildFTSCacheEntry performs one paginated document scan over table, indexes
@@ -580,6 +599,8 @@ func (c *shardConn) buildFTSCacheEntry(
 	ptr vibejson.CompiledPointer,
 ) (*ftsCacheEntry, *ShardResponse) {
 	ix := tin.NewIndex()
+	bp128Builder := pgfts.NewBP128Builder(pgfts.ConfigSimple)
+	bp128Compat := true
 	textToDoc := make(map[string]tin.DocID)
 	textBytes := 0
 	var indexedBytes int64
@@ -616,6 +637,14 @@ func (c *shardConn) buildFTSCacheEntry(
 					return nil
 				}
 				ix.AddBytes(docID, byteview.Bytes(text))
+				if bp128Compat {
+					if isBP128SimpleASCII(text) {
+						bp128Builder.AddDocBytes(byteview.Bytes(text))
+					} else {
+						bp128Compat = false
+						bp128Builder = nil
+					}
+				}
 				indexedBytes += int64(len(text))
 				if trackText {
 					if _, exists := textToDoc[text]; !exists {
@@ -645,15 +674,23 @@ func (c *shardConn) buildFTSCacheEntry(
 	}
 
 	ix.Seal()
+	var bp128 *pgfts.BP128Index
+	if bp128Compat && bp128Builder != nil && docID > 0 {
+		bp128 = bp128Builder.Build()
+	}
 	if c.server != nil && c.server.ftsCache != nil {
 		c.server.ftsCache.builds.Add(1)
 	}
 	approxBytes := int64(ftsEntryBaseApproxBytes) + indexedBytes + int64(docID)*24
+	if bp128 != nil {
+		approxBytes += int64(bp128.MarshalSize())
+	}
 	if textToDoc != nil {
 		approxBytes += int64(textBytes) + int64(len(textToDoc))*48
 	}
 	return &ftsCacheEntry{
 		ix:          ix,
+		bp128:       bp128,
 		textToDoc:   textToDoc,
 		approxBytes: approxBytes,
 	}, nil
@@ -806,28 +843,39 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 						if wantK == math.MaxInt {
 							searchK = wantK
 						}
-						if scored, ok := tin.SearchShardWithGlobalStats(entry.ix, q, searchK, gs, c.fts.scoredBuf[:0]); ok {
-							c.fts.scoredBuf = scored
-							c.fts.populateScoresFromHits(scored, rowDocIDs, scores)
-							if len(scored) < searchK {
-								// All matching docs in the shard were returned.
+						if order, allMatched, handled := c.tryScoreTopKWithBP128(
+							entry, cfg.Query, searchK, wantK, rowDocIDs, resp.Rows.Column(textCol), gs, scores,
+						); handled {
+							if allMatched {
 								scoredFast = true
 							} else {
-								cutoff := scored[searchK-1].Score
-								order := c.fts.order[:0]
-								for i := range n {
-									if scores[i] > cutoff {
-										order = append(order, i)
+								return c.finishFTSOrdered(resp, cfg, scores, order)
+							}
+						}
+						if !scoredFast {
+							if scored, ok := tin.SearchShardWithGlobalStats(entry.ix, q, searchK, gs, c.fts.scoredBuf[:0]); ok {
+								c.fts.scoredBuf = scored
+								c.fts.populateScoresFromHits(scored, rowDocIDs, scores)
+								if len(scored) < searchK {
+									// All matching docs in the shard were returned.
+									scoredFast = true
+								} else {
+									cutoff := scored[searchK-1].Score
+									order := c.fts.order[:0]
+									for i := range n {
+										if scores[i] > cutoff {
+											order = append(order, i)
+										}
 									}
+									c.fts.order = order
+									if len(order) >= wantK {
+										sort.SliceStable(order, func(a, b int) bool {
+											return scores[order[a]] > scores[order[b]]
+										})
+										return c.finishFTSOrdered(resp, cfg, scores, order[:wantK])
+									}
+									clear(scores)
 								}
-								c.fts.order = order
-								if len(order) >= wantK {
-									sort.SliceStable(order, func(a, b int) bool {
-										return scores[order[a]] > scores[order[b]]
-									})
-									return c.finishFTSOrdered(resp, cfg, scores, order[:wantK])
-								}
-								clear(scores)
 							}
 						}
 					}
@@ -1636,4 +1684,468 @@ func ftsScoreDocWithGlobalStats(text []byte, q tin.Query, gs *tin.GlobalStats) f
 	}
 	sc, _ := eval(q)
 	return sc
+}
+
+const (
+	ftsBP128FNVOffset uint64 = 14695981039346656037
+	ftsBP128FNVPrime  uint64 = 1099511628211
+)
+
+// isBP128SimpleASCII reports whether s contains only ASCII bytes so
+// pgfts.ConfigSimple and tin.AnalyzerDefault produce identical tokens,
+// document lengths, and term frequencies.
+func isBP128SimpleASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func ftsIsASCIIWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func ftsFoldASCII(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func ftsIsTINQLWS(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r', '\v', '\f':
+		return true
+	}
+	return false
+}
+
+func ftsIsReservedTINQLKeyword(w string) bool {
+	switch w {
+	case "OR", "AND", "NOT", "THEN", "NEAR", "WITHIN",
+		"IN", "TO", "ENCLOSES", "ENCLOSED", "OVERLAPPING",
+		"BEFORE", "AFTER", "OF", "LEAST", "FIRST", "LAST",
+		"MIDDLE", "WORDS", "BY", "AT", "MATCHES":
+		return true
+	}
+	return false
+}
+
+// ftsTranslateTINQLToPGFTS converts a pure ASCII alphanumeric boolean TINQL
+// query (single term, explicit/implicit AND, or OR, with AND binding tighter
+// than OR) into dst with zero warm allocations. Returns ok=false for phrases,
+// negation, wildcards, boosts, parens, duplicate terms, or non-ASCII queries.
+func ftsTranslateTINQLToPGFTS(
+	dst *pgfts.TSQuery,
+	raw string,
+	termBuf *[]ftsBP128TermInfo,
+	andBuf *[]int32,
+	gs *tin.GlobalStats,
+) bool {
+	dst.Reset()
+	dst.Config = pgfts.ConfigSimple
+	terms := (*termBuf)[:0]
+	orNodes := (*andBuf)[:0]
+
+	n := len(raw)
+	i := 0
+	skipWS := func() {
+		for i < n && ftsIsTINQLWS(raw[i]) {
+			i++
+		}
+	}
+	nextWord := func() (string, bool) {
+		skipWS()
+		if i >= n {
+			return "", false
+		}
+		start := i
+		for i < n && !ftsIsTINQLWS(raw[i]) {
+			if !ftsIsASCIIWordByte(raw[i]) {
+				return "", false
+			}
+			i++
+		}
+		return raw[start:i], true
+	}
+
+	var curRoot int32 = pgfts.NoNode
+	hasAny := false
+	for {
+		// Parse one AND-conjunction (explicit AND or whitespace juxtaposition).
+		var andRoot int32 = pgfts.NoNode
+		expectTerm := true
+		for {
+			save := i
+			w, ok := nextWord()
+			if !ok {
+				if i < n {
+					// Non-word character encountered.
+					dst.Reset()
+					*termBuf = terms[:0]
+					*andBuf = orNodes[:0]
+					return false
+				}
+				if expectTerm {
+					// Trailing OR or empty input.
+					dst.Reset()
+					*termBuf = terms[:0]
+					*andBuf = orNodes[:0]
+					return false
+				}
+				break
+			}
+			if w == "OR" {
+				if expectTerm {
+					dst.Reset()
+					*termBuf = terms[:0]
+					*andBuf = orNodes[:0]
+					return false
+				}
+				i = save
+				break
+			}
+			if w == "AND" {
+				if expectTerm {
+					dst.Reset()
+					*termBuf = terms[:0]
+					*andBuf = orNodes[:0]
+					return false
+				}
+				expectTerm = true
+				continue
+			}
+			if ftsIsReservedTINQLKeyword(w) {
+				dst.Reset()
+				*termBuf = terms[:0]
+				*andBuf = orNodes[:0]
+				return false
+			}
+			lexOff := uint32(len(dst.Arena))
+			h := ftsBP128FNVOffset
+			for k := range len(w) {
+				lb := ftsFoldASCII(w[k])
+				dst.Arena = append(dst.Arena, lb)
+				h = (h ^ uint64(lb)) * ftsBP128FNVPrime
+			}
+			// Reject duplicate query terms so scoring matches tin's exact
+			// multi-term semantics without divergence.
+			for k := range terms {
+				if terms[k].hash == h {
+					dst.Reset()
+					*termBuf = terms[:0]
+					*andBuf = orNodes[:0]
+					return false
+				}
+			}
+			idf := 0.0
+			if gs != nil && gs.DocCount > 0 {
+				idf = gs.IDF(h)
+			}
+			terms = append(terms, ftsBP128TermInfo{hash: h, idf: idf})
+			nodeIdx := int32(len(dst.Nodes))
+			dst.Nodes = append(dst.Nodes, pgfts.QueryNode{
+				Op:     pgfts.OpLexeme,
+				Left:   pgfts.NoNode,
+				Right:  pgfts.NoNode,
+				LexOff: lexOff,
+				LexLen: uint32(len(w)),
+				RawOff: lexOff,
+				RawLen: uint32(len(w)),
+			})
+			if andRoot == pgfts.NoNode {
+				andRoot = nodeIdx
+			} else {
+				parent := int32(len(dst.Nodes))
+				dst.Nodes = append(dst.Nodes, pgfts.QueryNode{
+					Op:    pgfts.OpAnd,
+					Left:  andRoot,
+					Right: nodeIdx,
+				})
+				andRoot = parent
+			}
+			expectTerm = false
+			hasAny = true
+		}
+
+		if curRoot == pgfts.NoNode {
+			curRoot = andRoot
+		} else {
+			parent := int32(len(dst.Nodes))
+			dst.Nodes = append(dst.Nodes, pgfts.QueryNode{
+				Op:    pgfts.OpOr,
+				Left:  curRoot,
+				Right: andRoot,
+			})
+			curRoot = parent
+		}
+
+		w, ok := nextWord()
+		if !ok {
+			if i < n {
+				dst.Reset()
+				*termBuf = terms[:0]
+				*andBuf = orNodes[:0]
+				return false
+			}
+			break
+		}
+		if w != "OR" {
+			dst.Reset()
+			*termBuf = terms[:0]
+			*andBuf = orNodes[:0]
+			return false
+		}
+	}
+	if !hasAny || curRoot == pgfts.NoNode {
+		dst.Reset()
+		*termBuf = terms[:0]
+		*andBuf = orNodes[:0]
+		return false
+	}
+	// Reject mixed AND/OR trees since tin.SearchShardWithGlobalStats handles
+	// pure term, pure AND, and pure OR directly.
+	if len(dst.Nodes) > 1 {
+		rootOp := dst.Nodes[curRoot].Op
+		for k := range dst.Nodes {
+			op := dst.Nodes[k].Op
+			if op != pgfts.OpLexeme && op != rootOp {
+				dst.Reset()
+				*termBuf = terms[:0]
+				*andBuf = orNodes[:0]
+				return false
+			}
+		}
+	}
+	// Sort terms by hash ascending so exact float64 summation order matches tin.
+	for a := 1; a < len(terms); a++ {
+		v := terms[a]
+		b := a - 1
+		for b >= 0 && terms[b].hash > v.hash {
+			terms[b+1] = terms[b]
+			b--
+		}
+		terms[b+1] = v
+	}
+	dst.Root = curRoot
+	*termBuf = terms
+	*andBuf = orNodes[:0]
+	return true
+}
+
+// ftsScoreASCIIExactFloat64 computes exact float64 Okapi BM25 for an ASCII doc
+// against a sorted slice of pure query terms with zero allocations.
+func ftsScoreASCIIExactFloat64(text string, terms []ftsBP128TermInfo, avgDocLen float64) float64 {
+	if avgDocLen <= 0 || len(terms) == 0 {
+		return 0
+	}
+	for k := range terms {
+		terms[k].tf = 0
+	}
+	var dl uint32
+	n := len(text)
+	for i := 0; i < n; {
+		for i < n && !ftsIsASCIIWordByte(text[i]) {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		h := ftsBP128FNVOffset
+		for i < n && ftsIsASCIIWordByte(text[i]) {
+			h = (h ^ uint64(ftsFoldASCII(text[i]))) * ftsBP128FNVPrime
+			i++
+		}
+		dl++
+		lo, hi := 0, len(terms)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if terms[mid].hash < h {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < len(terms) && terms[lo].hash == h {
+			terms[lo].tf++
+		}
+	}
+	if dl == 0 {
+		return 0
+	}
+	dlf := float64(dl)
+	var sum float64
+	for k := range terms {
+		if terms[k].tf > 0 {
+			sum += ftsBM25One(terms[k].idf, avgDocLen, 1.0, float64(terms[k].tf), dlf)
+		}
+	}
+	return sum
+}
+
+// tryScoreTopKWithBP128 uses entry.bp128's Block-Max WAND index to prune
+// candidate documents to the top searchK hits and computes bit-exact float64
+// BM25 scores only for the winning rows. Returns handled=false on any
+// ineligible query, non-ASCII corpus, or tie/filter uncertainty so the caller
+// falls back cleanly to tin.SearchShardWithGlobalStats.
+func (c *shardConn) tryScoreTopKWithBP128(
+	entry *ftsCacheEntry,
+	rawQuery string,
+	searchK int,
+	wantK int,
+	rowDocIDs []tin.DocID,
+	textCells []query.Cell,
+	gs *tin.GlobalStats,
+	scores []float64,
+) (order []int, allMatched bool, handled bool) {
+	if entry == nil || entry.bp128 == nil || entry.ix == nil || entry.ix.Analyzer() != tin.AnalyzerDefault {
+		return nil, false, false
+	}
+	if gs == nil || gs.DocCount == 0 || gs.AvgDocLen <= 0 {
+		return nil, false, false
+	}
+	if !ftsTranslateTINQLToPGFTS(&c.fts.bp128Query, rawQuery, &c.fts.bp128Terms, &c.fts.bp128TokBuf, gs) {
+		return nil, false, false
+	}
+	if !entry.bp128.ShardStatsInto(&c.fts.bp128Query, &c.fts.bp128Stats) {
+		return nil, false, false
+	}
+	nTerms := len(c.fts.bp128Stats.Terms)
+	if cap(c.fts.bp128DFs) < nTerms {
+		c.fts.bp128DFs = make([]uint64, nTerms)
+	} else {
+		c.fts.bp128DFs = c.fts.bp128DFs[:nTerms]
+	}
+	for i, term := range c.fts.bp128Stats.Terms {
+		h := ftsBP128FNVOffset
+		for _, b := range term {
+			h = (h ^ uint64(b)) * ftsBP128FNVPrime
+		}
+		if df := gs.DF(h); df > 0 {
+			c.fts.bp128DFs[i] = uint64(df)
+		} else {
+			c.fts.bp128DFs[i] = 0
+		}
+	}
+	gp := pgfts.BP128GlobalParams{
+		TotalDocs: gs.DocCount,
+		AvgDocLen: gs.AvgDocLen,
+		Terms:     c.fts.bp128Stats.Terms,
+		TermDFs:   c.fts.bp128DFs,
+	}
+	hits, ok, err := entry.bp128.SearchBM25GlobalInto(&c.fts.bp128Query, searchK, &gp, c.fts.bp128Hits[:0], &c.fts.bp128Scratch)
+	c.fts.bp128Hits = hits
+	if err != nil || !ok {
+		return nil, false, false
+	}
+	if len(hits) == 0 {
+		return nil, true, true
+	}
+
+	// Score only the winning candidate rows present in resp.Rows with exact float64 BM25.
+	order = c.fts.order[:0]
+	if len(hits) <= 16 {
+		for i, docID := range rowDocIDs {
+			if docID == ftsNoDocID {
+				continue
+			}
+			for _, hit := range hits {
+				if tin.DocID(hit.DocID) == docID {
+					if s, okText := textCells[i].Text(); okText {
+						scores[i] = ftsScoreASCIIExactFloat64(s, c.fts.bp128Terms, gs.AvgDocLen)
+						order = append(order, i)
+					}
+					break
+				}
+			}
+		}
+	} else {
+		need := len(hits) * 2
+		size := 16
+		for size < need {
+			size <<= 1
+		}
+		if cap(c.fts.docScores) < size {
+			c.fts.docScores = make([]ftsDocScoreEntry, size)
+			c.fts.docScoreGen = 1
+		} else {
+			c.fts.docScores = c.fts.docScores[:size]
+			c.fts.docScoreGen++
+			if c.fts.docScoreGen == 0 {
+				clear(c.fts.docScores)
+				c.fts.docScoreGen = 1
+			}
+		}
+		table := c.fts.docScores
+		gen := c.fts.docScoreGen
+		mask := uint64(size - 1)
+		for _, hit := range hits {
+			idx := (uint64(hit.DocID) * 0x9e3779b97f4a7c15) & mask
+			for {
+				e := &table[idx]
+				if e.gen != gen || e.doc == tin.DocID(hit.DocID) {
+					e.doc = tin.DocID(hit.DocID)
+					e.score = float64(hit.Score)
+					e.gen = gen
+					break
+				}
+				idx = (idx + 1) & mask
+			}
+		}
+		for i, docID := range rowDocIDs {
+			if docID == ftsNoDocID {
+				continue
+			}
+			idx := (uint64(docID) * 0x9e3779b97f4a7c15) & mask
+			for {
+				e := &table[idx]
+				if e.gen != gen {
+					break
+				}
+				if e.doc == docID {
+					if s, okText := textCells[i].Text(); okText {
+						scores[i] = ftsScoreASCIIExactFloat64(s, c.fts.bp128Terms, gs.AvgDocLen)
+						order = append(order, i)
+					}
+					break
+				}
+				idx = (idx + 1) & mask
+			}
+		}
+	}
+
+	if len(hits) < searchK {
+		// Every matching document in the shard was visited and scored exactly.
+		c.fts.order = order
+		return nil, true, true
+	}
+
+	// Guard against float32 rounding around the searchK-th cutoff so no unvisited
+	// document could tie or beat the exact float64 wantK-th result.
+	cutoffGuard := float64(hits[searchK-1].Score)*(1.0+1e-5) + 1e-6
+	strict := 0
+	for _, rowIdx := range order {
+		if scores[rowIdx] > cutoffGuard {
+			order[strict] = rowIdx
+			strict++
+		}
+	}
+	order = order[:strict]
+	c.fts.order = order
+	if len(order) < wantK {
+		clear(scores)
+		return nil, false, false
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		if scores[a] > scores[b] {
+			return -1
+		}
+		if scores[a] < scores[b] {
+			return 1
+		}
+		return 0
+	})
+	return order[:wantK], false, true
 }
