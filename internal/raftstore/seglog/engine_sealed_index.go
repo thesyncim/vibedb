@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"slices"
 	"sort"
 )
 
@@ -13,7 +14,7 @@ type pendingRouteBlock struct {
 	groupID                   uint64
 	ordinal                   uint32
 	extentOffset, extentBytes uint64
-	payload                   []byte
+	arenaStart, arenaEnd      int
 	entries                   uint32
 }
 
@@ -85,15 +86,14 @@ func readSealedSealedMetadata(file *os.File, want SegmentMeta, capacity uint64, 
 	if err != nil || uint64(indexHeader.TotalBytes) != footer.IndexBytes || uint64(indexHeader.DataBytes) != footer.DataBytes || uint64(indexHeader.DirectoryBytes) > footer.IndexBytes-sealedIndexHeaderBytes {
 		return segmentFooter{}, sealedIndexHeader{}, nil, 0, ErrCorrupt
 	}
-	directory := make([]byte, indexHeader.DirectoryBytes)
+	top := make([]byte, sealedIndexHeaderBytes+int(indexHeader.DirectoryBytes))
+	copy(top[:sealedIndexHeaderBytes], indexHeaderBytes[:])
+	directory := top[sealedIndexHeaderBytes:]
 	if len(directory) != 0 {
 		if _, err = file.ReadAt(directory, int64(footer.IndexOffset+sealedIndexHeaderBytes)); err != nil {
 			return segmentFooter{}, sealedIndexHeader{}, nil, 0, err
 		}
 	}
-	top := make([]byte, sealedIndexHeaderBytes+len(directory))
-	copy(top, indexHeaderBytes[:])
-	copy(top[sealedIndexHeaderBytes:], directory)
 	if footer.Auth != segmentSealedMetadataMAC(key, segment, top, footer) {
 		return segmentFooter{}, sealedIndexHeader{}, nil, 0, fmt.Errorf("%w: sealed top authentication", ErrCorrupt)
 	}
@@ -271,18 +271,23 @@ func (e *Engine) marshalEngineSealedIndex(dataBytes uint64) ([]byte, int, error)
 		return nil, 0, ErrBounds
 	}
 	touched := make(map[uint64]struct{})
+	lastGroup := uint64(0)
 	for i := range e.log.events {
-		if e.log.events[i].GroupID != engineWaveGroup {
-			touched[e.log.events[i].GroupID] = struct{}{}
+		gid := e.log.events[i].GroupID
+		if gid != engineWaveGroup && gid != lastGroup {
+			touched[gid] = struct{}{}
+			lastGroup = gid
 		}
 	}
 	groups := make([]uint64, 0, len(touched))
 	for groupID := range touched {
 		groups = append(groups, groupID)
 	}
-	sort.Slice(groups, func(i, j int) bool { return groups[i] < groups[j] })
+	slices.Sort(groups)
 	runs := make([]sealedGroupRun, 0, len(groups))
 	blocks := make([]pendingRouteBlock, 0)
+	var routesScratch []routeEntry
+	var routeArena []byte
 	descriptorBase := uint64(0)
 	for _, groupID := range groups {
 		group := e.groups[groupID]
@@ -319,7 +324,10 @@ func (e *Engine) marshalEngineSealedIndex(dataBytes uint64) ([]byte, int, error)
 		if run.Last-run.First+1 != uint64(len(active)) {
 			return nil, 0, ErrCorrupt
 		}
-		routes := make([]routeEntry, len(active))
+		if cap(routesScratch) < len(active) {
+			routesScratch = make([]routeEntry, len(active))
+		}
+		routes := routesScratch[:len(active)]
 		minExtent, maxExtent := uint64(math.MaxUint64), uint64(0)
 		for i := range active {
 			location := active[i]
@@ -342,10 +350,13 @@ func (e *Engine) marshalEngineSealedIndex(dataBytes uint64) ([]byte, int, error)
 		}
 		for first := 0; first < len(routes); first += sealedDefaultBlockEntries {
 			last := min(first+sealedDefaultBlockEntries, len(routes))
-			payload, err := appendRoutePayload(nil, routes[first:last])
+			arenaStart := len(routeArena)
+			var err error
+			routeArena, err = appendRoutePayload(routeArena, routes[first:last])
 			if err != nil {
 				return nil, 0, err
 			}
+			arenaEnd := len(routeArena)
 			blockMin, blockMax := routes[first].ExtentOffset, routes[first].ExtentOffset+routes[first].ExtentBytes
 			for i := first + 1; i < last; i++ {
 				if routes[i].ExtentOffset < blockMin {
@@ -355,7 +366,7 @@ func (e *Engine) marshalEngineSealedIndex(dataBytes uint64) ([]byte, int, error)
 					blockMax = end
 				}
 			}
-			blocks = append(blocks, pendingRouteBlock{groupID: groupID, ordinal: uint32((first) / sealedDefaultBlockEntries), extentOffset: blockMin, extentBytes: blockMax - blockMin, payload: payload, entries: uint32(last - first)})
+			blocks = append(blocks, pendingRouteBlock{groupID: groupID, ordinal: uint32((first) / sealedDefaultBlockEntries), extentOffset: blockMin, extentBytes: blockMax - blockMin, arenaStart: arenaStart, arenaEnd: arenaEnd, entries: uint32(last - first)})
 			run.DescriptorCount++
 		}
 		descriptorBase += uint64(run.DescriptorCount)
@@ -366,10 +377,7 @@ func (e *Engine) marshalEngineSealedIndex(dataBytes uint64) ([]byte, int, error)
 		return nil, 0, err
 	}
 	descriptorBytes := uint64(len(blocks) * sealedRouteDescriptorBytes)
-	routeBytes := uint64(0)
-	for i := range blocks {
-		routeBytes += uint64(len(blocks[i].payload))
-	}
+	routeBytes := uint64(len(routeArena))
 	total := uint64(sealedIndexHeaderBytes+len(directory)) + descriptorBytes + routeBytes
 	if total > sealedMaxSegmentBytes || dataBytes+total+segmentFooterBytes > sealedMaxSegmentBytes {
 		return nil, 0, ErrBounds
@@ -385,14 +393,15 @@ func (e *Engine) marshalEngineSealedIndex(dataBytes uint64) ([]byte, int, error)
 	descriptorCursor, routeCursor := uint64(header.DescriptorOffset), uint64(header.RoutePayloadOffset)
 	for i := range blocks {
 		block := &blocks[i]
+		payload := routeArena[block.arenaStart:block.arenaEnd]
 		payloadOffset := dataBytes + routeCursor
-		descriptor := routeDescriptor{PayloadOffset: uint32(payloadOffset), PayloadBytes: uint32(len(block.payload)), Entries: block.entries, ExtentOffset: uint32(block.extentOffset), ExtentBytes: uint32(block.extentBytes)}
-		if _, err = marshalRouteDescriptor(index[descriptorCursor:descriptorCursor+sealedRouteDescriptorBytes], descriptor, e.authKey, e.log.state.LogID, e.log.state.ActiveID, block.groupID, block.ordinal, block.payload); err != nil {
+		descriptor := routeDescriptor{PayloadOffset: uint32(payloadOffset), PayloadBytes: uint32(len(payload)), Entries: block.entries, ExtentOffset: uint32(block.extentOffset), ExtentBytes: uint32(block.extentBytes)}
+		if _, err = marshalRouteDescriptor(index[descriptorCursor:descriptorCursor+sealedRouteDescriptorBytes], descriptor, e.authKey, e.log.state.LogID, e.log.state.ActiveID, block.groupID, block.ordinal, payload); err != nil {
 			return nil, 0, err
 		}
-		copy(index[routeCursor:], block.payload)
+		copy(index[routeCursor:], payload)
 		descriptorCursor += sealedRouteDescriptorBytes
-		routeCursor += uint64(len(block.payload))
+		routeCursor += uint64(len(payload))
 	}
 	return index, sealedIndexHeaderBytes + len(directory), nil
 }

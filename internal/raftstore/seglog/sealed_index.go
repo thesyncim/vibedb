@@ -39,8 +39,12 @@ func appendSealedDirectory(dst []byte, runs []sealedGroupRun) ([]byte, uint32, u
 		return nil, 0, 0, ErrBounds
 	}
 	start := len(dst)
-	ordinals := make(map[WaveID]uint32, len(runs))
-	states := make([]sealedRetryState, 0, len(runs))
+	var ordinals map[WaveID]uint32
+	if len(runs) > 16 {
+		ordinals = make(map[WaveID]uint32, len(runs))
+	}
+	var statesBuf [16]sealedRetryState
+	states := statesBuf[:0]
 	for i := range runs {
 		s := &runs[i].Summary
 		if s.LatestWaveID == (WaveID{}) {
@@ -52,13 +56,25 @@ func appendSealedDirectory(dst []byte, runs []sealedGroupRun) ([]byte, uint32, u
 		if s.LatestWaveDigest == ([32]byte{}) || s.LatestWaveSequence == 0 {
 			return nil, 0, 0, ErrCorrupt
 		}
-		ordinal := ordinals[s.LatestWaveID]
+		var ordinal uint32
+		if ordinals != nil {
+			ordinal = ordinals[s.LatestWaveID]
+		} else {
+			for j := range states {
+				if states[j].ID == s.LatestWaveID {
+					ordinal = uint32(j + 1)
+					break
+				}
+			}
+		}
 		if ordinal == 0 {
 			if uint64(len(states)) >= uint64(^uint32(0)) {
 				return nil, 0, 0, ErrBounds
 			}
 			ordinal = uint32(len(states) + 1)
-			ordinals[s.LatestWaveID] = ordinal
+			if ordinals != nil {
+				ordinals[s.LatestWaveID] = ordinal
+			}
 			states = append(states, sealedRetryState{ID: s.LatestWaveID, Digest: s.LatestWaveDigest, Sequence: s.LatestWaveSequence})
 		} else {
 			state := states[ordinal-1]
@@ -89,7 +105,13 @@ func decodeSealedDirectory(src []byte, header sealedIndexHeader) ([]sealedGroupR
 	if uint64(header.RetryCount) > uint64(header.RetryBytes)/49 {
 		return nil, ErrCorrupt
 	}
-	retries := make([]sealedRetryState, 0, header.RetryCount)
+	var retriesBuf [16]sealedRetryState
+	var retries []sealedRetryState
+	if header.RetryCount <= uint32(len(retriesBuf)) {
+		retries = retriesBuf[:0]
+	} else {
+		retries = make([]sealedRetryState, 0, header.RetryCount)
+	}
 	cursor := canonicalCursor{data: src[:header.RetryBytes]}
 	for range header.RetryCount {
 		id, err := cursor.take(16)
@@ -122,7 +144,13 @@ func decodeSealedDirectory(src []byte, header sealedIndexHeader) ([]sealedGroupR
 		return nil, err
 	}
 	nextOrdinal := uint32(1)
-	seen := make([]bool, len(retries))
+	var seenBuf [64]bool
+	var seen []bool
+	if len(retries) <= len(seenBuf) {
+		seen = seenBuf[:len(retries)]
+	} else {
+		seen = make([]bool, len(retries))
+	}
 	for i := range runs {
 		ordinal := runs[i].Summary.RetryOrdinal
 		if ordinal == 0 {
@@ -218,12 +246,15 @@ func sealedTopMAC(key [32]byte, logID [16]byte, segmentID, generation uint64, he
 
 func segmentSealedMetadataMAC(key [32]byte, header segmentHeader, top []byte, footer segmentFooter) [32]byte {
 	footer.Auth = [32]byte{}
-	encodedFooter := marshalSegmentFooter(footer)
+	var encodedHeader [segmentIdentityBytes]byte
+	var encodedFooter [segmentFooterBytes]byte
+	marshalSegmentHeaderInto(&encodedHeader, header)
+	marshalSegmentFooterInto(&encodedFooter, footer)
 	mac := hmac.New(sha256.New, key[:])
 	_, _ = mac.Write(sealedTopDomain)
-	_, _ = mac.Write(marshalSegmentHeader(header))
+	_, _ = mac.Write(encodedHeader[:])
 	_, _ = mac.Write(top)
-	_, _ = mac.Write(encodedFooter)
+	_, _ = mac.Write(encodedFooter[:])
 	var result [32]byte
 	_ = mac.Sum(result[:0])
 	return result
