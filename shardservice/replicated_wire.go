@@ -437,78 +437,82 @@ func EncodeReplicatedRequest(w io.Writer, request *ReplicatedRequest) error {
 	return (&FrameEncoder{}).EncodeReplicatedRequest(w, request)
 }
 
+func appendReplicatedRequestBody(e *encbuf, request *ReplicatedRequest, payload []byte) byte {
+	e.u8(uint8(request.Operation))
+	e.b = append(e.b, request.Authority.Node[:]...)
+	e.u64(request.Authority.Generation)
+	e.u64(uint64(request.Capability))
+	encodeReplicatedFence(e, request.Fence)
+	tag := byte(tagReplicatedRequest)
+	switch request.Operation {
+	case ReplicatedProbe, ReplicatedReadBarrier, ReplicatedReadBarrierStaleDemand:
+	case ReplicatedPropose, ReplicatedRowLock:
+		e.u32(uint32(len(payload)))
+	case ReplicatedMembership:
+		e.u32(0)
+		encodeReplicatedMembership(e, request.Membership)
+		tag = tagReplicatedMembershipRequest
+	case ReplicatedReadLeader, ReplicatedReadFollower:
+		e.u8(uint8(request.Relation))
+		e.u64(request.MinimumApplied)
+		e.u32(request.MaxValueBytes)
+		e.u32(uint32(len(payload)))
+	case ReplicatedReadBatchLeader:
+		e.u64(request.MinimumApplied)
+		e.u32(request.MaxValueBytes)
+		e.u32(uint32(len(payload)))
+	case ReplicatedQueryLeader:
+		e.u32(request.MaxValueBytes)
+		e.u32(uint32(len(payload)))
+	case ReplicatedTransactionRead:
+		encodeReplicatedTransactionRead(e, request.TransactionRead)
+		tag = tagReplicatedTransactionRead
+	case ReplicatedRequestLedgerRead:
+		encodeReplicatedRequestLedgerRead(e, request.RequestLedgerRead)
+		tag = tagReplicatedRequestLedgerRead
+	case ReplicatedRouteGateRead:
+		e.u64(request.MinimumApplied)
+		tag = tagReplicatedRouteGateRead
+	case ReplicatedExecutionPinRead:
+		encodeReplicatedExecutionPinRead(e, request.ExecutionPinRead)
+		tag = tagReplicatedExecutionPinRead
+	case ReplicatedExecutionPinScan:
+		encodeReplicatedExecutionPinScan(e, request.ExecutionPinScan)
+		tag = tagReplicatedExecutionPinScan
+	case ReplicatedOpenRequestScan:
+		encodeReplicatedOpenRequestScan(e, request.OpenRequestScan)
+		tag = tagReplicatedOpenRequestScan
+	}
+	return tag
+}
+
 // EncodeReplicatedRequest emits one canonical native request frame into the
 // encoder's owned arena, retaining it for the next call.
 func (f *FrameEncoder) EncodeReplicatedRequest(w io.Writer, request *ReplicatedRequest) error {
 	if w == nil || !validReplicatedRequest(request) {
 		return ErrReplicatedWire
 	}
-	payloadHint := len(request.Command) + len(request.Key) + len(request.BatchRead) + len(request.Query) + len(request.RowLock) + 16
+	payload := replicatedRequestPayload(request)
+	payloadHint := len(payload) + 16
 	if request.Operation == ReplicatedMembership {
 		payloadHint += 65
 	}
 	e := newFrameEncoder(f.arena, payloadHint)
 	defer func() { f.arena = keepFrameArena(e.b) }()
 	e.u8(replicatedWireVersion)
-	e.u8(uint8(request.Operation))
-	e.b = append(e.b, request.Authority.Node[:]...)
-	e.u64(request.Authority.Generation)
-	e.u64(uint64(request.Capability))
-	encodeReplicatedFence(&e, request.Fence)
-	switch request.Operation {
-	case ReplicatedPropose:
-		e.bytes(request.Command)
-	case ReplicatedMembership:
-		e.bytes(request.Command)
-		encodeReplicatedMembership(&e, request.Membership)
-	case ReplicatedReadLeader, ReplicatedReadFollower:
-		e.u8(uint8(request.Relation))
-		e.u64(request.MinimumApplied)
-		e.u32(request.MaxValueBytes)
-		e.bytes(request.Key)
-	case ReplicatedReadBatchLeader:
-		e.u64(request.MinimumApplied)
-		e.u32(request.MaxValueBytes)
-		e.bytes(request.BatchRead)
-	case ReplicatedQueryLeader:
-		e.u32(request.MaxValueBytes)
-		e.bytes(request.Query)
-	case ReplicatedTransactionRead:
-		encodeReplicatedTransactionRead(&e, request.TransactionRead)
-	case ReplicatedRequestLedgerRead:
-		encodeReplicatedRequestLedgerRead(&e, request.RequestLedgerRead)
-	case ReplicatedRouteGateRead:
-		e.u64(request.MinimumApplied)
-	case ReplicatedExecutionPinRead:
-		encodeReplicatedExecutionPinRead(&e, request.ExecutionPinRead)
-	case ReplicatedExecutionPinScan:
-		encodeReplicatedExecutionPinScan(&e, request.ExecutionPinScan)
-	case ReplicatedOpenRequestScan:
-		encodeReplicatedOpenRequestScan(&e, request.OpenRequestScan)
-	case ReplicatedRowLock:
-		e.bytes(request.RowLock)
+	tag := appendReplicatedRequestBody(&e, request, payload)
+	if len(payload) != 0 {
+		if len(payload) > maxFrameBody {
+			e.latchFieldTooLarge()
+		} else {
+			e.b = append(e.b, payload...)
+		}
 	}
 	if request.Continuation != nil {
 		encodeFrontendContinuation(&e, request.Continuation)
 	}
 	if e.err != nil {
 		return e.err
-	}
-	tag := byte(tagReplicatedRequest)
-	if request.Operation == ReplicatedExecutionPinScan {
-		tag = tagReplicatedExecutionPinScan
-	} else if request.Operation == ReplicatedOpenRequestScan {
-		tag = tagReplicatedOpenRequestScan
-	} else if request.Operation == ReplicatedMembership {
-		tag = tagReplicatedMembershipRequest
-	} else if request.Operation == ReplicatedTransactionRead {
-		tag = tagReplicatedTransactionRead
-	} else if request.Operation == ReplicatedRequestLedgerRead {
-		tag = tagReplicatedRequestLedgerRead
-	} else if request.Operation == ReplicatedRouteGateRead {
-		tag = tagReplicatedRouteGateRead
-	} else if request.Operation == ReplicatedExecutionPinRead {
-		tag = tagReplicatedExecutionPinRead
 	}
 	return writeEncodedFrame(w, tag, e.b)
 }
@@ -632,19 +636,7 @@ func (f *FrameEncoder) EncodeReplicatedRequestBorrowed(w io.Writer, request *Rep
 	if w == nil || !validReplicatedRequest(request) {
 		return ErrReplicatedWire
 	}
-	var payload []byte
-	switch request.Operation {
-	case ReplicatedPropose:
-		payload = request.Command
-	case ReplicatedReadLeader, ReplicatedReadFollower:
-		payload = request.Key
-	case ReplicatedReadBatchLeader:
-		payload = request.BatchRead
-	case ReplicatedQueryLeader:
-		payload = request.Query
-	case ReplicatedRowLock:
-		payload = request.RowLock
-	}
+	payload := replicatedRequestPayload(request)
 	var scratch *replicatedBorrowedScratch
 	var e encbuf
 	if len(payload) != 0 {
@@ -662,53 +654,7 @@ func (f *FrameEncoder) EncodeReplicatedRequestBorrowed(w io.Writer, request *Rep
 		}()
 	}
 	e.u8(replicatedWireVersion)
-	e.u8(uint8(request.Operation))
-	e.b = append(e.b, request.Authority.Node[:]...)
-	e.u64(request.Authority.Generation)
-	e.u64(uint64(request.Capability))
-	encodeReplicatedFence(&e, request.Fence)
-	tag := byte(tagReplicatedRequest)
-	switch request.Operation {
-	case ReplicatedProbe, ReplicatedReadBarrier, ReplicatedReadBarrierStaleDemand:
-	case ReplicatedPropose:
-		e.u32(uint32(len(payload)))
-	case ReplicatedMembership:
-		e.u32(0)
-		encodeReplicatedMembership(&e, request.Membership)
-		tag = tagReplicatedMembershipRequest
-	case ReplicatedReadLeader, ReplicatedReadFollower:
-		e.u8(uint8(request.Relation))
-		e.u64(request.MinimumApplied)
-		e.u32(request.MaxValueBytes)
-		e.u32(uint32(len(payload)))
-	case ReplicatedReadBatchLeader:
-		e.u64(request.MinimumApplied)
-		e.u32(request.MaxValueBytes)
-		e.u32(uint32(len(payload)))
-	case ReplicatedQueryLeader:
-		e.u32(request.MaxValueBytes)
-		e.u32(uint32(len(payload)))
-	case ReplicatedTransactionRead:
-		encodeReplicatedTransactionRead(&e, request.TransactionRead)
-		tag = tagReplicatedTransactionRead
-	case ReplicatedRequestLedgerRead:
-		encodeReplicatedRequestLedgerRead(&e, request.RequestLedgerRead)
-		tag = tagReplicatedRequestLedgerRead
-	case ReplicatedRouteGateRead:
-		e.u64(request.MinimumApplied)
-		tag = tagReplicatedRouteGateRead
-	case ReplicatedExecutionPinRead:
-		encodeReplicatedExecutionPinRead(&e, request.ExecutionPinRead)
-		tag = tagReplicatedExecutionPinRead
-	case ReplicatedExecutionPinScan:
-		encodeReplicatedExecutionPinScan(&e, request.ExecutionPinScan)
-		tag = tagReplicatedExecutionPinScan
-	case ReplicatedOpenRequestScan:
-		encodeReplicatedOpenRequestScan(&e, request.OpenRequestScan)
-		tag = tagReplicatedOpenRequestScan
-	case ReplicatedRowLock:
-		e.u32(uint32(len(payload)))
-	}
+	tag := appendReplicatedRequestBody(&e, request, payload)
 	var continuation encbuf
 	if request.Continuation != nil {
 		encodeFrontendContinuation(&continuation, request.Continuation)
@@ -852,14 +798,6 @@ func DecodeReplicatedRequest(r io.Reader) (*ReplicatedRequest, error) {
 	// while scratch (*bufPtr) was untouched and can be returned immediately.
 	replicatedReadScratchPool.Put(bufPtr)
 	return request, nil
-}
-
-func decodeReplicatedRequest(
-	r io.Reader,
-	budget *replicatedFrameByteBudget,
-) (*ReplicatedRequest, int64, error) {
-	request, _, _, charged, err := decodeReplicatedRequestInto(r, budget, nil, false)
-	return request, charged, err
 }
 
 // decodeReplicatedRequestInto reads and decodes one native request, reusing

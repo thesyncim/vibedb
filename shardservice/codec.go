@@ -2431,10 +2431,6 @@ func (ws *ResponseDecodeWorkspace) Reset() {
 	}
 }
 
-func decodeResponseBody(body []byte) (*ShardResponse, error) {
-	return decodeResponseBodyInto(body, nil, replyLimits(0, maxFrameBody))
-}
-
 func decodeResponseBodyInto(body []byte, ws *ResponseDecodeWorkspace, bounds resultBounds) (*ShardResponse, error) {
 	var err error
 	d := deccur{b: body}
