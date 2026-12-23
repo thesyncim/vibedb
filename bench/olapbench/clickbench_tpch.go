@@ -671,6 +671,9 @@ type OLAPRunner struct {
 	SelKeys   []int64
 	SelVals   []int64
 	SelRowIDs []uint32
+	AuxKeysA  []int64
+	AuxKeysB  []int64
+	AuxRowIDs []uint32
 	Ones      []int64
 	GroupSum  []int64
 	GroupCnt  []uint64
@@ -792,9 +795,9 @@ func (r *OLAPRunner) RunTPCHQ3(ds *TPCHDataSet) (QueryResult, error) {
 			custKeys = append(custKeys, ds.CustKey[i])
 		}
 	}
-	// Filter orders o_orderdate < cutoff.
-	ordCust := make([]int64, 0, len(ds.OrdKey)/2)
-	ordRowID := make([]uint32, 0, len(ds.OrdKey)/2)
+	// Filter orders o_orderdate < cutoff (reuse runner scratch for 0 allocs warm).
+	ordCust := r.AuxKeysA[:0]
+	ordRowID := r.AuxRowIDs[:0]
 	for i, d := range ds.OrdDate {
 		if d < cutoff {
 			ordCust = append(ordCust, ds.OrdCustKey[i])
@@ -805,14 +808,19 @@ func (r *OLAPRunner) RunTPCHQ3(ds *TPCHDataSet) (QueryResult, error) {
 	if err != nil {
 		return QueryResult{}, err
 	}
-	qualOrdKeys := make([]int64, len(j1.Right))
+	qualOrdKeys := r.AuxKeysB[:0]
+	if cap(qualOrdKeys) < len(j1.Right) {
+		qualOrdKeys = make([]int64, len(j1.Right))
+	} else {
+		qualOrdKeys = qualOrdKeys[:len(j1.Right)]
+	}
 	for i, oi := range j1.Right {
 		qualOrdKeys[i] = ds.OrdKey[oi]
 	}
 
 	// Filter lineitem l_shipdate > cutoff.
-	lineOrd := make([]int64, 0, len(ds.LinePK)/2)
-	lineRowID := make([]uint32, 0, len(ds.LinePK)/2)
+	lineOrd := r.SelVals[:0]
+	lineRowID := r.SelRowIDs[:0]
 	for i, d := range ds.LineShipDate {
 		if d > cutoff {
 			lineOrd = append(lineOrd, ds.LineOrderKey[i])
@@ -823,8 +831,18 @@ func (r *OLAPRunner) RunTPCHQ3(ds *TPCHDataSet) (QueryResult, error) {
 	if err != nil {
 		return QueryResult{}, err
 	}
-	aggKeys := make([]int64, len(j2.Right))
-	aggVals := make([]int64, len(j2.Right))
+	aggKeys := ordCust[:0]
+	if cap(aggKeys) < len(j2.Right) {
+		aggKeys = make([]int64, len(j2.Right))
+	} else {
+		aggKeys = aggKeys[:len(j2.Right)]
+	}
+	aggVals := qualOrdKeys[:0]
+	if cap(aggVals) < len(j2.Right) {
+		aggVals = make([]int64, len(j2.Right))
+	} else {
+		aggVals = aggVals[:len(j2.Right)]
+	}
 	for i, li := range j2.Right {
 		aggKeys[i] = ds.LineOrderKey[li]
 		aggVals[i] = ds.LineExtPriceCents[li] * (100 - ds.LineDiscPct[li])
@@ -838,22 +856,22 @@ func (r *OLAPRunner) RunTPCHQ3(ds *TPCHDataSet) (QueryResult, error) {
 		rev  int64
 		date int64
 	}
-	top := make([]q3Row, len(groups))
-	for i, g := range groups {
-		top[i] = q3Row{okey: g.Key, rev: g.Sum, date: ds.OrdDate[g.Key-1]}
-	}
-	slices.SortFunc(top, func(a, b q3Row) int {
+	var topBuf [10]q3Row
+	top := topBuf[:0]
+	betterQ3 := func(a, b q3Row) bool {
 		if a.rev != b.rev {
-			return cmp.Compare(b.rev, a.rev)
+			return a.rev > b.rev
 		}
 		if a.date != b.date {
-			return cmp.Compare(a.date, b.date)
+			return a.date < b.date
 		}
-		return cmp.Compare(a.okey, b.okey)
-	})
-	if len(top) > 10 {
-		top = top[:10]
+		return a.okey < b.okey
 	}
+	for _, g := range groups {
+		top, _ = query.TopKPush(top, 10, q3Row{okey: g.Key, rev: g.Sum, date: ds.OrdDate[g.Key-1]}, betterQ3)
+	}
+	var outBuf [10]q3Row
+	top = query.TopKDrainInto(outBuf[:0], top, betterQ3)
 	h := fnvInit()
 	for _, row := range top {
 		h = fnvMixU64(h, uint64(row.okey))
@@ -861,6 +879,11 @@ func (r *OLAPRunner) RunTPCHQ3(ds *TPCHDataSet) (QueryResult, error) {
 		h = fnvMixU64(h, uint64(row.date))
 	}
 	r.SelKeys = custKeys
+	r.SelVals = lineOrd
+	r.SelRowIDs = lineRowID
+	r.AuxKeysA = aggKeys
+	r.AuxKeysB = aggVals
+	r.AuxRowIDs = ordRowID
 	return QueryResult{Name: "TPCH-Q3", Rows: len(top), Checksum: h}, nil
 }
 
@@ -913,9 +936,9 @@ func (r *OLAPRunner) RunTPCHQ6(ds *TPCHDataSet) (QueryResult, error) {
 
 // RunTPCHQ9: Product Type Profit Measure using HyperExecJoin + HyperExecAgg.
 func (r *OLAPRunner) RunTPCHQ9(ds *TPCHDataSet) (QueryResult, error) {
-	// Filter green parts via color_match == 1.
-	lOrd := make([]int64, 0, len(ds.LinePK)/16)
-	lRow := make([]uint32, 0, len(ds.LinePK)/16)
+	// Filter green parts via color_match == 1 (reuse runner scratch).
+	lOrd := r.SelKeys[:0]
+	lRow := r.SelRowIDs[:0]
 	for i, c := range ds.LineColorMatch {
 		if c == 1 {
 			lOrd = append(lOrd, ds.LineOrderKey[i])
@@ -926,8 +949,18 @@ func (r *OLAPRunner) RunTPCHQ9(ds *TPCHDataSet) (QueryResult, error) {
 	if err != nil {
 		return QueryResult{}, err
 	}
-	aggKeys := make([]int64, len(j.Right))
-	aggVals := make([]int64, len(j.Right))
+	aggKeys := r.AuxKeysA[:0]
+	if cap(aggKeys) < len(j.Right) {
+		aggKeys = make([]int64, len(j.Right))
+	} else {
+		aggKeys = aggKeys[:len(j.Right)]
+	}
+	aggVals := r.AuxKeysB[:0]
+	if cap(aggVals) < len(j.Right) {
+		aggVals = make([]int64, len(j.Right))
+	} else {
+		aggVals = aggVals[:len(j.Right)]
+	}
 	for i, li := range j.Right {
 		oi := j.Left[i]
 		year := ds.OrdDate[oi] / 10000
@@ -945,6 +978,10 @@ func (r *OLAPRunner) RunTPCHQ9(ds *TPCHDataSet) (QueryResult, error) {
 		h = fnvMixU64(h, uint64(g.Sum))
 		h = fnvMixU64(h, g.Count)
 	}
+	r.SelKeys = lOrd
+	r.SelRowIDs = lRow
+	r.AuxKeysA = aggKeys
+	r.AuxKeysB = aggVals
 	return QueryResult{Name: "TPCH-Q9", Rows: len(groups), Checksum: h}, nil
 }
 
@@ -955,14 +992,6 @@ func (r *OLAPRunner) RunTPCHQ18(ds *TPCHDataSet) (QueryResult, error) {
 		return QueryResult{}, err
 	}
 	thresh := ds.Cfg.Q18Threshold
-	qualOrders := make([]int64, 0, len(groups)/8)
-	qualSumQty := make([]int64, 0, len(groups)/8)
-	for _, g := range groups {
-		if g.Sum > thresh {
-			qualOrders = append(qualOrders, g.Key)
-			qualSumQty = append(qualSumQty, g.Sum)
-		}
-	}
 	type q18Row struct {
 		okey  int64
 		ckey  int64
@@ -970,29 +999,32 @@ func (r *OLAPRunner) RunTPCHQ18(ds *TPCHDataSet) (QueryResult, error) {
 		total int64
 		sumQ  int64
 	}
-	out := make([]q18Row, len(qualOrders))
-	for i, okey := range qualOrders {
-		oi := okey - 1
-		out[i] = q18Row{
-			okey:  okey,
+	var topBuf [10]q18Row
+	top := topBuf[:0]
+	betterQ18 := func(a, b q18Row) bool {
+		if a.total != b.total {
+			return a.total > b.total
+		}
+		if a.odate != b.odate {
+			return a.odate < b.odate
+		}
+		return a.okey < b.okey
+	}
+	for _, g := range groups {
+		if g.Sum <= thresh {
+			continue
+		}
+		oi := g.Key - 1
+		top, _ = query.TopKPush(top, 10, q18Row{
+			okey:  g.Key,
 			ckey:  ds.OrdCustKey[oi],
 			odate: ds.OrdDate[oi],
 			total: ds.OrdTotalCents[oi],
-			sumQ:  qualSumQty[i],
-		}
+			sumQ:  g.Sum,
+		}, betterQ18)
 	}
-	slices.SortFunc(out, func(a, b q18Row) int {
-		if a.total != b.total {
-			return cmp.Compare(b.total, a.total)
-		}
-		if a.odate != b.odate {
-			return cmp.Compare(a.odate, b.odate)
-		}
-		return cmp.Compare(a.okey, b.okey)
-	})
-	if len(out) > 10 {
-		out = out[:10]
-	}
+	var outBuf [10]q18Row
+	out := query.TopKDrainInto(outBuf[:0], top, betterQ18)
 	h := fnvInit()
 	for _, row := range out {
 		h = fnvMixU64(h, uint64(row.okey))
@@ -1203,22 +1235,27 @@ func (r *OLAPRunner) RunHitsQ18(ds *HitsDataSet) (QueryResult, error) {
 	if err != nil {
 		return QueryResult{}, err
 	}
-	slices.SortFunc(groups, func(a, b query.HyperAggGroup) int {
+	// Bounded Top-10 min-heap replaces full O(G log G) sort over 100k+ groups.
+	var topBuf [10]query.HyperAggGroup
+	top := topBuf[:0]
+	betterQ18CB := func(a, b query.HyperAggGroup) bool {
 		if a.Count != b.Count {
-			return cmp.Compare(b.Count, a.Count)
+			return a.Count > b.Count
 		}
-		return cmp.Compare(a.Key, b.Key)
-	})
-	if len(groups) > 10 {
-		groups = groups[:10]
+		return a.Key < b.Key
 	}
-	h := fnvInit()
 	for _, g := range groups {
+		top, _ = query.TopKPush(top, 10, g, betterQ18CB)
+	}
+	var outBuf [10]query.HyperAggGroup
+	out := query.TopKDrainInto(outBuf[:0], top, betterQ18CB)
+	h := fnvInit()
+	for _, g := range out {
 		h = fnvMixU64(h, uint64(g.Key))
 		h = fnvMixU64(h, g.Count)
 	}
 	r.SelKeys = composite
-	return QueryResult{Name: "CB-Q18", Rows: len(groups), Checksum: h}, nil
+	return QueryResult{Name: "CB-Q18", Rows: len(out), Checksum: h}, nil
 }
 
 // RunHitsQ23: Top-10 EventTime WHERE SearchPhrase <> ” AND Title LIKE '%google%' (FusedVecVM FilterAndTopKI64).

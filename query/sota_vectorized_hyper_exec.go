@@ -831,6 +831,7 @@ func (t *hyperAggTable) aggregate(keys []int64, vals []int64, seed uint64) {
 
 	ctrls := t.ctrls
 	slots := t.slots
+	groups := t.groups
 	gMask := t.groupMask
 
 	for i, k := range keys {
@@ -842,11 +843,12 @@ func (t *hyperAggTable) aggregate(keys []int64, vals []int64, seed uint64) {
 		for {
 			cw := ctrls[g]
 			m := hyperMatchTag8(cw, tag)
+			slotBase := int(g * hyperGroupWidth)
 			for m != 0 {
 				lane := bits.TrailingZeros64(m) >> 3
 				m &= m - 1
-				idx := slots[int(g*hyperGroupWidth)+lane]
-				grp := &t.groups[idx-1]
+				idx := slots[slotBase+lane]
+				grp := &groups[idx-1]
 				if grp.Key == k {
 					grp.Count++
 					grp.Sum += v
@@ -860,10 +862,12 @@ func (t *hyperAggTable) aggregate(keys []int64, vals []int64, seed uint64) {
 				}
 			}
 			if emp := cw & hyperCtrlEmpty; emp != 0 {
-				if len(t.groups) >= t.limit {
+				if len(groups) >= t.limit {
+					t.groups = groups
 					t.grow(seed)
 					ctrls = t.ctrls
 					slots = t.slots
+					groups = t.groups
 					gMask = t.groupMask
 					g = h & gMask
 					continue
@@ -871,21 +875,22 @@ func (t *hyperAggTable) aggregate(keys []int64, vals []int64, seed uint64) {
 				lane := bits.TrailingZeros64(emp) >> 3
 				shift := uint(lane * 8)
 				ctrls[g] = (cw &^ (uint64(0xff) << shift)) | (uint64(tag) << shift)
-				newIdx := len(t.groups)
-				t.groups = append(t.groups, HyperAggGroup{
+				newIdx := len(groups)
+				groups = append(groups, HyperAggGroup{
 					Key:   k,
 					Sum:   v,
 					Min:   v,
 					Max:   v,
 					Count: 1,
 				})
-				slots[int(g*hyperGroupWidth)+lane] = uint32(newIdx + 1)
+				slots[slotBase+lane] = uint32(newIdx + 1)
 				goto nextRow
 			}
 			g = (g + 1) & gMask
 		}
 	nextRow:
 	}
+	t.groups = groups
 }
 
 type hyperAggSpan struct {
@@ -992,8 +997,7 @@ func HyperExecAgg(
 		arena.LastRadixBits = 0
 		arena.LastWorkers = 1
 		arena.directTbl.aggregate(keys, vals, seed)
-		arena.Groups = hyperGrowSlice(arena.Groups, len(arena.directTbl.groups))
-		copy(arena.Groups, arena.directTbl.groups)
+		arena.Groups = arena.directTbl.groups
 		return arena.Groups, nil
 	}
 

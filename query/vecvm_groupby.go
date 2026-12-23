@@ -428,7 +428,27 @@ func vecDictEqAndGroupSumU32(
 		maxCode = uint32(maxUsed - 1)
 	}
 	if noFilter && gnulls == nil && vnulls == nil {
-		for i := range n {
+		if n > 0 {
+			_ = gcol[n-1]
+			_ = vcol[n-1]
+		}
+		i := 0
+		for ; i+4 <= n; i += 4 {
+			g0, g1, g2, g3 := gcol[i], gcol[i+1], gcol[i+2], gcol[i+3]
+			if (g0 | g1 | g2 | g3) >= gcap {
+				return maxUsed, ErrVecVMGroupDomainExceeded
+			}
+			maxCode = max(maxCode, g0, g1, g2, g3)
+			groupSums[g0] += vcol[i]
+			groupCounts[g0]++
+			groupSums[g1] += vcol[i+1]
+			groupCounts[g1]++
+			groupSums[g2] += vcol[i+2]
+			groupCounts[g2]++
+			groupSums[g3] += vcol[i+3]
+			groupCounts[g3]++
+		}
+		for ; i < n; i++ {
 			g := gcol[i]
 			if g >= gcap {
 				return maxUsed, ErrVecVMGroupDomainExceeded
