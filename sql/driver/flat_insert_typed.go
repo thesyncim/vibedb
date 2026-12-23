@@ -5,6 +5,7 @@ import (
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
+	vibejsonsimd "github.com/thesyncim/vibejson/simd"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibejson/x/scanner"
 )
@@ -179,9 +180,10 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 	if cc == nil || cc.triggers {
 		return
 	}
-	// Reject non-integer typed columns (dates, timestamps, UUIDs, bytea, vectors).
+	// Reject typed columns other than integers and timestamps (dates, times, intervals, UUIDs, bytea, vectors).
 	for i := range cc.typed {
-		if cc.typed[i].kind < typedInt2 {
+		k := cc.typed[i].kind
+		if k < typedInt2 && k != typedTimestamp && k != typedTimestampTZ {
 			return
 		}
 	}
@@ -382,6 +384,12 @@ func appendFlatTypedValue(dst []byte, op *sqlast.Operand, args []any, f *flatIns
 		}
 		return append(dst, "false"...), true
 	case sqlast.OperandString:
+		if f.typedKind == typedTimestamp || f.typedKind == typedTimestampTZ {
+			if f.hasSchema && f.schemaTypes&store.SchemaString == 0 {
+				return dst, false
+			}
+			return appendFlatCanonicalTimestamp(dst, byteview.Bytes(op.Text), f.typedKind == typedTimestampTZ)
+		}
 		if op.Text == "null" || f.typedKind != typedNone {
 			return dst, false
 		}
@@ -425,62 +433,110 @@ func appendFlatTypedValue(dst []byte, op *sqlast.Operand, args []any, f *flatIns
 				return append(dst, "true"...), true
 			}
 			return append(dst, "false"...), true
+		case *bool:
+			if v == nil || (f.hasSchema && f.schemaTypes&store.SchemaBool == 0) {
+				return dst, false
+			}
+			if *v {
+				return append(dst, "true"...), true
+			}
+			return append(dst, "false"...), true
 		case int:
-			if !typedIntFits(f.typedKind, int64(v)) {
-				return dst, false
-			}
-			if f.hasSchema && f.schemaTypes&(store.SchemaNumber|store.SchemaInteger) == 0 {
-				return dst, false
-			}
-			return strconv.AppendInt(dst, int64(v), 10), true
+			return appendFlatInt(dst, int64(v), f)
 		case int64:
-			if !typedIntFits(f.typedKind, v) {
+			return appendFlatInt(dst, v, f)
+		case *int64:
+			if v == nil {
 				return dst, false
 			}
-			if f.hasSchema && f.schemaTypes&(store.SchemaNumber|store.SchemaInteger) == 0 {
-				return dst, false
-			}
-			return strconv.AppendInt(dst, v, 10), true
+			return appendFlatInt(dst, *v, f)
 		case int32:
-			if !typedIntFits(f.typedKind, int64(v)) {
-				return dst, false
-			}
-			if f.hasSchema && f.schemaTypes&(store.SchemaNumber|store.SchemaInteger) == 0 {
-				return dst, false
-			}
-			return strconv.AppendInt(dst, int64(v), 10), true
+			return appendFlatInt(dst, int64(v), f)
 		case int16:
-			if !typedIntFits(f.typedKind, int64(v)) {
-				return dst, false
-			}
-			if f.hasSchema && f.schemaTypes&(store.SchemaNumber|store.SchemaInteger) == 0 {
-				return dst, false
-			}
-			return strconv.AppendInt(dst, int64(v), 10), true
+			return appendFlatInt(dst, int64(v), f)
 		case int8:
-			if !typedIntFits(f.typedKind, int64(v)) {
+			return appendFlatInt(dst, int64(v), f)
+		case float64:
+			return appendFlatFloat(dst, v, f)
+		case float32:
+			return appendFlatFloat(dst, float64(v), f)
+		case *float64:
+			if v == nil {
 				return dst, false
 			}
-			if f.hasSchema && f.schemaTypes&(store.SchemaNumber|store.SchemaInteger) == 0 {
-				return dst, false
-			}
-			return strconv.AppendInt(dst, int64(v), 10), true
+			return appendFlatFloat(dst, *v, f)
 		case string:
-			if f.typedKind != typedNone {
+			return appendFlatString(dst, v, f)
+		case *string:
+			if v == nil {
 				return dst, false
 			}
-			if f.hasSchema && f.schemaTypes&store.SchemaString == 0 {
-				return dst, false
-			}
-			if !isCleanJSONString(v) {
-				return dst, false
-			}
-			dst = append(dst, '"')
-			dst = append(dst, v...)
-			return append(dst, '"'), true
+			return appendFlatString(dst, *v, f)
 		}
 	}
 	return dst, false
+}
+
+func appendFlatInt(dst []byte, v int64, f *flatInsertField) ([]byte, bool) {
+	if f.typedKind == typedTimestamp || f.typedKind == typedTimestampTZ {
+		return dst, false
+	}
+	if !typedIntFits(f.typedKind, v) {
+		return dst, false
+	}
+	if f.hasSchema && f.schemaTypes&(store.SchemaNumber|store.SchemaInteger) == 0 {
+		return dst, false
+	}
+	return strconv.AppendInt(dst, v, 10), true
+}
+
+func appendFlatFloat(dst []byte, v float64, f *flatInsertField) ([]byte, bool) {
+	if f.typedKind != typedNone {
+		return dst, false
+	}
+	if f.hasSchema && f.schemaTypes&store.SchemaNumber == 0 {
+		return dst, false
+	}
+	out, ok := vibejsonsimd.AppendFloat64(dst, v)
+	if !ok {
+		return dst, false
+	}
+	return out, true
+}
+
+func appendFlatString(dst []byte, v string, f *flatInsertField) ([]byte, bool) {
+	if f.typedKind == typedTimestamp || f.typedKind == typedTimestampTZ {
+		if f.hasSchema && f.schemaTypes&store.SchemaString == 0 {
+			return dst, false
+		}
+		return appendFlatCanonicalTimestamp(dst, byteview.Bytes(v), f.typedKind == typedTimestampTZ)
+	}
+	if f.typedKind != typedNone {
+		return dst, false
+	}
+	if f.hasSchema && f.schemaTypes&store.SchemaString == 0 {
+		return dst, false
+	}
+	if !isCleanJSONString(v) {
+		return dst, false
+	}
+	dst = append(dst, '"')
+	dst = append(dst, v...)
+	return append(dst, '"'), true
+}
+
+func appendFlatCanonicalTimestamp(dst, raw []byte, withTZ bool) ([]byte, bool) {
+	start := len(dst)
+	dst = append(dst, '"')
+	if sqlast.IsCanonicalTimestamptzASCII(raw) {
+		dst = append(dst, raw...)
+		return append(dst, '"'), true
+	}
+	out, ok := parseFastCanonicalTimestamp(dst, raw, withTZ)
+	if !ok {
+		return dst[:start], false
+	}
+	return append(out, '"'), true
 }
 
 func typedIntFits(kind typedColumnKind, v int64) bool {

@@ -30,14 +30,49 @@ type valuesInsert struct {
 	// memory is the memory table the rows go to. It numbers its rows when it
 	// has no primary key.
 	memory *tempTable
+	// flatPlan caches the single-pass direct encoding/validation plan for fixed-schema VALUES inserts.
+	flatPlan FlatInsertPlan
 }
 
 func (f *valuesInsert) row(row *sqlast.InsertRow) ([]byte, string, error) {
+	if doc, ok, err := f.tryDirectFlatRow(row); ok {
+		if err != nil {
+			return nil, "", err
+		}
+		if err := f.rows.checkConstraints(doc); err != nil {
+			return nil, "", f.refuse(doc, err)
+		}
+		key, err := f.key(doc)
+		if err != nil {
+			return nil, "", f.refuse(doc, err)
+		}
+		return doc, key, nil
+	}
 	doc, err := f.encode(row)
 	if err != nil {
 		return nil, "", err
 	}
 	return f.complete(doc)
+}
+
+func (f *valuesInsert) tryDirectFlatRow(row *sqlast.InsertRow) ([]byte, bool, error) {
+	if f.documents == nil || f.insert == nil || len(f.insert.Columns) == 0 ||
+		row == nil || len(row.Exprs) != 0 || f.rows.triggers || f.rows.meta == nil {
+		return nil, false, nil
+	}
+	enc := FlatInsertEncoder{insert: f.insert}
+	if !f.flatPlan.compiled {
+		enc.compileDirectPlan(&f.flatPlan, f.rows.meta, f.rows.schema)
+	}
+	if !f.flatPlan.ok {
+		return nil, false, nil
+	}
+	arena, doc, ok := enc.encodePreparedFlat(*f.documents, &f.flatPlan, row, f.args, f.rows.meta, f.rows.schema, f.rows.maxBytes)
+	if !ok {
+		return nil, false, nil
+	}
+	*f.documents = arena
+	return doc, true, nil
 }
 
 // complete applies the table's rules to an encoded row and derives its key.
