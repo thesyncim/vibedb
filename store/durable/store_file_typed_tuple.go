@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 const (
@@ -60,6 +62,7 @@ type TypedTupleSchema struct {
 	varCount    int
 	varOffStart int
 	varDataOff  int
+	stripe      *storeio.VRT1Schema
 }
 
 // TypedValue carries one column value for zero-JSON VRT1 encode/decode.
@@ -98,6 +101,7 @@ func CompileTypedTupleSchema(specs []TypedColumnSpec) (*TypedTupleSchema, error)
 	}
 	cols := make([]typedColumnLayout, len(specs))
 	names := make([]string, len(specs))
+	stripeSpecs := make([]storeio.VRT1ColumnSpec, len(specs))
 	var fixedBytes uint32
 	varCount := 0
 	for i, spec := range specs {
@@ -106,6 +110,7 @@ func CompileTypedTupleSchema(specs []TypedColumnSpec) (*TypedTupleSchema, error)
 			return nil, fmt.Errorf("%w: column %d has invalid kind %d", ErrTypedTupleSchema, i, spec.Kind)
 		}
 		names[i] = spec.Name
+		stripeSpecs[i] = storeio.VRT1ColumnSpec{Name: spec.Name, Kind: storeio.VRT1ColumnKind(spec.Kind)}
 		if spec.Kind == TypedColText {
 			cols[i] = typedColumnLayout{kind: spec.Kind, offset: uint32(varCount)}
 			varCount++
@@ -113,6 +118,10 @@ func CompileTypedTupleSchema(specs []TypedColumnSpec) (*TypedTupleSchema, error)
 		}
 		cols[i] = typedColumnLayout{kind: spec.Kind, offset: fixedBytes, size: width}
 		fixedBytes += width
+	}
+	stripeSchema, err := storeio.CompileVRT1Schema(stripeSpecs)
+	if err != nil {
+		return nil, err
 	}
 	bitmapBytes := (len(specs) + 7) / 8
 	fixedStart := typedTupleHeaderBytes + bitmapBytes
@@ -127,6 +136,7 @@ func CompileTypedTupleSchema(specs []TypedColumnSpec) (*TypedTupleSchema, error)
 		varCount:    varCount,
 		varOffStart: varOffStart,
 		varDataOff:  varDataOff,
+		stripe:      stripeSchema,
 	}, nil
 }
 
@@ -478,4 +488,180 @@ func ReadTypedText(schema *TypedTupleSchema, src []byte, col int) ([]byte, bool,
 		return nil, false, fmt.Errorf("%w: invalid text offset at col %d", ErrTypedTupleCorrupt, col)
 	}
 	return src[schema.varDataOff+int(prev) : schema.varDataOff+int(end)], false, nil
+}
+
+// StripeSchema returns the compiled internal/storeio VRS1 schema backing s.
+func (s *TypedTupleSchema) StripeSchema() *storeio.VRT1Schema {
+	if s == nil {
+		return nil
+	}
+	return s.stripe
+}
+
+// TypedTupleStripeScratch owns reusable column-transpose and codec buffers so
+// bridging a batch of VRT1 tuples into a compressed VRS1 columnar stripe
+// allocates zero bytes warm.
+type TypedTupleStripeScratch struct {
+	inputs []storeio.VRT1ColumnInput
+	nulls  [][]byte
+	ints   [][]int64
+	floats [][]float64
+	bools  [][]bool
+	texts  [][][]byte
+	uuids  [][][16]byte
+	stripe storeio.VRT1StripeScratch
+}
+
+func (sc *TypedTupleStripeScratch) ensure(schema *TypedTupleSchema, rows int) {
+	ncols := len(schema.cols)
+	if cap(sc.inputs) < ncols {
+		sc.inputs = make([]storeio.VRT1ColumnInput, ncols)
+		sc.nulls = make([][]byte, ncols)
+		sc.ints = make([][]int64, ncols)
+		sc.floats = make([][]float64, ncols)
+		sc.bools = make([][]bool, ncols)
+		sc.texts = make([][][]byte, ncols)
+		sc.uuids = make([][][16]byte, ncols)
+	} else {
+		sc.inputs = sc.inputs[:ncols]
+		sc.nulls = sc.nulls[:ncols]
+		sc.ints = sc.ints[:ncols]
+		sc.floats = sc.floats[:ncols]
+		sc.bools = sc.bools[:ncols]
+		sc.texts = sc.texts[:ncols]
+		sc.uuids = sc.uuids[:ncols]
+	}
+	nb := (rows + 7) / 8
+	for i, c := range schema.cols {
+		if cap(sc.nulls[i]) < nb {
+			sc.nulls[i] = make([]byte, nb)
+		} else {
+			sc.nulls[i] = sc.nulls[i][:nb]
+			clear(sc.nulls[i])
+		}
+		switch c.kind {
+		case TypedColInt64, TypedColTimestamp:
+			if cap(sc.ints[i]) < rows {
+				sc.ints[i] = make([]int64, rows)
+			} else {
+				sc.ints[i] = sc.ints[i][:rows]
+			}
+			sc.inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColumnKind(c.kind), Nulls: sc.nulls[i], Ints: sc.ints[i]}
+		case TypedColFloat64:
+			if cap(sc.floats[i]) < rows {
+				sc.floats[i] = make([]float64, rows)
+			} else {
+				sc.floats[i] = sc.floats[i][:rows]
+			}
+			sc.inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColFloat64, Nulls: sc.nulls[i], Floats: sc.floats[i]}
+		case TypedColBool:
+			if cap(sc.bools[i]) < rows {
+				sc.bools[i] = make([]bool, rows)
+			} else {
+				sc.bools[i] = sc.bools[i][:rows]
+			}
+			sc.inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColBool, Nulls: sc.nulls[i], Bools: sc.bools[i]}
+		case TypedColText:
+			if cap(sc.texts[i]) < rows {
+				sc.texts[i] = make([][]byte, rows)
+			} else {
+				sc.texts[i] = sc.texts[i][:rows]
+			}
+			sc.inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColText, Nulls: sc.nulls[i], Texts: sc.texts[i]}
+		case TypedColUUID:
+			if cap(sc.uuids[i]) < rows {
+				sc.uuids[i] = make([][16]byte, rows)
+			} else {
+				sc.uuids[i] = sc.uuids[i][:rows]
+			}
+			sc.inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColUUID, Nulls: sc.nulls[i], UUIDs: sc.uuids[i]}
+		}
+	}
+}
+
+// EncodeTypedTuplesToStripeInto transposes a batch of canonical VRT1 tuples
+// directly into a CRC32C-verified, columnar-compressed storeio VRS1 stripe with
+// zero JSON formatting or parsing and zero warm allocations.
+func EncodeTypedTuplesToStripeInto(
+	dst []byte,
+	schema *TypedTupleSchema,
+	tuples [][]byte,
+	scratch *TypedTupleStripeScratch,
+) ([]byte, error) {
+	if schema == nil || schema.stripe == nil {
+		return nil, ErrTypedTupleSchema
+	}
+	if scratch == nil {
+		scratch = &TypedTupleStripeScratch{}
+	}
+	rows := len(tuples)
+	scratch.ensure(schema, rows)
+	for r, src := range tuples {
+		if err := validateTypedTupleHeader(schema, src); err != nil {
+			return nil, err
+		}
+		bitmap := src[typedTupleHeaderBytes:schema.fixedStart]
+		fixed := src[schema.fixedStart:schema.varOffStart]
+		varOff := src[schema.varOffStart:schema.varDataOff]
+		varData := src[schema.varDataOff:]
+		varLen := uint32(len(varData))
+		var prev uint32
+		for i := range schema.cols {
+			c := schema.cols[i]
+			isNull := (bitmap[i>>3] & (1 << (uint(i) & 7))) != 0
+			if isNull {
+				scratch.nulls[i][r>>3] |= 1 << (uint(r) & 7)
+			}
+			if c.kind == TypedColText {
+				end := binary.LittleEndian.Uint32(varOff[int(c.offset)*4:])
+				if end < prev || end > varLen {
+					return nil, fmt.Errorf("%w: invalid text offset at row %d col %d", ErrTypedTupleCorrupt, r, i)
+				}
+				if isNull {
+					if end != prev {
+						return nil, fmt.Errorf("%w: non-empty NULL text at row %d col %d", ErrTypedTupleCorrupt, r, i)
+					}
+					scratch.texts[i][r] = nil
+				} else {
+					scratch.texts[i][r] = varData[prev:end]
+				}
+				prev = end
+				continue
+			}
+			slot := fixed[c.offset : c.offset+c.size]
+			if isNull {
+				for _, b := range slot {
+					if b != 0 {
+						return nil, fmt.Errorf("%w: non-zero NULL fixed slot at row %d col %d", ErrTypedTupleCorrupt, r, i)
+					}
+				}
+				continue
+			}
+			switch c.kind {
+			case TypedColInt64, TypedColTimestamp:
+				scratch.ints[i][r] = int64(binary.LittleEndian.Uint64(slot))
+			case TypedColFloat64:
+				scratch.floats[i][r] = math.Float64frombits(binary.LittleEndian.Uint64(slot))
+			case TypedColBool:
+				if slot[0] > 1 {
+					return nil, fmt.Errorf("%w: invalid bool byte %d at row %d col %d", ErrTypedTupleCorrupt, slot[0], r, i)
+				}
+				scratch.bools[i][r] = slot[0] == 1
+			case TypedColUUID:
+				copy(scratch.uuids[i][r][:], slot)
+			}
+		}
+		if prev != varLen {
+			return nil, fmt.Errorf("%w: trailing payload bytes at row %d", ErrTypedTupleCorrupt, r)
+		}
+	}
+	return storeio.EncodeCompactVRT1StripeInto(dst, schema.stripe, rows, scratch.inputs, &scratch.stripe)
+}
+
+// OpenTypedTupleStripe validates and opens a VRS1 stripe against schema.
+func OpenTypedTupleStripe(src []byte, schema *TypedTupleSchema) (storeio.CompactVRT1Stripe, error) {
+	if schema == nil || schema.stripe == nil {
+		return storeio.CompactVRT1Stripe{}, ErrTypedTupleSchema
+	}
+	return storeio.OpenCompactVRT1Stripe(src, schema.stripe)
 }

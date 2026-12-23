@@ -316,3 +316,56 @@ func BenchmarkTypedTupleVRT1VsJSON(b *testing.B) {
 		}
 	})
 }
+
+func TestTypedTuplesToCompactVRS1StripeBridge(t *testing.T) {
+	schema := testTypedTupleSchema(t)
+	const rows = 64
+	tuples := make([][]byte, rows)
+	for r := range rows {
+		vals := testTypedTupleSampleValues()
+		vals[0].Int64 = int64(1000 + r)
+		vals[1].Float = float64(r) * 0.5
+		vals[2].Bool = r%2 == 0
+		vals[4].Int64 = 1735000000_000_000_000 + int64(r)*1000
+		if r%9 == 0 {
+			vals[3].Null = true
+		}
+		enc, err := EncodeTypedTupleInto(nil, schema, vals)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tuples[r] = enc
+	}
+	var scratch TypedTupleStripeScratch
+	stripeBytes, err := EncodeTypedTuplesToStripeInto(nil, schema, tuples, &scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stripe, err := OpenTypedTupleStripe(stripeBytes, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stripe.RowCount() != rows {
+		t.Fatalf("rows=%d want=%d", stripe.RowCount(), rows)
+	}
+	ids, _, err := stripe.ProjectInt64ColumnInto(nil, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for r := range rows {
+		if ids[r] != int64(1000+r) {
+			t.Fatalf("row %d id=%d want=%d", r, ids[r], 1000+r)
+		}
+	}
+	if !raceDetectorEnabled {
+		buf := make([]byte, 0, len(stripeBytes)*2)
+		if a := testing.AllocsPerRun(50, func() {
+			buf, err = EncodeTypedTuplesToStripeInto(buf[:0], schema, tuples, &scratch)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}); a != 0 {
+			t.Fatalf("EncodeTypedTuplesToStripeInto allocs=%v want=0", a)
+		}
+	}
+}
