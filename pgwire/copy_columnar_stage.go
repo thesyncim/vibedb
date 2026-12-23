@@ -1,0 +1,462 @@
+package pgwire
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"math/bits"
+)
+
+// CopyStageBatchRows is the default row capacity per column-major slab emitted
+// by CopyColumnarStage.
+const CopyStageBatchRows = 4096
+
+// CopyStageFormat selects the PostgreSQL COPY wire encoding decoded by
+// CopyColumnarStage.
+type CopyStageFormat uint8
+
+const (
+	CopyStageText CopyStageFormat = iota
+	CopyStageCSV
+	CopyStageBinary
+)
+
+// CopyStageColumnKind identifies the physical slab layout for one column.
+type CopyStageColumnKind uint8
+
+const (
+	CopyStageInt64 CopyStageColumnKind = iota
+	CopyStageFloat64
+	CopyStageBool
+	CopyStageBytes
+)
+
+// CopyStageColumnSpec describes the typed column slab and binary wire decoding
+// rule for one COPY target column.
+type CopyStageColumnSpec struct {
+	Kind    CopyStageColumnKind
+	IntBits uint8 // 16, 32, or 64 (0 defaults to 64) for CopyStageInt64
+	binKind copyBinaryKind
+}
+
+func CopyStageColInt64(bits uint8) CopyStageColumnSpec {
+	k := copyBinInt8
+	if bits == 16 {
+		k = copyBinInt2
+	} else if bits == 32 {
+		k = copyBinInt4
+	} else {
+		bits = 64
+	}
+	return CopyStageColumnSpec{Kind: CopyStageInt64, IntBits: bits, binKind: k}
+}
+
+func CopyStageColFloat64() CopyStageColumnSpec {
+	return CopyStageColumnSpec{Kind: CopyStageFloat64, binKind: copyBinFloat8}
+}
+
+func CopyStageColFloat32() CopyStageColumnSpec {
+	return CopyStageColumnSpec{Kind: CopyStageFloat64, binKind: copyBinFloat4}
+}
+
+func CopyStageColFloatAny() CopyStageColumnSpec {
+	return CopyStageColumnSpec{Kind: CopyStageFloat64, binKind: copyBinFloatAny}
+}
+
+func CopyStageColBool() CopyStageColumnSpec {
+	return CopyStageColumnSpec{Kind: CopyStageBool, binKind: copyBinBool}
+}
+
+func CopyStageColText() CopyStageColumnSpec {
+	return CopyStageColumnSpec{Kind: CopyStageBytes, binKind: copyBinText}
+}
+
+func CopyStageColBytea() CopyStageColumnSpec {
+	return CopyStageColumnSpec{Kind: CopyStageBytes, binKind: copyBinBytea}
+}
+
+func CopyStageColUUID() CopyStageColumnSpec {
+	return CopyStageColumnSpec{Kind: CopyStageBytes, binKind: copyBinUUID}
+}
+
+func CopyStageColDate() CopyStageColumnSpec {
+	return CopyStageColumnSpec{Kind: CopyStageBytes, binKind: copyBinDate}
+}
+
+func CopyStageColTimestamp() CopyStageColumnSpec {
+	return CopyStageColumnSpec{Kind: CopyStageBytes, binKind: copyBinTimestamp}
+}
+
+func CopyStageColTimestamptz() CopyStageColumnSpec {
+	return CopyStageColumnSpec{Kind: CopyStageBytes, binKind: copyBinTimestamptz}
+}
+
+func CopyStageColJSON() CopyStageColumnSpec {
+	return CopyStageColumnSpec{Kind: CopyStageBytes, binKind: copyBinJSON}
+}
+
+func CopyStageColJSONB() CopyStageColumnSpec {
+	return CopyStageColumnSpec{Kind: CopyStageBytes, binKind: copyBinJSONB}
+}
+
+// CopyStageOptions configures CopyColumnarStage decoding.
+type CopyStageOptions struct {
+	Format    CopyStageFormat
+	Delimiter byte   // default '\t' for TEXT, ',' for CSV
+	Quote     byte   // default '"' for CSV
+	Escape    byte   // default '"' for CSV
+	NullStr   string // default `\N` for TEXT, "" for CSV
+	NullSet   bool   // distinguishes explicit empty NullStr from default
+	Header    bool
+	BatchRows int // default CopyStageBatchRows
+}
+
+// CopyColumnSlab holds one column's values for up to BatchRows rows in
+// contiguous column-major layout. Bit r in Nulls is 1 when row r is NULL.
+// Slices remain valid only during the synchronous onBatch callback invocation;
+// callers retaining values across batches must copy them.
+type CopyColumnSlab struct {
+	Kind      CopyStageColumnKind
+	Ints      []int64
+	Floats    []float64
+	Bools     []bool
+	Data      []byte
+	Offsets   []uint32
+	Nulls     []uint64
+	NullCount int
+}
+
+// IsNull reports whether row is NULL.
+func (c *CopyColumnSlab) IsNull(row int) bool {
+	return (c.Nulls[row>>6] & (uint64(1) << (uint(row) & 63))) != 0
+}
+
+// BytesAt returns the flat arena slice for a non-null CopyStageBytes row.
+func (c *CopyColumnSlab) BytesAt(row int) []byte {
+	return c.Data[c.Offsets[row]:c.Offsets[row+1]]
+}
+
+func (c *CopyColumnSlab) setNull(row int) {
+	c.Nulls[row>>6] |= uint64(1) << (uint(row) & 63)
+	c.NullCount++
+}
+
+func (c *CopyColumnSlab) reset(capRows int) {
+	c.NullCount = 0
+	clear(c.Nulls)
+	switch c.Kind {
+	case CopyStageInt64:
+		c.Ints = c.Ints[:capRows]
+	case CopyStageFloat64:
+		c.Floats = c.Floats[:capRows]
+	case CopyStageBool:
+		c.Bools = c.Bools[:capRows]
+	case CopyStageBytes:
+		c.Data = c.Data[:0]
+		c.Offsets = c.Offsets[:1]
+		c.Offsets[0] = 0
+	}
+}
+
+// CopyColumnarStage decodes PostgreSQL COPY TEXT, CSV, or BINARY streams in a
+// single pass directly into pre-allocated column-major slabs, eliminating
+// per-row []any slices, JSON tape building, and row-to-column transposition.
+//
+// Invariants and thread-safety:
+//   - Not safe for concurrent use; one stage serves one COPY stream.
+//   - On warm batches (steady-state sizes within slab capacities), Feed and
+//     Finish perform zero heap allocations.
+//   - Every framing, column-count, width, syntax, null-bit, and offset check
+//     fails closed with a PostgreSQL-compatible error.
+type CopyColumnarStage struct {
+	specs     []CopyStageColumnSpec
+	slabs     []CopyColumnSlab
+	batchRows int
+	opts      CopyStageOptions
+
+	rowsInBatch   int
+	totalRows     int64
+	lineNum       int64
+	headerSkipped bool
+	headerDone    bool // binary header consumed
+	eofSeen       bool // \. or binary -1 trailer observed
+
+	pending      []byte
+	fieldScratch []byte
+}
+
+// NewCopyColumnarStage allocates a reusable columnar COPY staging decoder.
+func NewCopyColumnarStage(specs []CopyStageColumnSpec, opts CopyStageOptions) (*CopyColumnarStage, error) {
+	if len(specs) == 0 {
+		return nil, newError(sqlstateSyntaxError, "COPY columnar stage requires at least one column")
+	}
+	if opts.BatchRows <= 0 {
+		opts.BatchRows = CopyStageBatchRows
+	}
+	if opts.Format == CopyStageBinary {
+		if opts.Header {
+			return nil, newError(sqlstateFeatureNotSupported, "COPY HEADER is not supported in binary format")
+		}
+	} else {
+		if opts.Delimiter == 0 {
+			if opts.Format == CopyStageCSV {
+				opts.Delimiter = ','
+			} else {
+				opts.Delimiter = '\t'
+			}
+		}
+		if opts.Format == CopyStageCSV {
+			if opts.Quote == 0 {
+				opts.Quote = '"'
+			}
+			if opts.Escape == 0 {
+				opts.Escape = opts.Quote
+			}
+		}
+		if !opts.NullSet {
+			if opts.Format == CopyStageText {
+				opts.NullStr = `\N`
+			} else {
+				opts.NullStr = ""
+			}
+		}
+	}
+
+	copiedSpecs := make([]CopyStageColumnSpec, len(specs))
+	slabs := make([]CopyColumnSlab, len(specs))
+	nullWords := (opts.BatchRows + 63) / 64
+	for i, sp := range specs {
+		if sp.Kind == CopyStageInt64 && sp.IntBits == 0 {
+			sp.IntBits = 64
+			if sp.binKind == 0 {
+				sp.binKind = copyBinInt8
+			}
+		}
+		if sp.Kind == CopyStageFloat64 && sp.binKind == 0 {
+			sp.binKind = copyBinFloat8
+		}
+		if sp.Kind == CopyStageBool && sp.binKind == 0 {
+			sp.binKind = copyBinBool
+		}
+		copiedSpecs[i] = sp
+		slab := CopyColumnSlab{
+			Kind:  sp.Kind,
+			Nulls: make([]uint64, nullWords),
+		}
+		switch sp.Kind {
+		case CopyStageInt64:
+			slab.Ints = make([]int64, opts.BatchRows)
+		case CopyStageFloat64:
+			slab.Floats = make([]float64, opts.BatchRows)
+		case CopyStageBool:
+			slab.Bools = make([]bool, opts.BatchRows)
+		case CopyStageBytes:
+			slab.Data = make([]byte, 0, opts.BatchRows*24)
+			slab.Offsets = make([]uint32, 1, opts.BatchRows+1)
+			slab.Offsets[0] = 0
+		}
+		slabs[i] = slab
+	}
+	return &CopyColumnarStage{
+		specs:        copiedSpecs,
+		slabs:        slabs,
+		batchRows:    opts.BatchRows,
+		opts:         opts,
+		pending:      make([]byte, 0, 4096),
+		fieldScratch: make([]byte, 0, 256),
+	}, nil
+}
+
+// Reset clears stream and batch state while retaining all slab capacities.
+func (s *CopyColumnarStage) Reset() {
+	s.rowsInBatch = 0
+	s.totalRows = 0
+	s.lineNum = 0
+	s.headerSkipped = false
+	s.headerDone = false
+	s.eofSeen = false
+	s.pending = s.pending[:0]
+	s.fieldScratch = s.fieldScratch[:0]
+	for i := range s.slabs {
+		s.slabs[i].reset(s.batchRows)
+	}
+}
+
+// RowsDecoded returns the total number of rows emitted across flushed batches.
+func (s *CopyColumnarStage) RowsDecoded() int64 { return s.totalRows }
+
+// Feed decodes chunk directly into column slabs, invoking onBatch whenever
+// BatchRows rows accumulate and immediately resetting slabs for reuse.
+func (s *CopyColumnarStage) Feed(chunk []byte, onBatch func(cols []CopyColumnSlab, rows int) error) error {
+	if len(chunk) == 0 {
+		return nil
+	}
+	if s.opts.Format == CopyStageBinary {
+		return s.feedBinary(chunk, onBatch)
+	}
+	if s.eofSeen {
+		return nil
+	}
+	var buf []byte
+	usingPending := len(s.pending) > 0
+	if usingPending {
+		s.pending = append(s.pending, chunk...)
+		buf = s.pending
+	} else {
+		buf = chunk
+	}
+	consumed := 0
+	for consumed < len(buf) {
+		var nl int
+		if s.opts.Format == CopyStageCSV {
+			nl = scanCSVRecord(buf[consumed:], s.opts.Delimiter, s.opts.Quote, s.opts.Escape)
+		} else {
+			nl = bytes.IndexByte(buf[consumed:], '\n')
+		}
+		if nl < 0 {
+			break
+		}
+		line := buf[consumed : consumed+nl]
+		consumed += nl + 1
+		if err := s.consumeLine(line, onBatch); err != nil {
+			s.pending = s.pending[:0]
+			return err
+		}
+		if s.eofSeen {
+			s.pending = s.pending[:0]
+			return nil
+		}
+	}
+	if usingPending {
+		if consumed == len(s.pending) {
+			s.pending = s.pending[:0]
+		} else if consumed > 0 {
+			rem := copy(s.pending, s.pending[consumed:])
+			s.pending = s.pending[:rem]
+		}
+	} else if consumed < len(chunk) {
+		s.pending = append(s.pending[:0], chunk[consumed:]...)
+	}
+	return nil
+}
+
+// Finish completes the COPY stream, validating binary framing or unterminated
+// records and flushing any partial trailing batch.
+func (s *CopyColumnarStage) Finish(onBatch func(cols []CopyColumnSlab, rows int) error) error {
+	if s.opts.Format == CopyStageBinary {
+		if !s.headerDone {
+			return newError(sqlstateCopyDataException, "unexpected EOF in COPY binary header")
+		}
+		if !s.eofSeen {
+			return newError(sqlstateCopyDataException, "unexpected EOF in COPY binary data (missing end-of-data trailer)")
+		}
+		if len(s.pending) != 0 {
+			return newError(sqlstateCopyDataException, "truncated tuple in COPY binary data")
+		}
+	} else if !s.eofSeen && len(s.pending) > 0 {
+		line := s.pending
+		s.pending = s.pending[:0]
+		if err := s.consumeLine(line, onBatch); err != nil {
+			return err
+		}
+	}
+	return s.flushBatch(onBatch)
+}
+
+func (s *CopyColumnarStage) flushBatch(onBatch func(cols []CopyColumnSlab, rows int) error) error {
+	rows := s.rowsInBatch
+	if rows == 0 {
+		return nil
+	}
+	if onBatch != nil {
+		if err := onBatch(s.slabs, rows); err != nil {
+			return err
+		}
+	}
+	s.totalRows += int64(rows)
+	s.rowsInBatch = 0
+	for i := range s.slabs {
+		s.slabs[i].reset(s.batchRows)
+	}
+	return nil
+}
+
+func (s *CopyColumnarStage) consumeLine(line []byte, onBatch func(cols []CopyColumnSlab, rows int) error) error {
+	if len(line) > 0 && line[len(line)-1] == '\r' {
+		line = line[:len(line)-1]
+	}
+	s.lineNum++
+	if s.opts.Format == CopyStageText && len(line) == 2 && line[0] == '\\' && line[1] == '.' {
+		s.eofSeen = true
+		return nil
+	}
+	if s.opts.Header && !s.headerSkipped {
+		s.headerSkipped = true
+		return nil
+	}
+	row := s.rowsInBatch
+	var err error
+	if s.opts.Format == CopyStageCSV {
+		err = s.decodeCSVLineInto(line, row)
+	} else {
+		err = s.decodeTextLineInto(line, row)
+	}
+	if err != nil {
+		return err
+	}
+	s.rowsInBatch = row + 1
+	if s.rowsInBatch >= s.batchRows {
+		return s.flushBatch(onBatch)
+	}
+	return nil
+}
+
+func (s *CopyColumnarStage) decodeTextLineInto(line []byte, row int) error {
+	delim := s.opts.Delimiter
+	nullStr := s.opts.NullStr
+	numCols := len(s.specs)
+	n := len(line)
+	start := 0
+	colIdx := 0
+	hasBackslash := false
+	i := 0
+	for i < n {
+		for n-i >= 8 {
+			w := binary.LittleEndian.Uint64(line[i : i+8])
+			mask := swarHasByte(w, delim) | swarHasByte(w, '\\')
+			if mask != 0 {
+				i += bits.TrailingZeros64(mask) / 8
+				break
+			}
+			i += 8
+		}
+		if i >= n {
+			break
+		}
+		c := line[i]
+		if c == '\\' {
+			if i+1 >= n {
+				return newError(sqlstateCopyDataException, "invalid TEXT line: trailing backslash at end of line")
+			}
+			hasBackslash = true
+			i += 2
+			continue
+		}
+		if c == delim {
+			if colIdx >= numCols {
+				return newError(sqlstateCopyDataException, fmt.Sprintf("extra data after last expected column at line %d", s.lineNum))
+			}
+			if err := s.storeTextField(colIdx, row, line[start:i], hasBackslash, nullStr, true); err != nil {
+				return err
+			}
+			colIdx++
+			start = i + 1
+			hasBackslash = false
+		}
+		i++
+	}
+	if colIdx != numCols-1 {
+		return newError(sqlstateCopyDataException, fmt.Sprintf("missing or extra data for columns at line %d: got %d, expected %d", s.lineNum, colIdx+1, numCols))
+	}
+	return s.storeTextField(colIdx, row, line[start:], hasBackslash, nullStr, true)
+}
