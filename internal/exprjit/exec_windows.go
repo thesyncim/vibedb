@@ -437,3 +437,104 @@ func mapWXWindowsPair(code, noNullCode []byte, pageSize int) (uintptr, uintptr, 
 	}
 	return base, allocLen, base, noNullPtr, nil
 }
+
+// CompiledPacked holds a verified Windows W^X packed-column SIMD kernel (or fallback).
+type CompiledPacked struct {
+	q        PackedQuery
+	pl       packedPlan
+	base     uintptr
+	native   bool
+	released atomic.Bool
+}
+
+// IsNative reports whether cp executes verified native machine code.
+func (cp *CompiledPacked) IsNative() bool { return cp != nil && cp.native }
+
+// Release frees the VirtualAlloc page backing cp.
+func (cp *CompiledPacked) Release() {
+	if cp != nil && cp.released.CompareAndSwap(false, true) && cp.base != 0 {
+		_ = windows.VirtualFree(cp.base, 0, windows.MEM_RELEASE)
+		cp.base = 0
+		cp.native = false
+	}
+}
+
+// CompilePacked builds, verifies, maps W^X, and self-checks a packed-column kernel.
+func CompilePacked(q PackedQuery) (*CompiledPacked, error) {
+	pl, err := buildPackedPlan(q)
+	if err != nil {
+		return nil, err
+	}
+	if pl.kind == packedAlwaysFalse {
+		return &CompiledPacked{q: q, pl: pl, native: false}, nil
+	}
+	var raw []byte
+	switch runtime.GOARCH {
+	case "arm64":
+		_, raw, err = EmitARM64Packed(pl)
+	case "amd64":
+		if hostHasAVX2() {
+			raw, err = EmitAMD64Packed(pl)
+		} else {
+			return &CompiledPacked{q: q, pl: pl, native: false}, nil
+		}
+	default:
+		return &CompiledPacked{q: q, pl: pl, native: false}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	base, _, _, _, merr := mapWXWindowsPair(raw, nil, 4096)
+	if merr != nil {
+		return &CompiledPacked{q: q, pl: pl, native: false}, nil
+	}
+	cp := &CompiledPacked{q: q, pl: pl, base: base, native: true}
+	if err := verifyPackedSelfCheck(q, cp.Eval); err != nil {
+		cp.Release()
+		return &CompiledPacked{q: q, pl: pl, native: false}, nil
+	}
+	runtime.SetFinalizer(cp, func(c *CompiledPacked) { c.Release() })
+	return cp, nil
+}
+
+// Eval evaluates q directly over compressed bytes with 0 B/op and 0 allocs/op warm.
+func (cp *CompiledPacked) Eval(col PackedCol, rowCount, rowBase int, outIndices []uint32, res *EvalResult) error {
+	if cp == nil || res == nil || rowCount < 0 {
+		return ErrBounds
+	}
+	if !cp.native {
+		return EvalPackedFallback(cp.q, col, rowCount, rowBase, outIndices, res)
+	}
+	if cp.q.Width != col.Width || cp.q.Base != col.Base {
+		return ErrInvalidIR
+	}
+	stride := int(cp.q.Width >> 3)
+	if len(col.Data) < rowCount*stride {
+		return ErrBounds
+	}
+	if cp.q.Sink == SinkFilterIndices && len(outIndices) < rowCount {
+		return ErrBounds
+	}
+	if rowCount == 0 || cp.pl.kind == packedAlwaysFalse {
+		return nil
+	}
+	var args packedArgs
+	args.DataPtr = uintptr(unsafe.Pointer(&col.Data[0]))
+	args.RowCount = uint64(rowCount)
+	args.RowBase = uint64(rowBase)
+	args.OutCount = res.Count
+	if cp.q.Sink == SinkFilterIndices && len(outIndices) > 0 {
+		args.OutIndices = uintptr(unsafe.Pointer(&outIndices[0]))
+	}
+	callJITCode(cp.base, uintptr(unsafe.Pointer(&args)))
+	delta := args.OutCount - res.Count
+	res.Count = args.OutCount
+	if cp.q.Sink == SinkSumI64 {
+		res.Sum += int64(args.OutSum) + int64(delta)*cp.q.Base
+	}
+	runtime.KeepAlive(cp)
+	runtime.KeepAlive(col.Data)
+	runtime.KeepAlive(outIndices)
+	runtime.KeepAlive(&args)
+	return nil
+}
