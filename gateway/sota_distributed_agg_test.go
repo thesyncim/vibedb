@@ -8,6 +8,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/exchange"
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 )
 
@@ -473,5 +474,279 @@ func BenchmarkDistributedPartialAgg16Shards(b *testing.B) {
 		}
 		b.ReportMetric(float64(partialWireBytes), "wire_B")
 		b.ReportMetric(float64(rawWireBytes)/float64(partialWireBytes), "wire_x")
+	})
+
+	// Stage 1: zero-transcode VZT1 partial frames (direct SoA -> wire -> SoA combiner).
+	var vztBatches [nShards]exchange.Batch
+	var vztEncBuf [nShards][]byte
+	var vztWireBytes int64
+	for i := range shards {
+		bt, used, err := ShardPartialAggregateVZT1Into(vztEncBuf[i], &shards[i], spec, uint16(i), &sc, nil)
+		if err != nil || !used {
+			b.Fatalf("ShardPartialAggregateVZT1Into: used=%v err=%v", used, err)
+		}
+		vztEncBuf[i] = bt.Data
+		vztBatches[i] = bt
+		vztWireBytes += int64(len(bt.Data))
+	}
+
+	b.Run("partial_final_VZT1_zero_transcode", func(b *testing.B) {
+		var dec exchange.BlockDecoder
+		var tmp, out colwire.Rows
+		var comb PartialAggCombiner
+		comb.Reserve(numGroups)
+		b.ReportAllocs()
+		b.SetBytes(vztWireBytes)
+		for b.Loop() {
+			if _, err := ExecuteDistributedPartialAgg(&out, vztBatches[:], spec, &comb, &dec, &tmp); err != nil {
+				b.Fatal(err)
+			}
+		}
+		el := b.Elapsed().Seconds()
+		totOps := float64(b.N)
+		totRows := totOps * float64(nShards*rowsPerShard)
+		b.ReportMetric(el*1e9/totRows, "ns/row")
+		b.ReportMetric(float64(vztWireBytes)/float64(nShards*rowsPerShard), "wire_B/row")
+		b.ReportMetric((totOps*float64(vztWireBytes))/el/(1<<30), "GB/s")
+		b.ReportMetric(float64(vztWireBytes), "wire_B")
+		b.ReportMetric(float64(rawWireBytes)/float64(vztWireBytes), "wire_x")
+	})
+}
+
+func TestDistributedPartialAggVZT1ParityAndPushdown(t *testing.T) {
+	spec := PartialAggSpec{
+		GroupKeyCols: []int{0},
+		Aggs: []PartialAggField{
+			{Op: PartialAggCount, InputCol: -1},
+			{Op: PartialAggCount, InputCol: 1},
+			{Op: PartialAggSum, InputCol: 1},
+			{Op: PartialAggMin, InputCol: 1},
+			{Op: PartialAggMax, InputCol: 1},
+			{Op: PartialAggAvg, InputCol: 1},
+		},
+	}
+	const nShards = 8
+	shards := makeAggTestShards(nShards, 512, 64, 20261224, true)
+	shards[3].Reset(0) // empty shard
+
+	// Ground truth via existing XCB2 path.
+	var sc PartialAggScratch
+	var pRows, gtRows, vztRows colwire.Rows
+	xcbBatches := make([]exchange.Batch, nShards)
+	vztBatches := make([]exchange.Batch, nShards)
+	var encBufs [nShards][]byte
+
+	for s := range nShards {
+		if err := ShardPartialAggregate(&pRows, &shards[s], spec, &sc); err != nil {
+			t.Fatal(err)
+		}
+		xb, err := EncodePartialAggBlock(nil, &pRows, uint16(s), exchange.MaxBatchBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		xcbBatches[s] = xb
+
+		// Attach DBL1 bloom & BWV1 pushdown metadata on shard 0 to verify end-to-end preservation.
+		var opts *VZT1PushdownOpts
+		if s == 0 && pRows.Len() > 0 {
+			keys := make([]int64, sc.numGroups)
+			copy(keys, sc.keyI64[:sc.numGroups])
+			bwv1, err := storeio.EncodeBWV1Int64(nil, keys)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts = &VZT1PushdownOpts{
+				Bloom:       bytes.Repeat([]byte{0xAA, 0x55}, 16),
+				BloomK:      4,
+				BloomBlocks: 1,
+				BWV1:        bwv1,
+				Final:       true,
+			}
+		}
+		vb, used, err := ShardPartialAggregateVZT1Into(encBufs[s], &shards[s], spec, uint16(s), &sc, opts)
+		if err != nil || !used {
+			t.Fatalf("shard %d VZT1 encode: used=%v err=%v", s, used, err)
+		}
+		encBufs[s] = vb.Data
+		vztBatches[s] = vb
+	}
+
+	var comb PartialAggCombiner
+	var dec exchange.BlockDecoder
+	if _, err := ExecuteDistributedPartialAgg(&gtRows, xcbBatches, spec, &comb, &dec, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Mix VZT1 + XCB2 in one call to prove backward compatibility.
+	mixed := append([]exchange.Batch(nil), vztBatches...)
+	mixed[2] = xcbBatches[2]
+	if _, err := ExecuteDistributedPartialAgg(&vztRows, mixed, spec, &comb, &dec, nil); err != nil {
+		t.Fatalf("mixed ExecuteDistributedPartialAgg: %v", err)
+	}
+
+	gotMap := rowsToGroupMap(&vztRows, 1)
+	wantMap := rowsToGroupMap(&gtRows, 1)
+	if len(gotMap) != len(wantMap) {
+		t.Fatalf("group count got=%d want=%d", len(gotMap), len(wantMap))
+	}
+	for k, wantVals := range wantMap {
+		gotVals, ok := gotMap[k]
+		if !ok {
+			t.Fatalf("missing group %q", k)
+		}
+		for i := range wantVals {
+			assertCellsApproxEqual(t, k, gotVals[i], wantVals[i])
+		}
+	}
+
+	// Corrupt CRC32C inside VZT1 partial batch must fail closed.
+	corrupt := append([]byte(nil), vztBatches[0].Data...)
+	corrupt[len(corrupt)-1] ^= 0xFF
+	badBatches := []exchange.Batch{{Producer: 0, Rows: vztBatches[0].Rows, Data: corrupt, Final: true}}
+	if _, err := ExecuteDistributedPartialAgg(&vztRows, badBatches, spec, &comb, &dec, nil); err == nil {
+		t.Fatal("expected error for corrupt VZT1 partial batch CRC32C")
+	}
+
+	// Composite string key falls back cleanly with usedVZT1=false.
+	var comp colwire.Rows
+	comp.SetColumn(0, []query.Cell{query.QuotedStringCell([]byte(`"us"`))})
+	comp.SetColumn(1, []query.Cell{query.Int64Cell(42)})
+	compSpec := PartialAggSpec{GroupKeyCols: []int{0}, Aggs: []PartialAggField{{Op: PartialAggSum, InputCol: 1}}}
+	if _, used, err := ShardPartialAggregateVZT1Into(nil, &comp, compSpec, 0, &sc, nil); err != nil || used {
+		t.Fatalf("expected clean fallback for string key: used=%v err=%v", used, err)
+	}
+}
+
+func TestDistributedPartialAggVZT1ZeroAllocsWarm(t *testing.T) {
+	spec := PartialAggSpec{
+		GroupKeyCols: []int{0},
+		Aggs: []PartialAggField{
+			{Op: PartialAggCount, InputCol: -1},
+			{Op: PartialAggSum, InputCol: 1},
+			{Op: PartialAggMin, InputCol: 1},
+			{Op: PartialAggMax, InputCol: 1},
+			{Op: PartialAggAvg, InputCol: 1},
+		},
+	}
+	shards := makeAggTestShards(16, 1024, 64, 9911, false)
+	var sc PartialAggScratch
+	var encBufs [16][]byte
+	batches := make([]exchange.Batch, 16)
+	for i := range shards {
+		bt, used, err := ShardPartialAggregateVZT1Into(encBufs[i], &shards[i], spec, uint16(i), &sc, nil)
+		if err != nil || !used {
+			t.Fatalf("ShardPartialAggregateVZT1Into: used=%v err=%v", used, err)
+		}
+		encBufs[i] = bt.Data
+		batches[i] = bt
+	}
+	var comb PartialAggCombiner
+	var dec exchange.BlockDecoder
+	var out, tmp colwire.Rows
+	comb.Reserve(64)
+	if _, err := ExecuteDistributedPartialAgg(&out, batches, spec, &comb, &dec, &tmp); err != nil {
+		t.Fatal(err)
+	}
+	if !raceDetectorEnabled {
+		encAllocs := testing.AllocsPerRun(100, func() {
+			bt, used, err := ShardPartialAggregateVZT1Into(encBufs[0], &shards[0], spec, 0, &sc, nil)
+			if err != nil || !used {
+				t.Fatal(err)
+			}
+			encBufs[0] = bt.Data
+		})
+		if encAllocs != 0 {
+			t.Fatalf("ShardPartialAggregateVZT1Into warm allocs=%.2f, want 0", encAllocs)
+		}
+		execAllocs := testing.AllocsPerRun(100, func() {
+			if _, err := ExecuteDistributedPartialAgg(&out, batches, spec, &comb, &dec, &tmp); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if execAllocs != 0 {
+			t.Fatalf("ExecuteDistributedPartialAgg (VZT1) warm allocs=%.2f, want 0", execAllocs)
+		}
+	}
+}
+
+func BenchmarkDistributedPartialAggHighNDVVZT1VsXCB2(b *testing.B) {
+	const (
+		nShards      = 16
+		rowsPerShard = 4096
+		numGroups    = 1024
+	)
+	spec := PartialAggSpec{
+		GroupKeyCols: []int{0},
+		Aggs: []PartialAggField{
+			{Op: PartialAggCount, InputCol: -1},
+			{Op: PartialAggSum, InputCol: 1},
+			{Op: PartialAggMin, InputCol: 1},
+			{Op: PartialAggMax, InputCol: 1},
+			{Op: PartialAggAvg, InputCol: 1},
+		},
+	}
+	shards := makeAggTestShards(nShards, rowsPerShard, numGroups, 20261225, false)
+	var sc PartialAggScratch
+	var pRows colwire.Rows
+	var xcbBatches, vztBatches [nShards]exchange.Batch
+	var xcbBuf, vztBuf [nShards][]byte
+	var xcbBytes, vztBytes int64
+	for i := range shards {
+		if err := ShardPartialAggregate(&pRows, &shards[i], spec, &sc); err != nil {
+			b.Fatal(err)
+		}
+		xb, err := EncodePartialAggBlock(xcbBuf[i], &pRows, uint16(i), exchange.MaxBatchBytes)
+		if err != nil {
+			b.Fatal(err)
+		}
+		xcbBuf[i] = xb.Data
+		xcbBatches[i] = xb
+		xcbBytes += int64(len(xb.Data))
+
+		vb, used, err := sc.EncodePartialAggVZT1Into(vztBuf[i], uint16(i), nil)
+		if err != nil || !used {
+			b.Fatalf("EncodePartialAggVZT1Into: used=%v err=%v", used, err)
+		}
+		vztBuf[i] = vb.Data
+		vztBatches[i] = vb
+		vztBytes += int64(len(vb.Data))
+	}
+
+	report := func(b *testing.B, wireBytes int64) {
+		el := b.Elapsed().Seconds()
+		totOps := float64(b.N)
+		totRows := totOps * float64(nShards*rowsPerShard)
+		b.ReportMetric(el*1e9/totRows, "ns/row")
+		b.ReportMetric(float64(wireBytes)/float64(nShards*rowsPerShard), "wire_B/row")
+		b.ReportMetric((totOps*float64(wireBytes))/el/(1<<30), "GB/s")
+		b.ReportMetric(float64(wireBytes), "wire_B")
+	}
+
+	b.Run("XCB2_16x4096_g1024", func(b *testing.B) {
+		var dec exchange.BlockDecoder
+		var tmp, out colwire.Rows
+		var comb PartialAggCombiner
+		comb.Reserve(numGroups)
+		b.ReportAllocs()
+		b.SetBytes(xcbBytes)
+		for b.Loop() {
+			if _, err := ExecuteDistributedPartialAgg(&out, xcbBatches[:], spec, &comb, &dec, &tmp); err != nil {
+				b.Fatal(err)
+			}
+		}
+		report(b, xcbBytes)
+	})
+	b.Run("VZT1_16x4096_g1024", func(b *testing.B) {
+		var dec exchange.BlockDecoder
+		var tmp, out colwire.Rows
+		var comb PartialAggCombiner
+		comb.Reserve(numGroups)
+		b.ReportAllocs()
+		b.SetBytes(vztBytes)
+		for b.Loop() {
+			if _, err := ExecuteDistributedPartialAgg(&out, vztBatches[:], spec, &comb, &dec, &tmp); err != nil {
+				b.Fatal(err)
+			}
+		}
+		report(b, vztBytes)
 	})
 }
