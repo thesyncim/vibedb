@@ -228,12 +228,13 @@ type replicatedReadReuseSlot struct {
 type replicatedReadReuseCache struct {
 	mu           sync.Mutex
 	closed       bool
-	closedAtomic atomic.Bool
-	retained     int64
-	nextGen      atomic.Uint64
+	closedAtomic   atomic.Bool
+	retained       int64
+	retainedAtomic atomic.Int64
+	nextGen        atomic.Uint64
 	hits         atomic.Uint64
-	misses       uint64
-	evictions    uint64
+	misses       atomic.Uint64
+	evictions    atomic.Uint64
 	slotState    [replicatedReadReuseSlotCount]readReuseSlotState
 	liveGen      [replicatedReadReuseSlotCount]atomic.Uint64
 	liveLease    [replicatedReadReuseSlotCount]atomic.Pointer[ReplicatedReadLease]
@@ -250,11 +251,11 @@ func (c *replicatedReadReuseCache) stats() replicatedReadReuseStats {
 	if c == nil {
 		return replicatedReadReuseStats{}
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	stats := replicatedReadReuseStats{
-		Hits: c.hits.Load(), Misses: c.misses, Evictions: c.evictions,
-		RetainedBytes: c.retained,
+		Hits:          c.hits.Load(),
+		Misses:        c.misses.Load(),
+		Evictions:     c.evictions.Load(),
+		RetainedBytes: c.retainedAtomic.Load(),
 	}
 	for i := range c.slots {
 		if c.slotState[i].v.Load() == readReuseSlotParked {
@@ -288,10 +289,7 @@ func (a *ReplicatedApply) replicatedReadReuseStats() replicatedReadReuseStats {
 	if a == nil {
 		return replicatedReadReuseStats{}
 	}
-	a.readReuseMu.Lock()
-	c := a.readReuse
-	a.readReuseMu.Unlock()
-	return c.stats()
+	return a.readReuseAtomic.Load().stats()
 }
 
 // AcquireReplicatedDataRead validates a fresh data cut, then either attaches
@@ -759,7 +757,7 @@ func (c *replicatedReadReuseCache) reserveInto(key replicatedReadReuseKey, dst *
 			continue
 		}
 		slot := &c.slots[i]
-		c.misses++
+		c.misses.Add(1)
 		slot.active, slot.generation, slot.key = true, c.nextGeneration(), key.owned()
 		c.mu.Unlock()
 		return slot, nil, nil
@@ -779,7 +777,7 @@ func (c *replicatedReadReuseCache) reserveInto(key replicatedReadReuseKey, dst *
 		}
 		oldReader := slot.reader
 		c.detachSlotLocked(slot)
-		c.misses++
+		c.misses.Add(1)
 		slot.active, slot.generation, slot.key = true, c.nextGeneration(), key.owned()
 		c.slotState[i].v.Store(readReuseSlotActive)
 		c.mu.Unlock()
@@ -941,6 +939,7 @@ func (c *replicatedReadReuseCache) finish(
 		return nil
 	}
 	c.retained += retained - slot.retainedByte
+	c.retainedAtomic.Store(c.retained)
 	slot.retainedByte = retained
 	slot.lease = nil
 	slot.active = false
@@ -1041,8 +1040,9 @@ func (c *replicatedReadReuseCache) detachSlotLocked(
 		if c.retained < 0 {
 			c.retained = 0
 		}
+		c.retainedAtomic.Store(c.retained)
 	}
-	c.evictions++
+	c.evictions.Add(1)
 	slot.active = false
 	slot.generation = 0
 	c.liveGen[slot.slotIdx].Store(0)

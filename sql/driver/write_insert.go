@@ -242,7 +242,13 @@ func encodeFlatInsertDocumentWithExprs(
 		return nil, errors.New("vibedb: internal flat INSERT shape is incomplete")
 	}
 	var cols []sqlast.ResultColumn
-	exprMap := make([]int, len(insert.Columns))
+	var exprMapBuf [16]int
+	var exprMap []int
+	if len(insert.Columns) <= len(exprMapBuf) {
+		exprMap = exprMapBuf[:len(insert.Columns)]
+	} else {
+		exprMap = make([]int, len(insert.Columns))
+	}
 	for i := range insert.Columns {
 		exprMap[i] = -1
 		if i < len(row.Exprs) && row.Exprs[i] != nil {

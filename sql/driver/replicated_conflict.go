@@ -117,16 +117,26 @@ func EncodeReplicatedConflictProgram(action *sqlast.InsertConflictUpdate, args [
 	}
 	program := binary.LittleEndian.AppendUint32(nil, uint32(len(template)))
 	program = append(program, template...)
-	bindings := make([][]byte, len(ordinals))
+	var bindingsBuf [8][]byte
+	var bindings [][]byte
+	if len(ordinals) <= len(bindingsBuf) {
+		bindings = bindingsBuf[:len(ordinals)]
+	} else {
+		bindings = make([][]byte, len(ordinals))
+	}
+	var arena []byte
 	for ordinal, dense := range ordinals {
 		value, err := encodeAssignmentScalar(sqlast.Operand{Kind: sqlast.OperandParam, Ordinal: ordinal}, args)
 		if err != nil {
 			return nil, err
 		}
-		value, err = vibejson.AppendCanonicalize(nil, value)
+		start := len(arena)
+		arena, err = vibejson.AppendCanonicalize(arena, value)
 		if err != nil {
 			return nil, err
 		}
+		end := len(arena)
+		value = arena[start:end:end]
 		if _, err = decodeConflictConstant(value); err != nil {
 			return nil, err
 		}
