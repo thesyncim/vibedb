@@ -308,7 +308,7 @@ func (s *session) operationContext() context.Context {
 func (s *session) setTransport(conn net.Conn) {
 	s.conn = conn
 	s.r = newReader(conn, 16<<10)
-	s.w = newWriter(conn, 16<<10)
+	s.w = newWriter(conn, retainedBuffer)
 	// bufio.Writer may flush from inside Write when one DataRow is larger than
 	// its buffer. Arming only session.flush is therefore too late: the socket
 	// write has already happened. Refresh immediately before every operation
