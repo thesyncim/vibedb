@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tetratelabs/wazero"
@@ -38,8 +39,9 @@ type wasiInstanceState struct {
 
 type wasiRegistry struct {
 	cfg    Config
-	mu     sync.RWMutex
+	mu     sync.Mutex
 	states map[api.Module]*wasiInstanceState
+	snap   atomic.Pointer[map[api.Module]*wasiInstanceState]
 }
 
 func newWASIRegistry(cfg Config) *wasiRegistry {
@@ -49,23 +51,38 @@ func newWASIRegistry(cfg Config) *wasiRegistry {
 	}
 }
 
+func (w *wasiRegistry) publishLocked() {
+	if len(w.states) == 0 {
+		w.snap.Store(nil)
+		return
+	}
+	cp := make(map[api.Module]*wasiInstanceState, len(w.states))
+	for k, v := range w.states {
+		cp[k] = v
+	}
+	w.snap.Store(&cp)
+}
+
 func (w *wasiRegistry) attach(mod api.Module, st *wasiInstanceState) {
 	w.mu.Lock()
 	w.states[mod] = st
+	w.publishLocked()
 	w.mu.Unlock()
 }
 
 func (w *wasiRegistry) detach(mod api.Module) {
 	w.mu.Lock()
 	delete(w.states, mod)
+	w.publishLocked()
 	w.mu.Unlock()
 }
 
 func (w *wasiRegistry) lookup(mod api.Module) *wasiInstanceState {
-	w.mu.RLock()
-	st := w.states[mod]
-	w.mu.RUnlock()
-	return st
+	snap := w.snap.Load()
+	if snap == nil {
+		return nil
+	}
+	return (*snap)[mod]
 }
 
 // registerSandboxedWASI registers a minimal, zero-alloc, zero-filesystem-escape

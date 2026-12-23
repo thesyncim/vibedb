@@ -60,25 +60,8 @@ func (p *PathExpr) Spec() string {
 	if p == nil || len(p.Segments) == 0 {
 		return ""
 	}
-	var b strings.Builder
-	if !needsPointer(p.Segments) {
-		for i := range p.Segments {
-			if i > 0 {
-				b.WriteByte('.')
-			}
-			b.WriteString(p.Segments[i].Key)
-		}
-		return b.String()
-	}
-	for i := range p.Segments {
-		b.WriteByte('/')
-		if p.Segments[i].IsIndex {
-			b.WriteString(strconv.Itoa(p.Segments[i].Index))
-			continue
-		}
-		b.Write(appendPointerToken(nil, p.Segments[i].Key))
-	}
-	return b.String()
+	var buf [64]byte
+	return string(p.AppendSpec(buf[:0]))
 }
 
 // AppendPointer appends p's RFC 6901 JSON Pointer spelling to dst, whether or

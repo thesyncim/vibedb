@@ -240,6 +240,44 @@ func TestLeaseTrackerCompactionAndConcurrentStress(t *testing.T) {
 	}
 }
 
+func TestLeaseTrackerShardedQuotaExactness(t *testing.T) {
+	const capActive = 64
+	tracker := NewLeaseTracker(capActive)
+	ctrl := testID(5)
+	handles := make([]LeaseHandle, 0, capActive)
+	for i := uint64(1); i <= capActive; i++ {
+		h, err := tracker.Acquire(testPinWithSeed(i), ctrl, 1, 10_000+i)
+		if err != nil {
+			t.Fatalf("acquire %d/%d failed: %v", i, capActive, err)
+		}
+		handles = append(handles, h)
+	}
+	if _, err := tracker.Acquire(testPinWithSeed(capActive+1), ctrl, 1, 20_000); !errors.Is(err, ErrLeaseTableFull) {
+		t.Fatalf("acquire past exact capacity = %v, want ErrLeaseTableFull", err)
+	}
+	if m := tracker.Metrics(); m.Active != capActive || m.CapacityRejected != 1 {
+		t.Fatalf("metrics at cap = %+v", m)
+	}
+	// Release all and confirm zero leaked slots and full reuse.
+	for _, h := range handles {
+		if !tracker.Release(h) {
+			t.Fatal("release failed")
+		}
+	}
+	if m := tracker.Metrics(); m.Active != 0 {
+		t.Fatalf("metrics after release = %+v", m)
+	}
+	for i := uint64(1); i <= capActive; i++ {
+		h, err := tracker.Acquire(testPinWithSeed(1000+i), ctrl, 2, 30_000+i)
+		if err != nil {
+			t.Fatalf("re-acquire %d/%d failed: %v", i, capActive, err)
+		}
+		if !tracker.Release(h) {
+			t.Fatal("re-release failed")
+		}
+	}
+}
+
 func BenchmarkLeaseTrackerAcquireRenewRelease(b *testing.B) {
 	tracker := NewLeaseTracker(256)
 	pin := testPinWithSeed(42)
@@ -258,4 +296,30 @@ func BenchmarkLeaseTrackerAcquireRenewRelease(b *testing.B) {
 			b.Fatal("release failed")
 		}
 	}
+}
+
+func BenchmarkLeaseTrackerAcquireRenewReleaseParallel(b *testing.B) {
+	tracker := NewLeaseTracker(1024)
+	ctrl := testID(3)
+	var nextSeed atomic.Uint64
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		pin := testPinWithSeed(nextSeed.Add(1) * 2654435761)
+		for pb.Next() {
+			h, err := tracker.Acquire(pin, ctrl, 1, 1000)
+			if err != nil {
+				b.Error(err)
+				return
+			}
+			if err := tracker.Renew(h, 2000); err != nil {
+				b.Error(err)
+				return
+			}
+			if !tracker.Release(h) {
+				b.Error("release failed")
+				return
+			}
+		}
+	})
 }

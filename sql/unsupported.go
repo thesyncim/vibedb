@@ -1,7 +1,5 @@
 package sql
 
-import "strings"
-
 // FeatureNotSupportedError is a positioned refusal of a valid SQL statement
 // kind that this engine deliberately does not implement. It unwraps to its
 // ParseError so callers keep byte/line/column diagnostics while adapters can
@@ -39,47 +37,67 @@ func NewFeatureNotSupportedError(
 	return &FeatureNotSupportedError{ParseError: parseErrorAt(src, pos, reason)}
 }
 
-// unsupportedStatements is the one shared taxonomy for leading SQL kinds the
-// runtime does not implement. Database/sql receives the typed parser error and
-// pgwire maps that same type and reason to 0A000; neither adapter owns a second
-// opinion about the feature boundary.
-var unsupportedStatements = map[string]string{
-	"REPLACE": "REPLACE is not supported; INSERT into an existing key is refused, and deliberate overwrites use UPDATE",
-	"COPY":    "COPY is not a SQL statement here: database/sql has no copy channel; the PostgreSQL wire endpoint implements COPY FROM STDIN and COPY TO STDOUT",
-
-	"VACUUM":  "storage maintenance is the owning application's, not a client's",
-	"REINDEX": "storage maintenance is the owning application's, not a client's",
-	"CLUSTER": "storage maintenance is the owning application's, not a client's",
-
-	"PREPARE":    "SQL-level PREPARE is not supported: use the adapter's prepared-statement API",
-	"EXECUTE":    "SQL-level EXECUTE is not supported: use the adapter's prepared-statement API",
-	"DEALLOCATE": "SQL-level DEALLOCATE is not supported: close the adapter's prepared statement",
-
-	"DECLARE": "cursors are not supported: use the adapter's streaming rows or pgwire portals",
-	"FETCH":   "SQL cursors are not supported: use the adapter's streaming rows or pgwire portals",
-	"MOVE":    "SQL cursors are not supported: use the adapter's streaming rows or pgwire portals",
-
-	"LISTEN":   "asynchronous notification is a PostgreSQL wire-protocol feature: database/sql has no notification channel",
-	"NOTIFY":   "asynchronous notification is a PostgreSQL wire-protocol feature: database/sql has no notification channel",
-	"UNLISTEN": "asynchronous notification is a PostgreSQL wire-protocol feature: database/sql has no notification channel",
-
-	"LOCK": "there is no SQL lock manager: immutable readers never block writers",
-}
-
+// unsupportedStatementReason classifies leading SQL kinds the runtime does
+// not implement, without allocating or scanning a map on any path.
 func unsupportedStatementReason(tok token) (string, bool) {
 	if tok.kind != tokIdent {
 		return "", false
 	}
-	// These are admitted leading kinds. Avoid case folding or a map lookup on
-	// every successful parse; classification belongs only on the cold refusal
-	// path.
+	// Admitted leading kinds exit immediately without inspecting text.
 	switch tok.kw {
 	case kwSelect, kwInsert, kwUpdate, kwDelete, kwCreate, kwDrop, kwTruncate,
-		kwSavepoint, kwRelease, kwRollback:
+		kwSavepoint, kwRelease, kwRollback, kwWith, kwExplain, kwAlter, kwSet,
+		kwValues, kwMerge, kwAnalyze:
 		return "", false
 	}
-	reason, ok := unsupportedStatements[strings.ToUpper(tok.text)]
-	return reason, ok
+	switch len(tok.text) {
+	case 4:
+		switch {
+		case equalFoldASCII(tok.text, "COPY"):
+			return "COPY is not a SQL statement here: database/sql has no copy channel; the PostgreSQL wire endpoint implements COPY FROM STDIN and COPY TO STDOUT", true
+		case equalFoldASCII(tok.text, "MOVE"):
+			return "SQL cursors are not supported: use the adapter's streaming rows or pgwire portals", true
+		case equalFoldASCII(tok.text, "LOCK"):
+			return "there is no SQL lock manager: immutable readers never block writers", true
+		}
+	case 5:
+		if equalFoldASCII(tok.text, "FETCH") {
+			return "SQL cursors are not supported: use the adapter's streaming rows or pgwire portals", true
+		}
+	case 6:
+		switch {
+		case equalFoldASCII(tok.text, "VACUUM"):
+			return "storage maintenance is the owning application's, not a client's", true
+		case equalFoldASCII(tok.text, "LISTEN"):
+			return "asynchronous notification is a PostgreSQL wire-protocol feature: database/sql has no notification channel", true
+		case equalFoldASCII(tok.text, "NOTIFY"):
+			return "asynchronous notification is a PostgreSQL wire-protocol feature: database/sql has no notification channel", true
+		}
+	case 7:
+		switch {
+		case equalFoldASCII(tok.text, "REPLACE"):
+			return "REPLACE is not supported; INSERT into an existing key is refused, and deliberate overwrites use UPDATE", true
+		case equalFoldASCII(tok.text, "REINDEX"):
+			return "storage maintenance is the owning application's, not a client's", true
+		case equalFoldASCII(tok.text, "CLUSTER"):
+			return "storage maintenance is the owning application's, not a client's", true
+		case equalFoldASCII(tok.text, "PREPARE"):
+			return "SQL-level PREPARE is not supported: use the adapter's prepared-statement API", true
+		case equalFoldASCII(tok.text, "EXECUTE"):
+			return "SQL-level EXECUTE is not supported: use the adapter's prepared-statement API", true
+		case equalFoldASCII(tok.text, "DECLARE"):
+			return "cursors are not supported: use the adapter's streaming rows or pgwire portals", true
+		}
+	case 8:
+		if equalFoldASCII(tok.text, "UNLISTEN") {
+			return "asynchronous notification is a PostgreSQL wire-protocol feature: database/sql has no notification channel", true
+		}
+	case 10:
+		if equalFoldASCII(tok.text, "DEALLOCATE") {
+			return "SQL-level DEALLOCATE is not supported: close the adapter's prepared statement", true
+		}
+	}
+	return "", false
 }
 
 func (p *Parser) featureNotSupportedHere(reason string) error {

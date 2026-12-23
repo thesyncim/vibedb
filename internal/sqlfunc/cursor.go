@@ -329,10 +329,7 @@ func (c *compiler) emitCursor(s *cursorStmt) error {
 		if err := c.emitStmt(q); err != nil {
 			return err
 		}
-		if c.fn.into == nil {
-			c.fn.into = make(map[uint32]IntoTargets)
-		}
-		c.fn.into[index] = IntoTargets{Cursor: int(id)}
+		c.fn.setInto(index, IntoTargets{Cursor: int(id)})
 		return nil
 	}
 	if !s.move && len(s.targets) == 0 {
@@ -350,12 +347,9 @@ func (c *compiler) emitCursor(s *cursorStmt) error {
 	if err := c.emitAssignment(index, s.targets, false, false); err != nil {
 		return err
 	}
-	if c.fn.into == nil {
-		c.fn.into = make(map[uint32]IntoTargets)
-	}
-	target := c.fn.into[index]
+	target := c.fn.lookupInto(index)
 	target.Move = s.move
 	target.Direction, target.Offset = s.direction, s.offset
-	c.fn.into[index] = target
+	c.fn.setInto(index, target)
 	return nil
 }

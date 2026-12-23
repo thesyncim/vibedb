@@ -8,6 +8,7 @@ import (
 	"hash"
 	"hash/crc32"
 	"math"
+	"math/bits"
 	"slices"
 	"sync"
 
@@ -96,9 +97,11 @@ type rmbDictBuild struct {
 	holeIdx int
 	entries []rmbBytesSpan
 	arena   []byte
-	seen    [64]int16 // open-address table into entries+1 (0 empty)
+	seen    [128]int16 // open-address table into entries+1 (0 empty), <=50% load
 	ok      bool
 	kind    uint8
+	st      uint8  // bit 0 = not allInt, bit 1 = not dictable, bit 2 = not allSame, bit 3 = lcp < 4
+	count   uint32 // rows seen for this hole
 	base    int64
 	prev    int64
 	lcp     []byte
@@ -120,6 +123,8 @@ type CompactBatchEncoder struct {
 	templates   []rmbTemplateDef
 	rowTmpl     []uint8
 	rowHoles    []rmbBytesSpan // flat: row * rmbMaxHoles or indexed via rowHoleStart
+	holeInts    []int64        // cached parsed int64 parallel to rowHoles
+	holeCodes   []uint8        // cached dict slot code parallel to rowHoles
 	rowHoleOff  []uint32
 	holeWork    []rmbDictBuild
 	dictArena   []byte
@@ -171,20 +176,17 @@ func (e *CompactBatchEncoder) EncodeInto(dst []byte, muts []Mutation) ([]byte, e
 		return finalizeRMBFrame(dst, start, rmbModeRaw, flags, 0, nil), nil
 	}
 
-	// Build raw baseline candidate (guaranteed valid fallback for any payload).
-	e.rawBuf = e.encodeRawBody(e.rawBuf[:0], muts, hasAux)
-	bestBuf := e.rawBuf
-	bestMode := rmbModeRaw
-
-	// Try streaming structural JSON template mode for batches with >= 2 rows.
+	// Try streaming structural JSON template mode first for batches with >= 2
+	// rows; only fall back to encodeRawBody when template mode does not apply.
 	if n >= 2 {
-		if body, ok := e.tryEncodeTemplateBody(muts, hasAux); ok && len(body) < len(bestBuf) {
-			bestBuf = body
-			bestMode = rmbModeTemplate
+		if body, mode, ok := e.tryEncodeTemplateBody(muts, hasAux); ok {
+			return finalizeRMBFrame(dst, start, mode, flags, n, body), nil
 		}
 	}
 
-	return finalizeRMBFrame(dst, start, bestMode, flags, n, bestBuf), nil
+	// Build raw fallback (guaranteed valid for any payload).
+	e.rawBuf = e.encodeRawBody(e.rawBuf[:0], muts, hasAux)
+	return finalizeRMBFrame(dst, start, rmbModeRaw, flags, n, e.rawBuf), nil
 }
 
 func finalizeRMBFrame(dst []byte, start int, mode, flags uint8, rows int, body []byte) []byte {
@@ -387,7 +389,7 @@ func (e *CompactBatchEncoder) encodeRawBody(dst []byte, muts []Mutation, hasAux 
 	return dst
 }
 
-func (e *CompactBatchEncoder) tryEncodeTemplateBody(muts []Mutation, hasAux bool) ([]byte, bool) {
+func (e *CompactBatchEncoder) tryEncodeTemplateBody(muts []Mutation, hasAux bool) ([]byte, uint8, bool) {
 	n := len(muts)
 	e.staticArena = e.staticArena[:0]
 	e.holePos = e.holePos[:0]
@@ -478,7 +480,7 @@ func (e *CompactBatchEncoder) tryEncodeTemplateBody(muts []Mutation, hasAux bool
 		tmplRows++
 	}
 	if len(e.templates) == 0 || tmplRows == 0 || tmplRows*2 < valRows {
-		return nil, false
+		return nil, rmbModeRaw, false
 	}
 
 	// Count total holes across templates and classify each hole's codec in one pass.
@@ -499,6 +501,8 @@ func (e *CompactBatchEncoder) tryEncodeTemplateBody(muts []Mutation, hasAux bool
 			clear(hw.seen[:])
 			hw.ok = true
 			hw.kind = rmbHoleRaw
+			hw.st = 0
+			hw.count = 0
 			hw.allSame = true
 			hw.first = nil
 			hw.lcp = nil
@@ -509,14 +513,11 @@ func (e *CompactBatchEncoder) tryEncodeTemplateBody(muts []Mutation, hasAux bool
 	return e.finishTemplateBody(muts, hasAux, valRows, tmplRows, totalHoles)
 }
 
-func (e *CompactBatchEncoder) finishTemplateBody(muts []Mutation, hasAux bool, valRows, tmplRows, totalHoles int) ([]byte, bool) {
-	// Zero-alloc per-hole stats reusing e.keyNums as count+flags scratch.
-	// Use e.auxBuf to track seen/allInt/allStr cleanly.
-	counts := rmbGrowI64(e.keyNums[:0], totalHoles*2)
-	e.keyNums = counts
-	clear(counts)
-	// counts[idx*2] = row count for hole idx
-	// counts[idx*2+1] bit 0 = not allInt, bit 1 = not dictable, bit 2 = not allSame, bit 3 = not prefix-eligible
+func (e *CompactBatchEncoder) finishTemplateBody(muts []Mutation, hasAux bool, valRows, tmplRows, totalHoles int) ([]byte, uint8, bool) {
+	// Zero-alloc per-hole stats live inline on e.holeWork[idx].{count,st}.
+	totalRowHoles := len(e.rowHoles)
+	e.holeInts = rmbGrowI64(e.holeInts[:0], totalRowHoles)
+	e.holeCodes = rmbGrowU8(e.holeCodes[:0], totalRowHoles)
 
 	for i := range muts {
 		tid := e.rowTmpl[i]
@@ -526,43 +527,87 @@ func (e *CompactBatchEncoder) finishTemplateBody(muts []Mutation, hasAux bool, v
 		td := &e.templates[tid]
 		val := muts[i].Value
 		hOff := int(e.rowHoleOff[i])
-		for h := range int(td.holeCount) {
-			idx := int(td.holeStart) + h
-			sp := e.rowHoles[hOff+h]
+		hStart := int(td.holeStart)
+		hc := int(td.holeCount)
+		rowHoles := e.rowHoles[hOff : hOff+hc]
+		holeInts := e.holeInts[hOff : hOff+hc]
+		holeCodes := e.holeCodes[hOff : hOff+hc]
+		holeWork := e.holeWork[hStart : hStart+hc]
+		for h := range hc {
+			sp := rowHoles[h]
 			tok := val[sp.off : sp.off+sp.len]
-			hw := &e.holeWork[idx]
-			c := counts[idx*2]
-			st := counts[idx*2+1]
-			if c == 0 {
+			hw := &holeWork[h]
+			if hw.count == 0 {
 				hw.first = tok
 				hw.lcp = tok
+				st := uint8(0)
+				if len(tok) < 4 {
+					st |= 8
+				}
 				if iv, ok := parseCanonicalIntStrict(tok); ok {
 					hw.base = iv
 					hw.prev = iv
+					holeInts[h] = iv
 				} else {
 					st |= 1
 				}
-			} else {
-				if st&4 == 0 && !bytes.Equal(hw.first, tok) {
-					st |= 4
+				if len(tok) > rmbMaxDictEntry {
+					st |= 2
+				} else if code, ok := hw.upsertDict(tok); ok {
+					holeCodes[h] = uint8(code)
+				} else {
+					st |= 2
 				}
-				if st&1 == 0 {
-					if _, ok := parseCanonicalIntStrict(tok); !ok {
-						st |= 1
+				hw.st = st
+				hw.count = 1
+				continue
+			}
+			st := hw.st
+			// Fast path for constant columns: skip int parse, LCP, and dict hash/probe.
+			if st&4 == 0 {
+				if equalBytesInline(hw.first, tok) {
+					if st&1 == 0 {
+						holeInts[h] = hw.base
+					}
+					if st&2 == 0 {
+						holeCodes[h] = 0
+					}
+					hw.count++
+					continue
+				}
+				st |= 4
+			}
+			if st&1 == 0 {
+				if iv, ok := parseCanonicalIntStrict(tok); ok {
+					holeInts[h] = iv
+				} else {
+					st |= 1
+					// Lazily compute LCP over prior rows only when a hole flips int -> non-int.
+					if st&8 == 0 {
+						hw.lcp = e.recomputeHoleLCP(muts, i, tid, h, hw.lcp)
+						if len(hw.lcp) < 4 {
+							st |= 8
+						}
 					}
 				}
-				if len(hw.lcp) > 0 {
-					hw.lcp = commonPrefix(hw.lcp, tok)
+			} else if st&8 == 0 {
+				hw.lcp = commonPrefix(hw.lcp, tok)
+				if len(hw.lcp) < 4 {
+					st |= 8
 				}
 			}
 			// Skip dict hash inserts for integer holes once >8 distinct values.
 			if st&2 == 0 {
-				if (st&1 == 0 && len(hw.entries) > 8) || len(tok) > rmbMaxDictEntry || !hw.insertDict(tok) {
+				if (st&1 == 0 && len(hw.entries) > 8) || len(tok) > rmbMaxDictEntry {
+					st |= 2
+				} else if code, ok := hw.upsertDict(tok); ok {
+					holeCodes[h] = uint8(code)
+				} else {
 					st |= 2
 				}
 			}
-			counts[idx*2] = c + 1
-			counts[idx*2+1] = st
+			hw.st = st
+			hw.count++
 		}
 	}
 
@@ -572,8 +617,8 @@ func (e *CompactBatchEncoder) finishTemplateBody(muts []Mutation, hasAux bool, v
 		for h := range int(td.holeCount) {
 			idx := int(td.holeStart) + h
 			hw := &e.holeWork[idx]
-			c := counts[idx*2]
-			st := counts[idx*2+1]
+			c := int(hw.count)
+			st := hw.st
 			if c == 0 {
 				hw.kind = rmbHoleRaw
 				continue
@@ -584,7 +629,7 @@ func (e *CompactBatchEncoder) finishTemplateBody(muts []Mutation, hasAux bool, v
 			}
 			if st&1 == 0 {
 				// Integer delta beats dict when cardinality is high; check dict cost vs ~2B/row.
-				if st&2 == 0 && len(hw.entries) <= 8 && len(hw.arena) <= int(c) {
+				if st&2 == 0 && len(hw.entries) <= 8 && len(hw.arena) <= c {
 					hw.kind = rmbHoleDict
 				} else {
 					hw.kind = rmbHoleIntDelta
@@ -592,15 +637,15 @@ func (e *CompactBatchEncoder) finishTemplateBody(muts []Mutation, hasAux bool, v
 				continue
 			}
 			if st&2 == 0 {
-				dictCost := 1 + len(hw.entries) + len(hw.arena) + int(c)
-				rawEst := int(c) * (1 + max(1, len(hw.arena)/max(1, len(hw.entries))))
+				dictCost := 1 + len(hw.entries) + len(hw.arena) + c
+				rawEst := c * (1 + max(1, len(hw.arena)/max(1, len(hw.entries))))
 				if dictCost < rawEst {
 					hw.kind = rmbHoleDict
 					continue
 				}
 			}
 			// Check common prefix saving (>= 4 bytes shared saves space over raw).
-			if len(hw.lcp) >= 4 {
+			if st&8 == 0 && len(hw.lcp) >= 4 {
 				hw.kind = rmbHoleStrPrefix
 				continue
 			}
@@ -608,19 +653,20 @@ func (e *CompactBatchEncoder) finishTemplateBody(muts []Mutation, hasAux bool, v
 		}
 	}
 
-	// Emit body into e.bodyBuf.
+	// Emit shared prefix (keys + meta + aux) once into e.bodyBuf.
 	dst := e.bodyBuf[:0]
 	dst = e.encodeKeys(dst, muts)
 	dst = encodeMeta(dst, muts)
 	if hasAux {
 		dst = encodeAux(dst, muts)
 	}
+	prefixEnd := len(dst)
 
 	// Emit templates + hole specs.
 	dst = append(dst, uint8(len(e.templates)))
 	for t := range e.templates {
 		td := &e.templates[t]
-		dst = binary.AppendUvarint(dst, uint64(td.staticLen))
+		dst = appendUvarintFast(dst, uint64(td.staticLen))
 		dst = append(dst, e.staticArena[td.staticOff:td.staticOff+td.staticLen]...)
 		dst = binary.LittleEndian.AppendUint16(dst, td.holeCount)
 		for h := range int(td.holeCount) {
@@ -668,11 +714,13 @@ func (e *CompactBatchEncoder) finishTemplateBody(muts []Mutation, hasAux bool, v
 	}
 	e.auxBuf = seenInt
 
+	rawValBytes := 0
 	for i := range muts {
 		m := &muts[i]
 		if !m.Kind.StoresRow() {
 			continue
 		}
+		rawValBytes += uvarintLen(uint64(len(m.Value))) + len(m.Value)
 		tid := e.rowTmpl[i]
 		if !allSingle {
 			dst = append(dst, tid)
@@ -684,99 +732,126 @@ func (e *CompactBatchEncoder) finishTemplateBody(muts []Mutation, hasAux bool, v
 		td := &e.templates[tid]
 		val := m.Value
 		hOff := int(e.rowHoleOff[i])
-		for h := range int(td.holeCount) {
-			idx := int(td.holeStart) + h
+		hStart := int(td.holeStart)
+		hc := int(td.holeCount)
+		for h := range hc {
+			idx := hStart + h
+			slotIdx := hOff + h
 			hw := &e.holeWork[idx]
-			sp := e.rowHoles[hOff+h]
-			tok := val[sp.off : sp.off+sp.len]
 			switch hw.kind {
 			case rmbHoleConst:
 				// 0 bytes!
 			case rmbHoleDict:
-				code := hw.lookupDict(tok)
-				dst = append(dst, uint8(code))
+				dst = append(dst, e.holeCodes[slotIdx])
 			case rmbHoleIntDelta:
-				iv, _ := parseCanonicalIntStrict(tok)
+				iv := e.holeInts[slotIdx]
 				if seenInt[idx] == 0 {
 					seenInt[idx] = 1
 					hw.prev = iv
 					// First value stored in header as hw.base -> 0 bytes!
 				} else {
-					dst = binary.AppendUvarint(dst, zigzagEncode(iv-hw.prev))
+					dst = appendUvarintFast(dst, zigzagEncode(iv-hw.prev))
 					hw.prev = iv
 				}
 			case rmbHoleStrPrefix:
-				dst = appendUvarintBytes(dst, tok[len(hw.lcp):])
+				sp := e.rowHoles[slotIdx]
+				dst = appendUvarintBytes(dst, val[sp.off+uint32(len(hw.lcp)):sp.off+sp.len])
 			default:
-				dst = appendUvarintBytes(dst, tok)
+				sp := e.rowHoles[slotIdx]
+				dst = appendUvarintBytes(dst, val[sp.off:sp.off+sp.len])
 			}
 		}
 	}
 
+	if len(dst)-prefixEnd < rawValBytes {
+		e.bodyBuf = dst
+		return dst, rmbModeTemplate, true
+	}
+	// Template section did not beat raw values; keep shared prefix and emit raw values.
+	dst = dst[:prefixEnd]
+	for i := range muts {
+		if muts[i].Kind.StoresRow() {
+			dst = appendUvarintBytes(dst, muts[i].Value)
+		}
+	}
 	e.bodyBuf = dst
-	return dst, true
+	return dst, rmbModeRaw, true
 }
 
-func (hw *rmbDictBuild) insertDict(tok []byte) bool {
-	if hw.lookupDict(tok) >= 0 {
-		return true
-	}
-	if len(hw.entries) >= rmbMaxDictSize {
-		return false
-	}
-	h := fnvHash(tok) & 63
-	for range 64 {
+func (hw *rmbDictBuild) upsertDict(tok []byte) (int, bool) {
+	h := rmbFastHash(tok) & 127
+	for range 128 {
 		slot := hw.seen[h]
 		if slot == 0 {
+			if len(hw.entries) >= rmbMaxDictSize {
+				return -1, false
+			}
 			off := uint32(len(hw.arena))
 			hw.arena = append(hw.arena, tok...)
 			id := len(hw.entries)
 			hw.entries = append(hw.entries, rmbBytesSpan{off: off, len: uint32(len(tok))})
 			hw.seen[h] = int16(id + 1)
-			return true
-		}
-		h = (h + 1) & 63
-	}
-	return false
-}
-
-func (hw *rmbDictBuild) lookupDict(tok []byte) int {
-	h := fnvHash(tok) & 63
-	for range 64 {
-		slot := hw.seen[h]
-		if slot == 0 {
-			return -1
+			return id, true
 		}
 		sp := hw.entries[slot-1]
-		if bytes.Equal(hw.arena[sp.off:sp.off+sp.len], tok) {
-			return int(slot - 1)
+		if int(sp.len) == len(tok) && equalBytesInline(hw.arena[sp.off:sp.off+sp.len], tok) {
+			return int(slot - 1), true
 		}
-		h = (h + 1) & 63
+		h = (h + 1) & 127
 	}
-	return -1
+	return -1, false
+}
+
+func (e *CompactBatchEncoder) recomputeHoleLCP(muts []Mutation, upToRow int, tid uint8, holeIdx int, lcp []byte) []byte {
+	for j := 0; j <= upToRow && len(lcp) >= 4; j++ {
+		if e.rowTmpl[j] != tid {
+			continue
+		}
+		sp := e.rowHoles[int(e.rowHoleOff[j])+holeIdx]
+		lcp = commonPrefix(lcp, muts[j].Value[sp.off:sp.off+sp.len])
+	}
+	return lcp
 }
 
 // matchTemplateFast checks whether val matches an existing template's static
 // bytes and hole positions in one pass, populating e.auxHoles directly.
 func (e *CompactBatchEncoder) matchTemplateFast(val, static []byte, holePos []uint16) bool {
-	if len(val) < len(static) {
+	valLen := len(val)
+	if valLen < len(static) {
 		return false
 	}
 	vi := 0
 	si := uint16(0)
 	for h, hp := range holePos {
 		segLen := int(hp - si)
-		if vi+segLen > len(val) {
+		if vi+segLen > valLen {
 			return false
 		}
 		if segLen > 0 {
-			if !bytes.Equal(val[vi:vi+segLen], static[si:hp]) {
+			if !equalBytesInline(val[vi:vi+segLen], static[si:hp]) {
 				return false
 			}
 			vi += segLen
 			si = hp
 		}
-		end := scanJSONValue(val, vi)
+		var end int
+		c := val[vi]
+		if c == '"' {
+			end = scanJSONStringEnd(val, vi)
+		} else if c >= '0' && c <= '9' {
+			end = vi + 1
+			for end < valLen && val[end] >= '0' && val[end] <= '9' {
+				end++
+			}
+			if end < valLen {
+				d := val[end]
+				if d == '.' || d == 'e' || d == 'E' || d == '+' || d == '-' {
+					end = scanJSONNumberTail(val, end)
+				}
+			}
+		} else {
+			end = scanJSONValueSlow(val, vi)
+		}
 		if end < 0 {
 			return false
 		}
@@ -784,19 +859,51 @@ func (e *CompactBatchEncoder) matchTemplateFast(val, static []byte, holePos []ui
 		vi = end
 	}
 	tailLen := len(static) - int(si)
-	if vi+tailLen != len(val) {
+	if vi+tailLen != valLen {
 		return false
 	}
-	return bytes.Equal(val[vi:], static[si:])
+	return equalBytesInline(val[vi:], static[si:])
 }
 
-func fnvHash(b []byte) uint32 {
-	h := uint32(2166136261)
-	for _, c := range b {
-		h ^= uint32(c)
-		h *= 16777619
+func scanJSONNumberTail(src []byte, i int) int {
+	n := len(src)
+	for i < n {
+		d := src[i]
+		if (d >= '0' && d <= '9') || d == '.' || d == 'e' || d == 'E' || d == '+' || d == '-' {
+			i++
+			continue
+		}
+		break
 	}
-	return h
+	return i
+}
+
+func rmbFastHash(b []byte) uint32 {
+	const prime = uint64(0x9e3779b97f4a7c15)
+	n := len(b)
+	var x uint64
+	if n >= 8 {
+		x = binary.LittleEndian.Uint64(b[:8]) ^ binary.LittleEndian.Uint64(b[n-8:])
+	} else if n >= 4 {
+		x = uint64(binary.LittleEndian.Uint32(b[:4])) | (uint64(binary.LittleEndian.Uint32(b[n-4:])) << 32)
+	} else if n > 0 {
+		x = uint64(b[0]) | (uint64(b[n>>1]) << 8) | (uint64(b[n-1]) << 16)
+	}
+	h := (x ^ (uint64(n) * prime)) * prime
+	return uint32(h ^ (h >> 32))
+}
+
+func equalBytesInline(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	if a[0] != b[0] {
+		return false
+	}
+	return bytes.Equal(a, b)
 }
 
 // extractTemplate splits a JSON object into static punctuation/keys and scalar
@@ -887,18 +994,26 @@ func (e *CompactBatchEncoder) extractTemplate(src []byte) (static []byte, holes 
 }
 
 func scanJSONString(src []byte, start int) int {
+	return scanJSONStringEnd(src, start)
+}
+
+func scanJSONStringEndScalar(src []byte, start int) int {
 	if start >= len(src) || src[start] != '"' {
 		return -1
 	}
-	i := start + 1
-	for i < len(src) {
+	return scanJSONStringTailScalar(src, start+1)
+}
+
+func scanJSONStringTailScalar(src []byte, i int) int {
+	n := len(src)
+	for i < n {
 		c := src[i]
 		if c == '"' {
 			return i + 1
 		}
 		if c == '\\' {
 			i += 2
-			if i > len(src) {
+			if i > n {
 				return -1
 			}
 			continue
@@ -909,28 +1024,44 @@ func scanJSONString(src []byte, start int) int {
 }
 
 func scanJSONValue(src []byte, start int) int {
-	if start >= len(src) {
+	n := len(src)
+	if start >= n {
+		return -1
+	}
+	c := src[start]
+	if c == '"' {
+		return scanJSONStringEnd(src, start)
+	}
+	if c >= '0' && c <= '9' {
+		return scanJSONNumberTail(src, start+1)
+	}
+	return scanJSONValueSlow(src, start)
+}
+
+func scanJSONValueSlow(src []byte, start int) int {
+	n := len(src)
+	if start >= n {
 		return -1
 	}
 	switch src[start] {
-	case '"':
-		return scanJSONString(src, start)
+	case '-':
+		return scanJSONNumberTail(src, start+1)
 	case '[':
 		depth := 0
 		i := start
-		for i < len(src) {
-			c := src[i]
-			if c == '"' {
-				e := scanJSONString(src, i)
+		for i < n {
+			ch := src[i]
+			if ch == '"' {
+				e := scanJSONStringEnd(src, i)
 				if e < 0 {
 					return -1
 				}
 				i = e
 				continue
 			}
-			if c == '[' {
+			if ch == '[' {
 				depth++
-			} else if c == ']' {
+			} else if ch == ']' {
 				depth--
 				if depth == 0 {
 					return i + 1
@@ -940,57 +1071,63 @@ func scanJSONValue(src []byte, start int) int {
 		}
 		return -1
 	case 't':
-		if start+4 <= len(src) && string(src[start:start+4]) == "true" {
+		if start+4 <= n && binary.LittleEndian.Uint32(src[start:start+4]) == 0x65757274 { // "true"
 			return start + 4
 		}
 		return -1
 	case 'f':
-		if start+5 <= len(src) && string(src[start:start+5]) == "false" {
+		if start+5 <= n && binary.LittleEndian.Uint32(src[start:start+4]) == 0x736c6166 && src[start+4] == 'e' { // "false"
 			return start + 5
 		}
 		return -1
 	case 'n':
-		if start+4 <= len(src) && string(src[start:start+4]) == "null" {
+		if start+4 <= n && binary.LittleEndian.Uint32(src[start:start+4]) == 0x6c6c756e { // "null"
 			return start + 4
 		}
 		return -1
 	default:
-		if src[start] == '-' || (src[start] >= '0' && src[start] <= '9') {
-			i := start + 1
-			for i < len(src) {
-				c := src[i]
-				if (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' {
-					i++
-					continue
-				}
-				break
-			}
-			return i
-		}
 		return -1
 	}
 }
 
 func parseCanonicalIntStrict(b []byte) (int64, bool) {
-	if len(b) == 0 || len(b) > 20 {
+	n := len(b)
+	if n == 0 || n > 18 || b[0] < '0' || b[0] > '9' || (n > 1 && b[0] == '0') {
+		return parseCanonicalIntSlow(b)
+	}
+	u := int64(b[0] - '0')
+	for i := 1; i < n; i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		u = u*10 + int64(c-'0')
+	}
+	return u, true
+}
+
+func parseCanonicalIntSlow(b []byte) (int64, bool) {
+	n := len(b)
+	if n == 0 || n > 20 {
 		return 0, false
 	}
+	c0 := b[0]
 	neg := false
 	i := 0
-	if b[0] == '-' {
+	if c0 == '-' {
 		neg = true
 		i = 1
-		if i >= len(b) {
+		if i >= n {
 			return 0, false
 		}
 	}
-	if len(b)-i > 1 && b[i] == '0' {
+	if n-i > 1 && b[i] == '0' {
 		return 0, false
 	}
 	var u uint64
 	const maxPos = uint64(1)<<63 - 1
 	const maxNeg = uint64(1) << 63
-	for ; i < len(b); i++ {
+	for ; i < n; i++ {
 		c := b[i]
 		if c < '0' || c > '9' {
 			return 0, false
@@ -1419,8 +1556,10 @@ func (c *CompactBatchCursor) nextRowInto(keyDst, valDst []byte, timesDst *hlc.St
 	ok bool,
 	err error,
 ) {
+	body := c.body
+	bodyLen := len(body)
 	if c.rowIdx >= c.rows {
-		if c.valPos != len(c.body) {
+		if c.valPos != bodyLen {
 			return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 		}
 		return 0, nil, nil, false, 0, Digest{}, false, false, nil
@@ -1432,14 +1571,14 @@ func (c *CompactBatchCursor) nextRowInto(keyDst, valDst []byte, timesDst *hlc.St
 	key = keyDst[:0]
 	switch c.keyMode {
 	case rmbKeyRaw:
-		kb, next, valid := readUvarintBytes(c.body, c.keyPos)
+		kb, next, valid := readUvarintBytes(body, c.keyPos)
 		if !valid {
 			return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 		}
 		key = append(key, kb...)
 		c.keyPos = next
 	case rmbKeyPrefix:
-		sb, next, valid := readUvarintBytes(c.body, c.keyPos)
+		sb, next, valid := readUvarintBytes(body, c.keyPos)
 		if !valid {
 			return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 		}
@@ -1451,7 +1590,7 @@ func (c *CompactBatchCursor) nextRowInto(keyDst, valDst []byte, timesDst *hlc.St
 		if row == 0 {
 			num = c.keyPrev
 		} else {
-			u, n := binary.Uvarint(c.body[c.keyPos:])
+			u, n := binary.Uvarint(body[c.keyPos:])
 			if n <= 0 {
 				return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 			}
@@ -1470,23 +1609,23 @@ func (c *CompactBatchCursor) nextRowInto(keyDst, valDst []byte, timesDst *hlc.St
 	if c.metaMode == rmbMetaConst {
 		kind = c.metaConst
 	} else {
-		kind = MutationKind(c.body[c.metaPos+row])
+		kind = MutationKind(body[c.metaPos+row])
 	}
 
 	// 3. Decode optional aux.
 	if c.flags&rmbFlagHasAux != 0 {
-		af := c.body[c.auxPos]
+		af := body[c.auxPos]
 		c.auxPos++
 		if af&rmbAuxTimes != 0 {
 			if timesDst != nil {
-				copy(timesDst[:], c.body[c.auxPos:c.auxPos+hlc.StatementTimesBytes])
+				copy(timesDst[:], body[c.auxPos:c.auxPos+hlc.StatementTimesBytes])
 			}
 			c.auxPos += hlc.StatementTimesBytes
 			hasTimes = true
 		}
 		if af&rmbAuxCompare != 0 {
-			expLen = binary.LittleEndian.Uint64(c.body[c.auxPos : c.auxPos+8])
-			copy(expDigest[:], c.body[c.auxPos+8:c.auxPos+MutationDigestCompareBytes])
+			expLen = binary.LittleEndian.Uint64(body[c.auxPos : c.auxPos+8])
+			copy(expDigest[:], body[c.auxPos+8:c.auxPos+MutationDigestCompareBytes])
 			c.auxPos += MutationDigestCompareBytes
 		}
 		returnDoc = af&rmbAuxReturnDoc != 0
@@ -1498,7 +1637,7 @@ func (c *CompactBatchCursor) nextRowInto(keyDst, valDst []byte, timesDst *hlc.St
 		return kind, key, val, hasTimes, expLen, expDigest, returnDoc, true, nil
 	}
 	if c.mode == rmbModeRaw {
-		vb, next, valid := readUvarintBytes(c.body, c.valPos)
+		vb, next, valid := readUvarintBytes(body, c.valPos)
 		if !valid || len(vb) > MaxMutationValueBytes {
 			return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 		}
@@ -1508,17 +1647,18 @@ func (c *CompactBatchCursor) nextRowInto(keyDst, valDst []byte, timesDst *hlc.St
 	}
 
 	var tid uint8
+	valPos := c.valPos
 	if c.allSingle {
 		tid = 0
 	} else {
-		if c.valPos >= len(c.body) {
+		if valPos >= bodyLen {
 			return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 		}
-		tid = c.body[c.valPos]
-		c.valPos++
+		tid = body[valPos]
+		valPos++
 	}
 	if tid == rmbRawSentinel {
-		vb, next, valid := readUvarintBytes(c.body, c.valPos)
+		vb, next, valid := readUvarintBytes(body, valPos)
 		if !valid || len(vb) > MaxMutationValueBytes {
 			return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 		}
@@ -1530,10 +1670,11 @@ func (c *CompactBatchCursor) nextRowInto(keyDst, valDst []byte, timesDst *hlc.St
 		return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 	}
 	td := &c.templates[tid]
-	static := c.body[td.staticOff : td.staticOff+td.staticLen]
+	static := body[td.staticOff : td.staticOff+td.staticLen]
 	staticAt := uint16(0)
 	hBase := int(td.holeStart)
-	for h := range int(td.holeCount) {
+	hc := int(td.holeCount)
+	for h := range hc {
 		idx := hBase + h
 		hp := c.holePos[idx]
 		val = append(val, static[staticAt:hp]...)
@@ -1541,54 +1682,55 @@ func (c *CompactBatchCursor) nextRowInto(keyDst, valDst []byte, timesDst *hlc.St
 		hs := &c.holes[idx]
 		switch hs.kind {
 		case rmbHoleConst:
-			val = append(val, c.body[hs.constOff:hs.constOff+hs.constLen]...)
+			val = append(val, body[hs.constOff:hs.constOff+hs.constLen]...)
 		case rmbHoleDict:
-			if c.valPos >= len(c.body) {
+			if valPos >= bodyLen {
 				return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 			}
-			code := int(c.body[c.valPos])
-			c.valPos++
+			code := int(body[valPos])
+			valPos++
 			if code >= int(hs.dictCount) {
 				return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 			}
 			sp := c.dictEntries[int(hs.dictStart)+code]
-			val = append(val, c.body[sp.off:sp.off+sp.len]...)
+			val = append(val, body[sp.off:sp.off+sp.len]...)
 		case rmbHoleIntDelta:
 			var iv int64
 			if !c.holeSeen[idx] {
 				c.holeSeen[idx] = true
 				iv = hs.base
 			} else {
-				u, n := binary.Uvarint(c.body[c.valPos:])
+				u, n := binary.Uvarint(body[valPos:])
 				if n <= 0 {
 					return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 				}
-				c.valPos += n
+				valPos += n
 				iv = hs.prevInt + zigzagDecode(u)
 				hs.prevInt = iv
 			}
 			val = appendSignedInt(val, iv)
 		case rmbHoleStrPrefix:
-			tb, next, valid := readUvarintBytes(c.body, c.valPos)
+			tb, next, valid := readUvarintBytes(body, valPos)
 			if !valid {
 				return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 			}
-			val = append(val, c.body[hs.constOff:hs.constOff+hs.constLen]...)
+			val = append(val, body[hs.constOff:hs.constOff+hs.constLen]...)
 			val = append(val, tb...)
-			c.valPos = next
+			valPos = next
 		default:
-			vb, next, valid := readUvarintBytes(c.body, c.valPos)
+			vb, next, valid := readUvarintBytes(body, valPos)
 			if !valid {
 				return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 			}
 			val = append(val, vb...)
-			c.valPos = next
+			valPos = next
 		}
 		if len(val) > MaxMutationValueBytes {
 			return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 		}
 	}
 	val = append(val, static[staticAt:]...)
+	c.valPos = valPos
 	return kind, key, val, hasTimes, expLen, expDigest, returnDoc, true, nil
 }
 
@@ -1639,6 +1781,14 @@ var compactBatchCursorPool = sync.Pool{
 func commonPrefix(a, b []byte) []byte {
 	n := min(len(a), len(b))
 	i := 0
+	for n-i >= 8 {
+		va := binary.LittleEndian.Uint64(a[i : i+8])
+		vb := binary.LittleEndian.Uint64(b[i : i+8])
+		if diff := va ^ vb; diff != 0 {
+			return a[:i+bits.TrailingZeros64(diff)/8]
+		}
+		i += 8
+	}
 	for i < n && a[i] == b[i] {
 		i++
 	}
@@ -1654,8 +1804,17 @@ func zigzagDecode(u uint64) int64 {
 }
 
 func uvarintLen(u uint64) int {
-	var b [binary.MaxVarintLen64]byte
-	return binary.PutUvarint(b[:], u)
+	return (bits.Len64(u|1) + 6) / 7
+}
+
+func appendUvarintFast(dst []byte, u uint64) []byte {
+	if u < 0x80 {
+		return append(dst, byte(u))
+	}
+	if u < 0x4000 {
+		return append(dst, byte(u)|0x80, byte(u>>7))
+	}
+	return binary.AppendUvarint(dst, u)
 }
 
 func readUvarintBytes(src []byte, pos int) ([]byte, int, bool) {

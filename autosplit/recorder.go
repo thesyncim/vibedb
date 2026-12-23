@@ -3,7 +3,6 @@ package autosplit
 import (
 	"errors"
 	"sync"
-	"sync/atomic"
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -16,19 +15,26 @@ const (
 
 var ErrInvalidRecorder = errors.New("autosplit: invalid recorder")
 
-type recorderLane struct {
+type recorderLaneBody struct {
 	mu     sync.Mutex
 	sketch Sketch
 }
 
-// Recorder is a bounded striped concurrent telemetry window. The routed hot
-// path pays one relaxed lane ticket plus one normally uncontended small lock;
-// all sketch storage is allocated at construction and never grows with bucket
-// count, tenant count, or request count.
+const recorderLanePad = (128 - unsafe.Sizeof(recorderLaneBody{})%128) % 128
+
+type recorderLane struct {
+	recorderLaneBody
+	// Pad each lane to a 128-byte boundary so concurrent updates never false-share.
+	_ [recorderLanePad]byte
+}
+
+// Recorder is a bounded striped concurrent telemetry window. Observations hash
+// into a goroutine-affine, 128-byte-aligned lane without any global ticket
+// atomic, probing with TryLock before blocking on the home lane. All sketch
+// storage is allocated at construction and never grows.
 type Recorder struct {
 	source SourceIdentity
 	lanes  []recorderLane
-	next   atomic.Uint32
 	rotate sync.Mutex
 }
 
@@ -165,12 +171,35 @@ func (r *Recorder) ObserveUnknown(load LoadVector, fanoutWeight uint32) bool {
 	return true
 }
 
+func recorderLaneHint(n uint32) uint32 {
+	var marker byte
+	address := uintptr(unsafe.Pointer(&marker))
+	h := uint32(((uint64(address) >> 4) * 0x9e3779b97f4a7c15) >> 32)
+	return h % n
+}
+
 func (r *Recorder) acquireLane() *recorderLane {
 	if r == nil || len(r.lanes) == 0 {
 		return nil
 	}
-	ordinal := r.next.Add(1) - 1
-	lane := &r.lanes[int(ordinal%uint32(len(r.lanes)))]
+	n := uint32(len(r.lanes))
+	start := recorderLaneHint(n)
+	if n == 1 {
+		lane := &r.lanes[0]
+		lane.mu.Lock()
+		return lane
+	}
+	for probe := uint32(0); probe < n; probe++ {
+		idx := start + probe
+		if idx >= n {
+			idx -= n
+		}
+		lane := &r.lanes[idx]
+		if lane.mu.TryLock() {
+			return lane
+		}
+	}
+	lane := &r.lanes[start]
 	lane.mu.Lock()
 	return lane
 }

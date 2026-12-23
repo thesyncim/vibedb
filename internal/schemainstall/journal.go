@@ -106,7 +106,8 @@ func (journal *FileJournal) Publish(ctx context.Context, expected uint64, next R
 	if !found && len(journal.records) == journal.maxRecords {
 		return ErrBound
 	}
-	raw, err := appendRecord(make([]byte, 0, recordBytes), next)
+	var rawBuf [recordBytes]byte
+	raw, err := appendRecord(rawBuf[:0], next)
 	if err != nil {
 		return err
 	}
@@ -201,7 +202,8 @@ func (journal *FileJournal) recover() error {
 			_ = file.Close()
 			return errors.Join(ErrInvalid, statErr)
 		}
-		raw := make([]byte, recordBytes)
+		var rawBuf [recordBytes]byte
+		raw := rawBuf[:]
 		_, readErr := io.ReadFull(file, raw)
 		var trailing [1]byte
 		count, trailingErr := file.Read(trailing[:])

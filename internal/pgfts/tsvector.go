@@ -590,10 +590,27 @@ func (v *TSVector) FindLexeme(lex []byte) int {
 		return -1
 	}
 	lo, hi := 0, len(v.Entries)
+	var first byte
+	hasFirst := len(lex) > 0
+	if hasFirst {
+		first = lex[0]
+	}
+	arena := v.Arena
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
 		e := v.Entries[mid]
-		cmp := bytes.Compare(v.Arena[e.ArenaOff:e.ArenaOff+e.ArenaLen], lex)
+		if hasFirst && e.ArenaLen > 0 {
+			c := arena[e.ArenaOff]
+			if c != first {
+				if c < first {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+				continue
+			}
+		}
+		cmp := bytes.Compare(arena[e.ArenaOff:e.ArenaOff+e.ArenaLen], lex)
 		if cmp == 0 {
 			return mid
 		}
@@ -613,10 +630,27 @@ func (v *TSVector) LowerBoundLexeme(prefix []byte) int {
 		return 0
 	}
 	lo, hi := 0, len(v.Entries)
+	var first byte
+	hasFirst := len(prefix) > 0
+	if hasFirst {
+		first = prefix[0]
+	}
+	arena := v.Arena
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
 		e := v.Entries[mid]
-		if bytes.Compare(v.Arena[e.ArenaOff:e.ArenaOff+e.ArenaLen], prefix) < 0 {
+		if hasFirst && e.ArenaLen > 0 {
+			c := arena[e.ArenaOff]
+			if c != first {
+				if c < first {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+				continue
+			}
+		}
+		if bytes.Compare(arena[e.ArenaOff:e.ArenaOff+e.ArenaLen], prefix) < 0 {
 			lo = mid + 1
 		} else {
 			hi = mid
@@ -794,7 +828,11 @@ func FormatTSVectorAppend(dst []byte, v *TSVector) []byte {
 
 // String returns the canonical PostgreSQL text representation of v.
 func (v *TSVector) String() string {
-	return string(FormatTSVectorAppend(nil, v))
+	if v == nil || len(v.Entries) == 0 {
+		return ""
+	}
+	buf := make([]byte, 0, len(v.Arena)+len(v.Entries)*4+len(v.Positions)*4)
+	return string(FormatTSVectorAppend(buf, v))
 }
 
 func appendPGQuotedLexeme(dst, lex []byte) []byte {
@@ -809,6 +847,5 @@ func appendPGQuotedLexeme(dst, lex []byte) []byte {
 			dst = append(dst, b)
 		}
 	}
-	dst = append(dst, '\'')
-	return dst
+	return append(dst, '\'')
 }

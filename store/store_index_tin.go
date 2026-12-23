@@ -124,6 +124,10 @@ type tinCacheEntry struct {
 func (c *Table) TinIndex(s Snapshot, name string) (*tin.Index, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.tinIndexLocked(s, name)
+}
+
+func (c *Table) tinIndexLocked(s Snapshot, name string) (*tin.Index, error) {
 	tdef, ok := c.tinDefs[name]
 	if !ok {
 		return nil, ErrIndexNotFound
@@ -192,7 +196,7 @@ func (c *Table) TinIndex(s Snapshot, name string) (*tin.Index, error) {
 			}
 		}
 		if len(c.tinCache) >= maxTinCacheStates {
-			c.tinCache = make(map[*State]map[string]tinCacheEntry)
+			clear(c.tinCache)
 		}
 	}
 	if c.tinCache == nil {
@@ -230,6 +234,10 @@ func (c *Table) TinSegments(s Snapshot, name string, n int) ([]*tin.Index, error
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.tinSegmentsLocked(s, name, n)
+}
+
+func (c *Table) tinSegmentsLocked(s Snapshot, name string, n int) ([]*tin.Index, error) {
 	tdef, ok := c.tinDefs[name]
 	if !ok {
 		return nil, ErrIndexNotFound
@@ -245,7 +253,7 @@ func (c *Table) TinSegments(s Snapshot, name string, n int) ([]*tin.Index, error
 	} else {
 		c.evictTinSegCacheLocked()
 	}
-	var ids []uint32
+	ids := make([]uint32, 0, state.ChunkCount)
 	state.Chunks.Each(func(id uint32, _ *Chunk) bool {
 		ids = append(ids, id)
 		return true
@@ -257,14 +265,18 @@ func (c *Table) TinSegments(s Snapshot, name string, n int) ([]*tin.Index, error
 		return nil, nil
 	}
 	segs := make([]*tin.Index, n)
-	errs := make([]error, n)
-	var wg sync.WaitGroup
-	for i := range segs {
-		lo := len(ids) * i / n
-		hi := len(ids) * (i + 1) / n
-		wg.Add(1)
-		go func(i int, chunkIDs []uint32) {
-			defer wg.Done()
+	if n == 1 {
+		ix := tin.NewIndex()
+		for _, id := range ids {
+			if err := addChunkToIndex(ix, id, state.Chunks.Get(id), tdef.pointer); err != nil {
+				return nil, err
+			}
+		}
+		segs[0] = ix
+	} else {
+		errs := make([]error, n)
+		var wg sync.WaitGroup
+		buildSeg := func(i int, chunkIDs []uint32) {
 			ix := tin.NewIndex()
 			for _, id := range chunkIDs {
 				if err := addChunkToIndex(ix, id, state.Chunks.Get(id), tdef.pointer); err != nil {
@@ -273,12 +285,22 @@ func (c *Table) TinSegments(s Snapshot, name string, n int) ([]*tin.Index, error
 				}
 			}
 			segs[i] = ix
-		}(i, ids[lo:hi])
-	}
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return nil, err
+		}
+		for i := range n - 1 {
+			lo := len(ids) * i / n
+			hi := len(ids) * (i + 1) / n
+			wg.Add(1)
+			go func(i int, chunkIDs []uint32) {
+				defer wg.Done()
+				buildSeg(i, chunkIDs)
+			}(i, ids[lo:hi])
+		}
+		buildSeg(n-1, ids[len(ids)*(n-1)/n:])
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	if c.tinSegCache == nil {
@@ -307,25 +329,28 @@ func (c *Table) evictTinSegCacheLocked() {
 		}
 	}
 	if len(c.tinSegCache) >= maxTinCacheStates {
-		c.tinSegCache = make(map[*State]map[tinSegKey][]*tin.Index)
+		clear(c.tinSegCache)
 	}
 }
 
 // TinSegmentsForPath resolves the definition covering path and returns the
 // n-way segmented build TinSegments makes for s.
 func (c *Table) TinSegmentsForPath(s Snapshot, path string, n int) ([]*tin.Index, error) {
+	if n <= 0 {
+		return nil, fmt.Errorf("%w: segment count %d", ErrIndexDefinition, n)
+	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	name := ""
 	for candidate, tdef := range c.tinDefs {
 		if tdef.path == path && (name == "" || candidate < name) {
 			name = candidate
 		}
 	}
-	c.mu.Unlock()
 	if name == "" {
 		return nil, ErrIndexNotFound
 	}
-	return c.TinSegments(s, name, n)
+	return c.tinSegmentsLocked(s, name, n)
 }
 
 // TinSegmentsForPath returns the segmented build over snapshot s for the
@@ -544,6 +569,7 @@ func (s Snapshot) TinIndexForPath(path string) (*tin.Index, error) {
 // TinIndex.
 func (c *Table) TinIndexForPath(s Snapshot, path string) (*tin.Index, error) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	name := ""
 	for candidate, tdef := range c.tinDefs {
 		// Definitions over one path hold identical content, but the
@@ -554,11 +580,10 @@ func (c *Table) TinIndexForPath(s Snapshot, path string) (*tin.Index, error) {
 			name = candidate
 		}
 	}
-	c.mu.Unlock()
 	if name == "" {
 		return nil, ErrIndexNotFound
 	}
-	return c.TinIndex(s, name)
+	return c.tinIndexLocked(s, name)
 }
 
 // TinHit is one ranked full-text hit: the document key and its BM25 score.

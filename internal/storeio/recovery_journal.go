@@ -903,10 +903,9 @@ func EncodeRecoveryRecord(
 		return 0, fmt.Errorf("%w: record buffer has %d bytes, need %d", ErrInvalidWrite, len(dst), padded)
 	}
 	buf := dst[:padded]
-	clear(buf)
 	binary.LittleEndian.PutUint32(buf[0:4], recoveryRecordMagic)
 	binary.LittleEndian.PutUint16(buf[4:6], rec.Kind)
-	// buf[6:8] reserved zero.
+	buf[6], buf[7] = 0, 0
 	binary.LittleEndian.PutUint64(buf[8:16], rec.Sequence)
 	binary.LittleEndian.PutUint64(buf[16:24], rec.Generation)
 	binary.LittleEndian.PutUint32(buf[24:28], uint32(len(rec.Key)))
@@ -917,6 +916,9 @@ func EncodeRecoveryRecord(
 	checksum := PageChecksum(buf[:cursor])
 	binary.LittleEndian.PutUint32(buf[cursor:cursor+4], checksum)
 	binary.LittleEndian.PutUint32(buf[cursor+4:cursor+8], ^checksum)
+	if cursor+8 < len(buf) {
+		clear(buf[cursor+8:])
+	}
 	return padded, nil
 }
 
@@ -942,10 +944,9 @@ func encodeRecoveryBatchRecordPrepared(
 			ErrInvalidWrite, len(dst), plan.padded)
 	}
 	buf := dst[:plan.padded]
-	clear(buf)
 	binary.LittleEndian.PutUint32(buf[0:4], recoveryRecordMagic)
 	binary.LittleEndian.PutUint16(buf[4:6], rec.Kind)
-	// buf[6:8] reserved zero.
+	buf[6], buf[7] = 0, 0
 	binary.LittleEndian.PutUint64(buf[8:16], rec.Sequence)
 	binary.LittleEndian.PutUint64(buf[16:24], rec.Generation)
 	binary.LittleEndian.PutUint32(buf[24:28], uint32(len(rec.Entries)))
@@ -965,7 +966,7 @@ func encodeRecoveryBatchRecordPrepared(
 			return 0, fmt.Errorf("%w: batch plan no longer matches entries", ErrInvalidWrite)
 		}
 		binary.LittleEndian.PutUint16(buf[cursor:cursor+2], entry.Kind)
-		// buf[cursor+2:cursor+4] reserved zero.
+		buf[cursor+2], buf[cursor+3] = 0, 0
 		binary.LittleEndian.PutUint32(buf[cursor+4:cursor+8], uint32(len(entry.Key)))
 		binary.LittleEndian.PutUint32(buf[cursor+8:cursor+12], uint32(len(entry.Value)))
 		cursor += RecoveryBatchEntryHeaderSize
@@ -978,6 +979,9 @@ func encodeRecoveryBatchRecordPrepared(
 	checksum := PageChecksum(buf[:cursor])
 	binary.LittleEndian.PutUint32(buf[cursor:cursor+4], checksum)
 	binary.LittleEndian.PutUint32(buf[cursor+4:cursor+8], ^checksum)
+	if cursor+8 < uint64(len(buf)) {
+		clear(buf[cursor+8:])
+	}
 	return plan.padded, nil
 }
 

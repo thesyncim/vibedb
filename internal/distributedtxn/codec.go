@@ -4,10 +4,13 @@
 package distributedtxn
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
+	"math/bits"
+	"slices"
 	"unicode/utf8"
 )
 
@@ -104,6 +107,19 @@ func IntentScopesOverlap(a, b []IntentScope) bool {
 // A retry cannot retain the same SQL digest while widening or narrowing the
 // buckets it blocks.
 func TargetDigest(bucketBits uint8, scopes []IntentScope, mutation []byte) Digest {
+	if total := 7 + len(scopes)*8 + len(mutation); total <= 1280 {
+		var buf [1280]byte
+		buf[0], buf[1], buf[2], buf[3], buf[4] = 'V', 'P', 'D', '1', bucketBits
+		binary.LittleEndian.PutUint16(buf[5:7], uint16(len(scopes)))
+		pos := 7
+		for i := range scopes {
+			binary.LittleEndian.PutUint32(buf[pos:pos+4], scopes[i].Start)
+			binary.LittleEndian.PutUint32(buf[pos+4:pos+8], scopes[i].End)
+			pos += 8
+		}
+		pos += copy(buf[pos:], mutation)
+		return sha256.Sum256(buf[:pos])
+	}
 	hash := sha256.New()
 	domain := [5]byte{'V', 'P', 'D', '1', bucketBits}
 	_, _ = hash.Write(domain[:])
@@ -234,7 +250,8 @@ func AppendCoordinator(dst []byte, record CoordinatorRecord) ([]byte, error) {
 		return dst, ErrTooLarge
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, total)...)
+	dst = slices.Grow(dst, total)
+	dst = dst[:start+total]
 	out := dst[start:]
 	copy(out[:4], coordinatorMagic[:])
 	out[4] = FormatVersion
@@ -250,6 +267,7 @@ func AppendCoordinator(dst []byte, record CoordinatorRecord) ([]byte, error) {
 		out[cursor] = byte(len(p.Distribution))
 		out[cursor+1] = byte(len(p.Shard))
 		out[cursor+2] = byte(p.State)
+		out[cursor+3] = 0
 		binary.LittleEndian.PutUint64(out[cursor+4:cursor+12], p.AllocationGeneration)
 		binary.LittleEndian.PutUint64(out[cursor+12:cursor+20], p.OwnershipEpoch)
 		binary.LittleEndian.PutUint64(out[cursor+20:cursor+28], p.RoutingVersion)
@@ -362,7 +380,8 @@ func AppendTarget(dst []byte, record TargetRecord) ([]byte, error) {
 		return dst, ErrTooLarge
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, total)...)
+	dst = slices.Grow(dst, total)
+	dst = dst[:start+total]
 	out := dst[start:]
 	copy(out[:4], targetMagic[:])
 	out[4] = FormatVersion
@@ -380,6 +399,7 @@ func AppendTarget(dst []byte, record TargetRecord) ([]byte, error) {
 	binary.LittleEndian.PutUint64(out[100:108], record.CoordinatorRoutingVersion)
 	binary.LittleEndian.PutUint64(out[108:116], record.CoordinatorOwnershipEpoch)
 	out[116] = record.BucketBits
+	out[117] = 0
 	binary.LittleEndian.PutUint16(out[118:120], uint16(len(record.IntentScopes)))
 	cursor := targetHeaderBytes
 	copy(out[cursor:], record.CoordinatorDistribution)
@@ -509,28 +529,46 @@ func checksumOK(src []byte) bool {
 }
 
 func equal4(value []byte, magic [4]byte) bool {
-	return len(value) >= 4 && value[0] == magic[0] && value[1] == magic[1] &&
-		value[2] == magic[2] && value[3] == magic[3]
+	return len(value) >= 4 && binary.LittleEndian.Uint32(value) == binary.LittleEndian.Uint32(magic[:])
 }
 
 func compareBytes(a, b []byte) int {
+	return bytes.Compare(a, b)
+}
+
+// compareAndCommonPrefix returns the lexicographic ordering of a and b along
+// with their longest shared byte prefix length in a single word-wide pass.
+func compareAndCommonPrefix(a, b []byte) (int, int) {
 	n := len(a)
 	if len(b) < n {
 		n = len(b)
 	}
-	for i := 0; i < n; i++ {
-		if a[i] < b[i] {
-			return -1
+	i := 0
+	for i+8 <= n {
+		va := binary.LittleEndian.Uint64(a[i : i+8])
+		vb := binary.LittleEndian.Uint64(b[i : i+8])
+		if diff := va ^ vb; diff != 0 {
+			p := i + bits.TrailingZeros64(diff)>>3
+			if a[p] < b[p] {
+				return -1, p
+			}
+			return 1, p
 		}
-		if a[i] > b[i] {
-			return 1
+		i += 8
+	}
+	for ; i < n; i++ {
+		if a[i] != b[i] {
+			if a[i] < b[i] {
+				return -1, i
+			}
+			return 1, i
 		}
 	}
 	if len(a) < len(b) {
-		return -1
+		return -1, n
 	}
 	if len(a) > len(b) {
-		return 1
+		return 1, n
 	}
-	return 0
+	return 0, n
 }

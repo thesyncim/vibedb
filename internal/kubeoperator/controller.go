@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -47,8 +48,7 @@ type Controller struct {
 	metrics    *OperatorMetrics
 	queue      *WorkQueue
 
-	addrMu    sync.RWMutex
-	boundAddr string
+	boundAddr atomic.Pointer[string]
 }
 
 // NewController constructs a reconciling Controller for VibeDBCluster objects.
@@ -117,9 +117,10 @@ func (c *Controller) Handler() http.Handler { return c.metrics.Handler() }
 
 // BoundMetricsAddr returns the actual bound TCP address of the observability server.
 func (c *Controller) BoundMetricsAddr() string {
-	c.addrMu.RLock()
-	defer c.addrMu.RUnlock()
-	return c.boundAddr
+	if addr := c.boundAddr.Load(); addr != nil {
+		return *addr
+	}
+	return ""
 }
 
 // Run starts the observability server, optional leader election, watch stream,
@@ -143,9 +144,8 @@ func (c *Controller) Run(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("controller: listen metrics %q: %w", c.cfg.MetricsAddr, err)
 		}
-		c.addrMu.Lock()
-		c.boundAddr = ln.Addr().String()
-		c.addrMu.Unlock()
+		addr := ln.Addr().String()
+		c.boundAddr.Store(&addr)
 		metricsServer = &http.Server{
 			Handler:           c.metrics.Handler(),
 			ReadHeaderTimeout: 5 * time.Second,

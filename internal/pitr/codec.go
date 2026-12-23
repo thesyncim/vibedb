@@ -112,7 +112,7 @@ type SegmentEncoder struct {
 	rawBuf  []byte
 	outBuf  []byte
 	compBuf []byte
-	lz4Comp lz4.Compressor
+	lz4Comp *lz4.Compressor
 }
 
 // NewSegmentEncoder creates a reusable SegmentEncoder.
@@ -229,6 +229,9 @@ func (e *SegmentEncoder) Finalize() ([]byte, [32]byte, error) {
 			e.compBuf = make([]byte, bound)
 		} else {
 			e.compBuf = e.compBuf[:bound]
+		}
+		if e.lz4Comp == nil {
+			e.lz4Comp = new(lz4.Compressor)
 		}
 		n, err := e.lz4Comp.CompressBlock(e.rawBuf, e.compBuf)
 		if err != nil {
@@ -729,13 +732,14 @@ type segmentStreamWriter struct {
 	maxSegmentBytes int
 	compression     CompressionKind
 
-	enc       *SegmentEncoder
-	file      *os.File
-	fileHash  hash.Hash
-	nextSegID uint64
-	prevSHA   [32]byte
-	segments  int
-	closed    bool
+	enc        *SegmentEncoder
+	file       *os.File
+	fileHash   hash.Hash
+	nextSegID  uint64
+	prevSHA    [32]byte
+	segments   int
+	closed     bool
+	committing bool
 }
 
 func newSegmentStreamWriter(stagePath string, maxSegmentBytes int, compression CompressionKind) *segmentStreamWriter {
@@ -744,12 +748,14 @@ func newSegmentStreamWriter(stagePath string, maxSegmentBytes int, compression C
 	}
 	enc := NewSegmentEncoder()
 	enc.Reset(1, [32]byte{}, compression)
+	h := sha256Pool.Get().(hash.Hash)
+	h.Reset()
 	return &segmentStreamWriter{
 		stagePath:       stagePath,
 		maxSegmentBytes: maxSegmentBytes,
 		compression:     compression,
 		enc:             enc,
-		fileHash:        sha256.New(),
+		fileHash:        h,
 		nextSegID:       1,
 	}
 }
@@ -802,25 +808,43 @@ func (w *segmentStreamWriter) Commit(targetPath string) (segments int, lastSegSH
 	if w.segments == 0 {
 		return 0, [32]byte{}, [32]byte{}, nil
 	}
+	w.committing = true
 	if err := w.file.Sync(); err != nil {
+		w.committing = false
 		_ = w.Close()
 		return 0, [32]byte{}, [32]byte{}, fmt.Errorf("pitr: fsync staged vpit file: %w", err)
 	}
 	if err := w.Close(); err != nil {
+		w.committing = false
+		w.releaseHash()
 		return 0, [32]byte{}, [32]byte{}, fmt.Errorf("pitr: close staged vpit file: %w", err)
 	}
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o750); err != nil {
+		w.releaseHash()
 		return 0, [32]byte{}, [32]byte{}, fmt.Errorf("pitr: create parent directory for %q: %w", targetPath, err)
 	}
 	if err := os.Rename(w.stagePath, targetPath); err != nil {
+		w.releaseHash()
 		return 0, [32]byte{}, [32]byte{}, fmt.Errorf("pitr: rename %q -> %q: %w", w.stagePath, targetPath, err)
 	}
 	_ = syncDir(filepath.Dir(targetPath))
 	w.fileHash.Sum(fileSHA[:0])
+	w.committing = false
+	w.releaseHash()
 	return w.segments, w.prevSHA, fileSHA, nil
 }
 
+func (w *segmentStreamWriter) releaseHash() {
+	if w.fileHash != nil {
+		sha256Pool.Put(w.fileHash)
+		w.fileHash = nil
+	}
+}
+
 func (w *segmentStreamWriter) Close() error {
+	if !w.committing {
+		w.releaseHash()
+	}
 	if w.file == nil || w.closed {
 		return nil
 	}

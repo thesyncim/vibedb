@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -10,7 +9,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
@@ -28,9 +29,10 @@ const (
 	MaxGatewayIssuerLanes    = 1024
 )
 
+const gatewayIssuerGrantDomainStr = "vibedb/gateway/issuer-lane-grant\x00"
+
 var (
-	gatewayIssuerStoreMagic  = [4]byte{'V', 'I', 'S', '1'}
-	gatewayIssuerGrantDomain = []byte("vibedb/gateway/issuer-lane-grant\x00")
+	gatewayIssuerStoreMagic = [4]byte{'V', 'I', 'S', '1'}
 )
 
 // GatewayIssuerStoreOptions fixes one gateway installation's issuer identity.
@@ -75,7 +77,7 @@ type GatewayIssuerStore struct {
 	epoch        uint64
 	lanes        []requestledger.IssuerLane
 	secret       replication.Digest
-	closed       bool
+	closed       atomic.Bool
 }
 
 func OpenGatewayIssuerStore(options GatewayIssuerStoreOptions) (*GatewayIssuerStore, error) {
@@ -172,12 +174,7 @@ func installGatewayIssuerStore(path string, raw []byte) error {
 }
 
 func (store *GatewayIssuerStore) Contract() (GatewayIssuerContract, error) {
-	if store == nil {
-		return GatewayIssuerContract{}, ErrGatewayIssuerStore
-	}
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	if store.closed {
+	if store == nil || store.closed.Load() {
 		return GatewayIssuerContract{}, ErrGatewayIssuerStore
 	}
 	contract := GatewayIssuerContract{Installation: store.installation, Epoch: store.epoch,
@@ -192,9 +189,7 @@ func (store *GatewayIssuerStore) GrantLane(scope requestledger.ScopeKind,
 	if store == nil {
 		return GatewayIssuerLaneGrant{}, ErrGatewayIssuerStore
 	}
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	if store.closed || int(lane) >= len(store.lanes) ||
+	if store.closed.Load() || int(lane) >= len(store.lanes) ||
 		(scope != requestledger.ScopeAuthenticated && scope != requestledger.ScopeLocalInstall) ||
 		tenant == (requestledger.Digest{}) || principal == (requestledger.PrincipalID{}) {
 		return GatewayIssuerLaneGrant{}, ErrGatewayIssuerGrant
@@ -213,9 +208,7 @@ func (store *GatewayIssuerStore) RequestKey(grant GatewayIssuerLaneGrant,
 	if store == nil {
 		return requestledger.RequestKey{}, ErrGatewayIssuerStore
 	}
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	if store.closed || request == (requestledger.RequestID{}) || sequence == 0 ||
+	if store.closed.Load() || request == (requestledger.RequestID{}) || sequence == 0 ||
 		grant.Installation != store.installation || grant.Epoch != store.epoch ||
 		!gatewayIssuerStoreHasLane(store.lanes, grant.Lane) {
 		return requestledger.RequestKey{}, ErrGatewayIssuerGrant
@@ -248,10 +241,10 @@ func (store *GatewayIssuerStore) Close() error {
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	if store.closed {
+	if store.closed.Load() {
 		return nil
 	}
-	store.closed = true
+	store.closed.Store(true)
 	return closeGatewayIssuerLock(store.lock)
 }
 
@@ -267,9 +260,11 @@ func appendGatewayIssuerStoreRecord(dst []byte, installation replication.ID128, 
 			return dst, ErrGatewayIssuerStore
 		}
 	}
+	need := gatewayIssuerStoreHeader + 8*len(lanes)
 	start := len(dst)
-	dst = append(dst, make([]byte, gatewayIssuerStoreHeader+8*len(lanes))...)
+	dst = slices.Grow(dst, need)[:start+need]
 	record := dst[start:]
+	clear(record[:gatewayIssuerStoreHeader])
 	copy(record[:4], gatewayIssuerStoreMagic[:])
 	record[4] = gatewayIssuerStoreFormat
 	copy(record[8:24], installation[:])
@@ -325,7 +320,7 @@ func gatewayIssuerStoreRecordDigest(record []byte) [32]byte {
 	_, _ = hash.Write(record[:72])
 	_, _ = hash.Write(record[104:])
 	var digest [32]byte
-	copy(digest[:], hash.Sum(nil))
+	hash.Sum(digest[:0])
 	return digest
 }
 
@@ -339,24 +334,42 @@ func gatewayIssuerContractDigest(contract GatewayIssuerContract) replication.Dig
 		_, _ = hash.Write(contract.Lanes[index][:])
 	}
 	var digest replication.Digest
-	copy(digest[:], hash.Sum(nil))
+	hash.Sum(digest[:0])
 	return digest
 }
 
 func gatewayIssuerGrantAuthenticator(secret replication.Digest, grant GatewayIssuerLaneGrant) replication.Digest {
-	mac := hmac.New(sha256.New, secret[:])
-	_, _ = mac.Write(gatewayIssuerGrantDomain)
-	_, _ = mac.Write(grant.Installation[:])
-	var framed [16]byte
-	binary.LittleEndian.PutUint64(framed[:8], grant.Epoch)
-	framed[8] = byte(grant.Scope)
-	_, _ = mac.Write(framed[:])
-	_, _ = mac.Write(grant.Lane[:])
-	_, _ = mac.Write(grant.TenantDigest[:])
-	_, _ = mac.Write(grant.Principal[:])
-	var digest replication.Digest
-	copy(digest[:], mac.Sum(nil))
-	return digest
+	const (
+		domLen    = len(gatewayIssuerGrantDomainStr)
+		instLen   = len(replication.ID128{})
+		framedLen = 16
+		laneLen   = len(requestledger.IssuerLane{})
+		tenantLen = len(requestledger.Digest{})
+		princLen  = len(requestledger.PrincipalID{})
+		msgLen    = domLen + instLen + framedLen + laneLen + tenantLen + princLen
+	)
+	var inner [sha256.BlockSize + msgLen]byte
+	var outer [sha256.BlockSize + sha256.Size]byte
+	for i := range sha256.BlockSize {
+		var k byte
+		if i < len(secret) {
+			k = secret[i]
+		}
+		inner[i] = k ^ 0x36
+		outer[i] = k ^ 0x5c
+	}
+	off := sha256.BlockSize
+	off += copy(inner[off:], gatewayIssuerGrantDomainStr)
+	off += copy(inner[off:], grant.Installation[:])
+	binary.LittleEndian.PutUint64(inner[off:off+8], grant.Epoch)
+	inner[off+8] = byte(grant.Scope)
+	off += framedLen
+	off += copy(inner[off:], grant.Lane[:])
+	off += copy(inner[off:], grant.TenantDigest[:])
+	copy(inner[off:], grant.Principal[:])
+	innerSum := sha256.Sum256(inner[:])
+	copy(outer[sha256.BlockSize:], innerSum[:])
+	return sha256.Sum256(outer[:])
 }
 
 func writeGatewayIssuerFull(writer io.Writer, raw []byte) error {

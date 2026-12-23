@@ -310,10 +310,10 @@ func materializeRecursiveDefinitionResult(
 	rows, columns := source.rows, len(source.columns)
 	payload := int64(0)
 	for column := 0; column < columns; column++ {
-		if len(source.columns[column]) != rows {
+		if len(source.columns[column].cells) != rows {
 			return 0, &RecursiveCTEArityError{
 				Name: "", Term: "published column", Expected: rows,
-				Actual: len(source.columns[column]),
+				Actual: len(source.columns[column].cells),
 			}
 		}
 		for row := 0; row < rows; row++ {
@@ -321,7 +321,7 @@ func materializeRecursiveDefinitionResult(
 				return 0, err
 			}
 			bytes, err := relationCellOwnedBytesCancelable(
-				cellFromScalar(source.columns[column][row]), cancel,
+				cellFromScalar(source.scalarAt(column, row)), cancel,
 			)
 			if err != nil {
 				return 0, err
@@ -358,8 +358,8 @@ func materializeRecursiveDefinitionResult(
 			if err = cancellationCheckpoint(cancel, row); err != nil {
 				return 0, err
 			}
-			destination.columns[column][row], err = destination.ownCell(
-				cellFromScalar(source.columns[column][row]), cancel,
+			destination.columns[column].cells[row], err = destination.ownCell(
+				cellFromScalar(source.scalarAt(column, row)), cancel,
 			)
 			if err != nil {
 				return 0, err

@@ -28,7 +28,7 @@ const (
 
 func derivedCheckpointID(key [32]byte, logID [16]byte, generation, tail uint64, catalogHash [32]byte, anchorID, anchorGeneration uint64, anchorHash [32]byte, role byte) fileID {
 	mac := hmac.New(sha256.New, key[:])
-	_, _ = mac.Write([]byte("vibedb/seglog/checkpoint-id"))
+	_, _ = io.WriteString(mac, "vibedb/seglog/checkpoint-id")
 	var fixed [57]byte
 	copy(fixed[:16], logID[:])
 	binary.LittleEndian.PutUint64(fixed[16:24], generation)
@@ -39,7 +39,8 @@ func derivedCheckpointID(key [32]byte, logID [16]byte, generation, tail uint64, 
 	_, _ = mac.Write(fixed[:49])
 	_, _ = mac.Write(catalogHash[:])
 	_, _ = mac.Write(anchorHash[:])
-	sum := mac.Sum(nil)
+	var sum [32]byte
+	_ = mac.Sum(sum[:0])
 	var id fileID
 	copy(id[:], sum[:16])
 	return id

@@ -124,6 +124,48 @@ func hasOpNot(q *TSQuery, idx int32) bool {
 	}
 }
 
+type adjPhraseKind uint8
+
+const (
+	adjPhraseNone adjPhraseKind = iota
+	adjPhraseExact
+	adjPhraseWeighted
+)
+
+// simpleAdjPhraseChainKind classifies idx in a single traversal as not a simple
+// adjacent phrase chain, an exact unweighted chain, or a weighted superset chain.
+func simpleAdjPhraseChainKind(q *TSQuery, idx int32) adjPhraseKind {
+	n := q.Nodes[idx]
+	switch n.Op {
+	case OpLexeme:
+		if n.Prefix || !isCleanPhraseWord(q.RawBytes(idx)) {
+			return adjPhraseNone
+		}
+		if n.WeightMask != 0 {
+			return adjPhraseWeighted
+		}
+		return adjPhraseExact
+	case OpPhrase:
+		if n.Dist != 1 {
+			return adjPhraseNone
+		}
+		lk := simpleAdjPhraseChainKind(q, n.Left)
+		if lk == adjPhraseNone {
+			return adjPhraseNone
+		}
+		rk := simpleAdjPhraseChainKind(q, n.Right)
+		if rk == adjPhraseNone {
+			return adjPhraseNone
+		}
+		if lk == adjPhraseWeighted || rk == adjPhraseWeighted {
+			return adjPhraseWeighted
+		}
+		return adjPhraseExact
+	default:
+		return adjPhraseNone
+	}
+}
+
 // isSimpleAdjPhraseChain reports whether idx is a tree of Dist == 1 OpPhrase
 // nodes over plain non-prefix lexemes safe to emit as a quoted TINQL phrase
 // "w1 w2 ...". When allowWeights is true, weight-filtered lexemes are allowed
@@ -411,17 +453,19 @@ func emitTINQLPhrase(dst []byte, q *TSQuery, idx int32, parentPrec int) ([]byte,
 	// Fast path 1: contiguous <-> chain of plain words -> TINQL "w1 w2 ...".
 	// Exact when no lexeme carries a weight filter; sound superset (exact=false)
 	// when a weight filter is present.
-	if n.Dist == 1 && isSimpleAdjPhraseChain(q, idx, false) {
-		dst = append(dst, '"')
-		dst = emitSimplePhraseWords(dst, q, idx, true)
-		dst = append(dst, '"')
-		return dst, true, false
-	}
-	if n.Dist == 1 && isSimpleAdjPhraseChain(q, idx, true) {
-		dst = append(dst, '"')
-		dst = emitSimplePhraseWords(dst, q, idx, true)
-		dst = append(dst, '"')
-		return dst, false, false
+	if n.Dist == 1 {
+		switch simpleAdjPhraseChainKind(q, idx) {
+		case adjPhraseExact:
+			dst = append(dst, '"')
+			dst = emitSimplePhraseWords(dst, q, idx, true)
+			dst = append(dst, '"')
+			return dst, true, false
+		case adjPhraseWeighted:
+			dst = append(dst, '"')
+			dst = emitSimplePhraseWords(dst, q, idx, true)
+			dst = append(dst, '"')
+			return dst, false, false
+		}
 	}
 
 	// If either side contains OpNot (or collapses to *), TINQL forbids * inside

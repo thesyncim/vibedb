@@ -281,11 +281,19 @@ type Client struct {
 	maxPerAddr  int
 	now         func() time.Time
 
-	mu     sync.Mutex
-	idle   map[string][]idleShardConn
-	nidle  int
-	closed bool
+	mu        sync.Mutex
+	idle      map[string][]idleShardConn
+	freeLists [][]idleShardConn
+	nidle     int
+	closed    bool
 }
+
+const maxClientFreeLists = 64
+
+// clientCancelChanPool caches unclosed cancellation-wait channels across
+// healthy RPCs. A channel is returned only when context.AfterFunc's stop
+// reports true, guaranteeing the callback will never run or close it.
+var clientCancelChanPool = sync.Pool{New: func() any { return make(chan struct{}) }}
 
 // NewClient returns a client with the default bounded connection pool. A nil
 // dial selects TCP, so a production caller passes nil and a test may pass a
@@ -470,6 +478,9 @@ func (c *Client) take(address string) (idleShardConn, error) {
 		list = list[:last]
 		c.nidle--
 		if len(list) == 0 {
+			if cap(list) > 0 && len(c.freeLists) < min(c.maxIdle, maxClientFreeLists) {
+				c.freeLists = append(c.freeLists, list[:0])
+			}
 			delete(c.idle, address)
 		} else {
 			c.idle[address] = list
@@ -504,7 +515,14 @@ func (c *Client) put(address string, conn net.Conn, enc shardservice.FrameEncode
 	} else if c.nidle >= c.maxIdle {
 		evicted = c.removeOldestLocked()
 	}
-	c.idle[address] = append(c.idle[address], idleShardConn{
+	list := c.idle[address]
+	if list == nil && len(c.freeLists) > 0 {
+		n := len(c.freeLists) - 1
+		list = c.freeLists[n][:0]
+		c.freeLists[n] = nil
+		c.freeLists = c.freeLists[:n]
+	}
+	c.idle[address] = append(list, idleShardConn{
 		conn:       conn,
 		returnedAt: c.now(),
 		enc:        enc,
@@ -525,6 +543,10 @@ func (c *Client) removeOldestAtLocked(address string) net.Conn {
 	}
 	oldest := list[0].conn
 	if len(list) == 1 {
+		list[0] = idleShardConn{}
+		if cap(list) > 0 && len(c.freeLists) < min(c.maxIdle, maxClientFreeLists) {
+			c.freeLists = append(c.freeLists, list[:0])
+		}
 		delete(c.idle, address)
 	} else {
 		copy(list, list[1:])
@@ -578,6 +600,8 @@ func (c *Client) Close() error {
 		delete(c.idle, address)
 	}
 	c.nidle = 0
+	clear(c.freeLists)
+	c.freeLists = nil
 	c.mu.Unlock()
 
 	var err error
@@ -622,7 +646,7 @@ func roundTrip(ctx context.Context, conn net.Conn, req *shardservice.ShardReques
 	// round-trip pays nothing after it returns. A context that can never be
 	// done needs no trip arm at all.
 	if ctx.Done() != nil {
-		callbackDone := make(chan struct{})
+		callbackDone := clientCancelChanPool.Get().(chan struct{})
 		stop := context.AfterFunc(ctx, func() {
 			_ = conn.SetDeadline(tripped)
 			close(callbackDone)
@@ -631,9 +655,11 @@ func roundTrip(ctx context.Context, conn net.Conn, req *shardservice.ShardReques
 			// If the callback won the race with the fast path, wait until it has
 			// finished mutating the connection before RoundTrip returns. This is
 			// required when callers pool a connection after a canceled exchange.
-			if !stop() {
-				<-callbackDone
+			if stop() {
+				clientCancelChanPool.Put(callbackDone)
+				return
 			}
+			<-callbackDone
 		}()
 	}
 
@@ -689,15 +715,17 @@ func roundTripBatches(
 
 	// Same uncancellable-context fast path as RoundTrip above.
 	if ctx.Done() != nil {
-		callbackDone := make(chan struct{})
+		callbackDone := clientCancelChanPool.Get().(chan struct{})
 		stop := context.AfterFunc(ctx, func() {
 			_ = conn.SetDeadline(tripped)
 			close(callbackDone)
 		})
 		defer func() {
-			if !stop() {
-				<-callbackDone
+			if stop() {
+				clientCancelChanPool.Put(callbackDone)
+				return
 			}
+			<-callbackDone
 		}()
 	}
 

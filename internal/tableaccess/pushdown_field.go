@@ -10,9 +10,15 @@ import "bytes"
 // written with escapes, or malformed bytes); the caller then uses the
 // validating path.
 func topField(doc []byte, name string) (val []byte, found, ok bool) {
-	i := skipWS(doc, 0)
-	if i >= len(doc) || doc[i] != '{' {
+	if len(doc) == 0 {
 		return nil, false, false
+	}
+	i := 0
+	if doc[0] != '{' {
+		i = skipWS(doc, 0)
+		if i >= len(doc) || doc[i] != '{' {
+			return nil, false, false
+		}
 	}
 	i = skipWS(doc, i+1)
 	if i < len(doc) && doc[i] == '}' {
@@ -59,8 +65,76 @@ func topField(doc []byte, name string) (val []byte, found, ok bool) {
 	return nil, false, false
 }
 
+const maxMultiProject = 16
+
+// topFieldsInto finds the last top-level occurrence of every projected column
+// in a single pass over doc. It reports ok=false when doc has an escaped key,
+// is not an object, or is malformed; the caller then uses the validating path.
+// Entries in ends remain 0 for absent columns (start/end are stored as pos+1,
+// or ends[j] = valEnd and present bit in a uint16 mask).
+func topFieldsInto(doc []byte, p *Pushdown, starts, ends *[maxMultiProject]int) (present uint16, ok bool) {
+	i := 0
+	if len(doc) == 0 {
+		return 0, false
+	}
+	if doc[0] != '{' {
+		i = skipWS(doc, 0)
+		if i >= len(doc) || doc[i] != '{' {
+			return 0, false
+		}
+	}
+	i = skipWS(doc, i+1)
+	if i < len(doc) && doc[i] == '}' {
+		return 0, true
+	}
+	proj := p.project
+	cols := p.columns
+	for i < len(doc) {
+		if doc[i] != '"' {
+			return 0, false
+		}
+		j := i + 1
+		for j < len(doc) && doc[j] != '"' && doc[j] != '\\' {
+			j++
+		}
+		if j >= len(doc) || doc[j] != '"' {
+			return 0, false
+		}
+		key := doc[i+1 : j]
+		i = skipWS(doc, j+1)
+		if i >= len(doc) || doc[i] != ':' {
+			return 0, false
+		}
+		i = skipWS(doc, i+1)
+		start := i
+		i = skipValue(doc, i)
+		if i < 0 {
+			return 0, false
+		}
+		for k, c := range proj {
+			if string(key) == cols[c].name {
+				starts[k] = start
+				ends[k] = i
+				present |= 1 << uint(k)
+			}
+		}
+		i = skipWS(doc, i)
+		if i >= len(doc) {
+			return 0, false
+		}
+		if doc[i] == '}' {
+			return present, true
+		}
+		if doc[i] != ',' {
+			return 0, false
+		}
+		i = skipWS(doc, i+1)
+	}
+	return 0, false
+}
+
 func skipWS(b []byte, i int) int {
-	for i < len(b) && (b[i] == ' ' || b[i] == '\n' || b[i] == '\t' || b[i] == '\r') {
+	for i < len(b) && b[i] <= ' ' && (b[i] == ' ' || b[i] == '\n' || b[i] == '\t' || b[i] == '\r') {
 		i++
 	}
 	return i

@@ -750,7 +750,7 @@ func (e *SetTreeExecutor) executeFrameLeaf(
 		e.slots[slot].leaf.dataBytes() == e.slots[slot].leaf.plannedData {
 		consistent = true
 		for column := range e.slots[slot].leaf.columns {
-			if len(e.slots[slot].leaf.columns[column]) != rows {
+			if len(e.slots[slot].leaf.columns[column].cells) != rows {
 				consistent = false
 				break
 			}
@@ -896,7 +896,7 @@ func materializeSetTreeLeaf(
 			if ownErr != nil {
 				return 0, ownErr
 			}
-			dst.columns[column][row] = owned
+			dst.columns[column].cells[row] = owned
 		}
 	}
 	if dst.dataBytes() != dst.plannedData {
@@ -1060,7 +1060,7 @@ func (r SetTreeResult) Cell(row, column int) Cell {
 		column < 0 || column >= len(r.relation.columns) {
 		return nullCell()
 	}
-	return cellFromScalar(r.relation.columns[column][row])
+	return cellFromScalar(r.relation.scalarAt(column, row))
 }
 
 // Missing reports whether an output NULL retains the missing-path marker.
@@ -1069,8 +1069,7 @@ func (r SetTreeResult) Missing(row, column int) bool {
 		column < 0 || column >= len(r.relation.columns) {
 		return false
 	}
-	value := r.relation.columns[column][row]
-	return value.kind == kindNull && value.raw == nil
+	return r.relation.isMissingAt(column, row)
 }
 
 var _ SetTreeSource = SetTreeResult{}

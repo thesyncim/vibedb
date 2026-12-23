@@ -185,19 +185,22 @@ func (o *primaryUnifiedOverlay) appendBucketChanges(
 	if err != nil {
 		return dst, err
 	}
+	records := o.records
+	arena := o.arena
+	arenaLen := uint32(len(arena))
 	for _, index := range indexes[:n] {
-		record := &o.records[index]
+		record := &records[index]
 		keyEnd, valueEnd := record.keyOffset+uint32(record.keyLen), record.valueOff+record.valueLen
-		if keyEnd > uint32(len(o.arena)) {
+		if keyEnd > arenaLen {
 			return dst, storeio.ErrCommonPrimaryLeafCorrupt
 		}
-		change := storeio.CompactPrimaryChange{Key: o.arena[record.keyOffset:keyEnd:keyEnd]}
+		change := storeio.CompactPrimaryChange{Key: arena[record.keyOffset:keyEnd:keyEnd]}
 		switch record.kind {
 		case primaryUnifiedOverlayPut:
-			if valueEnd > uint32(len(o.arena)) || record.valueLen == 0 {
+			if valueEnd > arenaLen || record.valueLen == 0 {
 				return dst, storeio.ErrCommonPrimaryLeafCorrupt
 			}
-			change.Value.Inline = o.arena[record.valueOff:valueEnd:valueEnd]
+			change.Value.Inline = arena[record.valueOff:valueEnd:valueEnd]
 		case primaryUnifiedOverlayDelete:
 			change.Remove = true
 		default:

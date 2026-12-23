@@ -17,10 +17,11 @@ func chunkMaxes16NEON(scores []float32, dst []float32) {
 	dst = dst[:chunks]
 	for c := 0; c < chunks; c++ {
 		base := c << 4
-		v0 := archsimd.LoadFloat32x4(scores[base : base+4])
-		v1 := archsimd.LoadFloat32x4(scores[base+4 : base+8])
-		v2 := archsimd.LoadFloat32x4(scores[base+8 : base+12])
-		v3 := archsimd.LoadFloat32x4(scores[base+12 : base+16])
+		ps := (*[16]float32)(scores[base : base+16])
+		v0 := archsimd.LoadFloat32x4Array((*[4]float32)(ps[0:4]))
+		v1 := archsimd.LoadFloat32x4Array((*[4]float32)(ps[4:8]))
+		v2 := archsimd.LoadFloat32x4Array((*[4]float32)(ps[8:12]))
+		v3 := archsimd.LoadFloat32x4Array((*[4]float32)(ps[12:16]))
 		dst[c] = v0.Max(v1).Max(v2.Max(v3)).ReduceMax()
 	}
 }
@@ -33,10 +34,11 @@ func collectWindowCandsNEON(scores []float32, cutoff float32, dst []windowCand) 
 	zero := archsimd.BroadcastFloat32x4(0)
 	i := 0
 	for ; i+16 <= n; i += 16 {
-		v0 := archsimd.LoadFloat32x4(scores[i : i+4])
-		v1 := archsimd.LoadFloat32x4(scores[i+4 : i+8])
-		v2 := archsimd.LoadFloat32x4(scores[i+8 : i+12])
-		v3 := archsimd.LoadFloat32x4(scores[i+12 : i+16])
+		ps := (*[16]float32)(scores[i : i+16])
+		v0 := archsimd.LoadFloat32x4Array((*[4]float32)(ps[0:4]))
+		v1 := archsimd.LoadFloat32x4Array((*[4]float32)(ps[4:8]))
+		v2 := archsimd.LoadFloat32x4Array((*[4]float32)(ps[8:12]))
+		v3 := archsimd.LoadFloat32x4Array((*[4]float32)(ps[12:16]))
 		m := v0.Max(v1).Max(v2.Max(v3)).ReduceMax()
 		if m > 0 {
 			if m > cutoff {
@@ -46,10 +48,10 @@ func collectWindowCandsNEON(scores []float32, cutoff float32, dst []windowCand) 
 					}
 				}
 			}
-			zero.Store(scores[i : i+4])
-			zero.Store(scores[i+4 : i+8])
-			zero.Store(scores[i+8 : i+12])
-			zero.Store(scores[i+12 : i+16])
+			zero.StoreArray((*[4]float32)(ps[0:4]))
+			zero.StoreArray((*[4]float32)(ps[4:8]))
+			zero.StoreArray((*[4]float32)(ps[8:12]))
+			zero.StoreArray((*[4]float32)(ps[12:16]))
 		}
 	}
 	for ; i < n; i++ {
@@ -79,18 +81,20 @@ func normSqNEON(vals []float32) float32 {
 	acc2 := archsimd.BroadcastFloat32x4(0)
 	acc3 := archsimd.BroadcastFloat32x4(0)
 	i := 0
+	vals = vals[:n]
 	for ; i+16 <= n; i += 16 {
-		v0 := archsimd.LoadFloat32x4(vals[i : i+4])
-		v1 := archsimd.LoadFloat32x4(vals[i+4 : i+8])
-		v2 := archsimd.LoadFloat32x4(vals[i+8 : i+12])
-		v3 := archsimd.LoadFloat32x4(vals[i+12 : i+16])
+		pv := (*[16]float32)(vals[i : i+16])
+		v0 := archsimd.LoadFloat32x4Array((*[4]float32)(pv[0:4]))
+		v1 := archsimd.LoadFloat32x4Array((*[4]float32)(pv[4:8]))
+		v2 := archsimd.LoadFloat32x4Array((*[4]float32)(pv[8:12]))
+		v3 := archsimd.LoadFloat32x4Array((*[4]float32)(pv[12:16]))
 		acc0 = v0.MulAdd(v0, acc0)
 		acc1 = v1.MulAdd(v1, acc1)
 		acc2 = v2.MulAdd(v2, acc2)
 		acc3 = v3.MulAdd(v3, acc3)
 	}
 	for ; i+4 <= n; i += 4 {
-		v := archsimd.LoadFloat32x4(vals[i : i+4])
+		v := archsimd.LoadFloat32x4Array((*[4]float32)(vals[i : i+4]))
 		acc0 = v.MulAdd(v, acc0)
 	}
 	sum := sumF32x4ToF64(acc0.Add(acc1).Add(acc2.Add(acc3)))
@@ -153,7 +157,7 @@ func dotNEON(aIdx []uint32, aVal []float32, bIdx []uint32, bVal []float32) float
 		}
 
 		// Blocks [i..i+3] and [j..j+3] overlap: match all 4 lanes of A against B.
-		vb := archsimd.LoadUint32x4(bIdx[j : j+4])
+		vb := archsimd.LoadUint32x4Array((*[4]uint32)(bIdx[j : j+4]))
 
 		m0 := archsimd.BroadcastUint32x4(aFirst).Equal(vb)
 		m1 := archsimd.BroadcastUint32x4(aIdx[i+1]).Equal(vb)
@@ -164,7 +168,7 @@ func dotNEON(aIdx []uint32, aVal []float32, bIdx []uint32, bVal []float32) float
 		// for 250k-dim sparse vectors). Mask32x4 true lanes are -1 in Int32x4.
 		if m0.Or(m1).Or(m2.Or(m3)).ToInt32x4().ReduceMin() != 0 {
 			_ = aVal[i+3]
-			vbf := archsimd.LoadFloat32x4(bVal[j : j+4])
+			vbf := archsimd.LoadFloat32x4Array((*[4]float32)(bVal[j : j+4]))
 			p0 := archsimd.BroadcastFloat32x4(aVal[i]).Masked(m0)
 			p1 := archsimd.BroadcastFloat32x4(aVal[i+1]).Masked(m1)
 			p2 := archsimd.BroadcastFloat32x4(aVal[i+2]).Masked(m2)
@@ -228,13 +232,13 @@ func l2SqNEON(aIdx []uint32, aVal []float32, bIdx []uint32, bVal []float32) floa
 	i, j := 0, 0
 	for i < na && j < nb {
 		if i+4 <= na && aIdx[i+3] < bIdx[j] {
-			va := archsimd.LoadFloat32x4(aVal[i : i+4])
+			va := archsimd.LoadFloat32x4Array((*[4]float32)(aVal[i : i+4]))
 			acc = va.MulAdd(va, acc)
 			i += 4
 			continue
 		}
 		if j+4 <= nb && bIdx[j+3] < aIdx[i] {
-			vb := archsimd.LoadFloat32x4(bVal[j : j+4])
+			vb := archsimd.LoadFloat32x4Array((*[4]float32)(bVal[j : j+4]))
 			acc = vb.MulAdd(vb, acc)
 			j += 4
 			continue

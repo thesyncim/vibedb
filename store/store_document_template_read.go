@@ -18,28 +18,41 @@ import (
 // never are). The returned template is immutable and borrowed from mapped
 // state; the caller must not retain it past this segment generation.
 func (s *Segment) TemplateAt(i int) (*DocumentTemplate, bool) {
-	if s.mappedDocs == nil {
+	m := s.mappedDocs
+	if m == nil {
 		return nil, false
 	}
+	if m.compactRefs == nil {
+		return s.templateAtSlow(m, i)
+	}
+	r := &m.compactRefs[s.mappedBase+uint64(i)]
+	kind, meta := r.kind, r.meta
+	if kind < storeOwnedDocTemplate || kind > storeOwnedDocTemplateLength8 || int(meta) >= len(m.templates) {
+		runtime.KeepAlive(m)
+		return nil, false
+	}
+	template := m.templates[meta]
+	runtime.KeepAlive(m)
+	return template, true
+}
+
+func (s *Segment) templateAtSlow(m *storeMappedDocs, i int) (*DocumentTemplate, bool) {
 	index := s.mappedBase + uint64(i)
 	var kind uint8
 	var shapeID uint32
-	if s.mappedDocs.compactRefs != nil {
-		r := &s.mappedDocs.compactRefs[index]
-		kind, shapeID = r.kind, uint32(r.meta)
-	} else if s.mappedDocs.ownedRefs != nil {
-		r := &s.mappedDocs.ownedRefs[index]
+	if m.ownedRefs != nil {
+		r := &m.ownedRefs[index]
 		kind, shapeID = r.kind, uint32(r.shapeID)
 	} else {
-		r := &s.mappedDocs.refs[index]
+		r := &m.refs[index]
 		kind, shapeID = r.kind, r.shapeID
 	}
-	if !storeOwnedDocIsTemplate(kind) || int(shapeID) >= len(s.mappedDocs.templates) {
-		runtime.KeepAlive(s.mappedDocs)
+	if !storeOwnedDocIsTemplate(kind) || int(shapeID) >= len(m.templates) {
+		runtime.KeepAlive(m)
 		return nil, false
 	}
-	template := s.mappedDocs.templates[shapeID]
-	runtime.KeepAlive(s.mappedDocs)
+	template := m.templates[shapeID]
+	runtime.KeepAlive(m)
 	return template, true
 }
 
@@ -70,16 +83,18 @@ func (s *Segment) TemplateSpan(i int, template *DocumentTemplate, ordinal int) u
 	if spanIndex == ^uint16(0) {
 		return 0
 	}
-	width := storeOwnedTemplateSpanWidth(kind)
-	off := storeMappedTapeOffset(sourceOff+uint64(srcLen), kind) + uint64(spanIndex)*width
+	base := storeMappedCompactTapeOffset(sourceOff + uint64(srcLen))
 	var span uint32
 	switch kind {
 	case storeOwnedDocTemplate8:
+		off := base + uint64(spanIndex)*storeOwnedTemplate8SpanLen
 		span = uint32(s.source[off]) | uint32(s.source[off+1])<<16
 	case storeOwnedDocTemplateLength8:
+		off := base + uint64(spanIndex)*storeOwnedTemplateLength8SpanLen
 		start := uint32(binary.LittleEndian.Uint16(s.source[off : off+2]))
 		span = start | (start+uint32(s.source[off+2]))<<16
 	default:
+		off := base + uint64(spanIndex)*storeOwnedTemplateSpanLen
 		span = binary.LittleEndian.Uint32(s.source[off : off+storeOwnedTemplateSpanLen])
 	}
 	runtime.KeepAlive(s.mappedDocs)
@@ -90,16 +105,22 @@ func (s *Segment) TemplateSpan(i int, template *DocumentTemplate, ordinal int) u
 // descriptor load. Callers must keep s.mappedDocs alive past the last read of
 // s.source derived from these offsets.
 func (s *Segment) templateRowMeta(i int) (sourceOff uint64, srcLen uint32, kind uint8) {
+	m := s.mappedDocs
 	index := s.mappedBase + uint64(i)
-	if s.mappedDocs.compactRefs != nil {
-		r := &s.mappedDocs.compactRefs[index]
+	if m.compactRefs != nil {
+		r := &m.compactRefs[index]
 		return r.sourceOff, r.srcLen, r.kind
 	}
-	if s.mappedDocs.ownedRefs != nil {
-		r := &s.mappedDocs.ownedRefs[index]
+	return s.templateRowMetaSlow(m, index)
+}
+
+//go:noinline
+func (s *Segment) templateRowMetaSlow(m *storeMappedDocs, index uint64) (sourceOff uint64, srcLen uint32, kind uint8) {
+	if m.ownedRefs != nil {
+		r := &m.ownedRefs[index]
 		return r.sourceOff, r.srcLen, r.kind
 	}
-	r := &s.mappedDocs.refs[index]
+	r := &m.refs[index]
 	return r.sourceOff, r.srcLen, r.kind
 }
 
@@ -107,31 +128,46 @@ func (s *Segment) templateRowMeta(i int) (sourceOff uint64, srcLen uint32, kind 
 // in one descriptor load and one KeepAlive, avoiding the redundant per-row
 // descriptor lookups that calling TemplateSpan followed by DocAt incurs.
 func (s *Segment) templateRowSpanRaw(i int, template *DocumentTemplate, ordinal int) (src []byte, span uint32) {
-	sourceOff, srcLen, kind := s.templateRowMeta(i)
+	m := s.mappedDocs
+	index := s.mappedBase + uint64(i)
+	var sourceOff uint64
+	var srcLen uint32
+	var kind uint8
+	if m.compactRefs != nil {
+		r := &m.compactRefs[index]
+		sourceOff, srcLen, kind = r.sourceOff, r.srcLen, r.kind
+	} else {
+		sourceOff, srcLen, kind = s.templateRowMetaSlow(m, index)
+	}
 	srcEnd := sourceOff + uint64(srcLen)
-	src = s.source[sourceOff:srcEnd:srcEnd]
+	source := s.source
+	src = source[sourceOff:srcEnd:srcEnd]
 	if ordinal == 0 {
 		start, end := storeRootSpan(src)
-		runtime.KeepAlive(s.mappedDocs)
+		runtime.KeepAlive(m)
 		return src, start | end<<16
 	}
 	spanIndex := template.spanIndex[ordinal]
 	if spanIndex == ^uint16(0) {
-		runtime.KeepAlive(s.mappedDocs)
+		runtime.KeepAlive(m)
 		return src, 0
 	}
-	width := storeOwnedTemplateSpanWidth(kind)
-	off := storeMappedTapeOffset(srcEnd, kind) + uint64(spanIndex)*width
+	base := (srcEnd + 1) &^ 1
 	switch kind {
 	case storeOwnedDocTemplate8:
-		span = uint32(s.source[off]) | uint32(s.source[off+1])<<16
+		off := base + uint64(spanIndex)*storeOwnedTemplate8SpanLen
+		_ = source[off+1]
+		span = uint32(source[off]) | uint32(source[off+1])<<16
 	case storeOwnedDocTemplateLength8:
-		start := uint32(binary.LittleEndian.Uint16(s.source[off : off+2]))
-		span = start | (start+uint32(s.source[off+2]))<<16
+		off := base + uint64(spanIndex)*storeOwnedTemplateLength8SpanLen
+		_ = source[off+2]
+		start := uint32(source[off]) | uint32(source[off+1])<<8
+		span = start | (start+uint32(source[off+2]))<<16
 	default:
-		span = binary.LittleEndian.Uint32(s.source[off : off+storeOwnedTemplateSpanLen])
+		off := base + uint64(spanIndex)*storeOwnedTemplateSpanLen
+		span = binary.LittleEndian.Uint32(source[off : off+storeOwnedTemplateSpanLen])
 	}
-	runtime.KeepAlive(s.mappedDocs)
+	runtime.KeepAlive(m)
 	return src, span
 }
 
@@ -147,9 +183,8 @@ func (s *Segment) synthStoreTemplate(i int, template *DocumentTemplate, dst []vi
 	rootStart, rootEnd := storeRootSpan(src)
 	out[0].Start, out[0].End = rootStart, rootEnd
 
-	tapeOff := storeMappedTapeOffset(srcEnd, kind)
+	tape := s.source[storeMappedCompactTapeOffset(srcEnd):]
 	spanIdx := template.spanIndex
-	source := s.source
 	switch kind {
 	case storeOwnedDocTemplate8:
 		for ordinal := 1; ordinal < len(entries); ordinal++ {
@@ -157,9 +192,9 @@ func (s *Segment) synthStoreTemplate(i int, template *DocumentTemplate, dst []vi
 			if si == ^uint16(0) {
 				continue
 			}
-			off := tapeOff + uint64(si)*storeOwnedTemplate8SpanLen
-			out[ordinal].Start = uint32(source[off])
-			out[ordinal].End = uint32(source[off+1])
+			off := uint64(si) * storeOwnedTemplate8SpanLen
+			out[ordinal].Start = uint32(tape[off])
+			out[ordinal].End = uint32(tape[off+1])
 		}
 	case storeOwnedDocTemplateLength8:
 		for ordinal := 1; ordinal < len(entries); ordinal++ {
@@ -167,10 +202,10 @@ func (s *Segment) synthStoreTemplate(i int, template *DocumentTemplate, dst []vi
 			if si == ^uint16(0) {
 				continue
 			}
-			off := tapeOff + uint64(si)*storeOwnedTemplateLength8SpanLen
-			start := uint32(binary.LittleEndian.Uint16(source[off : off+2]))
+			off := uint64(si) * storeOwnedTemplateLength8SpanLen
+			start := uint32(binary.LittleEndian.Uint16(tape[off : off+2]))
 			out[ordinal].Start = start
-			out[ordinal].End = start + uint32(source[off+2])
+			out[ordinal].End = start + uint32(tape[off+2])
 		}
 	default:
 		for ordinal := 1; ordinal < len(entries); ordinal++ {
@@ -178,8 +213,8 @@ func (s *Segment) synthStoreTemplate(i int, template *DocumentTemplate, dst []vi
 			if si == ^uint16(0) {
 				continue
 			}
-			off := tapeOff + uint64(si)*storeOwnedTemplateSpanLen
-			span := binary.LittleEndian.Uint32(source[off : off+storeOwnedTemplateSpanLen])
+			off := uint64(si) * storeOwnedTemplateSpanLen
+			span := binary.LittleEndian.Uint32(tape[off : off+storeOwnedTemplateSpanLen])
 			out[ordinal].Start = span & 0xffff
 			out[ordinal].End = span >> 16
 		}

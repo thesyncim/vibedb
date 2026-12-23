@@ -191,8 +191,9 @@ func activateReserve(file *os.File, header segmentHeader, key [32]byte) error {
 	if err := verifyPhysicalReserve(file, descriptor, header.LogID, key); err != nil {
 		return err
 	}
-	bytes := marshalSegmentHeader(header)
-	if err := writeFullAt(file, bytes, 0); err != nil {
+	var buf [segmentIdentityBytes]byte
+	marshalSegmentHeaderInto(&buf, header)
+	if err := writeFullAt(file, buf[:], 0); err != nil {
 		return err
 	}
 	return file.Sync()
@@ -214,6 +215,6 @@ func hashPrefix(f *os.File, n uint64) ([32]byte, error) {
 		return [32]byte{}, err
 	}
 	var out [32]byte
-	copy(out[:], h.Sum(nil))
+	_ = h.Sum(out[:0])
 	return out, nil
 }

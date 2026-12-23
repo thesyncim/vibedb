@@ -356,6 +356,162 @@ func storeIndexCollectChunk(dst []storeIndexHashMask, exact *ExactIndex, chunk *
 	return out
 }
 
+type storeIndexBulkNode struct {
+	chunk uint32
+	next  uint32 // 1-based index into nodes (0 = end)
+	mask  uint64
+}
+
+type storeIndexBulkGroup struct {
+	hash  uint64
+	head  uint32 // 1-based index into nodes
+	tail  uint32 // 1-based index into nodes
+	count uint32
+	_     uint32
+}
+
+// storeIndexBulkMap is a pointer-free open-addressed hash table that groups
+// backfill postings by tuple hash in O(1) per entry while preserving ascending
+// chunk order per group, avoiding Go maps, per-hash slices, and O(N log N)
+// sorting over all entries.
+type storeIndexBulkMap struct {
+	slots  []uint32 // 1-based index into groups (0 = empty)
+	groups []storeIndexBulkGroup
+	nodes  []storeIndexBulkNode
+}
+
+func (m *storeIndexBulkMap) reserve(entries int) {
+	if entries <= 0 {
+		return
+	}
+	if cap(m.nodes) < entries {
+		m.nodes = make([]storeIndexBulkNode, 0, entries)
+	}
+	if len(m.slots) == 0 {
+		size := 64
+		for size < entries*2 && size < 1<<18 {
+			size <<= 1
+		}
+		m.slots = make([]uint32, size)
+		m.groups = make([]storeIndexBulkGroup, 0, min(entries, size/2))
+	}
+}
+
+func (m *storeIndexBulkMap) grow() {
+	size := len(m.slots) * 2
+	if size == 0 {
+		size = 64
+	}
+	slots := make([]uint32, size)
+	mask := uint64(size - 1)
+	for i := range m.groups {
+		pos := m.groups[i].hash & mask
+		for slots[pos] != 0 {
+			pos = (pos + 1) & mask
+		}
+		slots[pos] = uint32(i + 1)
+	}
+	m.slots = slots
+}
+
+func (m *storeIndexBulkMap) add(hash uint64, chunk uint32, mask uint64) {
+	if len(m.groups)*2 >= len(m.slots) {
+		m.grow()
+	}
+	nodeIdx := uint32(len(m.nodes) + 1)
+	m.nodes = append(m.nodes, storeIndexBulkNode{chunk: chunk, mask: mask})
+	slotMask := uint64(len(m.slots) - 1)
+	pos := hash & slotMask
+	for {
+		ref := m.slots[pos]
+		if ref == 0 {
+			m.groups = append(m.groups, storeIndexBulkGroup{
+				hash:  hash,
+				head:  nodeIdx,
+				tail:  nodeIdx,
+				count: 1,
+			})
+			m.slots[pos] = uint32(len(m.groups))
+			return
+		}
+		g := &m.groups[ref-1]
+		if g.hash == hash {
+			m.nodes[g.tail-1].next = nodeIdx
+			g.tail = nodeIdx
+			g.count++
+			return
+		}
+		pos = (pos + 1) & slotMask
+	}
+}
+
+func storeIndexBuildBulkMap(m *storeIndexBulkMap) *storeIndexPostingNode {
+	if len(m.groups) == 0 {
+		return nil
+	}
+	slices.SortFunc(m.groups, func(a, b storeIndexBulkGroup) int {
+		ah, bh := bits.Reverse64(a.hash), bits.Reverse64(b.hash)
+		if ah < bh {
+			return -1
+		}
+		if ah > bh {
+			return 1
+		}
+		return 0
+	})
+	leaves := make([]*storeIndexPostingLeaf, 0, len(m.groups))
+	var stack [MaxChunkDocuments]storeIndexChunkMask
+	scratch := stack[:0]
+	nodes := m.nodes
+	for i := range m.groups {
+		g := m.groups[i]
+		if g.count <= storeIndexInlineMasks {
+			var masks storeIndexMasks
+			masks.n = uint8(g.count)
+			idx := 0
+			for cur := g.head; cur != 0; cur = nodes[cur-1].next {
+				n := nodes[cur-1]
+				masks.chunks[idx] = n.chunk
+				masks.masks[idx] = n.mask
+				idx++
+			}
+			leaves = append(leaves, &storeIndexPostingLeaf{hash: g.hash, masks: masks})
+			continue
+		}
+		scratch = scratch[:0]
+		if cap(scratch) < int(g.count) {
+			scratch = make([]storeIndexChunkMask, 0, int(g.count))
+		}
+		for cur := g.head; cur != 0; cur = nodes[cur-1].next {
+			n := nodes[cur-1]
+			scratch = append(scratch, storeIndexChunkMask{chunk: n.chunk, mask: n.mask})
+		}
+		leaves = append(leaves, &storeIndexPostingLeaf{hash: g.hash, masks: storeIndexMasksFromSorted(scratch)})
+	}
+	return storeIndexPostingBuild(leaves, 0)
+}
+
+func storeIndexApplyBulkMap(root *storeIndexPostingNode, m *storeIndexBulkMap) *storeIndexPostingNode {
+	var stack [MaxChunkDocuments]storeIndexChunkMask
+	scratch := stack[:0]
+	nodes := m.nodes
+	for i := range m.groups {
+		g := m.groups[i]
+		scratch = scratch[:0]
+		if cap(scratch) < int(g.count) {
+			scratch = make([]storeIndexChunkMask, 0, int(g.count))
+		}
+		for cur := g.head; cur != 0; cur = nodes[cur-1].next {
+			n := nodes[cur-1]
+			scratch = append(scratch, storeIndexChunkMask{chunk: n.chunk, mask: n.mask})
+		}
+		masks, _ := storeIndexPostingLookup(root, g.hash)
+		masks = storeIndexMergeBulkMasks(masks, scratch)
+		root = storeIndexPostingInsert(root, 0, &storeIndexPostingLeaf{hash: g.hash, masks: masks})
+	}
+	return root
+}
+
 func storeIndexBuildBulk(pending map[uint64][]storeIndexChunkMask) *storeIndexPostingNode {
 	leaves := make([]*storeIndexPostingLeaf, 0, len(pending))
 	for hash, entries := range pending {
@@ -432,12 +588,12 @@ func storeIndexMergeBulkMasks(current storeIndexMasks, changes []storeIndexChunk
 		out = append(out, changes[right:]...)
 		return storeIndexMasksFromSorted(out)
 	}
-	var inline [storeIndexInlineMasks]storeIndexChunkMask
-	for i := 0; i < int(current.n); i++ {
-		inline[i] = storeIndexChunkMask{chunk: current.chunks[i], mask: current.masks[i]}
-	}
 	v := storeIndexMaskVector{}.mergeSorted(changes)
-	v = v.mergeSorted(inline[:current.n])
+	// v is freshly constructed and unshared, so apply inline entries in place
+	// rather than path-copying the brand-new branches and leaves a second time.
+	for i := 0; i < int(current.n); i++ {
+		v = v.setFresh(current.chunks[i], current.masks[i])
+	}
 	return storeIndexMasks{wide: v}
 }
 
