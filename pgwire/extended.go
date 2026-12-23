@@ -221,6 +221,11 @@ func (s *session) finishExtendedBatch() error {
 	// immediate answer it always was.
 	if len(s.directPending) == 0 {
 		s.writeReadyForQuery()
+		// Coalesce pipelined Sync responses into one write syscall when another
+		// complete frontend message is already sitting unread in the read buffer.
+		if s.r.hasCompleteMessage() && s.w.bw.Available() >= 256 && !s.failed {
+			return nil
+		}
 		return s.flush()
 	}
 	if s.r.buffered() == 0 {
@@ -521,14 +526,28 @@ func (s *session) handleBind() error {
 	// failed halfway would leave it holding a mixture of the old values and the
 	// new ones. That produced wrong rows rather than an error.
 	var p *portal
+	reused := false
 	if old, ok := s.portals[m.portal]; ok {
 		delete(s.portals, m.portal)
 		s.portalBytes -= old.retainedBytes
 		old.resetForBind(m.portal, stmt)
 		p = old
+		reused = true
+	} else if s.sparePortal != nil {
+		p = s.sparePortal
+		s.sparePortal = nil
+		p.resetForBind(m.portal, stmt)
+		p.session = s
+		reused = true
 	} else {
 		p = &portal{session: s, name: m.portal, stmt: stmt}
 	}
+	published := false
+	defer func() {
+		if !published && reused {
+			s.recyclePortal(p)
+		}
+	}()
 	p.retainedBytes = portalCharge(p, m, stmt)
 	if p.retainedBytes > maxPortalBytes-s.portalBytes {
 		return newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
@@ -557,8 +576,11 @@ func (s *session) handleBind() error {
 		s.portalBytes -= p.retainedBytes
 		return err
 	}
-	p.name = strings.Clone(p.name)
+	if p.name != "" {
+		p.name = strings.Clone(p.name)
+	}
 	s.portals[p.name] = p
+	published = true
 	s.statementBindBytes += bindBytes - stmt.bindBytes
 	stmt.bindBytes = bindBytes
 	return s.answerOrDefer(s.canDeferPipeline(stmt), pendingDirectBindComplete, s.w.bindComplete)
@@ -847,7 +869,7 @@ func (s *session) describeRows(stmt *prepared, formats []int16) error {
 	if err := s.drainDirectPendingIfAny(); err != nil {
 		return err
 	}
-	return s.w.rowDescription(stmt.cols, formats)
+	return s.w.preparedRowDescription(stmt, formats)
 }
 
 func (s *session) handleExecute() error {
@@ -962,9 +984,9 @@ func (s *session) handleClose() error {
 			s.statementBindBytes -= stmt.bindBytes
 		}
 	} else if p, ok := s.portals[m.portal]; ok {
-		p.release()
 		delete(s.portals, m.portal)
 		s.portalBytes -= p.retainedBytes
+		s.recyclePortal(p)
 	}
 	_ = s.syncConnMem()
 	// Close of something that does not exist is not an error; the protocol says
@@ -983,9 +1005,9 @@ func (s *session) handleClose() error {
 func (s *session) closePortalsOf(stmt *prepared) {
 	for name, p := range s.portals {
 		if p.stmt == stmt {
-			p.release()
 			delete(s.portals, name)
 			s.portalBytes -= p.retainedBytes
+			s.recyclePortal(p)
 		}
 	}
 }

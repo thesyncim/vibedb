@@ -25,8 +25,7 @@ func TestConflictTargetValidatesPrimaryAndRemainsAtomic(t *testing.T) {
 		t.Fatalf("target upsert = %d: %v", n, err)
 	}
 	_, err := db.Exec(`INSERT INTO target_docs (id, other, n) VALUES ('b', 'second', 2) ON CONFLICT (n) DO NOTHING`)
-	var unsupported *sqlast.FeatureNotSupportedError
-	if !errors.As(err, &unsupported) {
+	if !errors.Is(err, ErrConflictTarget) {
 		t.Fatalf("invalid target n = %v", err)
 	}
 	// PostgreSQL binds the inference column before it looks for an index.

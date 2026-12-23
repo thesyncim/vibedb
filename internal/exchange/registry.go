@@ -3,9 +3,12 @@ package exchange
 import (
 	"context"
 	"errors"
+	"maps"
 	"math/bits"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unsafe"
 )
 
 const (
@@ -26,12 +29,30 @@ type RegistryOptions struct {
 	MaxReservedBufferBytes uint64
 }
 
+const registryShards = 64
+
+type registryShard struct {
+	snap atomic.Pointer[map[Key]*Mailbox]
+	_    [128 - unsafe.Sizeof(atomic.Pointer[map[Key]*Mailbox]{})]byte
+}
+
+func registryShardIndex(key Key) uint32 {
+	return (uint32(key.Operation[0]) ^ key.Stage ^ key.Partition ^ key.Attempt) & (registryShards - 1)
+}
+
 // Registry owns the bounded mailbox directory for one worker. Open reserves
 // buffer quota before publishing a key, so many empty mailboxes cannot promise
 // more aggregate queue memory than the worker admitted.
+//
+// Lookup reads a wait-free sharded RCU snapshot isolated on its own cache line
+// so concurrent workers never contend on a shared lock, while writers clone
+// only the single shard they mutate.
 type Registry struct {
-	mu       sync.RWMutex
-	boxes    map[Key]*Mailbox
+	shards [registryShards]registryShard
+
+	mu       sync.Mutex
+	boxes    [registryShards]map[Key]*Mailbox
+	count    int
 	max      int
 	maxBytes uint64
 	reserved uint64
@@ -46,7 +67,7 @@ func NewRegistry(options RegistryOptions) *Registry {
 		options.MaxReservedBufferBytes = DefaultMaxReservedBufferBytes
 	}
 	return &Registry{
-		boxes: make(map[Key]*Mailbox), max: options.MaxMailboxes,
+		max:      options.MaxMailboxes,
 		maxBytes: options.MaxReservedBufferBytes,
 	}
 }
@@ -57,12 +78,14 @@ func (r *Registry) Open(spec Spec) (*Mailbox, error) {
 	if r == nil || !spec.Valid() {
 		return nil, ErrInvalidSpec
 	}
+	s := registryShardIndex(spec.Key)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
 		return nil, ErrClosed
 	}
-	if existing := r.boxes[spec.Key]; existing != nil {
+	cur := r.boxes[s]
+	if existing := cur[spec.Key]; existing != nil {
 		if !sameOpenSpec(existing.spec, spec) {
 			return nil, ErrSpecConflict
 		}
@@ -71,12 +94,17 @@ func (r *Registry) Open(spec Spec) (*Mailbox, error) {
 		}
 		return existing, nil
 	}
-	if len(r.boxes) >= r.max || spec.BufferedBytes > r.maxBytes-r.reserved {
+	if r.count >= r.max || spec.BufferedBytes > r.maxBytes-r.reserved {
 		return nil, ErrRegistryLimit
 	}
 	box := newMailbox(spec)
-	r.boxes[spec.Key] = box
+	next := make(map[Key]*Mailbox, len(cur)+1)
+	maps.Copy(next, cur)
+	next[spec.Key] = box
+	r.boxes[s] = next
+	r.count++
 	r.reserved += spec.BufferedBytes
+	r.shards[s].snap.Store(&next)
 	return box, nil
 }
 
@@ -93,9 +121,11 @@ func (r *Registry) Lookup(key Key) (*Mailbox, bool) {
 	if r == nil || !key.valid() {
 		return nil, false
 	}
-	r.mu.RLock()
-	box := r.boxes[key]
-	r.mu.RUnlock()
+	snap := r.shards[registryShardIndex(key)].snap.Load()
+	if snap == nil {
+		return nil, false
+	}
+	box := (*snap)[key]
 	return box, box != nil
 }
 
@@ -104,10 +134,26 @@ func (r *Registry) Delete(key Key, cause error) bool {
 	if r == nil {
 		return false
 	}
+	s := registryShardIndex(key)
 	r.mu.Lock()
-	box := r.boxes[key]
+	cur := r.boxes[s]
+	box := cur[key]
 	if box != nil {
-		delete(r.boxes, key)
+		var next map[Key]*Mailbox
+		if len(cur) > 1 {
+			next = make(map[Key]*Mailbox, len(cur)-1)
+			for k, v := range cur {
+				if k != key {
+					next[k] = v
+				}
+			}
+			r.boxes[s] = next
+			r.shards[s].snap.Store(&next)
+		} else {
+			r.boxes[s] = nil
+			r.shards[s].snap.Store(nil)
+		}
+		r.count--
 		r.reserved -= box.spec.BufferedBytes
 	}
 	r.mu.Unlock()
@@ -119,23 +165,58 @@ func (r *Registry) Delete(key Key, cause error) bool {
 }
 
 // Reap cancels expired mailboxes and returns their count. It allocates nothing
-// and is intended for a bounded control-loop tick, not a data-path goroutine.
+// when no mailbox is expired and is intended for a bounded control-loop tick,
+// not a data-path goroutine.
 func (r *Registry) Reap(now time.Time) int {
 	if r == nil {
 		return 0
 	}
 	nanos := now.UnixNano()
 	reaped := 0
+	var expiredBuf [8]*Mailbox
+	expired := expiredBuf[:0]
 	r.mu.Lock()
-	for key, box := range r.boxes {
-		deadline := box.spec.DeadlineUnixNano
-		if deadline == 0 || nanos < deadline {
+	for s := range r.boxes {
+		cur := r.boxes[s]
+		if len(cur) == 0 {
 			continue
 		}
-		delete(r.boxes, key)
-		r.reserved -= box.spec.BufferedBytes
+		shardExpired := 0
+		for _, box := range cur {
+			deadline := box.spec.DeadlineUnixNano
+			if deadline != 0 && nanos >= deadline {
+				shardExpired++
+			}
+		}
+		if shardExpired == 0 {
+			continue
+		}
+		if shardExpired == len(cur) {
+			for _, box := range cur {
+				r.reserved -= box.spec.BufferedBytes
+				expired = append(expired, box)
+			}
+			r.boxes[s] = nil
+			r.shards[s].snap.Store(nil)
+		} else {
+			next := make(map[Key]*Mailbox, len(cur)-shardExpired)
+			for key, box := range cur {
+				deadline := box.spec.DeadlineUnixNano
+				if deadline == 0 || nanos < deadline {
+					next[key] = box
+					continue
+				}
+				r.reserved -= box.spec.BufferedBytes
+				expired = append(expired, box)
+			}
+			r.boxes[s] = next
+			r.shards[s].snap.Store(&next)
+		}
+		r.count -= shardExpired
+		reaped += shardExpired
+	}
+	for _, box := range expired {
 		box.Cancel(context.DeadlineExceeded)
-		reaped++
 	}
 	r.mu.Unlock()
 	return reaped
@@ -152,11 +233,19 @@ func (r *Registry) Close() {
 		return
 	}
 	r.closed = true
-	for key, box := range r.boxes {
-		delete(r.boxes, key)
-		box.Cancel(ErrClosed)
+	var old [registryShards]map[Key]*Mailbox
+	for s := range r.boxes {
+		old[s] = r.boxes[s]
+		r.boxes[s] = nil
+		r.shards[s].snap.Store(nil)
 	}
+	r.count = 0
 	r.reserved = 0
+	for s := range old {
+		for _, box := range old[s] {
+			box.Cancel(ErrClosed)
+		}
+	}
 	r.mu.Unlock()
 }
 

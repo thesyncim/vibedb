@@ -16,6 +16,43 @@ import (
 // so oversized ad-hoc statements cannot bloat memory.
 const MaxNormalizedQueryBytes = 4096
 
+var placeholderTable = [65]string{
+	"", "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8",
+	"$9", "$10", "$11", "$12", "$13", "$14", "$15", "$16",
+	"$17", "$18", "$19", "$20", "$21", "$22", "$23", "$24",
+	"$25", "$26", "$27", "$28", "$29", "$30", "$31", "$32",
+	"$33", "$34", "$35", "$36", "$37", "$38", "$39", "$40",
+	"$41", "$42", "$43", "$44", "$45", "$46", "$47", "$48",
+	"$49", "$50", "$51", "$52", "$53", "$54", "$55", "$56",
+	"$57", "$58", "$59", "$60", "$61", "$62", "$63", "$64",
+}
+
+// equalFoldASCII reports whether raw equals upper (which must be uppercase ASCII)
+// ignoring ASCII case, with zero allocations.
+func equalFoldASCII(raw, upper string) bool {
+	if len(raw) != len(upper) {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		if c != upper[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func appendPlaceholder(dst []byte, idx int) []byte {
+	if idx > 0 && idx < len(placeholderTable) {
+		return append(dst, placeholderTable[idx]...)
+	}
+	dst = append(dst, '$')
+	return strconv.AppendInt(dst, int64(idx), 10)
+}
+
 // QueryID computes the deterministic 64-bit xxhash identifier of a normalized SQL string.
 func QueryID(normalized string) uint64 {
 	if normalized == "" {
@@ -41,31 +78,53 @@ func NormalizeSQL(sql string) (string, uint64) {
 	if sql == "" {
 		return "", 0
 	}
+	var stack [512]byte
+	norm, qid := normalizeSQLInto(stack[:0], sql)
+	if qid == 0 {
+		return "", 0
+	}
+	return string(norm), qid
+}
 
-	var b strings.Builder
-	b.Grow(min(len(sql), MaxNormalizedQueryBytes))
+// normalizeSQLInto lexically normalizes sql into dst[:0] and returns the
+// normalized bytes and deterministic 64-bit xxhash QueryID. Callers supplying
+// a sufficiently sized stack or reusable buffer execute zero heap allocations.
+func normalizeSQLInto(dst []byte, sql string) ([]byte, uint64) {
+	if sql == "" {
+		return dst[:0], 0
+	}
+
+	b := dst[:0]
+	want := min(len(sql), MaxNormalizedQueryBytes)
+	if cap(b) < want {
+		b = make([]byte, 0, want)
+	}
 
 	paramIdx := 0
-	nextPlaceholder := func() string {
-		paramIdx++
-		return "$" + strconv.Itoa(paramIdx)
-	}
 
 	n := len(sql)
 	i := 0
-	// Track previous significant token kind for unary sign disambiguation and
-	// IN (...) detection.
 	prevKind := tokNone
 	prevWord := ""
 	needSpace := false
 
 	emitToken := func(text string, kind tokenKind, word string) {
-		if b.Len() > 0 && needSpace {
-			b.WriteByte(' ')
+		if len(b) > 0 && needSpace {
+			b = append(b, ' ')
 		}
-		b.WriteString(text)
+		b = append(b, text...)
 		prevKind = kind
 		prevWord = word
+		needSpace = true
+	}
+	emitPlaceholder := func() {
+		if len(b) > 0 && needSpace {
+			b = append(b, ' ')
+		}
+		paramIdx++
+		b = appendPlaceholder(b, paramIdx)
+		prevKind = tokLiteral
+		prevWord = ""
 		needSpace = true
 	}
 
@@ -109,7 +168,7 @@ func NormalizeSQL(sql string) (string, uint64) {
 			if prevKind == tokLParen {
 				needSpace = false
 			}
-			emitToken(nextPlaceholder(), tokLiteral, "")
+			emitPlaceholder()
 			i = end
 			continue
 		}
@@ -120,7 +179,7 @@ func NormalizeSQL(sql string) (string, uint64) {
 			if prevKind == tokLParen {
 				needSpace = false
 			}
-			emitToken(nextPlaceholder(), tokLiteral, "")
+			emitPlaceholder()
 			i = end
 			continue
 		}
@@ -131,7 +190,7 @@ func NormalizeSQL(sql string) (string, uint64) {
 				if prevKind == tokLParen {
 					needSpace = false
 				}
-				emitToken(nextPlaceholder(), tokLiteral, "")
+				emitPlaceholder()
 				i = end
 				continue
 			}
@@ -139,7 +198,7 @@ func NormalizeSQL(sql string) (string, uint64) {
 				if prevKind == tokLParen {
 					needSpace = false
 				}
-				emitToken(nextPlaceholder(), tokLiteral, "")
+				emitPlaceholder()
 				i = end
 				continue
 			}
@@ -150,7 +209,7 @@ func NormalizeSQL(sql string) (string, uint64) {
 			if prevKind == tokLParen {
 				needSpace = false
 			}
-			emitToken(nextPlaceholder(), tokLiteral, "")
+			emitPlaceholder()
 			i++
 			continue
 		}
@@ -161,7 +220,7 @@ func NormalizeSQL(sql string) (string, uint64) {
 			if prevKind == tokLParen {
 				needSpace = false
 			}
-			emitToken(nextPlaceholder(), tokLiteral, "")
+			emitPlaceholder()
 			i = end
 			continue
 		}
@@ -172,7 +231,7 @@ func NormalizeSQL(sql string) (string, uint64) {
 			if prevKind == tokLParen {
 				needSpace = false
 			}
-			emitToken(nextPlaceholder(), tokLiteral, "")
+			emitPlaceholder()
 			i = end
 			continue
 		}
@@ -184,11 +243,11 @@ func NormalizeSQL(sql string) (string, uint64) {
 				end++
 			}
 			raw := sql[i:end]
-			if prevKind != tokDot && (strings.EqualFold(raw, "TRUE") || strings.EqualFold(raw, "FALSE")) {
+			if prevKind != tokDot && (equalFoldASCII(raw, "TRUE") || equalFoldASCII(raw, "FALSE")) {
 				if prevKind == tokLParen {
 					needSpace = false
 				}
-				emitToken(nextPlaceholder(), tokLiteral, "")
+				emitPlaceholder()
 			} else {
 				if prevKind == tokDot || prevKind == tokLParen {
 					needSpace = false
@@ -203,11 +262,12 @@ func NormalizeSQL(sql string) (string, uint64) {
 		switch c {
 		case '(':
 			// Check for IN (<constant list>) collapsing!
-			if prevKind == tokIdent && strings.EqualFold(prevWord, "IN") {
+			if prevKind == tokIdent && equalFoldASCII(prevWord, "IN") {
 				if closeIdx, ok := matchConstantList(sql, i); ok {
-					b.WriteString(" (")
-					b.WriteString(nextPlaceholder())
-					b.WriteByte(')')
+					b = append(b, ' ', '(')
+					paramIdx++
+					b = appendPlaceholder(b, paramIdx)
+					b = append(b, ')')
 					prevKind = tokRParen
 					prevWord = ""
 					needSpace = true
@@ -222,19 +282,19 @@ func NormalizeSQL(sql string) (string, uint64) {
 			needSpace = false
 			i++
 		case ')':
-			b.WriteByte(')')
+			b = append(b, ')')
 			prevKind = tokRParen
 			prevWord = ""
 			needSpace = true
 			i++
 		case ',':
-			b.WriteByte(',')
+			b = append(b, ',')
 			prevKind = tokComma
 			prevWord = ""
 			needSpace = true
 			i++
 		case '.':
-			b.WriteByte('.')
+			b = append(b, '.')
 			prevKind = tokDot
 			prevWord = ""
 			needSpace = false
@@ -246,7 +306,7 @@ func NormalizeSQL(sql string) (string, uint64) {
 				i = n
 				continue
 			}
-			b.WriteByte(';')
+			b = append(b, ';')
 			prevKind = tokSemi
 			prevWord = ""
 			needSpace = true
@@ -262,7 +322,7 @@ func NormalizeSQL(sql string) (string, uint64) {
 			}
 			op := sql[i:end]
 			if op == "::" {
-				b.WriteString("::")
+				b = append(b, ':', ':')
 				prevKind = tokDot // attach right type identifier directly
 				prevWord = ""
 				needSpace = false
@@ -276,14 +336,27 @@ func NormalizeSQL(sql string) (string, uint64) {
 		}
 	}
 
-	normalized := strings.TrimSpace(b.String())
-	if normalized == "" {
-		return "", 0
+	// Trim ASCII whitespace in-place.
+	start := 0
+	for start < len(b) && isASCIIWhitespace(b[start]) {
+		start++
 	}
-	if len(normalized) > MaxNormalizedQueryBytes {
-		normalized = truncateUTF8(normalized, MaxNormalizedQueryBytes-3) + "..."
+	end := len(b)
+	for end > start && isASCIIWhitespace(b[end-1]) {
+		end--
 	}
-	return normalized, xxhash.Sum64String(normalized)
+	norm := b[start:end]
+	if len(norm) == 0 {
+		return dst[:0], 0
+	}
+	if len(norm) > MaxNormalizedQueryBytes {
+		cut := MaxNormalizedQueryBytes - 3
+		for cut > 0 && !utf8.RuneStart(norm[cut]) {
+			cut--
+		}
+		norm = append(norm[:cut], '.', '.', '.')
+	}
+	return norm, xxhash.Sum64(norm)
 }
 
 type tokenKind uint8
@@ -305,12 +378,32 @@ func canStartSignedNumber(prevKind tokenKind, prevWord string) bool {
 	case tokNone, tokLParen, tokComma, tokOp, tokSemi:
 		return true
 	case tokIdent:
-		switch strings.ToUpper(prevWord) {
-		case "SELECT", "WHERE", "AND", "OR", "NOT", "VALUES", "SET", "DEFAULT",
-			"LIMIT", "OFFSET", "CASE", "WHEN", "THEN", "ELSE", "BETWEEN", "IN",
-			"IS", "LIKE", "ILIKE", "HAVING", "RETURNING", "ON", "BY", "FROM",
-			"INTO", "AS", "DISTINCT", "ALL", "ANY", "SOME":
-			return true
+		switch len(prevWord) {
+		case 2:
+			return equalFoldASCII(prevWord, "OR") || equalFoldASCII(prevWord, "IN") ||
+				equalFoldASCII(prevWord, "IS") || equalFoldASCII(prevWord, "ON") ||
+				equalFoldASCII(prevWord, "BY") || equalFoldASCII(prevWord, "AS")
+		case 3:
+			return equalFoldASCII(prevWord, "AND") || equalFoldASCII(prevWord, "NOT") ||
+				equalFoldASCII(prevWord, "SET") || equalFoldASCII(prevWord, "ANY") ||
+				equalFoldASCII(prevWord, "ALL")
+		case 4:
+			return equalFoldASCII(prevWord, "WHEN") || equalFoldASCII(prevWord, "THEN") ||
+				equalFoldASCII(prevWord, "ELSE") || equalFoldASCII(prevWord, "CASE") ||
+				equalFoldASCII(prevWord, "LIKE") || equalFoldASCII(prevWord, "FROM") ||
+				equalFoldASCII(prevWord, "INTO") || equalFoldASCII(prevWord, "SOME")
+		case 5:
+			return equalFoldASCII(prevWord, "WHERE") || equalFoldASCII(prevWord, "LIMIT") ||
+				equalFoldASCII(prevWord, "ILIKE")
+		case 6:
+			return equalFoldASCII(prevWord, "SELECT") || equalFoldASCII(prevWord, "VALUES") ||
+				equalFoldASCII(prevWord, "OFFSET") || equalFoldASCII(prevWord, "HAVING")
+		case 7:
+			return equalFoldASCII(prevWord, "DEFAULT") || equalFoldASCII(prevWord, "BETWEEN")
+		case 8:
+			return equalFoldASCII(prevWord, "DISTINCT")
+		case 9:
+			return equalFoldASCII(prevWord, "RETURNING")
 		}
 	}
 	return false
@@ -397,7 +490,7 @@ func scanListConstant(sql string, i int) (int, bool) {
 			end++
 		}
 		word := sql[i:end]
-		if strings.EqualFold(word, "TRUE") || strings.EqualFold(word, "FALSE") || strings.EqualFold(word, "NULL") {
+		if equalFoldASCII(word, "TRUE") || equalFoldASCII(word, "FALSE") || equalFoldASCII(word, "NULL") {
 			return end, true
 		}
 		return 0, false

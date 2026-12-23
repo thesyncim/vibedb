@@ -59,35 +59,34 @@ func (l *txnReadLog) recordLockedPreimage(key []byte, found bool, val []byte, no
 		l.spill.put(key, snap, true)
 		return
 	}
-	if l.index != nil {
-		if idx, ok := l.index[string(key)]; ok {
-			l.entries[idx].obs = snap
-			return
-		}
+	if idx, h, ok := l.findEntry(key); ok {
+		l.entries[idx].obs = snap
+		return
 	} else {
-		for i := range l.entries {
-			e := &l.entries[i]
-			if int(e.keyLen) == len(key) && string(l.keyBuf[e.keyOff:e.keyOff+e.keyLen]) == string(key) {
-				e.obs = snap
-				return
-			}
+		if len(l.index) != 0 && h == 0 {
+			h = txnReadHash(key)
 		}
-	}
-	off := uint32(len(l.keyBuf))
-	l.keyBuf = append(l.keyBuf, key...)
-	idx := uint32(len(l.entries))
-	l.entries = append(l.entries, txnReadEntry{
-		keyOff: off,
-		keyLen: uint32(len(key)),
-		obs:    snap,
-	})
-	if l.index != nil {
-		l.index[string(key)] = idx
-	} else if len(l.entries) > txnReadLogLinearThreshold {
-		l.index = make(map[string]uint32, len(l.entries)*2)
-		for i := range l.entries {
-			e := &l.entries[i]
-			l.index[string(l.keyBuf[e.keyOff:e.keyOff+e.keyLen])] = uint32(i)
+		off := uint32(len(l.keyBuf))
+		l.keyBuf = append(l.keyBuf, key...)
+		newIdx := uint32(len(l.entries))
+		l.entries = append(l.entries, txnReadEntry{
+			keyOff:  off,
+			keyLen:  uint32(len(key)),
+			keyHash: h,
+			obs:     snap,
+		})
+		if len(l.index) != 0 {
+			if len(l.entries)*2 > len(l.index) {
+				l.indexRebuild()
+			} else {
+				l.indexInsert(newIdx, h)
+			}
+		} else if len(l.entries) > txnReadLogLinearThreshold {
+			for i := range l.entries {
+				e := &l.entries[i]
+				e.keyHash = txnReadHash(l.keyBuf[e.keyOff : e.keyOff+e.keyLen])
+			}
+			l.indexRebuild()
 		}
 	}
 }
@@ -112,18 +111,8 @@ func (l *txnReadLog) clearLockedFlag(keys [][]byte) {
 		return
 	}
 	for _, key := range keys {
-		if l.index != nil {
-			if idx, ok := l.index[string(key)]; ok {
-				l.entries[idx].obs.locked = false
-			}
-			continue
-		}
-		for i := range l.entries {
-			e := &l.entries[i]
-			if int(e.keyLen) == len(key) && string(l.keyBuf[e.keyOff:e.keyOff+e.keyLen]) == string(key) {
-				e.obs.locked = false
-				break
-			}
+		if idx, _, ok := l.findEntry(key); ok {
+			l.entries[idx].obs.locked = false
 		}
 	}
 }

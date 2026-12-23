@@ -16,6 +16,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"slices"
 	"time"
 
 	"github.com/thesyncim/vibedb/autosplit"
@@ -446,7 +447,8 @@ func AppendNodeInfoRequest(dst []byte, request NodeInfoRequest) ([]byte, error) 
 		return dst, ErrNodeInfo
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, nodeInfoRequestHeaderBytes)...)
+	var header [nodeInfoRequestHeaderBytes]byte
+	dst = append(dst, header[:]...)
 	raw := dst[start:]
 	copy(raw[:8], nodeInfoRequestMagic[:])
 	raw[8] = nodeInfoVersion
@@ -484,7 +486,8 @@ func ReadNodeInfoRequest(reader io.Reader) (NodeInfoRequest, error) {
 }
 
 func WriteNodeInfoRequest(writer io.Writer, request NodeInfoRequest) error {
-	raw, err := AppendNodeInfoRequest(nil, request)
+	var buf [nodeInfoRequestHeaderBytes]byte
+	raw, err := AppendNodeInfoRequest(buf[:0], request)
 	if err != nil {
 		return err
 	}
@@ -501,8 +504,10 @@ func AppendNodeInfoReply(dst []byte, observation NodeInfoObservation) ([]byte, e
 		return dst, errors.Join(ErrNodeInfo, err)
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, nodeInfoResponseHeaderBytes+len(payload))...)
+	total := nodeInfoResponseHeaderBytes + len(payload)
+	dst = slices.Grow(dst, total)[:start+total]
 	raw := dst[start:]
+	clear(raw[:nodeInfoResponseHeaderBytes])
 	copy(raw[:8], nodeInfoResponseMagic[:])
 	raw[8] = nodeInfoVersion
 	raw[9] = nodeInfoResponseSuccess

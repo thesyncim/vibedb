@@ -104,7 +104,7 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 			include := false
 			if col.HasDefault && strings.TrimSpace(col.DefaultSQL) != "" {
 				f.DefaultSQL = col.DefaultSQL
-				if containsSQLFuncCall(strings.ToLower(col.DefaultSQL), "nextval") {
+				if containsSQLFuncCallFold(col.DefaultSQL, "nextval") {
 					hasSeqDefault = true
 				}
 				markAuto(ptr)
@@ -136,13 +136,18 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 				hasGenerated = true
 				include = true
 			}
-			if sqlType := strings.ToUpper(strings.TrimSpace(col.SQLType)); sqlType == "JSON" || sqlType == "JSONB" {
-				f.SQLType = sqlType
+			trimmedSQLType := strings.TrimSpace(col.SQLType)
+			if sota5EqFoldASCII(trimmedSQLType, "JSON") {
+				f.SQLType = "JSON"
+				hasJSONCols = true
+				include = true
+			} else if sota5EqFoldASCII(trimmedSQLType, "JSONB") {
+				f.SQLType = "JSONB"
 				hasJSONCols = true
 				include = true
 			}
-			if kind, _ := classifyTypedSQLType(strings.TrimSpace(col.SQLType)); kind != typedNone {
-				f.SQLType = strings.ToUpper(strings.TrimSpace(vibesql.ClusterColumnSQLType(&col)))
+			if kind, _ := classifyTypedSQLType(trimmedSQLType); kind != typedNone {
+				f.SQLType = sota5ToUpperASCIIFast(strings.TrimSpace(vibesql.ClusterColumnSQLType(&col)))
 				hasTypedCols = true
 				include = true
 			}
@@ -209,14 +214,14 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 		}
 	}
 	if len(triggers) > 0 {
-		if err := validateReplicatedTriggers(&tableMeta{Schema: schemaMetaFrom(compiledSchema), Triggers: triggers, Columnar: strings.EqualFold(ct.AccessMethod, "columnar")}); err != nil {
+		if err := validateReplicatedTriggers(&tableMeta{Schema: schemaMetaFrom(compiledSchema), Triggers: triggers, Columnar: sota5EqFoldASCII(ct.AccessMethod, "columnar")}); err != nil {
 			return nil, err
 		}
 	}
 	if len(fields) == 0 && len(checks) == 0 && len(fks) == 0 && compiledSchema == nil {
 		return nil, nil
 	}
-	meta := &tableMeta{Checks: checks, CheckNames: checkNames, Triggers: triggers, Columnar: strings.EqualFold(ct.AccessMethod, "columnar")}
+	meta := &tableMeta{Checks: checks, CheckNames: checkNames, Triggers: triggers, Columnar: sota5EqFoldASCII(ct.AccessMethod, "columnar")}
 	// The catalog describes user keys. Physical shard descriptors instead
 	// use an encoded storage key, which cannot validate a transition join.
 	if len(triggers) > 0 && len(ct.PrimaryKey) == 1 && ct.PrimaryKey[0] != nil {
@@ -583,6 +588,46 @@ func containsSQLFuncCall(lower, name string) bool {
 	}
 }
 
+func containsSQLFuncCallFold(src, name string) bool {
+	if len(name) == 0 || len(src) < len(name) {
+		return false
+	}
+	first := sota5ToLowerASCII(name[0])
+	offset := 0
+	for offset <= len(src)-len(name) {
+		idx := -1
+		for i := offset; i <= len(src)-len(name); i++ {
+			if sota5ToLowerASCII(src[i]) != first {
+				continue
+			}
+			matched := true
+			for j := 1; j < len(name); j++ {
+				if sota5ToLowerASCII(src[i+j]) != name[j] {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return false
+		}
+		beforeOK := idx == 0 || !isSeqFuncIdentByte(sota5ToLowerASCII(src[idx-1]))
+		after := idx + len(name)
+		for after < len(src) && (src[after] == ' ' || src[after] == '\t' || src[after] == '\n' || src[after] == '\r') {
+			after++
+		}
+		if beforeOK && after < len(src) && src[after] == '(' {
+			return true
+		}
+		offset = idx + len(name)
+	}
+	return false
+}
+
 func validateClusterDefaultExpression(text string, pos int, column *vibesql.ColumnDef) error {
 	refuse := func(reason string) error {
 		return vibesql.NewFeatureNotSupportedError(text, pos, reason)
@@ -594,17 +639,16 @@ func validateClusterDefaultExpression(text string, pos int, column *vibesql.Colu
 	if defaultSQL == "" {
 		return refuse("empty column DEFAULT is not supported on the cluster endpoint")
 	}
-	lower := strings.ToLower(defaultSQL)
-	if containsSQLFuncCall(lower, "currval") ||
-		containsSQLFuncCall(lower, "lastval") ||
-		containsSQLFuncCall(lower, "setval") {
+	if containsSQLFuncCallFold(defaultSQL, "currval") ||
+		containsSQLFuncCallFold(defaultSQL, "lastval") ||
+		containsSQLFuncCallFold(defaultSQL, "setval") {
 		return refuse("sequence-backed column DEFAULT (" + defaultSQL + ") is not supported on the cluster endpoint: only nextval() is supported in DEFAULT")
 	}
 	if _, ok := parseStaticDefaultLiteralJSON(defaultSQL); ok {
 		return nil
 	}
 	var env ExprEnv
-	if containsSQLFuncCall(lower, "nextval") {
+	if containsSQLFuncCallFold(defaultSQL, "nextval") {
 		env.Sequences = dryRunSequenceProvider{}
 	}
 	if _, err := evalDefaultExpressionJSON(defaultSQL, 64*1024, env); err != nil {
@@ -640,30 +684,40 @@ func validateClusterForeignKeyDef(text string, fk *vibesql.ForeignKeyDef) error 
 		return fmt.Errorf("%w: number of referencing (%d) and referenced (%d) columns do not match", ErrInvalidForeignKey, len(fk.Columns), len(fk.RefColumns))
 	}
 	if len(fk.Columns) > 1 {
-		seen := make(map[string]struct{}, len(fk.Columns))
-		for _, p := range fk.Columns {
+		for i, p := range fk.Columns {
 			if p == nil {
 				return fmt.Errorf("%w: invalid foreign key column", ErrInvalidForeignKey)
 			}
-			ptr := string(p.AppendPointer(nil))
-			if _, dup := seen[ptr]; dup {
-				return fmt.Errorf("%w: duplicate column %q in foreign key", ErrInvalidForeignKey, ptr)
+			for j := range i {
+				if fkPathEqual(fk.Columns[j], p) {
+					return fmt.Errorf("%w: duplicate column %q in foreign key", ErrInvalidForeignKey, string(p.AppendPointer(nil)))
+				}
 			}
-			seen[ptr] = struct{}{}
 		}
 	}
 	if len(fk.RefColumns) > 1 {
-		seen := make(map[string]struct{}, len(fk.RefColumns))
-		for _, p := range fk.RefColumns {
+		for i, p := range fk.RefColumns {
 			if p == nil {
 				return fmt.Errorf("%w: invalid referenced column", ErrInvalidForeignKey)
 			}
-			ptr := string(p.AppendPointer(nil))
-			if _, dup := seen[ptr]; dup {
-				return fmt.Errorf("%w: duplicate referenced column %q in foreign key", ErrInvalidForeignKey, ptr)
+			for j := range i {
+				if fkPathEqual(fk.RefColumns[j], p) {
+					return fmt.Errorf("%w: duplicate referenced column %q in foreign key", ErrInvalidForeignKey, string(p.AppendPointer(nil)))
+				}
 			}
-			seen[ptr] = struct{}{}
 		}
 	}
 	return nil
+}
+
+func fkPathEqual(a, b *vibesql.PathExpr) bool {
+	if a == nil || b == nil || len(a.Segments) != len(b.Segments) {
+		return a == b
+	}
+	for i := range a.Segments {
+		if a.Segments[i] != b.Segments[i] {
+			return false
+		}
+	}
+	return true
 }

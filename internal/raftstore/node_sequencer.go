@@ -66,10 +66,10 @@ type Submission struct {
 	registerIncarnation uint64
 	catalog             descriptorCatalogCandidate
 	snapshot            *pb.Snapshot
-	// queuedAt is published before the ring sequence. Its monotonic component
-	// makes queue delay immune to UTC wall-clock steps. It is diagnostic only;
+	// queuedAt is published before the ring sequence as monotonic nanoseconds
+	// since q.monoEpoch (biased by +1 so 0 means unset). It is diagnostic only;
 	// no ordering or durability decision depends on it.
-	queuedAt time.Time
+	queuedAt time.Duration
 	state    atomic.Uint32
 	ticket   atomic.Uint64
 	err      error
@@ -484,53 +484,66 @@ type NodeSubmissionSequencerStats struct {
 	CheckpointServiceNanos        uint64
 }
 
+// sequencerProducerCounters isolates producer-side atomic counters per shard
+// so concurrent Raft groups never bounce a shared cache line on TrySubmit.
+type sequencerProducerCounters struct {
+	submissionAttempts              atomic.Uint64
+	acceptedSubmissions             atomic.Uint64
+	readySubmissions                atomic.Uint64
+	readySeriesSubmissions          atomic.Uint64
+	readyLogicalBatches             atomic.Uint64
+	readySingletonSeriesSubmissions atomic.Uint64
+	readyMultiSeriesSubmissions     atomic.Uint64
+	controlSubmissions              atomic.Uint64
+	readySeriesHistogram            [MaxReadySeries + 1]atomic.Uint64
+	_                               [56]byte
+}
+
+const sequencerProducerShards = 16
+
+func producerShardIdx(groupID uint64) uint64 {
+	return (groupID * 0x9e3779b97f4a7c15) >> 60
+}
+
 // nodeSequencerCounters is kept separate from the public snapshot so no
 // atomic values are copied. It also keeps the hot producer and worker paths
 // allocation-free while Stats loads a detached value.
 type nodeSequencerCounters struct {
-	submissionAttempts              atomic.Uint64
-	acceptedSubmissions             atomic.Uint64
-	rejectedSubmissions             atomic.Uint64
-	backpressureSubmissions         atomic.Uint64
-	readySubmissions                atomic.Uint64
-	controlSubmissions              atomic.Uint64
-	readyQueueWaitNanos             atomic.Uint64
-	controlQueueWaitNanos           atomic.Uint64
-	readyWavesAttempted             atomic.Uint64
-	readyPersistAttempts            atomic.Uint64
-	readyWavesSucceeded             atomic.Uint64
-	readyWavesFailed                atomic.Uint64
-	readyPersistSuccesses           atomic.Uint64
-	readyPersistFailures            atomic.Uint64
-	readyDurableWaves               atomic.Uint64
-	readyLogicalBatches             atomic.Uint64
-	readySeriesSubmissions          atomic.Uint64
-	readySingletonSeriesSubmissions atomic.Uint64
-	readyMultiSeriesSubmissions     atomic.Uint64
-	readySeriesHistogram            [MaxReadySeries + 1]atomic.Uint64
-	readyDurableLogicalBatches      atomic.Uint64
-	readyDurableSeriesSubmissions   atomic.Uint64
-	readyDurableSeriesHistogram     [MaxReadySeries + 1]atomic.Uint64
-	failedWaves                     atomic.Uint64
-	controlWavesAttempted           atomic.Uint64
-	controlPersistAttempts          atomic.Uint64
-	controlWavesSucceeded           atomic.Uint64
-	controlWavesFailed              atomic.Uint64
-	controlPersistSuccesses         atomic.Uint64
-	controlPersistFailures          atomic.Uint64
-	observedAppendBarriers          atomic.Uint64
-	readyObservedAppendBarriers     atomic.Uint64
-	controlObservedAppendBarriers   atomic.Uint64
-	readyPersistDurationNanos       atomic.Uint64
-	controlPersistDurationNanos     atomic.Uint64
-	readyWaveDurationNanos          atomic.Uint64
-	controlWaveDurationNanos        atomic.Uint64
-	readyWaveGroupHistogram         [MaxPersistGroupBatches + 1]atomic.Uint64
-	multiGroupWaves                 atomic.Uint64
-	checkpointQueueSubmissions      atomic.Uint64
-	checkpointQueueRejected         atomic.Uint64
-	checkpointQueueWaitNanos        atomic.Uint64
-	checkpointServiceNanos          atomic.Uint64
+	producers                     [sequencerProducerShards]sequencerProducerCounters
+	rejectedSubmissions           atomic.Uint64
+	backpressureSubmissions       atomic.Uint64
+	readyQueueWaitNanos           atomic.Uint64
+	controlQueueWaitNanos         atomic.Uint64
+	readyWavesAttempted           atomic.Uint64
+	readyPersistAttempts          atomic.Uint64
+	readyWavesSucceeded           atomic.Uint64
+	readyWavesFailed              atomic.Uint64
+	readyPersistSuccesses         atomic.Uint64
+	readyPersistFailures          atomic.Uint64
+	readyDurableWaves             atomic.Uint64
+	readyDurableLogicalBatches    atomic.Uint64
+	readyDurableSeriesSubmissions atomic.Uint64
+	readyDurableSeriesHistogram   [MaxReadySeries + 1]atomic.Uint64
+	failedWaves                   atomic.Uint64
+	controlWavesAttempted         atomic.Uint64
+	controlPersistAttempts        atomic.Uint64
+	controlWavesSucceeded         atomic.Uint64
+	controlWavesFailed            atomic.Uint64
+	controlPersistSuccesses       atomic.Uint64
+	controlPersistFailures        atomic.Uint64
+	observedAppendBarriers        atomic.Uint64
+	readyObservedAppendBarriers   atomic.Uint64
+	controlObservedAppendBarriers atomic.Uint64
+	readyPersistDurationNanos     atomic.Uint64
+	controlPersistDurationNanos   atomic.Uint64
+	readyWaveDurationNanos        atomic.Uint64
+	controlWaveDurationNanos      atomic.Uint64
+	readyWaveGroupHistogram       [MaxPersistGroupBatches + 1]atomic.Uint64
+	multiGroupWaves               atomic.Uint64
+	checkpointQueueSubmissions    atomic.Uint64
+	checkpointQueueRejected       atomic.Uint64
+	checkpointQueueWaitNanos      atomic.Uint64
+	checkpointServiceNanos        atomic.Uint64
 }
 
 // Stats returns a detached diagnostics snapshot without acquiring the node
@@ -542,12 +555,22 @@ func (q *NodeSubmissionSequencer) Stats() NodeSubmissionSequencerStats {
 	}
 	c := &q.stats
 	var result NodeSubmissionSequencerStats
-	result.SubmissionAttempts = c.submissionAttempts.Load()
-	result.AcceptedSubmissions = c.acceptedSubmissions.Load()
+	for s := range c.producers {
+		ps := &c.producers[s]
+		result.SubmissionAttempts += ps.submissionAttempts.Load()
+		result.AcceptedSubmissions += ps.acceptedSubmissions.Load()
+		result.ReadySubmissions += ps.readySubmissions.Load()
+		result.ReadySeriesSubmissions += ps.readySeriesSubmissions.Load()
+		result.ReadyLogicalBatches += ps.readyLogicalBatches.Load()
+		result.ReadySingletonSeriesSubmissions += ps.readySingletonSeriesSubmissions.Load()
+		result.ReadyMultiSeriesSubmissions += ps.readyMultiSeriesSubmissions.Load()
+		result.ControlSubmissions += ps.controlSubmissions.Load()
+		for i := range result.ReadySeriesHistogram {
+			result.ReadySeriesHistogram[i] += ps.readySeriesHistogram[i].Load()
+		}
+	}
 	result.RejectedSubmissions = c.rejectedSubmissions.Load()
 	result.BackpressureSubmissions = c.backpressureSubmissions.Load()
-	result.ReadySubmissions = c.readySubmissions.Load()
-	result.ControlSubmissions = c.controlSubmissions.Load()
 	result.ReadyQueueWaitNanos = c.readyQueueWaitNanos.Load()
 	result.ControlQueueWaitNanos = c.controlQueueWaitNanos.Load()
 	result.ReadyWavesAttempted = c.readyWavesAttempted.Load()
@@ -557,12 +580,7 @@ func (q *NodeSubmissionSequencer) Stats() NodeSubmissionSequencerStats {
 	result.ReadyPersistSuccesses = c.readyPersistSuccesses.Load()
 	result.ReadyPersistFailures = c.readyPersistFailures.Load()
 	result.ReadyDurableWaves = c.readyDurableWaves.Load()
-	result.ReadyLogicalBatches = c.readyLogicalBatches.Load()
-	result.ReadySeriesSubmissions = c.readySeriesSubmissions.Load()
-	result.ReadySingletonSeriesSubmissions = c.readySingletonSeriesSubmissions.Load()
-	result.ReadyMultiSeriesSubmissions = c.readyMultiSeriesSubmissions.Load()
-	for i := range result.ReadySeriesHistogram {
-		result.ReadySeriesHistogram[i] = c.readySeriesHistogram[i].Load()
+	for i := range result.ReadyDurableSeriesHistogram {
 		result.ReadyDurableSeriesHistogram[i] = c.readyDurableSeriesHistogram[i].Load()
 	}
 	result.ReadyDurableLogicalBatches = c.readyDurableLogicalBatches.Load()
@@ -647,16 +665,22 @@ type NodeSubmissionSequencer struct {
 	maintenanceWake  chan struct{}
 	drained          chan struct{}
 	done             chan struct{}
-	closed           atomic.Bool
+	_                [128]byte
+	sleeping         atomic.Bool
+	_                [128]byte
 	submitters       atomic.Int64
+	_                [128]byte
+	closed           atomic.Bool
+	capacityWaiters  atomic.Bool
+	fatal            atomic.Pointer[sequencerFailure]
+	_                [128]byte
 	stopOnce         sync.Once
 	drainOnce        sync.Once
-	fatal            atomic.Pointer[sequencerFailure]
 	wakeMu           sync.Mutex
 	ownerWakes       atomic.Pointer[nodeSequencerWakeSet]
 	maintenanceOwner atomic.Bool
 	maintenanceRetry atomic.Bool
-	capacityWaiters  atomic.Bool
+	monoEpoch        time.Time
 	stats            nodeSequencerCounters
 
 	persist func([]NodeReady) error
@@ -792,6 +816,7 @@ func NewNodeSubmissionSequencer(store *NodeStore, capacity int) (*NodeSubmission
 	q := &NodeSubmissionSequencer{
 		store: store, ring: make([]submissionRingSlot, capacity), mask: uint64(capacity - 1),
 		wake: make(chan struct{}, 1), maintenanceWake: make(chan struct{}, 1), drained: make(chan struct{}), done: make(chan struct{}),
+		monoEpoch: time.Now(),
 	}
 	q.persist = store.persistSequencedWave
 	for i := range q.ring {
@@ -923,9 +948,11 @@ func (q *NodeSubmissionSequencer) notifyOwner() {
 }
 
 func (q *NodeSubmissionSequencer) signal() {
-	select {
-	case q.wake <- struct{}{}:
-	default:
+	if q.sleeping.Load() && q.sleeping.Swap(false) {
+		select {
+		case q.wake <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -965,14 +992,21 @@ func (q *NodeSubmissionSequencer) observeEngineSequence(before, after uint64, re
 	return delta
 }
 
+func (q *NodeSubmissionSequencer) monoNow() time.Duration {
+	if q.monoEpoch.IsZero() {
+		return 0
+	}
+	return time.Since(q.monoEpoch)
+}
+
 func (q *NodeSubmissionSequencer) observeReadyPersist(ready []NodeReady) (err error) {
 	q.stats.readyPersistAttempts.Add(1)
-	started := time.Now()
+	started := q.monoNow()
 	// A panic bypasses the named return assignment. Count that attempt as a
 	// failure while leaving the existing runWave recovery policy unchanged.
 	err = ErrSubmissionPanic
 	defer func() {
-		q.stats.readyPersistDurationNanos.Add(sequencerDurationNanos(time.Since(started)))
+		q.stats.readyPersistDurationNanos.Add(sequencerDurationNanos(q.monoNow() - started))
 		if err == nil {
 			q.stats.readyPersistSuccesses.Add(1)
 		} else {
@@ -984,10 +1018,10 @@ func (q *NodeSubmissionSequencer) observeReadyPersist(ready []NodeReady) (err er
 
 func (q *NodeSubmissionSequencer) observeControlPersist(s *Submission) (err error) {
 	q.stats.controlPersistAttempts.Add(1)
-	started := time.Now()
+	started := q.monoNow()
 	err = ErrSubmissionPanic
 	defer func() {
-		q.stats.controlPersistDurationNanos.Add(sequencerDurationNanos(time.Since(started)))
+		q.stats.controlPersistDurationNanos.Add(sequencerDurationNanos(q.monoNow() - started))
 		if err == nil {
 			q.stats.controlPersistSuccesses.Add(1)
 		} else {
@@ -1049,7 +1083,13 @@ func (q *NodeSubmissionSequencer) TrySubmit(submission *Submission) (uint64, err
 	if q == nil {
 		return 0, ErrInvalid
 	}
-	q.stats.submissionAttempts.Add(1)
+	var pshard *sequencerProducerCounters
+	if submission != nil {
+		pshard = &q.stats.producers[producerShardIdx(submission.nodeReadyGroup())]
+	} else {
+		pshard = &q.stats.producers[0]
+	}
+	pshard.submissionAttempts.Add(1)
 	if submission == nil || submission.done == nil {
 		return q.rejectSubmission(ErrInvalid)
 	}
@@ -1098,24 +1138,24 @@ func (q *NodeSubmissionSequencer) TrySubmit(submission *Submission) (uint64, err
 				q.claimedHookTest()
 			}
 			slot.value = submission
-			submission.queuedAt = time.Now()
+			submission.queuedAt = q.monoNow() + 1
 			submission.ticket.Store(ticket)
-			q.stats.acceptedSubmissions.Add(1)
+			pshard.acceptedSubmissions.Add(1)
 			if submission.kind == submissionReady {
-				q.stats.readySubmissions.Add(1)
+				pshard.readySubmissions.Add(1)
 				seriesLength := submission.ReadySeriesLen()
-				q.stats.readySeriesSubmissions.Add(1)
-				q.stats.readyLogicalBatches.Add(uint64(seriesLength))
+				pshard.readySeriesSubmissions.Add(1)
+				pshard.readyLogicalBatches.Add(uint64(seriesLength))
 				if seriesLength == 1 {
-					q.stats.readySingletonSeriesSubmissions.Add(1)
+					pshard.readySingletonSeriesSubmissions.Add(1)
 				} else if seriesLength > 1 {
-					q.stats.readyMultiSeriesSubmissions.Add(1)
+					pshard.readyMultiSeriesSubmissions.Add(1)
 				}
 				if seriesLength >= 1 && seriesLength <= MaxReadySeries {
-					q.stats.readySeriesHistogram[seriesLength].Add(1)
+					pshard.readySeriesHistogram[seriesLength].Add(1)
 				}
 			} else {
-				q.stats.controlSubmissions.Add(1)
+				pshard.controlSubmissions.Add(1)
 			}
 			// Publication lets the consumer complete this cell and its caller
 			// immediately prepare it again. Never read the cell after this edge.
@@ -1264,14 +1304,13 @@ func (q *NodeSubmissionSequencer) runWave(items *[MaxPersistGroupBatches]*Submis
 	return err
 }
 
-func (q *NodeSubmissionSequencer) observeSubmissionQueueWait(items *[MaxPersistGroupBatches]*Submission, count int) {
-	now := time.Now()
+func (q *NodeSubmissionSequencer) observeSubmissionQueueWait(items *[MaxPersistGroupBatches]*Submission, count int, now time.Duration) {
 	for i := 0; i < count; i++ {
 		queuedAt := items[i].queuedAt
-		if queuedAt.IsZero() {
+		if queuedAt <= 0 {
 			continue
 		}
-		wait := now.Sub(queuedAt)
+		wait := now - (queuedAt - 1)
 		if wait <= 0 {
 			continue
 		}
@@ -1355,7 +1394,7 @@ func (q *NodeSubmissionSequencer) run() {
 	defer close(q.done)
 	var items [MaxPersistGroupBatches]*Submission
 	var ready [MaxPersistGroupBatches]NodeReady
-	var concurrentUntil time.Time
+	var concurrentUntil time.Duration
 	var coalesceTimer *time.Timer
 	defer func() {
 		if coalesceTimer != nil {
@@ -1365,12 +1404,12 @@ func (q *NodeSubmissionSequencer) run() {
 	for {
 		count := 0
 		yielded := false
-		var coalesceDeadline time.Time
+		var coalesceDeadline time.Duration
 		var admission nodeWaveAdmission
 		for count < len(items) {
 			s, ok := q.peek()
 			if !ok && count > 0 && items[0].kind == submissionReady && !submissionHintCandidate(items[0]) {
-				if count == 1 && !yielded && !concurrentUntil.IsZero() {
+				if count == 1 && !yielded && concurrentUntil > 0 {
 					// A just-completed wave wakes multiple independent owners. Give their
 					// already-runnable work one scheduler turn before freezing a singleton
 					// wave; never wait on a timer, missing group, or new arrival.
@@ -1382,21 +1421,33 @@ func (q *NodeSubmissionSequencer) run() {
 				// give peer groups a short bounded window to join the same fdatasync
 				// wave. Single-client sequential traffic never sets concurrentUntil
 				// and pays zero wait.
-				if count < sequencerCoalesceTargetWave && !concurrentUntil.IsZero() &&
+				if count < sequencerCoalesceTargetWave && concurrentUntil > 0 &&
 					q.store != nil && q.store.engine != nil && !q.closed.Load() {
-					now := time.Now()
-					if now.Before(concurrentUntil) {
-						if coalesceDeadline.IsZero() {
-							coalesceDeadline = now.Add(sequencerCoalesceWindow)
+					now := q.monoNow()
+					if now < concurrentUntil {
+						if coalesceDeadline == 0 {
+							coalesceDeadline = now + sequencerCoalesceWindow
 						}
-						if remaining := coalesceDeadline.Sub(now); remaining > 0 {
+						if remaining := coalesceDeadline - now; remaining > 0 {
 							if coalesceTimer == nil {
 								coalesceTimer = time.NewTimer(remaining)
 							} else {
 								coalesceTimer.Reset(remaining)
 							}
+							q.sleeping.Store(true)
+							if _, readyNow := q.peek(); readyNow {
+								q.sleeping.Store(false)
+								if !coalesceTimer.Stop() {
+									select {
+									case <-coalesceTimer.C:
+									default:
+									}
+								}
+								continue
+							}
 							select {
 							case <-q.wake:
+								q.sleeping.Store(false)
 								if !coalesceTimer.Stop() {
 									select {
 									case <-coalesceTimer.C:
@@ -1405,10 +1456,11 @@ func (q *NodeSubmissionSequencer) run() {
 								}
 								continue
 							case <-coalesceTimer.C:
+								q.sleeping.Store(false)
 							}
 						}
 					} else {
-						concurrentUntil = time.Time{}
+						concurrentUntil = 0
 					}
 				}
 			}
@@ -1445,22 +1497,37 @@ func (q *NodeSubmissionSequencer) run() {
 			if q.closed.Load() && q.head.value.Load() == q.tail.value.Load() {
 				return
 			}
+			q.sleeping.Store(true)
+			if q.capacityWaiters.Load() {
+				q.sleeping.Store(false)
+				continue
+			}
+			if q.closed.Load() && q.head.value.Load() == q.tail.value.Load() {
+				q.sleeping.Store(false)
+				return
+			}
+			if _, readyNow := q.peek(); readyNow {
+				q.sleeping.Store(false)
+				continue
+			}
 			<-q.wake
+			q.sleeping.Store(false)
 			continue
 		}
-		q.observeSubmissionQueueWait(&items, count)
+		started := q.monoNow()
+		q.observeSubmissionQueueWait(&items, count, started)
 		readyWave := items[0].kind == submissionReady
 		if readyWave {
 			q.stats.readyWavesAttempted.Add(1)
 		} else {
 			q.stats.controlWavesAttempted.Add(1)
 		}
-		started := time.Now()
 		engineBefore, _ := q.engineAppendWitness()
 		err := q.runWave(&items, &ready, count)
 		engineAfter, appendedGroups := q.engineAppendWitness()
 		engineDelta := q.observeEngineSequence(engineBefore, engineAfter, readyWave)
-		waveDuration := sequencerDurationNanos(time.Since(started))
+		finished := q.monoNow()
+		waveDuration := sequencerDurationNanos(finished - started)
 		if readyWave {
 			q.stats.readyWaveDurationNanos.Add(waveDuration)
 		} else {
@@ -1468,7 +1535,7 @@ func (q *NodeSubmissionSequencer) run() {
 		}
 		q.observeWaveResult(&items, count, err, engineDelta, appendedGroups)
 		if readyWave && engineDelta > 0 && count >= 2 {
-			concurrentUntil = time.Now().Add(sequencerConcurrentHold)
+			concurrentUntil = finished + sequencerConcurrentHold
 		}
 		fatal := errors.Is(err, ErrPersistenceUnknown) || errors.Is(err, ErrSubmissionPanic)
 		completionErr := err

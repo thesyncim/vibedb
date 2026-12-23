@@ -296,27 +296,63 @@ func scalarTypedStringHead(tok token) (ScalarCastTarget, bool, bool) {
 	if tok.kind != tokIdent {
 		return 0, false, false
 	}
-	switch {
-	case equalFoldASCII(tok.text, "text"),
-		equalFoldASCII(tok.text, "interval"),
-		equalFoldASCII(tok.text, "timestamp"),
-		equalFoldASCII(tok.text, "timestamptz"),
-		equalFoldASCII(tok.text, "date"):
-		return ScalarCastText, true, true
-	case equalFoldASCII(tok.text, "boolean"), equalFoldASCII(tok.text, "bool"):
-		return ScalarCastBoolean, true, true
-	case equalFoldASCII(tok.text, "int2"), equalFoldASCII(tok.text, "int4"), equalFoldASCII(tok.text, "int8"),
-		equalFoldASCII(tok.text, "int"), equalFoldASCII(tok.text, "integer"), equalFoldASCII(tok.text, "smallint"), equalFoldASCII(tok.text, "bigint"):
-		return ScalarCastNumeric, true, true
-	case equalFoldASCII(tok.text, "numeric"), equalFoldASCII(tok.text, "decimal"),
-		equalFoldASCII(tok.text, "json"), equalFoldASCII(tok.text, "jsonb"),
-		equalFoldASCII(tok.text, "varchar"),
-		equalFoldASCII(tok.text, "char"), equalFoldASCII(tok.text, "character"),
-		equalFoldASCII(tok.text, "pg_catalog"):
-		return 0, false, true
-	default:
-		return 0, false, false
+	switch len(tok.text) {
+	case 3:
+		if equalFoldASCII(tok.text, "int") {
+			return ScalarCastNumeric, true, true
+		}
+	case 4:
+		switch {
+		case equalFoldASCII(tok.text, "text"), equalFoldASCII(tok.text, "date"):
+			return ScalarCastText, true, true
+		case equalFoldASCII(tok.text, "bool"):
+			return ScalarCastBoolean, true, true
+		case equalFoldASCII(tok.text, "int2"), equalFoldASCII(tok.text, "int4"), equalFoldASCII(tok.text, "int8"):
+			return ScalarCastNumeric, true, true
+		case equalFoldASCII(tok.text, "json"), equalFoldASCII(tok.text, "char"):
+			return 0, false, true
+		}
+	case 5:
+		if equalFoldASCII(tok.text, "jsonb") {
+			return 0, false, true
+		}
+	case 6:
+		if equalFoldASCII(tok.text, "bigint") {
+			return ScalarCastNumeric, true, true
+		}
+	case 7:
+		switch {
+		case equalFoldASCII(tok.text, "boolean"):
+			return ScalarCastBoolean, true, true
+		case equalFoldASCII(tok.text, "integer"):
+			return ScalarCastNumeric, true, true
+		case equalFoldASCII(tok.text, "numeric"), equalFoldASCII(tok.text, "decimal"), equalFoldASCII(tok.text, "varchar"):
+			return 0, false, true
+		}
+	case 8:
+		switch {
+		case equalFoldASCII(tok.text, "interval"):
+			return ScalarCastText, true, true
+		case equalFoldASCII(tok.text, "smallint"):
+			return ScalarCastNumeric, true, true
+		}
+	case 9:
+		switch {
+		case equalFoldASCII(tok.text, "timestamp"):
+			return ScalarCastText, true, true
+		case equalFoldASCII(tok.text, "character"):
+			return 0, false, true
+		}
+	case 10:
+		if equalFoldASCII(tok.text, "pg_catalog") {
+			return 0, false, true
+		}
+	case 11:
+		if equalFoldASCII(tok.text, "timestamptz") {
+			return ScalarCastText, true, true
+		}
 	}
+	return 0, false, false
 }
 
 // rejectUnsupportedTypedStringSuffix catches PostgreSQL typed-constant forms
@@ -1473,15 +1509,13 @@ func equalFoldASCII(left, right string) bool {
 	if len(left) != len(right) {
 		return false
 	}
-	for i := range left {
+	for i := range len(left) {
 		a, b := left[i], right[i]
-		if a >= 'A' && a <= 'Z' {
-			a += 'a' - 'A'
+		if a == b {
+			continue
 		}
-		if b >= 'A' && b <= 'Z' {
-			b += 'a' - 'A'
-		}
-		if a != b {
+		al := a | 0x20
+		if al != b|0x20 || al < 'a' || al > 'z' {
 			return false
 		}
 	}

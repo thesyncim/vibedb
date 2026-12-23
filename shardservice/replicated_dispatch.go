@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/query"
@@ -18,6 +19,20 @@ import (
 // DirectSQLTarget allows an in-process local fused SQL read to materialize
 // owned query.Cell values directly into the caller's reusable query.Result
 // and byte arena, skipping the intermediate ShardResponse.
+// RawColwireTarget receives a validated, session-owned copy of a single-shard
+// ResponseRows colwire stream, letting pgwire encode DataRow frames straight
+// from colwire vectors without materializing [][]query.Cell or aliasing a
+// pooled transport buffer.
+type RawColwireTarget struct {
+	Buf       []byte
+	Populated bool
+	IsCWPT    bool
+	RowCount  int
+	Columns   int
+	Limits    colwire.DecodeLimits
+	WireBytes uint64
+}
+
 type DirectSQLTarget struct {
 	// Graph receives a packed read directly when the owner is in process.
 	Graph     *GraphReadResult
@@ -26,6 +41,9 @@ type DirectSQLTarget struct {
 	Populated bool
 	RowCount  int
 	WireBytes uint64
+	// RawColwire, when non-nil, asks a single-shard ResponseRows decode to
+	// copy the validated raw colwire stream instead of building [][]query.Cell.
+	RawColwire *RawColwireTarget
 	// PayloadBytes is the sum of the non-null cells' wire payload lengths:
 	// the cell bytes the same result would carry over a socket. Callers that
 	// bound a retained result use it so both delivery paths reach the same

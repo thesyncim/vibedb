@@ -116,9 +116,10 @@ type replicatedEndpointPool struct {
 }
 
 type replicatedEndpointShard struct {
-	mu sync.RWMutex
-	m  map[replicatedTransportEndpoint]*replicatedEndpointPool
-	_  [96]byte
+	snap atomic.Pointer[map[replicatedTransportEndpoint]*replicatedEndpointPool]
+	mu   sync.Mutex
+	m    map[replicatedTransportEndpoint]*replicatedEndpointPool
+	_    [104]byte
 }
 
 func replicatedEndpointHash(ep replicatedTransportEndpoint) uint64 {
@@ -171,7 +172,7 @@ type AuthenticatedReplicatedClient struct {
 
 	_ [64]byte
 
-	// Per-endpoint pool directory sharded across fixed RWMutex buckets.
+	// Per-endpoint pool directory sharded across fixed RCU-published buckets.
 	shards [replicatedEndpointShards]replicatedEndpointShard
 
 	// Global slow-path mutex: endpoint creation/pruning/eviction, handshakes,
@@ -284,21 +285,31 @@ func (client *AuthenticatedReplicatedClient) shardFor(physical replicatedTranspo
 
 func (client *AuthenticatedReplicatedClient) lookupEndpoint(physical replicatedTransportEndpoint) *replicatedEndpointPool {
 	shard := client.shardFor(physical)
-	shard.mu.RLock()
-	ep := shard.m[physical]
-	shard.mu.RUnlock()
-	return ep
+	snap := shard.snap.Load()
+	if snap == nil {
+		return nil
+	}
+	return (*snap)[physical]
+}
+
+func (shard *replicatedEndpointShard) publishLocked() {
+	if len(shard.m) == 0 {
+		shard.snap.Store(nil)
+		return
+	}
+	clone := make(map[replicatedTransportEndpoint]*replicatedEndpointPool, len(shard.m))
+	for k, v := range shard.m {
+		clone[k] = v
+	}
+	shard.snap.Store(&clone)
 }
 
 func (client *AuthenticatedReplicatedClient) getOrCreateEndpointLocked(physical replicatedTransportEndpoint) *replicatedEndpointPool {
 	shard := client.shardFor(physical)
-	shard.mu.RLock()
-	ep := shard.m[physical]
-	shard.mu.RUnlock()
-	if ep != nil {
+	if ep := client.lookupEndpoint(physical); ep != nil {
 		return ep
 	}
-	ep = &replicatedEndpointPool{endpoint: physical}
+	ep := &replicatedEndpointPool{endpoint: physical}
 	shard.mu.Lock()
 	if existing := shard.m[physical]; existing != nil {
 		shard.mu.Unlock()
@@ -308,6 +319,7 @@ func (client *AuthenticatedReplicatedClient) getOrCreateEndpointLocked(physical 
 		shard.m = make(map[replicatedTransportEndpoint]*replicatedEndpointPool)
 	}
 	shard.m[physical] = ep
+	shard.publishLocked()
 	shard.mu.Unlock()
 	client.appendRingLocked(ep)
 	return ep
@@ -318,6 +330,7 @@ func (client *AuthenticatedReplicatedClient) deleteEndpointFromShard(ep *replica
 	shard.mu.Lock()
 	if shard.m[ep.endpoint] == ep {
 		delete(shard.m, ep.endpoint)
+		shard.publishLocked()
 	}
 	shard.mu.Unlock()
 }

@@ -175,13 +175,15 @@ func marshalReserveCertificate(logID [16]byte, descriptor reserveDescriptor, key
 	binary.LittleEndian.PutUint64(out[48:56], descriptor.Capacity)
 	mac := hmac.New(sha256.New, key[:])
 	_, _ = mac.Write(out[:reserveMACOffset])
-	copy(out[reserveMACOffset:reserveCRCOffset], mac.Sum(nil))
+	var sum [32]byte
+	_ = mac.Sum(sum[:0])
+	copy(out[reserveMACOffset:reserveCRCOffset], sum[:])
 	binary.LittleEndian.PutUint32(out[reserveCRCOffset:], crc32.Checksum(out[:reserveCRCOffset], crcTable))
 	return out
 }
 
 func marshalSegmentPrefix(header segmentHeader, key [32]byte) (out [segmentHeaderBytes]byte) {
-	copy(out[:segmentIdentityBytes], marshalSegmentHeader(header))
+	marshalSegmentHeaderInto((*[segmentIdentityBytes]byte)(out[:segmentIdentityBytes]), header)
 	certificate := marshalReserveCertificate(header.LogID, reserveDescriptor{FileID: header.FileID, Capacity: header.Capacity, Ready: true}, key)
 	copy(out[segmentIdentityBytes:], certificate[:])
 	return out
@@ -197,7 +199,9 @@ func validReserveCertificate(raw []byte, descriptor reserveDescriptor, logID [16
 	copy(gotFileID[:], raw[32:48])
 	mac := hmac.New(sha256.New, key[:])
 	_, _ = mac.Write(raw[:reserveMACOffset])
-	return gotLogID == logID && gotFileID == descriptor.FileID && binary.LittleEndian.Uint64(raw[48:56]) == descriptor.Capacity && hmac.Equal(raw[reserveMACOffset:reserveCRCOffset], mac.Sum(nil))
+	var sum [32]byte
+	_ = mac.Sum(sum[:0])
+	return gotLogID == logID && gotFileID == descriptor.FileID && binary.LittleEndian.Uint64(raw[48:56]) == descriptor.Capacity && hmac.Equal(raw[reserveMACOffset:reserveCRCOffset], sum[:])
 }
 
 func verifyPhysicalReserve(file *os.File, descriptor reserveDescriptor, logID [16]byte, key [32]byte) error {

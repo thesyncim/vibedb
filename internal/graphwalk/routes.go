@@ -32,6 +32,32 @@ type routeState struct {
 	last          Route
 	cost          int64
 	cached, found bool
+	slotDirty     [dirtyCap]uint32
+	slotDirtyN    uint8
+}
+
+func (r *routeState) recordSlotDirty(idx uint32) {
+	if r.slotDirtyN < dirtyCap {
+		r.slotDirty[r.slotDirtyN] = idx
+		r.slotDirtyN++
+		return
+	}
+	r.slotDirtyN = dirtyOverflow
+}
+
+func (r *routeState) resetSlots() {
+	n := r.slotDirtyN
+	if n == 0 {
+		return
+	}
+	if n <= dirtyCap {
+		for _, idx := range r.slotDirty[:n] {
+			r.slots[idx] = 0
+		}
+	} else {
+		clear(r.slots)
+	}
+	r.slotDirtyN = 0
 }
 
 func (r *routeState) bytes() int64 { return 36*int64(cap(r.labels)) + 8*int64(cap(r.edges)) }
@@ -71,6 +97,7 @@ func (w *Frontier) growRoutes() error {
 	}
 	if w.Limit >= 0 && peak+w.bfsBytes() > w.Limit {
 		w.Queue, w.seen = nil, nil
+		w.seenDirtyN = 0
 	}
 	if w.Charge != nil {
 		if err := w.Charge(peak + w.bfsBytes()); err != nil {
@@ -91,14 +118,17 @@ func (w *Frontier) growRoutes() error {
 	copy(block, r.heap)
 	r.heap = block[:len(r.heap):n]
 	r.slots = block[n:]
-	for i, l := range labels {
-		r.slots[r.bucket(l.id)] = uint32(i + 1)
+	r.slotDirtyN = 0
+	for i := range labels {
+		b := r.bucket(labels[i].id)
+		r.slots[b] = uint32(i + 1)
+		r.recordSlotDirty(b)
 	}
 	return nil
 }
 
 func (r *routeState) less(i, j int) bool {
-	a, b := r.labels[r.heap[i]], r.labels[r.heap[j]]
+	a, b := &r.labels[r.heap[i]], &r.labels[r.heap[j]]
 	if a.cost != b.cost {
 		return a.cost < b.cost
 	}
@@ -106,6 +136,13 @@ func (r *routeState) less(i, j int) bool {
 		return a.hops < b.hops
 	}
 	return a.id < b.id
+}
+
+func (r *routeState) siftUp(i int) {
+	for i > 0 && r.less(i, (i-1)/2) {
+		r.swap(i, (i-1)/2)
+		i = (i - 1) / 2
+	}
 }
 
 func (r *routeState) swap(i, j int) {
@@ -148,7 +185,7 @@ func (w *Frontier) RelaxEdge(id uint32, weight uint64, edge int64) error {
 	var hops uint32
 	cost := weight
 	if len(r.labels) > 0 {
-		prev := r.labels[r.current]
+		prev := &r.labels[r.current]
 		hops = prev.hops + 1
 		// Keep overflow as a reachable sentinel. An expensive detour must
 		// not hide a cheaper representable path.
@@ -173,9 +210,11 @@ func (w *Frontier) RelaxEdge(id uint32, weight uint64, edge int64) error {
 		r.heap = append(r.heap, uint32(len(r.labels)))
 		r.labels = append(r.labels, label{id: id, pos: uint32(len(r.heap) - 1)})
 		slot = uint32(len(r.labels))
-		r.slots[r.bucket(id)] = slot
+		b := r.bucket(id)
+		r.slots[b] = slot
+		r.recordSlotDirty(b)
 	} else {
-		l := r.labels[slot-1]
+		l := &r.labels[slot-1]
 		if cost > l.cost || cost == l.cost && hops > l.hops {
 			return nil
 		}
@@ -184,7 +223,7 @@ func (w *Frontier) RelaxEdge(id uint32, weight uint64, edge int64) error {
 				if r.last.Edges {
 					r.edges[slot-1] = edge
 				}
-				r.labels[slot-1].parent = r.current
+				l.parent = r.current
 			}
 			return nil
 		}
@@ -197,9 +236,43 @@ func (w *Frontier) RelaxEdge(id uint32, weight uint64, edge int64) error {
 	}
 	l := &r.labels[slot-1]
 	l.cost, l.parent, l.hops = cost, r.current, hops
-	for i := int(l.pos); i > 0 && r.less(i, (i-1)/2); i = (i - 1) / 2 {
-		r.swap(i, (i-1)/2)
+	r.siftUp(int(l.pos))
+	return nil
+}
+
+func (w *Frontier) relaxUnit(id uint32, cost uint64, hops, prevID uint32) error {
+	r := &w.routes
+	var slot uint32
+	if len(r.slots) > 0 {
+		slot = r.slots[r.bucket(id)]
 	}
+	if slot == 0 {
+		if len(r.labels) == cap(r.labels) {
+			if err := w.growRoutes(); err != nil {
+				return err
+			}
+		}
+		r.heap = append(r.heap, uint32(len(r.labels)))
+		r.labels = append(r.labels, label{id: id, pos: uint32(len(r.heap) - 1)})
+		slot = uint32(len(r.labels))
+		b := r.bucket(id)
+		r.slots[b] = slot
+		r.recordSlotDirty(b)
+	} else {
+		l := &r.labels[slot-1]
+		if cost > l.cost || cost == l.cost && hops > l.hops {
+			return nil
+		}
+		if cost == l.cost && hops == l.hops {
+			if prevID < r.labels[l.parent].id {
+				l.parent = r.current
+			}
+			return nil
+		}
+	}
+	l := &r.labels[slot-1]
+	l.cost, l.parent, l.hops = cost, r.current, hops
+	r.siftUp(int(l.pos))
 	return nil
 }
 
@@ -217,14 +290,37 @@ func (w *Frontier) RelaxPage(data []byte, weighted bool) (bool, error) {
 	if len(data)%width != 0 {
 		return false, ErrPage
 	}
-	if !weighted && !r.last.Edges && Contains(data, r.last.Dst) {
-		return true, w.Relax(r.last.Dst, 1)
+	if !weighted && !r.last.Edges {
+		if len(r.labels) > 0 {
+			prev := &r.labels[r.current]
+			cost := min(prev.cost+1, uint64(math.MaxInt64)+1)
+			if r.target != 0 && cost > r.labels[r.target-1].cost {
+				return false, nil
+			}
+			if Contains(data, r.last.Dst) {
+				return true, w.Relax(r.last.Dst, 1)
+			}
+			hops := prev.hops + 1
+			prevID := prev.id
+			for len(data) >= 4 {
+				id := binary.LittleEndian.Uint32(data)
+				data = data[4:]
+				if err := w.relaxUnit(id, cost, hops, prevID); err != nil {
+					return false, err
+				}
+			}
+			return false, nil
+		}
+		if Contains(data, r.last.Dst) {
+			return true, w.Relax(r.last.Dst, 1)
+		}
 	}
+	stride := 8 * width
 	for len(data) > 0 {
-		if weighted && r.target != 0 && len(data) >= 8*width {
+		if weighted && r.target != 0 && len(data) >= stride {
 			bound := r.labels[r.target-1].cost - r.labels[r.current].cost
 			if bound < math.MaxInt64 {
-				data = data[skipWeights(data, int64(bound), 8*width):]
+				data = data[skipWeights(data, int64(bound), stride):]
 				if len(data) == 0 {
 					break
 				}
@@ -235,18 +331,29 @@ func (w *Frontier) RelaxPage(data []byte, weighted bool) (bool, error) {
 		if weighted {
 			costs, data = data[:8*n], data[8*n:]
 		}
+		if !r.last.Edges {
+			ids := data[:4*n]
+			data = data[4*n:]
+			for i := 0; i < n; i++ {
+				weight := uint64(1)
+				if weighted {
+					weight = binary.LittleEndian.Uint64(costs[i*8:])
+				}
+				id := binary.LittleEndian.Uint32(ids[i*4:])
+				if err := w.RelaxEdge(id, weight, 0); err != nil {
+					return false, err
+				}
+			}
+			continue
+		}
 		for i := 0; i < n; i++ {
 			weight := uint64(1)
 			if weighted {
 				weight = binary.LittleEndian.Uint64(costs[i*8:])
 			}
 			id := binary.LittleEndian.Uint32(data)
-			data = data[4:]
-			var edge int64
-			if r.last.Edges {
-				edge = int64(binary.LittleEndian.Uint64(data))
-				data = data[8:]
-			}
+			edge := int64(binary.LittleEndian.Uint64(data[4:]))
+			data = data[12:]
 			if err := w.RelaxEdge(id, weight, edge); err != nil {
 				return false, err
 			}
@@ -281,7 +388,7 @@ func (w *Frontier) Search(ctx context.Context, s Source, q Route) ([]uint32, int
 	r.cost = 0
 
 	r.labels, r.heap = r.labels[:0], r.heap[:0]
-	clear(r.slots)
+	r.resetSlots()
 	r.current = 0
 	ok, err := s.Endpoints(ctx, q.Src, q.Dst)
 	if err != nil {
@@ -303,7 +410,7 @@ func (w *Frontier) Search(ctx context.Context, s Source, q Route) ([]uint32, int
 		} else {
 			r.current = r.pop()
 		}
-		v := r.labels[r.current]
+		v := &r.labels[r.current]
 		if v.id == q.Dst {
 			if v.cost > math.MaxInt64 {
 				return nil, 0, false, errors.New("vibedb: graph cost exceeds int64")
@@ -315,7 +422,7 @@ func (w *Frontier) Search(ctx context.Context, s Source, q Route) ([]uint32, int
 				if v.hops == 0 {
 					break
 				}
-				v = r.labels[v.parent]
+				v = &r.labels[v.parent]
 			}
 			slices.Reverse(r.heap)
 			break

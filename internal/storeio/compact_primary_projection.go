@@ -106,19 +106,28 @@ type UnifiedProjectionStreamWorkspace struct {
 // separate from appendValue: a long dictionary/front/alphabet string must
 // decline before appendValue can grow a borrowed destination and invalidate a
 // previous field view in the same row.
+func compactProjectionSafeAdd2(a, b int) (int, bool) {
+	if a < 0 || b < 0 || a > math.MaxInt-b {
+		return 0, false
+	}
+	return a + b, true
+}
+
+func compactProjectionSafeAdd3(a, b, c int) (int, bool) {
+	n, ok := compactProjectionSafeAdd2(a, b)
+	if !ok {
+		return 0, false
+	}
+	return compactProjectionSafeAdd2(n, c)
+}
+
 func compactProjectionValueLen(v compactStreamView, row int) (length, peak int, ok bool) {
+	return compactProjectionValueLenPtr(&v, row)
+}
+
+func compactProjectionValueLenPtr(v *compactStreamView, row int) (length, peak int, ok bool) {
 	if row < 0 || row >= v.count {
 		return 0, 0, false
-	}
-	safeAdd := func(parts ...int) (int, bool) {
-		n := 0
-		for _, part := range parts {
-			if part < 0 || n > math.MaxInt-part {
-				return 0, false
-			}
-			n += part
-		}
-		return n, true
 	}
 	switch v.kind {
 	case compactStreamDictionary:
@@ -172,7 +181,7 @@ func compactProjectionValueLen(v compactStreamView, row int) (length, peak int, 
 				return 0, 0, false
 			}
 			var next int
-			next, ok = safeAdd(prefix, suffix)
+			next, ok = compactProjectionSafeAdd2(prefix, suffix)
 			if !ok {
 				return 0, 0, false
 			}
@@ -187,7 +196,7 @@ func compactProjectionValueLen(v compactStreamView, row int) (length, peak int, 
 		if v.width == 64 {
 			return 0, 0, false
 		}
-		value, ok := unifiedIntegerFORValue(v, row)
+		value, ok := unifiedIntegerFORValue(*v, row)
 		if !ok {
 			return 0, 0, false
 		}
@@ -195,7 +204,7 @@ func compactProjectionValueLen(v compactStreamView, row int) (length, peak int, 
 		nDigits := len(strconv.AppendInt(digits[:0], value, 10))
 		return nDigits, nDigits, true
 	case compactStreamDelta:
-		value, ok := unifiedDeltaIntegerValue(v, row)
+		value, ok := unifiedDeltaIntegerValue(*v, row)
 		if !ok {
 			return 0, 0, false
 		}
@@ -203,7 +212,7 @@ func compactProjectionValueLen(v compactStreamView, row int) (length, peak int, 
 		nDigits := len(strconv.AppendInt(digits[:0], value, 10))
 		return nDigits, nDigits, true
 	case compactStreamDeltaPack:
-		value, ok := unifiedPackedDeltaIntegerValue(v, row)
+		value, ok := unifiedPackedDeltaIntegerValue(*v, row)
 		if !ok {
 			return 0, 0, false
 		}
@@ -236,7 +245,7 @@ func compactProjectionValueLen(v compactStreamView, row int) (length, peak int, 
 			}
 			width = int(v.data[1])
 		}
-		length, ok := safeAdd(len(prefix), width, len(suffix))
+		length, ok := compactProjectionSafeAdd3(len(prefix), width, len(suffix))
 		return length, length, ok
 	case compactStreamAlphabet:
 		_, prefix, suffix, ok := v.alphabetParts()
@@ -256,7 +265,7 @@ func compactProjectionValueLen(v compactStreamView, row int) (length, peak int, 
 		if length > uint64(math.MaxInt) {
 			return 0, 0, false
 		}
-		lengthInt, ok := safeAdd(len(prefix), int(length), len(suffix))
+		lengthInt, ok := compactProjectionSafeAdd3(len(prefix), int(length), len(suffix))
 		return lengthInt, lengthInt, ok
 	case compactStreamStructural:
 		var col StructuralColumn
@@ -268,7 +277,7 @@ func compactProjectionValueLen(v compactStreamView, row int) (length, peak int, 
 			return 0, 0, false
 		}
 		if col.kind != StructuralALP {
-			n, ok = safeAdd(n, 2)
+			n, ok = compactProjectionSafeAdd2(n, 2)
 		}
 		return n, n, ok
 	case compactStreamDictFSST:
@@ -283,7 +292,7 @@ func compactProjectionValueLen(v compactStreamView, row int) (length, peak int, 
 		if !ok {
 			return 0, 0, false
 		}
-		n, ok = safeAdd(n, 2)
+		n, ok = compactProjectionSafeAdd2(n, 2)
 		return n, n, ok
 	}
 	return 0, 0, false
@@ -601,7 +610,7 @@ func compactProjectionFieldAt(
 			v, row, valueScratch, field, state,
 		)
 	}
-	required, peak, bounded := compactProjectionValueLen(*v, row)
+	required, peak, bounded := compactProjectionValueLenPtr(v, row)
 	if !bounded || peak > cap(valueScratch)-len(valueScratch) {
 		return valueScratch, false
 	}
@@ -970,29 +979,34 @@ func (v *CompactPrimaryStripeView) VisitResolvedProjection(
 		if shape < 0 || shape >= v.shapeCount {
 			return false, false, valueScratch, nil
 		}
-		if !shapeWork[shape].prepared {
+		sw := &shapeWork[shape]
+		if !sw.prepared {
 			base := shape * len(resolvers)
-			shapeWork[shape].prepared = true
+			sw.prepared = true
 			if !prepareUnifiedProjectionShape(
-				v, shape, resolvers, &shapeWork[shape],
+				v, shape, resolvers, sw,
 				streamWork[base:base+len(resolvers)], valueScratch,
 			) {
-				shapeWork[shape].unsupported = true
+				sw.unsupported = true
 				return false, false, valueScratch, nil
 			}
 		}
-		if shapeWork[shape].unsupported {
+		if sw.unsupported {
 			return false, false, valueScratch, nil
 		}
 		ordinal := v.shapeOrdinal(row, shape)
-		if ordinal < 0 || ordinal >= shapeWork[shape].rows {
+		if ordinal < 0 || ordinal >= sw.rows {
 			return false, false, valueScratch, nil
 		}
-		base := shape * len(resolvers)
+		numFields := len(resolvers)
+		base := shape * numFields
+		rowStreams := streamWork[base : base+numFields]
+		isUnion := sw.union
+		isRaw := sw.raw
 		valueScratch = valueScratch[:0]
 		for field := range resolvers {
-			stream := &streamWork[base+field]
-			if shapeWork[shape].union {
+			stream := &rowStreams[field]
+			if isUnion {
 				var ok bool
 				valueScratch, ok = v.compactProjectionUnionFieldAt(
 					shape, ordinal, &resolvers[field], stream, valueScratch, &fields[field],
@@ -1002,7 +1016,7 @@ func (v *CompactPrimaryStripeView) VisitResolvedProjection(
 				}
 				continue
 			}
-			if shapeWork[shape].raw {
+			if isRaw {
 				var ok bool
 				valueScratch, ok = compactProjectionRawFieldAt(
 					ordinal, &resolvers[field], stream, valueScratch, &fields[field],

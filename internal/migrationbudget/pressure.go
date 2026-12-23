@@ -3,13 +3,20 @@ package migrationbudget
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 )
+
+type pressureSnapshot struct {
+	state PressureStatus
+	wake  chan struct{}
+}
 
 // pressureController owns only bounded atomics-like state under a short
 // mutex. It never calls into a host, Raft, SQL, or authority lock. The mutex
 // is held while changing a state sample and released before any migration
-// waiter wakes.
+// waiter wakes. Readers observe the latest published snapshot without locking.
 type pressureController struct {
+	snap   atomic.Pointer[pressureSnapshot]
 	mu     sync.Mutex
 	config PressureConfig
 	state  PressureStatus
@@ -17,7 +24,11 @@ type pressureController struct {
 }
 
 func newPressureController(config PressureConfig) *pressureController {
-	return &pressureController{config: config, state: PressureStatus{ScalePPM: pressureScaleMax}, wake: make(chan struct{})}
+	wake := make(chan struct{})
+	state := PressureStatus{ScalePPM: pressureScaleMax}
+	controller := &pressureController{config: config, state: state, wake: wake}
+	controller.snap.Store(&pressureSnapshot{state: state, wake: wake})
+	return controller
 }
 
 // apply returns the old and new scale so the caller can clamp all token
@@ -62,6 +73,7 @@ func (controller *pressureController) apply(sample PressureSample) (uint32, uint
 		if controller.state.ScalePPM == 0 {
 			controller.state.ScalePPM = pressureScaleMax
 		}
+		controller.snap.Store(&pressureSnapshot{state: controller.state, wake: controller.wake})
 		return controller.state.ScalePPM, controller.state.ScalePPM
 	}
 
@@ -151,31 +163,25 @@ func (controller *pressureController) apply(sample PressureSample) (uint32, uint
 		controller.state.LowWindows = 0
 	}
 	controller.state.ScalePPM = previousScale
+	controller.snap.Store(&pressureSnapshot{state: controller.state, wake: controller.wake})
 	return oldScale, previousScale
 }
 
 func (controller *pressureController) status() PressureStatus {
-	controller.mu.Lock()
-	defer controller.mu.Unlock()
-	return controller.state
+	return controller.snap.Load().state
 }
 
-func (controller *pressureController) wait(ctx context.Context, closed <-chan struct{}) error {
+func (controller *pressureController) wait(ctx context.Context, closed <-chan struct{}, closedFlag *atomic.Bool) error {
 	for {
-		controller.mu.Lock()
-		paused := controller.state.Paused
-		wake := controller.wake
-		controller.mu.Unlock()
-		if !paused {
-			select {
-			case <-closed:
+		snap := controller.snap.Load()
+		if !snap.state.Paused {
+			if closedFlag.Load() {
 				return ErrClosed
-			default:
-				return nil
 			}
+			return nil
 		}
 		select {
-		case <-wake:
+		case <-snap.wake:
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-closed:

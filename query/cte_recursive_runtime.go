@@ -122,14 +122,13 @@ func (d RecursiveCTEDelta) Cell(row, column int) Cell {
 		column < 0 || column >= len(d.relation.columns) {
 		return nullCell()
 	}
-	return cellFromScalar(d.relation.columns[column][row])
+	return cellFromScalar(d.relation.scalarAt(column, row))
 }
 
 func (d RecursiveCTEDelta) Missing(row, column int) bool {
 	return d.relation != nil && row >= 0 && row < d.relation.rows &&
 		column >= 0 && column < len(d.relation.columns) &&
-		d.relation.columns[column][row].kind == kindNull &&
-		d.relation.columns[column][row].raw == nil
+		d.relation.isMissingAt(column, row)
 }
 
 func (d RecursiveCTEDelta) Source() Source {
@@ -482,14 +481,13 @@ func (r RecursiveCTEResult) Cell(row, column int) Cell {
 		column < 0 || column >= len(r.relation.columns) {
 		return nullCell()
 	}
-	return cellFromScalar(r.relation.columns[column][row])
+	return cellFromScalar(r.relation.scalarAt(column, row))
 }
 
 func (r RecursiveCTEResult) Missing(row, column int) bool {
 	return r.relation != nil && row >= 0 && row < r.relation.rows &&
 		column >= 0 && column < len(r.relation.columns) &&
-		r.relation.columns[column][row].kind == kindNull &&
-		r.relation.columns[column][row].raw == nil
+		r.relation.isMissingAt(column, row)
 }
 
 func (r RecursiveCTEResult) Iterations() int    { return r.iterations }
@@ -853,7 +851,7 @@ func (r *RecursiveCTERuntime) bindRecursiveView(
 			if err = cancellationCheckpoint(cancel, row); err != nil {
 				return 0, err
 			}
-			destination.columns[column][row] = view.spool.scalar(view.start+row, column)
+			destination.columns[column].cells[row] = destination.cellFromOwnedScalar(view.spool.scalar(view.start+row, column))
 		}
 	}
 	return charge, cancellationError(cancel)

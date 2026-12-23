@@ -354,10 +354,7 @@ func (d *Decoder) decodeColumn(r *reader, v *View, depth int) error {
 		if r.bad {
 			return ErrCorrupt
 		}
-		nulls := 0
-		for _, b := range bitmap {
-			nulls += bits.OnesCount8(b)
-		}
+		nulls := countSetBits(bitmap)
 		if rows&7 != 0 && bitmap[len(bitmap)-1]>>(rows&7) != 0 {
 			return ErrCorrupt
 		}
@@ -585,22 +582,49 @@ func (d *Decoder) readTemplate(r *reader, s *Strings, n int) error {
 		}
 		limit := pow10u64[digits]
 		pos := digitPos[c*templateChunk : c*templateChunk+digits]
-		high, low := pos[:max(digits-8, 0)], pos[max(digits-8, 0):]
+		off := 1
+		if digits <= 8 {
+			// Fast path: u < 1e8 guaranteed by u < limit, skipping 64-bit /1e8 and %1e8.
+			for i, v := range vals {
+				u := uint64(v)
+				if u >= limit {
+					return ErrCorrupt
+				}
+				row := text[off : off+stride]
+				if c == 0 {
+					if i == 0 {
+						copy(row, tmpl)
+						row[width] = '"'
+					} else {
+						copyRow(row, text[off-stride:off])
+					}
+				}
+				word := spellDigits(uint32(u))
+				for j := len(pos) - 1; j >= 0; j-- {
+					row[pos[j]] = byte(word >> 56)
+					word <<= 8
+				}
+				off += stride
+			}
+			continue
+		}
+		high, low := pos[:digits-8], pos[digits-8:]
 		last := ^uint64(0)
 		for i, v := range vals {
 			u := uint64(v)
 			if u >= limit {
 				return ErrCorrupt
 			}
-			row := text[1+i*stride:][:stride]
+			row := text[off : off+stride]
 			q := u / 1e8
+			rem := uint32(u - q*1e8)
 			if c == 0 {
 				// Neighbours mostly share their leading digits.
 				if i == 0 {
 					copy(row, tmpl)
 					row[width] = '"'
 				} else {
-					copyRow(row, text[1+(i-1)*stride:][:stride])
+					copyRow(row, text[off-stride:off])
 				}
 			}
 			if c != 0 || q != last {
@@ -610,11 +634,12 @@ func (d *Decoder) readTemplate(r *reader, s *Strings, n int) error {
 					q /= 10
 				}
 			}
-			word := spellDigits(uint32(u % 1e8)) // the last in the top byte
+			word := spellDigits(rem) // the last in the top byte
 			for j := len(low) - 1; j >= 0; j-- {
 				row[low[j]] = byte(word >> 56)
 				word <<= 8
 			}
+			off += stride
 		}
 	}
 	s.data, s.stride = text, stride
@@ -825,16 +850,30 @@ func appendDecimal(dst []byte, m int64, scale int) []byte {
 func (d *Decoder) stringCells(s *Strings, out []query.Cell) {
 	switch {
 	case s.stride != 0:
+		n := len(out)
+		if n == 0 {
+			return
+		}
 		stride := s.stride
-		for i := range out {
-			start := i * stride
-			out[i] = query.QuotedStringCell(s.data[start : start+stride+1 : start+stride+1])
+		data := s.data
+		_ = data[n*stride]
+		_ = out[n-1]
+		start := 0
+		for i := range n {
+			end := start + stride + 1
+			out[i] = query.QuotedStringCell(data[start:end:end])
+			start += stride
 		}
 	case s.codes != nil:
 		size := len(s.ends)
 		dict := growCells(&d.dict, size)
 		quotedStringCells(s.data, s.ends, dict)
-		for i, c := range s.codes {
+		codes := s.codes
+		if len(codes) == 0 {
+			return
+		}
+		_ = out[len(codes)-1]
+		for i, c := range codes {
 			out[i] = dict[c]
 		}
 	default:
@@ -843,6 +882,11 @@ func (d *Decoder) stringCells(s *Strings, out []query.Cell) {
 }
 
 func quotedStringCells(data []byte, ends []int64, out []query.Cell) {
+	n := len(ends)
+	if n == 0 {
+		return
+	}
+	_ = out[n-1]
 	start := 0
 	for i, end := range ends {
 		e := int(end) + 1

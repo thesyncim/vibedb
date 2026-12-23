@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
@@ -67,11 +69,12 @@ type RoutedShardControl struct {
 	attempts int
 	timeout  time.Duration
 
-	hintsMu sync.Mutex
-	hints   map[shardControlHintKey]uint64
-	order   []shardControlHintKey
-	limit   int
-	next    int
+	hintsMu   sync.Mutex
+	hints     map[shardControlHintKey]uint64
+	hintsSnap atomic.Pointer[map[shardControlHintKey]uint64]
+	order     []shardControlHintKey
+	limit     int
+	next      int
 }
 
 func NewRoutedShardControl(options ShardControlRouterOptions) (*RoutedShardControl, error) {
@@ -221,13 +224,12 @@ func shardControlRouteKey(route gateway.ReplicatedRoute) shardControlHintKey {
 func (router *RoutedShardControl) hintedReplica(
 	key shardControlHintKey, replicas []gateway.ReplicatedEndpoint,
 ) int {
-	router.hintsMu.Lock()
-	member, ok := router.hints[key]
-	router.hintsMu.Unlock()
-	if ok {
-		for index := range replicas {
-			if replicas[index].Member == member {
-				return index
+	if snapPtr := router.hintsSnap.Load(); snapPtr != nil {
+		if member, ok := (*snapPtr)[key]; ok {
+			for index := range replicas {
+				if replicas[index].Member == member {
+					return index
+				}
 			}
 		}
 	}
@@ -237,13 +239,20 @@ func (router *RoutedShardControl) hintedReplica(
 func (router *RoutedShardControl) rememberLeader(key shardControlHintKey, member uint64) {
 	router.hintsMu.Lock()
 	defer router.hintsMu.Unlock()
-	if _, exists := router.hints[key]; exists {
+	if existing, exists := router.hints[key]; exists {
+		if existing == member {
+			return
+		}
 		router.hints[key] = member
+		next := maps.Clone(router.hints)
+		router.hintsSnap.Store(&next)
 		return
 	}
 	if len(router.hints) < router.limit {
 		router.order = append(router.order, key)
 		router.hints[key] = member
+		next := maps.Clone(router.hints)
+		router.hintsSnap.Store(&next)
 		return
 	}
 	delete(router.hints, router.order[router.next])
@@ -253,6 +262,8 @@ func (router *RoutedShardControl) rememberLeader(key shardControlHintKey, member
 	if router.next == router.limit {
 		router.next = 0
 	}
+	next := maps.Clone(router.hints)
+	router.hintsSnap.Store(&next)
 }
 
 type AuthenticatedShardControlClientOptions struct {
@@ -269,10 +280,10 @@ type AuthenticatedShardControlClientOptions struct {
 // shared by every local Raft group. Each control address is pinned to the
 // catalog's exact node certificate identity before any protocol bytes flow.
 type AuthenticatedShardControlClient struct {
-	mu      sync.RWMutex
+	mu      sync.Mutex
 	secure  *servicetls.Client
 	timeout time.Duration
-	nodes   map[string]rafttransport.NodeID
+	nodes   atomic.Pointer[map[string]rafttransport.NodeID]
 }
 
 func NewAuthenticatedShardControlClient(
@@ -291,9 +302,12 @@ func NewAuthenticatedShardControlClient(
 	if err != nil {
 		return nil, errors.Join(ErrShardControlRoute, err)
 	}
-	return &AuthenticatedShardControlClient{
-		secure: secure, timeout: options.ProtocolTimeout, nodes: controlEndpointNodes(endpoints),
-	}, nil
+	client := &AuthenticatedShardControlClient{
+		secure: secure, timeout: options.ProtocolTimeout,
+	}
+	nodes := controlEndpointNodes(endpoints)
+	client.nodes.Store(&nodes)
+	return client, nil
 }
 
 func (client *AuthenticatedShardControlClient) DoShardControl(
@@ -303,9 +317,12 @@ func (client *AuthenticatedShardControlClient) DoShardControl(
 		endpoint.Node == (rafttransport.NodeID{}) {
 		return shardcontrol.Response{}, fmt.Errorf("%w: endpoint has no control address or node", ErrShardControlRoute)
 	}
-	client.mu.RLock()
-	defer client.mu.RUnlock()
-	expected, configured := client.nodes[endpoint.ControlAddress]
+	nodesPtr := client.nodes.Load()
+	var expected rafttransport.NodeID
+	var configured bool
+	if nodesPtr != nil {
+		expected, configured = (*nodesPtr)[endpoint.ControlAddress]
+	}
 	if !configured || expected != endpoint.Node {
 		return shardcontrol.Response{}, fmt.Errorf("%w: control address %s is not configured for the route's node", ErrShardControlRoute, endpoint.ControlAddress)
 	}
@@ -328,7 +345,8 @@ func (client *AuthenticatedShardControlClient) Rotate(
 	if err = client.secure.Rotate(profile, resolved); err != nil {
 		return err
 	}
-	client.nodes = controlEndpointNodes(resolved)
+	nodes := controlEndpointNodes(resolved)
+	client.nodes.Store(&nodes)
 	return nil
 }
 

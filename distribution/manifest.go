@@ -57,16 +57,28 @@ func NewManifest(distribution DistributionName, version RoutingVersion, shards [
 		return nil, &ManifestError{Reason: "manifest defines no shards"}
 	}
 
-	seen := make(map[ShardID]struct{}, len(shards))
+	const smallShardLimit = 16
+	var seen map[ShardID]struct{}
+	if len(shards) > smallShardLimit {
+		seen = make(map[ShardID]struct{}, len(shards))
+	}
 	for i := range shards {
 		s := shards[i]
 		if s.ID == "" {
 			return nil, &ManifestError{Reason: "empty shard id"}
 		}
-		if _, dup := seen[s.ID]; dup {
-			return nil, &ManifestError{Reason: "duplicate shard id " + string(s.ID)}
+		if seen != nil {
+			if _, dup := seen[s.ID]; dup {
+				return nil, &ManifestError{Reason: "duplicate shard id " + string(s.ID)}
+			}
+			seen[s.ID] = struct{}{}
+		} else {
+			for j := 0; j < i; j++ {
+				if shards[j].ID == s.ID {
+					return nil, &ManifestError{Reason: "duplicate shard id " + string(s.ID)}
+				}
+			}
 		}
-		seen[s.ID] = struct{}{}
 		if len(s.Leaders) == 0 {
 			return nil, &ManifestError{Reason: "shard " + string(s.ID) + " has no leader endpoint"}
 		}
@@ -101,16 +113,27 @@ func NewManifest(distribution DistributionName, version RoutingVersion, shards [
 			return nil, &ManifestError{Reason: "overlapping shard ranges"}
 		}
 	}
-	generations := make(map[ShardAllocationGeneration]struct{}, len(shards))
+	var generations map[ShardAllocationGeneration]struct{}
+	if len(shards) > smallShardLimit {
+		generations = make(map[ShardAllocationGeneration]struct{}, len(shards))
+	}
 	for i := range shards {
 		generation := shards[i].AllocationGeneration
 		if generation == 0 {
 			return nil, &ManifestError{Reason: "shard " + string(shards[i].ID) + " has a zero allocation generation"}
 		}
-		if _, duplicate := generations[generation]; duplicate {
-			return nil, &ManifestError{Reason: "duplicate shard allocation generation"}
+		if generations != nil {
+			if _, duplicate := generations[generation]; duplicate {
+				return nil, &ManifestError{Reason: "duplicate shard allocation generation"}
+			}
+			generations[generation] = struct{}{}
+		} else {
+			for j := 0; j < i; j++ {
+				if shards[j].AllocationGeneration == generation {
+					return nil, &ManifestError{Reason: "duplicate shard allocation generation"}
+				}
+			}
 		}
-		generations[generation] = struct{}{}
 	}
 
 	cp := make([]Shard, len(shards))

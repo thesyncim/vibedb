@@ -14,11 +14,30 @@ func resolveWeights(weights [4]float32) [4]float32 {
 	return weights
 }
 
+var (
+	wordDistTable [101]float64
+	harmonicSqSum [257]float64
+)
+
+func init() {
+	for w := 0; w <= 100; w++ {
+		wordDistTable[w] = 1.0 / (1.005 + 0.05*math.Exp(float64(w)/1.5-2.0))
+	}
+	var sum float64
+	for k := 1; k <= 256; k++ {
+		sum += 1.0 / float64(k*k)
+		harmonicSqSum[k] = sum
+	}
+}
+
 func wordDistance(w int32) float64 {
 	if w > 100 {
 		return 1e-30
 	}
-	return 1.0 / (1.005 + 0.05*math.Exp(float64(w)/1.5-2.0))
+	if w < 0 {
+		w = 0
+	}
+	return wordDistTable[w]
 }
 
 func applyRankNorm(res float64, v *TSVector, norm uint32, meanHarmonic float64, countStripped bool) float32 {
@@ -61,7 +80,7 @@ type rankLeaf struct {
 
 // collectPositiveLeaves appends positive (non-negated) OpLexeme nodes of q
 // into dst, also reporting whether q contains any OpAnd or OpPhrase operator.
-func collectPositiveLeaves(v *TSVector, q *TSQuery, idx int32, dst []rankLeaf, hasAnd, hasPhrase *bool) []rankLeaf {
+func collectPositiveLeaves(v *TSVector, q *TSQuery, idx int32, dst []rankLeaf, hasAnd, hasPhrase, hasNot *bool) []rankLeaf {
 	n := q.Nodes[idx]
 	switch n.Op {
 	case OpLexeme:
@@ -88,19 +107,20 @@ func collectPositiveLeaves(v *TSVector, q *TSQuery, idx int32, dst []rankLeaf, h
 		})
 	case OpNot:
 		// Negated terms do not contribute positive rank weights.
+		*hasNot = true
 		return dst
 	case OpAnd:
 		*hasAnd = true
-		dst = collectPositiveLeaves(v, q, n.Left, dst, hasAnd, hasPhrase)
-		return collectPositiveLeaves(v, q, n.Right, dst, hasAnd, hasPhrase)
+		dst = collectPositiveLeaves(v, q, n.Left, dst, hasAnd, hasPhrase, hasNot)
+		return collectPositiveLeaves(v, q, n.Right, dst, hasAnd, hasPhrase, hasNot)
 	case OpOr:
-		dst = collectPositiveLeaves(v, q, n.Left, dst, hasAnd, hasPhrase)
-		return collectPositiveLeaves(v, q, n.Right, dst, hasAnd, hasPhrase)
+		dst = collectPositiveLeaves(v, q, n.Left, dst, hasAnd, hasPhrase, hasNot)
+		return collectPositiveLeaves(v, q, n.Right, dst, hasAnd, hasPhrase, hasNot)
 	case OpPhrase:
 		*hasAnd = true
 		*hasPhrase = true
-		dst = collectPositiveLeaves(v, q, n.Left, dst, hasAnd, hasPhrase)
-		return collectPositiveLeaves(v, q, n.Right, dst, hasAnd, hasPhrase)
+		dst = collectPositiveLeaves(v, q, n.Left, dst, hasAnd, hasPhrase, hasNot)
+		return collectPositiveLeaves(v, q, n.Right, dst, hasAnd, hasPhrase, hasNot)
 	default:
 		return dst
 	}
@@ -119,8 +139,8 @@ func Rank(v *TSVector, q *TSQuery, weights [4]float32, norm uint32) float32 {
 	w := resolveWeights(weights)
 
 	var leafStack [64]rankLeaf
-	var hasAnd, hasPhrase bool
-	leaves := collectPositiveLeaves(v, q, q.Root, leafStack[:0], &hasAnd, &hasPhrase)
+	var hasAnd, hasPhrase, hasNot bool
+	leaves := collectPositiveLeaves(v, q, q.Root, leafStack[:0], &hasAnd, &hasPhrase, &hasNot)
 	if len(leaves) == 0 {
 		return 0
 	}
@@ -176,11 +196,7 @@ func calcRankOr(v *TSVector, leaves []rankLeaf, w [4]float32) float64 {
 			if limit > 256 {
 				limit = 256
 			}
-			var harmonic float64
-			for k := 1; k <= limit; k++ {
-				harmonic += 1.0 / float64(k*k)
-			}
-			termScore += float64(w[c]) * harmonic
+			termScore += float64(w[c]) * harmonicSqSum[limit]
 		}
 		total += termScore / invPosNorm
 	}
@@ -292,17 +308,17 @@ func RankCD(v *TSVector, q *TSQuery, weights [4]float32, norm uint32) float32 {
 	if v == nil || q == nil || q.Empty() || len(v.Positions) == 0 {
 		return 0
 	}
-	if !Match(v, q) {
-		return 0
-	}
 	w := resolveWeights(weights)
 
 	var leafStack [64]rankLeaf
-	var hasAnd, hasPhrase bool
-	leaves := collectPositiveLeaves(v, q, q.Root, leafStack[:0], &hasAnd, &hasPhrase)
+	var hasAnd, hasPhrase, hasNot bool
+	leaves := collectPositiveLeaves(v, q, q.Root, leafStack[:0], &hasAnd, &hasPhrase, &hasNot)
 	if len(leaves) == 0 || len(leaves) > 64 {
 		// Fallback for empty positive set or pathological >64-leaf query.
 		if len(leaves) == 0 {
+			return 0
+		}
+		if !Match(v, q) {
 			return 0
 		}
 		return rankCDFallback(v, q, w, norm)
@@ -324,13 +340,16 @@ func RankCD(v *TSVector, q *TSQuery, weights [4]float32, norm uint32) float32 {
 
 	var occStack [1024]cdOcc
 	occ := occStack[:0]
+	var anyLeafMask uint64
 	for li, lf := range leaves {
+		leafHasOcc := false
 		for ei := lf.entryStart; ei < lf.entryEnd; ei++ {
 			for _, p := range v.LexemePositions(int(ei)) {
 				wt := p.Weight()
 				if lf.weightMask != 0 && (uint8(1)<<wt)&lf.weightMask == 0 {
 					continue
 				}
+				leafHasOcc = true
 				occ = append(occ, cdOcc{
 					pos:    p.Pos(),
 					weight: uint8(wt),
@@ -338,8 +357,18 @@ func RankCD(v *TSVector, q *TSQuery, weights [4]float32, norm uint32) float32 {
 				})
 			}
 		}
+		if leafHasOcc {
+			anyLeafMask |= uint64(1) << uint(li)
+		}
 	}
 	if len(occ) == 0 {
+		return 0
+	}
+	if !hasNot && !hasPhrase {
+		if !evalCoverBool(q, q.Root, anyLeafMask, nodeToLeaf) {
+			return 0
+		}
+	} else if !Match(v, q) {
 		return 0
 	}
 	sortCDOcc(occ)
@@ -523,8 +552,8 @@ func evalCoverWithPhrases(v *TSVector, q *TSQuery, idx int32, presentMask uint64
 
 // rankCDFallback handles pathological queries with > 64 positive lexemes.
 func rankCDFallback(v *TSVector, q *TSQuery, w [4]float32, norm uint32) float32 {
-	var hasAnd, hasPhrase bool
-	leaves := collectPositiveLeaves(v, q, q.Root, nil, &hasAnd, &hasPhrase)
+	var hasAnd, hasPhrase, hasNot bool
+	leaves := collectPositiveLeaves(v, q, q.Root, nil, &hasAnd, &hasPhrase, &hasNot)
 	var sum float64
 	for _, lf := range leaves {
 		for ei := lf.entryStart; ei < lf.entryEnd; ei++ {

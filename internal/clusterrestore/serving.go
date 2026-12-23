@@ -57,11 +57,56 @@ func (activation Activation) AuthorizeServing(observed CatalogWitness) (*Serving
 // ServingAuthority is the immutable result of validating the catalog's
 // activation witness against every prepared RF3 root. It cannot be created
 // from the local serving.permit file alone.
+type servingAuthorityEntry struct {
+	group    raftmember.GroupKey
+	replicas [3]ReplicaIdentity
+}
+
 type ServingAuthority struct {
 	operation [32]byte
 	catalog   [32]byte
 	groups    []raftmember.GroupKey
-	replicas  map[raftmember.GroupKey][3]ReplicaIdentity
+	entries   []servingAuthorityEntry // pointer-free noscan slice sorted by group
+}
+
+func (authority *ServingAuthority) lookupReplicas(group raftmember.GroupKey) ([3]ReplicaIdentity, bool) {
+	entries := authority.entries
+	if len(entries) <= 16 {
+		for i := range entries {
+			if entries[i].group == group {
+				return entries[i].replicas, true
+			}
+		}
+		return [3]ReplicaIdentity{}, false
+	}
+	lo, hi := 0, len(entries)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		cmp := compareGroupKey(entries[mid].group, group)
+		if cmp < 0 {
+			lo = mid + 1
+		} else if cmp > 0 {
+			hi = mid
+		} else {
+			return entries[mid].replicas, true
+		}
+	}
+	return [3]ReplicaIdentity{}, false
+}
+
+func compareGroupKey(a, b raftmember.GroupKey) int {
+	var ab, bb [72]byte
+	appendGroupKey(ab[:], a)
+	appendGroupKey(bb[:], b)
+	for i := range ab {
+		if ab[i] < bb[i] {
+			return -1
+		}
+		if ab[i] > bb[i] {
+			return 1
+		}
+	}
+	return 0
 }
 
 // NewServingAuthority consumes a catalog-observed witness and the complete
@@ -91,12 +136,31 @@ func NewServingAuthority(operation Operation, roots []RootWitness, catalog Catal
 	if catalog != wantCatalog || permit != wantPermit {
 		return nil, ErrActivation
 	}
-	authority := &ServingAuthority{operation: opened.Digest, catalog: catalog.CatalogDigest,
-		groups:   make([]raftmember.GroupKey, 0, len(opened.Targets)),
-		replicas: make(map[raftmember.GroupKey][3]ReplicaIdentity, len(opened.Targets))}
+	authority := &ServingAuthority{
+		operation: opened.Digest,
+		catalog:   catalog.CatalogDigest,
+		groups:    make([]raftmember.GroupKey, 0, len(opened.Targets)),
+		entries:   make([]servingAuthorityEntry, 0, len(opened.Targets)),
+	}
 	for _, target := range opened.Targets {
 		authority.groups = append(authority.groups, target.Group)
-		authority.replicas[target.Group] = target.Replicas
+		authority.entries = append(authority.entries, servingAuthorityEntry{
+			group:    target.Group,
+			replicas: target.Replicas,
+		})
+	}
+	if len(authority.entries) > 16 {
+		// Sort entries for binary search while keeping authority.groups in target order.
+		entries := authority.entries
+		for i := 1; i < len(entries); i++ {
+			cur := entries[i]
+			j := i - 1
+			for j >= 0 && compareGroupKey(entries[j].group, cur.group) > 0 {
+				entries[j+1] = entries[j]
+				j--
+			}
+			entries[j+1] = cur
+		}
 	}
 	return authority, nil
 }
@@ -110,7 +174,7 @@ func (authority *ServingAuthority) AllowsReplica(group raftmember.GroupKey, memb
 	if authority == nil || member == 0 || store == ([16]byte{}) || nodeIncarnation == 0 {
 		return false
 	}
-	replicas, found := authority.replicas[group]
+	replicas, found := authority.lookupReplicas(group)
 	if !found || member > uint64(len(replicas)) {
 		return false
 	}

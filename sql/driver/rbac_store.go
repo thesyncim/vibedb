@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/settings"
@@ -224,7 +225,7 @@ func (s RBACCatalogSnapshot) Validate() error {
 	roleMap := make(map[string]*RBACRole, len(s.Roles))
 	for i := range s.Roles {
 		r := &s.Roles[i]
-		if r.Name == "" || len(r.Name) > maxCatalogTableNameBytes || strings.EqualFold(r.Name, sqlast.PublicRole) {
+		if r.Name == "" || len(r.Name) > maxCatalogTableNameBytes || sota5EqFoldASCII(r.Name, sqlast.PublicRole) {
 			return fmt.Errorf("vibedb: invalid SQL role name %q", r.Name)
 		}
 		if _, dup := roleMap[r.Name]; dup {
@@ -487,7 +488,7 @@ func scramHMACSHA256(key []byte, msg string) []byte {
 // "infinity" (case-insensitive) clears expiration and returns (nil, nil).
 func ParseValidUntil(raw string) (*time.Time, error) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.EqualFold(trimmed, "infinity") {
+	if trimmed == "" || sota5EqFoldASCII(trimmed, "infinity") {
 		return nil, nil
 	}
 	layouts := []string{
@@ -525,10 +526,11 @@ type RBACStore interface {
 }
 
 // MemoryRBACStore is a thread-safe in-memory CAS RBACStore for unit tests and
-// ephemeral clusters.
+// ephemeral clusters. Reads (Generation, Load) use immutable RCU snapshots.
 type MemoryRBACStore struct {
-	mu   sync.RWMutex
-	snap RBACCatalogSnapshot
+	mu      sync.RWMutex
+	snap    RBACCatalogSnapshot
+	snapPtr atomic.Pointer[RBACCatalogSnapshot]
 }
 
 // NewMemoryRBACStore constructs an empty Generation-0 MemoryRBACStore.
@@ -541,9 +543,10 @@ func (s *MemoryRBACStore) Load(ctx context.Context) (RBACCatalogSnapshot, error)
 	if ctx != nil && ctx.Err() != nil {
 		return RBACCatalogSnapshot{}, ctx.Err()
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.snap.Clone(), nil
+	if p := s.snapPtr.Load(); p != nil {
+		return p.Clone(), nil
+	}
+	return RBACCatalogSnapshot{}, nil
 }
 
 // Generation implements RBACStore.
@@ -551,9 +554,10 @@ func (s *MemoryRBACStore) Generation(ctx context.Context) (uint64, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.snap.Generation, nil
+	if p := s.snapPtr.Load(); p != nil {
+		return p.Generation, nil
+	}
+	return 0, nil
 }
 
 // SaveCAS implements RBACStore.
@@ -580,6 +584,8 @@ func (s *MemoryRBACStore) SaveCAS(
 		return s.snap.Clone(), ErrRBACCASConflict
 	}
 	s.snap = cp
+	published := cp.Clone()
+	s.snapPtr.Store(&published)
 	return s.snap.Clone(), nil
 }
 
@@ -1220,7 +1226,7 @@ func ApplyCreateRole(cur RBACCatalogSnapshot, s *sqlast.CreateRoleStmt) (RBACCat
 	if s == nil {
 		return cur, false, errors.New("vibedb: internal CREATE ROLE statement is nil")
 	}
-	if strings.EqualFold(s.Name, sqlast.PublicRole) {
+	if sota5EqFoldASCII(s.Name, sqlast.PublicRole) {
 		return cur, false, errors.New("vibedb: role name cannot be PUBLIC")
 	}
 	next := cur.Clone()

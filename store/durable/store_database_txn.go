@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -935,6 +936,41 @@ func validateTxnMembers(members []NamedTable) ([]NamedTable, error) {
 	ordered := append([]NamedTable(nil), members...)
 	// Writer seizure uses the process-global snapshot order over handles;
 	// member slice order only names the DatabaseBatch map.
+	if len(ordered) <= 16 {
+		for i := range ordered {
+			member := ordered[i]
+			if member.Name == "" {
+				return nil, ErrTableName
+			}
+			if member.Table == nil {
+				return nil, fmt.Errorf(
+					"%w: nil table %q", ErrTxnTable, member.Name,
+				)
+			}
+			if member.BatchDocumentsHint < 0 ||
+				member.BatchDocumentsHint > member.Table.options.MaxBatchDocuments {
+				return nil, fmt.Errorf(
+					"%w: table %q batch hint %d exceeds [0,%d]",
+					ErrTxnTable, member.Name, member.BatchDocumentsHint,
+					member.Table.options.MaxBatchDocuments,
+				)
+			}
+			for j := range i {
+				if ordered[j].Name == member.Name {
+					return nil, fmt.Errorf(
+						"%w: duplicate name %q", ErrTxnTable, member.Name,
+					)
+				}
+				if ordered[j].Table == member.Table {
+					return nil, fmt.Errorf(
+						"vibedb: one durable table cannot be cataloged as both %q and %q",
+						ordered[j].Name, member.Name,
+					)
+				}
+			}
+		}
+		return ordered, nil
+	}
 	seenName := make(map[string]struct{}, len(ordered))
 	seenHandle := make(map[*Table]string, len(ordered))
 	for i := range ordered {
@@ -1412,53 +1448,127 @@ func (d *Database) Update(fn func(*DatabaseBatch) error) error {
 	return UpdateTables(log, members, defaultTxnLimits(), fn)
 }
 
-// Database↔TxnLog registry. Database open installs the complete recovered log,
-// Update lazily constructs a fresh log only for a new catalog, and Close
-// removes and closes the owned handle.
-var (
-	databaseTxnRegistryMu sync.Mutex
-	databaseTxnRegistry   = map[*Database]*TxnLog{}
-)
+// Database↔TxnLog registry. Sharded across 64 cache-line-padded RCU buckets
+// with flat immutable entry slices so lookupDatabaseTxnLog is wait-free (1
+// atomic load, 0 locks, 0 Go map scans, 0 allocs) and concurrent open/close
+// operations across databases never serialize on a single global mutex.
+const databaseTxnRegistryShardCount = 64
+
+type databaseTxnEntry struct {
+	db  *Database
+	log *TxnLog
+}
+
+type databaseTxnShard struct {
+	mu   sync.Mutex
+	snap atomic.Pointer[[]databaseTxnEntry]
+	_    [112]byte
+}
+
+var databaseTxnRegistryShards [databaseTxnRegistryShardCount]databaseTxnShard
+
+func databaseTxnShardFor(d *Database) *databaseTxnShard {
+	h := d.registryID * 0x9e3779b97f4a7c15
+	h ^= h >> 32
+	return &databaseTxnRegistryShards[h&(databaseTxnRegistryShardCount-1)]
+}
 
 func attachDatabaseTxnLog(d *Database, l *TxnLog) {
 	if d == nil || l == nil {
 		return
 	}
-	databaseTxnRegistryMu.Lock()
-	databaseTxnRegistry[d] = l
-	databaseTxnRegistryMu.Unlock()
+	s := databaseTxnShardFor(d)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var old []databaseTxnEntry
+	if p := s.snap.Load(); p != nil {
+		old = *p
+	}
+	for i := range old {
+		if old[i].db == d {
+			next := slices.Clone(old)
+			next[i].log = l
+			s.snap.Store(&next)
+			return
+		}
+	}
+	next := make([]databaseTxnEntry, len(old)+1)
+	copy(next, old)
+	next[len(old)] = databaseTxnEntry{db: d, log: l}
+	s.snap.Store(&next)
 }
 
 func lookupDatabaseTxnLog(d *Database) *TxnLog {
 	if d == nil {
 		return nil
 	}
-	databaseTxnRegistryMu.Lock()
-	defer databaseTxnRegistryMu.Unlock()
-	return databaseTxnRegistry[d]
+	p := databaseTxnShardFor(d).snap.Load()
+	if p == nil {
+		return nil
+	}
+	for _, entry := range *p {
+		if entry.db == d {
+			return entry.log
+		}
+	}
+	return nil
 }
 
 func detachDatabaseTxnLog(d *Database) *TxnLog {
 	if d == nil {
 		return nil
 	}
-	databaseTxnRegistryMu.Lock()
-	defer databaseTxnRegistryMu.Unlock()
-	l := databaseTxnRegistry[d]
-	delete(databaseTxnRegistry, d)
-	return l
+	s := databaseTxnShardFor(d)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.snap.Load()
+	if p == nil {
+		return nil
+	}
+	old := *p
+	for i := range old {
+		if old[i].db == d {
+			l := old[i].log
+			if len(old) == 1 {
+				s.snap.Store(nil)
+				return l
+			}
+			next := make([]databaseTxnEntry, len(old)-1)
+			copy(next, old[:i])
+			copy(next[i:], old[i+1:])
+			s.snap.Store(&next)
+			return l
+		}
+	}
+	return nil
 }
 
 func ensureDatabaseTxnLog(d *Database) (*TxnLog, error) {
-	databaseTxnRegistryMu.Lock()
-	defer databaseTxnRegistryMu.Unlock()
-	if l := databaseTxnRegistry[d]; l != nil {
+	if d == nil {
+		return nil, ErrDatabaseClosed
+	}
+	if l := lookupDatabaseTxnLog(d); l != nil {
 		return l, nil
+	}
+	s := databaseTxnShardFor(d)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var old []databaseTxnEntry
+	if p := s.snap.Load(); p != nil {
+		old = *p
+	}
+	for _, entry := range old {
+		if entry.db == d && entry.log != nil {
+			return entry.log, nil
+		}
 	}
 	l, err := NewTxnLog(d.dir, TxnLogOptions{})
 	if err != nil {
 		return nil, err
 	}
-	databaseTxnRegistry[d] = l
+	next := make([]databaseTxnEntry, len(old)+1)
+	copy(next, old)
+	next[len(old)] = databaseTxnEntry{db: d, log: l}
+	s.snap.Store(&next)
 	return l, nil
 }

@@ -78,6 +78,7 @@ type txTableAccess struct {
 	claims     tableaccess.Claims
 	staged     []stagedTxMutation
 	raw        []byte
+	probe      uniqueProbe // open during INSERT ... ON CONFLICT
 	base       *tableaccess.DurableReader
 	merge      tableaccess.MergeReader
 	stagedView txTableMarkView
@@ -720,6 +721,27 @@ func (a *fileAccess) Commit(ctx context.Context) error {
 	return err
 }
 
+// storeRowsLocked writes rows as one atomic batch and tells everything that
+// follows the table.
+func (d *database) storeRowsLocked(name string, t *table, rows []seedDocument) error {
+	var err error
+	if t.collection == nil {
+		if _, err = d.materializeLocked(name, rows); t.collection == nil {
+			return err
+		}
+	} else {
+		before := t.collection.Generation()
+		err = putSeedsAtomicForTable(t, rows)
+		if !collectionMutationPublished(t.collection, before, err) {
+			return err
+		}
+	}
+	t.conflicts.recordSeeds(rows)
+	d.hnswOnPutSeedsLocked(name, t, rows)
+	d.sidecarsOnPutSeedsLocked(name, t, rows)
+	return err
+}
+
 func (a *fileAccess) put() error {
 	t, c := a.table, a.c
 	if !t.isColumnar() {
@@ -735,15 +757,19 @@ func (a *fileAccess) put() error {
 // memoryAccess is a memory table to a statement. Rows change in place, and an
 // undo log of what the statement changed takes them back.
 type memoryAccess struct {
-	c      *conn
-	table  *tempTable
-	undo   []memoryUndo
-	before *memoryRows // the rows before the statement, when they had columns
-	marked bool
+	c     *conn
+	table *tempTable
+	undo  []memoryUndo
+	// updated holds the old and new images of the rows changed in a table
+	// that foreign keys refer to.
+	updated []fkRowUpdate
+	before  *memoryRows // the rows before the statement, when they had columns
+	marked  bool
 	// touched holds the keys of the first n undo entries. Only Touched
 	// builds it.
 	touched   map[string]struct{}
 	n         int
+	doc       []byte // scratch for Holders when reading columnar rows
 	scanDepth int
 	scanSnap  *memoryRows
 	scanCur   memoryScanCursor
@@ -751,8 +777,9 @@ type memoryAccess struct {
 
 var _ tableaccess.CursorReader = (*memoryAccess)(nil)
 
-// memoryUndo is one changed row. A new row has no old document. The key and
-// the old document are the table's own bytes, which it never overwrites.
+// memoryUndo is one changed key: its row before the change, or nil when there
+// was none. A row that moves to another key makes two. The table never
+// overwrites the bytes these refer to.
 type memoryUndo struct {
 	key string
 	old []byte
@@ -785,18 +812,29 @@ func (a *memoryAccess) Release(context.Context, tableaccess.Mark) error {
 
 func (a *memoryAccess) RollbackTo(context.Context, tableaccess.Mark) error {
 	a.snapshotForWrite()
-	t := a.table
+	// A later step that failed may have put a copy of the table back.
+	t := a.c.temps.tables[a.table.name]
 	for i := len(a.undo) - 1; i >= 0; i-- {
 		u := &a.undo[i]
 		for j := range t.fks {
 			t.fks[j].unlink(u.key)
 		}
-		switch {
-		case a.before != nil:
-		case u.old == nil:
-			t.rows.remove(u.key)
-		default:
-			t.rows.put(u.key, u.old)
+		if u.old == nil {
+			if a.before == nil {
+				t.rows.remove(u.key)
+			}
+			continue
+		}
+		key := u.key
+		if a.before == nil {
+			key, _ = t.rows.put(u.key, u.old)
+		}
+		for j := range t.fks {
+			f := &t.fks[j]
+			if err := f.encode(u.old); err != nil {
+				return err
+			}
+			f.link(key, f.scratch)
 		}
 	}
 	if a.before != nil {
@@ -812,7 +850,14 @@ func (a *memoryAccess) forget() {
 	if a.undo = a.undo[:0]; 40*cap(a.undo) > maxRetainedAccessBytes {
 		a.undo = nil
 	}
+	clear(a.updated)
+	if a.updated = a.updated[:0]; 48*cap(a.updated) > maxRetainedAccessBytes {
+		a.updated = nil
+	}
 	a.touched, a.n = nil, 0
+	if cap(a.doc) > maxRetainedAccessBytes {
+		a.doc = nil
+	}
 }
 
 // The caller commits: a memory table has no writes to publish.
@@ -1060,48 +1105,90 @@ func (a *memoryAccess) Apply(ctx context.Context, c *tableaccess.Changes) (int, 
 				return i, err
 			}
 		}
-		raw, document := c.New(i)
-		key := byteview.String(raw)
-		var old []byte
-		row := -1
-		switch kind := c.Kind(i); {
-		case kind == tableaccess.Insert:
-			if t.rows.contains(key) {
-				return i, a.c.duplicateKey(byteview.String(raw))
-			}
-		case kind == tableaccess.Update && !c.Moves(i):
-			if row, old = t.rows.readKey(key, nil); old == nil {
-				return i, ErrTransactionConflict
-			}
-		default:
-			return i, tableaccess.ErrUnsupported
+		if err := a.apply(ctx, c, i, unique); err != nil {
+			return i, err
 		}
-		var directory *uniqueDirectory
-		if unique {
-			var err error
-			if directory, err = t.rows.openUnique(ctx, t.meta.Indexes); err != nil {
-				return i, err
-			}
-			if err := directory.check(&t.rows, key, document, row); err != nil {
-				return i, err
-			}
-			directory.keep = true // the write below stores this document
-		}
-		a.snapshotForWrite()
-		if old == nil {
-			key, _ = t.rows.insert(key, document)
-		} else {
-			key, _ = t.rows.put(key, document)
-		}
-		if directory != nil {
-			directory.keep = false
-		}
-		a.undo = append(a.undo, memoryUndo{key: key, old: old})
 	}
 	return c.Len(), nil
 }
 
+func (a *memoryAccess) apply(ctx context.Context, c *tableaccess.Changes, i int, unique bool) error {
+	t, kind := a.table, c.Kind(i)
+	raw, document := c.New(i)
+	key := byteview.String(raw)
+	var old []byte
+	row := -1
+	if kind != tableaccess.Insert {
+		oldRaw, _ := c.Old(i)
+		if row, old = t.rows.readKey(byteview.String(oldRaw), nil); old == nil {
+			return ErrTransactionConflict
+		}
+		if kind == tableaccess.Delete || c.Moves(i) {
+			a.snapshotForWrite()
+			// The undo log keeps the key.
+			oldKey := string(oldRaw)
+			t.rows.remove(oldKey)
+			a.undo = append(a.undo, memoryUndo{key: oldKey, old: old})
+			if kind == tableaccess.Delete {
+				return nil
+			}
+			row = -1
+		}
+	}
+	fresh := kind == tableaccess.Insert || c.Moves(i)
+	if fresh && !unique {
+		var ok bool
+		if key, document, ok = t.rows.insertIfAbsent(key, document); !ok {
+			return a.c.duplicateKey(byteview.String(raw))
+		}
+		a.undo = append(a.undo, memoryUndo{key: key})
+		if old != nil && t.incoming != 0 {
+			a.updated = append(a.updated, fkRowUpdate{oldDoc: old, newDoc: document})
+		}
+		return nil
+	}
+	if fresh && t.rows.contains(key) {
+		return a.c.duplicateKey(key)
+	}
+	var directory *uniqueDirectory
+	if unique {
+		var err error
+		if directory, err = t.rows.openUnique(ctx, t.meta.Indexes); err != nil {
+			return err
+		}
+		if err := directory.check(&t.rows, key, document, row); err != nil {
+			return err
+		}
+		directory.keep = true // the write below stores this document
+	}
+	a.snapshotForWrite()
+	if fresh {
+		key, document = t.rows.insert(key, document)
+		a.undo = append(a.undo, memoryUndo{key: key})
+	} else {
+		if t.rows.columns == nil {
+			t.rows.replace(row, document, false)
+			r := t.rows.order[row]
+			key, document = t.rows.key(r), t.rows.value(r)
+		} else {
+			key, document = t.rows.put(key, document)
+		}
+		a.undo = append(a.undo, memoryUndo{key: key, old: old})
+	}
+	if directory != nil {
+		directory.keep = false
+	}
+	if old != nil && t.incoming != 0 {
+		a.updated = append(a.updated, fkRowUpdate{oldDoc: old, newDoc: document})
+	}
+	return nil
+}
+
 func (a *memoryAccess) Touched(_ context.Context, _ tableaccess.Mark, keys [][]byte, touched []bool) error {
+	if len(a.undo) == 0 {
+		clear(touched)
+		return nil
+	}
 	if a.touched == nil {
 		a.touched = make(map[string]struct{}, len(a.undo))
 	}

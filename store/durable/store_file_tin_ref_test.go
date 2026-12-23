@@ -233,8 +233,8 @@ func TestTinRefsRefuseAcquireAfterZero(t *testing.T) {
 	var set tinBaseFiles
 	base := set.adopt(f, "")
 	build := sealTinBuild(&tinSnapshotBuild{}, base)
-	pin := &tinSnapshotPin{build: build}
-	pin.refs.init()
+	pin := &tinSnapshotPin{}
+	pin.init(build)
 	// Racers enter and leave the pin while the owner drops it: every racer
 	// either holds a live pin or is refused, and the file closes once,
 	// after the last holder.
@@ -250,7 +250,8 @@ func TestTinRefsRefuseAcquireAfterZero(t *testing.T) {
 			defer wg.Done()
 			<-start
 			for i := 0; i < 2000; i++ {
-				if !pin.enter() {
+				stripe, ok := pin.enterStripe()
+				if !ok {
 					refused.Add(1)
 					continue
 				}
@@ -259,14 +260,14 @@ func TestTinRefsRefuseAcquireAfterZero(t *testing.T) {
 					t.Errorf("a pinned file is closed: %v", err)
 				}
 				inFlight.Add(-1)
-				pin.release()
+				pin.releaseStripe(stripe)
 			}
 		}()
 	}
 	close(start)
 	pin.release()
 	wg.Wait()
-	if pin.enter() || build.acquire() || base.acquire() {
+	if _, ok := pin.enterStripe(); ok || build.acquire() || base.acquire() {
 		t.Fatal("a released pin, build, or file accepted an acquire")
 	}
 	if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {

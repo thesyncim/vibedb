@@ -139,9 +139,9 @@ func TestZeroAllocInsertOnConflictDoNothingSingleAndMultiRow(t *testing.T) {
 			panic(runErr)
 		}
 	})
-	if len(cn.insertSeeds) != 0 || len(cn.insertSeen) != 0 || cn.insertSeen == nil || cn.insertSnapshot.Len() != 0 {
-		t.Fatalf("multi-row INSERT did not cleanly reuse scratch: seeds=%d seen=%d seenNil=%v snap=%d",
-			len(cn.insertSeeds), len(cn.insertSeen), cn.insertSeen == nil, cn.insertSnapshot.Len())
+	if left := &cn.fileUpsert.changes; left.writes.count() != 0 || len(left.arena) != 0 || cn.insertSnapshot.Len() != 0 {
+		t.Fatalf("multi-row INSERT left dirty scratch: writes=%d arena=%d snap=%d",
+			left.writes.count(), len(left.arena), cn.insertSnapshot.Len())
 	}
 }
 
@@ -152,8 +152,8 @@ func TestZeroAllocInsertAndColumnarUpdateScratchCapacityCaps(t *testing.T) {
 	)
 	cn := rawConn.(*conn)
 
-	// Build a 300-row columnar INSERT with ON CONFLICT DO NOTHING (> maxRetainedInsertSeeds / maxRetainedInsertSeen = 256).
-	// Columnar tables allow > 64 rows per batch, and ON CONFLICT routes through insertLocked.
+	// Build a 300-row columnar INSERT with ON CONFLICT DO NOTHING, more than
+	// maxReusableMutations. Columnar tables allow more than 64 rows per batch.
 	const bulkRows = 300
 	var b []byte
 	b = append(b, "INSERT INTO cdocs (id, n) VALUES "...)
@@ -170,9 +170,9 @@ func TestZeroAllocInsertAndColumnarUpdateScratchCapacityCaps(t *testing.T) {
 	if _, err := bulkStmt.Exec(args); err != nil {
 		t.Fatalf("bulk insert: %v", err)
 	}
-	if cn.insertSeeds != nil || cn.insertSeen != nil {
-		t.Fatalf("oversized bulk INSERT retained huge scratch: cap(insertSeeds)=%d insertSeenNil=%v",
-			cap(cn.insertSeeds), cn.insertSeen == nil)
+	if kept := &cn.fileUpsert.changes; cap(kept.writes.order) > maxReusableMutations || cap(cn.flatInsertBuf) > maxRetainedFlatInsertBuf {
+		t.Fatalf("oversized bulk INSERT retained huge scratch: cap(order)=%d cap(flatInsertBuf)=%d",
+			cap(kept.writes.order), cap(cn.flatInsertBuf))
 	}
 
 	// Follow-up small multi-row INSERT must re-warm and succeed cleanly. A
@@ -183,7 +183,7 @@ func TestZeroAllocInsertAndColumnarUpdateScratchCapacityCaps(t *testing.T) {
 	if _, err := smallStmt.Exec([]sqldriver.Value{"s-1", int64(1), "s-2", int64(2)}); err != nil {
 		t.Fatalf("follow-up small insert: %v", err)
 	}
-	if len(cn.insertSeeds) != 0 || cap(cn.insertSeeds) == 0 || cn.insertSeen == nil || len(cn.insertSeen) != 0 {
+	if kept := &cn.fileUpsert.changes; len(kept.seeds) != 0 || cap(kept.seeds) == 0 || kept.writes.count() != 0 || cap(kept.arena) == 0 {
 		t.Fatalf("small insert did not re-warm scratch cleanly")
 	}
 

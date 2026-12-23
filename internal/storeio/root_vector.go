@@ -405,8 +405,22 @@ func compareRootVectorMembers(left, right RootVectorMember) int {
 }
 
 func rootVectorIdentityCommitment(members []RootVectorMember) [sha256.Size]byte {
+	const domain = "vibedb/exact-root-vector/identity/v1\x00"
+	const memberBytes = sha256.Size + 16 + 16
+	if n := len(domain) + 8 + len(members)*memberBytes; n <= 1088 {
+		var buf [1088]byte
+		off := copy(buf[:], domain)
+		binary.LittleEndian.PutUint64(buf[off:off+8], uint64(len(members)))
+		off += 8
+		for _, member := range members {
+			off += copy(buf[off:], member.NameDigest[:])
+			off += copy(buf[off:], member.StoreID[:])
+			off += copy(buf[off:], member.JournalID[:])
+		}
+		return sha256.Sum256(buf[:n])
+	}
 	h := sha256.New()
-	_, _ = h.Write([]byte("vibedb/exact-root-vector/identity/v1\x00"))
+	_, _ = h.Write([]byte(domain))
 	var scalar [8]byte
 	binary.LittleEndian.PutUint64(scalar[:], uint64(len(members)))
 	_, _ = h.Write(scalar[:])

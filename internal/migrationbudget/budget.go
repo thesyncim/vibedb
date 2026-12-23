@@ -338,6 +338,7 @@ func (timer realTimer) C() <-chan time.Time { return timer.Timer.C }
 type Budget struct {
 	active          chan struct{}
 	closed          chan struct{}
+	closedFlag      atomic.Bool
 	close           sync.Once
 	clock           Clock
 	pressure        *pressureController
@@ -350,6 +351,7 @@ type Budget struct {
 	bufferRecvCap  uint64
 	bufferSendUsed uint64
 	bufferRecvUsed uint64
+	bufferWaiting  int
 	bufferWake     chan struct{}
 
 	cpu            tokenBucket
@@ -392,7 +394,7 @@ func NewWithClock(config Config, clock Clock) (*Budget, error) {
 	}
 	bufferSendCap := bufferCapacity / 2
 	bufferRecvCap := bufferCapacity - bufferSendCap
-	return &Budget{
+	b := &Budget{
 		active:         make(chan struct{}, config.MaxActive),
 		closed:         make(chan struct{}),
 		clock:          clock,
@@ -401,12 +403,14 @@ func NewWithClock(config Config, clock Clock) (*Budget, error) {
 		bufferSendCap:  bufferSendCap,
 		bufferRecvCap:  bufferRecvCap,
 		bufferWake:     make(chan struct{}),
-		cpu:            newTokenBucket(config.CPU, clock.Now()),
-		diskRead:       newTokenBucket(config.DiskRead, clock.Now()),
-		diskWrite:      newTokenBucket(config.DiskWrite, clock.Now()),
-		networkSend:    newTokenBucket(config.NetworkSend, clock.Now()),
-		networkReceive: newTokenBucket(config.NetworkReceive, clock.Now()),
-	}, nil
+	}
+	now := clock.Now()
+	b.cpu.init(config.CPU, now)
+	b.diskRead.init(config.DiskRead, now)
+	b.diskWrite.init(config.DiskWrite, now)
+	b.networkSend.init(config.NetworkSend, now)
+	b.networkReceive.init(config.NetworkReceive, now)
+	return b, nil
 }
 
 // BufferLease reserves transient migration workspace bytes from the
@@ -473,10 +477,8 @@ func (budget *Budget) acquireBuffer(ctx context.Context, bytes uint64, class Buf
 			budget.bufferCancels.Add(1)
 			return nil, err
 		}
-		select {
-		case <-budget.closed:
+		if budget.closedFlag.Load() {
 			return nil, ErrClosed
-		default:
 		}
 		budget.bufferMu.Lock()
 		classAvailable := classCapacity
@@ -499,6 +501,7 @@ func (budget *Budget) acquireBuffer(ctx context.Context, bytes uint64, class Buf
 			return &BufferLease{budget: budget, bytes: bytes, class: class, buffer: make([]byte, bytes)}, nil
 		}
 		wake := budget.bufferWake
+		budget.bufferWaiting++
 		budget.bufferWaiters.Add(1)
 		budget.bufferMu.Unlock()
 		select {
@@ -554,8 +557,11 @@ func (lease *BufferLease) Release() {
 			budget.bufferRecvUsed -= lease.bytes
 		}
 	}
-	close(budget.bufferWake)
-	budget.bufferWake = make(chan struct{})
+	if budget.bufferWaiting > 0 {
+		budget.bufferWaiting = 0
+		close(budget.bufferWake)
+		budget.bufferWake = make(chan struct{})
+	}
 	budget.bufferReleases.Add(1)
 	budget.bufferMu.Unlock()
 }
@@ -576,10 +582,8 @@ func (budget *Budget) Acquire(ctx context.Context) (*Lease, error) {
 		}
 		return nil, err
 	}
-	select {
-	case <-budget.closed:
+	if budget.closedFlag.Load() {
 		return nil, ErrClosed
-	default:
 	}
 	for {
 		budget.waiting.Add(1)
@@ -592,11 +596,9 @@ func (budget *Budget) Acquire(ctx context.Context) (*Lease, error) {
 				budget.cancellations.Add(1)
 				return nil, err
 			}
-			select {
-			case <-budget.closed:
+			if budget.closedFlag.Load() {
 				<-budget.active
 				return nil, ErrClosed
-			default:
 			}
 			// A pressure pause may have started while this waiter was queued.
 			// Return the permit before waiting for recovery so a paused phase never
@@ -726,7 +728,7 @@ func (budget *Budget) WaitPressure(ctx context.Context) error {
 	if budget == nil || budget.pressure == nil || ctx == nil {
 		return ErrInvalidConfig
 	}
-	return budget.pressure.wait(ctx, budget.closed)
+	return budget.pressure.wait(ctx, budget.closed, &budget.closedFlag)
 }
 
 func (budget *Budget) setPressureScale(scale uint32) {
@@ -747,7 +749,10 @@ func (budget *Budget) Close() error {
 	if budget == nil {
 		return nil
 	}
-	budget.close.Do(func() { close(budget.closed) })
+	budget.close.Do(func() {
+		budget.closedFlag.Store(true)
+		close(budget.closed)
+	})
 	return nil
 }
 
@@ -815,10 +820,8 @@ func (budget *Budget) consumeWithPressure(ctx context.Context, cost Cost, waitPr
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	select {
-	case <-budget.closed:
+	if budget.closedFlag.Load() {
 		return ErrClosed
-	default:
 	}
 	budget.consumeCalls.Add(1)
 	// Keep the order stable. A canceled operation may have consumed an earlier
@@ -858,10 +861,8 @@ func (budget *Budget) consumeChunkWithPressure(ctx context.Context, cost Cost, w
 			return Cost{}, err
 		}
 	}
-	select {
-	case <-budget.closed:
+	if budget.closedFlag.Load() {
 		return Cost{}, ErrClosed
-	default:
 	}
 	budget.consumeCalls.Add(1)
 	result := Cost{}
@@ -975,15 +976,20 @@ type tokenBucket struct {
 	scale     uint32
 	tokens    float64
 	last      time.Time
-	consumed  atomic.Uint64
-	throttle  atomic.Uint64
+	consumed  uint64
+	throttle  uint64
+	scaleAtom atomic.Uint32
 	throttled atomic.Uint64
 	waitNanos atomic.Uint64
 }
 
-func newTokenBucket(limit RateLimit, now time.Time) tokenBucket {
-	return tokenBucket{rate: limit.BytesPerSecond, burst: limit.BurstBytes,
-		scale: pressureScaleMax, tokens: float64(limit.BurstBytes), last: now}
+func (bucket *tokenBucket) init(limit RateLimit, now time.Time) {
+	bucket.rate = limit.BytesPerSecond
+	bucket.burst = limit.BurstBytes
+	bucket.scale = pressureScaleMax
+	bucket.tokens = float64(limit.BurstBytes)
+	bucket.last = now
+	bucket.scaleAtom.Store(pressureScaleMax)
 }
 
 func (bucket *tokenBucket) setScale(scale uint32, now time.Time) {
@@ -994,6 +1000,7 @@ func (bucket *tokenBucket) setScale(scale uint32, now time.Time) {
 	effectiveRate := scaledRate(bucket.rate, bucket.scale)
 	bucket.refillLocked(now, effectiveRate)
 	bucket.scale = scale
+	bucket.scaleAtom.Store(scale)
 	// Downshifting must not leave tokens that can create a catch-up burst.
 	// Raising the scale never manufactures tokens; the next normal refill does
 	// so at the new effective rate.
@@ -1006,11 +1013,7 @@ func (bucket *tokenBucket) setScale(scale uint32, now time.Time) {
 
 func (bucket *tokenBucket) take(ctx context.Context, amount uint64, budget *Budget, waitPressure bool) error {
 	for amount != 0 {
-		part := amount
-		if burst := bucket.currentBurst(); part > burst {
-			part = burst
-		}
-		consumed, err := bucket.takePart(ctx, part, budget, waitPressure)
+		consumed, err := bucket.takePart(ctx, amount, budget, waitPressure)
 		if err != nil {
 			return err
 		}
@@ -1032,10 +1035,8 @@ func (bucket *tokenBucket) takeChunk(ctx context.Context, amount uint64, budget 
 				return 0, err
 			}
 		}
-		select {
-		case <-budget.closed:
+		if budget.closedFlag.Load() {
 			return 0, ErrClosed
-		default:
 		}
 		now := budget.clock.Now()
 		bucket.mu.Lock()
@@ -1049,13 +1050,13 @@ func (bucket *tokenBucket) takeChunk(ctx context.Context, amount uint64, budget 
 		}
 		if bucket.tokens >= float64(amount) {
 			bucket.tokens -= float64(amount)
-			bucket.consumed.Add(amount)
+			bucket.consumed += amount
 			bucket.mu.Unlock()
 			return amount, nil
 		}
 		missing := float64(amount) - bucket.tokens
 		delay := pacingDelay(missing, effectiveRate)
-		bucket.throttle.Add(1)
+		bucket.throttle++
 		bucket.mu.Unlock()
 		started := budget.clock.Now()
 		timer := budget.clock.NewTimer(delay)
@@ -1084,10 +1085,7 @@ func (bucket *tokenBucket) takeChunk(ctx context.Context, amount uint64, budget 
 }
 
 func (bucket *tokenBucket) currentBurst() uint64 {
-	bucket.mu.Lock()
-	burst := scaledBurst(bucket.burst, bucket.scale)
-	bucket.mu.Unlock()
-	return burst
+	return scaledBurst(bucket.burst, bucket.scaleAtom.Load())
 }
 
 func (bucket *tokenBucket) takePart(ctx context.Context, amount uint64, budget *Budget, waitPressure bool) (uint64, error) {
@@ -1100,10 +1098,8 @@ func (bucket *tokenBucket) takePart(ctx context.Context, amount uint64, budget *
 				return 0, err
 			}
 		}
-		select {
-		case <-budget.closed:
+		if budget.closedFlag.Load() {
 			return 0, ErrClosed
-		default:
 		}
 		now := budget.clock.Now()
 		bucket.mu.Lock()
@@ -1114,13 +1110,13 @@ func (bucket *tokenBucket) takePart(ctx context.Context, amount uint64, budget *
 		}
 		if bucket.tokens >= float64(amount) {
 			bucket.tokens -= float64(amount)
-			bucket.consumed.Add(amount)
+			bucket.consumed += amount
 			bucket.mu.Unlock()
 			return amount, nil
 		}
 		missing := float64(amount) - bucket.tokens
 		delay := pacingDelay(missing, effectiveRate)
-		bucket.throttle.Add(1)
+		bucket.throttle++
 		bucket.mu.Unlock()
 		started := budget.clock.Now()
 		timer := budget.clock.NewTimer(delay)
@@ -1162,8 +1158,8 @@ func (bucket *tokenBucket) metrics(now time.Time) ResourceMetrics {
 	effectiveRate := scaledRate(bucket.rate, bucket.scale)
 	bucket.refillLocked(now, effectiveRate)
 	result := ResourceMetrics{
-		ConsumedBytes:      bucket.consumed.Load(),
-		ThrottleEvents:     bucket.throttle.Load(),
+		ConsumedBytes:      bucket.consumed,
+		ThrottleEvents:     bucket.throttle,
 		ThrottledBytes:     bucket.throttled.Load(),
 		ThrottledNanos:     bucket.waitNanos.Load(),
 		AvailableBytes:     uint64(maxFloat(bucket.tokens)),

@@ -1,6 +1,6 @@
 package txnclock
 
-import "strings"
+import "unsafe"
 
 // ExternalHistory is bounded first-committer-wins history whose revisions are
 // assigned by an external database-global sequencer. One history belongs to one
@@ -8,7 +8,8 @@ import "strings"
 //
 // LastWrite supports coarse table dependencies. Floor marks exact point
 // dependencies begun before a bounded-history reset as conflicting. Writes owns
-// every retained key and therefore never pins a caller's transaction arena.
+// every retained key (via immutable per-batch byte slabs) and therefore never
+// pins a caller's transaction arena.
 type ExternalHistory struct {
 	LastWrite uint64
 	Floor     uint64
@@ -61,10 +62,10 @@ func (h *ExternalHistory) recordAt(
 		h.Floor = 0
 	}
 
-	newKeys := countNewExternalKeys(h.Writes, keys, unique)
+	newKeys, newBytes := countNewExternalKeys(h.Writes, keys, unique)
 	if len(h.Writes)+newKeys > HistoryKeys {
 		h.prune(oldest)
-		newKeys = countNewExternalKeys(h.Writes, keys, unique)
+		newKeys, newBytes = countNewExternalKeys(h.Writes, keys, unique)
 		if len(h.Writes)+newKeys > HistoryKeys {
 			h.Floor = revision
 			h.Writes = nil
@@ -74,20 +75,36 @@ func (h *ExternalHistory) recordAt(
 	if h.Writes == nil {
 		h.Writes = make(map[string]uint64, newKeys)
 	}
+	// Copy all new keys into one immutable byte slab instead of calling
+	// strings.Clone per key (eliminates up to 4,096 heap allocations per batch).
+	var slab []byte
+	if newBytes > 0 {
+		slab = make([]byte, newBytes)
+	}
+	off := 0
 	for _, key := range keys {
 		if _, exists := h.Writes[key]; exists {
 			h.Writes[key] = revision
 			continue
 		}
-		h.Writes[strings.Clone(key)] = revision
+		if len(key) == 0 {
+			h.Writes[""] = revision
+			continue
+		}
+		copy(slab[off:], key)
+		cloned := unsafe.String(&slab[off], len(key))
+		off += len(key)
+		h.Writes[cloned] = revision
 	}
 }
 
 func (h *ExternalHistory) prune(oldest uint64) {
 	remaining := 0
-	for _, revision := range h.Writes {
+	totalBytes := 0
+	for key, revision := range h.Writes {
 		if revision > oldest {
 			remaining++
+			totalBytes += len(key)
 		}
 	}
 	if remaining == len(h.Writes) {
@@ -98,10 +115,23 @@ func (h *ExternalHistory) prune(oldest uint64) {
 		return
 	}
 	writes := make(map[string]uint64, remaining)
+	var slab []byte
+	if totalBytes > 0 {
+		slab = make([]byte, totalBytes)
+	}
+	off := 0
 	for key, revision := range h.Writes {
-		if revision > oldest {
-			writes[key] = revision
+		if revision <= oldest {
+			continue
 		}
+		if len(key) == 0 {
+			writes[""] = revision
+			continue
+		}
+		copy(slab[off:], key)
+		cloned := unsafe.String(&slab[off], len(key))
+		off += len(key)
+		writes[cloned] = revision
 	}
 	h.Writes = writes
 }
@@ -110,8 +140,22 @@ func countNewExternalKeys(
 	writes map[string]uint64,
 	keys []string,
 	unique bool,
-) int {
-	count := 0
+) (count, totalBytes int) {
+	if !unique && len(keys) > 16 {
+		seen := make(map[string]struct{}, len(keys))
+		for _, key := range keys {
+			if _, exists := writes[key]; exists {
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			count++
+			totalBytes += len(key)
+		}
+		return count, totalBytes
+	}
 	for i, key := range keys {
 		if _, exists := writes[key]; exists {
 			continue
@@ -129,6 +173,7 @@ func countNewExternalKeys(
 			}
 		}
 		count++
+		totalBytes += len(key)
 	}
-	return count
+	return count, totalBytes
 }

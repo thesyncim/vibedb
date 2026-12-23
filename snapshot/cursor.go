@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
@@ -26,6 +27,7 @@ type Cursor struct {
 	step          sync.Mutex
 	mu            sync.Mutex // published position and waiting readers only
 	pos           Position
+	posSnap       atomic.Pointer[Position]
 	private       bool // a promotion mirror may have skipped an applied prefix
 	stopped       bool
 	cancel        context.CancelFunc
@@ -156,9 +158,10 @@ func (c *Cursor) rebase(ctx context.Context, applied Position) error {
 
 // Position returns the last successfully synced cut. An idle Next leaves it unchanged.
 func (c *Cursor) Position() Position {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.pos
+	if p := c.posSnap.Load(); p != nil {
+		return *p
+	}
+	return Position{}
 }
 
 // Next persists a single commit, or a fresh atomic cut when the journal has
@@ -503,6 +506,8 @@ func (c *Cursor) publish(stop bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.pos = c.log.pos
+	snap := c.pos
+	c.posSnap.Store(&snap)
 	c.stopped = c.stopped || stop
 	for wake := range c.watchers {
 		select {

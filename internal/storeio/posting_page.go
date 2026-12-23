@@ -161,10 +161,20 @@ func EncodePostingPage(dst []byte, header PostingPageHeader, segments []PostingS
 			if entry.Bits&(entry.Bits-1) == 0 {
 				slot := uint64(bits.TrailingZeros64(entry.Bits))
 				token := uint64(delta)<<7 | slot<<1
-				position += binary.PutUvarint(payload[position:], token)
+				if token < 0x80 {
+					payload[position] = byte(token)
+					position++
+				} else {
+					position += binary.PutUvarint(payload[position:], token)
+				}
 			} else {
 				token := uint64(delta)<<1 | 1
-				position += binary.PutUvarint(payload[position:], token)
+				if token < 0x80 {
+					payload[position] = byte(token)
+					position++
+				} else {
+					position += binary.PutUvarint(payload[position:], token)
+				}
 				binary.LittleEndian.PutUint64(payload[position:position+8], entry.Bits)
 				position += 8
 			}
@@ -472,18 +482,32 @@ func decodePostingSegment(payload []byte, rank, dataStart int) (PostingSegmentHe
 func postingEntryEncodedSize(delta uint32, mask uint64) int {
 	if mask&(mask-1) == 0 {
 		slot := uint64(bits.TrailingZeros64(mask))
-		return postingUvarintLen(uint64(delta)<<7 | slot<<1)
+		token := uint64(delta)<<7 | slot<<1
+		if token < 0x80 {
+			return 1
+		}
+		return postingUvarintLen(token)
 	}
-	return postingUvarintLen(uint64(delta)<<1|1) + 8
+	token := uint64(delta)<<1 | 1
+	if token < 0x80 {
+		return 9
+	}
+	return postingUvarintLen(token) + 8
 }
 
 func decodePostingEntry(src []byte, position int, previous uint32, first bool) (PostingEntry, int, bool) {
 	if position < 0 || position >= len(src) {
 		return PostingEntry{}, position, false
 	}
-	token, n := binary.Uvarint(src[position:])
-	if n <= 0 || n != postingUvarintLen(token) {
-		return PostingEntry{}, position, false
+	var token uint64
+	var n int
+	if b := src[position]; b < 0x80 {
+		token, n = uint64(b), 1
+	} else {
+		token, n = binary.Uvarint(src[position:])
+		if n <= 0 || n != postingUvarintLen(token) {
+			return PostingEntry{}, position, false
+		}
 	}
 	position += n
 	var delta uint64

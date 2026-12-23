@@ -160,11 +160,18 @@ func AppendDate(dst []byte, d Date) []byte {
 	case DateNegInfinity:
 		return append(dst, "-infinity"...)
 	}
-	dst = append4(dst, d.Year)
-	dst = append(dst, '-')
-	dst = append2(dst, d.Month)
-	dst = append(dst, '-')
-	return append2(dst, d.Day)
+	var buf [10]byte
+	buf[0] = byte('0' + d.Year/1000%10)
+	buf[1] = byte('0' + d.Year/100%10)
+	buf[2] = byte('0' + d.Year/10%10)
+	buf[3] = byte('0' + d.Year%10)
+	buf[4] = '-'
+	buf[5] = byte('0' + d.Month/10%10)
+	buf[6] = byte('0' + d.Month%10)
+	buf[7] = '-'
+	buf[8] = byte('0' + d.Day/10%10)
+	buf[9] = byte('0' + d.Day%10)
+	return append(dst, buf[:]...)
 }
 
 // ParseTime parses PostgreSQL TIME (withZone false) or TIME WITH TIME ZONE
@@ -255,11 +262,99 @@ func AppendZone(dst []byte, zone int) []byte {
 // PostgreSQL's ParseDateTime/DecodeDateTime do for the date and time types.
 // preferTime selects how an undelimited 4- or 6-digit number reads: HHMM[SS]
 // for the time types, YYMMDD for date.
+func parse2Digits(s string) int {
+	a, b := s[0]-'0', s[1]-'0'
+	if a > 9 || b > 9 {
+		return -1
+	}
+	return int(a)*10 + int(b)
+}
+
+func parse4Digits(s string) int {
+	a, b, c, d := s[0]-'0', s[1]-'0', s[2]-'0', s[3]-'0'
+	if a > 9 || b > 9 || c > 9 || d > 9 {
+		return -1
+	}
+	return int(a)*1000 + int(b)*100 + int(c)*10 + int(d)
+}
+
+func decodeISOFast(s string) (dateTime, bool) {
+	var dt dateTime
+	if len(s) < 10 || s[4] != '-' || s[7] != '-' {
+		return dt, false
+	}
+	y, m, d := parse4Digits(s[:4]), parse2Digits(s[5:7]), parse2Digits(s[8:10])
+	if y < 0 || m < 0 || d < 0 {
+		return dt, false
+	}
+	dt.hasDate, dt.year, dt.month, dt.day, dt.yearDigits = true, y, m, d, 4
+	if len(s) == 10 {
+		return dt, true
+	}
+	if len(s) < 19 || (s[10] != ' ' && s[10] != 'T' && s[10] != 't') || s[13] != ':' || s[16] != ':' {
+		return dt, false
+	}
+	hh, mm, ss := parse2Digits(s[11:13]), parse2Digits(s[14:16]), parse2Digits(s[17:19])
+	if hh < 0 || mm < 0 || ss < 0 {
+		return dt, false
+	}
+	rest := s[19:]
+	var frac int64
+	if len(rest) > 0 && rest[0] == '.' {
+		i := 1
+		fracDigits := 0
+		roundUp := false
+		for i < len(rest) && isDigit(rest[i]) {
+			if fracDigits < 6 {
+				frac = frac*10 + int64(rest[i]-'0')
+				fracDigits++
+			} else if fracDigits == 6 {
+				roundUp = rest[i] >= '5'
+				fracDigits++
+			}
+			i++
+		}
+		if i == 1 {
+			return dt, false
+		}
+		for fracDigits < 6 {
+			frac *= 10
+			fracDigits++
+		}
+		if roundUp {
+			frac++
+		}
+		rest = rest[i:]
+	}
+	if err := dt.setClock(hh, mm, ss, frac, true); err != nil {
+		return dt, false
+	}
+	if rest == "" {
+		return dt, true
+	}
+	if len(rest) == 1 && (rest[0] == 'Z' || rest[0] == 'z') {
+		dt.hasZone = true
+		return dt, true
+	}
+	if rest[0] != '+' && rest[0] != '-' {
+		return dt, false
+	}
+	z, err := parseZoneOffset(rest)
+	if err != nil {
+		return dt, false
+	}
+	dt.hasZone, dt.zone = true, z
+	return dt, true
+}
+
 func decodeDateTime(text string, preferTime bool) (dateTime, error) {
 	var dt dateTime
 	s := trimSpace(text)
 	if s == "" {
 		return dt, ErrDateTimeSyntax
+	}
+	if fast, ok := decodeISOFast(s); ok {
+		return fast, nil
 	}
 	switch {
 	case equalFoldASCII(s, "infinity"), equalFoldASCII(s, "+infinity"):
@@ -721,18 +816,68 @@ func parseZoneOffset(s string) (int, error) {
 	return z, nil
 }
 
-var monthNames = [...]string{"january", "february", "march", "april", "may", "june",
-	"july", "august", "september", "october", "november", "december"}
-
 // monthNumber recognizes a full month name, its three-letter abbreviation,
 // or "sept", as PostgreSQL's datetktbl does.
 func monthNumber(s string) int {
-	if equalFoldASCII(s, "sept") {
-		return 9
+	if len(s) < 3 {
+		return 0
 	}
-	for i, name := range monthNames {
-		if len(s) == 3 && equalFoldASCII(s, name[:3]) || equalFoldASCII(s, name) {
-			return i + 1
+	switch s[0] | 0x20 {
+	case 'j':
+		if len(s) == 3 {
+			if equalFoldASCII(s, "jan") {
+				return 1
+			}
+			if equalFoldASCII(s, "jun") {
+				return 6
+			}
+			if equalFoldASCII(s, "jul") {
+				return 7
+			}
+			return 0
+		}
+		if equalFoldASCII(s, "january") {
+			return 1
+		}
+		if equalFoldASCII(s, "june") {
+			return 6
+		}
+		if equalFoldASCII(s, "july") {
+			return 7
+		}
+	case 'f':
+		if (len(s) == 3 && equalFoldASCII(s, "feb")) || equalFoldASCII(s, "february") {
+			return 2
+		}
+	case 'm':
+		if (len(s) == 3 && equalFoldASCII(s, "mar")) || equalFoldASCII(s, "march") {
+			return 3
+		}
+		if (len(s) == 3 && equalFoldASCII(s, "may")) || equalFoldASCII(s, "may") {
+			return 5
+		}
+	case 'a':
+		if (len(s) == 3 && equalFoldASCII(s, "apr")) || equalFoldASCII(s, "april") {
+			return 4
+		}
+		if (len(s) == 3 && equalFoldASCII(s, "aug")) || equalFoldASCII(s, "august") {
+			return 8
+		}
+	case 's':
+		if (len(s) == 3 && equalFoldASCII(s, "sep")) || equalFoldASCII(s, "sept") || equalFoldASCII(s, "september") {
+			return 9
+		}
+	case 'o':
+		if (len(s) == 3 && equalFoldASCII(s, "oct")) || equalFoldASCII(s, "october") {
+			return 10
+		}
+	case 'n':
+		if (len(s) == 3 && equalFoldASCII(s, "nov")) || equalFoldASCII(s, "november") {
+			return 11
+		}
+	case 'd':
+		if (len(s) == 3 && equalFoldASCII(s, "dec")) || equalFoldASCII(s, "december") {
+			return 12
 		}
 	}
 	return 0

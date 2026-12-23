@@ -235,20 +235,20 @@ func AdmissionGeneration(ctx context.Context) (uint64, bool) {
 	return generation, ok && generation != 0
 }
 
+type serverSnap struct {
+	tls            *rafttransport.PeerTLS
+	authorizer     *NodeAuthorizer
+	peerAuthorizer func(rafttransport.PeerConnection) bool
+	generation     uint64
+}
+
 // Server is a rotation-safe TLS capability. Rotate publishes credentials and
 // authorization together and closes every stream from the retired generation.
 type Server struct {
-	mu         sync.Mutex
-	tls        *rafttransport.PeerTLS
-	class      rafttransport.TrafficClass
-	authorizer *NodeAuthorizer
-	// peerAuthorizer is an optional second, certificate-bound admission gate.
-	// NodeAuthorizer remains the coarse bounded TLS roster; this callback can
-	// compare the verified leaf key and lifecycle against a live committed
-	// directory without putting protocol fields into TLS policy.
-	peerAuthorizer func(rafttransport.PeerConnection) bool
-	generation     uint64
-	active         map[*trackedConnection]struct{}
+	class  rafttransport.TrafficClass
+	snap   atomic.Pointer[serverSnap]
+	mu     sync.Mutex
+	active map[*trackedConnection]struct{}
 
 	authenticated atomic.Uint64
 	authRejected  atomic.Uint64
@@ -282,17 +282,25 @@ func newServer(profile *rafttransport.PeerTLS, class rafttransport.TrafficClass,
 	if _, err := profile.ServerConfig(class); err != nil {
 		return nil, errors.Join(ErrInvalidProfile, err)
 	}
-	return &Server{tls: profile, class: class, authorizer: authorizer, peerAuthorizer: authorize, generation: 1,
-		active: make(map[*trackedConnection]struct{})}, nil
+	server := &Server{
+		class:  class,
+		active: make(map[*trackedConnection]struct{}),
+	}
+	server.snap.Store(&serverSnap{
+		tls:            profile,
+		authorizer:     authorizer,
+		peerAuthorizer: authorize,
+		generation:     1,
+	})
+	return server, nil
 }
 
 func (server *Server) snapshot() (*rafttransport.PeerTLS, *NodeAuthorizer, uint64, error) {
 	if server == nil {
 		return nil, nil, 0, ErrInvalidProfile
 	}
-	server.mu.Lock()
-	defer server.mu.Unlock()
-	return server.tls, server.authorizer, server.generation, nil
+	s := server.snap.Load()
+	return s.tls, s.authorizer, s.generation, nil
 }
 
 // BindPeerAuthorizer installs the live certificate-binding fence used by a
@@ -304,7 +312,13 @@ func (server *Server) BindPeerAuthorizer(authorize func(rafttransport.PeerConnec
 		return ErrInvalidProfile
 	}
 	server.mu.Lock()
-	server.peerAuthorizer = authorize
+	cur := server.snap.Load()
+	server.snap.Store(&serverSnap{
+		tls:            cur.tls,
+		authorizer:     cur.authorizer,
+		peerAuthorizer: authorize,
+		generation:     cur.generation,
+	})
 	server.mu.Unlock()
 	return nil
 }
@@ -314,13 +328,11 @@ func (server *Server) admit(connection rafttransport.PeerConnection, authorizer 
 		authorizer != nil && !authorizer.allows(connection.PeerIdentity()) {
 		return nil, ErrUnauthorized
 	}
-	server.mu.Lock()
-	if generation != server.generation || authorizer != server.authorizer {
-		server.mu.Unlock()
+	s := server.snap.Load()
+	if generation != s.generation || authorizer != s.authorizer {
 		return nil, ErrUnauthorized
 	}
-	peerAuthorizer := server.peerAuthorizer
-	server.mu.Unlock()
+	peerAuthorizer := s.peerAuthorizer
 	if authorizer == nil && peerAuthorizer == nil || peerAuthorizer != nil && !peerAuthorizer(connection) {
 		return nil, ErrUnauthorized
 	}
@@ -329,7 +341,8 @@ func (server *Server) admit(connection rafttransport.PeerConnection, authorizer 
 	defer server.mu.Unlock()
 	// A directory publication or credential rotation can race the callback;
 	// never retain a stream admitted under the old generation.
-	if generation != server.generation || authorizer != server.authorizer {
+	cur := server.snap.Load()
+	if generation != cur.generation || authorizer != cur.authorizer {
 		return nil, ErrUnauthorized
 	}
 	server.active[tracked] = struct{}{}
@@ -354,12 +367,17 @@ func (server *Server) Rotate(profile *rafttransport.PeerTLS, authorizer *NodeAut
 		return errors.Join(ErrInvalidProfile, err)
 	}
 	server.mu.Lock()
-	if profile.LocalIdentity() != server.tls.LocalIdentity() {
+	cur := server.snap.Load()
+	if profile.LocalIdentity() != cur.tls.LocalIdentity() {
 		server.mu.Unlock()
 		return ErrInvalidProfile
 	}
-	server.tls, server.authorizer = profile, authorizer
-	server.generation++
+	server.snap.Store(&serverSnap{
+		tls:            profile,
+		authorizer:     authorizer,
+		peerAuthorizer: cur.peerAuthorizer,
+		generation:     cur.generation + 1,
+	})
 	retired := make([]*trackedConnection, 0, len(server.active))
 	for connection := range server.active {
 		retired = append(retired, connection)
@@ -376,8 +394,9 @@ func (server *Server) Stats() Stats {
 	if server == nil {
 		return Stats{}
 	}
+	generation := server.snap.Load().generation
 	server.mu.Lock()
-	generation, active := server.generation, len(server.active)
+	active := len(server.active)
 	server.mu.Unlock()
 	return Stats{Authenticated: server.authenticated.Load(),
 		AuthenticationRejected: server.authRejected.Load(), Overloaded: server.overloaded.Load(),

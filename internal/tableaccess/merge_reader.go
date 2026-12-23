@@ -55,12 +55,12 @@ func (r *MergeReader) lends() bool {
 }
 
 func (r *MergeReader) Get(ctx context.Context, keys [][]byte, dst *RowBatch, found []bool) error {
-	defer func() { r.one[0] = nil }()
 	for i, key := range keys {
 		doc, present, shadowed := r.staged.Lookup(key)
 		if !shadowed {
 			r.one[0] = key
 			if err := r.base.Get(ctx, r.one[:], dst, r.found[:]); err != nil {
+				r.one[0] = nil
 				return err
 			}
 			found[i] = r.found[0]
@@ -77,6 +77,7 @@ func (r *MergeReader) Get(ctx context.Context, keys [][]byte, dst *RowBatch, fou
 			dst.Append(key, doc)
 		}
 	}
+	r.one[0] = nil
 	return nil
 }
 

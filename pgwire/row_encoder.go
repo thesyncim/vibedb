@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/query"
 )
 
@@ -118,6 +119,12 @@ type rowEncoder struct {
 	ahead   []encodedColumn
 	largest int  // the largest DataRow of this execution so far
 	last    bool // no run follows the loaded one
+
+	cw      *ColwireDataRowWriter
+	schema  []column
+	formats []int16
+	cwDec   *colwire.Decoder
+	cwFrom  int
 }
 
 type encodedColumn struct {
@@ -136,6 +143,10 @@ var wireOps = func() (ops [2][oidJSONB + 1]wireOp) {
 }()
 
 func (e *rowEncoder) reset(cols []column, formats []int16) {
+	e.schema = cols
+	e.formats = formats
+	e.cwDec = nil
+	e.cwFrom = 0
 	e.cols = slices.Grow(e.cols[:0], len(cols))[:len(cols)]
 	for i := range cols {
 		oid, format := cols[i].typ.oid, formatFor(formats, i)&1
@@ -148,10 +159,34 @@ func (e *rowEncoder) reset(cols []column, formats []int16) {
 	e.largest, e.last = 0, false
 }
 
+func (e *rowEncoder) beginColwire(dec *colwire.Decoder, skip int) error {
+	if e.cw == nil {
+		e.cw = new(ColwireDataRowWriter)
+	}
+	if err := e.cw.beginBatch(dec, e.schema, e.formats); err != nil {
+		return err
+	}
+	if skip > 0 {
+		var scratch [256]byte
+		if err := e.cw.skipTo(skip, scratch[:0]); err != nil {
+			return err
+		}
+	}
+	e.cwDec = dec
+	return nil
+}
+
 // release drops the borrowed run, so an idle session retains no result.
 func (e *rowEncoder) release() {
 	for i := range e.cols {
 		e.cols[i].cells = nil
+	}
+	e.schema = nil
+	e.formats = nil
+	e.cwDec = nil
+	e.cwFrom = 0
+	if e.cw != nil {
+		e.cw.Release()
 	}
 }
 
@@ -171,6 +206,10 @@ func (e *rowEncoder) load(rows *query.Cursor, n int) error {
 // as the largest so far would take dst past limit, but always appends a row to
 // an empty dst. On an error dst ends with the last whole row.
 func (e *rowEncoder) appendRows(dst []byte, from, to, limit int) ([]byte, int, error) {
+	if e.cwDec != nil {
+		dst, next, err := e.cw.appendPlannedRange(dst, e.cwFrom+from, e.cwFrom+to, limit, &e.largest)
+		return dst, next - e.cwFrom, err
+	}
 	for row := from; row < to; row++ {
 		start := len(dst)
 		next := start + e.largest + encodeSlack
@@ -200,10 +239,17 @@ const encodeSlack = 32
 // row of rest would end in, so that a result is refused before its first row
 // leaves. scratch may be overwritten past its length.
 func (e *rowEncoder) verify(from, to int, rest query.Cursor, scratch []byte) error {
+	if e.cwDec != nil {
+		return e.cw.verifyPlannedRange(e.cwFrom+from, e.cwFrom+to)
+	}
 	scratch = scratch[len(scratch):]
 	check := rowEncoder{cols: append(e.ahead[:0], e.cols...)}
 	e.ahead = check.cols
-	defer check.release()
+	defer func() {
+		for i := range check.cols {
+			check.cols[i].cells = nil
+		}
+	}()
 	for {
 		if from < to && !check.admits(from, to) {
 			for row := from; row < to; row++ {
@@ -222,6 +268,19 @@ func (e *rowEncoder) verify(from, to int, rest query.Cursor, scratch []byte) err
 		}
 		from, to = 0, n
 	}
+}
+
+func (e *rowEncoder) verifyRange(from, to int, scratch []byte) error {
+	scratch = scratch[len(scratch):]
+	if from < to && !e.admits(from, to) {
+		for row := from; row < to; row++ {
+			var err error
+			if scratch, err = e.appendRow(scratch[:0], row); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (e *rowEncoder) appendRow(dst []byte, row int) ([]byte, error) {

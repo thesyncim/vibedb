@@ -99,6 +99,8 @@ type reader struct {
 	buf []byte
 	// hdr holds the five header bytes of a tagged message.
 	hdr [5]byte
+	// pending is the byte length of the last zero-copy frame borrowed from br.
+	pending int
 	// received counts the bytes of every tagged message read, for the
 	// vibedb.max_bytes_per_second rate.
 	received int64
@@ -108,12 +110,41 @@ func newReader(r io.Reader, bufSize int) *reader {
 	return &reader{br: bufio.NewReaderSize(r, bufSize)}
 }
 
-// buffered reports how many bytes are already sitting in this reader's
+// discardPending releases any zero-copy frame previously borrowed from br.
+func (r *reader) discardPending() {
+	if r.pending != 0 {
+		_, _ = r.br.Discard(r.pending)
+		r.pending = 0
+	}
+}
+
+// buffered reports how many unread bytes are already sitting in this reader's
 // buffer, with no I/O. It costs nothing and never blocks — unlike a byte
 // count on the underlying kernel socket, which needs a syscall this reader
 // otherwise never makes.
 func (r *reader) buffered() int {
-	return r.br.Buffered()
+	return r.br.Buffered() - r.pending
+}
+
+// hasCompleteMessage reports whether a full framed frontend message is already
+// sitting unread in br without issuing any I/O.
+func (r *reader) hasCompleteMessage() bool {
+	if r == nil || r.br == nil {
+		return false
+	}
+	rem := r.br.Buffered() - r.pending
+	if rem < 5 {
+		return false
+	}
+	peek, err := r.br.Peek(r.pending + 5)
+	if err != nil || len(peek) < r.pending+5 {
+		return false
+	}
+	length := int32(binary.BigEndian.Uint32(peek[r.pending+1:]))
+	if length < 4 {
+		return false
+	}
+	return int64(length)+1 <= int64(rem)
 }
 
 // body returns storage of exactly size bytes to read a message into.
@@ -141,6 +172,32 @@ func (r *reader) body(size int) []byte {
 // integer to an allocation that does not pass through the bounds check above
 // it.
 func (r *reader) next(max int) (byte, []byte, error) {
+	r.discardPending()
+	// Fast path for pipelined or coalesced messages: borrow the complete frame
+	// straight out of bufio.Reader with zero copy and zero io.ReadFull calls.
+	if avail := r.br.Buffered(); avail >= 5 {
+		if hdr, err := r.br.Peek(5); err == nil {
+			length := int32(binary.BigEndian.Uint32(hdr[1:]))
+			if length < 4 {
+				return 0, nil, errBadLength
+			}
+			if int64(length)-4 > int64(max) {
+				return 0, nil, errMessageTooLarge
+			}
+			size := int(length) - 4
+			total := 5 + size
+			if total <= avail {
+				if frame, err := r.br.Peek(total); err == nil {
+					r.pending = total
+					r.received += int64(length) + 1
+					if size == 0 {
+						return frame[0], nil, nil
+					}
+					return frame[0], frame[5:total], nil
+				}
+			}
+		}
+	}
 	if _, err := io.ReadFull(r.br, r.hdr[:]); err != nil {
 		return 0, nil, err
 	}
@@ -170,6 +227,7 @@ func (r *reader) next(max int) (byte, []byte, error) {
 // a peer that has not authenticated and may never; [maxStartupPacket] is
 // PostgreSQL's own ceiling for the same reason.
 func (r *reader) startup() (int32, []byte, error) {
+	r.discardPending()
 	var head [4]byte
 	if _, err := io.ReadFull(r.br, head[:]); err != nil {
 		return 0, nil, err

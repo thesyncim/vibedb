@@ -3,6 +3,7 @@ package query
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"testing"
 
 	"github.com/thesyncim/vibejson/x/keyhash"
@@ -74,7 +75,7 @@ func TestFileGroupIndexBasicAndEdgeCases(t *testing.T) {
 	}
 
 	idx.release()
-	if idx.len() != 0 || idx.slots != nil || idx.gen != 0 || idx.limit != 0 {
+	if idx.len() != 0 || idx.ctrl != nil || idx.slots != nil || idx.groupMask != 0 || idx.limit != 0 {
 		t.Fatalf("release did not zero index: %+v", idx)
 	}
 }
@@ -123,69 +124,50 @@ func TestFileGroupIndexHashCollisionStress(t *testing.T) {
 	}
 }
 
-func TestFileGroupIndexGenerationWraparound(t *testing.T) {
+func TestFileGroupIndexResetAndMirrorTail(t *testing.T) {
+	assertMirror := func(t *testing.T, idx *fileGroupIndex) {
+		t.Helper()
+		n := len(idx.slots)
+		if len(idx.ctrl) != n+swissGroupWidth {
+			t.Fatalf("ctrl len = %d, want %d", len(idx.ctrl), n+swissGroupWidth)
+		}
+		for i := range swissGroupWidth {
+			if idx.ctrl[n+i] != idx.ctrl[i] {
+				t.Fatalf("mirror tail mismatch at %d: ctrl=%#x mirror=%#x", i, idx.ctrl[i], idx.ctrl[n+i])
+			}
+		}
+	}
+
 	var idx fileGroupIndex
-	groupsGen1 := []fileGroup{{key: "gen1-a"}, {key: "gen1-b"}}
-	for id, g := range groupsGen1 {
+	groups1 := []fileGroup{{key: "round1-a"}, {key: "round1-b"}}
+	for id, g := range groups1 {
 		idx.insertHash(keyhash.String(g.key), id)
 	}
-	if idx.gen != 1 {
-		t.Fatalf("initial gen = %d, want 1", idx.gen)
-	}
+	assertMirror(t, &idx)
 
-	// Advance generation to math.MaxUint32 without clearing the old gen=1 slots.
-	idx.count = 0
-	idx.gen = math.MaxUint32
-
-	groupsMax := []fileGroup{{key: "max-a"}, {key: "max-b"}}
-	for id, g := range groupsMax {
-		idx.insertHash(keyhash.String(g.key), id)
-	}
-	for id, g := range groupsMax {
-		if got, ok := idx.lookupString(g.key, groupsMax); !ok || got != id {
-			t.Fatalf("at gen=MaxUint32: lookup(%q) = (%d, %v), want (%d, true)", g.key, got, ok, id)
-		}
-	}
-
-	// Wraparound reset: gen overflows uint32 -> 0 -> clears slots and sets gen = 1.
+	// Reset clears ctrl to swissCtrlEmpty, preserves capacity, and double reset is a no-op.
+	capBefore := len(idx.slots)
 	idx.reset()
-	if idx.gen != 1 {
-		t.Fatalf("gen after wraparound reset = %d, want 1", idx.gen)
+	idx.reset()
+	if idx.len() != 0 || len(idx.slots) != capBefore {
+		t.Fatalf("reset state: len=%d slots=%d, want 0/%d", idx.len(), len(idx.slots), capBefore)
 	}
-	if idx.len() != 0 {
-		t.Fatalf("len after wraparound reset = %d, want 0", idx.len())
-	}
-	// Neither the old gen=1 entries nor the gen=MaxUint32 entries may resurrect!
-	for i, s := range idx.slots {
-		if s.gen != 0 {
-			t.Fatalf("slot %d retained stale gen=%d after wraparound clear", i, s.gen)
+	assertMirror(t, &idx)
+	for i, c := range idx.ctrl {
+		if c != swissCtrlEmpty {
+			t.Fatalf("ctrl[%d] = %#x after reset, want %#x", i, c, swissCtrlEmpty)
 		}
 	}
-	for _, g := range groupsGen1 {
-		if _, ok := idx.lookupString(g.key, groupsGen1); ok {
-			t.Fatalf("stale gen=1 key %q resurrected after wraparound", g.key)
-		}
-	}
-	for _, g := range groupsMax {
-		if _, ok := idx.lookupString(g.key, groupsMax); ok {
-			t.Fatalf("stale gen=MaxUint32 key %q visible after wraparound", g.key)
+	for _, g := range groups1 {
+		if _, ok := idx.lookupString(g.key, groups1); ok {
+			t.Fatalf("stale key %q resurrected after reset", g.key)
 		}
 	}
 
-	// Fresh inserts after wraparound must work normally.
-	fresh := []fileGroup{{key: "post-wrap"}}
-	idx.insertHash(keyhash.String(fresh[0].key), 0)
-	if got, ok := idx.lookupString("post-wrap", fresh); !ok || got != 0 {
-		t.Fatalf("post-wrap lookup = (%d, %v), want (0, true)", got, ok)
-	}
-
-	// Growing directly from gen=MaxUint32 must discard stale gen=1 slots and
-	// preserve every live gen=MaxUint32 entry rehashed at gen=1.
-	idx.count = 0
-	idx.gen = math.MaxUint32
+	// Growing directly after reset preserves only live entries and maintains the mirror tail.
 	growGroups := make([]fileGroup, fileGroupIndexInitCap+10)
 	for i := range growGroups {
-		growGroups[i] = fileGroup{key: fmt.Sprintf("max-grow-%03d", i)}
+		growGroups[i] = fileGroup{key: fmt.Sprintf("grow-%03d", i)}
 		h := keyhash.String(growGroups[i].key)
 		_, pos, ok := idx.lookupStringSlot(growGroups[i].key, h, growGroups[:i])
 		if ok {
@@ -193,11 +175,9 @@ func TestFileGroupIndexGenerationWraparound(t *testing.T) {
 		}
 		idx.insertAt(pos, h, i)
 	}
-	if idx.gen != 1 {
-		t.Fatalf("gen after grow from MaxUint32 = %d, want 1", idx.gen)
-	}
+	assertMirror(t, &idx)
 	if idx.len() != len(growGroups) {
-		t.Fatalf("len after grow from MaxUint32 = %d, want %d", idx.len(), len(growGroups))
+		t.Fatalf("len after grow = %d, want %d", idx.len(), len(growGroups))
 	}
 	for i, g := range growGroups {
 		if got, ok := idx.lookupString(g.key, growGroups); !ok || got != i {
@@ -222,8 +202,11 @@ func TestFileGroupIndexGrowthAndRehash(t *testing.T) {
 		if n == 0 || (n&(n-1)) != 0 {
 			t.Fatalf("slots len %d is not a power of two", n)
 		}
-		if uint64(idx.len())*10 > uint64(n)*7 {
-			t.Fatalf("load factor exceeded 70%%: count=%d slots=%d", idx.len(), n)
+		if len(idx.ctrl) != n+swissGroupWidth {
+			t.Fatalf("ctrl len = %d, want %d", len(idx.ctrl), n+swissGroupWidth)
+		}
+		if uint64(idx.len())*swissMaxLoadDen > uint64(n)*swissMaxLoadNum {
+			t.Fatalf("load factor exceeded 87.5%%: count=%d slots=%d", idx.len(), n)
 		}
 	}
 	for i, g := range groups {
@@ -238,7 +221,7 @@ func TestFileGroupIndexGrowthAndRehash(t *testing.T) {
 	}
 
 	// Reset, insert a smaller set, then grow past the old capacity and verify
-	// stale entries from the previous generation were not carried into newSlots.
+	// stale entries from the previous round were not carried into newSlots.
 	idx.reset()
 	const second = 12_000
 	groups2 := make([]fileGroup, second)
@@ -250,8 +233,8 @@ func TestFileGroupIndexGrowthAndRehash(t *testing.T) {
 		t.Fatalf("round2 len = %d, want %d", idx.len(), second)
 	}
 	live := 0
-	for _, s := range idx.slots {
-		if s.gen == idx.gen {
+	for i := range idx.slots {
+		if idx.ctrl[i] != swissCtrlEmpty {
 			live++
 		}
 	}
@@ -302,6 +285,32 @@ func TestFileGroupIndexWarmZeroAlloc(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("warm fileGroupIndex operations allocated %.1f allocs/run, want 0", allocs)
+	}
+}
+
+func TestFileGroupIndexScaleAndGC(t *testing.T) {
+	const n = 200_000
+	var idx fileGroupIndex
+	groups := make([]fileGroup, n)
+	for i := range n {
+		k := fmt.Sprintf("tenant-%07d-group", i)
+		groups[i] = fileGroup{key: k}
+		idx.insertHash(keyhash.String(k), i)
+	}
+	bpg := float64(idx.retainedBytes()) / float64(n)
+	if bpg > 12.0 {
+		t.Fatalf("expected <=12 B/group at n=%d, got %.2f (slots=%d ctrl=%d)", n, bpg, len(idx.slots), len(idx.ctrl))
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	pauseNS := after.PauseNs[(after.NumGC+255)%256]
+	t.Logf("n=%d slots=%d retained=%d B (%.2f B/group) gc_pause=%d us",
+		n, len(idx.slots), idx.retainedBytes(), bpg, pauseNS/1000)
+	// Keep idx alive across GC measurement.
+	if idx.len() != n {
+		t.Fatalf("len = %d, want %d", idx.len(), n)
 	}
 }
 

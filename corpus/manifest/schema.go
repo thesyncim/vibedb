@@ -861,16 +861,48 @@ func hasControlChar(s string) bool {
 	return false
 }
 
+func toLowerASCIIByte(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c | 0x20
+	}
+	return c
+}
+
+func eqFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		if toLowerASCIIByte(a[i]) != toLowerASCIIByte(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasPrefixFoldASCII(s, prefix string) bool {
+	if len(s) < len(prefix) {
+		return false
+	}
+	return eqFoldASCII(s[:len(prefix)], prefix)
+}
+
+func hasSuffixFoldASCII(s, suffix string) bool {
+	if len(s) < len(suffix) {
+		return false
+	}
+	return eqFoldASCII(s[len(s)-len(suffix):], suffix)
+}
+
 func isReservedControlName(name string) bool {
-	upper := strings.ToUpper(name)
-	if upper == CurrentFilename || upper == strings.ToUpper(LockFilename) || upper == GenHWMFilename ||
-		upper == strings.ToUpper(StagingDirname) || upper == strings.ToUpper(PinsDirname) {
+	if eqFoldASCII(name, CurrentFilename) || eqFoldASCII(name, LockFilename) || eqFoldASCII(name, GenHWMFilename) ||
+		eqFoldASCII(name, StagingDirname) || eqFoldASCII(name, PinsDirname) {
 		return true
 	}
-	if strings.HasPrefix(upper, ManifestPrefix) {
+	if hasPrefixFoldASCII(name, ManifestPrefix) {
 		return true
 	}
-	if strings.HasSuffix(upper, ".TMP") {
+	if hasSuffixFoldASCII(name, ".tmp") {
 		return true
 	}
 	return false
@@ -881,11 +913,21 @@ func isWindowsReservedName(seg string) bool {
 	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
 		stem = stem[:dot]
 	}
-	switch strings.ToUpper(stem) {
-	case "CON", "PRN", "AUX", "NUL",
-		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
-		return true
+	switch len(stem) {
+	case 3:
+		b0, b1, b2 := toLowerASCIIByte(stem[0]), toLowerASCIIByte(stem[1]), toLowerASCIIByte(stem[2])
+		return (b0 == 'c' && b1 == 'o' && b2 == 'n') ||
+			(b0 == 'p' && b1 == 'r' && b2 == 'n') ||
+			(b0 == 'a' && b1 == 'u' && b2 == 'x') ||
+			(b0 == 'n' && b1 == 'u' && b2 == 'l')
+	case 4:
+		b3 := stem[3]
+		if b3 < '1' || b3 > '9' {
+			return false
+		}
+		b0, b1, b2 := toLowerASCIIByte(stem[0]), toLowerASCIIByte(stem[1]), toLowerASCIIByte(stem[2])
+		return (b0 == 'c' && b1 == 'o' && b2 == 'm') ||
+			(b0 == 'l' && b1 == 'p' && b2 == 't')
 	default:
 		return false
 	}

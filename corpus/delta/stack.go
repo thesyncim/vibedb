@@ -574,16 +574,19 @@ func buildStack(segs []*Segment, cfg openConfig) (*DeltaStack, error) {
 	}
 
 	// Verify GlobalOrdinal uniqueness across all live delta documents and
-	// disjointness against the merged base shadow mask.
+	// disjointness against the merged base shadow mask using a pointer-free slice.
 	if len(liveMap) > 0 {
-		liveGlobalOrds := make(map[uint32]struct{}, len(liveMap))
+		liveGlobalOrds := make([]uint32, 0, len(liveMap))
 		for _, ref := range liveMap {
-			if _, dup := liveGlobalOrds[ref.globalOrdinal]; dup {
-				return nil, fmt.Errorf("%w: duplicate live global ordinal %d across stacked deltas", ErrInvalidStack, ref.globalOrdinal)
-			}
-			liveGlobalOrds[ref.globalOrdinal] = struct{}{}
 			if st.isBaseShadowedUnpinned(ref.globalOrdinal) {
 				return nil, fmt.Errorf("%w: live delta global ordinal %d collides with shadowed base ordinal", ErrInvalidStack, ref.globalOrdinal)
+			}
+			liveGlobalOrds = append(liveGlobalOrds, ref.globalOrdinal)
+		}
+		slices.Sort(liveGlobalOrds)
+		for i := 1; i < len(liveGlobalOrds); i++ {
+			if liveGlobalOrds[i] == liveGlobalOrds[i-1] {
+				return nil, fmt.Errorf("%w: duplicate live global ordinal %d across stacked deltas", ErrInvalidStack, liveGlobalOrds[i])
 			}
 		}
 	}
