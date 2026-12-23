@@ -408,6 +408,74 @@ func (c *PrimaryGraphCursor) VisitCurrentLeafInlineUntil(
 	return c.VisitCurrentLeafInlineUntilDecoded(nil, limit, fn)
 }
 
+// VisitCurrentLeafInlineUntilFast is VisitCurrentLeafInlineUntilDecoded with
+// caller-owned pooled skeleton/dictOL side state kept outside
+// CompactPrimaryScanDecoder.
+func (c *PrimaryGraphCursor) VisitCurrentLeafInlineUntilFast(
+	decoder *CompactPrimaryScanDecoder,
+	fast *CompactPrimaryScanFast,
+	limit int,
+	fn func(key, value []byte) error,
+) ([]byte, PageRef, error) {
+	if c == nil || c.done || fn == nil {
+		return nil, PageRef{}, nil
+	}
+	if len(c.lower) != 0 || len(c.upper) != 0 || len(c.prefix) != 0 {
+		return nil, PageRef{}, fmt.Errorf(
+			"%w: bounded current-leaf drain", ErrInvalidWrite,
+		)
+	}
+	if fast != nil && !c.keysOnly && c.accumulate == nil && decoder != nil &&
+		len(c.leaf.overflow) == 0 && limit >= c.row && limit <= c.leaf.Len() {
+		buf, nextRow, handled, err := fast.drainLeaf(
+			decoder, c.spliceScratch, &c.leaf, c.leafBucket, c.row, limit, fn,
+		)
+		c.spliceScratch = buf
+		c.row = nextRow
+		if err != nil {
+			return nil, PageRef{}, err
+		}
+		if handled {
+			return nil, PageRef{}, nil
+		}
+	}
+	return c.visitCurrentLeafInlineUntil(decoder, limit, fn)
+}
+
+// VisitInlineFast is VisitInlineDecoded with caller-owned pooled
+// skeleton/dictOL side state kept outside CompactPrimaryScanDecoder.
+func (c *PrimaryGraphCursor) VisitInlineFast(
+	decoder *CompactPrimaryScanDecoder,
+	fast *CompactPrimaryScanFast,
+	fn func(key, value []byte) error,
+) ([]byte, PageRef, error) {
+	if c == nil || c.done || fn == nil {
+		return nil, PageRef{}, nil
+	}
+	if len(c.upper) != 0 || len(c.prefix) != 0 || fast == nil {
+		return c.VisitInlineDecoded(decoder, fn)
+	}
+	for {
+		key, ref, err := c.VisitCurrentLeafInlineUntilFast(
+			decoder, fast, c.leaf.Len(), fn,
+		)
+		if err != nil {
+			return nil, PageRef{}, err
+		}
+		if key != nil {
+			return key, ref, nil
+		}
+		c.drainedRows += uint64(c.leaf.Len())
+		if err := c.advanceLeaf(); err != nil {
+			c.Close()
+			return nil, PageRef{}, err
+		}
+		if c.done {
+			return nil, PageRef{}, nil
+		}
+	}
+}
+
 // VisitCurrentLeafInlineUntilDecoded is VisitCurrentLeafInlineUntil with
 // caller-owned sequential scalar state for repeated ordered scans.
 func (c *PrimaryGraphCursor) VisitCurrentLeafInlineUntilDecoded(

@@ -309,17 +309,23 @@ func (c *Table) capturePrimaryCurrentScanWriterHeld(
 	return view, primaryCurrentScanPin{lease: lease}, true, nil
 }
 
+type compactPrimaryScanBundle struct {
+	decoder storeio.CompactPrimaryScanDecoder
+	fast    storeio.CompactPrimaryScanFast
+}
+
 var compactPrimaryScanDecoderPool = sync.Pool{
-	New: func() any { return new(storeio.CompactPrimaryScanDecoder) },
+	New: func() any { return new(compactPrimaryScanBundle) },
 }
 
-func acquireCompactPrimaryScanDecoder() *storeio.CompactPrimaryScanDecoder {
-	return compactPrimaryScanDecoderPool.Get().(*storeio.CompactPrimaryScanDecoder)
+func acquireCompactPrimaryScanBundle() *compactPrimaryScanBundle {
+	return compactPrimaryScanDecoderPool.Get().(*compactPrimaryScanBundle)
 }
 
-func releaseCompactPrimaryScanDecoder(d *storeio.CompactPrimaryScanDecoder) {
-	d.ClearBorrowed()
-	compactPrimaryScanDecoderPool.Put(d)
+func releaseCompactPrimaryScanBundle(b *compactPrimaryScanBundle) {
+	b.fast.ClearBorrowed()
+	b.decoder.ClearBorrowed()
+	compactPrimaryScanDecoderPool.Put(b)
 }
 
 // rangeRawCurrentAt visits the captured cut in key order. A non-empty seek
@@ -345,8 +351,10 @@ func (c *Table) rangeRawCurrentAt(
 	}
 	bounds := c.primaryLeafBounds(state)
 	var cursor storeio.PrimaryGraphCursor
-	decoder := acquireCompactPrimaryScanDecoder()
-	defer releaseCompactPrimaryScanDecoder(decoder)
+	bundle := acquireCompactPrimaryScanBundle()
+	defer releaseCompactPrimaryScanBundle(bundle)
+	decoder := &bundle.decoder
+	fast := &bundle.fast
 	if err := storeio.InitPrimaryGraphCursorLeafAt(
 		&cursor, c.cache, state.root.PrimaryRoot,
 		catalogBounds, bounds, seek,
@@ -358,7 +366,7 @@ func (c *Table) rangeRawCurrentAt(
 	if view.generation == state.root.PrimaryRoot.Generation {
 		cursor.AdoptSpliceScratch(scratch)
 		for {
-			key, ref, err := cursor.VisitInlineDecoded(decoder, fn)
+			key, ref, err := cursor.VisitInlineFast(decoder, fast, fn)
 			scratch = cursor.ReleaseSpliceScratch()
 			if err != nil {
 				return scratch, fmt.Errorf("current rooted scan: %w", err)
@@ -403,9 +411,28 @@ func (c *Table) rangeRawCurrentAt(
 			break
 		}
 		head := captured.head(bucket)
-		overlayCount := 0
 		var err error
-		if head != 0 && overlay != nil {
+		if head == 0 {
+			// Clean leaf: zero overlay entries, drain the entire leaf directly.
+			scratch, err = c.visitRangeRawCurrentBaseUntilFast(
+				&cursor, decoder, fast, leaf.Len(), scratch, bounds, fn,
+			)
+			if err != nil {
+				return scratch, fmt.Errorf(
+					"current scan clean bucket=%d limit=%d: %w",
+					bucket, leaf.Len(), err,
+				)
+			}
+			visited += uint64(leaf.Len())
+			if err := cursor.NextLeaf(); err != nil {
+				return scratch, fmt.Errorf(
+					"current scan successor bucket=%d: %w", bucket, err,
+				)
+			}
+			continue
+		}
+		overlayCount := 0
+		if overlay != nil {
 			overlayCount, err = overlay.latestBucketRecordsFromHead(
 				&indexes, bucket, head,
 				state.root.PrimaryRoot.Generation,
@@ -497,8 +524,8 @@ func (c *Table) rangeRawCurrentAt(
 				)
 			}
 
-			scratch, err = c.visitRangeRawCurrentBaseUntil(
-				&cursor, decoder, rank, scratch, bounds, fn,
+			scratch, err = c.visitRangeRawCurrentBaseUntilFast(
+				&cursor, decoder, fast, rank, scratch, bounds, fn,
 			)
 			if err != nil {
 				return scratch, fmt.Errorf(
@@ -530,8 +557,8 @@ func (c *Table) rangeRawCurrentAt(
 				return scratch, err
 			}
 		}
-		scratch, err = c.visitRangeRawCurrentBaseUntil(
-			&cursor, decoder, leaf.Len(), scratch, bounds, fn,
+		scratch, err = c.visitRangeRawCurrentBaseUntilFast(
+			&cursor, decoder, fast, leaf.Len(), scratch, bounds, fn,
 		)
 		if err != nil {
 			return scratch, fmt.Errorf(
@@ -566,6 +593,44 @@ func (c *Table) rangeRawCurrentAt(
 // visitRangeRawCurrentBaseUntil drains one untouched base span, resolving any
 // overflow rows encountered before limit and then re-entering at the advanced
 // base rank. The cursor never retains scratch between calls.
+func (c *Table) visitRangeRawCurrentBaseUntilFast(
+	cursor *storeio.PrimaryGraphCursor,
+	decoder *storeio.CompactPrimaryScanDecoder,
+	fast *storeio.CompactPrimaryScanFast,
+	limit int,
+	scratch []byte,
+	bounds storeio.CommonPrimaryLeafBounds,
+	fn func(key, value []byte) error,
+) ([]byte, error) {
+	if cursor == nil || fn == nil {
+		return scratch, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	for {
+		cursor.AdoptSpliceScratch(scratch)
+		key, ref, err := cursor.VisitCurrentLeafInlineUntilFast(
+			decoder, fast, limit, fn,
+		)
+		scratch = cursor.ReleaseSpliceScratch()
+		if err != nil {
+			return scratch, err
+		}
+		if ref == (storeio.PageRef{}) {
+			return scratch, nil
+		}
+		keyBytes := len(key)
+		scratch = append(scratch[:0], key...)
+		scratch, err = c.appendPrimaryOverflowValue(
+			scratch, ref, bounds,
+		)
+		if err != nil {
+			return scratch, err
+		}
+		if err = fn(scratch[:keyBytes:keyBytes], scratch[keyBytes:]); err != nil {
+			return scratch, err
+		}
+	}
+}
+
 func (c *Table) visitRangeRawCurrentBaseUntil(
 	cursor *storeio.PrimaryGraphCursor,
 	decoder *storeio.CompactPrimaryScanDecoder,
