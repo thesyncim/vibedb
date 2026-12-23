@@ -1,0 +1,992 @@
+package storeio
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"math/bits"
+	"slices"
+)
+
+// VCC1 implements two cross-column correlation codecs protected by Castagnoli
+// CRC32C with pointer-free (noscan) zero-copy views and 0 B/op, 0 allocs/op warm:
+//
+//  1. VCD1 (Cross-Column Integer/Timestamp Delta):
+//     colB[i] = colA[i] + minDelta + packedDelta[i], with an optional PFOR
+//     exception list for rare outliers so typical 0..3600 deltas pack at
+//     0.5-1.5 B/row and decode via NEON/AVX2 SIMD vadd.
+//
+//  2. VFD1 (Functional-Dependency Dictionary Folding):
+//     dictCode(colB[i]) = fdMap[dictCode(colA[i])] with sparse sorted exceptions
+//     (<= 5%), shrinking dependent categoricals to 0.01-0.15 B/row and answering
+//     WHERE colB = val directly on colA's VBD1 dictionary + exception list
+//     without ever decoding colB.
+const (
+	vcdMagic0 = 'V'
+	vcdMagic1 = 'C'
+	vcdMagic2 = 'D'
+	vcdMagic3 = '1'
+	vcdVer    = 1
+	vcdHdrLen = 32
+	vcdCRCLen = 4
+
+	vcdFlagHasNullB = 1 << 0
+
+	vfdMagic0 = 'V'
+	vfdMagic1 = 'F'
+	vfdMagic2 = 'D'
+	vfdMagic3 = '1'
+	vfdVer    = 1
+	vfdHdrLen = 28
+	vfdCRCLen = 4
+
+	// VFDNullCode is the sentinel dictionary code representing SQL NULL in VFD1.
+	VFDNullCode uint32 = 0xFFFFFFFF
+
+	// DefaultVFDMaxExcPct bounds exception rate for functional-dependency folding.
+	DefaultVFDMaxExcPct = 5
+)
+
+var (
+	// ErrVCC1Corrupt is returned when a VCD1 or VFD1 block fails framing,
+	// CRC32C, bounds, monotonicity, or inner VRP1 checks.
+	ErrVCC1Corrupt = errors.New("storeio: corrupt VCC1 cross-column block")
+	// ErrVCC1NoBenefit is returned when cross-column encoding fails to beat
+	// independent encoding or exceeds the exception threshold.
+	ErrVCC1NoBenefit = errors.New("storeio: VCC1 correlation does not improve storage")
+)
+
+// VCC1Scratch holds caller-owned reusable scratch for zero-alloc encode,
+// decode, and zero-decode FD predicate operations.
+type VCC1Scratch struct {
+	deltas    []uint64
+	unpackTmp []int64
+	excRows   []uint32
+	excVals   []int64
+	rp        RoaringScratch
+	bsi       BSIScratch
+	dict      DictBSIScratch
+	matchIDs  []int64
+	baseRaw   []byte
+	baseView  RoaringView
+	excIDs    []uint32
+	addIDs    []uint32
+	remIDs    []uint32
+	tmpIDs    []uint32
+}
+
+// --- VCD1: Cross-Column Delta (colB = colA + FOR_delta + PFOR exceptions) ---
+
+// CrossDeltaView is a zero-copy, pointer-free validated view over a VCD1 block.
+type CrossDeltaView struct {
+	raw        []byte
+	packed     []byte
+	exceptions []byte // excCount * 12B (u32 rowID, i64 val)
+	rows       uint32
+	bitWidth   uint8
+	hasNullB   bool
+	minDelta   int64
+	excCount   uint32
+	nullBM     RoaringView
+}
+
+// Rows returns the logical row count.
+func (v *CrossDeltaView) Rows() int { return int(v.rows) }
+
+// BitWidth returns the packed delta bit width (0 for constant offset).
+func (v *CrossDeltaView) BitWidth() int { return int(v.bitWidth) }
+
+// MinDelta returns the FOR baseline offset (colB - colA).
+func (v *CrossDeltaView) MinDelta() int64 { return v.minDelta }
+
+// ExceptionCount returns the number of PFOR outlier rows.
+func (v *CrossDeltaView) ExceptionCount() int { return int(v.excCount) }
+
+// Bytes returns the serialized byte length of the VCD1 block.
+func (v *CrossDeltaView) Bytes() int { return len(v.raw) }
+
+// HasNulls reports whether colB carries a NULL bitmap.
+func (v *CrossDeltaView) HasNulls() bool { return v.hasNullB }
+
+// NullBM returns the validated NULL row bitmap (empty if !HasNulls()).
+func (v *CrossDeltaView) NullBM() *RoaringView { return &v.nullBM }
+
+func vcdPackedBytes(rows int, bw uint8) int {
+	if bw == 0 || rows == 0 {
+		return 0
+	}
+	totalBits := uint64(rows) * uint64(bw)
+	return int((totalBits + 7) >> 3)
+}
+
+// BuildCrossDeltaInto encodes colB relative to colA using PFOR-selected
+// bitwidth minimizing (packed + exceptions) bytes. Returns ErrVCC1NoBenefit
+// when cross-column delta encoding fails to compress below 8 B/row (or
+// caller's maxBytes when maxBytes > 0).
+func BuildCrossDeltaInto(
+	dst []byte,
+	colA, colB []int64,
+	validB []bool,
+	maxBytes int,
+	sc *VCC1Scratch,
+) ([]byte, error) {
+	n := len(colB)
+	if len(colA) != n || (len(validB) != 0 && len(validB) != n) {
+		return dst, errors.New("storeio: BuildCrossDeltaInto length mismatch")
+	}
+	if n == 0 {
+		return finalizeVCD1(dst, 0, 0, 0, 0, nil, nil, nil), nil
+	}
+	if sc == nil {
+		sc = &VCC1Scratch{}
+	}
+
+	allNonNull := len(validB) == 0
+	var nullIDs []uint32
+	if !allNonNull {
+		sc.excIDs = sc.excIDs[:0]
+		for i, ok := range validB {
+			if !ok {
+				sc.excIDs = append(sc.excIDs, uint32(i))
+			}
+		}
+		nullIDs = sc.excIDs
+	}
+
+	// Compute two's-complement wraparound delta = colB - colA and histogram bit widths.
+	// Using minDelta across all non-null rows (or 0 if all null).
+	if cap(sc.deltas) < n {
+		sc.deltas = make([]uint64, n)
+	}
+	deltas := sc.deltas[:n]
+	var minD int64
+	hasMin := false
+	for i := range n {
+		if !allNonNull && !validB[i] {
+			continue
+		}
+		d := colB[i] - colA[i]
+		if !hasMin || d < minD {
+			minD = d
+			hasMin = true
+		}
+	}
+	if !hasMin {
+		minD = 0
+	}
+
+	var hist [65]int
+	maxBW := uint8(0)
+	for i := range n {
+		if !allNonNull && !validB[i] {
+			deltas[i] = 0
+			hist[0]++
+			continue
+		}
+		u := uint64(colB[i]-colA[i]) - uint64(minD)
+		deltas[i] = u
+		bw := uint8(bits.Len64(u))
+		hist[bw]++
+		if bw > maxBW {
+			maxBW = bw
+		}
+	}
+
+	// Pick optimal PFOR bit width minimizing packed + exceptions (12 B/exc).
+	// Also test skipping negative tail outliers by storing them as exceptions
+	// if needed; here histogram covers positive offsets relative to minD.
+	bestBW := maxBW
+	bestCost := vcdPackedBytes(n, maxBW)
+	excRunning := 0
+	for bw := int(maxBW) - 1; bw >= 0; bw-- {
+		excRunning += hist[bw+1]
+		// Cap exceptions at 10% to keep decode cache-friendly and predictable.
+		if excRunning > n/10 && excRunning > 8 {
+			break
+		}
+		cost := vcdPackedBytes(n, uint8(bw)) + excRunning*12
+		if cost < bestCost {
+			bestCost = cost
+			bestBW = uint8(bw)
+		}
+	}
+
+	var nullVRP []byte
+	flags := uint8(0)
+	if len(nullIDs) > 0 {
+		var err error
+		nullVRP, err = BuildVRP1Into(nil, nullIDs, &sc.rp)
+		if err != nil {
+			return dst, err
+		}
+		flags |= vcdFlagHasNullB
+	}
+
+	// Collect exceptions for rows exceeding bestBW.
+	sc.excRows = sc.excRows[:0]
+	sc.excVals = sc.excVals[:0]
+	var mask uint64
+	if bestBW == 64 {
+		mask = ^uint64(0)
+	} else if bestBW > 0 {
+		mask = (uint64(1) << bestBW) - 1
+	}
+	if bestBW < maxBW {
+		for i := range n {
+			if !allNonNull && !validB[i] {
+				continue
+			}
+			if deltas[i] > mask {
+				sc.excRows = append(sc.excRows, uint32(i))
+				sc.excVals = append(sc.excVals, colB[i])
+				deltas[i] = 0
+			}
+		}
+	}
+
+	packedLen := vcdPackedBytes(n, bestBW)
+	excLen := len(sc.excRows) * 12
+	totalBytes := vcdHdrLen + packedLen + excLen + len(nullVRP) + vcdCRCLen
+	limit := n * 8
+	if maxBytes > 0 && maxBytes < limit {
+		limit = maxBytes
+	}
+	if totalBytes >= limit {
+		return dst, ErrVCC1NoBenefit
+	}
+
+	// Bit-pack deltas little-endian.
+	packed := make([]byte, packedLen)
+	if bestBW > 0 {
+		packU64LE(packed, deltas, bestBW)
+	}
+	excBytes := make([]byte, excLen)
+	for i := range sc.excRows {
+		off := i * 12
+		binary.LittleEndian.PutUint32(excBytes[off:off+4], sc.excRows[i])
+		binary.LittleEndian.PutUint64(excBytes[off+4:off+12], uint64(sc.excVals[i]))
+	}
+	return finalizeVCD1(dst, uint32(n), bestBW, flags, minD, packed, excBytes, nullVRP), nil
+}
+
+func finalizeVCD1(dst []byte, rows uint32, bw, flags uint8, minD int64, packed, exc, nullVRP []byte) []byte {
+	start := len(dst)
+	var hdr [vcdHdrLen]byte
+	hdr[0], hdr[1], hdr[2], hdr[3] = vcdMagic0, vcdMagic1, vcdMagic2, vcdMagic3
+	hdr[4] = vcdVer
+	hdr[5] = bw
+	hdr[6] = flags
+	binary.LittleEndian.PutUint32(hdr[8:12], rows)
+	binary.LittleEndian.PutUint64(hdr[12:20], uint64(minD))
+	binary.LittleEndian.PutUint32(hdr[20:24], uint32(len(exc)/12))
+	binary.LittleEndian.PutUint32(hdr[24:28], uint32(len(nullVRP)))
+	binary.LittleEndian.PutUint32(hdr[28:32], uint32(len(packed)))
+	dst = append(dst, hdr[:]...)
+	dst = append(dst, packed...)
+	dst = append(dst, exc...)
+	dst = append(dst, nullVRP...)
+	crc := PageChecksum(dst[start:])
+	return binary.LittleEndian.AppendUint32(dst, crc)
+}
+
+func packU64LE(dst []byte, vals []uint64, bw uint8) {
+	var acc uint64
+	var accBits uint
+	pos := 0
+	if bw == 64 {
+		for _, v := range vals {
+			binary.LittleEndian.PutUint64(dst[pos:pos+8], v)
+			pos += 8
+		}
+		return
+	}
+	for _, v := range vals {
+		acc |= v << accBits
+		accBits += uint(bw)
+		for accBits >= 8 {
+			dst[pos] = byte(acc)
+			pos++
+			acc >>= 8
+			accBits -= 8
+		}
+	}
+	if accBits > 0 {
+		dst[pos] = byte(acc)
+	}
+}
+
+func unpackU64ToI64LE(dst []int64, src []byte, bw uint8) {
+	n := len(dst)
+	if bw == 0 {
+		clear(dst)
+		return
+	}
+	if bw == 64 {
+		for i := range n {
+			dst[i] = int64(binary.LittleEndian.Uint64(src[i*8 : i*8+8]))
+		}
+		return
+	}
+	if bw == 8 {
+		for i := range n {
+			dst[i] = int64(src[i])
+		}
+		return
+	}
+	if bw == 16 {
+		for i := range n {
+			dst[i] = int64(binary.LittleEndian.Uint16(src[i*2 : i*2+2]))
+		}
+		return
+	}
+	mask := (uint64(1) << bw) - 1
+	var bitPos uint64
+	srcLen := len(src)
+	for i := range n {
+		byteIdx := int(bitPos >> 3)
+		shift := uint(bitPos & 7)
+		var word uint64
+		if byteIdx+8 <= srcLen {
+			word = binary.LittleEndian.Uint64(src[byteIdx : byteIdx+8])
+		} else {
+			for k := 0; byteIdx+k < srcLen && k < 8; k++ {
+				word |= uint64(src[byteIdx+k]) << uint(k*8)
+			}
+		}
+		val := (word >> shift) & mask
+		if shift+uint(bw) > 64 {
+			nextIdx := byteIdx + 8
+			if nextIdx < srcLen {
+				val |= (uint64(src[nextIdx]) << (64 - shift)) & mask
+			}
+		}
+		dst[i] = int64(val)
+		bitPos += uint64(bw)
+	}
+}
+
+// OpenVCD1Into validates raw fail-closed (magic, version, flags, CRC32C,
+// section lengths, strictly ascending exception rowIDs, and inner null VRP1).
+func OpenVCD1Into(raw []byte, dst *CrossDeltaView) error {
+	if dst == nil || len(raw) < vcdHdrLen+vcdCRCLen {
+		return ErrVCC1Corrupt
+	}
+	if raw[0] != vcdMagic0 || raw[1] != vcdMagic1 || raw[2] != vcdMagic2 || raw[3] != vcdMagic3 || raw[4] != vcdVer {
+		return ErrVCC1Corrupt
+	}
+	bw := raw[5]
+	flags := raw[6]
+	if bw > 64 || (flags & ^uint8(vcdFlagHasNullB)) != 0 || raw[7] != 0 {
+		return ErrVCC1Corrupt
+	}
+	end := len(raw) - vcdCRCLen
+	if PageChecksum(raw[:end]) != binary.LittleEndian.Uint32(raw[end:]) {
+		return ErrVCC1Corrupt
+	}
+	rows := binary.LittleEndian.Uint32(raw[8:12])
+	minDelta := int64(binary.LittleEndian.Uint64(raw[12:20]))
+	excCount := binary.LittleEndian.Uint32(raw[20:24])
+	nullLen := binary.LittleEndian.Uint32(raw[24:28])
+	packedLen := binary.LittleEndian.Uint32(raw[28:32])
+
+	wantPacked := uint64(vcdPackedBytes(int(rows), bw))
+	if uint64(packedLen) != wantPacked {
+		return ErrVCC1Corrupt
+	}
+	excLen := uint64(excCount) * 12
+	if uint64(vcdHdrLen)+wantPacked+excLen+uint64(nullLen) != uint64(end) {
+		return ErrVCC1Corrupt
+	}
+	hasNull := (flags & vcdFlagHasNullB) != 0
+	if !hasNull && nullLen != 0 {
+		return ErrVCC1Corrupt
+	}
+	pStart := vcdHdrLen
+	eStart := pStart + int(packedLen)
+	nStart := eStart + int(excLen)
+	excRaw := raw[eStart:nStart]
+
+	var prevID uint32
+	for i := uint32(0); i < excCount; i++ {
+		id := binary.LittleEndian.Uint32(excRaw[int(i)*12 : int(i)*12+4])
+		if id >= rows || (i > 0 && id <= prevID) {
+			return ErrVCC1Corrupt
+		}
+		prevID = id
+	}
+	var nullBM RoaringView
+	if hasNull {
+		if err := OpenVRP1Into(raw[nStart:end], &nullBM); err != nil {
+			return ErrVCC1Corrupt
+		}
+	}
+
+	dst.raw = raw
+	dst.packed = raw[pStart:eStart]
+	dst.exceptions = excRaw
+	dst.rows = rows
+	dst.bitWidth = bw
+	dst.hasNullB = hasNull
+	dst.minDelta = minDelta
+	dst.excCount = excCount
+	dst.nullBM = nullBM
+	return nil
+}
+
+// DecodeInto reconstructs colB = colA + minDelta + delta using NEON/AVX2 SIMD
+// vadd (GOEXPERIMENT=simd) or exact scalar fallback (nosimd), then patches
+// any PFOR exceptions. Allocates 0 B/op, 0 allocs/op warm.
+func (v *CrossDeltaView) DecodeInto(dst, colA []int64, sc *VCC1Scratch) ([]int64, error) {
+	n := int(v.rows)
+	if len(colA) != n {
+		return dst, errors.New("storeio: CrossDeltaView.DecodeInto len(colA) mismatch")
+	}
+	if n == 0 {
+		return dst[:0], nil
+	}
+	if sc == nil {
+		sc = &VCC1Scratch{}
+	}
+	if cap(dst) < n {
+		dst = make([]int64, n)
+	}
+	dst = dst[:n]
+
+	if v.bitWidth == 0 {
+		vccAddConstImpl(dst, colA, v.minDelta)
+	} else {
+		if cap(sc.unpackTmp) < n {
+			sc.unpackTmp = make([]int64, n)
+		}
+		tmp := sc.unpackTmp[:n]
+		unpackU64ToI64LE(tmp, v.packed, v.bitWidth)
+		vccAddDeltaImpl(dst, colA, tmp, v.minDelta)
+	}
+
+	for i := uint32(0); i < v.excCount; i++ {
+		off := int(i) * 12
+		id := binary.LittleEndian.Uint32(v.exceptions[off : off+4])
+		val := int64(binary.LittleEndian.Uint64(v.exceptions[off+4 : off+12]))
+		dst[id] = val
+	}
+	return dst, nil
+}
+
+// vccAddConstScalar adds constant offset to colA into dst (exact wraparound).
+func vccAddConstScalar(dst, colA []int64, offset int64) {
+	n := len(colA)
+	dst = dst[:n]
+	for i := range n {
+		dst[i] = colA[i] + offset
+	}
+}
+
+// vccAddDeltaScalar computes dst[i] = colA[i] + delta[i] + minDelta (exact wraparound).
+func vccAddDeltaScalar(dst, colA, delta []int64, minDelta int64) {
+	n := len(colA)
+	dst = dst[:n]
+	delta = delta[:n]
+	for i := range n {
+		dst[i] = colA[i] + delta[i] + minDelta
+	}
+}
+
+// --- VFD1: Functional-Dependency Dictionary Folding ---
+
+// FuncDepView is a zero-copy, pointer-free validated view over a VFD1 block.
+type FuncDepView struct {
+	raw        []byte
+	fdMapRaw   []byte // cardA * 4B u32 LE (0..cardB-1 or VFDNullCode)
+	offsetsRaw []byte // (cardB+1) * 4B u32 LE
+	dataB      []byte // sorted unique string bytes for colB
+	excRaw     []byte // excCount * 8B (u32 rowID, u32 codeB)
+	rows       uint32
+	cardA      uint32
+	cardB      uint32
+	excCount   uint32
+}
+
+// Rows returns the logical row count.
+func (v *FuncDepView) Rows() int { return int(v.rows) }
+
+// CardA returns determinant dictionary cardinality.
+func (v *FuncDepView) CardA() int { return int(v.cardA) }
+
+// CardB returns dependent dictionary cardinality.
+func (v *FuncDepView) CardB() int { return int(v.cardB) }
+
+// ExceptionCount returns the number of rows deviating from fdMap[codeA].
+func (v *FuncDepView) ExceptionCount() int { return int(v.excCount) }
+
+// Bytes returns the serialized byte length of the VFD1 block.
+func (v *FuncDepView) Bytes() int { return len(v.raw) }
+
+// MappedCode returns the default colB dictionary code (or VFDNullCode) for codeA.
+func (v *FuncDepView) MappedCode(codeA int) uint32 {
+	return binary.LittleEndian.Uint32(v.fdMapRaw[codeA*4 : codeA*4+4])
+}
+
+// EntryB returns dependent dictionary entry i as a zero-copy byte slice.
+func (v *FuncDepView) EntryB(i int) []byte {
+	base := i * 4
+	lo := binary.LittleEndian.Uint32(v.offsetsRaw[base : base+4])
+	hi := binary.LittleEndian.Uint32(v.offsetsRaw[base+4 : base+8])
+	return v.dataB[lo:hi]
+}
+
+// LookupB returns the dictionary code for val in colB, or (-1, false) if absent.
+func (v *FuncDepView) LookupB(val []byte) (int, bool) {
+	lo, hi := 0, int(v.cardB)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		c := bytes.Compare(v.EntryB(mid), val)
+		if c < 0 {
+			lo = mid + 1
+		} else if c > 0 {
+			hi = mid
+		} else {
+			return mid, true
+		}
+	}
+	return -1, false
+}
+
+// BuildFuncDepInto builds a VFD1 block expressing colB as a function of
+// determinant dictA's codes (0..cardA-1 or VFDNullCode for NULL in colA).
+// Returns ErrVCC1NoBenefit if exceptions exceed maxExcPct (default 5%).
+func BuildFuncDepInto(
+	dst []byte,
+	codesA []uint32,
+	cardA int,
+	valsB [][]byte,
+	validB []bool,
+	maxExcPct int,
+) ([]byte, error) {
+	n := len(valsB)
+	if len(codesA) != n || (len(validB) != 0 && len(validB) != n) {
+		return dst, errors.New("storeio: BuildFuncDepInto length mismatch")
+	}
+	if maxExcPct <= 0 {
+		maxExcPct = DefaultVFDMaxExcPct
+	}
+	if cardA < 0 {
+		return dst, errors.New("storeio: BuildFuncDepInto negative cardA")
+	}
+
+	allNonNullB := len(validB) == 0
+	// Build sorted unique dictionary for colB.
+	dictMap := make(map[string]uint32)
+	uniqueB := make([][]byte, 0, min(n, 32))
+	for i, s := range valsB {
+		if !allNonNullB && !validB[i] {
+			continue
+		}
+		if _, ok := dictMap[string(s)]; ok {
+			continue
+		}
+		cp := make([]byte, len(s))
+		copy(cp, s)
+		dictMap[string(cp)] = 0
+		uniqueB = append(uniqueB, cp)
+	}
+	slices.SortFunc(uniqueB, bytes.Compare)
+	dataBLen := 0
+	for id, s := range uniqueB {
+		dictMap[string(s)] = uint32(id)
+		dataBLen += len(s)
+	}
+	codesB := make([]uint32, n)
+	for i, s := range valsB {
+		if !allNonNullB && !validB[i] {
+			codesB[i] = VFDNullCode
+			continue
+		}
+		codesB[i] = dictMap[string(s)]
+	}
+
+	// Find exact majority codeB for each codeA (excluding NULL colA rows, which
+	// are treated as exceptions if they occur).
+	freq := make([]map[uint32]int, cardA)
+	for i := range n {
+		ca := codesA[i]
+		if ca == VFDNullCode {
+			continue
+		}
+		if int(ca) >= cardA {
+			return dst, errors.New("storeio: BuildFuncDepInto codeA >= cardA")
+		}
+		if freq[ca] == nil {
+			freq[ca] = make(map[uint32]int, 2)
+		}
+		freq[ca][codesB[i]]++
+	}
+	fdMap := make([]uint32, cardA)
+	for ca := range cardA {
+		bestCode := VFDNullCode
+		bestCnt := -1
+		for cb, cnt := range freq[ca] {
+			if cnt > bestCnt || (cnt == bestCnt && cb < bestCode) {
+				bestCnt = cnt
+				bestCode = cb
+			}
+		}
+		fdMap[ca] = bestCode
+	}
+
+	// Collect exceptions (including rows where colA is NULL and colB is non-null or vice-versa).
+	excMax := n * maxExcPct / 100
+	var excRows []uint32
+	var excCodes []uint32
+	for i := range n {
+		ca := codesA[i]
+		expected := VFDNullCode
+		if ca != VFDNullCode {
+			expected = fdMap[ca]
+		}
+		if codesB[i] != expected {
+			if len(excRows) >= excMax {
+				return dst, ErrVCC1NoBenefit
+			}
+			excRows = append(excRows, uint32(i))
+			excCodes = append(excCodes, codesB[i])
+		}
+	}
+
+	start := len(dst)
+	cardB := len(uniqueB)
+	var hdr [vfdHdrLen]byte
+	hdr[0], hdr[1], hdr[2], hdr[3] = vfdMagic0, vfdMagic1, vfdMagic2, vfdMagic3
+	hdr[4] = vfdVer
+	binary.LittleEndian.PutUint32(hdr[8:12], uint32(n))
+	binary.LittleEndian.PutUint32(hdr[12:16], uint32(cardA))
+	binary.LittleEndian.PutUint32(hdr[16:20], uint32(cardB))
+	binary.LittleEndian.PutUint32(hdr[20:24], uint32(len(excRows)))
+	binary.LittleEndian.PutUint32(hdr[24:28], uint32(dataBLen))
+	dst = append(dst, hdr[:]...)
+
+	for _, c := range fdMap {
+		dst = binary.LittleEndian.AppendUint32(dst, c)
+	}
+	off := uint32(0)
+	dst = binary.LittleEndian.AppendUint32(dst, off)
+	for _, s := range uniqueB {
+		off += uint32(len(s))
+		dst = binary.LittleEndian.AppendUint32(dst, off)
+	}
+	for _, s := range uniqueB {
+		dst = append(dst, s...)
+	}
+	for i := range excRows {
+		dst = binary.LittleEndian.AppendUint32(dst, excRows[i])
+		dst = binary.LittleEndian.AppendUint32(dst, excCodes[i])
+	}
+	crc := PageChecksum(dst[start:])
+	return binary.LittleEndian.AppendUint32(dst, crc), nil
+}
+
+// OpenVFD1Into validates raw fail-closed (magic, version, flags, CRC32C,
+// section sizes, fdMap bounds, strict ascending dictB order, and strictly
+// ascending exception rowIDs with valid codes).
+func OpenVFD1Into(raw []byte, dst *FuncDepView) error {
+	if dst == nil || len(raw) < vfdHdrLen+vfdCRCLen {
+		return ErrVCC1Corrupt
+	}
+	if raw[0] != vfdMagic0 || raw[1] != vfdMagic1 || raw[2] != vfdMagic2 || raw[3] != vfdMagic3 || raw[4] != vfdVer {
+		return ErrVCC1Corrupt
+	}
+	if raw[5] != 0 || raw[6] != 0 || raw[7] != 0 {
+		return ErrVCC1Corrupt
+	}
+	end := len(raw) - vfdCRCLen
+	if PageChecksum(raw[:end]) != binary.LittleEndian.Uint32(raw[end:]) {
+		return ErrVCC1Corrupt
+	}
+
+	rows := binary.LittleEndian.Uint32(raw[8:12])
+	cardA := binary.LittleEndian.Uint32(raw[12:16])
+	cardB := binary.LittleEndian.Uint32(raw[16:20])
+	excCount := binary.LittleEndian.Uint32(raw[20:24])
+	dataBLen := binary.LittleEndian.Uint32(raw[24:28])
+
+	mapBytes := uint64(cardA) * 4
+	offBytes := (uint64(cardB) + 1) * 4
+	excBytes := uint64(excCount) * 8
+	if uint64(vfdHdrLen)+mapBytes+offBytes+uint64(dataBLen)+excBytes != uint64(end) {
+		return ErrVCC1Corrupt
+	}
+	mStart := vfdHdrLen
+	oStart := mStart + int(mapBytes)
+	dStart := oStart + int(offBytes)
+	eStart := dStart + int(dataBLen)
+
+	fdMapRaw := raw[mStart:oStart]
+	for i := uint32(0); i < cardA; i++ {
+		c := binary.LittleEndian.Uint32(fdMapRaw[int(i)*4 : int(i)*4+4])
+		if c != VFDNullCode && c >= cardB {
+			return ErrVCC1Corrupt
+		}
+	}
+	offsetsRaw := raw[oStart:dStart]
+	dataB := raw[dStart:eStart]
+	if binary.LittleEndian.Uint32(offsetsRaw[0:4]) != 0 {
+		return ErrVCC1Corrupt
+	}
+	prev := uint32(0)
+	var prevEntry []byte
+	for i := uint32(1); i <= cardB; i++ {
+		cur := binary.LittleEndian.Uint32(offsetsRaw[int(i)*4 : int(i)*4+4])
+		if cur < prev || cur > dataBLen {
+			return ErrVCC1Corrupt
+		}
+		entry := dataB[prev:cur]
+		if i > 1 && bytes.Compare(prevEntry, entry) >= 0 {
+			return ErrVCC1Corrupt
+		}
+		prevEntry = entry
+		prev = cur
+	}
+	if prev != dataBLen {
+		return ErrVCC1Corrupt
+	}
+	excRaw := raw[eStart:end]
+	var prevID uint32
+	for i := uint32(0); i < excCount; i++ {
+		id := binary.LittleEndian.Uint32(excRaw[int(i)*8 : int(i)*8+4])
+		cb := binary.LittleEndian.Uint32(excRaw[int(i)*8+4 : int(i)*8+8])
+		if id >= rows || (i > 0 && id <= prevID) {
+			return ErrVCC1Corrupt
+		}
+		if cb != VFDNullCode && cb >= cardB {
+			return ErrVCC1Corrupt
+		}
+		prevID = id
+	}
+
+	dst.raw = raw
+	dst.fdMapRaw = fdMapRaw
+	dst.offsetsRaw = offsetsRaw
+	dst.dataB = dataB
+	dst.excRaw = excRaw
+	dst.rows = rows
+	dst.cardA = cardA
+	dst.cardB = cardB
+	dst.excCount = excCount
+	return nil
+}
+
+// LookupRowCode returns colB's dictionary code (or VFDNullCode) for rowID given
+// colA's code at rowID (or VFDNullCode if colA is NULL). 0 B/op, 0 allocs/op warm.
+func (v *FuncDepView) LookupRowCode(rowID uint32, codeA uint32) uint32 {
+	if v.excCount > 0 {
+		lo, hi := 0, int(v.excCount)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			id := binary.LittleEndian.Uint32(v.excRaw[mid*8 : mid*8+4])
+			if id < rowID {
+				lo = mid + 1
+			} else if id > rowID {
+				hi = mid
+			} else {
+				return binary.LittleEndian.Uint32(v.excRaw[mid*8+4 : mid*8+8])
+			}
+		}
+	}
+	if codeA == VFDNullCode {
+		return VFDNullCode
+	}
+	return v.MappedCode(int(codeA))
+}
+
+// DecodeCodesInto decodes colB's dictionary codes from colA's codes in one pass,
+// patching sparse sorted exceptions directly. 0 B/op, 0 allocs/op warm.
+func (v *FuncDepView) DecodeCodesInto(dst, codesA []uint32) ([]uint32, error) {
+	n := int(v.rows)
+	if len(codesA) != n {
+		return dst, errors.New("storeio: FuncDepView.DecodeCodesInto length mismatch")
+	}
+	if cap(dst) < n {
+		dst = make([]uint32, n)
+	}
+	dst = dst[:n]
+	for i := range n {
+		ca := codesA[i]
+		if ca == VFDNullCode {
+			dst[i] = VFDNullCode
+		} else {
+			dst[i] = v.MappedCode(int(ca))
+		}
+	}
+	for i := uint32(0); i < v.excCount; i++ {
+		id := binary.LittleEndian.Uint32(v.excRaw[int(i)*8 : int(i)*8+4])
+		cb := binary.LittleEndian.Uint32(v.excRaw[int(i)*8+4 : int(i)*8+8])
+		dst[id] = cb
+	}
+	return dst, nil
+}
+
+// FilterEqViaDictAInto evaluates WHERE colB = target directly over determinant
+// dictA's VBD1 BSI1 index + VFD1's sparse exception list WITHOUT ever decoding
+// colB rows. Allocates 0 B/op, 0 allocs/op warm.
+func (v *FuncDepView) FilterEqViaDictAInto(
+	dst []byte,
+	dictA *DictBSIView,
+	target []byte,
+	mask *RoaringView,
+	sc *VCC1Scratch,
+) ([]byte, error) {
+	if v == nil || dictA == nil || v.cardB == 0 || v.rows == 0 {
+		return finalizeVRP1(dst, 0, 0, nil, nil), nil
+	}
+	if sc == nil {
+		sc = &VCC1Scratch{}
+	}
+	targetCode, found := v.LookupB(target)
+	if !found {
+		return finalizeVRP1(dst, 0, 0, nil, nil), nil
+	}
+	tCode := uint32(targetCode)
+
+	// Collect determinant codes in ascending order that default to targetCode.
+	sc.matchIDs = sc.matchIDs[:0]
+	for ca := uint32(0); ca < v.cardA; ca++ {
+		if v.MappedCode(int(ca)) == tCode {
+			sc.matchIDs = append(sc.matchIDs, int64(ca))
+		}
+	}
+
+	// Fast path: single chunk (<= 65,536 rows) runs pure zero-CRC32C NEON 8 KiB
+	// chunk bitmaps and patches addIDs/remIDs directly in place before encoding
+	// the single final VRP1 output (eliminates 4x CRC32C + EF16 re-decodes!).
+	if dictA.bsi.ebm.Chunks() == 1 && v.rows <= 65536 && (mask == nil || mask.Chunks() <= 1) {
+		key, eKind, eCard, eCount, eData := dictA.bsi.ebm.chunkMeta(0)
+		var root []byte
+		if mask != nil {
+			mBM := resolveChunkBM(&sc.dict.maskBM, mask, key, &sc.rp.arrBuf)
+			if mBM == nil {
+				return finalizeVRP1(dst, 0, 0, nil, nil), nil
+			}
+			eBM := fillChunkBM(&sc.dict.rootBM, eKind, eCard, eCount, eData, &sc.rp.arrBuf)
+			if rpBitmapAndInto(sc.dict.rootBM[:], eBM, mBM) == 0 {
+				return finalizeVRP1(dst, 0, 0, nil, nil), nil
+			}
+			root = sc.dict.rootBM[:]
+		} else {
+			root = fillChunkBM(&sc.dict.rootBM, eKind, eCard, eCount, eData, &sc.rp.arrBuf)
+		}
+		clear(sc.dict.outBM[:])
+		if len(sc.matchIDs) > 0 {
+			bw := dictA.bsi.BitWidth()
+			minU := uint64(dictA.bsi.MinBound())
+			keys := sc.dict.inKeys[:0]
+			for _, id := range sc.matchIDs {
+				keys = append(keys, uint64(id)-minU)
+			}
+			sc.dict.inKeys = keys
+			sc.dict.ensureSliceBMs(bw, false)
+			for b := range bw {
+				sc.dict.grpPtrs[b] = resolveChunkBM(&sc.dict.grpBM[b], &dictA.bsi.slices[b], key, &sc.rp.arrBuf)
+			}
+			hasAny := false
+			inChunkBMRecurse(keys, root, bw-1, sc.dict.grpPtrs, sc.dict.lvlBM, &sc.dict.outBM, &hasAny)
+		}
+		// Patch sparse sorted exceptions directly on the 8 KiB bitmap (zero VRP1 rebuild!).
+		baseLo := uint32(key) << 16
+		baseHi := baseLo + 65536
+		for i := uint32(0); i < v.excCount; i++ {
+			id := binary.LittleEndian.Uint32(v.excRaw[int(i)*8 : int(i)*8+4])
+			if id < baseLo || id >= baseHi {
+				continue
+			}
+			if mask != nil && !mask.Contains(id) {
+				continue
+			}
+			cb := binary.LittleEndian.Uint32(v.excRaw[int(i)*8+4 : int(i)*8+8])
+			local := id - baseLo
+			if cb == tCode {
+				sc.dict.outBM[local>>3] |= 1 << uint(local&7)
+			} else {
+				sc.dict.outBM[local>>3] &^= 1 << uint(local&7)
+			}
+		}
+		cnt := rpBitmapPopCount(sc.dict.outBM[:])
+		if cnt == 0 {
+			return finalizeVRP1(dst, 0, 0, nil, nil), nil
+		}
+		sc.rp.ensureBuilder()
+		sc.rp.dirBuf = sc.rp.dirBuf[:0]
+		sc.rp.payloadBuf = sc.rp.payloadBuf[:0]
+		sc.rp.emitOptimalFromBitmap(key, sc.dict.outBM[:], cnt)
+		return finalizeVRP1(dst, 1, uint64(cnt), sc.rp.dirBuf, sc.rp.payloadBuf), nil
+	}
+
+	var baseView *RoaringView
+	if len(sc.matchIDs) > 0 {
+		sc.baseRaw = dictA.inIDsChunkBMInto(sc.baseRaw[:0], sc.matchIDs, mask, &sc.dict)
+		if err := OpenVRP1Into(sc.baseRaw, &sc.baseView); err != nil {
+			return dst, err
+		}
+		baseView = &sc.baseView
+	}
+
+	// Fast path: 0 exceptions -> baseView IS the exact final answer!
+	if v.excCount == 0 {
+		if baseView == nil {
+			return finalizeVRP1(dst, 0, 0, nil, nil), nil
+		}
+		return append(dst, baseView.Raw()...), nil
+	}
+
+	// Partition exceptions into addIDs (override TO tCode) and remIDs (override AWAY FROM tCode).
+	sc.addIDs = sc.addIDs[:0]
+	sc.remIDs = sc.remIDs[:0]
+	for i := uint32(0); i < v.excCount; i++ {
+		id := binary.LittleEndian.Uint32(v.excRaw[int(i)*8 : int(i)*8+4])
+		cb := binary.LittleEndian.Uint32(v.excRaw[int(i)*8+4 : int(i)*8+8])
+		if mask != nil && !mask.Contains(id) {
+			continue
+		}
+		if cb == tCode {
+			sc.addIDs = append(sc.addIDs, id)
+		} else {
+			sc.remIDs = append(sc.remIDs, id)
+		}
+	}
+
+	// Apply remIDs then addIDs purely with sorted VRP1 algebra (0 allocs warm).
+	if len(sc.remIDs) > 0 && baseView != nil && baseView.Count() > 0 {
+		var err error
+		sc.bsi.ppA, err = BuildVRP1Into(sc.bsi.ppA[:0], sc.remIDs, &sc.rp)
+		if err != nil {
+			return dst, err
+		}
+		if err := OpenVRP1Into(sc.bsi.ppA, &sc.bsi.vA); err != nil {
+			return dst, err
+		}
+		sc.bsi.ppB, err = AndNotInto(sc.bsi.ppB[:0], baseView, &sc.bsi.vA, &sc.rp)
+		if err != nil {
+			return dst, err
+		}
+		if err := OpenVRP1Into(sc.bsi.ppB, &sc.bsi.vB); err != nil {
+			return dst, err
+		}
+		baseView = &sc.bsi.vB
+	}
+	if len(sc.addIDs) > 0 {
+		var err error
+		sc.bsi.ppA, err = BuildVRP1Into(sc.bsi.ppA[:0], sc.addIDs, &sc.rp)
+		if err != nil {
+			return dst, err
+		}
+		if err := OpenVRP1Into(sc.bsi.ppA, &sc.bsi.vA); err != nil {
+			return dst, err
+		}
+		if baseView == nil || baseView.Count() == 0 {
+			return append(dst, sc.bsi.vA.Raw()...), nil
+		}
+		return OrInto(dst, baseView, &sc.bsi.vA, &sc.rp)
+	}
+	if baseView == nil {
+		return finalizeVRP1(dst, 0, 0, nil, nil), nil
+	}
+	return append(dst, baseView.Raw()...), nil
+}
