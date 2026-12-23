@@ -597,8 +597,8 @@ func OpenPreparedAckCutReadResponse(raw []byte, request PreparedAckCutReadReques
 	if err := vibejson.Unmarshal(cutRaw, &response.Cut); err != nil {
 		return PreparedAckCutReadResponse{}, err
 	}
-	_, canonical, sdDigest, cutDigest, err := response.Cut.canonicalizeAndMarshal()
-	if err != nil || !bytes.Equal(canonical, cutRaw) {
+	sdDigest, cutDigest, err := response.Cut.verifyCanonicalCut(cutRaw)
+	if err != nil {
 		return PreparedAckCutReadResponse{}, ErrPreparedAckWire
 	}
 	if !response.validWithDigests(&request, sdDigest, cutDigest) {

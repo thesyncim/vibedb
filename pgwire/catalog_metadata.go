@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -76,6 +77,7 @@ type catalogSequenceMeta struct {
 // catalogMetadataSnapshot is an immutable, deep-copied view of the server's
 // tracked DDL metadata for one virtual catalog query.
 type catalogMetadataSnapshot struct {
+	version   uint64
 	tables    map[string]catalogTableMeta
 	sequences []catalogSequenceMeta
 }
@@ -84,6 +86,8 @@ type catalogMetadataSnapshot struct {
 // generated/identity columns) on a Server for live virtual catalog views.
 type catalogMetadataRegistry struct {
 	mu        sync.RWMutex
+	version   atomic.Uint64
+	snap      atomic.Pointer[catalogMetadataSnapshot]
 	tables    map[string]*catalogTableMeta
 	sequences map[string]*catalogSequenceMeta
 }
@@ -134,20 +138,32 @@ func (r *catalogMetadataRegistry) setSequenceLastValue(name string, val int64) {
 		seq.HasLast = true
 		seq.LastValue = val
 		seq.restarted = false
+		r.version.Add(1)
 	}
 }
 
 func (r *catalogMetadataRegistry) deleteSequence(name string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.sequences, name)
+	if _, ok := r.sequences[name]; ok {
+		delete(r.sequences, name)
+		r.version.Add(1)
+	}
 }
 
 func (r *catalogMetadataRegistry) snapshot() *catalogMetadataSnapshot {
+	ver := r.version.Load()
+	if cached := r.snap.Load(); cached != nil && cached.version == ver {
+		return cached
+	}
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-
+	ver = r.version.Load()
+	if cached := r.snap.Load(); cached != nil && cached.version == ver {
+		r.mu.RUnlock()
+		return cached
+	}
 	snap := &catalogMetadataSnapshot{
+		version:   ver,
 		tables:    make(map[string]catalogTableMeta, len(r.tables)),
 		sequences: make([]catalogSequenceMeta, 0, len(r.sequences)),
 	}
@@ -186,7 +202,16 @@ func (r *catalogMetadataRegistry) snapshot() *catalogMetadataSnapshot {
 	sort.Slice(snap.sequences, func(i, j int) bool {
 		return snap.sequences[i].Name < snap.sequences[j].Name
 	})
-	return snap
+	r.mu.RUnlock()
+	for {
+		cur := r.snap.Load()
+		if cur != nil && cur.version >= ver {
+			return cur
+		}
+		if r.snap.CompareAndSwap(cur, snap) {
+			return snap
+		}
+	}
 }
 
 func (r *catalogMetadataRegistry) recordDDL(src string, probeCurrval func(string) (int64, bool)) {
@@ -209,7 +234,10 @@ func (r *catalogMetadataRegistry) recordDDL(src string, probeCurrval func(string
 	}
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer func() {
+		r.version.Add(1)
+		r.mu.Unlock()
+	}()
 
 	switch stmt.Kind {
 	case sqlast.KindCreateTable:
@@ -675,10 +703,10 @@ func (r *catalogMetadataRegistry) applyAlterSequenceLocked(as *sqlast.AlterSeque
 }
 
 func catalogSequenceTypeBounds(dataType string) (int64, int64) {
-	switch strings.ToLower(dataType) {
-	case "smallint":
+	switch {
+	case eqUpperASCII(dataType, "SMALLINT"):
 		return math.MinInt16, math.MaxInt16
-	case "integer":
+	case eqUpperASCII(dataType, "INTEGER"):
 		return math.MinInt32, math.MaxInt32
 	default:
 		return math.MinInt64, math.MaxInt64
@@ -686,10 +714,10 @@ func catalogSequenceTypeBounds(dataType string) (int64, int64) {
 }
 
 func catalogSequenceNumericPrecision(dataType string) string {
-	switch strings.ToLower(dataType) {
-	case "smallint":
+	switch {
+	case eqUpperASCII(dataType, "SMALLINT"):
 		return "16"
-	case "integer":
+	case eqUpperASCII(dataType, "INTEGER"):
 		return "32"
 	default:
 		return "64"

@@ -520,50 +520,49 @@ func newPlanObservationRequest(
 }
 
 func planObservationRequestDigest(request PlanObservationRequest) [sha256.Size]byte {
-	hash := sha256.New()
-	_, _ = hash.Write([]byte("vibedb/splitcontroller/plan-observation\x00"))
-	_, _ = hash.Write(request.Operation[:])
-	_, _ = hash.Write(request.CatalogDigest[:])
-	_, _ = hash.Write(request.Group.ClusterID[:])
-	_, _ = hash.Write(request.Group.ClusterIncarnation[:])
-	_, _ = hash.Write(request.Group.ShardIncarnation[:])
-	_, _ = hash.Write(request.Group.GroupID[:])
-	_, _ = hash.Write(request.Command.RelationManifestDigest[:])
-	var scalar [8]byte
-	binary.LittleEndian.PutUint64(scalar[:], request.CatalogGeneration)
-	_, _ = hash.Write(scalar[:])
-	binary.LittleEndian.PutUint64(scalar[:], uint64(request.Allocation))
-	_, _ = hash.Write(scalar[:])
-	for _, value := range [...]uint64{
-		request.Group.TopologyRecoveryEpoch, request.Command.ReplicaSetVersion,
-		request.Command.ActivePolicyGeneration, request.Command.ProtectionEpoch,
-		request.Command.OwnershipEpoch, request.Command.SchemaGeneration,
-		request.Command.RoutingVersion, request.Command.RouteGeneration,
-	} {
-		binary.LittleEndian.PutUint64(scalar[:], value)
-		_, _ = hash.Write(scalar[:])
-	}
-	_, _ = hash.Write([]byte{request.Child})
-	writeObservationString(hash, string(request.Distribution), &scalar)
-	writeObservationString(hash, string(request.Shard), &scalar)
-	binary.LittleEndian.PutUint64(scalar[:], uint64(len(request.ControlEndpoints)))
-	_, _ = hash.Write(scalar[:])
+	var stack [512]byte
+	buf := stack[:0]
+	buf = append(buf, "vibedb/splitcontroller/plan-observation\x00"...)
+	buf = append(buf, request.Operation[:]...)
+	buf = append(buf, request.CatalogDigest[:]...)
+	buf = append(buf, request.Group.ClusterID[:]...)
+	buf = append(buf, request.Group.ClusterIncarnation[:]...)
+	buf = append(buf, request.Group.ShardIncarnation[:]...)
+	buf = append(buf, request.Group.GroupID[:]...)
+	buf = append(buf, request.Command.RelationManifestDigest[:]...)
+	buf = binary.LittleEndian.AppendUint64(buf, request.CatalogGeneration)
+	buf = binary.LittleEndian.AppendUint64(buf, uint64(request.Allocation))
+	buf = binary.LittleEndian.AppendUint64(buf, request.Group.TopologyRecoveryEpoch)
+	buf = binary.LittleEndian.AppendUint64(buf, request.Command.ReplicaSetVersion)
+	buf = binary.LittleEndian.AppendUint64(buf, request.Command.ActivePolicyGeneration)
+	buf = binary.LittleEndian.AppendUint64(buf, request.Command.ProtectionEpoch)
+	buf = binary.LittleEndian.AppendUint64(buf, request.Command.OwnershipEpoch)
+	buf = binary.LittleEndian.AppendUint64(buf, request.Command.SchemaGeneration)
+	buf = binary.LittleEndian.AppendUint64(buf, request.Command.RoutingVersion)
+	buf = binary.LittleEndian.AppendUint64(buf, request.Command.RouteGeneration)
+	buf = append(buf, request.Child)
+	buf = appendObservationString(buf, string(request.Distribution))
+	buf = appendObservationString(buf, string(request.Shard))
+	buf = binary.LittleEndian.AppendUint64(buf, uint64(len(request.ControlEndpoints)))
 	for _, endpoint := range request.ControlEndpoints {
-		writeObservationString(hash, string(endpoint), &scalar)
+		buf = appendObservationString(buf, string(endpoint))
 	}
 	if request.SourceTransition != nil {
 		// Canonical, fixed-size transition coordinates are covered by the
 		// request digest; omitting the optional field preserves old requests.
-		raw, err := appendCanonicalVibeJSON(nil, request.SourceTransition)
+		buf = append(buf, "\x00source-transition\x00"...)
+		next, err := appendCanonicalVibeJSON(buf, request.SourceTransition)
 		if err != nil {
 			return [sha256.Size]byte{}
 		}
-		_, _ = hash.Write([]byte("\x00source-transition\x00"))
-		_, _ = hash.Write(raw)
+		buf = next
 	}
-	var result [sha256.Size]byte
-	hash.Sum(result[:0])
-	return result
+	return sha256.Sum256(buf)
+}
+
+func appendObservationString(dst []byte, value string) []byte {
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(len(value)))
+	return append(dst, value...)
 }
 
 type observationHashWriter interface{ Write([]byte) (int, error) }

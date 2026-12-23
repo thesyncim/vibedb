@@ -211,9 +211,19 @@ func unmarshalGenerationSeal(data []byte) (generationSeal, error) {
 	if err != nil {
 		return generationSeal{}, err
 	}
-	seal.hard = &pb.HardState{
-		Term: uint64Pointer(hardTerm), Vote: uint64Pointer(hardVote), Commit: uint64Pointer(hardCommit),
+	var hardSlab struct {
+		hs     pb.HardState
+		term   uint64
+		vote   uint64
+		commit uint64
 	}
+	hardSlab.term = hardTerm
+	hardSlab.vote = hardVote
+	hardSlab.commit = hardCommit
+	hardSlab.hs.Term = &hardSlab.term
+	hardSlab.hs.Vote = &hardSlab.vote
+	hardSlab.hs.Commit = &hardSlab.commit
+	seal.hard = &hardSlab.hs
 	seal.suffixFirst, err = reader.u64()
 	if err != nil {
 		return generationSeal{}, err
@@ -305,40 +315,43 @@ func validateGenerationSealStatic(seal generationSeal) error {
 }
 
 func generationBindingDigest(seal generationSeal) [sha256.Size]byte {
-	h := sha256.New()
-	_, _ = h.Write(generationBindingDomain)
-	_, _ = h.Write(seal.familyID[:])
-	writeGenerationU64(h, seal.generation)
-	_, _ = h.Write(seal.parentBindingDigest[:])
-	_, _ = h.Write(seal.identityDigest[:])
-	_, _ = h.Write(seal.sourceFileID[:])
-	_, _ = h.Write(seal.sourceHeaderDigest[:])
-	writeGenerationU64(h, seal.sourceCurrentGeneration)
-	writeGenerationU64(h, seal.sourceWALEnd)
-	writeGenerationU64(h, seal.sourceRecordSequence)
-	_, _ = h.Write(seal.sourceChainDigest[:])
-	writeGenerationU64(h, seal.sourceCurrentIncarnation)
-	writeGenerationU64(h, seal.topologyRecoveryEpoch)
-	writeGenerationU64(h, seal.baseIndex)
-	writeGenerationU64(h, seal.baseTerm)
-	_, _ = h.Write(seal.bootstrapDigest[:])
-	_, _ = h.Write(seal.snapshotBaseDigest[:])
-	_, _ = h.Write(seal.confDigest[:])
-	_, _ = h.Write(seal.retentionCommitment[:])
-	writeGenerationU64(h, seal.hard.GetTerm())
-	writeGenerationU64(h, seal.hard.GetVote())
-	writeGenerationU64(h, seal.hard.GetCommit())
-	writeGenerationU64(h, seal.suffixFirst)
-	writeGenerationU64(h, seal.suffixLast)
-	writeGenerationU64(h, seal.suffixCount)
-	writeGenerationU64(h, seal.suffixBytes)
-	_, _ = h.Write(seal.suffixDigest[:])
-	writeGenerationU64(h, seal.sourceFirst)
-	writeGenerationU64(h, seal.sourceLast)
-	writeGenerationU64(h, seal.sourceReadyID)
-	var result [sha256.Size]byte
-	_ = h.Sum(result[:0])
-	return result
+	var buf [512]byte
+	off := copy(buf[:], generationBindingDomain)
+	off += copy(buf[off:], seal.familyID[:])
+	binary.LittleEndian.PutUint64(buf[off:], seal.generation)
+	off += 8
+	off += copy(buf[off:], seal.parentBindingDigest[:])
+	off += copy(buf[off:], seal.identityDigest[:])
+	off += copy(buf[off:], seal.sourceFileID[:])
+	off += copy(buf[off:], seal.sourceHeaderDigest[:])
+	binary.LittleEndian.PutUint64(buf[off:], seal.sourceCurrentGeneration)
+	binary.LittleEndian.PutUint64(buf[off+8:], seal.sourceWALEnd)
+	binary.LittleEndian.PutUint64(buf[off+16:], seal.sourceRecordSequence)
+	off += 24
+	off += copy(buf[off:], seal.sourceChainDigest[:])
+	binary.LittleEndian.PutUint64(buf[off:], seal.sourceCurrentIncarnation)
+	binary.LittleEndian.PutUint64(buf[off+8:], seal.topologyRecoveryEpoch)
+	binary.LittleEndian.PutUint64(buf[off+16:], seal.baseIndex)
+	binary.LittleEndian.PutUint64(buf[off+24:], seal.baseTerm)
+	off += 32
+	off += copy(buf[off:], seal.bootstrapDigest[:])
+	off += copy(buf[off:], seal.snapshotBaseDigest[:])
+	off += copy(buf[off:], seal.confDigest[:])
+	off += copy(buf[off:], seal.retentionCommitment[:])
+	binary.LittleEndian.PutUint64(buf[off:], seal.hard.GetTerm())
+	binary.LittleEndian.PutUint64(buf[off+8:], seal.hard.GetVote())
+	binary.LittleEndian.PutUint64(buf[off+16:], seal.hard.GetCommit())
+	binary.LittleEndian.PutUint64(buf[off+24:], seal.suffixFirst)
+	binary.LittleEndian.PutUint64(buf[off+32:], seal.suffixLast)
+	binary.LittleEndian.PutUint64(buf[off+40:], seal.suffixCount)
+	binary.LittleEndian.PutUint64(buf[off+48:], seal.suffixBytes)
+	off += 56
+	off += copy(buf[off:], seal.suffixDigest[:])
+	binary.LittleEndian.PutUint64(buf[off:], seal.sourceFirst)
+	binary.LittleEndian.PutUint64(buf[off+8:], seal.sourceLast)
+	binary.LittleEndian.PutUint64(buf[off+16:], seal.sourceReadyID)
+	off += 24
+	return sha256.Sum256(buf[:off])
 }
 
 func generationIdentityDigest(identity Identity) [sha256.Size]byte {
@@ -455,20 +468,20 @@ func marshalRetainedEntries(entries []*pb.Entry) ([]byte, error) {
 		capacity += 32 + len(entry.GetData())
 		dataBytes += uint64(len(entry.GetData()))
 	}
-	result := make([]byte, 0, capacity)
-	result = append(result, retainedMagic[:]...)
-	result = appendUint16(result, codecVersion)
-	result = appendUint16(result, 0)
-	result = appendUint32(result, uint32(len(entries)))
-	result = appendUint64(result, dataBytes)
+	result := make([]byte, capacity)
+	copy(result[0:8], retainedMagic[:])
+	binary.LittleEndian.PutUint16(result[8:10], codecVersion)
+	binary.LittleEndian.PutUint32(result[12:16], uint32(len(entries)))
+	binary.LittleEndian.PutUint64(result[16:24], dataBytes)
+	off := retainedPayloadHeaderBytes
 	for _, entry := range entries {
-		result = appendUint32(result, uint32(entry.GetType()))
-		result = appendUint32(result, 0)
-		result = appendUint64(result, entry.GetTerm())
-		result = appendUint64(result, entry.GetIndex())
-		result = appendUint32(result, uint32(len(entry.GetData())))
-		result = appendUint32(result, 0)
-		result = append(result, entry.GetData()...)
+		data := entry.GetData()
+		binary.LittleEndian.PutUint32(result[off:], uint32(entry.GetType()))
+		binary.LittleEndian.PutUint64(result[off+8:], entry.GetTerm())
+		binary.LittleEndian.PutUint64(result[off+16:], entry.GetIndex())
+		binary.LittleEndian.PutUint32(result[off+24:], uint32(len(data)))
+		off += 32
+		off += copy(result[off:], data)
 	}
 	return result, nil
 }
@@ -507,11 +520,18 @@ func unmarshalRetainedEntriesMode(
 	}
 	wantDataBytes, err := reader.u64()
 	if err != nil || wantDataBytes > uint64(options.maxLiveBytes) ||
-		uint64(count) > uint64(len(data)-retainedPayloadHeaderBytes)/32 {
+		uint64(count) > uint64(len(data)-retainedPayloadHeaderBytes)/32 ||
+		wantDataBytes > uint64(len(data)-retainedPayloadHeaderBytes)-uint64(count)*32 {
 		return nil, fmt.Errorf("%w: retained payload geometry", ErrCorrupt)
+	}
+	slabs := make([]entrySlab, int(count))
+	var payloadArena []byte
+	if detach && wantDataBytes > 0 {
+		payloadArena = make([]byte, int(wantDataBytes))
 	}
 	entries := make([]*pb.Entry, int(count))
 	var dataBytes uint64
+	arenaOff := 0
 	for position := range entries {
 		entryType, decodeErr := reader.u32()
 		if decodeErr != nil {
@@ -542,15 +562,26 @@ func unmarshalRetainedEntriesMode(
 		if decodeErr != nil {
 			return nil, decodeErr
 		}
-		typeValue := pb.EntryType(entryType)
-		entryData := payload
+		slab := &slabs[position]
+		slab.entryType = pb.EntryType(entryType)
+		slab.term = term
+		slab.index = index
+		slab.entry.Type = &slab.entryType
+		slab.entry.Term = &slab.term
+		slab.entry.Index = &slab.index
 		if detach {
-			entryData = append([]byte(nil), payload...)
+			if len(payload) > 0 {
+				if arenaOff+len(payload) > len(payloadArena) {
+					return nil, fmt.Errorf("%w: retained data length", ErrCorrupt)
+				}
+				n := copy(payloadArena[arenaOff:arenaOff+len(payload)], payload)
+				slab.entry.Data = payloadArena[arenaOff : arenaOff+n : arenaOff+n]
+				arenaOff += n
+			}
+		} else {
+			slab.entry.Data = payload
 		}
-		entries[position] = &pb.Entry{
-			Type: entryTypePointer(typeValue), Term: uint64Pointer(term), Index: uint64Pointer(index),
-			Data: entryData,
-		}
+		entries[position] = &slab.entry
 		dataBytes += uint64(length)
 	}
 	if err := reader.done(); err != nil {

@@ -186,9 +186,19 @@ func (s *StreamReader) NextStatement() (ChunkKind, []byte, CopyHeader, error) {
 		i := 0
 		n := len(chunk)
 		for i < n {
-			c := chunk[i]
 			switch mode {
 			case lexNormal:
+				if run := findSQLNormalSpecial(chunk[i:]); run < 0 {
+					hasCode = true
+					s.stmtBuf = append(s.stmtBuf, chunk[i:]...)
+					i = n
+					continue
+				} else if run > 0 {
+					hasCode = true
+					s.stmtBuf = append(s.stmtBuf, chunk[i:i+run]...)
+					i += run
+				}
+				c := chunk[i]
 				switch c {
 				case ' ', '\t', '\r', '\n':
 					if hasCode {
@@ -270,9 +280,13 @@ func (s *StreamReader) NextStatement() (ChunkKind, []byte, CopyHeader, error) {
 				}
 
 			case lexSingleQuote:
-				s.stmtBuf = append(s.stmtBuf, c)
-				i++
-				if c == '\'' {
+				if next := bytes.IndexByte(chunk[i:], '\''); next < 0 {
+					s.stmtBuf = append(s.stmtBuf, chunk[i:]...)
+					i = n
+					continue
+				} else {
+					s.stmtBuf = append(s.stmtBuf, chunk[i:i+next+1]...)
+					i += next + 1
 					if i < n && chunk[i] == '\'' {
 						s.stmtBuf = append(s.stmtBuf, '\'')
 						i++
@@ -282,24 +296,35 @@ func (s *StreamReader) NextStatement() (ChunkKind, []byte, CopyHeader, error) {
 				}
 
 			case lexEscapeQuote:
-				s.stmtBuf = append(s.stmtBuf, c)
-				i++
-				if c == '\\' && i < n {
-					s.stmtBuf = append(s.stmtBuf, chunk[i])
-					i++
-				} else if c == '\'' {
-					if i < n && chunk[i] == '\'' {
-						s.stmtBuf = append(s.stmtBuf, '\'')
+				if next := findQuoteOrSlash(chunk[i:]); next < 0 {
+					s.stmtBuf = append(s.stmtBuf, chunk[i:]...)
+					i = n
+					continue
+				} else {
+					c := chunk[i+next]
+					s.stmtBuf = append(s.stmtBuf, chunk[i:i+next+1]...)
+					i += next + 1
+					if c == '\\' && i < n {
+						s.stmtBuf = append(s.stmtBuf, chunk[i])
 						i++
-					} else {
-						mode = lexNormal
+					} else if c == '\'' {
+						if i < n && chunk[i] == '\'' {
+							s.stmtBuf = append(s.stmtBuf, '\'')
+							i++
+						} else {
+							mode = lexNormal
+						}
 					}
 				}
 
 			case lexDoubleQuote:
-				s.stmtBuf = append(s.stmtBuf, c)
-				i++
-				if c == '"' {
+				if next := bytes.IndexByte(chunk[i:], '"'); next < 0 {
+					s.stmtBuf = append(s.stmtBuf, chunk[i:]...)
+					i = n
+					continue
+				} else {
+					s.stmtBuf = append(s.stmtBuf, chunk[i:i+next+1]...)
+					i += next + 1
 					if i < n && chunk[i] == '"' {
 						s.stmtBuf = append(s.stmtBuf, '"')
 						i++
@@ -309,27 +334,44 @@ func (s *StreamReader) NextStatement() (ChunkKind, []byte, CopyHeader, error) {
 				}
 
 			case lexDollarQuote:
-				if c == '$' && i+len(dollarTag) <= n && bytes.Equal(chunk[i:i+len(dollarTag)], dollarTag) {
-					s.stmtBuf = append(s.stmtBuf, dollarTag...)
-					i += len(dollarTag)
-					mode = lexNormal
+				if next := bytes.IndexByte(chunk[i:], '$'); next < 0 {
+					s.stmtBuf = append(s.stmtBuf, chunk[i:]...)
+					i = n
+					continue
 				} else {
-					s.stmtBuf = append(s.stmtBuf, c)
-					i++
+					if next > 0 {
+						s.stmtBuf = append(s.stmtBuf, chunk[i:i+next]...)
+						i += next
+					}
+					if i+len(dollarTag) <= n && bytes.Equal(chunk[i:i+len(dollarTag)], dollarTag) {
+						s.stmtBuf = append(s.stmtBuf, dollarTag...)
+						i += len(dollarTag)
+						mode = lexNormal
+					} else {
+						s.stmtBuf = append(s.stmtBuf, '$')
+						i++
+					}
 				}
 
 			case lexBlockComment:
-				if c == '/' && i+1 < n && chunk[i+1] == '*' {
-					blockDepth++
-					i += 2
-				} else if c == '*' && i+1 < n && chunk[i+1] == '/' {
-					blockDepth--
-					i += 2
-					if blockDepth == 0 {
-						mode = lexNormal
-					}
+				if next := findCommentSpecial(chunk[i:]); next < 0 {
+					i = n
+					continue
 				} else {
-					i++
+					i += next
+					c := chunk[i]
+					if c == '/' && i+1 < n && chunk[i+1] == '*' {
+						blockDepth++
+						i += 2
+					} else if c == '*' && i+1 < n && chunk[i+1] == '/' {
+						blockDepth--
+						i += 2
+						if blockDepth == 0 {
+							mode = lexNormal
+						}
+					} else {
+						i++
+					}
 				}
 			}
 		}

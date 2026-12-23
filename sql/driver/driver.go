@@ -949,7 +949,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 			if expandedRoles, ok := ExpandVirtualPGRolesStar(src, tree.Select); ok {
 				relName := tree.Select.From[0].Name
 				isShadowed := false
-				if !strings.HasPrefix(strings.ToLower(relName), "pg_catalog.") {
+				if !hasPrefixFoldASCII(relName, "pg_catalog.") {
 					if c.db == nil {
 						tbl, _, _ := c.temps.lookup(relName)
 						isShadowed = tbl != nil
@@ -967,7 +967,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 			} else if expandedExt, ok := ExpandVirtualPGExtensionStar(src, tree.Select); ok {
 				relName := tree.Select.From[0].Name
 				isShadowed := false
-				if !strings.HasPrefix(strings.ToLower(relName), "pg_catalog.") {
+				if !hasPrefixFoldASCII(relName, "pg_catalog.") {
 					if c.db == nil {
 						tbl, _, _ := c.temps.lookup(relName)
 						isShadowed = tbl != nil

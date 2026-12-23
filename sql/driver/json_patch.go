@@ -199,9 +199,10 @@ func appendScalarJSONFallback(dst []byte, value any) ([]byte, error) {
 }
 
 type jsonObjectPatch struct {
-	column     string
-	value      []byte // valid raw JSON bytes
-	lastMember int    // -1 = missing (append), -2 = shadowed by later patch, >=0 = replace member index
+	column        string
+	value         []byte // valid raw JSON bytes
+	lastMember    int    // -1 = missing (append), -2 = shadowed by later patch, >=0 = replace member index
+	lastOldValLen int    // byte length of value at lastMember (used to compute exact output size in pass 1)
 }
 
 // patchJSONObject applies top-level key patches to a JSON object document using
@@ -297,11 +298,12 @@ func patchJSONObjectInto(
 	}
 
 	// Deduplicate patches so the last patch for any column wins.
-	const linearPatchLimit = 8
+	const linearPatchLimit = 16
 	var byColumn map[string]int
 	if len(patches) <= linearPatchLimit {
 		for i := range patches {
 			patches[i].lastMember = -1
+			patches[i].lastOldValLen = 0
 			for prev := 0; prev < i; prev++ {
 				if patches[prev].lastMember != -2 && patches[prev].column == patches[i].column {
 					patches[prev].lastMember = -2
@@ -315,18 +317,24 @@ func patchJSONObjectInto(
 				patches[prev].lastMember = -2
 			}
 			patches[i].lastMember = -1
+			patches[i].lastOldValLen = 0
 			byColumn[patches[i].column] = i
 		}
 	}
 
+	// Pass 1: find the last member index for every patched key while summing
+	// exact compact base size so we avoid a separate ObjectIter pass.
 	memberCount, _ := root.ObjectLen()
+	var baseBytes int64
 	var keyScratch [64]byte
 	keyText := keyScratch[:0]
 	for member := 0; ; member++ {
-		key, _, hasNext := iter.NextRaw()
+		key, value, hasNext := iter.NextRaw()
 		if !hasNext {
 			break
 		}
+		valLen := len(value.Bytes())
+		baseBytes += int64(len(key.Bytes()) + 1 + valLen)
 		var keyBytes []byte
 		if raw, clean := key.StringBytes(); clean {
 			keyBytes = raw
@@ -342,11 +350,13 @@ func patchJSONObjectInto(
 			for i := range patches {
 				if patches[i].lastMember != -2 && string(keyBytes) == patches[i].column {
 					patches[i].lastMember = member
+					patches[i].lastOldValLen = valLen
 					break
 				}
 			}
 		} else if idx, exists := byColumn[string(keyBytes)]; exists {
 			patches[idx].lastMember = member
+			patches[idx].lastOldValLen = valLen
 		}
 	}
 
@@ -355,63 +365,29 @@ func patchJSONObjectInto(
 	if len(patches) > linearPatchLimit {
 		replacementAt = make(map[int]int, len(patches))
 	}
+	netBytes := int64(2) + baseBytes // '{' and '}'
 	for i := range patches {
 		switch patches[i].lastMember {
 		case -2:
 			continue
 		case -1:
 			missing++
+			netBytes += int64(jsonStringEncodedLen(byteview.Bytes(patches[i].column)) + 1 + len(patches[i].value))
 		default:
+			netBytes += int64(len(patches[i].value) - patches[i].lastOldValLen)
 			if replacementAt != nil {
 				replacementAt[patches[i].lastMember] = i
 			}
 		}
 	}
-
-	// Pre-compute exact compact output size to enforce maxDocumentBytes before allocating.
-	updatedBytes := 2 // '{' and '}'
 	outputMembers := memberCount + missing
 	if outputMembers > 1 {
-		updatedBytes += outputMembers - 1 // commas
+		netBytes += int64(outputMembers - 1) // commas
 	}
-	iter, _ = root.ObjectIter()
-	for member := 0; ; member++ {
-		key, value, hasNext := iter.NextRaw()
-		if !hasNext {
-			break
-		}
-		valueBytes := value.Bytes()
-		if replacementAt != nil {
-			if idx, replace := replacementAt[member]; replace {
-				valueBytes = patches[idx].value
-			}
-		} else {
-			for i := range patches {
-				if patches[i].lastMember == member {
-					valueBytes = patches[i].value
-					break
-				}
-			}
-		}
-		add := len(key.Bytes()) + 1 + len(valueBytes)
-		if maxDocumentBytes > 0 && (updatedBytes > maxDocumentBytes || add > maxDocumentBytes-updatedBytes) {
-			return nil, durable.ErrDocumentTooLarge
-		}
-		updatedBytes += add
-	}
-	for i := range patches {
-		if patches[i].lastMember != -1 {
-			continue
-		}
-		add := jsonStringEncodedLen(byteview.Bytes(patches[i].column)) + 1 + len(patches[i].value)
-		if maxDocumentBytes > 0 && (updatedBytes > maxDocumentBytes || add > maxDocumentBytes-updatedBytes) {
-			return nil, durable.ErrDocumentTooLarge
-		}
-		updatedBytes += add
-	}
-	if maxDocumentBytes > 0 && updatedBytes > maxDocumentBytes {
+	if maxDocumentBytes > 0 && netBytes > int64(maxDocumentBytes) {
 		return nil, durable.ErrDocumentTooLarge
 	}
+	updatedBytes := int(netBytes)
 
 	out := dst[:0]
 	if cap(out) < updatedBytes {

@@ -366,6 +366,11 @@ func (c *columnValues) spell(at, rows int, b *storeio.ColumnBlock) []vibejson.Ra
 // scanSpans cuts the job's key range into spans of about one batch of rows. It
 // hands them to m to reduce here and now or, when m is nil, to the workers.
 func (pool *filePool) scanSpans(m *fileMerge) {
+	if m != nil && pool.job.overlay == nil && pool.job.scanRange == nil &&
+		pool.job.skip == nil && pool.job.p.singleRow && !pool.job.p.grouped &&
+		pool.job.p.tryRunLateMatAgg(pool, m) {
+		return
+	}
 	job, st := &pool.job, &pool.scan
 	st.seq, st.out = 0, fileScanResult{}
 	rest := pool.span()

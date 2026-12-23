@@ -2,6 +2,7 @@ package multiraft
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"slices"
 	"sync"
@@ -56,12 +57,65 @@ type laneGroupSnapshotEntry struct {
 	ok         bool
 }
 
-// laneGroupSnapshot is an immutable map of active groups in one lane whose
-// per-group entries update lock-free in O(1) via atomic.Pointer without
-// cloning the whole lane map on every epoch change.
+func hashGroupKey(k raftmember.GroupKey) uint64 {
+	h := binary.LittleEndian.Uint64(k.GroupID[:8]) ^
+		binary.LittleEndian.Uint64(k.GroupID[8:]) ^
+		binary.LittleEndian.Uint64(k.ShardIncarnation[:8]) ^
+		binary.LittleEndian.Uint64(k.ClusterID[:8]) ^
+		k.TopologyRecoveryEpoch
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	return h
+}
+
+func groupSlotTableSize(count int) int {
+	size := 4
+	for size < count*2 {
+		size <<= 1
+	}
+	return size
+}
+
+type laneGroupSnapshotSlot struct {
+	key  raftmember.GroupKey
+	slot *atomic.Pointer[laneGroupSnapshotEntry]
+}
+
+// laneGroupSnapshot is an immutable open-addressed slot table of active groups
+// in one lane whose per-group entries update lock-free in O(1) via
+// atomic.Pointer without cloning the table on every epoch change or calling
+// into the Go map runtime on reads.
 type laneGroupSnapshot struct {
 	closed bool
-	groups map[raftmember.GroupKey]*atomic.Pointer[laneGroupSnapshotEntry]
+	count  int
+	slots  []laneGroupSnapshotSlot // power-of-two table (slot == nil means empty)
+}
+
+func (snap *laneGroupSnapshot) lookupSlot(key raftmember.GroupKey) *atomic.Pointer[laneGroupSnapshotEntry] {
+	if len(snap.slots) == 0 {
+		return nil
+	}
+	mask := uint64(len(snap.slots) - 1)
+	for pos := hashGroupKey(key) & mask; ; pos = (pos + 1) & mask {
+		entry := snap.slots[pos]
+		if entry.slot == nil {
+			return nil
+		}
+		if entry.key == key {
+			return entry.slot
+		}
+	}
+}
+
+func insertGroupSnapshotSlot(slots []laneGroupSnapshotSlot, key raftmember.GroupKey, slot *atomic.Pointer[laneGroupSnapshotEntry]) {
+	mask := uint64(len(slots) - 1)
+	for pos := hashGroupKey(key) & mask; ; pos = (pos + 1) & mask {
+		if slots[pos].slot == nil {
+			slots[pos] = laneGroupSnapshotSlot{key: key, slot: slot}
+			return
+		}
+	}
 }
 
 // laneReadAuthorityEntry is an immutable per-group value cut published for
@@ -83,18 +137,23 @@ type laneReadAuthorityEntry struct {
 	validatable    bool
 }
 
-// laneReadAuthoritySnapshot is an immutable per-lane slot table of warm
-// read-authority state. The outer table only rebuilds on Add, Remove,
+type laneReadAuthoritySlot struct {
+	key  raftmember.GroupKey
+	slot *atomic.Pointer[laneReadAuthorityEntry]
+}
+
+// laneReadAuthoritySnapshot is an immutable per-lane open-addressed slot table
+// of warm read-authority state. The outer table only rebuilds on Add, Remove,
 // fault/quiesce membership transitions, or Close; per-group invalidations and
 // refreshes update only that group's atomic.Pointer slot in O(1) without
 // affecting sibling groups on the same lane. Single-group lanes store their
-// single slot inline to avoid map lookup on the hot path.
+// single slot inline to avoid table probing on the hot path.
 type laneReadAuthoritySnapshot struct {
 	closed    bool
 	hasSingle bool
 	singleKey raftmember.GroupKey
 	single    *atomic.Pointer[laneReadAuthorityEntry]
-	groups    map[raftmember.GroupKey]*atomic.Pointer[laneReadAuthorityEntry]
+	slots     []laneReadAuthoritySlot // power-of-two table (slot == nil means empty)
 }
 
 func (snap *laneReadAuthoritySnapshot) lookupSlot(key raftmember.GroupKey) *atomic.Pointer[laneReadAuthorityEntry] {
@@ -104,7 +163,29 @@ func (snap *laneReadAuthoritySnapshot) lookupSlot(key raftmember.GroupKey) *atom
 		}
 		return nil
 	}
-	return snap.groups[key]
+	if len(snap.slots) == 0 {
+		return nil
+	}
+	mask := uint64(len(snap.slots) - 1)
+	for pos := hashGroupKey(key) & mask; ; pos = (pos + 1) & mask {
+		entry := snap.slots[pos]
+		if entry.slot == nil {
+			return nil
+		}
+		if entry.key == key {
+			return entry.slot
+		}
+	}
+}
+
+func insertReadAuthoritySlot(slots []laneReadAuthoritySlot, key raftmember.GroupKey, slot *atomic.Pointer[laneReadAuthorityEntry]) {
+	mask := uint64(len(slots) - 1)
+	for pos := hashGroupKey(key) & mask; ; pos = (pos + 1) & mask {
+		if slots[pos].slot == nil {
+			slots[pos] = laneReadAuthoritySlot{key: key, slot: slot}
+			return
+		}
+	}
 }
 
 type executionLane struct {
@@ -130,9 +211,9 @@ func (lane *executionLane) invalidateAllReadAuthorityLocked() {
 		}
 		return
 	}
-	for _, slot := range snap.groups {
-		if slot != nil && slot.Load() != nil {
-			slot.Store(nil)
+	for _, entry := range snap.slots {
+		if entry.slot != nil && entry.slot.Load() != nil {
+			entry.slot.Store(nil)
 		}
 	}
 }
@@ -249,11 +330,14 @@ func (lane *executionLane) syncReadAuthorityTableLocked() {
 				}
 			}
 		} else {
-			for key, slot := range prev.groups {
-				group := lane.host.groups[key]
+			for _, entry := range prev.slots {
+				if entry.slot == nil {
+					continue
+				}
+				group := lane.host.groups[entry.key]
 				if !groupEligibleForReadAuthority(group) {
-					if slot != nil && slot.Load() != nil {
-						slot.Store(nil)
+					if entry.slot.Load() != nil {
+						entry.slot.Store(nil)
 					}
 					if group != nil {
 						group.readAuthoritySlot = nil
@@ -302,7 +386,7 @@ func (lane *executionLane) syncReadAuthorityTableLocked() {
 		lane.readAuthorityRev = lane.host.snapshotRev
 		return
 	}
-	groups := make(map[raftmember.GroupKey]*atomic.Pointer[laneReadAuthorityEntry], activeCount)
+	slots := make([]laneReadAuthoritySlot, groupSlotTableSize(activeCount))
 	for key, group := range lane.host.groups {
 		if !groupEligibleForReadAuthority(group) {
 			continue
@@ -319,9 +403,9 @@ func (lane *executionLane) syncReadAuthorityTableLocked() {
 			}
 		}
 		group.readAuthoritySlot = slot
-		groups[key] = slot
+		insertReadAuthoritySlot(slots, key, slot)
 	}
-	lane.readAuthoritySnap.Store(&laneReadAuthoritySnapshot{groups: groups})
+	lane.readAuthoritySnap.Store(&laneReadAuthoritySnapshot{slots: slots})
 	lane.readAuthorityRev = lane.host.snapshotRev
 }
 
@@ -373,16 +457,18 @@ func (lane *executionLane) syncSnapshotLocked() {
 	if lane.host.snapshotRev == lane.snapshotRev && lane.snapshot.Load() != nil {
 		return
 	}
-	groups := make(map[raftmember.GroupKey]*atomic.Pointer[laneGroupSnapshotEntry], len(lane.host.groups))
+	slots := make([]laneGroupSnapshotSlot, groupSlotTableSize(len(lane.host.groups)))
+	count := 0
 	for key, group := range lane.host.groups {
 		if entry, ok := captureGroupSnapshotEntry(group); ok {
 			slot := new(atomic.Pointer[laneGroupSnapshotEntry])
 			copyEntry := entry
 			slot.Store(&copyEntry)
-			groups[key] = slot
+			insertGroupSnapshotSlot(slots, key, slot)
+			count++
 		}
 	}
-	lane.snapshot.Store(&laneGroupSnapshot{groups: groups})
+	lane.snapshot.Store(&laneGroupSnapshot{count: count, slots: slots})
 	lane.snapshotRev = lane.host.snapshotRev
 }
 
@@ -396,7 +482,7 @@ func (lane *executionLane) syncGroupEpochsLocked(key raftmember.GroupKey) {
 		return
 	}
 	nextEntry, nextOK := captureGroupSnapshotEntry(lane.host.groups[key])
-	if slot, exists := snap.groups[key]; exists && slot != nil {
+	if slot := snap.lookupSlot(key); slot != nil {
 		prev := slot.Load()
 		prevOK := prev != nil && prev.ok
 		if nextOK == prevOK && (!nextOK || nextEntry == *prev) {
@@ -413,15 +499,18 @@ func (lane *executionLane) syncGroupEpochsLocked(key raftmember.GroupKey) {
 	if !nextOK {
 		return
 	}
-	groups := make(map[raftmember.GroupKey]*atomic.Pointer[laneGroupSnapshotEntry], len(snap.groups)+1)
-	for k, v := range snap.groups {
-		groups[k] = v
+	nextCount := snap.count + 1
+	slots := make([]laneGroupSnapshotSlot, groupSlotTableSize(nextCount))
+	for _, entry := range snap.slots {
+		if entry.slot != nil {
+			insertGroupSnapshotSlot(slots, entry.key, entry.slot)
+		}
 	}
 	slot := new(atomic.Pointer[laneGroupSnapshotEntry])
 	copyEntry := nextEntry
 	slot.Store(&copyEntry)
-	groups[key] = slot
-	lane.snapshot.Store(&laneGroupSnapshot{groups: groups})
+	insertGroupSnapshotSlot(slots, key, slot)
+	lane.snapshot.Store(&laneGroupSnapshot{count: nextCount, slots: slots})
 }
 
 // ExecutionLanes routes each group to one immutable single-owner Host lane.
@@ -1794,8 +1883,8 @@ func (set *ExecutionLanes) PublishedLogicalEpochs(
 	if snap == nil || snap.closed {
 		return 0, 0, 0, 0, 0, 0, false
 	}
-	slot, found := snap.groups[key]
-	if !found || slot == nil {
+	slot := snap.lookupSlot(key)
+	if slot == nil {
 		return 0, 0, 0, 0, 0, 0, false
 	}
 	entry := slot.Load()

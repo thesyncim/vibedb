@@ -1,7 +1,10 @@
 package seglog
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"errors"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,6 +16,8 @@ type metadataStore struct {
 	dir               string
 	file              *os.File
 	key               [32]byte
+	authMAC           hash.Hash
+	authSum           [32]byte
 	slot              metadataSlot
 	slotIndex         uint8
 	slotBuffer        [metadataSlotBytes]byte
@@ -48,7 +53,22 @@ func (store *metadataStore) carryCheckpointRetirements(next *metadataSlot) error
 		return ErrCorrupt
 	}
 	working := *next
-	protected := make(map[fileID]struct{}, 4)
+	var protected [4]fileID
+	protectedN := 0
+	hasProtected := func(id fileID) bool {
+		for i := range protectedN {
+			if protected[i] == id {
+				return true
+			}
+		}
+		return false
+	}
+	addProtected := func(id fileID) {
+		if !hasProtected(id) {
+			protected[protectedN] = id
+			protectedN++
+		}
+	}
 	for _, ref := range checkpointRefs(working) {
 		if ref.id == (fileID{}) {
 			if ref.hash != ([32]byte{}) {
@@ -59,7 +79,7 @@ func (store *metadataStore) carryCheckpointRetirements(next *metadataSlot) error
 		if ref.hash == ([32]byte{}) {
 			return ErrCorrupt
 		}
-		protected[ref.id] = struct{}{}
+		addProtected(ref.id)
 	}
 	// publish overwrites the bank opposite slotIndex. The selected bank is the
 	// post-publication fallback bank and must remain protected as a whole.
@@ -73,25 +93,32 @@ func (store *metadataStore) carryCheckpointRetirements(next *metadataSlot) error
 		if ref.hash == ([32]byte{}) {
 			return ErrCorrupt
 		}
-		protected[ref.id] = struct{}{}
+		addProtected(ref.id)
 	}
 
-	queued := make(map[fileID][32]byte, maxRetiredCheckpoints)
+	var queued [maxRetiredCheckpoints]checkpointRef
+	queuedN := 0
+	findQueued := func(id fileID) ([32]byte, bool) {
+		for i := range queuedN {
+			if queued[i].id == id {
+				return queued[i].hash, true
+			}
+		}
+		return [32]byte{}, false
+	}
 	for i := 0; i < int(working.RetiredCheckpointCount); i++ {
 		ref := working.RetiredCheckpoints[i]
 		if ref.ID == (fileID{}) || ref.Hash == ([32]byte{}) {
 			return ErrCorrupt
 		}
-		if _, survives := protected[ref.ID]; survives {
+		if hasProtected(ref.ID) {
 			return ErrCorrupt
 		}
-		if previous, exists := queued[ref.ID]; exists {
-			if previous != ref.Hash {
-				return ErrCorrupt
-			}
+		if _, exists := findQueued(ref.ID); exists {
 			return ErrCorrupt
 		}
-		queued[ref.ID] = ref.Hash
+		queued[queuedN] = checkpointRef{id: ref.ID, hash: ref.Hash}
+		queuedN++
 	}
 
 	// A bank that is not currently valid is healed by a later authenticated
@@ -111,10 +138,10 @@ func (store *metadataStore) carryCheckpointRetirements(next *metadataSlot) error
 			if ref.hash == ([32]byte{}) {
 				return ErrCorrupt
 			}
-			if _, survives := protected[ref.id]; survives {
+			if hasProtected(ref.id) {
 				continue
 			}
-			if previous, exists := queued[ref.id]; exists {
+			if previous, exists := findQueued(ref.id); exists {
 				if previous != ref.hash {
 					return ErrCorrupt
 				}
@@ -125,7 +152,8 @@ func (store *metadataStore) carryCheckpointRetirements(next *metadataSlot) error
 			}
 			working.RetiredCheckpoints[working.RetiredCheckpointCount] = retiredCheckpointDescriptor{ID: ref.id, Hash: ref.hash}
 			working.RetiredCheckpointCount++
-			queued[ref.id] = ref.hash
+			queued[queuedN] = ref
+			queuedN++
 		}
 	}
 	*next = working
@@ -190,7 +218,7 @@ func createMetadataStore(dir string, initial metadataSlot, key [32]byte) (*metad
 	if err != nil {
 		return nil, err
 	}
-	store := &metadataStore{dir: dir, file: file, key: key, slot: initial, bankSlots: [2]metadataSlot{initial, initial}, bankUsable: [2]bool{true, true}, bankHealthy: [2]bool{true, true}, bankRecoveryFloor: [2]uint64{metadataCatalogStart, metadataCatalogStart}}
+	store := &metadataStore{dir: dir, file: file, key: key, authMAC: hmac.New(sha256.New, key[:]), slot: initial, bankSlots: [2]metadataSlot{initial, initial}, bankUsable: [2]bool{true, true}, bankHealthy: [2]bool{true, true}, bankRecoveryFloor: [2]uint64{metadataCatalogStart, metadataCatalogStart}}
 	clean := true
 	defer func() {
 		if clean {
@@ -204,7 +232,7 @@ func createMetadataStore(dir string, initial metadataSlot, key [32]byte) (*metad
 	if err = preallocateMetadataRing(file); err != nil {
 		return nil, err
 	}
-	if err = marshalMetadataSlot(store.slotBuffer[:], initial, key); err != nil {
+	if err = marshalMetadataSlotMAC(store.slotBuffer[:], initial, store.authMAC, &store.authSum); err != nil {
 		return nil, err
 	}
 	if err = writeFullAt(file, store.slotBuffer[:], metadataSlot0Offset); err == nil {
@@ -231,7 +259,7 @@ func openMetadataStore(dir string, logID [16]byte, key [32]byte) (*metadataStore
 	if err != nil {
 		return nil, nil, err
 	}
-	store := &metadataStore{dir: dir, file: file, key: key}
+	store := &metadataStore{dir: dir, file: file, key: key, authMAC: hmac.New(sha256.New, key[:])}
 	var slots [2]metadataSlot
 	var valid [2]bool
 	var usedPrevious [2]bool
@@ -377,7 +405,7 @@ func readCatalogBounded(dir string, file *os.File, slot metadataSlot, key [32]by
 	} else if slot.Active.PreviousID != lastID || slot.Active.Generation != lastGeneration+1 || slot.Active.PreviousHash != lastHash {
 		return nil, checkpointBase{}, false, ErrCorrupt
 	}
-	owners := []fileID{slot.Active.FileID, slot.Pending.FileID, slot.Reserves[0].FileID, slot.Reserves[1].FileID}
+	owners := [4]fileID{slot.Active.FileID, slot.Pending.FileID, slot.Reserves[0].FileID, slot.Reserves[1].FileID}
 	for ownerIndex, id := range owners {
 		if id == (fileID{}) {
 			continue
@@ -467,7 +495,10 @@ func (store *metadataStore) prepareAndSync(next metadataSlot, record *catalogRec
 		record.Generation = next.Generation
 		record.PreviousTail = store.slot.CatalogTail
 		record.PreviousHash = store.slot.CatalogHash
-		digest, err := marshalCatalogRecord(store.recordBuf[:], *record, store.key)
+		if store.authMAC == nil {
+			store.authMAC = hmac.New(sha256.New, store.key[:])
+		}
+		digest, err := marshalCatalogRecordMAC(store.recordBuf[:], *record, store.authMAC, &store.authSum)
 		if err != nil {
 			return preparedMetadataPublish{}, err
 		}
@@ -483,7 +514,10 @@ func (store *metadataStore) prepareAndSync(next metadataSlot, record *catalogRec
 	} else if next.CatalogTail != store.slot.CatalogTail || next.CatalogHash != store.slot.CatalogHash {
 		return preparedMetadataPublish{}, ErrCorrupt
 	}
-	if err := marshalMetadataSlot(store.slotBuffer[:], next, store.key); err != nil {
+	if store.authMAC == nil {
+		store.authMAC = hmac.New(sha256.New, store.key[:])
+	}
+	if err := marshalMetadataSlotMAC(store.slotBuffer[:], next, store.authMAC, &store.authSum); err != nil {
 		return preparedMetadataPublish{}, err
 	}
 	nextIndex := store.slotIndex ^ 1

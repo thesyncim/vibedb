@@ -250,7 +250,7 @@ func (s *session) handleParse() error {
 		// The unnamed statement is replaceable by design; a named one is not,
 		// and silently replacing it would strand any portal built from it on a
 		// plan the client believes it still has.
-		if _, exists := s.statements[m.name]; exists {
+		if old != nil {
 			return newError(sqlstateDuplicateStatement,
 				fmt.Sprintf("prepared statement %q already exists", m.name))
 		}

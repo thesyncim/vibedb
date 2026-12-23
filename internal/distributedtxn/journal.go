@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"sync"
 	"time"
 )
@@ -466,6 +465,7 @@ func (j *Journal) isTornEOFTail(offset, size int64) bool {
 	const scanChunkBytes = 64 << 10
 	buf := make([]byte, scanChunkBytes)
 	var candHeader [journalEntryHeaderBytes]byte
+	var candBuf []byte
 	pos := offset + 1
 	for pos < size {
 		toRead := min(int64(len(buf)), size-pos)
@@ -487,7 +487,15 @@ func (j *Journal) isTornEOFTail(offset, size int64) bool {
 					if ok {
 						entryBytes := int64(journalEntryHeaderBytes) + payloadBytes + 4
 						if cand+entryBytes <= size {
-							candEntry := make([]byte, entryBytes)
+							var candEntry []byte
+							if entryBytes <= 1<<20 {
+								if int64(cap(candBuf)) < entryBytes {
+									candBuf = make([]byte, entryBytes)
+								}
+								candEntry = candBuf[:entryBytes]
+							} else {
+								candEntry = make([]byte, entryBytes)
+							}
 							if _, readErr := j.file.ReadAt(candEntry, cand); readErr == nil &&
 								binary.LittleEndian.Uint32(candEntry[len(candEntry)-4:]) ==
 									crc32.Checksum(candEntry[:len(candEntry)-4], castagnoli) {
@@ -526,6 +534,7 @@ func (j *Journal) recover() error {
 	}
 	var offset int64
 	var header [journalEntryHeaderBytes]byte
+	var entryScratch []byte
 	var targetScratch []TransactionTargetRef
 	var identityScratch []byte
 	for offset < size {
@@ -553,7 +562,15 @@ func (j *Journal) recover() error {
 			}
 			return ErrCorrupt
 		}
-		entry := make([]byte, entryBytes)
+		var entry []byte
+		if entryBytes <= 1<<20 {
+			if int64(cap(entryScratch)) < entryBytes {
+				entryScratch = make([]byte, entryBytes)
+			}
+			entry = entryScratch[:entryBytes]
+		} else {
+			entry = make([]byte, entryBytes)
+		}
 		if _, err := j.file.ReadAt(entry, offset); err != nil {
 			return err
 		}
@@ -994,13 +1011,21 @@ func (j *Journal) addBarrierLocked(id ID, bucketBits uint8, scopes []IntentScope
 	}
 	j.barrierBits = bucketBits
 	for i := range scopes {
-		position := sort.Search(len(j.barrierIndex), func(index int) bool {
-			return j.barrierIndex[index].start >= scopes[i].Start
-		})
+		start := scopes[i].Start
+		lo, hi := 0, len(j.barrierIndex)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if j.barrierIndex[mid].start < start {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		position := lo
 		j.barrierIndex = append(j.barrierIndex, barrierScope{})
 		copy(j.barrierIndex[position+1:], j.barrierIndex[position:])
 		j.barrierIndex[position] = barrierScope{
-			start: scopes[i].Start, end: scopes[i].End, id: id,
+			start: start, end: scopes[i].End, id: id,
 		}
 	}
 }
@@ -1960,10 +1985,17 @@ func (j *Journal) scopeConflictLocked(bucketBits uint8, access []IntentScope) bo
 		return true
 	}
 	for i := range access {
-		position := sort.Search(len(j.barrierIndex), func(index int) bool {
-			return j.barrierIndex[index].end > access[i].Start
-		})
-		if position < len(j.barrierIndex) && j.barrierIndex[position].start < access[i].End {
+		start := access[i].Start
+		lo, hi := 0, len(j.barrierIndex)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if j.barrierIndex[mid].end <= start {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < len(j.barrierIndex) && j.barrierIndex[lo].start < access[i].End {
 			return true
 		}
 	}

@@ -113,6 +113,147 @@ func classify(src string) (statementKind, string) {
 	return kind, reason
 }
 
+// eqUpperASCII reports whether s equals upper (an ASCII uppercase literal)
+// under ASCII case folding without allocating.
+func eqUpperASCII(s, upper string) bool {
+	if len(s) != len(upper) {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		if c != upper[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func classifyWord(word string, s *scanner) (statementKind, string) {
+	switch len(word) {
+	case 0:
+		return kindEmpty, ""
+	case 2:
+		if eqUpperASCII(word, "DO") {
+			return kindCatalogSQL, ""
+		}
+	case 3:
+		switch {
+		case eqUpperASCII(word, "SET"):
+			if eqUpperASCII(s.word(), "ROLE") {
+				// Distinguish SQL `SET ROLE <name|NONE|DEFAULT>` from GUC
+				// assignment `SET role = <val>` / `SET role TO <val>`.
+				if !s.symbol('=') && !eqUpperASCII(s.peekWord(), "TO") {
+					return kindCatalogSQL, ""
+				}
+			}
+			return kindSet, ""
+		case eqUpperASCII(word, "END"):
+			return kindCommit, ""
+		}
+	case 4:
+		switch {
+		case eqUpperASCII(word, "WITH"):
+			return kindSelect, ""
+		case eqUpperASCII(word, "DROP"), eqUpperASCII(word, "CALL"):
+			return kindCatalogSQL, ""
+		case eqUpperASCII(word, "SHOW"):
+			return kindShow, ""
+		case eqUpperASCII(word, "COPY"):
+			return kindCopy, ""
+		case eqUpperASCII(word, "MOVE"):
+			return kindCatalogSQL, unsupportedStatements["MOVE"]
+		case eqUpperASCII(word, "LOCK"):
+			return kindCatalogSQL, unsupportedStatements["LOCK"]
+		}
+	case 5:
+		switch {
+		case eqUpperASCII(word, "TABLE"):
+			return kindSelect, ""
+		case eqUpperASCII(word, "MERGE"), eqUpperASCII(word, "ALTER"),
+			eqUpperASCII(word, "GRANT"), eqUpperASCII(word, "FETCH"),
+			eqUpperASCII(word, "CLOSE"):
+			return kindCatalogSQL, ""
+		case eqUpperASCII(word, "BEGIN"), eqUpperASCII(word, "START"):
+			return kindBegin, ""
+		case eqUpperASCII(word, "ABORT"):
+			return kindRollback, ""
+		case eqUpperASCII(word, "RESET"):
+			if eqUpperASCII(s.peekWord(), "ROLE") {
+				return kindCatalogSQL, ""
+			}
+			return kindReset, ""
+		}
+	case 6:
+		switch {
+		case eqUpperASCII(word, "SELECT"), eqUpperASCII(word, "VALUES"):
+			return kindSelect, ""
+		case eqUpperASCII(word, "INSERT"), eqUpperASCII(word, "UPDATE"),
+			eqUpperASCII(word, "DELETE"), eqUpperASCII(word, "CREATE"),
+			eqUpperASCII(word, "REVOKE"):
+			return kindCatalogSQL, ""
+		case eqUpperASCII(word, "COMMIT"):
+			return kindCommit, ""
+		case eqUpperASCII(word, "NOTIFY"):
+			return kindNotify, ""
+		case eqUpperASCII(word, "LISTEN"):
+			return kindListen, ""
+		case eqUpperASCII(word, "VACUUM"):
+			return kindCatalogSQL, unsupportedStatements["VACUUM"]
+		}
+	case 7:
+		switch {
+		case eqUpperASCII(word, "EXPLAIN"):
+			return kindSelect, ""
+		case eqUpperASCII(word, "COMMENT"), eqUpperASCII(word, "REFRESH"),
+			eqUpperASCII(word, "ANALYZE"), eqUpperASCII(word, "ANALYSE"):
+			return kindCatalogSQL, ""
+		case eqUpperASCII(word, "RELEASE"):
+			return kindReleaseSavepoint, ""
+		case eqUpperASCII(word, "DISCARD"):
+			return kindDiscard, ""
+		case eqUpperASCII(word, "REPLACE"):
+			return kindCatalogSQL, unsupportedStatements["REPLACE"]
+		case eqUpperASCII(word, "REINDEX"):
+			return kindCatalogSQL, unsupportedStatements["REINDEX"]
+		case eqUpperASCII(word, "CLUSTER"):
+			return kindCatalogSQL, unsupportedStatements["CLUSTER"]
+		case eqUpperASCII(word, "PREPARE"):
+			return kindCatalogSQL, unsupportedStatements["PREPARE"]
+		case eqUpperASCII(word, "EXECUTE"):
+			return kindCatalogSQL, unsupportedStatements["EXECUTE"]
+		case eqUpperASCII(word, "DECLARE"):
+			return kindCatalogSQL, unsupportedStatements["DECLARE"]
+		}
+	case 8:
+		switch {
+		case eqUpperASCII(word, "ROLLBACK"):
+			// ROLLBACK TO is a savepoint command, not a transaction-ending
+			// ROLLBACK. Peek before committing the kind so chained-transaction
+			// and bare-ROLLBACK parsing stay on the terminal path.
+			if eqUpperASCII(s.peekWord(), "TO") {
+				return kindRollbackToSavepoint, ""
+			}
+			return kindRollback, ""
+		case eqUpperASCII(word, "TRUNCATE"):
+			return kindCatalogSQL, ""
+		case eqUpperASCII(word, "UNLISTEN"):
+			return kindUnlisten, ""
+		}
+	case 9:
+		if eqUpperASCII(word, "SAVEPOINT") {
+			return kindSavepoint, ""
+		}
+	case 10:
+		if eqUpperASCII(word, "DEALLOCATE") {
+			return kindDeallocate, ""
+		}
+	}
+	return kindCatalogSQL, ""
+}
+
 func classifyCancelable(
 	src string,
 	check func() error,
@@ -133,84 +274,8 @@ func classifyCancelable(
 	if word == "" && s.pos < len(s.src) && s.src[s.pos] == '(' {
 		return kindSelect, "", nil
 	}
-	switch {
-	case word == "":
-		return kindEmpty, "", nil
-	case strings.EqualFold(word, "SELECT"), strings.EqualFold(word, "EXPLAIN"),
-		strings.EqualFold(word, "VALUES"), strings.EqualFold(word, "TABLE"),
-		strings.EqualFold(word, "WITH"):
-		return kindSelect, "", nil
-	case strings.EqualFold(word, "INSERT"), strings.EqualFold(word, "UPDATE"),
-		strings.EqualFold(word, "DELETE"), strings.EqualFold(word, "MERGE"),
-		strings.EqualFold(word, "CREATE"), strings.EqualFold(word, "CALL"), strings.EqualFold(word, "DO"),
-		strings.EqualFold(word, "ALTER"), strings.EqualFold(word, "DROP"), strings.EqualFold(word, "TRUNCATE"),
-		strings.EqualFold(word, "GRANT"), strings.EqualFold(word, "REVOKE"),
-		strings.EqualFold(word, "COMMENT"), strings.EqualFold(word, "FETCH"), strings.EqualFold(word, "CLOSE"),
-		strings.EqualFold(word, "REFRESH"),
-		strings.EqualFold(word, "ANALYZE"), strings.EqualFold(word, "ANALYSE"):
-		return kindCatalogSQL, "", nil
-	case strings.EqualFold(word, "BEGIN"), strings.EqualFold(word, "START"):
-		return kindBegin, "", nil
-	case strings.EqualFold(word, "COMMIT"), strings.EqualFold(word, "END"):
-		return kindCommit, "", nil
-	case strings.EqualFold(word, "ABORT"):
-		return kindRollback, "", nil
-	case strings.EqualFold(word, "ROLLBACK"):
-		// ROLLBACK TO is a savepoint command, not a transaction-ending
-		// ROLLBACK. Peek before committing the kind so chained-transaction
-		// and bare-ROLLBACK parsing stay on the terminal path.
-		if strings.EqualFold(s.peekWord(), "TO") {
-			return kindRollbackToSavepoint, "", nil
-		}
-		return kindRollback, "", nil
-	case strings.EqualFold(word, "SAVEPOINT"):
-		return kindSavepoint, "", nil
-	case strings.EqualFold(word, "RELEASE"):
-		return kindReleaseSavepoint, "", nil
-	case strings.EqualFold(word, "SET"):
-		if strings.EqualFold(s.word(), "ROLE") {
-			// Distinguish SQL `SET ROLE <name|NONE|DEFAULT>` from GUC
-			// assignment `SET role = <val>` / `SET role TO <val>`.
-			if !s.symbol('=') && !strings.EqualFold(s.peekWord(), "TO") {
-				return kindCatalogSQL, "", nil
-			}
-		}
-		return kindSet, "", nil
-	case strings.EqualFold(word, "RESET"):
-		if strings.EqualFold(s.peekWord(), "ROLE") {
-			return kindCatalogSQL, "", nil
-		}
-		return kindReset, "", nil
-	case strings.EqualFold(word, "SHOW"):
-		return kindShow, "", nil
-	case strings.EqualFold(word, "DISCARD"):
-		return kindDiscard, "", nil
-	case strings.EqualFold(word, "DEALLOCATE"):
-		return kindDeallocate, "", nil
-	case strings.EqualFold(word, "COPY"):
-		return kindCopy, "", nil
-	case strings.EqualFold(word, "LISTEN"):
-		return kindListen, "", nil
-	case strings.EqualFold(word, "UNLISTEN"):
-		return kindUnlisten, "", nil
-	case strings.EqualFold(word, "NOTIFY"):
-		return kindNotify, "", nil
-	}
-	// Preserve the protocol taxonomy for callers that inspect classification,
-	// while still handing the statement to the shared SQL front end. That front
-	// end owns the typed refusal used by both database/sql and pgwire, so the two
-	// adapters cannot diverge on SQLSTATE or wording. Bound the uppercase copy to
-	// the longest keyword in the fixed table; a maximal unknown token must not
-	// trigger a second input-sized allocation.
-	if len(word) <= len("DEALLOCATE") {
-		if reason, ok := unsupportedStatements[strings.ToUpper(word)]; ok {
-			return kindCatalogSQL, reason, nil
-		}
-	}
-	// Every remaining keyword is handed to the shared SQL front end. It owns
-	// the typed feature-not-supported taxonomy; an actually unknown word remains
-	// a positioned syntax error there.
-	return kindCatalogSQL, "", nil
+	kind, reason := classifyWord(word, &s)
+	return kind, reason, nil
 }
 
 type transactionMode struct {
@@ -247,14 +312,15 @@ func isolationName(level sqldriver.IsolationLevel, uncommitted bool) string {
 // parseIsolationName reads an isolation level as default_transaction_isolation
 // and transaction_isolation spell it.
 func parseIsolationName(value string) (level sqldriver.IsolationLevel, uncommitted, ok bool) {
-	switch strings.ToLower(strings.TrimSpace(strings.Trim(value, "'\""))) {
-	case "read uncommitted":
+	v := strings.TrimSpace(strings.Trim(value, "'\""))
+	switch {
+	case eqUpperASCII(v, "READ UNCOMMITTED"):
 		return sqldriver.IsolationReadCommitted, true, true
-	case "read committed":
+	case eqUpperASCII(v, "READ COMMITTED"):
 		return sqldriver.IsolationReadCommitted, false, true
-	case "repeatable read":
+	case eqUpperASCII(v, "REPEATABLE READ"):
 		return sqldriver.IsolationRepeatableRead, false, true
-	case "serializable":
+	case eqUpperASCII(v, "SERIALIZABLE"):
 		return sqldriver.IsolationSerializable, false, true
 	}
 	return sqldriver.IsolationDefault, false, false

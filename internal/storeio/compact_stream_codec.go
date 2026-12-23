@@ -32,6 +32,7 @@ const (
 	compactStreamAlphabet
 	compactStreamRankAffine
 	compactStreamStructural
+	compactStreamDictFSST
 	compactStreamKindLimit
 	compactDictionaryHashThreshold = 16
 	compactDictionaryScanPreferred = 128
@@ -85,25 +86,27 @@ type compactAlphabetPlan struct {
 // before reusing this workspace for the next column, so one fixed candidate
 // set serves every stream without per-column allocation churn.
 type compactStreamScratch struct {
-	candidates      [8]compactStreamEncoding
-	data            [8][]byte
-	dict            [8][][]byte
-	dictRowIDs      []uint32
-	dictOrder       []uint32
-	dictRemap       []uint32
-	alphabet        [8][]byte
-	integers        []int64
-	dates           []int32
-	parsed          []uint64
-	dictionaryTable []uint32
-	dictionaryStamp []uint32
-	dictionaryEpoch uint32
-	dictionarySeed  maphash.Seed
-	dictionaryReady bool
-	noStructural    bool
-	structuralBuf   []byte
-	structuralRows  [][]byte
-	structural      *StructuralScratch
+	candidates       [8]compactStreamEncoding
+	data             [8][]byte
+	dict             [8][][]byte
+	dictRowIDs       []uint32
+	dictOrder        []uint32
+	dictRemap        []uint32
+	alphabet         [8][]byte
+	integers         []int64
+	dates            []int32
+	parsed           []uint64
+	dictionaryTable  []uint32
+	dictionaryStamp  []uint32
+	dictionaryEpoch  uint32
+	dictionarySeed   maphash.Seed
+	dictionaryReady  bool
+	noStructural     bool
+	structuralBuf    []byte
+	structuralRows   [][]byte
+	structural       *StructuralScratch
+	tableDict        *TableDict
+	tableDictScratch *TableDictScratch
 }
 
 func (e compactStreamEncoding) encodedBytes() int {
@@ -281,7 +284,7 @@ func (s *compactStreamScratch) encodeShapeWithRankContext(
 		!(len(s.dict[0]) <= compactDictionaryHashThreshold && preferDictionaryScan) {
 		structuralLimit := min(bestBytes, dictionaryBytes)
 		if len(values[0]) >= 2 && values[0][0] == '"' && values[0][len(values[0])-1] == '"' {
-			if st, ok := s.tryEncodeStructural(values, structuralLimit); ok {
+			if st, ok := s.tryEncodeStructuralOrDictFSST(values, structuralLimit); ok {
 				return st
 			}
 		} else if !allIntegers && len(values[0]) > 0 &&
@@ -304,6 +307,99 @@ func (s *compactStreamScratch) encodeShapeWithRankContext(
 		return s.finishAlphabet(2, values, alphabet)
 	}
 	return s.candidates[bestSlot]
+}
+
+// tryEncodeStructuralOrDictFSST checks specialized binary string encoders
+// (Timestamp, UUID, IP) first, then prefers a shared TableDict VFD1 FSST
+// column (zero per-leaf training, 10 B header) before falling back to local
+// per-leaf FSST training.
+func (s *compactStreamScratch) tryEncodeStructuralOrDictFSST(values [][]byte, limit int) (compactStreamEncoding, bool) {
+	if s.tableDict == nil || s.tableDict.FSSTCount() == 0 {
+		return s.tryEncodeStructural(values, limit)
+	}
+	maxPayload := min(limit-compactStreamHeader, int(^uint16(0))+1)
+	if maxPayload <= structuralHdrLen {
+		return compactStreamEncoding{}, false
+	}
+	s.structuralRows = slices.Grow(s.structuralRows[:0], len(values))[:len(values)]
+	rows := s.structuralRows
+	for i, v := range values {
+		if len(v) < 2 || v[0] != '"' || v[len(v)-1] != '"' {
+			return compactStreamEncoding{}, false
+		}
+		rows[i] = v[1 : len(v)-1]
+	}
+	if s.structural == nil {
+		s.structural = new(StructuralScratch)
+	}
+	bestLen := maxPayload
+	bestKind := StructuralRaw
+	dst := s.structuralBuf[:0]
+	if enc, ok := tryEncodeTimestamps(s.structural.candBuf[:0], rows, s.structural); ok {
+		s.structural.candBuf = enc
+		if len(enc) < bestLen {
+			dst = append(dst[:0], enc...)
+			bestLen = len(enc)
+			bestKind = StructuralTimestamp
+		}
+	}
+	if enc, ok := tryEncodeUUIDs(s.structural.candBuf[:0], rows, s.structural); ok {
+		s.structural.candBuf = enc
+		if len(enc) < bestLen {
+			dst = append(dst[:0], enc...)
+			bestLen = len(enc)
+			bestKind = StructuralUUID
+		}
+	}
+	if enc, ok := tryEncodeIPs(s.structural.candBuf[:0], rows, s.structural); ok {
+		s.structural.candBuf = enc
+		if len(enc) < bestLen {
+			dst = append(dst[:0], enc...)
+			bestLen = len(enc)
+			bestKind = StructuralIP
+		}
+	}
+	if bestKind != StructuralRaw {
+		s.structuralBuf = dst
+		if len(dst) > int(^uint16(0)) {
+			return compactStreamEncoding{}, false
+		}
+		return compactStreamEncoding{
+			kind:  compactStreamStructural,
+			count: len(values),
+			data:  dst,
+		}, true
+	}
+	var dictID uint16
+	var dictOK bool
+	s.structural.candBuf, dictID, dictOK = s.tableDict.PickFSSTID(rows, s.structural.candBuf[:0])
+	if dictOK {
+		if s.tableDictScratch == nil {
+			s.tableDictScratch = new(TableDictScratch)
+		}
+		enc, err := s.tableDict.EncodeFSSTColumnInto(s.structuralBuf[:0], dictID, rows, s.tableDictScratch)
+		s.structuralBuf = enc
+		if err == nil && len(enc) < maxPayload && len(enc) <= int(^uint16(0)) {
+			return compactStreamEncoding{
+				kind:  compactStreamDictFSST,
+				count: len(values),
+				data:  enc,
+			}, true
+		}
+	}
+	if enc, ok := tryEncodeFSST(s.structural.candBuf[:0], rows, &s.structural.fsst); ok {
+		s.structural.candBuf = enc
+		if len(enc) < maxPayload && len(enc) <= int(^uint16(0)) {
+			dst = append(s.structuralBuf[:0], enc...)
+			s.structuralBuf = dst
+			return compactStreamEncoding{
+				kind:  compactStreamStructural,
+				count: len(values),
+				data:  dst,
+			}, true
+		}
+	}
+	return compactStreamEncoding{}, false
 }
 
 // tryEncodeStructural compresses JSON-quoted string columns using Timestamp,
@@ -1436,6 +1532,9 @@ func compactCommonPrefixEqualHeadScalar(a, b []byte) int {
 }
 
 func appendCompactUvarint(dst []byte, value uint64) []byte {
+	if value < 0x80 {
+		return append(dst, byte(value))
+	}
 	for value >= 0x80 {
 		dst = append(dst, byte(value)|0x80)
 		value >>= 7
@@ -1444,6 +1543,12 @@ func appendCompactUvarint(dst []byte, value uint64) []byte {
 }
 
 func readCompactUvarint(src []byte) (uint64, int, bool) {
+	if len(src) == 0 {
+		return 0, 0, false
+	}
+	if b := src[0]; b < 0x80 {
+		return uint64(b), 1, true
+	}
 	var value uint64
 	for i := 0; i < min(len(src), 10); i++ {
 		b := src[i]
@@ -1459,6 +1564,19 @@ func readCompactUvarint(src []byte) (uint64, int, bool) {
 }
 
 func compactPutBits(dst []byte, bit, width int, value uint64) {
+	if width <= 0 {
+		return
+	}
+	byteIndex := bit >> 3
+	shift := bit & 7
+	if byteIndex+8 <= len(dst) && shift+width <= 64 {
+		if width < 64 {
+			value &= (uint64(1) << width) - 1
+		}
+		word := binary.LittleEndian.Uint64(dst[byteIndex:]) | (value << shift)
+		binary.LittleEndian.PutUint64(dst[byteIndex:], word)
+		return
+	}
 	for width > 0 {
 		byteIndex := bit >> 3
 		shift := bit & 7
@@ -1472,6 +1590,18 @@ func compactPutBits(dst []byte, bit, width int, value uint64) {
 }
 
 func compactReadBits(src []byte, bit, width int) uint64 {
+	if width <= 0 {
+		return 0
+	}
+	byteIndex := bit >> 3
+	shift := bit & 7
+	if byteIndex+8 <= len(src) && shift+width <= 64 {
+		v := binary.LittleEndian.Uint64(src[byteIndex:]) >> shift
+		if width == 64 {
+			return v
+		}
+		return v & ((uint64(1) << width) - 1)
+	}
 	var value uint64
 	written := 0
 	for width > 0 {
@@ -1580,9 +1710,14 @@ type compactStreamView struct {
 	dictData  []byte
 	data      []byte
 	encoded   int
+	dict      *TableDict
 }
 
 func openCompactStream(src []byte) (compactStreamView, error) {
+	return openCompactStreamWithDict(src, nil)
+}
+
+func openCompactStreamWithDict(src []byte, dict *TableDict) (compactStreamView, error) {
 	corrupt := func(what string) (compactStreamView, error) {
 		return compactStreamView{}, fmt.Errorf("%w: compact stream %s", ErrCommonPrimaryLeafCorrupt, what)
 	}
@@ -1610,6 +1745,7 @@ func openCompactStream(src []byte) (compactStreamView, error) {
 		dictDir:  src[compactStreamHeader : compactStreamHeader+dirBytes],
 		dictData: src[compactStreamHeader+dirBytes : compactStreamHeader+dirBytes+dictBytes],
 		data:     src[compactStreamHeader+dirBytes+dictBytes : total], encoded: total,
+		dict: dict,
 	}
 	previous := uint32(0)
 	for id := 0; id < dictCount; id++ {
@@ -1633,6 +1769,10 @@ func openCompactStream(src []byte) (compactStreamView, error) {
 // already proven by CompactPrimaryStripe admission. It repeats only bounded
 // section arithmetic so point reads and scans do not re-walk the stream.
 func admittedCompactStream(src []byte) (compactStreamView, bool) {
+	return admittedCompactStreamWithDict(src, nil)
+}
+
+func admittedCompactStreamWithDict(src []byte, dict *TableDict) (compactStreamView, bool) {
 	if len(src) < compactStreamHeader {
 		return compactStreamView{}, false
 	}
@@ -1652,6 +1792,7 @@ func admittedCompactStream(src []byte) (compactStreamView, bool) {
 		dictDir:  src[compactStreamHeader : compactStreamHeader+dirBytes],
 		dictData: src[compactStreamHeader+dirBytes : compactStreamHeader+dirBytes+dictBytes],
 		data:     src[compactStreamHeader+dirBytes+dictBytes : total], encoded: total,
+		dict: dict,
 	}, true
 }
 
@@ -1795,6 +1936,14 @@ func (v compactStreamView) validate() error {
 		var col StructuralColumn
 		if err := openStructuralColumnInto(&col, v.data, true); err != nil || col.rows != v.count || col.kind == StructuralRaw {
 			return corrupt("structural data")
+		}
+	case compactStreamDictFSST:
+		if v.width != 0 || v.dictCount != 0 || v.dict == nil {
+			return corrupt("dict-fsst metadata")
+		}
+		var col TableDictFSSTColumn
+		if err := v.dict.OpenFSSTColumn(v.data, &col); err != nil || col.rows != v.count {
+			return corrupt("dict-fsst data")
 		}
 	case compactStreamPrefixInt:
 		if v.width != 0 || v.dictCount != 2 || len(v.data) < 2 ||
@@ -2057,10 +2206,8 @@ func (v compactStreamView) appendValue(dst []byte, row int) ([]byte, bool) {
 			}
 			if n < width {
 				gap := width - n
-				for range gap {
-					dst = append(dst, 0)
-				}
-				copy(dst[digits+gap:], dst[digits:digits+n])
+				dst = slices.Grow(dst, gap)[:digits+width]
+				copy(dst[digits+gap:digits+width], dst[digits:digits+n])
 				for at := digits; at < digits+gap; at++ {
 					dst[at] = '0'
 				}
@@ -2086,6 +2233,20 @@ func (v compactStreamView) appendValue(dst []byte, row int) ([]byte, bool) {
 			dst = append(dst, '"')
 		}
 		return dst, true
+	case compactStreamDictFSST:
+		if v.dict == nil {
+			return dst[:start], false
+		}
+		var col TableDictFSSTColumn
+		if !v.dict.openFSSTColumnAdmitted(v.data, &col) {
+			return dst[:start], false
+		}
+		dst = append(dst, '"')
+		var err error
+		if dst, err = col.DecodeRowInto(dst, row); err != nil {
+			return dst[:start], false
+		}
+		return append(dst, '"'), true
 	}
 	return dst, false
 }
@@ -3418,11 +3579,26 @@ func countCompactPackedBetween(
 	return matched
 }
 
-// Byte-aligned widths can compare values directly without a bit reservoir.
-// Keep the full uint64 needle so out-of-range values scan without matching.
+// Byte-aligned widths compare whole 64-bit words via branchless SWAR without
+// a bit reservoir. Keep the full uint64 needle so out-of-range values return
+// zero without matching.
 func countCompactPacked8EqualScalar(data []byte, count int, want uint64) (matched int) {
-	for row := 0; row < count; row++ {
-		if uint64(data[row]) == want {
+	if count <= 0 || want > 0xff {
+		return 0
+	}
+	data = data[:count]
+	wantRep := want * 0x0101010101010101
+	const low7 = uint64(0x7f7f7f7f7f7f7f7f)
+	const hi1 = uint64(0x8080808080808080)
+	row := 0
+	for ; row+8 <= count; row += 8 {
+		x := binary.LittleEndian.Uint64(data[row:]) ^ wantRep
+		z := ((x & low7) + low7) | x
+		matched += bits.OnesCount64(^z & hi1)
+	}
+	wantB := byte(want)
+	for ; row < count; row++ {
+		if data[row] == wantB {
 			matched++
 		}
 	}
@@ -3430,9 +3606,22 @@ func countCompactPacked8EqualScalar(data []byte, count int, want uint64) (matche
 }
 
 func countCompactPacked16EqualScalar(data []byte, count int, want uint64) (matched int) {
-	for row := 0; row < count; row++ {
-		value := binary.LittleEndian.Uint16(data[row*2:])
-		if uint64(value) == want {
+	if count <= 0 || want > 0xffff {
+		return 0
+	}
+	data = data[:count*2]
+	wantRep := want * 0x0001000100010001
+	const low15 = uint64(0x7fff7fff7fff7fff)
+	const hi1 = uint64(0x8000800080008000)
+	row := 0
+	for ; row+4 <= count; row += 4 {
+		x := binary.LittleEndian.Uint64(data[row*2:]) ^ wantRep
+		z := ((x & low15) + low15) | x
+		matched += bits.OnesCount64(^z & hi1)
+	}
+	wantU := uint16(want)
+	for ; row < count; row++ {
+		if binary.LittleEndian.Uint16(data[row*2:]) == wantU {
 			matched++
 		}
 	}
@@ -3444,8 +3633,31 @@ func countCompactPacked8LessScalar(
 	count int,
 	threshold uint64,
 ) (matched int) {
-	for row := 0; row < count; row++ {
-		if uint64(data[row]) < threshold {
+	if count <= 0 || threshold == 0 {
+		return 0
+	}
+	if threshold > 0xff {
+		return count
+	}
+	data = data[:count]
+	t := byte(threshold)
+	row := 0
+	for ; row+4 <= count; row += 4 {
+		if data[row] < t {
+			matched++
+		}
+		if data[row+1] < t {
+			matched++
+		}
+		if data[row+2] < t {
+			matched++
+		}
+		if data[row+3] < t {
+			matched++
+		}
+	}
+	for ; row < count; row++ {
+		if data[row] < t {
 			matched++
 		}
 	}
@@ -3457,8 +3669,32 @@ func countCompactPacked16LessScalar(
 	count int,
 	threshold uint64,
 ) (matched int) {
-	for row := 0; row < count; row++ {
-		if uint64(binary.LittleEndian.Uint16(data[row*2:])) < threshold {
+	if count <= 0 || threshold == 0 {
+		return 0
+	}
+	if threshold > 0xffff {
+		return count
+	}
+	data = data[:count*2]
+	t := uint16(threshold)
+	row := 0
+	for ; row+4 <= count; row += 4 {
+		w := binary.LittleEndian.Uint64(data[row*2:])
+		if uint16(w) < t {
+			matched++
+		}
+		if uint16(w>>16) < t {
+			matched++
+		}
+		if uint16(w>>32) < t {
+			matched++
+		}
+		if uint16(w>>48) < t {
+			matched++
+		}
+	}
+	for ; row < count; row++ {
+		if binary.LittleEndian.Uint16(data[row*2:]) < t {
 			matched++
 		}
 	}
@@ -3470,9 +3706,17 @@ func countCompactPacked8BetweenScalar(
 	count int,
 	lower, upper uint64,
 ) (matched int) {
+	if count <= 0 || upper <= lower || lower > 0xff {
+		return 0
+	}
+	if upper > 0x100 {
+		upper = 0x100
+	}
+	data = data[:count]
+	lo := byte(lower)
+	span := upper - lower
 	for row := 0; row < count; row++ {
-		value := uint64(data[row])
-		if value >= lower && value < upper {
+		if uint64(data[row]-lo) < span {
 			matched++
 		}
 	}
@@ -3484,9 +3728,33 @@ func countCompactPacked16BetweenScalar(
 	count int,
 	lower, upper uint64,
 ) (matched int) {
-	for row := 0; row < count; row++ {
-		value := uint64(binary.LittleEndian.Uint16(data[row*2:]))
-		if value >= lower && value < upper {
+	if count <= 0 || upper <= lower || lower > 0xffff {
+		return 0
+	}
+	if upper > 0x10000 {
+		upper = 0x10000
+	}
+	data = data[:count*2]
+	lo := uint16(lower)
+	span := uint32(upper - lower)
+	row := 0
+	for ; row+4 <= count; row += 4 {
+		w := binary.LittleEndian.Uint64(data[row*2:])
+		if uint32(uint16(w)-lo) < span {
+			matched++
+		}
+		if uint32(uint16(w>>16)-lo) < span {
+			matched++
+		}
+		if uint32(uint16(w>>32)-lo) < span {
+			matched++
+		}
+		if uint32(uint16(w>>48)-lo) < span {
+			matched++
+		}
+	}
+	for ; row < count; row++ {
+		if uint32(binary.LittleEndian.Uint16(data[row*2:])-lo) < span {
 			matched++
 		}
 	}
@@ -3494,11 +3762,25 @@ func countCompactPacked16BetweenScalar(
 }
 
 // Eight 7-bit ids occupy exactly seven bytes. This width is common for
-// low-cardinality columns with 65-128 values, and consuming complete groups
-// avoids the generic reservoir's refill branch on almost every row.
+// low-cardinality columns with 65-128 values, and SWAR tests all eight lanes
+// in parallel with zero branches.
 func countCompactPacked7EqualScalar(data []byte, count int, want uint64) (matched int) {
+	if count <= 0 || want > 0x7f {
+		return 0
+	}
+	const (
+		mul7 = uint64(1 | 1<<7 | 1<<14 | 1<<21 | 1<<28 | 1<<35 | 1<<42 | 1<<49)
+		low6 = uint64(0x3f) * mul7
+		bit6 = uint64(0x40) * mul7
+	)
+	wantRep := want * mul7
 	row := 0
 	cursor := 0
+	for ; row+8 <= count && cursor+8 <= len(data); row, cursor = row+8, cursor+7 {
+		x := binary.LittleEndian.Uint64(data[cursor:]) ^ wantRep
+		z := ((x & low6) + low6) | x
+		matched += bits.OnesCount64(^z & bit6)
+	}
 	for ; row+8 <= count; row, cursor = row+8, cursor+7 {
 		packed := uint64(data[cursor]) |
 			uint64(data[cursor+1])<<8 |
@@ -3507,30 +3789,9 @@ func countCompactPacked7EqualScalar(data []byte, count int, want uint64) (matche
 			uint64(data[cursor+4])<<32 |
 			uint64(data[cursor+5])<<40 |
 			uint64(data[cursor+6])<<48
-		if packed&0x7f == want {
-			matched++
-		}
-		if packed>>7&0x7f == want {
-			matched++
-		}
-		if packed>>14&0x7f == want {
-			matched++
-		}
-		if packed>>21&0x7f == want {
-			matched++
-		}
-		if packed>>28&0x7f == want {
-			matched++
-		}
-		if packed>>35&0x7f == want {
-			matched++
-		}
-		if packed>>42&0x7f == want {
-			matched++
-		}
-		if packed>>49&0x7f == want {
-			matched++
-		}
+		x := packed ^ wantRep
+		z := ((x & low6) + low6) | x
+		matched += bits.OnesCount64(^z & bit6)
 	}
 	for ; row < count; row++ {
 		if compactReadBits(data, row*7, 7) == want {
@@ -3547,16 +3808,27 @@ func countCompactPacked7LessScalar(
 	count int,
 	threshold uint64,
 ) (matched int) {
+	if count <= 0 || threshold == 0 {
+		return 0
+	}
+	if threshold > 0x7f {
+		return count
+	}
 	row := 0
 	cursor := 0
 	for ; row+8 <= count; row, cursor = row+8, cursor+7 {
-		packed := uint64(data[cursor]) |
-			uint64(data[cursor+1])<<8 |
-			uint64(data[cursor+2])<<16 |
-			uint64(data[cursor+3])<<24 |
-			uint64(data[cursor+4])<<32 |
-			uint64(data[cursor+5])<<40 |
-			uint64(data[cursor+6])<<48
+		var packed uint64
+		if cursor+8 <= len(data) {
+			packed = binary.LittleEndian.Uint64(data[cursor:])
+		} else {
+			packed = uint64(data[cursor]) |
+				uint64(data[cursor+1])<<8 |
+				uint64(data[cursor+2])<<16 |
+				uint64(data[cursor+3])<<24 |
+				uint64(data[cursor+4])<<32 |
+				uint64(data[cursor+5])<<40 |
+				uint64(data[cursor+6])<<48
+		}
 		if packed&0x7f < threshold {
 			matched++
 		}
@@ -3597,44 +3869,55 @@ func countCompactPacked7BetweenScalar(
 	count int,
 	lower, upper uint64,
 ) (matched int) {
+	if count <= 0 || upper <= lower || lower > 0x7f {
+		return 0
+	}
+	if upper > 0x80 {
+		upper = 0x80
+	}
+	span := upper - lower
 	row := 0
 	cursor := 0
 	for ; row+8 <= count; row, cursor = row+8, cursor+7 {
-		packed := uint64(data[cursor]) |
-			uint64(data[cursor+1])<<8 |
-			uint64(data[cursor+2])<<16 |
-			uint64(data[cursor+3])<<24 |
-			uint64(data[cursor+4])<<32 |
-			uint64(data[cursor+5])<<40 |
-			uint64(data[cursor+6])<<48
-		if value := packed & 0x7f; value >= lower && value < upper {
+		var packed uint64
+		if cursor+8 <= len(data) {
+			packed = binary.LittleEndian.Uint64(data[cursor:])
+		} else {
+			packed = uint64(data[cursor]) |
+				uint64(data[cursor+1])<<8 |
+				uint64(data[cursor+2])<<16 |
+				uint64(data[cursor+3])<<24 |
+				uint64(data[cursor+4])<<32 |
+				uint64(data[cursor+5])<<40 |
+				uint64(data[cursor+6])<<48
+		}
+		if (packed&0x7f)-lower < span {
 			matched++
 		}
-		if value := packed >> 7 & 0x7f; value >= lower && value < upper {
+		if (packed>>7&0x7f)-lower < span {
 			matched++
 		}
-		if value := packed >> 14 & 0x7f; value >= lower && value < upper {
+		if (packed>>14&0x7f)-lower < span {
 			matched++
 		}
-		if value := packed >> 21 & 0x7f; value >= lower && value < upper {
+		if (packed>>21&0x7f)-lower < span {
 			matched++
 		}
-		if value := packed >> 28 & 0x7f; value >= lower && value < upper {
+		if (packed>>28&0x7f)-lower < span {
 			matched++
 		}
-		if value := packed >> 35 & 0x7f; value >= lower && value < upper {
+		if (packed>>35&0x7f)-lower < span {
 			matched++
 		}
-		if value := packed >> 42 & 0x7f; value >= lower && value < upper {
+		if (packed>>42&0x7f)-lower < span {
 			matched++
 		}
-		if value := packed >> 49 & 0x7f; value >= lower && value < upper {
+		if (packed>>49&0x7f)-lower < span {
 			matched++
 		}
 	}
 	for ; row < count; row++ {
-		value := compactReadBits(data, row*7, 7)
-		if value >= lower && value < upper {
+		if compactReadBits(data, row*7, 7)-lower < span {
 			matched++
 		}
 	}
@@ -3644,26 +3927,31 @@ func countCompactPacked7BetweenScalar(
 // Four 10-bit values occupy exactly five bytes. This is the ordinary packed
 // width for integer ranges and dictionaries with 513-1024 distinct values.
 func countCompactPacked10EqualScalar(data []byte, count int, want uint64) (matched int) {
+	if count <= 0 || want > 0x3ff {
+		return 0
+	}
+	const (
+		mul10 = uint64(1 | 1<<10 | 1<<20 | 1<<30)
+		low9  = uint64(0x1ff) * mul10
+		bit9  = uint64(0x200) * mul10
+	)
+	wantRep := want * mul10
 	row := 0
 	cursor := 0
+	for ; row+4 <= count && cursor+8 <= len(data); row, cursor = row+4, cursor+5 {
+		x := binary.LittleEndian.Uint64(data[cursor:]) ^ wantRep
+		z := ((x & low9) + low9) | x
+		matched += bits.OnesCount64(^z & bit9)
+	}
 	for ; row+4 <= count; row, cursor = row+4, cursor+5 {
 		packed := uint64(data[cursor]) |
 			uint64(data[cursor+1])<<8 |
 			uint64(data[cursor+2])<<16 |
 			uint64(data[cursor+3])<<24 |
 			uint64(data[cursor+4])<<32
-		if packed&0x3ff == want {
-			matched++
-		}
-		if packed>>10&0x3ff == want {
-			matched++
-		}
-		if packed>>20&0x3ff == want {
-			matched++
-		}
-		if packed>>30&0x3ff == want {
-			matched++
-		}
+		x := packed ^ wantRep
+		z := ((x & low9) + low9) | x
+		matched += bits.OnesCount64(^z & bit9)
 	}
 	for ; row < count; row++ {
 		if compactReadBits(data, row*10, 10) == want {
@@ -3681,14 +3969,25 @@ func countCompactPacked10LessScalar(
 	count int,
 	threshold uint64,
 ) (matched int) {
+	if count <= 0 || threshold == 0 {
+		return 0
+	}
+	if threshold > 0x3ff {
+		return count
+	}
 	row := 0
 	cursor := 0
 	for ; row+4 <= count; row, cursor = row+4, cursor+5 {
-		packed := uint64(data[cursor]) |
-			uint64(data[cursor+1])<<8 |
-			uint64(data[cursor+2])<<16 |
-			uint64(data[cursor+3])<<24 |
-			uint64(data[cursor+4])<<32
+		var packed uint64
+		if cursor+8 <= len(data) {
+			packed = binary.LittleEndian.Uint64(data[cursor:])
+		} else {
+			packed = uint64(data[cursor]) |
+				uint64(data[cursor+1])<<8 |
+				uint64(data[cursor+2])<<16 |
+				uint64(data[cursor+3])<<24 |
+				uint64(data[cursor+4])<<32
+		}
 		if packed&0x3ff < threshold {
 			matched++
 		}
@@ -3717,30 +4016,41 @@ func countCompactPacked10BetweenScalar(
 	count int,
 	lower, upper uint64,
 ) (matched int) {
+	if count <= 0 || upper <= lower || lower > 0x3ff {
+		return 0
+	}
+	if upper > 0x400 {
+		upper = 0x400
+	}
+	span := upper - lower
 	row := 0
 	cursor := 0
 	for ; row+4 <= count; row, cursor = row+4, cursor+5 {
-		packed := uint64(data[cursor]) |
-			uint64(data[cursor+1])<<8 |
-			uint64(data[cursor+2])<<16 |
-			uint64(data[cursor+3])<<24 |
-			uint64(data[cursor+4])<<32
-		if value := packed & 0x3ff; value >= lower && value < upper {
+		var packed uint64
+		if cursor+8 <= len(data) {
+			packed = binary.LittleEndian.Uint64(data[cursor:])
+		} else {
+			packed = uint64(data[cursor]) |
+				uint64(data[cursor+1])<<8 |
+				uint64(data[cursor+2])<<16 |
+				uint64(data[cursor+3])<<24 |
+				uint64(data[cursor+4])<<32
+		}
+		if (packed&0x3ff)-lower < span {
 			matched++
 		}
-		if value := packed >> 10 & 0x3ff; value >= lower && value < upper {
+		if (packed>>10&0x3ff)-lower < span {
 			matched++
 		}
-		if value := packed >> 20 & 0x3ff; value >= lower && value < upper {
+		if (packed>>20&0x3ff)-lower < span {
 			matched++
 		}
-		if value := packed >> 30 & 0x3ff; value >= lower && value < upper {
+		if (packed>>30&0x3ff)-lower < span {
 			matched++
 		}
 	}
 	for ; row < count; row++ {
-		value := compactReadBits(data, row*10, 10)
-		if value >= lower && value < upper {
+		if compactReadBits(data, row*10, 10)-lower < span {
 			matched++
 		}
 	}

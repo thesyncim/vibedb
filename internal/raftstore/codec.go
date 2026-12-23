@@ -216,62 +216,66 @@ func makeObjectAEADFromKey(derived [32]byte) (cipher.AEAD, error) {
 
 func deriveObjectKey(dataKey [32]byte, domain string, sequence uint64, digest [32]byte) [32]byte {
 	mac := hmac.New(sha256.New, dataKey[:])
-	_, _ = mac.Write([]byte("vibedb/raft-wal/object/"))
-	_, _ = mac.Write([]byte(domain))
+	_, _ = mac.Write(objectKeyPrefix)
+	_, _ = io.WriteString(mac, domain)
 	var encoded [8]byte
 	binary.LittleEndian.PutUint64(encoded[:], sequence)
 	_, _ = mac.Write(encoded[:])
 	_, _ = mac.Write(digest[:])
 	var result [32]byte
-	copy(result[:], mac.Sum(nil))
+	_ = mac.Sum(result[:0])
 	return result
 }
 
 func makeObjectTag(key [32]byte, domain string, sequence uint64, context, payload []byte) [32]byte {
 	mac := hmac.New(sha256.New, key[:])
-	_, _ = mac.Write([]byte("tag/"))
-	_, _ = mac.Write([]byte(domain))
+	_, _ = mac.Write(objectTagPrefix)
+	_, _ = io.WriteString(mac, domain)
 	var encoded [8]byte
 	binary.LittleEndian.PutUint64(encoded[:], sequence)
 	_, _ = mac.Write(encoded[:])
 	_, _ = mac.Write(context)
 	_, _ = mac.Write(payload)
 	var result [32]byte
-	copy(result[:], mac.Sum(nil))
+	_ = mac.Sum(result[:0])
 	return result
 }
 
 func deriveObjectNonce(key [32]byte, domain string, sequence uint64, digest [32]byte) [12]byte {
 	mac := hmac.New(sha256.New, key[:])
-	_, _ = mac.Write([]byte("object/"))
-	_, _ = mac.Write([]byte(domain))
+	_, _ = mac.Write(objectNoncePrefix)
+	_, _ = io.WriteString(mac, domain)
 	var encoded [8]byte
 	binary.LittleEndian.PutUint64(encoded[:], sequence)
 	_, _ = mac.Write(encoded[:])
 	_, _ = mac.Write(digest[:])
+	var sum [sha256.Size]byte
+	_ = mac.Sum(sum[:0])
 	var result [12]byte
-	copy(result[:], mac.Sum(nil))
+	copy(result[:], sum[:])
 	return result
 }
 
 func deriveFileSecret(material [32]byte, fileID [16]byte, domain string) [32]byte {
 	mac := hmac.New(sha256.New, material[:])
 	_, _ = mac.Write([]byte("vibedb/raft-wal/"))
-	_, _ = mac.Write([]byte(domain))
+	_, _ = io.WriteString(mac, domain)
 	_, _ = mac.Write(fileID[:])
 	var result [32]byte
-	copy(result[:], mac.Sum(nil))
+	_ = mac.Sum(result[:0])
 	return result
 }
 
 func deriveNonce(key [32]byte, domain string, sequence uint64) [12]byte {
 	mac := hmac.New(sha256.New, key[:])
-	_, _ = mac.Write([]byte(domain))
+	_, _ = io.WriteString(mac, domain)
 	var encoded [8]byte
 	binary.LittleEndian.PutUint64(encoded[:], sequence)
 	_, _ = mac.Write(encoded[:])
+	var sum [sha256.Size]byte
+	_ = mac.Sum(sum[:0])
 	var result [12]byte
-	copy(result[:], mac.Sum(nil))
+	copy(result[:], sum[:])
 	return result
 }
 
@@ -301,16 +305,20 @@ func validateIdentity(identity Identity) error {
 		identity.MemberID == raft.None || raft.IsLocalMsgTarget(identity.MemberID) {
 		return fmt.Errorf("%w: invalid immutable identity", ErrInvalid)
 	}
-	for name, value := range map[string][16]byte{
-		"cluster ID":          identity.ClusterID,
-		"cluster incarnation": identity.ClusterIncarnation,
-		"shard incarnation":   identity.ShardIncarnation,
-		"group ID":            identity.GroupID,
-		"store ID":            identity.StoreID,
-	} {
-		if value == ([16]byte{}) {
-			return fmt.Errorf("%w: zero %s", ErrInvalid, name)
-		}
+	if identity.ClusterID == ([16]byte{}) {
+		return fmt.Errorf("%w: zero cluster ID", ErrInvalid)
+	}
+	if identity.ClusterIncarnation == ([16]byte{}) {
+		return fmt.Errorf("%w: zero cluster incarnation", ErrInvalid)
+	}
+	if identity.ShardIncarnation == ([16]byte{}) {
+		return fmt.Errorf("%w: zero shard incarnation", ErrInvalid)
+	}
+	if identity.GroupID == ([16]byte{}) {
+		return fmt.Errorf("%w: zero group ID", ErrInvalid)
+	}
+	if identity.StoreID == ([16]byte{}) {
+		return fmt.Errorf("%w: zero store ID", ErrInvalid)
 	}
 	return nil
 }
@@ -473,8 +481,9 @@ func validateSnapshotBase(snapshot *pb.Snapshot, memberID uint64) error {
 		len(conf.GetVotersOutgoing()) != 0 || len(conf.GetLearnersNext()) != 0 || conf.GetAutoLeave() {
 		return fmt.Errorf("%w: snapshot-base ConfState must be stable", ErrInvalid)
 	}
-	all := make([]uint64, 0, len(conf.GetVoters())+len(conf.GetLearners()))
-	for _, list := range [][]uint64{conf.GetVoters(), conf.GetLearners()} {
+	var allBuf [MaxBootstrapMembers]uint64
+	all := allBuf[:0]
+	for _, list := range [2][]uint64{conf.GetVoters(), conf.GetLearners()} {
 		if !slices.IsSorted(list) {
 			return fmt.Errorf("%w: bootstrap member IDs are not canonical", ErrInvalid)
 		}

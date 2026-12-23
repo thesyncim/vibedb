@@ -122,36 +122,39 @@ func parseNodeRaw(raw []byte) (rafttransport.NodeID, error) {
 // for an unknown name. A policy lists its capabilities in ascending order of
 // the returned values, which is not alphabetical order.
 func ParseCapabilityName(name string) Capability {
-	return parseCapabilityRaw([]byte(`"` + name + `"`))
-}
-
-func parseCapabilityRaw(raw []byte) Capability {
-	switch {
-	case bytes.Equal(raw, []byte(`"data_read"`)):
+	switch name {
+	case "data_read":
 		return CapabilityDataRead
-	case bytes.Equal(raw, []byte(`"data_write"`)):
+	case "data_write":
 		return CapabilityDataWrite
-	case bytes.Equal(raw, []byte(`"schema"`)):
+	case "schema":
 		return CapabilitySchema
-	case bytes.Equal(raw, []byte(`"delegate"`)):
+	case "delegate":
 		return CapabilityDelegate
-	case bytes.Equal(raw, []byte(`"membership"`)):
+	case "membership":
 		return CapabilityMembership
-	case bytes.Equal(raw, []byte(`"topology"`)):
+	case "topology":
 		return CapabilityTopology
-	case bytes.Equal(raw, []byte(`"transaction_recovery"`)):
+	case "transaction_recovery":
 		return CapabilityTransactionRecovery
-	case bytes.Equal(raw, []byte(`"request_ledger"`)):
+	case "request_ledger":
 		return CapabilityRequestLedger
-	case bytes.Equal(raw, []byte(`"execution_pin"`)):
+	case "execution_pin":
 		return CapabilityExecutionPin
-	case bytes.Equal(raw, []byte(`"backup"`)):
+	case "backup":
 		return CapabilityBackup
-	case bytes.Equal(raw, []byte(`"restore_activate"`)):
+	case "restore_activate":
 		return CapabilityRestoreActivate
 	default:
 		return 0
 	}
+}
+
+func parseCapabilityRaw(raw []byte) Capability {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return 0
+	}
+	return ParseCapabilityName(string(raw[1 : len(raw)-1]))
 }
 
 func LoadFile(path string) (*Policy, error) {

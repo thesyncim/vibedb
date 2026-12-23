@@ -63,6 +63,16 @@ func validateGeneratedColumnDefs(columns []sqlast.ColumnDef) error {
 }
 
 func validateGeneratedColumnDefsWithResolver(columns []sqlast.ColumnDef, funcResolver func(string) bool) error {
+	hasGen := false
+	for i := range columns {
+		if columns[i].HasGenerated && columns[i].Path != nil {
+			hasGen = true
+			break
+		}
+	}
+	if !hasGen {
+		return nil
+	}
 	var genSet map[string]struct{}
 	var knownCols map[string]struct{}
 	for i := range columns {
@@ -81,9 +91,6 @@ func validateGeneratedColumnDefsWithResolver(columns []sqlast.ColumnDef, funcRes
 			genSet = make(map[string]struct{})
 		}
 		genSet[colName] = struct{}{}
-	}
-	if len(genSet) == 0 {
-		return nil
 	}
 	for i := range columns {
 		if !columns[i].HasGenerated || columns[i].Path == nil {

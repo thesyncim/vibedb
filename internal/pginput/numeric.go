@@ -30,6 +30,20 @@ func Numeric(text string, precision, scale int, check func() error) (bool, error
 			return radixNumeric(s[2:], 1, precision, scale, check)
 		}
 	}
+	if len(s) > 0 && len(s) < 4096 {
+		if check != nil {
+			if err := check(); err != nil {
+				return false, err
+			}
+		}
+		if d, ok := scanDecimalFast(s, precision); ok {
+			if precision == 0 {
+				return d.scale <= 16383 && (d.zero || d.weight <= 131072), nil
+			}
+			maxDigits := precision - scale
+			return d.zero || d.weight < maxDigits || d.weight == maxDigits && !d.carry, nil
+		}
+	}
 	d, ok, err := scanDecimal(s, precision, true, check)
 	if !ok || err != nil {
 		return false, err
@@ -138,6 +152,44 @@ func scanDecimal(s string, p int, separators bool, check func() error) (decimalS
 	d.scale = fraction - exp
 	d.zero = digits == leading
 	return d, i == len(s), nil
+}
+
+func scanDecimalFast(s string, p int) (decimalShape, bool) {
+	var d decimalShape
+	var digits, leading, fraction int
+	dot, allNines := false, true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c-'0' <= 9 {
+			if dot {
+				fraction++
+			}
+			if digits == leading && c == '0' {
+				leading++
+			}
+			digits++
+			n := digits - leading
+			if n > 0 && n <= p && c != '9' {
+				allNines = false
+			}
+			if n == p+1 {
+				d.carry = allNines && c >= '5'
+			}
+			continue
+		}
+		if c == '.' && !dot {
+			dot = true
+			continue
+		}
+		return d, false
+	}
+	if digits == 0 {
+		return d, false
+	}
+	d.weight = digits - leading - fraction
+	d.scale = fraction
+	d.zero = digits == leading
+	return d, true
 }
 
 func digitSeparator(s string, i int) bool {
@@ -306,7 +358,15 @@ func Float(text string, bits int, check func() error) (bool, error) {
 			return false, nil
 		}
 		if !strings.ContainsAny(s, "pP") {
-			s += "p0"
+			if len(s) <= 126 {
+				var buf [128]byte
+				copy(buf[:], s)
+				buf[len(s)] = 'p'
+				buf[len(s)+1] = '0'
+				s = string(buf[:len(s)+2])
+			} else {
+				s += "p0"
+			}
 		}
 		n, err := strconv.ParseFloat(s, bits)
 		if err != nil {

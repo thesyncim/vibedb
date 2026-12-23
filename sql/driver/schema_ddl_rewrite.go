@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strconv"
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/pginput"
@@ -986,10 +987,13 @@ func parseStrictNumericText(s string) ([]byte, bool) {
 
 func roundJSONNumberToInteger(raw []byte) ([]byte, bool) {
 	if isCanonicalJSONInteger(raw) {
-		if bytes.Equal(raw, []byte("-0")) {
+		if len(raw) == 2 && raw[0] == '-' && raw[1] == '0' {
 			return []byte("0"), true
 		}
 		return append([]byte(nil), raw...), true
+	}
+	if out, ok, handled := roundSimpleDecimalToInteger(raw); handled {
+		return out, ok
 	}
 	r, ok := new(big.Rat).SetString(string(raw))
 	if !ok {
@@ -1010,4 +1014,66 @@ func roundJSONNumberToInteger(raw []byte) ([]byte, bool) {
 		q.Neg(q)
 	}
 	return []byte(q.String()), true
+}
+
+// roundSimpleDecimalToInteger rounds plain decimal numbers [+-]?digits(\.digits)?
+// with at most 18 integer digits using exact half-away-from-zero semantics on
+// stack storage. For any decimal fraction 0.d1 d2..., 2*frac >= 1 iff d1 >= 5.
+func roundSimpleDecimalToInteger(raw []byte) ([]byte, bool, bool) {
+	i := 0
+	n := len(raw)
+	if n == 0 {
+		return nil, false, false
+	}
+	neg := false
+	if raw[i] == '-' {
+		neg = true
+		i++
+	} else if raw[i] == '+' {
+		i++
+	}
+	intStart := i
+	var intVal uint64
+	intDigits := 0
+	for i < n && raw[i] >= '0' && raw[i] <= '9' {
+		intDigits++
+		if intDigits > 18 {
+			return nil, false, false
+		}
+		intVal = intVal*10 + uint64(raw[i]-'0')
+		i++
+	}
+	if i == intStart {
+		return nil, false, false
+	}
+	roundUp := false
+	if i < n {
+		if raw[i] != '.' {
+			return nil, false, false
+		}
+		i++
+		fracStart := i
+		for i < n && raw[i] >= '0' && raw[i] <= '9' {
+			if i == fracStart && raw[i] >= '5' {
+				roundUp = true
+			}
+			i++
+		}
+		if i == fracStart || i != n {
+			return nil, false, false
+		}
+	}
+	if roundUp {
+		intVal++
+	}
+	var buf [24]byte
+	pos := 0
+	if neg && intVal != 0 {
+		buf[0] = '-'
+		pos = 1
+	}
+	res := strconv.AppendUint(buf[:pos], intVal, 10)
+	out := make([]byte, len(res))
+	copy(out, res)
+	return out, true, true
 }

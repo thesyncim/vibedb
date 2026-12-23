@@ -3,6 +3,7 @@ package query
 import (
 	"fmt"
 	"hash/maphash"
+	"math"
 	"math/bits"
 	"unsafe"
 
@@ -14,14 +15,62 @@ import (
 	"github.com/thesyncim/vibejson/x/jsoncmp"
 )
 
-const markEmpty = int32(-1)
+const (
+	markEmpty = int32(-1)
+
+	markCellKindMask = uint8(0x07)
+	markCellBoolBit  = uint8(0x08)
+	markCellIsIntBit = uint8(0x10)
+)
+
+// markCell is a 24-byte pointer-free retained scalar inside markBinding.
+// Variable-width payloads live in markBinding.text at [off : off+size], so
+// growing b.text never invalidates any cell and the Go GC never scans groups,
+// keys, or values.
+type markCell struct {
+	flags uint8
+	_     [3]byte
+	off   uint32
+	size  uint32
+	_     uint32
+	ival  int64
+}
+
+func (c markCell) kind() scalarKind { return scalarKind(c.flags & markCellKindMask) }
+func (c markCell) bval() bool       { return c.flags&markCellBoolBit != 0 }
+func (c markCell) isInt() bool      { return c.flags&markCellIsIntBit != 0 }
+
+func (b *markBinding) cellBytes(c markCell) []byte {
+	if c.size == 0 {
+		return nil
+	}
+	end := c.off + c.size
+	return b.text[c.off:end:end]
+}
+
+func (b *markBinding) scalarOf(c markCell) scalar {
+	k := c.kind()
+	switch k {
+	case kindNumber:
+		s := b.cellBytes(c)
+		return scalar{kind: kindNumber, num: s, raw: s, isInt: c.isInt(), ival: c.ival}
+	case kindString:
+		return scalar{kind: kindString, sval: byteview.String(b.cellBytes(c))}
+	case kindContainer:
+		return scalar{kind: kindContainer, raw: b.cellBytes(c)}
+	case kindBool:
+		return scalar{kind: kindBool, bval: c.bval()}
+	default:
+		return scalar{kind: k}
+	}
+}
 
 var correlatedMarkCardinalityError = &CardinalityViolationError{}
 
 // markGroup is one non-NULL composite correlation tuple. rows is capped at
 // two: EXISTS needs only presence, while scalar comparison needs to distinguish
 // zero, one, and more-than-one authored rows (including duplicate and NULL
-// projections). key addresses width consecutive retained scalars.
+// projections). key addresses width consecutive retained markCells.
 type markGroup struct {
 	hash       uint64
 	key        int
@@ -29,7 +78,7 @@ type markGroup struct {
 	rows       uint8
 	valueKinds uint8
 	hasNull    bool
-	first      scalar
+	first      markCell
 }
 
 // markValue is one deduplicated non-NULL IN projection within a group.
@@ -37,7 +86,7 @@ type markValue struct {
 	hash  uint64
 	group int32
 	next  int32
-	value scalar
+	value markCell
 }
 
 type markFileSide struct {
@@ -56,7 +105,7 @@ type markBinding struct {
 	keyKinds []uint8
 
 	groups       []markGroup
-	keys         []scalar
+	keys         []markCell
 	groupBuckets []int32
 	groupMask    uint32
 
@@ -82,9 +131,6 @@ type markBinding struct {
 }
 
 func (b *markBinding) reset() {
-	clear(b.groups)
-	clear(b.keys)
-	clear(b.values)
 	b.groups = b.groups[:0]
 	b.keys = b.keys[:0]
 	b.values = b.values[:0]
@@ -210,7 +256,7 @@ func (b *markBinding) validateKeyDomains(index int, outer scalar) error {
 
 func (b *markBinding) sameInnerKey(group *markGroup, cols [][]scalar, row int, work *heapWorkBudget) (bool, error) {
 	for i, col := range b.plan.innerKeys {
-		equal, err := b.equalBuildScalars(b.keys[group.key+i], cols[col][row], work)
+		equal, err := b.equalBuildCell(b.keys[group.key+i], cols[col][row], work)
 		if err != nil || !equal {
 			return false, err
 		}
@@ -220,7 +266,7 @@ func (b *markBinding) sameInnerKey(group *markGroup, cols [][]scalar, row int, w
 
 func (b *markBinding) sameOuterKey(group *markGroup, cols [][]scalar, row int, scratch *evalScratch) bool {
 	for i, col := range b.plan.outer {
-		if !scratch.equalMarkScalars(b.keys[group.key+i], cols[col][row]) {
+		if !scratch.equalMarkCell(b, b.keys[group.key+i], cols[col][row]) {
 			return false
 		}
 	}
@@ -357,6 +403,28 @@ func (b *markBinding) hashBuildScalar(value scalar, work *heapWorkBudget) (uint6
 		return 0, err
 	}
 	return hashMarkNode(b.seed, index.Root()), nil
+}
+
+func (b *markBinding) equalBuildCell(c markCell, v scalar, work *heapWorkBudget) (bool, error) {
+	ck := c.kind()
+	if ck != v.kind {
+		return false, nil
+	}
+	switch ck {
+	case kindNull:
+		return true, nil
+	case kindBool:
+		return c.bval() == v.bval, nil
+	case kindNumber:
+		if c.isInt() && v.isInt {
+			return c.ival == v.ival, nil
+		}
+		return compareScalar(b.scalarOf(c), v) == 0, nil
+	case kindString:
+		return string(b.cellBytes(c)) == v.sval, nil
+	default:
+		return b.equalBuildScalars(b.scalarOf(c), v, work)
+	}
 }
 
 func (b *markBinding) equalBuildScalars(a, c scalar, work *heapWorkBudget) (bool, error) {
@@ -545,6 +613,28 @@ func (s *evalScratch) hashMarkScalar(seed maphash.Seed, value scalar) (uint64, b
 	return hashMarkNode(seed, index.Root()), true
 }
 
+func (s *evalScratch) equalMarkCell(b *markBinding, c markCell, v scalar) bool {
+	ck := c.kind()
+	if ck != v.kind {
+		return false
+	}
+	switch ck {
+	case kindNull:
+		return true
+	case kindBool:
+		return c.bval() == v.bval
+	case kindNumber:
+		if c.isInt() && v.isInt {
+			return c.ival == v.ival
+		}
+		return compareScalar(b.scalarOf(c), v) == 0
+	case kindString:
+		return string(b.cellBytes(c)) == v.sval
+	default:
+		return s.equalMarkScalars(b.scalarOf(c), v)
+	}
+}
+
 func (s *evalScratch) equalMarkScalars(a, b scalar) bool {
 	if a.kind != kindContainer || b.kind != kindContainer {
 		return compareScalar(a, b) == 0
@@ -562,25 +652,10 @@ func (s *evalScratch) equalMarkScalars(a, b scalar) bool {
 	return equalMarkNodes(left.Root(), right.Root())
 }
 
-func markScalarPayloadBytes(value scalar) int {
-	switch value.kind {
-	case kindNumber:
-		return len(value.num)
-	case kindString:
-		return len(value.sval)
-	case kindContainer:
-		return len(value.raw)
-	default:
-		return 0
-	}
-}
-
-// reserveText makes the next retained-value append safe for every scalar that
-// already views the arena. Letting append grow text by itself would leave
-// earlier scalars keeping each abandoned geometric generation alive. Growing
-// under our control admits the exact old+new peak, copies once, and rebases all
-// views so the old generation is immediately unreachable and the final arena
-// is reusable by a warm execution.
+// reserveText makes the next retained-value append fit within controlled
+// capacity so growing under our budget admits the exact old+new peak, copies
+// once, and leaves the final arena reusable by a warm execution. Retained
+// markCells address b.text by offset and length, so no rebasing is needed.
 func (b *markBinding) reserveText(additional int, work *heapWorkBudget) error {
 	if additional < 0 || len(b.text) > int(^uint(0)>>1)-additional {
 		return fmt.Errorf("query: correlated mark retained values exceed the address space")
@@ -613,52 +688,20 @@ func (b *markBinding) reserveText(additional int, work *heapWorkBudget) error {
 		}
 	}
 
-	old := b.text
-	next := make([]byte, len(old), nextCapacity)
-	copy(next, old)
-	for i := range b.keys {
-		rebaseMarkScalar(&b.keys[i], old, next)
-	}
-	for i := range b.values {
-		rebaseMarkScalar(&b.values[i].value, old, next)
-	}
-	for i := range b.groups {
-		rebaseMarkScalar(&b.groups[i].first, old, next)
-	}
+	next := make([]byte, len(b.text), nextCapacity)
+	copy(next, b.text)
 	b.text = next
 	return nil
 }
 
-func rebaseMarkScalar(value *scalar, old, next []byte) {
-	n := markScalarPayloadBytes(*value)
-	if n == 0 {
-		return
+func (b *markBinding) copyScalar(value scalar, work *heapWorkBudget) (markCell, error) {
+	flags := uint8(value.kind)
+	if value.bval {
+		flags |= markCellBoolBit
 	}
-	base := uintptr(unsafe.Pointer(unsafe.SliceData(old)))
-	var address uintptr
-	switch value.kind {
-	case kindNumber:
-		address = uintptr(unsafe.Pointer(unsafe.SliceData(value.num)))
-	case kindString:
-		address = uintptr(unsafe.Pointer(unsafe.StringData(value.sval)))
-	case kindContainer:
-		address = uintptr(unsafe.Pointer(unsafe.SliceData(value.raw)))
-	default:
-		return
+	if value.isInt {
+		flags |= markCellIsIntBit
 	}
-	start := int(address - base)
-	owned := next[start : start+n : start+n]
-	switch value.kind {
-	case kindNumber:
-		value.num, value.raw = owned, owned
-	case kindString:
-		value.sval = byteview.String(owned)
-	case kindContainer:
-		value.raw = owned
-	}
-}
-
-func (b *markBinding) copyScalar(value scalar, work *heapWorkBudget) (scalar, error) {
 	var src []byte
 	switch value.kind {
 	case kindNumber:
@@ -668,22 +711,20 @@ func (b *markBinding) copyScalar(value scalar, work *heapWorkBudget) (scalar, er
 	case kindContainer:
 		src = value.raw
 	default:
-		return scalar{kind: value.kind, bval: value.bval, isInt: value.isInt, ival: value.ival}, nil
+		return markCell{flags: flags, ival: value.ival}, nil
+	}
+	if len(src) == 0 {
+		return markCell{flags: flags, ival: value.ival}, nil
 	}
 	if err := b.reserveText(len(src), work); err != nil {
-		return scalar{}, err
+		return markCell{}, err
 	}
 	start := len(b.text)
-	b.text = append(b.text, src...)
-	owned := b.text[start:len(b.text):len(b.text)]
-	switch value.kind {
-	case kindNumber:
-		return scalar{kind: kindNumber, num: owned, raw: owned, isInt: value.isInt, ival: value.ival}, nil
-	case kindString:
-		return scalar{kind: kindString, sval: byteview.String(owned)}, nil
-	default:
-		return scalar{kind: kindContainer, raw: owned}, nil
+	if uint64(start) > math.MaxUint32 || uint64(len(src)) > math.MaxUint32 {
+		return markCell{}, fmt.Errorf("query: correlated mark retained values exceed 4 GiB")
 	}
+	b.text = append(b.text, src...)
+	return markCell{flags: flags, off: uint32(start), size: uint32(len(src)), ival: value.ival}, nil
 }
 
 func (b *markBinding) addGroup(hash uint64, cols [][]scalar, row int, work *heapWorkBudget) (int32, error) {
@@ -695,7 +736,7 @@ func (b *markBinding) addGroup(hash uint64, cols [][]scalar, row int, work *heap
 	}
 	if work != nil {
 		fixed := int64(unsafe.Sizeof(markGroup{})) +
-			int64(len(b.plan.innerKeys))*int64(unsafe.Sizeof(scalar{}))
+			int64(len(b.plan.innerKeys))*int64(unsafe.Sizeof(markCell{}))
 		if err := work.admit("correlated mark grouped state", saturatedProduct(fixed, 2)); err != nil {
 			return markEmpty, err
 		}
@@ -730,7 +771,7 @@ func (b *markBinding) hasValueBuild(group int32, hash uint64, value scalar, work
 	for entry := b.valueBuckets[uint32(hash)&b.valueMask]; entry != markEmpty; entry = b.values[entry].next {
 		candidate := &b.values[entry]
 		if candidate.group == group && candidate.hash == hash {
-			equal, err := b.equalBuildScalars(candidate.value, value, work)
+			equal, err := b.equalBuildCell(candidate.value, value, work)
 			if err != nil || equal {
 				return equal, err
 			}
@@ -754,7 +795,7 @@ func (b *markBinding) hasValueProbe(group int32, hash uint64, value scalar, scra
 	for entry := b.valueBuckets[uint32(hash)&b.valueMask]; entry != markEmpty; entry = b.values[entry].next {
 		candidate := &b.values[entry]
 		if candidate.group == group && candidate.hash == hash &&
-			scratch.equalMarkScalars(candidate.value, value) {
+			scratch.equalMarkCell(b, candidate.value, value) {
 			return true
 		}
 	}
@@ -922,16 +963,17 @@ func (b *markBinding) matches(cols [][]scalar, row int, scratch *evalScratch) bo
 			scratch.parkError(correlatedMarkCardinalityError)
 			return false
 		}
-		if probe.kind == kindNull || g.first.kind == kindNull {
+		if probe.kind == kindNull || g.first.kind() == kindNull {
 			return false
 		}
+		first := b.scalarOf(g.first)
 		if _, err := compareSQLPathScalars(
-			b.plan.valuePos, probe, b.plan.authoredOp, g.first,
+			b.plan.valuePos, probe, b.plan.authoredOp, first,
 		); err != nil {
 			scratch.parkError(err)
 			return false
 		}
-		return evalCmp(probe, b.plan.op, g.first)
+		return evalCmp(probe, b.plan.op, first)
 	}
 }
 

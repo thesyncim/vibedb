@@ -345,9 +345,13 @@ func (k *clusterForeignKeys) parentsExist(ctx context.Context, key *clusterForei
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid referenced columns on table %q: %v", driver.ErrForeignKeyViolation, key.Parent, err)
 	}
-	missing := make(map[string]int, len(names))
-	for i, name := range names {
-		missing[name] = i
+	var missing map[string]int
+	remaining := len(names)
+	if len(names) > 16 {
+		missing = make(map[string]int, len(names))
+		for i, name := range names {
+			missing[name] = i
+		}
 	}
 	err = s.forEachTableRow(ctx, k.snap, key.Parent, func(row distributedCandidateRow) error {
 		tuple, ok, err := extractScalarTuple(row.doc, pointers)
@@ -358,10 +362,23 @@ func (k *clusterForeignKeys) parentsExist(ctx context.Context, key *clusterForei
 		if err != nil {
 			return nil
 		}
-		if at, ok := missing[name]; ok {
-			exist[at] = true
-			if delete(missing, name); len(missing) == 0 {
-				return errStopTableScan
+		if missing != nil {
+			if at, ok := missing[name]; ok {
+				exist[at] = true
+				if delete(missing, name); len(missing) == 0 {
+					return errStopTableScan
+				}
+			}
+			return nil
+		}
+		for i, want := range names {
+			if !exist[i] && want == name {
+				exist[i] = true
+				remaining--
+				if remaining == 0 {
+					return errStopTableScan
+				}
+				break
 			}
 		}
 		return nil

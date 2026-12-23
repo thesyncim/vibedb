@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -91,10 +92,11 @@ func PreparedChildObservationGroup(
 // Groups are sorted once at construction; the serving lookup allocates no map
 // entry proportional to historical split operations.
 type LocalPlanObservationProvider struct {
-	mu     sync.RWMutex
-	owners LocalObservationOwner
-	groups []LocalObservationGroup
-	limit  int
+	mu         sync.Mutex
+	owners     LocalObservationOwner
+	groups     []LocalObservationGroup
+	groupsSnap atomic.Pointer[[]LocalObservationGroup]
+	limit      int
 }
 
 func NewLocalPlanObservationProvider(
@@ -117,9 +119,11 @@ func NewLocalPlanObservationProvider(
 			return nil, ErrPlanObservation
 		}
 	}
-	return &LocalPlanObservationProvider{
+	provider := &LocalPlanObservationProvider{
 		owners: owners, groups: owned, limit: MaxPlanObservationEndpoints,
-	}, nil
+	}
+	provider.groupsSnap.Store(&owned)
+	return provider, nil
 }
 
 // NewEmptyLocalPlanObservationProvider starts a bounded physical-node observer
@@ -177,6 +181,7 @@ func (provider *LocalPlanObservationProvider) RegisterGroups(groups []LocalObser
 		merged[index] = group
 	}
 	provider.groups = merged
+	provider.groupsSnap.Store(&merged)
 	return nil
 }
 
@@ -205,7 +210,10 @@ func (provider *LocalPlanObservationProvider) RefreshRetainedGroup(group LocalOb
 		b.OwnershipEpoch < a.OwnershipEpoch || b.SchemaGeneration < a.SchemaGeneration || b.RoutingVersion < a.RoutingVersion || b.RouteGeneration < a.RouteGeneration {
 		return ErrPlanObservation
 	}
-	provider.groups[index] = group
+	next := slices.Clone(provider.groups)
+	next[index] = group
+	provider.groups = next
+	provider.groupsSnap.Store(&next)
 	return nil
 }
 
@@ -218,16 +226,19 @@ func (provider *LocalPlanObservationProvider) UnregisterGroups(groups []LocalObs
 	}
 	provider.mu.Lock()
 	defer provider.mu.Unlock()
+	next := slices.Clone(provider.groups)
 	for _, group := range groups {
-		index, found := slices.BinarySearchFunc(provider.groups, group.Identity.Group,
+		index, found := slices.BinarySearchFunc(next, group.Identity.Group,
 			func(item LocalObservationGroup, key raftmember.GroupKey) int {
 				return compareObservationGroup(item.Identity.Group, key)
 			})
-		if !found || !sameLocalObservationGroup(provider.groups[index], group) {
+		if !found || !sameLocalObservationGroup(next[index], group) {
 			return ErrPlanObservation
 		}
-		provider.groups = append(provider.groups[:index], provider.groups[index+1:]...)
+		next = append(next[:index], next[index+1:]...)
 	}
+	provider.groups = next
+	provider.groupsSnap.Store(&next)
 	return nil
 }
 
@@ -396,16 +407,19 @@ func (provider *LocalPlanObservationProvider) resolve(
 	if provider == nil || !validNetworkPlanObservationRequest(request) || targetMember == 0 {
 		return LocalObservationGroup{}, false
 	}
-	provider.mu.RLock()
-	defer provider.mu.RUnlock()
-	index, found := slices.BinarySearchFunc(provider.groups, request.Group,
+	snapPtr := provider.groupsSnap.Load()
+	if snapPtr == nil {
+		return LocalObservationGroup{}, false
+	}
+	groups := *snapPtr
+	index, found := slices.BinarySearchFunc(groups, request.Group,
 		func(group LocalObservationGroup, key raftmember.GroupKey) int {
 			return compareObservationGroup(group.Identity.Group, key)
 		})
 	if !found {
 		return LocalObservationGroup{}, false
 	}
-	group := provider.groups[index]
+	group := groups[index]
 	return group, group.Identity.MemberID == targetMember &&
 		group.Identity.AllocationGeneration == uint64(request.Allocation) &&
 		planObservationSourceCommandMatches(request, group.Command)

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"hash/maphash"
+	"math"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/rowkey"
@@ -75,24 +77,26 @@ type ForeignKeys struct {
 	Table  string
 
 	keys   []*tableKeys
-	tables []*cascadeTable
+	tables []cascadeTable
 	// rows is the current level in the order PostgreSQL's queue has it. next
-	// collects the following one.
+	// collects the following one. Both are pointer-free and index into arena/spare.
 	rows, next []cascadeRow
 	arena      docArena // of rows
 	spare      docArena // of next
 	fires      bool     // a table of the cascade has triggers
 
 	// Scratch of one batch.
-	docs     [][]byte
-	found    []bool
-	tuple    []byte
-	parents  []int32          // rows position of each parent in docs
-	position map[string]int32 // tuple of a parent to its place in docs
-	fresh    map[string]struct{}
-	children []childRow
-	changes  tableaccess.Changes
-	ran      []cascadeRun
+	docs      [][]byte
+	found     []bool
+	tuple     []byte
+	parents   []int32   // rows position of each parent in docs
+	position  byteTable // tuple of a parent to its place in docs
+	fresh     byteTable // referenced keys taken in this level
+	children  []childRow
+	changes   tableaccess.Changes
+	ran       []cascadeRun
+	curFK     *keyState
+	collectFn tableaccess.Sink
 }
 
 // tableKeys holds the foreign keys of one table.
@@ -116,35 +120,50 @@ type cascadeTable struct {
 	statement, row bool
 	rewrites       bool
 	began          bool
-	after          int // which of its AFTER STATEMENT entries counts
+	after          int32 // which of its AFTER STATEMENT entries counts
 }
 
-// cascadeRow is an entry of the queue: a changed row, or the AFTER STATEMENT
-// triggers of a table when both images are nil.
+// rowSpan identifies a byte slice inside a docArena without Go pointers.
+// The zero value (off == 0) represents nil; off >= 1 addresses data[off-1 : off-1+len].
+type rowSpan struct {
+	off uint32
+	len uint32
+}
+
+func (s rowSpan) isNil() bool { return s.off == 0 }
+
+// cascadeRow is a pointer-free entry of the queue: a changed row, or the AFTER
+// STATEMENT triggers of a table when both images are nil.
 type cascadeRow struct {
-	table    *cascadeTable // nil for a row of the statement itself
-	doc, old []byte
-	cause    *ForeignKey // needs no check: the row follows its parent
-	parent   int32       // place of the parent row in its level
-	key      int32       // place of the foreign key among the parent's
-	after    int
+	doc, old rowSpan
+	table    int32 // index into ForeignKeys.tables, -1 for the statement's own table
+	cause    int32 // index into table.keys.declared, -1 when a check is needed
+	parent   int32 // place of the parent row in its level
+	key      int32 // place of the foreign key among the parent's
+	after    int32
 }
 
+// childRow is a pointer-free reference to a child row stored in ForeignKeys.spare.
 type childRow struct {
-	parent   int32
-	key, doc []byte
+	parent int32
+	key    rowSpan
+	doc    rowSpan
 }
 
 // cascadeRun records that an action ran on a table for the rows from first to
 // last of a level.
 type cascadeRun struct {
-	table       *cascadeTable
+	table       int32
 	first, last int32
 	key         int32
 }
 
 // maxKeptBytes is the scratch a ForeignKeys keeps between statements.
 const maxKeptBytes = 64 << 10
+
+// maxKeptKeyTables bounds how many tables' compiled FK encoders are kept
+// between statements so cascading statements reuse them without allocating.
+const maxKeptKeyTables = 8
 
 // Changed checks the parents of the rows a batch stored, and keeps the rows
 // whose children need an action.
@@ -190,7 +209,9 @@ func (f *ForeignKeys) Changed(ctx context.Context, c *tableaccess.Changes) error
 				continue
 			}
 		}
-		f.rows = append(f.rows, cascadeRow{doc: f.arena.clone(doc), old: f.arena.clone(old)})
+		f.rows = append(f.rows, cascadeRow{
+			doc: f.arena.add(doc), old: f.arena.add(old), table: -1, cause: -1,
+		})
 	}
 	return nil
 }
@@ -204,7 +225,7 @@ func (f *ForeignKeys) Done(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := f.act(ctx, keys, nil, f.rows); err != nil {
+	if err := f.act(ctx, keys, -1, f.rows); err != nil {
 		return err
 	}
 	f.queue()
@@ -233,14 +254,21 @@ func (c *cascades) Done(ctx context.Context) error {
 		}
 		// f.tables grows meanwhile. A table it gains has no row in this level.
 		for i := range len(f.tables) {
-			t := f.tables[i]
-			if !slices.ContainsFunc(f.rows, func(r cascadeRow) bool { return r.table == t && r.after == 0 }) {
+			tIdx := int32(i)
+			hasRow := false
+			for j := range f.rows {
+				if f.rows[j].table == tIdx && f.rows[j].after == 0 {
+					hasRow = true
+					break
+				}
+			}
+			if !hasRow {
 				continue
 			}
-			if err := f.checkLevel(ctx, t); err != nil {
+			if err := f.checkLevel(ctx, tIdx); err != nil {
 				return err
 			}
-			if err := f.act(ctx, t.keys, t, f.rows); err != nil {
+			if err := f.act(ctx, f.tables[tIdx].keys, tIdx, f.rows); err != nil {
 				return err
 			}
 		}
@@ -258,28 +286,30 @@ func (f *ForeignKeys) Pending() bool { return len(f.rows) != 0 }
 
 // Close ends the statement, also after an error.
 func (f *ForeignKeys) Close() {
-	for _, t := range f.tables {
-		t.to.Close()
+	for i := range f.tables {
+		f.tables[i].to.Close()
 	}
 	clear(f.tables)
-	clear(f.rows[:cap(f.rows)])
-	clear(f.next[:cap(f.next)])
 	clear(f.docs[:cap(f.docs)])
-	clear(f.children[:cap(f.children)])
-	clear(f.ran[:cap(f.ran)])
-	clear(f.fresh)
-	clear(f.position)
+	f.fresh.release()
+	f.position.release()
 	f.changes.Reset()
-	f.Engine, f.Table = nil, ""
+	f.Engine, f.Table, f.curFK = nil, "", nil
 	f.tables, f.rows, f.next, f.docs = f.tables[:0], f.rows[:0], f.next[:0], f.docs[:0]
 	f.children, f.ran, f.fires = f.children[:0], f.ran[:0], false
 	// The encoders stay, for the next statement on the same tables.
-	if len(f.keys) > 1 {
-		clear(f.keys[1:])
-		f.keys = f.keys[:1]
+	if len(f.keys) > maxKeptKeyTables {
+		clear(f.keys[maxKeptKeyTables:])
+		f.keys = f.keys[:maxKeptKeyTables]
 	}
-	if len(f.keys) == 1 {
-		f.keys[0].table = ""
+	for _, k := range f.keys {
+		k.table = ""
+		for i := range k.declared {
+			k.declared[i].ForeignKey = nil
+		}
+		for i := range k.referring {
+			k.referring[i].ForeignKey = nil
+		}
 	}
 	f.arena.release()
 	f.spare.release()
@@ -295,7 +325,7 @@ func (f *ForeignKeys) keysOf(table string) (*tableKeys, error) {
 		if k.table == table {
 			return k, nil
 		}
-		if k.table == "" {
+		if k.table == "" && keys == nil {
 			keys = k
 		}
 	}
@@ -385,12 +415,7 @@ func (f *ForeignKeys) freshKey(fk *keyState, at int, doc []byte) error {
 	if f.tuple, ok, err = fk.parent.AppendNullable(append(f.tuple[:0], byte(at), byte(at>>8)), doc); err != nil || !ok {
 		return err
 	}
-	if f.fresh == nil {
-		f.fresh = make(map[string]struct{})
-	}
-	if _, ok := f.fresh[string(f.tuple)]; !ok {
-		f.fresh[string(f.tuple)] = struct{}{}
-	}
+	f.fresh.add(f.tuple)
 	return nil
 }
 
@@ -401,14 +426,14 @@ func (fk *ForeignKey) rechecks() bool {
 
 // isFresh reports whether a row took the key of old in this level.
 func (f *ForeignKeys) isFresh(fk *keyState, at int, old []byte) (bool, error) {
-	if len(f.fresh) == 0 {
+	if f.fresh.len() == 0 {
 		return false, nil
 	}
 	var err error
 	if f.tuple, _, err = fk.parent.AppendNullable(append(f.tuple[:0], byte(at), byte(at>>8)), old); err != nil {
 		return false, err
 	}
-	_, ok := f.fresh[string(f.tuple)]
+	_, ok := f.fresh.get(f.tuple)
 	return ok, nil
 }
 
@@ -456,23 +481,25 @@ func (f *ForeignKeys) check(ctx context.Context, fk *keyState, n int, row func(i
 
 // checkLevel checks the parents of the rows the last level's actions updated,
 // and records the referenced keys those rows took.
-func (f *ForeignKeys) checkLevel(ctx context.Context, t *cascadeTable) error {
-	clear(f.fresh)
+func (f *ForeignKeys) checkLevel(ctx context.Context, tIdx int32) error {
+	f.fresh.reset()
+	t := &f.tables[tIdx]
 	if t.event == ast.TriggerDelete {
 		return nil
 	}
 	for i := range t.keys.declared {
 		fk := &t.keys.declared[i]
+		fkIdx := int32(i)
 		if err := f.check(ctx, fk, len(f.rows), func(row int) (doc, old []byte, skip bool) {
 			r := &f.rows[row]
-			return r.doc, r.old, r.table != t || r.after != 0 || r.cause == fk.ForeignKey
+			return f.arena.bytes(r.doc), f.arena.bytes(r.old), r.table != tIdx || r.after != 0 || r.cause == fkIdx
 		}); err != nil {
 			return err
 		}
 	}
 	for i := range f.rows {
-		if r := &f.rows[i]; r.table == t && r.after == 0 && len(t.keys.referring) != 0 {
-			if _, err := f.movesReferenced(t.keys, r.doc, r.old); err != nil {
+		if r := &f.rows[i]; r.table == tIdx && r.after == 0 && len(t.keys.referring) != 0 {
+			if _, err := f.movesReferenced(t.keys, f.arena.bytes(r.doc), f.arena.bytes(r.old)); err != nil {
 				return err
 			}
 		}
@@ -480,20 +507,21 @@ func (f *ForeignKeys) checkLevel(ctx context.Context, t *cascadeTable) error {
 	return nil
 }
 
-// act runs the referential actions of the rows of table t that this level
+// act runs the referential actions of the rows of table tIdx that this level
 // deleted or gave another key.
-func (f *ForeignKeys) act(ctx context.Context, keys *tableKeys, t *cascadeTable, rows []cascadeRow) error {
+func (f *ForeignKeys) act(ctx context.Context, keys *tableKeys, tIdx int32, rows []cascadeRow) error {
 	for i := range keys.referring {
 		fk := &keys.referring[i]
 		for _, deleted := range [...]bool{true, false} {
 			f.docs, f.parents = f.docs[:0], f.parents[:0]
 			for at := range rows {
 				r := &rows[at]
-				if r.table != t || r.after != 0 || (r.doc == nil) != deleted {
+				if r.table != tIdx || r.after != 0 || r.doc.isNil() != deleted {
 					continue
 				}
+				old := f.arena.bytes(r.old)
 				if !deleted {
-					same, known, err := f.same(&fk.parent, r.doc, r.old)
+					same, known, err := f.same(&fk.parent, f.arena.bytes(r.doc), old)
 					if err != nil {
 						return err
 					}
@@ -501,7 +529,7 @@ func (f *ForeignKeys) act(ctx context.Context, keys *tableKeys, t *cascadeTable,
 						continue
 					}
 				}
-				f.docs, f.parents = append(f.docs, r.old), append(f.parents, int32(at))
+				f.docs, f.parents = append(f.docs, old), append(f.parents, int32(at))
 			}
 			if len(f.docs) == 0 {
 				continue
@@ -544,57 +572,63 @@ func (f *ForeignKeys) actOn(ctx context.Context, fk *keyState, at int, deleted b
 	if deleted && action == ast.ReferentialCascade {
 		event = ast.TriggerDelete
 	}
-	t, err := f.cascaded(ctx, fk.Child, event)
+	tIdx, err := f.cascaded(ctx, fk.Child, event)
 	if err != nil {
 		return err
 	}
-	f.ranOn(t, f.parents[0], f.parents[len(f.parents)-1], int32(at))
+	f.ranOn(tIdx, f.parents[0], f.parents[len(f.parents)-1], int32(at))
 
-	if f.position == nil {
-		f.position = make(map[string]int32)
-	}
-	clear(f.position)
+	f.position.reset()
 	for i, doc := range f.docs {
 		var ok bool
 		if f.tuple, ok, err = fk.parent.AppendNullable(f.tuple[:0], doc); err != nil {
 			return err
 		}
 		if ok {
-			f.position[string(f.tuple)] = int32(i)
+			f.position.set(f.tuple, int32(i))
 		}
 	}
 	// The children come in no order. They are changed in the order of their
 	// parents, as PostgreSQL does it: a unique value is checked row by row,
 	// and triggers see that order.
 	f.children = f.children[:0]
-	err = f.Engine.Children(ctx, &fk.Reference, f.docs, nil, 0, func(b *tableaccess.RowBatch) error {
-		for i := range b.Len() {
-			doc := b.Doc(i)
-			var ok bool
-			var err error
-			if f.tuple, ok, err = fk.child.AppendNullable(f.tuple[:0], doc); err != nil {
-				return err
-			}
-			parent, hit := f.position[string(f.tuple)]
-			if !ok || !hit {
-				continue
-			}
-			f.children = append(f.children, childRow{
-				parent: f.parents[parent], key: f.spare.clone(b.Key(i)), doc: f.spare.clone(doc),
-			})
-		}
-		return nil
-	})
+	if f.collectFn == nil {
+		f.collectFn = f.collectChild
+	}
+	f.curFK = fk
+	err = f.Engine.Children(ctx, &fk.Reference, f.docs, nil, 0, f.collectFn)
+	f.curFK = nil
 	if err != nil || len(f.children) == 0 {
 		return err
 	}
 	slices.SortFunc(f.children, func(a, b childRow) int {
-		return cmp.Or(cmp.Compare(a.parent, b.parent), bytes.Compare(a.key, b.key))
+		return cmp.Or(cmp.Compare(a.parent, b.parent), bytes.Compare(f.spare.bytes(a.key), f.spare.bytes(b.key)))
 	})
-	for batch := range slices.Chunk(f.children, tableaccess.DefaultBatchRows) {
-		if err := f.follow(ctx, fk, at, action, t, batch, rows); err != nil {
+	for start := 0; start < len(f.children); start += tableaccess.DefaultBatchRows {
+		end := min(start+tableaccess.DefaultBatchRows, len(f.children))
+		if err := f.follow(ctx, fk, at, action, tIdx, f.children[start:end], rows); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (f *ForeignKeys) collectChild(b *tableaccess.RowBatch) error {
+	fk := f.curFK
+	for i := range b.Len() {
+		doc := b.Doc(i)
+		var ok bool
+		var err error
+		if f.tuple, ok, err = fk.child.AppendNullable(f.tuple[:0], doc); err != nil {
+			return err
+		}
+		parent, hit := f.position.get(f.tuple)
+		if !ok || !hit {
+			continue
+		}
+		f.children = append(f.children, childRow{
+			parent: f.parents[parent], key: f.spare.add(b.Key(i)), doc: f.spare.add(doc),
+		})
 	}
 	return nil
 }
@@ -606,11 +640,12 @@ func (f *ForeignKeys) refuse(ctx context.Context, fk *keyState) error {
 }
 
 // follow changes a batch of child rows and queues them.
-func (f *ForeignKeys) follow(ctx context.Context, fk *keyState, at int, action ast.ReferentialAction, t *cascadeTable, children []childRow, rows []cascadeRow) error {
+func (f *ForeignKeys) follow(ctx context.Context, fk *keyState, at int, action ast.ReferentialAction, tIdx int32, children []childRow, rows []cascadeRow) error {
+	t := &f.tables[tIdx]
 	f.changes.Reset()
 	for i := range children {
 		c := &children[i]
-		if err := t.to.Follow(ctx, &f.changes, fk.ForeignKey, action, c.key, c.doc, rows[c.parent].doc); err != nil {
+		if err := t.to.Follow(ctx, &f.changes, fk.ForeignKey, action, f.spare.bytes(c.key), f.spare.bytes(c.doc), f.arena.bytes(rows[c.parent].doc)); err != nil {
 			return err
 		}
 	}
@@ -621,9 +656,10 @@ func (f *ForeignKeys) follow(ctx context.Context, fk *keyState, at int, action a
 		(t.event == ast.TriggerDelete || len(t.keys.declared) == 1 && !t.rewrites && action != ast.ReferentialSetDefault) {
 		return nil
 	}
+	fkDeclared := declaredIndex(t.keys, fk.ForeignKey)
 	for i := range children {
 		c := &children[i]
-		row := cascadeRow{table: t, old: c.doc, parent: c.parent, key: int32(at)}
+		row := cascadeRow{table: tIdx, old: c.doc, cause: -1, parent: c.parent, key: int32(at)}
 		if t.event != ast.TriggerDelete {
 			_, doc := f.changes.New(i)
 			parent := &rows[c.parent]
@@ -631,12 +667,12 @@ func (f *ForeignKeys) follow(ctx context.Context, fk *keyState, at int, action a
 			case ast.ReferentialCascade:
 				// The child follows its parent's new key, unless a trigger
 				// changed it. That parent exists.
-				same, err := f.follows(fk, doc, parent.doc)
+				same, err := f.follows(fk, doc, f.arena.bytes(parent.doc))
 				if err != nil {
 					return err
 				}
 				if same {
-					row.cause = fk.ForeignKey
+					row.cause = fkDeclared
 				}
 			case ast.ReferentialSetNull:
 				// A trigger may have put a value back.
@@ -646,28 +682,38 @@ func (f *ForeignKeys) follow(ctx context.Context, fk *keyState, at int, action a
 					return err
 				}
 				if !held {
-					row.cause = fk.ForeignKey
+					row.cause = fkDeclared
 				}
 			case ast.ReferentialSetDefault:
-				same, err := f.follows(fk, doc, parent.old)
+				parentOld := f.arena.bytes(parent.old)
+				same, err := f.follows(fk, doc, parentOld)
 				if err != nil {
 					return err
 				}
 				if same {
-					fresh, err := f.isFresh(fk, at, parent.old)
+					fresh, err := f.isFresh(fk, at, parentOld)
 					if err != nil {
 						return err
 					}
 					if !fresh {
-						return f.Engine.StillReferenced(fk.ForeignKey, parent.old)
+						return f.Engine.StillReferenced(fk.ForeignKey, parentOld)
 					}
 				}
 			}
-			row.doc = f.spare.clone(doc)
+			row.doc = f.spare.add(doc)
 		}
 		f.next = append(f.next, row)
 	}
 	return nil
+}
+
+func declaredIndex(keys *tableKeys, target *ForeignKey) int32 {
+	for i := range keys.declared {
+		if keys.declared[i].ForeignKey == target {
+			return int32(i)
+		}
+	}
+	return -1
 }
 
 // follows reports whether child refers to parent.
@@ -685,34 +731,36 @@ func (f *ForeignKeys) follows(fk *keyState, child, parent []byte) (bool, error) 
 }
 
 // cascaded opens a table once for each event.
-func (f *ForeignKeys) cascaded(ctx context.Context, table string, event ast.TriggerEvent) (*cascadeTable, error) {
-	for _, t := range f.tables {
-		if t.name == table && t.event == event {
-			return t, nil
+func (f *ForeignKeys) cascaded(ctx context.Context, table string, event ast.TriggerEvent) (int32, error) {
+	for i := range f.tables {
+		if f.tables[i].name == table && f.tables[i].event == event {
+			return int32(i), nil
 		}
 	}
 	keys, err := f.keysOf(table)
 	if err != nil {
-		return nil, err
+		return -1, err
 	}
 	to, began, err := f.Engine.Cascaded(ctx, table, event)
 	if err != nil {
-		return nil, err
+		return -1, err
 	}
-	t := &cascadeTable{name: table, event: event, to: to, keys: keys, began: began}
-	t.statement, t.row, t.rewrites = to.Triggers()
-	f.fires = f.fires || t.statement || t.row
-	f.tables = append(f.tables, t)
-	return t, nil
+	statement, row, rewrites := to.Triggers()
+	f.fires = f.fires || statement || row
+	f.tables = append(f.tables, cascadeTable{
+		name: table, event: event, to: to, keys: keys,
+		statement: statement, row: row, rewrites: rewrites, began: began,
+	})
+	return int32(len(f.tables) - 1), nil
 }
 
-func (f *ForeignKeys) ranOn(t *cascadeTable, first, last, key int32) {
-	if !t.statement {
+func (f *ForeignKeys) ranOn(tIdx int32, first, last, key int32) {
+	if !f.tables[tIdx].statement {
 		return
 	}
 	for i := range f.ran {
 		r := &f.ran[i]
-		if r.table != t {
+		if r.table != tIdx {
 			continue
 		}
 		r.first = min(r.first, first)
@@ -721,7 +769,7 @@ func (f *ForeignKeys) ranOn(t *cascadeTable, first, last, key int32) {
 		}
 		return
 	}
-	f.ran = append(f.ran, cascadeRun{table: t, first: first, last: last, key: key})
+	f.ran = append(f.ran, cascadeRun{table: tIdx, first: first, last: last, key: key})
 }
 
 // queue puts the next level in PostgreSQL's order: by parent row, then by
@@ -734,7 +782,9 @@ func (f *ForeignKeys) queue() {
 	slices.SortStableFunc(f.ran, func(a, b cascadeRun) int { return cmp.Compare(a.first, b.first) })
 	for i := range f.ran {
 		r := &f.ran[i]
-		f.next = append(f.next, cascadeRow{table: r.table, parent: r.last, key: r.key, after: r.table.after + 1})
+		f.next = append(f.next, cascadeRow{
+			table: r.table, cause: -1, parent: r.last, key: r.key, after: f.tables[r.table].after + 1,
+		})
 	}
 	slices.SortStableFunc(f.next, func(a, b cascadeRow) int {
 		return cmp.Or(cmp.Compare(a.parent, b.parent), cmp.Compare(a.key, b.key))
@@ -743,7 +793,8 @@ func (f *ForeignKeys) queue() {
 
 // begin runs t's BEFORE STATEMENT triggers, once for all actions on it. An
 // action that runs again moves t's AFTER STATEMENT triggers behind it.
-func (f *ForeignKeys) begin(ctx context.Context, t *cascadeTable) error {
+func (f *ForeignKeys) begin(ctx context.Context, tIdx int32) error {
+	t := &f.tables[tIdx]
 	t.after++
 	if t.began {
 		return nil
@@ -767,19 +818,20 @@ func (f *ForeignKeys) fire(ctx context.Context) error {
 			ran = ran[1:]
 		}
 		r := &f.rows[i]
+		t := &f.tables[r.table]
 		switch {
 		case r.after == 0:
-			if r.table.row {
-				if err := r.table.to.Row(ctx, r.doc, r.old); err != nil {
+			if t.row {
+				if err := t.to.Row(ctx, f.arena.bytes(r.doc), f.arena.bytes(r.old)); err != nil {
 					return err
 				}
 			}
-		case r.after == r.table.after:
-			again, err := r.table.to.Statement(ctx, true)
+		case r.after == t.after:
+			again, err := t.to.Statement(ctx, true)
 			if err != nil {
 				return err
 			}
-			r.table.began = !again
+			t.began = !again
 		}
 	}
 	return nil
@@ -787,34 +839,161 @@ func (f *ForeignKeys) fire(ctx context.Context) error {
 
 // descend makes the next level the current one.
 func (f *ForeignKeys) descend() {
-	clear(f.rows)
 	f.rows, f.next = f.next, f.rows[:0]
 	f.arena.release()
 	f.arena, f.spare = f.spare, f.arena
-	clear(f.ran)
 	f.ran = f.ran[:0]
-	clear(f.fresh)
+	f.fresh.reset()
 }
 
-// docArena copies rows. It keeps one block of at most maxKeptBytes when it is
-// released.
-type docArena struct{ block []byte }
+// docArena packs row images into a single pointer-free byte slab. It keeps at
+// most maxKeptBytes when released.
+type docArena struct{ data []byte }
 
-func (a *docArena) clone(b []byte) []byte {
+func (a *docArena) add(b []byte) rowSpan {
 	if b == nil {
+		return rowSpan{}
+	}
+	if uint64(len(a.data))+uint64(len(b))+1 > math.MaxUint32 {
+		panic("stmt: foreign key arena exceeds 4 GiB")
+	}
+	if len(b) > cap(a.data)-len(a.data) {
+		next := make([]byte, len(a.data), max(len(a.data)+len(b), 2*cap(a.data), 1<<10))
+		copy(next, a.data)
+		a.data = next
+	}
+	off := uint32(len(a.data)) + 1
+	a.data = append(a.data, b...)
+	return rowSpan{off: off, len: uint32(len(b))}
+}
+
+func (a *docArena) bytes(s rowSpan) []byte {
+	if s.off == 0 {
 		return nil
 	}
-	if len(b) > cap(a.block)-len(a.block) {
-		a.block = make([]byte, 0, max(len(b), min(2*cap(a.block), 1<<20), 1<<10))
-	}
-	start := len(a.block)
-	a.block = append(a.block, b...)
-	return a.block[start:len(a.block):len(a.block)]
+	start := s.off - 1
+	end := start + s.len
+	return a.data[start:end:end]
 }
 
 func (a *docArena) release() {
-	if cap(a.block) > maxKeptBytes {
-		a.block = nil
+	if cap(a.data) > maxKeptBytes {
+		a.data = nil
 	}
-	a.block = a.block[:0]
+	a.data = a.data[:0]
+}
+
+// byteEntry is a 16-byte pointer-free entry in byteTable.
+type byteEntry struct {
+	hash uint32
+	off  uint32
+	len  uint32
+	val  int32
+}
+
+// byteTable is a pointer-free open-addressed map from []byte keys to int32
+// values backed by flat contiguous slabs. It allocates nothing once warmed.
+type byteTable struct {
+	slots   []uint32 // 0 = empty, else 1-based index into entries
+	entries []byteEntry
+	data    []byte
+	seed    maphash.Seed
+	seeded  bool
+}
+
+func (t *byteTable) len() int { return len(t.entries) }
+
+func (t *byteTable) hash(key []byte) uint32 {
+	if !t.seeded {
+		t.seed = maphash.MakeSeed()
+		t.seeded = true
+	}
+	h := maphash.Bytes(t.seed, key)
+	return uint32(h ^ (h >> 32))
+}
+
+func (t *byteTable) find(key []byte, h uint32) (slot uint32, entry int, ok bool) {
+	mask := uint32(len(t.slots) - 1)
+	at := h & mask
+	for {
+		ref := t.slots[at]
+		if ref == 0 {
+			return at, -1, false
+		}
+		idx := int(ref - 1)
+		e := &t.entries[idx]
+		if e.hash == h && e.len == uint32(len(key)) && bytes.Equal(t.data[e.off:e.off+e.len], key) {
+			return at, idx, true
+		}
+		at = (at + 1) & mask
+	}
+}
+
+func (t *byteTable) grow() {
+	n := max(16, 2*len(t.slots))
+	t.slots = make([]uint32, n)
+	mask := uint32(n - 1)
+	for i := range t.entries {
+		at := t.entries[i].hash & mask
+		for t.slots[at] != 0 {
+			at = (at + 1) & mask
+		}
+		t.slots[at] = uint32(i + 1)
+	}
+}
+
+func (t *byteTable) insert(key []byte, val int32, replace bool) {
+	if 2*(len(t.entries)+1) > len(t.slots) {
+		t.grow()
+	}
+	h := t.hash(key)
+	slot, idx, ok := t.find(key, h)
+	if ok {
+		if replace {
+			t.entries[idx].val = val
+		}
+		return
+	}
+	if uint64(len(t.data))+uint64(len(key)) > math.MaxUint32 {
+		panic("stmt: foreign key map exceeds 4 GiB")
+	}
+	if len(key) > cap(t.data)-len(t.data) {
+		next := make([]byte, len(t.data), max(len(t.data)+len(key), 2*cap(t.data), 256))
+		copy(next, t.data)
+		t.data = next
+	}
+	off := uint32(len(t.data))
+	t.data = append(t.data, key...)
+	t.entries = append(t.entries, byteEntry{hash: h, off: off, len: uint32(len(key)), val: val})
+	t.slots[slot] = uint32(len(t.entries))
+}
+
+func (t *byteTable) add(key []byte)          { t.insert(key, 0, false) }
+func (t *byteTable) set(key []byte, v int32) { t.insert(key, v, true) }
+
+func (t *byteTable) get(key []byte) (int32, bool) {
+	if len(t.entries) == 0 {
+		return 0, false
+	}
+	_, idx, ok := t.find(key, t.hash(key))
+	if !ok {
+		return 0, false
+	}
+	return t.entries[idx].val, true
+}
+
+func (t *byteTable) reset() {
+	if len(t.entries) == 0 {
+		return
+	}
+	clear(t.slots)
+	t.entries = t.entries[:0]
+	t.data = t.data[:0]
+}
+
+func (t *byteTable) release() {
+	t.reset()
+	if cap(t.data) > maxKeptBytes || cap(t.slots) > maxKeptBytes/4 || cap(t.entries) > maxKeptBytes/16 {
+		t.slots, t.entries, t.data = nil, nil, nil
+	}
 }

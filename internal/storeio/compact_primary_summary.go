@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"slices"
 
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
@@ -114,7 +115,9 @@ func appendPreparedCompactPrimarySummaries(
 			entryBytes = compactPrimarySummaryHeader
 		}
 		entry := len(dst)
-		dst = append(dst, make([]byte, entryBytes)...)
+		dst = slices.Grow(dst, entryBytes)
+		dst = dst[:entry+entryBytes]
+		clear(dst[entry:])
 		binary.LittleEndian.PutUint16(dst[entry+2:], uint16(entryBytes))
 		if !valid {
 			continue

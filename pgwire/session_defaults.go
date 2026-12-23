@@ -2,7 +2,6 @@ package pgwire
 
 import (
 	"context"
-	"strings"
 
 	"github.com/thesyncim/vibedb/internal/settings"
 )
@@ -22,9 +21,9 @@ func alterSettingTag(src string) string {
 	sc := newScanner(src, nil)
 	sc.word() // ALTER
 	switch second := sc.word(); {
-	case strings.EqualFold(second, "SYSTEM"):
+	case eqFoldASCIIUpper(second, "SYSTEM"):
 		return "ALTER SYSTEM"
-	case strings.EqualFold(second, "DATABASE"):
+	case eqFoldASCIIUpper(second, "DATABASE"):
 		return "ALTER DATABASE"
 	}
 	return "ALTER ROLE"
@@ -46,7 +45,7 @@ func (s *session) applyCatalogDefaults(ctx context.Context) error {
 		return err
 	}
 	for _, d := range defaults {
-		canonical, p, ok := lookupParameter(d.Name)
+		canonical, p, ok := lookupParameterFast(d.Name)
 		if !ok {
 			continue
 		}

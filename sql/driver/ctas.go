@@ -83,7 +83,7 @@ func (c *conn) execCreateTableAsSelect(
 	// Pick PRIMARY KEY column: prefer "id" if present, otherwise first column.
 	pkIdx := 0
 	for i, col := range cols {
-		if strings.EqualFold(col, "id") {
+		if eqFoldASCII(col, "id") {
 			pkIdx = i
 			break
 		}

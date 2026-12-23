@@ -124,7 +124,7 @@ func (idx *Index) ResolveOrdinal(docID uint64) (uint32, bool) {
 		return 0, false
 	}
 	idx.mu.RLock()
-	ord, ok := idx.idToNode[docID]
+	ord, ok := idx.idToNode.get(docID)
 	idx.mu.RUnlock()
 	return ord, ok
 }
@@ -561,11 +561,11 @@ func (idx *SealedIndexV2) ResolveOrdinal(docID uint64) (uint32, bool) {
 		}
 		return ord, true
 	}
-	if !idx.idMapBuilt.Load() {
+	m := idx.idToOrd.Load()
+	if m == nil {
 		return 0, false
 	}
-	ord, ok := idx.idToOrd[docID]
-	return ord, ok
+	return m.get(docID)
 }
 
 func (idx *SealedIndexV2) initIDModePinned() uint32 {
@@ -574,7 +574,7 @@ func (idx *SealedIndexV2) initIDModePinned() uint32 {
 	if m := idx.idMode.Load(); m != 0 {
 		return m
 	}
-	if idx.idMapBuilt.Load() {
+	if idx.idToOrd.Load() != nil {
 		idx.idMode.Store(2)
 		return 2
 	}
@@ -591,21 +591,19 @@ func (idx *SealedIndexV2) initIDModePinned() uint32 {
 		return 1
 	}
 	live := idx.store.count - idx.deletedCount
-	m := make(map[uint64]uint32, live)
+	m := newU64ToU32Table(live)
 	hasDel := idx.deletedCount > 0
 	for u := 0; u < idx.store.count; u++ {
 		if hasDel && (idx.deleted[u>>6]&(uint64(1)<<(u&63))) != 0 {
 			continue
 		}
 		did := extIDs[u]
-		if _, dup := m[did]; dup {
+		if _, dup := m.set(did, uint32(u)); dup {
 			idx.idMode.Store(2)
 			return 2
 		}
-		m[did] = uint32(u)
 	}
-	idx.idToOrd = m
-	idx.idMapBuilt.Store(true)
+	idx.idToOrd.Store(m)
 	idx.idMode.Store(2)
 	return 2
 }

@@ -2,10 +2,13 @@ package query
 
 import (
 	"fmt"
+	"math"
+	"math/bits"
 	"unsafe"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibejson/x/keyhash"
 )
 
@@ -94,7 +97,7 @@ func (a *AggregatePages) Close() error {
 	}
 	g := a.grouped
 	if g != nil {
-		large := cap(g.groups) > 64 || cap(g.index.slots) > 128 || cap(g.arena.bytes) > 8192 || cap(g.arena.heads) > 64 || cap(g.arena.accs) > 128
+		large := cap(g.groups) > 64 || cap(g.index.slots) > 128 || cap(g.arena.bytes) > 8192 || cap(g.arena.heads) > 64 || cap(g.arena.accs) > 128 || g.slab.isLarge()
 		if large && (!a.stream || g.retainedBytes() > 640<<10) {
 			g = nil
 		} else {
@@ -108,6 +111,15 @@ func (a *AggregatePages) Close() error {
 			}
 			g.arena.rewind()
 			g.index.reset()
+			if large {
+				g.slab.resetForPool()
+			} else {
+				g.slab.reset()
+			}
+			clear(g.scratchScalars)
+			g.scratchScalars = g.scratchScalars[:0]
+			clear(g.scratchAccs)
+			g.scratchAccs = g.scratchAccs[:0]
 			g.stream = groupPageStream{}
 			g.bytes = 0
 			if large {
@@ -202,6 +214,9 @@ func (a *AggregatePages) Finish(s *Statement, e *Exec, segment *store.Segment, a
 		return Cursor{}, err
 	}
 	if p.grouped {
+		if a.grouped.slab.active() && len(a.grouped.slab.descs) > 0 {
+			a.grouped.materializeAll()
+		}
 		e.Result, err = p.fileGroupResultInto(e.Result, a.grouped.groups, &e.Workspace)
 	} else if err = prepareResult(&e.Result, p, 1); err == nil {
 		err = p.fillAggregateCells(&e.Result, 0, a.accs, nil, &e.Workspace)
@@ -291,27 +306,494 @@ func (a *AggregatePages) reduce(p *plan, docs *store.Segment, e *Exec) error {
 	return nil
 }
 
+// noscanGroupDesc indexes one group's encoded key and scalar payload inside
+// noscanGroupSlab. It contains zero Go pointers so the GC never scans resident
+// group headers regardless of cardinality.
+type noscanGroupDesc struct {
+	first  uint64
+	bytes  int64
+	keyOff uint32
+	keyLen uint32
+	valOff uint32
+	valLen uint32
+}
+
+// noscanAggSlot is the pointer-free flat representation of one aggAcc.
+// flagsAndOverflow packs aggAcc.flags in the top 8 bits and an optional
+// 1-based index into noscanGroupSlab.overflow in the low 24 bits (0 = none).
+type noscanAggSlot struct {
+	count            int64
+	numN             int64
+	smallCoeff       int64
+	smallScale       int64
+	leaseEpoch       uint64
+	leaseReserved    int64
+	dscale           int32
+	flagsAndOverflow uint32
+}
+
+const (
+	noscanOverflowMask = uint32((1 << 24) - 1)
+	noscanFlagsShift   = 24
+)
+
+func (s noscanAggSlot) flags() uint8 { return uint8(s.flagsAndOverflow >> noscanFlagsShift) }
+func (s noscanAggSlot) overflowIdx() uint32 {
+	return s.flagsAndOverflow & noscanOverflowMask
+}
+func packFlagsAndOverflow(flags uint8, overflowIdx uint32) uint32 {
+	return (uint32(flags) << noscanFlagsShift) | (overflowIdx & noscanOverflowMask)
+}
+
+type noscanGroupSlot struct {
+	hash    uint32
+	groupID uint32
+}
+
+// noscanGroupIndex is a 100% pointer-free 16-way SIMD H2 SwissTable indexing
+// encoded keys directly inside noscanGroupSlab.keyData.
+type noscanGroupIndex struct {
+	ctrl      []byte
+	slots     []noscanGroupSlot
+	groupMask uint
+	count     int
+	limit     int
+}
+
+func (t *noscanGroupIndex) retainedBytes() uint64 {
+	return uint64(cap(t.ctrl)) +
+		uint64(cap(t.slots))*uint64(unsafe.Sizeof(noscanGroupSlot{}))
+}
+
+func (t *noscanGroupIndex) reset() {
+	if t.count == 0 {
+		return
+	}
+	t.count = 0
+	fillFileGroupIndexCtrlEmpty(t.ctrl)
+}
+
+func (t *noscanGroupIndex) lookupBytesSlot(
+	key []byte, hash uint32, descs []noscanGroupDesc, keyData []byte,
+) (id int, pos uint, ok bool) {
+	slots := t.slots
+	if len(slots) == 0 {
+		return 0, 0, false
+	}
+	mask := t.groupMask
+	g := uint(hash>>7) & mask
+	if t.count == 0 {
+		return 0, g * swissGroupWidth, false
+	}
+	h2 := byte(hash & 0x7f)
+	ctrl := t.ctrl
+	step := uint(1)
+	for {
+		base := g * swissGroupWidth
+		grp := (*[16]byte)(ctrl[base:])
+		for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
+			cand := base + uint(bits.TrailingZeros16(matches))
+			s := slots[cand]
+			if s.hash == hash {
+				d := descs[s.groupID]
+				if string(key) == string(keyData[d.keyOff:d.keyOff+d.keyLen]) {
+					return int(s.groupID), cand, true
+				}
+			}
+		}
+		if empty := swissMatchEmpty(grp); empty != 0 {
+			return 0, base + uint(bits.TrailingZeros16(empty)), false
+		}
+		g = (g + step) & mask
+		step++
+	}
+}
+
+func (t *noscanGroupIndex) insertAt(pos uint, hash uint32, groupID int) {
+	if uint64(groupID) > math.MaxUint32 {
+		panic("query: group slab ID overflow")
+	}
+	if t.count >= t.limit {
+		t.insertHash(hash, groupID)
+		return
+	}
+	h2 := byte(hash & 0x7f)
+	t.ctrl[pos] = h2
+	if pos < swissGroupWidth {
+		t.ctrl[uint(len(t.slots))+pos] = h2
+	}
+	t.slots[pos] = noscanGroupSlot{hash: hash, groupID: uint32(groupID)}
+	t.count++
+}
+
+func (t *noscanGroupIndex) insertHash(hash uint32, groupID int) {
+	if uint64(groupID) > math.MaxUint32 {
+		panic("query: group slab ID overflow")
+	}
+	if t.count >= t.limit {
+		t.grow()
+	}
+	ctrl := t.ctrl
+	slots := t.slots
+	mask := t.groupMask
+	h2 := byte(hash & 0x7f)
+	g := uint(hash>>7) & mask
+	step := uint(1)
+	for {
+		base := g * swissGroupWidth
+		grp := (*[16]byte)(ctrl[base:])
+		if empty := swissMatchEmpty(grp); empty != 0 {
+			idx := base + uint(bits.TrailingZeros16(empty))
+			ctrl[idx] = h2
+			if idx < swissGroupWidth {
+				ctrl[uint(len(slots))+idx] = h2
+			}
+			slots[idx] = noscanGroupSlot{hash: hash, groupID: uint32(groupID)}
+			t.count++
+			return
+		}
+		g = (g + step) & mask
+		step++
+	}
+}
+
+func (t *noscanGroupIndex) grow() {
+	const maxInt = int(^uint(0) >> 1)
+	var newCap int
+	if len(t.slots) == 0 {
+		newCap = fileGroupIndexInitCap
+	} else {
+		if len(t.slots) > (maxInt-swissGroupWidth)/2 {
+			panic("query: group slab index capacity overflow")
+		}
+		newCap = len(t.slots) * 2
+	}
+	newCtrl := make([]byte, newCap+swissGroupWidth)
+	fillFileGroupIndexCtrlEmpty(newCtrl)
+	newSlots := make([]noscanGroupSlot, newCap)
+	newMask := uint(newCap/swissGroupWidth - 1)
+	if t.count > 0 {
+		oldCtrl := t.ctrl
+		oldSlots := t.slots
+		for i := range oldSlots {
+			h2 := oldCtrl[i]
+			if h2 == swissCtrlEmpty {
+				continue
+			}
+			s := oldSlots[i]
+			g := uint(s.hash>>7) & newMask
+			step := uint(1)
+			for {
+				base := g * swissGroupWidth
+				grp := (*[16]byte)(newCtrl[base:])
+				if empty := swissMatchEmpty(grp); empty != 0 {
+					idx := base + uint(bits.TrailingZeros16(empty))
+					newCtrl[idx] = h2
+					if idx < swissGroupWidth {
+						newCtrl[uint(newCap)+idx] = h2
+					}
+					newSlots[idx] = s
+					break
+				}
+				g = (g + step) & newMask
+				step++
+			}
+		}
+	}
+	t.ctrl = newCtrl
+	t.slots = newSlots
+	t.groupMask = newMask
+	t.limit = (newCap * int(swissMaxLoadNum)) / int(swissMaxLoadDen)
+}
+
+// noscanGroupSlab holds all resident GROUP BY and DISTINCT groups in flat,
+// pointer-free slices. Only rare arbitrary-precision or non-inline extreme
+// accumulators allocate entries in overflow.
+type noscanGroupSlab struct {
+	index        noscanGroupIndex
+	descs        []noscanGroupDesc
+	keyData      []byte
+	valData      []byte
+	accs         []noscanAggSlot
+	order        []uint32
+	overflow     []*numberAcc
+	overflowFree []*numberAcc
+	scalarCount  int
+	accStride    int
+	configured   bool
+}
+
+func (s *noscanGroupSlab) active() bool { return s.configured }
+
+func (s *noscanGroupSlab) configure(scalarCount, accStride int) {
+	if s.configured && s.scalarCount == scalarCount && s.accStride == accStride {
+		return
+	}
+	s.reset()
+	s.scalarCount = scalarCount
+	s.accStride = accStride
+	s.configured = true
+}
+
+func (s *noscanGroupSlab) isLarge() bool {
+	return cap(s.descs) > 64 || cap(s.index.slots) > 128 ||
+		cap(s.keyData) > 8192 || cap(s.valData) > 8192 ||
+		cap(s.accs) > 128 || cap(s.order) > 64 ||
+		cap(s.overflow) > 16 || cap(s.overflowFree) > 16
+}
+
+func (s *noscanGroupSlab) retainedBytes() uint64 {
+	return s.index.retainedBytes() +
+		uint64(cap(s.descs))*uint64(unsafe.Sizeof(noscanGroupDesc{})) +
+		uint64(cap(s.keyData)) +
+		uint64(cap(s.valData)) +
+		uint64(cap(s.accs))*uint64(unsafe.Sizeof(noscanAggSlot{})) +
+		uint64(cap(s.order))*4 +
+		uint64(cap(s.overflow)+cap(s.overflowFree))*uint64(unsafe.Sizeof((*numberAcc)(nil)))
+}
+
+func (s *noscanGroupSlab) reset() {
+	s.index.reset()
+	s.descs = s.descs[:0]
+	s.keyData = s.keyData[:0]
+	s.valData = s.valData[:0]
+	s.accs = s.accs[:0]
+	s.order = s.order[:0]
+	for i, n := range s.overflow {
+		s.overflow[i] = nil
+		if n != nil && len(s.overflowFree) < 16 && cap(n.owned) <= 128 && smallPageSum(&n.sum) && smallPageSum(&n.average) {
+			n.reset()
+			s.overflowFree = append(s.overflowFree, n)
+		}
+	}
+	s.overflow = s.overflow[:0]
+	s.configured = false
+}
+
+func (s *noscanGroupSlab) resetForPool() {
+	s.index.reset()
+	s.descs = s.descs[:0]
+	s.keyData = s.keyData[:0]
+	s.valData = s.valData[:0]
+	s.accs = s.accs[:0]
+	s.order = s.order[:0]
+	clear(s.overflow[:cap(s.overflow)])
+	s.overflow = s.overflow[:0]
+	clear(s.overflowFree[:cap(s.overflowFree)])
+	s.overflowFree = s.overflowFree[:0]
+	s.configured = false
+}
+
+func (s *noscanGroupSlab) loadAccs(id int, dst []aggAcc) {
+	base := id * s.accStride
+	for c := range s.accStride {
+		sl := s.accs[base+c]
+		var num *numberAcc
+		if idx := sl.overflowIdx(); idx != 0 {
+			num = s.overflow[idx-1]
+		}
+		dst[c] = aggAcc{
+			count:      int(sl.count),
+			numN:       int(sl.numN),
+			smallCoeff: sl.smallCoeff,
+			smallScale: sl.smallScale,
+			dscale:     sl.dscale,
+			flags:      sl.flags(),
+			num:        num,
+			lease: aggregateLease{
+				epoch:    sl.leaseEpoch,
+				reserved: sl.leaseReserved,
+			},
+		}
+	}
+}
+
+func (s *noscanGroupSlab) storeAccs(id int, src []aggAcc) error {
+	base := id * s.accStride
+	for c := range s.accStride {
+		a := src[c]
+		ovIdx := s.accs[base+c].overflowIdx()
+		if a.num != nil {
+			if a.num.n == 0 && ovIdx == 0 && a.flags&aggFlagOverflow == 0 {
+				// Unused warmed overflow struct; return directly to free list.
+				a.num.reset()
+				s.overflowFree = append(s.overflowFree, a.num)
+			} else if ovIdx == 0 {
+				if uint32(len(s.overflow)) >= noscanOverflowMask {
+					return fmt.Errorf("query: aggregate overflow table full")
+				}
+				s.overflow = append(s.overflow, a.num)
+				ovIdx = uint32(len(s.overflow))
+			} else {
+				s.overflow[ovIdx-1] = a.num
+			}
+		} else if ovIdx != 0 {
+			s.overflow[ovIdx-1] = nil
+			ovIdx = 0
+		}
+		s.accs[base+c] = noscanAggSlot{
+			count:            int64(a.count),
+			numN:             int64(a.numN),
+			smallCoeff:       a.smallCoeff,
+			smallScale:       a.smallScale,
+			leaseEpoch:       a.lease.epoch,
+			leaseReserved:    a.lease.reserved,
+			dscale:           a.dscale,
+			flagsAndOverflow: packFlagsAndOverflow(a.flags, ovIdx),
+		}
+		src[c].num = nil
+	}
+	return nil
+}
+
+func (s *noscanGroupSlab) appendHeader(key []byte, first uint64, charge int64, valOff uint32) (int, error) {
+	keyOff := uint64(len(s.keyData))
+	keyLen := uint64(len(key))
+	if keyOff+keyLen > math.MaxUint32 {
+		return 0, fmt.Errorf("query: group key slab exceeds 4 GiB")
+	}
+	valEnd := uint64(len(s.valData))
+	if valEnd > math.MaxUint32 {
+		return 0, fmt.Errorf("query: group value slab exceeds 4 GiB")
+	}
+	id := len(s.descs)
+	s.keyData = append(s.keyData, key...)
+	s.descs = append(s.descs, noscanGroupDesc{
+		first:  first,
+		bytes:  charge,
+		keyOff: uint32(keyOff),
+		keyLen: uint32(keyLen),
+		valOff: valOff,
+		valLen: uint32(valEnd) - valOff,
+	})
+	if s.accStride > 0 {
+		need := (id + 1) * s.accStride
+		if cap(s.accs) < need {
+			oldLen := len(s.accs)
+			grow := max(cap(s.accs)*2, need, 64)
+			next := make([]noscanAggSlot, need, grow)
+			copy(next, s.accs[:oldLen])
+			s.accs = next
+		} else {
+			tail := s.accs[id*s.accStride : need]
+			clear(tail)
+			s.accs = s.accs[:need]
+		}
+	}
+	return id, nil
+}
+
+func (s *noscanGroupSlab) decodeScalarsInto(id int, dst []scalar) {
+	d := s.descs[id]
+	b := s.valData[d.valOff : d.valOff+d.valLen]
+	pos := 0
+	for i := range s.scalarCount {
+		dst[i], pos = decodeSlabScalar(b, pos)
+	}
+}
+
 func (g *pageGroups) retainedBytes() uint64 {
 	return uint64(cap(g.groups))*uint64(unsafe.Sizeof(fileGroup{})) +
 		g.index.retainedBytes() +
+		g.slab.retainedBytes() +
 		uint64(cap(g.arena.bytes)) +
 		uint64(cap(g.arena.heads))*uint64(unsafe.Sizeof(scalar{})) +
-		uint64(cap(g.arena.accs))*uint64(unsafe.Sizeof(aggAcc{}))
+		uint64(cap(g.arena.accs))*uint64(unsafe.Sizeof(aggAcc{})) +
+		uint64(cap(g.scratchScalars))*uint64(unsafe.Sizeof(scalar{})) +
+		uint64(cap(g.scratchAccs))*uint64(unsafe.Sizeof(aggAcc{}))
 }
 
-// pageGroups owns the same detached keys and numeric state used by durable
-// group reduction. Carry their admission charge into each new page before
-// admitting its temporary extraction columns.
+func (g *pageGroups) materializeAll() {
+	g.materializeRange(0, len(g.slab.descs), false)
+}
+
+func (g *pageGroups) materializeRange(start, end int, useOrder bool) {
+	count := end - start
+	if count <= 0 {
+		clear(g.groups)
+		g.groups = g.groups[:0]
+		return
+	}
+	scCount := g.slab.scalarCount
+	accStride := g.slab.accStride
+	totalScalars := count * scCount
+	totalAccs := count * accStride
+
+	if cap(g.groups) < count {
+		g.groups = make([]fileGroup, count)
+	} else {
+		g.groups = g.groups[:count]
+	}
+	if totalScalars > 0 {
+		if cap(g.scratchScalars) < totalScalars {
+			g.scratchScalars = make([]scalar, totalScalars)
+		} else {
+			g.scratchScalars = g.scratchScalars[:totalScalars]
+		}
+	}
+	if totalAccs > 0 {
+		if cap(g.scratchAccs) < totalAccs {
+			g.scratchAccs = make([]aggAcc, totalAccs)
+		} else {
+			g.scratchAccs = g.scratchAccs[:totalAccs]
+		}
+	}
+	for i := range count {
+		id := start + i
+		if useOrder && len(g.slab.order) > 0 {
+			id = int(g.slab.order[start+i])
+		}
+		d := g.slab.descs[id]
+		var sc []scalar
+		if scCount > 0 {
+			sc = g.scratchScalars[i*scCount : (i+1)*scCount]
+			g.slab.decodeScalarsInto(id, sc)
+		}
+		var ac []aggAcc
+		if accStride > 0 {
+			ac = g.scratchAccs[i*accStride : (i+1)*accStride]
+			g.slab.loadAccs(id, ac)
+		}
+		g.groups[i] = fileGroup{
+			key:     byteview.String(g.slab.keyData[d.keyOff : d.keyOff+d.keyLen]),
+			scalars: sc,
+			accs:    ac,
+			first:   d.first,
+			bytes:   d.bytes,
+		}
+	}
+}
+
+// pageGroups owns the detached keys and numeric state used by durable and
+// paged group reduction. Resident accumulation lives in the pointer-free slab
+// so high-cardinality GROUP BY and DISTINCT add zero GC-scanned pointers.
 type pageGroups struct {
-	stream groupPageStream
-	index  fileGroupIndex
-	groups []fileGroup
-	arena  fileArena
-	bytes  int64
+	stream         groupPageStream
+	index          fileGroupIndex
+	groups         []fileGroup
+	arena          fileArena
+	bytes          int64
+	slab           noscanGroupSlab
+	scratchScalars []scalar
+	scratchAccs    []aggAcc
+	sortBufA       []scalar
+	sortBufB       []scalar
 }
 
 func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream) error {
 	ctx, budget := &w.ctx, w.activeHeapWorkBudget()
+	accStride := 0
+	if p.hasAggregate {
+		accStride = len(p.columns)
+	}
+	g.slab.configure(len(p.groupCols), accStride)
+	if accStride > 0 {
+		if cap(g.scratchAccs) < accStride {
+			g.scratchAccs = make([]aggAcc, accStride)
+		} else {
+			g.scratchAccs = g.scratchAccs[:accStride]
+		}
+	}
 	fixed, copies := heapGroupFixedBytes(p, 1), int64(2)
 	if !p.hasAggregate {
 		// Unlike the heap executor, the paged reducer packs scalar headers
@@ -329,51 +811,62 @@ func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream)
 		}
 		w.groupKey = p.groupKey(w.groupKey[:0], ctx, row)
 		h := keyhash.Bytes(w.groupKey)
-		id, pos, ok := g.index.lookupBytesSlot(w.groupKey, h, g.groups)
+		id, pos, ok := g.slab.index.lookupBytesSlot(w.groupKey, h, g.slab.descs, g.slab.keyData)
 		if !ok {
-			id = len(g.groups)
+			id = len(g.slab.descs)
 			size := int64(len(w.groupKey))
 			for _, c := range p.groupCols {
 				size = saturatedBytes(size, int64(scalarOwnBytes(ctx.values[c][row])))
 			}
 			charge := saturatedBytes(fixed, saturatedProduct(copies, size))
-			if r != nil && len(g.groups) > 0 && (charge > r.target-g.bytes || charge > budget.remaining()) {
+			if r != nil && len(g.slab.descs) > 0 && (charge > r.target-g.bytes || charge > budget.remaining()) {
 				if err := r.flush(g, budget); err != nil {
 					return err
 				}
+				g.slab.configure(len(p.groupCols), accStride)
 				id = 0
-				_, pos, _ = g.index.lookupBytesSlot(w.groupKey, h, g.groups)
+				_, pos, _ = g.slab.index.lookupBytesSlot(w.groupKey, h, g.slab.descs, g.slab.keyData)
 			}
 			if err := budget.admit("paged groups", charge); err != nil {
 				return err
 			}
 			g.bytes = saturatedBytes(g.bytes, charge)
-			key, err := g.arena.takeString(w.groupKey)
-			if err != nil {
-				return err
+			valOff := uint64(len(g.slab.valData))
+			if valOff > math.MaxUint32 {
+				return fmt.Errorf("query: group value slab exceeds 4 GiB")
 			}
-			values, _, err := ownScalars(&g.arena, ctx, row, nil, nil, p.groupCols)
-			if err != nil {
-				return err
-			}
-			var accs []aggAcc
-			if p.hasAggregate {
-				accs, err = g.arena.takeAccs(len(p.columns))
-				if err != nil {
-					return err
-				}
+			for _, c := range p.groupCols {
+				g.slab.valData = appendSlabScalar(g.slab.valData, ctx.values[c][row])
 			}
 			first := uint64(id)
 			if r != nil {
 				first = r.first
 				r.first++
 			}
-			g.groups = append(g.groups, fileGroup{key: key, first: first, scalars: values, accs: accs, bytes: charge})
-			g.index.insertAt(pos, h, id)
+			var err error
+			id, err = g.slab.appendHeader(w.groupKey, first, charge, uint32(valOff))
+			if err != nil {
+				g.slab.valData = g.slab.valData[:valOff]
+				return err
+			}
+			g.slab.index.insertAt(pos, h, id)
 		}
 		if p.hasAggregate {
-			accs := g.groups[id].accs
+			accs := g.scratchAccs[:accStride]
+			g.slab.loadAccs(id, accs)
+			for c := range accStride {
+				if accs[c].num == nil && len(g.slab.overflowFree) > 0 {
+					last := len(g.slab.overflowFree) - 1
+					accs[c].num = g.slab.overflowFree[last]
+					g.slab.overflowFree[last] = nil
+					g.slab.overflowFree = g.slab.overflowFree[:last]
+				}
+			}
 			if err := p.accumulate(accs, ctx, row, &w.aggregateBudget); err != nil {
+				_ = g.slab.storeAccs(id, accs)
+				return err
+			}
+			if err := g.slab.storeAccs(id, accs); err != nil {
 				return err
 			}
 		}
@@ -381,12 +874,13 @@ func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream)
 			if err := r.flush(g, budget); err != nil {
 				return err
 			}
+			g.slab.configure(len(p.groupCols), accStride)
 		}
 	}
 	return nil
 }
 
 func keyGroupFixedBytes(n int) int64 {
-	return int64(3*unsafe.Sizeof(fileGroup{})+6*(unsafe.Sizeof(fileGroupIndexSlot{})+1)) +
-		saturatedProduct(int64(n), int64(4*unsafe.Sizeof(scalar{})))
+	return int64(3*unsafe.Sizeof(noscanGroupDesc{})+6*(unsafe.Sizeof(noscanGroupSlot{})+1)) +
+		saturatedProduct(int64(n), 16)
 }

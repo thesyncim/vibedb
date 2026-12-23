@@ -489,18 +489,8 @@ func (l *txnReadLog) markWritten(key []byte) {
 		l.spill.markWritten(key)
 		return
 	}
-	if l.index != nil {
-		if idx, ok := l.index[string(key)]; ok {
-			l.entries[idx].obs.written = true
-		}
-		return
-	}
-	for i := range l.entries {
-		e := &l.entries[i]
-		if int(e.keyLen) == len(key) && bytes.Equal(l.keyBuf[e.keyOff:e.keyOff+e.keyLen], key) {
-			e.obs.written = true
-			return
-		}
+	if idx, _, ok := l.findEntry(key); ok {
+		l.entries[idx].obs.written = true
 	}
 }
 

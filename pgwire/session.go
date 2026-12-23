@@ -2225,17 +2225,9 @@ func (s *session) preflightSimpleQuery(src string) (bool, error) {
 			if scan.cancelErr != nil {
 				return false, scan.cancelErr
 			}
-			if (strings.EqualFold(word, "CREATE") ||
-				strings.EqualFold(word, "DROP") ||
-				strings.EqualFold(word, "ALTER") ||
-				strings.EqualFold(word, "TRUNCATE") ||
-				strings.EqualFold(word, "GRANT") ||
-				strings.EqualFold(word, "REVOKE") ||
-				strings.EqualFold(word, "REFRESH") ||
-				strings.EqualFold(word, "ANALYZE") ||
-				strings.EqualFold(word, "ANALYSE")) && !isTempTableDDLText(text) {
+			if isCatalogDDLWord(word) && !isTempTableDDLText(text) {
 				ddl = true
-			} else if strings.EqualFold(word, "SET") || strings.EqualFold(word, "RESET") {
+			} else if eqFoldASCIIUpper(word, "SET") || eqFoldASCIIUpper(word, "RESET") {
 				// SET ROLE / RESET ROLE modify session state without opening
 				// an implicit transaction.
 			} else {
@@ -2899,9 +2891,14 @@ func declaredParamType(oid int32) sqldriver.ParamType {
 // open transaction, which are read when the statement executes rather than
 // when it is prepared.
 func isTransactionShowParameter(name string) bool {
-	return strings.EqualFold(name, "transaction_isolation") ||
-		strings.EqualFold(name, "transaction_read_only") ||
-		strings.EqualFold(name, "transaction_deferrable")
+	switch len(name) {
+	case 21:
+		return eqFoldASCIIUpper(name, "TRANSACTION_ISOLATION") || eqFoldASCIIUpper(name, "TRANSACTION_READ_ONLY")
+	case 22:
+		return eqFoldASCIIUpper(name, "TRANSACTION_DEFERRABLE")
+	default:
+		return false
+	}
 }
 
 // showResult builds the one-row, one-column result SHOW returns.
@@ -2909,28 +2906,28 @@ func (s *session) showResult(name string) (*fixedResult, error) {
 	// Outside a block each statement is a transaction of its own, begun
 	// with the session's default modes, so those are what SHOW reports.
 	inBlock := s.sql != nil && s.sql.State() != sqldriver.SessionIdle
-	if strings.EqualFold(name, "transaction_read_only") {
+	if eqFoldASCIIUpper(name, "TRANSACTION_READ_ONLY") {
 		on := s.boolParam("default_transaction_read_only")
 		if inBlock {
 			on = s.transactionReadOnly
 		}
 		return &fixedResult{cols: textCols("transaction_read_only"), rows: [][]*string{{strPtr(boolSetting(on))}}, tag: "SHOW"}, nil
 	}
-	if strings.EqualFold(name, "transaction_deferrable") {
+	if eqFoldASCIIUpper(name, "TRANSACTION_DEFERRABLE") {
 		on := s.boolParam("default_transaction_deferrable")
 		if inBlock {
 			on = s.transactionDeferrable
 		}
 		return &fixedResult{cols: textCols("transaction_deferrable"), rows: [][]*string{{strPtr(boolSetting(on))}}, tag: "SHOW"}, nil
 	}
-	if strings.EqualFold(name, "transaction_isolation") {
+	if eqFoldASCIIUpper(name, "TRANSACTION_ISOLATION") {
 		level, uncommitted, _ := parseIsolationName(s.params["default_transaction_isolation"])
 		if inBlock {
 			level, uncommitted = s.transactionIsolation, s.transactionUncommitted
 		}
 		return &fixedResult{cols: textCols("transaction_isolation"), rows: [][]*string{{strPtr(isolationName(level, uncommitted))}}, tag: "SHOW"}, nil
 	}
-	if strings.EqualFold(name, "ALL") {
+	if eqFoldASCIIUpper(name, "ALL") {
 		result := &fixedResult{
 			cols: []column{
 				{name: "name", typ: typeText},
@@ -3364,22 +3361,22 @@ func analyzeDirectPipelineSpec(lowered string) directPipelineSpec {
 		if src == directPipelineKeyUnknown {
 			return "", directPipelineKeyUnknown, 0, directPipelineKey{}
 		}
-		return strings.ToLower(sel.Where.Path.Segments[0].Key), src, param, lit
+		return asciiLowerIfUpper(sel.Where.Path.Segments[0].Key), src, param, lit
 	}
 	switch parsed.Kind {
 	case sqlast.KindInsert:
 		ins := parsed.Insert
 		if ins == nil || ins.Source != nil || len(ins.Rows) != 1 || ins.HasConflictAction() || len(ins.Columns) == 0 || len(ins.Rows[0].Values) != len(ins.Columns) || len(ins.Rows[0].Exprs) != 0 {
-			return directPipelineSpec{table: strings.ToLower(parsed.Table()), kind: parsed.Kind}
+			return directPipelineSpec{table: asciiLowerIfUpper(parsed.Table()), kind: parsed.Kind}
 		}
 		if ins.Columns[0] == nil || len(ins.Columns[0].Segments) != 1 || ins.Columns[0].Segments[0].IsIndex {
-			return directPipelineSpec{table: strings.ToLower(ins.Table), kind: parsed.Kind}
+			return directPipelineSpec{table: asciiLowerIfUpper(ins.Table), kind: parsed.Kind}
 		}
 		src, param, lit := extractOperand(ins.Rows[0].Values[0])
 		return directPipelineSpec{
-			table:      strings.ToLower(ins.Table),
+			table:      asciiLowerIfUpper(ins.Table),
 			kind:       sqlast.KindInsert,
-			keyCol:     strings.ToLower(ins.Columns[0].Segments[0].Key),
+			keyCol:     asciiLowerIfUpper(ins.Columns[0].Segments[0].Key),
 			keySource:  src,
 			keyParam:   param,
 			keyLiteral: lit,
@@ -3391,7 +3388,7 @@ func analyzeDirectPipelineSpec(lowered string) directPipelineSpec {
 		}
 		col, src, param, lit := extractWhereEq(upd.Filter)
 		return directPipelineSpec{
-			table:      strings.ToLower(upd.Table),
+			table:      asciiLowerIfUpper(upd.Table),
 			kind:       sqlast.KindUpdate,
 			keyCol:     col,
 			keySource:  src,
@@ -3405,7 +3402,7 @@ func analyzeDirectPipelineSpec(lowered string) directPipelineSpec {
 		}
 		col, src, param, lit := extractWhereEq(del.Filter)
 		return directPipelineSpec{
-			table:      strings.ToLower(del.Table),
+			table:      asciiLowerIfUpper(del.Table),
 			kind:       sqlast.KindDelete,
 			keyCol:     col,
 			keySource:  src,
@@ -3413,7 +3410,7 @@ func analyzeDirectPipelineSpec(lowered string) directPipelineSpec {
 			keyLiteral: lit,
 		}
 	default:
-		return directPipelineSpec{table: strings.ToLower(parsed.Table()), kind: parsed.Kind}
+		return directPipelineSpec{table: asciiLowerIfUpper(parsed.Table()), kind: parsed.Kind}
 	}
 }
 
@@ -4161,12 +4158,29 @@ func appendRuntimeCommandTag(dst []byte, kind sqlast.Kind, rows int64, src strin
 	}
 }
 
+func isCatalogDDLWord(word string) bool {
+	switch len(word) {
+	case 4:
+		return eqFoldASCIIUpper(word, "DROP")
+	case 5:
+		return eqFoldASCIIUpper(word, "ALTER") || eqFoldASCIIUpper(word, "GRANT")
+	case 6:
+		return eqFoldASCIIUpper(word, "CREATE") || eqFoldASCIIUpper(word, "REVOKE")
+	case 7:
+		return eqFoldASCIIUpper(word, "REFRESH") || eqFoldASCIIUpper(word, "ANALYZE") || eqFoldASCIIUpper(word, "ANALYSE")
+	case 8:
+		return eqFoldASCIIUpper(word, "TRUNCATE")
+	default:
+		return false
+	}
+}
+
 func isMaterializedViewAlterSQL(src string) bool {
 	if src == "" {
 		return false
 	}
 	sc := newScanner(src, nil)
-	return strings.EqualFold(sc.word(), "ALTER") && strings.EqualFold(sc.word(), "MATERIALIZED")
+	return eqFoldASCIIUpper(sc.word(), "ALTER") && eqFoldASCIIUpper(sc.word(), "MATERIALIZED")
 }
 
 func isViewAlterSQL(src string) bool {
@@ -4174,7 +4188,7 @@ func isViewAlterSQL(src string) bool {
 		return false
 	}
 	sc := newScanner(src, nil)
-	return strings.EqualFold(sc.word(), "ALTER") && strings.EqualFold(sc.word(), "VIEW")
+	return eqFoldASCIIUpper(sc.word(), "ALTER") && eqFoldASCIIUpper(sc.word(), "VIEW")
 }
 
 func isMaterializedViewSQL(src string) bool {
@@ -4183,19 +4197,19 @@ func isMaterializedViewSQL(src string) bool {
 	}
 	sc := newScanner(src, nil)
 	first := sc.word()
-	if !strings.EqualFold(first, "CREATE") && !strings.EqualFold(first, "DROP") {
+	if !eqFoldASCIIUpper(first, "CREATE") && !eqFoldASCIIUpper(first, "DROP") {
 		return false
 	}
-	return strings.EqualFold(sc.word(), "MATERIALIZED")
+	return eqFoldASCIIUpper(sc.word(), "MATERIALIZED")
 }
 
 func isSetRoleNoneSQL(src string) bool {
 	sc := newScanner(src, nil)
-	if !strings.EqualFold(sc.word(), "SET") || !strings.EqualFold(sc.word(), "ROLE") {
+	if !eqFoldASCIIUpper(sc.word(), "SET") || !eqFoldASCIIUpper(sc.word(), "ROLE") {
 		return false
 	}
 	target := sc.word()
-	return strings.EqualFold(target, "NONE") || strings.EqualFold(target, "DEFAULT")
+	return eqFoldASCIIUpper(target, "NONE") || eqFoldASCIIUpper(target, "DEFAULT")
 }
 
 func (s *session) currentUser() string {
@@ -4214,33 +4228,33 @@ func isTempTableDDLText(src string) bool {
 	sc := newScanner(src, nil)
 	first := sc.word()
 	switch {
-	case strings.EqualFold(first, "CREATE"):
+	case eqFoldASCIIUpper(first, "CREATE"):
 		next := sc.word()
-		if strings.EqualFold(next, "LOCAL") || strings.EqualFold(next, "GLOBAL") {
+		if eqFoldASCIIUpper(next, "LOCAL") || eqFoldASCIIUpper(next, "GLOBAL") {
 			next = sc.word()
 		}
-		if strings.EqualFold(next, "TEMP") || strings.EqualFold(next, "TEMPORARY") {
-			return strings.EqualFold(sc.word(), "TABLE")
+		if eqFoldASCIIUpper(next, "TEMP") || eqFoldASCIIUpper(next, "TEMPORARY") {
+			return eqFoldASCIIUpper(sc.word(), "TABLE")
 		}
-		if strings.EqualFold(next, "TABLE") {
+		if eqFoldASCIIUpper(next, "TABLE") {
 			w := sc.word()
-			if strings.EqualFold(w, "IF") {
+			if eqFoldASCIIUpper(w, "IF") {
 				_ = sc.word() // NOT
 				_ = sc.word() // EXISTS
 				w = sc.word()
 			}
-			return strings.EqualFold(w, "pg_temp") && sc.symbol('.')
+			return eqFoldASCIIUpper(w, "PG_TEMP") && sc.symbol('.')
 		}
-	case strings.EqualFold(first, "DROP"), strings.EqualFold(first, "ALTER"), strings.EqualFold(first, "TRUNCATE"):
+	case eqFoldASCIIUpper(first, "DROP"), eqFoldASCIIUpper(first, "ALTER"), eqFoldASCIIUpper(first, "TRUNCATE"):
 		next := sc.word()
-		if strings.EqualFold(next, "TABLE") {
+		if eqFoldASCIIUpper(next, "TABLE") {
 			next = sc.word()
 		}
-		if strings.EqualFold(next, "IF") {
+		if eqFoldASCIIUpper(next, "IF") {
 			_ = sc.word() // EXISTS
 			next = sc.word()
 		}
-		return strings.EqualFold(next, "pg_temp") && sc.symbol('.')
+		return eqFoldASCIIUpper(next, "PG_TEMP") && sc.symbol('.')
 	}
 	return false
 }

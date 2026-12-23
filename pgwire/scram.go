@@ -1,7 +1,6 @@
 package pgwire
 
 import (
-	"crypto/hmac"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
@@ -156,13 +155,18 @@ func deriveVerifier(password string, salt []byte, iterations int) (Verifier, err
 	if err != nil {
 		return Verifier{}, err
 	}
-	clientKey := mac(salted, "Client Key")
-	stored := sha256.Sum256(clientKey)
+	clientKey := macArray(salted, "Client Key")
+	stored := sha256.Sum256(clientKey[:])
+	serverKey := macArray(salted, "Server Key")
+	srvSlice := make([]byte, sha256.Size)
+	copy(srvSlice, serverKey[:])
+	storedSlice := make([]byte, sha256.Size)
+	copy(storedSlice, stored[:])
 	return Verifier{
 		salt:       salt,
 		iterations: iterations,
-		storedKey:  stored[:],
-		serverKey:  mac(salted, "Server Key"),
+		storedKey:  storedSlice,
+		serverKey:  srvSlice,
 	}, nil
 }
 
@@ -238,9 +242,10 @@ func (a *scramAuth) validate() error {
 // the wrong password. It is stable per server and per username because a salt
 // that changed between attempts would itself be the tell.
 func (a *scramAuth) mockVerifier(user string) (Verifier, error) {
-	salt := mac(a.mockSecret, "salt:"+user)[:saltLength]
+	saltMac := macParts(a.mockSecret, "salt:", user, "", "", "")
+	pwMac := macParts(a.mockSecret, "password:", user, "", "", "")
 	return deriveVerifier(
-		string(mac(a.mockSecret, "password:"+user)), salt, defaultIterations,
+		string(pwMac[:]), saltMac[:saltLength], defaultIterations,
 	)
 }
 
@@ -284,10 +289,21 @@ func (a *scramAuth) authenticate(c authConn, user string) error {
 		return err
 	}
 	combined := first.nonce + serverNonce
-	serverFirst := "r=" + combined +
-		",s=" + base64.StdEncoding.EncodeToString(verifier.salt) +
-		",i=" + strconv.Itoa(verifier.iterations)
-	c.out().authenticationSASLContinue([]byte(serverFirst))
+	var serverFirstBuf [256]byte
+	sf := append(serverFirstBuf[:0], "r="...)
+	sf = append(sf, combined...)
+	sf = append(sf, ",s="...)
+	encLen := base64.StdEncoding.EncodedLen(len(verifier.salt))
+	sfLen := len(sf)
+	if sfLen+encLen+16 <= cap(sf) {
+		sf = sf[:sfLen+encLen]
+		base64.StdEncoding.Encode(sf[sfLen:], verifier.salt)
+	} else {
+		sf = base64.StdEncoding.AppendEncode(sf, verifier.salt)
+	}
+	sf = append(sf, ",i="...)
+	sf = strconv.AppendInt(sf, int64(verifier.iterations), 10)
+	c.out().authenticationSASLContinue(sf)
 	if err := c.push(); err != nil {
 		return err
 	}
@@ -301,23 +317,25 @@ func (a *scramAuth) authenticate(c authConn, user string) error {
 		return err
 	}
 
-	authMessage := first.bare + "," + serverFirst + "," + withoutProof
-	clientSignature := mac(verifier.storedKey, authMessage)
+	serverFirst := string(sf)
+	clientSignature := macParts(verifier.storedKey, first.bare, ",", serverFirst, ",", withoutProof)
 	if len(proof) != len(clientSignature) {
 		return errAuthFailed(user)
 	}
-	clientKey := make([]byte, len(proof))
+	var clientKey [sha256.Size]byte
 	for i := range proof {
 		clientKey[i] = proof[i] ^ clientSignature[i]
 	}
-	candidate := sha256.Sum256(clientKey)
+	candidate := sha256.Sum256(clientKey[:])
 	if subtle.ConstantTimeCompare(candidate[:], verifier.storedKey) != 1 || !known {
 		return errAuthFailed(user)
 	}
 
-	serverSignature := mac(verifier.serverKey, authMessage)
-	c.out().authenticationSASLFinal(
-		[]byte("v=" + base64.StdEncoding.EncodeToString(serverSignature)))
+	serverSignature := macParts(verifier.serverKey, first.bare, ",", serverFirst, ",", withoutProof)
+	var sigMsg [2 + 44]byte
+	sigMsg[0], sigMsg[1] = 'v', '='
+	base64.StdEncoding.Encode(sigMsg[2:], serverSignature[:])
+	c.out().authenticationSASLFinal(sigMsg[:])
 	return nil
 }
 
@@ -326,19 +344,62 @@ func errAuthFailed(user string) error {
 		fmt.Sprintf("password authentication failed for user %q", user))
 }
 
-// mac returns HMAC-SHA-256 of text under key.
-func mac(key []byte, text string) []byte {
-	h := hmac.New(sha256.New, key)
-	h.Write([]byte(text))
-	return h.Sum(nil)
+// macArray returns HMAC-SHA-256 of text under key using stack buffers on the
+// common path (len(text) <= 256).
+func macArray(key []byte, text string) [sha256.Size]byte {
+	return macParts(key, text, "", "", "", "")
+}
+
+// macParts returns HMAC-SHA-256 of p1+p2+p3+p4+p5 under key with zero heap
+// allocations when total message length is <= 256 bytes.
+func macParts(key []byte, p1, p2, p3, p4, p5 string) [sha256.Size]byte {
+	const blockSize = sha256.BlockSize
+	var k [blockSize]byte
+	if len(key) > blockSize {
+		sum := sha256.Sum256(key)
+		copy(k[:], sum[:])
+	} else {
+		copy(k[:], key)
+	}
+	var ipad [blockSize]byte
+	var opad [blockSize]byte
+	for i := 0; i < blockSize; i++ {
+		ipad[i] = k[i] ^ 0x36
+		opad[i] = k[i] ^ 0x5c
+	}
+	total := len(p1) + len(p2) + len(p3) + len(p4) + len(p5)
+	var innerSum [sha256.Size]byte
+	if total <= 256 {
+		var buf [blockSize + 256]byte
+		n := copy(buf[:], ipad[:])
+		n += copy(buf[n:], p1)
+		n += copy(buf[n:], p2)
+		n += copy(buf[n:], p3)
+		n += copy(buf[n:], p4)
+		n += copy(buf[n:], p5)
+		innerSum = sha256.Sum256(buf[:n])
+	} else {
+		h := sha256.New()
+		h.Write(ipad[:])
+		_, _ = io.WriteString(h, p1)
+		_, _ = io.WriteString(h, p2)
+		_, _ = io.WriteString(h, p3)
+		_, _ = io.WriteString(h, p4)
+		_, _ = io.WriteString(h, p5)
+		h.Sum(innerSum[:0])
+	}
+	var outerBuf [blockSize + sha256.Size]byte
+	copy(outerBuf[:blockSize], opad[:])
+	copy(outerBuf[blockSize:], innerSum[:])
+	return sha256.Sum256(outerBuf[:])
 }
 
 func newNonce() (string, error) {
-	b := make([]byte, nonceLength)
-	if _, err := io.ReadFull(rand.Reader, b); err != nil {
+	var b [nonceLength]byte
+	if _, err := io.ReadFull(rand.Reader, b[:]); err != nil {
 		return "", err
 	}
-	return base64.StdEncoding.EncodeToString(b), nil
+	return base64.StdEncoding.EncodeToString(b[:]), nil
 }
 
 // clientFirst is the decoded SASLInitialResponse.

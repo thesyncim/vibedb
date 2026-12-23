@@ -488,6 +488,9 @@ func (p *plan) tryRunFastIntGroups(
 	stats ExecStats,
 ) (Result, ExecStats, bool, error) {
 	shape, ok := p.integerGroupsPlan()
+	if res, fastStats, handled, fastErr := p.tryRunLateMatGroupBy(e, snapshot, skipFilter, n, stats, ok); handled {
+		return res, fastStats, true, fastErr
+	}
 	if !ok || (p.hasLimit && p.limit == 0) {
 		return Result{}, ExecStats{}, false, nil
 	}

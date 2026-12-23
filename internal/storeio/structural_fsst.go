@@ -270,17 +270,19 @@ type fsstTable struct {
 	maxByFirst [256]uint8
 }
 
+var fsstAllEscape [65536]uint8
+
+func init() {
+	for i := range fsstAllEscape {
+		fsstAllEscape[i] = fsstEscapeCode
+	}
+}
+
 func (t *fsstTable) reset() {
 	t.count = 0
-	for i := range t.short1 {
-		t.short1[i] = fsstEscapeCode
-	}
-	for i := range t.short2 {
-		t.short2[i] = fsstEscapeCode
-	}
-	for i := range t.hash {
-		t.hash[i] = fsstEscapeCode
-	}
+	copy(t.short1[:], fsstAllEscape[:len(t.short1)])
+	copy(t.short2[:], fsstAllEscape[:])
+	copy(t.hash[:], fsstAllEscape[:len(t.hash)])
 	clear(t.maxByFirst[:])
 }
 
@@ -438,9 +440,11 @@ func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
 		}
 	}
 	bytesList := sc.bytesList[:0]
+	sampleBytes := 0
 	for b, c := range byteCount {
 		if c > 0 {
 			bytesList = append(bytesList, fsstByteCount{byte(b), c})
+			sampleBytes += int(c)
 		}
 	}
 	slices.SortFunc(bytesList, func(a, b fsstByteCount) int {
@@ -450,6 +454,14 @@ func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
 		return cmp.Compare(a.b, b.b)
 	})
 	sc.bytesList = bytesList
+	flatHighAlphabet := false
+	if sampleBytes >= 2048 && len(bytesList) >= 64 {
+		var top16 uint64
+		for i := range 16 {
+			top16 += uint64(bytesList[i].c)
+		}
+		flatHighAlphabet = top16*4 < uint64(sampleBytes)
+	}
 	for _, e := range bytesList {
 		if table.count >= fsstMaxSymbols {
 			break
@@ -494,6 +506,21 @@ func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
 			}
 		}
 
+		if gen == 0 && flatHighAlphabet {
+			var maxPair uint32
+			for _, cnt := range pairCount {
+				if cnt > maxPair {
+					maxPair = cnt
+				}
+			}
+			// Uniform high-alphabet noise has negligible byte skew and almost
+			// no repeated 2-byte pairs, so skip multi-generation FSST training
+			// and candidate sorting. Repeating high-alphabet strings still pass.
+			if uint64(maxPair)*256 < uint64(sampleBytes) {
+				table.count = 0
+				return table
+			}
+		}
 		clear(candsMap)
 		for code := range table.count {
 			cnt := uint64(singleCount[code])

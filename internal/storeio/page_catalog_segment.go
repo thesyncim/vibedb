@@ -373,19 +373,34 @@ func OpenPageCatalogChain(
 	digest := first.digest
 	generation := first.header.Generation
 	var previousLogical uint64
-	seenOffsets := make(map[uint64]struct{}, len(pages))
+	var seenStack [16]uint64
+	var seenOffsets map[uint64]struct{}
+	if len(pages) > len(seenStack) {
+		seenOffsets = make(map[uint64]struct{}, len(pages))
+	}
 	for i, chainPage := range pages {
 		if err := validatePageCatalogRef(chainPage.Ref, bounds); err != nil {
 			return nil, fmt.Errorf(
 				"%w: chain reference %d", ErrPageCatalogCorrupt, i,
 			)
 		}
-		if _, exists := seenOffsets[chainPage.Ref.Offset]; exists {
-			return nil, fmt.Errorf(
-				"%w: duplicate chain extent", ErrPageCatalogCorrupt,
-			)
+		if seenOffsets != nil {
+			if _, exists := seenOffsets[chainPage.Ref.Offset]; exists {
+				return nil, fmt.Errorf(
+					"%w: duplicate chain extent", ErrPageCatalogCorrupt,
+				)
+			}
+			seenOffsets[chainPage.Ref.Offset] = struct{}{}
+		} else {
+			for j := range i {
+				if seenStack[j] == chainPage.Ref.Offset {
+					return nil, fmt.Errorf(
+						"%w: duplicate chain extent", ErrPageCatalogCorrupt,
+					)
+				}
+			}
+			seenStack[i] = chainPage.Ref.Offset
 		}
-		seenOffsets[chainPage.Ref.Offset] = struct{}{}
 		if len(chainPage.Page) != int(chainPage.Ref.Length) {
 			return nil, fmt.Errorf(
 				"%w: chain page length", ErrPageCatalogCorrupt,

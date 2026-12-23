@@ -20,6 +20,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -197,17 +198,15 @@ type IntentReader interface {
 // committed Joining record. Swapping the reader is a local wiring operation,
 // never an authority publication.
 type IntentReaderSlot struct {
-	mu     sync.RWMutex
-	reader IntentReader
+	reader atomic.Pointer[IntentReader]
 }
 
 func (slot *IntentReaderSlot) Set(reader IntentReader) error {
 	if slot == nil || reader == nil {
 		return ErrControl
 	}
-	slot.mu.Lock()
-	slot.reader = reader
-	slot.mu.Unlock()
+	copyOfReader := reader
+	slot.reader.Store(&copyOfReader)
 	return nil
 }
 
@@ -217,22 +216,22 @@ func (slot *IntentReaderSlot) ReadEnrollmentIntent(
 	if slot == nil {
 		return gateway.GroupEnrollmentIntent{}, ErrNotCommitted
 	}
-	slot.mu.RLock()
-	reader := slot.reader
-	slot.mu.RUnlock()
-	if reader == nil {
+	readerPtr := slot.reader.Load()
+	if readerPtr == nil || *readerPtr == nil {
 		return gateway.GroupEnrollmentIntent{}, ErrNotCommitted
 	}
-	return reader.ReadEnrollmentIntent(ctx, intentID)
+	return (*readerPtr).ReadEnrollmentIntent(ctx, intentID)
 }
 
 func (slot *IntentReaderSlot) ReadEnrollmentRecovery(ctx context.Context, intentID [32]byte) (BootstrapReadReply, error) {
 	if slot == nil || ctx == nil {
 		return BootstrapReadReply{}, ErrNotCommitted
 	}
-	slot.mu.RLock()
-	reader, ok := slot.reader.(EnrollmentRecoveryReader)
-	slot.mu.RUnlock()
+	readerPtr := slot.reader.Load()
+	if readerPtr == nil {
+		return BootstrapReadReply{}, ErrBootstrapReadUnavailable
+	}
+	reader, ok := (*readerPtr).(EnrollmentRecoveryReader)
 	if !ok {
 		return BootstrapReadReply{}, ErrBootstrapReadUnavailable
 	}
@@ -731,8 +730,10 @@ func AppendRequest(dst []byte, request Request) ([]byte, error) {
 		return dst, ErrControl
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, requestHeaderBytes+len(request.Payload))...)
+	total := requestHeaderBytes + len(request.Payload)
+	dst = slices.Grow(dst, total)[:start+total]
 	b := dst[start:]
+	clear(b[:requestHeaderBytes])
 	copy(b[:8], requestMagic[:])
 	b[8], b[9] = requestVersion, byte(request.Phase)
 	copy(b[12:44], request.IntentID[:])
@@ -823,8 +824,10 @@ func AppendResponse(dst []byte, record Record) ([]byte, error) {
 		return dst, errors.Join(ErrControl, err)
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, responseHeaderBytes+len(proof))...)
+	total := responseHeaderBytes + len(proof)
+	dst = slices.Grow(dst, total)[:start+total]
 	b := dst[start:]
+	clear(b[:responseHeaderBytes])
 	copy(b[:8], responseMagic[:])
 	b[8], b[9] = responseVersion, byte(record.State)
 	binary.BigEndian.PutUint64(b[12:20], record.Revision)

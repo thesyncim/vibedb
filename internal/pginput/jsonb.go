@@ -14,12 +14,23 @@ func JSONBScalars(s string, check func() error) (bool, error) {
 			}
 			checkpoint = i + 4096
 		}
-		c := s[i]
-		i++
-		switch {
-		case c == '"':
-			quoted = !quoted
-		case quoted && c == '\\':
+		end := len(s)
+		if check != nil && checkpoint < end {
+			end = checkpoint
+		}
+		if quoted {
+			rel := findQuoteOrSlash(s[i:end])
+			if rel < 0 {
+				i = end
+				continue
+			}
+			i += rel
+			c := s[i]
+			i++
+			if c == '"' {
+				quoted = false
+				continue
+			}
 			if i == len(s) {
 				return false, nil
 			}
@@ -42,19 +53,31 @@ func JSONBScalars(s string, check func() error) (bool, error) {
 				}
 				i += 6
 			}
-		case !quoted && (c == '-' || c-'0' <= 9):
-			start := i - 1
-			for i < len(s) && (s[i]-'0' <= 9 || s[i] == '.' || s[i] == '-' || s[i] == '+' || s[i] == 'E' || s[i] == 'e') {
-				if check != nil && i%4096 == 0 {
-					if err := check(); err != nil {
-						return false, err
-					}
+			continue
+		}
+		rel := findJSONBOutsideSpecial(s[i:end])
+		if rel < 0 {
+			i = end
+			continue
+		}
+		i += rel
+		c := s[i]
+		i++
+		if c == '"' {
+			quoted = true
+			continue
+		}
+		start := i - 1
+		for i < len(s) && (s[i]-'0' <= 9 || s[i] == '.' || s[i] == '-' || s[i] == '+' || s[i] == 'E' || s[i] == 'e') {
+			if check != nil && i%4096 == 0 {
+				if err := check(); err != nil {
+					return false, err
 				}
-				i++
 			}
-			if ok, err := Numeric(s[start:i], 0, 0, check); !ok || err != nil {
-				return false, err
-			}
+			i++
+		}
+		if ok, err := Numeric(s[start:i], 0, 0, check); !ok || err != nil {
+			return false, err
 		}
 	}
 	return true, nil

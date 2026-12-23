@@ -153,12 +153,14 @@ func appendHeader(dst []byte, config CaptureConfig, base Publication) ([]byte, e
 		return dst, ErrCapture
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, headerBytes)...)
+	var buf [headerBytes]byte
+	dst = append(dst, buf[:]...)
 	raw := dst[start:]
 	putEnvelope(raw, 1, NotAborted)
-	for i, digest := range [][32]byte{config.Operation, config.PlanDigest, config.BindingDigest, config.ManifestDigest} {
-		copy(raw[16+i*32:], digest[:])
-	}
+	copy(raw[16:48], config.Operation[:])
+	copy(raw[48:80], config.PlanDigest[:])
+	copy(raw[80:112], config.BindingDigest[:])
+	copy(raw[112:144], config.ManifestDigest[:])
 	putPublication(raw[144:248], base)
 	for i, value := range [...]uint64{config.SchemaGeneration, config.MaxRecords, config.MaxBytes} {
 		binary.LittleEndian.PutUint64(raw[248+i*8:], value)
@@ -186,7 +188,8 @@ func appendSeal(dst []byte, cursor Cursor) ([]byte, error) {
 		return dst, ErrCapture
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, entryBytes)...)
+	var buf [entryBytes]byte
+	dst = append(dst, buf[:]...)
 	raw := dst[start:]
 	putEnvelope(raw, 3, NotAborted)
 	putPublication(raw[24:128], cursor.Publication)

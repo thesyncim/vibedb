@@ -23,10 +23,8 @@ func (registry *DynamicSplitData) WriteSplitReceipts(ctx context.Context, id spl
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	registry.mu.RLock()
-	entry := registry.entries[OperationID(id.Operation)]
+	entry := registry.loadEntry(OperationID(id.Operation))
 	if entry == nil || entry.source == nil || entry.sourceLease == nil || !entry.plan.validNonRetainedChild(id.Child) {
-		registry.mu.RUnlock()
 		return ErrRemoteExecution
 	}
 	plan, source, history := entry.plan, entry.source, entry.history
@@ -34,10 +32,8 @@ func (registry *DynamicSplitData) WriteSplitReceipts(ctx context.Context, id spl
 	check := id
 	check.ArtifactDigest = base.ArtifactDigest
 	if check != base || (id != base && history == nil) {
-		registry.mu.RUnlock()
 		return ErrRemoteExecution
 	}
-	registry.mu.RUnlock()
 	runtime, ok := source.runtime.(interface {
 		SplitReceiptCut() (*replicatedstate.SplitReceiptCut, error)
 	})

@@ -33,8 +33,11 @@ func parsePinFilename(name string) (uint64, bool) {
 	if !ok || len(nonce) != 16 || genStr == "" || genStr[0] == '0' {
 		return 0, false
 	}
-	if _, err := hex.DecodeString(nonce); err != nil || strings.ToLower(nonce) != nonce {
-		return 0, false
+	for i := 0; i < len(nonce); i++ {
+		c := nonce[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return 0, false
+		}
 	}
 	gen, err := strconv.ParseUint(genStr, 10, 64)
 	if err != nil || gen == 0 {

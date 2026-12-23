@@ -415,23 +415,35 @@ type anchorTouch struct {
 }
 
 // anchorTouches holds the touch state of every anchor group this gateway
-// has retired a record on.
+// has retired a record on. Reads use an immutable RCU snapshot so steady-state
+// record traffic takes no lock.
 type anchorTouches struct {
+	snap   atomic.Pointer[map[uint64]*anchorTouch]
 	mu     sync.Mutex
 	groups map[uint64]*anchorTouch
 }
 
 func (t *anchorTouches) group(anchor uint64) *anchorTouch {
+	if snap := t.snap.Load(); snap != nil {
+		if touch := (*snap)[anchor]; touch != nil {
+			return touch
+		}
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	touch := t.groups[anchor]
-	if touch == nil {
-		if t.groups == nil {
-			t.groups = make(map[uint64]*anchorTouch)
-		}
-		touch = &anchorTouch{}
-		t.groups[anchor] = touch
+	if touch := t.groups[anchor]; touch != nil {
+		return touch
 	}
+	if t.groups == nil {
+		t.groups = make(map[uint64]*anchorTouch)
+	}
+	touch := &anchorTouch{}
+	t.groups[anchor] = touch
+	clone := make(map[uint64]*anchorTouch, len(t.groups))
+	for k, v := range t.groups {
+		clone[k] = v
+	}
+	t.snap.Store(&clone)
 	return touch
 }
 

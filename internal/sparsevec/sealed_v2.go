@@ -202,7 +202,7 @@ type SealedIndexV2 struct {
 
 	idMapMu sync.Mutex
 	idMode  atomic.Uint32 // 0=unknown, 1=identity, 2=map
-	idToOrd map[uint64]uint32
+	idToOrd u64U32Map
 
 	terms      []vspvTermEntry
 	blkMaxDoc  []uint32
@@ -1165,7 +1165,7 @@ func (idx *SealedIndexV2) ResolveOrdinal(docID uint64) (uint32, bool) {
 		}
 		return ord, true
 	}
-	ord, ok := idx.idToOrd[docID]
+	ord, ok := idx.idToOrd.get(docID)
 	return ord, ok
 }
 
@@ -1189,13 +1189,13 @@ func (idx *SealedIndexV2) initIDModePinned() uint32 {
 	}
 	count := len(extIDs)
 	live := count - idx.deletedCount
-	m := make(map[uint64]uint32, live)
+	m := newU64U32Map(live)
 	hasDel := idx.deletedCount > 0
 	for u := 0; u < count; u++ {
 		if hasDel && (idx.deleted[u>>6]&(uint64(1)<<(u&63))) != 0 {
 			continue
 		}
-		m[extIDs[u]] = uint32(u)
+		m.set(extIDs[u], uint32(u))
 	}
 	idx.idToOrd = m
 	idx.idMode.Store(2)

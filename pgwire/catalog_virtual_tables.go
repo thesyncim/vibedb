@@ -102,7 +102,7 @@ func (s *session) virtualCatalogRows(q virtualCatalogQuery, describe bool) (*fix
 	}
 	colIndex := make(map[string]int, len(allCols))
 	for i, c := range allCols {
-		colIndex[strings.ToLower(c.name)] = i
+		colIndex[asciiLowerIfUpper(c.name)] = i
 	}
 
 	// Filter rows by WHERE predicates.
@@ -290,13 +290,38 @@ type virtualCatalogQuery struct {
 	limit     int
 }
 
+func normalizeVirtualCatalogTable(tok string) string {
+	var stack [64]byte
+	if len(tok) <= len(stack) {
+		n := 0
+		changed := false
+		for i := 0; i < len(tok); i++ {
+			c := tok[i]
+			if c == '"' {
+				changed = true
+				continue
+			}
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+				changed = true
+			}
+			stack[n] = c
+			n++
+		}
+		if !changed {
+			return tok
+		}
+		return string(stack[:n])
+	}
+	return strings.ToLower(strings.ReplaceAll(tok, `"`, ""))
+}
+
 func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 	s := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(raw), ";"))
-	upper := strings.ToUpper(s)
-	if !strings.HasPrefix(upper, "SELECT ") && !strings.HasPrefix(upper, "SELECT\t") && !strings.HasPrefix(upper, "SELECT\n") {
+	if len(s) < 7 || !hasPrefixFoldASCIIUpper(s, "SELECT") || !isSQLSpace(s[6]) {
 		return virtualCatalogQuery{}, false
 	}
-	fromIdx := findWordBoundary(upper, "FROM")
+	fromIdx := findWordBoundaryFold(s, "FROM")
 	if fromIdx < 0 {
 		return virtualCatalogQuery{}, false
 	}
@@ -315,7 +340,7 @@ func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 		tableTok = rest[:tableEnd]
 		tail = strings.TrimSpace(rest[tableEnd:])
 	}
-	tableNorm := strings.ToLower(strings.ReplaceAll(tableTok, `"`, ""))
+	tableNorm := normalizeVirtualCatalogTable(tableTok)
 	switch tableNorm {
 	case "information_schema.tables",
 		"information_schema.columns",
@@ -338,10 +363,9 @@ func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 	}
 
 	// Strip optional table alias before WHERE / ORDER BY / LIMIT.
-	tailUpper := strings.ToUpper(tail)
-	if tail != "" && !strings.HasPrefix(tailUpper, "WHERE ") &&
-		!strings.HasPrefix(tailUpper, "ORDER ") && !strings.HasPrefix(tailUpper, "LIMIT ") {
-		if strings.HasPrefix(tailUpper, "AS ") {
+	if tail != "" && !hasPrefixFoldASCIIUpper(tail, "WHERE ") &&
+		!hasPrefixFoldASCIIUpper(tail, "ORDER ") && !hasPrefixFoldASCIIUpper(tail, "LIMIT ") {
+		if hasPrefixFoldASCIIUpper(tail, "AS ") {
 			tail = strings.TrimSpace(tail[3:])
 		}
 		if sp := strings.IndexAny(tail, " \t\n\r"); sp < 0 {
@@ -361,8 +385,7 @@ func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 				return virtualCatalogQuery{}, false
 			}
 			var colExpr, alias string
-			itemUpper := strings.ToUpper(item)
-			if asIdx := findWordBoundary(itemUpper, "AS"); asIdx >= 0 {
+			if asIdx := findWordBoundaryFold(item, "AS"); asIdx >= 0 {
 				colExpr = strings.TrimSpace(item[:asIdx])
 				alias = strings.Trim(strings.TrimSpace(item[asIdx+2:]), `"`)
 			} else if parts := strings.Fields(item); len(parts) == 2 {
@@ -374,17 +397,16 @@ func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 			if dot := strings.LastIndexByte(colExpr, '.'); dot >= 0 {
 				colExpr = colExpr[dot+1:]
 			}
-			colExpr = strings.ToLower(strings.Trim(colExpr, `"`))
+			colExpr = asciiLowerIfUpper(strings.Trim(colExpr, `"`))
 			q.proj = append(q.proj, virtualCatalogProj{col: colExpr, alias: alias})
 		}
 	}
 
 	// Parse optional WHERE, ORDER BY, LIMIT clauses.
-	tailUpper = strings.ToUpper(tail)
 	var wherePart, orderPart, limitPart string
-	orderIdx := findWordBoundary(tailUpper, "ORDER")
-	limitIdx := findWordBoundary(tailUpper, "LIMIT")
-	if strings.HasPrefix(tailUpper, "WHERE ") || strings.HasPrefix(tailUpper, "WHERE\t") || strings.HasPrefix(tailUpper, "WHERE\n") {
+	orderIdx := findWordBoundaryFold(tail, "ORDER")
+	limitIdx := findWordBoundaryFold(tail, "LIMIT")
+	if len(tail) >= 6 && hasPrefixFoldASCIIUpper(tail, "WHERE") && isSQLSpace(tail[5]) {
 		end := len(tail)
 		if orderIdx >= 0 && orderIdx < end {
 			end = orderIdx
@@ -400,7 +422,7 @@ func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 			end = limitIdx
 		}
 		orderPart = strings.TrimSpace(tail[orderIdx+5 : end])
-		if strings.HasPrefix(strings.ToUpper(orderPart), "BY ") {
+		if hasPrefixFoldASCIIUpper(orderPart, "BY ") {
 			orderPart = strings.TrimSpace(orderPart[3:])
 		}
 	}
@@ -415,22 +437,21 @@ func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 			if clause == "" {
 				continue
 			}
-			clauseUpper := strings.ToUpper(clause)
-			if strings.HasSuffix(clauseUpper, " IS NOT NULL") {
+			if hasSuffixFoldASCIIUpper(clause, " IS NOT NULL") {
 				col := strings.TrimSpace(clause[:len(clause)-len(" IS NOT NULL")])
 				if dot := strings.LastIndexByte(col, '.'); dot >= 0 {
 					col = col[dot+1:]
 				}
-				col = strings.ToLower(strings.Trim(col, `"`))
+				col = asciiLowerIfUpper(strings.Trim(col, `"`))
 				q.preds = append(q.preds, virtualCatalogPred{col: col, isNullCheck: true, negated: true})
 				continue
 			}
-			if strings.HasSuffix(clauseUpper, " IS NULL") {
+			if hasSuffixFoldASCIIUpper(clause, " IS NULL") {
 				col := strings.TrimSpace(clause[:len(clause)-len(" IS NULL")])
 				if dot := strings.LastIndexByte(col, '.'); dot >= 0 {
 					col = col[dot+1:]
 				}
-				col = strings.ToLower(strings.Trim(col, `"`))
+				col = asciiLowerIfUpper(strings.Trim(col, `"`))
 				q.preds = append(q.preds, virtualCatalogPred{col: col, isNullCheck: true})
 				continue
 			}
@@ -447,9 +468,9 @@ func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 			}
 			if len(val) >= 2 && val[0] == '\'' && val[len(val)-1] == '\'' {
 				val = strings.ReplaceAll(val[1:len(val)-1], "''", "'")
-			} else if strings.EqualFold(val, "true") {
+			} else if eqFoldASCIIUpper(val, "TRUE") {
 				val = "true"
-			} else if strings.EqualFold(val, "false") {
+			} else if eqFoldASCIIUpper(val, "FALSE") {
 				val = "false"
 			} else if _, err := strconv.ParseInt(val, 10, 64); err != nil {
 				return virtualCatalogQuery{}, false
@@ -457,20 +478,23 @@ func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 			if dot := strings.LastIndexByte(col, '.'); dot >= 0 {
 				col = col[dot+1:]
 			}
-			col = strings.ToLower(strings.Trim(col, `"`))
+			col = asciiLowerIfUpper(strings.Trim(col, `"`))
 			q.preds = append(q.preds, virtualCatalogPred{col: col, val: val, negated: negated})
 		}
 	}
 	if orderPart != "" {
-		first := strings.Split(orderPart, ",")[0]
+		first := orderPart
+		if comma := strings.IndexByte(orderPart, ','); comma >= 0 {
+			first = orderPart[:comma]
+		}
 		fields := strings.Fields(first)
 		if len(fields) >= 1 {
 			col := fields[0]
 			if dot := strings.LastIndexByte(col, '.'); dot >= 0 {
 				col = col[dot+1:]
 			}
-			q.orderCol = strings.ToLower(strings.Trim(col, `"`))
-			if len(fields) >= 2 && strings.EqualFold(fields[1], "DESC") {
+			q.orderCol = asciiLowerIfUpper(strings.Trim(col, `"`))
+			if len(fields) >= 2 && eqFoldASCIIUpper(fields[1], "DESC") {
 				q.orderDesc = true
 			}
 		}
@@ -485,14 +509,14 @@ func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 	return q, true
 }
 
-func findWordBoundary(upper, word string) int {
-	n := len(word)
-	for i := 0; i+n <= len(upper); i++ {
-		if upper[i:i+n] != word {
+func findWordBoundaryFold(s, upperWord string) int {
+	n := len(upperWord)
+	for i := 0; i+n <= len(s); i++ {
+		if !eqFoldASCIIUpper(s[i:i+n], upperWord) {
 			continue
 		}
-		leftOK := i == 0 || isSQLSpace(upper[i-1])
-		rightOK := i+n == len(upper) || isSQLSpace(upper[i+n])
+		leftOK := i == 0 || isSQLSpace(s[i-1])
+		rightOK := i+n == len(s) || isSQLSpace(s[i+n])
 		if leftOK && rightOK {
 			return i
 		}
@@ -506,7 +530,6 @@ func isSQLSpace(b byte) bool {
 
 func splitTopLevelAND(s string) []string {
 	var out []string
-	upper := strings.ToUpper(s)
 	inQuote := false
 	start := 0
 	for i := 0; i < len(s); i++ {
@@ -514,7 +537,7 @@ func splitTopLevelAND(s string) []string {
 			inQuote = !inQuote
 			continue
 		}
-		if !inQuote && i+5 <= len(s) && isSQLSpace(s[i]) && upper[i+1:i+4] == "AND" && isSQLSpace(s[i+4]) {
+		if !inQuote && i+5 <= len(s) && isSQLSpace(s[i]) && eqFoldASCIIUpper(s[i+1:i+4], "AND") && isSQLSpace(s[i+4]) {
 			out = append(out, s[start:i])
 			start = i + 5
 			i += 4
@@ -911,7 +934,7 @@ func buildVirtualCatalogRowsWithMeta(
 					strPtr(strconv.Itoa(i + 1)),
 					colDefault,
 					strPtr(nullable),
-					strPtr(strings.ToLower(c.Types.String())),
+					strPtr(asciiLowerIfUpper(c.Types.String())),
 					strPtr(isIdentity),
 					idGen,
 					strPtr(isGenerated),

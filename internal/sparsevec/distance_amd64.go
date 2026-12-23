@@ -21,8 +21,9 @@ func chunkMaxes16AVX2(scores []float32, dst []float32) {
 	var tmp [8]float32
 	for c := 0; c < chunks; c++ {
 		base := c << 4
-		v0 := archsimd.LoadFloat32x8(scores[base : base+8])
-		v1 := archsimd.LoadFloat32x8(scores[base+8 : base+16])
+		ps := (*[16]float32)(scores[base : base+16])
+		v0 := archsimd.LoadFloat32x8Array((*[8]float32)(ps[0:8]))
+		v1 := archsimd.LoadFloat32x8Array((*[8]float32)(ps[8:16]))
 		v0.Max(v1).StoreArray(&tmp)
 		m := tmp[0]
 		if tmp[1] > m {
@@ -59,8 +60,9 @@ func collectWindowCandsAVX2(scores []float32, cutoff float32, dst []windowCand) 
 	vCut := archsimd.BroadcastFloat32x8(cutoff)
 	i := 0
 	for ; i+16 <= n; i += 16 {
-		v0 := archsimd.LoadFloat32x8(scores[i : i+8])
-		v1 := archsimd.LoadFloat32x8(scores[i+8 : i+16])
+		ps := (*[16]float32)(scores[i : i+16])
+		v0 := archsimd.LoadFloat32x8Array((*[8]float32)(ps[0:8]))
+		v1 := archsimd.LoadFloat32x8Array((*[8]float32)(ps[8:16]))
 		nz := v0.Greater(zero).ToBits() | v1.Greater(zero).ToBits()
 		if nz != 0 {
 			hit := v0.Greater(vCut).ToBits() | v1.Greater(vCut).ToBits()
@@ -71,8 +73,8 @@ func collectWindowCandsAVX2(scores []float32, cutoff float32, dst []windowCand) 
 					}
 				}
 			}
-			zero.Store(scores[i : i+8])
-			zero.Store(scores[i+8 : i+16])
+			zero.StoreArray((*[8]float32)(ps[0:8]))
+			zero.StoreArray((*[8]float32)(ps[8:16]))
 		}
 	}
 	for ; i < n; i++ {
@@ -104,18 +106,20 @@ func normSqAVX2(vals []float32) float32 {
 	acc2 := archsimd.BroadcastFloat32x8(0)
 	acc3 := archsimd.BroadcastFloat32x8(0)
 	i := 0
+	vals = vals[:n]
 	for ; i+32 <= n; i += 32 {
-		v0 := archsimd.LoadFloat32x8(vals[i : i+8])
-		v1 := archsimd.LoadFloat32x8(vals[i+8 : i+16])
-		v2 := archsimd.LoadFloat32x8(vals[i+16 : i+24])
-		v3 := archsimd.LoadFloat32x8(vals[i+24 : i+32])
+		pv := (*[32]float32)(vals[i : i+32])
+		v0 := archsimd.LoadFloat32x8Array((*[8]float32)(pv[0:8]))
+		v1 := archsimd.LoadFloat32x8Array((*[8]float32)(pv[8:16]))
+		v2 := archsimd.LoadFloat32x8Array((*[8]float32)(pv[16:24]))
+		v3 := archsimd.LoadFloat32x8Array((*[8]float32)(pv[24:32]))
 		acc0 = v0.MulAdd(v0, acc0)
 		acc1 = v1.MulAdd(v1, acc1)
 		acc2 = v2.MulAdd(v2, acc2)
 		acc3 = v3.MulAdd(v3, acc3)
 	}
 	for ; i+8 <= n; i += 8 {
-		v := archsimd.LoadFloat32x8(vals[i : i+8])
+		v := archsimd.LoadFloat32x8Array((*[8]float32)(vals[i : i+8]))
 		acc0 = v.MulAdd(v, acc0)
 	}
 	sum := sumF32x8ToF64(acc0.Add(acc1).Add(acc2.Add(acc3)))
@@ -175,7 +179,7 @@ func dotAVX2(aIdx []uint32, aVal []float32, bIdx []uint32, bVal []float32) float
 			continue
 		}
 
-		vb := archsimd.LoadUint32x8(bIdx[j : j+8])
+		vb := archsimd.LoadUint32x8Array((*[8]uint32)(bIdx[j : j+8]))
 
 		m0 := archsimd.BroadcastUint32x8(aFirst).Equal(vb)
 		m1 := archsimd.BroadcastUint32x8(aIdx[i+1]).Equal(vb)
@@ -184,7 +188,7 @@ func dotAVX2(aIdx []uint32, aVal []float32, bIdx []uint32, bVal []float32) float
 
 		if m0.Or(m1).Or(m2.Or(m3)).ToBits() != 0 {
 			_ = aVal[i+3]
-			vbf := archsimd.LoadFloat32x8(bVal[j : j+8])
+			vbf := archsimd.LoadFloat32x8Array((*[8]float32)(bVal[j : j+8]))
 			p0 := archsimd.BroadcastFloat32x8(aVal[i]).Masked(m0)
 			p1 := archsimd.BroadcastFloat32x8(aVal[i+1]).Masked(m1)
 			p2 := archsimd.BroadcastFloat32x8(aVal[i+2]).Masked(m2)
@@ -245,13 +249,13 @@ func l2SqAVX2(aIdx []uint32, aVal []float32, bIdx []uint32, bVal []float32) floa
 	i, j := 0, 0
 	for i < na && j < nb {
 		if i+8 <= na && aIdx[i+7] < bIdx[j] {
-			va := archsimd.LoadFloat32x8(aVal[i : i+8])
+			va := archsimd.LoadFloat32x8Array((*[8]float32)(aVal[i : i+8]))
 			acc = va.MulAdd(va, acc)
 			i += 8
 			continue
 		}
 		if j+8 <= nb && bIdx[j+7] < aIdx[i] {
-			vb := archsimd.LoadFloat32x8(bVal[j : j+8])
+			vb := archsimd.LoadFloat32x8Array((*[8]float32)(bVal[j : j+8]))
 			acc = vb.MulAdd(vb, acc)
 			j += 8
 			continue

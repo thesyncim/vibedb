@@ -94,17 +94,16 @@ func (c *conn) execPermDeleteWithTempDep(
 	}
 	var pkVals []any
 	var retDocs [][]byte
-	seen := make(map[string]struct{})
+	var seen inlineSeenStrings
 	for cur.Next() {
 		oldDoc := cur.Cell(0).Payload()
 		key, kErr := tableDocumentKey(permTbl, oldDoc, limits.MaxKeyBytes)
 		if kErr != nil {
 			return nil, kErr
 		}
-		if _, dup := seen[key]; dup {
+		if !seen.add(key) {
 			continue
 		}
-		seen[key] = struct{}{}
 		pkRaw, found, pErr := pkPtr.GetRaw(oldDoc)
 		if pErr != nil || !found {
 			return nil, errors.New("vibedb: matched permanent row missing primary key")
@@ -130,10 +129,13 @@ func (c *conn) execPermDeleteWithTempDep(
 		return result{affected: 0}, nil
 	}
 	var sb strings.Builder
+	qTable := quoteSQLIdent(tree.Table)
+	qPK := quoteSQLIdent(pkCol)
+	sb.Grow(len("DELETE FROM  WHERE  IN ()") + len(qTable) + len(qPK) + len(pkVals)*3)
 	sb.WriteString("DELETE FROM ")
-	sb.WriteString(quoteSQLIdent(tree.Table))
+	sb.WriteString(qTable)
 	sb.WriteString(" WHERE ")
-	sb.WriteString(quoteSQLIdent(pkCol))
+	sb.WriteString(qPK)
 	sb.WriteString(" IN (")
 	for i := range pkVals {
 		if i > 0 {

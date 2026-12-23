@@ -255,12 +255,13 @@ func (e *hnswIndexEntry) hnswConfig(dim, initialCap int) hnsw.Config {
 }
 
 func parseHNSWMetricName(s string) (hnsw.Metric, string, error) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "", "cosine", "cos", "vector_cosine_ops":
+	trimmed := strings.TrimSpace(s)
+	switch {
+	case trimmed == "" || sota5EqFoldASCII(trimmed, "cosine") || sota5EqFoldASCII(trimmed, "cos") || sota5EqFoldASCII(trimmed, "vector_cosine_ops"):
 		return hnsw.MetricCosine, "cosine", nil
-	case "l2", "euclidean", "vector_l2_ops":
+	case sota5EqFoldASCII(trimmed, "l2") || sota5EqFoldASCII(trimmed, "euclidean") || sota5EqFoldASCII(trimmed, "vector_l2_ops"):
 		return hnsw.MetricL2, "l2", nil
-	case "ip", "inner_product", "dot", "vector_ip_ops":
+	case sota5EqFoldASCII(trimmed, "ip") || sota5EqFoldASCII(trimmed, "inner_product") || sota5EqFoldASCII(trimmed, "dot") || sota5EqFoldASCII(trimmed, "vector_ip_ops"):
 		return hnsw.MetricInnerProduct, "ip", nil
 	default:
 		return 0, "", fmt.Errorf("vibedb: unsupported HNSW metric %q (expected 'cosine', 'l2', or 'ip')", s)
@@ -268,12 +269,13 @@ func parseHNSWMetricName(s string) (hnsw.Metric, string, error) {
 }
 
 func parseHNSWQuantName(s string) (hnsw.Quantization, string, error) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "", "sq8":
+	trimmed := strings.TrimSpace(s)
+	switch {
+	case trimmed == "" || sota5EqFoldASCII(trimmed, "sq8"):
 		return hnsw.QuantSQ8, "sq8", nil
-	case "sq4":
+	case sota5EqFoldASCII(trimmed, "sq4"):
 		return hnsw.QuantSQ4, "sq4", nil
-	case "f32", "float32", "none":
+	case sota5EqFoldASCII(trimmed, "f32") || sota5EqFoldASCII(trimmed, "float32") || sota5EqFoldASCII(trimmed, "none"):
 		return hnsw.QuantNone, "f32", nil
 	default:
 		return 0, "", fmt.Errorf("vibedb: unsupported HNSW quantization %q (expected 'sq8', 'sq4', or 'f32')", s)
@@ -943,7 +945,7 @@ func (c *conn) execHNSWIndexDDL(ctx context.Context, ddl *preparedHNSWIndexDDL) 
 		}
 	}
 	for _, opt := range spec.WithParams {
-		key := strings.ToLower(strings.TrimSpace(opt.Name))
+		key := sota5ToLowerASCIIFast(strings.TrimSpace(opt.Name))
 		val := strings.TrimSpace(opt.Value)
 		switch key {
 		case "m":
@@ -971,7 +973,7 @@ func (c *conn) execHNSWIndexDDL(ctx context.Context, ddl *preparedHNSWIndexDDL) 
 			}
 			meta.Quantization = normQuant
 		case "keep_float32":
-			b, err := strconv.ParseBool(strings.ToLower(val))
+			b, err := strconv.ParseBool(sota5ToLowerASCIIFast(val))
 			if err != nil {
 				return nil, fmt.Errorf("vibedb: HNSW option keep_float32=%q must be boolean", val)
 			}
@@ -1351,7 +1353,7 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 	if stmt == nil {
 		return nil, errors.New("vibedb: missing SET configuration descriptor")
 	}
-	switch strings.ToLower(stmt.Name) {
+	switch sota5ToLowerASCIIFast(stmt.Name) {
 	case "hnsw.ef_search":
 		local := c.txLocalSettings()
 		if stmt.Reset {
@@ -1403,16 +1405,16 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 		return result{}, nil
 	case "client_encoding":
 		if !stmt.Reset {
-			v := strings.ToUpper(strings.TrimSpace(stmt.Value))
-			if v != "" && v != "UTF8" && v != "UTF-8" && v != "UNICODE" && v != "DEFAULT" {
+			v := strings.TrimSpace(stmt.Value)
+			if v != "" && !sota5EqFoldASCII(v, "UTF8") && !sota5EqFoldASCII(v, "UTF-8") && !sota5EqFoldASCII(v, "UNICODE") && !sota5EqFoldASCII(v, "DEFAULT") {
 				return nil, fmt.Errorf("vibedb: unsupported client_encoding %q (expected UTF8)", stmt.Value)
 			}
 		}
 		return result{}, nil
 	case "standard_conforming_strings":
 		if !stmt.Reset {
-			v := strings.ToLower(strings.TrimSpace(stmt.Value))
-			if v != "" && v != "on" && v != "true" && v != "1" && v != "yes" && v != "default" {
+			v := strings.TrimSpace(stmt.Value)
+			if v != "" && !sota5EqFoldASCII(v, "on") && !sota5EqFoldASCII(v, "true") && v != "1" && !sota5EqFoldASCII(v, "yes") && !sota5EqFoldASCII(v, "default") {
 				return nil, fmt.Errorf("vibedb: standard_conforming_strings must be on (got %q)", stmt.Value)
 			}
 		}
@@ -1421,7 +1423,7 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 		if !stmt.Reset {
 			for _, part := range strings.Split(stmt.Value, ",") {
 				p := strings.Trim(strings.TrimSpace(part), `"`)
-				if p == "" || strings.EqualFold(p, "public") || strings.EqualFold(p, "pg_catalog") || strings.EqualFold(p, "$user") || strings.EqualFold(p, "default") {
+				if p == "" || sota5EqFoldASCII(p, "public") || sota5EqFoldASCII(p, "pg_catalog") || sota5EqFoldASCII(p, "$user") || sota5EqFoldASCII(p, "default") {
 					continue
 				}
 				return nil, fmt.Errorf("vibedb: unsupported search_path schema %q", p)

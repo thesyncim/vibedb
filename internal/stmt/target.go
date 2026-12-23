@@ -2,6 +2,7 @@ package stmt
 
 import (
 	"context"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -29,12 +30,14 @@ type Rows struct {
 	// statement's changes at once.
 	Whole bool
 
-	at    int
-	size  int
-	most  int // bytes in the largest batch so far
-	keys  [][]byte
-	found []bool
-	old   tableaccess.RowBatch
+	at       int
+	size     int
+	most     int // bytes in the largest batch so far
+	keys     [][]byte
+	found    []bool
+	oneKey   [1][]byte // avoids slice heap allocs on cold single-row UPDATE/DELETE
+	oneFound [1]bool
+	old      tableaccess.RowBatch
 }
 
 // Select sets the rows and keeps the buffers of the statement before.
@@ -72,17 +75,55 @@ func (r *Rows) next(ctx context.Context) (more bool, err error) {
 
 // fill takes the next keys without reading their rows.
 func (r *Rows) fill() {
-	r.keys, r.found = r.keys[:0], r.found[:0]
-	for ; r.at < len(r.Keys) && len(r.keys) < r.size; r.at++ {
-		r.keys, r.found = append(r.keys, byteview.Bytes(r.Keys[r.at])), append(r.found, false)
+	rem := len(r.Keys) - r.at
+	if rem <= 0 || r.size <= 0 {
+		r.keys, r.found = r.keys[:0], r.found[:0]
+		return
 	}
+	n := min(r.size, rem)
+	if n == 1 && cap(r.keys) == 0 && cap(r.found) == 0 {
+		r.oneKey[0] = byteview.Bytes(r.Keys[r.at])
+		r.oneFound[0] = false
+		r.keys = r.oneKey[:]
+		r.found = r.oneFound[:]
+		r.at++
+		return
+	}
+	if cap(r.keys) < n {
+		r.keys = slices.Grow(r.keys[:0], n)[:n]
+	} else {
+		r.keys = r.keys[:n]
+	}
+	if cap(r.found) < n {
+		r.found = slices.Grow(r.found[:0], n)[:n]
+	} else {
+		r.found = r.found[:n]
+	}
+	clear(r.found)
+	src := r.Keys[r.at : r.at+n]
+	for i := range src {
+		r.keys[i] = byteview.Bytes(src[i])
+	}
+	r.at += n
 }
 
 // end drops the statement's rows and keeps the buffers, unless they are
 // large.
 func (r *Rows) end() {
-	clear(r.keys)
-	keys, found, old := r.keys[:0], r.found[:0], r.old
+	r.oneKey[0], r.oneFound[0] = nil, false
+	keys, found := r.keys, r.found
+	if len(keys) == 1 && &keys[0] == &r.oneKey[0] {
+		keys = nil
+	} else {
+		clear(keys)
+		keys = keys[:0]
+	}
+	if len(found) == 1 && &found[0] == &r.oneFound[0] {
+		found = nil
+	} else {
+		found = found[:0]
+	}
+	old := r.old
 	old.Reset()
 	if r.most > maxRetainedBytes {
 		old = tableaccess.RowBatch{}

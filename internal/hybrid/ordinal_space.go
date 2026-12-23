@@ -42,7 +42,7 @@ type OrdinalSpace struct {
 	hasDeleted  bool
 	identity    bool
 	tinIdentity bool
-	idToOrd     map[uint64]uint32
+	idToOrd     *u64ToU32Table
 	err         error
 }
 
@@ -221,7 +221,7 @@ func (s *OrdinalSpace) build() {
 		canonDel    []uint64
 		hasDeleted  bool
 		identity    = true
-		liveMap     map[uint64]uint32
+		liveMap     *u64ToU32Table
 		canonExtTmp []uint64 // only populated when !identity && len(sources) > 1
 	)
 
@@ -250,15 +250,14 @@ func (s *OrdinalSpace) build() {
 				hasDeleted = true
 			}
 			if !identity {
-				liveMap = make(map[uint64]uint32, canonCount)
+				liveMap = newU64ToU32Table(canonCount)
 				for ord, id := range extIDs {
 					if hasDeleted && bitsetHas(canonDel, ord) {
 						continue
 					}
-					if prev, dup := liveMap[id]; dup {
+					if prev, dup := liveMap.set(id, uint32(ord)); dup {
 						return fmt.Errorf("%w: duplicate live external docID %d at ordinals %d and %d", ErrOrdinalSpaceMismatch, id, prev, ord)
 					}
-					liveMap[id] = uint32(ord)
 				}
 				if needCanonExtForCompare {
 					canonExtTmp = make([]uint64, canonCount)
@@ -324,7 +323,7 @@ func (s *OrdinalSpace) build() {
 				tailTextDocs = append(tailTextDocs, docID)
 				return true
 			}
-			if _, ok := liveMap[docID]; ok {
+			if _, ok := liveMap.get(docID); ok {
 				return true
 			}
 			tailTextDocs = append(tailTextDocs, docID)
@@ -351,21 +350,21 @@ func (s *OrdinalSpace) build() {
 					canonCount += len(tailTextDocs)
 				} else {
 					identity = false
-					liveMap = make(map[uint64]uint32, canonCount+len(tailTextDocs))
+					liveMap = newU64ToU32Table(canonCount + len(tailTextDocs))
 					for ord := 0; ord < canonCount; ord++ {
 						if hasDeleted && bitsetHas(canonDel, ord) {
 							continue
 						}
-						liveMap[uint64(ord)] = uint32(ord)
+						liveMap.set(uint64(ord), uint32(ord))
 					}
 					for _, id := range tailTextDocs {
-						liveMap[id] = uint32(canonCount)
+						liveMap.set(id, uint32(canonCount))
 						canonCount++
 					}
 				}
 			} else {
 				for _, id := range tailTextDocs {
-					liveMap[id] = uint32(canonCount)
+					liveMap.set(id, uint32(canonCount))
 					canonCount++
 				}
 			}
@@ -444,7 +443,7 @@ func (s *OrdinalSpace) ResolveOrdinal(docID uint64) (uint32, bool) {
 		}
 		return ord, true
 	}
-	ord, ok := s.idToOrd[docID]
+	ord, ok := s.idToOrd.get(docID)
 	if !ok {
 		return 0, false
 	}

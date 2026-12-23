@@ -3,6 +3,7 @@ package stmt
 import (
 	"context"
 	"encoding/binary"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/spill"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
@@ -51,8 +52,21 @@ func (l *Log) Changed(_ context.Context, c *tableaccess.Changes) error {
 }
 
 func (l *Log) add(key, doc []byte) {
-	l.block = append(binary.AppendUvarint(l.block, uint64(len(key))), key...)
-	l.block = append(binary.AppendUvarint(l.block, uint64(len(doc))), doc...)
+	need := 2*binary.MaxVarintLen64 + len(key) + len(doc)
+	l.block = slices.Grow(l.block, need)
+	b := l.block
+	if len(key) < 0x80 {
+		b = append(b, byte(len(key)))
+	} else {
+		b = binary.AppendUvarint(b, uint64(len(key)))
+	}
+	b = append(b, key...)
+	if len(doc) < 0x80 {
+		b = append(b, byte(len(doc)))
+	} else {
+		b = binary.AppendUvarint(b, uint64(len(doc)))
+	}
+	l.block = append(b, doc...)
 }
 
 func (l *Log) flush() error {
@@ -130,6 +144,10 @@ func (l *Log) replay(ctx context.Context, block []byte, sink func(context.Contex
 }
 
 func field(b []byte) (value, rest []byte) {
+	if b[0] < 0x80 {
+		end := 1 + int(b[0])
+		return b[1:end:end], b[end:]
+	}
 	n, size := binary.Uvarint(b)
 	end := size + int(n)
 	return b[size:end:end], b[end:]

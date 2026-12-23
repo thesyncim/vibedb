@@ -395,24 +395,30 @@ func MergePartitionStatistics(ctx context.Context, partitions ...*PartitionAnaly
 			values []string
 			count  int
 		}
-		counts := make(map[string]*frequency)
+		counts := make(map[string]int)
+		var freqs []frequency
+		var keyBuf []byte
 		for _, row := range a.sample {
+			keyBuf = keyBuf[:0]
+			for i, ordinal := range a.ordinals[gi] {
+				if i > 0 {
+					keyBuf = append(keyBuf, 0)
+				}
+				keyBuf = append(keyBuf, row.values[ordinal]...)
+			}
+			if idx, ok := counts[string(keyBuf)]; ok {
+				freqs[idx].count++
+				continue
+			}
 			values := make([]string, len(paths))
 			for i, ordinal := range a.ordinals[gi] {
 				values[i] = row.values[ordinal]
 			}
-			key := strings.Join(values, "\x00")
-			if f := counts[key]; f != nil {
-				f.count++
-			} else {
-				counts[key] = &frequency{key: key, values: values, count: 1}
-			}
+			key := string(keyBuf)
+			counts[key] = len(freqs)
+			freqs = append(freqs, frequency{key: key, values: values, count: 1})
 		}
-		ranked := make([]*frequency, 0, len(counts))
-		for _, f := range counts {
-			ranked = append(ranked, f)
-		}
-		slices.SortFunc(ranked, func(a, b *frequency) int {
+		slices.SortFunc(freqs, func(a, b frequency) int {
 			if a.count != b.count {
 				return b.count - a.count
 			}
@@ -425,7 +431,8 @@ func MergePartitionStatistics(ctx context.Context, partitions ...*PartitionAnaly
 		if uint64(len(a.sample)) < a.rows {
 			delta = 2 * math.Sqrt(math.Log(200)/(2*float64(len(a.sample))))
 		}
-		for _, f := range ranked[:min(len(ranked), a.options.MostCommon)] {
+		for i := range min(len(freqs), a.options.MostCommon) {
+			f := &freqs[i]
 			value := float64(f.count) / float64(len(a.sample))
 			e := ExactEstimate(value)
 			if delta > 0 {

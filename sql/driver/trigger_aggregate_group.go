@@ -3,6 +3,7 @@ package driver
 import (
 	"bytes"
 	"hash/maphash"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
@@ -11,11 +12,12 @@ import (
 
 // transitionGroups holds only distinct identities and projected key columns.
 // All buffers growing with the number of groups are pointer free. The hash
-// index is for lookup only. Flat accumulator runs preserve first-seen order.
+// index is a flat open-addressed table of 1-based entry indices (0 = empty).
+// Flat accumulator runs preserve first-seen order.
 type transitionGroups struct {
 	width               int
 	seed                maphash.Seed
-	index               map[uint64]uint32
+	buckets             []uint32 // power-of-2; 0 = empty, else 1-based index into entries
 	entries             []transitionGroupEntry
 	arena, scratch, raw []byte
 	encoder             query.JSONGroupKeyEncoder
@@ -25,7 +27,8 @@ type transitionGroups struct {
 }
 
 type transitionGroupEntry struct {
-	start, end, next uint32
+	hash       uint64
+	start, end uint32
 }
 
 type transitionKey struct {
@@ -49,11 +52,11 @@ func (a *TransitionAggregates) resetGroups() {
 		bytes += cap(g.arena) + cap(g.scratch) + cap(g.raw)
 		slots += cap(g.values) + cap(g.keys) + cap(g.slots)
 		entries += cap(g.entries)
-		if bytes > 65536 || slots > 1024 || entries > 256 {
+		if bytes > 65536 || slots > 1024 || entries > 256 || cap(g.buckets) > 512 {
 			a.groups = nil
 			return
 		}
-		clear(g.index)
+		clear(g.buckets)
 		clear(g.slots)
 		g.encoder = query.JSONGroupKeyEncoder{}
 		g.width = 0
@@ -69,9 +72,30 @@ func (a *TransitionAggregates) groupSet(start int) *transitionGroups {
 		a.groups = append(a.groups, make([]*transitionGroups, start+1-len(a.groups))...)
 	}
 	if a.groups[start] == nil {
-		a.groups[start] = &transitionGroups{seed: maphash.MakeSeed(), index: make(map[uint64]uint32)}
+		a.groups[start] = &transitionGroups{seed: maphash.MakeSeed()}
 	}
 	return a.groups[start]
+}
+
+func (g *transitionGroups) growBuckets() {
+	newCap := len(g.buckets) * 2
+	if newCap < 16 {
+		newCap = 16
+	}
+	if cap(g.buckets) >= newCap {
+		g.buckets = g.buckets[:newCap]
+		clear(g.buckets)
+	} else {
+		g.buckets = make([]uint32, newCap)
+	}
+	mask := uint64(newCap - 1)
+	for i := range g.entries {
+		slot := g.entries[i].hash & mask
+		for g.buckets[slot] != 0 {
+			slot = (slot + 1) & mask
+		}
+		g.buckets[slot] = uint32(i + 1)
+	}
 }
 
 func (g *transitionGroups) observe(cur *query.Cursor, fn *sqlfunc.Trigger, used *int64) ([]transitionValue, error) {
@@ -89,14 +113,22 @@ func (g *transitionGroups) observe(cur *query.Cursor, fn *sqlfunc.Trigger, used 
 		}
 	}
 	hash := maphash.Bytes(g.seed, g.scratch)
-	head := g.index[hash]
-	for i := head; i != 0; {
-		entry := g.entries[i-1]
-		if bytes.Equal(g.scratch, g.arena[entry.start:entry.end]) {
-			off := int(i-1) * g.width
-			return g.values[off : off+g.width], nil
+	var slot uint64
+	if len(g.buckets) > 0 {
+		mask := uint64(len(g.buckets) - 1)
+		slot = hash & mask
+		for {
+			idx := g.buckets[slot]
+			if idx == 0 {
+				break
+			}
+			entry := g.entries[idx-1]
+			if entry.hash == hash && bytes.Equal(g.scratch, g.arena[entry.start:entry.end]) {
+				off := int(idx-1) * g.width
+				return g.values[off : off+g.width], nil
+			}
+			slot = (slot + 1) & mask
 		}
-		i = entry.next
 	}
 	if g.width == 0 {
 		for _, spec := range fn.Aggregates {
@@ -118,7 +150,7 @@ func (g *transitionGroups) observe(cur *query.Cursor, fn *sqlfunc.Trigger, used 
 	if *used > query.DefaultIntermediateBytes {
 		return nil, errGroupBudget
 	}
-	entry := transitionGroupEntry{start: uint32(len(g.arena)), next: head}
+	entry := transitionGroupEntry{hash: hash, start: uint32(len(g.arena))}
 	g.arena = append(g.arena, g.scratch...)
 	entry.end = uint32(len(g.arena))
 	for _, spec := range fn.Aggregates {
@@ -151,9 +183,16 @@ func (g *transitionGroups) observe(cur *query.Cursor, fn *sqlfunc.Trigger, used 
 		g.keys = append(g.keys, key)
 	}
 	g.entries = append(g.entries, entry)
-	g.index[hash] = uint32(len(g.entries))
-	g.values = append(g.values, make([]transitionValue, g.width)...)
-	return g.values[len(g.values)-g.width:], nil
+	// Maintain <= 75% load factor so probes stay O(1).
+	if len(g.buckets) == 0 || (len(g.entries)*4 > len(g.buckets)*3) {
+		g.growBuckets()
+	} else {
+		g.buckets[slot] = uint32(len(g.entries))
+	}
+	base := len(g.values)
+	g.values = slices.Grow(g.values, g.width)[:base+g.width]
+	clear(g.values[base:])
+	return g.values[base:], nil
 }
 
 var errGroupBudget = &wasmFuncError{"54000", "transition GROUP BY exceeds intermediate memory limit"}

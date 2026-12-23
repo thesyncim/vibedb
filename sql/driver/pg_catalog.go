@@ -22,49 +22,219 @@ const (
 	pgSuperuserOID        int64 = 10
 )
 
+func sota5ToLowerASCII(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func sota5EqFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		if sota5ToLowerASCII(a[i]) != sota5ToLowerASCII(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func sota5HasPrefixFoldASCII(s, prefix string) bool {
+	if len(s) < len(prefix) {
+		return false
+	}
+	for i := range len(prefix) {
+		if sota5ToLowerASCII(s[i]) != sota5ToLowerASCII(prefix[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func sota5ToLowerASCIIFast(s string) string {
+	for i := range len(s) {
+		b := s[i]
+		if b >= 'A' && b <= 'Z' || b >= 0x80 {
+			return strings.ToLower(s)
+		}
+	}
+	return s
+}
+
+func sota5ToUpperASCIIFast(s string) string {
+	for i := range len(s) {
+		b := s[i]
+		if b >= 'a' && b <= 'z' || b >= 0x80 {
+			return strings.ToUpper(s)
+		}
+	}
+	return s
+}
+
+func sota5ContainsFoldASCII(s, needleLower string) bool {
+	n := len(needleLower)
+	if n == 0 {
+		return true
+	}
+	if len(s) < n {
+		return false
+	}
+	first := needleLower[0]
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		if sota5ToLowerASCII(s[i]) != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			if sota5ToLowerASCII(s[i+j]) != needleLower[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
 // canonicalVirtualCatalogTable maps a qualified (pg_catalog.<name> or
 // information_schema.<name>) or unqualified pg_catalog (<name>) SQL relation
 // name to its canonical virtual catalog table name, or "" if it is not a
 // built-in virtual catalog table.
 func canonicalVirtualCatalogTable(name string) string {
-	lower := strings.ToLower(name)
-	switch lower {
-	case "information_schema.tables",
-		"information_schema.columns",
-		"information_schema.views",
-		"information_schema.table_constraints",
-		"information_schema.key_column_usage",
-		"information_schema.referential_constraints",
-		"information_schema.constraint_column_usage",
-		"information_schema.sequences",
-		"information_schema.schemata":
-		return lower
-	case "pg_catalog.information_schema_sequences":
-		return "information_schema.sequences"
+	if len(name) < 5 {
+		return ""
 	}
-	lower = strings.TrimPrefix(lower, "pg_catalog.")
-	switch lower {
-	case "pg_namespace",
-		"pg_type",
-		"pg_class",
-		"pg_attribute",
-		"pg_index",
-		"pg_constraint",
-		"pg_attrdef",
-		"pg_sequences",
-		"pg_matviews",
-		"pg_tables",
-		"pg_views",
-		"pg_indexes",
-		"pg_roles",
-		"pg_auth_members",
-		"pg_description",
-		"pg_am",
-		"pg_enum",
-		"pg_database",
-		"pg_extension",
-		"pg_available_extensions":
-		return lower
+	c0 := sota5ToLowerASCII(name[0])
+	if c0 != 'p' && c0 != 'i' {
+		return ""
+	}
+	if c0 == 'i' {
+		if !sota5HasPrefixFoldASCII(name, "information_schema.") {
+			return ""
+		}
+		rest := name[len("information_schema."):]
+		switch {
+		case sota5EqFoldASCII(rest, "tables"):
+			return "information_schema.tables"
+		case sota5EqFoldASCII(rest, "columns"):
+			return "information_schema.columns"
+		case sota5EqFoldASCII(rest, "views"):
+			return "information_schema.views"
+		case sota5EqFoldASCII(rest, "table_constraints"):
+			return "information_schema.table_constraints"
+		case sota5EqFoldASCII(rest, "key_column_usage"):
+			return "information_schema.key_column_usage"
+		case sota5EqFoldASCII(rest, "referential_constraints"):
+			return "information_schema.referential_constraints"
+		case sota5EqFoldASCII(rest, "constraint_column_usage"):
+			return "information_schema.constraint_column_usage"
+		case sota5EqFoldASCII(rest, "sequences"):
+			return "information_schema.sequences"
+		case sota5EqFoldASCII(rest, "schemata"):
+			return "information_schema.schemata"
+		default:
+			return ""
+		}
+	}
+	rest := name
+	if sota5HasPrefixFoldASCII(name, "pg_catalog.") {
+		rest = name[len("pg_catalog."):]
+		if sota5EqFoldASCII(rest, "information_schema_sequences") {
+			return "information_schema.sequences"
+		}
+	}
+	if !sota5HasPrefixFoldASCII(rest, "pg_") {
+		return ""
+	}
+	switch rest[3:] {
+	case "namespace":
+		return "pg_namespace"
+	case "type":
+		return "pg_type"
+	case "class":
+		return "pg_class"
+	case "attribute":
+		return "pg_attribute"
+	case "index":
+		return "pg_index"
+	case "constraint":
+		return "pg_constraint"
+	case "attrdef":
+		return "pg_attrdef"
+	case "sequences":
+		return "pg_sequences"
+	case "matviews":
+		return "pg_matviews"
+	case "tables":
+		return "pg_tables"
+	case "views":
+		return "pg_views"
+	case "indexes":
+		return "pg_indexes"
+	case "roles":
+		return "pg_roles"
+	case "auth_members":
+		return "pg_auth_members"
+	case "description":
+		return "pg_description"
+	case "am":
+		return "pg_am"
+	case "enum":
+		return "pg_enum"
+	case "database":
+		return "pg_database"
+	case "extension":
+		return "pg_extension"
+	case "available_extensions":
+		return "pg_available_extensions"
+	}
+	tail := rest[3:]
+	switch {
+	case sota5EqFoldASCII(tail, "namespace"):
+		return "pg_namespace"
+	case sota5EqFoldASCII(tail, "type"):
+		return "pg_type"
+	case sota5EqFoldASCII(tail, "class"):
+		return "pg_class"
+	case sota5EqFoldASCII(tail, "attribute"):
+		return "pg_attribute"
+	case sota5EqFoldASCII(tail, "index"):
+		return "pg_index"
+	case sota5EqFoldASCII(tail, "constraint"):
+		return "pg_constraint"
+	case sota5EqFoldASCII(tail, "attrdef"):
+		return "pg_attrdef"
+	case sota5EqFoldASCII(tail, "sequences"):
+		return "pg_sequences"
+	case sota5EqFoldASCII(tail, "matviews"):
+		return "pg_matviews"
+	case sota5EqFoldASCII(tail, "tables"):
+		return "pg_tables"
+	case sota5EqFoldASCII(tail, "views"):
+		return "pg_views"
+	case sota5EqFoldASCII(tail, "indexes"):
+		return "pg_indexes"
+	case sota5EqFoldASCII(tail, "roles"):
+		return "pg_roles"
+	case sota5EqFoldASCII(tail, "auth_members"):
+		return "pg_auth_members"
+	case sota5EqFoldASCII(tail, "description"):
+		return "pg_description"
+	case sota5EqFoldASCII(tail, "am"):
+		return "pg_am"
+	case sota5EqFoldASCII(tail, "enum"):
+		return "pg_enum"
+	case sota5EqFoldASCII(tail, "database"):
+		return "pg_database"
+	case sota5EqFoldASCII(tail, "extension"):
+		return "pg_extension"
+	case sota5EqFoldASCII(tail, "available_extensions"):
+		return "pg_available_extensions"
 	default:
 		return ""
 	}
@@ -384,7 +554,7 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 	}
 	slices.Sort(seqNames)
 	snap.sequences = make([]pgCatalogSeqSnap, 0, len(seqNames))
-	d.seqMu.RLock()
+	seqSnap := d.seqSnap.Load()
 	for _, name := range seqNames {
 		sm := d.catalog.Sequences[name]
 		if sm == nil {
@@ -395,16 +565,20 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 			oid:  snap.oids.oidFor("seq:" + name),
 			meta: *sm,
 		}
-		if rt := d.sequences[name]; rt != nil {
-			at := rt.Position()
-			entry.hasLast, entry.lastValue = at.Called, at.Last
+		if seqSnap != nil {
+			if rt := (*seqSnap)[name]; rt != nil {
+				at := rt.Position()
+				entry.hasLast, entry.lastValue = at.Called, at.Last
+			} else {
+				entry.hasLast = sm.Called
+				entry.lastValue = sm.Last
+			}
 		} else {
 			entry.hasLast = sm.Called
 			entry.lastValue = sm.Last
 		}
 		snap.sequences = append(snap.sequences, entry)
 	}
-	d.seqMu.RUnlock()
 	snap.roles = d.snapshotEmbeddedRolesLocked(snap.oids)
 	d.snapshotEmbeddedExtensionsLocked(snap)
 	if d.hnsw != nil {
@@ -472,10 +646,9 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 			continue
 		}
 		seenDep[dep.name] = struct{}{}
-		lowerDep := strings.ToLower(dep.name)
 		isVirtual := isVirtualCatalogTable(dep.name) &&
-			(strings.HasPrefix(lowerDep, "pg_catalog.") ||
-				strings.HasPrefix(lowerDep, "information_schema.") ||
+			(sota5HasPrefixFoldASCII(dep.name, "pg_catalog.") ||
+				sota5HasPrefixFoldASCII(dep.name, "information_schema.") ||
 				s.conn.db.tables[dep.name] == nil)
 		if isVirtual {
 			virtualDeps = append(virtualDeps, dep.name)
@@ -951,10 +1124,10 @@ func populatePGAttribute(col *store.Table, snap *pgCatalogSnapshot) error {
 		for _, c := range t.cols {
 			seq++
 			attIdent := ""
-			switch strings.ToUpper(c.identity) {
-			case "ALWAYS":
+			switch {
+			case sota5EqFoldASCII(c.identity, "ALWAYS"):
 				attIdent = "a"
-			case "BY DEFAULT", "BY_DEFAULT":
+			case sota5EqFoldASCII(c.identity, "BY DEFAULT") || sota5EqFoldASCII(c.identity, "BY_DEFAULT"):
 				attIdent = "d"
 			}
 			attGen := ""
@@ -1049,14 +1222,15 @@ func populatePGIndex(col *store.Table, snap *pgCatalogSnapshot) error {
 }
 
 func pgFKActionCode(action string) string {
-	switch strings.ToUpper(strings.TrimSpace(action)) {
-	case "RESTRICT":
+	trimmed := strings.TrimSpace(action)
+	switch {
+	case sota5EqFoldASCII(trimmed, "RESTRICT"):
 		return "r"
-	case "CASCADE":
+	case sota5EqFoldASCII(trimmed, "CASCADE"):
 		return "c"
-	case "SET NULL", "SET_NULL":
+	case sota5EqFoldASCII(trimmed, "SET NULL") || sota5EqFoldASCII(trimmed, "SET_NULL"):
 		return "n"
-	case "SET DEFAULT", "SET_DEFAULT":
+	case sota5EqFoldASCII(trimmed, "SET DEFAULT") || sota5EqFoldASCII(trimmed, "SET_DEFAULT"):
 		return "d"
 	default:
 		return "a" // NO ACTION
@@ -1199,7 +1373,7 @@ func populatePGAttrdef(col *store.Table, snap *pgCatalogSnapshot) error {
 func populatePGSequences(col *store.Table, snap *pgCatalogSnapshot) error {
 	var buf []byte
 	for i, s := range snap.sequences {
-		dataType := strings.ToLower(s.meta.DataType)
+		dataType := sota5ToLowerASCIIFast(s.meta.DataType)
 		if dataType == "" {
 			dataType = "bigint"
 		}
@@ -1465,14 +1639,15 @@ func infoSchemaColumnDefault(c pgCatalogColSnap) string {
 }
 
 func pgFKActionSQLName(action string) string {
-	switch strings.ToUpper(strings.TrimSpace(action)) {
-	case "RESTRICT":
+	trimmed := strings.TrimSpace(action)
+	switch {
+	case sota5EqFoldASCII(trimmed, "RESTRICT"):
 		return "RESTRICT"
-	case "CASCADE":
+	case sota5EqFoldASCII(trimmed, "CASCADE"):
 		return "CASCADE"
-	case "SET NULL", "SET_NULL":
+	case sota5EqFoldASCII(trimmed, "SET NULL") || sota5EqFoldASCII(trimmed, "SET_NULL"):
 		return "SET NULL"
-	case "SET DEFAULT", "SET_DEFAULT":
+	case sota5EqFoldASCII(trimmed, "SET DEFAULT") || sota5EqFoldASCII(trimmed, "SET_DEFAULT"):
 		return "SET DEFAULT"
 	default:
 		return "NO ACTION"
@@ -1570,11 +1745,11 @@ func populateInfoSchemaColumns(col *store.Table, snap *pgCatalogSnapshot) error 
 			colDefault := infoSchemaColumnDefault(c)
 			isIdentity := "NO"
 			idGen := ""
-			switch strings.ToUpper(c.identity) {
-			case "ALWAYS":
+			switch {
+			case sota5EqFoldASCII(c.identity, "ALWAYS"):
 				isIdentity = "YES"
 				idGen = "ALWAYS"
-			case "BY DEFAULT", "BY_DEFAULT":
+			case sota5EqFoldASCII(c.identity, "BY DEFAULT") || sota5EqFoldASCII(c.identity, "BY_DEFAULT"):
 				isIdentity = "YES"
 				idGen = "BY DEFAULT"
 			}
@@ -1887,7 +2062,7 @@ func populateInfoSchemaSequencesFromSnap(col *store.Table, snap *pgCatalogSnapsh
 		if catalogName == "" {
 			catalogName = defaultCatalog
 		}
-		dataType := strings.ToLower(s.meta.DataType)
+		dataType := sota5ToLowerASCIIFast(s.meta.DataType)
 		if dataType == "" {
 			dataType = "bigint"
 		}

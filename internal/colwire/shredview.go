@@ -580,12 +580,16 @@ type Located struct {
 
 // Locate starts a path at column i: every row at itself. It reuses l.
 func (d *Decoder) Locate(i int, l *Located) {
-	l.View = &d.cols[i]
-	l.Rows, l.At = l.Rows[:0], l.At[:0]
-	for r := range l.View.rows {
-		l.Rows = append(l.Rows, int32(r))
-		l.At = append(l.At, int32(r))
+	v := &d.cols[i]
+	l.View = v
+	n := v.rows
+	rows := slices.Grow(l.Rows[:0], n)[:n]
+	at := slices.Grow(l.At[:0], n)[:n]
+	for r := range n {
+		rows[r] = int32(r)
+		at[r] = int32(r)
 	}
+	l.Rows, l.At = rows, at
 }
 
 // Field moves l from objects to their value under key, dropping rows that
@@ -718,31 +722,38 @@ func (l *Located) SelectTextEqual(sel []int32, want []byte) (_ []int32, ok bool)
 	isInt, isDec, isBool := false, false, false
 	var wantInt, wantM int64
 	wantScale, wantBool := 0, int64(0)
-	if len(want) != 0 && len(want) <= 19 {
-		wantInt, isInt = parseInt(want)
-		if !isInt {
-			wantM, wantScale, isDec = parseDecimal(want)
+	if v.counts[kindInt] != 0 || v.counts[kindDecimal] != 0 {
+		if len(want) != 0 && len(want) <= 19 {
+			if v.counts[kindInt] != 0 {
+				wantInt, isInt = parseInt(want)
+			}
+			if !isInt && v.counts[kindDecimal] != 0 {
+				wantM, wantScale, isDec = parseDecimal(want)
+			}
+		} else if len(want) == 20 && v.counts[kindInt] != 0 {
+			n, err := strconv.ParseInt(string(want), 10, 64)
+			wantInt, isInt = n, err == nil && canonicalInt(want, n)
 		}
-	} else if len(want) == 20 {
-		n, err := strconv.ParseInt(string(want), 10, 64)
-		wantInt, isInt = n, err == nil && canonicalInt(want, n)
 	}
-	switch string(want) {
-	case "true":
-		isBool, wantBool = true, 1
-	case "false":
-		isBool = true
+	if v.counts[kindBool] != 0 {
+		switch string(want) {
+		case "true":
+			isBool, wantBool = true, 1
+		case "false":
+			isBool = true
+		}
 	}
 	code := int64(-1)
 	if v.strs.codes != nil {
-		for i := range v.strs.ends {
-			start := 1
-			if i > 0 {
-				start = int(v.strs.ends[i-1]) + 1
-			}
-			if bytes.Equal(v.strs.data[start:v.strs.ends[i]], want) {
+		data := v.strs.data
+		ends := v.strs.ends
+		start := 1
+		for i, end := range ends {
+			if bytes.Equal(data[start:end], want) {
 				code = int64(i)
+				break
 			}
+			start = int(end) + 1
 		}
 	}
 	// One kind and no null: a loop over one vector.
@@ -763,6 +774,9 @@ func (l *Located) SelectTextEqual(sel []int32, want []byte) (_ []int32, ok bool)
 				if code >= 0 {
 					return selectEqual(sel, l, v.strs.codes, code), true
 				}
+				return sel, true
+			}
+			if v.strs.stride != 0 && len(want) != v.strs.stride-1 {
 				return sel, true
 			}
 			for i, at := range l.At {

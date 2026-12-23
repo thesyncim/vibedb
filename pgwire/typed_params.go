@@ -3,7 +3,6 @@ package pgwire
 import (
 	"encoding/binary"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/pginput"
@@ -934,7 +933,12 @@ func trimASCIIBytes(raw []byte) []byte {
 
 func isPGInfinity(trimmed []byte) bool {
 	s := byteview.String(trimmed)
-	return strings.EqualFold(s, "infinity") ||
-		strings.EqualFold(s, "-infinity") ||
-		strings.EqualFold(s, "+infinity")
+	switch len(s) {
+	case 8:
+		return eqFoldASCIIUpper(s, "INFINITY")
+	case 9:
+		return (s[0] == '-' || s[0] == '+') && eqFoldASCIIUpper(s[1:], "INFINITY")
+	default:
+		return false
+	}
 }

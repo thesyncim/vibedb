@@ -41,7 +41,7 @@ func prepareMergeReturningQuery(m *sqlast.MergeStmt) (*query.Statement, error) {
 	if m.TargetAlias != "" {
 		fromClause += " AS " + quoteSQLIdent(m.TargetAlias)
 	}
-	return query.PrepareStatement(fmt.Sprintf("SELECT %s FROM %s", m.ReturningSQL, fromClause))
+	return query.PrepareStatement("SELECT " + m.ReturningSQL + " FROM " + fromClause)
 }
 
 func (c *conn) queryMergeReturningCursor(
@@ -64,8 +64,16 @@ func (c *conn) queryMergeReturningCursor(
 		Columns:  make([]query.ResultColumn, len(cols)),
 		RowCount: len(cellRows),
 	}
+	var allCells []query.Cell
+	if len(cols) > 0 && len(cellRows) > 0 {
+		allCells = make([]query.Cell, len(cols)*len(cellRows))
+	}
 	for ci, name := range cols {
-		cells := make([]query.Cell, len(cellRows))
+		var cells []query.Cell
+		if len(cellRows) > 0 {
+			start := ci * len(cellRows)
+			cells = allCells[start : start+len(cellRows)]
+		}
 		for ri, row := range cellRows {
 			if ci < len(row) {
 				cells[ri] = row[ci]
@@ -149,7 +157,14 @@ func (c *conn) runMergeInternal(
 		}
 	}
 	types := RelationTypes{{Name: targetAlias, Table: m.TargetTable, Columns: targetMeta}, source}
-	params := make([]sqlast.SQLType, max(m.Params, len(args)))
+	needParams := max(m.Params, len(args))
+	var paramsBuf [8]sqlast.SQLType
+	var params []sqlast.SQLType
+	if needParams <= len(paramsBuf) {
+		params = paramsBuf[:needParams]
+	} else {
+		params = make([]sqlast.SQLType, needParams)
+	}
 	if c.db != nil {
 		c.db.mu.RLock()
 	}
@@ -324,7 +339,12 @@ func (c *conn) materializeMergeSource(
 			if n > len(args) {
 				n = len(args)
 			}
-			namedArgs = make([]sqldriver.NamedValue, n)
+			var namedArgsBuf [8]sqldriver.NamedValue
+			if n <= len(namedArgsBuf) {
+				namedArgs = namedArgsBuf[:n]
+			} else {
+				namedArgs = make([]sqldriver.NamedValue, n)
+			}
 			for i := 0; i < n; i++ {
 				namedArgs[i] = sqldriver.NamedValue{Ordinal: i + 1, Value: args[i]}
 			}
@@ -353,8 +373,9 @@ func (c *conn) materializeMergeSource(
 		return nil, err
 	}
 	var docs [][]byte
+	var arena []byte
+	row := make([]sqldriver.Value, len(cols))
 	for {
-		row := make([]sqldriver.Value, len(cols))
 		nErr := r.Next(row)
 		if nErr == io.EOF {
 			break
@@ -362,11 +383,14 @@ func (c *conn) materializeMergeSource(
 		if nErr != nil {
 			return nil, nErr
 		}
-		doc, encErr := encodeMergeSourceRowJSON(cols, row)
+		start := len(arena)
+		var encErr error
+		arena, encErr = appendMergeSourceRowJSON(arena, cols, row)
 		if encErr != nil {
 			return nil, encErr
 		}
-		docs = append(docs, doc)
+		end := len(arena)
+		docs = append(docs, arena[start:end:end])
 	}
 	return docs, nil
 }
@@ -390,24 +414,30 @@ func MergeSourceRows(cursor *query.Cursor, columns, alias []string) ([][]byte, e
 	}
 	whole := len(alias) == 0 && len(columns) == 1 && (columns[0] == "*" || columns[0] == sqlast.DocumentColumn)
 	var docs [][]byte
+	var arena []byte
 	for cursor.Next() {
 		if whole {
 			if cell := cursor.Cell(0); !cell.IsNull() {
 				if raw := cell.JSON(); len(raw) > 0 && raw[0] == '{' {
-					docs = append(docs, append([]byte(nil), raw...))
+					start := len(arena)
+					arena = append(arena, raw...)
+					end := len(arena)
+					docs = append(docs, arena[start:end:end])
 					continue
 				}
 			}
 		}
-		doc := make([]byte, 0, 128)
+		start := len(arena)
 		for i, column := range columns {
 			value := jsonNullBytes
 			if cell := cursor.Cell(i); !cell.IsNull() {
 				value = cell.JSON()
 			}
-			doc = appendMergeSourceField(doc, column, value)
+			arena = appendMergeSourceFieldSep(arena, i == 0, column, value)
 		}
-		docs = append(docs, append(doc, '}'))
+		arena = append(arena, '}')
+		end := len(arena)
+		docs = append(docs, arena[start:end:end])
 	}
 	return docs, nil
 }
@@ -442,7 +472,11 @@ func RenameMergeSourceInto(dst, document []byte, columns, alias []string) ([]byt
 }
 
 func appendMergeSourceField(doc []byte, name string, value []byte) []byte {
-	if len(doc) == 0 {
+	return appendMergeSourceFieldSep(doc, len(doc) == 0, name, value)
+}
+
+func appendMergeSourceFieldSep(doc []byte, first bool, name string, value []byte) []byte {
+	if first {
 		doc = append(doc, '{')
 	} else {
 		doc = append(doc, ',')
@@ -516,7 +550,7 @@ func (c *conn) materializeTableDocs(ctx context.Context, tableName string, alias
 			return nil, err
 		}
 	}
-	subStmt, err := c.prepareContext(ctx, fmt.Sprintf(`SELECT "$doc" FROM %s`, quoteSQLIdent(tableName)))
+	subStmt, err := c.prepareContext(ctx, `SELECT "$doc" FROM `+quoteSQLIdent(tableName))
 	if err != nil {
 		return nil, err
 	}
@@ -527,10 +561,11 @@ func (c *conn) materializeTableDocs(ctx context.Context, tableName string, alias
 	}
 	defer r.Close()
 	var docs [][]byte
+	var arena []byte
 	var renameBuf []byte
-	row := make([]sqldriver.Value, 1)
+	var row [1]sqldriver.Value
 	for {
-		nErr := r.Next(row)
+		nErr := r.Next(row[:])
 		if nErr == io.EOF {
 			break
 		}
@@ -553,15 +588,19 @@ func (c *conn) materializeTableDocs(ctx context.Context, tableName string, alias
 			}
 			doc = renameBuf
 		}
-		cp := make([]byte, len(doc))
-		copy(cp, doc)
-		docs = append(docs, cp)
+		start := len(arena)
+		arena = append(arena, doc...)
+		end := len(arena)
+		docs = append(docs, arena[start:end:end])
 	}
 	return docs, nil
 }
 
 func encodeMergeSourceRowJSON(cols []string, row []sqldriver.Value) ([]byte, error) {
-	out := make([]byte, 0, 128)
+	return appendMergeSourceRowJSON(make([]byte, 0, 128), cols, row)
+}
+
+func appendMergeSourceRowJSON(out []byte, cols []string, row []sqldriver.Value) ([]byte, error) {
 	out = append(out, '{')
 	for i, col := range cols {
 		if i > 0 {
@@ -591,7 +630,7 @@ func encodeMergeSourceRowJSON(cols []string, row []sqldriver.Value) ([]byte, err
 			if len(v) > 0 && (v[0] == '{' || v[0] == '[') {
 				out = append(out, v...)
 			} else {
-				out = appendJSONString(out, string(v))
+				out = appendJSONStringBytes(out, v)
 			}
 		case time.Time:
 			out = appendJSONString(out, v.UTC().Format(time.RFC3339Nano))

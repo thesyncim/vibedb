@@ -2,6 +2,7 @@ package storeio
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math/bits"
 	"sync/atomic"
@@ -137,10 +138,19 @@ func BuildResidentPrimaryRouter(
 // unsigned comparison of two windows matches bytes.Compare whenever the
 // windows differ; equal windows require the exact compare.
 func packLexicalWindow(b []byte) uint64 {
+	if len(b) >= 8 {
+		return binary.BigEndian.Uint64(b)
+	}
 	var window uint64
-	limit := min(len(b), 8)
-	for at := 0; at < limit; at++ {
-		window |= uint64(b[at]) << (56 - 8*at)
+	shift := uint(56)
+	if len(b) >= 4 {
+		window = uint64(binary.BigEndian.Uint32(b)) << 32
+		b = b[4:]
+		shift = 24
+	}
+	for _, c := range b {
+		window |= uint64(c) << shift
+		shift -= 8
 	}
 	return window
 }
@@ -313,7 +323,7 @@ func (r *ResidentPrimaryRouter) Route(key []byte) (ResidentPrimaryRoute, bool) {
 	if packed < r.firstRealPacked || packed == r.firstRealPacked && bytes.Compare(key, r.firstRealFence) < 0 {
 		return residentCellRoute(r.floorEntry, 0, hash)
 	}
-	entry, rank, ok := r.tree.floor(key)
+	entry, rank, ok := r.tree.floorWithWindow(key, packed)
 	if !ok {
 		return ResidentPrimaryRoute{}, false
 	}
@@ -749,18 +759,25 @@ func (r *ResidentPrimaryRouter) ReplaceTablets(oldTabletID uint32, tablets []Res
 	}
 	var first [1]residentRouteEntry
 	repl := first[:0]
-	seenTablets := make(map[uint32]struct{}, len(tablets))
-	seenBuckets := make(map[BucketID]struct{})
+	var seenStack [16]uint32
+	seenTablets := seenStack[:0]
+	var used [TabletLocalIdentityLocalCount / 64]uint64
 	for _, tablet := range tablets {
-		if _, exists := seenTablets[tablet.TabletID]; exists || len(tablet.Leaves) == 0 {
+		if len(tablet.Leaves) == 0 {
 			return nil, fmt.Errorf("%w: resident replacement tablet", ErrInvalidWrite)
 		}
-		seenTablets[tablet.TabletID] = struct{}{}
+		for _, prevID := range seenTablets {
+			if prevID == tablet.TabletID {
+				return nil, fmt.Errorf("%w: resident replacement tablet", ErrInvalidWrite)
+			}
+		}
+		seenTablets = append(seenTablets, tablet.TabletID)
 		if tablet.TabletID != oldTabletID {
 			if _, exists := r.buckets.tabletLocals(tablet.TabletID); exists {
 				return nil, fmt.Errorf("%w: resident replacement tablet exists", ErrInvalidWrite)
 			}
 		}
+		clear(used[:])
 		floor := tablet.Floor
 		if tablet.TabletID == oldTabletID && floor == nil {
 			floor = r.fence(start)
@@ -773,11 +790,12 @@ func (r *ResidentPrimaryRouter) ReplaceTablets(oldTabletID uint32, tablets []Res
 			if !made || segmentedTabletRouterValidateLeafRef(leaf.Ref, BucketID(bucket), PagePrimaryLeaf, generation) != nil {
 				return nil, fmt.Errorf("%w: resident replacement leaf", ErrInvalidWrite)
 			}
-			bucketID := BucketID(bucket)
-			if _, duplicate := seenBuckets[bucketID]; duplicate {
+			word, bit := leaf.LocalID>>6, uint64(1)<<(leaf.LocalID&63)
+			if used[word]&bit != 0 {
 				return nil, fmt.Errorf("%w: resident replacement bucket", ErrInvalidWrite)
 			}
-			seenBuckets[bucketID] = struct{}{}
+			used[word] |= bit
+			bucketID := BucketID(bucket)
 			if _, exists := r.buckets.lookup(bucketID); exists && tablet.TabletID != oldTabletID {
 				return nil, fmt.Errorf("%w: resident replacement bucket", ErrInvalidWrite)
 			}

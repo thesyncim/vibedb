@@ -936,6 +936,41 @@ func validateTxnMembers(members []NamedTable) ([]NamedTable, error) {
 	ordered := append([]NamedTable(nil), members...)
 	// Writer seizure uses the process-global snapshot order over handles;
 	// member slice order only names the DatabaseBatch map.
+	if len(ordered) <= 16 {
+		for i := range ordered {
+			member := ordered[i]
+			if member.Name == "" {
+				return nil, ErrTableName
+			}
+			if member.Table == nil {
+				return nil, fmt.Errorf(
+					"%w: nil table %q", ErrTxnTable, member.Name,
+				)
+			}
+			if member.BatchDocumentsHint < 0 ||
+				member.BatchDocumentsHint > member.Table.options.MaxBatchDocuments {
+				return nil, fmt.Errorf(
+					"%w: table %q batch hint %d exceeds [0,%d]",
+					ErrTxnTable, member.Name, member.BatchDocumentsHint,
+					member.Table.options.MaxBatchDocuments,
+				)
+			}
+			for j := range i {
+				if ordered[j].Name == member.Name {
+					return nil, fmt.Errorf(
+						"%w: duplicate name %q", ErrTxnTable, member.Name,
+					)
+				}
+				if ordered[j].Table == member.Table {
+					return nil, fmt.Errorf(
+						"vibedb: one durable table cannot be cataloged as both %q and %q",
+						ordered[j].Name, member.Name,
+					)
+				}
+			}
+		}
+		return ordered, nil
+	}
 	seenName := make(map[string]struct{}, len(ordered))
 	seenHandle := make(map[*Table]string, len(ordered))
 	for i := range ordered {

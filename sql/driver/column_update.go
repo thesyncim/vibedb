@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"strconv"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/ext"
@@ -16,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // ApplyColumnAssignments materializes a declared-column UPDATE over one
@@ -300,11 +300,13 @@ func lookupJSONContainerColumn(meta *tableMeta, colName string) (allowed bool, d
 	if meta == nil || meta.Schema == nil || colName == "" {
 		return false, false
 	}
-	ptr := string(appendUpdateColumnPointer(nil, colName))
+	var ptrBuf [64]byte
+	ptr := appendUpdateColumnPointer(ptrBuf[:0], colName)
+	ptrStr := byteview.String(ptr)
 	for i := range meta.Schema.Fields {
 		f := &meta.Schema.Fields[i]
-		if f.Path == ptr {
-			if strings.EqualFold(f.SQLType, "JSON") || strings.EqualFold(f.SQLType, "JSONB") {
+		if f.Path == ptrStr {
+			if sota5EqFoldASCII(f.SQLType, "JSON") || sota5EqFoldASCII(f.SQLType, "JSONB") {
 				return true, true
 			}
 			return f.Types&(uint16(store.SchemaObject)|uint16(store.SchemaArray)) != 0, true
@@ -368,7 +370,11 @@ func applyColumnAssignmentsInto(
 	} else {
 		materialized = make([]materializedAssignment, len(assignments))
 	}
-	byColumn := make(map[string]int, len(assignments))
+	const inlineAssignLimit = 8
+	var byColumn map[string]int
+	if len(assignments) > inlineAssignLimit {
+		byColumn = make(map[string]int, len(assignments))
+	}
 	hasExcluded := false
 	expressions := 0
 	for i := range assignments {
@@ -462,7 +468,9 @@ func applyColumnAssignmentsInto(
 			value:      value,
 			lastMember: -1,
 		}
-		byColumn[assignments[i].Column] = i
+		if byColumn != nil {
+			byColumn[assignments[i].Column] = i
+		}
 	}
 	if expression != expressions {
 		return nil, fmt.Errorf(
@@ -507,7 +515,7 @@ func applyColumnAssignmentsInto(
 			}
 			for i := range assignments {
 				if assignments[i].Value.Kind == sqlast.OperandExcluded &&
-					assignments[i].Value.Text == string(keyBytes) {
+					assignments[i].Value.Text == byteview.String(keyBytes) {
 					// Candidate JSON follows the engine's established
 					// last-occurrence-wins lookup rule. The borrowed bytes
 					// remain live until this materialization returns.
@@ -563,14 +571,27 @@ func applyColumnAssignmentsInto(
 			keyText, _ = key.AppendText(keyText[:0])
 			keyBytes = keyText
 		}
-		if assignment, assigned := byColumn[string(keyBytes)]; assigned {
-			// JSON lookup semantics are last-occurrence-wins. Replacing only the
-			// effective member preserves every shadowed duplicate byte-for-byte.
-			materialized[assignment].lastMember = member
+		if byColumn != nil {
+			if assignment, assigned := byColumn[byteview.String(keyBytes)]; assigned {
+				// JSON lookup semantics are last-occurrence-wins. Replacing only the
+				// effective member preserves every shadowed duplicate byte-for-byte.
+				materialized[assignment].lastMember = member
+			}
+		} else {
+			keyStr := byteview.String(keyBytes)
+			for j := len(assignments) - 1; j >= 0; j-- {
+				if assignments[j].Column == keyStr {
+					materialized[j].lastMember = member
+					break
+				}
+			}
 		}
 	}
 
-	replacementAt := make(map[int]int, len(materialized))
+	var replacementAt map[int]int
+	if len(materialized) > inlineAssignLimit {
+		replacementAt = make(map[int]int, len(materialized))
+	}
 	missing := 0
 	for i := range materialized {
 		if materialized[i].lastMember < 0 {
@@ -578,7 +599,9 @@ func applyColumnAssignmentsInto(
 			missing++
 			continue
 		}
-		replacementAt[materialized[i].lastMember] = i
+		if replacementAt != nil {
+			replacementAt[materialized[i].lastMember] = i
+		}
 	}
 
 	// Compute the exact compact output size before allocating it. This both
@@ -596,8 +619,17 @@ func applyColumnAssignmentsInto(
 			break
 		}
 		valueBytes := value.Bytes()
-		if assignment, replace := replacementAt[member]; replace {
-			valueBytes = materialized[assignment].value
+		if replacementAt != nil {
+			if assignment, replace := replacementAt[member]; replace {
+				valueBytes = materialized[assignment].value
+			}
+		} else {
+			for j := len(materialized) - 1; j >= 0; j-- {
+				if materialized[j].lastMember == member {
+					valueBytes = materialized[j].value
+					break
+				}
+			}
 		}
 		add := len(key.Bytes()) + 1 + len(valueBytes)
 		if updatedBytes > maxBytes || add > maxBytes-updatedBytes {
@@ -648,10 +680,24 @@ func applyColumnAssignmentsInto(
 		}
 		updated = key.AppendJSON(updated)
 		updated = append(updated, ':')
-		if assignment, replace := replacementAt[member]; replace {
-			updated = append(updated, materialized[assignment].value...)
+		if replacementAt != nil {
+			if assignment, replace := replacementAt[member]; replace {
+				updated = append(updated, materialized[assignment].value...)
+			} else {
+				updated = value.AppendJSON(updated)
+			}
 		} else {
-			updated = value.AppendJSON(updated)
+			replaced := false
+			for j := len(materialized) - 1; j >= 0; j-- {
+				if materialized[j].lastMember == member {
+					updated = append(updated, materialized[j].value...)
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				updated = value.AppendJSON(updated)
+			}
 		}
 		wrote++
 	}

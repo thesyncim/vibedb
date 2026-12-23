@@ -14,43 +14,56 @@ type joinedPairs struct {
 }
 
 type pairedColumn struct {
-	values  []scalar
+	values  []spoolCell
+	owner   *relationSpool
 	rows    []int32 // the row of values for every pair, negative for NULL
 	pending bool
 }
 
-// column returns output column c, copying it out of the join's input first if
-// the relation holds only its rows.
-func (s *relationSpool) column(c int, w *Workspace) ([]scalar, error) {
+// column returns output column c as materialized scalars, reusing dst.
+func (s *relationSpool) columnInto(dst []scalar, c int, w *Workspace) ([]scalar, error) {
 	if c >= len(s.pairs.from) || !s.pairs.from[c].pending {
-		return s.columns[c], nil
+		col := s.columns[c]
+		owner := s.colOwner(c)
+		out := resize(dst, len(col.cells))
+		for row, cell := range col.cells {
+			if err := cancellationCheckpoint(w.cancel, row); err != nil {
+				return nil, err
+			}
+			out[row] = owner.scalarOf(cell)
+		}
+		return out, nil
 	}
 	from := &s.pairs.from[c]
-	if err := s.admitPairs(int64(unsafe.Sizeof(scalar{})), w); err != nil {
+	if err := s.admitPairs(int64(unsafe.Sizeof(spoolCell{})), w); err != nil {
 		return nil, err
 	}
-	out := resize(s.columns[c], s.rows)
+	cells := resize(s.columns[c].cells, s.rows)
+	out := resize(dst, s.rows)
 	for row, at := range from.rows {
 		if err := cancellationCheckpoint(w.cancel, row); err != nil {
 			return nil, err
 		}
 		if at < 0 {
+			cells[row] = spoolNullBytesCell()
 			out[row] = scalar{kind: kindNull, raw: nullBytes}
 		} else {
-			out[row] = from.values[at]
+			cells[row] = from.values[at]
+			out[row] = from.owner.scalarOf(from.values[at])
 		}
 	}
-	s.columns[c], from.pending = out, false
+	s.columns[c] = spoolColumn{cells: cells, owner: from.owner}
+	from.pending = false
 	return out, nil
 }
 
-// input returns the values that column c takes and which of them each row has;
-// nil rows mean that row r has value r.
-func (s *relationSpool) input(c int) (values []scalar, rows []int32) {
+// input returns the values that column c takes, their owning spool, and which
+// of them each row has; nil rows mean that row r has value r.
+func (s *relationSpool) input(c int) (values []spoolCell, owner *relationSpool, rows []int32) {
 	if c >= len(s.pairs.from) || !s.pairs.from[c].pending {
-		return s.columns[c], nil
+		return s.columns[c].cells, s.colOwner(c), nil
 	}
-	return s.pairs.from[c].values, s.pairs.from[c].rows
+	return s.pairs.from[c].values, s.pairs.from[c].owner, s.pairs.from[c].rows
 }
 
 // admitPairs charges perRow bytes for every row of a relation of pairs.
@@ -80,9 +93,12 @@ func (s *relationSpool) beginPairs(
 		return err
 	}
 	if cap(s.columns) < stage.outputColumns {
-		s.columns = make([][]scalar, stage.outputColumns)
+		s.columns = make([]spoolColumn, stage.outputColumns)
 	}
 	s.columns = s.columns[:stage.outputColumns]
+	for i := range s.columns {
+		s.columns[i].owner = nil
+	}
 	s.pairs.from = resize(s.pairs.from, stage.outputColumns)
 	clear(s.pairs.from)
 	s.pairs.kept, s.pairs.bytes, s.pairs.limit = true, used, limit
@@ -91,19 +107,25 @@ func (s *relationSpool) beginPairs(
 		if len(stage.leftOutOffsets) != 0 {
 			at = stage.leftOutOffsets[c]
 		}
-		s.pairs.from[at] = pairedColumn{values: left.columns[c], rows: j.pairLeft, pending: true}
+		s.pairs.from[at] = pairedColumn{
+			values: left.columns[c].cells, owner: left.colOwner(c),
+			rows: j.pairLeft, pending: true,
+		}
 	}
 	for c := range right.columns {
 		at := stage.rightOffset + c
 		if len(stage.leftOutOffsets) != 0 {
 			at = stage.rightOutOffsets[c]
 		}
-		s.pairs.from[at] = pairedColumn{values: right.columns[c], rows: j.pairRight, pending: true}
+		s.pairs.from[at] = pairedColumn{
+			values: right.columns[c].cells, owner: right.colOwner(c),
+			rows: j.pairRight, pending: true,
+		}
 	}
 	if len(stage.leftOutOffsets) == 0 {
 		for i := range stage.using {
 			at := stage.using[i].ordinal
-			s.columns[at] = resize(s.columns[at], pairs)
+			s.columns[at] = spoolColumn{cells: resize(s.columns[at].cells, pairs)}
 			s.pairs.from[at] = pairedColumn{}
 		}
 	}

@@ -12,7 +12,25 @@ import (
 // Only a hint for choosing scratch storage. A cache miss always goes through the parser.
 func mutationPrefix(text string) bool {
 	text = strings.TrimSpace(text)
-	return len(text) > 6 && (strings.EqualFold(text[:6], "UPDATE") || strings.EqualFold(text[:6], "DELETE") || strings.EqualFold(text[:6], "INSERT"))
+	if len(text) <= 6 {
+		return false
+	}
+	return matchPrefix6FoldASCII(text, "update") ||
+		matchPrefix6FoldASCII(text, "delete") ||
+		matchPrefix6FoldASCII(text, "insert")
+}
+
+func matchPrefix6FoldASCII(s, lower string) bool {
+	for i := range 6 {
+		b := s[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if b != lower[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // Private to synchronous Exec. Nothing here is shared with explicit
