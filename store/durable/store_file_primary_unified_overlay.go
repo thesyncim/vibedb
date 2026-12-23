@@ -2836,6 +2836,7 @@ func (c *Table) preparePrimaryUnifiedOverlayParentsLocked(
 		pending.volatileRef = resident.Ref
 		path.Release()
 		c.primaryPendingParents = append(c.primaryPendingParents, pending)
+		c.primaryPendingParentsNonEmpty.Store(true)
 	}
 	return nil
 }

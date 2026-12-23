@@ -1735,6 +1735,7 @@ func (c *Table) cowBufferedPrimaryMutation(
 		c.primaryPendingParents = append(
 			c.primaryPendingParents, pending,
 		)
+		c.primaryPendingParentsNonEmpty.Store(true)
 	} else {
 		c.primaryPendingParents[pendingIndex] = pending
 	}
@@ -3402,6 +3403,7 @@ stageCheckpointExactAndState:
 	c.inlineFree = nextInline
 	clear(c.primaryPendingParents)
 	c.primaryPendingParents = c.primaryPendingParents[:0]
+	c.primaryPendingParentsNonEmpty.Store(false)
 	c.clearPrimaryPendingOverflowRetireLocked()
 	// Record the published cut so the next materialize derives its base from it
 	// rather than a durableState a flush has not yet advanced. A following
