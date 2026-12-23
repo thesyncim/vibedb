@@ -2835,6 +2835,7 @@ type ResponseDecodeWorkspace struct {
 	rows       colwire.Rows
 	decoder    colwire.Decoder
 	RawColwire bool
+	RawIsCWPT  bool
 	RawStream  []byte
 	RawRows    int
 	RawColumns int
@@ -2856,6 +2857,7 @@ func (ws *ResponseDecodeWorkspace) Reset() {
 	}
 	ws.Response = ShardResponse{}
 	ws.RawColwire = false
+	ws.RawIsCWPT = false
 	ws.RawStream = nil
 	ws.RawRows = 0
 	ws.RawColumns = 0

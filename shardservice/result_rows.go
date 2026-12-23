@@ -8,6 +8,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 // A result travels as a colwire stream after its column names. No rows is
@@ -108,6 +109,7 @@ func (d *deccur) resultRows(resp *ShardResponse, columns int, bounds resultBound
 	}
 	if len(d.b) >= len(emptyResult) && string(d.b[:len(emptyResult)]) == emptyResult {
 		if allowRaw && ws != nil && ws.RawColwire {
+			ws.RawIsCWPT = false
 			ws.RawStream = nil
 			ws.RawRows = 0
 			ws.RawColumns = columns
@@ -120,11 +122,26 @@ func (d *deccur) resultRows(resp *ShardResponse, columns int, bounds resultBound
 		return errRowArity
 	}
 	limits := colwire.DecodeLimits{Columns: columns, Rows: bounds.rows, Cells: bounds.bytes, Bytes: resultDecodeBytes}
+	if allowRaw && ws != nil && ws.RawColwire && colwire.IsPassthrough(d.b) {
+		rows, rest, err := colwire.ScanPassthroughStream(d.b, limits)
+		if err != nil {
+			return errBadResultRows
+		}
+		ws.RawIsCWPT = true
+		ws.RawStream = d.b[:len(d.b)-len(rest)]
+		ws.RawRows = rows
+		ws.RawColumns = columns
+		ws.RawLimits = limits
+		d.b = rest
+		resp.Rows = colwire.Rows{}
+		return nil
+	}
 	if allowRaw && ws != nil && ws.RawColwire && !colwire.IsPlainBatch(d.b) {
 		rows, rest, err := colwire.ScanStream(d.b, limits)
 		if err != nil {
 			return errBadResultRows
 		}
+		ws.RawIsCWPT = false
 		ws.RawStream = d.b[:len(d.b)-len(rest)]
 		ws.RawRows = rows
 		ws.RawColumns = columns
@@ -184,6 +201,68 @@ func (d *deccur) responseColumns(ws *ResponseDecodeWorkspace) []Column {
 	}
 	d.b = b
 	return columns
+}
+
+// EncodeSQLReadCWPTInto encodes a clean, overlay-free primary .vjc table scan
+// straight into a ResponseRows frame carrying zero-transcode CWPT bytes
+// (single-shape, masked union, or multi-shape) with zero allocations warm.
+// Returns handled=false without modifying the result when the table has pending
+// overlay writes, overflow values, unsupported encodings, or would exceed limit.
+func EncodeSQLReadCWPTInto(
+	dst []byte,
+	names []string,
+	table *durable.Table,
+	pf *durable.ProjectionFilter,
+	lower, upper []byte,
+	limit int,
+	ws *durable.RawStreamScratch,
+) ([]byte, int, bool, error) {
+	if table == nil || pf == nil || len(names) == 0 || ws == nil {
+		return dst, 0, false, nil
+	}
+	limit = min(limit, maxFrameBody+5)
+	b, err := beginSQLRead(dst, names, limit)
+	if err != nil {
+		return dst, 0, false, err
+	}
+	start := len(b)
+	res, err := table.VisitRawColumnStreams(pf, lower, upper, false, nil, ws, func(frame durable.RawStreamFrame) error {
+		var aerr error
+		switch frame.Kind {
+		case durable.RawFrameSingle:
+			b, aerr = colwire.AppendPassthroughBatch(b, frame.Rows, frame.Streams)
+		case durable.RawFrameMasked:
+			b, aerr = colwire.AppendMaskedPassthroughBatch(b, frame.Rows, frame.Masked)
+		case durable.RawFrameMultiShape:
+			b, aerr = colwire.AppendMultiShapePassthroughBatch(b, frame.Multi)
+		default:
+			return errBadResultRows
+		}
+		if aerr != nil {
+			return aerr
+		}
+		if len(b) > limit {
+			return errSQLReadFrameBound
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, errSQLReadFrameBound) {
+			return b[:start], 0, false, nil
+		}
+		return dst, 0, false, err
+	}
+	if !res.Handled {
+		return b[:start], 0, false, nil
+	}
+	if res.Rows == 0 {
+		b = append(b, emptyResult...)
+	}
+	out, err := finishSQLRead(b, res.Rows, nil, names, limit)
+	if err != nil {
+		return dst, 0, false, err
+	}
+	return out, res.Rows, true, nil
 }
 
 // longColumns decodes columns whose name lengths or types may take more than a
