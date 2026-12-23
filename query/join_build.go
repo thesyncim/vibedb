@@ -90,7 +90,20 @@ type joinBuild struct {
 	// (kindNumber && isInt), letting index/probe bypass compareScalar and
 	// hashJoinValue kind switches. Uses existing tail padding (0 bytes added).
 	allInt64 bool
+	// bloomDisabled suppresses automatic Bloom construction in index (used by
+	// tests and benchmarks comparing Bloom-pushed vs direct probes).
+	bloomDisabled bool
+	// bloom is a read-only blocked SIMD Bloom filter populated in index using
+	// the exact canonical hashes stored in the bucket directory. It is
+	// pointer-free (noscan) and safe for concurrent reads during parallel probe.
+	bloom       joinBloom
+	bloomHashes []uint64
 }
+
+// joinBuildBloomMinEntries is the minimum build cardinality for which index
+// populates the blocked SIMD Bloom filter. Below this threshold the bucket
+// directory is small enough to stay hot in L1 without a pre-filter.
+const joinBuildBloomMinEntries = 256
 
 // reset empties b for a new execution while keeping its storage. The scalars
 // are cleared rather than truncated because they view the previous execution's
@@ -104,6 +117,8 @@ func (b *joinBuild) reset() {
 	b.text = b.text[:0]
 	b.active = false
 	b.allInt64 = true
+	b.bloom.disable()
+	b.bloomHashes = b.bloomHashes[:0]
 }
 
 // add records one surviving joined row. cell is the row's join value, already
@@ -154,18 +169,37 @@ func (b *joinBuild) index() error {
 	}
 	b.mask = uint32(buckets - 1)
 	b.next = resize(b.next, len(b.values))
+	useBloom := !b.bloomDisabled && len(b.values) >= joinBuildBloomMinEntries
+	if useBloom {
+		b.bloomHashes = resize(b.bloomHashes, len(b.values))
+	} else {
+		b.bloom.disable()
+		b.bloomHashes = b.bloomHashes[:0]
+	}
 	if b.allInt64 {
 		for i := len(b.values) - 1; i >= 0; i-- {
-			slot := uint32(hashExactJoinInt64(b.seed, b.values[i].ival)) & b.mask
+			h := hashExactJoinInt64(b.seed, b.values[i].ival)
+			if useBloom {
+				b.bloomHashes[i] = h
+			}
+			slot := uint32(h) & b.mask
 			b.next[i] = b.buckets[slot]
 			b.buckets[slot] = int32(i)
 		}
 	} else {
 		for i := len(b.values) - 1; i >= 0; i-- {
-			slot := uint32(hashJoinValue(b.seed, b.values[i])) & b.mask
+			h := hashJoinValue(b.seed, b.values[i])
+			if useBloom {
+				b.bloomHashes[i] = h
+			}
+			slot := uint32(h) & b.mask
 			b.next[i] = b.buckets[slot]
 			b.buckets[slot] = int32(i)
 		}
+	}
+	if useBloom {
+		b.bloom.reset(len(b.values))
+		b.bloom.insertBatch(b.bloomHashes)
 	}
 	b.active = true
 	return nil

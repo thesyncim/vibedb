@@ -13,3 +13,7 @@ func joinBloomInsertBatch(blocks []joinBloomBlock, mask uint32, hashes []uint64)
 func joinBloomTestBatch(blocks []joinBloomBlock, mask uint32, hashes []uint64, admitted []bool) int {
 	return joinBloomTestBatchScalar(blocks, mask, hashes, admitted)
 }
+
+func joinBloomTestSelectBatch(blocks []joinBloomBlock, mask uint32, hashes []uint64, dst []uint32) int {
+	return joinBloomTestSelectBatchScalar(blocks, mask, hashes, dst)
+}
