@@ -4,7 +4,7 @@
 
 How are learned primary-key routers, flat single-layer vector graphs, and
 Block-Max WAND full-text posting indexes laid out and validated? This document
-specifies the byte layouts verified at revision `e0e0c5707`.
+specifies the byte layouts verified at revision `d3c96e218`.
 
 ## Contents
 
@@ -12,6 +12,9 @@ specifies the byte layouts verified at revision `e0e0c5707`.
 - [`RS01` (`RS1`) single-pass RadixSpline learned index](#rs01-rs1-single-pass-radixspline-learned-index)
 - [`VRB1` 64-bit banded Ribbon semi-join filter](#vrb1-64-bit-banded-ribbon-semi-join-filter)
 - [`SRF1` SuRF fast succinct trie range filter](#srf1-surf-fast-succinct-trie-range-filter)
+- [`DRF1` dyadic Rosetta range filter](#drf1-dyadic-rosetta-range-filter)
+- [`HLC1` Hilbert 2D/3D leaf directory](#hlc1-hilbert-2d3d-leaf-directory)
+- [`HK1` exponential-decay HeavyKeeper Top-K sketch](#hk1-exponential-decay-heavykeeper-top-k-sketch)
 - [`VVR1` Vamana + RaBitQ-ex vector graph](#vvr1-vamana--rabitq-ex-vector-graph)
 - [`PGB1` and `BP1S` BP128 Block-Max WAND full-text index](#pgb1-and-bp1s-bp128-block-max-wand-full-text-index)
 
@@ -166,6 +169,102 @@ Trailing 4-byte LE Castagnoli CRC32C covers `[0, len-4)`.
 verifies exact `uint64` length and CRC32C, and checks exact popcounts of
 `sLOUDS == sparseNodes` (when `sparseEdges > 0`), `dPrefix == densePrefixLeaves`,
 and `sPrefix == sparsePrefixLeaves`.
+
+---
+
+## `DRF1` dyadic Rosetta range filter
+
+Authoritative source: [`internal/storeio/rosetta_filter.go`](../../internal/storeio/rosetta_filter.go).
+
+`DRF1` builds a hierarchy of byte-aligned Bloom filters over right-shifted
+dyadic prefixes of sorted `uint64` (or sign-bit-flipped `int64`) keys.
+
+### Header (40 bytes, little-endian)
+
+| Offset | Length | Type | Field / constraint |
+| ---: | ---: | --- | --- |
+| 0 | 4 | ASCII | Magic `"DRF1"` |
+| 4 | 1 | `u8` | Version `1` |
+| 5 | 1 | `u8` | Reserved (must be `0`) |
+| 6 | 1 | `u8` | `levelCount` in `[0, 64]` (must equal `popcount(levelMask)`; `0` when `keyCount <= 1`) |
+| 7 | 1 | `u8` | Reserved (must be `0`) |
+| 8 | 4 | `u32` | `keyCount` |
+| 12 | 4 | `u32` | `payloadLen` (sum of Bloom byte lengths) |
+| 16 | 8 | `u64` | `minKey` (`<= maxKey` when `keyCount > 0`) |
+| 24 | 8 | `u64` | `maxKey` |
+| 32 | 8 | `u64` | `levelMask` (bit `s` set iff dyadic shift `s` is active) |
+
+### Directory (16 bytes per level, strictly ascending `shift`)
+
+| Entry offset | Length | Type | Field / constraint |
+| ---: | ---: | --- | --- |
+| 0 | 1 | `u8` | `shift` in `[0, 63]` |
+| 1 | 1 | `u8` | `hashes` in `[1, 12]` (`rosettaMaxHashFuncs`) |
+| 2 | 2 | `byte[2]` | Reserved (must be `0`) |
+| 4 | 4 | `u32` | `bitOff` (contiguous byte offset into payload) |
+| 8 | 4 | `u32` | `bitCount` (`>= 8` and multiple of `8`) |
+| 12 | 4 | `u32` | `distinct` (`> 0`) |
+
+Payload holds the concatenated Bloom bit arrays; trailing 4-byte LE Castagnoli
+CRC32C covers `[0, len-4)`. Total size is capped at `rosettaMaxFileBytes = 256 MiB`.
+
+---
+
+## `HLC1` Hilbert 2D/3D leaf directory
+
+Authoritative source: [`internal/storeio/hilbert_cluster.go`](../../internal/storeio/hilbert_cluster.go).
+
+`HLC1` serializes sorted, disjoint 2D (`32x2 -> u64`) or 3D (`21x3 -> u64`,
+matching `VZM2` bit-for-bit) Hilbert curve leaf intervals `[Lo, Hi]`.
+
+### Header (24 bytes, little-endian)
+
+| Offset | Length | Type | Field / constraint |
+| ---: | ---: | --- | --- |
+| 0 | 4 | ASCII | Magic `"HLC1"` |
+| 4 | 1 | `u8` | Version `1` |
+| 5 | 1 | `u8` | `dims`: `2` or `3` |
+| 6 | 2 | `byte[2]` | Reserved (must be `0`) |
+| 8 | 4 | `u32` | `leafCount` (`<= MaxUint32 / 16`) |
+| 12 | 4 | `u32` | Reserved (must be `0`) |
+| 16 | 4 | `u32` | `payLen` (must equal `leafCount * 16`) |
+| 20 | 4 | `u32` | Castagnoli CRC32C over payload `[24, len)` |
+
+Payload: `leafCount` entries of `{Lo: u64 LE, Hi: u64 LE}` (`Lo <= Hi`, and
+`Lo > prev.Hi` strictly disjoint and sorted).
+
+---
+
+## `HK1` exponential-decay HeavyKeeper Top-K sketch
+
+Authoritative source: [`query/heavy_keeper.go`](../../query/heavy_keeper.go).
+
+The 4-byte header magic is **`'H', 'K', '1', 0x01`** (`0x01314b48` LE).
+`HeavyKeeper` uses a pure-integer fixed-point decay table (default
+`25/27 = 1/1.08`, zero `math.Pow`), a flat `depth * width` bucket matrix, and
+a bounded Top-K min-heap.
+
+### Header (40 bytes, little-endian)
+
+| Offset | Length | Type | Field / constraint |
+| ---: | ---: | --- | --- |
+| 0 | 4 | bytes | Magic `'H', 'K', '1', 0x01` (`0x01314b48` LE) |
+| 4 | 2 | `u16` | `depth` in `[1, 8]` (default `2`) |
+| 6 | 2 | `u16` | `flags` (must be `0`) |
+| 8 | 4 | `u32` | `width` (power of 2 in `[16, 65536]`, default `256`) |
+| 12 | 4 | `u32` | `topK` in `[1, 4096]` (default `32`) |
+| 16 | 4 | `u32` | `heapLen` in `[0, topK]` |
+| 20 | 4 | `u32` | `decayNum` (`> 0` and `< decayDen`, default `25`) |
+| 24 | 4 | `u32` | `decayDen` (default `27`) |
+| 28 | 4 | `u32` | Reserved (must be `0`) |
+| 32 | 8 | `u64` | `seed` |
+
+### Body and trailer
+
+1. **Bucket matrix** (`depth * width * 8` bytes, LE): `{fp: u32, count: i32}`
+   (`count >= 0`; `fp == 0` iff `count == 0`).
+2. **Heap entries** (`heapLen * 16` bytes, LE): `{key: u64, count: i32 > 0, pad: u32 = 0}`.
+3. **Trailer** (4 B LE): Castagnoli CRC32C over `[0, len-4)`.
 
 ---
 
