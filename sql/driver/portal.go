@@ -249,10 +249,16 @@ type PortalCommand struct {
 func ParsePortalCommand(text string) (PortalCommand, bool, error) {
 	var c PortalCommand
 	text = strings.TrimSpace(text)
-	if len(text) < 5 || !(strings.EqualFold(text[:5], "fetch") || strings.EqualFold(text[:5], "close")) || len(text) > 5 && !strings.ContainsRune(" \t\n\r;", rune(text[5])) {
+	if len(text) < 5 {
 		return c, false, nil
 	}
-	c.IsClose = strings.EqualFold(text[:5], "close")
+	head := text[:5]
+	isFetch := eqFoldASCII(head, "fetch")
+	isClose := !isFetch && eqFoldASCII(head, "close")
+	if (!isFetch && !isClose) || (len(text) > 5 && text[5] != ' ' && text[5] != '\t' && text[5] != '\n' && text[5] != '\r' && text[5] != ';') {
+		return c, false, nil
+	}
+	c.IsClose = isClose
 	t := strings.TrimSpace(strings.TrimSuffix(text[5:], ";"))
 	bad := func() (PortalCommand, bool, error) { return c, true, &wasmFuncError{"42601", "invalid cursor command"} }
 	var prefix string
