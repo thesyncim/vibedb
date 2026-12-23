@@ -543,6 +543,35 @@ func EmitRISCV64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			storeNode(i, rvT0)
 			getNull(rvT0, int(n.A))
 			setNullBit(i, rvT0)
+		case OpPrefixEq, OpPrefixLt:
+			loadNode(rvT0, int(n.A))
+			loadNode(rvT1, int(n.B))
+			if n.Op == OpPrefixEq {
+				a.xor(rvT0, rvT0, rvT1)
+				a.sltiu(rvT0, rvT0, 1)
+			} else {
+				a.sltu(rvT0, rvT0, rvT1)
+			}
+			storeNode(i, rvT0)
+			getNull(rvT0, int(n.A))
+			getNull(rvT1, int(n.B))
+			a.or(rvT0, rvT0, rvT1)
+			setNullBit(i, rvT0)
+		case OpHashMix64:
+			loadNode(rvT0, int(n.A))
+			a.srli(rvT1, rvT0, 30)
+			a.xor(rvT0, rvT0, rvT1)
+			a.loadImm64(rvT1, -4658895280553007687) // 0xbf58476d1ce4e5b9
+			a.mul(rvT0, rvT0, rvT1)
+			a.srli(rvT1, rvT0, 27)
+			a.xor(rvT0, rvT0, rvT1)
+			a.loadImm64(rvT1, -7723592293110705685) // 0x94d049bb133111eb
+			a.mul(rvT0, rvT0, rvT1)
+			a.srli(rvT1, rvT0, 31)
+			a.xor(rvT0, rvT0, rvT1)
+			storeNode(i, rvT0)
+			getNull(rvT0, int(n.A))
+			setNullBit(i, rvT0)
 		}
 	}
 

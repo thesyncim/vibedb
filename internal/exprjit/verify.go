@@ -195,6 +195,19 @@ func VerifyIR(p *Program) (*VerifiedProgram, error) {
 			}
 			usesF64 = true
 			types[i] = TypeFloat64
+		case OpPrefixEq, OpPrefixLt:
+			if err := checkRef(n.A, i, TypeInt64); err != nil {
+				return nil, err
+			}
+			if err := checkRef(n.B, i, TypeInt64); err != nil {
+				return nil, err
+			}
+			types[i] = TypeBool
+		case OpHashMix64:
+			if err := checkRef(n.A, i, TypeInt64); err != nil {
+				return nil, err
+			}
+			types[i] = TypeInt64
 		default:
 			return nil, fmt.Errorf("%w: node %d invalid op %d", ErrInvalidIR, i, n.Op)
 		}
@@ -243,6 +256,17 @@ func VerifyIR(p *Program) (*VerifiedProgram, error) {
 		}
 		if p.MaxGroups <= 0 || p.MaxGroups > MaxGroups {
 			return nil, fmt.Errorf("%w: MaxGroups %d out of [1,%d]", ErrInvalidIR, p.MaxGroups, MaxGroups)
+		}
+		if (f64Cols & (1 << uint8(p.GroupCol))) != 0 {
+			return nil, fmt.Errorf("%w: GroupCol %d cannot be a float64 column", ErrInvalidIR, p.GroupCol)
+		}
+		usedCols |= 1 << uint8(p.GroupCol)
+	case SinkHashGroupSum:
+		if err := checkRef(int32(p.ValueNode), len(p.Nodes), TypeInt64); err != nil {
+			return nil, fmt.Errorf("%w: hash-group value root invalid: %v", ErrInvalidIR, err)
+		}
+		if p.GroupCol < 0 || p.GroupCol >= p.NumCols {
+			return nil, fmt.Errorf("%w: GroupCol %d out of [0,%d)", ErrInvalidIR, p.GroupCol, p.NumCols)
 		}
 		if (f64Cols & (1 << uint8(p.GroupCol))) != 0 {
 			return nil, fmt.Errorf("%w: GroupCol %d cannot be a float64 column", ErrInvalidIR, p.GroupCol)

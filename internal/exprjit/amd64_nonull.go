@@ -388,6 +388,32 @@ func EmitAMD64NoNull(vp *VerifiedProgram) ([]byte, error) {
 				a.xorRR(x64RDX, x64RDX)
 				a.patchRel32(doneP, len(a.b))
 				storeNode(i, x64RDX)
+			case OpPrefixEq, OpPrefixLt:
+				loadNode(x64RAX, int(n.A))
+				loadNode(x64RCX, int(n.B))
+				a.cmpRR(x64RAX, x64RCX)
+				cond := x64CondE
+				if n.Op == OpPrefixLt {
+					cond = x64CondB
+				}
+				a.setCC(cond, x64RAX)
+				storeNode(i, x64RAX)
+			case OpHashMix64:
+				loadNode(x64RAX, int(n.A))
+				a.movRR(x64RCX, x64RAX)
+				a.shrImm(x64RCX, 30)
+				a.xorRR(x64RAX, x64RCX)
+				a.movImm64(x64RCX, -4658895280553007687) // 0xbf58476d1ce4e5b9
+				a.imulRR(x64RAX, x64RCX)
+				a.movRR(x64RCX, x64RAX)
+				a.shrImm(x64RCX, 27)
+				a.xorRR(x64RAX, x64RCX)
+				a.movImm64(x64RCX, -7723592293110705685) // 0x94d049bb133111eb
+				a.imulRR(x64RAX, x64RCX)
+				a.movRR(x64RCX, x64RAX)
+				a.shrImm(x64RCX, 31)
+				a.xorRR(x64RAX, x64RCX)
+				storeNode(i, x64RAX)
 			}
 		}
 

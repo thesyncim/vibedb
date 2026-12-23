@@ -165,6 +165,8 @@ func runRISCV64Emu(words []uint32, m *emuMem) error {
 				take = int64(a) < int64(b)
 			case 5:
 				take = int64(a) >= int64(b)
+			case 6:
+				take = a < b
 			case 7:
 				take = a >= b
 			default:

@@ -705,6 +705,33 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 				if pl.loc[i] < 0 {
 					storeVal(i, dst)
 				}
+			case OpPrefixEq, OpPrefixLt:
+				ra := loadVal(int(n.A), a64TmpA)
+				rb := loadVal(int(n.B), a64TmpB)
+				a.cmp(ra, rb)
+				cond := a64CondEQ
+				if n.Op == OpPrefixLt {
+					cond = a64CondCC
+				}
+				a.cset(dst, cond)
+				if pl.loc[i] < 0 {
+					storeVal(i, dst)
+				}
+			case OpHashMix64:
+				ra := loadVal(int(n.A), a64TmpA)
+				a.lsrImm(a64TmpB, ra, 30)
+				a.eor(a64TmpA, ra, a64TmpB)
+				a.loadImm64(a64TmpB, -4658895280553007687) // 0xbf58476d1ce4e5b9
+				a.mul(a64TmpA, a64TmpA, a64TmpB)
+				a.lsrImm(a64TmpB, a64TmpA, 27)
+				a.eor(a64TmpA, a64TmpA, a64TmpB)
+				a.loadImm64(a64TmpB, -7723592293110705685) // 0x94d049bb133111eb
+				a.mul(a64TmpA, a64TmpA, a64TmpB)
+				a.lsrImm(a64TmpB, a64TmpA, 31)
+				a.eor(dst, a64TmpA, a64TmpB)
+				if pl.loc[i] < 0 {
+					storeVal(i, dst)
+				}
 			}
 		}
 

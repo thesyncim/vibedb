@@ -307,7 +307,8 @@ func optimizeCore(p *Program, ranges []ColRange, useRanges bool, dstNodes []Node
 	// Float64 and semi-join bitmap probe programs bypass integer-only algebraic rewrites cleanly.
 	for i := range p.Nodes {
 		switch p.Nodes[i].Op {
-		case OpBitsetLookup, OpF64ColRef, OpF64Const, OpF64Add, OpF64Sub, OpF64Mul, OpF64Div,
+		case OpBitsetLookup, OpPrefixEq, OpPrefixLt, OpHashMix64,
+			OpF64ColRef, OpF64Const, OpF64Add, OpF64Sub, OpF64Mul, OpF64Div,
 			OpF64Neg, OpF64Abs, OpF64Eq, OpF64Ne, OpF64Lt, OpF64Le, OpF64Gt, OpF64Ge, OpI64ToF64:
 			out := *p
 			out.Nodes = append(dstNodes[:0], p.Nodes...)
@@ -984,7 +985,7 @@ func optimizeCore(p *Program, ranges []ColRange, useRanges bool, dstNodes []Node
 	if out.FilterNode >= 0 {
 		mark(int32(out.FilterNode))
 	}
-	if out.ValueNode >= 0 && (out.Sink == SinkSumI64 || out.Sink == SinkMinMaxSumCount || out.Sink == SinkGroupCodeSum || out.Sink == SinkGroupMinMaxSumCount) {
+	if out.ValueNode >= 0 && (out.Sink == SinkSumI64 || out.Sink == SinkMinMaxSumCount || out.Sink == SinkGroupCodeSum || out.Sink == SinkGroupMinMaxSumCount || out.Sink == SinkHashGroupSum) {
 		mark(int32(out.ValueNode))
 	}
 

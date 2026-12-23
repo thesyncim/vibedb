@@ -329,6 +329,23 @@ func EvalInterpreted(p *Program, in *EvalInput, res *EvalResult) error {
 			case OpI64ToF64:
 				vals[i] = int64(math.Float64bits(float64(vals[n.A])))
 				nulls[i] = nulls[n.A]
+			case OpPrefixEq:
+				if uint64(vals[n.A]) == uint64(vals[n.B]) {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpPrefixLt:
+				if uint64(vals[n.A]) < uint64(vals[n.B]) {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpHashMix64:
+				vals[i] = int64(HashMix64(uint64(vals[n.A])))
+				nulls[i] = nulls[n.A]
 			}
 		}
 
@@ -429,6 +446,39 @@ func EvalInterpreted(p *Program, in *EvalInput, res *EvalResult) error {
 						in.GroupSums[g] = int64(math.Float64bits(cur + math.Float64frombits(uint64(vals[valIdx]))))
 						in.GroupCounts[g]++
 						res.Count++
+					}
+				}
+			}
+		case SinkHashGroupSum:
+			if !nulls[valIdx] {
+				gNull := len(in.ColNulls[grpCol]) > 0 && (in.ColNulls[grpCol][wordIdx]&bitMask) != 0
+				if !gNull {
+					key := in.Cols[grpCol][r]
+					val := vals[valIdx]
+					hCap := uint64(len(in.HashKeys))
+					hMask := hCap - 1
+					slot := HashMix64(uint64(key)) & hMask
+					inserted := false
+					for range hCap {
+						if in.HashCounts[slot] == 0 {
+							in.HashKeys[slot] = key
+							in.HashSums[slot] = val
+							in.HashCounts[slot] = 1
+							res.Count++
+							inserted = true
+							break
+						}
+						if in.HashKeys[slot] == key {
+							in.HashSums[slot] += val
+							in.HashCounts[slot]++
+							res.Count++
+							inserted = true
+							break
+						}
+						slot = (slot + 1) & hMask
+					}
+					if !inserted {
+						res.HashOverflow = true
 					}
 				}
 			}

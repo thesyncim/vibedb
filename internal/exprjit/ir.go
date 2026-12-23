@@ -98,6 +98,9 @@ const (
 	OpF64Gt
 	OpF64Ge
 	OpI64ToF64
+	OpPrefixEq  // 8-byte big-endian prefix equality: uint64(A) == uint64(B)
+	OpPrefixLt  // 8-byte big-endian prefix unsigned less-than: uint64(A) < uint64(B)
+	OpHashMix64 // SplitMix64 bijective 64-bit hash mix
 	opMax
 )
 
@@ -115,6 +118,7 @@ const (
 	SinkSumF64
 	SinkMinMaxSumCountF64
 	SinkGroupCodeSumF64
+	SinkHashGroupSum // arbitrary-cardinality power-of-2 open-addressed hash table
 	sinkMax
 )
 
@@ -156,68 +160,82 @@ type EvalInput struct {
 	GroupCounts []uint64           // required for SinkGroupCodeSum / SinkGroupMinMaxSumCount / SinkGroupCodeSumF64
 	GroupMins   []int64            // required for SinkGroupMinMaxSumCount
 	GroupMaxs   []int64            // required for SinkGroupMinMaxSumCount
+	HashKeys    []int64            // power-of-2 flat table for SinkHashGroupSum
+	HashSums    []int64            // power-of-2 sums for SinkHashGroupSum
+	HashCounts  []uint64           // power-of-2 counts (0 = empty sentinel, no reserved key!)
 }
 
 // EvalResult receives scalar aggregate outputs or written index count.
 type EvalResult struct {
-	Count  uint64
-	Sum    int64
-	Min    int64
-	Max    int64
-	SumF64 float64
-	MinF64 float64
-	MaxF64 float64
-	HasMin bool
+	Count        uint64
+	Sum          int64
+	Min          int64
+	Max          int64
+	SumF64       float64
+	MinF64       float64
+	MaxF64       float64
+	HasMin       bool
+	HashOverflow bool
 }
 
 // batchArgs matches the fixed ABI layout shared by emit_arm64.go, emit_amd64.go,
 // and exec_unix.go. Every field is 8-byte aligned and contains zero Go pointers.
 type batchArgs struct {
-	RowCount    uint64           // offset 0
-	RowBase     uint64           // offset 8
-	Cols        [MaxCols]uintptr // offset 16 (64 B)
-	ColNulls    [MaxCols]uintptr // offset 80 (64 B)
-	OutCount    uint64           // offset 144
-	OutSum      int64            // offset 152
-	OutMin      int64            // offset 160
-	OutMax      int64            // offset 168
-	OutIndices  uintptr          // offset 176
-	GroupSums   uintptr          // offset 184
-	GroupCounts uintptr          // offset 192
-	MaxGroups   uint64           // offset 200
-	Spill       uintptr          // offset 208
-	NullFlagPtr uintptr          // offset 216 (optional [MaxOps]uint64? unused when bitmask)
-	ColHasNull  uint64           // offset 224 (bit c = 1 iff ColNulls[c] != 0)
-	HasMin      uint64           // offset 232 (1 iff OutMin/OutMax initialized)
-	GroupMins   uintptr          // offset 240
-	GroupMaxs   uintptr          // offset 248
-	BitsetPtr   uintptr          // offset 256 (read-only semi-join bitmap)
-	BitsetBits  uint64           // offset 264 (bounds limit in bits)
-	F64Cols     [MaxCols]uintptr // offset 272 (64 B)
+	RowCount      uint64           // offset 0
+	RowBase       uint64           // offset 8
+	Cols          [MaxCols]uintptr // offset 16 (64 B)
+	ColNulls      [MaxCols]uintptr // offset 80 (64 B)
+	OutCount      uint64           // offset 144
+	OutSum        int64            // offset 152
+	OutMin        int64            // offset 160
+	OutMax        int64            // offset 168
+	OutIndices    uintptr          // offset 176
+	GroupSums     uintptr          // offset 184
+	GroupCounts   uintptr          // offset 192
+	MaxGroups     uint64           // offset 200
+	Spill         uintptr          // offset 208
+	NullFlagPtr   uintptr          // offset 216 (optional [MaxOps]uint64? unused when bitmask)
+	ColHasNull    uint64           // offset 224 (bit c = 1 iff ColNulls[c] != 0)
+	HasMin        uint64           // offset 232 (1 iff OutMin/OutMax initialized)
+	GroupMins     uintptr          // offset 240
+	GroupMaxs     uintptr          // offset 248
+	BitsetPtr     uintptr          // offset 256 (read-only semi-join bitmap)
+	BitsetBits    uint64           // offset 264 (bounds limit in bits)
+	F64Cols       [MaxCols]uintptr // offset 272 (64 B)
+	HashKeysPtr   uintptr          // offset 336 (SinkHashGroupSum)
+	HashSumsPtr   uintptr          // offset 344 (SinkHashGroupSum)
+	HashCountsPtr uintptr          // offset 352 (SinkHashGroupSum)
+	HashCap       uint64           // offset 360 (power of 2)
+	HashOverflow  uint64           // offset 368 (1 if table full)
 }
 
 const (
-	offRowCount    = 0
-	offRowBase     = 8
-	offCols        = 16
-	offColNulls    = 80
-	offOutCount    = 144
-	offOutSum      = 152
-	offOutMin      = 160
-	offOutMax      = 168
-	offOutIndices  = 176
-	offGroupSums   = 184
-	offGroupCounts = 192
-	offMaxGroups   = 200
-	offSpill       = 208
-	offColHasNull  = 224
-	offHasMin      = 232
-	offGroupMins   = 240
-	offGroupMaxs   = 248
-	offBitsetPtr   = 256
-	offBitsetBits  = 264
-	offF64Cols     = 272
-	batchArgsSize  = 336
+	offRowCount      = 0
+	offRowBase       = 8
+	offCols          = 16
+	offColNulls      = 80
+	offOutCount      = 144
+	offOutSum        = 152
+	offOutMin        = 160
+	offOutMax        = 168
+	offOutIndices    = 176
+	offGroupSums     = 184
+	offGroupCounts   = 192
+	offMaxGroups     = 200
+	offSpill         = 208
+	offColHasNull    = 224
+	offHasMin        = 232
+	offGroupMins     = 240
+	offGroupMaxs     = 248
+	offBitsetPtr     = 256
+	offBitsetBits    = 264
+	offF64Cols       = 272
+	offHashKeysPtr   = 336
+	offHashSumsPtr   = 344
+	offHashCountsPtr = 352
+	offHashCap       = 360
+	offHashOverflow  = 368
+	batchArgsSize    = 376
 )
 
 // Fingerprint returns a canonical 64-bit xxHash64 digest of the IR program.
@@ -305,6 +323,14 @@ func CheckBounds(p *Program, in *EvalInput) error {
 			len(in.GroupMins) < p.MaxGroups || len(in.GroupMaxs) < p.MaxGroups {
 			return ErrBounds
 		}
+	case SinkHashGroupSum:
+		hc := len(in.HashKeys)
+		if hc == 0 || (hc&(hc-1)) != 0 ||
+			len(in.HashSums) < hc || len(in.HashCounts) < hc ||
+			p.GroupCol < 0 || p.GroupCol >= p.NumCols ||
+			len(in.Cols[p.GroupCol]) < in.RowCount {
+			return ErrBounds
+		}
 	}
 	return nil
 }
@@ -343,4 +369,22 @@ func F64ColRef(col uint8) Node {
 // F64Const returns a float64 literal node storing IEEE-754 bits in Imm.
 func F64Const(v float64) Node {
 	return Node{Op: OpF64Const, Imm: int64(math.Float64bits(v)), A: -1, B: -1, C: -1}
+}
+
+// HashMix64 computes the canonical bijective SplitMix64 hash mix matching OpHashMix64.
+func HashMix64(x uint64) uint64 {
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	x ^= x >> 31
+	return x
+}
+
+// EncodePrefixBE packs up to the first 8 bytes of s into a big-endian uint64
+// (stored as int64) for exact unsigned lexicographical prefix comparison.
+func EncodePrefixBE(s string) int64 {
+	var b [8]byte
+	copy(b[:], s)
+	return int64(binary.BigEndian.Uint64(b[:]))
 }

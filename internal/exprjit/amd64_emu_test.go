@@ -14,18 +14,21 @@ import (
 // emitted by EmitAMD64 and EmitAMD64NoNull on any host architecture (including
 // darwin/arm64), enforcing register-sandbox and memory-bounds invariants.
 const (
-	emuArgsBase    uint64 = 0x1000_0000
-	emuSpillBase   uint64 = 0x2000_0000
-	emuOutBase     uint64 = 0x3000_0000
-	emuGSumBase    uint64 = 0x4000_0000
-	emuGCntBase    uint64 = 0x5000_0000
-	emuGMinBase    uint64 = 0x5100_0000
-	emuGMaxBase    uint64 = 0x5200_0000
-	emuColsBase    uint64 = 0x6000_0000
-	emuNullBase    uint64 = 0x7000_0000
-	emuBitsetBase  uint64 = 0x7800_0000
-	emuF64ColsBase uint64 = 0x8000_0000
-	emuStride      uint64 = 0x0010_0000 // 1 MiB per column slot
+	emuArgsBase     uint64 = 0x1000_0000
+	emuSpillBase    uint64 = 0x2000_0000
+	emuOutBase      uint64 = 0x3000_0000
+	emuGSumBase     uint64 = 0x4000_0000
+	emuGCntBase     uint64 = 0x5000_0000
+	emuGMinBase     uint64 = 0x5100_0000
+	emuGMaxBase     uint64 = 0x5200_0000
+	emuColsBase     uint64 = 0x6000_0000
+	emuNullBase     uint64 = 0x7000_0000
+	emuBitsetBase   uint64 = 0x7800_0000
+	emuF64ColsBase  uint64 = 0x8000_0000
+	emuHashKeysBase uint64 = 0x9000_0000
+	emuHashSumsBase uint64 = 0x9100_0000
+	emuHashCntsBase uint64 = 0x9200_0000
+	emuStride       uint64 = 0x0010_0000 // 1 MiB per column slot
 )
 
 type emuMem struct {
@@ -76,6 +79,12 @@ func (m *emuMem) readU64(addr uint64) (uint64, error) {
 			return 0, fmt.Errorf("OOB f64 col read c=%d off=%d", c, off)
 		}
 		return math.Float64bits(m.in.F64Cols[c][off/8]), nil
+	case addr >= emuHashKeysBase && addr < emuHashKeysBase+uint64(len(m.in.HashKeys))*8:
+		return uint64(m.in.HashKeys[(addr-emuHashKeysBase)/8]), nil
+	case addr >= emuHashSumsBase && addr < emuHashSumsBase+uint64(len(m.in.HashSums))*8:
+		return uint64(m.in.HashSums[(addr-emuHashSumsBase)/8]), nil
+	case addr >= emuHashCntsBase && addr < emuHashCntsBase+uint64(len(m.in.HashCounts))*8:
+		return m.in.HashCounts[(addr-emuHashCntsBase)/8], nil
 	}
 	return 0, fmt.Errorf("OOB read64 addr=%#x", addr)
 }
@@ -99,6 +108,15 @@ func (m *emuMem) writeU64(addr, val uint64) error {
 		return nil
 	case addr >= emuGMaxBase && addr < emuGMaxBase+uint64(len(m.in.GroupMaxs))*8:
 		m.in.GroupMaxs[(addr-emuGMaxBase)/8] = int64(val)
+		return nil
+	case addr >= emuHashKeysBase && addr < emuHashKeysBase+uint64(len(m.in.HashKeys))*8:
+		m.in.HashKeys[(addr-emuHashKeysBase)/8] = int64(val)
+		return nil
+	case addr >= emuHashSumsBase && addr < emuHashSumsBase+uint64(len(m.in.HashSums))*8:
+		m.in.HashSums[(addr-emuHashSumsBase)/8] = int64(val)
+		return nil
+	case addr >= emuHashCntsBase && addr < emuHashCntsBase+uint64(len(m.in.HashCounts))*8:
+		m.in.HashCounts[(addr-emuHashCntsBase)/8] = val
 		return nil
 	}
 	return fmt.Errorf("OOB/forbidden write64 addr=%#x", addr)
@@ -161,6 +179,15 @@ func newEmuMem(p *Program, in *EvalInput, res *EvalResult) *emuMem {
 			put(offGroupMaxs, emuGMaxBase)
 		}
 	}
+	if p.Sink == SinkHashGroupSum && len(in.HashKeys) > 0 {
+		put(offHashKeysPtr, emuHashKeysBase)
+		put(offHashSumsPtr, emuHashSumsBase)
+		put(offHashCountsPtr, emuHashCntsBase)
+		put(offHashCap, uint64(len(in.HashKeys)))
+	}
+	if res.HashOverflow {
+		put(offHashOverflow, 1)
+	}
 	put(offSpill, emuSpillBase)
 	return m
 }
@@ -178,6 +205,7 @@ func (m *emuMem) syncResult(res *EvalResult) {
 		res.Max = int64(get(offOutMax))
 	}
 	res.HasMin = get(offHasMin) != 0
+	res.HashOverflow = get(offHashOverflow) != 0
 }
 
 type x64Flags struct{ zf, sf, of, cf bool }
@@ -205,6 +233,8 @@ func (fl x64Flags) eval(cond uint8) bool {
 		return fl.zf
 	case x64CondNE:
 		return !fl.zf
+	case x64CondB:
+		return fl.cf
 	case x64CondAE:
 		return !fl.cf
 	case x64CondBE:
