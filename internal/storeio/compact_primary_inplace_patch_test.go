@@ -3,8 +3,22 @@ package storeio
 import (
 	"bytes"
 	"fmt"
+	"runtime/debug"
 	"testing"
 )
+
+func compactInPlaceRaceEnabled() bool {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, s := range bi.Settings {
+		if s.Key == "-race" && s.Value == "true" {
+			return true
+		}
+	}
+	return false
+}
 
 func buildInplacePatchFixture(t testing.TB, rows int, multiShape bool) (*CompactPrimaryStripeView, []byte, [][]byte, [16]byte, *UnifiedPrimaryLeafBuilder) {
 	t.Helper()
@@ -402,4 +416,195 @@ func TestTryPatchCompactLeafInPlaceVCC1(t *testing.T) {
 		t.Fatal(err)
 	}
 	verifyStripeDecodedParity(t, patched, wantWidened, storeID, 2)
+}
+
+func TestTryPatchCompactLeafInPlaceScalarPatchFastPath(t *testing.T) {
+	const rows = 256
+	records := make([]CommonPrimaryLeafRecord, rows)
+	keys := make([][]byte, rows)
+	geos := [][2]string{{"US", "USD"}, {"DE", "EUR"}, {"JP", "JPY"}, {"GB", "GBP"}}
+	baseTS := int64(1704067200)
+	createdVals := make([]int64, rows)
+	updatedVals := make([]int64, rows)
+	scoreVals := make([]int, rows)
+	for i := range rows {
+		keys[i] = fmt.Appendf(nil, "ord:%06d", i)
+		g := geos[i%len(geos)]
+		h1 := (uint32(i)*2654435761 + 12345) >> 16
+		h2 := (uint32(i)*2246822519 + 54321) >> 22
+		h3 := (uint32(i)*3266489917 + 77777) >> 22
+		createdVals[i] = baseTS + int64(h1%50000)
+		updatedVals[i] = createdVals[i] + int64(h2%60)
+		scoreVals[i] = int(h3 % 1000)
+		doc := fmt.Appendf(nil,
+			`{"country":"%s","created_at":%d,"currency":"%s","score":%d,"updated_at":%d}`,
+			g[0], createdVals[i], g[1], scoreVals[i], updatedVals[i],
+		)
+		records[i] = CommonPrimaryLeafRecord{
+			Key:   keys[i],
+			Value: CommonPrimaryLeafValue{Inline: doc},
+			Slot:  uint8(i % CommonPrimaryLeafWideSlots),
+		}
+	}
+	storeID := [16]byte{5, 4, 3, 2, 1, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1}
+	builder := NewUnifiedPrimaryLeafBuilder()
+	const extent = 65536
+	page, err := EncodeCompactPrimaryStripe(
+		make([]byte, extent),
+		CommonPrimaryLeafHeader{StoreID: storeID, Generation: 1, Bucket: 0, PageSize: extent},
+		records, builder,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logicalID, _ := CommonPrimaryLeafLogicalID(0)
+	view, err := OpenCompactPrimaryStripe(
+		page, storeID, 0,
+		PageRef{Offset: 4096, Length: extent, LogicalID: logicalID, Generation: 1, Kind: PagePrimaryLeaf},
+		1, unifiedTestBounds(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr := CommonPrimaryLeafHeader{StoreID: storeID, Generation: 2, Bucket: 0}
+	dstFast := make([]byte, extent)
+	dstSlow := make([]byte, extent)
+
+	repsFast := make([]CommonPrimaryUnifiedReplacement, 0, rows)
+	repsSlow := make([]CommonPrimaryUnifiedReplacement, 0, rows)
+	var canonBuf [512]byte
+	var spanBuf [64]UnifiedTokenSpan
+	var scratch []byte
+	for i := 0; i < rows; i += 2 {
+		g := geos[i%len(geos)]
+		newScore := scoreVals[i]
+		if i%4 == 0 {
+			newScore = (scoreVals[i] + 7) % 1000
+		}
+		doc := fmt.Appendf(nil,
+			`{"country":"%s","created_at":%d,"currency":"%s","score":%d,"updated_at":%d}`,
+			g[0], createdVals[i], g[1], newScore, updatedVals[i],
+		)
+		canon, idx, ok := AppendFastCanonicalASCIISpans(canonBuf[:0], doc, spanBuf[:0], 0)
+		if !ok {
+			t.Fatalf("row %d canonicalize failed", i)
+		}
+		owned := append([]byte(nil), canon...)
+		patch, nextScratch, resolved, err := view.PatchStableCanonicalReplacementScalarPatch(
+			keys[i], uint8(i), idx, scratch,
+		)
+		scratch = nextScratch
+		if err != nil || !resolved || !patch.valid() {
+			t.Fatalf("row %d scalar patch: resolved=%v valid=%v err=%v", i, resolved, patch.valid(), err)
+		}
+		repsFast = append(repsFast, CommonPrimaryUnifiedReplacement{Key: keys[i], Value: owned, ScalarPatch: patch, Slot: uint8(i)})
+		repsSlow = append(repsSlow, CommonPrimaryUnifiedReplacement{Key: keys[i], Value: owned, Slot: uint8(i)})
+	}
+
+	gotPage, gotRows, okF, errF := TryPatchCompactLeafInPlaceReplacements(dstFast, hdr, &view, repsFast, builder)
+	wantPage, wantRows, okS, errS := TryPatchCompactLeafInPlaceReplacements(dstSlow, hdr, &view, repsSlow, builder)
+	if errF != nil || errS != nil || !okF || !okS || gotRows != wantRows {
+		t.Fatalf("fast=(%d,%v,%v) slow=(%d,%v,%v)", gotRows, okF, errF, wantRows, okS, errS)
+	}
+	if !bytes.Equal(gotPage, wantPage) {
+		t.Fatal("ScalarPatch fast path produced different sealed page bytes than slow path")
+	}
+
+	// Ref-hole mutation certified by ScalarPatch must still fail closed.
+	badDoc := fmt.Appendf(nil,
+		`{"country":"%s","created_at":%d,"currency":"%s","score":%d,"updated_at":%d}`,
+		geos[0][0], createdVals[0]+1, geos[0][1], scoreVals[0], updatedVals[0],
+	)
+	canon, idx, _ := AppendFastCanonicalASCIISpans(canonBuf[:0], badDoc, spanBuf[:0], 0)
+	badPatch, _, _, _ := view.PatchStableCanonicalReplacementScalarPatch(keys[0], 0, idx, scratch)
+	if badPatch.valid() {
+		badRep := []CommonPrimaryUnifiedReplacement{{Key: keys[0], Value: canon, ScalarPatch: badPatch, Slot: 0}}
+		if _, _, ok, err := TryPatchCompactLeafInPlaceReplacements(dstFast, hdr, &view, badRep, builder); err != nil || ok {
+			t.Fatalf("expected ref-hole ScalarPatch mutation to fail closed, got ok=%v err=%v", ok, err)
+		}
+	}
+
+	// Warm 0 B/op, 0 allocs/op gate on ScalarPatch fast path (non-race: -race instruments sync.Pool).
+	if !compactInPlaceRaceEnabled() {
+		if allocs := testing.AllocsPerRun(50, func() {
+			_, _, ok, err := TryPatchCompactLeafInPlaceReplacements(dstFast, hdr, &view, repsFast, builder)
+			if err != nil || !ok {
+				t.Fatalf("warm fast patch failed: ok=%v err=%v", ok, err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("ScalarPatch inplace patch warm allocs=%.2f, want 0", allocs)
+		}
+	}
+}
+
+func BenchmarkTryPatchCompactLeafInPlaceScalarPatch(b *testing.B) {
+	const rows = 2048
+	records := make([]CommonPrimaryLeafRecord, rows)
+	keys := make([][]byte, rows)
+	for i := range rows {
+		keys[i] = fmt.Appendf(nil, "doc-%06d", i)
+		score := int(((uint32(i)*3266489917 + 77777) >> 22) % 1000)
+		doc := fmt.Appendf(nil, `{"active":true,"country":"PT","id":%d,"note":"benchmark payload","score":%d}`, i, score)
+		records[i] = CommonPrimaryLeafRecord{Key: keys[i], Value: CommonPrimaryLeafValue{Inline: doc}}
+	}
+	storeID := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	builder := NewUnifiedPrimaryLeafBuilder()
+	const extent = 65536
+	page, err := EncodeCompactPrimaryStripe(
+		make([]byte, extent),
+		CommonPrimaryLeafHeader{StoreID: storeID, Generation: 1, Bucket: 0, PageSize: extent},
+		records, builder,
+	)
+	if err != nil {
+		b.Fatal(err)
+	}
+	logicalID, _ := CommonPrimaryLeafLogicalID(0)
+	view, err := OpenCompactPrimaryStripe(
+		page, storeID, 0,
+		PageRef{Offset: 4096, Length: extent, LogicalID: logicalID, Generation: 1, Kind: PagePrimaryLeaf},
+		1, unifiedTestBounds(),
+	)
+	if err != nil {
+		b.Fatal(err)
+	}
+	repsFast := make([]CommonPrimaryUnifiedReplacement, 0, rows)
+	repsSlow := make([]CommonPrimaryUnifiedReplacement, 0, rows)
+	var canonBuf [512]byte
+	var spanBuf [64]UnifiedTokenSpan
+	var scratch []byte
+	for i := range rows {
+		score := int((((uint32(i)*3266489917 + 77777) >> 22) + 7) % 1000)
+		doc := fmt.Appendf(nil, `{"active":true,"country":"PT","id":%d,"note":"benchmark payload","score":%d}`, i, score)
+		canon, idx, ok := AppendFastCanonicalASCIISpans(canonBuf[:0], doc, spanBuf[:0], 0)
+		if !ok {
+			b.Fatal("canonicalize failed")
+		}
+		owned := append([]byte(nil), canon...)
+		patch, nextScratch, resolved, err := view.PatchStableCanonicalReplacementScalarPatch(keys[i], 0, idx, scratch)
+		scratch = nextScratch
+		if err != nil || !resolved || !patch.valid() {
+			b.Fatalf("scalar patch failed at %d", i)
+		}
+		repsFast = append(repsFast, CommonPrimaryUnifiedReplacement{Key: keys[i], Value: owned, ScalarPatch: patch})
+		repsSlow = append(repsSlow, CommonPrimaryUnifiedReplacement{Key: keys[i], Value: owned})
+	}
+	hdr := CommonPrimaryLeafHeader{StoreID: storeID, Generation: 2, Bucket: 0}
+	dst := make([]byte, extent)
+
+	b.Run("no_patch_reparse", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			if _, _, ok, err := TryPatchCompactLeafInPlaceReplacements(dst, hdr, &view, repsSlow, builder); err != nil || !ok {
+				b.Fatalf("ok=%v err=%v", ok, err)
+			}
+		}
+	})
+	b.Run("scalar_patch_cached_shape", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			if _, _, ok, err := TryPatchCompactLeafInPlaceReplacements(dst, hdr, &view, repsFast, builder); err != nil || !ok {
+				b.Fatalf("ok=%v err=%v", ok, err)
+			}
+		}
+	})
 }
