@@ -89,7 +89,7 @@ func TestLiveCWPTDispatchZeroAllocs(t *testing.T) {
 	run := func() error {
 		sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
 		sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
-		rows, handled, err := sink.TryStreamRaw(&snap, pf, nil, nil, false, -1, nil)
+		rows, handled, err := sink.TryStreamRaw(&snap, pf, nil, nil, false, -1, -1, nil)
 		if err != nil || !handled || rows != n {
 			return fmt.Errorf("TryStreamRaw: rows=%d handled=%v err=%v", rows, handled, err)
 		}
@@ -122,7 +122,7 @@ func TestLiveCWPTDispatchZeroAllocs(t *testing.T) {
 	// Verify rowLimit overflow cleanly declines so VisitColumnBlocks emits ResultBudgetError.
 	sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
 	sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
-	if _, handled, err := sink.TryStreamRaw(&snap, pf, nil, nil, false, 10, nil); err != nil || handled || sink.started {
+	if _, handled, err := sink.TryStreamRaw(&snap, pf, nil, nil, false, -1, 10, nil); err != nil || handled || sink.started {
 		t.Fatalf("expected clean decline on rowLimit: handled=%v started=%v err=%v", handled, sink.started, err)
 	}
 
@@ -131,14 +131,14 @@ func TestLiveCWPTDispatchZeroAllocs(t *testing.T) {
 	cf.Cancel()
 	sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
 	sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
-	if _, handled, err := sink.TryStreamRaw(&snap, pf, nil, nil, false, -1, &cf); err != nil || handled || sink.started {
+	if _, handled, err := sink.TryStreamRaw(&snap, pf, nil, nil, false, -1, -1, &cf); err != nil || handled || sink.started {
 		t.Fatalf("expected clean decline on cancel: handled=%v started=%v err=%v", handled, sink.started, err)
 	}
 
 	// Verify bounded range cleanly declines so boundary leaves are filtered exactly.
 	sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
 	sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
-	if _, handled, err := sink.TryStreamRaw(&snap, pf, []byte("z"), nil, false, -1, nil); err != nil || handled || sink.started {
+	if _, handled, err := sink.TryStreamRaw(&snap, pf, []byte("z"), nil, false, -1, -1, nil); err != nil || handled || sink.started {
 		t.Fatalf("expected clean decline on bounded range: handled=%v started=%v err=%v", handled, sink.started, err)
 	}
 
@@ -151,7 +151,7 @@ func TestLiveCWPTDispatchZeroAllocs(t *testing.T) {
 	defer emptySnap.Close()
 	sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
 	sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
-	rows, handled, err := sink.TryStreamRaw(&emptySnap, pf, nil, nil, false, -1, nil)
+	rows, handled, err := sink.TryStreamRaw(&emptySnap, pf, nil, nil, false, -1, -1, nil)
 	if err != nil || rows != 0 {
 		t.Fatalf("empty table: rows=%d handled=%v err=%v", rows, handled, err)
 	}
@@ -172,10 +172,35 @@ func TestLiveCWPTDispatchZeroAllocs(t *testing.T) {
 		t.Fatal("expected sink.started=false when empty table declined")
 	}
 
+	// Verify SQL LIMIT early-stop emits exact row count (cross-leaf partial takeRows).
+	sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
+	sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
+	limRows, limHandled, err := sink.TryStreamRaw(&snap, pf, nil, nil, false, 150, -1, nil)
+	if err != nil || !limHandled || limRows != 150 {
+		t.Fatalf("LIMIT 150: rows=%d handled=%v err=%v", limRows, limHandled, err)
+	}
+	limOut, err := finishSQLRead(sink.cwptOut, sink.cwptRows, nil, names, MaxReplicatedSQLResultBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws.Reset()
+	ws.RawColwire = true
+	if _, err := DecodeReplicatedSQLResponseInto(limOut, &ws); err != nil {
+		t.Fatalf("decode LIMIT 150: %v", err)
+	}
+	if !ws.RawIsCWPT || ws.RawRows != 150 {
+		t.Fatalf("LIMIT 150 decoded: isCWPT=%v rows=%d, want true/150", ws.RawIsCWPT, ws.RawRows)
+	}
+	// Verify LIMIT 0 emits clean empty frame.
+	sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
+	sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
+	if zRows, zHandled, err := sink.TryStreamRaw(&snap, pf, nil, nil, false, 0, -1, nil); err != nil || !zHandled || zRows != 0 {
+		t.Fatalf("LIMIT 0: rows=%d handled=%v err=%v", zRows, zHandled, err)
+	}
 	// Verify encoded CWPT frame passes strict DecodeReplicatedSQLResponseInto round-trip.
 	sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
 	sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
-	if rows, handled, err := sink.TryStreamRaw(&snap, pf, nil, nil, false, -1, nil); err != nil || !handled || rows != n {
+	if rows, handled, err := sink.TryStreamRaw(&snap, pf, nil, nil, false, -1, -1, nil); err != nil || !handled || rows != n {
 		t.Fatalf("TryStreamRaw: rows=%d handled=%v err=%v", rows, handled, err)
 	}
 	out, err := finishSQLRead(sink.cwptOut, sink.cwptRows, nil, names, MaxReplicatedSQLResultBytes)
@@ -228,7 +253,7 @@ func BenchmarkLiveCWPTDispatch(b *testing.B) {
 		for b.Loop() {
 			sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
 			sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
-			rows, handled, err := sink.TryStreamRaw(&snap, pf, nil, nil, false, -1, nil)
+			rows, handled, err := sink.TryStreamRaw(&snap, pf, nil, nil, false, -1, -1, nil)
 			if err != nil || !handled || rows != n {
 				b.Fatalf("TryStreamRaw: rows=%d handled=%v err=%v", rows, handled, err)
 			}

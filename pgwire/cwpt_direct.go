@@ -48,6 +48,8 @@ const (
 	cwptOpStructDirectText
 	cwptOpStructDirectJSON
 	cwptOpStructDirectJSONBBin
+	cwptOpRawJSONBBin
+	cwptOpRawDictSlow
 )
 
 type cwptSpan struct {
@@ -444,6 +446,22 @@ func (w *CWPTDataRowWriter) preparePlans(
 			}
 			if err := p.prepareStructural(raw); err != nil {
 				return err
+			}
+		case storeio.RawStreamAlphabet:
+			buf, ends, ok := raw.DecodeAlphabetAll(p.fsstBuf, p.fsstEnds)
+			if !ok {
+				return colwire.ErrCorrupt
+			}
+			p.fsstBuf = buf
+			p.fsstEnds = ends
+			switch p.op {
+			case opJSON:
+				// DecodeAlphabetAll emits exact canonical JSON spellings verbatim.
+				p.emit = cwptOpFSSTText
+			case opJSONBBinary:
+				p.emit = cwptOpRawJSONBBin
+			default:
+				p.emit = cwptOpRawDictSlow
 			}
 		default:
 			return colwire.ErrCorrupt
@@ -984,6 +1002,42 @@ func emitPlanCell(dst []byte, p *cwptColPlan, row int) ([]byte, error) {
 
 	case cwptOpStructDirectJSONBBin:
 		return appendStructuralDirect(dst, p.st, row, true, true)
+
+	case cwptOpRawJSONBBin:
+		var start uint32
+		if row > 0 {
+			start = p.fsstEnds[row-1]
+		}
+		val := p.fsstBuf[start:p.fsstEnds[row]]
+		dst = appendUint32(dst, uint32(len(val)+1))
+		dst = append(dst, 1)
+		return append(dst, val...), nil
+
+	case cwptOpRawDictSlow:
+		var start uint32
+		if row > 0 {
+			start = p.fsstEnds[row-1]
+		}
+		val := p.fsstBuf[start:p.fsstEnds[row]]
+		if len(val) == 4 && string(val) == "null" {
+			return append(dst, 0xff, 0xff, 0xff, 0xff), nil
+		}
+		text := val
+		if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
+			text = val[1 : len(val)-1]
+			for _, c := range text {
+				if c == '\\' {
+					var ok bool
+					text, ok = appendUnescapedJSONString(p.dictBuf[:0], text)
+					if !ok {
+						return dst, colwire.ErrCorrupt
+					}
+					p.dictBuf = text
+					break
+				}
+			}
+		}
+		return emitDictSlow(dst, val, text, p.op)
 
 	default:
 		return dst, colwire.ErrCorrupt

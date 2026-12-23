@@ -33,6 +33,9 @@ const (
 	// RawStreamRankAffine carries a bare-integer compactStreamRankAffine stream
 	// from a single-shape leaf (where shape ordinal == leaf rank).
 	RawStreamRankAffine
+	// RawStreamAlphabet carries a compactStreamAlphabet fixed-alphabet string
+	// stream (e.g. uniform TIMESTAMPTZ/TIMESTAMP text, fixed-format codes).
+	RawStreamAlphabet
 )
 
 // ErrRawStreamInvalid reports a corrupt, truncated, or unsupported raw column
@@ -142,6 +145,10 @@ func OpenRawColumnStreamInto(dst *RawStreamView, kind RawStreamKind, subKind uin
 		}
 	case RawStreamRankAffine:
 		if v.kind != compactStreamRankAffine || subKind != 0 || !v.rankAffineIsNumber() || len(v.data) != 18 {
+			return ErrRawStreamInvalid
+		}
+	case RawStreamAlphabet:
+		if v.kind != compactStreamAlphabet || subKind != 0 {
 			return ErrRawStreamInvalid
 		}
 	default:
@@ -336,6 +343,8 @@ func rawStreamClassify(v *compactStreamView) (RawStreamKind, uint8, bool) {
 			return RawStreamNone, 0, false
 		}
 		return RawStreamRankAffine, 0, true
+	case compactStreamAlphabet:
+		return RawStreamAlphabet, 0, true
 	default:
 		return RawStreamNone, 0, false
 	}
@@ -646,6 +655,35 @@ func (r *RawStreamView) DecodeFSSTAll(dst []byte, ends []uint32) ([]byte, []uint
 		}
 	default:
 		return dst[:0], ends[:0], false
+	}
+	return dst, ends, true
+}
+
+// DecodeAlphabetAll sequentially decodes every row of a RawStreamAlphabet
+// column into dst as exact canonical JSON spellings and writes cumulative end
+// offsets into ends (O(rows), zero heap allocations warm).
+func (r *RawStreamView) DecodeAlphabetAll(dst []byte, ends []uint32) ([]byte, []uint32, bool) {
+	if r == nil || r.kind != RawStreamAlphabet {
+		return dst[:0], ends[:0], false
+	}
+	n := r.rows
+	if cap(ends) < n {
+		ends = make([]uint32, n)
+	} else {
+		ends = ends[:n]
+	}
+	dst = dst[:0]
+	if n == 0 {
+		return dst, ends, true
+	}
+	state := compactStreamSequentialState{next: -1}
+	for i := range n {
+		var ok bool
+		dst, ok = state.appendAlphabet(dst, &r.view, i)
+		if !ok {
+			return dst[:0], ends[:0], false
+		}
+		ends[i] = uint32(len(dst))
 	}
 	return dst, ends, true
 }

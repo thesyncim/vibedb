@@ -237,30 +237,60 @@ func TestLiveRF3CWPTTunnelSelectParity(t *testing.T) {
 			t.Fatalf("%q: expected fallback (IsCWPT=false), got IsCWPT=true", query)
 		}
 	}
-	cwptSelect := "SELECT id, tenant, status, uid, ip, url, price, note FROM orders"
 	fullSelect := "SELECT id, ts, tenant, status, uid, ip, url, price, note FROM orders"
-	checkCWPTFlag(cwptSelect, true)
-	checkCWPTFlag("SELECT id, tenant, price FROM orders", true)
-	checkCWPTFlag("SELECT id, id, tenant FROM orders", false)
-	checkCWPTFlag("SELECT id, tenant FROM orders LIMIT 10", false)
-	checkCWPTFlag("SELECT id, tenant FROM orders WHERE id >= 0", false)
-	// Confirm TIMESTAMPTZ fallback returns exact rows cleanly when leaf encoding declines CWPT.
-	if tsRows, _, _ := pgWireExecWithFormats(t, ln.Addr().String(), fullSelect, []int16{0}); len(tsRows) != n {
-		t.Fatalf("fullSelect with ts returned %d rows, want %d", len(tsRows), n)
+	checkCWPTFlagExact := func(query string, wantCWPT bool, wantRows int) {
+		t.Helper()
+		var raw shardservice.RawColwireTarget
+		direct := &shardservice.DirectSQLTarget{RawColwire: &raw}
+		reply, err := c.replicated.QuerySQLDirect(ctx, route, &shardservice.ShardRequest{
+			Authority:            c.userAuth,
+			Distribution:         route.Distribution,
+			Shard:                route.Shard,
+			AllocationGeneration: distribution.ShardAllocationGeneration(route.AllocationGeneration),
+			RoutingVersion:       distribution.RoutingVersion(route.Command.RoutingVersion),
+			OwnershipEpoch:       distribution.OwnershipEpoch(route.Command.OwnershipEpoch),
+			SQL:                  query,
+			ReadPolicy:           shardservice.ReadStrong,
+			ExecutionMode:        shardservice.ExecutionReadOnly,
+			MaxResultBytes:       shardservice.MaxReplicatedSQLResultBytes,
+		}, direct)
+		if err != nil {
+			t.Fatalf("QuerySQLDirect(%q): %v", query, err)
+		}
+		if reply == nil {
+			t.Fatalf("nil reply for %q", query)
+		}
+		if wantCWPT && (!raw.Populated || !raw.IsCWPT || raw.RowCount != wantRows) {
+			t.Fatalf("%q: expected CWPT with %d rows, got populated=%v isCWPT=%v rows=%d", query, wantRows, raw.Populated, raw.IsCWPT, raw.RowCount)
+		}
+		if !wantCWPT && raw.IsCWPT {
+			t.Fatalf("%q: expected fallback (IsCWPT=false), got IsCWPT=true", query)
+		}
+	}
+	// ALL 9/9 columns including TIMESTAMPTZ stream live over CWPT!
+	checkCWPTFlagExact(fullSelect, true, n)
+	checkCWPTFlagExact("SELECT id, ts, tenant, price FROM orders", true, n)
+	checkCWPTFlagExact("SELECT id, ts, tenant FROM orders LIMIT 10", true, 10)
+	checkCWPTFlagExact("SELECT id, ts, tenant, status, uid, ip, url, price, note FROM orders LIMIT 150", true, 150)
+	checkCWPTFlagExact("SELECT id, id, tenant FROM orders", false, n)
+	checkCWPTFlagExact("SELECT id, tenant FROM orders WHERE id >= 0", false, n)
+	// LIMIT 0 returns 0 rows cleanly.
+	if zRows, _, _ := pgWireExecWithFormats(t, ln.Addr().String(), fullSelect+" LIMIT 0", []int16{0}); len(zRows) != 0 {
+		t.Fatalf("LIMIT 0 got %d rows, want 0", len(zRows))
 	}
 
-	// Compare live CWPT path against ORDER BY (forces non-CWPT execution) across text, binary, and mixed formats.
-	refQuery := cwptSelect + " ORDER BY id"
+	// Compare live 9/9 CWPT path (incl. TIMESTAMPTZ) against ORDER BY (non-CWPT) across text, binary, and mixed formats.
+	refQuery := fullSelect + " ORDER BY id"
 	for _, tc := range []struct {
 		name string
 		fmts []int16
 	}{
 		{"text", []int16{0}},
 		{"binary", []int16{1}},
-		{"mixed", []int16{1, 0, 0, 1, 1, 0, 0, 1}},
+		{"mixed", []int16{1, 0, 0, 1, 1, 0, 0, 1, 0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			gotRows, gotNulls, gotOIDs := pgWireExecWithFormats(t, ln.Addr().String(), cwptSelect, tc.fmts)
+			gotRows, gotNulls, gotOIDs := pgWireExecWithFormats(t, ln.Addr().String(), fullSelect, tc.fmts)
 			refRows, refNulls, refOIDs := pgWireExecWithFormats(t, ln.Addr().String(), refQuery, tc.fmts)
 			if len(gotRows) != n || len(refRows) != n {
 				t.Fatalf("row count got=%d ref=%d want=%d", len(gotRows), len(refRows), n)
@@ -278,15 +308,43 @@ func TestLiveRF3CWPTTunnelSelectParity(t *testing.T) {
 			}
 		})
 	}
+	// Verify LIMIT 150 cross-leaf partial frame parity (text & binary).
+	for _, tc := range []struct {
+		name string
+		fmts []int16
+	}{
+		{"limit150_text", []int16{0}},
+		{"limit150_binary", []int16{1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotRows, gotNulls, _ := pgWireExecWithFormats(t, ln.Addr().String(), fullSelect+" LIMIT 150", tc.fmts)
+			refRows, refNulls, _ := pgWireExecWithFormats(t, ln.Addr().String(), fullSelect+" ORDER BY id LIMIT 150", tc.fmts)
+			if len(gotRows) != 150 || len(refRows) != 150 {
+				t.Fatalf("row count got=%d ref=%d want=150", len(gotRows), len(refRows))
+			}
+			for r := range 150 {
+				for col := range gotRows[r] {
+					if gotNulls[r][col] != refNulls[r][col] || !bytes.Equal(gotRows[r][col], refRows[r][col]) {
+						t.Fatalf("limit150 row %d col %d mismatch: got=(null=%v %q) ref=(null=%v %q)",
+							r, col, gotNulls[r][col], gotRows[r][col], refNulls[r][col], refRows[r][col])
+					}
+				}
+			}
+		})
+	}
 
-	// Measure live RF3 mTLS QuerySQLDirect A/B: CWPT vs RawColwire (#1262, bounded range).
+	// Measure live RF3 mTLS QuerySQLDirect A/B: 9/9 CWPT (incl. TIMESTAMPTZ) vs RawColwire (#1262) + LIMIT 10.
+	_ = checkCWPTFlag
 	for _, tc := range []struct {
 		name string
 		sql  string
 		want bool
+		rows int
 	}{
-		{"LiveRF3_CWPT_1024x8", cwptSelect, true},
-		{"LiveRF3_RawColwire1262_1024x8", cwptSelect + " WHERE id >= 0", false},
+		{"LiveRF3_CWPT_9of9_1024x9", fullSelect, true, n},
+		{"LiveRF3_RawColwire1262_1024x9", fullSelect + " WHERE id >= 0", false, n},
+		{"LiveRF3_CWPT_LIMIT10", fullSelect + " LIMIT 10", true, 10},
+		{"LiveRF3_OrderBy_LIMIT10", fullSelect + " ORDER BY id LIMIT 10", false, 10},
 	} {
 		var raw shardservice.RawColwireTarget
 		direct := &shardservice.DirectSQLTarget{RawColwire: &raw}
@@ -322,9 +380,9 @@ func TestLiveRF3CWPTTunnelSelectParity(t *testing.T) {
 		t.Logf("%s: %.2f ms/op  %.0f ns/row  %d wireB (%.2f wireB/row)",
 			tc.name,
 			float64(elapsed.Microseconds())/float64(iters*1000),
-			float64(elapsed.Nanoseconds())/float64(iters*n),
+			float64(elapsed.Nanoseconds())/float64(iters*tc.rows),
 			len(raw.Buf),
-			float64(len(raw.Buf))/float64(n))
+			float64(len(raw.Buf))/float64(tc.rows))
 	}
 
 	// Dirty-txn fallback must see uncommitted writes.
