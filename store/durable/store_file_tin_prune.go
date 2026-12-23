@@ -150,14 +150,15 @@ func (b *TinBuild) hasPostings() bool {
 
 // enter holds the snapshot's pin for one call: ErrIndexNotFound for a build
 // with no postings, ErrClosed once its snapshot closed.
-func (b *TinBuild) enter() error {
+func (b *TinBuild) enter() (uint32, error) {
 	if !b.hasPostings() {
-		return store.ErrIndexNotFound
+		return 0, store.ErrIndexNotFound
 	}
-	if !b.pin.enter() {
-		return ErrClosed
+	stripe, ok := b.pin.enterStripe()
+	if !ok {
+		return 0, ErrClosed
 	}
-	return nil
+	return stripe, nil
 }
 
 // Streams reports whether the build serves from disk-backed postings (a
@@ -177,10 +178,11 @@ func (b *TinBuild) ParseTINQL(input string) (tin.Query, error) {
 // an optional in-memory staged overlay index (used for uncommitted transaction
 // writes).
 func (b *TinBuild) ParseTINQLWithOverlay(input string, extra *tin.Index) (tin.Query, error) {
-	if err := b.enter(); err != nil {
+	stripe, err := b.enter()
+	if err != nil {
 		return tin.Query{}, err
 	}
-	defer b.pin.release()
+	defer b.pin.releaseStripe(stripe)
 	switch {
 	case b.layered != nil:
 		return b.layered.ParseTINQLWithOverlay(input, extra)
@@ -194,10 +196,11 @@ func (b *TinBuild) ParseTINQLWithOverlay(input string, extra *tin.Index) (tin.Qu
 // pooled one) stages streaming reads; a corrupt sidecar block fails the
 // call closed.
 func (b *TinBuild) Match(q tin.Query, scratch *tin.SealedReadScratch, out []tin.DocID) ([]tin.DocID, error) {
-	if err := b.enter(); err != nil {
+	stripe, err := b.enter()
+	if err != nil {
 		return out, err
 	}
-	defer b.pin.release()
+	defer b.pin.releaseStripe(stripe)
 	switch {
 	case b.layered != nil:
 		return b.layered.Match(q, scratch, out)
@@ -210,10 +213,11 @@ func (b *TinBuild) Match(q tin.Query, scratch *tin.SealedReadScratch, out []tin.
 // RefreshScoreStats pins q's SCORE() statistics into st (allocated when
 // nil) for per-row tin.ScoreSingle.
 func (b *TinBuild) RefreshScoreStats(q tin.Query, st *tin.ScoreStats, scratch *tin.SealedReadScratch) (*tin.ScoreStats, error) {
-	if err := b.enter(); err != nil {
+	stripe, err := b.enter()
+	if err != nil {
 		return st, err
 	}
-	defer b.pin.release()
+	defer b.pin.releaseStripe(stripe)
 	switch {
 	case b.layered != nil:
 		return b.layered.RefreshScoreStats(q, st, scratch)
@@ -225,10 +229,11 @@ func (b *TinBuild) RefreshScoreStats(q tin.Query, st *tin.ScoreStats, scratch *t
 
 // Score appends q's BM25 ranking, truncated to topK when topK > 0.
 func (b *TinBuild) Score(q tin.Query, topK int, scratch *tin.SealedReadScratch, out []tin.Scored) ([]tin.Scored, error) {
-	if err := b.enter(); err != nil {
+	stripe, err := b.enter()
+	if err != nil {
 		return out, err
 	}
-	defer b.pin.release()
+	defer b.pin.releaseStripe(stripe)
 	switch {
 	case b.layered != nil:
 		res, _, err := b.layered.Score(q, topK, scratch, out)
@@ -263,10 +268,11 @@ func (s *Snapshot) TinBuildForPath(path string) (*TinBuild, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !pin.enter() {
+	stripe, ok := pin.enterStripe()
+	if !ok {
 		return nil, ErrClosed
 	}
-	defer pin.release()
+	defer pin.releaseStripe(stripe)
 	if x := s.exclusiveTin; x != nil && x.handle.pin == nil {
 		return pin.build.handleInto(name, pin, &x.handle)
 	}
