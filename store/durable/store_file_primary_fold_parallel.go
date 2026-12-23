@@ -332,6 +332,22 @@ func (c *Table) preparePrimaryNativeFold(
 	if !allPuts || len(replacements) == 0 {
 		return
 	}
+	if image, _, ok, patchErr := storeio.TryPatchCompactLeafInPlaceReplacements(
+		context.page,
+		storeio.CommonPrimaryLeafHeader{
+			StoreID: c.storeID, Generation: generation, Bucket: pending.leafRoute.Bucket,
+		},
+		&stripe, replacements, context.builder,
+	); patchErr != nil {
+		context.err = patchErr
+		return
+	} else if ok {
+		c.primaryCompactColumnPatchAttempts.Add(1)
+		context.image = image
+		context.native = true
+		c.primaryCompactColumnPatches.Add(1)
+		return
+	}
 	image, patched, patchErr := stripe.PatchCompactPrimaryStripeReplacements(
 		context.page, generation, replacements, context.builder,
 	)
