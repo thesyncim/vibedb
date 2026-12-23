@@ -1145,16 +1145,12 @@ func (p *plan) runFileSnapshotBatched(
 		e.file.workers[worker].eval.bindMatches(e.Workspace.matchQueries)
 		e.file.workers[worker].eval.bindCorrelations(e.Workspace.correlations)
 	}
-	if inline && columns != nil && p.grouped && rangeSource == nil && skipFilter == nil {
-		if snapshot.Len() > hyperDefaultRadixThreshold {
-			if res, fastStats, handled, fastErr := p.tryRunFastIntGroups(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
-				return res, fastStats, fastErr
-			}
-		}
-		if res, fastStats, handled, fastErr := p.tryRunFileAdaptiveIntGroups(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
+	if inline && columns != nil && p.grouped && rangeSource == nil && skipFilter == nil &&
+		(e.Options.Workers <= 1 || n.memoryBytes <= 0) {
+		if res, fastStats, handled, fastErr := p.tryRunFastIntGroups(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
 			return res, fastStats, fastErr
 		}
-		if res, fastStats, handled, fastErr := p.tryRunFastIntGroups(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
+		if res, fastStats, handled, fastErr := p.tryRunFileAdaptiveIntGroups(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
 			return res, fastStats, fastErr
 		}
 	}
@@ -2064,7 +2060,8 @@ func (p *plan) tryRunFileAdaptiveIntGroups(
 	if err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
-	if st.declined || st.rowsScanned != snapshot.Len() {
+	if st.declined || st.rowsScanned != snapshot.Len() ||
+		(n.memoryBytes > 0 && int64(st.groups.BytesUsed()) > n.memoryBytes) {
 		return Result{}, ExecStats{}, false, nil
 	}
 	if err := e.Workspace.checkCanceled(); err != nil {
@@ -2089,6 +2086,11 @@ func (p *plan) tryRunFileAdaptiveIntGroups(
 	outRows := len(out)
 	if p.hasLimit && p.limit < outRows {
 		outRows = p.limit
+	}
+	if shape.hasSum && outRows > 0 {
+		if err := e.file.fastGroups.lease.reserve(&e.Workspace.aggregateBudget, int64(outRows)*aggregateAccBaseBytes); err != nil {
+			return Result{}, ExecStats{}, true, err
+		}
 	}
 	if err := prepareResult(&e.Result, p, outRows); err != nil {
 		return Result{}, ExecStats{}, true, err

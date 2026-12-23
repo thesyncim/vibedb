@@ -3,6 +3,7 @@ package query
 import (
 	"fmt"
 	"math/rand"
+	"runtime"
 	"testing"
 
 	"github.com/thesyncim/vibedb/store"
@@ -97,8 +98,10 @@ func TestLiveLateMatAggAndGroupByParity(t *testing.T) {
 			}
 			defer want.Release()
 
+			var idleCancel CancelFlag
 			var got Exec
 			got.Options.Workers = 1
+			got.Options.Cancel = &idleCancel
 			defer got.Release()
 			if err := tc.q.RunInto(&got, FromFile(snap)); err != nil {
 				t.Fatalf("file err: %v", err)
@@ -108,6 +111,7 @@ func TestLiveLateMatAggAndGroupByParity(t *testing.T) {
 			// Verify exact match when LateMat is explicitly disabled too.
 			var ref Exec
 			ref.Options.Workers = 1
+			ref.Options.Cancel = &idleCancel
 			defer ref.Release()
 			disableLateMatForBench.Store(true)
 			err := tc.q.RunInto(&ref, FromFile(snap))
@@ -118,6 +122,18 @@ func TestLiveLateMatAggAndGroupByParity(t *testing.T) {
 			assertResultsEqual(t, tc.name+"/vs_fallback", got.Result, ref.Result)
 
 			if tc.zeroAlloc {
+				// An idle non-nil CancelFlag above keeps unattached scans from
+				// triggering PromoteAndRefreshAutoSidecar's debounced background
+				// worker (whose allocations would pollute testing.AllocsPerRun).
+				// Pin GOMAXPROCS(1) around warm-up + measurement so lateMatScratchPool
+				// warms the same P that AllocsPerRun measures.
+				prevProcs := runtime.GOMAXPROCS(1)
+				defer runtime.GOMAXPROCS(prevProcs)
+				for range 3 {
+					if err := tc.q.RunInto(&got, FromFile(snap)); err != nil {
+						t.Fatal(err)
+					}
+				}
 				allocs := testing.AllocsPerRun(50, func() {
 					if err := tc.q.RunInto(&got, FromFile(snap)); err != nil {
 						t.Fatal(err)
