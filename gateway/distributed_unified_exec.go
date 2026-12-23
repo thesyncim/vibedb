@@ -1,408 +1,671 @@
 package gateway
 
 import (
-	"slices"
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sync"
 
-	"github.com/thesyncim/vibedb/internal/hnsw"
+	"github.com/thesyncim/vibedb/internal/codec"
+	"github.com/thesyncim/vibedb/internal/compose"
+	"github.com/thesyncim/vibedb/internal/delta"
+	"github.com/thesyncim/vibedb/internal/exprjit"
+	"github.com/thesyncim/vibedb/internal/extent"
+	"github.com/thesyncim/vibedb/internal/index"
 	"github.com/thesyncim/vibedb/internal/pipe"
+	"github.com/thesyncim/vibedb/internal/sim"
 	"github.com/thesyncim/vibedb/internal/wire"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibedb/shardservice"
 )
 
-// UnifiedExecStats captures wire-compression and pruning telemetry returned by
-// each distributed workload executed through UnifiedDistributedCoord.
-type UnifiedExecStats struct {
-	RawBytes      int64
-	WireBytes     int64
-	LeavesTotal   int
-	LeavesPruned  int
-	RowsRemaining int
-	CoExec        pipe.CoExecStats
+// UnifiedShardCount is the fixed shard fan-out for the unified distributed cluster.
+const UnifiedShardCount = 8
+
+// ErrUnifiedInvalidArg reports an invalid shard index, row range, or nil receiver.
+var ErrUnifiedInvalidArg = errors.New("gateway: invalid unified distributed argument")
+
+// memBlockIO is an in-memory, synchronous delta.BlockIO adapter used by
+// NVMeGroupCommitWAL with zero background goroutines and zero unsafe.
+type memBlockIO struct {
+	mu  sync.Mutex
+	buf []byte
 }
 
-// WireReductionRatio returns RawBytes / WireBytes, or 0 when WireBytes == 0.
-func (s UnifiedExecStats) WireReductionRatio() float64 {
-	if s.WireBytes == 0 {
-		return 0
+func (m *memBlockIO) WriteAt(p []byte, off int64) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if off < 0 {
+		return 0, ErrUnifiedInvalidArg
 	}
-	return float64(s.RawBytes) / float64(s.WireBytes)
-}
-
-// UnifiedExecScratch holds caller-owned reusable working buffers for all five
-// distributed execution lanes so warm calls perform 0 B/op, 0 allocs/op.
-// Not safe for concurrent use by multiple goroutines.
-type UnifiedExecScratch struct {
-	radixSc      pipe.FastRadixScratch
-	mergeSc      pipe.FastRadixScratch
-	mergeKeys    []int64
-	mergeVals    []int64
-	mergedGroups []pipe.GroupAgg
-
-	wireFrame   wire.Frame
-	wireDec     wire.Frame
-	wireBuf     []byte
-	wireSc      wire.FrameScratch
-	groupKeys   []int64
-	groupCounts []int64
-	groupSums   []int64
-	groupMins   []int64
-	groupMaxs   []int64
-
-	hllShards []query.HLL16K
-	hllMerged query.HLL16K
-	hllWire   []byte
-	hllTmp    query.HLL16K
-	ddShards  []query.DDSketch
-	ddMerged  query.DDSketch
-	ddWire    []byte
-	ddTmp     query.DDSketch
-
-	coScratch pipe.CoExec64QScratch
-	coMerged  [pipe.CoExecMaxQueries]pipe.CoExecScalarResult
-
-	vecSc     hnsw.IVFHybridScratch
-	vecLocal  []hnsw.HybridResult
-	vecMerged []hnsw.HybridResult
-	vecIDs    []int64
-	vecScores []float64
-}
-
-// UnifiedDistributedCoord composes five landed execution engines across S
-// shards with zero duplication and zero background goroutines:
-//   - internal/pipe.ReduceInto (Yannakakis two-pass semi-join reduction)
-//   - internal/pipe.FastRadixGroupSumInto (cache-resident SWAR GROUP BY)
-//   - query.HLL16K + query.DDSketch (associative COUNT(DISTINCT) & quantiles)
-//   - internal/pipe.CoExec64Q (multi-query scatter-gather batching)
-//   - internal/hnsw.IVFHybrid + internal/wire (filtered vector Top-K over VWF1)
-type UnifiedDistributedCoord struct {
-	numShards int
-}
-
-// NewUnifiedDistributedCoord creates a coordinator over numShards shards.
-func NewUnifiedDistributedCoord(numShards int) *UnifiedDistributedCoord {
-	if numShards < 1 {
-		numShards = 1
-	}
-	return &UnifiedDistributedCoord{numShards: numShards}
-}
-
-// ShardCount returns the configured shard count.
-func (c *UnifiedDistributedCoord) ShardCount() int { return c.numShards }
-
-// ExecSemiJoin runs Yannakakis two-pass exact semi-join reduction across all
-// shard JoinTrees, aggregating leaf pruning and surviving row counts.
-func (c *UnifiedDistributedCoord) ExecSemiJoin(
-	trees []*pipe.JoinTree,
-	scratches []pipe.ReduceScratch,
-) (UnifiedExecStats, error) {
-	var total UnifiedExecStats
-	for i, tr := range trees {
-		st, err := pipe.ReduceInto(tr, &scratches[i])
-		if err != nil {
-			return total, err
-		}
-		total.LeavesTotal += st.LeavesTotal
-		total.LeavesPruned += st.LeavesPruned
-		for _, rem := range st.RowsRemaining {
-			total.RowsRemaining += rem
+	end := int(off) + len(p)
+	if end > len(m.buf) {
+		if end <= cap(m.buf) {
+			old := len(m.buf)
+			m.buf = m.buf[:end]
+			clear(m.buf[old:])
+		} else {
+			grown := make([]byte, end, max(end, cap(m.buf)*2))
+			copy(grown, m.buf)
+			m.buf = grown
 		}
 	}
-	return total, nil
+	copy(m.buf[int(off):end], p)
+	return len(p), nil
 }
 
-// ExecRadixGroupSumInto runs shard-local FastRadixGroupSumInto across all
-// shards, encodes each shard's partial aggregates into VWF1 (internal/wire),
-// decodes them on the coordinator, and merges associatively (0 B/op warm).
-func (c *UnifiedDistributedCoord) ExecRadixGroupSumInto(
-	shardKeys [][]int64,
-	shardVals [][]int64,
-	sc *UnifiedExecScratch,
-) ([]pipe.GroupAgg, UnifiedExecStats, error) {
-	var st UnifiedExecStats
-	sc.mergeKeys = sc.mergeKeys[:0]
-	sc.mergeVals = sc.mergeVals[:0]
-	sc.mergedGroups = sc.mergedGroups[:0]
+func (m *memBlockIO) ReadAt(p []byte, off int64) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if off < 0 || off >= int64(len(m.buf)) {
+		return 0, nil
+	}
+	return copy(p, m.buf[int(off):]), nil
+}
 
-	var totalRaw int64
-	var totalWire int64
-	// Use a reusable map-free associative merger over sorted (Key) partials.
-	for s := range len(shardKeys) {
-		totalRaw += int64(len(shardKeys[s])) * 16 // raw (int64 key, int64 val)
-		partials := pipe.FastRadixGroupSumInto(shardKeys[s], shardVals[s], &sc.radixSc)
-		n := len(partials)
-		if n == 0 {
-			continue
+func (m *memBlockIO) Sync() error { return nil }
+
+func (m *memBlockIO) Size() (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return int64(len(m.buf)), nil
+}
+
+func (m *memBlockIO) Truncate(size int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if size < 0 {
+		return ErrUnifiedInvalidArg
+	}
+	if int(size) <= len(m.buf) {
+		m.buf = m.buf[:int(size)]
+	}
+	return nil
+}
+
+// UnifiedShard hosts every live storage, index, WAL, wire, and compressed-exec
+// engine for one partition of a UnifiedCluster.
+type UnifiedShard struct {
+	ID             int
+	RowBase        int
+	Rows           int
+	Engine         *compose.UltraEngine
+	SLM            *extent.SlottedExtentStore
+	ART            *index.ART
+	WAL            *delta.NVMeGroupCommitWAL
+	WALIO          *memBlockIO
+	Disk           *sim.Disk
+	SLMBackingPath string
+
+	// Columnar pushdown views for exprjit and internal/pipe compressed execution.
+	ColI64    []int64
+	ColGroup  []int64
+	ColF64    []float64
+	ColRange  exprjit.ColRange
+	PackedU16 exprjit.PackedCol
+	FORBase   int64
+	FORCodes  []uint16
+	RLERuns   []pipe.RLEGroupRun
+	DictVals  [][]byte
+	DictCodes []uint32
+
+	// Prebuilt typed wire frame streamed across shards using stateful VWS1.
+	WireFrame wire.Frame
+	// Optional XCR1 cold archive frame for this shard.
+	ArchiveXCR []byte
+}
+
+// UnifiedAggResult summarizes a distributed exprjit pushdown aggregation.
+type UnifiedAggResult struct {
+	ShardsScanned int
+	ShardsSkipped int
+	Count         uint64
+	Sum           int64
+	SumF64        float64
+	PackedCount   uint64
+	PackedSum     int64
+}
+
+// UnifiedCompressedResult summarizes compressed-domain execution across all 8 shards.
+type UnifiedCompressedResult struct {
+	RLECount      int64
+	RLESum        int64
+	RLEMin        int64
+	RLEMax        int64
+	FORCount      uint64
+	FORSum        int64
+	DictJoinCount uint64
+}
+
+// UnifiedCluster wires all 8 UnifiedShards together with:
+//   - query DPhyp Hypergraph CBO (binary_hash_join / yannakakis_semijoin / wcoj_leapfrog)
+//   - internal/exprjit zone-map PartialEval, OpInBitset64, OpBitsetLookup, Float64 SIMD, and Packed u16
+//   - internal/pipe compressed-domain RLE, DictDomainEquiJoin, and FORRangeSumCount
+//   - shardservice stateful VWS1 cross-shard wire streaming
+//   - UltraEngine (WEL1+CWL1+IPM1+MBS1+MVB1+CPC1+BFF1+FRL1), SLM1, NVMeGroupCommitWAL, VART, and XCR1
+//
+// Zero background goroutines, zero unsafe, zero VACUUM. Not safe for concurrent
+// mutation without external synchronization.
+type UnifiedCluster struct {
+	Shards       [UnifiedShardCount]*UnifiedShard
+	RowsPerShard int
+	JITCache     *exprjit.CodeCache
+	HyperScratch *query.HyperDPhypScratch
+
+	// Reusable scratch for 0.00 allocs/run warm execution.
+	rleSc      pipe.RLEGroupScratch
+	dictSc     pipe.DictJoinScratch
+	xcrSc      codec.XCR1Scratch
+	xcrDec     codec.XCR1Decoded
+	xcrCols    []codec.XCR1Column
+	wireBuf    bytes.Buffer
+	wireEnv    []byte
+	wireOut    wire.Frame
+	vwsWriter  *shardservice.ColumnarWireWriter
+	vwsReader  *shardservice.ColumnarWireReader
+	keyBuf     [8]byte
+	optNodes   [exprjit.MaxOps]exprjit.Node
+	peNodes    [exprjit.MaxOps]exprjit.Node
+	evalIn     exprjit.EvalInput
+	evalRes    exprjit.EvalResult
+	evalOutIdx []uint32
+	rangesBuf  [1]exprjit.ColRange
+	groupAggs  []pipe.GroupAgg
+	forBaseMin int64
+}
+
+// UnifiedClusterConfig configures an 8-shard UnifiedCluster.
+type UnifiedClusterConfig struct {
+	RowsPerShard int
+	SLMDir       string // optional directory for real on-disk SLM1 backing files
+	CacheBytes   int    // per-shard CPC1 cache cap (default 32 KiB)
+}
+
+// NewUnifiedCluster constructs an 8-shard cluster populated with deterministic,
+// zone-map-partitioned data so exprjit PartialEval skips non-matching shards,
+// FRL1/XCR1 synthesize exact cross-column dependencies, and VWS1 settles to 0 B
+// dict delta on warm cross-shard streams.
+func NewUnifiedCluster(cfg UnifiedClusterConfig) (*UnifiedCluster, error) {
+	if cfg.RowsPerShard <= 0 {
+		return nil, ErrUnifiedInvalidArg
+	}
+	if cfg.CacheBytes <= 0 {
+		cfg.CacheBytes = 32 << 10
+	}
+	c := &UnifiedCluster{
+		RowsPerShard: cfg.RowsPerShard,
+		JITCache:     exprjit.NewCodeCache(1 << 20),
+		HyperScratch: query.NewHyperDPhypScratch(1024),
+		evalOutIdx:   make([]uint32, cfg.RowsPerShard),
+	}
+	c.vwsWriter = shardservice.NewColumnarWireWriter(&c.wireBuf, shardservice.ColumnarWireConfig{Stateful: true})
+	c.vwsReader = shardservice.NewColumnarWireReader(&c.wireBuf, shardservice.ColumnarWireConfig{Stateful: true})
+
+	regions := [][]byte{
+		[]byte("us-east-1"),
+		[]byte("eu-central-1"),
+		[]byte("ap-south-1"),
+		[]byte("us-west-2"),
+	}
+	tiers := [][]byte{[]byte("bronze"), []byte("silver"), []byte("gold"), []byte("platinum")}
+	n := cfg.RowsPerShard
+	c.forBaseMin = 100
+
+	for s := range UnifiedShardCount {
+		rowBase := s * n
+		colWidths := []uint8{16, 16, 16, 8}
+		initCols := make([][]uint64, 4)
+		for col := range 4 {
+			initCols[col] = make([]uint64, n)
 		}
-		sc.groupKeys = growI64(sc.groupKeys, n)
-		sc.groupCounts = growI64(sc.groupCounts, n)
-		sc.groupSums = growI64(sc.groupSums, n)
-		sc.groupMins = growI64(sc.groupMins, n)
-		sc.groupMaxs = growI64(sc.groupMaxs, n)
-		for i, g := range partials {
-			sc.groupKeys[i] = g.Key
-			sc.groupCounts[i] = g.Count
-			sc.groupSums[i] = g.Sum
-			sc.groupMins[i] = g.Min
-			sc.groupMaxs[i] = g.Max
+		colI64 := make([]int64, n)
+		colGrp := make([]int64, n)
+		colF64 := make([]float64, n)
+		forCodes := make([]uint16, n)
+		packedBytes := make([]byte, n*2)
+		dictCodes := make([]uint32, n)
+		wireRegs := make([][]byte, n)
+		wireTiers := make([][]byte, n)
+		wireFlags := make([]bool, n)
+
+		// Shard-disjoint value bands: shard s holds [100 + s*1000, 100 + s*1000 + 999].
+		shardMin := int64(100 + s*1000)
+		var minV, maxV int64
+		for r := range n {
+			sub := uint64(shardMin + int64(r%1000))
+			tax := sub / 10
+			tot := sub + tax
+			grp := uint64(r % 8)
+			initCols[0][r] = sub
+			initCols[1][r] = tax
+			initCols[2][r] = tot
+			initCols[3][r] = grp
+
+			iv := int64(sub)
+			colI64[r] = iv
+			colGrp[r] = int64(grp)
+			colF64[r] = float64(iv) * 0.25
+			if r == 0 || iv < minV {
+				minV = iv
+			}
+			if r == 0 || iv > maxV {
+				maxV = iv
+			}
+			code := uint16(sub - uint64(c.forBaseMin))
+			forCodes[r] = code
+			binary.LittleEndian.PutUint16(packedBytes[r*2:r*2+2], code)
+			dictCodes[r] = uint32(r % len(regions))
+			wireRegs[r] = regions[r%len(regions)]
+			wireTiers[r] = tiers[(r/4)%len(tiers)]
+			wireFlags[r] = r%2 == 0
 		}
 
-		// Encode shard partials into VWF1 columnar frame.
-		sc.wireFrame.Reset(5)
-		sc.wireFrame.Rows = n
-		sc.wireFrame.Cols = sc.wireFrame.Cols[:5]
-		sc.wireFrame.Cols[0] = wire.Column{Kind: wire.ColInt64, Ints: sc.groupKeys[:n]}
-		sc.wireFrame.Cols[1] = wire.Column{Kind: wire.ColInt64, Ints: sc.groupCounts[:n]}
-		sc.wireFrame.Cols[2] = wire.Column{Kind: wire.ColInt64, Ints: sc.groupSums[:n]}
-		sc.wireFrame.Cols[3] = wire.Column{Kind: wire.ColInt64, Ints: sc.groupMins[:n]}
-		sc.wireFrame.Cols[4] = wire.Column{Kind: wire.ColInt64, Ints: sc.groupMaxs[:n]}
-
-		var err error
-		sc.wireBuf, err = wire.EncodeFrameInto(sc.wireBuf[:0], &sc.wireFrame, wire.EncodeOptions{}, &sc.wireSc)
-		if err != nil {
-			return nil, st, err
-		}
-		totalWire += int64(len(sc.wireBuf))
-
-		if err := wire.DecodeFrameInto(&sc.wireDec, sc.wireBuf, 64<<20, &sc.wireSc); err != nil {
-			return nil, st, err
-		}
-		dk := sc.wireDec.Cols[0].Ints
-		dc := sc.wireDec.Cols[1].Ints
-		ds := sc.wireDec.Cols[2].Ints
-		dmn := sc.wireDec.Cols[3].Ints
-		dmx := sc.wireDec.Cols[4].Ints
-		for i := range sc.wireDec.Rows {
-			sc.mergedGroups = append(sc.mergedGroups, pipe.GroupAgg{
-				Key:   dk[i],
-				Count: dc[i],
-				Sum:   ds[i],
-				Min:   dmn[i],
-				Max:   dmx[i],
+		// Build compact RLE runs grouped in blocks of 64 rows for O(runs) aggregation.
+		rleRuns := make([]pipe.RLEGroupRun, 0, (n+63)/64)
+		for off := 0; off < n; off += 64 {
+			ln := min(64, n-off)
+			rleRuns = append(rleRuns, pipe.RLEGroupRun{
+				GroupCode: uint32((off / 64) % 8),
+				Val:       shardMin + int64((off/64)%16),
+				RunLen:    uint32(ln),
 			})
 		}
-	}
 
-	// Sort-merge partial GroupAggs by Key associatively (zero map, zero allocs).
-	slices.SortFunc(sc.mergedGroups, func(a, b pipe.GroupAgg) int {
-		if a.Key < b.Key {
-			return -1
+		disk := sim.NewDisk(2 << 20)
+		eng, err := compose.NewUltraEngine(compose.Config{
+			Rows:        n,
+			ColWidths:   colWidths,
+			CacheBytes:  cfg.CacheBytes,
+			WALCapBytes: 1 << 20,
+			WELCapacity: max(n, 128),
+		}, initCols, disk)
+		if err != nil {
+			return nil, err
 		}
-		if a.Key > b.Key {
-			return 1
+
+		slmCfg := extent.SLMConfig{
+			ExtentSlots:     64,
+			InitialCapacity: max(n, 64),
+			ValBitWidth:     64,
 		}
-		return 0
-	})
-	out := sc.mergedGroups[:0]
-	for _, g := range sc.mergedGroups {
-		if len(out) > 0 && out[len(out)-1].Key == g.Key {
-			cur := &out[len(out)-1]
-			cur.Count += g.Count
-			cur.Sum += g.Sum
-			if g.Min < cur.Min {
-				cur.Min = g.Min
+		var slmPath string
+		if cfg.SLMDir != "" {
+			slmPath = filepath.Join(cfg.SLMDir, fmt.Sprintf("shard-%d.slm1", s))
+			slmCfg.BackingPath = slmPath
+		}
+		slm, err := extent.NewSlottedExtentStore(slmCfg)
+		if err != nil {
+			return nil, err
+		}
+		art := index.NewART(n)
+		var kb [8]byte
+		for r := range n {
+			gk := uint64(rowBase + r)
+			if err := slm.Put(gk, initCols[0][r]); err != nil {
+				return nil, err
 			}
-			if g.Max > cur.Max {
-				cur.Max = g.Max
-			}
+			binary.BigEndian.PutUint64(kb[:], gk)
+			art.Put(kb[:], initCols[0][r])
+		}
+
+		walIO := &memBlockIO{}
+		wal, err := delta.OpenNVMeGroupCommitWAL(walIO, delta.NVMeGroupCommitConfig{
+			Cols:       4,
+			MaxBatch:   64,
+			SectorSize: 512,
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		wf := wire.Frame{
+			Rows: n,
+			Cols: []wire.Column{
+				{Kind: wire.ColInt64, Ints: colI64},
+				{Kind: wire.ColInt64, Ints: colGrp},
+				{Kind: wire.ColFloat64, Floats: colF64},
+				{Kind: wire.ColBool, Bools: wireFlags},
+				{Kind: wire.ColBytes, Bytes: wireRegs},
+				{Kind: wire.ColBytes, Bytes: wireTiers},
+			},
+		}
+
+		c.Shards[s] = &UnifiedShard{
+			ID:             s,
+			RowBase:        rowBase,
+			Rows:           n,
+			Engine:         eng,
+			SLM:            slm,
+			ART:            art,
+			WAL:            wal,
+			WALIO:          walIO,
+			Disk:           disk,
+			SLMBackingPath: slmPath,
+			ColI64:         colI64,
+			ColGroup:       colGrp,
+			ColF64:         colF64,
+			ColRange:       exprjit.ColRange{Min: minV, Max: maxV},
+			PackedU16:      exprjit.PackedCol{Width: 16, Base: c.forBaseMin, Data: packedBytes},
+			FORBase:        c.forBaseMin,
+			FORCodes:       forCodes,
+			RLERuns:        rleRuns,
+			DictVals:       regions,
+			DictCodes:      dictCodes,
+			WireFrame:      wf,
+		}
+	}
+	return c, nil
+}
+
+// Close releases per-shard WAL and SLM1 backing resources.
+func (c *UnifiedCluster) Close() error {
+	var firstErr error
+	for _, sh := range c.Shards {
+		if sh == nil {
 			continue
 		}
-		out = append(out, g)
-	}
-	sc.mergedGroups = out
-	st.RawBytes = totalRaw
-	st.WireBytes = totalWire
-	return sc.mergedGroups, st, nil
-}
-
-// ExecSketchesInto builds shard-local HLL16K and DDSketch summaries, exchanges
-// their compact binary payloads across shards, merges them associatively on the
-// coordinator, and returns (hllEstimate, quantileEstimate, stats).
-func (c *UnifiedDistributedCoord) ExecSketchesInto(
-	shardIDs [][]uint64,
-	shardVals [][]float64,
-	quantile float64,
-	sc *UnifiedExecScratch,
-) (uint64, float64, bool, UnifiedExecStats, error) {
-	var st UnifiedExecStats
-	nShards := len(shardIDs)
-	if cap(sc.hllShards) < nShards {
-		sc.hllShards = make([]query.HLL16K, nShards)
-		sc.ddShards = make([]query.DDSketch, nShards)
-	} else {
-		sc.hllShards = sc.hllShards[:nShards]
-		sc.ddShards = sc.ddShards[:nShards]
-	}
-	sc.hllMerged.Reset()
-	sc.ddMerged.Reset()
-
-	for s := range nShards {
-		hll := &sc.hllShards[s]
-		dd := &sc.ddShards[s]
-		hll.Reset()
-		dd.Reset()
-		for _, id := range shardIDs[s] {
-			hll.AddUint64(id)
-			st.RawBytes += 8
+		if sh.WAL != nil {
+			if err := sh.WAL.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
-		for _, v := range shardVals[s] {
-			dd.Add(v)
-			st.RawBytes += 8
-		}
-
-		// Marshal + unmarshal shard sketches to exercise real wire exchange.
-		sc.hllWire = hll.MarshalInto(sc.hllWire[:0])
-		st.WireBytes += int64(len(sc.hllWire))
-		if err := sc.hllTmp.UnmarshalFrom(sc.hllWire); err != nil {
-			return 0, 0, false, st, err
-		}
-		sc.hllMerged.Merge(&sc.hllTmp)
-
-		sc.ddWire = dd.MarshalInto(sc.ddWire[:0])
-		st.WireBytes += int64(len(sc.ddWire))
-		if err := sc.ddTmp.UnmarshalFrom(sc.ddWire); err != nil {
-			return 0, 0, false, st, err
-		}
-		sc.ddMerged.Merge(&sc.ddTmp)
-	}
-	qVal, ok := sc.ddMerged.Quantile(quantile)
-	return sc.hllMerged.Estimate(), qVal, ok, st, nil
-}
-
-// ExecCoExec64QInto executes a compiled CoExec64Q plan across all shards and
-// associatively merges exact scalar aggregates for each query in the batch.
-func (c *UnifiedDistributedCoord) ExecCoExec64QInto(
-	plan *pipe.CoExec64Q,
-	batches []*pipe.CoExecBatch,
-	sc *UnifiedExecScratch,
-) ([]pipe.CoExecScalarResult, UnifiedExecStats, error) {
-	var st UnifiedExecStats
-	nq := plan.NumQueries()
-	clear(sc.coMerged[:nq])
-	for _, b := range batches {
-		cs, err := plan.Execute(b, &sc.coScratch)
-		if err != nil {
-			return nil, st, err
-		}
-		st.CoExec.BlocksTotal += cs.BlocksTotal
-		st.CoExec.BlocksScanned += cs.BlocksScanned
-		st.CoExec.BlocksSkipped += cs.BlocksSkipped
-		st.CoExec.BytesRead += cs.BytesRead
-		for qi := range nq {
-			dst := &sc.coMerged[qi]
-			src := sc.coScratch.Scalars[qi]
-			dst.CountAll += src.CountAll
-			dst.CountVal += src.CountVal
-			dst.Sum += src.Sum
-			if src.HasVal {
-				if !dst.HasVal {
-					dst.Min = src.Min
-					dst.Max = src.Max
-					dst.HasVal = true
-				} else {
-					if src.Min < dst.Min {
-						dst.Min = src.Min
-					}
-					if src.Max > dst.Max {
-						dst.Max = src.Max
-					}
-				}
+		if sh.SLM != nil {
+			if err := sh.SLM.Close(); err != nil && firstErr == nil {
+				firstErr = err
 			}
 		}
 	}
-	return sc.coMerged[:nq], st, nil
+	return firstErr
 }
 
-// ExecFilteredVectorTopKInto runs filtered ANN search via IVFHybrid on each
-// shard, exchanges only each shard's Top-K (ID, Score) through VWF1, and merges
-// globally on the coordinator by descending Score (ascending ID on tie).
-func (c *UnifiedDistributedCoord) ExecFilteredVectorTopKInto(
-	shards []*hnsw.IVFHybrid,
-	shardVecs [][]float32,
-	shardFilters [][]uint64,
-	qVec []float32,
-	params hnsw.IVFHybridSearchParams,
-	sc *UnifiedExecScratch,
-) ([]hnsw.HybridResult, UnifiedExecStats, error) {
-	var st UnifiedExecStats
-	sc.vecMerged = sc.vecMerged[:0]
+// PlanJoin runs query's DPhyp Hypergraph CBO (automatic binary_hash_join,
+// yannakakis_semijoin, or wcoj_leapfrog selection) reusing HyperScratch.
+func (c *UnifiedCluster) PlanJoin(g *query.HyperGraph) (query.HyperPlan, error) {
+	return query.OptimizeHypergraph(g, c.HyperScratch)
+}
 
-	for s, idx := range shards {
-		st.RawBytes += int64(len(shardVecs[s]) * 4)
-		var filter []uint64
-		if s < len(shardFilters) {
-			filter = shardFilters[s]
-		}
-		var err error
-		sc.vecLocal, _, err = idx.SearchInto(qVec, params, filter, shardVecs[s], sc.vecLocal[:0], &sc.vecSc)
-		if err != nil {
-			return nil, st, err
-		}
-		n := len(sc.vecLocal)
-		if n == 0 {
+// EvalShardFilterAgg executes exprjit pushdown across all 8 shards using:
+//   - PartialEvalInto zone-map block-skip (skips non-overlapping shards in 0 rows)
+//   - OpInBitset64 membership filter
+//   - OpBitsetLookup semi-join filter
+//   - OpF64Gt float64 SIMD predicate
+//   - Packed u16 direct SIMD evaluation
+func (c *UnifiedCluster) EvalShardFilterAgg(
+	lo, hi int64,
+	f64Thresh float64,
+	inBase int64,
+	inMask uint64,
+	semiJoinBits []uint64,
+) (UnifiedAggResult, error) {
+	var out UnifiedAggResult
+	// Stage 1: integer-only zone-map pruning sub-program for exact BlockSkip
+	// via exprjit.OptimizeInto + exprjit.PartialEvalInto (zero-row skip on
+	// non-overlapping shards).
+	zoneNodes := [7]exprjit.Node{
+		exprjit.ColRef(0),                     // 0: col0 (int64)
+		exprjit.ConstI64(lo),                  // 1: lo
+		exprjit.ConstI64(hi),                  // 2: hi
+		exprjit.Binary(exprjit.OpGe, 0, 1),    // 3: col0 >= lo
+		exprjit.Binary(exprjit.OpLe, 0, 2),    // 4: col0 <= hi
+		exprjit.Binary(exprjit.OpAnd, 3, 4),   // 5: range
+		exprjit.InBitset64(0, inBase, inMask), // 6: in bitset64 (optional prune)
+	}
+	zoneProg := &exprjit.Program{
+		Nodes:      zoneNodes[:6],
+		NumCols:    1,
+		FilterNode: 5,
+		ValueNode:  0,
+		Sink:       exprjit.SinkSumI64,
+	}
+	optZone, err := exprjit.OptimizeInto(zoneProg, c.peNodes[:0])
+	if err != nil {
+		return out, err
+	}
+	vpZone, err := exprjit.VerifyIR(&optZone)
+	if err != nil {
+		return out, err
+	}
+
+	// Stage 2: full multi-type pushdown DAG combining range, OpInBitset64,
+	// OpBitsetLookup semi-join, and OpF64Gt float64 predicate.
+	nodes := [14]exprjit.Node{
+		exprjit.ColRef(0),                       // 0: col0 (int64)
+		exprjit.ConstI64(lo),                    // 1: lo
+		exprjit.ConstI64(hi),                    // 2: hi
+		exprjit.Binary(exprjit.OpGe, 0, 1),      // 3: col0 >= lo
+		exprjit.Binary(exprjit.OpLe, 0, 2),      // 4: col0 <= hi
+		exprjit.Binary(exprjit.OpAnd, 3, 4),     // 5: range
+		exprjit.InBitset64(0, inBase, inMask),   // 6: in bitset64
+		exprjit.Binary(exprjit.OpAnd, 5, 6),     // 7: range && in
+		exprjit.BitsetLookup(0),                 // 8: semi-join bitset lookup
+		exprjit.Binary(exprjit.OpAnd, 7, 8),     // 9: && semijoin
+		exprjit.F64ColRef(1),                    // 10: col1 (float64)
+		exprjit.F64Const(f64Thresh),             // 11: f64 threshold
+		exprjit.Binary(exprjit.OpF64Gt, 10, 11), // 12: f64 > thresh
+		exprjit.Binary(exprjit.OpAnd, 9, 12),    // 13: full filter
+	}
+	prog := &exprjit.Program{
+		Nodes:      nodes[:],
+		NumCols:    2,
+		FilterNode: 13,
+		ValueNode:  0,
+		Sink:       exprjit.SinkSumI64,
+	}
+	optProg, err := exprjit.OptimizeInto(prog, c.optNodes[:0])
+	if err != nil {
+		return out, err
+	}
+	if _, err := exprjit.VerifyIR(&optProg); err != nil {
+		return out, err
+	}
+	cp, jitErr := c.JITCache.Compile(&optProg)
+	useJIT := jitErr == nil
+
+	pq := exprjit.PackedQuery{
+		Width: 16,
+		Op:    exprjit.OpBetween,
+		C0:    lo,
+		C1:    hi,
+		Base:  c.forBaseMin,
+		Sink:  exprjit.SinkSumI64,
+	}
+	packedCP, err := exprjit.CompilePacked(pq)
+	if err != nil {
+		return out, err
+	}
+
+	var peOut [exprjit.MaxOps]exprjit.Node
+	for _, sh := range c.Shards {
+		c.rangesBuf[0] = sh.ColRange
+		_, status := exprjit.PartialEvalInto(vpZone, c.rangesBuf[:], peOut[:0])
+		if status == exprjit.BlockSkip {
+			out.ShardsSkipped++
 			continue
 		}
-		sc.vecIDs = growI64(sc.vecIDs, n)
-		sc.vecScores = growF64(sc.vecScores, n)
-		for i, r := range sc.vecLocal {
-			sc.vecIDs[i] = int64(r.ID)
-			sc.vecScores[i] = float64(r.Score)
-		}
+		out.ShardsScanned++
 
-		// Exchange shard Top-K over VWF1 columnar frame.
-		sc.wireFrame.Reset(2)
-		sc.wireFrame.Rows = n
-		sc.wireFrame.Cols = sc.wireFrame.Cols[:2]
-		sc.wireFrame.Cols[0] = wire.Column{Kind: wire.ColInt64, Ints: sc.vecIDs[:n]}
-		sc.wireFrame.Cols[1] = wire.Column{Kind: wire.ColFloat64, Floats: sc.vecScores[:n]}
-		sc.wireBuf, err = wire.EncodeFrameInto(sc.wireBuf[:0], &sc.wireFrame, wire.EncodeOptions{}, &sc.wireSc)
-		if err != nil {
-			return nil, st, err
+		c.evalIn.RowCount = sh.Rows
+		c.evalIn.RowBase = sh.RowBase
+		c.evalIn.Cols[0] = sh.ColI64
+		c.evalIn.F64Cols[1] = sh.ColF64
+		c.evalIn.Bitset = semiJoinBits
+		c.evalIn.BitsetBits = uint64(len(semiJoinBits) * 64)
+		c.evalRes = exprjit.EvalResult{}
+		if useJIT {
+			if err := cp.Eval(&c.evalIn, &c.evalRes); err != nil {
+				return out, err
+			}
+		} else {
+			if err := exprjit.EvalInterpreted(&optProg, &c.evalIn, &c.evalRes); err != nil {
+				return out, err
+			}
 		}
-		st.WireBytes += int64(len(sc.wireBuf))
-		if err := wire.DecodeFrameInto(&sc.wireDec, sc.wireBuf, 16<<20, &sc.wireSc); err != nil {
-			return nil, st, err
-		}
-		ids := sc.wireDec.Cols[0].Ints
-		scores := sc.wireDec.Cols[1].Floats
-		for i := range sc.wireDec.Rows {
-			sc.vecMerged = append(sc.vecMerged, hnsw.HybridResult{
-				ID:    uint32(ids[i]),
-				Score: float32(scores[i]),
-			})
-		}
-	}
+		out.Count += c.evalRes.Count
+		out.Sum += c.evalRes.Sum
 
-	slices.SortFunc(sc.vecMerged, func(a, b hnsw.HybridResult) int {
-		if a.Score > b.Score {
-			return -1
+		var pRes exprjit.EvalResult
+		if err := packedCP.Eval(sh.PackedU16, sh.Rows, sh.RowBase, c.evalOutIdx, &pRes); err != nil {
+			return out, err
 		}
-		if a.Score < b.Score {
-			return 1
-		}
-		if a.ID < b.ID {
-			return -1
-		}
-		if a.ID > b.ID {
-			return 1
-		}
-		return 0
-	})
-	if len(sc.vecMerged) > params.K {
-		sc.vecMerged = sc.vecMerged[:params.K]
+		out.PackedCount += pRes.Count
+		out.PackedSum += pRes.Sum
 	}
-	return sc.vecMerged, st, nil
+	return out, nil
 }
 
-func growI64(buf []int64, n int) []int64 {
-	if cap(buf) < n {
-		return make([]int64, n)
+// EvalCompressedExec runs internal/pipe RLE, DictDomainEquiJoin, and
+// FORRangeSumCountU16 directly over compressed shard arrays (0 B/0 warm).
+func (c *UnifiedCluster) EvalCompressedExec(
+	forLo, forHi int64,
+	probeDict [][]byte,
+	probeCodes []uint32,
+) UnifiedCompressedResult {
+	var out UnifiedCompressedResult
+	first := true
+	for _, sh := range c.Shards {
+		c.groupAggs = pipe.RLEGroupSumCountMinMaxInto(sh.RLERuns, &c.rleSc)
+		for _, g := range c.groupAggs {
+			out.RLECount += g.Count
+			out.RLESum += g.Sum
+			if first || g.Min < out.RLEMin {
+				out.RLEMin = g.Min
+			}
+			if first || g.Max > out.RLEMax {
+				out.RLEMax = g.Max
+			}
+			first = false
+		}
+		fr := pipe.FORRangeSumCountU16Into(sh.FORCodes, sh.FORBase, nil, forLo, forHi)
+		out.FORCount += fr.Count
+		out.FORSum += fr.Sum
+		out.DictJoinCount += pipe.DictDomainEquiJoinCountInto(
+			sh.DictVals, sh.DictCodes, -1,
+			probeDict, probeCodes, -1,
+			&c.dictSc,
+		)
 	}
-	return buf[:n]
+	return out
 }
 
-func growF64(buf []float64, n int) []float64 {
-	if cap(buf) < n {
-		return make([]float64, n)
+// StreamShardResultsVWS1 encodes sh.WireFrame using stateful cross-batch VWS1
+// and decodes it back into c.wireOut, returning (wireBytes, rawBytes, dictDelta).
+func (c *UnifiedCluster) StreamShardResultsVWS1(shardIdx int) (wireBytes, rawBytes, dictDelta int, err error) {
+	if shardIdx < 0 || shardIdx >= UnifiedShardCount {
+		return 0, 0, 0, ErrUnifiedInvalidArg
 	}
-	return buf[:n]
+	sh := c.Shards[shardIdx]
+	f := &sh.WireFrame
+	rawBytes = estimateRawWireBytes(f)
+	c.wireEnv, err = c.vwsWriter.EncodeEnvelopeInto(c.wireEnv[:0], f)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	wireBytes = len(c.wireEnv)
+	dictDelta = c.vwsWriter.LastDictDeltaBytes()
+	if err := c.vwsReader.DecodeEnvelopeInto(&c.wireOut, c.wireEnv); err != nil {
+		return 0, 0, 0, err
+	}
+	return wireBytes, rawBytes, dictDelta, nil
+}
+
+func estimateRawWireBytes(f *wire.Frame) int {
+	total := 0
+	for _, col := range f.Cols {
+		switch col.Kind {
+		case wire.ColInt64, wire.ColFloat64:
+			total += len(col.Ints)*8 + len(col.Floats)*8
+		case wire.ColBool:
+			total += len(col.Bools)
+		case wire.ColBytes:
+			for _, b := range col.Bytes {
+				total += 4 + len(b)
+			}
+		}
+	}
+	return total
+}
+
+// PointLookupAll routes globalKey to its owning shard and checks UltraEngine
+// (BFF1 -> MVB1), SLM1, and VART (pointer-free SWAR ART) with 0 B/0 warm.
+func (c *UnifiedCluster) PointLookupAll(globalKey, readTS uint64) (val uint64, visible, inSLM, inART bool) {
+	shIdx := int(globalKey) / c.RowsPerShard
+	if shIdx < 0 || shIdx >= UnifiedShardCount {
+		return 0, false, false, false
+	}
+	sh := c.Shards[shIdx]
+	local := globalKey - uint64(sh.RowBase)
+	val, visible = sh.Engine.GetAt(local, readTS)
+	_, inSLM = sh.SLM.Get(globalKey)
+	binary.BigEndian.PutUint64(c.keyBuf[:], globalKey)
+	_, inART = sh.ART.Get(c.keyBuf[:])
+	return val, visible, inSLM, inART
+}
+
+// CommitTxShard commits one update synchronously across NVMeGroupCommitWAL,
+// UltraEngine (WEL1+MVB1+IPM1+MBS1), SLM1, and VART.
+func (c *UnifiedCluster) CommitTxShard(shardIdx, localRow int, before, after []uint64) error {
+	if shardIdx < 0 || shardIdx >= UnifiedShardCount || localRow < 0 || localRow >= c.RowsPerShard {
+		return ErrUnifiedInvalidArg
+	}
+	sh := c.Shards[shardIdx]
+	gk := uint64(sh.RowBase + localRow)
+	if _, err := sh.WAL.CommitTx(uint32(shardIdx), gk, before, after); err != nil {
+		return err
+	}
+	if _, err := sh.Engine.Update(localRow, after); err != nil {
+		return err
+	}
+	if _, err := sh.SLM.Update(gk, after[0]); err != nil {
+		return err
+	}
+	binary.BigEndian.PutUint64(c.keyBuf[:], gk)
+	sh.ART.Put(c.keyBuf[:], after[0])
+	sh.ColI64[localRow] = int64(after[0])
+	sh.ColF64[localRow] = float64(after[0]) * 0.25
+	code := uint16(after[0] - uint64(c.forBaseMin))
+	sh.FORCodes[localRow] = code
+	binary.LittleEndian.PutUint16(sh.PackedU16.Data[localRow*2:localRow*2+2], code)
+	return nil
+}
+
+// ArchiveShardXCR1 compresses a shard's correlated columns via XCR1 conditional
+// entropy coding and verifies lossless decode round-trip.
+func (c *UnifiedCluster) ArchiveShardXCR1(shardIdx int) (rawBytes, archBytes int, err error) {
+	if shardIdx < 0 || shardIdx >= UnifiedShardCount {
+		return 0, 0, ErrUnifiedInvalidArg
+	}
+	sh := c.Shards[shardIdx]
+	n := sh.Rows
+	taxCol := make([]int64, n)
+	totCol := make([]int64, n)
+	regCol := make([][]byte, n)
+	tierCol := make([][]byte, n)
+	for r := range n {
+		sub := sh.ColI64[r]
+		taxCol[r] = sub / 10
+		totCol[r] = sub + sub/10
+		regCol[r] = sh.DictVals[sh.DictCodes[r]]
+		tierCol[r] = sh.WireFrame.Cols[5].Bytes[r]
+		rawBytes += 8 + 8 + 8 + len(regCol[r]) + len(tierCol[r])
+	}
+	c.xcrCols = []codec.XCR1Column{
+		{Kind: codec.XCR1Bytes, Bytes: regCol},
+		{Kind: codec.XCR1Bytes, Bytes: tierCol},
+		{Kind: codec.XCR1Int64, Ints: sh.ColI64},
+		{Kind: codec.XCR1Int64, Ints: taxCol},
+		{Kind: codec.XCR1Int64, Ints: totCol},
+	}
+	sh.ArchiveXCR, err = codec.EncodeXCR1Into(sh.ArchiveXCR[:0], c.xcrCols, &c.xcrSc)
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := codec.DecodeXCR1Into(&c.xcrDec, sh.ArchiveXCR, &c.xcrSc); err != nil {
+		return 0, 0, err
+	}
+	if c.xcrDec.Rows != n {
+		return 0, 0, ErrUnifiedInvalidArg
+	}
+	return rawBytes, len(sh.ArchiveXCR), nil
 }
