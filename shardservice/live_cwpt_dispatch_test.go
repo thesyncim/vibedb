@@ -274,6 +274,19 @@ func TestLiveCWPTDispatchZeroAllocs(t *testing.T) {
 			if err := runFilt(); err != nil {
 				t.Fatal(err)
 			}
+			if fq.name == "tenant_eq" || fq.name == "tenant_limit10" {
+				if string(ws.RawStream[:4]) != "CSBA" {
+					t.Fatalf("%s: expected CSBA magic, got %q", fq.name, string(ws.RawStream[:4]))
+				}
+				bad := append([]byte(nil), ws.RawStream...)
+				bad[len(bad)-1] ^= 0x01
+				if _, _, err := scanAdaptiveStream(bad, ws.RawLimits); err == nil {
+					t.Fatalf("%s: expected scanAdaptiveStream to reject corrupt CSBA frame", fq.name)
+				}
+			}
+			if fq.name == "tenant_in" && string(ws.RawStream[:4]) != "CWPT" {
+				t.Fatalf("%s: expected CWPT magic on 50%% dense leaf, got %q", fq.name, string(ws.RawStream[:4]))
+			}
 			if a := testing.AllocsPerRun(20, func() {
 				if err := runFilt(); err != nil {
 					t.Fatal(err)

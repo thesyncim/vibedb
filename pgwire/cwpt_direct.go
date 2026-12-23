@@ -117,6 +117,8 @@ type CWPTDataRowWriter struct {
 	keepMaskWord    int
 	keepMaskCur     uint64
 	keepMaskLeafRow int
+	csbaActive      bool
+	csba            csbaStreamState
 }
 
 func (w *CWPTDataRowWriter) resetKeepMask(mask []byte) {
@@ -160,6 +162,7 @@ func (w *CWPTDataRowWriter) beginCWPT(dec *colwire.PassthroughDecoder, cols []co
 	w.isMulti = dec.IsMultiShape()
 	w.multiDec = dec
 	w.skipBase = dec.SkipRows()
+	w.csbaActive = false
 	w.resetKeepMask(dec.KeepMask())
 	if dec.Rows() == 0 {
 		return nil
@@ -186,7 +189,15 @@ func (w *CWPTDataRowWriter) beginCWPT(dec *colwire.PassthroughDecoder, cols []co
 	return w.preparePlans(&w.plans, -1, dec, w.oids, formats)
 }
 
+func (w *CWPTDataRowWriter) beginCSBA(src []byte, cols []column, formats []int16) (rest []byte, rows int, err error) {
+	w.csbaActive = true
+	return w.csba.begin(src, cols, formats)
+}
+
 func (w *CWPTDataRowWriter) appendPlannedRange(dst []byte, from, to, limit int, largest *int) ([]byte, int, error) {
+	if w.csbaActive {
+		return w.csba.appendRange(dst, from, to, limit, largest)
+	}
 	width := len(w.oids)
 	for row := from; row < to; row++ {
 		start := len(dst)
@@ -261,6 +272,8 @@ func (w *CWPTDataRowWriter) Release() {
 	w.isMulti = false
 	w.multiDec = nil
 	w.skipBase = 0
+	w.csbaActive = false
+	w.csba.release()
 	w.resetKeepMask(nil)
 	w.dec.Release()
 }

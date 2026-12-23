@@ -1,7 +1,9 @@
 package shardservice
 
 import (
+	"encoding/binary"
 	"errors"
+	"math/bits"
 	"sync"
 
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -123,8 +125,8 @@ func (d *deccur) resultRows(resp *ShardResponse, columns int, bounds resultBound
 		return errRowArity
 	}
 	limits := colwire.DecodeLimits{Columns: columns, Rows: bounds.rows, Cells: bounds.bytes, Bytes: resultDecodeBytes}
-	if allowRaw && ws != nil && ws.RawColwire && colwire.IsPassthrough(d.b) {
-		rows, rest, err := colwire.ScanPassthroughStream(d.b, limits)
+	if allowRaw && ws != nil && ws.RawColwire && (colwire.IsPassthrough(d.b) || isCSBA(d.b)) {
+		rows, rest, err := scanAdaptiveStream(d.b, limits)
 		if err != nil {
 			return errBadResultRows
 		}
@@ -151,7 +153,7 @@ func (d *deccur) resultRows(resp *ShardResponse, columns int, bounds resultBound
 		resp.Rows = colwire.Rows{}
 		return nil
 	}
-	if colwire.IsPassthrough(d.b) {
+	if colwire.IsPassthrough(d.b) || isCSBA(d.b) {
 		cw, rest, err := decodeCWPTToColwire(d.b, limits)
 		if err != nil {
 			return errBadResultRows
@@ -194,6 +196,126 @@ func (d *deccur) resultRows(resp *ShardResponse, columns int, bounds resultBound
 	return nil
 }
 
+const (
+	csbaMagic0    = 'C'
+	csbaMagic1    = 'S'
+	csbaMagic2    = 'B'
+	csbaMagic3    = 'A'
+	csbaVersion   = 1
+	csbaHdrLen    = 20
+	csbaFlagNulls = 0x01
+)
+
+func isCSBA(src []byte) bool {
+	return len(src) >= 4 &&
+		src[0] == csbaMagic0 && src[1] == csbaMagic1 &&
+		src[2] == csbaMagic2 && src[3] == csbaMagic3
+}
+
+func parseCSBAFrame(src []byte, limits colwire.DecodeLimits) (colTypes []byte, nullColMask []byte, nullRows []byte, csb2Frame []byte, nrows int, bodyLen int, rest []byte, err error) {
+	if len(src) < csbaHdrLen || !isCSBA(src) || src[4] != csbaVersion {
+		return nil, nil, nil, nil, 0, 0, nil, errBadResultRows
+	}
+	flags := src[5]
+	if flags&^csbaFlagNulls != 0 {
+		return nil, nil, nil, nil, 0, 0, nil, errBadResultRows
+	}
+	ncols := int(binary.LittleEndian.Uint16(src[6:8]))
+	rows := binary.LittleEndian.Uint32(src[8:12])
+	bl := binary.LittleEndian.Uint32(src[12:16])
+	wantSum := binary.LittleEndian.Uint32(src[16:20])
+	if ncols != limits.Columns || ncols <= 0 ||
+		uint64(bl) > uint64(len(src)-csbaHdrLen) ||
+		(limits.Bytes > 0 && uint64(bl) > uint64(limits.Bytes)) {
+		return nil, nil, nil, nil, 0, 0, nil, errBadResultRows
+	}
+	body := src[csbaHdrLen : csbaHdrLen+int(bl) : csbaHdrLen+int(bl)]
+	if storeio.PageChecksum(body) != wantSum {
+		return nil, nil, nil, nil, 0, 0, nil, errBadResultRows
+	}
+	if len(body) < ncols {
+		return nil, nil, nil, nil, 0, 0, nil, errBadResultRows
+	}
+	colTypes = body[:ncols]
+	for _, ct := range colTypes {
+		if colwire.StreamColType(ct) > colwire.StreamColStructural {
+			return nil, nil, nil, nil, 0, 0, nil, errBadResultRows
+		}
+	}
+	pos := ncols
+	if flags&csbaFlagNulls != 0 {
+		colMaskBytes := (ncols + 7) / 8
+		if uint64(colMaskBytes) > uint64(len(body)-pos) {
+			return nil, nil, nil, nil, 0, 0, nil, errBadResultRows
+		}
+		nullColMask = body[pos : pos+colMaskBytes]
+		pos += colMaskBytes
+		if tail := uint(ncols & 7); tail != 0 && nullColMask[colMaskBytes-1]>>tail != 0 {
+			return nil, nil, nil, nil, 0, 0, nil, errBadResultRows
+		}
+		nullCols := 0
+		for _, b := range nullColMask {
+			nullCols += bits.OnesCount8(b)
+		}
+		rowMaskBytes := (int(rows) + 7) / 8
+		totalNullBytes := uint64(nullCols) * uint64(rowMaskBytes)
+		if totalNullBytes > uint64(len(body)-pos) {
+			return nil, nil, nil, nil, 0, 0, nil, errBadResultRows
+		}
+		nullRows = body[pos : pos+int(totalNullBytes)]
+		pos += int(totalNullBytes)
+	}
+	csb2Frame = body[pos:len(body):len(body)]
+	if len(csb2Frame) < 20 || string(csb2Frame[:4]) != "CSB2" {
+		return nil, nil, nil, nil, 0, 0, nil, errBadResultRows
+	}
+	csb2CRC := binary.LittleEndian.Uint32(csb2Frame[len(csb2Frame)-4:])
+	if storeio.PageChecksum(csb2Frame[:len(csb2Frame)-4]) != csb2CRC {
+		return nil, nil, nil, nil, 0, 0, nil, errBadResultRows
+	}
+	return colTypes, nullColMask, nullRows, csb2Frame, int(rows), int(bl), src[csbaHdrLen+int(bl):], nil
+}
+
+func scanAdaptiveStream(src []byte, limits colwire.DecodeLimits) (rows int, rest []byte, err error) {
+	if !colwire.IsPassthrough(src) && !isCSBA(src) {
+		return 0, nil, errBadResultRows
+	}
+	total := 0
+	totalBytes := 0
+	for colwire.IsPassthrough(src) || isCSBA(src) {
+		if colwire.IsPassthrough(src) {
+			sub := limits
+			if sub.Rows > 0 {
+				sub.Rows -= total
+			}
+			if sub.Bytes > 0 {
+				sub.Bytes -= totalBytes
+			}
+			r, next, serr := colwire.ScanPassthroughStream(src, sub)
+			if serr != nil {
+				return 0, nil, errBadResultRows
+			}
+			total += r
+			totalBytes += len(src) - len(next)
+			src = next
+			continue
+		}
+		_, _, _, _, nrows, bl, next, perr := parseCSBAFrame(src, limits)
+		if perr != nil {
+			return 0, nil, errBadResultRows
+		}
+		if (limits.Bytes > 0 && uint64(bl) > uint64(limits.Bytes-totalBytes)) ||
+			(limits.Rows > 0 && uint64(nrows) > uint64(limits.Rows-total)) ||
+			(nrows != 0 && limits.Columns > 0 && uint64(nrows) > uint64(limits.Cells)/uint64(limits.Columns)-uint64(total)) {
+			return 0, nil, errBadResultRows
+		}
+		total += nrows
+		totalBytes += bl
+		src = next
+	}
+	return total, src, nil
+}
+
 type cwptToColwireScratch struct {
 	dec       colwire.PassthroughDecoder
 	blkWS     colwire.PassthroughBlockScratch
@@ -204,6 +326,10 @@ type cwptToColwireScratch struct {
 	cellBuf   []byte
 	shapeNext []int
 	buf       []byte
+	csbDec    *colwire.StreamBatchDecoder
+	csbSpec   []colwire.StreamColSpec
+	csbOut    colwire.StreamBatchOutput
+	csbNulls  [][]byte
 }
 
 var cwptToColwirePool = sync.Pool{New: func() any { return new(cwptToColwireScratch) }}
@@ -231,7 +357,96 @@ func decodeCWPTToColwire(src []byte, limits colwire.DecodeLimits) ([]byte, []byt
 	w := beginResultRows(s.buf[:0], ncols, limits.Bytes)
 	rem := src
 	total := 0
-	for colwire.IsPassthrough(rem) {
+	for colwire.IsPassthrough(rem) || isCSBA(rem) {
+		if isCSBA(rem) {
+			colTypes, nullColMask, nullRows, csb2Frame, nrows, _, next, perr := parseCSBAFrame(rem, limits)
+			if perr != nil {
+				return nil, nil, errBadResultRows
+			}
+			rem = next
+			if limits.Rows > 0 && nrows > limits.Rows-total {
+				return nil, nil, errBadResultRows
+			}
+			total += nrows
+			if nrows == 0 {
+				continue
+			}
+			same := s.csbDec != nil && len(s.csbSpec) == len(colTypes)
+			if same {
+				for i, ct := range colTypes {
+					if s.csbSpec[i].Type != colwire.StreamColType(ct) {
+						same = false
+						break
+					}
+				}
+			}
+			if same {
+				s.csbDec.Reset()
+			} else {
+				s.csbSpec = s.csbSpec[:0]
+				for _, ct := range colTypes {
+					s.csbSpec = append(s.csbSpec, colwire.StreamColSpec{Type: colwire.StreamColType(ct), MaxDictEntries: 65536})
+				}
+				s.csbDec = colwire.NewStreamBatchDecoder(s.csbSpec)
+			}
+			if err := s.csbDec.DecodeBatchInto(&s.csbOut, csb2Frame); err != nil {
+				return nil, nil, errBadResultRows
+			}
+			if cap(s.csbNulls) < ncols {
+				s.csbNulls = make([][]byte, ncols)
+			} else {
+				s.csbNulls = s.csbNulls[:ncols]
+			}
+			rowMaskBytes := (nrows + 7) / 8
+			off := 0
+			for c := range ncols {
+				if nullColMask != nil && (nullColMask[c>>3]>>(c&7))&1 != 0 {
+					s.csbNulls[c] = nullRows[off : off+rowMaskBytes]
+					off += rowMaskBytes
+				} else {
+					s.csbNulls[c] = nil
+				}
+			}
+			if cap(s.spelled) < ncols {
+				s.spelled = make([][]byte, ncols)
+				s.spans = make([][2]int, ncols)
+			} else {
+				s.spelled = s.spelled[:ncols]
+				s.spans = s.spans[:ncols]
+			}
+			for r := range nrows {
+				s.cellBuf = s.cellBuf[:0]
+				for c := range ncols {
+					if bm := s.csbNulls[c]; bm != nil && (bm[r>>3]>>(r&7))&1 != 0 {
+						s.spans[c] = [2]int{-1, -1}
+						continue
+					}
+					start := len(s.cellBuf)
+					switch colwire.StreamColType(colTypes[c]) {
+					case colwire.StreamColInt64:
+						s.cellBuf = appendInt64ASCII(s.cellBuf, s.csbOut.Cols[c].Ints[r])
+					case colwire.StreamColDecimal:
+						s.cellBuf = append(s.cellBuf, s.csbOut.Cols[c].Strings[r]...)
+					case colwire.StreamColDict, colwire.StreamColStructural:
+						s.cellBuf = appendQuotedJSON(s.cellBuf, s.csbOut.Cols[c].Strings[r])
+					default:
+						return nil, nil, errBadResultRows
+					}
+					s.spans[c] = [2]int{start, len(s.cellBuf)}
+				}
+				for c := range ncols {
+					if s.spans[c][0] < 0 {
+						s.spelled[c] = nil
+					} else {
+						s.spelled[c] = s.cellBuf[s.spans[c][0]:s.spans[c][1]]
+					}
+				}
+				if err := w.AppendSpellings(s.spelled, s.outputs); err != nil {
+					return nil, nil, errBadResultRows
+				}
+			}
+			continue
+		}
 		var err error
 		rem, err = s.dec.Decode(rem)
 		if err != nil || s.dec.Columns() != ncols {
@@ -523,4 +738,33 @@ func ownResult(cursor query.Cursor, columns int) colwire.Rows {
 		run.SetRun(&cursor, columns, n)
 		rows.AppendOwned(&run, n)
 	}
+}
+
+func appendInt64ASCII(dst []byte, v int64) []byte {
+	var buf [20]byte
+	i := len(buf)
+	neg := v < 0
+	u := uint64(v)
+	if neg {
+		u = -u
+	}
+	for {
+		i--
+		buf[i] = byte('0' + u%10)
+		u /= 10
+		if u == 0 {
+			break
+		}
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return append(dst, buf[i:]...)
+}
+
+func appendQuotedJSON(dst, raw []byte) []byte {
+	dst = append(dst, '"')
+	dst = append(dst, raw...)
+	return append(dst, '"')
 }
