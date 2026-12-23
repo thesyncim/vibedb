@@ -156,6 +156,93 @@ func TestRaftCoreRF3HeartbeatZeroAllocs(t *testing.T) {
 	}
 }
 
+func TestRaftCoreRF3FollowerAppendSyncZeroAllocs(t *testing.T) {
+	rn, st := newBenchRF3Node(t, 2, false)
+	payload := []byte("write-payload-bytes-0123456789abcdef")
+	appType, entType := pb.MsgApp, pb.EntryNormal
+	from1, to2, term2 := uint64(1), uint64(2), uint64(2)
+	var prevIdx, logTerm, commit, entIdx uint64 = 1, 1, 1, 2
+	e0 := pb.Entry{Term: new(term2), Index: new(entIdx), Type: &entType, Data: payload}
+	msg := pb.Message{Type: &appType, From: &from1, To: &to2, Term: &term2, Index: &prevIdx, LogTerm: &logTerm, Commit: &commit, Entries: []*pb.Entry{&e0}}
+	if err := rn.Step(&msg); err != nil {
+		t.Fatal(err)
+	}
+	rd := rn.Ready()
+	if rd.HardState != nil {
+		_ = st.SetHardState(rd.HardState)
+	}
+	if len(rd.Entries) > 0 {
+		_ = st.Append(rd.Entries)
+	}
+	rn.Advance(rd)
+	logTerm = 2
+	var ents [2]pb.Entry
+	var terms, idxs [2]uint64
+	var msgEnts [1]*pb.Entry
+	msg.Entries = msgEnts[:]
+	var slot int
+	round := func() {
+		prevIdx = entIdx
+		entIdx++
+		commit = prevIdx
+		slot ^= 1
+		terms[slot], idxs[slot] = term2, entIdx
+		ents[slot] = pb.Entry{Term: &terms[slot], Index: &idxs[slot], Type: &entType, Data: payload}
+		msgEnts[0] = &ents[slot]
+		if err := rn.Step(&msg); err != nil {
+			t.Fatal(err)
+		}
+		rd := rn.Ready()
+		if rd.HardState != nil {
+			_ = st.SetHardState(rd.HardState)
+		}
+		if len(rd.Entries) > 0 {
+			_ = st.Append(rd.Entries)
+		}
+		rn.Advance(rd)
+	}
+	for range 4 {
+		round()
+	}
+	if allocs := testing.AllocsPerRun(200, round); allocs != 0 {
+		t.Fatalf("RF3 sync follower append round allocs = %v, want 0", allocs)
+	}
+}
+
+func TestRaftCoreRF3LeaderProposeCommitSyncAllocBudget(t *testing.T) {
+	rn, st := electBenchLeader(t)
+	payload := []byte("write-payload-bytes-0123456789abcdef")
+	ackType := pb.MsgAppResp
+	from2, to1, term2, idx := uint64(2), uint64(1), uint64(2), uint64(2)
+	ackMsg := pb.Message{Type: &ackType, From: &from2, To: &to1, Term: &term2, Index: &idx}
+	round := func() {
+		idx++
+		if err := rn.Propose(payload); err != nil {
+			t.Fatal(err)
+		}
+		rd := rn.Ready()
+		if len(rd.Entries) > 0 {
+			_ = st.Append(rd.Entries)
+		}
+		rn.Advance(rd)
+		if err := rn.Step(&ackMsg); err != nil {
+			t.Fatal(err)
+		}
+		rd = rn.Ready()
+		if rd.HardState != nil {
+			_ = st.SetHardState(rd.HardState)
+		}
+		rn.Advance(rd)
+	}
+	for range 4 {
+		round()
+	}
+	// Only the single immutable entryInlineSlab retained by MemoryStorage allocates.
+	if allocs := testing.AllocsPerRun(200, round); allocs != 1 {
+		t.Fatalf("RF3 sync leader propose+commit round allocs = %v, want 1", allocs)
+	}
+}
+
 func BenchmarkRaftCoreRF3(b *testing.B) {
 	payload := []byte("write-payload-bytes-0123456789abcdef")
 
@@ -212,6 +299,8 @@ func BenchmarkRaftCoreRF3(b *testing.B) {
 		var ents [2]pb.Entry
 		var terms [2]uint64
 		var idxs [2]uint64
+		var msgEnts [1]*pb.Entry
+		msg.Entries = msgEnts[:]
 		var slot int
 		b.ReportAllocs()
 		b.ResetTimer()
@@ -222,7 +311,7 @@ func BenchmarkRaftCoreRF3(b *testing.B) {
 			slot ^= 1
 			terms[slot], idxs[slot] = term2, entIdx
 			ents[slot] = pb.Entry{Term: &terms[slot], Index: &idxs[slot], Type: &entType, Data: payload}
-			msg.Entries = []*pb.Entry{&ents[slot]}
+			msgEnts[0] = &ents[slot]
 			if err := rn.Step(&msg); err != nil {
 				b.Fatal(err)
 			}

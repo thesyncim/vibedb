@@ -164,6 +164,8 @@ type raft struct {
 	beats                [2]*heartbeat
 	beatTick, quorumTick *pb.Message
 	selfAckSlots         [4]msgSlab
+	syncMsgSlots         [8]msgSlab
+	syncMsgBusy          uint8
 	recycle              bool
 	id                   uint64
 
@@ -532,7 +534,7 @@ func (r *raft) maybeSendAppend(to uint64, sendIfEmpty bool) bool {
 	}
 
 	// Send the actual MsgApp otherwise, and update the progress accordingly.
-	s := new(msgSlab)
+	s := r.allocSyncMsgSlab()
 	s.from = r.id
 	s.to = to
 	s.term = r.Term
@@ -741,8 +743,52 @@ func (r *raft) reset(term uint64) {
 	r.readOnly = newReadOnly(r.readOnly.option)
 }
 
+func (r *raft) appendSelfAck(li uint64) {
+	var s *msgSlab
+	if !r.recycle && !StateTraceDeployed {
+		for i := range r.selfAckSlots {
+			if !r.selfAckSlots[i].busy {
+				s = &r.selfAckSlots[i]
+				s.busy = true
+				break
+			}
+		}
+	}
+	if s == nil {
+		s = new(msgSlab)
+	}
+	s.from = r.id
+	s.to = r.id
+	s.index = li
+	s.term = r.Term
+	s.msg = pb.Message{From: &s.from, To: &s.to, Type: &ptrMsgAppResp, Index: &s.index, Term: &s.term}
+	r.msgsAfterAppend = append(r.msgsAfterAppend, &s.msg)
+	traceSendMessage(r, &s.msg)
+}
+
 func (r *raft) appendEntry(es ...*pb.Entry) (accepted bool) {
 	li := r.raftLog.lastIndex()
+	if len(es) == 1 {
+		c := cloneEntryDirect(es[0], r.Term, li+1)
+		if c == nil {
+			c = proto.Clone(es[0]).(*pb.Entry)
+			c.Term = new(r.Term)
+			c.Index = new(li + 1)
+		}
+		if !r.increaseUncommittedSizeOne(c) {
+			r.logger.Warningf(
+				"%x appending new entries to log would exceed uncommitted entry size limit; dropping proposal",
+				r.id,
+			)
+			return false
+		}
+		if StateTraceDeployed {
+			traceReplicate(r, c)
+		}
+		li = r.raftLog.appendOne(c)
+		r.appendSelfAck(li)
+		return true
+	}
 	cloned := make([]*pb.Entry, len(es))
 	for i := range es {
 		if c := cloneEntryDirect(es[i], r.Term, li+1+uint64(i)); c != nil {
@@ -771,26 +817,7 @@ func (r *raft) appendEntry(es ...*pb.Entry) (accepted bool) {
 	// been durably persisted (since it doesn't send an MsgApp to itself). This
 	// response message will be added to msgsAfterAppend and delivered back to
 	// this node after these entries have been written to stable storage.
-	var s *msgSlab
-	if !r.recycle && !StateTraceDeployed {
-		for i := range r.selfAckSlots {
-			if !r.selfAckSlots[i].busy {
-				s = &r.selfAckSlots[i]
-				s.busy = true
-				break
-			}
-		}
-	}
-	if s == nil {
-		s = new(msgSlab)
-	}
-	s.from = r.id
-	s.to = r.id
-	s.index = li
-	s.term = r.Term
-	s.msg = pb.Message{From: &s.from, To: &s.to, Type: &ptrMsgAppResp, Index: &s.index, Term: &s.term}
-	r.msgsAfterAppend = append(r.msgsAfterAppend, &s.msg)
-	traceSendMessage(r, &s.msg)
+	r.appendSelfAck(li)
 	return true
 }
 
@@ -1748,7 +1775,7 @@ func (r *raft) handleAppendEntries(m *pb.Message) {
 	a := logSliceFromMsgApp(m)
 
 	if a.prev.index < r.raftLog.committed {
-		s := new(msgSlab)
+		s := r.allocSyncMsgSlab()
 		s.from = r.id
 		s.to = m.GetFrom()
 		s.index = r.raftLog.committed
@@ -1759,7 +1786,7 @@ func (r *raft) handleAppendEntries(m *pb.Message) {
 		return
 	}
 	if mlastIndex, ok := r.raftLog.maybeAppend(a, m.GetCommit()); ok {
-		s := new(msgSlab)
+		s := r.allocSyncMsgSlab()
 		s.from = r.id
 		s.to = m.GetFrom()
 		s.index = mlastIndex
@@ -1774,7 +1801,7 @@ func (r *raft) handleAppendEntries(m *pb.Message) {
 
 	hintIndex := min(m.GetIndex(), r.raftLog.lastIndex())
 	hintIndex, hintTerm := r.raftLog.findConflictByTerm(hintIndex, m.GetLogTerm())
-	s := new(msgSlab)
+	s := r.allocSyncMsgSlab()
 	s.from = r.id
 	s.to = m.GetFrom()
 	s.index = m.GetIndex()
@@ -2060,6 +2087,15 @@ func (r *raft) responseToReadIndexReq(req *pb.Message, readIndex uint64) *pb.Mes
 //
 // Empty payloads are never refused. This is used both for appending an empty
 // entry at a new leader's term, as well as leaving a joint configuration.
+func (r *raft) increaseUncommittedSizeOne(e *pb.Entry) bool {
+	s := payloadSize(e)
+	if r.uncommittedSize > 0 && s > 0 && r.uncommittedSize+s > r.maxUncommittedSize {
+		return false
+	}
+	r.uncommittedSize += s
+	return true
+}
+
 func (r *raft) increaseUncommittedSize(ents []*pb.Entry) bool {
 	s := payloadsSize(ents)
 	if r.uncommittedSize > 0 && s > 0 && r.uncommittedSize+s > r.maxUncommittedSize {
