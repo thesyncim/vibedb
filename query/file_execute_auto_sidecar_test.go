@@ -143,18 +143,13 @@ func TestAutoSidecarDefaultSQLDispatchAndParity(t *testing.T) {
 		t.Fatalf("warm auto-wired VSB1 query allocated %.2f times, want 0", a)
 	}
 
-	// Verify Table.Close detaches FileBSIBundle before Munmap (zero dangling pointers).
-	id := lookupFileBSI(&snap).Identity().StoreID
+	// Verify Table.Close clears instance-owned FileBSIBundle before Munmap (zero dangling pointers).
 	snap.Close()
 	if err := rt.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if p := fileBSIRegistry.Load(); p != nil {
-		for _, cur := range *p {
-			if cur.Identity().StoreID == id {
-				t.Fatal("expected Table.Close to detach FileBSIBundle before Munmap")
-			}
-		}
+	if rt.AttachedBSI() != nil {
+		t.Fatal("expected Table.Close to clear instance-owned FileBSIBundle before Munmap")
 	}
 }
 
@@ -220,9 +215,9 @@ func BenchmarkAutoSidecarSQLQueries(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			AttachFileBSI(bundle)
+			AttachFileBSI(&snap, bundle)
 			defer func() {
-				DetachFileBSI(bundle.Identity().StoreID)
+				DetachFileBSI(&snap)
 			}()
 			if err := tc.q.RunInto(&e, src); err != nil {
 				b.Fatal(err)

@@ -102,12 +102,12 @@ func assertBSIResultsEqual(t *testing.T, name string, got, want *Result) {
 
 func TestFileBSIQueryParityAndStaleness(t *testing.T) {
 	const rows = 8192
-	tbl, snap, storeID := buildFileBSITestTable(t, rows)
+	tbl, snap, _ := buildFileBSITestTable(t, rows)
 	bundle, err := BuildFileBSIBundle(snap, []string{"/price"}, []string{"/country", "/plan", "/endpoint"}, 128)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer DetachFileBSI(storeID)
+	defer DetachFileBSI(snap)
 
 	queries := []struct {
 		name string
@@ -168,12 +168,12 @@ func TestFileBSIQueryParityAndStaleness(t *testing.T) {
 	var execBase, execBSI Exec
 	for _, tc := range queries {
 		// Baseline without BSI attached.
-		DetachFileBSI(storeID)
+		DetachFileBSI(snap)
 		if err := tc.q.RunInto(&execBase, FromFile(snap)); err != nil {
 			t.Fatalf("%s baseline: %v", tc.name, err)
 		}
 		// Live BSI dispatch!
-		AttachFileBSI(bundle)
+		AttachFileBSI(snap, bundle)
 		if err := tc.q.RunInto(&execBSI, FromFile(snap)); err != nil {
 			t.Fatalf("%s bsi: %v", tc.name, err)
 		}
@@ -207,13 +207,13 @@ func TestFileBSIQueryZeroAllocs(t *testing.T) {
 	// 12,288 rows puts VRP1 bit-slices above vrpMaxArr (4,096) into zero-copy
 	// RoaringBitmap mode so all three BSI query shapes stay on the BSI lane.
 	const rows = 12288
-	_, snap, storeID := buildFileBSITestTable(t, rows)
+	_, snap, _ := buildFileBSITestTable(t, rows)
 	bundle, err := BuildFileBSIBundle(snap, []string{"/price"}, []string{"/country", "/plan", "/endpoint"}, 128)
 	if err != nil {
 		t.Fatal(err)
 	}
-	AttachFileBSI(bundle)
-	defer DetachFileBSI(storeID)
+	AttachFileBSI(snap, bundle)
+	defer DetachFileBSI(snap)
 
 	src := FromFile(snap)
 	var e Exec
@@ -263,12 +263,12 @@ func TestFileBSIQueryZeroAllocs(t *testing.T) {
 
 func BenchmarkFileBSIQuery(b *testing.B) {
 	const rows = 32768
-	_, snap, storeID := buildFileBSITestTable(b, rows)
+	_, snap, _ := buildFileBSITestTable(b, rows)
 	bundle, err := BuildFileBSIBundle(snap, []string{"/price"}, []string{"/country", "/plan", "/endpoint"}, 128)
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer DetachFileBSI(storeID)
+	defer DetachFileBSI(snap)
 	src := FromFile(snap)
 
 	queries := []struct {
@@ -302,7 +302,7 @@ func BenchmarkFileBSIQuery(b *testing.B) {
 	var e Exec
 	for _, tc := range queries {
 		b.Run(tc.name+"_BSI", func(b *testing.B) {
-			AttachFileBSI(bundle)
+			AttachFileBSI(snap, bundle)
 			_ = tc.q.RunInto(&e, src)
 			b.ReportAllocs()
 			for b.Loop() {
@@ -312,7 +312,7 @@ func BenchmarkFileBSIQuery(b *testing.B) {
 			}
 		})
 		b.Run(tc.name+"_Fallback", func(b *testing.B) {
-			DetachFileBSI(storeID)
+			DetachFileBSI(snap)
 			_ = tc.q.RunInto(&e, src)
 			b.ReportAllocs()
 			for b.Loop() {
@@ -395,7 +395,7 @@ func buildFileBSIVCC1TestTable(t testing.TB, rows int) (*durable.Table, *durable
 func TestFileBSIVCC1FDQueryParityAndZeroAllocs(t *testing.T) {
 	_, snap, sb := buildFileBSIVCC1TestTable(t, 8192)
 	bundle := FileBSIBundleFromSidecar(sb)
-	defer DetachFileBSI(bundle.Identity().StoreID)
+	defer DetachFileBSI(snap)
 	src := FromFile(snap)
 
 	queries := []struct {
@@ -415,11 +415,11 @@ func TestFileBSIVCC1FDQueryParityAndZeroAllocs(t *testing.T) {
 
 	var eBase, eVCC Exec
 	for _, tc := range queries {
-		DetachFileBSI(bundle.Identity().StoreID)
+		DetachFileBSI(snap)
 		if err := tc.q.RunInto(&eBase, src); err != nil {
 			t.Fatalf("%s base: %v", tc.name, err)
 		}
-		AttachFileBSI(bundle)
+		AttachFileBSI(snap, bundle)
 		if err := tc.q.RunInto(&eVCC, src); err != nil {
 			t.Fatalf("%s vcc: %v", tc.name, err)
 		}
@@ -427,7 +427,7 @@ func TestFileBSIVCC1FDQueryParityAndZeroAllocs(t *testing.T) {
 	}
 
 	// Zero-alloc gate warm.
-	AttachFileBSI(bundle)
+	AttachFileBSI(snap, bundle)
 	for _, tc := range queries {
 		for range 3 {
 			if err := tc.q.RunInto(&eVCC, src); err != nil {
@@ -447,14 +447,14 @@ func TestFileBSIVCC1FDQueryParityAndZeroAllocs(t *testing.T) {
 func BenchmarkFileBSIVCC1FD(b *testing.B) {
 	_, snap, sb := buildFileBSIVCC1TestTable(b, 32768)
 	bundle := FileBSIBundleFromSidecar(sb)
-	defer DetachFileBSI(bundle.Identity().StoreID)
+	defer DetachFileBSI(snap)
 	src := FromFile(snap)
 	q := Select(Count(), Sum("price")).Where(And(Cmp("currency", Eq, "EUR"), Cmp("price", Ge, 1000), Cmp("price", Le, 50000)))
 	qPure := Select(Count(), Sum("price")).Where(And(Cmp("service", Eq, "core"), Cmp("price", Ge, 1000), Cmp("price", Le, 50000)))
 	var e Exec
 
 	b.Run("VCC1_PureFD_SQL_Mmap", func(b *testing.B) {
-		AttachFileBSI(bundle)
+		AttachFileBSI(snap, bundle)
 		_ = qPure.RunInto(&e, src)
 		b.ReportAllocs()
 		for b.Loop() {
@@ -464,7 +464,7 @@ func BenchmarkFileBSIVCC1FD(b *testing.B) {
 		}
 	})
 	b.Run("VCC1_PureFD_Fallback", func(b *testing.B) {
-		DetachFileBSI(bundle.Identity().StoreID)
+		DetachFileBSI(snap)
 		_ = qPure.RunInto(&e, src)
 		b.ReportAllocs()
 		for b.Loop() {
@@ -474,7 +474,7 @@ func BenchmarkFileBSIVCC1FD(b *testing.B) {
 		}
 	})
 	b.Run("VCC1_FD_SQL_Mmap", func(b *testing.B) {
-		AttachFileBSI(bundle)
+		AttachFileBSI(snap, bundle)
 		_ = q.RunInto(&e, src)
 		b.ReportAllocs()
 		for b.Loop() {
@@ -484,7 +484,7 @@ func BenchmarkFileBSIVCC1FD(b *testing.B) {
 		}
 	})
 	b.Run("Fallback_SQL", func(b *testing.B) {
-		DetachFileBSI(bundle.Identity().StoreID)
+		DetachFileBSI(snap)
 		_ = q.RunInto(&e, src)
 		b.ReportAllocs()
 		for b.Loop() {

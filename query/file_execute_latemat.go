@@ -414,6 +414,8 @@ func (p *plan) tryRunLateMatAgg(pool *filePool, m *fileMerge) bool {
 			}
 		}
 	}
+	m.e.Options.EngineStats.SetEngine(ExplainEngineLateMat)
+	m.e.Options.EngineStats.AddZonemap(uint64(max(res.SkippedLeaves, 0)), uint64(max(res.Leaves-res.SkippedLeaves, 0)))
 	m.scanned = uint64(pool.job.snapshot.Len())
 	pool.scan.out.batches = 1
 	return true
@@ -604,6 +606,8 @@ func (p *plan) tryRunLateMatGroupBy(
 		e.file.fastGroups.release()
 	}
 	e.Workspace.groupKey = keyArena
+	e.Options.EngineStats.SetEngine(ExplainEngineLateMat)
+	e.Options.EngineStats.AddZonemap(uint64(max(res.SkippedLeaves, 0)), uint64(max(res.Leaves-res.SkippedLeaves, 0)))
 	stats.Workers = 1
 	stats.RowsScanned = snapshot.Len()
 	if seenInt && !seenStr {

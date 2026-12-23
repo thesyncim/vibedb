@@ -97,7 +97,7 @@ func TestAutoSidecarLifecycleAndFailClosed(t *testing.T) {
 
 	// Verify close hook fires before Munmap.
 	var detachedID [16]byte
-	RegisterAutoSidecarCloseHook(func(id [16]byte) {
+	tbl.RegisterCloseHook(func(id [16]byte) {
 		detachedID = id
 	})
 	wantID := tbl.storeID

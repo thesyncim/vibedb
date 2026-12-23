@@ -228,6 +228,7 @@ func (s *Statement) FillDirectPointValues(
 		CandidateRows: 1,
 		PeakBatchRows: 1,
 	}
+	e.Options.EngineStats.SetEngine(ExplainEngineDirectPoint)
 	return s.cursor(res), true, nil
 }
 
@@ -457,6 +458,7 @@ func (s *Statement) tryRunDirectPointRaw(e *Exec, raw []byte, args []any) (Curso
 		PeakBatchRows:  1,
 		PeakBatchBytes: int64(len(raw)),
 	}
+	e.Options.EngineStats.SetEngine(ExplainEngineDirectPoint)
 	return s.cursor(res), true, nil
 }
 

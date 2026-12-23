@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/internal/nodemem"
@@ -28,10 +27,6 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibejson/x/keyhash"
 )
-
-func init() {
-	durable.RegisterAutoSidecarCloseHook(DetachFileBSI)
-}
 
 // ExecOptions controls execution resource bounds. The zero value selects one
 // worker per GOMAXPROCS, the default batch, memory, result, exact-aggregate,
@@ -204,6 +199,10 @@ type ExecOptions struct {
 	// full inner-table materialization. Nil falls back to built-in snapshot
 	// exact-index probing when available.
 	JoinIndexSource IndexedJoinSource
+
+	// EngineStats optionally records execution-engine observability counters
+	// for EXPLAIN (ANALYZE, BUFFERS). Nil imposes zero overhead and zero allocs.
+	EngineStats *ExplainEngineStats
 }
 
 // fileWorkspace owns the reusable storage one durable execution needs beyond
@@ -772,7 +771,7 @@ func (p *plan) runFileInto(
 	if rangeSource == nil && len(p.joins) == 0 && len(p.marks) == 0 && snapshot.Len() > 0 && e.Options.Cancel == nil {
 		if sb := snapshot.AutoSidecarBundle(); sb != nil && lookupFileBSI(snapshot) == nil {
 			if fb := FileBSIBundleFromSidecar(sb); fb != nil {
-				AttachFileBSI(fb)
+				AttachFileBSI(snapshot, fb)
 			}
 		}
 		if handled, bsiErr := p.tryRunFileBSI(e, snapshot, stats); handled {
@@ -1240,6 +1239,7 @@ func (p *plan) runFileSnapshotBatched(
 		skipped := skipFilter.Metrics()
 		stats.DataSkippedRows = skipped.Rows
 		stats.DataSkippedStripes = skipped.Stripes
+		e.Options.EngineStats.AddZonemap(skipped.Stripes, 0)
 	}
 	stats.Batches = scan.batches + m.extra
 	stats.PeakBatchRows = max(scan.peakRows, m.peakRows)
@@ -4026,13 +4026,9 @@ func (b *FileBP128Bundle) matchesSnapshot(s *durable.Snapshot, fieldPath string)
 		b.FieldPath == fieldPath
 }
 
-var (
-	fileBP128RegistryMu sync.Mutex
-	fileBP128Registry   atomic.Pointer[[]*FileBP128Bundle]
-	fileBP128Pool       = sync.Pool{
-		New: func() any { return &fileBP128Scratch{} },
-	}
-)
+var fileBP128Pool = sync.Pool{
+	New: func() any { return &fileBP128Scratch{} },
+}
 
 type fileBP128Term struct {
 	hash uint64
@@ -4073,56 +4069,45 @@ func AttachFileBP128(snapshot *durable.Snapshot, idx *durable.BP128TableIndex) b
 		Router:     router,
 		Table:      idx,
 	}
-	fileBP128RegistryMu.Lock()
-	defer fileBP128RegistryMu.Unlock()
-	var old []*FileBP128Bundle
-	if p := fileBP128Registry.Load(); p != nil {
-		old = *p
-	}
-	next := make([]*FileBP128Bundle, 0, len(old)+1)
-	for _, cur := range old {
-		if cur.Router == router && cur.FieldPath == bundle.FieldPath {
-			continue
+	snapshot.UpdateAttachedBP128(func(cur any) any {
+		var old []*FileBP128Bundle
+		if s, ok := cur.([]*FileBP128Bundle); ok {
+			old = s
 		}
-		next = append(next, cur)
-	}
-	next = append(next, bundle)
-	fileBP128Registry.Store(&next)
+		next := make([]*FileBP128Bundle, 0, len(old)+1)
+		for _, item := range old {
+			if item.Router == router && item.FieldPath == bundle.FieldPath {
+				continue
+			}
+			next = append(next, item)
+		}
+		next = append(next, bundle)
+		return next
+	})
 	return true
 }
 
-// DetachFileBP128 removes any registered FileBP128Bundle for router.
-func DetachFileBP128(router *storeio.ResidentPrimaryRouter) {
-	if router == nil {
+// DetachFileBP128 removes any registered FileBP128Bundle on snapshot's Table instance.
+func DetachFileBP128(snapshot *durable.Snapshot) {
+	if snapshot == nil {
 		return
 	}
-	fileBP128RegistryMu.Lock()
-	defer fileBP128RegistryMu.Unlock()
-	p := fileBP128Registry.Load()
-	if p == nil {
-		return
-	}
-	old := *p
-	next := make([]*FileBP128Bundle, 0, len(old))
-	for _, cur := range old {
-		if cur.Router == router {
-			continue
-		}
-		next = append(next, cur)
-	}
-	if len(next) == 0 {
-		fileBP128Registry.Store(nil)
-		return
-	}
-	fileBP128Registry.Store(&next)
+	snapshot.SetAttachedBP128(nil)
 }
 
 func lookupFileBP128(s *durable.Snapshot, fieldPath string) *FileBP128Bundle {
-	p := fileBP128Registry.Load()
-	if p == nil {
+	if s == nil {
 		return nil
 	}
-	for _, b := range *p {
+	raw := s.AttachedBP128()
+	if raw == nil {
+		return nil
+	}
+	list, ok := raw.([]*FileBP128Bundle)
+	if !ok {
+		return nil
+	}
+	for _, b := range list {
 		if b.matchesSnapshot(s, fieldPath) {
 			return b
 		}
@@ -4322,7 +4307,7 @@ func (p *plan) tryRunFileFTSBP128(
 	n normalizedFileOptions,
 	stats ExecStats,
 ) (handled bool, err error) {
-	if fileBP128Registry.Load() == nil {
+	if snapshot.AttachedBP128() == nil {
 		return false, nil
 	}
 	spec := p.tinTopK
@@ -4462,6 +4447,7 @@ func (p *plan) tryRunFileFTSBP128(
 	e.Result.tinScoresActive = true
 	e.Result.tinSkipOffset = start
 	w.tinTopKPlan = p
+	e.Options.EngineStats.SetEngine(ExplainEngineBP128)
 	stats.Workers = 1
 	stats.IndexBounded = true
 	stats.CandidateRows = uint64(len(t.fetched))

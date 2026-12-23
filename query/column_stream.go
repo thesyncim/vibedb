@@ -208,6 +208,8 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 		if !handled {
 			return false, nil
 		}
+		e.Options.EngineStats.SetEngine(ExplainEngineCWPT)
+		e.Options.EngineStats.SetWire(ExplainWireCWPT, 0)
 		e.Stats.RowsScanned = uint64(rows)
 		e.Stats.CandidateRows = uint64(rows)
 		e.Stats.ProjectedRows = uint64(rows)
@@ -233,6 +235,8 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 				return true, rawErr
 			}
 			if handled {
+				e.Options.EngineStats.SetEngine(ExplainEngineCWPT)
+				e.Options.EngineStats.SetWire(ExplainWireCWPT, 0)
 				e.Stats.RowsScanned = uint64(rows)
 				e.Stats.CandidateRows = uint64(rows)
 				e.Stats.ProjectedRows = uint64(rows)

@@ -161,7 +161,7 @@ func TestCBOBSILaneSelectionAndParity(t *testing.T) {
 			return v
 		}
 		_, snap, bundle := buildCBOCrossoverTable(t, rows, withNulls)
-		t.Cleanup(func() { DetachFileBSI(bundle.Identity().StoreID) })
+		t.Cleanup(func() { DetachFileBSI(snap) })
 		v := tableVal{snap, bundle}
 		cache[k] = v
 		return v
@@ -171,7 +171,6 @@ func TestCBOBSILaneSelectionAndParity(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			tv := getTbl(tc.rows, tc.withNulls)
-			storeID := tv.bundle.Identity().StoreID
 			use, rsn, eval := evaluateCostDecisionForTest(t, tv.snap, tv.bundle, tc.q)
 			if use != tc.wantUse || rsn != tc.wantRsn {
 				t.Fatalf("got (use=%v, reason=%d), want (use=%v, reason=%d)", use, rsn, tc.wantUse, tc.wantRsn)
@@ -182,11 +181,11 @@ func TestCBOBSILaneSelectionAndParity(t *testing.T) {
 			}
 			// Parity check against forced fallback.
 			src := FromFile(tv.snap)
-			DetachFileBSI(storeID)
+			DetachFileBSI(tv.snap)
 			if err := tc.q.RunInto(&eBase, src); err != nil {
 				t.Fatalf("fallback: %v", err)
 			}
-			AttachFileBSI(tv.bundle)
+			AttachFileBSI(tv.snap, tv.bundle)
 			if err := tc.q.RunInto(&eGated, src); err != nil {
 				t.Fatalf("gated: %v", err)
 			}
@@ -198,7 +197,7 @@ func TestCBOBSILaneSelectionAndParity(t *testing.T) {
 	t.Run("VCC1_PureFD_8k", func(t *testing.T) {
 		_, snap, sb := buildFileBSIVCC1TestTable(t, 8192)
 		bundle := FileBSIBundleFromSidecar(sb)
-		defer DetachFileBSI(bundle.Identity().StoreID)
+		defer DetachFileBSI(snap)
 		qPure := Select(Count(), Sum("price")).Where(And(Cmp("service", Eq, "core"), Cmp("price", Ge, 1000), Cmp("price", Le, 50000)))
 		use, rsn, eval := evaluateCostDecisionForTest(t, snap, bundle, qPure)
 		if !use || rsn != bsiCostAllowVCCFD {
@@ -227,13 +226,12 @@ func BenchmarkCBOBSILaneCrossover(b *testing.B) {
 		}
 		for _, n := range sizes {
 			_, snap, bundle := buildCBOCrossoverTable(b, n, withNulls)
-			storeID := bundle.Identity().StoreID
 			src := FromFile(snap)
 			var e Exec
 			for _, sh := range shapes {
 				b.Run(fmt.Sprintf("%s_%d/%s/Gated", label, n, sh.name), func(b *testing.B) {
-					AttachFileBSI(bundle)
-					defer DetachFileBSI(storeID)
+					AttachFileBSI(snap, bundle)
+					defer DetachFileBSI(snap)
 					if err := sh.q.RunInto(&e, src); err != nil {
 						b.Fatal(err)
 					}
@@ -245,7 +243,7 @@ func BenchmarkCBOBSILaneCrossover(b *testing.B) {
 					}
 				})
 				b.Run(fmt.Sprintf("%s_%d/%s/NoBSI", label, n, sh.name), func(b *testing.B) {
-					DetachFileBSI(storeID)
+					DetachFileBSI(snap)
 					if err := sh.q.RunInto(&e, src); err != nil {
 						b.Fatal(err)
 					}
