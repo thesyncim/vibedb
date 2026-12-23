@@ -709,16 +709,8 @@ func (p *plan) runFileColumnarSingleRowAgg(
 	var scanErr error
 	if workers == 1 {
 		scanErr = snapshot.ScanColumnarInto(projCols, &sc.batch, func(b *columnbatch.Batch) error {
-			if err := e.Workspace.checkCanceled(); err != nil {
+			if ok, err := acceptColumnarBatch(&e.Workspace, b.Rows, &rowsScanned, &batches, &peakRows); !ok {
 				return err
-			}
-			if b.Rows == 0 {
-				return nil
-			}
-			batches++
-			rowsScanned += uint64(b.Rows)
-			if b.Rows > peakRows {
-				peakRows = b.Rows
 			}
 			return p.accumulateColumnarSingleRowBatch(b, sc.valToBatch, sc.numToBatch, sc.aggs, &sc.pred)
 		})
@@ -738,17 +730,9 @@ func (p *plan) runFileColumnarSingleRowAgg(
 			ws[w].peakRows = 0
 		}
 		scanErr = snapshot.ScanColumnarParallel(workers, projCols, func(w int, b *columnbatch.Batch) error {
-			if err := e.Workspace.checkCanceled(); err != nil {
-				return err
-			}
-			if b.Rows == 0 {
-				return nil
-			}
 			ww := &ws[w]
-			ww.batches++
-			ww.rowsScanned += uint64(b.Rows)
-			if b.Rows > ww.peakRows {
-				ww.peakRows = b.Rows
+			if ok, err := acceptColumnarBatch(&e.Workspace, b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
+				return err
 			}
 			return p.accumulateColumnarSingleRowBatch(b, sc.valToBatch, sc.numToBatch, ww.aggs, &ww.pred)
 		})
@@ -1085,16 +1069,8 @@ func (p *plan) runFileColumnarProjection(
 	}
 
 	scanErr := snapshot.ScanColumnarInto(projCols, &sc.batch, func(b *columnbatch.Batch) error {
-		if err := e.Workspace.checkCanceled(); err != nil {
+		if ok, err := acceptColumnarBatch(&e.Workspace, b.Rows, &rowsScanned, &batches, &peakRows); !ok {
 			return err
-		}
-		if b.Rows == 0 {
-			return nil
-		}
-		batches++
-		rowsScanned += uint64(b.Rows)
-		if b.Rows > peakRows {
-			peakRows = b.Rows
 		}
 
 		var sel []uint16
@@ -1776,16 +1752,8 @@ func (p *plan) runFileColumnarTopN(
 	var scanErr error
 	if workers == 1 {
 		scanErr = snapshot.ScanColumnarInto(projCols, &sc.batch, func(b *columnbatch.Batch) error {
-			if err := e.Workspace.checkCanceled(); err != nil {
+			if ok, err := acceptColumnarBatch(&e.Workspace, b.Rows, &rowsScanned, &batches, &peakRows); !ok {
 				return err
-			}
-			if b.Rows == 0 {
-				return nil
-			}
-			batches++
-			rowsScanned += uint64(b.Rows)
-			if b.Rows > peakRows {
-				peakRows = b.Rows
 			}
 			return processBatch(b, &sc.topN, &sc.pred)
 		})
@@ -1798,17 +1766,9 @@ func (p *plan) runFileColumnarTopN(
 			ws[w].peakRows = 0
 		}
 		scanErr = snapshot.ScanColumnarParallel(workers, projCols, func(w int, b *columnbatch.Batch) error {
-			if err := e.Workspace.checkCanceled(); err != nil {
-				return err
-			}
-			if b.Rows == 0 {
-				return nil
-			}
 			ww := &ws[w]
-			ww.batches++
-			ww.rowsScanned += uint64(b.Rows)
-			if b.Rows > ww.peakRows {
-				ww.peakRows = b.Rows
+			if ok, err := acceptColumnarBatch(&e.Workspace, b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
+				return err
 			}
 			return processBatch(b, &ww.topN, &ww.pred)
 		})
@@ -2216,63 +2176,69 @@ func (g *columnarGroupTable) matchKeyVals(entry *columnarGroupEntry, srcKeys []c
 	return true
 }
 
-func (g *columnarGroupTable) mergeFrom(src *columnarGroupTable, numGroupCols int, planCols []planColumn) bool {
+func (g *columnarGroupTable) mergeEntry(src *columnarGroupTable, se *columnarGroupEntry, numGroupCols int, planCols []planColumn) bool {
 	numAggs := len(planCols)
+	srcKeys := src.keys[se.keyStart : se.keyStart+numGroupCols]
+	if len(g.buckets) == 0 {
+		g.ensureCapacity(64)
+	} else if (len(g.entries)+1)*2 > len(g.buckets) {
+		g.ensureCapacity(len(g.buckets) * 2)
+	}
+	mask := uint64(len(g.buckets) - 1)
+	slot := se.hash & mask
+	foundIdx := -1
+	for {
+		idx := g.buckets[slot]
+		if idx == 0 {
+			break
+		}
+		de := &g.entries[idx-1]
+		if de.hash == se.hash && g.matchKeyVals(de, srcKeys, src.arena) {
+			foundIdx = int(idx - 1)
+			break
+		}
+		slot = (slot + 1) & mask
+	}
+	if foundIdx >= 0 {
+		dstAggs := g.aggs[g.entries[foundIdx].aggStart:]
+		srcAggs := src.aggs[se.aggStart:]
+		for ci := 0; ci < numAggs; ci++ {
+			if planCols[ci].agg == aggNone {
+				continue
+			}
+			if !mergeColumnarAggState(&dstAggs[ci], &srcAggs[ci]) {
+				return false
+			}
+		}
+		return true
+	}
+	entryIdx := len(g.entries)
+	keyStart := len(g.keys)
+	for k := range srcKeys {
+		kv := srcKeys[k]
+		if !kv.isNull && kv.typ == columnbatch.TypeBytes {
+			raw := src.arena[kv.strOff : kv.strOff+kv.strLen]
+			kv.strOff = len(g.arena)
+			g.arena = append(g.arena, raw...)
+		}
+		g.keys = append(g.keys, kv)
+	}
+	aggStart := len(g.aggs)
+	g.aggs = append(g.aggs, src.aggs[se.aggStart:se.aggStart+numAggs]...)
+	g.entries = append(g.entries, columnarGroupEntry{
+		hash:     se.hash,
+		keyStart: keyStart,
+		aggStart: aggStart,
+	})
+	g.buckets[slot] = int32(entryIdx + 1)
+	return true
+}
+
+func (g *columnarGroupTable) mergeFrom(src *columnarGroupTable, numGroupCols int, planCols []planColumn) bool {
 	for ei := range src.entries {
-		se := &src.entries[ei]
-		srcKeys := src.keys[se.keyStart : se.keyStart+numGroupCols]
-		if len(g.buckets) == 0 {
-			g.ensureCapacity(64)
-		} else if (len(g.entries)+1)*2 > len(g.buckets) {
-			g.ensureCapacity(len(g.buckets) * 2)
+		if !g.mergeEntry(src, &src.entries[ei], numGroupCols, planCols) {
+			return false
 		}
-		mask := uint64(len(g.buckets) - 1)
-		slot := se.hash & mask
-		foundIdx := -1
-		for {
-			idx := g.buckets[slot]
-			if idx == 0 {
-				break
-			}
-			de := &g.entries[idx-1]
-			if de.hash == se.hash && g.matchKeyVals(de, srcKeys, src.arena) {
-				foundIdx = int(idx - 1)
-				break
-			}
-			slot = (slot + 1) & mask
-		}
-		if foundIdx >= 0 {
-			dstAggs := g.aggs[g.entries[foundIdx].aggStart:]
-			srcAggs := src.aggs[se.aggStart:]
-			for ci := 0; ci < numAggs; ci++ {
-				if planCols[ci].agg == aggNone {
-					continue
-				}
-				if !mergeColumnarAggState(&dstAggs[ci], &srcAggs[ci]) {
-					return false
-				}
-			}
-			continue
-		}
-		entryIdx := len(g.entries)
-		keyStart := len(g.keys)
-		for k := range srcKeys {
-			kv := srcKeys[k]
-			if !kv.isNull && kv.typ == columnbatch.TypeBytes {
-				raw := src.arena[kv.strOff : kv.strOff+kv.strLen]
-				kv.strOff = len(g.arena)
-				g.arena = append(g.arena, raw...)
-			}
-			g.keys = append(g.keys, kv)
-		}
-		aggStart := len(g.aggs)
-		g.aggs = append(g.aggs, src.aggs[se.aggStart:se.aggStart+numAggs]...)
-		g.entries = append(g.entries, columnarGroupEntry{
-			hash:     se.hash,
-			keyStart: keyStart,
-			aggStart: aggStart,
-		})
-		g.buckets[slot] = int32(entryIdx + 1)
 	}
 	return true
 }
@@ -2362,65 +2328,14 @@ func (g *columnarGroupTable) mergeFromPartition(
 	part int,
 	partShift uint,
 ) bool {
-	numAggs := len(planCols)
 	for ei := range src.entries {
 		se := &src.entries[ei]
 		if int(se.hash>>partShift) != part {
 			continue
 		}
-		srcKeys := src.keys[se.keyStart : se.keyStart+numGroupCols]
-		if len(g.buckets) == 0 {
-			g.ensureCapacity(64)
-		} else if (len(g.entries)+1)*2 > len(g.buckets) {
-			g.ensureCapacity(len(g.buckets) * 2)
+		if !g.mergeEntry(src, se, numGroupCols, planCols) {
+			return false
 		}
-		mask := uint64(len(g.buckets) - 1)
-		slot := se.hash & mask
-		foundIdx := -1
-		for {
-			idx := g.buckets[slot]
-			if idx == 0 {
-				break
-			}
-			de := &g.entries[idx-1]
-			if de.hash == se.hash && g.matchKeyVals(de, srcKeys, src.arena) {
-				foundIdx = int(idx - 1)
-				break
-			}
-			slot = (slot + 1) & mask
-		}
-		if foundIdx >= 0 {
-			dstAggs := g.aggs[g.entries[foundIdx].aggStart:]
-			srcAggs := src.aggs[se.aggStart:]
-			for ci := 0; ci < numAggs; ci++ {
-				if planCols[ci].agg == aggNone {
-					continue
-				}
-				if !mergeColumnarAggState(&dstAggs[ci], &srcAggs[ci]) {
-					return false
-				}
-			}
-			continue
-		}
-		entryIdx := len(g.entries)
-		keyStart := len(g.keys)
-		for k := range srcKeys {
-			kv := srcKeys[k]
-			if !kv.isNull && kv.typ == columnbatch.TypeBytes {
-				raw := src.arena[kv.strOff : kv.strOff+kv.strLen]
-				kv.strOff = len(g.arena)
-				g.arena = append(g.arena, raw...)
-			}
-			g.keys = append(g.keys, kv)
-		}
-		aggStart := len(g.aggs)
-		g.aggs = append(g.aggs, src.aggs[se.aggStart:se.aggStart+numAggs]...)
-		g.entries = append(g.entries, columnarGroupEntry{
-			hash:     se.hash,
-			keyStart: keyStart,
-			aggStart: aggStart,
-		})
-		g.buckets[slot] = int32(entryIdx + 1)
 	}
 	return true
 }
@@ -2584,78 +2499,52 @@ func (d *columnarDenseTable) metaMatches(kind columnarCompactKind, keyType colum
 	return d.kind == kind && d.keyType == keyType && d.keyScale == keyScale && d.valType == valType && d.valScale == valScale
 }
 
+func acceptColumnarBatch(ws *Workspace, rows int, rowsScanned, batches *uint64, peakRows *int) (bool, error) {
+	if err := ws.checkCanceled(); err != nil {
+		return false, err
+	}
+	if rows == 0 {
+		return false, nil
+	}
+	*batches++
+	*rowsScanned += uint64(rows)
+	if rows > *peakRows {
+		*peakRows = rows
+	}
+	return true, nil
+}
+
+func growDenseSlice[T any](s []T, oldSpan, newSpan, shift int) []T {
+	if cap(s) < newSpan {
+		allocSize := min(max(newSpan, cap(s)*2), columnarDenseMaxSpan)
+		next := make([]T, newSpan, allocSize)
+		if oldSpan > 0 {
+			copy(next[shift:shift+oldSpan], s[:oldSpan])
+		}
+		return next
+	}
+	s = s[:newSpan]
+	if shift > 0 && oldSpan > 0 {
+		copy(s[shift:shift+oldSpan], s[:oldSpan])
+		clear(s[:shift])
+		if shift+oldSpan < newSpan {
+			clear(s[shift+oldSpan : newSpan])
+		}
+	} else if newSpan > oldSpan {
+		clear(s[oldSpan:newSpan])
+	}
+	return s
+}
+
 func (d *columnarDenseTable) ensureBacking(newSpan, shift int) {
 	oldSpan := d.span
 	switch d.kind {
 	case compactCountOnly:
-		if cap(d.counts) < newSpan {
-			allocSize := max(newSpan, cap(d.counts)*2)
-			if allocSize > columnarDenseMaxSpan {
-				allocSize = columnarDenseMaxSpan
-			}
-			next := make([]int64, newSpan, allocSize)
-			if oldSpan > 0 {
-				copy(next[shift:shift+oldSpan], d.counts[:oldSpan])
-			}
-			d.counts = next
-		} else {
-			d.counts = d.counts[:newSpan]
-			if shift > 0 && oldSpan > 0 {
-				copy(d.counts[shift:shift+oldSpan], d.counts[:oldSpan])
-				clear(d.counts[:shift])
-				if shift+oldSpan < newSpan {
-					clear(d.counts[shift+oldSpan : newSpan])
-				}
-			} else if newSpan > oldSpan {
-				clear(d.counts[oldSpan:newSpan])
-			}
-		}
+		d.counts = growDenseSlice(d.counts, oldSpan, newSpan, shift)
 	case compactCountSumF64:
-		if cap(d.f64Slots) < newSpan {
-			allocSize := max(newSpan, cap(d.f64Slots)*2)
-			if allocSize > columnarDenseMaxSpan {
-				allocSize = columnarDenseMaxSpan
-			}
-			next := make([]denseCountSumF64, newSpan, allocSize)
-			if oldSpan > 0 {
-				copy(next[shift:shift+oldSpan], d.f64Slots[:oldSpan])
-			}
-			d.f64Slots = next
-		} else {
-			d.f64Slots = d.f64Slots[:newSpan]
-			if shift > 0 && oldSpan > 0 {
-				copy(d.f64Slots[shift:shift+oldSpan], d.f64Slots[:oldSpan])
-				clear(d.f64Slots[:shift])
-				if shift+oldSpan < newSpan {
-					clear(d.f64Slots[shift+oldSpan : newSpan])
-				}
-			} else if newSpan > oldSpan {
-				clear(d.f64Slots[oldSpan:newSpan])
-			}
-		}
+		d.f64Slots = growDenseSlice(d.f64Slots, oldSpan, newSpan, shift)
 	case compactCountSumI64:
-		if cap(d.i64Slots) < newSpan {
-			allocSize := max(newSpan, cap(d.i64Slots)*2)
-			if allocSize > columnarDenseMaxSpan {
-				allocSize = columnarDenseMaxSpan
-			}
-			next := make([]denseCountSumI64, newSpan, allocSize)
-			if oldSpan > 0 {
-				copy(next[shift:shift+oldSpan], d.i64Slots[:oldSpan])
-			}
-			d.i64Slots = next
-		} else {
-			d.i64Slots = d.i64Slots[:newSpan]
-			if shift > 0 && oldSpan > 0 {
-				copy(d.i64Slots[shift:shift+oldSpan], d.i64Slots[:oldSpan])
-				clear(d.i64Slots[:shift])
-				if shift+oldSpan < newSpan {
-					clear(d.i64Slots[shift+oldSpan : newSpan])
-				}
-			} else if newSpan > oldSpan {
-				clear(d.i64Slots[oldSpan:newSpan])
-			}
-		}
+		d.i64Slots = growDenseSlice(d.i64Slots, oldSpan, newSpan, shift)
 	}
 }
 
@@ -2946,76 +2835,49 @@ func (st *columnarSparseTable) initMeta(kind columnarCompactKind, keyType column
 	}
 }
 
-func (st *columnarSparseTable) ensureCountCap(minCap int) {
-	if len(st.countSlots) >= minCap {
-		return
+func growSparseSlots[T any](old []T, minCap int, keyUsed func(*T) (int64, bool)) []T {
+	if len(old) >= minCap {
+		return old
 	}
 	size := 64
 	for size < minCap {
 		size <<= 1
 	}
-	old := st.countSlots
-	next := make([]sparseSlotCount, size)
+	next := make([]T, size)
 	mask := uint64(size - 1)
 	for i := range old {
-		if old[i].count == 0 {
+		key, used := keyUsed(&old[i])
+		if !used {
 			continue
 		}
-		idx := columnbatch.MixHash64(0, uint64(old[i].key)) & mask
-		for next[idx].count != 0 {
+		idx := columnbatch.MixHash64(0, uint64(key)) & mask
+		for {
+			if _, occ := keyUsed(&next[idx]); !occ {
+				break
+			}
 			idx = (idx + 1) & mask
 		}
 		next[idx] = old[i]
 	}
-	st.countSlots = next
+	return next
+}
+
+func (st *columnarSparseTable) ensureCountCap(minCap int) {
+	st.countSlots = growSparseSlots(st.countSlots, minCap, func(s *sparseSlotCount) (int64, bool) {
+		return s.key, s.count != 0
+	})
 }
 
 func (st *columnarSparseTable) ensureF64Cap(minCap int) {
-	if len(st.f64Slots) >= minCap {
-		return
-	}
-	size := 64
-	for size < minCap {
-		size <<= 1
-	}
-	old := st.f64Slots
-	next := make([]sparseSlotF64, size)
-	mask := uint64(size - 1)
-	for i := range old {
-		if old[i].count == 0 {
-			continue
-		}
-		idx := columnbatch.MixHash64(0, uint64(old[i].key)) & mask
-		for next[idx].count != 0 {
-			idx = (idx + 1) & mask
-		}
-		next[idx] = old[i]
-	}
-	st.f64Slots = next
+	st.f64Slots = growSparseSlots(st.f64Slots, minCap, func(s *sparseSlotF64) (int64, bool) {
+		return s.key, s.count != 0
+	})
 }
 
 func (st *columnarSparseTable) ensureI64Cap(minCap int) {
-	if len(st.i64Slots) >= minCap {
-		return
-	}
-	size := 64
-	for size < minCap {
-		size <<= 1
-	}
-	old := st.i64Slots
-	next := make([]sparseSlotI64, size)
-	mask := uint64(size - 1)
-	for i := range old {
-		if old[i].count == 0 {
-			continue
-		}
-		idx := columnbatch.MixHash64(0, uint64(old[i].key)) & mask
-		for next[idx].count != 0 {
-			idx = (idx + 1) & mask
-		}
-		next[idx] = old[i]
-	}
-	st.i64Slots = next
+	st.i64Slots = growSparseSlots(st.i64Slots, minCap, func(s *sparseSlotI64) (int64, bool) {
+		return s.key, s.count != 0
+	})
 }
 
 func (st *columnarSparseTable) addCount(key, count int64) {
@@ -5942,16 +5804,8 @@ func (p *plan) runFileColumnarGroupedAgg(
 	var scanErr error
 	if workers == 1 {
 		scanErr = snapshot.ScanColumnarInto(projCols, &sc.batch, func(b *columnbatch.Batch) error {
-			if err := e.Workspace.checkCanceled(); err != nil {
+			if ok, err := acceptColumnarBatch(&e.Workspace, b.Rows, &rowsScanned, &batches, &peakRows); !ok {
 				return err
-			}
-			if b.Rows == 0 {
-				return nil
-			}
-			batches++
-			rowsScanned += uint64(b.Rows)
-			if b.Rows > peakRows {
-				peakRows = b.Rows
 			}
 			return p.processColumnarGroupBatch(sc, compactShape, b, &sc.groups, &sc.dense, &sc.sparse, &sc.localDense, &sc.pred, &sc.hashes, &sc.aggOps)
 		})
@@ -5993,17 +5847,9 @@ func (p *plan) runFileColumnarGroupedAgg(
 			ws[w].peakRows = 0
 		}
 		scanErr = snapshot.ScanColumnarParallel(workers, projCols, func(w int, b *columnbatch.Batch) error {
-			if err := e.Workspace.checkCanceled(); err != nil {
-				return err
-			}
-			if b.Rows == 0 {
-				return nil
-			}
 			ww := &ws[w]
-			ww.batches++
-			ww.rowsScanned += uint64(b.Rows)
-			if b.Rows > ww.peakRows {
-				ww.peakRows = b.Rows
+			if ok, err := acceptColumnarBatch(&e.Workspace, b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
+				return err
 			}
 			return p.processColumnarGroupBatch(sc, compactShape, b, &ww.groups, &ww.dense, &ww.sparse, &ww.localDense, &ww.pred, &ww.hashes, &ww.aggOps)
 		})

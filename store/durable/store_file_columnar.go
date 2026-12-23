@@ -1404,6 +1404,58 @@ func (w *columnarRewrite) release() {
 	columnarRewrites.Put(w)
 }
 
+type columnarLeafRange struct{ start, end int }
+
+func initColumnarUsedLocal(current []structuralLeaf) [storeio.TabletLocalIdentityLocalCount / 64]uint64 {
+	var used [storeio.TabletLocalIdentityLocalCount / 64]uint64
+	for _, leaf := range current {
+		if int(leaf.localID) < storeio.TabletLocalIdentityLocalCount {
+			used[leaf.localID>>6] |= uint64(1) << (leaf.localID & 63)
+		}
+	}
+	return used
+}
+
+func allocColumnarLocalID(
+	tabletID uint32,
+	usedLocal *[storeio.TabletLocalIdentityLocalCount / 64]uint64,
+) (uint16, storeio.BucketID, error) {
+	for wi, word := range usedLocal {
+		if word == ^uint64(0) {
+			continue
+		}
+		bit := bits.TrailingZeros64(^word)
+		usedLocal[wi] |= uint64(1) << bit
+		id := uint32(wi*64 + bit)
+		bucketU, ok := storeio.MakeTabletLocalIdentityBucket(tabletID, id)
+		if !ok {
+			return 0, 0, storeio.ErrSegmentedTabletRouterCorrupt
+		}
+		return uint16(id), storeio.BucketID(bucketU), nil
+	}
+	return 0, 0, ErrPrimaryMacroSplitRequired
+}
+
+func partitionColumnarKeysByFence(current []structuralLeaf, keys [][]byte) []columnarLeafRange {
+	ranges := make([]columnarLeafRange, len(current))
+	kIdx := 0
+	for lIdx := range current {
+		ranges[lIdx].start = kIdx
+		var nextFence []byte
+		if lIdx+1 < len(current) {
+			nextFence = current[lIdx+1].fence
+		}
+		for kIdx < len(keys) {
+			if nextFence != nil && bytes.Compare(keys[kIdx], nextFence) >= 0 {
+				break
+			}
+			kIdx++
+		}
+		ranges[lIdx].end = kIdx
+	}
+	return ranges
+}
+
 func (c *Table) putColumnarTabletLocked(
 	state *fileStoreState,
 	path *filePrimaryMutationPath,
@@ -1429,12 +1481,7 @@ func (c *Table) putColumnarTabletLocked(
 
 	// Track which localIDs are currently used in this tablet so splits can
 	// allocate free localIDs cleanly without heap allocation.
-	var usedLocal [storeio.TabletLocalIdentityLocalCount / 64]uint64
-	for _, leaf := range current {
-		if int(leaf.localID) < storeio.TabletLocalIdentityLocalCount {
-			usedLocal[leaf.localID>>6] |= uint64(1) << (leaf.localID & 63)
-		}
-	}
+	usedLocal := initColumnarUsedLocal(current)
 	var (
 		totalInserted int64
 		retiredLeaves = w.retired[:0]
@@ -1447,40 +1494,11 @@ func (c *Table) putColumnarTabletLocked(
 		if c.columnarTxExceedsBudget(len(stagedImages)+splitAllocs, len(retiredLeaves), 1) {
 			return 0, 0, storeio.ErrTooManyPages
 		}
-		for wi, word := range usedLocal {
-			if word == ^uint64(0) {
-				continue
-			}
-			bit := bits.TrailingZeros64(^word)
-			usedLocal[wi] |= uint64(1) << bit
-			id := uint32(wi*64 + bit)
-			bucketU, ok := storeio.MakeTabletLocalIdentityBucket(tabletID, id)
-			if !ok {
-				return 0, 0, storeio.ErrSegmentedTabletRouterCorrupt
-			}
-			return uint16(id), storeio.BucketID(bucketU), nil
-		}
-		return 0, 0, ErrPrimaryMacroSplitRequired
+		return allocColumnarLocalID(tabletID, &usedLocal)
 	}
 
 	// Partition incoming keys into the existing leaves of this tablet by fence.
-	type leafRange struct{ start, end int }
-	ranges := make([]leafRange, len(current))
-	kIdx := 0
-	for lIdx := range current {
-		ranges[lIdx].start = kIdx
-		var nextFence []byte
-		if lIdx+1 < len(current) {
-			nextFence = current[lIdx+1].fence
-		}
-		for kIdx < len(inKeys) {
-			if nextFence != nil && bytes.Compare(inKeys[kIdx], nextFence) >= 0 {
-				break
-			}
-			kIdx++
-		}
-		ranges[lIdx].end = kIdx
-	}
+	ranges := partitionColumnarKeysByFence(current, inKeys)
 
 	existingBatch, mergedBatch, splitBatch := &w.batches[0], &w.batches[1], &w.batches[2]
 
@@ -2343,46 +2361,11 @@ func (c *Table) deleteColumnarTabletLocked(
 		return 0, storeio.ErrGenerationOrder
 	}
 
-	var usedLocal [storeio.TabletLocalIdentityLocalCount / 64]uint64
-	for _, leaf := range current {
-		if int(leaf.localID) < storeio.TabletLocalIdentityLocalCount {
-			usedLocal[leaf.localID>>6] |= uint64(1) << (leaf.localID & 63)
-		}
-	}
+	usedLocal := initColumnarUsedLocal(current)
 	allocLocalID := func() (uint16, storeio.BucketID, error) {
-		for wi, word := range usedLocal {
-			if word == ^uint64(0) {
-				continue
-			}
-			bit := bits.TrailingZeros64(^word)
-			usedLocal[wi] |= uint64(1) << bit
-			id := uint32(wi*64 + bit)
-			bucketU, ok := storeio.MakeTabletLocalIdentityBucket(tabletID, id)
-			if !ok {
-				return 0, 0, storeio.ErrSegmentedTabletRouterCorrupt
-			}
-			return uint16(id), storeio.BucketID(bucketU), nil
-		}
-		return 0, 0, ErrPrimaryMacroSplitRequired
+		return allocColumnarLocalID(tabletID, &usedLocal)
 	}
-
-	type leafRange struct{ start, end int }
-	ranges := make([]leafRange, len(current))
-	kIdx := 0
-	for lIdx := range current {
-		ranges[lIdx].start = kIdx
-		var nextFence []byte
-		if lIdx+1 < len(current) {
-			nextFence = current[lIdx+1].fence
-		}
-		for kIdx < len(delKeys) {
-			if nextFence != nil && bytes.Compare(delKeys[kIdx], nextFence) >= 0 {
-				break
-			}
-			kIdx++
-		}
-		ranges[lIdx].end = kIdx
-	}
+	ranges := partitionColumnarKeysByFence(current, delKeys)
 
 	existingBatch, keptBatch, splitBatch := &w.batches[0], &w.batches[1], &w.batches[2]
 
