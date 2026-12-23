@@ -43,7 +43,7 @@ go test ./internal/unsafeaudit
 <summary>Files that import unsafe</summary>
 
 <!-- unsafe-file-list:start -->
-The root module contains 122 non-test Go files that import `unsafe`:
+The root module contains 148 non-test Go files that import `unsafe`:
 
 ```text
 autosplit/recorder.go
@@ -64,9 +64,20 @@ graph/traversal_stream.go
 graph/workspace.go
 internal/colbert/sealed_v2.go
 internal/colwire/decode.go
+internal/colwire/intvec.go
 internal/distributedtxn/replicated_codec.go
+internal/exchange/registry.go
 internal/gatewayruntime/serve_request_wire.go
+internal/hnsw/rabitq_fastscan_amd64.go
+internal/hnsw/rabitq_fastscan_arm64.go
+internal/hnsw/rabitq_simd_amd64.go
+internal/hnsw/rabitq_simd_arm64.go
 internal/hnsw/sealed_v2.go
+internal/pgfts/bm25_bp128_amd64.go
+internal/pgfts/bm25_bp128_arm64.go
+internal/pginput/simd_scan_amd64.go
+internal/pginput/simd_scan_arm64.go
+internal/raftservice/owner.go
 internal/raftstore/namespace_proof_darwin.go
 internal/raftstore/namespace_proof_linux.go
 internal/raftstore/preallocate_windows.go
@@ -85,8 +96,12 @@ internal/storeio/common_primary_leaf.go
 internal/storeio/common_primary_unified_scalar_capacity.go
 internal/storeio/compact_primary_integer_groups.go
 internal/storeio/compact_primary_merge.go
+internal/storeio/compact_primary_stripe.go
+internal/storeio/generation_leases.go
 internal/storeio/global_tablet_catalog.go
 internal/storeio/index_term_leaf.go
+internal/storeio/index_term_leaf_bp128_amd64.go
+internal/storeio/index_term_leaf_bp128_arm64.go
 internal/storeio/page_cache_directory.go
 internal/storeio/page_cache_inplace.go
 internal/storeio/page_checksum_simd_amd64.go
@@ -104,9 +119,12 @@ internal/storeio/sealed_mmap.go
 internal/storeio/sealed_mmap_windows.go
 internal/storeio/unified_canonical_form.go
 internal/tin/fold_wide.go
+internal/txnclock/history.go
 internal/vgraph/layout.go
 internal/vgraph/mmap_windows.go
+internal/wasmext/pool.go
 pgwire/extended.go
+pgwire/pgerror.go
 planner/memo.go
 planner/optimizer.go
 planner/statistics.go
@@ -121,15 +139,19 @@ query/correlation_slots.go
 query/exec.go
 query/exec_read_reuse.go
 query/file_candidates.go
-query/file_execute_groups.go
+query/file_group_index.go
 query/file_projection.go
 query/group_scratch.go
 query/heap_work_budget.go
 query/join_file.go
+query/join_inlj.go
 query/join_pair_budget.go
+query/join_pairs.go
 query/lateral_statement.go
+query/mutation_join.go
 query/portal_disk_unix.go
 query/recursive_fixpoint_storage.go
+query/relation_execute.go
 query/relation_join.go
 query/relation_runtime.go
 query/relation_spool.go
@@ -140,6 +162,7 @@ query/set_tree.go
 query/source_filter.go
 query/sql_scalar_statement.go
 query/sqlstmt_read_reuse.go
+query/table_batch.go
 query/window_kernel.go
 query/wire_cells.go
 sql/driver/insert_select_exec.go
@@ -153,13 +176,16 @@ sql/print.go
 store/durable/store_file_free_scratch.go
 store/durable/store_file_hole_punch_darwin.go
 store/durable/store_file_index_bound.go
+store/durable/store_file_journal_group.go
 store/durable/store_file_operations.go
 store/durable/store_file_primary_batch_tail.go
 store/durable/store_file_primary_concurrent.go
 store/durable/store_file_primary_fold_parallel.go
+store/durable/store_file_primary_rcu.go
 store/durable/store_file_primary_tail_checkpoint.go
 store/durable/store_file_primary_unified_overlay.go
 store/durable/store_file_resources.go
+store/durable/store_file_tin_ref.go
 store/segment.go
 store/store_document_template.go
 store/store_document_template_read.go

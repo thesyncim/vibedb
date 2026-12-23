@@ -1970,14 +1970,14 @@ func (e *compactStripeHeaderCacheEntry) materializeInto(
 ) {
 	// Every offset and length was validated against len(payload) when the entry
 	// was published, and matches() verified len(payload) == e.payloadLen.
-	base := unsafe.Pointer(&payload[0])
+	p := payload[:e.payloadLen]
 	v.header = CommonPrimaryLeafHeader{
 		StoreID:    storeID,
 		Generation: pageHeader.Generation,
 		Bucket:     bucket,
 		PageSize:   pageHeader.PageSize,
 	}
-	v.payload = payload
+	v.payload = p
 	v.rows = e.rows
 	v.shapeCount = e.shapeCount
 	v.shapeWidth = e.shapeWidth
@@ -1986,18 +1986,18 @@ func (e *compactStripeHeaderCacheEntry) materializeInto(
 	v.key.count = e.keyCount
 	v.key.dictCount = e.keyDictCount
 	v.key.encoded = e.keyEncoded
-	v.key.dictDir = unsafe.Slice((*byte)(unsafe.Add(base, e.keyDirOff)), e.keyDirLen)
-	v.key.dictData = unsafe.Slice((*byte)(unsafe.Add(base, e.keyDictOff)), e.keyDictLen)
-	v.key.data = unsafe.Slice((*byte)(unsafe.Add(base, e.keyDataOff)), e.keyDataLen)
-	v.slots = unsafe.Slice((*byte)(unsafe.Add(base, e.slotOff)), e.slotLen)
-	v.overflow = unsafe.Slice((*byte)(unsafe.Add(base, e.overflowOff)), e.overflowLen)
-	v.overflowRef = unsafe.Slice((*byte)(unsafe.Add(base, e.overRefOff)), e.overRefLen)
-	v.shapeCodes = unsafe.Slice((*byte)(unsafe.Add(base, e.shapeCodeOff)), e.shapeCodeLen)
-	v.rankTable = unsafe.Slice((*byte)(unsafe.Add(base, e.rankOff)), e.rankLen)
-	v.shapeDir = unsafe.Slice((*byte)(unsafe.Add(base, compactPrimaryHeaderBytes)), 4*e.shapeCount)
-	v.shapeData = unsafe.Slice((*byte)(unsafe.Add(base, e.shapeStart)), e.shapeLen)
+	v.key.dictDir = p[e.keyDirOff : e.keyDirOff+e.keyDirLen]
+	v.key.dictData = p[e.keyDictOff : e.keyDictOff+e.keyDictLen]
+	v.key.data = p[e.keyDataOff : e.keyDataOff+e.keyDataLen]
+	v.slots = p[e.slotOff : e.slotOff+e.slotLen]
+	v.overflow = p[e.overflowOff : e.overflowOff+e.overflowLen]
+	v.overflowRef = p[e.overRefOff : e.overRefOff+e.overRefLen]
+	v.shapeCodes = p[e.shapeCodeOff : e.shapeCodeOff+e.shapeCodeLen]
+	v.rankTable = p[e.rankOff : e.rankOff+e.rankLen]
+	v.shapeDir = p[compactPrimaryHeaderBytes : compactPrimaryHeaderBytes+4*e.shapeCount]
+	v.shapeData = p[e.shapeStart : e.shapeStart+e.shapeLen]
 	v.shapeStart = e.shapeStart
-	v.summaryRaw = unsafe.Slice((*byte)(unsafe.Add(base, e.summaryOff)), e.summaryLen)
+	v.summaryRaw = p[e.summaryOff : e.summaryOff+e.summaryLen]
 	v.summaryCount = e.summaryCount
 	v.hasUnion = e.hasUnion
 	v.stampBytes = e.stampBytes
@@ -2008,9 +2008,9 @@ func (e *compactStripeHeaderCacheEntry) materializeInto(
 		v.stamps.logicalWidth = e.stampLogW
 		v.stamps.indexWidth = e.stampIdxW
 		v.stamps.entries = e.stampEntries
-		v.stamps.walls = unsafe.Slice((*byte)(unsafe.Add(base, e.stampWallOff)), e.stampWallLen)
-		v.stamps.logicals = unsafe.Slice((*byte)(unsafe.Add(base, e.stampLogOff)), e.stampLogLen)
-		v.stamps.indexes = unsafe.Slice((*byte)(unsafe.Add(base, e.stampIdxOff)), e.stampIdxLen)
+		v.stamps.walls = p[e.stampWallOff : e.stampWallOff+e.stampWallLen]
+		v.stamps.logicals = p[e.stampLogOff : e.stampLogOff+e.stampLogLen]
+		v.stamps.indexes = p[e.stampIdxOff : e.stampIdxOff+e.stampIdxLen]
 	}
 }
 
