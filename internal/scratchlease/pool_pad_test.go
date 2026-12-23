@@ -41,25 +41,30 @@ func TestPoolZeroAllocsAndStress(t *testing.T) {
 	wg.Wait()
 }
 
-type unpaddedPool[T any] struct {
-	idle [8]atomic.Pointer[T]
+type poolSlot64[T any] struct {
+	ptr atomic.Pointer[T]
+	_   [56]byte
 }
 
-func (p *unpaddedPool[T]) get() *T {
+type padded64Pool[T any] struct {
+	idle [8]poolSlot64[T]
+}
+
+func (p *padded64Pool[T]) get() *T {
 	for i := range p.idle {
-		if v := p.idle[i].Load(); v != nil && p.idle[i].CompareAndSwap(v, nil) {
+		if v := p.idle[i].ptr.Load(); v != nil && p.idle[i].ptr.CompareAndSwap(v, nil) {
 			return v
 		}
 	}
 	return nil
 }
 
-func (p *unpaddedPool[T]) put(t *T) bool {
+func (p *padded64Pool[T]) put(t *T) bool {
 	if t == nil {
 		return false
 	}
 	for i := range p.idle {
-		if p.idle[i].Load() == nil && p.idle[i].CompareAndSwap(nil, t) {
+		if p.idle[i].ptr.Load() == nil && p.idle[i].ptr.CompareAndSwap(nil, t) {
 			return true
 		}
 	}
@@ -67,34 +72,34 @@ func (p *unpaddedPool[T]) put(t *T) bool {
 }
 
 func BenchmarkPoolGetPutParallel(b *testing.B) {
-	var unpadded unpaddedPool[[64]byte]
-	var padded Pool[[64]byte]
+	var pad64 padded64Pool[[64]byte]
+	var pad128 Pool[[64]byte]
 	for range 8 {
-		unpadded.put(new([64]byte))
-		padded.Put(new([64]byte))
+		pad64.put(new([64]byte))
+		pad128.Put(new([64]byte))
 	}
-	b.Run("Unpadded64B", func(b *testing.B) {
+	b.Run("Padded64B", func(b *testing.B) {
 		b.ReportAllocs()
 		b.RunParallel(func(pb *testing.PB) {
 			local := new([64]byte)
 			for pb.Next() {
-				if v := unpadded.get(); v != nil {
-					unpadded.put(v)
+				if v := pad64.get(); v != nil {
+					pad64.put(v)
 				} else {
-					unpadded.put(local)
+					pad64.put(local)
 				}
 			}
 		})
 	})
-	b.Run("CacheLinePadded", func(b *testing.B) {
+	b.Run("Padded128B", func(b *testing.B) {
 		b.ReportAllocs()
 		b.RunParallel(func(pb *testing.PB) {
 			local := new([64]byte)
 			for pb.Next() {
-				if v := padded.Get(); v != nil {
-					padded.Put(v)
+				if v := pad128.Get(); v != nil {
+					pad128.Put(v)
 				} else {
-					padded.Put(local)
+					pad128.Put(local)
 				}
 			}
 		})
