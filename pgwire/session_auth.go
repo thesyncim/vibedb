@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -312,7 +313,51 @@ func (s *session) negotiate(body []byte) error {
 	s.reportParameters()
 	s.w.backendKeyData(s.pid, s.secret)
 	s.w.readyForQuery(s.transactionStatus())
-	return s.flush()
+	if err := s.flush(); err != nil {
+		return err
+	}
+	if wireMode := s.params[SOTAWireParam]; wireMode != "" {
+		s.terminated = true
+		return s.serveSOTAWireUpgrade(wireMode)
+	}
+	return nil
+}
+
+func (s *session) serveSOTAWireUpgrade(wireMode string) error {
+	if s.r.br.Buffered() != 0 {
+		return ErrSOTAWireProtocol
+	}
+	id := SessionIdentity{User: s.user, Database: s.database}
+	switch wireMode {
+	case SOTAWireVBP:
+		exec := s.server.opts.VBPExec
+		if s.server.opts.VBPExecFactory != nil {
+			var err error
+			exec, err = s.server.opts.VBPExecFactory(id)
+			if err != nil {
+				return err
+			}
+			if closer, ok := exec.(io.Closer); ok {
+				defer func() { _ = closer.Close() }()
+			}
+		}
+		if exec == nil {
+			return ErrSOTAWireUnsupported
+		}
+		return HandlePipelinedOrVBP(s.conn, SOTAWireModeVBP, SOTAWireConfig{
+			ReadTimeout:   s.server.opts.IdleSessionTimeout,
+			WriteTimeout:  s.server.opts.WriteTimeout,
+			VBPExec:       exec,
+			RequireCRC32C: s.server.opts.RequireVBPCRC32C,
+		})
+	case SOTAWireVZW1:
+		if s.server.opts.VZW1Handler == nil {
+			return ErrSOTAWireUnsupported
+		}
+		return s.server.opts.VZW1Handler(s.conn, id, s.server.opts.VZW1Budget, s.server.opts.VZW1Dicts)
+	default:
+		return ErrSOTAWireUnsupported
+	}
 }
 
 // startupParameter applies one startup-packet parameter.
@@ -354,6 +399,30 @@ func (s *session) startupParameter(name, value string) error {
 		"application_name", "extra_float_digits", "standard_conforming_strings",
 		"bytea_output", "search_path":
 		// Fall through to the shared policy below.
+	case SOTAWireParam:
+		switch value {
+		case "", SOTAWirePGv3:
+			delete(s.params, SOTAWireParam)
+			return nil
+		case SOTAWireVBP:
+			if s.server.opts.VBPExec == nil && s.server.opts.VBPExecFactory == nil {
+				return fatal(sqlstateFeatureNotSupported,
+					"_vibedb_wire=vbp is not enabled on this server")
+			}
+			s.params[SOTAWireParam] = SOTAWireVBP
+			return nil
+		case SOTAWireVZW1:
+			if s.server.opts.VZW1Handler == nil {
+				return fatal(sqlstateFeatureNotSupported,
+					"_vibedb_wire=vzw1 is not enabled on this server")
+			}
+			s.params[SOTAWireParam] = SOTAWireVZW1
+			return nil
+		default:
+			return fatal(sqlstateFeatureNotSupported,
+				fmt.Sprintf("unsupported _vibedb_wire mode %q; expected %q, %q, or %q",
+					value, SOTAWirePGv3, SOTAWireVBP, SOTAWireVZW1))
+		}
 	}
 	setting, refusal := resolveSettable(name)
 	if refusal != nil {
@@ -392,6 +461,9 @@ func (s *session) reportParameters() {
 	s.w.parameterStatus("integer_datetimes", "on")
 	s.w.parameterStatus("is_superuser", "off")
 	s.w.parameterStatus("session_authorization", s.user)
+	if wireMode := s.params[SOTAWireParam]; wireMode != "" {
+		s.w.parameterStatus(SOTAWireParam, wireMode)
+	}
 	for name, p := range parameters {
 		if p.report {
 			s.w.parameterStatus(name, s.params[name])
