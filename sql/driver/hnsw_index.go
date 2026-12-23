@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"math"
 	"os"
 	"path/filepath"
@@ -52,6 +53,7 @@ type hnswIndexMeta struct {
 	EfConstruction int    `json:"ef_construction"`
 	EfSearch       int    `json:"ef_search"`
 	RaBitQBits     int    `json:"rabitq_bits,omitempty"`
+	UseVVR1        bool   `json:"use_vvr1,omitempty"`
 	FileBase       string `json:"file_base"`
 }
 
@@ -68,6 +70,16 @@ type rbqEntryScratch struct {
 	hnsw      hnsw.SearchScratch
 }
 
+type vvr1EntryScratch struct {
+	vvr       hnsw.VamanaRaBitQScratch
+	vvrIDs    []uint32
+	vvrDists  []float32
+	candIDs   []uint64
+	candDists []float32
+	candFound []bool
+	hnsw      hnsw.SearchScratch
+}
+
 type hnswIndexEntry struct {
 	mu             sync.RWMutex
 	meta           hnswIndexMeta
@@ -76,11 +88,17 @@ type hnswIndexEntry struct {
 	vhnswPath      string
 	mapPath        string
 	rbqPath        string
+	vvr1Path       string
+	vvr1MapPath    string
 	colPtr         vibejson.CompiledPointer
 	idx            *hnsw.Index
 	rbqEx          *hnsw.IVFRaBitQEx
 	rbqDirty       bool
 	rbqScratchPool sync.Pool
+	vvr1           *hnsw.VamanaRaBitQ
+	vvr1DocIDs     []uint64
+	vvr1Dirty      bool
+	vvr1Pool       sync.Pool
 	nextDocID      uint64
 	docIDToKey     []string // dense 1-based docID -> storage key (slot 0 unused)
 	keyToDocID     map[string]uint64
@@ -287,20 +305,29 @@ func parseHNSWQuantName(s string) (hnsw.Quantization, string, error) {
 }
 
 func parseHNSWQuantAndRBQ(s string) (hnsw.Quantization, int, string, error) {
+	q, rbqBits, _, norm, err := parseHNSWQuantOptions(s)
+	return q, rbqBits, norm, err
+}
+
+func parseHNSWQuantOptions(s string) (hnsw.Quantization, int, bool, string, error) {
 	trimmed := strings.TrimSpace(s)
 	switch {
 	case trimmed == "" || sota5EqFoldASCII(trimmed, "sq8"):
-		return hnsw.QuantSQ8, 0, "sq8", nil
+		return hnsw.QuantSQ8, 0, false, "sq8", nil
 	case sota5EqFoldASCII(trimmed, "sq4"):
-		return hnsw.QuantSQ4, 0, "sq4", nil
+		return hnsw.QuantSQ4, 0, false, "sq4", nil
 	case sota5EqFoldASCII(trimmed, "f32") || sota5EqFoldASCII(trimmed, "float32") || sota5EqFoldASCII(trimmed, "none"):
-		return hnsw.QuantNone, 0, "f32", nil
+		return hnsw.QuantNone, 0, false, "f32", nil
 	case sota5EqFoldASCII(trimmed, "rabitq2") || sota5EqFoldASCII(trimmed, "rbq2"):
-		return hnsw.QuantSQ4, 2, "rabitq2", nil
+		return hnsw.QuantSQ4, 2, false, "rabitq2", nil
 	case sota5EqFoldASCII(trimmed, "rabitq4") || sota5EqFoldASCII(trimmed, "rbq4") || sota5EqFoldASCII(trimmed, "rabitq"):
-		return hnsw.QuantSQ4, 4, "rabitq4", nil
+		return hnsw.QuantSQ4, 4, false, "rabitq4", nil
+	case sota5EqFoldASCII(trimmed, "vamana2") || sota5EqFoldASCII(trimmed, "vvr2"):
+		return hnsw.QuantSQ4, 2, true, "vamana2", nil
+	case sota5EqFoldASCII(trimmed, "vamana") || sota5EqFoldASCII(trimmed, "vamana4") || sota5EqFoldASCII(trimmed, "vvr1") || sota5EqFoldASCII(trimmed, "vvr4"):
+		return hnsw.QuantSQ4, 4, true, "vamana4", nil
 	default:
-		return 0, 0, "", fmt.Errorf("vibedb: unsupported HNSW quantization %q (expected 'sq8', 'sq4', 'f32', 'rabitq2', or 'rabitq4')", s)
+		return 0, 0, false, "", fmt.Errorf("vibedb: unsupported HNSW quantization %q (expected 'sq8', 'sq4', 'f32', 'rabitq2', 'rabitq4', 'vamana2', or 'vamana4')", s)
 	}
 }
 
@@ -365,6 +392,156 @@ func (e *hnswIndexEntry) acquireRBQScratch() *rbqEntryScratch {
 
 func (e *hnswIndexEntry) releaseRBQScratch(s *rbqEntryScratch) {
 	e.rbqScratchPool.Put(s)
+}
+
+func (e *hnswIndexEntry) acquireVVR1Scratch() *vvr1EntryScratch {
+	if v := e.vvr1Pool.Get(); v != nil {
+		return v.(*vvr1EntryScratch)
+	}
+	return &vvr1EntryScratch{}
+}
+
+func (e *hnswIndexEntry) releaseVVR1Scratch(s *vvr1EntryScratch) {
+	e.vvr1Pool.Put(s)
+}
+
+func (e *hnswIndexEntry) searchVVR1Into(query []float32, searchK, ef int, dst []hnsw.SearchResult) ([]hnsw.SearchResult, error) {
+	s := e.acquireVVR1Scratch()
+	defer e.releaseVVR1Scratch(s)
+	return e.searchVVR1WithScratch(query, searchK, ef, s, dst)
+}
+
+func (e *hnswIndexEntry) searchVVR1WithScratch(query []float32, searchK, ef int, s *vvr1EntryScratch, dst []hnsw.SearchResult) ([]hnsw.SearchResult, error) {
+	vvr := e.vvr1
+	docIDs := e.vvr1DocIDs
+	if vvr == nil || len(docIDs) != vvr.Len() {
+		return dst[:0], nil
+	}
+	if ef <= 0 {
+		ef = e.meta.EfSearch
+	}
+	if !e.meta.KeepFloat32 || e.idx == nil {
+		if ef < searchK {
+			ef = searchK
+		}
+		var err error
+		s.vvrIDs, s.vvrDists, err = vvr.SearchInto(query, searchK, ef, &s.vvr, s.vvrIDs[:0], s.vvrDists[:0])
+		if err != nil {
+			return dst[:0], err
+		}
+		n := len(s.vvrIDs)
+		if cap(dst) < n {
+			dst = make([]hnsw.SearchResult, n)
+		} else {
+			dst = dst[:n]
+		}
+		for i := range n {
+			dst[i] = hnsw.SearchResult{ID: docIDs[s.vvrIDs[i]], Distance: s.vvrDists[i]}
+		}
+		return dst, nil
+	}
+
+	rerankK := max(searchK*4, 64)
+	if vvr.Bits() == 2 {
+		rerankK = max(searchK*8, 96)
+	}
+	if rerankK > vvr.Len() {
+		rerankK = vvr.Len()
+	}
+	searchEf := max(ef, rerankK)
+	var err error
+	s.vvrIDs, s.vvrDists, err = vvr.SearchInto(query, rerankK, searchEf, &s.vvr, s.vvrIDs[:0], s.vvrDists[:0])
+	if err != nil {
+		return dst[:0], err
+	}
+	nc := len(s.vvrIDs)
+	if nc == 0 {
+		return dst[:0], nil
+	}
+	if cap(s.candIDs) < nc {
+		s.candIDs = make([]uint64, nc)
+	} else {
+		s.candIDs = s.candIDs[:nc]
+	}
+	if cap(s.candDists) < nc {
+		s.candDists = make([]float32, nc)
+	} else {
+		s.candDists = s.candDists[:nc]
+	}
+	if cap(s.candFound) < nc {
+		s.candFound = make([]bool, nc)
+	} else {
+		s.candFound = s.candFound[:nc]
+	}
+	for i := range nc {
+		s.candIDs[i] = docIDs[s.vvrIDs[i]]
+	}
+	if err := e.idx.ScoreExactBatchWithScratch(query, s.candIDs, &s.hnsw, s.candDists, s.candFound); err != nil {
+		return dst[:0], err
+	}
+	if cap(dst) < nc {
+		dst = make([]hnsw.SearchResult, nc)
+	} else {
+		dst = dst[:nc]
+	}
+	out := 0
+	for i := range nc {
+		if !s.candFound[i] {
+			continue
+		}
+		dst[out] = hnsw.SearchResult{ID: s.candIDs[i], Distance: s.candDists[i]}
+		out++
+	}
+	dst = dst[:out]
+	slices.SortFunc(dst, cmpHNSWSearchResult)
+	if len(dst) > searchK {
+		dst = dst[:searchK]
+	}
+	return dst, nil
+}
+
+var vvr1MapMagic = [8]byte{'V', 'V', 'R', 'M', 'A', 'P', '0', '1'}
+var vvr1MapCRC32C = crc32.MakeTable(crc32.Castagnoli)
+
+func saveVVR1MapFile(path string, docIDs []uint64, syncDirFn func(string) error) error {
+	payloadLen := len(docIDs) * 8
+	buf := make([]byte, 8+4+payloadLen+4)
+	copy(buf[:8], vvr1MapMagic[:])
+	binary.LittleEndian.PutUint32(buf[8:12], uint32(len(docIDs)))
+	off := 12
+	for _, id := range docIDs {
+		binary.LittleEndian.PutUint64(buf[off:off+8], id)
+		off += 8
+	}
+	sum := crc32.Checksum(buf[:off], vvr1MapCRC32C)
+	binary.LittleEndian.PutUint32(buf[off:off+4], sum)
+	return atomicWriteFile(path, buf, syncDirFn)
+}
+
+func loadVVR1MapFile(path string) ([]uint64, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) < 16 || !bytes.Equal(raw[:8], vvr1MapMagic[:]) {
+		return nil, errors.New("vibedb: corrupt VVR1 docID map header")
+	}
+	n := int(binary.LittleEndian.Uint32(raw[8:12]))
+	wantLen := 12 + n*8 + 4
+	if n < 0 || len(raw) != wantLen {
+		return nil, errors.New("vibedb: corrupt VVR1 docID map length")
+	}
+	wantCRC := binary.LittleEndian.Uint32(raw[wantLen-4:])
+	if crc32.Checksum(raw[:wantLen-4], vvr1MapCRC32C) != wantCRC {
+		return nil, errors.New("vibedb: corrupt VVR1 docID map CRC32C")
+	}
+	out := make([]uint64, n)
+	off := 12
+	for i := range n {
+		out[i] = binary.LittleEndian.Uint64(raw[off : off+8])
+		off += 8
+	}
+	return out, nil
 }
 
 func (e *hnswIndexEntry) searchRBQExInto(query []float32, searchK, ef int, dst []hnsw.SearchResult) ([]hnsw.SearchResult, error) {
@@ -615,6 +792,18 @@ func (e *hnswIndexEntry) persistLocked(tableGen uint64, syncDirFn func(string) e
 	} else {
 		_ = os.Remove(e.rbqPath)
 	}
+	if e.vvr1 != nil && !e.vvr1Dirty && len(e.vvr1DocIDs) == e.vvr1.Len() {
+		raw := e.vvr1.MarshalAppend(nil)
+		if err := atomicWriteFile(e.vvr1Path, raw, syncDirFn); err != nil {
+			return fmt.Errorf("vibedb: save VVR1 index %q: %w", e.meta.Name, err)
+		}
+		if err := saveVVR1MapFile(e.vvr1MapPath, e.vvr1DocIDs, syncDirFn); err != nil {
+			return fmt.Errorf("vibedb: save VVR1 map %q: %w", e.meta.Name, err)
+		}
+	} else {
+		_ = os.Remove(e.vvr1Path)
+		_ = os.Remove(e.vvr1MapPath)
+	}
 	if err := e.saveMapFileLocked(tableGen, syncDirFn); err != nil {
 		return fmt.Errorf("vibedb: save HNSW map %q: %w", e.meta.Name, err)
 	}
@@ -674,7 +863,28 @@ func (d *database) hnswRegistryLocked() (*hnswRegistry, error) {
 				entry.keyToDocID = keyToID
 				entry.meta.Dim = idx.Config().Dim
 				loaded = true
-				if entry.meta.RaBitQBits > 0 && idx.Len() > 0 {
+				if entry.meta.UseVVR1 && idx.Len() > 0 {
+					vvrRaw, vvrErr := os.ReadFile(entry.vvr1Path)
+					if vvrErr == nil {
+						if vvr, openErr := hnsw.OpenVamanaRaBitQZeroCopy(vvrRaw); openErr == nil &&
+							vvr.Bits() == entry.meta.RaBitQBits &&
+							vvr.Dim() == entry.meta.Dim &&
+							vvr.Metric() == entry.metric &&
+							vvr.Len() == idx.Len() {
+							if docIDs, mapErr := loadVVR1MapFile(entry.vvr1MapPath); mapErr == nil && len(docIDs) == vvr.Len() {
+								entry.vvr1 = vvr
+								entry.vvr1DocIDs = docIDs
+								entry.vvr1Dirty = false
+							} else {
+								loaded = false
+							}
+						} else {
+							loaded = false
+						}
+					} else {
+						loaded = false
+					}
+				} else if entry.meta.RaBitQBits > 0 && idx.Len() > 0 {
 					if rbq, rbqErr := hnsw.LoadIVFRaBitQExFromFile(entry.rbqPath); rbqErr == nil &&
 						rbq.Bits() == entry.meta.RaBitQBits &&
 						rbq.Dim() == entry.meta.Dim &&
@@ -719,7 +929,7 @@ func (d *database) newHNSWEntryFromMeta(meta hnswIndexMeta) (*hnswIndexEntry, er
 	if err != nil {
 		return nil, err
 	}
-	quant, rbqBits, normQuant, err := parseHNSWQuantAndRBQ(meta.Quantization)
+	quant, rbqBits, useVVR1, normQuant, err := parseHNSWQuantOptions(meta.Quantization)
 	if err != nil {
 		return nil, err
 	}
@@ -731,6 +941,9 @@ func (d *database) newHNSWEntryFromMeta(meta hnswIndexMeta) (*hnswIndexEntry, er
 	meta.Quantization = normQuant
 	if rbqBits > 0 {
 		meta.RaBitQBits = rbqBits
+	}
+	if useVVR1 {
+		meta.UseVVR1 = true
 	}
 	if meta.M <= 0 {
 		meta.M = hnsw.DefaultM
@@ -745,15 +958,17 @@ func (d *database) newHNSWEntryFromMeta(meta hnswIndexMeta) (*hnswIndexEntry, er
 		meta.FileBase = hnswFileBase(meta.Table, meta.Name)
 	}
 	return &hnswIndexEntry{
-		meta:       meta,
-		metric:     metric,
-		quant:      quant,
-		vhnswPath:  filepath.Join(d.dataDir, meta.FileBase+".vhnsw"),
-		mapPath:    filepath.Join(d.dataDir, meta.FileBase+".vhnsw.map"),
-		rbqPath:    filepath.Join(d.dataDir, meta.FileBase+".rbq2"),
-		colPtr:     colPtr,
-		docIDToKey: make([]string, 1),
-		keyToDocID: make(map[string]uint64),
+		meta:        meta,
+		metric:      metric,
+		quant:       quant,
+		vhnswPath:   filepath.Join(d.dataDir, meta.FileBase+".vhnsw"),
+		mapPath:     filepath.Join(d.dataDir, meta.FileBase+".vhnsw.map"),
+		rbqPath:     filepath.Join(d.dataDir, meta.FileBase+".rbq2"),
+		vvr1Path:    filepath.Join(d.dataDir, meta.FileBase+".vvr1"),
+		vvr1MapPath: filepath.Join(d.dataDir, meta.FileBase+".vvr1map"),
+		colPtr:      colPtr,
+		docIDToKey:  make([]string, 1),
+		keyToDocID:  make(map[string]uint64),
 	}, nil
 }
 
@@ -871,6 +1086,9 @@ func (d *database) rebuildHNSWEntryLocked(e *hnswIndexEntry, t *table) error {
 	e.idx = nil
 	e.rbqEx = nil
 	e.rbqDirty = false
+	e.vvr1 = nil
+	e.vvr1DocIDs = nil
+	e.vvr1Dirty = false
 
 	if t == nil || t.collection == nil {
 		if e.meta.Dim > 0 {
@@ -965,7 +1183,25 @@ func (d *database) rebuildHNSWEntryLocked(e *hnswIndexEntry, t *table) error {
 		}
 		e.idx = idx
 	}
-	if e.meta.RaBitQBits > 0 && dim > 0 && len(b.rbqDocIDs) > 0 {
+	if e.meta.UseVVR1 && dim > 0 && len(b.rbqDocIDs) > 0 {
+		maxDeg := min(max(e.meta.M*2, 16), 64)
+		lBuild := max(e.meta.EfConstruction, 64)
+		vvr, vvrErr := hnsw.BuildVamanaRaBitQ(hnsw.VamanaRaBitQConfig{
+			Dim:       dim,
+			Metric:    e.metric,
+			Bits:      e.meta.RaBitQBits,
+			MaxDegree: maxDeg,
+			LBuild:    lBuild,
+			Alpha:     1.2,
+			Seed:      hnsw.DefaultSeed,
+		}, b.rbqVecs)
+		if vvrErr != nil {
+			return vvrErr
+		}
+		e.vvr1 = vvr
+		e.vvr1DocIDs = slices.Clone(b.rbqDocIDs)
+		e.vvr1Dirty = false
+	} else if e.meta.RaBitQBits > 0 && dim > 0 && len(b.rbqDocIDs) > 0 {
 		kLists := hnswRBQLists(len(b.rbqDocIDs))
 		rbq, rbqErr := hnsw.BuildIVFRaBitQEx(b.rbqVecs, b.rbqDocIDs, dim, e.meta.RaBitQBits, kLists, 8, e.metric, hnsw.DefaultSeed)
 		if rbqErr != nil {
@@ -1162,12 +1398,13 @@ func (c *conn) execHNSWIndexDDL(ctx context.Context, ddl *preparedHNSWIndexDDL) 
 			}
 			meta.EfSearch = n
 		case "quantization", "quant":
-			_, rbqBits, normQuant, err := parseHNSWQuantAndRBQ(val)
+			_, rbqBits, useVVR1, normQuant, err := parseHNSWQuantOptions(val)
 			if err != nil {
 				return nil, err
 			}
 			meta.Quantization = normQuant
 			meta.RaBitQBits = rbqBits
+			meta.UseVVR1 = useVVR1
 		case "keep_float32":
 			b, err := strconv.ParseBool(sota5ToLowerASCIIFast(val))
 			if err != nil {
@@ -1258,6 +1495,8 @@ func (c *conn) execHNSWIndexDDL(ctx context.Context, ddl *preparedHNSWIndexDDL) 
 		_ = os.Remove(entry.vhnswPath)
 		_ = os.Remove(entry.mapPath)
 		_ = os.Remove(entry.rbqPath)
+		_ = os.Remove(entry.vvr1Path)
+		_ = os.Remove(entry.vvr1MapPath)
 		return nil, err
 	}
 	return result{}, nil
@@ -1313,6 +1552,8 @@ func (d *database) tryDropHNSWIndexLocked(drop *sqlast.DropIndexStmt) (bool, err
 	_ = os.Remove(removed.vhnswPath)
 	_ = os.Remove(removed.mapPath)
 	_ = os.Remove(removed.rbqPath)
+	_ = os.Remove(removed.vvr1Path)
+	_ = os.Remove(removed.vvr1MapPath)
 	_ = d.directorySync(d.dataDir)
 	return true, nil
 }
@@ -1358,6 +1599,9 @@ func (e *hnswIndexEntry) upsertKeyDocLocked(key string, doc []byte) {
 		if e.meta.RaBitQBits > 0 {
 			e.rbqDirty = true
 		}
+		if e.meta.UseVVR1 {
+			e.vvr1Dirty = true
+		}
 		e.dirty = true
 		e.dirtyOps++
 	}
@@ -1376,6 +1620,9 @@ func (e *hnswIndexEntry) deleteKeyLocked(key string) {
 	}
 	if e.meta.RaBitQBits > 0 {
 		e.rbqDirty = true
+	}
+	if e.meta.UseVVR1 {
+		e.vvr1Dirty = true
 	}
 	delete(e.keyToDocID, key)
 	if docID < uint64(len(e.docIDToKey)) {
@@ -1517,6 +1764,8 @@ func (d *database) hnswOnDropTableLocked(tableName string) {
 		_ = os.Remove(e.vhnswPath)
 		_ = os.Remove(e.mapPath)
 		_ = os.Remove(e.rbqPath)
+		_ = os.Remove(e.vvr1Path)
+		_ = os.Remove(e.vvr1MapPath)
 	}
 	_ = d.persistHNSWCatalogLocked()
 	_ = d.directorySync(d.dataDir)
@@ -2357,7 +2606,9 @@ func (c *conn) hnswQuerySource(
 
 	var results []hnsw.SearchResult
 	var searchErr error
-	if plan.filterStmt == nil && entry.rbqEx != nil && !entry.rbqDirty {
+	if plan.filterStmt == nil && entry.vvr1 != nil && !entry.vvr1Dirty {
+		results, searchErr = entry.searchVVR1Into(qvec, searchK, ef, c.hnswResults[:0])
+	} else if plan.filterStmt == nil && entry.rbqEx != nil && !entry.rbqDirty {
 		results, searchErr = entry.searchRBQExInto(qvec, searchK, ef, c.hnswResults[:0])
 	} else if plan.filterStmt == nil {
 		results, searchErr = idx.SearchInto(qvec, searchK, ef, c.hnswResults[:0])

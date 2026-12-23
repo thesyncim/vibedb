@@ -32,6 +32,9 @@ const (
 	// MMPlanGraphFirstExpand expands seed nodes through vgraph.Reader CSR edges,
 	// intersects with any BSI1/Roaring filter, and scores only the reachable frontier.
 	MMPlanGraphFirstExpand
+	// MMPlanVVR1Vamana executes unfiltered or broad dense vector search over a
+	// flat single-layer Vamana + RaBitQ-ex FastScan index (VVR1).
+	MMPlanVVR1Vamana
 )
 
 // String returns the canonical physical strategy name.
@@ -45,6 +48,8 @@ func (s MultiModalStrategy) String() string {
 		return "HybridBP128+RaBitQExFusion"
 	case MMPlanGraphFirstExpand:
 		return "GraphFirstCSR->Score"
+	case MMPlanVVR1Vamana:
+		return "VVR1Vamana+RaBitQEx"
 	default:
 		return "Unknown"
 	}
@@ -64,12 +69,16 @@ type MultiModalQuerySpec struct {
 	HasRelFilter  bool
 	RelExactCount uint64
 
-	// Dense Vector (RaBitQ-ex / IVFRaBitQEx).
-	HasVector bool
-	VectorDim uint32
-	HasIVF    bool
-	IVFLists  uint32
-	IVFNProbe uint32
+	// Dense Vector (RaBitQ-ex / IVFRaBitQEx / VVR1 Vamana).
+	HasVector      bool
+	VectorDim      uint32
+	HasIVF         bool
+	IVFLists       uint32
+	IVFNProbe      uint32
+	HasVVR1        bool
+	VVR1MaxDegree  uint16
+	VVR1Ef         uint32
+	NoLinearRaBitQ bool
 
 	// Full-Text (BP128 BM25).
 	HasFTS       bool
@@ -112,6 +121,8 @@ type MultiModalCostParams struct {
 	// Optional multiplicative recall penalty when IVF nprobe < kLists on a
 	// selective filter where unprobed clusters may drop matching documents.
 	SelectiveIVFRiskWeight float64
+	// Per-expanded-edge/candidate cost for VVR1 Vamana + RaBitQ-ex FastScan search.
+	VVR1StepCost float64
 }
 
 // DefaultMultiModalCostParams returns baseline Apple-Silicon/x86-64 calibrated
@@ -132,6 +143,7 @@ func DefaultMultiModalCostParams() MultiModalCostParams {
 		GraphFilterCheckCost:   0.06,
 		GraphFrontierScoreCost: 0.30,
 		SelectiveIVFRiskWeight: 18.0,
+		VVR1StepCost:           0.42,
 	}
 }
 
@@ -147,6 +159,7 @@ type MultiModalPlanChoice struct {
 	CostIVFPost    float64
 	CostHybridFuse float64
 	CostGraphFirst float64
+	CostVVR1       float64
 	ChosenCost     float64
 }
 
@@ -347,9 +360,8 @@ func PlanMultiModal(spec MultiModalQuerySpec, params MultiModalCostParams) Multi
 		}
 		subsetSelect := relCount * params.SubsetSelectRowCost
 		costBSIPre = preFilterDecode + blockCost + subsetSelect
-		if spec.HasFTS {
-			// Running BSI pre-filter alone would drop BM25 fusion; disallow unless
-			// caller explicitly forces it.
+		if spec.HasFTS || spec.NoLinearRaBitQ {
+			// Running BSI pre-filter alone would drop BM25 fusion or requires RaBitQExStore.
 			costBSIPre = math.Inf(1)
 		}
 	}
@@ -432,6 +444,26 @@ func PlanMultiModal(spec MultiModalQuerySpec, params MultiModalCostParams) Multi
 	}
 
 	// Choose minimum cost deterministically.
+	// Cost 5: Flat single-layer Vamana + RaBitQ-ex FastScan (VVR1).
+	// Selected for unfiltered dense vector queries where sublinear graph hops
+	// beat linear FastScan and IVF coarse probes with zero GC pointers.
+	costVVR1 := math.Inf(1)
+	if spec.HasVector && spec.HasVVR1 && !spec.HasRelFilter && !spec.HasFTS && !spec.HasGraph {
+		ef := float64(spec.VVR1Ef)
+		if ef < topK {
+			ef = max(topK*4, 64)
+		}
+		deg := float64(spec.VVR1MaxDegree)
+		if deg < 1 {
+			deg = 32
+		}
+		stepCost := params.VVR1StepCost
+		if stepCost <= 0 {
+			stepCost = 0.42
+		}
+		costVVR1 = ef * deg * stepCost
+	}
+
 	out := MultiModalPlanChoice{
 		Strategy:       MMPlanBSIPreFilterRaBitQ,
 		RelSelectivity: relSel,
@@ -442,6 +474,7 @@ func PlanMultiModal(spec MultiModalQuerySpec, params MultiModalCostParams) Multi
 		CostIVFPost:    costIVFPost,
 		CostHybridFuse: costHybrid,
 		CostGraphFirst: costGraph,
+		CostVVR1:       costVVR1,
 		ChosenCost:     costBSIPre,
 	}
 	if costIVFPost < out.ChosenCost {
@@ -464,6 +497,15 @@ func PlanMultiModal(spec MultiModalQuerySpec, params MultiModalCostParams) Multi
 		out.Strategy = MMPlanGraphFirstExpand
 		out.ChosenCost = costGraph
 		out.EstCandidates = float64(frontier) * relSel
+	}
+	if costVVR1 < out.ChosenCost {
+		out.Strategy = MMPlanVVR1Vamana
+		out.ChosenCost = costVVR1
+		ef := float64(spec.VVR1Ef)
+		if ef < topK {
+			ef = max(topK*4, 64)
+		}
+		out.EstCandidates = math.Min(n, ef)
 	}
 	return out
 }
@@ -502,12 +544,15 @@ type MultiModalQuery struct {
 // RaBitQ-ex, IVFRaBitQEx, BP128 BM25, FilteredFusionEngine (#1481), and
 // vgraph.Reader CSR engines with 0 B/op, 0 allocs/op warm.
 type MultiModalExecutor struct {
-	RaBitQ *hnsw.RaBitQExStore
-	IVF    *hnsw.IVFRaBitQEx
-	BM25   *pgfts.BP128Index
-	Graph  *vgraph.Reader
-	Fusion *hybrid.FilteredFusionEngine
-	Params MultiModalCostParams
+	RaBitQ     *hnsw.RaBitQExStore
+	IVF        *hnsw.IVFRaBitQEx
+	VVR1       *hnsw.VamanaRaBitQ
+	VVR1DocIDs []uint64 // optional ordinal -> docID map (nil == identity)
+	VVR1Ef     int
+	BM25       *pgfts.BP128Index
+	Graph      *vgraph.Reader
+	Fusion     *hybrid.FilteredFusionEngine
+	Params     MultiModalCostParams
 }
 
 // MultiModalScratch holds caller-owned reusable working buffers so warm calls
@@ -520,6 +565,9 @@ type MultiModalScratch struct {
 	topDists      []float32
 	ivfScratch    hnsw.IVFRaBitQExScratch
 	ivfOut        []hnsw.SearchResult
+	vvr1Scratch   hnsw.VamanaRaBitQScratch
+	vvr1IDs       []uint32
+	vvr1Dists     []float32
 	fusionSc      *hybrid.FilteredFusionScratch
 	graphSc       vgraph.TraverseScratch
 	graphNodes    []uint32
@@ -744,6 +792,9 @@ func (e *MultiModalExecutor) corpusRows() uint64 {
 	if e.IVF != nil && e.IVF.Len() > 0 {
 		return uint64(e.IVF.Len())
 	}
+	if e.VVR1 != nil && e.VVR1.Len() > 0 {
+		return uint64(e.VVR1.Len())
+	}
 	if e.BM25 != nil && e.BM25.NumDocs() > 0 {
 		return uint64(e.BM25.NumDocs())
 	}
@@ -780,7 +831,7 @@ func (e *MultiModalExecutor) buildSpec(q *MultiModalQuery) MultiModalQuerySpec {
 			spec.RelExactCount = cnt
 		}
 	}
-	if len(q.Dense) > 0 && (e.RaBitQ != nil || e.IVF != nil || (e.Fusion != nil && (e.Fusion.RaBitQ != nil || e.Fusion.IVFRaBitQ != nil))) {
+	if len(q.Dense) > 0 && (e.RaBitQ != nil || e.IVF != nil || e.VVR1 != nil || (e.Fusion != nil && (e.Fusion.RaBitQ != nil || e.Fusion.IVFRaBitQ != nil))) {
 		spec.HasVector = true
 		spec.VectorDim = uint32(len(q.Dense))
 		if e.IVF != nil && e.IVF.Lists() > 0 {
@@ -790,6 +841,18 @@ func (e *MultiModalExecutor) buildSpec(q *MultiModalQuery) MultiModalQuerySpec {
 				spec.IVFNProbe = uint32(q.IVFNProbe)
 			} else {
 				spec.IVFNProbe = uint32(e.IVF.Lists())
+			}
+		}
+		if e.VVR1 != nil && e.VVR1.Len() > 0 {
+			spec.HasVVR1 = true
+			spec.VVR1MaxDegree = uint16(min(e.VVR1.MaxDegree(), math.MaxUint16))
+			ef := e.VVR1Ef
+			if ef <= 0 {
+				ef = max(q.TopK*4, 64)
+			}
+			spec.VVR1Ef = uint32(ef)
+			if e.RaBitQ == nil {
+				spec.NoLinearRaBitQ = true
 			}
 		}
 	}
@@ -897,6 +960,8 @@ func (e *MultiModalExecutor) ExecuteForcedInto(strategy MultiModalStrategy, q *M
 		return e.execHybridFusion(q, sc)
 	case MMPlanGraphFirstExpand:
 		return e.execGraphFirst(q, sc)
+	case MMPlanVVR1Vamana:
+		return e.execVVR1Vamana(q, sc)
 	default:
 		return nil, ErrNoMultiModalEngine
 	}
@@ -952,6 +1017,37 @@ func (e *MultiModalExecutor) execBSIPreFilterRaBitQ(q *MultiModalQuery, sc *Mult
 			continue
 		}
 		out = mmInsertTopK(out, q.TopK, hybrid.Hit{DocID: uint64(id), Score: -d})
+	}
+	sc.out = out
+	return out, nil
+}
+
+func (e *MultiModalExecutor) execVVR1Vamana(q *MultiModalQuery, sc *MultiModalScratch) ([]hybrid.Hit, error) {
+	if e.VVR1 == nil || len(q.Dense) == 0 {
+		return nil, ErrNoMultiModalEngine
+	}
+	ef := e.VVR1Ef
+	if ef <= 0 {
+		ef = max(q.TopK*4, 64)
+	}
+	var err error
+	sc.vvr1IDs, sc.vvr1Dists, err = e.VVR1.SearchInto(q.Dense, q.TopK, ef, &sc.vvr1Scratch, sc.vvr1IDs[:0], sc.vvr1Dists[:0])
+	if err != nil {
+		return nil, err
+	}
+	n := len(sc.vvr1IDs)
+	out := sc.out[:0]
+	if cap(out) < n {
+		out = make([]hybrid.Hit, n)
+	} else {
+		out = out[:n]
+	}
+	for i := range n {
+		docID := uint64(sc.vvr1IDs[i])
+		if int(docID) < len(e.VVR1DocIDs) {
+			docID = e.VVR1DocIDs[docID]
+		}
+		out[i] = hybrid.Hit{DocID: docID, Score: -sc.vvr1Dists[i]}
 	}
 	sc.out = out
 	return out, nil

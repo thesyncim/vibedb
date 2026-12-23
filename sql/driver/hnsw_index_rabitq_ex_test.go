@@ -451,3 +451,292 @@ func BenchmarkHNSWRaBitQExVsF32(b *testing.B) {
 		})
 	}
 }
+
+func TestHNSWIndexVVR1LiveAndPersistence(t *testing.T) {
+	const (
+		numVecs  = 512
+		dim      = 128
+		clusters = 16
+		topK     = 10
+	)
+	all := makeClusteredUnitVectors(numVecs+24, dim, clusters, 777)
+	vecs := all[:numVecs]
+	queries := all[numVecs:]
+
+	dbPath := filepath.Join(t.TempDir(), "vvr1.db")
+	db, err := stdsql.Open("vibedb", dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`CREATE EXTENSION vector`); err != nil {
+		t.Fatalf("CREATE EXTENSION: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE docs (id INTEGER PRIMARY KEY, category TEXT, embedding VECTOR(128))`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	insertVectorDataset(t, db, vecs, 8)
+	if _, err := db.Exec(`CREATE INDEX idx_docs_vvr1 ON docs (embedding) USING hnsw WITH (m = 16, ef_construction = 80, quantization = 'vamana4', metric = 'cosine', keep_float32 = true)`); err != nil {
+		t.Fatalf("CREATE INDEX vamana4: %v", err)
+	}
+
+	rawConn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("Conn: %v", err)
+	}
+	var entry *hnswIndexEntry
+	if err := rawConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		entry = c.db.hnsw.lookupForQuery("docs", "/embedding", hnsw.MetricCosine)
+		return nil
+	}); err != nil {
+		t.Fatalf("Raw: %v", err)
+	}
+	_ = rawConn.Close()
+	if entry == nil || entry.vvr1 == nil || entry.vvr1Dirty || len(entry.vvr1DocIDs) != numVecs {
+		t.Fatalf("expected clean live entry.vvr1 with %d docIDs", numVecs)
+	}
+
+	// Verify Recall@10 >= 0.95 via live database/sql ORDER BY <=> LIMIT.
+	var recallSum float64
+	for qi := range 16 {
+		qv := queries[qi]
+		truth := bruteForceTopK(vecs, qv, hnsw.MetricCosine, topK, nil)
+		rows, err := db.Query(fmt.Sprintf(`SELECT id FROM docs ORDER BY embedding <=> '%s' LIMIT %d`, formatVecText(qv), topK))
+		if err != nil {
+			t.Fatalf("SELECT q=%d: %v", qi, err)
+		}
+		var got []int
+		for rows.Next() {
+			var id int
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				t.Fatal(err)
+			}
+			got = append(got, id)
+		}
+		_ = rows.Close()
+		recallSum += computeRecall(got, truth)
+	}
+	avgRecall := recallSum / 16.0
+	t.Logf("VVR1 live SQL recall@10 = %.3f (bytes=%d, B/vec=%d)", avgRecall, entry.vvr1.Bytes(), entry.vvr1.Bytes()/numVecs)
+	if avgRecall < 0.95 {
+		t.Fatalf("VVR1 live SQL recall@10 = %.3f, want >= 0.95", avgRecall)
+	}
+
+	vvrPath := entry.vvr1Path
+	vvrMapPath := entry.vvr1MapPath
+	if _, err := os.Stat(vvrPath); err != nil {
+		t.Fatalf("expected persisted .vvr1 file: %v", err)
+	}
+	if _, err := os.Stat(vvrMapPath); err != nil {
+		t.Fatalf("expected persisted .vvr1map file: %v", err)
+	}
+	_ = db.Close()
+
+	// Reopen DB and verify zero-copy VVR1 reload.
+	db2, err := stdsql.Open("vibedb", dbPath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	db2.SetMaxOpenConns(1)
+	defer func() { _ = db2.Close() }()
+	rawConn2, err := db2.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry2 *hnswIndexEntry
+	if err := rawConn2.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		entry2 = c.db.hnsw.lookupForQuery("docs", "/embedding", hnsw.MetricCosine)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawConn2.Close()
+	if entry2 == nil || entry2.vvr1 == nil || entry2.vvr1Dirty {
+		t.Fatalf("expected zero-copy reloaded VVR1 after reopen")
+	}
+
+	// Verify write invalidation marks vvr1Dirty cleanly.
+	if _, err := db2.Exec(fmt.Sprintf(`INSERT INTO docs (id, category, embedding) VALUES (%d, 'fresh', '%s')`, numVecs+100, formatVecText(queries[0]))); err != nil {
+		t.Fatalf("INSERT after reopen: %v", err)
+	}
+	if !entry2.vvr1Dirty {
+		t.Fatalf("expected entry2.vvr1Dirty=true after INSERT")
+	}
+	var topID int
+	if err := db2.QueryRow(fmt.Sprintf(`SELECT id FROM docs ORDER BY embedding <=> '%s' LIMIT 1`, formatVecText(queries[0]))).Scan(&topID); err != nil {
+		t.Fatal(err)
+	}
+	if topID != numVecs+100 {
+		t.Fatalf("expected newly inserted exact match id=%d, got %d", numVecs+100, topID)
+	}
+
+	// Verify DROP INDEX removes .vvr1 and .vvr1map files.
+	if _, err := db2.Exec(`DROP INDEX idx_docs_vvr1`); err != nil {
+		t.Fatalf("DROP INDEX: %v", err)
+	}
+	if _, err := os.Stat(vvrPath); !os.IsNotExist(err) {
+		t.Fatalf("expected .vvr1 removed on DROP INDEX")
+	}
+	if _, err := os.Stat(vvrMapPath); !os.IsNotExist(err) {
+		t.Fatalf("expected .vvr1map removed on DROP INDEX")
+	}
+}
+
+func TestHNSWIndexVVR1ZeroAllocsWarm(t *testing.T) {
+	const (
+		numVecs  = 256
+		dim      = 128
+		clusters = 8
+	)
+	vecs := makeClusteredUnitVectors(numVecs, dim, clusters, 314)
+	path := filepath.Join(t.TempDir(), "vvr1_alloc.db")
+	db, err := stdsql.Open("vibedb", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec(`CREATE EXTENSION vector`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE docs (id INTEGER PRIMARY KEY, category TEXT, embedding VECTOR(128))`); err != nil {
+		t.Fatal(err)
+	}
+	insertVectorDataset(t, db, vecs, 8)
+	if _, err := db.Exec(`CREATE INDEX idx_docs_vvr1 ON docs (embedding) USING hnsw WITH (quantization = 'vamana4', metric = 'cosine', keep_float32 = true)`); err != nil {
+		t.Fatal(err)
+	}
+	rawConn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rawConn.Close() }()
+	var entry *hnswIndexEntry
+	if err := rawConn.Raw(func(driverConn any) error {
+		c := driverConn.(*conn)
+		entry = c.db.hnsw.lookupForQuery("docs", "/embedding", hnsw.MetricCosine)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if entry == nil || entry.vvr1 == nil || entry.vvr1Dirty {
+		t.Fatalf("expected clean entry.vvr1")
+	}
+	q := vecs[0]
+	var sc vvr1EntryScratch
+	dst := make([]hnsw.SearchResult, 0, 64)
+	for range 5 {
+		dst, err = entry.searchVVR1WithScratch(q, 10, 0, &sc, dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if allocs := testing.AllocsPerRun(200, func() {
+		var sErr error
+		dst, sErr = entry.searchVVR1WithScratch(q, 10, 0, &sc, dst)
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+	}); allocs != 0 {
+		t.Fatalf("entry.searchVVR1WithScratch allocs/run = %.2f, want 0", allocs)
+	}
+}
+
+func BenchmarkHNSWIndexVVR1VsF32(b *testing.B) {
+	const (
+		numVecs  = 1024
+		dim      = 128
+		clusters = 16
+		topK     = 10
+	)
+	all := makeClusteredUnitVectors(numVecs+32, dim, clusters, 555)
+	vecs := all[:numVecs]
+	queries := all[numVecs:]
+
+	for _, tc := range []struct {
+		name    string
+		quant   string
+		keepF32 bool
+	}{
+		{"f32", "f32", false},
+		{"vamana4_keepf32", "vamana4", true},
+		{"vamana4_raw", "vamana4", false},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			path := filepath.Join(b.TempDir(), tc.name+".db")
+			db, err := stdsql.Open("vibedb", path)
+			if err != nil {
+				b.Fatal(err)
+			}
+			db.SetMaxOpenConns(1)
+			defer func() { _ = db.Close() }()
+			if _, err := db.Exec(`CREATE EXTENSION vector`); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := db.Exec(`CREATE TABLE docs (id INTEGER PRIMARY KEY, category TEXT, embedding VECTOR(128))`); err != nil {
+				b.Fatal(err)
+			}
+			insertVectorDataset(b, db, vecs, 8)
+			ddl := fmt.Sprintf(`CREATE INDEX idx_b ON docs (embedding) USING hnsw WITH (m = 16, ef_construction = 64, quantization = '%s', metric = 'cosine', keep_float32 = %t)`, tc.quant, tc.keepF32)
+			if _, err := db.Exec(ddl); err != nil {
+				b.Fatal(err)
+			}
+			rawConn, err := db.Conn(context.Background())
+			if err != nil {
+				b.Fatal(err)
+			}
+			var entry *hnswIndexEntry
+			if err := rawConn.Raw(func(driverConn any) error {
+				c := driverConn.(*conn)
+				entry = c.db.hnsw.lookupForQuery("docs", "/embedding", hnsw.MetricCosine)
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+			defer func() { _ = rawConn.Close() }()
+
+			var recallSum float64
+			dst := make([]hnsw.SearchResult, 0, 64)
+			for i := range 32 {
+				q := queries[i]
+				truth := bruteForceTopK(vecs, q, hnsw.MetricCosine, topK, nil)
+				if entry.vvr1 != nil {
+					dst, err = entry.searchVVR1Into(q, topK, 0, dst[:0])
+				} else {
+					dst, err = entry.idx.SearchInto(q, topK, 0, dst[:0])
+				}
+				if err != nil {
+					b.Fatal(err)
+				}
+				got := make([]int, len(dst))
+				for j, r := range dst {
+					got[j] = int(r.ID)
+				}
+				recallSum += computeRecall(got, truth)
+			}
+			b.ReportMetric(recallSum/32.0, "recall@10")
+			if entry.vvr1 != nil {
+				b.ReportMetric(float64(entry.vvr1.Bytes())/float64(numVecs), "vvr1B/vec")
+			}
+			if fi, err := os.Stat(entry.vhnswPath); err == nil {
+				b.ReportMetric(float64(fi.Size())/float64(numVecs), "vhnswB/vec")
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				q := queries[i%len(queries)]
+				if entry.vvr1 != nil {
+					dst, err = entry.searchVVR1Into(q, topK, 0, dst[:0])
+				} else {
+					dst, err = entry.idx.SearchInto(q, topK, 0, dst[:0])
+				}
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
