@@ -231,12 +231,27 @@ func cboColumnSelectivity(col *storeio.VCS1ColumnView, pred CBOPredicate) float6
 // predicates using pairwise correlation, functional dependency, and joint NDV
 // information when present in stats. Zero allocations.
 func CBOSelectivityAND(stats *storeio.VCS1StatsView, preds []CBOPredicate) float64 {
+	return CBOSelectivityANDWithFD(stats, nil, 0, preds)
+}
+
+// CBOSelectivityANDWithFD estimates the combined selectivity of a conjunction
+// of predicates while honoring exact, null-safe functional dependencies in fds
+// (including transitive chains A -> B -> C) as well as VCS1 correlation/FD/
+// joint-NDV stats and exponential correlation damping across 3+ uncorrelated
+// predicates. Zero allocations.
+func CBOSelectivityANDWithFD(
+	stats *storeio.VCS1StatsView,
+	fds *FDGraph,
+	tableID uint32,
+	preds []CBOPredicate,
+) float64 {
 	if len(preds) == 0 {
 		return 1.0
 	}
 	const maxInline = 16
 	var sels [maxInline]float64
 	var used [maxInline]bool
+	var rem [maxInline]float64
 	n := len(preds)
 	if n > maxInline {
 		n = maxInline
@@ -248,9 +263,33 @@ func CBOSelectivityAND(stats *storeio.VCS1StatsView, preds []CBOPredicate) float
 		}
 	}
 
-	// Track exact joint product starting with the most selective predicate and
-	// blending correlated / FD pairs instead of blindly multiplying.
-	combined := 1.0
+	// Pass 1: Eliminate predicates functionally determined by another predicate
+	// via verified exact, null-safe FDGraph edges (X -> Y => P(X=a & Y=b) <= P(X=a)).
+	if fds != nil && len(fds.Edges) > 0 {
+		for i := 0; i < n; i++ {
+			if used[i] {
+				continue
+			}
+			for j := 0; j < n; j++ {
+				if i == j || used[j] || preds[i].ColID == preds[j].ColID {
+					continue
+				}
+				if ok, _, _ := fds.Determines(tableID, preds[i].ColID, preds[j].ColID); ok {
+					// If both are equality predicates (e.g. city='Paris' AND country='FR'),
+					// the determinant bounds the conjunction tightly: P(X=a & Y=b) <= min(P(X=a), P(Y=b)).
+					if sels[j] < sels[i] {
+						sels[i] = sels[j]
+					}
+					used[j] = true
+				}
+			}
+		}
+	}
+
+	// Pass 2: Combine remaining predicates using VCS1 pairwise FD/jointNDV/
+	// correlation statistics, collecting any uncorrelated survivors for
+	// correlation-damped multiplication.
+	remLen := 0
 	for i := 0; i < n; i++ {
 		if used[i] {
 			continue
@@ -304,11 +343,40 @@ func CBOSelectivityAND(stats *storeio.VCS1StatsView, preds []CBOPredicate) float
 				}
 			}
 		}
-		combined *= pA
+		rem[remLen] = pA
+		remLen++
 	}
-	// Multiply any tail predicates beyond maxInline conservatively.
+
+	// Sort surviving uncorrelated selectivities ascending (stack insertion sort, 0 allocs)
+	// and apply exponential correlation damping starting at the 3rd term:
+	//   s0 * s1 * s2^(1/2) * s3^(1/4) * ...
+	// Preserves exact 2-predicate independence (s0*s1) while preventing
+	// 100x-1000x collapse on multi-predicate correlated conjunctions.
+	for i := 1; i < remLen; i++ {
+		v := rem[i]
+		j := i - 1
+		for j >= 0 && rem[j] > v {
+			rem[j+1] = rem[j]
+			j--
+		}
+		rem[j+1] = v
+	}
+	combined := 1.0
+	if remLen > 0 {
+		combined = rem[0]
+	}
+	if remLen > 1 {
+		combined *= rem[1]
+	}
+	exp := 0.5
+	for i := 2; i < remLen; i++ {
+		combined *= math.Pow(rem[i], exp)
+		exp *= 0.5
+	}
+	// Multiply any tail predicates beyond maxInline conservatively with damping.
 	for i := maxInline; i < len(preds); i++ {
-		combined *= CBOSelectivity(stats, preds[i])
+		combined *= math.Pow(CBOSelectivity(stats, preds[i]), exp)
+		exp *= 0.5
 	}
 	return clamp01(combined)
 }
@@ -349,11 +417,24 @@ func ChooseAccessPath(
 	caps CBOStorageCaps,
 	params CBOCostParams,
 ) CBOAccessChoice {
+	return ChooseAccessPathWithFD(stats, nil, 0, preds, caps, params)
+}
+
+// ChooseAccessPathWithFD selects the lowest-cost physical access operator using
+// FD-aware multi-predicate selectivity estimation (0 B/op, 0 allocs/op warm).
+func ChooseAccessPathWithFD(
+	stats *storeio.VCS1StatsView,
+	fds *FDGraph,
+	tableID uint32,
+	preds []CBOPredicate,
+	caps CBOStorageCaps,
+	params CBOCostParams,
+) CBOAccessChoice {
 	rows := float64(1000)
 	if stats != nil && stats.Verified && stats.RowCount > 0 {
 		rows = float64(stats.RowCount)
 	}
-	sel := CBOSelectivityAND(stats, preds)
+	sel := CBOSelectivityANDWithFD(stats, fds, tableID, preds)
 	estRows := rows * sel
 	if estRows < 1 && sel > 0 {
 		estRows = 1

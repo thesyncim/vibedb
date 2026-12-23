@@ -178,7 +178,164 @@ func TestCBOWarmZeroAllocs(t *testing.T) {
 	}
 	check("CBOSelectivity", func() { _ = CBOSelectivity(&stats, preds[0]) })
 	check("CBOSelectivityAND", func() { _ = CBOSelectivityAND(&stats, preds) })
+	check("CBOSelectivityANDWithFD", func() { _ = CBOSelectivityANDWithFD(&stats, nil, 1, preds) })
 	check("CBOSelectivityOR", func() { _ = CBOSelectivityOR(&stats, preds) })
 	check("ChooseAccessPath", func() { _ = ChooseAccessPath(&stats, preds, caps, params) })
+	check("ChooseAccessPathWithFD", func() { _ = ChooseAccessPathWithFD(&stats, nil, 1, preds, caps, params) })
 	check("ChooseJoinStrategy", func() { _ = ChooseJoinStrategy(100_000, 2_000, 128, 64, 4, true, params) })
+}
+
+func TestCBOSelectivityANDWithFDAndCorrelationDamping(t *testing.T) {
+	// Build VCS1 stats WITHOUT pairwise CorrEntries so FDGraph alone drives FD elimination
+	// and exponential damping drives multi-predicate uncorrelated backoff.
+	const rows = 100_000
+	var b storeio.VCS1Builder
+	b.Reset(1, rows)
+
+	var cCity, cState, cCountry, cTier, cChan storeio.VCS1ColSpec
+	cCity.Reset(1, storeio.VCS1KindString)
+	cState.Reset(2, storeio.VCS1KindString)
+	cCountry.Reset(3, storeio.VCS1KindString)
+	cTier.Reset(4, storeio.VCS1KindInt64)
+	cChan.Reset(5, storeio.VCS1KindInt64)
+
+	for i := range rows {
+		// city='paris' = 1% (1,000 rows), state='idf' = 10% (10,000 rows), country='fr' = 10% (10,000 rows).
+		// Naive independence: 0.01 * 0.10 * 0.10 = 0.0001 (100x underestimate!).
+		if i < 1_000 {
+			cCity.AddString("paris")
+			cState.AddString("idf")
+			cCountry.AddString("fr")
+		} else if i < 10_000 {
+			cCity.AddString(fmt.Sprintf("fr-%02d", i%10))
+			cState.AddString("idf")
+			cCountry.AddString("fr")
+		} else {
+			cCity.AddString(fmt.Sprintf("w-%03d", i%100))
+			cState.AddString(fmt.Sprintf("s-%02d", i%10))
+			cCountry.AddString(fmt.Sprintf("c-%02d", i%10))
+		}
+		cTier.AddInt64(int64(i % 10)) // 10% each
+		cChan.AddInt64(int64(i % 10)) // 10% each
+	}
+	b.Cols = append(b.Cols, cCity, cState, cCountry, cTier, cChan)
+	raw, err := b.AppendInto(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stats storeio.VCS1StatsView
+	if err := storeio.OpenVCS1Into(raw, &stats); err != nil {
+		t.Fatal(err)
+	}
+
+	pCity := CBOPredicate{ColID: 1, Op: CBOPredEq, Kind: storeio.VCS1KindString, Key: storeio.VCS1OrderKeyString("paris"), Hash: storeio.VCS1HashString("paris")}
+	pState := CBOPredicate{ColID: 2, Op: CBOPredEq, Kind: storeio.VCS1KindString, Key: storeio.VCS1OrderKeyString("idf"), Hash: storeio.VCS1HashString("idf")}
+	pCountry := CBOPredicate{ColID: 3, Op: CBOPredEq, Kind: storeio.VCS1KindString, Key: storeio.VCS1OrderKeyString("fr"), Hash: storeio.VCS1HashString("fr")}
+	pTier := CBOPredicate{ColID: 4, Op: CBOPredEq, Kind: storeio.VCS1KindInt64, Key: storeio.VCS1OrderKeyInt64(3)}
+	pChan := CBOPredicate{ColID: 5, Op: CBOPredEq, Kind: storeio.VCS1KindInt64, Key: storeio.VCS1OrderKeyInt64(7)}
+
+	// Transitive FDGraph: city(1) -> state(2) -> country(3).
+	fds := &FDGraph{
+		Edges: []FDEdge{
+			{TableID: 7, DetColID: 1, DepColID: 2, Exact: true, NullSafe: true},
+			{TableID: 7, DetColID: 2, DepColID: 3, Exact: true, NullSafe: true},
+		},
+	}
+
+	gotCity := CBOSelectivity(&stats, pCity)
+	gotFD2 := CBOSelectivityANDWithFD(&stats, fds, 7, []CBOPredicate{pCity, pCountry})
+	if math.Abs(gotFD2-gotCity) > 1e-6 {
+		t.Fatalf("2-col transitive FD sel = %.6f, want exact city sel %.6f", gotFD2, gotCity)
+	}
+	gotFD3 := CBOSelectivityANDWithFD(&stats, fds, 7, []CBOPredicate{pCity, pState, pCountry})
+	if math.Abs(gotFD3-gotCity) > 1e-6 {
+		t.Fatalf("3-col transitive FD sel = %.6f, want exact city sel %.6f", gotFD3, gotCity)
+	}
+	// Compare against unguided estimate (must show massive underestimate avoided).
+	gotNaive := CBOSelectivity(&stats, pCity) * CBOSelectivity(&stats, pState) * CBOSelectivity(&stats, pCountry)
+	if gotFD3/gotNaive < 50 {
+		t.Fatalf("expected FD elimination to avoid >=50x underestimate: fd=%.6f naive=%.6f", gotFD3, gotNaive)
+	}
+
+	// Unverified (Exact: false) FD edge must NOT collapse predicates.
+	badFD := &FDGraph{
+		Edges: []FDEdge{{TableID: 7, DetColID: 1, DepColID: 3, Exact: false, NullSafe: false}},
+	}
+	gotUnverified := CBOSelectivityANDWithFD(&stats, badFD, 7, []CBOPredicate{pCity, pCountry})
+	if math.Abs(gotUnverified-gotCity) < 1e-4 {
+		t.Fatalf("unverified FD edge should not eliminate predicate: got=%.6f city=%.6f", gotUnverified, gotCity)
+	}
+
+	// 4 uncorrelated predicates (no FD): exponential damping beats blind product.
+	preds4 := []CBOPredicate{pState, pCountry, pTier, pChan}
+	gotDamped := CBOSelectivityANDWithFD(&stats, nil, 0, preds4)
+	blind := CBOSelectivity(&stats, pState) * CBOSelectivity(&stats, pCountry) * CBOSelectivity(&stats, pTier) * CBOSelectivity(&stats, pChan)
+	if gotDamped <= blind*5 {
+		t.Fatalf("expected exponential damping to prevent collapse on 4 predicates: damped=%.6f blind=%.6f", gotDamped, blind)
+	}
+
+	// ChooseAccessPathWithFD must reflect exact FD cardinality.
+	params := DefaultCBOCostParams()
+	caps := CBOStorageCaps{HasBSI1: true, HasCWPT: true, RowBytes: 128}
+	choice := ChooseAccessPathWithFD(&stats, fds, 7, []CBOPredicate{pCity, pState, pCountry}, caps, params)
+	if math.Abs(choice.Selectivity-gotCity) > 1e-6 {
+		t.Fatalf("ChooseAccessPathWithFD sel=%.6f want=%.6f", choice.Selectivity, gotCity)
+	}
+
+	// Warm zero-alloc gate with non-nil FDGraph.
+	if allocs := testing.AllocsPerRun(200, func() {
+		_ = CBOSelectivityANDWithFD(&stats, fds, 7, []CBOPredicate{pCity, pState, pCountry})
+		_ = ChooseAccessPathWithFD(&stats, fds, 7, []CBOPredicate{pCity, pState, pCountry}, caps, params)
+	}); allocs != 0 {
+		t.Fatalf("FD-aware CBO warm allocs/run = %.2f, want 0", allocs)
+	}
+}
+
+var cboBenchSink float64
+
+func BenchmarkCBOHotPaths(b *testing.B) {
+	stats := buildTestCBOStats(b)
+	params := DefaultCBOCostParams()
+	fds := &FDGraph{
+		Edges: []FDEdge{
+			{TableID: 1, DetColID: 1, DepColID: 2, Exact: true, NullSafe: true},
+		},
+	}
+	preds := []CBOPredicate{
+		{ColID: 1, Op: CBOPredEq, Kind: storeio.VCS1KindInt64, Key: storeio.VCS1OrderKeyInt64(94107)},
+		{ColID: 2, Op: CBOPredEq, Kind: storeio.VCS1KindString, Key: storeio.VCS1OrderKeyString("sf"), Hash: storeio.VCS1HashString("sf")},
+		{ColID: 3, Op: CBOPredBetween, Kind: storeio.VCS1KindInt64, Key: storeio.VCS1OrderKeyInt64(20), KeyHi: storeio.VCS1OrderKeyInt64(34)},
+	}
+	caps := CBOStorageCaps{HasBSI1: true, HasVBD1: true, HasVCC1FD: true, HasCWPT: true, HasCSBA: true, RowBytes: 256}
+
+	b.Run("CBOSelectivity", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			cboBenchSink = CBOSelectivity(&stats, preds[0])
+		}
+	})
+	b.Run("CBOSelectivityAND", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			cboBenchSink = CBOSelectivityAND(&stats, preds)
+		}
+	})
+	b.Run("CBOSelectivityANDWithFD", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			cboBenchSink = CBOSelectivityANDWithFD(&stats, fds, 1, preds)
+		}
+	})
+	b.Run("ChooseAccessPathWithFD", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			cboBenchSink = ChooseAccessPathWithFD(&stats, fds, 1, preds, caps, params).Cost
+		}
+	})
+	b.Run("ChooseJoinStrategy", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			cboBenchSink = ChooseJoinStrategy(500_000, 10_000, 128, 64, 8, true, params).Cost
+		}
+	})
 }

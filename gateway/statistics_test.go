@@ -2,11 +2,14 @@ package gateway
 
 import (
 	"errors"
+	"math"
 	"path/filepath"
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/storeio"
 	queryplanner "github.com/thesyncim/vibedb/planner"
+	"github.com/thesyncim/vibedb/query"
 )
 
 func gatewayTestStatistics() []TableStatistics {
@@ -218,5 +221,178 @@ func BenchmarkDistributedEstimatesSkewedPointRoute(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		_, _, _, _ = distributedEstimates(snapshot, bound, route)
+	}
+}
+
+func TestGatewayVCS1BridgeRoundTripAndUnifiedSelectivity(t *testing.T) {
+	ts := TableStatistics{
+		Table:    "events",
+		Rows:     queryplanner.ExactEstimate(100_000),
+		RowBytes: queryplanner.ExactEstimate(128),
+		Columns: []ColumnStatistics{
+			{
+				Path:          "/city",
+				Distinct:      queryplanner.ExactEstimate(100),
+				NullFraction:  0.0,
+				AvgValueBytes: 8,
+				MostCommon: []ValueFrequency{
+					{Value: `"paris"`, Frequency: 0.01},
+					{Value: `"london"`, Frequency: 0.05},
+				},
+			},
+			{
+				Path:          "/country",
+				Distinct:      queryplanner.ExactEstimate(10),
+				NullFraction:  0.0,
+				AvgValueBytes: 2,
+				MostCommon: []ValueFrequency{
+					{Value: `"fr"`, Frequency: 0.10},
+					{Value: `"uk"`, Frequency: 0.20},
+				},
+			},
+			{
+				Path:          "/age",
+				Distinct:      queryplanner.ExactEstimate(50),
+				NullFraction:  0.10,
+				AvgValueBytes: 8,
+				MostCommon: []ValueFrequency{
+					{Value: `25`, Frequency: 0.05},
+				},
+				Histogram: []HistogramBucket{
+					{Upper: `20`, Frequency: 0.225, Distinct: 12},
+					{Upper: `40`, Frequency: 0.45, Distinct: 25},
+					{Upper: `60`, Frequency: 0.675, Distinct: 37},
+					{Upper: `80`, Frequency: 0.90, Distinct: 50},
+				},
+			},
+			{
+				Path:          "/active",
+				Distinct:      queryplanner.ExactEstimate(2),
+				NullFraction:  0.0,
+				AvgValueBytes: 1,
+				MostCommon: []ValueFrequency{
+					{Value: `true`, Frequency: 0.80},
+					{Value: `false`, Frequency: 0.20},
+				},
+			},
+		},
+	}
+	colIDs := map[string]uint32{"/city": 1, "/country": 2, "/age": 3, "/active": 4}
+	colNames := map[uint32]string{1: "/city", 2: "/country", 3: "/age", 4: "/active"}
+	corrs := []storeio.VCS1CorrEntry{
+		{ColA: 2, ColB: 1, CorrMilli: 980, FDABMilli: 0, FDBAMilli: 1000, Flags: storeio.VCS1CorrFlagVFD1, JointNDV: 100},
+	}
+
+	raw, err := EncodeVCS1FromTableStatisticsInto(nil, ts, colIDs, corrs, 42)
+	if err != nil {
+		t.Fatalf("EncodeVCS1FromTableStatisticsInto: %v", err)
+	}
+	var view storeio.VCS1StatsView
+	if err := storeio.OpenVCS1Into(raw, &view); err != nil {
+		t.Fatalf("OpenVCS1Into: %v", err)
+	}
+	if view.RowCount != 100_000 || view.ColCount != 4 || view.Generation != 42 || view.CorrCount != 1 {
+		t.Fatalf("unexpected VCS1 view header: %+v", view)
+	}
+
+	// Reverse bridge back to TableStatistics.
+	rt, err := TableStatisticsFromVCS1("events", &view, colNames)
+	if err != nil {
+		t.Fatalf("TableStatisticsFromVCS1: %v", err)
+	}
+	if rt.Table != "events" || rt.Rows.Value != 100_000 || len(rt.Columns) != 4 {
+		t.Fatalf("unexpected round-trip TableStatistics: %+v", rt)
+	}
+	if math.Abs(rt.Columns[2].NullFraction-0.10) > 1e-6 {
+		t.Fatalf("age NullFraction got=%.6f want=0.10", rt.Columns[2].NullFraction)
+	}
+
+	// Compact TableStatistic -> VCS1 bridge parity check.
+	cat, err := queryplanner.NewStatisticsCatalog(7, []TableStatistics{ts})
+	if err != nil {
+		t.Fatalf("NewStatisticsCatalog: %v", err)
+	}
+	compact, ok := cat.Table("events")
+	if !ok {
+		t.Fatal("missing events TableStatistic")
+	}
+	raw2, err := EncodeVCS1FromTableStatisticInto(nil, compact, colIDs, corrs, 7)
+	if err != nil {
+		t.Fatalf("EncodeVCS1FromTableStatisticInto: %v", err)
+	}
+	var view2 storeio.VCS1StatsView
+	if err := storeio.OpenVCS1Into(raw2, &view2); err != nil {
+		t.Fatalf("OpenVCS1Into(raw2): %v", err)
+	}
+
+	// Selectivity parity: gateway TableStatistic vs VCS1 unified CBOSelectivityANDWithFD.
+	pCity := query.CBOPredicate{ColID: 1, Op: query.CBOPredEq, Kind: storeio.VCS1KindString, Key: storeio.VCS1OrderKeyString("paris"), Hash: storeio.VCS1HashString("paris")}
+	pCountry := query.CBOPredicate{ColID: 2, Op: query.CBOPredEq, Kind: storeio.VCS1KindString, Key: storeio.VCS1OrderKeyString("fr"), Hash: storeio.VCS1HashString("fr")}
+	cityCol, _ := compact.Column("/city")
+	wantCitySel := cityCol.EqualitySelectivity(`"paris"`)
+	if got := query.CBOSelectivity(&view2, pCity); math.Abs(got-wantCitySel) > 1e-5 {
+		t.Fatalf("city sel parity mismatch: vcs1=%.6f gateway=%.6f", got, wantCitySel)
+	}
+
+	fds := &query.FDGraph{
+		Edges: []query.FDEdge{{TableID: 1, DetColID: 1, DepColID: 2, Exact: true, NullSafe: true}},
+	}
+	gotUnified := UnifiedCBOSelectivityAND(&view2, fds, 1, []query.CBOPredicate{pCity, pCountry})
+	gotLocal := query.CBOSelectivityANDWithFD(&view2, fds, 1, []query.CBOPredicate{pCity, pCountry})
+	if gotUnified != gotLocal || math.Abs(gotUnified-0.01) > 1e-5 {
+		t.Fatalf("unified FD sel=%.6f local=%.6f want=0.01", gotUnified, gotLocal)
+	}
+	est, ok := estimateBoundSelectivityWithVCS1(&view2, fds, 1, []query.CBOPredicate{pCity, pCountry})
+	if !ok || math.Abs(est.Value-0.01) > 1e-5 {
+		t.Fatalf("estimateBoundSelectivityWithVCS1 = (%+v,%v), want 0.01", est, ok)
+	}
+
+	// Warm zero-alloc gate.
+	if allocs := testing.AllocsPerRun(200, func() {
+		_ = UnifiedCBOSelectivityAND(&view2, fds, 1, []query.CBOPredicate{pCity, pCountry})
+		_, _ = estimateBoundSelectivityWithVCS1(&view2, fds, 1, []query.CBOPredicate{pCity, pCountry})
+	}); allocs != 0 {
+		t.Fatalf("UnifiedCBOSelectivityAND warm allocs=%.2f, want 0", allocs)
+	}
+
+	// Fail-closed error checks.
+	if _, err := TableStatisticsFromVCS1("x", nil, nil); !errors.Is(err, ErrInvalidVCS1Bridge) {
+		t.Fatalf("expected ErrInvalidVCS1Bridge on nil view, got %v", err)
+	}
+	badIDs := map[string]uint32{"/city": 1, "/country": 1}
+	if _, err := EncodeVCS1FromTableStatisticsInto(nil, ts, badIDs, nil, 1); !errors.Is(err, ErrInvalidVCS1Bridge) {
+		t.Fatalf("expected ErrInvalidVCS1Bridge on duplicate colID, got %v", err)
+	}
+}
+
+var gatewayCBOSink float64
+
+func BenchmarkGatewayUnifiedCBOSelectivity(b *testing.B) {
+	ts := TableStatistics{
+		Table:    "events",
+		Rows:     queryplanner.ExactEstimate(100_000),
+		RowBytes: queryplanner.ExactEstimate(128),
+		Columns: []ColumnStatistics{
+			{Path: "/city", Distinct: queryplanner.ExactEstimate(100), MostCommon: []ValueFrequency{{Value: `"paris"`, Frequency: 0.01}}},
+			{Path: "/country", Distinct: queryplanner.ExactEstimate(10), MostCommon: []ValueFrequency{{Value: `"fr"`, Frequency: 0.10}}},
+		},
+	}
+	raw, err := EncodeVCS1FromTableStatisticsInto(nil, ts, map[string]uint32{"/city": 1, "/country": 2}, nil, 1)
+	if err != nil {
+		b.Fatal(err)
+	}
+	var view storeio.VCS1StatsView
+	if err := storeio.OpenVCS1Into(raw, &view); err != nil {
+		b.Fatal(err)
+	}
+	fds := &query.FDGraph{Edges: []query.FDEdge{{TableID: 1, DetColID: 1, DepColID: 2, Exact: true, NullSafe: true}}}
+	preds := []query.CBOPredicate{
+		{ColID: 1, Op: query.CBOPredEq, Kind: storeio.VCS1KindString, Key: storeio.VCS1OrderKeyString("paris"), Hash: storeio.VCS1HashString("paris")},
+		{ColID: 2, Op: query.CBOPredEq, Kind: storeio.VCS1KindString, Key: storeio.VCS1OrderKeyString("fr"), Hash: storeio.VCS1HashString("fr")},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		gatewayCBOSink = UnifiedCBOSelectivityAND(&view, fds, 1, preds)
 	}
 }
