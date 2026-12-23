@@ -136,6 +136,7 @@ type sqlReadSink struct {
 	cwptRows int
 	cwptUsed bool
 	trimMask []byte
+	csba     csbaEncodeScratch
 }
 
 var sqlReadSinkPool = sync.Pool{New: func() any { return new(sqlReadSink) }}
@@ -265,6 +266,13 @@ func (s *sqlReadSink) TryStreamRawFiltered(
 			if rowLimit >= 0 && keepRows > rowLimit-total {
 				return errSQLReadFrameBound
 			}
+			if keepRows*2 < frame.Rows {
+				if out, ok := s.tryAppendCSBA(b, &frame, mask, keepRows); ok {
+					b = out
+					emitted = keepRows
+					goto afterFrame
+				}
+			}
 			switch frame.Kind {
 			case durable.RawFrameSingle:
 				b, aerr = colwire.AppendPassthroughBatchRowMask(b, frame.Rows, keepRows, mask, frame.Streams)
@@ -276,6 +284,7 @@ func (s *sqlReadSink) TryStreamRawFiltered(
 				return errSQLReadFrameBound
 			}
 			emitted = keepRows
+		afterFrame:
 		} else {
 			skip := frame.Skip
 			take := frame.Take
@@ -635,3 +644,474 @@ func materializeSQLReadCursorDirect(
 	target.PayloadBytes = uint64(budget - left)
 	return directSQLRowsResponse, nil
 }
+
+type csbaEncodeScratch struct {
+	enc         *colwire.StreamBatchEncoder
+	spec        []colwire.StreamColSpec
+	colTypes    []byte
+	cols        []colwire.StreamColData
+	views       []storeio.RawStreamView
+	ints        [][]int64
+	selInts     [][]int64
+	dictEntries [][][]byte
+	dictCodes   [][]int64
+	dictUnq     [][]byte
+	dictNull    []bool
+	strRows     [][][]byte
+	strBuf      [][]byte
+	keepLeafRow []int
+	nullColMask []byte
+	nullRows    [][]byte
+	hasNull     []bool
+	anyNull     bool
+	csb2Buf     []byte
+	spans       []csbaSpan
+}
+
+type csbaSpan struct {
+	s, e int
+	null bool
+}
+
+func (c *csbaEncodeScratch) ensureEncoder(ncols int, colTypes []byte) *colwire.StreamBatchEncoder {
+	same := c.enc != nil && len(c.spec) == ncols
+	if same {
+		for i := range ncols {
+			if c.spec[i].Type != colwire.StreamColType(colTypes[i]) {
+				same = false
+				break
+			}
+		}
+	}
+	if same {
+		c.enc.Reset()
+		return c.enc
+	}
+	if cap(c.spec) < ncols {
+		c.spec = make([]colwire.StreamColSpec, ncols)
+	} else {
+		c.spec = c.spec[:ncols]
+	}
+	for i := range ncols {
+		c.spec[i] = colwire.StreamColSpec{
+			Type:           colwire.StreamColType(colTypes[i]),
+			MaxDictEntries: 65536,
+		}
+	}
+	c.enc = colwire.NewStreamBatchEncoder(c.spec)
+	return c.enc
+}
+
+func (c *csbaEncodeScratch) prepareCols(ncols, keepRows int) {
+	if cap(c.colTypes) < ncols {
+		c.colTypes = make([]byte, ncols)
+		c.cols = make([]colwire.StreamColData, ncols)
+		c.views = make([]storeio.RawStreamView, ncols)
+		c.ints = make([][]int64, ncols)
+		c.selInts = make([][]int64, ncols)
+		c.dictEntries = make([][][]byte, ncols)
+		c.dictCodes = make([][]int64, ncols)
+		c.strRows = make([][][]byte, ncols)
+		c.strBuf = make([][]byte, ncols)
+		c.nullRows = make([][]byte, ncols)
+		c.hasNull = make([]bool, ncols)
+	} else {
+		c.colTypes = c.colTypes[:ncols]
+		c.cols = c.cols[:ncols]
+		c.views = c.views[:ncols]
+		c.ints = c.ints[:ncols]
+		c.selInts = c.selInts[:ncols]
+		c.dictEntries = c.dictEntries[:ncols]
+		c.dictCodes = c.dictCodes[:ncols]
+		c.strRows = c.strRows[:ncols]
+		c.strBuf = c.strBuf[:ncols]
+		c.nullRows = c.nullRows[:ncols]
+		c.hasNull = c.hasNull[:ncols]
+	}
+	colMaskBytes := (ncols + 7) / 8
+	if cap(c.nullColMask) < colMaskBytes {
+		c.nullColMask = make([]byte, colMaskBytes)
+	} else {
+		c.nullColMask = c.nullColMask[:colMaskBytes]
+	}
+	clear(c.nullColMask)
+	clear(c.hasNull)
+	c.anyNull = false
+
+	if cap(c.keepLeafRow) < keepRows {
+		c.keepLeafRow = make([]int, keepRows)
+	} else {
+		c.keepLeafRow = c.keepLeafRow[:keepRows]
+	}
+}
+
+func unescapeSimpleJSONString(raw []byte) ([]byte, bool) {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return nil, false
+	}
+	inner := raw[1 : len(raw)-1]
+	for _, ch := range inner {
+		if ch < 0x20 || ch == '"' || ch == '\\' {
+			return nil, false
+		}
+	}
+	return inner, true
+}
+
+func rawCWPTLeafSize(frame *durable.RawStreamFrame, maskLen int) int {
+	total := 20 + 4 + maskLen
+	switch frame.Kind {
+	case durable.RawFrameSingle:
+		for i := range frame.Streams {
+			total += 6 + len(frame.Streams[i].Raw)
+		}
+	case durable.RawFrameMasked:
+		for i := range frame.Masked {
+			total += 8 + len(frame.Masked[i].Present) + len(frame.Masked[i].Stream.Raw)
+		}
+	default:
+		return 0
+	}
+	return total
+}
+
+func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, mask []byte, keepRows int) ([]byte, bool) {
+	if frame.Kind != durable.RawFrameSingle && frame.Kind != durable.RawFrameMasked {
+		return dst, false
+	}
+	var ncols int
+	if frame.Kind == durable.RawFrameSingle {
+		ncols = len(frame.Streams)
+	} else {
+		ncols = len(frame.Masked)
+	}
+	if ncols <= 0 || keepRows <= 0 {
+		return dst, false
+	}
+	cwptBytes := rawCWPTLeafSize(frame, len(mask))
+	c := &s.csba
+	c.prepareCols(ncols, keepRows)
+
+	k := 0
+	for i, b := range mask {
+		for b != 0 && k < keepRows {
+			bit := bits.TrailingZeros8(b)
+			c.keepLeafRow[k] = i*8 + bit
+			k++
+			b &= b - 1
+		}
+	}
+	if k != keepRows {
+		return dst, false
+	}
+
+	rowMaskBytes := (keepRows + 7) / 8
+	for col := range ncols {
+		var mode storeio.RawColMaskMode
+		var colMask []byte
+		var stream *storeio.RawStreamView
+		if frame.Kind == durable.RawFrameSingle {
+			mode = storeio.RawColAllPresent
+			rs := &frame.Streams[col]
+			if err := storeio.OpenRawColumnStreamInto(&c.views[col], rs.Kind, rs.SubKind, rs.Rows, rs.Raw); err != nil {
+				return dst, false
+			}
+			stream = &c.views[col]
+		} else {
+			m := &frame.Masked[col]
+			mode = m.MaskMode
+			colMask = m.Present
+			if mode != storeio.RawColAbsent {
+				if err := storeio.OpenRawColumnStreamInto(&c.views[col], m.Stream.Kind, m.Stream.SubKind, m.Stream.Rows, m.Stream.Raw); err != nil {
+					return dst, false
+				}
+				stream = &c.views[col]
+			}
+		}
+
+		markNull := func(r int) {
+			if !c.hasNull[col] {
+				if cap(c.nullRows[col]) < rowMaskBytes {
+					c.nullRows[col] = make([]byte, rowMaskBytes)
+				} else {
+					c.nullRows[col] = c.nullRows[col][:rowMaskBytes]
+				}
+				clear(c.nullRows[col])
+				c.hasNull[col] = true
+				c.nullColMask[col>>3] |= 1 << uint(col&7)
+				c.anyNull = true
+			}
+			c.nullRows[col][r>>3] |= 1 << uint(r&7)
+		}
+
+		if mode == storeio.RawColAbsent {
+			c.colTypes[col] = byte(colwire.StreamColDict)
+			if cap(c.strRows[col]) < keepRows {
+				c.strRows[col] = make([][]byte, keepRows)
+			} else {
+				c.strRows[col] = c.strRows[col][:keepRows]
+			}
+			for r := range keepRows {
+				c.strRows[col][r] = nil
+				markNull(r)
+			}
+			c.cols[col] = colwire.StreamColData{Strings: c.strRows[col]}
+			continue
+		}
+
+		switch stream.Kind() {
+		case storeio.RawStreamFOR, storeio.RawStreamDelta, storeio.RawStreamDeltaPack,
+			storeio.RawStreamPrefixInt, storeio.RawStreamRankAffine:
+			vals, err := stream.DecodeInts(c.ints[col])
+			if err != nil {
+				return dst, false
+			}
+			c.ints[col] = vals
+			if cap(c.selInts[col]) < keepRows {
+				c.selInts[col] = make([]int64, keepRows)
+			} else {
+				c.selInts[col] = c.selInts[col][:keepRows]
+			}
+			sel := c.selInts[col]
+			if mode == storeio.RawColAllPresent {
+				for r, lr := range c.keepLeafRow {
+					sel[r] = vals[lr]
+				}
+			} else {
+				dense := 0
+				prev := 0
+				for r, lr := range c.keepLeafRow {
+					for p := prev; p < lr; p++ {
+						if (colMask[p>>3]>>(p&7))&1 != 0 {
+							dense++
+						}
+					}
+					prev = lr + 1
+					if (colMask[lr>>3]>>(lr&7))&1 == 0 {
+						sel[r] = 0
+						markNull(r)
+						continue
+					}
+					sel[r] = vals[dense]
+					dense++
+				}
+			}
+			c.colTypes[col] = byte(colwire.StreamColInt64)
+			c.cols[col] = colwire.StreamColData{Ints: sel}
+
+		case storeio.RawStreamDictionary:
+			entries, err := stream.DecodeDictionaryEntries(c.dictEntries[col])
+			if err != nil {
+				return dst, false
+			}
+			codes, err := stream.DecodeDictionaryCodes(c.dictCodes[col])
+			if err != nil {
+				return dst, false
+			}
+			c.dictEntries[col] = entries
+			c.dictCodes[col] = codes
+			if cap(c.dictUnq) < len(entries) {
+				c.dictUnq = make([][]byte, len(entries))
+				c.dictNull = make([]bool, len(entries))
+			} else {
+				c.dictUnq = c.dictUnq[:len(entries)]
+				c.dictNull = c.dictNull[:len(entries)]
+			}
+			for id, raw := range entries {
+				if string(raw) == "null" {
+					c.dictNull[id] = true
+					c.dictUnq[id] = nil
+					continue
+				}
+				inner, ok := unescapeSimpleJSONString(raw)
+				if !ok {
+					return dst, false
+				}
+				c.dictNull[id] = false
+				c.dictUnq[id] = inner
+			}
+			if cap(c.strRows[col]) < keepRows {
+				c.strRows[col] = make([][]byte, keepRows)
+			} else {
+				c.strRows[col] = c.strRows[col][:keepRows]
+			}
+			rows := c.strRows[col]
+			if mode == storeio.RawColAllPresent {
+				for r, lr := range c.keepLeafRow {
+					id := int(codes[lr])
+					if c.dictNull[id] {
+						rows[r] = nil
+						markNull(r)
+					} else {
+						rows[r] = c.dictUnq[id]
+					}
+				}
+			} else {
+				dense := 0
+				prev := 0
+				for r, lr := range c.keepLeafRow {
+					for p := prev; p < lr; p++ {
+						if (colMask[p>>3]>>(p&7))&1 != 0 {
+							dense++
+						}
+					}
+					prev = lr + 1
+					if (colMask[lr>>3]>>(lr&7))&1 == 0 {
+						rows[r] = nil
+						markNull(r)
+						continue
+					}
+					id := int(codes[dense])
+					dense++
+					if c.dictNull[id] {
+						rows[r] = nil
+						markNull(r)
+					} else {
+						rows[r] = c.dictUnq[id]
+					}
+				}
+			}
+			c.colTypes[col] = byte(colwire.StreamColDict)
+			c.cols[col] = colwire.StreamColData{Strings: rows}
+
+		case storeio.RawStreamStructural, storeio.RawStreamAlphabet:
+			isDec := false
+			if stream.Kind() == storeio.RawStreamStructural {
+				st := stream.Structural()
+				if st == nil {
+					return dst, false
+				}
+				isDec = st.Kind() == storeio.StructuralALP
+			}
+			buf := c.strBuf[col][:0]
+			if cap(c.strRows[col]) < keepRows {
+				c.strRows[col] = make([][]byte, keepRows)
+			} else {
+				c.strRows[col] = c.strRows[col][:keepRows]
+			}
+			if cap(c.spans) < keepRows {
+				c.spans = make([]csbaSpan, keepRows)
+			} else {
+				c.spans = c.spans[:keepRows]
+			}
+			spans := c.spans
+			dense := 0
+			prev := 0
+			for r, lr := range c.keepLeafRow {
+				idx := lr
+				if mode == storeio.RawColMasked {
+					for p := prev; p < lr; p++ {
+						if (colMask[p>>3]>>(p&7))&1 != 0 {
+							dense++
+						}
+					}
+					prev = lr + 1
+					if (colMask[lr>>3]>>(lr&7))&1 == 0 {
+						spans[r] = csbaSpan{null: true}
+						markNull(r)
+						continue
+					}
+					idx = dense
+					dense++
+				}
+				st := len(buf)
+				var ok bool
+				buf, ok = stream.AppendRow(buf, idx)
+				if !ok {
+					return dst, false
+				}
+				raw := buf[st:]
+				if string(raw) == "null" {
+					buf = buf[:st]
+					spans[r] = csbaSpan{null: true}
+					markNull(r)
+					continue
+				}
+				if isDec {
+					if len(raw) == 0 || raw[0] == '"' {
+						return dst, false
+					}
+					spans[r] = csbaSpan{s: st, e: len(buf)}
+				} else {
+					inner, ok := unescapeSimpleJSONString(raw)
+					if !ok {
+						return dst, false
+					}
+					copy(buf[st:], inner)
+					buf = buf[:st+len(inner)]
+					spans[r] = csbaSpan{s: st, e: st + len(inner)}
+				}
+			}
+			c.strBuf[col] = buf
+			rows := c.strRows[col]
+			for r, sp := range spans {
+				if sp.null {
+					if isDec {
+						rows[r] = csbaZeroDecimal
+					} else {
+						rows[r] = nil
+					}
+				} else {
+					rows[r] = buf[sp.s:sp.e]
+				}
+			}
+			if isDec {
+				c.colTypes[col] = byte(colwire.StreamColDecimal)
+			} else {
+				c.colTypes[col] = byte(colwire.StreamColStructural)
+			}
+			c.cols[col] = colwire.StreamColData{Strings: rows}
+
+		default:
+			return dst, false
+		}
+	}
+
+	enc := c.ensureEncoder(ncols, c.colTypes)
+	csb2Frame, err := enc.EncodeBatchInto(c.csb2Buf[:0], c.cols)
+	if err != nil {
+		return dst, false
+	}
+	c.csb2Buf = csb2Frame
+
+	bodyLen := ncols + len(csb2Frame)
+	var flags byte
+	if c.anyNull {
+		flags = csbaFlagNulls
+		bodyLen += len(c.nullColMask)
+		for col := range ncols {
+			if c.hasNull[col] {
+				bodyLen += rowMaskBytes
+			}
+		}
+	}
+	if 20+bodyLen >= cwptBytes {
+		return dst, false
+	}
+
+	start := len(dst)
+	dst = slices.Grow(dst, 20+bodyLen)[:start+20+bodyLen]
+	body := dst[start+20 : start+20+bodyLen]
+	pos := copy(body, c.colTypes)
+	if c.anyNull {
+		pos += copy(body[pos:], c.nullColMask)
+		for col := range ncols {
+			if c.hasNull[col] {
+				pos += copy(body[pos:], c.nullRows[col])
+			}
+		}
+	}
+	copy(body[pos:], csb2Frame)
+
+	hdr := dst[start : start+20]
+	hdr[0], hdr[1], hdr[2], hdr[3] = 'C', 'S', 'B', 'A'
+	hdr[4] = csbaVersion
+	hdr[5] = flags
+	binary.LittleEndian.PutUint16(hdr[6:8], uint16(ncols))
+	binary.LittleEndian.PutUint32(hdr[8:12], uint32(keepRows))
+	binary.LittleEndian.PutUint32(hdr[12:16], uint32(bodyLen))
+	binary.LittleEndian.PutUint32(hdr[16:20], storeio.PageChecksum(body))
+	return dst, true
+}
+
+var csbaZeroDecimal = []byte("0")

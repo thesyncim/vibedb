@@ -385,6 +385,8 @@ type BackendRows struct {
 	cwptLoaded   bool
 	cwptPlanned  bool
 	cwptPos      int
+	csbaFrame    bool
+	csbaRows     int
 	open         bool
 	remote       bool
 }
@@ -470,7 +472,7 @@ func (rows *BackendRows) SetCWPTStream(data []byte, release func() error) error 
 	if err := rows.CheckDestination(); err != nil {
 		return err
 	}
-	if len(data) == 0 || !colwire.IsPassthrough(data) {
+	if len(data) == 0 || (!colwire.IsPassthrough(data) && !IsCSBA(data)) {
 		return errors.New("pgwire: invalid CWPT stream")
 	}
 	rows.cwptActive = true
@@ -478,6 +480,8 @@ func (rows *BackendRows) SetCWPTStream(data []byte, release func() error) error 
 	rows.cwptLoaded = false
 	rows.cwptPlanned = false
 	rows.cwptPos = 0
+	rows.csbaFrame = false
+	rows.csbaRows = 0
 	rows.release = release
 	rows.open, rows.remote = true, true
 	return nil
@@ -491,21 +495,48 @@ func (rows *BackendRows) nextRun(limit int, e *rowEncoder) (int, error) {
 	}
 	if rows.cwptActive {
 		for {
-			if !rows.cwptLoaded || rows.cwptPos >= rows.cwptDec.Rows() {
+			curRows := rows.cwptDec.Rows()
+			if rows.csbaFrame {
+				curRows = rows.csbaRows
+			}
+			if !rows.cwptLoaded || rows.cwptPos >= curRows {
 				if len(rows.cwptRest) == 0 {
 					e.last = true
 					return 0, nil
 				}
-				rest, err := rows.cwptDec.Decode(rows.cwptRest)
-				if err != nil {
-					return 0, err
+				if IsCSBA(rows.cwptRest) {
+					if e.cw == nil {
+						e.cw = new(ColwireDataRowWriter)
+					}
+					rest, n, err := e.cw.cwpt.beginCSBA(rows.cwptRest, e.schema, e.formats)
+					if err != nil {
+						return 0, err
+					}
+					e.cw.fallback = false
+					e.cw.cwptActive = true
+					e.cwDec = cwptSentinelDecoder
+					rows.cwptRest = rest
+					rows.cwptLoaded = true
+					rows.cwptPlanned = true
+					rows.csbaFrame = true
+					rows.csbaRows = n
+					rows.cwptPos = 0
+					curRows = n
+				} else {
+					rest, err := rows.cwptDec.Decode(rows.cwptRest)
+					if err != nil {
+						return 0, err
+					}
+					rows.cwptRest = rest
+					rows.cwptLoaded = true
+					rows.cwptPlanned = false
+					rows.csbaFrame = false
+					rows.csbaRows = 0
+					rows.cwptPos = 0
+					curRows = rows.cwptDec.Rows()
 				}
-				rows.cwptRest = rest
-				rows.cwptLoaded = true
-				rows.cwptPlanned = false
-				rows.cwptPos = 0
 			}
-			if rows.cwptDec.Rows() == 0 {
+			if curRows == 0 {
 				rows.cwptLoaded = false
 				continue
 			}
@@ -519,10 +550,10 @@ func (rows *BackendRows) nextRun(limit int, e *rowEncoder) (int, error) {
 				e.cwDec = cwptSentinelDecoder
 				rows.cwptPlanned = true
 			}
-			avail := min(limit, rows.cwptDec.Rows()-rows.cwptPos)
+			avail := min(limit, curRows-rows.cwptPos)
 			e.cwFrom = rows.cwptPos
 			rows.cwptPos += avail
-			if rows.cwptPos >= rows.cwptDec.Rows() && len(rows.cwptRest) == 0 {
+			if rows.cwptPos >= curRows && len(rows.cwptRest) == 0 {
 				e.last = true
 			}
 			return avail, nil
@@ -657,6 +688,8 @@ func (rows *BackendRows) Close() error {
 		rows.cwptLoaded = false
 		rows.cwptPlanned = false
 		rows.cwptPos = 0
+		rows.csbaFrame = false
+		rows.csbaRows = 0
 		rows.cwptDec.Release()
 		release := rows.release
 		rows.release = nil
