@@ -5,7 +5,11 @@ import (
 	"errors"
 	"math"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibedb/internal/codec"
+	"github.com/thesyncim/vibedb/internal/delta"
 	"github.com/thesyncim/vibedb/internal/exprjit"
+	"github.com/thesyncim/vibedb/internal/index"
 	"github.com/thesyncim/vibedb/internal/pipe"
 	"github.com/thesyncim/vibedb/query"
 )
@@ -32,16 +36,32 @@ type MemoryFastExecutor struct {
 	cols       [exprjit.MaxCols][]int64
 	keysBuf    []int64
 	valsBuf    []int64
+	u64Buf     []uint64
 	partBuf    []uint64
 	rPartBuf   []uint64
 	rTSBuf     []int64
+	lDictBuf   [][]byte
+	rDictBuf   [][]byte
+	lCodeBuf   []uint32
+	rCodeBuf   []uint32
 	idxOut     []uint32
 	gSums      []int64
 	gCnts      []uint64
 	asofOut    []int32
 	minOut     []int64
 	maxOut     []int64
+	optNodes   []exprjit.Node
+	packedMap  map[exprjit.PackedQuery]*exprjit.CompiledPacked
 	radix      pipe.FastRadixScratch
+	rleSc      pipe.RLEGroupScratch
+	dictJoinSc pipe.DictJoinScratch
+	dphypSc    *query.HyperDPhypScratch
+	art        *index.ART
+	bff8       index.BinaryFuse8
+	bffSc      index.BinaryFuseScratch
+	dictMap    bytemap.Table[uint32]
+	xcrSc      codec.XCR1Scratch
+	frlSc      codec.FormulaScratch
 	hll        query.HLL16K
 	dd         query.DDSketch
 	winScratch query.ASOFWindowScratch
@@ -57,7 +77,16 @@ func NewMemoryFastExecutor(maxCodeBytes int) *MemoryFastExecutor {
 
 // Close releases any cached executable mappings owned by the executor.
 func (e *MemoryFastExecutor) Close() error {
-	if e == nil || e.jit == nil {
+	if e == nil {
+		return nil
+	}
+	for k, cp := range e.packedMap {
+		if cp != nil {
+			cp.Release()
+		}
+		delete(e.packedMap, k)
+	}
+	if e.jit == nil {
 		return nil
 	}
 	return e.jit.Close()
@@ -517,4 +546,463 @@ func (e *MemoryFastExecutor) SlidingMinMaxInto(tbl *tempTable, valCol, width int
 	e.maxOut = growI64(e.maxOut, n)
 	e.minOut, e.maxOut = query.SlidingMinMaxInto(e.valsBuf, width, e.minOut, e.maxOut, &e.winScratch)
 	return e.minOut, e.maxOut, nil
+}
+
+// decodeMemoryDictInto extracts raw dictionary byte slices (zero string() casts)
+// and uint32 row codes from a dictionary-encoded text column.
+func decodeMemoryDictInto(d *memoryColumns, col, count int, dictDst [][]byte, codeDst []uint32) ([][]byte, []uint32, bool) {
+	if d == nil || col < 0 || col >= len(d.fields) || count < 0 {
+		return dictDst, codeDst, false
+	}
+	f := &d.fields[col]
+	if f.text == nil {
+		return dictDst, codeDst, false
+	}
+	dictVals := f.text.values
+	if cap(dictDst) < len(dictVals) {
+		dictDst = make([][]byte, len(dictVals))
+	} else {
+		dictDst = dictDst[:len(dictVals)]
+	}
+	for i := range dictVals {
+		dictDst[i] = dictVals[i].Payload()
+	}
+	if cap(codeDst) < count {
+		codeDst = make([]uint32, count)
+	} else {
+		codeDst = codeDst[:count]
+	}
+	row := 0
+	for pIdx := range f.pages {
+		p := &f.pages[pIdx]
+		rem := count - row
+		if rem <= 0 {
+			break
+		}
+		take := min(int(p.rows), rem)
+		data := p.data
+		switch p.width {
+		case 2:
+			for i := range take {
+				codeDst[row+i] = uint32((data[i>>2] >> uint((i&3)*2)) & 3)
+			}
+		case 4:
+			for i := range take {
+				codeDst[row+i] = uint32((data[i>>1] >> uint((i&1)*4)) & 15)
+			}
+		case 8:
+			for i := range take {
+				codeDst[row+i] = uint32(data[i])
+			}
+		case 16:
+			for i := range take {
+				codeDst[row+i] = uint32(binary.LittleEndian.Uint16(data[i*2:]))
+			}
+		case 32:
+			for i := range take {
+				codeDst[row+i] = binary.LittleEndian.Uint32(data[i*4:])
+			}
+		default:
+			for i := range take {
+				codeDst[row+i] = uint32(binary.LittleEndian.Uint64(data[i*8:]))
+			}
+		}
+		row += take
+	}
+	return dictDst, codeDst, true
+}
+
+// ComputeColumnRange returns exact [min, max] bounds for an integer column of
+// tbl (used by exprjit.PartialEvalInto zone-map skipping).
+func (e *MemoryFastExecutor) ComputeColumnRange(tbl *tempTable, col int, nulls []uint64) (exprjit.ColRange, bool) {
+	if tbl == nil || tbl.rows.columns == nil || tbl.rows.count == 0 {
+		return exprjit.ColRange{}, false
+	}
+	var ok bool
+	e.valsBuf, ok = tbl.rows.decodeInt64ColumnInto(col, e.valsBuf)
+	if !ok {
+		return exprjit.ColRange{}, false
+	}
+	mn := int64(math.MaxInt64)
+	mx := int64(math.MinInt64)
+	hasNulls := false
+	hasVal := false
+	for i, v := range e.valsBuf {
+		if isRowNull(nulls, i) {
+			hasNulls = true
+			continue
+		}
+		if !hasVal {
+			mn, mx, hasVal = v, v, true
+		} else {
+			mn = min(mn, v)
+			mx = max(mx, v)
+		}
+	}
+	return exprjit.ColRange{Min: mn, Max: mx, HasNulls: hasNulls}, hasVal
+}
+
+// EvalExprWithZoneMap runs exprjit.PartialEvalInto against caller-provided
+// column ranges before executing: BlockSkip returns immediately (0 rows scanned),
+// and BlockAllMatch strips the filter predicate before JIT evaluation.
+func (e *MemoryFastExecutor) EvalExprWithZoneMap(
+	tbl *tempTable,
+	colIndices []int,
+	nulls [exprjit.MaxCols][]uint64,
+	ranges []exprjit.ColRange,
+	prog *exprjit.Program,
+	res *exprjit.EvalResult,
+) (exprjit.BlockStatus, error) {
+	if prog == nil || res == nil {
+		return exprjit.BlockPartial, exprjit.ErrInvalidIR
+	}
+	vp, err := exprjit.VerifyIR(prog)
+	if err != nil {
+		return exprjit.BlockPartial, err
+	}
+	if cap(e.optNodes) < len(prog.Nodes) {
+		e.optNodes = make([]exprjit.Node, 0, len(prog.Nodes))
+	}
+	optProg, status := exprjit.PartialEvalInto(vp, ranges, e.optNodes[:0])
+	e.optNodes = optProg.Nodes
+	if status == exprjit.BlockSkip {
+		return exprjit.BlockSkip, nil
+	}
+	if err := e.EvalExpr(tbl, colIndices, nulls, &optProg, res); err != nil {
+		return status, err
+	}
+	return status, nil
+}
+
+// EvalSemiJoinBitset evaluates a verified exprjit.Program containing
+// OpBitsetLookup / OpInBitset64 directly over tbl columns against a caller-
+// owned semi-join bitmap (0 B/op, 0 allocs/op warm).
+func (e *MemoryFastExecutor) EvalSemiJoinBitset(
+	tbl *tempTable,
+	colIndices []int,
+	nulls [exprjit.MaxCols][]uint64,
+	bitset []uint64,
+	bitsetBits uint64,
+	prog *exprjit.Program,
+	res *exprjit.EvalResult,
+) error {
+	if tbl == nil || (!tbl.rows.supportsFastColumnExec() && (tbl.rows.columns == nil || tbl.rows.count != 0)) {
+		return ErrMemoryFastUnsupported
+	}
+	if prog == nil || res == nil || len(colIndices) != prog.NumCols || prog.NumCols > exprjit.MaxCols {
+		return exprjit.ErrInvalidIR
+	}
+	m := &tbl.rows
+	var in exprjit.EvalInput
+	in.RowCount = m.count
+	in.ColNulls = nulls
+	in.Bitset = bitset
+	in.BitsetBits = bitsetBits
+	for c, slot := range colIndices {
+		buf, ok := m.decodeInt64ColumnInto(slot, e.cols[c])
+		if !ok {
+			return ErrMemoryFastUnsupported
+		}
+		e.cols[c] = buf
+		in.Cols[c] = buf
+	}
+	return e.ensureJIT().Eval(prog, &in, res)
+}
+
+// EvalF64Expr executes a verified float64 exprjit.Program (NEON/AVX2 SinkSumF64
+// or SinkMinMaxSumCountF64, with clean -tags nojit fallback) at 0 B/op warm.
+func (e *MemoryFastExecutor) EvalF64Expr(
+	f64Cols [exprjit.MaxCols][]float64,
+	rowCount int,
+	nulls [exprjit.MaxCols][]uint64,
+	prog *exprjit.Program,
+	res *exprjit.EvalResult,
+) error {
+	if prog == nil || res == nil {
+		return exprjit.ErrInvalidIR
+	}
+	var in exprjit.EvalInput
+	in.RowCount = rowCount
+	in.F64Cols = f64Cols
+	in.ColNulls = nulls
+	return e.ensureJIT().Eval(prog, &in, res)
+}
+
+// EvalPackedColumnInto executes a verified uint8/uint16 packed SIMD predicate
+// directly over *memoryColumns raw integerPage bytes without unpacking to int64.
+// Falls back to EvalPackedFallback automatically under -tags nojit.
+func (e *MemoryFastExecutor) EvalPackedColumnInto(
+	tbl *tempTable,
+	col int,
+	q exprjit.PackedQuery,
+	res *exprjit.EvalResult,
+) ([]uint32, bool, error) {
+	if tbl == nil || tbl.rows.columns == nil || res == nil {
+		return nil, false, ErrMemoryFastUnsupported
+	}
+	m := &tbl.rows
+	d := m.columns
+	if col < 0 || col >= len(d.fields) || (col == d.primary && d.gap == 0) {
+		return nil, false, ErrMemoryFastUnsupported
+	}
+	f := &d.fields[col]
+	if m.count == 0 {
+		return nil, true, nil
+	}
+	// Require every page in the column to match q.Width for zero-copy streaming.
+	row := 0
+	for pIdx := range f.pages {
+		p := &f.pages[pIdx]
+		if row >= m.count {
+			break
+		}
+		if p.width != q.Width {
+			return nil, false, nil
+		}
+		row += int(p.rows)
+	}
+	if e.packedMap == nil {
+		e.packedMap = make(map[exprjit.PackedQuery]*exprjit.CompiledPacked, 8)
+	}
+	cp, ok := e.packedMap[q]
+	if !ok {
+		var err error
+		cp, err = exprjit.CompilePacked(q)
+		if err != nil {
+			return nil, false, err
+		}
+		e.packedMap[q] = cp
+	}
+	if q.Sink == exprjit.SinkFilterIndices {
+		if cap(e.idxOut) < m.count {
+			e.idxOut = make([]uint32, m.count)
+		} else {
+			e.idxOut = e.idxOut[:m.count]
+		}
+	}
+	row = 0
+	for pIdx := range f.pages {
+		p := &f.pages[pIdx]
+		rem := m.count - row
+		if rem <= 0 {
+			break
+		}
+		take := min(int(p.rows), rem)
+		pc := exprjit.PackedCol{Width: p.width, Base: q.Base, Data: p.data}
+		var outSlice []uint32
+		if q.Sink == exprjit.SinkFilterIndices {
+			outSlice = e.idxOut[res.Count:]
+		}
+		if err := cp.Eval(pc, take, row, outSlice, res); err != nil {
+			return nil, false, err
+		}
+		row += take
+	}
+	if q.Sink == exprjit.SinkFilterIndices {
+		return e.idxOut[:res.Count], true, nil
+	}
+	return nil, true, nil
+}
+
+// RLEGroupSumCountMinMaxInto runs O(runs) compressed-domain GROUP BY using
+// pipe.RLEGroupSumCountMinMaxInto at 0 B/op, 0 allocs/op warm.
+func (e *MemoryFastExecutor) RLEGroupSumCountMinMaxInto(runs []pipe.RLEGroupRun) []pipe.GroupAgg {
+	return pipe.RLEGroupSumCountMinMaxInto(runs, &e.rleSc)
+}
+
+// DictDomainEquiJoinInto joins two dictionary-encoded *memoryColumns tables
+// purely in uint32 code space via pipe.DictDomainEquiJoinInto (zero string()
+// casts, zero Go maps, 0 B/op warm).
+func (e *MemoryFastExecutor) DictDomainEquiJoinInto(
+	left *tempTable, leftCol, leftNullCode int,
+	right *tempTable, rightCol, rightNullCode int,
+) ([]pipe.JoinPair, error) {
+	if left == nil || right == nil || left.rows.columns == nil || right.rows.columns == nil {
+		return nil, ErrMemoryFastUnsupported
+	}
+	var ok bool
+	e.lDictBuf, e.lCodeBuf, ok = left.rows.decodeDictCodesU32Into(leftCol, e.lDictBuf, e.lCodeBuf)
+	if !ok {
+		return nil, ErrMemoryFastUnsupported
+	}
+	e.rDictBuf, e.rCodeBuf, ok = right.rows.decodeDictCodesU32Into(rightCol, e.rDictBuf, e.rCodeBuf)
+	if !ok {
+		return nil, ErrMemoryFastUnsupported
+	}
+	return pipe.DictDomainEquiJoinInto(e.lDictBuf, e.lCodeBuf, leftNullCode, e.rDictBuf, e.rCodeBuf, rightNullCode, &e.dictJoinSc), nil
+}
+
+// DictDomainEquiJoinCountInto returns the exact inner-join cardinality between
+// two dictionary-encoded *memoryColumns tables without materializing pairs.
+func (e *MemoryFastExecutor) DictDomainEquiJoinCountInto(
+	left *tempTable, leftCol, leftNullCode int,
+	right *tempTable, rightCol, rightNullCode int,
+) (uint64, error) {
+	if left == nil || right == nil || left.rows.columns == nil || right.rows.columns == nil {
+		return 0, ErrMemoryFastUnsupported
+	}
+	var ok bool
+	e.lDictBuf, e.lCodeBuf, ok = left.rows.decodeDictCodesU32Into(leftCol, e.lDictBuf, e.lCodeBuf)
+	if !ok {
+		return 0, ErrMemoryFastUnsupported
+	}
+	e.rDictBuf, e.rCodeBuf, ok = right.rows.decodeDictCodesU32Into(rightCol, e.rDictBuf, e.rCodeBuf)
+	if !ok {
+		return 0, ErrMemoryFastUnsupported
+	}
+	return pipe.DictDomainEquiJoinCountInto(e.lDictBuf, e.lCodeBuf, leftNullCode, e.rDictBuf, e.rCodeBuf, rightNullCode, &e.dictJoinSc), nil
+}
+
+// FORRangeSumCountU16Into evaluates WHERE (base+code) BETWEEN lo AND hi directly
+// on compressed uint16 FOR codes with a single final base adjustment.
+func FORRangeSumCountU16Into(codes []uint16, base int64, nulls []uint64, lo, hi int64) pipe.FORRangeResult {
+	return pipe.FORRangeSumCountU16Into(codes, base, nulls, lo, hi)
+}
+
+// FORRangeSumCountU32Into evaluates WHERE (base+code) BETWEEN lo AND hi directly
+// on compressed uint32 FOR codes with a single final base adjustment.
+func FORRangeSumCountU32Into(codes []uint32, base int64, nulls []uint64, lo, hi int64) pipe.FORRangeResult {
+	return pipe.FORRangeSumCountU32Into(codes, base, nulls, lo, hi)
+}
+
+// PlanJoinHypergraph runs exact Moerkotte-Neumann DPhyp join optimization via
+// query.OptimizeHypergraph reusing a pointer-free HyperDPhypScratch arena.
+func (e *MemoryFastExecutor) PlanJoinHypergraph(g *query.HyperGraph) (query.HyperPlan, error) {
+	if e.dphypSc == nil {
+		e.dphypSc = query.NewHyperDPhypScratch(1024)
+	}
+	return query.OptimizeHypergraph(g, e.dphypSc)
+}
+
+func encodeOrderPreservingI64(dst *[8]byte, v int64) []byte {
+	binary.BigEndian.PutUint64(dst[:], uint64(v)^(uint64(1)<<63))
+	return dst[:]
+}
+
+// BuildARTIndex builds a pointer-free SWAR Adaptive Radix Tree (internal/index.ART)
+// over an integer column of tbl mapping order-preserving key bytes -> row index.
+func (e *MemoryFastExecutor) BuildARTIndex(tbl *tempTable, col int) error {
+	if tbl == nil || tbl.rows.columns == nil {
+		return ErrMemoryFastUnsupported
+	}
+	var ok bool
+	e.valsBuf, ok = tbl.rows.decodeInt64ColumnInto(col, e.valsBuf)
+	if !ok {
+		return ErrMemoryFastUnsupported
+	}
+	if e.art == nil {
+		e.art = index.NewART(len(e.valsBuf))
+	} else {
+		e.art.Reset()
+	}
+	var k [8]byte
+	for i, v := range e.valsBuf {
+		e.art.Put(encodeOrderPreservingI64(&k, v), uint64(i))
+	}
+	return nil
+}
+
+// GetART performs a zero-alloc point lookup in the built ART index.
+func (e *MemoryFastExecutor) GetART(key int64) (uint64, bool) {
+	if e.art == nil {
+		return 0, false
+	}
+	var k [8]byte
+	return e.art.Get(encodeOrderPreservingI64(&k, key))
+}
+
+// RangeScanART scans [lo, hi] in sorted key order through the ART index.
+func (e *MemoryFastExecutor) RangeScanART(lo, hi int64, fn func(row uint64) bool) {
+	if e.art == nil {
+		return
+	}
+	var klo, khi [8]byte
+	e.art.RangeScan(encodeOrderPreservingI64(&klo, lo), encodeOrderPreservingI64(&khi, hi), func(_ []byte, val uint64) bool {
+		return fn(val)
+	})
+}
+
+// BuildBinaryFuse8 constructs an ~9-bits/key Binary Fuse membership filter (BFF1)
+// over an integer column of tbl.
+func (e *MemoryFastExecutor) BuildBinaryFuse8(tbl *tempTable, col int) error {
+	if tbl == nil || tbl.rows.columns == nil {
+		return ErrMemoryFastUnsupported
+	}
+	var ok bool
+	e.valsBuf, ok = tbl.rows.decodeInt64ColumnInto(col, e.valsBuf)
+	if !ok {
+		return ErrMemoryFastUnsupported
+	}
+	e.u64Buf = growU64(e.u64Buf, len(e.valsBuf))
+	for i, v := range e.valsBuf {
+		e.u64Buf[i] = uint64(v)
+	}
+	return e.bff8.BuildInto(e.u64Buf, &e.bffSc)
+}
+
+// MaybeContainsKey probes the built BFF1 Binary Fuse filter (0 B/op, 0 allocs/op).
+func (e *MemoryFastExecutor) MaybeContainsKey(key int64) bool {
+	return e.bff8.Contains(uint64(key))
+}
+
+// BuildDictBytemap indexes a dictionary-encoded text column of tbl into a
+// pointer-free internal/bytemap.Table[uint32] (zero string() casts, zero Go maps).
+func (e *MemoryFastExecutor) BuildDictBytemap(tbl *tempTable, textCol int) error {
+	if tbl == nil || tbl.rows.columns == nil {
+		return ErrMemoryFastUnsupported
+	}
+	var ok bool
+	e.lDictBuf, e.lCodeBuf, ok = tbl.rows.decodeDictCodesU32Into(textCol, e.lDictBuf, e.lCodeBuf)
+	if !ok {
+		return ErrMemoryFastUnsupported
+	}
+	e.dictMap.Reset()
+	e.dictMap.Reserve(len(e.lDictBuf))
+	for i, b := range e.lDictBuf {
+		e.dictMap.Put(b, uint32(i))
+	}
+	return nil
+}
+
+// LookupDictBytemap looks up raw bytes in the built dictionary bytemap (0 B/op warm).
+func (e *MemoryFastExecutor) LookupDictBytemap(key []byte) (uint32, bool) {
+	return e.dictMap.Get(key)
+}
+
+// NewSnapshotMVCC creates a zero-header-per-row MVB1 MVCC overlay over tbl's
+// integer column valCol and returns the backing base values slice.
+func (e *MemoryFastExecutor) NewSnapshotMVCC(tbl *tempTable, valCol int) (*delta.MVCCBitset, []uint64, error) {
+	if tbl == nil || tbl.rows.columns == nil {
+		return nil, nil, ErrMemoryFastUnsupported
+	}
+	var ok bool
+	e.valsBuf, ok = tbl.rows.decodeInt64ColumnInto(valCol, e.valsBuf)
+	if !ok {
+		return nil, nil, ErrMemoryFastUnsupported
+	}
+	base := make([]uint64, len(e.valsBuf))
+	for i, v := range e.valsBuf {
+		base[i] = uint64(v)
+	}
+	return delta.NewMVCCBitset(len(base)), base, nil
+}
+
+// EncodeSnapshotXCR1Into compresses columnar snapshot slices via XCR1 FD-quotient + VRA1 rANS.
+func (e *MemoryFastExecutor) EncodeSnapshotXCR1Into(dst []byte, cols []codec.XCR1Column) ([]byte, error) {
+	return codec.EncodeXCR1Into(dst, cols, &e.xcrSc)
+}
+
+// DecodeSnapshotXCR1Into decompresses an XCR1 snapshot frame reusing e.xcrSc.
+func (e *MemoryFastExecutor) DecodeSnapshotXCR1Into(dst *codec.XCR1Decoded, frame []byte) error {
+	return codec.DecodeXCR1Into(dst, frame, &e.xcrSc)
+}
+
+// EncodeSnapshotFRL1Into compresses columnar snapshot slices via FRL1 formula synthesis.
+func (e *MemoryFastExecutor) EncodeSnapshotFRL1Into(dst []byte, cols []codec.FormulaColumn) ([]byte, []codec.FormulaColMeta, error) {
+	return codec.EncodeFormulaInto(dst, cols, &e.frlSc)
+}
+
+// OpenSnapshotFRL1 opens a CRC32C-verified FRL1 formula-synthesized snapshot frame.
+func (e *MemoryFastExecutor) OpenSnapshotFRL1(frame []byte) (*codec.FormulaFrame, error) {
+	return codec.OpenFormulaFrame(frame)
 }
