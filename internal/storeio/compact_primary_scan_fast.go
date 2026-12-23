@@ -122,16 +122,45 @@ func writeCanonicalUint6Fast(dst []byte, v uint64) int {
 	return n + 3
 }
 
+func writeCanonicalUint9Fast(dst []byte, v uint64) int {
+	if v < 1_000_000 {
+		return writeCanonicalUint6Fast(dst, v)
+	}
+	hi := v / 1_000_000
+	rem := v - hi*1_000_000
+	mid := rem / 1000
+	p := canonicalDigits1000[hi]
+	n := int(p >> 24)
+	binary.LittleEndian.PutUint32(dst, p)
+	binary.LittleEndian.PutUint32(dst[n:], canonicalDigits1000Pad3[mid])
+	binary.LittleEndian.PutUint32(dst[n+3:], canonicalDigits1000Pad3[rem-mid*1000])
+	return n + 6
+}
+
 func writeCanonicalIntFast(dst []byte, v int64) int {
 	if v >= 0 {
 		if v < 1_000_000 {
 			return writeCanonicalUint6Fast(dst, uint64(v))
 		}
-		return len(strconv.AppendUint(dst[:0], uint64(v), 10))
+		return writeCanonicalIntSlow(dst, v)
 	}
 	if v > -1_000_000 {
 		dst[0] = '-'
 		return 1 + writeCanonicalUint6Fast(dst[1:], uint64(-v))
+	}
+	return writeCanonicalIntSlow(dst, v)
+}
+
+func writeCanonicalIntSlow(dst []byte, v int64) int {
+	if v >= 0 {
+		if v < 1_000_000_000 {
+			return writeCanonicalUint9Fast(dst, uint64(v))
+		}
+		return len(strconv.AppendUint(dst[:0], uint64(v), 10))
+	}
+	if v > -1_000_000_000 {
+		dst[0] = '-'
+		return 1 + writeCanonicalUint9Fast(dst[1:], uint64(-v))
 	}
 	return len(strconv.AppendInt(dst[:0], v, 10))
 }
@@ -164,30 +193,43 @@ func writeFixedUint9Fast(dst []byte, v uint32) {
 // fragments and key prefixes without calling scanCopyFast or runtime.memmove.
 func scanCopyTiny(dst, src []byte) int {
 	n := len(src)
+	if n <= 16 && cap(src) >= 16 {
+		*(*[16]byte)(dst) = *(*[16]byte)(src[:16])
+		return n
+	}
+	if n <= 32 && cap(src) >= 32 {
+		*(*[32]byte)(dst) = *(*[32]byte)(src[:32])
+		return n
+	}
+	if n > 16 {
+		return scanCopyFast(dst, src)
+	}
+	if n >= 8 {
+		binary.LittleEndian.PutUint64(dst, binary.LittleEndian.Uint64(src))
+		binary.LittleEndian.PutUint64(dst[n-8:], binary.LittleEndian.Uint64(src[n-8:]))
+		return n
+	}
+	return scanCopyUnder8(dst, src)
+}
+
+func scanCopyUnder8(dst, src []byte) int {
+	n := len(src)
+	if n >= 4 {
+		binary.LittleEndian.PutUint32(dst, binary.LittleEndian.Uint32(src))
+		binary.LittleEndian.PutUint32(dst[n-4:], binary.LittleEndian.Uint32(src[n-4:]))
+		return n
+	}
 	if n == 0 {
 		return 0
 	}
-	if n <= 16 {
-		if n >= 8 {
-			binary.LittleEndian.PutUint64(dst, binary.LittleEndian.Uint64(src))
-			binary.LittleEndian.PutUint64(dst[n-8:], binary.LittleEndian.Uint64(src[n-8:]))
-			return n
+	dst[0] = src[0]
+	if n > 1 {
+		dst[n-1] = src[n-1]
+		if n == 3 {
+			dst[1] = src[1]
 		}
-		if n >= 4 {
-			binary.LittleEndian.PutUint32(dst, binary.LittleEndian.Uint32(src))
-			binary.LittleEndian.PutUint32(dst[n-4:], binary.LittleEndian.Uint32(src[n-4:]))
-			return n
-		}
-		dst[0] = src[0]
-		if n > 1 {
-			dst[n-1] = src[n-1]
-			if n == 3 {
-				dst[1] = src[1]
-			}
-		}
-		return n
 	}
-	return scanCopyFast(dst, src)
+	return n
 }
 
 type scanSkeletonHole struct {
@@ -268,6 +310,7 @@ type CompactPrimaryScanFast struct {
 	maxRowBytes int
 	fixedMask   uint64
 	extMask     uint64
+	extDynMask  uint64
 	shapesUsed  uint8
 	opsUsed     uint8
 	extOpsUsed  uint8
@@ -276,8 +319,11 @@ type CompactPrimaryScanFast struct {
 	skelOff     [scanSkeletonMaxShapes]uint16
 	fixedHoles  [scanSkeletonMaxShapes]uint8
 	extHoles    [scanSkeletonMaxShapes]uint8
+	extRefNeed  [scanSkeletonMaxShapes]uint16
 	shapeSeen   [compactPrimaryScanShapes]uint8
 	dictOL      [compactPrimaryScanDictionaryBounds]uint32
+	refInt      [vccMaxRefHoles]int64
+	refDict     [vccMaxRefHoles]uint32
 	skelBuf     [scanSkeletonBytes]byte
 	fixedOps    [scanSkeletonMaxShapes * scanSkeletonMaxHoles]scanSkeletonHole
 	extOps      [scanSkeletonMaxShapes * scanSkeletonMaxHoles]scanExtHole
@@ -294,6 +340,7 @@ func (f *CompactPrimaryScanFast) ClearBorrowed() {
 	f.keyArith = false
 	f.fixedMask = 0
 	f.extMask = 0
+	f.extDynMask = 0
 	f.maxRowBytes = 0
 	if f.opsUsed != 0 {
 		clear(f.fixedOps[:f.opsUsed])
@@ -312,6 +359,7 @@ func (f *CompactPrimaryScanFast) ClearBorrowed() {
 		clear(f.skelOff[:f.shapesUsed])
 		clear(f.fixedHoles[:f.shapesUsed])
 		clear(f.extHoles[:f.shapesUsed])
+		clear(f.extRefNeed[:f.shapesUsed])
 		f.shapesUsed = 0
 	}
 }
@@ -325,6 +373,7 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 	f.prepared = true
 	f.fixedMask = 0
 	f.extMask = 0
+	f.extDynMask = 0
 	f.maxRowBytes = 0
 	if f.extSeqUsed != 0 {
 		clear(f.extState[:f.extSeqUsed])
@@ -383,6 +432,8 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 			prevEnd := uint32(0)
 			estMax := 0
 			seqEnd := 0
+			var refNeed uint16
+			hasDyn := false
 			for h := range holes {
 				sa := int(meta.first) + h
 				sv := &d.streamView[sa]
@@ -414,9 +465,18 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 							maxFrag = fw
 						}
 					}
+					padFlag := uint8(0)
+					if maxFrag <= 16 {
+						padFlag = 1
+					} else if maxFrag <= 32 {
+						padFlag = 2
+					}
+					if sv.width <= 16 && cnt == (1<<uint(sv.width)) {
+						padFlag |= 4
+					}
 					estMax += maxFrag
 					eOps[h] = scanExtHole{
-						kind: scanExtDictFrag, width: uint8(sv.width),
+						kind: scanExtDictFrag, pad: padFlag, width: uint8(sv.width),
 						dFirst: plan.dictionaryFirst, dCount: plan.dictionaryCount,
 						mask: uint64(1)<<uint(sv.width) - 1, data: sv.data,
 					}
@@ -446,11 +506,22 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 						digitsMax = int(width)
 					}
 					estMax += len(static) + len(pfx) + digitsMax + len(sfx)
+					joinedStatic, joinedPfx := static, pfx
+					if !okFixed {
+						if jLen := len(static) + len(pfx); jLen > 0 && jLen <= 32 && skelUsed+32 <= len(f.skelBuf) {
+							jOff := skelUsed
+							copy(f.skelBuf[jOff:], static)
+							copy(f.skelBuf[jOff+len(static):], pfx)
+							joinedStatic = f.skelBuf[jOff : jOff+jLen : jOff+32]
+							joinedPfx = nil
+							skelUsed += 32
+						}
+					}
 					eOps[h] = scanExtHole{
 						kind: scanExtRankAffine, pad: pad, width: width,
 						base:   int64(binary.LittleEndian.Uint64(sv.data[2:])),
 						step:   int64(binary.LittleEndian.Uint64(sv.data[10:])),
-						static: static, prefix: pfx, suffix: sfx,
+						static: joinedStatic, prefix: joinedPfx, suffix: sfx,
 					}
 					if okFixed && pad != 0 && width == 8 && pos+len(static)+len(pfx)+8+len(sfx) <= len(f.skelBuf) {
 						pos += copy(f.skelBuf[pos:], static)
@@ -568,6 +639,7 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 					}
 					alphaBase := contiguousAlphabetBase(alpha)
 					estMax += len(static) + len(pfx) + 64 + len(sfx)
+					hasDyn = true
 					eOps[h] = scanExtHole{
 						kind: scanExtAlphabet, width: sv.width, alphaBase: alphaBase,
 						mask:   uint64(1)<<uint(sv.width) - 1,
@@ -583,6 +655,20 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 						okExt = false
 						break
 					}
+					bw := sv.data[2]
+					excCount := int(binary.LittleEndian.Uint32(sv.data[12:]))
+					packedLen := vccCrossDeltaPackedBytes(int(d.shapeRows[s]), bw)
+					if vccCrossDeltaHdrBytes+packedLen+excCount*vccCrossDeltaExcBytes > len(sv.data) {
+						okExt = false
+						break
+					}
+					var dMask uint64
+					if bw == 64 {
+						dMask = ^uint64(0)
+					} else {
+						dMask = uint64(1)<<uint(bw) - 1
+					}
+					refNeed |= 1 << uint(refHole)
 					isDate := sv.data[3]&vccStreamFlagDate != 0
 					if isDate {
 						estMax += len(static) + 12
@@ -590,11 +676,16 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 						estMax += len(static) + 21
 					}
 					eOps[h] = scanExtHole{
-						kind: scanExtCrossDelta, pad: sv.data[3], width: sv.data[2],
+						kind: scanExtCrossDelta, pad: sv.data[3], width: bw,
 						dFirst: uint16(refHole),
-						dCount: uint16(binary.LittleEndian.Uint32(sv.data[12:])),
+						dCount: uint16(excCount),
+						mask:   dMask,
 						base:   int64(binary.LittleEndian.Uint64(sv.data[4:])),
-						static: static, data: sv.data,
+						step:   int64(packedLen),
+						static: static,
+						data:   sv.data,
+						prefix: sv.data[vccCrossDeltaHdrBytes : vccCrossDeltaHdrBytes+packedLen],
+						suffix: sv.data[vccCrossDeltaHdrBytes+packedLen:],
 					}
 					okFixed = false
 				case sv.kind == compactStreamCrossFD && len(sv.data) >= vccCrossFDHdrBytes && sv.dictCount > 0:
@@ -603,6 +694,15 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 						okExt = false
 						break
 					}
+					refDictCount := int(binary.LittleEndian.Uint16(sv.data[2:]))
+					excCount := int(binary.LittleEndian.Uint16(sv.data[4:]))
+					mapWidth := int(sv.data[6])
+					mapLen := refDictCount * mapWidth
+					if vccCrossFDHdrBytes+mapLen > len(sv.data) {
+						okExt = false
+						break
+					}
+					refNeed |= 1 << uint(refHole)
 					maxFrag := 0
 					prevEndD := 0
 					for id := range sv.dictCount {
@@ -613,11 +713,56 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 						prevEndD = curEnd
 					}
 					estMax += len(static) + maxFrag
+					// Pack [lenByte, static+entry, zero-pad] per dictionary ID in f.skelBuf
+					// so scanExtCrossFD emits both static prefix and entry in one fixed blit.
+					var fdPackPad uint8
+					var fdPackOff uint16
+					maxStaticEntry := len(static) + maxFrag
+					if maxStaticEntry <= 15 && sv.dictCount <= 64 {
+						needPack := sv.dictCount*16 + 1
+						if skelUsed+needPack <= len(f.skelBuf) && skelUsed >= pos {
+							base := skelUsed
+							prevD := 0
+							for id := range sv.dictCount {
+								curEnd := int(binary.LittleEndian.Uint16(sv.dictDir[id*2:]))
+								p := base + id*16
+								el := copy(f.skelBuf[p+1:p+16], static)
+								el += copy(f.skelBuf[p+1+el:p+16], sv.dictData[prevD:curEnd])
+								f.skelBuf[p] = byte(el)
+								prevD = curEnd
+							}
+							fdPackPad = 1
+							fdPackOff = uint16(base)
+							skelUsed = base + sv.dictCount*16
+						}
+					} else if maxStaticEntry <= 31 && sv.dictCount <= 64 {
+						needPack := sv.dictCount*32 + 1
+						if skelUsed+needPack <= len(f.skelBuf) && skelUsed >= pos {
+							base := skelUsed
+							prevD := 0
+							for id := range sv.dictCount {
+								curEnd := int(binary.LittleEndian.Uint16(sv.dictDir[id*2:]))
+								p := base + id*32
+								el := copy(f.skelBuf[p+1:p+32], static)
+								el += copy(f.skelBuf[p+1+el:p+32], sv.dictData[prevD:curEnd])
+								f.skelBuf[p] = byte(el)
+								prevD = curEnd
+							}
+							fdPackPad = 2
+							fdPackOff = uint16(base)
+							skelUsed = base + sv.dictCount*32
+						}
+					}
 					eOps[h] = scanExtHole{
-						kind: scanExtCrossFD, width: sv.data[6],
+						kind: scanExtCrossFD, pad: fdPackPad, width: uint8(mapWidth),
 						dFirst: uint16(refHole), dCount: uint16(sv.dictCount),
-						static: static, data: sv.data,
-						alpha: sv.dictDir, prefix: sv.dictData,
+						alphaBase: fdPackOff,
+						mask:      uint64(refDictCount),
+						step:      int64(excCount),
+						static:    static,
+						data:      sv.data[vccCrossFDHdrBytes+mapLen:],
+						suffix:    sv.data[vccCrossFDHdrBytes : vccCrossFDHdrBytes+mapLen],
+						alpha:     sv.dictDir, prefix: sv.dictData,
 					}
 					okFixed = false
 				default:
@@ -635,6 +780,10 @@ func (f *CompactPrimaryScanFast) prepare(d *CompactPrimaryScanDecoder, v *Compac
 				}
 				copy(f.extOps[opsBase:opsBase+holes], eOps[:holes])
 				f.extHoles[s] = uint8(holes)
+				f.extRefNeed[s] = refNeed
+				if hasDyn {
+					f.extDynMask |= 1 << uint(s)
+				}
 				if n := opsBase + holes; n > int(f.extOpsUsed) {
 					f.extOpsUsed = uint8(n)
 				}
@@ -1220,9 +1369,8 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 	opsBase := shape * scanSkeletonMaxHoles
 	eOps := f.extOps[opsBase : opsBase+holes]
 	firstStream := int(meta.first)
-	var refInt [vccMaxRefHoles]int64
-	var refDict [vccMaxRefHoles]uint32
-	var refIntMask, refDictMask uint16
+	refNeed := f.extRefNeed[shape]
+	hasDyn := shape < 64 && f.extDynMask&(1<<uint(shape)) != 0
 	for i := range eOps {
 		op := &eOps[i]
 		switch op.kind {
@@ -1241,17 +1389,30 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 					id = int(rawID)
 				}
 			}
-			if id >= int(op.dCount) {
+			if op.pad&4 == 0 && id >= int(op.dCount) {
 				return out, pos, false
 			}
-			if i < vccMaxRefHoles {
-				refDict[i] = uint32(id)
-				refDictMask |= 1 << uint(i)
+			if refNeed&(1<<uint(i)) != 0 {
+				f.refDict[i] = uint32(id)
 			}
 			ol := dictOL[int(op.dFirst)+id]
 			fs, fl := int(ol&0xffff), int(ol>>16)
-			if pos+fl+32 > len(out) {
+			if hasDyn && pos+fl+32 > len(out) {
 				out = growScanFastOut(out, pos+fl+32)
+			}
+			switch op.pad & 3 {
+			case 1:
+				if fs+16 <= len(frags) {
+					*(*[16]byte)(out[pos:]) = *(*[16]byte)(frags[fs:])
+					pos += fl
+					continue
+				}
+			case 2:
+				if fs+32 <= len(frags) {
+					*(*[32]byte)(out[pos:]) = *(*[32]byte)(frags[fs:])
+					pos += fl
+					continue
+				}
 			}
 			if fl <= 16 && fs+16 <= len(frags) {
 				*(*[16]byte)(out[pos:]) = *(*[16]byte)(frags[fs:])
@@ -1271,12 +1432,14 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 			if value < 0 {
 				return out, pos, false
 			}
-			padMax := 20
-			if op.pad != 0 && int(op.width) > padMax {
-				padMax = int(op.width)
-			}
-			if need := pos + len(op.static) + len(op.prefix) + padMax + len(op.suffix) + 32; need > len(out) {
-				out = growScanFastOut(out, need)
+			if hasDyn {
+				padMax := 20
+				if op.pad != 0 && int(op.width) > padMax {
+					padMax = int(op.width)
+				}
+				if need := pos + len(op.static) + len(op.prefix) + padMax + len(op.suffix) + 32; need > len(out) {
+					out = growScanFastOut(out, need)
+				}
 			}
 			if len(op.static) != 0 {
 				pos += scanCopyTiny(out[pos:], op.static)
@@ -1384,12 +1547,14 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 				return out, pos, false
 			}
 			st.next = ordinal + 1
-			padMax := 20
-			if op.pad != 0 && int(op.width) > padMax {
-				padMax = int(op.width)
-			}
-			if need := pos + len(op.static) + len(op.prefix) + padMax + len(op.suffix) + 32; need > len(out) {
-				out = growScanFastOut(out, need)
+			if hasDyn {
+				padMax := 20
+				if op.pad != 0 && int(op.width) > padMax {
+					padMax = int(op.width)
+				}
+				if need := pos + len(op.static) + len(op.prefix) + padMax + len(op.suffix) + 32; need > len(out) {
+					out = growScanFastOut(out, need)
+				}
 			}
 			if len(op.static) != 0 {
 				pos += scanCopyTiny(out[pos:], op.static)
@@ -1404,7 +1569,7 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 			} else if st.value < 1_000_000 {
 				pos += writeCanonicalUint6Fast(out[pos:], uint64(st.value))
 			} else {
-				pos = len(strconv.AppendUint(out[:pos], uint64(st.value), 10))
+				pos += writeCanonicalIntSlow(out[pos:], st.value)
 			}
 			if op.pad != 0 && op.width != 8 {
 				width := int(op.width)
@@ -1494,12 +1659,13 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 				}
 			}
 			st.next = ordinal + 1
-			if i < vccMaxRefHoles {
-				refInt[i] = st.value
-				refIntMask |= 1 << uint(i)
+			if refNeed&(1<<uint(i)) != 0 {
+				f.refInt[i] = st.value
 			}
-			if need := pos + len(op.static) + 21 + 32; need > len(out) {
-				out = growScanFastOut(out, need)
+			if hasDyn {
+				if need := pos + len(op.static) + 21 + 32; need > len(out) {
+					out = growScanFastOut(out, need)
+				}
 			}
 			if len(op.static) != 0 {
 				pos += scanCopyTiny(out[pos:], op.static)
@@ -1521,12 +1687,17 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 				}
 			}
 			val := op.base + int64(offset)
-			if i < vccMaxRefHoles {
-				refInt[i] = val
-				refIntMask |= 1 << uint(i)
+			if refNeed&(1<<uint(i)) != 0 {
+				f.refInt[i] = val
 			}
-			out = growScanFastOut(out, pos+len(op.static)+21+32)
-			pos += scanCopyTiny(out[pos:], op.static)
+			if hasDyn {
+				if need := pos + len(op.static) + 21 + 32; need > len(out) {
+					out = growScanFastOut(out, need)
+				}
+			}
+			if len(op.static) != 0 {
+				pos += scanCopyTiny(out[pos:], op.static)
+			}
 			pos += writeCanonicalIntFast(out[pos:], val)
 		case scanExtDate:
 			var offset uint64
@@ -1543,12 +1714,17 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 					}
 				}
 			}
-			out = growScanFastOut(out, pos+len(op.static)+12+32)
-			pos += scanCopyFast(out[pos:], op.static)
+			if hasDyn {
+				if need := pos + len(op.static) + 12 + 32; need > len(out) {
+					out = growScanFastOut(out, need)
+				}
+			}
+			if len(op.static) != 0 {
+				pos += scanCopyTiny(out[pos:], op.static)
+			}
 			day := int32(op.base) + int32(offset)
-			if i < vccMaxRefHoles {
-				refInt[i] = int64(day)
-				refIntMask |= 1 << uint(i)
+			if refNeed&(1<<uint(i)) != 0 {
+				f.refInt[i] = int64(day)
 			}
 			if day >= 0 && day < dateLimit {
 				writeCompactDate12Fast(out[pos:], day)
@@ -1596,9 +1772,15 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 			if endBit > len(op.data)*8 {
 				return out, pos, false
 			}
-			out = growScanFastOut(out, pos+len(op.static)+len(op.prefix)+length+len(op.suffix)+32)
-			pos += scanCopyFast(out[pos:], op.static)
-			pos += scanCopyFast(out[pos:], op.prefix)
+			if need := pos + len(op.static) + len(op.prefix) + length + len(op.suffix) + 32; need > len(out) {
+				out = growScanFastOut(out, need)
+			}
+			if len(op.static) != 0 {
+				pos += scanCopyTiny(out[pos:], op.static)
+			}
+			if len(op.prefix) != 0 {
+				pos += scanCopyTiny(out[pos:], op.prefix)
+			}
 			if op.width == 0 {
 				ch := op.alpha[0]
 				for c := range length {
@@ -1714,17 +1896,13 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 			}
 		case scanExtCrossDelta:
 			refHole := int(op.dFirst)
-			if refHole >= i || refHole >= vccMaxRefHoles || refIntMask&(1<<uint(refHole)) == 0 {
-				return out, pos, false
-			}
 			isDate := op.pad&vccStreamFlagDate != 0
 			excCount := int(op.dCount)
 			bw := int(op.width)
-			packedLen := vccCrossDeltaPackedBytes(int(d.shapeRows[shape]), op.width)
 			var val int64
 			foundExc := false
 			if excCount != 0 {
-				exc := op.data[vccCrossDeltaHdrBytes+packedLen:]
+				exc := op.suffix
 				lo, hi := 0, excCount
 				for lo < hi {
 					mid := int(uint(lo+hi) >> 1)
@@ -1743,17 +1921,11 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 			if !foundExc {
 				var u uint64
 				if bw != 0 {
-					packed := op.data[vccCrossDeltaHdrBytes : vccCrossDeltaHdrBytes+packedLen]
+					packed := op.prefix
 					bitPos := ordinal * bw
 					byteAt := bitPos >> 3
-					var mask uint64
-					if bw == 64 {
-						mask = ^uint64(0)
-					} else {
-						mask = uint64(1)<<uint(bw) - 1
-					}
 					if byteAt+8 <= len(packed) {
-						u = (binary.LittleEndian.Uint64(packed[byteAt:]) >> uint(bitPos&7)) & mask
+						u = (binary.LittleEndian.Uint64(packed[byteAt:]) >> uint(bitPos&7)) & op.mask
 					} else {
 						var ok bool
 						u, ok = scanReadBitsAt(packed, bitPos, bw)
@@ -1762,14 +1934,16 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 						}
 					}
 				}
-				val = refInt[refHole] + op.base + int64(u)
+				val = f.refInt[refHole] + op.base + int64(u)
 			}
 			if isDate {
 				if val < 0 || val >= int64(dateLimit) {
 					return out, pos, false
 				}
-				if need := pos + len(op.static) + 12 + 32; need > len(out) {
-					out = growScanFastOut(out, need)
+				if hasDyn {
+					if need := pos + len(op.static) + 12 + 32; need > len(out) {
+						out = growScanFastOut(out, need)
+					}
 				}
 				if len(op.static) != 0 {
 					pos += scanCopyTiny(out[pos:], op.static)
@@ -1777,8 +1951,10 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 				writeCompactDate12Fast(out[pos:], int32(val))
 				pos += 12
 			} else {
-				if need := pos + len(op.static) + 21 + 32; need > len(out) {
-					out = growScanFastOut(out, need)
+				if hasDyn {
+					if need := pos + len(op.static) + 21 + 32; need > len(out) {
+						out = growScanFastOut(out, need)
+					}
 				}
 				if len(op.static) != 0 {
 					pos += scanCopyTiny(out[pos:], op.static)
@@ -1787,18 +1963,14 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 			}
 		case scanExtCrossFD:
 			refHole := int(op.dFirst)
-			if refHole >= i || refHole >= vccMaxRefHoles || refDictMask&(1<<uint(refHole)) == 0 {
-				return out, pos, false
-			}
-			refDictCount := int(binary.LittleEndian.Uint16(op.data[2:]))
-			excCount := int(binary.LittleEndian.Uint16(op.data[4:]))
+			refDictCount := int(op.mask)
+			excCount := int(op.step)
 			mapWidth := int(op.width)
-			mapLen := refDictCount * mapWidth
-			stride := 2 + mapWidth
 			var bID int
 			foundExc := false
 			if excCount != 0 {
-				excData := op.data[vccCrossFDHdrBytes+mapLen:]
+				stride := 2 + mapWidth
+				excData := op.data
 				lo, hi := 0, excCount
 				for lo < hi {
 					mid := int(uint(lo+hi) >> 1)
@@ -1819,19 +1991,34 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 				}
 			}
 			if !foundExc {
-				refID := int(refDict[refHole])
+				refID := int(f.refDict[refHole])
 				if refID >= refDictCount {
 					return out, pos, false
 				}
-				mapData := op.data[vccCrossFDHdrBytes : vccCrossFDHdrBytes+mapLen]
 				if mapWidth == 1 {
-					bID = int(mapData[refID])
+					bID = int(op.suffix[refID])
 				} else {
-					bID = int(binary.LittleEndian.Uint16(mapData[refID*2:]))
+					bID = int(binary.LittleEndian.Uint16(op.suffix[refID*2:]))
 				}
 			}
 			if bID >= int(op.dCount) {
 				return out, pos, false
+			}
+			if op.pad != 0 && !hasDyn {
+				if op.pad == 1 {
+					p := int(op.alphaBase) + bID*16
+					el := int(f.skelBuf[p])
+					*(*[16]byte)(out[pos:]) = *(*[16]byte)(f.skelBuf[p+1:])
+					pos += el
+					continue
+				}
+				if op.pad == 2 {
+					p := int(op.alphaBase) + bID*32
+					el := int(f.skelBuf[p])
+					*(*[32]byte)(out[pos:]) = *(*[32]byte)(f.skelBuf[p+1:])
+					pos += el
+					continue
+				}
 			}
 			dStart := 0
 			if bID != 0 {
@@ -1842,8 +2029,10 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 				return out, pos, false
 			}
 			entryLen := dEnd - dStart
-			if need := pos + len(op.static) + entryLen + 32; need > len(out) {
-				out = growScanFastOut(out, need)
+			if hasDyn {
+				if need := pos + len(op.static) + entryLen + 32; need > len(out) {
+					out = growScanFastOut(out, need)
+				}
 			}
 			if len(op.static) != 0 {
 				pos += scanCopyTiny(out[pos:], op.static)
@@ -1860,7 +2049,14 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 		tailStart = meta.ends[holes-1]
 	}
 	tail := meta.static[tailStart:meta.ends[holes]]
-	out = growScanFastOut(out, pos+len(tail)+32)
-	pos += scanCopyFast(out[pos:], tail)
+	if hasDyn && pos+len(tail)+32 > len(out) {
+		out = growScanFastOut(out, pos+len(tail)+32)
+	}
+	if len(tail) == 1 {
+		out[pos] = tail[0]
+		pos++
+	} else if len(tail) != 0 {
+		pos += scanCopyTiny(out[pos:], tail)
+	}
 	return out, pos, true
 }
