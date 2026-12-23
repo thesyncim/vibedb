@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"math"
@@ -387,6 +388,8 @@ type CheckpointGroup struct {
 	file          *os.File
 	fileInfo      os.FileInfo
 	batch         checkpointGroupBatchWorkspace
+	certBuf       [checkpointGroupSlotBytes]byte
+	certHash      hash.Hash
 
 	walBacked              bool
 	walBackedCheckpointing atomic.Bool
@@ -452,6 +455,7 @@ type CheckpointGroup struct {
 // staging backings, key indexes, and byte arenas; only cold growth allocates.
 // Public DatabaseBatch and WriteBatch owner wrappers are fresh per callback.
 type checkpointGroupBatchWorkspace struct {
+	private       bool
 	privateDB     DatabaseBatch
 	privateWrites []WriteBatch
 	members       []NamedTable
@@ -468,7 +472,7 @@ type checkpointGroupBatchWorkspace struct {
 func (workspace *checkpointGroupBatchWorkspace) prepare(
 	members []NamedTable,
 ) (*DatabaseBatch, error) {
-	return workspace.prepareBatch(members, false)
+	return workspace.prepareBatch(members, workspace.private)
 }
 
 // Reuse handles only when no caller can observe them. Public callback
@@ -1833,6 +1837,32 @@ func (g *CheckpointGroup) UpdateConsecutive(
 	}, members, limits, fn)
 }
 
+func (g *CheckpointGroup) unlockPrivate() {
+	g.batch.private = false
+	g.mu.Unlock()
+}
+
+// UpdateConsecutivePrivate is UpdateConsecutive for callers that guarantee
+// neither the *DatabaseBatch nor any *WriteBatch obtained inside fn escapes fn.
+// It reuses the group's private handle slabs to avoid per-transaction heap
+// allocations.
+func (g *CheckpointGroup) UpdateConsecutivePrivate(
+	firstApplied, lastApplied uint64,
+	members []NamedTable,
+	limits TxnLimits,
+	fn func(*DatabaseBatch) error,
+) error {
+	if g == nil || fn == nil {
+		return ErrCheckpointGroupOwned
+	}
+	g.mu.Lock()
+	g.batch.private = true
+	defer g.unlockPrivate()
+	return g.updateLocked(checkpointGroupUpdate{
+		firstApplied: firstApplied, lastApplied: lastApplied, consecutive: true,
+	}, members, limits, fn)
+}
+
 type checkpointGroupUpdate struct {
 	firstApplied uint64
 	lastApplied  uint64
@@ -2489,7 +2519,7 @@ func (g *CheckpointGroup) explicitCheckpointLocked() error {
 		g.physicalCheckpoints.Load() != beforePhysical) {
 		g.explicitCheckpoints.Add(1)
 		for _, member := range g.members {
-			if member.collection != nil {
+			if member.collection != nil && !member.collection.HasOpaqueValues() {
 				member.collection.maybeRefreshAutoSidecar()
 			}
 		}
@@ -3083,12 +3113,11 @@ func (g *CheckpointGroup) writeCertificateLocked(c checkpointGroupCertificate) e
 	if err := g.proveCertificateLocked(); err != nil {
 		return err
 	}
-	encoded, err := encodeCheckpointGroupCertificate(c)
-	if err != nil {
+	if err := encodeCheckpointGroupCertificateInto(&g.certBuf, &g.certHash, c); err != nil {
 		return err
 	}
 	slot := c.sequence % checkpointGroupSlots
-	if _, err := g.file.WriteAt(encoded, int64(slot*checkpointGroupSlotBytes)); err != nil {
+	if _, err := g.file.WriteAt(g.certBuf[:], int64(slot*checkpointGroupSlotBytes)); err != nil {
 		return journalCommitOutcomeUnknown(err)
 	}
 	if checkpointGroupFaultHook != nil {
@@ -3368,14 +3397,27 @@ func validateCheckpointMarkerRecords(
 }
 
 func encodeCheckpointGroupCertificate(c checkpointGroupCertificate) ([]byte, error) {
+	buf := make([]byte, checkpointGroupSlotBytes)
+	var h hash.Hash
+	if err := encodeCheckpointGroupCertificateInto((*[checkpointGroupSlotBytes]byte)(buf), &h, c); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
+func encodeCheckpointGroupCertificateInto(
+	buf *[checkpointGroupSlotBytes]byte,
+	reusableHash *hash.Hash,
+	c checkpointGroupCertificate,
+) error {
 	if len(c.members) == 0 || len(c.members) > checkpointGroupMaxMembers ||
 		checkpointGroupHeaderBytes+len(c.members)*checkpointGroupMemberBytes > checkpointGroupRetentionAppliedOffset ||
 		c.sequence == 0 || c.markerID == ([16]byte{}) || c.markerEpoch == 0 ||
 		c.txnBase > c.txnHighWater || !validCheckpointGroupSeedCertificate(c) ||
 		!validCheckpointGroupRetentionSeal(c) {
-		return nil, ErrCheckpointGroupCorrupt
+		return ErrCheckpointGroupCorrupt
 	}
-	buf := make([]byte, checkpointGroupSlotBytes)
+	clear(buf[:])
 	copy(buf[0:8], checkpointGroupMagic[:])
 	binary.LittleEndian.PutUint16(buf[8:10], checkpointGroupFormat)
 	binary.LittleEndian.PutUint16(buf[10:12], checkpointGroupHeaderBytes)
@@ -3420,12 +3462,21 @@ func encodeCheckpointGroupCertificate(c checkpointGroupCertificate) ([]byte, err
 		buf[checkpointGroupMaxSpanWitnessLastOffset:checkpointGroupChecksumOffset],
 		c.maxSpanLast,
 	)
-	var sumBuf [sha256.Size]byte
-	h := sha256.New()
+	var h hash.Hash
+	if reusableHash != nil {
+		if *reusableHash == nil {
+			*reusableHash = sha256.New()
+		} else {
+			(*reusableHash).Reset()
+		}
+		h = *reusableHash
+	} else {
+		h = sha256.New()
+	}
 	_, _ = h.Write(checkpointGroupDigestDomain)
 	_, _ = h.Write(buf[:checkpointGroupChecksumOffset])
-	copy(buf[checkpointGroupChecksumOffset:], h.Sum(sumBuf[:0]))
-	return buf, nil
+	_ = h.Sum(buf[checkpointGroupChecksumOffset:checkpointGroupChecksumOffset])
+	return nil
 }
 
 func bytesAllZero(b []byte) bool {
@@ -3718,15 +3769,16 @@ func openCheckpointGroupCertificateFlags(log *TxnLog, flags int) (*os.File, chec
 		certificate checkpointGroupCertificate
 	}
 	valid := make([]slottedCertificate, 0, checkpointGroupSlots)
+	var buf [checkpointGroupSlotBytes]byte
 	for slot := 0; slot < checkpointGroupSlots; slot++ {
-		buf := make([]byte, checkpointGroupSlotBytes)
-		if _, err := file.ReadAt(buf, int64(slot*checkpointGroupSlotBytes)); err != nil && !errors.Is(err, io.EOF) {
+		clear(buf[:])
+		if _, err := file.ReadAt(buf[:], int64(slot*checkpointGroupSlotBytes)); err != nil && !errors.Is(err, io.EOF) {
 			_ = file.Close()
 			return nil, checkpointGroupCertificate{}, err
 		}
-		certificate, err := decodeCheckpointGroupCertificate(buf)
+		certificate, err := decodeCheckpointGroupCertificate(buf[:])
 		if err != nil {
-			if checkpointGroupCertificateChecksumValid(buf) {
+			if checkpointGroupCertificateChecksumValid(buf[:]) {
 				_ = file.Close()
 				return nil, checkpointGroupCertificate{}, ErrCheckpointGroupCorrupt
 			}
@@ -3883,8 +3935,8 @@ func validCheckpointGroupCertificateSuccessor(
 func createCheckpointGroupCertificate(
 	log *TxnLog, certificate checkpointGroupCertificate,
 ) (*os.File, bool, error) {
-	encoded, err := encodeCheckpointGroupCertificate(certificate)
-	if err != nil {
+	var encoded [checkpointGroupSlotBytes]byte
+	if err := encodeCheckpointGroupCertificateInto(&encoded, nil, certificate); err != nil {
 		return nil, false, err
 	}
 	var nonce [8]byte
@@ -3902,7 +3954,7 @@ func createCheckpointGroupCertificate(
 	if err := file.Truncate(checkpointGroupFileBytes); err != nil {
 		return cleanup(err)
 	}
-	if _, err := file.WriteAt(encoded, int64((certificate.sequence%checkpointGroupSlots)*checkpointGroupSlotBytes)); err != nil {
+	if _, err := file.WriteAt(encoded[:], int64((certificate.sequence%checkpointGroupSlots)*checkpointGroupSlotBytes)); err != nil {
 		return cleanup(err)
 	}
 	if err := file.Sync(); err != nil {
