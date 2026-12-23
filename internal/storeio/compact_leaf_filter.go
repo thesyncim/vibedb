@@ -85,10 +85,12 @@ type LeafPredicate struct {
 //   - Preds are combined with AND (automatically cost-ordered).
 //   - When OrPreds is non-empty, the query evaluates (Preds) AND (OR of OrPreds).
 //   - Project names the top-level JSON keys to decode ONLY for surviving rows.
+//   - When Limit > 0, evaluation stops immediately after Limit matching rows.
 type LeafQuery struct {
 	Preds   []LeafPredicate
 	OrPreds []LeafPredicate
 	Project [][]byte
+	Limit   int
 }
 
 // leafSelMask holds up to 256 rows in 4 uint64 registers (typical 128-row leaf
@@ -243,9 +245,11 @@ func (v *CompactPrimaryStripeView) ExecuteLateMat(
 	}
 
 	// Step 1: O(1) template-presence short-circuit (zero leaf work on absent required AND-keys).
+	// Uses TableDict O(1) lookup when attached, and raw static-skeleton / union-key
+	// byte scan otherwise (zero JSON parsing, mathematically zero false negatives).
 	for i := range query.Preds {
 		p := &query.Preds[i]
-		if !p.Negate && p.Op.requiresPresence() && !v.LeafMayHaveKey(p.Key) {
+		if !p.Negate && p.Op.requiresPresence() && !leafStaticMayHaveKey(v, p.Key) {
 			sc.SkippedByTemplate = true
 			return 0, true, nil
 		}
@@ -255,7 +259,7 @@ func (v *CompactPrimaryStripeView) ExecuteLateMat(
 		anyPossible := false
 		for i := range query.OrPreds {
 			p := &query.OrPreds[i]
-			if p.Negate || !p.Op.requiresPresence() || v.LeafMayHaveKey(p.Key) {
+			if p.Negate || !p.Op.requiresPresence() || leafStaticMayHaveKey(v, p.Key) {
 				anyPossible = true
 				break
 			}
@@ -283,6 +287,34 @@ func (v *CompactPrimaryStripeView) ExecuteLateMat(
 	}
 	// Multi-shape leaf fallback (still skips absent keys & late-materializes per surviving row).
 	return v.execLateMatMultiShape(query, sc, visit)
+}
+
+func leafStaticMayHaveKey(v *CompactPrimaryStripeView, key []byte) bool {
+	if v == nil || len(key) == 0 || v.shapeCount == 0 {
+		return true
+	}
+	if v.hasTableDict && v.dict != nil {
+		return v.LeafMayHaveKey(key)
+	}
+	if bytes.IndexByte(key, '"') >= 0 || bytes.IndexByte(key, '\\') >= 0 {
+		return true
+	}
+	for s := range v.shapeCount {
+		if v.isUnionShape(s) {
+			u, ok := v.unionShapeEntry(s)
+			if !ok || u.hasKV || bytes.IndexByte(u.keyData, '\\') >= 0 || bytes.Index(u.keyData, key) >= 0 {
+				return true
+			}
+			continue
+		}
+		entry, ok := v.shapeEntry(s)
+		if !ok || len(entry.template.static) == 0 ||
+			bytes.IndexByte(entry.template.static, '\\') >= 0 ||
+			bytes.Index(entry.template.static, key) >= 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func costOrderPreds(preds []LeafPredicate, order []int) {
@@ -315,6 +347,13 @@ func (v *CompactPrimaryStripeView) execLateMatStandard(
 	// Resolve all referenced keys in one template pass.
 	if !resolveStandardLeafQuery(entry, v.dict, query, sc) {
 		return 0, false, nil
+	}
+	for i := range query.Preds {
+		p := &query.Preds[i]
+		if !p.Negate && p.Op.requiresPresence() && sc.predCols[i] == -1 {
+			sc.SkippedByTemplate = true
+			return 0, true, nil
+		}
 	}
 	costOrderPreds(query.Preds, sc.order[:len(query.Preds)])
 
@@ -421,6 +460,9 @@ func (v *CompactPrimaryStripeView) execLateMatStandard(
 						return matched, true, err
 					}
 				}
+				if query.Limit > 0 && matched >= query.Limit {
+					return matched, true, nil
+				}
 			}
 		}
 	}
@@ -476,6 +518,13 @@ func (v *CompactPrimaryStripeView) execLateMatUnion(
 		sc.projAlways[i] = always
 		sc.projVarIdx[i] = varIdx
 		sc.projStream[i] = st
+	}
+	for i := range query.Preds {
+		p := &query.Preds[i]
+		if !p.Negate && p.Op.requiresPresence() && sc.predCols[i] == -1 {
+			sc.SkippedByTemplate = true
+			return 0, true, nil
+		}
 	}
 	costOrderPreds(query.Preds, sc.order[:len(query.Preds)])
 
@@ -571,6 +620,9 @@ func (v *CompactPrimaryStripeView) execLateMatUnion(
 						return matched, true, err
 					}
 				}
+				if query.Limit > 0 && matched >= query.Limit {
+					return matched, true, nil
+				}
 			}
 		}
 	}
@@ -638,6 +690,9 @@ func (v *CompactPrimaryStripeView) execLateMatMultiShape(
 			if err := visit(row, sc.vals, missing); err != nil {
 				return matched, true, err
 			}
+		}
+		if query.Limit > 0 && matched >= query.Limit {
+			return matched, true, nil
 		}
 	}
 	return matched, true, nil
