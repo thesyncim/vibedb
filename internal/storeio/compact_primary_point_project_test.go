@@ -1,0 +1,227 @@
+package storeio
+
+import (
+	"fmt"
+	"testing"
+)
+
+func TestFindKeyPointParityAndZeroAllocs(t *testing.T) {
+	// Constant-width alphabet keys (typical indexed primary key encoding).
+	const n = 200
+	constRecs := make([]CommonPrimaryLeafRecord, n)
+	for i := 0; i < n; i++ {
+		constRecs[i] = CommonPrimaryLeafRecord{
+			Key:   fmt.Appendf(nil, "k%06d", i*2),
+			Value: CommonPrimaryLeafValue{Inline: fmt.Appendf(nil, `{"id":%d,"s":"v%d"}`, i*2, i)},
+		}
+	}
+	vConst := compactProjectionTestView(t, constRecs)
+	var sc CompactPointScratch
+	for i := 0; i < n; i++ {
+		k := constRecs[i].Key
+		wantRank, wantOK := vConst.FindKey(k)
+		gotRank, gotOK := vConst.FindKeyPoint(k)
+		if gotRank != wantRank || gotOK != wantOK {
+			t.Fatalf("const hit %q: got (%d,%v) want (%d,%v)", k, gotRank, gotOK, wantRank, wantOK)
+		}
+		gotRank, gotOK = vConst.FindKeyPointScratch(k, &sc)
+		if gotRank != wantRank || gotOK != wantOK {
+			t.Fatalf("const scratch hit %q: got (%d,%v) want (%d,%v)", k, gotRank, gotOK, wantRank, wantOK)
+		}
+		// Absent odd key between rows.
+		miss := fmt.Appendf(nil, "k%06d", i*2+1)
+		wantRank, wantOK = vConst.FindKey(miss)
+		gotRank, gotOK = vConst.FindKeyPointScratch(miss, &sc)
+		if gotRank != wantRank || gotOK != wantOK {
+			t.Fatalf("const miss %q: got (%d,%v) want (%d,%v)", miss, gotRank, gotOK, wantRank, wantOK)
+		}
+	}
+	for _, edge := range []string{"", "a", "z999999", "k000000x", "k00000!", "k999999"} {
+		wantRank, wantOK := vConst.FindKey([]byte(edge))
+		gotRank, gotOK := vConst.FindKeyPointScratch([]byte(edge), &sc)
+		if gotRank != wantRank || gotOK != wantOK {
+			t.Fatalf("const edge %q: got (%d,%v) want (%d,%v)", edge, gotRank, gotOK, wantRank, wantOK)
+		}
+	}
+
+	if allocs := testing.AllocsPerRun(200, func() {
+		rank, ok := vConst.FindKeyPointScratch(constRecs[137].Key, &sc)
+		if !ok || rank != 137 {
+			t.Fatalf("got (%d,%v)", rank, ok)
+		}
+	}); allocs != 0 {
+		t.Fatalf("FindKeyPointScratch allocated %.2f allocs/run", allocs)
+	}
+
+	// Variable-width alphabet keys with prefix and suffix.
+	varKeys := [][]byte{
+		[]byte("px-1-sx"), []byte("px-10-sx"), []byte("px-100-sx"),
+		[]byte("px-12-sx"), []byte("px-2-sx"), []byte("px-20-sx"),
+		[]byte("px-3-sx"), []byte("px-99-sx"),
+	}
+	varRecs := make([]CommonPrimaryLeafRecord, len(varKeys))
+	for i, k := range varKeys {
+		varRecs[i] = CommonPrimaryLeafRecord{
+			Key:   k,
+			Value: CommonPrimaryLeafValue{Inline: fmt.Appendf(nil, `{"id":%d}`, i)},
+		}
+	}
+	vVar := compactProjectionTestView(t, varRecs)
+	for _, probe := range [][]byte{
+		[]byte("px-1-sx"), []byte("px-10-sx"), []byte("px-100-sx"),
+		[]byte("px-11-sx"), []byte("px-20-sx"), []byte("px-99-sx"),
+		[]byte("px-0-sx"), []byte("py-1-sx"), []byte("px-1-sy"),
+		[]byte("px-1000-sx"),
+	} {
+		wantRank, wantOK := vVar.FindKey(probe)
+		gotRank, gotOK := vVar.FindKeyPointScratch(probe, &sc)
+		if gotRank != wantRank || gotOK != wantOK {
+			t.Fatalf("var probe %q: got (%d,%v) want (%d,%v)", probe, gotRank, gotOK, wantRank, wantOK)
+		}
+	}
+	// Front-coded variable-length keys exercise frontLowerBoundFast.
+	frontRecs := make([]CommonPrimaryLeafRecord, 64)
+	for i := 0; i < len(frontRecs); i++ {
+		frontRecs[i] = CommonPrimaryLeafRecord{
+			Key:   fmt.Appendf(nil, "acct-%03d-profile-%02d", i, i%10),
+			Value: CommonPrimaryLeafValue{Inline: fmt.Appendf(nil, `{"id":%d}`, i)},
+		}
+	}
+	vFront := compactProjectionTestView(t, frontRecs)
+	for i := 0; i < len(frontRecs); i++ {
+		wantRank, wantOK := vFront.FindKey(frontRecs[i].Key)
+		gotRank, gotOK := vFront.FindKeyPointScratch(frontRecs[i].Key, &sc)
+		if gotRank != wantRank || gotOK != wantOK {
+			t.Fatalf("front hit %q: got (%d,%v) want (%d,%v)", frontRecs[i].Key, gotRank, gotOK, wantRank, wantOK)
+		}
+		miss := fmt.Appendf(nil, "acct-%03d-profile-99", i)
+		wantRank, wantOK = vFront.FindKey(miss)
+		gotRank, gotOK = vFront.FindKeyPointScratch(miss, &sc)
+		if gotRank != wantRank || gotOK != wantOK {
+			t.Fatalf("front miss %q: got (%d,%v) want (%d,%v)", miss, gotRank, gotOK, wantRank, wantOK)
+		}
+	}
+	// Long key (>32 middle bytes) delegates cleanly to FindKey.
+	longKey := append([]byte("k"), make([]byte, 40)...)
+	for i := range longKey[1:] {
+		longKey[i+1] = '0'
+	}
+	wantRank, wantOK := vConst.FindKey(longKey)
+	gotRank, gotOK := vConst.FindKeyPointScratch(longKey, &sc)
+	if gotRank != wantRank || gotOK != wantOK {
+		t.Fatalf("long probe: got (%d,%v) want (%d,%v)", gotRank, gotOK, wantRank, wantOK)
+	}
+}
+
+func TestProjectPointFieldsParityAndFallbacks(t *testing.T) {
+	const n = 128
+	recs := make([]CommonPrimaryLeafRecord, n)
+	for i := 0; i < n; i++ {
+		b := "false"
+		if i%2 == 0 {
+			b = "true"
+		}
+		recs[i] = CommonPrimaryLeafRecord{
+			Key:   fmt.Appendf(nil, "r%04d", i),
+			Value: CommonPrimaryLeafValue{Inline: fmt.Appendf(nil, `{"id":%d,"score":%d,"name":"u%d","flag":%s,"empty":null}`, i, i*10+3, i, b)},
+		}
+	}
+	view := compactProjectionTestView(t, recs)
+
+	var sc CompactPointScratch
+	var vals [5]CompactPointValue
+	proj := []string{"score", "name", "flag", "empty", "missing"}
+	for i := 0; i < n; i += 7 {
+		wv, wOK, sup := view.ProjectPointFields(i, "id", proj, vals[:], &sc)
+		if !sup || !wOK {
+			t.Fatalf("row %d: whereFound=%v supported=%v", i, wOK, sup)
+		}
+		if wv.Kind != CompactPointInt64 || wv.IntVal != int64(i) {
+			t.Fatalf("row %d: id=%+v", i, wv)
+		}
+		if vals[0].Kind != CompactPointInt64 || vals[0].IntVal != int64(i*10+3) {
+			t.Fatalf("row %d: score=%+v", i, vals[0])
+		}
+		wantName := fmt.Sprintf("u%d", i)
+		if vals[1].Kind != CompactPointString || string(vals[1].Text) != wantName {
+			t.Fatalf("row %d: name=%+v want %q", i, vals[1], wantName)
+		}
+		if vals[2].Kind != CompactPointBool || vals[2].BoolVal != (i%2 == 0) {
+			t.Fatalf("row %d: flag=%+v", i, vals[2])
+		}
+		if vals[3].Kind != CompactPointNull {
+			t.Fatalf("row %d: empty=%+v", i, vals[3])
+		}
+		if vals[4].Kind != CompactPointMissing {
+			t.Fatalf("row %d: missing=%+v", i, vals[4])
+		}
+	}
+	// Repeat projection with cached field mapping and confirm parity.
+	wv, wOK, sup := view.ProjectPointFields(42, "id", proj, vals[:], &sc)
+	if !sup || !wOK || wv.IntVal != 42 || vals[0].IntVal != 423 || string(vals[1].Text) != "u42" {
+		t.Fatalf("cached repeat mismatch: wv=%+v vals=%+v sup=%v wOK=%v", wv, vals, sup, wOK)
+	}
+	// Missing whereKey on single-shape leaf returns whereFound=false, supported=true.
+	if _, wOK, sup := view.ProjectPointFields(0, "nonexistent", proj[:1], vals[:1], &sc); !sup || wOK {
+		t.Fatalf("missing whereKey: whereFound=%v supported=%v", wOK, sup)
+	}
+	// Warm zero-alloc gate (cached projection mapping).
+	if allocs := testing.AllocsPerRun(200, func() {
+		_, wOK, sup := view.ProjectPointFields(42, "id", proj, vals[:], &sc)
+		if !sup || !wOK {
+			t.Fatalf("whereFound=%v supported=%v", wOK, sup)
+		}
+	}); allocs != 0 {
+		t.Fatalf("ProjectPointFields allocated %.2f allocs/run", allocs)
+	}
+
+	// Escaped string declines cleanly.
+	escRecs := []CommonPrimaryLeafRecord{
+		{Key: []byte("a"), Value: CommonPrimaryLeafValue{Inline: []byte(`{"id":1,"s":"hi\nworld"}`)}},
+		{Key: []byte("b"), Value: CommonPrimaryLeafValue{Inline: []byte(`{"id":2,"s":"ok"}`)}},
+	}
+	vEsc := compactProjectionTestView(t, escRecs)
+	if _, _, sup := vEsc.ProjectPointFields(0, "id", []string{"s"}, vals[:1], &sc); sup {
+		t.Fatalf("expected escaped string to fall back")
+	}
+
+	// Float declines cleanly.
+	fltRecs := []CommonPrimaryLeafRecord{
+		{Key: []byte("a"), Value: CommonPrimaryLeafValue{Inline: []byte(`{"id":1,"x":1.5}`)}},
+		{Key: []byte("b"), Value: CommonPrimaryLeafValue{Inline: []byte(`{"id":2,"x":2.5}`)}},
+	}
+	vFlt := compactProjectionTestView(t, fltRecs)
+	if _, _, sup := vFlt.ProjectPointFields(0, "id", []string{"x"}, vals[:1], &sc); sup {
+		t.Fatalf("expected float to fall back")
+	}
+
+	// Multi-shape leaf declines cleanly.
+	multiRecs := []CommonPrimaryLeafRecord{
+		{Key: []byte("a"), Value: CommonPrimaryLeafValue{Inline: []byte(`{"id":1,"a":1}`)}},
+		{Key: []byte("b"), Value: CommonPrimaryLeafValue{Inline: []byte(`{"id":2,"b":2}`)}},
+	}
+	vMulti := compactProjectionTestView(t, multiRecs)
+	if _, _, sup := vMulti.ProjectPointFields(0, "id", []string{"a"}, vals[:1], &sc); sup {
+		t.Fatalf("expected multi-shape leaf to fall back")
+	}
+
+	// Nested object declines cleanly.
+	nestRecs := []CommonPrimaryLeafRecord{
+		{Key: []byte("a"), Value: CommonPrimaryLeafValue{Inline: []byte(`{"id":1,"obj":{"x":1}}`)}},
+		{Key: []byte("b"), Value: CommonPrimaryLeafValue{Inline: []byte(`{"id":2,"obj":{"x":2}}`)}},
+	}
+	vNest := compactProjectionTestView(t, nestRecs)
+	if _, _, sup := vNest.ProjectPointFields(0, "id", []string{"obj"}, vals[:1], &sc); sup {
+		t.Fatalf("expected nested object leaf to fall back")
+	}
+
+	// Negative zero declines cleanly.
+	negZeroRecs := []CommonPrimaryLeafRecord{
+		{Key: []byte("a"), Value: CommonPrimaryLeafValue{Inline: []byte(`{"id":1,"x":-0}`)}},
+		{Key: []byte("b"), Value: CommonPrimaryLeafValue{Inline: []byte(`{"id":2,"x":0}`)}},
+	}
+	vNegZero := compactProjectionTestView(t, negZeroRecs)
+	if _, _, sup := vNegZero.ProjectPointFields(0, "id", []string{"x"}, vals[:1], &sc); sup {
+		t.Fatalf("expected -0 to fall back")
+	}
+}

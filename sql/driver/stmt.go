@@ -46,6 +46,8 @@ type stmt struct {
 	projection         *columnProjection
 	pointPath          string
 	pointCandidate     bool
+	pointProjSc        *durable.PointFieldScratch
+	pointProjVals      [8]durable.PointFieldValue
 	primaryRange       *primaryRangeProgram
 	primaryPoint       bool
 	serialPointSafe    bool
@@ -488,6 +490,37 @@ func (s *stmt) tryFastDirectPointQuery(ctx context.Context, args []any) (*rows, 
 	if memErr != nil {
 		c.db.mu.RUnlock()
 		return nil, false, nil
+	}
+	if !t.isColumnar() {
+		if whereKey, _, projKeys, specOK := s.query.DirectPointSpec(); specOK && len(projKeys) <= len(s.pointProjVals) {
+			if s.pointProjSc == nil {
+				s.pointProjSc = new(durable.PointFieldScratch)
+			}
+			whereVal, pFound, pSupported, pErr := t.collection.ProjectPointFields(
+				byteview.Bytes(keys[0]), whereKey, projKeys, s.pointProjVals[:len(projKeys)], s.pointProjSc,
+			)
+			c.db.mu.RUnlock()
+			if pErr == nil && pSupported && pFound {
+				cur, filled, fillErr := s.query.FillDirectPointValues(&c.exec, whereVal, s.pointProjVals[:len(projKeys)], args)
+				if filled {
+					if fillErr != nil {
+						return nil, true, fillErr
+					}
+					if err := contextCheckpoint(ctx); err != nil {
+						return nil, true, err
+					}
+					c.open = true
+					return c.resetRows(s, cur, nil), true, nil
+				}
+			}
+			// Re-acquire RLock for fallback path only when direct projection declined.
+			c.db.mu.RLock()
+			t, ok = c.db.tables[s.query.Table()]
+			if !ok || t == nil || t.meta.isUnpopulatedMatView() || t.collection == nil || s.pointPath != t.rowKeyPath() {
+				c.db.mu.RUnlock()
+				return nil, false, nil
+			}
+		}
 	}
 	document := c.pointRaw[:0]
 	var found bool
