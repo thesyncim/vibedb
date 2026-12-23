@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/ext"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -22,6 +23,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const tempRowIDField = "__vibedb_temp_rowid"
@@ -2121,7 +2123,7 @@ func validateTempUniqueIndexOverDocs(tbl *tempTable, indexes []indexMeta, rows *
 	}
 	var scratch []byte
 	for _, idx := range compiled {
-		seen := make(map[string]string, rows.count)
+		seen := bytemap.NewTable[string](rows.count)
 		for pk, doc := range rows.all {
 			var participates bool
 			scratch, participates, err = appendUniqueTupleKey(scratch[:0], doc, idx)
@@ -2131,11 +2133,10 @@ func validateTempUniqueIndexOverDocs(tbl *tempTable, indexes []indexMeta, rows *
 			if !participates {
 				continue
 			}
-			tupleKey := string(scratch)
-			if prevPK, dup := seen[tupleKey]; dup && prevPK != pk {
+			if prevPK, dup := seen.Get(scratch); dup && prevPK != pk {
 				return fmt.Errorf("%w: index %q on table %q", ErrUniqueConstraint, idx.name, tbl.name)
 			}
-			seen[tupleKey] = pk
+			seen.Put(scratch, pk)
 		}
 	}
 	return nil
@@ -2564,7 +2565,7 @@ func extractTempRowFields(doc []byte, cols []string, scratch *TempTableBatchScra
 		var matchedCell query.Cell
 		matched := false
 		for c, col := range cols {
-			if len(key) == len(col) && string(key) == col {
+			if len(key) == len(col) && bytes.Equal(key, byteview.Bytes(col)) {
 				if !matched {
 					start := len(scratch.Arena)
 					scratch.Arena = append(scratch.Arena, doc[vStart:vEnd]...)
