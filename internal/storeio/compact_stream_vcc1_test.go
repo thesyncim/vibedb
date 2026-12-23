@@ -725,3 +725,46 @@ func TestCompactStreamVCC1DefaultOnMergeColumnBlockAndLateMatGuard(t *testing.T)
 		}
 	}
 }
+
+func TestVCC1IntFormattingAndLengthParity(t *testing.T) {
+	vals := []int64{
+		0, 1, -1, 9, -9, 10, -10,
+		999_999, -999_999, 1_000_000, -1_000_000,
+		99_999_999, -99_999_999, 100_000_000, -100_000_000,
+		100_000_001, -100_000_001, 999_999_999, -999_999_999,
+		1_000_000_000, -1_000_000_000, 1_704_067_200, -1_704_067_200,
+		9_999_999_999, -9_999_999_999, 10_000_000_000, -10_000_000_000,
+		math.MaxInt64, math.MinInt64,
+	}
+	var gotBuf, wantBuf [32]byte
+	for _, v := range vals {
+		got := vccAppendCanonicalInt(gotBuf[:0], v)
+		want := AppendCanonicalInt(wantBuf[:0], v)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("vccAppendCanonicalInt(%d) = %q, want %q", v, got, want)
+		}
+		if n := vccCanonicalIntLen(v); n != len(want) {
+			t.Fatalf("vccCanonicalIntLen(%d) = %d, want %d (%q)", v, n, len(want), want)
+		}
+	}
+
+	// Verify warm 0 allocs/run on ValueLength and AppendValue for a VCC1 leaf.
+	records := buildVCC1TestLeafRecords(256, 0xbeef)
+	_, _, view := buildVCC1LeafView(t, records, 1)
+	var out [512]byte
+	allocs := testing.AllocsPerRun(200, func() {
+		for i := range 64 {
+			n, ok := view.ValueLength(i)
+			if !ok || n != len(records[i].Value.Inline) {
+				t.Fatalf("ValueLength(%d) = (%d,%v), want %d", i, n, ok, len(records[i].Value.Inline))
+			}
+			b, ok := view.AppendValue(out[:0], i)
+			if !ok || len(b) != n {
+				t.Fatalf("AppendValue(%d) failed", i)
+			}
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("VCC1 ValueLength/AppendValue allocs = %.2f, want 0", allocs)
+	}
+}

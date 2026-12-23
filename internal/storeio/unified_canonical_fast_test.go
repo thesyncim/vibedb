@@ -122,6 +122,35 @@ func TestFastCanonicalASCIISpansParityAndFailClosed(t *testing.T) {
 	if allocs != 0 {
 		t.Fatalf("AppendFastCanonicalASCIISpans allocs = %.2f, want 0", allocs)
 	}
+
+	// Already-canonical single-copy fast path and SWAR terminator boundaries.
+	sortedSamples := []string{
+		`{"a":"1","b":"12","c":"123","d":"1234","e":"12345","f":"123456","g":"1234567","h":"12345678","i":"123456789"}`,
+		`{"a":true,"b":false,"c":null,"d":{"aa":1,"bb":[true,false,null,42]}}`,
+		"{\"a\":\"\x20\x7e\x7f\",\"b\":\"abcdefg\",\"c\":\"abcdefgh\"}",
+	}
+	for _, s := range sortedSamples {
+		out, _, ok := AppendFastCanonicalASCIISpans(dst[:0], []byte(s), spans[:0], 0)
+		if !ok || string(out) != s {
+			t.Fatalf("already-canonical mismatch for %q: ok=%v out=%q", s, ok, out)
+		}
+		checkFastCanonicalMatchesSlow(t, []byte(s))
+	}
+	// Control/escape/non-ASCII bytes after plain ASCII within an 8-byte SWAR lane.
+	for _, bad := range []string{
+		"{\"a\":\"\x00\"\"}",
+		"{\"a\":\"abc\x00def\"}",
+		"{\"a\":\"abc\x1fdef\"}",
+		"{\"a\":\"abc\x80def\"}",
+		"{\"a\":\"abc\\def\"}",
+		"{\"a\":\"abcdefg\x01\"}",
+		"{\"a\":\"abcdefg\x80\"}",
+	} {
+		out, _, ok := AppendFastCanonicalASCIISpans(dst[:0], []byte(bad), spans[:0], 0)
+		if ok || len(out) != 0 {
+			t.Fatalf("expected SWAR reject for %q, got ok=%v out=%q", bad, ok, out)
+		}
+	}
 }
 
 func TestFastCanonicalASCIISpansMaxDepth(t *testing.T) {

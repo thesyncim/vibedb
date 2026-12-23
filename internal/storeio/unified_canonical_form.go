@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math/bits"
 	"unsafe"
 
 	"github.com/thesyncim/vibejson"
@@ -463,10 +464,20 @@ func swarHasByteASCII(w uint64, b byte) bool {
 }
 
 func swarAllPlainQuotedASCII(w uint64) bool {
-	return (w&swarMSB) == 0 &&
-		((w-0x20*swarLSB)&^w&swarMSB) == 0 &&
-		!swarHasByteASCII(w, '"') &&
-		!swarHasByteASCII(w, '\\')
+	return swarFirstNonPlainQuotedASCII(w) == 0
+}
+
+// swarFirstNonPlainQuotedASCII returns a non-zero mask whose lowest set MSB
+// identifies the exact first byte in little-endian w that is >= 0x80, < 0x20,
+// '"', or '\\'. Higher lanes may contain borrow-induced bits from an earlier
+// matching lane, so callers must inspect only bits.TrailingZeros64(mask)>>3.
+func swarFirstNonPlainQuotedASCII(w uint64) uint64 {
+	x := w ^ ('"' * swarLSB)
+	y := w ^ ('\\' * swarLSB)
+	return (w |
+		((w - 0x20*swarLSB) &^ w) |
+		((x - swarLSB) &^ x) |
+		((y - swarLSB) &^ y)) & swarMSB
 }
 
 func appendCanonicalQuoted(dst, text []byte) []byte {
@@ -881,16 +892,23 @@ type fastCanonSWARSpan16 struct {
 }
 
 type fastCanonSWARState struct {
-	members  [fastCanonSWARMaxMembers]fastCanonSWARMember
-	objs     [fastCanonSWARMaxObjs]fastCanonSWARNode
-	arrs     [fastCanonSWARMaxObjs]fastCanonSWARNode
-	arrElems [fastCanonSWARMaxArrElem]fastCanonSWARSpan16
-	nMem     int
-	nObj     int
-	nArr     int
-	nElem    int
-	nSpans   int
+	members   [fastCanonSWARMaxMembers]fastCanonSWARMember
+	objs      [fastCanonSWARMaxObjs]fastCanonSWARNode
+	arrs      [fastCanonSWARMaxObjs]fastCanonSWARNode
+	arrElems  [fastCanonSWARMaxArrElem]fastCanonSWARSpan16
+	nMem      int
+	nObj      int
+	nArr      int
+	nElem     int
+	nSpans    int
+	allSorted bool
 }
+
+const (
+	fastCanonLitTrueLE = uint32('t') | uint32('r')<<8 | uint32('u')<<16 | uint32('e')<<24
+	fastCanonLitFalsLE = uint32('f') | uint32('a')<<8 | uint32('l')<<16 | uint32('s')<<24
+	fastCanonLitNullLE = uint32('n') | uint32('u')<<8 | uint32('l')<<16 | uint32('l')<<24
+)
 
 // AppendFastCanonicalASCIISpans strictly validates and canonicalizes a simple,
 // whitespace-free printable-ASCII JSON object in a single zero-allocation pass,
@@ -959,6 +977,7 @@ func fastCanonSinglePassSWAR(
 		return dst, spans, fastCanonStatusOK
 	}
 	var st fastCanonSWARState
+	st.allSorted = true
 	rootIdx, end, status := st.parseObject(src, 0, 0, depthLimit)
 	if status != fastCanonStatusOK {
 		return dst, spans, status
@@ -966,8 +985,17 @@ func fastCanonSinglePassSWAR(
 	if end != len(src) || st.nSpans > cap(spans) {
 		return dst, spans, fastCanonStatusReject
 	}
-	dst, spans = st.emitObject(dst, src, base, spans, rootIdx)
-	return dst, spans, fastCanonStatusOK
+	out := dst[base : base+len(src)]
+	if st.allSorted {
+		// Every object is strictly ascending with zero whitespace or escapes,
+		// so canonical bytes are identical to src.
+		copy(out, src)
+		spans = st.emitSpansOnly(spans[:0], rootIdx)
+		return dst[:base+len(src)], spans, fastCanonStatusOK
+	}
+	var off int
+	off, spans = st.emitObjectInto(out, 0, src, spans[:0], rootIdx)
+	return dst[:base+off], spans, fastCanonStatusOK
 }
 
 func (st *fastCanonSWARState) parseObject(src []byte, pos, depth, depthLimit int) (objIdx int, end int, status int) {
@@ -1006,12 +1034,18 @@ func (st *fastCanonSWARState) parseObject(src []byte, pos, depth, depthLimit int
 		}
 		curKey := src[kStart : kEnd-1]
 		if count > 0 {
-			cmp := bytes.Compare(prevKey, curKey)
-			if cmp == 0 {
-				return 0, 0, fastCanonStatusReject
-			}
-			if cmp > 0 {
-				sorted = false
+			if len(prevKey) > 0 && len(curKey) > 0 && prevKey[0] != curKey[0] {
+				if prevKey[0] > curKey[0] {
+					sorted = false
+				}
+			} else {
+				cmp := bytes.Compare(prevKey, curKey)
+				if cmp == 0 {
+					return 0, 0, fastCanonStatusReject
+				}
+				if cmp > 0 {
+					sorted = false
+				}
 			}
 		}
 		prevKey = curKey
@@ -1058,17 +1092,17 @@ func (st *fastCanonSWARState) parseObject(src []byte, pos, depth, depthLimit int
 				vOK = true
 			}
 		case 't':
-			if vStart+4 <= len(src) && string(src[vStart:vStart+4]) == "true" {
+			if vStart+4 <= len(src) && binary.LittleEndian.Uint32(src[vStart:]) == fastCanonLitTrueLE {
 				vEnd, vOK = vStart+4, true
 				st.nSpans++
 			}
 		case 'f':
-			if vStart+5 <= len(src) && string(src[vStart:vStart+5]) == "false" {
+			if vStart+5 <= len(src) && binary.LittleEndian.Uint32(src[vStart:]) == fastCanonLitFalsLE && src[vStart+4] == 'e' {
 				vEnd, vOK = vStart+5, true
 				st.nSpans++
 			}
 		case 'n':
-			if vStart+4 <= len(src) && string(src[vStart:vStart+4]) == "null" {
+			if vStart+4 <= len(src) && binary.LittleEndian.Uint32(src[vStart:]) == fastCanonLitNullLE {
 				vEnd, vOK = vStart+4, true
 				st.nSpans++
 			}
@@ -1100,6 +1134,7 @@ func (st *fastCanonSWARState) parseObject(src []byte, pos, depth, depthLimit int
 		return 0, 0, fastCanonStatusReject
 	}
 	if !sorted {
+		st.allSorted = false
 		for a := 1; a < count; a++ {
 			cur := local[a]
 			curKey := src[cur.keyStart:cur.keyEnd]
@@ -1163,15 +1198,15 @@ func (st *fastCanonSWARState) parseFlatArray(src []byte, pos, depth, depthLimit 
 			// Preserve acceptance of nested arrays/objects via the recursive fallback.
 			return 0, 0, fastCanonStatusFallback
 		case 't':
-			if i+4 <= len(src) && string(src[i:i+4]) == "true" {
+			if i+4 <= len(src) && binary.LittleEndian.Uint32(src[i:]) == fastCanonLitTrueLE {
 				eEnd, ok = i+4, true
 			}
 		case 'f':
-			if i+5 <= len(src) && string(src[i:i+5]) == "false" {
+			if i+5 <= len(src) && binary.LittleEndian.Uint32(src[i:]) == fastCanonLitFalsLE && src[i+4] == 'e' {
 				eEnd, ok = i+5, true
 			}
 		case 'n':
-			if i+4 <= len(src) && string(src[i:i+4]) == "null" {
+			if i+4 <= len(src) && binary.LittleEndian.Uint32(src[i:]) == fastCanonLitNullLE {
 				eEnd, ok = i+4, true
 			}
 		default:
@@ -1196,53 +1231,101 @@ func (st *fastCanonSWARState) parseFlatArray(src []byte, pos, depth, depthLimit 
 	}
 }
 
-func (st *fastCanonSWARState) emitObject(
-	dst, src []byte,
-	rootBase int,
-	spans []UnifiedTokenSpan,
-	objIdx int,
-) ([]byte, []UnifiedTokenSpan) {
+func (st *fastCanonSWARState) emitSpansOnly(spans []UnifiedTokenSpan, objIdx int) []UnifiedTokenSpan {
 	node := st.objs[objIdx]
 	count := int(node.count)
 	if count == 0 {
-		s := len(dst) - rootBase
-		dst = append(dst, '{', '}')
-		spans = append(spans, UnifiedTokenSpan{Start: uint32(s), End: uint32(s + 2)})
-		return dst, spans
+		return spans
 	}
 	members := st.members[int(node.first) : int(node.first)+count]
-	dst = append(dst, '{')
 	for m := range count {
-		if m > 0 {
-			dst = append(dst, ',')
-		}
 		mem := members[m]
-		dst = append(dst, src[mem.keyStart-1:mem.keyEnd+1]...)
-		dst = append(dst, ':')
 		switch mem.kind {
 		case 1:
-			dst, spans = st.emitObject(dst, src, rootBase, spans, int(mem.childIdx))
+			spans = st.emitSpansOnly(spans, int(mem.childIdx))
 		case 2:
 			an := st.arrs[int(mem.childIdx)]
 			elems := st.arrElems[int(an.first) : int(an.first)+int(an.count)]
-			dst = append(dst, '[')
 			for e := range elems {
-				if e > 0 {
-					dst = append(dst, ',')
-				}
 				el := elems[e]
-				s := len(dst) - rootBase
-				dst = append(dst, src[el.start:el.end]...)
-				spans = append(spans, UnifiedTokenSpan{Start: uint32(s), End: uint32(len(dst) - rootBase)})
+				spans = append(spans, UnifiedTokenSpan{Start: uint32(el.start), End: uint32(el.end)})
 			}
-			dst = append(dst, ']')
 		default:
-			s := len(dst) - rootBase
-			dst = append(dst, src[mem.valStart:mem.valEnd]...)
-			spans = append(spans, UnifiedTokenSpan{Start: uint32(s), End: uint32(len(dst) - rootBase)})
+			spans = append(spans, UnifiedTokenSpan{Start: uint32(mem.valStart), End: uint32(mem.valEnd)})
 		}
 	}
-	return append(dst, '}'), spans
+	return spans
+}
+
+func (st *fastCanonSWARState) emitObjectInto(
+	out []byte,
+	off int,
+	src []byte,
+	spans []UnifiedTokenSpan,
+	objIdx int,
+) (int, []UnifiedTokenSpan) {
+	node := st.objs[objIdx]
+	count := int(node.count)
+	if count == 0 {
+		out[off] = '{'
+		out[off+1] = '}'
+		spans = append(spans, UnifiedTokenSpan{Start: uint32(off), End: uint32(off + 2)})
+		return off + 2, spans
+	}
+	members := st.members[int(node.first) : int(node.first)+count]
+	out[off] = '{'
+	off++
+	for m := range count {
+		if m > 0 {
+			out[off] = ','
+			off++
+		}
+		mem := members[m]
+		kStart := int(mem.keyStart) - 1
+		kEnd := int(mem.keyEnd) + 1
+		off = fastCanonCopyToken(out, off, src[kStart:kEnd])
+		out[off] = ':'
+		off++
+		switch mem.kind {
+		case 1:
+			off, spans = st.emitObjectInto(out, off, src, spans, int(mem.childIdx))
+		case 2:
+			an := st.arrs[int(mem.childIdx)]
+			elems := st.arrElems[int(an.first) : int(an.first)+int(an.count)]
+			out[off] = '['
+			off++
+			for e := range elems {
+				if e > 0 {
+					out[off] = ','
+					off++
+				}
+				el := elems[e]
+				s := off
+				off = fastCanonCopyToken(out, off, src[el.start:el.end])
+				spans = append(spans, UnifiedTokenSpan{Start: uint32(s), End: uint32(off)})
+			}
+			out[off] = ']'
+			off++
+		default:
+			s := off
+			off = fastCanonCopyToken(out, off, src[mem.valStart:mem.valEnd])
+			spans = append(spans, UnifiedTokenSpan{Start: uint32(s), End: uint32(off)})
+		}
+	}
+	out[off] = '}'
+	return off + 1, spans
+}
+
+func fastCanonCopyToken(out []byte, off int, tok []byte) int {
+	n := len(tok)
+	if n <= 8 {
+		for k := range n {
+			out[off+k] = tok[k]
+		}
+		return off + n
+	}
+	copy(out[off:], tok)
+	return off + n
 }
 
 func fastCanonCompareKeys(src []byte, aStart, aEnd, bStart, bEnd uint32) int {
@@ -1258,12 +1341,19 @@ func fastCanonCompareKeys(src []byte, aStart, aEnd, bStart, bEnd uint32) int {
 }
 
 func fastCanonScanPlainASCIIString(src []byte, pos int) (int, bool) {
-	if pos >= len(src) || src[pos] != '"' {
+	n := len(src)
+	if pos >= n || src[pos] != '"' {
 		return 0, false
 	}
 	i := pos + 1
-	n := len(src)
-	for i+8 <= n && swarAllPlainQuotedASCII(binary.LittleEndian.Uint64(src[i:])) {
+	for i+8 <= n {
+		if m := swarFirstNonPlainQuotedASCII(binary.LittleEndian.Uint64(src[i:])); m != 0 {
+			at := i + (bits.TrailingZeros64(m) >> 3)
+			if src[at] == '"' {
+				return at + 1, true
+			}
+			return 0, false
+		}
 		i += 8
 	}
 	for i < n {
