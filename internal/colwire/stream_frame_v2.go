@@ -433,6 +433,15 @@ func (d *StreamBatchDecoder) DictEntry(col int, id uint32) ([]byte, bool) {
 	return d.dicts[col].Entry(id)
 }
 
+// DictState returns the current entry count and generation for dictionary column col.
+func (d *StreamBatchDecoder) DictState(col int) (count int, gen uint64, ok bool) {
+	if d == nil || col < 0 || col >= len(d.dicts) || d.dicts[col] == nil {
+		return 0, 0, false
+	}
+	dd := d.dicts[col]
+	return len(dd.ends), dd.generation, true
+}
+
 // OpenBatchColumn validates frame's CRC32C and directory, returning the encoded
 // payload slice for one column without decoding any other column. When the
 // column is ALP1 float64 or decimal, callers can run direct compressed range
