@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -505,6 +506,12 @@ func unquoteYAML(v string) string {
 	return v
 }
 
+type bearerTokenSnapshot struct {
+	token      string
+	authHeader string
+	loaded     time.Time
+}
+
 // HTTPKubeClient implements KubeClient over Go's standard net/http library.
 type HTTPKubeClient struct {
 	baseURL         string
@@ -513,9 +520,8 @@ type HTTPKubeClient struct {
 	watchClient     *http.Client
 	bearerTokenFile string
 
-	tokenMu     sync.RWMutex
-	bearerToken string
-	tokenLoaded time.Time
+	tokenSnap      atomic.Pointer[bearerTokenSnapshot]
+	tokenRefreshMu sync.Mutex
 }
 
 // NewHTTPKubeClient builds a zero-dependency Kubernetes REST client from cfg.
@@ -563,18 +569,24 @@ func NewHTTPKubeClient(cfg KubeClientConfig) (*HTTPKubeClient, error) {
 
 	token := strings.TrimSpace(cfg.BearerToken)
 	var loaded time.Time
+	authHeader := ""
 	if token != "" {
 		loaded = time.Now()
+		authHeader = "Bearer " + token
 	}
-	return &HTTPKubeClient{
+	hc := &HTTPKubeClient{
 		baseURL:         baseURL,
 		userAgent:       userAgent,
 		client:          stdClient,
 		watchClient:     watchClient,
 		bearerTokenFile: cfg.BearerTokenFile,
-		bearerToken:     token,
-		tokenLoaded:     loaded,
-	}, nil
+	}
+	hc.tokenSnap.Store(&bearerTokenSnapshot{
+		token:      token,
+		authHeader: authHeader,
+		loaded:     loaded,
+	})
+	return hc, nil
 }
 
 func buildTLSConfig(cfg KubeClientConfig) (*tls.Config, error) {
@@ -623,26 +635,38 @@ func buildTLSConfig(cfg KubeClientConfig) (*tls.Config, error) {
 	return tlsCfg, nil
 }
 
-func (c *HTTPKubeClient) currentToken() string {
-	c.tokenMu.RLock()
-	token := c.bearerToken
-	file := c.bearerTokenFile
-	loaded := c.tokenLoaded
-	c.tokenMu.RUnlock()
-
-	if file == "" || (token != "" && time.Since(loaded) < tokenRefreshInterval) {
-		return token
+func (c *HTTPKubeClient) currentAuthHeader() string {
+	snap := c.tokenSnap.Load()
+	if c.bearerTokenFile == "" || (snap != nil && snap.token != "" && time.Since(snap.loaded) < tokenRefreshInterval) {
+		if snap == nil {
+			return ""
+		}
+		return snap.authHeader
 	}
-	raw, err := os.ReadFile(file)
+	c.tokenRefreshMu.Lock()
+	defer c.tokenRefreshMu.Unlock()
+	snap = c.tokenSnap.Load()
+	if snap != nil && snap.token != "" && time.Since(snap.loaded) < tokenRefreshInterval {
+		return snap.authHeader
+	}
+	raw, err := os.ReadFile(c.bearerTokenFile)
 	if err != nil {
-		return token
+		if snap == nil {
+			return ""
+		}
+		return snap.authHeader
 	}
 	fresh := strings.TrimSpace(string(raw))
-	c.tokenMu.Lock()
-	c.bearerToken = fresh
-	c.tokenLoaded = time.Now()
-	c.tokenMu.Unlock()
-	return fresh
+	authHeader := ""
+	if fresh != "" {
+		authHeader = "Bearer " + fresh
+	}
+	c.tokenSnap.Store(&bearerTokenSnapshot{
+		token:      fresh,
+		authHeader: authHeader,
+		loaded:     time.Now(),
+	})
+	return authHeader
 }
 
 func (c *HTTPKubeClient) doJSON(ctx context.Context, method, path, contentType string, body any, out any) error {
@@ -666,8 +690,8 @@ func (c *HTTPKubeClient) doJSON(ctx context.Context, method, path, contentType s
 		}
 		req.Header.Set("Content-Type", contentType)
 	}
-	if tok := c.currentToken(); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
+	if auth := c.currentAuthHeader(); auth != "" {
+		req.Header.Set("Authorization", auth)
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {
@@ -757,8 +781,8 @@ func (c *HTTPKubeClient) WatchClusters(ctx context.Context, namespace, resourceV
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", c.userAgent)
-	if tok := c.currentToken(); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
+	if auth := c.currentAuthHeader(); auth != "" {
+		req.Header.Set("Authorization", auth)
 	}
 	resp, err := c.watchClient.Do(req)
 	if err != nil {

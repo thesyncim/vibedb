@@ -2,12 +2,10 @@ package kubeoperator
 
 import (
 	"bytes"
-	"fmt"
 	"math"
 	"net/http"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +26,25 @@ type clusterMetricKey struct {
 	cluster   string
 }
 
+type metricsSnapshot struct {
+	version    uint64
+	reconnects uint64
+	body       []byte
+}
+
+type metricsRenderScratch struct {
+	buf       []byte
+	recKeys   []reconcileCounterKey
+	errKeys   []clusterMetricKey
+	phaseKeys []clusterMetricKey
+}
+
+var metricsScratchPool = sync.Pool{
+	New: func() any {
+		return &metricsRenderScratch{buf: make([]byte, 0, 2048)}
+	},
+}
+
 // OperatorMetrics tracks operator reconciliation counters, latency histograms,
 // cluster phases, and watch stream reconnects in pure Go stdlib Prometheus format.
 type OperatorMetrics struct {
@@ -38,6 +55,8 @@ type OperatorMetrics struct {
 	durationBuckets [len(reconcileDurationBuckets)]uint64
 	durationCount   uint64
 	durationSumSec  float64
+	version         atomic.Uint64
+	snap            atomic.Pointer[metricsSnapshot]
 	watchReconnects atomic.Uint64
 	alive           atomic.Bool
 	ready           atomic.Bool
@@ -97,7 +116,6 @@ func (m *OperatorMetrics) ObserveReconcile(namespace, cluster, result string, el
 		sec = 0
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.reconcilesTotal[reconcileCounterKey{namespace: namespace, cluster: cluster, result: result}]++
 	if err != nil {
 		m.reconcileErrors[clusterMetricKey{namespace: namespace, cluster: cluster}]++
@@ -109,6 +127,8 @@ func (m *OperatorMetrics) ObserveReconcile(namespace, cluster, result string, el
 			m.durationBuckets[i]++
 		}
 	}
+	m.version.Add(1)
+	m.mu.Unlock()
 }
 
 // SetClusterPhase updates the observed phase gauge for a VibeDBCluster.
@@ -118,6 +138,7 @@ func (m *OperatorMetrics) SetClusterPhase(namespace, cluster string, phase Clust
 	}
 	m.mu.Lock()
 	m.clusterPhases[clusterMetricKey{namespace: namespace, cluster: cluster}] = phase
+	m.version.Add(1)
 	m.mu.Unlock()
 }
 
@@ -128,96 +149,217 @@ func (m *OperatorMetrics) ClearCluster(namespace, cluster string) {
 	}
 	m.mu.Lock()
 	delete(m.clusterPhases, clusterMetricKey{namespace: namespace, cluster: cluster})
+	m.version.Add(1)
 	m.mu.Unlock()
+}
+
+var reconcileDurationBucketLabels = func() [len(reconcileDurationBuckets)]string {
+	var labels [len(reconcileDurationBuckets)]string
+	for i, bound := range reconcileDurationBuckets {
+		labels[i] = strconv.FormatFloat(bound, 'f', -1, 64)
+	}
+	return labels
+}()
+
+// cachedPrometheus returns an immutable Prometheus snapshot without locking
+// when no metric has changed since the last render.
+func (m *OperatorMetrics) cachedPrometheus() []byte {
+	ver := m.version.Load()
+	rc := m.watchReconnects.Load()
+	if snap := m.snap.Load(); snap != nil && snap.version == ver && snap.reconnects == rc {
+		return snap.body
+	}
+
+	scratch := metricsScratchPool.Get().(*metricsRenderScratch)
+	defer func() {
+		if cap(scratch.buf) <= 256<<10 {
+			scratch.buf = scratch.buf[:0]
+			scratch.recKeys = scratch.recKeys[:0]
+			scratch.errKeys = scratch.errKeys[:0]
+			scratch.phaseKeys = scratch.phaseKeys[:0]
+			metricsScratchPool.Put(scratch)
+		}
+	}()
+
+	m.mu.RLock()
+	ver = m.version.Load()
+	rc = m.watchReconnects.Load()
+	if snap := m.snap.Load(); snap != nil && snap.version == ver && snap.reconnects == rc {
+		m.mu.RUnlock()
+		return snap.body
+	}
+	rendered := m.appendPrometheusLocked(scratch, rc)
+	body := bytes.Clone(rendered)
+	m.mu.RUnlock()
+
+	for {
+		cur := m.snap.Load()
+		if cur != nil && (cur.version > ver || (cur.version == ver && cur.reconnects >= rc)) {
+			return cur.body
+		}
+		if m.snap.CompareAndSwap(cur, &metricsSnapshot{version: ver, reconnects: rc, body: body}) {
+			return body
+		}
+	}
 }
 
 // RenderPrometheus formats all operator metrics in Prometheus text exposition format v0.0.4.
 func (m *OperatorMetrics) RenderPrometheus() []byte {
-	var buf bytes.Buffer
+	return bytes.Clone(m.cachedPrometheus())
+}
 
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+// AppendPrometheus appends all operator metrics in Prometheus text exposition
+// format v0.0.4 into dst[:0], reusing dst when it has sufficient capacity.
+func (m *OperatorMetrics) AppendPrometheus(dst []byte) []byte {
+	ver := m.version.Load()
+	rc := m.watchReconnects.Load()
+	if snap := m.snap.Load(); snap != nil && snap.version == ver && snap.reconnects == rc {
+		return append(dst[:0], snap.body...)
+	}
+	return append(dst[:0], m.cachedPrometheus()...)
+}
 
-	buf.WriteString("# HELP vibedb_operator_reconciles_total Total number of VibeDBCluster reconciliations.\n")
-	buf.WriteString("# TYPE vibedb_operator_reconciles_total counter\n")
-	recKeys := make([]reconcileCounterKey, 0, len(m.reconcilesTotal))
+func (m *OperatorMetrics) appendPrometheusLocked(scratch *metricsRenderScratch, reconnects uint64) []byte {
+	buf := scratch.buf[:0]
+
+	buf = append(buf, "# HELP vibedb_operator_reconciles_total Total number of VibeDBCluster reconciliations.\n# TYPE vibedb_operator_reconciles_total counter\n"...)
+	recKeys := scratch.recKeys[:0]
 	for k := range m.reconcilesTotal {
 		recKeys = append(recKeys, k)
 	}
-	sort.Slice(recKeys, func(i, j int) bool {
-		if recKeys[i].namespace != recKeys[j].namespace {
-			return recKeys[i].namespace < recKeys[j].namespace
-		}
-		if recKeys[i].cluster != recKeys[j].cluster {
-			return recKeys[i].cluster < recKeys[j].cluster
-		}
-		return recKeys[i].result < recKeys[j].result
-	})
+	if len(recKeys) > 1 {
+		sort.Slice(recKeys, func(i, j int) bool {
+			if recKeys[i].namespace != recKeys[j].namespace {
+				return recKeys[i].namespace < recKeys[j].namespace
+			}
+			if recKeys[i].cluster != recKeys[j].cluster {
+				return recKeys[i].cluster < recKeys[j].cluster
+			}
+			return recKeys[i].result < recKeys[j].result
+		})
+	}
+	scratch.recKeys = recKeys
 	for _, k := range recKeys {
-		fmt.Fprintf(&buf, "vibedb_operator_reconciles_total{namespace=%q,cluster=%q,result=%q} %d\n",
-			promEscape(k.namespace), promEscape(k.cluster), promEscape(k.result), m.reconcilesTotal[k])
+		buf = append(buf, "vibedb_operator_reconciles_total{namespace="...)
+		buf = appendPromQuoted(buf, k.namespace)
+		buf = append(buf, ",cluster="...)
+		buf = appendPromQuoted(buf, k.cluster)
+		buf = append(buf, ",result="...)
+		buf = appendPromQuoted(buf, k.result)
+		buf = append(buf, "} "...)
+		buf = strconv.AppendUint(buf, m.reconcilesTotal[k], 10)
+		buf = append(buf, '\n')
 	}
 
-	buf.WriteString("# HELP vibedb_operator_reconcile_errors_total Total number of failed VibeDBCluster reconciliations.\n")
-	buf.WriteString("# TYPE vibedb_operator_reconcile_errors_total counter\n")
-	errKeys := make([]clusterMetricKey, 0, len(m.reconcileErrors))
+	buf = append(buf, "# HELP vibedb_operator_reconcile_errors_total Total number of failed VibeDBCluster reconciliations.\n# TYPE vibedb_operator_reconcile_errors_total counter\n"...)
+	errKeys := scratch.errKeys[:0]
 	for k := range m.reconcileErrors {
 		errKeys = append(errKeys, k)
 	}
-	sort.Slice(errKeys, func(i, j int) bool {
-		if errKeys[i].namespace != errKeys[j].namespace {
-			return errKeys[i].namespace < errKeys[j].namespace
-		}
-		return errKeys[i].cluster < errKeys[j].cluster
-	})
+	if len(errKeys) > 1 {
+		sort.Slice(errKeys, func(i, j int) bool {
+			if errKeys[i].namespace != errKeys[j].namespace {
+				return errKeys[i].namespace < errKeys[j].namespace
+			}
+			return errKeys[i].cluster < errKeys[j].cluster
+		})
+	}
+	scratch.errKeys = errKeys
 	for _, k := range errKeys {
-		fmt.Fprintf(&buf, "vibedb_operator_reconcile_errors_total{namespace=%q,cluster=%q} %d\n",
-			promEscape(k.namespace), promEscape(k.cluster), m.reconcileErrors[k])
+		buf = append(buf, "vibedb_operator_reconcile_errors_total{namespace="...)
+		buf = appendPromQuoted(buf, k.namespace)
+		buf = append(buf, ",cluster="...)
+		buf = appendPromQuoted(buf, k.cluster)
+		buf = append(buf, "} "...)
+		buf = strconv.AppendUint(buf, m.reconcileErrors[k], 10)
+		buf = append(buf, '\n')
 	}
 
-	buf.WriteString("# HELP vibedb_operator_reconcile_duration_seconds Duration of VibeDBCluster reconciliations in seconds.\n")
-	buf.WriteString("# TYPE vibedb_operator_reconcile_duration_seconds histogram\n")
-	for i, bound := range reconcileDurationBuckets {
-		fmt.Fprintf(&buf, "vibedb_operator_reconcile_duration_seconds_bucket{le=%q} %d\n",
-			strconv.FormatFloat(bound, 'f', -1, 64), m.durationBuckets[i])
+	buf = append(buf, "# HELP vibedb_operator_reconcile_duration_seconds Duration of VibeDBCluster reconciliations in seconds.\n# TYPE vibedb_operator_reconcile_duration_seconds histogram\n"...)
+	for i, label := range reconcileDurationBucketLabels {
+		buf = append(buf, "vibedb_operator_reconcile_duration_seconds_bucket{le=\""...)
+		buf = append(buf, label...)
+		buf = append(buf, "\"} "...)
+		buf = strconv.AppendUint(buf, m.durationBuckets[i], 10)
+		buf = append(buf, '\n')
 	}
-	fmt.Fprintf(&buf, "vibedb_operator_reconcile_duration_seconds_bucket{le=\"+Inf\"} %d\n", m.durationCount)
-	fmt.Fprintf(&buf, "vibedb_operator_reconcile_duration_seconds_sum %s\n", strconv.FormatFloat(m.durationSumSec, 'f', 6, 64))
-	fmt.Fprintf(&buf, "vibedb_operator_reconcile_duration_seconds_count %d\n", m.durationCount)
+	buf = append(buf, "vibedb_operator_reconcile_duration_seconds_bucket{le=\"+Inf\"} "...)
+	buf = strconv.AppendUint(buf, m.durationCount, 10)
+	buf = append(buf, "\nvibedb_operator_reconcile_duration_seconds_sum "...)
+	buf = strconv.AppendFloat(buf, m.durationSumSec, 'f', 6, 64)
+	buf = append(buf, "\nvibedb_operator_reconcile_duration_seconds_count "...)
+	buf = strconv.AppendUint(buf, m.durationCount, 10)
+	buf = append(buf, '\n')
 
-	buf.WriteString("# HELP vibedb_operator_cluster_phase Current phase of each managed VibeDBCluster (1 for active phase, 0 otherwise).\n")
-	buf.WriteString("# TYPE vibedb_operator_cluster_phase gauge\n")
-	phaseKeys := make([]clusterMetricKey, 0, len(m.clusterPhases))
+	buf = append(buf, "# HELP vibedb_operator_cluster_phase Current phase of each managed VibeDBCluster (1 for active phase, 0 otherwise).\n# TYPE vibedb_operator_cluster_phase gauge\n"...)
+	phaseKeys := scratch.phaseKeys[:0]
 	for k := range m.clusterPhases {
 		phaseKeys = append(phaseKeys, k)
 	}
-	sort.Slice(phaseKeys, func(i, j int) bool {
-		if phaseKeys[i].namespace != phaseKeys[j].namespace {
-			return phaseKeys[i].namespace < phaseKeys[j].namespace
-		}
-		return phaseKeys[i].cluster < phaseKeys[j].cluster
-	})
+	if len(phaseKeys) > 1 {
+		sort.Slice(phaseKeys, func(i, j int) bool {
+			if phaseKeys[i].namespace != phaseKeys[j].namespace {
+				return phaseKeys[i].namespace < phaseKeys[j].namespace
+			}
+			return phaseKeys[i].cluster < phaseKeys[j].cluster
+		})
+	}
+	scratch.phaseKeys = phaseKeys
 	for _, k := range phaseKeys {
 		active := m.clusterPhases[k]
 		for _, phase := range AllClusterPhases {
-			val := 0
+			buf = append(buf, "vibedb_operator_cluster_phase{namespace="...)
+			buf = appendPromQuoted(buf, k.namespace)
+			buf = append(buf, ",cluster="...)
+			buf = appendPromQuoted(buf, k.cluster)
+			buf = append(buf, ",phase=\""...)
+			buf = append(buf, phase...)
 			if phase == active {
-				val = 1
+				buf = append(buf, "\"} 1\n"...)
+			} else {
+				buf = append(buf, "\"} 0\n"...)
 			}
-			fmt.Fprintf(&buf, "vibedb_operator_cluster_phase{namespace=%q,cluster=%q,phase=%q} %d\n",
-				promEscape(k.namespace), promEscape(k.cluster), string(phase), val)
 		}
 	}
 
-	buf.WriteString("# HELP vibedb_operator_watch_reconnects_total Total Kubernetes watch stream reconnect attempts.\n")
-	buf.WriteString("# TYPE vibedb_operator_watch_reconnects_total counter\n")
-	fmt.Fprintf(&buf, "vibedb_operator_watch_reconnects_total %d\n", m.watchReconnects.Load())
+	buf = append(buf, "# HELP vibedb_operator_watch_reconnects_total Total Kubernetes watch stream reconnect attempts.\n# TYPE vibedb_operator_watch_reconnects_total counter\nvibedb_operator_watch_reconnects_total "...)
+	buf = strconv.AppendUint(buf, reconnects, 10)
+	buf = append(buf, '\n')
 
-	return buf.Bytes()
+	scratch.buf = buf
+	return buf
 }
 
-func promEscape(v string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(v, "\n", ""), "\r", "")
+func appendPromQuoted(dst []byte, v string) []byte {
+	for i := range len(v) {
+		c := v[i]
+		if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' {
+			return appendPromQuotedSlow(dst, v)
+		}
+	}
+	dst = append(dst, '"')
+	dst = append(dst, v...)
+	return append(dst, '"')
+}
+
+func appendPromQuotedSlow(dst []byte, v string) []byte {
+	var clean []byte
+	for i := range len(v) {
+		if v[i] == '\n' || v[i] == '\r' {
+			if clean == nil {
+				clean = make([]byte, 0, len(v)-1)
+				clean = append(clean, v[:i]...)
+			}
+			continue
+		}
+		if clean != nil {
+			clean = append(clean, v[i])
+		}
+	}
+	if clean != nil {
+		return strconv.AppendQuote(dst, string(clean))
+	}
+	return strconv.AppendQuote(dst, v)
 }
 
 // Handler returns an HTTP handler exposing /healthz, /readyz, and /metrics.
@@ -271,7 +413,7 @@ func (m *OperatorMetrics) Handler() http.Handler {
 		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		body := m.RenderPrometheus()
+		body := m.cachedPrometheus()
 		w.WriteHeader(http.StatusOK)
 		if r.Method == http.MethodGet {
 			_, _ = w.Write(body)

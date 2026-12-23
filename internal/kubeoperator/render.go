@@ -15,6 +15,71 @@ var (
 	quantity = regexp.MustCompile(`^[1-9][0-9]*(?:[EPTGMK]i?|m)?$`)
 )
 
+func isLowerAlnum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+func isASCIIAlnum(c byte) bool {
+	return isLowerAlnum(c) || (c >= 'A' && c <= 'Z')
+}
+
+func isDNSLabel(s string) bool {
+	if len(s) == 0 || len(s) > 63 {
+		return false
+	}
+	if !isLowerAlnum(s[0]) || !isLowerAlnum(s[len(s)-1]) {
+		return false
+	}
+	for i := 1; i < len(s)-1; i++ {
+		c := s[i]
+		if !isLowerAlnum(c) && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isImageRef(s string) bool {
+	if len(s) == 0 || !isASCIIAlnum(s[0]) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !isASCIIAlnum(c) && c != '.' && c != '_' && c != '/' && c != '@' && c != ':' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isQuantity(s string) bool {
+	if len(s) == 0 || s[0] < '1' || s[0] > '9' {
+		return false
+	}
+	i := 1
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	suffix := s[i:]
+	switch len(suffix) {
+	case 0:
+		return true
+	case 1:
+		switch suffix[0] {
+		case 'E', 'P', 'T', 'G', 'M', 'K', 'm':
+			return true
+		}
+	case 2:
+		if suffix[1] == 'i' {
+			switch suffix[0] {
+			case 'E', 'P', 'T', 'G', 'M', 'K':
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Config is the deliberately small deployment surface for an unreleased RF3
 // test cluster. Security identities and VibeDB manifests remain caller-owned.
 type Config struct {
@@ -32,24 +97,25 @@ type Config struct {
 }
 
 func (config Config) validate() error {
-	for _, value := range []string{config.Namespace, config.ManifestConfigMap,
-		config.TLSSecret, config.GatewayConfigMap, config.GatewayTLSSecret} {
-		if len(value) > 63 || !dnsLabel.MatchString(value) {
-			return ErrConfig
-		}
-	}
-	if !imageRef.MatchString(config.Image) || !quantity.MatchString(config.ShardStorage) ||
-		!quantity.MatchString(config.GatewayStorage) ||
-		(config.StorageClass != "" && (len(config.StorageClass) > 63 || !dnsLabel.MatchString(config.StorageClass))) {
+	if !isDNSLabel(config.Namespace) ||
+		!isDNSLabel(config.ManifestConfigMap) ||
+		!isDNSLabel(config.TLSSecret) ||
+		!isDNSLabel(config.GatewayConfigMap) ||
+		!isDNSLabel(config.GatewayTLSSecret) {
 		return ErrConfig
 	}
-	seenNodes := make(map[string]struct{}, len(config.ShardNodeIDs))
-	for _, id := range config.ShardNodeIDs {
+	if !isImageRef(config.Image) || !isQuantity(config.ShardStorage) ||
+		!isQuantity(config.GatewayStorage) ||
+		(config.StorageClass != "" && !isDNSLabel(config.StorageClass)) {
+		return ErrConfig
+	}
+	for i, id := range config.ShardNodeIDs {
 		if len(id) != 32 {
 			return ErrConfig
 		}
 		nonzero := false
-		for _, c := range id {
+		for j := range len(id) {
+			c := id[j]
 			if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') {
 				return ErrConfig
 			}
@@ -58,10 +124,11 @@ func (config Config) validate() error {
 		if !nonzero {
 			return ErrConfig
 		}
-		if _, exists := seenNodes[id]; exists {
-			return ErrConfig
+		for j := range i {
+			if config.ShardNodeIDs[j] == id {
+				return ErrConfig
+			}
 		}
-		seenNodes[id] = struct{}{}
 	}
 	return nil
 }
