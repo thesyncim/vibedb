@@ -686,3 +686,366 @@ func BenchmarkSOTAWireLiveTCP(b *testing.B) {
 	st := openRealDriverWireState(b, n)
 	runSuite(b, "sqldriver", &driverPipelineExec{st: st}, &driverVBPExec{st: st})
 }
+
+func startRealPGWireServer(tb testing.TB, db *sqldriver.Database, opts Options) string {
+	tb.Helper()
+	if opts.Auth == nil {
+		opts.Auth = Trust()
+	}
+	if opts.Database == "" {
+		opts.Database = "test"
+	}
+	srv, err := NewServer(db, opts)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = srv.Close()
+		tb.Fatal(err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	tb.Cleanup(func() {
+		_ = ln.Close()
+		_ = srv.Close()
+	})
+	return ln.Addr().String()
+}
+
+func expectStartupModeOK(t *testing.T, conn net.Conn, wantMode string) bool {
+	t.Helper()
+	var hdr [5]byte
+	var buf [512]byte
+	sawParam := false
+	for {
+		if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+			t.Fatalf("read startup response hdr: %v", err)
+		}
+		tag := hdr[0]
+		ml := int(binary.BigEndian.Uint32(hdr[1:5]))
+		if ml < 4 {
+			t.Fatalf("bad msg len %d", ml)
+		}
+		body := buf[:0]
+		if bl := ml - 4; bl > 0 {
+			if bl > len(buf) {
+				body = make([]byte, bl)
+			} else {
+				body = buf[:bl]
+			}
+			if _, err := io.ReadFull(conn, body); err != nil {
+				t.Fatalf("read startup response body: %v", err)
+			}
+		}
+		switch tag {
+		case msgParameterStatus:
+			k, v, ok := splitKV(body)
+			if ok && k == SOTAWireParam {
+				sawParam = true
+				if wantMode != "" && v != wantMode {
+					t.Fatalf("got %s=%q want %q", SOTAWireParam, v, wantMode)
+				}
+			}
+		case msgErrorResponse:
+			t.Fatalf("unexpected ErrorResponse: %s", body)
+		case msgReadyForQuery:
+			return sawParam
+		}
+	}
+}
+
+func TestLiveServerAutoNegotiateVBPAndVZW1(t *testing.T) {
+	const n = 256
+	st := openRealDriverWireState(t, n)
+	var vbpClosed atomic.Int64
+	var vzw1Ran atomic.Int64
+	budget := NewWireMemBudget(1<<20, DefaultMaxConnMemBytes)
+	dicts := NewVZW1SharedDictCache()
+
+	addr := startRealPGWireServer(t, st.db, Options{
+		RequireVBPCRC32C: true,
+		VBPExecFactory: func(id SessionIdentity) (VBPBatchExecutor, error) {
+			if id.Database != "test" {
+				return nil, fmt.Errorf("unexpected db %q", id.Database)
+			}
+			return &closableDriverVBPExec{
+				driverVBPExec: driverVBPExec{st: st},
+				onClose:       func() { vbpClosed.Add(1) },
+			}, nil
+		},
+		VZW1Budget: budget,
+		VZW1Dicts:  dicts,
+		VZW1Handler: func(conn net.Conn, id SessionIdentity, b *WireMemBudget, d *VZW1SharedDictCache) error {
+			vzw1Ran.Add(1)
+			if b != budget || d != dicts || id.Database != "test" {
+				return fmt.Errorf("unexpected vzw1 handler args")
+			}
+			cb := b.AcquireConnBudget(DefaultMaxConnMemBytes)
+			defer cb.Close()
+			var view VZW1FrameView
+			fbuf, err := ReadVZW1FrameInto(conn, nil, cb, &view)
+			if err != nil {
+				return err
+			}
+			if view.Type != VZW1FramePGWireRaw || string(view.Payload) != "ping-vzw1" {
+				return fmt.Errorf("unexpected vzw1 frame: type=%d payload=%q", view.Type, view.Payload)
+			}
+			out, err := EncodeVZW1SimpleFrameInto(fbuf[:0], VZW1FramePGWireRaw, 1, 0, []byte("pong-vzw1"))
+			if err != nil {
+				return err
+			}
+			if err := WriteVZW1Frame(conn, out); err != nil {
+				return err
+			}
+			eof, _ := EncodeVZW1SimpleFrameInto(out[:0], VZW1FrameEndOfStream, 2, 0, nil)
+			return WriteVZW1Frame(conn, eof)
+		},
+	})
+
+	// 1. Unmodified PG v3 client: no _vibedb_wire ParameterStatus emitted, standard queries work.
+	pgConn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pgConn.Write(buildPGv3StartupPacket("")); err != nil {
+		t.Fatal(err)
+	}
+	if expectStartupModeOK(t, pgConn, "") {
+		t.Fatal("unmodified PG v3 client must not receive _vibedb_wire ParameterStatus")
+	}
+	// Simple query: SELECT 42
+	q := []byte("SELECT 42\x00")
+	var qFrame [64]byte
+	qFrame[0] = msgQuery
+	binary.BigEndian.PutUint32(qFrame[1:5], uint32(4+len(q)))
+	copy(qFrame[5:], q)
+	if _, err := pgConn.Write(qFrame[:5+len(q)]); err != nil {
+		t.Fatal(err)
+	}
+	var rbuf [512]byte
+	if _, rows, errs, err := readPGv3UntilReady(pgConn, rbuf[:]); err != nil || rows != 1 || errs != 0 {
+		t.Fatalf("pgv3 simple query got rows=%d errs=%d err=%v", rows, errs, err)
+	}
+	_, _ = pgConn.Write([]byte{msgTerminate, 0, 0, 0, 4})
+	_ = pgConn.Close()
+
+	// 2. _vibedb_wire=vbp (both stateless & stateful) on the exact same pgwire.Server listener.
+	for _, stateful := range []bool{false, true} {
+		vc, err := DialVBP(addr, VBPClientConfig{
+			User:        "postgres",
+			Database:    "test",
+			ReadTimeout: 5 * time.Second,
+			Stateful:    stateful,
+		})
+		if err != nil {
+			t.Fatalf("stateful=%v DialVBP: %v", stateful, err)
+		}
+		ids := make([]int64, n)
+		for i := range n {
+			ids[i] = int64(i)
+		}
+		req := VBPRequest{
+			StmtID:     1,
+			QueryCount: n,
+			Flags:      VBPFlagCRC32C,
+			Columns:    []VBPColumn{{Kind: VBPColInt64, Int64: ids}},
+		}
+		var encSc, decSc VBPScratch
+		resp, err := vc.DoBatchInto(&req, &encSc, &decSc)
+		if err != nil {
+			_ = vc.Close()
+			t.Fatalf("stateful=%v DoBatchInto: %v", stateful, err)
+		}
+		if resp.Columns[0].Int64[n-1] != 10000+n-1 {
+			_ = vc.Close()
+			t.Fatalf("stateful=%v value mismatch: got=%d want=%d", stateful, resp.Columns[0].Int64[n-1], 10000+n-1)
+		}
+		if a := testing.AllocsPerRun(50, func() {
+			r, e := vc.DoBatchInto(&req, &encSc, &decSc)
+			if e != nil || r.Columns[0].Int64[0] != 10000 {
+				t.Fatalf("warm DoBatchInto failed: %v", e)
+			}
+		}); a != 0 && !sotaIsRace() {
+			_ = vc.Close()
+			t.Fatalf("stateful=%v warm live Server VBP allocated %.2f times, want 0", stateful, a)
+		}
+		_ = vc.Close()
+	}
+
+	// 3. _vibedb_wire=vzw1 on the exact same pgwire.Server listener.
+	zwConn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zwConn.Write(buildPGv3StartupPacket(SOTAWireVZW1)); err != nil {
+		t.Fatal(err)
+	}
+	if !expectStartupModeOK(t, zwConn, SOTAWireVZW1) {
+		t.Fatal("expected _vibedb_wire=vzw1 ParameterStatus ack")
+	}
+	var zwBuf [128]byte
+	ping, err := EncodeVZW1SimpleFrameInto(zwBuf[:0], VZW1FramePGWireRaw, 1, 0, []byte("ping-vzw1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteVZW1Frame(zwConn, ping); err != nil {
+		t.Fatal(err)
+	}
+	var view VZW1FrameView
+	recv, err := ReadVZW1FrameInto(zwConn, nil, nil, &view)
+	if err != nil || string(view.Payload) != "pong-vzw1" {
+		t.Fatalf("vzw1 pong got=%q err=%v", view.Payload, err)
+	}
+	if _, err := ReadVZW1FrameInto(zwConn, recv[:0], nil, &view); err != nil || view.Type != VZW1FrameEndOfStream {
+		t.Fatalf("vzw1 eof got type=%d err=%v", view.Type, err)
+	}
+	_ = zwConn.Close()
+	if vzw1Ran.Load() != 1 {
+		t.Fatalf("expected vzw1 handler to run once, got %d", vzw1Ran.Load())
+	}
+
+	// 4. Unknown _vibedb_wire=bogus must fail closed with FATAL ErrorResponse 0A000.
+	badConn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer badConn.Close()
+	if _, err := badConn.Write(buildPGv3StartupPacket("bogus")); err != nil {
+		t.Fatal(err)
+	}
+	var ehdr [5]byte
+	if _, err := io.ReadFull(badConn, ehdr[:]); err != nil {
+		t.Fatal(err)
+	}
+	if ehdr[0] != msgErrorResponse {
+		t.Fatalf("bogus mode expected ErrorResponse, got %q", ehdr[0])
+	}
+	ml := int(binary.BigEndian.Uint32(ehdr[1:5]))
+	ebody := make([]byte, ml-4)
+	if _, err := io.ReadFull(badConn, ebody); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(ebody, []byte(sqlstateFeatureNotSupported)) {
+		t.Fatalf("bogus mode expected SQLSTATE %s, got %q", sqlstateFeatureNotSupported, ebody)
+	}
+
+	// Wait briefly for server connection teardown defers.
+	deadline := time.Now().Add(2 * time.Second)
+	for vbpClosed.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if vbpClosed.Load() != 2 {
+		t.Fatalf("expected 2 VBP executor Close calls, got %d", vbpClosed.Load())
+	}
+}
+
+type closableDriverVBPExec struct {
+	driverVBPExec
+	onClose func()
+}
+
+func (c *closableDriverVBPExec) Close() error {
+	if c.onClose != nil {
+		c.onClose()
+	}
+	return nil
+}
+
+func BenchmarkLiveServerPGv3VsVBP(b *testing.B) {
+	const n = 256
+	data := make([]int64, n)
+	ids := make([]int64, n)
+	for i := range n {
+		ids[i] = int64(i)
+		data[i] = int64(10000 + i)
+	}
+	st := openRealDriverWireState(b, n)
+	addr := startRealPGWireServer(b, st.db, Options{
+		RequireVBPCRC32C: true,
+		VBPExec:          &fastSliceVBPExec{data: data},
+	})
+
+	// Unmodified PG v3 simple query over real pgwire.Server.
+	b.Run("pgv3_simple_SELECT_42", func(b *testing.B) {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer conn.Close()
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+		}
+		if _, err := conn.Write(buildPGv3StartupPacket("")); err != nil {
+			b.Fatal(err)
+		}
+		var rbuf [512]byte
+		if _, _, _, err := readPGv3UntilReady(conn, rbuf[:]); err != nil {
+			b.Fatal(err)
+		}
+		q := []byte("SELECT 42\x00")
+		var qFrame [64]byte
+		qFrame[0] = msgQuery
+		binary.BigEndian.PutUint32(qFrame[1:5], uint32(4+len(q)))
+		copy(qFrame[5:], q)
+		frame := qFrame[:5+len(q)]
+		var respBytes int
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := conn.Write(frame); err != nil {
+				b.Fatal(err)
+			}
+			rb, rows, errs, err := readPGv3UntilReady(conn, rbuf[:])
+			if err != nil || rows != 1 || errs != 0 {
+				b.Fatalf("rows=%d errs=%d err=%v", rows, errs, err)
+			}
+			respBytes = rb
+		}
+		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N), "ns/query")
+		b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "queries/s")
+		b.ReportMetric(float64(len(frame)), "reqB/query")
+		b.ReportMetric(float64(respBytes), "respB/query")
+	})
+
+	// Unified VBP (stateless & stateful) over the exact same real pgwire.Server.
+	for _, stateful := range []bool{false, true} {
+		name := "vbp_stateless_N256"
+		if stateful {
+			name = "vbp_stateful_N256"
+		}
+		b.Run(name, func(b *testing.B) {
+			vc, err := DialVBP(addr, VBPClientConfig{
+				User:     "postgres",
+				Database: "test",
+				Stateful: stateful,
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer vc.Close()
+			req := VBPRequest{
+				StmtID:     1,
+				QueryCount: n,
+				Flags:      VBPFlagCRC32C,
+				Columns:    []VBPColumn{{Kind: VBPColInt64, Int64: ids}},
+			}
+			var encSc, decSc VBPScratch
+			for range 2 {
+				if _, err := vc.DoBatchInto(&req, &encSc, &decSc); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if _, err := vc.DoBatchInto(&req, &encSc, &decSc); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/query")
+			b.ReportMetric(float64(b.N*n)/b.Elapsed().Seconds(), "queries/s")
+			b.ReportMetric(float64(vc.LastReqBytes())/float64(n), "reqB/query")
+			b.ReportMetric(float64(vc.LastRespBytes())/float64(n), "respB/query")
+		})
+	}
+}

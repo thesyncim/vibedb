@@ -200,6 +200,30 @@ type Options struct {
 	// implements BackendNotificationBroker; if neither provides one,
 	// notifications remain purely local to this Server with zero overhead.
 	NotificationBroker NotificationBroker
+
+	// VBPExec enables _vibedb_wire=vbp upgrade directly on this Server using a
+	// shared executor. For per-connection executor state, use VBPExecFactory.
+	VBPExec VBPBatchExecutor
+
+	// VBPExecFactory optionally creates an isolated VBPBatchExecutor for each
+	// authenticated connection that negotiates _vibedb_wire=vbp. If the
+	// returned executor implements io.Closer, Close runs when the connection exits.
+	VBPExecFactory func(SessionIdentity) (VBPBatchExecutor, error)
+
+	// RequireVBPCRC32C rejects VBP requests that omit VBPFlagCRC32C.
+	RequireVBPCRC32C bool
+
+	// VZW1Handler optionally enables _vibedb_wire=vzw1 upgrade directly on this
+	// Server for zero-recompress columnar passthrough streaming.
+	VZW1Handler func(net.Conn, SessionIdentity, *WireMemBudget, *VZW1SharedDictCache) error
+
+	// VZW1Budget bounds memory across VZW1 connections (defaults when nil and
+	// VZW1Handler != nil).
+	VZW1Budget *WireMemBudget
+
+	// VZW1Dicts shares immutable VPKTableDict instances across VZW1 connections
+	// (defaults when nil and VZW1Handler != nil).
+	VZW1Dicts *VZW1SharedDictCache
 }
 
 type serverLifecycleState uint8
@@ -354,6 +378,14 @@ func NewServerWithBackend(backend Backend, opts Options) (*Server, error) {
 		opts.MaxStatementStats = DefaultMaxStatementStats
 	} else if opts.MaxStatementStats < 0 {
 		opts.MaxStatementStats = 0
+	}
+	if opts.VZW1Handler != nil {
+		if opts.VZW1Budget == nil {
+			opts.VZW1Budget = NewWireMemBudget(64<<20, DefaultMaxConnMemBytes)
+		}
+		if opts.VZW1Dicts == nil {
+			opts.VZW1Dicts = NewVZW1SharedDictCache()
+		}
 	}
 	broker := opts.NotificationBroker
 	if broker == nil {

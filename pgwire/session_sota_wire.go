@@ -16,6 +16,10 @@ const SOTAWireParam = "_vibedb_wire"
 // SOTAWireVBP is the startup parameter value that selects unified VBP framing.
 const SOTAWireVBP = "vbp"
 
+// SOTAWireVZW1 is the startup parameter value that selects VZW1
+// zero-recompress columnar passthrough framing.
+const SOTAWireVZW1 = "vzw1"
+
 // SOTAWirePGv3 is the startup parameter value (and default) for PostgreSQL v3
 // extended pipelining.
 const SOTAWirePGv3 = "pgv3"
@@ -28,6 +32,8 @@ const (
 	SOTAWireModePGv3 SOTAWireMode = iota
 	// SOTAWireModeVBP selects unified VBP compact binary batch framing.
 	SOTAWireModeVBP
+	// SOTAWireModeVZW1 selects VZW1 zero-recompress columnar passthrough framing.
+	SOTAWireModeVZW1
 )
 
 const (
@@ -55,6 +61,9 @@ type SOTAWireConfig struct {
 	WriteTimeout  time.Duration
 	PipelineExec  PipelineBatchExecutor
 	VBPExec       VBPBatchExecutor
+	VZW1Handler   func(net.Conn, *WireMemBudget, *VZW1SharedDictCache) error
+	VZW1Budget    *WireMemBudget
+	VZW1Dicts     *VZW1SharedDictCache
 	StartupParams func(params map[string]string) error
 	RequireCRC32C bool
 	OnFrame       func(mode SOTAWireMode, reqBytes, respBytes int)
@@ -105,6 +114,14 @@ func ServeSOTAWireConn(conn net.Conn, cfg SOTAWireConfig) error {
 		}
 		mode = SOTAWireModeVBP
 		ackVal = SOTAWireVBP
+	case SOTAWireVZW1:
+		if cfg.VZW1Handler == nil {
+			err := ErrSOTAWireUnsupported
+			_ = writeSOTAStartupError(conn, cfg.WriteTimeout, sqlstateFeatureNotSupported, err.Error())
+			return err
+		}
+		mode = SOTAWireModeVZW1
+		ackVal = SOTAWireVZW1
 	default:
 		err := ErrSOTAWireUnsupported
 		_ = writeSOTAStartupError(conn, cfg.WriteTimeout, sqlstateFeatureNotSupported, "unsupported _vibedb_wire mode")
@@ -135,6 +152,11 @@ func HandlePipelinedOrVBP(conn net.Conn, mode SOTAWireMode, cfg SOTAWireConfig) 
 			return ErrSOTAWireUnsupported
 		}
 		return servePGv3PipelineLoop(conn, cfg)
+	case SOTAWireModeVZW1:
+		if cfg.VZW1Handler == nil {
+			return ErrSOTAWireUnsupported
+		}
+		return cfg.VZW1Handler(conn, cfg.VZW1Budget, cfg.VZW1Dicts)
 	default:
 		return ErrSOTAWireUnsupported
 	}
