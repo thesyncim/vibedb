@@ -3,9 +3,11 @@ package pgwire
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"strconv"
 	"strings"
 
@@ -1283,47 +1285,148 @@ func quoteCopyIdent(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
+const (
+	swarLo = uint64(0x0101010101010101)
+	swarHi = uint64(0x8080808080808080)
+)
+
+func swarHasByte(w uint64, b byte) uint64 {
+	x := w ^ (uint64(b) * swarLo)
+	return (x - swarLo) & ^x & swarHi
+}
+
+func swarHasLess(w uint64, n byte) uint64 {
+	return (w - uint64(n)*swarLo) & ^w & swarHi
+}
+
+func isCopyTextSpecial(c, delimiter byte) bool {
+	return c == '\\' || c == delimiter || (c >= '\b' && c <= '\r')
+}
+
+// findCopyTextSpecial returns the index of the first byte in src requiring
+// PostgreSQL COPY TEXT escaping, or -1 if src can be copied verbatim.
+func findCopyTextSpecial(src []byte, delimiter byte) int {
+	n := len(src)
+	i := 0
+	for n-i >= 8 {
+		w := binary.LittleEndian.Uint64(src[i : i+8])
+		mask := swarHasLess(w, 0x0e) | swarHasByte(w, '\\') | swarHasByte(w, delimiter)
+		if mask != 0 {
+			for j := i; j < i+8; j++ {
+				if isCopyTextSpecial(src[j], delimiter) {
+					return j
+				}
+			}
+		}
+		i += 8
+	}
+	for ; i < n; i++ {
+		if isCopyTextSpecial(src[i], delimiter) {
+			return i
+		}
+	}
+	return -1
+}
+
+// findCopyCSVSpecial returns the index of the first byte in src requiring
+// CSV quoting, or -1 if src can be emitted unquoted verbatim.
+func findCopyCSVSpecial(src []byte, delimiter, quote, escape byte) int {
+	n := len(src)
+	i := 0
+	for n-i >= 8 {
+		w := binary.LittleEndian.Uint64(src[i : i+8])
+		mask := swarHasByte(w, delimiter) | swarHasByte(w, quote) | swarHasByte(w, '\n') | swarHasByte(w, '\r')
+		if escape != quote {
+			mask |= swarHasByte(w, escape)
+		}
+		if mask != 0 {
+			return i + bits.TrailingZeros64(mask)/8
+		}
+		i += 8
+	}
+	for ; i < n; i++ {
+		c := src[i]
+		if c == delimiter || c == quote || c == '\n' || c == '\r' || (escape != quote && c == escape) {
+			return i
+		}
+	}
+	return -1
+}
+
 // scanCSVRecord returns the index of the first unquoted '\n' in buf,
 // or -1 if buf does not yet contain a complete CSV record.
 func scanCSVRecord(buf []byte, delim, quote, escape byte) int {
+	n := len(buf)
 	inQuote := false
 	atFieldStart := true
-	for i := 0; i < len(buf); i++ {
-		c := buf[i]
+	i := 0
+	for i < n {
 		if inQuote {
+			for n-i >= 8 {
+				w := binary.LittleEndian.Uint64(buf[i : i+8])
+				mask := swarHasByte(w, quote) | swarHasByte(w, escape)
+				if mask != 0 {
+					i += bits.TrailingZeros64(mask) / 8
+					break
+				}
+				i += 8
+			}
+			if i >= n {
+				break
+			}
+			c := buf[i]
 			if c == escape {
 				if escape == quote {
-					if i+1 < len(buf) {
+					if i+1 < n {
 						if buf[i+1] == quote {
-							i++
+							i += 2
 							continue
 						}
 						inQuote = false
-					} else {
-						// Quote at end of chunk: wait for next chunk or CopyDone.
-						return -1
-					}
-				} else {
-					if i+1 < len(buf) {
 						i++
 						continue
 					}
+					// Quote at end of chunk: wait for next chunk or CopyDone.
 					return -1
 				}
-			} else if c == quote {
+				if i+1 < n {
+					i += 2
+					continue
+				}
+				return -1
+			}
+			if c == quote {
 				inQuote = false
 			}
+			i++
 			continue
 		}
+		if !atFieldStart {
+			for n-i >= 8 {
+				w := binary.LittleEndian.Uint64(buf[i : i+8])
+				mask := swarHasByte(w, delim) | swarHasByte(w, '\n')
+				if mask != 0 {
+					i += bits.TrailingZeros64(mask) / 8
+					break
+				}
+				i += 8
+			}
+			if i >= n {
+				break
+			}
+		}
+		c := buf[i]
 		if atFieldStart && c == quote {
 			inQuote = true
 			atFieldStart = false
+			i++
 			continue
 		}
 		if c == '\n' {
 			return i
 		}
 		atFieldStart = (c == delim)
+		i++
 	}
 	return -1
 }
@@ -1985,8 +2088,13 @@ func appendCopyCell(dst, cellScratch []byte, cell query.Cell, cmd *copyCommand) 
 }
 
 func appendCopyTextField(dst, src []byte, delimiter byte) []byte {
-	start := 0
-	for i := 0; i < len(src); i++ {
+	first := findCopyTextSpecial(src, delimiter)
+	if first < 0 {
+		return append(dst, src...)
+	}
+	dst = append(dst, src[:first]...)
+	start := first
+	for i := first; i < len(src); i++ {
 		c := src[i]
 		var esc byte
 		switch c {
@@ -2020,16 +2128,7 @@ func appendCopyTextField(dst, src []byte, delimiter byte) []byte {
 
 func appendCopyCSVField(dst, src []byte, delimiter, quote, escape byte, nullStr string, checkNull bool) []byte {
 	needsQuote := checkNull && len(src) == len(nullStr) && string(src) == nullStr
-	if !needsQuote {
-		for i := 0; i < len(src); i++ {
-			c := src[i]
-			if c == delimiter || c == quote || c == '\n' || c == '\r' || (escape != quote && c == escape) {
-				needsQuote = true
-				break
-			}
-		}
-	}
-	if !needsQuote {
+	if !needsQuote && findCopyCSVSpecial(src, delimiter, quote, escape) < 0 {
 		return append(dst, src...)
 	}
 	dst = append(dst, quote)
