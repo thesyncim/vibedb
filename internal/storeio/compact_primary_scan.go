@@ -732,6 +732,15 @@ func scanBlitLarge(dst, src []byte) int {
 		*(*[32]byte)(dst[n-32:]) = *(*[32]byte)(src[n-32:])
 		return n
 	}
+	if n <= 256 {
+		_ = dst[n-1]
+		i := 0
+		for ; i+32 < n; i += 32 {
+			*(*[32]byte)(dst[i:]) = *(*[32]byte)(src[i:])
+		}
+		*(*[32]byte)(dst[n-32:]) = *(*[32]byte)(src[n-32:])
+		return n
+	}
 	return copy(dst[:n], src)
 }
 
@@ -801,32 +810,7 @@ func scanWriteCanonicalInt(dst []byte, v int64) int {
 }
 
 func scanWriteCompactDate12(dst []byte, ordinal int32) {
-	_ = dst[11]
-	z := int(ordinal) - 60
-	var era int
-	var day uint
-	if z >= 0 {
-		era = int(uint(z) / 146097)
-		day = uint(z) - uint(era)*146097
-	} else {
-		era = -1
-		day = uint(z + 146097)
-	}
-	day += min(day/36524, 3)
-	cycle := day / 1461
-	date := compactDateFourYear[day-cycle*1461]
-	year := uint(era*400 + int(cycle)*4 + int(date>>9))
-	month, dom := uint(date>>5&15), uint(date&31)
-	cent := year / 100
-	suf := year - cent*100
-	dst[0] = '"'
-	binary.LittleEndian.PutUint16(dst[1:], canonicalDecimalPairU16[cent])
-	binary.LittleEndian.PutUint16(dst[3:], canonicalDecimalPairU16[suf])
-	dst[5] = '-'
-	binary.LittleEndian.PutUint16(dst[6:], canonicalDecimalPairU16[month])
-	dst[8] = '-'
-	binary.LittleEndian.PutUint16(dst[9:], canonicalDecimalPairU16[dom])
-	dst[11] = '"'
+	writeCompactDate12Fast(dst, ordinal)
 }
 
 func scanReadBitsAt(data []byte, bitPos, width int) (uint64, bool) {
@@ -1431,8 +1415,53 @@ func (s *compactStreamSequentialState) appendValue(
 	case compactStreamDelta:
 	case compactStreamDeltaPack:
 	case compactStreamPrefixInt:
-		if len(v.data) < 2 || v.data[0]&2 != 0 {
+		if len(v.data) < 2 {
 			return v.appendValue(dst, row)
+		}
+		if v.data[0]&2 != 0 {
+			if row < 0 || row >= v.count || len(v.data) != 18 {
+				return v.appendValue(dst, row)
+			}
+			first := int64(binary.LittleEndian.Uint64(v.data[2:]))
+			delta := int64(binary.LittleEndian.Uint64(v.data[10:]))
+			value := first + int64(row)*delta
+			if value < 0 {
+				return dst, false
+			}
+			prefixValue, ok1 := v.dictionaryEntry(0)
+			suffixValue, ok2 := v.dictionaryEntry(1)
+			if !ok1 || !ok2 {
+				return dst, false
+			}
+			s.value = value
+			s.next = row + 1
+			dst = append(dst, prefixValue...)
+			digits := len(dst)
+			if v.data[0]&1 != 0 && v.data[1] == 8 && value < 100_000_000 {
+				dst = appendFixedUint8(dst, uint32(value))
+			} else if value < 1_000_000 {
+				dst = appendCanonicalUint6(dst, uint64(value))
+			} else {
+				dst = strconv.AppendUint(dst, uint64(value), 10)
+			}
+			if v.data[0]&1 != 0 && v.data[1] != 8 {
+				width := int(v.data[1])
+				n := len(dst) - digits
+				if n > width {
+					return dst, false
+				}
+				if n < width {
+					gap := width - n
+					for range gap {
+						dst = append(dst, 0)
+					}
+					copy(dst[digits+gap:], dst[digits:digits+n])
+					for at := digits; at < digits+gap; at++ {
+						dst[at] = '0'
+					}
+				}
+			}
+			return append(dst, suffixValue...), true
 		}
 		prefix = 2
 	default:

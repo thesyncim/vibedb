@@ -7,12 +7,12 @@ import (
 
 func TestCompactPrimaryScanFastHelpersParity(t *testing.T) {
 	t.Run("copy_lengths_0_to_160", func(t *testing.T) {
-		src := make([]byte, 160)
+		src := make([]byte, 260)
 		for i := range src {
 			src[i] = byte(i*37 + 11)
 		}
-		dst := make([]byte, 160)
-		for n := range 161 {
+		dst := make([]byte, 260)
+		for n := range 261 {
 			clear(dst)
 			if got := scanCopyFast(dst, src[:n]); got != n {
 				t.Fatalf("scanCopyFast(%d) = %d", n, got)
