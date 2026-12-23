@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"hash/maphash"
 	"slices"
 	"strconv"
 	"unicode"
@@ -87,19 +86,28 @@ func ToTSVectorBytesInto(dst *TSVector, cfg Config, text []byte) *TSVector {
 
 func scanTSVectorString(dst *TSVector, cfg Config, text string) {
 	var wordBuf [128]byte
-	w := wordBuf[:0]
+	var overflow []byte
+	wLen := 0
 	var pos uint32
+	isEN := cfg == ConfigEnglish
 
 	flush := func() {
-		if len(w) == 0 {
-			return
+		var w []byte
+		if overflow != nil {
+			w = overflow
+		} else {
+			if wLen == 0 {
+				return
+			}
+			w = wordBuf[:wLen]
 		}
 		pos++
-		if cfg == ConfigEnglish && IsEnglishStopword(w) {
-			w = w[:0]
-			return
-		}
-		if cfg == ConfigEnglish {
+		if isEN {
+			if IsEnglishStopword(w) {
+				wLen = 0
+				overflow = nil
+				return
+			}
 			w = stemEnglishInPlace(w)
 		}
 		off := uint32(len(dst.rawArena))
@@ -113,14 +121,24 @@ func scanTSVectorString(dst *TSVector, cfg Config, text string) {
 			length: uint32(len(w)),
 			pos:    MakePosEntry(uint16(p), WeightD),
 		})
-		w = w[:0]
+		wLen = 0
+		overflow = nil
 	}
 
+	tab := &scanTab
 	for i, n := 0, len(text); i < n; {
 		c := text[i]
 		if c < utf8.RuneSelf {
-			if b := scanTab[c]; b != 0 {
-				w = append(w, b)
+			if b := tab[c]; b != 0 {
+				if overflow == nil && wLen < len(wordBuf) {
+					wordBuf[wLen] = b
+					wLen++
+				} else {
+					if overflow == nil {
+						overflow = append(make([]byte, 0, 256), wordBuf[:wLen]...)
+					}
+					overflow = append(overflow, b)
+				}
 			} else {
 				flush()
 			}
@@ -133,7 +151,15 @@ func scanTSVectorString(dst *TSVector, cfg Config, text string) {
 			continue
 		}
 		if f := foldRune(r); f != 0 {
-			w = append(w, f)
+			if overflow == nil && wLen < len(wordBuf) {
+				wordBuf[wLen] = f
+				wLen++
+			} else {
+				if overflow == nil {
+					overflow = append(make([]byte, 0, 256), wordBuf[:wLen]...)
+				}
+				overflow = append(overflow, f)
+			}
 			continue
 		}
 		if r == utf8.RuneError && size <= 1 {
@@ -147,26 +173,42 @@ func scanTSVectorString(dst *TSVector, cfg Config, text string) {
 		}
 		var enc [utf8.UTFMax]byte
 		en := utf8.EncodeRune(enc[:], l)
-		w = append(w, enc[:en]...)
+		if overflow == nil && wLen+en <= len(wordBuf) {
+			wLen += copy(wordBuf[wLen:], enc[:en])
+		} else {
+			if overflow == nil {
+				overflow = append(make([]byte, 0, 256), wordBuf[:wLen]...)
+			}
+			overflow = append(overflow, enc[:en]...)
+		}
 	}
 	flush()
 }
 
 func scanTSVectorBytes(dst *TSVector, cfg Config, text []byte) {
 	var wordBuf [128]byte
-	w := wordBuf[:0]
+	var overflow []byte
+	wLen := 0
 	var pos uint32
+	isEN := cfg == ConfigEnglish
 
 	flush := func() {
-		if len(w) == 0 {
-			return
+		var w []byte
+		if overflow != nil {
+			w = overflow
+		} else {
+			if wLen == 0 {
+				return
+			}
+			w = wordBuf[:wLen]
 		}
 		pos++
-		if cfg == ConfigEnglish && IsEnglishStopword(w) {
-			w = w[:0]
-			return
-		}
-		if cfg == ConfigEnglish {
+		if isEN {
+			if IsEnglishStopword(w) {
+				wLen = 0
+				overflow = nil
+				return
+			}
 			w = stemEnglishInPlace(w)
 		}
 		off := uint32(len(dst.rawArena))
@@ -180,14 +222,24 @@ func scanTSVectorBytes(dst *TSVector, cfg Config, text []byte) {
 			length: uint32(len(w)),
 			pos:    MakePosEntry(uint16(p), WeightD),
 		})
-		w = w[:0]
+		wLen = 0
+		overflow = nil
 	}
 
+	tab := &scanTab
 	for i, n := 0, len(text); i < n; {
 		c := text[i]
 		if c < utf8.RuneSelf {
-			if b := scanTab[c]; b != 0 {
-				w = append(w, b)
+			if b := tab[c]; b != 0 {
+				if overflow == nil && wLen < len(wordBuf) {
+					wordBuf[wLen] = b
+					wLen++
+				} else {
+					if overflow == nil {
+						overflow = append(make([]byte, 0, 256), wordBuf[:wLen]...)
+					}
+					overflow = append(overflow, b)
+				}
 			} else {
 				flush()
 			}
@@ -200,7 +252,15 @@ func scanTSVectorBytes(dst *TSVector, cfg Config, text []byte) {
 			continue
 		}
 		if f := foldRune(r); f != 0 {
-			w = append(w, f)
+			if overflow == nil && wLen < len(wordBuf) {
+				wordBuf[wLen] = f
+				wLen++
+			} else {
+				if overflow == nil {
+					overflow = append(make([]byte, 0, 256), wordBuf[:wLen]...)
+				}
+				overflow = append(overflow, f)
+			}
 			continue
 		}
 		if r == utf8.RuneError && size <= 1 {
@@ -214,28 +274,77 @@ func scanTSVectorBytes(dst *TSVector, cfg Config, text []byte) {
 		}
 		var enc [utf8.UTFMax]byte
 		en := utf8.EncodeRune(enc[:], l)
-		w = append(w, enc[:en]...)
+		if overflow == nil && wLen+en <= len(wordBuf) {
+			wLen += copy(wordBuf[wLen:], enc[:en])
+		} else {
+			if overflow == nil {
+				overflow = append(make([]byte, 0, 256), wordBuf[:wLen]...)
+			}
+			overflow = append(overflow, enc[:en]...)
+		}
 	}
 	flush()
 }
 
-// lexemeHashSeed keys the grouping hash of finalizeTSVector. The hash only
-// decides which staged tokens are compared, never the output, so a per-process
-// seed is sound.
-var lexemeHashSeed = maphash.MakeSeed()
+// lexemeFastHash hashes a lexeme in ~3-6 instructions without invoking
+// maphash/AES-128 runtime setup. Uses the already-loaded big-endian key when
+// len(lex) <= 8 so short tokens hash in 2 instructions.
+func lexemeFastHash(lex []byte, key uint64) uint64 {
+	const m = uint64(0x9e3779b97f4a7c15)
+	h := key ^ (uint64(len(lex)) * 0xbf58476d1ce4e5b9)
+	if len(lex) > 8 {
+		i := 8
+		for ; i+8 <= len(lex); i += 8 {
+			h ^= binary.LittleEndian.Uint64(lex[i:])
+			h *= m
+			h ^= h >> 31
+		}
+		if i < len(lex) {
+			var tail uint64
+			for j := i; j < len(lex); j++ {
+				tail = (tail << 8) | uint64(lex[j])
+			}
+			h ^= tail
+		}
+	}
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	return h ^ (h >> 31)
+}
 
 // lexemeOrderKey returns the first eight bytes of lex as a big-endian integer,
 // zero-padded. Two keys that differ order their lexemes exactly as
 // bytes.Compare does; equal keys decide nothing.
 func lexemeOrderKey(lex []byte) uint64 {
-	if len(lex) >= 8 {
+	n := len(lex)
+	if n >= 8 {
 		return binary.BigEndian.Uint64(lex)
 	}
 	var key uint64
-	for i, c := range lex {
-		key |= uint64(c) << (56 - 8*uint(i))
+	if n >= 4 {
+		key = uint64(binary.BigEndian.Uint32(lex)) << 32
+		if n >= 6 {
+			key |= uint64(binary.BigEndian.Uint16(lex[4:])) << 16
+			if n == 7 {
+				key |= uint64(lex[6]) << 8
+			}
+		} else if n == 5 {
+			key |= uint64(lex[4]) << 24
+		}
+		return key
 	}
-	return key
+	switch n {
+	case 3:
+		return uint64(lex[0])<<56 | uint64(lex[1])<<48 | uint64(lex[2])<<40
+	case 2:
+		return uint64(lex[0])<<56 | uint64(lex[1])<<48
+	case 1:
+		return uint64(lex[0]) << 56
+	default:
+		return 0
+	}
 }
 
 // finalizeTSVector turns the staged tokens in dst.rawToks into the vector:
@@ -274,7 +383,8 @@ func finalizeTSVector(dst *TSVector) {
 	for i := range toks {
 		t := toks[i]
 		lex := rawArena[t.off : t.off+t.length]
-		h := maphash.Bytes(lexemeHashSeed, lex)
+		key := lexemeOrderKey(lex)
+		h := lexemeFastHash(lex, key)
 		hi := uint32(h >> 32)
 		self := uint32(i) + 1
 		next[i] = 0
@@ -282,14 +392,14 @@ func finalizeTSVector(dst *TSVector) {
 			gi := slots[slot]
 			if gi == 0 {
 				groups = append(groups, lexGroup{
-					key: lexemeOrderKey(lex), off: t.off, length: t.length,
+					key: key, off: t.off, length: t.length,
 					head: self, tail: self, hash: hi,
 				})
 				slots[slot] = uint32(len(groups))
 				break
 			}
 			g := &groups[gi-1]
-			if g.hash == hi && g.length == t.length && bytes.Equal(rawArena[g.off:g.off+g.length], lex) {
+			if g.hash == hi && g.length == t.length && g.key == key && bytes.Equal(rawArena[g.off:g.off+g.length], lex) {
 				next[g.tail-1] = self
 				g.tail = self
 				break
@@ -298,17 +408,42 @@ func finalizeTSVector(dst *TSVector) {
 	}
 	dst.lexGroups = groups
 
-	slices.SortFunc(groups, func(a, b lexGroup) int {
-		if a.key != b.key {
-			if a.key < b.key {
-				return -1
-			}
-			return 1
+	// Reuse dead hash table slots as a 256-bucket MSB-radix index array so we
+	// sort 4-byte uint32 indices instead of swapping 32-byte lexGroup structs.
+	gLen := len(groups)
+	order := slots[:gLen]
+	if gLen <= 32 {
+		for i := range gLen {
+			order[i] = uint32(i)
 		}
-		return bytes.Compare(rawArena[a.off:a.off+a.length], rawArena[b.off:b.off+b.length])
-	})
+		sortLexGroupIndices(order, groups, rawArena)
+	} else {
+		var counts [256]uint32
+		for i := range gLen {
+			counts[byte(groups[i].key>>56)]++
+		}
+		var offs [256]uint32
+		var sum uint32
+		for b := range 256 {
+			offs[b] = sum
+			sum += counts[b]
+		}
+		cur := offs
+		for i := range gLen {
+			b := byte(groups[i].key >> 56)
+			order[cur[b]] = uint32(i)
+			cur[b]++
+		}
+		for b := range 256 {
+			c := counts[b]
+			if c > 1 {
+				s := offs[b]
+				sortLexGroupIndices(order[s:s+c], groups, rawArena)
+			}
+		}
+	}
 
-	for gi := range groups {
+	for _, gi := range order {
 		g := &groups[gi]
 		arenaOff := uint32(len(dst.Arena))
 		dst.Arena = append(dst.Arena, rawArena[g.off:g.off+g.length]...)
@@ -351,6 +486,39 @@ func finalizeTSVector(dst *TSVector) {
 			PosLen:   uint32(kept),
 		})
 	}
+}
+
+func lexGroupLess(a, b *lexGroup, rawArena []byte) bool {
+	if a.key != b.key {
+		return a.key < b.key
+	}
+	return bytes.Compare(rawArena[a.off:a.off+a.length], rawArena[b.off:b.off+b.length]) < 0
+}
+
+func sortLexGroupIndices(order []uint32, groups []lexGroup, rawArena []byte) {
+	if len(order) <= 24 {
+		for i := 1; i < len(order); i++ {
+			cur := order[i]
+			cg := &groups[cur]
+			j := i - 1
+			for j >= 0 && lexGroupLess(cg, &groups[order[j]], rawArena) {
+				order[j+1] = order[j]
+				j--
+			}
+			order[j+1] = cur
+		}
+		return
+	}
+	slices.SortFunc(order, func(ai, bi uint32) int {
+		a, b := &groups[ai], &groups[bi]
+		if a.key != b.key {
+			if a.key < b.key {
+				return -1
+			}
+			return 1
+		}
+		return bytes.Compare(rawArena[a.off:a.off+a.length], rawArena[b.off:b.off+b.length])
+	})
 }
 
 // --- TSVector Operations (SetWeight, Concat, Strip, Length, Lookup) ----------
