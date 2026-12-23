@@ -159,6 +159,11 @@ type ReduceScratch struct {
 	edgeMax       []uint32
 	bmScratch     bitmap.Scratch
 	codeBuf       []uint32
+	seenBits      []uint64 // dense seen-bitset for codes [0..65535]; cleared between edges
+	seenMinWord   int
+	seenMaxWord   int
+	seenActive    bool
+	highBuf       []uint32 // fallback buffer for codes >= 65536
 	order         []int
 	parentEdge    []int
 	parentNode    []int
@@ -206,6 +211,11 @@ func (sc *ReduceScratch) ensure(tree *JoinTree) {
 		} else {
 			sc.LiveRows[i] = sc.LiveRows[i][:words]
 		}
+	}
+	if cap(sc.seenBits) < 1024 {
+		sc.seenBits = make([]uint64, 1024)
+	} else {
+		sc.seenBits = sc.seenBits[:1024]
 	}
 	if cap(sc.edgeCodes) < e {
 		sc.edgeCodes = make([]bitmap.Bitmap, e)
@@ -415,12 +425,29 @@ func clearLeafBits(mask []uint64, start, end int) int {
 	return cleared
 }
 
+const reduceSeenBitCap = 1024 * 64 // 65,536 codes in 8 KiB (L1-resident)
+
+func (sc *ReduceScratch) clearSeenBits() {
+	if !sc.seenActive {
+		return
+	}
+	clear(sc.seenBits[sc.seenMinWord : sc.seenMaxWord+1])
+	sc.seenActive = false
+}
+
 func (sc *ReduceScratch) projectEdgeCodes(rel *JoinRelation, col int, mask []uint64, ei int) {
+	sc.clearSeenBits()
 	sc.codeBuf = sc.codeBuf[:0]
+	sc.highBuf = sc.highBuf[:0]
 	var presMask [4]uint64
 	presValid := true
+	usedSeen := false
+	minSeenWord := len(sc.seenBits)
+	maxSeenWord := 0
 	var minC, maxC uint32
 	first := true
+	anySeen := false
+	seen := sc.seenBits
 
 	for li := range rel.Leaves {
 		lf := &rel.Leaves[li]
@@ -432,6 +459,43 @@ func (sc *ReduceScratch) projectEdgeCodes(rel *JoinRelation, col int, mask []uin
 		for r < lf.RowEnd {
 			wi := r >> 6
 			w := mask[wi]
+			if w == ^uint64(0) && (r&63) == 0 && r+64 <= lf.RowEnd {
+				chunk := codes[r-lf.RowStart : r-lf.RowStart+64]
+				for _, code := range chunk {
+					anySeen = true
+					if first {
+						minC, maxC = code, code
+						first = false
+					} else {
+						if code < minC {
+							minC = code
+						}
+						if code > maxC {
+							maxC = code
+						}
+					}
+					if code < 256 {
+						presMask[code>>6] |= uint64(1) << uint(code&63)
+					} else {
+						presValid = false
+						if code < reduceSeenBitCap {
+							sw := int(code >> 6)
+							seen[sw] |= uint64(1) << uint(code&63)
+							usedSeen = true
+							if sw < minSeenWord {
+								minSeenWord = sw
+							}
+							if sw > maxSeenWord {
+								maxSeenWord = sw
+							}
+						} else {
+							sc.highBuf = append(sc.highBuf, code)
+						}
+					}
+				}
+				r += 64
+				continue
+			}
 			shift := uint(r & 63)
 			w >>= shift
 			if w == 0 {
@@ -445,7 +509,7 @@ func (sc *ReduceScratch) projectEdgeCodes(rel *JoinRelation, col int, mask []uin
 					break
 				}
 				code := codes[row-lf.RowStart]
-				sc.codeBuf = append(sc.codeBuf, code)
+				anySeen = true
 				if first {
 					minC, maxC = code, code
 					first = false
@@ -461,6 +525,19 @@ func (sc *ReduceScratch) projectEdgeCodes(rel *JoinRelation, col int, mask []uin
 					presMask[code>>6] |= uint64(1) << uint(code&63)
 				} else {
 					presValid = false
+					if code < reduceSeenBitCap {
+						sw := int(code >> 6)
+						seen[sw] |= uint64(1) << uint(code&63)
+						usedSeen = true
+						if sw < minSeenWord {
+							minSeenWord = sw
+						}
+						if sw > maxSeenWord {
+							maxSeenWord = sw
+						}
+					} else {
+						sc.highBuf = append(sc.highBuf, code)
+					}
 				}
 				w &= w - 1
 			}
@@ -468,7 +545,7 @@ func (sc *ReduceScratch) projectEdgeCodes(rel *JoinRelation, col int, mask []uin
 		}
 	}
 
-	if len(sc.codeBuf) == 0 {
+	if !anySeen {
 		sc.bmScratch.RunBuf = sc.edgeCodes[ei].SetSorted(nil, sc.bmScratch.RunBuf)
 		sc.edgeMask[ei] = [4]uint64{}
 		sc.edgeMaskValid[ei] = true
@@ -476,15 +553,46 @@ func (sc *ReduceScratch) projectEdgeCodes(rel *JoinRelation, col int, mask []uin
 		sc.edgeMax[ei] = 0
 		return
 	}
-	slices.Sort(sc.codeBuf)
-	n := 1
-	for i := 1; i < len(sc.codeBuf); i++ {
-		if sc.codeBuf[i] != sc.codeBuf[n-1] {
-			sc.codeBuf[n] = sc.codeBuf[i]
-			n++
+
+	// Drain presMask[0..3] in strictly ascending order (already sorted & deduplicated).
+	for wi := range 4 {
+		w := presMask[wi]
+		base := uint32(wi << 6)
+		for w != 0 {
+			sc.codeBuf = append(sc.codeBuf, base+uint32(bits.TrailingZeros64(w)))
+			w &= w - 1
 		}
 	}
-	sc.bmScratch.RunBuf = sc.edgeCodes[ei].SetSorted(sc.codeBuf[:n], sc.bmScratch.RunBuf)
+	// Keep seenBits[minSeenWord..maxSeenWord] populated for O(1) L1 bit tests
+	// in the immediately following filterRelationByEdge call.
+	if usedSeen {
+		for wi := minSeenWord; wi <= maxSeenWord; wi++ {
+			w := seen[wi]
+			if w == 0 {
+				continue
+			}
+			base := uint32(wi << 6)
+			for w != 0 {
+				sc.codeBuf = append(sc.codeBuf, base+uint32(bits.TrailingZeros64(w)))
+				w &= w - 1
+			}
+		}
+		sc.seenMinWord = minSeenWord
+		sc.seenMaxWord = maxSeenWord
+		sc.seenActive = true
+	}
+	// Rare sparse codes >= 65,536: sort/dedup only highBuf and append (all > 65,535).
+	if len(sc.highBuf) > 0 {
+		slices.Sort(sc.highBuf)
+		sc.codeBuf = append(sc.codeBuf, sc.highBuf[0])
+		for i := 1; i < len(sc.highBuf); i++ {
+			if sc.highBuf[i] != sc.highBuf[i-1] {
+				sc.codeBuf = append(sc.codeBuf, sc.highBuf[i])
+			}
+		}
+	}
+
+	sc.bmScratch.RunBuf = sc.edgeCodes[ei].SetSorted(sc.codeBuf, sc.bmScratch.RunBuf)
 	sc.edgeMask[ei] = presMask
 	sc.edgeMaskValid[ei] = presValid
 	sc.edgeMin[ei] = minC
@@ -540,10 +648,35 @@ func (sc *ReduceScratch) filterRelationByEdge(relIdx int, rel *JoinRelation, col
 		}
 		st.LeavesScanned++
 		codes := lf.Codes[col]
+		seen := sc.seenBits
+		contains := func(code uint32) bool {
+			if code < 256 {
+				return pMask[code>>6]&(uint64(1)<<uint(code&63)) != 0
+			}
+			if code < reduceSeenBitCap {
+				return seen[code>>6]&(uint64(1)<<uint(code&63)) != 0
+			}
+			return active.Contains(code)
+		}
 		r := lf.RowStart
 		for r < lf.RowEnd {
 			wi := r >> 6
 			origW := mask[wi]
+			if origW == ^uint64(0) && (r&63) == 0 && r+64 <= lf.RowEnd {
+				chunk := codes[r-lf.RowStart : r-lf.RowStart+64]
+				var kill uint64
+				for j, code := range chunk {
+					if !contains(code) {
+						kill |= uint64(1) << uint(j)
+					}
+				}
+				if kill != 0 {
+					mask[wi] &^= kill
+					sc.LiveCount[relIdx] -= bits.OnesCount64(kill)
+				}
+				r += 64
+				continue
+			}
 			w := origW >> uint(r&63)
 			if w == 0 {
 				r = (wi + 1) << 6
@@ -555,7 +688,7 @@ func (sc *ReduceScratch) filterRelationByEdge(relIdx int, rel *JoinRelation, col
 				if row >= lf.RowEnd {
 					break
 				}
-				if !active.Contains(codes[row-lf.RowStart]) {
+				if !contains(codes[row-lf.RowStart]) {
 					mask[wi] &^= uint64(1) << uint(row&63)
 					sc.LiveCount[relIdx]--
 				}
