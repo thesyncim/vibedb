@@ -204,7 +204,9 @@ func TestFileBSIQueryParityAndStaleness(t *testing.T) {
 }
 
 func TestFileBSIQueryZeroAllocs(t *testing.T) {
-	const rows = 8192
+	// 12,288 rows puts VRP1 bit-slices above vrpMaxArr (4,096) into zero-copy
+	// RoaringBitmap mode so all three BSI query shapes stay on the BSI lane.
+	const rows = 12288
 	_, snap, storeID := buildFileBSITestTable(t, rows)
 	bundle, err := BuildFileBSIBundle(snap, []string{"/price"}, []string{"/country", "/plan", "/endpoint"}, 128)
 	if err != nil {
