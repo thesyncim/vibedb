@@ -429,10 +429,18 @@ func (n *Node) ProposeClockTick() (hlc.Timestamp, error) {
 		return hlc.Timestamp{}, err
 	}
 	stamp, encoded := n.stampNext()
-	var buf [MaxEntryStampBytes]byte
-	framed := AppendEntryStamp(buf[:0], encoded)
-	// The core retains proposed data, so it must own its copy.
-	err := n.raw.Propose(append([]byte(nil), framed...))
+	var framed []byte
+	var err error
+	if n.raw.RaftState() == raft.StateLeader {
+		framed = AppendEntryStamp(n.proposeBuf[:0], encoded)
+		// Leader appendEntry synchronously copies proposed bytes before returning.
+		err = n.raw.Propose(framed)
+	} else {
+		var buf [MaxEntryStampBytes]byte
+		framed = AppendEntryStamp(buf[:0], encoded)
+		// Non-leader forwarding can retain the slice until Ready/Advance.
+		err = n.raw.Propose(append([]byte(nil), framed...))
+	}
 	n.observeCommitAdvancement()
 	if err != nil {
 		return hlc.Timestamp{}, err
