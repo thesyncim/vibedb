@@ -628,6 +628,13 @@ func (s *stmt) matchVRS1Query(t *table, schema *durable.TypedTupleSchema, pkCol 
 		plan.orderKind = orderKind
 		plan.orderDesc = term.Desc
 		plan.orderNullsFirst = (term.Desc && term.Nulls != sqlast.WindowNullsLast) || (!term.Desc && term.Nulls == sqlast.WindowNullsFirst)
+		if len(preds) == 1 && !plan.hasLimit && pkCol >= 0 && orderCol == pkCol &&
+			preds[0].col == pkCol && !preds[0].negated && preds[0].exprKind == sqlast.ExprBetween {
+			plan.shape = vrs1ShapeRangePK
+			plan.pkOp1 = preds[0].val1
+			plan.pkOp2 = preds[0].val2
+			return plan, true
+		}
 		plan.shape = vrs1ShapeOrderLimit
 		return plan, true
 	}
@@ -1489,6 +1496,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		}
 		r := vrs1RowsPool.Get().(*vrs1Rows)
 		r.reset(c, s, idx, plan, lo, hi)
+		r.reverseSeq = plan.hasOrder && plan.orderDesc
 		if lo < hi {
 			if vc.ensureFactCache(idx) == nil {
 				r.cachedCols = vc.projCols
