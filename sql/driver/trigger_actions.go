@@ -459,15 +459,6 @@ func fireAfterTriggers(m *tableMeta, doc []byte, update bool, emit triggerEmitte
 // hooks in addition to the generic constraint checker.
 func (c *ClusterTableConstraints) HasRowActions() bool { return c != nil && hasTriggerActions(c.meta) }
 
-// BeforeRow applies ordered BEFORE programs. ValidateCheck must follow on
-// the returned row before staging it in the transaction.
-func (c *ClusterTableConstraints) BeforeRow(doc []byte, event ast.TriggerEvent, maxBytes int) ([]byte, error) {
-	if c == nil {
-		return doc, nil
-	}
-	return c.BeforeImages(doc, nil, event, maxBytes)
-}
-
 // AfterRow runs after staging. Emit must execute synchronously in the
 // caller's transaction and must not retain or modify the statement or args.
 func (c *ClusterTableConstraints) AfterRow(doc []byte, event ast.TriggerEvent, emit triggerEmitter) error {

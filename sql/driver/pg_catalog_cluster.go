@@ -33,28 +33,6 @@ func IsVirtualPGCatalogTable(name string) bool {
 	return isVirtualCatalogTable(name)
 }
 
-// BuildVirtualPGCatalogDB constructs an ephemeral in-memory store.Database
-// populated with the requested virtual catalog tables derived from the
-// caller's catalog metadata (tables and views). Both embedded and distributed
-// cluster endpoints share the exact same pg_catalog and information_schema
-// layout and OID rules.
-func BuildVirtualPGCatalogDB(tables []TableInfo, views []ViewInfo, depNames []string) (*store.Database, error) {
-	return BuildVirtualPGCatalogDBWithSequences(tables, views, nil, depNames)
-}
-
-// BuildVirtualPGCatalogDBWithSequences constructs an ephemeral in-memory
-// store.Database populated with the requested virtual pg_catalog and
-// information_schema tables derived from tables, views, and cluster
-// sequences.
-func BuildVirtualPGCatalogDBWithSequences(
-	tables []TableInfo,
-	views []ViewInfo,
-	sequences []SequenceInfo,
-	depNames []string,
-) (*store.Database, error) {
-	return BuildVirtualPGCatalogDBWithCatalog(tables, views, sequences, nil, depNames)
-}
-
 func isInfoSchemaSequencesTable(name string) bool {
 	return strings.EqualFold(name, "information_schema.sequences") ||
 		strings.EqualFold(name, "pg_catalog.information_schema_sequences")
@@ -62,54 +40,6 @@ func isInfoSchemaSequencesTable(name string) bool {
 
 func populateInfoSchemaSequences(col *store.Table, snap *pgCatalogSnapshot, _ []SequenceInfo) error {
 	return populateInfoSchemaSequencesFromSnap(col, snap)
-}
-
-// BuildVirtualPGCatalogWithFuncs builds both the ephemeral in-memory virtual
-// catalog database (tables, views, sequences, and roles) and a matching
-// CatalogFuncProvider from a single snapshot.
-func BuildVirtualPGCatalogWithFuncs(
-	tables []TableInfo,
-	views []ViewInfo,
-	sequences []SequenceInfo,
-	roles []RoleInfo,
-	depNames []string,
-	dbName string,
-	user string,
-) (*store.Database, query.CatalogFuncProvider, error) {
-	snap := snapshotPGCatalogFromInfoWithSequences(tables, views, sequences)
-	if dbName != "" {
-		snap.dbName = dbName
-	}
-	if len(roles) != 0 {
-		sortedRoles := slices.Clone(roles)
-		slices.SortFunc(sortedRoles, func(a, b RoleInfo) int { return strings.Compare(a.Name, b.Name) })
-		for i := range sortedRoles {
-			if sortedRoles[i].OID == 0 {
-				sortedRoles[i].OID = snap.oids.oidFor("role:" + sortedRoles[i].Name)
-			}
-		}
-		snap.roles = sortedRoles
-	}
-	var db store.Database
-	seen := make(map[string]struct{}, len(depNames))
-	for _, depName := range depNames {
-		if _, dup := seen[depName]; dup {
-			continue
-		}
-		seen[depName] = struct{}{}
-		canonical := canonicalVirtualCatalogTable(depName)
-		if canonical == "" {
-			continue
-		}
-		col, err := db.CreateTable(depName, store.Options{})
-		if err != nil {
-			return nil, nil, err
-		}
-		if err := populateVirtualCatalogTable(col, canonical, snap); err != nil {
-			return nil, nil, err
-		}
-	}
-	return &db, newPGCatalogFuncProvider(snap, snap.catalogName(), user), nil
 }
 
 // ApplyVirtualPGCatalogOutputSchema marks text/name output columns projected

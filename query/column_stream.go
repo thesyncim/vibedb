@@ -744,10 +744,6 @@ func (b *leafQueryBuilder) collectAnd(cp *compiledPredicate) bool {
 	return true
 }
 
-func (c *columnStream) compileLeafQuery(p *plan, dst *storeio.LeafQuery) bool {
-	return c.compileLeafQueryForStmt(nil, p, nil, dst)
-}
-
 func (c *columnStream) compileLeafQueryForStmt(s *Statement, p *plan, args []any, dst *storeio.LeafQuery) bool {
 	if p == nil {
 		return false

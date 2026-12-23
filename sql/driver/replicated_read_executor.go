@@ -46,21 +46,6 @@ var (
 	)
 )
 
-// ReplicatedReadReuseSource is the optional source interface used by the
-// shard SQL adapter. A source may omit it and retain the original read path.
-// The lease deliberately exposes query operations rather than its underlying
-// Prepared or Session, so a caller cannot retain a cached object after release.
-type ReplicatedReadReuseSource interface {
-	AcquireReplicatedDataRead(
-		context.Context, *replicatedstate.DataReadCut, string, []ParamType,
-		bool, query.ExecOptions,
-	) (*ReplicatedReadLease, error)
-	AcquireReplicatedPointRead(
-		context.Context, replication.RelationID, []byte, bool, []byte, [][]byte,
-		string, []ParamType, bool, query.ExecOptions,
-	) (*ReplicatedReadLease, error)
-}
-
 // ReplicatedReadLease owns one exclusive execution slot. Query methods are
 // valid until Release, Abort, or Close. Callers should pass the execution error
 // to Finish so a failed or panicking execution retires the slot.

@@ -131,7 +131,6 @@ func (c spoolCell) kind() scalarKind { return scalarKind(c.flags & spoolKindMask
 func (c spoolCell) isInt() bool      { return c.flags&spoolFlagIsInt != 0 }
 func (c spoolCell) bval() bool       { return c.flags&spoolFlagBoolTrue != 0 }
 func (c spoolCell) hasRaw() bool     { return c.flags&spoolFlagHasRaw != 0 }
-func (c spoolCell) isExternal() bool { return c.flags&spoolFlagExternal != 0 }
 
 func spoolMissingCell() spoolCell {
 	return spoolCell{flags: uint8(kindNull), slabID: spoolSlabNone, ival: -1}
@@ -1050,13 +1049,6 @@ func (s *relationSpool) reserveInitialSlab(hint int) {
 		s.dataCap += hint - oldCap
 		s.activeSlab = 0
 	}
-}
-
-// allocGrow reserves need contiguous bytes in an immutable arena slab without
-// ever reallocating or moving previously filled slabs.
-func (s *relationSpool) allocGrow(need int, frame *statementFrame) []byte {
-	_, _, dst := s.allocGrowHintSpan(need, 0, frameRemaining(frame))
-	return dst
 }
 
 func (s *relationSpool) allocGrowHint(need, initialHint int, maxBudgetExtra int64) []byte {

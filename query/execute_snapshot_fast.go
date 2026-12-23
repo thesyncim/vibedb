@@ -55,14 +55,6 @@ func (p *plan) runDirectSnapshotAggregate(dst *Result, snapshot store.Snapshot, 
 	return true, nil
 }
 
-// runDirectSnapshotIndexedCount answers COUNT(*) from exact index masks when
-// the complete predicate is indexable. It deliberately asks for collision-
-// rechecked masks: unlike the generic executor there is no later JSON
-// predicate pass to remove candidate false positives.
-func (p *plan) runDirectSnapshotIndexedCount(dst *Result, snapshot store.Snapshot, w *Workspace) (bool, error) {
-	return p.runDirectSnapshotIndexedCountWithStats(dst, snapshot, w, planner.TableStatistic{})
-}
-
 func (p *plan) runDirectSnapshotIndexedCountWithStats(dst *Result, snapshot store.Snapshot, w *Workspace, tableStats planner.TableStatistic) (bool, error) {
 	if err := w.checkCanceled(); err != nil {
 		return true, err

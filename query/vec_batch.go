@@ -124,24 +124,6 @@ func (s *VecSelection) PopCount() int {
 	return c
 }
 
-// MaterializeIdx expands Mask into dense row indices in Idx and returns the count.
-func (s *VecSelection) MaterializeIdx() int {
-	k := 0
-	for w := 0; w < VecMaskWords; w++ {
-		word := s.Mask[w]
-		base := uint16(w << 6)
-		for word != 0 {
-			tz := bits.TrailingZeros64(word)
-			s.Idx[k] = base + uint16(tz)
-			k++
-			word &= word - 1
-		}
-	}
-	s.Count = k
-	s.HasIdx = true
-	return k
-}
-
 // VecInt64Col is a strictly pointer-free 1,024-row int64 column vector.
 type VecInt64Col struct {
 	Vals  [VecBatchSize]int64

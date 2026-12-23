@@ -1133,25 +1133,6 @@ func (d *DMLStatement) HasUpdateExpressions() bool {
 	return d != nil && d.kind == DMLUpdate && d.assignmentExpressions != nil
 }
 
-// UpdateExpressionCount reports how many computed assignments are emitted by
-// EvaluateUpdateExpressions. Direct assignments are not included.
-func (d *DMLStatement) UpdateExpressionCount() int {
-	if d == nil || d.kind != DMLUpdate || d.assignmentExpressions == nil {
-		return 0
-	}
-	return len(d.assignmentExpressions.columns)
-}
-
-// FirstUpdateExpressionPosition returns the authored byte position of the first
-// computed SET right-hand side, or -1 when UPDATE has none. Distributed lanes
-// use it for positioned fail-closed diagnostics.
-func (d *DMLStatement) FirstUpdateExpressionPosition() int {
-	if d == nil || d.kind != DMLUpdate || d.assignmentExpressions == nil {
-		return -1
-	}
-	return d.assignmentExpressions.firstPos
-}
-
 // ValidateUpdateExpressionBindings binds the computed assignment projection
 // without reading a row. Writers call it before row selection so parameter
 // count, type, cast, and lowering failures do not depend on whether WHERE

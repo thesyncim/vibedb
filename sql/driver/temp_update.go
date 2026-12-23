@@ -12,12 +12,6 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-// memoryTriggerRow is one row an INSERT wrote, with the event that wrote it.
-// An upsert's updated row carries its OLD image.
-type memoryTriggerRow struct {
-	doc, old []byte
-}
-
 func (c *conn) execUpdateTemp(
 	ctx context.Context,
 	s *stmt,

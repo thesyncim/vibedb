@@ -2671,19 +2671,6 @@ func (s *Session) TempTableDocs(name string) ([][]byte, bool) {
 	return out, true
 }
 
-// TempTableInfo returns catalog introspection metadata for one session
-// temporary table.
-func (s *Session) TempTableInfo(name string) (TableInfo, bool) {
-	if s == nil || s.conn == nil || s.conn.temps == nil {
-		return TableInfo{}, false
-	}
-	tbl, bare, _ := s.conn.temps.lookup(name)
-	if tbl == nil {
-		return TableInfo{}, false
-	}
-	return tableInfoFromMeta(bare, tbl.meta), true
-}
-
 // HasTempIndex reports whether an index belongs to a session temporary table.
 func (s *Session) HasTempIndex(indexName, tableName string) bool {
 	if s == nil || s.conn == nil {

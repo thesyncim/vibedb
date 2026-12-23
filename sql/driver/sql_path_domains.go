@@ -281,14 +281,6 @@ func ValidateSQLPathComparisonDomains(source string, statement *sqlast.SelectStm
 	})
 }
 
-func (c *conn) declaredTimestampColumnKind(collection, pointer string) sqlast.TimestampTypeKind {
-	field := c.declaredSchemaField(collection, pointer)
-	if field == nil {
-		return sqlast.TimestampTypeNone
-	}
-	return sqlast.ClassifyTimestampSQLType(field.SQLType)
-}
-
 // declaredColumnSQLType is the static SQL type of a declared column, for
 // catalog-aware type binding. SMALLINT, INTEGER and BIGINT (and their
 // SERIAL forms) are int2, int4 and int8, recorded in the column's SQLType;

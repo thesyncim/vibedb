@@ -61,13 +61,6 @@ func (s *Session) WithGraphRows(ctx context.Context, name string, fn func(*Graph
 // NodeCount counts vertices, including isolated vertices.
 func (r *GraphRows) NodeCount() uint32 { return r.walk.count }
 
-// AppendNeighbors appends one directed adjacency row. Parallel edges repeat
-// their target. A missing vertex returns ErrGraphVertex so a dense export
-// cannot silently turn a gap in the ID space into an isolated vertex.
-func (r *GraphRows) AppendNeighbors(dst []uint32, id uint32, incoming bool) ([]uint32, error) {
-	return r.neighbors(dst, id, incoming, nil)
-}
-
 // VisitNeighborBatches streams one adjacency row through caller storage.
 // Each batch is valid only during visit. An error can follow earlier batches.
 // The visitor must not reenter the session or retain the slice.
