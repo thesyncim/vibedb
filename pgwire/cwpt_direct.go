@@ -10,32 +10,87 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
+// cwptEmitOp resolves (RawStreamKind, StructuralKind, wireOp) once per column
+// per batch so the per-row loop executes a single flat switch.
+type cwptEmitOp uint8
+
+const (
+	cwptOpAbsent cwptEmitOp = iota
+	cwptOpIntText
+	cwptOpInt8Bin
+	cwptOpInt4Bin
+	cwptOpInt2Bin
+	cwptOpIntJSONBBin
+	cwptOpIntFloat8Text
+	cwptOpIntFloat8Bin
+	cwptOpIntNumericBin
+	cwptOpDictWire // pre-framed 4-byte BE length + exact bytes (null = -1)
+	cwptOpDictSlow
+	cwptOpTSMicrosBin  // pre-unpacked PG epoch µs -> appendFixed8
+	cwptOpTSMicrosText // pre-unpacked UTC µs -> digitPairs table
+	cwptOpTSMicrosTZText
+	cwptOpTSRowSlow
+	cwptOpUUIDBin // direct 16-byte raw copy
+	cwptOpUUIDText
+	cwptOpUUIDJSON
+	cwptOpUUIDJSONBBin
+	cwptOpIPv4Text
+	cwptOpIPv4JSON
+	cwptOpIPv4JSONBBin
+	cwptOpFSSTText // pre-decoded sequential FSST batch
+	cwptOpFSSTJSON
+	cwptOpFSSTJSONBBin
+	cwptOpALPNumericBinFast // pre-unpacked int64 mantissa -> base-10000 int16
+	cwptOpALPNumericTextFast
+	cwptOpALPJSONFast
+	cwptOpALPJSONBBinFast
+	cwptOpALPSlow
+	cwptOpStructDirectText
+	cwptOpStructDirectJSON
+	cwptOpStructDirectJSONBBin
+)
+
+type cwptSpan struct {
+	start uint32
+	end   uint32
+}
+
 // cwptColPlan holds per-column decoded scratch reused across CWPT frames so
 // warm CWPTDataRowWriter calls perform zero heap allocations.
 type cwptColPlan struct {
-	op       wireOp
-	raw      *storeio.RawStreamView
-	st       *storeio.StructuralColumn
-	maskMode storeio.RawColMaskMode
-	mask     []byte
-	ints     []int64
-	entries  [][]byte
-	dictText [][]byte
-	dictNull []bool
-	dictBuf  []byte
-	denseIdx int
-	lastRow  int
-	lastRank int
+	emit       cwptEmitOp
+	op         wireOp
+	raw        *storeio.RawStreamView
+	st         *storeio.StructuralColumn
+	maskMode   storeio.RawColMaskMode
+	mask       []byte
+	ints       []int64
+	alpScale   uint8
+	entries    [][]byte
+	dictText   [][]byte
+	dictNull   []bool
+	dictBuf    []byte
+	dictWire   []byte
+	dictSpans  []cwptSpan
+	fsstBuf    []byte
+	fsstEnds   []uint32
+	denseIdx   int
+	lastRow    int
+	lastRank   int
+	structSlow bool
 }
 
 func (p *cwptColPlan) reset() {
+	p.emit = cwptOpAbsent
 	p.raw = nil
 	p.st = nil
 	p.maskMode = storeio.RawColAllPresent
 	p.mask = nil
+	p.alpScale = 0
 	p.denseIdx = 0
 	p.lastRow = -1
 	p.lastRank = 0
+	p.structSlow = false
 }
 
 // CWPTDataRowWriter streams validated CWPT passthrough wire frames (single-shape,
@@ -47,11 +102,9 @@ type CWPTDataRowWriter struct {
 	MaxRows  int
 	MaxBytes int
 
-	dec      colwire.PassthroughDecoder
-	plans    []cwptColPlan
-	multi    [][]cwptColPlan
-	oids     []int32
-	tmpBytes []byte
+	dec   colwire.PassthroughDecoder
+	plans []cwptColPlan
+	multi [][]cwptColPlan
 }
 
 // Release drops borrowed references into the last CWPT buffer while preserving
@@ -145,6 +198,8 @@ func (w *CWPTDataRowWriter) AppendFrame(
 	if err := w.preparePlans(&w.plans, -1, dec, oids, formats); err != nil {
 		return dst, err
 	}
+	// Pre-grow once per batch to avoid per-cell growth checks on warm buffers.
+	dst = slices.Grow(dst, rows*(7+ncols*16))
 	if keep != nil {
 		for _, r := range keep {
 			row := int(r)
@@ -185,7 +240,6 @@ func (w *CWPTDataRowWriter) appendMultiShape(
 			return dst, err
 		}
 	}
-	// Track each shape's current row ordinal directly as we walk in key order.
 	var shapeNextBuf [64]int
 	var shapeNext []int
 	if sc <= len(shapeNextBuf) {
@@ -193,8 +247,9 @@ func (w *CWPTDataRowWriter) appendMultiShape(
 	} else {
 		shapeNext = make([]int, sc)
 	}
+	rows := dec.Rows()
+	dst = slices.Grow(dst, rows*(7+len(oids)*16))
 	if keep != nil {
-		rows := dec.Rows()
 		pos := 0
 		for row := range rows {
 			s := dec.RowShape(row)
@@ -217,7 +272,6 @@ func (w *CWPTDataRowWriter) appendMultiShape(
 		}
 		return dst, nil
 	}
-	rows := dec.Rows()
 	for row := range rows {
 		s := dec.RowShape(row)
 		sr := shapeNext[s]
@@ -266,6 +320,7 @@ func (w *CWPTDataRowWriter) preparePlans(
 		p.maskMode = mode
 		p.mask = mask
 		if mode == storeio.RawColAbsent {
+			p.emit = cwptOpAbsent
 			continue
 		}
 		switch raw.Kind() {
@@ -276,6 +331,26 @@ func (w *CWPTDataRowWriter) preparePlans(
 				return colwire.ErrCorrupt
 			}
 			p.ints = ints
+			switch p.op {
+			case opInt8, opInt4, opInt2, opJSON, opNumeric:
+				p.emit = cwptOpIntText
+			case opInt8Binary:
+				p.emit = cwptOpInt8Bin
+			case opInt4Binary:
+				p.emit = cwptOpInt4Bin
+			case opInt2Binary:
+				p.emit = cwptOpInt2Bin
+			case opJSONBBinary:
+				p.emit = cwptOpIntJSONBBin
+			case opFloat8:
+				p.emit = cwptOpIntFloat8Text
+			case opFloat8Binary:
+				p.emit = cwptOpIntFloat8Bin
+			case opNumericBinary:
+				p.emit = cwptOpIntNumericBin
+			default:
+				return cellTypeMismatch()
+			}
 		case storeio.RawStreamDictionary:
 			entries, err := raw.DecodeDictionaryEntries(p.entries)
 			if err != nil {
@@ -295,6 +370,9 @@ func (w *CWPTDataRowWriter) preparePlans(
 			if p.st == nil {
 				return colwire.ErrCorrupt
 			}
+			if err := p.prepareStructural(raw); err != nil {
+				return err
+			}
 		default:
 			return colwire.ErrCorrupt
 		}
@@ -305,10 +383,108 @@ func (w *CWPTDataRowWriter) preparePlans(
 func (p *cwptColPlan) prepareDict(entries [][]byte) error {
 	n := len(entries)
 	p.dictNull = slices.Grow(p.dictNull[:0], n)[:n]
-	if p.op == opString || p.op == opBytea || p.op == opByteaBinary ||
-		p.op == opTimestamp || p.op == opTimestampTZ || p.op == opTimestampBinary ||
-		p.op == opTimestampTZBinary || p.op == opDateBinary || p.op == opTimeBinary ||
-		p.op == opTimeTZBinary || p.op == opIntervalBinary || p.op == opUUIDBinary {
+	switch p.op {
+	case opJSON:
+		p.dictWire = p.dictWire[:0]
+		p.dictSpans = slices.Grow(p.dictSpans[:0], n)[:n]
+		for i, e := range entries {
+			if isJSONNullBytes(e) {
+				p.dictNull[i] = true
+				p.dictSpans[i] = cwptSpan{0, 0}
+				continue
+			}
+			p.dictNull[i] = false
+			start := len(p.dictWire)
+			p.dictWire = appendUint32(p.dictWire, uint32(len(e)))
+			p.dictWire = append(p.dictWire, e...)
+			p.dictSpans[i] = cwptSpan{uint32(start), uint32(len(p.dictWire))}
+		}
+		p.emit = cwptOpDictWire
+		return nil
+	case opJSONBBinary:
+		p.dictWire = p.dictWire[:0]
+		p.dictSpans = slices.Grow(p.dictSpans[:0], n)[:n]
+		for i, e := range entries {
+			if isJSONNullBytes(e) {
+				p.dictNull[i] = true
+				p.dictSpans[i] = cwptSpan{0, 0}
+				continue
+			}
+			p.dictNull[i] = false
+			start := len(p.dictWire)
+			p.dictWire = appendUint32(p.dictWire, uint32(1+len(e)))
+			p.dictWire = append(p.dictWire, 1)
+			p.dictWire = append(p.dictWire, e...)
+			p.dictSpans[i] = cwptSpan{uint32(start), uint32(len(p.dictWire))}
+		}
+		p.emit = cwptOpDictWire
+		return nil
+	case opString:
+		p.dictWire = p.dictWire[:0]
+		p.dictSpans = slices.Grow(p.dictSpans[:0], n)[:n]
+		p.dictBuf = p.dictBuf[:0]
+		for i, e := range entries {
+			if isJSONNullBytes(e) {
+				p.dictNull[i] = true
+				p.dictSpans[i] = cwptSpan{0, 0}
+				continue
+			}
+			p.dictNull[i] = false
+			var val []byte
+			if len(e) >= 2 && e[0] == '"' && e[len(e)-1] == '"' {
+				inner := e[1 : len(e)-1]
+				if bytesIndexByte(inner, '\\') < 0 {
+					val = inner
+				} else {
+					bs := len(p.dictBuf)
+					var ok bool
+					p.dictBuf, ok = appendUnescapedJSONString(p.dictBuf, inner)
+					if !ok {
+						return colwire.ErrCorrupt
+					}
+					val = p.dictBuf[bs:]
+				}
+			} else {
+				val = e
+			}
+			start := len(p.dictWire)
+			p.dictWire = appendUint32(p.dictWire, uint32(len(val)))
+			p.dictWire = append(p.dictWire, val...)
+			p.dictSpans[i] = cwptSpan{uint32(start), uint32(len(p.dictWire))}
+		}
+		p.emit = cwptOpDictWire
+		return nil
+	case opBool, opBoolBinary:
+		p.dictWire = p.dictWire[:0]
+		p.dictSpans = slices.Grow(p.dictSpans[:0], n)[:n]
+		for i, e := range entries {
+			if isJSONNullBytes(e) {
+				p.dictNull[i] = true
+				continue
+			}
+			p.dictNull[i] = false
+			start := len(p.dictWire)
+			switch {
+			case len(e) == 4 && string(e) == "true":
+				if p.op == opBoolBinary {
+					p.dictWire = append(p.dictWire, 0, 0, 0, 1, 1)
+				} else {
+					p.dictWire = append(p.dictWire, 0, 0, 0, 1, 't')
+				}
+			case len(e) == 5 && string(e) == "false":
+				if p.op == opBoolBinary {
+					p.dictWire = append(p.dictWire, 0, 0, 0, 1, 0)
+				} else {
+					p.dictWire = append(p.dictWire, 0, 0, 0, 1, 'f')
+				}
+			default:
+				return cellTypeMismatch()
+			}
+			p.dictSpans[i] = cwptSpan{uint32(start), uint32(len(p.dictWire))}
+		}
+		p.emit = cwptOpDictWire
+		return nil
+	default:
 		p.dictText = slices.Grow(p.dictText[:0], n)[:n]
 		p.dictBuf = p.dictBuf[:0]
 		for i, e := range entries {
@@ -329,24 +505,163 @@ func (p *cwptColPlan) prepareDict(entries [][]byte) error {
 					if !ok {
 						return colwire.ErrCorrupt
 					}
-					p.dictText[i] = p.dictBuf[start:len(p.dictBuf)]
+					p.dictText[i] = p.dictBuf[start:]
 				}
 			} else {
 				p.dictText[i] = e
 			}
 		}
+		p.emit = cwptOpDictSlow
 		return nil
 	}
-	for i, e := range entries {
-		p.dictNull[i] = isJSONNullBytes(e)
+}
+
+func (p *cwptColPlan) prepareStructural(raw *storeio.RawStreamView) error {
+	switch p.st.Kind() {
+	case storeio.StructuralALP:
+		if sc, ok, ints := raw.DecodeALPMantissas(p.ints); ok {
+			p.ints = ints
+			p.alpScale = sc
+			switch p.op {
+			case opNumericBinary:
+				p.emit = cwptOpALPNumericBinFast
+				return nil
+			case opNumeric:
+				p.emit = cwptOpALPNumericTextFast
+				return nil
+			case opJSON:
+				p.emit = cwptOpALPJSONFast
+				return nil
+			case opJSONBBinary:
+				p.emit = cwptOpALPJSONBBinFast
+				return nil
+			}
+		}
+		p.emit = cwptOpALPSlow
+		return nil
+
+	case storeio.StructuralTimestamp:
+		switch p.op {
+		case opTimestampBinary, opTimestampTZBinary:
+			if ints, _, ok := raw.DecodeTimestampMicros(p.ints, pgEpochUnix*1_000_000); ok {
+				p.ints = ints
+				p.emit = cwptOpTSMicrosBin
+				return nil
+			}
+			p.emit = cwptOpTSRowSlow
+			return nil
+		case opTimestamp, opTimestampTZ:
+			if ints, isUTC, ok := raw.DecodeTimestampMicros(p.ints, pgEpochUnix*1_000_000); ok && isUTC {
+				p.ints = ints
+				if p.op == opTimestampTZ {
+					p.emit = cwptOpTSMicrosTZText
+				} else {
+					p.emit = cwptOpTSMicrosText
+				}
+				return nil
+			}
+			p.emit = cwptOpTSRowSlow
+			return nil
+		case opString:
+			p.emit = cwptOpStructDirectText
+			return nil
+		case opJSON:
+			p.emit = cwptOpStructDirectJSON
+			return nil
+		case opJSONBBinary:
+			p.emit = cwptOpStructDirectJSONBBin
+			return nil
+		default:
+			return cellTypeMismatch()
+		}
+
+	case storeio.StructuralUUID:
+		switch p.op {
+		case opUUIDBinary:
+			p.emit = cwptOpUUIDBin
+			return nil
+		case opString:
+			p.emit = cwptOpUUIDText
+			return nil
+		case opJSON:
+			p.emit = cwptOpUUIDJSON
+			return nil
+		case opJSONBBinary:
+			p.emit = cwptOpUUIDJSONBBin
+			return nil
+		default:
+			return cellTypeMismatch()
+		}
+
+	case storeio.StructuralIP:
+		if _, isV4 := raw.IPv4Bytes(0); isV4 {
+			switch p.op {
+			case opString:
+				p.emit = cwptOpIPv4Text
+				return nil
+			case opJSON:
+				p.emit = cwptOpIPv4JSON
+				return nil
+			case opJSONBBinary:
+				p.emit = cwptOpIPv4JSONBBin
+				return nil
+			default:
+				return cellTypeMismatch()
+			}
+		}
+		switch p.op {
+		case opString:
+			p.emit = cwptOpStructDirectText
+			return nil
+		case opJSON:
+			p.emit = cwptOpStructDirectJSON
+			return nil
+		case opJSONBBinary:
+			p.emit = cwptOpStructDirectJSONBBin
+			return nil
+		default:
+			return cellTypeMismatch()
+		}
+
+	case storeio.StructuralFSST:
+		if buf, ends, ok := raw.DecodeFSSTAll(p.fsstBuf, p.fsstEnds); ok {
+			p.fsstBuf = buf
+			p.fsstEnds = ends
+			switch p.op {
+			case opString:
+				p.emit = cwptOpFSSTText
+				return nil
+			case opJSON:
+				p.emit = cwptOpFSSTJSON
+				return nil
+			case opJSONBBinary:
+				p.emit = cwptOpFSSTJSONBBin
+				return nil
+			default:
+				return cellTypeMismatch()
+			}
+		}
+		switch p.op {
+		case opString:
+			p.emit = cwptOpStructDirectText
+			return nil
+		case opJSON:
+			p.emit = cwptOpStructDirectJSON
+			return nil
+		case opJSONBBinary:
+			p.emit = cwptOpStructDirectJSONBBin
+			return nil
+		default:
+			return cellTypeMismatch()
+		}
+	default:
+		return colwire.ErrCorrupt
 	}
-	return nil
 }
 
 func (w *CWPTDataRowWriter) emitRow(dst []byte, plans []cwptColPlan, row int, random bool) ([]byte, error) {
 	rowStart := len(dst)
-	dst = append(dst, msgDataRow, 0, 0, 0, 0)
-	dst = binary.BigEndian.AppendUint16(dst, uint16(len(plans)))
+	dst = append(dst, msgDataRow, 0, 0, 0, 0, byte(len(plans)>>8), byte(len(plans)))
 	for c := range plans {
 		p := &plans[c]
 		if p.maskMode == storeio.RawColAbsent {
@@ -375,7 +690,7 @@ func (w *CWPTDataRowWriter) emitRow(dst []byte, plans []cwptColPlan, row int, ra
 			}
 		}
 		var err error
-		if dst, err = w.emitCell(dst, p, dense); err != nil {
+		if dst, err = emitPlanCell(dst, p, dense); err != nil {
 			return dst[:rowStart], err
 		}
 	}
@@ -387,149 +702,157 @@ func (w *CWPTDataRowWriter) emitRow(dst []byte, plans []cwptColPlan, row int, ra
 	return dst, nil
 }
 
-func (w *CWPTDataRowWriter) emitCell(dst []byte, p *cwptColPlan, row int) ([]byte, error) {
-	switch p.raw.Kind() {
-	case storeio.RawStreamFOR, storeio.RawStreamDelta, storeio.RawStreamDeltaPack,
-		storeio.RawStreamPrefixInt, storeio.RawStreamRankAffine:
-		return emitIntCell(dst, p.ints[row], p.op)
-	case storeio.RawStreamDictionary:
+func emitPlanCell(dst []byte, p *cwptColPlan, row int) ([]byte, error) {
+	switch p.emit {
+	case cwptOpAbsent:
+		return append(dst, 0xff, 0xff, 0xff, 0xff), nil
+
+	case cwptOpDictWire:
 		code := int(p.ints[row])
-		if code < 0 || code >= len(p.entries) {
+		if code < 0 || code >= len(p.dictNull) {
 			return dst, colwire.ErrCorrupt
 		}
 		if p.dictNull[code] {
 			return append(dst, 0xff, 0xff, 0xff, 0xff), nil
 		}
-		return emitDictCell(dst, p.entries[code], p.dictText, code, p.op)
-	case storeio.RawStreamStructural:
-		return w.emitStructuralCell(dst, p.st, row, p.op)
-	default:
-		return dst, colwire.ErrCorrupt
-	}
-}
+		sp := p.dictSpans[code]
+		return append(dst, p.dictWire[sp.start:sp.end]...), nil
 
-func emitIntCell(dst []byte, v int64, op wireOp) ([]byte, error) {
-	switch op {
-	case opInt8, opInt4, opInt2, opJSON, opNumeric:
-		return appendIntField(slices.Grow(dst, 24), v), nil
-	case opInt8Binary:
-		return appendFixed8(dst, uint64(v)), nil
-	case opInt4Binary:
+	case cwptOpIntText:
+		return appendIntField(slices.Grow(dst, 24), p.ints[row]), nil
+
+	case cwptOpInt8Bin:
+		return appendFixed8(dst, uint64(p.ints[row])), nil
+
+	case cwptOpInt4Bin:
+		v := p.ints[row]
 		if v != int64(int32(v)) {
 			return dst, cellNotBinary()
 		}
 		return appendUint32(append(dst, 0, 0, 0, 4), uint32(v)), nil
-	case opInt2Binary:
+
+	case cwptOpInt2Bin:
+		v := p.ints[row]
 		if v != int64(int16(v)) {
 			return dst, cellNotBinary()
 		}
 		return binary.BigEndian.AppendUint16(append(dst, 0, 0, 0, 2), uint16(v)), nil
-	case opJSONBBinary:
+
+	case cwptOpIntJSONBBin:
 		at := len(dst)
 		dst = append(dst, 0, 0, 0, 0, 1)
-		dst = strconv.AppendInt(dst, v, 10)
+		dst = strconv.AppendInt(dst, p.ints[row], 10)
 		binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
 		return dst, nil
-	case opFloat8:
-		at := len(dst)
-		dst = append(dst, 0, 0, 0, 0)
-		dst = appendFloat8Text(dst, float64(v))
-		binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
-		return dst, nil
-	case opFloat8Binary:
-		return appendFixed8(dst, math.Float64bits(float64(v))), nil
-	case opNumericBinary:
-		var tmp [24]byte
-		digits := strconv.AppendInt(tmp[:0], v, 10)
-		spec, err := parsePGNumericSpec(digits)
-		if err != nil {
-			return dst, cellNotBinary()
-		}
-		at := len(dst)
-		dst = append(dst, 0, 0, 0, 0)
-		dst = appendPGNumericBinarySpec(dst, spec)
-		binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
-		return dst, nil
-	default:
-		return dst, cellTypeMismatch()
-	}
-}
 
-func emitDictCell(dst, raw []byte, dictText [][]byte, code int, op wireOp) ([]byte, error) {
-	switch op {
-	case opJSON:
-		return appendField(dst, raw), nil
-	case opJSONBBinary:
-		dst = appendUint32(dst, uint32(1+len(raw)))
-		dst = append(dst, 1)
-		return append(dst, raw...), nil
-	case opString:
-		return appendField(dst, dictText[code]), nil
-	case opBool:
-		if len(raw) == 4 && string(raw) == "true" {
-			return append(dst, 0, 0, 0, 1, 't'), nil
-		}
-		if len(raw) == 5 && string(raw) == "false" {
-			return append(dst, 0, 0, 0, 1, 'f'), nil
-		}
-		return dst, cellTypeMismatch()
-	case opBoolBinary:
-		if len(raw) == 4 && string(raw) == "true" {
-			return append(dst, 0, 0, 0, 1, 1), nil
-		}
-		if len(raw) == 5 && string(raw) == "false" {
-			return append(dst, 0, 0, 0, 1, 0), nil
-		}
-		return dst, cellTypeMismatch()
-	case opTimestamp, opTimestampTZ, opTimestampBinary, opTimestampTZBinary,
-		opDateBinary, opTimeBinary, opTimeTZBinary, opIntervalBinary, opUUIDBinary,
-		opBytea, opByteaBinary:
-		return appendParsedField(dst, dictText[code], op, len(dst)+maxDataRowBytes)
-	case opNumeric:
-		return appendNumericTextField(dst, raw)
-	case opNumericBinary:
-		spec, err := parsePGNumericSpec(raw)
-		if err != nil {
-			return dst, cellNotBinary()
-		}
+	case cwptOpIntFloat8Text:
 		at := len(dst)
 		dst = append(dst, 0, 0, 0, 0)
-		dst = appendPGNumericBinarySpec(dst, spec)
+		dst = appendFloat8Text(dst, float64(p.ints[row]))
 		binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
 		return dst, nil
-	case opInt8, opInt4, opInt2, opInt8Binary, opInt4Binary, opInt2Binary:
-		v, err := parseASCIIInt64(raw)
-		if err != nil {
-			return dst, cellTypeMismatch()
-		}
-		return emitIntCell(dst, v, op)
-	case opFloat8, opFloat8Binary:
-		f, err := strconv.ParseFloat(string(raw), 64)
-		if err != nil {
-			return dst, cellTypeMismatch()
-		}
-		if op == opFloat8Binary {
-			return appendFixed8(dst, math.Float64bits(f)), nil
-		}
-		at := len(dst)
-		dst = append(dst, 0, 0, 0, 0)
-		dst = appendFloat8Text(dst, f)
-		binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
-		return dst, nil
-	default:
-		return dst, cellTypeMismatch()
-	}
-}
 
-func (w *CWPTDataRowWriter) emitStructuralCell(dst []byte, st *storeio.StructuralColumn, row int, op wireOp) ([]byte, error) {
-	switch st.Kind() {
-	case storeio.StructuralALP:
+	case cwptOpIntFloat8Bin:
+		return appendFixed8(dst, math.Float64bits(float64(p.ints[row]))), nil
+
+	case cwptOpIntNumericBin:
+		return appendScaledIntNumericBinary(dst, p.ints[row], 0), nil
+
+	case cwptOpTSMicrosBin:
+		return appendFixed8(dst, uint64(p.ints[row])), nil
+
+	case cwptOpTSMicrosText:
+		return appendPGMicrosText(dst, p.ints[row], false), nil
+
+	case cwptOpTSMicrosTZText:
+		return appendPGMicrosText(dst, p.ints[row], true), nil
+
+	case cwptOpUUIDBin:
+		u, ok := p.raw.UUIDBytes(row)
+		if !ok {
+			return dst, colwire.ErrCorrupt
+		}
+		return append(append(dst, 0, 0, 0, 16), u[:]...), nil
+
+	case cwptOpUUIDText:
+		return appendStructuralDirect(dst, p.st, row, false, false)
+
+	case cwptOpUUIDJSON:
+		return appendStructuralDirect(dst, p.st, row, true, false)
+
+	case cwptOpUUIDJSONBBin:
+		return appendStructuralDirect(dst, p.st, row, true, true)
+
+	case cwptOpIPv4Text:
+		ip, ok := p.raw.IPv4Bytes(row)
+		if !ok {
+			return dst, colwire.ErrCorrupt
+		}
+		return appendIPv4Field(dst, ip, false, false), nil
+
+	case cwptOpIPv4JSON:
+		ip, ok := p.raw.IPv4Bytes(row)
+		if !ok {
+			return dst, colwire.ErrCorrupt
+		}
+		return appendIPv4Field(dst, ip, true, false), nil
+
+	case cwptOpIPv4JSONBBin:
+		ip, ok := p.raw.IPv4Bytes(row)
+		if !ok {
+			return dst, colwire.ErrCorrupt
+		}
+		return appendIPv4Field(dst, ip, true, true), nil
+
+	case cwptOpFSSTText:
+		var start uint32
+		if row > 0 {
+			start = p.fsstEnds[row-1]
+		}
+		val := p.fsstBuf[start:p.fsstEnds[row]]
+		return appendField(dst, val), nil
+
+	case cwptOpFSSTJSON:
+		var start uint32
+		if row > 0 {
+			start = p.fsstEnds[row-1]
+		}
+		val := p.fsstBuf[start:p.fsstEnds[row]]
+		dst = appendUint32(dst, uint32(len(val)+2))
+		dst = append(dst, '"')
+		dst = append(dst, val...)
+		return append(dst, '"'), nil
+
+	case cwptOpFSSTJSONBBin:
+		var start uint32
+		if row > 0 {
+			start = p.fsstEnds[row-1]
+		}
+		val := p.fsstBuf[start:p.fsstEnds[row]]
+		dst = appendUint32(dst, uint32(len(val)+3))
+		dst = append(dst, 1, '"')
+		dst = append(dst, val...)
+		return append(dst, '"'), nil
+
+	case cwptOpALPNumericBinFast:
+		return appendScaledIntNumericBinary(dst, p.ints[row], int(p.alpScale)), nil
+
+	case cwptOpALPNumericTextFast:
+		return appendScaledIntNumericText(dst, p.ints[row], int(p.alpScale), true, false), nil
+
+	case cwptOpALPJSONFast:
+		return appendScaledIntNumericText(dst, p.ints[row], int(p.alpScale), false, false), nil
+
+	case cwptOpALPJSONBBinFast:
+		return appendScaledIntNumericText(dst, p.ints[row], int(p.alpScale), false, true), nil
+
+	case cwptOpALPSlow:
 		var tmp [64]byte
-		raw, err := st.DecodeRow(tmp[:0], row)
+		raw, err := p.st.DecodeRow(tmp[:0], row)
 		if err != nil {
 			return dst, colwire.ErrCorrupt
 		}
-		switch op {
+		switch p.op {
 		case opJSON:
 			return appendJSONNumberField(dst, raw)
 		case opJSONBBinary:
@@ -551,7 +874,7 @@ func (w *CWPTDataRowWriter) emitStructuralCell(dst []byte, st *storeio.Structura
 			if err != nil {
 				return dst, cellTypeMismatch()
 			}
-			if op == opFloat8Binary {
+			if p.op == opFloat8Binary {
 				return appendFixed8(dst, math.Float64bits(f)), nil
 			}
 			at := len(dst)
@@ -563,72 +886,282 @@ func (w *CWPTDataRowWriter) emitStructuralCell(dst []byte, st *storeio.Structura
 			return dst, cellTypeMismatch()
 		}
 
-	case storeio.StructuralTimestamp:
-		switch op {
-		case opTimestampBinary, opTimestampTZBinary:
-			nanos, err := st.TimestampNanos(row)
-			if err != nil {
-				return dst, colwire.ErrCorrupt
-			}
-			us := nanos / 1000
-			if nanos < 0 && nanos%1000 != 0 {
-				us--
-			}
-			return appendFixed8(dst, uint64(us-pgEpochUnix*1_000_000)), nil
-		case opTimestamp, opTimestampTZ:
-			var tmp [64]byte
-			raw, err := st.DecodeRow(tmp[:0], row)
-			if err != nil {
-				return dst, colwire.ErrCorrupt
-			}
-			return appendParsedField(dst, raw, op, len(dst)+maxDataRowBytes)
-		case opString:
-			return appendStructuralDirect(dst, st, row, false, false)
-		case opJSON:
-			return appendStructuralDirect(dst, st, row, true, false)
-		case opJSONBBinary:
-			return appendStructuralDirect(dst, st, row, true, true)
-		default:
-			return dst, cellTypeMismatch()
+	case cwptOpTSRowSlow:
+		var tmp [64]byte
+		raw, err := p.st.DecodeRow(tmp[:0], row)
+		if err != nil {
+			return dst, colwire.ErrCorrupt
 		}
+		return appendParsedField(dst, raw, p.op, len(dst)+maxDataRowBytes)
 
-	case storeio.StructuralUUID:
-		switch op {
-		case opUUIDBinary:
-			var tmp [40]byte
-			raw, err := st.DecodeRow(tmp[:0], row)
-			if err != nil {
-				return dst, colwire.ErrCorrupt
-			}
-			var val [16]byte
-			if !parseUUIDBytes(raw, &val) {
-				return dst, cellNotBinary()
-			}
-			return append(append(dst, 0, 0, 0, 16), val[:]...), nil
-		case opString:
-			return appendStructuralDirect(dst, st, row, false, false)
-		case opJSON:
-			return appendStructuralDirect(dst, st, row, true, false)
-		case opJSONBBinary:
-			return appendStructuralDirect(dst, st, row, true, true)
-		default:
-			return dst, cellTypeMismatch()
+	case cwptOpDictSlow:
+		code := int(p.ints[row])
+		if code < 0 || code >= len(p.entries) {
+			return dst, colwire.ErrCorrupt
 		}
+		if p.dictNull[code] {
+			return append(dst, 0xff, 0xff, 0xff, 0xff), nil
+		}
+		return emitDictSlow(dst, p.entries[code], p.dictText[code], p.op)
 
-	case storeio.StructuralIP, storeio.StructuralFSST:
-		switch op {
-		case opString:
-			return appendStructuralDirect(dst, st, row, false, false)
-		case opJSON:
-			return appendStructuralDirect(dst, st, row, true, false)
-		case opJSONBBinary:
-			return appendStructuralDirect(dst, st, row, true, true)
-		default:
-			return dst, cellTypeMismatch()
-		}
+	case cwptOpStructDirectText:
+		return appendStructuralDirect(dst, p.st, row, false, false)
+
+	case cwptOpStructDirectJSON:
+		return appendStructuralDirect(dst, p.st, row, true, false)
+
+	case cwptOpStructDirectJSONBBin:
+		return appendStructuralDirect(dst, p.st, row, true, true)
+
 	default:
 		return dst, colwire.ErrCorrupt
 	}
+}
+
+func emitDictSlow(dst, raw, text []byte, op wireOp) ([]byte, error) {
+	switch op {
+	case opTimestamp, opTimestampTZ, opTimestampBinary, opTimestampTZBinary,
+		opDateBinary, opTimeBinary, opTimeTZBinary, opIntervalBinary, opUUIDBinary,
+		opBytea, opByteaBinary:
+		return appendParsedField(dst, text, op, len(dst)+maxDataRowBytes)
+	case opNumeric:
+		return appendNumericTextField(dst, raw)
+	case opNumericBinary:
+		spec, err := parsePGNumericSpec(raw)
+		if err != nil {
+			return dst, cellNotBinary()
+		}
+		at := len(dst)
+		dst = append(dst, 0, 0, 0, 0)
+		dst = appendPGNumericBinarySpec(dst, spec)
+		binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
+		return dst, nil
+	case opInt8, opInt4, opInt2, opInt8Binary, opInt4Binary, opInt2Binary:
+		v, err := parseASCIIInt64(raw)
+		if err != nil {
+			return dst, cellTypeMismatch()
+		}
+		switch op {
+		case opInt8, opInt4, opInt2:
+			return appendIntField(slices.Grow(dst, 24), v), nil
+		case opInt8Binary:
+			return appendFixed8(dst, uint64(v)), nil
+		case opInt4Binary:
+			if v != int64(int32(v)) {
+				return dst, cellNotBinary()
+			}
+			return appendUint32(append(dst, 0, 0, 0, 4), uint32(v)), nil
+		case opInt2Binary:
+			if v != int64(int16(v)) {
+				return dst, cellNotBinary()
+			}
+			return binary.BigEndian.AppendUint16(append(dst, 0, 0, 0, 2), uint16(v)), nil
+		}
+	case opFloat8, opFloat8Binary:
+		f, err := strconv.ParseFloat(string(raw), 64)
+		if err != nil {
+			return dst, cellTypeMismatch()
+		}
+		if op == opFloat8Binary {
+			return appendFixed8(dst, math.Float64bits(f)), nil
+		}
+		at := len(dst)
+		dst = append(dst, 0, 0, 0, 0)
+		dst = appendFloat8Text(dst, f)
+		binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
+		return dst, nil
+	}
+	return dst, cellTypeMismatch()
+}
+
+// appendScaledIntNumericBinary encodes mant * 10^(-scale) directly into
+// PostgreSQL numeric binary format (base-10000 int16 groups) with zero ASCII
+// formatting or parsing.
+func appendScaledIntNumericBinary(dst []byte, mant int64, scale int) []byte {
+	var sign uint16
+	u := uint64(mant)
+	if mant < 0 {
+		sign = 0x4000
+		u = -u
+	}
+	if u == 0 {
+		// ndigits=0, weight=0, sign=0, dscale=scale
+		return append(dst,
+			0, 0, 0, 8,
+			0, 0,
+			0, 0,
+			0, 0,
+			byte(scale>>8), byte(scale),
+		)
+	}
+	// Align fractional digits to a multiple of 4 so groups split at base 10000.
+	rem := scale & 3
+	if rem != 0 {
+		pad := 4 - rem
+		mul := pow10[pad]
+		if u <= math.MaxUint64/mul {
+			u *= mul
+			return appendAlignedBase10000(dst, u, (scale+pad)/4, sign, uint16(scale))
+		}
+		// Fallback for ultra-large mantissas near uint64 limit.
+		var tmp [32]byte
+		buf := appendScaledDecimalDigits(tmp[:0], mant, scale, true)
+		spec, _ := parsePGNumericSpec(buf)
+		at := len(dst)
+		dst = append(dst, 0, 0, 0, 0)
+		dst = appendPGNumericBinarySpec(dst, spec)
+		binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
+		return dst
+	}
+	return appendAlignedBase10000(dst, u, scale/4, sign, uint16(scale))
+}
+
+func appendAlignedBase10000(dst []byte, u uint64, fracGroups int, sign, dscale uint16) []byte {
+	var groups [8]uint16
+	n := 0
+	for u > 0 {
+		q := u / 10000
+		groups[n] = uint16(u - q*10000)
+		u = q
+		n++
+	}
+	// Groups are stored least-significant first in groups[0:n].
+	// Weight is the exponent of the most-significant group relative to decimal point.
+	weight := n - 1 - fracGroups
+	// Trim trailing zero groups (least significant).
+	lo := 0
+	for lo < n && groups[lo] == 0 {
+		lo++
+	}
+	ndigits := n - lo
+	wireLen := uint32(8 + ndigits*2)
+	dst = appendUint32(dst, wireLen)
+	dst = binary.BigEndian.AppendUint16(dst, uint16(ndigits))
+	dst = binary.BigEndian.AppendUint16(dst, uint16(int16(weight)))
+	dst = binary.BigEndian.AppendUint16(dst, sign)
+	dst = binary.BigEndian.AppendUint16(dst, dscale)
+	for i := n - 1; i >= lo; i-- {
+		dst = binary.BigEndian.AppendUint16(dst, groups[i])
+	}
+	return dst
+}
+
+func appendScaledDecimalDigits(dst []byte, mant int64, scale int, stripNegZero bool) []byte {
+	neg := mant < 0
+	u := uint64(mant)
+	if neg {
+		u = -u
+	}
+	if stripNegZero && u == 0 {
+		neg = false
+	}
+	var digits [24]byte
+	i := len(digits)
+	for u >= 100 {
+		q := u / 100
+		r := (u - q*100) * 2
+		u = q
+		i -= 2
+		digits[i], digits[i+1] = digitPairs[r], digitPairs[r+1]
+	}
+	if u >= 10 {
+		i -= 2
+		digits[i], digits[i+1] = digitPairs[u*2], digitPairs[u*2+1]
+	} else {
+		i--
+		digits[i] = byte('0' + u)
+	}
+	d := digits[i:]
+	if neg {
+		dst = append(dst, '-')
+	}
+	if scale == 0 {
+		return append(dst, d...)
+	}
+	if len(d) <= scale {
+		dst = append(dst, '0', '.')
+		for range scale - len(d) {
+			dst = append(dst, '0')
+		}
+		return append(dst, d...)
+	}
+	split := len(d) - scale
+	dst = append(dst, d[:split]...)
+	dst = append(dst, '.')
+	return append(dst, d[split:]...)
+}
+
+func appendScaledIntNumericText(dst []byte, mant int64, scale int, stripNegZero, jsonb bool) []byte {
+	at := len(dst)
+	dst = append(dst, 0, 0, 0, 0)
+	if jsonb {
+		dst = append(dst, 1)
+	}
+	dst = appendScaledDecimalDigits(dst, mant, scale, stripNegZero)
+	binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
+	return dst
+}
+
+// appendPGMicrosText formats PostgreSQL epoch microseconds directly using
+// civilFromDays and digitPairs without going through string re-parsing.
+func appendPGMicrosText(dst []byte, pgMicros int64, withTZ bool) []byte {
+	unixMicros := pgMicros + pgEpochUnix*1_000_000
+	sec := unixMicros / 1_000_000
+	rem := unixMicros % 1_000_000
+	if rem < 0 {
+		rem += 1_000_000
+		sec--
+	}
+	days := sec / 86400
+	daySec := sec % 86400
+	if daySec < 0 {
+		daySec += 86400
+		days--
+	}
+	y, m, d := civilFromDays(days)
+	h := int(daySec / 3600)
+	mi := int((daySec % 3600) / 60)
+	se := int(daySec % 60)
+	at := len(dst)
+	dst = append(dst, 0, 0, 0, 0)
+	dst = append(appendISODate(dst, y, m, d), ' ')
+	dst = appendISOTime(dst, h, mi, se, int(rem))
+	if withTZ {
+		dst = append(dst, "+00"...)
+	}
+	binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
+	return dst
+}
+
+func appendIPv4Field(dst []byte, ip [4]byte, quoted, jsonb bool) []byte {
+	at := len(dst)
+	dst = append(dst, 0, 0, 0, 0)
+	if jsonb {
+		dst = append(dst, 1)
+	}
+	if quoted {
+		dst = append(dst, '"')
+	}
+	for i, b := range ip {
+		if i > 0 {
+			dst = append(dst, '.')
+		}
+		if b >= 100 {
+			h := b / 100
+			r := (b - h*100) * 2
+			dst = append(dst, '0'+h, digitPairs[r], digitPairs[r+1])
+		} else if b >= 10 {
+			r := int(b) * 2
+			dst = append(dst, digitPairs[r], digitPairs[r+1])
+		} else {
+			dst = append(dst, '0'+b)
+		}
+	}
+	if quoted {
+		dst = append(dst, '"')
+	}
+	binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
+	return dst
 }
 
 // appendStructuralDirect decodes directly into dst and backpatches the 4-byte
