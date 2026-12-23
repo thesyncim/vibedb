@@ -123,6 +123,9 @@ func createTableWithNamespace(
 	if len(collection.options.tinIndexes) != 0 && file.Name() != "" {
 		collection.setTinSidecarPath(tinSidecarPath(file.Name()))
 	}
+	if file.Name() != "" {
+		collection.setAutoSidecarPath(autoSidecarPath(file.Name()))
+	}
 	return collection, nil
 }
 
@@ -400,6 +403,10 @@ func openTable(
 	}
 	if len(collection.options.tinIndexes) != 0 && file.Name() != "" {
 		collection.setTinSidecarPath(tinSidecarPath(file.Name()))
+	}
+	if file.Name() != "" {
+		collection.setAutoSidecarPath(autoSidecarPath(file.Name()))
+		collection.tryLoadAutoSidecar()
 	}
 	if !cfg.checkpointGroupRecovery {
 		// A WAL-backed group releases its members' regions once it owns them.

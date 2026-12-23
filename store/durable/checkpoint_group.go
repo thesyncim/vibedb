@@ -2488,6 +2488,11 @@ func (g *CheckpointGroup) explicitCheckpointLocked() error {
 	if err == nil && (g.checkpoints.Load() != beforeCertificate ||
 		g.physicalCheckpoints.Load() != beforePhysical) {
 		g.explicitCheckpoints.Add(1)
+		for _, member := range g.members {
+			if member.collection != nil {
+				member.collection.maybeRefreshAutoSidecar()
+			}
+		}
 	}
 	return err
 }

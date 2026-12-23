@@ -173,6 +173,14 @@ func (c *Table) waitPublished(generation uint64) error {
 // batch over the unchanged durable root; pressure, exceptional mutations,
 // snapshots, and Close still fold a complete physical root.
 func (c *Table) Flush() error {
+	err := c.flushImpl()
+	if err == nil {
+		c.maybeRefreshAutoSidecar()
+	}
+	return err
+}
+
+func (c *Table) flushImpl() error {
 	if c == nil || c.committer == nil {
 		return ErrClosed
 	}
@@ -405,6 +413,7 @@ func (c *Table) closeResources() error {
 // either a complete live resource set or the detached state, never a slice or
 // reclaimer whose backing mmap has already been unmapped.
 func (c *Table) closeResourcesLocked() (bool, error) {
+	c.closeAutoSidecar()
 	if c.closePhase < closePhaseJournal {
 		c.rememberCloseError(c.closeRecoveryJournalLocked())
 		c.closePhase = closePhaseJournal
