@@ -1,0 +1,437 @@
+package query
+
+import (
+	"math/rand/v2"
+	"strings"
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/exprjit"
+	sqlast "github.com/thesyncim/vibedb/sql"
+)
+
+func testVecJITSchema() VecPipelineSchema {
+	return VecPipelineSchema{
+		Cols: []VecPipelineCol{
+			{Name: "a", ColIdx: 0, Type: UVecTypeInt64},
+			{Name: "b", ColIdx: 1, Type: UVecTypeInt64},
+			{Name: "val", ColIdx: 2, Type: UVecTypeInt64},
+			{Name: "grp", ColIdx: 3, Type: UVecTypeInt64},
+		},
+	}
+}
+
+func buildVecJITFixture(rows int, withNulls bool) (VecPipelineJITCols, []VecPipelineBatch) {
+	rng := rand.New(rand.NewPCG(777, 1337))
+	var colData VecPipelineJITCols
+	colData.Rows = rows
+	nullWords := (rows + 63) >> 6
+	for c := range 4 {
+		colData.Cols[c] = make([]int64, rows)
+		if withNulls {
+			colData.Nulls[c] = make([]uint64, nullWords)
+		}
+	}
+	for r := range rows {
+		colData.Cols[0][r] = int64(rng.IntN(600))      // a
+		colData.Cols[1][r] = int64(rng.IntN(700))      // b
+		colData.Cols[2][r] = int64(rng.IntN(200) - 20) // val
+		colData.Cols[3][r] = int64(rng.IntN(64))       // grp [0..63]
+		if withNulls && r%17 == 0 {
+			colData.Nulls[0][r>>6] |= 1 << uint(r&63)
+		}
+		if withNulls && r%23 == 0 {
+			colData.Nulls[1][r>>6] |= 1 << uint(r&63)
+		}
+		if withNulls && r%19 == 0 {
+			colData.Nulls[2][r>>6] |= 1 << uint(r&63)
+		}
+		if withNulls && r%31 == 0 {
+			colData.Nulls[3][r>>6] |= 1 << uint(r&63)
+		}
+	}
+
+	var batches []VecPipelineBatch
+	for off := 0; off < rows; off += UVecBatchRows {
+		end := min(off+UVecBatchRows, rows)
+		n := end - off
+		var b VecPipelineBatch
+		b.Cols.Rows = n
+		b.Cols.Cols = make([]UVecReg, 4)
+		b.GroupCodes = make([]uint32, n)
+		b.MetricVals = make([]int64, n)
+		if withNulls {
+			b.MetricValid = make([]uint64, (n+63)>>6)
+		}
+		for c := range 4 {
+			b.Cols.Cols[c].Kind = UVecTypeInt64
+		}
+		for i := range n {
+			r := off + i
+			for c := range 4 {
+				b.Cols.Cols[c].I64[i] = colData.Cols[c][r]
+				if withNulls && (colData.Nulls[c][r>>6]&(1<<uint(r&63))) != 0 {
+					b.Cols.Cols[c].Null.SetNull(i)
+				}
+			}
+			b.GroupCodes[i] = uint32(colData.Cols[3][r])
+			b.MetricVals[i] = colData.Cols[2][r]
+			if withNulls && (colData.Nulls[2][r>>6]&(1<<uint(r&63))) == 0 {
+				b.MetricValid[i>>6] |= 1 << uint(i&63)
+			}
+		}
+		batches = append(batches, b)
+	}
+	return colData, batches
+}
+
+func remapJITCols(plan *VecPipelinePlan, raw VecPipelineJITCols) VecPipelineJITCols {
+	var out VecPipelineJITCols
+	out.Rows = raw.Rows
+	for s := range plan.JITNumCols {
+		ci := plan.JITCols[s]
+		out.Cols[s] = raw.Cols[ci]
+		out.Nulls[s] = raw.Nulls[ci]
+	}
+	return out
+}
+
+func TestVecPipelineExprJITParityExplainAndZeroAllocs(t *testing.T) {
+	schema := testVecJITSchema()
+	exec := NewTieredExprExecutor(exprjit.DefaultCodeCacheBytes)
+	defer func() { _ = exec.Close() }()
+
+	rawCols, batches := buildVecJITFixture(8192, false)
+	nullCols, nullBatches := buildVecJITFixture(4096, true)
+
+	// 1. Real parsed SQL: SELECT COUNT(*), SUM(val * 3 + 7) FROM events WHERE a > 10 AND b < 500
+	const aggSQL = `SELECT COUNT(*), SUM(val * 3 + 7) FROM events WHERE a > 10 AND b < 500`
+	aggStmt, err := sqlast.Parse(aggSQL)
+	if err != nil {
+		t.Fatalf("Parse aggSQL: %v", err)
+	}
+	var rwSc ComplexRewriteScratch
+	aggPlan, err := CompileVecPipeline(aggStmt, schema, VecPipelineOptions{JITExec: exec}, &rwSc)
+	if err != nil {
+		t.Fatalf("CompileVecPipeline aggSQL: %v", err)
+	}
+	if aggPlan.JITProg == nil {
+		t.Fatalf("expected aggSQL to lower to exprjit, reason=%q\n%s", aggPlan.JITReason, aggPlan.Explain())
+	}
+	exp := aggPlan.Explain()
+	if exprjit.NativeJITSupported() && !strings.Contains(exp, "exprjit=tier2(") {
+		t.Fatalf("EXPLAIN missing exprjit=tier2:\n%s", exp)
+	}
+	if !exprjit.NativeJITSupported() && !strings.Contains(exp, "exprjit=fallback-nojit(") {
+		t.Fatalf("EXPLAIN missing exprjit=fallback-nojit:\n%s", exp)
+	}
+	t.Logf("EXPLAIN (aggSQL):\n%s", exp)
+
+	var sc VecPipelineScratch
+	aggCols := remapJITCols(aggPlan, rawCols)
+	for range JITPromoteHits {
+		_, err = aggPlan.ExecuteJITColumnsInto(&aggCols, &sc)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	gotAgg, err := aggPlan.ExecuteJITColumnsInto(&aggCols, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantSum int64
+	var wantCnt uint64
+	for r := range rawCols.Rows {
+		if rawCols.Cols[0][r] > 10 && rawCols.Cols[1][r] < 500 {
+			wantSum += rawCols.Cols[2][r]*3 + 7
+			wantCnt++
+		}
+	}
+	if gotAgg.Eval.Count != wantCnt || gotAgg.Eval.Sum != wantSum {
+		t.Fatalf("aggSQL JIT mismatch: got=(cnt=%d,sum=%d) want=(cnt=%d,sum=%d)", gotAgg.Eval.Count, gotAgg.Eval.Sum, wantCnt, wantSum)
+	}
+	gotBatch, err := aggPlan.ExecuteBatchesInto(batches, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotBatch.Agg.CountVal != wantCnt || gotBatch.Agg.Sum != wantSum {
+		t.Fatalf("aggSQL ExecuteBatchesInto mismatch: got=%+v want=(cnt=%d,sum=%d)", gotBatch.Agg, wantCnt, wantSum)
+	}
+
+	// Warm 0.00 allocs/run gates.
+	if a := testing.AllocsPerRun(20, func() {
+		_, _ = aggPlan.ExecuteJITColumnsInto(&aggCols, &sc)
+	}); a != 0 {
+		t.Fatalf("ExecuteJITColumnsInto aggSQL allocs=%v want 0", a)
+	}
+	if a := testing.AllocsPerRun(20, func() {
+		_, _ = aggPlan.ExecuteBatchesInto(batches, &sc)
+	}); a != 0 {
+		t.Fatalf("ExecuteBatchesInto aggSQL allocs=%v want 0", a)
+	}
+
+	// Nullable 3VL parity on ExecuteJITColumnsInto.
+	nullAggCols := remapJITCols(aggPlan, nullCols)
+	gotNull, err := aggPlan.ExecuteJITColumnsInto(&nullAggCols, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wNullCnt uint64
+	var wNullSum int64
+	isNull := func(c, r int) bool { return nullCols.Nulls[c][r>>6]&(1<<uint(r&63)) != 0 }
+	for r := range nullCols.Rows {
+		if isNull(0, r) || isNull(1, r) || isNull(2, r) {
+			continue
+		}
+		if nullCols.Cols[0][r] > 10 && nullCols.Cols[1][r] < 500 {
+			wNullSum += nullCols.Cols[2][r]*3 + 7
+			wNullCnt++
+		}
+	}
+	if gotNull.Eval.Count != wNullCnt || gotNull.Eval.Sum != wNullSum {
+		t.Fatalf("nullable aggSQL mismatch: got=(%d,%d) want=(%d,%d)", gotNull.Eval.Count, gotNull.Eval.Sum, wNullCnt, wNullSum)
+	}
+	// Verify ExecuteBatchesInto falls back transparently on nullable MetricValid.
+	if _, err := aggPlan.ExecuteBatchesInto(nullBatches, &sc); err != nil {
+		t.Fatalf("nullable ExecuteBatchesInto fallback failed: %v", err)
+	}
+
+	// 2. Real parsed GROUP BY SQL with BETWEEN and <>.
+	const grpSQL = `SELECT grp, SUM(val) FROM events WHERE a BETWEEN 10 AND 400 AND b <> 0 GROUP BY grp`
+	grpStmt, err := sqlast.Parse(grpSQL)
+	if err != nil {
+		t.Fatalf("Parse grpSQL: %v", err)
+	}
+	grpPlan, err := CompileVecPipeline(grpStmt, schema, VecPipelineOptions{
+		GroupDomainHint: 64,
+		JITExec:         exec,
+	}, &rwSc)
+	if err != nil {
+		t.Fatalf("CompileVecPipeline grpSQL: %v", err)
+	}
+	if grpPlan.JITProg == nil || grpPlan.JITProg.Sink != exprjit.SinkGroupCodeSum {
+		t.Fatalf("expected GroupCodeSum JIT, reason=%q sink=%v\n%s", grpPlan.JITReason, grpPlan.JITProg, grpPlan.Explain())
+	}
+	grpCols := remapJITCols(grpPlan, rawCols)
+	for range JITPromoteHits {
+		_, err = grpPlan.ExecuteJITColumnsInto(&grpCols, &sc)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	gotGrp, err := grpPlan.ExecuteJITColumnsInto(&grpCols, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantGSum [64]int64
+	var wantGCnt [64]uint64
+	for r := range rawCols.Rows {
+		if rawCols.Cols[0][r] >= 10 && rawCols.Cols[0][r] <= 400 && rawCols.Cols[1][r] != 0 {
+			g := rawCols.Cols[3][r]
+			wantGSum[g] += rawCols.Cols[2][r]
+			wantGCnt[g]++
+		}
+	}
+	for g := range 64 {
+		if gotGrp.GroupSums[g] != wantGSum[g] || gotGrp.GroupCounts[g] != wantGCnt[g] {
+			t.Fatalf("group %d mismatch: got=(%d,%d) want=(%d,%d)", g, gotGrp.GroupSums[g], gotGrp.GroupCounts[g], wantGSum[g], wantGCnt[g])
+		}
+	}
+	if a := testing.AllocsPerRun(20, func() {
+		_, _ = grpPlan.ExecuteJITColumnsInto(&grpCols, &sc)
+	}); a != 0 {
+		t.Fatalf("ExecuteJITColumnsInto grpSQL allocs=%v want 0", a)
+	}
+	// Parity vs ExecuteBatchesInto with DisableJIT (UniversalVecVM).
+	grpVMPlan, err := CompileVecPipeline(grpStmt, schema, VecPipelineOptions{
+		GroupDomainHint: 64,
+		DisableJIT:      true,
+	}, &rwSc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if grpVMPlan.JITProg != nil || !strings.Contains(grpVMPlan.Explain(), "exprjit=fallback(disabled)") {
+		t.Fatalf("expected DisableJIT fallback in EXPLAIN:\n%s", grpVMPlan.Explain())
+	}
+	vmGrp, err := grpVMPlan.ExecuteBatchesInto(batches, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range vmGrp.Groups {
+		if wantGSum[g.Code] != g.Stats.Sum || wantGCnt[g.Code] != g.Stats.CountVal {
+			t.Fatalf("VM group %d mismatch: got=%+v want=(%d,%d)", g.Code, g.Stats, wantGSum[g.Code], wantGCnt[g.Code])
+		}
+	}
+
+	// 3. Real parsed filtered scan with CASE WHEN.
+	const scanSQL = `SELECT val FROM events WHERE (a > 10 AND b < 500) OR CASE WHEN grp >= 50 THEN 1 ELSE 0 END = 1`
+	scanStmt, err := sqlast.Parse(scanSQL)
+	if err != nil {
+		t.Fatalf("Parse scanSQL: %v", err)
+	}
+	scanPlan, err := CompileVecPipeline(scanStmt, schema, VecPipelineOptions{JITExec: exec}, &rwSc)
+	if err != nil {
+		t.Fatalf("CompileVecPipeline scanSQL: %v", err)
+	}
+	if scanPlan.JITProg == nil || scanPlan.JITProg.Sink != exprjit.SinkFilterIndices {
+		t.Fatalf("expected FilterIndices JIT, reason=%q\n%s", scanPlan.JITReason, scanPlan.Explain())
+	}
+	scanCols := remapJITCols(scanPlan, rawCols)
+	for range JITPromoteHits {
+		_, err = scanPlan.ExecuteJITColumnsInto(&scanCols, &sc)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	gotScan, err := scanPlan.ExecuteJITColumnsInto(&scanCols, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantScan uint64
+	for r := range rawCols.Rows {
+		if (rawCols.Cols[0][r] > 10 && rawCols.Cols[1][r] < 500) || rawCols.Cols[3][r] >= 50 {
+			wantScan++
+		}
+	}
+	if gotScan.Eval.Count != wantScan {
+		t.Fatalf("scanSQL count mismatch: got=%d want=%d", gotScan.Eval.Count, wantScan)
+	}
+	if a := testing.AllocsPerRun(20, func() {
+		_, _ = scanPlan.ExecuteJITColumnsInto(&scanCols, &sc)
+	}); a != 0 {
+		t.Fatalf("ExecuteJITColumnsInto scanSQL allocs=%v want 0", a)
+	}
+
+	// 4. String/LIKE query transparently falls back to UniversalVecVM.
+	likeStmt, err := sqlast.Parse(complexPipelineSQL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	likePlan, err := CompileVecPipeline(likeStmt, testVecPipelineSchema(), VecPipelineOptions{GroupDomainHint: 64}, &rwSc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if likePlan.JITProg != nil || !strings.Contains(likePlan.Explain(), "exprjit=fallback(") {
+		t.Fatalf("expected string/LIKE query fallback, EXPLAIN:\n%s", likePlan.Explain())
+	}
+}
+
+func BenchmarkVecPipelineJIT100k(b *testing.B) {
+	const rows = 100_000
+	schema := testVecJITSchema()
+	rawCols, batches := buildVecJITFixture(rows, false)
+	exec := NewTieredExprExecutor(exprjit.DefaultCodeCacheBytes)
+	defer func() { _ = exec.Close() }()
+	var rwSc ComplexRewriteScratch
+	var sc VecPipelineScratch
+
+	const aggSQL = `SELECT COUNT(*), SUM(val * 3 + 7) FROM events WHERE a > 10 AND b < 500`
+	aggStmt, _ := sqlast.Parse(aggSQL)
+	aggVM, _ := CompileVecPipeline(aggStmt, schema, VecPipelineOptions{DisableJIT: true}, &rwSc)
+	aggJIT, _ := CompileVecPipeline(aggStmt, schema, VecPipelineOptions{JITExec: exec}, &rwSc)
+	aggCols := remapJITCols(aggJIT, rawCols)
+	for range JITPromoteHits {
+		_, _ = aggJIT.ExecuteJITColumnsInto(&aggCols, &sc)
+	}
+
+	b.Run("Agg_UniversalVecVM", func(b *testing.B) {
+		for range b.N {
+			_, _ = aggVM.ExecuteBatchesInto(batches, &sc)
+		}
+	})
+	b.Run("Agg_Tier2JIT_Batches", func(b *testing.B) {
+		for range b.N {
+			_, _ = aggJIT.ExecuteBatchesInto(batches, &sc)
+		}
+	})
+	b.Run("Agg_Tier2JIT_Columns", func(b *testing.B) {
+		for range b.N {
+			_, _ = aggJIT.ExecuteJITColumnsInto(&aggCols, &sc)
+		}
+	})
+	b.Run("Agg_HandCompiledGo", func(b *testing.B) {
+		ca, cb, cv := rawCols.Cols[0], rawCols.Cols[1], rawCols.Cols[2]
+		for range b.N {
+			var sum int64
+			var cnt uint64
+			for r := range rows {
+				if ca[r] > 10 && cb[r] < 500 {
+					sum += cv[r]*3 + 7
+					cnt++
+				}
+			}
+			_ = sum + int64(cnt)
+		}
+	})
+
+	const grpSQL = `SELECT grp, SUM(val) FROM events WHERE a BETWEEN 10 AND 400 AND b <> 0 GROUP BY grp`
+	grpStmt, _ := sqlast.Parse(grpSQL)
+	grpVM, _ := CompileVecPipeline(grpStmt, schema, VecPipelineOptions{GroupDomainHint: 64, DisableJIT: true}, &rwSc)
+	grpJIT, _ := CompileVecPipeline(grpStmt, schema, VecPipelineOptions{GroupDomainHint: 64, JITExec: exec}, &rwSc)
+	grpCols := remapJITCols(grpJIT, rawCols)
+	for range JITPromoteHits {
+		_, _ = grpJIT.ExecuteJITColumnsInto(&grpCols, &sc)
+	}
+
+	b.Run("GroupBy_UniversalVecVM", func(b *testing.B) {
+		for range b.N {
+			_, _ = grpVM.ExecuteBatchesInto(batches, &sc)
+		}
+	})
+	b.Run("GroupBy_Tier2JIT_Columns", func(b *testing.B) {
+		for range b.N {
+			_, _ = grpJIT.ExecuteJITColumnsInto(&grpCols, &sc)
+		}
+	})
+	b.Run("GroupBy_HandCompiledGo", func(b *testing.B) {
+		ca, cb, cv, cg := rawCols.Cols[0], rawCols.Cols[1], rawCols.Cols[2], rawCols.Cols[3]
+		var gs [64]int64
+		var gc [64]uint64
+		for range b.N {
+			clear(gs[:])
+			clear(gc[:])
+			for r := range rows {
+				if ca[r] >= 10 && ca[r] <= 400 && cb[r] != 0 {
+					g := uint64(cg[r])
+					if g < 64 {
+						gs[g] += cv[r]
+						gc[g]++
+					}
+				}
+			}
+		}
+	})
+
+	const scanSQL = `SELECT val FROM events WHERE (a > 10 AND b < 500) OR CASE WHEN grp >= 50 THEN 1 ELSE 0 END = 1`
+	scanStmt, _ := sqlast.Parse(scanSQL)
+	scanVM, _ := CompileVecPipeline(scanStmt, schema, VecPipelineOptions{DisableJIT: true}, &rwSc)
+	scanJIT, _ := CompileVecPipeline(scanStmt, schema, VecPipelineOptions{JITExec: exec}, &rwSc)
+	scanCols := remapJITCols(scanJIT, rawCols)
+	for range JITPromoteHits {
+		_, _ = scanJIT.ExecuteJITColumnsInto(&scanCols, &sc)
+	}
+
+	b.Run("Scan_UniversalVecVM", func(b *testing.B) {
+		for range b.N {
+			_, _ = scanVM.ExecuteBatchesInto(batches, &sc)
+		}
+	})
+	b.Run("Scan_Tier2JIT_Columns", func(b *testing.B) {
+		for range b.N {
+			_, _ = scanJIT.ExecuteJITColumnsInto(&scanCols, &sc)
+		}
+	})
+	b.Run("Scan_HandCompiledGo", func(b *testing.B) {
+		ca, cb, cg := rawCols.Cols[0], rawCols.Cols[1], rawCols.Cols[3]
+		out := make([]uint32, rows)
+		b.ResetTimer()
+		for range b.N {
+			cnt := 0
+			for r := range rows {
+				if (ca[r] > 10 && cb[r] < 500) || cg[r] >= 50 {
+					out[cnt] = uint32(r)
+					cnt++
+				}
+			}
+		}
+	})
+}
