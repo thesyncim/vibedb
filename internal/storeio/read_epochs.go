@@ -5,11 +5,10 @@ import (
 	"unsafe"
 )
 
-// readEpochSlots is fixed so the writer's complete reader scan remains bounded
-// and cache-local. Eight slots cover the short direct-read critical sections;
-// a full table falls back to the still-correct generation-lease path rather
-// than spinning. The sizing measurements live in docs/performance.md.
-const readEpochSlots = 8
+// readEpochSlots is fixed (power of two, < 64) so writer scans stay bounded
+// while 16-32 concurrent direct readers never collide and fall back to the
+// slower lease path.
+const readEpochSlots = 32
 
 // readEpochActive distinguishes an occupied slot from the idle zero word while
 // keeping the protected generation readable from the same word. Generations
@@ -60,17 +59,19 @@ const readEpochDivertClosed = uint32(1) << 31
 // preceded the fence store's scan and the scan vetoes the writer's action.
 type readEpochSlot struct {
 	word atomic.Uint64
-	_    [56]byte
+	// Pad to a full 128-byte cache line (x86-64 64 B + Apple Silicon 128 B).
+	_ [120]byte
 }
 
+var _ [128]byte = [unsafe.Sizeof(readEpochSlot{})]byte{}
+
 type ReadEpochs struct {
-	_     [64]byte
+	_     [128]byte
 	slots [readEpochSlots]readEpochSlot
-	// divert shares no line with the slots: readers load it on every entry
-	// while only the writer mutates it, so it stays in shared state across
-	// reader cores instead of bouncing with slot claims.
+	// divert shares no 128-byte cache line with the slots: readers load it on
+	// every entry while only the writer mutates it.
 	divert atomic.Uint32
-	_      [60]byte
+	_      [124]byte
 }
 
 // ReadEpoch is one claimed slot. The zero value is inert; Exit is idempotent
@@ -100,7 +101,7 @@ func NewReadEpochs() *ReadEpochs {
 func epochSlotHint() uint32 {
 	var marker byte
 	address := uintptr(unsafe.Pointer(&marker))
-	return uint32((uint64(address) >> 4) * 0x9e3779b97f4a7c15 >> 56)
+	return uint32(((uint64(address) >> 4) * 0x9e3779b97f4a7c15) >> 32)
 }
 
 // Enter claims one slot protecting generation. ok=false means the caller must
@@ -115,7 +116,7 @@ func (e *ReadEpochs) Enter(generation uint64) (ReadEpoch, bool) {
 	word := generation | readEpochActive
 	start := epochSlotHint()
 	for probe := uint32(0); probe < readEpochSlots; probe++ {
-		index := (start + probe) % readEpochSlots
+		index := (start + probe) & (readEpochSlots - 1)
 		if e.slots[index].word.CompareAndSwap(0, word) {
 			return ReadEpoch{owner: e, index: index}, true
 		}

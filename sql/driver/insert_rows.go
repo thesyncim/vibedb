@@ -50,11 +50,14 @@ func (c *ClusterTableConstraints) InsertRows(rows int, overriding sqlast.InsertO
 	return newInsertRows(rows, c.meta, c.schema, overriding, c.resolveSequenceProvider(env), maxDocumentBytes, tape)
 }
 
-func newInsertRows(rows int, meta *tableMeta, schema *store.Schema, overriding sqlast.InsertOverriding, env ExprEnv, maxDocumentBytes int, tape *[]vibejson.IndexEntry) InsertRows {
-	r := InsertRows{
-		meta: meta, schema: schema, maxBytes: maxDocumentBytes, overriding: overriding, env: env,
-		tape: tape,
-	}
+func newInsertRows(rows int, meta *tableMeta, schema *store.Schema, overriding sqlast.InsertOverriding, env ExprEnv, maxDocumentBytes int, tape *[]vibejson.IndexEntry) (r InsertRows) {
+	r.begin(rows, meta, schema, overriding, env, maxDocumentBytes, tape)
+	return r
+}
+
+// begin sets up r, which is zero, for one INSERT.
+func (r *InsertRows) begin(rows int, meta *tableMeta, schema *store.Schema, overriding sqlast.InsertOverriding, env ExprEnv, maxDocumentBytes int, tape *[]vibejson.IndexEntry) {
+	r.meta, r.schema, r.maxBytes, r.overriding, r.env, r.tape = meta, schema, maxDocumentBytes, overriding, env, tape
 	if rules := meta.compiledConstraintsFor(); rules != nil {
 		r.completes, r.triggers = rules.completes, rules.triggers
 	}
@@ -66,7 +69,6 @@ func newInsertRows(rows int, meta *tableMeta, schema *store.Schema, overriding s
 			}
 		}
 	}
-	return r
 }
 
 // runtime returns the extensions and SQL functions expressions may call.

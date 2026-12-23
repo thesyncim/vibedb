@@ -154,8 +154,8 @@ func TestTableRetirementBackpressureReportsDirectCurrentScan(t *testing.T) {
 	if leases := collection.leases.Stats(current); leases.Active != 0 {
 		t.Fatalf("direct-scan fixture has %d snapshot leases, want 0", leases.Active)
 	}
-	if epochs := collection.readEpochs.Stats(current); epochs.Active != 1 {
-		t.Fatalf("direct-scan fixture epochs = %+v, want one", epochs)
+	if readers := collection.readerSummary(current); readers.direct != 1 {
+		t.Fatalf("direct-scan fixture readers = %+v, want one direct", readers)
 	}
 
 	var failure error

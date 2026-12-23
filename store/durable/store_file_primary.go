@@ -346,9 +346,7 @@ func primaryLeafContains(
 	if storeio.PrimaryLeafClassPayload(lease.Payload()) == storeio.CommonPrimaryLeafColumnar {
 		return columnarLeafContains(lease, storeID, bucket, key)
 	}
-	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-		lease.Header(), lease.Payload(), storeID, bucket,
-	)
+	stripe, ok := lease.CompactPrimaryStripe(storeID, bucket)
 	if !ok {
 		return false, fmt.Errorf(
 			"%w: compact primary leaf",
@@ -879,6 +877,11 @@ func (c *Table) setupResidentPrimaryLocked(state *fileStoreState) error {
 		return fmt.Errorf(
 			"vibedb: open ordered-primary exact indexes: %w", err,
 		)
+	}
+	if len(c.options.indexes) == 0 && len(c.options.tinIndexes) == 0 &&
+		len(c.options.snapshotDefinitions) == 0 && c.primaryEpoch == nil &&
+		state.root.IndexCount == 0 {
+		c.rcuUnindexedSnapshotReady.Store(true)
 	}
 	return nil
 }

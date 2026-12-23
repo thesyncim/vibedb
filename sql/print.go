@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unsafe"
 )
 
@@ -13,6 +14,8 @@ type UnprintableError struct{ Reason string }
 
 func (e *UnprintableError) Error() string { return "cannot print this query as SQL: " + e.Reason }
 
+var printerPool = sync.Pool{New: func() any { return new(printer) }}
+
 // AppendSelect appends SQL text for stmt to dst. Parsing the text yields the
 // same tree, positions aside: the same nodes, operand order, placeholder
 // numbering, names and lowered forms. A tree without such text is an
@@ -21,24 +24,41 @@ func (e *UnprintableError) Error() string { return "cannot print this query as S
 // The parser lowers several spellings to one tree, so the text is not the
 // authored one: x::uuid and x::date are the same node and print the same.
 func AppendSelect(dst []byte, stmt *SelectStmt) ([]byte, error) {
-	p := printer{dst: dst}
+	p := printerPool.Get().(*printer)
+	p.dst = dst
+	p.err = nil
+	p.params = 0
+	p.base = 0
+	p.ctes = p.ctes[:0]
+	p.scope = nil
+	p.scopeTop = 0
 	p.query(stmt, nil, nil)
 	if p.err == nil && p.params != stmt.Params {
 		p.fail("placeholders are not in source order")
 	}
-	if p.err != nil {
-		return dst, p.err
+	out, err := p.dst, p.err
+	p.dst = nil
+	p.scope = nil
+	p.err = nil
+	clear(p.ctes)
+	p.ctes = p.ctes[:0]
+	p.scopes[0] = printScope{}
+	printerPool.Put(p)
+	if err != nil {
+		return dst, err
 	}
-	return p.dst, nil
+	return out, nil
 }
 
 type printer struct {
-	dst    []byte
-	err    error
-	params int
-	base   int
-	ctes   []printedCTE
-	scope  *printScope
+	dst      []byte
+	err      error
+	params   int
+	base     int
+	ctes     []printedCTE
+	scope    *printScope
+	scopes   [8]printScope
+	scopeTop int
 }
 
 type printedCTE struct {
@@ -129,8 +149,15 @@ func (p *printer) query(s *SelectStmt, outer *printScope, spec *CorrelationSpec)
 		p.fail("a query without a body")
 		return
 	}
-	savedScope, savedBase, savedCTEs := p.scope, p.base, len(p.ctes)
-	p.scope = &printScope{stmt: s, outer: outer, spec: spec}
+	savedScope, savedBase, savedCTEs, savedTop := p.scope, p.base, len(p.ctes), p.scopeTop
+	if p.scopeTop < len(p.scopes) {
+		sc := &p.scopes[p.scopeTop]
+		*sc = printScope{stmt: s, outer: outer, spec: spec}
+		p.scope = sc
+		p.scopeTop++
+	} else {
+		p.scope = &printScope{stmt: s, outer: outer, spec: spec}
+	}
 	if s.ParamBase != p.params-p.base {
 		p.fail("placeholders are not in source order")
 	}
@@ -140,7 +167,10 @@ func (p *printer) query(s *SelectStmt, outer *printScope, spec *CorrelationSpec)
 	} else {
 		p.selectBody(s)
 	}
-	p.scope, p.base, p.ctes = savedScope, savedBase, p.ctes[:savedCTEs]
+	if p.scopeTop > savedTop {
+		p.scopes[savedTop] = printScope{}
+	}
+	p.scope, p.base, p.ctes, p.scopeTop = savedScope, savedBase, p.ctes[:savedCTEs], savedTop
 }
 
 func (p *printer) with(w *WithClause) {

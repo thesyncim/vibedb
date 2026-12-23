@@ -305,10 +305,21 @@ func (s *shredder) space(i int) int {
 }
 
 // stringEnd returns the offset after the string opening at i and whether its
-// content is plain (no escapes); -1 when it does not end.
+// content is plain (no escapes or control bytes); -1 when it does not end.
 func stringEnd(src []byte, i int) (int, bool) {
 	const ones, highs = 0x0101010101010101, 0x8080808080808080
 	i++
+	if len(src)-i >= 16 {
+		idx := FindJSONEscape(src[i:])
+		if idx < 0 {
+			return -1, false
+		}
+		i += idx
+		if src[i] == '"' {
+			return i + 1, true
+		}
+		goto escaped
+	}
 	for i+8 <= len(src) {
 		w := binary.LittleEndian.Uint64(src[i:])
 		q := w ^ ones*'"'
@@ -319,18 +330,21 @@ func stringEnd(src []byte, i int) (int, bool) {
 			if src[i] == '"' {
 				return i + 1, true
 			}
-			break
+			goto escaped
 		}
 		i += 8
 	}
 	for ; i < len(src); i++ {
-		if src[i] == '"' {
+		c := src[i]
+		if c == '"' {
 			return i + 1, true
 		}
-		if src[i] == '\\' {
-			break
+		if c == '\\' || c < 0x20 {
+			goto escaped
 		}
 	}
+	return -1, false
+escaped:
 	for ; i < len(src); i++ {
 		switch src[i] {
 		case '\\':

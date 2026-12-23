@@ -121,6 +121,9 @@ func (c *Table) readerFloor(current uint64) uint64 {
 			floor = reader
 		}
 	}
+	if reader := c.rcuEpochs.Minimum(current); reader < floor {
+		floor = reader
+	}
 	return floor
 }
 

@@ -386,7 +386,7 @@ func ReadFrom(r io.Reader) (*SparseIndex, error) {
 
 	for i := uint32(0); i < numDocs; i++ {
 		if (idx.deleted[i>>6] & (uint64(1) << (i & 63))) == 0 {
-			idx.docIDToInternal[idx.docIDs[i]] = i
+			idx.docIDToInternal.set(idx.docIDs[i], i)
 		}
 	}
 
@@ -553,7 +553,7 @@ func ReadFrom(r io.Reader) (*SparseIndex, error) {
 		if idx.listIdx != nil {
 			idx.listIdx[termID] = int32(li)
 		} else {
-			idx.listMap[termID] = int32(li)
+			idx.listMap.set(termID, int32(li))
 		}
 	}
 

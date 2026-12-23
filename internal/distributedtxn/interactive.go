@@ -227,6 +227,7 @@ type InteractiveCoordinator struct {
 	scanValidator ScanFenceValidator
 	// Bind optional scan capabilities once for the life of the participant.
 	pager       scratchPager
+	colPager    ParticipantColumnPager
 	pageSupport interface{ SupportsKeyPages() bool }
 	// spans reports that the participant validates read spans.
 	spans         bool
@@ -278,6 +279,7 @@ func NewInteractiveCoordinator(cfg InteractiveConfig) (*InteractiveCoordinator, 
 		cfg: cfg,
 	}
 	coord.pager, _ = cfg.Participants.(scratchPager)
+	coord.colPager, _ = cfg.Participants.(ParticipantColumnPager)
 	coord.pageSupport, _ = cfg.Participants.(interface{ SupportsKeyPages() bool })
 	coord.spans = CanValidateSpans(cfg.Participants)
 	if !coord.spans {
@@ -1484,6 +1486,31 @@ func (ws *txnWorkspace) findRead(g *txnGroupState, key []byte) int {
 		}
 	}
 	return -1
+}
+
+// hasUncoveredReads reports whether g recorded any read key that is not an
+// active write in g. StageIntents checks and intent-locks every active write
+// key, so a group whose reads are all covered needs no ValidateReads round.
+func (ws *txnWorkspace) hasUncoveredReads(g *txnGroupState) bool {
+	if g.reads.Len() == 0 {
+		return false
+	}
+	if g.activeWrites == 0 || g.reads.Len() > g.activeWrites {
+		return true
+	}
+	for i := 0; i < g.reads.Len(); i++ {
+		rk := ws.slice(g.reads.At(i))
+		if i < g.writes.Len() {
+			if w := g.writes.At(i); w.active && bytes.Equal(ws.slice(w.key), rk) {
+				continue
+			}
+		}
+		idx := ws.findWrite(g, rk)
+		if idx < 0 || !g.writes.At(idx).active {
+			return true
+		}
+	}
+	return false
 }
 
 var txnWorkspacePool = sync.Pool{
@@ -3382,10 +3409,23 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 		return nil
 	}
 	count := 0
+	var inlineUncovered [16]bool
+	var uncovered []bool
+	if len(ws.groups) <= len(inlineUncovered) {
+		uncovered = inlineUncovered[:len(ws.groups)]
+	} else {
+		uncovered = make([]bool, len(ws.groups))
+	}
 	for i := range ws.groups {
-		if ws.groups[i].reads.Len() != 0 || ws.groups[i].spans.Len() != 0 || ws.groups[i].fenceIndex != 0 {
+		g := &ws.groups[i]
+		hasReads := ws.hasUncoveredReads(g)
+		uncovered[i] = hasReads
+		if hasReads || g.spans.Len() != 0 || g.fenceIndex != 0 {
 			count++
 		}
+	}
+	if count == 0 {
+		return nil
 	}
 	var w participantWindow
 	var cancel context.CancelFunc
@@ -3399,7 +3439,8 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 	}
 	for i := range ws.groups {
 		g := &ws.groups[i]
-		if g.reads.Len() == 0 && g.spans.Len() == 0 && g.fenceIndex == 0 {
+		hasReads := uncovered[i]
+		if !hasReads && g.spans.Len() == 0 && g.fenceIndex == 0 {
 			continue
 		}
 		var (
@@ -3410,15 +3451,23 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 		if g.spans.Len() != 0 {
 			spans = groupSpanSet{ws: ws, g: g}
 		}
-		if streams {
-			reads = groupKeySet{ws: ws, g: g}
-		} else {
-			start := len(ws.readKeysBuf)
-			for i := 0; i < g.reads.Len(); i++ {
-				ws.readKeysBuf = append(ws.readKeysBuf, ws.slice(g.reads.At(i)))
+		if hasReads {
+			if streams {
+				reads = groupKeySet{ws: ws, g: g}
+			} else {
+				start := len(ws.readKeysBuf)
+				for j := 0; j < g.reads.Len(); j++ {
+					key := ws.slice(g.reads.At(j))
+					if idx := ws.findWrite(g, key); idx >= 0 && g.writes.At(idx).active {
+						continue
+					}
+					ws.readKeysBuf = append(ws.readKeysBuf, key)
+				}
+				end := len(ws.readKeysBuf)
+				if end > start {
+					keys = ws.readKeysBuf[start:end:end]
+				}
 			}
-			end := len(ws.readKeysBuf)
-			keys = ws.readKeysBuf[start:end:end]
 		}
 		if cancel == nil {
 			return t.validateReadsGroupWithRetry(ctx, g.groupID, keys, reads, spans, commitTS)

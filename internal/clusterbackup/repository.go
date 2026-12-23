@@ -344,27 +344,52 @@ func digestText(digest [sha256.Size]byte) string {
 	return string(raw[:])
 }
 
-func certificateName(digest [sha256.Size]byte) string { return "c-" + digestText(digest) }
-func deletingName(digest [sha256.Size]byte) string    { return "d-" + digestText(digest) }
+func fromLowerHexNibble(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func parseHexDigestLower(s string) (digest [sha256.Size]byte, ok bool) {
+	if len(s) != sha256.Size*2 {
+		return digest, false
+	}
+	for i := range sha256.Size {
+		hi, ok1 := fromLowerHexNibble(s[2*i])
+		lo, ok2 := fromLowerHexNibble(s[2*i+1])
+		if !ok1 || !ok2 {
+			return [sha256.Size]byte{}, false
+		}
+		digest[i] = (hi << 4) | lo
+	}
+	return digest, true
+}
+
+func certificateName(digest [sha256.Size]byte) string { return formatPrefixDigest("c-", digest) }
+func deletingName(digest [sha256.Size]byte) string    { return formatPrefixDigest("d-", digest) }
 func certificateTempName(digest [sha256.Size]byte) string {
-	return "tc-" + digestText(digest)
+	return formatPrefixDigest("tc-", digest)
 }
 func artifactName(digest [sha256.Size]byte, index int) string {
-	return "a-" + digestText(digest) + "-" + strconv.FormatUint(uint64(index), 16)
+	return formatPrefixDigestIndex("a-", digest, uint64(index))
 }
 func artifactTempName(digest [sha256.Size]byte, index int) string {
-	return "ta-" + digestText(digest) + "-" + strconv.FormatUint(uint64(index), 16)
+	return formatPrefixDigestIndex("ta-", digest, uint64(index))
 }
 func liveDraftName(operation [sha256.Size]byte, index int) string {
-	return "lb-" + digestText(operation) + "-" + strconv.FormatUint(uint64(index), 16)
+	return formatPrefixDigestIndex("lb-", operation, uint64(index))
 }
 
 func parseDigestName(name string, prefix string) (digest [sha256.Size]byte, ok bool) {
 	if len(name) != len(prefix)+sha256.Size*2 || name[:len(prefix)] != prefix {
 		return digest, false
 	}
-	n, err := hex.Decode(digest[:], []byte(name[len(prefix):]))
-	return digest, err == nil && n == sha256.Size && digestText(digest) == name[len(prefix):]
+	return parseHexDigestLower(name[len(prefix):])
 }
 
 func parseArtifactName(name string, prefix string) (digest [sha256.Size]byte, index int, ok bool) {
@@ -372,13 +397,16 @@ func parseArtifactName(name string, prefix string) (digest [sha256.Size]byte, in
 	if len(name) <= base+1 || name[:len(prefix)] != prefix || name[base] != '-' {
 		return digest, 0, false
 	}
-	n, err := hex.Decode(digest[:], []byte(name[len(prefix):base]))
-	if err != nil || n != sha256.Size || name[base+1] == '0' && len(name) != base+2 {
+	digest, ok = parseHexDigestLower(name[len(prefix):base])
+	if !ok || name[base+1] == '0' && len(name) != base+2 {
 		return digest, 0, false
 	}
 	value, err := strconv.ParseUint(name[base+1:], 16, 31)
-	return digest, int(value), err == nil && digestText(digest) == name[len(prefix):base] &&
-		strconv.FormatUint(value, 16) == name[base+1:]
+	if err != nil {
+		return digest, 0, false
+	}
+	var numBuf [16]byte
+	return digest, int(value), string(strconv.AppendUint(numBuf[:0], value, 16)) == name[base+1:]
 }
 
 func (r *BackupRepository) recover() error {

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/trgm"
 	"github.com/thesyncim/vibedb/query"
@@ -54,10 +55,37 @@ type trgmIndexEntry struct {
 	dirtyOps   int
 }
 
-type trgmRegistry struct {
-	mu      sync.RWMutex
+type trgmRegistrySnap struct {
 	byName  map[string]*trgmIndexEntry
 	byTable map[string][]*trgmIndexEntry
+}
+
+type trgmRegistry struct {
+	mu      sync.RWMutex
+	snap    atomic.Pointer[trgmRegistrySnap]
+	byName  map[string]*trgmIndexEntry
+	byTable map[string][]*trgmIndexEntry
+}
+
+func (r *trgmRegistry) publishLocked() {
+	if len(r.byName) == 0 {
+		r.snap.Store(nil)
+		return
+	}
+	byName := make(map[string]*trgmIndexEntry, len(r.byName))
+	for k, v := range r.byName {
+		byName[k] = v
+	}
+	var byTable map[string][]*trgmIndexEntry
+	if len(r.byTable) != 0 {
+		byTable = make(map[string][]*trgmIndexEntry, len(r.byTable))
+		for k, v := range r.byTable {
+			cp := make([]*trgmIndexEntry, len(v))
+			copy(cp, v)
+			byTable[k] = cp[:len(cp):len(cp)]
+		}
+	}
+	r.snap.Store(&trgmRegistrySnap{byName: byName, byTable: byTable})
 }
 
 func newTrgmRegistry() *trgmRegistry {
@@ -71,9 +99,11 @@ func (r *trgmRegistry) hasIndexName(name string) bool {
 	if r == nil {
 		return false
 	}
-	r.mu.RLock()
-	_, ok := r.byName[name]
-	r.mu.RUnlock()
+	snap := r.snap.Load()
+	if snap == nil {
+		return false
+	}
+	_, ok := snap.byName[name]
 	return ok
 }
 
@@ -81,47 +111,45 @@ func (r *trgmRegistry) hasTableIndexes(tableName string) bool {
 	if r == nil {
 		return false
 	}
-	r.mu.RLock()
-	n := len(r.byTable[tableName])
-	r.mu.RUnlock()
-	return n > 0
+	snap := r.snap.Load()
+	if snap == nil {
+		return false
+	}
+	return len(snap.byTable[tableName]) > 0
 }
 
 func (r *trgmRegistry) tableEntries(tableName string) []*trgmIndexEntry {
 	if r == nil {
 		return nil
 	}
-	r.mu.RLock()
-	list := r.byTable[tableName]
-	if len(list) == 0 {
-		r.mu.RUnlock()
+	snap := r.snap.Load()
+	if snap == nil {
 		return nil
 	}
-	cp := append([]*trgmIndexEntry(nil), list...)
-	r.mu.RUnlock()
-	return cp
+	return snap.byTable[tableName]
 }
 
 func (r *trgmRegistry) lookup(tableName, colPath string) *trgmIndexEntry {
 	if r == nil {
 		return nil
 	}
-	r.mu.RLock()
-	var matched *trgmIndexEntry
-	for _, e := range r.byTable[tableName] {
+	snap := r.snap.Load()
+	if snap == nil {
+		return nil
+	}
+	for _, e := range snap.byTable[tableName] {
 		if e.meta.ColumnPath == colPath {
-			matched = e
-			break
+			return e
 		}
 	}
-	r.mu.RUnlock()
-	return matched
+	return nil
 }
 
 func (r *trgmRegistry) addEntry(e *trgmIndexEntry) {
 	r.mu.Lock()
 	r.byName[e.meta.Name] = e
 	r.byTable[e.meta.Table] = append(r.byTable[e.meta.Table], e)
+	r.publishLocked()
 	r.mu.Unlock()
 }
 
@@ -145,6 +173,7 @@ func (r *trgmRegistry) removeEntry(name string) *trgmIndexEntry {
 	} else {
 		r.byTable[e.meta.Table] = list
 	}
+	r.publishLocked()
 	return e
 }
 
