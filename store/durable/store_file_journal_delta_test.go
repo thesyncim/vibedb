@@ -1202,13 +1202,20 @@ func TestBufferedJournalDeltaSameKeyHeadroomRotatesAtExplicitFlush(t *testing.T)
 	}
 	keyString := templateHeavyOverlayKey(20)
 	key := []byte(keyString)
-	padding := strings.Repeat("x", 400)
+	var padBuf [400]byte
+	var rng uint64 = 0x9e3779b97f4a7c15
 	var rotations uint64
 	var tailReclaimAdvances uint64
 	for mutation := 1; mutation <= mutations; mutation++ {
 		group := 40 + mutation&1
+		for i := range padBuf {
+			rng ^= rng << 13
+			rng ^= rng >> 7
+			rng ^= rng << 17
+			padBuf[i] = "0123456789abcdef"[rng&15]
+		}
 		raw := fmt.Appendf(nil,
-			`{"group":%d,"padding":"%s"}`, group, padding,
+			`{"group":%d,"padding":"%s"}`, group, padBuf[:],
 		)
 		if created, err := coll.Put(key, raw); err != nil || created {
 			t.Fatalf("Put %d = %v,%v", mutation, created, err)

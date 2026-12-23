@@ -2081,6 +2081,7 @@ func (c *Table) appendPreparedBufferedJournalDeltaLocked(
 			stackEntries[:0], c.primaryUnifiedOverlay.arena, prepared.descs,
 		)
 	}
+	before := c.journal.Cursor()
 	if _, appendErr := c.journal.AppendPreparedDeltaBatch(
 		target, entries, plan,
 	); appendErr != nil {
@@ -2089,11 +2090,12 @@ func (c *Table) appendPreparedBufferedJournalDeltaLocked(
 		}
 		return false, c.poisonJournalCommitOutcomeUnknown(appendErr)
 	}
+	written := c.journal.Cursor() - before
 	c.journalDeltaAppendedGeneration.Store(target)
 	c.journalDeltaRecords.Add(uint64(len(prepared.descs)))
-	c.journalDeltaBytes.Add(uint64(plan.PaddedSize()))
+	c.journalDeltaBytes.Add(written)
 	c.journalDeltaBatchRecords.observe(uint64(len(prepared.descs)))
-	c.journalDeltaBatchBytes.observe(uint64(plan.PaddedSize()))
+	c.journalDeltaBatchBytes.observe(written)
 	return true, nil
 }
 
