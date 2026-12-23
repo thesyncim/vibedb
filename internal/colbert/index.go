@@ -27,7 +27,7 @@ type Index struct {
 	// Document registry and flat token-range index:
 	// tokens of internal slot s occupy [docOffsets[s], docOffsets[s+1]).
 	docIDs          []uint64
-	docIDToInternal map[uint64]uint32
+	docIDToInternal u64ToU32Table
 	docOffsets      []uint32
 	deleted         []uint64
 	deletedCount    int
@@ -83,16 +83,16 @@ func New(cfg Config) (*Index, error) {
 		return nil, err
 	}
 	idx := &Index{
-		cfg:             norm,
-		dim:             norm.Dim,
-		quant:           norm.Quantization,
-		f32Stride:       align8(norm.Dim),
-		sq8Stride:       align16(norm.Dim),
-		planeBytes:      bitplaneBytesForDim(norm.Dim),
-		docIDs:          make([]uint64, 0, norm.InitialDocs),
-		docIDToInternal: make(map[uint64]uint32, norm.InitialDocs),
-		docOffsets:      make([]uint32, 1, norm.InitialDocs+1),
+		cfg:        norm,
+		dim:        norm.Dim,
+		quant:      norm.Quantization,
+		f32Stride:  align8(norm.Dim),
+		sq8Stride:  align16(norm.Dim),
+		planeBytes: bitplaneBytesForDim(norm.Dim),
+		docIDs:     make([]uint64, 0, norm.InitialDocs),
+		docOffsets: make([]uint32, 1, norm.InitialDocs+1),
 	}
+	idx.docIDToInternal.init(norm.InitialDocs)
 	if norm.InitialDocs > 0 {
 		idx.deleted = make([]uint64, (norm.InitialDocs+63)/64)
 	}
@@ -143,13 +143,11 @@ func (idx *Index) Insert(docID uint64, tokens []float32) error {
 		return ErrIndexFull
 	}
 
-	if oldSlot, exists := idx.docIDToInternal[docID]; exists {
+	slot := uint32(len(idx.docIDs))
+	if oldSlot, exists := idx.docIDToInternal.set(docID, slot); exists {
 		idx.markDeletedLocked(oldSlot)
 	}
-
-	slot := uint32(len(idx.docIDs))
 	idx.docIDs = append(idx.docIDs, docID)
-	idx.docIDToInternal[docID] = slot
 	if needWords := (len(idx.docIDs) + 63) / 64; len(idx.deleted) < needWords {
 		idx.deleted = append(idx.deleted, 0)
 	}
@@ -209,11 +207,10 @@ func (idx *Index) Delete(docID uint64) bool {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
-	slot, exists := idx.docIDToInternal[docID]
+	slot, exists := idx.docIDToInternal.del(docID)
 	if !exists {
 		return false
 	}
-	delete(idx.docIDToInternal, docID)
 	return idx.markDeletedLocked(slot)
 }
 
@@ -367,7 +364,7 @@ func (idx *Index) ScoreDoc(queryTokens []float32, docID uint64, scratch *SearchS
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
-	slot, exists := idx.docIDToInternal[docID]
+	slot, exists := idx.docIDToInternal.get(docID)
 	if !exists {
 		return 0, false, nil
 	}
@@ -419,7 +416,7 @@ func (idx *Index) RerankInto(queryTokens []float32, candidateDocIDs []uint64, k 
 
 	heap := scratch.heap[:0]
 	for _, docID := range candidateDocIDs {
-		slot, exists := idx.docIDToInternal[docID]
+		slot, exists := idx.docIDToInternal.get(docID)
 		if !exists {
 			continue
 		}

@@ -112,7 +112,7 @@ func (idx *Index) ScoreExactBatchWithScratch(query []float32, docIDs []uint64, s
 	}
 
 	for i, docID := range docIDs {
-		nodeID, ok := idx.idToNode[docID]
+		nodeID, ok := idx.idToNode.get(docID)
 		if !ok {
 			outFound[i] = false
 			outDists[i] = 0
