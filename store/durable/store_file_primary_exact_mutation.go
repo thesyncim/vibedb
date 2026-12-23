@@ -1721,7 +1721,34 @@ func (c *Table) prepareStructuralExactLocked(
 		}
 	}
 	c.primaryExactStructuralRebuilds.Add(1)
-	affected := make(map[storeio.BucketID]bool)
+	if len(c.structuralExactReencoded)+len(c.structuralExactRemoved) <= 16 {
+		var affectedBuf [16]storeio.BucketID
+		n := 0
+		for bucket := range c.structuralExactReencoded {
+			affectedBuf[n] = bucket
+			n++
+		}
+		for _, bucket := range c.structuralExactRemoved {
+			affectedBuf[n] = bucket
+			n++
+		}
+		affected := affectedBuf[:n]
+		return c.prepareFoldedPrimaryExact(
+			^uint64(0), generation,
+			func(b storeio.BucketID) bool {
+				for _, cand := range affected {
+					if cand == b {
+						return true
+					}
+				}
+				return false
+			},
+			nil,
+			c.structuralExactReencoded,
+			nil,
+		)
+	}
+	affected := make(map[storeio.BucketID]bool, len(c.structuralExactReencoded)+len(c.structuralExactRemoved))
 	for bucket := range c.structuralExactReencoded {
 		affected[bucket] = true
 	}

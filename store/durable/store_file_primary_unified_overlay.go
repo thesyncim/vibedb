@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/bits"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -626,13 +627,16 @@ func (o *primaryUnifiedOverlay) chooseLargeUnindexedSlotWithAdditional(
 	used := additional
 	folded := o.folded.Load()
 	bucketSlot, found := o.bucketSlot(bucket)
+	records := o.records
+	recordsLen := uint32(len(records))
+	bucket32 := uint32(bucket)
 	if found {
 		for head := o.buckets[bucketSlot].head.Load(); head != 0; {
-			if int(head) > len(o.records) {
+			if head > recordsLen {
 				return 0, false
 			}
-			record := &o.records[head-1]
-			if record.bucket != uint32(bucket) || record.generation <= folded {
+			record := &records[head-1]
+			if record.bucket != bucket32 || record.generation <= folded {
 				break
 			}
 			used[record.slot>>6] |= uint64(1) << uint(record.slot&63)
@@ -643,10 +647,21 @@ func (o *primaryUnifiedOverlay) chooseLargeUnindexedSlotWithAdditional(
 		}
 	}
 	start := uint8(hash)
-	for step := 0; step < storeio.CommonPrimaryLeafWideSlots; step++ {
-		slot := start + uint8(step)
-		if used[slot>>6]&(uint64(1)<<uint(slot&63)) == 0 {
-			return slot, true
+	startWord := int(start >> 6)
+	startBit := uint(start & 63)
+	if w := ^used[startWord] >> startBit; w != 0 {
+		return uint8((startWord << 6) + int(startBit) + bits.TrailingZeros64(w)), true
+	}
+	for step := 1; step < len(used); step++ {
+		wordIdx := (startWord + step) & (len(used) - 1)
+		if w := ^used[wordIdx]; w != 0 {
+			return uint8((wordIdx << 6) + bits.TrailingZeros64(w)), true
+		}
+	}
+	if startBit != 0 {
+		mask := (uint64(1) << startBit) - 1
+		if w := ^used[startWord] & mask; w != 0 {
+			return uint8((startWord << 6) + bits.TrailingZeros64(w)), true
 		}
 	}
 	return 0, false
@@ -673,23 +688,27 @@ func (o *primaryUnifiedOverlay) lookup(
 	if bStale := o.bucketStaleBefore(bucket, generation); bStale > stale {
 		stale = bStale
 	}
+	records := o.records
+	arena := o.arena
+	arenaLen := uint64(len(arena))
+	bucket32 := uint32(bucket)
 	head := o.heads[hash&(primaryUnifiedOverlayTable-1)].Load()
 	for head != 0 {
-		record := &o.records[head-1]
+		record := &records[head-1]
 		if record.generation <= stale {
 			head = record.previous
 			continue
 		}
 		if record.generation <= generation &&
-			record.bucket == uint32(bucket) &&
+			record.bucket == bucket32 &&
 			record.hash == hash &&
-			int(record.keyOffset)+int(record.keyLen) <= len(o.arena) &&
+			uint64(record.keyOffset)+uint64(record.keyLen) <= arenaLen &&
 			bytes.Equal(
-				o.arena[record.keyOffset:uint32(record.keyOffset)+uint32(record.keyLen)],
+				arena[record.keyOffset:uint32(record.keyOffset)+uint32(record.keyLen)],
 				key,
 			) {
 			end := uint64(record.valueOff) + uint64(record.valueLen)
-			if end > uint64(len(o.arena)) {
+			if end > arenaLen {
 				return nil, primaryUnifiedOverlayMissing, 0
 			}
 			if record.kind == primaryUnifiedOverlayDelete {
@@ -698,7 +717,7 @@ func (o *primaryUnifiedOverlay) lookup(
 			if record.kind != primaryUnifiedOverlayPut {
 				return nil, primaryUnifiedOverlayMissing, 0
 			}
-			return o.arena[record.valueOff:uint32(end):uint32(end)],
+			return arena[record.valueOff:uint32(end):uint32(end)],
 				primaryUnifiedOverlayValue, record.slot
 		}
 		head = record.previous
@@ -1700,14 +1719,21 @@ func (o *primaryUnifiedOverlay) latestBucketRecordsUnorderedFromHead(
 	if o == nil || dst == nil || head == 0 || generation <= afterGeneration {
 		return 0, nil
 	}
+	records := o.records
+	recordsLen := uint32(len(records))
+	arena := o.arena
+	arenaLen := uint64(len(arena))
+	bucket32 := uint32(bucket)
 	count := int(o.count.Load())
-	if count > len(o.records) {
+	if count > len(records) {
 		return 0, storeio.ErrCommonPrimaryLeafCorrupt
 	}
+	count32 := uint32(count)
 	used := o.used.Load()
-	if used > uint32(len(o.arena)) {
+	if used > uint32(len(arena)) {
 		return 0, storeio.ErrCommonPrimaryLeafCorrupt
 	}
+	used64 := uint64(used)
 	var seenSlots [storeio.CommonPrimaryLeafWideSlots / 64]uint64
 	n := 0
 	newerGeneration := uint64(0)
@@ -1717,12 +1743,12 @@ func (o *primaryUnifiedOverlay) latestBucketRecordsUnorderedFromHead(
 		// one completely initialized future record beyond those two watermarks.
 		// Validate it against immutable backing storage, but require the tighter
 		// published watermarks before accepting any record visible at generation.
-		if head > uint32(len(o.records)) {
+		if head > recordsLen {
 			return 0, storeio.ErrCommonPrimaryLeafCorrupt
 		}
 		index := head - 1
-		record := &o.records[index]
-		if record.bucket != uint32(bucket) {
+		record := &records[index]
+		if record.bucket != bucket32 {
 			return 0, storeio.ErrCommonPrimaryLeafCorrupt
 		}
 		// A checkpoint-group batch publishes several immutable records at one
@@ -1743,9 +1769,9 @@ func (o *primaryUnifiedOverlay) latestBucketRecordsUnorderedFromHead(
 		head = next
 		keyEnd := uint64(record.keyOffset) + uint64(record.keyLen)
 		valueEnd := uint64(record.valueOff) + uint64(record.valueLen)
-		if record.keyLen == 0 || keyEnd > uint64(len(o.arena)) ||
+		if record.keyLen == 0 || keyEnd > arenaLen ||
 			uint64(record.valueOff) != keyEnd ||
-			valueEnd > uint64(len(o.arena)) ||
+			valueEnd > arenaLen ||
 			record.kind == primaryUnifiedOverlayPut &&
 				record.valueLen == 0 ||
 			record.kind == primaryUnifiedOverlayDelete && record.valueLen != 0 ||
@@ -1756,15 +1782,14 @@ func (o *primaryUnifiedOverlay) latestBucketRecordsUnorderedFromHead(
 		if record.generation > generation {
 			continue
 		}
-		if index >= uint32(count) || valueEnd > uint64(used) {
+		if index >= count32 || valueEnd > used64 {
 			return 0, storeio.ErrCommonPrimaryLeafCorrupt
 		}
-		key := o.arena[record.keyOffset:uint32(keyEnd):uint32(keyEnd)]
 		slot := int(record.slot)
 		word := slot >> 6
 		bit := uint64(1) << uint(slot&63)
 		if seenSlots[word]&bit != 0 {
-			other := &o.records[dst[slot]]
+			other := &records[dst[slot]]
 			// A same-generation bucket chain is valid only for distinct final
 			// keys from one checkpoint batch. prepareBatch rejects duplicate
 			// keys, so seeing the same stable slot again at that generation
@@ -1775,12 +1800,12 @@ func (o *primaryUnifiedOverlay) latestBucketRecordsUnorderedFromHead(
 				return 0, storeio.ErrCommonPrimaryLeafCorrupt
 			}
 			otherEnd := uint64(other.keyOffset) + uint64(other.keyLen)
-			if other.keyLen == 0 || otherEnd > uint64(used) {
+			if other.keyLen == 0 || otherEnd > used64 {
 				return 0, storeio.ErrCommonPrimaryLeafCorrupt
 			}
 			if !bytes.Equal(
-				key,
-				o.arena[other.keyOffset:uint32(otherEnd):uint32(otherEnd)],
+				arena[record.keyOffset:uint32(keyEnd):uint32(keyEnd)],
+				arena[other.keyOffset:uint32(otherEnd):uint32(otherEnd)],
 			) {
 				return 0, storeio.ErrCommonPrimaryLeafCorrupt
 			}
@@ -1793,17 +1818,18 @@ func (o *primaryUnifiedOverlay) latestBucketRecordsUnorderedFromHead(
 		dst[slot] = uint16(index)
 		n++
 	}
-	// Compact the slot-index table in place. The output index never advances
-	// beyond the slot currently being read, so writing the dense prefix cannot
-	// overwrite an unseen slot's saved record index.
+	// Compact the slot-index table in place using word-level trailing-zero
+	// iteration. Slot order stays strictly ascending, so the write cursor never
+	// overtakes an unread slot.
 	n = 0
-	for slot := range len(dst) {
-		if seenSlots[slot>>6]&(uint64(1)<<uint(slot&63)) == 0 {
-			continue
+	for wordIdx, word := range seenSlots {
+		base := wordIdx << 6
+		for word != 0 {
+			bit := bits.TrailingZeros64(word)
+			dst[n] = dst[base+bit]
+			n++
+			word &= word - 1
 		}
-		index := dst[slot]
-		dst[n] = index
-		n++
 	}
 	return n, nil
 }
@@ -1843,19 +1869,24 @@ func (o *primaryUnifiedOverlay) sortLatestBucketRecords(
 	dst *[storeio.CommonPrimaryLeafWideSlots]uint16,
 	n int,
 ) (int, error) {
+	if n <= 1 {
+		return n, nil
+	}
+	records := o.records
+	arena := o.arena
 	const insertionSortLimit = 12
 	if n <= insertionSortLimit {
 		for i := 1; i < n; i++ {
 			index := dst[i]
-			record := &o.records[index]
+			record := &records[index]
 			end := record.keyOffset + uint32(record.keyLen)
-			key := o.arena[record.keyOffset:end:end]
+			key := arena[record.keyOffset:end:end]
 			at := i
 			for at > 0 {
-				previous := &o.records[dst[at-1]]
+				previous := &records[dst[at-1]]
 				previousEnd := previous.keyOffset + uint32(previous.keyLen)
 				previousKey :=
-					o.arena[previous.keyOffset:previousEnd:previousEnd]
+					arena[previous.keyOffset:previousEnd:previousEnd]
 				if bytes.Compare(previousKey, key) <= 0 {
 					break
 				}
@@ -1866,13 +1897,13 @@ func (o *primaryUnifiedOverlay) sortLatestBucketRecords(
 		}
 	} else {
 		slices.SortFunc(dst[:n], func(a, b uint16) int {
-			left := &o.records[a]
+			left := &records[a]
 			leftEnd := left.keyOffset + uint32(left.keyLen)
-			right := &o.records[b]
+			right := &records[b]
 			rightEnd := right.keyOffset + uint32(right.keyLen)
 			return bytes.Compare(
-				o.arena[left.keyOffset:leftEnd:leftEnd],
-				o.arena[right.keyOffset:rightEnd:rightEnd],
+				arena[left.keyOffset:leftEnd:leftEnd],
+				arena[right.keyOffset:rightEnd:rightEnd],
 			)
 		})
 	}
@@ -1880,13 +1911,13 @@ func (o *primaryUnifiedOverlay) sortLatestBucketRecords(
 	// walk. Sorting makes the converse invariant equally cheap to verify: the
 	// same key may not be assigned to two distinct stable slots.
 	for i := 1; i < n; i++ {
-		previous := &o.records[dst[i-1]]
+		previous := &records[dst[i-1]]
 		previousEnd := previous.keyOffset + uint32(previous.keyLen)
-		current := &o.records[dst[i]]
+		current := &records[dst[i]]
 		currentEnd := current.keyOffset + uint32(current.keyLen)
 		if bytes.Equal(
-			o.arena[previous.keyOffset:previousEnd:previousEnd],
-			o.arena[current.keyOffset:currentEnd:currentEnd],
+			arena[previous.keyOffset:previousEnd:previousEnd],
+			arena[current.keyOffset:currentEnd:currentEnd],
 		) {
 			return 0, storeio.ErrCommonPrimaryLeafCorrupt
 		}
