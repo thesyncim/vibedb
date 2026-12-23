@@ -750,13 +750,13 @@ func encodeSOTARowPayloadInto(dst []byte, schema storeio.VPK1Schema, row *SOTARo
 
 func decodeSOTARowPayloadInto(dst *SOTARow, schema storeio.VPK1Schema, key, val []byte) error {
 	if len(key) != 8 {
-		return storeio.ErrVJW2Corrupt
+		return storeio.ErrVJWCorrupt
 	}
 	pk := int64(binary.LittleEndian.Uint64(key))
 	colCount := len(schema.Cols)
 	nullBytes := (colCount + 7) >> 3
 	if len(val) < nullBytes {
-		return storeio.ErrVJW2Corrupt
+		return storeio.ErrVJWCorrupt
 	}
 	bmp := val[:nullBytes]
 	pos := nullBytes
@@ -772,21 +772,21 @@ func decodeSOTARowPayloadInto(dst *SOTARow, schema storeio.VPK1Schema, key, val 
 		switch schema.Cols[c].Kind {
 		case storeio.VPK1Int64:
 			if pos+8 > len(val) {
-				return storeio.ErrVJW2Corrupt
+				return storeio.ErrVJWCorrupt
 			}
 			dst.Ints[c] = int64(binary.LittleEndian.Uint64(val[pos : pos+8]))
 			dst.Valid[c] = true
 			pos += 8
 		case storeio.VPK1Float64:
 			if pos+8 > len(val) {
-				return storeio.ErrVJW2Corrupt
+				return storeio.ErrVJWCorrupt
 			}
 			dst.Floats[c] = math.Float64frombits(binary.LittleEndian.Uint64(val[pos : pos+8]))
 			dst.Valid[c] = true
 			pos += 8
 		case storeio.VPK1Bool:
 			if pos+1 > len(val) {
-				return storeio.ErrVJW2Corrupt
+				return storeio.ErrVJWCorrupt
 			}
 			dst.Bools[c] = val[pos] != 0
 			dst.Valid[c] = true
@@ -794,7 +794,7 @@ func decodeSOTARowPayloadInto(dst *SOTARow, schema storeio.VPK1Schema, key, val 
 		case storeio.VPK1String:
 			sLen, n := binary.Uvarint(val[pos:])
 			if n <= 0 || sLen > uint64(len(val)-pos-n) {
-				return storeio.ErrVJW2Corrupt
+				return storeio.ErrVJWCorrupt
 			}
 			pos += n
 			off := uint32(len(dst.StrBuf))
@@ -806,7 +806,7 @@ func decodeSOTARowPayloadInto(dst *SOTARow, schema storeio.VPK1Schema, key, val 
 		}
 	}
 	if pos != len(val) {
-		return storeio.ErrVJW2Corrupt
+		return storeio.ErrVJWCorrupt
 	}
 	return nil
 }
@@ -875,7 +875,7 @@ type SOTAEngine struct {
 	walBuf    []byte
 	walBufPos int
 	walBytes  int64
-	groupWAL  *storeio.VJW2GroupWAL
+	groupWAL  *storeio.VJWGroupWAL
 
 	nextLSN       atomic.Uint64
 	maxAppliedLSN uint64
@@ -998,7 +998,7 @@ func OpenSOTAEngine(opts SOTAEngineOptions) (*SOTAEngine, error) {
 	var walValidEnd int64
 	if rawWAL, err := os.ReadFile(walPath); err == nil {
 		var tmpRow SOTARow
-		validEnd, _, serr := storeio.ScanVJW2Stream(rawWAL, func(rec storeio.VJW2Record) error {
+		validEnd, _, serr := storeio.ScanVJWStream(rawWAL, func(rec storeio.VJWRecord) error {
 			if rec.LSN > maxLSN {
 				maxLSN = rec.LSN
 			}
@@ -1072,13 +1072,13 @@ func (e *SOTAEngine) startWAL(opts SOTAEngineOptions) error {
 	}
 	ringBytes := opts.WALRingBytes
 	if ringBytes <= 0 {
-		ringBytes = storeio.DefaultVJW2RingBytes
+		ringBytes = storeio.DefaultVJWRingBytes
 	}
 	maxSlots := opts.WALMaxSlots
 	if maxSlots <= 0 {
-		maxSlots = storeio.DefaultVJW2MaxSlots
+		maxSlots = storeio.DefaultVJWMaxSlots
 	}
-	gw, err := storeio.NewVJW2GroupWAL(e.walFile, storeio.VJW2Options{
+	gw, err := storeio.NewVJWGroupWAL(e.walFile, storeio.VJWOptions{
 		RingBytes: ringBytes,
 		MaxSlots:  maxSlots,
 		PowerSafe: e.syncMode == SOTASyncPowerSafe,
@@ -1118,40 +1118,40 @@ func (e *SOTAEngine) cleanupOrphans(validSeqs map[uint64]bool) {
 	}
 }
 
-func (e *SOTAEngine) replayRecordLocked(rec storeio.VJW2Record, tmpRow *SOTARow) error {
+func (e *SOTAEngine) replayRecordLocked(rec storeio.VJWRecord, tmpRow *SOTARow) error {
 	switch rec.Op {
-	case storeio.VJW2OpPut:
+	case storeio.VJWOpPut:
 		if err := decodeSOTARowPayloadInto(tmpRow, e.schema, rec.Key, rec.Val); err != nil {
 			return err
 		}
 		e.applyPutLocked(tmpRow.Ints[0], tmpRow, rec.LSN)
 		return nil
-	case storeio.VJW2OpDelete:
+	case storeio.VJWOpDelete:
 		if len(rec.Key) != 8 {
-			return storeio.ErrVJW2Corrupt
+			return storeio.ErrVJWCorrupt
 		}
 		pk := int64(binary.LittleEndian.Uint64(rec.Key))
 		e.applyDeleteLocked(pk, rec.LSN)
 		return nil
-	case storeio.VJW2OpBatch:
+	case storeio.VJWOpBatch:
 		// Format: count(u32 LE) | repeated [op(u8) | keyLen(u32) | valLen(u32) | key | val].
 		if len(rec.Val) < 4 {
-			return storeio.ErrVJW2Corrupt
+			return storeio.ErrVJWCorrupt
 		}
 		cnt := int(binary.LittleEndian.Uint32(rec.Val[0:4]))
 		pos := 4
 		for range cnt {
 			if pos+9 > len(rec.Val) {
-				return storeio.ErrVJW2Corrupt
+				return storeio.ErrVJWCorrupt
 			}
-			op := storeio.VJW2Op(rec.Val[pos])
+			op := storeio.VJWOp(rec.Val[pos])
 			kLen := int(binary.LittleEndian.Uint32(rec.Val[pos+1 : pos+5]))
 			vLen := int(binary.LittleEndian.Uint32(rec.Val[pos+5 : pos+9]))
 			pos += 9
 			if pos+kLen+vLen > len(rec.Val) {
-				return storeio.ErrVJW2Corrupt
+				return storeio.ErrVJWCorrupt
 			}
-			sub := storeio.VJW2Record{
+			sub := storeio.VJWRecord{
 				Op:  op,
 				LSN: rec.LSN,
 				Key: rec.Val[pos : pos+kLen],
@@ -1163,11 +1163,11 @@ func (e *SOTAEngine) replayRecordLocked(rec storeio.VJW2Record, tmpRow *SOTARow)
 			}
 		}
 		if pos != len(rec.Val) {
-			return storeio.ErrVJW2Corrupt
+			return storeio.ErrVJWCorrupt
 		}
 		return nil
 	default:
-		return storeio.ErrVJW2Corrupt
+		return storeio.ErrVJWCorrupt
 	}
 }
 
@@ -1281,7 +1281,7 @@ func (e *SOTAEngine) Put(row *SOTARow) (uint64, error) {
 	var valStack [256]byte
 	valBuf := encodeSOTARowPayloadInto(valStack[:0], e.schema, row)
 	lsn := e.nextLSN.Add(1)
-	if err := e.groupWAL.AppendWithLSN(storeio.VJW2OpPut, lsn, keyBuf[:], valBuf); err != nil {
+	if err := e.groupWAL.AppendWithLSN(storeio.VJWOpPut, lsn, keyBuf[:], valBuf); err != nil {
 		return 0, err
 	}
 	e.mu.Lock()
@@ -1303,7 +1303,7 @@ func (e *SOTAEngine) putBuffered(pk int64, row *SOTARow) (uint64, error) {
 	lsn := e.nextLSN.Add(1)
 	binary.LittleEndian.PutUint64(e.encKey[:], uint64(pk))
 	e.encVal = encodeSOTARowPayloadInto(e.encVal[:0], e.schema, row)
-	need, err := storeio.VJW2EncodedSize(8, len(e.encVal))
+	need, err := storeio.VJWEncodedSize(8, len(e.encVal))
 	if err != nil {
 		e.mu.Unlock()
 		return 0, err
@@ -1317,7 +1317,7 @@ func (e *SOTAEngine) putBuffered(pk int64, row *SOTARow) (uint64, error) {
 			e.walBuf = make([]byte, need*2)
 		}
 	}
-	out, err := storeio.EncodeVJW2Into(e.walBuf[:e.walBufPos], storeio.VJW2OpPut, lsn, e.encKey[:], e.encVal)
+	out, err := storeio.EncodeVJWInto(e.walBuf[:e.walBufPos], storeio.VJWOpPut, lsn, e.encKey[:], e.encVal)
 	if err != nil {
 		e.mu.Unlock()
 		return 0, err
@@ -1338,7 +1338,7 @@ func (e *SOTAEngine) Delete(pk int64) (uint64, error) {
 		}
 		lsn := e.nextLSN.Add(1)
 		binary.LittleEndian.PutUint64(e.encKey[:], uint64(pk))
-		need, err := storeio.VJW2EncodedSize(8, 0)
+		need, err := storeio.VJWEncodedSize(8, 0)
 		if err != nil {
 			e.mu.Unlock()
 			return 0, err
@@ -1349,7 +1349,7 @@ func (e *SOTAEngine) Delete(pk int64) (uint64, error) {
 				return 0, err
 			}
 		}
-		out, err := storeio.EncodeVJW2Into(e.walBuf[:e.walBufPos], storeio.VJW2OpDelete, lsn, e.encKey[:], nil)
+		out, err := storeio.EncodeVJWInto(e.walBuf[:e.walBufPos], storeio.VJWOpDelete, lsn, e.encKey[:], nil)
 		if err != nil {
 			e.mu.Unlock()
 			return 0, err
@@ -1362,7 +1362,7 @@ func (e *SOTAEngine) Delete(pk int64) (uint64, error) {
 	var keyBuf [8]byte
 	binary.LittleEndian.PutUint64(keyBuf[:], uint64(pk))
 	lsn := e.nextLSN.Add(1)
-	if err := e.groupWAL.AppendWithLSN(storeio.VJW2OpDelete, lsn, keyBuf[:], nil); err != nil {
+	if err := e.groupWAL.AppendWithLSN(storeio.VJWOpDelete, lsn, keyBuf[:], nil); err != nil {
 		return 0, err
 	}
 	e.mu.Lock()
@@ -1946,9 +1946,9 @@ func (e *SOTAEngine) truncateWALLocked() error {
 	e.walBufPos = 0
 	e.walBytes = 0
 	if e.syncMode != SOTASyncBuffered {
-		gw, err := storeio.NewVJW2GroupWAL(e.walFile, storeio.VJW2Options{
-			RingBytes: storeio.DefaultVJW2RingBytes,
-			MaxSlots:  storeio.DefaultVJW2MaxSlots,
+		gw, err := storeio.NewVJWGroupWAL(e.walFile, storeio.VJWOptions{
+			RingBytes: storeio.DefaultVJWRingBytes,
+			MaxSlots:  storeio.DefaultVJWMaxSlots,
 			PowerSafe: e.syncMode == SOTASyncPowerSafe,
 			OwnsFile:  false,
 		})

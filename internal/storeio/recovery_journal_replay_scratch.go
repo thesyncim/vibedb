@@ -9,12 +9,12 @@ const recoveryReplayRetainedBytes = 4 << 20
 const recoveryReplayRetainedEntries = 16384
 
 type recoveryReplayScratch struct {
-	mu        sync.Mutex
-	buffer    []byte
-	entries   []RecoveryBatchEntry
-	vjw1Raw   []byte
-	vjw1Arena []byte
-	closed    bool
+	mu       sync.Mutex
+	buffer   []byte
+	entries  []RecoveryBatchEntry
+	vjwRaw   []byte
+	vjwArena []byte
+	closed   bool
 }
 
 func (s *recoveryReplayScratch) take() []byte {
@@ -33,11 +33,11 @@ func (s *recoveryReplayScratch) takeEntries() []RecoveryBatchEntry {
 	return entries[:0]
 }
 
-func (s *recoveryReplayScratch) takeVJW1() vjw1DecodeScratch {
+func (s *recoveryReplayScratch) takeVJW() vjwDecodeScratch {
 	s.mu.Lock()
-	sc := vjw1DecodeScratch{raw: s.vjw1Raw[:0], arena: s.vjw1Arena[:0]}
-	s.vjw1Raw = nil
-	s.vjw1Arena = nil
+	sc := vjwDecodeScratch{raw: s.vjwRaw[:0], arena: s.vjwArena[:0]}
+	s.vjwRaw = nil
+	s.vjwArena = nil
 	s.mu.Unlock()
 	return sc
 }
@@ -68,14 +68,14 @@ func (s *recoveryReplayScratch) putEntries(entries []RecoveryBatchEntry) {
 	s.mu.Unlock()
 }
 
-func (s *recoveryReplayScratch) putVJW1(sc vjw1DecodeScratch) {
+func (s *recoveryReplayScratch) putVJW(sc vjwDecodeScratch) {
 	s.mu.Lock()
 	if !s.closed {
-		if cap(sc.raw) > cap(s.vjw1Raw) && cap(sc.raw) <= recoveryReplayRetainedBytes {
-			s.vjw1Raw = sc.raw[:0]
+		if cap(sc.raw) > cap(s.vjwRaw) && cap(sc.raw) <= recoveryReplayRetainedBytes {
+			s.vjwRaw = sc.raw[:0]
 		}
-		if cap(sc.arena) > cap(s.vjw1Arena) && cap(sc.arena) <= recoveryReplayRetainedBytes {
-			s.vjw1Arena = sc.arena[:0]
+		if cap(sc.arena) > cap(s.vjwArena) && cap(sc.arena) <= recoveryReplayRetainedBytes {
+			s.vjwArena = sc.arena[:0]
 		}
 	}
 	s.mu.Unlock()
@@ -86,7 +86,7 @@ func (s *recoveryReplayScratch) close() {
 	s.closed = true
 	s.buffer = nil
 	s.entries = nil
-	s.vjw1Raw = nil
-	s.vjw1Arena = nil
+	s.vjwRaw = nil
+	s.vjwArena = nil
 	s.mu.Unlock()
 }
