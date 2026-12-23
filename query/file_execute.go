@@ -310,6 +310,8 @@ type fileWorkspace struct {
 	spans []*fileSpanReader
 	// fastGroups is the zero-alloc open-addressed table for single-int GROUP BY.
 	fastGroups fastIntGroupTable
+	// fastFilter holds reusable sink state for single-column fast COUNT/MIN/MAX.
+	fastFilter fastColumnFilterState
 
 	// columnar holds reusable scratch buffers for direct "VCSB" columnar scans.
 	columnar *fileColumnarScratch
@@ -355,6 +357,7 @@ func (w *fileWorkspace) release() {
 	w.workers, w.bound, w.merge = nil, 0, nil
 	w.columns, w.spans = fileColumns{}, nil
 	w.fastGroups.release()
+	w.fastFilter.release()
 	w.segments = nil
 	w.arenas = nil
 	w.compact = [2]fileArena{}
@@ -817,56 +820,8 @@ func (p *plan) runFileInto(
 		}
 		return directErr
 	}
-	extremaColumns, extremaRows, handled, directErr :=
-		p.runDirectFileIntegerExtrema(snapshot, e)
-	if handled {
-		// The strict extrema lane performs one serial storage scan and reduces
-		// the typed column without token-filter fallback work.
-		stats.Workers = 1
-		stats.RowsScanned = extremaRows
-		stats.CoveringColumns = extremaColumns
-		e.Stats = stats
-		if directErr == nil {
-			directErr = e.Workspace.checkCanceled()
-		}
-		return directErr
-	}
-	intervalFilter, handled, directErr := p.runDirectFileTokenIntegerIntervalCount(snapshot, e)
-	if handled {
-		// The strict FOR interval lane is a serial full scan with no row
-		// fallback, just like the one-bound ordered lane.
-		stats.Workers = 1
-		stats.RowsScanned = intervalFilter.scanned
-		stats.TokenFilterRows = intervalFilter.token
-		stats.TokenFilterFallbackRows = intervalFilter.fallback
-		e.Stats = stats
-		if directErr == nil {
-			directErr = e.Workspace.checkCanceled()
-		}
-		return directErr
-	}
-	orderedFilter, handled, directErr := p.runDirectFileTokenIntegerOrderCount(snapshot, e)
-	if handled {
-		// The strict FOR lane is a serial full scan with no row fallback.
-		stats.Workers = 1
-		stats.RowsScanned = orderedFilter.scanned
-		stats.TokenFilterRows = orderedFilter.token
-		stats.TokenFilterFallbackRows = orderedFilter.fallback
-		e.Stats = stats
-		if directErr == nil {
-			directErr = e.Workspace.checkCanceled()
-		}
-		return directErr
-	}
-	tokenFilter, handled, directErr := p.runDirectFileTokenScalarCount(snapshot, e)
-	if handled {
-		// FilterEqCount is a serial storage-native scan. Reporting the normalized
-		// worker setting here would imply parallel work that did not happen.
-		stats.Workers = 1
-		stats.RowsScanned = tokenFilter.scanned
-		stats.TokenFilterRows = tokenFilter.token
-		stats.TokenFilterFallbackRows = tokenFilter.fallback
-		e.Stats = stats
+	if packedStats, handled, directErr := p.tryRunFastColumnFilterPacked(snapshot, e, stats); handled {
+		e.Stats = packedStats
 		if directErr == nil {
 			directErr = e.Workspace.checkCanceled()
 		}
@@ -1160,6 +1115,11 @@ func (p *plan) runFileSnapshotBatched(
 	}
 	if inline && columns != nil && p.grouped && rangeSource == nil && skipFilter == nil {
 		if res, fastStats, handled, fastErr := p.tryRunFastIntGroups(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
+			return res, fastStats, fastErr
+		}
+	}
+	if overlay == nil && columns != nil && p.singleRow && rangeSource == nil && n.workers == 1 {
+		if res, fastStats, handled, fastErr := p.tryRunFastColumnFilter(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
 			return res, fastStats, fastErr
 		}
 	}

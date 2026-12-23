@@ -53,8 +53,14 @@ type colwireColPlan struct {
 // slices or intermediate JSON byte buffers. Reuse one instance across batches
 // for zero-allocation encoding.
 type ColwireDataRowWriter struct {
-	plans []colwireColPlan
-	enc   rowEncoder
+	plans         []colwireColPlan
+	enc           rowEncoder
+	dec           *colwire.Decoder
+	cols          []column
+	formats       []int16
+	fallback      bool
+	fallbackReady bool
+	verifyBuf     []byte
 }
 
 // Release drops references to the last decoded batch while keeping capacities.
@@ -73,7 +79,263 @@ func (w *ColwireDataRowWriter) Release() {
 			w.plans[i].multi.Release()
 		}
 	}
+	w.dec = nil
+	w.cols = nil
+	w.formats = nil
+	w.fallback = false
+	w.fallbackReady = false
 	w.enc.release()
+}
+
+func (w *ColwireDataRowWriter) beginBatch(dec *colwire.Decoder, cols []column, formats []int16) error {
+	w.Release()
+	if dec.Columns() != len(cols) {
+		return rowWidthMismatch()
+	}
+	w.dec = dec
+	w.cols = cols
+	w.formats = formats
+	if dec.Rows() == 0 {
+		return nil
+	}
+	if !w.planBatch(dec, cols, formats) {
+		w.fallback = true
+	}
+	return nil
+}
+
+func (w *ColwireDataRowWriter) ensureFallback() error {
+	if w.fallbackReady {
+		return nil
+	}
+	w.enc.reset(w.cols, w.formats)
+	for i := range w.cols {
+		cells, err := w.dec.Column(i)
+		if err != nil {
+			return err
+		}
+		w.enc.cols[i].cells = cells
+	}
+	w.fallback = true
+	w.fallbackReady = true
+	return nil
+}
+
+// skipTo advances stateful column cursors to row index target after resuming a
+// suspended portal. Stateless uniform modes require no work.
+func (w *ColwireDataRowWriter) skipTo(target int, scratch []byte) error {
+	if target <= 0 || w.fallback {
+		return nil
+	}
+	needsSkip := false
+	for i := range w.plans {
+		switch w.plans[i].mode {
+		case cwModeMixed, cwModeMultiFlatJSON, cwModeDirectJSON, cwModeUniformFlatJSON:
+			needsSkip = true
+		}
+	}
+	if !needsSkip {
+		return nil
+	}
+	width := len(w.plans)
+	for row := range target {
+		end := maxDataRowBytes - 4*width
+		for c := range width {
+			p := &w.plans[c]
+			end += 4
+			switch p.mode {
+			case cwModeUniformFlatJSON:
+				scratch = p.flat.AppendRow(scratch[:0], row)
+			case cwModeMultiFlatJSON:
+				scratch = p.multi.AppendRow(scratch[:0], row)
+			case cwModeDirectJSON:
+				scratch = p.view.AppendNextJSON(scratch[:0], end)
+			case cwModeMixed:
+				if p.bitmap != nil && p.bitmap[row>>3]&(1<<(row&7)) != 0 {
+					continue
+				}
+				var kind uint8
+				if p.kinds != nil {
+					kind = uint8(p.kinds[p.nonNull])
+					p.nonNull++
+				} else {
+					kind = p.singleKind
+				}
+				p.at[kind]++
+				if kind == colwire.KindJSON {
+					scratch = p.view.AppendNextJSON(scratch[:0], end)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (w *ColwireDataRowWriter) appendPlannedRange(dst []byte, from, to, limit int, largest *int) ([]byte, int, error) {
+	if w.fallback {
+		if err := w.ensureFallback(); err != nil {
+			return dst, from, err
+		}
+		w.enc.largest = *largest
+		var next int
+		var err error
+		dst, next, err = w.enc.appendRows(dst, from, to, limit)
+		*largest = w.enc.largest
+		return dst, next, err
+	}
+	width := len(w.plans)
+	for row := from; row < to; row++ {
+		start := len(dst)
+		next := start + *largest + encodeSlack
+		if next > limit && start != 0 {
+			return dst, row, nil
+		}
+		if next > cap(dst) && cap(dst) < limit {
+			grown := make([]byte, start, min(limit, max(1024, 4*cap(dst), next)))
+			copy(grown, dst)
+			dst = grown
+		}
+		var err error
+		dst, err = w.appendPlannedRow(dst, row, width)
+		if err != nil {
+			if err == errDirectNeedFallback {
+				dst = dst[:start]
+				if ferr := w.ensureFallback(); ferr != nil {
+					return dst, row, ferr
+				}
+				w.enc.largest = *largest
+				var nextRow int
+				dst, nextRow, err = w.enc.appendRows(dst, row, to, limit)
+				*largest = w.enc.largest
+				return dst, nextRow, err
+			}
+			return dst[:start], row, err
+		}
+		*largest = max(*largest, len(dst)-start)
+	}
+	return dst, to, nil
+}
+
+func (w *ColwireDataRowWriter) appendPlannedRow(dst []byte, row, width int) ([]byte, error) {
+	start := len(dst)
+	end := start + 5 + maxDataRowBytes - 4*width
+	if cap(dst)-len(dst) < encodeSlack {
+		dst = slices.Grow(dst, encodeSlack)
+	}
+	dst = append(dst, msgDataRow, 0, 0, 0, 0, byte(width>>8), byte(width))
+	var err error
+	for c := range width {
+		p := &w.plans[c]
+		end += 4
+		if cap(dst)-len(dst) < encodeSlack {
+			dst = slices.Grow(dst, encodeSlack)
+		}
+		switch p.mode {
+		case cwModeAllNull:
+			dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+		case cwModeUniformInt:
+			dst, err = appendDirectInt(dst, p.ints[row], p.op)
+		case cwModeUniformBool:
+			dst = appendDirectBool(dst, p.bools[row] != 0, p.op)
+		case cwModeUniformString:
+			dst, err = appendDirectString(dst, p.strs, row, p.op, end)
+		case cwModeUniformSpelled:
+			dst, err = appendDirectRaw(dst, p.spelled.At(row), p.op, end)
+		case cwModeUniformDecimal:
+			dst, err = appendDirectDecimal(dst, p.mants[row], int(p.scales[row]), p.op, end)
+		case cwModeUniformFlatJSON:
+			dst, err = appendDirectFlatJSON(dst, &p.flat, row, p.op, end)
+		case cwModeMultiFlatJSON:
+			dst, err = appendDirectMultiFlatJSON(dst, &p.multi, row, p.op, end)
+		case cwModeDirectJSON:
+			dst, err = appendDirectJSON(dst, p.view, p.op, end)
+		case cwModeMixed:
+			if p.bitmap != nil && p.bitmap[row>>3]&(1<<(row&7)) != 0 {
+				dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+				continue
+			}
+			var kind uint8
+			if p.kinds != nil {
+				kind = uint8(p.kinds[p.nonNull])
+				p.nonNull++
+			} else {
+				kind = p.singleKind
+			}
+			idx := p.at[kind]
+			p.at[kind] = idx + 1
+			switch kind {
+			case colwire.KindBool:
+				dst, err = appendDirectBoolChecked(dst, p.bools[idx] != 0, p.op)
+			case colwire.KindInt:
+				dst, err = appendDirectInt(dst, p.ints[idx], p.op)
+			case colwire.KindDecimal:
+				dst, err = appendDirectDecimal(dst, p.mants[idx], int(p.scales[idx]), p.op, end)
+			case colwire.KindString:
+				dst, err = appendDirectString(dst, p.strs, idx, p.op, end)
+			case colwire.KindSpelled:
+				dst, err = appendDirectRaw(dst, p.spelled.At(idx), p.op, end)
+			case colwire.KindJSON:
+				dst, err = appendDirectJSON(dst, p.view, p.op, end)
+			default:
+				return dst[:start], cellTypeMismatch()
+			}
+		}
+		if err != nil {
+			if err == errDirectNeedFallback {
+				return dst[:start], errDirectNeedFallback
+			}
+			return dst[:start], err
+		}
+	}
+	if len(dst) > end {
+		return dst[:start], rowTooLarge()
+	}
+	binary.BigEndian.PutUint32(dst[start+1:], uint32(len(dst)-start-1))
+	return dst, nil
+}
+
+// verifyPlannedRange validates rows [from, to) without disturbing live direct
+// streaming cursors. It is only called when a single batch exceeds
+// retainedBuffer before the first TCP flush.
+func (w *ColwireDataRowWriter) verifyPlannedRange(from, to int) error {
+	if from >= to {
+		return nil
+	}
+	if w.fallback {
+		if err := w.ensureFallback(); err != nil {
+			return err
+		}
+		return w.enc.verifyRange(from, to, w.verifyBuf[:0])
+	}
+	// Validate via a stateless check when every column is random-access,
+	// otherwise fall back to rowEncoder verification so live cursors stay intact.
+	for i := range w.plans {
+		switch w.plans[i].mode {
+		case cwModeMixed, cwModeMultiFlatJSON, cwModeDirectJSON, cwModeUniformFlatJSON:
+			if err := w.ensureFallback(); err != nil {
+				return err
+			}
+			return w.enc.verifyRange(from, to, w.verifyBuf[:0])
+		}
+	}
+	scratch := w.verifyBuf[:0]
+	width := len(w.plans)
+	for row := from; row < to; row++ {
+		var err error
+		if scratch, err = w.appendPlannedRow(scratch[:0], row, width); err != nil {
+			if err == errDirectNeedFallback {
+				w.verifyBuf = scratch
+				if ferr := w.ensureFallback(); ferr != nil {
+					return ferr
+				}
+				return w.enc.verifyRange(row, to, w.verifyBuf[:0])
+			}
+			w.verifyBuf = scratch
+			return err
+		}
+	}
+	w.verifyBuf = scratch
+	return nil
 }
 
 func (w *ColwireDataRowWriter) planBatch(dec *colwire.Decoder, cols []column, formats []int16) bool {

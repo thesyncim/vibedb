@@ -209,7 +209,7 @@ func (m *Merger) Add(rows *colwire.Rows) (int, error) {
 	}
 	defer clear(m.input)
 	n, err := rows.Len(), error(nil)
-	skipHash := m.groups.n == 0 && n == 1 && len(m.groups.slots) == 0 && len(m.groupKeys) <= 4
+	skipHash := m.groups.n == 0 && n == 1 && len(m.groups.ctrl) == 0 && len(m.groupKeys) <= 4
 	if !skipHash {
 		m.groups.begin(n)
 	}

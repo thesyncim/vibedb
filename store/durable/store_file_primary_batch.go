@@ -3162,6 +3162,7 @@ func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 		leaf.pending.volatileRef = leaf.nextLeaf
 		if leaf.pendingIndex < 0 {
 			c.primaryPendingParents = append(c.primaryPendingParents, leaf.pending)
+			c.primaryPendingParentsNonEmpty.Store(true)
 		} else {
 			c.primaryPendingParents[leaf.pendingIndex] = leaf.pending
 		}

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
@@ -38,14 +39,24 @@ type TableInfo struct {
 	Schema     bool
 }
 
+type databaseTableEntry struct {
+	name  string
+	table *Table
+}
+
+type databaseTableDir struct {
+	byName  map[string]*Table
+	ordered []databaseTableEntry // sorted by name for lock-free AppendTables
+}
+
 // Database is a concurrency-safe catalog of independent JSON tables.
-// Its zero value is ready to use. DDL takes the catalog lock; holding a
-// table handle removes that lock and name lookup from every data
-// operation. Dropping a name does not invalidate handles or snapshots already
-// acquired from that table.
+// Its zero value is ready to use. Reads are wait-free via an immutable RCU
+// directory snapshot; DDL takes the catalog mutex and publishes a copy.
+// Dropping a name does not invalidate handles or snapshots already acquired
+// from that table.
 type Database struct {
-	mu          sync.RWMutex
-	collections map[string]*Table
+	mu  sync.Mutex
+	dir atomic.Pointer[databaseTableDir]
 }
 
 // CreateTable atomically publishes a new empty table. Its options
@@ -64,24 +75,44 @@ func (d *Database) CreateTable(
 	collection.name = strings.Clone(name)
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.collections == nil {
-		d.collections = make(map[string]*Table)
+	prev := d.dir.Load()
+	if prev != nil {
+		if _, exists := prev.byName[name]; exists {
+			return nil, ErrTableExists
+		}
 	}
-	if _, exists := d.collections[name]; exists {
-		return nil, ErrTableExists
+	size := 1
+	if prev != nil {
+		size += len(prev.byName)
 	}
-	d.collections[collection.name] = collection
+	byName := make(map[string]*Table, size)
+	ordered := make([]databaseTableEntry, 0, size)
+	if prev != nil {
+		for k, v := range prev.byName {
+			byName[k] = v
+		}
+		ordered = append(ordered, prev.ordered...)
+	}
+	byName[collection.name] = collection
+	ordered = append(ordered, databaseTableEntry{name: collection.name, table: collection})
+	slices.SortFunc(ordered, func(a, b databaseTableEntry) int {
+		return strings.Compare(a.name, b.name)
+	})
+	d.dir.Store(&databaseTableDir{byName: byName, ordered: ordered})
 	return collection, nil
 }
 
 // Table resolves name and reports whether it is currently cataloged.
+// It is wait-free and performs no writes to shared memory.
 func (d *Database) Table(name string) (*Table, bool) {
 	if d == nil {
 		return nil, false
 	}
-	d.mu.RLock()
-	collection, ok := d.collections[name]
-	d.mu.RUnlock()
+	dir := d.dir.Load()
+	if dir == nil {
+		return nil, false
+	}
+	collection, ok := dir.byName[name]
 	return collection, ok
 }
 
@@ -93,26 +124,51 @@ func (d *Database) DropTable(name string) bool {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if _, ok := d.collections[name]; !ok {
+	prev := d.dir.Load()
+	if prev == nil {
 		return false
 	}
-	delete(d.collections, name)
+	if _, ok := prev.byName[name]; !ok {
+		return false
+	}
+	size := len(prev.byName) - 1
+	if size == 0 {
+		d.dir.Store(nil)
+		return true
+	}
+	byName := make(map[string]*Table, size)
+	for k, v := range prev.byName {
+		if k != name {
+			byName[k] = v
+		}
+	}
+	ordered := make([]databaseTableEntry, 0, size)
+	for _, entry := range prev.ordered {
+		if entry.name != name {
+			ordered = append(ordered, entry)
+		}
+	}
+	d.dir.Store(&databaseTableDir{byName: byName, ordered: ordered})
 	return true
 }
 
 // AppendTables appends a name-ordered catalog snapshot to dst.
+// It reads the published directory snapshot without taking a lock.
 func (d *Database) AppendTables(
 	dst []TableInfo,
 ) []TableInfo {
 	if d == nil {
 		return dst
 	}
-	d.mu.RLock()
-	start := len(dst)
-	for _, collection := range d.collections {
+	dir := d.dir.Load()
+	if dir == nil {
+		return dst
+	}
+	for _, entry := range dir.ordered {
+		collection := entry.table
 		state := collection.state.Load()
 		info := TableInfo{
-			Name:   collection.name,
+			Name:   entry.name,
 			Schema: collection.options.Schema != nil,
 		}
 		if state != nil {
@@ -121,13 +177,6 @@ func (d *Database) AppendTables(
 		}
 		dst = append(dst, info)
 	}
-	d.mu.RUnlock()
-	slices.SortFunc(
-		dst[start:],
-		func(a, b TableInfo) int {
-			return strings.Compare(a.Name, b.Name)
-		},
-	)
 	return dst
 }
 

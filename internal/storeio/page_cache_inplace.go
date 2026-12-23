@@ -70,7 +70,7 @@ func (c *PageCache) ReplaceLeasedCanonicalDirty(
 	frame.lock.Lock()
 	defer frame.lock.Unlock()
 	if frame.state.Load() != uint32(pageCacheReady) || frame.loadKey() != fromKey ||
-		lease.key != fromKey || frame.pins.Load() != 1 ||
+		lease.key != fromKey || c.framePinCount(index, frame) != 1 ||
 		frame.flags.Load()&(pageCacheFrameWritePinned|
 			pageCacheFrameBufferedOwned) == 0 {
 		return 0, ErrCanonicalPageBusy
@@ -81,7 +81,7 @@ func (c *PageCache) ReplaceLeasedCanonicalDirty(
 	// own lease pin keeps continuity, so pins must settle back to exactly
 	// one; anything else is a genuinely active reader and stays busy.
 	frame.state.Store(pageCacheExclusive)
-	if !drainFramePinsTo(frame, 1) || frame.pins.Load() != 1 {
+	if !c.drainFramePinsTo(index, frame, 1) || c.framePinCount(index, frame) != 1 {
 		frame.state.Store(pageCacheReady)
 		return 0, ErrCanonicalPageBusy
 	}

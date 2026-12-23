@@ -643,9 +643,9 @@ func TestStoreChunkRetainsNoIngestScratch(t *testing.T) {
 				t.Fatalf("chunk %d retained a %d-entry spill build buffer",
 					id, cap(chunk.Docs.scratch))
 			}
-			if chunk.Docs.valueDict != nil && chunk.Docs.valueDict.seen != nil {
+			if chunk.Docs.valueDict != nil && chunk.Docs.valueDict.seen.slots != nil {
 				t.Fatalf("chunk %d retained a %d-hash first-sighting gate",
-					id, len(chunk.Docs.valueDict.seen))
+					id, len(chunk.Docs.valueDict.seen.slots))
 			}
 			if chunk.Docs.valueDict == nil || chunk.Docs.valueDict.values.Len() == 0 {
 				t.Fatalf("chunk %d interned no value: the sighting gate the "+
@@ -747,9 +747,9 @@ func TestStoreChunkRetainsNoIngestScratch(t *testing.T) {
 				t.Fatalf("page %d retained a %d-entry spill build buffer",
 					id, cap(chunk.Docs.scratch))
 			}
-			if chunk.Docs.valueDict != nil && chunk.Docs.valueDict.seen != nil {
+			if chunk.Docs.valueDict != nil && chunk.Docs.valueDict.seen.slots != nil {
 				t.Fatalf("page %d retained a %d-hash first-sighting gate",
-					id, len(chunk.Docs.valueDict.seen))
+					id, len(chunk.Docs.valueDict.seen.slots))
 			}
 			if chunk.Docs.valueDict == nil || chunk.Docs.valueDict.values.Len() == 0 {
 				t.Fatalf("page %d interned no value: the sighting gate the "+

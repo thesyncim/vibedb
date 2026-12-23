@@ -289,6 +289,7 @@ func (c *Table) Close() error {
 	// drain normally and keep final teardown retryable.
 	c.leases.BeginClose()
 	c.readEpochs.BeginClose()
+	c.rcuEpochs.BeginClose()
 	if c.primaryConcurrentContexts != nil {
 		c.primaryConcurrentContexts.close()
 	}
@@ -350,6 +351,9 @@ func (c *Table) Close() error {
 	// release below.
 	if c.closePhase < closePhaseReadEpochs {
 		if err := c.readEpochs.Close(); err != nil {
+			return errors.Join(c.closeErr, err)
+		}
+		if err := c.rcuEpochs.Close(); err != nil {
 			return errors.Join(c.closeErr, err)
 		}
 		c.closePhase = closePhaseReadEpochs

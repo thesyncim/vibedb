@@ -93,7 +93,7 @@ func TestLeafZoneIntAndBytesRoundTripAndZeroFalseNegatives(t *testing.T) {
 
 func TestLeafZoneBatchFilterMatchesScalar(t *testing.T) {
 	rng := rand.New(rand.NewSource(42))
-	for _, n := range []int{0, 1, 2, 3, 4, 5, 7, 15, 16, 1023, 1024} {
+	for _, n := range []int{0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 65, 1023, 1024} {
 		mins := make([]int64, n)
 		maxs := make([]int64, n)
 		blooms := make([]uint64, n)
@@ -106,6 +106,12 @@ func TestLeafZoneBatchFilterMatchesScalar(t *testing.T) {
 			zb.AddInt(a)
 			zb.AddInt(b)
 			blooms[i] = zb.bloom
+		}
+		// Force the last (tail) element to always match both range and eq filters
+		// so any dropped tail-offset bug immediately fails the SIMD==scalar check.
+		if n > 0 {
+			mins[n-1], maxs[n-1] = 200, 300
+			blooms[n-1] = zoneBloomMask(zoneHashUint64(250))
 		}
 		gotRange := FilterLeafZonesIntRange(mins, maxs, 100, 350, nil)
 		wantRange := filterLeafZonesIntRangeScalar(mins, maxs, 100, 350, nil)

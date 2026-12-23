@@ -13,7 +13,9 @@ import (
 // serving a page is never closed underneath it.
 func TestSQLCursorRegistryExpiresOnLackOfProgress(t *testing.T) {
 	now := time.Unix(1000, 0)
-	r := &sqlCursorRegistry{idle: time.Second, now: func() time.Time { return now }}
+	r := &sqlCursorRegistry{}
+	r.setIdle(time.Second)
+	r.setClock(func() time.Time { return now })
 	auth := serviceauthz.Authority{Node: [16]byte{1}, Generation: 1}
 	request := &ReplicatedRequest{}
 	open := func(sql string) *sqlCursor {
@@ -41,7 +43,7 @@ func TestSQLCursorRegistryExpiresOnLackOfProgress(t *testing.T) {
 	if c, _ := r.acquire(request, step(idle)); c != nil {
 		t.Fatal("idle cursor survived its idle window")
 	}
-	if _, ok := r.byID[serving.id]; !ok {
+	if !r.contains(serving.id) {
 		t.Fatal("a cursor serving a page was expired")
 	}
 	if c, err := r.acquire(request, step(serving)); c != nil || err != errSQLCursorBusy {
