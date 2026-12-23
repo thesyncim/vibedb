@@ -294,3 +294,82 @@ func TestInteractivePhantomSkewAcrossSkewedClocks(t *testing.T) {
 	}
 	rec.check(t)
 }
+
+func TestMVCCSingleGroupCommitAndReadSpanWarmZeroAllocs(t *testing.T) {
+	ctx := t.Context()
+	part := NewMemoryParticipantStore()
+	key := []byte("hot-key")
+	val := []byte("hot-value-payload")
+	intents := []WriteIntent{{Op: WriteOpPut, Key: key, Value: val}}
+	var wall int64 = 10
+	ts := func() hlc.Timestamp {
+		wall++
+		return hlc.Timestamp{WallTime: wall}
+	}
+
+	// Seed key & warm value slab.
+	if err := part.CommitSingleGroup(ctx, 1, 1, hlc.Timestamp{WallTime: 1}, ts(), nil, intents); err != nil {
+		t.Fatal(err)
+	}
+	var txnID uint64 = 2
+	// CommitSingleGroup warm (with periodic GC so VersionChain stays shallow).
+	allocs := testing.AllocsPerRun(50, func() {
+		txnID++
+		cts := ts()
+		if err := part.CommitSingleGroup(ctx, 1, txnID, hlc.Timestamp{WallTime: cts.WallTime - 1}, cts, nil, intents); err != nil {
+			t.Fatal(err)
+		}
+		if txnID&7 == 0 {
+			part.GC(1, cts)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("CommitSingleGroup warm allocs/run = %.2f, want 0", allocs)
+	}
+
+	// Ensure MarkReadSpan fast path (readTS <= absentReadTS) allocates 0 times.
+	spanTS := hlc.Timestamp{WallTime: 1000}
+	if err := part.MarkReadSpan(ctx, 1, []byte("p/"), spanTS); err != nil {
+		t.Fatal(err)
+	}
+	if a := testing.AllocsPerRun(50, func() {
+		if err := part.MarkReadSpan(ctx, 1, []byte("p/"), spanTS); err != nil {
+			t.Fatal(err)
+		}
+	}); a != 0 {
+		t.Fatalf("MarkReadSpan warm allocs/run = %.2f, want 0", a)
+	}
+
+	// Verify duplicate new keys in a single CommitSingleGroup batch share one mvccKeyState.
+	dupIntents := []WriteIntent{
+		{Op: WriteOpPut, Key: []byte("dup-new"), Value: []byte("v1")},
+		{Op: WriteOpPut, Key: []byte("dup-new"), Value: []byte("v2")},
+	}
+	cts := ts()
+	if err := part.CommitSingleGroup(ctx, 2, 999, hlc.Timestamp{WallTime: 1}, cts, nil, dupIntents); err != nil {
+		t.Fatal(err)
+	}
+	res, err := part.ReadMVCC(ctx, 2, []byte("dup-new"), hlc.ReadCut{ReadTS: cts}, 0)
+	if err != nil || !res.Found || string(res.Value) != "v2" {
+		t.Fatalf("dup-new read = (%+v, %v), want v2", res, err)
+	}
+	if got := part.KeyCount(2); got != 1 {
+		t.Fatalf("KeyCount(2) = %d, want 1", got)
+	}
+
+	// Verify hasBytesPrefix helper parity.
+	for _, tc := range []struct {
+		s, p string
+		want bool
+	}{
+		{"abc", "", true},
+		{"abc", "ab", true},
+		{"abc", "abc", true},
+		{"abc", "abcd", false},
+		{"abc", "ax", false},
+	} {
+		if got := hasBytesPrefix(tc.s, []byte(tc.p)); got != tc.want {
+			t.Fatalf("hasBytesPrefix(%q, %q) = %v, want %v", tc.s, tc.p, got, tc.want)
+		}
+	}
+}

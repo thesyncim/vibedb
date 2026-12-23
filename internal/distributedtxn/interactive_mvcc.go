@@ -1079,6 +1079,27 @@ type memoryGroupStore struct {
 	txnIntents   map[uint64][]stagedIntentRef
 	absentReadTS hlc.Timestamp
 	locks        atomic.Pointer[memRowLockTable]
+	valSlab      []byte
+}
+
+const (
+	mvccValSlabBytes    = 64 << 10
+	mvccValSlabMaxEntry = 1 << 10
+)
+
+func (g *memoryGroupStore) cloneValueLocked(src []byte) []byte {
+	if len(src) == 0 {
+		return nil
+	}
+	if len(src) > mvccValSlabMaxEntry {
+		return bytes.Clone(src)
+	}
+	if len(g.valSlab)+len(src) > cap(g.valSlab) {
+		g.valSlab = make([]byte, 0, mvccValSlabBytes)
+	}
+	start := len(g.valSlab)
+	g.valSlab = append(g.valSlab, src...)
+	return g.valSlab[start:len(g.valSlab):len(g.valSlab)]
 }
 
 // MemoryParticipantStore is a thread-safe multi-group MVCC ParticipantStore
@@ -1141,7 +1162,7 @@ func (s *MemoryParticipantStore) DirectPut(groupID uint64, key, value []byte, ts
 		ks = &mvccKeyState{}
 		g.indexKey(string(key), ks)
 	}
-	ks.chain.Put(ts, bytes.Clone(value))
+	ks.chain.Put(ts, g.cloneValueLocked(value))
 	if ks.latestCommitted.Less(ts) {
 		ks.latestCommitted = ts
 	}
@@ -1197,6 +1218,9 @@ func (s *MemoryParticipantStore) GC(groupID uint64, safeTS hlc.Timestamp) int {
 			live = slices.Clone(live)
 		}
 		g.scanIndex = live
+	}
+	if len(g.keys) == 0 {
+		g.valSlab = g.valSlab[:0]
 	}
 	return pruned
 }
@@ -1332,11 +1356,15 @@ func (s *MemoryParticipantStore) StageIntents(ctx context.Context, groupID uint6
 	defer g.mu.Unlock()
 
 	// Phase 1: Validate all keys and operations before mutating any state.
+	var cachedKS [8]*mvccKeyState
 	for i := range intents {
 		if !intents[i].Op.valid() {
 			return ErrInvalidState
 		}
 		ks := g.keys[string(intents[i].Key)]
+		if i < len(cachedKS) {
+			cachedKS[i] = ks
+		}
 		if ks == nil {
 			if commitTS.LessEq(g.absentReadTS) {
 				return &WriteConflictError{
@@ -1379,12 +1407,21 @@ func (s *MemoryParticipantStore) StageIntents(ctx context.Context, groupID uint6
 	// Phase 2: Stage intents atomically on this group.
 	refs := g.txnIntents[txnID]
 	for i := range intents {
-		kstr := string(intents[i].Key)
-		ks := g.keys[kstr]
-		if ks == nil {
-			ks = &mvccKeyState{}
-			g.indexKey(kstr, ks)
+		var ks *mvccKeyState
+		if i < len(cachedKS) {
+			ks = cachedKS[i]
+		} else {
+			ks = g.keys[string(intents[i].Key)]
 		}
+		if ks == nil {
+			kstr := string(intents[i].Key)
+			ks = g.keys[kstr]
+			if ks == nil {
+				ks = &mvccKeyState{}
+				g.indexKey(kstr, ks)
+			}
+		}
+		kstr := string(intents[i].Key)
 		if ks.activeIntentTxn == txnID {
 			// Idempotent retry: replace existing intent if timestamp differs.
 			if !ks.activeIntentTS.Equal(commitTS) {
@@ -1393,7 +1430,7 @@ func (s *MemoryParticipantStore) StageIntents(ctx context.Context, groupID uint6
 		}
 		switch intents[i].Op {
 		case WriteOpPut:
-			ks.chain.PutIntent(commitTS, txnID, bytes.Clone(intents[i].Value))
+			ks.chain.PutIntent(commitTS, txnID, g.cloneValueLocked(intents[i].Value))
 		case WriteOpDelete:
 			ks.chain.DeleteIntent(commitTS, txnID)
 		default:
@@ -1573,11 +1610,15 @@ func (s *MemoryParticipantStore) commitSingleGroup(ctx context.Context, groupID 
 	}
 
 	// Validate write set (operations + write-write conflict + timestamp-cache check).
+	var cachedKS [8]*mvccKeyState
 	for i := range intents {
 		if !intents[i].Op.valid() {
 			return ErrInvalidState
 		}
 		ks := g.keys[string(intents[i].Key)]
+		if i < len(cachedKS) {
+			cachedKS[i] = ks
+		}
 		if ks == nil {
 			if commitTS.LessEq(g.absentReadTS) {
 				return &WriteConflictError{
@@ -1616,15 +1657,23 @@ func (s *MemoryParticipantStore) commitSingleGroup(ctx context.Context, groupID 
 
 	// Commit directly in one atomic step under group lock.
 	for i := range intents {
-		kstr := string(intents[i].Key)
-		ks := g.keys[kstr]
+		var ks *mvccKeyState
+		if i < len(cachedKS) {
+			ks = cachedKS[i]
+		} else {
+			ks = g.keys[string(intents[i].Key)]
+		}
 		if ks == nil {
-			ks = &mvccKeyState{}
-			g.indexKey(kstr, ks)
+			kstr := string(intents[i].Key)
+			ks = g.keys[kstr]
+			if ks == nil {
+				ks = &mvccKeyState{}
+				g.indexKey(kstr, ks)
+			}
 		}
 		switch intents[i].Op {
 		case WriteOpPut:
-			ks.chain.Put(commitTS, bytes.Clone(intents[i].Value))
+			ks.chain.Put(commitTS, g.cloneValueLocked(intents[i].Value))
 		case WriteOpDelete:
 			ks.chain.Delete(commitTS)
 		default:
