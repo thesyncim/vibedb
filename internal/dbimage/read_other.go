@@ -73,3 +73,19 @@ func OpenRegular(path string, max int) (*os.File, int, error) {
 	}
 	return f, int(info.Size()), nil
 }
+
+func openRegularImage(path string) (*os.File, int64, error) {
+	if !IsRegular(path) {
+		return nil, 0, ErrInvalidFile
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, 0, errors.Join(err, ErrInvalidFile)
+	}
+	return f, info.Size(), nil
+}
