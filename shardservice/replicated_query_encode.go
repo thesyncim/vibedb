@@ -881,11 +881,7 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 				dense := 0
 				prev := 0
 				for r, lr := range c.keepLeafRow {
-					for p := prev; p < lr; p++ {
-						if (colMask[p>>3]>>(p&7))&1 != 0 {
-							dense++
-						}
-					}
+					dense += countMaskBitsRange(colMask, prev, lr)
 					prev = lr + 1
 					if (colMask[lr>>3]>>(lr&7))&1 == 0 {
 						sel[r] = 0
@@ -950,11 +946,7 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 				dense := 0
 				prev := 0
 				for r, lr := range c.keepLeafRow {
-					for p := prev; p < lr; p++ {
-						if (colMask[p>>3]>>(p&7))&1 != 0 {
-							dense++
-						}
-					}
+					dense += countMaskBitsRange(colMask, prev, lr)
 					prev = lr + 1
 					if (colMask[lr>>3]>>(lr&7))&1 == 0 {
 						rows[r] = nil
@@ -1000,11 +992,7 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 			for r, lr := range c.keepLeafRow {
 				idx := lr
 				if mode == storeio.RawColMasked {
-					for p := prev; p < lr; p++ {
-						if (colMask[p>>3]>>(p&7))&1 != 0 {
-							dense++
-						}
-					}
+					dense += countMaskBitsRange(colMask, prev, lr)
 					prev = lr + 1
 					if (colMask[lr>>3]>>(lr&7))&1 == 0 {
 						spans[r] = csbaSpan{null: true}
@@ -1115,3 +1103,25 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 }
 
 var csbaZeroDecimal = []byte("0")
+
+// countMaskBitsRange returns the number of set bits in mask at bit positions [start, end).
+func countMaskBitsRange(mask []byte, start, end int) int {
+	if start >= end {
+		return 0
+	}
+	sb := start >> 3
+	eb := end >> 3
+	if sb == eb {
+		lo := byte(0xff << uint(start&7))
+		hi := byte((1 << uint(end&7)) - 1)
+		return bits.OnesCount8(mask[sb] & lo & hi)
+	}
+	count := bits.OnesCount8(mask[sb] >> uint(start&7))
+	for i := sb + 1; i < eb; i++ {
+		count += bits.OnesCount8(mask[i])
+	}
+	if rem := uint(end & 7); rem != 0 {
+		count += bits.OnesCount8(mask[eb] & byte((1<<rem)-1))
+	}
+	return count
+}

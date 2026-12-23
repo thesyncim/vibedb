@@ -203,7 +203,7 @@ func (o *OrderedPages) collect(p *plan, ctx *execCtx, selected []int) error {
 		}
 		rowLen := len(o.data) - start
 		rowCost := int64(rowLen) + orderedRowDescBytes
-		if len(o.desc) > 0 && (o.bytes+rowCost > o.target || start > math.MaxUint32-rowLen) {
+		if len(o.desc) > 0 && (o.bytes+rowCost > o.target || uint64(start)+uint64(rowLen) > math.MaxUint32) {
 			o.spareData = append(o.spareData[:0], o.data[start:]...)
 			o.data = o.data[:start]
 			if err := o.flush(); err != nil {
@@ -212,7 +212,7 @@ func (o *OrderedPages) collect(p *plan, ctx *execCtx, selected []int) error {
 			if err := o.node.charge(rowCost); err != nil {
 				return err
 			}
-			if len(o.spareData) > math.MaxUint32 {
+			if uint64(len(o.spareData)) > math.MaxUint32 {
 				return ErrSpillBudget
 			}
 			o.data = append(o.data[:0], o.spareData...)
@@ -221,7 +221,7 @@ func (o *OrderedPages) collect(p *plan, ctx *execCtx, selected []int) error {
 			o.data = o.data[:start]
 			return err
 		}
-		if start > math.MaxUint32-rowLen || rowLen > slabLenMask {
+		if uint64(start)+uint64(rowLen) > math.MaxUint32 || rowLen > slabLenMask {
 			o.data = o.data[:start]
 			return ErrSpillBudget
 		}

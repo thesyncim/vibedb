@@ -314,6 +314,20 @@ func TestLiveCWPTDispatchZeroAllocs(t *testing.T) {
 				if resp.Rows.Len() != fq.want {
 					t.Fatalf("decodeCWPTToColwire(%s): got %d rows, want %d", fq.name, resp.Rows.Len(), fq.want)
 				}
+				// Verify warm zero-alloc workspace decode for CSBA frames within the
+				// workspace retention bound (<= 1024 rows and <= 8192 cells).
+				if fq.want <= 1024 && fq.want*len(names) <= 8192 {
+					if a := testing.AllocsPerRun(20, func() {
+						ws.Reset()
+						ws.RawColwire = false
+						r, e := DecodeReplicatedSQLResponseInto(out, &ws)
+						if e != nil || r.Rows.Len() != fq.want {
+							t.Fatalf("warm decodeCWPTToColwire(%s): err=%v rows=%d", fq.name, e, r.Rows.Len())
+						}
+					}); a != 0 {
+						t.Fatalf("warm decodeCWPTToColwire(%s) allocated %.2f times, want 0", fq.name, a)
+					}
+				}
 			}
 		})
 	}
@@ -453,4 +467,57 @@ func BenchmarkLiveCWPTDispatch(b *testing.B) {
 		b.ReportMetric(float64(wireBytes)/float64(max(gotRows, 1)), "wireB/row")
 		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/scan_row")
 	})
+
+	for _, dc := range []struct {
+		name string
+		lq   *storeio.LeafQuery
+		want int
+	}{
+		{"DecodeCSBA_Workspace_tenant_eq", &storeio.LeafQuery{Preds: []storeio.LeafPredicate{{Key: []byte("tenant"), Op: storeio.LeafPredEqString, Str: []byte("acme")}}}, n / 4},
+		{"DecodeCWPT_Workspace_tenant_in", &storeio.LeafQuery{Preds: []storeio.LeafPredicate{{Key: []byte("tenant"), Op: storeio.LeafPredInStrings, Strs: [][]byte{[]byte("acme"), []byte("globex")}}}}, n / 2},
+	} {
+		b.Run(dc.name, func(b *testing.B) {
+			sink := sqlReadSinkPool.Get().(*sqlReadSink)
+			defer func() {
+				sink.w = resultWriter{}
+				sink.dst = nil
+				sink.names = nil
+				sink.limit = 0
+				sink.started = false
+				sink.cwptOut = nil
+				sink.cwptRows = 0
+				sink.cwptUsed = false
+				sqlReadSinkPool.Put(sink)
+			}()
+			dst := make([]byte, 0, 1<<20)
+			sink.dst, sink.names, sink.limit = dst[:0], names, MaxReplicatedSQLResultBytes
+			sink.started, sink.cwptUsed, sink.cwptRows, sink.cwptOut = false, false, 0, nil
+			rows, handled, err := sink.TryStreamRawFiltered(&snap, pf, nil, nil, false, dc.lq, -1, -1, nil)
+			if err != nil || !handled || rows != dc.want {
+				b.Fatalf("encode %s: rows=%d handled=%v err=%v", dc.name, rows, handled, err)
+			}
+			frame, err := finishSQLRead(sink.cwptOut, sink.cwptRows, nil, names, MaxReplicatedSQLResultBytes)
+			if err != nil {
+				b.Fatal(err)
+			}
+			var ws ResponseDecodeWorkspace
+			// Warm up once.
+			ws.Reset()
+			ws.RawColwire = false
+			if resp, err := DecodeReplicatedSQLResponseInto(frame, &ws); err != nil || resp.Rows.Len() != dc.want {
+				b.Fatalf("warmup %s: err=%v rows=%d", dc.name, err, resp.Rows.Len())
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(len(frame)))
+			b.ResetTimer()
+			for b.Loop() {
+				ws.Reset()
+				ws.RawColwire = false
+				resp, err := DecodeReplicatedSQLResponseInto(frame, &ws)
+				if err != nil || resp.Rows.Len() != dc.want {
+					b.Fatalf("decode %s: err=%v rows=%d", dc.name, err, resp.Rows.Len())
+				}
+			}
+		})
+	}
 }
