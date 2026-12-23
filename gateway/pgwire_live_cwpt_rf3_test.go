@@ -267,13 +267,16 @@ func TestLiveRF3CWPTTunnelSelectParity(t *testing.T) {
 			t.Fatalf("%q: expected fallback (IsCWPT=false), got IsCWPT=true", query)
 		}
 	}
-	// ALL 9/9 columns including TIMESTAMPTZ stream live over CWPT!
+	// ALL 9/9 columns including TIMESTAMPTZ, LIMIT, and bounded PK ranges stream live over CWPT!
 	checkCWPTFlagExact(fullSelect, true, n)
 	checkCWPTFlagExact("SELECT id, ts, tenant, price FROM orders", true, n)
 	checkCWPTFlagExact("SELECT id, ts, tenant FROM orders LIMIT 10", true, 10)
 	checkCWPTFlagExact("SELECT id, ts, tenant, status, uid, ip, url, price, note FROM orders LIMIT 150", true, 150)
+	checkCWPTFlagExact(fullSelect+" WHERE id BETWEEN 100 AND 600", true, 501)
+	checkCWPTFlagExact(fullSelect+" WHERE id > 100 AND id < 150", true, 49)
+	checkCWPTFlagExact(fullSelect+" WHERE id BETWEEN 100 AND 600 LIMIT 50", true, 50)
+	checkCWPTFlagExact("SELECT id, tenant FROM orders WHERE id >= 0", true, n)
 	checkCWPTFlagExact("SELECT id, id, tenant FROM orders", false, n)
-	checkCWPTFlagExact("SELECT id, tenant FROM orders WHERE id >= 0", false, n)
 	// LIMIT 0 returns 0 rows cleanly.
 	if zRows, _, _ := pgWireExecWithFormats(t, ln.Addr().String(), fullSelect+" LIMIT 0", []int16{0}); len(zRows) != 0 {
 		t.Fatalf("LIMIT 0 got %d rows, want 0", len(zRows))
@@ -333,7 +336,37 @@ func TestLiveRF3CWPTTunnelSelectParity(t *testing.T) {
 		})
 	}
 
-	// Measure live RF3 mTLS QuerySQLDirect A/B: 9/9 CWPT (incl. TIMESTAMPTZ) vs RawColwire (#1262) + LIMIT 10.
+	// Verify bounded PK range clipping (multi-leaf BETWEEN, exclusive bounds, BETWEEN + LIMIT) parity.
+	for _, tc := range []struct {
+		name string
+		sql  string
+		ref  string
+		want int
+		fmts []int16
+	}{
+		{"between_text", fullSelect + " WHERE id BETWEEN 100 AND 600", fullSelect + " WHERE id BETWEEN 100 AND 600 ORDER BY id", 501, []int16{0}},
+		{"between_binary", fullSelect + " WHERE id BETWEEN 100 AND 600", fullSelect + " WHERE id BETWEEN 100 AND 600 ORDER BY id", 501, []int16{1}},
+		{"exclusive_bounds", fullSelect + " WHERE id > 100 AND id < 150", fullSelect + " WHERE id > 100 AND id < 150 ORDER BY id", 49, []int16{0}},
+		{"between_limit50_binary", fullSelect + " WHERE id BETWEEN 100 AND 600 LIMIT 50", fullSelect + " WHERE id BETWEEN 100 AND 600 ORDER BY id LIMIT 50", 50, []int16{1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotRows, gotNulls, _ := pgWireExecWithFormats(t, ln.Addr().String(), tc.sql, tc.fmts)
+			refRows, refNulls, _ := pgWireExecWithFormats(t, ln.Addr().String(), tc.ref, tc.fmts)
+			if len(gotRows) != tc.want || len(refRows) != tc.want {
+				t.Fatalf("row count got=%d ref=%d want=%d", len(gotRows), len(refRows), tc.want)
+			}
+			for r := range tc.want {
+				for col := range gotRows[r] {
+					if gotNulls[r][col] != refNulls[r][col] || !bytes.Equal(gotRows[r][col], refRows[r][col]) {
+						t.Fatalf("%s row %d col %d mismatch: got=(null=%v %q) ref=(null=%v %q)",
+							tc.name, r, col, gotNulls[r][col], gotRows[r][col], refNulls[r][col], refRows[r][col])
+					}
+				}
+			}
+		})
+	}
+
+	// Measure live RF3 mTLS QuerySQLDirect A/B: 9/9 CWPT, BETWEEN, LIMIT 10 vs ORDER BY.
 	_ = checkCWPTFlag
 	for _, tc := range []struct {
 		name string
@@ -342,7 +375,10 @@ func TestLiveRF3CWPTTunnelSelectParity(t *testing.T) {
 		rows int
 	}{
 		{"LiveRF3_CWPT_9of9_1024x9", fullSelect, true, n},
-		{"LiveRF3_RawColwire1262_1024x9", fullSelect + " WHERE id >= 0", false, n},
+		{"LiveRF3_OrderBy_1024x9", fullSelect + " ORDER BY id", false, n},
+		{"LiveRF3_CWPT_BETWEEN_100_600", fullSelect + " WHERE id BETWEEN 100 AND 600", true, 501},
+		{"LiveRF3_CWPT_OrderByPK_BETWEEN", fullSelect + " WHERE id BETWEEN 100 AND 600 ORDER BY id", true, 501},
+		{"LiveRF3_OrderByDesc_BETWEEN_100_600", fullSelect + " WHERE id BETWEEN 100 AND 600 ORDER BY id DESC", false, 501},
 		{"LiveRF3_CWPT_LIMIT10", fullSelect + " LIMIT 10", true, 10},
 		{"LiveRF3_OrderBy_LIMIT10", fullSelect + " ORDER BY id LIMIT 10", false, 10},
 	} {

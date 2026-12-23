@@ -25,6 +25,7 @@ const (
 	passthroughVersion   = 1
 	passthroughHdrLen    = 20
 	passthroughColHdr    = 6
+	passthroughFlagSlice = 0x40
 	passthroughFlagLimit = 0x80
 )
 
@@ -110,6 +111,7 @@ type PassthroughDecoder struct {
 	MaxBytes int
 
 	rows          int
+	skipRows      int
 	numCols       int
 	multiShape    bool
 	shapeCount    int
@@ -123,8 +125,11 @@ type PassthroughDecoder struct {
 	filterScratch []uint32
 }
 
-// Rows returns the row count of the last decoded frame.
+// Rows returns the emitted row count of the last decoded frame.
 func (d *PassthroughDecoder) Rows() int { return d.rows }
+
+// SkipRows returns the leading skipped row count for a sliced boundary frame.
+func (d *PassthroughDecoder) SkipRows() int { return d.skipRows }
 
 // Columns returns the column count of the last decoded frame.
 func (d *PassthroughDecoder) Columns() int { return d.numCols }
@@ -140,6 +145,7 @@ func (d *PassthroughDecoder) Release() {
 	}
 	clear(d.colMasks[:len(d.colMasks)])
 	d.rows = 0
+	d.skipRows = 0
 	d.numCols = 0
 	d.multiShape = false
 	d.shapeCount = 0
@@ -162,8 +168,9 @@ func (d *PassthroughDecoder) Decode(src []byte) ([]byte, error) {
 	}
 	flags := src[5]
 	hasLimit := flags&passthroughFlagLimit != 0
-	baseFlags := flags &^ passthroughFlagLimit
-	if baseFlags != 0 && baseFlags != passthroughFlagMasked && baseFlags != passthroughFlagMultiShape {
+	hasSlice := flags&passthroughFlagSlice != 0
+	baseFlags := flags &^ (passthroughFlagLimit | passthroughFlagSlice)
+	if (hasLimit && hasSlice) || (baseFlags != 0 && baseFlags != passthroughFlagMasked && baseFlags != passthroughFlagMultiShape) {
 		d.Release()
 		return nil, ErrCorrupt
 	}
@@ -171,8 +178,7 @@ func (d *PassthroughDecoder) Decode(src []byte) ([]byte, error) {
 	rows := binary.LittleEndian.Uint32(src[8:12])
 	bodyLen := binary.LittleEndian.Uint32(src[12:16])
 	wantSum := binary.LittleEndian.Uint32(src[16:20])
-	if (d.MaxRows > 0 && uint64(rows) > uint64(d.MaxRows)) ||
-		(d.MaxBytes > 0 && uint64(bodyLen) > uint64(d.MaxBytes)) ||
+	if (d.MaxBytes > 0 && uint64(bodyLen) > uint64(d.MaxBytes)) ||
 		uint64(bodyLen) > uint64(len(src)-passthroughHdrLen) {
 		d.Release()
 		return nil, ErrCorrupt
@@ -182,8 +188,23 @@ func (d *PassthroughDecoder) Decode(src []byte) ([]byte, error) {
 		d.Release()
 		return nil, ErrCorrupt
 	}
+	skipRows := 0
 	takeRows := int(rows)
-	if hasLimit {
+	if hasSlice {
+		if len(body) < 8 {
+			d.Release()
+			return nil, ErrCorrupt
+		}
+		sk := binary.LittleEndian.Uint32(body[0:4])
+		tk := binary.LittleEndian.Uint32(body[4:8])
+		if tk == 0 || uint64(sk)+uint64(tk) > uint64(rows) {
+			d.Release()
+			return nil, ErrCorrupt
+		}
+		skipRows = int(sk)
+		takeRows = int(tk)
+		body = body[8:]
+	} else if hasLimit {
 		if len(body) < 4 {
 			d.Release()
 			return nil, ErrCorrupt
@@ -196,17 +217,23 @@ func (d *PassthroughDecoder) Decode(src []byte) ([]byte, error) {
 		takeRows = int(tk)
 		body = body[4:]
 	}
+	if d.MaxRows > 0 && uint64(takeRows) > uint64(d.MaxRows) {
+		d.Release()
+		return nil, ErrCorrupt
+	}
 	switch baseFlags {
 	case passthroughFlagMasked:
 		if err := d.decodeMasked(body, ncols, int(rows)); err != nil {
 			return nil, err
 		}
+		d.skipRows = skipRows
 		d.rows = takeRows
 		return src[passthroughHdrLen+int(bodyLen):], nil
 	case passthroughFlagMultiShape:
 		if err := d.decodeMultiShape(body, ncols, int(rows)); err != nil {
 			return nil, err
 		}
+		d.skipRows = skipRows
 		d.rows = takeRows
 		return src[passthroughHdrLen+int(bodyLen):], nil
 	}
@@ -236,6 +263,7 @@ func (d *PassthroughDecoder) Decode(src []byte) ([]byte, error) {
 		d.Release()
 		return nil, ErrCorrupt
 	}
+	d.skipRows = skipRows
 	d.rows = takeRows
 	d.numCols = ncols
 	d.multiShape = false
@@ -330,8 +358,8 @@ func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *Passt
 				return nil, ErrCorrupt
 			}
 			ws.ints[i] = ints
-			if count < len(ints) {
-				ints = ints[:count]
+			if d.skipRows > 0 || count < len(ints) {
+				ints = ints[d.skipRows : d.skipRows+count]
 			}
 			dst[i] = storeio.ColumnBlock{
 				Kind:  storeio.ColumnBlockInts,
@@ -350,8 +378,8 @@ func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *Passt
 			}
 			ws.entries[i] = entries
 			ws.ints[i] = codes
-			if count < len(codes) {
-				codes = codes[:count]
+			if d.skipRows > 0 || count < len(codes) {
+				codes = codes[d.skipRows : d.skipRows+count]
 			}
 			dst[i] = storeio.ColumnBlock{
 				Kind:    storeio.ColumnBlockDict,
@@ -371,7 +399,7 @@ func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *Passt
 			for row := range count {
 				start := len(data)
 				var ok bool
-				if data, ok = c.AppendRow(data, row); !ok {
+				if data, ok = c.AppendRow(data, d.skipRows+row); !ok {
 					return nil, ErrCorrupt
 				}
 				spans[row] = storeio.ColumnSpan{Start: uint32(start), End: uint32(len(data))}
