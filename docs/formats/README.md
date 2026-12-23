@@ -4,7 +4,7 @@
 
 This directory specifies the byte-level layouts of VibeDB's columnar storage
 leaves, sidecar bundles, binary WAL framing, secondary index formats, and
-distributed exchange/replication encodings at repository revision `0f0953eab`.
+distributed exchange/replication encodings at repository revision `98c64c427`.
 Format 0 page envelopes, root slots, redo journals, cross-table markers, and
 replicated state records remain in [Format 0 on disk](../format.md).
 
@@ -20,7 +20,7 @@ or failing checksums.
 | [9-layer consolidation architecture](ARCHITECTURE.md) | How do VibeDB's current magics collapse into 9 layers and 8 surviving magics, which formats are live-wired vs standalone, and what invariants gate each cutover? |
 | [Storage leaves and sidecar bundle](storage-leaves.md) | How are `VPK1`/`VPT2` leaves, `ALP1`, `FSST`, `BWV1` (ByteSlice and BitWeaving/V), `VPC2`, `CSC1`, `VCC2`/`VCD1`/`VFD1`, `VRS1`/`VRT1`/`TVR1`, `DML1`, `TTD1`, `VDV1`, `VCSW`, `VLD1`, `VPR1`, `VSB1` (`VZM1`, `TBI1`/`BSI1`, `TDI1`/`VBD1`, `TVC1`, `VCS1`), `VBM1`, `VSK1`, and `HCS1` laid out and validated? |
 | [WAL and durability](wal-and-durability.md) | How do the `VJW` codec family (`VJW1`/`VJW2`), `VGCB` group-commit batch envelopes, and `SMF1` checkpoint manifests frame records, and how do torn-tail and corruption rules differ? |
-| [Indexes](indexes.md) | How are `VLI2` PGM learned indexes, `RS01` (`RS1`) RadixSpline learned indexes, `VRB1` banded Ribbon filters, `SRF1` SuRF range filters, `DRF1` Rosetta range filters, `HLC1` Hilbert leaf directories, `HK1\x01` HeavyKeeper sketches, `VVR1` Vamana + RaBitQ-ex vector graphs, and `PGB1`/`BP1S` BP128 Block-Max WAND full-text indexes encoded and checked? |
+| [Indexes](indexes.md) | How are `VLI2` PGM learned indexes, `LCI1` learned-CDF directories, `EF01` Elias-Fano postings, `GCR1` CSR graphs, `BFF1` Binary Fuse filters, `HK1\x01` HeavyKeeper sketches, `VVR1` Vamana + RaBitQ-ex vector graphs, and `PGB1`/`BP1S` BP128 Block-Max WAND full-text indexes encoded and checked? *(Legacy prototypes `RS01`, `VRB1`, `SRF1`, `DRF1`, `HLC1` were deleted in `#1789`/`#1791`.)* |
 | [Distributed exchange and replication](distributed-and-replication.md) | How are `VCR1` Raft batches, `VDS1` Merkle delta snapshots, `VDSQ` deterministic cross-shard batches, `VZT1` shard streams, and `XCB2` exchange blocks framed? |
 | [Wire protocols](wire-protocols.md) | How are transport, RPC, and client wire frames encoded? |
 
@@ -89,11 +89,6 @@ against its authoritative source file.
 | `VDS1` | `0x31534456` | Merkle leaf delta snapshot stream frame (v1) | LE; trailing 4 B over `[0, len-4)` + 128-bit leaf fingerprint | [`replication/sota_delta_snapshot_stream.go`](../../replication/sota_delta_snapshot_stream.go) |
 | `VDSQ` | `0x51534456` | Deterministic cross-shard batch envelope | LE; trailing 4 B over `[0, len-4)` | [`replication/deterministic_sequencer.go`](../../replication/deterministic_sequencer.go) |
 | `VLI2` | `0x32494c56` | Multi-level PGM learned index (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/vli2_pgm_index.go`](../../internal/storeio/vli2_pgm_index.go) |
-| `RS01` | `0x31305352` | Single-pass RadixSpline (`RS1`) learned index (v1) | LE; trailing 4 B over `[0, len-4)` | [`query/sota_radix_spline_index.go`](../../query/sota_radix_spline_index.go) |
-| `VRB1` | `0x31425256` | 64-bit banded Ribbon semi-join filter (v1) | LE; trailing 4 B over `[0, len-4)` | [`query/sota_ribbon_semijoin_filter.go`](../../query/sota_ribbon_semijoin_filter.go) |
-| `SRF1` | `0x31465253` | SuRF fast succinct trie range filter (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/surf_filter.go`](../../internal/storeio/surf_filter.go) |
-| `DRF1` | `0x31465244` | Dyadic Rosetta range filter (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/rosetta_filter.go`](../../internal/storeio/rosetta_filter.go) |
-| `HLC1` | `0x31434c48` | Hilbert 2D/3D leaf directory frame (v1) | LE; header `[20, 24)` over payload `[24, len)` | [`internal/storeio/hilbert_cluster.go`](../../internal/storeio/hilbert_cluster.go) |
 | `HK1\x01` | `0x01314b48` | HeavyKeeper exponential-decay Top-K sketch | LE; trailing 4 B over `[0, len-4)` | [`query/heavy_keeper.go`](../../query/heavy_keeper.go) |
 | `VVR1` | `0x31525656` | Flat Vamana + RaBitQ-ex vector graph (v1) | LE; header `[52, 56)` over `[0, 52) ∥ [56, len)` | [`internal/hnsw/vamana_rabitq_flat.go`](../../internal/hnsw/vamana_rabitq_flat.go) |
 | `PGB1` | `0x31424750` | BP128 inverted BM25 full-text index (v1) | LE; header `[32, 36)` over payload `[36, len)` | [`internal/pgfts/bm25_bp128.go`](../../internal/pgfts/bm25_bp128.go) |
@@ -142,25 +137,33 @@ against its authoritative source file.
 | `GCR1` | `0x31524347` | CSR graph engine with Beamer BFS and triangle counting (v1) | LE; `24 B` hdr + `4 B` trailing over `[0, len-4)` | [`internal/index/graph_csr.go`](../../internal/index/graph_csr.go) (`MarshalInto`, `OpenGCR1`) |
 | `BFF1` | `0x31464642` | Graf-Lemire 3-wise Binary Fuse filter, 8-bit / 16-bit (v1) | LE; `32 B` hdr + fingerprints + `4 B` trailing over `[0, len-4)` | [`internal/index/binary_fuse.go`](../../internal/index/binary_fuse.go) (`OpenBinaryFuse8`, `OpenBinaryFuse16`) |
 | `CPC1` | `0x31435043` | Two-tier compressed resident cache policy domain (S3-FIFO + W-TinyLFU, LZ4/`VRA1`) | In-RAM pointer-free cache domain (no on-disk frame header) | [`internal/extent/compressed_cache.go`](../../internal/extent/compressed_cache.go) (`MagicCPC1`, `NewCompressedCache`) |
+| `XCR1` | `0x31524358` | FD-quotient and conditional `VRA1` rANS columnar codec (v1) | LE; dual CRC32C (`20 B` hdr `[16, 20)` + `4 B` body trailer) | [`internal/codec/fd_quotient_xcr1.go`](../../internal/codec/fd_quotient_xcr1.go) (`XCR1Magic`) |
+| `SLM1` | `0x314d4c53` | Slotted micro-extent store image (`IPM1`, `BFF1`, `LCI1`, `CTR1`, v1) | LE; `40 B` hdr + `24 B`/ext meta + `4 B` trailing CRC32C | [`internal/extent/slm_store.go`](../../internal/extent/slm_store.go) (`MagicSLM1`) |
+| `SLA1` | `0x31414c53` | `CTR1`-compressed `SLM1` archive snapshot (v1) | LE; dual CRC32C (`24 B` hdr + `4 B` outer trailer) | [`internal/extent/slm_store.go`](../../internal/extent/slm_store.go) (`MagicSLMArchive`) |
 
 In-memory execution and composition modules (no serialized on-disk magic):
 - `VSM1`: register-fused superinstruction VM plan in [`query/fused_superop_vm.go`](../../query/fused_superop_vm.go) (`CompileFusedProgram`, `FusedProgram`).
+- `UltraEngine`: end-to-end zero-bloat storage spine composing `WEL1`, `CWL1`, `IPM1`, `MBS1`, `MVB1`, `CPC1`, `BFF1`, and `FRL1` on dual 512 B `sim.Disk` superblocks in [`internal/compose/ultra_engine.go`](../../internal/compose/ultra_engine.go) (`#1778`).
+- `NVMeGroupCommitWAL`: caller-driven 512 B sector-aligned group-commit WAL composing `WEL1` and `CWL1` in [`internal/delta/nvme_group_commit.go`](../../internal/delta/nvme_group_commit.go) (`#1780`).
+- `VART`: pointer-free slab-indexed carry-free SWAR Adaptive Radix Tree in [`internal/index/art_swar.go`](../../internal/index/art_swar.go) (`#1775`).
+- `DPhyp`: zero-alloc hypergraph cost-based join optimizer with FD/SafeBound guard in [`query/hypergraph_cbo.go`](../../query/hypergraph_cbo.go) (`#1781`).
+- `VectoredRowBatchEncoder`: zero-alloc coalesced PostgreSQL v3 `DataRow` batch encoder (128 KiB target) in [`pgwire/vectored_row_batch.go`](../../pgwire/vectored_row_batch.go) (`#1783`).
 - `internal/compose`: end-to-end storage spine proof over `sim`, `delta`, `ledger`, and `derive` in [`internal/compose/engine.go`](../../internal/compose/engine.go).
-- `internal/exprjit` / `TieredExprExecutor`: multi-arch W^X native expression JIT — ARM64 (`arm64_emit.go`, `arm64_nonull.go`, `arm64_neon.go`), AMD64 (`amd64_emit.go`, `amd64_nonull.go`), and RV64IM (`riscv64_emit.go`) with magic-division (`magicdiv.go`), `IS NULL`/`MIN`/`MAX`/multi-agg, and tiered bridge in [`query/jit_bridge.go`](../../query/jit_bridge.go) and [`query/vec_pipeline_jit.go`](../../query/vec_pipeline_jit.go).
+- `internal/exprjit` / `TieredExprExecutor`: formally verified W^X native expression JIT covering all 12 Go architectures (ARM64 NEON, AVX2/AMD64, RV64IM/RV64D, German-string prefix ops, `HashMix64`, hash-group JIT, uint8/uint16 packed SIMD JIT, float64 JIT, 3VL SSA optimizer, `opMeta`, projection/bitmask sinks, Windows W^X) — see [`docs/design/exprjit.md`](../design/exprjit.md) (`#1770`, `#1774`, `#1782`, `#1785`, `#1787`, `#1790`), [`query/jit_bridge.go`](../../query/jit_bridge.go), and [`query/vec_pipeline_jit.go`](../../query/vec_pipeline_jit.go).
 - `ComposedStarEngine`: star-schema HTAP pipeline over `pipe`, `VAC1`, and `VSM1` in [`query/composed_olap.go`](../../query/composed_olap.go).
 - WCB radix-partitioned SWAR hash join/agg in [`internal/pipe/radix_hash.go`](../../internal/pipe/radix_hash.go).
 - `CoExec64Q`: bit-parallel 64-query shared-scan engine in [`internal/pipe/coexec_64q.go`](../../internal/pipe/coexec_64q.go).
 - Bit-parallel packed SWAR predicates and order-preserving dictionary Top-K in [`internal/pipe/packed_swar_exec.go`](../../internal/pipe/packed_swar_exec.go).
-- Pointer-free 8-way carry-free SWAR `Table`, `Set`, and `OrderedSlab` in [`internal/bytemap/table.go`](../../internal/bytemap/table.go), [`internal/bytemap/set.go`](../../internal/bytemap/set.go), and [`internal/bytemap/slab.go`](../../internal/bytemap/slab.go).
+- Pointer-free 8-way carry-free SWAR `Table`, `Set`, and `OrderedSlab` in [`internal/bytemap/table.go`](../../internal/bytemap/table.go), [`internal/bytemap/set.go`](../../internal/bytemap/set.go), and [`internal/bytemap/slab.go`](../../internal/bytemap/slab.go) (wired into row locks, `GroupByScratch`, `sql_agg_ext`, serial read sets, range index, and temp unique checks in `#1767`/`#1769`/`#1784`).
 - Self-reordering 64-row `AdaptiveBitMatrix` predicate pushdown in [`internal/storeio/adaptive_bitmatrix.go`](../../internal/storeio/adaptive_bitmatrix.go).
 - Pure-Go `GF(2)` Castagnoli shift-matrix `CRC32CPatchBytes` in [`internal/storeio/crc32c_gf2_patch.go`](../../internal/storeio/crc32c_gf2_patch.go), wired into [`internal/storeio/compact_primary_inplace_patch.go`](../../internal/storeio/compact_primary_inplace_patch.go).
 - `VPC2` cascade upgrades (`VRA1` rANS wrap, `FixedRaw`/`FixedHex`, `ALP`) in [`internal/storeio/cascade_frame_codec.go`](../../internal/storeio/cascade_frame_codec.go), [`internal/storeio/cascade_frame_encode.go`](../../internal/storeio/cascade_frame_encode.go), [`internal/storeio/cascade_frame_decode.go`](../../internal/storeio/cascade_frame_decode.go), and [`internal/storeio/cascade_frame_select.go`](../../internal/storeio/cascade_frame_select.go).
 - Live `LCI1` snapshot routing and O(1) `ResidentPrimaryRankView` in [`store/durable/leaf_directory_lci.go`](../../store/durable/leaf_directory_lci.go) and [`internal/storeio/resident_primary_router_tree.go`](../../internal/storeio/resident_primary_router_tree.go).
-- All-layer unification facades:
-  - Durable local: `LocalAcceleratedTable` in [`sql/driver/local_accelerated_table.go`](../../sql/driver/local_accelerated_table.go).
-  - In-memory columnar SQL (JIT, radix `GROUP BY`, HLL/DDSketch, ASOF/window): [`sql/driver/memory_fast_exec.go`](../../sql/driver/memory_fast_exec.go) and [`sql/driver/memory_column_sql.go`](../../sql/driver/memory_column_sql.go).
-  - Remote columnar `VWF1` transport + PG v3 edge transcoder: [`shardservice/columnar_wire_transport.go`](../../shardservice/columnar_wire_transport.go) and [`pgwire/remote_stream_codec.go`](../../pgwire/remote_stream_codec.go).
-  - Distributed 8-shard execution plane: [`gateway/distributed_unified_exec.go`](../../gateway/distributed_unified_exec.go).
+- All 4 store layers **Unified / Wired**:
+  - **In-Memory:** all SIMD/JIT, compressed-domain, `DPhyp`, index, MVCC, and codec engines wired in [`sql/driver/memory_fast_exec.go`](../../sql/driver/memory_fast_exec.go) and [`sql/driver/memory_column_sql.go`](../../sql/driver/memory_column_sql.go) (`#1760`, `#1793`).
+  - **Local Durable:** `LocalAcceleratedTable` in [`sql/driver/local_accelerated_table.go`](../../sql/driver/local_accelerated_table.go) (`#1759`).
+  - **Remote Wire:** `VectoredRowBatch`, `XCR1`/`FRL1`, `exprjit` pushdown, `BFF1`/`VART`, and stateful cross-batch `VWS1`/`VWF1` streaming in [`shardservice/columnar_wire_transport.go`](../../shardservice/columnar_wire_transport.go) and [`pgwire/remote_stream_codec.go`](../../pgwire/remote_stream_codec.go) (`#1758`, `#1776`, `#1792`).
+  - **Distributed Cluster:** unified 8-shard execution plane in [`gateway/distributed_unified_exec.go`](../../gateway/distributed_unified_exec.go) (`#1757`).
 - Vectorized `ASOF JOIN` and monotonic-deque window engine in [`query/asof_window_engine.go`](../../query/asof_window_engine.go) (`ASOFDirection`, `ASOFWindowScratch`), plus bounded O(1) Lemire int64 monotonic deque and skip-zero-entropy LSD radix sort in `query/window_kernel.go`.
 - Zero-materialization `VRS1` column-stripe export/streaming in [`sql/driver/vrs1_export_fast.go`](../../sql/driver/vrs1_export_fast.go).
 - Zero-JSON fixed-schema bulk sorted `COPY` ingest path in [`store/durable/copy_bulk_ingest.go`](../../store/durable/copy_bulk_ingest.go) (`CopyBulkRow`, `CopyBulkIterSource.SetFixedSchema`).

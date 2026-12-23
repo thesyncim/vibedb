@@ -3,8 +3,9 @@
 [Documentation](../README.md) / [Reference](../reference/README.md) · [Choose a protocol](../reference/protocols.md) · [Native wire](../reference/native-wire.md)
 
 Use this specification to implement, decode, or audit the binary wire paths in
-[`pgwire/`](../../pgwire/): `VBPW`, `VZW1`, `VTR1`, binary `COPY` (`PGCOPY`),
-and `_vibedb_wire` startup negotiation. For the native `VD` SQL protocol, see
+[`pgwire/`](../../pgwire/): `VBPW`, `VZW1`, `VectoredRowBatchEncoder`, binary
+`COPY` (`PGCOPY`), stateful `VWS1`/`VWF1` streaming, and `_vibedb_wire` startup
+negotiation. For the native `VD` SQL protocol, see
 [native-wire.md](../reference/native-wire.md).
 
 All offsets are zero-based. Unless stated otherwise, CRC32C denotes the
@@ -16,7 +17,6 @@ integer in the frame's endianness.
 - [Connection negotiation (`_vibedb_wire`)](#connection-negotiation-_vibedb_wire)
 - [`VBPW`: binary batch pipeline](#vbpw-binary-batch-pipeline)
 - [`VZW1`: passthrough tunnel](#vzw1-passthrough-tunnel)
-- [`VTR1`: pre-rendered PostgreSQL v3 `DataRow` emitter](#vtr1-pre-rendered-postgresql-v3-datarow-emitter)
 - [`PGCOPY`: PostgreSQL binary `COPY` framing](#pgcopy-postgresql-binary-copy-framing)
 - [Source map](#source-map)
 
@@ -356,56 +356,6 @@ than `Int64` (1), `Float64` (2), or `String` (4) fails with `ErrVZW1Corrupt`.
 - `EncodeVZW1PassthroughInto` and `EncodeVZW1SimpleFrameInto` return
   `ErrVZW1BufferTooSmall` instead of reallocating when `dst` lacks capacity.
 
-## `VTR1`: pre-rendered PostgreSQL v3 `DataRow` emitter
-
-Implemented in
-[`pgwire/sota_vtr1_fragment_emitter.go`](../../pgwire/sota_vtr1_fragment_emitter.go).
-`VTR1` is an in-process wire emitter, not a distinct network frame header: its
-output is standard PostgreSQL v3 `DataRow` messages (`'D'`, BE `int32`
-`msgLen`, BE `uint16` `colCount`, followed by `colCount` field slices of
-`[4B BE len][bytes]` with `0xffffffff` = `-1` for SQL NULL).
-
-### Fragment slab and memory cap
-
-- `VTR1DictFragments` stores pre-framed `[4B BE len][payload]` slices once per
-  dictionary code in a flat byte slice (`slab`) indexed by a `[]uint32` offset
-  table (`len = dictLen + 1`).
-- Default cap: `VTR1DefaultMaxMemBytes` = `1 MiB`. Passing `<= 0` to `Reset`
-  selects `1 MiB`.
-- Accounted bytes (`memBytes`) equal `(dictLen + 1) * 4 + len(slab)`.
-- If a dictionary build would exceed `maxMemBytes` (or `len(slab)` would exceed
-  `math.MaxUint32`), `evict()` clears the slab, sets `evicted = true`, and
-  returns `nil` so callers fall back transparently to direct field formatting
-  with identical wire bytes.
-- Individual entries exceeding `math.MaxInt32` bytes fail with
-  `ErrVTR1RowTooLarge`.
-- `VTR1NullCode` = `0xffffffff` (`math.MaxUint32`) marks SQL NULL in
-  dictionary code arrays.
-
-### Supported column kinds (`VTR1ColumnKind`)
-
-| Kind | Encoding |
-| --- | --- |
-| `VTR1ColDictText` | Dictionary codes over flat `(DictData, DictOffsets)` or cached `VTR1DictFragments` |
-| `VTR1ColDictInt64` | Dictionary codes over `[]int64`; text decimal or 8-byte BE binary |
-| `VTR1ColDictFloat64` | Dictionary codes over `[]float64`; `appendFloat8Text` text or 8-byte BE IEEE-754 binary |
-| `VTR1ColDictBool` | Dictionary codes over `[]bool`; text `'t'`/`'f'` or 1-byte binary `0x01`/`0x00` |
-| `VTR1ColInt64` | Direct `[]int64`; text decimal or 8-byte BE binary |
-| `VTR1ColFloat64` | Direct `[]float64`; `appendFloat8Text` text or 8-byte BE IEEE-754 binary |
-| `VTR1ColBool` | Direct `[]bool`; text `'t'`/`'f'` or 1-byte binary `0x01`/`0x00` |
-
-### Bounds and emission rules
-
-- `len(cols) > 65,535` or `rowCount < 0` returns `ErrVTR1InvalidInput`.
-- Optional `Nulls` slice must be empty or have length `>= rowCount`; any nonzero
-  byte encodes SQL NULL (`0xffffffff`).
-- Out-of-range dictionary code (`code >= dictLen` and `code != VTR1NullCode`)
-  returns `ErrVTR1InvalidInput` and rolls back the partial frame (`dst[:start]`).
-- Any `DataRow` whose `msgLen` (excluding the `'D'` tag) exceeds
-  `math.MaxInt32` fails with `ErrVTR1RowTooLarge`.
-- `VTR1EmitRowRepeatInto` and `VTR1EmitRLERunsInto` emit each unique row once
-  and replicate it via doubling `copy()`.
-
 ## `PGCOPY`: PostgreSQL binary `COPY` framing
 
 Implemented in [`pgwire/copy_binary.go`](../../pgwire/copy_binary.go) and
@@ -469,5 +419,6 @@ Binary field encodings follow PostgreSQL network byte order. `pgEpochDays` =
 | Standalone negotiation and framing loops | [`pgwire/session_sota_wire.go`](../../pgwire/session_sota_wire.go) |
 | `VBPW` codec and session ring | [`pgwire/sota_vbp_wire.go`](../../pgwire/sota_vbp_wire.go) |
 | `VZW1` tunnel, budget, and edge proxy | [`pgwire/sota_vzw1_edge_tunnel.go`](../../pgwire/sota_vzw1_edge_tunnel.go) |
-| `VTR1` fragment slab and `DataRow` emitter | [`pgwire/sota_vtr1_fragment_emitter.go`](../../pgwire/sota_vtr1_fragment_emitter.go) |
+| Zero-alloc `VectoredRowBatchEncoder` (`DataRow` batching) | [`pgwire/vectored_row_batch.go`](../../pgwire/vectored_row_batch.go) |
+| Unified `VWF1` / stateful `VWS1` remote wire transport | [`shardservice/columnar_wire_transport.go`](../../shardservice/columnar_wire_transport.go), [`pgwire/remote_stream_codec.go`](../../pgwire/remote_stream_codec.go), [`internal/wire/stateful_stream.go`](../../internal/wire/stateful_stream.go) |
 | `PGCOPY` binary codec and typed binders | [`pgwire/copy_binary.go`](../../pgwire/copy_binary.go), [`pgwire/copy.go`](../../pgwire/copy.go), [`pgwire/typed_params.go`](../../pgwire/typed_params.go) |
