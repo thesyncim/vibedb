@@ -2227,6 +2227,12 @@ func (v compactStreamView) appendValue(dst []byte, row int) ([]byte, bool) {
 	case compactStreamAlphabet:
 		return v.appendAlphabetValue(dst, row)
 	case compactStreamStructural:
+		if out, handled, ok := appendStructuralFSSTQuotedAdmitted(dst, v.data, row); handled {
+			if !ok {
+				return out[:start], false
+			}
+			return out, true
+		}
 		var col StructuralColumn
 		if err := openStructuralColumnInto(&col, v.data, false); err != nil {
 			return dst[:start], false
