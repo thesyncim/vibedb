@@ -71,6 +71,9 @@ type CompactPointScratch struct {
 	lastAlphaLen   int
 	alphaCode      [256]uint8
 
+	// Ephemeral pointer-free VKL1 restart-block locator (zero bytes on disk).
+	vkl1 vkl1LeafModel
+
 	rawBuf   []byte
 	unqBuf   []byte
 	valueBuf []byte
@@ -97,7 +100,7 @@ func (v *CompactPrimaryStripeView) FindKeyPointScratch(key []byte, sc *CompactPo
 			return rank, found
 		}
 	case compactStreamFront:
-		if rank, found := v.frontLowerBoundFast(key); rank >= 0 {
+		if rank, found := v.frontLowerBoundFast(key, sc); rank >= 0 {
 			return rank, found
 		}
 	}
@@ -107,7 +110,7 @@ func (v *CompactPrimaryStripeView) FindKeyPointScratch(key []byte, sc *CompactPo
 // frontLowerBoundFast is a zero-allocation, inline-first lower bound search
 // for compactStreamFront keys that eliminates out-of-line uvarint, bytes.Compare,
 // and compactCommonPrefix calls on common short keys and 1-byte suffixes.
-func (v *CompactPrimaryStripeView) frontLowerBoundFast(key []byte) (int, bool) {
+func (v *CompactPrimaryStripeView) frontLowerBoundFast(key []byte, sc *CompactPointScratch) (int, bool) {
 	data := v.key.data
 	rows := v.rows
 	numBlocks := (rows + compactStreamRestart - 1) / compactStreamRestart
@@ -116,6 +119,22 @@ func (v *CompactPrimaryStripeView) frontLowerBoundFast(key []byte) (int, bool) {
 	}
 	keyLen := len(key)
 	loBlock, hiBlock := 0, numBlocks
+	if sc != nil && numBlocks >= vkl1MinBlocks {
+		firstOff := binary.LittleEndian.Uint32(data[0:])
+		lastOff := binary.LittleEndian.Uint32(data[(numBlocks-1)*4:])
+		if !sc.vkl1.matches(len(data), rows, firstOff, lastOff, uint8(compactStreamFront)) {
+			vkl1FitFront(&sc.vkl1, data, rows, numBlocks, firstOff, lastOff)
+		}
+		if sc.vkl1.state == vkl1StateActive {
+			if pos, exact, ok := vkl1LocateFrontBlock(data, numBlocks, key, &sc.vkl1); ok {
+				if exact {
+					return pos, true
+				}
+				loBlock = pos
+				hiBlock = pos
+			}
+		}
+	}
 	for loBlock < hiBlock {
 		midBlock := int(uint(loBlock+hiBlock) >> 1)
 		cursor := int(binary.LittleEndian.Uint32(data[midBlock*4:]))
@@ -409,8 +428,26 @@ func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPo
 	alphaLen := uint64(alphabetEnd)
 	uSymWidth := uint(symWidth)
 
-	// Binary search restart blocks.
+	// Locate restart block using VKL1 when warm & linear, else binary search.
 	loBlock, hiBlock := 0, numBlocks
+	if sc != nil && numBlocks >= vkl1MinBlocks && useWord {
+		firstOff := binary.LittleEndian.Uint32(data[0:])
+		lastOff := binary.LittleEndian.Uint32(data[(numBlocks-1)*4:])
+		if !sc.vkl1.matches(len(data), v.rows, firstOff, lastOff, uint8(compactStreamAlphabet)) {
+			vkl1FitAlpha(&sc.vkl1, data, dataBits, v.rows, numBlocks, symWidth, symMask, alphaLen, firstOff, lastOff)
+		}
+		if sc.vkl1.state == vkl1StateActive && targetLen == int(sc.vkl1.digitLen) && alphaLen == sc.vkl1.alphaN {
+			if targetVal, ok := vkl1EncodeAlphabetKey(codes, alphaLen); ok {
+				if pos, exact, ok := vkl1LocateAlphaBlock(data, dataBits, v.rows, numBlocks, targetLen, symWidth, symMask, alphaLen, useWord, targetWord, wordMask, codes, targetVal, &sc.vkl1); ok {
+					if exact {
+						return pos, true, true
+					}
+					loBlock = pos
+					hiBlock = pos
+				}
+			}
+		}
+	}
 	for loBlock < hiBlock {
 		midBlock := int(uint(loBlock+hiBlock) >> 1)
 		cursor := int(binary.LittleEndian.Uint32(data[midBlock*4:]))
@@ -487,7 +524,7 @@ func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPo
 	rowStart := block * compactStreamRestart
 	rowEnd := min(rowStart+compactStreamRestart, v.rows)
 	if rowStart+1 >= rowEnd {
-		return rowEnd, false, true
+		return 0, false, true
 	}
 	cursor := int(binary.LittleEndian.Uint32(data[block*4:]))
 	if cursor < 0 || cursor >= len(data) {
