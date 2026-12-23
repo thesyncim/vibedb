@@ -2,7 +2,7 @@ package store
 
 import (
 	"math"
-	"sort"
+	"slices"
 
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
@@ -152,7 +152,16 @@ func (p *docPostings) addShapeDoc(rec *ShapeRecord, ord int32) {
 		p.shapeDocs[sid] = append(docs, ord)
 		return
 	}
-	at := sort.Search(len(docs), func(i int) bool { return docs[i] >= ord })
+	lo, hi := 0, len(docs)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if docs[mid] < ord {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	at := lo
 	if at < len(docs) && docs[at] == ord {
 		return
 	}
@@ -171,9 +180,16 @@ func (p *docPostings) promoteShapeDoc(rec *ShapeRecord, ord int32) {
 	if p == nil || rec == nil {
 		return
 	}
-	at := sort.Search(len(p.remainder), func(i int) bool {
-		return p.remainder[i] >= ord
-	})
+	lo, hi := 0, len(p.remainder)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if p.remainder[mid] < ord {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	at := lo
 	if at < len(p.remainder) && p.remainder[at] == ord {
 		copy(p.remainder[at:], p.remainder[at+1:])
 		p.remainder = p.remainder[:len(p.remainder)-1]
@@ -297,22 +313,32 @@ func (s *Segment) AppendWhereExists(dst []int, path string) []int {
 	}
 	p := s.postings
 	mark := len(dst)
+	lists := 0
 	if id, ok := p.keys.LookupString(path); ok && int(id) < len(p.keyShapes) {
 		for _, sid := range p.keyShapes[id] {
-			for _, ord := range p.shapeDocs[sid] {
-				dst = append(dst, int(ord))
+			if docs := p.shapeDocs[sid]; len(docs) > 0 {
+				lists++
+				for _, ord := range docs {
+					dst = append(dst, int(ord))
+				}
 			}
 		}
 	}
+	remMark := len(dst)
 	for _, ord := range p.remainder {
 		if _, ok := s.DocAt(int(ord)).Root().Get(path); ok {
 			dst = append(dst, int(ord))
 		}
 	}
+	if len(dst) > remMark {
+		lists++
+	}
 	// The per-shape and remainder lists are each ascending but interleaved
 	// across shapes; every ordinal appears once by the storage partition, so a
-	// sort orders the union without deduplication.
-	sort.Ints(dst[mark:])
+	// sort orders the union without deduplication when more than one list contributed.
+	if lists > 1 {
+		slices.Sort(dst[mark:])
+	}
 	return dst
 }
 
