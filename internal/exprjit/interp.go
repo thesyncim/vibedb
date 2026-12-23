@@ -171,6 +171,48 @@ func EvalInterpreted(p *Program, in *EvalInput, res *EvalResult) error {
 					vals[i] = vals[n.B]
 					nulls[i] = nulls[n.B]
 				}
+			case OpIsNull:
+				if nulls[n.A] {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = false
+			case OpIsNotNull:
+				if !nulls[n.A] {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = false
+			case OpMin2:
+				if vals[n.A] <= vals[n.B] {
+					vals[i] = vals[n.A]
+				} else {
+					vals[i] = vals[n.B]
+				}
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpMax2:
+				if vals[n.A] >= vals[n.B] {
+					vals[i] = vals[n.A]
+				} else {
+					vals[i] = vals[n.B]
+				}
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpDivConst:
+				if n.Imm == -1 {
+					vals[i] = -vals[n.A]
+				} else {
+					vals[i] = vals[n.A] / n.Imm
+				}
+				nulls[i] = nulls[n.A]
+			case OpModConst:
+				if n.Imm == -1 {
+					vals[i] = 0
+				} else {
+					vals[i] = vals[n.A] % n.Imm
+				}
+				nulls[i] = nulls[n.A]
 			}
 		}
 
@@ -211,6 +253,30 @@ func EvalInterpreted(p *Program, in *EvalInput, res *EvalResult) error {
 					g := uint64(in.Cols[grpCol][r])
 					if g < maxGrp {
 						in.GroupSums[g] += vals[valIdx]
+						in.GroupCounts[g]++
+						res.Count++
+					}
+				}
+			}
+		case SinkGroupMinMaxSumCount:
+			if !nulls[valIdx] {
+				gNull := len(in.ColNulls[grpCol]) > 0 && (in.ColNulls[grpCol][wordIdx]&bitMask) != 0
+				if !gNull {
+					g := uint64(in.Cols[grpCol][r])
+					if g < maxGrp {
+						v := vals[valIdx]
+						in.GroupSums[g] += v
+						if in.GroupCounts[g] == 0 {
+							in.GroupMins[g] = v
+							in.GroupMaxs[g] = v
+						} else {
+							if v < in.GroupMins[g] {
+								in.GroupMins[g] = v
+							}
+							if v > in.GroupMaxs[g] {
+								in.GroupMaxs[g] = v
+							}
+						}
 						in.GroupCounts[g]++
 						res.Count++
 					}

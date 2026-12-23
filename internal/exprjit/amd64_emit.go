@@ -3,6 +3,7 @@ package exprjit
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 )
 
 // AMD64 register discipline (only caller-saved {RAX, RCX, RDX, RSI, RDI, R8..R11}):
@@ -61,11 +62,77 @@ func (a *x64Asm) subRR(rd, rs uint8) { a.emit(rex(1, rs, 0, rd), 0x29, modrm(3, 
 func (a *x64Asm) imulRR(rd, rs uint8) {
 	a.emit(rex(1, rd, 0, rs), 0x0F, 0xAF, modrm(3, rd, rs))
 }
-func (a *x64Asm) andRR(rd, rs uint8) { a.emit(rex(1, rs, 0, rd), 0x21, modrm(3, rs, rd)) }
-func (a *x64Asm) orRR(rd, rs uint8)  { a.emit(rex(1, rs, 0, rd), 0x09, modrm(3, rs, rd)) }
-func (a *x64Asm) xorRR(rd, rs uint8) { a.emit(rex(1, rs, 0, rd), 0x31, modrm(3, rs, rd)) }
-func (a *x64Asm) cmpRR(rn, rm uint8) { a.emit(rex(1, rm, 0, rn), 0x39, modrm(3, rm, rn)) }
-func (a *x64Asm) negR(rd uint8)      { a.emit(rex(1, 0, 0, rd), 0xF7, modrm(3, 3, rd)) }
+func (a *x64Asm) andRR(rd, rs uint8)  { a.emit(rex(1, rs, 0, rd), 0x21, modrm(3, rs, rd)) }
+func (a *x64Asm) orRR(rd, rs uint8)   { a.emit(rex(1, rs, 0, rd), 0x09, modrm(3, rs, rd)) }
+func (a *x64Asm) xorRR(rd, rs uint8)  { a.emit(rex(1, rs, 0, rd), 0x31, modrm(3, rs, rd)) }
+func (a *x64Asm) cmpRR(rn, rm uint8)  { a.emit(rex(1, rm, 0, rn), 0x39, modrm(3, rm, rn)) }
+func (a *x64Asm) negR(rd uint8)       { a.emit(rex(1, 0, 0, rd), 0xF7, modrm(3, 3, rd)) }
+func (a *x64Asm) imul1R(rm uint8)     { a.emit(rex(1, 0, 0, rm), 0xF7, modrm(3, 5, rm)) } // RDX:RAX = signed(RAX*rm)
+func (a *x64Asm) sraiImm(rd, s uint8) { a.emit(rex(1, 0, 0, rd), 0xC1, modrm(3, 7, rd), s&63) }
+func (a *x64Asm) emitMagicDivMod(rd uint8, d int64, isMod bool) {
+	// Input x in RAX; preserves x in R9? No, use RCX? Wait: x in R9!
+	// Caller loads x into RAX before calling. Output in rd (RAX or caller dst).
+	if d == 1 {
+		if isMod {
+			a.xorRR(rd, rd)
+		} else if rd != x64RAX {
+			a.movRR(rd, x64RAX)
+		}
+		return
+	}
+	if d == -1 {
+		if isMod {
+			a.xorRR(rd, rd)
+		} else {
+			a.negR(x64RAX)
+			if rd != x64RAX {
+				a.movRR(rd, x64RAX)
+			}
+		}
+		return
+	}
+	if d == math.MinInt64 {
+		a.movImm64(x64RCX, math.MinInt64)
+		a.cmpRR(x64RAX, x64RCX)
+		if isMod {
+			a.movImm64(x64RDX, 0)
+			a.cmovCC(x64CondE, x64RAX, x64RDX)
+			if rd != x64RAX {
+				a.movRR(rd, x64RAX)
+			}
+		} else {
+			a.setCC(x64CondE, rd)
+		}
+		return
+	}
+	md := ComputeMagicDiv64(d)
+	a.movRR(x64R9, x64RAX) // stash x in R9
+	a.movImm64(x64RCX, md.Magic)
+	a.imul1R(x64RCX) // RDX = mulhi_signed(x, magic)
+	if md.AddSub == 1 {
+		a.addRR(x64RDX, x64R9)
+	}
+	if md.Shift > 0 {
+		a.sraiImm(x64RDX, md.Shift)
+	}
+	a.movRR(x64RAX, x64RDX)
+	a.shrImm(x64RAX, 63)
+	a.addRR(x64RDX, x64RAX) // q in RDX
+	if md.Negate {
+		a.negR(x64RDX)
+	}
+	if isMod {
+		a.movImm64(x64RCX, d)
+		a.imulRR(x64RDX, x64RCX)
+		a.movRR(x64RAX, x64R9)
+		a.subRR(x64RAX, x64RDX)
+		if rd != x64RAX {
+			a.movRR(rd, x64RAX)
+		}
+	} else if rd != x64RDX {
+		a.movRR(rd, x64RDX)
+	}
+}
 func (a *x64Asm) shlCL(rd uint8)     { a.emit(rex(1, 0, 0, rd), 0xD3, modrm(3, 4, rd)) }
 func (a *x64Asm) sarCL(rd uint8)     { a.emit(rex(1, 0, 0, rd), 0xD3, modrm(3, 7, rd)) }
 func (a *x64Asm) shrCL(rd uint8)     { a.emit(rex(1, 0, 0, rd), 0xD3, modrm(3, 5, rd)) }
@@ -361,6 +428,34 @@ func EmitAMD64(vp *VerifiedProgram) ([]byte, error) {
 			getNull(x64RCX, int(n.B))
 			a.andRR(x64RAX, x64RCX)
 			setNullBit(i, x64RAX)
+		case OpIsNull:
+			getNull(x64RAX, int(n.A))
+			storeNode(i, x64RAX)
+		case OpIsNotNull:
+			getNull(x64RAX, int(n.A))
+			a.movImm64(x64RDX, 1)
+			a.xorRR(x64RAX, x64RDX)
+			storeNode(i, x64RAX)
+		case OpMin2, OpMax2:
+			loadNode(x64RAX, int(n.A))
+			loadNode(x64RCX, int(n.B))
+			a.cmpRR(x64RAX, x64RCX)
+			if n.Op == OpMin2 {
+				a.cmovCC(x64CondG, x64RAX, x64RCX)
+			} else {
+				a.cmovCC(x64CondL, x64RAX, x64RCX)
+			}
+			storeNode(i, x64RAX)
+			getNull(x64RAX, int(n.A))
+			getNull(x64RCX, int(n.B))
+			a.orRR(x64RAX, x64RCX)
+			setNullBit(i, x64RAX)
+		case OpDivConst, OpModConst:
+			loadNode(x64RAX, int(n.A))
+			a.emitMagicDivMod(x64RAX, n.Imm, n.Op == OpModConst)
+			storeNode(i, x64RAX)
+			getNull(x64RAX, int(n.A))
+			setNullBit(i, x64RAX)
 		}
 	}
 
@@ -455,6 +550,62 @@ func EmitAMD64(vp *VerifiedProgram) ([]byte, error) {
 		a.loadIdx8(x64RDX, x64R9, x64RCX)
 		a.addRR(x64RDX, x64RAX)
 		a.storeIdx8(x64R9, x64RCX, x64RDX)
+		a.loadDisp32(x64R9, x64RDI, offGroupCounts)
+		a.loadIdx8(x64RDX, x64R9, x64RCX)
+		a.addImm1(x64RDX)
+		a.storeIdx8(x64R9, x64RCX, x64RDX)
+		a.loadDisp32(x64RAX, x64RDI, offOutCount)
+		a.addImm1(x64RAX)
+		a.storeDisp32(x64RDI, x64RAX, offOutCount)
+	case SinkGroupMinMaxSumCount:
+		getNull(x64RAX, p.ValueNode)
+		a.testRR(x64RAX, x64RAX)
+		skipVal = a.jccRel32(x64CondNE)
+		gc := uint32(p.GroupCol)
+		a.loadDisp32(x64R9, x64RDI, offColNulls+gc*8)
+		a.testRR(x64R9, x64R9)
+		noGN := a.jccRel32(x64CondE)
+		a.movRR(x64RCX, x64RSI)
+		a.shrImm(x64RCX, 6)
+		a.loadIdx8(x64RAX, x64R9, x64RCX)
+		a.movRR(x64RCX, x64RSI)
+		a.shrCL(x64RAX)
+		a.movImm64(x64RDX, 1)
+		a.andRR(x64RAX, x64RDX)
+		a.testRR(x64RAX, x64RAX)
+		skipGrpN = a.jccRel32(x64CondNE)
+		a.patchRel32(noGN, len(a.b))
+		a.loadDisp32(x64R9, x64RDI, offCols+gc*8)
+		a.loadIdx8(x64RCX, x64R9, x64RSI)
+		a.loadDisp32(x64RDX, x64RDI, offMaxGroups)
+		a.cmpRR(x64RCX, x64RDX)
+		skipGrpR = a.jccRel32(x64CondAE)
+		loadNode(x64RAX, p.ValueNode)
+		a.loadDisp32(x64R9, x64RDI, offGroupSums)
+		a.loadIdx8(x64RDX, x64R9, x64RCX)
+		a.addRR(x64RDX, x64RAX)
+		a.storeIdx8(x64R9, x64RCX, x64RDX)
+		a.loadDisp32(x64R9, x64RDI, offGroupCounts)
+		a.loadIdx8(x64RDX, x64R9, x64RCX)
+		a.testRR(x64RDX, x64RDX)
+		hasGI := a.jccRel32(x64CondNE)
+		a.loadDisp32(x64R9, x64RDI, offGroupMins)
+		a.storeIdx8(x64R9, x64RCX, x64RAX)
+		a.loadDisp32(x64R9, x64RDI, offGroupMaxs)
+		a.storeIdx8(x64R9, x64RCX, x64RAX)
+		doneGM := a.jmpRel32()
+		a.patchRel32(hasGI, len(a.b))
+		a.loadDisp32(x64R9, x64RDI, offGroupMins)
+		a.loadIdx8(x64RDX, x64R9, x64RCX)
+		a.cmpRR(x64RAX, x64RDX)
+		a.cmovCC(x64CondL, x64RDX, x64RAX)
+		a.storeIdx8(x64R9, x64RCX, x64RDX)
+		a.loadDisp32(x64R9, x64RDI, offGroupMaxs)
+		a.loadIdx8(x64RDX, x64R9, x64RCX)
+		a.cmpRR(x64RAX, x64RDX)
+		a.cmovCC(x64CondG, x64RDX, x64RAX)
+		a.storeIdx8(x64R9, x64RCX, x64RDX)
+		a.patchRel32(doneGM, len(a.b))
 		a.loadDisp32(x64R9, x64RDI, offGroupCounts)
 		a.loadIdx8(x64RDX, x64R9, x64RCX)
 		a.addImm1(x64RDX)

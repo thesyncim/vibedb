@@ -68,7 +68,11 @@ func runRISCV64Emu(words []uint32, m *emuMem) error {
 			case 1:
 				regs[rd] = regs[rs1] << uint((w>>20)&63)
 			case 5:
-				regs[rd] = regs[rs1] >> uint((w>>20)&63)
+				if (w>>26)&0x3F == 0x10 {
+					regs[rd] = uint64(int64(regs[rs1]) >> uint((w>>20)&63))
+				} else {
+					regs[rd] = regs[rs1] >> uint((w>>20)&63)
+				}
 			default:
 				return fmt.Errorf("unsupported OP-IMM funct3=%d", funct3)
 			}
@@ -90,6 +94,8 @@ func runRISCV64Emu(words []uint32, m *emuMem) error {
 				regs[rd] = a - b
 			case funct7 == 0x01 && funct3 == 0:
 				regs[rd] = uint64(int64(a) * int64(b))
+			case funct7 == 0x01 && funct3 == 1:
+				regs[rd] = uint64(mulHiSigned64(int64(a), int64(b)))
 			case funct7 == 0x00 && funct3 == 1:
 				regs[rd] = a << uint(b&63)
 			case funct7 == 0x00 && funct3 == 2:
@@ -199,6 +205,8 @@ func TestRISCV64EmulatorDifferentialFuzz10000(t *testing.T) {
 	idxA, idxB := make([]uint32, maxRows), make([]uint32, maxRows)
 	gSumA, gCntA := make([]int64, 64), make([]uint64, 64)
 	gSumB, gCntB := make([]int64, 64), make([]uint64, 64)
+	gMinA, gMaxA := make([]int64, 64), make([]int64, 64)
+	gMinB, gMaxB := make([]int64, 64), make([]int64, 64)
 
 	for iter := range 10000 {
 		p := genRandomProgram(rng)
@@ -211,19 +219,23 @@ func TestRISCV64EmulatorDifferentialFuzz10000(t *testing.T) {
 			t.Fatalf("iter %d EmitRISCV64: %v", iter, err)
 		}
 		rows := rowSchedule[iter%len(rowSchedule)]
-		inA := EvalInput{RowCount: rows, RowBase: iter & 255, Cols: cols, OutIndices: idxA, GroupSums: gSumA, GroupCounts: gCntA}
-		inB := EvalInput{RowCount: rows, RowBase: iter & 255, Cols: cols, OutIndices: idxB, GroupSums: gSumB, GroupCounts: gCntB}
+		inA := EvalInput{RowCount: rows, RowBase: iter & 255, Cols: cols, OutIndices: idxA, GroupSums: gSumA, GroupCounts: gCntA, GroupMins: gMinA, GroupMaxs: gMaxA}
+		inB := EvalInput{RowCount: rows, RowBase: iter & 255, Cols: cols, OutIndices: idxB, GroupSums: gSumB, GroupCounts: gCntB, GroupMins: gMinB, GroupMaxs: gMaxB}
 		for c := range p.NumCols {
 			if rng.IntN(2) == 0 {
 				inA.ColNulls[c] = nulls[c]
 				inB.ColNulls[c] = nulls[c]
 			}
 		}
-		if p.Sink == SinkGroupCodeSum {
+		if p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount {
 			clear(gSumA[:p.MaxGroups])
 			clear(gCntA[:p.MaxGroups])
 			clear(gSumB[:p.MaxGroups])
 			clear(gCntB[:p.MaxGroups])
+			clear(gMinA[:p.MaxGroups])
+			clear(gMaxA[:p.MaxGroups])
+			clear(gMinB[:p.MaxGroups])
+			clear(gMaxB[:p.MaxGroups])
 		}
 		var resA, resB EvalResult
 		if err := EvalInterpreted(p, &inA, &resA); err != nil {
@@ -240,8 +252,13 @@ func TestRISCV64EmulatorDifferentialFuzz10000(t *testing.T) {
 		if p.Sink == SinkFilterIndices && !slices.Equal(idxA[:resA.Count], idxB[:resB.Count]) {
 			t.Fatalf("iter %d filter indices mismatch", iter)
 		}
-		if p.Sink == SinkGroupCodeSum && (!slices.Equal(gSumA[:p.MaxGroups], gSumB[:p.MaxGroups]) || !slices.Equal(gCntA[:p.MaxGroups], gCntB[:p.MaxGroups])) {
-			t.Fatalf("iter %d group mismatch", iter)
+		if (p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount) &&
+			(!slices.Equal(gSumA[:p.MaxGroups], gSumB[:p.MaxGroups]) || !slices.Equal(gCntA[:p.MaxGroups], gCntB[:p.MaxGroups])) {
+			t.Fatalf("iter %d group sum/count mismatch", iter)
+		}
+		if p.Sink == SinkGroupMinMaxSumCount &&
+			(!slices.Equal(gMinA[:p.MaxGroups], gMinB[:p.MaxGroups]) || !slices.Equal(gMaxA[:p.MaxGroups], gMaxB[:p.MaxGroups])) {
+			t.Fatalf("iter %d group min/max mismatch", iter)
 		}
 	}
 	t.Logf("10,000 RV64IM emulated executions passed 100%%")

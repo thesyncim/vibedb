@@ -46,7 +46,7 @@ func genRandomProgram(rng *rand.Rand) *Program {
 	for len(nodes) < nNodes {
 		ints := intIdxs()
 		bools := boolIdxs()
-		pick := rng.IntN(24)
+		pick := rng.IntN(30)
 		switch {
 		case pick < 2:
 			nodes = append(nodes, ColRef(uint8(rng.IntN(numCols))))
@@ -86,6 +86,35 @@ func genRandomProgram(rng *rand.Rand) *Program {
 				nodes = append(nodes, Ternary(OpSelect, c, bools[rng.IntN(len(bools))], bools[rng.IntN(len(bools))]))
 				types = append(types, TypeBool)
 			}
+		case pick == 23:
+			op := OpIsNull
+			if rng.IntN(2) == 0 {
+				op = OpIsNotNull
+			}
+			if rng.IntN(2) == 0 || len(bools) == 0 {
+				nodes = append(nodes, Unary(op, ints[rng.IntN(len(ints))]))
+			} else {
+				nodes = append(nodes, Unary(op, bools[rng.IntN(len(bools))]))
+			}
+			types = append(types, TypeBool)
+		case pick < 26:
+			op := OpMin2
+			if pick == 25 {
+				op = OpMax2
+			}
+			nodes = append(nodes, Binary(op, ints[rng.IntN(len(ints))], ints[rng.IntN(len(ints))]))
+			types = append(types, TypeInt64)
+		case pick < 28:
+			divs := []int64{1, -1, 2, -2, 3, -3, 7, -7, 10, 100, -100, 1024, math.MaxInt64, math.MinInt64}
+			d := divs[rng.IntN(len(divs))]
+			op := OpDivConst
+			if pick == 27 {
+				op = OpModConst
+			}
+			n := Unary(op, ints[rng.IntN(len(ints))])
+			n.Imm = d
+			nodes = append(nodes, n)
+			types = append(types, TypeInt64)
 		default:
 			if rng.IntN(2) == 0 || len(bools) == 0 {
 				nodes = append(nodes, Binary(OpCoalesce, ints[rng.IntN(len(ints))], ints[rng.IntN(len(ints))]))
@@ -109,12 +138,12 @@ func genRandomProgram(rng *rand.Rand) *Program {
 	if len(bools) > 0 && rng.IntN(4) != 0 {
 		p.FilterNode = int(bools[rng.IntN(len(bools))])
 	}
-	sinks := []SinkKind{SinkCount, SinkSumI64, SinkMinMaxSumCount, SinkFilterIndices, SinkGroupCodeSum}
+	sinks := []SinkKind{SinkCount, SinkSumI64, SinkMinMaxSumCount, SinkFilterIndices, SinkGroupCodeSum, SinkGroupMinMaxSumCount}
 	p.Sink = sinks[rng.IntN(len(sinks))]
 	switch p.Sink {
 	case SinkSumI64, SinkMinMaxSumCount:
 		p.ValueNode = int(ints[rng.IntN(len(ints))])
-	case SinkGroupCodeSum:
+	case SinkGroupCodeSum, SinkGroupMinMaxSumCount:
 		p.ValueNode = int(ints[rng.IntN(len(ints))])
 		p.GroupCol = rng.IntN(numCols)
 		p.MaxGroups = 1 + rng.IntN(32)
@@ -154,6 +183,10 @@ func TestDifferentialFuzz10000Programs(t *testing.T) {
 	gCntA := make([]uint64, 64)
 	gSumB := make([]int64, 64)
 	gCntB := make([]uint64, 64)
+	gMinA := make([]int64, 64)
+	gMaxA := make([]int64, 64)
+	gMinB := make([]int64, 64)
+	gMaxB := make([]int64, 64)
 
 	nativeCount := 0
 	for iter := range 10000 {
@@ -162,12 +195,17 @@ func TestDifferentialFuzz10000Programs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("iter %d VerifyIR: %v", iter, err)
 		}
-		// Ensure both ARM64 (nullable + NOT-NULL) and AMD64 emitters + verifiers accept every valid program.
+		// Ensure both ARM64 (nullable + NOT-NULL + NEON) and AMD64 emitters + verifiers accept every valid program.
 		if _, _, err := EmitARM64(vp); err != nil {
 			t.Fatalf("iter %d EmitARM64: %v", iter, err)
 		}
 		if _, _, err := EmitARM64NoNull(vp); err != nil {
 			t.Fatalf("iter %d EmitARM64NoNull: %v", iter, err)
+		}
+		if EligibleForARM64NEON(vp) {
+			if _, _, err := EmitARM64NEON(vp); err != nil {
+				t.Fatalf("iter %d EmitARM64NEON: %v", iter, err)
+			}
 		}
 		if _, err := EmitAMD64(vp); err != nil {
 			t.Fatalf("iter %d EmitAMD64: %v", iter, err)
@@ -182,10 +220,10 @@ func TestDifferentialFuzz10000Programs(t *testing.T) {
 		}
 
 		rows := rowSchedule[iter%len(rowSchedule)]
-		// Test BOTH all-NOT-NULL (exercises specialized codeNoNullPtr) AND nullable paths.
+		// Test BOTH all-NOT-NULL (exercises specialized codeNoNullPtr / NEON) AND nullable paths.
 		for pass := range 2 {
-			inA := EvalInput{RowCount: rows, RowBase: iter & 255, Cols: cols, OutIndices: idxA, GroupSums: gSumA, GroupCounts: gCntA}
-			inB := EvalInput{RowCount: rows, RowBase: iter & 255, Cols: cols, OutIndices: idxB, GroupSums: gSumB, GroupCounts: gCntB}
+			inA := EvalInput{RowCount: rows, RowBase: iter & 255, Cols: cols, OutIndices: idxA, GroupSums: gSumA, GroupCounts: gCntA, GroupMins: gMinA, GroupMaxs: gMaxA}
+			inB := EvalInput{RowCount: rows, RowBase: iter & 255, Cols: cols, OutIndices: idxB, GroupSums: gSumB, GroupCounts: gCntB, GroupMins: gMinB, GroupMaxs: gMaxB}
 			if pass == 1 {
 				for c := range p.NumCols {
 					if rng.IntN(2) == 0 {
@@ -194,11 +232,15 @@ func TestDifferentialFuzz10000Programs(t *testing.T) {
 					}
 				}
 			}
-			if p.Sink == SinkGroupCodeSum {
+			if p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount {
 				clear(gSumA[:p.MaxGroups])
 				clear(gCntA[:p.MaxGroups])
 				clear(gSumB[:p.MaxGroups])
 				clear(gCntB[:p.MaxGroups])
+				clear(gMinA[:p.MaxGroups])
+				clear(gMaxA[:p.MaxGroups])
+				clear(gMinB[:p.MaxGroups])
+				clear(gMaxB[:p.MaxGroups])
 			}
 
 			var resA, resB EvalResult
@@ -214,10 +256,16 @@ func TestDifferentialFuzz10000Programs(t *testing.T) {
 			if p.Sink == SinkFilterIndices && !slices.Equal(idxA[:resA.Count], idxB[:resB.Count]) {
 				t.Fatalf("iter %d pass %d filter indices mismatch", iter, pass)
 			}
-			if p.Sink == SinkGroupCodeSum {
+			if p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount {
 				if !slices.Equal(gSumA[:p.MaxGroups], gSumB[:p.MaxGroups]) ||
 					!slices.Equal(gCntA[:p.MaxGroups], gCntB[:p.MaxGroups]) {
 					t.Fatalf("iter %d pass %d group sums/counts mismatch", iter, pass)
+				}
+			}
+			if p.Sink == SinkGroupMinMaxSumCount {
+				if !slices.Equal(gMinA[:p.MaxGroups], gMinB[:p.MaxGroups]) ||
+					!slices.Equal(gMaxA[:p.MaxGroups], gMaxB[:p.MaxGroups]) {
+					t.Fatalf("iter %d pass %d group mins/maxs mismatch", iter, pass)
 				}
 			}
 		}
@@ -643,6 +691,387 @@ func BenchmarkExprJIT65k(b *testing.B) {
 			tc := NewCodeCache(DefaultCodeCacheBytes)
 			_, _ = tc.Compile(pComp)
 			_ = tc.Close()
+		}
+	})
+}
+
+func TestMagicDivExactness(t *testing.T) {
+	// Zero divisor must be rejected by VerifyIR.
+	for _, op := range []Op{OpDivConst, OpModConst} {
+		n := Unary(op, 0)
+		n.Imm = 0
+		p := &Program{NumCols: 1, Nodes: []Node{ColRef(0), n}, FilterNode: -1, ValueNode: 1, Sink: SinkSumI64}
+		if _, err := VerifyIR(p); err == nil {
+			t.Fatalf("VerifyIR accepted divisor=0 for op=%d", op)
+		}
+	}
+
+	divisors := []int64{
+		1, -1, 2, -2, 3, -3, 5, -5, 7, -7, 9, 10, -10, 16, -16, 63, 64, -64,
+		99, 100, -100, 127, -127, 128, -128, 997, -997, 1000, 1024, 1_000_000,
+		(int64(1) << 62), -(int64(1) << 62),
+		math.MaxInt64 - 1, math.MaxInt64,
+		math.MinInt64 + 1, math.MinInt64,
+	}
+	xs := []int64{
+		0, 1, -1, 2, -2, 3, -3, 6, -6, 7, -7, 99, -99, 100, -100, 101, -101,
+		1000, -1000, 123456789, -123456789,
+		math.MaxInt32, math.MinInt32,
+		math.MaxInt64 - 1, math.MaxInt64,
+		math.MinInt64 + 1, math.MinInt64,
+	}
+	rng := rand.New(rand.NewPCG(4242, 9999))
+	for range 200 {
+		xs = append(xs, int64(rng.Uint64()))
+	}
+	for _, d := range divisors {
+		md := ComputeMagicDiv64(d)
+		for _, x := range xs {
+			if x == math.MinInt64 && d == -1 {
+				continue // Go wraps MinInt64 / -1 == MinInt64
+			}
+			got := md.Eval(x)
+			want := x / d
+			if got != want {
+				t.Fatalf("MagicDiv64(%d).Eval(%d) = %d, want %d (params=%+v)", d, x, got, want, md)
+			}
+		}
+	}
+}
+
+func TestARM64NEONParityAndNegativeSecurity(t *testing.T) {
+	// Negative security: any NEON write to V8..V31 or DUP reading SP must be rejected pre-mprotect.
+	for v := uint32(8); v < 32; v++ {
+		badCases := []struct {
+			name string
+			word uint32
+		}{
+			{"ldr_q", 0x3DC00000 | (3 << 5) | v},
+			{"add_2d", 0x4EE08400 | (1 << 16) | (0 << 5) | v},
+			{"sub_2d", 0x6EE08400 | (1 << 16) | (0 << 5) | v},
+			{"cmeq_2d", 0x6EE08C00 | (1 << 16) | (0 << 5) | v},
+			{"cmgt_2d", 0x4EE03400 | (1 << 16) | (0 << 5) | v},
+			{"and_16b", 0x4E201C00 | (1 << 16) | (0 << 5) | v},
+			{"orr_16b", 0x4EA01C00 | (1 << 16) | (0 << 5) | v},
+			{"eor_16b", 0x6E201C00 | (1 << 16) | (0 << 5) | v},
+			{"bsl_16b", 0x6E601C00 | (1 << 16) | (0 << 5) | v},
+			{"dup_2d", 0x4E080C00 | (3 << 5) | v},
+			{"umov_read", 0x4E083C00 | (v << 5) | 3},
+		}
+		for _, tc := range badCases {
+			if err := VerifyARM64Code([]uint32{tc.word, a64RET}); err == nil {
+				t.Fatalf("ARM64 verifier ACCEPTED forbidden NEON %s on V%d: %#08x", tc.name, v, tc.word)
+			}
+		}
+	}
+	// DUP V0.2D, SP (Rn=31) must also be rejected.
+	if err := VerifyARM64Code([]uint32{0x4E080C00 | (31 << 5) | 0, a64RET}); err == nil {
+		t.Fatalf("ARM64 verifier ACCEPTED NEON DUP reading SP")
+	}
+
+	// Native parity tests across even, odd, boundary row counts on NEON-eligible DAGs.
+	cache := NewCodeCache(DefaultCodeCacheBytes)
+	defer func() { _ = cache.Close() }()
+
+	const maxRows = 1025
+	var cols [MaxCols][]int64
+	rng := rand.New(rand.NewPCG(707, 808))
+	for c := range 3 {
+		cols[c] = make([]int64, maxRows)
+		for r := range maxRows {
+			cols[c][r] = rng.Int64N(2000) - 1000
+		}
+	}
+
+	progs := []struct {
+		name string
+		p    *Program
+	}{
+		{
+			name: "add_gt_sum",
+			p: &Program{
+				NumCols: 2,
+				Nodes: []Node{
+					ColRef(0),
+					ColRef(1),
+					Binary(OpAdd, 0, 1),
+					ConstI64(50),
+					Binary(OpGt, 2, 3),
+				},
+				FilterNode: 4,
+				ValueNode:  2,
+				Sink:       SinkSumI64,
+			},
+		},
+		{
+			name: "sub_eq_count",
+			p: &Program{
+				NumCols: 2,
+				Nodes: []Node{
+					ColRef(0),
+					ColRef(1),
+					Binary(OpSub, 0, 1),
+					ConstI64(0),
+					Binary(OpEq, 2, 3),
+				},
+				FilterNode: 4,
+				ValueNode:  -1,
+				Sink:       SinkCount,
+			},
+		},
+		{
+			name: "select_sum_unfiltered",
+			p: &Program{
+				NumCols: 2,
+				Nodes: []Node{
+					ColRef(0),
+					ConstI64(0),
+					Binary(OpGt, 0, 1),
+					ColRef(1),
+					Binary(OpAdd, 0, 3),
+					Ternary(OpSelect, 2, 4, 3),
+				},
+				FilterNode: -1,
+				ValueNode:  5,
+				Sink:       SinkSumI64,
+			},
+		},
+		{
+			name: "bitwise_xor_or_sum",
+			p: &Program{
+				NumCols: 2,
+				Nodes: []Node{
+					ColRef(0),
+					ColRef(1),
+					Binary(OpBitXor, 0, 1),
+					Binary(OpBitAnd, 0, 1),
+					Binary(OpBitOr, 2, 3),
+				},
+				FilterNode: -1,
+				ValueNode:  4,
+				Sink:       SinkSumI64,
+			},
+		},
+	}
+
+	for _, tc := range progs {
+		vp, err := VerifyIR(tc.p)
+		if err != nil {
+			t.Fatalf("%s VerifyIR: %v", tc.name, err)
+		}
+		if !EligibleForARM64NEON(vp) {
+			t.Fatalf("%s should be NEON-eligible", tc.name)
+		}
+		if _, _, err := EmitARM64NEON(vp); err != nil {
+			t.Fatalf("%s EmitARM64NEON: %v", tc.name, err)
+		}
+		cp, err := cache.Compile(tc.p)
+		if err != nil {
+			t.Fatalf("%s Compile: %v", tc.name, err)
+		}
+		for _, rows := range []int{0, 1, 2, 3, 4, 5, 63, 64, 65, 1024, 1025} {
+			in := EvalInput{RowCount: rows, Cols: cols}
+			var rRef, rJIT EvalResult
+			if err := EvalInterpreted(tc.p, &in, &rRef); err != nil {
+				t.Fatalf("%s rows=%d interp: %v", tc.name, rows, err)
+			}
+			if err := cp.Eval(&in, &rJIT); err != nil {
+				t.Fatalf("%s rows=%d jit: %v", tc.name, rows, err)
+			}
+			if rRef != rJIT {
+				t.Fatalf("%s rows=%d mismatch: interp=%+v jit=%+v", tc.name, rows, rRef, rJIT)
+			}
+		}
+	}
+}
+
+func BenchmarkExprJITNEONAndMagicDiv(b *testing.B) {
+	const rows = 65536
+	var cols [MaxCols][]int64
+	for c := range 3 {
+		cols[c] = make([]int64, rows)
+		for r := range rows {
+			cols[c][r] = int64((r*37+c*13)%600) - 200
+			if c == 2 {
+				cols[c][r] = int64((r * 7) % 64)
+			}
+		}
+	}
+	gSum := make([]int64, 64)
+	gCnt := make([]uint64, 64)
+	gMin := make([]int64, 64)
+	gMax := make([]int64, 64)
+	in := EvalInput{RowCount: rows, Cols: cols, GroupSums: gSum, GroupCounts: gCnt, GroupMins: gMin, GroupMaxs: gMax}
+
+	cache := NewCodeCache(DefaultCodeCacheBytes)
+	defer func() { _ = cache.Close() }()
+
+	// NEON-eligible DAG: SUM(c0 + c1) WHERE (c0 + c1) > 50
+	pNeon := &Program{
+		NumCols: 2,
+		Nodes: []Node{
+			ColRef(0),
+			ColRef(1),
+			Binary(OpAdd, 0, 1),
+			ConstI64(50),
+			Binary(OpGt, 2, 3),
+		},
+		FilterNode: 4,
+		ValueNode:  2,
+		Sink:       SinkSumI64,
+	}
+	cpNeon, err := cache.Compile(pNeon)
+	if err != nil {
+		b.Fatal(err)
+	}
+	// Exact same DAG with an unused OpIsNotNull node to select the 4x-unrolled scalar NOT-NULL loop.
+	pScalar := &Program{
+		NumCols:    2,
+		Nodes:      append(slices.Clone(pNeon.Nodes), Unary(OpIsNotNull, 0)),
+		FilterNode: 4,
+		ValueNode:  2,
+		Sink:       SinkSumI64,
+	}
+	cpScalar, err := cache.Compile(pScalar)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("NEON_Interpreted", func(b *testing.B) {
+		for range b.N {
+			var r EvalResult
+			_ = EvalInterpreted(pNeon, &in, &r)
+		}
+	})
+	b.Run("NEON_HandCompiledGo", func(b *testing.B) {
+		c0, c1 := cols[0], cols[1]
+		for range b.N {
+			var sum int64
+			for r := range rows {
+				v := c0[r] + c1[r]
+				if v > 50 {
+					sum += v
+				}
+			}
+			_ = sum
+		}
+	})
+	b.Run("NEON_ScalarNoNullJIT", func(b *testing.B) {
+		for range b.N {
+			var r EvalResult
+			_ = cpScalar.Eval(&in, &r)
+		}
+	})
+	b.Run("NEON_VerifiedJIT", func(b *testing.B) {
+		for range b.N {
+			var r EvalResult
+			_ = cpNeon.Eval(&in, &r)
+		}
+	})
+
+	// Magic-divide DAG: SUM(c0 / 100)
+	divNode := Unary(OpDivConst, 0)
+	divNode.Imm = 100
+	pDiv := &Program{
+		NumCols:    1,
+		Nodes:      []Node{ColRef(0), divNode},
+		FilterNode: -1,
+		ValueNode:  1,
+		Sink:       SinkSumI64,
+	}
+	cpDiv, err := cache.Compile(pDiv)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("DivConst100_Interpreted", func(b *testing.B) {
+		for range b.N {
+			var r EvalResult
+			_ = EvalInterpreted(pDiv, &in, &r)
+		}
+	})
+	b.Run("DivConst100_GoDiv", func(b *testing.B) {
+		c0 := cols[0]
+		for range b.N {
+			var sum int64
+			for r := range rows {
+				sum += c0[r] / 100
+			}
+			_ = sum
+		}
+	})
+	b.Run("DivConst100_MagicJIT", func(b *testing.B) {
+		for range b.N {
+			var r EvalResult
+			_ = cpDiv.Eval(&in, &r)
+		}
+	})
+
+	// Multi-agg GroupBy: GROUP BY c2 -> COUNT, SUM, MIN, MAX of c0 WHERE c1 > 0
+	pGrpMM := &Program{
+		NumCols: 3,
+		Nodes: []Node{
+			ColRef(0),
+			ColRef(1),
+			ConstI64(0),
+			Binary(OpGt, 1, 2),
+		},
+		FilterNode: 3,
+		ValueNode:  0,
+		GroupCol:   2,
+		MaxGroups:  64,
+		Sink:       SinkGroupMinMaxSumCount,
+	}
+	cpGrpMM, err := cache.Compile(pGrpMM)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("GroupMinMaxSumCount_Interpreted", func(b *testing.B) {
+		for range b.N {
+			clear(gSum)
+			clear(gCnt)
+			clear(gMin)
+			clear(gMax)
+			var r EvalResult
+			_ = EvalInterpreted(pGrpMM, &in, &r)
+		}
+	})
+	b.Run("GroupMinMaxSumCount_HandCompiledGo", func(b *testing.B) {
+		c0, c1, c2 := cols[0], cols[1], cols[2]
+		for range b.N {
+			clear(gSum)
+			clear(gCnt)
+			clear(gMin)
+			clear(gMax)
+			for r := range rows {
+				if c1[r] > 0 {
+					g := uint64(c2[r])
+					if g < 64 {
+						v := c0[r]
+						gSum[g] += v
+						if gCnt[g] == 0 {
+							gMin[g] = v
+							gMax[g] = v
+						} else {
+							if v < gMin[g] {
+								gMin[g] = v
+							}
+							if v > gMax[g] {
+								gMax[g] = v
+							}
+						}
+						gCnt[g]++
+					}
+				}
+			}
+		}
+	})
+	b.Run("GroupMinMaxSumCount_VerifiedJIT", func(b *testing.B) {
+		for range b.N {
+			clear(gSum)
+			clear(gCnt)
+			clear(gMin)
+			clear(gMax)
+			var r EvalResult
+			_ = cpGrpMM.Eval(&in, &r)
 		}
 	})
 }

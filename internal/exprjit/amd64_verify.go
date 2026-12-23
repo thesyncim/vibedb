@@ -166,8 +166,9 @@ func VerifyAMD64Code(code []byte) error {
 			if mod != 3 || (sub != 4 && sub != 5 && sub != 7) || !x64AllowedReg(rm) || rm == x64RDI {
 				return fmt.Errorf("%w: pc=%d invalid 0xD3 shift", ErrVerifyRejected, start)
 			}
-		case 0xF7: // NEG rm
-			if mod != 3 || ((m>>3)&7) != 3 || !x64AllowedReg(rm) || rm == x64RDI {
+		case 0xF7: // NEG rm (/3) or signed IMUL rm (/5 -> RDX:RAX)
+			sub := (m >> 3) & 7
+			if mod != 3 || (sub != 3 && sub != 5) || !x64AllowedReg(rm) || rm == x64RDI {
 				return fmt.Errorf("%w: pc=%d invalid 0xF7 op", ErrVerifyRejected, start)
 			}
 		case 0x8B, 0x89: // MOV load / store
