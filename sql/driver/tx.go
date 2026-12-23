@@ -126,6 +126,10 @@ type txTable struct {
 	copySorted     bool
 	copyBulk       bool
 	copyBytes      uint64
+	copySegLens    []uint16
+	copyHoleLens   []uint16
+	copyHoleLensOK bool
+	copyHoleCount  int
 }
 
 // tx owns one coherent generation-leased cut. Read Committed replaces its base
@@ -2307,10 +2311,26 @@ func (state *txTable) applyWrites(table *durable.Table) error {
 			slices.Sort(state.writes.order)
 			state.copySorted = true
 		}
+		lastI, lastAt := -1, 0
 		src := durable.NewCopyBulkIterSource(len(state.writes.order), func(i int) ([]byte, []byte) {
 			k := state.writes.order[i]
-			return byteview.Bytes(k), state.writes.pending[k].document()
+			m := state.writes.pending[k]
+			lastI, lastAt = i, m.at
+			return byteview.Bytes(k), m.document()
 		}).SetCanonical(true)
+		if state.copyHoleLensOK && state.copyHoleCount > 0 &&
+			len(state.copySegLens) == state.copyHoleCount+1 &&
+			len(state.copyHoleLens) >= len(state.writes.order)*state.copyHoleCount {
+			holes := state.copyHoleCount
+			src.SetFixedSchema(holes, state.copySegLens, func(i int) []uint16 {
+				at := lastAt
+				if i != lastI {
+					k := state.writes.order[i]
+					at = state.writes.pending[k].at
+				}
+				return state.copyHoleLens[at*holes : (at+1)*holes]
+			})
+		}
 		_, err := table.CopyBulkIngestSorted(src)
 		return err
 	}

@@ -487,12 +487,76 @@ func (b *UnifiedPrimaryLeafBuilder) extractRows(count int) error {
 	b.rows = slices.Grow(b.rows[:0], count)[:0]
 	b.shapes = b.shapes[:0]
 	b.resetCompactPrimarySummaries()
+	if b.compact.bulkShapeOn && !b.opaqueValues && len(b.compactSummaryPointers) == 0 && count > 0 {
+		if b.extractRowsFixedSchema(count) {
+			return nil
+		}
+		b.heap = b.heap[:0]
+		b.spans = b.spans[:0]
+		b.rows = b.rows[:0]
+		b.shapes = b.shapes[:0]
+		b.resetCompactPrimarySummaries()
+	}
 	for i := range count {
 		if err := b.extractRow(i, count); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// extractRowsFixedSchema populates b.rows, b.spans, and a single shared shape
+// directly from precomputed segment/hole lengths with zero JSON parsing.
+// Returns false on any mismatch so the caller falls back to full extractRow.
+func (b *UnifiedPrimaryLeafBuilder) extractRowsFixedSchema(count int) bool {
+	holes := b.compact.bulkShapeHoles
+	staticBytes := b.compact.bulkShapeStatic
+	segLens := b.compact.bulkShapeSegLens
+	holeLens := b.compact.bulkShapeHoleLens
+	if holes <= 0 || len(segLens) != holes+1 || len(holeLens) < count*holes {
+		return false
+	}
+	b.spans = slices.Grow(b.spans[:0], count*holes)[:0]
+	hOff := 0
+	for i := range count {
+		key := b.keyAt(i)
+		inline := b.inlineValueAt(i)
+		_, overflow := b.overflowAt(i)
+		if overflow || len(key) == 0 || len(key) > CommonPrimaryLeafMaxKeyBytes || len(inline) == 0 {
+			return false
+		}
+		if i != 0 && bytes.Compare(b.keyAt(i-1), key) >= 0 {
+			return false
+		}
+		spanStart := len(b.spans)
+		var pos uint32
+		hl := holeLens[hOff : hOff+holes]
+		for h := range holes {
+			pos += uint32(segLens[h])
+			end := pos + uint32(hl[h])
+			b.spans = append(b.spans, UnifiedTokenSpan{Start: pos, End: end})
+			pos = end
+		}
+		pos += uint32(segLens[holes])
+		if pos != uint32(len(inline)) {
+			return false
+		}
+		b.rows = append(b.rows, unifiedPrimaryLeafRow{
+			heapOff:   -1,
+			length:    int32(len(inline)),
+			spanStart: int32(spanStart),
+			spanEnd:   int32(spanStart + holes),
+			shape:     0,
+		})
+		hOff += holes
+	}
+	b.shapes = append(b.shapes, unifiedPrimaryLeafShape{
+		firstRow:    0,
+		holes:       holes,
+		staticBytes: staticBytes,
+		entryBytes:  8 + (holes+1)*4 + staticBytes,
+	})
+	return true
 }
 
 // extractRow canonicalizes record i, which must follow every earlier record,

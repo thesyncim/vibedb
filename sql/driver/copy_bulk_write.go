@@ -82,6 +82,11 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 	w.batchAsc = true
 	pending := w.state.writes.pending
 	snap := w.state.snapshot
+	trackHoles := w.state.copyHoleLensOK && w.state.copyHoleCount > 0 && len(w.state.copySegLens) == w.state.copyHoleCount+1
+	var holeLens []uint16
+	if trackHoles {
+		holeLens = slices.Grow(w.state.copyHoleLens, rows*w.state.copyHoleCount)
+	}
 
 	for r := range rows {
 		doc := w.docBuf[:0]
@@ -101,9 +106,13 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 				doc = append(doc, ',')
 			}
 			doc = append(doc, cm.quotedKey...)
+			holeStart := len(doc)
 			wroteField = true
 			if cb.NullCount > 0 && cb.IsNull(r) {
 				doc = append(doc, "null"...)
+				if trackHoles {
+					holeLens = append(holeLens, 4)
+				}
 				continue
 			}
 			switch cb.Kind {
@@ -148,6 +157,7 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 						pkBytes = raw
 					}
 				} else {
+					fastTS := false
 					if cm.typed.kind == typedTimestamp || cm.typed.kind == typedTimestampTZ {
 						if out, ok := appendFastCanonicalTimestamp27(w.valBuf[:0], raw, cm.typed.kind == typedTimestampTZ); ok {
 							w.valBuf = out
@@ -155,18 +165,29 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 							if cm.isPK {
 								pkBytes = w.valBuf
 							}
-							break
+							fastTS = true
 						}
 					}
-					var err error
-					w.valBuf, err = appendCanonicalTypedText(w.valBuf[:0], &cm.typed, byteview.String(raw), w.now)
-					if err != nil {
-						return err
+					if !fastTS {
+						var err error
+						w.valBuf, err = appendCanonicalTypedText(w.valBuf[:0], &cm.typed, byteview.String(raw), w.now)
+						if err != nil {
+							return err
+						}
+						doc = appendJSONStringBytes(doc, w.valBuf)
+						if cm.isPK {
+							pkBytes = w.valBuf
+						}
 					}
-					doc = appendJSONStringBytes(doc, w.valBuf)
-					if cm.isPK {
-						pkBytes = w.valBuf
-					}
+				}
+			}
+			if trackHoles {
+				hl := len(doc) - holeStart
+				if hl > 0xFFFF {
+					trackHoles = false
+					w.state.copyHoleLensOK = false
+				} else {
+					holeLens = append(holeLens, uint16(hl))
 				}
 			}
 		}
@@ -309,6 +330,11 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 			m.at = baseOrder + r
 			pending[ks] = m
 			order[r] = ks
+		}
+		if trackHoles {
+			w.state.copyHoleLens = holeLens
+		} else {
+			w.state.copyHoleLensOK = false
 		}
 		w.bytesAdded += uint64(len(keyArena) + len(docArena))
 		w.state.copyBytes = w.bytesAdded

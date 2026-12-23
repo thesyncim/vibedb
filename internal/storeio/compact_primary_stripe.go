@@ -24,32 +24,60 @@ const (
 )
 
 type compactPrimaryBuildScratch struct {
-	payload         []byte
-	shapeOrder      []uint16
-	shapeEnds       []uint16
-	shapeCodes      []byte
-	streamValues    [][]byte
-	counts          []uint16
-	overflow        []byte
-	stream          compactStreamScratch
-	patchHeap       []byte
-	patchEnds       []uint32
-	patchValues     [][]byte
-	patchMods       []compactPrimaryReplacementPatch
-	patchGroups     []compactPrimaryStreamPatch
-	patchStreams    []byte
-	shapeDeltas     []int
-	stamp           compactPrimaryStampScratch
-	shapeRemap      []int32
-	shapeRaw        []bool
-	rawDocs         []byte
-	rawEnds         []uint32
-	union           compactPrimaryUnionScratch
-	vcc             vccShapeScratch
-	enableVCC1      bool
-	bulkFSSTEnabled bool
-	bulkCanonical   bool
-	bulkFSSTHints   [][]byte
+	payload           []byte
+	shapeOrder        []uint16
+	shapeEnds         []uint16
+	shapeCodes        []byte
+	streamValues      [][]byte
+	counts            []uint16
+	overflow          []byte
+	stream            compactStreamScratch
+	patchHeap         []byte
+	patchEnds         []uint32
+	patchValues       [][]byte
+	patchMods         []compactPrimaryReplacementPatch
+	patchGroups       []compactPrimaryStreamPatch
+	patchStreams      []byte
+	shapeDeltas       []int
+	stamp             compactPrimaryStampScratch
+	shapeRemap        []int32
+	shapeRaw          []bool
+	rawDocs           []byte
+	rawEnds           []uint32
+	union             compactPrimaryUnionScratch
+	vcc               vccShapeScratch
+	enableVCC1        bool
+	bulkFSSTEnabled   bool
+	bulkCanonical     bool
+	bulkFSSTHints     [][]byte
+	bulkShapeOn       bool
+	bulkShapeHoles    int
+	bulkShapeStatic   int
+	bulkShapeSegLens  []uint16
+	bulkShapeHoleLens []uint16
+}
+
+// SetBulkFixedSchema supplies precomputed static-segment and per-row hole
+// lengths for a single sorted-key canonical JSON shape during bulk sorted
+// ingest, letting extractRows skip vibejson tape building, canonical checks,
+// and shape matching. Passing holes <= 0 clears the hint.
+func (b *UnifiedPrimaryLeafBuilder) SetBulkFixedSchema(holes, staticBytes int, segLens, holeLens []uint16) {
+	if b == nil {
+		return
+	}
+	if holes <= 0 || len(segLens) != holes+1 {
+		b.compact.bulkShapeOn = false
+		b.compact.bulkShapeHoles = 0
+		b.compact.bulkShapeStatic = 0
+		b.compact.bulkShapeSegLens = nil
+		b.compact.bulkShapeHoleLens = nil
+		return
+	}
+	b.compact.bulkShapeOn = true
+	b.compact.bulkShapeHoles = holes
+	b.compact.bulkShapeStatic = staticBytes
+	b.compact.bulkShapeSegLens = segLens
+	b.compact.bulkShapeHoleLens = holeLens
 }
 
 // SetBulkCanonical marks incoming rows as already validated canonical JSON
