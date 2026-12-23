@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	compactPrimaryHasUnion = 1 << 2
-	compactShapeUnion      = 1
+	compactPrimaryHasUnion   = 1 << 2
+	compactShapeUnion        = 1
+	compactShapeUnionDictTpl = 3
 
 	unionMaskRaw        = 0
 	unionMaskDict       = 1
@@ -226,7 +227,7 @@ func (v *CompactPrimaryStripeView) isUnionShape(shape int) bool {
 	if end <= start || uint64(end) > uint64(len(v.shapeData)) || end-start < compactPrimaryShapeHeader {
 		return false
 	}
-	return v.shapeData[start+6] == compactShapeUnion
+	return v.shapeData[start+6] == compactShapeUnion || v.shapeData[start+6] == compactShapeUnionDictTpl
 }
 
 func (v *CompactPrimaryStripeView) unionShapeEntry(shape int) (compactPrimaryUnionView, bool) {
@@ -242,7 +243,7 @@ func (v *CompactPrimaryStripeView) unionShapeEntry(shape int) (compactPrimaryUni
 		return compactPrimaryUnionView{}, false
 	}
 	raw := v.shapeData[start:end]
-	if len(raw) < compactPrimaryShapeHeader || raw[6] != compactShapeUnion {
+	if len(raw) < compactPrimaryShapeHeader || (raw[6] != compactShapeUnion && raw[6] != compactShapeUnionDictTpl) {
 		return compactPrimaryUnionView{}, false
 	}
 	rows := int(binary.LittleEndian.Uint32(raw))
@@ -252,22 +253,44 @@ func (v *CompactPrimaryStripeView) unionShapeEntry(shape int) (compactPrimaryUni
 	templateBytes := int(binary.LittleEndian.Uint32(raw[8:]))
 	streamBytes := int(binary.LittleEndian.Uint32(raw[12:]))
 	if rows < 1 || cols > compactUnionMaxCols || maskMode > unionMaskAllPresent ||
-		templateBytes < 4 || compactPrimaryShapeHeader+templateBytes+streamBytes != len(raw) {
+		compactPrimaryShapeHeader+templateBytes+streamBytes != len(raw) {
 		return compactPrimaryUnionView{}, false
 	}
 	tmpl := raw[compactPrimaryShapeHeader : compactPrimaryShapeHeader+templateBytes]
-	keyLen := int(binary.LittleEndian.Uint32(tmpl))
-	if keyLen < 0 || 4+keyLen > len(tmpl) {
-		return compactPrimaryUnionView{}, false
-	}
-	keyData := tmpl[4 : 4+keyLen]
-	rest := tmpl[4+keyLen:]
 	allMaskBytes := (cols + 7) / 8
-	if len(rest) < allMaskBytes {
-		return compactPrimaryUnionView{}, false
+	var keyData, always, rest []byte
+	if raw[6] == compactShapeUnionDictTpl {
+		if !v.hasTableDict || v.dict == nil || len(tmpl) < 2 {
+			return compactPrimaryUnionView{}, false
+		}
+		tplID := binary.LittleEndian.Uint16(tmpl[:2])
+		shared, ok := v.dict.Template(tplID)
+		if !ok || len(shared) < 4 {
+			return compactPrimaryUnionView{}, false
+		}
+		keyLen := int(binary.LittleEndian.Uint32(shared))
+		if keyLen < 0 || 4+keyLen+allMaskBytes != len(shared) {
+			return compactPrimaryUnionView{}, false
+		}
+		keyData = shared[4 : 4+keyLen]
+		always = shared[4+keyLen:]
+		rest = tmpl[2:]
+	} else {
+		if templateBytes < 4 {
+			return compactPrimaryUnionView{}, false
+		}
+		keyLen := int(binary.LittleEndian.Uint32(tmpl))
+		if keyLen < 0 || 4+keyLen > len(tmpl) {
+			return compactPrimaryUnionView{}, false
+		}
+		keyData = tmpl[4 : 4+keyLen]
+		rest = tmpl[4+keyLen:]
+		if len(rest) < allMaskBytes {
+			return compactPrimaryUnionView{}, false
+		}
+		always = rest[:allMaskBytes]
+		rest = rest[allMaskBytes:]
 	}
-	always := rest[:allMaskBytes]
-	rest = rest[allMaskBytes:]
 	if cols&7 != 0 && always[len(always)-1]>>uint(cols&7) != 0 {
 		return compactPrimaryUnionView{}, false
 	}
@@ -440,9 +463,10 @@ func (v *CompactPrimaryStripeView) validateUnionShape(shape, expectedRows int) e
 		if pop < 1 || pop > u.rows {
 			return corrupt("column popcount")
 		}
-		stream, err := openCompactStream(streamRaw)
+		stream, err := openCompactStreamWithDict(streamRaw, v.dict)
 		if err != nil || stream.count != pop || stream.kind == compactStreamRankAffine ||
-			(stream.kind == compactStreamStructural && v.payload[11]&compactPrimaryHasStructural == 0) {
+			(stream.kind == compactStreamStructural && v.payload[11]&compactPrimaryHasStructural == 0) ||
+			(stream.kind == compactStreamDictFSST && v.payload[11]&compactPrimaryHasTableDict == 0) {
 			return corrupt("column stream")
 		}
 		streamRaw = streamRaw[stream.encoded:]
@@ -456,13 +480,17 @@ func (v *CompactPrimaryStripeView) validateUnionShape(shape, expectedRows int) e
 		}
 		return nil
 	}
-	kv, ok := openUnionKV(streamRaw, u.rows)
+	kv, ok := openUnionKVWithDict(streamRaw, u.rows, v.dict)
 	if !ok {
 		return corrupt("kv bag")
 	}
 	if v.payload[11]&compactPrimaryHasStructural == 0 &&
 		(kv.counts.kind == compactStreamStructural || kv.keys.kind == compactStreamStructural || kv.vals.kind == compactStreamStructural) {
 		return corrupt("kv structural header flag")
+	}
+	if v.payload[11]&compactPrimaryHasTableDict == 0 &&
+		(kv.counts.kind == compactStreamDictFSST || kv.keys.kind == compactStreamDictFSST || kv.vals.kind == compactStreamDictFSST) {
+		return corrupt("kv table dict header flag")
 	}
 	// Verify per-row KV counts sum to kvTotal and keys inside each row are
 	// valid JSON strings strictly sorted in unquoted UTF-8 order.
@@ -512,7 +540,7 @@ type unionKVView struct {
 	vals   compactStreamView
 }
 
-func openUnionKV(raw []byte, rows int) (unionKVView, bool) {
+func openUnionKVWithDict(raw []byte, rows int, dict *TableDict) (unionKVView, bool) {
 	if len(raw) < 4 {
 		return unionKVView{}, false
 	}
@@ -521,17 +549,17 @@ func openUnionKV(raw []byte, rows int) (unionKVView, bool) {
 		return unionKVView{}, false
 	}
 	rest := raw[4:]
-	counts, ok := admittedCompactStream(rest)
+	counts, ok := admittedCompactStreamWithDict(rest, dict)
 	if !ok || counts.count != rows || counts.kind == compactStreamRankAffine {
 		return unionKVView{}, false
 	}
 	rest = rest[counts.encoded:]
-	keys, ok := admittedCompactStream(rest)
+	keys, ok := admittedCompactStreamWithDict(rest, dict)
 	if !ok || keys.count != total || keys.kind == compactStreamRankAffine {
 		return unionKVView{}, false
 	}
 	rest = rest[keys.encoded:]
-	vals, ok := admittedCompactStream(rest)
+	vals, ok := admittedCompactStreamWithDict(rest, dict)
 	if !ok || vals.count != total || vals.kind == compactStreamRankAffine {
 		return unionKVView{}, false
 	}
@@ -586,7 +614,7 @@ func (v *CompactPrimaryStripeView) appendValueUnion(dst []byte, shape, ordinal i
 			return dst[:start], false
 		}
 		keyCursor = nextKey
-		stream, admitted := admittedCompactStream(streamRaw)
+		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 		if !admitted {
 			return dst[:start], false
 		}
@@ -624,13 +652,13 @@ func (v *CompactPrimaryStripeView) appendValueUnionKV(dst []byte, u *compactPrim
 	// Skip dense streams to reach the KV bag trailer.
 	kvRaw := u.streamRaw
 	for range u.cols {
-		stream, admitted := admittedCompactStream(kvRaw)
+		stream, admitted := admittedCompactStreamWithDict(kvRaw, v.dict)
 		if !admitted {
 			return dst[:start], false
 		}
 		kvRaw = kvRaw[stream.encoded:]
 	}
-	kv, ok := openUnionKV(kvRaw, u.rows)
+	kv, ok := openUnionKVWithDict(kvRaw, u.rows, v.dict)
 	if !ok {
 		return dst[:start], false
 	}
@@ -669,7 +697,7 @@ func (v *CompactPrimaryStripeView) appendValueUnionKV(dst []byte, u *compactPrim
 			return dst[:start], false
 		}
 		keyCursor = nextKey
-		stream, admitted := admittedCompactStream(streamRaw)
+		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 		if !admitted {
 			return dst[:start], false
 		}
@@ -756,7 +784,7 @@ func (v *CompactPrimaryStripeView) valueLengthUnion(shape, ordinal int) (int, bo
 			return 0, false
 		}
 		keyCursor = nextKey
-		stream, admitted := admittedCompactStream(streamRaw)
+		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 		if !admitted {
 			return 0, false
 		}
@@ -787,7 +815,7 @@ func (v *CompactPrimaryStripeView) valueLengthUnion(shape, ordinal int) (int, bo
 		}
 	}
 	if u.hasKV {
-		kv, valid := openUnionKV(streamRaw, u.rows)
+		kv, valid := openUnionKVWithDict(streamRaw, u.rows, v.dict)
 		if !valid {
 			return 0, false
 		}
@@ -1030,8 +1058,12 @@ func tryBuildUnionStripePayload(
 	hasOverflow bool,
 	builder *UnifiedPrimaryLeafBuilder,
 	standardPayload []byte,
+	dict *TableDict,
 ) ([]byte, bool, error) {
 	scratch := &builder.compact
+	prevDict := scratch.stream.tableDict
+	scratch.stream.tableDict = dict
+	defer func() { scratch.stream.tableDict = prevDict }()
 	u := &scratch.union
 	u.eligible = slices.Grow(u.eligible[:0], shapeCount)[:shapeCount]
 	clear(u.eligible)
@@ -1415,7 +1447,7 @@ func tryBuildUnionStripePayload(
 	binary.LittleEndian.PutUint32(payload[4:], uint32(rowCount))
 	binary.LittleEndian.PutUint16(payload[8:], uint16(outShapeCount))
 	payload[10] = byte(shapeWidth)
-	payload[11] = (stdFlags &^ compactPrimaryHasStructural) | compactPrimaryHasUnion
+	payload[11] = (stdFlags &^ (compactPrimaryHasStructural | compactPrimaryHasTableDict)) | compactPrimaryHasUnion
 	binary.LittleEndian.PutUint32(payload[12:], uint32(stdKeyBytes))
 	binary.LittleEndian.PutUint32(payload[16:], uint32(shapeCodeBytes))
 	binary.LittleEndian.PutUint32(payload[20:], uint32(rankBytes))
@@ -1449,6 +1481,7 @@ func tryBuildUnionStripePayload(
 	// Store flat slices per column by counting then filling.
 	shapeDataStart := len(payload)
 	hasStructural := false
+	hasTableDict := false
 	var err error
 	for out := range outShapeCount {
 		if out == unionOutShape {
@@ -1470,6 +1503,14 @@ func tryBuildUnionStripePayload(
 			payload = append(payload, kLenBuf[:]...)
 			payload = append(payload, u.keyBlock...)
 			payload = append(payload, u.always...)
+			if dict != nil {
+				if tplID, ok := dict.LookupTemplate(payload[tmplStart:]); ok {
+					payload = payload[:tmplStart]
+					payload[entryStart+6] = compactShapeUnionDictTpl
+					payload = binary.LittleEndian.AppendUint16(payload, tplID)
+					hasTableDict = true
+				}
+			}
 			payload = append(payload, maskPayload...)
 			binary.LittleEndian.PutUint32(payload[entryStart+8:], uint32(len(payload)-tmplStart))
 
@@ -1527,6 +1568,7 @@ func tryBuildUnionStripePayload(
 				vals := u.denseValues[colOffsets[dc]:colOffsets[dc+1]]
 				stream := scratch.stream.encode(vals)
 				hasStructural = hasStructural || stream.kind == compactStreamStructural
+				hasTableDict = hasTableDict || stream.kind == compactStreamDictFSST
 				payload, err = stream.appendBinary(payload)
 				if err == ErrCommonPrimaryLeafFull {
 					return standardPayload, false, nil
@@ -1546,6 +1588,7 @@ func tryBuildUnionStripePayload(
 				for _, kvVals := range [3][][]byte{u.kvCountsRaw, u.kvKeysRaw, u.kvValsRaw} {
 					stream := scratch.stream.encode(kvVals)
 					hasStructural = hasStructural || stream.kind == compactStreamStructural
+					hasTableDict = hasTableDict || stream.kind == compactStreamDictFSST
 					payload, err = stream.appendBinary(payload)
 					if err == ErrCommonPrimaryLeafFull {
 						return standardPayload, false, nil
@@ -1583,6 +1626,14 @@ func tryBuildUnionStripePayload(
 		binary.LittleEndian.PutUint16(payload[entryStart+4:], uint16(plan.holes))
 		templateStart := len(payload)
 		payload = appendCompactPrimaryTemplate(payload, builder, plan)
+		if dict != nil {
+			if tplID, ok := dict.LookupTemplate(payload[templateStart:]); ok {
+				payload = payload[:templateStart]
+				payload[entryStart+6] = compactShapeDictTpl
+				payload = binary.LittleEndian.AppendUint16(payload, tplID)
+				hasTableDict = true
+			}
+		}
 		binary.LittleEndian.PutUint32(payload[entryStart+8:], uint32(len(payload)-templateStart))
 		streamsStart := len(payload)
 		scratch.streamValues = slices.Grow(scratch.streamValues[:0], len(shapeRows))[:len(shapeRows)]
@@ -1597,6 +1648,7 @@ func tryBuildUnionStripePayload(
 			}
 			stream := scratch.stream.encodeShape(values, shapeRows, rowCount)
 			hasStructural = hasStructural || stream.kind == compactStreamStructural
+			hasTableDict = hasTableDict || stream.kind == compactStreamDictFSST
 			payload, err = stream.appendBinary(payload)
 			if err == ErrCommonPrimaryLeafFull {
 				return standardPayload, false, nil
@@ -1610,6 +1662,9 @@ func tryBuildUnionStripePayload(
 	}
 	if hasStructural {
 		payload[11] |= compactPrimaryHasStructural
+	}
+	if hasTableDict {
+		payload[11] |= compactPrimaryHasTableDict
 	}
 	binary.LittleEndian.PutUint32(payload[24:], uint32(len(payload)-shapeDataStart))
 	payload = append(payload, stdTail...)
@@ -1665,7 +1720,7 @@ func (w *ColumnBlockWorkspace) loadUnion(
 				return false
 			}
 			always := u.colAlways(col)
-			stream, admitted := admittedCompactStream(streamRaw)
+			stream, admitted := admittedCompactStreamWithDict(streamRaw, leaf.dict)
 			if !admitted {
 				return false
 			}
@@ -1687,7 +1742,7 @@ func (w *ColumnBlockWorkspace) loadUnion(
 				continue
 			}
 			// Search the sparse KV bag trailer directly (no JSON reconstruction).
-			kv, valid := openUnionKV(streamRaw, u.rows)
+			kv, valid := openUnionKVWithDict(streamRaw, u.rows, leaf.dict)
 			if !valid {
 				return false
 			}
@@ -1857,7 +1912,7 @@ func (v *CompactPrimaryStripeView) prepareUnionProjectionShape(
 		}
 		keyCursor = nextKey
 		always := u.colAlways(col)
-		stream, admitted := admittedCompactStream(streamRaw)
+		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 		if !admitted {
 			meta.unsupported = true
 			return false
