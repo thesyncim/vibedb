@@ -534,7 +534,7 @@ func (p *portal) release() {
 // its buffers is what makes that steady-state path allocation-free.
 func (s *session) recyclePortal(p *portal) {
 	p.release()
-	if s.sparePortal != nil || cap(p.argStore) > retainedBuffer || cap(p.decodeStore) > retainedBuffer {
+	if s.sparePortal != nil || cap(p.argStore) > 16<<10 || cap(p.decodeStore) > 16<<10 {
 		return
 	}
 	clear(p.args[:cap(p.args)])
@@ -2091,7 +2091,7 @@ func detachBoundArgsInto(args []any, outPtr *[]any, slotsPtr *[]boundValueSlot, 
 			out[i] = a
 		}
 	}
-	if cap(buf) <= 64<<10 {
+	if cap(buf) <= 16<<10 {
 		*bufPtr = buf[:0]
 	} else {
 		*bufPtr = nil
