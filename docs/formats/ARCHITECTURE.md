@@ -153,7 +153,7 @@ at revision `98c64c427`:
 | `VJW1` | [`internal/storeio/vjw_common.go`](../../internal/storeio/vjw_common.go), [`internal/storeio/vjw1_journal_codec.go`](../../internal/storeio/vjw1_journal_codec.go) | Single-consumer | Front-coded LZ4 batch body inside `VRED` |
 | `VJW2` | [`internal/storeio/vjw_common.go`](../../internal/storeio/vjw_common.go), [`internal/storeio/vjw2_binary_wal.go`](../../internal/storeio/vjw2_binary_wal.go) | Wired | Standalone binary WAL record frame |
 | `VDW1` | [`store/durable/delta_compressed_wal.go`](../../store/durable/delta_compressed_wal.go) | Single-consumer | Delta-compressed WAL batch (used by `wal_batch_pipeline.go`) |
-| `VGCB` | [`store/durable/sota_group_commit_batcher.go`](../../store/durable/sota_group_commit_batcher.go) | Standalone | Group-commit batch WAL envelope |
+| `VGCB` | [`store/durable/group_commit_batcher.go`](../../store/durable/group_commit_batcher.go) | Standalone | Group-commit batch WAL envelope |
 | `DML1` | [`internal/storeio/dml1_differential_mvcc.go`](../../internal/storeio/dml1_differential_mvcc.go) | Wired | Differential MVCC patch log |
 | `TTD1` | [`store/durable/columnar_delta_log.go`](../../store/durable/columnar_delta_log.go) | Standalone | Columnar XOR time-travel / MVCC delta log |
 | `SJMTRL00` | [`internal/storeio/materialization_journal.go`](../../internal/storeio/materialization_journal.go) | Wired | Materialization journal capsule |
@@ -273,9 +273,9 @@ at revision `98c64c427`:
 | `DBLM1` | [`gateway/distributed_predicate_transfer.go`](../../gateway/distributed_predicate_transfer.go) | Wired | Distributed predicate-transfer Bloom filter |
 | `VBPW` | [`pgwire/vbp_wire.go`](../../pgwire/vbp_wire.go) | Standalone | Vectorized `pgwire` binary frame |
 | `VCR1` | [`internal/replication/compact_batch_codec.go`](../../internal/replication/compact_batch_codec.go) | Wired | Columnar Raft mutation batch envelope |
-| `VDS1` | [`replication/sota_delta_snapshot_stream.go`](../../replication/sota_delta_snapshot_stream.go) | Single-consumer | Merkle leaf delta snapshot stream frame |
+| `VDS1` | [`replication/delta_snapshot_stream.go`](../../replication/delta_snapshot_stream.go) | Single-consumer | Merkle leaf delta snapshot stream frame |
 | `VDSQ` | [`replication/deterministic_sequencer.go`](../../replication/deterministic_sequencer.go) | Single-consumer | Deterministic cross-shard batch envelope |
-| `PAR1` | [`internal/parquet/sota_parquet.go`](../../internal/parquet/sota_parquet.go) | Wired | External Parquet interchange (kept as import/export boundary) |
+| `PAR1` | [`internal/parquet/parquet.go`](../../internal/parquet/parquet.go) | Wired | External Parquet interchange (kept as import/export boundary) |
 | `VWF1` | [`internal/wire/frame.go`](../../internal/wire/frame.go) | Wired (multi-file) | Unified columnar wire frame (`shardservice/columnar_wire_transport.go`, `pgwire/remote_stream_codec.go`, `gateway/distributed_unified_exec.go`) |
 | `VWS1` | [`internal/wire/stateful_stream.go`](../../internal/wire/stateful_stream.go) | Wired (multi-file) | Stateful synchronized dictionary wire stream (`#1738`, live in `shardservice`/`pgwire` `#1776`) |
 | *(in-process)* | [`pgwire/vectored_row_batch.go`](../../pgwire/vectored_row_batch.go) | Wired (multi-file) | Zero-alloc `VectoredRowBatchEncoder` for PG v3 `DataRow` (`#1783`, remote wire `#1792`) |
@@ -318,7 +318,7 @@ and `pgwire/csb2_durable_stream` are queued for removal in cleanup PR `31ee6a19f
 | **7. Manifest** | `internal/ledger` | `SMF1`, `VSB1`, `TVR1`, `ISDM`, `VMH1`, `VCDU`, `SGMIGR00` | Cut over table root/sidecar manifests to `internal/ledger` |
 | **8. Wire frame** | `internal/wire` | `CSB2`, `CSD1`, `CSW1`, `XCB2`, `DBLM1`, `VBPW`, `VCR1`, `VDS1`, `VDSQ` *(live: `VWF1`, `VWS1`)* | Migrate remaining `CSB2`/`XCB2`/`VCR1` callers onto `VWF1`/`VWS1` |
 
-External interchange exception: `PAR1` (`internal/parquet/sota_parquet.go`) stays
+External interchange exception: `PAR1` (`internal/parquet/parquet.go`) stays
 an import/export codec and does not count against the 8 internal magics.
 
 ## Migration order and verification gates
