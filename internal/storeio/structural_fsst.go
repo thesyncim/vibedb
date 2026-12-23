@@ -36,6 +36,179 @@ type fsstByteCount struct {
 	c uint32
 }
 
+const (
+	fsstMaxGen = (1 << 28) - 1
+)
+
+type fsstCountSlot struct {
+	val    uint64
+	count  uint32
+	genLen uint32 // gen<<4 | uint32(len)
+}
+
+// fsstCountTable is a pointer-free, generation-stamped open-addressing map
+// from fsstSymbol to uint32 count. Reset is O(1) without clearing slots.
+type fsstCountTable struct {
+	slots  []fsstCountSlot
+	active []uint32
+	mask   uint32
+	gen    uint32
+}
+
+func (t *fsstCountTable) reset() {
+	if len(t.slots) == 0 {
+		t.slots = make([]fsstCountSlot, 2048)
+		t.mask = uint32(len(t.slots) - 1)
+		t.gen = 1
+	} else if t.gen >= fsstMaxGen {
+		clear(t.slots)
+		t.gen = 1
+	} else {
+		t.gen++
+	}
+	t.active = t.active[:0]
+}
+
+func (t *fsstCountTable) grow() {
+	newCap := len(t.slots) * 2
+	if newCap < 2048 {
+		newCap = 2048
+	}
+	newSlots := make([]fsstCountSlot, newCap)
+	mask := uint32(newCap - 1)
+	gen := t.gen
+	for ai, idx := range t.active {
+		s := t.slots[idx]
+		if s.genLen>>4 != gen {
+			continue
+		}
+		symLen := uint8(s.genLen & 0xf)
+		i := fsstMixSym(s.val, symLen) & mask
+		for newSlots[i].genLen>>4 == gen {
+			i = (i + 1) & mask
+		}
+		newSlots[i] = s
+		t.active[ai] = i
+	}
+	t.slots = newSlots
+	t.mask = mask
+}
+
+func (t *fsstCountTable) inc(sym fsstSymbol) {
+	if (len(t.active)+1)*2 > len(t.slots) {
+		t.grow()
+	}
+	gen := t.gen
+	gl := (gen << 4) | uint32(sym.len)
+	mask := t.mask
+	i := fsstMixSym(sym.val, sym.len) & mask
+	for {
+		s := &t.slots[i]
+		if s.genLen>>4 != gen {
+			s.val = sym.val
+			s.count = 1
+			s.genLen = gl
+			t.active = append(t.active, i)
+			return
+		}
+		if s.genLen == gl && s.val == sym.val {
+			s.count++
+			return
+		}
+		i = (i + 1) & mask
+	}
+}
+
+type fsstGainSlot struct {
+	val    uint64
+	gain   uint64
+	genLen uint32 // gen<<4 | uint32(len)
+	_      uint32
+}
+
+// fsstGainTable is a pointer-free, generation-stamped open-addressing map
+// from fsstSymbol to max uint64 gain. Reset is O(1) without clearing slots.
+type fsstGainTable struct {
+	slots  []fsstGainSlot
+	active []uint32
+	mask   uint32
+	gen    uint32
+}
+
+func (t *fsstGainTable) reset() {
+	if len(t.slots) == 0 {
+		t.slots = make([]fsstGainSlot, 2048)
+		t.mask = uint32(len(t.slots) - 1)
+		t.gen = 1
+	} else if t.gen >= fsstMaxGen {
+		clear(t.slots)
+		t.gen = 1
+	} else {
+		t.gen++
+	}
+	t.active = t.active[:0]
+}
+
+func (t *fsstGainTable) grow() {
+	newCap := len(t.slots) * 2
+	if newCap < 2048 {
+		newCap = 2048
+	}
+	newSlots := make([]fsstGainSlot, newCap)
+	mask := uint32(newCap - 1)
+	gen := t.gen
+	for ai, idx := range t.active {
+		s := t.slots[idx]
+		if s.genLen>>4 != gen {
+			continue
+		}
+		symLen := uint8(s.genLen & 0xf)
+		i := fsstMixSym(s.val, symLen) & mask
+		for newSlots[i].genLen>>4 == gen {
+			i = (i + 1) & mask
+		}
+		newSlots[i] = s
+		t.active[ai] = i
+	}
+	t.slots = newSlots
+	t.mask = mask
+}
+
+func (t *fsstGainTable) setMax(sym fsstSymbol, gain uint64) {
+	if (len(t.active)+1)*2 > len(t.slots) {
+		t.grow()
+	}
+	gen := t.gen
+	gl := (gen << 4) | uint32(sym.len)
+	mask := t.mask
+	i := fsstMixSym(sym.val, sym.len) & mask
+	for {
+		s := &t.slots[i]
+		if s.genLen>>4 != gen {
+			s.val = sym.val
+			s.gain = gain
+			s.genLen = gl
+			t.active = append(t.active, i)
+			return
+		}
+		if s.genLen == gl && s.val == sym.val {
+			if gain > s.gain {
+				s.gain = gain
+			}
+			return
+		}
+		i = (i + 1) & mask
+	}
+}
+
+func fsstMixSym(val uint64, symLen uint8) uint32 {
+	h := val ^ uint64(symLen)*0x9e3779b97f4a7c15
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	return uint32(h ^ (h >> 31))
+}
+
 type fsstScratch struct {
 	table      fsstTable
 	next       fsstTable
@@ -43,8 +216,8 @@ type fsstScratch struct {
 	compBuf    []byte
 	compLens   []int
 	bytesList  []fsstByteCount
-	pairCounts map[fsstSymbol]uint32
-	candsMap   map[fsstSymbol]uint64
+	pairCounts fsstCountTable
+	candsMap   fsstGainTable
 	cands      []fsstCand
 }
 
@@ -468,19 +641,13 @@ func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
 		}
 		table.add(fsstSymbol{val: uint64(e.b), len: 1})
 	}
-	if sc.pairCounts == nil {
-		sc.pairCounts = make(map[fsstSymbol]uint32, 1024)
-	}
-	if sc.candsMap == nil {
-		sc.candsMap = make(map[fsstSymbol]uint64, 1024)
-	}
-	pairCount := sc.pairCounts
-	candsMap := sc.candsMap
+	pairCount := &sc.pairCounts
+	candsMap := &sc.candsMap
 	next := &sc.next
 
 	for gen := range fsstGenerations {
 		var singleCount [256]uint32
-		clear(pairCount)
+		pairCount.reset()
 		for _, r := range sample {
 			i := 0
 			prevSym := fsstSymbol{}
@@ -500,7 +667,7 @@ func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
 						val: prevSym.val | (curSym.val << (uint(prevSym.len) * 8)),
 						len: prevSym.len + curSym.len,
 					}
-					pairCount[merged]++
+					pairCount.inc(merged)
 				}
 				prevSym = curSym
 			}
@@ -508,8 +675,8 @@ func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
 
 		if gen == 0 && flatHighAlphabet {
 			var maxPair uint32
-			for _, cnt := range pairCount {
-				if cnt > maxPair {
+			for _, idx := range pairCount.active {
+				if cnt := pairCount.slots[idx].count; cnt > maxPair {
 					maxPair = cnt
 				}
 			}
@@ -521,7 +688,7 @@ func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
 				return table
 			}
 		}
-		clear(candsMap)
+		candsMap.reset()
 		for code := range table.count {
 			cnt := uint64(singleCount[code])
 			if cnt == 0 {
@@ -532,22 +699,24 @@ func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
 			if gen < fsstGenerations-1 && sym.len == 1 {
 				gain = cnt
 			}
-			if gain > candsMap[sym] {
-				candsMap[sym] = gain
-			}
+			candsMap.setMax(sym, gain)
 		}
-		for sym, cnt := range pairCount {
-			if cnt < 2 {
+		for _, idx := range pairCount.active {
+			s := pairCount.slots[idx]
+			if s.count < 2 {
 				continue
 			}
-			gain := uint64(cnt) * uint64(sym.len)
-			if gain > candsMap[sym] {
-				candsMap[sym] = gain
-			}
+			sym := fsstSymbol{val: s.val, len: uint8(s.genLen & 0xf)}
+			gain := uint64(s.count) * uint64(sym.len)
+			candsMap.setMax(sym, gain)
 		}
 		cands := sc.cands[:0]
-		for sym, gain := range candsMap {
-			cands = append(cands, fsstCand{sym: sym, gain: gain})
+		for _, idx := range candsMap.active {
+			s := candsMap.slots[idx]
+			cands = append(cands, fsstCand{
+				sym:  fsstSymbol{val: s.val, len: uint8(s.genLen & 0xf)},
+				gain: s.gain,
+			})
 		}
 		slices.SortFunc(cands, func(a, b fsstCand) int {
 			if a.gain != b.gain {

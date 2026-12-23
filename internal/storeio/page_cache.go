@@ -1045,13 +1045,16 @@ func (c *PageCache) MarkUnreachable(refs []PageRef) {
 			frame.lock.Unlock()
 			continue
 		}
-		// Same transient discipline as releaseDoomed: dooming on an
-		// un-drained count strands the frame when the transient aborts.
-		c.drainFramePins(index, frame)
 		if frame.flags.Load()&pageCacheFrameWritePinned != 0 {
 			frame.flags.Or(pageCacheFrameDoomed)
 			frame.referenced.Store(false)
-		} else if !c.framePinned(index, frame) && c.resetExtentLocked(index) {
+			frame.lock.Unlock()
+			continue
+		}
+		// Same transient discipline as releaseDoomed: dooming on an
+		// un-drained count strands the frame when the transient aborts.
+		c.drainFramePinsToLimit(index, frame, 0, markUnreachableDrainSpins)
+		if !c.framePinned(index, frame) && c.resetExtentLocked(index) {
 			released = true
 		} else {
 			if frame.dirty != 0 {
@@ -1825,7 +1828,10 @@ func (c *PageCache) tryPinReady(hash uint64, key pageCacheKey, lease *PageLease)
 // reading, writers holding exclusive windows) are never waited out here;
 // the bounded wait gives up and the caller defers exactly as it does today
 // when it finds pins != 0.
-const pinDrainSpins = 1 << 12
+const (
+	pinDrainSpins             = 1 << 12
+	markUnreachableDrainSpins = 32
+)
 
 // drainFramePins spins until no counted pins remain, without taking any
 // lock. Aborting fast validations always balance their announcement without
@@ -1835,12 +1841,41 @@ const pinDrainSpins = 1 << 12
 // lock; the bounded spin then times out and the caller defers. Returns false
 // on timeout.
 func (c *PageCache) drainFramePins(index int, frame *pageCacheFrame) bool {
-	return c.drainFramePinsTo(index, frame, 0)
+	return c.drainFramePinsToLimit(index, frame, 0, pinDrainSpins)
 }
 
 func (c *PageCache) drainFramePinsTo(index int, frame *pageCacheFrame, target uint32) bool {
-	for spin := 0; spin < pinDrainSpins; spin++ {
-		if c.framePinCount(index, frame) <= target {
+	return c.drainFramePinsToLimit(index, frame, target, pinDrainSpins)
+}
+
+func (c *PageCache) drainFramePinsToLimit(index int, frame *pageCacheFrame, target uint32, maxSpins int) bool {
+	if c.framePinCount(index, frame) <= target {
+		return true
+	}
+	targetFrame := uint32(index + 1)
+	stuckSlot := -1
+	for spin := 0; spin < maxSpins; spin++ {
+		if frame.pins.Load() > target {
+			continue
+		}
+		if stuckSlot >= 0 && c.pinSlots[stuckSlot].frame.Load() == targetFrame {
+			continue
+		}
+		stuckSlot = -1
+		total := frame.pins.Load()
+		if total > target {
+			continue
+		}
+		for i := range c.pinSlots {
+			if c.pinSlots[i].frame.Load() == targetFrame {
+				total++
+				if total > target {
+					stuckSlot = i
+					break
+				}
+			}
+		}
+		if total <= target {
 			return true
 		}
 	}
