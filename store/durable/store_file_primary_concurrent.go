@@ -81,6 +81,14 @@ func (c *primaryConcurrentContext) canonicalize(
 	eligible bool,
 	err error,
 ) {
+	if options == (document.IndexOptions{MaxDepth: options.MaxDepth}) {
+		if out, canonicalIndex, ok := storeio.AppendFastCanonicalASCIISpans(
+			c.canonical[:0], src, c.patchSpans[:0], options.MaxDepth,
+		); ok {
+			c.canonical = out
+			return out, canonicalIndex, true, nil
+		}
+	}
 	index, err := vibejson.BuildIndexOptions(
 		src, c.index[:cap(c.index)], options,
 	)
