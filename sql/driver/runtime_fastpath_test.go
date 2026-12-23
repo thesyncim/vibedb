@@ -231,6 +231,86 @@ func TestRuntimeQueryIntoVRS1JoinZeroAllocs(t *testing.T) {
 	}
 }
 
+func TestVRS1PointRangeCacheInvalidationAndZeroAllocs(t *testing.T) {
+	ctx := context.Background()
+	db, sqlDB, _ := seedRuntimeFastPathDB(t, false, false, 1000)
+	if _, err := db.RefreshTableVRS1("items"); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	pPoint, err := sess.Prepare(ctx, "SELECT id, grp, val, score, active, region, body FROM items WHERE id = $1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pPoint.Close()
+	pRange, err := sess.Prepare(ctx, "SELECT id, val, score, active, region FROM items WHERE id BETWEEN $1 AND $2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pRange.Close()
+
+	var cur Cursor
+	pointArgs := []any{int64(42)}
+	rangeArgs := []any{int64(100), int64(163)}
+	// Verify 0.00 allocs/run warm on both point_select and range_between_64r.
+	pointOnce := func() {
+		if err := pPoint.QueryInto(ctx, pointArgs, &cur); err != nil {
+			t.Fatal(err)
+		}
+		for cur.Next() {
+		}
+		_ = cur.Close()
+	}
+	rangeOnce := func() {
+		if err := pRange.QueryInto(ctx, rangeArgs, &cur); err != nil {
+			t.Fatal(err)
+		}
+		for cur.Next() {
+		}
+		_ = cur.Close()
+	}
+	for range 5 {
+		pointOnce()
+		rangeOnce()
+	}
+	if a := testing.AllocsPerRun(100, pointOnce); a != 0 {
+		t.Fatalf("point_select warm allocs = %.2f, want 0", a)
+	}
+	if a := testing.AllocsPerRun(100, rangeOnce); a != 0 {
+		t.Fatalf("range_between_64r warm allocs = %.2f, want 0", a)
+	}
+
+	// Mutate row 42 and row 100 and verify instant cache invalidation.
+	if _, err := sqlDB.Exec("UPDATE items SET val = 777777, body = 'updated-row-42' WHERE id = 42"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqlDB.Exec("UPDATE items SET val = 888888 WHERE id = 100"); err != nil {
+		t.Fatal(err)
+	}
+	if err := pPoint.QueryInto(ctx, []any{int64(42)}, &cur); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ := captureCursorRows(t, &cur)
+	_ = cur.Close()
+	if len(rows) != 1 || rows[0][2].i64 != 777777 || rows[0][6].str != "updated-row-42" {
+		t.Fatalf("point_select stale after update: %+v", rows)
+	}
+
+	if err := pRange.QueryInto(ctx, []any{int64(100), int64(100)}, &cur); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ = captureCursorRows(t, &cur)
+	_ = cur.Close()
+	if len(rows) != 1 || rows[0][1].i64 != 888888 {
+		t.Fatalf("range_between stale after update: %+v", rows)
+	}
+}
+
 func BenchmarkRuntimeQueryIntoVRS1Join(b *testing.B) {
 	ctx := context.Background()
 	db, _ := seedVRS1JoinDB(b, 20000, 10000, 200, false)
