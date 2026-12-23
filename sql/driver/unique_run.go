@@ -72,11 +72,17 @@ func validateUniqueRun(ctx context.Context, scope *uniqueRunScope) error {
 
 	// Which indexes the store holds physically. A transactional CREATE
 	// UNIQUE INDEX is checked by scanning the store instead of probing it.
+	var inStoreBuf [8]bool
 	var inStore []bool
 	snap := scope.snap
 	if snap != nil {
-		names := snap.AppendIndexes(nil)
-		inStore = make([]bool, len(compiled))
+		var infoBuf [8]store.IndexInfo
+		names := snap.AppendIndexes(infoBuf[:0])
+		if len(compiled) <= len(inStoreBuf) {
+			inStore = inStoreBuf[:len(compiled)]
+		} else {
+			inStore = make([]bool, len(compiled))
+		}
 		for i := range compiled {
 			for _, info := range names {
 				if info.Name == compiled[i].name {
@@ -88,11 +94,23 @@ func validateUniqueRun(ctx context.Context, scope *uniqueRunScope) error {
 	}
 
 	var stagedKeys map[string]int
-	if len(scope.staged) > 0 {
+	if len(scope.staged) > 8 {
 		stagedKeys = make(map[string]int, len(scope.staged))
 		for i := range scope.staged {
 			stagedKeys[scope.staged[i].key] = i
 		}
+	}
+	lookupStaged := func(key string) (int, bool) {
+		if stagedKeys != nil {
+			i, ok := stagedKeys[key]
+			return i, ok
+		}
+		for i := len(scope.staged) - 1; i >= 0; i-- {
+			if scope.staged[i].key == key {
+				return i, true
+			}
+		}
+		return 0, false
 	}
 
 	var recKey, recPay, raw []byte
@@ -142,7 +160,7 @@ func validateUniqueRun(ctx context.Context, scope *uniqueRunScope) error {
 			}
 		}
 		key, m := w.at(i)
-		if _, shadowed := stagedKeys[key]; shadowed {
+		if _, shadowed := lookupStaged(key); shadowed {
 			continue
 		}
 		if m.existed {
@@ -189,7 +207,7 @@ func validateUniqueRun(ctx context.Context, scope *uniqueRunScope) error {
 			}
 			if err := rangeTableSnapshotRaw(scope.table, snap, scope.state.limits.MaxKeyBytes, func(key, doc []byte) error {
 				k := byteview.String(key)
-				if _, shadowed := stagedKeys[k]; shadowed || w.has(k) {
+				if _, shadowed := lookupStaged(k); shadowed || w.has(k) {
 					return nil
 				}
 				return emit(i, doc, uniqueRunStore, k)
@@ -206,7 +224,7 @@ func validateUniqueRun(ctx context.Context, scope *uniqueRunScope) error {
 	}
 
 	docFor := func(key string) []byte {
-		if i, ok := stagedKeys[key]; ok {
+		if i, ok := lookupStaged(key); ok {
 			return scope.staged[i].document
 		}
 		m, _ := w.get(key)
