@@ -2384,6 +2384,7 @@ type ResponseDecodeWorkspace struct {
 	Cells      []Cell
 	rows       colwire.Rows
 	decoder    colwire.Decoder
+	cwptBuf    []byte
 	RawColwire bool
 	RawIsCWPT  bool
 	RawStream  []byte
@@ -2400,10 +2401,11 @@ func (ws *ResponseDecodeWorkspace) Reset() {
 	}
 	// A large result leaves no storage behind.
 	if ws.rows.Len() > 1024 || ws.rows.Len()*ws.rows.Columns() > 8192 {
-		ws.rows, ws.decoder = colwire.Rows{}, colwire.Decoder{}
+		ws.rows, ws.decoder, ws.cwptBuf = colwire.Rows{}, colwire.Decoder{}, nil
 	} else {
 		ws.rows.Reset(0)
 		ws.decoder.Release()
+		ws.cwptBuf = ws.cwptBuf[:0]
 	}
 	ws.Response = ShardResponse{}
 	ws.RawColwire = false

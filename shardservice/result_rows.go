@@ -154,11 +154,26 @@ func (d *deccur) resultRows(resp *ShardResponse, columns int, bounds resultBound
 		return nil
 	}
 	if colwire.IsPassthrough(d.b) || isCSBA(d.b) {
-		cw, rest, err := decodeCWPTToColwire(d.b, limits)
+		if ws != nil && cap(ws.cwptBuf) > 0 {
+			cw, rest, err := decodeCWPTToColwireInto(ws.cwptBuf[:0], d.b, limits, true)
+			if err != nil {
+				ws.cwptBuf = cw[:0]
+				return errBadResultRows
+			}
+			ws.cwptBuf = cw
+			if _, err := ws.decoder.ReadRows(&ws.rows, cw, limits); err != nil {
+				return errBadResultRows
+			}
+			d.b = rest
+			resp.Rows = ws.rows
+			return nil
+		}
+		cw, rest, err := decodeCWPTToColwireInto(nil, d.b, limits, false)
 		if err != nil {
 			return errBadResultRows
 		}
 		if ws != nil {
+			ws.cwptBuf = cw
 			if _, err := ws.decoder.ReadRows(&ws.rows, cw, limits); err != nil {
 				return errBadResultRows
 			}
@@ -317,24 +332,30 @@ func scanAdaptiveStream(src []byte, limits colwire.DecodeLimits) (rows int, rest
 }
 
 type cwptToColwireScratch struct {
-	dec       colwire.PassthroughDecoder
-	blkWS     colwire.PassthroughBlockScratch
-	blocks    []storeio.ColumnBlock
-	outputs   []int
-	spelled   [][]byte
-	spans     [][2]int
-	cellBuf   []byte
-	shapeNext []int
-	buf       []byte
-	csbDec    *colwire.StreamBatchDecoder
-	csbSpec   []colwire.StreamColSpec
-	csbOut    colwire.StreamBatchOutput
-	csbNulls  [][]byte
+	dec         colwire.PassthroughDecoder
+	blkWS       colwire.PassthroughBlockScratch
+	blocks      []storeio.ColumnBlock
+	outputs     []int
+	spelled     [][]byte
+	spans       [][2]int
+	cellBuf     []byte
+	shapeNext   []int
+	shapeLastSR []int
+	shapeDense  []int
+	buf         []byte
+	csbDec      *colwire.StreamBatchDecoder
+	csbSpec     []colwire.StreamColSpec
+	csbOut      colwire.StreamBatchOutput
+	csbNulls    [][]byte
 }
 
 var cwptToColwirePool = sync.Pool{New: func() any { return new(cwptToColwireScratch) }}
 
 func decodeCWPTToColwire(src []byte, limits colwire.DecodeLimits) ([]byte, []byte, error) {
+	return decodeCWPTToColwireInto(nil, src, limits, false)
+}
+
+func decodeCWPTToColwireInto(dst, src []byte, limits colwire.DecodeLimits, useCallerDst bool) ([]byte, []byte, error) {
 	s := cwptToColwirePool.Get().(*cwptToColwireScratch)
 	defer func() {
 		s.dec.Release()
@@ -354,18 +375,30 @@ func decodeCWPTToColwire(src []byte, limits colwire.DecodeLimits) ([]byte, []byt
 	for i := range ncols {
 		s.outputs[i] = i
 	}
-	w := beginResultRows(s.buf[:0], ncols, limits.Bytes)
+	baseBuf := s.buf[:0]
+	if useCallerDst {
+		baseBuf = dst[:0]
+	}
+	w := beginResultRows(baseBuf, ncols, limits.Bytes)
+	finishErr := func() ([]byte, []byte, error) {
+		out, _ := w.finishRead(errBadResultRows)
+		if useCallerDst {
+			return out[:0], nil, errBadResultRows
+		}
+		s.buf = out
+		return nil, nil, errBadResultRows
+	}
 	rem := src
 	total := 0
 	for colwire.IsPassthrough(rem) || isCSBA(rem) {
 		if isCSBA(rem) {
 			colTypes, nullColMask, nullRows, csb2Frame, nrows, _, next, perr := parseCSBAFrame(rem, limits)
 			if perr != nil {
-				return nil, nil, errBadResultRows
+				return finishErr()
 			}
 			rem = next
 			if limits.Rows > 0 && nrows > limits.Rows-total {
-				return nil, nil, errBadResultRows
+				return finishErr()
 			}
 			total += nrows
 			if nrows == 0 {
@@ -390,7 +423,7 @@ func decodeCWPTToColwire(src []byte, limits colwire.DecodeLimits) ([]byte, []byt
 				s.csbDec = colwire.NewStreamBatchDecoder(s.csbSpec)
 			}
 			if err := s.csbDec.DecodeBatchInto(&s.csbOut, csb2Frame); err != nil {
-				return nil, nil, errBadResultRows
+				return finishErr()
 			}
 			if cap(s.csbNulls) < ncols {
 				s.csbNulls = make([][]byte, ncols)
@@ -430,7 +463,7 @@ func decodeCWPTToColwire(src []byte, limits colwire.DecodeLimits) ([]byte, []byt
 					case colwire.StreamColDict, colwire.StreamColStructural:
 						s.cellBuf = appendQuotedJSON(s.cellBuf, s.csbOut.Cols[c].Strings[r])
 					default:
-						return nil, nil, errBadResultRows
+						return finishErr()
 					}
 					s.spans[c] = [2]int{start, len(s.cellBuf)}
 				}
@@ -442,7 +475,7 @@ func decodeCWPTToColwire(src []byte, limits colwire.DecodeLimits) ([]byte, []byt
 					}
 				}
 				if err := w.AppendSpellings(s.spelled, s.outputs); err != nil {
-					return nil, nil, errBadResultRows
+					return finishErr()
 				}
 			}
 			continue
@@ -450,22 +483,22 @@ func decodeCWPTToColwire(src []byte, limits colwire.DecodeLimits) ([]byte, []byt
 		var err error
 		rem, err = s.dec.Decode(rem)
 		if err != nil || s.dec.Columns() != ncols {
-			return nil, nil, errBadResultRows
+			return finishErr()
 		}
 		rows := s.dec.Rows()
 		if limits.Rows > 0 && rows > limits.Rows-total {
-			return nil, nil, errBadResultRows
+			return finishErr()
 		}
 		total += rows
 		keepMask := s.dec.KeepMask()
 		if !s.dec.IsMultiShape() && s.dec.SkipRows() == 0 && keepMask == nil {
 			blocks, err := s.dec.DecodeToBlocks(s.blocks, &s.blkWS)
 			if err != nil {
-				return nil, nil, errBadResultRows
+				return finishErr()
 			}
 			s.blocks = blocks
 			if err := w.AppendBlocks(rows, blocks, s.outputs); err != nil {
-				return nil, nil, errBadResultRows
+				return finishErr()
 			}
 		} else {
 			sc := s.dec.ShapeCount()
@@ -475,6 +508,16 @@ func decodeCWPTToColwire(src []byte, limits colwire.DecodeLimits) ([]byte, []byt
 				s.shapeNext = s.shapeNext[:sc]
 			}
 			clear(s.shapeNext)
+			denseSlots := sc * ncols
+			if cap(s.shapeLastSR) < denseSlots {
+				s.shapeLastSR = make([]int, denseSlots)
+				s.shapeDense = make([]int, denseSlots)
+			} else {
+				s.shapeLastSR = s.shapeLastSR[:denseSlots]
+				s.shapeDense = s.shapeDense[:denseSlots]
+			}
+			clear(s.shapeLastSR)
+			clear(s.shapeDense)
 			skip := s.dec.SkipRows()
 			if s.dec.IsMultiShape() {
 				for r := range skip {
@@ -516,7 +559,7 @@ func decodeCWPTToColwire(src []byte, limits colwire.DecodeLimits) ([]byte, []byt
 						start := len(s.cellBuf)
 						var ok bool
 						if s.cellBuf, ok = v.AppendRow(s.cellBuf, sr); !ok {
-							return nil, nil, errBadResultRows
+							return finishErr()
 						}
 						s.spans[c] = [2]int{start, len(s.cellBuf)}
 					case storeio.RawColMasked:
@@ -524,20 +567,18 @@ func decodeCWPTToColwire(src []byte, limits colwire.DecodeLimits) ([]byte, []byt
 							s.spans[c] = [2]int{-1, -1}
 							continue
 						}
-						dense := 0
-						for k := range sr {
-							if (mask[k>>3]>>(k&7))&1 != 0 {
-								dense++
-							}
-						}
+						slot := sh*ncols + c
+						dense := s.shapeDense[slot] + countMaskBitsRange(mask, s.shapeLastSR[slot], sr)
+						s.shapeLastSR[slot] = sr + 1
+						s.shapeDense[slot] = dense + 1
 						start := len(s.cellBuf)
 						var ok bool
 						if s.cellBuf, ok = v.AppendRow(s.cellBuf, dense); !ok {
-							return nil, nil, errBadResultRows
+							return finishErr()
 						}
 						s.spans[c] = [2]int{start, len(s.cellBuf)}
 					default:
-						return nil, nil, errBadResultRows
+						return finishErr()
 					}
 				}
 				for c := range ncols {
@@ -548,12 +589,18 @@ func decodeCWPTToColwire(src []byte, limits colwire.DecodeLimits) ([]byte, []byt
 					}
 				}
 				if err := w.AppendSpellings(s.spelled, s.outputs); err != nil {
-					return nil, nil, errBadResultRows
+					return finishErr()
 				}
 			}
 		}
 	}
 	out, _ := w.finishRead(nil)
+	if useCallerDst {
+		if limits.Bytes > 0 && len(out) > limits.Bytes {
+			return out[:0], nil, errBadResultRows
+		}
+		return out, rem, nil
+	}
 	s.buf = out
 	if limits.Bytes > 0 && len(out) > limits.Bytes {
 		return nil, nil, errBadResultRows
