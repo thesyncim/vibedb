@@ -497,16 +497,18 @@ func (c *Table) publishConcurrentPrimaryMutationsInto(
 	c.primaryUnifiedSeen = true
 	journalCovered := c.journalDeltaGeneration.Load()
 	reuseCandidate := false
-	for _, request := range requests {
-		if request.kind == primaryUnifiedOverlayPut &&
-			request.countDelta == 0 && request.rawDelta == 0 &&
-			c.primaryUnifiedOverlay.canReuseSameSizeArena(
-				request.route.Bucket, request.route.Hash,
-				request.key, request.canonical, request.stableSlot,
-				journalCovered,
-			) {
-			reuseCandidate = true
-			break
+	if journalCovered != 0 {
+		for _, request := range requests {
+			if request.kind == primaryUnifiedOverlayPut &&
+				request.countDelta == 0 && request.rawDelta == 0 &&
+				c.primaryUnifiedOverlay.canReuseSameSizeArena(
+					request.route.Bucket, request.route.Hash,
+					request.key, request.canonical, request.stableSlot,
+					journalCovered,
+				) {
+				reuseCandidate = true
+				break
+			}
 		}
 	}
 	// Overwriting a journal-covered arena value is safe only after excluding
@@ -845,8 +847,8 @@ func (c *Table) tryConcurrentPrimaryPut(
 	current, disposition, overlaySlot, previousWide := c.primaryUnifiedOverlay.lookupWithWide(
 		route.Bucket, route.Hash, key, logicalView.generation,
 	)
-	pendingRaw, pendingRows :=
-		c.primaryUnifiedOverlay.pendingBucketDeltas(route.Bucket)
+	pendingInfo := c.primaryUnifiedOverlay.pendingBucketInfo(route.Bucket)
+	pendingRaw, pendingRows := pendingInfo.rawBytes, pendingInfo.rows
 	leafWasEmpty := leaf.Len()+pendingRows == 0
 	oldLen := 0
 	var baseValue []byte
@@ -864,7 +866,8 @@ func (c *Table) tryConcurrentPrimaryPut(
 		if baseFound {
 			if !largeUnindexed &&
 				leaf.Len() == storeio.CommonPrimaryLeafWideSlots &&
-				c.primaryUnifiedOverlay.pendingInsertSlotOccupied(route.Bucket, baseSlot) {
+				pendingInfo.active &&
+				pendingInfo.insertSlots[baseSlot>>6]&(uint64(1)<<uint(baseSlot&63)) != 0 {
 				leafLease.Release()
 				return false, false, errConcurrentPrimaryPressure
 			}
@@ -901,7 +904,7 @@ func (c *Table) tryConcurrentPrimaryPut(
 		} else {
 			stableSlot, slotOK = leaf.ChooseInsertSlotHashed(
 				route.Hash,
-				c.primaryUnifiedOverlay.pendingInsertSlots(route.Bucket),
+				pendingInfo.insertSlots,
 			)
 		}
 		if !slotOK {
@@ -961,7 +964,7 @@ func (c *Table) tryConcurrentPrimaryPut(
 	fixedExtent := baseFound && baseValue != nil && bytes.Equal(canonical, baseValue)
 	var scalarPatch storeio.CommonPrimaryUnifiedScalarPatch
 	scalarPatchAccepted := false
-	if baseFound && countDelta == 0 {
+	if baseFound && countDelta == 0 && !fixedExtent {
 		c.concurrentPrimaryScalarPatchAttempts.Add(1)
 		var resolved bool
 		scalarPatch, context.value, resolved, err =
@@ -1090,17 +1093,8 @@ func (c *Table) tryConcurrentPrimaryDelete(
 		return false, false, storeio.ErrSegmentedTabletRouterCorrupt
 	}
 
-	stripe := &c.primaryConcurrentStripes[primaryConcurrentStripeIndex(route.Bucket)]
-	if !stripe.mu.TryLock() {
-		if concurrentPrimaryStripeContendedHook != nil {
-			concurrentPrimaryStripeContendedHook(route.Bucket)
-		}
-		started := time.Now()
-		stripe.mu.Lock()
-		c.concurrentPrimaryStripeWaitNS.observe(uint64(time.Since(started)))
-	}
-	defer stripe.mu.Unlock()
-
+	// Acquire the immutable compact leaf and locate the base key BEFORE taking
+	// the per-bucket stripe lock (safe because c.writer.RLock() is held).
 	logicalView, logicalOK := c.writerLogicalView()
 	state = logicalView.state
 	if !logicalOK || state == nil {
@@ -1134,9 +1128,27 @@ func (c *Table) tryConcurrentPrimaryDelete(
 		leafLease.Release()
 		return false, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
+
+	stripe := &c.primaryConcurrentStripes[primaryConcurrentStripeIndex(route.Bucket)]
+	if !stripe.mu.TryLock() {
+		if concurrentPrimaryStripeContendedHook != nil {
+			concurrentPrimaryStripeContendedHook(route.Bucket)
+		}
+		started := time.Now()
+		stripe.mu.Lock()
+		c.concurrentPrimaryStripeWaitNS.observe(uint64(time.Since(started)))
+	}
+	defer stripe.mu.Unlock()
+
+	logicalView, logicalOK = c.writerLogicalView()
+	if !logicalOK || logicalView.state == nil {
+		leafLease.Release()
+		return false, false, ErrClosed
+	}
 	current, disposition, overlaySlot, previousWide := c.primaryUnifiedOverlay.lookupWithWide(
 		route.Bucket, route.Hash, key, logicalView.generation,
 	)
+	pendingInfo := c.primaryUnifiedOverlay.pendingBucketInfo(route.Bucket)
 	stableSlot := baseSlot
 	oldLen := 0
 	switch disposition {
@@ -1153,7 +1165,8 @@ func (c *Table) tryConcurrentPrimaryDelete(
 		}
 		if !largeUnindexed &&
 			leaf.Len() == storeio.CommonPrimaryLeafWideSlots &&
-			c.primaryUnifiedOverlay.pendingInsertSlotOccupied(route.Bucket, baseSlot) {
+			pendingInfo.active &&
+			pendingInfo.insertSlots[baseSlot>>6]&(uint64(1)<<uint(baseSlot&63)) != 0 {
 			leafLease.Release()
 			return false, false, errConcurrentPrimaryPressure
 		}
@@ -1182,8 +1195,7 @@ func (c *Table) tryConcurrentPrimaryDelete(
 		return false, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
 
-	pendingRaw, pendingRows :=
-		c.primaryUnifiedOverlay.pendingBucketDeltas(route.Bucket)
+	pendingRaw, pendingRows := pendingInfo.rawBytes, pendingInfo.rows
 	currentRows := leaf.Len() + pendingRows
 	// Keep the empty-leaf router transition and reclaim on the mature path.
 	if currentRows <= 1 {
