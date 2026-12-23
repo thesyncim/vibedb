@@ -303,7 +303,7 @@ func (e *VectoredRowBatchEncoder) EncodeBatchFormats(
 			case VectoredDict:
 				code := col.Codes[r]
 				pd := &e.preDict[c]
-				if int(code+1) >= len(pd.offsets) {
+				if len(pd.offsets) == 0 || code >= uint32(len(pd.offsets)-1) {
 					e.frame = frame[:0]
 					return ErrVectoredBatchInvalid
 				}

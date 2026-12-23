@@ -8,6 +8,7 @@ import (
 	"net"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/codec"
 	"github.com/thesyncim/vibedb/internal/wire"
 )
 
@@ -448,4 +449,187 @@ func BenchmarkRemoteStreamTCP100k(b *testing.B) {
 			<-done
 		}
 	})
+}
+
+func TestQueryVectoredStreamPGv3AndSnapshots(t *testing.T) {
+	const rows = 512
+	ints := make([]int64, rows)
+	strs := make([][]byte, rows)
+	nulls := make([]byte, (rows+7)/8)
+	for r := range rows {
+		ints[r] = int64(r * 7)
+		strs[r] = []byte("region-us-east-1")
+		if r%11 == 0 {
+			nulls[r>>3] |= 1 << uint(r&7)
+		}
+	}
+
+	// 1. Live standard PG v3 DataRow streaming via VectoredRowBatchEncoder.
+	vs := NewQueryVectoredStreamer()
+	vCols := []VectoredColumn{
+		{Kind: VectoredInt64, Ints: ints},
+		{Kind: VectoredDict, Codes: make([]uint32, rows), Dict: [][]byte{[]byte("alpha"), []byte("beta")}},
+	}
+	for r := range rows {
+		vCols[1].Codes[r] = uint32(r & 1)
+	}
+	var pgWire bytes.Buffer
+	if err := vs.StreamPGv3ToWriter(&pgWire, vCols, rows, nil); err != nil {
+		t.Fatalf("StreamPGv3ToWriter: %v", err)
+	}
+	parsed, err := wire.ParsePGv3DataRows(pgWire.Bytes(), 2, func(_ int, _ [][]byte, _ []bool) error { return nil })
+	if err != nil || parsed != rows {
+		t.Fatalf("ParsePGv3DataRows got=%d err=%v want=%d", parsed, err, rows)
+	}
+	if a := testing.AllocsPerRun(20, func() {
+		if err := vs.StreamPGv3(vCols, rows, nil, func(_ []byte) error { return nil }); err != nil {
+			panic(err)
+		}
+	}); a != 0 {
+		t.Fatalf("StreamPGv3 warm allocs=%.2f, want 0.00", a)
+	}
+
+	// 2. XCR1 snapshot framing over loopback TCP + XCR1 -> PG v3 DataRow streaming.
+	var xcrSc codec.XCR1Scratch
+	rawXCR1, err := codec.EncodeXCR1Into(nil, []codec.XCR1Column{
+		{Kind: codec.XCR1Int64, Ints: ints, Nulls: nulls},
+		{Kind: codec.XCR1Bytes, Bytes: strs},
+	}, &xcrSc)
+	if err != nil {
+		t.Fatalf("EncodeXCR1Into: %v", err)
+	}
+	// 3. FRL1 snapshot framing + FRL1 -> PG v3 DataRow streaming.
+	var frlSc codec.FormulaScratch
+	derived := make([]int64, rows)
+	for r := range rows {
+		derived[r] = ints[r]*3 + 10
+	}
+	rawFRL1, _, err := codec.EncodeFormulaInto(nil, []codec.FormulaColumn{
+		{Kind: codec.FormulaInt64, Ints: ints},
+		{Kind: codec.FormulaInt64, Ints: derived},
+	}, &frlSc)
+	if err != nil {
+		t.Fatalf("EncodeFormulaInto: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	errCh := make(chan error, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			errCh <- err
+			return
+		}
+		defer c.Close()
+		rw := NewRemoteStreamWriter(c, RemoteStreamConfig{Mode: RemoteModeVWS1})
+		if err := rw.WriteXCR1Frame(rawXCR1); err != nil {
+			errCh <- err
+			return
+		}
+		errCh <- rw.WriteFRL1Frame(rawFRL1)
+	}()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	rr := NewRemoteStreamReader(conn, RemoteStreamConfig{Mode: RemoteModeVWS1})
+	m0, p0, err := rr.ReadSnapshotFrameInto(nil)
+	if err != nil || m0 != [4]byte{'X', 'C', 'R', '1'} || !bytes.Equal(p0, rawXCR1) {
+		t.Fatalf("ReadSnapshotFrameInto XCR1 magic=%q err=%v", m0, err)
+	}
+	m1, p1, err := rr.ReadSnapshotFrameInto(nil)
+	if err != nil || m1 != [4]byte{'F', 'R', 'L', '1'} || !bytes.Equal(p1, rawFRL1) {
+		t.Fatalf("ReadSnapshotFrameInto FRL1 magic=%q err=%v", m1, err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+
+	var xcrPG bytes.Buffer
+	if err := vs.WriteXCR1AsPGv3(p0, nil, func(chunk []byte) error {
+		_, err := xcrPG.Write(chunk)
+		return err
+	}); err != nil {
+		t.Fatalf("WriteXCR1AsPGv3: %v", err)
+	}
+	parsed, err = wire.ParsePGv3DataRows(xcrPG.Bytes(), 2, func(r int, _ [][]byte, isNull []bool) error {
+		wantNull := r%11 == 0
+		if isNull[0] != wantNull {
+			t.Fatalf("XCR1 row %d null=%v want=%v", r, isNull[0], wantNull)
+		}
+		return nil
+	})
+	if err != nil || parsed != rows {
+		t.Fatalf("XCR1 ParsePGv3DataRows got=%d err=%v want=%d", parsed, err, rows)
+	}
+	if a := testing.AllocsPerRun(20, func() {
+		if err := vs.WriteXCR1AsPGv3(p0, nil, func(_ []byte) error { return nil }); err != nil {
+			panic(err)
+		}
+	}); a != 0 {
+		t.Fatalf("WriteXCR1AsPGv3 warm allocs=%.2f, want 0.00", a)
+	}
+
+	var frlPG bytes.Buffer
+	if err := vs.WriteFRL1AsPGv3(p1, nil, func(chunk []byte) error {
+		_, err := frlPG.Write(chunk)
+		return err
+	}); err != nil {
+		t.Fatalf("WriteFRL1AsPGv3: %v", err)
+	}
+	parsed, err = wire.ParsePGv3DataRows(frlPG.Bytes(), 2, func(_ int, _ [][]byte, _ []bool) error { return nil })
+	if err != nil || parsed != rows {
+		t.Fatalf("FRL1 ParsePGv3DataRows got=%d err=%v want=%d", parsed, err, rows)
+	}
+
+	// Corrupt snapshot header CRC fail-closed.
+	var snapBuf bytes.Buffer
+	rw := NewRemoteStreamWriter(&snapBuf, RemoteStreamConfig{Mode: RemoteModeVWS1})
+	_ = rw.WriteXCR1Frame(rawXCR1)
+	bad := append([]byte(nil), snapBuf.Bytes()...)
+	bad[9] ^= 0xff
+	badR := NewRemoteStreamReader(bytes.NewReader(bad), RemoteStreamConfig{Mode: RemoteModeVWS1})
+	if _, _, err := badR.ReadSnapshotFrameInto(nil); !errors.Is(err, ErrRemoteStreamCorrupt) {
+		t.Fatalf("expected ErrRemoteStreamCorrupt, got %v", err)
+	}
+}
+
+func BenchmarkQueryVectoredLivePGv3(b *testing.B) {
+	const rows = 100000
+	ints := make([]int64, rows)
+	codes := make([]uint32, rows)
+	for r := range rows {
+		ints[r] = int64(r * 13)
+		codes[r] = uint32(r & 3)
+	}
+	cols := []VectoredColumn{
+		{Kind: VectoredInt64, Ints: ints},
+		{Kind: VectoredDict, Codes: codes, Dict: [][]byte{[]byte("us-east-1"), []byte("eu-west-1"), []byte("ap-south-1"), []byte("us-west-2")}},
+	}
+	vs := NewQueryVectoredStreamer()
+	for _, tc := range []struct {
+		name string
+		fmts []int16
+	}{
+		{"text_100k", nil},
+		{"binary_100k", []int16{1}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var total int64
+			_ = vs.StreamPGv3(cols, rows, tc.fmts, func(c []byte) error { total += int64(len(c)); return nil })
+			b.SetBytes(total)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if err := vs.StreamPGv3(cols, rows, tc.fmts, func(_ []byte) error { return nil }); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
