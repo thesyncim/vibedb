@@ -1230,3 +1230,50 @@ func TestPrimaryUnifiedOverlayBucketDirectoryPinnedSnapshotIsGenerationSafe(t *t
 		t.Fatalf("resumed point read = %q,%v,%v, want %q", got, ok, err, third)
 	}
 }
+
+// TestPrimaryUnifiedOverlayFirstWriteUsesHashedBucketSlot guards against
+// passing pendingBucketInfo's pre-initialization sentinel (slot=0, found=false)
+// into prepareWithResolvedBucket. Publishing the first record into slot 0
+// orphans it from subsequent hashed lookups, allowing the next insert to reuse
+// the same row slot and leak stale exact-index postings.
+func TestPrimaryUnifiedOverlayFirstWriteUsesHashedBucketSlot(t *testing.T) {
+	overlay := newLazyPrimaryUnifiedOverlay(
+		16<<10, 4, 4*uint64(64<<10+4*4096), 64<<10, 4*4096,
+	)
+	const bucket = storeio.BucketID(19)
+	const slotA = uint8(244)
+
+	// Before ensureBacking, pendingBucketInfo returns (slot=0, found=false).
+	info := overlay.pendingBucketInfo(bucket)
+	if info.found || info.slot != 0 {
+		t.Fatalf("pre-init pendingBucketInfo = (%d, %v), want (0, false)", info.slot, info.found)
+	}
+
+	first, err := overlay.prepareWithResolvedBucket(
+		bucket, 0x101, 1, []byte("k1"), []byte("v1"),
+		16, 1, primaryUnifiedOverlayPut, slotA,
+		4<<10, true, storeio.CommonPrimaryUnifiedScalarPatch{},
+		true, false,
+		true, info.slot, info.found,
+	)
+	if err != nil {
+		t.Fatalf("prepare first write: %v", err)
+	}
+	wantSlot, _ := overlay.bucketSlot(bucket)
+	if wantSlot == 0 {
+		t.Fatalf("expected non-zero hashed bucket slot for bucket %d", bucket)
+	}
+	if first.bucketSlot != wantSlot {
+		t.Fatalf("first write used bucketSlot=%d, want hashed slot %d", first.bucketSlot, wantSlot)
+	}
+	overlay.publish(first)
+
+	// Second lookup must see the first record as active with slotA occupied.
+	after := overlay.pendingBucketInfo(bucket)
+	if !after.found || !after.active || after.rows != 1 || after.slot != wantSlot {
+		t.Fatalf("post-publish pendingBucketInfo = %+v, want found/active rows=1 slot=%d", after, wantSlot)
+	}
+	if after.insertSlots[slotA>>6]&(uint64(1)<<uint(slotA&63)) == 0 {
+		t.Fatalf("slot %d not marked occupied in insertSlots=%#x", slotA, after.insertSlots)
+	}
+}

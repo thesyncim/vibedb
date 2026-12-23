@@ -410,6 +410,11 @@ func (o *primaryUnifiedOverlay) prepareWithResolvedBucket(
 			"%w: unified row overlay delta", storeio.ErrInvalidWrite,
 		)
 	}
+	// A caller that called pendingBucketInfo before ensureBacking initialized
+	// the bucket table received the sentinel (slot=0, found=false) rather than
+	// the bucket's hashed slot. Publishing into slot 0 would orphan the record
+	// from subsequent lookups and let the next insert reuse the same row slot.
+	wasReady := o.directoryReady.Load()
 	o.ensureBacking()
 	index := o.count.Load()
 	used := o.used.Load()
@@ -422,7 +427,7 @@ func (o *primaryUnifiedOverlay) prepareWithResolvedBucket(
 	}
 	var bucketSlot uint32
 	var bucketFound bool
-	if bucketSlotKnown {
+	if bucketSlotKnown && wasReady {
 		bucketSlot, bucketFound = knownBucketSlot, knownBucketFound
 	} else {
 		bucketSlot, bucketFound = o.bucketSlot(bucket)
