@@ -64,7 +64,7 @@ func buildFileBSITestTable(t testing.TB, rows int) (*durable.Table, *durable.Sna
 	return tbl, snap, bundle.Identity().StoreID
 }
 
-func assertResultsEqual(t *testing.T, name string, got, want *Result) {
+func assertBSIResultsEqual(t *testing.T, name string, got, want *Result) {
 	t.Helper()
 	if got.RowCount != want.RowCount {
 		t.Fatalf("%s: RowCount got %d want %d", name, got.RowCount, want.RowCount)
@@ -177,7 +177,7 @@ func TestFileBSIQueryParityAndStaleness(t *testing.T) {
 		if err := tc.q.RunInto(&execBSI, FromFile(snap)); err != nil {
 			t.Fatalf("%s bsi: %v", tc.name, err)
 		}
-		assertResultsEqual(t, tc.name, &execBSI.Result, &execBase.Result)
+		assertBSIResultsEqual(t, tc.name, &execBSI.Result, &execBase.Result)
 	}
 
 	// Staleness fail-closed: mutate table -> new snapshot MUST NOT use old bundle.
