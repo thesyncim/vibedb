@@ -24,6 +24,13 @@ type pgftsEvalScratch struct {
 	tsq      pgfts.TSQuery
 	tsqRaw   []byte
 	tsqValid bool
+
+	fnName   string
+	fnArgc   int
+	fnCfgRaw []byte
+	fnInRaw  []byte
+	fnOutRaw []byte
+	fnValid  bool
 }
 
 func (r *statementScalar) ensurePGFTSScratch() *pgftsEvalScratch {
@@ -174,23 +181,33 @@ func (r *statementScalar) evalPGFTSFunc(
 		return arenaJSONValue(arena, start), nil
 
 	case "to_tsquery", "plainto_tsquery", "phraseto_tsquery", "websearch_to_tsquery":
-		cfg := pgfts.ConfigEnglish
-		var qStr string
+		var cfgBytes, qBytes []byte
 		switch argc {
 		case 1:
-			qStr = byteview.String(scalarValueToExtArg(r.values[argIdx[0]]).Bytes)
+			qBytes = scalarValueToExtArg(r.values[argIdx[0]]).Bytes
 		case 2:
-			cfgArg := scalarValueToExtArg(r.values[argIdx[0]])
-			var err error
-			cfg, err = pgfts.ParseConfig(byteview.String(cfgArg.Bytes))
-			if err != nil {
-				return statementScalarValue{}, err
-			}
-			qStr = byteview.String(scalarValueToExtArg(r.values[argIdx[1]]).Bytes)
+			cfgBytes = scalarValueToExtArg(r.values[argIdx[0]]).Bytes
+			qBytes = scalarValueToExtArg(r.values[argIdx[1]]).Bytes
 		default:
 			return statementScalarValue{}, fmt.Errorf("%w: %s expects 1 or 2 arguments, got %d", ErrScalarType, name, argc)
 		}
+		if sc.fnValid && sc.fnName == name && sc.fnArgc == argc &&
+			bytes.Equal(sc.fnCfgRaw, cfgBytes) && bytes.Equal(sc.fnInRaw, qBytes) {
+			start := len(*arena)
+			*arena = append(*arena, sc.fnOutRaw...)
+			return arenaStringValue(arena, start), nil
+		}
+		cfg := pgfts.ConfigEnglish
+		if argc == 2 {
+			var err error
+			cfg, err = pgfts.ParseConfig(byteview.String(cfgBytes))
+			if err != nil {
+				return statementScalarValue{}, err
+			}
+		}
+		qStr := byteview.String(qBytes)
 		sc.tsqValid = false
+		sc.fnValid = false
 		switch name {
 		case "to_tsquery":
 			if err := pgfts.ToTSQueryInto(&sc.tsq, cfg, qStr); err != nil {
@@ -205,6 +222,15 @@ func (r *statementScalar) evalPGFTSFunc(
 		}
 		start := len(*arena)
 		*arena = pgfts.FormatTSQueryAppend(*arena, &sc.tsq)
+		out := (*arena)[start:]
+		sc.tsqRaw = append(sc.tsqRaw[:0], out...)
+		sc.tsqValid = true
+		sc.fnName = name
+		sc.fnArgc = argc
+		sc.fnCfgRaw = append(sc.fnCfgRaw[:0], cfgBytes...)
+		sc.fnInRaw = append(sc.fnInRaw[:0], qBytes...)
+		sc.fnOutRaw = append(sc.fnOutRaw[:0], out...)
+		sc.fnValid = true
 		return arenaStringValue(arena, start), nil
 
 	case "ts_rank", "ts_rank_cd":

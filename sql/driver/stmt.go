@@ -447,6 +447,9 @@ func (s *stmt) QueryContext(
 	if r, ok, err := s.tryExecVRS1Query(ctx, args); ok {
 		return r, err
 	}
+	if r, ok, err := s.tryExecPGFTSCount(ctx, args); ok {
+		return r, err
+	}
 	return s.queryRows(ctx, args)
 }
 
