@@ -327,8 +327,10 @@ func TestLegacySQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 		// bytes (-312 bytes).
 		// 3544 before numeric SUM and AVG scale: the Workspace gains a lazy
 		// 8-byte *sqlScalarDecimal output scratch.
-		if got := unsafe.Sizeof(joinBinding{}); got != 3552 {
-			t.Fatalf("joinBinding size = %d, want unchanged 3552", got)
+		// Measured at 3528 (-24 B vs 3552: file=792 [docs=304, index=328],
+		// snapshot=16, bloom=40, build=144, scan=2264); lits offset stays 8.
+		if got := unsafe.Sizeof(joinBinding{}); got != 3528 {
+			t.Fatalf("joinBinding size = %d, want unchanged 3528", got)
 		}
 		if got := unsafe.Offsetof(joinBinding{}.lits); got != 8 {
 			t.Fatalf("joinBinding.lits offset = %d, want unchanged 8", got)
