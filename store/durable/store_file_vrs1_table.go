@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -281,6 +282,7 @@ type vrs1BuildScratch struct {
 }
 
 var (
+	vrs1BuildScratchHot  atomic.Pointer[vrs1BuildScratch]
 	vrs1BuildScratchPool sync.Pool
 	vrs1PKNullBufPool    sync.Pool
 )
@@ -306,6 +308,9 @@ func putVRS1PKNullBuf(p *vrs1ByteBuf) {
 }
 
 func getVRS1BuildScratch() *vrs1BuildScratch {
+	if p := vrs1BuildScratchHot.Swap(nil); p != nil {
+		return p
+	}
 	if p, ok := vrs1BuildScratchPool.Get().(*vrs1BuildScratch); ok {
 		return p
 	}
@@ -372,6 +377,9 @@ func putVRS1BuildScratch(sc *vrs1BuildScratch) {
 		sc.unescBuf = sc.unescBuf[:0]
 	}
 	sc.colIdx = sc.colIdx[:0]
+	if vrs1BuildScratchHot.CompareAndSwap(nil, sc) {
+		return
+	}
 	vrs1BuildScratchPool.Put(sc)
 }
 

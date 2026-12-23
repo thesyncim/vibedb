@@ -493,7 +493,7 @@ func fsstDecodeWithTables(dst, src []byte, syms *[256]uint64, lens *[256]uint8) 
 }
 
 const (
-	fsstDecCacheSlots  = 64   // power of 2
+	fsstDecCacheSlots  = 256  // power of 2
 	fsstDecCacheMaxHdr = 2304 // >= max valid FSST symbol header (1 + 255 + 255*8 = 2296 B)
 )
 
@@ -502,14 +502,18 @@ const (
 // equality against the serialized symbol header, eliminating any possibility
 // of address reuse or hash-collision aliasing.
 type fsstCachedDecoder struct {
-	syms   [256]uint64
-	lens   [256]uint8
-	hdr    [fsstDecCacheMaxHdr]byte
-	hdrLen uint16
-	symCnt uint8
+	syms    [256]uint64
+	lens    [256]uint8
+	hdr     [fsstDecCacheMaxHdr]byte
+	hdrHash uint64
+	hdrLen  uint16
+	symCnt  uint8
 }
 
-var fsstDecCache [fsstDecCacheSlots]atomic.Pointer[fsstCachedDecoder]
+var (
+	fsstDecCache  [fsstDecCacheSlots]atomic.Pointer[fsstCachedDecoder]
+	fsstDecRecent [fsstDecCacheSlots]atomic.Uint64 // 2-hit admission filter for sequential scans
+)
 
 func hashFSSTSymHeader(symHdr []byte, symCnt int) uint64 {
 	n := len(symHdr)
@@ -533,58 +537,97 @@ func hashFSSTSymHeader(symHdr []byte, symCnt int) uint64 {
 	return h
 }
 
-// lookupOrCacheFSSTDecoder returns a verified immutable FSST symbol decoder
-// matching body's serialized symbol header, plus parsed row offsets and data.
-// Returns handled=false when the symbol header exceeds fsstDecCacheMaxHdr so
-// callers fall back to the stack-based openStructuralColumnInto path.
-func lookupOrCacheFSSTDecoder(body []byte, rowCount int) (dec *fsstCachedDecoder, offsets rawOffsetIndex, data []byte, handled bool, err error) {
+func populateFSSTDecoder(dst *fsstCachedDecoder, symHdr, lens []byte, symCnt int, hdrHash uint64) {
+	dst.hdrLen = uint16(len(symHdr))
+	dst.symCnt = uint8(symCnt)
+	dst.hdrHash = hdrHash
+	copy(dst.hdr[:len(symHdr)], symHdr)
+	symBytes := symHdr[1+symCnt:]
+	for i := range symCnt {
+		l := int(lens[i])
+		dst.lens[i] = uint8(l)
+		if len(symBytes) >= 8 {
+			dst.syms[i] = binary.LittleEndian.Uint64(symBytes)
+		} else {
+			dst.syms[i] = loadUpTo8(symBytes[:l])
+		}
+		symBytes = symBytes[l:]
+	}
+}
+
+func parseFSSTDecoderHeader(body []byte, rowCount int) (symHdr, lens []byte, symCnt int, offsets rawOffsetIndex, data []byte, handled bool, err error) {
 	if len(body) < 1 {
-		return nil, rawOffsetIndex{}, nil, true, ErrStructuralCorrupt
+		return nil, nil, 0, rawOffsetIndex{}, nil, true, ErrStructuralCorrupt
 	}
-	symCnt := int(body[0])
+	symCnt = int(body[0])
 	if symCnt > fsstMaxSymbols || len(body) < 1+symCnt {
-		return nil, rawOffsetIndex{}, nil, true, ErrStructuralCorrupt
+		return nil, nil, 0, rawOffsetIndex{}, nil, true, ErrStructuralCorrupt
 	}
-	lens := body[1 : 1+symCnt]
+	lens = body[1 : 1+symCnt]
 	totalSymBytes := 0
 	for _, l := range lens {
 		if l == 0 || l > fsstMaxSymLen {
-			return nil, rawOffsetIndex{}, nil, true, ErrStructuralCorrupt
+			return nil, nil, 0, rawOffsetIndex{}, nil, true, ErrStructuralCorrupt
 		}
 		totalSymBytes += int(l)
 	}
 	hdrLen := 1 + symCnt + totalSymBytes
 	if len(body) < hdrLen {
-		return nil, rawOffsetIndex{}, nil, true, ErrStructuralCorrupt
+		return nil, nil, 0, rawOffsetIndex{}, nil, true, ErrStructuralCorrupt
 	}
 	offsets, data, err = parseRawOffsets(body[hdrLen:], rowCount)
 	if err != nil {
-		return nil, rawOffsetIndex{}, nil, true, err
+		return nil, nil, 0, rawOffsetIndex{}, nil, true, err
 	}
 	if hdrLen > fsstDecCacheMaxHdr {
-		return nil, rawOffsetIndex{}, nil, false, nil
+		return nil, nil, 0, rawOffsetIndex{}, nil, false, nil
 	}
-	symHdr := body[:hdrLen]
-	slot := &fsstDecCache[hashFSSTSymHeader(symHdr, symCnt)&(fsstDecCacheSlots-1)]
-	if cached := slot.Load(); cached != nil && int(cached.hdrLen) == hdrLen && bytes.Equal(cached.hdr[:hdrLen], symHdr) {
+	return body[:hdrLen], lens, symCnt, offsets, data, true, nil
+}
+
+// lookupOrCacheFSSTDecoderInto avoids heap-allocating a 4.6 KiB fsstCachedDecoder
+// on one-hit sequential leaf scans by parsing into caller-owned dst on first
+// sight and only promoting a symbol table into fsstDecCache on a second hit.
+func lookupOrCacheFSSTDecoderInto(body []byte, rowCount int, dst *fsstCachedDecoder) (dec *fsstCachedDecoder, offsets rawOffsetIndex, data []byte, handled bool, err error) {
+	symHdr, lens, symCnt, offsets, data, handled, err := parseFSSTDecoderHeader(body, rowCount)
+	if !handled || err != nil {
+		return nil, rawOffsetIndex{}, nil, handled, err
+	}
+	h := hashFSSTSymHeader(symHdr, symCnt)
+	idx := h & (fsstDecCacheSlots - 1)
+	slot := &fsstDecCache[idx]
+	hdrLen := len(symHdr)
+	if cached := slot.Load(); cached != nil && cached.hdrHash == h && int(cached.hdrLen) == hdrLen && bytes.Equal(cached.hdr[:hdrLen], symHdr) {
 		return cached, offsets, data, true, nil
 	}
-	entry := &fsstCachedDecoder{
-		hdrLen: uint16(hdrLen),
-		symCnt: uint8(symCnt),
+	if fsstDecRecent[idx].Swap(h) == h {
+		entry := &fsstCachedDecoder{}
+		populateFSSTDecoder(entry, symHdr, lens, symCnt, h)
+		slot.Store(entry)
+		return entry, offsets, data, true, nil
 	}
-	copy(entry.hdr[:hdrLen], symHdr)
-	symBytes := symHdr[1+symCnt:]
-	for i := range symCnt {
-		l := int(lens[i])
-		entry.lens[i] = uint8(l)
-		if len(symBytes) >= 8 {
-			entry.syms[i] = binary.LittleEndian.Uint64(symBytes)
-		} else {
-			entry.syms[i] = loadUpTo8(symBytes[:l])
-		}
-		symBytes = symBytes[l:]
+	populateFSSTDecoder(dst, symHdr, lens, symCnt, h)
+	return dst, offsets, data, true, nil
+}
+
+// lookupOrCacheFSSTDecoder returns a verified immutable FSST symbol decoder
+// matching body's serialized symbol header, plus parsed row offsets and data.
+// Returns handled=false when the symbol header exceeds fsstDecCacheMaxHdr so
+// callers fall back to the stack-based openStructuralColumnInto path.
+func lookupOrCacheFSSTDecoder(body []byte, rowCount int) (dec *fsstCachedDecoder, offsets rawOffsetIndex, data []byte, handled bool, err error) {
+	symHdr, lens, symCnt, offsets, data, handled, err := parseFSSTDecoderHeader(body, rowCount)
+	if !handled || err != nil {
+		return nil, rawOffsetIndex{}, nil, handled, err
 	}
+	h := hashFSSTSymHeader(symHdr, symCnt)
+	idx := h & (fsstDecCacheSlots - 1)
+	slot := &fsstDecCache[idx]
+	hdrLen := len(symHdr)
+	if cached := slot.Load(); cached != nil && cached.hdrHash == h && int(cached.hdrLen) == hdrLen && bytes.Equal(cached.hdr[:hdrLen], symHdr) {
+		return cached, offsets, data, true, nil
+	}
+	entry := &fsstCachedDecoder{}
+	populateFSSTDecoder(entry, symHdr, lens, symCnt, h)
 	slot.Store(entry)
 	return entry, offsets, data, true, nil
 }
@@ -604,7 +647,8 @@ func appendStructuralFSSTQuotedAdmitted(dst, src []byte, row int) (out []byte, h
 	if rowCount > structuralMaxRows || row < 0 || row >= rowCount {
 		return dst, true, false
 	}
-	dec, offsets, data, cachedOK, err := lookupOrCacheFSSTDecoder(src[structuralHdrLen:], rowCount)
+	var tmp fsstCachedDecoder
+	dec, offsets, data, cachedOK, err := lookupOrCacheFSSTDecoderInto(src[structuralHdrLen:], rowCount, &tmp)
 	if !cachedOK {
 		return dst, false, false
 	}
