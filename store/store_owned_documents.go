@@ -320,6 +320,12 @@ func copyStoreOwnedEntries(dst []byte, entries []vibejson.IndexEntry) {
 	if len(entries) == 0 {
 		return
 	}
-	out := unsafe.Slice((*vibejson.IndexEntry)(unsafe.Pointer(unsafe.SliceData(dst))), len(entries))
-	copy(out, entries)
+	_ = dst[len(entries)*16-1]
+	for i, e := range entries {
+		b := dst[i*16 : i*16+16]
+		binary.LittleEndian.PutUint32(b[0:4], e.Start)
+		binary.LittleEndian.PutUint32(b[4:8], e.End)
+		binary.LittleEndian.PutUint32(b[8:12], e.Next)
+		binary.LittleEndian.PutUint32(b[12:16], e.Info)
+	}
 }
