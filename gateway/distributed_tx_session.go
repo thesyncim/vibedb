@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"math"
 	"slices"
 	"strconv"
@@ -172,15 +171,25 @@ func pointForOrderedCompositeKey(orderedKey []byte, arity int, bucketBits uint8)
 // DistributedShardGroupID maps a (distribution, shard) pair deterministically to
 // a non-zero 64-bit participant group ID for distributedtxn.InteractiveCoordinator.
 func DistributedShardGroupID(dist distribution.DistributionName, shard distribution.ShardID) uint64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(dist))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(shard))
-	id := h.Sum64()
-	if id == 0 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := range len(dist) {
+		h ^= uint64(dist[i])
+		h *= prime64
+	}
+	h ^= 0
+	h *= prime64
+	for i := range len(shard) {
+		h ^= uint64(shard[i])
+		h *= prime64
+	}
+	if h == 0 {
 		return 1
 	}
-	return id
+	return h
 }
 
 // ShardParticipantAdapter bridges distributedtxn.ParticipantStore,
@@ -1091,10 +1100,34 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 	if snap == nil {
 		return query.Cursor{}, nil, distributedTxQueryStats{}, ErrNoCatalog
 	}
-	tables := collectSelectPhysicalTables(tree)
+	var tablesBuf [4]string
+	tables := collectSelectPhysicalTablesInto(tree, tablesBuf[:0])
 	var db store.Database
 	primaryTable := ""
-	touchedGroups := make(map[uint64]struct{}, 4)
+	var singleGroup uint64
+	var touchedGroups map[uint64]struct{}
+	addGroup := func(gid uint64) {
+		if touchedGroups != nil {
+			touchedGroups[gid] = struct{}{}
+			return
+		}
+		if singleGroup == 0 || singleGroup == gid {
+			singleGroup = gid
+			return
+		}
+		touchedGroups = make(map[uint64]struct{}, 4)
+		touchedGroups[singleGroup] = struct{}{}
+		touchedGroups[gid] = struct{}{}
+	}
+	groupCount := func() int {
+		if touchedGroups != nil {
+			return len(touchedGroups)
+		}
+		if singleGroup != 0 {
+			return 1
+		}
+		return 0
+	}
 	// Ranking depends on the entire transaction-visible corpus, even
 	// when a residual predicate selects a single primary key.
 	fullText := tree != nil && selectUsesFullText(tree)
@@ -1113,7 +1146,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 				if routeErr != nil {
 					return query.Cursor{}, nil, distributedTxQueryStats{}, routeErr
 				}
-				touchedGroups[groupID] = struct{}{}
+				addGroup(groupID)
 				pointLookup = true
 				key, pkKey, keyErr := encodeTableDistributedKey(table, orderedKey)
 				if keyErr != nil {
@@ -1141,7 +1174,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 				return query.Cursor{}, nil, distributedTxQueryStats{}, shardErr
 			}
 			for _, sh := range shards {
-				touchedGroups[sh.groupID] = struct{}{}
+				addGroup(sh.groupID)
 			}
 			if fullText {
 				err = s.loadSearchCorpus(ctx, table, shards, col, execOpts)
@@ -1188,7 +1221,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 		return query.Cursor{}, nil, distributedTxQueryStats{}, err
 	}
 	return cursor, exec, distributedTxQueryStats{
-		shardsFanned: len(touchedGroups),
+		shardsFanned: groupCount(),
 		pointLookup:  pointLookup,
 	}, nil
 }
@@ -1196,7 +1229,11 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 // collectSelectPhysicalTables lists the stored tables that tree reads, in any
 // clause, each once and those of its own FROM first.
 func collectSelectPhysicalTables(tree *sqlast.SelectStmt) []string {
-	var tables []string
+	return collectSelectPhysicalTablesInto(tree, nil)
+}
+
+func collectSelectPhysicalTablesInto(tree *sqlast.SelectStmt, dst []string) []string {
+	tables := dst
 	_ = sqlast.WalkSelectStatements(tree, func(s *sqlast.SelectStmt) error {
 		for i := range s.From {
 			if ref := &s.From[i]; ref.Kind == sqlast.RelationTable && !slices.Contains(tables, ref.Name) {
@@ -1304,14 +1341,18 @@ func exactPrimaryKeyFromExpr(expr *sqlast.Expr, pkCols []string, args []any) ([]
 		if !ok {
 			return nil, false
 		}
-		orderedKey, err := encodeOrderedTupleKey([]distribution.Scalar{scalar})
+		var one [1]distribution.Scalar
+		one[0] = scalar
+		orderedKey, err := encodeOrderedTupleKey(one[:])
 		if err != nil {
 			return nil, false
 		}
 		return orderedKey, true
 	}
-	scalars := make([]distribution.Scalar, len(pkCols))
-	found := make([]bool, len(pkCols))
+	var scalarsBuf [distribution.KeyspaceWidth]distribution.Scalar
+	var foundBuf [distribution.KeyspaceWidth]bool
+	scalars := scalarsBuf[:len(pkCols)]
+	found := foundBuf[:len(pkCols)]
 	conflict := false
 	var collect func(e *sqlast.Expr)
 	collect = func(e *sqlast.Expr) {
@@ -1322,9 +1363,8 @@ func exactPrimaryKeyFromExpr(expr *sqlast.Expr, pkCols []string, args []any) ([]
 			if path == nil {
 				return
 			}
-			spec := path.Spec()
 			for i, col := range pkCols {
-				if spec == col || spec == "/"+col {
+				if matchesDistributedPKPath(path, col) {
 					sc, _, valOK := operandToDistributedScalar(value, args)
 					if !valOK {
 						return
@@ -1349,9 +1389,8 @@ func exactPrimaryKeyFromExpr(expr *sqlast.Expr, pkCols []string, args []any) ([]
 			if e.Op != sqlast.OpEq || e.Negated || e.Path == nil || e.RightPath != nil {
 				return
 			}
-			spec := e.Path.Spec()
 			for i, col := range pkCols {
-				if spec == col || spec == "/"+col {
+				if matchesDistributedPKPath(e.Path, col) {
 					sc, _, valOK := operandToDistributedScalar(e.Value, args)
 					if !valOK {
 						return
@@ -1388,8 +1427,8 @@ func matchesDistributedPKPath(path *sqlast.PathExpr, col string) bool {
 		return false
 	}
 	var scratch [96]byte
-	spec := path.AppendSpec(scratch[:0])
-	return string(spec) == col || len(spec) > 0 && spec[0] == '/' && string(spec[1:]) == col
+	spec := byteview.String(path.AppendSpec(scratch[:0]))
+	return spec == col || len(spec) > 0 && spec[0] == '/' && spec[1:] == col
 }
 
 func extractExactPKFromExpr(expr *sqlast.Expr, pkCol string, args []any) (distribution.Scalar, string, bool) {

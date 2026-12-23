@@ -243,6 +243,57 @@ func makeBenchmarkCoordinatorInput(n int, twoTables bool) [][]shardservice.Cell 
 	return rows
 }
 
+func TestOwnCursorRowsMultiChunkArenaParity(t *testing.T) {
+	// Cross the 4,096-row NextRun boundary so ownCursorRows appends multiple
+	// runs into one growing contiguous byte arena.
+	const numRows = 5000
+	var seg store.Segment
+	want := make([]string, numRows)
+	for i := range numRows {
+		val := fmt.Sprintf("row-payload-%05d", i)
+		want[i] = val
+		doc := fmt.Sprintf(`{"id":%d,"s":%q}`, i, val)
+		if _, err := seg.Append([]byte(doc)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const stmtSQL = `SELECT id, s FROM items ORDER BY id`
+	parsed, err := sqlast.Parse(stmtSQL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiled, err := query.PrepareParsedStatementWithParameterTypes(stmtSQL, parsed, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer compiled.Release()
+	var exec query.Exec
+	defer exec.Release()
+	cursor, err := compiled.RunInto(&exec, query.FromSegment(&seg), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := ownCursorRows(t.Context(), nil, &cursor, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows.Len() != numRows {
+		t.Fatalf("got %d rows, want %d", rows.Len(), numRows)
+	}
+	idCol := rows.Column(0)
+	sCol := rows.Column(1)
+	for i := range numRows {
+		id, ok := idCol[i].Int64()
+		if !ok || id != int64(i) {
+			t.Fatalf("row %d id=%v ok=%v", i, id, ok)
+		}
+		txt, ok := sCol[i].Text()
+		if !ok || txt != want[i] {
+			t.Fatalf("row %d s=%q ok=%v, want %q", i, txt, ok, want[i])
+		}
+	}
+}
+
 func BenchmarkCoordinatorQueryOutput(b *testing.B) {
 	const numRows = 512
 	var seg store.Segment
@@ -475,7 +526,7 @@ func TestCoordinatorQuerySourceIndexBudgetAndParity(t *testing.T) {
 		rows := rowsOfJSON([][]shardservice.Cell{{cell("{}"), cell(tc.in)}})
 		sources := newCoordinatorSources(make([]string, max(tc.limit, 2)), nil)
 		sources.columns = sources.columns[:tc.limit]
-		source, err := newCoordinatorSource(&rows, &sources)
+		source, err := newCoordinatorSource(&rows, &sources, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

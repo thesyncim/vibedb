@@ -36,13 +36,19 @@ const (
 	coordinatorBuilderThreshold = 32
 )
 
-var coordinatorIndexEntryBytes = uint64(reflect.TypeFor[vibejson.IndexEntry]().Size())
+var (
+	coordinatorIndexEntryBytes = uint64(reflect.TypeFor[vibejson.IndexEntry]().Size())
+	coordinatorCellBytes       = uint64(reflect.TypeFor[query.Cell]().Size())
+)
 
 // coordinatorPhysicalTables follows resolved relation kinds, including nested
 // predicates and set TABLE leaves. CTE names are never mistaken for base tables.
 func coordinatorPhysicalTables(root *sqlast.SelectStmt) []string {
-	var tables []string
-	seen := make(map[*sqlast.SelectStmt]bool)
+	var tablesBuf [4]string
+	tables := tablesBuf[:0]
+	var seenInline [8]*sqlast.SelectStmt
+	seenCount := 0
+	var seenMap map[*sqlast.SelectStmt]bool
 	var selectNode func(*sqlast.SelectStmt)
 	var setNode func(*sqlast.SetExpr)
 	var predicate func(*sqlast.Expr)
@@ -51,6 +57,31 @@ func coordinatorPhysicalTables(root *sqlast.SelectStmt) []string {
 		if !slices.Contains(tables, name) {
 			tables = append(tables, name)
 		}
+	}
+	markSeen := func(s *sqlast.SelectStmt) bool {
+		if seenMap != nil {
+			if seenMap[s] {
+				return false
+			}
+			seenMap[s] = true
+			return true
+		}
+		for i := range seenCount {
+			if seenInline[i] == s {
+				return false
+			}
+		}
+		if seenCount < len(seenInline) {
+			seenInline[seenCount] = s
+			seenCount++
+			return true
+		}
+		seenMap = make(map[*sqlast.SelectStmt]bool, seenCount+4)
+		for i := range seenCount {
+			seenMap[seenInline[i]] = true
+		}
+		seenMap[s] = true
+		return true
 	}
 	scalar = func(e *sqlast.ScalarExpr) {
 		if e == nil {
@@ -95,10 +126,9 @@ func coordinatorPhysicalTables(root *sqlast.SelectStmt) []string {
 		setNode(e.Child)
 	}
 	selectNode = func(s *sqlast.SelectStmt) {
-		if s == nil || seen[s] {
+		if s == nil || !markSeen(s) {
 			return
 		}
-		seen[s] = true
 		for _, ref := range s.From {
 			if ref.Kind == sqlast.RelationTable {
 				add(ref.Name)
@@ -119,7 +149,12 @@ func coordinatorPhysicalTables(root *sqlast.SelectStmt) []string {
 	}
 	selectNode(root)
 	slices.Sort(tables)
-	return tables
+	if len(tables) == 0 {
+		return nil
+	}
+	out := make([]string, len(tables))
+	copy(out, tables)
+	return out
 }
 
 func quoteSQLIdentifier(name string) string { return `"` + strings.ReplaceAll(name, `"`, `""`) + `"` }
@@ -213,7 +248,7 @@ type coordinatorSource struct {
 	doc     []byte
 }
 
-func newCoordinatorSource(rows *colwire.Rows, sources *coordinatorSources) (coordinatorSource, error) {
+func newCoordinatorSource(rows *colwire.Rows, sources *coordinatorSources, colSlots *[][]query.Cell) (coordinatorSource, error) {
 	s := coordinatorSource{sources: sources, rows: rows.Len()}
 	if s.rows == 0 {
 		return s, nil
@@ -221,7 +256,12 @@ func newCoordinatorSource(rows *colwire.Rows, sources *coordinatorSources) (coor
 	if rows.Columns() != sources.resultColumns() {
 		return s, ErrMalformedRequest
 	}
-	s.columns = make([][]query.Cell, sources.width)
+	if colSlots != nil && len(*colSlots) >= sources.width {
+		s.columns = (*colSlots)[:sources.width:sources.width]
+		*colSlots = (*colSlots)[sources.width:]
+	} else {
+		s.columns = make([][]query.Cell, sources.width)
+	}
 	for c := range s.columns {
 		s.columns[c] = rows.Column(c)
 	}
@@ -255,7 +295,7 @@ func (s *coordinatorSource) nameMembers() error {
 
 // appendBatches adds the rows to batches, one batch per table and only its live
 // columns, and to each table's count.
-func (s *coordinatorSource) appendBatches(batches []query.TableBatch, counts []int) ([]query.TableBatch, bool) {
+func (s *coordinatorSource) appendBatches(batches []query.TableBatch, counts []int, colSlots *[][]query.Cell) ([]query.TableBatch, bool) {
 	for from := 0; from < s.rows; {
 		table, ok := s.table(from)
 		if !ok {
@@ -267,7 +307,14 @@ func (s *coordinatorSource) appendBatches(batches []query.TableBatch, counts []i
 				break
 			}
 		}
-		columns := make([][]query.Cell, len(s.sources.columns[table]))
+		need := len(s.sources.columns[table])
+		var columns [][]query.Cell
+		if colSlots != nil && len(*colSlots) >= need {
+			columns = (*colSlots)[:need:need]
+			*colSlots = (*colSlots)[need:]
+		} else {
+			columns = make([][]query.Cell, need)
+		}
 		for c := range columns {
 			columns[c] = s.columns[c][from:to]
 		}
@@ -280,7 +327,7 @@ func (s *coordinatorSource) appendBatches(batches []query.TableBatch, counts []i
 
 // cellBytes is what the received rows take.
 func (s *coordinatorSource) cellBytes() uint64 {
-	total := uint64(len(s.columns)) * uint64(s.rows) * uint64(reflect.TypeFor[query.Cell]().Size())
+	total := uint64(len(s.columns)) * uint64(s.rows) * coordinatorCellBytes
 	for _, column := range s.columns {
 		for i := range column {
 			total += uint64(query.CellPayloadSize(&column[i]))
@@ -385,9 +432,24 @@ func evalCoordinatorRowsWithStats(
 		return colwire.Rows{}, err
 	}
 	batched := compiled.ReadsTableBatches()
-	inputs, total := make([]coordinatorSource, len(received)), 0
+	var inputsBuf [8]coordinatorSource
+	var inputs []coordinatorSource
+	if len(received) <= len(inputsBuf) {
+		inputs = inputsBuf[:len(received)]
+	} else {
+		inputs = make([]coordinatorSource, len(received))
+	}
+	var colSlots [][]query.Cell
+	mult := 1
+	if batched {
+		mult = 2
+	}
+	if totalSlots := len(received) * sources.width * mult; totalSlots > 0 {
+		colSlots = make([][]query.Cell, totalSlots)
+	}
+	total := 0
 	for i := range received {
-		input, err := newCoordinatorSource(&received[i], sources)
+		input, err := newCoordinatorSource(&received[i], sources, &colSlots)
 		if err != nil {
 			return colwire.Rows{}, err
 		}
@@ -408,12 +470,19 @@ func evalCoordinatorRowsWithStats(
 	)
 
 	if batched {
-		counts := make([]int, len(sources.tables))
+		var countsBuf [8]int
+		var counts []int
+		if len(sources.tables) <= len(countsBuf) {
+			counts = countsBuf[:len(sources.tables)]
+			clear(counts)
+		} else {
+			counts = make([]int, len(sources.tables))
+		}
 		batches := make([]query.TableBatch, 0, len(inputs)*len(counts))
 		size := uint64(0)
 		for i := range inputs {
 			var ok bool
-			if batches, ok = inputs[i].appendBatches(batches, counts); !ok {
+			if batches, ok = inputs[i].appendBatches(batches, counts, &colSlots); !ok {
 				return colwire.Rows{}, ErrMalformedRequest
 			}
 			size += inputs[i].cellBytes()
@@ -504,8 +573,21 @@ func evalCoordinatorRowsWithStats(
 			}
 		}
 
-		builders := make([]*store.Builder, len(tables))
-		collections := make([]*store.Table, len(tables))
+		var buildersBuf [8]*store.Builder
+		var collectionsBuf [8]*store.Table
+		var namedBuf [8]query.NamedSnapshot
+		var builders []*store.Builder
+		var collections []*store.Table
+		var named []query.NamedSnapshot
+		if len(tables) <= len(buildersBuf) {
+			builders = buildersBuf[:len(tables)]
+			collections = collectionsBuf[:len(tables)]
+			named = namedBuf[:len(tables)]
+		} else {
+			builders = make([]*store.Builder, len(tables))
+			collections = make([]*store.Table, len(tables))
+			named = make([]query.NamedSnapshot, len(tables))
+		}
 		for i := range tables {
 			if tableCounts[i] > coordinatorBuilderThreshold {
 				var err error
@@ -561,7 +643,6 @@ func evalCoordinatorRowsWithStats(
 			}
 		}
 
-		named := make([]query.NamedSnapshot, len(tables))
 		for i, table := range tables {
 			col := collections[i]
 			if builders[i] != nil {
@@ -748,9 +829,11 @@ func coordinatorJoinTableStats(
 	return jts, hasStats
 }
 
-// ownCursorRows copies the rest of cursor into rows that own their bytes.
+// ownCursorRows copies the rest of cursor into rows that own their bytes,
+// packing all chunks into one contiguous byte arena instead of allocating per run.
 func ownCursorRows(ctx context.Context, cancel *query.CancelFlag, cursor *query.Cursor, columns int) (colwire.Rows, error) {
 	var run, out colwire.Rows
+	var arena []byte
 	for {
 		n, err := cursor.NextRun(4096, cancel)
 		if err != nil {
@@ -763,6 +846,18 @@ func ownCursorRows(ctx context.Context, cancel *query.CancelFlag, cursor *query.
 			return out, nil
 		}
 		run.SetRun(cursor, columns, n)
-		out.AppendOwned(&run, n)
+		if arena == nil {
+			var size int64
+			for c := range columns {
+				col := run.Column(c)
+				for i := range n {
+					size += query.OwnedCellBytes(col[i])
+				}
+			}
+			if size > 0 {
+				arena = make([]byte, 0, size)
+			}
+		}
+		arena = out.AppendOwnedInto(arena, &run)
 	}
 }
