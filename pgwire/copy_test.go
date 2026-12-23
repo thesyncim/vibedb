@@ -859,6 +859,13 @@ func (s *largeCopyOutSession) Prepare(ctx context.Context, sql string) (BackendS
 	return s.BackendSession.Prepare(ctx, sql)
 }
 
+func (s *largeCopyOutSession) Tables(ctx context.Context) ([]sqldriver.TableInfo, error) {
+	if s.BackendSession == nil {
+		return nil, nil
+	}
+	return s.BackendSession.Tables(ctx)
+}
+
 type largeCopyOutStmt struct {
 	result *query.Result
 }
