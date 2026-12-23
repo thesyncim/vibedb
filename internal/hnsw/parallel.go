@@ -210,10 +210,9 @@ func (idx *Index) prepareParallelBatchLocked(docIDs []uint64, n int) error {
 			// leave a half-built batch behind.
 			panic(fmt.Sprintf("hnsw: parallel allocation failed after capacity check: %v", err))
 		}
-		if oldNode, exists := idx.idToNode[docID]; exists {
+		if oldNode, exists := idx.idToNode.set(docID, nodeID); exists {
 			idx.setDeletedLocked(oldNode)
 		}
-		idx.idToNode[docID] = nodeID
 	}
 	idx.store.growTo(total)
 	return nil

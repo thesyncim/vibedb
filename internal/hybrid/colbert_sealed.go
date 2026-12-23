@@ -21,7 +21,7 @@ type SealedColBERTAdapter struct {
 	inited         bool
 	count          uint32
 	identityExtIDs bool
-	idToOrd        map[uint64]uint32
+	idToOrd        *u64ToU32Table
 }
 
 var _ ColBERTReranker = (*SealedColBERTAdapter)(nil)
@@ -53,12 +53,12 @@ func (a *SealedColBERTAdapter) ensureInit() bool {
 			a.identityExtIDs = identity
 			if !identity {
 				hasDel := len(deleted) > 0
-				m := make(map[uint64]uint32, len(extIDs))
+				m := newU64ToU32Table(len(extIDs))
 				for i, id := range extIDs {
 					if hasDel && bitsetHas(deleted, i) {
 						continue
 					}
-					m[id] = uint32(i)
+					m.set(id, uint32(i))
 				}
 				a.idToOrd = m
 			}
@@ -124,7 +124,7 @@ func (a *SealedColBERTAdapter) ResolveOrdinal(docID uint64) (uint32, bool) {
 		ord = uint32(docID)
 	} else {
 		var ok bool
-		ord, ok = a.idToOrd[docID]
+		ord, ok = a.idToOrd.get(docID)
 		if !ok {
 			return 0, false
 		}
@@ -151,7 +151,7 @@ func (a *SealedColBERTAdapter) appendResolvedOrdinals(dst []uint32, candidateDoc
 		return dst
 	}
 	for _, id := range candidateDocIDs {
-		ord, ok := a.idToOrd[id]
+		ord, ok := a.idToOrd.get(id)
 		if !ok {
 			continue
 		}
