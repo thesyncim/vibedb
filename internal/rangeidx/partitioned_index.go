@@ -53,7 +53,7 @@ type partOverflow struct {
 	uppers      []int32
 	docIDs      []uint64
 	emptyDocIDs []uint64
-	docSet      map[uint64]struct{} // lazily populated only if partition exceeds partDocSetThreshold entries
+	docSet      u64Set // lazily populated only if partition exceeds partDocSetThreshold entries
 }
 
 // PartitionedRangeIndex is a zero-allocation, SIMD-accelerated partitioned
@@ -955,12 +955,12 @@ func (idx *PartitionedRangeIndex) ensureOverflowLocked(pid int) *partOverflow {
 		copy(ov.emptyDocIDs, idx.arenaEmptyDocIDs[p.emptyOff:eEnd])
 	}
 	if int(cnt+p.emptyCount) > partDocSetThreshold {
-		ov.docSet = make(map[uint64]struct{}, int(cnt+p.emptyCount))
+		ov.docSet = newU64Set(int(cnt + p.emptyCount))
 		for _, id := range ov.docIDs {
-			ov.docSet[id] = struct{}{}
+			ov.docSet.add(id)
 		}
 		for _, id := range ov.emptyDocIDs {
-			ov.docSet[id] = struct{}{}
+			ov.docSet.add(id)
 		}
 	}
 
@@ -975,9 +975,8 @@ func (idx *PartitionedRangeIndex) ensureOverflowLocked(pid int) *partOverflow {
 func (idx *PartitionedRangeIndex) partContainsDocLocked(p *partMeta, docID uint64) bool {
 	if p.flags&partFlagOverflow != 0 {
 		ov := &idx.overflow[p.overflowIdx]
-		if ov.docSet != nil {
-			_, ok := ov.docSet[docID]
-			return ok
+		if ov.docSet.active() {
+			return ov.docSet.has(docID)
 		}
 	}
 	_, _, docIDs, emptyDocIDs := idx.partSlicesLocked(p)
@@ -1100,17 +1099,17 @@ func (idx *PartitionedRangeIndex) insertIntoPartitionLocked(pid int, docID uint6
 }
 
 func (idx *PartitionedRangeIndex) trackDocSetInsert(ov *partOverflow, docID uint64) {
-	if ov.docSet != nil {
-		ov.docSet[docID] = struct{}{}
+	if ov.docSet.active() {
+		ov.docSet.add(docID)
 		return
 	}
 	if len(ov.docIDs)+len(ov.emptyDocIDs) > partDocSetThreshold {
-		ov.docSet = make(map[uint64]struct{}, len(ov.docIDs)+len(ov.emptyDocIDs))
+		ov.docSet = newU64Set(len(ov.docIDs) + len(ov.emptyDocIDs))
 		for _, id := range ov.docIDs {
-			ov.docSet[id] = struct{}{}
+			ov.docSet.add(id)
 		}
 		for _, id := range ov.emptyDocIDs {
-			ov.docSet[id] = struct{}{}
+			ov.docSet.add(id)
 		}
 	}
 }
@@ -1156,8 +1155,8 @@ func (idx *PartitionedRangeIndex) deleteFromPartitionLocked(pid int, docID uint6
 			}
 			p.count = uint32(len(ov.lowers))
 			idx.totalRows--
-			if ov.docSet != nil {
-				delete(ov.docSet, docID)
+			if ov.docSet.active() {
+				ov.docSet.del(docID)
 			}
 			idx.syncSlotLocked(pid)
 			return true
@@ -1175,8 +1174,8 @@ func (idx *PartitionedRangeIndex) deleteFromPartitionLocked(pid int, docID uint6
 			}
 			idx.totalRows--
 			idx.totalEmpty--
-			if ov.docSet != nil {
-				delete(ov.docSet, docID)
+			if ov.docSet.active() {
+				ov.docSet.del(docID)
 			}
 			idx.syncSlotLocked(pid)
 			return true

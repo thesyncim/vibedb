@@ -43,10 +43,10 @@ type NodeCheckpointCoordinator struct {
 	release        sync.Once
 	maintenanceErr error
 	hold           atomic.Pointer[NodeCheckpointHold]
-	// stragglerMu guards urgentStragglers: log keys pinning an old sealed
-	// segment while newer dead segments are trapped behind it.
-	stragglerMu      sync.RWMutex
-	urgentStragglers map[uint64]struct{}
+	// urgentStraggler0/1 hold up to two log keys pinning an old sealed segment
+	// while newer dead segments are trapped behind it (lock-free, pointer-free).
+	urgentStraggler0 atomic.Uint64
+	urgentStraggler1 atomic.Uint64
 }
 
 // NodeCheckpointHold reports whether a captured application checkpoint of
@@ -235,19 +235,16 @@ func (c *NodeCheckpointCoordinator) refreshUrgentStragglers() {
 		return
 	}
 	pins, blockedDead := c.sequencer.OldestSealedStragglers(2)
-	c.stragglerMu.Lock()
-	defer c.stragglerMu.Unlock()
 	if blockedDead == 0 || len(pins) == 0 {
-		clear(c.urgentStragglers)
+		c.urgentStraggler0.Store(0)
+		c.urgentStraggler1.Store(0)
 		return
 	}
-	if c.urgentStragglers == nil {
-		c.urgentStragglers = make(map[uint64]struct{}, len(pins))
+	c.urgentStraggler0.Store(pins[0].GroupID)
+	if len(pins) > 1 {
+		c.urgentStraggler1.Store(pins[1].GroupID)
 	} else {
-		clear(c.urgentStragglers)
-	}
-	for _, pin := range pins {
-		c.urgentStragglers[pin.GroupID] = struct{}{}
+		c.urgentStraggler1.Store(0)
 	}
 }
 
@@ -255,28 +252,21 @@ func (c *NodeCheckpointCoordinator) clearUrgentStragglers() {
 	if c == nil {
 		return
 	}
-	c.stragglerMu.Lock()
-	clear(c.urgentStragglers)
-	c.stragglerMu.Unlock()
+	c.urgentStraggler0.Store(0)
+	c.urgentStraggler1.Store(0)
 }
 
 func (c *NodeCheckpointCoordinator) consumeStragglerUrgent(logKey uint64) bool {
 	if c == nil || logKey == 0 {
 		return false
 	}
-	c.stragglerMu.RLock()
-	_, urgent := c.urgentStragglers[logKey]
-	c.stragglerMu.RUnlock()
-	if !urgent {
-		return false
+	if c.urgentStraggler0.Load() == logKey && c.urgentStraggler0.CompareAndSwap(logKey, 0) {
+		return true
 	}
-	c.stragglerMu.Lock()
-	_, urgent = c.urgentStragglers[logKey]
-	if urgent {
-		delete(c.urgentStragglers, logKey)
+	if c.urgentStraggler1.Load() == logKey && c.urgentStraggler1.CompareAndSwap(logKey, 0) {
+		return true
 	}
-	c.stragglerMu.Unlock()
-	return urgent
+	return false
 }
 
 // MaintenanceError returns the first non-deferred error observed by the

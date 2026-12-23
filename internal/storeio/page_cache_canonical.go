@@ -73,7 +73,7 @@ func (c *PageCache) ReplaceCanonicalDirty(
 	frame := c.frameAt(index)
 	frame.lock.Lock()
 	defer frame.lock.Unlock()
-	if frame.state.Load() != uint32(pageCacheReady) || frame.dirty != 0 || frame.pins.Load() != 0 {
+	if frame.state.Load() != uint32(pageCacheReady) || frame.dirty != 0 || c.framePinned(index, frame) {
 		return ErrCanonicalPageBusy
 	}
 	// Lock-free pins announce before validating, so a reader can validate
@@ -83,7 +83,7 @@ func (c *PageCache) ReplaceCanonicalDirty(
 	// announcement (they abort on the exclusive state, or finish a bounded
 	// read), and key/dirty cannot move under c.mu plus the frame lock.
 	frame.state.Store(pageCacheExclusive)
-	if !drainFramePins(frame) || frame.pins.Load() != 0 {
+	if !c.drainFramePins(index, frame) || c.framePinned(index, frame) {
 		frame.state.Store(pageCacheReady)
 		return ErrCanonicalPageBusy
 	}
@@ -153,13 +153,13 @@ func (c *PageCache) RestoreCanonicalDirty(
 	frame := c.frameAt(index)
 	frame.lock.Lock()
 	defer frame.lock.Unlock()
-	if frame.state.Load() != uint32(pageCacheReady) || frame.dirty != dirtyGeneration || frame.pins.Load() != 0 {
+	if frame.state.Load() != uint32(pageCacheReady) || frame.dirty != dirtyGeneration || c.framePinned(index, frame) {
 		return ErrCanonicalPageChanged
 	}
 	// Same lock-free exclusion as the replace path: new validators must see
 	// the exclusive state before this rollback copy becomes visible.
 	frame.state.Store(pageCacheExclusive)
-	if !drainFramePins(frame) || frame.pins.Load() != 0 {
+	if !c.drainFramePins(index, frame) || c.framePinned(index, frame) {
 		frame.state.Store(pageCacheReady)
 		return ErrCanonicalPageChanged
 	}

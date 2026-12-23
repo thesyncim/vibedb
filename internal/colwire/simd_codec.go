@@ -374,8 +374,78 @@ func bitpackEncodeU64Scalar(out []byte, vals []uint64, bw uint8) bool {
 	return true
 }
 
+func countSetBits(bitmap []byte) int {
+	total := 0
+	i := 0
+	for len(bitmap)-i >= 8 {
+		total += bits.OnesCount64(binary.LittleEndian.Uint64(bitmap[i:]))
+		i += 8
+	}
+	for ; i < len(bitmap); i++ {
+		total += bits.OnesCount8(bitmap[i])
+	}
+	return total
+}
+
 func bitpackDecodeU64Scalar(dst []uint64, src []byte, bw uint8) {
 	switch bw {
+	case 1:
+		n := len(dst)
+		full := n >> 3
+		for bi := range full {
+			b := src[bi]
+			j := bi << 3
+			d := dst[j : j+8 : j+8]
+			d[0] = uint64(b & 1)
+			d[1] = uint64((b >> 1) & 1)
+			d[2] = uint64((b >> 2) & 1)
+			d[3] = uint64((b >> 3) & 1)
+			d[4] = uint64((b >> 4) & 1)
+			d[5] = uint64((b >> 5) & 1)
+			d[6] = uint64((b >> 6) & 1)
+			d[7] = uint64((b >> 7) & 1)
+		}
+		if rem := n & 7; rem != 0 {
+			b := src[full]
+			j := full << 3
+			for k := range rem {
+				dst[j+k] = uint64((b >> uint(k)) & 1)
+			}
+		}
+		return
+	case 2:
+		n := len(dst)
+		full := n >> 2
+		for bi := range full {
+			b := src[bi]
+			j := bi << 2
+			d := dst[j : j+4 : j+4]
+			d[0] = uint64(b & 3)
+			d[1] = uint64((b >> 2) & 3)
+			d[2] = uint64((b >> 4) & 3)
+			d[3] = uint64((b >> 6) & 3)
+		}
+		if rem := n & 3; rem != 0 {
+			b := src[full]
+			j := full << 2
+			for k := range rem {
+				dst[j+k] = uint64((b >> uint(k*2)) & 3)
+			}
+		}
+		return
+	case 4:
+		n := len(dst)
+		full := n >> 1
+		for bi := range full {
+			b := src[bi]
+			j := bi << 1
+			dst[j] = uint64(b & 0x0f)
+			dst[j+1] = uint64(b >> 4)
+		}
+		if n&1 != 0 {
+			dst[n-1] = uint64(src[full] & 0x0f)
+		}
+		return
 	case 8:
 		for i := range dst {
 			dst[i] = uint64(src[i])

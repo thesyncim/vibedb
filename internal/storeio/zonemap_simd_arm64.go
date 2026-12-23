@@ -30,7 +30,12 @@ func filterLeafZonesIntRangeNEON(mins, maxs []int64, lo, hi int64, out []uint32)
 		}
 		i += 2
 	}
-	return filterLeafZonesIntRangeScalar(mins[i:], maxs[i:], lo, hi, out)
+	for ; i < n; i++ {
+		if maxs[i] >= lo && mins[i] <= hi {
+			out = append(out, uint32(i))
+		}
+	}
+	return out
 }
 
 func filterLeafZonesIntEqNEON(mins, maxs []int64, blooms []uint64, target int64, mask uint64, out []uint32) []uint32 {
@@ -57,5 +62,10 @@ func filterLeafZonesIntEqNEON(mins, maxs []int64, blooms []uint64, target int64,
 		}
 		i += 2
 	}
-	return filterLeafZonesIntEqScalar(mins[i:], maxs[i:], blooms[i:], target, mask, out)
+	for ; i < n; i++ {
+		if mins[i] <= target && maxs[i] >= target && blooms[i]&mask == mask {
+			out = append(out, uint32(i))
+		}
+	}
+	return out
 }

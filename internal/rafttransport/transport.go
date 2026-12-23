@@ -203,14 +203,28 @@ func (cache *boundedFrameBufferCache) tryPopCached(
 		start := hint & (frameCacheShards - 1)
 		shard := &cache.shards[start]
 		if shard.freeCount.Load() > 0 {
-			shard.mu.Lock()
-			buffer := cache.popFromShard(shard, class, framed)
-			shard.mu.Unlock()
-			if buffer != nil {
-				return buffer
+			if shard.mu.TryLock() {
+				buffer := cache.popFromShard(shard, class, framed)
+				shard.mu.Unlock()
+				if buffer != nil {
+					return buffer
+				}
 			}
 		}
 		for offset := 1; offset < frameCacheShards; offset++ {
+			s := &cache.shards[(start+offset)&(frameCacheShards-1)]
+			if s.freeCount.Load() <= 0 {
+				continue
+			}
+			if s.mu.TryLock() {
+				buffer := cache.popFromShard(s, class, framed)
+				s.mu.Unlock()
+				if buffer != nil {
+					return buffer
+				}
+			}
+		}
+		for offset := 0; offset < frameCacheShards; offset++ {
 			s := &cache.shards[(start+offset)&(frameCacheShards-1)]
 			if s.freeCount.Load() <= 0 {
 				continue
@@ -584,6 +598,7 @@ type OrdinaryTransport struct {
 	// peers and byNode are mutated only under mu. Hot-path lookups read the
 	// immutable COW map published in byNodeSnap without acquiring mu.
 	peers      []*ordinaryPeer
+	peersSnap  atomic.Pointer[[]*ordinaryPeer]
 	byNode     map[NodeID]*ordinaryPeer
 	byNodeSnap atomic.Pointer[map[NodeID]*ordinaryPeer]
 	workerWG   sync.WaitGroup
@@ -593,9 +608,8 @@ type OrdinaryTransport struct {
 	mu            sync.Mutex
 	workersClosed bool
 	// epoch anchors PingIdlePeers' times on the monotonic clock of the pulse
-	// that calls it. pingScratch is reused under mu by PingIdlePeers.
-	epoch       time.Time
-	pingScratch []*ordinaryPeer
+	// that calls it.
+	epoch time.Time
 	// enforceGlobalBytes is a monotonic latch enabled only when the sum of
 	// configured per-peer byte limits exceeds queueLimits.GlobalBytes. While
 	// false, per-peer limits mathematically bound global frames and bytes, so
@@ -664,6 +678,9 @@ func (transport *OrdinaryTransport) publishByNodeLocked() {
 	for k, v := range transport.byNode {
 		snap[k] = v
 	}
+	peers := make([]*ordinaryPeer, len(transport.peers))
+	copy(peers, transport.peers)
+	transport.peersSnap.Store(&peers)
 	transport.byNodeSnap.Store(&snap)
 }
 
@@ -1184,7 +1201,9 @@ func (transport *OrdinaryTransport) Send(outbound raftmember.OutboundMessage) er
 	if err != nil {
 		return outboundFailure(outbound, err)
 	}
-	storage, err := transport.frames.getFramedShard(plan.frameSize, int(peer.cacheShard))
+	storage, err := transport.frames.getFramedShard(
+		plan.frameSize, int(peer.cacheShard^outbound.Group.GroupID[len(outbound.Group.GroupID)-1]),
+	)
 	if err != nil {
 		transport.unwindReservation(peer, ownedSize)
 		if !errors.Is(err, ErrTransportClosed) && !errors.Is(err, ErrBackpressure) {
@@ -1346,19 +1365,17 @@ func (transport *OrdinaryTransport) PingIdlePeers(now time.Time, bootIncarnation
 		context.Cause(transport.ctx) != nil || bootIncarnation == 0 || idle <= 0 {
 		return 0
 	}
-	transport.mu.Lock()
-	peers := transport.pingScratch[:0]
-	for _, peer := range transport.peers {
-		if peer != nil {
-			peers = append(peers, peer)
-		}
+	snap := transport.peersSnap.Load()
+	if snap == nil {
+		return 0
 	}
-	clear(peers[len(peers):cap(peers)])
-	transport.pingScratch = peers
-	transport.mu.Unlock()
+	peers := *snap
 	at := transport.sinceEpoch(now)
 	sent := 0
 	for _, peer := range peers {
+		if peer == nil {
+			continue
+		}
 		if frames := peer.sentFrames.Load(); frames != peer.pingFrames {
 			peer.pingFrames, peer.pingActive = frames, at
 		}

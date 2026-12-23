@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -34,19 +35,46 @@ func cloneViewInfo(v driver.ViewInfo) driver.ViewInfo {
 	}
 }
 
+type distributedViewSnap struct {
+	views      map[string]driver.ViewInfo
+	generation uint64
+}
+
 type distributedViewRegistry struct {
 	mu         sync.RWMutex
 	matviewMu  sync.Mutex
+	snap       atomic.Pointer[distributedViewSnap]
 	views      map[string]driver.ViewInfo
 	store      DistributedViewStore
 	generation uint64
 }
 
 func newDistributedViewRegistry(store DistributedViewStore) *distributedViewRegistry {
-	return &distributedViewRegistry{
+	r := &distributedViewRegistry{
 		views: make(map[string]driver.ViewInfo),
 		store: store,
 	}
+	// Publish an initial empty snapshot when backed by a catalog store so
+	// steady-state reads stay wait-free from query #1. Tests passing a nil
+	// store mutate r.views directly and fall back to r.mu.RLock.
+	if store != nil {
+		r.publishSnapLocked()
+	}
+	return r
+}
+
+func (r *distributedViewRegistry) publishSnapLocked() {
+	var clone map[string]driver.ViewInfo
+	if len(r.views) > 0 {
+		clone = make(map[string]driver.ViewInfo, len(r.views))
+		for k, v := range r.views {
+			clone[k] = cloneViewInfo(v)
+		}
+	}
+	r.snap.Store(&distributedViewSnap{
+		views:      clone,
+		generation: r.generation,
+	})
 }
 
 func (b *PostgreSQLBackend) viewRegistry() *distributedViewRegistry {
@@ -60,24 +88,22 @@ func (r *distributedViewRegistry) currentGeneration() uint64 {
 	if r == nil {
 		return 0
 	}
+	if snap := r.snap.Load(); snap != nil {
+		return snap.generation
+	}
 	r.mu.RLock()
 	gen := r.generation
 	r.mu.RUnlock()
 	return gen
 }
 
-func (r *distributedViewRegistry) list() []driver.ViewInfo {
-	if r == nil {
+func listViewsFromMap(views map[string]driver.ViewInfo, materialized bool) []driver.ViewInfo {
+	if len(views) == 0 {
 		return nil
 	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if len(r.views) == 0 {
-		return nil
-	}
-	out := make([]driver.ViewInfo, 0, len(r.views))
-	for _, info := range r.views {
-		if info.Materialized {
+	var out []driver.ViewInfo
+	for _, info := range views {
+		if info.Materialized != materialized {
 			continue
 		}
 		out = append(out, cloneViewInfo(info))
@@ -86,33 +112,42 @@ func (r *distributedViewRegistry) list() []driver.ViewInfo {
 		return strings.Compare(a.Name, b.Name)
 	})
 	return out
+}
+
+func (r *distributedViewRegistry) list() []driver.ViewInfo {
+	if r == nil {
+		return nil
+	}
+	if snap := r.snap.Load(); snap != nil {
+		return listViewsFromMap(snap.views, false)
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return listViewsFromMap(r.views, false)
 }
 
 func (r *distributedViewRegistry) listMatViews() []driver.ViewInfo {
 	if r == nil {
 		return nil
 	}
+	if snap := r.snap.Load(); snap != nil {
+		return listViewsFromMap(snap.views, true)
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if len(r.views) == 0 {
-		return nil
-	}
-	var out []driver.ViewInfo
-	for _, info := range r.views {
-		if !info.Materialized {
-			continue
-		}
-		out = append(out, cloneViewInfo(info))
-	}
-	slices.SortFunc(out, func(a, b driver.ViewInfo) int {
-		return strings.Compare(a.Name, b.Name)
-	})
-	return out
+	return listViewsFromMap(r.views, true)
 }
 
 func (r *distributedViewRegistry) lookupRelation(name string) (driver.ViewInfo, bool) {
 	if r == nil || name == "" {
 		return driver.ViewInfo{}, false
+	}
+	if snap := r.snap.Load(); snap != nil {
+		info, ok := snap.views[name]
+		if !ok {
+			return driver.ViewInfo{}, false
+		}
+		return cloneViewInfo(info), true
 	}
 	r.mu.RLock()
 	info, ok := r.views[name]
@@ -126,6 +161,10 @@ func (r *distributedViewRegistry) lookupRelation(name string) (driver.ViewInfo, 
 func (r *distributedViewRegistry) hasRelation(name string) bool {
 	if r == nil || name == "" {
 		return false
+	}
+	if snap := r.snap.Load(); snap != nil {
+		_, ok := snap.views[name]
+		return ok
 	}
 	r.mu.RLock()
 	_, ok := r.views[name]
@@ -147,12 +186,17 @@ func (r *distributedViewRegistry) snapshotLocked() []driver.ViewInfo {
 // saveLocked publishes the registry's views and starts a new generation.
 func (r *distributedViewRegistry) saveLocked(ctx context.Context) error {
 	if r.store == nil {
+		r.snap.Store(nil)
 		return errViewsNeedCatalog
 	}
 	if err := r.store.Save(ctx, r.snapshotLocked()); err != nil {
+		// Invalidate the RCU snapshot so any caller rolling back r.views or
+		// bumping r.generation directly under r.mu is never shadowed by stale data.
+		r.snap.Store(nil)
 		return err
 	}
 	r.generation++
+	r.publishSnapLocked()
 	return nil
 }
 
@@ -357,6 +401,9 @@ func (r *distributedViewRegistry) firstDependentView(target string) (string, boo
 	if r == nil {
 		return "", false
 	}
+	if snap := r.snap.Load(); snap != nil {
+		return firstDependentViewInMap(snap.views, target)
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return firstDependentViewInMap(r.views, target)
@@ -365,6 +412,10 @@ func (r *distributedViewRegistry) firstDependentView(target string) (string, boo
 func (r *distributedViewRegistry) firstDependentMatView(target string) string {
 	if r == nil {
 		return ""
+	}
+	if snap := r.snap.Load(); snap != nil {
+		_, mat := dependentOrdinaryViewsInMap(snap.views, target)
+		return mat
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -411,11 +462,15 @@ func (r *distributedViewRegistry) applyCatalog(set map[string]driver.ViewInfo, d
 		delete(r.views, name)
 	}
 	r.generation++
+	r.publishSnapLocked()
 }
 
 func (r *distributedViewRegistry) hasAny() bool {
 	if r == nil {
 		return false
+	}
+	if snap := r.snap.Load(); snap != nil {
+		return len(snap.views) > 0
 	}
 	r.mu.RLock()
 	n := len(r.views)
@@ -428,6 +483,9 @@ func (r *distributedViewRegistry) hasAny() bool {
 func (r *distributedViewRegistry) expandViews(tree *sqlast.SelectStmt) (string, bool, error) {
 	if r == nil {
 		return "", false, nil
+	}
+	if snap := r.snap.Load(); snap != nil {
+		return viewReader{views: snap.views}.expand(tree)
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -472,6 +530,18 @@ func (v viewReader) expand(tree *sqlast.SelectStmt) (string, bool, error) {
 
 // checkViews reports the error that reading a view tree names would meet.
 func (r *distributedViewRegistry) checkViews(tree *sqlast.SelectStmt) (err error) {
+	if snap := r.snap.Load(); snap != nil {
+		if len(snap.views) == 0 {
+			return nil
+		}
+		v := viewReader{views: snap.views}
+		sqlast.AnyTable(tree, func(ref *sqlast.TableRef) bool {
+			read := &sqlast.SelectStmt{From: []sqlast.TableRef{*ref}}
+			_, err = query.ExpandSQLViews("", read, v, query.SQLViewExpansionOptions{Merge: true})
+			return err != nil
+		})
+		return err
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if len(r.views) == 0 {

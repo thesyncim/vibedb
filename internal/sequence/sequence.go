@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 )
 
 // Store keeps the position of sequences. A reservation is stored before any
@@ -22,11 +23,28 @@ type Store interface {
 // gateway moved the sequence.
 const maxRebases = 64
 
+// fastBatch is an immutable run of guaranteed in-bounds sequence values
+// drained lock-free via a single atomic fetch-and-add on left (no in-flight
+// counter or spin-wait needed). Slow paths revoke it with fast.Swap(nil) and
+// left.Swap(0).
+type fastBatch struct {
+	left  atomic.Int64
+	base  int64
+	total int64
+	inc   int64
+	id    uint64
+	epoch uint64
+}
+
 // Sequence hands out the values of one sequence to all sessions of a
 // process. Concurrent draws that need a store write share one.
 type Sequence struct {
 	name  string
 	store Store
+
+	fast          atomic.Pointer[fastBatch]
+	idAtomic      atomic.Uint64
+	droppedAtomic atomic.Bool
 
 	mu     sync.Mutex
 	stored State // as the store has it: values up to stored.Last are reserved
@@ -58,19 +76,118 @@ type waiter struct {
 	wake  chan struct{}
 }
 
+// maxFastMemoryRun bounds one lock-free batch armed for an in-memory sequence.
+const maxFastMemoryRun = 1 << 30
+
 // New returns the sequence name at state. store may be nil.
 func New(name string, state State, store Store) *Sequence {
-	return &Sequence{name: name, store: store, stored: state, last: state.Last, called: state.Called}
+	q := &Sequence{name: name, store: store, stored: state, last: state.Last, called: state.Called}
+	q.idAtomic.Store(state.ID)
+	q.armFastLocked()
+	return q
 }
 
 func (q *Sequence) Name() string { return q.name }
 
 // ID returns the sequence's identity, and false once it is dropped.
 func (q *Sequence) ID() (uint64, bool) {
-	q.mu.Lock()
-	id, live := q.stored.ID, !q.dropped
-	q.mu.Unlock()
-	return id, live
+	if q.droppedAtomic.Load() {
+		return q.idAtomic.Load(), false
+	}
+	id := q.idAtomic.Load()
+	if q.droppedAtomic.Load() {
+		return id, false
+	}
+	return id, true
+}
+
+// armFastLocked publishes a lock-free batch of guaranteed in-bounds values.
+// Caller holds mu.
+func (q *Sequence) armFastLocked() {
+	if q.fast.Load() != nil || q.busy || q.dropped || q.stored.Increment == 0 {
+		return
+	}
+	var base, n int64
+	if q.store == nil {
+		s := q.position()
+		var err error
+		base, err = s.next(q.name)
+		if err != nil {
+			return
+		}
+		n = s.run(base, maxFastMemoryRun)
+	} else {
+		if q.left <= 0 {
+			return
+		}
+		base = q.last
+		if q.called {
+			base += q.stored.Increment
+		}
+		n = q.left
+	}
+	if n <= 0 {
+		return
+	}
+	b := &fastBatch{
+		base:  base,
+		total: n,
+		inc:   q.stored.Increment,
+		id:    q.stored.ID,
+		epoch: q.epoch,
+	}
+	b.left.Store(n)
+	q.fast.Store(b)
+}
+
+// disarmFastLocked revokes the lock-free batch and folds all claimed values
+// back into last/called/left. Caller holds mu.
+func (q *Sequence) disarmFastLocked() {
+	b := q.fast.Swap(nil)
+	if b == nil {
+		return
+	}
+	rem := max(b.left.Swap(0), 0)
+	claimed := b.total - rem
+	if claimed > 0 {
+		q.last = b.base + (claimed-1)*b.inc
+		q.called = true
+	}
+	if q.store != nil {
+		q.left = rem
+	}
+}
+
+// tryDrawFast serves w without acquiring mu when an in-bounds lock-free batch
+// is armed. Single-value draws use one wait-free atomic fetch-and-add.
+func (q *Sequence) tryDrawFast(w *waiter) bool {
+	b := q.fast.Load()
+	if b == nil || b.left.Load() <= 0 {
+		return false
+	}
+	if w.want == 1 {
+		after := b.left.Add(-1)
+		if after < 0 {
+			return false
+		}
+		idx := b.total - (after + 1)
+		w.id, w.epoch, w.inc = b.id, b.epoch, b.inc
+		w.first, w.n, w.err = b.base+idx*b.inc, 1, nil
+		return true
+	}
+	for {
+		left := b.left.Load()
+		if left <= 0 {
+			return false
+		}
+		take := min(w.want, left)
+		if b.left.CompareAndSwap(left, left-take) {
+			idx := b.total - left
+			w.id, w.epoch, w.inc = b.id, b.epoch, b.inc
+			w.first, w.n, w.err = b.base+idx*b.inc, take, nil
+			return true
+		}
+	}
 }
 
 // Is reports whether q is the sequence with identity id.
@@ -82,6 +199,9 @@ func (q *Sequence) Is(id uint64) bool {
 // Next hands out one value outside any session.
 func (q *Sequence) Next() (int64, error) {
 	ready := waiter{want: 1}
+	if q.tryDrawFast(&ready) {
+		return ready.first, nil
+	}
 	if q.drawReady(&ready) {
 		return ready.first, ready.err
 	}
@@ -93,10 +213,15 @@ func (q *Sequence) Next() (int64, error) {
 // drawReady is draw for values that need no store write. It reports false
 // if there are none.
 func (q *Sequence) drawReady(w *waiter) bool {
+	if q.tryDrawFast(w) {
+		return true
+	}
 	q.mu.Lock()
+	q.disarmFastLocked()
 	ready := !q.busy && !q.dropped && (q.left > 0 || q.store == nil)
 	if ready {
 		q.take(w)
+		q.armFastLocked()
 	}
 	q.mu.Unlock()
 	return ready
@@ -106,9 +231,14 @@ func (q *Sequence) drawReady(w *waiter) bool {
 // after it, w.n in all.
 func (q *Sequence) draw(w *waiter) {
 	w.err = nil
+	if w.want > 0 && q.tryDrawFast(w) {
+		return
+	}
 	q.mu.Lock()
+	q.disarmFastLocked()
 	if !q.busy && !q.dropped && (q.left > 0 || q.store == nil) {
 		q.take(w)
+		q.armFastLocked()
 		q.mu.Unlock()
 		return
 	}
@@ -151,6 +281,7 @@ func (q *Sequence) take(w *waiter) {
 // returns false when w's draw was served meanwhile. mu is held on entry and
 // when it returns true.
 func (q *Sequence) enter(w *waiter) bool {
+	q.disarmFastLocked()
 	w.next, w.lead = nil, false
 	if q.busy {
 		if w.wake == nil {
@@ -231,6 +362,7 @@ func (q *Sequence) reserve() {
 		}
 	}
 	q.leave()
+	q.armFastLocked()
 	q.mu.Unlock()
 }
 
@@ -273,9 +405,11 @@ func (q *Sequence) swap(ctx context.Context, next State) (bool, error) {
 	}
 	if !applied && !found {
 		q.dropped = true
+		q.droppedAtomic.Store(true)
 		return false, nil
 	}
 	q.stored = stored
+	q.idAtomic.Store(stored.ID)
 	if !applied {
 		q.moved()
 	}
@@ -295,6 +429,7 @@ func (q *Sequence) notFound() error { return fmt.Errorf("%w: %q", ErrNotFound, q
 // otherwise they stay a gap.
 func (q *Sequence) giveBack(epoch uint64, value, n, inc int64) {
 	q.mu.Lock()
+	q.disarmFastLocked()
 	if !q.busy && q.epoch == epoch && q.last == value+n*inc {
 		q.last = value
 		if q.store != nil && max(q.stored.Cache, q.store.Ahead()) > 1 {
@@ -304,6 +439,7 @@ func (q *Sequence) giveBack(epoch uint64, value, n, inc int64) {
 		// gateways order their values after the reservation. The next write
 		// moves the position back, unless one of them moved it on.
 	}
+	q.armFastLocked()
 	q.mu.Unlock()
 }
 
@@ -321,6 +457,7 @@ func (q *Sequence) Lock() {
 func (q *Sequence) Unlock() {
 	q.mu.Lock()
 	q.leave()
+	q.armFastLocked()
 	q.mu.Unlock()
 }
 
@@ -328,15 +465,20 @@ func (q *Sequence) Unlock() {
 // out.
 func (q *Sequence) Position() State {
 	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.position()
+	q.disarmFastLocked()
+	pos := q.position()
+	q.armFastLocked()
+	q.mu.Unlock()
+	return pos
 }
 
 // Reset makes state, which the caller has stored, the sequence's state.
 // The caller holds Lock.
 func (q *Sequence) Reset(state State) {
 	q.mu.Lock()
+	q.disarmFastLocked()
 	q.stored = state
+	q.idAtomic.Store(state.ID)
 	q.moved()
 	q.mu.Unlock()
 }
@@ -347,16 +489,20 @@ func (q *Sequence) Observe(state State) {
 	q.mu.Lock()
 	if state != q.stored {
 		q.stored = state
+		q.idAtomic.Store(state.ID)
 		q.moved()
 	}
 	q.leave()
+	q.armFastLocked()
 	q.mu.Unlock()
 }
 
 // Drop makes every later use fail with ErrNotFound. The caller holds Lock.
 func (q *Sequence) Drop() {
 	q.mu.Lock()
+	q.disarmFastLocked()
 	q.dropped, q.left = true, 0
+	q.droppedAtomic.Store(true)
 	q.mu.Unlock()
 }
 
@@ -368,6 +514,7 @@ func (q *Sequence) Change(ctx context.Context, change func(State) (State, error)
 	q.enter(&w)
 	defer func() {
 		q.leave()
+		q.armFastLocked()
 		q.mu.Unlock()
 	}()
 	for range maxRebases {
@@ -380,6 +527,7 @@ func (q *Sequence) Change(ctx context.Context, change func(State) (State, error)
 		}
 		if q.store == nil {
 			q.stored = next
+			q.idAtomic.Store(next.ID)
 			q.moved()
 			return nil
 		}

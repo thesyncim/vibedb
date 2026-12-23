@@ -179,7 +179,7 @@ func (d *primaryCurrentScanOverlayCapture) head(
 }
 
 type primaryCurrentScanPin struct {
-	epoch  storeio.ReadEpoch
+	epoch  primaryRCUEpoch
 	lease  storeio.GenerationLease
 	direct bool
 }
@@ -195,6 +195,23 @@ func (p *primaryCurrentScanPin) release() {
 func (c *Table) capturePrimaryCurrentScan(
 	captured *primaryCurrentScanOverlayCapture,
 ) (fileLogicalView, primaryCurrentScanPin, bool, error) {
+	if !c.rcuEpochs.Diverted() && !c.primaryPendingParentsNonEmpty.Load() {
+		if view, epoch, ok := c.enterReadEpoch(); ok {
+			if !c.rcuEpochs.Diverted() && !c.primaryPendingParentsNonEmpty.Load() &&
+				view.state.root.PrimaryRoot != (storeio.PageRef{}) {
+				if err := captured.capture(
+					c.primaryUnifiedOverlay,
+					view.state.root.PrimaryRoot.Generation,
+					view.generation,
+				); err == nil {
+					return view, primaryCurrentScanPin{
+						epoch: epoch, direct: true,
+					}, true, nil
+				}
+			}
+			epoch.Exit()
+		}
+	}
 	c.writer.RLock()
 	defer c.writer.RUnlock()
 	if c.closed {
