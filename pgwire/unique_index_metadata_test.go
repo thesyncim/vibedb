@@ -129,8 +129,9 @@ func TestJDBCUniqueSecondaryIndexMetadata(t *testing.T) {
 	}
 
 	seenAll, seenUniqueOnly := false, false
-	for i := range discoveryShapes {
-		shape := &discoveryShapes[i]
+	shapes := loadDiscoveryShapes()
+	for i := range shapes {
+		shape := &shapes[i]
 		if shape.Name != "JDBC indexes" {
 			continue
 		}
