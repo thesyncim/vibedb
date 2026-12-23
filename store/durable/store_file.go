@@ -167,6 +167,7 @@ type Table struct {
 	autoSidecarRetired   []*SidecarBundle
 	attachedBSI          atomic.Pointer[attachedIndexSlot]
 	attachedBP128        atomic.Pointer[attachedIndexSlot]
+	attachedVRS1         atomic.Pointer[TableVRS1Index]
 	closeHooks           atomic.Pointer[[]func([16]byte)]
 	closed               bool
 	closeDone            bool
