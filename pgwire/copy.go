@@ -822,6 +822,26 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) (resultErr error) {
 		}
 	}
 
+	// Fast path: stream COPY TEXT/CSV/BINARY directly through CopyColumnarStage
+	// into sql/driver's direct typed bulk overlay writer, bypassing per-row []any
+	// boxing, SQL INSERT AST walking, savepoints, and vibejson tape validation.
+	if startedTx && chunkLimit == 0 && len(cmd.forceNull) == 0 && len(cmd.forceNotNull) == 0 {
+		if bulkSess, ok := s.sql.(interface {
+			BeginCopyBulk(context.Context, string, []string) (*sqldriver.CopyBulkWriter, bool, error)
+		}); ok {
+			if specs, specsOK := copyStageSpecsForColumns(colKinds); specsOK {
+				bulkWriter, eligible, bulkErr := bulkSess.BeginCopyBulk(ctx, cmd.table, cols)
+				if bulkErr != nil {
+					rollbackIfNeeded()
+					return asPGError(bulkErr)
+				}
+				if eligible && bulkWriter != nil {
+					return s.executeCopyFromStdinColumnar(ctx, cmd, specs, bulkWriter, &startedTx, job, rowLimit)
+				}
+			}
+		}
+	}
+
 	batchRows := defaultCopyBatchRows
 	if maxByParams := maxParameters / numCols; maxByParams < batchRows {
 		batchRows = maxByParams
@@ -1244,6 +1264,180 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) (resultErr error) {
 			return newError(sqlstateQueryCanceled, msg)
 		case msgFlush, msgSync:
 			// Ignore Flush/Sync while draining CopyIn until CopyDone/CopyFail.
+			continue
+		default:
+			rollbackIfNeeded()
+			return newError(sqlstateProtocolViolation,
+				fmt.Sprintf("unexpected message %q during COPY FROM STDIN", tag))
+		}
+	}
+}
+
+func copyStageSpecsForColumns(kinds []copyBinaryKind) ([]CopyStageColumnSpec, bool) {
+	specs := make([]CopyStageColumnSpec, len(kinds))
+	for i, k := range kinds {
+		switch k {
+		case copyBinInt2:
+			specs[i] = CopyStageColInt64(16)
+		case copyBinInt4:
+			specs[i] = CopyStageColInt64(32)
+		case copyBinInt8:
+			specs[i] = CopyStageColInt64(64)
+		case copyBinFloat4:
+			specs[i] = CopyStageColFloat32()
+		case copyBinFloat8:
+			specs[i] = CopyStageColFloat64()
+		case copyBinFloatAny:
+			specs[i] = CopyStageColFloatAny()
+		case copyBinBool:
+			specs[i] = CopyStageColBool()
+		case copyBinText:
+			specs[i] = CopyStageColText()
+		case copyBinBytea:
+			specs[i] = CopyStageColBytea()
+		case copyBinUUID:
+			specs[i] = CopyStageColUUID()
+		case copyBinDate:
+			specs[i] = CopyStageColDate()
+		case copyBinTimestamp:
+			specs[i] = CopyStageColTimestamp()
+		case copyBinTimestamptz:
+			specs[i] = CopyStageColTimestamptz()
+		default:
+			return nil, false
+		}
+	}
+	return specs, true
+}
+
+func (s *session) executeCopyFromStdinColumnar(
+	ctx context.Context,
+	cmd *copyCommand,
+	specs []CopyStageColumnSpec,
+	bulkWriter *sqldriver.CopyBulkWriter,
+	startedTx *bool,
+	job *dbjob.Job,
+	rowLimit int,
+) error {
+	defer bulkWriter.Close()
+	rollbackIfNeeded := func() {
+		if *startedTx {
+			_ = s.sql.Rollback(context.WithoutCancel(ctx))
+			*startedTx = false
+		}
+	}
+	stageFmt := CopyStageText
+	switch cmd.format {
+	case copyFormatCSV:
+		stageFmt = CopyStageCSV
+	case copyFormatBinary:
+		stageFmt = CopyStageBinary
+	}
+	batchRows := CopyStageBatchRows
+	if rowLimit > 0 && rowLimit < batchRows {
+		batchRows = rowLimit
+	}
+	stage, err := NewCopyColumnarStage(specs, CopyStageOptions{
+		Format:    stageFmt,
+		Delimiter: cmd.delimiter,
+		Quote:     cmd.quote,
+		Escape:    cmd.escape,
+		NullStr:   cmd.nullStr,
+		NullSet:   true,
+		Header:    cmd.header,
+		BatchRows: batchRows,
+	})
+	if err != nil {
+		rollbackIfNeeded()
+		return asPGError(err)
+	}
+	bulkCols := make([]sqldriver.CopyColumnBatch, len(specs))
+	var rowCount int64
+	onBatch := func(cols []CopyColumnSlab, rows int) error {
+		if s.takeCancel() {
+			return s.queryCanceledError()
+		}
+		if rowLimit > 0 && rowCount+int64(rows) > int64(rowLimit) {
+			return newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
+				"COPY FROM on this endpoint is atomic and carries at most %d rows in one transaction; "+
+					"the load was rolled back with nothing written: split it into loads of at most %d rows or SET vibedb.copy_chunk_rows = %d",
+				rowLimit, rowLimit, rowLimit))
+		}
+		if diskErr := resourceguard.CheckDiskWatermark(); diskErr != nil {
+			return asPGError(diskErr)
+		}
+		if job != nil && rowCount > 0 {
+			if e := job.Report(ctx, uint64(rowCount)); e != nil {
+				return asPGError(e)
+			}
+		}
+		for i := range cols {
+			c := &cols[i]
+			bulkCols[i] = sqldriver.CopyColumnBatch{
+				Kind:      sqldriver.CopyColumnKind(c.Kind),
+				Ints:      c.Ints,
+				Floats:    c.Floats,
+				Bools:     c.Bools,
+				Data:      c.Data,
+				Offsets:   c.Offsets,
+				Nulls:     c.Nulls,
+				NullCount: c.NullCount,
+			}
+		}
+		if err := bulkWriter.WriteBatch(bulkCols, rows); err != nil {
+			return copyLineError(err, cmd.table, stage.lineNum)
+		}
+		rowCount += int64(rows)
+		return nil
+	}
+
+	var copyErr error
+	for {
+		tag, body, readErr := s.nextMessage(maxMessageBody, s.server.opts.MessageReadTimeout, waitCopyData)
+		if readErr != nil {
+			rollbackIfNeeded()
+			return readErr
+		}
+		switch tag {
+		case msgCopyData:
+			if copyErr != nil || stage.eofSeen {
+				continue
+			}
+			if feedErr := stage.Feed(body, onBatch); feedErr != nil {
+				copyErr = copyLineError(feedErr, cmd.table, stage.lineNum)
+			}
+		case msgCopyDone:
+			if copyErr == nil {
+				if finErr := stage.Finish(onBatch); finErr != nil {
+					copyErr = copyLineError(finErr, cmd.table, stage.lineNum)
+				}
+			}
+			if copyErr == nil && job != nil {
+				if e := job.Publish(ctx, uint64(rowCount)); e != nil {
+					copyErr = asPGError(e)
+				}
+			}
+			if copyErr != nil {
+				rollbackIfNeeded()
+				return copyErr
+			}
+			if *startedTx {
+				if commitErr := s.sql.Commit(ctx); commitErr != nil {
+					*startedTx = false
+					return asPGError(commitErr)
+				}
+				*startedTx = false
+			}
+			s.w.commandCompleteCopy(rowCount)
+			return nil
+		case msgCopyFail:
+			rollbackIfNeeded()
+			msg := string(bytes.TrimRight(body, "\x00"))
+			if msg == "" {
+				msg = "COPY from stdin failed"
+			}
+			return newError(sqlstateQueryCanceled, msg)
+		case msgFlush, msgSync:
 			continue
 		default:
 			rollbackIfNeeded()
