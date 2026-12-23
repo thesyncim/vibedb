@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"hash/crc32"
+	"math/bits"
+	"slices"
 	"unicode/utf8"
 )
 
@@ -562,12 +564,33 @@ func openManifestSegment(
 		copy(p.Shard[shardPrefix:], raw[cursor+distSuffix:cursor+distSuffix+shardSuffix])
 		identityCursor += distLen + shardLen
 		cursor += distSuffix + shardSuffix
-		if !utf8.Valid(p.Distribution) || !utf8.Valid(p.Shard) ||
-			validateManifestTarget(*p) != nil ||
-			(i != 0 && (compareTargetIdentity(prior, *p) >= 0 ||
-				distPrefix != commonPrefix(prior.Distribution, p.Distribution) ||
-				shardPrefix != commonPrefix(prior.Shard, p.Shard))) {
+		sameDist := i != 0 && distSuffix == 0 && distPrefix == len(prior.Distribution)
+		if !sameDist && !utf8.Valid(p.Distribution) {
 			return ManifestPage{}, ErrCorrupt
+		}
+		if !utf8.Valid(p.Shard) || validateManifestTargetFields(*p) != nil {
+			return ManifestPage{}, ErrCorrupt
+		}
+		if i != 0 {
+			if sameDist {
+				order, sp := compareAndCommonPrefix(prior.Shard, p.Shard)
+				if order >= 0 || shardPrefix != sp {
+					return ManifestPage{}, ErrCorrupt
+				}
+			} else {
+				order, dp := compareAndCommonPrefix(prior.Distribution, p.Distribution)
+				if order > 0 || distPrefix != dp {
+					return ManifestPage{}, ErrCorrupt
+				}
+				if order == 0 {
+					shardOrder, sp := compareAndCommonPrefix(prior.Shard, p.Shard)
+					if shardOrder >= 0 || shardPrefix != sp {
+						return ManifestPage{}, ErrCorrupt
+					}
+				} else if shardPrefix != commonPrefix(prior.Shard, p.Shard) {
+					return ManifestPage{}, ErrCorrupt
+				}
+			}
 		}
 		prior = *p
 	}
@@ -602,15 +625,18 @@ func AppendManifestCoordinator(dst []byte, record ManifestCoordinatorRecord) ([]
 		return dst, ErrCorrupt
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, manifestCoordinatorHeaderBytes+4)...)
+	total := manifestCoordinatorHeaderBytes + 4
+	dst = slices.Grow(dst, total)
+	dst = dst[:start+total]
 	out := dst[start:]
 	copy(out[:4], manifestCoordinatorMagic[:])
-	out[4], out[5] = FormatVersion, byte(record.State)
+	out[4], out[5], out[6], out[7] = FormatVersion, byte(record.State), 0, 0
 	binary.LittleEndian.PutUint64(out[8:16], record.Revision)
 	binary.LittleEndian.PutUint64(out[16:24], record.CatalogGeneration)
 	binary.LittleEndian.PutUint64(out[24:32], uint64(record.RecoveryLease))
 	copy(out[32:48], record.ID[:])
 	appendManifestDescriptorTo(out[48:104], record.Manifest)
+	binary.LittleEndian.PutUint64(out[104:112], 0)
 	binary.LittleEndian.PutUint32(out[len(out)-4:], crc32.Checksum(out[:len(out)-4], castagnoli))
 	return dst, nil
 }
@@ -641,7 +667,8 @@ func appendManifestDescriptor(dst []byte, descriptor ManifestDescriptor) ([]byte
 		return dst, ErrCorrupt
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, manifestDescriptorBytes)...)
+	dst = slices.Grow(dst, manifestDescriptorBytes)
+	dst = dst[:start+manifestDescriptorBytes]
 	appendManifestDescriptorTo(dst[start:], descriptor)
 	return dst, nil
 }
@@ -650,6 +677,7 @@ func appendManifestDescriptorTo(out []byte, descriptor ManifestDescriptor) {
 	binary.LittleEndian.PutUint64(out[0:8], descriptor.TargetCount)
 	binary.LittleEndian.PutUint64(out[8:16], descriptor.EncodedBytes)
 	binary.LittleEndian.PutUint32(out[16:20], descriptor.SegmentCount)
+	binary.LittleEndian.PutUint32(out[20:24], 0)
 	copy(out[24:56], descriptor.Root[:])
 }
 
@@ -668,7 +696,16 @@ func openManifestDescriptor(src []byte) ManifestDescriptor {
 func validateManifestTarget(p TransactionTargetRef) error {
 	if len(p.Distribution) == 0 || len(p.Distribution) > MaxShardIdentityBytes ||
 		!utf8.Valid(p.Distribution) || len(p.Shard) == 0 || len(p.Shard) > MaxShardIdentityBytes ||
-		!utf8.Valid(p.Shard) || p.RoutingVersion == 0 || p.AllocationGeneration == 0 ||
+		!utf8.Valid(p.Shard) {
+		return ErrCorrupt
+	}
+	return validateManifestTargetFields(p)
+}
+
+func validateManifestTargetFields(p TransactionTargetRef) error {
+	if len(p.Distribution) == 0 || len(p.Distribution) > MaxShardIdentityBytes ||
+		len(p.Shard) == 0 || len(p.Shard) > MaxShardIdentityBytes ||
+		p.RoutingVersion == 0 || p.AllocationGeneration == 0 ||
 		p.OwnershipEpoch == 0 || !p.State.valid() || p.MutationDigest == (Digest{}) {
 		return ErrCorrupt
 	}
@@ -700,7 +737,16 @@ func commonPrefix(a, b []byte) int {
 	if len(b) < limit {
 		limit = len(b)
 	}
-	for i := 0; i < limit; i++ {
+	i := 0
+	for i+8 <= limit {
+		va := binary.LittleEndian.Uint64(a[i : i+8])
+		vb := binary.LittleEndian.Uint64(b[i : i+8])
+		if diff := va ^ vb; diff != 0 {
+			return i + bits.TrailingZeros64(diff)>>3
+		}
+		i += 8
+	}
+	for ; i < limit; i++ {
 		if a[i] != b[i] {
 			return i
 		}

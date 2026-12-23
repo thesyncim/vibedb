@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"hash/crc32"
+	"slices"
 	"unicode/utf8"
 	"unsafe"
 
@@ -281,9 +282,12 @@ func AppendReplicatedRetirementSummary(
 		return dst, ErrCorrupt
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, ReplicatedRetirementSummaryBytes)...)
+	dst = slices.Grow(dst, ReplicatedRetirementSummaryBytes)
+	dst = dst[:start+ReplicatedRetirementSummaryBytes]
 	if summary.AffectedRowsValid {
 		dst[start] = 1
+	} else {
+		dst[start] = 0
 	}
 	binary.LittleEndian.PutUint64(dst[start+1:start+9], uint64(summary.AffectedRows))
 	return dst, nil
@@ -339,6 +343,14 @@ func (s ManifestSegmentSequence) Iterator() ManifestSegmentIterator {
 }
 
 func (i *ManifestSegmentIterator) Next() bool {
+	if !i.nextRaw() {
+		return false
+	}
+	i.current.Digest = sha256.Sum256(i.current.Raw)
+	return true
+}
+
+func (i *ManifestSegmentIterator) nextRaw() bool {
 	if i.cursor == len(i.raw) {
 		i.current = ManifestSegment{}
 		return false
@@ -350,7 +362,7 @@ func (i *ManifestSegmentIterator) Next() bool {
 		Index:       binary.LittleEndian.Uint32(page[8:12]),
 		FirstTarget: binary.LittleEndian.Uint64(page[16:24]),
 		TargetCount: binary.LittleEndian.Uint32(page[12:16]),
-		Digest:      sha256.Sum256(page), Raw: page,
+		Raw:         page,
 	}
 	i.cursor += total
 	return true
@@ -523,7 +535,7 @@ func ReplicatedCoordinatorBindsTarget(
 		return false, false, ErrCorrupt
 	}
 	iterator := segments.Iterator()
-	for iterator.Next() {
+	for iterator.nextRaw() {
 		page := iterator.Segment()
 		if ordinal < page.FirstTarget ||
 			ordinal >= page.FirstTarget+uint64(page.TargetCount) {
@@ -546,13 +558,10 @@ func AppendReplicatedCommand(dst []byte, command ReplicatedCommand) ([]byte, err
 		return dst, ErrCorrupt
 	}
 	start := len(dst)
-	if total <= cap(dst)-start {
-		dst = dst[:start+total]
-		clear(dst[start:])
-	} else {
-		dst = append(dst, make([]byte, total)...)
-	}
+	dst = slices.Grow(dst, total)
+	dst = dst[:start+total]
 	out := dst[start:]
+	clear(out[:replicatedCommandHeaderBytes])
 	copy(out[:4], replicatedCommandMagic[:])
 	out[4] = FormatVersion
 	out[5] = byte(command.Role)
@@ -933,16 +942,13 @@ func validateReplicatedPayload(
 			return ErrCorrupt
 		}
 		iterator := segments.Iterator()
-		for iterator.Next() {
+		for iterator.nextRaw() {
 			page := iterator.Segment()
 			if ordinal < page.FirstTarget ||
 				ordinal >= page.FirstTarget+uint64(page.TargetCount) {
 				continue
 			}
-			matched, matchErr := manifestSegmentMatchesTargetFields(
-				page.Raw, ordinal, TransactionTargetRef{MutationDigest: mutationDigest}, false,
-			)
-			if matchErr != nil || !matched {
+			if !manifestSegmentMatchesDigestOnly(page.Raw, ordinal, mutationDigest) {
 				return ErrCorrupt
 			}
 			break
@@ -1279,7 +1285,7 @@ type manifestTargetMatch struct {
 }
 
 func openCanonicalManifestSegment(raw []byte) (manifestSegmentSummary, bool) {
-	return inspectCanonicalManifestSegment(raw, nil)
+	return inspectCanonicalManifestSegment(raw, nil, true)
 }
 
 // targetRefCoveredBy reports that the coordinator group's own serving route
@@ -1312,27 +1318,48 @@ func ManifestSegmentMatchesTarget(
 	ordinal uint64,
 	want TransactionTargetRef) (present bool, matches bool, err error) {
 	match := manifestTargetMatch{ordinal: ordinal, want: want, exact: true}
-	if _, ok := inspectCanonicalManifestSegment(raw, &match); !ok {
+	if _, ok := inspectCanonicalManifestSegment(raw, &match, false); !ok {
 		return false, false, ErrCorrupt
 	}
 	return match.found, match.matched, nil
 }
 
-func manifestSegmentMatchesTargetFields(
-	raw []byte,
-	ordinal uint64,
-	want TransactionTargetRef, exact bool,
-) (bool, error) {
-	match := manifestTargetMatch{ordinal: ordinal, want: want, exact: exact}
-	if _, ok := inspectCanonicalManifestSegment(raw, &match); !ok {
-		return false, ErrCorrupt
+// manifestSegmentMatchesDigestOnly inspects an already validated canonical VTM1
+// page to verify that ordinal carries mutationDigest without rehashing or
+// revalidating UTF-8 and CRC32C.
+func manifestSegmentMatchesDigestOnly(raw []byte, ordinal uint64, want Digest) bool {
+	if len(raw) < manifestSegmentHeaderBytes+manifestEntryFixedBytes+4 {
+		return false
 	}
-	return match.found && match.matched, nil
+	first := binary.LittleEndian.Uint64(raw[16:24])
+	count := uint64(binary.LittleEndian.Uint32(raw[12:16]))
+	if ordinal < first || ordinal >= first+count {
+		return false
+	}
+	target := int(ordinal - first)
+	cursor, end := manifestSegmentHeaderBytes, len(raw)-4
+	for i := 0; i <= target; i++ {
+		if end-cursor < manifestEntryFixedBytes {
+			return false
+		}
+		entry := raw[cursor:]
+		if i == target {
+			var got Digest
+			copy(got[:], entry[32:64])
+			return got == want
+		}
+		cursor += manifestEntryFixedBytes + int(entry[1]) + int(entry[3])
+		if cursor > end {
+			return false
+		}
+	}
+	return false
 }
 
 func inspectCanonicalManifestSegment(
 	raw []byte,
 	match *manifestTargetMatch,
+	computeDigest bool,
 ) (manifestSegmentSummary, bool) {
 	var summary manifestSegmentSummary
 	if len(raw) < manifestSegmentHeaderBytes+manifestEntryFixedBytes+4 ||
@@ -1353,7 +1380,8 @@ func inspectCanonicalManifestSegment(
 		return manifestSegmentSummary{}, false
 	}
 	cursor, end := manifestSegmentHeaderBytes, len(raw)-4
-	var priorDistribution, priorShard [MaxShardIdentityBytes]byte
+	var distBufs, shardBufs [2][MaxShardIdentityBytes]byte
+	prevDistIdx, prevShardIdx := 0, 0
 	priorDistributionLength, priorShardLength := 0, 0
 	for i := 0; i < count; i++ {
 		if end-cursor < manifestEntryFixedBytes {
@@ -1376,31 +1404,52 @@ func inspectCanonicalManifestSegment(
 			binary.LittleEndian.Uint64(entry[24:32]) == 0 {
 			return manifestSegmentSummary{}, false
 		}
-		var mutationDigest Digest
-		copy(mutationDigest[:], entry[32:64])
-		var authorityWitness AuthorityWitness
-		copy(authorityWitness[:], entry[64:80])
-		if mutationDigest == (Digest{}) {
+		if binary.LittleEndian.Uint64(entry[32:40])|
+			binary.LittleEndian.Uint64(entry[40:48])|
+			binary.LittleEndian.Uint64(entry[48:56])|
+			binary.LittleEndian.Uint64(entry[56:64]) == 0 {
 			return manifestSegmentSummary{}, false
 		}
 		cursor += manifestEntryFixedBytes
-		var distribution, shard [MaxShardIdentityBytes]byte
-		copy(distribution[:distributionPrefix], priorDistribution[:distributionPrefix])
-		copy(distribution[distributionPrefix:distributionLength], raw[cursor:cursor+distributionSuffix])
+		sameDist := i != 0 && distributionSuffix == 0 && distributionPrefix == priorDistributionLength
+		curDistIdx := prevDistIdx
+		if !sameDist {
+			curDistIdx = prevDistIdx ^ 1
+			copy(distBufs[curDistIdx][:distributionPrefix], distBufs[prevDistIdx][:distributionPrefix])
+			copy(distBufs[curDistIdx][distributionPrefix:distributionLength], raw[cursor:cursor+distributionSuffix])
+		}
 		cursor += distributionSuffix
-		copy(shard[:shardPrefix], priorShard[:shardPrefix])
-		copy(shard[shardPrefix:shardLength], raw[cursor:cursor+shardSuffix])
+		curShardIdx := prevShardIdx ^ 1
+		copy(shardBufs[curShardIdx][:shardPrefix], shardBufs[prevShardIdx][:shardPrefix])
+		copy(shardBufs[curShardIdx][shardPrefix:shardLength], raw[cursor:cursor+shardSuffix])
 		cursor += shardSuffix
-		currentDistribution := distribution[:distributionLength]
-		currentShard := shard[:shardLength]
-		priorDistributionView := priorDistribution[:priorDistributionLength]
-		priorShardView := priorShard[:priorShardLength]
-		if !utf8.Valid(currentDistribution) || !utf8.Valid(currentShard) ||
-			(i != 0 && (compareIdentityBytes(priorDistributionView, priorShardView,
-				currentDistribution, currentShard) >= 0 ||
-				distributionPrefix != commonPrefix(priorDistributionView, currentDistribution) ||
-				shardPrefix != commonPrefix(priorShardView, currentShard))) {
+		currentDistribution := distBufs[curDistIdx][:distributionLength]
+		currentShard := shardBufs[curShardIdx][:shardLength]
+		priorDistributionView := distBufs[prevDistIdx][:priorDistributionLength]
+		priorShardView := shardBufs[prevShardIdx][:priorShardLength]
+		if (!sameDist && !utf8.Valid(currentDistribution)) || !utf8.Valid(currentShard) {
 			return manifestSegmentSummary{}, false
+		}
+		if i != 0 {
+			if sameDist {
+				order, sp := compareAndCommonPrefix(priorShardView, currentShard)
+				if order >= 0 || shardPrefix != sp {
+					return manifestSegmentSummary{}, false
+				}
+			} else {
+				order, dp := compareAndCommonPrefix(priorDistributionView, currentDistribution)
+				if order > 0 || distributionPrefix != dp {
+					return manifestSegmentSummary{}, false
+				}
+				if order == 0 {
+					shardOrder, sp := compareAndCommonPrefix(priorShardView, currentShard)
+					if shardOrder >= 0 || shardPrefix != sp {
+						return manifestSegmentSummary{}, false
+					}
+				} else if shardPrefix != commonPrefix(priorShardView, currentShard) {
+					return manifestSegmentSummary{}, false
+				}
+			}
 		}
 		if i == 0 {
 			copy(summary.firstDistribution[:], currentDistribution)
@@ -1411,6 +1460,10 @@ func inspectCanonicalManifestSegment(
 		absoluteOrdinal := summary.firstTarget + uint64(i)
 		if match != nil && absoluteOrdinal == match.ordinal {
 			match.found = true
+			var mutationDigest Digest
+			copy(mutationDigest[:], entry[32:64])
+			var authorityWitness AuthorityWitness
+			copy(authorityWitness[:], entry[64:80])
 			current := TransactionTargetRef{
 				Distribution: currentDistribution, Shard: currentShard,
 				State:                TargetState(entry[4]),
@@ -1426,16 +1479,18 @@ func inspectCanonicalManifestSegment(
 				match.matched = current.MutationDigest == match.want.MutationDigest
 			}
 		}
-		priorDistribution, priorShard = distribution, shard
+		prevDistIdx, prevShardIdx = curDistIdx, curShardIdx
 		priorDistributionLength, priorShardLength = distributionLength, shardLength
 	}
 	if cursor != end {
 		return manifestSegmentSummary{}, false
 	}
-	copy(summary.lastDistribution[:], priorDistribution[:priorDistributionLength])
-	copy(summary.lastShard[:], priorShard[:priorShardLength])
+	copy(summary.lastDistribution[:], distBufs[prevDistIdx][:priorDistributionLength])
+	copy(summary.lastShard[:], shardBufs[prevShardIdx][:priorShardLength])
 	summary.lastDistributionLength = priorDistributionLength
 	summary.lastShardLength = priorShardLength
-	summary.digest = sha256.Sum256(raw)
+	if computeDigest {
+		summary.digest = sha256.Sum256(raw)
+	}
 	return summary, true
 }
