@@ -286,8 +286,13 @@ func TestLiveRF3CWPTTunnelSelectParity(t *testing.T) {
 	checkCWPTFlagExact(fullSelect+" WHERE note IS NULL", true, n-(n+4)/5)
 	checkCWPTFlagExact(fullSelect+" WHERE note IS NOT NULL", true, (n+4)/5)
 	checkCWPTFlagExact(fullSelect+" WHERE id BETWEEN 100 AND 600 AND tenant = 'acme'", true, 62)
-	// Fail-closed fallback on != (3-valued NULL safety).
-	checkCWPTFlagExact(fullSelect+" WHERE status != 'ok'", false, 0)
+	// Compressed !=, COALESCE, and ASCII LOWER() pushdown over live RF3 CWPT (3-valued NULL safe).
+	checkCWPTFlagExact(fullSelect+" WHERE status != 'ok'", true, 409)
+	checkCWPTFlagExact(fullSelect+" WHERE id != 5", true, n-1)
+	checkCWPTFlagExact(fullSelect+" WHERE COALESCE(note, 'none') = 'none'", true, n-(n+4)/5)
+	checkCWPTFlagExact(fullSelect+" WHERE COALESCE(note, 'none') != 'none'", true, (n+4)/5)
+	checkCWPTFlagExact(fullSelect+" WHERE LOWER(tenant) = 'acme'", true, n/8)
+	checkCWPTFlagExact(fullSelect+" WHERE LOWER(status) = 'ok'", true, n-409)
 	// LIMIT 0 returns 0 rows cleanly.
 	if zRows, _, _ := pgWireExecWithFormats(t, ln.Addr().String(), fullSelect+" LIMIT 0", []int16{0}); len(zRows) != 0 {
 		t.Fatalf("LIMIT 0 got %d rows, want 0", len(zRows))

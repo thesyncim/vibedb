@@ -164,8 +164,6 @@ func TestXCB2RoundTripAllTypesAndFallbacks(t *testing.T) {
 			name string
 			cell string
 		}{
-			{"null", `null`},
-			{"bool", `true`},
 			{"escaped", `"a\nb"`},
 			{"object", `{"a":1}`},
 			{"neg_zero", `-0`},
@@ -195,14 +193,113 @@ func TestXCB2RoundTripAllTypesAndFallbacks(t *testing.T) {
 		}
 	})
 
-	t.Run("small_block_stays_legacy", func(t *testing.T) {
-		rows := makeIntHeavyRows(xcb2MinRows - 1)
+	t.Run("nulls_and_bools_use_xcb2", func(t *testing.T) {
+		var rows colwire.Rows
+		for i := range 33 {
+			var cInt, cDec, cStr, cBool query.Cell
+			if i%3 == 0 {
+				cInt = query.NullCell()
+			} else {
+				cInt = query.Int64Cell(int64(i * 10))
+			}
+			if i%4 == 0 {
+				cDec = query.NullCell()
+			} else {
+				cDec, _ = query.ParseJSONCell([]byte(fmt.Sprintf("%d.%02d", i, i%100)))
+			}
+			if i%5 == 0 {
+				cStr = query.NullCell()
+			} else {
+				cStr, _ = query.ParseJSONCell([]byte(fmt.Sprintf(`"2026-06-01T00:%02d:%02d.000Z"`, i/60, i%60)))
+			}
+			if i%6 == 0 {
+				cBool = query.NullCell()
+			} else {
+				cBool = query.BoolCell(i%2 == 1)
+			}
+			rows.AppendRow(cInt, cDec, cStr, cBool, query.NullCell())
+		}
 		data, err := AppendBlock(nil, &rows, 1<<20)
 		if err != nil {
 			t.Fatal(err)
 		}
+		if !isXCB2(data) {
+			t.Fatalf("nullable+bool block unexpectedly fell back from XCB2")
+		}
+		var dec colwire.Decoder
+		var got colwire.Rows
+		if err := ReadBlock(&dec, &got, &Batch{Rows: uint32(rows.Len()), Data: data}, rows.Columns()); err != nil {
+			t.Fatal(err)
+		}
+		assertRowsEqualExact(t, &got, &rows)
+
+		// Corrupt every single byte of the nullable+bool block (incl. side CRC32C).
+		var badOut colwire.Rows
+		for i := range data {
+			bad := bytes.Clone(data)
+			bad[i] ^= 0x01
+			if err := ReadBlock(&dec, &badOut, &Batch{Rows: uint32(rows.Len()), Data: bad}, rows.Columns()); err == nil {
+				t.Fatalf("nullable+bool bit flip at byte %d was accepted", i)
+			}
+		}
+	})
+
+	t.Run("side_only_bool_and_null_blocks", func(t *testing.T) {
+		var rows colwire.Rows
+		for i := range 17 {
+			b := query.BoolCell(i%3 == 0)
+			if i == 0 || i == 16 {
+				b = query.NullCell()
+			}
+			rows.AppendRow(b, query.NullCell())
+		}
+		data, err := AppendBlock(nil, &rows, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !isXCB2(data) {
+			t.Fatal("bool+null side-only block unexpectedly fell back")
+		}
+		var dec colwire.Decoder
+		var got colwire.Rows
+		if err := ReadBlock(&dec, &got, &Batch{Rows: uint32(rows.Len()), Data: data}, rows.Columns()); err != nil {
+			t.Fatal(err)
+		}
+		assertRowsEqualExact(t, &got, &rows)
+		for i := range data {
+			bad := bytes.Clone(data)
+			bad[i] ^= 0x01
+			if err := ReadBlock(&dec, &got, &Batch{Rows: uint32(rows.Len()), Data: bad}, rows.Columns()); err == nil {
+				t.Fatalf("side-only bit flip at byte %d was accepted", i)
+			}
+		}
+	})
+
+	t.Run("small_blocks_use_xcb2", func(t *testing.T) {
+		for n := 2; n <= 7; n++ {
+			rows := makeIntHeavyRows(n)
+			data, err := AppendBlock(nil, &rows, 1<<20)
+			if err != nil {
+				t.Fatalf("n=%d: %v", n, err)
+			}
+			if !isXCB2(data) {
+				t.Fatalf("small block (%d rows) unexpectedly fell back from XCB2", n)
+			}
+			var dec colwire.Decoder
+			var got colwire.Rows
+			if err := ReadBlock(&dec, &got, &Batch{Rows: uint32(n), Data: data}, rows.Columns()); err != nil {
+				t.Fatalf("n=%d decode: %v", n, err)
+			}
+			assertRowsEqualExact(t, &got, &rows)
+		}
+		// 1-row blocks keep legacy colwire v1 plain framing (smaller header).
+		one := makeIntHeavyRows(1)
+		data, err := AppendBlock(nil, &one, 1<<20)
+		if err != nil {
+			t.Fatalf("n=1: %v", err)
+		}
 		if isXCB2(data) {
-			t.Fatalf("small block (%d rows) unexpectedly used XCB2", rows.Len())
+			t.Fatalf("1-row block unexpectedly used XCB2")
 		}
 	})
 
@@ -307,7 +404,7 @@ func TestProducerMidBlockFallbackFromNoscanStage(t *testing.T) {
 			continue
 		}
 		if isXCB2(s.batch.Data) {
-			t.Fatalf("partition %d with nulls/escapes unexpectedly emitted XCB2", s.partition)
+			t.Fatalf("partition %d with escapes unexpectedly emitted XCB2", s.partition)
 		}
 		if err := ReadBlock(&dec, &out, &s.batch, 2); err != nil {
 			t.Fatal(err)
@@ -316,6 +413,61 @@ func TestProducerMidBlockFallbackFromNoscanStage(t *testing.T) {
 	}
 	if total != 60 {
 		t.Fatalf("got %d rows after fallback, want 60", total)
+	}
+}
+
+func TestProducerNullUpgradeStaysOnXCB2(t *testing.T) {
+	p, err := NewPartitioner([]uint16{0}, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := new(recordingSink)
+	producer, err := NewProducer(p, 3, 128, 64<<10, 2*64<<10, 0, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// First batch: all-NULL payload column + bool column.
+	var first colwire.Rows
+	for i := range 20 {
+		first.AppendRow(query.Int64Cell(int64(i%2)), query.NullCell(), query.BoolCell(i%3 == 0))
+	}
+	if err := producer.Add(t.Context(), &first); err != nil {
+		t.Fatal(err)
+	}
+	// Second batch: upgrades column 1 from all-NULL to clean strings + some NULLs.
+	var second colwire.Rows
+	for i := range 20 {
+		var c query.Cell
+		if i%2 == 0 {
+			c = query.NullCell()
+		} else {
+			c, _ = query.ParseJSONCell([]byte(fmt.Sprintf(`"item-%02d"`, i%4)))
+		}
+		second.AppendRow(query.Int64Cell(int64(i%2)), c, query.NullCell())
+	}
+	if err := producer.Add(t.Context(), &second); err != nil {
+		t.Fatal(err)
+	}
+	if err := producer.Finish(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	total := 0
+	var dec colwire.Decoder
+	var out colwire.Rows
+	for _, s := range sink.sent {
+		if s.batch.Rows == 0 {
+			continue
+		}
+		if !isXCB2(s.batch.Data) {
+			t.Fatalf("partition %d nullable+bool unexpectedly fell back from XCB2", s.partition)
+		}
+		if err := ReadBlock(&dec, &out, &s.batch, 3); err != nil {
+			t.Fatal(err)
+		}
+		total += out.Len()
+	}
+	if total != 40 {
+		t.Fatalf("got %d rows, want 40", total)
 	}
 }
 
@@ -382,6 +534,53 @@ func TestXCB2WarmZeroAllocs(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertRowsEqualExact(t, &intOut, &ints)
+
+	// 5. Nullable + bool XCB2 encode and decode warm zero allocs.
+	var nb colwire.Rows
+	for i := range 128 {
+		var ci, cs, cb query.Cell
+		if i%3 == 0 {
+			ci = query.NullCell()
+		} else {
+			ci = query.Int64Cell(int64(i))
+		}
+		if i%4 == 0 {
+			cs = query.NullCell()
+		} else {
+			cs, _ = query.ParseJSONCell([]byte(fmt.Sprintf(`"t%d"`, i%8)))
+		}
+		if i%5 == 0 {
+			cb = query.NullCell()
+		} else {
+			cb = query.BoolCell(i%2 == 0)
+		}
+		nb.AppendRow(ci, cs, cb)
+	}
+	nbEncFn := func() {
+		dst, ok = enc.tryEncodeRows(dst[:0], &nb)
+		if !ok || !isXCB2(dst) {
+			panic("nullable+bool tryEncodeRows failed")
+		}
+	}
+	for range 20 {
+		nbEncFn()
+	}
+	if allocs := testing.AllocsPerRun(50, nbEncFn); allocs != 0 {
+		t.Fatalf("nullable+bool tryEncodeRows warm allocs = %.2f, want 0", allocs)
+	}
+	nbBatch := Batch{Rows: uint32(nb.Len()), Data: bytes.Clone(dst)}
+	nbDecFn := func() {
+		if err := readXCB2WithState(&dec, &decRows, &nbBatch, nb.Columns(), &decArena); err != nil {
+			panic(err)
+		}
+	}
+	for range 20 {
+		nbDecFn()
+	}
+	if allocs := testing.AllocsPerRun(50, nbDecFn); allocs != 0 {
+		t.Fatalf("nullable+bool readXCB2WithState warm allocs = %.2f, want 0", allocs)
+	}
+	assertRowsEqualExact(t, &decRows, &nb)
 }
 
 func makeWideStringRows(tb testing.TB, n int) colwire.Rows {
