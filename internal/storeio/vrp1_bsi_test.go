@@ -457,3 +457,105 @@ func BenchmarkVRP1BSI(b *testing.B) {
 		}
 	})
 }
+
+func TestBSIViewVerifiedBitFlipsAndBetweenFast(t *testing.T) {
+	const rows = 4096
+	vals := make([]int64, rows)
+	valid := make([]bool, rows)
+	for i := range rows {
+		vals[i] = int64((i*7919)%100_000) - 5_000
+		valid[i] = i%17 != 0
+	}
+	var sc BSIScratch
+	raw, err := BuildBSIInto(nil, vals, valid, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v BSIView
+	if err := OpenBSIInto(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	if !v.IsVerified() {
+		t.Fatal("expected IsVerified() == true after valid OpenBSIInto")
+	}
+	// Every single byte bit-flip must fail closed AND clear verified flag!
+	bad := make([]byte, len(raw))
+	for i := 0; i < len(raw); i += max(1, len(raw)/64) {
+		copy(bad, raw)
+		bad[i] ^= 0x01
+		if err := OpenBSIInto(bad, &v); err == nil {
+			t.Fatalf("bit flip at byte %d unexpectedly passed OpenBSIInto", i)
+		}
+		if v.IsVerified() {
+			t.Fatalf("IsVerified() remained true after corrupt byte %d", i)
+		}
+	}
+	// Re-open valid and verify BetweenInto zero-alloc + exact parity across all incl/excl combos.
+	if err := OpenBSIInto(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	for _, loIncl := range []bool{false, true} {
+		for _, hiIncl := range []bool{false, true} {
+			gotRaw, err := v.BetweenInto(nil, 1000, 50000, loIncl, hiIncl, nil, &sc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var gv RoaringView
+			if err := OpenVRP1Into(gotRaw, &gv); err != nil {
+				t.Fatalf("output VRP1 failed CRC32C: %v", err)
+			}
+			got := gv.AppendIDsInto(nil)
+			var want []uint32
+			for i := range rows {
+				if !valid[i] {
+					continue
+				}
+				okLo := vals[i] > 1000 || (loIncl && vals[i] == 1000)
+				okHi := vals[i] < 50000 || (hiIncl && vals[i] == 50000)
+				if okLo && okHi {
+					want = append(want, uint32(i))
+				}
+			}
+			if !bytes.Equal(func() []byte {
+				b := make([]byte, len(got)*4)
+				for i, x := range got {
+					b[i*4], b[i*4+1], b[i*4+2], b[i*4+3] = byte(x), byte(x>>8), byte(x>>16), byte(x>>24)
+				}
+				return b
+			}(), func() []byte {
+				b := make([]byte, len(want)*4)
+				for i, x := range want {
+					b[i*4], b[i*4+1], b[i*4+2], b[i*4+3] = byte(x), byte(x>>8), byte(x>>16), byte(x>>24)
+				}
+				return b
+			}()) {
+				t.Fatalf("Between(%v,%v): got %d want %d", loIncl, hiIncl, len(got), len(want))
+			}
+		}
+	}
+	dst := make([]byte, 0, 8192)
+	dst, _ = v.BetweenInto(dst[:0], 1000, 50000, true, true, nil, &sc)
+	if a := testing.AllocsPerRun(50, func() { dst, _ = v.BetweenInto(dst[:0], 1000, 50000, true, true, nil, &sc) }); a != 0 {
+		t.Fatalf("BetweenInto: got %.2f allocs/run, want 0", a)
+	}
+}
+
+func BenchmarkBSIBetween32k(b *testing.B) {
+	const rows = 32768
+	vals := make([]int64, rows)
+	valid := make([]bool, rows)
+	for i := range rows {
+		vals[i] = int64((i*7919)%100_000) - 5_000
+		valid[i] = i%17 != 0
+	}
+	var sc BSIScratch
+	raw, _ := BuildBSIInto(nil, vals, valid, &sc)
+	var v BSIView
+	_ = OpenBSIInto(raw, &v)
+	dst := make([]byte, 0, 16384)
+	dst, _ = v.BetweenInto(dst[:0], 1000, 50000, true, true, nil, &sc)
+	b.ReportAllocs()
+	for b.Loop() {
+		dst, _ = v.BetweenInto(dst[:0], 1000, 50000, true, true, nil, &sc)
+	}
+}

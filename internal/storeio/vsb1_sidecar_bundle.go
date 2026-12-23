@@ -39,7 +39,7 @@ const (
 	vsbHdrLen     = vsbBaseHdrLen + vsbSecTblLen // 120 B
 	vsbCRCLen     = 4
 
-	vsbMaxFileBytes = 2 << 30 // 2 GiB safety cap
+	vsbMaxFileBytes = (1 << 31) - 1 // fits in signed int32 on 32-bit targets
 )
 
 // ErrVSB1Corrupt is returned when a VSB1 bundle fails framing, CRC32C, section
@@ -68,6 +68,7 @@ type VSB1View struct {
 	Identity VSB1Identity
 	Sections VSB1Sections
 	Raw      []byte
+	Verified bool
 }
 
 // AppendVSB1Into encodes id and sections into a single CRC32C-protected VSB1 block.
@@ -77,8 +78,8 @@ func AppendVSB1Into(dst []byte, id VSB1Identity, sec VSB1Sections) ([]byte, erro
 	for _, p := range parts {
 		total += uint64(len(p))
 	}
-	if total > vsbMaxFileBytes {
-		return dst, fmt.Errorf("storeio: VSB1 bundle size %d exceeds limit %d", total, vsbMaxFileBytes)
+	if total > uint64(vsbMaxFileBytes) {
+		return dst, fmt.Errorf("storeio: VSB1 bundle size %d exceeds limit %d", total, uint64(vsbMaxFileBytes))
 	}
 
 	start := len(dst)
@@ -115,7 +116,7 @@ func AppendVSB1Into(dst []byte, id VSB1Identity, sec VSB1Sections) ([]byte, erro
 // Castagnoli CRC32C, exact contiguous section offsets, no trailing bytes) and
 // populates zero-copy sub-slices into dst.
 func OpenVSB1Into(raw []byte, dst *VSB1View) error {
-	if dst == nil || len(raw) < vsbHdrLen+vsbCRCLen || len(raw) > vsbMaxFileBytes {
+	if dst == nil || len(raw) < vsbHdrLen+vsbCRCLen || int64(len(raw)) > int64(vsbMaxFileBytes) {
 		return ErrVSB1Corrupt
 	}
 	if raw[0] != vsbMagic0 || raw[1] != vsbMagic1 || raw[2] != vsbMagic2 || raw[3] != vsbMagic3 || raw[4] != vsbVer {
@@ -173,6 +174,7 @@ func OpenVSB1Into(raw []byte, dst *VSB1View) error {
 		TVC1: slices[3],
 	}
 	dst.Raw = raw
+	dst.Verified = true
 	return nil
 }
 
