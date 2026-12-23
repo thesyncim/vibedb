@@ -89,9 +89,9 @@ type EntityPageTable struct {
 	AscOrder  []int // sorted by MinTS ASC
 }
 
-// greatestTS computes PostgreSQL-exact GREATEST(last_event_at, created_at),
+// keysetGreatestTS computes PostgreSQL-exact GREATEST(last_event_at, created_at),
 // ignoring NULL arguments and returning (0, true) iff both arguments are NULL.
-func greatestTS(last int64, lastOK bool, created int64, createdOK bool) (ts int64, isNull bool) {
+func keysetGreatestTS(last int64, lastOK bool, created int64, createdOK bool) (ts int64, isNull bool) {
 	switch {
 	case lastOK && createdOK:
 		if last >= created {
@@ -110,7 +110,7 @@ func greatestTS(last int64, lastOK bool, created int64, createdOK bool) (ts int6
 func (c *EntityPageChunk) effectiveTS(row int) (int64, bool) {
 	lastOK := c.LastEventValid == nil || c.LastEventValid[row]
 	createdOK := c.CreatedValid == nil || c.CreatedValid[row]
-	return greatestTS(c.LastEventAt[row], lastOK, c.CreatedAt[row], createdOK)
+	return keysetGreatestTS(c.LastEventAt[row], lastOK, c.CreatedAt[row], createdOK)
 }
 
 // ComputeZoneMap populates min/max tenant, effective GREATEST timestamp, and
