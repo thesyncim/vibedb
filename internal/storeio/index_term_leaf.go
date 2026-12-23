@@ -1434,7 +1434,7 @@ func (it *IndexTermLeafAggregateIterator) Next() (
 		it.previousTile = decoded.tileID
 		it.havePrevious = true
 		it.remaining--
-		record, component := makeIndexTermLeafPosting(
+		record, component := makeIndexTermLeafPostingNoID(
 			decoded.tileID, decoded.rows, decoded.codec, decoded.payload,
 		)
 		it.pendingTile = decoded.tileID
@@ -1530,7 +1530,7 @@ func (it *IndexTermLeafPostingIterator) Next() (
 	}
 	if decoded.kind == indexTermLeafAdaptiveInline ||
 		decoded.kind == indexTermLeafAdaptiveDictionary {
-		result.adaptive, result.component = makeIndexTermLeafPosting(
+		result.adaptive, result.component = makeIndexTermLeafPostingNoID(
 			decoded.tileID, decoded.rows, decoded.codec, decoded.payload,
 		)
 	}
@@ -2746,6 +2746,24 @@ func (v IndexTermLeafView) dictionaryPayload(
 		TermPostingCodec(record[6]),
 		binary.LittleEndian.Uint16(record[4:6]),
 		true
+}
+
+func makeIndexTermLeafPostingNoID(
+	tileID uint32,
+	rows uint16,
+	codec TermPostingCodec,
+	payload []byte,
+) (TermPosting, []byte) {
+	record := TermPosting{
+		TileID: tileID, Rows: rows, EncodedBytes: uint16(len(payload)),
+		Codec: codec, Placement: TermPostingInline,
+	}
+	if len(payload) <= TermPostingInlineBytes {
+		copy(record.Inline[:], payload)
+		return record, nil
+	}
+	record.Placement = TermPostingManifest
+	return record, payload
 }
 
 func makeIndexTermLeafPosting(
