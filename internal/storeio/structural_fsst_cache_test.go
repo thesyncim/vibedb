@@ -116,6 +116,33 @@ func TestStructuralFSSTDecoderCacheParityAndZeroAllocs(t *testing.T) {
 	}
 }
 
+func TestHashFSSTSymHeaderShortLengths(t *testing.T) {
+	var buf [64]byte
+	for i := range buf {
+		buf[i] = byte(i*17 + 3)
+	}
+	for n := 0; n <= len(buf); n++ {
+		h1 := hashFSSTSymHeader(buf[:n], n)
+		h2 := hashFSSTSymHeader(buf[:n], n)
+		if h1 != h2 {
+			t.Fatalf("len=%d non-deterministic hash: %x != %x", n, h1, h2)
+		}
+		if n > 0 {
+			flipped := buf
+			flipped[n-1] ^= 0xff
+			if hashFSSTSymHeader(flipped[:n], n) == h1 {
+				t.Fatalf("len=%d last-byte flip did not change hash", n)
+			}
+		}
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = hashFSSTSymHeader(buf[:18], 3)
+	})
+	if allocs != 0 {
+		t.Fatalf("hashFSSTSymHeader allocs=%v want=0", allocs)
+	}
+}
+
 func BenchmarkStructuralFSSTAppendAdmitted(b *testing.B) {
 	enc, rows := buildTestFSSTEncoded(b, "https://example.com/api/v2", 128)
 	v := compactStreamView{kind: compactStreamStructural, count: len(rows), data: enc}

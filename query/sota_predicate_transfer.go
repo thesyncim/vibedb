@@ -109,7 +109,7 @@ func PredicateTransfer(
 	}
 	for r := range relations {
 		rel := relations[r]
-		if rel.RowCount < 0 || rel.RowCount > math.MaxUint32 {
+		if rel.RowCount < 0 || uint64(rel.RowCount) > uint64(math.MaxUint32) {
 			return stats, ErrInvalidJoinGraph
 		}
 		for c := range rel.Cols {
