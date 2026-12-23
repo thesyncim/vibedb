@@ -1,0 +1,222 @@
+package exprjit
+
+// EvalInterpreted evaluates a verified program using pure safe Go with exact
+// SQL 3-valued NULL semantics. Serves as both the automatic fallback (on -tags nojit,
+// unsupported arch/OS, or rejected IR) and the differential fuzz oracle.
+// Performs 0 B/op and 0 allocs/op warm.
+func EvalInterpreted(p *Program, in *EvalInput, res *EvalResult) error {
+	if err := CheckBounds(p, in); err != nil {
+		return err
+	}
+	if res == nil {
+		return ErrBounds
+	}
+	if in.RowCount == 0 {
+		return nil
+	}
+	var vals [MaxOps]int64
+	var nulls [MaxOps]bool
+	nodes := p.Nodes
+	nRows := in.RowCount
+	rowBase := uint32(in.RowBase)
+	filtIdx := p.FilterNode
+	valIdx := p.ValueNode
+	grpCol := p.GroupCol
+	maxGrp := uint64(p.MaxGroups)
+
+	for r := range nRows {
+		wordIdx := r >> 6
+		bitMask := uint64(1) << (uint(r) & 63)
+
+		for i := range nodes {
+			n := &nodes[i]
+			switch n.Op {
+			case OpColRef:
+				c := int(n.Col)
+				vals[i] = in.Cols[c][r]
+				if len(in.ColNulls[c]) > 0 {
+					nulls[i] = (in.ColNulls[c][wordIdx] & bitMask) != 0
+				} else {
+					nulls[i] = false
+				}
+			case OpConstI64:
+				vals[i] = n.Imm
+				nulls[i] = false
+			case OpNeg:
+				vals[i] = -vals[n.A]
+				nulls[i] = nulls[n.A]
+			case OpAbs:
+				v := vals[n.A]
+				if v < 0 {
+					v = -v
+				}
+				vals[i] = v
+				nulls[i] = nulls[n.A]
+			case OpAdd:
+				vals[i] = vals[n.A] + vals[n.B]
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpSub:
+				vals[i] = vals[n.A] - vals[n.B]
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpMul:
+				vals[i] = vals[n.A] * vals[n.B]
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpBitAnd:
+				vals[i] = vals[n.A] & vals[n.B]
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpBitOr:
+				vals[i] = vals[n.A] | vals[n.B]
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpBitXor:
+				vals[i] = vals[n.A] ^ vals[n.B]
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpShl:
+				vals[i] = vals[n.A] << (uint64(vals[n.B]) & 63)
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpShr:
+				vals[i] = vals[n.A] >> (uint64(vals[n.B]) & 63)
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpEq:
+				if vals[n.A] == vals[n.B] {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpNe:
+				if vals[n.A] != vals[n.B] {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpLt:
+				if vals[n.A] < vals[n.B] {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpLe:
+				if vals[n.A] <= vals[n.B] {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpGt:
+				if vals[n.A] > vals[n.B] {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpGe:
+				if vals[n.A] >= vals[n.B] {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpBetween:
+				v := vals[n.A]
+				if v >= vals[n.B] && v <= vals[n.C] {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = nulls[n.A] || nulls[n.B] || nulls[n.C]
+			case OpNot:
+				vals[i] = vals[n.A] ^ 1
+				nulls[i] = nulls[n.A]
+			case OpAnd:
+				aF := !nulls[n.A] && vals[n.A] == 0
+				bF := !nulls[n.B] && vals[n.B] == 0
+				if aF || bF {
+					vals[i] = 0
+					nulls[i] = false
+				} else if nulls[n.A] || nulls[n.B] {
+					vals[i] = 0
+					nulls[i] = true
+				} else {
+					vals[i] = vals[n.A] & vals[n.B]
+					nulls[i] = false
+				}
+			case OpOr:
+				aT := !nulls[n.A] && vals[n.A] != 0
+				bT := !nulls[n.B] && vals[n.B] != 0
+				if aT || bT {
+					vals[i] = 1
+					nulls[i] = false
+				} else if nulls[n.A] || nulls[n.B] {
+					vals[i] = 0
+					nulls[i] = true
+				} else {
+					vals[i] = 0
+					nulls[i] = false
+				}
+			case OpSelect:
+				if !nulls[n.A] && vals[n.A] != 0 {
+					vals[i] = vals[n.B]
+					nulls[i] = nulls[n.B]
+				} else {
+					vals[i] = vals[n.C]
+					nulls[i] = nulls[n.C]
+				}
+			case OpCoalesce:
+				if !nulls[n.A] {
+					vals[i] = vals[n.A]
+					nulls[i] = false
+				} else {
+					vals[i] = vals[n.B]
+					nulls[i] = nulls[n.B]
+				}
+			}
+		}
+
+		if filtIdx >= 0 && (nulls[filtIdx] || vals[filtIdx] == 0) {
+			continue
+		}
+		switch p.Sink {
+		case SinkCount:
+			res.Count++
+		case SinkSumI64:
+			if !nulls[valIdx] {
+				res.Sum += vals[valIdx]
+				res.Count++
+			}
+		case SinkMinMaxSumCount:
+			if !nulls[valIdx] {
+				v := vals[valIdx]
+				res.Sum += v
+				if !res.HasMin {
+					res.Min, res.Max, res.HasMin = v, v, true
+				} else {
+					if v < res.Min {
+						res.Min = v
+					}
+					if v > res.Max {
+						res.Max = v
+					}
+				}
+				res.Count++
+			}
+		case SinkFilterIndices:
+			in.OutIndices[res.Count] = rowBase + uint32(r)
+			res.Count++
+		case SinkGroupCodeSum:
+			if !nulls[valIdx] {
+				gNull := len(in.ColNulls[grpCol]) > 0 && (in.ColNulls[grpCol][wordIdx]&bitMask) != 0
+				if !gNull {
+					g := uint64(in.Cols[grpCol][r])
+					if g < maxGrp {
+						in.GroupSums[g] += vals[valIdx]
+						in.GroupCounts[g]++
+						res.Count++
+					}
+				}
+			}
+		}
+	}
+	return nil
+}

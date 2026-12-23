@@ -1,0 +1,252 @@
+package exprjit
+
+import (
+	"encoding/binary"
+	"errors"
+
+	"github.com/cespare/xxhash/v2"
+)
+
+const (
+	// MaxOps bounds the number of SSA nodes in one expression DAG.
+	MaxOps = 128
+	// MaxCols bounds the number of input int64 columns referenced by a program.
+	MaxCols = 8
+	// MaxGroups bounds the cardinality of SinkGroupCodeSum hash-free code tables.
+	MaxGroups = 65536
+	// MorselRows is the chunk size executed per native entry so Go safepoints
+	// and async preemption remain responsive.
+	MorselRows = 4096
+
+	// DefaultCodeCacheBytes bounds total executable pages retained by a CodeCache (4 MiB).
+	DefaultCodeCacheBytes = 4 << 20
+)
+
+var (
+	// ErrInvalidIR reports a malformed, non-DAG, ill-typed, or out-of-bounds IR program.
+	ErrInvalidIR = errors.New("exprjit: invalid expression IR")
+	// ErrVerifyRejected reports machine code rejected by the static instruction verifier.
+	ErrVerifyRejected = errors.New("exprjit: native code rejected by static verifier")
+	// ErrBounds reports input/output slice lengths smaller than required for execution.
+	ErrBounds = errors.New("exprjit: buffer bounds check failed")
+	// ErrUnsupported reports a platform, build tag, or runtime without executable mmap.
+	ErrUnsupported = errors.New("exprjit: native JIT unavailable")
+	// ErrCacheClosed reports use of a closed CodeCache.
+	ErrCacheClosed = errors.New("exprjit: code cache is closed")
+)
+
+// ValueType is the static type of an SSA node in a Program.
+type ValueType uint8
+
+const (
+	TypeInvalid ValueType = iota
+	TypeInt64
+	TypeBool
+)
+
+// Op identifies one pure scalar DAG opcode.
+type Op uint8
+
+const (
+	OpInvalid Op = iota
+	OpColRef
+	OpConstI64
+	OpAdd
+	OpSub
+	OpMul
+	OpBitAnd
+	OpBitOr
+	OpBitXor
+	OpShl
+	OpShr
+	OpNeg
+	OpAbs
+	OpEq
+	OpNe
+	OpLt
+	OpLe
+	OpGt
+	OpGe
+	OpBetween
+	OpAnd
+	OpOr
+	OpNot
+	OpSelect   // branchless CASE WHEN A THEN B ELSE C END
+	OpCoalesce // returns A if non-null, else B
+	opMax
+)
+
+// SinkKind selects how evaluated rows are reduced or materialized.
+type SinkKind uint8
+
+const (
+	SinkInvalid SinkKind = iota
+	SinkCount
+	SinkSumI64
+	SinkMinMaxSumCount
+	SinkFilterIndices
+	SinkGroupCodeSum
+	sinkMax
+)
+
+// Node is one SSA instruction in topological DAG order (A, B, C < node index).
+type Node struct {
+	Op  Op
+	Col uint8 // OpColRef column index (0..MaxCols-1)
+	Imm int64 // OpConstI64 immediate value
+	A   int32 // first operand node index (-1 if unused)
+	B   int32 // second operand node index (-1 if unused)
+	C   int32 // third operand node index (-1 if unused)
+}
+
+// Program describes a pure leaf expression DAG and its aggregation/filter sink.
+// Node indices must be strictly topological (every operand < its user).
+type Program struct {
+	Nodes      []Node
+	NumCols    int
+	FilterNode int      // -1 means all rows pass
+	ValueNode  int      // -1 if unused (e.g. SinkCount / SinkFilterIndices)
+	GroupCol   int      // column index for SinkGroupCodeSum (-1 if unused)
+	MaxGroups  int      // 1..MaxGroups for SinkGroupCodeSum
+	Sink       SinkKind // reduction or output sink
+}
+
+// EvalInput supplies borrowed columnar buffers and optional output slices.
+// Lengths are verified before every call (both interpreted and native).
+type EvalInput struct {
+	RowCount    int
+	RowBase     int
+	Cols        [MaxCols][]int64
+	ColNulls    [MaxCols][]uint64 // optional LSB-first 64-bit word null masks (1 = NULL)
+	OutIndices  []uint32          // required for SinkFilterIndices (len >= RowCount)
+	GroupSums   []int64           // required for SinkGroupCodeSum (len >= MaxGroups)
+	GroupCounts []uint64          // required for SinkGroupCodeSum (len >= MaxGroups)
+}
+
+// EvalResult receives scalar aggregate outputs or written index count.
+type EvalResult struct {
+	Count  uint64
+	Sum    int64
+	Min    int64
+	Max    int64
+	HasMin bool
+}
+
+// batchArgs matches the fixed ABI layout shared by emit_arm64.go, emit_amd64.go,
+// and exec_unix.go. Every field is 8-byte aligned and contains zero Go pointers.
+type batchArgs struct {
+	RowCount    uint64           // offset 0
+	RowBase     uint64           // offset 8
+	Cols        [MaxCols]uintptr // offset 16 (64 B)
+	ColNulls    [MaxCols]uintptr // offset 80 (64 B)
+	OutCount    uint64           // offset 144
+	OutSum      int64            // offset 152
+	OutMin      int64            // offset 160
+	OutMax      int64            // offset 168
+	OutIndices  uintptr          // offset 176
+	GroupSums   uintptr          // offset 184
+	GroupCounts uintptr          // offset 192
+	MaxGroups   uint64           // offset 200
+	Spill       uintptr          // offset 208
+	NullFlagPtr uintptr          // offset 216 (optional [MaxOps]uint64? unused when bitmask)
+	ColHasNull  uint64           // offset 224 (bit c = 1 iff ColNulls[c] != 0)
+	HasMin      uint64           // offset 232 (1 iff OutMin/OutMax initialized)
+}
+
+const (
+	offRowCount    = 0
+	offRowBase     = 8
+	offCols        = 16
+	offColNulls    = 80
+	offOutCount    = 144
+	offOutSum      = 152
+	offOutMin      = 160
+	offOutMax      = 168
+	offOutIndices  = 176
+	offGroupSums   = 184
+	offGroupCounts = 192
+	offMaxGroups   = 200
+	offSpill       = 208
+	offColHasNull  = 224
+	offHasMin      = 232
+	batchArgsSize  = 240
+)
+
+// Fingerprint returns a canonical 64-bit xxHash64 digest of the IR program.
+func (p *Program) Fingerprint() uint64 {
+	if p == nil {
+		return 0
+	}
+	var buf [32]byte
+	var d xxhash.Digest
+	d.Reset()
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(p.NumCols))
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(p.FilterNode))
+	binary.LittleEndian.PutUint32(buf[8:12], uint32(p.ValueNode))
+	binary.LittleEndian.PutUint32(buf[12:16], uint32(p.GroupCol))
+	binary.LittleEndian.PutUint32(buf[16:20], uint32(p.MaxGroups))
+	buf[20] = byte(p.Sink)
+	binary.LittleEndian.PutUint32(buf[24:28], uint32(len(p.Nodes)))
+	_, _ = d.Write(buf[:28])
+	for i := range p.Nodes {
+		n := &p.Nodes[i]
+		buf[0] = byte(n.Op)
+		buf[1] = n.Col
+		binary.LittleEndian.PutUint32(buf[4:8], uint32(n.A))
+		binary.LittleEndian.PutUint32(buf[8:12], uint32(n.B))
+		binary.LittleEndian.PutUint32(buf[12:16], uint32(n.C))
+		binary.LittleEndian.PutUint64(buf[16:24], uint64(n.Imm))
+		_, _ = d.Write(buf[:24])
+	}
+	return d.Sum64()
+}
+
+// CheckBounds validates caller-owned slices against the program before execution.
+func CheckBounds(p *Program, in *EvalInput) error {
+	if p == nil || in == nil {
+		return ErrBounds
+	}
+	if in.RowCount < 0 {
+		return ErrBounds
+	}
+	if in.RowCount == 0 {
+		return nil
+	}
+	needWords := (in.RowCount + 63) >> 6
+	for c := range p.NumCols {
+		if len(in.Cols[c]) < in.RowCount {
+			return ErrBounds
+		}
+		if len(in.ColNulls[c]) > 0 && len(in.ColNulls[c]) < needWords {
+			return ErrBounds
+		}
+	}
+	switch p.Sink {
+	case SinkFilterIndices:
+		if len(in.OutIndices) < in.RowCount {
+			return ErrBounds
+		}
+	case SinkGroupCodeSum:
+		if p.GroupCol < 0 || p.GroupCol >= p.NumCols ||
+			len(in.Cols[p.GroupCol]) < in.RowCount ||
+			len(in.GroupSums) < p.MaxGroups || len(in.GroupCounts) < p.MaxGroups {
+			return ErrBounds
+		}
+	}
+	return nil
+}
+
+// ColRef returns a column-load node.
+func ColRef(col uint8) Node { return Node{Op: OpColRef, Col: col, A: -1, B: -1, C: -1} }
+
+// ConstI64 returns an int64 literal node.
+func ConstI64(v int64) Node { return Node{Op: OpConstI64, Imm: v, A: -1, B: -1, C: -1} }
+
+// Unary returns a 1-operand DAG node.
+func Unary(op Op, a int32) Node { return Node{Op: op, A: a, B: -1, C: -1} }
+
+// Binary returns a 2-operand DAG node.
+func Binary(op Op, a, b int32) Node { return Node{Op: op, A: a, B: b, C: -1} }
+
+// Ternary returns a 3-operand DAG node (OpBetween, OpSelect).
+func Ternary(op Op, a, b, c int32) Node { return Node{Op: op, A: a, B: b, C: c} }

@@ -1,0 +1,323 @@
+//go:build (arm64 || amd64) && unix && !nojit
+
+package exprjit
+
+import (
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+)
+
+// This is the ONLY file in internal/exprjit permitted to import unsafe.
+// Strict W^X lifecycle:
+//   1. unix.Mmap(..., PROT_READ|PROT_WRITE, MAP_ANON|MAP_PRIVATE)
+//   2. Copy verified machine-code bytes into writable mapping
+//   3. Run VerifyARM64Code / VerifyAMD64Code BEFORE changing protections
+//   4. unix.Mprotect(buf, PROT_READ|PROT_EXEC) (never RWX simultaneously!)
+//   5. Flush instruction cache on arm64
+//   6. Invoke via 3-instruction NOSPLIT|NOFRAME leaf trampoline with KeepAlive
+
+func callJITCode(codePtr, argsPtr uintptr)
+
+// NativeJITSupported reports whether native W^X execution is compiled in.
+func NativeJITSupported() bool { return true }
+
+type execEntry struct {
+	fp      uint64
+	vp      *VerifiedProgram
+	mem     []byte
+	codePtr uintptr
+	native  bool
+	refs    atomic.Int64
+	lastUse atomic.Uint64
+}
+
+func (e *execEntry) release() {
+	if e.mem != nil {
+		_ = unix.Munmap(e.mem)
+		e.mem = nil
+		e.codePtr = 0
+	}
+}
+
+func (e *execEntry) dropRef() {
+	if e != nil && e.refs.Add(-1) == 0 {
+		e.release()
+	}
+}
+
+// CompiledProgram is an immutable handle to a verified native (or fallback
+// interpreted) expression program. Safe for concurrent Eval across goroutines.
+type CompiledProgram struct {
+	entry    *execEntry
+	vp       *VerifiedProgram
+	released atomic.Bool
+}
+
+// Release drops this handle's reference to the backing executable mapping.
+// Safe to call multiple times; a finalizer also guards against omitted calls.
+func (cp *CompiledProgram) Release() {
+	if cp != nil && cp.released.CompareAndSwap(false, true) {
+		cp.entry.dropRef()
+	}
+}
+
+func newCompiledHandle(e *execEntry) *CompiledProgram {
+	e.refs.Add(1)
+	cp := &CompiledProgram{entry: e, vp: e.vp}
+	runtime.SetFinalizer(cp, func(c *CompiledProgram) { c.Release() })
+	return cp
+}
+
+// IsNative reports whether cp executes verified native machine code.
+func (cp *CompiledProgram) IsNative() bool {
+	return cp != nil && cp.entry != nil && cp.entry.native
+}
+
+// Eval executes cp in 4,096-row morsels so Go safepoints and async preemption
+// remain responsive. Performs 0 B/op and 0 allocs/op warm.
+func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
+	if cp == nil || cp.vp == nil || res == nil {
+		return ErrBounds
+	}
+	if !cp.IsNative() {
+		return EvalInterpreted(&cp.vp.Program, in, res)
+	}
+	p := &cp.vp.Program
+	if err := CheckBounds(p, in); err != nil {
+		return err
+	}
+	if in.RowCount == 0 {
+		return nil
+	}
+
+	var args batchArgs
+	var spill [MaxOps]int64
+	args.Spill = uintptr(unsafe.Pointer(&spill[0]))
+	args.OutCount = res.Count
+	args.OutSum = res.Sum
+	args.OutMin = res.Min
+	args.OutMax = res.Max
+	if res.HasMin {
+		args.HasMin = 1
+	}
+	args.MaxGroups = uint64(p.MaxGroups)
+
+	if p.Sink == SinkFilterIndices && len(in.OutIndices) > 0 {
+		args.OutIndices = uintptr(unsafe.Pointer(&in.OutIndices[0]))
+	}
+	if p.Sink == SinkGroupCodeSum && len(in.GroupSums) > 0 {
+		args.GroupSums = uintptr(unsafe.Pointer(&in.GroupSums[0]))
+		args.GroupCounts = uintptr(unsafe.Pointer(&in.GroupCounts[0]))
+	}
+
+	codePtr := cp.entry.codePtr
+	argsPtr := uintptr(unsafe.Pointer(&args))
+	total := in.RowCount
+
+	// Execute in MorselRows (4,096) chunks so GC safepoints never stall.
+	for off := 0; off < total; off += MorselRows {
+		chunk := min(MorselRows, total-off)
+		args.RowCount = uint64(chunk)
+		args.RowBase = uint64(in.RowBase + off)
+
+		var colHasNull uint64
+		wordOff := off >> 6
+		for c := range p.NumCols {
+			args.Cols[c] = uintptr(unsafe.Pointer(&in.Cols[c][off]))
+			if len(in.ColNulls[c]) > 0 {
+				args.ColNulls[c] = uintptr(unsafe.Pointer(&in.ColNulls[c][wordOff]))
+				colHasNull |= 1 << uint8(c)
+			} else {
+				args.ColNulls[c] = 0
+			}
+		}
+		args.ColHasNull = colHasNull
+
+		callJITCode(codePtr, argsPtr)
+	}
+
+	res.Count = args.OutCount
+	res.Sum = args.OutSum
+	res.Min = args.OutMin
+	res.Max = args.OutMax
+	res.HasMin = args.HasMin != 0
+
+	// Keep handle and all borrowed Go slices alive until after the final native call returns.
+	runtime.KeepAlive(cp)
+	runtime.KeepAlive(in)
+	runtime.KeepAlive(&spill)
+	runtime.KeepAlive(&args)
+	return nil
+}
+
+// CodeCache manages bounded W^X executable mappings for verified expression DAGs.
+// Safe for concurrent Compile, lookup, eviction, and Close calls.
+type CodeCache struct {
+	mu       sync.Mutex
+	maxBytes int
+	used     int
+	clock    uint64
+	closed   bool
+	entries  map[uint64]*execEntry
+	pageSize int
+}
+
+// NewCodeCache creates a bounded W^X code cache (<= 0 selects DefaultCodeCacheBytes = 4 MiB).
+func NewCodeCache(maxBytes int) *CodeCache {
+	if maxBytes <= 0 {
+		maxBytes = DefaultCodeCacheBytes
+	}
+	return &CodeCache{
+		maxBytes: maxBytes,
+		entries:  make(map[uint64]*execEntry),
+		pageSize: unix.Getpagesize(),
+	}
+}
+
+// EntryCount returns the number of cached programs.
+func (c *CodeCache) EntryCount() int {
+	c.mu.Lock()
+	n := len(c.entries)
+	c.mu.Unlock()
+	return n
+}
+
+// UsedBytes returns total executable mapping bytes currently retained.
+func (c *CodeCache) UsedBytes() int {
+	c.mu.Lock()
+	u := c.used
+	c.mu.Unlock()
+	return u
+}
+
+// Close unmaps all retained executable pages and marks the cache closed.
+func (c *CodeCache) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	c.closed = true
+	for k, e := range c.entries {
+		delete(c.entries, k)
+		e.dropRef()
+	}
+	c.used = 0
+	return nil
+}
+
+// Compile verifies p, emits native machine code, verifies the machine code
+// statically, maps it W^X (RW -> verify -> RX), and caches it by Fingerprint().
+// If executable mapping is denied by the OS runtime, falls back gracefully to
+// EvalInterpreted without failing callers.
+func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
+	vp, err := VerifyIR(p)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, ErrCacheClosed
+	}
+	if e, ok := c.entries[vp.FP]; ok {
+		c.clock++
+		e.lastUse.Store(c.clock)
+		cp := newCompiledHandle(e)
+		c.mu.Unlock()
+		return cp, nil
+	}
+	c.mu.Unlock()
+
+	raw, err := emitAndVerifyHost(vp)
+	if err != nil {
+		// Verifier failures are hard security errors, never silently ignored.
+		return nil, err
+	}
+
+	mem, codePtr, err := mapWXExecutable(raw, c.pageSize)
+	if err != nil {
+		// OS runtime denied executable mmap/mprotect: safe interpreter fallback.
+		e := &execEntry{fp: vp.FP, vp: vp, native: false}
+		return &CompiledProgram{entry: e, vp: vp}, nil
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		_ = unix.Munmap(mem)
+		return nil, ErrCacheClosed
+	}
+	if existing, ok := c.entries[vp.FP]; ok {
+		_ = unix.Munmap(mem)
+		c.clock++
+		existing.lastUse.Store(c.clock)
+		return newCompiledHandle(existing), nil
+	}
+	// Evict least-recently-used entries if exceeding maxBytes.
+	for c.used+len(mem) > c.maxBytes && len(c.entries) > 0 {
+		var victimKey uint64
+		var victimUse uint64 = ^uint64(0)
+		for k, e := range c.entries {
+			if lu := e.lastUse.Load(); lu < victimUse {
+				victimUse = lu
+				victimKey = k
+			}
+		}
+		v := c.entries[victimKey]
+		c.used -= len(v.mem)
+		delete(c.entries, victimKey)
+		v.dropRef()
+	}
+	c.clock++
+	e := &execEntry{
+		fp:      vp.FP,
+		vp:      vp,
+		mem:     mem,
+		codePtr: codePtr,
+		native:  true,
+	}
+	e.refs.Store(1) // cache's own reference
+	e.lastUse.Store(c.clock)
+	c.entries[vp.FP] = e
+	c.used += len(mem)
+	return newCompiledHandle(e), nil
+}
+
+func emitAndVerifyHost(vp *VerifiedProgram) ([]byte, error) {
+	switch runtime.GOARCH {
+	case "arm64":
+		_, raw, err := EmitARM64(vp)
+		return raw, err
+	case "amd64":
+		return EmitAMD64(vp)
+	default:
+		return nil, ErrUnsupported
+	}
+}
+
+func mapWXExecutable(code []byte, pageSize int) ([]byte, uintptr, error) {
+	if pageSize <= 0 {
+		pageSize = 4096
+	}
+	allocLen := (len(code) + pageSize - 1) &^ (pageSize - 1)
+	if allocLen == 0 {
+		return nil, 0, ErrVerifyRejected
+	}
+	mem, err := unix.Mmap(-1, 0, allocLen, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
+	if err != nil {
+		return nil, 0, err
+	}
+	copy(mem, code)
+	if err := unix.Mprotect(mem, unix.PROT_READ|unix.PROT_EXEC); err != nil {
+		_ = unix.Munmap(mem)
+		return nil, 0, err
+	}
+	ptr := uintptr(unsafe.Pointer(&mem[0]))
+	flushICacheHost(ptr, uintptr(len(code)))
+	return mem, ptr, nil
+}
