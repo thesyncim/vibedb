@@ -71,21 +71,22 @@ type CopyBulkWriter struct {
 	closed    bool
 	checkDisk bool
 
-	docBuf     []byte
-	keyBuf     []byte
-	valBuf     []byte
-	numBuf     [64]byte
-	prevKey    []byte
-	maxKey     []byte
-	hasMaxKey  bool
-	seenLocal  map[string]struct{}
-	batchAsc   bool
-	keyOffs    []uint32
-	docOffs    []uint32
-	keyArena   []byte
-	docArena   []byte
-	firstBatch bool
-	bytesAdded uint64
+	docBuf       []byte
+	keyBuf       []byte
+	valBuf       []byte
+	numBuf       [64]byte
+	prevKey      []byte
+	maxKey       []byte
+	hasMaxKey    bool
+	allAscending bool
+	seenLocal    map[string]struct{}
+	batchAsc     bool
+	keyOffs      []uint32
+	docOffs      []uint32
+	keyArena     []byte
+	docArena     []byte
+	firstBatch   bool
+	bytesAdded   uint64
 }
 
 // BeginCopyBulk prepares a direct typed bulk COPY writer for table/cols inside
@@ -252,7 +253,7 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 		state.statementRevision = state.conflictRevision
 		t.tables[layout.name] = state
 	}
-	checkDisk := state.snapshot != nil
+	checkDisk := state.snapshot != nil && !state.snapshot.IsEmpty()
 	db.mu.Unlock()
 
 	if err := contextCheckpoint(ctx); err != nil {
@@ -276,24 +277,25 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 		nowTime = time.Unix(0, clk.Transaction).UTC()
 	}
 	return &CopyBulkWriter{
-		session:    s,
-		tx:         t,
-		state:      state,
-		table:      layout.name,
-		limits:     layout.limits,
-		now:        nowTime,
-		cols:       colMeta,
-		pkPos:      pkPos,
-		pkKind:     pkKind,
-		pkTyped:    colMeta[pkPos].typed,
-		checkDisk:  checkDisk,
-		docBuf:     make([]byte, 0, 256),
-		keyBuf:     make([]byte, 0, 64),
-		valBuf:     make([]byte, 0, 128),
-		keyOffs:    make([]uint32, 0, 4097),
-		docOffs:    make([]uint32, 0, 4097),
-		keyArena:   make([]byte, 0, 4096*16),
-		docArena:   make([]byte, 0, 4096*96),
-		firstBatch: true,
+		session:      s,
+		tx:           t,
+		state:        state,
+		table:        layout.name,
+		limits:       layout.limits,
+		now:          nowTime,
+		cols:         colMeta,
+		pkPos:        pkPos,
+		pkKind:       pkKind,
+		pkTyped:      colMeta[pkPos].typed,
+		checkDisk:    checkDisk,
+		docBuf:       make([]byte, 0, 256),
+		keyBuf:       make([]byte, 0, 64),
+		valBuf:       make([]byte, 0, 128),
+		keyOffs:      make([]uint32, 0, 4097),
+		docOffs:      make([]uint32, 0, 4097),
+		keyArena:     make([]byte, 0, 4096*16),
+		docArena:     make([]byte, 0, 4096*96),
+		firstBatch:   true,
+		allAscending: true,
 	}, true, nil
 }
