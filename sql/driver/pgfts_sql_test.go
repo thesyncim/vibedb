@@ -527,3 +527,116 @@ func BenchmarkPGFTSAutocommitWrites(b *testing.B) {
 		}
 	})
 }
+
+func TestPGFTSInlineDeadCompactionShrinksAfter80PctDelete(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "pgfts_compact.vdb")
+	db, err := sql.Open("vibedb", dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+
+	for _, q := range []string{
+		`CREATE TABLE entities (
+			id BIGINT PRIMARY KEY,
+			body TEXT NOT NULL,
+			fts TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', body)) STORED
+		)`,
+		`CREATE INDEX idx_entities_fts ON entities USING gin (fts)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("setup %q: %v", q, err)
+		}
+	}
+
+	const totalDocs = 300
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= totalDocs; i++ {
+		body := fmt.Sprintf("tenant_%d distributed columnar index term_%d sharedtoken alpha_%d beta_%d", i%10, i, i*3, i*7)
+		if _, err := tx.Exec(`INSERT INTO entities (id, body) VALUES (?, ?)`, int64(i), body); err != nil {
+			t.Fatalf("insert %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Flush/close to measure baseline persisted FTS sidecar footprint.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sidecarBytes := func() int64 {
+		var total int64
+		err := filepath.WalkDir(dir, func(_ string, ent os.DirEntry, wErr error) error {
+			if wErr != nil || ent.IsDir() {
+				return wErr
+			}
+			name := ent.Name()
+			if strings.HasSuffix(name, ".vfts") || strings.HasSuffix(name, ".vbp1") || strings.HasSuffix(name, ".vfmap") {
+				fi, err := ent.Info()
+				if err != nil {
+					return err
+				}
+				total += fi.Size()
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return total
+	}
+	beforeBytes := sidecarBytes()
+	if beforeBytes == 0 {
+		t.Fatalf("expected non-zero persisted FTS footprint before delete")
+	}
+
+	// Reopen, delete 80% of rows (ids 1..240), and close (triggers flush boundary compaction).
+	db, err = sql.Open("vibedb", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM entities WHERE id <= 240`); err != nil {
+		t.Fatalf("bulk delete: %v", err)
+	}
+	var liveCnt int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM entities WHERE fts @@ to_tsquery('english', 'sharedtoken')`).Scan(&liveCnt); err != nil {
+		t.Fatalf("pre-close count: %v", err)
+	}
+	if liveCnt != 60 {
+		t.Fatalf("pre-close live count = %d, want 60", liveCnt)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	afterBytes := sidecarBytes()
+	t.Logf("FTS sidecar bytes: before_80pct_delete=%d after_inline_compact=%d (%.1f%% smaller)",
+		beforeBytes, afterBytes, float64(beforeBytes-afterBytes)*100.0/float64(beforeBytes))
+	if afterBytes >= beforeBytes/2 {
+		t.Fatalf("expected FTS footprint to shrink by >50%% after 80%% delete: before=%d after=%d", beforeBytes, afterBytes)
+	}
+
+	// Reopen and verify exact query parity after compaction.
+	db, err = sql.Open("vibedb", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.QueryRow(`SELECT COUNT(*) FROM entities WHERE fts @@ to_tsquery('english', 'sharedtoken')`).Scan(&liveCnt); err != nil {
+		t.Fatalf("post-reopen count: %v", err)
+	}
+	if liveCnt != 60 {
+		t.Fatalf("post-reopen live count = %d, want 60", liveCnt)
+	}
+	var deadCnt int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM entities WHERE fts @@ to_tsquery('english', 'term_10')`).Scan(&deadCnt); err != nil {
+		t.Fatalf("post-reopen dead count: %v", err)
+	}
+	if deadCnt != 0 {
+		t.Fatalf("deleted doc still matched after compact: count=%d", deadCnt)
+	}
+}

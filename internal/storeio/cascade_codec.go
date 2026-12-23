@@ -99,37 +99,42 @@ var ErrSotaCascadeCorrupt = errors.New("storeio: corrupt CSC1 cascade column fra
 // SotaCascadeScratch owns reusable pointer-free scratch buffers so encode, decode,
 // and compressed-domain filter run at 0 B/op, 0 allocs/op warm.
 type SotaCascadeScratch struct {
-	intBuf      []int64
-	deltaBuf    []int64
-	runValInt   []int64
-	runValFlt   []float64
-	runValByt   [][]byte
-	runLens     []int64
-	dictInt     []int64
-	dictFlt     []float64
-	dictByt     [][]byte
-	dictCodes   []int64
-	dictBits    []uint64
-	dictHashKey []uint64
-	dictHashVal []int32
-	excPos      []uint32
-	excBits     []uint64
-	packBuf     []uint64
-	nonNullInt  []int64
-	nonNullFlt  []float64
-	nonNullByt  [][]byte
-	nonNullMap  []uint32
-	fltScratch  []float64
-	rowBuf      []byte
-	spansBuf    []ColumnSpan
-	selBuf      []uint32
-	alp         ALPScratch
-	fsst        fsstScratch
-	fsstCol     StructuralColumn
-	nodeBufA    []byte
-	nodeBufB    []byte
-	depthBuf    [cscMaxDepth + 4][]byte
-	tmpBuf      []byte
+	intBuf       []int64
+	deltaBuf     []int64
+	runValInt    []int64
+	runValFlt    []float64
+	runValByt    [][]byte
+	runLens      []int64
+	dictInt      []int64
+	dictFlt      []float64
+	dictByt      [][]byte
+	dictCodes    []int64
+	dictBits     []uint64
+	dictHashKey  []uint64
+	dictHashVal  []int32
+	excPos       []uint32
+	excBits      []uint64
+	packBuf      []uint64
+	nonNullInt   []int64
+	nonNullFlt   []float64
+	nonNullByt   [][]byte
+	nonNullMap   []uint32
+	fltScratch   []float64
+	rowBuf       []byte
+	spansBuf     []ColumnSpan
+	nnDataBuf    []byte
+	nnSpansBuf   []ColumnSpan
+	depthRowBuf  [cscMaxDepth + 4][]byte
+	depthSpanBuf [cscMaxDepth + 4][]ColumnSpan
+	depthLensBuf [cscMaxDepth + 4][]int64
+	selBuf       []uint32
+	alp          ALPScratch
+	fsst         fsstScratch
+	fsstCol      StructuralColumn
+	nodeBufA     []byte
+	nodeBufB     []byte
+	depthBuf     [cscMaxDepth + 4][]byte
+	tmpBuf       []byte
 }
 
 // CascadeView is a validated zero-copy view over a serialized CSC1 frame.

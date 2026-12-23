@@ -26,6 +26,9 @@ import (
 
 const (
 	pgftsCatalogSidecarFilename = "pgfts_indexes.json"
+	pgftsDeadCompactMinDocs     = uint64(16)
+	pgftsDeadCompactNum         = uint64(3) // >= 30% dead docs triggers inline compaction
+	pgftsDeadCompactDen         = uint64(10)
 )
 
 var pgftsMapMagic = [8]byte{'V', 'F', 'M', 'A', 'P', '0', '0', '1'}
@@ -65,6 +68,8 @@ type pgftsIndexEntry struct {
 	posSlots      []int // reusable position -> lexeme index slot table
 	dirty         bool
 	dirtyOps      int
+	deadDocs      uint64
+	compactRuns   uint64
 }
 
 type pgftsRegistrySnap struct {
@@ -398,6 +403,11 @@ func (d *database) pgftsRegistryLocked() (*pgftsRegistry, error) {
 					entry.nextDocID = nextID
 					entry.docIDToKey = idToKey
 					entry.keyToDocID = keyToID
+					for i := 1; i < len(idToKey); i++ {
+						if idToKey[i] == "" {
+							entry.deadDocs++
+						}
+					}
 					loaded = true
 					if rawBP, bpErr := os.ReadFile(entry.vbp1Path); bpErr == nil {
 						if bp, uBPErr := pgfts.UnmarshalBP128Index(rawBP); uBPErr == nil &&
@@ -534,10 +544,22 @@ func (e *pgftsIndexEntry) rebuildBP128Locked(t *table) error {
 	return nil
 }
 
+func (e *pgftsIndexEntry) shouldCompactDeadLocked() bool {
+	if e.nextDocID == 0 || e.deadDocs < pgftsDeadCompactMinDocs {
+		return false
+	}
+	return e.deadDocs*pgftsDeadCompactDen >= e.nextDocID*pgftsDeadCompactNum
+}
+
 func (d *database) rebuildPGFTSEntryLocked(e *pgftsIndexEntry, t *table) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return d.rebuildPGFTSEntryHoldLock(e, t)
+}
+
+func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error {
 	e.nextDocID = 0
+	e.deadDocs = 0
 	e.docIDToKey = make([]string, 1)
 	e.keyToDocID = make(map[string]uint64)
 	e.idx = tin.NewIndexWithAnalyzer(tin.AnalyzerDefault)
@@ -693,6 +715,7 @@ func (e *pgftsIndexEntry) upsertDocLocked(key string, doc []byte) {
 		e.idx.Remove(tin.DocID(oldID))
 		e.idx.AddBytes(tin.DocID(oldID), tokens)
 		e.markBP128DeadLocked(oldID)
+		e.deadDocs++
 		e.bp128Stale = true
 		e.bp128DirtyOps++
 		e.dirty = true
@@ -722,6 +745,7 @@ func (e *pgftsIndexEntry) deleteKeyLocked(key string) {
 	}
 	e.idx.Remove(tin.DocID(oldID))
 	e.markBP128DeadLocked(oldID)
+	e.deadDocs++
 	e.bp128DirtyOps++
 	e.dirty = true
 	e.dirtyOps++
@@ -817,6 +841,7 @@ func (d *database) pgftsOnTruncateTableLocked(tableName string, t *table) {
 	for _, e := range d.pgftsIdx.tableEntries(tableName) {
 		e.mu.Lock()
 		e.nextDocID = 0
+		e.deadDocs = 0
 		e.docIDToKey = make([]string, 1)
 		e.keyToDocID = make(map[string]uint64)
 		e.idx = tin.NewIndexWithAnalyzer(tin.AnalyzerDefault)
@@ -865,7 +890,18 @@ func (d *database) flushPGFTSIndexesLocked() error {
 		}
 		e.mu.Lock()
 		if e.dirty {
-			if e.dirtyOps >= 64 && e.idx != nil && e.idx.Docs() >= 256 {
+			// Synchronous inline dead-doc compaction when >= 30% of postings
+			// are dead on a flush/seal boundary (zero background goroutines).
+			if e.shouldCompactDeadLocked() {
+				if err := d.rebuildPGFTSEntryHoldLock(e, t); err != nil {
+					if firstErr == nil {
+						firstErr = err
+					}
+					e.mu.Unlock()
+					continue
+				}
+				e.compactRuns++
+			} else if e.dirtyOps >= 64 && e.idx != nil && e.idx.Docs() >= 256 {
 				e.idx.Seal()
 			}
 			if err := e.persistLocked(tableGen, d.directorySync); err != nil && firstErr == nil {
