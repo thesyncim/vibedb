@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"syscall"
 
 	"github.com/thesyncim/vibedb/pgwire"
@@ -16,6 +17,9 @@ import (
 )
 
 func main() {
+	if _, set := os.LookupEnv("GOGC"); !set {
+		debug.SetGCPercent(50)
+	}
 	addr := flag.String("addr", "127.0.0.1:15432", "TCP listen address")
 	dir := flag.String("dir", "", "database directory")
 	flag.Parse()

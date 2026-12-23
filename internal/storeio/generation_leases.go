@@ -86,27 +86,73 @@ const (
 	leasesClosed
 )
 
-// GenerationLeases owns a fixed snapshot table. Explicit leases make page
-// lifetime independent of Go GC timing and let copy-on-write reclamation prove
-// that no reader can still dereference a retired extent.
+const (
+	leaseBlockShift = 5
+	leaseBlockSize  = 1 << leaseBlockShift // 32 slots = 4 KiB
+	leaseBlockMask  = leaseBlockSize - 1
+)
+
+type generationLeaseBlock [leaseBlockSize]generationLeaseSlot
+
+// GenerationLeases owns a fixed-capacity snapshot table backed by lazily
+// allocated 4 KiB blocks so small/low-concurrency servers pay 4 KiB instead of
+// 128 KiB per table. Explicit leases make page lifetime independent of Go GC
+// timing and let copy-on-write reclamation prove that no reader can still
+// dereference a retired extent.
 type GenerationLeases struct {
-	slots   []generationLeaseSlot
-	_       [104]byte
-	state   atomic.Uint32
-	_       [124]byte
-	scanned atomic.Uint32
-	_       [124]byte
+	capacity    uint32
+	blocks      []atomic.Pointer[generationLeaseBlock]
+	_           [96]byte
+	allocBlocks atomic.Uint32
+	_           [124]byte
+	state       atomic.Uint32
+	_           [124]byte
+	scanned     atomic.Uint32
+	_           [124]byte
 }
 
-// NewGenerationLeases allocates the complete fixed lease table.
+// NewGenerationLeases creates a bounded lease table, reserving only the first
+// block upfront and allocating additional 4 KiB blocks on demand.
 func NewGenerationLeases(options GenerationLeaseOptions) (*GenerationLeases, error) {
 	normalized, err := options.normalized()
 	if err != nil {
 		return nil, err
 	}
-	return &GenerationLeases{
-		slots: make([]generationLeaseSlot, normalized.MaxLeases),
-	}, nil
+	numBlocks := (normalized.MaxLeases + leaseBlockSize - 1) >> leaseBlockShift
+	l := &GenerationLeases{
+		capacity: uint32(normalized.MaxLeases),
+		blocks:   make([]atomic.Pointer[generationLeaseBlock], numBlocks),
+	}
+	l.blocks[0].Store(new(generationLeaseBlock))
+	l.allocBlocks.Store(1)
+	return l, nil
+}
+
+func (l *GenerationLeases) slotAt(index uint32) *generationLeaseSlot {
+	bi := index >> leaseBlockShift
+	b := l.blocks[bi].Load()
+	if b == nil {
+		nb := new(generationLeaseBlock)
+		if l.blocks[bi].CompareAndSwap(nil, nb) {
+			b = nb
+		} else {
+			b = l.blocks[bi].Load()
+		}
+		for cur := l.allocBlocks.Load(); bi+1 > cur; cur = l.allocBlocks.Load() {
+			if l.allocBlocks.CompareAndSwap(cur, bi+1) {
+				break
+			}
+		}
+	}
+	return &b[index&leaseBlockMask]
+}
+
+func (l *GenerationLeases) residentSlotAt(index uint32) *generationLeaseSlot {
+	b := l.blocks[index>>leaseBlockShift].Load()
+	if b == nil {
+		return nil
+	}
+	return &b[index&leaseBlockMask]
 }
 
 // GenerationLease is a single-owner snapshot token. Do not copy it after
@@ -123,7 +169,9 @@ func (l *GenerationLease) Release() {
 		return
 	}
 	// Only this exact published token can advance the slot to free.
-	l.owner.slots[l.index].token.CompareAndSwap(l.token, (l.token|leasePhaseMask)+1)
+	if slot := l.owner.residentSlotAt(l.index); slot != nil {
+		slot.token.CompareAndSwap(l.token, (l.token|leasePhaseMask)+1)
+	}
 	*l = GenerationLease{}
 }
 
@@ -138,8 +186,8 @@ func (l *GenerationLeases) includeSlot(index uint32) {
 	}
 }
 
-func (l *GenerationLeases) scanSlots() []generationLeaseSlot {
-	return l.slots[:l.scanned.Load()]
+func (l *GenerationLeases) scanLimit() uint32 {
+	return l.scanned.Load()
 }
 
 // Acquire protects generation until the returned lease is released.
@@ -147,31 +195,44 @@ func (l *GenerationLeases) Acquire(generation uint64) (GenerationLease, error) {
 	if l == nil || generationLeaseState(l.state.Load()) != leasesOpen {
 		return GenerationLease{}, ErrGenerationLeasesClosed
 	}
-	n := uint32(len(l.slots))
-	index := epochSlotHint() % n
-	for probe := uint32(0); probe < n; probe++ {
-		if probe != 0 {
-			index++
-			if index == n {
-				index = 0
+	total := l.capacity
+	for {
+		curBlocks := l.allocBlocks.Load()
+		curCap := curBlocks << leaseBlockShift
+		if curCap > total {
+			curCap = total
+		}
+		index := epochSlotHint() % curCap
+		for probe := uint32(0); probe < curCap; probe++ {
+			if probe != 0 {
+				index++
+				if index == curCap {
+					index = 0
+				}
 			}
+			l.includeSlot(index)
+			slot := l.slotAt(index)
+			free := slot.token.Load()
+			if free&leasePhaseMask != 0 || !slot.token.CompareAndSwap(free, free+leaseReserved) {
+				continue
+			}
+			if generationLeaseState(l.state.Load()) != leasesOpen {
+				slot.token.Store(free)
+				return GenerationLease{}, ErrGenerationLeasesClosed
+			}
+			token := free + leasePublished
+			slot.generation.Store(generation)
+			slot.token.Store(token)
+			return GenerationLease{owner: l, index: index, token: token}, nil
 		}
-		l.includeSlot(index)
-		slot := &l.slots[index]
-		free := slot.token.Load()
-		if free&leasePhaseMask != 0 || !slot.token.CompareAndSwap(free, free+leaseReserved) {
-			continue
+		if curCap >= total {
+			return GenerationLease{}, ErrLeaseCapacity
 		}
-		if generationLeaseState(l.state.Load()) != leasesOpen {
-			slot.token.Store(free)
-			return GenerationLease{}, ErrGenerationLeasesClosed
-		}
-		token := free + leasePublished
-		slot.generation.Store(generation)
-		slot.token.Store(token)
-		return GenerationLease{owner: l, index: index, token: token}, nil
+		// All currently allocated blocks are full; bring the next block online.
+		nextIndex := curCap
+		_ = l.slotAt(nextIndex)
+		l.includeSlot(nextIndex)
 	}
-	return GenerationLease{}, ErrLeaseCapacity
 }
 
 // Minimum returns the oldest active generation. If no reader is active it
@@ -182,9 +243,13 @@ func (l *GenerationLeases) Minimum(current uint64) uint64 {
 		return generationSuccessor(current)
 	}
 	minimum := generationSuccessor(current)
-	slots := l.scanSlots()
-	for i := range slots {
-		if gen, active := slots[i].load(); active && gen < minimum {
+	limit := l.scanLimit()
+	for i := uint32(0); i < limit; i++ {
+		slot := l.residentSlotAt(i)
+		if slot == nil {
+			continue
+		}
+		if gen, active := slot.load(); active && gen < minimum {
 			minimum = gen
 		}
 	}
@@ -199,8 +264,13 @@ func (l *GenerationLeases) Pins(generation uint64) bool {
 	if l == nil {
 		return false
 	}
-	for i := range l.scanSlots() {
-		if gen, active := l.slots[i].load(); active && (gen == 0 || gen == generation) {
+	limit := l.scanLimit()
+	for i := uint32(0); i < limit; i++ {
+		slot := l.residentSlotAt(i)
+		if slot == nil {
+			continue
+		}
+		if gen, active := slot.load(); active && (gen == 0 || gen == generation) {
 			return true
 		}
 	}
@@ -215,8 +285,13 @@ func (l *GenerationLeases) AnyActive() bool {
 	if l == nil {
 		return false
 	}
-	for i := range l.scanSlots() {
-		if l.slots[i].token.Load()&leasePhaseMask != 0 {
+	limit := l.scanLimit()
+	for i := uint32(0); i < limit; i++ {
+		slot := l.residentSlotAt(i)
+		if slot == nil {
+			continue
+		}
+		if slot.token.Load()&leasePhaseMask != 0 {
 			return true
 		}
 	}
@@ -230,8 +305,13 @@ func (l *GenerationLeases) AnyAtOrAfter(generation uint64) bool {
 	if l == nil {
 		return false
 	}
-	for i := range l.scanSlots() {
-		if gen, active := l.slots[i].load(); active && (gen == 0 || gen >= generation) {
+	limit := l.scanLimit()
+	for i := uint32(0); i < limit; i++ {
+		slot := l.residentSlotAt(i)
+		if slot == nil {
+			continue
+		}
+		if gen, active := slot.load(); active && (gen == 0 || gen >= generation) {
 			return true
 		}
 	}
@@ -244,11 +324,16 @@ func (l *GenerationLeases) Stats(current uint64) GenerationLeaseStats {
 		return GenerationLeaseStats{MinimumGeneration: generationSuccessor(current)}
 	}
 	stats := GenerationLeaseStats{
-		Capacity:          uint64(len(l.slots)),
+		Capacity:          uint64(l.capacity),
 		MinimumGeneration: generationSuccessor(current),
 	}
-	for i := range l.scanSlots() {
-		if gen, active := l.slots[i].load(); active {
+	limit := l.scanLimit()
+	for i := uint32(0); i < limit; i++ {
+		slot := l.residentSlotAt(i)
+		if slot == nil {
+			continue
+		}
+		if gen, active := slot.load(); active {
 			stats.Active++
 			stats.MinimumGeneration = min(stats.MinimumGeneration, gen)
 		}
