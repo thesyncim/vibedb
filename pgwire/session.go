@@ -313,6 +313,9 @@ func (s *session) setTransport(conn net.Conn) {
 	s.conn = conn
 	s.r = newReader(conn, 16<<10)
 	s.w = newWriter(conn, retainedBuffer)
+	// The accepted connection may carry a leftover startup/handshake deadline.
+	s.readDeadlineArmed = true
+	s.writeDeadlineArmed = true
 	// bufio.Writer may flush from inside Write when one DataRow is larger than
 	// its buffer. Arming only session.flush is therefore too late: the socket
 	// write has already happened. Refresh immediately before every operation
