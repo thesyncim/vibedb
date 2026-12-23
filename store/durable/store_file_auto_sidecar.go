@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -23,6 +24,7 @@ const (
 	// AutoSidecarDefaultMaxCard bounds automatic dictionary cardinality for VBD1.
 	AutoSidecarDefaultMaxCard = 4096
 
+	autoSidecarDebounce      = 50 * time.Millisecond
 	autoSidecarMaxSampleDocs = 64
 	autoSidecarMaxIntCols    = 16
 	autoSidecarMaxDictCols   = 16
@@ -31,7 +33,175 @@ const (
 var (
 	autoSidecarCloseHooksMu sync.Mutex
 	autoSidecarCloseHooks   atomic.Pointer[[]func([16]byte)]
+	autoSidecarWorkers      sync.Map // map[*Table]*autoSidecarWorker (deleted in closeAutoSidecar)
 )
+
+// autoSidecarWorker coalesces checkpoint/flush refresh triggers into a single
+// debounced background goroutine so Flush and Checkpoint never block the write
+// critical path on a full-corpus .vsb1 rebuild.
+type autoSidecarWorker struct {
+	mu          sync.Mutex
+	started     bool
+	closing     bool
+	flushOnStop bool
+	dirty       bool
+	running     bool
+	idle        *sync.Cond
+	kickCh      chan struct{}
+	stopCh      chan struct{}
+	doneCh      chan struct{}
+}
+
+func getOrCreateAutoSidecarWorker(c *Table) *autoSidecarWorker {
+	if v, ok := autoSidecarWorkers.Load(c); ok {
+		return v.(*autoSidecarWorker)
+	}
+	w := &autoSidecarWorker{}
+	w.idle = sync.NewCond(&w.mu)
+	actual, _ := autoSidecarWorkers.LoadOrStore(c, w)
+	return actual.(*autoSidecarWorker)
+}
+
+func (w *autoSidecarWorker) trigger(c *Table) {
+	w.mu.Lock()
+	if w.closing {
+		w.mu.Unlock()
+		return
+	}
+	w.dirty = true
+	if !w.started {
+		w.started = true
+		w.kickCh = make(chan struct{}, 1)
+		w.stopCh = make(chan struct{})
+		w.doneCh = make(chan struct{})
+		go w.loop(c)
+	}
+	select {
+	case w.kickCh <- struct{}{}:
+	default:
+	}
+	w.mu.Unlock()
+}
+
+func (w *autoSidecarWorker) loop(c *Table) {
+	defer close(w.doneCh)
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		select {
+		case <-w.stopCh:
+			w.runFinalIfRequested(c)
+			return
+		case <-w.kickCh:
+		}
+		if timer == nil {
+			timer = time.NewTimer(autoSidecarDebounce)
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(autoSidecarDebounce)
+		}
+		select {
+		case <-w.stopCh:
+			w.runFinalIfRequested(c)
+			return
+		case <-timer.C:
+		}
+		w.mu.Lock()
+		if !w.dirty {
+			w.mu.Unlock()
+			continue
+		}
+		w.dirty = false
+		w.running = true
+		w.mu.Unlock()
+
+		c.runAutoSidecarRefreshOnce()
+
+		w.mu.Lock()
+		w.running = false
+		if !w.dirty {
+			w.idle.Broadcast()
+		}
+		w.mu.Unlock()
+	}
+}
+
+func (w *autoSidecarWorker) runFinalIfRequested(c *Table) {
+	w.mu.Lock()
+	doFinal := w.flushOnStop && w.dirty
+	w.dirty = false
+	if doFinal {
+		w.running = true
+	}
+	w.mu.Unlock()
+	if doFinal {
+		c.runAutoSidecarRefreshOnce()
+		w.mu.Lock()
+		w.running = false
+		w.idle.Broadcast()
+		w.mu.Unlock()
+	} else {
+		w.mu.Lock()
+		w.idle.Broadcast()
+		w.mu.Unlock()
+	}
+}
+
+// drainAutoSidecarWorker stops any background refresh worker for c and waits
+// until it exits. When flushPending is true, a previously triggered dirty build
+// runs once before exit so Flush+Close persists the sidecar cleanly.
+// Must NOT be called while holding c.writer or c.autoSidecarMu.
+func (c *Table) drainAutoSidecarWorker(flushPending bool) {
+	if c == nil {
+		return
+	}
+	v, ok := autoSidecarWorkers.Load(c)
+	if !ok {
+		return
+	}
+	w := v.(*autoSidecarWorker)
+	w.mu.Lock()
+	if !w.started {
+		w.closing = true
+		w.mu.Unlock()
+		return
+	}
+	if !w.closing {
+		w.closing = true
+		w.flushOnStop = flushPending
+		close(w.stopCh)
+	}
+	doneCh := w.doneCh
+	w.mu.Unlock()
+	<-doneCh
+}
+
+// waitAutoSidecarIdle waits for any currently queued/running async refresh to
+// settle (used by tests verifying asynchronous Flush refresh).
+func (c *Table) waitAutoSidecarIdle() {
+	if c == nil {
+		return
+	}
+	v, ok := autoSidecarWorkers.Load(c)
+	if !ok {
+		return
+	}
+	w := v.(*autoSidecarWorker)
+	w.mu.Lock()
+	for w.started && !w.closing && (w.dirty || w.running) {
+		w.idle.Wait()
+	}
+	w.mu.Unlock()
+}
 
 // RegisterAutoSidecarCloseHook registers a callback invoked with a table's
 // StoreID immediately before its auto-loaded VSB1 mmap sidecar is unmapped on
@@ -169,6 +339,8 @@ func (c *Table) closeAutoSidecar() {
 	if c == nil {
 		return
 	}
+	c.drainAutoSidecarWorker(false)
+	autoSidecarWorkers.Delete(c)
 	runAutoSidecarCloseHooks(c.storeID)
 	c.autoSidecarMu.Lock()
 	cur := c.autoSidecar.Swap(nil)
@@ -183,11 +355,21 @@ func (c *Table) closeAutoSidecar() {
 	}
 }
 
-// maybeRefreshAutoSidecar persists and RCU-publishes an updated VSB1 bundle on
-// clean checkpoint/flush boundaries when the table meets AutoSidecarMinRows.
-// Best-effort: failures never fail Flush or Checkpoint.
+// maybeRefreshAutoSidecar schedules a coalesced, debounced background refresh
+// of c's VSB1 sidecar bundle without blocking Flush or Checkpoint on the write
+// critical path.
 func (c *Table) maybeRefreshAutoSidecar() {
-	if c == nil || c.isColumnar() || c.closed {
+	if c == nil || c.isColumnar() {
+		return
+	}
+	if c.primaryUnifiedOverlay != nil && c.primaryUnifiedOverlay.hasPending() {
+		return
+	}
+	getOrCreateAutoSidecarWorker(c).trigger(c)
+}
+
+func (c *Table) runAutoSidecarRefreshOnce() {
+	if c == nil || c.isColumnar() {
 		return
 	}
 	if c.primaryUnifiedOverlay != nil && c.primaryUnifiedOverlay.hasPending() {

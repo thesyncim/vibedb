@@ -5,8 +5,10 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
+	"time"
 )
 
 func seedAutoSidecarTable(t testing.TB, tbl *Table, rows int) {
@@ -61,11 +63,12 @@ func TestAutoSidecarLifecycleAndFailClosed(t *testing.T) {
 		t.Fatal("small table unexpectedly attached AutoSidecarBundle")
 	}
 
-	// 2. Grow past AutoSidecarMinRows (4096 rows): Flush auto-discovers, persists, and RCU-publishes.
+	// 2. Grow past AutoSidecarMinRows (4096 rows): Flush schedules async debounced refresh.
 	seedAutoSidecarTable(t, tbl, 4096)
 	if err := tbl.Flush(); err != nil {
 		t.Fatal(err)
 	}
+	tbl.waitAutoSidecarIdle()
 	if _, err := os.Stat(sidePath); err != nil {
 		t.Fatalf("expected auto sidecar at %s: %v", sidePath, err)
 	}
@@ -186,6 +189,7 @@ func TestAutoSidecarLifecycleAndFailClosed(t *testing.T) {
 		_ = f3.Close()
 		t.Fatal(err)
 	}
+	tbl3.waitAutoSidecarIdle()
 	if tbl3.AutoSidecarBundle() == nil {
 		_ = tbl3.Close()
 		_ = f3.Close()
@@ -225,6 +229,57 @@ func TestAutoSidecarLifecycleAndFailClosed(t *testing.T) {
 	defer tbl4.Close()
 	if tbl4.AutoSidecarBundle() != nil {
 		t.Fatal("expected nil AutoSidecarBundle on stale .vsb1")
+	}
+}
+
+func TestAutoSidecarAsyncCoalescingAndNoLeak(t *testing.T) {
+	baseGoroutines := runtime.NumGoroutine()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "coalesce.vjc")
+	f, err := os.Create(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl, err := Create(f, Options{ResidentBytes: 64 << 20, Backend: BackendPortable, MaxBatchDocuments: 128})
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	seedAutoSidecarTable(t, tbl, 2048)
+
+	// Burst of back-to-back Flush calls must stay non-blocking and coalesce into
+	// a single background worker goroutine with zero leaks after Close.
+	for i := range 8 {
+		if err := tbl.Update(func(b *WriteBatch) error {
+			return b.Put(fmt.Appendf(nil, "burst-%d", i), fmt.Appendf(nil, `{"id":%d,"amount":%d,"score":%d,"country":"US","status":"ok"}`, 10000+i, 100+i, i))
+		}); err != nil {
+			_ = tbl.Close()
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := tbl.Flush(); err != nil {
+			_ = tbl.Close()
+			_ = f.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := tbl.Close(); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, ok := autoSidecarWorkers.Load(tbl); ok {
+		t.Fatal("autoSidecarWorkers entry leaked after Table.Close")
+	}
+	if _, err := os.Stat(dbPath + AutoSidecarSuffix); err != nil {
+		t.Fatalf("expected sidecar persisted on Close drain: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for runtime.NumGoroutine() > baseGoroutines && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := runtime.NumGoroutine(); got > baseGoroutines {
+		t.Fatalf("goroutines leaked after Close: got %d want <= %d", got, baseGoroutines)
 	}
 }
 
