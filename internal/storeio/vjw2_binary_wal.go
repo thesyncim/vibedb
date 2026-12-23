@@ -753,19 +753,3 @@ func (w *VJWGroupWAL) Close() error {
 	})
 	return w.closeErr
 }
-
-// Compatibility aliases retained strictly for sql/driver/sota_engine_bridge.go.
-type (
-	VJW2Op     = VJWOp
-	VJW2Record = VJWRecord
-)
-
-const (
-	VJW2OpPut    = VJWOpPut
-	VJW2OpDelete = VJWOpDelete
-)
-
-// ScanVJW2Stream forwards to ScanVJWStream for out-of-scope callers.
-func ScanVJW2Stream(raw []byte, fn func(rec VJWRecord) error) (int, uint64, error) {
-	return ScanVJWStream(raw, fn)
-}
