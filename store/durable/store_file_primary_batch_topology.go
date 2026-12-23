@@ -36,11 +36,31 @@ func (c *Table) canAbsorbOverlayIntoBatchTopology(
 		if len(c.primaryPendingParents) != 1 ||
 			c.primaryPendingParents[0].resident.Bucket != source ||
 			c.primaryExactActive() || c.isColumnar() ||
+			c.cache == nil ||
 			state == nil || state.root.IndexCount != 0 ||
 			primarySlotGeometryMaintained(state.root) {
 			return false
 		}
-		return true
+		// A buffered pending parent may carry volatile overflow heads above
+		// primaryCheckpointBaseState().fileEnd; splitting it straight into a
+		// durable structural transaction would publish dangling refs without
+		// restaging those chains. Fall back to flushPendingForStructural().
+		pending := c.primaryPendingParents[0]
+		if pending.volatileRef == (storeio.PageRef{}) {
+			return false
+		}
+		lease, err := c.cache.Acquire(pending.volatileRef)
+		if err != nil {
+			return false
+		}
+		defer lease.Release()
+		if storeio.PrimaryLeafClassPayload(lease.Payload()) != storeio.CommonPrimaryLeafCompact {
+			return false
+		}
+		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+			lease.Header(), lease.Payload(), c.storeID, pending.resident.Bucket,
+		)
+		return ok && !stripe.HasOverflowRows()
 	}
 	return c.primaryUnifiedOverlay.hasPending() &&
 		c.primaryUnifiedOverlay.pendingBucket(source)
