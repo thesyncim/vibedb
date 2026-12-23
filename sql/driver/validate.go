@@ -173,6 +173,9 @@ func (c *conn) validateSurfaceContext(
 		if ok, err := c.db.validateDropHNSWIndexLocked(statement.DropIndex); ok {
 			return err
 		}
+		if statement.DropIndex != nil && c.db.sidecarIndexNameExistsLocked(statement.DropIndex.Name) {
+			return nil
+		}
 		_, _, err := c.db.resolveDropIndexLocked(statement.DropIndex)
 		return err
 	}
