@@ -147,10 +147,10 @@ func (u *Upsert) decide(rows *tableaccess.Changes) error {
 			return err
 		}
 	} else {
-		u.keys, u.docs = u.keys[:0], u.docs[:0]
+		u.keys = slices.Grow(u.keys[:0], n)[:n]
+		u.docs = slices.Grow(u.docs[:0], n)[:n]
 		for i := range n {
-			key, doc := rows.New(i)
-			u.keys, u.docs = append(u.keys, key), append(u.docs, doc)
+			u.keys[i], u.docs[i] = rows.New(i)
 		}
 		if err := u.look(&u.batch, u.keys, u.docs); err != nil {
 			return err
@@ -202,9 +202,9 @@ func (u *Upsert) look(l *lookup, keys, docs [][]byte) error {
 	if held == 0 || !u.wrote {
 		return nil
 	}
-	l.keys = l.keys[:0]
+	l.keys = slices.Grow(l.keys[:0], held)[:held]
 	for i := range held {
-		l.keys = append(l.keys, l.holders.Key(i))
+		l.keys[i] = l.holders.Key(i)
 	}
 	l.touched = slices.Grow(l.touched[:0], held)[:held]
 	clear(l.touched)
@@ -279,18 +279,28 @@ func (u *Upsert) row(rows *tableaccess.Changes, i, at int) error {
 // Release drops scratch that grew past maxBytes, for an Upsert its owner
 // pools, and everything the last statement gave it.
 func (u *Upsert) Release(maxBytes int) {
-	if cap(u.arena)+24*(cap(u.keys)+cap(u.docs))+8*cap(u.changed.slots)+u.batch.bytes()+u.again.bytes() > maxBytes {
+	slotBytes := 0
+	if !u.changed.isInline() {
+		slotBytes = 8 * cap(u.changed.slots)
+	}
+	if cap(u.arena)+24*(cap(u.keys)+cap(u.docs))+slotBytes+u.batch.bytes()+u.again.bytes() > maxBytes {
 		*u = Upsert{}
 		return
 	}
 	u.Rows, u.Rules, u.Table, u.Writer, u.Action = nil, nil, nil, nil, nil
 }
 
-// hashSet is an open-addressed set of hashes, half full at most. Zero is no
-// member.
+// hashSet is a pointer-free (noscan) open-addressed set of hashes, half full
+// at most. Zero is no member. Up to 8 entries fit in the inline slab with zero
+// heap allocations.
 type hashSet struct {
-	slots []uint64
-	n     int
+	inline [16]uint64
+	slots  []uint64
+	n      int
+}
+
+func (s *hashSet) isInline() bool {
+	return len(s.slots) == 0 || &s.slots[0] == &s.inline[0]
 }
 
 func (s *hashSet) reset() {
@@ -325,10 +335,17 @@ func (s *hashSet) slot(h uint64) uint64 {
 func (s *hashSet) add(hashes []uint64) {
 	if need := 2 * (s.n + len(hashes)); need > len(s.slots) && len(hashes) != 0 {
 		old := s.slots
-		s.slots = make([]uint64, max(16, 1<<bits.Len(uint(need))))
-		for _, h := range old {
-			if h != 0 {
-				s.slots[s.slot(h)] = h
+		if need <= len(s.inline) {
+			s.slots = s.inline[:]
+		} else {
+			size := 1 << bits.Len(uint(need-1))
+			s.slots = make([]uint64, size)
+		}
+		if len(old) != 0 && &old[0] != &s.slots[0] {
+			for _, h := range old {
+				if h != 0 {
+					s.slots[s.slot(h)] = h
+				}
 			}
 		}
 	}
