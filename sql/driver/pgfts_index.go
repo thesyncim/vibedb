@@ -26,7 +26,6 @@ import (
 
 const (
 	pgftsCatalogSidecarFilename = "pgfts_indexes.json"
-	bp128LazyRebuildThreshold   = 32
 )
 
 var pgftsMapMagic = [8]byte{'V', 'F', 'M', 'A', 'P', '0', '0', '1'}
@@ -1064,13 +1063,13 @@ func compilePGFTSQueryPlan(sel *sqlast.SelectStmt) *pgftsQueryPlan {
 
 func (e *pgftsIndexEntry) ensureBP128(t *table) {
 	e.mu.RLock()
-	needRebuild := e.bp128 == nil || (e.bp128Stale && e.bp128DirtyOps >= bp128LazyRebuildThreshold)
+	needRebuild := e.bp128 == nil || e.bp128Stale
 	e.mu.RUnlock()
 	if !needRebuild || t == nil || t.collection == nil {
 		return
 	}
 	e.mu.Lock()
-	if e.bp128 == nil || (e.bp128Stale && e.bp128DirtyOps >= bp128LazyRebuildThreshold) {
+	if e.bp128 == nil || e.bp128Stale {
 		_ = e.rebuildBP128Locked(t)
 	}
 	e.mu.Unlock()

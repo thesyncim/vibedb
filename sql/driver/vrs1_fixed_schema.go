@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -76,7 +77,12 @@ func compileTableVRS1Schema(meta *tableMeta) (schema *durable.TypedTupleSchema, 
 			// byte-for-byte SQL formatting while VRS1 structural codecs compress them.
 			kind = durable.TypedColText
 		default:
-			return nil, -1, nil, false
+			if sqlTypeUpper == "TSVECTOR" {
+				// Generated/stored tsvector values are exact UTF-8 strings.
+				kind = durable.TypedColText
+			} else {
+				return nil, -1, nil, false
+			}
 		}
 		if meta.PrimaryKey != "" && f.Path == meta.PrimaryKey && kind == durable.TypedColInt64 {
 			pkCol = i
@@ -1220,6 +1226,12 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 
 	// Re-check snapshot identity after any auto-build (concurrent write fallback).
 	if !idx.MatchesTableState(col) {
+		return nil, false, nil
+	}
+
+	// Defer single non-PK equality COUNT(*) to an attached fresh AutoSidecar
+	// BSI/dict index, which avoids a full VRS1 column scan.
+	if vrs1ShouldDeferToAutoSidecar(col, meta, idx, plan) {
 		return nil, false, nil
 	}
 
@@ -2710,6 +2722,323 @@ func (r *vrs1Rows) prepareColumns(idx *durable.TableVRS1Index) error {
 		}
 	}
 	return nil
+}
+
+func (r *vrs1Rows) materializeIntoResult(fr *fastQueryResult) (query.Cursor, error) {
+	headers := r.plan.outHeaders
+	if r.closed || r.cur >= r.end {
+		fr.reset(headers, 0)
+		return query.NewResultCursor(&fr.res)
+	}
+	if r.plan.shape == vrs1ShapeCountAll {
+		return fr.setSingleInt64(headers, r.countVal)
+	}
+	numRows := r.end - r.cur
+	numCols := len(headers)
+	fr.reset(headers, numRows)
+	cols := fr.res.Columns
+
+	if r.isAgg {
+		for outRow := range numRows {
+			pos := r.cur + outRow
+			gi := r.groupOrder[pos]
+			base := gi * r.numAggOutputs
+			for i := range numCols {
+				if i >= r.numAggOutputs {
+					cols[i].Cells[outRow] = query.NullCell()
+					continue
+				}
+				ao := r.plan.aggOutputs[i]
+				if ao.agg == sqlast.AggNone {
+					k := &r.groupKeys[gi]
+					if k.isNull {
+						cols[i].Cells[outRow] = query.NullCell()
+						continue
+					}
+					switch r.plan.groupKind {
+					case durable.TypedColInt64, durable.TypedColTimestamp:
+						cols[i].Cells[outRow] = query.Int64Cell(k.i64)
+					case durable.TypedColFloat64:
+						cols[i].Cells[outRow] = fr.appendFloat64Cell(k.f64)
+					case durable.TypedColBool:
+						cols[i].Cells[outRow] = query.BoolCell(k.bol)
+					case durable.TypedColText:
+						cell, err := fr.appendTextCell(r.groupTextArena[k.tOff : k.tOff+k.tLen])
+						if err != nil {
+							return query.Cursor{}, err
+						}
+						cols[i].Cells[outRow] = cell
+					default:
+						cols[i].Cells[outRow] = query.NullCell()
+					}
+					continue
+				}
+				acc := &r.groupAggs[base+i]
+				if ao.agg == sqlast.AggCount {
+					cols[i].Cells[outRow] = query.Int64Cell(acc.count)
+					continue
+				}
+				if !acc.hasVal {
+					cols[i].Cells[outRow] = query.NullCell()
+					continue
+				}
+				switch ao.agg {
+				case sqlast.AggSum:
+					if ao.colKind == durable.TypedColInt64 || ao.colKind == durable.TypedColTimestamp {
+						cols[i].Cells[outRow] = query.Int64Cell(acc.sumI64)
+					} else {
+						cols[i].Cells[outRow] = fr.appendFloat64Cell(acc.sumF64)
+					}
+				case sqlast.AggAvg:
+					if ao.colKind == durable.TypedColInt64 || ao.colKind == durable.TypedColTimestamp {
+						cols[i].Cells[outRow] = fr.appendFloat64Cell(float64(acc.sumI64) / float64(acc.count))
+					} else {
+						cols[i].Cells[outRow] = fr.appendFloat64Cell(acc.sumF64 / float64(acc.count))
+					}
+				case sqlast.AggMin:
+					switch ao.colKind {
+					case durable.TypedColInt64, durable.TypedColTimestamp:
+						cols[i].Cells[outRow] = query.Int64Cell(acc.minI64)
+					case durable.TypedColFloat64:
+						cols[i].Cells[outRow] = fr.appendFloat64Cell(acc.minF64)
+					case durable.TypedColBool:
+						cols[i].Cells[outRow] = query.BoolCell(acc.minBol)
+					case durable.TypedColText:
+						cell, err := fr.appendTextCell(r.groupTextArena[acc.minOff : acc.minOff+acc.minLen])
+						if err != nil {
+							return query.Cursor{}, err
+						}
+						cols[i].Cells[outRow] = cell
+					default:
+						cols[i].Cells[outRow] = query.NullCell()
+					}
+				case sqlast.AggMax:
+					switch ao.colKind {
+					case durable.TypedColInt64, durable.TypedColTimestamp:
+						cols[i].Cells[outRow] = query.Int64Cell(acc.maxI64)
+					case durable.TypedColFloat64:
+						cols[i].Cells[outRow] = fr.appendFloat64Cell(acc.maxF64)
+					case durable.TypedColBool:
+						cols[i].Cells[outRow] = query.BoolCell(acc.maxBol)
+					case durable.TypedColText:
+						cell, err := fr.appendTextCell(r.groupTextArena[acc.maxOff : acc.maxOff+acc.maxLen])
+						if err != nil {
+							return query.Cursor{}, err
+						}
+						cols[i].Cells[outRow] = cell
+					default:
+						cols[i].Cells[outRow] = query.NullCell()
+					}
+				}
+			}
+		}
+		return query.NewResultCursor(&fr.res)
+	}
+
+	if r.isPoint {
+		for i := range numCols {
+			if i >= len(r.plan.colKinds) || r.pointNul[i] {
+				cols[i].Cells[0] = query.NullCell()
+				continue
+			}
+			switch r.plan.colKinds[i] {
+			case durable.TypedColInt64, durable.TypedColTimestamp:
+				cols[i].Cells[0] = query.Int64Cell(r.pointInt[i])
+			case durable.TypedColFloat64:
+				cols[i].Cells[0] = fr.appendFloat64Cell(r.pointFlt[i])
+			case durable.TypedColBool:
+				cols[i].Cells[0] = query.BoolCell(r.pointBol[i])
+			case durable.TypedColText:
+				cell, err := fr.appendTextCell(r.pointTxt[i])
+				if err != nil {
+					return query.Cursor{}, err
+				}
+				cols[i].Cells[0] = cell
+			default:
+				cols[i].Cells[0] = query.NullCell()
+			}
+		}
+		return query.NewResultCursor(&fr.res)
+	}
+
+	for i := range numCols {
+		dst := cols[i].Cells
+		if i >= len(r.cols) {
+			for outRow := range numRows {
+				dst[outRow] = query.NullCell()
+			}
+			continue
+		}
+		if r.lateMat && r.lateMask[i] {
+			nuls := r.lateNuls[i]
+			switch r.plan.colKinds[i] {
+			case durable.TypedColInt64, durable.TypedColTimestamp:
+				ints := r.lateInts[i]
+				for outRow := range numRows {
+					pos := r.cur + outRow
+					if r.reverseSeq {
+						pos = r.end - 1 - outRow
+					}
+					if nuls[pos] {
+						dst[outRow] = query.NullCell()
+					} else {
+						dst[outRow] = query.Int64Cell(ints[pos])
+					}
+				}
+			case durable.TypedColText:
+				txts := r.lateTxts[i]
+				for outRow := range numRows {
+					pos := r.cur + outRow
+					if r.reverseSeq {
+						pos = r.end - 1 - outRow
+					}
+					if nuls[pos] {
+						dst[outRow] = query.NullCell()
+						continue
+					}
+					cell, err := fr.appendTextCell(txts[pos])
+					if err != nil {
+						return query.Cursor{}, err
+					}
+					dst[outRow] = cell
+				}
+			default:
+				for outRow := range numRows {
+					dst[outRow] = query.NullCell()
+				}
+			}
+			continue
+		}
+		cb := &r.cols[i]
+		nulls := cb.nulls
+		hasNulls := len(nulls) != 0
+		switch cb.kind {
+		case durable.TypedColInt64, durable.TypedColTimestamp:
+			ints := cb.ints
+			for outRow := range numRows {
+				var row int
+				if r.reverseSeq {
+					row = r.end - 1 - outRow
+				} else {
+					pos := r.cur + outRow
+					row = pos
+					if r.useRowList {
+						row = r.rowList[pos]
+					}
+				}
+				if hasNulls && (nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
+					dst[outRow] = query.NullCell()
+				} else {
+					dst[outRow] = query.Int64Cell(ints[row])
+				}
+			}
+		case durable.TypedColFloat64:
+			floats := cb.floats
+			for outRow := range numRows {
+				var row int
+				if r.reverseSeq {
+					row = r.end - 1 - outRow
+				} else {
+					pos := r.cur + outRow
+					row = pos
+					if r.useRowList {
+						row = r.rowList[pos]
+					}
+				}
+				if hasNulls && (nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
+					dst[outRow] = query.NullCell()
+				} else {
+					dst[outRow] = fr.appendFloat64Cell(floats[row])
+				}
+			}
+		case durable.TypedColBool:
+			bools := cb.bools
+			for outRow := range numRows {
+				var row int
+				if r.reverseSeq {
+					row = r.end - 1 - outRow
+				} else {
+					pos := r.cur + outRow
+					row = pos
+					if r.useRowList {
+						row = r.rowList[pos]
+					}
+				}
+				if hasNulls && (nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
+					dst[outRow] = query.NullCell()
+				} else {
+					dst[outRow] = query.BoolCell(bools[row])
+				}
+			}
+		case durable.TypedColText:
+			spans := cb.tSpans
+			for outRow := range numRows {
+				var row int
+				if r.reverseSeq {
+					row = r.end - 1 - outRow
+				} else {
+					pos := r.cur + outRow
+					row = pos
+					if r.useRowList {
+						row = r.rowList[pos]
+					}
+				}
+				if hasNulls && (nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
+					dst[outRow] = query.NullCell()
+					continue
+				}
+				cell, err := fr.appendTextCell(spans[row])
+				if err != nil {
+					return query.Cursor{}, err
+				}
+				dst[outRow] = cell
+			}
+		default:
+			for outRow := range numRows {
+				dst[outRow] = query.NullCell()
+			}
+		}
+	}
+	return query.NewResultCursor(&fr.res)
+}
+
+func vrs1ShouldDeferToAutoSidecar(col *durable.Table, meta *tableMeta, idx *durable.TableVRS1Index, plan vrs1QueryPlan) bool {
+	if plan.shape != vrs1ShapeAgg || plan.hasGroupBy || plan.hasLimit {
+		return false
+	}
+	if len(plan.aggOutputs) != 1 || plan.aggOutputs[0].agg != sqlast.AggCount || plan.aggOutputs[0].col != -1 {
+		return false
+	}
+	if len(plan.preds) != 1 || plan.preds[0].negated || plan.preds[0].exprKind != sqlast.ExprCompare || plan.preds[0].op != sqlast.OpEq {
+		return false
+	}
+	p0 := plan.preds[0]
+	if idx != nil && p0.col == idx.PKCol {
+		return false
+	}
+	if meta == nil || meta.Schema == nil || p0.col < 0 || p0.col >= len(meta.Schema.Fields) {
+		return false
+	}
+	sb := col.AutoSidecarBundle()
+	if sb == nil || sb.Identity.Generation != col.Generation() {
+		return false
+	}
+	colPath := meta.Schema.Fields[p0.col].Path
+	switch p0.kind {
+	case durable.TypedColText:
+		if sb.Dict != nil {
+			if _, ok := sb.Dict.Column(colPath); ok {
+				return true
+			}
+		}
+	case durable.TypedColInt64:
+		if sb.Int != nil {
+			if _, ok := sb.Int.Column(colPath); ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (r *vrs1Rows) Columns() []string { return r.plan.outHeaders }
