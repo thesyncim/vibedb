@@ -64,13 +64,37 @@ type ClusterConfig struct {
 // metadata validation and does not check the unique-key locality invariant,
 // which needs the catalog.
 func (c ClusterConfig) Validate() error {
-	specs := make(map[DistributionName]DistributionSpec, len(c.Distributions))
-	for _, spec := range c.Distributions {
+	const smallLimit = 16
+	var specs map[DistributionName]DistributionSpec
+	if len(c.Distributions) > smallLimit {
+		specs = make(map[DistributionName]DistributionSpec, len(c.Distributions))
+	}
+	lookupSpec := func(name DistributionName) (DistributionSpec, bool) {
+		if specs != nil {
+			s, ok := specs[name]
+			return s, ok
+		}
+		for i := range c.Distributions {
+			if c.Distributions[i].Name == name {
+				return c.Distributions[i], true
+			}
+		}
+		return DistributionSpec{}, false
+	}
+	for i, spec := range c.Distributions {
 		if spec.Name == "" {
 			return &PlacementError{Reason: "distribution has an empty name"}
 		}
-		if _, dup := specs[spec.Name]; dup {
-			return &PlacementError{Reason: "duplicate distribution " + string(spec.Name)}
+		if specs != nil {
+			if _, dup := specs[spec.Name]; dup {
+				return &PlacementError{Reason: "duplicate distribution " + string(spec.Name)}
+			}
+		} else {
+			for j := 0; j < i; j++ {
+				if c.Distributions[j].Name == spec.Name {
+					return &PlacementError{Reason: "duplicate distribution " + string(spec.Name)}
+				}
+			}
 		}
 		if spec.Arity < 1 || spec.Arity > KeyspaceWidth {
 			return &PlacementError{Reason: "distribution " + string(spec.Name) + " has arity " + strconv.Itoa(spec.Arity) + " outside 1.." + strconv.Itoa(KeyspaceWidth)}
@@ -78,27 +102,41 @@ func (c ClusterConfig) Validate() error {
 		if bits := spec.BucketBits; bits != 0 && !ValidVirtualBucketBits(bits) {
 			return &PlacementError{Reason: "distribution " + string(spec.Name) + " has virtual bucket bits " + strconv.Itoa(int(bits)) + " outside " + strconv.Itoa(int(MinVirtualBucketBits)) + ".." + strconv.Itoa(int(MaxVirtualBucketBits))}
 		}
-		specs[spec.Name] = spec
+		if specs != nil {
+			specs[spec.Name] = spec
+		}
 	}
 
-	manifests := make(map[DistributionName]struct{}, len(c.Manifests))
-	for _, m := range c.Manifests {
+	var manifests map[DistributionName]struct{}
+	if len(c.Manifests) > smallLimit {
+		manifests = make(map[DistributionName]struct{}, len(c.Manifests))
+	}
+	for i, m := range c.Manifests {
 		if m == nil {
 			return &PlacementError{Reason: "manifest is nil"}
 		}
 		d := m.Distribution()
-		if _, ok := specs[d]; !ok {
+		spec, ok := lookupSpec(d)
+		if !ok {
 			return &PlacementError{Reason: "manifest routes unknown distribution " + string(d)}
 		}
-		if _, dup := manifests[d]; dup {
-			return &PlacementError{Reason: "more than one manifest for distribution " + string(d)}
+		if manifests != nil {
+			if _, dup := manifests[d]; dup {
+				return &PlacementError{Reason: "more than one manifest for distribution " + string(d)}
+			}
+		} else {
+			for j := 0; j < i; j++ {
+				if c.Manifests[j].Distribution() == d {
+					return &PlacementError{Reason: "more than one manifest for distribution " + string(d)}
+				}
+			}
 		}
 		// Explicit bucket metadata requires physical ownership boundaries to be
 		// whole-bucket boundaries. Zero-valued metadata remains loadable while
 		// being interpreted by the mapper with the current default.
-		if spec := specs[d]; spec.BucketBits != 0 {
-			for i := 0; i < m.ShardCount(); i++ {
-				shard, _ := m.ShardMetadataAt(i)
+		if spec.BucketBits != 0 {
+			for j := 0; j < m.ShardCount(); j++ {
+				shard, _ := m.ShardMetadataAt(j)
 				if !VirtualBucketBoundary(shard.Range.Start, spec.BucketBits) {
 					return &PlacementError{Reason: "distribution " + string(d) + " shard " + string(shard.ID) + " starts inside a virtual bucket"}
 				}
@@ -107,29 +145,59 @@ func (c ClusterConfig) Validate() error {
 				}
 			}
 		}
-		manifests[d] = struct{}{}
+		if manifests != nil {
+			manifests[d] = struct{}{}
+		}
 	}
 	for _, spec := range c.Distributions {
-		if _, ok := manifests[spec.Name]; !ok {
+		found := false
+		if manifests != nil {
+			_, found = manifests[spec.Name]
+		} else {
+			for i := range c.Manifests {
+				if c.Manifests[i].Distribution() == spec.Name {
+					found = true
+					break
+				}
+			}
+		}
+		if !found {
 			return &PlacementError{Reason: "distribution " + string(spec.Name) + " has no manifest"}
 		}
 	}
 
-	tables := make(map[string]struct{}, len(c.Placements))
+	var tables map[string]struct{}
+	if len(c.Placements) > smallLimit {
+		tables = make(map[string]struct{}, len(c.Placements))
+	}
 	type affinityIdentity struct {
 		distribution  DistributionName
 		tenantOrdinal int
 	}
-	affinity := make(map[string]affinityIdentity)
-	for _, p := range c.Placements {
+	type affinityEntry struct {
+		group    string
+		identity affinityIdentity
+	}
+	var inlineAffinity [8]affinityEntry
+	inlineAffinityN := 0
+	var affinity map[string]affinityIdentity
+	for i, p := range c.Placements {
 		if p.Table == "" {
 			return &PlacementError{Reason: "table placement has an empty table name"}
 		}
-		if _, dup := tables[p.Table]; dup {
-			return &PlacementError{Reason: "more than one placement for table " + p.Table}
+		if tables != nil {
+			if _, dup := tables[p.Table]; dup {
+				return &PlacementError{Reason: "more than one placement for table " + p.Table}
+			}
+			tables[p.Table] = struct{}{}
+		} else {
+			for j := 0; j < i; j++ {
+				if c.Placements[j].Table == p.Table {
+					return &PlacementError{Reason: "more than one placement for table " + p.Table}
+				}
+			}
 		}
-		tables[p.Table] = struct{}{}
-		spec, ok := specs[p.Distribution]
+		spec, ok := lookupSpec(p.Distribution)
 		if !ok {
 			return &PlacementError{Reason: "table " + p.Table + " references unknown distribution " + string(p.Distribution)}
 		}
@@ -140,16 +208,16 @@ func (c ClusterConfig) Validate() error {
 		} else if len(p.Columns) != spec.Arity {
 			return &PlacementError{Reason: "table " + p.Table + " has " + strconv.Itoa(len(p.Columns)) + " shard-key columns but distribution " + string(spec.Name) + " has arity " + strconv.Itoa(spec.Arity)}
 		}
-		seen := make(map[string]struct{}, len(p.Columns))
 		tenantOrdinal := -1
 		for ordinal, col := range p.Columns {
 			if col == "" {
 				return &PlacementError{Reason: "table " + p.Table + " has an empty shard-key column"}
 			}
-			if _, dup := seen[col]; dup {
-				return &PlacementError{Reason: "table " + p.Table + " repeats shard-key column " + col}
+			for j := 0; j < ordinal; j++ {
+				if p.Columns[j] == col {
+					return &PlacementError{Reason: "table " + p.Table + " repeats shard-key column " + col}
+				}
 			}
-			seen[col] = struct{}{}
 			if col == p.TenantPath {
 				tenantOrdinal = ordinal
 			}
@@ -167,10 +235,35 @@ func (c ClusterConfig) Validate() error {
 				return &PlacementError{Reason: "table " + p.Table + " has an invalid affinity group"}
 			}
 			identity := affinityIdentity{distribution: p.Distribution, tenantOrdinal: tenantOrdinal}
-			if prior, exists := affinity[p.AffinityGroup]; exists && prior != identity {
-				return &PlacementError{Reason: "affinity group " + p.AffinityGroup + " has inconsistent distribution or tenant ordinal"}
+			if affinity != nil {
+				if prior, exists := affinity[p.AffinityGroup]; exists && prior != identity {
+					return &PlacementError{Reason: "affinity group " + p.AffinityGroup + " has inconsistent distribution or tenant ordinal"}
+				}
+				affinity[p.AffinityGroup] = identity
+			} else {
+				matched := false
+				for j := 0; j < inlineAffinityN; j++ {
+					if inlineAffinity[j].group == p.AffinityGroup {
+						if inlineAffinity[j].identity != identity {
+							return &PlacementError{Reason: "affinity group " + p.AffinityGroup + " has inconsistent distribution or tenant ordinal"}
+						}
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					if inlineAffinityN < len(inlineAffinity) {
+						inlineAffinity[inlineAffinityN] = affinityEntry{group: p.AffinityGroup, identity: identity}
+						inlineAffinityN++
+					} else {
+						affinity = make(map[string]affinityIdentity, len(inlineAffinity)*2)
+						for j := 0; j < inlineAffinityN; j++ {
+							affinity[inlineAffinity[j].group] = inlineAffinity[j].identity
+						}
+						affinity[p.AffinityGroup] = identity
+					}
+				}
 			}
-			affinity[p.AffinityGroup] = identity
 		}
 	}
 	return nil
