@@ -58,16 +58,17 @@ type vccShapeScratch struct {
 	dictFlat    []uint32
 	dictFlatUse int
 
-	deltas   []uint64
-	unpack   []int64
-	excRows  []uint16
-	excVals  []int64
-	excIDs   []uint32
-	fdMap    []uint32
-	fdCounts []uint32
-	fdWinner []uint32
-	fdBuf    []byte
-	deltaBuf []byte
+	deltas       []uint64
+	unpack       []int64
+	excRows      []uint16
+	excVals      []int64
+	excIDs       []uint32
+	fdMap        []uint32
+	fdCounts     []uint32
+	fdWinner     []uint32
+	fdBestWinner []uint32
+	fdBuf        []byte
+	deltaBuf     []byte
 }
 
 func (s *vccShapeScratch) reset() {
@@ -323,8 +324,8 @@ func (s *vccShapeScratch) tryEncodeCompactCrossDelta(
 		evalCandidate(rIdx, colA, minD)
 		// Guard against a rare huge negative outlier poisoning minD (e.g.
 		// MinInt64 wraparound): also test a robust anchor from the middle
-		// sample when exceptions are allowed.
-		if maxExc > 0 && n >= 8 {
+		// sample when exceptions are allowed and minD isn't already optimal.
+		if maxExc > 0 && n >= 8 && !(bestRef == rIdx && bestExcCount == 0 && bestBW == 0) {
 			var samp [5]int64
 			samp[0] = colVals[1] - colA[1]
 			samp[1] = colVals[n/4] - colA[n/4]
@@ -469,8 +470,6 @@ func (s *vccShapeScratch) tryEncodeCompactCrossFD(
 			continue
 		}
 		// For each refCode, find its modal (most frequent) colB dict code.
-		// Fast flat count table when refDictCount * colDictCount is tiny, else
-		// use sort-free per-code check capped cleanly.
 		excCount, ok := s.computeFDModalMap(refIDs, colIDs, refDictCount, colDictCount, maxExc)
 		if !ok {
 			continue
@@ -480,20 +479,18 @@ func (s *vccShapeScratch) tryEncodeCompactCrossFD(
 			bestBytes = total
 			bestRef = rIdx
 			bestExcCount = excCount
+			// Preserve the winning map via slice swap to avoid recomputing it.
+			s.fdWinner, s.fdBestWinner = s.fdBestWinner, s.fdWinner
 		}
 	}
 	if bestRef < 0 {
 		return compactStreamEncoding{}, false
 	}
 
-	// Recompute winning modal map into s.fdWinner so we emit exact deterministic bytes.
 	refHole := s.dictHoles[bestRef]
 	refDictCount := s.dictCounts[bestRef]
 	refIDs := s.dictIDs[bestRef]
-	excCheck, ok := s.computeFDModalMap(refIDs, colIDs, refDictCount, colDictCount, maxExc)
-	if !ok || excCheck != bestExcCount {
-		return compactStreamEncoding{}, false
-	}
+	bestWinner := s.fdBestWinner[:refDictCount]
 
 	s.fdBuf = slices.Grow(s.fdBuf[:0], bestBytes)[:bestBytes]
 	clear(s.fdBuf[:bestBytes])
@@ -506,16 +503,16 @@ func (s *vccShapeScratch) tryEncodeCompactCrossFD(
 	mapDst := s.fdBuf[vccCrossFDHdrBytes : vccCrossFDHdrBytes+refDictCount*mapWidth]
 	for a := range refDictCount {
 		if mapWidth == 1 {
-			mapDst[a] = byte(s.fdWinner[a])
+			mapDst[a] = byte(bestWinner[a])
 		} else {
-			binary.LittleEndian.PutUint16(mapDst[a*2:], uint16(s.fdWinner[a]))
+			binary.LittleEndian.PutUint16(mapDst[a*2:], uint16(bestWinner[a]))
 		}
 	}
 	excDst := s.fdBuf[vccCrossFDHdrBytes+refDictCount*mapWidth:]
 	stride := 2 + mapWidth
 	excAt := 0
 	for i := range n {
-		want := s.fdWinner[refIDs[i]]
+		want := bestWinner[refIDs[i]]
 		if colIDs[i] != want {
 			off := excAt * stride
 			binary.LittleEndian.PutUint16(excDst[off:], uint16(i))
@@ -538,49 +535,59 @@ func (s *vccShapeScratch) tryEncodeCompactCrossFD(
 	}, true
 }
 
-// computeFDModalMap finds the majority colB code for each refCode in O(N + R*C)
-// using reusable flat slices (0 allocs warm). Caps R*C to 65,536 to bound build time.
+// computeFDModalMap finds the majority colB code for each refCode in a single
+// pass over refIDs/colIDs (O(N + R*C), 0 allocs warm). Transitions lazily from
+// the pure-FD fast path into the flat count table on the first conflict so
+// pure FDs never touch fdCounts and non-pure FDs never re-scan rows 0..i-1.
 func (s *vccShapeScratch) computeFDModalMap(refIDs, colIDs []uint32, refC, colC, maxExc int) (int, bool) {
 	if cap(s.fdWinner) < refC {
 		s.fdWinner = make([]uint32, refC)
 	}
 	winner := s.fdWinner[:refC]
-	// Fast zero-exc / single-pass candidate check first: covers pure FDs in O(N).
 	const sentinel = ^uint32(0)
 	for a := range refC {
 		winner[a] = sentinel
 	}
-	pure := true
+	var counts []uint32
+	tableLen := refC * colC
 	for i, a := range refIDs {
-		if int(a) >= refC || int(colIDs[i]) >= colC {
+		b := colIDs[i]
+		if int(a) >= refC || int(b) >= colC {
 			return 0, false
 		}
-		if winner[a] == sentinel {
-			winner[a] = colIDs[i]
-		} else if winner[a] != colIDs[i] {
-			pure = false
+		if counts != nil {
+			counts[int(a)*colC+int(b)]++
+			continue
 		}
+		if winner[a] == sentinel {
+			winner[a] = b
+			continue
+		}
+		if winner[a] == b {
+			continue
+		}
+		// First conflict: bail if table exceeds bound or maxExc == 0.
+		if maxExc == 0 || tableLen > 65536 {
+			return 0, false
+		}
+		if cap(s.fdCounts) < tableLen {
+			s.fdCounts = make([]uint32, tableLen)
+		}
+		counts = s.fdCounts[:tableLen]
+		clear(counts)
+		// Every earlier row j < i agreed with winner[refIDs[j]].
+		for _, prevA := range refIDs[:i] {
+			counts[int(prevA)*colC+int(winner[prevA])]++
+		}
+		counts[int(a)*colC+int(b)]++
 	}
-	if pure {
+	if counts == nil {
 		for a := range refC {
 			if winner[a] == sentinel {
 				winner[a] = 0
 			}
 		}
 		return 0, true
-	}
-	// General modal selection when exceptions exist.
-	tableLen := refC * colC
-	if tableLen > 65536 {
-		return 0, false
-	}
-	if cap(s.fdCounts) < tableLen {
-		s.fdCounts = make([]uint32, tableLen)
-	}
-	counts := s.fdCounts[:tableLen]
-	clear(counts)
-	for i, a := range refIDs {
-		counts[int(a)*colC+int(colIDs[i])]++
 	}
 	excCount := 0
 	for a := range refC {

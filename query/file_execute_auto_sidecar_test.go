@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -44,10 +45,78 @@ func buildAutoSidecarQueryTable(tb testing.TB, rows int) (dbPath string, tbl *du
 			tb.Fatal(err)
 		}
 	}
+	tbl.PromoteOLAP()
 	if err := tbl.Flush(); err != nil {
 		tb.Fatal(err)
 	}
 	return dbPath, tbl, f
+}
+
+func TestAutoSidecarDemandPromotionOnSQL(t *testing.T) {
+	const rows = 2048
+	dbPath := filepath.Join(t.TempDir(), "demand_olap.vjc")
+	f, err := os.Create(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl, err := durable.Create(f, durable.Options{ResidentBytes: 64 << 20, Backend: durable.BackendPortable, MaxBatchDocuments: 128})
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = tbl.Close()
+		_ = f.Close()
+	}()
+	countries := []string{"BR", "DE", "US"}
+	rng := rand.New(rand.NewPCG(9, 10))
+	for at := 0; at < rows; at += 128 {
+		end := min(at+128, rows)
+		if err := tbl.Update(func(b *durable.WriteBatch) error {
+			for i := at; i < end; i++ {
+				doc := fmt.Appendf(nil, `{"id":%d,"amount":%d,"country":%q}`, i, 1+rng.IntN(500), countries[i%len(countries)])
+				if err := b.Put(fmt.Appendf(nil, "k%06d", i), doc); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tbl.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dbPath + durable.AutoSidecarSuffix); !os.IsNotExist(err) {
+		t.Fatalf("expected no .vsb1 sidecar before first analytical SQL query, err=%v", err)
+	}
+
+	var snap durable.Snapshot
+	if err := tbl.SnapshotInto(&snap); err != nil {
+		t.Fatal(err)
+	}
+	var exec Exec
+	q := Select(Count(), Sum("amount")).Where(Cmp("country", Eq, "US"))
+	if err := q.RunInto(&exec, FromFile(&snap)); err != nil {
+		snap.Close()
+		t.Fatal(err)
+	}
+	snap.Close()
+
+	// Wait briefly for the debounced background refresh triggered by the SQL query.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if tbl.AutoSidecarBundle() != nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if tbl.AutoSidecarBundle() == nil {
+		t.Fatal("expected first analytical SQL query to promote table and build .vsb1 sidecar")
+	}
+	if _, err := os.Stat(dbPath + durable.AutoSidecarSuffix); err != nil {
+		t.Fatalf("expected .vsb1 persisted after SQL promotion: %v", err)
+	}
 }
 
 func TestAutoSidecarDefaultSQLDispatchAndParity(t *testing.T) {
