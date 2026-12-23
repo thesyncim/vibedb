@@ -67,8 +67,9 @@ type txCopyBulkSlab struct {
 	bytesAdded uint64
 
 	// Reusable window state for zero-alloc CopyTypedIngestSource callbacks.
-	winScratch  []copySlabColChunk
-	spareChunks []copySlabChunk
+	winScratch    []copySlabColChunk
+	spareChunks   []copySlabChunk
+	uniformChunks bool
 }
 
 func (s *txCopyBulkSlab) appendBatch(cols []CopyColumnBatch, rows int) error {
@@ -341,6 +342,11 @@ func (s *txCopyBulkSlab) appendBatch(cols []CopyColumnBatch, rows int) error {
 	}
 
 	s.chunks = append(s.chunks, chunk)
+	if len(s.chunks) == 1 {
+		s.uniformChunks = true
+	} else if s.chunks[len(s.chunks)-2].rows != copySlabChunkRows {
+		s.uniformChunks = false
+	}
 	s.rows += rows
 	return nil
 }
@@ -382,6 +388,7 @@ func borrowCopySlab(cols []copyBulkColMeta, pkPos int, limits durable.Options, n
 	s.sorted = true
 	s.order = s.order[:0]
 	s.bytesAdded = 0
+	s.uniformChunks = true
 	return s
 }
 
@@ -479,6 +486,9 @@ func (s *txCopyBulkSlab) radixSortInt64Slice(idx []uint32, keys []int64) {
 }
 
 func (s *txCopyBulkSlab) locateRow(absRow int) (chunkIdx, rowInChunk int) {
+	if s.uniformChunks {
+		return absRow / copySlabChunkRows, absRow % copySlabChunkRows
+	}
 	rem := absRow
 	for ci := range s.chunks {
 		cr := s.chunks[ci].rows
@@ -507,7 +517,7 @@ func (s *txCopyBulkSlab) buildTypedIngestSource() (*durable.CopyTypedIngestSourc
 			if !s.allAsc {
 				idx = int(s.order[absRow])
 			}
-			return storeio.AppendOrderedInt64Key(dst, s.pkInts[idx])
+			return orderedkey.AppendInt64Ascending(dst, s.pkInts[idx])
 		},
 		Window: func(rowStart, maxCount int, dst []storeio.TypedIngestColumn) []storeio.TypedIngestColumn {
 			dst = slices.Grow(dst[:0], holes)[:holes]
@@ -558,11 +568,52 @@ func (s *txCopyBulkSlab) buildTypedIngestSource() (*durable.CopyTypedIngestSourc
 					w.offsets[0] = 0
 				}
 			}
-			for i := range maxCount {
-				logical := rowStart + i
-				if !s.allAsc {
-					logical = int(s.order[logical])
+			// Fast bulk segment copy across chunk boundaries when monotonic ascending.
+			if s.allAsc {
+				ci, off := s.locateRow(rowStart)
+				copied := 0
+				for copied < maxCount {
+					ch := &s.chunks[ci]
+					take := min(ch.rows-off, maxCount-copied)
+					for h := range holes {
+						src := &ch.cols[h]
+						w := &s.winScratch[h]
+						if src.nullCount > 0 {
+							for j := range take {
+								if isNullBit(src.nulls, off+j) {
+									setNullBit(w.nulls, copied+j)
+									w.nullCount++
+								}
+							}
+						}
+						switch w.kind {
+						case CopyColumnInt64:
+							copy(w.ints[copied:copied+take], src.ints[off:off+take])
+						case CopyColumnFloat64:
+							copy(w.floats[copied:copied+take], src.floats[off:off+take])
+						case CopyColumnBool:
+							copy(w.bools[copied:copied+take], src.bools[off:off+take])
+						case CopyColumnBytes:
+							baseOff := src.offsets[off]
+							endOff := src.offsets[off+take]
+							dstBase := uint32(len(w.data))
+							w.data = append(w.data, src.data[baseOff:endOff]...)
+							for j := range take {
+								w.offsets = append(w.offsets, dstBase+(src.offsets[off+j+1]-baseOff))
+							}
+						}
+					}
+					copied += take
+					ci++
+					off = 0
 				}
+				for h := range holes {
+					dst[h] = toStoreioColumn(&s.winScratch[h], 0, maxCount)
+				}
+				return dst
+			}
+			for i := range maxCount {
+				logical := int(s.order[rowStart+i])
 				ci, off := s.locateRow(logical)
 				ch := &s.chunks[ci]
 				for h := range holes {

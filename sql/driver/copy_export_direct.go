@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math"
 	"math/bits"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -546,12 +547,15 @@ func exportMemoryCopyDirect(
 }
 
 type copyDirectEmitter struct {
-	cols       []copyExportCol
-	opts       CopyExportOptions
-	sc         *copyExportScratch
-	flushFrame func(frame []byte) error
-	frame      []byte
-	rows       int64
+	cols          []copyExportCol
+	opts          CopyExportOptions
+	sc            *copyExportScratch
+	flushFrame    func(frame []byte) error
+	frame         []byte
+	rows          int64
+	hasLastDate   bool
+	lastDate      [10]byte
+	lastDayBaseUs int64
 }
 
 func (e *copyDirectEmitter) flush() error {
@@ -641,6 +645,9 @@ func (e *copyDirectEmitter) emitLeaf(rows int, blocks []storeio.ColumnBlock) err
 	isBinary := e.opts.Format == CopyExportBinary
 	var fcBuf [2]byte
 	binary.BigEndian.PutUint16(fcBuf[:], uint16(numCols))
+	if isBinary && rows > 0 {
+		e.frame = slices.Grow(e.frame, min(rows*(2+numCols*12), CopyExportFrameTarget))
+	}
 
 	for r := range rows {
 		if isBinary {
@@ -683,7 +690,11 @@ func (e *copyDirectEmitter) emitLeaf(rows int, blocks []storeio.ColumnBlock) err
 				sp := blk.Spans[vi]
 				raw := blk.Data[sp.Start:sp.End]
 				var err error
-				e.frame, sc.tmp, sc.unescape, err = appendFormattedJSONField(e.frame, sc.tmp, sc.unescape, raw, e.cols[c].kind, e.opts, isLast, sep)
+				if isBinary {
+					e.frame, sc.tmp, sc.unescape, err = e.appendBinaryJSONFieldCached(e.frame, sc.tmp, sc.unescape, raw, e.cols[c].kind)
+				} else {
+					e.frame, sc.tmp, sc.unescape, err = appendFormattedJSONField(e.frame, sc.tmp, sc.unescape, raw, e.cols[c].kind, e.opts, isLast, sep)
+				}
 				if err != nil {
 					return err
 				}
@@ -908,6 +919,117 @@ func trimTrailingFloatZeros(raw []byte) []byte {
 	return raw
 }
 
+// pow10Fast holds exact IEEE-754 float64 powers of 10 for Clinger fast path.
+var pow10Fast = [23]float64{
+	1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+	1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
+	1e20, 1e21, 1e22,
+}
+
+// parseFloat64Fast parses common decimal JSON numbers (<=15 significant digits,
+// no exponent, |fracDigits| <= 22) using Clinger's exact IEEE-754 theorem.
+// Returns ok=false for everything else so callers fall back to strconv.ParseFloat.
+func parseFloat64Fast(raw []byte) (float64, bool) {
+	n := len(raw)
+	if n == 0 || n > 24 {
+		return 0, false
+	}
+	i := 0
+	neg := false
+	if raw[0] == '-' {
+		neg = true
+		i = 1
+		if i >= n {
+			return 0, false
+		}
+	}
+	var mant uint64
+	totalDigits := 0
+	sigDigits := 0
+	frac := 0
+	seenDot := false
+	for ; i < n; i++ {
+		c := raw[i]
+		if c >= '0' && c <= '9' {
+			totalDigits++
+			if seenDot {
+				frac++
+			}
+			if sigDigits == 0 && c == '0' {
+				continue
+			}
+			if sigDigits < 15 {
+				mant = mant*10 + uint64(c-'0')
+				sigDigits++
+			} else {
+				return 0, false
+			}
+			continue
+		}
+		if c == '.' && !seenDot {
+			seenDot = true
+			continue
+		}
+		return 0, false
+	}
+	if totalDigits == 0 || frac >= len(pow10Fast) {
+		return 0, false
+	}
+	f := float64(mant)
+	if frac > 0 {
+		f /= pow10Fast[frac]
+	}
+	if neg {
+		f = -f
+	}
+	return f, true
+}
+
+func (e *copyDirectEmitter) appendBinaryJSONFieldCached(dst, tmp, unescape, raw []byte, kind copyExportColKind) ([]byte, []byte, []byte, error) {
+	if len(raw) == 0 || bytes.Equal(raw, jsonNullBytes) {
+		return append(dst, 0xff, 0xff, 0xff, 0xff), tmp, unescape, nil
+	}
+	if kind == ceTimestamp || kind == ceTimestamptz {
+		if raw[0] == '"' && len(raw) == 29 && raw[28] == '"' &&
+			raw[11] == 'T' && raw[20] == '.' && raw[27] == 'Z' &&
+			raw[5] == '-' && raw[8] == '-' && raw[14] == ':' && raw[17] == ':' {
+			val := raw[1:28]
+			var dayBaseUs int64
+			if e.hasLastDate &&
+				binary.LittleEndian.Uint64(val[0:8]) == binary.LittleEndian.Uint64(e.lastDate[0:8]) &&
+				binary.LittleEndian.Uint16(val[8:10]) == binary.LittleEndian.Uint16(e.lastDate[8:10]) {
+				dayBaseUs = e.lastDayBaseUs
+			} else {
+				y, okY := parseASCII4Digits(val[0:4])
+				m, okM := parseASCII2Digits(val[5:7])
+				d, okD := parseASCII2Digits(val[8:10])
+				if !okY || !okM || !okD {
+					return appendBinaryJSONField(dst, tmp, unescape, raw, kind)
+				}
+				dayBaseUs = (fastDaysFromCivil(y, m, d) - copyExportPGEpochDays) * 86400 * 1_000_000
+				copy(e.lastDate[:], val[0:10])
+				e.lastDayBaseUs = dayBaseUs
+				e.hasLastDate = true
+			}
+			h, okH := parseASCII2Digits(val[11:13])
+			mi, okMi := parseASCII2Digits(val[14:16])
+			se, okS := parseASCII2Digits(val[17:19])
+			f0, ok0 := parseASCII2Digits(val[20:22])
+			f1, ok1 := parseASCII2Digits(val[22:24])
+			f2, ok2 := parseASCII2Digits(val[24:26])
+			if okH && okMi && okS && ok0 && ok1 && ok2 {
+				micro := int64(f0)*10000 + int64(f1)*100 + int64(f2)
+				us := dayBaseUs + (int64(h)*3600+int64(mi)*60+int64(se))*1_000_000 + micro
+				var b [12]byte
+				binary.BigEndian.PutUint32(b[0:4], 8)
+				binary.BigEndian.PutUint64(b[4:12], uint64(us))
+				return append(dst, b[:]...), tmp, unescape, nil
+			}
+		}
+	}
+	return appendBinaryJSONField(dst, tmp, unescape, raw, kind)
+}
+
 func appendBinaryJSONField(dst, tmp, unescape, raw []byte, kind copyExportColKind) ([]byte, []byte, []byte, error) {
 	switch kind {
 	case ceInt2, ceInt4, ceInt8:
@@ -917,18 +1039,26 @@ func appendBinaryJSONField(dst, tmp, unescape, raw []byte, kind copyExportColKin
 		}
 		return appendBinaryInt(dst, v, kind), tmp, unescape, nil
 	case ceFloat4:
-		f, err := strconv.ParseFloat(byteview.String(raw), 64)
-		if err != nil {
-			return dst, tmp, unescape, err
+		f, ok := parseFloat64Fast(raw)
+		if !ok {
+			var err error
+			f, err = strconv.ParseFloat(byteview.String(raw), 64)
+			if err != nil {
+				return dst, tmp, unescape, err
+			}
 		}
 		var b [8]byte
 		binary.BigEndian.PutUint32(b[0:4], 4)
 		binary.BigEndian.PutUint32(b[4:8], math.Float32bits(float32(f)))
 		return append(dst, b[:]...), tmp, unescape, nil
 	case ceFloat8:
-		f, err := strconv.ParseFloat(byteview.String(raw), 64)
-		if err != nil {
-			return dst, tmp, unescape, err
+		f, ok := parseFloat64Fast(raw)
+		if !ok {
+			var err error
+			f, err = strconv.ParseFloat(byteview.String(raw), 64)
+			if err != nil {
+				return dst, tmp, unescape, err
+			}
 		}
 		var b [12]byte
 		binary.BigEndian.PutUint32(b[0:4], 8)

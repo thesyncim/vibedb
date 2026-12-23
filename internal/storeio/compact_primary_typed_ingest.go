@@ -130,12 +130,9 @@ func BuildCompactPrimaryTypedTemplate(quotedKeys []string) ([]byte, int, error) 
 }
 
 // AppendOrderedInt64Key appends the canonical ascending orderedkey encoding of
-// v to dst without heap allocations.
+// v to dst without decimal formatting or heap allocations.
 func AppendOrderedInt64Key(dst []byte, v int64) []byte {
-	var num [24]byte
-	nb := strconv.AppendInt(num[:0], v, 10)
-	out, _ := orderedkey.AppendNumber(dst, nb, orderedkey.Ascending)
-	return out
+	return orderedkey.AppendInt64Ascending(dst, v)
 }
 
 // CompactPrimaryTypedIngestEncoder encodes sorted, fixed-schema typed column
@@ -152,14 +149,16 @@ type CompactPrimaryTypedIngestEncoder struct {
 	staticBytes int
 	holes       int
 
-	payload     []byte
-	keys        [][]byte
-	keyArena    []byte
-	colVals     [][]byte
-	colArena    []byte
-	intBuf      []int64
-	frozenFSST  [][]byte
-	frozenReady []bool
+	payload         []byte
+	keys            [][]byte
+	keyArena        []byte
+	colVals         [][]byte
+	colArena        []byte
+	intBuf          []int64
+	frozenFSST      [][]byte
+	frozenReady     []bool
+	frozenCodecKind []uint8
+	codecLocked     []bool
 
 	estRows       int
 	leavesEncoded int
@@ -187,10 +186,14 @@ func (e *CompactPrimaryTypedIngestEncoder) Reset(quotedKeys []string) error {
 	if len(e.frozenFSST) < e.holes {
 		e.frozenFSST = make([][]byte, e.holes)
 		e.frozenReady = make([]bool, e.holes)
+		e.frozenCodecKind = make([]uint8, e.holes)
+		e.codecLocked = make([]bool, e.holes)
 	} else {
 		for i := range e.holes {
 			e.frozenFSST[i] = e.frozenFSST[i][:0]
 			e.frozenReady[i] = false
+			e.frozenCodecKind[i] = 0
+			e.codecLocked[i] = false
 		}
 	}
 	e.estRows = 0
@@ -258,22 +261,59 @@ func (e *CompactPrimaryTypedIngestEncoder) EncodeLeaf(
 		var stream compactStreamEncoding
 		if col.Kind == TypedIngestInt64 && !col.hasNullInRange(rowStart, rowCount) {
 			stream = e.encodePureInt64Stream(col.Ints[rowStart : rowStart+rowCount])
+		} else if col.Kind == TypedIngestBool {
+			stream = e.encodePureBoolStream(col, rowStart, rowCount)
 		} else {
 			vals, fErr := e.formatColumnWindow(col, rowStart, rowCount)
 			if fErr != nil {
 				e.payload = payload[:0]
 				return nil, 0, fErr
 			}
-			e.stream.fsstHintBody = nil
-			if col.Kind == TypedIngestBytes && e.frozenReady[hole] {
-				e.stream.fsstHintBody = e.frozenFSST[hole]
+			encoded := false
+			maxStream := CommonPrimaryLeafMaxExtentBytes - PageHeaderSize - PageTrailerSize - len(payload)
+			if e.codecLocked[hole] && maxStream > compactStreamHeader {
+				switch e.frozenCodecKind[hole] {
+				case compactStreamStructural:
+					if col.Kind == TypedIngestBytes && e.frozenReady[hole] {
+						e.stream.fsstHintBody = e.frozenFSST[hole]
+						if s, ok := e.stream.tryEncodeStructural(vals, maxStream); ok {
+							stream = s
+							encoded = true
+						}
+						e.stream.fsstHintBody = nil
+					}
+				case compactStreamDictionary:
+					if bytes := e.stream.measureDictionary(vals); bytes <= maxStream && len(e.stream.dict[0]) <= int(^uint16(0)) {
+						stream = e.stream.finishDictionary(vals)
+						encoded = true
+					}
+				case compactStreamFront:
+					cand := e.stream.encodeFront(0, vals)
+					if cand.encodedBytes() <= maxStream {
+						stream = cand
+						encoded = true
+					}
+				}
 			}
-			stream = e.stream.encodeShape(vals, nil, rowCount)
-			e.stream.fsstHintBody = nil
-			if col.Kind == TypedIngestBytes && !e.frozenReady[hole] && stream.kind == compactStreamStructural {
-				if hdr, ok := fsstSerializedHeader(stream.data); ok {
-					e.frozenFSST[hole] = append(e.frozenFSST[hole][:0], hdr...)
-					e.frozenReady[hole] = true
+			if !encoded {
+				e.stream.fsstHintBody = nil
+				if col.Kind == TypedIngestBytes && e.frozenReady[hole] {
+					e.stream.fsstHintBody = e.frozenFSST[hole]
+				}
+				stream = e.stream.encodeShape(vals, nil, rowCount)
+				e.stream.fsstHintBody = nil
+				if col.Kind == TypedIngestBytes && !e.frozenReady[hole] && stream.kind == compactStreamStructural {
+					if hdr, ok := fsstSerializedHeader(stream.data); ok {
+						e.frozenFSST[hole] = append(e.frozenFSST[hole][:0], hdr...)
+						e.frozenReady[hole] = true
+					}
+				}
+				if !e.codecLocked[hole] {
+					switch stream.kind {
+					case compactStreamStructural, compactStreamDictionary, compactStreamFront:
+						e.frozenCodecKind[hole] = stream.kind
+						e.codecLocked[hole] = true
+					}
 				}
 			}
 		}
@@ -339,6 +379,89 @@ func (e *CompactPrimaryTypedIngestEncoder) encodePureInt64Stream(values []int64)
 		best = cand
 	}
 	return best
+}
+
+// encodePureBoolStream encodes a bool column (with or without nulls) directly
+// into a sorted 1..3 entry VCS1 dictionary with 0/1/2-bit packed codes in a
+// single pass without hashing or codec competition.
+func (e *CompactPrimaryTypedIngestEncoder) encodePureBoolStream(col *TypedIngestColumn, rowStart, rowCount int) compactStreamEncoding {
+	bools := col.Bools
+	hasNulls := col.hasNullInRange(rowStart, rowCount)
+	var seen [3]bool // 0=false, 1=null, 2=true (exact ASCII sort order!)
+	for i := range rowCount {
+		r := rowStart + i
+		if hasNulls && col.IsNull(r) {
+			seen[1] = true
+		} else if bools[r] {
+			seen[2] = true
+		} else {
+			seen[0] = true
+		}
+	}
+	var dictMap [3]uint8
+	dict := e.colVals[:0]
+	if cap(dict) < 3 {
+		dict = make([][]byte, 0, 3)
+	}
+	if seen[0] {
+		dictMap[0] = uint8(len(dict))
+		dict = append(dict, typedFalseBytes)
+	}
+	if seen[1] {
+		dictMap[1] = uint8(len(dict))
+		dict = append(dict, typedNullBytes)
+	}
+	if seen[2] {
+		dictMap[2] = uint8(len(dict))
+		dict = append(dict, typedTrueBytes)
+	}
+	e.colVals = dict
+	nDict := len(dict)
+	if nDict <= 1 {
+		e.stream.data[0] = e.stream.data[0][:0]
+		return compactStreamEncoding{kind: compactStreamDictionary, width: 0, count: rowCount, dict: dict}
+	}
+	width := uint8(1)
+	if nDict == 3 {
+		width = 2
+	}
+	dataBytes := (rowCount*int(width) + 7) / 8
+	data := slices.Grow(e.stream.data[0][:0], dataBytes)[:dataBytes]
+	clear(data)
+	if width == 1 {
+		for i := range rowCount {
+			r := rowStart + i
+			var code uint8
+			if hasNulls && col.IsNull(r) {
+				code = dictMap[1]
+			} else if bools[r] {
+				code = dictMap[2]
+			} else {
+				code = dictMap[0]
+			}
+			if code != 0 {
+				data[i>>3] |= byte(1) << (uint(i) & 7)
+			}
+		}
+	} else {
+		for i := range rowCount {
+			r := rowStart + i
+			var code byte
+			if hasNulls && col.IsNull(r) {
+				code = dictMap[1]
+			} else if bools[r] {
+				code = dictMap[2]
+			} else {
+				code = dictMap[0]
+			}
+			if code != 0 {
+				bit := i * 2
+				data[bit>>3] |= code << (uint(bit) & 7)
+			}
+		}
+	}
+	e.stream.data[0] = data
+	return compactStreamEncoding{kind: compactStreamDictionary, width: width, count: rowCount, data: data, dict: dict}
 }
 
 // formatColumnWindow converts [rowStart, rowStart+rowCount) of col into
@@ -491,7 +614,10 @@ func (e *CompactPrimaryTypedIngestEncoder) FitLeaf(
 	}
 	hi := min(remaining, maxRows, CompactPrimaryStripeMaxRows)
 	const limit = CommonPrimaryLeafMaxExtentBytes
-	const accept = limit - limit/16
+	// Target ~92% fill and accept >=87.5% on first probe so leaves after leaf 0
+	// cut in a single encode pass.
+	const targetFill = limit - limit/12
+	const accept = limit - limit/8
 
 	probe := e.estRows
 	if probe <= 0 {
@@ -527,7 +653,7 @@ func (e *CompactPrimaryTypedIngestEncoder) FitLeaf(
 		if errors.Is(err, ErrCommonPrimaryLeafFull) {
 			lastCount = 0
 			failed = probe
-			next := int(uint64(probe) * uint64(limit-limit/32) / uint64(limit+limit/8))
+			next := int(uint64(probe) * uint64(targetFill) / uint64(limit+limit/8))
 			if next <= count || next >= failed {
 				next = count + (failed-count)/2
 			}
@@ -545,7 +671,7 @@ func (e *CompactPrimaryTypedIngestEncoder) FitLeaf(
 		if need <= limit {
 			count = probe
 			if need >= accept || count == hi {
-				target := int(uint64(probe) * uint64(limit-limit/32) / uint64(max(need, 1)))
+				target := int(uint64(probe) * uint64(targetFill) / uint64(max(need, 1)))
 				if e.estRows == 0 {
 					e.estRows = target
 				} else {
@@ -558,9 +684,9 @@ func (e *CompactPrimaryTypedIngestEncoder) FitLeaf(
 		}
 		var next int
 		if need <= limit {
-			next = int(uint64(probe) * uint64(limit-limit/32) / uint64(max(need, 1)))
+			next = int(uint64(probe) * uint64(targetFill) / uint64(max(need, 1)))
 		} else {
-			next = int(uint64(probe) * uint64(limit-limit/32) / uint64(limit+limit/8))
+			next = int(uint64(probe) * uint64(targetFill) / uint64(limit+limit/8))
 		}
 		if next <= count || next >= failed {
 			next = count + (failed-count)/2
