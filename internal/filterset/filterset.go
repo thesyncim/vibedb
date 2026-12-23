@@ -309,10 +309,7 @@ func (fs *FilterSet) Recount() int {
 		return 0
 	}
 	fs.words[nWords-1] &= trailingMask(fs.maxOrd)
-	n := 0
-	for _, w := range fs.words {
-		n += bits.OnesCount64(w)
-	}
+	n := popcountWordsImpl(fs.words)
 	fs.popcount = n
 	return n
 }
@@ -362,18 +359,10 @@ func (fs *FilterSet) AnyInWordRange(startWord, endWord int) bool {
 	if endWord > len(words) {
 		endWord = len(words)
 	}
-	i := startWord
-	for ; i+4 <= endWord; i += 4 {
-		if (words[i] | words[i+1] | words[i+2] | words[i+3]) != 0 {
-			return true
-		}
+	if startWord >= endWord {
+		return false
 	}
-	for ; i < endWord; i++ {
-		if words[i] != 0 {
-			return true
-		}
-	}
-	return false
+	return anyNonZeroImpl(words[startWord:endWord])
 }
 
 // AnyInRange reports whether any ordinal in [lo, hi) is set in fs (0 allocs/op).
@@ -466,12 +455,7 @@ func AndInto(dst, a, b *FilterSet) {
 	aw := a.words[:nWords]
 	bw := b.words[:nWords]
 	dw := dst.words[:nWords]
-	pop := 0
-	for i := 0; i < nWords; i++ {
-		w := aw[i] & bw[i]
-		dw[i] = w
-		pop += bits.OnesCount64(w)
-	}
+	pop := andWordsImpl(dw, aw, bw)
 	if rem := maxOrd & 63; rem != 0 {
 		last := dw[nWords-1]
 		masked := last & ((uint64(1) << rem) - 1)
@@ -527,12 +511,7 @@ func orWords(dst, a, b []uint64) int {
 	if nb < common {
 		common = nb
 	}
-	pop := 0
-	for i := 0; i < common; i++ {
-		w := a[i] | b[i]
-		dst[i] = w
-		pop += bits.OnesCount64(w)
-	}
+	pop := orWordsCommonImpl(dst[:common], a[:common], b[:common])
 	for i := common; i < na; i++ {
 		w := a[i]
 		dst[i] = w
@@ -614,12 +593,7 @@ func andNotWords(dst, a, ex []uint64) int {
 	if na < common {
 		common = na
 	}
-	pop := 0
-	for i := 0; i < common; i++ {
-		w := a[i] &^ ex[i]
-		dst[i] = w
-		pop += bits.OnesCount64(w)
-	}
+	pop := andNotCommonImpl(dst[:common], a[:common], ex[:common])
 	for i := common; i < na; i++ {
 		w := a[i]
 		dst[i] = w
@@ -700,20 +674,11 @@ func (fs *FilterSet) Equal(other *FilterSet) bool {
 	if len(bw) < common {
 		common = len(bw)
 	}
-	for i := 0; i < common; i++ {
-		if aw[i] != bw[i] {
-			return false
-		}
+	if !equalWordsImpl(aw[:common], bw[:common]) {
+		return false
 	}
-	for i := common; i < len(aw); i++ {
-		if aw[i] != 0 {
-			return false
-		}
-	}
-	for i := common; i < len(bw); i++ {
-		if bw[i] != 0 {
-			return false
-		}
+	if anyNonZeroImpl(aw[common:]) || anyNonZeroImpl(bw[common:]) {
+		return false
 	}
 	return true
 }

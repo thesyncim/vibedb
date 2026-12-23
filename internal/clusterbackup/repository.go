@@ -122,10 +122,52 @@ type PublishedArtifact struct {
 	chunked       *chunkedArtifactReader
 }
 
+type backupHasher struct {
+	h   hash.Hash
+	buf [512]byte
+	sum [sha256.Size]byte
+}
+
+var (
+	backupSHA256Pool = sync.Pool{
+		New: func() any { return sha256.New() },
+	}
+	backupHasherPool = sync.Pool{
+		New: func() any { return &backupHasher{h: sha256.New()} },
+	}
+	backupCopyBufPool = sync.Pool{
+		New: func() any { return new([32 * 1024]byte) },
+	}
+)
+
+func acquireBackupSHA256() hash.Hash {
+	h := backupSHA256Pool.Get().(hash.Hash)
+	h.Reset()
+	return h
+}
+
+func releaseBackupSHA256(h hash.Hash) {
+	if h != nil {
+		backupSHA256Pool.Put(h)
+	}
+}
+
+func acquireBackupSHA256Hasher() *backupHasher {
+	bh := backupHasherPool.Get().(*backupHasher)
+	bh.h.Reset()
+	return bh
+}
+
+func releaseBackupSHA256Hasher(bh *backupHasher) {
+	if bh != nil {
+		backupHasherPool.Put(bh)
+	}
+}
+
 func newPublishedArtifact(file *os.File, cut GroupCut) *PublishedArtifact {
 	return &PublishedArtifact{
 		file:          file,
-		hash:          sha256.New(),
+		hash:          acquireBackupSHA256(),
 		expectedHash:  cut.ArtifactHash,
 		expectedBytes: cut.ArtifactBytes,
 		remaining:     cut.ArtifactBytes,
@@ -217,7 +259,7 @@ func (a *PublishedArtifact) finalizeVerification(sawEOF bool) error {
 			return a.verifyErr
 		}
 	}
-	copy(a.digest[:], a.hash.Sum(nil))
+	a.hash.Sum(a.digest[:0])
 	if a.digest != a.expectedHash {
 		a.verifyErr = errors.Join(ErrRepository, ErrArtifactEvidence)
 		return a.verifyErr
@@ -241,10 +283,14 @@ func (a *PublishedArtifact) Close() error {
 		return err
 	}
 	if a.file == nil {
+		releaseBackupSHA256(a.hash)
+		a.hash = nil
 		return a.verifyErr
 	}
 	err := a.file.Close()
 	a.file = nil
+	releaseBackupSHA256(a.hash)
+	a.hash = nil
 	a.remaining = 0
 	return errors.Join(err, a.verifyErr)
 }
@@ -344,27 +390,52 @@ func digestText(digest [sha256.Size]byte) string {
 	return string(raw[:])
 }
 
-func certificateName(digest [sha256.Size]byte) string { return "c-" + digestText(digest) }
-func deletingName(digest [sha256.Size]byte) string    { return "d-" + digestText(digest) }
+func fromLowerHexNibble(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func parseHexDigestLower(s string) (digest [sha256.Size]byte, ok bool) {
+	if len(s) != sha256.Size*2 {
+		return digest, false
+	}
+	for i := range sha256.Size {
+		hi, ok1 := fromLowerHexNibble(s[2*i])
+		lo, ok2 := fromLowerHexNibble(s[2*i+1])
+		if !ok1 || !ok2 {
+			return [sha256.Size]byte{}, false
+		}
+		digest[i] = (hi << 4) | lo
+	}
+	return digest, true
+}
+
+func certificateName(digest [sha256.Size]byte) string { return formatPrefixDigest("c-", digest) }
+func deletingName(digest [sha256.Size]byte) string    { return formatPrefixDigest("d-", digest) }
 func certificateTempName(digest [sha256.Size]byte) string {
-	return "tc-" + digestText(digest)
+	return formatPrefixDigest("tc-", digest)
 }
 func artifactName(digest [sha256.Size]byte, index int) string {
-	return "a-" + digestText(digest) + "-" + strconv.FormatUint(uint64(index), 16)
+	return formatPrefixDigestIndex("a-", digest, uint64(index))
 }
 func artifactTempName(digest [sha256.Size]byte, index int) string {
-	return "ta-" + digestText(digest) + "-" + strconv.FormatUint(uint64(index), 16)
+	return formatPrefixDigestIndex("ta-", digest, uint64(index))
 }
 func liveDraftName(operation [sha256.Size]byte, index int) string {
-	return "lb-" + digestText(operation) + "-" + strconv.FormatUint(uint64(index), 16)
+	return formatPrefixDigestIndex("lb-", operation, uint64(index))
 }
 
 func parseDigestName(name string, prefix string) (digest [sha256.Size]byte, ok bool) {
 	if len(name) != len(prefix)+sha256.Size*2 || name[:len(prefix)] != prefix {
 		return digest, false
 	}
-	n, err := hex.Decode(digest[:], []byte(name[len(prefix):]))
-	return digest, err == nil && n == sha256.Size && digestText(digest) == name[len(prefix):]
+	return parseHexDigestLower(name[len(prefix):])
 }
 
 func parseArtifactName(name string, prefix string) (digest [sha256.Size]byte, index int, ok bool) {
@@ -372,13 +443,16 @@ func parseArtifactName(name string, prefix string) (digest [sha256.Size]byte, in
 	if len(name) <= base+1 || name[:len(prefix)] != prefix || name[base] != '-' {
 		return digest, 0, false
 	}
-	n, err := hex.Decode(digest[:], []byte(name[len(prefix):base]))
-	if err != nil || n != sha256.Size || name[base+1] == '0' && len(name) != base+2 {
+	digest, ok = parseHexDigestLower(name[len(prefix):base])
+	if !ok || name[base+1] == '0' && len(name) != base+2 {
 		return digest, 0, false
 	}
 	value, err := strconv.ParseUint(name[base+1:], 16, 31)
-	return digest, int(value), err == nil && digestText(digest) == name[len(prefix):base] &&
-		strconv.FormatUint(value, 16) == name[base+1:]
+	if err != nil {
+		return digest, 0, false
+	}
+	var numBuf [16]byte
+	return digest, int(value), string(strconv.AppendUint(numBuf[:0], value, 16)) == name[base+1:]
 }
 
 func (r *BackupRepository) recover() error {
@@ -827,13 +901,16 @@ func verifyArtifact(file *os.File, cut GroupCut) (uint64, error) {
 	if err != nil || !info.Mode().IsRegular() || info.Size() < 0 || uint64(info.Size()) != cut.ArtifactBytes {
 		return 0, errors.Join(ErrArtifactEvidence, err)
 	}
-	hash := sha256.New()
-	n, err := io.Copy(hash, file)
+	hash := acquireBackupSHA256()
+	defer releaseBackupSHA256(hash)
+	buf := backupCopyBufPool.Get().(*[32 * 1024]byte)
+	defer backupCopyBufPool.Put(buf)
+	n, err := io.CopyBuffer(hash, file, buf[:])
 	if err != nil || uint64(n) != cut.ArtifactBytes {
 		return uint64(n), errors.Join(ErrArtifactEvidence, err)
 	}
 	var digest [sha256.Size]byte
-	copy(digest[:], hash.Sum(nil))
+	hash.Sum(digest[:0])
 	if digest != cut.ArtifactHash {
 		return uint64(n), ErrArtifactEvidence
 	}
@@ -854,7 +931,7 @@ func (r *BackupRepository) Publish(certificate Certificate, artifacts ...Artifac
 	}
 	raw, err := AppendCertificate(nil, certificate)
 	if err != nil || certificate.Digest == ([sha256.Size]byte{}) ||
-		certificate.Digest != sha256.Sum256(raw[:len(raw)-TrailerBytes]) || len(artifacts) != len(certificate.Groups) {
+		certificate.Digest != [sha256.Size]byte(raw[len(raw)-TrailerBytes:]) || len(artifacts) != len(certificate.Groups) {
 		return errors.Join(ErrCertificate, err)
 	}
 	if _, exists := r.records[certificate.Digest]; exists {
@@ -893,12 +970,13 @@ func (r *BackupRepository) Publish(certificate Certificate, artifacts ...Artifac
 		if err != nil {
 			return err
 		}
-		hash := sha256.New()
+		hash := acquireBackupSHA256()
 		written, copyErr := copyExact(io.MultiWriter(file, hash), input.Reader, certificate.Groups[index].ArtifactBytes)
 		syncErr := file.Sync()
 		closeErr := file.Close()
 		var digest [sha256.Size]byte
-		copy(digest[:], hash.Sum(nil))
+		hash.Sum(digest[:0])
+		releaseBackupSHA256(hash)
 		if copyErr != nil || syncErr != nil || closeErr != nil || written != certificate.Groups[index].ArtifactBytes || digest != certificate.Groups[index].ArtifactHash {
 			return errors.Join(ErrArtifactEvidence, copyErr, syncErr, closeErr)
 		}

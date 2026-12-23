@@ -15,13 +15,7 @@ var (
 	recordCRC   = crc32.MakeTable(crc32.Castagnoli)
 )
 
-func appendRecord(dst []byte, record Record) ([]byte, error) {
-	if !validRecord(record) {
-		return dst, ErrInvalid
-	}
-	start := len(dst)
-	dst = append(dst, make([]byte, recordBytes)...)
-	raw := dst[start:]
+func encodeRecordBody(raw []byte, record Record) error {
 	copy(raw[:8], recordMagic[:])
 	raw[8] = byte(record.State)
 	binary.LittleEndian.PutUint64(raw[16:24], record.Revision)
@@ -32,7 +26,21 @@ func appendRecord(dst []byte, record Record) ([]byte, error) {
 	at = putAuthorization(raw, at, record.Authorization)
 	at = putDrainProof(raw, at, record.DrainProof)
 	if at != recordBytes-4 {
-		return dst[:start], ErrInvalid
+		return ErrInvalid
+	}
+	return nil
+}
+
+func appendRecord(dst []byte, record Record) ([]byte, error) {
+	if !validRecord(record) {
+		return dst, ErrInvalid
+	}
+	start := len(dst)
+	var buf [recordBytes]byte
+	dst = append(dst, buf[:]...)
+	raw := dst[start:]
+	if err := encodeRecordBody(raw, record); err != nil {
+		return dst[:start], err
 	}
 	binary.LittleEndian.PutUint32(raw[recordBytes-4:], crc32.Checksum(raw[:recordBytes-4], recordCRC))
 	return dst, nil
@@ -56,8 +64,10 @@ func openRecord(raw []byte) (Record, error) {
 	if at != recordBytes-4 || !validRecord(record) {
 		return Record{}, ErrInvalid
 	}
-	canonical, err := appendRecord(nil, record)
-	if err != nil || !bytes.Equal(canonical, raw) {
+	var canonicalBuf [recordBytes]byte
+	// The CRC trailer of raw was already verified above; compare the canonical
+	// body directly so canonicalBuf never escapes into crc32.Checksum.
+	if err := encodeRecordBody(canonicalBuf[:], record); err != nil || !bytes.Equal(canonicalBuf[:recordBytes-4], raw[:recordBytes-4]) {
 		return Record{}, ErrInvalid
 	}
 	return record, nil

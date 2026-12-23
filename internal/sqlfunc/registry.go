@@ -29,13 +29,20 @@ type registrySnapshot struct {
 	Functions []FuncSpec `json:"functions"`
 }
 
+type sqlfuncRegistrySnap struct {
+	exact  map[overloadKey]*CompiledFunc
+	byName map[nameKey][]*CompiledFunc
+	count  int
+}
+
 // Registry stores compiled SQL and PL/pgSQL stored functions indexed by
 // (lowercase schema, lowercase name, arity), supports overload resolution,
-// atomic JSON snapshot persistence, and concurrent read/write access.
+// atomic JSON snapshot persistence, and wait-free RCU concurrent reads.
 type Registry struct {
-	mu        sync.RWMutex
+	mu        sync.Mutex
 	exact     map[overloadKey]*CompiledFunc
 	byName    map[nameKey][]*CompiledFunc
+	snap      atomic.Pointer[sqlfuncRegistrySnap]
 	extLookup atomic.Pointer[ExtLookupFunc]
 }
 
@@ -45,6 +52,28 @@ func NewRegistry() *Registry {
 		exact:  make(map[overloadKey]*CompiledFunc),
 		byName: make(map[nameKey][]*CompiledFunc),
 	}
+}
+
+func (r *Registry) publishLocked() {
+	if len(r.exact) == 0 {
+		r.snap.Store(nil)
+		return
+	}
+	exact := make(map[overloadKey]*CompiledFunc, len(r.exact))
+	for k, v := range r.exact {
+		exact[k] = v
+	}
+	byName := make(map[nameKey][]*CompiledFunc, len(r.byName))
+	for k, list := range r.byName {
+		cp := make([]*CompiledFunc, len(list))
+		copy(cp, list)
+		byName[k] = cp[:len(cp):len(cp)]
+	}
+	r.snap.Store(&sqlfuncRegistrySnap{
+		exact:  exact,
+		byName: byName,
+		count:  len(exact),
+	})
 }
 
 // SetExtLookup registers (or clears, if fn == nil) an external scalar function
@@ -92,6 +121,7 @@ func (r *Registry) Register(spec FuncSpec) (*CompiledFunc, error) {
 	}
 	r.exact[key] = fn
 	r.upsertByNameLocked(nk, fn)
+	r.publishLocked()
 	return fn, nil
 }
 
@@ -156,6 +186,7 @@ func (r *Registry) DropIfExists(name string, arity int) bool {
 			delete(r.exact, overloadKey{schema: schema, name: fnName, arity: fn.maxArgs})
 		}
 		delete(r.byName, nk)
+		r.publishLocked()
 		return true
 	}
 
@@ -177,6 +208,7 @@ func (r *Registry) DropIfExists(name string, arity int) bool {
 	} else {
 		r.byName[nk] = list
 	}
+	r.publishLocked()
 	return true
 }
 
@@ -195,20 +227,19 @@ func (r *Registry) lookupNormalized(schema, name string, arity int) (*CompiledFu
 	if schema == "" {
 		schema = "public"
 	}
-	r.mu.RLock()
-	fn, ok := r.exact[overloadKey{schema: schema, name: name, arity: arity}]
-	if ok {
-		r.mu.RUnlock()
+	snap := r.snap.Load()
+	if snap == nil {
+		return nil, false
+	}
+	if fn, ok := snap.exact[overloadKey{schema: schema, name: name, arity: arity}]; ok {
 		return fn, true
 	}
-	list := r.byName[nameKey{schema: schema, name: name}]
+	list := snap.byName[nameKey{schema: schema, name: name}]
 	for _, cand := range list {
 		if arity >= cand.minArgs && arity <= cand.maxArgs {
-			r.mu.RUnlock()
 			return cand, true
 		}
 	}
-	r.mu.RUnlock()
 	return nil, false
 }
 
@@ -225,12 +256,14 @@ func (r *Registry) EvalInto(name string, args []Value, scratch *EvalScratch) (Va
 // List returns a deterministic sorted slice of all registered FuncSpecs,
 // suitable for backing pg_catalog.pg_proc queries or catalog inspection.
 func (r *Registry) List() []FuncSpec {
-	r.mu.RLock()
-	specs := make([]FuncSpec, 0, len(r.exact))
-	for _, fn := range r.exact {
+	snap := r.snap.Load()
+	if snap == nil || len(snap.exact) == 0 {
+		return []FuncSpec{}
+	}
+	specs := make([]FuncSpec, 0, len(snap.exact))
+	for _, fn := range snap.exact {
 		specs = append(specs, fn.Spec())
 	}
-	r.mu.RUnlock()
 
 	sort.Slice(specs, func(i, j int) bool {
 		if specs[i].Schema != specs[j].Schema {
@@ -244,12 +277,13 @@ func (r *Registry) List() []FuncSpec {
 	return specs
 }
 
-// Count returns the total number of registered function overloads.
+// Count returns the total number of registered function overloads without locking.
 func (r *Registry) Count() int {
-	r.mu.RLock()
-	n := len(r.exact)
-	r.mu.RUnlock()
-	return n
+	snap := r.snap.Load()
+	if snap == nil {
+		return 0
+	}
+	return snap.count
 }
 
 // Save atomically persists all registered function specs as a JSON snapshot
@@ -353,6 +387,7 @@ func (r *Registry) Load(path string) error {
 	r.mu.Lock()
 	r.exact = newExact
 	r.byName = newByName
+	r.publishLocked()
 	r.mu.Unlock()
 	return nil
 }

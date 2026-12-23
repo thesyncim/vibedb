@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unsafe"
 
 	"github.com/thesyncim/vibejson"
 )
@@ -170,7 +171,7 @@ func TestSetKernelArityAndMalformedInputsPublishNothing(t *testing.T) {
 	}
 
 	malformed := buildSetTestSpool(t, [][]string{{`1`}, {`2`}})
-	malformed.columns[0] = malformed.columns[0][:1]
+	malformed.columns[0].cells = malformed.columns[0].cells[:1]
 	if _, err := executor.execute(
 		setUnionAll, &one, &malformed, &frame, nil,
 	); !errors.Is(err, errSetInput) {
@@ -357,6 +358,47 @@ func TestSetKernelOverflowGuards(t *testing.T) {
 	}
 	if got := setWorkspaceRetainedBytes(math.MaxInt, math.MaxInt, math.MaxInt); got != math.MaxInt64 {
 		t.Fatalf("workspace overflow = %d, want MaxInt64", got)
+	}
+}
+
+func TestSetKernelSwissTableCapacityAndLoad(t *testing.T) {
+	cases := []struct {
+		entries   int
+		wantSlots int
+	}{
+		{0, 0},
+		{1, 16},
+		{14, 16},
+		{15, 32},
+		{28, 32},
+		{29, 64},
+		{65536, 131072},
+	}
+	for _, tc := range cases {
+		got, err := setTableCapacity(tc.entries)
+		if err != nil {
+			t.Fatalf("setTableCapacity(%d): %v", tc.entries, err)
+		}
+		if got != tc.wantSlots {
+			t.Fatalf("setTableCapacity(%d) = %d, want %d", tc.entries, got, tc.wantSlots)
+		}
+		if tc.entries > 0 {
+			maxAllowed := (got * int(swissMaxLoadNum)) / int(swissMaxLoadDen)
+			if tc.entries > maxAllowed {
+				t.Fatalf("entries %d exceeds 87.5%% load %d for %d slots", tc.entries, maxAllowed, got)
+			}
+		}
+	}
+	// Verify retained byte charge includes 1-byte ctrl per slot plus 16-byte mirror tail.
+	const entries = 28
+	const slots = 32
+	got := setWorkspaceRetainedBytes(slots, entries, entries)
+	withoutCtrl := int64(slots)*int64(unsafe.Sizeof(uint32(0))) +
+		int64(entries)*int64(unsafe.Sizeof(setHashEntry{})) +
+		int64(entries)*int64(unsafe.Sizeof(setRowRef{}))
+	if got != withoutCtrl+int64(slots+swissGroupWidth) {
+		t.Fatalf("setWorkspaceRetainedBytes(%d,%d,%d) = %d, want %d",
+			slots, entries, entries, got, withoutCtrl+int64(slots+swissGroupWidth))
 	}
 }
 
@@ -566,15 +608,15 @@ func TestSetKernelRaceSafeIndependentExecutorsAndCancellation(t *testing.T) {
 var setSink int
 
 type setTestCapacities struct {
-	slots, entries, selected int
-	columns, data            int
+	ctrl, slots, entries, selected int
+	columns, data                  int
 }
 
 func setExecutorCapacities(e *setExecutor) setTestCapacities {
 	return setTestCapacities{
-		slots: cap(e.workspace.slots), entries: cap(e.workspace.entries),
-		selected: cap(e.workspace.selected), columns: cap(e.result.columns),
-		data: e.result.dataCapacity(),
+		ctrl: cap(e.workspace.ctrl), slots: cap(e.workspace.slots),
+		entries: cap(e.workspace.entries), selected: cap(e.workspace.selected),
+		columns: cap(e.result.columns), data: e.result.dataCapacity(),
 	}
 }
 
@@ -634,7 +676,7 @@ func buildSetTestSpoolColumns(
 			if err != nil {
 				t.Fatal(err)
 			}
-			spool.columns[column][row] = owned
+			spool.columns[column].cells[row] = owned
 		}
 	}
 	if spool.dataBytes() != spool.plannedData {
@@ -658,7 +700,7 @@ func setTestRows(spool *relationSpool) [][]string {
 	for row := 0; row < spool.rows; row++ {
 		rows[row] = make([]string, len(spool.columns))
 		for column := range spool.columns {
-			value := spool.columns[column][row]
+			value := spool.scalarAt(column, row)
 			if value.kind == kindNull && value.raw == nil {
 				rows[row][column] = setTestMissing
 				continue
@@ -711,7 +753,7 @@ func referenceSetRows(
 	key := func(relation *relationSpool, row int) string {
 		var encoded []byte
 		for column := range relation.columns {
-			encoded = appendGroupKey(encoded, relation.columns[column][row])
+			encoded = appendGroupKey(encoded, relation.scalarAt(column, row))
 		}
 		return string(encoded)
 	}
@@ -804,7 +846,7 @@ func rowsForSetRefs(
 func setTestRowsAt(spool *relationSpool, row int) []string {
 	result := make([]string, len(spool.columns))
 	for column := range spool.columns {
-		value := spool.columns[column][row]
+		value := spool.scalarAt(column, row)
 		if value.kind == kindNull && value.raw == nil {
 			result[column] = setTestMissing
 		} else {

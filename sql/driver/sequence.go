@@ -50,18 +50,34 @@ func (c connSequences) Sequence(name string, write bool) (*sequence.Sequence, er
 	return nil, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
 }
 
+func (d *database) publishSequencesLocked() {
+	if len(d.sequences) == 0 {
+		d.seqSnap.Store(nil)
+		return
+	}
+	cp := make(map[string]*sequence.Sequence, len(d.sequences))
+	for k, v := range d.sequences {
+		cp[k] = v
+	}
+	d.seqSnap.Store(&cp)
+}
+
 func (d *database) sequence(name string) *sequence.Sequence {
-	d.seqMu.RLock()
-	seq := d.sequences[name]
-	d.seqMu.RUnlock()
-	return seq
+	if snap := d.seqSnap.Load(); snap != nil {
+		return (*snap)[name]
+	}
+	return nil
 }
 
 // installSequence publishes a sequence the catalog now has. The catalog
 // itself holds its position until the first value is drawn.
 func (d *database) installSequence(name string, state sequence.State) {
 	d.seqMu.Lock()
+	if d.sequences == nil {
+		d.sequences = make(map[string]*sequence.Sequence)
+	}
 	d.sequences[name] = sequence.New(name, state, sequenceFile{d})
+	d.publishSequencesLocked()
 	d.seqMu.Unlock()
 }
 
@@ -79,6 +95,7 @@ func (d *database) retireSequences(names []string) error {
 		seq.Unlock()
 		d.seqMu.Lock()
 		delete(d.sequences, name)
+		d.publishSequencesLocked()
 		d.seqMu.Unlock()
 	}
 	return d.deletePersistedSequenceEntries(names)

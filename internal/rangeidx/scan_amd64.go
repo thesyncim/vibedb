@@ -63,15 +63,17 @@ func scanPointBlockAVX2(
 	vDay := archsimd.BroadcastInt32x8(day)
 	i := 0
 	for ; i+16 <= n; i += 16 {
-		m0 := archsimd.LoadInt32x8(lowers[i : i+8]).LessEqual(vDay).And(archsimd.LoadInt32x8(uppers[i : i+8]).Greater(vDay))
-		m1 := archsimd.LoadInt32x8(lowers[i+8 : i+16]).LessEqual(vDay).And(archsimd.LoadInt32x8(uppers[i+8 : i+16]).Greater(vDay))
+		pl := (*[16]int32)(lowers[i : i+16])
+		pu := (*[16]int32)(uppers[i : i+16])
+		m0 := archsimd.LoadInt32x8Array((*[8]int32)(pl[0:8])).LessEqual(vDay).And(archsimd.LoadInt32x8Array((*[8]int32)(pu[0:8])).Greater(vDay))
+		m1 := archsimd.LoadInt32x8Array((*[8]int32)(pl[8:16])).LessEqual(vDay).And(archsimd.LoadInt32x8Array((*[8]int32)(pu[8:16])).Greater(vDay))
 		bm := uint32(m0.ToBits()) | (uint32(m1.ToBits()) << 8)
 		if bm != 0 {
 			dst = emitMask16AVX2(bm, i, docIDs, deleted, baseOff, dst)
 		}
 	}
 	for ; i+8 <= n; i += 8 {
-		m := archsimd.LoadInt32x8(lowers[i : i+8]).LessEqual(vDay).And(archsimd.LoadInt32x8(uppers[i : i+8]).Greater(vDay))
+		m := archsimd.LoadInt32x8Array((*[8]int32)(lowers[i : i+8])).LessEqual(vDay).And(archsimd.LoadInt32x8Array((*[8]int32)(uppers[i : i+8])).Greater(vDay))
 		bm := uint32(m.ToBits())
 		if bm != 0 {
 			dst = emitMask16AVX2(bm, i, docIDs, deleted, baseOff, dst)
@@ -104,15 +106,17 @@ func scanOverlapBlockAVX2(
 	vQU := archsimd.BroadcastInt32x8(qUpper)
 	i := 0
 	for ; i+16 <= n; i += 16 {
-		m0 := vQU.Greater(archsimd.LoadInt32x8(lowers[i : i+8])).And(archsimd.LoadInt32x8(uppers[i : i+8]).Greater(vQL))
-		m1 := vQU.Greater(archsimd.LoadInt32x8(lowers[i+8 : i+16])).And(archsimd.LoadInt32x8(uppers[i+8 : i+16]).Greater(vQL))
+		pl := (*[16]int32)(lowers[i : i+16])
+		pu := (*[16]int32)(uppers[i : i+16])
+		m0 := vQU.Greater(archsimd.LoadInt32x8Array((*[8]int32)(pl[0:8]))).And(archsimd.LoadInt32x8Array((*[8]int32)(pu[0:8])).Greater(vQL))
+		m1 := vQU.Greater(archsimd.LoadInt32x8Array((*[8]int32)(pl[8:16]))).And(archsimd.LoadInt32x8Array((*[8]int32)(pu[8:16])).Greater(vQL))
 		bm := uint32(m0.ToBits()) | (uint32(m1.ToBits()) << 8)
 		if bm != 0 {
 			dst = emitMask16AVX2(bm, i, docIDs, deleted, baseOff, dst)
 		}
 	}
 	for ; i+8 <= n; i += 8 {
-		m := vQU.Greater(archsimd.LoadInt32x8(lowers[i : i+8])).And(archsimd.LoadInt32x8(uppers[i : i+8]).Greater(vQL))
+		m := vQU.Greater(archsimd.LoadInt32x8Array((*[8]int32)(lowers[i : i+8]))).And(archsimd.LoadInt32x8Array((*[8]int32)(uppers[i : i+8])).Greater(vQL))
 		bm := uint32(m.ToBits())
 		if bm != 0 {
 			dst = emitMask16AVX2(bm, i, docIDs, deleted, baseOff, dst)
@@ -145,15 +149,17 @@ func scanContainedByBlockAVX2(
 	vQU := archsimd.BroadcastInt32x8(qUpper)
 	i := 0
 	for ; i+16 <= n; i += 16 {
-		m0 := vQL.LessEqual(archsimd.LoadInt32x8(lowers[i : i+8])).And(archsimd.LoadInt32x8(uppers[i : i+8]).LessEqual(vQU))
-		m1 := vQL.LessEqual(archsimd.LoadInt32x8(lowers[i+8 : i+16])).And(archsimd.LoadInt32x8(uppers[i+8 : i+16]).LessEqual(vQU))
+		pl := (*[16]int32)(lowers[i : i+16])
+		pu := (*[16]int32)(uppers[i : i+16])
+		m0 := vQL.LessEqual(archsimd.LoadInt32x8Array((*[8]int32)(pl[0:8]))).And(archsimd.LoadInt32x8Array((*[8]int32)(pu[0:8])).LessEqual(vQU))
+		m1 := vQL.LessEqual(archsimd.LoadInt32x8Array((*[8]int32)(pl[8:16]))).And(archsimd.LoadInt32x8Array((*[8]int32)(pu[8:16])).LessEqual(vQU))
 		bm := uint32(m0.ToBits()) | (uint32(m1.ToBits()) << 8)
 		if bm != 0 {
 			dst = emitMask16AVX2(bm, i, docIDs, deleted, baseOff, dst)
 		}
 	}
 	for ; i+8 <= n; i += 8 {
-		m := vQL.LessEqual(archsimd.LoadInt32x8(lowers[i : i+8])).And(archsimd.LoadInt32x8(uppers[i : i+8]).LessEqual(vQU))
+		m := vQL.LessEqual(archsimd.LoadInt32x8Array((*[8]int32)(lowers[i : i+8]))).And(archsimd.LoadInt32x8Array((*[8]int32)(uppers[i : i+8])).LessEqual(vQU))
 		bm := uint32(m.ToBits())
 		if bm != 0 {
 			dst = emitMask16AVX2(bm, i, docIDs, deleted, baseOff, dst)
@@ -186,15 +192,17 @@ func scanContainsRangeBlockAVX2(
 	vQU := archsimd.BroadcastInt32x8(qUpper)
 	i := 0
 	for ; i+16 <= n; i += 16 {
-		m0 := archsimd.LoadInt32x8(lowers[i : i+8]).LessEqual(vQL).And(vQU.LessEqual(archsimd.LoadInt32x8(uppers[i : i+8])))
-		m1 := archsimd.LoadInt32x8(lowers[i+8 : i+16]).LessEqual(vQL).And(vQU.LessEqual(archsimd.LoadInt32x8(uppers[i+8 : i+16])))
+		pl := (*[16]int32)(lowers[i : i+16])
+		pu := (*[16]int32)(uppers[i : i+16])
+		m0 := archsimd.LoadInt32x8Array((*[8]int32)(pl[0:8])).LessEqual(vQL).And(vQU.LessEqual(archsimd.LoadInt32x8Array((*[8]int32)(pu[0:8]))))
+		m1 := archsimd.LoadInt32x8Array((*[8]int32)(pl[8:16])).LessEqual(vQL).And(vQU.LessEqual(archsimd.LoadInt32x8Array((*[8]int32)(pu[8:16]))))
 		bm := uint32(m0.ToBits()) | (uint32(m1.ToBits()) << 8)
 		if bm != 0 {
 			dst = emitMask16AVX2(bm, i, docIDs, deleted, baseOff, dst)
 		}
 	}
 	for ; i+8 <= n; i += 8 {
-		m := archsimd.LoadInt32x8(lowers[i : i+8]).LessEqual(vQL).And(vQU.LessEqual(archsimd.LoadInt32x8(uppers[i : i+8])))
+		m := archsimd.LoadInt32x8Array((*[8]int32)(lowers[i : i+8])).LessEqual(vQL).And(vQU.LessEqual(archsimd.LoadInt32x8Array((*[8]int32)(uppers[i : i+8]))))
 		bm := uint32(m.ToBits())
 		if bm != 0 {
 			dst = emitMask16AVX2(bm, i, docIDs, deleted, baseOff, dst)
@@ -227,15 +235,17 @@ func scanAdjacentBlockAVX2(
 	vQU := archsimd.BroadcastInt32x8(qUpper)
 	i := 0
 	for ; i+16 <= n; i += 16 {
-		m0 := archsimd.LoadInt32x8(uppers[i : i+8]).Equal(vQL).Or(archsimd.LoadInt32x8(lowers[i : i+8]).Equal(vQU))
-		m1 := archsimd.LoadInt32x8(uppers[i+8 : i+16]).Equal(vQL).Or(archsimd.LoadInt32x8(lowers[i+8 : i+16]).Equal(vQU))
+		pl := (*[16]int32)(lowers[i : i+16])
+		pu := (*[16]int32)(uppers[i : i+16])
+		m0 := archsimd.LoadInt32x8Array((*[8]int32)(pu[0:8])).Equal(vQL).Or(archsimd.LoadInt32x8Array((*[8]int32)(pl[0:8])).Equal(vQU))
+		m1 := archsimd.LoadInt32x8Array((*[8]int32)(pu[8:16])).Equal(vQL).Or(archsimd.LoadInt32x8Array((*[8]int32)(pl[8:16])).Equal(vQU))
 		bm := uint32(m0.ToBits()) | (uint32(m1.ToBits()) << 8)
 		if bm != 0 {
 			dst = emitMask16AVX2(bm, i, docIDs, deleted, baseOff, dst)
 		}
 	}
 	for ; i+8 <= n; i += 8 {
-		m := archsimd.LoadInt32x8(uppers[i : i+8]).Equal(vQL).Or(archsimd.LoadInt32x8(lowers[i : i+8]).Equal(vQU))
+		m := archsimd.LoadInt32x8Array((*[8]int32)(uppers[i : i+8])).Equal(vQL).Or(archsimd.LoadInt32x8Array((*[8]int32)(lowers[i : i+8])).Equal(vQU))
 		bm := uint32(m.ToBits())
 		if bm != 0 {
 			dst = emitMask16AVX2(bm, i, docIDs, deleted, baseOff, dst)
@@ -266,15 +276,16 @@ func scanUpperEqBlockAVX2(
 	vT := archsimd.BroadcastInt32x8(target)
 	i := 0
 	for ; i+16 <= n; i += 16 {
-		m0 := archsimd.LoadInt32x8(uppers[i : i+8]).Equal(vT)
-		m1 := archsimd.LoadInt32x8(uppers[i+8 : i+16]).Equal(vT)
+		pu := (*[16]int32)(uppers[i : i+16])
+		m0 := archsimd.LoadInt32x8Array((*[8]int32)(pu[0:8])).Equal(vT)
+		m1 := archsimd.LoadInt32x8Array((*[8]int32)(pu[8:16])).Equal(vT)
 		bm := uint32(m0.ToBits()) | (uint32(m1.ToBits()) << 8)
 		if bm != 0 {
 			dst = emitMask16AVX2(bm, i, docIDs, deleted, baseOff, dst)
 		}
 	}
 	for ; i+8 <= n; i += 8 {
-		m := archsimd.LoadInt32x8(uppers[i : i+8]).Equal(vT)
+		m := archsimd.LoadInt32x8Array((*[8]int32)(uppers[i : i+8])).Equal(vT)
 		bm := uint32(m.ToBits())
 		if bm != 0 {
 			dst = emitMask16AVX2(bm, i, docIDs, deleted, baseOff, dst)
@@ -306,8 +317,10 @@ func findFirstOverlapAVX2(
 	vQU := archsimd.BroadcastInt32x8(qUpper)
 	i := 0
 	for ; i+16 <= n; i += 16 {
-		m0 := vQU.Greater(archsimd.LoadInt32x8(lowers[i : i+8])).And(archsimd.LoadInt32x8(uppers[i : i+8]).Greater(vQL))
-		m1 := vQU.Greater(archsimd.LoadInt32x8(lowers[i+8 : i+16])).And(archsimd.LoadInt32x8(uppers[i+8 : i+16]).Greater(vQL))
+		pl := (*[16]int32)(lowers[i : i+16])
+		pu := (*[16]int32)(uppers[i : i+16])
+		m0 := vQU.Greater(archsimd.LoadInt32x8Array((*[8]int32)(pl[0:8]))).And(archsimd.LoadInt32x8Array((*[8]int32)(pu[0:8])).Greater(vQL))
+		m1 := vQU.Greater(archsimd.LoadInt32x8Array((*[8]int32)(pl[8:16]))).And(archsimd.LoadInt32x8Array((*[8]int32)(pu[8:16])).Greater(vQL))
 		bm := uint32(m0.ToBits()) | (uint32(m1.ToBits()) << 8)
 		for bm != 0 {
 			lane := bits.TrailingZeros32(bm)
@@ -319,7 +332,7 @@ func findFirstOverlapAVX2(
 		}
 	}
 	for ; i+8 <= n; i += 8 {
-		m := vQU.Greater(archsimd.LoadInt32x8(lowers[i : i+8])).And(archsimd.LoadInt32x8(uppers[i : i+8]).Greater(vQL))
+		m := vQU.Greater(archsimd.LoadInt32x8Array((*[8]int32)(lowers[i : i+8]))).And(archsimd.LoadInt32x8Array((*[8]int32)(uppers[i : i+8])).Greater(vQL))
 		bm := uint32(m.ToBits())
 		for bm != 0 {
 			lane := bits.TrailingZeros32(bm)
@@ -355,8 +368,9 @@ func scanUpperGreaterBlockAVX2(
 	_ = d[n-1]
 	if deleted == nil {
 		for i := 0; i+16 <= n; i += 16 {
-			m0 := archsimd.LoadInt32x8(u[i : i+8]).Greater(vT)
-			m1 := archsimd.LoadInt32x8(u[i+8 : i+16]).Greater(vT)
+			pu := (*[16]int32)(u[i : i+16])
+			m0 := archsimd.LoadInt32x8Array((*[8]int32)(pu[0:8])).Greater(vT)
+			m1 := archsimd.LoadInt32x8Array((*[8]int32)(pu[8:16])).Greater(vT)
 			bm := uint32(m0.ToBits()) | (uint32(m1.ToBits()) << 8)
 			if bm == 0xFFFF {
 				dst = append(dst, d[i:i+16]...)
@@ -371,8 +385,9 @@ func scanUpperGreaterBlockAVX2(
 		return dst
 	}
 	for i := 0; i+16 <= n; i += 16 {
-		m0 := archsimd.LoadInt32x8(u[i : i+8]).Greater(vT)
-		m1 := archsimd.LoadInt32x8(u[i+8 : i+16]).Greater(vT)
+		pu := (*[16]int32)(u[i : i+16])
+		m0 := archsimd.LoadInt32x8Array((*[8]int32)(pu[0:8])).Greater(vT)
+		m1 := archsimd.LoadInt32x8Array((*[8]int32)(pu[8:16])).Greater(vT)
 		bm := uint32(m0.ToBits()) | (uint32(m1.ToBits()) << 8)
 		for bm != 0 {
 			lane := bits.TrailingZeros32(bm)
@@ -402,8 +417,9 @@ func scanUpperGreaterBlocksAVX2(
 
 	b := startBlock
 	for ; b+16 <= interiorEnd; b += 16 {
-		m0 := archsimd.LoadInt32x8(blockMaxUpper[b : b+8]).Greater(vT)
-		m1 := archsimd.LoadInt32x8(blockMaxUpper[b+8 : b+16]).Greater(vT)
+		pm := (*[16]int32)(blockMaxUpper[b : b+16])
+		m0 := archsimd.LoadInt32x8Array((*[8]int32)(pm[0:8])).Greater(vT)
+		m1 := archsimd.LoadInt32x8Array((*[8]int32)(pm[8:16])).Greater(vT)
 		bm := uint32(m0.ToBits()) | (uint32(m1.ToBits()) << 8)
 		for bm != 0 {
 			lane := bits.TrailingZeros32(bm)
@@ -414,7 +430,7 @@ func scanUpperGreaterBlocksAVX2(
 		}
 	}
 	for ; b+8 <= interiorEnd; b += 8 {
-		m := archsimd.LoadInt32x8(blockMaxUpper[b : b+8]).Greater(vT)
+		m := archsimd.LoadInt32x8Array((*[8]int32)(blockMaxUpper[b : b+8])).Greater(vT)
 		bm := uint32(m.ToBits())
 		for bm != 0 {
 			lane := bits.TrailingZeros32(bm)
@@ -493,8 +509,9 @@ func scanUpperGreaterEqualBlockAVX2(
 	dst []uint64,
 ) []uint64 {
 	for i := 0; i+16 <= len(u); i += 16 {
-		m0 := archsimd.LoadInt32x8(u[i : i+8]).GreaterEqual(vQU)
-		m1 := archsimd.LoadInt32x8(u[i+8 : i+16]).GreaterEqual(vQU)
+		pu := (*[16]int32)(u[i : i+16])
+		m0 := archsimd.LoadInt32x8Array((*[8]int32)(pu[0:8])).GreaterEqual(vQU)
+		m1 := archsimd.LoadInt32x8Array((*[8]int32)(pu[8:16])).GreaterEqual(vQU)
 		bm := uint32(m0.ToBits()) | (uint32(m1.ToBits()) << 8)
 		if bm != 0 {
 			dst = emitMask16AVX2(bm, i, d, deleted, baseOff, dst)
@@ -520,8 +537,9 @@ func scanContainsRangeBlocksAVX2(
 
 	b := startBlock
 	for ; b+16 <= interiorEnd; b += 16 {
-		m0 := archsimd.LoadInt32x8(blockMaxUpper[b : b+8]).GreaterEqual(vQU)
-		m1 := archsimd.LoadInt32x8(blockMaxUpper[b+8 : b+16]).GreaterEqual(vQU)
+		pm := (*[16]int32)(blockMaxUpper[b : b+16])
+		m0 := archsimd.LoadInt32x8Array((*[8]int32)(pm[0:8])).GreaterEqual(vQU)
+		m1 := archsimd.LoadInt32x8Array((*[8]int32)(pm[8:16])).GreaterEqual(vQU)
 		bm := uint32(m0.ToBits()) | (uint32(m1.ToBits()) << 8)
 		for bm != 0 {
 			lane := bits.TrailingZeros32(bm)
@@ -532,7 +550,7 @@ func scanContainsRangeBlocksAVX2(
 		}
 	}
 	for ; b+8 <= interiorEnd; b += 8 {
-		m := archsimd.LoadInt32x8(blockMaxUpper[b : b+8]).GreaterEqual(vQU)
+		m := archsimd.LoadInt32x8Array((*[8]int32)(blockMaxUpper[b : b+8])).GreaterEqual(vQU)
 		bm := uint32(m.ToBits())
 		for bm != 0 {
 			lane := bits.TrailingZeros32(bm)
@@ -573,8 +591,9 @@ func scanUpperEqBlocksAVX2(
 	vT := archsimd.BroadcastInt32x8(target)
 	b := startBlock
 	for ; b+16 <= endBlock; b += 16 {
-		m0 := archsimd.LoadInt32x8(blockMaxUpper[b : b+8]).GreaterEqual(vT)
-		m1 := archsimd.LoadInt32x8(blockMaxUpper[b+8 : b+16]).GreaterEqual(vT)
+		pm := (*[16]int32)(blockMaxUpper[b : b+16])
+		m0 := archsimd.LoadInt32x8Array((*[8]int32)(pm[0:8])).GreaterEqual(vT)
+		m1 := archsimd.LoadInt32x8Array((*[8]int32)(pm[8:16])).GreaterEqual(vT)
 		bm := uint32(m0.ToBits()) | (uint32(m1.ToBits()) << 8)
 		for bm != 0 {
 			lane := bits.TrailingZeros32(bm)
@@ -589,7 +608,7 @@ func scanUpperEqBlocksAVX2(
 		}
 	}
 	for ; b+8 <= endBlock; b += 8 {
-		m := archsimd.LoadInt32x8(blockMaxUpper[b : b+8]).GreaterEqual(vT)
+		m := archsimd.LoadInt32x8Array((*[8]int32)(blockMaxUpper[b : b+8])).GreaterEqual(vT)
 		bm := uint32(m.ToBits())
 		for bm != 0 {
 			lane := bits.TrailingZeros32(bm)

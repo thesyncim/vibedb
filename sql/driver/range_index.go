@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/rangeidx"
 	"github.com/thesyncim/vibedb/query"
@@ -82,12 +83,50 @@ type rangeIndexEntry struct {
 	dirtyOps    int
 }
 
-type rangeRegistry struct {
-	mu              sync.RWMutex
+type rangeRegistrySnap struct {
 	byName          map[string]*rangeIndexEntry
 	byTable         map[string][]*rangeIndexEntry
 	excludesByTable map[string][]*rangeIndexEntry
 	gistByTable     map[string][]*rangeIndexEntry
+}
+
+type rangeRegistry struct {
+	mu              sync.RWMutex
+	snap            atomic.Pointer[rangeRegistrySnap]
+	byName          map[string]*rangeIndexEntry
+	byTable         map[string][]*rangeIndexEntry
+	excludesByTable map[string][]*rangeIndexEntry
+	gistByTable     map[string][]*rangeIndexEntry
+}
+
+func cloneRangeSliceMap(src map[string][]*rangeIndexEntry) map[string][]*rangeIndexEntry {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string][]*rangeIndexEntry, len(src))
+	for k, v := range src {
+		cp := make([]*rangeIndexEntry, len(v))
+		copy(cp, v)
+		dst[k] = cp[:len(cp):len(cp)]
+	}
+	return dst
+}
+
+func (r *rangeRegistry) publishLocked() {
+	if len(r.byName) == 0 {
+		r.snap.Store(nil)
+		return
+	}
+	byName := make(map[string]*rangeIndexEntry, len(r.byName))
+	for k, v := range r.byName {
+		byName[k] = v
+	}
+	r.snap.Store(&rangeRegistrySnap{
+		byName:          byName,
+		byTable:         cloneRangeSliceMap(r.byTable),
+		excludesByTable: cloneRangeSliceMap(r.excludesByTable),
+		gistByTable:     cloneRangeSliceMap(r.gistByTable),
+	})
 }
 
 func newRangeRegistry() *rangeRegistry {
@@ -103,9 +142,11 @@ func (r *rangeRegistry) hasIndexName(name string) bool {
 	if r == nil {
 		return false
 	}
-	r.mu.RLock()
-	_, ok := r.byName[name]
-	r.mu.RUnlock()
+	snap := r.snap.Load()
+	if snap == nil {
+		return false
+	}
+	_, ok := snap.byName[name]
 	return ok
 }
 
@@ -113,66 +154,60 @@ func (r *rangeRegistry) hasTableEntries(tableName string) bool {
 	if r == nil {
 		return false
 	}
-	r.mu.RLock()
-	n := len(r.byTable[tableName])
-	r.mu.RUnlock()
-	return n > 0
+	snap := r.snap.Load()
+	if snap == nil {
+		return false
+	}
+	return len(snap.byTable[tableName]) > 0
 }
 
 func (r *rangeRegistry) hasExcludes(tableName string) bool {
 	if r == nil {
 		return false
 	}
-	r.mu.RLock()
-	n := len(r.excludesByTable[tableName])
-	r.mu.RUnlock()
-	return n > 0
+	snap := r.snap.Load()
+	if snap == nil {
+		return false
+	}
+	return len(snap.excludesByTable[tableName]) > 0
 }
 
 func (r *rangeRegistry) tableEntries(tableName string) []*rangeIndexEntry {
 	if r == nil {
 		return nil
 	}
-	r.mu.RLock()
-	list := r.byTable[tableName]
-	if len(list) == 0 {
-		r.mu.RUnlock()
+	snap := r.snap.Load()
+	if snap == nil {
 		return nil
 	}
-	cp := append([]*rangeIndexEntry(nil), list...)
-	r.mu.RUnlock()
-	return cp
+	return snap.byTable[tableName]
 }
 
 func (r *rangeRegistry) tableExcludes(tableName string) []*rangeIndexEntry {
 	if r == nil {
 		return nil
 	}
-	r.mu.RLock()
-	list := r.excludesByTable[tableName]
-	if len(list) == 0 {
-		r.mu.RUnlock()
+	snap := r.snap.Load()
+	if snap == nil {
 		return nil
 	}
-	cp := append([]*rangeIndexEntry(nil), list...)
-	r.mu.RUnlock()
-	return cp
+	return snap.excludesByTable[tableName]
 }
 
 func (r *rangeRegistry) lookupGiST(tableName, colPath string) *rangeIndexEntry {
 	if r == nil {
 		return nil
 	}
-	r.mu.RLock()
-	var matched *rangeIndexEntry
-	for _, e := range r.gistByTable[tableName] {
+	snap := r.snap.Load()
+	if snap == nil {
+		return nil
+	}
+	for _, e := range snap.gistByTable[tableName] {
 		if e.meta.RangeColumn == colPath {
-			matched = e
-			break
+			return e
 		}
 	}
-	r.mu.RUnlock()
-	return matched
+	return nil
 }
 
 func (r *rangeRegistry) addEntry(e *rangeIndexEntry) {
@@ -186,6 +221,7 @@ func (r *rangeRegistry) addEntry(e *rangeIndexEntry) {
 	} else {
 		r.gistByTable[e.meta.Table] = append(r.gistByTable[e.meta.Table], e)
 	}
+	r.publishLocked()
 }
 
 func rangeRegistryKey(m rangeIndexMeta) string {
@@ -223,6 +259,7 @@ func (r *rangeRegistry) removeByKey(key string) *rangeIndexEntry {
 	} else {
 		removeFromSlice(r.gistByTable)
 	}
+	r.publishLocked()
 	return e
 }
 

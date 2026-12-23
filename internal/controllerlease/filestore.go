@@ -39,7 +39,9 @@ func NewFileStore(dir string) (*FileStore, error) {
 
 func (s *FileStore) keyPaths(key string) (dataPath, lockPath string) {
 	sum := sha256.Sum256([]byte(key))
-	name := hex.EncodeToString(sum[:16])
+	var hexBuf [32]byte
+	hex.Encode(hexBuf[:], sum[:16])
+	name := string(hexBuf[:])
 	return filepath.Join(s.dir, name+".lease"), filepath.Join(s.dir, name+".lock")
 }
 
@@ -87,14 +89,11 @@ func readCheckedLeaseFile(path string) (LeaseRecord, bool, error) {
 }
 
 func writeCheckedLeaseFile(dir, path string, rec LeaseRecord) error {
-	payload, err := rec.MarshalBinary()
+	var stack [19 + maxHolderBytes + sha256.Size]byte
+	frame, err := appendCheckedLease(stack[:0], rec)
 	if err != nil {
 		return err
 	}
-	sum := sha256.Sum256(payload)
-	frame := make([]byte, len(payload)+len(sum))
-	copy(frame, payload)
-	copy(frame[len(payload):], sum[:])
 
 	tmp, err := os.CreateTemp(dir, ".lease-*.tmp")
 	if err != nil {

@@ -75,6 +75,8 @@ func (m *Monitor) Tick(ctx context.Context, now time.Time, offer func(Record) bo
 	}
 	if cap(m.rows) < n {
 		m.rows = make([]Record, n)
+	} else {
+		m.rows = m.rows[:n]
 	}
 	defer clear(m.rows)
 	var d directory

@@ -117,7 +117,7 @@ func VerifyRestoreArtifacts(ctx context.Context, certificate Certificate,
 	limiter := NewRateLimiter(options.BytesPerSecond, options.BurstBytes)
 	evidence := make([]ArtifactEvidence, len(certificate.Groups))
 
-	verifyOne := func(vctx context.Context, index int, expected GroupCut, payloadBuf []byte) error {
+	verifyOne := func(vctx context.Context, index int, expected GroupCut, payloadBuf []byte, reusedHash hash.Hash) error {
 		return Retry(vctx, options.Retry, func(_ int) error {
 			if cause := context.Cause(vctx); cause != nil {
 				return cause
@@ -136,7 +136,8 @@ func VerifyRestoreArtifacts(ctx context.Context, certificate Certificate,
 			if pa, ok := artifact.(*PublishedArtifact); ok {
 				published = pa
 			} else {
-				digest = sha256.New()
+				reusedHash.Reset()
+				digest = reusedHash
 			}
 			reader := &countedHashReader{
 				ctx:     vctx,
@@ -174,7 +175,7 @@ func VerifyRestoreArtifacts(ctx context.Context, certificate Certificate,
 				}
 				artifactHash = verifiedHash
 			} else {
-				copy(artifactHash[:], digest.Sum(nil))
+				digest.Sum(artifactHash[:0])
 			}
 			cut, err := GroupCutFromVerifiedArtifact(expected.SourceMember, manifest, artifactHash, reader.bytes)
 			if err != nil || cut != expected {
@@ -196,8 +197,9 @@ func VerifyRestoreArtifacts(ctx context.Context, certificate Certificate,
 
 	concurrency := normalizeConcurrency(options.MaxConcurrency, len(certificate.Groups))
 	if concurrency == 1 {
+		workerHash := sha256.New()
 		for index, expected := range certificate.Groups {
-			if err := verifyOne(ctx, index, expected, options.PayloadBuffer); err != nil {
+			if err := verifyOne(ctx, index, expected, options.PayloadBuffer, workerHash); err != nil {
 				if cause := context.Cause(ctx); cause != nil {
 					return RestoreStagingPermit{}, cause
 				}
@@ -227,8 +229,9 @@ func VerifyRestoreArtifacts(ctx context.Context, certificate Certificate,
 				if bufLen > 0 {
 					localBuf = make([]byte, bufLen)
 				}
+				workerHash := sha256.New()
 				for index := range jobs {
-					if err := verifyOne(workerCtx, index, certificate.Groups[index], localBuf); err != nil {
+					if err := verifyOne(workerCtx, index, certificate.Groups[index], localBuf, workerHash); err != nil {
 						errMu.Lock()
 						if firstErr == nil {
 							firstErr = err

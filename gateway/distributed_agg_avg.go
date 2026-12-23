@@ -7,7 +7,6 @@ import (
 	"math"
 	"math/big"
 	"strconv"
-	"strings"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/query"
@@ -18,14 +17,33 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-const (
-// exactAverageDigits matches query/aggregate.go's IEEE 754 decimal128
-// significant-digit precision for AVG(x).
-// maxFixedAVGJSON matches query/aggregate.go's maxFixedAggregateJSON threshold
-// before switching from fixed-point to scientific JSON notation.
-)
+var avgSumAliases = [16]string{
+	"__vdb_avg_sum_0", "__vdb_avg_sum_1", "__vdb_avg_sum_2", "__vdb_avg_sum_3",
+	"__vdb_avg_sum_4", "__vdb_avg_sum_5", "__vdb_avg_sum_6", "__vdb_avg_sum_7",
+	"__vdb_avg_sum_8", "__vdb_avg_sum_9", "__vdb_avg_sum_10", "__vdb_avg_sum_11",
+	"__vdb_avg_sum_12", "__vdb_avg_sum_13", "__vdb_avg_sum_14", "__vdb_avg_sum_15",
+}
 
-var ()
+var avgCntAliases = [16]string{
+	"__vdb_avg_cnt_0", "__vdb_avg_cnt_1", "__vdb_avg_cnt_2", "__vdb_avg_cnt_3",
+	"__vdb_avg_cnt_4", "__vdb_avg_cnt_5", "__vdb_avg_cnt_6", "__vdb_avg_cnt_7",
+	"__vdb_avg_cnt_8", "__vdb_avg_cnt_9", "__vdb_avg_cnt_10", "__vdb_avg_cnt_11",
+	"__vdb_avg_cnt_12", "__vdb_avg_cnt_13", "__vdb_avg_cnt_14", "__vdb_avg_cnt_15",
+}
+
+func avgSumAlias(slot int) string {
+	if slot < len(avgSumAliases) {
+		return avgSumAliases[slot]
+	}
+	return "__vdb_avg_sum_" + strconv.Itoa(slot)
+}
+
+func avgCntAlias(slot int) string {
+	if slot < len(avgCntAliases) {
+		return avgCntAliases[slot]
+	}
+	return "__vdb_avg_cnt_" + strconv.Itoa(slot)
+}
 
 // preparedLimitOffsetPlan holds the compile-once shard SQL rewrite for a
 // multi-shard non-aggregate SELECT carrying OFFSET (with or without LIMIT).
@@ -37,31 +55,24 @@ type preparedLimitOffsetPlan struct {
 	hasLimit      bool
 }
 
-// planDistributedLimitOffset rewrites a non-aggregate, non-grouped SELECT with
-// OFFSET so multi-shard fanout fetches at most (LIMIT + OFFSET) rows per shard
-// with no shard-local OFFSET, allowing mergeRowsWindow on the gateway to slice
-// [OFFSET : OFFSET+LIMIT] with exact global semantics.
-func planDistributedLimitOffset(stmt *sqlast.SelectStmt, sqlText string) (*preparedLimitOffsetPlan, bool) {
+type limitOffsetScratch struct {
+	limitOp sqlast.Operand
+	numBuf  [24]byte
+}
+
+// appendLimitOffsetSQLInto prints the shard-local LIMIT/OFFSET rewrite of stmt
+// into dst[:0] using sql.AppendSelect, avoiding allocations when dst and scratch
+// are reused. It temporarily updates and restores stmt's Limit/Offset/Params
+// fields, so callers must not read stmt concurrently.
+func appendLimitOffsetSQLInto(
+	dst []byte,
+	scratch *limitOffsetScratch,
+	stmt *sqlast.SelectStmt,
+) ([]byte, int, bool, bool, bool) {
 	if stmt == nil || stmt.Offset == nil || stmt.Set != nil || stmt.With != nil ||
 		len(stmt.From) == 0 || len(stmt.GroupBy) != 0 || len(stmt.GroupByScalarExprs()) != 0 ||
 		stmt.Distinct || len(stmt.DistinctOnExprs()) != 0 || stmt.Having != nil || len(stmt.Windows) != 0 {
-		return nil, false
-	}
-
-	cleanSQL, stripped := stripLeadingExplainWithOffset(sqlText)
-	firstPos := stmt.Offset.Pos - stripped
-	if stmt.Limit != nil {
-		if lp := stmt.Limit.Pos - stripped; lp < firstPos {
-			firstPos = lp
-		}
-	}
-	if firstPos < 0 || firstPos > len(cleanSQL) {
-		return nil, false
-	}
-
-	clauseStart, clauseEnd, ok := findLimitOffsetTailBounds(cleanSQL, firstPos)
-	if !ok || clauseStart < 0 || clauseEnd <= clauseStart || clauseEnd > len(cleanSQL) {
-		return nil, false
+		return dst, 0, false, false, false
 	}
 
 	tailParams := 0
@@ -73,81 +84,77 @@ func planDistributedLimitOffset(stmt *sqlast.SelectStmt, sqlText string) (*prepa
 	}
 	keptParams := stmt.Params - tailParams
 	if keptParams < 0 {
-		return nil, false
+		return dst, 0, false, false, false
 	}
 	if stmt.Limit != nil && stmt.Limit.Kind == sqlast.OperandParam && stmt.Limit.Ordinal < keptParams {
-		return nil, false
+		return dst, 0, false, false, false
 	}
 	if stmt.Offset.Kind == sqlast.OperandParam && stmt.Offset.Ordinal < keptParams {
-		return nil, false
+		return dst, 0, false, false, false
 	}
 
-	prefix := strings.TrimRight(cleanSQL[:clauseStart], " \t\r\n")
-	suffix := strings.TrimSpace(strings.TrimRight(cleanSQL[clauseEnd:], " \t\r\n;"))
-
-	var b strings.Builder
-	b.Grow(len(cleanSQL) + 24)
-	b.WriteString(prefix)
-
+	savedLimit, savedOffset, savedParams := stmt.Limit, stmt.Offset, stmt.Params
+	stmt.Offset = nil
+	hasLimit := savedLimit != nil
 	useLimitParam := false
-	hasLimit := stmt.Limit != nil
+
 	if hasLimit {
-		if stmt.Limit.Kind == sqlast.OperandNumber && stmt.Offset.Kind == sqlast.OperandNumber {
-			limVal, okL := parseLimitUint31(byteview.Bytes(stmt.Limit.Text))
-			offVal, okO := parseLimitUint31(byteview.Bytes(stmt.Offset.Text))
+		if savedLimit.Kind == sqlast.OperandNumber && savedOffset.Kind == sqlast.OperandNumber {
+			limVal, okL := parseLimitUint31(byteview.Bytes(savedLimit.Text))
+			offVal, okO := parseLimitUint31(byteview.Bytes(savedOffset.Text))
 			if !okL || !okO {
-				return nil, false
+				stmt.Limit, stmt.Offset, stmt.Params = savedLimit, savedOffset, savedParams
+				return dst, 0, false, false, false
 			}
 			var shardLimit int64
 			if limVal > 0 {
 				if int64(limVal) > math.MaxInt64-int64(offVal) {
-					return nil, false
+					stmt.Limit, stmt.Offset, stmt.Params = savedLimit, savedOffset, savedParams
+					return dst, 0, false, false, false
 				}
 				shardLimit = int64(limVal) + int64(offVal)
 				if shardLimit > int64(math.MaxInt) {
-					return nil, false
+					stmt.Limit, stmt.Offset, stmt.Params = savedLimit, savedOffset, savedParams
+					return dst, 0, false, false, false
 				}
 			}
-			b.WriteString(" LIMIT ")
-			b.WriteString(strconv.FormatInt(shardLimit, 10))
+			scratch.limitOp = sqlast.Operand{
+				Kind: sqlast.OperandNumber,
+				Text: byteview.String(strconv.AppendInt(scratch.numBuf[:0], shardLimit, 10)),
+			}
+			stmt.Limit = &scratch.limitOp
+			stmt.Params = keptParams
 		} else {
-			b.WriteString(" LIMIT ?")
+			scratch.limitOp = sqlast.Operand{Kind: sqlast.OperandParam, Ordinal: keptParams}
+			stmt.Limit = &scratch.limitOp
+			stmt.Params = keptParams + 1
 			useLimitParam = true
 		}
-	}
-	if suffix != "" {
-		b.WriteByte(' ')
-		b.WriteString(suffix)
-	}
-	rewritten := b.String()
-
-	// Self-verify the rewritten SQL parses cleanly with exact expected shape.
-	var p sqlast.Parser
-	var check sqlast.Statement
-	if err := p.ParseStatement(&check, rewritten); err != nil {
-		return nil, false
-	}
-	if check.Kind != sqlast.KindSelect || check.Select == nil {
-		return nil, false
-	}
-	if check.Select.Offset != nil || (check.Select.Limit != nil) != hasLimit {
-		return nil, false
-	}
-	if len(check.Select.Columns) != len(stmt.Columns) ||
-		len(check.Select.OrderBy) != len(stmt.OrderBy) ||
-		check.Select.LockMode != stmt.LockMode {
-		return nil, false
-	}
-	wantParams := keptParams
-	if useLimitParam {
-		wantParams++
-	}
-	if check.Params() != wantParams {
-		return nil, false
+	} else {
+		stmt.Params = keptParams
 	}
 
+	out, err := sqlast.AppendSelect(dst[:0], stmt)
+	stmt.Limit, stmt.Offset, stmt.Params = savedLimit, savedOffset, savedParams
+	if err != nil {
+		return dst, 0, false, false, false
+	}
+	return out, keptParams, useLimitParam, hasLimit, true
+}
+
+// planDistributedLimitOffset rewrites a non-aggregate, non-grouped SELECT with
+// OFFSET so multi-shard fanout fetches at most (LIMIT + OFFSET) rows per shard
+// with no shard-local OFFSET, allowing mergeRowsWindow on the gateway to slice
+// [OFFSET : OFFSET+LIMIT] with exact global semantics.
+func planDistributedLimitOffset(stmt *sqlast.SelectStmt, _ string) (*preparedLimitOffsetPlan, bool) {
+	var stack [512]byte
+	var scratch limitOffsetScratch
+	out, keptParams, useLimitParam, hasLimit, ok := appendLimitOffsetSQLInto(stack[:0], &scratch, stmt)
+	if !ok {
+		return nil, false
+	}
 	return &preparedLimitOffsetPlan{
-		shardSQL:      rewritten,
+		shardSQL:      string(out),
 		keptParams:    keptParams,
 		useLimitParam: useLimitParam,
 		hasLimit:      hasLimit,
@@ -224,141 +231,30 @@ type preparedAVGPlan struct {
 	slots           []avgSlot
 }
 
-// planDistributedAVG rewrites a SELECT containing one or more direct AVG(path)
-// columns into a shard-local SQL fragment where each AVG(arg) at column i is
-// replaced in-place with SUM(arg) and a companion COUNT(arg) is appended after
-// the original SELECT list. Preserving positions 0..M-1 keeps positional GROUP BY
-// ordinals and group-key indices unchanged.
-func planDistributedAVG(
+// appendAVGSQLInto prints the lowered shard-local SUM/COUNT rewrite of stmt
+// into dst[:0], reusing colScratch for the projection list so warm calls do not
+// allocate.
+func appendAVGSQLInto(
+	dst []byte,
+	colScratch []sqlast.ResultColumn,
 	stmt *sqlast.SelectStmt,
-	sqlText string,
-	outputKinds []sqlast.AggKind,
-	outputHeaders []string,
-) (*preparedAVGPlan, []sqlast.AggKind, []string, bool) {
-	if stmt == nil || len(stmt.Columns) == 0 || len(outputKinds) != len(stmt.Columns) ||
-		len(outputHeaders) != len(stmt.Columns) {
-		return nil, nil, nil, false
+) ([]byte, []sqlast.ResultColumn, int, int, bool) {
+	if stmt == nil || len(stmt.Columns) == 0 {
+		return dst, colScratch, 0, 0, false
 	}
-
-	cleanSQL, _ := stripLeadingExplainWithOffset(sqlText)
-	selectEnd, fromStart, tailStart, ok := findSelectClauseBounds(cleanSQL)
-	if !ok || selectEnd >= fromStart || fromStart >= tailStart {
-		return nil, nil, nil, false
-	}
-
-	colList := cleanSQL[selectEnd:fromStart]
-	parts := splitSelectColumnsCSV(colList)
-	if len(parts) != len(stmt.Columns) {
-		return nil, nil, nil, false
-	}
-
-	outWidth := len(stmt.Columns)
-	slots := make([]avgSlot, 0, 2)
-	shardKinds := make([]sqlast.AggKind, outWidth)
-	shardHeaders := make([]string, outWidth)
-	countExprs := make([]string, 0, 2)
-	countAliases := make([]string, 0, 2)
-
-	var b strings.Builder
-	b.Grow(len(cleanSQL) + 96)
-	b.WriteString("SELECT ")
-
+	avgCount := 0
 	for i := range stmt.Columns {
-		if i > 0 {
-			b.WriteString(", ")
-		}
 		col := &stmt.Columns[i]
 		if col.Agg != sqlast.AggAvg {
-			part := strings.TrimSpace(parts[i])
-			if i == 0 {
-				part = stripLeadingAllKeyword(part)
-			}
-			b.WriteString(part)
-			shardKinds[i] = outputKinds[i]
-			shardHeaders[i] = outputHeaders[i]
 			continue
 		}
 		if col.AggDistinct || col.AggFilter != nil || col.Path == nil || col.Scalar != nil || col.Window != nil {
-			return nil, nil, nil, false
+			return dst, colScratch, 0, 0, false
 		}
-		argExpr, argOK := extractAVGArgExpr(parts[i], i == 0)
-		if !argOK {
-			return nil, nil, nil, false
-		}
-		slotIdx := len(slots)
-		sumAlias := "__vdb_avg_sum_" + strconv.Itoa(slotIdx)
-		cntAlias := "__vdb_avg_cnt_" + strconv.Itoa(slotIdx)
-		b.WriteString("SUM(")
-		b.WriteString(argExpr)
-		b.WriteString(") AS ")
-		b.WriteString(quoteSQLIdentifier(sumAlias))
-
-		shardKinds[i] = sqlast.AggSum
-		shardHeaders[i] = sumAlias
-		countExprs = append(countExprs, argExpr)
-		countAliases = append(countAliases, cntAlias)
-		slots = append(slots, avgSlot{
-			outputCol: i,
-			sumCol:    i,
-			countCol:  outWidth + slotIdx,
-			float8:    col.Path.Type.IsFloat(),
-		})
+		avgCount++
 	}
-	if len(slots) == 0 {
-		return nil, nil, nil, false
-	}
-
-	for j, argExpr := range countExprs {
-		b.WriteString(", COUNT(")
-		b.WriteString(argExpr)
-		b.WriteString(") AS ")
-		b.WriteString(quoteSQLIdentifier(countAliases[j]))
-		shardKinds = append(shardKinds, sqlast.AggCount)
-		shardHeaders = append(shardHeaders, countAliases[j])
-	}
-
-	fromBody := strings.TrimSpace(cleanSQL[fromStart:tailStart])
-	if fromBody == "" {
-		return nil, nil, nil, false
-	}
-	b.WriteByte(' ')
-	b.WriteString(fromBody)
-	rewritten := b.String()
-
-	// Self-verify the lowered shard SQL before admitting it into PreparedPlan.
-	var p sqlast.Parser
-	var check sqlast.Statement
-	if err := p.ParseStatement(&check, rewritten); err != nil {
-		return nil, nil, nil, false
-	}
-	if check.Kind != sqlast.KindSelect || check.Select == nil {
-		return nil, nil, nil, false
-	}
-	cs := check.Select
-	if len(cs.Columns) != len(shardKinds) ||
-		len(cs.OrderBy) != 0 || cs.Limit != nil || cs.Offset != nil ||
-		len(cs.GroupBy) != len(stmt.GroupBy) {
-		return nil, nil, nil, false
-	}
-	for gi := range stmt.GroupBy {
-		if !samePlanPath(cs.GroupBy[gi], stmt.GroupBy[gi]) {
-			return nil, nil, nil, false
-		}
-	}
-	for i := range stmt.Columns {
-		if stmt.Columns[i].Agg == sqlast.AggAvg {
-			if cs.Columns[i].Agg != sqlast.AggSum || !samePlanPath(cs.Columns[i].Path, stmt.Columns[i].Path) {
-				return nil, nil, nil, false
-			}
-		} else if cs.Columns[i].Agg != stmt.Columns[i].Agg {
-			return nil, nil, nil, false
-		}
-	}
-	for _, slot := range slots {
-		cntCol := &cs.Columns[slot.countCol]
-		if cntCol.Agg != sqlast.AggCount || !samePlanPath(cntCol.Path, stmt.Columns[slot.outputCol].Path) {
-			return nil, nil, nil, false
-		}
+	if avgCount == 0 {
+		return dst, colScratch, 0, 0, false
 	}
 
 	tailParams := 0
@@ -369,18 +265,111 @@ func planDistributedAVG(
 		tailParams++
 	}
 	keptParams := stmt.Params - tailParams
-	if keptParams < 0 || check.Params() != keptParams {
-		return nil, nil, nil, false
+	if keptParams < 0 {
+		return dst, colScratch, 0, 0, false
 	}
 	if stmt.Limit != nil && stmt.Limit.Kind == sqlast.OperandParam && stmt.Limit.Ordinal < keptParams {
-		return nil, nil, nil, false
+		return dst, colScratch, 0, 0, false
 	}
 	if stmt.Offset != nil && stmt.Offset.Kind == sqlast.OperandParam && stmt.Offset.Ordinal < keptParams {
+		return dst, colScratch, 0, 0, false
+	}
+
+	outWidth := len(stmt.Columns)
+	totalCols := outWidth + avgCount
+	if cap(colScratch) < totalCols {
+		colScratch = make([]sqlast.ResultColumn, totalCols)
+	} else {
+		colScratch = colScratch[:totalCols]
+	}
+
+	slotIdx := 0
+	for i := range stmt.Columns {
+		col := &stmt.Columns[i]
+		if col.Agg != sqlast.AggAvg {
+			colScratch[i] = *col
+			continue
+		}
+		colScratch[i] = sqlast.ResultColumn{
+			Agg:   sqlast.AggSum,
+			Path:  col.Path,
+			Alias: avgSumAlias(slotIdx),
+		}
+		colScratch[outWidth+slotIdx] = sqlast.ResultColumn{
+			Agg:   sqlast.AggCount,
+			Path:  col.Path,
+			Alias: avgCntAlias(slotIdx),
+		}
+		slotIdx++
+	}
+
+	savedCols, savedOrder, savedLimit, savedOffset, savedParams := stmt.Columns, stmt.OrderBy, stmt.Limit, stmt.Offset, stmt.Params
+	stmt.Columns = colScratch
+	stmt.OrderBy = nil
+	stmt.Limit = nil
+	stmt.Offset = nil
+	stmt.Params = keptParams
+
+	out, err := sqlast.AppendSelect(dst[:0], stmt)
+	stmt.Columns, stmt.OrderBy, stmt.Limit, stmt.Offset, stmt.Params = savedCols, savedOrder, savedLimit, savedOffset, savedParams
+	if err != nil {
+		return dst, colScratch, 0, 0, false
+	}
+	return out, colScratch, keptParams, avgCount, true
+}
+
+// planDistributedAVG rewrites a SELECT containing one or more direct AVG(path)
+// columns into a shard-local SQL fragment where each AVG(arg) at column i is
+// replaced in-place with SUM(arg) and a companion COUNT(arg) is appended after
+// the original SELECT list. Preserving positions 0..M-1 keeps positional GROUP BY
+// ordinals and group-key indices unchanged.
+func planDistributedAVG(
+	stmt *sqlast.SelectStmt,
+	_ string,
+	outputKinds []sqlast.AggKind,
+	outputHeaders []string,
+) (*preparedAVGPlan, []sqlast.AggKind, []string, bool) {
+	if stmt == nil || len(stmt.Columns) == 0 || len(outputKinds) != len(stmt.Columns) ||
+		len(outputHeaders) != len(stmt.Columns) {
 		return nil, nil, nil, false
 	}
 
+	var stackSQL [512]byte
+	var stackCols [16]sqlast.ResultColumn
+	out, _, keptParams, avgCount, ok := appendAVGSQLInto(stackSQL[:0], stackCols[:0], stmt)
+	if !ok {
+		return nil, nil, nil, false
+	}
+
+	outWidth := len(stmt.Columns)
+	slots := make([]avgSlot, 0, avgCount)
+	shardKinds := make([]sqlast.AggKind, outWidth+avgCount)
+	shardHeaders := make([]string, outWidth+avgCount)
+
+	for i := range stmt.Columns {
+		col := &stmt.Columns[i]
+		if col.Agg != sqlast.AggAvg {
+			shardKinds[i] = outputKinds[i]
+			shardHeaders[i] = outputHeaders[i]
+			continue
+		}
+		slotIdx := len(slots)
+		sumAlias := avgSumAlias(slotIdx)
+		cntAlias := avgCntAlias(slotIdx)
+		shardKinds[i] = sqlast.AggSum
+		shardHeaders[i] = sumAlias
+		shardKinds[outWidth+slotIdx] = sqlast.AggCount
+		shardHeaders[outWidth+slotIdx] = cntAlias
+		slots = append(slots, avgSlot{
+			outputCol: i,
+			sumCol:    i,
+			countCol:  outWidth + slotIdx,
+			float8:    col.Path.Type.IsFloat(),
+		})
+	}
+
 	avgPlan := &preparedAVGPlan{
-		shardSQL:        rewritten,
+		shardSQL:        string(out),
 		shardParamCount: keptParams,
 		outputWidth:     outWidth,
 		outputKinds:     outputKinds,
@@ -418,15 +407,19 @@ func finalizeAVGColumnsAndRows(
 
 	var avgBytes uint64
 	out := rows.Slice(0, rows.Len())
+	arena := make([]byte, 0, rows.Len()*24)
+	var scratch avgNumScratch
 	for _, slot := range avg.slots {
-		compute := computeExactAVGCell
+		compute := computeExactAVGCellInto
 		if slot.float8 {
-			compute = computeFloat8AVGCell
+			compute = computeFloat8AVGCellInto
 		}
 		sums, counts := rows.Column(slot.sumCol), rows.Column(slot.countCol)
 		cells := make([]query.Cell, rows.Len())
 		for r := range cells {
-			cell, err := compute(&sums[r], &counts[r], maxBytes)
+			var cell query.Cell
+			var err error
+			arena, cell, err = compute(arena, &scratch, &sums[r], &counts[r], maxBytes)
 			if err != nil {
 				return nil, colwire.Rows{}, err
 			}
@@ -444,36 +437,51 @@ func finalizeAVGColumnsAndRows(
 	return outCols, out.Head(avg.outputWidth), nil
 }
 
+type avgNumScratch struct {
+	countText [32]byte
+	sumText   [32]byte
+}
+
 // computeExactAVGCell computes AVG = SUM / COUNT exactly as one node's
 // query.Workspace prints it: PostgreSQL's numeric_div with select_div_scale.
 func computeExactAVGCell(
 	sumCell, countCell *query.Cell,
 	maxBytes uint64,
 ) (query.Cell, error) {
+	var scratch avgNumScratch
+	_, cell, err := computeExactAVGCellInto(nil, &scratch, sumCell, countCell, maxBytes)
+	return cell, err
+}
+
+func computeExactAVGCellInto(
+	arena []byte,
+	scratch *avgNumScratch,
+	sumCell, countCell *query.Cell,
+	maxBytes uint64,
+) ([]byte, query.Cell, error) {
 	if countCell.IsNull() {
-		return query.Cell{}, fmt.Errorf("%w: AVG count state is null", ErrMergeAggregate)
+		return arena, query.Cell{}, fmt.Errorf("%w: AVG count state is null", ErrMergeAggregate)
 	}
-	var countText, sumText [32]byte
-	cntBytes := spelledNumber(countCell, countText[:0])
+	cntBytes := spelledNumber(countCell, scratch.countText[:0])
 	if maxBytes != 0 && uint64(len(cntBytes)) > maxBytes {
-		return query.Cell{}, fmt.Errorf("%w: AVG count state exceeds byte cap", ErrMergeAggregate)
+		return arena, query.Cell{}, fmt.Errorf("%w: AVG count state exceeds byte cap", ErrMergeAggregate)
 	}
 	cntSmall, cntIsSmall, _, err := parseExactNonNegativeCount(cntBytes)
 	if err != nil {
-		return query.Cell{}, errors.Join(ErrMergeAggregate, err)
+		return arena, query.Cell{}, errors.Join(ErrMergeAggregate, err)
 	}
 	if cntIsSmall && cntSmall == 0 {
-		return query.NullCell(), nil
+		return arena, query.NullCell(), nil
 	}
 	if sumCell.IsNull() {
-		return query.NullCell(), nil
+		return arena, query.NullCell(), nil
 	}
-	sumBytes := spelledNumber(sumCell, sumText[:0])
+	sumBytes := spelledNumber(sumCell, scratch.sumText[:0])
 	if len(sumBytes) == 0 {
-		return query.NullCell(), nil
+		return arena, query.NullCell(), nil
 	}
 	if maxBytes != 0 && uint64(len(sumBytes)) > maxBytes {
-		return query.Cell{}, fmt.Errorf("%w: AVG sum state exceeds byte cap", ErrMergeAggregate)
+		return arena, query.Cell{}, fmt.Errorf("%w: AVG sum state exceeds byte cap", ErrMergeAggregate)
 	}
 
 	// One node prints AVG as numeric_div of the exact sum, at the display
@@ -483,43 +491,52 @@ func computeExactAVGCell(
 	if maxBytes != 0 && maxBytes < math.MaxInt64/64 {
 		budget = int64(maxBytes) * 64
 	}
-	out, err := query.AppendNumericAverage(nil, sumBytes, cntBytes, budget)
+	start := len(arena)
+	arena, err = query.AppendNumericAverage(arena, sumBytes, cntBytes, budget)
 	if err != nil {
-		return query.Cell{}, errors.Join(ErrMergeAggregate, err)
+		return arena, query.Cell{}, errors.Join(ErrMergeAggregate, err)
 	}
+	out := arena[start:]
 	if maxBytes != 0 && uint64(len(out)) > maxBytes {
-		return query.Cell{}, fmt.Errorf("%w: AVG output exceeds byte cap", ErrMergeAggregate)
+		return arena, query.Cell{}, fmt.Errorf("%w: AVG output exceeds byte cap", ErrMergeAggregate)
 	}
-	return query.ParseJSONCell(out)
+	cell, err := query.ParseJSONCell(out)
+	return arena, cell, err
 }
 
-// computeFloat8AVGCell is AVG over float8 as one node's float8_avg answers:
-// the double SUM divided by the count, spelled as a float8 cell.
-func computeFloat8AVGCell(sumCell, countCell *query.Cell, maxBytes uint64) (query.Cell, error) {
+// computeFloat8AVGCellInto is AVG over float8 as one node's float8_avg answers:
+// the double SUM divided by the count, spelled as a float8 cell in arena.
+func computeFloat8AVGCellInto(arena []byte, scratch *avgNumScratch, sumCell, countCell *query.Cell, maxBytes uint64) ([]byte, query.Cell, error) {
 	if countCell.IsNull() {
-		return query.Cell{}, fmt.Errorf("%w: AVG count state is null", ErrMergeAggregate)
+		return arena, query.Cell{}, fmt.Errorf("%w: AVG count state is null", ErrMergeAggregate)
 	}
-	var countText, sumText [32]byte
-	cntBytes := spelledNumber(countCell, countText[:0])
+	cntBytes := spelledNumber(countCell, scratch.countText[:0])
 	if maxBytes != 0 && uint64(len(cntBytes)) > maxBytes {
-		return query.Cell{}, fmt.Errorf("%w: AVG count state exceeds byte cap", ErrMergeAggregate)
+		return arena, query.Cell{}, fmt.Errorf("%w: AVG count state exceeds byte cap", ErrMergeAggregate)
 	}
 	count, small, wide, err := parseExactNonNegativeCount(cntBytes)
 	if err != nil {
-		return query.Cell{}, errors.Join(ErrMergeAggregate, err)
+		return arena, query.Cell{}, errors.Join(ErrMergeAggregate, err)
 	}
 	if (small && count == 0) || sumCell.IsNull() {
-		return query.NullCell(), nil
+		return arena, query.NullCell(), nil
 	}
-	sum, err := strconv.ParseFloat(string(spelledNumber(sumCell, sumText[:0])), 64)
+	sum, err := strconv.ParseFloat(byteview.String(spelledNumber(sumCell, scratch.sumText[:0])), 64)
 	if err != nil && !math.IsInf(sum, 0) {
-		return query.Cell{}, fmt.Errorf("%w: float8 AVG sum state is not a number", ErrMergeAggregate)
+		return arena, query.Cell{}, fmt.Errorf("%w: float8 AVG sum state is not a number", ErrMergeAggregate)
 	}
 	n := float64(count)
 	if !small {
 		n, _ = new(big.Float).SetInt(wide).Float64()
 	}
-	return query.ParseJSONCell(strconv.AppendFloat(nil, sum/n, 'g', -1, 64))
+	avg := sum / n
+	start := len(arena)
+	arena = strconv.AppendFloat(arena, avg, 'g', -1, 64)
+	if !math.IsNaN(avg) && !math.IsInf(avg, 0) {
+		return arena, query.FloatSpellingCell(avg, arena[start:]), nil
+	}
+	cell, err := query.ParseJSONCell(arena[start:])
+	return arena, cell, err
 }
 
 // spelledNumber returns the trimmed JSON text of cell, in scratch when the
@@ -582,324 +599,6 @@ func parseCanonicalJSONUint64(b []byte) (uint64, bool) {
 		val = val*10 + d
 	}
 	return val, true
-}
-
-// --- SQL lexical scanning helpers for shard rewriting ---
-
-func stripLeadingExplainWithOffset(text string) (string, int) {
-	n := len(text)
-	i := 0
-	for i < n && isSQLSpace(text[i]) {
-		i++
-	}
-	if n-i >= 7 && strings.EqualFold(text[i:i+7], "EXPLAIN") && (i+7 == n || !isSQLIdentPart(text[i+7])) {
-		i += 7
-		for i < n && isSQLSpace(text[i]) {
-			i++
-		}
-		if n-i >= 7 && strings.EqualFold(text[i:i+7], "ANALYZE") && (i+7 == n || !isSQLIdentPart(text[i+7])) {
-			i += 7
-			for i < n && isSQLSpace(text[i]) {
-				i++
-			}
-		}
-		return text[i:], i
-	}
-	return text, 0
-}
-
-func isSQLSpace(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
-}
-
-// findLimitOffsetTailBounds finds the top-level span [clauseStart, clauseEnd)
-// covering all LIMIT, OFFSET, and FETCH clauses at the tail of a SELECT,
-// stopping before any trailing FOR locking clause or semicolon.
-func findLimitOffsetTailBounds(s string, firstOperandPos int) (clauseStart, clauseEnd int, ok bool) {
-	n := len(s)
-	depth := 0
-	seenSelect := false
-	seenFrom := false
-	clauseStart = -1
-	clauseEnd = n
-	var prevNonSpace byte
-	for i := 0; i < n; {
-		c := s[i]
-		if c == '\'' {
-			i = skipSQLSingleQuoted(s, i)
-			prevNonSpace = '\''
-			continue
-		}
-		if c == '"' {
-			i = skipSQLDoubleQuoted(s, i)
-			prevNonSpace = '"'
-			continue
-		}
-		if c == '-' && i+1 < n && s[i+1] == '-' {
-			i = skipSQLLineComment(s, i)
-			continue
-		}
-		if c == '/' && i+1 < n && s[i+1] == '*' {
-			i = skipSQLBlockComment(s, i)
-			continue
-		}
-		if c == '(' {
-			depth++
-			prevNonSpace = c
-			i++
-			continue
-		}
-		if c == ')' {
-			if depth > 0 {
-				depth--
-			}
-			prevNonSpace = c
-			i++
-			continue
-		}
-		if depth == 0 && c == ';' {
-			clauseEnd = i
-			break
-		}
-		if depth == 0 && isSQLIdentStart(c) {
-			start := i
-			i++
-			for i < n && isSQLIdentPart(s[i]) {
-				i++
-			}
-			afterDot := prevNonSpace == '.'
-			prevNonSpace = s[i-1]
-			if afterDot {
-				continue
-			}
-			word := s[start:i]
-			if !seenSelect {
-				if strings.EqualFold(word, "SELECT") {
-					seenSelect = true
-				}
-				continue
-			}
-			if !seenFrom {
-				if strings.EqualFold(word, "FROM") {
-					seenFrom = true
-				}
-				continue
-			}
-			if clauseStart < 0 {
-				if start < firstOperandPos &&
-					(strings.EqualFold(word, "LIMIT") || strings.EqualFold(word, "OFFSET") || strings.EqualFold(word, "FETCH")) {
-					clauseStart = start
-				}
-				continue
-			}
-			if strings.EqualFold(word, "FOR") {
-				clauseEnd = start
-				break
-			}
-			continue
-		}
-		if !isSQLSpace(c) {
-			prevNonSpace = c
-		}
-		i++
-	}
-	return clauseStart, clauseEnd, seenSelect && seenFrom && clauseStart >= 0 && clauseStart < clauseEnd
-}
-
-// splitSelectColumnsCSV splits a SELECT projection list by top-level commas,
-// skipping strings, quoted identifiers, comments, and parenthesized expressions.
-func splitSelectColumnsCSV(s string) []string {
-	var parts []string
-	n := len(s)
-	depth := 0
-	start := 0
-	for i := 0; i < n; {
-		c := s[i]
-		if c == '\'' {
-			i = skipSQLSingleQuoted(s, i)
-			continue
-		}
-		if c == '"' {
-			i = skipSQLDoubleQuoted(s, i)
-			continue
-		}
-		if c == '-' && i+1 < n && s[i+1] == '-' {
-			i = skipSQLLineComment(s, i)
-			continue
-		}
-		if c == '/' && i+1 < n && s[i+1] == '*' {
-			i = skipSQLBlockComment(s, i)
-			continue
-		}
-		if c == '(' {
-			depth++
-			i++
-			continue
-		}
-		if c == ')' {
-			if depth > 0 {
-				depth--
-			}
-			i++
-			continue
-		}
-		if depth == 0 && c == ',' {
-			parts = append(parts, s[start:i])
-			start = i + 1
-		}
-		i++
-	}
-	if start <= n {
-		parts = append(parts, s[start:])
-	}
-	return parts
-}
-
-func skipSQLTrivia(s string, i int) int {
-	n := len(s)
-	for i < n {
-		if isSQLSpace(s[i]) {
-			i++
-			continue
-		}
-		if s[i] == '-' && i+1 < n && s[i+1] == '-' {
-			i = skipSQLLineComment(s, i)
-			continue
-		}
-		if s[i] == '/' && i+1 < n && s[i+1] == '*' {
-			i = skipSQLBlockComment(s, i)
-			continue
-		}
-		break
-	}
-	return i
-}
-
-func stripLeadingAllKeyword(s string) string {
-	i := skipSQLTrivia(s, 0)
-	if len(s)-i >= 3 && strings.EqualFold(s[i:i+3], "ALL") && (i+3 == len(s) || !isSQLIdentPart(s[i+3])) {
-		next := skipSQLTrivia(s, i+3)
-		if next < len(s) {
-			return s[next:]
-		}
-	}
-	return s
-}
-
-func extractAVGArgExpr(part string, allowLeadingAll bool) (string, bool) {
-	s := part
-	if allowLeadingAll {
-		s = stripLeadingAllKeyword(s)
-	}
-	i := skipSQLTrivia(s, 0)
-	n := len(s)
-	if i >= n || !isSQLIdentStart(s[i]) {
-		return "", false
-	}
-	start := i
-	for i < n && isSQLIdentPart(s[i]) {
-		i++
-	}
-	if !strings.EqualFold(s[start:i], "AVG") {
-		return "", false
-	}
-	i = skipSQLTrivia(s, i)
-	if i >= n || s[i] != '(' {
-		return "", false
-	}
-	lparen := i
-	i++
-	depth := 1
-	for i < n && depth > 0 {
-		c := s[i]
-		if c == '\'' {
-			i = skipSQLSingleQuoted(s, i)
-			continue
-		}
-		if c == '"' {
-			i = skipSQLDoubleQuoted(s, i)
-			continue
-		}
-		if c == '-' && i+1 < n && s[i+1] == '-' {
-			i = skipSQLLineComment(s, i)
-			continue
-		}
-		if c == '/' && i+1 < n && s[i+1] == '*' {
-			i = skipSQLBlockComment(s, i)
-			continue
-		}
-		if c == '(' {
-			depth++
-			i++
-			continue
-		}
-		if c == ')' {
-			depth--
-			if depth == 0 {
-				arg := strings.TrimSpace(s[lparen+1 : i])
-				return arg, arg != ""
-			}
-			i++
-			continue
-		}
-		i++
-	}
-	return "", false
-}
-
-func skipSQLSingleQuoted(s string, i int) int {
-	n := len(s)
-	i++
-	for i < n {
-		if s[i] == '\'' {
-			i++
-			if i < n && s[i] == '\'' {
-				i++
-				continue
-			}
-			return i
-		}
-		i++
-	}
-	return n
-}
-
-func skipSQLDoubleQuoted(s string, i int) int {
-	n := len(s)
-	i++
-	for i < n {
-		if s[i] == '"' {
-			i++
-			if i < n && s[i] == '"' {
-				i++
-				continue
-			}
-			return i
-		}
-		i++
-	}
-	return n
-}
-
-func skipSQLLineComment(s string, i int) int {
-	n := len(s)
-	i += 2
-	for i < n && s[i] != '\n' {
-		i++
-	}
-	return i
-}
-
-func skipSQLBlockComment(s string, i int) int {
-	n := len(s)
-	i += 2
-	for i+1 < n && !(s[i] == '*' && s[i+1] == '/') {
-		i++
-	}
-	if i+1 < n {
-		return i + 2
-	}
-	return n
 }
 
 func sliceParamTypes(types []sqldriver.ParamType, n int) []sqldriver.ParamType {

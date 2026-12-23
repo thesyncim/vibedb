@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sys/cpu"
+
 	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/hlc"
@@ -74,74 +76,127 @@ type sqlCursor struct {
 	closeRequested bool
 }
 
-// sqlCursorRegistry holds this server's open cursors in progress order: the
-// head served a page most recently. Expiry scans from the tail and stops at
-// the first cursor still inside its idle window.
-type sqlCursorRegistry struct {
+const (
+	sqlCursorShards    = 16
+	sqlCursorShardMask = sqlCursorShards - 1
+)
+
+type sqlCursorShard struct {
+	_          cpu.CacheLinePad
+	registry   *sqlCursorRegistry
 	mu         sync.Mutex
 	byID       map[uint64]*sqlCursor
 	head, tail *sqlCursor
-	idle       time.Duration
+	count      atomic.Int64
+	timer      *time.Timer
+	armed      atomic.Bool
+	wallClock  bool
+	_          cpu.CacheLinePad
+}
+
+// sqlCursorRegistry holds this server's open cursors partitioned across 16
+// cache-line-padded shards in per-shard progress order: each shard's head
+// served a page most recently. Expiry scans from the tail and stops at the
+// first cursor still inside its idle window.
+type sqlCursorRegistry struct {
+	shards [sqlCursorShards]sqlCursorShard
+	total  atomic.Int64
+	idleNs atomic.Int64
 	// wholeReply caps the reply served whole before a cursor opens;
 	// zero means the full reply tier.
 	wholeReply atomic.Int64
-	now        func() time.Time
-	wallClock  bool
-	timer      *time.Timer
-	armed      bool
+	nowFn      atomic.Pointer[func() time.Time]
 	// pages counts the cursor pages served after each first page.
 	pages atomic.Uint64
 }
 
-func (r *sqlCursorRegistry) init() {
-	if r.byID == nil {
-		r.byID = make(map[uint64]*sqlCursor)
+func (r *sqlCursorRegistry) idle() time.Duration {
+	if ns := r.idleNs.Load(); ns > 0 {
+		return time.Duration(ns)
 	}
-	if r.idle <= 0 {
-		r.idle = DefaultSQLCursorIdle
+	return DefaultSQLCursorIdle
+}
+
+func (r *sqlCursorRegistry) setIdle(d time.Duration) {
+	r.idleNs.Store(int64(d))
+}
+
+func (r *sqlCursorRegistry) setClock(fn func() time.Time) {
+	if fn == nil {
+		r.nowFn.Store(nil)
+		return
 	}
-	if r.now == nil {
-		r.now = time.Now
-		r.wallClock = true
+	f := fn
+	r.nowFn.Store(&f)
+}
+
+func (r *sqlCursorRegistry) now() time.Time {
+	if fn := r.nowFn.Load(); fn != nil {
+		return (*fn)()
+	}
+	return time.Now()
+}
+
+func (r *sqlCursorRegistry) contains(id uint64) bool {
+	if r.total.Load() == 0 {
+		return false
+	}
+	sh := &r.shards[id&sqlCursorShardMask]
+	sh.mu.Lock()
+	_, ok := sh.byID[id]
+	sh.mu.Unlock()
+	return ok
+}
+
+func (sh *sqlCursorShard) initLocked(r *sqlCursorRegistry) {
+	if sh.byID == nil {
+		sh.registry = r
+		sh.byID = make(map[uint64]*sqlCursor)
+		sh.wallClock = r.nowFn.Load() == nil
 	}
 }
 
-func (r *sqlCursorRegistry) unlinkLocked(c *sqlCursor) {
+func (sh *sqlCursorShard) unlinkLocked(c *sqlCursor) {
 	if c.prev != nil {
 		c.prev.next = c.next
 	} else {
-		r.head = c.next
+		sh.head = c.next
 	}
 	if c.next != nil {
 		c.next.prev = c.prev
 	} else {
-		r.tail = c.prev
+		sh.tail = c.prev
 	}
 	c.prev, c.next = nil, nil
 }
 
-func (r *sqlCursorRegistry) pushFrontLocked(c *sqlCursor) {
-	c.next = r.head
-	if r.head != nil {
-		r.head.prev = c
+func (sh *sqlCursorShard) pushFrontLocked(c *sqlCursor) {
+	c.next = sh.head
+	if sh.head != nil {
+		sh.head.prev = c
 	}
-	r.head = c
-	if r.tail == nil {
-		r.tail = c
+	sh.head = c
+	if sh.tail == nil {
+		sh.tail = c
 	}
 }
 
-// expireLocked detaches every idle cursor and returns them for closing
-// outside the lock.
-func (r *sqlCursorRegistry) expireLocked(now time.Time, dst []*sqlCursor) []*sqlCursor {
-	for c := r.tail; c != nil; {
+// expireLocked detaches every idle cursor in this shard and returns them for
+// closing outside the lock.
+func (sh *sqlCursorShard) expireLocked(r *sqlCursorRegistry, now time.Time, idle time.Duration, dst []*sqlCursor) []*sqlCursor {
+	if sh.tail == nil {
+		return dst
+	}
+	for c := sh.tail; c != nil; {
 		prev := c.prev
-		if now.Sub(c.lastProgress) < r.idle {
+		if now.Sub(c.lastProgress) < idle {
 			break
 		}
 		if !c.busy {
-			r.unlinkLocked(c)
-			delete(r.byID, c.id)
+			sh.unlinkLocked(c)
+			delete(sh.byID, c.id)
+			sh.count.Add(-1)
+			r.total.Add(-1)
 			c.registered = false
 			dst = append(dst, c)
 		}
@@ -156,78 +211,107 @@ func closeSQLCursors(cursors []*sqlCursor) {
 	}
 }
 
-// Each registry reuses one timer. Progress never resets it on the hot
-// path. When it fires, recompute the next deadline from the oldest idle
-// cursor. A busy cursor gets a fresh deadline in finish.
-func (r *sqlCursorRegistry) armLocked(delay time.Duration) {
-	if r.armed || !r.wallClock {
+// Each shard reuses one timer. Progress never resets it on the hot path.
+// When it fires, recompute the next deadline from the oldest idle cursor in
+// that shard. A busy cursor gets a fresh deadline in finish.
+func (sh *sqlCursorShard) armLocked(delay time.Duration) {
+	if sh.armed.Load() || !sh.wallClock {
 		return
 	}
-	r.armed = true
-	if r.timer == nil {
-		r.timer = time.AfterFunc(delay, r.expireIdle)
+	sh.armed.Store(true)
+	if sh.timer == nil {
+		sh.timer = time.AfterFunc(delay, sh.expireIdle)
 	} else {
-		r.timer.Reset(delay)
+		sh.timer.Reset(delay)
 	}
 }
 
-func (r *sqlCursorRegistry) stopLocked() {
+func (sh *sqlCursorShard) stopLocked() {
 	// If Stop loses the race, the pending callback still owns the timer.
-	if r.armed && r.timer.Stop() {
-		r.armed = false
+	if sh.armed.Load() && sh.timer.Stop() {
+		sh.armed.Store(false)
 	}
 }
 
-func (r *sqlCursorRegistry) armOldestLocked(now time.Time) {
-	for c := r.tail; c != nil; c = c.prev {
+func (sh *sqlCursorShard) armOldestLocked(now time.Time, idle time.Duration) {
+	for c := sh.tail; c != nil; c = c.prev {
 		if !c.busy {
-			r.armLocked(r.idle - now.Sub(c.lastProgress))
+			sh.armLocked(idle - now.Sub(c.lastProgress))
 			return
 		}
 	}
 }
 
-func (r *sqlCursorRegistry) expireIdle() {
-	r.mu.Lock()
-	r.armed = false
-	now := r.now()
-	var buf [4]*sqlCursor
-	expired := r.expireLocked(now, buf[:0])
-	r.armOldestLocked(now)
-	r.mu.Unlock()
-	closeSQLCursors(expired)
-}
-
-// expire closes idle cursors. Every open, page and close calls it.
-func (r *sqlCursorRegistry) expire() {
-	r.mu.Lock()
-	r.init()
-	var buf [4]*sqlCursor
-	expired := r.expireLocked(r.now(), buf[:0])
-	r.mu.Unlock()
-	closeSQLCursors(expired)
-}
-
-// register publishes an open cursor that has more pages.
-func (r *sqlCursorRegistry) register(c *sqlCursor) {
-	var id [8]byte
-	r.mu.Lock()
-	r.init()
-	for {
-		_, _ = rand.Read(id[:])
-		c.id = binary.LittleEndian.Uint64(id[:])
-		if _, taken := r.byID[c.id]; c.id != 0 && !taken {
-			break
-		}
+func (sh *sqlCursorShard) expireIdle() {
+	sh.mu.Lock()
+	sh.armed.Store(false)
+	r := sh.registry
+	if r == nil {
+		sh.mu.Unlock()
+		return
 	}
 	now := r.now()
+	idle := r.idle()
 	var buf [4]*sqlCursor
-	expired := r.expireLocked(now, buf[:0])
+	expired := sh.expireLocked(r, now, idle, buf[:0])
+	sh.armOldestLocked(now, idle)
+	sh.mu.Unlock()
+	closeSQLCursors(expired)
+}
+
+// expire closes idle cursors. Empty shards skip locking altogether.
+func (r *sqlCursorRegistry) expire() {
+	if r.total.Load() == 0 {
+		return
+	}
+	now := r.now()
+	idle := r.idle()
+	var buf [4]*sqlCursor
+	for i := range r.shards {
+		sh := &r.shards[i]
+		if sh.count.Load() == 0 {
+			continue
+		}
+		sh.mu.Lock()
+		sh.initLocked(r)
+		expired := sh.expireLocked(r, now, idle, buf[:0])
+		sh.mu.Unlock()
+		closeSQLCursors(expired)
+	}
+}
+
+// register publishes an open cursor that has more pages. The random cursor ID
+// is generated outside the shard lock; its low 4 bits select the shard.
+func (r *sqlCursorRegistry) register(c *sqlCursor) {
+	var id [8]byte
+	var cand uint64
+	for cand == 0 {
+		_, _ = rand.Read(id[:])
+		cand = binary.LittleEndian.Uint64(id[:])
+	}
+	shardIdx := cand & sqlCursorShardMask
+	sh := &r.shards[shardIdx]
+	sh.mu.Lock()
+	sh.initLocked(r)
+	for {
+		if _, taken := sh.byID[cand]; cand != 0 && !taken {
+			break
+		}
+		_, _ = rand.Read(id[:])
+		cand = (binary.LittleEndian.Uint64(id[:]) &^ sqlCursorShardMask) | shardIdx
+	}
+	c.id = cand
+	now := r.now()
+	idle := r.idle()
+	var buf [4]*sqlCursor
+	expired := sh.expireLocked(r, now, idle, buf[:0])
 	c.registry, c.lastProgress, c.busy, c.registered = r, now, true, true
 	c.closeRequested = false
-	r.byID[c.id] = c
-	r.pushFrontLocked(c)
-	r.mu.Unlock()
+	sh.byID[c.id] = c
+	sh.count.Add(1)
+	r.total.Add(1)
+	sh.pushFrontLocked(c)
+	sh.mu.Unlock()
 	closeSQLCursors(expired)
 }
 
@@ -235,12 +319,20 @@ func (r *sqlCursorRegistry) register(c *sqlCursor) {
 // missing, expired or opened by a different principal, fence or statement
 // is reported as lost.
 func (r *sqlCursorRegistry) acquire(request *ReplicatedRequest, inner *ShardRequest) (*sqlCursor, error) {
-	r.mu.Lock()
-	r.init()
+	if r.total.Load() == 0 {
+		return nil, nil
+	}
+	sh := &r.shards[inner.Cursor.ID&sqlCursorShardMask]
+	if sh.count.Load() == 0 {
+		return nil, nil
+	}
+	sh.mu.Lock()
+	sh.initLocked(r)
 	now := r.now()
+	idle := r.idle()
 	var buf [4]*sqlCursor
-	expired := r.expireLocked(now, buf[:0])
-	c := r.byID[inner.Cursor.ID]
+	expired := sh.expireLocked(r, now, idle, buf[:0])
+	c := sh.byID[inner.Cursor.ID]
 	var err error
 	switch {
 	case c == nil || c.authority != inner.Authority || c.fence != request.Fence || c.sql != inner.SQL:
@@ -255,7 +347,7 @@ func (r *sqlCursorRegistry) acquire(request *ReplicatedRequest, inner *ShardRequ
 	default:
 		c.busy = true
 	}
-	r.mu.Unlock()
+	sh.mu.Unlock()
 	closeSQLCursors(expired)
 	return c, err
 }
@@ -268,25 +360,28 @@ func (r *sqlCursorRegistry) finish(c *sqlCursor, keep bool) {
 		// A parked cursor keeps its snapshot but not a read admission slot.
 		c.cut.Park()
 	}
-	r.mu.Lock()
+	sh := &r.shards[c.id&sqlCursorShardMask]
+	sh.mu.Lock()
 	if keep && !c.closeRequested {
 		c.busy = false
 		c.lastProgress = r.now()
-		r.unlinkLocked(c)
-		r.pushFrontLocked(c)
-		r.armLocked(r.idle)
-		r.mu.Unlock()
+		sh.unlinkLocked(c)
+		sh.pushFrontLocked(c)
+		sh.armLocked(r.idle())
+		sh.mu.Unlock()
 		return
 	}
 	if c.registered {
-		r.unlinkLocked(c)
-		delete(r.byID, c.id)
+		sh.unlinkLocked(c)
+		delete(sh.byID, c.id)
+		sh.count.Add(-1)
+		r.total.Add(-1)
 		c.registered = false
 	}
-	if r.head == nil {
-		r.stopLocked()
+	if sh.head == nil {
+		sh.stopLocked()
 	}
-	r.mu.Unlock()
+	sh.mu.Unlock()
 	c.release()
 }
 
@@ -333,30 +428,37 @@ func (r *sqlCursorRegistry) remove(request *ReplicatedRequest, inner *ShardReque
 
 // closeAll releases every cursor, for server shutdown.
 func (r *sqlCursorRegistry) closeAll() {
-	r.mu.Lock()
-	r.stopLocked()
 	var all []*sqlCursor
-	for c := r.head; c != nil; c = c.next {
-		if !c.busy {
-			all = append(all, c)
-		} else {
-			c.closeRequested = true
+	for i := range r.shards {
+		sh := &r.shards[i]
+		if sh.count.Load() == 0 && !sh.armed.Load() {
+			continue
 		}
+		sh.mu.Lock()
+		sh.stopLocked()
+		shardAll := all[:0]
+		for c := sh.head; c != nil; c = c.next {
+			if !c.busy {
+				shardAll = append(shardAll, c)
+			} else {
+				c.closeRequested = true
+			}
+		}
+		for _, c := range shardAll {
+			sh.unlinkLocked(c)
+			delete(sh.byID, c.id)
+			sh.count.Add(-1)
+			r.total.Add(-1)
+			c.registered = false
+		}
+		sh.mu.Unlock()
+		closeSQLCursors(shardAll)
 	}
-	for _, c := range all {
-		r.unlinkLocked(c)
-		delete(r.byID, c.id)
-		c.registered = false
-	}
-	r.mu.Unlock()
-	closeSQLCursors(all)
 }
 
-// Len reports the number of open cursors.
+// Len reports the number of open cursors without taking any lock.
 func (r *sqlCursorRegistry) Len() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.byID)
+	return int(r.total.Load())
 }
 
 // release frees everything the cursor pins: operator state and spill
@@ -665,14 +767,22 @@ func (server *ReplicatedServer) CloseSQLCursors() { server.cursors.closeAll() }
 // SetSQLCursorIdle sets how long a cursor may wait for its next page.
 func (server *ReplicatedServer) SetSQLCursorIdle(idle time.Duration) {
 	r := &server.cursors
-	r.mu.Lock()
-	r.idle = idle
-	if r.head != nil {
-		r.init()
-		r.stopLocked()
-		r.armOldestLocked(r.now())
+	r.setIdle(idle)
+	now := r.now()
+	effIdle := r.idle()
+	for i := range r.shards {
+		sh := &r.shards[i]
+		if sh.count.Load() == 0 && !sh.armed.Load() {
+			continue
+		}
+		sh.mu.Lock()
+		if sh.head != nil {
+			sh.initLocked(r)
+			sh.stopLocked()
+			sh.armOldestLocked(now, effIdle)
+		}
+		sh.mu.Unlock()
 	}
-	r.mu.Unlock()
 }
 
 // SetSQLCursorWholeReply caps the reply a statement may return whole

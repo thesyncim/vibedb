@@ -170,18 +170,54 @@ func CoerceUnknown(t SQLType, text string, now time.Time) (Operand, error) {
 	return str(text)
 }
 
+func containsFoldASCIILower(s, lowerSub string) bool {
+	n := len(lowerSub)
+	if n == 0 {
+		return true
+	}
+	for i := 0; i+n <= len(s); i++ {
+		j := 0
+		for ; j < n; j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerSub[j] {
+				break
+			}
+		}
+		if j == n {
+			return true
+		}
+	}
+	return false
+}
+
+func eqFoldASCIILowerSQL(s, lower string) bool {
+	if len(s) != len(lower) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // namesRelativeTime reports date or time input that depends on the clock.
 func namesRelativeTime(t SQLType, text string) bool {
 	if !t.IsDateTime() {
 		return false
 	}
-	text = strings.ToLower(text)
-	for _, word := range [...]string{"now", "today", "tomorrow", "yesterday"} {
-		if strings.Contains(text, word) {
-			return true
-		}
-	}
-	return false
+	return containsFoldASCIILower(text, "now") ||
+		containsFoldASCIILower(text, "today") ||
+		containsFoldASCIILower(text, "tomorrow") ||
+		containsFoldASCIILower(text, "yesterday")
 }
 
 // nonFinite is NaN or an infinity. Columns store numbers as JSON, so none is
@@ -189,7 +225,7 @@ func namesRelativeTime(t SQLType, text string) bool {
 // as PostgreSQL sorts them, and -Infinity has no spelling below all numbers.
 func nonFinite(text string, t SQLType) (Operand, error) {
 	switch s := strings.TrimSpace(text); {
-	case strings.EqualFold(s, "nan"):
+	case eqFoldASCIILowerSQL(s, "nan"):
 		return Operand{Kind: OperandString, Text: "NaN"}, nil
 	case s[0] == '-':
 		return Operand{}, NewFeatureNotSupportedError("", 0, "comparing "+t.String()+" with -Infinity is not supported")
@@ -210,7 +246,10 @@ func looksDecimal(text string) bool {
 // decimalSpelling rewrites valid numeric input as a JSON number, or reports
 // false for NaN and the infinities.
 func decimalSpelling(text string) (string, bool) {
-	s := strings.ReplaceAll(strings.TrimSpace(text), "_", "")
+	s := strings.TrimSpace(text)
+	if strings.IndexByte(s, '_') >= 0 {
+		s = strings.ReplaceAll(s, "_", "")
+	}
 	sign := ""
 	switch {
 	case strings.HasPrefix(s, "-"):
@@ -308,26 +347,52 @@ func CoerceUnknownLiterals(tree *Statement, params []SQLType, now time.Time) err
 }
 
 type literalBinder struct {
-	params []SQLType
-	now    time.Time
-	err    error
-	// clockBound reports a literal that named a time relative to now.
-	clockBound bool
-	first      *SelectStmt
-	seen       map[*SelectStmt]bool
+	params      []SQLType
+	now         time.Time
+	err         error
+	clockBound  bool
+	first       *SelectStmt
+	inlineSeen  [8]*SelectStmt
+	inlineSeenN uint8
+	seen        map[*SelectStmt]bool
 }
 
-func (b *literalBinder) selectStmt(s *SelectStmt, base int) {
-	if s == nil || b.err != nil || s == b.first || b.seen[s] {
-		return
+func (b *literalBinder) markSeen(s *SelectStmt) bool {
+	if s == b.first {
+		return false
 	}
 	if b.first == nil {
 		b.first = s
-	} else {
-		if b.seen == nil {
-			b.seen = make(map[*SelectStmt]bool)
+		return true
+	}
+	if b.seen != nil {
+		if b.seen[s] {
+			return false
 		}
 		b.seen[s] = true
+		return true
+	}
+	for i := uint8(0); i < b.inlineSeenN; i++ {
+		if b.inlineSeen[i] == s {
+			return false
+		}
+	}
+	if int(b.inlineSeenN) < len(b.inlineSeen) {
+		b.inlineSeen[b.inlineSeenN] = s
+		b.inlineSeenN++
+		return true
+	}
+	b.seen = make(map[*SelectStmt]bool, len(b.inlineSeen)*2)
+	for i := uint8(0); i < b.inlineSeenN; i++ {
+		b.seen[b.inlineSeen[i]] = true
+	}
+	b.seen[s] = true
+	return true
+}
+
+func (b *literalBinder) selectStmt(s *SelectStmt, base int) {
+	if s == nil || b.err != nil || !b.markSeen(s) {
+		return
 	}
 	base += s.ParamBase
 	if s.With != nil {

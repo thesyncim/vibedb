@@ -700,6 +700,9 @@ func termPostingRunsSize(posting *[TermPostingTileChunks]uint64) int {
 }
 
 func canonicalTermPostingUvarint(src []byte) (uint64, int) {
+	if len(src) > 0 && src[0] < 0x80 {
+		return uint64(src[0]), 1
+	}
 	value, n := binary.Uvarint(src)
 	if n <= 0 || n != termPostingUvarintSize(value) {
 		return 0, 0

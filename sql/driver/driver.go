@@ -333,6 +333,7 @@ type conn struct {
 	streamed     bool
 	matchKeys    []string
 	insertSeeds  []seedDocument
+	fileUpsert   *fileUpsert
 	fileInsert   *fileInsert
 	fileChange   *fileChange
 	memoryInsert *memoryInsert
@@ -948,7 +949,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 			if expandedRoles, ok := ExpandVirtualPGRolesStar(src, tree.Select); ok {
 				relName := tree.Select.From[0].Name
 				isShadowed := false
-				if !strings.HasPrefix(strings.ToLower(relName), "pg_catalog.") {
+				if !hasPrefixFoldASCII(relName, "pg_catalog.") {
 					if c.db == nil {
 						tbl, _, _ := c.temps.lookup(relName)
 						isShadowed = tbl != nil
@@ -966,7 +967,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 			} else if expandedExt, ok := ExpandVirtualPGExtensionStar(src, tree.Select); ok {
 				relName := tree.Select.From[0].Name
 				isShadowed := false
-				if !strings.HasPrefix(strings.ToLower(relName), "pg_catalog.") {
+				if !hasPrefixFoldASCII(relName, "pg_catalog.") {
 					if c.db == nil {
 						tbl, _, _ := c.temps.lookup(relName)
 						isShadowed = tbl != nil
@@ -1343,7 +1344,7 @@ func (c *conn) Close() error {
 	c.pointKeys = nil
 	c.matchKeys = nil
 	c.insertSeeds = nil
-	c.fileInsert, c.fileChange, c.memoryInsert, c.memoryChange = nil, nil, nil, nil
+	c.fileInsert, c.fileChange, c.fileUpsert, c.memoryInsert, c.memoryChange = nil, nil, nil, nil, nil
 	c.insertKeyRaw = nil
 	c.triggerScratch = nil
 	c.insertSeen = nil

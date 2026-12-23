@@ -361,7 +361,11 @@ func doRemoteReplicatedCallMeasured(ctx context.Context, client ReplicatedRoundT
 		maxRows = call.SQL.MaxRows
 	}
 	if hasStmtCtx {
-		return semanticReplyFromWireInto(response, maxRows, &sc.ws.rpcReply, &sc.ws.sqlDecode)
+		return semanticReplyFromWireTarget(response, maxRows, &sc.ws.rpcReply, &sc.ws.sqlDecode, call.DirectSQL)
+	}
+	if call.DirectSQL != nil && call.DirectSQL.RawColwire != nil {
+		var ws shardservice.ResponseDecodeWorkspace
+		return semanticReplyFromWireTarget(response, maxRows, nil, &ws, call.DirectSQL)
 	}
 	return semanticReplyFromWireInto(response, maxRows, nil, nil)
 }
@@ -420,6 +424,16 @@ func semanticReplyFromWireInto(
 	dstReply *shardservice.ReplicatedReply,
 	decodeWS *shardservice.ResponseDecodeWorkspace,
 ) (*shardservice.ReplicatedReply, error) {
+	return semanticReplyFromWireTarget(response, maxRows, dstReply, decodeWS, nil)
+}
+
+func semanticReplyFromWireTarget(
+	response *shardservice.ReplicatedResponse,
+	maxRows uint64,
+	dstReply *shardservice.ReplicatedReply,
+	decodeWS *shardservice.ResponseDecodeWorkspace,
+	directTarget *shardservice.DirectSQLTarget,
+) (*shardservice.ReplicatedReply, error) {
 	if err := shardservice.ValidateReplicatedResponse(response); err != nil {
 		return nil, err
 	}
@@ -433,14 +447,51 @@ func semanticReplyFromWireInto(
 	if response.Kind != shardservice.ReplicatedQueryResult {
 		return reply, nil
 	}
+	wantRaw := directTarget != nil && directTarget.RawColwire != nil && decodeWS != nil
+	if wantRaw {
+		directTarget.RawColwire.Populated = false
+		directTarget.RawColwire.IsCWPT = false
+		decodeWS.RawColwire = true
+		decodeWS.RawIsCWPT = false
+		defer func() {
+			decodeWS.RawColwire = false
+			decodeWS.RawIsCWPT = false
+			decodeWS.RawStream = nil
+		}()
+	}
 	result, err := shardservice.DecodeReplicatedSQLResponseUpTo(response.Value, maxRows, decodeWS)
 	if err != nil ||
 		!result.Kind.AnswersRead() {
 		return nil, ErrReplicatedRoute
 	}
+	if wantRaw && result.Kind == shardservice.ResponseRows && result.CursorID != 0 {
+		// Multi-page shard cursor opens need resp.Rows populated for cursorStream.
+		decodeWS.RawColwire = false
+		decodeWS.RawStream = nil
+		result, err = shardservice.DecodeReplicatedSQLResponseUpTo(response.Value, maxRows, decodeWS)
+		if err != nil || !result.Kind.AnswersRead() {
+			return nil, ErrReplicatedRoute
+		}
+		wantRaw = false
+	}
+	if wantRaw && result.Kind == shardservice.ResponseRows && decodeWS.RawColumns > 0 {
+		raw := directTarget.RawColwire
+		raw.Buf = append(raw.Buf[:0], decodeWS.RawStream...)
+		raw.RowCount = decodeWS.RawRows
+		raw.Columns = decodeWS.RawColumns
+		raw.Limits = decodeWS.RawLimits
+		raw.WireBytes = uint64(len(decodeWS.RawStream))
+		raw.IsCWPT = decodeWS.RawIsCWPT
+		raw.Populated = true
+	}
 	reply.SQL = result
 	reply.Response.Value = nil
 	if err := shardservice.ValidateReplicatedReply(reply); err != nil {
+		if wantRaw {
+			directTarget.RawColwire.Populated = false
+			directTarget.RawColwire.IsCWPT = false
+			directTarget.RawColwire.Buf = directTarget.RawColwire.Buf[:0]
+		}
 		return nil, err
 	}
 	return reply, nil

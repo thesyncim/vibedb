@@ -206,15 +206,12 @@ func (c *compiler) emitAssignment(index uint32, targets []string, strict, single
 	if len(targets) > 0 {
 		// Stage result fields separately, then assign through the ordinary
 		// PL/pgSQL casts and NOT NULL checks after cardinality validation.
-		if c.fn.into == nil {
-			c.fn.into = make(map[uint32]IntoTargets)
-		}
 		for _, name := range targets {
 			if b, ok := c.lookupLocal(name); ok && b.record != nil {
 				if len(targets) != 1 {
 					return fmt.Errorf("%w: record must be the only INTO target", ErrCompile)
 				}
-				c.fn.into[index] = IntoTargets{Count: 1, Strict: strict, Single: single, record: b.record}
+				c.fn.setInto(index, IntoTargets{Count: 1, Strict: strict, Single: single, record: b.record})
 				c.emit(opRecordApply, index, b.slot)
 				return nil
 			}
@@ -223,7 +220,7 @@ func (c *compiler) emitAssignment(index uint32, targets []string, strict, single
 		for range targets {
 			c.allocLocal()
 		}
-		c.fn.into[index] = IntoTargets{First: first, Count: len(targets), Strict: strict, Single: single}
+		c.fn.setInto(index, IntoTargets{First: first, Count: len(targets), Strict: strict, Single: single})
 		for i, name := range targets {
 			b, ok := c.lookupLocal(name)
 			if !ok || b.isConst {
@@ -250,5 +247,5 @@ type IntoTargets struct {
 }
 
 func (fn *CompiledFunc) IntoTargets(index int) IntoTargets {
-	return fn.into[uint32(index)]
+	return fn.lookupInto(uint32(index))
 }

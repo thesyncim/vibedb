@@ -213,10 +213,9 @@ type SealedIndexV2 struct {
 	deleted      []uint64
 	deletedCount int
 
-	idMapMu    sync.Mutex
-	idMapBuilt atomic.Bool
-	idMode     atomic.Uint32 // 0=unknown, 1=identity, 2=map
-	idToOrd    map[uint64]uint32
+	idMapMu sync.Mutex
+	idMode  atomic.Uint32 // 0=unknown, 1=identity, 2=map
+	idToOrd atomic.Pointer[u64ToU32Table]
 
 	fastScratch atomic.Pointer[SearchScratch]
 	scratchPool sync.Pool
@@ -1178,29 +1177,27 @@ func (idx *SealedIndexV2) BuildDocIDLookup() error {
 	}
 	defer idx.unpin()
 
-	if idx.idMapBuilt.Load() {
+	if idx.idToOrd.Load() != nil {
 		return nil
 	}
 	idx.idMapMu.Lock()
 	defer idx.idMapMu.Unlock()
-	if idx.idMapBuilt.Load() {
+	if idx.idToOrd.Load() != nil {
 		return nil
 	}
 	live := idx.store.count - idx.deletedCount
-	m := make(map[uint64]uint32, live)
+	m := newU64ToU32Table(live)
 	hasDel := idx.deletedCount > 0
 	for u := 0; u < idx.store.count; u++ {
 		if hasDel && (idx.deleted[u>>6]&(uint64(1)<<(u&63))) != 0 {
 			continue
 		}
 		did := idx.ordinals.MustExternalID(uint32(u))
-		if _, dup := m[did]; dup {
+		if _, dup := m.set(did, uint32(u)); dup {
 			return fmt.Errorf("%w: duplicate live external docID %d", ErrCorruptFile, did)
 		}
-		m[did] = uint32(u)
 	}
-	idx.idToOrd = m
-	idx.idMapBuilt.Store(true)
+	idx.idToOrd.Store(m)
 	return nil
 }
 
@@ -1715,7 +1712,8 @@ func (idx *SealedIndexV2) ScoreExactBatchWithScratch(
 		return storeio.ErrSealedClosed
 	}
 	defer idx.unpin()
-	if !idx.idMapBuilt.Load() {
+	idMap := idx.idToOrd.Load()
+	if idMap == nil {
 		return ErrDocIDLookupNotBuilt
 	}
 	if err := validateVector(query, idx.dim); err != nil {
@@ -1751,7 +1749,7 @@ func (idx *SealedIndexV2) ScoreExactBatchWithScratch(
 	}
 
 	for i, docID := range docIDs {
-		ord, ok := idx.idToOrd[docID]
+		ord, ok := idMap.get(docID)
 		if !ok {
 			outFound[i] = false
 			outDists[i] = 0

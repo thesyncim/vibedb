@@ -69,30 +69,50 @@ type OrdinalRemap struct {
 // assigned, to live or dead documents alike: the base range and every delta
 // document of the compacted stack lie below it.
 func newOrdinalRemap(fromGen, toGen uint64, entries []RemapEntry, oldEnd uint32) (*OrdinalRemap, error) {
-	if uint64(len(entries)) >= math.MaxUint32 {
-		return nil, fmt.Errorf("%w: %d entries exceed the ordinal range", ErrCorruptRemap, len(entries))
+	return newOrdinalRemapOwned(fromGen, toGen, slices.Clone(entries), oldEnd)
+}
+
+// newOrdinalRemapOwned validates sorted (in any order) and builds the remap,
+// taking ownership of sorted to avoid duplicating the entry slice.
+func newOrdinalRemapOwned(fromGen, toGen uint64, sorted []RemapEntry, oldEnd uint32) (*OrdinalRemap, error) {
+	if uint64(len(sorted)) >= math.MaxUint32 {
+		return nil, fmt.Errorf("%w: %d entries exceed the ordinal range", ErrCorruptRemap, len(sorted))
 	}
-	sorted := slices.Clone(entries)
-	slices.SortFunc(sorted, func(a, b RemapEntry) int {
-		switch {
-		case a.Old < b.Old:
-			return -1
-		case a.Old > b.Old:
-			return 1
+	// Skip sorting when entries are already strictly ordered (the common ReadRemapFile path).
+	alreadySorted := true
+	for i := 1; i < len(sorted); i++ {
+		if sorted[i-1].Old >= sorted[i].Old {
+			alreadySorted = false
+			break
 		}
-		return 0
-	})
+	}
+	if !alreadySorted {
+		slices.SortFunc(sorted, func(a, b RemapEntry) int {
+			switch {
+			case a.Old < b.Old:
+				return -1
+			case a.Old > b.Old:
+				return 1
+			}
+			return 0
+		})
+	}
 	n := len(sorted)
 	byNew := make([]uint32, n)
-	seenNew := make([]bool, n)
+	seenNew := make([]uint64, (n+63)>>6)
 	for i, e := range sorted {
 		if i > 0 && sorted[i-1].Old == e.Old {
 			return nil, fmt.Errorf("%w: old ordinal %d appears twice", ErrCorruptRemap, e.Old)
 		}
-		if uint64(e.New) >= uint64(n) || seenNew[e.New] {
+		if uint64(e.New) >= uint64(n) {
 			return nil, fmt.Errorf("%w: new ordinal %d is out of range or repeated", ErrCorruptRemap, e.New)
 		}
-		seenNew[e.New] = true
+		wIdx := e.New >> 6
+		bit := uint64(1) << (e.New & 63)
+		if seenNew[wIdx]&bit != 0 {
+			return nil, fmt.Errorf("%w: new ordinal %d is out of range or repeated", ErrCorruptRemap, e.New)
+		}
+		seenNew[wIdx] |= bit
 		byNew[e.New] = uint32(i)
 	}
 	for newOrd := 1; newOrd < n; newOrd++ {
@@ -321,28 +341,31 @@ func ReadRemapFile(path string, fromGen, toGen uint64) (*OrdinalRemap, error) {
 	}
 	entries := make([]RemapEntry, 0, count-1)
 	var (
-		rec    [RemapRecordSize]byte
-		oldEnd uint32
+		oldEnd  uint32
+		stepErr error
+		idx     uint64
 	)
 	if err := rd.WithFaultGuard(func() error {
-		for i := range count {
-			if !rd.At(i, rec[:]) {
-				return fmt.Errorf("%w: record %d unreadable", ErrCorruptRemap, i)
-			}
+		rd.ForEach(func(rec []byte) bool {
+			i := idx
+			idx++
 			flags := binary.LittleEndian.Uint32(rec[16:20])
 			if binary.LittleEndian.Uint32(rec[20:24]) != 0 {
-				return fmt.Errorf("%w: record %d has non-zero reserved bytes", ErrCorruptRemap, i)
+				stepErr = fmt.Errorf("%w: record %d has non-zero reserved bytes", ErrCorruptRemap, i)
+				return false
 			}
 			if i == count-1 {
 				if flags != remapFlagTrailer || uint64(binary.LittleEndian.Uint32(rec[4:8])) != count-1 ||
 					binary.LittleEndian.Uint64(rec[8:16]) != 0 {
-					return fmt.Errorf("%w: missing or malformed trailer record", ErrCorruptRemap)
+					stepErr = fmt.Errorf("%w: missing or malformed trailer record", ErrCorruptRemap)
+					return false
 				}
 				oldEnd = binary.LittleEndian.Uint32(rec[0:4])
-				return nil
+				return false
 			}
 			if flags&^remapFlagOldInBase != 0 {
-				return fmt.Errorf("%w: record %d has unknown flags", ErrCorruptRemap, i)
+				stepErr = fmt.Errorf("%w: record %d has unknown flags", ErrCorruptRemap, i)
+				return false
 			}
 			entries = append(entries, RemapEntry{
 				Old:        binary.LittleEndian.Uint32(rec[0:4]),
@@ -350,12 +373,19 @@ func ReadRemapFile(path string, fromGen, toGen uint64) (*OrdinalRemap, error) {
 				ExternalID: binary.LittleEndian.Uint64(rec[8:16]),
 				OldInBase:  flags&remapFlagOldInBase != 0,
 			})
+			return true
+		})
+		if stepErr != nil {
+			return stepErr
+		}
+		if idx != count {
+			return fmt.Errorf("%w: record %d unreadable", ErrCorruptRemap, idx)
 		}
 		return nil
 	}); err != nil {
 		return nil, err
 	}
-	return newOrdinalRemap(fromGen, toGen, entries, oldEnd)
+	return newOrdinalRemapOwned(fromGen, toGen, entries, oldEnd)
 }
 
 // WriteGraveyardFile writes ascending, distinct ExternalIDs as a VREC0001
@@ -390,21 +420,49 @@ func ReadGraveyardFile(path string) ([]uint64, error) {
 	if rd.RecordSize() != 8 {
 		return nil, fmt.Errorf("%w: graveyard record size %d, want 8", recfile.ErrCorrupt, rd.RecordSize())
 	}
-	if err := rd.VerifyOrder(); err != nil {
-		return nil, err
-	}
+	hdr := rd.Header()
+	allowDup := hdr.AllowDuplicateKeys()
+	keyOrder := hdr.KeyOrder()
+	checkOrder := hdr.KeyLen == 8 && keyOrder == recfile.KeyOrderUint64LE
 	ids := make([]uint64, 0, rd.Count())
-	var rec [8]byte
+	var (
+		prev    uint64
+		idx     uint64
+		stepErr error
+	)
 	if err := rd.WithFaultGuard(func() error {
-		for i := range rd.Count() {
-			if !rd.At(i, rec[:]) {
-				return fmt.Errorf("%w: graveyard record %d unreadable", recfile.ErrCorrupt, i)
+		rd.ForEach(func(rec []byte) bool {
+			id := binary.LittleEndian.Uint64(rec)
+			if checkOrder && idx > 0 {
+				if allowDup {
+					if id < prev {
+						stepErr = fmt.Errorf("%w: record %d uint64 key %d < %d", recfile.ErrUnsortedKey, idx, id, prev)
+						return false
+					}
+				} else if id <= prev {
+					stepErr = fmt.Errorf("%w: record %d uint64 key %d <= %d", recfile.ErrUnsortedKey, idx, id, prev)
+					return false
+				}
 			}
-			ids = append(ids, binary.LittleEndian.Uint64(rec[:]))
+			prev = id
+			idx++
+			ids = append(ids, id)
+			return true
+		})
+		if stepErr != nil {
+			return stepErr
+		}
+		if idx != rd.Count() {
+			return fmt.Errorf("%w: graveyard record %d unreadable", recfile.ErrCorrupt, idx)
 		}
 		return nil
 	}); err != nil {
 		return nil, err
+	}
+	if !checkOrder && rd.Count() >= 2 {
+		if err := rd.VerifyOrder(); err != nil {
+			return nil, err
+		}
 	}
 	return ids, nil
 }

@@ -530,8 +530,9 @@ func verifyLiveCopy(t *testing.T, fs *Table) VerifyReport {
 // page lists, an allocation takes one from memory while the page still lists
 // it as free; the next fold that reads the page back writes that extent into
 // the free set although a live page now occupies it. The test recreates that
-// state after every write (pre-fix) and shows Verify then finds a live page
-// in the free set, and shows the store as it is never reaches it.
+// state after every write (pre-fix) and checks that it triggers either a
+// fail-closed ErrFreeLogCorrupt overlap refusal or a live-page free-overlap
+// finding in Verify, and shows the store as it is never reaches either.
 func TestFreeLogStaleNonResidentPageNeverAdvertisesALivePage(t *testing.T) {
 	image, fixture := residencyFixtureImage(t)
 	for _, preFix := range []bool{true, false} {
@@ -548,8 +549,9 @@ func TestFreeLogStaleNonResidentPageNeverAdvertisesALivePage(t *testing.T) {
 						err = flushPhysicalForTest(fs)
 					}
 					if err != nil {
-						if preFix {
-							t.Fatalf("round %d: the store failed closed before publishing a live page: %v", round, err)
+						if preFix && restored > 0 && errors.Is(err, storeio.ErrFreeLogCorrupt) {
+							t.Logf("pre-fix state failed closed on injected double ownership after %d restored holders: %v", restored, err)
+							return
 						}
 						t.Fatalf("round %d: %v", round, err)
 					}

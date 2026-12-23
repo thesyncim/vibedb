@@ -71,10 +71,16 @@ type distributedMetricsSlot struct {
 	faults          atomic.Uint64
 }
 
+type distributedMetricsView struct {
+	slots  []*distributedMetricsSlot
+	active []int
+}
+
 type DistributedMetrics struct {
 	opener DistributedMetricsOpen
-	mu     sync.RWMutex
-	slots  []distributedMetricsSlot
+	mu     sync.Mutex
+	view   atomic.Pointer[distributedMetricsView]
+	slots  []*distributedMetricsSlot
 	active []int
 }
 
@@ -119,7 +125,10 @@ func NewDistributedMetrics(opener DistributedMetricsOpen, routes []ReplicatedRou
 	if count > AbsoluteMaxDistributedMetricSamples-len(nodes) {
 		return nil, ErrDistributedMetrics
 	}
-	metrics := &DistributedMetrics{opener: opener, slots: make([]distributedMetricsSlot, count+len(nodes))}
+	metrics := &DistributedMetrics{opener: opener, slots: make([]*distributedMetricsSlot, count+len(nodes))}
+	for i := range metrics.slots {
+		metrics.slots[i] = &distributedMetricsSlot{}
+	}
 	index := 0
 	for _, route := range routes {
 		for _, endpoint := range route.Replicas {
@@ -147,6 +156,7 @@ func NewDistributedMetrics(opener DistributedMetricsOpen, routes []ReplicatedRou
 	for index := range metrics.active {
 		metrics.active[index] = index
 	}
+	metrics.view.Store(&distributedMetricsView{slots: metrics.slots, active: metrics.active})
 	return metrics, nil
 }
 
@@ -154,9 +164,10 @@ func (metrics *DistributedMetrics) Len() int {
 	if metrics == nil {
 		return 0
 	}
-	metrics.mu.RLock()
-	defer metrics.mu.RUnlock()
-	return len(metrics.active)
+	if v := metrics.view.Load(); v != nil {
+		return len(v.active)
+	}
+	return 0
 }
 
 // UpdateNodeAggregates replaces the node-aggregate directory with the current
@@ -194,7 +205,7 @@ func (metrics *DistributedMetrics) UpdateNodeAggregates(endpoints []ReplicatedEn
 	missing := 0
 	indices := make(map[distributedMetricsNodeIdentity]int, len(unique))
 	for index := range metrics.slots {
-		slot := &metrics.slots[index]
+		slot := metrics.slots[index]
 		if !slot.nodeAggregate {
 			continue
 		}
@@ -222,7 +233,7 @@ func (metrics *DistributedMetrics) UpdateNodeAggregates(endpoints []ReplicatedEn
 		index, found := indices[identity]
 		if !found {
 			index = len(metrics.slots)
-			metrics.slots = append(metrics.slots, distributedMetricsSlot{
+			metrics.slots = append(metrics.slots, &distributedMetricsSlot{
 				node: endpoint.Node, nodeIncarnation: endpoint.NodeIncarnation,
 				controlAddress: endpoint.ControlAddress, nodeAggregate: true,
 			})
@@ -230,7 +241,12 @@ func (metrics *DistributedMetrics) UpdateNodeAggregates(endpoints []ReplicatedEn
 			continue
 		}
 		if metrics.slots[index].controlAddress == "" {
-			metrics.slots[index].controlAddress = endpoint.ControlAddress
+			old := metrics.slots[index]
+			metrics.slots[index] = &distributedMetricsSlot{
+				group: old.group, member: old.member, node: old.node,
+				nodeIncarnation: old.nodeIncarnation, controlAddress: endpoint.ControlAddress,
+				nodeAggregate: old.nodeAggregate,
+			}
 		}
 	}
 	active := make([]int, 0, len(metrics.slots))
@@ -243,7 +259,10 @@ func (metrics *DistributedMetrics) UpdateNodeAggregates(endpoints []ReplicatedEn
 		identity := distributedMetricsNodeIdentity{node: endpoint.Node, incarnation: endpoint.NodeIncarnation}
 		active = append(active, indices[identity])
 	}
+	slotsSnap := make([]*distributedMetricsSlot, len(metrics.slots))
+	copy(slotsSnap, metrics.slots)
 	metrics.active = active
+	metrics.view.Store(&distributedMetricsView{slots: slotsSnap, active: active})
 	return nil
 }
 
@@ -253,15 +272,13 @@ func (metrics *DistributedMetrics) RefreshOne(ctx context.Context, index int) er
 	if metrics == nil || ctx == nil {
 		return ErrDistributedMetrics
 	}
-	metrics.mu.RLock()
-	if index < 0 || index >= len(metrics.active) {
-		metrics.mu.RUnlock()
+	view := metrics.view.Load()
+	if view == nil || index < 0 || index >= len(view.active) {
 		return ErrDistributedMetrics
 	}
-	slot := &metrics.slots[metrics.active[index]]
+	slot := view.slots[view.active[index]]
 	node, nodeIncarnation, controlAddress := slot.node, slot.nodeIncarnation, slot.controlAddress
 	group, member, nodeAggregate := slot.group, slot.member, slot.nodeAggregate
-	metrics.mu.RUnlock()
 	if !slot.refreshing.CompareAndSwap(false, true) {
 		return ErrDistributedMetrics
 	}
@@ -400,26 +417,10 @@ func (metrics *DistributedMetrics) SnapshotInto(dst []DistributedMetricsSample) 
 		aggregate.Faults, aggregate.Overflow = saturatingAdd(aggregate.Faults, sample.Faults, aggregate.Overflow)
 		if sample.NodeAggregate {
 			mergeDistributedBudget(&aggregate.Budget, budgetValues, &aggregate.Overflow)
-			stageFields := []*uint64{&aggregate.Stages.CheckpointApplied, &aggregate.Stages.Checkpoints, &aggregate.Stages.PhysicalCheckpoints,
-				&aggregate.Stages.CheckpointBarrierSyncs, &aggregate.Stages.WALLiveBytes, &aggregate.Stages.WALEntries, &aggregate.Stages.WALSyncs,
-				&aggregate.Stages.BackupRequests, &aggregate.Stages.BackupFaults, &aggregate.Stages.BackupLogicalBytes, &aggregate.Stages.BackupScanBytes,
-				&aggregate.Stages.SnapshotTransferChunks, &aggregate.Stages.SnapshotTransferBytes, &aggregate.Stages.SnapshotResidentBytes,
-				&aggregate.Stages.ReplicaActionRequests, &aggregate.Stages.ReplicaActionCompletions, &aggregate.Stages.ReplicaActionFaults,
-				&aggregate.Stages.SplitControlRequests, &aggregate.Stages.SplitControlCompletions, &aggregate.Stages.SplitControlFaults,
-				&aggregate.Stages.BootstrapRequests, &aggregate.Stages.BootstrapChunks, &aggregate.Stages.BootstrapBytes,
-				&aggregate.Stages.BootstrapCompletions, &aggregate.Stages.BootstrapFaults, &aggregate.Stages.BootstrapResidentBytes, &aggregate.Stages.BootstrapInflight}
-			for field, value := range stageValues {
-				*stageFields[field], aggregate.Overflow = saturatingAdd(*stageFields[field], value, aggregate.Overflow)
-			}
+			mergeDistributedStages(&aggregate.Stages, stageValues, &aggregate.Overflow)
 			continue
 		}
-		fields := []*uint64{&aggregate.Cut.ProposalCommands, &aggregate.Cut.ProposalBytes,
-			&aggregate.Cut.AppliedEntries, &aggregate.Cut.ReadyPersisted, &aggregate.Cut.SnapshotsFinished,
-			&aggregate.Cut.ReadCompletions, &aggregate.Cut.Faults, &aggregate.Cut.CommitAdvancements,
-			&aggregate.Cut.CommittedEntries}
-		for field, value := range values {
-			*fields[field], aggregate.Overflow = saturatingAdd(*fields[field], value, aggregate.Overflow)
-		}
+		mergeDistributedCut(&aggregate.Cut, values, &aggregate.Overflow)
 	}
 	return dst, aggregate, nil
 }
@@ -447,25 +448,10 @@ func (metrics *DistributedMetrics) Aggregate() (DistributedMetricsAggregate, err
 		aggregate.Faults, aggregate.Overflow = saturatingAdd(aggregate.Faults, sample.Faults, aggregate.Overflow)
 		if sample.NodeAggregate {
 			mergeDistributedBudget(&aggregate.Budget, budgetValues, &aggregate.Overflow)
-			fields := []*uint64{&aggregate.Stages.CheckpointApplied, &aggregate.Stages.Checkpoints, &aggregate.Stages.PhysicalCheckpoints,
-				&aggregate.Stages.CheckpointBarrierSyncs, &aggregate.Stages.WALLiveBytes, &aggregate.Stages.WALEntries, &aggregate.Stages.WALSyncs,
-				&aggregate.Stages.BackupRequests, &aggregate.Stages.BackupFaults, &aggregate.Stages.BackupLogicalBytes, &aggregate.Stages.BackupScanBytes,
-				&aggregate.Stages.SnapshotTransferChunks, &aggregate.Stages.SnapshotTransferBytes, &aggregate.Stages.SnapshotResidentBytes,
-				&aggregate.Stages.ReplicaActionRequests, &aggregate.Stages.ReplicaActionCompletions, &aggregate.Stages.ReplicaActionFaults,
-				&aggregate.Stages.SplitControlRequests, &aggregate.Stages.SplitControlCompletions, &aggregate.Stages.SplitControlFaults,
-				&aggregate.Stages.BootstrapRequests, &aggregate.Stages.BootstrapChunks, &aggregate.Stages.BootstrapBytes,
-				&aggregate.Stages.BootstrapCompletions, &aggregate.Stages.BootstrapFaults, &aggregate.Stages.BootstrapResidentBytes, &aggregate.Stages.BootstrapInflight}
-			for field, value := range stageValues {
-				*fields[field], aggregate.Overflow = saturatingAdd(*fields[field], value, aggregate.Overflow)
-			}
+			mergeDistributedStages(&aggregate.Stages, stageValues, &aggregate.Overflow)
 			continue
 		}
-		fields := []*uint64{&aggregate.Cut.ProposalCommands, &aggregate.Cut.ProposalBytes, &aggregate.Cut.AppliedEntries,
-			&aggregate.Cut.ReadyPersisted, &aggregate.Cut.SnapshotsFinished, &aggregate.Cut.ReadCompletions, &aggregate.Cut.Faults,
-			&aggregate.Cut.CommitAdvancements, &aggregate.Cut.CommittedEntries}
-		for field, value := range values {
-			*fields[field], aggregate.Overflow = saturatingAdd(*fields[field], value, aggregate.Overflow)
-		}
+		mergeDistributedCut(&aggregate.Cut, values, &aggregate.Overflow)
 	}
 	return aggregate, nil
 }
@@ -474,15 +460,13 @@ func (metrics *DistributedMetrics) snapshotAt(index int) (DistributedMetricsSamp
 	if metrics == nil {
 		return DistributedMetricsSample{}, [9]uint64{}, [27]uint64{}, [4]uint64{}, ErrDistributedMetrics
 	}
-	metrics.mu.RLock()
-	if index < 0 || index >= len(metrics.active) {
-		metrics.mu.RUnlock()
+	view := metrics.view.Load()
+	if view == nil || index < 0 || index >= len(view.active) {
 		return DistributedMetricsSample{}, [9]uint64{}, [27]uint64{}, [4]uint64{}, ErrDistributedMetrics
 	}
-	slot := &metrics.slots[metrics.active[index]]
+	slot := view.slots[view.active[index]]
 	group, member, node, nodeAggregate := slot.group, slot.member, slot.node, slot.nodeAggregate
 	nodeIncarnation := slot.nodeIncarnation
-	metrics.mu.RUnlock()
 	var values [9]uint64
 	var stages [27]uint64
 	var budget [4]uint64
@@ -514,6 +498,52 @@ func (metrics *DistributedMetrics) snapshotAt(index int) (DistributedMetricsSamp
 		}, values, stages, budget, nil
 	}
 	return DistributedMetricsSample{}, values, stages, budget, ErrDistributedMetrics
+}
+
+func mergeDistributedCut(dst *raftservice.ProgressMetricsSnapshot, values [9]uint64, overflow *bool) {
+	ov := *overflow
+	dst.ProposalCommands, ov = saturatingAdd(dst.ProposalCommands, values[0], ov)
+	dst.ProposalBytes, ov = saturatingAdd(dst.ProposalBytes, values[1], ov)
+	dst.AppliedEntries, ov = saturatingAdd(dst.AppliedEntries, values[2], ov)
+	dst.ReadyPersisted, ov = saturatingAdd(dst.ReadyPersisted, values[3], ov)
+	dst.SnapshotsFinished, ov = saturatingAdd(dst.SnapshotsFinished, values[4], ov)
+	dst.ReadCompletions, ov = saturatingAdd(dst.ReadCompletions, values[5], ov)
+	dst.Faults, ov = saturatingAdd(dst.Faults, values[6], ov)
+	dst.CommitAdvancements, ov = saturatingAdd(dst.CommitAdvancements, values[7], ov)
+	dst.CommittedEntries, ov = saturatingAdd(dst.CommittedEntries, values[8], ov)
+	*overflow = ov
+}
+
+func mergeDistributedStages(dst *servicemetrics.StageMetricsSnapshot, v [27]uint64, overflow *bool) {
+	ov := *overflow
+	dst.CheckpointApplied, ov = saturatingAdd(dst.CheckpointApplied, v[0], ov)
+	dst.Checkpoints, ov = saturatingAdd(dst.Checkpoints, v[1], ov)
+	dst.PhysicalCheckpoints, ov = saturatingAdd(dst.PhysicalCheckpoints, v[2], ov)
+	dst.CheckpointBarrierSyncs, ov = saturatingAdd(dst.CheckpointBarrierSyncs, v[3], ov)
+	dst.WALLiveBytes, ov = saturatingAdd(dst.WALLiveBytes, v[4], ov)
+	dst.WALEntries, ov = saturatingAdd(dst.WALEntries, v[5], ov)
+	dst.WALSyncs, ov = saturatingAdd(dst.WALSyncs, v[6], ov)
+	dst.BackupRequests, ov = saturatingAdd(dst.BackupRequests, v[7], ov)
+	dst.BackupFaults, ov = saturatingAdd(dst.BackupFaults, v[8], ov)
+	dst.BackupLogicalBytes, ov = saturatingAdd(dst.BackupLogicalBytes, v[9], ov)
+	dst.BackupScanBytes, ov = saturatingAdd(dst.BackupScanBytes, v[10], ov)
+	dst.SnapshotTransferChunks, ov = saturatingAdd(dst.SnapshotTransferChunks, v[11], ov)
+	dst.SnapshotTransferBytes, ov = saturatingAdd(dst.SnapshotTransferBytes, v[12], ov)
+	dst.SnapshotResidentBytes, ov = saturatingAdd(dst.SnapshotResidentBytes, v[13], ov)
+	dst.ReplicaActionRequests, ov = saturatingAdd(dst.ReplicaActionRequests, v[14], ov)
+	dst.ReplicaActionCompletions, ov = saturatingAdd(dst.ReplicaActionCompletions, v[15], ov)
+	dst.ReplicaActionFaults, ov = saturatingAdd(dst.ReplicaActionFaults, v[16], ov)
+	dst.SplitControlRequests, ov = saturatingAdd(dst.SplitControlRequests, v[17], ov)
+	dst.SplitControlCompletions, ov = saturatingAdd(dst.SplitControlCompletions, v[18], ov)
+	dst.SplitControlFaults, ov = saturatingAdd(dst.SplitControlFaults, v[19], ov)
+	dst.BootstrapRequests, ov = saturatingAdd(dst.BootstrapRequests, v[20], ov)
+	dst.BootstrapChunks, ov = saturatingAdd(dst.BootstrapChunks, v[21], ov)
+	dst.BootstrapBytes, ov = saturatingAdd(dst.BootstrapBytes, v[22], ov)
+	dst.BootstrapCompletions, ov = saturatingAdd(dst.BootstrapCompletions, v[23], ov)
+	dst.BootstrapFaults, ov = saturatingAdd(dst.BootstrapFaults, v[24], ov)
+	dst.BootstrapResidentBytes, ov = saturatingAdd(dst.BootstrapResidentBytes, v[25], ov)
+	dst.BootstrapInflight, ov = saturatingAdd(dst.BootstrapInflight, v[26], ov)
+	*overflow = ov
 }
 
 func mergeDistributedBudget(dst *servicemetrics.MigrationBudgetSnapshot, values [4]uint64, overflow *bool) {

@@ -151,9 +151,11 @@ type ReplicatedShardParticipantStore struct {
 	// record commands (settleOnAnchorTouch).
 	anchorTouches anchorTouches
 
-	mu           sync.RWMutex
+	mu           sync.Mutex
 	groups       map[uint64]*replicatedParticipantGroup
+	groupsSnap   atomic.Pointer[map[uint64]*replicatedParticipantGroup]
 	scanSQLCache map[scanSQLKey]string
+	scanSQLSnap  atomic.Pointer[map[scanSQLKey]string]
 }
 
 type replicatedMVCCKeyState struct {
@@ -743,10 +745,11 @@ func NewReplicatedShardParticipantStore(opts ReplicatedShardParticipantStoreOpti
 }
 
 func (s *ReplicatedShardParticipantStore) getGroup(groupID uint64) *replicatedParticipantGroup {
-	s.mu.RLock()
-	g := s.groups[groupID]
-	s.mu.RUnlock()
-	return g
+	snap := s.groupsSnap.Load()
+	if snap == nil {
+		return nil
+	}
+	return (*snap)[groupID]
 }
 
 func (s *ReplicatedShardParticipantStore) getOrCreateGroup(groupID uint64) *replicatedParticipantGroup {
@@ -755,6 +758,9 @@ func (s *ReplicatedShardParticipantStore) getOrCreateGroup(groupID uint64) *repl
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.groups == nil {
+		s.groups = make(map[uint64]*replicatedParticipantGroup)
+	}
 	if g := s.groups[groupID]; g != nil {
 		return g
 	}
@@ -765,6 +771,11 @@ func (s *ReplicatedShardParticipantStore) getOrCreateGroup(groupID uint64) *repl
 		resolvedTxns: make(map[uint64]bool),
 	}
 	s.groups[groupID] = g
+	clone := make(map[uint64]*replicatedParticipantGroup, len(s.groups))
+	for k, v := range s.groups {
+		clone[k] = v
+	}
+	s.groupsSnap.Store(&clone)
 	return g
 }
 
@@ -844,14 +855,11 @@ func (s *ReplicatedShardParticipantStore) cachedScanSQL(table string, pkCols []s
 		pkKey = strings.Join(pkCols, "\x00")
 	}
 	key := scanSQLKey{table: table, pkCol: pkKey}
-	s.mu.RLock()
-	if s.scanSQLCache != nil {
-		if q, ok := s.scanSQLCache[key]; ok {
-			s.mu.RUnlock()
+	if snap := s.scanSQLSnap.Load(); snap != nil {
+		if q, ok := (*snap)[key]; ok {
 			return q
 		}
 	}
-	s.mu.RUnlock()
 	var q string
 	if len(pkCols) == 1 {
 		q = "SELECT " + pkCols[0] + " FROM " + table
@@ -881,6 +889,11 @@ func (s *ReplicatedShardParticipantStore) cachedScanSQL(table string, pkCols []s
 		s.scanSQLCache = make(map[scanSQLKey]string, 16)
 	}
 	s.scanSQLCache[key] = q
+	clone := make(map[scanSQLKey]string, len(s.scanSQLCache))
+	for k, v := range s.scanSQLCache {
+		clone[k] = v
+	}
+	s.scanSQLSnap.Store(&clone)
 	s.mu.Unlock()
 	return q
 }
@@ -3556,16 +3569,14 @@ func (s *ReplicatedShardParticipantStore) GC(safeTS hlc.Timestamp) int {
 	if safeTS.IsEmpty() {
 		return 0
 	}
-	s.mu.RLock()
-	if len(s.groups) == 0 {
-		s.mu.RUnlock()
+	snap := s.groupsSnap.Load()
+	if snap == nil || len(*snap) == 0 {
 		return 0
 	}
-	groups := make([]*replicatedParticipantGroup, 0, len(s.groups))
-	for _, g := range s.groups {
+	groups := make([]*replicatedParticipantGroup, 0, len(*snap))
+	for _, g := range *snap {
 		groups = append(groups, g)
 	}
-	s.mu.RUnlock()
 
 	pruned := 0
 	txnReadCutoff := s.nowNano() - s.effectiveTxnReadMaxAge().Nanoseconds()
@@ -3599,16 +3610,14 @@ func (s *ReplicatedShardParticipantStore) InvalidateTable(table string) {
 	}
 	prefix := string(EncodeDistributedTablePrefix(table))
 	gidxPrefix := string(EncodeDistributedGlobalIndexTablePrefix(table))
-	s.mu.RLock()
-	if len(s.groups) == 0 {
-		s.mu.RUnlock()
+	snap := s.groupsSnap.Load()
+	if snap == nil || len(*snap) == 0 {
 		return
 	}
-	groups := make([]*replicatedParticipantGroup, 0, len(s.groups))
-	for _, g := range s.groups {
+	groups := make([]*replicatedParticipantGroup, 0, len(*snap))
+	for _, g := range *snap {
 		groups = append(groups, g)
 	}
-	s.mu.RUnlock()
 
 	for _, g := range groups {
 		g.mu.Lock()
@@ -3689,16 +3698,14 @@ func (s *ReplicatedShardParticipantStore) CleanupTxn(txnID uint64) {
 	if s == nil || txnID == 0 {
 		return
 	}
-	s.mu.RLock()
-	if len(s.groups) == 0 {
-		s.mu.RUnlock()
+	snap := s.groupsSnap.Load()
+	if snap == nil || len(*snap) == 0 {
 		return
 	}
-	groups := make([]*replicatedParticipantGroup, 0, len(s.groups))
-	for _, g := range s.groups {
+	groups := make([]*replicatedParticipantGroup, 0, len(*snap))
+	for _, g := range *snap {
 		groups = append(groups, g)
 	}
-	s.mu.RUnlock()
 
 	for _, g := range groups {
 		g.mu.Lock()

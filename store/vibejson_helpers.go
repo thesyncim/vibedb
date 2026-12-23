@@ -42,7 +42,7 @@ func enrichKeyHashes(index *vibejson.Index) {
 }
 
 func isJSONWhitespace(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+	return c <= ' ' && (c == ' ' || c == '\t' || c == '\n' || c == '\r')
 }
 
 func skipSpace(src []byte, pos int) int {
@@ -90,7 +90,17 @@ func tapeInt64(src *byte, start, end uint32) (int64, bool) {
 			return 0, false
 		}
 	}
+	digits := len(buf) - i
 	var value uint64
+	if digits <= 18 {
+		for ; i < len(buf); i++ {
+			value = value*10 + uint64(buf[i]-'0')
+		}
+		if negative {
+			return -int64(value), true
+		}
+		return int64(value), true
+	}
 	for ; i < len(buf); i++ {
 		d := uint64(buf[i] - '0')
 		if value > (1<<63)/10 {

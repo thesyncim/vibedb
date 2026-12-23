@@ -227,10 +227,19 @@ type ClusterCatalogDrainCollector interface {
 // is monotonic and acknowledgements are idempotent, so coordinator crashes do
 // not weaken the fence or require a second local journal.
 type ClusterCatalogDrainCoordinator struct {
-	mu        sync.RWMutex
-	trust     rafttransport.TrustDomain
-	members   []ClusterCatalogDrainMember
-	collector ClusterCatalogDrainCollector
+	membersSnap atomic.Pointer[[]ClusterCatalogDrainMember]
+	mu          sync.Mutex
+	trust       rafttransport.TrustDomain
+	members     []ClusterCatalogDrainMember
+	collector   ClusterCatalogDrainCollector
+}
+
+func (coordinator *ClusterCatalogDrainCoordinator) loadMembers() []ClusterCatalogDrainMember {
+	snap := coordinator.membersSnap.Load()
+	if snap == nil {
+		return nil
+	}
+	return *snap
 }
 
 // Members returns the current future-fence roster. A returned slice is a
@@ -240,9 +249,7 @@ func (coordinator *ClusterCatalogDrainCoordinator) Members() []ClusterCatalogDra
 	if coordinator == nil {
 		return nil
 	}
-	coordinator.mu.RLock()
-	defer coordinator.mu.RUnlock()
-	return slices.Clone(coordinator.members)
+	return slices.Clone(coordinator.loadMembers())
 }
 
 // UpdateMembers installs a complete authenticated gateway roster for future
@@ -262,6 +269,7 @@ func (coordinator *ClusterCatalogDrainCoordinator) UpdateMembers(
 	if len(members) == 0 {
 		coordinator.mu.Lock()
 		coordinator.members = nil
+		coordinator.membersSnap.Store(nil)
 		coordinator.mu.Unlock()
 		return nil
 	}
@@ -271,8 +279,10 @@ func (coordinator *ClusterCatalogDrainCoordinator) UpdateMembers(
 	if err != nil {
 		return err
 	}
+	cloned := slices.Clone(validation.members)
 	coordinator.mu.Lock()
-	coordinator.members = slices.Clone(validation.members)
+	coordinator.members = cloned
+	coordinator.membersSnap.Store(&cloned)
 	coordinator.mu.Unlock()
 	return nil
 }
@@ -291,9 +301,12 @@ func NewClusterCatalogDrainCoordinator(
 	if err != nil {
 		return nil, err
 	}
-	return &ClusterCatalogDrainCoordinator{
-		trust: validation.trust, members: slices.Clone(validation.members), collector: collector,
-	}, nil
+	cloned := slices.Clone(validation.members)
+	c := &ClusterCatalogDrainCoordinator{
+		trust: validation.trust, members: cloned, collector: collector,
+	}
+	c.membersSnap.Store(&cloned)
+	return c, nil
 }
 
 func (coordinator *ClusterCatalogDrainCoordinator) CertifyClusterCatalogDrain(
@@ -303,9 +316,7 @@ func (coordinator *ClusterCatalogDrainCoordinator) CertifyClusterCatalogDrain(
 	if coordinator == nil || coordinator.collector == nil || ctx == nil || !request.Valid() {
 		return ClusterCatalogDrainCertificate{}, ErrClusterCatalogDrainFence
 	}
-	coordinator.mu.RLock()
-	members := slices.Clone(coordinator.members)
-	coordinator.mu.RUnlock()
+	members := slices.Clone(coordinator.loadMembers())
 	fence, err := NewClusterCatalogDrainFence(
 		request.fenceOperation(), request.Generation, request.CatalogDigest,
 		coordinator.trust, members,

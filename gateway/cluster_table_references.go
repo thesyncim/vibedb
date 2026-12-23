@@ -362,10 +362,14 @@ func (s *DistributedTxSession) referencingRows(ctx context.Context, snap *Snapsh
 	if err != nil {
 		return nil, err
 	}
-	prefix := append([]byte(fk.Child), 0, 0)
-	own := make(map[string]struct{})
+	var prefixBuf [128]byte
+	prefix := append(append(prefixBuf[:0], fk.Child...), 0, 0)
+	var own map[string]struct{}
 	for _, shard := range shards {
 		if err := s.txn.StagedWrites(shard.groupID, prefix, func(key, doc []byte) error {
+			if own == nil {
+				own = make(map[string]struct{})
+			}
 			own[string(key)] = struct{}{}
 			if doc == nil || !holds(doc) {
 				return nil
@@ -379,18 +383,25 @@ func (s *DistributedTxSession) referencingRows(ctx context.Context, snap *Snapsh
 			return nil, err
 		}
 	}
-	committed := make(map[uint64][][]byte)
-	seen := make(map[string]struct{})
+	var committed map[uint64][][]byte
+	var seen map[string]struct{}
 	if err := reader.referencingKeys(ctx, keys, 0, func(group uint64, key []byte) error {
-		if _, ok := own[string(key)]; ok {
-			return nil
+		if own != nil {
+			if _, ok := own[string(key)]; ok {
+				return nil
+			}
 		}
 		if refuse != nil {
 			return refuse
 		}
+		if seen == nil {
+			seen = make(map[string]struct{})
+			committed = make(map[uint64][][]byte)
+		}
 		if _, ok := seen[string(key)]; !ok {
-			seen[string(key)] = struct{}{}
-			committed[group] = append(committed[group], bytes.Clone(key))
+			cloned := bytes.Clone(key)
+			seen[string(cloned)] = struct{}{}
+			committed[group] = append(committed[group], cloned)
 		}
 		return nil
 	}); err != nil {
@@ -430,9 +441,17 @@ func (s *DistributedTxSession) referencingRows(ctx context.Context, snap *Snapsh
 }
 
 func childRow(group uint64, key, doc []byte, table int) distributedCandidateRow {
-	row := distributedCandidateRow{groupID: group, key: bytes.Clone(key), doc: bytes.Clone(doc)}
-	row.pk = string(row.key[table+1:])
-	return row
+	buf := make([]byte, len(key)+len(doc))
+	copy(buf, key)
+	copy(buf[len(key):], doc)
+	k := buf[:len(key):len(key)]
+	d := buf[len(key):]
+	return distributedCandidateRow{
+		groupID: group,
+		key:     k,
+		doc:     d,
+		pk:      string(k[table+1:]),
+	}
 }
 
 // parentKeyReader reports which keys, rows or unique index entries of one

@@ -1,7 +1,10 @@
 package hlc
 
 import (
+	"math"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -103,15 +106,66 @@ const (
 	fibHashMul64          = 0x9e3779b97f4a7c15
 )
 
+type closedTimestampSlot struct {
+	baseWall int64
+	rawTS    Timestamp
+	raw      bool
+	// packed reuses clockEpoch's layout: bit 63 = retired, bits 31..62 = wall delta,
+	// bits 0..30 = logical counter. Once retired, a slot is never reopened.
+	packed atomic.Uint64
+}
+
+func newClosedTimestampSlot(ts Timestamp) *closedTimestampSlot {
+	if ts.Logical >= 0 && uint64(ts.Logical) <= packedLogicalMask && ts.WallTime <= math.MaxInt64-int64(packedMaxDelta) {
+		slot := &closedTimestampSlot{baseWall: ts.WallTime}
+		slot.packed.Store(uint64(ts.Logical))
+		return slot
+	}
+	return &closedTimestampSlot{rawTS: ts, raw: true}
+}
+
+func (s *closedTimestampSlot) retire() (Timestamp, bool) {
+	if s.raw {
+		return s.rawTS, true
+	}
+	for {
+		p := s.packed.Load()
+		if p&packedSlowBit != 0 {
+			w, l := decodePacked(s.baseWall, p&^packedSlowBit)
+			return Timestamp{WallTime: w, Logical: l}, false
+		}
+		if s.packed.CompareAndSwap(p, p|packedSlowBit) {
+			w, l := decodePacked(s.baseWall, p)
+			return Timestamp{WallTime: w, Logical: l}, true
+		}
+	}
+}
+
 type closedTimestampShard struct {
-	mu     sync.RWMutex
-	groups map[uint64]Timestamp
-	_      [cacheLinePad]byte
+	snap atomic.Pointer[map[uint64]*closedTimestampSlot]
+	_    [cacheLinePad - 8]byte
+	mu   sync.Mutex
+	// groups is mutated only under mu; snap always publishes an immutable clone.
+	groups map[uint64]*closedTimestampSlot
+	_      [cacheLinePad - 16]byte
+}
+
+func (s *closedTimestampShard) publishLocked() {
+	if len(s.groups) == 0 {
+		s.snap.Store(nil)
+		return
+	}
+	clone := make(map[uint64]*closedTimestampSlot, len(s.groups))
+	for k, v := range s.groups {
+		clone[k] = v
+	}
+	s.snap.Store(&clone)
 }
 
 // ClosedTimestampTracker is a sharded, cache-line-padded tracker of per-group
 // closed-timestamp watermarks. Each group's closed timestamp is guaranteed to
-// advance monotonically, enabling lock-minimal multi-group consistent follower reads.
+// advance monotonically. Steady-state reads and in-window advances are lock-free
+// and zero-allocation with no shared cache-line writes on reads.
 type ClosedTimestampTracker struct {
 	shards [closedTimestampShards]closedTimestampShard
 }
@@ -134,25 +188,84 @@ func (t *ClosedTimestampTracker) Advance(groupID uint64, closedTS Timestamp) boo
 	}
 	shard := &t.shards[closedShardIdx(groupID)]
 
-	// Fast path: check under RLock to avoid exclusive lock on stale/duplicate updates.
-	shard.mu.RLock()
-	if shard.groups != nil {
-		if cur, ok := shard.groups[groupID]; ok && !cur.Less(closedTS) {
-			shard.mu.RUnlock()
-			return false
+	// Lock-free fast path: check/advance existing slot without acquiring shard.mu.
+	if snap := shard.snap.Load(); snap != nil {
+		if slot := (*snap)[groupID]; slot != nil {
+			if slot.raw {
+				if !slot.rawTS.Less(closedTS) {
+					return false
+				}
+			} else {
+				for spins := 0; ; spins++ {
+					p := slot.packed.Load()
+					if p&packedSlowBit != 0 {
+						break
+					}
+					curW, curL := decodePacked(slot.baseWall, p)
+					cur := Timestamp{WallTime: curW, Logical: curL}
+					if !cur.Less(closedTS) {
+						return false
+					}
+					nextP, ok := encodePacked(slot.baseWall, closedTS.WallTime, closedTS.Logical)
+					if !ok {
+						break
+					}
+					if slot.packed.CompareAndSwap(p, nextP) {
+						return true
+					}
+					if spins >= maxSpinIters {
+						runtime.Gosched()
+					}
+				}
+			}
 		}
 	}
-	shard.mu.RUnlock()
 
 	shard.mu.Lock()
 	if shard.groups == nil {
-		shard.groups = make(map[uint64]Timestamp)
+		shard.groups = make(map[uint64]*closedTimestampSlot)
 	}
-	if cur, ok := shard.groups[groupID]; ok && !cur.Less(closedTS) {
-		shard.mu.Unlock()
-		return false
+	if old := shard.groups[groupID]; old != nil {
+		if !old.raw {
+			// Try advancing in place before retiring for a new epoch window.
+			for {
+				p := old.packed.Load()
+				if p&packedSlowBit != 0 {
+					break
+				}
+				curW, curL := decodePacked(old.baseWall, p)
+				cur := Timestamp{WallTime: curW, Logical: curL}
+				if !cur.Less(closedTS) {
+					shard.mu.Unlock()
+					return false
+				}
+				nextP, ok := encodePacked(old.baseWall, closedTS.WallTime, closedTS.Logical)
+				if !ok {
+					break
+				}
+				if old.packed.CompareAndSwap(p, nextP) {
+					shard.mu.Unlock()
+					return true
+				}
+			}
+		} else if !old.rawTS.Less(closedTS) {
+			shard.mu.Unlock()
+			return false
+		}
+		// Retire old slot first so concurrent lock-free Advances cannot mutate it
+		// after we capture its final watermark.
+		cur, _ := old.retire()
+		if !cur.Less(closedTS) {
+			slot := newClosedTimestampSlot(cur)
+			shard.groups[groupID] = slot
+			shard.publishLocked()
+			shard.mu.Unlock()
+			return false
+		}
 	}
-	shard.groups[groupID] = closedTS
+	slot := newClosedTimestampSlot(closedTS)
+	shard.groups[groupID] = slot
+	shard.publishLocked()
 	shard.mu.Unlock()
 	return true
 }
@@ -161,13 +274,27 @@ func (t *ClosedTimestampTracker) Advance(groupID uint64, closedTS Timestamp) boo
 // zero Timestamp if no closed timestamp has been recorded for that group.
 func (t *ClosedTimestampTracker) SafeFollowerReadTS(groupID uint64) Timestamp {
 	shard := &t.shards[closedShardIdx(groupID)]
-	shard.mu.RLock()
-	var ts Timestamp
-	if shard.groups != nil {
-		ts = shard.groups[groupID]
+	for spins := 0; ; spins++ {
+		snap := shard.snap.Load()
+		if snap == nil {
+			return Timestamp{}
+		}
+		slot := (*snap)[groupID]
+		if slot == nil {
+			return Timestamp{}
+		}
+		if slot.raw {
+			return slot.rawTS
+		}
+		p := slot.packed.Load()
+		if p&packedSlowBit == 0 {
+			w, l := decodePacked(slot.baseWall, p)
+			return Timestamp{WallTime: w, Logical: l}
+		}
+		if spins >= maxSpinIters {
+			runtime.Gosched()
+		}
 	}
-	shard.mu.RUnlock()
-	return ts
 }
 
 // GlobalSafeReadTS returns the minimum closed timestamp across all specified Raft groups,
@@ -200,7 +327,11 @@ func (t *ClosedTimestampTracker) Remove(groupID uint64) {
 	shard := &t.shards[closedShardIdx(groupID)]
 	shard.mu.Lock()
 	if shard.groups != nil {
-		delete(shard.groups, groupID)
+		if old := shard.groups[groupID]; old != nil {
+			_, _ = old.retire()
+			delete(shard.groups, groupID)
+			shard.publishLocked()
+		}
 	}
 	shard.mu.Unlock()
 }

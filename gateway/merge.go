@@ -3,7 +3,7 @@ package gateway
 import (
 	"errors"
 	"fmt"
-	"slices"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedagg"
@@ -11,6 +11,20 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
+
+type mergeScratch struct {
+	merger queryengine.ExchangeMerger
+	cols   [][][]queryengine.Cell
+}
+
+var mergeScratchPool = sync.Pool{New: func() any { return new(mergeScratch) }}
+
+type sortScratch struct {
+	sort queryengine.ExchangeSortScratch
+	cols [][]queryengine.Cell
+}
+
+var sortScratchPool = sync.Pool{New: func() any { return new(sortScratch) }}
 
 // The shard-result merge: a single-shard route streams through unchanged; a
 // multi-shard route without an ORDER BY concatenates the shard row sets under
@@ -25,14 +39,7 @@ import (
 // OrderKey names one sort-key column of the shard result and its direction. The
 // merge decodes only these columns. Null placement matches the local executor,
 // including an explicitly authored NULLS FIRST/LAST override.
-type OrderKey struct {
-	// Column is the zero-based index of the sort column in the result rows.
-	Column int
-	// Desc reverses the comparison for this column.
-	Desc bool
-	// Nulls overrides the default placement and must match each shard's order.
-	Nulls sqlast.WindowNullOrder
-}
+type OrderKey = queryengine.ExchangeOrderKey
 
 // ErrUnmergeableResult reports a multi-shard response that is not a row set (for
 // example a completion frame), which the read merge cannot combine. Cross-shard
@@ -52,143 +59,24 @@ var ErrMergeSchema = errors.New("gateway: shard result schemas do not match")
 // state. The gateway fails closed rather than treating partial states as rows.
 var ErrMergeAggregate = errors.New("gateway: shard aggregate states cannot be merged")
 
-// nullsFirst reports whether NULL sorts before other values: by default first
-// in DESC and last in ASC, as PostgreSQL does.
-func (k OrderKey) nullsFirst() bool {
-	if k.Nulls == sqlast.WindowNullsDefault {
-		return k.Desc
-	}
-	return k.Nulls == sqlast.WindowNullsFirst
-}
-
-// compareOrderedCells returns the sign of a - b under one sort key.
 func compareOrderedCells(a, b *queryengine.Cell, order OrderKey) int {
-	if a.IsNull() || b.IsNull() {
-		if a.IsNull() == b.IsNull() {
-			return 0
-		}
-		if a.IsNull() == order.nullsFirst() {
-			return -1
-		}
-		return 1
-	}
-	cmp := queryengine.CompareCells(a, b)
-	if order.Desc {
-		return -cmp
-	}
-	return cmp
+	return queryengine.CompareOrderedCells(a, b, order)
 }
 
-// A shardRun is the position of the merge in one shard's rows. idx breaks ties
-// by shard.
-type shardRun struct {
-	rows colwire.Rows
-	pos  int
-	idx  int
+func rowWindow(rows, offset, limit int, hasLimit bool) (from, to int) {
+	return queryengine.ExchangeWindow(rows, offset, limit, hasLimit)
 }
 
-func mergeRunLess(a, b *shardRun, order []OrderKey) bool {
-	c := compareHeads(a, b, order)
-	if c != 0 {
-		return c < 0
+func rowCols(rows *colwire.Rows, width int, dst [][]queryengine.Cell) [][]queryengine.Cell {
+	if cap(dst) < width {
+		dst = make([][]queryengine.Cell, width)
+	} else {
+		dst = dst[:width]
 	}
-	return a.idx < b.idx
-}
-
-func mergeHeapSiftDown(runs []*shardRun, order []OrderKey, i int) {
-	n := len(runs)
-	for {
-		left := 2*i + 1
-		if left >= n {
-			break
-		}
-		best := left
-		if right := left + 1; right < n && mergeRunLess(runs[right], runs[left], order) {
-			best = right
-		}
-		if !mergeRunLess(runs[best], runs[i], order) {
-			break
-		}
-		runs[i], runs[best] = runs[best], runs[i]
-		i = best
+	for c := range width {
+		dst[c] = rows.Column(c)
 	}
-}
-
-// compareHeads compares the current head rows of two runs across the sort keys,
-// negating each descending key, and returns the first non-zero sign.
-func compareHeads(a, b *shardRun, order []OrderKey) int {
-	for _, key := range order {
-		c := compareOrderedCells(&a.rows.Column(key.Column)[a.pos], &b.rows.Column(key.Column)[b.pos], key)
-		if c != 0 {
-			return c
-		}
-	}
-	return 0
-}
-
-// rowSorter orders the positions of one result. Equal rows keep their order.
-type rowSorter struct {
-	keys  [][]queryengine.Cell // the column of each sort key
-	order []OrderKey
-}
-
-func newRowSorter(rows *colwire.Rows, order []OrderKey) rowSorter {
-	sorter := rowSorter{keys: make([][]queryengine.Cell, len(order)), order: order}
-	for i, key := range order {
-		sorter.keys[i] = rows.Column(key.Column)
-	}
-	return sorter
-}
-
-func (s *rowSorter) compare(a, b int) int {
-	for i, cells := range s.keys {
-		if c := compareOrderedCells(&cells[a], &cells[b], s.order[i]); c != 0 {
-			return c
-		}
-	}
-	return a - b
-}
-
-// siftDown restores a max-heap, whose root is the worst position it retains.
-func (s *rowSorter) siftDown(heap []int, i int) {
-	moving := heap[i]
-	for {
-		worst := 2*i + 1
-		if worst >= len(heap) {
-			break
-		}
-		if right := worst + 1; right < len(heap) && s.compare(heap[right], heap[worst]) > 0 {
-			worst = right
-		}
-		if s.compare(heap[worst], moving) <= 0 {
-			break
-		}
-		heap[i] = heap[worst]
-		i = worst
-	}
-	heap[i] = moving
-}
-
-// positions returns the first count of rows positions in order. It keeps no
-// more than count while it reads the rows.
-func (s *rowSorter) positions(rows, count int) []int {
-	out := make([]int, count)
-	for i := range out {
-		out[i] = i
-	}
-	if count < rows {
-		for i := count/2 - 1; i >= 0; i-- {
-			s.siftDown(out, i)
-		}
-		for row := count; row < rows; row++ {
-			if s.compare(row, out[0]) < 0 {
-				out[0] = row
-				s.siftDown(out, 0)
-			}
-		}
-	}
-	slices.SortFunc(out, s.compare)
-	return out
+	return dst
 }
 
 // finalizeGroupedRows applies the coordinator-only stage after exact grouped
@@ -226,17 +114,13 @@ func finalizeGroupedRowsWindow(
 		return colwire.Rows{}, fmt.Errorf("%w: grouped sort state %d bytes exceeds %d-byte cap",
 			ErrMergeAggregate, state, maxBytes)
 	}
-	sorter := newRowSorter(&rows, order)
-	return rows.Select(sorter.positions(rows.Len(), to)[from:]), nil
-}
-
-// rowWindow returns the bounds of OFFSET and LIMIT within rows rows.
-func rowWindow(rows, offset, limit int, hasLimit bool) (from, to int) {
-	from = min(offset, rows)
-	if hasLimit && limit < rows-from {
-		return from, from + limit
-	}
-	return from, rows
+	sc := sortScratchPool.Get().(*sortScratch)
+	sc.cols = rowCols(&rows, rows.Columns(), sc.cols)
+	pos := queryengine.ExchangeTopKPositions(sc.cols, rows.Len(), to, order, &sc.sort)
+	selected := rows.Select(pos[from:])
+	clear(sc.cols)
+	sortScratchPool.Put(sc)
+	return selected, nil
 }
 
 // mergeRows combines the shard responses into one ordered result. With no order
@@ -460,45 +344,36 @@ func concatRows(results []*shardservice.ShardResponse, from, to int) colwire.Row
 
 // kwayMerge returns rows [from, to) of the merge of already-ordered shards.
 func kwayMerge(results []*shardservice.ShardResponse, order []OrderKey, from, to int) colwire.Rows {
-	state := make([]shardRun, len(results))
-	runs := make([]*shardRun, 0, len(results))
+	sc := mergeScratchPool.Get().(*mergeScratch)
+	defer func() {
+		sc.merger.Reset(nil, 0)
+		for i := range sc.cols {
+			clear(sc.cols[i])
+		}
+		mergeScratchPool.Put(sc)
+	}()
+	sc.merger.Reset(order, len(results))
+	if cap(sc.cols) < len(results) {
+		sc.cols = make([][][]queryengine.Cell, len(results))
+	} else {
+		sc.cols = sc.cols[:len(results)]
+	}
+	var columns int
 	for i, resp := range results {
-		if resp.Rows.Len() != 0 {
-			state[i] = shardRun{rows: resp.Rows, idx: i}
-			runs = append(runs, &state[i])
+		n := resp.Rows.Len()
+		if n == 0 {
+			continue
 		}
+		if columns == 0 {
+			columns = resp.Rows.Columns()
+		}
+		sc.cols[i] = rowCols(&resp.Rows, columns, sc.cols[i])
+		sc.merger.AddRun(i, sc.cols[i], n)
 	}
-	columns := runs[0].rows.Columns()
-	for i := len(runs)/2 - 1; i >= 0; i-- {
-		mergeHeapSiftDown(runs, order, i)
-	}
-	type pick struct{ run, row int }
-	picks := make([]pick, 0, to-from)
-	for at := 0; at < to; at++ {
-		top := runs[0]
-		if at >= from {
-			picks = append(picks, pick{top.idx, top.pos})
-		}
-		if top.pos++; top.pos == top.rows.Len() {
-			last := len(runs) - 1
-			runs[0] = runs[last]
-			runs = runs[:last]
-		}
-		if len(runs) > 1 {
-			mergeHeapSiftDown(runs, order, 0)
-		}
-	}
+	picks := sc.merger.MergePicks(from, to)
 	var out colwire.Rows
-	sources := make([][]queryengine.Cell, len(results))
 	for c := range columns {
-		for i := range state {
-			sources[i] = state[i].rows.Column(c)
-		}
-		cells := make([]queryengine.Cell, len(picks))
-		for i, p := range picks {
-			cells[i] = sources[p.run][p.row]
-		}
-		out.SetColumn(c, cells)
+		out.SetColumn(c, sc.merger.MaterializeColumn(nil, c, picks))
 	}
 	return out
 }

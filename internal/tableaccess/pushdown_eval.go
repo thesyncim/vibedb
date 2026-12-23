@@ -115,6 +115,46 @@ func (e *PushEval) cell(p *Pushdown, t *pushTerm, b *RowBatch, row int) (vibejso
 	return raw, nil
 }
 
+// parseFastInt64 parses canonical JSON integers up to 18 digits without
+// invoking vibejson.RawValue.Int64. It rejects leading zeros (except "0"),
+// "-0", floats, exponents, and >=19-digit numbers so the caller falls back.
+func parseFastInt64(b []byte) (int64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	neg := false
+	i := 0
+	if b[0] == '-' {
+		neg = true
+		i = 1
+		if i >= len(b) {
+			return 0, false
+		}
+	}
+	c := b[i]
+	if c == '0' {
+		if !neg && len(b) == 1 {
+			return 0, true
+		}
+		return 0, false
+	}
+	if c < '1' || c > '9' || len(b)-i > 18 {
+		return 0, false
+	}
+	v := int64(c - '0')
+	for i++; i < len(b); i++ {
+		d := b[i] - '0'
+		if d > 9 {
+			return 0, false
+		}
+		v = v*10 + int64(d)
+	}
+	if neg {
+		return -v, true
+	}
+	return v, true
+}
+
 // selectInt narrows sel by an integer comparison through the int64 kernel.
 func (e *PushEval) selectInt(p *Pushdown, t *pushTerm, b *RowBatch, lo, hi int, sel, dst []uint16) ([]uint16, error) {
 	n := hi - lo
@@ -122,33 +162,98 @@ func (e *PushEval) selectInt(p *Pushdown, t *pushTerm, b *RowBatch, lo, hi int, 
 	clear(nulls)
 	exc := e.exc[:0]
 	hasNulls := false
-	visit := func(r int) error {
-		raw, err := e.cell(p, t, b, lo+r)
-		if err != nil {
-			return err
-		}
-		if v, ok := raw.Int64(); ok {
-			vals[r] = v
-			return nil
-		}
-		nulls[r>>6] |= 1 << (uint(r) & 63)
-		hasNulls = true
-		if k := raw.Kind(); k != document.Invalid && k != document.Null {
-			// A decimal spelling or another kind: decided exactly below.
-			exc = append(exc, uint16(r))
-		}
-		return nil
-	}
+	col := &p.columns[t.col]
+	colName := col.name
+	isViews := len(b.views) != 0
 	if sel == nil {
 		for r := 0; r < n; r++ {
-			if err := visit(r); err != nil {
-				return nil, err
+			row := lo + r
+			var doc []byte
+			if isViews {
+				doc = b.views[2*row+1]
+			} else {
+				doc = b.data[b.off[3*row+1]:b.off[3*row+2]]
+			}
+			val, _, ok := topField(doc, colName)
+			if ok {
+				if v, fastOK := parseFastInt64(val); fastOK {
+					vals[r] = v
+					continue
+				}
+				raw := vibejson.RawValue{Src: val}
+				if v, intOK := raw.Int64(); intOK {
+					vals[r] = v
+					continue
+				}
+				nulls[r>>6] |= 1 << (uint(r) & 63)
+				hasNulls = true
+				if k := raw.Kind(); k != document.Invalid && k != document.Null {
+					exc = append(exc, uint16(r))
+				}
+				continue
+			}
+			raw, has, err := col.pointer.GetRaw(doc)
+			if err != nil {
+				return nil, fmt.Errorf("tableaccess: row %q: %w", b.Key(row), err)
+			}
+			if has {
+				if v, intOK := raw.Int64(); intOK {
+					vals[r] = v
+					continue
+				}
+			}
+			nulls[r>>6] |= 1 << (uint(r) & 63)
+			hasNulls = true
+			if has {
+				if k := raw.Kind(); k != document.Invalid && k != document.Null {
+					exc = append(exc, uint16(r))
+				}
 			}
 		}
 	} else {
-		for _, r := range sel {
-			if err := visit(int(r)); err != nil {
-				return nil, err
+		for _, rs := range sel {
+			r := int(rs)
+			row := lo + r
+			var doc []byte
+			if isViews {
+				doc = b.views[2*row+1]
+			} else {
+				doc = b.data[b.off[3*row+1]:b.off[3*row+2]]
+			}
+			val, _, ok := topField(doc, colName)
+			if ok {
+				if v, fastOK := parseFastInt64(val); fastOK {
+					vals[r] = v
+					continue
+				}
+				raw := vibejson.RawValue{Src: val}
+				if v, intOK := raw.Int64(); intOK {
+					vals[r] = v
+					continue
+				}
+				nulls[r>>6] |= 1 << (uint(r) & 63)
+				hasNulls = true
+				if k := raw.Kind(); k != document.Invalid && k != document.Null {
+					exc = append(exc, rs)
+				}
+				continue
+			}
+			raw, has, err := col.pointer.GetRaw(doc)
+			if err != nil {
+				return nil, fmt.Errorf("tableaccess: row %q: %w", b.Key(row), err)
+			}
+			if has {
+				if v, intOK := raw.Int64(); intOK {
+					vals[r] = v
+					continue
+				}
+			}
+			nulls[r>>6] |= 1 << (uint(r) & 63)
+			hasNulls = true
+			if has {
+				if k := raw.Kind(); k != document.Invalid && k != document.Null {
+					exc = append(exc, rs)
+				}
 			}
 		}
 	}
@@ -346,6 +451,23 @@ func kernelOp(op Op) columnbatch.CompareOp {
 func (p *Pushdown) appendProjected(dst, doc []byte) ([]byte, error) {
 	dst = append(dst, '{')
 	first := true
+	if len(p.project) > 1 && len(p.project) <= maxMultiProject {
+		var starts, ends [maxMultiProject]int
+		if present, ok := topFieldsInto(doc, p, &starts, &ends); ok {
+			for k, c := range p.project {
+				if present&(1<<uint(k)) == 0 {
+					continue
+				}
+				if !first {
+					dst = append(dst, ',')
+				}
+				first = false
+				dst = append(dst, p.columns[c].quoted...)
+				dst = append(dst, doc[starts[k]:ends[k]]...)
+			}
+			return append(dst, '}'), nil
+		}
+	}
 	for _, c := range p.project {
 		col := &p.columns[c]
 		val, found, ok := topField(doc, col.name)

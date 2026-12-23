@@ -156,11 +156,16 @@ func (s *EvalScratch) SetArena(arena []byte) {
 	s.arena = arena
 }
 
+type intoEntry struct {
+	index  uint32
+	target IntoTargets
+}
+
 // CompiledFunc is an immutable, concurrency-safe compiled representation of a
 // PostgreSQL LANGUAGE sql or LANGUAGE plpgsql stored function.
 type CompiledFunc struct {
 	outputs         []procedureOutput
-	into            map[uint32]IntoTargets
+	into            []intoEntry
 	regions         []exceptionRegion
 	spec            FuncSpec
 	code            []inst
@@ -186,6 +191,25 @@ func (fn *CompiledFunc) Spec() FuncSpec {
 		copy(out.Params, fn.spec.Params)
 	}
 	return out
+}
+
+func (fn *CompiledFunc) lookupInto(index uint32) IntoTargets {
+	for i := range fn.into {
+		if fn.into[i].index == index {
+			return fn.into[i].target
+		}
+	}
+	return IntoTargets{}
+}
+
+func (fn *CompiledFunc) setInto(index uint32, target IntoTargets) {
+	for i := range fn.into {
+		if fn.into[i].index == index {
+			fn.into[i].target = target
+			return
+		}
+	}
+	fn.into = append(fn.into, intoEntry{index: index, target: target})
 }
 
 // NumInstructions returns the number of compiled bytecode instructions.
@@ -339,7 +363,7 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			s.stack = append(s.stack, TextValue(fn.constBytes[in.arg]))
 
 		case opRecordApply:
-			for _, f := range fn.into[in.arg].record.fields {
+			for _, f := range fn.lookupInto(in.arg).record.fields {
 				locals[f.slot] = locals[f.stage]
 				locals[f.stage] = Value{}
 			}
@@ -738,7 +762,7 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 		case opCursor:
 			var target IntoTargets
 			if in.aux != 0 {
-				target = fn.into[in.aux]
+				target = fn.lookupInto(in.aux)
 			}
 			found, err := s.execCursor(int(in.arg), target, locals)
 			if err != nil {

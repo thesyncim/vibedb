@@ -111,6 +111,7 @@ func (r *statementScalar) compileScalarSubquery(
 		childStmt, err = prepareTreeInContext(
 			s.text, sub, childLimit, s.cteCatalog(),
 			s.paramBase+sub.ParamBase, s.parameterTypeHints,
+			s.childPrepareMode(false, false),
 		)
 	}
 	if err != nil {

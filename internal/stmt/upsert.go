@@ -17,7 +17,8 @@ var ErrRowChangedTwice = errors.New("stmt: ON CONFLICT DO UPDATE command cannot 
 // updated row.
 type ConflictAction interface {
 	// Update appends to dst the key and then the document that replace old,
-	// and reports the key's length. excluded is the row that was proposed.
+	// and reports the key's length, or 0 without a key when the row keeps the
+	// one it has. excluded is the row that was proposed.
 	// ok is false when WHERE leaves old as it is.
 	Update(ctx context.Context, dst, old, excluded []byte) (row []byte, key int, ok bool, err error)
 }
@@ -44,6 +45,9 @@ type Upsert struct {
 	Arbiter string
 	// Action is nil for DO NOTHING.
 	Action ConflictAction
+	// Keeps says that no update by Action changes the arbiter's values. An
+	// update that returns no key keeps the primary key's anyway.
+	Keeps bool
 
 	since tableaccess.Mark
 
@@ -52,10 +56,13 @@ type Upsert struct {
 	to      *tableaccess.Changes
 	emit    func() error
 	propose func() error // u.take, bound once
+	wrote   bool         // u.emit has run in this statement
 
 	in, ready tableaccess.Changes
 	keys      [][]byte // the batch's rows
 	docs      [][]byte
+	oneKey    [1][]byte // avoids clearing keys/docs on single-row batches
+	oneDoc    [1][]byte
 	batch     lookup // every row of the batch
 	again     lookup // one row, after earlier rows were written
 	arena     []byte // updated rows
@@ -69,6 +76,7 @@ type lookup struct {
 	holders tableaccess.RowBatch // the found ones, in order
 	keys    [][]byte
 	touched []bool // this statement wrote holder i
+	checked bool   // touched was populated after the last write
 }
 
 func (l *lookup) reset() {
@@ -86,19 +94,21 @@ func (u *Upsert) Each(ctx context.Context, c *tableaccess.Changes, emit func() e
 	if u.propose == nil {
 		u.propose = u.take
 	}
-	u.ctx, u.to, u.emit = ctx, c, emit
-	u.in.Reset()
+	u.ctx, u.to, u.emit, u.wrote = ctx, c, emit, false
 	err := u.Rows.Each(ctx, &u.in, u.propose)
-	if err == nil {
+	if err == nil && u.in.Len() != 0 {
 		err = u.take()
 	}
-	u.ctx, u.to, u.emit = nil, nil, nil
+	u.ctx, u.to, u.emit, u.wrote = nil, nil, nil, false
 	u.in.Reset()
-	u.ready.Reset()
+	if u.Rules != nil {
+		u.ready.Reset()
+	}
 	u.batch.reset()
 	u.again.reset()
 	clear(u.keys)
 	clear(u.docs)
+	u.oneKey[0], u.oneDoc[0] = nil, nil
 	return err
 }
 
@@ -131,13 +141,20 @@ func (u *Upsert) decide(rows *tableaccess.Changes) error {
 	if n == 0 {
 		return nil
 	}
-	u.keys, u.docs = u.keys[:0], u.docs[:0]
-	for i := range n {
-		key, doc := rows.New(i)
-		u.keys, u.docs = append(u.keys, key), append(u.docs, doc)
-	}
-	if err := u.look(&u.batch, 0, n); err != nil {
-		return err
+	if n == 1 {
+		u.oneKey[0], u.oneDoc[0] = rows.New(0)
+		if err := u.look(&u.batch, u.oneKey[:], u.oneDoc[:]); err != nil {
+			return err
+		}
+	} else {
+		u.keys = slices.Grow(u.keys[:0], n)[:n]
+		u.docs = slices.Grow(u.docs[:0], n)[:n]
+		for i := range n {
+			u.keys[i], u.docs[i] = rows.New(i)
+		}
+		if err := u.look(&u.batch, u.keys, u.docs); err != nil {
+			return err
+		}
 	}
 	u.arena = u.arena[:0]
 	u.changed.reset()
@@ -164,31 +181,34 @@ func (u *Upsert) write() error {
 	if u.to.Len() == 0 {
 		return nil
 	}
+	u.wrote = true
 	return u.emit()
 }
 
-// look finds the rows that rows from to end of the batch conflict with.
-func (u *Upsert) look(l *lookup, from, end int) error {
-	l.found = slices.Grow(l.found[:0], end-from)[:end-from]
+// look finds the rows that keys and docs conflict with.
+func (u *Upsert) look(l *lookup, keys, docs [][]byte) error {
+	l.found = slices.Grow(l.found[:0], len(keys))[:len(keys)]
 	clear(l.found)
 	l.holders.Reset()
+	l.checked = false
 	holders := &l.holders
 	if u.Action == nil {
 		holders = nil
 	}
-	if err := u.Table.Holders(u.ctx, u.Arbiter, u.keys[from:end], u.docs[from:end], holders, l.found); err != nil {
+	if err := u.Table.Holders(u.ctx, u.Arbiter, keys, docs, holders, l.found); err != nil {
 		return err
 	}
 	held := l.holders.Len()
-	if held == 0 {
+	if held == 0 || !u.wrote {
 		return nil
 	}
-	l.keys = l.keys[:0]
+	l.keys = slices.Grow(l.keys[:0], held)[:held]
 	for i := range held {
-		l.keys = append(l.keys, l.holders.Key(i))
+		l.keys[i] = l.holders.Key(i)
 	}
 	l.touched = slices.Grow(l.touched[:0], held)[:held]
 	clear(l.touched)
+	l.checked = true
 	return u.Writer.Touched(u.ctx, u.since, l.keys, l.touched)
 }
 
@@ -198,6 +218,9 @@ func (u *Upsert) row(rows *tableaccess.Changes, i, at int) error {
 	var err error
 	key, doc := rows.New(i)
 	from, found := &u.batch, u.batch.found[i]
+	if found && u.Action == nil {
+		return nil // nothing this statement does frees a unique value
+	}
 	many := rows.Len() > 1
 	if many {
 		if u.tuples, err = u.Table.Tuples(u.tuples[:0], u.Arbiter, key, doc); err != nil {
@@ -207,7 +230,7 @@ func (u *Upsert) row(rows *tableaccess.Changes, i, at int) error {
 			if err := u.write(); err != nil {
 				return err
 			}
-			if err := u.look(&u.again, i, i+1); err != nil {
+			if err := u.look(&u.again, u.keys[i:i+1], u.docs[i:i+1]); err != nil {
 				return err
 			}
 			from, found, at = &u.again, u.again.found[0], 0
@@ -215,13 +238,15 @@ func (u *Upsert) row(rows *tableaccess.Changes, i, at int) error {
 	}
 	if !found {
 		u.to.Insert(key, doc)
-		u.changed.add(u.tuples)
+		if many {
+			u.changed.add(u.tuples)
+		}
 		return nil
 	}
 	if u.Action == nil {
 		return nil
 	}
-	if from.touched[at] {
+	if from.checked && from.touched[at] {
 		return ErrRowChangedTwice
 	}
 	oldKey, old := from.holders.Key(at), from.holders.Doc(at)
@@ -233,13 +258,18 @@ func (u *Upsert) row(rows *tableaccess.Changes, i, at int) error {
 	u.arena = row
 	mid := start + keyLen
 	key, doc = row[start:mid:mid], row[mid:len(row):len(row)]
+	if keyLen == 0 {
+		key = oldKey
+	}
 	u.to.Update(oldKey, old, key, doc)
 	if many {
-		if u.tuples, err = u.Table.Tuples(u.tuples[:0], u.Arbiter, oldKey, old); err != nil {
-			return err
-		}
-		if u.tuples, err = u.Table.Tuples(u.tuples, u.Arbiter, key, doc); err != nil {
-			return err
+		// The proposed and the old row share the arbiter's value, so u.tuples
+		// already has the old one. A row that keeps its key keeps the primary
+		// key's value too.
+		if u.Arbiter == "" && keyLen != 0 || u.Arbiter != "" && !u.Keeps {
+			if u.tuples, err = u.Table.Tuples(u.tuples, u.Arbiter, key, doc); err != nil {
+				return err
+			}
 		}
 		u.changed.add(u.tuples)
 	}
@@ -249,18 +279,28 @@ func (u *Upsert) row(rows *tableaccess.Changes, i, at int) error {
 // Release drops scratch that grew past maxBytes, for an Upsert its owner
 // pools, and everything the last statement gave it.
 func (u *Upsert) Release(maxBytes int) {
-	if cap(u.arena)+24*(cap(u.keys)+cap(u.docs))+8*cap(u.changed.slots)+u.batch.bytes()+u.again.bytes() > maxBytes {
+	slotBytes := 0
+	if !u.changed.isInline() {
+		slotBytes = 8 * cap(u.changed.slots)
+	}
+	if cap(u.arena)+24*(cap(u.keys)+cap(u.docs))+slotBytes+u.batch.bytes()+u.again.bytes() > maxBytes {
 		*u = Upsert{}
 		return
 	}
 	u.Rows, u.Rules, u.Table, u.Writer, u.Action = nil, nil, nil, nil, nil
 }
 
-// hashSet is an open-addressed set of hashes, half full at most. Zero is no
-// member.
+// hashSet is a pointer-free (noscan) open-addressed set of hashes, half full
+// at most. Zero is no member. Up to 8 entries fit in the inline slab with zero
+// heap allocations.
 type hashSet struct {
-	slots []uint64
-	n     int
+	inline [16]uint64
+	slots  []uint64
+	n      int
+}
+
+func (s *hashSet) isInline() bool {
+	return len(s.slots) == 0 || &s.slots[0] == &s.inline[0]
 }
 
 func (s *hashSet) reset() {
@@ -295,10 +335,17 @@ func (s *hashSet) slot(h uint64) uint64 {
 func (s *hashSet) add(hashes []uint64) {
 	if need := 2 * (s.n + len(hashes)); need > len(s.slots) && len(hashes) != 0 {
 		old := s.slots
-		s.slots = make([]uint64, max(16, 1<<bits.Len(uint(need))))
-		for _, h := range old {
-			if h != 0 {
-				s.slots[s.slot(h)] = h
+		if need <= len(s.inline) {
+			s.slots = s.inline[:]
+		} else {
+			size := 1 << bits.Len(uint(need-1))
+			s.slots = make([]uint64, size)
+		}
+		if len(old) != 0 && &old[0] != &s.slots[0] {
+			for _, h := range old {
+				if h != 0 {
+					s.slots[s.slot(h)] = h
+				}
 			}
 		}
 	}

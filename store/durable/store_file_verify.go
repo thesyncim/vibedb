@@ -2,11 +2,12 @@ package durable
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
 	"os"
-	"sort"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -1012,8 +1013,8 @@ func (w *verifyWalker) checkDocumentCount() {
 // physical bytes. After sorting by offset, an overlap between any two extents
 // implies an overlap between an adjacent pair, so the adjacent scan is complete.
 func (w *verifyWalker) checkReachableOverlap() {
-	sort.Slice(w.reachable, func(i, j int) bool {
-		return w.reachable[i].offset < w.reachable[j].offset
+	slices.SortFunc(w.reachable, func(a, b reachExtent) int {
+		return cmp.Compare(a.offset, b.offset)
 	})
 	for i := 1; i < len(w.reachable); i++ {
 		prev := w.reachable[i-1]
@@ -1065,10 +1066,10 @@ func (w *verifyWalker) walkFreeSet(inlineFree *storeio.InlineFreeDelta) {
 	}
 	w.report.FreeExtents = len(extents)
 
-	free := make([]storeio.FreeExtent, len(extents))
-	copy(free, extents)
-	sort.Slice(free, func(i, j int) bool { return free[i].Offset < free[j].Offset })
-	w.free, w.freeReplayed = free, true
+	slices.SortFunc(extents, func(a, b storeio.FreeExtent) int {
+		return cmp.Compare(a.Offset, b.Offset)
+	})
+	w.free, w.freeReplayed = extents, true
 	for _, ref := range pages.Index {
 		w.freePages = append(w.freePages, storeio.FreeExtent{Offset: ref.Offset, Length: uint64(ref.Length)})
 	}
@@ -1080,7 +1081,7 @@ func (w *verifyWalker) walkFreeSet(inlineFree *storeio.InlineFreeDelta) {
 	}
 	// w.reachable is already offset-sorted by checkReachableOverlap.
 	at := 0
-	for _, e := range free {
+	for _, e := range extents {
 		for at < len(w.reachable) &&
 			w.reachable[at].offset+w.reachable[at].length <= e.Offset {
 			at++
@@ -1318,8 +1319,8 @@ func Salvage(src, out *os.File, options Options) (SalvageReport, error) {
 			})
 		}
 	}
-	sort.Slice(records, func(i, j int) bool {
-		return bytes.Compare(records[i].key, records[j].key) < 0
+	slices.SortFunc(records, func(a, b salvagedRecord) int {
+		return bytes.Compare(a.key, b.key)
 	})
 
 	builder, err := store.NewBuilder(store.Options{})
@@ -1387,11 +1388,11 @@ func salvageColumnarLeaves(
 
 	// Apply surviving columnar leaves in ascending (generation, offset) order so
 	// last-write-wins overwrites older generations on duplicate keys.
-	sort.Slice(columnarHits, func(i, j int) bool {
-		if columnarHits[i].generation != columnarHits[j].generation {
-			return columnarHits[i].generation < columnarHits[j].generation
+	slices.SortFunc(columnarHits, func(a, b salvageLeafHit) int {
+		if c := cmp.Compare(a.generation, b.generation); c != 0 {
+			return c
 		}
-		return columnarHits[i].offset < columnarHits[j].offset
+		return cmp.Compare(a.offset, b.offset)
 	})
 
 	salvageOpts := options

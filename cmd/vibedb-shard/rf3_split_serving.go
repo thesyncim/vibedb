@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
@@ -505,12 +506,13 @@ func loadRF3SplitChildNodeWALKey(registry rf3ManifestSplitChildRegistry, owner *
 }
 
 type rf3AdmittedExecutor struct {
-	mu       sync.Mutex
-	executor splitcontroller.ShardActionExecutor
-	activate func() error
-	abort    func() error
-	active   bool
-	aborted  bool
+	mu         sync.Mutex
+	executor   splitcontroller.ShardActionExecutor
+	activate   func() error
+	abort      func() error
+	active     bool
+	aborted    bool
+	activeFlag atomic.Bool
 }
 
 func newRF3AdmittedExecutor(
@@ -532,6 +534,7 @@ func (executor *rf3AdmittedExecutor) ActivateAdmittedShardExecutor() error {
 		return err
 	}
 	executor.active = true
+	executor.activeFlag.Store(true)
 	return nil
 }
 
@@ -542,6 +545,7 @@ func (executor *rf3AdmittedExecutor) AbortAdmittedShardExecutor() error {
 		return nil
 	}
 	executor.aborted = true
+	executor.activeFlag.Store(false)
 	return executor.abort()
 }
 
@@ -549,10 +553,7 @@ func (executor *rf3AdmittedExecutor) ExecuteSplitAction(
 	ctx context.Context, plan *splitcontroller.Plan, observed splitcontroller.Observation,
 	action splitcontroller.Action,
 ) error {
-	executor.mu.Lock()
-	active := executor.active && !executor.aborted
-	executor.mu.Unlock()
-	if !active {
+	if !executor.activeFlag.Load() {
 		return splitcontroller.ErrRemoteExecution
 	}
 	return executor.executor.ExecuteSplitAction(ctx, plan, observed, action)
@@ -562,11 +563,11 @@ func (executor *rf3AdmittedExecutor) ExecuteAuthorizedSplitAction(
 	ctx context.Context, plan *splitcontroller.Plan, observed splitcontroller.Observation,
 	action splitcontroller.Action,
 ) error {
-	executor.mu.Lock()
-	active := executor.active && !executor.aborted
+	if !executor.activeFlag.Load() {
+		return splitcontroller.ErrRemoteExecution
+	}
 	delegate, ok := executor.executor.(splitcontroller.AuthorizedShardActionExecutor)
-	executor.mu.Unlock()
-	if !active || !ok {
+	if !ok {
 		return splitcontroller.ErrRemoteExecution
 	}
 	return delegate.ExecuteAuthorizedSplitAction(ctx, plan, observed, action)

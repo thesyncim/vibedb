@@ -17,6 +17,22 @@ const defaultReadConcurrency = 4
 
 const pageCacheEvictionScanZones = 64
 
+// pageCacheShards isolates hot-path pin announcements and hit accounting onto
+// separate 128-byte cache lines so concurrent readers hitting the same page
+// (e.g., a B-tree root) perform zero atomic RMWs and zero dirty writes on the
+// shared pageCacheFrame.
+const pageCacheShards = 64
+
+type pageCachePinSlot struct {
+	frame atomic.Uint32 // 0 = empty, frameIndex+1 = pinned
+	hits  atomic.Uint64 // sole-writer per-token hit total (summed exactly in Stats)
+	_     [112]byte
+}
+
+type pageCachePinToken struct {
+	slot uint8
+}
+
 var (
 	// ErrPageCacheClosed reports use after Close has started.
 	ErrPageCacheClosed = errors.New("vibedb: Store page cache is closed")
@@ -335,6 +351,52 @@ type PageCache struct {
 	prefetchDropped  uint64
 	asyncReadBatches uint64
 	largestReadBatch uint32
+
+	nextPinSlot atomic.Uint32
+	shardPool   sync.Pool
+	pinSlots    [pageCacheShards]pageCachePinSlot
+}
+
+func (c *PageCache) getPinToken() *pageCachePinToken {
+	if tok, ok := c.shardPool.Get().(*pageCachePinToken); ok && tok != nil {
+		return tok
+	}
+	return &pageCachePinToken{slot: uint8(c.nextPinSlot.Add(1) & (pageCacheShards - 1))}
+}
+
+func (c *PageCache) putPinToken(tok *pageCachePinToken) {
+	if tok != nil {
+		c.shardPool.Put(tok)
+	}
+}
+
+func (c *PageCache) slotPinCount(index int) uint32 {
+	target := uint32(index + 1)
+	var n uint32
+	for i := range c.pinSlots {
+		if c.pinSlots[i].frame.Load() == target {
+			n++
+		}
+	}
+	return n
+}
+
+func (c *PageCache) hasSlotPin(index int) bool {
+	target := uint32(index + 1)
+	for i := range c.pinSlots {
+		if c.pinSlots[i].frame.Load() == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *PageCache) framePinCount(index int, frame *pageCacheFrame) uint32 {
+	return frame.pins.Load() + c.slotPinCount(index)
+}
+
+func (c *PageCache) framePinned(index int, frame *pageCacheFrame) bool {
+	return frame.pins.Load() != 0 || c.hasSlotPin(index)
 }
 
 // NewPageCache creates a bounded read cache over file. The file remains
@@ -409,6 +471,9 @@ type PageLease struct {
 	// Release refuses to complete against a recycled frame, which keeps a
 	// double release from corrupting a new incarnation's pin count.
 	epoch uint64
+	// pinToken is non-nil when this lease holds a sharded zero-contention
+	// pinSlots entry instead of incrementing frame.pins.
+	pinToken *pageCachePinToken
 }
 
 // Header returns the immutable identity of the leased page.
@@ -447,7 +512,9 @@ func (l *PageLease) Release() {
 		return
 	}
 	cache := l.cache
-	cache.release(l.frame, l.key, l.epoch)
+	tok := l.pinToken
+	l.pinToken = nil
+	cache.releaseWithToken(l.frame, l.key, l.epoch, tok)
 	l.cache = nil
 	l.page = nil
 	l.payloadLength = 0
@@ -468,6 +535,24 @@ func (l *PageLease) Close() error {
 // contains no clean, unpinned contiguous span; it never grows the resident set.
 func (c *PageCache) Acquire(ref PageRef) (PageLease, error) {
 	return c.load(ref, true, false)
+}
+
+// ReadInto copies one validated page payload into dst using the cache's
+// sharded zero-contention pin path with zero heap allocations.
+func (c *PageCache) ReadInto(ref PageRef, dst []byte) (PageHeader, int, error) {
+	lease, err := c.Acquire(ref)
+	if err != nil {
+		return PageHeader{}, 0, err
+	}
+	payload := lease.Payload()
+	if len(payload) > len(dst) {
+		lease.Release()
+		return PageHeader{}, 0, ErrPageCacheReference
+	}
+	n := copy(dst, payload)
+	hdr := lease.Header()
+	lease.Release()
+	return hdr, n, nil
 }
 
 // acquireFrameHinted is the narrow resident-router entry point. The hint never
@@ -542,9 +627,9 @@ func (c *PageCache) Invalidate(ref PageRef) bool {
 	defer frame.lock.Unlock()
 	// Drain transients so a busy report implies a genuine holder (which the
 	// caller can retry against), not an aborting announcement.
-	drainFramePins(frame)
+	c.drainFramePins(index, frame)
 	if frame.state.Load() == uint32(pageCacheLoading) || frame.dirty != 0 ||
-		frame.pins.Load() != 0 || frame.flags.Load()&pageCacheFrameWritePinned != 0 {
+		c.framePinned(index, frame) || frame.flags.Load()&pageCacheFrameWritePinned != 0 {
 		return false
 	}
 	// A transient fast pin can still be validating (it aborts lock-free);
@@ -655,7 +740,7 @@ func (c *PageCache) dirtyReservationRefusal(length uint32, generation uint64) er
 				if frame.dirty == UnfencedDirtyGeneration {
 					buffered += reserved
 				}
-			case frame.pins.Load() != 0 ||
+			case c.framePinned(index, frame) ||
 				frame.flags.Load()&pageCacheFrameWritePinned != 0:
 				leased += reserved
 			}
@@ -743,8 +828,8 @@ func (c *PageCache) releaseFrameWrite(write Write, generation uint64) {
 		available = true
 		// Drain transients first: skipping the reset on an aborting
 		// announcement strands the doomed frame with no retry source.
-		drainFramePins(frame)
-		if frame.pins.Load() == 0 && frame.flags.Load()&pageCacheFrameDoomed != 0 {
+		c.drainFramePins(index, frame)
+		if !c.framePinned(index, frame) && frame.flags.Load()&pageCacheFrameDoomed != 0 {
 			c.resetExtentLocked(index)
 		}
 	}
@@ -962,11 +1047,11 @@ func (c *PageCache) MarkUnreachable(refs []PageRef) {
 		}
 		// Same transient discipline as releaseDoomed: dooming on an
 		// un-drained count strands the frame when the transient aborts.
-		drainFramePins(frame)
+		c.drainFramePins(index, frame)
 		if frame.flags.Load()&pageCacheFrameWritePinned != 0 {
 			frame.flags.Or(pageCacheFrameDoomed)
 			frame.referenced.Store(false)
-		} else if frame.pins.Load() == 0 && c.resetExtentLocked(index) {
+		} else if !c.framePinned(index, frame) && c.resetExtentLocked(index) {
 			released = true
 		} else {
 			if frame.dirty != 0 {
@@ -983,7 +1068,7 @@ func (c *PageCache) MarkUnreachable(refs []PageRef) {
 			// stranding the frame for a release that already returned.
 			// A racing repin just fails the recheck inside and retries on
 			// its own release, exactly like the historical busy path.
-			if frame.pins.Load() == 0 && c.resetExtentLocked(index) {
+			if !c.framePinned(index, frame) && c.resetExtentLocked(index) {
 				released = true
 			}
 		}
@@ -1013,8 +1098,8 @@ func (c *PageCache) DiscardDirty(generation uint64) error {
 		frame.lock.Lock()
 		// Absorb transient lock-free validations before reporting pinned:
 		// they always abort and balance within nanoseconds.
-		drainFramePins(frame)
-		pinned := frame.pins.Load() != 0
+		c.drainFramePins(index, frame)
+		pinned := c.framePinned(index, frame)
 		frame.lock.Unlock()
 		if pinned {
 			return ErrPageCachePinned
@@ -1379,7 +1464,7 @@ func (c *PageCache) scoreWindowLocked(start, span int) (pageCacheWindowScore, bo
 		case pageCacheReady:
 			frame.lock.Lock()
 			if frame.state.Load() != uint32(pageCacheReady) || frame.dirty != 0 ||
-				frame.pins.Load() != 0 ||
+				c.framePinned(index, frame) ||
 				frame.flags.Load()&pageCacheFrameWritePinned != 0 {
 				frame.lock.Unlock()
 				return pageCacheWindowScore{}, false
@@ -1470,7 +1555,7 @@ func (c *PageCache) prepareEvictWindowLocked(start, span int) (count int, ok boo
 		frame := c.frameAt(index)
 		extentSpan := int(frame.reservationSpan)
 		if frame.state.Load() != uint32(pageCacheReady) || frame.dirty != 0 ||
-			frame.pins.Load() != 0 ||
+			c.framePinned(index, frame) ||
 			frame.flags.Load()&pageCacheFrameWritePinned != 0 ||
 			index < start || extentSpan > end-index {
 			for locked := count - 1; locked >= 0; locked-- {
@@ -1527,7 +1612,7 @@ func (c *PageCache) reserveClockLocked(span int) (int, bool) {
 		}
 		frame.lock.Lock()
 		if frame.state.Load() != uint32(pageCacheReady) || frame.dirty != 0 ||
-			frame.pins.Load() != 0 ||
+			c.framePinned(index, frame) ||
 			frame.flags.Load()&pageCacheFrameWritePinned != 0 {
 			frame.lock.Unlock()
 			continue
@@ -1620,7 +1705,7 @@ func (c *PageCache) beginExtentLocked(index, reservedSpan int, key pageCacheKey,
 	// already aborted can be here: slow pins refuse non-ready frames without
 	// counting, writers require ready, and the frame is unpublished, so the
 	// spin absorbs nanoseconds and always terminates (aborts take no locks).
-	for !drainFramePins(frame) {
+	for !c.drainFramePins(index, frame) {
 	}
 	storeFrameKey(frame, key)
 	frame.dirty = 0
@@ -1659,7 +1744,7 @@ func (c *PageCache) resetExtentLocked(index int) bool {
 	previous := frame.state.Load()
 	frame.state.Store(pageCacheExclusive)
 	frame.epoch.Add(1)
-	if !drainFramePins(frame) || frame.pins.Load() != 0 {
+	if !c.drainFramePins(index, frame) || c.framePinned(index, frame) {
 		frame.state.Store(previous)
 		return false
 	}
@@ -1749,17 +1834,17 @@ const pinDrainSpins = 1 << 12
 // lock to release (the slow path) cannot drain while a destroyer holds that
 // lock; the bounded spin then times out and the caller defers. Returns false
 // on timeout.
-func drainFramePins(frame *pageCacheFrame) bool {
-	return drainFramePinsTo(frame, 0)
+func (c *PageCache) drainFramePins(index int, frame *pageCacheFrame) bool {
+	return c.drainFramePinsTo(index, frame, 0)
 }
 
-func drainFramePinsTo(frame *pageCacheFrame, target uint32) bool {
+func (c *PageCache) drainFramePinsTo(index int, frame *pageCacheFrame, target uint32) bool {
 	for spin := 0; spin < pinDrainSpins; spin++ {
-		if frame.pins.Load() <= target {
+		if c.framePinCount(index, frame) <= target {
 			return true
 		}
 	}
-	return frame.pins.Load() <= target
+	return c.framePinCount(index, frame) <= target
 }
 
 // loadKey requires the cache or frame lock while the identity is stable.
@@ -1817,34 +1902,44 @@ func (c *PageCache) tryPinFrameReady(
 	if c.closing.Load() {
 		return false
 	}
-	if frame.pins.Add(1) == 0 {
-		// Wrapped past saturation: undo and let the slow path report it.
-		frame.pins.Add(^uint32(0))
-		return false
+	tok := c.getPinToken()
+	slot := &c.pinSlots[tok.slot]
+	usedSlot := slot.frame.CompareAndSwap(0, uint32(index+1))
+	if !usedSlot {
+		c.putPinToken(tok)
+		tok = nil
+		if frame.pins.Add(1) == 0 {
+			// Wrapped past saturation: undo and let the slow path report it.
+			frame.pins.Add(^uint32(0))
+			return false
+		}
 	}
 	if c.closing.Load() || frame.epoch.Load() != epoch ||
 		frame.state.Load() != uint32(pageCacheReady) || !matchFrameKey(frame, &key) {
-		if frame.pins.Add(^uint32(0)) == 0 &&
+		if usedSlot {
+			slot.frame.Store(0)
+			c.putPinToken(tok)
+			if !c.framePinned(index, frame) && frame.flags.Load()&pageCacheFrameDoomed != 0 {
+				c.releaseDoomedAny(index)
+			}
+		} else if frame.pins.Add(^uint32(0)) == 0 &&
 			frame.flags.Load()&pageCacheFrameDoomed != 0 {
 			c.releaseDoomedAny(index)
 		}
 		return false
 	}
-	// Pinned and stable. The install path publishes payloadLength and page
-	// bytes before the state store that admitted us (release/acquire pair),
-	// and resets cannot proceed while counted, so plain reads below are
-	// ordered and never overlap a mutation.
-	//
-	// Accounting is single-RMW per hit: a CAS retry loop here is a
-	// contention storm under parallel acquires (the profile showed it at
-	// ~70% of CPU). The conditional store keeps the line shared when the
-	// clock bit is already set; the wrapping add folds exactly into the
-	// lifetime base once per 4G hits, matching the slow path's saturation
-	// fold without ever retrying.
+	// Pinned and stable. On the sharded slot path, zero atomic RMWs and zero
+	// dirty writes touch pageCacheFrame once its clock bit is set: all 16+
+	// cores read the shared frame from L1 while updating only their own
+	// 128-byte-isolated pinSlot.
 	if !frame.referenced.Load() {
 		frame.referenced.Store(true)
 	}
-	if hits := frame.hits.Add(1); hits == 0 {
+	if usedSlot {
+		// tok exclusively owns slot, so a plain atomic Store avoids a costly
+		// LOCK XADD / LDADDAL RMW while remaining exact and -race clean.
+		slot.hits.Store(slot.hits.Load() + 1)
+	} else if hits := frame.hits.Add(1); hits == 0 {
 		c.cacheHitsBase.Add(1 << 32)
 	}
 	if flags := frame.flags.Load(); flags&pageCacheFramePrefetched != 0 {
@@ -1854,7 +1949,7 @@ func (c *PageCache) tryPinFrameReady(
 	}
 	*lease = PageLease{cache: c, frame: index, key: key,
 		payloadLength: frame.payloadLength, page: c.extentBytes(index, key.length),
-		epoch: epoch}
+		epoch: epoch, pinToken: tok}
 	return true
 }
 
@@ -1993,6 +2088,30 @@ func (c *PageCache) validateRef(ref PageRef) (pageCacheKey, error) {
 	}, nil
 }
 
+func (c *PageCache) releaseWithToken(index int, key pageCacheKey, epoch uint64, tok *pageCachePinToken) {
+	if index < 0 || index >= c.frameCount {
+		c.putPinToken(tok)
+		return
+	}
+	frame := c.residentFrame(index)
+	if frame == nil {
+		c.putPinToken(tok)
+		return
+	}
+	if tok != nil {
+		c.pinSlots[tok.slot].frame.Store(0)
+		c.putPinToken(tok)
+		if frame.flags.Load()&pageCacheFrameDoomed == 0 {
+			return
+		}
+		if !c.framePinned(index, frame) {
+			c.releaseDoomed(index, key)
+		}
+		return
+	}
+	c.release(index, key, epoch)
+}
+
 func (c *PageCache) release(index int, key pageCacheKey, epoch uint64) {
 	if index < 0 || index >= c.frameCount {
 		return
@@ -2031,8 +2150,8 @@ func (c *PageCache) release(index int, key pageCacheKey, epoch uint64) {
 		// Drain racing transients before the doom decision: deciding on an
 		// un-drained count strands a doomed frame when the transient aborts
 		// instead of releasing.
-		drainFramePins(frame)
-		releaseDoomed = frame.pins.Load() == 0 && frame.flags.Load()&pageCacheFrameDoomed != 0
+		c.drainFramePins(index, frame)
+		releaseDoomed = !c.framePinned(index, frame) && frame.flags.Load()&pageCacheFrameDoomed != 0
 	}
 	frame.lock.Unlock()
 	if releaseDoomed {
@@ -2054,9 +2173,9 @@ func (c *PageCache) releaseDoomed(index int, key pageCacheKey) {
 	// reset is only sound when pins imply a genuine holder, because only a
 	// genuine holder's release retries. Transients abort without retrying,
 	// so deciding on an un-drained count strands doomed frames.
-	drainFramePins(frame)
+	c.drainFramePins(index, frame)
 	if frame.state.Load() == uint32(pageCacheReady) && frame.loadKey() == key &&
-		frame.pins.Load() == 0 &&
+		!c.framePinned(index, frame) &&
 		frame.flags.Load()&pageCacheFrameWritePinned == 0 &&
 		frame.flags.Load()&pageCacheFrameDoomed != 0 {
 		// A racing reader can validate between the recheck and the reset;
@@ -2079,9 +2198,9 @@ func (c *PageCache) releaseDoomedAny(index int) {
 	c.mu.Lock()
 	frame := c.frameAt(index)
 	frame.lock.Lock()
-	drainFramePins(frame)
+	c.drainFramePins(index, frame)
 	if frame.state.Load() == uint32(pageCacheReady) &&
-		frame.pins.Load() == 0 &&
+		!c.framePinned(index, frame) &&
 		frame.flags.Load()&pageCacheFrameWritePinned == 0 &&
 		frame.flags.Load()&pageCacheFrameDoomed != 0 {
 		if c.resetExtentLocked(index) {
@@ -2382,6 +2501,9 @@ func (c *PageCache) ReadBackend() Backend {
 func (c *PageCache) Stats() PageCacheStats {
 	c.mu.Lock()
 	hits := c.cacheHitsBase.Load()
+	for i := range c.pinSlots {
+		hits += c.pinSlots[i].hits.Load()
+	}
 	stats := PageCacheStats{
 		CapacityBytes:    uint64(c.frameCount) * uint64(c.options.PageSize),
 		FrameSize:        uint32(c.options.MaxPageSize),
@@ -2428,10 +2550,10 @@ func (c *PageCache) Stats() PageCacheStats {
 			stats.ResidentBytes += uint64(frame.length())
 			stats.ReservedBytes += uint64(frame.reservationSpan) * uint64(c.options.PageSize)
 		}
-		if frame.pins.Load() != 0 {
+		if pins := c.framePinCount(i, frame); pins != 0 {
 			stats.PinnedPages++
 			stats.PinnedFrames++
-			stats.Pins += uint64(frame.pins.Load())
+			stats.Pins += uint64(pins)
 		}
 		hits += uint64(frame.hits.Load())
 		frame.lock.Unlock()
@@ -2490,7 +2612,7 @@ func (c *PageCache) reclaimCleanLocked(targetBytes int64) int64 {
 				span := max(int(frame.reservationSpan), 1)
 				if frame.state.Load() == uint32(pageCacheReady) &&
 					frame.dirty == 0 &&
-					frame.pins.Load() == 0 &&
+					!c.framePinned(index, frame) &&
 					frame.flags.Load()&pageCacheFrameWritePinned == 0 &&
 					(evictReferenced || !frame.referenced.Load()) {
 					if c.resetExtentLocked(index) {
@@ -2682,8 +2804,8 @@ func (c *PageCache) Close() error {
 		frame.lock.Lock()
 		// Absorb transient lock-free validations before reporting pinned:
 		// they always abort and balance within nanoseconds.
-		drainFramePins(frame)
-		pinned := frame.pins.Load() != 0
+		c.drainFramePins(i, frame)
+		pinned := c.framePinned(i, frame)
 		frame.lock.Unlock()
 		if pinned {
 			c.mu.Unlock()

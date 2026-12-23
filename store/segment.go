@@ -535,7 +535,7 @@ func (s *Segment) ensureShapeCache() *ShapeCache {
 func (s *Segment) sealIngest() {
 	s.scratch = nil
 	if s.valueDict != nil {
-		s.valueDict.seen = nil
+		s.valueDict.seen = valueSeenSet{}
 	}
 	// The conformance cache compiled shapes for the ingest this seal closes.
 	// Rebuilds re-seed from the surviving rows' Rec pointers and reads never
@@ -644,7 +644,7 @@ func (s *Segment) Reset() {
 		clear(s.valueDict.refs)
 		s.valueDict.refs = s.valueDict.refs[:0]
 		s.valueDict.splices = s.valueDict.splices[:0]
-		clear(s.valueDict.seen)
+		s.valueDict.seen.reset()
 	}
 	// scratch and shapes deliberately survive. scratch is the spill build buffer,
 	// whose contents are always copied into a document's own tape and never

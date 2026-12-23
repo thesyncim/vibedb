@@ -155,11 +155,27 @@ func (c *Config) validate() error {
 	return nil
 }
 
+type peerSlot struct {
+	id uint64
+	pr *tracker.Progress
+}
+
 type raft struct {
 	beats                [2]*heartbeat
 	beatTick, quorumTick *pb.Message
+	selfAckSlots         [4]msgSlab
+	syncMsgSlots         [8]msgSlab
+	syncMsgBusy          uint8
 	recycle              bool
 	id                   uint64
+
+	// Inline RF3 / small-cluster caches populated in switchToConfig.
+	// fastPeerCount > 0 when non-joint and total peers <= 3 (sorted by id).
+	// fastVoterCount > 0 when non-joint and voters <= 3.
+	fastPeers      [3]peerSlot
+	fastPeerCount  uint8
+	fastVoters     [3]peerSlot
+	fastVoterCount uint8
 
 	Term uint64
 	Vote uint64
@@ -319,12 +335,64 @@ func (r *raft) hasLeader() bool { return r.lead != None }
 
 func (r *raft) softState() SoftState { return SoftState{Lead: r.lead, RaftState: r.state} }
 
-func (r *raft) hardState() *pb.HardState {
-	return &pb.HardState{
-		Term:   new(r.Term),
-		Vote:   new(r.Vote),
-		Commit: new(r.raftLog.committed),
+func (r *raft) lookupProgress(id uint64) *tracker.Progress {
+	if r.fastPeerCount != 0 {
+		if r.fastPeers[0].id == id {
+			return r.fastPeers[0].pr
+		}
+		if r.fastPeerCount > 1 && r.fastPeers[1].id == id {
+			return r.fastPeers[1].pr
+		}
+		if r.fastPeerCount > 2 && r.fastPeers[2].id == id {
+			return r.fastPeers[2].pr
+		}
+		return nil
 	}
+	return r.trk.Progress[id]
+}
+
+func (r *raft) refreshFastPeers() {
+	r.fastPeerCount = 0
+	r.fastVoterCount = 0
+	if len(r.trk.Config.Voters[1]) != 0 {
+		return
+	}
+	nPeers := len(r.trk.Progress)
+	if nPeers > 0 && nPeers <= 3 {
+		var n uint8
+		r.trk.Visit(func(id uint64, pr *tracker.Progress) {
+			r.fastPeers[n] = peerSlot{id: id, pr: pr}
+			n++
+		})
+		r.fastPeerCount = n
+	}
+	nVoters := len(r.trk.Config.Voters[0])
+	if nVoters > 0 && nVoters <= 3 {
+		var nv uint8
+		for id := range r.trk.Config.Voters[0] {
+			pr := r.trk.Progress[id]
+			if pr == nil {
+				r.fastVoterCount = 0
+				return
+			}
+			r.fastVoters[nv] = peerSlot{id: id, pr: pr}
+			nv++
+		}
+		r.fastVoterCount = nv
+	}
+}
+
+func (r *raft) hardState() *pb.HardState {
+	s := new(hardStateSlab)
+	s.term = r.Term
+	s.vote = r.Vote
+	s.commit = r.raftLog.committed
+	s.hs = pb.HardState{
+		Term:   &s.term,
+		Vote:   &s.vote,
+		Commit: &s.commit,
+	}
+	return &s.hs
 }
 
 // send schedules persisting state to a stable storage and AFTER that
@@ -434,7 +502,7 @@ func (r *raft) sendAppend(to uint64) {
 // struct contains all the state necessary for deciding whether to send a
 // message.
 func (r *raft) maybeSendAppend(to uint64, sendIfEmpty bool) bool {
-	pr := r.trk.Progress[to]
+	pr := r.lookupProgress(to)
 	if pr.IsPaused() {
 		return false
 	}
@@ -466,14 +534,28 @@ func (r *raft) maybeSendAppend(to uint64, sendIfEmpty bool) bool {
 	}
 
 	// Send the actual MsgApp otherwise, and update the progress accordingly.
-	r.send(&pb.Message{
-		To:      new(to),
-		Type:    pb.MsgApp.Enum(),
-		Index:   new(prevIndex),
-		LogTerm: new(prevTerm),
+	s := r.allocSyncMsgSlab()
+	s.from = r.id
+	s.to = to
+	s.term = r.Term
+	s.index = prevIndex
+	s.logTerm = prevTerm
+	s.commit = r.raftLog.committed
+	s.msg = pb.Message{
+		From:    &s.from,
+		To:      &s.to,
+		Term:    &s.term,
+		Type:    &ptrMsgApp,
+		Index:   &s.index,
+		LogTerm: &s.logTerm,
 		Entries: ents,
-		Commit:  new(r.raftLog.committed),
-	})
+		Commit:  &s.commit,
+	}
+	if to == r.id {
+		r.logger.Panicf("message to self")
+	}
+	r.msgs = append(r.msgs, &s.msg)
+	traceSendMessage(r, &s.msg)
 	pr.SentEntries(len(ents), uint64(payloadsSize(ents)))
 	pr.SentCommit(r.raftLog.committed)
 	return true
@@ -510,7 +592,7 @@ func (r *raft) maybeSendSnapshot(to uint64, pr *tracker.Progress) bool {
 
 // sendHeartbeat sends a heartbeat RPC to the given peer.
 func (r *raft) sendHeartbeat(to uint64, ctx []byte) {
-	pr := r.trk.Progress[to]
+	pr := r.lookupProgress(to)
 	// Attach the commit as min(to.matched, r.committed).
 	// When the leader sends out heartbeat message,
 	// the receiver(follower) might not be matched with the leader
@@ -525,6 +607,14 @@ func (r *raft) sendHeartbeat(to uint64, ctx []byte) {
 // bcastAppend sends RPC, with entries to all peers that are not up-to-date
 // according to the progress recorded in r.trk.
 func (r *raft) bcastAppend() {
+	if r.fastPeerCount != 0 {
+		for i := range r.fastPeerCount {
+			if id := r.fastPeers[i].id; id != r.id {
+				r.sendAppend(id)
+			}
+		}
+		return
+	}
 	r.trk.Visit(func(id uint64, _ *tracker.Progress) {
 		if id == r.id {
 			return
@@ -539,6 +629,14 @@ func (r *raft) bcastHeartbeat() {
 }
 
 func (r *raft) bcastHeartbeatWithCtx(ctx []byte) {
+	if r.fastPeerCount != 0 {
+		for i := range r.fastPeerCount {
+			if id := r.fastPeers[i].id; id != r.id {
+				r.sendHeartbeat(id, ctx)
+			}
+		}
+		return
+	}
 	r.trk.Visit(func(id uint64, _ *tracker.Progress) {
 		if id == r.id {
 			return
@@ -585,10 +683,33 @@ func (r *raft) appliedSnap(snap *pb.Snapshot) {
 // maybeCommit attempts to advance the commit index. Returns true if the commit
 // index changed (in which case the caller should call r.bcastAppend). This can
 // only be called in StateLeader.
+func (r *raft) quorumCommitted() uint64 {
+	switch r.fastVoterCount {
+	case 3:
+		a, b, c := r.fastVoters[0].pr.Match, r.fastVoters[1].pr.Match, r.fastVoters[2].pr.Match
+		if a > b {
+			a, b = b, a
+		}
+		if b > c {
+			b = c
+		}
+		if a > b {
+			return a
+		}
+		return b
+	case 1:
+		return r.fastVoters[0].pr.Match
+	case 2:
+		return min(r.fastVoters[0].pr.Match, r.fastVoters[1].pr.Match)
+	default:
+		return r.trk.Committed()
+	}
+}
+
 func (r *raft) maybeCommit() bool {
 	defer traceCommit(r)
 
-	return r.raftLog.maybeCommit(entryID{term: r.Term, index: r.trk.Committed()})
+	return r.raftLog.maybeCommit(entryID{term: r.Term, index: r.quorumCommitted()})
 }
 
 func (r *raft) reset(term uint64) {
@@ -622,11 +743,58 @@ func (r *raft) reset(term uint64) {
 	r.readOnly = newReadOnly(r.readOnly.option)
 }
 
+func (r *raft) appendSelfAck(li uint64) {
+	var s *msgSlab
+	if !r.recycle && !StateTraceDeployed {
+		for i := range r.selfAckSlots {
+			if !r.selfAckSlots[i].busy {
+				s = &r.selfAckSlots[i]
+				s.busy = true
+				break
+			}
+		}
+	}
+	if s == nil {
+		s = new(msgSlab)
+	}
+	s.from = r.id
+	s.to = r.id
+	s.index = li
+	s.term = r.Term
+	s.msg = pb.Message{From: &s.from, To: &s.to, Type: &ptrMsgAppResp, Index: &s.index, Term: &s.term}
+	r.msgsAfterAppend = append(r.msgsAfterAppend, &s.msg)
+	traceSendMessage(r, &s.msg)
+}
+
 func (r *raft) appendEntry(es ...*pb.Entry) (accepted bool) {
 	li := r.raftLog.lastIndex()
+	if len(es) == 1 {
+		c := cloneEntryDirect(es[0], r.Term, li+1)
+		if c == nil {
+			c = proto.Clone(es[0]).(*pb.Entry)
+			c.Term = new(r.Term)
+			c.Index = new(li + 1)
+		}
+		if !r.increaseUncommittedSizeOne(c) {
+			r.logger.Warningf(
+				"%x appending new entries to log would exceed uncommitted entry size limit; dropping proposal",
+				r.id,
+			)
+			return false
+		}
+		if StateTraceDeployed {
+			traceReplicate(r, c)
+		}
+		li = r.raftLog.appendOne(c)
+		r.appendSelfAck(li)
+		return true
+	}
 	cloned := make([]*pb.Entry, len(es))
 	for i := range es {
-		// TODO: Consider whether cloning/copying is necessary at all, and aim to eliminate it if possible.
+		if c := cloneEntryDirect(es[i], r.Term, li+1+uint64(i)); c != nil {
+			cloned[i] = c
+			continue
+		}
 		cloned[i] = proto.Clone(es[i]).(*pb.Entry)
 		cloned[i].Term = new(r.Term)
 		cloned[i].Index = new(li + 1 + uint64(i))
@@ -648,14 +816,8 @@ func (r *raft) appendEntry(es ...*pb.Entry) (accepted bool) {
 	// The leader needs to self-ack the entries just appended once they have
 	// been durably persisted (since it doesn't send an MsgApp to itself). This
 	// response message will be added to msgsAfterAppend and delivered back to
-	// this node after these entries have been written to stable storage. When
-	// handled, this is roughly equivalent to:
-	//
-	//  r.trk.Progress[r.id].MaybeUpdate(e.Index)
-	//  if r.maybeCommit() {
-	//  	r.bcastAppend()
-	//  }
-	r.send(&pb.Message{To: new(r.id), Type: pb.MsgAppResp.Enum(), Index: new(li)})
+	// this node after these entries have been written to stable storage.
+	r.appendSelfAck(li)
 	return true
 }
 
@@ -1114,7 +1276,7 @@ func stepLeader(r *raft, m *pb.Message) error {
 		if len(m.GetEntries()) == 0 {
 			r.logger.Panicf("%x stepped empty MsgProp", r.id)
 		}
-		if r.trk.Progress[r.id] == nil {
+		if r.lookupProgress(r.id) == nil {
 			// If we are not currently a member of the range (i.e. this node
 			// was removed from the configuration while serving as leader),
 			// drop any new proposals.
@@ -1194,7 +1356,7 @@ func stepLeader(r *raft, m *pb.Message) error {
 	}
 
 	// All other message types require a progress for m.From (pr).
-	pr := r.trk.Progress[m.GetFrom()]
+	pr := r.lookupProgress(m.GetFrom())
 	if pr == nil {
 		r.logger.Debugf("%x no progress available for %x", r.id, m.GetFrom())
 		return nil
@@ -1613,42 +1775,52 @@ func (r *raft) handleAppendEntries(m *pb.Message) {
 	a := logSliceFromMsgApp(m)
 
 	if a.prev.index < r.raftLog.committed {
-		r.send(&pb.Message{To: m.From, Type: pb.MsgAppResp.Enum(), Index: new(r.raftLog.committed)})
+		s := r.allocSyncMsgSlab()
+		s.from = r.id
+		s.to = m.GetFrom()
+		s.index = r.raftLog.committed
+		s.term = r.Term
+		s.msg = pb.Message{From: &s.from, To: &s.to, Type: &ptrMsgAppResp, Index: &s.index, Term: &s.term}
+		r.msgsAfterAppend = append(r.msgsAfterAppend, &s.msg)
+		traceSendMessage(r, &s.msg)
 		return
 	}
 	if mlastIndex, ok := r.raftLog.maybeAppend(a, m.GetCommit()); ok {
-		r.send(&pb.Message{To: m.From, Type: pb.MsgAppResp.Enum(), Index: new(mlastIndex)})
+		s := r.allocSyncMsgSlab()
+		s.from = r.id
+		s.to = m.GetFrom()
+		s.index = mlastIndex
+		s.term = r.Term
+		s.msg = pb.Message{From: &s.from, To: &s.to, Type: &ptrMsgAppResp, Index: &s.index, Term: &s.term}
+		r.msgsAfterAppend = append(r.msgsAfterAppend, &s.msg)
+		traceSendMessage(r, &s.msg)
 		return
 	}
 	r.logger.Debugf("%x [logterm: %d, index: %d] rejected MsgApp [logterm: %d, index: %d] from %x",
 		r.id, r.raftLog.zeroTermOnOutOfBounds(r.raftLog.term(m.GetIndex())), m.GetIndex(), m.GetLogTerm(), m.GetIndex(), m.GetFrom())
 
-	// Our log does not match the leader's at index m.Index. Return a hint to the
-	// leader - a guess on the maximal (index, term) at which the logs match. Do
-	// this by searching through the follower's log for the maximum (index, term)
-	// pair with a term <= the MsgApp's LogTerm and an index <= the MsgApp's
-	// Index. This can help skip all indexes in the follower's uncommitted tail
-	// with terms greater than the MsgApp's LogTerm.
-	//
-	// See the other caller for findConflictByTerm (in stepLeader) for a much more
-	// detailed explanation of this mechanism.
-
-	// NB: m.Index >= raftLog.committed by now (see the early return above), and
-	// raftLog.lastIndex() >= raftLog.committed by invariant, so min of the two is
-	// also >= raftLog.committed. Hence, the findConflictByTerm argument is within
-	// the valid interval, which then will return a valid (index, term) pair with
-	// a non-zero term (unless the log is empty). However, it is safe to send a zero
-	// LogTerm in this response in any case, so we don't verify it here.
 	hintIndex := min(m.GetIndex(), r.raftLog.lastIndex())
 	hintIndex, hintTerm := r.raftLog.findConflictByTerm(hintIndex, m.GetLogTerm())
-	r.send(&pb.Message{
-		To:         m.From,
-		Type:       pb.MsgAppResp.Enum(),
-		Index:      new(m.GetIndex()),
-		Reject:     new(true),
-		RejectHint: new(hintIndex),
-		LogTerm:    new(hintTerm),
-	})
+	s := r.allocSyncMsgSlab()
+	s.from = r.id
+	s.to = m.GetFrom()
+	s.index = m.GetIndex()
+	s.reject = true
+	s.rejectHint = hintIndex
+	s.logTerm = hintTerm
+	s.term = r.Term
+	s.msg = pb.Message{
+		From:       &s.from,
+		To:         &s.to,
+		Type:       &ptrMsgAppResp,
+		Index:      &s.index,
+		Reject:     &s.reject,
+		RejectHint: &s.rejectHint,
+		LogTerm:    &s.logTerm,
+		Term:       &s.term,
+	}
+	r.msgsAfterAppend = append(r.msgsAfterAppend, &s.msg)
+	traceSendMessage(r, &s.msg)
 }
 
 func (r *raft) handleHeartbeat(m *pb.Message) {
@@ -1800,6 +1972,7 @@ func (r *raft) switchToConfig(cfg tracker.Config, trk tracker.ProgressMap) *pb.C
 
 	r.trk.Config = cfg
 	r.trk.Progress = trk
+	r.refreshFastPeers()
 
 	r.logger.Infof("%x switched to configuration %s", r.id, r.trk.Config)
 	cs := r.trk.ConfState()
@@ -1914,6 +2087,15 @@ func (r *raft) responseToReadIndexReq(req *pb.Message, readIndex uint64) *pb.Mes
 //
 // Empty payloads are never refused. This is used both for appending an empty
 // entry at a new leader's term, as well as leaving a joint configuration.
+func (r *raft) increaseUncommittedSizeOne(e *pb.Entry) bool {
+	s := payloadSize(e)
+	if r.uncommittedSize > 0 && s > 0 && r.uncommittedSize+s > r.maxUncommittedSize {
+		return false
+	}
+	r.uncommittedSize += s
+	return true
+}
+
 func (r *raft) increaseUncommittedSize(ents []*pb.Entry) bool {
 	s := payloadsSize(ents)
 	if r.uncommittedSize > 0 && s > 0 && r.uncommittedSize+s > r.maxUncommittedSize {

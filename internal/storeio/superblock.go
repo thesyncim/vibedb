@@ -1,6 +1,7 @@
 package storeio
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -206,9 +207,15 @@ func validPhysicalPageSize(pageSize uint32) bool {
 }
 
 func allZero(src []byte) bool {
+	i := 0
+	for ; i+8 <= len(src); i += 8 {
+		if binary.LittleEndian.Uint64(src[i:]) != 0 {
+			return false
+		}
+	}
 	var combined byte
-	for _, value := range src {
-		combined |= value
+	for ; i < len(src); i++ {
+		combined |= src[i]
 	}
 	return combined == 0
 }

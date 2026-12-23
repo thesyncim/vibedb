@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -268,8 +269,9 @@ func (c *SourceCapture) AppendTransition(dst []byte, t replicatedstate.CapturedT
 		size, count = entryBytes, 0
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, size)...)
+	dst = slices.Grow(dst, size)[:start+size]
 	raw := dst[start:]
+	clear(raw[:entryBytes+count*mutationBytes])
 	putEnvelope(raw, 2, abort)
 	binary.LittleEndian.PutUint32(raw[16:20], uint32(count))
 	putPublication(raw[24:128], before)

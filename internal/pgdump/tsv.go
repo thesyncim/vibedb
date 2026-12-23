@@ -4,6 +4,7 @@
 package pgdump
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 )
@@ -74,13 +75,20 @@ func DecodeCopyRow(line []byte, dst *CopyRowScratch) error {
 	n := len(line)
 	start := 0
 	for {
-		end := start
+		rel, isSlash := findTabOrSlash(line[start:])
+		var end int
 		hasSlash := false
-		for end < n && line[end] != '\t' {
-			if line[end] == '\\' {
-				hasSlash = true
+		if rel < 0 {
+			end = n
+		} else if !isSlash {
+			end = start + rel
+		} else {
+			hasSlash = true
+			if nextTab := bytes.IndexByte(line[start+rel+1:], '\t'); nextTab < 0 {
+				end = n
+			} else {
+				end = start + rel + 1 + nextTab
 			}
-			end++
 		}
 		raw := line[start:end]
 		if !hasSlash {
@@ -90,10 +98,14 @@ func DecodeCopyRow(line []byte, dst *CopyRowScratch) error {
 		} else {
 			aStart := len(dst.Arena)
 			for i := 0; i < len(raw); i++ {
-				c := raw[i]
-				if c != '\\' {
-					dst.Arena = append(dst.Arena, c)
-					continue
+				if raw[i] != '\\' {
+					next := bytes.IndexByte(raw[i:], '\\')
+					if next < 0 {
+						dst.Arena = append(dst.Arena, raw[i:]...)
+						break
+					}
+					dst.Arena = append(dst.Arena, raw[i:i+next]...)
+					i += next
 				}
 				if i+1 >= len(raw) {
 					return errors.New("pgdump: trailing backslash in COPY text field")
@@ -259,6 +271,12 @@ func AppendPGArrayToJSON(dst, src []byte) ([]byte, error) {
 			dst = append(dst, '"')
 			closed := false
 			for i < len(inner) {
+				if run := findJSONEscape(inner[i:]); run < 0 {
+					return dst[:start], fmt.Errorf("pgdump: unterminated quoted element in PostgreSQL array literal")
+				} else if run > 0 {
+					dst = append(dst, inner[i:i+run]...)
+					i += run
+				}
 				c := inner[i]
 				if c == '\\' && i+1 < len(inner) {
 					i++
@@ -329,6 +347,15 @@ func AppendPGArrayToJSON(dst, src []byte) ([]byte, error) {
 		}
 		dst = append(dst, '"')
 		for j := 0; j < len(rawElem); j++ {
+			if rawElem[j] != '\\' {
+				if run := findJSONEscape(rawElem[j:]); run < 0 {
+					dst = append(dst, rawElem[j:]...)
+					break
+				} else if run > 0 {
+					dst = append(dst, rawElem[j:j+run]...)
+					j += run
+				}
+			}
 			if rawElem[j] == '\\' && j+1 < len(rawElem) {
 				j++
 			}

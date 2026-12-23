@@ -634,10 +634,25 @@ func cloneEndpoints(endpoints map[distribution.EndpointID]string) map[distributi
 // mixed or partially published state. Publication and operational pinning share
 // one short lock so, after a generation is published, no new operation can pin
 // an older write plan. Per-row planning and execution remain lock-free.
+const catalogLeaseStripes = 32
+
+type catalogLeaseStripe struct {
+	active atomic.Int64
+	_      [128 - unsafe.Sizeof(atomic.Int64{})]byte
+}
+
 type catalogGenerationSlot struct {
 	snapshot   *Snapshot
 	generation uint64
-	active     atomic.Int64
+	stripes    [catalogLeaseStripes]catalogLeaseStripe
+}
+
+func (s *catalogGenerationSlot) activeTotal() int64 {
+	var total int64
+	for i := range s.stripes {
+		total += s.stripes[i].active.Load()
+	}
+	return total
 }
 
 type CatalogHolder struct {
@@ -915,6 +930,7 @@ type catalogLease struct {
 	snapshot   *Snapshot
 	slot       *catalogGenerationSlot
 	generation uint64
+	stripe     uint8
 	released   bool
 }
 
@@ -980,6 +996,8 @@ func (h *CatalogHolder) pinCurrent() catalogLease {
 	if h == nil {
 		return catalogLease{}
 	}
+	var stripeToken byte
+	stripe := uint8((uintptr(unsafe.Pointer(&stripeToken)) >> 12) & (catalogLeaseStripes - 1))
 	for {
 		slot := h.currentSlot.Load()
 		snapshot := h.ptr.Load()
@@ -1001,11 +1019,11 @@ func (h *CatalogHolder) pinCurrent() catalogLease {
 			}
 			h.leaseMu.Unlock()
 		}
-		slot.active.Add(1)
+		slot.stripes[stripe].active.Add(1)
 		if h.currentSlot.Load() == slot && h.ptr.Load() == slot.snapshot {
-			return catalogLease{holder: h, snapshot: slot.snapshot, slot: slot, generation: slot.generation}
+			return catalogLease{holder: h, snapshot: slot.snapshot, slot: slot, generation: slot.generation, stripe: stripe}
 		}
-		if slot.active.Add(-1) == 0 && h.leaseWaiterCount.Load() > 0 {
+		if slot.stripes[stripe].active.Add(-1) == 0 && h.leaseWaiterCount.Load() > 0 && slot.activeTotal() == 0 {
 			h.notifyLeaseWaiters()
 		}
 	}
@@ -1016,7 +1034,7 @@ func (l *catalogLease) release() {
 		return
 	}
 	l.released = true
-	if l.slot != nil && l.slot.active.Add(-1) == 0 && l.holder.leaseWaiterCount.Load() > 0 {
+	if l.slot != nil && l.slot.stripes[l.stripe].active.Add(-1) == 0 && l.holder.leaseWaiterCount.Load() > 0 && l.slot.activeTotal() == 0 {
 		l.holder.notifyLeaseWaiters()
 	}
 }
@@ -1155,7 +1173,7 @@ func (h *CatalogHolder) drainStatusLocked(generation uint64) CatalogDrainStatus 
 	}
 	kept := h.leaseSlots[:0]
 	for _, slot := range h.leaseSlots {
-		active := slot.active.Load()
+		active := slot.activeTotal()
 		if active <= 0 && slot != currentSlot {
 			continue
 		}
