@@ -3066,12 +3066,13 @@ func (rj *RecoveryJournal) RecycleCertifiedPrefix(
 // split whose root has already completed its full device sync. Order the
 // alternate header before any record overwrite. The caller must complete
 // Sync(true) before acknowledgement or physical reclamation, even on abort.
-// Never defer a resize: truncation requires a stable new capacity.
+// Ordered recycles preserve the current adaptive working capacity so a split
+// burst does not repeatedly shrink back to InitialCapacity mid-workload.
 func (rj *RecoveryJournal) OrderRecycleBeforeBatch(base uint64) (bool, error) {
 	if base < rj.header.BaseGeneration || base < rj.LiveEndGeneration() {
 		return false, ErrGenerationOrder
 	}
-	if rj.cursor == 0 || rj.journalBarrier == nil || (rj.header.AdaptiveCapacity && rj.header.InitialCapacity != 0 && rj.header.Capacity > rj.header.InitialCapacity) {
+	if rj.journalBarrier == nil {
 		return false, rj.Recycle(base, true)
 	}
 	err := rj.recycleHeader(base, true, false, true)
@@ -3082,7 +3083,7 @@ func (rj *RecoveryJournal) recycleHeader(
 	baseGeneration uint64, powerSafe, closing, ordered bool,
 ) error {
 	var shrinkTarget uint64
-	if rj.header.AdaptiveCapacity &&
+	if !ordered && rj.header.AdaptiveCapacity &&
 		rj.header.InitialCapacity != 0 &&
 		rj.header.Capacity > rj.header.InitialCapacity {
 		shrinkTarget = rj.header.InitialCapacity
