@@ -273,12 +273,12 @@ func validateSetInputs(left, right *relationSpool) (int, error) {
 		}
 	}
 	for column := range left.columns {
-		if len(left.columns[column]) != left.rows ||
-			len(right.columns[column]) != right.rows {
+		if len(left.columns[column].cells) != left.rows ||
+			len(right.columns[column].cells) != right.rows {
 			return 0, fmt.Errorf(
 				"%w: column %d has lengths %d/%d for row counts %d/%d",
 				errSetInput, column,
-				len(left.columns[column]), len(right.columns[column]),
+				len(left.columns[column].cells), len(right.columns[column].cells),
 				left.rows, right.rows,
 			)
 		}
@@ -719,11 +719,11 @@ func setRowsEqual(
 		if err := cancellationCheckpoint(cancel, column); err != nil {
 			return false, err
 		}
-		// compareScalar's NULL equality is SQL IS NOT DISTINCT FROM semantics:
+		// compareSpoolCells' NULL equality is SQL IS NOT DISTINCT FROM semantics:
 		// explicit null and the engine's missing marker share one duplicate class.
-		if compareScalar(
-			left.columns[column][leftRow],
-			right.columns[column][rightRow],
+		if compareSpoolCells(
+			left.colOwner(column), left.columns[column].cells[leftRow],
+			right.colOwner(column), right.columns[column].cells[rightRow],
 		) != 0 {
 			return false, nil
 		}
@@ -742,12 +742,49 @@ func hashSetRow(
 		if err := cancellationCheckpoint(cancel, column); err != nil {
 			return 0, err
 		}
-		value := relation.columns[column][row]
-		valueHash := uint64(0x9e3779b97f4a7c15)
-		if value.kind != kindNull {
-			valueHash = hashJoinValue(seed, value)
+		c := relation.columns[column].cells[row]
+		var kind scalarKind
+		var valueHash uint64
+		if c.flags&spoolFlagExternal == 0 {
+			kind = c.kind()
+			switch kind {
+			case kindNull:
+				valueHash = 0x9e3779b97f4a7c15
+			case kindBool:
+				if c.bval() {
+					valueHash = 0x9e3779b97f4a7c15
+				} else {
+					valueHash = 0xbf58476d1ce4e5b9
+				}
+			case kindNumber:
+				if c.isInt() {
+					valueHash = hashExactJoinInt64(seed, c.ival)
+				} else {
+					valueHash = hashExactJoinNumber(seed, relation.colOwner(column).sliceAt(c.slabID, c.rawOff, c.rawLen))
+				}
+			case kindString:
+				owner := relation.colOwner(column)
+				if c.flags&spoolFlagSameSval != 0 && c.rawLen >= 2 {
+					raw := owner.sliceAt(c.slabID, c.rawOff, c.rawLen)
+					valueHash = maphash.Bytes(seed, raw[1:len(raw)-1])
+				} else if c.ival >= 0 {
+					sp := owner.extStrings[c.ival]
+					valueHash = maphash.Bytes(seed, owner.sliceAt(sp.slabID, sp.off, sp.length))
+				} else {
+					valueHash = maphash.Bytes(seed, nil)
+				}
+			default:
+				valueHash = maphash.Bytes(seed, relation.colOwner(column).sliceAt(c.slabID, c.rawOff, c.rawLen))
+			}
+		} else {
+			value := relation.colOwner(column).extScalars[c.rawOff]
+			kind = value.kind
+			valueHash = uint64(0x9e3779b97f4a7c15)
+			if kind != kindNull {
+				valueHash = hashJoinValue(seed, value)
+			}
 		}
-		valueHash ^= uint64(value.kind) * 0xbf58476d1ce4e5b9
+		valueHash ^= uint64(kind) * 0xbf58476d1ce4e5b9
 		hash ^= valueHash + 0x9e3779b97f4a7c15 + uint64(column)
 		hash = bits.RotateLeft64(hash, 27)*0x94d049bb133111eb +
 			0x52dce729
@@ -775,8 +812,7 @@ func measureSetOutputPayload(
 			relation = right
 		}
 		for column := 0; column < columns; column++ {
-			cell := cellFromScalar(relation.columns[column][ref.row])
-			bytes, err := relationCellOwnedBytesCancelable(cell, cancel)
+			bytes, err := relation.colOwner(column).ownedBytesOf(relation.columns[column].cells[ref.row], cancel)
 			if err != nil {
 				return 0, err
 			}
@@ -808,13 +844,11 @@ func publishSetOutput(
 			if err := cancellationCheckpoint(cancel, column); err != nil {
 				return err
 			}
-			owned, err := dst.ownCell(
-				cellFromScalar(relation.columns[column][ref.row]), cancel,
-			)
+			owned, err := dst.copySpoolCell(relation, column, ref.row, cancel)
 			if err != nil {
 				return err
 			}
-			dst.columns[column][outputRow] = owned
+			dst.columns[column].cells[outputRow] = owned
 		}
 	}
 	return cancellationError(cancel)

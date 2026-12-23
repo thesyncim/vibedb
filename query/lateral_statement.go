@@ -1340,7 +1340,7 @@ func (l *statementLateral) bindingScalar(
 		row < 0 || row >= left.rows {
 		return scalar{kind: kindNull}, nil
 	}
-	root := left.columns[path.column][row]
+	root := left.scalarAt(path.column, row)
 	if path.root {
 		return root, cancellationError(cancel)
 	}
@@ -1782,7 +1782,7 @@ func (l *statementLateral) fillRight(
 			if err != nil {
 				return err
 			}
-			spool.columns[column][row] = owned
+			spool.columns[column].cells[row] = owned
 		}
 		row++
 	}

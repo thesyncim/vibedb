@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"unsafe"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -167,10 +168,11 @@ type relationJoinINLJState struct {
 	stageConstText  [store.MaxIndexColumns][64]byte
 	stageProbeKeys  [store.MaxIndexColumns]JoinKeyValue
 	evalScratch     relationSpool
-	evalScratchCol  [1]scalar
-	evalScratchCols [1][]scalar
+	evalScratchCol  [1]spoolCell
+	evalScratchExt  [1]scalar
+	evalScratchCols [1]spoolColumn
 	evalView        relationSpool
-	evalViewCols    [][]scalar
+	evalViewCols    []spoolColumn
 	rightScratch    relationSpool
 	indexesBuf      []JoinIndexInfo
 	operandFiltered []bool
@@ -190,8 +192,9 @@ func (st *relationJoinINLJState) resetTransient() {
 	st.localProbeKeys = [store.MaxIndexColumns]JoinKeyValue{}
 	st.stageConstKeys = [store.MaxIndexColumns]JoinKeyValue{}
 	st.stageProbeKeys = [store.MaxIndexColumns]JoinKeyValue{}
-	st.evalScratchCol[0] = scalar{}
-	st.evalScratchCols[0] = nil
+	st.evalScratchCol[0] = spoolCell{}
+	st.evalScratchExt[0] = scalar{}
+	st.evalScratchCols[0] = spoolColumn{}
 	st.evalScratch.columns = nil
 	st.evalScratch.rows = 0
 	clear(st.evalViewCols)
@@ -211,8 +214,9 @@ func (st *relationJoinINLJState) release() {
 	st.localProbeKeys = [store.MaxIndexColumns]JoinKeyValue{}
 	st.stageConstKeys = [store.MaxIndexColumns]JoinKeyValue{}
 	st.stageProbeKeys = [store.MaxIndexColumns]JoinKeyValue{}
-	st.evalScratchCol[0] = scalar{}
-	st.evalScratchCols[0] = nil
+	st.evalScratchCol[0] = spoolCell{}
+	st.evalScratchExt[0] = scalar{}
+	st.evalScratchCols[0] = spoolColumn{}
 	st.evalScratch = relationSpool{}
 	st.evalView = relationSpool{}
 	st.evalViewCols = nil
@@ -1713,13 +1717,12 @@ next:
 			}
 		}
 		for _, column := range input.columns {
-			column[n] = column[i]
+			column.cells[n] = column.cells[i]
 		}
 		n++
 	}
-	for c, column := range input.columns {
-		clear(column[n:])
-		input.columns[c] = column[:n]
+	for c := range input.columns {
+		input.columns[c].cells = input.columns[c].cells[:n]
 	}
 	input.rows = n
 	st.operandFiltered[index] = true
@@ -1858,13 +1861,15 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 	if err := op.spool.beginGrow(0, 1); err != nil {
 		return err
 	}
-	rowCellBytes := int64(scalarStructBytes)
+	rowCellBytes := int64(unsafe.Sizeof(spoolCell{}))
 
 	// Prepare reusable 1-row scratch spool on st to evaluate localExprs with 0 allocs.
 	stage0 := &j.stages[0]
 	if len(localExprs) > 0 {
-		st.evalScratchCols[0] = st.evalScratchCol[:]
+		st.evalScratchCol[0] = spoolCell{flags: uint8(kindContainer) | spoolFlagExternal, rawOff: 0, slabID: spoolSlabNone, ival: -1}
+		st.evalScratchCols[0] = spoolColumn{cells: st.evalScratchCol[:]}
 		st.evalScratch.columns = st.evalScratchCols[:]
+		st.evalScratch.extScalars = st.evalScratchExt[:]
 		st.evalScratch.rows = 1
 		j.bindOperandView(index, &st.evalScratch)
 	}
@@ -1878,7 +1883,7 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 		}
 		doc := st.localProbe.Document(i)
 		if len(localExprs) > 0 {
-			st.evalScratchCol[0] = scalar{kind: kindContainer, raw: doc}
+			st.evalScratchExt[0] = scalar{kind: kindContainer, raw: doc}
 			keep := true
 			for _, expr := range localExprs {
 				tv, err := j.evalJoinExpr(stage0, expr, &st.evalView, &st.evalScratch, 0, 0, args)
@@ -1901,13 +1906,13 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 			frame.intermediate.release(charge)
 			return err
 		}
-		owned, err := op.spool.appendOwnedBytesGrow(doc, cancel, frame, "joined indexed operand spool", &charge)
+		slabID, off, owned, err := op.spool.appendOwnedBytesGrowSpan(doc, cancel, frame, "joined indexed operand spool", &charge)
 		if err != nil {
 			op.spool.reset()
 			frame.intermediate.release(charge)
 			return err
 		}
-		op.spool.columns[0] = append(op.spool.columns[0], scalar{kind: kindContainer, raw: owned})
+		op.spool.columns[0].cells = append(op.spool.columns[0].cells, op.spool.makeCell(kindContainer, len(owned) != 0, slabID, off, uint32(len(owned))))
 		emitted++
 	}
 	op.spool.rows = emitted
@@ -1928,12 +1933,14 @@ func (j *statementRelationJoin) bindOperandView(index int, input *relationSpool)
 	offset := j.sources[index].offset
 	end := offset + len(input.columns)
 	if cap(st.evalViewCols) < end {
-		st.evalViewCols = make([][]scalar, max(len(j.operands), end))
+		st.evalViewCols = make([]spoolColumn, max(len(j.operands), end))
 	} else {
 		clear(st.evalViewCols)
 	}
 	st.evalViewCols = st.evalViewCols[:end]
-	copy(st.evalViewCols[offset:], input.columns)
+	for c, col := range input.columns {
+		st.evalViewCols[offset+c] = spoolColumn{cells: col.cells, owner: input.colOwner(c)}
+	}
 	st.evalView.columns, st.evalView.rows = st.evalViewCols, input.rows
 }
 
@@ -2158,7 +2165,7 @@ func (j *statementRelationJoin) runStageINLJ(
 		st.stageConstKeys[c] = scalarToJoinKeyValue(val)
 	}
 
-	rowCellBytes := saturatedProduct(int64(stage.outputColumns), scalarStructBytes)
+	rowCellBytes := saturatedProduct(int64(stage.outputColumns), int64(unsafe.Sizeof(spoolCell{})))
 	isLeft := stage.ref.Join == sqlast.JoinLeft
 	hasResidual := stage.ref.On != nil && stage.ref.On.Expr != nil && stage.ref.On.Residual
 	hasUsing := len(stage.using) != 0
@@ -2316,7 +2323,8 @@ func (j *statementRelationJoin) runStageINLJ(
 				}
 
 				if hasResidual || len(extraWhere) > 0 {
-					st.rightScratch.columns[0][0] = scalar{kind: kindContainer, raw: doc}
+					st.rightScratch.extScalars = st.rightScratch.extScalars[:0]
+					st.rightScratch.columns[0].cells[0] = st.rightScratch.setExternal(scalar{kind: kindContainer, raw: doc})
 				}
 				if hasResidual {
 					tv, rErr := j.evalJoinExpr(stage, stage.ref.On.Expr, left, &st.rightScratch, lrow, 0, args)
@@ -2410,33 +2418,42 @@ func (j *statementRelationJoin) emitStageINLJPair(
 	if err := reserveSpoolBytes(frame, "index nested-loop join relation", charge, rowCellBytes); err != nil {
 		return pairs, err
 	}
+	var rightCell spoolCell
 	var rightScalar scalar
 	if hasRight {
-		owned, copyErr := op.spool.appendOwnedBytesGrow(
+		slabID, off, owned, copyErr := op.spool.appendOwnedBytesGrowSpan(
 			rightDoc, cancel, frame, "index nested-loop join document", &op.active,
 		)
 		if copyErr != nil {
 			return pairs, copyErr
 		}
+		rightCell = op.spool.makeCell(kindContainer, len(owned) != 0, slabID, off, uint32(len(owned)))
 		rightScalar = scalar{kind: kindContainer, raw: owned}
 	} else {
+		rightCell = spoolNullBytesCell()
 		rightScalar = scalar{kind: kindNull, raw: nullBytes}
 	}
 
 	if len(stage.leftOutOffsets) != 0 {
 		for col, dst := range stage.leftOutOffsets {
-			out.columns[dst] = append(out.columns[dst], left.columns[col][lrow])
+			out.columns[dst].owner = left.colOwner(col)
+			out.columns[dst].cells = append(out.columns[dst].cells, left.columns[col].cells[lrow])
 		}
-		out.columns[stage.rightOutOffsets[0]] = append(out.columns[stage.rightOutOffsets[0]], rightScalar)
+		dst := stage.rightOutOffsets[0]
+		out.columns[dst].owner = &op.spool
+		out.columns[dst].cells = append(out.columns[dst].cells, rightCell)
 	} else {
 		for col := 0; col < stage.leftColumns; col++ {
-			out.columns[col] = append(out.columns[col], left.columns[col][lrow])
+			out.columns[col].owner = left.colOwner(col)
+			out.columns[col].cells = append(out.columns[col].cells, left.columns[col].cells[lrow])
 		}
-		out.columns[stage.rightOffset] = append(out.columns[stage.rightOffset], rightScalar)
+		out.columns[stage.rightOffset].owner = &op.spool
+		out.columns[stage.rightOffset].cells = append(out.columns[stage.rightOffset].cells, rightCell)
 		if hasUsing {
 			st := j.inlj
 			if hasRight {
-				st.rightScratch.columns[0][0] = rightScalar
+				st.rightScratch.extScalars = st.rightScratch.extScalars[:0]
+				st.rightScratch.columns[0].cells[0] = st.rightScratch.setExternal(rightScalar)
 			}
 			rrowIdx := -1
 			if hasRight {
@@ -2457,7 +2474,8 @@ func (j *statementRelationJoin) emitStageINLJPair(
 					}
 					val.sval = byteview.String(ownedText)
 				}
-				out.columns[stage.using[u].ordinal] = append(out.columns[stage.using[u].ordinal], val)
+				ord := stage.using[u].ordinal
+				out.columns[ord].cells = append(out.columns[ord].cells, out.cellFromOwnedScalar(val))
 			}
 		}
 	}
@@ -2519,7 +2537,7 @@ func (j *statementRelationJoin) tryRunRightStage0INLJ(
 		return true, 0, 0, 0, nil
 	}
 
-	rowCellBytes := saturatedProduct(int64(stage.outputColumns), scalarStructBytes)
+	rowCellBytes := saturatedProduct(int64(stage.outputColumns), int64(unsafe.Sizeof(spoolCell{})))
 	hasResidual := stage.ref.On != nil && stage.ref.On.Expr != nil && stage.ref.On.Residual
 	hasUsing := len(stage.using) != 0
 
@@ -2629,7 +2647,8 @@ func (j *statementRelationJoin) tryRunRightStage0INLJ(
 					continue
 				}
 				if hasResidual {
-					st.rightScratch.columns[0][0] = scalar{kind: kindContainer, raw: doc}
+					st.rightScratch.extScalars = st.rightScratch.extScalars[:0]
+					st.rightScratch.columns[0].cells[0] = st.rightScratch.setExternal(scalar{kind: kindContainer, raw: doc})
 					tv, rErr := j.evalJoinExpr(stage, stage.ref.On.Expr, &st.rightScratch, right, 0, rrow, args)
 					if rErr != nil {
 						out.reset()
@@ -2700,26 +2719,32 @@ func (j *statementRelationJoin) emitRightStage0INLJPair(
 	if err := reserveSpoolBytes(frame, "index nested-loop right join relation", charge, rowCellBytes); err != nil {
 		return pairs, err
 	}
+	var leftCell spoolCell
 	var leftScalar scalar
 	if hasLeft {
-		owned, copyErr := leftOp.spool.appendOwnedBytesGrow(
+		slabID, off, owned, copyErr := leftOp.spool.appendOwnedBytesGrowSpan(
 			leftDoc, cancel, frame, "index nested-loop right join document", &leftOp.active,
 		)
 		if copyErr != nil {
 			return pairs, copyErr
 		}
+		leftCell = leftOp.spool.makeCell(kindContainer, len(owned) != 0, slabID, off, uint32(len(owned)))
 		leftScalar = scalar{kind: kindContainer, raw: owned}
 	} else {
+		leftCell = spoolNullBytesCell()
 		leftScalar = scalar{kind: kindNull, raw: nullBytes}
 	}
-	out.columns[0] = append(out.columns[0], leftScalar)
+	out.columns[0].owner = &leftOp.spool
+	out.columns[0].cells = append(out.columns[0].cells, leftCell)
 	for col := 0; col < len(right.columns); col++ {
-		out.columns[stage.rightOffset+col] = append(out.columns[stage.rightOffset+col], right.columns[col][rrow])
+		out.columns[stage.rightOffset+col].owner = right.colOwner(col)
+		out.columns[stage.rightOffset+col].cells = append(out.columns[stage.rightOffset+col].cells, right.columns[col].cells[rrow])
 	}
 	if hasUsing {
 		st := j.inlj
 		if hasLeft {
-			st.rightScratch.columns[0][0] = leftScalar
+			st.rightScratch.extScalars = st.rightScratch.extScalars[:0]
+			st.rightScratch.columns[0].cells[0] = st.rightScratch.setExternal(leftScalar)
 		}
 		lrowIdx := -1
 		if hasLeft {
@@ -2740,7 +2765,8 @@ func (j *statementRelationJoin) emitRightStage0INLJPair(
 				}
 				val.sval = byteview.String(ownedText)
 			}
-			out.columns[stage.using[u].ordinal] = append(out.columns[stage.using[u].ordinal], val)
+			ord := stage.using[u].ordinal
+			out.columns[ord].cells = append(out.columns[ord].cells, out.cellFromOwnedScalar(val))
 		}
 	}
 	return next, nil

@@ -140,7 +140,7 @@ func TestWindowKernelFrameValueFunctionsPreserveNullAndMissing(t *testing.T) {
 		{`"b"`, `"d"`, `null`, `null`},
 		{`null`, `"d"`, `"d"`, `null`},
 	})
-	if result.columns[0][0].raw != nil || result.columns[0][1].raw != nil {
+	if result.scalarAt(0, 0).raw != nil || result.scalarAt(0, 1).raw != nil {
 		t.Fatal("FIRST_VALUE did not preserve missing source ownership")
 	}
 }
@@ -175,7 +175,7 @@ func TestWindowKernelNullTreatmentOffsetsAndZeroOffset(t *testing.T) {
 		{setTestMissing, `"fallback"`, `"d"`, `"fallback"`, `"b"`},
 		{`"d"`, `"d"`, `"fallback"`, `"b"`, `"e"`},
 	})
-	if result.columns[4][1].kind != kindNull || result.columns[4][1].raw != nil {
+	if result.scalarAt(4, 1).kind != kindNull || result.scalarAt(4, 1).raw != nil {
 		t.Fatal("IGNORE NULLS offset zero did not preserve selected missing value")
 	}
 }
@@ -213,7 +213,7 @@ func TestWindowKernelNullTreatmentFrameValuesFromFirstAndLast(t *testing.T) {
 			t.Fatalf("row %d = %v, want %v", row, got, want)
 		}
 	}
-	if result.columns[0][0].kind != kindNull || result.columns[0][0].raw != nil {
+	if result.scalarAt(0, 0).kind != kindNull || result.scalarAt(0, 0).raw != nil {
 		t.Fatal("RESPECT NULLS did not preserve selected missing value")
 	}
 }
@@ -847,7 +847,7 @@ func TestWindowKernelLagLeadPreserveMissingAndOwnDefault(t *testing.T) {
 		},
 	}
 	result := runWindowTest(t, &input, &plan)
-	if result.columns[0][1].kind != kindNull || result.columns[0][1].raw != nil {
+	if result.scalarAt(0, 1).kind != kindNull || result.scalarAt(0, 1).raw != nil {
 		t.Fatal("LAG did not preserve the engine's missing marker")
 	}
 	assertSetRows(t, result, [][]string{
@@ -960,7 +960,7 @@ func TestWindowKernelValidationAndFrames(t *testing.T) {
 	}
 
 	malformed := input
-	malformed.columns[0] = nil
+	malformed.columns[0] = spoolColumn{}
 	plan := windowPlan{functions: []windowFunctionSpec{{kind: windowRowNumber, column: -1}}}
 	var executor windowExecutor
 	var frame statementFrame
@@ -1654,7 +1654,7 @@ func runWindowTest(
 func windowTestScalar(t testing.TB, value string) scalar {
 	t.Helper()
 	spool := buildSetTestSpool(t, [][]string{{value}})
-	return spool.columns[0][0]
+	return spool.scalarAt(0, 0)
 }
 
 func buildWindowRows(t testing.TB, rows int) relationSpool {
@@ -1836,7 +1836,7 @@ func referenceWindowIntegerRows(
 						}
 					} else {
 						result[row][column] = windowScalarString(
-							input.columns[function.column][order[partitionStart+target]],
+							input.scalarAt(function.column, order[partitionStart+target]),
 						)
 					}
 				case windowCount, windowSum, windowMin, windowMax:
@@ -1854,7 +1854,7 @@ func referenceWindowIntegerRows(
 						}
 						row := order[partitionStart+at]
 						if function.hasFilter {
-							filter := input.columns[function.filterColumn][row]
+							filter := input.scalarAt(function.filterColumn, row)
 							if filter.kind != kindBool || !filter.bval {
 								continue
 							}
@@ -1863,7 +1863,7 @@ func referenceWindowIntegerRows(
 							count++
 							continue
 						}
-						value := input.columns[function.column][row]
+						value := input.scalarAt(function.column, row)
 						if value.kind == kindNull {
 							continue
 						}
@@ -1930,7 +1930,7 @@ func referenceWindowIntegerRows(
 							at += step
 							continue
 						}
-						value := input.columns[function.column][order[partitionStart+at]]
+						value := input.scalarAt(function.column, order[partitionStart+at])
 						if function.nullTreatment == windowIgnoreNulls && value.kind == kindNull {
 							at += step
 							continue
@@ -1954,7 +1954,7 @@ func referenceWindowIntegerRows(
 						result[row][column] = `null`
 					} else {
 						result[row][column] = windowScalarString(
-							input.columns[function.column][order[partitionStart+target]],
+							input.scalarAt(function.column, order[partitionStart+target]),
 						)
 					}
 				}
@@ -1982,7 +1982,7 @@ func referenceWindowOffsetPosition(
 	}
 	remaining := function.offset
 	for at := position + step; at >= 0 && at < rows; at += step {
-		value := input.columns[function.column][order[partitionStart+at]]
+		value := input.scalarAt(function.column, order[partitionStart+at])
 		if value.kind == kindNull {
 			continue
 		}
@@ -2166,7 +2166,7 @@ func referenceWindowRangeBound(
 		return rows
 	}
 	key := keys[0]
-	current := input.columns[key.column][order[partitionStart+position]]
+	current := input.scalarAt(key.column, order[partitionStart+position])
 	if current.kind == kindNull {
 		if start {
 			return groups[group]
@@ -2185,7 +2185,7 @@ func referenceWindowRangeBound(
 		target.Add(target, offset)
 	}
 	for at := 0; at < rows; at++ {
-		candidate := input.columns[key.column][order[partitionStart+at]]
+		candidate := input.scalarAt(key.column, order[partitionStart+at])
 		comparison := referenceWindowRangeCompare(candidate, target, key)
 		if comparison > 0 || start && comparison == 0 {
 			return at

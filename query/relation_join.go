@@ -1047,10 +1047,12 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 			j.buildI64 = resize(j.buildI64, buildRows)
 			allInt := true
 			bailAt := 0
-			var rootCol []scalar
+			var rootCol []spoolCell
+			var rootOwner *relationSpool
 			useRoot := buildPath.root && buildSpool != nil && buildPath.column >= 0 && buildPath.column < len(buildSpool.columns)
 			if useRoot {
-				rootCol = buildSpool.columns[buildPath.column]
+				rootCol = buildSpool.columns[buildPath.column].cells
+				rootOwner = buildSpool.colOwner(buildPath.column)
 			}
 			for row := 0; row < buildRows; row++ {
 				if cancel != nil {
@@ -1060,7 +1062,7 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 				}
 				var val scalar
 				if useRoot {
-					val = rootCol[row]
+					val = rootOwner.scalarOf(rootCol[row])
 				} else {
 					j.rightText = j.rightText[:0]
 					var err error
@@ -1356,12 +1358,17 @@ func (j *statementRelationJoin) stagePathKinds(
 	count := 0
 	var seenMask uint8
 	if prepared.root && prepared.column < len(spool.columns) {
-		col := spool.columns[prepared.column]
+		col := spool.columns[prepared.column].cells
+		owner := spool.colOwner(prepared.column)
 		for row := lo; row < hi; row++ {
 			if err := cancellationCheckpoint(cancel, row-lo); err != nil {
 				return kinds, count, err
 			}
-			kind := col[row].kind
+			c := col[row]
+			kind := c.kind()
+			if c.flags&spoolFlagExternal != 0 {
+				kind = owner.extScalars[c.rawOff].kind
+			}
 			if kind == kindNull {
 				continue
 			}
@@ -1479,7 +1486,7 @@ func relationJoinPathScalar(
 		row < 0 || row >= spool.rows {
 		return scalar{kind: kindNull}, nil
 	}
-	root := spool.columns[path.column][row]
+	root := spool.scalarAt(path.column, row)
 	if path.root {
 		return root, nil
 	}
@@ -1533,7 +1540,7 @@ func (j *statementRelationJoin) probeHashInto(
 		}
 		var value scalar
 		if path.root && spool != nil && path.column >= 0 && path.column < len(spool.columns) && row >= 0 && row < spool.rows {
-			value = spool.columns[path.column][row]
+			value = spool.scalarAt(path.column, row)
 		} else {
 			var err error
 			value, err = relationJoinPathScalar(spool, row, path, &j.probeText)
@@ -1575,7 +1582,7 @@ func (j *statementRelationJoin) keysMatchCachedProbe(
 		}
 		var bv scalar
 		if buildPath.root && buildSpool != nil && buildPath.column >= 0 && buildPath.column < len(buildSpool.columns) && buildRow >= 0 && buildRow < buildSpool.rows {
-			bv = buildSpool.columns[buildPath.column][buildRow]
+			bv = buildSpool.scalarAt(buildPath.column, buildRow)
 		} else {
 			j.rightText = j.rightText[:0]
 			var err error
@@ -1761,10 +1768,12 @@ func (j *statementRelationJoin) walkStage(
 		mask := uint64(len(j.buckets) - 1)
 		if j.buildIntOnly {
 			probePath := stage.keys[0].right
-			var probeCol []scalar
+			var probeCol []spoolCell
+			var probeOwner *relationSpool
 			useRoot := probePath.root && probePath.column >= 0 && probePath.column < len(right.columns)
 			if useRoot {
-				probeCol = right.columns[probePath.column]
+				probeCol = right.columns[probePath.column].cells
+				probeOwner = right.colOwner(probePath.column)
 			}
 			intSeed := j.intSeed
 			buildI64 := j.buildI64
@@ -1778,7 +1787,7 @@ func (j *statementRelationJoin) walkStage(
 				}
 				var val scalar
 				if useRoot {
-					val = probeCol[rrow]
+					val = probeOwner.scalarOf(probeCol[rrow])
 				} else {
 					j.rightText = j.rightText[:0]
 					var err error
@@ -1910,10 +1919,12 @@ func (j *statementRelationJoin) walkStage(
 	} else if j.buildIntOnly {
 		mask := uint64(len(j.buckets) - 1)
 		probePath := stage.keys[0].left
-		var probeCol []scalar
+		var probeCol []spoolCell
+		var probeOwner *relationSpool
 		useRoot := probePath.root && probePath.column >= 0 && probePath.column < len(left.columns)
 		if useRoot {
-			probeCol = left.columns[probePath.column]
+			probeCol = left.columns[probePath.column].cells
+			probeOwner = left.colOwner(probePath.column)
 		}
 		intSeed := j.intSeed
 		buildI64 := j.buildI64
@@ -1929,7 +1940,7 @@ func (j *statementRelationJoin) walkStage(
 			}
 			var val scalar
 			if useRoot {
-				val = probeCol[lrow]
+				val = probeOwner.scalarOf(probeCol[lrow])
 			} else {
 				j.leftText = j.leftText[:0]
 				var err error
@@ -2082,33 +2093,37 @@ func (j *statementRelationJoin) writePair(
 	}
 	if len(stage.leftOutOffsets) != 0 {
 		for column, dst := range stage.leftOutOffsets {
+			out.columns[dst].owner = left.colOwner(column)
 			if lrow < 0 {
-				out.columns[dst][row] = scalar{kind: kindNull, raw: nullBytes}
+				out.columns[dst].cells[row] = spoolNullBytesCell()
 			} else {
-				out.columns[dst][row] = left.columns[column][lrow]
+				out.columns[dst].cells[row] = left.columns[column].cells[lrow]
 			}
 		}
 		for column, dst := range stage.rightOutOffsets {
+			out.columns[dst].owner = right.colOwner(column)
 			if rrow < 0 {
-				out.columns[dst][row] = scalar{kind: kindNull, raw: nullBytes}
+				out.columns[dst].cells[row] = spoolNullBytesCell()
 			} else {
-				out.columns[dst][row] = right.columns[column][rrow]
+				out.columns[dst].cells[row] = right.columns[column].cells[rrow]
 			}
 		}
 		return nil
 	}
 	for column := 0; column < stage.leftColumns; column++ {
+		out.columns[column].owner = left.colOwner(column)
 		if lrow < 0 {
-			out.columns[column][row] = scalar{kind: kindNull, raw: nullBytes}
+			out.columns[column].cells[row] = spoolNullBytesCell()
 		} else {
-			out.columns[column][row] = left.columns[column][lrow]
+			out.columns[column].cells[row] = left.columns[column].cells[lrow]
 		}
 	}
 	for column := 0; column < len(right.columns); column++ {
+		out.columns[stage.rightOffset+column].owner = right.colOwner(column)
 		if rrow < 0 {
-			out.columns[stage.rightOffset+column][row] = scalar{kind: kindNull, raw: nullBytes}
+			out.columns[stage.rightOffset+column].cells[row] = spoolNullBytesCell()
 		} else {
-			out.columns[stage.rightOffset+column][row] = right.columns[column][rrow]
+			out.columns[stage.rightOffset+column].cells[row] = right.columns[column].cells[rrow]
 		}
 	}
 	return j.writeUsing(stage, left, right, out, row, lrow, rrow)
@@ -2132,7 +2147,7 @@ func (j *statementRelationJoin) writeUsing(
 			}
 			value.sval = byteview.String(owned)
 		}
-		out.columns[stage.using[i].ordinal][row] = value
+		out.columns[stage.using[i].ordinal].cells[row] = out.cellFromOwnedScalar(value)
 	}
 	return nil
 }
