@@ -350,18 +350,14 @@ func (m *Machine) applyNormalBatch(
 	for ordinal := range m.relations {
 		planningSnapshots.values[ordinal].overlay = batch.relationOverlay(ordinal)
 	}
-	var found bool
-	var stateErr error
-	batch.state, found, stateErr = batch.system.appendRaw(
-		batch.state[:0], stateKey,
-	)
+	found, stateErr := batch.system.containsKey(stateKey)
 	if stateErr != nil || !found {
 		if stateErr == nil {
 			stateErr = ErrStateCorrupt
 		}
 		return 0, raftmodel.Publication{}, m.fail(stateErr)
 	}
-	stateEnvelopeBytes := len(batch.state)
+	stateEnvelopeBytes := 0
 	if m.state.ConfState == nil {
 		return 0, raftmodel.Publication{}, m.fail(ErrStateCorrupt)
 	}
@@ -370,7 +366,6 @@ func (m *Machine) applyNormalBatch(
 		m.cachedConfState = m.state.ConfState
 	}
 	confBytes := len(m.cachedConfBytes)
-	batch.state = batch.state[:0]
 	working := m.state
 	planned := 0
 	selectedSessions := 0
@@ -702,7 +697,7 @@ func (m *Machine) applyNormalBatch(
 			BatchDocumentsHint: overlay.netDocuments,
 		})
 	}
-	updateErr := m.checkpointGroup.UpdateConsecutive(
+	updateErr := m.checkpointGroup.UpdateConsecutivePrivate(
 		entries[0].Meta.Index, working.Applied, m.transitionMembers,
 		m.options.TxnLimits,
 		func(transaction *durable.DatabaseBatch) error {

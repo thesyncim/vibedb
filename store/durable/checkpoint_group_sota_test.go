@@ -1,8 +1,10 @@
 package durable
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"hash"
 	"testing"
 )
 
@@ -126,5 +128,97 @@ func TestDatabaseSnapshotTableBinarySearchParity(t *testing.T) {
 		}
 	}); allocs != 0 {
 		t.Fatalf("DatabaseSnapshot.Table allocs=%v want=0", allocs)
+	}
+}
+
+func TestEncodeCheckpointGroupCertificateIntoZeroAllocs(t *testing.T) {
+	c := checkpointGroupCertificate{
+		sequence:     7,
+		applied:      42,
+		txnHighWater: 42,
+		markerEpoch:  2,
+		markerID:     [16]byte{1, 2, 3, 4},
+		members: []checkpointGroupMember{
+			{
+				nameDigest: sha256.Sum256([]byte("system")),
+				storeID:    [16]byte{10},
+				journalID:  [16]byte{11},
+			},
+			{
+				nameDigest: sha256.Sum256([]byte("user")),
+				storeID:    [16]byte{20},
+				journalID:  [16]byte{21},
+			},
+		},
+	}
+	want, err := encodeCheckpointGroupCertificate(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dst [checkpointGroupSlotBytes]byte
+	var h hash.Hash
+	if err := encodeCheckpointGroupCertificateInto(&dst, &h, c); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(dst[:], want) {
+		t.Fatal("encodeCheckpointGroupCertificateInto mismatch")
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if err := encodeCheckpointGroupCertificateInto(&dst, &h, c); err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("encodeCheckpointGroupCertificateInto allocs=%v want=0", allocs)
+	}
+}
+
+func TestCheckpointGroupUpdateConsecutivePrivateMatchesAndZeroHandleAlloc(t *testing.T) {
+	_, members, _, group := newCheckpointGroupTestStore(t, 128)
+	// Warm up backing buffers so steady-state UpdateConsecutivePrivate measures handle reuse only.
+	for i := range 2 {
+		if err := group.UpdateConsecutivePrivate(uint64(i+1), uint64(i+1), members, defaultTxnLimits(),
+			func(tx *DatabaseBatch) error {
+				for _, m := range members {
+					wb, err := tx.Table(m.Name)
+					if err != nil {
+						return err
+					}
+					if err := wb.Put([]byte("k"), []byte(`{"n":1}`)); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if group.batch.private {
+		t.Fatal("batch.private remained true after UpdateConsecutivePrivate")
+	}
+	next := uint64(3)
+	allocs := testing.AllocsPerRun(16, func() {
+		idx := next
+		next++
+		if err := group.UpdateConsecutivePrivate(idx, idx, members, defaultTxnLimits(),
+			func(tx *DatabaseBatch) error {
+				for _, m := range members {
+					wb, err := tx.Table(m.Name)
+					if err != nil {
+						return err
+					}
+					if err := wb.Put([]byte("k"), []byte(`{"n":2}`)); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !raceDetectorEnabled && allocs != 0 {
+		t.Fatalf("UpdateConsecutivePrivate allocs=%v want=0", allocs)
+	}
+	if err := group.Checkpoint(); err != nil {
+		t.Fatal(err)
 	}
 }

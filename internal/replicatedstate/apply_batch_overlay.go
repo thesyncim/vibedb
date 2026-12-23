@@ -188,9 +188,9 @@ func (o *logicalOverlay) rebuildSlots() {
 	}
 }
 
-func (o *logicalOverlay) ensureInsertRoom() {
+func (o *logicalOverlay) ensureInsertRoom() bool {
 	if len(o.slots) != 0 && (len(o.entries)+1)*4 <= len(o.slots)*3 {
-		return
+		return false
 	}
 	size := 8
 	if len(o.slots) != 0 {
@@ -205,6 +205,7 @@ func (o *logicalOverlay) ensureInsertRoom() {
 		o.slots = make([]uint32, size)
 	}
 	o.rebuildSlots()
+	return true
 }
 
 func (o *logicalOverlay) find(key []byte, hash uint64) (index, slot int, found bool) {
@@ -282,6 +283,29 @@ func (o *logicalOverlay) recordMutation(
 	)
 }
 
+func (o *logicalOverlay) ensureArenaRoom(extra int) {
+	need := len(o.arena) + extra
+	if need <= cap(o.arena) {
+		return
+	}
+	newCap := cap(o.arena) * 2
+	if newCap < need {
+		newCap = need
+	}
+	if newCap < 1024 {
+		newCap = 1024
+	}
+	// Never overshoot maxNormalBatchRetainedBufferBytes via doubling when the
+	// batch actually fits inside the retention budget; otherwise release() drops
+	// the arena to nil and forces full cold reallocation on every batch.
+	if need <= maxNormalBatchRetainedBufferBytes && newCap > maxNormalBatchRetainedBufferBytes {
+		newCap = maxNormalBatchRetainedBufferBytes
+	}
+	grown := make([]byte, len(o.arena), newCap)
+	copy(grown, o.arena)
+	o.arena = grown
+}
+
 func (o *logicalOverlay) recordResolved(
 	key, value []byte,
 	deleted bool,
@@ -293,14 +317,16 @@ func (o *logicalOverlay) recordResolved(
 	afterDigest [sha256.Size]byte,
 ) error {
 	hash := overlayKeyHash(key)
-	index, _, found := o.find(key, hash)
+	index, slot, found := o.find(key, hash)
 	baseLoaded := false
 	if !found {
-		o.ensureInsertRoom()
-		_, slot, _ := o.find(key, hash)
+		if o.ensureInsertRoom() {
+			_, slot, _ = o.find(key, hash)
+		}
 		entry := logicalOverlayEntry{
 			hash: hash, keyOffset: len(o.arena), keyLength: len(key),
 		}
+		o.ensureArenaRoom(len(key) + len(value))
 		o.arena = append(o.arena, key...)
 		if baseKnown {
 			entry.baseFound = knownBaseFound
@@ -358,11 +384,28 @@ func (o *logicalOverlay) recordResolved(
 	entry.valueOffset = len(o.arena)
 	entry.valueLength = len(value)
 	entry.deleted = deleted
-	o.arena = append(o.arena, value...)
+	if len(value) != 0 {
+		o.ensureArenaRoom(len(value))
+		o.arena = append(o.arena, value...)
+	}
 	documents, bytes := o.contribution(entry)
 	o.netDocuments += documents
 	o.netBytes += bytes
 	return nil
+}
+
+func (o *logicalOverlay) containsKey(key []byte) (bool, error) {
+	hash := overlayKeyHash(key)
+	if index, _, found := o.find(key, hash); found {
+		return !o.entries[index].deleted, nil
+	}
+	if o.live != nil {
+		return o.live.ContainsKey(key)
+	}
+	if o.base != nil {
+		return o.base.ContainsKey(key)
+	}
+	return false, nil
 }
 
 func (o *logicalOverlay) appendRaw(dst, key []byte) ([]byte, bool, error) {
