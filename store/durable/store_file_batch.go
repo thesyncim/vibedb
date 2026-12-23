@@ -240,9 +240,11 @@ func (b *WriteBatch) probe(key []byte) (int, int) {
 // Normal writes and recovery differ in admission and duplicate policy,
 // but own the same bytes and index them in exactly the same order.
 func (b *WriteBatch) appendEntry(key, src []byte, remove bool, slot int) {
-	// Grow large entry arrays with the index instead of copying them
-	// several times per doubling. Recovery may exceed the current hint.
-	if n := len(b.entries); n >= 256 && n == cap(b.entries) && n < b.positionHint {
+	// Grow large entry arrays toward the hint instead of copying them several
+	// times per doubling. Recovery may exceed the current hint.
+	if n := len(b.entries); n == 0 && cap(b.entries) == 0 && b.positionHint >= 32 {
+		b.entries = make([]writeBatchEntry, 0, min(b.positionHint, 256))
+	} else if n >= 32 && n == cap(b.entries) && n < b.positionHint {
 		entries := make([]writeBatchEntry, n, min(n*2, b.positionHint))
 		copy(entries, b.entries)
 		b.entries = entries
