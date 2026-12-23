@@ -1562,6 +1562,19 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 	obsTS := resp.ObservedTimestamp()
 	e.observeShardTimestamp(obsTS)
 	attempt, hasAttempt := ctx.Value(replicatedSQLSnapshotKey{}).(*replicatedSQLAttempt)
+	if hasAttempt && attempt.directTarget != nil && attempt.directTarget.RawColwire != nil && attempt.directTarget.RawColwire.Populated {
+		raw := attempt.directTarget.RawColwire
+		rows := uint64(raw.RowCount)
+		bytes := raw.WireBytes
+		if err := checkAggregate(p, rows, bytes); err != nil {
+			raw.Populated = false
+			raw.Buf = raw.Buf[:0]
+			return nil, err
+		}
+		e.metrics.observeResult(rows, bytes)
+		attempt.result = Result{Kind: resp.Kind, ReadCut: call.req.ReadCut, ObservedTimestamp: obsTS, Columns: resp.Columns}
+		return &attempt.result, nil
+	}
 	if hasAttempt && attempt.directTarget != nil && attempt.directTarget.Populated {
 		rows := uint64(attempt.directTarget.RowCount)
 		bytes := attempt.directTarget.WireBytes

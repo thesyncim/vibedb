@@ -384,15 +384,21 @@ func (p *Parser) consumeUnsupportedParenthesized() error {
 }
 
 func tokenTextEqual(tok token, value string) bool {
-	return tok.kind == tokIdent && strings.EqualFold(tok.text, value)
+	return tok.kind == tokIdent && equalFoldASCII(tok.text, value)
 }
 
 func recognizedDropObjectKind(value string) bool {
-	switch strings.ToUpper(value) {
-	case "VIEW", "MATERIALIZED", "SCHEMA", "DATABASE",
-		"TYPE", "DOMAIN", "PROCEDURE", "POLICY",
-		"COLLATION":
-		return true
+	switch len(value) {
+	case 4:
+		return equalFoldASCII(value, "VIEW") || equalFoldASCII(value, "TYPE")
+	case 6:
+		return equalFoldASCII(value, "SCHEMA") || equalFoldASCII(value, "DOMAIN") || equalFoldASCII(value, "POLICY")
+	case 8:
+		return equalFoldASCII(value, "DATABASE")
+	case 9:
+		return equalFoldASCII(value, "PROCEDURE") || equalFoldASCII(value, "COLLATION")
+	case 12:
+		return equalFoldASCII(value, "MATERIALIZED")
 	default:
 		return false
 	}

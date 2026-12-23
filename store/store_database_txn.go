@@ -477,20 +477,19 @@ func (d *Database) Update(fn func(*DatabaseBatch) error) error {
 		return errors.New("vibedb: Database.Update requires a function")
 	}
 	var targetsBuf [defaultHeapMaxTxnTables]*Table
-	d.mu.RLock()
-	var targets []*Table
-	if len(d.collections) <= len(targetsBuf) {
-		targets = targetsBuf[:0]
-	} else {
-		targets = make([]*Table, 0, len(d.collections))
-	}
-	for _, collection := range d.collections {
-		targets = append(targets, collection)
-	}
-	d.mu.RUnlock()
-	if len(targets) == 0 {
+	dir := d.dir.Load()
+	if dir == nil || len(dir.ordered) == 0 {
 		var batch DatabaseBatch
 		return fn(&batch)
+	}
+	var targets []*Table
+	if len(dir.ordered) <= len(targetsBuf) {
+		targets = targetsBuf[:0]
+	} else {
+		targets = make([]*Table, 0, len(dir.ordered))
+	}
+	for _, entry := range dir.ordered {
+		targets = append(targets, entry.table)
 	}
 	return UpdateTables(targets, fn)
 }

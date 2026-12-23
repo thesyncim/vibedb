@@ -3,6 +3,7 @@ package colwire
 import (
 	"encoding/binary"
 	"math/bits"
+	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 )
@@ -13,8 +14,9 @@ import (
 const (
 	// Mode bytes 0 to 64 are frame of reference at that width: varint base,
 	// values-base packed.
-	vecDelta = 65 // varint first, varint minimum step, u8 width, steps-minimum packed
-	vecRLE   = 66 // uvarint runs, vector of run values, vector of run lengths-1
+	vecDelta    = 65 // varint first, varint minimum step, u8 width, steps-minimum packed
+	vecRLE      = 66 // uvarint runs, vector of run values, vector of run lengths-1
+	vecFORDelta = 67 // u64 LE base, u8 width, packed zigzag delta-1 residuals
 )
 
 func varintLen(v int64) int {
@@ -34,9 +36,12 @@ type vecStats struct {
 	runs           int
 	forBits        int
 	stepBits       int
+	forDeltaBits   uint8
 	forSize        int
 	deltaSize      int
+	forDeltaSize   int
 	deltaUsable    bool
+	forDeltaUsable bool
 	runsWorthwhile bool
 }
 
@@ -45,6 +50,7 @@ func statVec(vals []int64) vecStats {
 	first := vals[0]
 	lo, hi := first, first
 	var stepLo, stepHi int64
+	var orZigzag uint64
 	if n > 1 {
 		stepLo = int64(uint64(vals[1]) - uint64(first))
 		stepHi = stepLo
@@ -57,6 +63,7 @@ func statVec(vals []int64) vecStats {
 		step := int64(uint64(v) - uint64(prev))
 		stepLo = min(stepLo, step)
 		stepHi = max(stepHi, step)
+		orZigzag |= uint64((step << 1) ^ (step >> 63))
 		if v == prev {
 			same++
 		}
@@ -69,6 +76,20 @@ func statVec(vals []int64) vecStats {
 		s.stepBits = bits.Len64(uint64(s.maxStep) - uint64(s.minStep))
 		s.deltaSize = 2 + varintLen(first) + varintLen(s.minStep) + columnbatch.PackedByteLen(n-1, s.stepBits)
 		s.deltaUsable = s.deltaSize < s.forSize
+		s.forDeltaBits = uint8(bits.Len64(orZigzag))
+		if s.forDeltaBits < 64 {
+			if packedLen, ok := BitpackByteLen(n-1, s.forDeltaBits); ok {
+				s.forDeltaSize = 10 + packedLen
+				best := s.forSize
+				if s.deltaUsable {
+					best = s.deltaSize
+				}
+				if s.forDeltaSize < best {
+					s.forDeltaUsable = true
+					s.deltaUsable = false
+				}
+			}
+		}
 	}
 	s.runsWorthwhile = s.runs*4 <= n && s.runs < n
 	return s
@@ -110,20 +131,33 @@ func (e *Encoder) appendPlanned(dst []byte, vals []int64, p *vecPlan) []byte {
 		runVals, runLens := e.runScratch(vals, p.stats.runs)
 		dst = append(dst, vecRLE)
 		dst = binary.AppendUvarint(dst, uint64(p.stats.runs))
-		dst = appendPlainVec(dst, runVals, &p.rv)
-		return appendPlainVec(dst, runLens, &p.rl)
+		dst = e.appendPlainVec(dst, runVals, &p.rv)
+		return e.appendPlainVec(dst, runLens, &p.rl)
 	}
-	return appendPlainVec(dst, vals, &p.stats)
+	return e.appendPlainVec(dst, vals, &p.stats)
 }
 
 func (s *vecStats) plainSize() int {
+	if s.forDeltaUsable {
+		return s.forDeltaSize
+	}
 	if s.deltaUsable {
 		return s.deltaSize
 	}
 	return s.forSize
 }
 
-func appendPlainVec(dst []byte, vals []int64, s *vecStats) []byte {
+func (e *Encoder) appendPlainVec(dst []byte, vals []int64, s *vecStats) []byte {
+	if s.forDeltaUsable {
+		dst = append(dst, vecFORDelta)
+		uvals := unsafe.Slice((*uint64)(unsafe.Pointer(unsafe.SliceData(vals))), len(vals))
+		var ok bool
+		dst, e.forDeltaScratch, _, ok = FORDeltaEncodeU64Into(dst, uvals, e.forDeltaScratch)
+		if ok {
+			return dst
+		}
+		dst = dst[:len(dst)-1]
+	}
 	if s.deltaUsable {
 		dst = append(dst, vecDelta)
 		dst = binary.AppendVarint(dst, vals[0])
@@ -260,6 +294,31 @@ func (d *Decoder) readModeVec(r *reader, mode byte, n int) []int64 {
 			return nil
 		}
 		columnbatch.UnpackDeltaInt64(out, packed, first, minStep, bw)
+		return out
+	case mode == vecFORDelta:
+		if n < 2 || len(r.b)-r.off < 9 {
+			r.bad = true
+			return nil
+		}
+		bw := r.b[r.off+8]
+		need, ok := BitpackByteLen(n-1, bw)
+		if !ok || need > len(r.b)-r.off-9 {
+			r.bad = true
+			return nil
+		}
+		raw := r.bytes(9 + need)
+		if r.bad {
+			return nil
+		}
+		out := d.takeInts(r, n)
+		if r.bad {
+			return nil
+		}
+		uout := unsafe.Slice((*uint64)(unsafe.Pointer(unsafe.SliceData(out))), n)
+		if _, ok := FORDeltaDecodeU64Into(uout[:0], raw, n); !ok {
+			r.bad = true
+			return nil
+		}
 		return out
 	default:
 		r.bad = true

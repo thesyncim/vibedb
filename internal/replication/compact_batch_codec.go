@@ -2,11 +2,14 @@ package replication
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"hash"
 	"hash/crc32"
 	"math"
 	"slices"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
@@ -42,6 +45,11 @@ const (
 	rmbModeTemplate uint8 = 1
 
 	rmbFlagHasAux uint8 = 1 << 0
+
+	rmbAuxTimes     uint8 = 1 << 0
+	rmbAuxCompare   uint8 = 1 << 1
+	rmbAuxReturnDoc uint8 = 1 << 2
+	rmbAuxMask      uint8 = rmbAuxTimes | rmbAuxCompare | rmbAuxReturnDoc
 
 	rmbKeyRaw       uint8 = 0
 	rmbKeyPrefix    uint8 = 1
@@ -121,6 +129,8 @@ type CompactBatchEncoder struct {
 	auxHoles    [rmbMaxHoles]rmbBytesSpan
 	tmplStatic  []byte
 	auxBuf      []byte
+	cmdBuf      []byte
+	cmdSpans    []rmbBytesSpan
 }
 
 // EncodeInto compresses muts into dst[:...] as an RMB1 frame and returns the
@@ -146,7 +156,7 @@ func (e *CompactBatchEncoder) EncodeInto(dst []byte, muts []Mutation) ([]byte, e
 
 	hasAux := false
 	for i := range muts {
-		if muts[i].Times != nil || muts[i].Kind.carriesCompare() {
+		if muts[i].Times != nil || muts[i].Kind.carriesCompare() || muts[i].ReturnDoc {
 			hasAux = true
 			break
 		}
@@ -343,10 +353,13 @@ func encodeAux(dst []byte, muts []Mutation) []byte {
 		m := &muts[i]
 		var f uint8
 		if m.Times != nil {
-			f |= 1
+			f |= rmbAuxTimes
 		}
 		if m.Kind.carriesCompare() {
-			f |= 2
+			f |= rmbAuxCompare
+		}
+		if m.ReturnDoc {
+			f |= rmbAuxReturnDoc
 		}
 		dst = append(dst, f)
 		if m.Times != nil {
@@ -1210,16 +1223,16 @@ func (c *CompactBatchCursor) Open(src []byte) ([]byte, error) {
 			}
 			af := body[pos]
 			pos++
-			if af&^3 != 0 {
+			if af&^rmbAuxMask != 0 {
 				return nil, ErrCompactBatchCorrupt
 			}
-			if af&1 != 0 {
+			if af&rmbAuxTimes != 0 {
 				if pos+hlc.StatementTimesBytes > len(body) {
 					return nil, ErrCompactBatchCorrupt
 				}
 				pos += hlc.StatementTimesBytes
 			}
-			if af&2 != 0 {
+			if af&rmbAuxCompare != 0 {
 				if pos+MutationDigestCompareBytes > len(body) {
 					return nil, ErrCompactBatchCorrupt
 				}
@@ -1356,6 +1369,30 @@ func (c *CompactBatchCursor) Open(src []byte) ([]byte, error) {
 // Rows returns the total number of mutations in the opened batch.
 func (c *CompactBatchCursor) Rows() int { return c.rows }
 
+// NextMutationInto decodes the next mutation as a MutationView directly into
+// caller-owned keyDst, valDst, and timesDst with O(1) RAM and zero heap
+// allocations warm. Returns ok=false once all rows have been streamed.
+func (c *CompactBatchCursor) NextMutationInto(keyDst, valDst []byte, timesDst *hlc.StatementTimes) (
+	view MutationView, ok bool, err error,
+) {
+	kind, key, val, hasTimes, expLen, expDigest, returnDoc, hasMore, decErr := c.nextRowInto(keyDst, valDst, timesDst)
+	if decErr != nil || !hasMore {
+		return MutationView{}, false, decErr
+	}
+	view = MutationView{
+		Kind:                kind,
+		Key:                 key,
+		Value:               val,
+		ReturnDoc:           returnDoc,
+		ExpectedValueLength: expLen,
+		ExpectedValueDigest: expDigest,
+	}
+	if hasTimes && timesDst != nil {
+		view.Times = timesDst
+	}
+	return view, true, nil
+}
+
 // NextRowInto decodes the next mutation directly into caller-owned keyDst and
 // valDst with O(1) RAM and zero heap allocations warm. Returns hasMore=false
 // once all rows have been streamed.
@@ -1368,11 +1405,25 @@ func (c *CompactBatchCursor) NextRowInto(keyDst, valDst []byte, timesDst *hlc.St
 	ok bool,
 	err error,
 ) {
+	kind, key, val, hasTimes, expLen, expDigest, _, ok, err = c.nextRowInto(keyDst, valDst, timesDst)
+	return kind, key, val, hasTimes, expLen, expDigest, ok, err
+}
+
+func (c *CompactBatchCursor) nextRowInto(keyDst, valDst []byte, timesDst *hlc.StatementTimes) (
+	kind MutationKind,
+	key, val []byte,
+	hasTimes bool,
+	expLen uint64,
+	expDigest Digest,
+	returnDoc bool,
+	ok bool,
+	err error,
+) {
 	if c.rowIdx >= c.rows {
 		if c.valPos != len(c.body) {
-			return 0, nil, nil, false, 0, Digest{}, false, ErrCompactBatchCorrupt
+			return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 		}
-		return 0, nil, nil, false, 0, Digest{}, false, nil
+		return 0, nil, nil, false, 0, Digest{}, false, false, nil
 	}
 	row := c.rowIdx
 	c.rowIdx++
@@ -1383,14 +1434,14 @@ func (c *CompactBatchCursor) NextRowInto(keyDst, valDst []byte, timesDst *hlc.St
 	case rmbKeyRaw:
 		kb, next, valid := readUvarintBytes(c.body, c.keyPos)
 		if !valid {
-			return 0, nil, nil, false, 0, Digest{}, false, ErrCompactBatchCorrupt
+			return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 		}
 		key = append(key, kb...)
 		c.keyPos = next
 	case rmbKeyPrefix:
 		sb, next, valid := readUvarintBytes(c.body, c.keyPos)
 		if !valid {
-			return 0, nil, nil, false, 0, Digest{}, false, ErrCompactBatchCorrupt
+			return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 		}
 		key = append(key, c.keyPrefix...)
 		key = append(key, sb...)
@@ -1402,7 +1453,7 @@ func (c *CompactBatchCursor) NextRowInto(keyDst, valDst []byte, timesDst *hlc.St
 		} else {
 			u, n := binary.Uvarint(c.body[c.keyPos:])
 			if n <= 0 {
-				return 0, nil, nil, false, 0, Digest{}, false, ErrCompactBatchCorrupt
+				return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 			}
 			c.keyPos += n
 			num = c.keyPrev + zigzagDecode(u)
@@ -1412,7 +1463,7 @@ func (c *CompactBatchCursor) NextRowInto(keyDst, valDst []byte, timesDst *hlc.St
 		key = formatKeySuffixUint(key, num, c.keyPadWidth)
 	}
 	if len(key) > MaxMutationKeyBytes {
-		return 0, nil, nil, false, 0, Digest{}, false, ErrCompactBatchCorrupt
+		return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 	}
 
 	// 2. Decode kind.
@@ -1426,33 +1477,34 @@ func (c *CompactBatchCursor) NextRowInto(keyDst, valDst []byte, timesDst *hlc.St
 	if c.flags&rmbFlagHasAux != 0 {
 		af := c.body[c.auxPos]
 		c.auxPos++
-		if af&1 != 0 {
+		if af&rmbAuxTimes != 0 {
 			if timesDst != nil {
 				copy(timesDst[:], c.body[c.auxPos:c.auxPos+hlc.StatementTimesBytes])
 			}
 			c.auxPos += hlc.StatementTimesBytes
 			hasTimes = true
 		}
-		if af&2 != 0 {
+		if af&rmbAuxCompare != 0 {
 			expLen = binary.LittleEndian.Uint64(c.body[c.auxPos : c.auxPos+8])
 			copy(expDigest[:], c.body[c.auxPos+8:c.auxPos+MutationDigestCompareBytes])
 			c.auxPos += MutationDigestCompareBytes
 		}
+		returnDoc = af&rmbAuxReturnDoc != 0
 	}
 
 	// 4. Decode value.
 	val = valDst[:0]
 	if !kind.StoresRow() {
-		return kind, key, val, hasTimes, expLen, expDigest, true, nil
+		return kind, key, val, hasTimes, expLen, expDigest, returnDoc, true, nil
 	}
 	if c.mode == rmbModeRaw {
 		vb, next, valid := readUvarintBytes(c.body, c.valPos)
 		if !valid || len(vb) > MaxMutationValueBytes {
-			return 0, nil, nil, false, 0, Digest{}, false, ErrCompactBatchCorrupt
+			return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 		}
 		val = append(val, vb...)
 		c.valPos = next
-		return kind, key, val, hasTimes, expLen, expDigest, true, nil
+		return kind, key, val, hasTimes, expLen, expDigest, returnDoc, true, nil
 	}
 
 	var tid uint8
@@ -1460,7 +1512,7 @@ func (c *CompactBatchCursor) NextRowInto(keyDst, valDst []byte, timesDst *hlc.St
 		tid = 0
 	} else {
 		if c.valPos >= len(c.body) {
-			return 0, nil, nil, false, 0, Digest{}, false, ErrCompactBatchCorrupt
+			return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 		}
 		tid = c.body[c.valPos]
 		c.valPos++
@@ -1468,14 +1520,14 @@ func (c *CompactBatchCursor) NextRowInto(keyDst, valDst []byte, timesDst *hlc.St
 	if tid == rmbRawSentinel {
 		vb, next, valid := readUvarintBytes(c.body, c.valPos)
 		if !valid || len(vb) > MaxMutationValueBytes {
-			return 0, nil, nil, false, 0, Digest{}, false, ErrCompactBatchCorrupt
+			return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 		}
 		val = append(val, vb...)
 		c.valPos = next
-		return kind, key, val, hasTimes, expLen, expDigest, true, nil
+		return kind, key, val, hasTimes, expLen, expDigest, returnDoc, true, nil
 	}
 	if int(tid) >= c.tmplCount {
-		return 0, nil, nil, false, 0, Digest{}, false, ErrCompactBatchCorrupt
+		return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 	}
 	td := &c.templates[tid]
 	static := c.body[td.staticOff : td.staticOff+td.staticLen]
@@ -1492,12 +1544,12 @@ func (c *CompactBatchCursor) NextRowInto(keyDst, valDst []byte, timesDst *hlc.St
 			val = append(val, c.body[hs.constOff:hs.constOff+hs.constLen]...)
 		case rmbHoleDict:
 			if c.valPos >= len(c.body) {
-				return 0, nil, nil, false, 0, Digest{}, false, ErrCompactBatchCorrupt
+				return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 			}
 			code := int(c.body[c.valPos])
 			c.valPos++
 			if code >= int(hs.dictCount) {
-				return 0, nil, nil, false, 0, Digest{}, false, ErrCompactBatchCorrupt
+				return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 			}
 			sp := c.dictEntries[int(hs.dictStart)+code]
 			val = append(val, c.body[sp.off:sp.off+sp.len]...)
@@ -1509,7 +1561,7 @@ func (c *CompactBatchCursor) NextRowInto(keyDst, valDst []byte, timesDst *hlc.St
 			} else {
 				u, n := binary.Uvarint(c.body[c.valPos:])
 				if n <= 0 {
-					return 0, nil, nil, false, 0, Digest{}, false, ErrCompactBatchCorrupt
+					return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 				}
 				c.valPos += n
 				iv = hs.prevInt + zigzagDecode(u)
@@ -1519,7 +1571,7 @@ func (c *CompactBatchCursor) NextRowInto(keyDst, valDst []byte, timesDst *hlc.St
 		case rmbHoleStrPrefix:
 			tb, next, valid := readUvarintBytes(c.body, c.valPos)
 			if !valid {
-				return 0, nil, nil, false, 0, Digest{}, false, ErrCompactBatchCorrupt
+				return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 			}
 			val = append(val, c.body[hs.constOff:hs.constOff+hs.constLen]...)
 			val = append(val, tb...)
@@ -1527,17 +1579,59 @@ func (c *CompactBatchCursor) NextRowInto(keyDst, valDst []byte, timesDst *hlc.St
 		default:
 			vb, next, valid := readUvarintBytes(c.body, c.valPos)
 			if !valid {
-				return 0, nil, nil, false, 0, Digest{}, false, ErrCompactBatchCorrupt
+				return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 			}
 			val = append(val, vb...)
 			c.valPos = next
 		}
 		if len(val) > MaxMutationValueBytes {
-			return 0, nil, nil, false, 0, Digest{}, false, ErrCompactBatchCorrupt
+			return 0, nil, nil, false, 0, Digest{}, false, false, ErrCompactBatchCorrupt
 		}
 	}
 	val = append(val, static[staticAt:]...)
-	return kind, key, val, hasTimes, expLen, expDigest, true, nil
+	return kind, key, val, hasTimes, expLen, expDigest, returnDoc, true, nil
+}
+
+type compactBatchCursorScratch struct {
+	cursor         CompactBatchCursor
+	key            [MaxMutationKeyBytes]byte
+	val            []byte
+	times          hlc.StatementTimes
+	hash           hash.Hash
+	framing        [8]byte
+	relationHeader [relationBatchHeaderBytes]byte
+	mutationHeader [mutationHeaderBytes]byte
+	compare        [mutationDigestCompareBytes]byte
+	digest         [sha256.Size]byte
+}
+
+var compactBatchCursorScratchPool = sync.Pool{
+	New: func() any {
+		return &compactBatchCursorScratch{val: make([]byte, 0, 1024)}
+	},
+}
+
+// AcquireCompactBatchCursor borrows a reusable CompactBatchCursor for O(1)-RAM
+// streaming validation or inspection. Call ReleaseCompactBatchCursor when done.
+func AcquireCompactBatchCursor() *CompactBatchCursor {
+	return compactBatchCursorPool.Get().(*CompactBatchCursor)
+}
+
+// ReleaseCompactBatchCursor returns a cursor previously obtained from
+// AcquireCompactBatchCursor.
+func ReleaseCompactBatchCursor(c *CompactBatchCursor) {
+	if c == nil {
+		return
+	}
+	c.body = nil
+	c.keyPrefix = nil
+	c.staticBuf = nil
+	c.dictEntries = c.dictEntries[:0]
+	compactBatchCursorPool.Put(c)
+}
+
+var compactBatchCursorPool = sync.Pool{
+	New: func() any { return new(CompactBatchCursor) },
 }
 
 // --- Shared helpers ---

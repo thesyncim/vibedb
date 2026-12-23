@@ -61,3 +61,55 @@ func BenchmarkSetKernel(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkSetKernelHighCard(b *testing.B) {
+	const leftN, rightN = 32768, 32768
+	leftRows := make([][]string, leftN)
+	rightRows := make([][]string, rightN)
+	for row := range leftN {
+		leftRows[row] = []string{
+			fmt.Sprintf("%d", row),
+			fmt.Sprintf("%q", fmt.Sprintf("tenant-%06d", row)),
+		}
+	}
+	for row := range rightN {
+		rightRows[row] = []string{
+			fmt.Sprintf("%d", row+leftN/2),
+			fmt.Sprintf("%q", fmt.Sprintf("tenant-%06d", row+leftN/2)),
+		}
+	}
+	left := buildSetTestSpool(b, leftRows)
+	right := buildSetTestSpool(b, rightRows)
+	for _, test := range [...]struct {
+		name string
+		op   setOperation
+	}{
+		{"union_distinct", setUnionDistinct},
+		{"intersect_distinct", setIntersectDistinct},
+		{"except_distinct", setExceptDistinct},
+	} {
+		b.Run(test.name, func(b *testing.B) {
+			var executor setExecutor
+			var frame statementFrame
+			if err := frame.begin(ExecOptions{IntermediateBytes: -1}); err != nil {
+				b.Fatal(err)
+			}
+			charge, err := executor.execute(test.op, &left, &right, &frame, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			frame.intermediate.release(charge)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				charge, err = executor.execute(test.op, &left, &right, &frame, nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				setSink += executor.result.rows
+				frame.intermediate.release(charge)
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/(float64(b.N)*float64(leftN+rightN)), "ns/row")
+		})
+	}
+}

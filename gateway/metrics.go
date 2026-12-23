@@ -132,9 +132,10 @@ type metricsShard struct {
 // readers never contend on a shared counter cache line; a caller reads a
 // consistent-enough view with Snapshot. It is not copied by value.
 type Metrics struct {
-	pool sync.Pool
-	mu   sync.Mutex
-	all  []*metricsShard
+	pool   sync.Pool
+	mu     sync.Mutex
+	all    []*metricsShard
+	shards atomic.Pointer[[]*metricsShard]
 }
 
 func (m *Metrics) acquireShard() *metricsShard {
@@ -144,6 +145,9 @@ func (m *Metrics) acquireShard() *metricsShard {
 	s := new(metricsShard)
 	m.mu.Lock()
 	m.all = append(m.all, s)
+	snap := make([]*metricsShard, len(m.all))
+	copy(snap, m.all)
+	m.shards.Store(&snap)
 	m.mu.Unlock()
 	return s
 }
@@ -261,9 +265,10 @@ func (m *Metrics) ObserveWriteLatency(d time.Duration) {
 
 // Snapshot returns a plain copy of the current counters and latency histograms.
 func (m *Metrics) Snapshot() MetricsSnapshot {
-	m.mu.Lock()
-	shards := m.all
-	m.mu.Unlock()
+	var shards []*metricsShard
+	if ptr := m.shards.Load(); ptr != nil {
+		shards = *ptr
+	}
 	var snap MetricsSnapshot
 	for _, s := range shards {
 		snap.RouteSingle += s.routeSingle.Load()
