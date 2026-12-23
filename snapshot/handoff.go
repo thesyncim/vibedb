@@ -51,16 +51,16 @@ func (h Handoff) encodeTicket(p Position, r *claimRegistration) (string, error) 
 	}
 	// Preserve the on-disk ticket exactly, without formatting the same
 	// position three times or constructing an unbounded name+position.
-	hash := sha256.New()
-	hash.Write([]byte(h.Name))
-	hash.Write([]byte{0})
-	hash.Write(p.appendTo(buf[:0]))
-	var sum [sha256.Size]byte
+	var keyStack [256]byte
+	keyBuf := append(keyStack[:0], h.Name...)
+	keyBuf = append(keyBuf, 0)
+	keyBuf = p.appendTo(keyBuf)
+	sum := sha256.Sum256(keyBuf)
 	if r != nil {
-		hex.Encode(r.ticketBuf[:], hash.Sum(sum[:0]))
+		hex.Encode(r.ticketBuf[:], sum[:])
 		return byteview.String(r.ticketBuf[:]), nil
 	}
-	hex.Encode(buf[:64], hash.Sum(sum[:0]))
+	hex.Encode(buf[:64], sum[:])
 	return string(buf[:64]), nil
 }
 
