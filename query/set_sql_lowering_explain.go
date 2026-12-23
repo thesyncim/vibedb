@@ -16,6 +16,7 @@ type explainSQLSetDocument struct {
 type explainSQLSetPlan struct {
 	Node       string             `json:"node"`
 	AccessPath string             `json:"access_path"`
+	Engine     string             `json:"engine,omitempty"`
 	Scope      string             `json:"scope"`
 	Output     []string           `json:"output"`
 	Expression *explainSQLSetNode `json:"expression"`
@@ -58,10 +59,15 @@ func (r *statementSetSQL) explain(
 	if options.IndexCatalogKnown {
 		scope = "source-aware"
 	}
+	analyze := newExplainAnalyze(analysis)
+	engine := ""
+	if analyze != nil {
+		engine = analyze.Engine
+	}
 	document := explainSQLSetDocument{Version: 1, Plan: explainSQLSetPlan{
-		Node: "set", AccessPath: "bounded-set-tree", Scope: scope,
+		Node: "set", AccessPath: "bounded-set-tree", Engine: engine, Scope: scope,
 		Output: r.Columns(), Expression: expression, Tail: r.explainTail(),
-		CTEs: r.explainCTEs(), Analyze: newExplainAnalyze(analysis),
+		CTEs: r.explainCTEs(), Analyze: analyze,
 	}}
 	encoded, err := vibejson.Marshal(&document)
 	if err != nil {
