@@ -336,17 +336,19 @@ type primaryConcurrentPublishSignal struct {
 }
 
 type primaryConcurrentPublishRequest struct {
-	key         []byte
-	canonical   []byte
-	route       storeio.ResidentPrimaryRoute
-	scalarPatch storeio.CommonPrimaryUnifiedScalarPatch
-	rawDelta    int
-	countDelta  int
-	kind        uint8
-	stableSlot  uint8
-	fixedExtent bool
-	fillsEmpty  bool
-	signal      chan primaryConcurrentPublishSignal
+	key               []byte
+	canonical         []byte
+	route             storeio.ResidentPrimaryRoute
+	scalarPatch       storeio.CommonPrimaryUnifiedScalarPatch
+	rawDelta          int
+	countDelta        int
+	kind              uint8
+	stableSlot        uint8
+	fixedExtent       bool
+	fillsEmpty        bool
+	previousWide      bool
+	previousWideKnown bool
+	signal            chan primaryConcurrentPublishSignal
 }
 
 // primaryConcurrentPublisher is a bounded flat-combining handoff. Every
@@ -371,6 +373,26 @@ func (p *primaryConcurrentPublisher) submit(
 	request *primaryConcurrentPublishRequest,
 ) (bool, error) {
 	p.mu.Lock()
+	if !p.running && p.count == 0 {
+		p.running = true
+		p.mu.Unlock()
+
+		var result primaryConcurrentPublishSignal
+		collection.publishSingleConcurrentPrimaryMutation(request, &result)
+
+		p.mu.Lock()
+		var next *primaryConcurrentPublishRequest
+		if p.count == 0 {
+			p.running = false
+		} else {
+			next = p.queue[0]
+		}
+		p.mu.Unlock()
+		if next != nil {
+			next.signal <- primaryConcurrentPublishSignal{leader: true}
+		}
+		return result.handled, result.err
+	}
 	if p.count == len(p.queue) {
 		p.mu.Unlock()
 		return false, nil
@@ -394,6 +416,16 @@ func (p *primaryConcurrentPublisher) submit(
 		}
 		return signal.handled, signal.err
 	}
+}
+
+func (c *Table) publishSingleConcurrentPrimaryMutation(
+	request *primaryConcurrentPublishRequest,
+	result *primaryConcurrentPublishSignal,
+) {
+	single := [1]*primaryConcurrentPublishRequest{request}
+	res := [1]primaryConcurrentPublishSignal{}
+	c.publishConcurrentPrimaryMutationsInto(single[:], res[:])
+	*result = res[0]
 }
 
 func (p *primaryConcurrentPublisher) runOne(collection *Table) {
@@ -426,20 +458,28 @@ func (c *Table) publishConcurrentPrimaryMutations(
 	if len(requests) == 0 {
 		return
 	}
+	var results [primaryConcurrentContextLimit]primaryConcurrentPublishSignal
+	c.publishConcurrentPrimaryMutationsInto(requests, results[:len(requests)])
+	for index, request := range requests {
+		request.signal <- results[index]
+	}
+}
+
+func (c *Table) publishConcurrentPrimaryMutationsInto(
+	requests []*primaryConcurrentPublishRequest,
+	results []primaryConcurrentPublishSignal,
+) {
 	latestView, logicalOK := c.writerLogicalView()
 	latest := latestView.state
 	router := c.primaryRouter.Load()
 	if !logicalOK || latest == nil || router == nil ||
 		router.Generation() != latestView.generation {
-		for _, request := range requests {
-			request.signal <- primaryConcurrentPublishSignal{
-				err: storeio.ErrSegmentedTabletRouterCorrupt,
-			}
+		for index := range requests {
+			results[index].err = storeio.ErrSegmentedTabletRouterCorrupt
 		}
 		return
 	}
 
-	var results [primaryConcurrentContextLimit]primaryConcurrentPublishSignal
 	published := 0
 	c.primaryUnifiedSeen = true
 	journalCovered := c.journalDeltaGeneration.Load()
@@ -534,12 +574,13 @@ func (c *Table) publishConcurrentPrimaryMutations(
 		}
 		var err error
 		if !reused {
-			prepared, err = c.primaryUnifiedOverlay.prepareWithLeafReservation(
+			prepared, err = c.primaryUnifiedOverlay.prepareWithLeafReservationKnownWide(
 				request.route.Bucket, request.route.Hash, generation,
 				request.key, request.canonical, request.rawDelta,
 				request.countDelta, request.kind, request.stableSlot,
 				request.route.Ref.Length, !request.fixedExtent,
 				request.scalarPatch,
+				request.previousWideKnown, request.previousWide,
 			)
 		}
 		if err != nil {
@@ -607,9 +648,6 @@ func (c *Table) publishConcurrentPrimaryMutations(
 	if reuseFence {
 		c.endReaderFence()
 		c.snapshotGate.Unlock()
-	}
-	for index, request := range requests {
-		request.signal <- results[index]
 	}
 }
 
@@ -781,7 +819,7 @@ func (c *Table) tryConcurrentPrimaryPut(
 			route.Bucket, baseRank, storeio.ErrCommonPrimaryLeafCorrupt,
 		)
 	}
-	current, disposition, overlaySlot := c.primaryUnifiedOverlay.lookup(
+	current, disposition, overlaySlot, previousWide := c.primaryUnifiedOverlay.lookupWithWide(
 		route.Bucket, route.Hash, key, logicalView.generation,
 	)
 	pendingRaw, pendingRows :=
@@ -861,16 +899,20 @@ func (c *Table) tryConcurrentPrimaryPut(
 			leafLease.Release()
 			return false, false, nil
 		}
-		var decoded bool
-		context.value, decoded = leaf.AppendValue(context.value[:0], baseRank)
-		if !decoded {
-			leafLease.Release()
-			return false, false, fmt.Errorf(
-				"concurrent put decode fallback bucket=%d rank=%d: %w",
-				route.Bucket, baseRank, storeio.ErrCommonPrimaryLeafCorrupt,
-			)
+		if disposition != primaryUnifiedOverlayValue ||
+			route.Ref.Length == storeio.CommonPrimaryLeafMaxExtentBytes ||
+			c.primaryUnifiedOverlay.nearFull() {
+			var decoded bool
+			context.value, decoded = leaf.AppendValue(context.value[:0], baseRank)
+			if !decoded {
+				leafLease.Release()
+				return false, false, fmt.Errorf(
+					"concurrent put decode fallback bucket=%d rank=%d: %w",
+					route.Bucket, baseRank, storeio.ErrCommonPrimaryLeafCorrupt,
+				)
+			}
+			baseValue = context.value
 		}
-		baseValue = context.value
 	}
 	rawDelta := len(canonical) - oldLen
 	if created {
@@ -893,7 +935,7 @@ func (c *Table) tryConcurrentPrimaryPut(
 	// any stream, shape, dictionary, or extent. This includes delete+restore.
 	// Content that differs from the base remains conservatively wide: even a
 	// same-length integer can widen a leaf-wide FOR/delta stream.
-	fixedExtent := baseFound && bytes.Equal(canonical, baseValue)
+	fixedExtent := baseFound && baseValue != nil && bytes.Equal(canonical, baseValue)
 	var scalarPatch storeio.CommonPrimaryUnifiedScalarPatch
 	scalarPatchAccepted := false
 	if baseFound && countDelta == 0 {
@@ -939,6 +981,8 @@ func (c *Table) tryConcurrentPrimaryPut(
 	request.stableSlot = stableSlot
 	request.fixedExtent = fixedExtent
 	request.fillsEmpty = created && leafWasEmpty
+	request.previousWide = previousWide
+	request.previousWideKnown = true
 	handled, publishErr := c.primaryOverlayPublish.submit(c, request)
 	request.key = nil
 	request.canonical = nil
@@ -950,6 +994,8 @@ func (c *Table) tryConcurrentPrimaryPut(
 	request.stableSlot = 0
 	request.fixedExtent = false
 	request.fillsEmpty = false
+	request.previousWide = false
+	request.previousWideKnown = false
 	if handled && scalarPatchAccepted {
 		c.concurrentPrimaryScalarPatches.Add(1)
 	}
@@ -1065,7 +1111,7 @@ func (c *Table) tryConcurrentPrimaryDelete(
 		leafLease.Release()
 		return false, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	current, disposition, overlaySlot := c.primaryUnifiedOverlay.lookup(
+	current, disposition, overlaySlot, previousWide := c.primaryUnifiedOverlay.lookupWithWide(
 		route.Bucket, route.Hash, key, logicalView.generation,
 	)
 	stableSlot := baseSlot
@@ -1143,6 +1189,8 @@ func (c *Table) tryConcurrentPrimaryDelete(
 	request.stableSlot = stableSlot
 	request.fixedExtent = false
 	request.fillsEmpty = false
+	request.previousWide = previousWide
+	request.previousWideKnown = true
 	handled, publishErr := c.primaryOverlayPublish.submit(c, request)
 	request.key = nil
 	request.canonical = nil
@@ -1154,5 +1202,7 @@ func (c *Table) tryConcurrentPrimaryDelete(
 	request.stableSlot = 0
 	request.fixedExtent = false
 	request.fillsEmpty = false
+	request.previousWide = false
+	request.previousWideKnown = false
 	return handled, handled, publishErr
 }
