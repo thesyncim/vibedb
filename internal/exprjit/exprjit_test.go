@@ -162,9 +162,12 @@ func TestDifferentialFuzz10000Programs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("iter %d VerifyIR: %v", iter, err)
 		}
-		// Ensure both ARM64 and AMD64 emitters + verifiers accept every valid program.
+		// Ensure both ARM64 (nullable + NOT-NULL) and AMD64 emitters + verifiers accept every valid program.
 		if _, _, err := EmitARM64(vp); err != nil {
 			t.Fatalf("iter %d EmitARM64: %v", iter, err)
+		}
+		if _, _, err := EmitARM64NoNull(vp); err != nil {
+			t.Fatalf("iter %d EmitARM64NoNull: %v", iter, err)
 		}
 		if _, err := EmitAMD64(vp); err != nil {
 			t.Fatalf("iter %d EmitAMD64: %v", iter, err)
@@ -179,38 +182,43 @@ func TestDifferentialFuzz10000Programs(t *testing.T) {
 		}
 
 		rows := rowSchedule[iter%len(rowSchedule)]
-		inA := EvalInput{RowCount: rows, RowBase: iter & 255, Cols: cols, OutIndices: idxA, GroupSums: gSumA, GroupCounts: gCntA}
-		inB := EvalInput{RowCount: rows, RowBase: iter & 255, Cols: cols, OutIndices: idxB, GroupSums: gSumB, GroupCounts: gCntB}
-		for c := range p.NumCols {
-			if rng.IntN(2) == 0 {
-				inA.ColNulls[c] = nulls[c]
-				inB.ColNulls[c] = nulls[c]
+		// Test BOTH all-NOT-NULL (exercises specialized codeNoNullPtr) AND nullable paths.
+		for pass := range 2 {
+			inA := EvalInput{RowCount: rows, RowBase: iter & 255, Cols: cols, OutIndices: idxA, GroupSums: gSumA, GroupCounts: gCntA}
+			inB := EvalInput{RowCount: rows, RowBase: iter & 255, Cols: cols, OutIndices: idxB, GroupSums: gSumB, GroupCounts: gCntB}
+			if pass == 1 {
+				for c := range p.NumCols {
+					if rng.IntN(2) == 0 {
+						inA.ColNulls[c] = nulls[c]
+						inB.ColNulls[c] = nulls[c]
+					}
+				}
 			}
-		}
-		if p.Sink == SinkGroupCodeSum {
-			clear(gSumA[:p.MaxGroups])
-			clear(gCntA[:p.MaxGroups])
-			clear(gSumB[:p.MaxGroups])
-			clear(gCntB[:p.MaxGroups])
-		}
+			if p.Sink == SinkGroupCodeSum {
+				clear(gSumA[:p.MaxGroups])
+				clear(gCntA[:p.MaxGroups])
+				clear(gSumB[:p.MaxGroups])
+				clear(gCntB[:p.MaxGroups])
+			}
 
-		var resA, resB EvalResult
-		if err := EvalInterpreted(p, &inA, &resA); err != nil {
-			t.Fatalf("iter %d interp: %v", iter, err)
-		}
-		if err := cp.Eval(&inB, &resB); err != nil {
-			t.Fatalf("iter %d jit: %v", iter, err)
-		}
-		if resA != resB {
-			t.Fatalf("iter %d rows=%d sink=%d filt=%d val=%d parity mismatch:\n  nodes=%+v\n  interp=%+v\n  jit=%+v", iter, rows, p.Sink, p.FilterNode, p.ValueNode, p.Nodes, resA, resB)
-		}
-		if p.Sink == SinkFilterIndices && !slices.Equal(idxA[:resA.Count], idxB[:resB.Count]) {
-			t.Fatalf("iter %d filter indices mismatch", iter)
-		}
-		if p.Sink == SinkGroupCodeSum {
-			if !slices.Equal(gSumA[:p.MaxGroups], gSumB[:p.MaxGroups]) ||
-				!slices.Equal(gCntA[:p.MaxGroups], gCntB[:p.MaxGroups]) {
-				t.Fatalf("iter %d group sums/counts mismatch", iter)
+			var resA, resB EvalResult
+			if err := EvalInterpreted(p, &inA, &resA); err != nil {
+				t.Fatalf("iter %d pass %d interp: %v", iter, pass, err)
+			}
+			if err := cp.Eval(&inB, &resB); err != nil {
+				t.Fatalf("iter %d pass %d jit: %v", iter, pass, err)
+			}
+			if resA != resB {
+				t.Fatalf("iter %d pass %d rows=%d sink=%d filt=%d val=%d parity mismatch:\n  nodes=%+v\n  interp=%+v\n  jit=%+v", iter, pass, rows, p.Sink, p.FilterNode, p.ValueNode, p.Nodes, resA, resB)
+			}
+			if p.Sink == SinkFilterIndices && !slices.Equal(idxA[:resA.Count], idxB[:resB.Count]) {
+				t.Fatalf("iter %d pass %d filter indices mismatch", iter, pass)
+			}
+			if p.Sink == SinkGroupCodeSum {
+				if !slices.Equal(gSumA[:p.MaxGroups], gSumB[:p.MaxGroups]) ||
+					!slices.Equal(gCntA[:p.MaxGroups], gCntB[:p.MaxGroups]) {
+					t.Fatalf("iter %d pass %d group sums/counts mismatch", iter, pass)
+				}
 			}
 		}
 	}
@@ -244,6 +252,17 @@ func TestNegativeSecurityVerifiers(t *testing.T) {
 		{"write_args_X0", []uint32{0xD2800000, a64RET}},
 		{"oob_branch", []uint32{0x14000010, a64RET}},
 		{"unguarded_back_branch", []uint32{0xD2800003, 0x54FFFFEB, a64RET}},
+		{"ldp_write_X18", []uint32{0xA9400C92, a64RET}},
+		{"ldp_write_X0", []uint32{0xA9400C80, a64RET}},
+		{"ldp_bad_base_X20", []uint32{0xA9401283, a64RET}},
+		{"ccmp_reads_X28", []uint32{0xFA431384, a64RET}},
+		{"unguarded_unroll_inc", []uint32{0x91001021, a64RET}},
+		{"three_back_branches", []uint32{
+			0x91000421, 0xEB02003F, 0x54FFFFCB,
+			0x91000421, 0xEB02003F, 0x54FFFFCB,
+			0x91000421, 0xEB02003F, 0x54FFFFCB,
+			a64RET,
+		}},
 	}
 	for _, tc := range armCases {
 		if err := VerifyARM64Code(tc.words); err == nil {
