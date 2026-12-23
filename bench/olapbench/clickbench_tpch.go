@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/pipe"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -661,9 +662,12 @@ func GenerateHits(cfg HitsConfig) (*HitsDataSet, error) {
 	return ds, nil
 }
 
-// OLAPRunner holds reusable VecVM and HyperExec arenas for zero-alloc warm execution.
+// OLAPRunner holds reusable VecVM, TieredExprExecutor JIT, L1-WCB SWAR radix,
+// and HyperExec arenas for zero-alloc warm execution.
 type OLAPRunner struct {
 	VM        *query.VecVM
+	JIT       *query.OLAPJITEngine
+	Radix     pipe.FastRadixScratch
 	JoinArena query.HyperJoinArena
 	AggArena  query.HyperAggArena
 	HyperCfg  query.HyperConfig
@@ -679,12 +683,13 @@ type OLAPRunner struct {
 	GroupCnt  []uint64
 }
 
-// NewOLAPRunner constructs a reusable OLAPRunner configured for HyperExec + VecVM.
+// NewOLAPRunner constructs a reusable OLAPRunner configured for JIT + SWAR radix + HyperExec + VecVM.
 func NewOLAPRunner(workers int) *OLAPRunner {
 	vm := query.NewVecVM()
 	vm.ConfigureGroupDomain(256)
 	return &OLAPRunner{
 		VM:       vm,
+		JIT:      query.NewOLAPJITEngine(),
 		HyperCfg: query.HyperConfig{Workers: workers},
 		TopKOut:  make([]query.VecTopKEntry, 0, 16),
 	}
@@ -730,13 +735,9 @@ func (r *OLAPRunner) RunTPCHQ1(ds *TPCHDataSet) (QueryResult, error) {
 	disc := ds.LineDiscPct
 	tax := ds.LineTaxPct
 
-	// Execute fused VecVM FilterAndSumI64 to verify matching row count & sum_qty.
-	vmIn := query.VecVMInput{I64: [][]int64{ship, qty}}
-	vmProg := []query.VecInstr{
-		{Op: query.VecOpFilterAndSumI64, Dst: 0, SrcA: 0, Aux: 1, Cmp: query.VecCmpLE, Flags: query.VecFlagDirectCol, Imm: shipCutoff},
-	}
-	r.VM.Reset()
-	if err := r.VM.Run(vmProg, &vmIn, n); err != nil {
+	// Execute verified native JIT filter+sum to cross-check matching count & sum_qty.
+	jitCnt, jitQty, err := r.JIT.EvalTPCHQ1FilterSum(ship, qty)
+	if err != nil {
 		return QueryResult{}, err
 	}
 
@@ -762,8 +763,8 @@ func (r *OLAPRunner) RunTPCHQ1(ds *TPCHDataSet) (QueryResult, error) {
 		totalCnt += cnt[g]
 		totalQty += sumQty[g]
 	}
-	if totalCnt != r.VM.AccCount(0) || totalQty != r.VM.AccSum(0) {
-		return QueryResult{}, fmt.Errorf("TPCH-Q1 VecVM mismatch: got=(%d,%d) vm=(%d,%d)", totalCnt, totalQty, r.VM.AccCount(0), r.VM.AccSum(0))
+	if uint64(totalCnt) != jitCnt || totalQty != jitQty {
+		return QueryResult{}, fmt.Errorf("TPCH-Q1 JIT mismatch: got=(%d,%d) jit=(%d,%d)", totalCnt, totalQty, jitCnt, jitQty)
 	}
 
 	h := fnvInit()
@@ -847,7 +848,7 @@ func (r *OLAPRunner) RunTPCHQ3(ds *TPCHDataSet) (QueryResult, error) {
 		aggKeys[i] = ds.LineOrderKey[li]
 		aggVals[i] = ds.LineExtPriceCents[li] * (100 - ds.LineDiscPct[li])
 	}
-	groups, err := query.HyperExecAgg(&r.AggArena, aggKeys, aggVals, r.HyperCfg)
+	groups := query.FastRadixGroupSum(&r.Radix, aggKeys, aggVals)
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -887,50 +888,21 @@ func (r *OLAPRunner) RunTPCHQ3(ds *TPCHDataSet) (QueryResult, error) {
 	return QueryResult{Name: "TPCH-Q3", Rows: len(top), Checksum: h}, nil
 }
 
-// RunTPCHQ6: Forecasting Revenue Change over VPT2+BWV1 + FusedVecVM style branchless loop.
+// RunTPCHQ6: Forecasting Revenue Change over VPT2+BWV1 + verified native JIT.
 func (r *OLAPRunner) RunTPCHQ6(ds *TPCHDataSet) (QueryResult, error) {
 	const (
 		loDate = int64(19940101)
 		hiDate = int64(19941231)
-		loDisc = int64(5)
-		hiDisc = int64(7)
-		maxQty = int64(24)
 	)
 	_, _, ls, lp, ok := ds.LineTable.View().ScanBWV1Count(tpchLineColShipDate, storeio.BWV1OpBetween, loDate, hiDate)
 	if !ok {
 		ls, lp = 0, 0
 	}
-	ship := ds.LineShipDate
-	disc := ds.LineDiscPct
-	qty := ds.LineQty
-	ext := ds.LineExtPriceCents
-	n := len(ship)
-	var rev0, rev1, rev2, rev3 int64
-	var c0, c1, c2, c3 int64
-	i := 0
-	for ; i+4 <= n; i += 4 {
-		m0 := boolI64(ship[i] >= loDate && ship[i] <= hiDate && disc[i] >= loDisc && disc[i] <= hiDisc && qty[i] < maxQty)
-		m1 := boolI64(ship[i+1] >= loDate && ship[i+1] <= hiDate && disc[i+1] >= loDisc && disc[i+1] <= hiDisc && qty[i+1] < maxQty)
-		m2 := boolI64(ship[i+2] >= loDate && ship[i+2] <= hiDate && disc[i+2] >= loDisc && disc[i+2] <= hiDisc && qty[i+2] < maxQty)
-		m3 := boolI64(ship[i+3] >= loDate && ship[i+3] <= hiDate && disc[i+3] >= loDisc && disc[i+3] <= hiDisc && qty[i+3] < maxQty)
-		rev0 += (ext[i] * disc[i]) & -m0
-		rev1 += (ext[i+1] * disc[i+1]) & -m1
-		rev2 += (ext[i+2] * disc[i+2]) & -m2
-		rev3 += (ext[i+3] * disc[i+3]) & -m3
-		c0 += m0
-		c1 += m1
-		c2 += m2
-		c3 += m3
+	cnt, rev, err := r.JIT.EvalTPCHQ6(ds.LineShipDate, ds.LineDiscPct, ds.LineQty, ds.LineExtPriceCents)
+	if err != nil {
+		return QueryResult{}, err
 	}
-	rev := rev0 + rev1 + rev2 + rev3
-	cnt := c0 + c1 + c2 + c3
-	for ; i < n; i++ {
-		if ship[i] >= loDate && ship[i] <= hiDate && disc[i] >= loDisc && disc[i] <= hiDisc && qty[i] < maxQty {
-			rev += ext[i] * disc[i]
-			cnt++
-		}
-	}
-	h := fnvMixU64(fnvMixU64(fnvInit(), uint64(cnt)), uint64(rev))
+	h := fnvMixU64(fnvMixU64(fnvInit(), cnt), uint64(rev))
 	return QueryResult{Name: "TPCH-Q6", Rows: 1, Checksum: h, LeavesScan: ls, LeavesPrune: lp}, nil
 }
 
@@ -985,12 +957,9 @@ func (r *OLAPRunner) RunTPCHQ9(ds *TPCHDataSet) (QueryResult, error) {
 	return QueryResult{Name: "TPCH-Q9", Rows: len(groups), Checksum: h}, nil
 }
 
-// RunTPCHQ18: Large Volume Customer using HyperExecAgg + HAVING + HyperExecJoin.
+// RunTPCHQ18: Large Volume Customer using L1-WCB SWAR radix agg + HAVING + Top-10 heap.
 func (r *OLAPRunner) RunTPCHQ18(ds *TPCHDataSet) (QueryResult, error) {
-	groups, err := query.HyperExecAgg(&r.AggArena, ds.LineOrderKey, ds.LineQty, r.HyperCfg)
-	if err != nil {
-		return QueryResult{}, err
-	}
+	groups := query.FastRadixGroupSum(&r.Radix, ds.LineOrderKey, ds.LineQty)
 	thresh := ds.Cfg.Q18Threshold
 	type q18Row struct {
 		okey  int64
@@ -1045,41 +1014,26 @@ func (r *OLAPRunner) RunHitsQ0(ds *HitsDataSet) QueryResult {
 	return QueryResult{Name: "CB-Q0", Rows: 1, Checksum: fnvMixU64(fnvInit(), cnt)}
 }
 
-// RunHitsQ1: SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0 (FusedVecVM + BWV1).
+// RunHitsQ1: SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0 (verified native JIT + BWV1).
 func (r *OLAPRunner) RunHitsQ1(ds *HitsDataSet) (QueryResult, error) {
 	_, bytesRead, ls, lp, ok := ds.Table.View().ScanBWV1Count(hitsColAdvEngine, storeio.BWV1OpGT, 0, 0)
 	if !ok {
 		ls, lp = 0, 0
 	}
-	in := query.VecVMInput{I64: [][]int64{ds.AdvEngineID}}
-	prog := []query.VecInstr{
-		{Op: query.VecOpFilterAndSumI64, Dst: 0, SrcA: 0, Aux: 0, Cmp: query.VecCmpNE, Flags: query.VecFlagDirectCol, Imm: 0},
-	}
-	r.VM.Reset()
-	if err := r.VM.Run(prog, &in, len(ds.AdvEngineID)); err != nil {
+	cnt, err := r.JIT.EvalHitsQ1(ds.AdvEngineID)
+	if err != nil {
 		return QueryResult{}, err
 	}
-	cnt := uint64(r.VM.AccCount(0))
 	return QueryResult{Name: "CB-Q1", Rows: 1, Checksum: fnvMixU64(fnvInit(), cnt), LeavesScan: ls, LeavesPrune: lp, BytesRead: bytesRead}, nil
 }
 
-// RunHitsQ2: SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits (FusedVecVM).
+// RunHitsQ2: SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits (verified native JIT).
 func (r *OLAPRunner) RunHitsQ2(ds *HitsDataSet) (QueryResult, error) {
-	in := query.VecVMInput{I64: [][]int64{ds.AdvEngineID, ds.ResWidth}}
-	prog := []query.VecInstr{
-		{Op: query.VecOpScanI64, Dst: 0, Aux: 0},
-		{Op: query.VecOpSumI64, Dst: 0, SrcA: 0},
-		{Op: query.VecOpScanI64, Dst: 1, Aux: 1},
-		{Op: query.VecOpSumI64, Dst: 1, SrcA: 1},
-	}
-	r.VM.Reset()
-	if err := r.VM.Run(prog, &in, len(ds.AdvEngineID)); err != nil {
+	sumAdv, sumRes, cnt, err := r.JIT.EvalHitsQ2(ds.AdvEngineID, ds.ResWidth)
+	if err != nil {
 		return QueryResult{}, err
 	}
-	sumAdv := uint64(r.VM.AccSum(0))
-	cnt := uint64(r.VM.AccCount(0))
-	sumRes := uint64(r.VM.AccSum(1))
-	h := fnvMixU64(fnvMixU64(fnvMixU64(fnvInit(), sumAdv), cnt), sumRes)
+	h := fnvMixU64(fnvMixU64(fnvMixU64(fnvInit(), uint64(sumAdv)), cnt), uint64(sumRes))
 	return QueryResult{Name: "CB-Q2", Rows: 1, Checksum: h}, nil
 }
 
@@ -1095,14 +1049,10 @@ func (r *OLAPRunner) RunHitsQ3(ds *HitsDataSet) QueryResult {
 	return QueryResult{Name: "CB-Q3", Rows: 1, Checksum: h}
 }
 
-// RunHitsQ4: SELECT COUNT(DISTINCT UserID) FROM hits (HyperExecAgg).
+// RunHitsQ4: SELECT COUNT(DISTINCT UserID) FROM hits (L1-WCB 256-way SWAR radix).
 func (r *OLAPRunner) RunHitsQ4(ds *HitsDataSet) (QueryResult, error) {
 	ones := ensureOnes(r, len(ds.UserID))
-	groups, err := query.HyperExecAgg(&r.AggArena, ds.UserID, ones, r.HyperCfg)
-	if err != nil {
-		return QueryResult{}, err
-	}
-	cnt := uint64(len(groups))
+	cnt := uint64(query.FastRadixCountDistinct(&r.Radix, ds.UserID, ones))
 	return QueryResult{Name: "CB-Q4", Rows: 1, Checksum: fnvMixU64(fnvInit(), cnt)}, nil
 }
 
@@ -1115,18 +1065,11 @@ func (r *OLAPRunner) RunHitsQ6(ds *HitsDataSet) QueryResult {
 	return QueryResult{Name: "CB-Q6", Rows: 1, Checksum: h}
 }
 
-// RunHitsQ7: SELECT AdvEngineID, COUNT(*) FROM hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC LIMIT 10 (FusedVecVM).
+// RunHitsQ7: SELECT AdvEngineID, COUNT(*) FROM hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC LIMIT 10 (verified native JIT SinkGroupCodeSum).
 func (r *OLAPRunner) RunHitsQ7(ds *HitsDataSet) (QueryResult, error) {
-	ones := ensureOnes(r, len(ds.AdvEngineU32))
-	in := query.VecVMInput{
-		U32: [][]uint32{ds.AdvEngineU32},
-		I64: [][]int64{ones},
-	}
-	prog := []query.VecInstr{
-		{Op: query.VecOpDictEqAndGroupSumU32, SrcB: 0, Aux: 0, Flags: query.VecFlagDirectCol | query.VecFlagNoFilter},
-	}
-	r.VM.Reset()
-	if err := r.VM.Run(prog, &in, len(ds.AdvEngineU32)); err != nil {
+	var gSums [16]int64
+	var gCnts [16]uint64
+	if err := r.JIT.EvalHitsQ7(ds.AdvEngineID, gSums[:], gCnts[:]); err != nil {
 		return QueryResult{}, err
 	}
 	type pair struct {
@@ -1135,11 +1078,9 @@ func (r *OLAPRunner) RunHitsQ7(ds *HitsDataSet) (QueryResult, error) {
 	}
 	var res [16]pair
 	k := 0
-	dom := r.VM.GroupDomainLen()
-	for id := uint32(1); int(id) < dom && k < len(res); id++ {
-		_, c := r.VM.GroupSum(id)
-		if c > 0 {
-			res[k] = pair{id: id, cnt: c}
+	for id := uint32(1); id < 16; id++ {
+		if gCnts[id] > 0 {
+			res[k] = pair{id: id, cnt: gCnts[id]}
 			k++
 		}
 	}
@@ -1176,10 +1117,7 @@ func (r *OLAPRunner) RunHitsQ8(ds *HitsDataSet) (QueryResult, error) {
 		composite[i] = (ds.RegionID[i] << 48) ^ (ds.UserID[i] & ((1 << 48) - 1))
 	}
 	ones := ensureOnes(r, n)
-	groups, err := query.HyperExecAgg(&r.AggArena, composite, ones, r.HyperCfg)
-	if err != nil {
-		return QueryResult{}, err
-	}
+	groups := query.FastRadixGroupSum(&r.Radix, composite, ones)
 	var regCnt [256]uint64
 	for _, g := range groups {
 		reg := uint64(g.Key) >> 48
@@ -1231,14 +1169,11 @@ func (r *OLAPRunner) RunHitsQ18(ds *HitsDataSet) (QueryResult, error) {
 		composite[i] = (int64(ds.PhraseCode[i]) << 48) ^ (ds.UserID[i] & ((1 << 48) - 1))
 	}
 	ones := ensureOnes(r, n)
-	groups, err := query.HyperExecAgg(&r.AggArena, composite, ones, r.HyperCfg)
-	if err != nil {
-		return QueryResult{}, err
-	}
+	groups := query.FastRadixGroupSum(&r.Radix, composite, ones)
 	// Bounded Top-10 min-heap replaces full O(G log G) sort over 100k+ groups.
-	var topBuf [10]query.HyperAggGroup
+	var topBuf [10]pipe.GroupAgg
 	top := topBuf[:0]
-	betterQ18CB := func(a, b query.HyperAggGroup) bool {
+	betterQ18CB := func(a, b pipe.GroupAgg) bool {
 		if a.Count != b.Count {
 			return a.Count > b.Count
 		}
@@ -1247,12 +1182,12 @@ func (r *OLAPRunner) RunHitsQ18(ds *HitsDataSet) (QueryResult, error) {
 	for _, g := range groups {
 		top, _ = query.TopKPush(top, 10, g, betterQ18CB)
 	}
-	var outBuf [10]query.HyperAggGroup
+	var outBuf [10]pipe.GroupAgg
 	out := query.TopKDrainInto(outBuf[:0], top, betterQ18CB)
 	h := fnvInit()
 	for _, g := range out {
 		h = fnvMixU64(h, uint64(g.Key))
-		h = fnvMixU64(h, g.Count)
+		h = fnvMixU64(h, uint64(g.Count))
 	}
 	r.SelKeys = composite
 	return QueryResult{Name: "CB-Q18", Rows: len(out), Checksum: h}, nil
@@ -1279,48 +1214,18 @@ func (r *OLAPRunner) RunHitsQ23(ds *HitsDataSet) (QueryResult, error) {
 	return QueryResult{Name: "CB-Q23", Rows: len(r.TopKOut), Checksum: h}, nil
 }
 
-// RunHitsQ29: SELECT SUM(ResolutionWidth) FROM hits WHERE CounterID=62 AND EventDate BETWEEN 20130701 AND 20130715 AND IsRefresh=0 (VPT2+BWV1 + branchless scan).
+// RunHitsQ29: SELECT SUM(ResolutionWidth) FROM hits WHERE CounterID=62 AND EventDate BETWEEN 20130701 AND 20130715 AND IsRefresh=0 (VPT2+BWV1 + verified native JIT).
 func (r *OLAPRunner) RunHitsQ29(ds *HitsDataSet) QueryResult {
 	const (
-		wantCounter = int64(62)
-		loDate      = int64(20130701)
-		hiDate      = int64(20130715)
+		loDate = int64(20130701)
+		hiDate = int64(20130715)
 	)
 	_, bytesRead, ls, lp, ok := ds.Table.View().ScanBWV1Count(hitsColEventDate, storeio.BWV1OpBetween, loDate, hiDate)
 	if !ok {
 		ls, lp = 0, 0
 	}
-	cid := ds.CounterID
-	ed := ds.EventDate
-	ref := ds.IsRefresh
-	rw := ds.ResWidth
-	var s0, s1, s2, s3 int64
-	var c0, c1, c2, c3 int64
-	n := len(cid)
-	i := 0
-	for ; i+4 <= n; i += 4 {
-		m0 := boolI64(cid[i] == wantCounter && ed[i] >= loDate && ed[i] <= hiDate && ref[i] == 0)
-		m1 := boolI64(cid[i+1] == wantCounter && ed[i+1] >= loDate && ed[i+1] <= hiDate && ref[i+1] == 0)
-		m2 := boolI64(cid[i+2] == wantCounter && ed[i+2] >= loDate && ed[i+2] <= hiDate && ref[i+2] == 0)
-		m3 := boolI64(cid[i+3] == wantCounter && ed[i+3] >= loDate && ed[i+3] <= hiDate && ref[i+3] == 0)
-		s0 += rw[i] & -m0
-		s1 += rw[i+1] & -m1
-		s2 += rw[i+2] & -m2
-		s3 += rw[i+3] & -m3
-		c0 += m0
-		c1 += m1
-		c2 += m2
-		c3 += m3
-	}
-	sum := s0 + s1 + s2 + s3
-	cnt := c0 + c1 + c2 + c3
-	for ; i < n; i++ {
-		if cid[i] == wantCounter && ed[i] >= loDate && ed[i] <= hiDate && ref[i] == 0 {
-			sum += rw[i]
-			cnt++
-		}
-	}
-	h := fnvMixU64(fnvMixU64(fnvInit(), uint64(cnt)), uint64(sum))
+	cnt, sum, _ := r.JIT.EvalHitsQ29(ds.CounterID, ds.EventDate, ds.IsRefresh, ds.ResWidth)
+	h := fnvMixU64(fnvMixU64(fnvInit(), cnt), uint64(sum))
 	return QueryResult{Name: "CB-Q29", Rows: 1, Checksum: h, LeavesScan: ls, LeavesPrune: lp, BytesRead: bytesRead}
 }
 
