@@ -364,7 +364,7 @@ func TestVPC2FailClosedCorruptionAndOverflow(t *testing.T) {
 	resign := func(b []byte) []byte {
 		c := append([]byte(nil), b...)
 		end := len(c) - vpc2TrailerLen
-		binary.LittleEndian.PutUint32(c[end:], crc32.Checksum(c[:end], vpc2CRCTable))
+		binary.LittleEndian.PutUint32(c[end:], crc32.Checksum(c[:end], cascadeCRCTable))
 		return c
 	}
 	// Oversized row count with valid CRC.

@@ -1194,7 +1194,7 @@ func OpenVPK1WithDictInto(src []byte, expectedSchemaHash uint64, dict *VPKTableD
 					return ErrVPK1Corrupt
 				}
 				w := int(payload[cur+24])
-				if w > 64 || w != int(bw) || cur+25+vpc2PackedBytes(rows-2, w) != end {
+				if w > 64 || w != int(bw) || cur+25+cascadePackedBytes(rows-2, w) != end {
 					return ErrVPK1Corrupt
 				}
 				cm.bodyOff = uint32(cur)

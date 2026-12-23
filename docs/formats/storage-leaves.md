@@ -175,7 +175,7 @@ length (`leafCount`), min/max endpoints against `dir[0].minPK` and
 
 ## `VPC2` per-column codec cascade frame
 
-Authoritative source: [`internal/storeio/vpk2_codec_cascade.go`](../../internal/storeio/vpk2_codec_cascade.go).
+Authoritative source: [`internal/storeio/cascade_frame_codec.go`](../../internal/storeio/cascade_frame_codec.go).
 
 (Distinct from the `.publisher-v1` checkpoint magic `VPC2` in
 [Format 0](../format.md#local-publisher-checkpoint).)
