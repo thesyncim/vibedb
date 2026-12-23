@@ -158,6 +158,8 @@ type IndexTermLeafPostingIterator struct {
 	sequenceChunk uint8
 	sequenceRow   uint16
 	sequenceMask  uint64
+	haveBP        bool
+	bp            bp128IterCursor
 }
 
 // IndexTermLeafAggregateIterator fuses tile-posting and mask traversal for
@@ -180,6 +182,8 @@ type IndexTermLeafAggregateIterator struct {
 	sequenceChunk uint8
 	sequenceRow   uint16
 	sequenceMask  uint64
+	haveBP        bool
+	bp            bp128IterCursor
 }
 
 // IndexTermLeafPostingView is one trusted tile posting obtained from an
@@ -192,6 +196,7 @@ type IndexTermLeafPostingView struct {
 	direct      []byte
 	directChunk uint8
 	directRow   uint16
+	bpMask      TermPostingMask
 	adaptive    TermPosting
 	component   []byte
 	live        *[TermPostingTileChunks]uint64
@@ -230,6 +235,8 @@ type IndexTermLeafDirectBlockIterator struct {
 	row       uint16
 	mask      uint64
 	second    bool
+	haveBP    bool
+	bp        bp128IterCursor
 }
 
 type indexTermLeafDerivedPosting struct {
@@ -1222,6 +1229,12 @@ func (b IndexTermLeafDirectBlockView) OneMaskWords() (
 }
 
 func (b IndexTermLeafDirectBlockView) Iterator() IndexTermLeafDirectBlockIterator {
+	if isIndexTermLeafBP128Block(b.kind) {
+		return IndexTermLeafDirectBlockIterator{
+			payload: b.payload, tile: b.base, remaining: b.count, kind: b.kind,
+			haveBP: true, bp: newBP128IterCursor(b.payload, 0, int(b.count)),
+		}
+	}
 	return IndexTermLeafDirectBlockIterator{
 		payload: b.payload, tile: b.base, remaining: b.count, kind: b.kind,
 		chunk: b.chunk, row: b.row, mask: b.mask,
@@ -1235,6 +1248,15 @@ func (it *IndexTermLeafDirectBlockIterator) Next() (
 ) {
 	if it == nil || it.remaining == 0 {
 		return 0, TermPostingMask{}, false
+	}
+	if it.haveBP {
+		tile, m, _, more := it.bp.nextMask(it.payload)
+		if !more {
+			it.remaining = 0
+			return 0, TermPostingMask{}, false
+		}
+		it.remaining--
+		return tile, m, true
 	}
 	switch it.kind {
 	case indexTermLeafDirect1Contiguous:
@@ -1318,6 +1340,14 @@ func (it *IndexTermLeafAggregateIterator) Next() (
 		}
 		it.haveAdaptive = false
 	}
+	if it.haveBP {
+		tile, mask, _, ok := it.bp.nextMask(it.leaf.encoded)
+		if ok {
+			return tile, mask, true
+		}
+		it.haveBP = false
+		return 0, TermPostingMask{}, false
+	}
 	for it.remaining != 0 {
 		if it.sequenceKind != 0 {
 			tile := it.sequenceTile
@@ -1373,6 +1403,17 @@ func (it *IndexTermLeafAggregateIterator) Next() (
 		// adaptive union decoder or construct an intermediate posting view.
 		position := it.position
 		kind := it.leaf.encoded[position]
+		if isIndexTermLeafBP128Block(kind) {
+			it.haveBP = true
+			it.bp = newBP128IterCursor(it.leaf.encoded, position, int(it.remaining))
+			it.remaining = 0
+			tile, mask, _, ok := it.bp.nextMask(it.leaf.encoded)
+			if !ok {
+				it.haveBP = false
+				return 0, TermPostingMask{}, false
+			}
+			return tile, mask, true
+		}
 		if isIndexTermLeafDirectBlock(kind) {
 			base, n := trustedTermPostingUvarint(
 				it.leaf.encoded[position+1 : int(it.leaf.dictionaryAt)],
@@ -1456,8 +1497,36 @@ func (it *IndexTermLeafPostingIterator) Next() (
 	IndexTermLeafPostingView,
 	bool,
 ) {
-	if it == nil || it.remaining == 0 {
+	if it == nil {
 		return IndexTermLeafPostingView{}, false
+	}
+	if it.haveBP {
+		tile, mask, rows, ok := it.bp.nextMask(it.leaf.encoded)
+		if !ok {
+			it.haveBP = false
+			return IndexTermLeafPostingView{}, false
+		}
+		return IndexTermLeafPostingView{
+			tileID: tile, rows: rows, kind: indexTermLeafDirect1BP128,
+			bpMask: mask, live: it.leaf.live(tile),
+		}, true
+	}
+	if it.remaining == 0 {
+		return IndexTermLeafPostingView{}, false
+	}
+	if it.sequenceKind == 0 && isIndexTermLeafBP128Block(it.leaf.encoded[it.position]) {
+		it.haveBP = true
+		it.bp = newBP128IterCursor(it.leaf.encoded, it.position, int(it.remaining))
+		it.remaining = 0
+		tile, mask, rows, ok := it.bp.nextMask(it.leaf.encoded)
+		if !ok {
+			it.haveBP = false
+			return IndexTermLeafPostingView{}, false
+		}
+		return IndexTermLeafPostingView{
+			tileID: tile, rows: rows, kind: indexTermLeafDirect1BP128,
+			bpMask: mask, live: it.leaf.live(tile),
+		}, true
 	}
 	if it.sequenceKind == 0 &&
 		isIndexTermLeafDirectBlock(it.leaf.encoded[it.position]) {
@@ -1579,6 +1648,10 @@ func (p IndexTermLeafPostingView) Iterator() IndexTermLeafMaskIterator {
 				Bits:  binary.LittleEndian.Uint64(p.direct[1:9]),
 			},
 		}
+	case indexTermLeafDirect1BP128, indexTermLeafDirectN1BP128:
+		return IndexTermLeafMaskIterator{
+			kind: p.kind, haveOne: true, one: p.bpMask,
+		}
 	default:
 		return IndexTermLeafMaskIterator{
 			kind: p.kind,
@@ -1608,7 +1681,8 @@ func (it *IndexTermLeafMaskIterator) Next() (TermPostingMask, bool) {
 		}
 		it.haveOne = false
 		return it.one, true
-	case indexTermLeafDirectN1SameMask:
+	case indexTermLeafDirectN1SameMask,
+		indexTermLeafDirect1BP128, indexTermLeafDirectN1BP128:
 		if !it.haveOne {
 			return TermPostingMask{}, false
 		}
@@ -1770,10 +1844,11 @@ func selectIndexTermLeafDirectBlock(
 	default:
 		return indexTermLeafNoDirectBlock
 	}
+	contiguous := true
 	for i := 1; i < len(postings); i++ {
 		posting := &postings[i]
 		if posting.tileID != postings[i-1].tileID+1 {
-			return indexTermLeafNoDirectBlock
+			contiguous = false
 		}
 		switch block {
 		case indexTermLeafDirect1Contiguous:
@@ -1791,6 +1866,9 @@ func selectIndexTermLeafDirectBlock(
 				return indexTermLeafNoDirectBlock
 			}
 		}
+	}
+	if !contiguous {
+		return selectIndexTermLeafBP128Block(postings)
 	}
 	if block == indexTermLeafDirect1Contiguous {
 		row := int(first.direct[0].Chunk)*64 +
@@ -1835,8 +1913,8 @@ func selectIndexTermLeafGlobalDirect(
 		return indexTermLeafNoDirectBlock
 	}
 	block := selectIndexTermLeafDirectBlock(postings)
-	if block == indexTermLeafNoDirectBlock {
-		return block
+	if block == indexTermLeafNoDirectBlock || isIndexTermLeafBP128Block(block) {
+		return indexTermLeafNoDirectBlock
 	}
 	previousTile := postings[0].tileID
 	for i := 1; i < len(terms); i++ {
@@ -2031,6 +2109,9 @@ func indexTermLeafDirectBlockBytes(
 	kind byte,
 	postings []indexTermLeafDerivedPosting,
 ) int {
+	if isIndexTermLeafBP128Block(kind) {
+		return indexTermLeafBP128BlockBytes(kind, postings)
+	}
 	bytesPerPosting := 2
 	switch kind {
 	case indexTermLeafDirectN1Contiguous:
@@ -2060,6 +2141,9 @@ func appendIndexTermLeafDirectBlock(
 	kind byte,
 	postings []indexTermLeafDerivedPosting,
 ) int {
+	if isIndexTermLeafBP128Block(kind) {
+		return appendIndexTermLeafBP128Block(dst, position, kind, postings)
+	}
 	dst[position] = kind
 	position++
 	position += putIndexTermLeafUvarint(
@@ -2242,6 +2326,14 @@ func (v IndexTermLeafView) admitTermsAndPostings() error {
 				int(binary.LittleEndian.Uint16(v.descriptor(i + 1)[2:4]))
 		}
 		if position < end && isIndexTermLeafDirectBlock(v.encoded[position]) {
+			if isIndexTermLeafBP128Block(v.encoded[position]) {
+				if !v.admitBP128Block(position, end, count) {
+					return indexTermLeafCorrupt("bp128 posting block")
+				}
+				seenPostings += count
+				expectedPosting = end - int(v.postingAt)
+				continue
+			}
 			if v.encoded[position] == indexTermLeafDirectN1SameChunk {
 				return indexTermLeafCorrupt("non-global same-chunk block")
 			}
@@ -2252,7 +2344,15 @@ func (v IndexTermLeafView) admitTermsAndPostings() error {
 			expectedPosting = end - int(v.postingAt)
 			continue
 		}
+		termPostingStart := position
 		var previousTile uint32
+		var firstTile uint32
+		var maxTileDelta uint32
+		var minRow, maxRow uint16
+		var firstChunk byte
+		var firstMask uint64
+		sameChunk := true
+		sameMask := true
 		allDirect := true
 		directShape := byte(0xff)
 		contiguousDirect := true
@@ -2278,6 +2378,17 @@ func (v IndexTermLeafView) admitTermsAndPostings() error {
 				} else if directShape != indexTermLeafDirect1 {
 					allDirect = false
 				}
+				r := binary.LittleEndian.Uint16(posting.direct[0:2])
+				if j == 0 {
+					minRow, maxRow = r, r
+				} else {
+					if r < minRow {
+						minRow = r
+					}
+					if r > maxRow {
+						maxRow = r
+					}
+				}
 			} else if posting.kind == indexTermLeafDirectN {
 				shape := posting.direct[0]
 				if directShape == 0xff {
@@ -2285,17 +2396,48 @@ func (v IndexTermLeafView) admitTermsAndPostings() error {
 				} else if directShape != shape {
 					allDirect = false
 				}
+				if shape == 1 {
+					ch := posting.direct[1]
+					m := binary.LittleEndian.Uint64(posting.direct[2:10])
+					if j == 0 {
+						firstChunk, firstMask = ch, m
+					} else {
+						if ch != firstChunk {
+							sameChunk = false
+							sameMask = false
+						} else if m != firstMask {
+							sameMask = false
+						}
+					}
+				}
 			} else {
 				allDirect = false
 			}
-			if j != 0 && posting.tileID != previousTile+1 {
-				contiguousDirect = false
+			if j == 0 {
+				firstTile = posting.tileID
+			} else {
+				d := posting.tileID - previousTile - 1
+				if d > maxTileDelta {
+					maxTileDelta = d
+				}
+				if d != 0 {
+					contiguousDirect = false
+				}
 			}
 			previousTile = posting.tileID
 			seenPostings++
 		}
 		if position != end || allDirect && contiguousDirect {
 			return indexTermLeafCorrupt("posting aggregate boundary")
+		}
+		if allDirect && !contiguousDirect && isCanonicalBP128Candidate(
+			firstTile, count,
+			directShape == indexTermLeafDirect1,
+			directShape == 1,
+			maxTileDelta, minRow, maxRow, sameChunk, sameMask,
+			end-termPostingStart,
+		) {
+			return indexTermLeafCorrupt("non-canonical uvarint posting run")
 		}
 		expectedPosting = end - int(v.postingAt)
 	}
@@ -2322,7 +2464,7 @@ func (v IndexTermLeafView) admitTermsAndPostings() error {
 
 func isIndexTermLeafDirectBlock(kind byte) bool {
 	return kind >= indexTermLeafDirect1Contiguous &&
-		kind <= indexTermLeafDirectN1SameMask
+		kind <= indexTermLeafDirectN1BP128
 }
 
 func (v IndexTermLeafView) admitDirectBlock(
@@ -2986,6 +3128,9 @@ func openIndexTermLeafDirectBlock(
 	count uint16,
 ) (IndexTermLeafDirectBlockView, bool) {
 	kind := encoded[position]
+	if isIndexTermLeafBP128Block(kind) {
+		return openIndexTermLeafBP128Block(encoded, position, count), true
+	}
 	if !isIndexTermLeafDirectBlock(kind) {
 		return IndexTermLeafDirectBlockView{}, false
 	}
