@@ -3,9 +3,12 @@ package query
 import (
 	"errors"
 	"fmt"
+	"reflect"
+	"runtime"
 	"testing"
 
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibejson/x/keyhash"
 )
 
 func TestAggregatePages(t *testing.T) {
@@ -167,5 +170,133 @@ func TestAggregatePagesReset(t *testing.T) {
 		}
 		e.Release()
 		s.Release()
+	}
+}
+
+func typeContainsPointer(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Pointer, reflect.UnsafePointer, reflect.Slice, reflect.Map,
+		reflect.Chan, reflect.Func, reflect.Interface, reflect.String:
+		return true
+	case reflect.Array:
+		return typeContainsPointer(t.Elem())
+	case reflect.Struct:
+		for i := range t.NumField() {
+			if typeContainsPointer(t.Field(i).Type) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestAggregateAndDistinctSlabsZeroPointers(t *testing.T) {
+	for _, typ := range []reflect.Type{
+		reflect.TypeFor[noscanGroupDesc](),
+		reflect.TypeFor[noscanGroupSlot](),
+		reflect.TypeFor[noscanAggSlot](),
+	} {
+		if typeContainsPointer(typ) {
+			t.Fatalf("%s contains Go pointers; must be 100%% pointer-free (noscan)", typ.Name())
+		}
+	}
+}
+
+func TestAggregateAndDistinctSlabsScaleAndGC(t *testing.T) {
+	const n = 200_000
+	keys := make([][]byte, n)
+	hashes := make([]uint32, n)
+	for i := range n {
+		k := fmt.Appendf(nil, "tenant-%07d", i)
+		keys[i] = k
+		hashes[i] = keyhash.Bytes(k)
+	}
+	var slab noscanGroupSlab
+	slab.configure(1, 2)
+	var scratch [2]aggAcc
+	for i := range n {
+		_, pos, found := slab.index.lookupBytesSlot(keys[i], hashes[i], slab.descs, slab.keyData)
+		if found {
+			t.Fatalf("unexpected duplicate %d", i)
+		}
+		valOff := uint32(len(slab.valData))
+		slab.valData = appendSlabScalar(slab.valData, scalar{kind: kindString, sval: string(keys[i])})
+		id, err := slab.appendHeader(keys[i], uint64(i), 0, valOff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		slab.index.insertAt(pos, hashes[i], id)
+		slab.loadAccs(id, scratch[:])
+		scratch[0].count++
+		scratch[1].smallCoeff += int64(i)
+		scratch[1].flags |= aggFlagInlineSum
+		if err := slab.storeAccs(id, scratch[:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(slab.overflow) != 0 {
+		t.Fatalf("expected 0 overflow entries for inline COUNT/SUM, got %d", len(slab.overflow))
+	}
+	bpg := float64(slab.retainedBytes()) / float64(n)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	pauseUS := after.PauseNs[(after.NumGC+255)%256] / 1000
+	t.Logf("noscan slab n=%d retained=%d B (%.2f B/group) overflow=%d gc_pause=%d us",
+		n, slab.retainedBytes(), bpg, len(slab.overflow), pauseUS)
+	if len(slab.descs) != n {
+		t.Fatalf("descs len = %d, want %d", len(slab.descs), n)
+	}
+}
+
+func BenchmarkNoscanAggregateSlab(b *testing.B) {
+	for _, n := range []int{64, 4096, 65536, 200000} {
+		keys := make([][]byte, n)
+		keyStr := make([]string, n)
+		hashes := make([]uint32, n)
+		for i := range n {
+			s := fmt.Sprintf("tenant-%07d", i)
+			keyStr[i] = s
+			keys[i] = []byte(s)
+			hashes[i] = keyhash.Bytes(keys[i])
+		}
+		var slab noscanGroupSlab
+		var scratch [2]aggAcc
+		fill := func() {
+			slab.reset()
+			slab.configure(1, 2)
+			for i := range n {
+				id, pos, found := slab.index.lookupBytesSlot(keys[i], hashes[i], slab.descs, slab.keyData)
+				if !found {
+					valOff := uint32(len(slab.valData))
+					slab.valData = appendSlabScalar(slab.valData, scalar{kind: kindString, sval: keyStr[i]})
+					var err error
+					id, err = slab.appendHeader(keys[i], uint64(i), 0, valOff)
+					if err != nil {
+						b.Fatal(err)
+					}
+					slab.index.insertAt(pos, hashes[i], id)
+				}
+				slab.loadAccs(id, scratch[:])
+				scratch[0].count++
+				scratch[1].smallCoeff += int64(i)
+				scratch[1].flags |= aggFlagInlineSum
+				if err := slab.storeAccs(id, scratch[:]); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+		fill()
+		bpg := float64(slab.retainedBytes()) / float64(n)
+		b.Run(fmt.Sprintf("n=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				fill()
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/(float64(b.N)*float64(n)), "ns/row")
+			b.ReportMetric(bpg, "B/group")
+		})
 	}
 }

@@ -6,10 +6,14 @@ import (
 	"math"
 	"math/big"
 	"math/rand"
+	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+	"unsafe"
 )
 
 func TestWindowKernelRankingOffsetsStableOrderAndPartitions(t *testing.T) {
@@ -1503,6 +1507,7 @@ type windowTestCapacities struct {
 	order, scratch, deque int
 	groups, extrema       int
 	nonNull               int
+	distinctCtrl          int
 	distinctSlots         int
 	distinctEntries       int
 	number, negative      int
@@ -1513,10 +1518,117 @@ func windowExecutorCapacities(e *windowExecutor) windowTestCapacities {
 	return windowTestCapacities{
 		order: cap(e.order), scratch: cap(e.sortScratch), deque: cap(e.deque),
 		groups: cap(e.groups), extrema: cap(e.extrema),
-		nonNull:       cap(e.nonNull),
-		distinctSlots: cap(e.distinctSlots), distinctEntries: cap(e.distinctEntries),
+		nonNull:      cap(e.nonNull),
+		distinctCtrl: cap(e.distinctCtrl), distinctSlots: cap(e.distinctSlots), distinctEntries: cap(e.distinctEntries),
 		number: cap(e.numberOut), negative: cap(e.negative),
 		columns: cap(e.result.columns), data: e.result.dataCapacity(),
+	}
+}
+
+func windowTypeContainsPointer(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Pointer, reflect.UnsafePointer, reflect.Slice, reflect.Map,
+		reflect.Chan, reflect.Func, reflect.Interface, reflect.String:
+		return true
+	case reflect.Array:
+		return windowTypeContainsPointer(t.Elem())
+	case reflect.Struct:
+		for i := range t.NumField() {
+			if windowTypeContainsPointer(t.Field(i).Type) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestWindowSlabsZeroPointers(t *testing.T) {
+	for _, typ := range []reflect.Type{
+		reflect.TypeFor[windowDistinctEntry](),
+		reflect.TypeFor[windowFrameSelection](),
+	} {
+		if windowTypeContainsPointer(typ) {
+			t.Fatalf("%s contains Go pointers; must be 100%% pointer-free (noscan)", typ.Name())
+		}
+	}
+	if got := unsafe.Sizeof(windowDistinctEntry{}); got != 32 {
+		t.Fatalf("sizeof(windowDistinctEntry) = %d, want 32", got)
+	}
+}
+
+func TestWindowDistinctScaleAndGC(t *testing.T) {
+	const n = 200_000
+	slots, err := windowDistinctCapacity(n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := make([]byte, slots+swissGroupWidth)
+	table := make([]uint32, slots)
+	entries := make([]windowDistinctEntry, n)
+	for i := range ctrl {
+		ctrl[i] = swissCtrlEmpty
+	}
+	total := uint64(len(ctrl)) + uint64(len(table))*4 + uint64(len(entries))*uint64(unsafe.Sizeof(windowDistinctEntry{}))
+	bpe := float64(total) / float64(n)
+	var ms runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&ms)
+	pauses := make([]time.Duration, 5)
+	for i := range pauses {
+		start := time.Now()
+		runtime.GC()
+		pauses[i] = time.Since(start)
+	}
+	slices.Sort(pauses)
+	runtime.KeepAlive(ctrl)
+	runtime.KeepAlive(table)
+	runtime.KeepAlive(entries)
+	t.Logf("window distinct n=%d slots=%d retained=%d B (%.2f B/entry) median_gc=%v max_gc=%v",
+		n, slots, total, bpe, pauses[len(pauses)/2], pauses[len(pauses)-1])
+}
+
+func TestWindowSlabsZeroAllocs(t *testing.T) {
+	input := buildWindowRows(t, 256)
+	frameSpec := windowRowsFrame{
+		start: windowFrameBound{kind: windowPreceding, offset: 8},
+		end:   windowFrameBound{kind: windowFollowing, offset: 4},
+	}
+	for _, tc := range []struct {
+		name string
+		spec windowFunctionSpec
+	}{
+		{"count_distinct_filter", windowFunctionSpec{kind: windowCount, column: 2, frame: frameSpec, hasFilter: true, filterColumn: 3, distinct: true}},
+		{"sum_distinct_filter", windowFunctionSpec{kind: windowSum, column: 2, frame: frameSpec, hasFilter: true, filterColumn: 3, distinct: true}},
+		{"sum", windowFunctionSpec{kind: windowSum, column: 2, frame: frameSpec}},
+		{"row_number", windowFunctionSpec{kind: windowRowNumber, column: -1}},
+		{"lag", windowFunctionSpec{kind: windowLag, column: 2, offset: 3}},
+		{"lead", windowFunctionSpec{kind: windowLead, column: 2, offset: 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := windowPlan{
+				partition: []int{0},
+				order:     []windowOrderKey{{column: 1, descending: true, nulls: windowNullsLast}},
+				functions: []windowFunctionSpec{tc.spec},
+			}
+			var exec windowExecutor
+			var frame statementFrame
+			if err := frame.begin(ExecOptions{IntermediateBytes: -1}); err != nil {
+				t.Fatal(err)
+			}
+			run := func() {
+				charge, err := exec.execute(&input, &plan, &frame, nil)
+				if err != nil {
+					panic(err)
+				}
+				windowSink += exec.result.rows
+				frame.intermediate.release(charge)
+			}
+			run()
+			run()
+			if allocs := testing.AllocsPerRun(50, run); allocs != 0 {
+				t.Fatalf("%s warm exec allocated %.2f allocs/run, want 0", tc.name, allocs)
+			}
+		})
 	}
 }
 

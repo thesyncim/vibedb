@@ -46,8 +46,20 @@ func analyzeInt64StatsDense(vals []int64) (minV, maxV, deltaMin, deltaMax int64,
 	return analyzeInt64StatsDenseScalar(vals)
 }
 
+func unpackFORInt64BW4(dst []int64, packed []byte, baseU uint64) {
+	unpackFORInt64BW4Scalar(dst, packed, baseU)
+}
+
 func unpackFORInt64BW8(dst []int64, packed []byte, baseU uint64) {
 	unpackFORInt64BW8Scalar(dst, packed, baseU)
+}
+
+func unpackFORInt64BW10(dst []int64, packed []byte, baseU uint64) {
+	unpackFORInt64BW10Scalar(dst, packed, baseU)
+}
+
+func unpackFORInt64BW12(dst []int64, packed []byte, baseU uint64) {
+	unpackFORInt64BW12Scalar(dst, packed, baseU)
 }
 
 func unpackFORInt64BW16(dst []int64, packed []byte, baseU uint64) {

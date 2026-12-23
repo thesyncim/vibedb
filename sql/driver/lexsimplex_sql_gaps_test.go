@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 func TestLexSimplexSQLGap1_DriverCTEGroupByFilter(t *testing.T) {
@@ -457,11 +456,10 @@ func TestLexSimplexSQLGap6_DriverInColsAndOnConflictUnique(t *testing.T) {
 		t.Fatalf("NULL composite unique count = %d, err=%v; want 2", nullCount, err)
 	}
 
-	// 6. Non-unique column conflict target must fail with FeatureNotSupportedError
+	// 6. A conflict target without a unique index is an error.
 	_, err = db.Exec(`INSERT INTO gorm_users (id, email, name) VALUES (99, 'x@y.z', 'X') ON CONFLICT (name) DO NOTHING`)
-	var unsupported *sqlast.FeatureNotSupportedError
-	if !errors.As(err, &unsupported) {
-		t.Fatalf("expected FeatureNotSupportedError for non-unique conflict target, got %v", err)
+	if !errors.Is(err, ErrConflictTarget) {
+		t.Fatalf("expected ErrConflictTarget for non-unique conflict target, got %v", err)
 	}
 
 	// 7. INSERT ... SELECT ... ON CONFLICT (email) DO NOTHING

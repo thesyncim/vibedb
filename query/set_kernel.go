@@ -98,11 +98,15 @@ type setHashEntry struct {
 
 // setWorkspace owns all transient set planning storage. Its zero value is
 // ready. reset retains high-water capacities for prepared execution; release
-// deterministically drops them.
+// deterministically drops them. ctrl + slots implement a 16-way SIMD H2
+// SwissTable at 87.5% max load (14/16 slots/group, 16-byte mirror tail,
+// 100% pointer-free noscan).
 type setWorkspace struct {
 	seed      maphash.Seed
 	seedReady bool
-	slots     []uint32
+	groupMask uint64
+	ctrl      []byte   // len = len(slots) + 16 mirror tail
+	slots     []uint32 // entry index + 1
 	entries   []setHashEntry
 	selected  []setRowRef
 }
@@ -354,33 +358,41 @@ func setTableCapacity(entries int) (int, error) {
 	if entries == 0 {
 		return 0, nil
 	}
-	// slots store entry index + 1 in uint32; reserve zero as the empty marker.
-	if uint64(entries) >= uint64(math.MaxUint32) || entries > math.MaxInt/2 {
+	// slots store entry index + 1 in uint32.
+	if uint64(entries) >= uint64(math.MaxUint32) {
 		return 0, errSetSize
 	}
-	need := entries * 2
-	capacity := 1
-	for capacity < need {
-		if capacity > math.MaxInt/2 {
+	// 16-way SwissTable at 87.5% max load (14/16 slots per group).
+	needSlots := (uint64(entries)*swissMaxLoadDen + swissMaxLoadNum - 1) / swissMaxLoadNum
+	groups := uint64(1)
+	for groups*swissGroupWidth < needSlots {
+		if groups > uint64(math.MaxInt)/(2*swissGroupWidth) {
 			return 0, errSetSize
 		}
-		capacity <<= 1
+		groups <<= 1
 	}
-	return capacity, nil
+	return int(groups * swissGroupWidth), nil
 }
 
 func setWorkspaceRetainedBytes(slots, entries, selected int) int64 {
 	if slots < 0 || entries < 0 || selected < 0 {
 		return math.MaxInt64
 	}
+	ctrlBytes := int64(0)
+	if slots > 0 {
+		ctrlBytes = saturatedBytes(int64(slots), swissGroupWidth)
+	}
 	return saturatedBytes(
-		saturatedProduct(int64(slots), int64(unsafe.Sizeof(uint32(0)))),
+		ctrlBytes,
 		saturatedBytes(
-			saturatedProduct(
-				int64(entries), int64(unsafe.Sizeof(setHashEntry{})),
-			),
-			saturatedProduct(
-				int64(selected), int64(unsafe.Sizeof(setRowRef{})),
+			saturatedProduct(int64(slots), int64(unsafe.Sizeof(uint32(0)))),
+			saturatedBytes(
+				saturatedProduct(
+					int64(entries), int64(unsafe.Sizeof(setHashEntry{})),
+				),
+				saturatedProduct(
+					int64(selected), int64(unsafe.Sizeof(setRowRef{})),
+				),
 			),
 		),
 	)
@@ -391,11 +403,26 @@ func (w *setWorkspace) prepare(shape setExecutionShape) error {
 		w.seed = maphash.MakeSeed()
 		w.seedReady = true
 	}
-	if cap(w.slots) < shape.slotCapacity {
-		w.slots = make([]uint32, shape.slotCapacity)
+	if shape.slotCapacity == 0 {
+		w.ctrl = w.ctrl[:0]
+		w.slots = w.slots[:0]
+		w.groupMask = 0
 	} else {
-		w.slots = w.slots[:shape.slotCapacity]
-		clear(w.slots)
+		ctrlLen := shape.slotCapacity + swissGroupWidth
+		if cap(w.ctrl) < ctrlLen {
+			w.ctrl = make([]byte, ctrlLen)
+		} else {
+			w.ctrl = w.ctrl[:ctrlLen]
+		}
+		for i := 0; i < len(w.ctrl); i += swissGroupWidth {
+			copy(w.ctrl[i:i+swissGroupWidth], swissEmptyCtrlGroup[:])
+		}
+		if cap(w.slots) < shape.slotCapacity {
+			w.slots = make([]uint32, shape.slotCapacity)
+		} else {
+			w.slots = w.slots[:shape.slotCapacity]
+		}
+		w.groupMask = uint64(shape.slotCapacity/swissGroupWidth - 1)
 	}
 	if cap(w.entries) < shape.maxEntries {
 		w.entries = make([]setHashEntry, 0, shape.maxEntries)
@@ -462,6 +489,20 @@ func (w *setWorkspace) plan(
 		if hashErr != nil {
 			return hashErr
 		}
+		if op == setExceptDistinct {
+			entry, found, findErr := w.findOrInsert(
+				hash, setRowLeft, left, row, left, right, columns, cancel,
+			)
+			if findErr != nil {
+				return findErr
+			}
+			if found && (entry.count != 0 || entry.used != 0) {
+				continue
+			}
+			entry.used = 1
+			w.selected = append(w.selected, setRowRef{row: row, side: setRowLeft})
+			continue
+		}
 		entry, found, findErr := w.find(
 			hash, left, row, left, right, columns, cancel,
 		)
@@ -485,26 +526,71 @@ func (w *setWorkspace) plan(
 				continue
 			}
 			w.selected = append(w.selected, setRowRef{row: row, side: setRowLeft})
-		case setExceptDistinct:
-			if found {
-				if entry.count != 0 || entry.used != 0 {
-					continue
-				}
-				entry.used = 1
-				w.selected = append(w.selected, setRowRef{row: row, side: setRowLeft})
-				continue
-			}
-			entry, findErr = w.insert(hash, setRowLeft, row, cancel)
-			if findErr != nil {
-				return findErr
-			}
-			entry.used = 1
-			w.selected = append(w.selected, setRowRef{row: row, side: setRowLeft})
 		default:
 			return errSetMode
 		}
 	}
 	return cancellationError(cancel)
+}
+
+func (w *setWorkspace) findOrInsert(
+	hash uint64,
+	source setRowSide,
+	relation *relationSpool,
+	row int,
+	left, right *relationSpool,
+	columns int,
+	cancel *CancelFlag,
+) (*setHashEntry, bool, error) {
+	if len(w.slots) == 0 || uint64(len(w.entries)) >= uint64(math.MaxUint32) {
+		return nil, false, errSetSize
+	}
+	h2 := byte(hash & 0x7f)
+	g := (hash >> 7) & w.groupMask
+	numGroups := int(w.groupMask + 1)
+	step := uint64(1)
+	for probes := 0; probes < numGroups; probes++ {
+		if err := cancellationCheckpoint(cancel, probes); err != nil {
+			return nil, false, err
+		}
+		base := int(g * swissGroupWidth)
+		grp := (*[16]byte)(w.ctrl[base:])
+		for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
+			cand := base + bits.TrailingZeros16(matches)
+			entry := &w.entries[w.slots[cand]-1]
+			if entry.hash == hash {
+				candidate := left
+				if entry.source == setRowRight {
+					candidate = right
+				}
+				equal, err := setRowsEqual(
+					candidate, entry.row, relation, row, columns, cancel,
+				)
+				if err != nil {
+					return nil, false, err
+				}
+				if equal {
+					return entry, true, nil
+				}
+			}
+		}
+		if empty := swissMatchEmpty(grp); empty != 0 {
+			idx := base + bits.TrailingZeros16(empty)
+			index := len(w.entries)
+			w.entries = append(w.entries, setHashEntry{
+				hash: hash, row: row, source: source,
+			})
+			w.ctrl[idx] = h2
+			if idx < swissGroupWidth {
+				w.ctrl[len(w.slots)+idx] = h2
+			}
+			w.slots[idx] = uint32(index + 1)
+			return &w.entries[index], false, nil
+		}
+		g = (g + step) & w.groupMask
+		step++
+	}
+	return nil, false, errSetSize
 }
 
 func (w *setWorkspace) appendUnionDistinct(
@@ -525,15 +611,12 @@ func (w *setWorkspace) appendUnionDistinct(
 			if err != nil {
 				return err
 			}
-			if _, found, err := w.find(
-				hash, relation, row, left, right, columns, cancel,
+			if _, found, err := w.findOrInsert(
+				hash, source, relation, row, left, right, columns, cancel,
 			); err != nil {
 				return err
 			} else if found {
 				continue
-			}
-			if _, err := w.insert(hash, source, row, cancel); err != nil {
-				return err
 			}
 			w.selected = append(w.selected, setRowRef{row: row, side: source})
 		}
@@ -554,17 +637,11 @@ func (w *setWorkspace) countRightRows(
 		if err != nil {
 			return err
 		}
-		entry, found, err := w.find(
-			hash, right, row, left, right, columns, cancel,
+		entry, _, err := w.findOrInsert(
+			hash, setRowRight, right, row, left, right, columns, cancel,
 		)
 		if err != nil {
 			return err
-		}
-		if !found {
-			entry, err = w.insert(hash, setRowRight, row, cancel)
-			if err != nil {
-				return err
-			}
 		}
 		if entry.count == math.MaxInt {
 			return errSetSize
@@ -585,62 +662,49 @@ func (w *setWorkspace) find(
 	if len(w.slots) == 0 {
 		return nil, false, cancellationError(cancel)
 	}
-	mask := uint64(len(w.slots) - 1)
-	for slot, probes := hash&mask, 0; probes < len(w.slots); probes++ {
+	h2 := byte(hash & 0x7f)
+	g := (hash >> 7) & w.groupMask
+	numGroups := int(w.groupMask + 1)
+	step := uint64(1)
+	for probes := 0; probes < numGroups; probes++ {
 		if err := cancellationCheckpoint(cancel, probes); err != nil {
 			return nil, false, err
 		}
-		stored := w.slots[slot]
-		if stored == 0 {
+		base := int(g * swissGroupWidth)
+		grp := (*[16]byte)(w.ctrl[base:])
+		for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
+			cand := base + bits.TrailingZeros16(matches)
+			entry := &w.entries[w.slots[cand]-1]
+			if entry.hash == hash {
+				candidate := left
+				if entry.source == setRowRight {
+					candidate = right
+				}
+				equal, err := setRowsEqual(
+					candidate, entry.row, relation, row, columns, cancel,
+				)
+				if err != nil {
+					return nil, false, err
+				}
+				if equal {
+					return entry, true, nil
+				}
+			}
+		}
+		if swissMatchEmpty(grp) != 0 {
 			return nil, false, nil
 		}
-		entry := &w.entries[stored-1]
-		if entry.hash == hash {
-			candidate := left
-			if entry.source == setRowRight {
-				candidate = right
-			}
-			equal, err := setRowsEqual(
-				candidate, entry.row, relation, row, columns, cancel,
-			)
-			if err != nil {
-				return nil, false, err
-			}
-			if equal {
-				return entry, true, nil
-			}
-		}
-		slot = (slot + 1) & mask
+		g = (g + step) & w.groupMask
+		step++
 	}
 	return nil, false, errSetSize
 }
 
-func (w *setWorkspace) insert(
-	hash uint64,
-	source setRowSide,
-	row int,
-	cancel *CancelFlag,
-) (*setHashEntry, error) {
-	if len(w.slots) == 0 || uint64(len(w.entries)) >= uint64(math.MaxUint32) {
-		return nil, errSetSize
-	}
-	mask := uint64(len(w.slots) - 1)
-	slot := hash & mask
-	for probes := 0; probes < len(w.slots); probes++ {
-		if err := cancellationCheckpoint(cancel, probes); err != nil {
-			return nil, err
-		}
-		if w.slots[slot] == 0 {
-			index := len(w.entries)
-			w.entries = append(w.entries, setHashEntry{
-				hash: hash, row: row, source: source,
-			})
-			w.slots[slot] = uint32(index + 1)
-			return &w.entries[index], nil
-		}
-		slot = (slot + 1) & mask
-	}
-	return nil, errSetSize
+var swissEmptyCtrlGroup = [swissGroupWidth]byte{
+	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
+	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
+	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
+	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
 }
 
 func setRowsEqual(

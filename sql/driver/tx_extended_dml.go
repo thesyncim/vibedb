@@ -54,13 +54,6 @@ func (t *tx) tryExecExtendedMutationCore(
 		res, err := t.execMutationCore(ctx, statement, args, returning, returned, prepared)
 		return res, true, err
 	}
-	if statement.Kind() == query.DMLInsert {
-		tree := statement.Tree().Insert
-		if tree != nil && tree.HasConflictAction() && t.uniqueIndexArbitrates(statement.SQL(), tree) {
-			res, err := t.execTxInsertUniqueConflictContext(ctx, prepared, args, returning, returned)
-			return res, true, err
-		}
-	}
 	return nil, false, nil
 }
 
@@ -227,7 +220,7 @@ func (t *tx) commitTxExtendedStagedTail(
 		if triggers.afterRows {
 			for i := range staged {
 				row := &staged[i]
-				if err := triggers.fireRow(ctx, row.document, images.get(i), images.event(i, triggers.Event(0))); err != nil {
+				if err := triggers.fireRow(ctx, row.document, images.get(i), triggers.Event(0)); err != nil {
 					return nil, err
 				}
 			}

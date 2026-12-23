@@ -1137,6 +1137,7 @@ func (c *Table) publishPrimaryTailBatchGateHeld(staged stagedPrimaryBatch) {
 	if currentRouter == nil {
 		panic("vibedb: missing resident router during primary tail publication")
 	}
+	c.primaryPendingParentsNonEmpty.Store(true)
 	if stage.nextRouter != nil {
 		if hadReaders {
 			c.primaryTailRetiredRouterBytes.Store(

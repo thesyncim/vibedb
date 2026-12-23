@@ -301,8 +301,8 @@ func (n *Node) SendPipelinedSnapshotBaseProbe(message *pb.Message, send func(*pb
 	if err := send(probe); err != nil {
 		return err
 	}
-	status := n.raw.BasicStatus()
-	if status.RaftState == raft.StateLeader && status.GetTerm() == term {
+	curTerm, state := n.raw.TermAndState()
+	if state == raft.StateLeader && curTerm == term {
 		// No snapshot was transferred. Clear its pause without asserting that
 		// the peer installed anything; its append response is the sole proof.
 		n.raw.ReportSnapshot(to, raft.SnapshotFailure)

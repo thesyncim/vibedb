@@ -32,8 +32,37 @@ func mergeTermSets(a, b []uint64) []uint64 {
 	if len(a) == 0 {
 		return b
 	}
-	seen := make(map[uint64]struct{}, len(a)+len(b))
-	out := make([]uint64, 0, len(a)+len(b))
+	total := len(a) + len(b)
+	if total <= 64 {
+		out := make([]uint64, 0, total)
+		for _, h := range a {
+			dup := false
+			for _, x := range out {
+				if x == h {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				out = append(out, h)
+			}
+		}
+		for _, h := range b {
+			dup := false
+			for _, x := range out {
+				if x == h {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				out = append(out, h)
+			}
+		}
+		return out
+	}
+	seen := make(map[uint64]struct{}, total)
+	out := make([]uint64, 0, total)
 	for _, h := range a {
 		if _, ok := seen[h]; !ok {
 			seen[h] = struct{}{}

@@ -863,6 +863,7 @@ func prepareExtendedAggregateStatement(
 	argBase int,
 	correlation *lateralPrepareFrame,
 	parameterTypes []ParameterType,
+	tableColumns ...map[string][]string,
 ) (*Statement, error) {
 	groupByScalars := tree.GroupByScalarExprs()
 	authored, visible := tree, len(tree.Columns)
@@ -1145,8 +1146,12 @@ func prepareExtendedAggregateStatement(
 		})
 	}
 
+	var mode unknownOutputPrepareMode
+	if len(tableColumns) != 0 && tableColumns[0] != nil {
+		mode = unknownOutputPrepareMode{relationJoin: true, tableColumns: tableColumns[0]}
+	}
 	inputStmt, err := prepareTreeInCorrelationContext(
-		src, &inputTree, subqueryLimit, ctes, argBase, correlation, parameterTypes,
+		src, &inputTree, subqueryLimit, ctes, argBase, correlation, parameterTypes, mode,
 	)
 	if err != nil {
 		return nil, err

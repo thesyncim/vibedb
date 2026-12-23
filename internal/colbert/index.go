@@ -2,6 +2,7 @@ package colbert
 
 import (
 	"math"
+	"slices"
 	"sync"
 )
 
@@ -158,14 +159,19 @@ func (idx *Index) Insert(docID uint64, tokens []float32) error {
 	case QuantF32:
 		stride := idx.f32Stride
 		base := len(idx.f32Tokens)
-		idx.f32Tokens = append(idx.f32Tokens, make([]float32, nTok*stride)...)
+		idx.f32Tokens = growSlice(idx.f32Tokens, nTok*stride)
 		for t := 0; t < nTok; t++ {
-			copy(idx.f32Tokens[base+t*stride:base+t*stride+dim], tokens[t*dim:(t+1)*dim])
+			dst := idx.f32Tokens[base+t*stride : base+(t+1)*stride]
+			copy(dst[:dim], tokens[t*dim:(t+1)*dim])
+			if stride > dim {
+				clear(dst[dim:])
+			}
 		}
 	case QuantSQ8:
 		stride := idx.sq8Stride
 		codeBase := len(idx.sq8Codes)
-		idx.sq8Codes = append(idx.sq8Codes, make([]byte, nTok*stride)...)
+		idx.sq8Codes = growSlice(idx.sq8Codes, nTok*stride)
+		idx.sq8Meta = slices.Grow(idx.sq8Meta, nTok)
 		for t := 0; t < nTok; t++ {
 			m := QuantizeTokenSQ8(tokens[t*dim:(t+1)*dim], idx.sq8Codes[codeBase+t*stride:codeBase+(t+1)*stride])
 			idx.sq8Meta = append(idx.sq8Meta, m)
@@ -174,7 +180,8 @@ func (idx *Index) Insert(docID uint64, tokens []float32) error {
 		pb := idx.planeBytes
 		tokBytes := 2 * pb
 		planeBase := len(idx.q2Planes)
-		idx.q2Planes = append(idx.q2Planes, make([]byte, nTok*tokBytes)...)
+		idx.q2Planes = growSlice(idx.q2Planes, nTok*tokBytes)
+		idx.q2Meta = slices.Grow(idx.q2Meta, nTok)
 		for t := 0; t < nTok; t++ {
 			off := planeBase + t*tokBytes
 			m := QuantizeToken2Bit(tokens[t*dim:(t+1)*dim], idx.q2Planes[off:off+pb], idx.q2Planes[off+pb:off+tokBytes])
@@ -183,7 +190,8 @@ func (idx *Index) Insert(docID uint64, tokens []float32) error {
 	case QuantBinary:
 		pb := idx.planeBytes
 		planeBase := len(idx.binPlanes)
-		idx.binPlanes = append(idx.binPlanes, make([]byte, nTok*pb)...)
+		idx.binPlanes = growSlice(idx.binPlanes, nTok*pb)
+		idx.binScale = slices.Grow(idx.binScale, nTok)
 		for t := 0; t < nTok; t++ {
 			off := planeBase + t*pb
 			sc := QuantizeTokenBinary(tokens[t*dim:(t+1)*dim], idx.binPlanes[off:off+pb])
@@ -468,6 +476,12 @@ func (idx *Index) Stats() Stats {
 		MetadataBytes: metaBytes,
 		EstimatedRAM:  payloadBytes + metaBytes,
 	}
+}
+
+func growSlice[T any](s []T, n int) []T {
+	oldLen := len(s)
+	s = slices.Grow(s, n)
+	return s[:oldLen+n]
 }
 
 func betterHit(a, b Hit) bool {

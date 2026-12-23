@@ -663,6 +663,9 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 	if errors.As(err, &ambiguousOutput) {
 		return newError(sqlstateAmbiguousColumn, ambiguousOutput.Msg)
 	}
+	if errors.Is(err, sqldriver.ErrConflictTarget) {
+		return newError(sqlstateInvalidColumnReference, sqldriver.ErrConflictTarget.Error())
+	}
 	var invalidOrderPosition *sqlast.InvalidOrderPositionError
 	if errors.As(err, &invalidOrderPosition) {
 		return newError(sqlstateInvalidColumnReference, invalidOrderPosition.Msg)

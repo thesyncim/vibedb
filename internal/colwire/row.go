@@ -245,23 +245,261 @@ func (d *Decoder) plainCell(r *reader, cell *query.Cell) bool {
 	return true
 }
 
-// decodePlainBody loads a plain body into the typed columns, by way of the
-// columnar form: only readers of whole results are in a hurry for few rows.
+// decodePlainBody loads a plain body (< fewRows rows) directly into the
+// Decoder's reusable Views and arena without allocating temporary Rows or an
+// Encoder. It matches the columnar layout and fail-closed checks exactly.
 func (d *Decoder) decodePlainBody(r *reader, rows, columns int) error {
 	if rows >= fewRows || columns > len(r.b) {
 		return ErrCorrupt
 	}
-	cells := NewRows(columns, rows)
-	for c := range cells.cols {
-		cells.cols[c] = cells.cols[c][:rows]
+	if d.MaxRows > 0 && rows > d.MaxRows {
+		return ErrCorrupt
 	}
-	if err := d.decodePlain(r, cells.cols, 0, rows); err != nil {
-		return err
+	d.rows = rows
+	d.used = 0
+	if cap(d.cols) < columns {
+		next := make([]View, columns)
+		copy(next, d.cols[:cap(d.cols)])
+		d.cols = next
 	}
-	enc := NewEncoder(columns, Options{})
-	for c := range cells.cols {
-		enc.AppendColumn(c, cells.cols[c])
+	d.cols = d.cols[:columns]
+	for c := range d.cols {
+		v := &d.cols[c]
+		v.reset(rows)
+		if rows == 0 {
+			continue
+		}
+		var (
+			bm        [2]byte
+			nulls     int
+			mask      uint8
+			counts    [kindCount]int
+			kinds     [fewRows]int64
+			bools     [fewRows]int64
+			ints      [fewRows]int64
+			scales    [fewRows]int64
+			mantissas [fewRows]int64
+			strs      [fewRows][]byte
+			spelled   [fewRows][]byte
+			jsons     [fewRows][]byte
+			strTotal  int
+			spellTot  int
+			jsonTot   int
+		)
+		nonNull := 0
+		for range rows {
+			tag := r.u8()
+			if tag >= cellSmallInt {
+				k := uint8(kindInt)
+				mask |= 1 << k
+				kinds[nonNull] = int64(k)
+				nonNull++
+				ints[counts[kindInt]] = int64(tag &^ cellSmallInt)
+				counts[kindInt]++
+				continue
+			}
+			switch tag {
+			case cellNull:
+				if r.bad {
+					return ErrCorrupt
+				}
+				row := nulls + nonNull
+				bm[row>>3] |= 1 << (uint(row) & 7)
+				nulls++
+			case cellFalse, cellTrue:
+				k := uint8(kindBool)
+				mask |= 1 << k
+				kinds[nonNull] = int64(k)
+				nonNull++
+				bools[counts[kindBool]] = boolInt(tag == cellTrue)
+				counts[kindBool]++
+			case cellInt:
+				val := r.varint()
+				if r.bad {
+					return ErrCorrupt
+				}
+				k := uint8(kindInt)
+				mask |= 1 << k
+				kinds[nonNull] = int64(k)
+				nonNull++
+				ints[counts[kindInt]] = val
+				counts[kindInt]++
+			default:
+				var n uint64
+				if tag >= cellShortString {
+					n = uint64(tag) - cellShortString + 2
+					tag = cellString
+				} else {
+					n = r.uvarint()
+				}
+				if r.bad || n == 0 || n > uint64(len(r.b)-r.off) {
+					return ErrCorrupt
+				}
+				raw := r.bytes(int(n))
+				if r.bad {
+					return ErrCorrupt
+				}
+				switch tag {
+				case cellString:
+					if n < 2 || raw[0] != '"' || raw[n-1] != '"' || !plainContent(raw[1:n-1]) {
+						return ErrCorrupt
+					}
+					k := uint8(kindString)
+					mask |= 1 << k
+					kinds[nonNull] = int64(k)
+					nonNull++
+					strs[counts[kindString]] = raw
+					counts[kindString]++
+					strTotal += len(raw) - 1 // leading '"' shared once
+				case cellJSON:
+					if raw[0] != '{' && raw[0] != '[' {
+						return ErrCorrupt
+					}
+					k := uint8(kindJSON)
+					mask |= 1 << k
+					kinds[nonNull] = int64(k)
+					nonNull++
+					jsons[counts[kindJSON]] = raw
+					counts[kindJSON]++
+					jsonTot += len(raw)
+				case cellSpelling:
+					if m, scale, ok := parseDecimal(raw); ok {
+						k := uint8(kindDecimal)
+						mask |= 1 << k
+						kinds[nonNull] = int64(k)
+						nonNull++
+						scales[counts[kindDecimal]] = int64(scale)
+						mantissas[counts[kindDecimal]] = m
+						counts[kindDecimal]++
+						continue
+					}
+					textStart := len(d.text)
+					if _, err := query.ParseJSONCellInto(raw, &d.text); err != nil {
+						d.text = d.text[:textStart]
+						return ErrCorrupt
+					}
+					d.text = d.text[:textStart]
+					k := uint8(kindSpelled)
+					mask |= 1 << k
+					kinds[nonNull] = int64(k)
+					nonNull++
+					spelled[counts[kindSpelled]] = raw
+					counts[kindSpelled]++
+					spellTot += len(raw)
+				default:
+					return ErrCorrupt
+				}
+			}
+		}
+		if r.bad {
+			return ErrCorrupt
+		}
+		if nulls == rows {
+			v.allNull = true
+			continue
+		}
+		arenaNeed := 0
+		bmBytes := 0
+		if nulls != 0 {
+			bmBytes = (rows + 7) / 8
+			arenaNeed += bmBytes
+		}
+		if strTotal != 0 {
+			strTotal++ // opening '"'
+			arenaNeed += strTotal
+		}
+		arenaNeed += spellTot + jsonTot
+		if arenaNeed != 0 {
+			if !d.spend(r, arenaNeed) {
+				return ErrCorrupt
+			}
+			d.reserve(arenaNeed)
+		}
+		if nulls != 0 {
+			start := len(d.arena)
+			d.arena = append(d.arena, bm[:bmBytes]...)
+			v.bitmap = d.arena[start : start+bmBytes : start+bmBytes]
+		}
+		v.mask = mask
+		v.counts = counts
+		if mask&(mask-1) != 0 {
+			v.kinds = d.takeInts(r, nonNull)
+			if r.bad {
+				return ErrCorrupt
+			}
+			copy(v.kinds, kinds[:nonNull])
+		}
+		if n := counts[kindBool]; n != 0 {
+			v.bools = d.takeInts(r, n)
+			if r.bad {
+				return ErrCorrupt
+			}
+			copy(v.bools, bools[:n])
+		}
+		if n := counts[kindInt]; n != 0 {
+			v.ints = d.takeInts(r, n)
+			if r.bad {
+				return ErrCorrupt
+			}
+			copy(v.ints, ints[:n])
+		}
+		if n := counts[kindDecimal]; n != 0 {
+			v.scales = d.takeInts(r, n)
+			v.mantissas = d.takeInts(r, n)
+			if r.bad {
+				return ErrCorrupt
+			}
+			copy(v.scales, scales[:n])
+			copy(v.mantissas, mantissas[:n])
+		}
+		if n := counts[kindString]; n != 0 {
+			ends := d.takeInts(r, n)
+			if r.bad {
+				return ErrCorrupt
+			}
+			start := len(d.arena)
+			d.arena = append(d.arena, '"')
+			for i := range n {
+				d.arena = append(d.arena, strs[i][1:]...)
+				ends[i] = int64(len(d.arena) - start - 1)
+			}
+			end := len(d.arena)
+			v.strs = Strings{data: d.arena[start:end:end], ends: ends, gap: 1, n: n}
+		}
+		if n := counts[kindSpelled]; n != 0 {
+			ends := d.takeInts(r, n)
+			if r.bad {
+				return ErrCorrupt
+			}
+			start := len(d.arena)
+			for i := range n {
+				d.arena = append(d.arena, spelled[i]...)
+				ends[i] = int64(len(d.arena) - start)
+			}
+			end := len(d.arena)
+			v.spelled = Strings{data: d.arena[start:end:end], ends: ends, gap: 0, n: n}
+		}
+		if n := counts[kindJSON]; n != 0 {
+			ends := d.takeInts(r, n)
+			if r.bad {
+				return ErrCorrupt
+			}
+			start := len(d.arena)
+			for i := range n {
+				d.arena = append(d.arena, jsons[i]...)
+				ends[i] = int64(len(d.arena) - start)
+			}
+			end := len(d.arena)
+			if v.json == nil {
+				v.json = &JSONColumn{}
+			}
+			j := v.json
+			j.n = n
+			j.text = Strings{data: d.arena[start:end:end], ends: ends, gap: 0, n: n}
+		}
 	}
-	enc.EndRows(rows)
-	return d.decodeBody(enc.AppendBatch(nil)[batchHeader:])
+	if r.bad || r.off != len(r.b) {
+		return ErrCorrupt
+	}
+	return nil
 }

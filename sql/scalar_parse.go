@@ -1473,15 +1473,13 @@ func equalFoldASCII(left, right string) bool {
 	if len(left) != len(right) {
 		return false
 	}
-	for i := range left {
+	for i := range len(left) {
 		a, b := left[i], right[i]
-		if a >= 'A' && a <= 'Z' {
-			a += 'a' - 'A'
+		if a == b {
+			continue
 		}
-		if b >= 'A' && b <= 'Z' {
-			b += 'a' - 'A'
-		}
-		if a != b {
+		al := a | 0x20
+		if al != b|0x20 || al < 'a' || al > 'z' {
 			return false
 		}
 	}

@@ -6,18 +6,25 @@ import "simd/archsimd"
 
 func containsWide(ids []byte, target uint32) bool {
 	v := archsimd.BroadcastUint32x4(target)
-	ones := archsimd.BroadcastUint32x4(1)
-	for len(ids) >= 64 {
-		a := v.Equal(archsimd.LoadUint8x16(ids[:16]).ReshapeToUint32s())
-		b := v.Equal(archsimd.LoadUint8x16(ids[16:32]).ReshapeToUint32s())
-		c := v.Equal(archsimd.LoadUint8x16(ids[32:48]).ReshapeToUint32s())
-		d := v.Equal(archsimd.LoadUint8x16(ids[48:64]).ReshapeToUint32s())
-		if ones.Masked(a.Or(b).Or(c.Or(d))).ReduceMax() != 0 {
+	i := 0
+	for i+64 <= len(ids) {
+		b := ids[i : i+64 : i+64]
+		a := v.Equal(archsimd.LoadUint8x16(b[:16]).ReshapeToUint32s())
+		c := v.Equal(archsimd.LoadUint8x16(b[16:32]).ReshapeToUint32s())
+		d := v.Equal(archsimd.LoadUint8x16(b[32:48]).ReshapeToUint32s())
+		e := v.Equal(archsimd.LoadUint8x16(b[48:64]).ReshapeToUint32s())
+		if a.Or(c).Or(d.Or(e)).ToInt32x4().ToBits().ReduceMax() != 0 {
 			return true
 		}
-		ids = ids[64:]
+		i += 64
 	}
-	return containsScalar(ids, target)
+	for i+16 <= len(ids) {
+		if v.Equal(archsimd.LoadUint8x16(ids[i:i+16]).ReshapeToUint32s()).ToInt32x4().ToBits().ReduceMax() != 0 {
+			return true
+		}
+		i += 16
+	}
+	return containsScalar(ids[i:], target)
 }
 
 func weightPair(b []byte) archsimd.Int64x2 {
@@ -33,16 +40,30 @@ func weightMatches(b []byte, v archsimd.Int64x2) archsimd.Mask64x2 {
 	return a.Or(c).Or(d.Or(e))
 }
 
+func mask64Any(m archsimd.Mask64x2) bool {
+	return m.ToInt64x2().ToBits().ReshapeToUint32s().ReduceMax() != 0
+}
+
 func skipWeights(data []byte, bound int64, stride int) int {
+	if stride < 64 || stride > len(data) {
+		return 0
+	}
 	v := archsimd.BroadcastInt64x2(bound)
 	i := 0
-	for len(data)-i >= 2*stride {
-		a := weightMatches(data[i:], v)
-		b := weightMatches(data[i+stride:], v)
-		if a.Or(b).ToInt64x2().ToBits().ReshapeToUint32s().ReduceMax() != 0 {
-			break
+	n := len(data)
+	for n-i >= 2*stride {
+		a := weightMatches(data[i:i+64], v)
+		b := weightMatches(data[i+stride:i+stride+64], v)
+		if mask64Any(a.Or(b)) {
+			if !mask64Any(a) {
+				return i + stride
+			}
+			return i
 		}
 		i += 2 * stride
 	}
-	return i + skipWeightsScalar(data[i:], bound, stride)
+	if n-i >= stride && !mask64Any(weightMatches(data[i:i+64], v)) {
+		i += stride
+	}
+	return i
 }

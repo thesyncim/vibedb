@@ -861,7 +861,7 @@ func (c *Table) commitPrimaryStructural(
 // its fresh cells. Other tablets can still share cells with that snapshot.
 // This proof never permits page retirement. Recheck under the reader fence.
 func (c *Table) columnarRoutesPrivate(tablet uint32) bool {
-	if !c.syncJournalLane() || c.readEpochs.AnyActive() {
+	if !c.syncJournalLane() || c.anyActiveReadEpochs() {
 		return false
 	}
 	since := c.primaryRouter.Load().TabletPrivateSince(tablet)
@@ -874,7 +874,7 @@ func (c *Table) columnarRoutesPrivate(tablet uint32) bool {
 func (c *Table) previousColumnarRouter(tablet uint32) *storeio.ResidentPrimaryRouter {
 	current := c.primaryRouter.Load()
 	previous := current.PreviousTabletRouter(tablet)
-	if previous == nil || c.readEpochs.AnyActive() || c.leases.Minimum(current.Generation()) < current.TabletPrivateSince(tablet) {
+	if previous == nil || c.anyActiveReadEpochs() || c.leases.Minimum(current.Generation()) < current.TabletPrivateSince(tablet) {
 		return nil
 	}
 	return previous
@@ -902,8 +902,17 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 	}
 	tabletID := path.tabletID()
 
+	txBase := state
+	txFileEnd := state.fileEnd
+	txNextLogicalID := state.root.NextLogicalID
+	if c.absorbOverlayStructuralPendingParent {
+		if base := c.primaryCheckpointBaseState(); base != nil {
+			txBase = base
+			txFileEnd = base.fileEnd
+		}
+	}
 	if err := c.refreshReusableFor(
-		state, c.options.maxTransactionPages, c.options.freeFoldLimit,
+		txBase, c.options.maxTransactionPages, c.options.freeFoldLimit,
 	); err != nil {
 		return err
 	}
@@ -912,8 +921,8 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 		storeio.WriteTransactionOptions{
 			StoreID: c.storeID, Generation: generation,
 			PageSize:         uint32(c.options.PageSize),
-			FileEnd:          state.fileEnd,
-			NextLogicalID:    state.root.NextLogicalID,
+			FileEnd:          txFileEnd,
+			NextLogicalID:    txNextLogicalID,
 			Reusable:         c.reusable,
 			ReuseJournal:     c.reuseJournal,
 			ReusableIndex:    &c.freeExtentIndex,
@@ -1455,6 +1464,13 @@ stageStructuralExactAndState:
 	}
 	abort = false
 	c.installPrimaryExactResidentLocked(preparedExact)
+	if c.absorbOverlayStructuralPendingParent {
+		c.primaryPendingParents = c.primaryPendingParents[:0]
+		c.primaryPendingParentsNonEmpty.Store(false)
+		c.retirePrimaryVolatileRefLocked(c.absorbOverlayStructuralVolatile)
+		c.absorbOverlayStructuralPendingParent = false
+		c.absorbOverlayStructuralVolatile = storeio.PageRef{}
+	}
 	if c.absorbOverlayOnStructural {
 		if c.absorbOverlayStructuralSingle {
 			c.primaryUnifiedOverlay.markBucketFolded(c.absorbOverlayStructuralBucket, generation)

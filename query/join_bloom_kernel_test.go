@@ -152,3 +152,164 @@ func (b *joinBloom) signature(hash uint64) (int, joinBloomBlock) {
 	}
 	return int(uint32(hash>>32) & b.mask), word
 }
+
+// TestJoinBloomBatchMatchesScalar checks insertBatch and admitsBatch against
+// scalar insert and test across every tail length and selectivity pattern.
+func TestJoinBloomBatchMatchesScalar(t *testing.T) {
+	rng := rand.New(rand.NewPCG(91, 207))
+	sizes := []int{0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 129, 1024}
+	all := make([]uint64, 2048)
+	for i := range all {
+		all[i] = rng.Uint64()
+	}
+	var scalar, batch joinBloom
+	scalar.reset(1024)
+	batch.reset(1024)
+	for _, h := range all[:1024] {
+		scalar.insert(h)
+	}
+	batch.insertBatch(all[:1024])
+	if scalar.inserted != batch.inserted || scalar.mask != batch.mask || len(scalar.blocks) != len(batch.blocks) {
+		t.Fatalf("insert metadata mismatch: scalar=(%d,%x,%d) batch=(%d,%x,%d)",
+			scalar.inserted, scalar.mask, len(scalar.blocks), batch.inserted, batch.mask, len(batch.blocks))
+	}
+	for i := range scalar.blocks {
+		if scalar.blocks[i] != batch.blocks[i] {
+			t.Fatalf("block %d mismatch after insertBatch: got %x want %x", i, batch.blocks[i], scalar.blocks[i])
+		}
+	}
+	for _, mode := range []struct {
+		name  string
+		build func(int) []uint64
+	}{
+		{"all-miss", func(n int) []uint64 { return all[1024 : 1024+n] }},
+		{"all-hit", func(n int) []uint64 { return all[:n] }},
+		{"mixed", func(n int) []uint64 {
+			out := make([]uint64, n)
+			for i := range n {
+				if i%10 == 0 {
+					out[i] = all[i%1024]
+				} else {
+					out[i] = all[1024+i%1024]
+				}
+			}
+			return out
+		}},
+		{"every-lane-mask", func(n int) []uint64 {
+			out := make([]uint64, n)
+			for i := range n {
+				if i%5 == 0 {
+					out[i] = all[i%1024]
+				} else {
+					out[i] = all[1024+i%1024]
+				}
+			}
+			return out
+		}},
+	} {
+		for _, n := range sizes {
+			hashes := mode.build(n)
+			want := make([]bool, n)
+			got := make([]bool, n)
+			var prWant, prGot joinProbe
+			wantHits := joinBloomTestBatchScalar(scalar.blocks, scalar.mask, hashes, want)
+			prWant.tested = uint64(n)
+			prWant.admitted = uint64(wantHits)
+			gotHits := batch.admitsBatch(hashes, got, &prGot)
+			if gotHits != wantHits || prGot.tested != prWant.tested || prGot.admitted != prWant.admitted {
+				t.Fatalf("%s n=%d: hits got=%d want=%d probe got=%+v want=%+v", mode.name, n, gotHits, wantHits, prGot, prWant)
+			}
+			for i := range n {
+				if got[i] != want[i] {
+					t.Fatalf("%s n=%d idx=%d hash=%016x: got=%v want=%v", mode.name, n, i, hashes[i], got[i], want[i])
+				}
+			}
+		}
+	}
+}
+
+func TestJoinBloomBatchZeroAllocs(t *testing.T) {
+	var filter joinBloom
+	filter.reset(2048)
+	rng := rand.New(rand.NewPCG(7, 13))
+	hashes := make([]uint64, 1024)
+	admitted := make([]bool, 1024)
+	for i := range hashes {
+		hashes[i] = rng.Uint64()
+	}
+	var pr joinProbe
+	if n := testing.AllocsPerRun(50, func() {
+		filter.insertBatch(hashes)
+	}); n != 0 {
+		t.Fatalf("insertBatch allocated %.2f times per run, want 0", n)
+	}
+	if n := testing.AllocsPerRun(50, func() {
+		filter.admitsBatch(hashes, admitted, &pr)
+	}); n != 0 {
+		t.Fatalf("admitsBatch allocated %.2f times per run, want 0", n)
+	}
+}
+
+func BenchmarkJoinBloomBatch(b *testing.B) {
+	var filter joinBloom
+	filter.reset(20000)
+	rng := rand.New(rand.NewPCG(11, 31))
+	keys := make([]uint64, 32768)
+	for i := range keys {
+		keys[i] = rng.Uint64()
+	}
+	filter.insertBatch(keys[:20000])
+	const batchLen = 1024
+	admitted := make([]bool, batchLen)
+	for _, tc := range []struct {
+		name string
+		pct  int
+	}{
+		{"sel=1pct", 1},
+		{"sel=10pct", 10},
+		{"sel=100pct", 100},
+		{"small=8", 10},
+	} {
+		n := batchLen
+		if tc.name == "small=8" {
+			n = 8
+		}
+		probeKeys := make([]uint64, n)
+		for i := range n {
+			if (i*37)%100 < tc.pct {
+				probeKeys[i] = keys[i%20000]
+			} else {
+				probeKeys[i] = keys[20000+i%12000]
+			}
+		}
+		for _, impl := range []string{"scalar", "dispatch"} {
+			b.Run(tc.name+"/"+impl, func(b *testing.B) {
+				var pr joinProbe
+				b.ReportAllocs()
+				if impl == "scalar" {
+					for b.Loop() {
+						joinBloomTestBatchScalar(filter.blocks, filter.mask, probeKeys, admitted[:n])
+					}
+				} else {
+					for b.Loop() {
+						filter.admitsBatch(probeKeys, admitted[:n], &pr)
+					}
+				}
+			})
+		}
+	}
+	for _, impl := range []string{"scalar", "dispatch"} {
+		b.Run("insert/"+impl, func(b *testing.B) {
+			b.ReportAllocs()
+			if impl == "scalar" {
+				for b.Loop() {
+					joinBloomInsertBatchScalar(filter.blocks, filter.mask, keys[:batchLen])
+				}
+			} else {
+				for b.Loop() {
+					filter.insertBatch(keys[:batchLen])
+				}
+			}
+		})
+	}
+}

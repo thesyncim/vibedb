@@ -15,7 +15,7 @@ func TestCursorStreamLendsUnorderedPages(t *testing.T) {
 		for i := from; i < to; i++ {
 			cells = append(cells, []shardservice.Cell{{Bytes: strconv.AppendInt(nil, int64(i), 10)}})
 		}
-		src.run.rows = rowsOfJSON(cells)
+		src.rows = rowsOfJSON(cells)
 		return src
 	}
 	for _, tc := range []struct {
@@ -55,8 +55,8 @@ func TestCursorStreamLendsUnorderedPages(t *testing.T) {
 			if first != int64(tc.want[i][0]) || len(cells) != tc.want[i][1] || s.batch.RowCount != len(cells) {
 				t.Errorf("OFFSET %d LIMIT %d, batch %d: starts at %d with %d rows, want %v", tc.offset, tc.limit, i, first, len(cells), tc.want[i])
 			}
-			run := &s.sources[s.next].run
-			if &cells[0] != &run.rows.Column(0)[run.pos-len(cells)] {
+			src := s.sources[s.next]
+			if &cells[0] != &src.rows.Column(0)[src.pos-len(cells)] {
 				t.Errorf("OFFSET %d LIMIT %d, batch %d is a copy", tc.offset, tc.limit, i)
 			}
 		}

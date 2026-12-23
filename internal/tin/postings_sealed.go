@@ -375,17 +375,18 @@ func (s *sealedPostings) sealedAppendIDs(out []DocID) []DocID {
 const sealedBlkCacheEntries = 4
 
 // sealedBlkCache is one cached block decode: the sealed object plus block
-// number tag decoded ids, frequencies, and position bases. Tags hold the
+// number tag decoded ids, frequencies, and position bases stored inline
+// without slice pointers or per-entry heap allocations. Tags hold the
 // sealed object pointer: sealed objects are immutable and unsealing swaps
 // in a new one, so a tag hit can never read stale rows. Bases ride along
-// because row fetches follow finds into the same block; the 512-byte
-// transient per entry is scratch, never stored footprint.
+// because row fetches follow finds into the same block.
 type sealedBlkCache struct {
 	src  *sealedPostings
 	num  int
-	ids  []DocID
-	cnt  []uint32
-	base []uint32
+	rows uint16
+	ids  [sealedBlockRows]DocID
+	cnt  [sealedBlockRows]uint32
+	base [sealedBlockRows]uint32
 }
 
 // sealedBlock decodes one block's ids, frequencies, and position bases
@@ -396,7 +397,8 @@ type sealedBlkCache struct {
 func (ix *Index) sealedBlock(sc *queryScratch, s *sealedPostings, b int) ([]DocID, []uint32, []uint32) {
 	for i := range sc.blk {
 		if sc.blk[i].src == s && sc.blk[i].num == b {
-			return sc.blk[i].ids, sc.blk[i].cnt, sc.blk[i].base
+			n := int(sc.blk[i].rows)
+			return sc.blk[i].ids[:n], sc.blk[i].cnt[:n], sc.blk[i].base[:n]
 		}
 	}
 	v := sc.blkVictim % sealedBlkCacheEntries
@@ -404,9 +406,9 @@ func (ix *Index) sealedBlock(sc *queryScratch, s *sealedPostings, b int) ([]DocI
 	e := &sc.blk[v]
 	bl := &s.blk[b]
 	rows := int(bl.rows)
-	ids := extendN(e.ids[:0], rows)
-	cnts := extendN(e.cnt[:0], rows)
-	bases := extendN(e.base[:0], rows)
+	ids := e.ids[:rows]
+	cnts := e.cnt[:rows]
+	bases := e.base[:rows]
 	var deltas [sealedBlockRows]uint32
 	if bl.idW == 0 {
 		fillContigDocIDs(DocID(s.first[b]), ids)
@@ -418,8 +420,7 @@ func (ix *Index) sealedBlock(sc *queryScratch, s *sealedPostings, b int) ([]DocI
 	}
 	unpackBlockPlus1(s.cnts, bl.cntOff, bl.cntW, rows, cnts)
 	unpackBlock(s.bases, bl.baseOff, bl.baseW, rows, bases)
-	e.ids, e.cnt, e.base = ids, cnts, bases
-	e.src, e.num = s, b
+	e.src, e.num, e.rows = s, b, uint16(rows)
 	return ids, cnts, bases
 }
 
@@ -445,7 +446,7 @@ func (ix *Index) sealedFindRow(sc *queryScratch, s *sealedPostings, doc DocID) (
 	b := lo - 1
 	for i := range sc.blk {
 		if sc.blk[i].src == s && sc.blk[i].num == b {
-			return binaryBlockRow(b, sc.blk[i].ids, doc)
+			return binaryBlockRow(b, sc.blk[i].ids[:sc.blk[i].rows], doc)
 		}
 	}
 	if sc.missSrc == s && sc.missBlk == b {
@@ -574,7 +575,7 @@ func (ix *Index) sealedRowPositionsWithScratch(sc *queryScratch, s *sealedPostin
 	b := lo - 1
 	for i := range sc.blk {
 		if sc.blk[i].src == s && sc.blk[i].num == b {
-			row, ok := binaryBlockRow(b, sc.blk[i].ids, doc)
+			row, ok := binaryBlockRow(b, sc.blk[i].ids[:sc.blk[i].rows], doc)
 			if !ok {
 				return nil, stage, false
 			}

@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -140,10 +142,15 @@ func (t *tx) insertSelectStreamable(
 	if insert == nil || meta == nil {
 		return false
 	}
-	if _, err := resolveInsertConflictTarget(statement.SQL(), insert, meta); err != nil {
+	if arbiter, err := conflictArbiter(insert, meta); err != nil ||
+		insert.HasConflictAction() && arbiter == tableaccess.AnyIndex && len(state.uniqueIndexes) != 0 {
+		// The stream arbitrates one index at a time.
 		return false
 	}
 	if insert.OnConflictUpdate != nil {
+		if conflictAssignsKey(insert.OnConflictUpdate, meta) {
+			return false
+		}
 		// An update of referenced columns cascades to child rows.
 		t.conn.db.mu.RLock()
 		incoming := t.conn.db.hasReferencingForeignKeysLocked(insert.Table)
@@ -153,6 +160,49 @@ func (t *tx) insertSelectStreamable(
 		}
 	}
 	return prepared.insertSource.statement != nil
+}
+
+// conflictAssignsKey reports whether DO UPDATE may give a row another primary key.
+func conflictAssignsKey(action *sqlast.InsertConflictUpdate, meta *tableMeta) bool {
+	if isSyntheticRowID(meta.PrimaryKey) {
+		return false
+	}
+	if action.WholeDocument() {
+		return true
+	}
+	if len(meta.PrimaryKeys) > 1 {
+		return assignsAny(action, meta, meta.PrimaryKeys)
+	}
+	primary := [1]string{meta.PrimaryKey}
+	return assignsAny(action, meta, primary[:])
+}
+
+// assignsAny reports whether DO UPDATE may change what one of pointers names.
+// A generated column may change with any other.
+func assignsAny(action *sqlast.InsertConflictUpdate, meta *tableMeta, pointers []string) bool {
+	if action.WholeDocument() {
+		return true
+	}
+	for _, pointer := range pointers {
+		if i := strings.IndexByte(pointer[1:], '/'); i >= 0 {
+			pointer = pointer[:i+1]
+		}
+		column := columnNameFromPointer(pointer)
+		for i := range action.Assignments {
+			if action.Assignments[i].Column == column {
+				return true
+			}
+		}
+		if meta.Schema == nil {
+			continue
+		}
+		for i := range meta.Schema.Fields {
+			if field := &meta.Schema.Fields[i]; field.Path == pointer && field.GeneratedExpr != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // insertSelectPaged reports whether the source pages through the procedure
@@ -213,7 +263,7 @@ func (t *tx) streamInsertSelect(
 		actionMeta: actionMeta,
 		afterRows:  triggers != nil && triggers.afterRows,
 	}
-	if target, err := resolveInsertConflictTarget(statement.SQL(), s.insert, s.meta); err != nil {
+	if target, err := resolveInsertConflictTarget(s.insert, s.meta); err != nil {
 		return 0, err
 	} else if target != nil {
 		if s.arbiter, err = t.newStreamArbiter(state, target); err != nil {
