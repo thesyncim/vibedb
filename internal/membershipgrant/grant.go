@@ -53,21 +53,21 @@ func (grant Grant) Digest() [sha256.Size]byte {
 		grant.Group, grant.TransitionID, grant.MetadataEpoch,
 		grant.CatalogGeneration, grant.SourceMember, grant.TargetMember,
 	)
-	hash := sha256.New()
-	_, _ = hash.Write([]byte("vibedb/membership-grant/certified-rf3\x00"))
-	_, _ = hash.Write(base[:])
-	var encoded [8 + 3*8 + 2*sha256.Size + 16]byte
-	binary.LittleEndian.PutUint64(encoded[:8], grant.InitialReplicaSetVersion)
+	const domain = "vibedb/membership-grant/certified-rf3\x00"
+	const bodyBytes = 32 + 8 + 3*8 + 2*sha256.Size + 16
+	var material [len(domain) + bodyBytes]byte
+	off := copy(material[:], domain)
+	off += copy(material[off:], base[:])
+	binary.LittleEndian.PutUint64(material[off:off+8], grant.InitialReplicaSetVersion)
+	off += 8
 	for index := range grant.InitialVoters {
-		binary.LittleEndian.PutUint64(encoded[8+index*8:], grant.InitialVoters[index])
+		binary.LittleEndian.PutUint64(material[off:off+8], grant.InitialVoters[index])
+		off += 8
 	}
-	copy(encoded[8+3*8:], grant.InitialRosterDigest[:])
-	copy(encoded[8+3*8+sha256.Size:], grant.InitialDescriptorDigest[:])
-	copy(encoded[8+3*8+2*sha256.Size:], grant.TargetNode[:])
-	_, _ = hash.Write(encoded[:])
-	var digest [sha256.Size]byte
-	copy(digest[:], hash.Sum(nil))
-	return digest
+	off += copy(material[off:], grant.InitialRosterDigest[:])
+	off += copy(material[off:], grant.InitialDescriptorDigest[:])
+	copy(material[off:], grant.TargetNode[:])
+	return sha256.Sum256(material[:])
 }
 
 type RosterMember struct {
@@ -89,25 +89,24 @@ func CertifiedRosterDigest(
 		voters[0].Node == voters[2].Node || voters[1].Node == voters[2].Node {
 		return [sha256.Size]byte{}
 	}
-	hash := sha256.New()
-	_, _ = hash.Write([]byte("vibedb/membership-grant/stable-initial-rf3\x00"))
-	_, _ = hash.Write(group.ClusterID[:])
-	_, _ = hash.Write(group.ClusterIncarnation[:])
-	var scalar [8]byte
-	binary.LittleEndian.PutUint64(scalar[:], group.TopologyRecoveryEpoch)
-	_, _ = hash.Write(scalar[:])
-	_, _ = hash.Write(group.ShardIncarnation[:])
-	_, _ = hash.Write(group.GroupID[:])
-	binary.LittleEndian.PutUint64(scalar[:], version)
-	_, _ = hash.Write(scalar[:])
+	const domain = "vibedb/membership-grant/stable-initial-rf3\x00"
+	const bodyBytes = 16 + 16 + 8 + 16 + 16 + 8 + 3*(8+16)
+	var material [len(domain) + bodyBytes]byte
+	off := copy(material[:], domain)
+	off += copy(material[off:], group.ClusterID[:])
+	off += copy(material[off:], group.ClusterIncarnation[:])
+	binary.LittleEndian.PutUint64(material[off:off+8], group.TopologyRecoveryEpoch)
+	off += 8
+	off += copy(material[off:], group.ShardIncarnation[:])
+	off += copy(material[off:], group.GroupID[:])
+	binary.LittleEndian.PutUint64(material[off:off+8], version)
+	off += 8
 	for _, voter := range voters {
-		binary.LittleEndian.PutUint64(scalar[:], voter.Member)
-		_, _ = hash.Write(scalar[:])
-		_, _ = hash.Write(voter.Node[:])
+		binary.LittleEndian.PutUint64(material[off:off+8], voter.Member)
+		off += 8
+		off += copy(material[off:], voter.Node[:])
 	}
-	var digest [sha256.Size]byte
-	copy(digest[:], hash.Sum(nil))
-	return digest
+	return sha256.Sum256(material[:])
 }
 
 func validRosterGroup(group raftmember.GroupKey) bool {
