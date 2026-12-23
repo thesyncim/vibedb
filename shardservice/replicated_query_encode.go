@@ -15,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 const (
@@ -124,11 +125,15 @@ type sqlColumnReader interface {
 
 // sqlReadSink starts a reply when the first stored columns arrive.
 type sqlReadSink struct {
-	w       resultWriter
-	dst     []byte
-	names   []string
-	limit   int
-	started bool
+	w        resultWriter
+	dst      []byte
+	names    []string
+	limit    int
+	started  bool
+	raw      durable.RawStreamScratch
+	cwptOut  []byte
+	cwptRows int
+	cwptUsed bool
 }
 
 var sqlReadSinkPool = sync.Pool{New: func() any { return new(sqlReadSink) }}
@@ -161,6 +166,69 @@ func (s *sqlReadSink) AppendSpellings(values [][]byte, outputs []int) error {
 
 func (s *sqlReadSink) SplitShapes() bool { return !s.started || s.w.SplitShapes() }
 
+func (s *sqlReadSink) TryStreamRaw(
+	snap *durable.Snapshot,
+	filter *durable.ProjectionFilter,
+	lower, upper []byte,
+	lowerExclusive bool,
+	rowLimit int,
+	cancel *query.CancelFlag,
+) (int, bool, error) {
+	if s.started || snap == nil || filter == nil || len(s.names) == 0 ||
+		len(lower) != 0 || len(upper) != 0 || lowerExclusive {
+		return 0, false, nil
+	}
+	if cancel != nil && cancel.Canceled() {
+		return 0, false, nil
+	}
+	b, err := beginSQLRead(s.dst, s.names, s.limit)
+	if err != nil {
+		return 0, false, nil
+	}
+	total := 0
+	res, err := snap.VisitRawColumnStreams(filter, lower, upper, lowerExclusive, nil, &s.raw, func(frame durable.RawStreamFrame) error {
+		if cancel != nil && cancel.Canceled() {
+			return errSQLReadFrameBound
+		}
+		if rowLimit >= 0 && (frame.Rows > rowLimit-total) {
+			return errSQLReadFrameBound
+		}
+		var aerr error
+		switch frame.Kind {
+		case durable.RawFrameSingle:
+			b, aerr = colwire.AppendPassthroughBatch(b, frame.Rows, frame.Streams)
+		case durable.RawFrameMasked:
+			b, aerr = colwire.AppendMaskedPassthroughBatch(b, frame.Rows, frame.Masked)
+		case durable.RawFrameMultiShape:
+			b, aerr = colwire.AppendMultiShapePassthroughBatch(b, frame.Multi)
+		default:
+			return errSQLReadFrameBound
+		}
+		if aerr != nil {
+			return aerr
+		}
+		total += frame.Rows
+		if len(b) > s.limit {
+			return errSQLReadFrameBound
+		}
+		return nil
+	})
+	if err != nil || !res.Handled {
+		if cap(b) <= cap(s.dst) {
+			s.dst = b[:0]
+		}
+		return 0, false, nil
+	}
+	if res.Rows == 0 {
+		b = append(b, emptyResult...)
+	}
+	s.cwptOut = b
+	s.cwptRows = res.Rows
+	s.cwptUsed = true
+	s.started = true
+	return res.Rows, true, nil
+}
+
 // encodeSQLReadInto runs read and encodes its rows as encodeSQLReadCursorInto
 // does. Rows that are a plain projection of stored ones go from the stored
 // columns into the frame without becoming cells; others pass through cursor,
@@ -170,13 +238,23 @@ func encodeSQLReadInto(ctx context.Context, dst []byte, read sqlColumnReader, ar
 	sink := sqlReadSinkPool.Get().(*sqlReadSink)
 	sink.dst, sink.names, sink.limit = dst, read.Columns(), limit
 	defer func() {
-		*sink = sqlReadSink{}
+		sink.w = resultWriter{}
+		sink.dst = nil
+		sink.names = nil
+		sink.limit = 0
+		sink.started = false
+		sink.cwptOut = nil
+		sink.cwptRows = 0
+		sink.cwptUsed = false
 		sqlReadSinkPool.Put(sink)
 	}()
 	streamed, err := read.QueryColumnsInto(ctx, args, sink, cursor)
 	if !streamed && err == nil {
 		defer trace.StartRegion(ctx, "sql.read.encode").End()
 		return encodeSQLReadCursorInto(dst, cursor.Snapshot(), sink.names, limit, cancel)
+	}
+	if sink.cwptUsed {
+		return finishSQLRead(sink.cwptOut, sink.cwptRows, err, sink.names, limit)
 	}
 	if err == nil {
 		err = sink.start()
