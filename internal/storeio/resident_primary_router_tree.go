@@ -411,6 +411,54 @@ func residentCellRoute(e residentRouteEntry, rank int, hash uint64) (ResidentPri
 	}
 }
 
+// ResidentPrimaryRankView provides O(1) flat-slice access to a router's live
+// seqlock-protected leaf cells by lexical rank. It never caches mutable Refs,
+// so in-place UpdateLeaf mutations are immediately visible with zero tree walk.
+// Tie its lifetime to the router instance and generation because structural
+// splits or merges replace or reshape ranks.
+type ResidentPrimaryRankView struct {
+	cells []*residentRouteCell
+}
+
+// Len returns the number of ranks captured in the view.
+func (v ResidentPrimaryRankView) Len() int { return len(v.cells) }
+
+// RouteAtRank resolves rank in O(1) through the cell seqlock with zero tree
+// traversal and zero allocations.
+func (v ResidentPrimaryRankView) RouteAtRank(rank int, hash uint64) (ResidentPrimaryRoute, bool) {
+	if rank < 0 || rank >= len(v.cells) {
+		return ResidentPrimaryRoute{}, false
+	}
+	return residentCellRoute(residentRouteEntry{cell: v.cells[rank]}, rank, hash)
+}
+
+// BuildRankView flattens the router's current rank-to-cell mapping once in O(L)
+// so callers holding an immutable generation (e.g. LCI1 learned-CDF routing)
+// can resolve leaf ranks in O(1) without walking the routing tree.
+func (r *ResidentPrimaryRouter) BuildRankView() ResidentPrimaryRankView {
+	if r == nil || r.tree == nil || r.Len() == 0 {
+		return ResidentPrimaryRankView{}
+	}
+	n := r.Len()
+	cells := make([]*residentRouteCell, n)
+	var fill func(*residentRouteNode, int) int
+	fill = func(node *residentRouteNode, pos int) int {
+		if len(node.children) == 0 {
+			for _, e := range node.leaves {
+				cells[pos] = e.cell
+				pos++
+			}
+			return pos
+		}
+		for _, child := range node.children {
+			pos = fill(child, pos)
+		}
+		return pos
+	}
+	fill(r.tree, 0)
+	return ResidentPrimaryRankView{cells: cells}
+}
+
 func (r *ResidentPrimaryRouter) buildPersistentTree() {
 	count := len(r.rows) / residentPrimaryRouterWords
 	leaves := make([]*residentRouteNode, 0, (count+residentRouteBlockSize-1)/residentRouteBlockSize)

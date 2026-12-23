@@ -30,6 +30,7 @@ type leafDirLCI struct {
 	maxKeyLen  int // len(prefix) + 8 when uniformLen == false
 	fences     []uint64
 	model      *index.LearnedCDF
+	rankView   storeio.ResidentPrimaryRankView
 }
 
 func buildLeafDirLCI(router *storeio.ResidentPrimaryRouter, generation uint64) *leafDirLCI {
@@ -121,6 +122,7 @@ func buildLeafDirLCI(router *storeio.ResidentPrimaryRouter, generation uint64) *
 	d.maxKeyLen = prefixLen + 8
 	d.fences = fences
 	d.model = model
+	d.rankView = router.BuildRankView()
 	return d
 }
 
@@ -196,8 +198,8 @@ func (c *Table) routePrimaryWithLCI(
 ) (storeio.ResidentPrimaryRoute, bool) {
 	if dir := c.leafDirLCIFor(router, generation); dir != nil {
 		if rank, ok := dir.lookupRank(key); ok {
-			if route, rok := router.RouteAtRank(rank); rok {
-				route.Hash = storeio.KeyHashBytes(storeID, key)
+			hash := storeio.KeyHashBytes(storeID, key)
+			if route, rok := dir.rankView.RouteAtRank(rank, hash); rok {
 				return route, true
 			}
 		}
