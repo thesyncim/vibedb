@@ -2,6 +2,7 @@ package storeio
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"unsafe"
 
@@ -84,7 +85,7 @@ func AppendCanonicalIndexed(dst []byte, index vibejson.Index, ws *CanonicalWorks
 	if len(index.Entries) == 0 || len(index.Src) == 0 {
 		return dst, fmt.Errorf("%w: canonical render of empty tape", ErrInvalidWrite)
 	}
-	return appendCanonicalEntry(dst, index.Src, index.Entries, 0, ws, nil), nil
+	return appendCanonicalEntry(dst, index.Src, index.Entries, 0, ws, nil, true), nil
 }
 
 // CanonicalSpanIndex is an opaque, borrowed certificate tying one validated
@@ -117,7 +118,7 @@ func CanonicalSpanIndexOf(
 	spanStorage []UnifiedTokenSpan,
 ) (CanonicalSpanIndex, bool) {
 	if len(index.Entries) == 0 || len(index.Src) == 0 || ws == nil ||
-		cap(spanStorage) < len(index.Entries) || !IndexIsCanonical(index, ws) {
+		cap(spanStorage) < len(index.Entries) || !indexIsCanonicalValidatedTape(index, ws) {
 		return CanonicalSpanIndex{}, false
 	}
 	spans := appendHoleSpans(spanStorage[:0], index)
@@ -158,7 +159,7 @@ func AppendCanonicalIndexedSpans(
 		spans: spanStorage[:0],
 	}
 	dst = appendCanonicalEntry(
-		dst, index.Src, index.Entries, 0, ws, &tracker,
+		dst, index.Src, index.Entries, 0, ws, &tracker, true,
 	)
 	return dst, CanonicalSpanIndex{
 		canonical: dst[base:],
@@ -177,12 +178,13 @@ func appendCanonicalEntry(
 	i int,
 	ws *CanonicalWorkspace,
 	tracker *canonicalSpanTracker,
+	validatedUTF8 bool,
 ) []byte {
 	e := &entries[i]
 	start := len(dst)
 	switch e.Kind() {
 	case document.String:
-		dst = appendCanonicalTapeString(dst, src, entries, i, ws)
+		dst = appendCanonicalTapeString(dst, src, entries, i, ws, validatedUTF8)
 	case document.Number, document.Bool, document.Null:
 		// Number spellings are preserved verbatim; true/false/null
 		// have exactly one grammatical spelling each, so the source span is
@@ -204,13 +206,13 @@ func appendCanonicalEntry(
 				dst = append(dst, ',')
 			}
 			dst = appendCanonicalEntry(
-				dst, src, entries, child, ws, tracker,
+				dst, src, entries, child, ws, tracker, validatedUTF8,
 			)
 			child += int(entries[child].Next)
 		}
 		dst = append(dst, ']')
 	case document.Object:
-		dst = appendCanonicalObject(dst, src, entries, i, ws, tracker)
+		dst = appendCanonicalObject(dst, src, entries, i, ws, tracker, validatedUTF8)
 	default:
 		// Unreachable for a tape built over validated input; render nothing
 		// rather than invent bytes.
@@ -236,6 +238,7 @@ func appendCanonicalObject(
 	i int,
 	ws *CanonicalWorkspace,
 	tracker *canonicalSpanTracker,
+	validatedUTF8 bool,
 ) []byte {
 	e := &entries[i]
 	count := int(e.Count())
@@ -286,10 +289,10 @@ func appendCanonicalObject(
 			dst = append(dst, ',')
 		}
 		ref := ws.members[memberBase+m]
-		dst = appendCanonicalKeyString(dst, src, entries, ws, ref)
+		dst = appendCanonicalKeyString(dst, src, entries, ws, ref, validatedUTF8)
 		dst = append(dst, ':')
 		dst = appendCanonicalEntry(
-			dst, src, entries, int(ref.keyEntry)+1, ws, tracker,
+			dst, src, entries, int(ref.keyEntry)+1, ws, tracker, validatedUTF8,
 		)
 	}
 	dst = append(dst, '}')
@@ -392,14 +395,19 @@ func mergeMembers(src []byte, entries []vibejson.IndexEntry, ws *CanonicalWorksp
 // key, reusing the decoded bytes the collection pass produced. If the raw
 // spelling is already canonical it is copied verbatim;
 // otherwise the decoded spelling is re-encoded.
-func appendCanonicalKeyString(dst, src []byte, entries []vibejson.IndexEntry, ws *CanonicalWorkspace, m canonicalMember) []byte {
+func appendCanonicalKeyString(dst, src []byte, entries []vibejson.IndexEntry, ws *CanonicalWorkspace, m canonicalMember, validatedUTF8 bool) []byte {
 	ke := &entries[m.keyEntry]
 	raw := src[ke.Start:ke.End]
 	// An unescaped string is canonical unless it contains a raw U+2028 or
 	// U+2029, which the encoder escapes for JSON/JavaScript compatibility.
 	escaped := ke.Flags()&document.TapeFlagEscaped != 0
-	if !escaped && scanner.ValidUTF8NoLineSeparator(raw[1:len(raw)-1]) ||
-		escaped && rawQuotedStringIsCanonical(raw) {
+	if !escaped {
+		text := raw[1 : len(raw)-1]
+		if validatedUTF8 && !hasRawJSONLineSeparator(text) ||
+			!validatedUTF8 && scanner.ValidUTF8NoLineSeparator(text) {
+			return append(dst, raw...)
+		}
+	} else if rawQuotedStringIsCanonical(raw) {
 		return append(dst, raw...)
 	}
 	return appendCanonicalQuoted(dst, canonicalKeyBytes(src, entries, ws, m))
@@ -409,14 +417,19 @@ func appendCanonicalKeyString(dst, src []byte, entries []vibejson.IndexEntry, ws
 // string value entry. Already-canonical raw spellings (the overwhelmingly
 // common case in engine-generated input) are copied verbatim; everything
 // else is decoded into frame scratch and re-encoded.
-func appendCanonicalTapeString(dst, src []byte, entries []vibejson.IndexEntry, i int, ws *CanonicalWorkspace) []byte {
+func appendCanonicalTapeString(dst, src []byte, entries []vibejson.IndexEntry, i int, ws *CanonicalWorkspace, validatedUTF8 bool) []byte {
 	e := &entries[i]
 	raw := src[e.Start:e.End]
 	// Same fast path as appendCanonicalKeyString: an unescaped string still
 	// needs a line-separator check before it can be copied verbatim.
 	escaped := e.Flags()&document.TapeFlagEscaped != 0
-	if !escaped && scanner.ValidUTF8NoLineSeparator(raw[1:len(raw)-1]) ||
-		escaped && rawQuotedStringIsCanonical(raw) {
+	if !escaped {
+		text := raw[1 : len(raw)-1]
+		if validatedUTF8 && !hasRawJSONLineSeparator(text) ||
+			!validatedUTF8 && scanner.ValidUTF8NoLineSeparator(text) {
+			return append(dst, raw...)
+		}
+	} else if rawQuotedStringIsCanonical(raw) {
 		return append(dst, raw...)
 	}
 	scratchBase := len(ws.scratch)
@@ -441,9 +454,7 @@ const (
 )
 
 func swarLoadUint64(b []byte) uint64 {
-	_ = b[7]
-	return uint64(b[0]) | uint64(b[1])<<8 | uint64(b[2])<<16 | uint64(b[3])<<24 |
-		uint64(b[4])<<32 | uint64(b[5])<<40 | uint64(b[6])<<48 | uint64(b[7])<<56
+	return binary.LittleEndian.Uint64(b)
 }
 
 func swarHasByteASCII(w uint64, b byte) bool {
@@ -799,7 +810,20 @@ func canonicalCheckObject(src []byte, entries []vibejson.IndexEntry, i int, ws *
 // after BuildIndex has proved UTF-8 validity, so a byte scan for E2 80 A8/A9 is
 // sufficient and does not repeat full UTF-8 validation for every string.
 func hasRawJSONLineSeparator(text []byte) bool {
-	for start := 0; start < len(text); {
+	i := 0
+	for i+8 <= len(text) {
+		if (swarLoadUint64(text[i:]) & swarMSB) != 0 {
+			break
+		}
+		i += 8
+	}
+	for i < len(text) && text[i] < 0x80 {
+		i++
+	}
+	if i >= len(text) {
+		return false
+	}
+	for start := i; start < len(text); {
 		rel := bytes.IndexByte(text[start:], 0xe2)
 		if rel < 0 {
 			return false
@@ -814,4 +838,403 @@ func hasRawJSONLineSeparator(text []byte) bool {
 		start++
 	}
 	return false
+}
+
+type fastCanonMember struct {
+	keyStart uint32
+	keyEnd   uint32
+	valStart uint32
+	valEnd   uint32
+}
+
+const (
+	fastCanonMaxDepth   = 8
+	fastCanonMaxMembers = 64
+)
+
+// AppendFastCanonicalASCIISpans strictly validates and canonicalizes a simple,
+// whitespace-free printable-ASCII JSON object in a single zero-allocation pass,
+// bypassing vibejson tape construction when the input fits the fast grammar.
+// It fails closed (returns ok=false with dst unchanged) on any escape,
+// non-ASCII byte, control byte, whitespace, duplicate key, non-object root,
+// depth exceeding maxDepth (capped at 8), insufficient dst/span capacity, or
+// member pool exhaustion, so callers fall back seamlessly to
+// vibejson.BuildIndexOptions + AppendCanonicalIndexedSpans.
+//
+// dst's writable capacity must not overlap src.
+func AppendFastCanonicalASCIISpans(
+	dst, src []byte,
+	spanStorage []UnifiedTokenSpan,
+	maxDepth int,
+) ([]byte, CanonicalSpanIndex, bool) {
+	if len(src) < 2 || src[0] != '{' || src[len(src)-1] != '}' ||
+		cap(dst)-len(dst) < len(src) || cap(spanStorage) == 0 {
+		return dst, CanonicalSpanIndex{}, false
+	}
+	depthLimit := fastCanonMaxDepth
+	if maxDepth > 0 && maxDepth-1 < depthLimit {
+		depthLimit = maxDepth - 1
+	}
+	var members [fastCanonMaxMembers]fastCanonMember
+	base := len(dst)
+	out, spans, end, ok := fastCanonEmitObjectAt(
+		dst, src, 0, base, spanStorage[:0], members[:], 0, 0, depthLimit,
+	)
+	if !ok || end != len(src) {
+		return dst[:base], CanonicalSpanIndex{}, false
+	}
+	return out, CanonicalSpanIndex{
+		canonical: out[base:],
+		spans:     spans,
+		valid:     true,
+	}, true
+}
+
+// fastCanonCharClass classifies bytes inside a JSON string:
+// 0 = printable plain ASCII (0x20..0x7f excluding '"' and '\\'), 1 = '"', 2 = reject.
+var fastCanonCharClass = func() [256]uint8 {
+	var t [256]uint8
+	for i := range t {
+		if i < 0x20 || i >= 0x80 || i == '\\' {
+			t[i] = 2
+		}
+	}
+	t['"'] = 1
+	return t
+}()
+
+func fastCanonCompareKeys(src []byte, aStart, aEnd, bStart, bEnd uint32) int {
+	a := src[aStart:aEnd]
+	b := src[bStart:bEnd]
+	n := min(len(a), len(b))
+	for i := 0; i < n; i++ {
+		if a[i] != b[i] {
+			if a[i] < b[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	if len(a) < len(b) {
+		return -1
+	}
+	if len(a) > len(b) {
+		return 1
+	}
+	return 0
+}
+
+func fastCanonScanPlainASCIIString(src []byte, pos int) (int, bool) {
+	if pos >= len(src) || src[pos] != '"' {
+		return 0, false
+	}
+	i := pos + 1
+	n := len(src)
+	for i+8 <= n && swarAllPlainQuotedASCII(binary.LittleEndian.Uint64(src[i:])) {
+		i += 8
+	}
+	for i < n {
+		cl := fastCanonCharClass[src[i]]
+		if cl == 0 {
+			i++
+			continue
+		}
+		if cl == 1 {
+			return i + 1, true
+		}
+		return 0, false
+	}
+	return 0, false
+}
+
+func fastCanonScanNumber(src []byte, pos int) (int, bool) {
+	i := pos
+	if i >= len(src) {
+		return 0, false
+	}
+	if src[i] == '-' {
+		i++
+		if i >= len(src) {
+			return 0, false
+		}
+	}
+	if src[i] == '0' {
+		i++
+	} else if src[i] >= '1' && src[i] <= '9' {
+		i++
+		for i < len(src) && src[i] >= '0' && src[i] <= '9' {
+			i++
+		}
+	} else {
+		return 0, false
+	}
+	if i < len(src) && src[i] == '.' {
+		i++
+		if i >= len(src) || src[i] < '0' || src[i] > '9' {
+			return 0, false
+		}
+		i++
+		for i < len(src) && src[i] >= '0' && src[i] <= '9' {
+			i++
+		}
+	}
+	if i < len(src) && (src[i] == 'e' || src[i] == 'E') {
+		i++
+		if i < len(src) && (src[i] == '+' || src[i] == '-') {
+			i++
+		}
+		if i >= len(src) || src[i] < '0' || src[i] > '9' {
+			return 0, false
+		}
+		i++
+		for i < len(src) && src[i] >= '0' && src[i] <= '9' {
+			i++
+		}
+	}
+	return i, true
+}
+
+func fastCanonSkipValue(src []byte, pos, depth, depthLimit int) (int, bool) {
+	if pos >= len(src) {
+		return 0, false
+	}
+	switch src[pos] {
+	case '"':
+		return fastCanonScanPlainASCIIString(src, pos)
+	case 't':
+		if pos+4 <= len(src) && string(src[pos:pos+4]) == "true" {
+			return pos + 4, true
+		}
+		return 0, false
+	case 'f':
+		if pos+5 <= len(src) && string(src[pos:pos+5]) == "false" {
+			return pos + 5, true
+		}
+		return 0, false
+	case 'n':
+		if pos+4 <= len(src) && string(src[pos:pos+4]) == "null" {
+			return pos + 4, true
+		}
+		return 0, false
+	case '{':
+		if depth >= depthLimit {
+			return 0, false
+		}
+		i := pos + 1
+		if i < len(src) && src[i] == '}' {
+			return i + 1, true
+		}
+		for {
+			kEnd, ok := fastCanonScanPlainASCIIString(src, i)
+			if !ok || kEnd >= len(src) || src[kEnd] != ':' {
+				return 0, false
+			}
+			vEnd, ok := fastCanonSkipValue(src, kEnd+1, depth+1, depthLimit)
+			if !ok || vEnd >= len(src) {
+				return 0, false
+			}
+			if src[vEnd] == '}' {
+				return vEnd + 1, true
+			}
+			if src[vEnd] != ',' {
+				return 0, false
+			}
+			i = vEnd + 1
+		}
+	case '[':
+		if depth >= depthLimit {
+			return 0, false
+		}
+		i := pos + 1
+		if i < len(src) && src[i] == ']' {
+			return i + 1, true
+		}
+		for {
+			vEnd, ok := fastCanonSkipValue(src, i, depth+1, depthLimit)
+			if !ok || vEnd >= len(src) {
+				return 0, false
+			}
+			if src[vEnd] == ']' {
+				return vEnd + 1, true
+			}
+			if src[vEnd] != ',' {
+				return 0, false
+			}
+			i = vEnd + 1
+		}
+	default:
+		return fastCanonScanNumber(src, pos)
+	}
+}
+
+func fastCanonEmitValue(
+	dst, src []byte,
+	vStart, vEnd, rootBase int,
+	spans []UnifiedTokenSpan,
+	members []fastCanonMember,
+	memberBase, depth, depthLimit int,
+) ([]byte, []UnifiedTokenSpan, bool) {
+	c := src[vStart]
+	switch c {
+	case '{':
+		if vEnd-vStart == 2 {
+			if len(spans) == cap(spans) {
+				return dst, spans, false
+			}
+			s := len(dst) - rootBase
+			dst = append(dst, '{', '}')
+			spans = append(spans, UnifiedTokenSpan{Start: uint32(s), End: uint32(s + 2)})
+			return dst, spans, true
+		}
+		var ok bool
+		dst, spans, _, ok = fastCanonEmitObjectAt(
+			dst, src, vStart, rootBase, spans, members, memberBase, depth, depthLimit,
+		)
+		return dst, spans, ok
+	case '[':
+		if vEnd-vStart == 2 {
+			if len(spans) == cap(spans) {
+				return dst, spans, false
+			}
+			s := len(dst) - rootBase
+			dst = append(dst, '[', ']')
+			spans = append(spans, UnifiedTokenSpan{Start: uint32(s), End: uint32(s + 2)})
+			return dst, spans, true
+		}
+		dst = append(dst, '[')
+		i := vStart + 1
+		first := true
+		for {
+			if !first {
+				dst = append(dst, ',')
+			}
+			first = false
+			elemEnd, ok := fastCanonSkipValue(src, i, depth, depthLimit)
+			if !ok {
+				return dst, spans, false
+			}
+			dst, spans, ok = fastCanonEmitValue(
+				dst, src, i, elemEnd, rootBase, spans, members, memberBase, depth+1, depthLimit,
+			)
+			if !ok {
+				return dst, spans, false
+			}
+			if src[elemEnd] == ']' {
+				dst = append(dst, ']')
+				return dst, spans, true
+			}
+			if src[elemEnd] != ',' {
+				return dst, spans, false
+			}
+			i = elemEnd + 1
+		}
+	default:
+		if len(spans) == cap(spans) {
+			return dst, spans, false
+		}
+		s := len(dst) - rootBase
+		dst = append(dst, src[vStart:vEnd]...)
+		spans = append(spans, UnifiedTokenSpan{Start: uint32(s), End: uint32(len(dst) - rootBase)})
+		return dst, spans, true
+	}
+}
+
+func fastCanonEmitObjectAt(
+	dst, src []byte,
+	pos, rootBase int,
+	spans []UnifiedTokenSpan,
+	members []fastCanonMember,
+	memberBase, depth, depthLimit int,
+) ([]byte, []UnifiedTokenSpan, int, bool) {
+	if pos >= len(src) || src[pos] != '{' || depth >= depthLimit {
+		return dst, spans, 0, false
+	}
+	i := pos + 1
+	if i < len(src) && src[i] == '}' {
+		if len(spans) == cap(spans) {
+			return dst, spans, 0, false
+		}
+		s := len(dst) - rootBase
+		dst = append(dst, '{', '}')
+		spans = append(spans, UnifiedTokenSpan{Start: uint32(s), End: uint32(s + 2)})
+		return dst, spans, i + 1, true
+	}
+	count := 0
+	sorted := true
+	for {
+		if memberBase+count >= len(members) {
+			return dst, spans, 0, false
+		}
+		kEnd, ok := fastCanonScanPlainASCIIString(src, i)
+		if !ok || kEnd >= len(src) || src[kEnd] != ':' {
+			return dst, spans, 0, false
+		}
+		vStart := kEnd + 1
+		vEnd, ok := fastCanonSkipValue(src, vStart, depth+1, depthLimit)
+		if !ok || vEnd >= len(src) {
+			return dst, spans, 0, false
+		}
+		m := fastCanonMember{
+			keyStart: uint32(i + 1),
+			keyEnd:   uint32(kEnd - 1),
+			valStart: uint32(vStart),
+			valEnd:   uint32(vEnd),
+		}
+		if count > 0 {
+			prev := members[memberBase+count-1]
+			cmp := fastCanonCompareKeys(src, prev.keyStart, prev.keyEnd, m.keyStart, m.keyEnd)
+			if cmp == 0 {
+				return dst, spans, 0, false
+			}
+			if cmp > 0 {
+				sorted = false
+			}
+		}
+		members[memberBase+count] = m
+		count++
+		if src[vEnd] == '}' {
+			i = vEnd + 1
+			break
+		}
+		if src[vEnd] != ',' {
+			return dst, spans, 0, false
+		}
+		i = vEnd + 1
+	}
+	seg := members[memberBase : memberBase+count]
+	if !sorted {
+		for a := 1; a < len(seg); a++ {
+			cur := seg[a]
+			b := a
+			for b > 0 {
+				cmp := fastCanonCompareKeys(src, seg[b-1].keyStart, seg[b-1].keyEnd, cur.keyStart, cur.keyEnd)
+				if cmp == 0 {
+					return dst, spans, 0, false
+				}
+				if cmp < 0 {
+					break
+				}
+				seg[b] = seg[b-1]
+				b--
+			}
+			seg[b] = cur
+		}
+	}
+	dst = append(dst, '{')
+	for idx, m := range seg {
+		if idx > 0 {
+			dst = append(dst, ',')
+		}
+		dst = append(dst, src[m.keyStart-1:m.keyEnd+1]...)
+		dst = append(dst, ':')
+		var ok bool
+		dst, spans, ok = fastCanonEmitValue(
+			dst, src, int(m.valStart), int(m.valEnd), rootBase, spans, members, memberBase+count, depth+1, depthLimit,
+		)
+		if !ok {
+			return dst, spans, 0, false
+		}
+	}
+	dst = append(dst, '}')
+	return dst, spans, i, true
 }
