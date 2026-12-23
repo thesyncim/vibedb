@@ -43,7 +43,7 @@ go test ./internal/unsafeaudit
 <summary>Files that import unsafe</summary>
 
 <!-- unsafe-file-list:start -->
-The root module contains 148 non-test Go files that import `unsafe`:
+The root module contains 142 non-test Go files that import `unsafe`:
 
 ```text
 autosplit/recorder.go
@@ -68,13 +68,9 @@ internal/colwire/intvec.go
 internal/distributedtxn/replicated_codec.go
 internal/exchange/registry.go
 internal/gatewayruntime/serve_request_wire.go
-internal/hnsw/rabitq_fastscan_amd64.go
-internal/hnsw/rabitq_fastscan_arm64.go
 internal/hnsw/rabitq_simd_amd64.go
 internal/hnsw/rabitq_simd_arm64.go
 internal/hnsw/sealed_v2.go
-internal/pgfts/bm25_bp128_amd64.go
-internal/pgfts/bm25_bp128_arm64.go
 internal/pginput/simd_scan_amd64.go
 internal/pginput/simd_scan_arm64.go
 internal/raftservice/owner.go
@@ -100,8 +96,6 @@ internal/storeio/compact_primary_stripe.go
 internal/storeio/generation_leases.go
 internal/storeio/global_tablet_catalog.go
 internal/storeio/index_term_leaf.go
-internal/storeio/index_term_leaf_bp128_amd64.go
-internal/storeio/index_term_leaf_bp128_arm64.go
 internal/storeio/page_cache_directory.go
 internal/storeio/page_cache_inplace.go
 internal/storeio/page_checksum_simd_amd64.go
