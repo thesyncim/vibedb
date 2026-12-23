@@ -1067,7 +1067,7 @@ type mvccKeyState struct {
 }
 
 type stagedIntentRef struct {
-	key string
+	key []byte
 	ts  hlc.Timestamp
 }
 
@@ -1421,7 +1421,6 @@ func (s *MemoryParticipantStore) StageIntents(ctx context.Context, groupID uint6
 				g.indexKey(kstr, ks)
 			}
 		}
-		kstr := string(intents[i].Key)
 		if ks.activeIntentTxn == txnID {
 			// Idempotent retry: replace existing intent if timestamp differs.
 			if !ks.activeIntentTS.Equal(commitTS) {
@@ -1440,14 +1439,14 @@ func (s *MemoryParticipantStore) StageIntents(ctx context.Context, groupID uint6
 		ks.activeIntentTS = commitTS
 		updated := false
 		for j := range refs {
-			if refs[j].key == kstr {
+			if bytes.Equal(refs[j].key, intents[i].Key) {
 				refs[j].ts = commitTS
 				updated = true
 				break
 			}
 		}
 		if !updated {
-			refs = append(refs, stagedIntentRef{key: kstr, ts: commitTS})
+			refs = append(refs, stagedIntentRef{key: g.cloneValueLocked(intents[i].Key), ts: commitTS})
 		}
 	}
 	g.txnIntents[txnID] = refs
@@ -1521,7 +1520,7 @@ func (s *MemoryParticipantStore) ResolveIntent(ctx context.Context, groupID uint
 		return nil
 	}
 	for _, ref := range refs {
-		ks := g.keys[ref.key]
+		ks := g.keys[string(ref.key)]
 		if ks == nil {
 			continue
 		}
