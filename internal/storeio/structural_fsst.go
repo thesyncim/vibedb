@@ -221,6 +221,48 @@ type fsstScratch struct {
 	pairCounts fsstCountTable
 	candsMap   fsstGainTable
 	cands      []fsstCand
+	hintBody   []byte
+}
+
+func parseFSSTTableFromBody(t *fsstTable, src []byte) bool {
+	if len(src) < structuralHdrLen+1 ||
+		src[0] != structuralMagic0 ||
+		src[1] != structuralMagic1 ||
+		src[2] != structuralVersion ||
+		StructuralKind(src[3]) != StructuralFSST {
+		return false
+	}
+	body := src[structuralHdrLen:]
+	symCnt := int(body[0])
+	if symCnt == 0 || symCnt > fsstMaxSymbols {
+		return false
+	}
+	body = body[1:]
+	if len(body) < symCnt {
+		return false
+	}
+	lens := body[:symCnt]
+	body = body[symCnt:]
+	totalSymBytes := 0
+	for _, l := range lens {
+		if l == 0 || l > fsstMaxSymLen {
+			return false
+		}
+		totalSymBytes += int(l)
+	}
+	if len(body) < totalSymBytes {
+		return false
+	}
+	t.reset()
+	for i := range symCnt {
+		l := lens[i]
+		val := loadUpTo8(body[:l])
+		if !t.add(fsstSymbol{val: val, len: l}) {
+			return false
+		}
+		body = body[l:]
+	}
+	return t.count > 0
 }
 
 func tryEncodeFSST(dst []byte, rows [][]byte, sc *fsstScratch) ([]byte, bool) {
@@ -235,11 +277,18 @@ func tryEncodeFSST(dst []byte, rows [][]byte, sc *fsstScratch) ([]byte, bool) {
 		return nil, false
 	}
 
-	sample := buildFSSTSampleInto(sc.sample[:0], rows)
-	sc.sample = sample
-	table := trainFSSTInto(sample, sc)
-	if table.count == 0 {
-		return nil, false
+	var table *fsstTable
+	usedHint := false
+	if len(sc.hintBody) > 0 && parseFSSTTableFromBody(&sc.table, sc.hintBody) {
+		table = &sc.table
+		usedHint = true
+	} else {
+		sample := buildFSSTSampleInto(sc.sample[:0], rows)
+		sc.sample = sample
+		table = trainFSSTInto(sample, sc)
+		if table.count == 0 {
+			return nil, false
+		}
 	}
 
 	// Compress every row and record compressed lengths without allocating slices.
@@ -252,6 +301,20 @@ func tryEncodeFSST(dst []byte, rows [][]byte, sc *fsstScratch) ([]byte, bool) {
 		start := len(compBuf)
 		compBuf = table.encodeRow(compBuf, r)
 		compLens[i] = len(compBuf) - start
+	}
+	if usedHint && len(compBuf) >= totalRaw {
+		sample := buildFSSTSampleInto(sc.sample[:0], rows)
+		sc.sample = sample
+		table = trainFSSTInto(sample, sc)
+		if table.count == 0 {
+			return nil, false
+		}
+		compBuf = compBuf[:0]
+		for i, r := range rows {
+			start := len(compBuf)
+			compBuf = table.encodeRow(compBuf, r)
+			compLens[i] = len(compBuf) - start
+		}
 	}
 	sc.compBuf = compBuf
 

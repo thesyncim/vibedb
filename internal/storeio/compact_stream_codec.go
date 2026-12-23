@@ -104,6 +104,8 @@ type compactStreamScratch struct {
 	dictionarySeed   maphash.Seed
 	dictionaryReady  bool
 	noStructural     bool
+	fsstHintView     *CompactPrimaryStripeView
+	fsstHintBody     []byte
 	structuralBuf    []byte
 	structuralRows   [][]byte
 	structural       *StructuralScratch
@@ -389,7 +391,12 @@ func (s *compactStreamScratch) tryEncodeStructuralOrDictFSST(values [][]byte, li
 			}, true
 		}
 	}
-	if enc, ok := tryEncodeFSST(s.structural.candBuf[:0], rows, &s.structural.fsst); ok {
+	if len(s.fsstHintBody) > 0 {
+		s.structural.fsst.hintBody = s.fsstHintBody
+	}
+	enc, ok := tryEncodeFSST(s.structural.candBuf[:0], rows, &s.structural.fsst)
+	s.structural.fsst.hintBody = nil
+	if ok {
 		s.structural.candBuf = enc
 		if len(enc) < maxPayload && len(enc) <= int(^uint16(0)) {
 			dst = append(s.structuralBuf[:0], enc...)
@@ -424,7 +431,11 @@ func (s *compactStreamScratch) tryEncodeStructural(values [][]byte, limit int) (
 	if s.structural == nil {
 		s.structural = new(StructuralScratch)
 	}
+	if len(s.fsstHintBody) > 0 {
+		s.structural.fsst.hintBody = s.fsstHintBody
+	}
 	enc, kind := encodeStructuralBestInto(s.structuralBuf[:0], rows, maxPayload, s.structural)
+	s.structural.fsst.hintBody = nil
 	s.structuralBuf = enc
 	if kind == StructuralRaw || len(enc) > int(^uint16(0)) {
 		return compactStreamEncoding{}, false

@@ -589,7 +589,27 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 			scratch.streamValues[:0], len(shapeRows),
 		)[:len(shapeRows)]
 		scratch.vcc.reset()
+		var hintStreamRaw []byte
+		hintActive := false
+		if hv := scratch.stream.fsstHintView; hv != nil && outShape == 0 && hv.shapeCount == 1 {
+			if he, ok := hv.shapeEntry(0); ok && he.template.holes == plan.holes &&
+				bytes.Equal(he.template.raw, payload[templateStart:streamsStart]) {
+				hintStreamRaw = he.streamRaw
+				hintActive = true
+			}
+		}
 		for hole := range plan.holes {
+			scratch.stream.fsstHintBody = nil
+			if hintActive {
+				if hs, adm := admittedCompactStreamWithDict(hintStreamRaw, scratch.stream.fsstHintView.dict); adm {
+					if hs.kind == compactStreamStructural {
+						scratch.stream.fsstHintBody = hs.data
+					}
+					hintStreamRaw = hintStreamRaw[hs.encoded:]
+				} else {
+					hintActive = false
+				}
+			}
 			values := scratch.streamValues
 			for ordinal, encodedRow := range shapeRows {
 				rowIndex := int(encodedRow)
@@ -599,6 +619,7 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 				values[ordinal] = canonical[span.Start:span.End]
 			}
 			stream := scratch.stream.encodeShape(values, shapeRows, rowCount)
+			scratch.stream.fsstHintBody = nil
 			if len(shapeRows) >= vccMinShapeRows {
 				if vccStream, used := scratch.vcc.maybeEncodeShapeVCC1(hole, stream); used {
 					stream = vccStream
@@ -809,6 +830,18 @@ func compactPrimaryStripeExtentClass(need int) int {
 
 // EncodeBestCompactPrimaryStripe encodes a complete mutation/checkpoint row
 // set at its smallest extent class (4/8/12/16/24/32/48/64 KiB).
+// SetBaseFSSTHint supplies an admitted base stripe whose StructuralFSST
+// symbol tables may be reused when re-encoding the same shape's columns,
+// avoiding full FSST retraining on single-row inserts/folds. Callers must
+// clear it with SetBaseFSSTHint(nil) immediately after the encode call.
+func (b *UnifiedPrimaryLeafBuilder) SetBaseFSSTHint(base *CompactPrimaryStripeView) {
+	if b == nil {
+		return
+	}
+	b.compact.stream.fsstHintView = base
+	b.compact.stream.fsstHintBody = nil
+}
+
 func EncodeBestCompactPrimaryStripe(
 	dst []byte,
 	header CommonPrimaryLeafHeader,

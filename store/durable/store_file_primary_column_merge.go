@@ -165,31 +165,64 @@ func (c *Table) foldPrimaryColumns(
 	base, visible *fileStoreState, source storeio.PageRef, page []byte,
 	stripe *storeio.CompactPrimaryStripeView, bucket storeio.BucketID, generation uint64,
 ) (image []byte, rows int, firstKey []byte, ok bool, err error) {
-	if primarySlotGeometryMaintained(visible.root) || c.primaryExactActive() ||
-		stripe.HasOverflowRows() && source.Offset >= base.fileEnd ||
+	if stripe.HasOverflowRows() && source.Offset >= base.fileEnd ||
 		!storeio.CanMergeCompactPrimaryStripe(stripe, c.primaryUnifiedBuilder) {
 		return nil, 0, nil, false, nil
 	}
+	preserveSlots := primarySlotGeometryMaintained(visible.root) || c.primaryExactActive()
 	header := stripe.Header()
 	c.batchPrimaryChanges = c.batchPrimaryChanges[:0]
+	var slotMatches bool
 	if c.primaryUnifiedOverlay.pendingBucket(bucket) {
-		c.batchPrimaryChanges, err = c.primaryUnifiedOverlay.appendBucketChanges(
-			c.batchPrimaryChanges, bucket, generation,
-		)
-		if err != nil {
-			return nil, 0, nil, false, err
+		if preserveSlots {
+			c.batchPrimaryChanges, c.batchPrimaryReplacements, slotMatches, err =
+				c.primaryUnifiedOverlay.appendBucketSlotPreservingChanges(
+					c.batchPrimaryChanges, c.batchPrimaryReplacements[:0], stripe, bucket, generation,
+				)
+			if err != nil {
+				return nil, 0, nil, false, err
+			}
+			if !slotMatches {
+				return nil, 0, nil, false, nil
+			}
+			if len(c.batchPrimaryChanges) == 0 {
+				image, err = restampPrimaryLeaf(c.primaryLeafScratch, page, header.Generation, generation)
+				return image, stripe.Len(), nil, err == nil, err
+			}
+		} else {
+			c.batchPrimaryChanges, err = c.primaryUnifiedOverlay.appendBucketChanges(
+				c.batchPrimaryChanges, bucket, generation,
+			)
+			if err != nil {
+				return nil, 0, nil, false, err
+			}
 		}
 	} else {
 		image, err = restampPrimaryLeaf(c.primaryLeafScratch, page, header.Generation, generation)
 		return image, stripe.Len(), nil, err == nil, err
 	}
 	header.Generation = generation
+	c.primaryCompactColumnPatchAttempts.Add(1)
 	if patched, rows, ok, patchErr := storeio.TryPatchCompactLeafInPlace(
 		c.primaryLeafScratch, header, stripe, c.batchPrimaryChanges, c.primaryUnifiedBuilder,
 	); patchErr != nil {
 		return nil, 0, nil, false, patchErr
 	} else if ok {
+		c.primaryCompactColumnPatches.Add(1)
 		return patched, rows, nil, true, nil
+	}
+	if preserveSlots {
+		if generation > stripe.Header().Generation && len(c.batchPrimaryReplacements) > 0 {
+			if patched, ok, patchErr := stripe.PatchCompactPrimaryStripeReplacements(
+				c.primaryLeafScratch, generation, c.batchPrimaryReplacements, c.primaryUnifiedBuilder,
+			); patchErr != nil {
+				return nil, 0, nil, false, patchErr
+			} else if ok {
+				c.primaryCompactColumnPatches.Add(1)
+				return patched, stripe.Len(), nil, true, nil
+			}
+		}
+		return nil, 0, nil, false, nil
 	}
 	image, rows, err = storeio.MergeCompactPrimaryStripe(
 		c.primaryLeafScratch, header, stripe, c.batchPrimaryChanges, storeio.CompactPrimaryStripeMaxRows, c.primaryUnifiedBuilder,
@@ -201,6 +234,61 @@ func (c *Table) foldPrimaryColumns(
 		return nil, 0, nil, false, err
 	}
 	return image, rows, c.primaryUnifiedBuilder.MergedKey(0), true, nil
+}
+
+// appendBucketSlotPreservingChanges collects sorted overlay changes when every
+// change in bucket is an inline replacement of an existing non-overflow row in
+// stripe whose overlay slot matches stripe's posting slot. Any insert, delete,
+// overflow row, wide leaf, or slot mismatch returns ok=false with err=nil.
+func (o *primaryUnifiedOverlay) appendBucketSlotPreservingChanges(
+	dstChanges []storeio.CompactPrimaryChange,
+	dstReps []storeio.CommonPrimaryUnifiedReplacement,
+	stripe *storeio.CompactPrimaryStripeView,
+	bucket storeio.BucketID,
+	generation uint64,
+) ([]storeio.CompactPrimaryChange, []storeio.CommonPrimaryUnifiedReplacement, bool, error) {
+	if stripe == nil || stripe.Len() > storeio.CommonPrimaryLeafWideSlots {
+		return dstChanges, dstReps, false, nil
+	}
+	var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
+	n, err := o.latestBucketRecords(&indexes, bucket, generation)
+	if err != nil || n == 0 {
+		return dstChanges, dstReps, n == 0, err
+	}
+	records := o.records
+	arena := o.arena
+	arenaLen := uint32(len(arena))
+	for _, index := range indexes[:n] {
+		record := &records[index]
+		keyEnd, valueEnd := record.keyOffset+uint32(record.keyLen), record.valueOff+record.valueLen
+		if keyEnd > arenaLen {
+			return dstChanges, dstReps, false, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		if record.kind != primaryUnifiedOverlayPut {
+			return dstChanges, dstReps, false, nil
+		}
+		if valueEnd > arenaLen || record.valueLen == 0 {
+			return dstChanges, dstReps, false, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		key := arena[record.keyOffset:keyEnd:keyEnd]
+		rank, found := stripe.FindKey(key)
+		if !found || stripe.IsOverflow(rank) {
+			return dstChanges, dstReps, false, nil
+		}
+		baseSlot, slotOK := stripe.PostingSlot(rank)
+		if !slotOK || baseSlot != record.slot {
+			return dstChanges, dstReps, false, nil
+		}
+		value := arena[record.valueOff:valueEnd:valueEnd]
+		var change storeio.CompactPrimaryChange
+		change.Key = key
+		change.Value.Inline = value
+		dstChanges = append(dstChanges, change)
+		dstReps = append(dstReps, storeio.CommonPrimaryUnifiedReplacement{
+			Key: key, Value: value, Slot: baseSlot,
+		})
+	}
+	return dstChanges, dstReps, true, nil
 }
 
 // appendBucketChanges appends the newest waiting row of each key of a leaf, in
