@@ -23,11 +23,27 @@ func VerifyCompiledAgainstOracle(cp *CompiledProgram, vp *VerifiedProgram) error
 	tailLens := [...]int{0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17}
 	maxLen := 65 // covers 64-bit null-bitmap word boundary
 
+	// Collect any OpInBitset64 bases so boundary rows (base-1, base, base+63, base+64)
+	// are always exercised during oracle verification.
+	var inBases []int64
+	for i := range p.Nodes {
+		if p.Nodes[i].Op == OpInBitset64 {
+			inBases = append(inBases, p.Nodes[i].Imm)
+		}
+	}
+
 	var cols [MaxCols][]int64
 	for c := range p.NumCols {
 		buf := make([]int64, maxLen)
 		for r := range maxLen {
 			buf[r] = cornerVals[(r+c*5)%len(cornerVals)]
+		}
+		if len(inBases) > 0 && !(p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount) {
+			b := inBases[c%len(inBases)]
+			probes := [...]int64{b - 1, b, b + 1, b + 31, b + 62, b + 63, b + 64}
+			for r := range min(len(probes), maxLen) {
+				buf[r] = probes[r]
+			}
 		}
 		if p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount {
 			if c == p.GroupCol {

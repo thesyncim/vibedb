@@ -77,8 +77,9 @@ const (
 	OpIsNotNull
 	OpMin2
 	OpMax2
-	OpDivConst // Granlund-Montgomery signed magic division by Imm (Imm != 0)
-	OpModConst // x - (x / Imm) * Imm using signed magic division (Imm != 0)
+	OpDivConst   // Granlund-Montgomery signed magic division by Imm (Imm != 0)
+	OpModConst   // x - (x / Imm) * Imm using signed magic division (Imm != 0)
+	OpInBitset64 // branchless uint64(A - Imm) < 64 && ((Mask >> uint64(A - Imm)) & 1) != 0
 	opMax
 )
 
@@ -98,12 +99,13 @@ const (
 
 // Node is one SSA instruction in topological DAG order (A, B, C < node index).
 type Node struct {
-	Op  Op
-	Col uint8 // OpColRef column index (0..MaxCols-1)
-	Imm int64 // OpConstI64 immediate value
-	A   int32 // first operand node index (-1 if unused)
-	B   int32 // second operand node index (-1 if unused)
-	C   int32 // third operand node index (-1 if unused)
+	Op   Op
+	Col  uint8  // OpColRef column index (0..MaxCols-1)
+	Imm  int64  // OpConstI64 immediate value, or OpInBitset64 base
+	Mask uint64 // OpInBitset64 64-bit membership mask (bit k = base + k)
+	A    int32  // first operand node index (-1 if unused)
+	B    int32  // second operand node index (-1 if unused)
+	C    int32  // third operand node index (-1 if unused)
 }
 
 // Program describes a pure leaf expression DAG and its aggregation/filter sink.
@@ -209,7 +211,8 @@ func (p *Program) Fingerprint() uint64 {
 		binary.LittleEndian.PutUint32(buf[8:12], uint32(n.B))
 		binary.LittleEndian.PutUint32(buf[12:16], uint32(n.C))
 		binary.LittleEndian.PutUint64(buf[16:24], uint64(n.Imm))
-		_, _ = d.Write(buf[:24])
+		binary.LittleEndian.PutUint64(buf[24:32], n.Mask)
+		_, _ = d.Write(buf[:32])
 	}
 	return d.Sum64()
 }
@@ -270,3 +273,9 @@ func Binary(op Op, a, b int32) Node { return Node{Op: op, A: a, B: b, C: -1} }
 
 // Ternary returns a 3-operand DAG node (OpBetween, OpSelect).
 func Ternary(op Op, a, b, c int32) Node { return Node{Op: op, A: a, B: b, C: c} }
+
+// InBitset64 returns a branchless 64-bit membership test node matching
+// uint64(a - base) < 64 && ((mask >> uint64(a - base)) & 1) != 0.
+func InBitset64(a int32, base int64, mask uint64) Node {
+	return Node{Op: OpInBitset64, A: a, B: -1, C: -1, Imm: base, Mask: mask}
+}

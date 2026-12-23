@@ -25,7 +25,7 @@ func evalFallbackFastNoNull(p *Program, in *EvalInput, res *EvalResult) bool {
 		switch nodes[i].Op {
 		case OpColRef, OpConstI64, OpAdd, OpSub, OpMul, OpBitAnd, OpBitOr, OpBitXor,
 			OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpNot, OpSelect, OpBetween,
-			OpMin2, OpMax2:
+			OpMin2, OpMax2, OpInBitset64:
 		default:
 			return false
 		}
@@ -109,6 +109,11 @@ func evalFallbackFastNoNull(p *Program, in *EvalInput, res *EvalResult) bool {
 					vals[i] = vals[n.A]
 				} else {
 					vals[i] = vals[n.B]
+				}
+			case OpInBitset64:
+				d := uint64(vals[n.A]) - uint64(n.Imm)
+				if d < 64 && ((n.Mask>>d)&1) != 0 {
+					vals[i] = 1
 				}
 			}
 		}
