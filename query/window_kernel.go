@@ -145,6 +145,10 @@ var (
 type windowExecutor struct {
 	order             []int
 	sortScratch       []int
+	radixPartKeys     []uint64
+	radixOrdKeys      []uint64
+	radixPartNull     []byte
+	radixOrdNull      []byte
 	deque             []int
 	dequePos          []int32
 	dequeVals         []int64
@@ -194,6 +198,8 @@ type windowExecutionShape struct {
 	rows              int
 	functions         int
 	needsDeque        bool
+	needsRadixPart    bool
+	needsRadixOrd     bool
 	intDequeCap       int
 	extremaEntries    int
 	needsGroups       bool
@@ -318,6 +324,10 @@ func (e *windowExecutor) resetTransient() {
 	}
 	e.order = e.order[:0]
 	e.sortScratch = e.sortScratch[:0]
+	e.radixPartKeys = e.radixPartKeys[:0]
+	e.radixOrdKeys = e.radixOrdKeys[:0]
+	e.radixPartNull = e.radixPartNull[:0]
+	e.radixOrdNull = e.radixOrdNull[:0]
 	e.deque = e.deque[:0]
 	e.dequePos = e.dequePos[:0]
 	e.dequeVals = e.dequeVals[:0]
@@ -567,8 +577,18 @@ func measureWindowExecution(
 		}
 	}
 
+	if windowPlanEligibleForRadix(plan) {
+		shape.needsRadixPart = len(plan.partition) == 1
+		shape.needsRadixOrd = len(plan.order) == 1
+	}
 	intBytes := saturatedProduct(int64(shape.rows), int64(unsafe.Sizeof(int(0))))
 	work := saturatedBytes(intBytes, intBytes) // order and stable-sort scratch
+	if shape.needsRadixPart {
+		work = saturatedBytes(work, saturatedProduct(int64(shape.rows), 9))
+	}
+	if shape.needsRadixOrd {
+		work = saturatedBytes(work, saturatedProduct(int64(shape.rows), 9))
+	}
 	if shape.needsDeque {
 		work = saturatedBytes(work, intBytes)
 	}
@@ -804,6 +824,36 @@ func (e *windowExecutor) prepare(shape windowExecutionShape, cancel *CancelFlag)
 	} else {
 		e.sortScratch = e.sortScratch[:shape.rows]
 	}
+	if shape.needsRadixPart {
+		if cap(e.radixPartKeys) < shape.rows {
+			e.radixPartKeys = make([]uint64, shape.rows)
+		} else {
+			e.radixPartKeys = e.radixPartKeys[:shape.rows]
+		}
+		if cap(e.radixPartNull) < shape.rows {
+			e.radixPartNull = make([]byte, shape.rows)
+		} else {
+			e.radixPartNull = e.radixPartNull[:shape.rows]
+		}
+	} else {
+		e.radixPartKeys = e.radixPartKeys[:0]
+		e.radixPartNull = e.radixPartNull[:0]
+	}
+	if shape.needsRadixOrd {
+		if cap(e.radixOrdKeys) < shape.rows {
+			e.radixOrdKeys = make([]uint64, shape.rows)
+		} else {
+			e.radixOrdKeys = e.radixOrdKeys[:shape.rows]
+		}
+		if cap(e.radixOrdNull) < shape.rows {
+			e.radixOrdNull = make([]byte, shape.rows)
+		} else {
+			e.radixOrdNull = e.radixOrdNull[:shape.rows]
+		}
+	} else {
+		e.radixOrdKeys = e.radixOrdKeys[:0]
+		e.radixOrdNull = e.radixOrdNull[:0]
+	}
 	if shape.needsDeque {
 		if cap(e.deque) < shape.rows {
 			e.deque = make([]int, 0, shape.rows)
@@ -918,6 +968,9 @@ func (e *windowExecutor) sortRows(
 	rows := len(e.order)
 	if rows < 2 || len(plan.partition) == 0 && len(plan.order) == 0 {
 		return cancellationError(cancel)
+	}
+	if handled, err := e.tryRadixSortRows(input, plan, cancel); handled || err != nil {
+		return err
 	}
 	// Ordered input (including a single peer group) already has the stable
 	// permutation. Stop at the first inversion so unordered input pays only

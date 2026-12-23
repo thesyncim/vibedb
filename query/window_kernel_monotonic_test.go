@@ -367,3 +367,168 @@ func BenchmarkWindowKernelWalkExtremeDirect(b *testing.B) {
 		writer.reservedPayload = 0
 	})
 }
+
+func TestWindowKernelRadixSortParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(0x7a1d10))
+	const n = 300
+	intRows := make([][]string, n)
+	decRows := make([][]string, n)
+	partPool := []string{"null", "-100", "-1", "0", "1", "100", strconv.FormatInt(math.MinInt64, 10), strconv.FormatInt(math.MaxInt64, 10)}
+	decPool := []string{"null", "-12.50", "-0.0", "0", "0.00", "1.5", "1.50", "2.25", "10", "100.000"}
+
+	for i := range n {
+		intRows[i] = []string{
+			partPool[rng.Intn(len(partPool))],
+			partPool[rng.Intn(len(partPool))],
+		}
+		decRows[i] = []string{
+			decPool[rng.Intn(len(decPool))],
+			decPool[rng.Intn(len(decPool))],
+		}
+	}
+	datasets := []struct {
+		name  string
+		spool relationSpool
+	}{
+		{"int64_edges", buildSetTestSpool(t, intRows)},
+		{"mixed_compact_decimals", buildSetTestSpool(t, decRows)},
+	}
+
+	plans := []struct {
+		name string
+		plan windowPlan
+	}{
+		{"part_only", windowPlan{partition: []int{0}}},
+		{"ord_asc_nulls_first", windowPlan{order: []windowOrderKey{{column: 1, descending: false, nulls: windowNullsFirst}}}},
+		{"ord_asc_nulls_last", windowPlan{order: []windowOrderKey{{column: 1, descending: false, nulls: windowNullsLast}}}},
+		{"ord_desc_nulls_first", windowPlan{order: []windowOrderKey{{column: 1, descending: true, nulls: windowNullsFirst}}}},
+		{"ord_desc_nulls_last", windowPlan{order: []windowOrderKey{{column: 1, descending: true, nulls: windowNullsLast}}}},
+		{"part_ord_asc_nf", windowPlan{partition: []int{0}, order: []windowOrderKey{{column: 1, descending: false, nulls: windowNullsFirst}}}},
+		{"part_ord_asc_nl", windowPlan{partition: []int{0}, order: []windowOrderKey{{column: 1, descending: false, nulls: windowNullsLast}}}},
+		{"part_ord_desc_nf", windowPlan{partition: []int{0}, order: []windowOrderKey{{column: 1, descending: true, nulls: windowNullsFirst}}}},
+		{"part_ord_desc_nl", windowPlan{partition: []int{0}, order: []windowOrderKey{{column: 1, descending: true, nulls: windowNullsLast}}}},
+	}
+
+	for _, ds := range datasets {
+		for _, pc := range plans {
+			t.Run(ds.name+"/"+pc.name, func(t *testing.T) {
+				var exec windowExecutor
+				exec.order = make([]int, n)
+				exec.sortScratch = make([]int, n)
+				exec.radixPartKeys = make([]uint64, n)
+				exec.radixOrdKeys = make([]uint64, n)
+				exec.radixPartNull = make([]byte, n)
+				exec.radixOrdNull = make([]byte, n)
+				for i := range n {
+					exec.order[i] = i
+				}
+				handled, err := exec.tryRadixSortRows(&ds.spool, &pc.plan, nil)
+				if err != nil {
+					t.Fatalf("tryRadixSortRows err: %v", err)
+				}
+				if !handled {
+					t.Fatalf("expected radix fast path to handle %s/%s", ds.name, pc.name)
+				}
+				got := append([]int(nil), exec.order...)
+
+				// Compare against exact reference ordering (with rowIdx stability tie-break).
+				for i := 1; i < n; i++ {
+					cmp, err := compareWindowRows(&ds.spool, &pc.plan, got[i-1], got[i], nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if cmp > 0 {
+						t.Fatalf("out of order at %d: row %d > row %d", i, got[i-1], got[i])
+					}
+					if cmp == 0 && got[i-1] > got[i] {
+						t.Fatalf("stability violated at %d: row %d before row %d", i, got[i-1], got[i])
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestWindowKernelRadixSortZeroAllocsWarm(t *testing.T) {
+	input := buildWindowRows(t, 2048)
+	plan := windowPlan{
+		partition: []int{0},
+		order:     []windowOrderKey{{column: 1, descending: true, nulls: windowNullsLast}},
+		functions: []windowFunctionSpec{{kind: windowMin, column: 2, frame: windowRowsFrame{
+			start: windowFrameBound{kind: windowPreceding, offset: 16},
+			end:   windowFrameBound{kind: windowCurrentRow},
+		}}},
+	}
+	shape, err := measureWindowExecution(&input, &plan, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var exec windowExecutor
+	if err := exec.prepare(shape, nil); err != nil {
+		t.Fatal(err)
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		for i := range exec.order {
+			exec.order[i] = i
+		}
+		handled, err := exec.tryRadixSortRows(&input, &plan, nil)
+		if err != nil || !handled {
+			t.Fatalf("handled=%v err=%v", handled, err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("tryRadixSortRows allocs/run = %.2f, want 0", allocs)
+	}
+}
+
+func BenchmarkWindowKernelSortRowsDirect(b *testing.B) {
+	const rows = 65536
+	input := buildWindowRows(b, rows)
+	plan := windowPlan{
+		partition: []int{0},
+		order:     []windowOrderKey{{column: 1, descending: true, nulls: windowNullsLast}},
+		functions: []windowFunctionSpec{{kind: windowMin, column: 2, frame: windowRowsFrame{
+			start: windowFrameBound{kind: windowPreceding, offset: 16},
+			end:   windowFrameBound{kind: windowCurrentRow},
+		}}},
+	}
+	shape, err := measureWindowExecution(&input, &plan, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	var exec windowExecutor
+	if err := exec.prepare(shape, nil); err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("radix_lsd_64k", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			for i := range rows {
+				exec.order[i] = i
+			}
+			handled, err := exec.tryRadixSortRows(&input, &plan, nil)
+			if err != nil || !handled {
+				b.Fatalf("handled=%v err=%v", handled, err)
+			}
+		}
+	})
+
+	b.Run("merge_generic_64k", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			for i := range rows {
+				exec.order[i] = i
+			}
+			// Disable radix fast path locally by clearing radix buffers.
+			saved := exec.radixPartKeys
+			exec.radixPartKeys = nil
+			if err := exec.sortRows(&input, &plan, nil); err != nil {
+				b.Fatal(err)
+			}
+			exec.radixPartKeys = saved
+		}
+	})
+}
