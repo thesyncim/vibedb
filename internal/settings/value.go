@@ -122,7 +122,19 @@ func (s *Setting) MustDefault() Value {
 
 // ParseBool accepts PostgreSQL's Boolean spellings.
 func ParseBool(text string) (bool, bool) {
-	switch strings.ToLower(strings.TrimSpace(text)) {
+	trimmed := strings.TrimSpace(text)
+	if len(trimmed) == 0 || len(trimmed) > 5 {
+		return false, false
+	}
+	var buf [5]byte
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		buf[i] = c
+	}
+	switch string(buf[:len(trimmed)]) {
 	case "on", "true", "yes", "1", "t", "y":
 		return true, true
 	case "off", "false", "no", "0", "f", "n", "of":
