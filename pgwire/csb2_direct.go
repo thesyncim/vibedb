@@ -572,6 +572,9 @@ func emitCellBounded(dst []byte, st *csb2ColState, row int) ([]byte, error) {
 	case csb2EmitUUIDBin:
 		off := row * 16
 		at := len(dst)
+		if cap(dst)-at < 20 {
+			dst = slices.Grow(dst, 20)
+		}
 		dst = dst[:at+20]
 		dst[at] = 0
 		dst[at+1] = 0
@@ -853,6 +856,9 @@ func appendCSB2UUIDText(dst []byte, st *csb2ColState, row int) []byte {
 	_ = src[15]
 	upper := st.uuidMode == 1 || (st.uuidMode == 2 && (st.uuidBits[row>>3]>>(uint(row)&7))&1 != 0)
 	at := len(dst)
+	if cap(dst)-at < 40 {
+		dst = slices.Grow(dst, 40)
+	}
 	dst = dst[:at+40]
 	out := dst[at : at+40]
 	_ = out[39]
@@ -904,6 +910,9 @@ func appendCSB2UUIDText(dst []byte, st *csb2ColState, row int) []byte {
 
 func appendCSB2IPv4Text(dst, ip []byte) []byte {
 	at := len(dst)
+	if cap(dst)-at < 19 {
+		dst = slices.Grow(dst, 19)
+	}
 	dst = dst[:at+19]
 	pos := at + 4
 	for oi := range 4 {
@@ -1293,6 +1302,9 @@ func appendCSB2TimestampTextCached(dst []byte, st *csb2ColState, unixMicros int6
 		sec--
 	}
 	at := len(dst)
+	if cap(dst)-at < 40 {
+		dst = slices.Grow(dst, 40)
+	}
 	dst = dst[:at+23]
 	dst[at], dst[at+1], dst[at+2] = 0, 0, 0
 	if sec == st.tsLastS {
