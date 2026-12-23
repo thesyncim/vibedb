@@ -269,3 +269,190 @@ func BenchmarkBP128BM25Corpus2000(b *testing.B) {
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N), "ns/q")
 	benchIntSink = len(hits)
 }
+
+func naiveBM25ExactTopK(vecs []TSVector, q *TSQuery, k int) []BM25Hit {
+	numDocs := len(vecs)
+	if numDocs == 0 || k <= 0 {
+		return nil
+	}
+	docLens := make([]uint32, numDocs)
+	var total uint64
+	for i := range vecs {
+		var dl uint32
+		for j := range vecs[i].Entries {
+			tf := vecs[i].Entries[j].PosLen
+			if tf == 0 {
+				tf = 1
+			}
+			dl += tf
+		}
+		docLens[i] = dl
+		total += uint64(dl)
+	}
+	avgLen := float64(total) / float64(numDocs)
+
+	posTerms := make(map[string]struct{})
+	var collectPos func(int32, bool)
+	collectPos = func(ni int32, neg bool) {
+		n := q.Nodes[ni]
+		switch n.Op {
+		case OpLexeme:
+			if !neg {
+				posTerms[string(q.LexemeBytes(ni))] = struct{}{}
+			}
+		case OpNot:
+			collectPos(n.Left, !neg)
+		case OpAnd, OpOr:
+			collectPos(n.Left, neg)
+			collectPos(n.Right, neg)
+		}
+	}
+	collectPos(q.Root, false)
+
+	dfs := make(map[string]int, len(posTerms))
+	for term := range posTerms {
+		tb := []byte(term)
+		for i := range vecs {
+			if vecs[i].FindLexeme(tb) >= 0 {
+				dfs[term]++
+			}
+		}
+	}
+
+	var hits []BM25Hit
+	for i := range vecs {
+		if !Match(&vecs[i], q) {
+			continue
+		}
+		score := 0.0
+		for term := range posTerms {
+			df := dfs[term]
+			if df == 0 {
+				continue
+			}
+			if ei := vecs[i].FindLexeme([]byte(term)); ei >= 0 {
+				tf := vecs[i].Entries[ei].PosLen
+				if tf == 0 {
+					tf = 1
+				}
+				score += bm25Score(bm25IDF(numDocs, df), tf, docLens[i], avgLen)
+			}
+		}
+		hits = append(hits, BM25Hit{DocID: uint32(i), Score: float32(score)})
+	}
+	slices.SortFunc(hits, func(a, b BM25Hit) int {
+		if a.Score > b.Score {
+			return -1
+		}
+		if a.Score < b.Score {
+			return 1
+		}
+		if a.DocID < b.DocID {
+			return -1
+		}
+		if a.DocID > b.DocID {
+			return 1
+		}
+		return 0
+	})
+	if len(hits) > k {
+		hits = hits[:k]
+	}
+	return hits
+}
+
+func TestBP128ExactBooleanAndGlobalBM25ParityAndZeroAllocs(t *testing.T) {
+	const numDocs = 2000
+	docs := lexSimplexCorpus(numDocs)
+	builder := NewBP128Builder(ConfigPortuguese)
+	vecs := make([]TSVector, numDocs)
+	for i, doc := range docs {
+		ToTSVectorInto(&vecs[i], ConfigPortuguese, doc)
+		builder.AddDocBytes([]byte(doc))
+	}
+	idx := builder.Build()
+
+	var sc BP128Scratch
+	// Eligible exact boolean queries.
+	for _, expr := range []string{
+		"arrendamento | urbano",
+		"arrendamento & urbano",
+		"contrato & !hipoteca",
+		"(arrendamento | hipoteca) & !penhora",
+		"tribunal & recurso & !banco",
+		"arrendamento & arrendamento",
+		"arrendamento & missingtermxyz",
+		"arrendamento & !missingtermxyz",
+		"arrendamento & !arrendamento",
+		"!!arrendamento",
+	} {
+		var q TSQuery
+		if err := ToTSQueryInto(&q, ConfigPortuguese, expr); err != nil {
+			t.Fatalf("ToTSQueryInto(%q): %v", expr, err)
+		}
+		got, handled, err := idx.SearchBM25ExactInto(&q, 10, nil, &sc)
+		if err != nil || !handled {
+			t.Fatalf("query %q: handled=%v err=%v", expr, handled, err)
+		}
+		want := naiveBM25ExactTopK(vecs, &q, 10)
+		if len(got) != len(want) {
+			t.Fatalf("query %q len=%d want=%d", expr, len(got), len(want))
+		}
+		for i := range want {
+			if got[i].DocID != want[i].DocID || math.Abs(float64(got[i].Score-want[i].Score)) > 1e-4 {
+				t.Fatalf("query %q rank %d: got %+v want %+v", expr, i, got[i], want[i])
+			}
+		}
+	}
+
+	// Unsupported queries must decline fail-closed (handled=false).
+	for _, expr := range []string{
+		"arrendamento <-> urbano",
+		"arrendamento:*",
+		"arrendamento:A",
+		"!arrendamento",
+	} {
+		var q TSQuery
+		if err := ToTSQueryInto(&q, ConfigPortuguese, expr); err != nil {
+			t.Fatalf("ToTSQueryInto(%q): %v", expr, err)
+		}
+		if _, handled, err := idx.SearchBM25ExactInto(&q, 10, nil, &sc); err != nil || handled {
+			t.Fatalf("expected fallback for %q, got handled=%v err=%v", expr, handled, err)
+		}
+	}
+
+	// Single-doc and empty-corpus edge cases.
+	empty := NewBP128Builder(ConfigEnglish).Build()
+	var qSingle TSQuery
+	PlainToTSQueryInto(&qSingle, ConfigEnglish, "alpha")
+	if hits, handled, err := empty.SearchBM25ExactInto(&qSingle, 5, nil, &sc); err != nil || !handled || len(hits) != 0 {
+		t.Fatalf("empty corpus: hits=%v handled=%v err=%v", hits, handled, err)
+	}
+	oneBuilder := NewBP128Builder(ConfigEnglish)
+	oneBuilder.AddDocBytes([]byte("alpha beta"))
+	one := oneBuilder.Build()
+	if hits, handled, err := one.SearchBM25ExactInto(&qSingle, 5, nil, &sc); err != nil || !handled || len(hits) != 1 || hits[0].DocID != 0 {
+		t.Fatalf("single doc: hits=%v handled=%v err=%v", hits, handled, err)
+	}
+
+	// Zero-alloc gate on warm exact boolean AND NOT query.
+	var qBool TSQuery
+	if err := ToTSQueryInto(&qBool, ConfigPortuguese, "(arrendamento | hipoteca) & !penhora"); err != nil {
+		t.Fatal(err)
+	}
+	hits := make([]BM25Hit, 0, 10)
+	run := func() {
+		var handled bool
+		var err error
+		hits, handled, err = idx.SearchBM25ExactInto(&qBool, 10, hits, &sc)
+		if err != nil || !handled {
+			t.Fatalf("handled=%v err=%v", handled, err)
+		}
+	}
+	for range 4 {
+		run()
+	}
+	if allocs := testing.AllocsPerRun(50, run); allocs != 0 {
+		t.Fatalf("SearchBM25ExactInto boolean allocs=%v, want 0", allocs)
+	}
+}
