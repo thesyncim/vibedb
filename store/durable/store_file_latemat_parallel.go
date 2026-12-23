@@ -1,0 +1,652 @@
+package durable
+
+import (
+	"bytes"
+	"cmp"
+	"math"
+	"runtime"
+	"slices"
+	"sync"
+	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
+)
+
+const (
+	// LateMatParallelMinRows gates morsel-driven intra-query parallelism so
+	// small and medium tables pay zero goroutine overhead and keep 0 B/0 allocs.
+	LateMatParallelMinRows uint64 = 65536
+	// Each compact .vjc leaf holds up to ~4,096 rows, so 1 leaf per morsel
+	// yields 32 morsels at 131k rows and 64 at 262k for balanced work-stealing.
+	lateMatMorselLeaves    = 1
+	lateMatMaxParallelRows = 16
+)
+
+// addInt64Checked computes a + b returning (0, false) on signed int64 overflow.
+func addInt64Checked(a, b int64) (int64, bool) {
+	if (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b) {
+		return 0, false
+	}
+	return a + b, true
+}
+
+func mergeLeafAggAcc(dst, src *storeio.LeafAggAcc, op storeio.LeafAggOp) bool {
+	switch op {
+	case storeio.LeafAggCountStar, storeio.LeafAggCount:
+		dst.Count += src.Count
+		return true
+	case storeio.LeafAggSumInt:
+		if !src.HasValue {
+			return true
+		}
+		if !dst.HasValue {
+			dst.HasValue = true
+			dst.IntVal = src.IntVal
+			dst.Scale = src.Scale
+			return true
+		}
+		sum, ok := addInt64Checked(dst.IntVal, src.IntVal)
+		if !ok {
+			return false
+		}
+		dst.IntVal = sum
+		return true
+	case storeio.LeafAggSumDecimal:
+		if !src.HasValue {
+			return true
+		}
+		if !dst.HasValue {
+			dst.HasValue = true
+			dst.IntVal = src.IntVal
+			dst.Scale = src.Scale
+			return true
+		}
+		if dst.Scale != src.Scale {
+			return false
+		}
+		sum, ok := addInt64Checked(dst.IntVal, src.IntVal)
+		if !ok {
+			return false
+		}
+		dst.IntVal = sum
+		return true
+	case storeio.LeafAggMinInt, storeio.LeafAggMinDecimal:
+		if !src.HasValue {
+			return true
+		}
+		if !dst.HasValue {
+			*dst = *src
+			return true
+		}
+		if op == storeio.LeafAggMinDecimal && dst.Scale != src.Scale {
+			return false
+		}
+		if src.IntVal < dst.IntVal {
+			dst.IntVal = src.IntVal
+		}
+		return true
+	case storeio.LeafAggMaxInt, storeio.LeafAggMaxDecimal:
+		if !src.HasValue {
+			return true
+		}
+		if !dst.HasValue {
+			*dst = *src
+			return true
+		}
+		if op == storeio.LeafAggMaxDecimal && dst.Scale != src.Scale {
+			return false
+		}
+		if src.IntVal > dst.IntVal {
+			dst.IntVal = src.IntVal
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func resolveLateMatWorkers(s *Snapshot, requested int) int {
+	if requested == 1 {
+		return 1
+	}
+	if requested <= 0 {
+		if s.Len() < LateMatParallelMinRows {
+			return 1
+		}
+		requested = runtime.GOMAXPROCS(0)
+	}
+	if requested > lateMatMaxParallelRows {
+		requested = lateMatMaxParallelRows
+	}
+	if requested < 1 {
+		return 1
+	}
+	return requested
+}
+
+// planLateMatMorsels partitions the snapshot's immutable primary leaf graph
+// into disjoint half-open fence intervals [lo, hi) using SkipLeaves (anchor
+// fences only, zero leaf payload reads).
+func planLateMatMorsels(s *Snapshot, leafBounds storeio.CommonPrimaryLeafBounds) ([][]byte, error) {
+	var cur storeio.PrimaryGraphCursor
+	root := &s.state.root
+	if err := storeio.InitPrimaryGraphCursor(
+		&cur, s.collection.cache, root.PrimaryRoot, s.catalogBounds(), leafBounds, nil, nil,
+	); err != nil {
+		return nil, err
+	}
+	defer cur.Close()
+
+	var fences [][]byte
+	var buf []byte
+	for {
+		var ok bool
+		var err error
+		buf, ok, err = cur.SkipLeaves(lateMatMorselLeaves, buf)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			break
+		}
+		cp := make([]byte, len(buf))
+		copy(cp, buf)
+		fences = append(fences, cp)
+	}
+	return fences, nil
+}
+
+// ExecuteLateMatAggWorkers evaluates ExecuteLateMatAgg using morsel-driven
+// intra-query parallelism across up to maxWorkers goroutines (0 = auto based
+// on LateMatParallelMinRows and GOMAXPROCS, 1 = strict serial zero-alloc path).
+func (s *Snapshot) ExecuteLateMatAggWorkers(
+	query *storeio.LeafQuery,
+	specs []storeio.LeafAggSpec,
+	acc []storeio.LeafAggAcc,
+	sc *DurableLateMatScratch,
+	maxWorkers int,
+) (DurableLateMatResult, error) {
+	if s == nil || s.collection == nil || s.state == nil {
+		return DurableLateMatResult{}, ErrClosed
+	}
+	if sc == nil || len(specs) != len(acc) || len(specs) > 32 {
+		return DurableLateMatResult{Handled: false}, nil
+	}
+	if s.collection.isColumnar() || s.collection.primaryUnifiedOverlay.hasPending() {
+		return DurableLateMatResult{Handled: false}, nil
+	}
+	workers := resolveLateMatWorkers(s, maxWorkers)
+	if workers <= 1 {
+		return s.executeLateMatAggSerial(query, specs, acc, sc)
+	}
+	if query != nil && (len(query.Preds) > 32 || len(query.OrPreds) > 32) {
+		return DurableLateMatResult{Handled: false}, nil
+	}
+
+	root := &s.state.root
+	leafBounds := storeio.CommonPrimaryLeafBounds{
+		FileEnd:           s.state.fileEnd,
+		NextLogicalID:     root.NextLogicalID,
+		AllocationQuantum: root.PageSize,
+	}
+	fences, err := planLateMatMorsels(s, leafBounds)
+	if err != nil {
+		return DurableLateMatResult{Handled: false}, err
+	}
+	nMorsels := len(fences) + 1
+	if nMorsels < 2 {
+		return s.executeLateMatAggSerial(query, specs, acc, sc)
+	}
+	if workers > nMorsels {
+		workers = nMorsels
+	}
+
+	type aggWorkerState struct {
+		acc         [32]storeio.LeafAggAcc
+		res         DurableLateMatResult
+		unsupported bool
+		err         error
+	}
+	states := make([]aggWorkerState, workers)
+	var nextMorsel atomic.Uint64
+	var aborted atomic.Bool
+	catBounds := s.catalogBounds()
+	tableDict := sc.TableDict
+
+	var wg sync.WaitGroup
+	runWorker := func(wi int) {
+		st := &states[wi]
+		var cur storeio.PrimaryGraphCursor
+		var lm storeio.LateMatScratch
+		var fallback []byte
+		localAcc := st.acc[:len(specs)]
+
+		for !aborted.Load() {
+			mi := int(nextMorsel.Add(1) - 1)
+			if mi >= nMorsels {
+				break
+			}
+			var lo, hi []byte
+			if mi > 0 {
+				lo = fences[mi-1]
+			}
+			if mi < len(fences) {
+				hi = fences[mi]
+			}
+			if err := storeio.InitPrimaryGraphCursor(
+				&cur, s.collection.cache, root.PrimaryRoot, catBounds, leafBounds, lo, hi,
+			); err != nil {
+				st.err = err
+				aborted.Store(true)
+				return
+			}
+			cur.AdoptSpliceScratch(fallback)
+			for !aborted.Load() {
+				_, view, ok := cur.CurrentUnifiedLeaf()
+				if !ok {
+					break
+				}
+				if len(lo) > 0 || len(hi) > 0 {
+					start, end, rok := cur.CurrentUnifiedLeafRange()
+					if !rok || start >= end {
+						break
+					}
+					if start != 0 || end != view.Len() {
+						st.unsupported = true
+						aborted.Store(true)
+						break
+					}
+				}
+				if tableDict != nil {
+					view = view.WithTableDict(tableDict)
+				}
+				m, supported, err := view.ExecuteLateMatAgg(query, specs, localAcc, &lm)
+				if err != nil {
+					st.err = err
+					aborted.Store(true)
+					break
+				}
+				if !supported {
+					st.unsupported = true
+					aborted.Store(true)
+					break
+				}
+				st.res.Leaves++
+				st.res.Matched += m
+				if lm.SkippedByTemplate {
+					st.res.SkippedLeaves++
+				}
+				if lm.ShortCircuited {
+					st.res.ShortCircuitLeaves++
+				}
+				if err := cur.NextLeaf(); err != nil {
+					st.err = err
+					aborted.Store(true)
+					break
+				}
+			}
+			fallback = cur.ReleaseSpliceScratch()
+			cur.Close()
+			cur = storeio.PrimaryGraphCursor{}
+		}
+	}
+
+	wg.Add(workers - 1)
+	for wi := 1; wi < workers; wi++ {
+		go func(idx int) {
+			defer wg.Done()
+			runWorker(idx)
+		}(wi)
+	}
+	runWorker(0)
+	wg.Wait()
+
+	var saved [32]storeio.LeafAggAcc
+	copy(saved[:len(acc)], acc)
+	var total DurableLateMatResult
+	for wi := range workers {
+		st := &states[wi]
+		if st.err != nil {
+			copy(acc, saved[:len(acc)])
+			return DurableLateMatResult{Handled: false}, st.err
+		}
+		if st.unsupported {
+			copy(acc, saved[:len(acc)])
+			return DurableLateMatResult{Handled: false}, nil
+		}
+		total.Leaves += st.res.Leaves
+		total.Matched += st.res.Matched
+		total.SkippedLeaves += st.res.SkippedLeaves
+		total.ShortCircuitLeaves += st.res.ShortCircuitLeaves
+		for si := range specs {
+			if !mergeLeafAggAcc(&acc[si], &st.acc[si], specs[si].Op) {
+				copy(acc, saved[:len(acc)])
+				return DurableLateMatResult{Handled: false}, nil
+			}
+		}
+	}
+	total.Handled = true
+	return total, nil
+}
+
+// ExecuteLateMatGroupByWorkers evaluates ExecuteLateMatGroupBy using
+// morsel-driven intra-query parallelism across up to maxWorkers goroutines
+// (0 = auto based on LateMatParallelMinRows and GOMAXPROCS, 1 = strict serial
+// zero-alloc path).
+func (s *Snapshot) ExecuteLateMatGroupByWorkers(
+	query *storeio.LeafQuery,
+	group storeio.LeafGroupKey,
+	specs []storeio.LeafAggSpec,
+	gs *DurableGroupByScratch,
+	maxWorkers int,
+) ([]storeio.LeafGroupRow, DurableLateMatResult, error) {
+	if s == nil || s.collection == nil || s.state == nil {
+		return nil, DurableLateMatResult{}, ErrClosed
+	}
+	if gs == nil || len(specs) > storeio.MaxLateMatGroupAggs {
+		return nil, DurableLateMatResult{Handled: false}, nil
+	}
+	if s.collection.isColumnar() || s.collection.primaryUnifiedOverlay.hasPending() {
+		return nil, DurableLateMatResult{Handled: false}, nil
+	}
+	workers := resolveLateMatWorkers(s, maxWorkers)
+	if workers <= 1 {
+		return s.executeLateMatGroupBySerial(query, group, specs, gs)
+	}
+	if query != nil && (len(query.Preds) > 32 || len(query.OrPreds) > 32) {
+		return nil, DurableLateMatResult{Handled: false}, nil
+	}
+
+	root := &s.state.root
+	leafBounds := storeio.CommonPrimaryLeafBounds{
+		FileEnd:           s.state.fileEnd,
+		NextLogicalID:     root.NextLogicalID,
+		AllocationQuantum: root.PageSize,
+	}
+	fences, err := planLateMatMorsels(s, leafBounds)
+	if err != nil {
+		return nil, DurableLateMatResult{Handled: false}, err
+	}
+	nMorsels := len(fences) + 1
+	if nMorsels < 2 {
+		return s.executeLateMatGroupBySerial(query, group, specs, gs)
+	}
+	if workers > nMorsels {
+		workers = nMorsels
+	}
+
+	type gbWorkerState struct {
+		gb          storeio.GroupByScratch
+		rows        []storeio.LeafGroupRow
+		res         DurableLateMatResult
+		unsupported bool
+		err         error
+	}
+	states := make([]gbWorkerState, workers)
+	var nextMorsel atomic.Uint64
+	var aborted atomic.Bool
+	catBounds := s.catalogBounds()
+	tableDict := gs.TableDict
+
+	var wg sync.WaitGroup
+	runWorker := func(wi int) {
+		st := &states[wi]
+		st.gb.Reset(len(specs))
+		var cur storeio.PrimaryGraphCursor
+		var fallback []byte
+
+		for !aborted.Load() {
+			mi := int(nextMorsel.Add(1) - 1)
+			if mi >= nMorsels {
+				break
+			}
+			var lo, hi []byte
+			if mi > 0 {
+				lo = fences[mi-1]
+			}
+			if mi < len(fences) {
+				hi = fences[mi]
+			}
+			if err := storeio.InitPrimaryGraphCursor(
+				&cur, s.collection.cache, root.PrimaryRoot, catBounds, leafBounds, lo, hi,
+			); err != nil {
+				st.err = err
+				aborted.Store(true)
+				return
+			}
+			cur.AdoptSpliceScratch(fallback)
+			for !aborted.Load() {
+				_, view, ok := cur.CurrentUnifiedLeaf()
+				if !ok {
+					break
+				}
+				if len(lo) > 0 || len(hi) > 0 {
+					start, end, rok := cur.CurrentUnifiedLeafRange()
+					if !rok || start >= end {
+						break
+					}
+					if start != 0 || end != view.Len() {
+						st.unsupported = true
+						aborted.Store(true)
+						break
+					}
+				}
+				if tableDict != nil {
+					view = view.WithTableDict(tableDict)
+				}
+				m, supported, err := view.ExecuteLateMatGroupBy(query, group, specs, &st.gb)
+				if err != nil {
+					st.err = err
+					aborted.Store(true)
+					break
+				}
+				if !supported {
+					st.unsupported = true
+					aborted.Store(true)
+					break
+				}
+				st.res.Leaves++
+				st.res.Matched += m
+				if st.gb.LateMat.SkippedByTemplate {
+					st.res.SkippedLeaves++
+				}
+				if st.gb.LateMat.ShortCircuited {
+					st.res.ShortCircuitLeaves++
+				}
+				if err := cur.NextLeaf(); err != nil {
+					st.err = err
+					aborted.Store(true)
+					break
+				}
+			}
+			fallback = cur.ReleaseSpliceScratch()
+			cur.Close()
+			cur = storeio.PrimaryGraphCursor{}
+		}
+		if !aborted.Load() {
+			st.rows = st.gb.Finalize()
+		}
+	}
+
+	wg.Add(workers - 1)
+	for wi := 1; wi < workers; wi++ {
+		go func(idx int) {
+			defer wg.Done()
+			runWorker(idx)
+		}(wi)
+	}
+	runWorker(0)
+	wg.Wait()
+
+	var total DurableLateMatResult
+	totalKeyBytes := 0
+	totalEst := 0
+	for wi := range workers {
+		st := &states[wi]
+		if st.err != nil {
+			return nil, DurableLateMatResult{Handled: false}, st.err
+		}
+		if st.unsupported {
+			return nil, DurableLateMatResult{Handled: false}, nil
+		}
+		total.Leaves += st.res.Leaves
+		total.Matched += st.res.Matched
+		total.SkippedLeaves += st.res.SkippedLeaves
+		total.ShortCircuitLeaves += st.res.ShortCircuitLeaves
+		totalEst += len(st.rows)
+		for i := range st.rows {
+			if !st.rows[i].IsNull && !st.rows[i].IsIntKey {
+				totalKeyBytes += len(st.rows[i].KeyRaw)
+			}
+		}
+	}
+
+	// Pointer-free open-addressed hash table (noscan, zero Go maps) for merging
+	// small per-worker group summaries into one deterministic slice.
+	merged := make([]storeio.LeafGroupRow, 0, min(totalEst, 4096))
+	keySlab := make([]byte, 0, totalKeyBytes)
+	nullIdx := -1
+	slotCap := 16
+	for slotCap < totalEst*2 {
+		slotCap <<= 1
+	}
+	intSlots := make([]int32, slotCap) // 1-based index into merged; 0 = empty
+	strSlots := make([]int32, slotCap)
+	mask := uint64(slotCap - 1)
+	hashU64 := func(x uint64) uint64 {
+		x ^= x >> 30
+		x *= 0xbf58476d1ce4e5b9
+		x ^= x >> 27
+		x *= 0x94d049bb133111eb
+		return x ^ (x >> 31)
+	}
+	hashBytes := func(b []byte) uint64 {
+		const (
+			offset64 = 14695981039346656037
+			prime64  = 1099511628211
+		)
+		h := uint64(offset64)
+		for _, c := range b {
+			h ^= uint64(c)
+			h *= prime64
+		}
+		return h
+	}
+	growSlots := func() {
+		slotCap <<= 1
+		mask = uint64(slotCap - 1)
+		intSlots = make([]int32, slotCap)
+		strSlots = make([]int32, slotCap)
+		for i := range merged {
+			mr := &merged[i]
+			if mr.IsNull {
+				continue
+			}
+			if mr.IsIntKey {
+				p := hashU64(uint64(mr.KeyInt)) & mask
+				for intSlots[p] != 0 {
+					p = (p + 1) & mask
+				}
+				intSlots[p] = int32(i + 1)
+			} else {
+				p := hashBytes(mr.KeyRaw) & mask
+				for strSlots[p] != 0 {
+					p = (p + 1) & mask
+				}
+				strSlots[p] = int32(i + 1)
+			}
+		}
+	}
+
+	for wi := range workers {
+		rows := states[wi].rows
+		for i := range rows {
+			r := &rows[i]
+			idx := -1
+			var slotPos uint64
+			switch {
+			case r.IsNull:
+				idx = nullIdx
+			case r.IsIntKey:
+				slotPos = hashU64(uint64(r.KeyInt)) & mask
+				for intSlots[slotPos] != 0 {
+					cand := int(intSlots[slotPos] - 1)
+					if merged[cand].KeyInt == r.KeyInt {
+						idx = cand
+						break
+					}
+					slotPos = (slotPos + 1) & mask
+				}
+			default:
+				slotPos = hashBytes(r.KeyRaw) & mask
+				for strSlots[slotPos] != 0 {
+					cand := int(strSlots[slotPos] - 1)
+					if bytes.Equal(merged[cand].KeyRaw, r.KeyRaw) {
+						idx = cand
+						break
+					}
+					slotPos = (slotPos + 1) & mask
+				}
+			}
+			if idx < 0 {
+				if len(merged)*2 >= slotCap {
+					growSlots()
+					if r.IsIntKey {
+						slotPos = hashU64(uint64(r.KeyInt)) & mask
+						for intSlots[slotPos] != 0 {
+							slotPos = (slotPos + 1) & mask
+						}
+					} else if !r.IsNull {
+						slotPos = hashBytes(r.KeyRaw) & mask
+						for strSlots[slotPos] != 0 {
+							slotPos = (slotPos + 1) & mask
+						}
+					}
+				}
+				cp := *r
+				newIdx := len(merged)
+				if !r.IsNull && !r.IsIntKey {
+					off := len(keySlab)
+					keySlab = append(keySlab, r.KeyRaw...)
+					cp.KeyRaw = keySlab[off:len(keySlab)]
+					cp.KeyOff = int32(off)
+					cp.KeyLen = int32(len(r.KeyRaw))
+					strSlots[slotPos] = int32(newIdx + 1)
+				} else if r.IsNull {
+					nullIdx = newIdx
+				} else {
+					intSlots[slotPos] = int32(newIdx + 1)
+				}
+				merged = append(merged, cp)
+				continue
+			}
+			dst := &merged[idx]
+			dst.Matched += r.Matched
+			for si := range specs {
+				if !mergeLeafAggAcc(&dst.Aggs[si], &r.Aggs[si], specs[si].Op) {
+					return nil, DurableLateMatResult{Handled: false}, nil
+				}
+			}
+		}
+	}
+	slices.SortFunc(merged, func(a, b storeio.LeafGroupRow) int {
+		switch {
+		case a.IsNull && b.IsNull:
+			return 0
+		case a.IsNull:
+			return 1
+		case b.IsNull:
+			return -1
+		case a.IsIntKey && b.IsIntKey:
+			return cmp.Compare(a.KeyInt, b.KeyInt)
+		case a.IsIntKey:
+			return -1
+		case b.IsIntKey:
+			return 1
+		default:
+			return bytes.Compare(a.KeyRaw, b.KeyRaw)
+		}
+	})
+	total.Handled = true
+	return merged, total, nil
+}
