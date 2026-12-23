@@ -609,6 +609,9 @@ func (c *Table) preparePrimaryBatchTopology(
 	} else if capture != nil {
 		c.confirmImageSplit(capture, generation)
 	}
+	if err == nil {
+		c.coalesceInlineAfterWriteLocked()
+	}
 	return err
 }
 
