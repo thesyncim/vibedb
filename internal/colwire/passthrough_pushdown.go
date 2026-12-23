@@ -152,14 +152,14 @@ func maskedColEncodedLen(c *storeio.RawMaskedColumnStream, shapeRows, maskBytes 
 		}
 		return passthroughMaskedColHdr, nil
 	case storeio.RawColAllPresent:
-		if c.Stream.Kind < storeio.RawStreamFOR || c.Stream.Kind > storeio.RawStreamAlphabet ||
+		if c.Stream.Kind < storeio.RawStreamFOR || c.Stream.Kind > storeio.RawStreamCrossFD ||
 			c.Stream.Rows != shapeRows || len(c.Stream.Raw) == 0 || len(c.Present) != 0 ||
 			uint64(len(c.Stream.Raw)) > math.MaxUint32 {
 			return 0, ErrCorrupt
 		}
 		return uint64(passthroughMaskedColHdr) + uint64(len(c.Stream.Raw)), nil
 	case storeio.RawColMasked:
-		if c.Stream.Kind < storeio.RawStreamFOR || c.Stream.Kind > storeio.RawStreamAlphabet ||
+		if c.Stream.Kind < storeio.RawStreamFOR || c.Stream.Kind > storeio.RawStreamCrossFD ||
 			c.Stream.Rows <= 0 || c.Stream.Rows > shapeRows || len(c.Stream.Raw) == 0 ||
 			len(c.Present) != maskBytes || uint64(len(c.Stream.Raw)) > math.MaxUint32 {
 			return 0, ErrCorrupt
@@ -764,6 +764,10 @@ func (d *PassthroughDecoder) decodeMasked(body []byte, ncols, rows int) error {
 		d.Release()
 		return ErrCorrupt
 	}
+	if !storeio.ValidateRawCrossStreamsDAG(d.cols, d.colMaskModes) {
+		d.Release()
+		return ErrCorrupt
+	}
 	d.numCols = ncols
 	d.rows = rows
 	d.multiShape = false
@@ -862,6 +866,13 @@ func (d *PassthroughDecoder) decodeMultiShape(body []byte, ncols, rows int) erro
 	if pos != len(body) {
 		d.Release()
 		return ErrCorrupt
+	}
+	for s := range shapeCount {
+		base := s * ncols
+		if !storeio.ValidateRawCrossStreamsDAG(d.cols[base:base+ncols], d.colMaskModes[base:base+ncols]) {
+			d.Release()
+			return ErrCorrupt
+		}
 	}
 	d.numCols = ncols
 	d.rows = rows

@@ -585,8 +585,116 @@ func (w *CWPTDataRowWriter) preparePlans(
 			default:
 				p.emit = cwptOpRawDictSlow
 			}
+		case storeio.RawStreamCrossDelta, storeio.RawStreamCrossFD:
+			// Deferred to topological pass below after base ref columns are decoded.
+			continue
 		default:
 			return colwire.ErrCorrupt
+		}
+	}
+	var resolved [256]bool
+	hasCross := false
+	for c := range ncols {
+		kind := plans[c].raw.Kind()
+		if plans[c].maskMode != storeio.RawColAbsent && (kind == storeio.RawStreamCrossDelta || kind == storeio.RawStreamCrossFD) {
+			hasCross = true
+		} else if c < len(resolved) {
+			resolved[c] = true
+		}
+	}
+	if hasCross {
+		if ncols > len(resolved) {
+			return colwire.ErrCorrupt
+		}
+		for pass := 0; pass < ncols; pass++ {
+			pending := false
+			progress := false
+			for c := range ncols {
+				if resolved[c] {
+					continue
+				}
+				p := &plans[c]
+				refIdx := int(p.raw.SubKind())
+				if refIdx >= ncols || !resolved[refIdx] {
+					pending = true
+					continue
+				}
+				refPlan := &plans[refIdx]
+				switch p.raw.Kind() {
+				case storeio.RawStreamCrossDelta:
+					ints, isDate, err := storeio.DecodeCrossDeltaIntsInto(p.ints, p.raw, refPlan.ints)
+					if err != nil {
+						return colwire.ErrCorrupt
+					}
+					p.ints = ints
+					if isDate {
+						n := len(ints)
+						p.fsstBuf = p.fsstBuf[:0]
+						p.fsstEnds = slices.Grow(p.fsstEnds[:0], n)[:n]
+						for r := range n {
+							var ok bool
+							p.fsstBuf, ok = storeio.FormatCompactDateAppend(p.fsstBuf, int32(ints[r]))
+							if !ok {
+								return colwire.ErrCorrupt
+							}
+							p.fsstEnds[r] = uint32(len(p.fsstBuf))
+						}
+						switch p.op {
+						case opJSON:
+							p.emit = cwptOpFSSTText
+						case opJSONBBinary:
+							p.emit = cwptOpRawJSONBBin
+						default:
+							p.emit = cwptOpRawDictSlow
+						}
+					} else {
+						switch p.op {
+						case opInt8, opInt4, opInt2, opJSON, opNumeric:
+							p.emit = cwptOpIntText
+						case opInt8Binary:
+							p.emit = cwptOpInt8Bin
+						case opInt4Binary:
+							p.emit = cwptOpInt4Bin
+						case opInt2Binary:
+							p.emit = cwptOpInt2Bin
+						case opJSONBBinary:
+							p.emit = cwptOpIntJSONBBin
+						case opFloat8:
+							p.emit = cwptOpIntFloat8Text
+						case opFloat8Binary:
+							p.emit = cwptOpIntFloat8Bin
+						case opNumericBinary:
+							p.emit = cwptOpIntNumericBin
+						default:
+							return cellTypeMismatch()
+						}
+					}
+				case storeio.RawStreamCrossFD:
+					entries, err := p.raw.DecodeCrossFDDictionaryEntries(p.entries)
+					if err != nil {
+						return colwire.ErrCorrupt
+					}
+					codes, err := storeio.DecodeCrossFDCodesInto(p.ints, p.raw, refPlan.ints)
+					if err != nil {
+						return colwire.ErrCorrupt
+					}
+					p.entries = entries
+					p.ints = codes
+					if err := p.prepareDict(entries); err != nil {
+						return err
+					}
+				default:
+					return colwire.ErrCorrupt
+				}
+				resolved[c] = true
+				progress = true
+			}
+			if !pending {
+				break
+			}
+			if !progress {
+				return colwire.ErrCorrupt
+			}
 		}
 	}
 	return nil

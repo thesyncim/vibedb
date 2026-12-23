@@ -325,13 +325,15 @@ func (v *CompactPrimaryStripeView) ExecuteLateMatGroupBy(
 	sc := &gs.LateMat
 	sc.SkippedByTemplate = false
 	sc.ShortCircuited = false
+	sc.vccRefValid = false
+	sc.vccRefCount = 0
 	if query != nil && (len(query.Preds) > len(sc.predCols) || len(query.OrPreds) > len(sc.orCols)) {
 		return 0, false, nil
 	}
 	if v.rows == 0 {
 		return 0, true, nil
 	}
-	if len(v.overflow) != 0 || (len(v.payload) >= 12 && v.payload[11]&compactPrimaryHasVCC1 != 0) {
+	if len(v.overflow) != 0 {
 		return 0, false, nil
 	}
 	// Currently specialized on single-shape standard leaves (zero JSON parse via hole cache).
@@ -372,6 +374,12 @@ func (v *CompactPrimaryStripeView) ExecuteLateMatGroupBy(
 	entry, ok := v.shapeEntry(0)
 	if !ok {
 		return 0, false, nil
+	}
+	if vcc1HasFlag(v) {
+		if !loadVCC1RefStreams(entry, v.rows, &sc.vccRefs, &sc.vccRefCount) {
+			return 0, false, nil
+		}
+		sc.vccRefValid = true
 	}
 	// Append group.Key as pseudo-agg slot len(specs) to reuse the exact same
 	// cross-leaf template-hole cache with zero duplicate parsing!
@@ -433,7 +441,7 @@ func (v *CompactPrimaryStripeView) ExecuteLateMatGroupBy(
 		return 0, false, nil
 	}
 	// Determine hash-free flat-array indexing mode.
-	var isDictGrp, isForGrp, isPrefixGrp bool
+	var isDictGrp, isCrossFDGrp, isForGrp, isPrefixGrp bool
 	var forBase int64
 	var pFirst, pStep int64
 	switch grpStream.kind {
@@ -442,6 +450,11 @@ func (v *CompactPrimaryStripeView) ExecuteLateMatGroupBy(
 			return 0, false, nil
 		}
 		isDictGrp = true
+	case compactStreamCrossFD:
+		if !sc.vccRefValid || grpStream.dictCount <= 0 || grpStream.dictCount > maxCard || len(grpStream.data) < vccCrossFDHdrBytes {
+			return 0, false, nil
+		}
+		isCrossFDGrp = true
 	case compactStreamFOR:
 		if grpStream.dictCount != 0 || len(grpStream.dictDir) != 0 || len(grpStream.dictData) != 0 ||
 			!grpStream.validIntegerFORData() || grpStream.width > 12 {
@@ -588,10 +601,62 @@ func (v *CompactPrimaryStripeView) ExecuteLateMatGroupBy(
 		// 1. Decode group codes[0..chunkRows-1] once (zero hash, zero string decode!).
 		// 2. Run one specialized tight loop per aggregate column (no inner switches,
 		//    no formatBase10/CanonicalIntValue, no per-row dictionaryEntry!).
-		if fullChunk && (isDictGrp || isForGrp) {
+		if fullChunk && (isDictGrp || isForGrp || isCrossFDGrp) {
 			var codes [256]uint32
 			wBits := int(grpStream.width)
-			if isDictGrp {
+			if isCrossFDGrp {
+				refHole := int(binary.LittleEndian.Uint16(grpStream.data[0:]))
+				refDictCount := int(binary.LittleEndian.Uint16(grpStream.data[2:]))
+				excCount := int(binary.LittleEndian.Uint16(grpStream.data[4:]))
+				mapWidth := int(grpStream.data[6])
+				mapLen := refDictCount * mapWidth
+				mapData := grpStream.data[vccCrossFDHdrBytes : vccCrossFDHdrBytes+mapLen]
+				excData := grpStream.data[vccCrossFDHdrBytes+mapLen:]
+				stride := 2 + mapWidth
+				excIdx := 0
+				ref := &sc.vccRefs[refHole]
+				directRef := ref.kind == compactStreamDictionary
+				rw := int(ref.width)
+				rData := ref.data
+				for i := range chunkRows {
+					row := base + i
+					var c uint32
+					if excCount != 0 {
+						if bID, hit := vcc1CrossFDExcSeek(excData, excCount, stride, row, &excIdx); hit {
+							if bID >= grpStream.dictCount {
+								return 0, false, nil
+							}
+							c = uint32(bID)
+							codes[i] = c
+							gs.touchLocal(c, gen).matched++
+							continue
+						}
+					}
+					var aID uint32
+					if directRef {
+						aID = uint32(compactReadBits(rData, row*rw, rw))
+					} else {
+						var ok bool
+						aID, ok = resolveVCC1DictIDAt(&sc.vccRefs, sc.vccRefCount, refHole, row)
+						if !ok {
+							return 0, false, nil
+						}
+					}
+					if int(aID) >= refDictCount {
+						return 0, false, nil
+					}
+					if mapWidth == 1 {
+						c = uint32(mapData[aID])
+					} else {
+						c = uint32(binary.LittleEndian.Uint16(mapData[int(aID)*2:]))
+					}
+					if int(c) >= grpStream.dictCount {
+						return 0, false, nil
+					}
+					codes[i] = c
+					gs.touchLocal(c, gen).matched++
+				}
+			} else if isDictGrp {
 				gData := grpStream.data
 				switch wBits {
 				case 8:
@@ -796,6 +861,12 @@ func (v *CompactPrimaryStripeView) ExecuteLateMatGroupBy(
 					} else {
 						code = uint32(compactReadBits(grpStream.data, row*wBits, wBits))
 					}
+				case isCrossFDGrp:
+					bID, bOK := decodeCrossFDValueIDAt(&grpStream, &sc.vccRefs, sc.vccRefCount, row)
+					if !bOK {
+						return 0, false, nil
+					}
+					code = uint32(bID)
 				case isForGrp:
 					if wBits == 0 {
 						code = 0
@@ -837,7 +908,7 @@ func (v *CompactPrimaryStripeView) ExecuteLateMatGroupBy(
 		code := gs.activeCodes[i]
 		sl := &gs.local[code]
 		switch {
-		case isDictGrp:
+		case isDictGrp, isCrossFDGrp:
 			raw, ok := grpStream.dictionaryEntry(int(code))
 			if !ok {
 				return 0, false, nil
@@ -868,6 +939,9 @@ func (v *CompactPrimaryStripeView) ExecuteLateMatGroupBy(
 }
 
 func aggGroupRow(st *compactStreamView, sp *LeafAggSpec, row int, acc *LeafAggAcc, sc *LateMatScratch) bool {
+	if st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD {
+		return vcc1AggStreamRow(st, sp, row, acc, sc)
+	}
 	if sp.Op == LeafAggSumInt || sp.Op == LeafAggMinInt || sp.Op == LeafAggMaxInt {
 		if st.kind == compactStreamPrefixInt {
 			if first, step, ok := st.barePrefixIntegerArithmetic(); ok {
