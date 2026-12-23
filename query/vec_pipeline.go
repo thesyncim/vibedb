@@ -1,6 +1,10 @@
 package query
 
-import "math"
+import (
+	"math"
+
+	"github.com/thesyncim/vibedb/internal/exprjit"
+)
 
 // VecPipelineBatch supplies one vectorized batch (up to UVecBatchRows = 1,024
 // rows) to VecPipelinePlan.ExecuteBatchesInto. All slices are caller-owned.
@@ -32,14 +36,18 @@ type VecPipelineResult struct {
 // ExecuteBatchesInto calls allocate 0 B/op, 0 allocs/op on warm runs.
 // Not safe for concurrent use; give each goroutine its own instance.
 type VecPipelineScratch struct {
-	vm       UniversalVecVM
-	sel      []uint16
-	selCodes []uint32
-	selVals  []int64
-	agg      *DirectCodeAgg
-	groups   []DirectAggResult
-	topHeap  []VecPipelineTopKRow
-	topOut   []VecPipelineTopKRow
+	vm        UniversalVecVM
+	sel       []uint16
+	selCodes  []uint32
+	selVals   []int64
+	agg       *DirectCodeAgg
+	groups    []DirectAggResult
+	topHeap   []VecPipelineTopKRow
+	topOut    []VecPipelineTopKRow
+	jitIn     exprjit.EvalInput
+	jitOutIdx []uint32
+	jitGSum   []int64
+	jitGCnt   []uint64
 }
 
 func (sc *VecPipelineScratch) ensure(groupHint, topK int) {
@@ -86,6 +94,9 @@ func (p *VecPipelinePlan) ExecuteBatchesInto(batches []VecPipelineBatch, sc *Vec
 	}
 	if sc == nil {
 		sc = &VecPipelineScratch{}
+	}
+	if ok, jres, jerr := p.tryExecuteBatchesJIT(batches, sc); ok {
+		return jres, jerr
 	}
 	groupHint := 0
 	if p.AggOp == VecAggDirectCode {

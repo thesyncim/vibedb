@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/exprjit"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -109,6 +110,8 @@ type VecPipelineOptions struct {
 	AggOnly              bool
 	TopK                 int
 	Order                OrderSpec
+	DisableJIT           bool
+	JITExec              *TieredExprExecutor
 }
 
 // VecPipelineFeatures records which SQL constructs were compiled directly into
@@ -147,6 +150,14 @@ type VecPipelinePlan struct {
 	LEOKey      LEOKey
 	LEOTable    *LEOFeedbackTable
 	MutEpoch    uint64
+
+	JITProg         *exprjit.Program
+	JITCols         [exprjit.MaxCols]int
+	JITNumCols      int
+	JITGroupCol     int
+	JITHasValueExpr bool
+	JITExec         *TieredExprExecutor
+	JITReason       string
 }
 
 // Explain returns a structured multi-line EXPLAIN plan string.
@@ -186,6 +197,21 @@ func (p *VecPipelinePlan) ExplainInto(dst []byte) []byte {
 		dst = strconv.AppendInt(dst, int64(p.PredProg.NumRegs), 10)
 	}
 	dst = p.appendFeatures(dst)
+	if p.JITProg != nil {
+		if exprjit.NativeJITSupported() {
+			dst = append(dst, " exprjit=tier2(sink="...)
+		} else {
+			dst = append(dst, " exprjit=fallback-nojit(sink="...)
+		}
+		dst = append(dst, jitSinkName(p.JITProg.Sink)...)
+		dst = append(dst, ",nodes="...)
+		dst = strconv.AppendInt(dst, int64(len(p.JITProg.Nodes)), 10)
+		dst = append(dst, ')')
+	} else if p.JITReason != "" {
+		dst = append(dst, " exprjit=fallback("...)
+		dst = append(dst, p.JITReason...)
+		dst = append(dst, ')')
+	}
 	dst = append(dst, '\n')
 
 	if p.JoinOp != VecJoinNone {
@@ -337,6 +363,7 @@ func CompileVecPipeline(
 	} else if opts.AggOnly || len(rw.Stmt.GroupBy) == 0 {
 		plan.AggOp = VecAggScalarCountSum
 	}
+	attachVecPipelineJIT(plan, schema, opts)
 	return plan, nil
 }
 
