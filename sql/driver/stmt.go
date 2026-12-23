@@ -50,6 +50,7 @@ type stmt struct {
 	pointProjVals      [8]durable.PointFieldValue
 	vrs1Cache          *stmtVRS1Cache
 	vrs1JoinCache      *stmtVRS1JoinCache
+	complexPlan        *complexRouterPlan
 	primaryRange       *primaryRangeProgram
 	primaryPoint       bool
 	serialPointSafe    bool
@@ -453,6 +454,9 @@ func (s *stmt) QueryContext(
 		return r, err
 	}
 	if r, ok, err := s.tryExecPGFTSCount(ctx, args); ok {
+		return r, err
+	}
+	if r, ok, err := s.tryExecComplexRouterQuery(ctx, args); ok {
 		return r, err
 	}
 	return s.queryRows(ctx, args)

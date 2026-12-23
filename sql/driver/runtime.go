@@ -1219,6 +1219,12 @@ func (p *Prepared) queryInto(
 			}
 			return p.finishFastRows(&op, dst, r, false)
 		}
+		if r, ok, qErr := p.statement.tryExecComplexRouterQuery(ctx, args); ok {
+			if qErr != nil {
+				return p.fail(op.finish(qErr))
+			}
+			return p.finishComplexRouterRows(&op, dst, r)
+		}
 	}
 	rowset, err := p.statement.queryRowsCandidates(ctx, args, primaryPaths, keys, nil)
 	err = op.finish(err)
@@ -1482,6 +1488,27 @@ func materializeVRS1JoinIntoResult(r *vrs1JoinRows, fr *fastQueryResult) (query.
 		}
 	}
 	return query.NewResultCursor(&fr.res)
+}
+
+func (p *Prepared) finishComplexRouterRows(op *preparedCall, dst *Cursor, src sqldriver.Rows) error {
+	fr := fastQueryResultPool.Get().(*fastQueryResult)
+	cr := src.(*complexRouterRows)
+	cur, err := cr.materializeIntoResult(fr)
+	_ = cr.Close()
+	if err != nil {
+		fr.release()
+		return p.fail(op.finish(err))
+	}
+	rowset := p.session.conn.resetRows(p.statement, cur, nil)
+	p.session.conn.open = true
+	if err = op.finish(nil); err != nil {
+		_ = rowset.Close()
+		fr.release()
+		return p.fail(err)
+	}
+	*dst = Cursor{session: p.session, prepared: p, rows: rowset, fastResult: fr}
+	p.session.current = dst
+	return nil
 }
 
 func (p *Prepared) finishFastRows(op *preparedCall, dst *Cursor, src sqldriver.Rows, isVRS1 bool) error {
