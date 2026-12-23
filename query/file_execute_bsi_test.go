@@ -321,3 +321,174 @@ func BenchmarkFileBSIQuery(b *testing.B) {
 		})
 	}
 }
+
+func buildFileBSIVCC1TestTable(t testing.TB, rows int) (*durable.Table, *durable.Snapshot, *durable.SidecarBundle) {
+	t.Helper()
+	dir := t.TempDir()
+	dbPath := dir + "/vcc1q.vjc"
+	vsbPath := dir + "/vcc1q.vsb1"
+	f, err := os.Create(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	tbl, err := durable.Create(f, durable.Options{ResidentBytes: 64 << 20, Backend: durable.BackendPortable, MaxBatchDocuments: 128})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tbl.Close() })
+
+	countries := []string{"AU", "BR", "CA", "DE", "ES", "FR", "GB", "IN", "JP", "NL", "SG", "US"}
+	currencies := []string{"AUD", "BRL", "CAD", "EUR", "EUR", "EUR", "GBP", "INR", "JPY", "EUR", "SGD", "USD"}
+	endpoints := []string{"/api/v1/users", "/api/v1/orders", "/auth/login", "/health/live"}
+	services := []string{"core", "core", "auth", "edge"}
+	rng := rand.New(rand.NewPCG(909, 101))
+	for at := 0; at < rows; at += 128 {
+		end := min(at+128, rows)
+		if err := tbl.Update(func(batch *durable.WriteBatch) error {
+			for i := at; i < end; i++ {
+				ci := rng.IntN(len(countries))
+				ei := rng.IntN(len(endpoints))
+				cur := currencies[ci]
+				if i%250 == 0 {
+					cur = "USD"
+				}
+				price := rng.IntN(100_000) - 5_000
+				doc := fmt.Appendf(nil, `{"id":%d,"country":%q,"currency":%q,"endpoint":%q,"service":%q,"price":%d}`, i, countries[ci], cur, endpoints[ei], services[ei], price)
+				if err := batch.Put(fmt.Appendf(nil, "k-%06d", i), doc); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = snap.Close() })
+	sb, err := durable.BuildSidecarBundle(snap, durable.SidecarBundleOptions{
+		IntCols:   []string{"/price"},
+		DictCols:  []string{"/country", "/endpoint"},
+		FDPairs:   [][2]string{{"/country", "/currency"}, {"/endpoint", "/service"}},
+		MaxCard:   128,
+		MaxExcPct: 5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := durable.SaveSidecarBundle(vsbPath, sb); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := durable.OpenSidecarBundleMmap(vsbPath, snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reloaded.Close() })
+	return tbl, snap, reloaded
+}
+
+func TestFileBSIVCC1FDQueryParityAndZeroAllocs(t *testing.T) {
+	_, snap, sb := buildFileBSIVCC1TestTable(t, 8192)
+	bundle := FileBSIBundleFromSidecar(sb)
+	defer DetachFileBSI(bundle.Identity().StoreID)
+	src := FromFile(snap)
+
+	queries := []struct {
+		name string
+		q    *Query
+	}{
+		{"fd_eq_count_sum", Select(Count(), Sum("price")).Where(Cmp("currency", Eq, "EUR"))},
+		{"pure_fd_compound_range", Select(Count(), Sum("price")).
+			Where(And(Cmp("service", Eq, "core"), Cmp("price", Ge, 1000), Cmp("price", Le, 50000)))},
+		{"fd_compound_range", Select(Count(), Sum("price"), Min("price"), Max("price")).
+			Where(And(Cmp("currency", Eq, "EUR"), Cmp("price", Ge, 1000), Cmp("price", Le, 50000)))},
+		{"fd_groupby_country", Select(Path("country"), Count(), Sum("price")).
+			Where(Cmp("currency", Eq, "EUR")).GroupBy("country").OrderBy("country", Asc)},
+		{"fd_topk_price", Select(Path("price")).
+			Where(Cmp("currency", Eq, "EUR")).OrderBy("price", DescNullsLast).Limit(10)},
+	}
+
+	var eBase, eVCC Exec
+	for _, tc := range queries {
+		DetachFileBSI(bundle.Identity().StoreID)
+		if err := tc.q.RunInto(&eBase, src); err != nil {
+			t.Fatalf("%s base: %v", tc.name, err)
+		}
+		AttachFileBSI(bundle)
+		if err := tc.q.RunInto(&eVCC, src); err != nil {
+			t.Fatalf("%s vcc: %v", tc.name, err)
+		}
+		assertBSIResultsEqual(t, tc.name, &eVCC.Result, &eBase.Result)
+	}
+
+	// Zero-alloc gate warm.
+	AttachFileBSI(bundle)
+	for _, tc := range queries {
+		for range 3 {
+			if err := tc.q.RunInto(&eVCC, src); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if a := testing.AllocsPerRun(50, func() {
+			if err := tc.q.RunInto(&eVCC, src); err != nil {
+				t.Fatal(err)
+			}
+		}); a != 0 {
+			t.Fatalf("%s: got %.2f allocs/run, want 0", tc.name, a)
+		}
+	}
+}
+
+func BenchmarkFileBSIVCC1FD(b *testing.B) {
+	_, snap, sb := buildFileBSIVCC1TestTable(b, 32768)
+	bundle := FileBSIBundleFromSidecar(sb)
+	defer DetachFileBSI(bundle.Identity().StoreID)
+	src := FromFile(snap)
+	q := Select(Count(), Sum("price")).Where(And(Cmp("currency", Eq, "EUR"), Cmp("price", Ge, 1000), Cmp("price", Le, 50000)))
+	qPure := Select(Count(), Sum("price")).Where(And(Cmp("service", Eq, "core"), Cmp("price", Ge, 1000), Cmp("price", Le, 50000)))
+	var e Exec
+
+	b.Run("VCC1_PureFD_SQL_Mmap", func(b *testing.B) {
+		AttachFileBSI(bundle)
+		_ = qPure.RunInto(&e, src)
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := qPure.RunInto(&e, src); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("VCC1_PureFD_Fallback", func(b *testing.B) {
+		DetachFileBSI(bundle.Identity().StoreID)
+		_ = qPure.RunInto(&e, src)
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := qPure.RunInto(&e, src); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("VCC1_FD_SQL_Mmap", func(b *testing.B) {
+		AttachFileBSI(bundle)
+		_ = q.RunInto(&e, src)
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := q.RunInto(&e, src); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("Fallback_SQL", func(b *testing.B) {
+		DetachFileBSI(bundle.Identity().StoreID)
+		_ = q.RunInto(&e, src)
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := q.RunInto(&e, src); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
