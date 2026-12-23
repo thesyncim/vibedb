@@ -3,9 +3,11 @@ package gateway
 import (
 	"context"
 	"errors"
+	"hash/fnv"
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/query"
@@ -190,5 +192,50 @@ func TestDistributedTxHandleCursorRelease(t *testing.T) {
 	defer next.Rollback(ctx)
 	if err := release(); err != nil || !next.IsClean() {
 		t.Fatal("stale release affected another transaction", err)
+	}
+}
+
+func TestDistributedShardGroupIDParityAndZeroAllocs(t *testing.T) {
+	cases := [][2]string{
+		{"", ""},
+		{"orders_dist", "o0"},
+		{"users", "shard-000123"},
+		{"very-long-distribution-name-alpha", "replica-group-99"},
+	}
+	for _, tc := range cases {
+		h := fnv.New64a()
+		_, _ = h.Write([]byte(tc[0]))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(tc[1]))
+		want := h.Sum64()
+		if want == 0 {
+			want = 1
+		}
+		got := DistributedShardGroupID(distribution.DistributionName(tc[0]), distribution.ShardID(tc[1]))
+		if got != want {
+			t.Fatalf("DistributedShardGroupID(%q,%q) = %d, want %d", tc[0], tc[1], got, want)
+		}
+	}
+	dist := distribution.DistributionName("orders_dist")
+	shard := distribution.ShardID("shard-000123")
+	var sink uint64
+	allocs := testing.AllocsPerRun(100, func() {
+		sink ^= DistributedShardGroupID(dist, shard)
+	})
+	if allocs != 0 || sink == 0 {
+		t.Fatalf("DistributedShardGroupID allocs=%.2f sink=%d, want 0", allocs, sink)
+	}
+}
+
+func BenchmarkDistributedShardGroupID(b *testing.B) {
+	dist := distribution.DistributionName("orders_dist")
+	shard := distribution.ShardID("shard-000123")
+	b.ReportAllocs()
+	var sink uint64
+	for b.Loop() {
+		sink += DistributedShardGroupID(dist, shard)
+	}
+	if sink == 0 {
+		b.Fatal("unexpected zero")
 	}
 }
