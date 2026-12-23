@@ -152,3 +152,11 @@ func OpenRegular(path string, max int) (*os.File, int, error) {
 	}
 	return os.NewFile(uintptr(fd), path), int(size), nil
 }
+
+func openRegularImage(path string) (*os.File, int64, error) {
+	fd, size, err := openRegular(path, unix.O_NOFOLLOW)
+	if err != nil {
+		return nil, 0, err
+	}
+	return os.NewFile(uintptr(fd), path), size, nil
+}
