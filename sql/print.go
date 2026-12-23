@@ -94,6 +94,17 @@ func (p *printer) word(s string) {
 
 func (p *printer) raw(s string) { p.dst = append(p.dst, s...) }
 
+func (p *printer) wordInt(n int64) {
+	if l := len(p.dst); l != 0 && p.dst[l-1] != '(' && p.dst[l-1] != ' ' {
+		p.dst = append(p.dst, ' ')
+	}
+	p.dst = strconv.AppendInt(p.dst, n, 10)
+}
+
+func (p *printer) rawInt(n int64) {
+	p.dst = strconv.AppendInt(p.dst, n, 10)
+}
+
 func (p *printer) quoted(quote byte, s string) {
 	p.dst = append(p.dst, quote)
 	for {
@@ -223,7 +234,7 @@ func (p *printer) selectBody(s *SelectStmt) {
 		p.list(len(ext.DistinctOn), func(i int) {
 			key := ext.DistinctOn[i]
 			if column := s.columnOf(key.Path, key); column > 0 {
-				p.word(strconv.Itoa(column))
+				p.wordInt(int64(column))
 			} else {
 				p.key(key.Path, key)
 			}
@@ -419,7 +430,7 @@ func (p *printer) derivedValues(ref *TableRef) {
 	rows := set.Root.Values.Rows
 	if first, last, step, ok := numberSeries(rows); ok {
 		p.word("generate_series(")
-		p.list(3, func(i int) { p.word(strconv.FormatInt([...]int64{first, last, step}[i], 10)) })
+		p.list(3, func(i int) { p.wordInt([...]int64{first, last, step}[i]) })
 		p.raw(")")
 	} else if len(rows) != 0 {
 		p.word("(")
@@ -481,7 +492,7 @@ func (p *printer) relationName(ref *TableRef) {
 	}
 	for _, schema := range [...]string{"pg_catalog.", "information_schema.", "pg_temp."} {
 		if name, ok := strings.CutPrefix(ref.Name, schema); ok {
-			if !ref.HasAlias && strings.EqualFold(name, ref.Alias) {
+			if !ref.HasAlias && equalFoldASCII(name, ref.Alias) {
 				name = ref.Alias // the range keeps the authored case
 			}
 			p.word(schema)
@@ -511,7 +522,7 @@ func (p *printer) groupBy(s *SelectStmt, scalars []*ScalarExpr) {
 			scalar = scalars[i-paths]
 		}
 		if column := s.columnOf(path, scalar); column > 0 {
-			p.word(strconv.Itoa(column))
+			p.wordInt(int64(column))
 			return
 		}
 		p.key(path, scalar)
@@ -543,7 +554,7 @@ func (p *printer) orderBy(s *SelectStmt, distinctOn []*ScalarExpr) {
 		case term.Output > len(s.Columns):
 			p.fail("an ORDER BY position outside the SELECT list")
 		case term.Output != 0 && !wildcard:
-			p.word(strconv.Itoa(term.Output))
+			p.wordInt(int64(term.Output))
 		case term.Output != 0:
 			// The width of a wildcard is unknown, so only a name can say it.
 			p.ident(s.Columns[term.Output-1].Alias)
@@ -652,14 +663,24 @@ func (p *printer) setExpr(e *SetExpr, tail *SetTail) {
 	switch e.Kind {
 	case SetSelectExpr:
 		// The leaf's WITH stays visible to the operands after it.
-		savedScope, savedBase := p.scope, p.base
-		p.scope = &printScope{stmt: e.Select, outer: savedScope.outer, spec: savedScope.spec}
+		savedScope, savedBase, savedTop := p.scope, p.base, p.scopeTop
+		if p.scopeTop < len(p.scopes) {
+			sc := &p.scopes[p.scopeTop]
+			*sc = printScope{stmt: e.Select, outer: savedScope.outer, spec: savedScope.spec}
+			p.scope = sc
+			p.scopeTop++
+		} else {
+			p.scope = &printScope{stmt: e.Select, outer: savedScope.outer, spec: savedScope.spec}
+		}
 		if e.Select.ParamBase != p.params-p.base {
 			p.fail("placeholders are not in source order")
 		}
 		p.base = p.params
 		p.selectBody(e.Select)
-		p.scope, p.base = savedScope, savedBase
+		if p.scopeTop > savedTop {
+			p.scopes[savedTop] = printScope{}
+		}
+		p.scope, p.base, p.scopeTop = savedScope, savedBase, savedTop
 	case SetValuesExpr:
 		p.word("VALUES")
 		rows := e.Values.Rows
@@ -718,7 +739,7 @@ func (p *printer) setExpr(e *SetExpr, tail *SetTail) {
 			if term.Name != "" {
 				p.ident(term.Name)
 			} else {
-				p.word(strconv.Itoa(term.Output))
+				p.wordInt(int64(term.Output))
 			}
 			p.direction(term.Desc, term.Nulls)
 		})
@@ -834,14 +855,14 @@ func (p *printer) path(path *PathExpr) {
 		case i == len(segments)-1 && textStep(path):
 			p.word("->>")
 			if segment.IsIndex {
-				p.word(strconv.Itoa(segment.Index))
+				p.wordInt(int64(segment.Index))
 			} else {
 				p.word("")
 				p.quoted('\'', segment.Key)
 			}
 		case segment.IsIndex:
 			p.raw("[")
-			p.raw(strconv.Itoa(segment.Index))
+			p.rawInt(int64(segment.Index))
 			p.raw("]")
 		case segment.named() && !(path.JSONStep && i == len(segments)-1):
 			p.raw(".")
