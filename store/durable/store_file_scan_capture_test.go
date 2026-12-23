@@ -1,0 +1,105 @@
+package durable
+
+import (
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
+)
+
+func TestPrimaryCurrentScanOverlayCaptureCleanAndDirty(t *testing.T) {
+	overlay := newPrimaryUnifiedOverlay(1<<20, 16, 4<<20, 4096, 4096)
+	if overlay == nil {
+		t.Fatal("nil overlay")
+	}
+	overlay.directoryReady.Store(true)
+
+	// Clean overlay (bucketCount == 0) must not allocate or touch the 16 KiB directory.
+	got, err := capturePrimaryCurrentScanOverlay(nil, overlay, 1, 2)
+	if err != nil {
+		t.Fatalf("clean capture error: %v", err)
+	}
+	if got != nil {
+		t.Fatalf("clean capture returned non-nil capture")
+	}
+	if got.head(storeio.BucketID(7)) != 0 {
+		t.Fatalf("nil capture head != 0")
+	}
+
+	// Populate two dirty slots directly and verify capture, lookup, and clearDirty reuse.
+	const (
+		bucketA = storeio.BucketID(11)
+		bucketB = storeio.BucketID(29)
+	)
+	mask := uint32(primaryUnifiedOverlayBucketTable - 1)
+	slotA := primaryUnifiedOverlayBucketHash(bucketA) & mask
+	slotB := primaryUnifiedOverlayBucketHash(bucketB) & mask
+	if slotB == slotA {
+		slotB = (slotB + 1) & mask
+	}
+	overlay.records[0] = primaryUnifiedOverlayRecord{generation: 2, bucket: uint32(bucketA)}
+	overlay.records[1] = primaryUnifiedOverlayRecord{generation: 2, bucket: uint32(bucketB)}
+	overlay.buckets[slotA].head.Store(1)
+	overlay.buckets[slotB].head.Store(2)
+	overlay.bucketCount.Store(2)
+
+	got, err = capturePrimaryCurrentScanOverlay(got, overlay, 1, 2)
+	if err != nil {
+		t.Fatalf("dirty capture error: %v", err)
+	}
+	if got == nil || !got.dirty {
+		t.Fatalf("dirty capture did not mark dirty")
+	}
+	if h := got.head(bucketA); h != 1 {
+		t.Fatalf("bucketA head = %d, want 1", h)
+	}
+	if h := got.head(bucketB); h != 2 {
+		t.Fatalf("bucketB head = %d, want 2", h)
+	}
+	if h := got.head(storeio.BucketID(999)); h != 0 {
+		t.Fatalf("missing bucket head = %d, want 0", h)
+	}
+
+	// Clearing via a clean overlay transition must wipe only dirty slots and leave no stale heads.
+	overlay.buckets[slotA].head.Store(0)
+	overlay.buckets[slotB].head.Store(0)
+	overlay.bucketCount.Store(0)
+	got, err = capturePrimaryCurrentScanOverlay(got, overlay, 1, 2)
+	if err != nil {
+		t.Fatalf("post-clean capture error: %v", err)
+	}
+	if got.dirty {
+		t.Fatalf("post-clean capture still marked dirty")
+	}
+	if got.bucket[slotA] != 0 || got.bucket[slotB] != 0 {
+		t.Fatalf("stale slots remain: A=%d B=%d", got.bucket[slotA], got.bucket[slotB])
+	}
+	for w, m := range got.dirtyMask {
+		if m != 0 {
+			t.Fatalf("dirtyMask[%d] = %#x, want 0", w, m)
+		}
+	}
+	releasePrimaryCurrentScanOverlayCapture(got)
+
+	allocs := testing.AllocsPerRun(200, func() {
+		c, cErr := capturePrimaryCurrentScanOverlay(nil, overlay, 1, 2)
+		if cErr != nil || c != nil {
+			t.Fatalf("warm clean capture failed: %v %v", c, cErr)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("warm clean capture allocs = %.2f, want 0", allocs)
+	}
+}
+
+func BenchmarkPrimaryCurrentScanOverlayCaptureClean(b *testing.B) {
+	overlay := newPrimaryUnifiedOverlay(1<<20, 16, 4<<20, 4096, 4096)
+	overlay.directoryReady.Store(true)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		got, err := capturePrimaryCurrentScanOverlay(nil, overlay, 1, 2)
+		if err != nil || got != nil {
+			b.Fatal(err)
+		}
+	}
+}
