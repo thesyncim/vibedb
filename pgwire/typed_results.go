@@ -19,9 +19,16 @@ const (
 )
 
 func parseBoolGUC(v string) bool {
-	switch strings.ToLower(strings.TrimSpace(strings.Trim(v, "'\""))) {
-	case "on", "true", "1", "yes":
-		return true
+	s := strings.TrimSpace(strings.Trim(v, "'\""))
+	switch len(s) {
+	case 1:
+		return s[0] == '1'
+	case 2:
+		return eqFoldASCIIUpper(s, "ON")
+	case 3:
+		return eqFoldASCIIUpper(s, "YES")
+	case 4:
+		return eqFoldASCIIUpper(s, "TRUE")
 	default:
 		return false
 	}
@@ -34,29 +41,45 @@ func nativeColumnTypeForColumn(col sqldriver.ColumnInfo) (columnType, bool) {
 	case sqlast.TimestampTypeWithTZ:
 		return typeTimestamptz, true
 	}
-	switch strings.ToUpper(col.SQLType) {
-	case "DATE":
-		return typeDate, true
-	case "TIME":
-		return typeTime, true
-	case "TIMETZ":
-		return typeTimetz, true
-	case "INTERVAL":
-		return typeInterval, true
-	case "UUID":
-		return typeUUID, true
-	case "BYTEA":
-		return typeBytea, true
-	case "NUMERIC":
-		return typeNumeric, true
-	case "SMALLINT":
-		return typeInt2, true
-	case "INTEGER":
-		return typeInt4, true
-	case "BIGINT":
-		return typeInt8, true
-	case "JSONB":
-		return typeJSONB, true
+	t := col.SQLType
+	switch len(t) {
+	case 4:
+		switch {
+		case eqFoldASCIIUpper(t, "DATE"):
+			return typeDate, true
+		case eqFoldASCIIUpper(t, "TIME"):
+			return typeTime, true
+		case eqFoldASCIIUpper(t, "UUID"):
+			return typeUUID, true
+		}
+	case 5:
+		switch {
+		case eqFoldASCIIUpper(t, "BYTEA"):
+			return typeBytea, true
+		case eqFoldASCIIUpper(t, "JSONB"):
+			return typeJSONB, true
+		}
+	case 6:
+		switch {
+		case eqFoldASCIIUpper(t, "TIMETZ"):
+			return typeTimetz, true
+		case eqFoldASCIIUpper(t, "BIGINT"):
+			return typeInt8, true
+		}
+	case 7:
+		switch {
+		case eqFoldASCIIUpper(t, "NUMERIC"):
+			return typeNumeric, true
+		case eqFoldASCIIUpper(t, "INTEGER"):
+			return typeInt4, true
+		}
+	case 8:
+		switch {
+		case eqFoldASCIIUpper(t, "INTERVAL"):
+			return typeInterval, true
+		case eqFoldASCIIUpper(t, "SMALLINT"):
+			return typeInt2, true
+		}
 	}
 	return nativeColumnTypeForJSONType(col.Types)
 }
@@ -521,33 +544,47 @@ func inferredColumnParamOID(col sqldriver.ColumnInfo, allowJSON bool) int32 {
 	case sqlast.TimestampTypeWithTZ:
 		return oidTimestamptz
 	}
-	switch strings.ToUpper(col.SQLType) {
-	case "JSONB":
-		if allowJSON {
-			return oidJSONB
+	t := col.SQLType
+	switch len(t) {
+	case 4:
+		switch {
+		case eqFoldASCIIUpper(t, "JSON"):
+			if allowJSON {
+				return oidJSON
+			}
+			return 0
+		case eqFoldASCIIUpper(t, "UUID"):
+			return oidUUID
+		case eqFoldASCIIUpper(t, "DATE"):
+			return oidDate
+		case eqFoldASCIIUpper(t, "TIME"):
+			return oidTime
 		}
-		return 0
-	case "JSON":
-		if allowJSON {
-			return oidJSON
+	case 5:
+		switch {
+		case eqFoldASCIIUpper(t, "JSONB"):
+			if allowJSON {
+				return oidJSONB
+			}
+			return 0
+		case eqFoldASCIIUpper(t, "BYTEA"):
+			return oidBytea
 		}
-		return 0
-	case "UUID":
-		return oidUUID
-	case "BYTEA":
-		return oidBytea
-	case "DATE":
-		return oidDate
-	case "TIME":
-		return oidTime
-	case "NUMERIC":
-		return oidNumeric
-	case "SMALLINT":
-		return oidInt2
-	case "INTEGER":
-		return oidInt4
-	case "BIGINT":
-		return oidInt8
+	case 6:
+		if eqFoldASCIIUpper(t, "BIGINT") {
+			return oidInt8
+		}
+	case 7:
+		switch {
+		case eqFoldASCIIUpper(t, "NUMERIC"):
+			return oidNumeric
+		case eqFoldASCIIUpper(t, "INTEGER"):
+			return oidInt4
+		}
+	case 8:
+		if eqFoldASCIIUpper(t, "SMALLINT") {
+			return oidInt2
+		}
 	}
 	if col.Types&^sqlast.TypeNull == sqlast.TypeBool {
 		return oidBool
@@ -562,27 +599,88 @@ func inferredColumnParamOID(col sqldriver.ColumnInfo, allowJSON bool) int32 {
 	return 0
 }
 
+var virtualCatalogShortNames = func() map[string]string {
+	const prefix = "pg_catalog."
+	m := make(map[string]string, len(virtualCatalogColumnTypes))
+	for k := range virtualCatalogColumnTypes {
+		if strings.HasPrefix(k, prefix) {
+			m[k[len(prefix):]] = k
+		}
+	}
+	return m
+}()
+
 func canonicalVirtualCatalogName(name string) (string, bool) {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	if lower == "" {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
 		return "", false
 	}
+	if !hasASCIIUpper(trimmed) {
+		if strings.HasPrefix(trimmed, "pg_catalog.") || strings.HasPrefix(trimmed, "information_schema.") {
+			if _, ok := virtualCatalogColumnTypes[trimmed]; ok {
+				return trimmed, true
+			}
+			return "", false
+		}
+		canon, ok := virtualCatalogShortNames[trimmed]
+		return canon, ok
+	}
+	var stack [64]byte
+	if len(trimmed) <= len(stack) {
+		for i := 0; i < len(trimmed); i++ {
+			c := trimmed[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			stack[i] = c
+		}
+		low := string(stack[:len(trimmed)])
+		if hasPrefixFoldASCIIUpper(trimmed, "PG_CATALOG.") || hasPrefixFoldASCIIUpper(trimmed, "INFORMATION_SCHEMA.") {
+			if _, ok := virtualCatalogColumnTypes[low]; ok {
+				for k := range virtualCatalogColumnTypes {
+					if k == low {
+						return k, true
+					}
+				}
+			}
+			return "", false
+		}
+		canon, ok := virtualCatalogShortNames[low]
+		return canon, ok
+	}
+	lower := strings.ToLower(trimmed)
 	if strings.HasPrefix(lower, "pg_catalog.") || strings.HasPrefix(lower, "information_schema.") {
 		if _, ok := virtualCatalogColumnTypes[lower]; ok {
 			return lower, true
 		}
 		return "", false
 	}
-	if _, ok := virtualCatalogColumnTypes["pg_catalog."+lower]; ok {
-		return "pg_catalog." + lower, true
-	}
-	return "", false
+	canon, ok := virtualCatalogShortNames[lower]
+	return canon, ok
 }
 
 func virtualCatalogColumnType(table, col string) (columnType, bool) {
 	cols, ok := virtualCatalogColumnTypes[table]
 	if !ok {
 		return columnType{}, false
+	}
+	if ct, ok := cols[col]; ok {
+		return ct, true
+	}
+	if !hasASCIIUpper(col) {
+		return columnType{}, false
+	}
+	var stack [64]byte
+	if len(col) <= len(stack) {
+		for i := 0; i < len(col); i++ {
+			c := col[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			stack[i] = c
+		}
+		ct, ok := cols[string(stack[:len(col)])]
+		return ct, ok
 	}
 	ct, ok := cols[strings.ToLower(col)]
 	return ct, ok
