@@ -601,17 +601,17 @@ func readVTRGM(r io.Reader, expectedSize int64, strictVerify bool) (*TrigramInde
 		}
 	}
 
-	// Build docToSlot map for live docs and verify no duplicate live DocIDs.
-	docToSlot := make(map[uint64]uint32, liveCount)
+	// Build docToSlot table for live docs and verify no duplicate live DocIDs.
+	docToSlot := newU64Map(int(liveCount))
 	for s := uint32(0); s < slotCount; s++ {
 		if deletedCount > 0 && (deleted[s>>6]>>(s&63))&1 != 0 {
 			continue
 		}
 		id := slotToDoc[s]
-		if _, dup := docToSlot[id]; dup {
+		if _, dup := docToSlot.get(id); dup {
 			return nil, fmt.Errorf("%w: duplicate live docID %d", ErrCorruptFile, id)
 		}
-		docToSlot[id] = s
+		docToSlot.set(id, s)
 	}
 
 	// Section 3: slotTrgmLen.
@@ -633,7 +633,7 @@ func readVTRGM(r io.Reader, expectedSize int64, strictVerify bool) (*TrigramInde
 	// Section 4: dictionary + block directory.
 	blockArena := make([]bp128Block, blockCount)
 	postings := make([]postingList, dictCount)
-	dict := make(map[uint32]uint32, dictCount)
+	dict := newU32Map(int(dictCount))
 
 	type tailRange struct {
 		start uint64
@@ -740,7 +740,7 @@ func readVTRGM(r io.Reader, expectedSize int64, strictVerify bool) (*TrigramInde
 			tailCursor += uint64(tl)
 		}
 
-		dict[key] = i
+		dict.set(key, i)
 		postings[i] = postingList{
 			trigram:   key,
 			totalDocs: totalDocs,

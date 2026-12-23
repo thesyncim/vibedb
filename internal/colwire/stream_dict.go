@@ -27,6 +27,11 @@ const (
 	structuralWireMagic       = "CSW1"
 	structuralWireVersion     = 1
 	structuralWireHeaderBytes = 12 // magic(4)+ver(2)+kind(1)+flags(1)+rows(4)
+
+	// CSW1 sub-kind IDs for ALP1 float64 and exact JSON decimal columns.
+	// Kept disjoint from storeio.StructuralKind (0..4).
+	CSWKindALPFloat64 uint8 = 16
+	CSWKindALPDecimal uint8 = 17
 )
 
 var (
@@ -45,7 +50,11 @@ var (
 type StreamDictScratch struct {
 	ids       []uint32
 	structSc  storeio.StructuralScratch
+	structCol storeio.StructuralColumn
 	structBuf []byte
+	alpSc     storeio.ALPScratch
+	alpView   storeio.ALPView
+	alpSpans  []storeio.ColumnSpan
 	rowBuf    []byte
 	rows      [][]byte
 }
@@ -473,23 +482,169 @@ func DecodeStructuralWireInto(dstBytes []byte, dstRows [][]byte, frame []byte, s
 		return dstBytes, dstRows, storeio.StructuralRaw, ErrStreamDictCorrupt
 	}
 	hdrKind := storeio.StructuralKind(frame[6])
+	if uint8(hdrKind) >= CSWKindALPFloat64 {
+		return dstBytes, dstRows, storeio.StructuralRaw, ErrStreamDictCorrupt
+	}
 	hdrRows := int(binary.LittleEndian.Uint32(frame[8:12]))
-	col, err := storeio.DecodeStructuralColumn(frame[structuralWireHeaderBytes:payloadLen])
-	if err != nil {
+	var localCol storeio.StructuralColumn
+	col := &localCol
+	var stSc *storeio.StructuralScratch
+	if sc != nil {
+		col = &sc.structCol
+		stSc = &sc.structSc
+	}
+	if err := storeio.DecodeStructuralColumnInto(col, frame[structuralWireHeaderBytes:payloadLen]); err != nil {
 		return dstBytes, dstRows, storeio.StructuralRaw, ErrStreamDictCorrupt
 	}
 	if col.Kind() != hdrKind || col.Len() != hdrRows {
 		return dstBytes, dstRows, storeio.StructuralRaw, ErrStreamDictCorrupt
 	}
-	var stSc *storeio.StructuralScratch
-	if sc != nil {
-		stSc = &sc.structSc
-	}
-	dstBytes, dstRows, err = col.DecodeAllInto(dstBytes[:0], dstRows[:0], stSc)
+	dstBytes, dstRows, err := col.DecodeAllInto(dstBytes[:0], dstRows[:0], stSc)
 	if err != nil {
 		return dstBytes, dstRows, storeio.StructuralRaw, ErrStreamDictCorrupt
 	}
 	return dstBytes, dstRows, col.Kind(), nil
+}
+
+// --- ALP1 Wire Column Framing inside CSW1 (zero-alloc float64 & exact decimal) ---
+
+// EncodeALPFloat64WireInto encodes vals using storeio ALP1 (float64) inside a
+// CRC32C-checked CSW1 frame (kind = CSWKindALPFloat64). Zero heap allocations
+// occur once dst and sc are warm.
+func EncodeALPFloat64WireInto(dst []byte, vals []float64, sc *StreamDictScratch) ([]byte, storeio.ALPMode) {
+	if sc == nil {
+		sc = &StreamDictScratch{}
+	}
+	sc.structBuf, _ = storeio.EncodeALPFloat64Into(sc.structBuf[:0], vals, false, &sc.alpSc)
+	var mode storeio.ALPMode
+	if len(sc.structBuf) >= 6 {
+		mode = storeio.ALPMode(sc.structBuf[5])
+	}
+	return appendCSW1Frame(dst, CSWKindALPFloat64, len(vals), sc.structBuf), mode
+}
+
+// EncodeALPDecimalWireInto encodes exact JSON decimal string spellings using
+// storeio ALP1 (decimal) inside a CRC32C-checked CSW1 frame
+// (kind = CSWKindALPDecimal). Zero heap allocations occur once dst and sc are warm.
+func EncodeALPDecimalWireInto(dst []byte, rows [][]byte, sc *StreamDictScratch) ([]byte, storeio.ALPMode) {
+	if sc == nil {
+		sc = &StreamDictScratch{}
+	}
+	sc.structBuf, _ = storeio.EncodeALPDecimalStringsInto(sc.structBuf[:0], rows, false, &sc.alpSc)
+	var mode storeio.ALPMode
+	if len(sc.structBuf) >= 6 {
+		mode = storeio.ALPMode(sc.structBuf[5])
+	}
+	return appendCSW1Frame(dst, CSWKindALPDecimal, len(rows), sc.structBuf), mode
+}
+
+func appendCSW1Frame(dst []byte, kind uint8, rows int, payload []byte) []byte {
+	start := len(dst)
+	var hdr [structuralWireHeaderBytes]byte
+	copy(hdr[:4], structuralWireMagic)
+	binary.LittleEndian.PutUint16(hdr[4:6], structuralWireVersion)
+	hdr[6] = kind
+	hdr[7] = 0
+	binary.LittleEndian.PutUint32(hdr[8:12], uint32(rows))
+	dst = append(dst, hdr[:]...)
+	dst = append(dst, payload...)
+	crc := storeio.PageChecksum(dst[start:])
+	var crcBuf [streamDictCRCBytes]byte
+	binary.LittleEndian.PutUint32(crcBuf[:], crc)
+	return append(dst, crcBuf[:]...)
+}
+
+// OpenALPWire validates CRC32C, CSW1 framing, and the inner ALP1 block,
+// populating dst for zero-alloc decoding or direct compressed range pushdown
+// (CountALPFloat64Range / FilterALPFloat64RangeInto / FilterALPDecimalRangeInto).
+func OpenALPWire(frame []byte, dst *storeio.ALPView) (uint8, error) {
+	if dst == nil || len(frame) < structuralWireHeaderBytes+streamDictCRCBytes {
+		return 0, ErrStreamDictCorrupt
+	}
+	payloadLen := len(frame) - streamDictCRCBytes
+	wantCRC := binary.LittleEndian.Uint32(frame[payloadLen:])
+	if storeio.PageChecksum(frame[:payloadLen]) != wantCRC {
+		return 0, ErrStreamDictCorrupt
+	}
+	if string(frame[:4]) != structuralWireMagic ||
+		binary.LittleEndian.Uint16(frame[4:6]) != structuralWireVersion ||
+		frame[7] != 0 {
+		return 0, ErrStreamDictCorrupt
+	}
+	kind := frame[6]
+	if kind != CSWKindALPFloat64 && kind != CSWKindALPDecimal {
+		return 0, ErrStreamDictCorrupt
+	}
+	hdrRows := int(binary.LittleEndian.Uint32(frame[8:12]))
+	rest, err := storeio.OpenALP(frame[structuralWireHeaderBytes:payloadLen], dst)
+	if err != nil || len(rest) != 0 || dst.Rows() != hdrRows {
+		return 0, ErrStreamDictCorrupt
+	}
+	if kind == CSWKindALPFloat64 && dst.Mode() >= storeio.ALPModeDecimalRaw {
+		return 0, ErrStreamDictCorrupt
+	}
+	if kind == CSWKindALPDecimal && dst.Mode() < storeio.ALPModeDecimalRaw {
+		return 0, ErrStreamDictCorrupt
+	}
+	return kind, nil
+}
+
+// DecodeALPFloat64WireInto validates a CSW1+ALP1 float64 wire frame and
+// decodes all values bit-for-bit into dst (0 allocs warm).
+func DecodeALPFloat64WireInto(dst []float64, frame []byte, sc *StreamDictScratch) ([]float64, storeio.ALPMode, error) {
+	var localView storeio.ALPView
+	var localSc storeio.ALPScratch
+	v := &localView
+	asc := &localSc
+	if sc != nil {
+		v = &sc.alpView
+		asc = &sc.alpSc
+	}
+	kind, err := OpenALPWire(frame, v)
+	if err != nil || kind != CSWKindALPFloat64 {
+		return dst[:0], 0, ErrStreamDictCorrupt
+	}
+	out, err := v.DecodeALPFloat64Into(dst[:0], asc)
+	if err != nil {
+		return dst[:0], 0, ErrStreamDictCorrupt
+	}
+	return out, v.Mode(), nil
+}
+
+// DecodeALPDecimalWireInto validates a CSW1+ALP1 exact decimal wire frame and
+// decodes byte-for-byte JSON decimal spellings into dstBytes/dstRows (0 allocs warm).
+func DecodeALPDecimalWireInto(dstBytes []byte, dstRows [][]byte, frame []byte, sc *StreamDictScratch) ([]byte, [][]byte, storeio.ALPMode, error) {
+	var localView storeio.ALPView
+	var localSc storeio.ALPScratch
+	var localSpans []storeio.ColumnSpan
+	v := &localView
+	asc := &localSc
+	spans := localSpans
+	if sc != nil {
+		v = &sc.alpView
+		asc = &sc.alpSc
+		spans = sc.alpSpans[:0]
+	}
+	kind, err := OpenALPWire(frame, v)
+	if err != nil || kind != CSWKindALPDecimal {
+		return dstBytes[:0], dstRows[:0], 0, ErrStreamDictCorrupt
+	}
+	dstBytes, spans, err = v.DecodeAllALPDecimalStringsInto(dstBytes[:0], spans, asc)
+	if sc != nil {
+		sc.alpSpans = spans
+	}
+	if err != nil {
+		return dstBytes[:0], dstRows[:0], 0, ErrStreamDictCorrupt
+	}
+	if cap(dstRows) < len(spans) {
+		dstRows = make([][]byte, len(spans))
+	} else {
+		dstRows = dstRows[:len(spans)]
+	}
+	for i, sp := range spans {
+		dstRows[i] = dstBytes[sp.Start:sp.End:sp.End]
+	}
+	return dstBytes, dstRows, v.Mode(), nil
 }
 
 // --- Tight bit packing (LSB-first uint64 accumulator, zero allocs) ---

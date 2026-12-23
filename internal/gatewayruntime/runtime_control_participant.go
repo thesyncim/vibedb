@@ -50,9 +50,7 @@ func (runtime *Runtime) openCatalogDrainService(manifest gatewayReplicaControlMa
 			nodes = appendBootstrapControlNodes(nodes, cut)
 		}
 	}
-	runtime.controlRosterMu.Lock()
-	runtime.controlRoster = roster
-	runtime.controlRosterMu.Unlock()
+	runtime.setControlRoster(roster)
 	authorizer, err := servicetls.NewNodeAuthorizer(nodes)
 	if err != nil {
 		return fmt.Errorf("open gateway control authorizer: %w", err)
@@ -93,10 +91,7 @@ func (runtime *Runtime) openCatalogDrainService(manifest gatewayReplicaControlMa
 		gateway.ClusterCatalogDrainControlOptions{Holder: runtime.holder,
 			Catalog: gatewayCatalogDigestVerifier{catalog: catalog}, Member: manifest.Local.Member,
 			Authorize: func(identity rafttransport.PeerIdentity, _ gateway.ClusterCatalogDrainRequest) bool {
-				runtime.controlRosterMu.RLock()
-				_, found := runtime.controlRoster[identity.Node]
-				runtime.controlRosterMu.RUnlock()
-				return found && runtime.config.Authorization.Check(
+				return runtime.hasControlRosterNode(identity.Node) && runtime.config.Authorization.Check(
 					identity.Node, serviceauthz.CapabilityTopology,
 				) == serviceauthz.DecisionAllow
 			},
@@ -104,9 +99,7 @@ func (runtime *Runtime) openCatalogDrainService(manifest gatewayReplicaControlMa
 				if identity.Node == (rafttransport.NodeID{}) {
 					return false
 				}
-				runtime.controlRosterMu.RLock()
-				incarnations, found := runtime.controlRoster[identity.Node]
-				runtime.controlRosterMu.RUnlock()
+				incarnations, found := runtime.controlRosterIncarnations(identity.Node)
 				if !found || runtime.config.Authorization.Check(
 					identity.Node, serviceauthz.CapabilityTopology,
 				) != serviceauthz.DecisionAllow {

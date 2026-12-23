@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -32,7 +33,7 @@ func (authority *ServingAuthority) Grant(group raftmember.GroupKey, member uint6
 	if authority == nil || member == 0 {
 		return ServingGrant{}, ErrActivation
 	}
-	replicas, found := authority.replicas[group]
+	replicas, found := authority.lookupReplicas(group)
 	if !found || member > uint64(len(replicas)) {
 		return ServingGrant{}, ErrActivation
 	}
@@ -40,7 +41,8 @@ func (authority *ServingAuthority) Grant(group raftmember.GroupKey, member uint6
 	grant := ServingGrant{operation: authority.operation, catalog: authority.catalog,
 		group: group, member: replica.Member, node: replica.Node, store: replica.Store,
 		nodeIncarnation: replica.NodeIncarnation}
-	raw, err := AppendServingGrant(nil, grant)
+	var buf [ServingGrantBytes]byte
+	raw, err := AppendServingGrant(buf[:0], grant)
 	if err != nil {
 		return ServingGrant{}, err
 	}
@@ -85,7 +87,8 @@ func (grant ServingGrant) ForObservedIncarnation(incarnation uint64) (ServingGra
 		return ServingGrant{}, ErrActivation
 	}
 	grant.nodeIncarnation = incarnation
-	raw, err := AppendServingGrant(nil, grant)
+	var buf [ServingGrantBytes]byte
+	raw, err := AppendServingGrant(buf[:0], grant)
 	if err != nil {
 		return ServingGrant{}, err
 	}
@@ -101,8 +104,9 @@ func AppendServingGrant(dst []byte, grant ServingGrant) ([]byte, error) {
 		return dst, ErrActivation
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, ServingGrantBytes)...)
+	dst = slices.Grow(dst, ServingGrantBytes)[:start+ServingGrantBytes]
 	raw := dst[start:]
+	clear(raw)
 	copy(raw[:8], servingGrantMagic[:])
 	copy(raw[8:40], grant.operation[:])
 	copy(raw[40:72], grant.catalog[:])
@@ -129,7 +133,8 @@ func OpenServingGrant(raw []byte) (ServingGrant, error) {
 	copy(grant.node[:], raw[152:168])
 	copy(grant.store[:], raw[168:184])
 	copy(grant.digest[:], raw[192:])
-	canonical, err := AppendServingGrant(nil, grant)
+	var buf [ServingGrantBytes]byte
+	canonical, err := AppendServingGrant(buf[:0], grant)
 	if err != nil || !bytes.Equal(canonical, raw) {
 		return ServingGrant{}, ErrActivation
 	}

@@ -72,6 +72,51 @@ type peerSeen struct {
 	reported []uint64
 }
 
+const maxFlatPeerEntries = 32
+
+type peerEntry struct {
+	node rafttransport.NodeID
+	seen *peerSeen
+}
+
+// peerTable is an immutable copy-on-write snapshot of known peers. Small
+// clusters (<= 32 peers) use a flat slice to skip map hashing on every frame;
+// larger clusters fall back to byNode.
+type peerTable struct {
+	flat   []peerEntry
+	byNode map[rafttransport.NodeID]*peerSeen
+}
+
+func (t *peerTable) lookup(node rafttransport.NodeID) *peerSeen {
+	if t == nil {
+		return nil
+	}
+	if t.byNode != nil {
+		return t.byNode[node]
+	}
+	for i := range t.flat {
+		if t.flat[i].node == node {
+			return t.flat[i].seen
+		}
+	}
+	return nil
+}
+
+func buildPeerTable(entries []peerEntry) *peerTable {
+	t := &peerTable{}
+	if len(entries) <= maxFlatPeerEntries {
+		t.flat = entries
+		return t
+	}
+	m := make(map[rafttransport.NodeID]*peerSeen, len(entries))
+	for i := range entries {
+		m[entries[i].node] = entries[i].seen
+	}
+	t.flat = entries
+	t.byNode = m
+	return t
+}
+
 // peerLiveness is one node's view of its peers' liveness. Every inbound frame
 // from a peer refreshes it; a peer that has sent nothing for longer than the
 // lapse bound, or whose stream disconnects, has lapsed, and the groups it
@@ -99,7 +144,7 @@ type peerLiveness struct {
 	now atomic.Int64
 	// peers is copy-on-write: readers load it without a lock, and the rare
 	// first frame from an unknown node replaces it under addMu.
-	peers atomic.Pointer[map[rafttransport.NodeID]*peerSeen]
+	peers atomic.Pointer[peerTable]
 	addMu sync.Mutex
 	sinks []nodeWakeSink
 }
@@ -117,33 +162,37 @@ func newPeerLiveness(
 	liveness := &peerLiveness{
 		local: local, pingAfter: pingAfter, lapse: lapse, epoch: time.Now(), sinks: sinks,
 	}
-	initial := make(map[rafttransport.NodeID]*peerSeen, len(peers))
+	entries := make([]peerEntry, 0, len(peers))
 	for _, node := range peers {
 		if node != local {
-			initial[node] = liveness.newPeerSeen()
+			entries = append(entries, peerEntry{node: node, seen: liveness.newPeerSeen()})
 		}
 	}
-	liveness.peers.Store(&initial)
+	liveness.peers.Store(buildPeerTable(entries))
 	return liveness
 }
 
 func (liveness *peerLiveness) seen(node rafttransport.NodeID) *peerSeen {
-	if peer := (*liveness.peers.Load())[node]; peer != nil {
+	if peer := liveness.peers.Load().lookup(node); peer != nil {
 		return peer
 	}
 	liveness.addMu.Lock()
 	defer liveness.addMu.Unlock()
-	current := *liveness.peers.Load()
-	if peer := current[node]; peer != nil {
+	current := liveness.peers.Load()
+	if peer := current.lookup(node); peer != nil {
 		return peer
 	}
-	next := make(map[rafttransport.NodeID]*peerSeen, len(current)+1)
-	for key, value := range current {
-		next[key] = value
+	var curLen int
+	if current != nil {
+		curLen = len(current.flat)
+	}
+	next := make([]peerEntry, curLen, curLen+1)
+	if current != nil {
+		copy(next, current.flat)
 	}
 	peer := liveness.newPeerSeen()
-	next[node] = peer
-	liveness.peers.Store(&next)
+	next = append(next, peerEntry{node: node, seen: peer})
+	liveness.peers.Store(buildPeerTable(next))
 	return peer
 }
 
@@ -159,17 +208,17 @@ func (liveness *peerLiveness) forget(node rafttransport.NodeID) {
 	}
 	liveness.addMu.Lock()
 	defer liveness.addMu.Unlock()
-	current := *liveness.peers.Load()
-	if _, ok := current[node]; !ok {
+	current := liveness.peers.Load()
+	if current.lookup(node) == nil {
 		return
 	}
-	next := make(map[rafttransport.NodeID]*peerSeen, len(current))
-	for key, value := range current {
-		if key != node {
-			next[key] = value
+	next := make([]peerEntry, 0, len(current.flat)-1)
+	for i := range current.flat {
+		if current.flat[i].node != node {
+			next = append(next, current.flat[i])
 		}
 	}
-	liveness.peers.Store(&next)
+	liveness.peers.Store(buildPeerTable(next))
 }
 
 // observe records one authenticated frame from node at the current coarse
@@ -221,7 +270,12 @@ func (liveness *peerLiveness) check(now time.Time) {
 		return
 	}
 	at := liveness.pulse(now)
-	for node, peer := range *liveness.peers.Load() {
+	table := liveness.peers.Load()
+	if table == nil {
+		return
+	}
+	for i := range table.flat {
+		node, peer := table.flat[i].node, table.flat[i].seen
 		heard := peer.heard.Load()
 		if heard != 0 && at-heard <= int64(liveness.lapse) {
 			peer.lapsed = false

@@ -617,38 +617,107 @@ func choosePlacementNode(
 	placed *placedDestination,
 	replica int,
 ) (int, uint64, bool) {
+	// Pre-resolve source leader ordinals and already-placed domains once per
+	// replica slot instead of re-reading manifest strings for every node.
+	var sourceLeaders [MaxPlacementReplicas]int
+	sourceLeaderCount := 0
+	sourceLeadersComplete := true
+	if policy.ExcludeSourceLeaders {
+		if metadata, ok := manifest.ShardMetadataAt(sourceOrdinal); ok {
+			for leader := 0; leader < metadata.LeaderCount; leader++ {
+				ep, _ := manifest.ShardLeaderAt(sourceOrdinal, leader)
+				ord, found := placementNodeOrdinal(workspace, nodes, ep)
+				if !found || sourceLeaderCount >= len(sourceLeaders) {
+					sourceLeadersComplete = false
+					break
+				}
+				sourceLeaders[sourceLeaderCount] = ord
+				sourceLeaderCount++
+			}
+		}
+	}
+	var placedDomains [MaxPlacementReplicas]uint32
+	if policy.DistinctFailureDomains {
+		for index := 0; index < replica; index++ {
+			placedDomains[index] = nodes[placed.nodes[index]].FailureDomain
+		}
+	}
+
 	bestNode := -1
-	best := placementScore{pressure: ^uint64(0)}
+	bestPressure := ^uint64(0)
+	bestPrimary := uint16(0)
+	bestReplicas := uint16(0)
+	bestEndpoint := distribution.EndpointID("")
 	for nodeIndex := range nodes {
 		node := &nodes[nodeIndex]
 		if node.Flags&NodePlacementReady == 0 ||
 			workspace.replicas[nodeIndex] >= policy.MaxNewReplicasPerNode ||
 			(replica == 0 && workspace.primaries[nodeIndex] >= policy.MaxNewPrimariesPerNode) ||
 			uint32(node.ActiveReceives)+uint32(workspace.receives[nodeIndex]) >=
-				uint32(node.MaxReceives) ||
-			(policy.ExcludeSourceLeaders && manifestHasLeader(manifest, sourceOrdinal, node.Endpoint)) ||
-			placedContainsEndpoint(placed, replica, nodes, node.Endpoint) ||
-			(policy.DistinctFailureDomains &&
-				placedContainsDomain(placed, replica, nodes, node.FailureDomain)) {
+				uint32(node.MaxReceives) {
 			continue
+		}
+		if policy.ExcludeSourceLeaders {
+			if sourceLeadersComplete {
+				found := false
+				for i := 0; i < sourceLeaderCount; i++ {
+					if sourceLeaders[i] == nodeIndex {
+						found = true
+						break
+					}
+				}
+				if found {
+					continue
+				}
+			} else if manifestHasLeader(manifest, sourceOrdinal, node.Endpoint) {
+				continue
+			}
+		}
+		dupNode := false
+		for i := 0; i < replica; i++ {
+			if int(placed.nodes[i]) == nodeIndex {
+				dupNode = true
+				break
+			}
+		}
+		if dupNode {
+			continue
+		}
+		if policy.DistinctFailureDomains {
+			shared := false
+			domain := node.FailureDomain
+			for i := 0; i < replica; i++ {
+				if placedDomains[i] == domain {
+					shared = true
+					break
+				}
+			}
+			if shared {
+				continue
+			}
 		}
 		pressure, ok := projectedNodePressure(node, nodeIndex, reservation, workspace)
 		if !ok || pressure > policy.MaxProjectedPressurePPM {
 			continue
 		}
-		score := placementScore{
-			pressure: pressure, primary: workspace.primaries[nodeIndex],
-			replicas: workspace.replicas[nodeIndex], endpoint: node.Endpoint,
-		}
+		primary := workspace.primaries[nodeIndex]
 		if replica == 0 {
-			score.primary++
+			primary++
 		}
-		score.replicas++
-		if bestNode < 0 || comparePlacementScore(score, best) < 0 {
-			bestNode, best = nodeIndex, score
+		replicas := workspace.replicas[nodeIndex] + 1
+		if bestNode < 0 ||
+			pressure < bestPressure ||
+			(pressure == bestPressure && (primary < bestPrimary ||
+				(primary == bestPrimary && (replicas < bestReplicas ||
+					(replicas == bestReplicas && node.Endpoint < bestEndpoint))))) {
+			bestNode = nodeIndex
+			bestPressure = pressure
+			bestPrimary = primary
+			bestReplicas = replicas
+			bestEndpoint = node.Endpoint
 		}
 	}
-	return bestNode, best.pressure, bestNode >= 0
+	return bestNode, bestPressure, bestNode >= 0
 }
 
 func projectedNodePressure(

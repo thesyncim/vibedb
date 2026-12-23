@@ -35,15 +35,21 @@ func (entry *replicatedLeaderHintEntry) matches(key replicatedLeaderHintKey) boo
 }
 
 // A set owns at most four exact route hints. The final set may expose fewer
-// ways when the configured capacity is not a multiple of four. One lock per
-// set prevents unrelated shard traffic from contending while keeping lookup,
-// publication, and invalidation allocation-free after construction.
-type replicatedLeaderHintSet struct {
-	hot     atomic.Pointer[replicatedLeaderHintEntry]
-	mu      sync.RWMutex
+// ways when the configured capacity is not a multiple of four. Readers inspect
+// immutable RCU snapshots without locks or cache-line bouncing; rare updates
+// serialize on mu and publish a new snapshot.
+type replicatedLeaderHintSetSnap struct {
 	entries [replicatedLeaderHintWays]replicatedLeaderHintEntry
-	next    uint8
 	ways    uint8
+}
+
+type replicatedLeaderHintSet struct {
+	hot  atomic.Pointer[replicatedLeaderHintEntry]
+	snap atomic.Pointer[replicatedLeaderHintSetSnap]
+	mu   sync.Mutex
+	next uint8
+	ways uint8
+	_    [64]byte
 }
 
 type replicatedLeaderHintCache struct {
@@ -139,16 +145,14 @@ func (cache *replicatedLeaderHintCache) lookup(
 	var entry replicatedLeaderHintEntry
 	if hot := set.hot.Load(); hot != nil && hot.matches(key) {
 		entry = *hot
-	} else {
-		set.mu.RLock()
-		for way := uint8(0); way < set.ways; way++ {
-			candidate := &set.entries[way]
+	} else if snap := set.snap.Load(); snap != nil {
+		for way := uint8(0); way < snap.ways; way++ {
+			candidate := &snap.entries[way]
 			if candidate.matches(key) {
 				entry = *candidate
 				break
 			}
 		}
-		set.mu.RUnlock()
 	}
 	current, _, found := replicatedEndpoint(route, entry.endpoint.Member)
 	if !entry.valid || !found || current.NodeIncarnation != entry.catalogIncarnation {
@@ -195,30 +199,32 @@ func (cache *replicatedLeaderHintCache) publish(
 		sameReplicatedLeaderHintState(hot.state, next.state) {
 		return
 	}
-	// Steady-state reads and writes hit an unchanged leader hint; check under
-	// RLock first so concurrent callers do not serialize on an exclusive write lock.
-	set.mu.RLock()
-	for way := uint8(0); way < set.ways; way++ {
-		entry := &set.entries[way]
-		if entry.matches(key) {
-			unchanged := entry.catalogIncarnation == next.catalogIncarnation &&
-				entry.catalogReplicaSet == next.catalogReplicaSet &&
-				sameReplicatedEndpoint(entry.endpoint, next.endpoint) &&
-				sameReplicatedLeaderHintState(entry.state, next.state)
-			set.mu.RUnlock()
-			if unchanged {
-				published := next
-				set.hot.Store(&published)
-				return
+	// Wait-free check against the immutable snapshot: avoid acquiring set.mu
+	// when the hint already exists with unchanged routing-relevant state.
+	if snap := set.snap.Load(); snap != nil {
+		for way := uint8(0); way < snap.ways; way++ {
+			entry := &snap.entries[way]
+			if entry.matches(key) {
+				unchanged := entry.catalogIncarnation == next.catalogIncarnation &&
+					entry.catalogReplicaSet == next.catalogReplicaSet &&
+					sameReplicatedEndpoint(entry.endpoint, next.endpoint) &&
+					sameReplicatedLeaderHintState(entry.state, next.state)
+				if unchanged {
+					return
+				}
+				break
 			}
-			goto writeHint
 		}
 	}
-	set.mu.RUnlock()
-writeHint:
 	set.mu.Lock()
-	for way := uint8(0); way < set.ways; way++ {
-		entry := &set.entries[way]
+	var updated replicatedLeaderHintSetSnap
+	if cur := set.snap.Load(); cur != nil {
+		updated = *cur
+	} else {
+		updated.ways = set.ways
+	}
+	for way := uint8(0); way < updated.ways; way++ {
+		entry := &updated.entries[way]
 		if entry.matches(key) {
 			// Never let a delayed response for the same allocation overwrite a
 			// newer leadership term.
@@ -227,6 +233,7 @@ writeHint:
 					endpoint.NodeIncarnation >= entry.endpoint.NodeIncarnation) {
 				*entry = next
 				published := next
+				set.snap.Store(&updated)
 				set.hot.Store(&published)
 			}
 			set.mu.Unlock()
@@ -234,15 +241,16 @@ writeHint:
 		}
 	}
 	way := set.next
-	for candidate := uint8(0); candidate < set.ways; candidate++ {
-		if !set.entries[candidate].valid {
+	for candidate := uint8(0); candidate < updated.ways; candidate++ {
+		if !updated.entries[candidate].valid {
 			way = candidate
 			break
 		}
 	}
-	set.entries[way] = next
-	set.next = (way + 1) % set.ways
+	updated.entries[way] = next
+	set.next = (way + 1) % updated.ways
 	published := next
+	set.snap.Store(&updated)
 	set.hot.Store(&published)
 	set.mu.Unlock()
 }
@@ -258,19 +266,30 @@ func (cache *replicatedLeaderHintCache) invalidate(
 		return
 	}
 	set.mu.Lock()
-	for way := uint8(0); way < set.ways; way++ {
-		entry := &set.entries[way]
+	cur := set.snap.Load()
+	if cur == nil {
+		set.mu.Unlock()
+		return
+	}
+	updated := *cur
+	changed := false
+	for way := uint8(0); way < updated.ways; way++ {
+		entry := &updated.entries[way]
 		// Compare the exact hint consumed by the caller. A slow failure must
 		// not erase a newer term concurrently published by another request.
 		if entry.matches(key) && sameReplicatedEndpoint(entry.endpoint, endpoint) &&
 			sameReplicatedLeaderHintState(entry.state, state) {
 			*entry = replicatedLeaderHintEntry{}
-			if hot := set.hot.Load(); hot != nil && hot.matches(key) &&
-				sameReplicatedEndpoint(hot.endpoint, endpoint) &&
-				sameReplicatedLeaderHintState(hot.state, state) {
-				set.hot.Store(nil)
-			}
+			changed = true
 			break
+		}
+	}
+	if changed {
+		set.snap.Store(&updated)
+		if hot := set.hot.Load(); hot != nil && hot.matches(key) &&
+			sameReplicatedEndpoint(hot.endpoint, endpoint) &&
+			sameReplicatedLeaderHintState(hot.state, state) {
+			set.hot.Store(nil)
 		}
 	}
 	set.mu.Unlock()

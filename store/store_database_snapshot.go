@@ -71,25 +71,23 @@ func (d *Database) Snapshot() DatabaseSnapshot {
 	// between choosing the lock order and releasing the last lock, which is
 	// what makes the order a total order over a fixed set rather than over a
 	// set that can grow mid-acquisition.
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	if len(d.collections) == 0 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	dir := d.dir.Load()
+	if dir == nil || len(dir.ordered) == 0 {
 		return DatabaseSnapshot{}
 	}
 
 	var collBuf [defaultHeapMaxTxnTables]*Table
 	var collections []*Table
-	if len(d.collections) <= len(collBuf) {
+	if len(dir.ordered) <= len(collBuf) {
 		collections = collBuf[:0]
 	} else {
-		collections = make([]*Table, 0, len(d.collections))
+		collections = make([]*Table, 0, len(dir.ordered))
 	}
-	for _, collection := range d.collections {
-		collections = append(collections, collection)
+	for _, entry := range dir.ordered {
+		collections = append(collections, entry.table)
 	}
-	slices.SortFunc(collections, func(a, b *Table) int {
-		return strings.Compare(a.name, b.name)
-	})
 
 	// Every writer lock is held simultaneously, so no table is between
 	// deciding its next state and publishing it while any state is read.

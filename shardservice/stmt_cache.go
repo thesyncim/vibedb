@@ -83,8 +83,17 @@ func (c *shardConn) prepareCached(
 ) (*sqldriver.Prepared, []Column, func(), error) {
 	// A served connection is driven by one loop goroutine, so the cache
 	// needs no lock; entries live until session teardown closes them.
-	var sigScratch [64]byte
-	key, cacheable := shardStmtCacheKey(sqlText, parameterTypes, partialAggregate, sigScratch[:0])
+	var key shardStmtKey
+	var cacheable bool
+	if len(parameterTypes) == 0 {
+		if len(sqlText) > 0 && len(sqlText) <= shardStmtCacheMaxSQL {
+			key = shardStmtKey{sql: sqlText, partial: partialAggregate}
+			cacheable = true
+		}
+	} else {
+		var sigScratch [64]byte
+		key, cacheable = shardStmtCacheKey(sqlText, parameterTypes, partialAggregate, sigScratch[:0])
+	}
 	if cacheable {
 		if entry, hit := c.stmtCache[key]; hit {
 			if entry.prep.LayoutCurrent() {

@@ -653,7 +653,7 @@ func (idx *SparseIndex) ResolveOrdinal(docID uint64) (uint32, bool) {
 		return 0, false
 	}
 	idx.mu.RLock()
-	ord, ok := idx.docIDToInternal[docID]
+	ord, ok := idx.docIDToInternal.get(docID)
 	idx.mu.RUnlock()
 	return ord, ok
 }

@@ -15,6 +15,9 @@ const (
 	compactPrimaryMagic         = "VCS1"
 	compactPrimaryHasOverflow   = 1 << 0
 	compactPrimaryHasStamps     = 1 << 1
+	compactPrimaryHasStructural = 1 << 3
+	compactPrimaryHasTableDict  = 1 << 4
+	compactShapeDictTpl         = 2
 )
 
 type compactPrimaryBuildScratch struct {
@@ -65,10 +68,22 @@ func BuildCompactPrimaryStripePayload(
 	records []CommonPrimaryLeafRecord,
 	builder *UnifiedPrimaryLeafBuilder,
 ) ([]byte, error) {
+	return BuildCompactPrimaryStripePayloadWithDict(records, builder, nil)
+}
+
+// BuildCompactPrimaryStripePayloadWithDict builds the class-6 VCS1 payload
+// using dict for shared shape templates (2 B template IDs) and pre-trained
+// FSST symbol tables (VFD1, zero per-leaf training) when beneficial. Passing
+// dict == nil produces byte-identical output to BuildCompactPrimaryStripePayload.
+func BuildCompactPrimaryStripePayloadWithDict(
+	records []CommonPrimaryLeafRecord,
+	builder *UnifiedPrimaryLeafBuilder,
+	dict *TableDict,
+) ([]byte, error) {
 	if err := prepareCompactPrimaryStripe(records, builder); err != nil {
 		return nil, err
 	}
-	return buildPreparedCompactPrimaryStripePayload(records, builder)
+	return buildPreparedCompactPrimaryStripePayloadWithDict(records, builder, dict)
 }
 
 func prepareCompactPrimaryStripe(
@@ -127,12 +142,20 @@ func buildPreparedCompactPrimaryStripePayload(
 	records []CommonPrimaryLeafRecord,
 	builder *UnifiedPrimaryLeafBuilder,
 ) ([]byte, error) {
+	return buildPreparedCompactPrimaryStripePayloadWithDict(records, builder, nil)
+}
+
+func buildPreparedCompactPrimaryStripePayloadWithDict(
+	records []CommonPrimaryLeafRecord,
+	builder *UnifiedPrimaryLeafBuilder,
+	dict *TableDict,
+) ([]byte, error) {
 	if builder == nil || builder.graphRecords != nil ||
 		len(records) > len(builder.records) ||
 		len(records) > CompactPrimaryStripeMaxRows {
 		return nil, fmt.Errorf("%w: prepared compact stripe input", ErrInvalidWrite)
 	}
-	return buildPreparedCompactPrimaryStripePayloadRows(len(records), builder)
+	return buildPreparedCompactPrimaryStripePayloadRowsWithDict(len(records), builder, dict)
 }
 
 func buildPreparedCompactPrimaryGraphStripePayload(
@@ -144,12 +167,20 @@ func buildPreparedCompactPrimaryGraphStripePayload(
 		len(records) > CompactPrimaryStripeMaxRows {
 		return nil, fmt.Errorf("%w: prepared compact graph stripe input", ErrInvalidWrite)
 	}
-	return buildPreparedCompactPrimaryStripePayloadRows(len(records), builder)
+	return buildPreparedCompactPrimaryStripePayloadRowsWithDict(len(records), builder, nil)
 }
 
 func buildPreparedCompactPrimaryStripePayloadRows(
 	rowCount int,
 	builder *UnifiedPrimaryLeafBuilder,
+) ([]byte, error) {
+	return buildPreparedCompactPrimaryStripePayloadRowsWithDict(rowCount, builder, nil)
+}
+
+func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
+	rowCount int,
+	builder *UnifiedPrimaryLeafBuilder,
+	dict *TableDict,
 ) ([]byte, error) {
 	shapeCount := 0
 	for row := range rowCount {
@@ -341,7 +372,7 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 		payload[11] = compactPrimaryHasOverflow
 	}
 	keyStart := len(payload)
-	keyEncoding := scratch.stream.encode(keys)
+	keyEncoding := scratch.stream.encodeKeys(keys)
 	var err error
 	payload, err = keyEncoding.appendBinary(payload)
 	if err != nil {
@@ -418,6 +449,11 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 	}
 
 	shapeDataStart := len(payload)
+	hasStructural := false
+	hasTableDict := false
+	prevDict := scratch.stream.tableDict
+	scratch.stream.tableDict = dict
+	defer func() { scratch.stream.tableDict = prevDict }()
 	for outShape := range outShapeCount {
 		shapeStart := uint16(0)
 		if outShape != 0 {
@@ -463,6 +499,8 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 				prev = end
 			}
 			stream := scratch.stream.encodeShape(values, shapeRows, rowCount)
+			hasStructural = hasStructural || stream.kind == compactStreamStructural
+			hasTableDict = hasTableDict || stream.kind == compactStreamDictFSST
 			payload, err = stream.appendBinary(payload)
 			if err != nil {
 				return nil, err
@@ -489,6 +527,15 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 		if templateBytes != plan.entryBytes {
 			return nil, fmt.Errorf("%w: compact stripe template drift", ErrInvalidWrite)
 		}
+		if dict != nil {
+			if tplID, ok := dict.LookupTemplate(payload[templateStart:]); ok {
+				payload = payload[:templateStart]
+				payload[entryStart+6] = compactShapeDictTpl
+				payload = binary.LittleEndian.AppendUint16(payload, tplID)
+				templateBytes = 2
+				hasTableDict = true
+			}
+		}
 		binary.LittleEndian.PutUint32(payload[entryStart+8:], uint32(templateBytes))
 
 		streamsStart := len(payload)
@@ -512,6 +559,8 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 				values[ordinal] = canonical[span.Start:span.End]
 			}
 			stream := scratch.stream.encodeShape(values, shapeRows, rowCount)
+			hasStructural = hasStructural || stream.kind == compactStreamStructural
+			hasTableDict = hasTableDict || stream.kind == compactStreamDictFSST
 			payload, err = stream.appendBinary(payload)
 			if err != nil {
 				return nil, err
@@ -542,9 +591,15 @@ func buildPreparedCompactPrimaryStripePayloadRows(
 	if stamped {
 		payload[11] |= compactPrimaryHasStamps
 	}
+	if hasStructural {
+		payload[11] |= compactPrimaryHasStructural
+	}
+	if hasTableDict {
+		payload[11] |= compactPrimaryHasTableDict
+	}
 	scratch.payload = payload
 	if !builder.opaqueValues && shapeCount > 1 {
-		if unionPayload, used, uErr := tryBuildUnionStripePayload(rowCount, shapeCount, outShapeCount, hasOverflow, builder, payload); uErr != nil {
+		if unionPayload, used, uErr := tryBuildUnionStripePayload(rowCount, shapeCount, outShapeCount, hasOverflow, builder, payload, dict); uErr != nil {
 			return nil, uErr
 		} else if used {
 			return unionPayload, nil
@@ -605,7 +660,19 @@ func EncodeCompactPrimaryStripe(
 	records []CommonPrimaryLeafRecord,
 	builder *UnifiedPrimaryLeafBuilder,
 ) ([]byte, error) {
-	payloadBytes, err := BuildCompactPrimaryStripePayload(records, builder)
+	return EncodeCompactPrimaryStripeWithDict(dst, header, records, builder, nil)
+}
+
+// EncodeCompactPrimaryStripeWithDict encodes records into dst using optional
+// shared TableDict templates and FSST symbol tables.
+func EncodeCompactPrimaryStripeWithDict(
+	dst []byte,
+	header CommonPrimaryLeafHeader,
+	records []CommonPrimaryLeafRecord,
+	builder *UnifiedPrimaryLeafBuilder,
+	dict *TableDict,
+) ([]byte, error) {
+	payloadBytes, err := BuildCompactPrimaryStripePayloadWithDict(records, builder, dict)
 	if err != nil {
 		return nil, err
 	}
@@ -700,10 +767,23 @@ func EncodeBestCompactPrimaryStripe(
 	records []CommonPrimaryLeafRecord,
 	builder *UnifiedPrimaryLeafBuilder,
 ) ([]byte, error) {
+	return EncodeBestCompactPrimaryStripeWithDict(dst, header, seed, records, builder, nil)
+}
+
+// EncodeBestCompactPrimaryStripeWithDict encodes a complete mutation/checkpoint
+// row set at its smallest extent class using optional shared TableDict entries.
+func EncodeBestCompactPrimaryStripeWithDict(
+	dst []byte,
+	header CommonPrimaryLeafHeader,
+	seed [16]byte,
+	records []CommonPrimaryLeafRecord,
+	builder *UnifiedPrimaryLeafBuilder,
+	dict *TableDict,
+) ([]byte, error) {
 	if builder == nil || header.StoreID != seed {
 		return nil, fmt.Errorf("%w: compact fold input", ErrInvalidWrite)
 	}
-	payload, err := BuildCompactPrimaryStripePayload(records, builder)
+	payload, err := BuildCompactPrimaryStripePayloadWithDict(records, builder, dict)
 	if err != nil {
 		return nil, err
 	}
@@ -819,7 +899,7 @@ func (v *CompactPrimaryStripeView) PatchStableCanonicalReplacementScalarPatch(
 			) {
 			return CommonPrimaryUnifiedScalarPatch{}, out, true, nil
 		}
-		stream, admitted := admittedCompactStream(streamRaw)
+		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 		if !admitted {
 			return CommonPrimaryUnifiedScalarPatch{}, out, false,
 				fmt.Errorf("%w: compact patch source stream", ErrCommonPrimaryLeafCorrupt)
@@ -967,7 +1047,7 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 			streamRaw := candidate.streamRaw
 			var oldStream compactStreamView
 			for at := 0; at <= hole; at++ {
-				stream, admitted := admittedCompactStream(streamRaw)
+				stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 				if !admitted {
 					return nil, false, corrupt("certified source stream")
 				}
@@ -1044,7 +1124,7 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 				) {
 				return nil, false, nil
 			}
-			stream, admitted := admittedCompactStream(streamRaw)
+			stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 			if !admitted {
 				return nil, false, corrupt("source stream")
 			}
@@ -1160,6 +1240,7 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 	patch.patchStreams = patch.patchStreams[:0]
 	rankShape := -1
 	shapeRanks := patch.shapeOrder[:0]
+	patchHasStructural := false
 	for groupIndex := range patch.patchGroups {
 		group := &patch.patchGroups[groupIndex]
 		shape := int(group.shape)
@@ -1176,7 +1257,7 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 		oldStreamOffset := 0
 		var oldStream compactStreamView
 		for hole := 0; hole <= int(group.hole); hole++ {
-			stream, admitted := admittedCompactStream(streamRaw)
+			stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 			if !admitted {
 				return nil, false, corrupt("group stream")
 			}
@@ -1280,6 +1361,7 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 		encoded := patch.stream.encodeShapeWithRankContext(
 			patch.patchValues, ranks, v.rows, rankContextPtr, v,
 		)
+		patchHasStructural = patchHasStructural || encoded.kind == compactStreamStructural
 		if rankCandidateEligible && len(rankContext.ranks) != 0 {
 			shapeRanks = rankContext.ranks
 			patch.shapeOrder = shapeRanks
@@ -1335,6 +1417,9 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 		return nil, false, corrupt("assembly length")
 	}
 	if len(patch.patchGroups) != 0 {
+		if patchHasStructural {
+			payload[11] |= compactPrimaryHasStructural
+		}
 		shapeBytes := int64(binary.LittleEndian.Uint32(payload[24:])) + int64(delta)
 		if shapeBytes < 0 || shapeBytes > int64(^uint32(0)) {
 			return nil, false, corrupt("shape bytes")
@@ -1401,6 +1486,7 @@ type compactPrimaryShapeView struct {
 	rows      int
 	template  compactPrimaryTemplateView
 	streamRaw []byte
+	dict      *TableDict
 }
 
 type CompactPrimaryStripeView struct {
@@ -1424,6 +1510,8 @@ type CompactPrimaryStripeView struct {
 	stamps       compactPrimaryStampView
 	stamped      bool
 	hasUnion     bool
+	hasTableDict bool
+	dict         *TableDict
 	stampBytes   int
 }
 
@@ -1447,6 +1535,21 @@ func OpenCompactPrimaryStripe(
 	selectingGeneration uint64,
 	bounds CommonPrimaryLeafBounds,
 ) (CompactPrimaryStripeView, error) {
+	return OpenCompactPrimaryStripeWithDict(src, storeID, bucket, expected, selectingGeneration, bounds, nil)
+}
+
+// OpenCompactPrimaryStripeWithDict opens and validates a compact primary stripe
+// page against dict. Fails closed if compactPrimaryHasTableDict is set and
+// dict is nil or any referenced template/FSST ID is missing or corrupt.
+func OpenCompactPrimaryStripeWithDict(
+	src []byte,
+	storeID [16]byte,
+	bucket BucketID,
+	expected PageRef,
+	selectingGeneration uint64,
+	bounds CommonPrimaryLeafBounds,
+	dict *TableDict,
+) (CompactPrimaryStripeView, error) {
 	corrupt := func(what string) (CompactPrimaryStripeView, error) {
 		return CompactPrimaryStripeView{}, fmt.Errorf("%w: compact stripe %s", ErrCommonPrimaryLeafCorrupt, what)
 	}
@@ -1465,9 +1568,9 @@ func OpenCompactPrimaryStripe(
 		string(payload[:4]) != compactPrimaryMagic {
 		return corrupt("identity or magic")
 	}
-	view, openErr := openCompactPrimaryStripePayload(
+	view, openErr := openCompactPrimaryStripePayloadWithDict(
 		payload, pageHeader, storeID, bucket, bounds, true,
-		expected.Offset < bounds.FileEnd,
+		expected.Offset < bounds.FileEnd, dict,
 	)
 	view.page = src[:pageHeader.PageSize:pageHeader.PageSize]
 	return view, openErr
@@ -1569,7 +1672,7 @@ func cachedCompactStripe(pageHeader PageHeader, payload []byte, storeID [16]byte
 		string(payload[:4]) != compactPrimaryMagic {
 		return CompactPrimaryStripeView{}, false
 	}
-	view, err := decodeCompactStripe(payload, pageHeader, storeID, bucket, CommonPrimaryLeafBounds{}, false, false, checked)
+	view, err := decodeCompactStripeWithDict(payload, pageHeader, storeID, bucket, CommonPrimaryLeafBounds{}, false, false, checked, nil)
 	return view, err == nil
 }
 
@@ -1605,9 +1708,27 @@ func openCompactPrimaryStripePayload(
 	validate bool,
 	validateOverflowBounds bool,
 ) (CompactPrimaryStripeView, error) {
-	return decodeCompactStripe(payload, pageHeader, storeID, bucket, bounds, validate, validateOverflowBounds, false)
+	return decodeCompactStripeWithDict(payload, pageHeader, storeID, bucket, bounds, validate, validateOverflowBounds, false, nil)
 }
+
+func openCompactPrimaryStripePayloadWithDict(
+	payload []byte,
+	pageHeader PageHeader,
+	storeID [16]byte,
+	bucket BucketID,
+	bounds CommonPrimaryLeafBounds,
+	validate bool,
+	validateOverflowBounds bool,
+	dict *TableDict,
+) (CompactPrimaryStripeView, error) {
+	return decodeCompactStripeWithDict(payload, pageHeader, storeID, bucket, bounds, validate, validateOverflowBounds, false, dict)
+}
+
 func decodeCompactStripe(payload []byte, pageHeader PageHeader, storeID [16]byte, bucket BucketID, bounds CommonPrimaryLeafBounds, validate, validateOverflowBounds, checked bool) (CompactPrimaryStripeView, error) {
+	return decodeCompactStripeWithDict(payload, pageHeader, storeID, bucket, bounds, validate, validateOverflowBounds, checked, nil)
+}
+
+func decodeCompactStripeWithDict(payload []byte, pageHeader PageHeader, storeID [16]byte, bucket BucketID, bounds CommonPrimaryLeafBounds, validate, validateOverflowBounds, checked bool, dict *TableDict) (CompactPrimaryStripeView, error) {
 	corrupt := func(what string) (CompactPrimaryStripeView, error) {
 		return CompactPrimaryStripeView{}, fmt.Errorf("%w: compact stripe %s", ErrCommonPrimaryLeafCorrupt, what)
 	}
@@ -1618,7 +1739,11 @@ func decodeCompactStripe(payload []byte, pageHeader PageHeader, storeID [16]byte
 	hasOverflow := flags&compactPrimaryHasOverflow != 0
 	hasStamps := flags&compactPrimaryHasStamps != 0
 	hasUnion := flags&compactPrimaryHasUnion != 0
-	if flags&^(compactPrimaryHasOverflow|compactPrimaryHasStamps|compactPrimaryHasUnion) != 0 ||
+	hasTableDict := flags&compactPrimaryHasTableDict != 0
+	if hasTableDict && dict == nil {
+		return corrupt("missing table dictionary")
+	}
+	if flags&^(compactPrimaryHasOverflow|compactPrimaryHasStamps|compactPrimaryHasUnion|compactPrimaryHasStructural|compactPrimaryHasTableDict) != 0 ||
 		rows < 0 || rows > CompactPrimaryStripeMaxRows ||
 		(rows == 0 && (shapeCount != 0 || shapeWidth != 0)) ||
 		shapeCount > rows ||
@@ -1692,7 +1817,7 @@ func decodeCompactStripe(payload []byte, pageHeader PageHeader, storeID [16]byte
 			return corrupt("key stream")
 		}
 	}
-	if key.encoded != keyBytes || key.count != rows || key.kind == compactStreamRankAffine {
+	if key.encoded != keyBytes || key.count != rows || key.kind == compactStreamRankAffine || key.kind == compactStreamStructural || key.kind == compactStreamDictFSST {
 		return corrupt("key stream")
 	}
 	cursor += keyBytes
@@ -1728,7 +1853,7 @@ func decodeCompactStripe(payload []byte, pageHeader PageHeader, storeID [16]byte
 		shapeCodes: shapeCodes, rankTable: rankTable,
 		shapeDir: shapeDir, shapeData: shapeData, shapeStart: cursor,
 		summaryRaw: summaryRaw, summaryCount: summaryCount,
-		stamps: stamps, stamped: hasStamps, hasUnion: hasUnion, stampBytes: stampBytes,
+		stamps: stamps, stamped: hasStamps, hasUnion: hasUnion, hasTableDict: hasTableDict, dict: dict, stampBytes: stampBytes,
 	}
 	if validate {
 		if err := v.validate(bounds, validateOverflowBounds); err != nil {
@@ -1830,8 +1955,10 @@ func (v *CompactPrimaryStripeView) validate(
 		}
 		streamRaw := entry.streamRaw
 		for range entry.template.holes {
-			stream, err := openCompactStream(streamRaw)
-			if err != nil || !stream.matchesShapeRows(entry.rows, v.rows) {
+			stream, err := openCompactStreamWithDict(streamRaw, v.dict)
+			if err != nil || !stream.matchesShapeRows(entry.rows, v.rows) ||
+				(stream.kind == compactStreamStructural && v.payload[11]&compactPrimaryHasStructural == 0) ||
+				(stream.kind == compactStreamDictFSST && v.payload[11]&compactPrimaryHasTableDict == 0) {
 				return corrupt("shape stream")
 			}
 			streamRaw = streamRaw[stream.encoded:]
@@ -1874,18 +2001,33 @@ func (v *CompactPrimaryStripeView) shapeEntry(shape int) (compactPrimaryShapeVie
 		return compactPrimaryShapeView{}, false
 	}
 	raw := v.shapeData[start:end]
-	if len(raw) < compactPrimaryShapeHeader || raw[6] != 0 || raw[7] != 0 {
+	if len(raw) < compactPrimaryShapeHeader || (raw[6] != 0 && raw[6] != compactShapeDictTpl) || raw[7] != 0 {
 		return compactPrimaryShapeView{}, false
 	}
 	rows := int(binary.LittleEndian.Uint32(raw))
 	holes := int(binary.LittleEndian.Uint16(raw[4:]))
 	templateBytes := int(binary.LittleEndian.Uint32(raw[8:]))
 	streamBytes := int(binary.LittleEndian.Uint32(raw[12:]))
-	if holes < 1 || templateBytes < 8+(holes+1)*4 ||
-		compactPrimaryShapeHeader+templateBytes+streamBytes != len(raw) {
+	if holes < 1 || compactPrimaryShapeHeader+templateBytes+streamBytes != len(raw) {
 		return compactPrimaryShapeView{}, false
 	}
-	template := raw[compactPrimaryShapeHeader : compactPrimaryShapeHeader+templateBytes]
+	var template []byte
+	if raw[6] == compactShapeDictTpl {
+		if !v.hasTableDict || v.dict == nil || templateBytes != 2 {
+			return compactPrimaryShapeView{}, false
+		}
+		tplID := binary.LittleEndian.Uint16(raw[compactPrimaryShapeHeader : compactPrimaryShapeHeader+2])
+		var ok bool
+		template, ok = v.dict.Template(tplID)
+		if !ok || len(template) < 8+(holes+1)*4 {
+			return compactPrimaryShapeView{}, false
+		}
+	} else {
+		if templateBytes < 8+(holes+1)*4 {
+			return compactPrimaryShapeView{}, false
+		}
+		template = raw[compactPrimaryShapeHeader : compactPrimaryShapeHeader+templateBytes]
+	}
 	if int(binary.LittleEndian.Uint16(template)) != holes || template[2] != 0 || template[3] != 0 {
 		return compactPrimaryShapeView{}, false
 	}
@@ -1911,6 +2053,7 @@ func (v *CompactPrimaryStripeView) shapeEntry(shape int) (compactPrimaryShapeVie
 		rows:      rows,
 		template:  compactPrimaryTemplateView{raw: template, holes: holes, ends: ends, static: static},
 		streamRaw: raw[compactPrimaryShapeHeader+templateBytes:],
+		dict:      v.dict,
 	}, true
 }
 
@@ -2192,7 +2335,7 @@ func (v *CompactPrimaryStripeView) appendValueSingleShape(
 		end := binary.LittleEndian.Uint32(entry.template.ends[hole*4:])
 		dst = append(dst, entry.template.static[previous:end]...)
 		previous = end
-		stream, admitted := admittedCompactStream(streamRaw)
+		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 		if !admitted {
 			return dst[:start], false
 		}
@@ -2247,7 +2390,7 @@ func (v *CompactPrimaryStripeView) valueLength(row int) (int, bool) {
 			return 0, false
 		}
 		length += part
-		stream, admitted := admittedCompactStream(streamRaw)
+		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 		if !admitted {
 			return 0, false
 		}
@@ -2296,7 +2439,7 @@ func (v *CompactPrimaryStripeView) appendValueOrdinal(
 		end := binary.LittleEndian.Uint32(entry.template.ends[hole*4:])
 		dst = append(dst, entry.template.static[previous:end]...)
 		previous = end
-		stream, admitted := admittedCompactStream(streamRaw)
+		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 		if !admitted {
 			return dst[:start], false
 		}
@@ -2585,7 +2728,7 @@ func (v *CompactPrimaryStripeView) CountDictionaryHoleEqual(
 		}
 		streamRaw := entry.streamRaw
 		for at := 0; at <= hole; at++ {
-			stream, admitted := admittedCompactStream(streamRaw)
+			stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 			if !admitted {
 				return 0, false
 			}
@@ -2627,7 +2770,7 @@ func (v *CompactPrimaryStripeView) CountResolvedDictionaryEqual(
 		}
 		streamRaw := entry.streamRaw
 		for at := 0; at <= hole; at++ {
-			stream, admitted := admittedCompactStream(streamRaw)
+			stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 			if !admitted {
 				return 0, false
 			}
@@ -2669,7 +2812,7 @@ func (v *CompactPrimaryStripeView) CountResolvedSpellingEqual(
 		}
 		streamRaw := entry.streamRaw
 		for at := 0; at <= hole; at++ {
-			stream, admitted := admittedCompactStream(streamRaw)
+			stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 			if !admitted {
 				return 0, scratch, false
 			}
@@ -2717,7 +2860,7 @@ func (v *CompactPrimaryStripeView) CountResolvedIntegerEqual(
 		}
 		streamRaw := entry.streamRaw
 		for at := 0; at <= hole; at++ {
-			stream, admitted := admittedCompactStream(streamRaw)
+			stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 			if !admitted {
 				return 0, false
 			}
@@ -2780,7 +2923,7 @@ func (v *CompactPrimaryStripeView) countResolvedIntegerOrdered(
 		}
 		streamRaw := entry.streamRaw
 		for at := 0; at <= hole; at++ {
-			stream, admitted := admittedCompactStream(streamRaw)
+			stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 			if !admitted {
 				return 0, false
 			}
@@ -2838,7 +2981,7 @@ func (v *CompactPrimaryStripeView) countResolvedIntegerInterval(
 		}
 		streamRaw := entry.streamRaw
 		for at := 0; at <= hole; at++ {
-			stream, admitted := admittedCompactStream(streamRaw)
+			stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 			if !admitted {
 				return 0, false
 			}
@@ -2889,7 +3032,7 @@ func (v *CompactPrimaryStripeView) CountResolvedIntegerExtrema(
 		}
 		streamRaw := entry.streamRaw
 		for at := 0; at <= hole; at++ {
-			stream, admitted := admittedCompactStream(streamRaw)
+			stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 			if !admitted {
 				return UnifiedIntegerExtremaResult{}, false
 			}
@@ -2949,7 +3092,7 @@ func (v *CompactPrimaryStripeView) CountResolvedNumberEqual(
 		}
 		streamRaw := entry.streamRaw
 		for at := 0; at <= hole; at++ {
-			stream, admitted := admittedCompactStream(streamRaw)
+			stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 			if !admitted {
 				return 0, scratch, ids, false
 			}
@@ -3002,7 +3145,7 @@ func (v *CompactPrimaryStripeView) AppendResolvedHole(
 	ordinal := v.shapeOrdinal(row, shape)
 	streamRaw := entry.streamRaw
 	for at := 0; at <= hole; at++ {
-		stream, admitted := admittedCompactStream(streamRaw)
+		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 		if !admitted {
 			return dst, false, false
 		}

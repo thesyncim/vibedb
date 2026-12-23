@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -30,13 +31,28 @@ const (
 // computed from, so gateways never hand out the same value and no gateway
 // has to survive. A gateway without a replicated catalog has none.
 type clusterSequences struct {
-	catalog DistributedProcedureStore
-	mu      sync.RWMutex
-	live    map[string]*sequence.Sequence
+	catalog  DistributedProcedureStore
+	liveSnap atomic.Pointer[map[string]*sequence.Sequence]
+	mu       sync.Mutex
+	live     map[string]*sequence.Sequence
 }
 
 func newClusterSequences(catalog DistributedProcedureStore) *clusterSequences {
-	return &clusterSequences{catalog: catalog, live: make(map[string]*sequence.Sequence)}
+	c := &clusterSequences{catalog: catalog, live: make(map[string]*sequence.Sequence)}
+	c.publishLiveLocked()
+	return c
+}
+
+func (c *clusterSequences) publishLiveLocked() {
+	if len(c.live) == 0 {
+		c.liveSnap.Store(nil)
+		return
+	}
+	clone := make(map[string]*sequence.Sequence, len(c.live))
+	for k, v := range c.live {
+		clone[k] = v
+	}
+	c.liveSnap.Store(&clone)
 }
 
 func (b *PostgreSQLBackend) clusterSequences() *clusterSequences {
@@ -92,9 +108,10 @@ func (c *clusterSequences) load(ctx context.Context, name string) (sequence.Stat
 // find returns the sequence name, or nil if there is none. Only a name this
 // gateway has not used costs a read.
 func (c *clusterSequences) find(ctx context.Context, name string) (*sequence.Sequence, error) {
-	c.mu.RLock()
-	seq := c.live[name]
-	c.mu.RUnlock()
+	var seq *sequence.Sequence
+	if snap := c.liveSnap.Load(); snap != nil {
+		seq = (*snap)[name]
+	}
 	if seq != nil || c.catalog == nil {
 		return seq, nil
 	}
@@ -112,13 +129,20 @@ func (c *clusterSequences) adopt(name string, state sequence.State) *sequence.Se
 		return seq
 	}
 	seq := sequence.New(name, state, c)
+	if c.live == nil {
+		c.live = make(map[string]*sequence.Sequence)
+	}
 	c.live[name] = seq
+	c.publishLiveLocked()
 	return seq
 }
 
 func (c *clusterSequences) forget(name string) {
 	c.mu.Lock()
-	delete(c.live, name)
+	if _, ok := c.live[name]; ok {
+		delete(c.live, name)
+		c.publishLiveLocked()
+	}
 	c.mu.Unlock()
 }
 
@@ -180,7 +204,10 @@ func (c *clusterSequences) drop(ctx context.Context, name string, id uint64) (dr
 		}
 		c.mu.Lock()
 		seq := c.live[name]
-		delete(c.live, name)
+		if seq != nil {
+			delete(c.live, name)
+			c.publishLiveLocked()
+		}
 		c.mu.Unlock()
 		if seq != nil {
 			seq.Lock()

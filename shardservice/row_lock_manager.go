@@ -5,10 +5,14 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"math"
+	"math/bits"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/sys/cpu"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -392,16 +396,104 @@ func validReplicatedRowLockResultValue(src []byte) bool {
 
 // --- Shard-Leader RowLockManager -------------------------------------------
 
+const (
+	rowLockShards    = 16
+	rowLockShardMask = rowLockShards - 1
+)
+
+func timeToUnixNano(t time.Time) int64 {
+	if t.IsZero() {
+		return math.MinInt64
+	}
+	return t.UnixNano()
+}
+
+func unixNanoToTime(ns int64) time.Time {
+	if ns == math.MinInt64 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
+func hashRowLockKey(rel replication.RelationID, key []byte) int {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	h ^= uint64(rel)
+	h *= prime64
+	for i := 0; i < len(key); i++ {
+		h ^= uint64(key[i])
+		h *= prime64
+	}
+	return int((h ^ (h >> 32)) & rowLockShardMask)
+}
+
+func hashRowLockOwner(id RowLockOwnerID) int {
+	return int((id[0] ^ id[7] ^ id[15]) & rowLockShardMask)
+}
+
+// rowLockOwnerLease holds cross-shard lease metadata for one active owner.
+// state >= 0 is the active (rel, key) lock reference count across all key shards;
+// state == -1 means retired and removed from ownerShards.
+type rowLockOwnerLease struct {
+	id         RowLockOwnerID
+	ts         atomic.Uint64
+	tag        uint64
+	expiresAt  atomic.Int64 // UnixNano; math.MinInt64 means unset
+	shardMask  atomic.Uint32
+	state      atomic.Int64
+	firstShard atomic.Int32
+	firstEntry shardOwnerEntry
+}
+
+func (l *rowLockOwnerLease) tryAcquireRef() bool {
+	for {
+		cur := l.state.Load()
+		if cur < 0 {
+			return false
+		}
+		if l.state.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (l *rowLockOwnerLease) updateOnGrant(ts uint64, expiresNs int64) {
+	if ts != 0 {
+		for {
+			cur := l.ts.Load()
+			if cur != 0 && cur <= ts {
+				break
+			}
+			if l.ts.CompareAndSwap(cur, ts) {
+				break
+			}
+		}
+	}
+	l.expiresAt.Store(expiresNs)
+}
+
+type rowLockOwnerShard struct {
+	_      cpu.CacheLinePad
+	mu     sync.RWMutex
+	leases map[RowLockOwnerID]*rowLockOwnerLease
+	_      cpu.CacheLinePad
+}
+
 type rowLockHolder struct {
 	owner    RowLockOwnerID
+	lease    *rowLockOwnerLease
 	strength RowLockStrength
 }
 
 type rowLockSlot struct {
-	exclusive    RowLockOwnerID
-	exclusiveStr RowLockStrength
-	shared       []rowLockHolder
-	waitCh       chan struct{}
+	exclusive      RowLockOwnerID
+	exclusiveLease *rowLockOwnerLease
+	exclusiveStr   RowLockStrength
+	shared         []rowLockHolder
+	waitCh         chan struct{}
 }
 
 func (s *rowLockSlot) ensureWaitCh() chan struct{} {
@@ -477,43 +569,160 @@ type ownerLockRef struct {
 	key string
 }
 
-type rowLockOwnerState struct {
-	id        RowLockOwnerID
-	ts        uint64
-	tag       uint64
-	expiresAt time.Time
-	locks     []ownerLockRef
+type shardOwnerEntry struct {
+	lease      *rowLockOwnerLease
+	locks      []ownerLockRef
+	inlineLock [1]ownerLockRef
 }
 
-type groupLockTable struct {
-	mu          sync.Mutex
-	term        uint64
-	activeCount atomic.Int64
-	opCounter   uint64
+func (sh *rowLockShard) deleteOwnerEntryLocked(owner RowLockOwnerID, entry *shardOwnerEntry) {
+	delete(sh.ownerLocks, owner)
+	entry.lease.shardMask.And(^(uint32(1) << sh.idx))
+	if entry == &entry.lease.firstEntry {
+		clear(entry.locks)
+		entry.locks = entry.locks[:0]
+		entry.lease.firstShard.Store(-1)
+	}
+}
+
+type rowLockShard struct {
+	_         cpu.CacheLinePad
+	mu        sync.Mutex
+	idx       uint32
+	term      uint64
+	active    atomic.Int64
+	opCounter uint64
 	// Dense array indexed by RelationID [1..MaxRelationID] so GateWrite and
 	// point lookups use Go's zero-alloc map[string] lookup with string([]byte).
-	byRel     [replication.MaxRelationID + 1]map[string]*rowLockSlot
-	owners    map[RowLockOwnerID]*rowLockOwnerState
-	waitingOn map[RowLockOwnerID][]RowLockOwnerID
+	byRel      [replication.MaxRelationID + 1]map[string]*rowLockSlot
+	ownerLocks map[RowLockOwnerID]*shardOwnerEntry
+	_          cpu.CacheLinePad
+}
+
+// groupLockTable shards row-lock slots across 16 cache-line-padded shards.
+//
+// Strict lock order (no cycles possible):
+//  1. RowLockManager.groupsMu (never held with any groupLockTable lock)
+//  2. groupLockTable.shards[i].mu in ascending index order 0..15
+//  3. groupLockTable.waitMu (leaf lock)
+//  4. groupLockTable.ownerShards[j].mu (leaf lock)
+type groupLockTable struct {
+	term        atomic.Uint64
+	activeCount atomic.Int64
+	shards      [rowLockShards]rowLockShard
+	ownerShards [rowLockShards]rowLockOwnerShard
+	waitMu      sync.Mutex
+	waitingOn   map[RowLockOwnerID][]RowLockOwnerID
+}
+
+func newGroupLockTable(term uint64) *groupLockTable {
+	gt := &groupLockTable{
+		waitingOn: make(map[RowLockOwnerID][]RowLockOwnerID),
+	}
+	gt.term.Store(term)
+	for i := range gt.shards {
+		gt.shards[i].idx = uint32(i)
+		gt.shards[i].term = term
+		gt.shards[i].ownerLocks = make(map[RowLockOwnerID]*shardOwnerEntry)
+	}
+	for i := range gt.ownerShards {
+		gt.ownerShards[i].leases = make(map[RowLockOwnerID]*rowLockOwnerLease)
+	}
+	return gt
+}
+
+func (gt *groupLockTable) lockShards(mask uint16) {
+	for m := mask; m != 0; m &= m - 1 {
+		gt.shards[bits.TrailingZeros16(m)].mu.Lock()
+	}
+}
+
+func (gt *groupLockTable) unlockShards(mask uint16) {
+	for m := mask; m != 0; {
+		hi := 15 - bits.LeadingZeros16(m)
+		gt.shards[hi].mu.Unlock()
+		m &^= 1 << uint(hi)
+	}
+}
+
+func (gt *groupLockTable) lookupOwnerLease(owner RowLockOwnerID) *rowLockOwnerLease {
+	osh := &gt.ownerShards[hashRowLockOwner(owner)]
+	osh.mu.RLock()
+	l := osh.leases[owner]
+	osh.mu.RUnlock()
+	return l
+}
+
+func (gt *groupLockTable) getOrCreateOwnerLease(owner RowLockOwnerID, ts, tag uint64, expiresNs int64) *rowLockOwnerLease {
+	osh := &gt.ownerShards[hashRowLockOwner(owner)]
+	osh.mu.RLock()
+	l := osh.leases[owner]
+	osh.mu.RUnlock()
+	if l != nil && l.state.Load() >= 0 {
+		return l
+	}
+	osh.mu.Lock()
+	l = osh.leases[owner]
+	if l == nil {
+		l = &rowLockOwnerLease{id: owner, tag: tag}
+		l.ts.Store(ts)
+		l.expiresAt.Store(expiresNs)
+		l.firstShard.Store(-1)
+		osh.leases[owner] = l
+	}
+	osh.mu.Unlock()
+	return l
+}
+
+func (gt *groupLockTable) tryRetireOwnerLease(l *rowLockOwnerLease) {
+	if l == nil || l.state.Load() != 0 {
+		return
+	}
+	osh := &gt.ownerShards[hashRowLockOwner(l.id)]
+	osh.mu.Lock()
+	if l.state.CompareAndSwap(0, -1) {
+		delete(osh.leases, l.id)
+	}
+	osh.mu.Unlock()
+}
+
+func (gt *groupLockTable) retireOwnerLeases(leases []*rowLockOwnerLease) {
+	for _, l := range leases {
+		gt.tryRetireOwnerLease(l)
+	}
+}
+
+func (gt *groupLockTable) ownerHasLocks(owner RowLockOwnerID) bool {
+	if owner == (RowLockOwnerID{}) {
+		return false
+	}
+	l := gt.lookupOwnerLease(owner)
+	return l != nil && l.state.Load() > 0
 }
 
 // RowLockManager manages in-memory, Raft-term-fenced pessimistic row locks on
 // one ReplicatedServer shard process.
 //
-// When no row locks are active, GateWrite performs a single atomic load and
-// allocates zero bytes (0 B/op, 0 allocs/op).
+// Group lookups use a wait-free RCU snapshot (atomic.Pointer), and each group's
+// lock table is partitioned across 16 cache-line-padded shards. When no row locks
+// are active, GateWrite performs a single atomic load and allocates zero bytes
+// (0 B/op, 0 allocs/op).
 type RowLockManager struct {
 	totalActive atomic.Int64
-	groupsMu    sync.RWMutex
+	groupsMu    sync.Mutex
 	groups      map[raftmember.GroupKey]*groupLockTable
-	nowFn       func() time.Time
+	groupsSnap  atomic.Pointer[map[raftmember.GroupKey]*groupLockTable]
+	nowFn       atomic.Pointer[func() time.Time]
 }
 
 // NewRowLockManager creates a new shard-leader RowLockManager.
 func NewRowLockManager() *RowLockManager {
-	return &RowLockManager{
+	m := &RowLockManager{
 		groups: make(map[raftmember.GroupKey]*groupLockTable),
 	}
+	snap := make(map[raftmember.GroupKey]*groupLockTable)
+	m.groupsSnap.Store(&snap)
+	return m
 }
 
 // SetClock overrides the clock used for lease expiry (intended for tests).
@@ -521,14 +730,17 @@ func (m *RowLockManager) SetClock(nowFn func() time.Time) {
 	if m == nil {
 		return
 	}
-	m.groupsMu.Lock()
-	m.nowFn = nowFn
-	m.groupsMu.Unlock()
+	if nowFn == nil {
+		m.nowFn.Store(nil)
+		return
+	}
+	f := nowFn
+	m.nowFn.Store(&f)
 }
 
 func (m *RowLockManager) now() time.Time {
-	if m != nil && m.nowFn != nil {
-		return m.nowFn()
+	if fn := m.nowFn.Load(); fn != nil {
+		return (*fn)()
 	}
 	return time.Now()
 }
@@ -542,10 +754,11 @@ func (m *RowLockManager) ActiveCount() int64 {
 }
 
 func (m *RowLockManager) getGroup(group raftmember.GroupKey) *groupLockTable {
-	m.groupsMu.RLock()
-	gt := m.groups[group]
-	m.groupsMu.RUnlock()
-	return gt
+	snap := m.groupsSnap.Load()
+	if snap == nil {
+		return nil
+	}
+	return (*snap)[group]
 }
 
 func (m *RowLockManager) getOrCreateGroup(group raftmember.GroupKey, term uint64) *groupLockTable {
@@ -557,12 +770,13 @@ func (m *RowLockManager) getOrCreateGroup(group raftmember.GroupKey, term uint64
 	if gt := m.groups[group]; gt != nil {
 		return gt
 	}
-	gt := &groupLockTable{
-		term:      term,
-		owners:    make(map[RowLockOwnerID]*rowLockOwnerState),
-		waitingOn: make(map[RowLockOwnerID][]RowLockOwnerID),
-	}
+	gt := newGroupLockTable(term)
 	m.groups[group] = gt
+	next := make(map[raftmember.GroupKey]*groupLockTable, len(m.groups))
+	for k, v := range m.groups {
+		next[k] = v
+	}
+	m.groupsSnap.Store(&next)
 	return gt
 }
 
@@ -576,9 +790,14 @@ func (m *RowLockManager) DropGroup(group raftmember.GroupKey) {
 	if gt == nil {
 		return
 	}
-	gt.mu.Lock()
-	m.dropAllLocked(gt, gt.term+1)
-	gt.mu.Unlock()
+	const allShards = uint16((1 << rowLockShards) - 1)
+	gt.lockShards(allShards)
+	retired := m.dropAllShardsLocked(gt, gt.term.Load()+1, nil)
+	gt.unlockShards(allShards)
+	gt.waitMu.Lock()
+	clear(gt.waitingOn)
+	gt.waitMu.Unlock()
+	gt.retireOwnerLeases(retired)
 }
 
 // DropBelowTerm immediately drops all locks on group if its stored term is
@@ -588,29 +807,54 @@ func (m *RowLockManager) DropBelowTerm(group raftmember.GroupKey, newTerm uint64
 		return
 	}
 	gt := m.getGroup(group)
-	if gt == nil {
+	if gt == nil || gt.term.Load() >= newTerm {
 		return
 	}
-	gt.mu.Lock()
-	if gt.term < newTerm {
-		m.dropAllLocked(gt, newTerm)
-	}
-	gt.mu.Unlock()
+	m.advanceGroupTerm(gt, newTerm)
 }
 
-func (m *RowLockManager) dropAllLocked(gt *groupLockTable, nextTerm uint64) {
-	for rel := range gt.byRel {
-		for _, slot := range gt.byRel[rel] {
-			slot.notifyWaiters()
+func (m *RowLockManager) advanceGroupTerm(gt *groupLockTable, newTerm uint64) {
+	const allShards = uint16((1 << rowLockShards) - 1)
+	gt.lockShards(allShards)
+	var retired []*rowLockOwnerLease
+	changed := gt.shards[0].term < newTerm
+	if changed {
+		retired = m.dropAllShardsLocked(gt, newTerm, nil)
+	}
+	gt.unlockShards(allShards)
+	if changed {
+		gt.waitMu.Lock()
+		clear(gt.waitingOn)
+		gt.waitMu.Unlock()
+		gt.retireOwnerLeases(retired)
+	}
+}
+
+func (m *RowLockManager) dropAllShardsLocked(gt *groupLockTable, nextTerm uint64, retired []*rowLockOwnerLease) []*rowLockOwnerLease {
+	for i := range gt.shards {
+		sh := &gt.shards[i]
+		for rel := range sh.byRel {
+			for _, slot := range sh.byRel[rel] {
+				slot.notifyWaiters()
+			}
+			sh.byRel[rel] = nil
 		}
-		gt.byRel[rel] = nil
+		for owner, entry := range sh.ownerLocks {
+			if n := len(entry.locks); n > 0 {
+				if entry.lease.state.Add(-int64(n)) == 0 {
+					retired = append(retired, entry.lease)
+				}
+			}
+			sh.deleteOwnerEntryLocked(owner, entry)
+		}
+		if prev := sh.active.Swap(0); prev != 0 {
+			gt.activeCount.Add(-prev)
+			m.totalActive.Add(-prev)
+		}
+		sh.term = nextTerm
 	}
-	clear(gt.owners)
-	clear(gt.waitingOn)
-	if prev := gt.activeCount.Swap(0); prev != 0 {
-		m.totalActive.Add(-prev)
-	}
-	gt.term = nextTerm
+	gt.term.Store(nextTerm)
+	return retired
 }
 
 func ownerOlder(tsA uint64, idA RowLockOwnerID, tsB uint64, idB RowLockOwnerID) bool {
@@ -630,7 +874,7 @@ func effectiveLeaseTTL(ms uint32) time.Duration {
 }
 
 // ReapExpired sweeps all expired lock owners across all shard groups at now
-// and returns the number of expired owners reclaimed.
+// and returns the number of expired owner-shard entries reclaimed.
 func (m *RowLockManager) ReapExpired(now time.Time) int {
 	if m == nil || m.totalActive.Load() == 0 {
 		return 0
@@ -638,43 +882,64 @@ func (m *RowLockManager) ReapExpired(now time.Time) int {
 	if now.IsZero() {
 		now = m.now()
 	}
-	m.groupsMu.RLock()
-	groups := make([]*groupLockTable, 0, len(m.groups))
-	for _, gt := range m.groups {
-		groups = append(groups, gt)
-	}
-	m.groupsMu.RUnlock()
-
-	reaped := 0
-	for _, gt := range groups {
-		gt.mu.Lock()
-		reaped += m.sweepExpiredLocked(gt, now)
-		gt.mu.Unlock()
-	}
-	return reaped
-}
-
-func (m *RowLockManager) sweepExpiredLocked(gt *groupLockTable, now time.Time) int {
-	if len(gt.owners) == 0 {
+	snap := m.groupsSnap.Load()
+	if snap == nil || len(*snap) == 0 {
 		return 0
 	}
+	nowNs := timeToUnixNano(now)
 	reaped := 0
-	for id, st := range gt.owners {
-		if !now.Before(st.expiresAt) {
-			m.releaseOwnerAllLocked(gt, id)
-			reaped++
+	var retiredBuf [8]*rowLockOwnerLease
+	for _, gt := range *snap {
+		if gt.activeCount.Load() == 0 {
+			continue
+		}
+		for i := range gt.shards {
+			sh := &gt.shards[i]
+			if sh.active.Load() == 0 {
+				continue
+			}
+			sh.mu.Lock()
+			n, retired := m.sweepExpiredInShardLocked(sh, nowNs, retiredBuf[:0])
+			sh.mu.Unlock()
+			reaped += n
+			if len(retired) > 0 {
+				gt.retireOwnerLeases(retired)
+			}
 		}
 	}
 	return reaped
 }
 
-func (m *RowLockManager) reapSlotExpiredLocked(gt *groupLockTable, slot *rowLockSlot, now time.Time) {
+func (m *RowLockManager) sweepExpiredInShardLocked(
+	sh *rowLockShard,
+	nowNs int64,
+	retired []*rowLockOwnerLease,
+) (int, []*rowLockOwnerLease) {
+	if len(sh.ownerLocks) == 0 {
+		return 0, retired
+	}
+	reaped := 0
+	for id, entry := range sh.ownerLocks {
+		if nowNs >= entry.lease.expiresAt.Load() {
+			_, retired = m.releaseOwnerInShardLocked(sh, id, retired)
+			reaped++
+		}
+	}
+	return reaped, retired
+}
+
+func (m *RowLockManager) reapSlotExpiredInShardLocked(
+	sh *rowLockShard,
+	slot *rowLockSlot,
+	nowNs int64,
+	retired []*rowLockOwnerLease,
+) []*rowLockOwnerLease {
 	if slot == nil {
-		return
+		return retired
 	}
 	if slot.exclusive != (RowLockOwnerID{}) {
-		if st := gt.owners[slot.exclusive]; st == nil || !now.Before(st.expiresAt) {
-			m.releaseOwnerAllLocked(gt, slot.exclusive)
+		if slot.exclusiveLease == nil || nowNs >= slot.exclusiveLease.expiresAt.Load() {
+			_, retired = m.releaseOwnerInShardLocked(sh, slot.exclusive, retired)
 		}
 	}
 	// Copy-free backward loop because releasing an owner mutates slot.shared.
@@ -682,21 +947,26 @@ func (m *RowLockManager) reapSlotExpiredLocked(gt *groupLockTable, slot *rowLock
 		if i >= len(slot.shared) {
 			continue
 		}
-		h := slot.shared[i].owner
-		if st := gt.owners[h]; st == nil || !now.Before(st.expiresAt) {
-			m.releaseOwnerAllLocked(gt, h)
+		h := slot.shared[i]
+		if h.lease == nil || nowNs >= h.lease.expiresAt.Load() {
+			_, retired = m.releaseOwnerInShardLocked(sh, h.owner, retired)
 		}
 	}
+	return retired
 }
 
-func (m *RowLockManager) releaseOwnerAllLocked(gt *groupLockTable, owner RowLockOwnerID) int {
-	st, ok := gt.owners[owner]
+func (m *RowLockManager) releaseOwnerInShardLocked(
+	sh *rowLockShard,
+	owner RowLockOwnerID,
+	retired []*rowLockOwnerLease,
+) (int, []*rowLockOwnerLease) {
+	entry, ok := sh.ownerLocks[owner]
 	if !ok {
-		return 0
+		return 0, retired
 	}
 	released := 0
-	for _, ref := range st.locks {
-		relMap := gt.byRel[ref.rel]
+	for _, ref := range entry.locks {
+		relMap := sh.byRel[ref.rel]
 		if relMap == nil {
 			continue
 		}
@@ -707,6 +977,7 @@ func (m *RowLockManager) releaseOwnerAllLocked(gt *groupLockTable, owner RowLock
 		changed := false
 		if slot.exclusive == owner {
 			slot.exclusive = RowLockOwnerID{}
+			slot.exclusiveLease = nil
 			slot.exclusiveStr = RowLockStrengthNone
 			changed = true
 		}
@@ -722,27 +993,78 @@ func (m *RowLockManager) releaseOwnerAllLocked(gt *groupLockTable, owner RowLock
 			slot.notifyWaiters()
 			if slot.empty() {
 				delete(relMap, ref.key)
-				gt.activeCount.Add(-1)
+				sh.active.Add(-1)
 				m.totalActive.Add(-1)
 			}
 		}
 	}
-	delete(gt.owners, owner)
-	delete(gt.waitingOn, owner)
-	return released
+	nRefs := len(entry.locks)
+	sh.deleteOwnerEntryLocked(owner, entry)
+	if nRefs > 0 {
+		if entry.lease.state.Add(-int64(nRefs)) == 0 {
+			retired = append(retired, entry.lease)
+		}
+	}
+	return released, retired
 }
 
-func (m *RowLockManager) releaseOwnerKeysLocked(gt *groupLockTable, owner RowLockOwnerID, keys []ReplicatedRowLockKey) int {
-	st, ok := gt.owners[owner]
-	if !ok {
-		return 0
+func (m *RowLockManager) releaseOwnerInShardUpdateCountsLocked(
+	gt *groupLockTable,
+	sh *rowLockShard,
+	owner RowLockOwnerID,
+	retired []*rowLockOwnerLease,
+) (int, []*rowLockOwnerLease) {
+	before := sh.active.Load()
+	released, retired := m.releaseOwnerInShardLocked(sh, owner, retired)
+	if delta := sh.active.Load() - before; delta != 0 {
+		gt.activeCount.Add(delta)
 	}
+	return released, retired
+}
+
+func (m *RowLockManager) releaseOwnerAll(gt *groupLockTable, owner RowLockOwnerID) {
+	l := gt.lookupOwnerLease(owner)
+	if l == nil {
+		return
+	}
+	mask := uint16(l.shardMask.Load())
+	if mask == 0 {
+		gt.tryRetireOwnerLease(l)
+		return
+	}
+	var retiredBuf [4]*rowLockOwnerLease
+	retired := retiredBuf[:0]
+	for mask != 0 {
+		idx := bits.TrailingZeros16(mask)
+		mask &= mask - 1
+		sh := &gt.shards[idx]
+		sh.mu.Lock()
+		_, retired = m.releaseOwnerInShardUpdateCountsLocked(gt, sh, owner, retired)
+		sh.mu.Unlock()
+	}
+	gt.waitMu.Lock()
+	delete(gt.waitingOn, owner)
+	gt.waitMu.Unlock()
+	gt.retireOwnerLeases(retired)
+}
+
+func (m *RowLockManager) releaseOwnerKeysInShardsLocked(
+	gt *groupLockTable,
+	owner RowLockOwnerID,
+	keys []ReplicatedRowLockKey,
+	retired []*rowLockOwnerLease,
+) (int, []*rowLockOwnerLease) {
 	released := 0
 	for _, k := range keys {
 		if k.Relation == 0 || k.Relation > replication.MaxRelationID {
 			continue
 		}
-		relMap := gt.byRel[k.Relation]
+		sh := &gt.shards[hashRowLockKey(k.Relation, k.Key)]
+		entry, ok := sh.ownerLocks[owner]
+		if !ok {
+			continue
+		}
+		relMap := sh.byRel[k.Relation]
 		if relMap == nil {
 			continue
 		}
@@ -753,6 +1075,7 @@ func (m *RowLockManager) releaseOwnerKeysLocked(gt *groupLockTable, owner RowLoc
 		changed := false
 		if slot.exclusive == owner {
 			slot.exclusive = RowLockOwnerID{}
+			slot.exclusiveLease = nil
 			slot.exclusiveStr = RowLockStrengthNone
 			changed = true
 		}
@@ -768,135 +1091,161 @@ func (m *RowLockManager) releaseOwnerKeysLocked(gt *groupLockTable, owner RowLoc
 			slot.notifyWaiters()
 			if slot.empty() {
 				delete(relMap, string(k.Key))
+				sh.active.Add(-1)
 				gt.activeCount.Add(-1)
 				m.totalActive.Add(-1)
 			}
-			// Remove from st.locks.
-			for j := len(st.locks) - 1; j >= 0; j-- {
-				if st.locks[j].rel == k.Relation && len(st.locks[j].key) == len(k.Key) && st.locks[j].key == string(k.Key) {
-					last := len(st.locks) - 1
-					st.locks[j] = st.locks[last]
-					st.locks[last] = ownerLockRef{}
-					st.locks = st.locks[:last]
+			for j := len(entry.locks) - 1; j >= 0; j-- {
+				if entry.locks[j].rel == k.Relation && len(entry.locks[j].key) == len(k.Key) && entry.locks[j].key == string(k.Key) {
+					last := len(entry.locks) - 1
+					entry.locks[j] = entry.locks[last]
+					entry.locks[last] = ownerLockRef{}
+					entry.locks = entry.locks[:last]
+					if entry.lease.state.Add(-1) == 0 {
+						retired = append(retired, entry.lease)
+					}
 					break
 				}
 			}
+			if len(entry.locks) == 0 {
+				sh.deleteOwnerEntryLocked(owner, entry)
+			}
 		}
 	}
-	if len(st.locks) == 0 {
-		delete(gt.owners, owner)
-		delete(gt.waitingOn, owner)
-	}
-	return released
+	return released, retired
 }
 
-func (m *RowLockManager) grantKeyLocked(
+// grantKeyInShardLocked grants (rel, key) to lease while sh.mu is held and
+// lease has an active caller pin (state >= 1).
+func (m *RowLockManager) grantKeyInShardLocked(
 	gt *groupLockTable,
-	owner *rowLockOwnerState,
+	sh *rowLockShard,
+	lease *rowLockOwnerLease,
 	rel replication.RelationID,
 	key []byte,
 	strength RowLockStrength,
 ) {
-	relMap := gt.byRel[rel]
+	entry := sh.ownerLocks[lease.id]
+	if entry == nil {
+		if lease.firstShard.CompareAndSwap(-1, int32(sh.idx)) {
+			entry = &lease.firstEntry
+		} else {
+			entry = &shardOwnerEntry{}
+		}
+		entry.lease = lease
+		entry.locks = entry.inlineLock[:0]
+		sh.ownerLocks[lease.id] = entry
+		lease.shardMask.Or(uint32(1) << sh.idx)
+	}
+	relMap := sh.byRel[rel]
 	if relMap == nil {
 		relMap = make(map[string]*rowLockSlot, 16)
-		gt.byRel[rel] = relMap
+		sh.byRel[rel] = relMap
 	}
 	slot := relMap[string(key)]
 	if slot == nil {
 		keyStr := string(key)
 		slot = &rowLockSlot{}
 		relMap[keyStr] = slot
+		sh.active.Add(1)
 		gt.activeCount.Add(1)
 		m.totalActive.Add(1)
 		if strength.isExclusive() {
-			slot.exclusive = owner.id
+			slot.exclusive = lease.id
+			slot.exclusiveLease = lease
 			slot.exclusiveStr = strength
 		} else {
-			slot.shared = append(slot.shared, rowLockHolder{owner: owner.id, strength: strength})
+			slot.shared = append(slot.shared, rowLockHolder{owner: lease.id, lease: lease, strength: strength})
 		}
-		owner.locks = append(owner.locks, ownerLockRef{rel: rel, key: keyStr})
+		lease.state.Add(1)
+		entry.locks = append(entry.locks, ownerLockRef{rel: rel, key: keyStr})
 		return
 	}
 	if strength.isExclusive() {
-		if slot.exclusive == owner.id {
+		if slot.exclusive == lease.id {
 			if strength > slot.exclusiveStr {
 				slot.exclusiveStr = strength
 			}
 			return
 		}
-		// Move owner's own shared lock, if any, to the exclusive class;
-		// other owners' compatible FOR KEY SHARE locks stay.
 		hadShared := false
-		if idx := slot.sharedIndex(owner.id); idx >= 0 {
+		if idx := slot.sharedIndex(lease.id); idx >= 0 {
 			hadShared = true
 			last := len(slot.shared) - 1
 			slot.shared[idx] = slot.shared[last]
 			slot.shared[last] = rowLockHolder{}
 			slot.shared = slot.shared[:last]
 		}
-		slot.exclusive = owner.id
+		slot.exclusive = lease.id
+		slot.exclusiveLease = lease
 		slot.exclusiveStr = strength
 		if !hadShared {
-			owner.locks = append(owner.locks, ownerLockRef{rel: rel, key: string(key)})
+			lease.state.Add(1)
+			entry.locks = append(entry.locks, ownerLockRef{rel: rel, key: string(key)})
 		}
 		return
 	}
 	// Shared acquisition.
-	if slot.exclusive == owner.id {
-		// Re-entrant weaker lock preserves existing exclusive lock.
+	if slot.exclusive == lease.id {
 		return
 	}
-	if idx := slot.sharedIndex(owner.id); idx >= 0 {
+	if idx := slot.sharedIndex(lease.id); idx >= 0 {
 		if strength > slot.shared[idx].strength {
 			slot.shared[idx].strength = strength
 		}
 		return
 	}
-	slot.shared = append(slot.shared, rowLockHolder{owner: owner.id, strength: strength})
-	owner.locks = append(owner.locks, ownerLockRef{rel: rel, key: string(key)})
+	slot.shared = append(slot.shared, rowLockHolder{owner: lease.id, lease: lease, strength: strength})
+	lease.state.Add(1)
+	entry.locks = append(entry.locks, ownerLockRef{rel: rel, key: string(key)})
 }
 
-func (gt *groupLockTable) ownerHasLocksLocked(owner RowLockOwnerID) bool {
-	if owner == (RowLockOwnerID{}) {
-		return false
-	}
-	st := gt.owners[owner]
-	return st != nil && len(st.locks) > 0
-}
-
-func (gt *groupLockTable) setWaitingOnLocked(waiter RowLockOwnerID, slot *rowLockSlot, strength RowLockStrength) {
-	if waiter == (RowLockOwnerID{}) || slot == nil {
-		return
-	}
-	edges := gt.waitingOn[waiter][:0]
+func collectBlockers(waiter RowLockOwnerID, slot *rowLockSlot, strength RowLockStrength, buf []RowLockOwnerID) []RowLockOwnerID {
+	out := buf[:0]
 	if blocks(slot.exclusive, waiter, slot.exclusiveStr, strength) {
-		edges = append(edges, slot.exclusive)
+		out = append(out, slot.exclusive)
 	}
 	for i := range slot.shared {
 		if h := slot.shared[i]; blocks(h.owner, waiter, h.strength, strength) {
-			edges = append(edges, h.owner)
+			out = append(out, h.owner)
 		}
 	}
-	if len(edges) == 0 {
-		delete(gt.waitingOn, waiter)
-		return
-	}
-	gt.waitingOn[waiter] = edges
+	return out
 }
 
-func (gt *groupLockTable) clearWaitingOnLocked(waiter RowLockOwnerID) {
+func (gt *groupLockTable) setWaitingOn(waiter RowLockOwnerID, blockers []RowLockOwnerID) {
 	if waiter == (RowLockOwnerID{}) {
 		return
 	}
-	delete(gt.waitingOn, waiter)
+	gt.waitMu.Lock()
+	if len(blockers) == 0 {
+		delete(gt.waitingOn, waiter)
+	} else {
+		edges := append(gt.waitingOn[waiter][:0], blockers...)
+		gt.waitingOn[waiter] = edges
+	}
+	gt.waitMu.Unlock()
 }
 
-// wouldCycleLocked returns true if any conflicting holder on slot transitively
+func (gt *groupLockTable) clearWaitingOn(waiter RowLockOwnerID) {
+	if waiter == (RowLockOwnerID{}) {
+		return
+	}
+	gt.waitMu.Lock()
+	delete(gt.waitingOn, waiter)
+	gt.waitMu.Unlock()
+}
+
+// wouldCycle returns true if any conflicting holder in blockers transitively
 // waits on waiter in gt.waitingOn. Uses stack buffers to stay zero-alloc for
 // graphs up to 32 nodes.
-func (gt *groupLockTable) wouldCycleLocked(waiter RowLockOwnerID, slot *rowLockSlot, strength RowLockStrength) bool {
-	if waiter == (RowLockOwnerID{}) || slot == nil || len(gt.waitingOn) == 0 {
+func (gt *groupLockTable) wouldCycle(waiter RowLockOwnerID, blockers []RowLockOwnerID) bool {
+	if waiter == (RowLockOwnerID{}) || len(blockers) == 0 {
+		return false
+	}
+	gt.waitMu.Lock()
+	defer gt.waitMu.Unlock()
+	if len(gt.waitingOn) == 0 {
 		return false
 	}
 	var stackBuf [32]RowLockOwnerID
@@ -933,15 +1282,12 @@ func (gt *groupLockTable) wouldCycleLocked(waiter RowLockOwnerID, slot *rowLockS
 		stack = append(stack, id)
 	}
 
-	if blocks(slot.exclusive, waiter, slot.exclusiveStr, strength) {
-		push(slot.exclusive)
-	}
-	for i := range slot.shared {
-		if h := slot.shared[i]; blocks(h.owner, waiter, h.strength, strength) {
-			push(h.owner)
+	for _, id := range blockers {
+		if id == waiter {
+			return true
 		}
+		push(id)
 	}
-
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -957,7 +1303,7 @@ func (gt *groupLockTable) wouldCycleLocked(waiter RowLockOwnerID, slot *rowLockS
 
 // waitDieMustAbortLocked returns true if any conflicting holder on slot is
 // strictly older than (requesterTS, requesterID).
-func (gt *groupLockTable) waitDieMustAbortLocked(
+func waitDieMustAbortLocked(
 	requesterID RowLockOwnerID,
 	requesterTS uint64,
 	slot *rowLockSlot,
@@ -965,46 +1311,51 @@ func (gt *groupLockTable) waitDieMustAbortLocked(
 	if slot == nil {
 		return false
 	}
-	checkHolder := func(holderID RowLockOwnerID) bool {
+	checkHolder := func(holderID RowLockOwnerID, holderLease *rowLockOwnerLease) bool {
 		if holderID == (RowLockOwnerID{}) || holderID == requesterID {
 			return false
 		}
 		var holderTS uint64
-		if st := gt.owners[holderID]; st != nil {
-			holderTS = st.ts
+		if holderLease != nil {
+			holderTS = holderLease.ts.Load()
 		}
 		return ownerOlder(holderTS, holderID, requesterTS, requesterID)
 	}
-	if checkHolder(slot.exclusive) {
+	if checkHolder(slot.exclusive, slot.exclusiveLease) {
 		return true
 	}
 	for i := range slot.shared {
-		if checkHolder(slot.shared[i].owner) {
+		if checkHolder(slot.shared[i].owner, slot.shared[i].lease) {
 			return true
 		}
 	}
 	return false
 }
 
-func (gt *groupLockTable) earliestConflictExpiryLocked(requester RowLockOwnerID, slot *rowLockSlot) time.Time {
-	var earliest time.Time
-	observe := func(holder RowLockOwnerID) {
-		if holder == (RowLockOwnerID{}) || holder == requester {
+func earliestConflictExpiryLocked(requester RowLockOwnerID, slot *rowLockSlot) time.Time {
+	var earliestNs int64
+	has := false
+	observe := func(holder RowLockOwnerID, lease *rowLockOwnerLease) {
+		if holder == (RowLockOwnerID{}) || holder == requester || lease == nil {
 			return
 		}
-		st := gt.owners[holder]
-		if st == nil {
+		exp := lease.expiresAt.Load()
+		if exp == math.MinInt64 {
 			return
 		}
-		if earliest.IsZero() || st.expiresAt.Before(earliest) {
-			earliest = st.expiresAt
+		if !has || exp < earliestNs {
+			earliestNs = exp
+			has = true
 		}
 	}
-	observe(slot.exclusive)
+	observe(slot.exclusive, slot.exclusiveLease)
 	for i := range slot.shared {
-		observe(slot.shared[i].owner)
+		observe(slot.shared[i].owner, slot.shared[i].lease)
 	}
-	return earliest
+	if !has {
+		return time.Time{}
+	}
+	return unixNanoToTime(earliestNs)
 }
 
 // waitLockSignal blocks until ch closes, ctx cancels, waitDeadline elapses, or
@@ -1133,16 +1484,19 @@ func RowLockConflictHolder(err error) (RowLockOwnerID, uint64, bool) {
 	return RowLockOwnerID{}, 0, false
 }
 
-// conflictLocked builds the refusal for a conflict on slot. gt.mu is held.
-func (gt *groupLockTable) conflictLocked(slot *rowLockSlot, requester RowLockOwnerID, refusal error) error {
+// conflictLocked builds the refusal for a conflict on slot. The slot's shard lock is held.
+func conflictLocked(slot *rowLockSlot, requester RowLockOwnerID, refusal error) error {
 	holder := slot.exclusive
+	holderLease := slot.exclusiveLease
 	if holder == requester {
 		holder = RowLockOwnerID{}
+		holderLease = nil
 	}
 	if holder == (RowLockOwnerID{}) {
 		for i := range slot.shared {
 			if slot.shared[i].owner != requester {
 				holder = slot.shared[i].owner
+				holderLease = slot.shared[i].lease
 				break
 			}
 		}
@@ -1151,8 +1505,8 @@ func (gt *groupLockTable) conflictLocked(slot *rowLockSlot, requester RowLockOwn
 		return refusal
 	}
 	var tag uint64
-	if st := gt.owners[holder]; st != nil {
-		tag = st.tag
+	if holderLease != nil {
+		tag = holderLease.tag
 	}
 	return &RowLockConflictError{Holder: holder, HolderTag: tag, Err: refusal}
 }
@@ -1181,27 +1535,57 @@ func (m *RowLockManager) Acquire(
 
 	var sortBuf [16]sortedLockKey
 	sorted := sortRowLockKeys(req.Keys, sortBuf[:0])
+	var shardMask uint16
+	for i := range sorted {
+		if !sorted[i].sameAsPrv {
+			shardMask |= 1 << uint(hashRowLockKey(sorted[i].rel, sorted[i].key))
+		}
+	}
+	firstShardIdx := bits.TrailingZeros16(shardMask)
 	bitmapLen := (len(req.Keys) + 7) / 8
 	bitmap := make([]byte, bitmapLen)
 
 	gt := m.getOrCreateGroup(group, term)
+	if gt.term.Load() > term {
+		return ReplicatedRowLockResultValue{}, ErrRowLockStaleTerm
+	}
 
+	var retiredBuf [8]*rowLockOwnerLease
+	var blockersBuf [8]RowLockOwnerID
 	waitExpired := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return ReplicatedRowLockResultValue{}, err
 		}
-		gt.mu.Lock()
-		if gt.term < term {
-			m.dropAllLocked(gt, term)
-		} else if gt.term > term {
-			gt.mu.Unlock()
+		now := m.now()
+		nowNs := timeToUnixNano(now)
+		expiryNs := timeToUnixNano(now.Add(leaseTTL))
+		lease := gt.getOrCreateOwnerLease(req.OwnerID, req.OwnerTS, req.OwnerTag, expiryNs)
+
+		gt.lockShards(shardMask)
+		firstSh := &gt.shards[firstShardIdx]
+		if firstSh.term < term {
+			gt.unlockShards(shardMask)
+			m.advanceGroupTerm(gt, term)
+			continue
+		}
+		if firstSh.term > term {
+			gt.unlockShards(shardMask)
+			gt.tryRetireOwnerLease(lease)
 			return ReplicatedRowLockResultValue{}, ErrRowLockStaleTerm
 		}
-		now := m.now()
-		gt.opCounter++
-		if gt.opCounter&rowLockLazySweepMask == 0 {
-			m.sweepExpiredLocked(gt, now)
+
+		retired := retiredBuf[:0]
+		firstSh.opCounter++
+		if firstSh.opCounter&rowLockLazySweepMask == 0 {
+			for sm := shardMask; sm != 0; sm &= sm - 1 {
+				sh := &gt.shards[bits.TrailingZeros16(sm)]
+				before := sh.active.Load()
+				_, retired = m.sweepExpiredInShardLocked(sh, nowNs, retired)
+				if delta := sh.active.Load() - before; delta != 0 {
+					gt.activeCount.Add(delta)
+				}
+			}
 		}
 
 		// Reap expired holders on every key in this batch first.
@@ -1209,36 +1593,28 @@ func (m *RowLockManager) Acquire(
 			if sorted[i].sameAsPrv {
 				continue
 			}
-			if relMap := gt.byRel[sorted[i].rel]; relMap != nil {
+			sh := &gt.shards[hashRowLockKey(sorted[i].rel, sorted[i].key)]
+			if relMap := sh.byRel[sorted[i].rel]; relMap != nil {
 				if slot := relMap[string(sorted[i].key)]; slot != nil {
-					m.reapSlotExpiredLocked(gt, slot, now)
+					before := sh.active.Load()
+					retired = m.reapSlotExpiredInShardLocked(sh, slot, nowNs, retired)
+					if delta := sh.active.Load() - before; delta != 0 {
+						gt.activeCount.Add(delta)
+					}
 				}
 			}
 		}
 
 		if req.WaitMode == RowLockWaitSkipLocked {
+			if !lease.tryAcquireRef() {
+				gt.unlockShards(shardMask)
+				gt.retireOwnerLeases(retired)
+				continue
+			}
 			clear(bitmap)
 			var acquired uint16
-			owner := gt.owners[req.OwnerID]
-			ensureOwner := func() *rowLockOwnerState {
-				if owner == nil {
-					owner = &rowLockOwnerState{
-						id:        req.OwnerID,
-						ts:        req.OwnerTS,
-						tag:       req.OwnerTag,
-						expiresAt: now.Add(leaseTTL),
-					}
-					gt.owners[req.OwnerID] = owner
-				} else {
-					if owner.ts == 0 || (req.OwnerTS != 0 && req.OwnerTS < owner.ts) {
-						owner.ts = req.OwnerTS
-					}
-					owner.expiresAt = now.Add(leaseTTL)
-				}
-				return owner
-			}
-
 			var lastGranted bool
+			grantedAny := false
 			for i := range sorted {
 				item := sorted[i]
 				if item.sameAsPrv {
@@ -1249,8 +1625,9 @@ func (m *RowLockManager) Acquire(
 					continue
 				}
 				lastGranted = false
+				sh := &gt.shards[hashRowLockKey(item.rel, item.key)]
 				var slot *rowLockSlot
-				if relMap := gt.byRel[item.rel]; relMap != nil {
+				if relMap := sh.byRel[item.rel]; relMap != nil {
 					slot = relMap[string(item.key)]
 				}
 				if slot != nil && !slot.canAcquire(req.OwnerID, req.Strength) {
@@ -1258,17 +1635,31 @@ func (m *RowLockManager) Acquire(
 				}
 				if slot == nil {
 					if gt.activeCount.Load() >= MaxRowLocksPerGroup || m.totalActive.Load() >= MaxRowLocksTotal {
-						gt.mu.Unlock()
+						rem := lease.state.Add(-1)
+						gt.unlockShards(shardMask)
+						if rem == 0 {
+							gt.tryRetireOwnerLease(lease)
+						}
+						gt.retireOwnerLeases(retired)
 						return ReplicatedRowLockResultValue{}, ErrRowLockLimit
 					}
 				}
-				m.grantKeyLocked(gt, ensureOwner(), item.rel, item.key, req.Strength)
+				if !grantedAny {
+					lease.updateOnGrant(req.OwnerTS, expiryNs)
+					grantedAny = true
+				}
+				m.grantKeyInShardLocked(gt, sh, lease, item.rel, item.key, req.Strength)
 				setBitmapBit(bitmap, item.origIndex)
 				acquired++
 				lastGranted = true
 			}
-			active := gt.owners[req.OwnerID] != nil
-			gt.mu.Unlock()
+			rem := lease.state.Add(-1)
+			active := rem > 0
+			gt.unlockShards(shardMask)
+			if rem == 0 {
+				gt.tryRetireOwnerLease(lease)
+			}
+			gt.retireOwnerLeases(retired)
 			return ReplicatedRowLockResultValue{
 				OwnerActive:    active,
 				Term:           term,
@@ -1286,8 +1677,9 @@ func (m *RowLockManager) Acquire(
 			if item.sameAsPrv {
 				continue
 			}
+			sh := &gt.shards[hashRowLockKey(item.rel, item.key)]
 			var slot *rowLockSlot
-			if relMap := gt.byRel[item.rel]; relMap != nil {
+			if relMap := sh.byRel[item.rel]; relMap != nil {
 				slot = relMap[string(item.key)]
 			}
 			if slot == nil {
@@ -1303,32 +1695,31 @@ func (m *RowLockManager) Acquire(
 		if conflictSlot == nil {
 			if newSlots > 0 &&
 				(gt.activeCount.Load()+newSlots > MaxRowLocksPerGroup || m.totalActive.Load()+newSlots > MaxRowLocksTotal) {
-				gt.mu.Unlock()
+				gt.unlockShards(shardMask)
+				gt.tryRetireOwnerLease(lease)
+				gt.retireOwnerLeases(retired)
 				return ReplicatedRowLockResultValue{}, ErrRowLockLimit
 			}
-			owner := gt.owners[req.OwnerID]
-			if owner == nil {
-				owner = &rowLockOwnerState{
-					id:        req.OwnerID,
-					ts:        req.OwnerTS,
-					tag:       req.OwnerTag,
-					expiresAt: now.Add(leaseTTL),
-				}
-				gt.owners[req.OwnerID] = owner
-			} else {
-				if owner.ts == 0 || (req.OwnerTS != 0 && req.OwnerTS < owner.ts) {
-					owner.ts = req.OwnerTS
-				}
-				owner.expiresAt = now.Add(leaseTTL)
+			if !lease.tryAcquireRef() {
+				gt.unlockShards(shardMask)
+				gt.retireOwnerLeases(retired)
+				continue
 			}
+			lease.updateOnGrant(req.OwnerTS, expiryNs)
 			for i := range sorted {
 				item := sorted[i]
 				if !item.sameAsPrv {
-					m.grantKeyLocked(gt, owner, item.rel, item.key, req.Strength)
+					sh := &gt.shards[hashRowLockKey(item.rel, item.key)]
+					m.grantKeyInShardLocked(gt, sh, lease, item.rel, item.key, req.Strength)
 				}
 				setBitmapBit(bitmap, item.origIndex)
 			}
-			gt.mu.Unlock()
+			rem := lease.state.Add(-1)
+			gt.unlockShards(shardMask)
+			if rem == 0 {
+				gt.tryRetireOwnerLease(lease)
+			}
+			gt.retireOwnerLeases(retired)
 			return ReplicatedRowLockResultValue{
 				OwnerActive:    true,
 				Term:           term,
@@ -1340,48 +1731,54 @@ func (m *RowLockManager) Acquire(
 
 		// Conflict found.
 		if req.WaitMode == RowLockWaitNoWait {
-			err := gt.conflictLocked(conflictSlot, req.OwnerID, ErrRowLocked)
-			gt.mu.Unlock()
+			err := conflictLocked(conflictSlot, req.OwnerID, ErrRowLocked)
+			gt.unlockShards(shardMask)
+			gt.tryRetireOwnerLease(lease)
+			gt.retireOwnerLeases(retired)
 			return ReplicatedRowLockResultValue{}, err
 		}
-		if gt.wouldCycleLocked(req.OwnerID, conflictSlot, req.Strength) {
-			err := gt.conflictLocked(conflictSlot, req.OwnerID, ErrRowLockDeadlock)
-			gt.mu.Unlock()
+		blockers := collectBlockers(req.OwnerID, conflictSlot, req.Strength, blockersBuf[:0])
+		if gt.wouldCycle(req.OwnerID, blockers) {
+			err := conflictLocked(conflictSlot, req.OwnerID, ErrRowLockDeadlock)
+			gt.unlockShards(shardMask)
+			gt.tryRetireOwnerLease(lease)
+			gt.retireOwnerLeases(retired)
 			return ReplicatedRowLockResultValue{}, err
 		}
-		if req.HasPriorLocks || gt.ownerHasLocksLocked(req.OwnerID) {
-			if gt.waitDieMustAbortLocked(req.OwnerID, req.OwnerTS, conflictSlot) {
-				err := gt.conflictLocked(conflictSlot, req.OwnerID, ErrRowLockDeadlock)
-				gt.mu.Unlock()
+		if req.HasPriorLocks || lease.state.Load() > 0 {
+			if waitDieMustAbortLocked(req.OwnerID, req.OwnerTS, conflictSlot) {
+				err := conflictLocked(conflictSlot, req.OwnerID, ErrRowLockDeadlock)
+				gt.unlockShards(shardMask)
+				gt.tryRetireOwnerLease(lease)
+				gt.retireOwnerLeases(retired)
 				return ReplicatedRowLockResultValue{}, err
 			}
 		}
 		if waitExpired || !waitDeadline.IsZero() && !now.Before(waitDeadline) {
-			err := gt.conflictLocked(conflictSlot, req.OwnerID, ErrRowLocked)
-			gt.mu.Unlock()
+			err := conflictLocked(conflictSlot, req.OwnerID, ErrRowLocked)
+			gt.unlockShards(shardMask)
+			gt.tryRetireOwnerLease(lease)
+			gt.retireOwnerLeases(retired)
 			return ReplicatedRowLockResultValue{}, err
 		}
 
-		gt.setWaitingOnLocked(req.OwnerID, conflictSlot, req.Strength)
+		gt.setWaitingOn(req.OwnerID, blockers)
 		ch := conflictSlot.ensureWaitCh()
-		earliestExpiry := gt.earliestConflictExpiryLocked(req.OwnerID, conflictSlot)
-		gt.mu.Unlock()
+		earliestExpiry := earliestConflictExpiryLocked(req.OwnerID, conflictSlot)
+		gt.unlockShards(shardMask)
+		gt.retireOwnerLeases(retired)
 
 		timedOut, ctxErr := waitLockSignal(ctx, ch, now, waitDeadline, earliestExpiry)
 
-		gt.mu.Lock()
-		gt.clearWaitingOnLocked(req.OwnerID)
-		termChanged := gt.term != term
-		gt.mu.Unlock()
-
-		if termChanged {
+		gt.clearWaitingOn(req.OwnerID)
+		if gt.term.Load() != term {
+			gt.tryRetireOwnerLease(lease)
 			return ReplicatedRowLockResultValue{}, ErrRowLockStaleTerm
 		}
 		if ctxErr != nil {
+			gt.tryRetireOwnerLease(lease)
 			return ReplicatedRowLockResultValue{}, ctxErr
 		}
-		// Past the wait deadline, the next pass acquires if the keys are
-		// free and otherwise refuses, naming the holder.
 		waitExpired = waitExpired || timedOut
 	}
 }
@@ -1404,22 +1801,42 @@ func (m *RowLockManager) Release(
 	if gt == nil {
 		return ReplicatedRowLockResultValue{Term: term}, nil
 	}
-	gt.mu.Lock()
-	defer gt.mu.Unlock()
-	if gt.term < term {
-		m.dropAllLocked(gt, term)
+	if cur := gt.term.Load(); cur < term {
+		m.advanceGroupTerm(gt, term)
 		return ReplicatedRowLockResultValue{Term: term}, nil
-	}
-	if gt.term > term {
+	} else if cur > term {
 		return ReplicatedRowLockResultValue{}, ErrRowLockStaleTerm
 	}
 	if len(keys) == 0 {
-		m.releaseOwnerAllLocked(gt, ownerID)
-	} else {
-		m.releaseOwnerKeysLocked(gt, ownerID, keys)
+		m.releaseOwnerAll(gt, ownerID)
+		return ReplicatedRowLockResultValue{OwnerActive: false, Term: term}, nil
 	}
+	var shardMask uint16
+	for i := range keys {
+		if keys[i].Relation != 0 && keys[i].Relation <= replication.MaxRelationID {
+			shardMask |= 1 << uint(hashRowLockKey(keys[i].Relation, keys[i].Key))
+		}
+	}
+	if shardMask == 0 {
+		return ReplicatedRowLockResultValue{OwnerActive: gt.ownerHasLocks(ownerID), Term: term}, nil
+	}
+	var retiredBuf [4]*rowLockOwnerLease
+	firstIdx := bits.TrailingZeros16(shardMask)
+	gt.lockShards(shardMask)
+	if gt.shards[firstIdx].term < term {
+		gt.unlockShards(shardMask)
+		m.advanceGroupTerm(gt, term)
+		return ReplicatedRowLockResultValue{Term: term}, nil
+	}
+	if gt.shards[firstIdx].term > term {
+		gt.unlockShards(shardMask)
+		return ReplicatedRowLockResultValue{}, ErrRowLockStaleTerm
+	}
+	_, retired := m.releaseOwnerKeysInShardsLocked(gt, ownerID, keys, retiredBuf[:0])
+	gt.unlockShards(shardMask)
+	gt.retireOwnerLeases(retired)
 	return ReplicatedRowLockResultValue{
-		OwnerActive: gt.owners[ownerID] != nil,
+		OwnerActive: gt.ownerHasLocks(ownerID),
 		Term:        term,
 	}, nil
 }
@@ -1434,16 +1851,19 @@ func (m *RowLockManager) ReleaseAll(group raftmember.GroupKey, term uint64, owne
 	if gt == nil || gt.activeCount.Load() == 0 {
 		return
 	}
-	gt.mu.Lock()
-	if term != 0 && gt.term < term {
-		m.dropAllLocked(gt, term)
-	} else if term == 0 || gt.term == term {
-		m.releaseOwnerAllLocked(gt, ownerID)
+	cur := gt.term.Load()
+	if term != 0 && cur < term {
+		m.advanceGroupTerm(gt, term)
+		return
 	}
-	gt.mu.Unlock()
+	if term != 0 && cur != term {
+		return
+	}
+	m.releaseOwnerAll(gt, ownerID)
 }
 
-// Renew extends ownerID's lock lease on (group, term) in O(1).
+// Renew extends ownerID's lock lease on (group, term) in O(1) without locking
+// any key shard.
 func (m *RowLockManager) Renew(
 	group raftmember.GroupKey,
 	term uint64,
@@ -1457,25 +1877,23 @@ func (m *RowLockManager) Renew(
 	if gt == nil {
 		return ReplicatedRowLockResultValue{OwnerActive: false, Term: term}, nil
 	}
-	gt.mu.Lock()
-	defer gt.mu.Unlock()
-	if gt.term < term {
-		m.dropAllLocked(gt, term)
+	if cur := gt.term.Load(); cur < term {
+		m.advanceGroupTerm(gt, term)
 		return ReplicatedRowLockResultValue{OwnerActive: false, Term: term}, nil
-	}
-	if gt.term > term {
+	} else if cur > term {
 		return ReplicatedRowLockResultValue{}, ErrRowLockStaleTerm
 	}
 	now := m.now()
-	st := gt.owners[ownerID]
-	if st == nil {
+	nowNs := timeToUnixNano(now)
+	l := gt.lookupOwnerLease(ownerID)
+	if l == nil || l.state.Load() <= 0 {
 		return ReplicatedRowLockResultValue{OwnerActive: false, Term: term}, nil
 	}
-	if !now.Before(st.expiresAt) {
-		m.releaseOwnerAllLocked(gt, ownerID)
+	if nowNs >= l.expiresAt.Load() {
+		m.releaseOwnerAll(gt, ownerID)
 		return ReplicatedRowLockResultValue{OwnerActive: false, Term: term}, nil
 	}
-	st.expiresAt = now.Add(effectiveLeaseTTL(leaseTTLMs))
+	l.expiresAt.Store(timeToUnixNano(now.Add(effectiveLeaseTTL(leaseTTLMs))))
 	return ReplicatedRowLockResultValue{OwnerActive: true, Term: term}, nil
 }
 
@@ -1494,38 +1912,56 @@ func (m *RowLockManager) Verify(
 	if gt == nil {
 		return ReplicatedRowLockResultValue{OwnerActive: false, Term: term, KeyCount: uint16(len(keys))}, nil
 	}
-	gt.mu.Lock()
-	defer gt.mu.Unlock()
-	if gt.term < term {
-		m.dropAllLocked(gt, term)
+	if cur := gt.term.Load(); cur < term {
+		m.advanceGroupTerm(gt, term)
 		return ReplicatedRowLockResultValue{OwnerActive: false, Term: term, KeyCount: uint16(len(keys))}, nil
-	}
-	if gt.term > term {
+	} else if cur > term {
 		return ReplicatedRowLockResultValue{}, ErrRowLockStaleTerm
 	}
-	now := m.now()
-	st := gt.owners[ownerID]
-	if st == nil {
+	nowNs := timeToUnixNano(m.now())
+	l := gt.lookupOwnerLease(ownerID)
+	if l == nil || l.state.Load() <= 0 {
 		return ReplicatedRowLockResultValue{OwnerActive: false, Term: term, KeyCount: uint16(len(keys))}, nil
 	}
-	if !now.Before(st.expiresAt) {
-		m.releaseOwnerAllLocked(gt, ownerID)
+	if nowNs >= l.expiresAt.Load() {
+		m.releaseOwnerAll(gt, ownerID)
 		return ReplicatedRowLockResultValue{OwnerActive: false, Term: term, KeyCount: uint16(len(keys))}, nil
 	}
 	var bitmap []byte
 	var held uint16
 	if len(keys) > 0 {
-		bitmap = make([]byte, (len(keys)+7)/8)
-		for i, k := range keys {
-			if k.Relation == 0 || k.Relation > replication.MaxRelationID {
-				continue
+		var shardMask uint16
+		for i := range keys {
+			if keys[i].Relation != 0 && keys[i].Relation <= replication.MaxRelationID {
+				shardMask |= 1 << uint(hashRowLockKey(keys[i].Relation, keys[i].Key))
 			}
-			if relMap := gt.byRel[k.Relation]; relMap != nil {
-				if slot := relMap[string(k.Key)]; slot != nil && slot.heldBy(ownerID) {
-					setBitmapBit(bitmap, i)
-					held++
+		}
+		bitmap = make([]byte, (len(keys)+7)/8)
+		if shardMask != 0 {
+			firstIdx := bits.TrailingZeros16(shardMask)
+			gt.lockShards(shardMask)
+			if gt.shards[firstIdx].term < term {
+				gt.unlockShards(shardMask)
+				m.advanceGroupTerm(gt, term)
+				return ReplicatedRowLockResultValue{OwnerActive: false, Term: term, KeyCount: uint16(len(keys))}, nil
+			}
+			if gt.shards[firstIdx].term > term {
+				gt.unlockShards(shardMask)
+				return ReplicatedRowLockResultValue{}, ErrRowLockStaleTerm
+			}
+			for i, k := range keys {
+				if k.Relation == 0 || k.Relation > replication.MaxRelationID {
+					continue
+				}
+				sh := &gt.shards[hashRowLockKey(k.Relation, k.Key)]
+				if relMap := sh.byRel[k.Relation]; relMap != nil {
+					if slot := relMap[string(k.Key)]; slot != nil && slot.heldBy(ownerID) {
+						setBitmapBit(bitmap, i)
+						held++
+					}
 				}
 			}
+			gt.unlockShards(shardMask)
 		}
 	}
 	return ReplicatedRowLockResultValue{
@@ -1560,81 +1996,145 @@ func (m *RowLockManager) GateWrite(
 		return nil
 	}
 
+	var shardMask uint16
+	var singleRel replication.RelationID
+	var singleKey []byte
+	mutCount := 0
+	for relIt := view.RelationBatches(); relIt.Next(); {
+		batch := relIt.Batch()
+		if batch.Relation == 0 || batch.Relation > replication.MaxRelationID {
+			continue
+		}
+		for mutIt := batch.Mutations(); mutIt.Next(); {
+			mut := mutIt.Mutation()
+			if mut.Kind == replication.MutationCheckDigestEqual || mut.Kind == replication.MutationCheckAbsent {
+				continue
+			}
+			shardMask |= 1 << uint(hashRowLockKey(batch.Relation, mut.Key))
+			if mutCount == 0 {
+				singleRel = batch.Relation
+				singleKey = mut.Key
+			}
+			mutCount++
+		}
+	}
+	if shardMask == 0 {
+		return nil
+	}
+	firstIdx := bits.TrailingZeros16(shardMask)
+	isSingle := mutCount == 1
+
 	var waitDeadline time.Time
 	deadlineInit := false
+	var retiredBuf [4]*rowLockOwnerLease
+	var blockersBuf [8]RowLockOwnerID
 
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		gt.mu.Lock()
+		gt.lockShards(shardMask)
 		if term != 0 {
-			if gt.term < term {
-				m.dropAllLocked(gt, term)
-				gt.mu.Unlock()
+			if gt.shards[firstIdx].term < term {
+				gt.unlockShards(shardMask)
+				m.advanceGroupTerm(gt, term)
 				return nil
 			}
-			if gt.term > term {
-				gt.mu.Unlock()
+			if gt.shards[firstIdx].term > term {
+				gt.unlockShards(shardMask)
 				return ErrRowLockStaleTerm
 			}
 		}
 		if gt.activeCount.Load() == 0 {
-			gt.mu.Unlock()
+			gt.unlockShards(shardMask)
 			return nil
 		}
 
 		var conflictSlot *rowLockSlot
 		var now time.Time
+		var nowNs int64
 		nowInit := false
+		retired := retiredBuf[:0]
 
-		for relIt := view.RelationBatches(); relIt.Next(); {
-			batch := relIt.Batch()
-			if batch.Relation == 0 || batch.Relation > replication.MaxRelationID {
-				continue
-			}
-			relMap := gt.byRel[batch.Relation]
-			if len(relMap) == 0 {
-				continue
-			}
-			for mutIt := batch.Mutations(); mutIt.Next(); {
-				mut := mutIt.Mutation()
-				if mut.Kind == replication.MutationCheckDigestEqual || mut.Kind == replication.MutationCheckAbsent {
-					continue
-				}
-				slot := relMap[string(mut.Key)]
-				if slot == nil || !slot.conflictsWithWrite(proposerOwnerID) {
-					continue
-				}
-				if !nowInit {
+		if isSingle {
+			sh := &gt.shards[firstIdx]
+			if relMap := sh.byRel[singleRel]; len(relMap) > 0 {
+				if slot := relMap[string(singleKey)]; slot != nil && slot.conflictsWithWrite(proposerOwnerID) {
 					now = m.now()
+					nowNs = timeToUnixNano(now)
 					nowInit = true
+					before := sh.active.Load()
+					retired = m.reapSlotExpiredInShardLocked(sh, slot, nowNs, retired)
+					if delta := sh.active.Load() - before; delta != 0 {
+						gt.activeCount.Add(delta)
+					}
+					if slot.conflictsWithWrite(proposerOwnerID) {
+						conflictSlot = slot
+					}
 				}
-				m.reapSlotExpiredLocked(gt, slot, now)
-				if slot.conflictsWithWrite(proposerOwnerID) {
-					conflictSlot = slot
+			}
+		} else {
+			for relIt := view.RelationBatches(); relIt.Next(); {
+				batch := relIt.Batch()
+				if batch.Relation == 0 || batch.Relation > replication.MaxRelationID {
+					continue
+				}
+				for mutIt := batch.Mutations(); mutIt.Next(); {
+					mut := mutIt.Mutation()
+					if mut.Kind == replication.MutationCheckDigestEqual || mut.Kind == replication.MutationCheckAbsent {
+						continue
+					}
+					sh := &gt.shards[hashRowLockKey(batch.Relation, mut.Key)]
+					relMap := sh.byRel[batch.Relation]
+					if len(relMap) == 0 {
+						continue
+					}
+					slot := relMap[string(mut.Key)]
+					if slot == nil || !slot.conflictsWithWrite(proposerOwnerID) {
+						continue
+					}
+					if !nowInit {
+						now = m.now()
+						nowNs = timeToUnixNano(now)
+						nowInit = true
+					}
+					before := sh.active.Load()
+					retired = m.reapSlotExpiredInShardLocked(sh, slot, nowNs, retired)
+					if delta := sh.active.Load() - before; delta != 0 {
+						gt.activeCount.Add(delta)
+					}
+					if slot.conflictsWithWrite(proposerOwnerID) {
+						conflictSlot = slot
+						break
+					}
+				}
+				if conflictSlot != nil {
 					break
 				}
-			}
-			if conflictSlot != nil {
-				break
 			}
 		}
 
 		if conflictSlot == nil {
-			gt.mu.Unlock()
+			gt.unlockShards(shardMask)
+			if len(retired) > 0 {
+				gt.retireOwnerLeases(retired)
+			}
 			return nil
 		}
 
 		// Conflict with another active lock holder!
+		var blockers []RowLockOwnerID
 		if proposerOwnerID != (RowLockOwnerID{}) {
-			if gt.wouldCycleLocked(proposerOwnerID, conflictSlot, RowLockStrengthUpdate) {
-				gt.mu.Unlock()
+			blockers = collectBlockers(proposerOwnerID, conflictSlot, RowLockStrengthUpdate, blockersBuf[:0])
+			if gt.wouldCycle(proposerOwnerID, blockers) {
+				gt.unlockShards(shardMask)
+				gt.retireOwnerLeases(retired)
 				return ErrRowLockDeadlock
 			}
-			if st := gt.owners[proposerOwnerID]; st != nil && len(st.locks) > 0 {
-				if gt.waitDieMustAbortLocked(proposerOwnerID, st.ts, conflictSlot) {
-					gt.mu.Unlock()
+			if l := gt.lookupOwnerLease(proposerOwnerID); l != nil && l.state.Load() > 0 {
+				if waitDieMustAbortLocked(proposerOwnerID, l.ts.Load(), conflictSlot) {
+					gt.unlockShards(shardMask)
+					gt.retireOwnerLeases(retired)
 					return ErrRowLockDeadlock
 				}
 			}
@@ -1648,23 +2148,23 @@ func (m *RowLockManager) GateWrite(
 			deadlineInit = true
 		}
 		if !waitDeadline.IsZero() && !now.Before(waitDeadline) {
-			gt.mu.Unlock()
+			gt.unlockShards(shardMask)
+			gt.retireOwnerLeases(retired)
 			return ErrRowLocked
 		}
 
 		if proposerOwnerID != (RowLockOwnerID{}) {
-			gt.setWaitingOnLocked(proposerOwnerID, conflictSlot, RowLockStrengthUpdate)
+			gt.setWaitingOn(proposerOwnerID, blockers)
 		}
 		ch := conflictSlot.ensureWaitCh()
-		earliestExpiry := gt.earliestConflictExpiryLocked(proposerOwnerID, conflictSlot)
-		gt.mu.Unlock()
+		earliestExpiry := earliestConflictExpiryLocked(proposerOwnerID, conflictSlot)
+		gt.unlockShards(shardMask)
+		gt.retireOwnerLeases(retired)
 
 		timedOut, ctxErr := waitLockSignal(ctx, ch, now, waitDeadline, earliestExpiry)
 
 		if proposerOwnerID != (RowLockOwnerID{}) {
-			gt.mu.Lock()
-			gt.clearWaitingOnLocked(proposerOwnerID)
-			gt.mu.Unlock()
+			gt.clearWaitingOn(proposerOwnerID)
 		}
 		if ctxErr != nil {
 			return ctxErr

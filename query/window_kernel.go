@@ -144,16 +144,18 @@ var (
 // execute is not safe for concurrent calls on one executor. Independent
 // executors may read the same immutable relation concurrently.
 type windowExecutor struct {
-	order           []int
-	sortScratch     []int
-	deque           []int
-	extrema         []int
-	groups          []int
-	nonNull         []int
-	distinctSlots   []uint32
-	distinctEntries []windowDistinctEntry
-	numberOut       []byte
-	negative        []byte
+	order             []int
+	sortScratch       []int
+	deque             []int
+	extrema           []int
+	groups            []int
+	nonNull           []int
+	distinctGroupMask uint64
+	distinctCtrl      []byte
+	distinctSlots     []uint32
+	distinctEntries   []windowDistinctEntry
+	numberOut         []byte
+	negative          []byte
 	// numeric prints SUM and AVG with PostgreSQL's numeric scale, and scales
 	// keeps the frame's input display scales so that scale survives
 	// inverse transitions.
@@ -583,6 +585,8 @@ func measureWindowExecution(
 		if err != nil {
 			return windowExecutionShape{}, err
 		}
+		ctrlBytes := saturatedBytes(int64(shape.distinctSlots), swissGroupWidth)
+		work = saturatedBytes(work, ctrlBytes)
 		work = saturatedBytes(work, saturatedProduct(
 			int64(shape.distinctSlots), int64(unsafe.Sizeof(uint32(0))),
 		))
@@ -827,16 +831,31 @@ func (e *windowExecutor) prepare(shape windowExecutionShape, cancel *CancelFlag)
 		e.distinctSeed = maphash.MakeSeed()
 		e.distinctReady = true
 	}
-	if cap(e.distinctSlots) < shape.distinctSlots {
-		e.distinctSlots = make([]uint32, shape.distinctSlots)
+	if shape.distinctSlots == 0 {
+		e.distinctCtrl = e.distinctCtrl[:0]
+		e.distinctSlots = e.distinctSlots[:0]
+		e.distinctGroupMask = 0
 	} else {
-		e.distinctSlots = e.distinctSlots[:shape.distinctSlots]
-		for slot := range e.distinctSlots {
-			if err := cancellationCheckpoint(cancel, slot); err != nil {
-				return err
-			}
-			e.distinctSlots[slot] = 0
+		ctrlLen := shape.distinctSlots + swissGroupWidth
+		if cap(e.distinctCtrl) < ctrlLen {
+			e.distinctCtrl = make([]byte, ctrlLen)
+		} else {
+			e.distinctCtrl = e.distinctCtrl[:ctrlLen]
 		}
+		for i := 0; i < ctrlLen; i += swissGroupWidth {
+			if i&4095 == 0 {
+				if err := cancellationCheckpoint(cancel, i); err != nil {
+					return err
+				}
+			}
+			copy(e.distinctCtrl[i:i+swissGroupWidth], windowEmptyCtrlGroup[:])
+		}
+		if cap(e.distinctSlots) < shape.distinctSlots {
+			e.distinctSlots = make([]uint32, shape.distinctSlots)
+		} else {
+			e.distinctSlots = e.distinctSlots[:shape.distinctSlots]
+		}
+		e.distinctGroupMask = uint64(shape.distinctSlots/swissGroupWidth - 1)
 	}
 	if cap(e.distinctEntries) < shape.distinctEntries {
 		e.distinctEntries = make([]windowDistinctEntry, 0, shape.distinctEntries)
@@ -1476,9 +1495,19 @@ type windowFrameSelection struct {
 	keep           int
 }
 
+var windowEmptyCtrlGroup = [swissGroupWidth]byte{
+	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
+	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
+	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
+	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
+}
+
+// windowDistinctEntry is 100% pointer-free (noscan, 32 B — down from 104 B
+// with 3 Go pointers). row indexes the immutable input relationSpool so
+// equality checks and display-scale subtraction never copy scalar headers.
 type windowDistinctEntry struct {
 	hash  uint64
-	value scalar
+	row   int
 	count int
 	slot  uint32
 }
@@ -1531,22 +1560,22 @@ func windowExtremaEntries(rows int) (int, bool) {
 }
 
 func windowDistinctCapacity(entries int) (int, error) {
-	if entries < 0 || uint64(entries) > (uint64(math.MaxUint32)+1)/2 ||
-		entries > math.MaxInt/2 {
+	if entries < 0 || uint64(entries) >= uint64(math.MaxUint32) {
 		return 0, errWindowSize
 	}
 	if entries == 0 {
 		return 0, nil
 	}
-	need := entries * 2
-	capacity := 1
-	for capacity < need {
-		if capacity > math.MaxInt/2 {
+	// 16-way SwissTable at 87.5% max load (14/16 slots per group).
+	needSlots := (uint64(entries)*swissMaxLoadDen + swissMaxLoadNum - 1) / swissMaxLoadNum
+	groups := uint64(1)
+	for groups*swissGroupWidth < needSlots {
+		if groups > uint64(math.MaxInt-swissGroupWidth)/(2*swissGroupWidth) {
 			return 0, errWindowSize
 		}
-		capacity <<= 1
+		groups <<= 1
 	}
-	return capacity, nil
+	return int(groups * swissGroupWidth), nil
 }
 
 func windowTile(position, rows, buckets int) (int, error) {
@@ -2335,13 +2364,20 @@ func (e *windowExecutor) resetWindowDistinct(cancel *CancelFlag) error {
 		if err := cancellationCheckpoint(cancel, at); err != nil {
 			return err
 		}
-		e.distinctSlots[e.distinctEntries[at].slot] = 0
+		slot := int(e.distinctEntries[at].slot)
+		e.distinctCtrl[slot] = swissCtrlEmpty
+		if slot < swissGroupWidth {
+			e.distinctCtrl[len(e.distinctSlots)+slot] = swissCtrlEmpty
+		}
+		e.distinctSlots[slot] = 0
 	}
 	e.distinctEntries = e.distinctEntries[:0]
 	return cancellationError(cancel)
 }
 
 func (e *windowExecutor) findWindowDistinct(
+	input *relationSpool,
+	column, row int,
 	value scalar,
 	insert bool,
 	cancel *CancelFlag,
@@ -2350,13 +2386,30 @@ func (e *windowExecutor) findWindowDistinct(
 		return nil, false, errWindowSize
 	}
 	hash := hashJoinValue(e.distinctSeed, value)
-	mask := uint64(len(e.distinctSlots) - 1)
-	for slot, probes := hash&mask, 0; probes < len(e.distinctSlots); probes++ {
+	h2 := byte(hash & 0x7f)
+	g := (hash >> 7) & e.distinctGroupMask
+	numGroups := int(e.distinctGroupMask + 1)
+	step := uint64(1)
+	for probes := 0; probes < numGroups; probes++ {
 		if err := cancellationCheckpoint(cancel, probes); err != nil {
 			return nil, false, err
 		}
-		stored := e.distinctSlots[slot]
-		if stored == 0 {
+		base := int(g * swissGroupWidth)
+		grp := (*[16]byte)(e.distinctCtrl[base:])
+		for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
+			cand := base + bits.TrailingZeros16(matches)
+			entry := &e.distinctEntries[e.distinctSlots[cand]-1]
+			if entry.hash == hash {
+				var existing scalar
+				if column >= 0 {
+					existing = input.columns[column][entry.row]
+				}
+				if compareScalar(existing, value) == 0 {
+					return entry, true, nil
+				}
+			}
+		}
+		if empty := swissMatchEmpty(grp); empty != 0 {
 			if !insert {
 				return nil, false, nil
 			}
@@ -2364,28 +2417,32 @@ func (e *windowExecutor) findWindowDistinct(
 				uint64(len(e.distinctEntries)) >= uint64(math.MaxUint32) {
 				return nil, false, errWindowSize
 			}
+			idx := base + bits.TrailingZeros16(empty)
 			index := len(e.distinctEntries)
 			e.distinctEntries = append(e.distinctEntries, windowDistinctEntry{
-				hash: hash, value: value, slot: uint32(slot),
+				hash: hash, row: row, slot: uint32(idx),
 			})
-			e.distinctSlots[slot] = uint32(index + 1)
+			e.distinctCtrl[idx] = h2
+			if idx < swissGroupWidth {
+				e.distinctCtrl[len(e.distinctSlots)+idx] = h2
+			}
+			e.distinctSlots[idx] = uint32(index + 1)
 			return &e.distinctEntries[index], false, nil
 		}
-		entry := &e.distinctEntries[stored-1]
-		if entry.hash == hash && compareScalar(entry.value, value) == 0 {
-			return entry, true, nil
-		}
-		slot = (slot + 1) & mask
+		g = (g + step) & e.distinctGroupMask
+		step++
 	}
 	return nil, false, errWindowSize
 }
 
 func (e *windowExecutor) addWindowDistinct(
+	input *relationSpool,
+	column, row int,
 	value scalar,
 	function windowFunctionKind,
 	cancel *CancelFlag,
 ) error {
-	entry, _, err := e.findWindowDistinct(value, true, cancel)
+	entry, _, err := e.findWindowDistinct(input, column, row, value, true, cancel)
 	if err != nil {
 		return err
 	}
@@ -2397,15 +2454,15 @@ func (e *windowExecutor) addWindowDistinct(
 	if !first {
 		return nil
 	}
-	entry.value = value
+	entry.row = row
 	if e.aggregate.n == math.MaxInt {
 		return errWindowSize
 	}
-	// The entry retains the value that entered the frame, so the display
+	// The entry retains the row that entered the frame, so the display
 	// scale it carries leaves exactly as it came even when equal values are
 	// spelled differently (1 and 1.0).
 	if function == windowSum || function == windowAvg {
-		if err := e.addWindowNumber(entry.value); err != nil {
+		if err := e.addWindowNumber(value); err != nil {
 			return err
 		}
 	}
@@ -2414,11 +2471,13 @@ func (e *windowExecutor) addWindowDistinct(
 }
 
 func (e *windowExecutor) removeWindowDistinct(
+	input *relationSpool,
+	column int,
 	value scalar,
 	function windowFunctionKind,
 	cancel *CancelFlag,
 ) error {
-	entry, found, err := e.findWindowDistinct(value, false, cancel)
+	entry, found, err := e.findWindowDistinct(input, column, 0, value, false, cancel)
 	if err != nil {
 		return err
 	}
@@ -2430,7 +2489,11 @@ func (e *windowExecutor) removeWindowDistinct(
 		return nil
 	}
 	if function == windowSum || function == windowAvg {
-		if err := e.subtractWindowNumber(entry.value); err != nil {
+		var existing scalar
+		if column >= 0 {
+			existing = input.columns[column][entry.row]
+		}
+		if err := e.subtractWindowNumber(existing); err != nil {
 			return err
 		}
 	}
@@ -2472,7 +2535,7 @@ func (e *windowExecutor) walkDistinct(
 			}
 			row := e.order[partitionStart+hi]
 			if value, include := windowAggregateValue(input, function, row); include {
-				if err := e.addWindowDistinct(value, function.kind, cancel); err != nil {
+				if err := e.addWindowDistinct(input, function.column, row, value, function.kind, cancel); err != nil {
 					return err
 				}
 			}
@@ -2484,7 +2547,7 @@ func (e *windowExecutor) walkDistinct(
 			}
 			row := e.order[partitionStart+lo]
 			if value, include := windowAggregateValue(input, function, row); include {
-				if err := e.removeWindowDistinct(value, function.kind, cancel); err != nil {
+				if err := e.removeWindowDistinct(input, function.column, value, function.kind, cancel); err != nil {
 					return err
 				}
 			}
@@ -2499,7 +2562,7 @@ func (e *windowExecutor) walkDistinct(
 			}
 			row := e.order[partitionStart+at]
 			if value, include := windowAggregateValue(input, function, row); include {
-				if err := e.removeWindowDistinct(value, function.kind, cancel); err != nil {
+				if err := e.removeWindowDistinct(input, function.column, value, function.kind, cancel); err != nil {
 					return err
 				}
 			}
@@ -2523,7 +2586,7 @@ func (e *windowExecutor) walkDistinct(
 			}
 			row := e.order[partitionStart+at]
 			if value, include := windowAggregateValue(input, function, row); include {
-				if err := e.addWindowDistinct(value, function.kind, cancel); err != nil {
+				if err := e.addWindowDistinct(input, function.column, row, value, function.kind, cancel); err != nil {
 					return err
 				}
 			}

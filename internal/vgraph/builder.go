@@ -24,7 +24,7 @@ type Builder struct {
 	normalizerHash [32]byte
 
 	nodes      []NodeMeta
-	keySeen    map[uint64]uint32
+	keySeen    u64U32Map
 	outEdges   [][]CSREdge
 	inDegrees  []uint64
 	spans      []ProvenanceSpan
@@ -52,7 +52,6 @@ func NewBuilder(generation uint64) *Builder {
 	return &Builder{
 		generation: generation,
 		hashSeed:   DefaultHashSeed,
-		keySeen:    make(map[uint64]uint32),
 	}
 }
 
@@ -117,10 +116,10 @@ func (b *Builder) AddNode(meta NodeMeta) (uint32, error) {
 	}
 	id := uint32(len(b.nodes))
 	if meta.KeyHash != 0 {
-		if _, exists := b.keySeen[meta.KeyHash]; exists {
+		if _, exists := b.keySeen.get(meta.KeyHash); exists {
 			return InvalidNodeID, fmt.Errorf("%w: 0x%x", ErrDuplicateKeyHash, meta.KeyHash)
 		}
-		b.keySeen[meta.KeyHash] = id
+		b.keySeen.set(meta.KeyHash, id)
 	}
 	meta.ID = id
 	if meta.Tree == (TreeLink{}) {
@@ -416,7 +415,7 @@ func (b *Builder) buildImage() ([]byte, error) {
 	hyperCount := b.hyperCount
 	docSpanCount := uint64(len(b.docSpans))
 
-	nonZeroKeys := len(b.keySeen)
+	nonZeroKeys := b.keySeen.len()
 	hashCap, err := computeHashCap(nonZeroKeys)
 	if err != nil {
 		return nil, err

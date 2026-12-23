@@ -384,7 +384,7 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 	}
 	slices.Sort(seqNames)
 	snap.sequences = make([]pgCatalogSeqSnap, 0, len(seqNames))
-	d.seqMu.RLock()
+	seqSnap := d.seqSnap.Load()
 	for _, name := range seqNames {
 		sm := d.catalog.Sequences[name]
 		if sm == nil {
@@ -395,16 +395,20 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 			oid:  snap.oids.oidFor("seq:" + name),
 			meta: *sm,
 		}
-		if rt := d.sequences[name]; rt != nil {
-			at := rt.Position()
-			entry.hasLast, entry.lastValue = at.Called, at.Last
+		if seqSnap != nil {
+			if rt := (*seqSnap)[name]; rt != nil {
+				at := rt.Position()
+				entry.hasLast, entry.lastValue = at.Called, at.Last
+			} else {
+				entry.hasLast = sm.Called
+				entry.lastValue = sm.Last
+			}
 		} else {
 			entry.hasLast = sm.Called
 			entry.lastValue = sm.Last
 		}
 		snap.sequences = append(snap.sequences, entry)
 	}
-	d.seqMu.RUnlock()
 	snap.roles = d.snapshotEmbeddedRolesLocked(snap.oids)
 	d.snapshotEmbeddedExtensionsLocked(snap)
 	if d.hnsw != nil {

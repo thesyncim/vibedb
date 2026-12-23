@@ -1907,9 +1907,9 @@ func physicalPeerDigest(peers map[NodeID]PhysicalPeer) [sha256.Size]byte {
 		return slices.Compare(left.NodeID[:], right.NodeID[:])
 	})
 	hash := sha256.New()
-	// v2 adds the certified leaf-key binding to every directory digest. A
-	// restart must never treat a pre-binding cut as the same authority cut.
-	_, _ = hash.Write([]byte("vibedb/raft-transport/physical-peer-directory/v2\x00"))
+	var stateBuf [1]byte
+	const domain = "vibedb/raft-transport/physical-peer-directory/v2\x00"
+	_, _ = hash.Write([]byte(domain))
 	var scalar [8]byte
 	for _, peer := range ordered {
 		_, _ = hash.Write(peer.NodeID[:])
@@ -1921,13 +1921,14 @@ func physicalPeerDigest(peers map[NodeID]PhysicalPeer) [sha256.Size]byte {
 		_, _ = hash.Write(scalar[:])
 		_, _ = hash.Write(peer.ServiceKeyDigest[:])
 		_, _ = hash.Write(peer.EnrollmentDigest[:])
-		_, _ = hash.Write([]byte{byte(peer.State)})
+		stateBuf[0] = byte(peer.State)
+		_, _ = hash.Write(stateBuf[:])
 		binary.BigEndian.PutUint32(scalar[:4], uint32(len(peer.Endpoint)))
 		_, _ = hash.Write(scalar[:4])
 		_, _ = hash.Write([]byte(peer.Endpoint))
 	}
 	var digest [sha256.Size]byte
-	copy(digest[:], hash.Sum(nil))
+	hash.Sum(digest[:0])
 	return digest
 }
 

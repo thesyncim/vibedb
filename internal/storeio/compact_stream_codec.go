@@ -31,6 +31,8 @@ const (
 	compactStreamDeltaPack
 	compactStreamAlphabet
 	compactStreamRankAffine
+	compactStreamStructural
+	compactStreamDictFSST
 	compactStreamKindLimit
 	compactDictionaryHashThreshold = 16
 	compactDictionaryScanPreferred = 128
@@ -84,21 +86,27 @@ type compactAlphabetPlan struct {
 // before reusing this workspace for the next column, so one fixed candidate
 // set serves every stream without per-column allocation churn.
 type compactStreamScratch struct {
-	candidates      [8]compactStreamEncoding
-	data            [8][]byte
-	dict            [8][][]byte
-	dictRowIDs      []uint32
-	dictOrder       []uint32
-	dictRemap       []uint32
-	alphabet        [8][]byte
-	integers        []int64
-	dates           []int32
-	parsed          []uint64
-	dictionaryTable []uint32
-	dictionaryStamp []uint32
-	dictionaryEpoch uint32
-	dictionarySeed  maphash.Seed
-	dictionaryReady bool
+	candidates       [8]compactStreamEncoding
+	data             [8][]byte
+	dict             [8][][]byte
+	dictRowIDs       []uint32
+	dictOrder        []uint32
+	dictRemap        []uint32
+	alphabet         [8][]byte
+	integers         []int64
+	dates            []int32
+	parsed           []uint64
+	dictionaryTable  []uint32
+	dictionaryStamp  []uint32
+	dictionaryEpoch  uint32
+	dictionarySeed   maphash.Seed
+	dictionaryReady  bool
+	noStructural     bool
+	structuralBuf    []byte
+	structuralRows   [][]byte
+	structural       *StructuralScratch
+	tableDict        *TableDict
+	tableDictScratch *TableDictScratch
 }
 
 func (e compactStreamEncoding) encodedBytes() int {
@@ -152,6 +160,14 @@ func encodeCompactScalarStream(values [][]byte) compactStreamEncoding {
 
 func (s *compactStreamScratch) encode(values [][]byte) compactStreamEncoding {
 	return s.encodeShape(values, nil, 0)
+}
+
+func (s *compactStreamScratch) encodeKeys(values [][]byte) compactStreamEncoding {
+	prev := s.noStructural
+	s.noStructural = true
+	enc := s.encodeShape(values, nil, 0)
+	s.noStructural = prev
+	return enc
 }
 
 func (s *compactStreamScratch) encodeShape(values [][]byte, ranks []uint16, leafRows int) compactStreamEncoding {
@@ -264,6 +280,20 @@ func (s *compactStreamScratch) encodeShapeWithRankContext(
 	// this is a representation choice, not a posting index or row-skipping path.
 	preferDictionaryScan := len(s.dict[0]) <= compactDictionaryScanPreferred &&
 		dictionaryBytes <= bestBytes+bestBytes/4
+	if !s.noStructural && len(values) >= 4 && !allDates &&
+		!(len(s.dict[0]) <= compactDictionaryHashThreshold && preferDictionaryScan) {
+		structuralLimit := min(bestBytes, dictionaryBytes)
+		if len(values[0]) >= 2 && values[0][0] == '"' && values[0][len(values[0])-1] == '"' {
+			if st, ok := s.tryEncodeStructuralOrDictFSST(values, structuralLimit); ok {
+				return st
+			}
+		} else if !allIntegers && len(values[0]) > 0 &&
+			(values[0][0] == '-' || values[0][0] >= '0' && values[0][0] <= '9') {
+			if st, ok := s.tryEncodeStructuralALP(values, structuralLimit); ok {
+				return st
+			}
+		}
+	}
 	if dictionaryBytes <= bestBytes || preferDictionaryScan {
 		return s.finishDictionary(values)
 	}
@@ -277,6 +307,154 @@ func (s *compactStreamScratch) encodeShapeWithRankContext(
 		return s.finishAlphabet(2, values, alphabet)
 	}
 	return s.candidates[bestSlot]
+}
+
+// tryEncodeStructuralOrDictFSST checks specialized binary string encoders
+// (Timestamp, UUID, IP) first, then prefers a shared TableDict VFD1 FSST
+// column (zero per-leaf training, 10 B header) before falling back to local
+// per-leaf FSST training.
+func (s *compactStreamScratch) tryEncodeStructuralOrDictFSST(values [][]byte, limit int) (compactStreamEncoding, bool) {
+	if s.tableDict == nil || s.tableDict.FSSTCount() == 0 {
+		return s.tryEncodeStructural(values, limit)
+	}
+	maxPayload := min(limit-compactStreamHeader, int(^uint16(0))+1)
+	if maxPayload <= structuralHdrLen {
+		return compactStreamEncoding{}, false
+	}
+	s.structuralRows = slices.Grow(s.structuralRows[:0], len(values))[:len(values)]
+	rows := s.structuralRows
+	for i, v := range values {
+		if len(v) < 2 || v[0] != '"' || v[len(v)-1] != '"' {
+			return compactStreamEncoding{}, false
+		}
+		rows[i] = v[1 : len(v)-1]
+	}
+	if s.structural == nil {
+		s.structural = new(StructuralScratch)
+	}
+	bestLen := maxPayload
+	bestKind := StructuralRaw
+	dst := s.structuralBuf[:0]
+	if enc, ok := tryEncodeTimestamps(s.structural.candBuf[:0], rows, s.structural); ok {
+		s.structural.candBuf = enc
+		if len(enc) < bestLen {
+			dst = append(dst[:0], enc...)
+			bestLen = len(enc)
+			bestKind = StructuralTimestamp
+		}
+	}
+	if enc, ok := tryEncodeUUIDs(s.structural.candBuf[:0], rows, s.structural); ok {
+		s.structural.candBuf = enc
+		if len(enc) < bestLen {
+			dst = append(dst[:0], enc...)
+			bestLen = len(enc)
+			bestKind = StructuralUUID
+		}
+	}
+	if enc, ok := tryEncodeIPs(s.structural.candBuf[:0], rows, s.structural); ok {
+		s.structural.candBuf = enc
+		if len(enc) < bestLen {
+			dst = append(dst[:0], enc...)
+			bestLen = len(enc)
+			bestKind = StructuralIP
+		}
+	}
+	if bestKind != StructuralRaw {
+		s.structuralBuf = dst
+		if len(dst) > int(^uint16(0)) {
+			return compactStreamEncoding{}, false
+		}
+		return compactStreamEncoding{
+			kind:  compactStreamStructural,
+			count: len(values),
+			data:  dst,
+		}, true
+	}
+	var dictID uint16
+	var dictOK bool
+	s.structural.candBuf, dictID, dictOK = s.tableDict.PickFSSTID(rows, s.structural.candBuf[:0])
+	if dictOK {
+		if s.tableDictScratch == nil {
+			s.tableDictScratch = new(TableDictScratch)
+		}
+		enc, err := s.tableDict.EncodeFSSTColumnInto(s.structuralBuf[:0], dictID, rows, s.tableDictScratch)
+		s.structuralBuf = enc
+		if err == nil && len(enc) < maxPayload && len(enc) <= int(^uint16(0)) {
+			return compactStreamEncoding{
+				kind:  compactStreamDictFSST,
+				count: len(values),
+				data:  enc,
+			}, true
+		}
+	}
+	if enc, ok := tryEncodeFSST(s.structural.candBuf[:0], rows, &s.structural.fsst); ok {
+		s.structural.candBuf = enc
+		if len(enc) < maxPayload && len(enc) <= int(^uint16(0)) {
+			dst = append(s.structuralBuf[:0], enc...)
+			s.structuralBuf = dst
+			return compactStreamEncoding{
+				kind:  compactStreamStructural,
+				count: len(values),
+				data:  dst,
+			}, true
+		}
+	}
+	return compactStreamEncoding{}, false
+}
+
+// tryEncodeStructural compresses JSON-quoted string columns using Timestamp,
+// UUID, IP, or FSST encoding only when the complete stream is strictly smaller
+// than limit bytes. Inner string bytes are kept verbatim (no unescape/re-escape)
+// for exact byte-for-byte round-trip fidelity.
+func (s *compactStreamScratch) tryEncodeStructural(values [][]byte, limit int) (compactStreamEncoding, bool) {
+	maxPayload := min(limit-compactStreamHeader, int(^uint16(0))+1)
+	if maxPayload <= structuralHdrLen {
+		return compactStreamEncoding{}, false
+	}
+	s.structuralRows = slices.Grow(s.structuralRows[:0], len(values))[:len(values)]
+	rows := s.structuralRows
+	for i, v := range values {
+		if len(v) < 2 || v[0] != '"' || v[len(v)-1] != '"' {
+			return compactStreamEncoding{}, false
+		}
+		rows[i] = v[1 : len(v)-1]
+	}
+	if s.structural == nil {
+		s.structural = new(StructuralScratch)
+	}
+	enc, kind := encodeStructuralBestInto(s.structuralBuf[:0], rows, maxPayload, s.structural)
+	s.structuralBuf = enc
+	if kind == StructuralRaw || len(enc) > int(^uint16(0)) {
+		return compactStreamEncoding{}, false
+	}
+	return compactStreamEncoding{
+		kind:  compactStreamStructural,
+		count: len(values),
+		data:  enc,
+	}, true
+}
+
+// tryEncodeStructuralALP compresses unquoted exact JSON decimal columns using
+// ALP1 (dominant scale + FOR / FOR-delta mantissas + exact raw exceptions) only
+// when the complete stream is strictly smaller than limit bytes.
+func (s *compactStreamScratch) tryEncodeStructuralALP(values [][]byte, limit int) (compactStreamEncoding, bool) {
+	maxPayload := min(limit-compactStreamHeader, int(^uint16(0))+1)
+	if maxPayload <= structuralHdrLen+alpHdrLen {
+		return compactStreamEncoding{}, false
+	}
+	if s.structural == nil {
+		s.structural = new(StructuralScratch)
+	}
+	enc, ok := tryEncodeALP(s.structuralBuf[:0], values, &s.structural.alp)
+	s.structuralBuf = enc
+	if !ok || len(enc) >= maxPayload || len(enc) > int(^uint16(0)) {
+		return compactStreamEncoding{}, false
+	}
+	return compactStreamEncoding{
+		kind:  compactStreamStructural,
+		count: len(values),
+		data:  enc,
+	}, true
 }
 
 func constantStream(values [][]byte) bool {
@@ -1498,9 +1676,14 @@ type compactStreamView struct {
 	dictData  []byte
 	data      []byte
 	encoded   int
+	dict      *TableDict
 }
 
 func openCompactStream(src []byte) (compactStreamView, error) {
+	return openCompactStreamWithDict(src, nil)
+}
+
+func openCompactStreamWithDict(src []byte, dict *TableDict) (compactStreamView, error) {
 	corrupt := func(what string) (compactStreamView, error) {
 		return compactStreamView{}, fmt.Errorf("%w: compact stream %s", ErrCommonPrimaryLeafCorrupt, what)
 	}
@@ -1528,6 +1711,7 @@ func openCompactStream(src []byte) (compactStreamView, error) {
 		dictDir:  src[compactStreamHeader : compactStreamHeader+dirBytes],
 		dictData: src[compactStreamHeader+dirBytes : compactStreamHeader+dirBytes+dictBytes],
 		data:     src[compactStreamHeader+dirBytes+dictBytes : total], encoded: total,
+		dict: dict,
 	}
 	previous := uint32(0)
 	for id := 0; id < dictCount; id++ {
@@ -1551,6 +1735,10 @@ func openCompactStream(src []byte) (compactStreamView, error) {
 // already proven by CompactPrimaryStripe admission. It repeats only bounded
 // section arithmetic so point reads and scans do not re-walk the stream.
 func admittedCompactStream(src []byte) (compactStreamView, bool) {
+	return admittedCompactStreamWithDict(src, nil)
+}
+
+func admittedCompactStreamWithDict(src []byte, dict *TableDict) (compactStreamView, bool) {
 	if len(src) < compactStreamHeader {
 		return compactStreamView{}, false
 	}
@@ -1570,6 +1758,7 @@ func admittedCompactStream(src []byte) (compactStreamView, bool) {
 		dictDir:  src[compactStreamHeader : compactStreamHeader+dirBytes],
 		dictData: src[compactStreamHeader+dirBytes : compactStreamHeader+dirBytes+dictBytes],
 		data:     src[compactStreamHeader+dirBytes+dictBytes : total], encoded: total,
+		dict: dict,
 	}, true
 }
 
@@ -1705,6 +1894,22 @@ func (v compactStreamView) validate() error {
 	case compactStreamRankAffine:
 		if !v.validRankAffine() {
 			return corrupt("rank-affine data")
+		}
+	case compactStreamStructural:
+		if v.width != 0 || v.dictCount != 0 {
+			return corrupt("structural metadata")
+		}
+		var col StructuralColumn
+		if err := openStructuralColumnInto(&col, v.data, true); err != nil || col.rows != v.count || col.kind == StructuralRaw {
+			return corrupt("structural data")
+		}
+	case compactStreamDictFSST:
+		if v.width != 0 || v.dictCount != 0 || v.dict == nil {
+			return corrupt("dict-fsst metadata")
+		}
+		var col TableDictFSSTColumn
+		if err := v.dict.OpenFSSTColumn(v.data, &col); err != nil || col.rows != v.count {
+			return corrupt("dict-fsst data")
 		}
 	case compactStreamPrefixInt:
 		if v.width != 0 || v.dictCount != 2 || len(v.data) < 2 ||
@@ -1979,6 +2184,37 @@ func (v compactStreamView) appendValue(dst []byte, row int) ([]byte, bool) {
 		return append(dst, suffix...), true
 	case compactStreamAlphabet:
 		return v.appendAlphabetValue(dst, row)
+	case compactStreamStructural:
+		var col StructuralColumn
+		if err := openStructuralColumnInto(&col, v.data, false); err != nil {
+			return dst[:start], false
+		}
+		quoted := col.kind != StructuralALP
+		if quoted {
+			dst = append(dst, '"')
+		}
+		var err error
+		if dst, err = col.DecodeRow(dst, row); err != nil {
+			return dst[:start], false
+		}
+		if quoted {
+			dst = append(dst, '"')
+		}
+		return dst, true
+	case compactStreamDictFSST:
+		if v.dict == nil {
+			return dst[:start], false
+		}
+		var col TableDictFSSTColumn
+		if !v.dict.openFSSTColumnAdmitted(v.data, &col) {
+			return dst[:start], false
+		}
+		dst = append(dst, '"')
+		var err error
+		if dst, err = col.DecodeRowInto(dst, row); err != nil {
+			return dst[:start], false
+		}
+		return append(dst, '"'), true
 	}
 	return dst, false
 }
@@ -2799,6 +3035,26 @@ func (v compactStreamView) countSpellingEqual(
 	case compactStreamPrefixInt:
 		matched, supported = v.countPrefixIntegerEqual(needle)
 		return matched, scratch, supported
+	case compactStreamStructural:
+		if len(needle) < 2 || needle[0] != '"' || needle[len(needle)-1] != '"' {
+			return 0, scratch, false
+		}
+		var col StructuralColumn
+		if err := openStructuralColumnInto(&col, v.data, false); err != nil || col.kind != StructuralTimestamp {
+			return 0, scratch, false
+		}
+		nanos, sep, frac, suffix, ok := parseTimestampStrict(needle[1 : len(needle)-1])
+		if !ok {
+			return 0, scratch, false
+		}
+		if sep != col.tsSep || frac != col.tsFrac || !bytes.Equal(suffix, col.tsSuffix) {
+			return 0, scratch, true
+		}
+		cnt, err := col.CountTimestampEqual(nanos)
+		if err != nil {
+			return 0, scratch, false
+		}
+		return cnt, scratch, true
 	default:
 		return 0, scratch, false
 	}
