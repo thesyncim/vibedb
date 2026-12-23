@@ -152,11 +152,12 @@ type csb2ColState struct {
 // IPv4/decimal string round-trips, pre-framed CSD1 dictionary entries, and zero
 // heap allocations once warm.
 type CSB2DataRowWriter struct {
-	view      colwire.CSB2FrameView
-	sc        colwire.StreamDictScratch
-	cols      []csb2ColState
-	structCol storeio.StructuralColumn
-	structSc  storeio.StructuralScratch
+	view       colwire.CSB2FrameView
+	sc         colwire.StreamDictScratch
+	cols       []csb2ColState
+	structCol  storeio.StructuralColumn
+	structSc   storeio.StructuralScratch
+	lz4Scratch []byte
 }
 
 // Release drops retained scratch slices when a connection closes.
@@ -344,6 +345,23 @@ func (w *CSB2DataRowWriter) AppendCSB2Batch(
 				rowMaxBytes += colBound
 			}
 
+		case colwire.StreamEncTextLZ4:
+			var err error
+			st.strBytes, st.strRows, w.lz4Scratch, err = colwire.DecodeTextLZ4Into(st.strBytes[:0], st.strRows[:0], w.lz4Scratch, payload, rowCount)
+			if err != nil {
+				rollback()
+				return dst, 0, err
+			}
+			switch st.op {
+			case opString, opJSON, opNumeric:
+				st.emit = csb2EmitBytesRaw
+			case opJSONBBinary:
+				st.emit = csb2EmitBytesJSONBBin
+			default:
+				st.emit = csb2EmitBytesFallback
+			}
+			allBounded = false
+
 		default:
 			rollback()
 			return dst, 0, colwire.ErrStreamBatchCorrupt
@@ -434,7 +452,7 @@ func (w *CSB2DataRowWriter) emitRowsBoundedNoNulls(dst []byte, rowCount, width i
 				binary.BigEndian.PutUint32(dst[at:], 8)
 				binary.BigEndian.PutUint64(dst[at+4:], math.Float64bits(st.floats[row]))
 			case csb2EmitFloat8Text:
-				dst = appendCSB2Float8TextField(dst, st.floats[row])
+				dst = appendCSB2Float8TextBounded(dst, st.floats[row])
 			case csb2EmitDecimalFORBin:
 				v := st.decVals[row]
 				neg := v < 0
@@ -444,7 +462,7 @@ func (w *CSB2DataRowWriter) emitRowsBoundedNoNulls(dst []byte, rowCount, width i
 				}
 				dst = appendNumericField(dst, neg, u, int(st.decScale))
 			case csb2EmitDecimalFORText:
-				dst = appendCSB2DecimalFORText(dst, st.decVals[row], st.decScale)
+				dst = appendCSB2DecimalFORTextBounded(dst, st.decVals[row], st.decScale)
 			case csb2EmitUUIDBin:
 				off := row * 16
 				at := len(dst)
@@ -452,9 +470,9 @@ func (w *CSB2DataRowWriter) emitRowsBoundedNoNulls(dst []byte, rowCount, width i
 				dst[at], dst[at+1], dst[at+2], dst[at+3] = 0, 0, 0, 16
 				copy(dst[at+4:], st.uuidData[off:off+16])
 			case csb2EmitUUIDText:
-				dst = appendCSB2UUIDText(dst, st, row)
+				dst = appendCSB2UUIDTextBounded(dst, st, row)
 			case csb2EmitIPv4Text:
-				dst = appendCSB2IPv4Text(dst, st.ipData[row*4:row*4+4])
+				dst = appendCSB2IPv4TextBounded(dst, st.ipData[row*4:row*4+4])
 			case csb2EmitTimestampUTCBin:
 				delta := csb2UnpackBitsAt(st.tsData, row, st.tsWidth)
 				unixMicros := st.tsBase + int64(delta)*st.tsScale
@@ -465,11 +483,11 @@ func (w *CSB2DataRowWriter) emitRowsBoundedNoNulls(dst []byte, rowCount, width i
 			case csb2EmitTimestampUTCText:
 				delta := csb2UnpackBitsAt(st.tsData, row, st.tsWidth)
 				unixMicros := st.tsBase + int64(delta)*st.tsScale
-				dst = appendCSB2TimestampTextCached(dst, st, unixMicros, false)
+				dst = appendCSB2TimestampTextBounded(dst, st, unixMicros, false)
 			case csb2EmitTimestampTZUTCText:
 				delta := csb2UnpackBitsAt(st.tsData, row, st.tsWidth)
 				unixMicros := st.tsBase + int64(delta)*st.tsScale
-				dst = appendCSB2TimestampTextCached(dst, st, unixMicros, true)
+				dst = appendCSB2TimestampTextBounded(dst, st, unixMicros, true)
 			case csb2EmitDictFramed:
 				id := int(st.dictIDs[row])
 				if id < 0 || id >= st.dictCount {
@@ -479,7 +497,23 @@ func (w *CSB2DataRowWriter) emitRowsBoundedNoNulls(dst []byte, rowCount, width i
 				at := len(dst)
 				n := e - s
 				dst = dst[:at+n]
-				copy(dst[at:], st.dictData[s:e])
+				src := st.dictData[s:e]
+				if n <= 16 {
+					out := dst[at : at+n]
+					if n >= 8 {
+						binary.LittleEndian.PutUint64(out, binary.LittleEndian.Uint64(src))
+						binary.LittleEndian.PutUint64(out[n-8:], binary.LittleEndian.Uint64(src[n-8:]))
+					} else if n >= 4 {
+						binary.LittleEndian.PutUint32(out, binary.LittleEndian.Uint32(src))
+						binary.LittleEndian.PutUint32(out[n-4:], binary.LittleEndian.Uint32(src[n-4:]))
+					} else if n > 0 {
+						out[0] = src[0]
+						out[n>>1] = src[n>>1]
+						out[n-1] = src[n-1]
+					}
+				} else {
+					copy(dst[at:], src)
+				}
 			default:
 				var err error
 				dst, err = emitCellBounded(dst, st, row)
@@ -851,14 +885,19 @@ func (w *CSB2DataRowWriter) prepareStructuralColumn(st *csb2ColState, payload []
 }
 
 func appendCSB2UUIDText(dst []byte, st *csb2ColState, row int) []byte {
+	at := len(dst)
+	if cap(dst)-at < 40 {
+		dst = slices.Grow(dst, 40)
+	}
+	return appendCSB2UUIDTextBounded(dst, st, row)
+}
+
+func appendCSB2UUIDTextBounded(dst []byte, st *csb2ColState, row int) []byte {
 	off := row * 16
 	src := st.uuidData[off : off+16]
 	_ = src[15]
 	upper := st.uuidMode == 1 || (st.uuidMode == 2 && (st.uuidBits[row>>3]>>(uint(row)&7))&1 != 0)
 	at := len(dst)
-	if cap(dst)-at < 40 {
-		dst = slices.Grow(dst, 40)
-	}
 	dst = dst[:at+40]
 	out := dst[at : at+40]
 	_ = out[39]
@@ -913,26 +952,146 @@ func appendCSB2IPv4Text(dst, ip []byte) []byte {
 	if cap(dst)-at < 19 {
 		dst = slices.Grow(dst, 19)
 	}
+	return appendCSB2IPv4TextBounded(dst, ip)
+}
+
+// appendCSB2IPv4TextBounded formats 4 octets branchlessly into caller-reserved dst
+// (caller guarantees cap(dst)-len(dst) >= 19).
+func appendCSB2IPv4TextBounded(dst, ip []byte) []byte {
+	at := len(dst)
 	dst = dst[:at+19]
-	pos := at + 4
-	for oi := range 4 {
-		if oi > 0 {
-			dst[pos] = '.'
-			pos++
-		}
-		e := csb2IPv4Octets[ip[oi]]
-		n := int(e[0])
-		dst[pos] = e[1]
-		if n >= 2 {
-			dst[pos+1] = e[2]
-			if n == 3 {
-				dst[pos+2] = e[3]
+	out := dst[at : at+19]
+	_ = out[18]
+	_ = ip[3]
+	lut := &csb2IPv4Octets
+	pos := 4
+
+	e0 := lut[ip[0]]
+	out[pos], out[pos+1], out[pos+2] = e0[1], e0[2], e0[3]
+	pos += int(e0[0])
+	out[pos] = '.'
+	pos++
+
+	e1 := lut[ip[1]]
+	out[pos], out[pos+1], out[pos+2] = e1[1], e1[2], e1[3]
+	pos += int(e1[0])
+	out[pos] = '.'
+	pos++
+
+	e2 := lut[ip[2]]
+	out[pos], out[pos+1], out[pos+2] = e2[1], e2[2], e2[3]
+	pos += int(e2[0])
+	out[pos] = '.'
+	pos++
+
+	e3 := lut[ip[3]]
+	out[pos], out[pos+1], out[pos+2] = e3[1], e3[2], e3[3]
+	pos += int(e3[0])
+
+	out[0], out[1], out[2], out[3] = 0, 0, 0, byte(pos-4)
+	return dst[:at+pos]
+}
+
+func appendCSB2Float8TextBounded(dst []byte, v float64) []byte {
+	abs := math.Abs(v)
+	if abs >= 0.1 && abs < 1e6 {
+		t := int64(math.Round(v * 10))
+		if float64(t)/10 == v {
+			at := len(dst)
+			dst = dst[:at+28]
+			out := dst[at : at+28]
+			_ = out[27]
+			p := 4
+			if t < 0 {
+				out[p] = '-'
+				p++
+				t = -t
 			}
+			u := uint64(t)
+			q := u / 10
+			rem := byte('0' + (u - q*10))
+			var tmp [12]byte
+			tp := len(tmp)
+			if q == 0 {
+				tp--
+				tmp[tp] = '0'
+			} else {
+				for q >= 100 {
+					q2 := q / 100
+					r := (q - q2*100) * 2
+					tp -= 2
+					tmp[tp], tmp[tp+1] = digitPairs[r], digitPairs[r+1]
+					q = q2
+				}
+				if q >= 10 {
+					r := q * 2
+					tp -= 2
+					tmp[tp], tmp[tp+1] = digitPairs[r], digitPairs[r+1]
+				} else {
+					tp--
+					tmp[tp] = byte('0' + q)
+				}
+			}
+			p += copy(out[p:], tmp[tp:])
+			if rem != '0' {
+				out[p] = '.'
+				out[p+1] = rem
+				p += 2
+			}
+			out[0], out[1], out[2], out[3] = 0, 0, 0, byte(p-4)
+			return dst[:at+p]
 		}
-		pos += n
 	}
-	dst[at], dst[at+1], dst[at+2], dst[at+3] = 0, 0, 0, byte(pos-at-4)
-	return dst[:pos]
+	return appendCSB2Float8TextField(dst, v)
+}
+
+func appendCSB2DecimalFORTextBounded(dst []byte, mant int64, scale uint8) []byte {
+	neg := mant < 0
+	u := uint64(mant)
+	if neg {
+		u = 0 - u
+	}
+	if scale == 2 && u < 1_000_000_000 {
+		at := len(dst)
+		dst = dst[:at+24]
+		out := dst[at : at+24]
+		_ = out[23]
+		p := 4
+		if neg {
+			out[p] = '-'
+			p++
+		}
+		whole := u / 100
+		frac := (u - whole*100) * 2
+		if whole == 0 {
+			out[p], out[p+1], out[p+2], out[p+3] = '0', '.', digitPairs[frac], digitPairs[frac+1]
+			p += 4
+		} else {
+			var tmp [12]byte
+			tp := len(tmp)
+			for whole >= 100 {
+				q := whole / 100
+				r := (whole - q*100) * 2
+				tp -= 2
+				tmp[tp], tmp[tp+1] = digitPairs[r], digitPairs[r+1]
+				whole = q
+			}
+			if whole >= 10 {
+				r := whole * 2
+				tp -= 2
+				tmp[tp], tmp[tp+1] = digitPairs[r], digitPairs[r+1]
+			} else {
+				tp--
+				tmp[tp] = byte('0' + whole)
+			}
+			p += copy(out[p:], tmp[tp:])
+			out[p], out[p+1], out[p+2] = '.', digitPairs[frac], digitPairs[frac+1]
+			p += 3
+		}
+		out[0], out[1], out[2], out[3] = 0, 0, 0, byte(p-4)
+		return dst[:at+p]
+	}
+	return appendCSB2DecimalFORText(dst, mant, scale)
 }
 
 func appendCSB2Float8TextField(dst []byte, v float64) []byte {
@@ -1295,6 +1454,14 @@ func parsePlainDecimalBytes(number []byte) (neg bool, digits uint64, scale int, 
 }
 
 func appendCSB2TimestampTextCached(dst []byte, st *csb2ColState, unixMicros int64, withTZ bool) []byte {
+	at := len(dst)
+	if cap(dst)-at < 40 {
+		dst = slices.Grow(dst, 40)
+	}
+	return appendCSB2TimestampTextBounded(dst, st, unixMicros, withTZ)
+}
+
+func appendCSB2TimestampTextBounded(dst []byte, st *csb2ColState, unixMicros int64, withTZ bool) []byte {
 	sec := unixMicros / 1_000_000
 	micros := int(unixMicros - sec*1_000_000)
 	if micros < 0 {
@@ -1302,13 +1469,14 @@ func appendCSB2TimestampTextCached(dst []byte, st *csb2ColState, unixMicros int6
 		sec--
 	}
 	at := len(dst)
-	if cap(dst)-at < 40 {
-		dst = slices.Grow(dst, 40)
-	}
 	dst = dst[:at+23]
 	dst[at], dst[at+1], dst[at+2] = 0, 0, 0
 	if sec == st.tsLastS {
-		copy(dst[at+4:], st.tsSecBuf[:])
+		out := dst[at+4 : at+23]
+		buf := &st.tsSecBuf
+		binary.LittleEndian.PutUint64(out[0:8], binary.LittleEndian.Uint64(buf[0:8]))
+		binary.LittleEndian.PutUint64(out[8:16], binary.LittleEndian.Uint64(buf[8:16]))
+		binary.LittleEndian.PutUint32(out[15:19], binary.LittleEndian.Uint32(buf[15:19]))
 	} else {
 		days := sec / 86_400
 		secOfDay := int(sec - days*86_400)
@@ -1340,7 +1508,7 @@ func appendCSB2TimestampTextCached(dst []byte, st *csb2ColState, unixMicros int6
 				digitPairs[se], digitPairs[se+1],
 			}
 			st.tsLastS = sec
-			copy(dst[at+4:], st.tsSecBuf[:])
+			copy(dst[at+4:at+23], st.tsSecBuf[:])
 		} else {
 			dst = dst[:at+4]
 			dst = append(appendISODate(dst, y, m, d), ' ')
@@ -1356,19 +1524,37 @@ func appendCSB2TimestampTextCached(dst []byte, st *csb2ColState, unixMicros int6
 	}
 	if micros > 0 {
 		pos := len(dst)
-		d01 := (micros / 10000) * 2
-		d23 := ((micros / 100) % 100) * 2
-		d45 := (micros % 100) * 2
-		dst = dst[:pos+7]
-		dst[pos] = '.'
-		dst[pos+1], dst[pos+2] = digitPairs[d01], digitPairs[d01+1]
-		dst[pos+3], dst[pos+4] = digitPairs[d23], digitPairs[d23+1]
-		dst[pos+5], dst[pos+6] = digitPairs[d45], digitPairs[d45+1]
-		end := pos + 7
-		for end > pos+1 && dst[end-1] == '0' {
-			end--
+		if micros%1000 == 0 {
+			ms := micros / 1000
+			d0 := ms / 100
+			d12 := (ms - d0*100) * 2
+			dst = dst[:pos+4]
+			dst[pos] = '.'
+			dst[pos+1] = byte('0' + d0)
+			dst[pos+2], dst[pos+3] = digitPairs[d12], digitPairs[d12+1]
+			end := pos + 4
+			if dst[end-1] == '0' {
+				end--
+				if dst[end-1] == '0' {
+					end--
+				}
+			}
+			dst = dst[:end]
+		} else {
+			d01 := (micros / 10000) * 2
+			d23 := ((micros / 100) % 100) * 2
+			d45 := (micros % 100) * 2
+			dst = dst[:pos+7]
+			dst[pos] = '.'
+			dst[pos+1], dst[pos+2] = digitPairs[d01], digitPairs[d01+1]
+			dst[pos+3], dst[pos+4] = digitPairs[d23], digitPairs[d23+1]
+			dst[pos+5], dst[pos+6] = digitPairs[d45], digitPairs[d45+1]
+			end := pos + 7
+			for end > pos+1 && dst[end-1] == '0' {
+				end--
+			}
+			dst = dst[:end]
 		}
-		dst = dst[:end]
 	}
 	if withTZ {
 		pos := len(dst)

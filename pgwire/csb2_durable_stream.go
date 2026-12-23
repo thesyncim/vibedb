@@ -398,6 +398,25 @@ func (e *CSB2StreamEmitter) fillColumn(col, rows, words int, blk *storeio.Column
 			e.strBuf[col] = scratch
 			return hasNull, nil
 		}
+		if blk.Kind == storeio.ColumnBlockJSON && blk.Nulls == nil {
+			spans := blk.Spans
+			data := blk.Data
+			for r := range rows {
+				sp := spans[r]
+				raw := data[sp.Start:sp.End]
+				if len(raw) == 4 && string(raw) == "null" {
+					dst[r] = csb2ZeroBytes
+					markNull(r)
+					continue
+				}
+				if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+					raw = raw[1 : len(raw)-1]
+				}
+				dst[r] = raw
+			}
+			e.strBuf[col] = scratch
+			return hasNull, nil
+		}
 		vi := 0
 		for r := range rows {
 			if isMissing(r) {
@@ -527,6 +546,36 @@ func (e *CSB2StreamEmitter) fillColumn(col, rows, words int, blk *storeio.Column
 				if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
 					inner := raw[1 : len(raw)-1]
 					if bytes.IndexByte(inner, '\\') < 0 {
+						dst[r] = inner
+						continue
+					}
+					var uerr error
+					scratch, dst[r], uerr = csb2AppendUnescapeJSON(scratch, inner)
+					if uerr != nil {
+						return false, uerr
+					}
+					continue
+				}
+				dst[r] = raw
+			}
+			e.strBuf[col] = scratch
+			return hasNull, nil
+		}
+		if blk.Kind == storeio.ColumnBlockJSON && blk.Nulls == nil {
+			spans := blk.Spans
+			data := blk.Data
+			noEsc := bytes.IndexByte(data, '\\') < 0
+			for r := range rows {
+				sp := spans[r]
+				raw := data[sp.Start:sp.End]
+				if len(raw) == 4 && string(raw) == "null" {
+					dst[r] = nil
+					markNull(r)
+					continue
+				}
+				if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+					inner := raw[1 : len(raw)-1]
+					if noEsc || bytes.IndexByte(inner, '\\') < 0 {
 						dst[r] = inner
 						continue
 					}

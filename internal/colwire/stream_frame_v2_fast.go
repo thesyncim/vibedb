@@ -5,6 +5,8 @@ import (
 	"math/bits"
 	"slices"
 
+	"github.com/pierrec/lz4/v4"
+
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -279,8 +281,10 @@ func tryAppendIPv4CSW1Fast(dst []byte, rows [][]byte, fs *csb2FastScratch) ([]by
 		if slen < 7 || slen > 15 {
 			return dst, false
 		}
+		s = s[:slen]
 		pos := 0
 		o := buf[i*4 : i*4+4]
+		_ = o[3]
 		for oi := range 4 {
 			if pos >= slen {
 				return dst, false
@@ -684,4 +688,279 @@ func tryAppendDecimalFORCSW1Fast(dst []byte, rows [][]byte, fs *csb2FastScratch)
 	fs.packed = columnbatch.PackFORInt64(fs.packed[:0], vals, minV, bw)
 	dst = append(dst, fs.packed...)
 	return appendCSW1Wrap(dst, CSWKindALPDecimal, n, start), true
+}
+
+const (
+	csb2TextLZ4ModeRaw        uint8 = 0
+	csb2TextLZ4ModeFrontCoded uint8 = 1
+	csb2TextLZ4HeaderBytes          = 5 // mode(1) + rawLen(4 LE)
+	csb2MaxTextLZ4RawBytes          = 64 << 20
+	csb2TextLZ4MinRows              = 16
+)
+
+func ensureCSB2LZ4Compressor(fs *csb2FastScratch) *lz4.Compressor {
+	if fs.lz4Comp == nil {
+		fs.lz4Comp = &lz4.Compressor{}
+	}
+	return fs.lz4Comp
+}
+
+// encodeTextRawLenBuf writes uvarint(len(r)) + r for every row into dst.
+func encodeTextRawLenBuf(dst []byte, rows [][]byte) []byte {
+	total := 0
+	for _, r := range rows {
+		if len(r) < 128 {
+			total += 1 + len(r)
+		} else {
+			total += binary.MaxVarintLen64 + len(r)
+		}
+	}
+	dst = slices.Grow(dst[:0], total)
+	var vbuf [binary.MaxVarintLen64]byte
+	for _, r := range rows {
+		n := len(r)
+		if n < 128 {
+			dst = append(dst, byte(n))
+		} else {
+			vn := binary.PutUvarint(vbuf[:], uint64(n))
+			dst = append(dst, vbuf[:vn]...)
+		}
+		dst = append(dst, r...)
+	}
+	return dst
+}
+
+// encodeTextFrontCodedBuf writes uvarint(lcp) + uvarint(suffixLen) + suffix for each row.
+func encodeTextFrontCodedBuf(dst []byte, rows [][]byte) []byte {
+	total := 0
+	for _, r := range rows {
+		total += 2 + len(r)
+	}
+	dst = slices.Grow(dst[:0], total)
+	var vbuf [binary.MaxVarintLen64]byte
+	var prev []byte
+	for _, r := range rows {
+		maxP := min(len(prev), len(r))
+		p := 0
+		for p+8 <= maxP && binary.LittleEndian.Uint64(prev[p:]) == binary.LittleEndian.Uint64(r[p:]) {
+			p += 8
+		}
+		for p < maxP && prev[p] == r[p] {
+			p++
+		}
+		sufLen := len(r) - p
+		if p < 128 && sufLen < 128 {
+			dst = append(dst, byte(p), byte(sufLen))
+		} else {
+			vn := binary.PutUvarint(vbuf[:], uint64(p))
+			dst = append(dst, vbuf[:vn]...)
+			vn = binary.PutUvarint(vbuf[:], uint64(sufLen))
+			dst = append(dst, vbuf[:vn]...)
+		}
+		dst = append(dst, r[p:]...)
+		prev = r
+	}
+	return dst
+}
+
+// encodeStructuralOrTextLZ4Into tries fast LZ4(raw) and LZ4(front-coded)
+// before falling back to FSST/CSW1 training so repetitive/structured high-card
+// text skips FSST symbol-table construction when LZ4 already beats 2x compression.
+func encodeStructuralOrTextLZ4Into(dst []byte, rows [][]byte, sc *StreamDictScratch, fs *csb2FastScratch) ([]byte, StreamColEnc) {
+	bestLen := int(^uint(0) >> 1)
+	bestMode := uint8(255)
+	bestRawLen := 0
+	bestStart := 0
+	rawBytes := 0
+	for _, r := range rows {
+		rawBytes += len(r)
+	}
+
+	if len(rows) >= csb2TextLZ4MinRows {
+		comp := ensureCSB2LZ4Compressor(fs)
+		tryMode := func(mode uint8, raw []byte) {
+			if len(raw) == 0 || len(raw) > csb2MaxTextLZ4RawBytes {
+				return
+			}
+			bound := lz4.CompressBlockBound(len(raw))
+			if cap(fs.lz4Dst) < csb2TextLZ4HeaderBytes+bound {
+				fs.lz4Dst = make([]byte, csb2TextLZ4HeaderBytes+bound)
+			}
+			out := fs.lz4Dst[:csb2TextLZ4HeaderBytes+bound]
+			cn, err := comp.CompressBlock(raw, out[csb2TextLZ4HeaderBytes:])
+			if err != nil || cn == 0 {
+				return
+			}
+			total := csb2TextLZ4HeaderBytes + cn
+			if total < bestLen {
+				bestLen = total
+				bestMode = mode
+				bestRawLen = len(raw)
+				bestStart = 0
+				out[0] = mode
+				binary.LittleEndian.PutUint32(out[1:5], uint32(bestRawLen))
+			}
+		}
+
+		// Try front-coded LCP + suffix + LZ4 first when adjacent rows share a prefix.
+		tryFC := len(rows) >= 2 && len(rows[0]) >= 4 && len(rows[1]) >= 4 &&
+			binary.LittleEndian.Uint32(rows[0][:4]) == binary.LittleEndian.Uint32(rows[1][:4])
+		if tryFC {
+			raw1 := encodeTextFrontCodedBuf(fs.lz4Src, rows)
+			fs.lz4Src = raw1
+			tryMode(csb2TextLZ4ModeFrontCoded, raw1)
+			if bestMode == csb2TextLZ4ModeFrontCoded {
+				if cap(fs.rawBuf) < bestLen {
+					fs.rawBuf = make([]byte, bestLen)
+				}
+				fs.rawBuf = fs.rawBuf[:bestLen]
+				copy(fs.rawBuf, fs.lz4Dst[:bestLen])
+				bestStart = 0
+			}
+		}
+
+		// Skip raw+LZ4 if front-coded+LZ4 already compressed below 0.30x (huge win).
+		if bestMode == 255 || bestLen*10 > rawBytes*3 {
+			raw0 := encodeTextRawLenBuf(fs.lz4Src, rows)
+			fs.lz4Src = raw0
+			prevBest := bestMode
+			tryMode(csb2TextLZ4ModeRaw, raw0)
+			if bestMode == csb2TextLZ4ModeRaw {
+				bestStart = 1 // winner sits in fs.lz4Dst[:bestLen]
+			} else if prevBest == csb2TextLZ4ModeFrontCoded {
+				bestStart = 0 // winner saved in fs.rawBuf[:bestLen]
+			}
+		}
+	}
+
+	// Only pay for FSST training when LZ4 did not already beat 2x compression.
+	if bestMode == 255 || bestLen*2 > rawBytes {
+		csw, _ := EncodeStructuralWireInto(fs.cswTmp[:0], rows, sc)
+		fs.cswTmp = csw
+		if len(csw) <= bestLen {
+			return append(dst, csw...), StreamEncStructural
+		}
+	}
+	if bestStart == 0 {
+		return append(dst, fs.rawBuf[:bestLen]...), StreamEncTextLZ4
+	}
+	return append(dst, fs.lz4Dst[:bestLen]...), StreamEncTextLZ4
+}
+
+// DecodeTextLZ4Into decodes a StreamEncTextLZ4 column payload strictly
+// fail-closed into dstBytes and dstRows with zero heap allocations once warm.
+func DecodeTextLZ4Into(dstBytes []byte, dstRows [][]byte, lz4Buf, payload []byte, rowCount int) ([]byte, [][]byte, []byte, error) {
+	if rowCount < 0 || rowCount > streamBatchMaxRows || len(payload) < csb2TextLZ4HeaderBytes {
+		return dstBytes, dstRows, lz4Buf, ErrStreamBatchCorrupt
+	}
+	mode := payload[0]
+	rawLen := int(binary.LittleEndian.Uint32(payload[1:5]))
+	if (mode != csb2TextLZ4ModeRaw && mode != csb2TextLZ4ModeFrontCoded) ||
+		rawLen < 0 || rawLen > csb2MaxTextLZ4RawBytes {
+		return dstBytes, dstRows, lz4Buf, ErrStreamBatchCorrupt
+	}
+	if cap(lz4Buf) < rawLen {
+		lz4Buf = make([]byte, rawLen)
+	} else {
+		lz4Buf = lz4Buf[:rawLen]
+	}
+	n, err := lz4.UncompressBlock(payload[csb2TextLZ4HeaderBytes:], lz4Buf)
+	if err != nil || n != rawLen {
+		return dstBytes, dstRows, lz4Buf, ErrStreamBatchCorrupt
+	}
+	raw := lz4Buf[:n]
+
+	if cap(dstRows) < rowCount {
+		dstRows = make([][]byte, rowCount)
+	} else {
+		dstRows = dstRows[:rowCount]
+	}
+	dstBytes = dstBytes[:0]
+
+	pos := 0
+	if mode == csb2TextLZ4ModeRaw {
+		if cap(dstBytes) < rawLen {
+			dstBytes = make([]byte, 0, rawLen)
+		}
+		for i := range rowCount {
+			if pos >= len(raw) {
+				return dstBytes, dstRows, lz4Buf, ErrStreamBatchCorrupt
+			}
+			var slen uint64
+			if b := raw[pos]; b < 128 {
+				slen = uint64(b)
+				pos++
+			} else {
+				v, vn := binary.Uvarint(raw[pos:])
+				if vn <= 0 {
+					return dstBytes, dstRows, lz4Buf, ErrStreamBatchCorrupt
+				}
+				slen = v
+				pos += vn
+			}
+			if slen > uint64(len(raw)-pos) {
+				return dstBytes, dstRows, lz4Buf, ErrStreamBatchCorrupt
+			}
+			s := len(dstBytes)
+			dstBytes = append(dstBytes, raw[pos:pos+int(slen)]...)
+			dstRows[i] = dstBytes[s:]
+			pos += int(slen)
+		}
+	} else {
+		// Front-coded: rebuild full strings contiguously into dstBytes.
+		prevStart, prevEnd := 0, 0
+		for i := range rowCount {
+			if pos >= len(raw) {
+				return dstBytes, dstRows, lz4Buf, ErrStreamBatchCorrupt
+			}
+			var lcp uint64
+			if b := raw[pos]; b < 128 {
+				lcp = uint64(b)
+				pos++
+			} else {
+				v, vn := binary.Uvarint(raw[pos:])
+				if vn <= 0 {
+					return dstBytes, dstRows, lz4Buf, ErrStreamBatchCorrupt
+				}
+				lcp = v
+				pos += vn
+			}
+			if pos >= len(raw) {
+				return dstBytes, dstRows, lz4Buf, ErrStreamBatchCorrupt
+			}
+			var sufLen uint64
+			if b := raw[pos]; b < 128 {
+				sufLen = uint64(b)
+				pos++
+			} else {
+				v, vn := binary.Uvarint(raw[pos:])
+				if vn <= 0 {
+					return dstBytes, dstRows, lz4Buf, ErrStreamBatchCorrupt
+				}
+				sufLen = v
+				pos += vn
+			}
+			prevLen := prevEnd - prevStart
+			if lcp > uint64(prevLen) || sufLen > uint64(len(raw)-pos) {
+				return dstBytes, dstRows, lz4Buf, ErrStreamBatchCorrupt
+			}
+			rowLen := int(lcp) + int(sufLen)
+			s := len(dstBytes)
+			if cap(dstBytes)-s < rowLen {
+				// Grow cleanly while preserving prev bytes before slicing.
+				dstBytes = slices.Grow(dstBytes, rowLen)
+			}
+			dstBytes = dstBytes[:s+rowLen]
+			copy(dstBytes[s:], dstBytes[prevStart:prevStart+int(lcp)])
+			copy(dstBytes[s+int(lcp):], raw[pos:pos+int(sufLen)])
+			pos += int(sufLen)
+			prevStart, prevEnd = s, s+rowLen
+			dstRows[i] = dstBytes[prevStart:prevEnd]
+		}
+	}
+
+	if pos != len(raw) {
+		return dstBytes, dstRows, lz4Buf, ErrStreamBatchCorrupt
+	}
+	return dstBytes, dstRows, lz4Buf, nil
 }
