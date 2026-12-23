@@ -175,7 +175,17 @@ func makeDistFences(dist string, count int) ([][]byte, int) {
 		for i := 1; i < count; i++ {
 			fences[i] = fmt.Appendf(nil, "f%06d", i)
 		}
-		activeExpect = -1
+		activeExpect = 1
+	case "prefix_doc_8digit":
+		for i := 1; i < count; i++ {
+			fences[i] = fmt.Appendf(nil, "doc:%08d", i)
+		}
+		activeExpect = 1
+	case "pure_digits":
+		for i := 1; i < count; i++ {
+			fences[i] = fmt.Appendf(nil, "%06d", i)
+		}
+		activeExpect = 1
 	}
 	return fences, activeExpect
 }
@@ -183,7 +193,8 @@ func makeDistFences(dist string, count int) ([][]byte, int) {
 func TestVLI1RouterParityAcrossDistributionsAndSizes(t *testing.T) {
 	dists := []string{
 		"seq_u64", "timestamps", "jittered_ts", "random_u64",
-		"uuid_prefix", "zipfian", "dup_prefix_ties", "long_ties_same_window", "ascii_decimal",
+		"uuid_prefix", "zipfian", "dup_prefix_ties", "long_ties_same_window",
+		"ascii_decimal", "prefix_doc_8digit", "pure_digits",
 	}
 	sizes := []int{1, 2, 16, 17, 100, 128, 129, 1024, 8320}
 	for _, dist := range dists {
@@ -236,7 +247,7 @@ func TestVLI1RouterParityAcrossDistributionsAndSizes(t *testing.T) {
 }
 
 func TestVLI1RouterZeroAllocsWarm(t *testing.T) {
-	for _, dist := range []string{"seq_u64", "jittered_ts", "uuid_prefix", "zipfian"} {
+	for _, dist := range []string{"seq_u64", "jittered_ts", "uuid_prefix", "zipfian", "ascii_decimal", "prefix_doc_8digit", "pure_digits"} {
 		fences, _ := makeDistFences(dist, 16384)
 		router := buildTestRouterFromFences(t, fences)
 		probe := fences[8191]
@@ -372,14 +383,148 @@ func clearVLI1Recursive(n *residentRouteNode) {
 	if n == nil {
 		return
 	}
-	n.vli1.active = 0
+	if n.vli1.mode == vli1ModeASCIIDecimal {
+		skip := n.searchSkip
+		if len(n.children) != 0 {
+			for i := range n.children {
+				f := n.children[i].first
+				if len(f) >= skip {
+					n.searchKeys[i] = packLexicalWindow(f[skip:])
+				} else {
+					n.searchKeys[i] = 0
+				}
+			}
+		} else {
+			for i := range n.leaves {
+				f := n.leaves[i].fence
+				if len(f) >= skip {
+					n.searchKeys[i] = packLexicalWindow(f[skip:])
+				} else {
+					n.searchKeys[i] = 0
+				}
+			}
+		}
+	}
+	n.vli1 = vli1Model{}
 	for _, c := range n.children {
 		clearVLI1Recursive(c)
 	}
 }
 
+func TestVLI1ASCIIDecimalSWARAndEdges(t *testing.T) {
+	// Validate lengths 1..19 including single SWAR (8), dual SWAR (16), and max (19).
+	digits := []byte("1234567890123456789")
+	var want uint64
+	for n := 1; n <= 19; n++ {
+		want = want*10 + uint64(digits[n-1]-'0')
+		got, ok := parseASCIIDecimal(digits[:n])
+		if !ok || got != want {
+			t.Fatalf("len=%d got=(%d,%v) want=(%d,true)", n, got, ok, want)
+		}
+		// Flip every byte position to non-digits spanning boundary bytes.
+		buf := append([]byte(nil), digits[:n]...)
+		for pos := range n {
+			orig := buf[pos]
+			for _, bad := range []byte{0x00, '/', ':', '@', 'a', 0x7f, 0x80, 0xb0, 0xff} {
+				buf[pos] = bad
+				if _, ok := parseASCIIDecimal(buf); ok {
+					t.Fatalf("len=%d pos=%d bad=0x%02x unexpectedly accepted", n, pos, bad)
+				}
+			}
+			buf[pos] = orig
+		}
+	}
+	if _, ok := parseASCIIDecimal(nil); ok {
+		t.Fatal("empty slice unexpectedly accepted")
+	}
+	if _, ok := parseASCIIDecimal([]byte("12345678901234567890")); ok {
+		t.Fatal("20-digit slice unexpectedly accepted")
+	}
+
+	// Verify consecutive ASCII-decimal leaves activate unit-slope (slope==0, maxErr==0)
+	// across multi-level trees and exact routing on non-conforming probes.
+	for _, tc := range []struct {
+		name string
+		gen  func(i int) []byte
+	}{
+		{"doc_8", func(i int) []byte { return fmt.Appendf(nil, "doc:%08d", i) }},
+		{"user_5", func(i int) []byte { return fmt.Appendf(nil, "user:%05d", i) }},
+		{"order_16", func(i int) []byte { return fmt.Appendf(nil, "order:%016d", i) }},
+		{"max_19", func(i int) []byte { return fmt.Appendf(nil, "k:%019d", i) }},
+		{"pure_6", func(i int) []byte { return fmt.Appendf(nil, "%06d", i) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const count = 4096
+			fences := make([][]byte, count)
+			fences[0] = nil
+			for i := 1; i < count; i++ {
+				fences[i] = tc.gen(i)
+			}
+			router := buildTestRouterFromFences(t, fences)
+			n := router.tree
+			for len(n.children) != 0 {
+				if n.vli1.active != 1 || n.vli1.mode != vli1ModeASCIIDecimal {
+					t.Fatalf("branch did not activate ASCII-decimal VLI1: %+v", n.vli1)
+				}
+				n = n.children[0]
+			}
+			if n.vli1.active != 1 || n.vli1.mode != vli1ModeASCIIDecimal || n.vli1.maxErr != 0 || n.vli1.slope != 0 {
+				t.Fatalf("leaf did not activate unit-slope ASCII-decimal VLI1: %+v", n.vli1)
+			}
+			probes := [][]byte{
+				nil, []byte(""), []byte("0"), []byte("a"), []byte("z"),
+				fences[1][:len(fences[1])-1],
+				append(append([]byte(nil), fences[1]...), '0'),
+				append(append([]byte(nil), fences[1]...), 'a'),
+				append(append([]byte(nil), fences[512][:len(fences[512])-1]...), 'x'),
+				append(append([]byte(nil), fences[512]...), 'z'),
+				fences[1], fences[127], fences[128], fences[512], fences[count-1],
+			}
+			for _, p := range probes {
+				want := vli1RefFloor(fences, p)
+				route, ok := router.Route(p)
+				if !ok || route.Rank() != want {
+					t.Fatalf("probe=%q got rank=%d ok=%v want=%d", p, route.Rank(), ok, want)
+				}
+			}
+		})
+	}
+
+	// Verify variable-length, non-digit, skewed, and >19-digit-span nodes fail closed cleanly.
+	failClosedCases := []struct {
+		name string
+		gen  func(i int) []byte
+	}{
+		{"varlen", func(i int) []byte { return fmt.Appendf(nil, "doc:%d", i) }},
+		{"nondigit_suffix", func(i int) []byte { return fmt.Appendf(nil, "doc:%06dx", i) }},
+		{"20_digits_wide", func(i int) []byte { return fmt.Appendf(nil, "k:%d%019d", i%10, i) }},
+		{"skewed", func(i int) []byte { return fmt.Appendf(nil, "f%08d", i*i*i) }},
+	}
+	for _, tc := range failClosedCases {
+		t.Run("fail_closed/"+tc.name, func(t *testing.T) {
+			const count = 128
+			fences := make([][]byte, count)
+			fences[0] = nil
+			for i := 1; i < count; i++ {
+				fences[i] = tc.gen(i)
+			}
+			sort.Slice(fences[1:], func(i, j int) bool { return bytes.Compare(fences[i+1], fences[j+1]) < 0 })
+			router := buildTestRouterFromFences(t, fences)
+			if router.tree.vli1.mode == vli1ModeASCIIDecimal {
+				t.Fatalf("%s unexpectedly activated ASCII-decimal VLI1: %+v", tc.name, router.tree.vli1)
+			}
+			for i := 1; i < count; i++ {
+				route, ok := router.Route(fences[i])
+				if !ok || route.Rank() != i {
+					t.Fatalf("%s i=%d got=(%d,%v) want=%d", tc.name, i, route.Rank(), ok, i)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkVLI1RouterLookup(b *testing.B) {
-	for _, dist := range []string{"seq_u64", "jittered_ts", "random_u64", "zipfian"} {
+	for _, dist := range []string{"seq_u64", "jittered_ts", "random_u64", "zipfian", "ascii_decimal", "prefix_doc_8digit"} {
 		for _, count := range []int{1024, 16384, 65536} {
 			b.Run(fmt.Sprintf("%s/leaves=%d", dist, count), func(b *testing.B) {
 				fences, _ := makeDistFences(dist, count)
@@ -387,9 +532,12 @@ func BenchmarkVLI1RouterLookup(b *testing.B) {
 				routerBin := buildTestRouterFromFences(b, fences)
 				clearVLI1Recursive(routerBin.tree)
 				keys := make([][]byte, 1024)
+				ranks := make([]int, 1024)
 				rng := rand.New(rand.NewSource(42))
 				for i := range keys {
-					keys[i] = fences[rng.Intn(count)]
+					idx := rng.Intn(count)
+					keys[i] = fences[idx]
+					ranks[i] = idx
 				}
 				b.Run("bsearch", func(b *testing.B) {
 					b.ReportAllocs()
@@ -397,8 +545,8 @@ func BenchmarkVLI1RouterLookup(b *testing.B) {
 					for b.Loop() {
 						var found bool
 						residentPrimaryRouterScalingRouteSink, found = routerBin.Route(keys[at&1023])
-						if !found {
-							b.Fatal("route missed")
+						if !found || residentPrimaryRouterScalingRouteSink.Rank() != ranks[at&1023] {
+							b.Fatalf("bsearch mismatch at=%d got=%d want=%d", at, residentPrimaryRouterScalingRouteSink.Rank(), ranks[at&1023])
 						}
 						at++
 					}
@@ -409,8 +557,8 @@ func BenchmarkVLI1RouterLookup(b *testing.B) {
 					for b.Loop() {
 						var found bool
 						residentPrimaryRouterScalingRouteSink, found = routerVLI.Route(keys[at&1023])
-						if !found {
-							b.Fatal("route missed")
+						if !found || residentPrimaryRouterScalingRouteSink.Rank() != ranks[at&1023] {
+							b.Fatalf("vli1 mismatch at=%d got=%d want=%d", at, residentPrimaryRouterScalingRouteSink.Rank(), ranks[at&1023])
 						}
 						at++
 					}
