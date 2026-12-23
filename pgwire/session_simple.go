@@ -1,0 +1,600 @@
+package pgwire
+
+import (
+	"fmt"
+	"strconv"
+
+	sqlast "github.com/thesyncim/vibedb/sql"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+)
+
+// simpleQuery runs the 'Q' path: split, run each statement, and finish with one
+// ReadyForQuery.
+//
+// The protocol's rule is that an error abandons the rest of the message, and
+// that exactly one ReadyForQuery closes it however it went. Sending one per
+// statement is the classic bug and desynchronizes every client that counts
+// them.
+func (s *session) simpleQuery(sql string) error {
+	s.beginCancelable()
+	defer s.endCancelable()
+	if s.rate != nil {
+		if e := s.admitStatement(); e != nil {
+			s.markTransactionFailed()
+			s.w.errorResponse(e)
+			s.writeReadyForQuery()
+			return s.flush()
+		}
+	}
+
+	// PostgreSQL defines a simple Query as destroying both unnamed extended-
+	// protocol objects. Closing the unnamed statement also closes every portal
+	// built from it, including named portals; the remaining unnamed portal may
+	// have been built from a named statement and is closed separately.
+	s.destroyUnnamed()
+	implicit, preflightErr := s.preflightSimpleQuery(sql)
+	if preflightErr != nil {
+		s.markTransactionFailed()
+		s.w.errorResponse(asPGErrorIn(preflightErr, sql))
+		s.writeReadyForQuery()
+		return s.flush()
+	}
+	if implicit {
+		if err := s.beginImplicitTransaction(); err != nil {
+			s.w.errorResponse(asPGError(err))
+			s.writeReadyForQuery()
+			return s.flush()
+		}
+	}
+
+	iter := statementIterator{src: sql, check: s.cancelCheck}
+	count := 0
+	failed := false
+	for {
+		text, ok, nextErr := iter.next()
+		if nextErr != nil {
+			s.markTransactionFailed()
+			s.w.errorResponse(asPGErrorIn(nextErr, sql))
+			failed = true
+			break
+		}
+		if !ok {
+			break
+		}
+		count++
+		if count > maxSimpleStatements {
+			s.w.errorResponse(newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
+				"a simple Query message may contain at most %d non-empty statements",
+				maxSimpleStatements)))
+			failed = true
+			break
+		}
+		if s.takeCancel() {
+			s.markTransactionFailed()
+			s.w.errorResponse(s.queryCanceledError())
+			failed = true
+			break
+		}
+		if err := s.runSimple(text); err != nil {
+			pg, ok := classifiedProtocolError(err)
+			if !ok {
+				return err
+			}
+			s.markTransactionFailed()
+			s.w.errorResponse(pg)
+			failed = true
+			if pg.severity == "FATAL" {
+				_ = s.flush()
+				return pg
+			}
+			break
+		}
+	}
+	if implicit {
+		if !failed && s.takeCancel() {
+			s.markTransactionFailed()
+			s.w.errorResponse(s.queryCanceledError())
+			failed = true
+		}
+		if failed {
+			if err := s.sql.Rollback(s.operationContext()); err != nil {
+				s.reportTransactionCompletionError(err)
+			}
+			s.discardTxNotifications()
+			s.restoreTxParams(true)
+		} else if err := s.sql.Commit(s.operationContext()); err != nil {
+			s.reportTransactionCompletionError(err)
+			s.discardTxNotifications()
+			s.restoreTxParams(true)
+		} else {
+			s.commitTxNotifications()
+			s.restoreTxParams(false)
+		}
+		// A cancel racing with the indivisible commit/rollback step cannot
+		// replace the storage outcome that operation returned (including an
+		// explicitly unknown durability outcome) and must not leak into the
+		// next Query message.
+		_ = s.takeCancel()
+	}
+	// Every non-fatal exit completes this Query message. Consume a cancel
+	// that raced with final encoding or cleanup so it cannot affect the
+	// next message; earlier checkpoints already turned every cancel seen
+	// before a reversible outcome into 57014.
+	_ = s.takeCancel()
+	s.writeReadyForQuery()
+	return s.flush()
+}
+
+func (s *session) preflightSimpleQuery(src string) (bool, error) {
+	iter := statementIterator{src: src, check: s.cancelCheck}
+	count := 0
+	var first statementKind
+	catalogSQL := false
+	ddl := false
+	dml := false
+	notifyOp := false
+	sessionChange := false
+	txCount := 0
+	beginCount := 0
+	terminalCount := 0
+	terminalAt := 0
+	for {
+		text, ok, err := iter.next()
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			break
+		}
+		count++
+		if count > maxSimpleStatements {
+			return false, newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
+				"a simple Query message may contain at most %d non-empty statements",
+				maxSimpleStatements))
+		}
+		kind, _, err := classifyCancelable(text, s.cancelCheck)
+		if err != nil {
+			return false, err
+		}
+		if count == 1 {
+			first = kind
+		}
+		switch kind {
+		case kindSelect:
+			catalogSQL = true
+		case kindCatalogSQL:
+			catalogSQL = true
+			scan := newScanner(text, s.cancelCheck)
+			word := scan.word()
+			if scan.cancelErr != nil {
+				return false, scan.cancelErr
+			}
+			if isCatalogDDLWord(word) && !isTempTableDDLText(text) {
+				ddl = true
+			} else if eqFoldASCIIUpper(word, "SET") || eqFoldASCIIUpper(word, "RESET") {
+				// SET ROLE / RESET ROLE modify session state without opening
+				// an implicit transaction.
+			} else {
+				dml = true
+			}
+		case kindSet, kindReset, kindDiscard:
+			sessionChange = true
+		case kindListen, kindUnlisten, kindNotify:
+			notifyOp = true
+		case kindBegin:
+			txCount++
+			beginCount++
+		case kindCommit, kindRollback:
+			txCount++
+			terminalCount++
+			terminalAt = count
+		case kindSavepoint, kindReleaseSavepoint, kindRollbackToSavepoint:
+			// Savepoint commands are non-terminal members of a transaction
+			// block: they may appear between BEGIN and a final COMMIT/ROLLBACK,
+			// including ROLLBACK TO recovering a failed transaction mid-batch.
+			txCount++
+		}
+	}
+	if dml && autocommitWrites(s.sql) {
+		if count != 1 || s.sql.State() != sqldriver.SessionIdle {
+			return false, newError(sqlstateFeatureNotSupported,
+				"distributed writes require one statement in auto-commit mode")
+		}
+		return false, nil
+	}
+	if count <= 1 {
+		if directAutocommit(s.sql) {
+			return false, nil
+		}
+		// A simple DML Query is an implicit transaction even when it carries
+		// one statement. Wrapping that mutation matters for
+		// cancellation: a CancelRequest observed after DML has staged its
+		// result but before CommandComplete can still roll the mutation back.
+		// DDL is the deliberate exception because the catalog cannot publish it
+		// through the transaction overlay.
+		return count == 1 && s.sql.State() == sqldriver.SessionIdle && dml, nil
+	}
+	if ddl {
+		return false, newError(sqlstateFeatureNotSupported,
+			"DDL must be the only non-empty statement in a simple Query message").
+			withHint("send each CREATE, ALTER, DROP, or TRUNCATE statement in its own Query message")
+	}
+	if txCount != 0 {
+		state := s.sql.State()
+		switch {
+		case state == sqldriver.SessionIdle && first != kindBegin:
+			return false, newError(sqlstateFeatureNotSupported,
+				"a multi-statement transaction command must begin with BEGIN")
+		case state != sqldriver.SessionIdle && beginCount != 0:
+			return false, newError(sqlstateFeatureNotSupported,
+				"BEGIN cannot appear inside an active transaction")
+		case beginCount > 1:
+			return false, newError(sqlstateFeatureNotSupported,
+				"a simple Query message may open at most one explicit transaction")
+		case terminalCount > 1:
+			return false, newError(sqlstateFeatureNotSupported,
+				"a simple Query message may contain at most one terminal COMMIT or ROLLBACK")
+		case terminalCount == 1 && terminalAt != count:
+			return false, newError(sqlstateFeatureNotSupported,
+				"COMMIT or ROLLBACK must be the final statement in this simple Query message")
+		}
+		return false, nil
+	}
+	// As in PostgreSQL, the statements of one Query message outside a block
+	// form one implicit transaction: a SET in it is undone if a later
+	// statement fails, SET LOCAL lasts to the end of the message, and SET
+	// TRANSACTION applies to it.
+	return s.sql.State() == sqldriver.SessionIdle && (catalogSQL || notifyOp || sessionChange), nil
+}
+
+func (s *session) destroyUnnamed() {
+	changed := false
+	if stmt := s.statements[""]; stmt != nil {
+		s.closePortalsOf(stmt)
+		stmt.release()
+		delete(s.statements, "")
+		s.statementBytes -= stmt.retainedBytes
+		s.statementBindBytes -= stmt.bindBytes
+		changed = true
+	}
+	if p := s.portals[""]; p != nil {
+		delete(s.portals, "")
+		s.portalBytes -= p.retainedBytes
+		s.recyclePortal(p)
+		changed = true
+	}
+	if changed {
+		_ = s.syncConnMem()
+	}
+}
+
+// runSimple executes one statement of a simple query, in text format
+// throughout, as the protocol requires: the simple query message has no place
+// to request a format, so every column is text.
+func (s *session) runSimple(text string) error {
+	stmt, release, err := s.prepareSimple(text)
+	if err != nil {
+		return err
+	}
+	// An uncached simple-query statement is not retained, so its plan is
+	// released as soon as the rows are gone; a borrowed cache hit runs
+	// under a no-op release instead.
+	defer release()
+
+	if stmt.kind == kindEmpty {
+		s.w.emptyQueryResponse()
+		return nil
+	}
+	p := s.simplePortal
+	if p == nil {
+		p = new(portal)
+		s.simplePortal = p
+	}
+	p.session, p.stmt = s, stmt
+	defer func() { p.release(); *p = portal{} }()
+	if (stmt.runtime != nil && stmt.runtime.NumParams() != 0) ||
+		((stmt.kind == kindPGNotify || stmt.kind == kindSettingSelect) && stmt.wireParams != 0) {
+		return newError(sqlstateSyntaxError,
+			"a statement with placeholders cannot be run through the simple query "+
+				"protocol; use Parse and Bind, which every client library exposes")
+	}
+	if len(stmt.cols) != 0 {
+		if err := s.w.preparedRowDescription(stmt, nil); err != nil {
+			return err
+		}
+	}
+	return s.execute(p, 0)
+}
+
+func appendRuntimeCommandTag(dst []byte, kind sqlast.Kind, rows int64, src string) []byte {
+	switch kind {
+	case sqlast.KindInsert:
+		dst = append(dst, "INSERT 0 "...)
+		return strconv.AppendInt(dst, rows, 10)
+	case sqlast.KindUpdate:
+		dst = append(dst, "UPDATE "...)
+		return strconv.AppendInt(dst, rows, 10)
+	case sqlast.KindDelete:
+		dst = append(dst, "DELETE "...)
+		return strconv.AppendInt(dst, rows, 10)
+	case sqlast.KindMerge:
+		dst = append(dst, "MERGE "...)
+		return strconv.AppendInt(dst, rows, 10)
+	case sqlast.KindCreateTable:
+		return append(dst, "CREATE TABLE"...)
+	case sqlast.KindCreateIndex:
+		return append(dst, "CREATE INDEX"...)
+	case sqlast.KindAlterTable:
+		return append(dst, "ALTER TABLE"...)
+	case sqlast.KindDropTable:
+		return append(dst, "DROP TABLE"...)
+	case sqlast.KindTruncate:
+		return append(dst, "TRUNCATE TABLE"...)
+	case sqlast.KindDropIndex:
+		return append(dst, "DROP INDEX"...)
+	case sqlast.KindCreateView:
+		if isMaterializedViewSQL(src) {
+			return append(dst, "CREATE MATERIALIZED VIEW"...)
+		}
+		return append(dst, "CREATE VIEW"...)
+	case sqlast.KindDropView:
+		if isMaterializedViewSQL(src) {
+			return append(dst, "DROP MATERIALIZED VIEW"...)
+		}
+		return append(dst, "DROP VIEW"...)
+	case sqlast.KindRefreshMaterializedView:
+		return append(dst, "REFRESH MATERIALIZED VIEW"...)
+	case sqlast.KindAnalyze:
+		return append(dst, "ANALYZE"...)
+	case sqlast.KindCreateRole:
+		return append(dst, "CREATE ROLE"...)
+	case sqlast.KindAlterRole:
+		return append(dst, "ALTER ROLE"...)
+	case sqlast.KindAlterSetting:
+		return append(dst, alterSettingTag(src)...)
+	case sqlast.KindDropRole:
+		return append(dst, "DROP ROLE"...)
+	case sqlast.KindGrant:
+		return append(dst, "GRANT"...)
+	case sqlast.KindRevoke:
+		return append(dst, "REVOKE"...)
+	case sqlast.KindSetRole:
+		return append(dst, "SET"...)
+	case sqlast.KindResetRole:
+		return append(dst, "RESET"...)
+	case sqlast.KindCreateSequence:
+		return append(dst, "CREATE SEQUENCE"...)
+	case sqlast.KindAlterSequence:
+		return append(dst, "ALTER SEQUENCE"...)
+	case sqlast.KindDropSequence:
+		return append(dst, "DROP SEQUENCE"...)
+	case sqlast.KindCreateExtension:
+		return append(dst, "CREATE EXTENSION"...)
+	case sqlast.KindDropExtension:
+		return append(dst, "DROP EXTENSION"...)
+	case sqlast.KindCreateProcedure:
+		return append(dst, "CREATE PROCEDURE"...)
+	case sqlast.KindDropProcedure:
+		return append(dst, "DROP PROCEDURE"...)
+	case sqlast.KindCreatePropertyGraph:
+		return append(dst, "CREATE PROPERTY GRAPH"...)
+	case sqlast.KindDropPropertyGraph:
+		return append(dst, "DROP PROPERTY GRAPH"...)
+	case sqlast.KindDo:
+		return append(dst, "DO"...)
+	case sqlast.KindFetch:
+		return strconv.AppendInt(append(dst, "FETCH "...), rows, 10)
+	case sqlast.KindCloseCursor:
+		return append(dst, "CLOSE CURSOR"...)
+	case sqlast.KindCall:
+		return append(dst, "CALL"...)
+	case sqlast.KindCreateFunction:
+		return append(dst, "CREATE FUNCTION"...)
+	case sqlast.KindDropFunction:
+		return append(dst, "DROP FUNCTION"...)
+	case sqlast.KindCreateTrigger:
+		return append(dst, "CREATE TRIGGER"...)
+	case sqlast.KindDropTrigger:
+		return append(dst, "DROP TRIGGER"...)
+	case sqlast.KindComment:
+		return append(dst, "COMMENT"...)
+	case sqlast.KindAlterOwner:
+		if isMaterializedViewAlterSQL(src) {
+			return append(dst, "ALTER MATERIALIZED VIEW"...)
+		}
+		if isViewAlterSQL(src) {
+			return append(dst, "ALTER VIEW"...)
+		}
+		return append(dst, "ALTER FUNCTION"...)
+	default:
+		return append(dst, kind.String()...)
+	}
+}
+
+func isCatalogDDLWord(word string) bool {
+	switch len(word) {
+	case 4:
+		return eqFoldASCIIUpper(word, "DROP")
+	case 5:
+		return eqFoldASCIIUpper(word, "ALTER") || eqFoldASCIIUpper(word, "GRANT")
+	case 6:
+		return eqFoldASCIIUpper(word, "CREATE") || eqFoldASCIIUpper(word, "REVOKE")
+	case 7:
+		return eqFoldASCIIUpper(word, "REFRESH") || eqFoldASCIIUpper(word, "ANALYZE") || eqFoldASCIIUpper(word, "ANALYSE")
+	case 8:
+		return eqFoldASCIIUpper(word, "TRUNCATE")
+	default:
+		return false
+	}
+}
+
+func isMaterializedViewAlterSQL(src string) bool {
+	if src == "" {
+		return false
+	}
+	sc := newScanner(src, nil)
+	return eqFoldASCIIUpper(sc.word(), "ALTER") && eqFoldASCIIUpper(sc.word(), "MATERIALIZED")
+}
+
+func isViewAlterSQL(src string) bool {
+	if src == "" {
+		return false
+	}
+	sc := newScanner(src, nil)
+	return eqFoldASCIIUpper(sc.word(), "ALTER") && eqFoldASCIIUpper(sc.word(), "VIEW")
+}
+
+func isMaterializedViewSQL(src string) bool {
+	if src == "" {
+		return false
+	}
+	sc := newScanner(src, nil)
+	first := sc.word()
+	if !eqFoldASCIIUpper(first, "CREATE") && !eqFoldASCIIUpper(first, "DROP") {
+		return false
+	}
+	return eqFoldASCIIUpper(sc.word(), "MATERIALIZED")
+}
+
+func isSetRoleNoneSQL(src string) bool {
+	sc := newScanner(src, nil)
+	if !eqFoldASCIIUpper(sc.word(), "SET") || !eqFoldASCIIUpper(sc.word(), "ROLE") {
+		return false
+	}
+	target := sc.word()
+	return eqFoldASCIIUpper(target, "NONE") || eqFoldASCIIUpper(target, "DEFAULT")
+}
+
+func isTempTableDDLText(src string) bool {
+	sc := newScanner(src, nil)
+	first := sc.word()
+	switch {
+	case eqFoldASCIIUpper(first, "CREATE"):
+		next := sc.word()
+		if eqFoldASCIIUpper(next, "LOCAL") || eqFoldASCIIUpper(next, "GLOBAL") {
+			next = sc.word()
+		}
+		if eqFoldASCIIUpper(next, "TEMP") || eqFoldASCIIUpper(next, "TEMPORARY") {
+			return eqFoldASCIIUpper(sc.word(), "TABLE")
+		}
+		if eqFoldASCIIUpper(next, "TABLE") {
+			w := sc.word()
+			if eqFoldASCIIUpper(w, "IF") {
+				_ = sc.word() // NOT
+				_ = sc.word() // EXISTS
+				w = sc.word()
+			}
+			return eqFoldASCIIUpper(w, "PG_TEMP") && sc.symbol('.')
+		}
+	case eqFoldASCIIUpper(first, "DROP"), eqFoldASCIIUpper(first, "ALTER"), eqFoldASCIIUpper(first, "TRUNCATE"):
+		next := sc.word()
+		if eqFoldASCIIUpper(next, "TABLE") {
+			next = sc.word()
+		}
+		if eqFoldASCIIUpper(next, "IF") {
+			_ = sc.word() // EXISTS
+			next = sc.word()
+		}
+		return eqFoldASCIIUpper(next, "PG_TEMP") && sc.symbol('.')
+	}
+	return false
+}
+
+func runtimeKindIsDDL(kind sqlast.Kind) bool {
+	switch kind {
+	case sqlast.KindCreateTable, sqlast.KindCreateIndex, sqlast.KindAlterTable, sqlast.KindDropTable,
+		sqlast.KindTruncate, sqlast.KindDropIndex,
+		sqlast.KindCreateView, sqlast.KindDropView, sqlast.KindRefreshMaterializedView,
+		sqlast.KindAnalyze,
+		sqlast.KindCreateRole, sqlast.KindAlterRole, sqlast.KindDropRole,
+		sqlast.KindGrant, sqlast.KindRevoke,
+		sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence,
+		sqlast.KindCreateExtension, sqlast.KindDropExtension,
+		sqlast.KindCreateFunction, sqlast.KindDropFunction, sqlast.KindCreateProcedure, sqlast.KindDropProcedure,
+		sqlast.KindCreateTrigger, sqlast.KindDropTrigger,
+		sqlast.KindComment, sqlast.KindAlterOwner,
+		sqlast.KindCreatePropertyGraph, sqlast.KindDropPropertyGraph:
+		return true
+	default:
+		return false
+	}
+}
+
+// executeFixed serves rows from a result this package produced itself.
+func (s *session) executeFixed(p *portal, limit int32) error {
+	fixed := p.stmt.fixed
+	if p.stmt.showTransaction != "" {
+		var err error
+		if fixed, err = s.showResult(p.stmt.showTransaction); err != nil {
+			return err
+		}
+	}
+	if fixed.eval != nil {
+		if p.discoveryRows == nil {
+			p.discoveryRows = &fixedResult{
+				cols: fixed.cols,
+				rows: fixed.eval(),
+				tag:  fixed.tag,
+			}
+		}
+		fixed = p.discoveryRows
+	}
+	if fixed.discovery != nil || fixed.liveJobs != nil {
+		if p.discoveryRows == nil {
+			var result *fixedResult
+			var err error
+			if fixed.liveJobs != nil {
+				// Each bound portal sees current job state. Suspended portals
+				// continue reading their own snapshot on subsequent Execute calls.
+				var ok bool
+				result, ok, err = s.virtualCatalogRows(*fixed.liveJobs, false)
+				if err == nil && !ok {
+					return newError(sqlstateInternalError, "job directory unavailable")
+				}
+			} else {
+				result, err = s.executeDiscovery(fixed.discovery, p.args)
+			}
+			if err != nil {
+				return err
+			}
+			charge := 24 * cap(result.rows)
+			for _, row := range result.rows {
+				charge += 24 * cap(row)
+				for _, v := range row {
+					if v != nil {
+						charge += len(*v)
+					}
+				}
+			}
+			if charge > maxPortalBytes-s.portalBytes {
+				return newError(sqlstateProgramLimitExceeded, "catalog discovery exceeds the session portal budget")
+			}
+			if s.portals[p.name] == p {
+				p.retainedBytes += charge
+				s.portalBytes += charge
+			}
+			p.discoveryRows = result
+		}
+		fixed = p.discoveryRows
+	}
+	sent := 0
+	for p.row < len(fixed.rows) {
+		if s.takeCancel() {
+			return s.queryCanceledError()
+		}
+		if limit > 0 && int32(sent) >= limit {
+			s.w.portalSuspended()
+			return nil
+		}
+		if err := s.w.fixedRow(fixed.cols, fixed.rows[p.row], p.formats); err != nil {
+			return err
+		}
+		p.row++
+		sent++
+	}
+	if s.takeCancel() {
+		return s.queryCanceledError()
+	}
+	s.w.commandComplete(fixed.tag)
+	return nil
+}
