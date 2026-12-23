@@ -446,7 +446,7 @@ func TestBufferedUnifiedRangeRawCurrentBufferCallbackErrorReleasesFlushFence(t *
 	if callbacks != 1 {
 		t.Fatalf("callback count = %d, want 1", callbacks)
 	}
-	if collection.readEpochs.AnyActive() {
+	if collection.anyActiveReadEpochs() {
 		t.Fatal("callback error leaked the current scan's direct reader epoch")
 	}
 	if active := collection.leases.Stats(collection.Generation()).Active; active != 0 {
@@ -612,7 +612,7 @@ func TestBufferedUnifiedRangeRawCurrentBufferDoesNotBlockFlushCallback(t *testin
 		)
 	}()
 	awaitConcurrentPrimary(t, callbackEntered, "blocked current-scan callback")
-	if got := collection.readEpochs.Minimum(logicalGeneration); got != physicalGeneration {
+	if got := min(collection.readEpochs.Minimum(logicalGeneration), collection.rcuEpochs.Minimum(logicalGeneration)); got != physicalGeneration {
 		t.Fatalf("blocked scan retention generation = %d, want physical %d",
 			got, physicalGeneration)
 	}
@@ -732,16 +732,16 @@ func TestBufferedUnifiedRangeRawCurrentBufferPanicReleasesReadersAndPagePins(t *
 				[]byte(`{"scan":"panic-release","id":25}`), false,
 			)
 
-			var held []storeio.ReadEpoch
+			var held []primaryRCUEpoch
 			if forceLease {
-				for len(held) < 64 {
+				for len(held) <= primaryRCUEpochSlots {
 					_, epoch, ok := collection.enterReadEpoch()
 					if !ok {
 						break
 					}
 					held = append(held, epoch)
 				}
-				if len(held) == 0 || len(held) == 64 {
+				if len(held) == 0 || len(held) > primaryRCUEpochSlots {
 					t.Fatalf("failed to saturate direct epoch table with %d claims", len(held))
 				}
 			}
@@ -770,7 +770,7 @@ func TestBufferedUnifiedRangeRawCurrentBufferPanicReleasesReadersAndPagePins(t *
 				epoch.Exit()
 			}
 			held = held[:0]
-			if collection.readEpochs.AnyActive() {
+			if collection.anyActiveReadEpochs() {
 				t.Fatal("panic leaked a direct reader epoch")
 			}
 

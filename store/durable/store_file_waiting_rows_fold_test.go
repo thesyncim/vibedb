@@ -321,3 +321,203 @@ func BenchmarkWaitingRowsFullLeafBurst(b *testing.B) {
 	b.ReportMetric(float64(afterBuckets), "bucketsAfter")
 	b.ReportMetric(float64(c.primaryRouter.Load().Len()), "leaves")
 }
+
+func TestWaitingRowsSplitFoldByteBudgetAndZeroAllocs(t *testing.T) {
+	const arenaBytes = 512 << 10
+	overlay := newTestPrimaryUnifiedOverlay(arenaBytes, primaryUnifiedOverlayBuckets)
+	if overlay.waitingByteLimit == 0 || overlay.waitingByteLimit > arenaBytes {
+		t.Fatalf("waitingByteLimit=%d outside (0, %d]", overlay.waitingByteLimit, arenaBytes)
+	}
+	bucketA := storeio.BucketID(1)
+	bucketB := storeio.BucketID(2)
+	bigVal := make([]byte, 3964) // matches #1178 inline limit
+	for i := range bigVal {
+		bigVal[i] = 'a'
+	}
+	put := func(b storeio.BucketID, id int, gen uint64) {
+		t.Helper()
+		key := fmt.Appendf(nil, "%08d", id)
+		mut := []primaryUnifiedOverlayBatchMutation{{
+			bucket:          b,
+			hash:            uint64(id)*0x9e3779b97f4a7c15 + 1,
+			key:             key,
+			value:           bigVal,
+			rawDelta:        len(bigVal),
+			countDelta:      1,
+			kind:            primaryUnifiedOverlayPut,
+			stableSlot:      uint8(id % 256),
+			fixedLeafBytes:  overlay.maxLeafBytes,
+			reservationWide: true,
+		}}
+		prep, err := overlay.prepareBatch(gen, mut)
+		if err != nil {
+			t.Fatal(err)
+		}
+		overlay.publishBatch(&prep)
+	}
+	// Fill until waitingBytesExceeded triggers well before record cap (32768).
+	count := 0
+	for !overlay.waitingBytesExceeded() && count < 200 {
+		b := bucketA
+		if count%2 == 1 {
+			b = bucketB
+		}
+		put(b, count, uint64(count+1))
+		count++
+	}
+	if !overlay.waitingBytesExceeded() || count >= 200 {
+		t.Fatalf("expected byte budget cap to trigger on 3964B docs: exceeded=%v count=%d waiting=%d limit=%d",
+			overlay.waitingBytesExceeded(), count, overlay.waitingBytes.Load(), overlay.waitingByteLimit)
+	}
+	beforeA := overlay.bucketWaitingBytes(bucketA)
+	beforeB := overlay.bucketWaitingBytes(bucketB)
+	if beforeA+beforeB != overlay.waitingBytes.Load() {
+		t.Fatalf("waitingBytes mismatch: A=%d B=%d total=%d", beforeA, beforeB, overlay.waitingBytes.Load())
+	}
+	overlay.markBucketFolded(bucketA, uint64(count+1))
+	if got := overlay.waitingBytes.Load(); got != beforeB {
+		t.Fatalf("after folding A: waitingBytes=%d, want %d", got, beforeB)
+	}
+	if overlay.waitingBytesExceeded() {
+		t.Fatal("folding bucketA should relieve waitingBytesExceeded")
+	}
+
+	// Warm zero-alloc gate on byte-budget checks and pending-parent topology check.
+	var tbl Table
+	tbl.state.Store(&fileStoreState{})
+	tbl.primaryUnifiedOverlay = overlay
+	tbl.primaryPendingParents = []filePrimaryPendingParent{
+		{resident: storeio.ResidentPrimaryRoute{Bucket: bucketB}},
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		_ = overlay.waitingBytesExceeded()
+		_ = overlay.bucketWaitingBytes(bucketB)
+		_ = overlay.nearFull()
+		if !tbl.canAbsorbOverlayIntoBatchTopology(bucketB) {
+			t.Fatal("expected single pending parent on source to be absorbable")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("byte-budget/pending-parent checks allocs/run = %.2f, want 0", allocs)
+	}
+}
+
+func BenchmarkWaitingRowsLargeDocs(b *testing.B) {
+	const loaded = 1000
+	bigDoc := func(i int) []byte {
+		pad := make([]byte, 3900)
+		for j := range pad {
+			pad[j] = byte('a' + (i+j)%26)
+		}
+		return fmt.Appendf(nil, `{"id":%d,"p":"%s"}`, i, pad)
+	}
+	records := make([]PrimaryBulkRecord, loaded)
+	for i := range loaded {
+		records[i] = PrimaryBulkRecord{Key: fmt.Sprintf("%08d", i*10), Value: bigDoc(i)}
+	}
+	f, err := os.Create(filepath.Join(b.TempDir(), "largedocs.vjc"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer f.Close()
+	opts := Options{
+		Backend:            BackendPortable,
+		Durability:         DurabilityBufferedVisible,
+		RecoveryJournal:    true,
+		CheckpointStrength: CheckpointPowerSafe,
+		InlineValueBytes:   3964,
+		MaxDocumentBytes:   64 << 10,
+		MaxBatchDocuments:  256,
+		MaxBatchBytes:      2 << 20,
+	}
+	if _, err := CreateFromRecords(records, f, opts); err != nil {
+		b.Fatal(err)
+	}
+	c, err := Open(f, opts)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer c.Close()
+	var peakWaiting int64
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := c.Update(func(w *WriteBatch) error {
+			for j := range 16 {
+				id := (i*16 + j) % (loaded * 10)
+				if err := w.Put(fmt.Appendf(nil, "%08d", id), bigDoc(id)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			b.Fatal(err)
+		}
+		if w := c.primaryUnifiedOverlay.waitingBytes.Load(); w > peakWaiting {
+			peakWaiting = w
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(peakWaiting), "peakWaitB")
+	b.ReportMetric(float64(c.primaryUnifiedOverlay.waitingByteLimit), "waitLimitB")
+}
+
+func TestWaitingRowsUnindexedPendingParentSplitVerify(t *testing.T) {
+	const loaded = 9000
+	r := rand.New(rand.NewSource(17))
+	records := make([]PrimaryBulkRecord, loaded)
+	for i := range loaded {
+		records[i] = PrimaryBulkRecord{
+			Key:   fmt.Sprintf("%08d", i*10),
+			Value: fmt.Appendf(nil, `{"n":%d,"s":"user%d"}`, r.Intn(1000), r.Intn(100000)),
+		}
+	}
+	f, err := os.Create(filepath.Join(t.TempDir(), "verify.vjc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	opts := Options{
+		Backend:            BackendPortable,
+		Durability:         DurabilityBufferedVisible,
+		RecoveryJournal:    true,
+		CheckpointStrength: CheckpointPowerSafe,
+		MaxDocumentBytes:   64 << 10,
+		MaxBatchDocuments:  256,
+		MaxBatchBytes:      1 << 20,
+	}
+	if _, err := CreateFromRecords(records, f, opts); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Open(f, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Trigger pending-parent splits on leaf 0 while other leaves wait.
+	for i := range 24 {
+		if err := c.Update(func(w *WriteBatch) error {
+			for j := range 64 {
+				id := i*64 + j
+				if err := w.Put(fmt.Appendf(nil, "%08d", id*2+1), fmt.Appendf(nil, `{"n":%d,"s":"hot%08d"}`, id, id)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Verify(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.OK() {
+		t.Fatalf("verify findings after unindexed pending-parent split: %+v", report.Findings)
+	}
+}

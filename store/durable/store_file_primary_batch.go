@@ -658,6 +658,9 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 
 	generation := state.root.Generation + 1
 	overlay := c.primaryUnifiedOverlay
+	if overlay.waitingBytesExceeded() {
+		return stagedPrimaryBatch{}, false, false, nil
+	}
 	maxPayload := storeio.CommonPrimaryLeafMaxExtentBytes -
 		storeio.PageHeaderSize - storeio.PageTrailerSize
 	c.batchOverlayMutations = c.batchOverlayMutations[:0]
@@ -1094,6 +1097,9 @@ func (c *Table) stagePrimaryBatchUnifiedOverlayLocked(
 	c.batchPrimaryReplacements = slices.Grow(c.batchPrimaryReplacements[:0], maxReplacements)
 	defer clear(c.batchPrimaryReplacements[:maxReplacements])
 	overlay := c.primaryUnifiedOverlay
+	if overlay.waitingBytesExceeded() {
+		return stagedPrimaryBatch{}, false, nil
+	}
 	maxPayload := storeio.CommonPrimaryLeafMaxExtentBytes -
 		storeio.PageHeaderSize - storeio.PageTrailerSize
 	if configured := int(overlay.maxLeafBytes) -
@@ -3156,6 +3162,7 @@ func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 		leaf.pending.volatileRef = leaf.nextLeaf
 		if leaf.pendingIndex < 0 {
 			c.primaryPendingParents = append(c.primaryPendingParents, leaf.pending)
+			c.primaryPendingParentsNonEmpty.Store(true)
 		} else {
 			c.primaryPendingParents[leaf.pendingIndex] = leaf.pending
 		}

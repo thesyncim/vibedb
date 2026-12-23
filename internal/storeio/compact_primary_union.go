@@ -441,7 +441,8 @@ func (v *CompactPrimaryStripeView) validateUnionShape(shape, expectedRows int) e
 			return corrupt("column popcount")
 		}
 		stream, err := openCompactStream(streamRaw)
-		if err != nil || stream.count != pop || stream.kind == compactStreamRankAffine {
+		if err != nil || stream.count != pop || stream.kind == compactStreamRankAffine ||
+			(stream.kind == compactStreamStructural && v.payload[11]&compactPrimaryHasStructural == 0) {
 			return corrupt("column stream")
 		}
 		streamRaw = streamRaw[stream.encoded:]
@@ -458,6 +459,10 @@ func (v *CompactPrimaryStripeView) validateUnionShape(shape, expectedRows int) e
 	kv, ok := openUnionKV(streamRaw, u.rows)
 	if !ok {
 		return corrupt("kv bag")
+	}
+	if v.payload[11]&compactPrimaryHasStructural == 0 &&
+		(kv.counts.kind == compactStreamStructural || kv.keys.kind == compactStreamStructural || kv.vals.kind == compactStreamStructural) {
+		return corrupt("kv structural header flag")
 	}
 	// Verify per-row KV counts sum to kvTotal and keys inside each row are
 	// valid JSON strings strictly sorted in unquoted UTF-8 order.
@@ -1410,7 +1415,7 @@ func tryBuildUnionStripePayload(
 	binary.LittleEndian.PutUint32(payload[4:], uint32(rowCount))
 	binary.LittleEndian.PutUint16(payload[8:], uint16(outShapeCount))
 	payload[10] = byte(shapeWidth)
-	payload[11] = stdFlags | compactPrimaryHasUnion
+	payload[11] = (stdFlags &^ compactPrimaryHasStructural) | compactPrimaryHasUnion
 	binary.LittleEndian.PutUint32(payload[12:], uint32(stdKeyBytes))
 	binary.LittleEndian.PutUint32(payload[16:], uint32(shapeCodeBytes))
 	binary.LittleEndian.PutUint32(payload[20:], uint32(rankBytes))
@@ -1443,6 +1448,7 @@ func tryBuildUnionStripePayload(
 	// Build dense-only value arrays for each union column in a single pass.
 	// Store flat slices per column by counting then filling.
 	shapeDataStart := len(payload)
+	hasStructural := false
 	var err error
 	for out := range outShapeCount {
 		if out == unionOutShape {
@@ -1520,6 +1526,7 @@ func tryBuildUnionStripePayload(
 			for dc := range denseCols {
 				vals := u.denseValues[colOffsets[dc]:colOffsets[dc+1]]
 				stream := scratch.stream.encode(vals)
+				hasStructural = hasStructural || stream.kind == compactStreamStructural
 				payload, err = stream.appendBinary(payload)
 				if err == ErrCommonPrimaryLeafFull {
 					return standardPayload, false, nil
@@ -1538,6 +1545,7 @@ func tryBuildUnionStripePayload(
 				payload = append(payload, kvTotalBuf[:]...)
 				for _, kvVals := range [3][][]byte{u.kvCountsRaw, u.kvKeysRaw, u.kvValsRaw} {
 					stream := scratch.stream.encode(kvVals)
+					hasStructural = hasStructural || stream.kind == compactStreamStructural
 					payload, err = stream.appendBinary(payload)
 					if err == ErrCommonPrimaryLeafFull {
 						return standardPayload, false, nil
@@ -1588,6 +1596,7 @@ func tryBuildUnionStripePayload(
 				values[ordinal] = canonical[span.Start:span.End]
 			}
 			stream := scratch.stream.encodeShape(values, shapeRows, rowCount)
+			hasStructural = hasStructural || stream.kind == compactStreamStructural
 			payload, err = stream.appendBinary(payload)
 			if err == ErrCommonPrimaryLeafFull {
 				return standardPayload, false, nil
@@ -1598,6 +1607,9 @@ func tryBuildUnionStripePayload(
 		}
 		binary.LittleEndian.PutUint32(payload[entryStart+12:], uint32(len(payload)-streamsStart))
 		binary.LittleEndian.PutUint32(payload[compactPrimaryHeaderBytes+out*4:], uint32(len(payload)-shapeDataStart))
+	}
+	if hasStructural {
+		payload[11] |= compactPrimaryHasStructural
 	}
 	binary.LittleEndian.PutUint32(payload[24:], uint32(len(payload)-shapeDataStart))
 	payload = append(payload, stdTail...)

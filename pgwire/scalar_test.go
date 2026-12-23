@@ -107,9 +107,9 @@ func TestScalarComputedOutputAliasOrdersBeforeLimit(t *testing.T) {
 		t.Fatalf("computed alias ORDER BY failed: %s", tags(messages))
 	}
 	rows := rowsOf(t, messages)
-	if len(rows) != 3 || string(rows[0][0]) != "5" || string(rows[0][1]) != "46" ||
-		string(rows[1][0]) != "6" || string(rows[1][1]) != "31" ||
-		string(rows[2][0]) != "1" || string(rows[2][1]) != "31" {
+	if len(rows) != 3 || string(rows[0][0]) != "3" || rows[0][1] != nil ||
+		string(rows[1][0]) != "5" || string(rows[1][1]) != "46" ||
+		string(rows[2][0]) != "6" || string(rows[2][1]) != "31" {
 		t.Fatalf("computed alias ordered rows = %q", rows)
 	}
 }
@@ -123,9 +123,9 @@ func TestOrderByOutputPositionOrdersBeforeLimit(t *testing.T) {
 		t.Fatalf("positional ORDER BY failed: %s", tags(messages))
 	}
 	rows := rowsOf(t, messages)
-	if len(rows) != 3 || string(rows[0][0]) != "5" || string(rows[0][1]) != "46" ||
-		string(rows[1][0]) != "6" || string(rows[1][1]) != "31" ||
-		string(rows[2][0]) != "1" || string(rows[2][1]) != "31" {
+	if len(rows) != 3 || string(rows[0][0]) != "3" || rows[0][1] != nil ||
+		string(rows[1][0]) != "5" || string(rows[1][1]) != "46" ||
+		string(rows[2][0]) != "6" || string(rows[2][1]) != "31" {
 		t.Fatalf("positional ordered rows = %q", rows)
 	}
 }

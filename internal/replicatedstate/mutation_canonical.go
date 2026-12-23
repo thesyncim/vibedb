@@ -70,12 +70,10 @@ func (m *Machine) reserveCanonicalMutations() bool {
 		if m.relations[ordinal].kind != RelationJSON {
 			return true
 		}
-		iterator := batch.Mutations()
-		for iterator.Next() {
-			mutation := iterator.Mutation()
+		addMutation := func(mutation replication.MutationView) bool {
 			if mutation.Kind == replication.MutationDelete || mutation.Kind == replication.MutationDeleteDigestEqual ||
 				mutation.Kind.Check() {
-				continue
+				return true
 			}
 			bound := canonicalMutationUpperBytes(mutation.Value)
 			if mutation.Kind == replication.MutationJSONInt64Delta {
@@ -99,6 +97,36 @@ func (m *Machine) reserveCanonicalMutations() bool {
 				return false
 			}
 			budget += bound
+			return true
+		}
+		if batch.IsCompact() {
+			if m.rmbCursor == nil {
+				m.rmbCursor = new(replication.CompactBatchCursor)
+			}
+			tail, err := m.rmbCursor.Open(batch.MutationBytes())
+			if err != nil || len(tail) != 0 {
+				return false
+			}
+			for {
+				mv, ok, decErr := m.rmbCursor.NextMutationInto(m.rmbRowKey[:0], m.rmbRowVal[:0], &m.rmbRowTimes)
+				if decErr != nil {
+					return false
+				}
+				if !ok {
+					break
+				}
+				m.rmbRowVal = mv.Value
+				if !addMutation(mv) {
+					return false
+				}
+			}
+			return true
+		}
+		iterator := batch.Mutations()
+		for iterator.Next() {
+			if !addMutation(iterator.Mutation()) {
+				return false
+			}
 		}
 		return true
 	}

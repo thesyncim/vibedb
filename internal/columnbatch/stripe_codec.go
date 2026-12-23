@@ -2481,23 +2481,16 @@ func unpackFORInt64(dst []int64, packed []byte, base int64, bw int) {
 		}
 		return
 	case 4:
-		fullBytes := n >> 1
-		if fullBytes > 0 {
-			_ = packed[fullBytes-1]
-			for bi := 0; bi < fullBytes; bi++ {
-				b := uint64(packed[bi])
-				j := bi << 1
-				d := dst[j : j+2 : j+2]
-				d[0] = int64(baseU + (b & 0x0f))
-				d[1] = int64(baseU + (b >> 4))
-			}
-		}
-		if n&1 != 0 {
-			dst[n-1] = int64(baseU + uint64(packed[fullBytes]&0x0f))
-		}
+		unpackFORInt64BW4(dst, packed, baseU)
 		return
 	case 8:
 		unpackFORInt64BW8(dst, packed, baseU)
+		return
+	case 10:
+		unpackFORInt64BW10(dst, packed, baseU)
+		return
+	case 12:
+		unpackFORInt64BW12(dst, packed, baseU)
 		return
 	case 16:
 		unpackFORInt64BW16(dst, packed, baseU)
