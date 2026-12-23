@@ -1826,9 +1826,9 @@ func TestWarmUnnamedBindIsAllocationFreeForEveryParameterShape(t *testing.T) {
 				paramKinds: []sqldriver.ParamKind{tc.role},
 			}
 			s := &session{
-				w:          newWriter(io.Discard, 1<<20),
-				statements: map[string]*prepared{"": stmt},
-				portals:    map[string]*portal{},
+				w:           newWriter(io.Discard, 1<<20),
+				unnamedStmt: stmt,
+				portals:     map[string]*portal{},
 				msg: frontendMessage{
 					params:       [][]byte{tc.raw},
 					paramFormats: []int16{tc.format},

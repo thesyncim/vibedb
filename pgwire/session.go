@@ -144,8 +144,12 @@ type session struct {
 	// to roll back with a later stored-row error.
 	extendedSessionChange bool
 
-	statements map[string]*prepared
-	portals    map[string]*portal
+	unnamedStmt        *prepared
+	unnamedPortal      *portal
+	statements         map[string]*prepared
+	portals            map[string]*portal
+	readDeadlineArmed  bool
+	writeDeadlineArmed bool
 	// Simple queries execute synchronously and never suspend a portal.
 	// Allocate scratch only on first use and release all references after
 	// each statement, including failures.
@@ -309,6 +313,9 @@ func (s *session) setTransport(conn net.Conn) {
 	s.conn = conn
 	s.r = newReader(conn, 16<<10)
 	s.w = newWriter(conn, retainedBuffer)
+	// The accepted connection may carry a leftover startup/handshake deadline.
+	s.readDeadlineArmed = true
+	s.writeDeadlineArmed = true
 	// bufio.Writer may flush from inside Write when one DataRow is larger than
 	// its buffer. Arming only session.flush is therefore too late: the socket
 	// write has already happened. Refresh immediately before every operation
@@ -317,8 +324,68 @@ func (s *session) setTransport(conn net.Conn) {
 		if s.replyWaiter != nil {
 			s.replyWaiter.AwaitReply()
 		}
-		deadline(conn, conn.SetWriteDeadline, s.server.opts.WriteTimeout)
+		if wt := s.server.opts.WriteTimeout; wt > 0 {
+			s.writeDeadlineArmed = true
+			deadline(conn, conn.SetWriteDeadline, wt)
+		} else if s.writeDeadlineArmed {
+			s.writeDeadlineArmed = false
+			deadline(conn, conn.SetWriteDeadline, 0)
+		}
 	}
+}
+
+func (s *session) getStmt(name string) (*prepared, bool) {
+	if name == "" {
+		return s.unnamedStmt, s.unnamedStmt != nil
+	}
+	st, ok := s.statements[name]
+	return st, ok
+}
+
+func (s *session) setStmt(name string, st *prepared) {
+	if name == "" {
+		s.unnamedStmt = st
+		return
+	}
+	if s.statements == nil {
+		s.statements = map[string]*prepared{}
+	}
+	s.statements[name] = st
+}
+
+func (s *session) deleteStmt(name string) {
+	if name == "" {
+		s.unnamedStmt = nil
+		return
+	}
+	delete(s.statements, name)
+}
+
+func (s *session) getPortal(name string) (*portal, bool) {
+	if name == "" {
+		return s.unnamedPortal, s.unnamedPortal != nil
+	}
+	p, ok := s.portals[name]
+	return p, ok
+}
+
+func (s *session) setPortal(name string, p *portal) {
+	if name == "" {
+		s.unnamedPortal = p
+		return
+	}
+	if s.portals == nil {
+		s.portals = map[string]*portal{}
+	}
+	s.portals[name] = p
+}
+
+func (s *session) deletePortal(name string) {
+	if name == "" {
+		s.unnamedPortal = nil
+		return
+	}
+	delete(s.portals, name)
 }
 
 // out and push implement authConn, which is how a SASL mechanism reaches the
@@ -550,12 +617,20 @@ func (s *session) release() {
 		}
 		s.directPool = nil
 	}
+	if p := s.unnamedPortal; p != nil {
+		p.release()
+		s.unnamedPortal = nil
+	}
 	for _, p := range s.portals {
 		p.release()
 	}
 	s.portals = nil
 	s.sparePortal = nil
 	s.portalBytes = 0
+	if st := s.unnamedStmt; st != nil {
+		st.release()
+		s.unnamedStmt = nil
+	}
 	for _, st := range s.statements {
 		st.release()
 	}
@@ -687,6 +762,7 @@ func (s *session) loop() error {
 					}
 					continue
 				}
+				s.readDeadlineArmed = !idleDeadline.IsZero()
 				_ = s.conn.SetReadDeadline(idleDeadline)
 				s.notifyWaiting = true
 				s.notifyWoken = false
@@ -777,7 +853,13 @@ const (
 func (s *session) nextMessage(max int, wait time.Duration, kind waitKind) (byte, []byte, error) {
 	s.r.discardPending()
 	if s.r.buffered() == 0 {
-		deadline(s.conn, s.conn.SetReadDeadline, wait)
+		if wait > 0 {
+			s.readDeadlineArmed = true
+			deadline(s.conn, s.conn.SetReadDeadline, wait)
+		} else if s.readDeadlineArmed {
+			s.readDeadlineArmed = false
+			deadline(s.conn, s.conn.SetReadDeadline, 0)
+		}
 		if _, err := s.r.br.Peek(1); err != nil {
 			if wait > 0 && isTimeout(err) {
 				return 0, nil, s.timeoutError(kind)
@@ -786,10 +868,17 @@ func (s *session) nextMessage(max int, wait time.Duration, kind waitKind) (byte,
 		}
 	}
 	if !s.r.hasCompleteMessage() {
-		deadline(s.conn, s.conn.SetReadDeadline, s.server.opts.MessageReadTimeout)
+		if mt := s.server.opts.MessageReadTimeout; mt > 0 {
+			s.readDeadlineArmed = true
+			deadline(s.conn, s.conn.SetReadDeadline, mt)
+		} else if s.readDeadlineArmed {
+			s.readDeadlineArmed = false
+			deadline(s.conn, s.conn.SetReadDeadline, 0)
+		}
 	}
 	tag, body, err := s.r.next(max)
 	if err != nil && isTimeout(err) {
+		s.readDeadlineArmed = false
 		deadline(s.conn, s.conn.SetReadDeadline, 0)
 		return 0, nil, fatal(sqlstateProtocolViolation, fmt.Sprintf(
 			"terminating connection: a frontend message did not arrive within %s of its first byte",
@@ -801,6 +890,7 @@ func (s *session) nextMessage(max int, wait time.Duration, kind waitKind) (byte,
 // timeoutError is the FATAL for an expired wait. It clears the expired read
 // deadline so nothing else on the connection inherits it.
 func (s *session) timeoutError(kind waitKind) *pgError {
+	s.readDeadlineArmed = false
 	deadline(s.conn, s.conn.SetReadDeadline, 0)
 	switch kind {
 	case waitIdleInTransaction:
