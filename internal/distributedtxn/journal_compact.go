@@ -364,11 +364,12 @@ func (j *Journal) writeCompactedLocked(file *os.File) (uint64, error) {
 				return 0, ErrCorrupt
 			}
 			if record.hasManifest {
-				payload, appendErr := appendManifestDescriptor(nil, record.manifest)
-				if appendErr != nil {
-					return 0, appendErr
+				if !record.manifest.valid() {
+					return 0, ErrCorrupt
 				}
-				if err := write(journalManifestCoordinatorSeal, byte(state), 2, id, payload); err != nil {
+				var descBuf [manifestDescriptorBytes]byte
+				appendManifestDescriptorTo(descBuf[:], record.manifest)
+				if err := write(journalManifestCoordinatorSeal, byte(state), 2, id, descBuf[:]); err != nil {
 					return 0, err
 				}
 			} else if err := write(journalCoordinatorTransition, byte(state), 2, id, nil); err != nil {

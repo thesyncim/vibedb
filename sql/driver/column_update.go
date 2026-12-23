@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"strconv"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/ext"
@@ -16,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // ApplyColumnAssignments materializes a declared-column UPDATE over one
@@ -193,39 +193,9 @@ func materializeConflictUpdateWithMeta(
 	return value, true, err
 }
 
-// resolveConflictUpdateDocument is the shared per-candidate conflict-update
-// pipeline used by autocommit VALUES, autocommit INSERT...SELECT, transaction
-// VALUES, transaction INSERT...SELECT, and secondary-UNIQUE conflict paths.
-//
-// It evaluates the conflict SET/WHERE clause, applies UPDATE DEFAULT
-// assignments and generated columns (with the active extension/WASM runtime),
-// validates schema, CHECK constraints, shard-key immutability, and primary-key
-// immutability, and always returns an independently owned document copy so
-// callers cannot alias connection or executor scratch across rows. A caller
-// that runs the table's row actions sets rowActions: BEFORE UPDATE then
-// rewrites the result, and the statement fires the AFTER actions.
-func (c *conn) resolveConflictUpdateDocument(
-	statement *query.DMLStatement,
-	tableName string,
-	existingKey string,
-	existingDoc []byte,
-	candidateDoc []byte,
-	args []any,
-	schema *store.Schema,
-	meta *tableMeta,
-	limits durable.Options,
-	tape *[]vibejson.IndexEntry,
-	extractKey func(doc []byte) (string, error),
-	rowActions bool,
-) ([]byte, bool, error) {
-	return c.resolveConflictUpdateDocumentWith(
-		&c.exec, statement, tableName, existingKey, existingDoc, candidateDoc, args,
-		schema, meta, limits, tape, extractKey, rowActions,
-	)
-}
-
-// resolveConflictUpdateDocumentWith is resolveConflictUpdateDocument on a
-// caller-owned executor, for a caller whose source cursor lives in c.exec.
+// resolveConflictUpdateDocumentWith is conflictUpdateRow for a streamed
+// INSERT ... SELECT, whose source cursor lives in c.exec: it runs on the
+// caller's executor, refuses a row that changes its key, and returns a copy.
 func (c *conn) resolveConflictUpdateDocumentWith(
 	exec *query.Exec,
 	statement *query.DMLStatement,
@@ -241,54 +211,10 @@ func (c *conn) resolveConflictUpdateDocumentWith(
 	extractKey func(doc []byte) (string, error),
 	rowActions bool,
 ) ([]byte, bool, error) {
-	finalDoc, matched, err := materializeConflictUpdateWithMeta(
-		statement, exec, existingDoc, candidateDoc, args,
-		limits.MaxDocumentBytes, meta, c.exprEnv(),
+	finalDoc, matched, err := c.conflictUpdateRow(
+		exec, statement, tableName, existingDoc, candidateDoc, args, schema, meta, limits.MaxDocumentBytes, tape, c.exprEnv(), rowActions,
 	)
-	if err != nil {
-		return nil, false, err
-	}
-	if !matched {
-		return nil, false, nil
-	}
-	if rowActions {
-		// BEFORE UPDATE sees the existing row as OLD and the conflict
-		// action's result as NEW; generated columns follow its rewrite.
-		finalDoc, err = rewriteTriggerImagesInto(nil, meta, finalDoc, existingDoc, sqlast.TriggerUpdate, limits.MaxDocumentBytes)
-		if err != nil {
-			return nil, false, err
-		}
-	}
-	if meta != nil {
-		var extensions *ext.Manager
-		var wasmFuncs *wasmFuncRegistry
-		if c.db != nil {
-			extensions = c.db.extensions
-			wasmFuncs = c.db.wasmFuncs
-		}
-		finalDoc, err = applyGeneratedColumnsWithRuntime(
-			finalDoc, meta, limits.MaxDocumentBytes, false,
-			extensions, wasmFuncs,
-		)
-		if err != nil {
-			return nil, false, err
-		}
-	}
-	if err := validateDocument(schema, finalDoc, limits.MaxDocumentBytes, tape); err != nil {
-		return nil, false, err
-	}
-	if rowActions {
-		if err := validateAfterBeforeRow(meta, finalDoc, c.sqlClock()); err != nil {
-			return nil, false, err
-		}
-	} else if meta != nil {
-		// A table with row actions reaches here only from a statement that
-		// runs them; any other caller is refused rather than skip them.
-		if err := validateCheckConstraints(meta, finalDoc, c.sqlClock()); err != nil {
-			return nil, false, err
-		}
-	}
-	if err := c.checkUpsertShardKeyImmutable(tableName, existingDoc, finalDoc); err != nil {
+	if err != nil || !matched {
 		return nil, false, err
 	}
 	if extractKey != nil {
@@ -306,15 +232,81 @@ func (c *conn) resolveConflictUpdateDocumentWith(
 	return bytes.Clone(finalDoc), true, nil
 }
 
+// conflictUpdateRow evaluates DO UPDATE's WHERE and SET and applies the
+// table's rules to the result, which it lends until the executor runs again.
+func (c *conn) conflictUpdateRow(
+	exec *query.Exec,
+	statement *query.DMLStatement,
+	tableName string,
+	existingDoc, candidateDoc []byte,
+	args []any,
+	schema *store.Schema,
+	meta *tableMeta,
+	maxBytes int,
+	tape *[]vibejson.IndexEntry,
+	env ExprEnv,
+	rowActions bool,
+) ([]byte, bool, error) {
+	finalDoc, matched, err := materializeConflictUpdateWithMeta(
+		statement, exec, existingDoc, candidateDoc, args, maxBytes, meta, env,
+	)
+	if err != nil || !matched {
+		return nil, false, err
+	}
+	if rowActions {
+		// BEFORE UPDATE sees the existing row as OLD and the conflict
+		// action's result as NEW; generated columns follow its rewrite.
+		finalDoc, err = rewriteTriggerImagesInto(nil, meta, finalDoc, existingDoc, sqlast.TriggerUpdate, maxBytes)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	if meta != nil {
+		var extensions *ext.Manager
+		var wasmFuncs *wasmFuncRegistry
+		if c.db != nil {
+			extensions = c.db.extensions
+			wasmFuncs = c.db.wasmFuncs
+		}
+		finalDoc, err = applyGeneratedColumnsWithRuntime(
+			finalDoc, meta, maxBytes, false,
+			extensions, wasmFuncs,
+		)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	if err := validateDocument(schema, finalDoc, maxBytes, tape); err != nil {
+		return nil, false, err
+	}
+	if rowActions {
+		if err := validateAfterBeforeRow(meta, finalDoc, c.sqlClock()); err != nil {
+			return nil, false, err
+		}
+	} else if meta != nil {
+		// A table with row actions reaches here only from a statement that
+		// runs them; any other caller is refused rather than skip them.
+		if err := validateCheckConstraints(meta, finalDoc, c.sqlClock()); err != nil {
+			return nil, false, err
+		}
+	}
+	if err := c.checkUpsertShardKeyImmutable(tableName, existingDoc, finalDoc); err != nil {
+		return nil, false, err
+	}
+	return finalDoc, true, nil
+}
+
 func lookupJSONContainerColumn(meta *tableMeta, colName string) (allowed bool, declared bool) {
 	if meta == nil || meta.Schema == nil || colName == "" {
 		return false, false
 	}
-	ptr := string(appendUpdateColumnPointer(nil, colName))
+	var ptrBuf [64]byte
+	ptr := appendUpdateColumnPointer(ptrBuf[:0], colName)
+	ptrStr := byteview.String(ptr)
 	for i := range meta.Schema.Fields {
 		f := &meta.Schema.Fields[i]
-		if f.Path == ptr {
-			if strings.EqualFold(f.SQLType, "JSON") || strings.EqualFold(f.SQLType, "JSONB") {
+		if f.Path == ptrStr {
+			if sota5EqFoldASCII(f.SQLType, "JSON") || sota5EqFoldASCII(f.SQLType, "JSONB") {
 				return true, true
 			}
 			return f.Types&(uint16(store.SchemaObject)|uint16(store.SchemaArray)) != 0, true
@@ -378,7 +370,11 @@ func applyColumnAssignmentsInto(
 	} else {
 		materialized = make([]materializedAssignment, len(assignments))
 	}
-	byColumn := make(map[string]int, len(assignments))
+	const inlineAssignLimit = 8
+	var byColumn map[string]int
+	if len(assignments) > inlineAssignLimit {
+		byColumn = make(map[string]int, len(assignments))
+	}
 	hasExcluded := false
 	expressions := 0
 	for i := range assignments {
@@ -472,7 +468,9 @@ func applyColumnAssignmentsInto(
 			value:      value,
 			lastMember: -1,
 		}
-		byColumn[assignments[i].Column] = i
+		if byColumn != nil {
+			byColumn[assignments[i].Column] = i
+		}
 	}
 	if expression != expressions {
 		return nil, fmt.Errorf(
@@ -517,7 +515,7 @@ func applyColumnAssignmentsInto(
 			}
 			for i := range assignments {
 				if assignments[i].Value.Kind == sqlast.OperandExcluded &&
-					assignments[i].Value.Text == string(keyBytes) {
+					assignments[i].Value.Text == byteview.String(keyBytes) {
 					// Candidate JSON follows the engine's established
 					// last-occurrence-wins lookup rule. The borrowed bytes
 					// remain live until this materialization returns.
@@ -573,14 +571,27 @@ func applyColumnAssignmentsInto(
 			keyText, _ = key.AppendText(keyText[:0])
 			keyBytes = keyText
 		}
-		if assignment, assigned := byColumn[string(keyBytes)]; assigned {
-			// JSON lookup semantics are last-occurrence-wins. Replacing only the
-			// effective member preserves every shadowed duplicate byte-for-byte.
-			materialized[assignment].lastMember = member
+		if byColumn != nil {
+			if assignment, assigned := byColumn[byteview.String(keyBytes)]; assigned {
+				// JSON lookup semantics are last-occurrence-wins. Replacing only the
+				// effective member preserves every shadowed duplicate byte-for-byte.
+				materialized[assignment].lastMember = member
+			}
+		} else {
+			keyStr := byteview.String(keyBytes)
+			for j := len(assignments) - 1; j >= 0; j-- {
+				if assignments[j].Column == keyStr {
+					materialized[j].lastMember = member
+					break
+				}
+			}
 		}
 	}
 
-	replacementAt := make(map[int]int, len(materialized))
+	var replacementAt map[int]int
+	if len(materialized) > inlineAssignLimit {
+		replacementAt = make(map[int]int, len(materialized))
+	}
 	missing := 0
 	for i := range materialized {
 		if materialized[i].lastMember < 0 {
@@ -588,7 +599,9 @@ func applyColumnAssignmentsInto(
 			missing++
 			continue
 		}
-		replacementAt[materialized[i].lastMember] = i
+		if replacementAt != nil {
+			replacementAt[materialized[i].lastMember] = i
+		}
 	}
 
 	// Compute the exact compact output size before allocating it. This both
@@ -606,8 +619,17 @@ func applyColumnAssignmentsInto(
 			break
 		}
 		valueBytes := value.Bytes()
-		if assignment, replace := replacementAt[member]; replace {
-			valueBytes = materialized[assignment].value
+		if replacementAt != nil {
+			if assignment, replace := replacementAt[member]; replace {
+				valueBytes = materialized[assignment].value
+			}
+		} else {
+			for j := len(materialized) - 1; j >= 0; j-- {
+				if materialized[j].lastMember == member {
+					valueBytes = materialized[j].value
+					break
+				}
+			}
 		}
 		add := len(key.Bytes()) + 1 + len(valueBytes)
 		if updatedBytes > maxBytes || add > maxBytes-updatedBytes {
@@ -658,10 +680,24 @@ func applyColumnAssignmentsInto(
 		}
 		updated = key.AppendJSON(updated)
 		updated = append(updated, ':')
-		if assignment, replace := replacementAt[member]; replace {
-			updated = append(updated, materialized[assignment].value...)
+		if replacementAt != nil {
+			if assignment, replace := replacementAt[member]; replace {
+				updated = append(updated, materialized[assignment].value...)
+			} else {
+				updated = value.AppendJSON(updated)
+			}
 		} else {
-			updated = value.AppendJSON(updated)
+			replaced := false
+			for j := len(materialized) - 1; j >= 0; j-- {
+				if materialized[j].lastMember == member {
+					updated = append(updated, materialized[j].value...)
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				updated = value.AppendJSON(updated)
+			}
 		}
 		wrote++
 	}

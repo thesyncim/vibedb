@@ -103,6 +103,8 @@ type Statement struct {
 	// SQL text before that mark can reach them. It is false for ordinary SQL and
 	// cleared before preparation returns.
 	preserveDocumentUnknown bool
+	tableColumns            map[string][]string
+	usesTableBatches        bool
 	requiresCatalog         bool
 	drivingPredicate        *sqlast.Expr
 	// correlation is immutable, cold metadata installed only on a LATERAL child.
@@ -511,10 +513,10 @@ func prepareTreeInCorrelationContext(
 	}
 	tree = staged
 	if len(tree.DistinctOnExprs()) > 0 || selectNeedsOutputDistinct(tree) {
-		return prepareDistinctOnStatement(src, tree, subqueryLimit, ctes, argBase, correlation, parameterTypes)
+		return prepareDistinctOnStatement(src, tree, subqueryLimit, ctes, argBase, correlation, parameterTypes, mode.tableColumns)
 	}
 	if hasExtendedAggregate(tree) {
-		return prepareExtendedAggregateStatement(src, tree, subqueryLimit, ctes, argBase, correlation, parameterTypes)
+		return prepareExtendedAggregateStatement(src, tree, subqueryLimit, ctes, argBase, correlation, parameterTypes, mode.tableColumns)
 	}
 	deferUnknownScalarOutput := mode.deferScalar
 	preserveDocumentUnknown := mode.preserveDocument
@@ -541,7 +543,7 @@ func prepareTreeInCorrelationContext(
 	if tree.Set != nil {
 		return prepareSetSQLStatement(
 			src, tree, subqueryLimit, ctes, argBase, parameterTypes,
-			preserveDocumentUnknown,
+			preserveDocumentUnknown, mode.tableColumns,
 		)
 	}
 	staged, err = stageGroupedScalarPredicate(src, tree, correlation)
@@ -556,12 +558,14 @@ func prepareTreeInCorrelationContext(
 	s.text, s.tree, s.params, s.paramBase = src, tree, tree.Params, argBase
 	s.subqueryLimit, s.parameterTypeHints = subqueryLimit, parameterTypes
 	s.preserveDocumentUnknown = preserveDocumentUnknown
+	s.tableColumns = mode.tableColumns
 	if err := s.seedParameterTypes(parameterTypes); err != nil {
 		return nil, err
 	}
 	defer func() {
 		s.parameterTypeHints = nil
 		s.preserveDocumentUnknown = false
+		s.tableColumns = nil
 	}()
 	if correlation != nil && correlation.apply != nil {
 		s.correlation = &correlation.apply.correlation
@@ -2004,6 +2008,7 @@ func (s *Statement) collectSubqueries(e *sqlast.Expr, argBase int) error {
 		stmt, err := prepareTreeInContext(
 			s.text, e.Subquery, limit, s.cteCatalog(), argBase+e.Subquery.ParamBase,
 			s.parameterTypeHints,
+			s.childPrepareMode(false, false),
 		)
 		if err != nil {
 			return err
@@ -2022,6 +2027,15 @@ func (s *Statement) collectSubqueries(e *sqlast.Expr, argBase int) error {
 		}
 	}
 	return nil
+}
+
+func (s *Statement) childPrepareMode(preserveDocument, deferScalar bool) unknownOutputPrepareMode {
+	return unknownOutputPrepareMode{
+		preserveDocument: preserveDocument,
+		deferScalar:      deferScalar,
+		relationJoin:     s.tableColumns != nil,
+		tableColumns:     s.tableColumns,
+	}
 }
 
 func (s *Statement) runSubqueries(

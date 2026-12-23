@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/bits"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -1427,11 +1428,11 @@ func (c *Table) putColumnarTabletLocked(
 	}
 
 	// Track which localIDs are currently used in this tablet so splits can
-	// allocate free localIDs cleanly.
-	usedLocal := make([]bool, storeio.TabletLocalIdentityLocalCount)
+	// allocate free localIDs cleanly without heap allocation.
+	var usedLocal [storeio.TabletLocalIdentityLocalCount / 64]uint64
 	for _, leaf := range current {
-		if int(leaf.localID) < len(usedLocal) {
-			usedLocal[leaf.localID] = true
+		if int(leaf.localID) < storeio.TabletLocalIdentityLocalCount {
+			usedLocal[leaf.localID>>6] |= uint64(1) << (leaf.localID & 63)
 		}
 	}
 	var (
@@ -1446,15 +1447,18 @@ func (c *Table) putColumnarTabletLocked(
 		if c.columnarTxExceedsBudget(len(stagedImages)+splitAllocs, len(retiredLeaves), 1) {
 			return 0, 0, storeio.ErrTooManyPages
 		}
-		for id := range usedLocal {
-			if !usedLocal[id] {
-				usedLocal[id] = true
-				bucketU, ok := storeio.MakeTabletLocalIdentityBucket(tabletID, uint32(id))
-				if !ok {
-					return 0, 0, storeio.ErrSegmentedTabletRouterCorrupt
-				}
-				return uint16(id), storeio.BucketID(bucketU), nil
+		for wi, word := range usedLocal {
+			if word == ^uint64(0) {
+				continue
 			}
+			bit := bits.TrailingZeros64(^word)
+			usedLocal[wi] |= uint64(1) << bit
+			id := uint32(wi*64 + bit)
+			bucketU, ok := storeio.MakeTabletLocalIdentityBucket(tabletID, id)
+			if !ok {
+				return 0, 0, storeio.ErrSegmentedTabletRouterCorrupt
+			}
+			return uint16(id), storeio.BucketID(bucketU), nil
 		}
 		return 0, 0, ErrPrimaryMacroSplitRequired
 	}
@@ -2339,22 +2343,25 @@ func (c *Table) deleteColumnarTabletLocked(
 		return 0, storeio.ErrGenerationOrder
 	}
 
-	usedLocal := make([]bool, storeio.TabletLocalIdentityLocalCount)
+	var usedLocal [storeio.TabletLocalIdentityLocalCount / 64]uint64
 	for _, leaf := range current {
-		if int(leaf.localID) < len(usedLocal) {
-			usedLocal[leaf.localID] = true
+		if int(leaf.localID) < storeio.TabletLocalIdentityLocalCount {
+			usedLocal[leaf.localID>>6] |= uint64(1) << (leaf.localID & 63)
 		}
 	}
 	allocLocalID := func() (uint16, storeio.BucketID, error) {
-		for id := range usedLocal {
-			if !usedLocal[id] {
-				usedLocal[id] = true
-				bucketU, ok := storeio.MakeTabletLocalIdentityBucket(tabletID, uint32(id))
-				if !ok {
-					return 0, 0, storeio.ErrSegmentedTabletRouterCorrupt
-				}
-				return uint16(id), storeio.BucketID(bucketU), nil
+		for wi, word := range usedLocal {
+			if word == ^uint64(0) {
+				continue
 			}
+			bit := bits.TrailingZeros64(^word)
+			usedLocal[wi] |= uint64(1) << bit
+			id := uint32(wi*64 + bit)
+			bucketU, ok := storeio.MakeTabletLocalIdentityBucket(tabletID, id)
+			if !ok {
+				return 0, 0, storeio.ErrSegmentedTabletRouterCorrupt
+			}
+			return uint16(id), storeio.BucketID(bucketU), nil
 		}
 		return 0, 0, ErrPrimaryMacroSplitRequired
 	}

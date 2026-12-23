@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tablename"
@@ -137,8 +138,9 @@ const (
 
 // txn.vtm is paired by the same directory.
 type Database struct {
-	dir      string
-	fileMode os.FileMode
+	dir        string
+	fileMode   os.FileMode
+	registryID uint64
 
 	mu          sync.RWMutex
 	state       databaseCloseState
@@ -151,6 +153,32 @@ type Database struct {
 	// and catalog iteration stay name ordered.
 	order         []*databaseEntry
 	snapshotOrder []*Table
+
+	// catalogSnap is the immutable RCU view served to wait-free readers
+	// (Table, Names, All, Len, CloseCompleted) with zero locks, zero
+	// cache-line writes, and zero Go map scans.
+	catalogSnap atomic.Pointer[databaseCatalogSnapshot]
+}
+
+type databaseCatalogSnapshot struct {
+	state databaseCloseState
+	order []*databaseEntry // immutable, sorted by entry.name, excludes deleting
+}
+
+var nextDatabaseRegistryID atomic.Uint64
+
+func (d *Database) publishSnapshotLocked() {
+	if d == nil {
+		return
+	}
+	var order []*databaseEntry
+	if d.state == databaseOpen && len(d.order) != 0 {
+		order = slices.Clone(d.order)
+	}
+	d.catalogSnap.Store(&databaseCatalogSnapshot{
+		state: d.state,
+		order: order,
+	})
 }
 
 // A databaseEntry is one cataloged table plus the file the Database opened
@@ -302,6 +330,7 @@ func OpenDatabase(dir string, options DatabaseOptions) (*Database, error) {
 	}
 	d := &Database{
 		dir: dir, fileMode: fileMode,
+		registryID:  nextDatabaseRegistryID.Add(1),
 		collections: make(map[string]*databaseEntry),
 	}
 	opened := make([]*Table, 0, len(items))
@@ -573,20 +602,32 @@ func (d *Database) Table(name string) (*Table, bool) {
 	if d == nil {
 		return nil, false
 	}
-	d.mu.RLock()
-	if d.state != databaseOpen {
-		d.mu.RUnlock()
+	snap := d.catalogSnap.Load()
+	if snap == nil || snap.state != databaseOpen {
 		return nil, false
 	}
-	entry, ok := d.collections[name]
-	if ok && entry.isDeleting() {
-		ok = false
-	}
-	d.mu.RUnlock()
-	if !ok {
+	order := snap.order
+	if len(order) <= 8 {
+		for _, entry := range order {
+			if entry.name == name {
+				return entry.collection, true
+			}
+		}
 		return nil, false
 	}
-	return entry.collection, true
+	lo, hi := 0, len(order)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		entry := order[mid]
+		if entry.name < name {
+			lo = mid + 1
+		} else if entry.name > name {
+			hi = mid
+		} else {
+			return entry.collection, true
+		}
+	}
+	return nil, false
 }
 
 // DropTable closes name and removes its primary+journal pair. The primary
@@ -686,23 +727,27 @@ func (d *Database) Names(dst []string) []string {
 	if d == nil {
 		return dst
 	}
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	for _, entry := range d.order {
+	snap := d.catalogSnap.Load()
+	if snap == nil || snap.state != databaseOpen {
+		return dst
+	}
+	for _, entry := range snap.order {
 		dst = append(dst, entry.name)
 	}
 	return dst
 }
 
-// All iterates the cataloged tables in name order. It holds the catalog
-// lock for the walk, so fn must not perform catalog DDL.
+// All iterates the cataloged tables in name order over an immutable catalog
+// snapshot without holding the catalog lock.
 func (d *Database) All(fn func(name string, collection *Table) bool) {
 	if d == nil {
 		return
 	}
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	for _, entry := range d.order {
+	snap := d.catalogSnap.Load()
+	if snap == nil || snap.state != databaseOpen {
+		return
+	}
+	for _, entry := range snap.order {
 		if !fn(entry.name, entry.collection) {
 			return
 		}
@@ -714,9 +759,11 @@ func (d *Database) Len() int {
 	if d == nil {
 		return 0
 	}
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return len(d.order)
+	snap := d.catalogSnap.Load()
+	if snap == nil || snap.state != databaseOpen {
+		return 0
+	}
+	return len(snap.order)
 }
 
 // Dir returns the database directory.
@@ -754,6 +801,7 @@ func (d *Database) Close() error {
 		// later Close can resume their low-level teardown state machine.
 		d.order = nil
 		d.snapshotOrder = nil
+		d.publishSnapshotLocked()
 		// Detach and close the decision log on the first attempt so a closed
 		// Database cannot leak the txn.vtm fd or leave a stale registry entry
 		// for a reopened Database in the same process.
@@ -775,6 +823,7 @@ func (d *Database) Close() error {
 	}
 	d.collections = nil
 	d.state = databaseClosed
+	d.publishSnapshotLocked()
 	return d.closeErr
 }
 
@@ -786,10 +835,8 @@ func (d *Database) CloseCompleted() bool {
 	if d == nil {
 		return true
 	}
-	d.mu.RLock()
-	done := d.state == databaseClosed
-	d.mu.RUnlock()
-	return done
+	snap := d.catalogSnap.Load()
+	return snap != nil && snap.state == databaseClosed
 }
 
 func (d *Database) rememberCloseError(err error) {
@@ -922,6 +969,7 @@ func (d *Database) reorder() {
 		return strings.Compare(a.name, b.name)
 	})
 	sortTableSnapshotOrder(d.snapshotOrder)
+	d.publishSnapshotLocked()
 }
 
 // validTableName reports whether name has one portable reversible

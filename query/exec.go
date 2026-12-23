@@ -115,6 +115,8 @@ func (s Source) subquerySource(outer, collection string) (Source, error) {
 		return s, nil
 	}
 	switch s.kind {
+	case sourceTableBatches:
+		return s, nil
 	case sourceDatabase:
 		return Source{kind: sourceDatabase, catalog: s.catalog, name: collection}, nil
 	case sourceFileDatabase:

@@ -177,7 +177,7 @@ type NodeStore struct {
 	groupNonce                                [12]byte
 	plainArena, packedArena, cipherArena      []byte
 	lz4Scratch                                []byte
-	lz4Compressor                             lz4.Compressor
+	lz4Compressor                             *lz4.Compressor
 	readSlots                                 chan *nodeReadWorkspace
 	readPlain                                 []byte
 	readyDigest                               readyDigestWorkspace
@@ -208,6 +208,73 @@ type NodeStore struct {
 	closingFlag                       atomic.Bool
 	closed                            bool
 	poisoned                          error
+	stateSnap                         atomic.Pointer[nodeStateSnapshot]
+}
+
+// nodeStateSnapshot is the immutable RCU descriptor/lifecycle view published
+// under s.stateMu.Lock. Retired log keys live in a sorted pointer-free slice so
+// hot reads never lock s.stateMu or probe a Go map.
+type nodeStateSnapshot struct {
+	closedOrClosing bool
+	descriptors     []GroupDescriptor
+	descriptorOrder []uint32
+	views           []GroupView // immutable preallocated views indexed by descriptor slot
+	nextLogKey      uint64
+	retiredLogKeys  []uint64
+}
+
+func (s *NodeStore) publishStateSnapshotLocked() {
+	var retired []uint64
+	if len(s.retiredLogKeys) != 0 {
+		retired = make([]uint64, 0, len(s.retiredLogKeys))
+		for k := range s.retiredLogKeys {
+			retired = append(retired, k)
+		}
+		slices.Sort(retired)
+	}
+	descs := slices.Clone(s.descriptors)
+	var views []GroupView
+	if len(descs) != 0 {
+		views = make([]GroupView, len(descs))
+		for i, d := range descs {
+			views[i] = GroupView{store: s, group: d.LogKey}
+		}
+	}
+	s.stateSnap.Store(&nodeStateSnapshot{
+		closedOrClosing: s.closed || s.closing,
+		descriptors:     descs,
+		descriptorOrder: slices.Clone(s.descriptorOrder),
+		views:           views,
+		nextLogKey:      s.nextLogKey,
+		retiredLogKeys:  retired,
+	})
+}
+
+func (s *NodeStore) usableReadRCU() (*nodeStateSnapshot, error) {
+	snap := s.stateSnap.Load()
+	if snap == nil || snap.closedOrClosing {
+		return nil, ErrClosed
+	}
+	if failure := s.coordinateFailure.Load(); failure != nil {
+		return nil, failure.err
+	}
+	return snap, nil
+}
+
+func descriptorForLogKeySnap(snap *nodeStateSnapshot, group uint64) (GroupDescriptor, bool) {
+	if group == 0 || group >= snap.nextLogKey || group > uint64(len(snap.descriptors)) {
+		return GroupDescriptor{}, false
+	}
+	if len(snap.retiredLogKeys) != 0 {
+		if _, retired := slices.BinarySearch(snap.retiredLogKeys, group); retired {
+			return GroupDescriptor{}, false
+		}
+	}
+	d := snap.descriptors[group-1]
+	if isRetiredGroupDescriptor(d) {
+		return GroupDescriptor{}, false
+	}
+	return d, d.LogKey == group
 }
 
 type GroupView struct {
@@ -343,6 +410,7 @@ func CreateNodeStore(dir string, identity NodeIdentity, key Key, bootstraps []No
 		_ = store.Close()
 		return nil, err
 	}
+	store.publishStateSnapshotLocked()
 	return store, nil
 }
 
@@ -471,6 +539,7 @@ func OpenNodeStore(dir string, expected NodeIdentity, key Key, options NodeStore
 		_ = store.Close()
 		return nil, err
 	}
+	store.publishStateSnapshotLocked()
 	return store, nil
 }
 
@@ -1751,6 +1820,9 @@ func (s *NodeStore) appendPackedEntry(raw []byte) {
 		if len(s.lz4Scratch) < bound {
 			s.lz4Scratch = make([]byte, bound)
 		}
+		if s.lz4Compressor == nil {
+			s.lz4Compressor = new(lz4.Compressor)
+		}
 		n, err := s.lz4Compressor.CompressBlock(raw, s.lz4Scratch[:bound])
 		if err == nil && n > 0 && nodeExtentHeaderLZ4Bytes+n < len(raw) {
 			s.packedArena = append(s.packedArena, nodeExtentMagic[0], nodeExtentMagic[1], nodeExtentMagic[2], nodeExtentMagic[3], nodeExtentCodecLZ4)
@@ -2262,6 +2334,7 @@ func (s *NodeStore) registerGroupLockedMode(descriptor GroupDescriptor, snapshot
 	}
 	s.descriptorOrder[position] = uint32(len(s.descriptors) - 1)
 	s.nextLogKey++
+	s.publishStateSnapshotLocked()
 	s.publishCoordinatesLocked(nodeDescriptorGroup, nil, nil)
 	s.publishCoordinatesLocked(descriptor.LogKey, nil, nil)
 	if previous.LogKey != 0 {
@@ -2401,6 +2474,7 @@ func (s *NodeStore) retireGroupLocked(groupID [16]byte) (groupCheckpointKey, err
 	s.retiredLogKeys[existing.LogKey] = struct{}{}
 	s.nextLogKey++
 	delete(s.commitHints, existing.LogKey)
+	s.publishStateSnapshotLocked()
 	s.coordinateMu.Lock()
 	delete(s.coordinates, existing.LogKey)
 	s.coordinateMu.Unlock()
@@ -2570,14 +2644,13 @@ func (s *NodeStore) GroupDescriptors() ([]GroupDescriptor, error) {
 	if s == nil {
 		return nil, ErrInvalid
 	}
-	s.stateMu.RLock()
-	defer s.stateMu.RUnlock()
-	if err := s.usableReadLocked(); err != nil {
+	snap, err := s.usableReadRCU()
+	if err != nil {
 		return nil, err
 	}
-	active := make([]GroupDescriptor, 0, len(s.descriptorOrder))
-	for _, index := range s.descriptorOrder {
-		active = append(active, s.descriptors[index])
+	active := make([]GroupDescriptor, 0, len(snap.descriptorOrder))
+	for _, index := range snap.descriptorOrder {
+		active = append(active, snap.descriptors[index])
 	}
 	slices.SortFunc(active, func(a, b GroupDescriptor) int {
 		return cmp.Compare(a.LogKey, b.LogKey)
@@ -2641,24 +2714,33 @@ func groupRefusal(op string, group uint64, class error, format string, args ...a
 }
 
 func (s *NodeStore) GroupByID(groupID [16]byte) (*GroupView, bool) {
-	s.stateMu.RLock()
-	defer s.stateMu.RUnlock()
-	position, found := slices.BinarySearchFunc(s.descriptorOrder, groupID, func(index uint32, target [16]byte) int {
-		return bytes.Compare(s.descriptors[index].GroupID[:], target[:])
-	})
-	if !found {
+	snap := s.stateSnap.Load()
+	if snap == nil {
 		return nil, false
 	}
-	return &GroupView{store: s, group: s.descriptors[s.descriptorOrder[position]].LogKey}, true
+	order := snap.descriptorOrder
+	descs := snap.descriptors
+	lo, hi := 0, len(order)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		cmp := bytes.Compare(descs[order[mid]].GroupID[:], groupID[:])
+		if cmp < 0 {
+			lo = mid + 1
+		} else if cmp > 0 {
+			hi = mid
+		} else {
+			return &snap.views[order[mid]], true
+		}
+	}
+	return nil, false
 }
 
 func (v *GroupView) Descriptor() (GroupDescriptor, error) {
-	v.store.stateMu.RLock()
-	defer v.store.stateMu.RUnlock()
-	if err := v.store.usableReadLocked(); err != nil {
+	snap, err := v.store.usableReadRCU()
+	if err != nil {
 		return GroupDescriptor{}, err
 	}
-	d, ok := v.store.descriptorForLogKey(v.group)
+	d, ok := descriptorForLogKeySnap(snap, v.group)
 	if !ok {
 		return GroupDescriptor{}, ErrInvalid
 	}
@@ -2666,9 +2748,7 @@ func (v *GroupView) Descriptor() (GroupDescriptor, error) {
 }
 
 func (v *GroupView) NodeIncarnation() (uint64, error) {
-	v.store.stateMu.RLock()
-	defer v.store.stateMu.RUnlock()
-	if err := v.store.usableReadLocked(); err != nil {
+	if _, err := v.store.usableReadRCU(); err != nil {
 		return 0, err
 	}
 	state, ok := v.store.engine.Summary(v.group)
@@ -2701,12 +2781,11 @@ func (v *GroupView) ReadyCursor() (incarnation, readyID uint64, err error) {
 // NodeIdentity returns the immutable physical-node identity authenticated by
 // this group view's owning node log.
 func (v *GroupView) NodeIdentity() (NodeIdentity, error) {
-	v.store.stateMu.RLock()
-	defer v.store.stateMu.RUnlock()
-	if err := v.store.usableReadLocked(); err != nil {
+	snap, err := v.store.usableReadRCU()
+	if err != nil {
 		return NodeIdentity{}, err
 	}
-	if _, ok := v.store.descriptorForLogKey(v.group); !ok {
+	if _, ok := descriptorForLogKeySnap(snap, v.group); !ok {
 		return NodeIdentity{}, ErrInvalid
 	}
 	return v.store.identity, nil
@@ -2715,9 +2794,7 @@ func (v *GroupView) NodeIdentity() (NodeIdentity, error) {
 // CapacityProfile returns the authenticated immutable checkpoint base and the
 // exact per-group entry-index capacity sealed into NODEMETA.
 func (v *GroupView) CapacityProfile() (CapacityProfile, error) {
-	v.store.stateMu.RLock()
-	defer v.store.stateMu.RUnlock()
-	if err := v.store.usableReadLocked(); err != nil {
+	if _, err := v.store.usableReadRCU(); err != nil {
 		return CapacityProfile{}, err
 	}
 	state, ok := v.store.engine.Metadata(v.group)
@@ -2821,6 +2898,7 @@ func (s *NodeStore) rebuildDescriptors(limit int) error {
 		order[position] = uint32(index)
 	}
 	s.descriptors, s.descriptorOrder, s.retiredLogKeys, s.nextLogKey = descriptors, order, retiredLogKeys, uint64(len(descriptors))+1
+	s.publishStateSnapshotLocked()
 	return nil
 }
 func (v *GroupView) Persist(batch raftmodel.PersistBatch) error {
@@ -2853,6 +2931,7 @@ func (s *NodeStore) Close() error {
 		return s.closeErr
 	}
 	s.closing = true
+	s.publishStateSnapshotLocked()
 	sequencer := s.sequencer
 	s.stateMu.Unlock()
 	s.mu.Unlock()
@@ -2869,6 +2948,7 @@ func (s *NodeStore) Close() error {
 	s.stateMu.Lock()
 	s.closed = true
 	s.closing = false
+	s.publishStateSnapshotLocked()
 	engine := s.engine
 	s.stateMu.Unlock()
 	if engine != nil {
@@ -2892,10 +2972,7 @@ func (v *GroupView) Term(index uint64) (uint64, error) {
 	if term, found, err := v.cachedTerm(index); found {
 		return term, err
 	}
-	v.store.stateMu.RLock()
-	err := v.store.usableReadLocked()
-	v.store.stateMu.RUnlock()
-	if err != nil {
+	if _, err := v.store.usableReadRCU(); err != nil {
 		return 0, err
 	}
 	_, term, compacted, ok, lookupErr := v.store.engine.LookupExact(v.group, index)
@@ -2923,10 +3000,7 @@ func (v *GroupView) FirstIndex() (uint64, error) {
 // stateMu before disk I/O, AEAD decryption, and LZ4 decompression.
 func (v *GroupView) ReadEntryInto(index uint64, ciphertext, plaintext []byte) (BorrowedEntry, error) {
 	s := v.store
-	s.stateMu.RLock()
-	err := s.usableReadLocked()
-	s.stateMu.RUnlock()
-	if err != nil {
+	if _, err := s.usableReadRCU(); err != nil {
 		return BorrowedEntry{}, err
 	}
 	loc, readCipher, _, compacted, ok, lookupErr := s.engine.LookupAndRead(v.group, index, ciphertext)
@@ -3066,21 +3140,17 @@ func (v *GroupView) CheckpointIndex() (uint64, error) {
 		return cp.Index, nil
 	}
 	s := v.store
-	s.stateMu.RLock()
-	if err := s.usableReadLocked(); err != nil {
-		s.stateMu.RUnlock()
+	snap, err := s.usableReadRCU()
+	if err != nil {
 		return 0, err
 	}
 	state, ok := s.engine.Metadata(v.group)
 	if !ok {
-		s.stateMu.RUnlock()
 		return 0, raft.ErrUnavailable
 	}
-	if _, validDesc := s.descriptorForLogKey(v.group); !validDesc {
-		s.stateMu.RUnlock()
+	if _, validDesc := descriptorForLogKeySnap(snap, v.group); !validDesc {
 		return 0, ErrCorrupt
 	}
-	s.stateMu.RUnlock()
 	if state.Checkpoint.ID == ([16]byte{}) {
 		return 0, nil
 	}
@@ -3110,13 +3180,10 @@ func (v *GroupView) Entries(lo, hi, maxSize uint64) ([]*pb.Entry, error) {
 		return entries, err
 	}
 	s := v.store
-	s.stateMu.RLock()
-	if err := s.usableReadLocked(); err != nil {
-		s.stateMu.RUnlock()
+	if _, err := s.usableReadRCU(); err != nil {
 		return nil, err
 	}
 	state, ok := s.engine.Metadata(v.group)
-	s.stateMu.RUnlock()
 	if !ok {
 		return nil, raft.ErrUnavailable
 	}

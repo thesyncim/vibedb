@@ -129,6 +129,7 @@ func (d *Decoder) InitFlatJSONPlan(col int, p *FlatJSONPlan) bool {
 	if n == 0 || j.n != n || j.text.n != 0 || len(j.used) != 1 {
 		return false
 	}
+	v.rewind()
 	*p = FlatJSONPlan{rows: n}
 	var pendingBuf [64]byte
 	pending := pendingBuf[:0]

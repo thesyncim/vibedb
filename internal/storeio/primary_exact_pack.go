@@ -44,7 +44,7 @@ type primaryExactPackMemberMeta struct {
 type PrimaryExactPackEncoder struct {
 	members                   []primaryExactPackMemberMeta
 	leaves, frame, compressed []byte
-	compressor                lz4.Compressor
+	compressor                *lz4.Compressor
 	memberCap, leafCap        int
 }
 
@@ -166,6 +166,9 @@ func (e *PrimaryExactPackEncoder) encode(dst []byte, physicalQuantum int, allowL
 				return dst, ErrPrimaryExactPackBounds
 			}
 			e.compressed = e.compressed[:bound]
+			if e.compressor == nil {
+				e.compressor = new(lz4.Compressor)
+			}
 			n, err := e.compressor.CompressBlock(e.frame, e.compressed)
 			if err != nil {
 				return dst, ErrPrimaryExactPackBounds

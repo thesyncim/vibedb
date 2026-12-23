@@ -28,15 +28,25 @@ import (
 //
 // The zero KeyInterner is empty and ready to use. A KeyInterner is
 // not safe for concurrent use.
+// internSpan stores an interned entry's content hash and immutable arena span.
+// It holds zero Go pointers (16 bytes vs 4-byte hash + 24-byte []byte = 28 bytes),
+// keeping descriptor arrays invisible to the Go GC and co-locating hash and
+// span in a single cache line.
+type internSpan struct {
+	hash   uint32
+	chunk  uint32
+	off    uint32
+	length uint32
+}
+
 type KeyInterner struct {
-	table   []uint32 // open-addressing slots holding id+1; zero marks empty
-	hashes  []uint32 // id -> content hash, reused when the table rehashes
-	keys    [][]byte // id -> arena-backed content; the bytes never move
-	chunk   []byte   // current arena chunk, appended to only within capacity
-	chunks  [][]byte // every arena chunk, retained so Reset can reuse it
-	used    int      // chunks selected since construction or the last Reset
-	scratch []byte   // decoded spelling of an escaped key, reused per key
-	stack   []uint64 // open-object state for AppendKeyIDs, reused per call
+	table   []uint32     // open-addressing slots holding id+1; zero marks empty
+	spans   []internSpan // id -> hash + pointer-free span inside chunks
+	chunk   []byte       // current arena chunk, appended to only within capacity
+	chunks  [][]byte     // every arena chunk, retained so Reset can reuse it
+	used    int          // chunks selected since construction or the last Reset
+	scratch []byte       // decoded spelling of an escaped key, reused per key
+	stack   []uint64     // open-object state for AppendKeyIDs, reused per call
 }
 
 // The arena grows geometrically between the chunk bounds so small interners
@@ -52,14 +62,16 @@ const (
 // Len returns the number of distinct interned keys. Identifiers are dense:
 // every id in [0, Len) is assigned.
 func (in *KeyInterner) Len() int {
-	return len(in.keys)
+	return len(in.spans)
 }
 
 // Key returns the content of an interned key. The slice borrows the
 // interner's arena: it remains valid until Reset and must not be modified. An
 // unassigned id panics like an out-of-range slice index.
 func (in *KeyInterner) Key(id uint32) []byte {
-	return in.keys[id]
+	sp := in.spans[id]
+	end := sp.off + sp.length
+	return in.chunks[sp.chunk][sp.off:end:end]
 }
 
 // Reset removes every interned key while retaining the table, identifier
@@ -70,8 +82,7 @@ func (in *KeyInterner) Key(id uint32) []byte {
 // repeated same-sized interning pass allocation-free after warm-up.
 func (in *KeyInterner) Reset() {
 	clear(in.table)
-	in.hashes = in.hashes[:0]
-	in.keys = in.keys[:0]
+	in.spans = in.spans[:0]
 	in.chunk = nil
 	in.used = 0
 	in.scratch = in.scratch[:0]
@@ -84,15 +95,10 @@ func (in *KeyInterner) Reserve(n int) {
 	if n <= 0 {
 		return
 	}
-	if cap(in.hashes) < n {
-		next := make([]uint32, len(in.hashes), n)
-		copy(next, in.hashes)
-		in.hashes = next
-	}
-	if cap(in.keys) < n {
-		next := make([][]byte, len(in.keys), n)
-		copy(next, in.keys)
-		in.keys = next
+	if cap(in.spans) < n {
+		next := make([]internSpan, len(in.spans), n)
+		copy(next, in.spans)
+		in.spans = next
 	}
 	need := uint64(internMinTable)
 	const maxTable = uint64(1) << 32
@@ -102,8 +108,8 @@ func (in *KeyInterner) Reserve(n int) {
 	if uint64(len(in.table)) < need {
 		table := make([]uint32, int(need))
 		mask := uint32(need - 1)
-		for id, hash := range in.hashes {
-			slot := hash & mask
+		for id, sp := range in.spans {
+			slot := sp.hash & mask
 			for table[slot] != 0 {
 				slot = (slot + 1) & mask
 			}
@@ -145,15 +151,17 @@ func (in *KeyInterner) lookup(hash uint32, key string) (uint32, bool) {
 		return 0, false
 	}
 	mask := uint32(len(table) - 1)
-	hashes := in.hashes
-	keys := in.keys
+	spans := in.spans
+	chunks := in.chunks
 	for slot := hash & mask; ; slot = (slot + 1) & mask {
 		stored := table[slot]
 		if stored == 0 {
 			return 0, false
 		}
 		id := stored - 1
-		if hashes[id] == hash && byteview.String(keys[id]) == key {
+		sp := spans[id]
+		if sp.hash == hash && sp.length == uint32(len(key)) &&
+			byteview.String(chunks[sp.chunk][sp.off:sp.off+sp.length]) == key {
 			return id, true
 		}
 	}
@@ -165,15 +173,17 @@ func (in *KeyInterner) intern(hash uint32, key string) uint32 {
 	table := in.table
 	if len(table) != 0 {
 		mask := uint32(len(table) - 1)
-		hashes := in.hashes
-		keys := in.keys
+		spans := in.spans
+		chunks := in.chunks
 		for slot := hash & mask; ; slot = (slot + 1) & mask {
 			stored := table[slot]
 			if stored == 0 {
 				return in.insertAt(hash, key, slot, true)
 			}
 			id := stored - 1
-			if hashes[id] == hash && byteview.String(keys[id]) == key {
+			sp := spans[id]
+			if sp.hash == hash && sp.length == uint32(len(key)) &&
+				byteview.String(chunks[sp.chunk][sp.off:sp.off+sp.length]) == key {
 				return id
 			}
 		}
@@ -183,23 +193,24 @@ func (in *KeyInterner) intern(hash uint32, key string) uint32 {
 
 // insertAt assigns the next identifier to a key intern just missed.
 func (in *KeyInterner) insertAt(hash uint32, key string, slot uint32, haveSlot bool) uint32 {
-	if uint64(len(in.keys)) >= 1<<32-1 {
+	if uint64(len(in.spans)) >= 1<<32-1 {
 		// Table slots store id+1 in a uint32; the arena alone makes this
 		// unreachable in practice, so the guard only pins the invariant.
 		panic("vibedb: KeyInterner exceeds 32-bit identifiers")
 	}
-	if (len(in.keys)+1)*4 >= len(in.table)*3 {
+	if (len(in.spans)+1)*4 >= len(in.table)*3 {
 		in.grow()
 		haveSlot = false
 	}
-	if len(in.chunk)+len(key) > cap(in.chunk) {
+	if in.used == 0 || len(in.chunk)+len(key) > cap(in.chunk) {
 		in.nextChunk(len(key))
 	}
-	start := len(in.chunk)
+	chunkIdx := uint32(in.used - 1)
+	start := uint32(len(in.chunk))
 	in.chunk = append(in.chunk, key...)
-	id := uint32(len(in.keys))
-	in.keys = append(in.keys, in.chunk[start:len(in.chunk):len(in.chunk)])
-	in.hashes = append(in.hashes, hash)
+	in.chunks[chunkIdx] = in.chunk
+	id := uint32(len(in.spans))
+	in.spans = append(in.spans, internSpan{hash: hash, chunk: chunkIdx, off: start, length: uint32(len(key))})
 	if !haveSlot {
 		mask := uint32(len(in.table) - 1)
 		slot = hash & mask
@@ -246,8 +257,8 @@ func (in *KeyInterner) grow() {
 	size := max(2*len(in.table), internMinTable)
 	table := make([]uint32, size)
 	mask := uint32(size - 1)
-	for id, hash := range in.hashes {
-		slot := hash & mask
+	for id, sp := range in.spans {
+		slot := sp.hash & mask
 		for table[slot] != 0 {
 			slot = (slot + 1) & mask
 		}
@@ -293,8 +304,8 @@ func (in *KeyInterner) AppendKeyIDs(dst []uint32, t vibejson.Index) []uint32 {
 		topEnriched bool
 	)
 	table := in.table
-	hashes := in.hashes
-	keys := in.keys
+	spans := in.spans
+	chunks := in.chunks
 	mask := uint32(len(table) - 1)
 	const (
 		keyFlagBit     = uint32(document.TapeFlagKey) << document.InfoFlagsShift
@@ -342,13 +353,15 @@ func (in *KeyInterner) AppendKeyIDs(dst []uint32, t vibejson.Index) []uint32 {
 					if stored == 0 {
 						id = in.insertAt(hash, key, slot, true)
 						table = in.table
-						hashes = in.hashes
-						keys = in.keys
+						spans = in.spans
+						chunks = in.chunks
 						mask = uint32(len(table) - 1)
 						break
 					}
 					cand := stored - 1
-					if hashes[cand] == hash && byteview.String(keys[cand]) == key {
+					sp := spans[cand]
+					if sp.hash == hash && sp.length == uint32(len(key)) &&
+						byteview.String(chunks[sp.chunk][sp.off:sp.off+sp.length]) == key {
 						id = cand
 						break
 					}
@@ -356,8 +369,8 @@ func (in *KeyInterner) AppendKeyIDs(dst []uint32, t vibejson.Index) []uint32 {
 			} else {
 				id = in.insertAt(hash, key, 0, false)
 				table = in.table
-				hashes = in.hashes
-				keys = in.keys
+				spans = in.spans
+				chunks = in.chunks
 				mask = uint32(len(table) - 1)
 			}
 			dst = append(dst, id)

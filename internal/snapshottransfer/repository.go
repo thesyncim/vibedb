@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"hash"
 	"io"
 	"io/fs"
 	"math"
@@ -24,9 +25,28 @@ const cursorBytes = 48
 
 var cursorMagic = [8]byte{'V', 'B', 'S', 'C', 'U', 'R', 0, 0}
 
+type verifierTeeReader struct {
+	r io.Reader
+	w io.Writer
+}
+
+func (t *verifierTeeReader) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if n > 0 {
+		if n, werr := t.w.Write(p[:n]); werr != nil {
+			return n, werr
+		}
+	}
+	return n, err
+}
+
 type verifierScratch struct {
 	reader  *bufio.Reader
 	payload []byte
+	hash    hash.Hash
+	sum     [sha256.Size]byte
+	limited io.LimitedReader
+	tee     verifierTeeReader
 }
 
 var verifierScratchPool = sync.Pool{
@@ -34,6 +54,7 @@ var verifierScratchPool = sync.Pool{
 		return &verifierScratch{
 			reader:  bufio.NewReaderSize(nil, 64<<10),
 			payload: make([]byte, 0, 64<<10),
+			hash:    sha256.New(),
 		}
 	},
 }
@@ -1329,49 +1350,64 @@ func verifyReplicatedArtifactWithHashBudgeted(
 	if budget != nil {
 		src = budgetedVerifierReader{ctx: ctx, budget: budget, lease: lease, reader: f}
 	}
-	limited := &io.LimitedReader{R: src, N: int64(d.ArtifactBytes)}
-	h := sha256.New()
-	tee := io.TeeReader(limited, h)
 	scratch := verifierScratchPool.Get().(*verifierScratch)
-	scratch.reader.Reset(tee)
+	scratch.hash.Reset()
+	scratch.limited.R = src
+	scratch.limited.N = int64(d.ArtifactBytes)
+	scratch.tee.r = &scratch.limited
+	scratch.tee.w = scratch.hash
+	scratch.reader.Reset(&scratch.tee)
 	manifest, verifyErr := replicatedstate.VerifySnapshotArtifact(
 		scratch.reader, replicatedstate.SnapshotArtifactCallbacks{
 			PayloadBuffer: scratch.payload[:0],
 		},
 	)
 	scratch.reader.Reset(nil)
-	verifierScratchPool.Put(scratch)
+	scratch.limited.R = nil
+	scratch.tee.r = nil
+	scratch.tee.w = nil
 	if verifyErr != nil {
 		if errors.Is(verifyErr, context.Canceled) || errors.Is(verifyErr, context.DeadlineExceeded) ||
 			errors.Is(verifyErr, migrationbudget.ErrInvalidConfig) {
+			verifierScratchPool.Put(scratch)
 			return verifyErr
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(verifyErr, ctxErr) {
+			verifierScratchPool.Put(scratch)
 			return verifyErr
 		}
 		// Drain remaining payload bytes into h so tampered on-disk bytes still
 		// report ErrChunk (matching two-pass hash-first classification) while
 		// valid-hash malformed artifacts report ErrDescriptor.
-		_, drainErr := io.Copy(io.Discard, tee)
+		scratch.tee.r = &scratch.limited
+		scratch.tee.w = scratch.hash
+		_, drainErr := io.Copy(io.Discard, &scratch.tee)
+		scratch.tee.r = nil
+		scratch.tee.w = nil
 		if drainErr != nil && (errors.Is(drainErr, context.Canceled) || errors.Is(drainErr, context.DeadlineExceeded)) {
+			verifierScratchPool.Put(scratch)
 			return drainErr
 		}
-		var got [sha256.Size]byte
-		h.Sum(got[:0])
-		if drainErr == nil && limited.N == 0 && got != d.ArtifactHash {
+		scratch.hash.Sum(scratch.sum[:0])
+		got := scratch.sum
+		rem := scratch.limited.N
+		verifierScratchPool.Put(scratch)
+		if drainErr == nil && rem == 0 && got != d.ArtifactHash {
 			return errors.Join(ErrChunk, verifyErr)
 		}
 		return errors.Join(ErrDescriptor, verifyErr)
 	}
-	if limited.N != 0 {
+	rem := scratch.limited.N
+	scratch.hash.Sum(scratch.sum[:0])
+	got := scratch.sum
+	verifierScratchPool.Put(scratch)
+	if rem != 0 {
 		return ErrChunk
 	}
 	var extra [1]byte
 	if n, eofErr := f.Read(extra[:]); n != 0 || !errors.Is(eofErr, io.EOF) {
 		return ErrChunk
 	}
-	var got [sha256.Size]byte
-	h.Sum(got[:0])
 	if got != d.ArtifactHash {
 		return ErrChunk
 	}
@@ -1398,13 +1434,14 @@ func verifyFileHash(f *os.File, d Descriptor) error {
 	if _, err := f.Seek(DescriptorBytes, io.SeekStart); err != nil {
 		return err
 	}
-	h := sha256.New()
-	if _, err := io.CopyN(h, f, int64(d.ArtifactBytes)); err != nil {
+	s := sha256Pool.Get().(*sha256Scratch)
+	s.h.Reset()
+	defer sha256Pool.Put(s)
+	if _, err := io.CopyN(s.h, f, int64(d.ArtifactBytes)); err != nil {
 		return err
 	}
-	var got [sha256.Size]byte
-	h.Sum(got[:0])
-	if got != d.ArtifactHash {
+	s.h.Sum(s.sum[:0])
+	if s.sum != d.ArtifactHash {
 		return ErrChunk
 	}
 	return nil
@@ -1420,14 +1457,15 @@ func verifyFileHashBudgeted(
 	if _, err := f.Seek(DescriptorBytes, io.SeekStart); err != nil {
 		return err
 	}
-	h := sha256.New()
+	s := sha256Pool.Get().(*sha256Scratch)
+	s.h.Reset()
+	defer sha256Pool.Put(s)
 	reader := budgetedVerifierReader{ctx: ctx, budget: budget, lease: lease, reader: f}
-	if _, err := io.CopyN(h, reader, int64(d.ArtifactBytes)); err != nil {
+	if _, err := io.CopyN(s.h, reader, int64(d.ArtifactBytes)); err != nil {
 		return err
 	}
-	var got [sha256.Size]byte
-	h.Sum(got[:0])
-	if got != d.ArtifactHash {
+	s.h.Sum(s.sum[:0])
+	if s.sum != d.ArtifactHash {
 		return ErrChunk
 	}
 	return nil

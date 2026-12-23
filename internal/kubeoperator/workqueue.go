@@ -19,6 +19,8 @@ type WorkQueue struct {
 	mu           sync.Mutex
 	notify       chan struct{}
 	queue        []NamespacedName
+	head         int
+	count        int
 	dirty        map[NamespacedName]struct{}
 	processing   map[NamespacedName]struct{}
 	failures     map[NamespacedName]int
@@ -55,6 +57,42 @@ func (q *WorkQueue) signal() {
 	}
 }
 
+func (q *WorkQueue) pushLocked(key NamespacedName) {
+	if q.count == len(q.queue) {
+		newCap := len(q.queue) * 2
+		if newCap < 16 {
+			newCap = 16
+		}
+		grown := make([]NamespacedName, newCap)
+		if q.count > 0 {
+			tail := copy(grown, q.queue[q.head:])
+			copy(grown[tail:], q.queue[:q.head])
+		}
+		q.queue = grown
+		q.head = 0
+	}
+	idx := q.head + q.count
+	if idx >= len(q.queue) {
+		idx -= len(q.queue)
+	}
+	q.queue[idx] = key
+	q.count++
+}
+
+func (q *WorkQueue) popLocked() NamespacedName {
+	key := q.queue[q.head]
+	q.queue[q.head] = NamespacedName{}
+	q.head++
+	if q.head == len(q.queue) {
+		q.head = 0
+	}
+	q.count--
+	if q.count == 0 {
+		q.head = 0
+	}
+	return key
+}
+
 // Add enqueues key immediately unless already queued or shutting down.
 func (q *WorkQueue) Add(key NamespacedName) {
 	q.mu.Lock()
@@ -73,7 +111,7 @@ func (q *WorkQueue) Add(key NamespacedName) {
 	if _, active := q.processing[key]; active {
 		return
 	}
-	q.queue = append(q.queue, key)
+	q.pushLocked(key)
 	q.signal()
 }
 
@@ -149,12 +187,11 @@ func (q *WorkQueue) NumRequeues(key NamespacedName) int {
 func (q *WorkQueue) Get(ctx context.Context) (NamespacedName, bool) {
 	for {
 		q.mu.Lock()
-		if len(q.queue) > 0 {
-			key := q.queue[0]
-			q.queue = q.queue[1:]
+		if q.count > 0 {
+			key := q.popLocked()
 			delete(q.dirty, key)
 			q.processing[key] = struct{}{}
-			if len(q.queue) > 0 {
+			if q.count > 0 {
 				q.signal()
 			}
 			q.mu.Unlock()
@@ -180,7 +217,7 @@ func (q *WorkQueue) Done(key NamespacedName) {
 	defer q.mu.Unlock()
 	delete(q.processing, key)
 	if _, dirty := q.dirty[key]; dirty && !q.shuttingDown {
-		q.queue = append(q.queue, key)
+		q.pushLocked(key)
 		q.signal()
 	}
 }
@@ -189,7 +226,7 @@ func (q *WorkQueue) Done(key NamespacedName) {
 func (q *WorkQueue) Len() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return len(q.queue)
+	return q.count
 }
 
 // ShutDown stops all pending timers and unblocks all waiting consumers.

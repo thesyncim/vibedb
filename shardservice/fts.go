@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"golang.org/x/sys/cpu"
+
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -66,17 +68,15 @@ type ftsCacheEntry struct {
 	textToDoc   map[string]tin.DocID
 	approxBytes int64
 	lastAccess  atomic.Uint64
+	ref         atomic.Bool
 }
 
-func (e *ftsCacheEntry) touch(clock *atomic.Uint64) {
-	if e == nil || clock == nil {
-		return
-	}
-	// Only bump the shared LRU clock when this entry is not already the most
-	// recently accessed one; steady-state hot hits remain read-only atomics.
-	cur := clock.Load()
-	if e.lastAccess.Load() != cur {
-		e.lastAccess.Store(clock.Add(1))
+// touch records a warm hit using a wait-free second-chance bit. Steady-state
+// hot hits execute a single read-only atomic load with zero shared cache-line
+// writes across cores.
+func (e *ftsCacheEntry) touch() {
+	if e != nil && !e.ref.Load() {
+		e.ref.Store(true)
 	}
 }
 
@@ -133,10 +133,12 @@ type ftsIndexCache struct {
 	builds     atomic.Uint64
 	clock      atomic.Uint64
 	mu         sync.Mutex
-	snap       atomic.Pointer[ftsCacheSnapshot]
 	maxEntries int
 	maxBytes   int64
 	inflight   map[ftsFlightKey]*ftsFlightCall
+	_          cpu.CacheLinePad
+	snap       atomic.Pointer[ftsCacheSnapshot]
+	_          cpu.CacheLinePad
 }
 
 func newFTSIndexCache() *ftsIndexCache {
@@ -164,7 +166,7 @@ func (c *ftsIndexCache) get(key ftsCacheKey) (*ftsCacheEntry, uint64) {
 	}
 	entry := snap.entries[key]
 	if entry != nil {
-		entry.touch(&c.clock)
+		entry.touch()
 	}
 	return entry, snap.effectiveGen(key.table)
 }
@@ -189,7 +191,7 @@ func (c *ftsIndexCache) putIfGenLocked(key ftsCacheKey, gen uint64, entry *ftsCa
 		return entry
 	}
 	if existing := cur.entries[key]; existing != nil {
-		existing.touch(&c.clock)
+		existing.touch()
 		return existing
 	}
 	if entry == nil {
@@ -220,6 +222,11 @@ func (c *ftsIndexCache) putIfGenLocked(key ftsCacheKey, gen uint64, entry *ftsCa
 	totalBytes += entryBytes
 
 	for len(next) > maxEntries || totalBytes > maxBytes {
+		for k, v := range next {
+			if k != key && v.ref.Swap(false) {
+				v.lastAccess.Store(c.clock.Add(1))
+			}
+		}
 		var (
 			victimKey ftsCacheKey
 			victim    *ftsCacheEntry
@@ -280,7 +287,7 @@ func (c *ftsIndexCache) getOrBuild(
 		if cur != nil {
 			if existing := cur.entries[key]; existing != nil {
 				c.mu.Unlock()
-				existing.touch(&c.clock)
+				existing.touch()
 				return existing, nil
 			}
 		}
@@ -482,7 +489,7 @@ func (c *ftsIndexCache) matchSQL(sqlText, textColName string) *ftsCacheEntry {
 	if matchPath := ftsExtractMatchPath(sqlText); matchPath != "" {
 		for k, v := range snap.entries {
 			if k.table == table && ftsPathMatchesJSONPointer(matchPath, table, alias, k.path) {
-				v.touch(&c.clock)
+				v.touch()
 				return v
 			}
 		}
@@ -492,7 +499,7 @@ func (c *ftsIndexCache) matchSQL(sqlText, textColName string) *ftsCacheEntry {
 	if textColName != "" && textColName != "__fts_text" {
 		for k, v := range snap.entries {
 			if k.table == table && ftsPathMatchesJSONPointer(textColName, table, alias, k.path) {
-				v.touch(&c.clock)
+				v.touch()
 				return v
 			}
 		}
@@ -509,7 +516,7 @@ func (c *ftsIndexCache) matchSQL(sqlText, textColName string) *ftsCacheEntry {
 		}
 	}
 	if count == 1 {
-		matched.touch(&c.clock)
+		matched.touch()
 		return matched
 	}
 	return nil
@@ -531,21 +538,37 @@ func (s *Server) invalidateFTSCacheTable(table string) {
 	}
 }
 
+// ftsDocScoreEntry is a pointer-free open-addressed hash slot mapping tin.DocID
+// to its BM25 score with a generation stamp for O(1) reset between queries.
+type ftsDocScoreEntry struct {
+	doc   tin.DocID
+	score float64
+	gen   uint32
+}
+
 // ftsConnScratch holds per-connection reusable buffers for FTS Phase-1 stats
 // and Phase-2 global scoring. Each shardConn is single-goroutine, so no locks
 // are needed.
 type ftsConnScratch struct {
-	ss        tin.ShardStats
-	gs        tin.GlobalStats
-	encBuf    []byte
-	scoredBuf []tin.Scored
-	rowDocIDs []tin.DocID
-	scores    []float64
-	order     []int
-	statsCols [1]Column
-	statsCell [1]Cell
-	statsRow  [1][]Cell
-	statsResp ShardResponse
+	ss          tin.ShardStats
+	gs          tin.GlobalStats
+	encBuf      []byte
+	scoredBuf   []tin.Scored
+	rowDocIDs   []tin.DocID
+	scores      []float64
+	order       []int
+	keptBuf     []float64
+	spelledBuf  []byte
+	cellsBuf    []query.Cell
+	colsBuf     []Column
+	textsBuf    []string
+	hasTextBuf  []bool
+	docScores   []ftsDocScoreEntry
+	docScoreGen uint32
+	statsCols   [1]Column
+	statsCell   [1]Cell
+	statsRow    [1][]Cell
+	statsResp   ShardResponse
 }
 
 // buildFTSCacheEntry performs one paginated document scan over table, indexes
@@ -724,7 +747,8 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 	textCol := int(cfg.TextCol)
 	if n == 0 {
 		if cfg.StripTextCol {
-			resp.Columns = removeColumnAt(resp.Columns, textCol)
+			c.fts.colsBuf = removeColumnAtInto(c.fts.colsBuf, resp.Columns, textCol)
+			resp.Columns = c.fts.colsBuf
 		}
 		return resp
 	}
@@ -784,7 +808,7 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 						}
 						if scored, ok := tin.SearchShardWithGlobalStats(entry.ix, q, searchK, gs, c.fts.scoredBuf[:0]); ok {
 							c.fts.scoredBuf = scored
-							ftsPopulateScoresFromHits(scored, rowDocIDs, scores)
+							c.fts.populateScoresFromHits(scored, rowDocIDs, scores)
 							if len(scored) < searchK {
 								// All matching docs in the shard were returned.
 								scoredFast = true
@@ -810,7 +834,7 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 					if !scoredFast {
 						if scored, ok := tin.SearchShardWithGlobalStats(entry.ix, q, entry.ix.Docs(), gs, c.fts.scoredBuf[:0]); ok {
 							c.fts.scoredBuf = scored
-							ftsPopulateScoresFromHits(scored, rowDocIDs, scores)
+							c.fts.populateScoresFromHits(scored, rowDocIDs, scores)
 							scoredFast = true
 						}
 					}
@@ -821,8 +845,23 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 		// Fallback path: build a local tin.Index over matching rows only
 		// (cache miss, newly written text, or non-pure-term TINQL query).
 		if !scoredFast {
-			texts := make([]string, n)
-			hasText := make([]bool, n)
+			if cap(c.fts.textsBuf) < n {
+				c.fts.textsBuf = make([]string, n)
+			} else {
+				c.fts.textsBuf = c.fts.textsBuf[:n]
+				clear(c.fts.textsBuf)
+			}
+			if cap(c.fts.hasTextBuf) < n {
+				c.fts.hasTextBuf = make([]bool, n)
+			} else {
+				c.fts.hasTextBuf = c.fts.hasTextBuf[:n]
+				clear(c.fts.hasTextBuf)
+			}
+			texts := c.fts.textsBuf
+			hasText := c.fts.hasTextBuf
+			defer func() {
+				clear(c.fts.textsBuf)
+			}()
 			ix := tin.NewIndex()
 			for i, cell := range resp.Rows.Column(textCol) {
 				if s, ok := cell.Text(); ok {
@@ -899,7 +938,7 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 		return c.finishFTSOrdered(resp, cfg, scores, order[:keep])
 	}
 
-	return finishFTSRows(resp, cfg, scores)
+	return c.finishFTSRows(resp, cfg, scores)
 }
 
 // finishFTSOrdered keeps the rows of order, in that order.
@@ -910,19 +949,35 @@ func (c *shardConn) finishFTSOrdered(
 	order []int,
 ) *ShardResponse {
 	resp.Rows = resp.Rows.Select(order)
-	kept := make([]float64, len(order))
+	if cap(c.fts.keptBuf) < len(order) {
+		c.fts.keptBuf = make([]float64, len(order))
+	} else {
+		c.fts.keptBuf = c.fts.keptBuf[:len(order)]
+	}
+	kept := c.fts.keptBuf
 	for i, row := range order {
 		kept[i] = scores[row]
 	}
-	return finishFTSRows(resp, cfg, kept)
+	return c.finishFTSRows(resp, cfg, kept)
 }
 
 // finishFTSRows fills the score columns, one score per row, and drops the text
 // column when the caller does not want it.
-func finishFTSRows(resp *ShardResponse, cfg *FTSGlobalScoreRequest, scores []float64) *ShardResponse {
+func (c *shardConn) finishFTSRows(resp *ShardResponse, cfg *FTSGlobalScoreRequest, scores []float64) *ShardResponse {
 	if len(cfg.ScoreCols) != 0 && len(scores) != 0 {
-		spelled := make([]byte, 0, len(scores)*24)
-		cells := make([]query.Cell, len(scores))
+		needBytes := len(scores) * 24
+		if cap(c.fts.spelledBuf) < needBytes {
+			c.fts.spelledBuf = make([]byte, 0, needBytes)
+		} else {
+			c.fts.spelledBuf = c.fts.spelledBuf[:0]
+		}
+		spelled := c.fts.spelledBuf
+		if cap(c.fts.cellsBuf) < len(scores) {
+			c.fts.cellsBuf = make([]query.Cell, len(scores))
+		} else {
+			c.fts.cellsBuf = c.fts.cellsBuf[:len(scores)]
+		}
+		cells := c.fts.cellsBuf
 		for i, score := range scores {
 			if math.IsNaN(score) || math.IsInf(score, 0) {
 				score = 0
@@ -935,22 +990,25 @@ func finishFTSRows(resp *ShardResponse, cfg *FTSGlobalScoreRequest, scores []flo
 			spelled = strconv.AppendFloat(spelled, score, 'f', -1, 64)
 			cells[i] = query.FloatSpellingCell(score, spelled[start:len(spelled):len(spelled)])
 		}
+		c.fts.spelledBuf = spelled
 		for _, col := range cfg.ScoreCols {
 			resp.Rows.SetColumn(int(col), cells)
 		}
 	}
 	if cfg.StripTextCol {
 		textCol := int(cfg.TextCol)
-		resp.Columns = removeColumnAt(resp.Columns, textCol)
+		c.fts.colsBuf = removeColumnAtInto(c.fts.colsBuf, resp.Columns, textCol)
+		resp.Columns = c.fts.colsBuf
 		resp.Rows = resp.Rows.DropColumn(textCol)
 	}
 	return resp
 }
 
-// ftsPopulateScoresFromHits maps tin.Scored hits from a cached index onto
+// populateScoresFromHits maps tin.Scored hits from a cached index onto
 // resp.Rows via rowDocIDs. Uses zero-alloc linear scan for small hit sets
-// (typical Top-K) and a compact hash map for larger sets.
-func ftsPopulateScoresFromHits(scored []tin.Scored, rowDocIDs []tin.DocID, scores []float64) {
+// (typical Top-K) and a reusable pointer-free generation-stamped open-addressed
+// hash table for larger sets.
+func (s *ftsConnScratch) populateScoresFromHits(scored []tin.Scored, rowDocIDs []tin.DocID, scores []float64) {
 	if len(scored) == 0 {
 		return
 	}
@@ -968,18 +1026,54 @@ func ftsPopulateScoresFromHits(scored []tin.Scored, rowDocIDs []tin.DocID, score
 		}
 		return
 	}
-	byDoc := make(map[tin.DocID]float64, len(scored))
+	// Size power-of-2 table at <= 50% load factor for fast linear probing.
+	need := len(scored) * 2
+	tableLen := len(s.docScores)
+	if tableLen < need {
+		tableLen = 64
+		for tableLen < need {
+			tableLen <<= 1
+		}
+		s.docScores = make([]ftsDocScoreEntry, tableLen)
+		s.docScoreGen = 0
+	}
+	s.docScoreGen++
+	if s.docScoreGen == 0 {
+		clear(s.docScores)
+		s.docScoreGen = 1
+	}
+	gen := s.docScoreGen
+	mask := uint64(tableLen - 1)
+	table := s.docScores
 	for _, hit := range scored {
-		byDoc[hit.Doc] = hit.Score
+		slot := int(ftsHashDocID(hit.Doc) & mask)
+		for table[slot].gen == gen && table[slot].doc != hit.Doc {
+			slot = (slot + 1) & int(mask)
+		}
+		table[slot] = ftsDocScoreEntry{doc: hit.Doc, score: hit.Score, gen: gen}
 	}
 	for i, docID := range rowDocIDs {
 		if docID == ftsNoDocID {
 			continue
 		}
-		if sc, ok := byDoc[docID]; ok {
-			scores[i] = sc
+		slot := int(ftsHashDocID(docID) & mask)
+		for table[slot].gen == gen {
+			if table[slot].doc == docID {
+				scores[i] = table[slot].score
+				break
+			}
+			slot = (slot + 1) & int(mask)
 		}
 	}
+}
+
+func ftsHashDocID(doc tin.DocID) uint64 {
+	x := uint64(doc)
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	return x ^ (x >> 31)
 }
 
 // ftsSkipSQLIgnored advances past a single-quoted string literal, double-quoted
@@ -1298,11 +1392,16 @@ func ftsIsSpace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
-func removeColumnAt(cols []Column, idx int) []Column {
-	out := make([]Column, 0, len(cols)-1)
-	out = append(out, cols[:idx]...)
-	out = append(out, cols[idx+1:]...)
-	return out
+func removeColumnAtInto(dst, cols []Column, idx int) []Column {
+	need := len(cols) - 1
+	if cap(dst) < need {
+		dst = make([]Column, 0, need)
+	} else {
+		dst = dst[:0]
+	}
+	dst = append(dst, cols[:idx]...)
+	dst = append(dst, cols[idx+1:]...)
+	return dst
 }
 
 // ftsIsPureTermQuery reports whether q is directly supported by

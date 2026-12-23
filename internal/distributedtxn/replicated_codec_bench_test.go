@@ -42,10 +42,13 @@ func BenchmarkValidateFusedManifestCoordinator(b *testing.B) {
 	}
 	ordinal := uint32(64)
 	command, err := AppendReplicatedCommand(nil, ReplicatedCommand{
-		Role:      ReplicatedRoleCoordinator,
-		Operation: ReplicatedBeginPrepareManifestCoordinator,
-		ID:        testID(), PayloadKind: ReplicatedPayloadManifestCoordinator,
-		Payload: appendManifestPages(coordinator, pages[:MaxManifestSegmentsPerCommand]),
+		Role:               ReplicatedRoleCoordinator,
+		Operation:          ReplicatedBeginPrepareManifestCoordinator,
+		ID:                 testID(),
+		PayloadKind:        ReplicatedPayloadManifestCoordinator,
+		ControllerEpoch:    7,
+		ExecutionPinDigest: digest("execution-pin"),
+		Payload:            appendManifestPages(coordinator, pages[:MaxManifestSegmentsPerCommand]),
 		Target: fusedTargetStage(
 			ReplicatedBeginPrepareManifestCoordinator, ordinal,
 			manifestTarget(uint64(ordinal)).MutationDigest,

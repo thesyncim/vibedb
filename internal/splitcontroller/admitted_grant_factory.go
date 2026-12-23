@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
@@ -44,8 +45,9 @@ type LocalAdmittedGrantFactoryOptions struct {
 // per-replica certificate digest carried in PlanIntent. No path, identity, or
 // network route is derived locally.
 type LocalAdmittedGrantFactory struct {
-	mu      sync.RWMutex
+	mu      sync.Mutex
 	options LocalAdmittedGrantFactoryOptions
+	sources atomic.Pointer[[]AdmittedSourceRuntime]
 }
 
 func NewLocalAdmittedGrantFactory(
@@ -70,7 +72,10 @@ func NewLocalAdmittedGrantFactory(
 		}
 	}
 	options.Sources = slices.Clone(options.Sources)
-	return &LocalAdmittedGrantFactory{options: options}, nil
+	factory := &LocalAdmittedGrantFactory{options: options}
+	snap := options.Sources
+	factory.sources.Store(&snap)
+	return factory, nil
 }
 
 // RegisterSource installs an already-certified live group's exact registry.
@@ -92,7 +97,11 @@ func (factory *LocalAdmittedGrantFactory) RegisterSource(source AdmittedSourceRu
 	if len(factory.options.Sources) == AbsoluteMaxLocalPlanAdmissionStores {
 		return ErrRuntimeRegistryCapacity
 	}
-	factory.options.Sources = append(factory.options.Sources, source)
+	next := make([]AdmittedSourceRuntime, len(factory.options.Sources)+1)
+	copy(next, factory.options.Sources)
+	next[len(factory.options.Sources)] = source
+	factory.options.Sources = next
+	factory.sources.Store(&next)
 	return nil
 }
 
@@ -116,7 +125,10 @@ func (factory *LocalAdmittedGrantFactory) RefreshSource(source AdmittedSourceRun
 			b.Authority.RoutingVersion < a.Authority.RoutingVersion || b.Authority.RouteGeneration < a.Authority.RouteGeneration {
 			return ErrRemoteExecution
 		}
-		factory.options.Sources[index] = source
+		next := slices.Clone(factory.options.Sources)
+		next[index] = source
+		factory.options.Sources = next
+		factory.sources.Store(&next)
 		return nil
 	}
 	return ErrRemoteExecution
@@ -134,15 +146,15 @@ func (factory *LocalAdmittedGrantFactory) BuildAdmittedShardActionGrants(
 	used := make([]bool, len(leases))
 	result := make([]ShardActionGrant, 0, len(leases))
 	var replicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
-	factory.mu.RLock()
 	var selected AdmittedSourceRuntime
-	for _, source := range factory.options.Sources {
-		if source.Distribution == plan.source.Distribution && source.Shard == plan.source.Shard && source.Allocation == plan.source.AllocationGeneration {
-			selected = source
-			break
+	if snapPtr := factory.sources.Load(); snapPtr != nil {
+		for _, source := range *snapPtr {
+			if source.Distribution == plan.source.Distribution && source.Shard == plan.source.Shard && source.Allocation == plan.source.AllocationGeneration {
+				selected = source
+				break
+			}
 		}
 	}
-	factory.mu.RUnlock()
 	for _, source := range []AdmittedSourceRuntime{selected} {
 		if source.Distribution != plan.source.Distribution || source.Shard != plan.source.Shard ||
 			source.Allocation != plan.source.AllocationGeneration {

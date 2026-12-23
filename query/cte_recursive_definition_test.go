@@ -438,7 +438,7 @@ func TestRecursiveCTEDefinitionPublicationRejectsAliasWithoutMutation(t *testing
 	)
 	if !errors.Is(err, errStatementRecursiveDefinition) || charge != 0 ||
 		frame.intermediate.used != 0 || relation.rows != 2 ||
-		string(cellFromScalar(relation.columns[0][1]).JSON()) != `"exact"` {
+		string(cellFromScalar(relation.scalarAt(0, 1)).JSON()) != `"exact"` {
 		t.Fatalf("alias publication mutated source: charge=%d used=%d rows=%d err=%v",
 			charge, frame.intermediate.used, relation.rows, err)
 	}

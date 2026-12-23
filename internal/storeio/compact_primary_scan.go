@@ -810,9 +810,11 @@ func (s *compactStreamSequentialState) appendAlphabet(dst []byte, v *compactStre
 	// The decoder overwrites every middle byte, so a warm scan can extend
 	// its retained buffer without paying to clear the same bytes first.
 	if middleLen <= cap(dst)-len(dst) {
-		dst = dst[:len(dst)+middleLen]
+		dst = dst[:middle+middleLen]
 	} else {
-		dst = append(dst, make([]byte, middleLen)...)
+		grown := make([]byte, middle+middleLen, max(cap(dst)*2, middle+middleLen))
+		copy(grown, dst[:middle])
+		dst = grown
 	}
 	if v.width == 0 {
 		for char := range middleLen {

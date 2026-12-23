@@ -4,7 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"sort"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore/seglog"
@@ -131,7 +131,7 @@ func (s *NodeStore) flushAllCommitHintsLocked() error {
 				break
 			}
 		}
-		sort.Slice(groups[:count], func(i, j int) bool { return groups[i] < groups[j] })
+		slices.Sort(groups[:count])
 		if err := s.flushCommitHintsLocked(groups[:count]); err != nil {
 			return err
 		}

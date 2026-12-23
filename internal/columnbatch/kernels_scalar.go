@@ -713,6 +713,106 @@ func analyzeInt64StatsDenseScalar(vals []int64) (minV, maxV, deltaMin, deltaMax 
 	return minV, maxV, deltaMin, deltaMax, runs
 }
 
+func unpackFORInt64BW4Scalar(dst []int64, packed []byte, baseU uint64) {
+	n := len(dst)
+	fullBytes := n >> 1
+	if fullBytes > 0 {
+		_ = packed[fullBytes-1]
+		for bi := 0; bi < fullBytes; bi++ {
+			b := uint64(packed[bi])
+			j := bi << 1
+			d := dst[j : j+2 : j+2]
+			d[0] = int64(baseU + (b & 0x0f))
+			d[1] = int64(baseU + (b >> 4))
+		}
+	}
+	if n&1 != 0 {
+		dst[n-1] = int64(baseU + uint64(packed[fullBytes]&0x0f))
+	}
+}
+
+func unpackFORInt64BW10Scalar(dst []int64, packed []byte, baseU uint64) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	groups := n >> 3
+	if groups > 0 {
+		_ = packed[groups*10-1]
+		_ = dst[groups*8-1]
+		for g := 0; g < groups; g++ {
+			p := packed[g*10 : g*10+10 : g*10+10]
+			lo := binary.LittleEndian.Uint64(p[0:8])
+			hi := uint64(binary.LittleEndian.Uint16(p[8:10]))
+			d := dst[g*8 : g*8+8 : g*8+8]
+			d[0] = int64(baseU + (lo & 0x3ff))
+			d[1] = int64(baseU + ((lo >> 10) & 0x3ff))
+			d[2] = int64(baseU + ((lo >> 20) & 0x3ff))
+			d[3] = int64(baseU + ((lo >> 30) & 0x3ff))
+			d[4] = int64(baseU + ((lo >> 40) & 0x3ff))
+			d[5] = int64(baseU + ((lo >> 50) & 0x3ff))
+			d[6] = int64(baseU + (((lo >> 60) | (hi << 4)) & 0x3ff))
+			d[7] = int64(baseU + ((hi >> 6) & 0x3ff))
+		}
+	}
+	if rem := n & 7; rem != 0 {
+		i := groups * 8
+		bitPos := 0
+		p := packed[groups*10:]
+		for k := 0; k < rem; k++ {
+			byteIdx := bitPos >> 3
+			bitOff := uint(bitPos & 7)
+			var u uint64
+			for b := 0; b < 3 && byteIdx+b < len(p); b++ {
+				u |= uint64(p[byteIdx+b]) << (b * 8)
+			}
+			dst[i+k] = int64(baseU + ((u >> bitOff) & 0x3ff))
+			bitPos += 10
+		}
+	}
+}
+
+func unpackFORInt64BW12Scalar(dst []int64, packed []byte, baseU uint64) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	groups := n >> 3
+	if groups > 0 {
+		_ = packed[groups*12-1]
+		_ = dst[groups*8-1]
+		for g := 0; g < groups; g++ {
+			p := packed[g*12 : g*12+12 : g*12+12]
+			lo := binary.LittleEndian.Uint64(p[0:8])
+			hi := uint64(binary.LittleEndian.Uint32(p[8:12]))
+			d := dst[g*8 : g*8+8 : g*8+8]
+			d[0] = int64(baseU + (lo & 0xfff))
+			d[1] = int64(baseU + ((lo >> 12) & 0xfff))
+			d[2] = int64(baseU + ((lo >> 24) & 0xfff))
+			d[3] = int64(baseU + ((lo >> 36) & 0xfff))
+			d[4] = int64(baseU + ((lo >> 48) & 0xfff))
+			d[5] = int64(baseU + (((lo >> 60) | (hi << 4)) & 0xfff))
+			d[6] = int64(baseU + ((hi >> 8) & 0xfff))
+			d[7] = int64(baseU + ((hi >> 20) & 0xfff))
+		}
+	}
+	if rem := n & 7; rem != 0 {
+		i := groups * 8
+		bitPos := 0
+		p := packed[groups*12:]
+		for k := 0; k < rem; k++ {
+			byteIdx := bitPos >> 3
+			bitOff := uint(bitPos & 7)
+			var u uint64
+			for b := 0; b < 3 && byteIdx+b < len(p); b++ {
+				u |= uint64(p[byteIdx+b]) << (b * 8)
+			}
+			dst[i+k] = int64(baseU + ((u >> bitOff) & 0xfff))
+			bitPos += 12
+		}
+	}
+}
+
 func unpackFORInt64BW8Scalar(dst []int64, packed []byte, baseU uint64) {
 	n := len(dst)
 	if n == 0 {

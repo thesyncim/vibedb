@@ -1340,7 +1340,7 @@ func (l *statementLateral) bindingScalar(
 		row < 0 || row >= left.rows {
 		return scalar{kind: kindNull}, nil
 	}
-	root := left.columns[path.column][row]
+	root := left.scalarAt(path.column, row)
 	if path.root {
 		return root, cancellationError(cancel)
 	}
@@ -1782,7 +1782,7 @@ func (l *statementLateral) fillRight(
 			if err != nil {
 				return err
 			}
-			spool.columns[column][row] = owned
+			spool.columns[column].cells[row] = owned
 		}
 		row++
 	}
@@ -1946,7 +1946,18 @@ func (l *statementLateral) walkStage(
 				return pairs, err
 			}
 			if out != nil {
-				if err := join.writePair(stage, left, right, out, pairs, lrow, rrow); err != nil {
+				for column := 0; column < stage.leftColumns; column++ {
+					out.columns[column].owner = left.colOwner(column)
+					out.columns[column].cells[pairs] = left.columns[column].cells[lrow]
+				}
+				for column := 0; column < len(right.columns); column++ {
+					owned, err := out.copySpoolCell(right, column, rrow, cancel)
+					if err != nil {
+						return pairs, err
+					}
+					out.columns[stage.rightOffset+column].cells[pairs] = owned
+				}
+				if err := join.writeUsing(stage, left, right, out, pairs, lrow, rrow); err != nil {
 					return pairs, err
 				}
 			} else if payload != nil {
@@ -1962,7 +1973,14 @@ func (l *statementLateral) walkStage(
 				return pairs, err
 			}
 			if out != nil {
-				if err := join.writePair(stage, left, right, out, pairs, lrow, -1); err != nil {
+				for column := 0; column < stage.leftColumns; column++ {
+					out.columns[column].owner = left.colOwner(column)
+					out.columns[column].cells[pairs] = left.columns[column].cells[lrow]
+				}
+				for column := 0; column < len(right.columns); column++ {
+					out.columns[stage.rightOffset+column].cells[pairs] = spoolNullBytesCell()
+				}
+				if err := join.writeUsing(stage, left, right, out, pairs, lrow, -1); err != nil {
 					return pairs, err
 				}
 			} else if payload != nil {
@@ -1983,6 +2001,15 @@ func lateralPairPayload(
 	lrow, rrow int,
 	payload *int64,
 ) error {
+	if rrow >= 0 {
+		for column := 0; column < len(right.columns); column++ {
+			n, err := right.colOwner(column).ownedBytesOf(right.columns[column].cells[rrow], nil)
+			if err != nil {
+				return err
+			}
+			*payload = saturatedBytes(*payload, int64(n))
+		}
+	}
 	for i := range stage.using {
 		value, err := join.usingValue(stage, left, right, i, lrow, rrow)
 		if err != nil {

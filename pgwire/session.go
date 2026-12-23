@@ -158,6 +158,10 @@ type session struct {
 	// Allocate scratch only on first use and release all references after
 	// each statement, including failures.
 	simplePortal *portal
+	// sparePortal caches one closed extended-protocol portal across Sync and
+	// Close('P') so steady-state Bind/Execute/Sync loops avoid reallocating the
+	// portal struct and its argument stores.
+	sparePortal *portal
 
 	// simpleCache reuses lowered preparations across identical simple-query
 	// texts; see simple_cache.go. It shares the prepared-input byte budget
@@ -687,6 +691,13 @@ type prepared struct {
 	// placeholders: "$1 = a AND $1 = b" has two placeholders and one parameter.
 	paramOrder []int
 	wireParams int
+
+	// Pre-encoded wire frames built lazily on first Describe/Execute.
+	paramDescFrame []byte
+	rowDescText    []byte
+	rowDescBin     []byte
+	rowDescCustom  []byte
+	rowDescFormats []int16
 }
 
 func (p *prepared) release() {
@@ -700,6 +711,11 @@ func (p *prepared) release() {
 	p.paramPositions = nil
 	p.colParamOIDs = nil
 	p.dmlValueParams = nil
+	p.paramDescFrame = nil
+	p.rowDescText = nil
+	p.rowDescBin = nil
+	p.rowDescCustom = nil
+	p.rowDescFormats = nil
 }
 
 // A portal is one bound, executable instance of a prepared statement.
@@ -785,6 +801,32 @@ func (p *portal) release() {
 // while preserving the reusable argument buffers. The unnamed portal is
 // replaced on nearly every prepared execution; reusing the object as well as
 // its buffers is what makes that steady-state path allocation-free.
+func (s *session) recyclePortal(p *portal) {
+	p.release()
+	if s.sparePortal != nil || cap(p.argStore) > retainedBuffer || cap(p.decodeStore) > retainedBuffer {
+		return
+	}
+	clear(p.args[:cap(p.args)])
+	clear(p.wireArgs[:cap(p.wireArgs)])
+	clear(p.valueSlots[:cap(p.valueSlots)])
+	p.args = p.args[:0]
+	p.wireArgs = p.wireArgs[:0]
+	p.valueSlots = p.valueSlots[:0]
+	p.formats = p.formats[:0]
+	p.literalCharges = p.literalCharges[:0]
+	p.argStore = p.argStore[:0]
+	p.decodeStore = p.decodeStore[:0]
+	p.name = ""
+	p.stmt = nil
+	p.retainedBytes = 0
+	p.state = portalBound
+	p.rowsVerified = false
+	p.row = 0
+	p.runtime = BackendRows{}
+	p.discoveryRows = nil
+	s.sparePortal = p
+}
+
 func (p *portal) resetForBind(name string, stmt *prepared) {
 	p.release()
 	p.name = name
@@ -1241,6 +1283,7 @@ func (s *session) release() {
 		p.release()
 	}
 	s.portals = nil
+	s.sparePortal = nil
 	s.portalBytes = 0
 	for _, st := range s.statements {
 		st.release()
@@ -1868,6 +1911,7 @@ const (
 // *pgError the caller sends before closing, never a bare transport error, so
 // no timeout ends a session silently.
 func (s *session) nextMessage(max int, wait time.Duration, kind waitKind) (byte, []byte, error) {
+	s.r.discardPending()
 	if s.r.buffered() == 0 {
 		deadline(s.conn, s.conn.SetReadDeadline, wait)
 		if _, err := s.r.br.Peek(1); err != nil {
@@ -1877,7 +1921,9 @@ func (s *session) nextMessage(max int, wait time.Duration, kind waitKind) (byte,
 			return 0, nil, err
 		}
 	}
-	deadline(s.conn, s.conn.SetReadDeadline, s.server.opts.MessageReadTimeout)
+	if !s.r.hasCompleteMessage() {
+		deadline(s.conn, s.conn.SetReadDeadline, s.server.opts.MessageReadTimeout)
+	}
 	tag, body, err := s.r.next(max)
 	if err != nil && isTimeout(err) {
 		deadline(s.conn, s.conn.SetReadDeadline, 0)
@@ -1920,6 +1966,7 @@ func isTimeout(err error) bool {
 // disagreement about semantics. Continuing would mean guessing what the client
 // meant.
 func (s *session) dispatch(tag byte, body []byte) error {
+	defer s.r.discardPending()
 	defer s.msg.releaseBodyViews()
 	if err := decodeFrontend(&s.msg, tag, body); err != nil {
 		code := sqlstateProtocolViolation
@@ -1945,6 +1992,9 @@ func (s *session) dispatch(tag byte, body []byte) error {
 			if err := s.drainDirectPending(); err != nil {
 				return err
 			}
+		}
+		if s.w.bw.Buffered() > 0 {
+			_ = s.flush()
 		}
 		s.terminated = true
 		return nil
@@ -2175,17 +2225,9 @@ func (s *session) preflightSimpleQuery(src string) (bool, error) {
 			if scan.cancelErr != nil {
 				return false, scan.cancelErr
 			}
-			if (strings.EqualFold(word, "CREATE") ||
-				strings.EqualFold(word, "DROP") ||
-				strings.EqualFold(word, "ALTER") ||
-				strings.EqualFold(word, "TRUNCATE") ||
-				strings.EqualFold(word, "GRANT") ||
-				strings.EqualFold(word, "REVOKE") ||
-				strings.EqualFold(word, "REFRESH") ||
-				strings.EqualFold(word, "ANALYZE") ||
-				strings.EqualFold(word, "ANALYSE")) && !isTempTableDDLText(text) {
+			if isCatalogDDLWord(word) && !isTempTableDDLText(text) {
 				ddl = true
-			} else if strings.EqualFold(word, "SET") || strings.EqualFold(word, "RESET") {
+			} else if eqFoldASCIIUpper(word, "SET") || eqFoldASCIIUpper(word, "RESET") {
 				// SET ROLE / RESET ROLE modify session state without opening
 				// an implicit transaction.
 			} else {
@@ -2272,9 +2314,9 @@ func (s *session) destroyUnnamed() {
 		changed = true
 	}
 	if p := s.portals[""]; p != nil {
-		p.release()
 		delete(s.portals, "")
 		s.portalBytes -= p.retainedBytes
+		s.recyclePortal(p)
 		changed = true
 	}
 	if changed {
@@ -2313,7 +2355,7 @@ func (s *session) runSimple(text string) error {
 				"protocol; use Parse and Bind, which every client library exposes")
 	}
 	if len(stmt.cols) != 0 {
-		if err := s.w.rowDescription(stmt.cols, nil); err != nil {
+		if err := s.w.preparedRowDescription(stmt, nil); err != nil {
 			return err
 		}
 	}
@@ -2849,9 +2891,14 @@ func declaredParamType(oid int32) sqldriver.ParamType {
 // open transaction, which are read when the statement executes rather than
 // when it is prepared.
 func isTransactionShowParameter(name string) bool {
-	return strings.EqualFold(name, "transaction_isolation") ||
-		strings.EqualFold(name, "transaction_read_only") ||
-		strings.EqualFold(name, "transaction_deferrable")
+	switch len(name) {
+	case 21:
+		return eqFoldASCIIUpper(name, "TRANSACTION_ISOLATION") || eqFoldASCIIUpper(name, "TRANSACTION_READ_ONLY")
+	case 22:
+		return eqFoldASCIIUpper(name, "TRANSACTION_DEFERRABLE")
+	default:
+		return false
+	}
 }
 
 // showResult builds the one-row, one-column result SHOW returns.
@@ -2859,28 +2906,28 @@ func (s *session) showResult(name string) (*fixedResult, error) {
 	// Outside a block each statement is a transaction of its own, begun
 	// with the session's default modes, so those are what SHOW reports.
 	inBlock := s.sql != nil && s.sql.State() != sqldriver.SessionIdle
-	if strings.EqualFold(name, "transaction_read_only") {
+	if eqFoldASCIIUpper(name, "TRANSACTION_READ_ONLY") {
 		on := s.boolParam("default_transaction_read_only")
 		if inBlock {
 			on = s.transactionReadOnly
 		}
 		return &fixedResult{cols: textCols("transaction_read_only"), rows: [][]*string{{strPtr(boolSetting(on))}}, tag: "SHOW"}, nil
 	}
-	if strings.EqualFold(name, "transaction_deferrable") {
+	if eqFoldASCIIUpper(name, "TRANSACTION_DEFERRABLE") {
 		on := s.boolParam("default_transaction_deferrable")
 		if inBlock {
 			on = s.transactionDeferrable
 		}
 		return &fixedResult{cols: textCols("transaction_deferrable"), rows: [][]*string{{strPtr(boolSetting(on))}}, tag: "SHOW"}, nil
 	}
-	if strings.EqualFold(name, "transaction_isolation") {
+	if eqFoldASCIIUpper(name, "TRANSACTION_ISOLATION") {
 		level, uncommitted, _ := parseIsolationName(s.params["default_transaction_isolation"])
 		if inBlock {
 			level, uncommitted = s.transactionIsolation, s.transactionUncommitted
 		}
 		return &fixedResult{cols: textCols("transaction_isolation"), rows: [][]*string{{strPtr(isolationName(level, uncommitted))}}, tag: "SHOW"}, nil
 	}
-	if strings.EqualFold(name, "ALL") {
+	if eqFoldASCIIUpper(name, "ALL") {
 		result := &fixedResult{
 			cols: []column{
 				{name: "name", typ: typeText},
@@ -3314,22 +3361,22 @@ func analyzeDirectPipelineSpec(lowered string) directPipelineSpec {
 		if src == directPipelineKeyUnknown {
 			return "", directPipelineKeyUnknown, 0, directPipelineKey{}
 		}
-		return strings.ToLower(sel.Where.Path.Segments[0].Key), src, param, lit
+		return asciiLowerIfUpper(sel.Where.Path.Segments[0].Key), src, param, lit
 	}
 	switch parsed.Kind {
 	case sqlast.KindInsert:
 		ins := parsed.Insert
 		if ins == nil || ins.Source != nil || len(ins.Rows) != 1 || ins.HasConflictAction() || len(ins.Columns) == 0 || len(ins.Rows[0].Values) != len(ins.Columns) || len(ins.Rows[0].Exprs) != 0 {
-			return directPipelineSpec{table: strings.ToLower(parsed.Table()), kind: parsed.Kind}
+			return directPipelineSpec{table: asciiLowerIfUpper(parsed.Table()), kind: parsed.Kind}
 		}
 		if ins.Columns[0] == nil || len(ins.Columns[0].Segments) != 1 || ins.Columns[0].Segments[0].IsIndex {
-			return directPipelineSpec{table: strings.ToLower(ins.Table), kind: parsed.Kind}
+			return directPipelineSpec{table: asciiLowerIfUpper(ins.Table), kind: parsed.Kind}
 		}
 		src, param, lit := extractOperand(ins.Rows[0].Values[0])
 		return directPipelineSpec{
-			table:      strings.ToLower(ins.Table),
+			table:      asciiLowerIfUpper(ins.Table),
 			kind:       sqlast.KindInsert,
-			keyCol:     strings.ToLower(ins.Columns[0].Segments[0].Key),
+			keyCol:     asciiLowerIfUpper(ins.Columns[0].Segments[0].Key),
 			keySource:  src,
 			keyParam:   param,
 			keyLiteral: lit,
@@ -3341,7 +3388,7 @@ func analyzeDirectPipelineSpec(lowered string) directPipelineSpec {
 		}
 		col, src, param, lit := extractWhereEq(upd.Filter)
 		return directPipelineSpec{
-			table:      strings.ToLower(upd.Table),
+			table:      asciiLowerIfUpper(upd.Table),
 			kind:       sqlast.KindUpdate,
 			keyCol:     col,
 			keySource:  src,
@@ -3355,7 +3402,7 @@ func analyzeDirectPipelineSpec(lowered string) directPipelineSpec {
 		}
 		col, src, param, lit := extractWhereEq(del.Filter)
 		return directPipelineSpec{
-			table:      strings.ToLower(del.Table),
+			table:      asciiLowerIfUpper(del.Table),
 			kind:       sqlast.KindDelete,
 			keyCol:     col,
 			keySource:  src,
@@ -3363,7 +3410,7 @@ func analyzeDirectPipelineSpec(lowered string) directPipelineSpec {
 			keyLiteral: lit,
 		}
 	default:
-		return directPipelineSpec{table: strings.ToLower(parsed.Table()), kind: parsed.Kind}
+		return directPipelineSpec{table: asciiLowerIfUpper(parsed.Table()), kind: parsed.Kind}
 	}
 }
 
@@ -4111,12 +4158,29 @@ func appendRuntimeCommandTag(dst []byte, kind sqlast.Kind, rows int64, src strin
 	}
 }
 
+func isCatalogDDLWord(word string) bool {
+	switch len(word) {
+	case 4:
+		return eqFoldASCIIUpper(word, "DROP")
+	case 5:
+		return eqFoldASCIIUpper(word, "ALTER") || eqFoldASCIIUpper(word, "GRANT")
+	case 6:
+		return eqFoldASCIIUpper(word, "CREATE") || eqFoldASCIIUpper(word, "REVOKE")
+	case 7:
+		return eqFoldASCIIUpper(word, "REFRESH") || eqFoldASCIIUpper(word, "ANALYZE") || eqFoldASCIIUpper(word, "ANALYSE")
+	case 8:
+		return eqFoldASCIIUpper(word, "TRUNCATE")
+	default:
+		return false
+	}
+}
+
 func isMaterializedViewAlterSQL(src string) bool {
 	if src == "" {
 		return false
 	}
 	sc := newScanner(src, nil)
-	return strings.EqualFold(sc.word(), "ALTER") && strings.EqualFold(sc.word(), "MATERIALIZED")
+	return eqFoldASCIIUpper(sc.word(), "ALTER") && eqFoldASCIIUpper(sc.word(), "MATERIALIZED")
 }
 
 func isViewAlterSQL(src string) bool {
@@ -4124,7 +4188,7 @@ func isViewAlterSQL(src string) bool {
 		return false
 	}
 	sc := newScanner(src, nil)
-	return strings.EqualFold(sc.word(), "ALTER") && strings.EqualFold(sc.word(), "VIEW")
+	return eqFoldASCIIUpper(sc.word(), "ALTER") && eqFoldASCIIUpper(sc.word(), "VIEW")
 }
 
 func isMaterializedViewSQL(src string) bool {
@@ -4133,19 +4197,19 @@ func isMaterializedViewSQL(src string) bool {
 	}
 	sc := newScanner(src, nil)
 	first := sc.word()
-	if !strings.EqualFold(first, "CREATE") && !strings.EqualFold(first, "DROP") {
+	if !eqFoldASCIIUpper(first, "CREATE") && !eqFoldASCIIUpper(first, "DROP") {
 		return false
 	}
-	return strings.EqualFold(sc.word(), "MATERIALIZED")
+	return eqFoldASCIIUpper(sc.word(), "MATERIALIZED")
 }
 
 func isSetRoleNoneSQL(src string) bool {
 	sc := newScanner(src, nil)
-	if !strings.EqualFold(sc.word(), "SET") || !strings.EqualFold(sc.word(), "ROLE") {
+	if !eqFoldASCIIUpper(sc.word(), "SET") || !eqFoldASCIIUpper(sc.word(), "ROLE") {
 		return false
 	}
 	target := sc.word()
-	return strings.EqualFold(target, "NONE") || strings.EqualFold(target, "DEFAULT")
+	return eqFoldASCIIUpper(target, "NONE") || eqFoldASCIIUpper(target, "DEFAULT")
 }
 
 func (s *session) currentUser() string {
@@ -4164,33 +4228,33 @@ func isTempTableDDLText(src string) bool {
 	sc := newScanner(src, nil)
 	first := sc.word()
 	switch {
-	case strings.EqualFold(first, "CREATE"):
+	case eqFoldASCIIUpper(first, "CREATE"):
 		next := sc.word()
-		if strings.EqualFold(next, "LOCAL") || strings.EqualFold(next, "GLOBAL") {
+		if eqFoldASCIIUpper(next, "LOCAL") || eqFoldASCIIUpper(next, "GLOBAL") {
 			next = sc.word()
 		}
-		if strings.EqualFold(next, "TEMP") || strings.EqualFold(next, "TEMPORARY") {
-			return strings.EqualFold(sc.word(), "TABLE")
+		if eqFoldASCIIUpper(next, "TEMP") || eqFoldASCIIUpper(next, "TEMPORARY") {
+			return eqFoldASCIIUpper(sc.word(), "TABLE")
 		}
-		if strings.EqualFold(next, "TABLE") {
+		if eqFoldASCIIUpper(next, "TABLE") {
 			w := sc.word()
-			if strings.EqualFold(w, "IF") {
+			if eqFoldASCIIUpper(w, "IF") {
 				_ = sc.word() // NOT
 				_ = sc.word() // EXISTS
 				w = sc.word()
 			}
-			return strings.EqualFold(w, "pg_temp") && sc.symbol('.')
+			return eqFoldASCIIUpper(w, "PG_TEMP") && sc.symbol('.')
 		}
-	case strings.EqualFold(first, "DROP"), strings.EqualFold(first, "ALTER"), strings.EqualFold(first, "TRUNCATE"):
+	case eqFoldASCIIUpper(first, "DROP"), eqFoldASCIIUpper(first, "ALTER"), eqFoldASCIIUpper(first, "TRUNCATE"):
 		next := sc.word()
-		if strings.EqualFold(next, "TABLE") {
+		if eqFoldASCIIUpper(next, "TABLE") {
 			next = sc.word()
 		}
-		if strings.EqualFold(next, "IF") {
+		if eqFoldASCIIUpper(next, "IF") {
 			_ = sc.word() // EXISTS
 			next = sc.word()
 		}
-		return strings.EqualFold(next, "pg_temp") && sc.symbol('.')
+		return eqFoldASCIIUpper(next, "PG_TEMP") && sc.symbol('.')
 	}
 	return false
 }
@@ -4374,9 +4438,9 @@ func (s *session) closeRuntimePortals() {
 		if candidate.stmt == nil || candidate.stmt.runtime == nil {
 			continue
 		}
-		candidate.release()
 		delete(s.portals, name)
 		s.portalBytes -= candidate.retainedBytes
+		s.recyclePortal(candidate)
 		changed = true
 	}
 	if changed {
@@ -4398,9 +4462,9 @@ func (s *session) deallocateAllStatements(running *prepared) {
 		if p.stmt == running {
 			continue
 		}
-		p.release()
 		delete(s.portals, name)
 		s.portalBytes -= p.retainedBytes
+		s.recyclePortal(p)
 	}
 	for name, st := range s.statements {
 		st.release()
@@ -4413,8 +4477,8 @@ func (s *session) deallocateAllStatements(running *prepared) {
 
 func (s *session) discardAll() {
 	for name, p := range s.portals {
-		p.release()
 		delete(s.portals, name)
+		s.recyclePortal(p)
 	}
 	s.portalBytes = 0
 	for name, st := range s.statements {

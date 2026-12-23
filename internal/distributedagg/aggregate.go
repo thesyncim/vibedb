@@ -715,46 +715,127 @@ func MergeCells(kind Kind, cells []queryengine.Cell, maxBytes uint64) (queryengi
 	}
 }
 
-// appendExactDecimal writes a finite decimal with at least dscale fraction
-// digits, as PostgreSQL prints a numeric at its display scale.
-func appendExactDecimal(dst []byte, value *big.Rat, dscale int32, maxBytes uint64) ([]byte, error) {
-	denominator := new(big.Int).Set(value.Denom())
-	twos, fives := 0, 0
-	for denominator.Bit(0) == 0 {
-		denominator.Rsh(denominator, 1)
-		twos++
+var (
+	bigOne  = big.NewInt(1)
+	bigTwo  = big.NewInt(2)
+	bigFive = big.NewInt(5)
+	bigTen  = big.NewInt(10)
+)
+
+func mulUint128Small(hi, lo, factor uint64) (uint64, uint64, bool) {
+	pHi, pLo := bits.Mul64(lo, factor)
+	hHi, hLo := bits.Mul64(hi, factor)
+	if hHi != 0 {
+		return 0, 0, false
 	}
-	five := big.NewInt(5)
-	var remainder big.Int
-	for {
-		remainder.Mod(denominator, five)
-		if remainder.Sign() != 0 {
-			break
+	sumHi, carry := bits.Add64(pHi, hLo, 0)
+	if carry != 0 {
+		return 0, 0, false
+	}
+	return sumHi, pLo, true
+}
+
+func mulPowSmall128(hi, lo, base uint64, exp int) (uint64, uint64, bool) {
+	for range exp {
+		var ok bool
+		hi, lo, ok = mulUint128Small(hi, lo, base)
+		if !ok {
+			return 0, 0, false
 		}
-		denominator.Quo(denominator, five)
+	}
+	return hi, lo, true
+}
+
+func appendUint128(dst []byte, hi, lo uint64) []byte {
+	if hi == 0 {
+		return strconv.AppendUint(dst, lo, 10)
+	}
+	const chunk = uint64(1e19)
+	var parts [3]uint64
+	n := 0
+	for hi != 0 || lo != 0 {
+		var rem uint64
+		hi, rem = bits.Div64(0, hi, chunk)
+		lo, rem = bits.Div64(rem, lo, chunk)
+		parts[n] = rem
+		n++
+	}
+	dst = strconv.AppendUint(dst, parts[n-1], 10)
+	for i := n - 2; i >= 0; i-- {
+		var pad [20]byte
+		s := strconv.AppendUint(pad[:0], parts[i], 10)
+		for range 19 - len(s) {
+			dst = append(dst, '0')
+		}
+		dst = append(dst, s...)
+	}
+	return dst
+}
+
+// appendExactDecimalFast handles reduced rationals whose numerator fits in
+// int64 and denominator fits in uint64 without allocating big.Int values.
+func appendExactDecimalFast(dst []byte, value *big.Rat, dscale int32, maxBytes uint64) ([]byte, bool, error) {
+	num := value.Num()
+	den := value.Denom()
+	if !den.IsUint64() || !num.IsInt64() {
+		return dst, false, nil
+	}
+	d := den.Uint64()
+	twos := bits.TrailingZeros64(d)
+	d >>= twos
+	fives := 0
+	for d%5 == 0 {
+		d /= 5
 		fives++
 	}
-	if denominator.Cmp(big.NewInt(1)) != 0 {
-		return dst, fmt.Errorf("%w: SUM state is not a finite decimal", ErrAggregate)
+	if d != 1 {
+		return dst, true, fmt.Errorf("%w: SUM state is not a finite decimal", ErrAggregate)
 	}
 	scale := max(twos, fives)
-	coefficient := new(big.Int).Set(value.Num())
-	if twos < scale {
-		coefficient.Mul(coefficient, new(big.Int).Exp(big.NewInt(2), big.NewInt(int64(scale-twos)), nil))
+	pad := int(dscale) - scale
+	if pad > 0 && maxBytes != 0 && uint64(pad) > maxBytes {
+		return dst, true, fmt.Errorf("%w: SUM output exceeds aggregate byte cap", ErrLimit)
 	}
-	if fives < scale {
-		coefficient.Mul(coefficient, new(big.Int).Exp(big.NewInt(5), big.NewInt(int64(scale-fives)), nil))
+	finalScale := scale
+	if pad > 0 {
+		finalScale = int(dscale)
 	}
-	if pad := int(dscale) - scale; pad > 0 {
-		if maxBytes != 0 && uint64(pad) > maxBytes {
-			return dst, fmt.Errorf("%w: SUM output exceeds aggregate byte cap", ErrLimit)
+	n := num.Int64()
+	negative := n < 0
+	mag := uint64(n)
+	if negative {
+		mag = -mag
+	}
+	var hi, lo uint64
+	if mag != 0 {
+		lo = mag
+		var ok bool
+		if twos < scale {
+			hi, lo, ok = mulPowSmall128(hi, lo, 2, scale-twos)
+			if !ok {
+				return dst, false, nil
+			}
 		}
-		coefficient.Mul(coefficient, new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(pad)), nil))
-		scale = int(dscale)
+		if fives < scale {
+			hi, lo, ok = mulPowSmall128(hi, lo, 5, scale-fives)
+			if !ok {
+				return dst, false, nil
+			}
+		}
+		if pad > 0 {
+			hi, lo, ok = mulPowSmall128(hi, lo, 10, pad)
+			if !ok {
+				return dst, false, nil
+			}
+		}
 	}
-	negative := coefficient.Sign() < 0
-	coefficient.Abs(coefficient)
-	digits := coefficient.Append(nil, 10)
+	var digitBuf [40]byte
+	digits := appendUint128(digitBuf[:0], hi, lo)
+	out, err := appendFormattedDecimalDigits(dst, negative, digits, finalScale, maxBytes)
+	return out, true, err
+}
+
+func appendFormattedDecimalDigits(dst []byte, negative bool, digits []byte, scale int, maxBytes uint64) ([]byte, error) {
 	needed := len(digits)
 	if scale >= len(digits) {
 		needed = scale + 2
@@ -786,6 +867,58 @@ func appendExactDecimal(dst []byte, value *big.Rat, dscale int32, maxBytes uint6
 		dst = append(dst, digits[point:]...)
 	}
 	return dst, nil
+}
+
+// appendExactDecimal writes a finite decimal with at least dscale fraction
+// digits, as PostgreSQL prints a numeric at its display scale.
+func appendExactDecimal(dst []byte, value *big.Rat, dscale int32, maxBytes uint64) ([]byte, error) {
+	if out, handled, err := appendExactDecimalFast(dst, value, dscale, maxBytes); handled {
+		return out, err
+	}
+	var denominator, remainder, coefficient, pow, exp big.Int
+	denominator.Set(value.Denom())
+	twos := int(denominator.TrailingZeroBits())
+	if twos > 0 {
+		denominator.Rsh(&denominator, uint(twos))
+	}
+	fives := 0
+	for {
+		remainder.Mod(&denominator, bigFive)
+		if remainder.Sign() != 0 {
+			break
+		}
+		denominator.Quo(&denominator, bigFive)
+		fives++
+	}
+	if denominator.Cmp(bigOne) != 0 {
+		return dst, fmt.Errorf("%w: SUM state is not a finite decimal", ErrAggregate)
+	}
+	scale := max(twos, fives)
+	coefficient.Set(value.Num())
+	if twos < scale {
+		exp.SetInt64(int64(scale - twos))
+		pow.Exp(bigTwo, &exp, nil)
+		coefficient.Mul(&coefficient, &pow)
+	}
+	if fives < scale {
+		exp.SetInt64(int64(scale - fives))
+		pow.Exp(bigFive, &exp, nil)
+		coefficient.Mul(&coefficient, &pow)
+	}
+	if pad := int(dscale) - scale; pad > 0 {
+		if maxBytes != 0 && uint64(pad) > maxBytes {
+			return dst, fmt.Errorf("%w: SUM output exceeds aggregate byte cap", ErrLimit)
+		}
+		exp.SetInt64(int64(pad))
+		pow.Exp(bigTen, &exp, nil)
+		coefficient.Mul(&coefficient, &pow)
+		scale = int(dscale)
+	}
+	negative := coefficient.Sign() < 0
+	coefficient.Abs(&coefficient)
+	var digitBuf [64]byte
+	digits := coefficient.Append(digitBuf[:0], 10)
+	return appendFormattedDecimalDigits(dst, negative, digits, scale, maxBytes)
 }
 
 func isPlainJSONInteger(value []byte) bool {

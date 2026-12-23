@@ -300,6 +300,47 @@ func (m *memoryRows) insert(key string, doc []byte) (string, []byte) {
 	return m.key(r), m.value(r)
 }
 
+// insertIfAbsent stores doc under key if key is absent, probing at most once.
+func (m *memoryRows) insertIfAbsent(key string, doc []byte) (string, []byte, bool) {
+	if m.columns != nil {
+		if m.columnKeyRow(key) >= 0 {
+			return "", nil, false
+		}
+		k, d := m.insert(key, doc)
+		return k, d, true
+	}
+	if len(m.slots) == 0 {
+		if v, ok := orderedkey.SmallInteger(key); ok {
+			if m.count != 0 && uint64(v-m.first) < uint64(len(m.order)) && m.order[int(v-m.first)].page != 0 {
+				return "", nil, false
+			}
+			k, d := m.insert(key, doc)
+			return k, d, true
+		}
+		m.rebuild(8)
+	}
+	if pos, i := m.probe(key); i >= 0 {
+		return "", nil, false
+	} else {
+		m.heap = nil
+		if m.count+1 > len(m.slots)*3/4 {
+			m.rebuild(max(8, 2*len(m.slots)))
+			pos, _ = m.probe(key)
+		} else if len(m.order)+1 >= len(m.slots) {
+			m.rebuild(len(m.slots))
+			pos, _ = m.probe(key)
+		}
+		r := m.store(key, doc)
+		mask := len(m.slots) - 1
+		hash := int(maphash.String(m.seed, key))
+		m.slots[pos] = hash&^mask | (len(m.order) + 1)
+		m.order = append(m.order, r)
+		m.count++
+		m.moveUnique(len(m.order)-1, nil, doc)
+		return m.key(r), m.value(r), true
+	}
+}
+
 func (m *memoryRows) put(key string, doc []byte) (string, []byte) {
 	return m.putRow(key, doc, false)
 }

@@ -6,10 +6,14 @@ import (
 	"math"
 	"math/big"
 	"math/rand"
+	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+	"unsafe"
 )
 
 func TestWindowKernelRankingOffsetsStableOrderAndPartitions(t *testing.T) {
@@ -136,7 +140,7 @@ func TestWindowKernelFrameValueFunctionsPreserveNullAndMissing(t *testing.T) {
 		{`"b"`, `"d"`, `null`, `null`},
 		{`null`, `"d"`, `"d"`, `null`},
 	})
-	if result.columns[0][0].raw != nil || result.columns[0][1].raw != nil {
+	if result.scalarAt(0, 0).raw != nil || result.scalarAt(0, 1).raw != nil {
 		t.Fatal("FIRST_VALUE did not preserve missing source ownership")
 	}
 }
@@ -171,7 +175,7 @@ func TestWindowKernelNullTreatmentOffsetsAndZeroOffset(t *testing.T) {
 		{setTestMissing, `"fallback"`, `"d"`, `"fallback"`, `"b"`},
 		{`"d"`, `"d"`, `"fallback"`, `"b"`, `"e"`},
 	})
-	if result.columns[4][1].kind != kindNull || result.columns[4][1].raw != nil {
+	if result.scalarAt(4, 1).kind != kindNull || result.scalarAt(4, 1).raw != nil {
 		t.Fatal("IGNORE NULLS offset zero did not preserve selected missing value")
 	}
 }
@@ -209,7 +213,7 @@ func TestWindowKernelNullTreatmentFrameValuesFromFirstAndLast(t *testing.T) {
 			t.Fatalf("row %d = %v, want %v", row, got, want)
 		}
 	}
-	if result.columns[0][0].kind != kindNull || result.columns[0][0].raw != nil {
+	if result.scalarAt(0, 0).kind != kindNull || result.scalarAt(0, 0).raw != nil {
 		t.Fatal("RESPECT NULLS did not preserve selected missing value")
 	}
 }
@@ -843,7 +847,7 @@ func TestWindowKernelLagLeadPreserveMissingAndOwnDefault(t *testing.T) {
 		},
 	}
 	result := runWindowTest(t, &input, &plan)
-	if result.columns[0][1].kind != kindNull || result.columns[0][1].raw != nil {
+	if result.scalarAt(0, 1).kind != kindNull || result.scalarAt(0, 1).raw != nil {
 		t.Fatal("LAG did not preserve the engine's missing marker")
 	}
 	assertSetRows(t, result, [][]string{
@@ -956,7 +960,7 @@ func TestWindowKernelValidationAndFrames(t *testing.T) {
 	}
 
 	malformed := input
-	malformed.columns[0] = nil
+	malformed.columns[0] = spoolColumn{}
 	plan := windowPlan{functions: []windowFunctionSpec{{kind: windowRowNumber, column: -1}}}
 	var executor windowExecutor
 	var frame statementFrame
@@ -1503,6 +1507,7 @@ type windowTestCapacities struct {
 	order, scratch, deque int
 	groups, extrema       int
 	nonNull               int
+	distinctCtrl          int
 	distinctSlots         int
 	distinctEntries       int
 	number, negative      int
@@ -1513,10 +1518,117 @@ func windowExecutorCapacities(e *windowExecutor) windowTestCapacities {
 	return windowTestCapacities{
 		order: cap(e.order), scratch: cap(e.sortScratch), deque: cap(e.deque),
 		groups: cap(e.groups), extrema: cap(e.extrema),
-		nonNull:       cap(e.nonNull),
-		distinctSlots: cap(e.distinctSlots), distinctEntries: cap(e.distinctEntries),
+		nonNull:      cap(e.nonNull),
+		distinctCtrl: cap(e.distinctCtrl), distinctSlots: cap(e.distinctSlots), distinctEntries: cap(e.distinctEntries),
 		number: cap(e.numberOut), negative: cap(e.negative),
 		columns: cap(e.result.columns), data: e.result.dataCapacity(),
+	}
+}
+
+func windowTypeContainsPointer(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Pointer, reflect.UnsafePointer, reflect.Slice, reflect.Map,
+		reflect.Chan, reflect.Func, reflect.Interface, reflect.String:
+		return true
+	case reflect.Array:
+		return windowTypeContainsPointer(t.Elem())
+	case reflect.Struct:
+		for i := range t.NumField() {
+			if windowTypeContainsPointer(t.Field(i).Type) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestWindowSlabsZeroPointers(t *testing.T) {
+	for _, typ := range []reflect.Type{
+		reflect.TypeFor[windowDistinctEntry](),
+		reflect.TypeFor[windowFrameSelection](),
+	} {
+		if windowTypeContainsPointer(typ) {
+			t.Fatalf("%s contains Go pointers; must be 100%% pointer-free (noscan)", typ.Name())
+		}
+	}
+	if got := unsafe.Sizeof(windowDistinctEntry{}); got != 32 {
+		t.Fatalf("sizeof(windowDistinctEntry) = %d, want 32", got)
+	}
+}
+
+func TestWindowDistinctScaleAndGC(t *testing.T) {
+	const n = 200_000
+	slots, err := windowDistinctCapacity(n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := make([]byte, slots+swissGroupWidth)
+	table := make([]uint32, slots)
+	entries := make([]windowDistinctEntry, n)
+	for i := range ctrl {
+		ctrl[i] = swissCtrlEmpty
+	}
+	total := uint64(len(ctrl)) + uint64(len(table))*4 + uint64(len(entries))*uint64(unsafe.Sizeof(windowDistinctEntry{}))
+	bpe := float64(total) / float64(n)
+	var ms runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&ms)
+	pauses := make([]time.Duration, 5)
+	for i := range pauses {
+		start := time.Now()
+		runtime.GC()
+		pauses[i] = time.Since(start)
+	}
+	slices.Sort(pauses)
+	runtime.KeepAlive(ctrl)
+	runtime.KeepAlive(table)
+	runtime.KeepAlive(entries)
+	t.Logf("window distinct n=%d slots=%d retained=%d B (%.2f B/entry) median_gc=%v max_gc=%v",
+		n, slots, total, bpe, pauses[len(pauses)/2], pauses[len(pauses)-1])
+}
+
+func TestWindowSlabsZeroAllocs(t *testing.T) {
+	input := buildWindowRows(t, 256)
+	frameSpec := windowRowsFrame{
+		start: windowFrameBound{kind: windowPreceding, offset: 8},
+		end:   windowFrameBound{kind: windowFollowing, offset: 4},
+	}
+	for _, tc := range []struct {
+		name string
+		spec windowFunctionSpec
+	}{
+		{"count_distinct_filter", windowFunctionSpec{kind: windowCount, column: 2, frame: frameSpec, hasFilter: true, filterColumn: 3, distinct: true}},
+		{"sum_distinct_filter", windowFunctionSpec{kind: windowSum, column: 2, frame: frameSpec, hasFilter: true, filterColumn: 3, distinct: true}},
+		{"sum", windowFunctionSpec{kind: windowSum, column: 2, frame: frameSpec}},
+		{"row_number", windowFunctionSpec{kind: windowRowNumber, column: -1}},
+		{"lag", windowFunctionSpec{kind: windowLag, column: 2, offset: 3}},
+		{"lead", windowFunctionSpec{kind: windowLead, column: 2, offset: 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := windowPlan{
+				partition: []int{0},
+				order:     []windowOrderKey{{column: 1, descending: true, nulls: windowNullsLast}},
+				functions: []windowFunctionSpec{tc.spec},
+			}
+			var exec windowExecutor
+			var frame statementFrame
+			if err := frame.begin(ExecOptions{IntermediateBytes: -1}); err != nil {
+				t.Fatal(err)
+			}
+			run := func() {
+				charge, err := exec.execute(&input, &plan, &frame, nil)
+				if err != nil {
+					panic(err)
+				}
+				windowSink += exec.result.rows
+				frame.intermediate.release(charge)
+			}
+			run()
+			run()
+			if allocs := testing.AllocsPerRun(50, run); allocs != 0 {
+				t.Fatalf("%s warm exec allocated %.2f allocs/run, want 0", tc.name, allocs)
+			}
+		})
 	}
 }
 
@@ -1542,7 +1654,7 @@ func runWindowTest(
 func windowTestScalar(t testing.TB, value string) scalar {
 	t.Helper()
 	spool := buildSetTestSpool(t, [][]string{{value}})
-	return spool.columns[0][0]
+	return spool.scalarAt(0, 0)
 }
 
 func buildWindowRows(t testing.TB, rows int) relationSpool {
@@ -1724,7 +1836,7 @@ func referenceWindowIntegerRows(
 						}
 					} else {
 						result[row][column] = windowScalarString(
-							input.columns[function.column][order[partitionStart+target]],
+							input.scalarAt(function.column, order[partitionStart+target]),
 						)
 					}
 				case windowCount, windowSum, windowMin, windowMax:
@@ -1742,7 +1854,7 @@ func referenceWindowIntegerRows(
 						}
 						row := order[partitionStart+at]
 						if function.hasFilter {
-							filter := input.columns[function.filterColumn][row]
+							filter := input.scalarAt(function.filterColumn, row)
 							if filter.kind != kindBool || !filter.bval {
 								continue
 							}
@@ -1751,7 +1863,7 @@ func referenceWindowIntegerRows(
 							count++
 							continue
 						}
-						value := input.columns[function.column][row]
+						value := input.scalarAt(function.column, row)
 						if value.kind == kindNull {
 							continue
 						}
@@ -1818,7 +1930,7 @@ func referenceWindowIntegerRows(
 							at += step
 							continue
 						}
-						value := input.columns[function.column][order[partitionStart+at]]
+						value := input.scalarAt(function.column, order[partitionStart+at])
 						if function.nullTreatment == windowIgnoreNulls && value.kind == kindNull {
 							at += step
 							continue
@@ -1842,7 +1954,7 @@ func referenceWindowIntegerRows(
 						result[row][column] = `null`
 					} else {
 						result[row][column] = windowScalarString(
-							input.columns[function.column][order[partitionStart+target]],
+							input.scalarAt(function.column, order[partitionStart+target]),
 						)
 					}
 				}
@@ -1870,7 +1982,7 @@ func referenceWindowOffsetPosition(
 	}
 	remaining := function.offset
 	for at := position + step; at >= 0 && at < rows; at += step {
-		value := input.columns[function.column][order[partitionStart+at]]
+		value := input.scalarAt(function.column, order[partitionStart+at])
 		if value.kind == kindNull {
 			continue
 		}
@@ -2054,7 +2166,7 @@ func referenceWindowRangeBound(
 		return rows
 	}
 	key := keys[0]
-	current := input.columns[key.column][order[partitionStart+position]]
+	current := input.scalarAt(key.column, order[partitionStart+position])
 	if current.kind == kindNull {
 		if start {
 			return groups[group]
@@ -2073,7 +2185,7 @@ func referenceWindowRangeBound(
 		target.Add(target, offset)
 	}
 	for at := 0; at < rows; at++ {
-		candidate := input.columns[key.column][order[partitionStart+at]]
+		candidate := input.scalarAt(key.column, order[partitionStart+at])
 		comparison := referenceWindowRangeCompare(candidate, target, key)
 		if comparison > 0 || start && comparison == 0 {
 			return at

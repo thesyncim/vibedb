@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"sort"
 	"strconv"
 	"sync"
 
@@ -994,9 +993,16 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 		}
 		start := 0
 		if len(effLower) != 0 {
-			start = sort.Search(len(keys), func(i int) bool {
-				return bytes.Compare(keys[i], effLower) >= 0
-			})
+			lo, hi := 0, len(keys)
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				if bytes.Compare(keys[mid], effLower) < 0 {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			start = lo
 		}
 		if start >= len(keys) {
 			return nil
@@ -1034,20 +1040,11 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 		n := router.Len()
 		startRank := 0
 		if len(effLower) != 0 {
-			for rank := 0; rank < n; rank++ {
-				if rank+1 < n {
-					nextRoute, ok := router.RouteAtRank(rank + 1)
-					if !ok {
-						return scratch, storeio.ErrSegmentedTabletRouterCorrupt
-					}
-					_, nextFloor, floorOK := router.ResolveBucketFloor(nextRoute.Bucket)
-					if floorOK && len(nextFloor) > 0 && bytes.Compare(nextFloor, effLower) <= 0 {
-						continue
-					}
-				}
-				startRank = rank
-				break
+			startRoute, ok := router.Route(effLower)
+			if !ok {
+				return scratch, storeio.ErrSegmentedTabletRouterCorrupt
 			}
+			startRank = startRoute.Rank()
 		}
 		for rank := startRank; rank < n; rank++ {
 			route, ok := router.RouteAtRank(rank)

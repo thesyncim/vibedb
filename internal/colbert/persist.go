@@ -419,9 +419,10 @@ func ReadFrom(r io.Reader) (*Index, error) {
 	}
 	idx.deletedCount = int(deletedCount)
 
+	idx.docIDToInternal.init(int(numDocs - deletedCount))
 	for i := uint32(0); i < numDocs; i++ {
 		if (idx.deleted[i>>6] & (uint64(1) << (i & 63))) == 0 {
-			idx.docIDToInternal[idx.docIDs[i]] = i
+			idx.docIDToInternal.set(idx.docIDs[i], i)
 		}
 	}
 

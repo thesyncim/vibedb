@@ -78,12 +78,37 @@ type hnswIndexEntry struct {
 	dirtyOps   int
 }
 
+type hnswRegistrySnap struct {
+	byTable map[string][]*hnswIndexEntry
+}
+
+type hnswVectorFallback struct {
+	gen uint64
+	mgr *ext.Manager
+}
+
 type hnswRegistry struct {
 	mu                sync.RWMutex
+	snap              atomic.Pointer[hnswRegistrySnap]
+	vectorFallback    atomic.Pointer[hnswVectorFallback]
 	byName            map[string]*hnswIndexEntry   // indexName -> entry
 	byTable           map[string][]*hnswIndexEntry // tableName -> entries
 	vectorFallbackGen uint64
 	vectorFallbackM   *ext.Manager // cached ext.Manager with "vector" enabled
+}
+
+func (r *hnswRegistry) publishLocked() {
+	if len(r.byTable) == 0 {
+		r.snap.Store(nil)
+		return
+	}
+	byTable := make(map[string][]*hnswIndexEntry, len(r.byTable))
+	for k, v := range r.byTable {
+		cp := make([]*hnswIndexEntry, len(v))
+		copy(cp, v)
+		byTable[k] = cp[:len(cp):len(cp)]
+	}
+	r.snap.Store(&hnswRegistrySnap{byTable: byTable})
 }
 
 func newHNSWRegistry() *hnswRegistry {
@@ -101,12 +126,8 @@ func (r *hnswRegistry) vectorFallbackExt(base *ext.Manager) *ext.Manager {
 	if base != nil {
 		gen = base.Generation() + 1
 	}
-	r.mu.RLock()
-	cached := r.vectorFallbackM
-	cachedGen := r.vectorFallbackGen
-	r.mu.RUnlock()
-	if cached != nil && cachedGen == gen {
-		return cached
+	if cached := r.vectorFallback.Load(); cached != nil && cached.gen == gen {
+		return cached.mgr
 	}
 	r.mu.Lock()
 	if r.vectorFallbackM == nil || r.vectorFallbackGen != gen {
@@ -119,8 +140,9 @@ func (r *hnswRegistry) vectorFallbackExt(base *ext.Manager) *ext.Manager {
 		_ = m.CreateExtension("vector", ext.CreateOptions{IfNotExists: true})
 		r.vectorFallbackM = m
 		r.vectorFallbackGen = gen
+		r.vectorFallback.Store(&hnswVectorFallback{gen: gen, mgr: m})
 	}
-	cached = r.vectorFallbackM
+	cached := r.vectorFallbackM
 	r.mu.Unlock()
 	return cached
 }
@@ -153,49 +175,45 @@ func (r *hnswRegistry) lookupForQuery(tableName, colPath string, metric hnsw.Met
 	if r == nil {
 		return nil
 	}
-	r.mu.RLock()
-	entries := r.byTable[tableName]
-	var matched *hnswIndexEntry
-	for _, e := range entries {
+	snap := r.snap.Load()
+	if snap == nil {
+		return nil
+	}
+	for _, e := range snap.byTable[tableName] {
 		if e.meta.ColumnPath == colPath && e.metric == metric {
-			matched = e
-			break
+			return e
 		}
 	}
-	r.mu.RUnlock()
-	return matched
+	return nil
 }
 
 func (r *hnswRegistry) hasTableIndexes(tableName string) bool {
 	if r == nil {
 		return false
 	}
-	r.mu.RLock()
-	n := len(r.byTable[tableName])
-	r.mu.RUnlock()
-	return n > 0
+	snap := r.snap.Load()
+	if snap == nil {
+		return false
+	}
+	return len(snap.byTable[tableName]) > 0
 }
 
 func (r *hnswRegistry) tableEntries(tableName string) []*hnswIndexEntry {
 	if r == nil {
 		return nil
 	}
-	r.mu.RLock()
-	entries := r.byTable[tableName]
-	if len(entries) == 0 {
-		r.mu.RUnlock()
+	snap := r.snap.Load()
+	if snap == nil {
 		return nil
 	}
-	cp := make([]*hnswIndexEntry, len(entries))
-	copy(cp, entries)
-	r.mu.RUnlock()
-	return cp
+	return snap.byTable[tableName]
 }
 
 func (r *hnswRegistry) addEntryLocked(e *hnswIndexEntry) {
 	r.mu.Lock()
 	r.byName[e.meta.Name] = e
 	r.byTable[e.meta.Table] = append(r.byTable[e.meta.Table], e)
+	r.publishLocked()
 	r.mu.Unlock()
 }
 
@@ -219,6 +237,7 @@ func (r *hnswRegistry) removeEntryLocked(name string) *hnswIndexEntry {
 	} else {
 		r.byTable[e.meta.Table] = list
 	}
+	r.publishLocked()
 	return e
 }
 
@@ -236,12 +255,13 @@ func (e *hnswIndexEntry) hnswConfig(dim, initialCap int) hnsw.Config {
 }
 
 func parseHNSWMetricName(s string) (hnsw.Metric, string, error) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "", "cosine", "cos", "vector_cosine_ops":
+	trimmed := strings.TrimSpace(s)
+	switch {
+	case trimmed == "" || sota5EqFoldASCII(trimmed, "cosine") || sota5EqFoldASCII(trimmed, "cos") || sota5EqFoldASCII(trimmed, "vector_cosine_ops"):
 		return hnsw.MetricCosine, "cosine", nil
-	case "l2", "euclidean", "vector_l2_ops":
+	case sota5EqFoldASCII(trimmed, "l2") || sota5EqFoldASCII(trimmed, "euclidean") || sota5EqFoldASCII(trimmed, "vector_l2_ops"):
 		return hnsw.MetricL2, "l2", nil
-	case "ip", "inner_product", "dot", "vector_ip_ops":
+	case sota5EqFoldASCII(trimmed, "ip") || sota5EqFoldASCII(trimmed, "inner_product") || sota5EqFoldASCII(trimmed, "dot") || sota5EqFoldASCII(trimmed, "vector_ip_ops"):
 		return hnsw.MetricInnerProduct, "ip", nil
 	default:
 		return 0, "", fmt.Errorf("vibedb: unsupported HNSW metric %q (expected 'cosine', 'l2', or 'ip')", s)
@@ -249,12 +269,13 @@ func parseHNSWMetricName(s string) (hnsw.Metric, string, error) {
 }
 
 func parseHNSWQuantName(s string) (hnsw.Quantization, string, error) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "", "sq8":
+	trimmed := strings.TrimSpace(s)
+	switch {
+	case trimmed == "" || sota5EqFoldASCII(trimmed, "sq8"):
 		return hnsw.QuantSQ8, "sq8", nil
-	case "sq4":
+	case sota5EqFoldASCII(trimmed, "sq4"):
 		return hnsw.QuantSQ4, "sq4", nil
-	case "f32", "float32", "none":
+	case sota5EqFoldASCII(trimmed, "f32") || sota5EqFoldASCII(trimmed, "float32") || sota5EqFoldASCII(trimmed, "none"):
 		return hnsw.QuantNone, "f32", nil
 	default:
 		return 0, "", fmt.Errorf("vibedb: unsupported HNSW quantization %q (expected 'sq8', 'sq4', or 'f32')", s)
@@ -924,7 +945,7 @@ func (c *conn) execHNSWIndexDDL(ctx context.Context, ddl *preparedHNSWIndexDDL) 
 		}
 	}
 	for _, opt := range spec.WithParams {
-		key := strings.ToLower(strings.TrimSpace(opt.Name))
+		key := sota5ToLowerASCIIFast(strings.TrimSpace(opt.Name))
 		val := strings.TrimSpace(opt.Value)
 		switch key {
 		case "m":
@@ -952,7 +973,7 @@ func (c *conn) execHNSWIndexDDL(ctx context.Context, ddl *preparedHNSWIndexDDL) 
 			}
 			meta.Quantization = normQuant
 		case "keep_float32":
-			b, err := strconv.ParseBool(strings.ToLower(val))
+			b, err := strconv.ParseBool(sota5ToLowerASCIIFast(val))
 			if err != nil {
 				return nil, fmt.Errorf("vibedb: HNSW option keep_float32=%q must be boolean", val)
 			}
@@ -1332,7 +1353,7 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 	if stmt == nil {
 		return nil, errors.New("vibedb: missing SET configuration descriptor")
 	}
-	switch strings.ToLower(stmt.Name) {
+	switch sota5ToLowerASCIIFast(stmt.Name) {
 	case "hnsw.ef_search":
 		local := c.txLocalSettings()
 		if stmt.Reset {
@@ -1384,16 +1405,16 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 		return result{}, nil
 	case "client_encoding":
 		if !stmt.Reset {
-			v := strings.ToUpper(strings.TrimSpace(stmt.Value))
-			if v != "" && v != "UTF8" && v != "UTF-8" && v != "UNICODE" && v != "DEFAULT" {
+			v := strings.TrimSpace(stmt.Value)
+			if v != "" && !sota5EqFoldASCII(v, "UTF8") && !sota5EqFoldASCII(v, "UTF-8") && !sota5EqFoldASCII(v, "UNICODE") && !sota5EqFoldASCII(v, "DEFAULT") {
 				return nil, fmt.Errorf("vibedb: unsupported client_encoding %q (expected UTF8)", stmt.Value)
 			}
 		}
 		return result{}, nil
 	case "standard_conforming_strings":
 		if !stmt.Reset {
-			v := strings.ToLower(strings.TrimSpace(stmt.Value))
-			if v != "" && v != "on" && v != "true" && v != "1" && v != "yes" && v != "default" {
+			v := strings.TrimSpace(stmt.Value)
+			if v != "" && !sota5EqFoldASCII(v, "on") && !sota5EqFoldASCII(v, "true") && v != "1" && !sota5EqFoldASCII(v, "yes") && !sota5EqFoldASCII(v, "default") {
 				return nil, fmt.Errorf("vibedb: standard_conforming_strings must be on (got %q)", stmt.Value)
 			}
 		}
@@ -1402,7 +1423,7 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 		if !stmt.Reset {
 			for _, part := range strings.Split(stmt.Value, ",") {
 				p := strings.Trim(strings.TrimSpace(part), `"`)
-				if p == "" || strings.EqualFold(p, "public") || strings.EqualFold(p, "pg_catalog") || strings.EqualFold(p, "$user") || strings.EqualFold(p, "default") {
+				if p == "" || sota5EqFoldASCII(p, "public") || sota5EqFoldASCII(p, "pg_catalog") || sota5EqFoldASCII(p, "$user") || sota5EqFoldASCII(p, "default") {
 					continue
 				}
 				return nil, fmt.Errorf("vibedb: unsupported search_path schema %q", p)

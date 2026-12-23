@@ -698,18 +698,48 @@ func (runtime *Runtime) applyLiveControlDirectoryProjection(
 	runtime.installPublishedFrontendContinuation(serviceCut)
 	// Preserve old roster entries for active fences, while making current
 	// identities available to the request-level envelope authorization.
+	// Copy-on-write snapshot publication keeps hot authorization reads wait-free
+	// and eliminates races on inner incarnation maps.
 	runtime.controlRosterMu.Lock()
-	if runtime.controlRoster == nil {
-		runtime.controlRoster = make(map[rafttransport.NodeID]map[uint64]struct{})
-	}
-	for _, endpoint := range currentGateways {
-		incarnations := runtime.controlRoster[endpoint.Member.Node]
-		if incarnations == nil {
-			incarnations = make(map[uint64]struct{})
-			runtime.controlRoster[endpoint.Member.Node] = incarnations
+	prev := runtime.controlRoster.Load()
+	nodes := make(map[rafttransport.NodeID]map[uint64]struct{}, len(currentGateways))
+	if prev != nil {
+		for k, v := range prev.nodes {
+			nodes[k] = v
 		}
-		incarnations[endpoint.Member.Incarnation] = struct{}{}
 	}
+	var cloned map[rafttransport.NodeID]bool
+	for _, endpoint := range currentGateways {
+		node := endpoint.Member.Node
+		inc := endpoint.Member.Incarnation
+		incarnations := nodes[node]
+		if incarnations != nil {
+			if _, exists := incarnations[inc]; exists {
+				continue
+			}
+			if !cloned[node] {
+				dup := make(map[uint64]struct{}, len(incarnations)+1)
+				for k := range incarnations {
+					dup[k] = struct{}{}
+				}
+				incarnations = dup
+				nodes[node] = dup
+				if cloned == nil {
+					cloned = make(map[rafttransport.NodeID]bool)
+				}
+				cloned[node] = true
+			}
+		} else {
+			incarnations = make(map[uint64]struct{}, 1)
+			nodes[node] = incarnations
+			if cloned == nil {
+				cloned = make(map[rafttransport.NodeID]bool)
+			}
+			cloned[node] = true
+		}
+		incarnations[inc] = struct{}{}
+	}
+	runtime.controlRoster.Store(&controlRosterSnapshot{nodes: nodes})
 	runtime.controlRosterMu.Unlock()
 	return nil
 }

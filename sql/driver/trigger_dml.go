@@ -14,12 +14,9 @@ import (
 
 // AFTER fires after publication to the transaction overlay. A single
 // statement-local arena retains OLD and DELETE RETURNING across that change.
-// A statement that performs two events, INSERT ... ON CONFLICT DO UPDATE,
-// also records which event wrote each row; an inserted row has no OLD image.
 type txTriggerImages struct {
-	data   []byte
-	ends   []int
-	events []ast.TriggerEvent
+	data []byte
+	ends []int
 }
 
 func (p *txTriggerImages) add(row []byte, limit int) error {
@@ -28,16 +25,6 @@ func (p *txTriggerImages) add(row []byte, limit int) error {
 	}
 	p.data = append(p.data, row...)
 	p.ends = append(p.ends, len(p.data))
-	return nil
-}
-
-// addEvent records the row written at the next staged position with the
-// event that wrote it. old is nil for an inserted row.
-func (p *txTriggerImages) addEvent(old []byte, event ast.TriggerEvent, limit int) error {
-	if err := p.add(old, limit); err != nil {
-		return err
-	}
-	p.events = append(p.events, event)
 	return nil
 }
 
@@ -53,14 +40,6 @@ func (p *txTriggerImages) get(i int) []byte {
 		return nil
 	}
 	return p.data[start:p.ends[i]:p.ends[i]]
-}
-
-// event reports the event that wrote staged row i.
-func (p *txTriggerImages) event(i int, statement ast.TriggerEvent) ast.TriggerEvent {
-	if i < len(p.events) {
-		return p.events[i]
-	}
-	return statement
 }
 
 // dmlTriggers is one statement's trigger work, shared by every row selector:

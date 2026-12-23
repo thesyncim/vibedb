@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"math/bits"
 	"slices"
-	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
@@ -239,7 +238,7 @@ func (t *digitTemplate) appendText(dst []byte, v int64) []byte {
 func (t *digitTemplate) set(prefix, suffix []byte, width int) bool {
 	prefix, suffix = prefix[1:], suffix[:len(suffix)-1]
 	if len(prefix)+width+len(suffix) > maxTemplateLen || width > templateChunk ||
-		bytes.IndexByte(prefix, '\\') >= 0 || bytes.IndexByte(suffix, '\\') >= 0 {
+		!plainContent(prefix) || !plainContent(suffix) {
 		return false
 	}
 	t.text = append(t.text[:0], prefix...)
@@ -287,15 +286,21 @@ func (e *Encoder) AppendKeptBlocks(rows, kept int, keep []uint64, blocks []store
 	if kept == 0 {
 		return
 	}
+	keptIdxValid := false
 	for col, field := range outputs {
-		e.keepBlock(&blocks[field], rows, kept, keep)
+		blk := &blocks[field]
+		if blk.Count != 0 && blk.Nulls == nil && !keptIdxValid {
+			e.keptIdx = BitmapFilterIndicesInto(e.keptIdx, keep, rows)
+			keptIdxValid = true
+		}
+		e.keepBlock(blk, rows, kept, keep, keptIdxValid)
 		e.appendBlock(col, kept, &e.kept)
 	}
 	e.rows += kept
 }
 
 // keepBlock copies the kept values of block into e.kept using reusable scratch.
-func (e *Encoder) keepBlock(block *storeio.ColumnBlock, rows, kept int, keep []uint64) {
+func (e *Encoder) keepBlock(block *storeio.ColumnBlock, rows, kept int, keep []uint64, keptIdxValid bool) {
 	k := &e.kept
 	ints, codes, spans := k.Ints[:0], k.Codes[:0], k.Spans[:0]
 	if block.Count == 0 {
@@ -303,43 +308,122 @@ func (e *Encoder) keepBlock(block *storeio.ColumnBlock, rows, kept int, keep []u
 		k.Ints, k.Codes, k.Spans = ints, codes, spans
 		return
 	}
-	var nulls []uint64
-	if block.Nulls != nil {
-		words := (kept + 63) >> 6
-		nulls = slices.Grow(e.keptNulls[:0], words)[:words]
-		clear(nulls)
-	}
 	*k = *block
-	row, first := 0, 0 // the next kept row, and the block's next value
-	for word := range (rows + 63) >> 6 {
+	if block.Nulls == nil {
+		if !keptIdxValid {
+			e.keptIdx = BitmapFilterIndicesInto(e.keptIdx, keep, rows)
+		}
+		idx := e.keptIdx
+		switch block.Kind {
+		case storeio.ColumnBlockInts, storeio.ColumnBlockDigits:
+			ints = slices.Grow(ints, len(idx))[:len(idx)]
+			src := block.Ints
+			for i, r := range idx {
+				ints[i] = src[r]
+			}
+		case storeio.ColumnBlockDict:
+			codes = slices.Grow(codes, len(idx))[:len(idx)]
+			src := block.Codes
+			for i, r := range idx {
+				codes[i] = src[r]
+			}
+		default:
+			spans = slices.Grow(spans, len(idx))[:len(idx)]
+			src := block.Spans
+			for i, r := range idx {
+				spans[i] = src[r]
+			}
+		}
+		k.Ints, k.Codes, k.Spans, k.Count = ints, codes, spans, len(idx)
+		k.Nulls = nil
+		return
+	}
+	words := (rows + 63) >> 6
+	outWords := (kept + 63) >> 6
+	nulls := slices.Grow(e.keptNulls[:0], outWords)[:outWords]
+	clear(nulls)
+	switch block.Kind {
+	case storeio.ColumnBlockInts, storeio.ColumnBlockDigits:
+		ints = copyKeptNullValues(ints, block.Ints, kept, keep[:words], block.Nulls[:words], nulls)
+	case storeio.ColumnBlockDict:
+		codes = copyKeptNullValues(codes, block.Codes, kept, keep[:words], block.Nulls[:words], nulls)
+	default:
+		spans = copyKeptNullValues(spans, block.Spans, kept, keep[:words], block.Nulls[:words], nulls)
+	}
+	k.Ints, k.Codes, k.Spans, k.Count = ints, codes, spans, len(ints)+len(codes)+len(spans)
+	k.Nulls, e.keptNulls = nulls, nulls
+}
+
+func copyKeptNullValues[T any](dst, src []T, kept int, keep, nulls, outNulls []uint64) []T {
+	dst = slices.Grow(dst, kept)
+	base := len(dst)
+	out := dst[:base+kept]
+	pos := base
+	row := 0
+	first := 0
+	for word := range keep {
 		wanted := keep[word]
-		has := ^uint64(0)
-		if block.Nulls != nil {
-			has = ^block.Nulls[word]
+		nw := nulls[word]
+		has := ^nw
+		if wanted == 0 {
+			first += bits.OnesCount64(has)
+			continue
+		}
+		if nw == 0 {
+			for left := wanted; left != 0; left &= left - 1 {
+				at := bits.TrailingZeros64(left)
+				out[pos] = src[first+at]
+				pos++
+			}
+			row += bits.OnesCount64(wanted)
+			first += 64
+			continue
+		}
+		nn := wanted & has
+		if nn == wanted {
+			for left := wanted; left != 0; left &= left - 1 {
+				at := bits.TrailingZeros64(left)
+				out[pos] = src[first+bits.OnesCount64(has&(uint64(1)<<at-1))]
+				pos++
+			}
+			row += bits.OnesCount64(wanted)
+			first += bits.OnesCount64(has)
+			continue
+		}
+		if nn == 0 {
+			n := bits.OnesCount64(wanted)
+			setNullRange(outNulls, row, n)
+			row += n
+			first += bits.OnesCount64(has)
+			continue
 		}
 		for left := wanted; left != 0; left &= left - 1 {
 			at := bits.TrailingZeros64(left)
-			if has>>at&1 != 0 {
-				value := first + bits.OnesCount64(has&(uint64(1)<<at-1))
-				switch block.Kind {
-				case storeio.ColumnBlockInts, storeio.ColumnBlockDigits:
-					ints = append(ints, block.Ints[value])
-				case storeio.ColumnBlockDict:
-					codes = append(codes, block.Codes[value])
-				default:
-					spans = append(spans, block.Spans[value])
-				}
-			} else if nulls != nil {
-				nulls[row>>6] |= uint64(1) << (row & 63)
+			bit := uint64(1) << at
+			if has&bit != 0 {
+				out[pos] = src[first+bits.OnesCount64(has&(bit-1))]
+				pos++
+			} else {
+				outNulls[row>>6] |= uint64(1) << (row & 63)
 			}
 			row++
 		}
 		first += bits.OnesCount64(has)
 	}
-	k.Ints, k.Codes, k.Spans, k.Count = ints, codes, spans, len(ints)+len(codes)+len(spans)
-	k.Nulls, e.keptNulls = nil, nulls
-	if block.Nulls != nil {
-		k.Nulls = nulls
+	return out[:pos]
+}
+
+func setNullRange(dst []uint64, row, n int) {
+	for n > 0 {
+		off := row & 63
+		chunk := min(n, 64-off)
+		mask := ^uint64(0)
+		if chunk < 64 {
+			mask = (uint64(1) << chunk) - 1
+		}
+		dst[row>>6] |= mask << off
+		row += chunk
+		n -= chunk
 	}
 }
 
@@ -364,8 +448,11 @@ func (b *colBuilder) noteMany(k uint8, n int) {
 // setNulls marks rows [from, from+rows) NULL where nulls has a bit, or all of them
 // when it is nil.
 func (b *colBuilder) setNulls(from, rows int, nulls []uint64) {
-	for len(b.nulls) < (from+rows+63)/64 {
-		b.nulls = append(b.nulls, 0)
+	need := (from + rows + 63) / 64
+	if len(b.nulls) < need {
+		prev := len(b.nulls)
+		b.nulls = slices.Grow(b.nulls, need-prev)[:need]
+		clear(b.nulls[prev:])
 	}
 	for r := 0; r < rows; r += 64 {
 		word := ^uint64(0)
@@ -441,17 +528,15 @@ func (e *Encoder) mapDict(b *colBuilder, block *storeio.ColumnBlock) (remap []in
 	if len(b.strLens) != 0 || b.strHeld == strHeldDigits {
 		return nil, 0, false
 	}
-	if cap(e.remap) < len(block.Entries) {
-		e.remap = make([]int64, len(block.Entries))
-	}
-	remap = e.remap[:len(block.Entries)]
+	remap = slices.Grow(e.remap[:0], len(block.Entries))[:len(block.Entries)]
+	e.remap = remap
 	clear(remap)
 	for _, code := range block.Codes {
 		if remap[code] != 0 {
 			continue
 		}
 		entry := block.Entries[code]
-		if len(entry) < 2 || entry[0] != '"' || bytes.IndexByte(entry, '\\') >= 0 {
+		if len(entry) < 2 || entry[0] != '"' || entry[len(entry)-1] != '"' || !plainContent(entry[1:len(entry)-1]) {
 			return nil, 0, false
 		}
 		longest = max(longest, len(entry))
@@ -513,7 +598,9 @@ func (e *Encoder) appendBlockRows(col, rows int, block *storeio.ColumnBlock) {
 func (e *Encoder) blockSpelling(block *storeio.ColumnBlock, k int) []byte {
 	switch block.Kind {
 	case storeio.ColumnBlockInts:
-		e.spell = strconv.AppendInt(e.spell[:0], block.Ints[k], 10)
+		e.spell = slices.Grow(e.spell[:0], 24)
+		n := putInt(e.spell[:24], block.Ints[k])
+		e.spell = e.spell[:n]
 	case storeio.ColumnBlockDict:
 		return block.Entries[block.Codes[k]]
 	case storeio.ColumnBlockDigits:
@@ -529,12 +616,17 @@ func (e *Encoder) blockSpelling(block *storeio.ColumnBlock, k int) []byte {
 
 func appendPadded(dst []byte, v int64, width int) []byte {
 	at := len(dst)
-	for range width {
-		dst = append(dst, '0')
+	dst = slices.Grow(dst, width)[:at+width]
+	to := dst[at:]
+	u := uint64(v)
+	for len(to) >= 2 {
+		pair := u % 100 * 2
+		u /= 100
+		to[len(to)-2], to[len(to)-1] = digitPairs[pair], digitPairs[pair+1]
+		to = to[:len(to)-2]
 	}
-	for i := at + width - 1; i >= at; i-- {
-		dst[i] = byte('0' + v%10)
-		v /= 10
+	if len(to) != 0 {
+		to[0] = byte('0' + u%10)
 	}
 	return dst
 }

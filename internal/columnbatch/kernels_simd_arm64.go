@@ -931,70 +931,10 @@ func analyzeInt64StatsDense(vals []int64) (minV, maxV, deltaMin, deltaMax int64,
 	return minV, maxV, deltaMin, deltaMax, runs
 }
 
-func unpackFORInt64BW8(dst []int64, packed []byte, baseU uint64) {
-	n := len(dst)
-	baseVec := archsimd.BroadcastUint64x2(baseU)
-	i := 0
-	for ; i+16 <= n; i += 16 {
-		b := archsimd.LoadUint8x16(packed[i : i+16])
-		wLo := b.ExtendLo8ToUint16()
-		wHi := b.HiToLo().ExtendLo8ToUint16()
-
-		u0 := wLo.ExtendLo4ToUint32()
-		u1 := wLo.HiToLo().ExtendLo4ToUint32()
-		u2 := wHi.ExtendLo4ToUint32()
-		u3 := wHi.HiToLo().ExtendLo4ToUint32()
-
-		u0.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(dst[i : i+2])
-		u0.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(dst[i+2 : i+4])
-		u1.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(dst[i+4 : i+6])
-		u1.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(dst[i+6 : i+8])
-		u2.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(dst[i+8 : i+10])
-		u2.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(dst[i+10 : i+12])
-		u3.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(dst[i+12 : i+14])
-		u3.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(dst[i+14 : i+16])
-	}
-	for ; i < n; i++ {
-		dst[i] = int64(baseU + uint64(packed[i]))
-	}
-}
-
-func unpackFORInt64BW16(dst []int64, packed []byte, baseU uint64) {
-	n := len(dst)
-	baseVec := archsimd.BroadcastUint64x2(baseU)
-	i := 0
-	for ; i+8 <= n; i += 8 {
-		w := archsimd.LoadUint8x16(packed[i*2 : i*2+16]).ReshapeToUint16s()
-		u0 := w.ExtendLo4ToUint32()
-		u1 := w.HiToLo().ExtendLo4ToUint32()
-
-		u0.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(dst[i : i+2])
-		u0.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(dst[i+2 : i+4])
-		u1.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(dst[i+4 : i+6])
-		u1.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(dst[i+6 : i+8])
-	}
-	for ; i < n; i++ {
-		dst[i] = int64(baseU + uint64(binary.LittleEndian.Uint16(packed[i*2:i*2+2])))
-	}
-}
-
-func unpackFORInt64BW32(dst []int64, packed []byte, baseU uint64) {
-	n := len(dst)
-	baseVec := archsimd.BroadcastUint64x2(baseU)
-	i := 0
-	for ; i+4 <= n; i += 4 {
-		u := archsimd.LoadUint8x16(packed[i*4 : i*4+16]).ReshapeToUint32s()
-		u.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(dst[i : i+2])
-		u.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(dst[i+2 : i+4])
-	}
-	for ; i < n; i++ {
-		dst[i] = int64(baseU + uint64(binary.LittleEndian.Uint32(packed[i*4:i*4+4])))
-	}
-}
-
-func unpackUint32BW4(dst []uint32, packed []byte) {
+func unpackFORInt64BW4(dst []int64, packed []byte, baseU uint64) {
 	n := len(dst)
 	mask0f := archsimd.BroadcastUint8x16(0x0f)
+	baseVec := archsimd.BroadcastUint64x2(baseU)
 	i := 0
 	for ; i+32 <= n; i += 32 {
 		b := archsimd.LoadUint8x16(packed[i>>1 : (i>>1)+16])
@@ -1008,14 +948,135 @@ func unpackUint32BW4(dst []uint32, packed []byte) {
 		w2 := pair1.ExtendLo8ToUint16()
 		w3 := pair1.HiToLo().ExtendLo8ToUint16()
 
-		w0.ExtendLo4ToUint32().Store(dst[i : i+4])
-		w0.HiToLo().ExtendLo4ToUint32().Store(dst[i+4 : i+8])
-		w1.ExtendLo4ToUint32().Store(dst[i+8 : i+12])
-		w1.HiToLo().ExtendLo4ToUint32().Store(dst[i+12 : i+16])
-		w2.ExtendLo4ToUint32().Store(dst[i+16 : i+20])
-		w2.HiToLo().ExtendLo4ToUint32().Store(dst[i+20 : i+24])
-		w3.ExtendLo4ToUint32().Store(dst[i+24 : i+28])
-		w3.HiToLo().ExtendLo4ToUint32().Store(dst[i+28 : i+32])
+		u0 := w0.ExtendLo4ToUint32()
+		u1 := w0.HiToLo().ExtendLo4ToUint32()
+		u2 := w1.ExtendLo4ToUint32()
+		u3 := w1.HiToLo().ExtendLo4ToUint32()
+		u4 := w2.ExtendLo4ToUint32()
+		u5 := w2.HiToLo().ExtendLo4ToUint32()
+		u6 := w3.ExtendLo4ToUint32()
+		u7 := w3.HiToLo().ExtendLo4ToUint32()
+
+		d := dst[i : i+32 : i+32]
+		u0.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(d[0:2])
+		u0.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(d[2:4])
+		u1.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(d[4:6])
+		u1.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(d[6:8])
+		u2.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(d[8:10])
+		u2.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(d[10:12])
+		u3.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(d[12:14])
+		u3.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(d[14:16])
+		u4.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(d[16:18])
+		u4.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(d[18:20])
+		u5.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(d[20:22])
+		u5.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(d[22:24])
+		u6.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(d[24:26])
+		u6.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(d[26:28])
+		u7.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(d[28:30])
+		u7.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().Store(d[30:32])
+	}
+	if i < n {
+		unpackFORInt64BW4Scalar(dst[i:], packed[i>>1:], baseU)
+	}
+}
+
+func unpackFORInt64BW10(dst []int64, packed []byte, baseU uint64) {
+	unpackFORInt64BW10Scalar(dst, packed, baseU)
+}
+
+func unpackFORInt64BW12(dst []int64, packed []byte, baseU uint64) {
+	unpackFORInt64BW12Scalar(dst, packed, baseU)
+}
+
+func unpackFORInt64BW8(dst []int64, packed []byte, baseU uint64) {
+	n := len(dst)
+	baseVec := archsimd.BroadcastUint64x2(baseU)
+	i := 0
+	for ; i+16 <= n; i += 16 {
+		b := archsimd.LoadUint8x16Array((*[16]uint8)(packed[i : i+16]))
+		wLo := b.ExtendLo8ToUint16()
+		wHi := b.HiToLo().ExtendLo8ToUint16()
+
+		u0 := wLo.ExtendLo4ToUint32()
+		u1 := wLo.HiToLo().ExtendLo4ToUint32()
+		u2 := wHi.ExtendLo4ToUint32()
+		u3 := wHi.HiToLo().ExtendLo4ToUint32()
+
+		d := (*[16]int64)(dst[i : i+16])
+		u0.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().StoreArray((*[2]int64)(d[0:2]))
+		u0.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().StoreArray((*[2]int64)(d[2:4]))
+		u1.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().StoreArray((*[2]int64)(d[4:6]))
+		u1.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().StoreArray((*[2]int64)(d[6:8]))
+		u2.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().StoreArray((*[2]int64)(d[8:10]))
+		u2.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().StoreArray((*[2]int64)(d[10:12]))
+		u3.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().StoreArray((*[2]int64)(d[12:14]))
+		u3.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().StoreArray((*[2]int64)(d[14:16]))
+	}
+	for ; i < n; i++ {
+		dst[i] = int64(baseU + uint64(packed[i]))
+	}
+}
+
+func unpackFORInt64BW16(dst []int64, packed []byte, baseU uint64) {
+	n := len(dst)
+	baseVec := archsimd.BroadcastUint64x2(baseU)
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		w := archsimd.LoadUint8x16Array((*[16]uint8)(packed[i*2 : i*2+16])).ReshapeToUint16s()
+		u0 := w.ExtendLo4ToUint32()
+		u1 := w.HiToLo().ExtendLo4ToUint32()
+
+		d := (*[8]int64)(dst[i : i+8])
+		u0.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().StoreArray((*[2]int64)(d[0:2]))
+		u0.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().StoreArray((*[2]int64)(d[2:4]))
+		u1.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().StoreArray((*[2]int64)(d[4:6]))
+		u1.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().StoreArray((*[2]int64)(d[6:8]))
+	}
+	for ; i < n; i++ {
+		dst[i] = int64(baseU + uint64(binary.LittleEndian.Uint16(packed[i*2:i*2+2])))
+	}
+}
+
+func unpackFORInt64BW32(dst []int64, packed []byte, baseU uint64) {
+	n := len(dst)
+	baseVec := archsimd.BroadcastUint64x2(baseU)
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		u := archsimd.LoadUint8x16Array((*[16]uint8)(packed[i*4 : i*4+16])).ReshapeToUint32s()
+		d := (*[4]int64)(dst[i : i+4])
+		u.ExtendLo2ToUint64().Add(baseVec).BitsToInt64().StoreArray((*[2]int64)(d[0:2]))
+		u.HiToLo().ExtendLo2ToUint64().Add(baseVec).BitsToInt64().StoreArray((*[2]int64)(d[2:4]))
+	}
+	for ; i < n; i++ {
+		dst[i] = int64(baseU + uint64(binary.LittleEndian.Uint32(packed[i*4:i*4+4])))
+	}
+}
+
+func unpackUint32BW4(dst []uint32, packed []byte) {
+	n := len(dst)
+	mask0f := archsimd.BroadcastUint8x16(0x0f)
+	i := 0
+	for ; i+32 <= n; i += 32 {
+		b := archsimd.LoadUint8x16Array((*[16]uint8)(packed[i>>1 : (i>>1)+16]))
+		loNib := b.And(mask0f)
+		hiNib := b.ShiftAllRight(4)
+		pair0 := loNib.InterleaveLo(hiNib)
+		pair1 := loNib.InterleaveHi(hiNib)
+
+		w0 := pair0.ExtendLo8ToUint16()
+		w1 := pair0.HiToLo().ExtendLo8ToUint16()
+		w2 := pair1.ExtendLo8ToUint16()
+		w3 := pair1.HiToLo().ExtendLo8ToUint16()
+
+		d := (*[32]uint32)(dst[i : i+32])
+		w0.ExtendLo4ToUint32().StoreArray((*[4]uint32)(d[0:4]))
+		w0.HiToLo().ExtendLo4ToUint32().StoreArray((*[4]uint32)(d[4:8]))
+		w1.ExtendLo4ToUint32().StoreArray((*[4]uint32)(d[8:12]))
+		w1.HiToLo().ExtendLo4ToUint32().StoreArray((*[4]uint32)(d[12:16]))
+		w2.ExtendLo4ToUint32().StoreArray((*[4]uint32)(d[16:20]))
+		w2.HiToLo().ExtendLo4ToUint32().StoreArray((*[4]uint32)(d[20:24]))
+		w3.ExtendLo4ToUint32().StoreArray((*[4]uint32)(d[24:28]))
+		w3.HiToLo().ExtendLo4ToUint32().StoreArray((*[4]uint32)(d[28:32]))
 	}
 	if i < n {
 		unpackUint32BW4Scalar(dst[i:], packed[i>>1:])
@@ -1026,14 +1087,15 @@ func unpackUint32BW8(dst []uint32, packed []byte) {
 	n := len(dst)
 	i := 0
 	for ; i+16 <= n; i += 16 {
-		b := archsimd.LoadUint8x16(packed[i : i+16])
+		b := archsimd.LoadUint8x16Array((*[16]uint8)(packed[i : i+16]))
 		wLo := b.ExtendLo8ToUint16()
 		wHi := b.HiToLo().ExtendLo8ToUint16()
 
-		wLo.ExtendLo4ToUint32().Store(dst[i : i+4])
-		wLo.HiToLo().ExtendLo4ToUint32().Store(dst[i+4 : i+8])
-		wHi.ExtendLo4ToUint32().Store(dst[i+8 : i+12])
-		wHi.HiToLo().ExtendLo4ToUint32().Store(dst[i+12 : i+16])
+		d := (*[16]uint32)(dst[i : i+16])
+		wLo.ExtendLo4ToUint32().StoreArray((*[4]uint32)(d[0:4]))
+		wLo.HiToLo().ExtendLo4ToUint32().StoreArray((*[4]uint32)(d[4:8]))
+		wHi.ExtendLo4ToUint32().StoreArray((*[4]uint32)(d[8:12]))
+		wHi.HiToLo().ExtendLo4ToUint32().StoreArray((*[4]uint32)(d[12:16]))
 	}
 	for ; i < n; i++ {
 		dst[i] = uint32(packed[i])
@@ -1044,9 +1106,10 @@ func unpackUint32BW16(dst []uint32, packed []byte) {
 	n := len(dst)
 	i := 0
 	for ; i+8 <= n; i += 8 {
-		w := archsimd.LoadUint8x16(packed[i*2 : i*2+16]).ReshapeToUint16s()
-		w.ExtendLo4ToUint32().Store(dst[i : i+4])
-		w.HiToLo().ExtendLo4ToUint32().Store(dst[i+4 : i+8])
+		w := archsimd.LoadUint8x16Array((*[16]uint8)(packed[i*2 : i*2+16])).ReshapeToUint16s()
+		d := (*[8]uint32)(dst[i : i+8])
+		w.ExtendLo4ToUint32().StoreArray((*[4]uint32)(d[0:4]))
+		w.HiToLo().ExtendLo4ToUint32().StoreArray((*[4]uint32)(d[4:8]))
 	}
 	for ; i < n; i++ {
 		dst[i] = uint32(binary.LittleEndian.Uint16(packed[i*2 : i*2+2]))

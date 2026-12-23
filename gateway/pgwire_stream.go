@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"slices"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -201,15 +202,21 @@ type distributedRowStream struct {
 	snap      *Snapshot
 	scan      shardScan   // the only input, or the first of a join
 	joined    []shardScan // the other inputs of a join
+	colInit   bool
+	colOK     bool
+	colCols   []string
 	*streamBuffers
 	oversize bool
 }
 
 // Only recycle ordinary pages. Large documents can leave a large tape and
 // source arena attached to a Segment even after Reset.
+// streamBuffers retains reusable buffers for one streamed SELECT.
 type streamBuffers struct {
-	driver query.PageDriver
-	exec   query.Exec
+	driver  query.PageDriver
+	exec    query.Exec
+	colPage distributedtxn.ColumnPage
+	colPld  columnPagePayload
 }
 
 var streamBufferPool = sync.Pool{New: func() any { return new(streamBuffers) }}
@@ -308,8 +315,104 @@ func (s *distributedRowStream) next() (query.Cursor, bool, error) {
 // repeat its round trips.
 func (s *distributedRowStream) Rewind(int) bool { return false }
 
+// streamLiveColumns collects the plain top-level column names read from input
+// by a single-table SELECT. It returns ok=false on SELECT *, nested paths,
+// IS MISSING, subqueries, or any shape that needs raw documents.
+func streamLiveColumns(tree *sqlast.SelectStmt, input int) ([]string, bool) {
+	return streamLiveColumnsInto(nil, tree, input)
+}
+
+func streamLiveColumnsInto(dst []string, tree *sqlast.SelectStmt, input int) ([]string, bool) {
+	if tree == nil || tree.Set != nil || tree.With != nil ||
+		len(tree.From) != 1 || tree.From[0].Kind != sqlast.RelationTable || tree.From[0].Query != nil {
+		return dst[:0], false
+	}
+	cols := dst[:0]
+	var seen map[string]struct{}
+	addPath := func(p *sqlast.PathExpr) bool {
+		if p == nil {
+			return true
+		}
+		if p.Source != input || p.MergedUsing != 0 || len(p.Segments) != 1 || p.Segments[0].IsIndex {
+			return false
+		}
+		name := p.Segments[0].Key
+		if name == "" {
+			return false
+		}
+		if seen != nil {
+			if _, ok := seen[name]; !ok {
+				seen[name] = struct{}{}
+				cols = append(cols, name)
+			}
+			return true
+		}
+		if !slices.Contains(cols, name) {
+			if len(cols) >= 32 {
+				seen = make(map[string]struct{}, len(cols)+8)
+				for _, existing := range cols {
+					seen[existing] = struct{}{}
+				}
+				seen[name] = struct{}{}
+			}
+			cols = append(cols, name)
+		}
+		return true
+	}
+	var walkExpr func(e *sqlast.Expr) bool
+	walkExpr = func(e *sqlast.Expr) bool {
+		if e == nil {
+			return true
+		}
+		if e.Kind == sqlast.ExprIsMissing || e.Subquery != nil || e.ScalarLeft != nil || e.ScalarRight != nil {
+			return false
+		}
+		if !addPath(e.Path) || !addPath(e.RightPath) {
+			return false
+		}
+		for _, k := range e.Kids {
+			if !walkExpr(k) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := range tree.Columns {
+		c := &tree.Columns[i]
+		if c.Scalar != nil || c.Window != nil {
+			return nil, false
+		}
+		if c.Path == nil {
+			if c.Agg == sqlast.AggCount {
+				continue
+			}
+			return nil, false
+		}
+		if !addPath(c.Path) {
+			return nil, false
+		}
+	}
+	if !walkExpr(tree.Where) || !walkExpr(tree.Having) {
+		return nil, false
+	}
+	for _, p := range tree.GroupBy {
+		if !addPath(p) {
+			return nil, false
+		}
+	}
+	for i := range tree.OrderBy {
+		o := &tree.OrderBy[i]
+		if o.Scalar != nil || (o.Output == 0 && !addPath(o.Path)) {
+			return nil, false
+		}
+	}
+	return cols, len(cols) > 0
+}
+
 // ReadPage reads up to rows keys of the next shard that has any, and their
-// visible documents.
+// visible documents. On eligible single-table scans backed by a
+// ParticipantColumnPager, it fetches only live columns in a single round trip
+// and falls back to ReadBatchInto only for conflicted/historical rows.
 func (s *distributedRowStream) ReadPage(input, rows int, sink *query.PageSink) (bool, error) {
 	scan := &s.scan
 	if s.stmt.tree.Set == nil && input > 0 {
@@ -323,11 +426,62 @@ func (s *distributedRowStream) ReadPage(input, rows int, sink *query.PageSink) (
 			return false, err
 		}
 	}
+	if !s.colInit && input == 0 {
+		s.colInit = true
+		if s.dtx.txn.SupportsColumnPages() {
+			s.colCols, s.colOK = streamLiveColumnsInto(s.colCols, s.stmt.tree, 0)
+		}
+	}
 	for len(scan.shards) > 0 && sink.Rows() == 0 {
 		if err := s.ctx.Err(); err != nil {
 			return false, err
 		}
 		group := scan.shards[0].groupID
+		if input == 0 && s.colOK {
+			s.colPage.Payload = &s.colPld
+			handled, done, err := s.dtx.txn.ScanColumnPage(s.ctx, group, scan.prefix, s.colCols, &scan.cursor, rows, &s.colPage, s.scratch)
+			if err != nil {
+				return false, wrapDistributedTxError(err)
+			}
+			if handled {
+				var fbVals [][]byte
+				var fbFound []bool
+				if len(s.colPage.FallbackKeys) > 0 {
+					fbVals, fbFound, err = s.dtx.txn.ReadBatchInto(s.ctx, group, s.colPage.FallbackKeys, s.scratch)
+					if err != nil {
+						return false, wrapDistributedTxError(err)
+					}
+				}
+				fbAt := 0
+				for i := range s.colPage.RowCount {
+					if s.colPage.Skip[i] {
+						continue
+					}
+					var doc []byte
+					if s.colPage.NeedsRead[i] {
+						found := fbFound[fbAt]
+						val := fbVals[fbAt]
+						fbAt++
+						if !found || len(s.colPage.Keys[i]) <= len(scan.prefix) {
+							continue
+						}
+						doc = val
+					} else {
+						doc = appendColumnRowJSON(s.colPld.docBuf[:0], &s.colPld, i)
+						s.colPld.docBuf = doc
+					}
+					if err := sink.Append(doc); err != nil {
+						return false, err
+					}
+				}
+				s.oversize = s.oversize || sink.Bytes() > streamRetainPageBytes
+				if done {
+					scan.shards = scan.shards[1:]
+					scan.cursor.Reset()
+				}
+				continue
+			}
+		}
 		keys, done, err := s.dtx.txn.ScanPrefixPage(s.ctx, group, scan.prefix, &scan.cursor, rows, s.scratch)
 		if err != nil {
 			return false, wrapDistributedTxError(err)
@@ -370,9 +524,15 @@ func (s *distributedRowStream) Close() error {
 	if reuse {
 		s.exec.ClearBorrowedViews()
 		s.exec.Options = query.ExecOptions{}
+		s.colPage.Reset()
+		s.colPld.rows = nil
 	} else if s.oversize {
+		s.colPage.Release()
+		s.colPld = columnPagePayload{}
 		s.exec.Release()
 	} else {
+		s.colPage.Reset()
+		s.colPld.rows = nil
 		s.exec.ResetReadForReuse(64 << 10)
 		streamBufferPool.Put(s.streamBuffers)
 	}
@@ -386,7 +546,8 @@ func (s *distributedRowStream) Close() error {
 	}
 	p.session.endStatement()
 	if reuse {
-		*s = distributedRowStream{stmt: p, scan: s.scan, joined: s.joined, streamBuffers: s.streamBuffers}
+		clear(s.colCols)
+		*s = distributedRowStream{stmt: p, scan: s.scan, joined: s.joined, colCols: s.colCols[:0], streamBuffers: s.streamBuffers}
 		p.session.idleStream = s
 	} else {
 		s.streamBuffers = nil

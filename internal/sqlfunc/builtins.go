@@ -136,7 +136,28 @@ const (
 )
 
 func parseCastTarget(typeName string) (castTarget, error) {
-	t := strings.ToLower(strings.TrimSpace(typeName))
+	// Zero-alloc fast path for common scalar types (case-insensitive ASCII).
+	trimmed := strings.TrimSpace(typeName)
+	switch {
+	case strings.EqualFold(trimmed, "text"), strings.EqualFold(trimmed, "varchar"), strings.EqualFold(trimmed, "char"),
+		strings.EqualFold(trimmed, "character"), strings.EqualFold(trimmed, "bpchar"), strings.EqualFold(trimmed, "name"),
+		strings.EqualFold(trimmed, "citext"), strings.EqualFold(trimmed, "regdictionary"),
+		strings.EqualFold(trimmed, "json"), strings.EqualFold(trimmed, "jsonb"):
+		return castText, nil
+	case strings.EqualFold(trimmed, "int"), strings.EqualFold(trimmed, "int4"), strings.EqualFold(trimmed, "integer"),
+		strings.EqualFold(trimmed, "int2"), strings.EqualFold(trimmed, "smallint"):
+		return castInt, nil
+	case strings.EqualFold(trimmed, "bigint"), strings.EqualFold(trimmed, "int8"):
+		return castBigInt, nil
+	case strings.EqualFold(trimmed, "float8"), strings.EqualFold(trimmed, "float"), strings.EqualFold(trimmed, "float4"),
+		strings.EqualFold(trimmed, "real"), strings.EqualFold(trimmed, "numeric"), strings.EqualFold(trimmed, "decimal"):
+		return castFloat8, nil
+	case strings.EqualFold(trimmed, "boolean"), strings.EqualFold(trimmed, "bool"):
+		return castBool, nil
+	case strings.EqualFold(trimmed, "bytea"):
+		return castBytes, nil
+	}
+	t := strings.ToLower(trimmed)
 	// Strip length/precision modifier e.g. varchar(255), numeric(10,2).
 	if idx := strings.IndexByte(t, '('); idx >= 0 {
 		suffix := ""
@@ -1326,21 +1347,15 @@ func bytesContainsRune(b []byte, target rune) bool {
 }
 
 func runeCountFast(src []byte) int {
-	for i := 0; i < len(src); i++ {
-		if src[i] >= utf8.RuneSelf {
-			return i + utf8.RuneCount(src[i:])
-		}
+	pos := findNonASCII(src)
+	if pos < 0 {
+		return len(src)
 	}
-	return len(src)
+	return pos + utf8.RuneCount(src[pos:])
 }
 
 func isASCII(src []byte) bool {
-	for i := 0; i < len(src); i++ {
-		if src[i] >= utf8.RuneSelf {
-			return false
-		}
-	}
-	return true
+	return findNonASCII(src) < 0
 }
 
 func appendReplaceBytes(dst, src, oldB, newB []byte) ([]byte, error) {

@@ -36,6 +36,32 @@ func Integer(text string, bits int, check func() error) (int64, error) {
 	if len(s) == 0 || s[0] == '_' || s[len(s)-1] == '_' {
 		return 0, ErrIntegerSyntax
 	}
+	// Fast path: short unseparated decimal values cannot overflow or hit the
+	// 4096-byte cancellation checkpoint.
+	if base == 10 && ((bits == 64 && len(s) <= 18) || (bits == 32 && len(s) <= 9) || (bits == 16 && len(s) <= 4)) {
+		if check != nil {
+			if err := check(); err != nil {
+				return 0, err
+			}
+		}
+		var mag uint64
+		fastOK := true
+		for i := 0; i < len(s); i++ {
+			d := s[i] - '0'
+			if d > 9 {
+				fastOK = false
+				break
+			}
+			mag = mag*10 + uint64(d)
+		}
+		if fastOK {
+			n := int64(mag)
+			if neg {
+				return -n, nil
+			}
+			return n, nil
+		}
+	}
 	maximum := uint64(1) << (bits - 1)
 	if !neg {
 		maximum--
@@ -49,19 +75,10 @@ func Integer(text string, bits int, check func() error) (int64, error) {
 			}
 		}
 		c := s[i]
-		var d uint64
-		switch {
-		case c >= '0' && c <= '9':
-			d = uint64(c - '0')
-		case c >= 'a' && c <= 'f':
-			d = uint64(c-'a') + 10
-		case c >= 'A' && c <= 'F':
-			d = uint64(c-'A') + 10
-		case c == '_' && i > 0 && s[i-1] != '_':
+		if c == '_' && i > 0 && s[i-1] != '_' {
 			continue
-		default:
-			return 0, ErrIntegerSyntax
 		}
+		d := uint64(hexValue[c] - 1)
 		if d >= base {
 			return 0, ErrIntegerSyntax
 		}

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"slices"
 	"strings"
 )
 
@@ -380,11 +379,14 @@ func (m *MemoryParticipantStore) ScanKeyPageInto(ctx context.Context, groupID ui
 
 // searchScanIndex returns the position of the first entry after id.
 func searchScanIndex(index []scanEntry, id uint64) int {
-	i, _ := slices.BinarySearchFunc(index, id, func(e scanEntry, id uint64) int {
-		if e.id <= id {
-			return -1
+	lo, hi := 0, len(index)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if index[mid].id <= id {
+			lo = mid + 1
+		} else {
+			hi = mid
 		}
-		return 1
-	})
-	return i
+	}
+	return lo
 }

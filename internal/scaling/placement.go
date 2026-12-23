@@ -304,10 +304,16 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 			Code: BlockerNoTarget, Detail: "no current-generation storage node is eligible for this scaling mode",
 		})
 	}
-	freshScaleOutTargets := make(map[int]bool, len(targets))
+	var budgetStack [16]placementNodeBudget
+	var budgets []placementNodeBudget
+	if len(nodes) <= len(budgetStack) {
+		budgets = budgetStack[:len(nodes)]
+	} else {
+		budgets = make([]placementNodeBudget, len(nodes))
+	}
 	if input.Request.Kind == gateway.ScalingScaleOut {
 		for _, target := range targets {
-			freshScaleOutTargets[target] = residents[nodes[target].NodeID] == 0 &&
+			budgets[target].freshScaleOut = residents[nodes[target].NodeID] == 0 &&
 				zeroCapacityVector(nodes[target].Used) && nodes[target].ActiveReceives == 0 &&
 				nodes[target].MigrationUsed == 0
 		}
@@ -328,14 +334,9 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 	})
 
 	state := placementState{
-		reserved:       make(map[int]autosplit.CapacityVector, len(nodes)),
-		released:       make(map[int]autosplit.CapacityVector, len(nodes)),
-		migration:      make(map[int]uint64, len(nodes)),
-		sourceMoves:    make(map[int]uint32, len(nodes)),
-		targetMoves:    make(map[int]uint32, len(nodes)),
-		groups:         make(map[raftmember.GroupKey]struct{}, len(input.InFlight)),
-		groupTargets:   make(map[groupNodeKey]struct{}, len(input.InFlight)),
-		invalidTargets: make(map[int]PlacementBlocker, len(input.InFlight)),
+		budgets:      budgets,
+		groups:       make(map[raftmember.GroupKey]struct{}, len(input.InFlight)),
+		groupTargets: make(map[groupNodeKey]struct{}, len(input.InFlight)),
 	}
 	activeIntents := make([]gateway.GroupEnrollmentIntent, 0, len(intents))
 	for _, intent := range intents {
@@ -364,7 +365,7 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 		// receive there; it does not cancel the enrollment's source work.
 		sourceIndex, sourceFound := nodeByIdentity[nodeIdentity{node: intent.Source.Node, incarnation: intent.Source.NodeIncarnation}]
 		if sourceFound {
-			state.sourceMoves[sourceIndex]++
+			state.budgets[sourceIndex].sourceMoves++
 		}
 		targetIndex, ok := nodeByIdentity[nodeIdentity{node: intent.Target.Node, incarnation: intent.Target.NodeIncarnation}]
 		if !ok {
@@ -383,10 +384,14 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 		targetNode := nodes[targetIndex]
 		// A reserved copy has already consumed the one-copy empty-node
 		// bootstrap exception, including before physical receive counters rise.
-		freshScaleOutTargets[targetIndex] = false
+		state.budgets[targetIndex].freshScaleOut = false
 		invalidateTarget := func(blocker PlacementBlocker) {
 			addBlocker(&plan, blocker)
+			if state.invalidTargets == nil {
+				state.invalidTargets = make([]PlacementBlocker, len(nodes))
+			}
 			state.invalidTargets[targetIndex] = blocker
+			state.budgets[targetIndex].invalidTarget = true
 		}
 		if targetNode.CatalogGeneration != generation || !inFlightMatchesSnapshot(intent, snapshot) {
 			invalidateTarget(PlacementBlocker{
@@ -438,7 +443,7 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 			})
 			continue
 		}
-		state.targetMoves[targetIndex]++
+		state.budgets[targetIndex].targetMoves++
 		state.groupTargets[groupNodeKey{group: intent.Group, node: targetIndex}] = struct{}{}
 		if ok, reason := reserveInFlight(&state, targetIndex, targetNode, demand, migrationBytes); !ok {
 			invalidateTarget(PlacementBlocker{
@@ -497,7 +502,7 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 			}
 		}
 		selected, blocker, settled := chooseTarget(
-			candidate, targets, nodes, freshScaleOutTargets, &state, input.Request, policy,
+			candidate, targets, nodes, &state, input.Request, policy,
 		)
 		if blocker.Code != "" {
 			if blocker.Code != BlockerNoImprovement && settled.Code != "" &&
@@ -557,7 +562,7 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 			// Empty-node bootstrap is a one-copy admission exception. Once a
 			// measured replica is reserved, subsequent copies in this wave use
 			// the same improving objective as an activated target.
-			freshScaleOutTargets[selected] = false
+			state.budgets[selected].freshScaleOut = false
 		}
 		state.groups[candidate.route.Group] = struct{}{}
 		state.groupTargets[groupNodeKey{group: candidate.route.Group, node: selected}] = struct{}{}
@@ -617,17 +622,23 @@ type placementCandidate struct {
 	initialRelief   uint64
 }
 
+type placementNodeBudget struct {
+	reserved      autosplit.CapacityVector
+	released      autosplit.CapacityVector
+	migration     uint64
+	sourceMoves   uint32
+	targetMoves   uint32
+	freshScaleOut bool
+	invalidTarget bool
+}
+
 type placementState struct {
-	reserved         map[int]autosplit.CapacityVector
-	released         map[int]autosplit.CapacityVector
-	migration        map[int]uint64
+	budgets          []placementNodeBudget
 	totalMigration   uint64
 	plannedMigration uint64
-	sourceMoves      map[int]uint32
-	targetMoves      map[int]uint32
 	groups           map[raftmember.GroupKey]struct{}
 	groupTargets     map[groupNodeKey]struct{}
-	invalidTargets   map[int]PlacementBlocker
+	invalidTargets   []PlacementBlocker
 }
 
 type groupNodeKey struct {
@@ -1113,7 +1124,6 @@ func chooseTarget(
 	candidate *placementCandidate,
 	targets []int,
 	nodes []gateway.NodeRecord,
-	freshScaleOutTargets map[int]bool,
 	state *placementState,
 	request gateway.ScalingIntentRequest,
 	policy PlacementPolicy,
@@ -1156,7 +1166,7 @@ func chooseTarget(
 	if !sourceOK {
 		return -1, PlacementBlocker{Code: BlockerSourceCapacity, Detail: "measured source demand exceeds the source's resident usage"}, PlacementBlocker{}
 	}
-	if policy.MaxMovesPerSource != 0 && state.sourceMoves[sourceNode] >= uint32(policy.MaxMovesPerSource) {
+	if policy.MaxMovesPerSource != 0 && state.budgets[sourceNode].sourceMoves >= uint32(policy.MaxMovesPerSource) {
 		return -1, PlacementBlocker{
 			Code: BlockerConcurrency, Detail: "source move concurrency limit reached",
 			Node: nodes[sourceNode].NodeID, Revision: nodes[sourceNode].Revision,
@@ -1168,7 +1178,8 @@ func chooseTarget(
 		if target == sourceNode {
 			continue
 		}
-		if blocker, invalid := state.invalidTargets[target]; invalid {
+		if state.budgets[target].invalidTarget {
+			blocker := state.invalidTargets[target]
 			noteRefusal(target)
 			if firstBlocker.Code == "" {
 				firstBlocker = blocker
@@ -1183,14 +1194,14 @@ func chooseTarget(
 			}
 			continue
 		}
-		if policy.MaxMovesPerTarget != 0 && state.targetMoves[target] >= uint32(policy.MaxMovesPerTarget) {
+		if policy.MaxMovesPerTarget != 0 && state.budgets[target].targetMoves >= uint32(policy.MaxMovesPerTarget) {
 			noteRefusal(target)
 			if firstBlocker.Code == "" {
 				firstBlocker = PlacementBlocker{Code: BlockerConcurrency, Detail: "target move concurrency limit reached", Node: node.NodeID, Revision: node.Revision, TargetNode: node.NodeID}
 			}
 			continue
 		}
-		if node.ActiveReceives > node.MaxReceives || uint64(node.ActiveReceives)+uint64(state.targetMoves[target]) >= uint64(node.MaxReceives) {
+		if node.ActiveReceives > node.MaxReceives || uint64(node.ActiveReceives)+uint64(state.budgets[target].targetMoves) >= uint64(node.MaxReceives) {
 			noteRefusal(target)
 			if firstBlocker.Code == "" {
 				firstBlocker = PlacementBlocker{Code: BlockerConcurrency, Detail: "target receive slots are exhausted", Node: node.NodeID, Revision: node.Revision, TargetNode: node.NodeID}
@@ -1236,7 +1247,7 @@ func chooseTarget(
 		}
 		objective := max(sourceAfter, targetPressure)
 		before := max(sourceCurrent, pressureWithReservation(*node, target, state))
-		freshScaleOut := request.Kind == gateway.ScalingScaleOut && freshScaleOutTargets[target]
+		freshScaleOut := request.Kind == gateway.ScalingScaleOut && state.budgets[target].freshScaleOut
 		if !candidate.stuck && (request.Kind == gateway.ScalingRebalance || request.Kind == gateway.ScalingScaleOut && !freshScaleOut) {
 			threshold := max(request.HysteresisPPM, policy.MinImprovementPPM)
 			if !strictImprovement(before, objective, threshold) {
@@ -1260,8 +1271,8 @@ func chooseTarget(
 		}
 		if best < 0 || objective < bestObjective || objective == bestObjective &&
 			(targetPressure < bestPressure || targetPressure == bestPressure &&
-				(state.targetMoves[target] < bestReceives || state.targetMoves[target] == bestReceives && bytes.Compare(node.NodeID[:], nodes[best].NodeID[:]) < 0)) {
-			best, bestObjective, bestPressure, bestReceives = target, objective, targetPressure, state.targetMoves[target]
+				(state.budgets[target].targetMoves < bestReceives || state.budgets[target].targetMoves == bestReceives && bytes.Compare(node.NodeID[:], nodes[best].NodeID[:]) < 0)) {
+			best, bestObjective, bestPressure, bestReceives = target, objective, targetPressure, state.budgets[target].targetMoves
 		}
 		_ = projected
 	}
@@ -1316,7 +1327,7 @@ func projectedTarget(candidate placementCandidate, node gateway.NodeRecord, inde
 		}
 	}
 	migration := node.MigrationUsed
-	reservation := state.migration[index]
+	reservation := state.budgets[index].migration
 	if migration > math.MaxUint64-reservation {
 		return autosplit.CapacityVector{}, 0, false, BlockerOverflow
 	}
@@ -1333,8 +1344,8 @@ func projectedTarget(candidate placementCandidate, node gateway.NodeRecord, inde
 
 func projectedBase(node gateway.NodeRecord, index int, state *placementState, creditRelease bool) (autosplit.CapacityVector, bool) {
 	base := node.Used
-	released := state.released[index]
-	reserved := state.reserved[index]
+	released := state.budgets[index].released
+	reserved := state.budgets[index].reserved
 	for resource := range autosplit.ResourceCount {
 		if creditRelease {
 			if released[resource] > base[resource] {
@@ -1402,7 +1413,7 @@ func targetDomainAvailable(route gateway.ReplicatedRoute, ordinal uint8, target 
 }
 
 func reserveInFlight(state *placementState, target int, node gateway.NodeRecord, demand autosplit.CapacityVector, migrationBytes uint64) (bool, string) {
-	reserved := state.reserved[target]
+	reserved := state.budgets[target].reserved
 	for resource := range autosplit.ResourceCount {
 		if demand[resource] > math.MaxUint64-reserved[resource] {
 			return false, BlockerOverflow
@@ -1418,15 +1429,15 @@ func reserveInFlight(state *placementState, target int, node gateway.NodeRecord,
 		}
 		reserved[resource] += demand[resource]
 	}
-	if migrationBytes > math.MaxUint64-state.migration[target] ||
+	if migrationBytes > math.MaxUint64-state.budgets[target].migration ||
 		migrationBytes > math.MaxUint64-state.totalMigration {
 		return false, BlockerOverflow
 	}
 	migration := node.MigrationUsed
-	if migration > math.MaxUint64-state.migration[target] {
+	if migration > math.MaxUint64-state.budgets[target].migration {
 		return false, BlockerOverflow
 	}
-	migration += state.migration[target]
+	migration += state.budgets[target].migration
 	if migrationBytes > math.MaxUint64-migration {
 		return false, BlockerOverflow
 	}
@@ -1435,14 +1446,14 @@ func reserveInFlight(state *placementState, target int, node gateway.NodeRecord,
 		node.MigrationCapacity != 0 && migration > node.MigrationCapacity {
 		return false, BlockerMigrationCapacity
 	}
-	state.reserved[target] = reserved
-	state.migration[target] += migrationBytes
+	state.budgets[target].reserved = reserved
+	state.budgets[target].migration += migrationBytes
 	state.totalMigration += migrationBytes
 	return true, ""
 }
 
 func reserveMove(state *placementState, source, target int, sourceNode gateway.NodeRecord, move ReplicaMove) {
-	released := state.released[source]
+	released := state.budgets[source].released
 	for resource := range autosplit.ResourceCount {
 		release := move.Demand[resource]
 		base := sourceNode.Used[resource]
@@ -1459,17 +1470,17 @@ func reserveMove(state *placementState, source, target int, sourceNode gateway.N
 		}
 		released[resource] = released[resource] + release
 	}
-	state.released[source] = released
-	reserved := state.reserved[target]
+	state.budgets[source].released = released
+	reserved := state.budgets[target].reserved
 	for resource := range autosplit.ResourceCount {
 		reserved[resource] = reserved[resource] + move.Demand[resource]
 	}
-	state.reserved[target] = reserved
-	state.migration[target] += move.MigrationBytes
+	state.budgets[target].reserved = reserved
+	state.budgets[target].migration += move.MigrationBytes
 	state.totalMigration += move.MigrationBytes
 	state.plannedMigration += move.MigrationBytes
-	state.sourceMoves[source]++
-	state.targetMoves[target]++
+	state.budgets[source].sourceMoves++
+	state.budgets[target].targetMoves++
 }
 
 func makeReplicaMove(candidate placementCandidate, source, target gateway.NodeRecord, generation uint64) ReplicaMove {

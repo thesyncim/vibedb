@@ -61,7 +61,7 @@ func AppendJSONInt64Delta(dst []byte, column string, delta int64) ([]byte, error
 // immutable and live. No allocation occurs on either success or failure.
 func OpenJSONInt64Delta(value []byte) (column []byte, delta int64, ok bool) {
 	if len(value) < jsonInt64DeltaHeaderBytes || len(value) > MaxMutationValueBytes ||
-		!bytes.Equal(value[:4], []byte(JSONInt64DeltaMagic)) ||
+		string(value[:4]) != JSONInt64DeltaMagic ||
 		binary.LittleEndian.Uint16(value[6:8]) != 0 {
 		return nil, 0, false
 	}
@@ -123,7 +123,7 @@ type JSONInt64DeltaIterator struct {
 // OpenJSONInt64Deltas validates and opens one borrowed JID2 descriptor.
 func OpenJSONInt64Deltas(value []byte) (JSONInt64DeltaIterator, bool) {
 	if len(value) < jsonInt64DeltasHeaderBytes || len(value) > MaxMutationValueBytes ||
-		!bytes.Equal(value[:4], []byte(JSONInt64DeltasMagic)) ||
+		string(value[:4]) != JSONInt64DeltasMagic ||
 		binary.LittleEndian.Uint16(value[6:8]) != 0 {
 		return JSONInt64DeltaIterator{}, false
 	}
@@ -244,7 +244,7 @@ type JSONColumnPatchIterator struct {
 // OpenJSONColumnPatch validates and opens one borrowed JCP1 descriptor.
 func OpenJSONColumnPatch(value []byte) (JSONColumnPatchIterator, bool) {
 	if len(value) < jsonColumnPatchHeaderBytes || len(value) > MaxMutationValueBytes ||
-		!bytes.Equal(value[:4], []byte(JSONColumnPatchMagic)) ||
+		string(value[:4]) != JSONColumnPatchMagic ||
 		binary.LittleEndian.Uint16(value[6:8]) != 0 {
 		return JSONColumnPatchIterator{}, false
 	}
@@ -303,6 +303,70 @@ func (iterator JSONColumnPatchIterator) Remaining() int {
 	return iterator.remaining
 }
 
+func hashColumnBytes(b []byte) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= prime64
+	}
+	return h
+}
+
+type seenColumnSlot struct {
+	off  uint32
+	len  uint32
+	hash uint64
+}
+
+func checkUniqueColumns(count int, value []byte, next func() (colStart, colLen int, ok bool)) bool {
+	if count <= 16 {
+		var seen [16]struct{ start, len int }
+		for i := range count {
+			start, length, ok := next()
+			if !ok {
+				return false
+			}
+			col := value[start : start+length]
+			for j := range i {
+				if seen[j].len == length && bytes.Equal(value[seen[j].start:seen[j].start+seen[j].len], col) {
+					return false
+				}
+			}
+			seen[i] = struct{ start, len int }{start, length}
+		}
+		return true
+	}
+	size := 64
+	for size < count*2 {
+		size <<= 1
+	}
+	slots := make([]seenColumnSlot, size)
+	mask := uint64(size - 1)
+	for range count {
+		start, length, ok := next()
+		if !ok {
+			return false
+		}
+		col := value[start : start+length]
+		h := hashColumnBytes(col)
+		for pos := h & mask; ; pos = (pos + 1) & mask {
+			s := slots[pos]
+			if s.len == 0 {
+				slots[pos] = seenColumnSlot{off: uint32(start), len: uint32(length), hash: h}
+				break
+			}
+			if s.hash == h && int(s.len) == length && bytes.Equal(value[s.off:s.off+s.len], col) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // ValidJSONInt64Delta accepts JID1, JID2, or JCP1 apply-time JSON patch
 // descriptors. It rejects duplicate column names so command evaluation never
 // depends on descriptor order.
@@ -311,55 +375,32 @@ func ValidJSONInt64Delta(value []byte) bool {
 		return true
 	}
 	if patchIter, ok := OpenJSONColumnPatch(value); ok {
-		count := patchIter.Remaining()
-		for index := 0; index < count; index++ {
-			outer := patchIter
-			var column []byte
-			for skip := 0; skip <= index; skip++ {
-				var next bool
-				column, _, next = outer.Next()
-				if !next {
-					return false
-				}
+		return checkUniqueColumns(patchIter.Remaining(), value, func() (int, int, bool) {
+			if !patchIter.valid || patchIter.remaining == 0 {
+				return 0, 0, false
 			}
-			inner := patchIter
-			for prior := 0; prior < index; prior++ {
-				priorColumn, _, next := inner.Next()
-				if !next {
-					return false
-				}
-				if bytes.Equal(priorColumn, column) {
-					return false
-				}
-			}
-		}
-		return true
+			off := patchIter.offset
+			colLen := int(binary.LittleEndian.Uint16(value[off : off+2]))
+			valLen := int(binary.LittleEndian.Uint32(value[off+2 : off+6]))
+			colStart := off + jsonColumnPatchFieldBytes
+			patchIter.offset = colStart + colLen + valLen
+			patchIter.remaining--
+			return colStart, colLen, true
+		})
 	}
 	iterator, ok := OpenJSONInt64Deltas(value)
 	if !ok {
 		return false
 	}
-	count := iterator.Remaining()
-	for index := 0; index < count; index++ {
-		outer := iterator
-		var column []byte
-		for skip := 0; skip <= index; skip++ {
-			var next bool
-			column, _, next = outer.Next()
-			if !next {
-				return false
-			}
+	return checkUniqueColumns(iterator.Remaining(), value, func() (int, int, bool) {
+		if !iterator.valid || iterator.remaining == 0 {
+			return 0, 0, false
 		}
-		inner := iterator
-		for prior := 0; prior < index; prior++ {
-			priorColumn, _, next := inner.Next()
-			if !next {
-				return false
-			}
-			if bytes.Equal(priorColumn, column) {
-				return false
-			}
-		}
-	}
-	return true
+		off := iterator.offset
+		colLen := int(binary.LittleEndian.Uint16(value[off : off+2]))
+		colStart := off + jsonInt64DeltaFieldBytes
+		iterator.offset = colStart + colLen
+		iterator.remaining--
+		return colStart, colLen, true
+	})
 }

@@ -56,7 +56,7 @@ func (*recursiveGraphStepPhysicalTerm) RunRecursiveCTETerm(
 		if err := cancellationCheckpoint(exec.Options.Cancel, edge); err != nil {
 			return err
 		}
-		from := cellFromScalar(base.columns[0][edge])
+		from := cellFromScalar(base.scalarAt(0, edge))
 		for delta := 0; delta < input.Delta.Rows(); delta++ {
 			if compareScalar(
 				recursiveCTEScalarFromCell(from),
@@ -77,7 +77,7 @@ func (*recursiveGraphStepPhysicalTerm) RunRecursiveCTETerm(
 		if err := cancellationCheckpoint(exec.Options.Cancel, edge); err != nil {
 			return err
 		}
-		from := cellFromScalar(base.columns[0][edge])
+		from := cellFromScalar(base.scalarAt(0, edge))
 		matched := false
 		for delta := 0; delta < input.Delta.Rows(); delta++ {
 			if compareScalar(
@@ -91,7 +91,7 @@ func (*recursiveGraphStepPhysicalTerm) RunRecursiveCTETerm(
 		if !matched {
 			continue
 		}
-		to := cellFromScalar(base.columns[1][edge])
+		to := cellFromScalar(base.scalarAt(1, edge))
 		if err := exec.Result.admitResultCell(to); err != nil {
 			return err
 		}

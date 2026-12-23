@@ -43,7 +43,7 @@ func (s ManifestSegmentSequence) ValidateAuthorityWitnesses() error {
 	}
 	iterator := s.Iterator()
 	seen := 0
-	for iterator.Next() {
+	for iterator.nextRaw() {
 		if !manifestSegmentAuthorityWitnessesPresent(iterator.Segment().Raw) {
 			return ErrCorrupt
 		}
@@ -69,9 +69,7 @@ func manifestSegmentAuthorityWitnessesPresent(raw []byte) bool {
 			return false
 		}
 		entry := raw[cursor:]
-		var witness AuthorityWitness
-		copy(witness[:], entry[64:80])
-		if witness == (AuthorityWitness{}) {
+		if binary.LittleEndian.Uint64(entry[64:72])|binary.LittleEndian.Uint64(entry[72:80]) == 0 {
 			return false
 		}
 		cursor += manifestEntryFixedBytes + int(entry[1]) + int(entry[3])

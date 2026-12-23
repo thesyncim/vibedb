@@ -528,6 +528,24 @@ func (r *Reader) ForEachRangeBytes(key []byte, fn func(rec []byte) bool) {
 	r.visitRangePinned(start, end, fn)
 }
 
+// ForEach pins r once and invokes fn with a read-only 3-index slice
+// (cap == len == RecordSize()) for every record in ordinal order [0, Count())
+// until all records are visited or fn returns false.
+//
+// The mapping stays pinned across the entire loop so concurrent Close waits
+// until iteration returns. Callers must not invoke Close synchronously inside
+// fn or retain rec after fn returns. Zero allocations.
+func (r *Reader) ForEach(fn func(rec []byte) bool) {
+	if fn == nil || r == nil || r.region == nil || r.count == 0 {
+		return
+	}
+	if !r.region.Pin() {
+		return
+	}
+	defer r.region.Unpin()
+	r.visitRangePinned(0, r.count, fn)
+}
+
 func (r *Reader) visitRangePinned(start, end uint64, fn func(rec []byte) bool) {
 	body := r.body
 	recSize := int(r.recSize)
