@@ -151,26 +151,25 @@ func TestPersistenceBP128HeaderAndFailClosedGuards(t *testing.T) {
 	}
 }
 
-func TestPersistenceLegacyUvarintCompat(t *testing.T) {
-	// Build a legacy VSPV0001 payload (flags=0, no vspvFlagBP128) with delta-uvarint docIDs.
+func TestPersistenceRejectsLegacyUvarint(t *testing.T) {
+	// Legacy VSPV0001 payloads without vspvFlagBP128 must fail closed.
 	var body bytes.Buffer
 	for i := uint64(1); i <= 4; i++ {
 		_ = binary.Write(&body, binary.LittleEndian, i)
 	}
 	_ = binary.Write(&body, binary.LittleEndian, uint64(0)) // 1 tombstone word
-	// One term (termID=3), listLen=3 (slots 0, 2, 3), unsigned QuantU8.
 	body.Write(binary.AppendUvarint(nil, 3))
 	body.Write(binary.AppendUvarint(nil, 3<<1))
 	_ = binary.Write(&body, binary.LittleEndian, math.Float32bits(2.0))
-	body.Write(binary.AppendUvarint(nil, 0)) // slot 0
-	body.Write(binary.AppendUvarint(nil, 1)) // slot 2 (delta-1 = 1)
-	body.Write(binary.AppendUvarint(nil, 0)) // slot 3 (delta-1 = 0)
+	body.Write(binary.AppendUvarint(nil, 0))
+	body.Write(binary.AppendUvarint(nil, 1))
+	body.Write(binary.AppendUvarint(nil, 0))
 	body.Write([]byte{128, 200, 255})
 
 	var hdr [vspvHeaderSize]byte
 	copy(hdr[0:8], vspvHeaderMagic[:])
 	binary.LittleEndian.PutUint32(hdr[8:12], vspvFormatVersion)
-	binary.LittleEndian.PutUint32(hdr[12:16], 0) // legacy delta-uvarint
+	binary.LittleEndian.PutUint32(hdr[12:16], 0) // legacy delta-uvarint (no vspvFlagBP128)
 	binary.LittleEndian.PutUint32(hdr[16:20], 16)
 	hdr[20] = uint8(QuantU8)
 	hdr[21] = uint8(BlockSize)
@@ -188,16 +187,8 @@ func TestPersistenceLegacyUvarintCompat(t *testing.T) {
 	raw := full.Bytes()
 	resealVSPVForTest(raw)
 
-	idx, err := ReadFrom(bytes.NewReader(raw))
-	if err != nil {
-		t.Fatalf("legacy uvarint ReadFrom failed: %v", err)
-	}
-	hits, err := idx.Search(SparseVec{Dim: 16, Indices: []uint32{3}, Values: []float32{1}}, 3)
-	if err != nil || len(hits) != 3 {
-		t.Fatalf("legacy uvarint Search = (%v, %v), want 3 hits", hits, err)
-	}
-	if hits[0].DocID != 4 || hits[1].DocID != 3 || hits[2].DocID != 1 {
-		t.Fatalf("legacy uvarint hit order = %v, want docIDs [4, 3, 1]", hits)
+	if _, err := ReadFrom(bytes.NewReader(raw)); !errors.Is(err, ErrUnsupportedFlags) {
+		t.Fatalf("legacy uvarint ReadFrom err = %v, want ErrUnsupportedFlags", err)
 	}
 }
 

@@ -328,7 +328,7 @@ func ReadFrom(r io.Reader) (*SparseIndex, error) {
 		return nil, fmt.Errorf("%w: got %d, want %d", ErrBadVersion, version, vspvFormatVersion)
 	}
 	flags := binary.LittleEndian.Uint32(hdr[12:16])
-	if flags&^vspvKnownFlags != 0 {
+	if flags&^vspvKnownFlags != 0 || flags&vspvFlagBP128 == 0 {
 		return nil, fmt.Errorf("%w: 0x%x", ErrUnsupportedFlags, flags)
 	}
 
@@ -361,7 +361,6 @@ func ReadFrom(r io.Reader) (*SparseIndex, error) {
 		return nil, err
 	}
 	idx.hasNegative = (flags & vspvFlagHasNegative) != 0
-	useBP128 := (flags & vspvFlagBP128) != 0
 
 	// Section 1: docIDs (bulk read in 64 KiB chunks).
 	idx.docIDs = make([]uint64, numDocs)
@@ -505,63 +504,39 @@ func ReadFrom(r io.Reader) (*SparseIndex, error) {
 			}
 
 			var blkLastDoc uint32
-			if useBP128 {
-				firstDoc, err := readUvarint(hr)
+			firstDoc, err := readUvarint(hr)
+			if err != nil {
+				return nil, fmt.Errorf("%w: truncated block first docID: %v", ErrCorruptFile, err)
+			}
+			if b > 0 && firstDoc <= uint64(prevDoc) {
+				return nil, fmt.Errorf("%w: non-monotonic block start docID", ErrCorruptFile)
+			}
+			if firstDoc >= uint64(numDocs) {
+				return nil, fmt.Errorf("%w: docID %d >= numDocs %d", ErrCorruptFile, firstDoc, numDocs)
+			}
+			prevDoc = uint32(firstDoc)
+			blkLastDoc = prevDoc
+			arenaDocIDs = append(arenaDocIDs, prevDoc)
+			if bLen > 1 {
+				widthByte, err := hr.ReadByte()
 				if err != nil {
-					return nil, fmt.Errorf("%w: truncated block first docID: %v", ErrCorruptFile, err)
+					return nil, fmt.Errorf("%w: truncated BP128 width: %v", ErrCorruptFile, err)
 				}
-				if b > 0 && firstDoc <= uint64(prevDoc) {
-					return nil, fmt.Errorf("%w: non-monotonic block start docID", ErrCorruptFile)
+				width := int(widthByte)
+				if width > 32 {
+					return nil, fmt.Errorf("%w: invalid BP128 width %d", ErrCorruptFile, width)
 				}
-				if firstDoc >= uint64(numDocs) {
-					return nil, fmt.Errorf("%w: docID %d >= numDocs %d", ErrCorruptFile, firstDoc, numDocs)
-				}
-				prevDoc = uint32(firstDoc)
-				blkLastDoc = prevDoc
-				arenaDocIDs = append(arenaDocIDs, prevDoc)
-				if bLen > 1 {
-					widthByte, err := hr.ReadByte()
-					if err != nil {
-						return nil, fmt.Errorf("%w: truncated BP128 width: %v", ErrCorruptFile, err)
-					}
-					width := int(widthByte)
-					if width > 32 {
-						return nil, fmt.Errorf("%w: invalid BP128 width %d", ErrCorruptFile, width)
-					}
-					nBytes := ((bLen-1)*width + 7) / 8
-					if nBytes > 0 {
-						if _, err := io.ReadFull(hr, bpBuf[:nBytes]); err != nil {
-							return nil, fmt.Errorf("%w: truncated BP128 deltas: %v", ErrCorruptFile, err)
-						}
-					}
-					if !unpackBP32(bpBuf[:nBytes], bpDeltas[:bLen-1], width) {
-						return nil, fmt.Errorf("%w: non-zero BP128 padding bits", ErrCorruptFile)
-					}
-					for p := 0; p < bLen-1; p++ {
-						d := uint64(prevDoc) + uint64(bpDeltas[p]) + 1
-						if d >= uint64(numDocs) {
-							return nil, fmt.Errorf("%w: docID %d >= numDocs %d", ErrCorruptFile, d, numDocs)
-						}
-						prevDoc = uint32(d)
-						blkLastDoc = prevDoc
-						arenaDocIDs = append(arenaDocIDs, prevDoc)
+				nBytes := ((bLen-1)*width + 7) / 8
+				if nBytes > 0 {
+					if _, err := io.ReadFull(hr, bpBuf[:nBytes]); err != nil {
+						return nil, fmt.Errorf("%w: truncated BP128 deltas: %v", ErrCorruptFile, err)
 					}
 				}
-			} else {
-				for p := 0; p < bLen; p++ {
-					delta, err := readUvarint(hr)
-					if err != nil {
-						return nil, fmt.Errorf("%w: truncated docID varint: %v", ErrCorruptFile, err)
-					}
-					var d uint64
-					if p == 0 {
-						d = delta
-						if b > 0 && d <= uint64(prevDoc) {
-							return nil, fmt.Errorf("%w: non-monotonic block start docID", ErrCorruptFile)
-						}
-					} else {
-						d = uint64(prevDoc) + delta + 1
-					}
+				if !unpackBP32(bpBuf[:nBytes], bpDeltas[:bLen-1], width) {
+					return nil, fmt.Errorf("%w: non-zero BP128 padding bits", ErrCorruptFile)
+				}
+				for p := 0; p < bLen-1; p++ {
+					d := uint64(prevDoc) + uint64(bpDeltas[p]) + 1
 					if d >= uint64(numDocs) {
 						return nil, fmt.Errorf("%w: docID %d >= numDocs %d", ErrCorruptFile, d, numDocs)
 					}
