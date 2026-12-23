@@ -30,6 +30,13 @@ func EvalInterpreted(p *Program, in *EvalInput, res *EvalResult) error {
 		bitsetBits = uint64(len(in.Bitset)) * 64
 	}
 
+	if p.Sink == SinkFilterBitmask && len(in.OutBitmask) > 0 {
+		clear(in.OutBitmask[:(nRows+63)>>6])
+	}
+	if (p.Sink == SinkProjectI64 || p.Sink == SinkProjectF64) && len(in.OutNulls) > 0 {
+		clear(in.OutNulls[:(nRows+63)>>6])
+	}
+
 	for r := range nRows {
 		wordIdx := r >> 6
 		bitMask := uint64(1) << (uint(r) & 63)
@@ -346,9 +353,107 @@ func EvalInterpreted(p *Program, in *EvalInput, res *EvalResult) error {
 			case OpHashMix64:
 				vals[i] = int64(HashMix64(uint64(vals[n.A])))
 				nulls[i] = nulls[n.A]
+			case OpNullIf:
+				if !nulls[n.A] && !nulls[n.B] && vals[n.A] == vals[n.B] {
+					vals[i] = 0
+					nulls[i] = true
+				} else {
+					vals[i] = vals[n.A]
+					nulls[i] = nulls[n.A]
+				}
+			case OpIsDistinctFrom:
+				if nulls[n.A] && nulls[n.B] {
+					vals[i] = 0
+				} else if nulls[n.A] != nulls[n.B] || vals[n.A] != vals[n.B] {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = false
+			case OpF64Between:
+				a := math.Float64frombits(uint64(vals[n.A]))
+				b := math.Float64frombits(uint64(vals[n.B]))
+				c := math.Float64frombits(uint64(vals[n.C]))
+				if a >= b && a <= c {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = nulls[n.A] || nulls[n.B] || nulls[n.C]
+			case OpF64Min2:
+				a := math.Float64frombits(uint64(vals[n.A]))
+				b := math.Float64frombits(uint64(vals[n.B]))
+				if a <= b {
+					vals[i] = vals[n.A]
+				} else {
+					vals[i] = vals[n.B]
+				}
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpF64Max2:
+				a := math.Float64frombits(uint64(vals[n.A]))
+				b := math.Float64frombits(uint64(vals[n.B]))
+				if a >= b {
+					vals[i] = vals[n.A]
+				} else {
+					vals[i] = vals[n.B]
+				}
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpF64Sqrt:
+				a := math.Float64frombits(uint64(vals[n.A]))
+				vals[i] = int64(math.Float64bits(math.Sqrt(a)))
+				nulls[i] = nulls[n.A]
+			case OpF64Select:
+				if !nulls[n.A] && vals[n.A] != 0 {
+					vals[i] = vals[n.B]
+					nulls[i] = nulls[n.B]
+				} else {
+					vals[i] = vals[n.C]
+					nulls[i] = nulls[n.C]
+				}
+			case OpF64Coalesce:
+				if !nulls[n.A] {
+					vals[i] = vals[n.A]
+					nulls[i] = false
+				} else {
+					vals[i] = vals[n.B]
+					nulls[i] = nulls[n.B]
+				}
+			case OpF64IsNull:
+				if nulls[n.A] {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = false
+			case OpF64IsNotNull:
+				if !nulls[n.A] {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = false
+			case OpF64ToI64Trunc:
+				a := math.Float64frombits(uint64(vals[n.A]))
+				vals[i] = F64ToI64Trunc(a)
+				nulls[i] = nulls[n.A]
 			}
 		}
 
+		if p.Sink == SinkProjectI64 || p.Sink == SinkProjectF64 {
+			if p.Sink == SinkProjectI64 {
+				in.OutI64[r] = vals[valIdx]
+			} else {
+				in.OutF64[r] = math.Float64frombits(uint64(vals[valIdx]))
+			}
+			if nulls[valIdx] {
+				if len(in.OutNulls) > 0 {
+					in.OutNulls[wordIdx] |= bitMask
+				}
+			} else {
+				res.Count++
+			}
+			continue
+		}
 		if filtIdx >= 0 && (nulls[filtIdx] || vals[filtIdx] == 0) {
 			continue
 		}
@@ -482,6 +587,9 @@ func EvalInterpreted(p *Program, in *EvalInput, res *EvalResult) error {
 					}
 				}
 			}
+		case SinkFilterBitmask:
+			in.OutBitmask[wordIdx] |= bitMask
+			res.Count++
 		}
 	}
 	return nil

@@ -364,6 +364,14 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 		return nil, nil, ErrInvalidIR
 	}
 	p := &vp.Program
+	if p.Sink == SinkProjectI64 || p.Sink == SinkProjectF64 || p.Sink == SinkFilterBitmask || p.Sink == SinkHashGroupSum {
+		return nil, nil, ErrUnsupported
+	}
+	for i := range p.Nodes {
+		if p.Nodes[i].Op == OpNullIf {
+			return nil, nil, ErrUnsupported
+		}
+	}
 	pl, spillCount := buildNoNullPlan(p)
 	nodes := p.Nodes
 
@@ -729,6 +737,14 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 				a.mul(a64TmpA, a64TmpA, a64TmpB)
 				a.lsrImm(a64TmpB, a64TmpA, 31)
 				a.eor(dst, a64TmpA, a64TmpB)
+				if pl.loc[i] < 0 {
+					storeVal(i, dst)
+				}
+			case OpIsDistinctFrom:
+				ra := loadVal(int(n.A), a64TmpA)
+				rb := loadVal(int(n.B), a64TmpB)
+				a.cmp(ra, rb)
+				a.cset(dst, a64CondNE)
 				if pl.loc[i] < 0 {
 					storeVal(i, dst)
 				}

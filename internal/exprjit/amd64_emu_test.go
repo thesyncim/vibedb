@@ -14,21 +14,25 @@ import (
 // emitted by EmitAMD64 and EmitAMD64NoNull on any host architecture (including
 // darwin/arm64), enforcing register-sandbox and memory-bounds invariants.
 const (
-	emuArgsBase     uint64 = 0x1000_0000
-	emuSpillBase    uint64 = 0x2000_0000
-	emuOutBase      uint64 = 0x3000_0000
-	emuGSumBase     uint64 = 0x4000_0000
-	emuGCntBase     uint64 = 0x5000_0000
-	emuGMinBase     uint64 = 0x5100_0000
-	emuGMaxBase     uint64 = 0x5200_0000
-	emuColsBase     uint64 = 0x6000_0000
-	emuNullBase     uint64 = 0x7000_0000
-	emuBitsetBase   uint64 = 0x7800_0000
-	emuF64ColsBase  uint64 = 0x8000_0000
-	emuHashKeysBase uint64 = 0x9000_0000
-	emuHashSumsBase uint64 = 0x9100_0000
-	emuHashCntsBase uint64 = 0x9200_0000
-	emuStride       uint64 = 0x0010_0000 // 1 MiB per column slot
+	emuArgsBase       uint64 = 0x1000_0000
+	emuSpillBase      uint64 = 0x2000_0000
+	emuOutBase        uint64 = 0x3000_0000
+	emuGSumBase       uint64 = 0x4000_0000
+	emuGCntBase       uint64 = 0x5000_0000
+	emuGMinBase       uint64 = 0x5100_0000
+	emuGMaxBase       uint64 = 0x5200_0000
+	emuColsBase       uint64 = 0x6000_0000
+	emuNullBase       uint64 = 0x7000_0000
+	emuBitsetBase     uint64 = 0x7800_0000
+	emuF64ColsBase    uint64 = 0x8000_0000
+	emuHashKeysBase   uint64 = 0x9000_0000
+	emuHashSumsBase   uint64 = 0x9100_0000
+	emuHashCntsBase   uint64 = 0x9200_0000
+	emuOutI64Base     uint64 = 0x9300_0000
+	emuOutF64Base     uint64 = 0x9400_0000
+	emuOutNullsBase   uint64 = 0x9500_0000
+	emuOutBitmaskBase uint64 = 0x9600_0000
+	emuStride         uint64 = 0x0010_0000 // 1 MiB per column slot
 )
 
 type emuMem struct {
@@ -85,6 +89,14 @@ func (m *emuMem) readU64(addr uint64) (uint64, error) {
 		return uint64(m.in.HashSums[(addr-emuHashSumsBase)/8]), nil
 	case addr >= emuHashCntsBase && addr < emuHashCntsBase+uint64(len(m.in.HashCounts))*8:
 		return m.in.HashCounts[(addr-emuHashCntsBase)/8], nil
+	case addr >= emuOutI64Base && addr < emuOutI64Base+uint64(len(m.in.OutI64))*8:
+		return uint64(m.in.OutI64[(addr-emuOutI64Base)/8]), nil
+	case addr >= emuOutF64Base && addr < emuOutF64Base+uint64(len(m.in.OutF64))*8:
+		return math.Float64bits(m.in.OutF64[(addr-emuOutF64Base)/8]), nil
+	case addr >= emuOutNullsBase && addr < emuOutNullsBase+uint64(len(m.in.OutNulls))*8:
+		return m.in.OutNulls[(addr-emuOutNullsBase)/8], nil
+	case addr >= emuOutBitmaskBase && addr < emuOutBitmaskBase+uint64(len(m.in.OutBitmask))*8:
+		return m.in.OutBitmask[(addr-emuOutBitmaskBase)/8], nil
 	}
 	return 0, fmt.Errorf("OOB read64 addr=%#x", addr)
 }
@@ -117,6 +129,18 @@ func (m *emuMem) writeU64(addr, val uint64) error {
 		return nil
 	case addr >= emuHashCntsBase && addr < emuHashCntsBase+uint64(len(m.in.HashCounts))*8:
 		m.in.HashCounts[(addr-emuHashCntsBase)/8] = val
+		return nil
+	case addr >= emuOutI64Base && addr < emuOutI64Base+uint64(len(m.in.OutI64))*8:
+		m.in.OutI64[(addr-emuOutI64Base)/8] = int64(val)
+		return nil
+	case addr >= emuOutF64Base && addr < emuOutF64Base+uint64(len(m.in.OutF64))*8:
+		m.in.OutF64[(addr-emuOutF64Base)/8] = math.Float64frombits(val)
+		return nil
+	case addr >= emuOutNullsBase && addr < emuOutNullsBase+uint64(len(m.in.OutNulls))*8:
+		m.in.OutNulls[(addr-emuOutNullsBase)/8] = val
+		return nil
+	case addr >= emuOutBitmaskBase && addr < emuOutBitmaskBase+uint64(len(m.in.OutBitmask))*8:
+		m.in.OutBitmask[(addr-emuOutBitmaskBase)/8] = val
 		return nil
 	}
 	return fmt.Errorf("OOB/forbidden write64 addr=%#x", addr)
@@ -187,6 +211,20 @@ func newEmuMem(p *Program, in *EvalInput, res *EvalResult) *emuMem {
 	}
 	if res.HashOverflow {
 		put(offHashOverflow, 1)
+	}
+	if p.Sink == SinkProjectI64 && len(in.OutI64) > 0 {
+		put(offOutI64Ptr, emuOutI64Base)
+	}
+	if p.Sink == SinkProjectF64 && len(in.OutF64) > 0 {
+		put(offOutF64Ptr, emuOutF64Base)
+	}
+	if (p.Sink == SinkProjectI64 || p.Sink == SinkProjectF64) && len(in.OutNulls) > 0 {
+		clear(in.OutNulls[:(in.RowCount+63)>>6])
+		put(offOutNullsPtr, emuOutNullsBase)
+	}
+	if p.Sink == SinkFilterBitmask && len(in.OutBitmask) > 0 {
+		clear(in.OutBitmask[:(in.RowCount+63)>>6])
+		put(offOutBitmaskPtr, emuOutBitmaskBase)
 	}
 	put(offSpill, emuSpillBase)
 	return m
@@ -380,7 +418,7 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 				}
 				ymmDirty = true
 			case mmmmm == vexMap0F && w == 0 && l == 0 && pp == vexPPF2 &&
-				(op == 0x58 || op == 0x5C || op == 0x59 || op == 0x5E): // VADDSD/VSUBSD/VMULSD/VDIVSD
+				(op == 0x58 || op == 0x5C || op == 0x59 || op == 0x5E || op == 0x51): // VADDSD/VSUBSD/VMULSD/VDIVSD/VSQRTSD
 				if err := checkYMM(reg); err != nil {
 					return err
 				}
@@ -401,8 +439,18 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 					out = fa * fb
 				case 0x5E:
 					out = fa / fb
+				case 0x51:
+					out = math.Sqrt(fb)
 				}
 				ymms[reg][0] = math.Float64bits(out)
+			case mmmmm == vexMap0F && w == 1 && vvvv == 0 && l == 0 && pp == vexPPF2 && op == 0x2C: // VCVTTSD2SI
+				if !x64AllowedReg(reg) || reg == x64RDI {
+					return fmt.Errorf("sandbox trap: invalid VCVTTSD2SI r=R%d", reg)
+				}
+				if err := checkYMM(rm); err != nil {
+					return err
+				}
+				regs[reg] = uint64(F64ToI64Trunc(math.Float64frombits(ymms[rm][0])))
 			case mmmmm == vexMap0F && w == 0 && op == 0xC2 && ((l == 1 && pp == vexPP66) || (l == 0 && pp == vexPPF2)): // VCMPPD / VCMPSD
 				pred := code[pc+5]
 				nextPC = pc + 6

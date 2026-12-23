@@ -8,7 +8,7 @@ func evalFallbackFastNoNull(p *Program, in *EvalInput, res *EvalResult) bool {
 	if p == nil || in == nil || res == nil {
 		return false
 	}
-	if p.Sink != SinkCount && p.Sink != SinkSumI64 {
+	if p.Sink != SinkCount && p.Sink != SinkSumI64 && p.Sink != SinkFilterBitmask {
 		return false
 	}
 	for c := range p.NumCols {
@@ -25,7 +25,7 @@ func evalFallbackFastNoNull(p *Program, in *EvalInput, res *EvalResult) bool {
 		switch nodes[i].Op {
 		case OpColRef, OpConstI64, OpAdd, OpSub, OpMul, OpBitAnd, OpBitOr, OpBitXor,
 			OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpNot, OpSelect, OpBetween,
-			OpMin2, OpMax2, OpInBitset64, OpPrefixEq, OpPrefixLt, OpHashMix64:
+			OpMin2, OpMax2, OpInBitset64, OpPrefixEq, OpPrefixLt, OpHashMix64, OpIsDistinctFrom:
 		default:
 			return false
 		}
@@ -40,6 +40,10 @@ func evalFallbackFastNoNull(p *Program, in *EvalInput, res *EvalResult) bool {
 	count := res.Count
 	sum := res.Sum
 	isSum := p.Sink == SinkSumI64
+	isMask := p.Sink == SinkFilterBitmask
+	if isMask {
+		clear(in.OutBitmask[:(nRows+63)>>6])
+	}
 
 	evalOne := func(r int) {
 		var vals [8]int64
@@ -125,12 +129,19 @@ func evalFallbackFastNoNull(p *Program, in *EvalInput, res *EvalResult) bool {
 				}
 			case OpHashMix64:
 				vals[i] = int64(HashMix64(uint64(vals[n.A])))
+			case OpIsDistinctFrom:
+				if vals[n.A] != vals[n.B] {
+					vals[i] = 1
+				}
 			}
 		}
 		if filtIdx < 0 || vals[filtIdx] != 0 {
 			count++
 			if isSum {
 				sum += vals[valIdx]
+			}
+			if isMask {
+				in.OutBitmask[r>>6] |= uint64(1) << (uint(r) & 63)
 			}
 		}
 	}

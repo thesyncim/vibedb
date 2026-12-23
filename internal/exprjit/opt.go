@@ -135,11 +135,10 @@ func inSetRange(r ivRange, base int64, mask uint64) (alwaysTrue, alwaysFalse boo
 }
 
 func isCommutativeOp(op Op) bool {
-	switch op {
-	case OpAdd, OpMul, OpBitAnd, OpBitOr, OpBitXor, OpEq, OpNe, OpAnd, OpOr, OpMin2, OpMax2:
-		return true
+	if op <= OpInvalid || op >= opMax {
+		return false
 	}
-	return false
+	return opMeta[op].Commutative
 }
 
 func invertCmpOp(op Op) (Op, bool) {
@@ -304,12 +303,17 @@ func hashNodeKey(n Node) uint32 {
 }
 
 func optimizeCore(p *Program, ranges []ColRange, useRanges bool, dstNodes []Node) (Program, BlockStatus) {
-	// Float64 and semi-join bitmap probe programs bypass integer-only algebraic rewrites cleanly.
+	// Float64, semi-join bitmap probe, prefix, hash, and special NULL-semantics ops
+	// bypass integer-only algebraic rewrites cleanly (driven by opMeta.FPEligible).
 	for i := range p.Nodes {
-		switch p.Nodes[i].Op {
-		case OpBitsetLookup, OpPrefixEq, OpPrefixLt, OpHashMix64,
-			OpF64ColRef, OpF64Const, OpF64Add, OpF64Sub, OpF64Mul, OpF64Div,
-			OpF64Neg, OpF64Abs, OpF64Eq, OpF64Ne, OpF64Lt, OpF64Le, OpF64Gt, OpF64Ge, OpI64ToF64:
+		op := p.Nodes[i].Op
+		if op <= OpInvalid || op >= opMax || opMeta[op].FPEligible {
+			out := *p
+			out.Nodes = append(dstNodes[:0], p.Nodes...)
+			return out, BlockPartial
+		}
+		switch op {
+		case OpBitsetLookup, OpPrefixEq, OpPrefixLt, OpHashMix64, OpNullIf, OpIsDistinctFrom:
 			out := *p
 			out.Nodes = append(dstNodes[:0], p.Nodes...)
 			return out, BlockPartial
@@ -985,7 +989,7 @@ func optimizeCore(p *Program, ranges []ColRange, useRanges bool, dstNodes []Node
 	if out.FilterNode >= 0 {
 		mark(int32(out.FilterNode))
 	}
-	if out.ValueNode >= 0 && (out.Sink == SinkSumI64 || out.Sink == SinkMinMaxSumCount || out.Sink == SinkGroupCodeSum || out.Sink == SinkGroupMinMaxSumCount || out.Sink == SinkHashGroupSum) {
+	if out.ValueNode >= 0 && sinkMeta[out.Sink].NeedsValue {
 		mark(int32(out.ValueNode))
 	}
 

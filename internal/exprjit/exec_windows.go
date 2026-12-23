@@ -156,9 +156,27 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 		chunk := min(MorselRows, total-off)
 		args.RowCount = uint64(chunk)
 		args.RowBase = uint64(in.RowBase + off)
+		wordOff := off >> 6
+		nWords := (chunk + 63) >> 6
+
+		if p.Sink == SinkProjectI64 {
+			args.OutI64Ptr = uintptr(unsafe.Pointer(&in.OutI64[off]))
+		}
+		if p.Sink == SinkProjectF64 {
+			args.OutF64Ptr = uintptr(unsafe.Pointer(&in.OutF64[off]))
+		}
+		if (p.Sink == SinkProjectI64 || p.Sink == SinkProjectF64) && len(in.OutNulls) > 0 {
+			clear(in.OutNulls[wordOff : wordOff+nWords])
+			args.OutNullsPtr = uintptr(unsafe.Pointer(&in.OutNulls[wordOff]))
+		} else {
+			args.OutNullsPtr = 0
+		}
+		if p.Sink == SinkFilterBitmask {
+			clear(in.OutBitmask[wordOff : wordOff+nWords])
+			args.OutBitmaskPtr = uintptr(unsafe.Pointer(&in.OutBitmask[wordOff]))
+		}
 
 		var colHasNull uint64
-		wordOff := off >> 6
 		for c := range p.NumCols {
 			if (cp.vp.F64ColMask & (1 << uint8(c))) != 0 {
 				args.F64Cols[c] = uintptr(unsafe.Pointer(&in.F64Cols[c][off]))
@@ -375,11 +393,10 @@ func emitAndVerifyHost(vp *VerifiedProgram) ([]byte, []byte, error) {
 				return raw, neonRaw, nil
 			}
 		}
-		_, noNullRaw, err := EmitARM64NoNull(vp)
-		if err != nil {
-			return nil, nil, err
+		if _, noNullRaw, nerr := EmitARM64NoNull(vp); nerr == nil {
+			return raw, noNullRaw, nil
 		}
-		return raw, noNullRaw, nil
+		return raw, nil, nil
 	case "amd64":
 		if vp.Program.Sink == SinkHashGroupSum {
 			raw, err := EmitAMD64Hash(vp)
@@ -406,11 +423,10 @@ func emitAndVerifyHost(vp *VerifiedProgram) ([]byte, []byte, error) {
 				return raw, avxRaw, nil
 			}
 		}
-		noNullRaw, err := EmitAMD64NoNull(vp)
-		if err != nil {
-			return nil, nil, err
+		if noNullRaw, nerr := EmitAMD64NoNull(vp); nerr == nil {
+			return raw, noNullRaw, nil
 		}
-		return raw, noNullRaw, nil
+		return raw, nil, nil
 	default:
 		return nil, nil, ErrUnsupported
 	}

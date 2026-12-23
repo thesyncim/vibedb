@@ -182,6 +182,15 @@ func VerifyRISCV64Code(words []uint32) error {
 				if funct3 != 7 || rd > 7 || rs1 > 7 || rs2 > 7 {
 					return fmt.Errorf("%w: pc=%d RV64D ALU forbidden reg/rm", ErrVerifyRejected, i)
 				}
+			case 0x2D: // FSQRT.D (rs2 == 0, F0..F7)
+				if funct3 != 7 || rs2 != 0 || rd > 7 || rs1 > 7 {
+					return fmt.Errorf("%w: pc=%d RV64D FSQRT.D invalid", ErrVerifyRejected, i)
+				}
+			case 0x61: // FCVT.L.D RTZ (reads F0..F7, writes GPR rd)
+				if funct3 != 1 || rs2 != 2 || !rvAllowedWriteReg(rd) || rs1 > 7 {
+					return fmt.Errorf("%w: pc=%d RV64D FCVT.L.D invalid", ErrVerifyRejected, i)
+				}
+				ef.clobMask = 1 << rd
 			case 0x51: // FEQ/FLT/FLE.D (writes GPR rd)
 				if funct3 > 2 || !rvAllowedWriteReg(rd) || rs1 > 7 || rs2 > 7 {
 					return fmt.Errorf("%w: pc=%d RV64D CMP forbidden reg/rm", ErrVerifyRejected, i)

@@ -17,7 +17,8 @@ func isArgsPtrOffset(off uint32) bool {
 		off == offOutIndices || off == offGroupSums || off == offGroupCounts ||
 		off == offSpill || off == offGroupMins || off == offGroupMaxs ||
 		off == offBitsetPtr || (off >= offF64Cols && off < offHashKeysPtr && off%8 == 0) ||
-		off == offHashKeysPtr || off == offHashSumsPtr || off == offHashCountsPtr
+		off == offHashKeysPtr || off == offHashSumsPtr || off == offHashCountsPtr ||
+		off == offOutI64Ptr || off == offOutF64Ptr || off == offOutNullsPtr || off == offOutBitmaskPtr
 }
 
 type x64InstKind uint8
@@ -159,12 +160,21 @@ func VerifyAMD64Code(code []byte) error {
 					return fmt.Errorf("%w: pc=%d AVX2 FP uses forbidden YMM (d=%d v=%d m=%d)", ErrVerifyRejected, start, reg, vvvv, rm)
 				}
 
-			// VADDSD, VSUBSD, VMULSD, VDIVSD
+			// VADDSD, VSUBSD, VMULSD, VDIVSD, VSQRTSD
 			case mmmmm == vexMap0F && w == 0 && l == 0 && pp == vexPPF2 &&
-				(op == 0x58 || op == 0x5C || op == 0x59 || op == 0x5E):
+				(op == 0x58 || op == 0x5C || op == 0x59 || op == 0x5E || op == 0x51):
 				if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 {
 					return fmt.Errorf("%w: pc=%d scalar FP uses forbidden XMM (d=%d v=%d m=%d)", ErrVerifyRejected, start, reg, vvvv, rm)
 				}
+
+			// VCVTTSD2SI r64, xmm
+			case mmmmm == vexMap0F && w == 1 && vvvv == 0 && l == 0 && pp == vexPPF2 && op == 0x2C:
+				if mod != 3 || !x64AllowedReg(reg) || reg == x64RDI || rm > 7 {
+					return fmt.Errorf("%w: pc=%d invalid VCVTTSD2SI (r=R%d xmm=%d)", ErrVerifyRejected, start, reg, rm)
+				}
+				inst.kind = x64KindClobberReg
+				inst.dst = reg
+				inst.clobMask = 1 << reg
 
 			// VCMPPD ymm, ymm, ymm, imm8 / VCMPSD xmm, xmm, xmm, imm8
 			case mmmmm == vexMap0F && w == 0 && op == 0xC2 && ((l == 1 && pp == vexPP66) || (l == 0 && pp == vexPPF2)):
