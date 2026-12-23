@@ -5,6 +5,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 )
 
 // Explicit lifetimes for tin builds and the base files they read.
@@ -193,27 +194,105 @@ type tinReadScratch struct {
 	handle TinBuild
 }
 
-// tinSnapshotPin is a snapshot's hold on the one build it exposes: the
-// snapshot owns one reference for its lifetime, and every TinBuild call
-// holds another while it reads, so Snapshot.Close never closes a file under a
-// running search; the last release drops the build.
-type tinSnapshotPin struct {
-	refs  tinRefs
-	build *tinSnapshotBuild
+const (
+	tinPinStripes    = 16
+	tinPinStripeMask = tinPinStripes - 1
+)
+
+type tinPinStripe struct {
+	n atomic.Int32
+	// Pad to a full 128-byte cache line (x86-64 64 B + Apple Silicon 128 B).
+	_ [124]byte
 }
 
-// enter holds the pin for one call; it fails once the snapshot closed.
-func (p *tinSnapshotPin) enter() bool { return p != nil && p.refs.tryAcquire() }
+var _ [128]byte = [unsafe.Sizeof(tinPinStripe{})]byte{}
 
-// release drops one reference; the last releases the build.
-func (p *tinSnapshotPin) release() {
-	if p.refs.release() {
+func tinPinStripeHint() uint32 {
+	var marker byte
+	address := uintptr(unsafe.Pointer(&marker))
+	return uint32(((uint64(address)>>4)*0x9e3779b97f4a7c15)>>60) & tinPinStripeMask
+}
+
+// tinSnapshotPin is a snapshot's hold on the one build it exposes: the
+// snapshot owns one base hold for its lifetime, and every concurrent TinBuild
+// call increments its own cache-line-isolated stripe while it reads, so
+// concurrent FTS searches never bounce a shared refcount cache line and
+// Snapshot.Close never closes a file under a running search.
+type tinSnapshotPin struct {
+	closed   atomic.Bool
+	released atomic.Bool
+	base     atomic.Int32
+	_        [120]byte
+	stripes  [tinPinStripes]tinPinStripe
+	build    *tinSnapshotBuild
+}
+
+// init binds build with the snapshot's own hold.
+func (p *tinSnapshotPin) init(build *tinSnapshotBuild) {
+	p.build = build
+	p.released.Store(false)
+	p.base.Store(1)
+	p.closed.Store(false)
+}
+
+func (p *tinSnapshotPin) anyStripeActive() bool {
+	for i := range p.stripes {
+		if p.stripes[i].n.Load() != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *tinSnapshotPin) maybeRelease() {
+	if !p.closed.Load() || p.base.Load() != 0 {
+		return
+	}
+	if p.anyStripeActive() {
+		return
+	}
+	if p.released.CompareAndSwap(false, true) && p.build != nil {
 		p.build.release()
 	}
 }
 
+// enterStripe holds the pin on a cache-line-isolated stripe for one call; it
+// fails once the snapshot closed. Callers must pair a true return with
+// releaseStripe(stripe).
+func (p *tinSnapshotPin) enterStripe() (uint32, bool) {
+	if p == nil || p.closed.Load() {
+		return 0, false
+	}
+	stripe := tinPinStripeHint()
+	p.stripes[stripe].n.Add(1)
+	if p.closed.Load() {
+		if p.stripes[stripe].n.Add(-1) == 0 {
+			p.maybeRelease()
+		}
+		return 0, false
+	}
+	return stripe, true
+}
+
+// releaseStripe drops one reference previously acquired on stripe.
+func (p *tinSnapshotPin) releaseStripe(stripe uint32) {
+	if p.stripes[stripe].n.Add(-1) == 0 {
+		p.maybeRelease()
+	}
+}
+
+// release drops the snapshot's own base hold at Close. The last active stripe
+// reader (or this call, if no reader is active) releases the underlying build.
+func (p *tinSnapshotPin) release() {
+	p.closed.Store(true)
+	p.base.Store(0)
+	p.maybeRelease()
+}
+
 // live reports whether the snapshot still holds the pin.
-func (p *tinSnapshotPin) live() bool { return p != nil && p.refs.live() }
+func (p *tinSnapshotPin) live() bool {
+	return p != nil && !p.released.Load() && (p.base.Load() > 0 || p.anyStripeActive())
+}
 
 // tinPin returns the build snap exposes, pinning it on first use. The pin
 // lives until the snapshot closes; a closed snapshot reports ErrClosed. A
@@ -242,8 +321,7 @@ func (c *Table) tinPin(snap *Snapshot) (*tinSnapshotPin, error) {
 	} else {
 		p = new(tinSnapshotPin)
 	}
-	p.build = build
-	p.refs.init()
+	p.init(build)
 	snap.tinPin.Store(p)
 	c.tinMu.Unlock()
 	// Close sets tinClosed before it swaps the pin out, so either it sees

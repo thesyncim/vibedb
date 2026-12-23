@@ -406,7 +406,7 @@ func (c *Table) pendingColumnarState(candidate *fileStoreState) bool {
 // generation hint, so any active epoch still excludes all reusable records.
 // drained is the result of the structural writer's fenced registry scan.
 func (c *Table) columnarStateLocked(value fileStoreState, drained bool) *fileStoreState {
-	if drained || !c.readEpochs.AnyActive() {
+	if drained || !c.anyActiveReadEpochs() {
 		slots := c.columnarCuts.Load()
 		if slots == nil {
 			slots = new(columnarPublications)

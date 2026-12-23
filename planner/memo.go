@@ -121,9 +121,10 @@ func (e *memoExpression) markRuleApplied(ruleIdx int) {
 	e.appliedExtra[w] |= uint64(1) << uint(ruleIdx&63)
 }
 
-type expressionIndexEntry struct {
-	first      ExprID
-	collisions []ExprID
+type memoIndexSlot struct {
+	hash uint64
+	id   ExprID
+	_    uint32
 }
 
 // Memo compactly stores equivalent relational expressions. It is mutable only
@@ -135,7 +136,8 @@ type Memo struct {
 	groups       []memoGroup
 	expressions  []memoExpression
 	indexSalt    uint64
-	index        map[uint64]expressionIndexEntry
+	index        []memoIndexSlot
+	indexCount   int
 	ruleApps     uint32
 	payloadBytes uint64
 	state        memoState
@@ -184,7 +186,6 @@ func NewMemo(limits Limits) *Memo {
 	seed := maphash.MakeSeed()
 	return &Memo{
 		limits: limits.withDefaults(), indexSalt: maphash.Comparable(seed, uint64(0x766962656462)),
-		index: make(map[uint64]expressionIndexEntry),
 	}
 }
 
@@ -222,16 +223,18 @@ func (m *Memo) Intern(expr Expression, logical LogicalProperties) (GroupID, Expr
 		return NoGroup, NoExpr, ErrMemoSealed
 	}
 	hash := internExpressionHash(m.indexSalt, expr, logical)
-	if entry, exists := m.index[hash]; exists {
-		id := entry.first
-		record := m.expressions[id]
-		if expressionEqual(record.expr, expr) && logicalEqual(m.groups[record.group].logical, logical) {
-			return record.group, id, nil
-		}
-		for _, id = range entry.collisions {
-			record = m.expressions[id]
-			if expressionEqual(record.expr, expr) && logicalEqual(m.groups[record.group].logical, logical) {
-				return record.group, id, nil
+	if len(m.index) != 0 {
+		mask := uint64(len(m.index) - 1)
+		for pos := hash & mask; ; pos = (pos + 1) & mask {
+			slot := m.index[pos]
+			if slot.id == NoExpr {
+				break
+			}
+			if slot.hash == hash {
+				record := &m.expressions[slot.id]
+				if expressionEqual(record.expr, expr) && logicalEqual(m.groups[record.group].logical, logical) {
+					return record.group, slot.id, nil
+				}
 			}
 		}
 	}
@@ -275,16 +278,18 @@ func (m *Memo) Add(group GroupID, expr Expression) (id ExprID, added bool, err e
 		}
 	}
 	groupHash := groupExpressionHash(m.indexSalt, group, expr)
-	if entry, exists := m.index[groupHash]; exists {
-		candidate := entry.first
-		record := m.expressions[candidate]
-		if record.group == group && expressionEqual(record.expr, expr) {
-			return candidate, false, nil
-		}
-		for _, candidate = range entry.collisions {
-			record = m.expressions[candidate]
-			if record.group == group && expressionEqual(record.expr, expr) {
-				return candidate, false, nil
+	if len(m.index) != 0 {
+		mask := uint64(len(m.index) - 1)
+		for pos := groupHash & mask; ; pos = (pos + 1) & mask {
+			slot := m.index[pos]
+			if slot.id == NoExpr {
+				break
+			}
+			if slot.hash == groupHash {
+				record := &m.expressions[slot.id]
+				if record.group == group && expressionEqual(record.expr, expr) {
+					return slot.id, false, nil
+				}
 			}
 		}
 	}
@@ -338,7 +343,7 @@ func (m *Memo) rollbackExploration(groups, expressions int, payload uint64, rule
 	m.expressions = m.expressions[:expressions]
 	m.payloadBytes = payload
 	m.ruleApps = ruleApps
-	m.index = make(map[uint64]expressionIndexEntry, expressions*2)
+	m.resetIndex(max(64, nextIndexPow2((expressions*2*10)/7+1)))
 	for i := range m.groups {
 		m.groups[i].firstExpression = NoExpr
 		m.groups[i].lastExpression = NoExpr
@@ -366,13 +371,55 @@ func (m *Memo) rollbackExploration(groups, expressions int, payload uint64, rule
 }
 
 func (m *Memo) addIndexEntry(hash uint64, id ExprID) {
-	entry, exists := m.index[hash]
-	if !exists {
-		m.index[hash] = expressionIndexEntry{first: id}
-		return
+	if len(m.index) == 0 {
+		m.growIndex(64)
+	} else if (m.indexCount+1)*10 > len(m.index)*7 {
+		m.growIndex(len(m.index) * 2)
 	}
-	entry.collisions = append(entry.collisions, id)
-	m.index[hash] = entry
+	mask := uint64(len(m.index) - 1)
+	pos := hash & mask
+	for m.index[pos].id != NoExpr {
+		pos = (pos + 1) & mask
+	}
+	m.index[pos] = memoIndexSlot{hash: hash, id: id}
+	m.indexCount++
+}
+
+func (m *Memo) resetIndex(size int) {
+	if len(m.index) < size {
+		m.index = make([]memoIndexSlot, size)
+	}
+	for i := range m.index {
+		m.index[i] = memoIndexSlot{id: NoExpr}
+	}
+	m.indexCount = 0
+}
+
+func (m *Memo) growIndex(size int) {
+	old := m.index
+	next := make([]memoIndexSlot, size)
+	for i := range next {
+		next[i].id = NoExpr
+	}
+	mask := uint64(size - 1)
+	for _, slot := range old {
+		if slot.id == NoExpr {
+			continue
+		}
+		pos := slot.hash & mask
+		for next[pos].id != NoExpr {
+			pos = (pos + 1) & mask
+		}
+		next[pos] = slot
+	}
+	m.index = next
+}
+
+func nextIndexPow2(n int) int {
+	if n <= 1 {
+		return 1
+	}
+	return 1 << bits.Len(uint(n-1))
 }
 
 func groupPayloadBytes(logical LogicalProperties) (uint64, bool) {

@@ -375,6 +375,9 @@ func (c *Table) SnapshotInto(dst *Snapshot) error {
 	// The prior binding's full-text pin was released by the Close above;
 	// handles it gave out stay refused, and this binding pins afresh.
 	dst.tinClosed.Store(false)
+	if handled, err := c.trySnapshotIntoRCU(dst); handled {
+		return err
+	}
 	// Any deferred canonical lane's primary router may be newer than its
 	// sealed parent graph — buffered and journal-backed synchronous alike.
 	// A snapshot's point reads and ordered scans must agree, so the pending

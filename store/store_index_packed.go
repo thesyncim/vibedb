@@ -61,6 +61,12 @@ type storePackedBuildStream struct {
 	entries []storeIndexChunkMask
 }
 
+type storePackedStreamSpan struct {
+	hash  uint64
+	start uint32
+	count uint32
+}
+
 // storeIndexPending materializes a completed transient posting HAMT for the
 // one-time packed-base fold. It is never retained or used by steady queries.
 func storeIndexPending(root *storeIndexPostingNode) map[uint64][]storeIndexChunkMask {
@@ -93,18 +99,113 @@ func storeIndexPending(root *storeIndexPostingNode) map[uint64][]storeIndexChunk
 	return pending
 }
 
-func newStorePackedIndex(pending map[uint64][]storeIndexChunkMask) (*storePackedIndex, error) {
-	if len(pending) == 0 {
+func countStoreIndexPosting(node *storeIndexPostingNode, streams, words *uint64) {
+	if node == nil {
+		return
+	}
+	for i := range node.slots {
+		slot := node.slots[i]
+		if slot.child != nil {
+			countStoreIndexPosting(slot.child, streams, words)
+		}
+		if slot.leaf != nil {
+			*streams++
+			*words += uint64(slot.leaf.masks.n) + uint64(slot.leaf.masks.wide.words)
+		}
+	}
+}
+
+func collectStoreIndexPostingSpans(
+	node *storeIndexPostingNode,
+	spans *[]storePackedStreamSpan,
+	arena *[]storeIndexChunkMask,
+) {
+	if node == nil {
+		return
+	}
+	for i := range node.slots {
+		slot := node.slots[i]
+		if slot.child != nil {
+			collectStoreIndexPostingSpans(slot.child, spans, arena)
+		}
+		if slot.leaf == nil {
+			continue
+		}
+		start := uint32(len(*arena))
+		m := slot.leaf.masks
+		if m.wide.root == nil {
+			for j := 0; j < int(m.n); j++ {
+				*arena = append(*arena, storeIndexChunkMask{chunk: m.chunks[j], mask: m.masks[j]})
+			}
+		} else {
+			storeIndexMaskBranchAppend(m.wide.root, m.wide.depth, 0, arena)
+		}
+		count := uint32(len(*arena)) - start
+		*spans = append(*spans, storePackedStreamSpan{hash: slot.leaf.hash, start: start, count: count})
+	}
+}
+
+func storeIndexMaskBranchAppend(node *storeIndexMaskBranch, level uint8, prefix uint32, dst *[]storeIndexChunkMask) {
+	if node == nil {
+		return
+	}
+	if level == 1 {
+		leaves := &node.leaves
+		for i := range leaves {
+			leaf := leaves[i]
+			if leaf == nil {
+				continue
+			}
+			leafPrefix := prefix | uint32(i)<<5
+			m := &leaf.masks
+			for j := 0; j < 32; j += 4 {
+				if m[j]|m[j+1]|m[j+2]|m[j+3] == 0 {
+					continue
+				}
+				if w := m[j]; w != 0 {
+					*dst = append(*dst, storeIndexChunkMask{chunk: leafPrefix | uint32(j), mask: w})
+				}
+				if w := m[j+1]; w != 0 {
+					*dst = append(*dst, storeIndexChunkMask{chunk: leafPrefix | uint32(j+1), mask: w})
+				}
+				if w := m[j+2]; w != 0 {
+					*dst = append(*dst, storeIndexChunkMask{chunk: leafPrefix | uint32(j+2), mask: w})
+				}
+				if w := m[j+3]; w != 0 {
+					*dst = append(*dst, storeIndexChunkMask{chunk: leafPrefix | uint32(j+3), mask: w})
+				}
+			}
+		}
+		return
+	}
+	shift := uint(level) * 5
+	children := &node.children
+	for i := range children {
+		if child := children[i]; child != nil {
+			storeIndexMaskBranchAppend(child, level-1, prefix|uint32(i)<<shift, dst)
+		}
+	}
+}
+
+// newStorePackedIndexFromRoot folds a completed transient posting HAMT directly
+// into an immutable packed base using two pointer-free flat slices (spans and
+// chunk-mask arena), eliminating the intermediate map and per-stream slices.
+func newStorePackedIndexFromRoot(root *storeIndexPostingNode) (*storePackedIndex, error) {
+	if root == nil {
 		return nil, nil
 	}
-	if uint64(len(pending)) > uint64(^uint32(0)) {
+	var totalStreams, totalWords uint64
+	countStoreIndexPosting(root, &totalStreams, &totalWords)
+	if totalStreams == 0 {
+		return nil, nil
+	}
+	if totalStreams > uint64(^uint32(0)) || totalWords > uint64(^uint32(0)) {
 		return nil, ErrCheckpointTooLarge
 	}
-	streams := make([]storePackedBuildStream, 0, len(pending))
-	for hash, entries := range pending {
-		streams = append(streams, storePackedBuildStream{hash: hash, entries: entries})
-	}
-	slices.SortFunc(streams, func(a, b storePackedBuildStream) int {
+	spans := make([]storePackedStreamSpan, 0, totalStreams)
+	arena := make([]storeIndexChunkMask, 0, totalWords)
+	collectStoreIndexPostingSpans(root, &spans, &arena)
+	slices.SortFunc(spans, func(a, b storePackedStreamSpan) int {
 		switch {
 		case a.hash < b.hash:
 			return -1
@@ -114,7 +215,83 @@ func newStorePackedIndex(pending map[uint64][]storeIndexChunkMask) (*storePacked
 			return 0
 		}
 	})
-	pageCount, err := storePackedIndexPageCount(streams)
+	return newStorePackedIndexFromSpans(spans, arena)
+}
+
+// newStorePackedIndexFromBulk builds an immutable packed base directly from
+// an O(1)-grouped pointer-free backfill table, sorting only the distinct
+// tuple hashes and reusing the single span encoder.
+func newStorePackedIndexFromBulk(m *storeIndexBulkMap) (*storePackedIndex, error) {
+	if m == nil || len(m.groups) == 0 {
+		return nil, nil
+	}
+	if uint64(len(m.groups)) > uint64(^uint32(0)) || uint64(len(m.nodes)) > uint64(^uint32(0)) {
+		return nil, ErrCheckpointTooLarge
+	}
+	slices.SortFunc(m.groups, func(a, b storeIndexBulkGroup) int {
+		switch {
+		case a.hash < b.hash:
+			return -1
+		case a.hash > b.hash:
+			return 1
+		default:
+			return 0
+		}
+	})
+	spans := make([]storePackedStreamSpan, len(m.groups))
+	arena := make([]storeIndexChunkMask, 0, len(m.nodes))
+	nodes := m.nodes
+	for i := range m.groups {
+		g := m.groups[i]
+		start := uint32(len(arena))
+		for cur := g.head; cur != 0; cur = nodes[cur-1].next {
+			n := nodes[cur-1]
+			arena = append(arena, storeIndexChunkMask{chunk: n.chunk, mask: n.mask})
+		}
+		spans[i] = storePackedStreamSpan{hash: g.hash, start: start, count: g.count}
+	}
+	return newStorePackedIndexFromSpans(spans, arena)
+}
+
+func newStorePackedIndex(pending map[uint64][]storeIndexChunkMask) (*storePackedIndex, error) {
+	if len(pending) == 0 {
+		return nil, nil
+	}
+	if uint64(len(pending)) > uint64(^uint32(0)) {
+		return nil, ErrCheckpointTooLarge
+	}
+	var totalWords uint64
+	for _, entries := range pending {
+		totalWords += uint64(len(entries))
+	}
+	if totalWords > uint64(^uint32(0)) {
+		return nil, ErrCheckpointTooLarge
+	}
+	spans := make([]storePackedStreamSpan, 0, len(pending))
+	arena := make([]storeIndexChunkMask, 0, totalWords)
+	for hash, entries := range pending {
+		start := uint32(len(arena))
+		arena = append(arena, entries...)
+		spans = append(spans, storePackedStreamSpan{hash: hash, start: start, count: uint32(len(entries))})
+	}
+	slices.SortFunc(spans, func(a, b storePackedStreamSpan) int {
+		switch {
+		case a.hash < b.hash:
+			return -1
+		case a.hash > b.hash:
+			return 1
+		default:
+			return 0
+		}
+	})
+	return newStorePackedIndexFromSpans(spans, arena)
+}
+
+func newStorePackedIndexFromSpans(spans []storePackedStreamSpan, arena []storeIndexChunkMask) (*storePackedIndex, error) {
+	if len(spans) == 0 {
+		return nil, nil
+	}
+	pageCount, err := storePackedIndexPageCountSpans(spans, arena)
 	if err != nil {
 		return nil, err
 	}
@@ -122,11 +299,11 @@ func newStorePackedIndex(pending map[uint64][]storeIndexChunkMask) (*storePacked
 		return nil, ErrCheckpointTooLarge
 	}
 	if pageCount < 0 || pageCount > math.MaxInt/storePackedIndexPageSize ||
-		len(streams) > math.MaxInt/storePackedIndexRefBytes {
+		len(spans) > math.MaxInt/storePackedIndexRefBytes {
 		return nil, ErrCheckpointTooLarge
 	}
 	pageBytes := pageCount * storePackedIndexPageSize
-	refBytes := len(streams) * storePackedIndexRefBytes
+	refBytes := len(spans) * storePackedIndexRefBytes
 	if pageBytes > math.MaxInt-refBytes {
 		return nil, ErrCheckpointTooLarge
 	}
@@ -135,13 +312,13 @@ func newStorePackedIndex(pending map[uint64][]storeIndexChunkMask) (*storePacked
 		return nil, err
 	}
 	data := block.Bytes()
-	refs := unsafe.Slice((*storePackedIndexRef)(unsafe.Pointer(&data[pageBytes])), len(streams))
+	refs := unsafe.Slice((*storePackedIndexRef)(unsafe.Pointer(&data[pageBytes])), len(spans))
 	packed := &storePackedIndex{
 		refs: refs, views: make([]storeio.PostingPageView, pageCount), block: block,
-		fingerprints: uint64(len(streams)),
+		fingerprints: uint64(len(spans)),
 	}
 	runtime.SetFinalizer(packed, (*storePackedIndex).release)
-	if err := packed.encode(data[:pageBytes], streams); err != nil {
+	if err := packed.encodeSpans(data[:pageBytes], spans, arena); err != nil {
 		packed.release()
 		return nil, err
 	}
@@ -165,7 +342,7 @@ func (p *storePackedIndex) externalBytes() uint64 {
 	return uint64(p.block.Len())
 }
 
-func storePackedIndexPageCount(streams []storePackedBuildStream) (int, error) {
+func storePackedIndexPageCountSpans(spans []storePackedStreamSpan, arena []storeIndexChunkMask) (int, error) {
 	pages := 0
 	used := storeio.PostingPagePayloadHeaderSize
 	flush := func() {
@@ -174,8 +351,8 @@ func storePackedIndexPageCount(streams []storePackedBuildStream) (int, error) {
 			used = storeio.PostingPagePayloadHeaderSize
 		}
 	}
-	for _, stream := range streams {
-		remaining := stream.entries
+	for _, span := range spans {
+		remaining := arena[span.start : span.start+span.count]
 		for len(remaining) != 0 {
 			capacity := storePackedIndexPageSize - storeio.PageHeaderSize - storeio.PageTrailerSize -
 				used - storeio.PostingSegmentHeaderSize
@@ -223,13 +400,13 @@ func storePackedIndexPrefix(entries []storeIndexChunkMask, capacity int) (count,
 	return count, encoded, nil
 }
 
-func (p *storePackedIndex) encode(pageBytes []byte, streams []storePackedBuildStream) error {
+func (p *storePackedIndex) encodeSpans(pageBytes []byte, spans []storePackedStreamSpan, arena []storeIndexChunkMask) error {
 	var storeID [16]byte
 	if _, err := rand.Read(storeID[:]); err != nil {
 		return fmt.Errorf("vibedb: packed exact-index identity: %w", err)
 	}
-	segments := make([]storeio.PostingSegment, 0, storePackedIndexMaxSegments)
-	entries := make([]storeio.PostingEntry, 0, storePackedIndexMaxEntries)
+	segments := make([]storeio.PostingSegment, 0, min(len(spans), storePackedIndexMaxSegments))
+	entries := make([]storeio.PostingEntry, 0, min(len(arena), storePackedIndexMaxEntries))
 	pageIndex := 0
 	used := storeio.PostingPagePayloadHeaderSize
 	nextLogicalID := storePackedIndexFirstLogicalID + uint64(len(p.views))
@@ -258,8 +435,8 @@ func (p *storePackedIndex) encode(pageBytes []byte, streams []storePackedBuildSt
 		return nil
 	}
 
-	for streamIndex, stream := range streams {
-		remaining := stream.entries
+	for streamIndex, span := range spans {
+		remaining := arena[span.start : span.start+span.count]
 		first := true
 		for len(remaining) != 0 {
 			capacity := storePackedIndexPageSize - storeio.PageHeaderSize - storeio.PageTrailerSize -
@@ -276,7 +453,7 @@ func (p *storePackedIndex) encode(pageBytes []byte, streams []storePackedBuildSt
 			}
 			if first {
 				p.refs[streamIndex] = storePackedIndexRef{
-					hash: stream.hash, page: uint32(pageIndex), segment: uint16(len(segments)),
+					hash: span.hash, page: uint32(pageIndex), segment: uint16(len(segments)),
 				}
 				first = false
 			}
@@ -287,7 +464,7 @@ func (p *storePackedIndex) encode(pageBytes []byte, streams []storePackedBuildSt
 				p.candidateRows += uint64(bits.OnesCount64(entry.mask))
 			}
 			segment := storeio.PostingSegment{
-				StreamID: uint32(streamIndex + 1), TupleHash: stream.hash,
+				StreamID: uint32(streamIndex + 1), TupleHash: span.hash,
 				Entries: entries[entryStart:],
 			}
 			remaining = remaining[count:]

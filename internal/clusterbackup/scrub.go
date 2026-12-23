@@ -15,6 +15,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/buildgate"
+	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 )
 
@@ -541,7 +542,9 @@ func ScrubRepository(ctx context.Context, path string, opts ScrubOptions) (Scrub
 
 	// Reusable bounded buffers shared across the entire repository scrub so
 	// memory stays strictly O(chunkSize), never O(backupSize).
-	flatBuf := make([]byte, 64<<10)
+	flatBlock := imageblock.Borrow()
+	defer flatBlock.Release()
+	flatBuf := flatBlock[:]
 	var chunkReadBuf []byte
 	var chunkDecompBuf []byte
 	var snapPayloadBuf []byte

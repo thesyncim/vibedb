@@ -601,6 +601,62 @@ func (d *PassthroughDecoder) FilterUUIDEqInto(col int, dst []uint32, uuid [16]by
 	return dst, nil
 }
 
+// CountALPDecimalRange counts rows whose StructuralALP exact JSON decimal
+// column col lies in [lo, hi] directly on compressed wire bytes.
+func (d *PassthroughDecoder) CountALPDecimalRange(col int, lo, hi storeio.ALPDecimal, loIncl, hiIncl bool) (int, error) {
+	if col < 0 || col >= d.numCols {
+		return 0, ErrCorrupt
+	}
+	if d.multiShape {
+		total := 0
+		for s := range d.shapeCount {
+			idx := s*d.numCols + col
+			if d.colMaskModes[idx] == storeio.RawColAbsent {
+				continue
+			}
+			n, err := d.cols[idx].CountALPDecimalRange(lo, hi, loIncl, hiIncl)
+			if err != nil {
+				return 0, ErrCorrupt
+			}
+			total += n
+		}
+		return total, nil
+	}
+	if len(d.colMaskModes) != 0 && d.colMaskModes[col] == storeio.RawColAbsent {
+		return 0, nil
+	}
+	n, err := d.cols[col].CountALPDecimalRange(lo, hi, loIncl, hiIncl)
+	if err != nil {
+		return 0, ErrCorrupt
+	}
+	return n, nil
+}
+
+// FilterALPDecimalRangeInto appends ascending leaf row indices whose
+// StructuralALP exact JSON decimal column col lies in [lo, hi] directly into
+// dst[:0] with zero ASCII formatting and zero heap allocations warm.
+func (d *PassthroughDecoder) FilterALPDecimalRangeInto(col int, dst []uint32, lo, hi storeio.ALPDecimal, loIncl, hiIncl bool) ([]uint32, error) {
+	if col < 0 || col >= d.numCols {
+		return dst[:0], ErrCorrupt
+	}
+	if d.multiShape {
+		return d.filterMultiShapeInto(col, dst, func(v *storeio.RawStreamView, out []uint32) ([]uint32, error) {
+			return v.FilterALPDecimalRangeInto(out, lo, hi, loIncl, hiIncl)
+		})
+	}
+	if len(d.colMaskModes) != 0 && d.colMaskModes[col] == storeio.RawColAbsent {
+		return dst[:0], nil
+	}
+	dst, err := d.cols[col].FilterALPDecimalRangeInto(dst, lo, hi, loIncl, hiIncl)
+	if err != nil {
+		return dst[:0], ErrCorrupt
+	}
+	if len(d.colMaskModes) != 0 && d.colMaskModes[col] == storeio.RawColMasked {
+		mapDenseOrdinalsInPlace(dst, d.colMasks[col])
+	}
+	return dst, nil
+}
+
 func (d *PassthroughDecoder) filterMultiShapeInto(
 	col int,
 	dst []uint32,

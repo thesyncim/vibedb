@@ -303,6 +303,10 @@ func ParseInterval(text string) (Interval, error) {
 	return acc.result(negate)
 }
 
+var intervalPow10 = [...]float64{
+	1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+}
+
 // parseIntervalNumber splits "123.456" into its integer part and fraction.
 func parseIntervalNumber(s string) (int64, float64, error) {
 	dot := indexByte(s, '.', '.')
@@ -325,11 +329,21 @@ func parseIntervalNumber(s string) (int64, float64, error) {
 	}
 	var frac float64
 	if fp != "" {
-		f, err := strconv.ParseFloat("0."+fp, 64)
-		if err != nil {
-			return 0, 0, ErrDateTimeSyntax
+		if len(fp) <= 15 {
+			var fi uint64
+			for i := 0; i < len(fp); i++ {
+				fi = fi*10 + uint64(fp[i]-'0')
+			}
+			// Both fi < 10^15 and 10^len(fp) <= 10^15 are exact in float64, so
+			// IEEE-754 division is bit-exact against strconv.ParseFloat.
+			frac = float64(fi) / intervalPow10[len(fp)]
+		} else {
+			f, err := strconv.ParseFloat("0."+fp, 64)
+			if err != nil {
+				return 0, 0, ErrDateTimeSyntax
+			}
+			frac = f
 		}
-		frac = f
 	}
 	return val, frac, nil
 }

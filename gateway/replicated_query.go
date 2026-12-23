@@ -358,6 +358,10 @@ func (executor *ReplicatedExecutor) querySQLDirect(ctx context.Context, route Re
 		}
 		if directTarget != nil {
 			directTarget.Populated = false
+			if directTarget.RawColwire != nil {
+				directTarget.RawColwire.Populated = false
+				directTarget.RawColwire.IsCWPT = false
+			}
 		}
 		call.Request.Fence = state.Fence
 		// A leader read is watched: if its hinted leader's term is proven

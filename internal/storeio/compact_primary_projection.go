@@ -271,6 +271,20 @@ func compactProjectionValueLen(v compactStreamView, row int) (length, peak int, 
 			n, ok = safeAdd(n, 2)
 		}
 		return n, n, ok
+	case compactStreamDictFSST:
+		if v.dict == nil {
+			return 0, 0, false
+		}
+		var col TableDictFSSTColumn
+		if !v.dict.openFSSTColumnAdmitted(v.data, &col) {
+			return 0, 0, false
+		}
+		n, ok := col.decodedLen(row)
+		if !ok {
+			return 0, 0, false
+		}
+		n, ok = safeAdd(n, 2)
+		return n, n, ok
 	}
 	return 0, 0, false
 }
@@ -616,7 +630,7 @@ func compactProjectionStreamAt(
 	}
 	streamRaw := entry.streamRaw
 	for at := 0; at <= hole; at++ {
-		stream, admitted := admittedCompactStream(streamRaw)
+		stream, admitted := admittedCompactStreamWithDict(streamRaw, entry.dict)
 		if !admitted || !stream.matchesShapeRows(entry.rows, leafRows) {
 			return compactStreamView{}, false
 		}

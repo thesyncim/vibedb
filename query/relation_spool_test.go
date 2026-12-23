@@ -1143,3 +1143,43 @@ func TestRelationSpoolWindowGrowMultiSlabAndExactBudget(t *testing.T) {
 		t.Fatalf("failed window retained used=%d cap=%d", tight.intermediate.used, failExec.result.dataCapacity())
 	}
 }
+
+func TestRelationSpoolZeroAllocs(t *testing.T) {
+	const rowCount = 1024
+	result := Result{
+		Columns:  make([]ResultColumn, 3),
+		RowCount: rowCount,
+	}
+	for c := range result.Columns {
+		result.Columns[c].Cells = make([]Cell, rowCount)
+	}
+	for i := range rowCount {
+		result.Columns[0].Cells[i] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(i), raw: []byte(fmt.Sprintf("%d", i))}
+		result.Columns[1].Cells[i] = Cell{kind: TypeString, text: fmt.Sprintf("item-%06d", i), raw: []byte(fmt.Sprintf(`"item-%06d"`, i))}
+		result.Columns[2].Cells[i] = Cell{kind: TypeString, text: fmt.Sprintf("computed\tline-%d", i)}
+	}
+	stmt := Statement{outputs: 3}
+	var spool relationSpool
+	var frame statementFrame
+	if err := frame.begin(ExecOptions{IntermediateBytes: -1}); err != nil {
+		t.Fatal(err)
+	}
+	run := func() {
+		charge, err := spool.materialize(stmt.cursor(&result), 3, &frame, nil, "zero alloc spool")
+		if err != nil {
+			panic(err)
+		}
+		frame.intermediate.release(charge)
+	}
+	run()
+	run()
+	if allocs := testing.AllocsPerRun(50, run); allocs != 0 {
+		t.Fatalf("warm relationSpool.materialize allocated %.2f allocs/run, want 0", allocs)
+	}
+	// Double reset must be safe and allocation-free.
+	spool.reset()
+	spool.reset()
+	if allocs := testing.AllocsPerRun(50, func() { spool.reset() }); allocs != 0 {
+		t.Fatalf("relationSpool.reset allocated %.2f allocs/run, want 0", allocs)
+	}
+}
