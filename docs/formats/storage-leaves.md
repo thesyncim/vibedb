@@ -5,7 +5,7 @@
 How are typed columnar leaves, compressed column blocks, differential MVCC
 patches, and snapshot-pinned sidecar bundles encoded on disk? This document
 specifies every byte offset, flag bit, CRC32C range, and fail-closed validation
-rule for each format at revision `e0e0c5707`.
+rule for each format at revision `d3c96e218`.
 
 ## Contents
 
@@ -20,6 +20,11 @@ rule for each format at revision `e0e0c5707`.
 - [`VCC2`, `VCD1`, and `VFD1` cross-column correlation](#vcc2-vcd1-and-vfd1-cross-column-correlation)
 - [`VRS1`, `VRT1`, and `TVR1` fixed-schema typed storage](#vrs1-vrt1-and-tvr1-fixed-schema-typed-storage)
 - [`DML1` differential MVCC patch log](#dml1-differential-mvcc-patch-log)
+- [`TTD1` columnar XOR time-travel delta log](#ttd1-columnar-xor-time-travel-delta-log)
+- [`VDV1` 3-tier roaring leaf delete vector](#vdv1-3-tier-roaring-leaf-delete-vector)
+- [`VCSW` copy-on-write column-swap chunk](#vcsw-copy-on-write-column-swap-chunk)
+- [`VLD1` lazy tombstone secondary index delete frame](#vld1-lazy-tombstone-secondary-index-delete-frame)
+- [`VPR1` piggyback inline repack metadata](#vpr1-piggyback-inline-repack-metadata)
 - [`VSB1` snapshot-pinned sidecar bundle](#vsb1-snapshot-pinned-sidecar-bundle)
 - [`VRP1`, `BSI1`, `VBD1`, and `VCS1` sidecar payloads](#vrp1-bsi1-vbd1-and-vcs1-sidecar-payloads)
 - [`VBM1` canonical 64K container bitmap](#vbm1-canonical-64k-container-bitmap)
@@ -286,7 +291,7 @@ bitmap tail bits.
 
 ## `CSC1` recursive cascading column codec
 
-Authoritative source: [`internal/storeio/sota_cascade_codec.go`](../../internal/storeio/sota_cascade_codec.go).
+Authoritative source: [`internal/storeio/cascade_codec.go`](../../internal/storeio/cascade_codec.go).
 
 `CSC1` encodes one typed column as a recursive tree of compression nodes
 (depth bounded by `cscMaxDepth = 4`) chosen via O(1) stratified sampling
@@ -525,6 +530,158 @@ The string delta arena (`strLen` bytes) immediately follows the entry array.
 exact length, CRC32C, schema hash (`ErrDML1SchemaMismatch`), non-decreasing
 `txID` (`ErrDML1NonMonotonicTx`), and `off <= strLen && ln <= strLen - off` for
 every `SetBytes` entry.
+
+---
+
+## `TTD1` columnar XOR time-travel delta log
+
+Authoritative source: [`store/durable/columnar_delta_log.go`](../../store/durable/columnar_delta_log.go).
+
+`TTD1` records only changed column deltas per update using self-inverse
+byte-masked XOR encoding inside pointer-free append-only slabs. Transactions
+are ordered monotonically (`txID >= lastTxID`), and each `rowID` maintains a
+backward-linked chain terminating at `ttdNoPrev = 0xFFFFFFFF`.
+
+### Header (20 bytes, little-endian)
+
+| Offset | Length | Type | Field / constraint |
+| ---: | ---: | --- | --- |
+| 0 | 4 | ASCII | Magic `"TTD1"` |
+| 4 | 1 | `u8` | Version `1` |
+| 5 | 1 | `u8` | Reserved (must be `0`) |
+| 6 | 2 | `u16` | `numCols` in `[1, 64]` |
+| 8 | 4 | `u32` | `nRows` (length of `rowHead` array) |
+| 12 | 4 | `u32` | `nMetas` (count of serialized delta entries) |
+| 16 | 4 | `u32` | `dataLen` (byte length of delta arena) |
+
+### Body and trailer
+
+1. `rowHead[nRows]` (`u32` LE each; `0xFFFFFFFF` or `< nMetas`).
+2. `metas[nMetas]` (`29` bytes each, LE):
+   - `[0, 8)` `txID: u64` (non-decreasing across entries)
+   - `[8, 16)` `colMask: u64` (no bits set `>= numCols`)
+   - `[16, 20)` `prev: u32` (`0xFFFFFFFF` or `< entryIndex`)
+   - `[20, 24)` `rowID: u32` (`< nRows`)
+   - `[24, 28)` `off: u32` (`<= dataLen`)
+   - `[28]` `op: u8` (`1=ttdOpUpdate`, `2=ttdOpInsert`, `3=ttdOpDelete`)
+3. `data[dataLen]`: byte-masked XOR delta payload (`DeltaCellNull`, `Int64`, `Float64`, `Bool`).
+4. Trailer (4 B LE): Castagnoli CRC32C over `[0, len-4)`.
+
+`UnmarshalColumnarDeltaLog` verifies exact `uint64` length, CRC32C, monotonic
+`txID`, acyclic backward `prev < i` links, valid `op`, and bounded `colMask`.
+
+---
+
+## `VDV1` 3-tier roaring leaf delete vector
+
+Authoritative source: [`internal/storeio/delete_vector.go`](../../internal/storeio/delete_vector.go).
+
+`VDV1` stores ordered, versioned positional deletes per leaf using Tier 0
+whole-leaf drop flags (`entryFlagDropped = 1`), Tier 1 embedded
+[`VBM1`](#vbm1-canonical-64k-container-bitmap) roaring bitmaps, and Tier 2
+lazy single-pass compaction.
+
+### Header (24 bytes, little-endian)
+
+| Offset | Length | Type | Field / constraint |
+| ---: | ---: | --- | --- |
+| 0 | 4 | ASCII | Magic `"VDV1"` |
+| 4 | 1 | `u8` | Version `1` |
+| 5 | 3 | `byte[3]` | Reserved (must be `0`) |
+| 8 | 8 | `u64` | `LeafID` |
+| 16 | 4 | `u32` | `RowCount` |
+| 20 | 4 | `u32` | `entryCount` |
+
+### Entries (16-byte header each, little-endian)
+
+| Entry offset | Length | Type | Field / constraint |
+| ---: | ---: | --- | --- |
+| 0 | 8 | `u64` | `txID` (strictly positive and non-decreasing) |
+| 8 | 1 | `u8` | `flags`: bit `0` (`entryFlagDropped = 1`); bits `1..7` must be `0` |
+| 9 | 3 | `byte[3]` | Reserved (must be `0`) |
+| 12 | 4 | `u32` | `payloadLen` (`0` when `entryFlagDropped` set; else valid `VBM1` frame) |
+
+Trailing 4-byte LE Castagnoli CRC32C covers `[0, len-4)`.
+`UnmarshalDeleteVectorInto` verifies exact frame consumption, CRC32C,
+monotonic `txID`, empty payload on dropped entries, and decodes each active
+entry via `bitmap.UnmarshalInto`.
+
+---
+
+## `VCSW` copy-on-write column-swap chunk
+
+Authoritative source: [`internal/storeio/column_swap_update.go`](../../internal/storeio/column_swap_update.go).
+
+`VCSW` stores one immutable, versioned column chunk so bulk `UPDATE`s swap
+only modified column chunks across MVCC manifests without rewriting untouched
+columns.
+
+### Header (24 bytes, little-endian)
+
+| Offset | Length | Type | Field / constraint |
+| ---: | ---: | --- | --- |
+| 0 | 4 | ASCII | Magic `"VCSW"` |
+| 4 | 1 | `u8` | Version `1` |
+| 5 | 1 | `u8` | `kind`: `1=ColumnInt64`, `2=ColumnFloat64`, `3=ColumnBytes` |
+| 6 | 2 | `u16` | Reserved (must be `0`) |
+| 8 | 4 | `u32` | `rows` |
+| 12 | 8 | `u64` | `version` |
+| 20 | 4 | `u32` | `payloadLen` (`24 + payloadLen + 4 == len(src)`) |
+
+Payload layout:
+- `ColumnInt64` / `ColumnFloat64`: `rows * 8` bytes LE (`int64` or IEEE-754 `float64`).
+- `ColumnBytes`: `offsets[(rows+1) * 4]` (LE `u32`, `offsets[0] == 0`, monotonic, `offsets[rows] == dataLen`), `dataLen: u32`, `bytesData[dataLen]`.
+- Trailer (4 B LE): Castagnoli CRC32C over `[0, 24 + payloadLen)`.
+
+---
+
+## `VLD1` lazy tombstone secondary index delete frame
+
+Authoritative source: [`internal/storeio/lazy_index_delete.go`](../../internal/storeio/lazy_index_delete.go).
+
+`VLD1` wraps a single generation-stamped shared tombstone bitmap (`VBM1`)
+across all secondary and full-text indexes of a table, triggering lazy physical
+compaction at `DefaultLazyCompactWatermarkBps = 3000` (30.00%).
+
+### Frame layout (24-byte header + `VBM1` + 4-byte CRC32C)
+
+| Offset | Length | Type | Field / constraint |
+| ---: | ---: | --- | --- |
+| 0 | 4 | ASCII | Magic `"VLD1"` |
+| 4 | 1 | `u8` | Version `1` |
+| 5 | 3 | `byte[3]` | Reserved (must be `0`) |
+| 8 | 8 | `u64` | `generation` |
+| 16 | 4 | `u32` | `watermarkBps` (`<= 10000`) |
+| 20 | 4 | `u32` | `bodyLen` (byte length of embedded `VBM1` frame) |
+| 24 | `bodyLen` | `byte[]` | Embedded [`VBM1`](#vbm1-canonical-64k-container-bitmap) bitmap |
+| `24+bodyLen` | 4 | `u32` | Castagnoli CRC32C over `[0, 24 + bodyLen)` |
+
+---
+
+## `VPR1` piggyback inline repack metadata
+
+Authoritative source: [`internal/storeio/piggyback_repack.go`](../../internal/storeio/piggyback_repack.go).
+
+`VPR1` persists per-leaf live/dead byte accounting used by the synchronous,
+micro-budgeted worst-first inline repacker and under-filled leaf coalescer
+(`DefaultMinBloatPct = 5`, `DefaultCoalesceFillPct = 35`).
+
+### Header (24 bytes, little-endian)
+
+| Offset | Length | Type | Field / constraint |
+| ---: | ---: | --- | --- |
+| 0 | 4 | ASCII | Magic `"VPR1"` |
+| 4 | 1 | `u8` | Version `1` |
+| 5 | 1 | `u8` | `minBloatPct` |
+| 6 | 1 | `u8` | `coalesceFillPct` |
+| 7 | 1 | `u8` | Reserved (must be `0`) |
+| 8 | 8 | `u64` | `totalLive` (must equal sum of `liveBytes` across all leaf records) |
+| 16 | 4 | `u32` | `liveCount` |
+| 20 | 4 | `u32` | Reserved (must be `0`) |
+
+Payload: `liveCount * 20` bytes in key order (`id: u64`, `targetBytes: u32 > 0`,
+`liveBytes: u32`, `deadBytes: u32`). Trailing 4-byte LE Castagnoli CRC32C
+covers `[0, len-4)`.
 
 ---
 

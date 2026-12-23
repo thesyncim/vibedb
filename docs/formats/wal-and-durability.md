@@ -237,7 +237,7 @@ Trailing 4-byte LE `batchCRC32C` covers `[0, 28 + payloadBytes)`.
 
 ## `SMF1` checkpoint manifest (`MANIFEST.sota`)
 
-Authoritative source: [`store/durable/sota_vjw2_durable_wal.go`](../../store/durable/sota_vjw2_durable_wal.go).
+Authoritative source: [`store/durable/wal_vjw.go`](../../store/durable/wal_vjw.go).
 
 `SOTAEngine` stores its WAL at `wal.vjw2`, immutable columnar leaves at
 `leaf-*.vpk1`, and the atomic checkpoint manifest at `MANIFEST.sota`.

@@ -14,6 +14,7 @@ polynomial (`crc32.Castagnoli`).
 
 - [`VCR1`: columnar Raft batch codec](#vcr1-columnar-raft-batch-codec)
 - [`VDS1`: Merkle leaf delta snapshot stream](#vds1-merkle-leaf-delta-snapshot-stream)
+- [`VDSQ`: deterministic cross-shard batch envelope](#vdsq-deterministic-cross-shard-batch-envelope)
 - [`VZT1`: zero-transcode shard streaming](#vzt1-zero-transcode-shard-streaming)
 - [`XCB2`: columnar exchange block framing](#xcb2-columnar-exchange-block-framing)
 - [Source map](#source-map)
@@ -180,6 +181,48 @@ little-endian `bits.Mul64` dual-lane hash; internal nodes use level-separated
 - `VDSFrameCommit` verifies the follower's reconstructed global Merkle root
   (`ErrVDSRootMismatch`). Sequence/snapshot checks emit `ErrVDSOutOfOrder` and
   `ErrVDSSnapshotMismatch`.
+
+## `VDSQ`: deterministic cross-shard batch envelope
+
+Implemented in
+[`replication/deterministic_sequencer.go`](../../replication/deterministic_sequencer.go).
+
+`VDSQ` frames a globally ordered epoch of multi-shard transactions (`DetBatch`)
+for deterministic execution without distributed 2PC coordination.
+
+### Header (24 bytes, little-endian)
+
+| Offset | Length | Type | Field / constraint |
+| ---: | ---: | --- | --- |
+| 0 | 4 | ASCII | Magic `"VDSQ"` |
+| 4 | 8 | `u64` | `Epoch` |
+| 12 | 4 | `u32` | `txCount` (`<= 1<<16`) |
+| 16 | 4 | `u32` | `opCount` (`<= 1<<20`) |
+| 20 | 4 | `u32` | Reserved flags (must be `0`) |
+
+### Transaction blocks (interleaved in sequence order)
+
+For each of `txCount` transactions, a 20-byte header is immediately followed by
+its `opCount` 24-byte operation records:
+
+| Structure | Offset | Length | Type | Field / constraint |
+| --- | ---: | ---: | --- | --- |
+| Tx header (20 B) | 0 | 4 | `u32` | `Seq` (strictly ascending across batch) |
+| Tx header (20 B) | 4 | 4 | `u32` | `OpCount` (`> 0`; total across all txs must equal header `opCount`) |
+| Tx header (20 B) | 8 | 4 | `u32` | `Kind` (`1=DetTxPut`, `2=DetTxConditionalPut`, `3=DetTxTransfer`, `4=DetTxDelete`) |
+| Tx header (20 B) | 12 | 8 | `u64` | `ExpectedVal` |
+| Op record (24 B) | 0 | 4 | `u32` | `Shard` |
+| Op record (24 B) | 4 | 1 | `u8` | `Kind` (`1=DetOpRead`, `2=DetOpWrite`, `3=DetOpAdd`, `4=DetOpSub`, `5=DetOpDelete`) |
+| Op record (24 B) | 5 | 3 | `byte[3]` | Padding (must be `0`) |
+| Op record (24 B) | 8 | 8 | `u64` | `Key` |
+| Op record (24 B) | 16 | 8 | `u64` | `Val` |
+
+Trailing 4-byte LE Castagnoli CRC32C covers `[0, len-4)`.
+`DecodeDetBatchInto` fails closed on truncation (`ErrDetTruncated`), trailing
+bytes (`ErrDetTrailingBytes`), bad magic (`ErrDetBadMagic`), non-zero flags
+(`ErrDetBadFlags`), CRC mismatch (`ErrDetBadCRC`), invalid layout/kind
+(`ErrDetBadLayout`), and non-monotonic `Seq` (`ErrDetBadOrder`), resetting `dst`
+so partial state is never exposed.
 
 ## `VZT1`: zero-transcode shard streaming
 
@@ -381,6 +424,7 @@ Wire encoding after `headerCRC` depends on `xcb2FlagLZ4`, `sideLen`, and
 | `VCR1` columnar codec | [`internal/replication/vcr1_columnar_batch_log.go`](../../internal/replication/vcr1_columnar_batch_log.go) |
 | `VCR1` mutation-batch envelope and `CompactBatchCursor` | [`internal/replication/compact_batch_codec.go`](../../internal/replication/compact_batch_codec.go) |
 | `VDS1` Merkle delta snapshot stream | [`replication/sota_delta_snapshot_stream.go`](../../replication/sota_delta_snapshot_stream.go) |
+| `VDSQ` deterministic cross-shard batch envelope | [`replication/deterministic_sequencer.go`](../../replication/deterministic_sequencer.go) |
 | Replication limits | [`internal/replication/types.go`](../../internal/replication/types.go) |
 | `VZT1` stream framing | [`gateway/sota_zero_transcode_stream.go`](../../gateway/sota_zero_transcode_stream.go) |
 | `VZT1` grouped and aggregate consumers | [`gateway/exchange_grouped.go`](../../gateway/exchange_grouped.go), [`gateway/sota_distributed_agg.go`](../../gateway/sota_distributed_agg.go) |
