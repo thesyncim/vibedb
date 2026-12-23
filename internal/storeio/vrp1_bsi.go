@@ -62,6 +62,12 @@ type BSIScratch struct {
 	levelView [65]RoaringView
 	groupTmp  []byte
 	groupV    RoaringView
+	// Zero-CRC32C NEON/AVX2 8 KiB chunk-bitmap scratch for Between/Range.
+	bmCand  [8192]byte
+	bmMask  [8192]byte
+	bmEBM   [8192]byte
+	bmTmp   [8192]byte
+	bmSlice [8192]byte
 }
 
 // BSIView is a zero-copy validated view over a serialized BSI1 column.
@@ -69,10 +75,37 @@ type BSIView struct {
 	raw      []byte
 	rows     uint32
 	bitWidth uint8
+	verified bool
 	minVal   int64
 	maxVal   int64
 	ebm      RoaringView
 	slices   []RoaringView
+}
+
+// IsVerified reports whether v passed full Castagnoli CRC32C and structural validation.
+func (v *BSIView) IsVerified() bool { return v != nil && v.verified }
+
+// openVRP1TrustedInto parses a VRP1 buffer that was JUST produced inside this
+// package (by AndInto/OrInto/AndNotInto/finalizeVRP1) without recomputing
+// Castagnoli CRC32C or re-scanning EF16 elements. Untrusted/external bytes MUST
+// always go through OpenVRP1Into.
+func openVRP1TrustedInto(src []byte, dst *RoaringView) error {
+	if dst == nil || len(src) < vrpHdrLen+vrpCRCLen {
+		return ErrVRP1Corrupt
+	}
+	payloadEnd := len(src) - vrpCRCLen
+	chunkCount := binary.LittleEndian.Uint32(src[8:12])
+	totalCard := binary.LittleEndian.Uint64(src[12:20])
+	dirBytes := int(chunkCount) * vrpDirLen
+	if payloadEnd-vrpHdrLen < dirBytes {
+		return ErrVRP1Corrupt
+	}
+	dst.raw = src
+	dst.dir = src[vrpHdrLen : vrpHdrLen+dirBytes]
+	dst.payload = src[vrpHdrLen+dirBytes : payloadEnd]
+	dst.chunkCount = chunkCount
+	dst.totalCard = totalCard
+	return nil
 }
 
 // Rows returns the logical row count of the indexed column.
@@ -132,7 +165,7 @@ func IntersectManyInto(dst []byte, views []*RoaringView, sc *BSIScratch) ([]byte
 			if err != nil {
 				return dst, err
 			}
-			if err := OpenVRP1Into(sc.ppA, &sc.vA); err != nil {
+			if err := openVRP1TrustedInto(sc.ppA, &sc.vA); err != nil {
 				return dst, err
 			}
 			cur = &sc.vA
@@ -141,7 +174,7 @@ func IntersectManyInto(dst []byte, views []*RoaringView, sc *BSIScratch) ([]byte
 			if err != nil {
 				return dst, err
 			}
-			if err := OpenVRP1Into(sc.ppB, &sc.vB); err != nil {
+			if err := openVRP1TrustedInto(sc.ppB, &sc.vB); err != nil {
 				return dst, err
 			}
 			cur = &sc.vB
@@ -182,7 +215,7 @@ func UnionManyInto(dst []byte, views []*RoaringView, sc *BSIScratch) ([]byte, er
 			if err != nil {
 				return dst, err
 			}
-			if err := OpenVRP1Into(sc.ppA, &sc.vA); err != nil {
+			if err := openVRP1TrustedInto(sc.ppA, &sc.vA); err != nil {
 				return dst, err
 			}
 			cur = &sc.vA
@@ -191,7 +224,7 @@ func UnionManyInto(dst []byte, views []*RoaringView, sc *BSIScratch) ([]byte, er
 			if err != nil {
 				return dst, err
 			}
-			if err := OpenVRP1Into(sc.ppB, &sc.vB); err != nil {
+			if err := openVRP1TrustedInto(sc.ppB, &sc.vB); err != nil {
 				return dst, err
 			}
 			cur = &sc.vB
@@ -331,7 +364,11 @@ func BuildBSIInto(dst []byte, vals []int64, valid []bool, sc *BSIScratch) ([]byt
 // OpenBSIInto strictly validates CRC32C, header, slice lengths, and every inner
 // VRP1 bitmap (fail-closed), reusing dst.slices for zero-alloc warm opens.
 func OpenBSIInto(src []byte, dst *BSIView) error {
-	if dst == nil || len(src) < bsiHdrLen+bsiCRCLen {
+	if dst == nil {
+		return ErrBSI1Corrupt
+	}
+	dst.verified = false
+	if len(src) < bsiHdrLen+bsiCRCLen {
 		return ErrBSI1Corrupt
 	}
 	payloadEnd := len(src) - bsiCRCLen
@@ -389,6 +426,7 @@ func OpenBSIInto(src []byte, dst *BSIView) error {
 	dst.raw = src
 	dst.rows = rows
 	dst.bitWidth = bitWidth
+	dst.verified = true
 	dst.minVal = minVal
 	dst.maxVal = maxVal
 	return nil
@@ -406,7 +444,7 @@ func (v *BSIView) activeMask(mask *RoaringView, sc *BSIScratch) (*RoaringView, e
 		if err != nil {
 			return nil, err
 		}
-		if err := OpenVRP1Into(sc.curBuf, &sc.vCur); err != nil {
+		if err := openVRP1TrustedInto(sc.curBuf, &sc.vCur); err != nil {
 			return nil, err
 		}
 		return &sc.vCur, nil
@@ -416,7 +454,7 @@ func (v *BSIView) activeMask(mask *RoaringView, sc *BSIScratch) (*RoaringView, e
 	if err != nil {
 		return nil, err
 	}
-	if err := OpenVRP1Into(sc.curBuf, &sc.vCur); err != nil {
+	if err := openVRP1TrustedInto(sc.curBuf, &sc.vCur); err != nil {
 		return nil, err
 	}
 	return &sc.vCur, nil
@@ -459,7 +497,7 @@ func (v *BSIView) EqInto(dst []byte, target int64, mask *RoaringView, sc *BSIScr
 		if err != nil {
 			return dst, err
 		}
-		if err := OpenVRP1Into(nextBuf, nextV); err != nil {
+		if err := openVRP1TrustedInto(nextBuf, nextV); err != nil {
 			return dst, err
 		}
 		if useEq {
@@ -491,7 +529,7 @@ func (v *BSIView) gtOrGEInto(dst []byte, active *RoaringView, u uint64, inclusiv
 	// Start eq = active, gt = empty.
 	eq := active
 	sc.gtBuf = finalizeVRP1(sc.gtBuf[:0], 0, 0, nil, nil)
-	if err := OpenVRP1Into(sc.gtBuf, &sc.vGt); err != nil {
+	if err := openVRP1TrustedInto(sc.gtBuf, &sc.vGt); err != nil {
 		return dst, err
 	}
 	gt := &sc.vGt
@@ -503,11 +541,11 @@ func (v *BSIView) gtOrGEInto(dst []byte, active *RoaringView, u uint64, inclusiv
 			if err != nil {
 				return dst, err
 			}
-			if err := OpenVRP1Into(sc.tmpBuf, &sc.vTmp); err != nil {
+			if err := openVRP1TrustedInto(sc.tmpBuf, &sc.vTmp); err != nil {
 				return dst, err
 			}
 			sc.eqBuf = append(sc.eqBuf[:0], sc.tmpBuf...)
-			if err := OpenVRP1Into(sc.eqBuf, &sc.vEq); err != nil {
+			if err := openVRP1TrustedInto(sc.eqBuf, &sc.vEq); err != nil {
 				return dst, err
 			}
 			eq = &sc.vEq
@@ -517,7 +555,7 @@ func (v *BSIView) gtOrGEInto(dst []byte, active *RoaringView, u uint64, inclusiv
 			if err != nil {
 				return dst, err
 			}
-			if err := OpenVRP1Into(sc.tmpBuf, &sc.vTmp); err != nil {
+			if err := openVRP1TrustedInto(sc.tmpBuf, &sc.vTmp); err != nil {
 				return dst, err
 			}
 			if sc.vTmp.Count() > 0 {
@@ -530,7 +568,7 @@ func (v *BSIView) gtOrGEInto(dst []byte, active *RoaringView, u uint64, inclusiv
 					}
 					sc.gtBuf = append(sc.gtBuf[:0], sc.nextBuf...)
 				}
-				if err := OpenVRP1Into(sc.gtBuf, &sc.vGt); err != nil {
+				if err := openVRP1TrustedInto(sc.gtBuf, &sc.vGt); err != nil {
 					return dst, err
 				}
 				gt = &sc.vGt
@@ -541,7 +579,7 @@ func (v *BSIView) gtOrGEInto(dst []byte, active *RoaringView, u uint64, inclusiv
 				return dst, err
 			}
 			sc.eqBuf = append(sc.eqBuf[:0], sc.tmpBuf...)
-			if err := OpenVRP1Into(sc.eqBuf, &sc.vEq); err != nil {
+			if err := openVRP1TrustedInto(sc.eqBuf, &sc.vEq); err != nil {
 				return dst, err
 			}
 			eq = &sc.vEq
@@ -615,7 +653,7 @@ func (v *BSIView) LTInto(dst []byte, bound int64, mask *RoaringView, sc *BSIScra
 	if err2 != nil {
 		return dst, err2
 	}
-	if err2 := OpenVRP1Into(sc.ppA, &sc.vA); err2 != nil {
+	if err2 := openVRP1TrustedInto(sc.ppA, &sc.vA); err2 != nil {
 		return dst, err2
 	}
 	return AndNotInto(dst, active, &sc.vA, &sc.rp)
@@ -641,13 +679,17 @@ func (v *BSIView) LEInto(dst []byte, bound int64, mask *RoaringView, sc *BSIScra
 	if err2 != nil {
 		return dst, err2
 	}
-	if err2 := OpenVRP1Into(sc.ppA, &sc.vA); err2 != nil {
+	if err2 := openVRP1TrustedInto(sc.ppA, &sc.vA); err2 != nil {
 		return dst, err2
 	}
 	return AndNotInto(dst, active, &sc.vA, &sc.rp)
 }
 
 // BetweenInto returns rows matching lo <= value <= hi (or exclusive bounds).
+// BetweenInto returns rows matching lo <= value <= hi (with independent
+// inclusive/exclusive flags). Uses a zero-CRC32C NEON/AVX2 8 KiB chunk-bitmap
+// pass (single finalizeVRP1 CRC32C on the returned bitmap) for massive speedups
+// over multi-slice VRP1 ping-pong, at 0 B/op, 0 allocs/op warm.
 func (v *BSIView) BetweenInto(dst []byte, lo, hi int64, loIncl, hiIncl bool, mask *RoaringView, sc *BSIScratch) ([]byte, error) {
 	if sc == nil {
 		sc = &BSIScratch{}
@@ -662,35 +704,171 @@ func (v *BSIView) BetweenInto(dst []byte, lo, hi int64, loIncl, hiIncl bool, mas
 		(hiIncl && hi < v.minVal) || (!hiIncl && hi <= v.minVal) {
 		return finalizeVRP1(dst, 0, 0, nil, nil), nil
 	}
-	active, err := v.activeMask(mask, sc)
-	if err != nil {
-		return dst, err
+
+	// Normalize bounds to inclusive unsigned offsets [loU, hiU] within [0, maxVal-minVal].
+	loU := uint64(0)
+	hasLo := false
+	if loIncl {
+		if lo > v.minVal {
+			loU = uint64(lo) - uint64(v.minVal)
+			hasLo = true
+		}
+	} else if lo >= v.minVal {
+		if lo == math.MaxInt64 {
+			return finalizeVRP1(dst, 0, 0, nil, nil), nil
+		}
+		loU = uint64(lo+1) - uint64(v.minVal)
+		hasLo = true
 	}
-	// Apply lower bound first (narrows set before upper bound scan).
-	if (loIncl && lo > v.minVal) || (!loIncl && lo >= v.minVal) {
-		sc.ppB, err = v.gtOrGEInto(sc.ppB[:0], active, uint64(lo)-uint64(v.minVal), loIncl, sc)
+	hiU := uint64(v.maxVal) - uint64(v.minVal)
+	hasHi := false
+	if hiIncl {
+		if hi < v.maxVal {
+			hiU = uint64(hi) - uint64(v.minVal)
+			hasHi = true
+		}
+	} else if hi <= v.maxVal {
+		if hi == math.MinInt64 {
+			return finalizeVRP1(dst, 0, 0, nil, nil), nil
+		}
+		hiU = uint64(hi-1) - uint64(v.minVal)
+		hasHi = true
+	}
+	if loU > hiU {
+		return finalizeVRP1(dst, 0, 0, nil, nil), nil
+	}
+	if !hasLo && !hasHi {
+		active, err := v.activeMask(mask, sc)
 		if err != nil {
 			return dst, err
 		}
-		if err := OpenVRP1Into(sc.ppB, &sc.vB); err != nil {
-			return dst, err
-		}
-		active = &sc.vB
-		if active.Count() == 0 {
-			return finalizeVRP1(dst, 0, 0, nil, nil), nil
-		}
-	}
-	if (hiIncl && hi >= v.maxVal) || (!hiIncl && hi > v.maxVal) {
 		return append(dst, active.Raw()...), nil
 	}
-	sc.ppA, err = v.gtOrGEInto(sc.ppA[:0], active, uint64(hi)-uint64(v.minVal), !hiIncl, sc)
-	if err != nil {
-		return dst, err
+	if loU == hiU {
+		return v.EqInto(dst, int64(uint64(v.minVal)+loU), mask, sc)
 	}
-	if err := OpenVRP1Into(sc.ppA, &sc.vA); err != nil {
-		return dst, err
+
+	// Chunk-by-chunk zero-CRC32C NEON/AVX2 8 KiB bitmap evaluation.
+	bw := int(v.bitWidth)
+	rp := &sc.rp
+	rp.ensureBuilder()
+	rp.dirBuf = rp.dirBuf[:0]
+	rp.payloadBuf = rp.payloadBuf[:0]
+	var chunks uint32
+	var total uint64
+
+	nChunks := v.ebm.Chunks()
+	for ci := range nChunks {
+		key, eKind, eCard, eCount, eData := v.ebm.chunkMeta(ci)
+		var cnt int
+		if mask != nil {
+			mBM := resolveChunkBM(&sc.bmMask, mask, key, &rp.arrBuf)
+			if mBM == nil {
+				continue
+			}
+			eBM := fillChunkBM(&sc.bmEBM, eKind, eCard, eCount, eData, &rp.arrBuf)
+			cnt = rpBitmapAndInto(sc.bmCand[:], eBM, mBM)
+			if cnt == 0 {
+				continue
+			}
+		} else {
+			bm := fillChunkBM(&sc.bmEBM, eKind, eCard, eCount, eData, &rp.arrBuf)
+			copy(sc.bmCand[:], bm)
+			cnt = int(eCard)
+		}
+
+		// Filter >= loU and <= hiU directly on 8 KiB bitmaps (zero CRC32C, zero EF16 re-encode!).
+		if hasLo {
+			cnt = v.bsiChunkFilterGE(sc.bmCand[:], cnt, key, loU, bw, &sc.bmSlice, &sc.bmTmp, &rp.arrBuf)
+			if cnt == 0 {
+				continue
+			}
+		}
+		if hasHi {
+			cnt = v.bsiChunkFilterLE(sc.bmCand[:], cnt, key, hiU, bw, &sc.bmSlice, &sc.bmTmp, &rp.arrBuf)
+			if cnt == 0 {
+				continue
+			}
+		}
+		rp.emitOptimalFromBitmap(key, sc.bmCand[:], cnt)
+		chunks++
+		total += uint64(cnt)
 	}
-	return AndNotInto(dst, active, &sc.vA, &sc.rp)
+	return finalizeVRP1(dst, chunks, total, rp.dirBuf, rp.payloadBuf), nil
+}
+
+func (v *BSIView) bsiChunkFilterGE(cur []byte, curCnt int, key uint16, loU uint64, bw int, sBuf, tmp *[8192]byte, arrScratch *[]uint16) int {
+	if loU == 0 {
+		return curCnt
+	}
+	var out [8192]byte
+	hasOut := false
+	for b := bw - 1; b >= 0 && curCnt > 0; b-- {
+		sb := resolveChunkBM(sBuf, &v.slices[b], key, arrScratch)
+		if (loU>>uint(b))&1 != 0 {
+			if sb == nil {
+				curCnt = 0
+				break
+			}
+			curCnt = rpBitmapAndInto(cur, cur, sb)
+		} else if sb != nil {
+			if rpBitmapAndInto(tmp[:], cur, sb) > 0 {
+				rpBitmapOrInto(out[:], out[:], tmp[:])
+				hasOut = true
+			}
+			curCnt = rpBitmapAndNotInto(cur, cur, sb)
+		}
+	}
+	if curCnt > 0 {
+		if hasOut {
+			rpBitmapOrInto(cur, cur, out[:])
+			return rpBitmapPopCount(cur)
+		}
+		return curCnt
+	}
+	if hasOut {
+		copy(cur, out[:])
+		return rpBitmapPopCount(cur)
+	}
+	return 0
+}
+
+func (v *BSIView) bsiChunkFilterLE(cur []byte, curCnt int, key uint16, hiU uint64, bw int, sBuf, tmp *[8192]byte, arrScratch *[]uint16) int {
+	var out [8192]byte
+	hasOut := false
+	for b := bw - 1; b >= 0 && curCnt > 0; b-- {
+		sb := resolveChunkBM(sBuf, &v.slices[b], key, arrScratch)
+		if (hiU>>uint(b))&1 == 0 {
+			if sb == nil {
+				continue
+			}
+			curCnt = rpBitmapAndNotInto(cur, cur, sb)
+		} else {
+			if sb == nil {
+				rpBitmapOrInto(out[:], out[:], cur)
+				hasOut = true
+				curCnt = 0
+				break
+			}
+			if rpBitmapAndNotInto(tmp[:], cur, sb) > 0 {
+				rpBitmapOrInto(out[:], out[:], tmp[:])
+				hasOut = true
+			}
+			curCnt = rpBitmapAndInto(cur, cur, sb)
+		}
+	}
+	if curCnt > 0 {
+		if hasOut {
+			rpBitmapOrInto(cur, cur, out[:])
+			return rpBitmapPopCount(cur)
+		}
+		return curCnt
+	}
+	if hasOut {
+		copy(cur, out[:])
+		return rpBitmapPopCount(cur)
+	}
+	return 0
 }
 
 // --- Zero-Decode Analytical Aggregations (pure NEON/AVX2 CountAnd!) ---
@@ -814,7 +992,7 @@ func (v *BSIView) Min(mask *RoaringView, sc *BSIScratch) (val int64, nonNull boo
 					if err != nil {
 						return 0, false, err
 					}
-					if err := OpenVRP1Into(sc.ppA, &sc.vA); err != nil {
+					if err := openVRP1TrustedInto(sc.ppA, &sc.vA); err != nil {
 						return 0, false, err
 					}
 					cur = &sc.vA
@@ -823,7 +1001,7 @@ func (v *BSIView) Min(mask *RoaringView, sc *BSIScratch) (val int64, nonNull boo
 					if err != nil {
 						return 0, false, err
 					}
-					if err := OpenVRP1Into(sc.ppB, &sc.vB); err != nil {
+					if err := openVRP1TrustedInto(sc.ppB, &sc.vB); err != nil {
 						return 0, false, err
 					}
 					cur = &sc.vB
@@ -869,7 +1047,7 @@ func (v *BSIView) Max(mask *RoaringView, sc *BSIScratch) (val int64, nonNull boo
 					if err != nil {
 						return 0, false, err
 					}
-					if err := OpenVRP1Into(sc.ppA, &sc.vA); err != nil {
+					if err := openVRP1TrustedInto(sc.ppA, &sc.vA); err != nil {
 						return 0, false, err
 					}
 					cur = &sc.vA
@@ -878,7 +1056,7 @@ func (v *BSIView) Max(mask *RoaringView, sc *BSIScratch) (val int64, nonNull boo
 					if err != nil {
 						return 0, false, err
 					}
-					if err := OpenVRP1Into(sc.ppB, &sc.vB); err != nil {
+					if err := openVRP1TrustedInto(sc.ppB, &sc.vB); err != nil {
 						return 0, false, err
 					}
 					cur = &sc.vB

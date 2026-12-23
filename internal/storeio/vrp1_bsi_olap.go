@@ -55,7 +55,7 @@ func (v *BSIView) Kth(mask *RoaringView, k uint64, sc *BSIScratch) (val int64, o
 					if err != nil {
 						return 0, false, err
 					}
-					if err := OpenVRP1Into(sc.ppA, &sc.vA); err != nil {
+					if err := openVRP1TrustedInto(sc.ppA, &sc.vA); err != nil {
 						return 0, false, err
 					}
 					cur = &sc.vA
@@ -64,7 +64,7 @@ func (v *BSIView) Kth(mask *RoaringView, k uint64, sc *BSIScratch) (val int64, o
 					if err != nil {
 						return 0, false, err
 					}
-					if err := OpenVRP1Into(sc.ppB, &sc.vB); err != nil {
+					if err := openVRP1TrustedInto(sc.ppB, &sc.vB); err != nil {
 						return 0, false, err
 					}
 					cur = &sc.vB
@@ -81,7 +81,7 @@ func (v *BSIView) Kth(mask *RoaringView, k uint64, sc *BSIScratch) (val int64, o
 					if err != nil {
 						return 0, false, err
 					}
-					if err := OpenVRP1Into(sc.ppA, &sc.vA); err != nil {
+					if err := openVRP1TrustedInto(sc.ppA, &sc.vA); err != nil {
 						return 0, false, err
 					}
 					cur = &sc.vA
@@ -90,7 +90,7 @@ func (v *BSIView) Kth(mask *RoaringView, k uint64, sc *BSIScratch) (val int64, o
 					if err != nil {
 						return 0, false, err
 					}
-					if err := OpenVRP1Into(sc.ppB, &sc.vB); err != nil {
+					if err := openVRP1TrustedInto(sc.ppB, &sc.vB); err != nil {
 						return 0, false, err
 					}
 					cur = &sc.vB
@@ -177,7 +177,7 @@ func (v *BSIView) InSortedInto(dst []byte, sortedValues []int64, mask *RoaringVi
 		}
 		if acc == nil {
 			sc.inAccA = append(sc.inAccA[:0], leaf.Raw()...)
-			if err := OpenVRP1Into(sc.inAccA, &sc.vInAccA); err != nil {
+			if err := openVRP1TrustedInto(sc.inAccA, &sc.vInAccA); err != nil {
 				return err
 			}
 			acc = &sc.vInAccA
@@ -190,7 +190,7 @@ func (v *BSIView) InSortedInto(dst []byte, sortedValues []int64, mask *RoaringVi
 			if err != nil {
 				return err
 			}
-			if err := OpenVRP1Into(sc.inAccA, &sc.vInAccA); err != nil {
+			if err := openVRP1TrustedInto(sc.inAccA, &sc.vInAccA); err != nil {
 				return err
 			}
 			acc = &sc.vInAccA
@@ -199,7 +199,7 @@ func (v *BSIView) InSortedInto(dst []byte, sortedValues []int64, mask *RoaringVi
 			if err != nil {
 				return err
 			}
-			if err := OpenVRP1Into(sc.inAccB, &sc.vInAccB); err != nil {
+			if err := openVRP1TrustedInto(sc.inAccB, &sc.vInAccB); err != nil {
 				return err
 			}
 			acc = &sc.vInAccB
@@ -248,7 +248,7 @@ func (v *BSIView) inRecurse(keys []uint64, cur *RoaringView, b int, sc *BSIScrat
 				if err != nil {
 					return err
 				}
-				if err := OpenVRP1Into(sc.levelBuf[b], &sc.levelView[b]); err != nil {
+				if err := openVRP1TrustedInto(sc.levelBuf[b], &sc.levelView[b]); err != nil {
 					return err
 				}
 				next = &sc.levelView[b]
@@ -269,7 +269,7 @@ func (v *BSIView) inRecurse(keys []uint64, cur *RoaringView, b int, sc *BSIScrat
 				if err != nil {
 					return err
 				}
-				if err := OpenVRP1Into(sc.levelBuf[b], &sc.levelView[b]); err != nil {
+				if err := openVRP1TrustedInto(sc.levelBuf[b], &sc.levelView[b]); err != nil {
 					return err
 				}
 				next = &sc.levelView[b]
@@ -307,7 +307,7 @@ func (v *BSIView) GroupByCountSum(
 		if err != nil {
 			return err
 		}
-		if err := OpenVRP1Into(sc.groupTmp, &sc.groupV); err != nil {
+		if err := openVRP1TrustedInto(sc.groupTmp, &sc.groupV); err != nil {
 			return err
 		}
 		root = &sc.groupV
@@ -365,7 +365,7 @@ func (v *BSIView) groupRecurse(
 			if err != nil {
 				return false, err
 			}
-			if err := OpenVRP1Into(sc.levelBuf[b], &sc.levelView[b]); err != nil {
+			if err := openVRP1TrustedInto(sc.levelBuf[b], &sc.levelView[b]); err != nil {
 				return false, err
 			}
 			next = &sc.levelView[b]
@@ -384,7 +384,7 @@ func (v *BSIView) groupRecurse(
 			if err != nil {
 				return false, err
 			}
-			if err := OpenVRP1Into(sc.levelBuf[b], &sc.levelView[b]); err != nil {
+			if err := openVRP1TrustedInto(sc.levelBuf[b], &sc.levelView[b]); err != nil {
 				return false, err
 			}
 			next = &sc.levelView[b]
