@@ -514,8 +514,9 @@ func hcsPack6Bit(dst []byte, regs []uint8) []byte {
 	n := len(regs)
 	outBytes := (n*6 + 7) / 8
 	start := len(dst)
-	dst = append(dst, make([]byte, outBytes)...)
+	dst = slices.Grow(dst, outBytes)[:start+outBytes]
 	out := dst[start : start+outBytes]
+	clear(out)
 	var acc uint32
 	var accBits uint
 	pos := 0
@@ -546,6 +547,25 @@ func hcsUnpack6Bit(src []byte, regs []uint8) {
 			accBits += 8
 		}
 		regs[i] = uint8(acc & 0x3f)
+		acc >>= 6
+		accBits -= 6
+	}
+}
+
+func hcsUnpack6BitMergeMax(src []byte, regs []uint8) {
+	var acc uint32
+	var accBits uint
+	pos := 0
+	for i := range regs {
+		for accBits < 6 {
+			acc |= uint32(src[pos]) << accBits
+			pos++
+			accBits += 8
+		}
+		r := uint8(acc & 0x3f)
+		if r > regs[i] {
+			regs[i] = r
+		}
 		acc >>= 6
 		accBits -= 6
 	}
@@ -662,8 +682,15 @@ type hcsWeightedVal struct {
 
 // Quantile returns the estimated value at quantile q in [0, 1].
 func (s *HCSKLL) Quantile(q float64) (int64, bool) {
+	v, ok, _ := s.QuantileInto(q, nil)
+	return v, ok
+}
+
+// QuantileInto returns the estimated value at quantile q in [0, 1], reusing
+// scratch to achieve 0 B/op, 0 allocs/op warm.
+func (s *HCSKLL) QuantileInto(q float64, scratch []hcsWeightedVal) (int64, bool, []hcsWeightedVal) {
 	if s.count == 0 {
-		return 0, false
+		return 0, false, scratch[:0]
 	}
 	if q <= 0 {
 		q = 0
@@ -675,18 +702,22 @@ func (s *HCSKLL) Quantile(q float64) (int64, bool) {
 		totalItems += len(lv)
 	}
 	if totalItems == 0 {
-		return 0, false
+		return 0, false, scratch[:0]
 	}
-	items := make([]hcsWeightedVal, 0, totalItems)
+	if cap(scratch) < totalItems {
+		scratch = make([]hcsWeightedVal, 0, totalItems)
+	} else {
+		scratch = scratch[:0]
+	}
 	var totalW uint64
 	for lvl, lv := range s.levels {
 		w := uint64(1) << uint(lvl)
 		for _, v := range lv {
-			items = append(items, hcsWeightedVal{val: v, weight: w})
+			scratch = append(scratch, hcsWeightedVal{val: v, weight: w})
 			totalW += w
 		}
 	}
-	slices.SortFunc(items, func(a, b hcsWeightedVal) int {
+	slices.SortFunc(scratch, func(a, b hcsWeightedVal) int {
 		if a.val < b.val {
 			return -1
 		}
@@ -697,16 +728,16 @@ func (s *HCSKLL) Quantile(q float64) (int64, bool) {
 	})
 	target := uint64(math.Ceil(q * float64(totalW)))
 	if target == 0 {
-		return items[0].val, true
+		return scratch[0].val, true, scratch
 	}
 	var seen uint64
-	for _, it := range items {
+	for _, it := range scratch {
 		seen += it.weight
 		if seen >= target {
-			return it.val, true
+			return it.val, true, scratch
 		}
 	}
-	return items[len(items)-1].val, true
+	return scratch[len(scratch)-1].val, true, scratch
 }
 
 // ============================================================================
@@ -793,8 +824,23 @@ func (ss *HCSSpaceSaving) TopK(k int) []HCSSpaceSavingEntry {
 	if k <= 0 || len(ss.Entries) == 0 {
 		return nil
 	}
-	out := slices.Clone(ss.Entries)
-	slices.SortFunc(out, func(a, b HCSSpaceSavingEntry) int {
+	return ss.TopKInto(make([]HCSSpaceSavingEntry, 0, len(ss.Entries)), k)
+}
+
+// TopKInto copies entries sorted descending by Count (ascending Key on tie) into
+// dst, returning the resliced result with 0 B/op, 0 allocs/op when dst has capacity.
+func (ss *HCSSpaceSaving) TopKInto(dst []HCSSpaceSavingEntry, k int) []HCSSpaceSavingEntry {
+	if k <= 0 || len(ss.Entries) == 0 {
+		return dst[:0]
+	}
+	n := len(ss.Entries)
+	if cap(dst) < n {
+		dst = make([]HCSSpaceSavingEntry, n)
+	} else {
+		dst = dst[:n]
+	}
+	copy(dst, ss.Entries)
+	slices.SortFunc(dst, func(a, b HCSSpaceSavingEntry) int {
 		if a.Count > b.Count {
 			return -1
 		}
@@ -809,10 +855,10 @@ func (ss *HCSSpaceSaving) TopK(k int) []HCSSpaceSavingEntry {
 		}
 		return 0
 	})
-	if k < len(out) {
-		out = out[:k]
+	if k < len(dst) {
+		dst = dst[:k]
 	}
-	return out
+	return dst
 }
 
 // ============================================================================
@@ -974,90 +1020,179 @@ func OpenHCS1Moments(src []byte, dst *HCSMoments) error {
 	return nil
 }
 
-// OpenHCS1 decodes and strictly validates an entire HCS1 bundle (fail-closed
-// on CRC mismatch, truncation, trailing bytes, overflow, or invalid invariants).
-func OpenHCS1(src []byte) (*HCSBundle, error) {
-	var m HCSMoments
-	if err := OpenHCS1Moments(src, &m); err != nil {
-		return nil, err
+type hcsSectionLoc struct {
+	flags        uint16
+	hllP         uint8
+	hllDense     bool
+	hllOff       int
+	hllLen       int
+	hllCount     uint32
+	hasKLL       bool
+	kllK         uint16
+	kllNumLevels int
+	kllLens      [hcsMaxKLLLevels]uint32
+	kllTotal     uint64
+	kllCount     uint64
+	kllValsOff   int
+	hasTopK      bool
+	topKCap      uint16
+	topKCount    uint16
+	topKOff      int
+}
+
+func validateAndLocateHCS1(src []byte, dst *HCSMoments, loc *hcsSectionLoc) error {
+	if err := OpenHCS1Moments(src, dst); err != nil {
+		return err
 	}
 	flags := binary.LittleEndian.Uint16(src[6:8])
 	hllP := src[5]
 	payloadEnd := len(src) - hcsCRCSize
 	pos := hcsHeaderSize
-	out := &HCSBundle{Moments: m}
+	*loc = hcsSectionLoc{flags: flags, hllP: hllP}
 
 	if flags&hcsFlagHLL != 0 {
 		if hllP < hcsMinHLLP || hllP > hcsMaxHLLP {
-			return nil, ErrHCSCorrupt
+			return ErrHCSCorrupt
 		}
-		h := NewHCSHLL(hllP)
 		if flags&hcsFlagHLLDense != 0 {
 			regCount := 1 << hllP
 			needBytes := (regCount*6 + 7) / 8
 			if payloadEnd-pos < needBytes {
-				return nil, ErrHCSCorrupt
+				return ErrHCSCorrupt
 			}
-			h.regs = make([]uint8, regCount)
-			hcsUnpack6Bit(src[pos:pos+needBytes], h.regs)
-			h.dense = true
+			loc.hllDense = true
+			loc.hllOff = pos
+			loc.hllLen = needBytes
+			loc.hllCount = uint32(regCount)
 			pos += needBytes
 		} else {
 			if payloadEnd-pos < 4 {
-				return nil, ErrHCSCorrupt
+				return ErrHCSCorrupt
 			}
 			cnt := binary.LittleEndian.Uint32(src[pos : pos+4])
 			pos += 4
 			if cnt > hcsMaxSectionEntries || uint64(payloadEnd-pos) < uint64(cnt)*4 {
-				return nil, ErrHCSCorrupt
+				return ErrHCSCorrupt
 			}
-			h.sparse = make([]uint32, cnt)
 			regMax := uint32(1) << hllP
-			for i := range int(cnt) {
-				packed := binary.LittleEndian.Uint32(src[pos : pos+4])
-				pos += 4
-				if packed>>6 >= regMax {
-					return nil, ErrHCSCorrupt
+			scan := pos
+			for range int(cnt) {
+				if binary.LittleEndian.Uint32(src[scan:scan+4])>>6 >= regMax {
+					return ErrHCSCorrupt
 				}
-				h.sparse[i] = packed
+				scan += 4
 			}
+			loc.hllOff = pos
+			loc.hllLen = int(cnt) * 4
+			loc.hllCount = cnt
+			pos = scan
 		}
-		out.HLL = h
 	} else if flags&hcsFlagHLLDense != 0 {
-		return nil, ErrHCSCorrupt
+		return ErrHCSCorrupt
 	}
 
 	if flags&hcsFlagKLL != 0 {
 		if payloadEnd-pos < 4 {
-			return nil, ErrHCSCorrupt
+			return ErrHCSCorrupt
 		}
 		k := binary.LittleEndian.Uint16(src[pos : pos+2])
 		numLevels := int(src[pos+2])
 		pos += 4
 		if k < 16 || numLevels == 0 || numLevels > hcsMaxKLLLevels {
-			return nil, ErrHCSCorrupt
+			return ErrHCSCorrupt
 		}
 		if uint64(payloadEnd-pos) < uint64(numLevels)*4+8 {
-			return nil, ErrHCSCorrupt
+			return ErrHCSCorrupt
 		}
-		lens := make([]int, numLevels)
 		var total uint64
 		for i := range numLevels {
 			ln := binary.LittleEndian.Uint32(src[pos : pos+4])
 			pos += 4
 			if ln > hcsMaxSectionEntries {
-				return nil, ErrHCSCorrupt
+				return ErrHCSCorrupt
 			}
-			lens[i] = int(ln)
+			loc.kllLens[i] = ln
 			total += uint64(ln)
 		}
 		if total > hcsMaxSectionEntries || uint64(payloadEnd-pos) < 8+total*8 {
-			return nil, ErrHCSCorrupt
+			return ErrHCSCorrupt
 		}
 		count := binary.LittleEndian.Uint64(src[pos : pos+8])
 		pos += 8
-		kll := &HCSKLL{k: k, levels: make([][]int64, numLevels), count: count}
-		for i, ln := range lens {
+		loc.hasKLL = true
+		loc.kllK = k
+		loc.kllNumLevels = numLevels
+		loc.kllTotal = total
+		loc.kllCount = count
+		loc.kllValsOff = pos
+		pos += int(total) * 8
+	}
+
+	if flags&hcsFlagSpaceSaving != 0 {
+		if payloadEnd-pos < 4 {
+			return ErrHCSCorrupt
+		}
+		capK := binary.LittleEndian.Uint16(src[pos : pos+2])
+		n := binary.LittleEndian.Uint16(src[pos+2 : pos+4])
+		pos += 4
+		if capK == 0 || n > capK || uint64(payloadEnd-pos) < uint64(n)*24 {
+			return ErrHCSCorrupt
+		}
+		scan := pos
+		for range int(n) {
+			cnt := binary.LittleEndian.Uint64(src[scan+8 : scan+16])
+			errBound := binary.LittleEndian.Uint64(src[scan+16 : scan+24])
+			if errBound > cnt {
+				return ErrHCSCorrupt
+			}
+			scan += 24
+		}
+		loc.hasTopK = true
+		loc.topKCap = capK
+		loc.topKCount = n
+		loc.topKOff = pos
+		pos = scan
+	}
+
+	// Reject any trailing unconsumed bytes (fail-closed).
+	if pos != payloadEnd {
+		return ErrHCSCorrupt
+	}
+	return nil
+}
+
+// OpenHCS1 decodes and strictly validates an entire HCS1 bundle (fail-closed
+// on CRC mismatch, truncation, trailing bytes, overflow, or invalid invariants).
+func OpenHCS1(src []byte) (*HCSBundle, error) {
+	var m HCSMoments
+	var loc hcsSectionLoc
+	if err := validateAndLocateHCS1(src, &m, &loc); err != nil {
+		return nil, err
+	}
+	out := &HCSBundle{Moments: m}
+
+	if loc.flags&hcsFlagHLL != 0 {
+		h := NewHCSHLL(loc.hllP)
+		if loc.hllDense {
+			h.regs = make([]uint8, loc.hllCount)
+			hcsUnpack6Bit(src[loc.hllOff:loc.hllOff+loc.hllLen], h.regs)
+			h.dense = true
+		} else {
+			h.sparse = make([]uint32, loc.hllCount)
+			pos := loc.hllOff
+			for i := range int(loc.hllCount) {
+				h.sparse[i] = binary.LittleEndian.Uint32(src[pos : pos+4])
+				pos += 4
+			}
+		}
+		out.HLL = h
+	}
+
+	if loc.hasKLL {
+		kll := &HCSKLL{k: loc.kllK, levels: make([][]int64, loc.kllNumLevels), count: loc.kllCount}
+		pos := loc.kllValsOff
+		for i := range loc.kllNumLevels {
+			ln := int(loc.kllLens[i])
 			if ln == 0 {
 				continue
 			}
@@ -1071,33 +1206,537 @@ func OpenHCS1(src []byte) (*HCSBundle, error) {
 		out.KLL = kll
 	}
 
-	if flags&hcsFlagSpaceSaving != 0 {
-		if payloadEnd-pos < 4 {
-			return nil, ErrHCSCorrupt
-		}
-		capK := binary.LittleEndian.Uint16(src[pos : pos+2])
-		n := binary.LittleEndian.Uint16(src[pos+2 : pos+4])
-		pos += 4
-		if capK == 0 || n > capK || uint64(payloadEnd-pos) < uint64(n)*24 {
-			return nil, ErrHCSCorrupt
-		}
-		ss := NewHCSSpaceSaving(capK)
-		for range int(n) {
+	if loc.hasTopK {
+		ss := NewHCSSpaceSaving(loc.topKCap)
+		pos := loc.topKOff
+		for range int(loc.topKCount) {
 			key := int64(binary.LittleEndian.Uint64(src[pos : pos+8]))
 			cnt := binary.LittleEndian.Uint64(src[pos+8 : pos+16])
 			errBound := binary.LittleEndian.Uint64(src[pos+16 : pos+24])
 			pos += 24
-			if errBound > cnt {
-				return nil, ErrHCSCorrupt
-			}
 			ss.Entries = append(ss.Entries, HCSSpaceSavingEntry{Key: key, Count: cnt, Err: errBound})
 		}
 		out.TopK = ss
 	}
-
-	// Reject any trailing unconsumed bytes (fail-closed).
-	if pos != payloadEnd {
-		return nil, ErrHCSCorrupt
-	}
 	return out, nil
+}
+
+// ============================================================================
+// 7. Zero-Alloc Cold HCS1 Decode & Merge Scratch (HCSMergeScratch)
+// ============================================================================
+
+// HCSMergeScratch owns flat, reusable backing arrays for decoding and merging
+// serialized HCS1 leaf payloads directly from bytes with 0 B/op, 0 allocs/op.
+type HCSMergeScratch struct {
+	Moments HCSMoments
+	HasHLL  bool
+	HLL     HCSHLL
+	HasKLL  bool
+	KLL     HCSKLL
+	HasTopK bool
+	TopK    HCSSpaceSaving
+
+	// Flat reusable backing slabs (no per-leaf heap allocations).
+	kllLevelSlab     []int64
+	kllLevelCap      int
+	kllLevelBacking  [hcsMaxKLLLevels][]int64
+	kllDecodeVals    []int64
+	kllDecodeLevels  [hcsMaxKLLLevels][]int64
+	kllWeighted      []hcsWeightedVal
+	hllDenseScratch  []uint8
+	hllSparseScratch []uint32
+	topKScratch      []HCSSpaceSavingEntry
+
+	decodedBundle HCSBundle
+	decodedHLL    HCSHLL
+	decodedKLL    HCSKLL
+	decodedTopK   HCSSpaceSaving
+}
+
+func hcsNormalizeHLLP(p uint8) uint8 {
+	if p == 0 {
+		return hcsDefaultHLLP
+	}
+	if p < hcsMinHLLP {
+		return hcsMinHLLP
+	}
+	if p > hcsMaxHLLP {
+		return hcsMaxHLLP
+	}
+	return p
+}
+
+func hcsHLLSparseCap(p uint8) int {
+	m := 1 << p
+	return (m*6)/8/4 + 2
+}
+
+// NewHCSMergeScratch creates a pre-sized HCSMergeScratch ready for zero-alloc
+// decoding and merging of cold HCS1 leaf payloads.
+func NewHCSMergeScratch(hllP uint8, kllK uint16, topKCap uint16) *HCSMergeScratch {
+	sc := &HCSMergeScratch{}
+	sc.Reserve(hllP, kllK, topKCap)
+	return sc
+}
+
+// Reserve ensures all flat backing arrays inside sc can decode and merge leaves
+// up to (hllP, kllK, topKCap) with zero steady-state allocations.
+func (sc *HCSMergeScratch) Reserve(hllP uint8, kllK uint16, topKCap uint16) {
+	p := hcsNormalizeHLLP(hllP)
+	m := 1 << p
+	spCap := hcsHLLSparseCap(p)
+	if cap(sc.HLL.regs) < m {
+		sc.HLL.regs = make([]uint8, m)
+	}
+	if cap(sc.HLL.sparse) < spCap {
+		sc.HLL.sparse = make([]uint32, 0, spCap)
+	}
+	if cap(sc.HLL.tmpSp) < spCap {
+		sc.HLL.tmpSp = make([]uint32, 0, spCap)
+	}
+	if cap(sc.hllDenseScratch) < m {
+		sc.hllDenseScratch = make([]uint8, m)
+	}
+	if cap(sc.hllSparseScratch) < spCap {
+		sc.hllSparseScratch = make([]uint32, 0, spCap)
+	}
+	if sc.HLL.p == 0 {
+		sc.HLL.p = p
+	}
+
+	if kllK == 0 {
+		kllK = hcsDefaultKLLK
+	}
+	if kllK < 16 {
+		kllK = 16
+	}
+	// Guarantee zero reallocations across arbitrary merges: every level holds
+	// <= k after compaction, and chunked appends stay <= 1.5*k < 2*k+64.
+	lvlCap := int(kllK)*2 + 64
+	if lvlCap > sc.kllLevelCap {
+		total := hcsMaxKLLLevels * lvlCap
+		if cap(sc.kllLevelSlab) < total {
+			sc.kllLevelSlab = make([]int64, total)
+		} else {
+			sc.kllLevelSlab = sc.kllLevelSlab[:total]
+		}
+		sc.kllLevelCap = lvlCap
+		for i := range hcsMaxKLLLevels {
+			base := i * lvlCap
+			sc.kllLevelBacking[i] = sc.kllLevelSlab[base : base : base+lvlCap]
+		}
+		sc.KLL.levels = sc.kllLevelBacking[:1]
+	}
+	if cap(sc.KLL.scratch) < lvlCap {
+		sc.KLL.scratch = make([]int64, 0, lvlCap)
+	}
+	if cap(sc.kllWeighted) < hcsMaxKLLLevels*int(kllK) {
+		sc.kllWeighted = make([]hcsWeightedVal, 0, hcsMaxKLLLevels*int(kllK))
+	}
+	if cap(sc.kllDecodeVals) < lvlCap {
+		sc.kllDecodeVals = make([]int64, 0, lvlCap)
+	}
+	if sc.KLL.k == 0 {
+		sc.KLL.k = kllK
+	}
+
+	if topKCap == 0 {
+		topKCap = hcsDefaultTopKCap
+	}
+	if cap(sc.TopK.Entries) < int(topKCap) {
+		sc.TopK.Entries = make([]HCSSpaceSavingEntry, 0, topKCap)
+	}
+	if cap(sc.topKScratch) < int(topKCap) {
+		sc.topKScratch = make([]HCSSpaceSavingEntry, 0, topKCap)
+	}
+	if sc.TopK.Cap == 0 {
+		sc.TopK.Cap = topKCap
+	}
+}
+
+// Reset clears accumulated state while retaining all flat backing arrays.
+func (sc *HCSMergeScratch) Reset() {
+	sc.Moments = HCSMoments{}
+	sc.HasHLL = false
+	sc.HLL.dense = false
+	sc.HLL.sparse = sc.HLL.sparse[:0]
+	sc.HLL.tmpSp = sc.HLL.tmpSp[:0]
+	if len(sc.HLL.regs) > 0 {
+		clear(sc.HLL.regs)
+	}
+	sc.HasKLL = false
+	sc.KLL.parity = 0
+	sc.KLL.count = 0
+	sc.KLL.scratch = sc.KLL.scratch[:0]
+	for i := range hcsMaxKLLLevels {
+		sc.kllLevelBacking[i] = sc.kllLevelBacking[i][:0]
+	}
+	sc.KLL.levels = sc.kllLevelBacking[:1]
+	sc.HasTopK = false
+	sc.TopK.Entries = sc.TopK.Entries[:0]
+}
+
+// Bundle returns a value view of the currently merged sketches.
+func (sc *HCSMergeScratch) Bundle() HCSBundle {
+	b := HCSBundle{Moments: sc.Moments}
+	if sc.HasHLL {
+		b.HLL = &sc.HLL
+	}
+	if sc.HasKLL {
+		b.KLL = &sc.KLL
+	}
+	if sc.HasTopK {
+		b.TopK = &sc.TopK
+	}
+	return b
+}
+
+// Quantile estimates quantile q in [0, 1] over the merged KLL sketch with 0 allocs warm.
+func (sc *HCSMergeScratch) Quantile(q float64) (int64, bool) {
+	if !sc.HasKLL {
+		return 0, false
+	}
+	var v int64
+	var ok bool
+	v, ok, sc.kllWeighted = sc.KLL.QuantileInto(q, sc.kllWeighted)
+	return v, ok
+}
+
+// TopKInto writes the top-k merged SpaceSaving entries into dst with 0 allocs warm.
+func (sc *HCSMergeScratch) TopKInto(dst []HCSSpaceSavingEntry, k int) []HCSSpaceSavingEntry {
+	if !sc.HasTopK {
+		return dst[:0]
+	}
+	return sc.TopK.TopKInto(dst, k)
+}
+
+func (sc *HCSMergeScratch) ensureKLLLevel(lvl int) {
+	if lvl < len(sc.KLL.levels) {
+		return
+	}
+	if sc.kllLevelCap > 0 && lvl < hcsMaxKLLLevels {
+		for i := len(sc.KLL.levels); i <= lvl; i++ {
+			sc.kllLevelBacking[i] = sc.kllLevelBacking[i][:0]
+		}
+		sc.KLL.levels = sc.kllLevelBacking[:lvl+1]
+		return
+	}
+	for len(sc.KLL.levels) <= lvl {
+		sc.KLL.levels = append(sc.KLL.levels, nil)
+	}
+}
+
+func (sc *HCSMergeScratch) compactKLLFlat() {
+	for lvl := 0; lvl < len(sc.KLL.levels); lvl++ {
+		if len(sc.KLL.levels[lvl]) <= sc.KLL.levelCap(lvl) || len(sc.KLL.levels[lvl]) < 2 {
+			continue
+		}
+		if lvl+1 == len(sc.KLL.levels) {
+			if len(sc.KLL.levels) >= hcsMaxKLLLevels {
+				break
+			}
+			sc.ensureKLLLevel(lvl + 1)
+		}
+		cur := sc.KLL.levels[lvl]
+		slices.Sort(cur)
+		offset := int((sc.KLL.parity >> uint(lvl&63)) & 1)
+		sc.KLL.parity ^= uint64(1) << uint(lvl&63)
+		keep := sc.KLL.scratch[:0]
+		promoted := sc.KLL.levels[lvl+1]
+		evenLen := len(cur) &^ 1
+		for i := offset; i < evenLen; i += 2 {
+			promoted = append(promoted, cur[i])
+		}
+		if len(cur)&1 == 1 {
+			keep = append(keep, cur[evenLen])
+		}
+		sc.KLL.levels[lvl+1] = promoted
+		sc.KLL.levels[lvl] = append(cur[:0], keep...)
+		sc.KLL.scratch = keep[:0]
+		if sc.kllLevelCap > 0 {
+			sc.kllLevelBacking[lvl] = sc.KLL.levels[lvl]
+			sc.kllLevelBacking[lvl+1] = sc.KLL.levels[lvl+1]
+		}
+	}
+}
+
+// MergeLeafBytes validates and merges a single raw serialized HCS1 leaf directly
+// from src into sc's flat backing arrays without allocating per-leaf structs.
+// Strictly fail-closed: on error, sc is left unmodified.
+func (sc *HCSMergeScratch) MergeLeafBytes(src []byte) error {
+	var leafMoments HCSMoments
+	var loc hcsSectionLoc
+	if err := validateAndLocateHCS1(src, &leafMoments, &loc); err != nil {
+		return err
+	}
+	sc.Moments.Merge(leafMoments)
+
+	if loc.flags&hcsFlagHLL != 0 {
+		sc.mergeHLLFromBytes(src, &loc)
+	}
+	if loc.hasKLL {
+		sc.mergeKLLFromBytes(src, &loc)
+	}
+	if loc.hasTopK {
+		sc.mergeTopKFromBytes(src, &loc)
+	}
+	return nil
+}
+
+// MergeLeavesBytes resets sc and merges every raw serialized HCS1 leaf in leaves.
+func (sc *HCSMergeScratch) MergeLeavesBytes(leaves [][]byte) error {
+	sc.Reset()
+	for _, leaf := range leaves {
+		if err := sc.MergeLeafBytes(leaf); err != nil {
+			sc.Reset()
+			return err
+		}
+	}
+	return nil
+}
+
+func (sc *HCSMergeScratch) mergeHLLFromBytes(src []byte, loc *hcsSectionLoc) {
+	if !sc.HasHLL {
+		sc.HasHLL = true
+		sc.HLL.p = loc.hllP
+		sc.HLL.dense = false
+		sc.HLL.sparse = sc.HLL.sparse[:0]
+		if len(sc.HLL.regs) > 0 {
+			clear(sc.HLL.regs)
+		}
+	} else if sc.HLL.p != loc.hllP {
+		return
+	}
+
+	if loc.hllDense {
+		regCount := int(loc.hllCount)
+		if !sc.HLL.dense {
+			if cap(sc.HLL.regs) < regCount {
+				sc.HLL.regs = make([]uint8, regCount)
+			} else {
+				sc.HLL.regs = sc.HLL.regs[:regCount]
+				clear(sc.HLL.regs)
+			}
+			for _, packed := range sc.HLL.sparse {
+				reg := packed >> 6
+				rho := uint8(packed & 0x3f)
+				if rho > sc.HLL.regs[reg] {
+					sc.HLL.regs[reg] = rho
+				}
+			}
+			sc.HLL.sparse = sc.HLL.sparse[:0]
+			sc.HLL.dense = true
+		}
+		hcsUnpack6BitMergeMax(src[loc.hllOff:loc.hllOff+loc.hllLen], sc.HLL.regs[:regCount])
+		return
+	}
+
+	// Sparse leaf.
+	cnt := int(loc.hllCount)
+	if cnt == 0 {
+		return
+	}
+	pos := loc.hllOff
+	if sc.HLL.dense {
+		for range cnt {
+			packed := binary.LittleEndian.Uint32(src[pos : pos+4])
+			pos += 4
+			reg := packed >> 6
+			rho := uint8(packed & 0x3f)
+			if rho > sc.HLL.regs[reg] {
+				sc.HLL.regs[reg] = rho
+			}
+		}
+		return
+	}
+	if cap(sc.hllSparseScratch) < cnt {
+		sc.hllSparseScratch = make([]uint32, cnt)
+	} else {
+		sc.hllSparseScratch = sc.hllSparseScratch[:cnt]
+	}
+	for i := range cnt {
+		sc.hllSparseScratch[i] = binary.LittleEndian.Uint32(src[pos : pos+4])
+		pos += 4
+	}
+	tmp := HCSHLL{p: loc.hllP, sparse: sc.hllSparseScratch}
+	sc.HLL.Merge(&tmp)
+}
+
+func (sc *HCSMergeScratch) mergeKLLFromBytes(src []byte, loc *hcsSectionLoc) {
+	if !sc.HasKLL {
+		sc.HasKLL = true
+		sc.KLL.k = loc.kllK
+		sc.KLL.parity = 0
+		sc.KLL.count = 0
+		sc.ensureKLLLevel(loc.kllNumLevels - 1)
+	}
+	if sc.KLL.k < loc.kllK {
+		sc.KLL.k = loc.kllK
+	}
+	sc.ensureKLLLevel(loc.kllNumLevels - 1)
+
+	// Fast path: when every incoming level fits inside pre-reserved capacity,
+	// append all levels and compact once per leaf for bit-exact parity with
+	// HCSKLL.Merge and fewer sorts.
+	allFit := sc.kllLevelCap > 0
+	if allFit {
+		for lvl := range loc.kllNumLevels {
+			lv := sc.KLL.levels[lvl]
+			if cap(lv) < len(lv)+int(loc.kllLens[lvl]) {
+				allFit = false
+				break
+			}
+		}
+	}
+	pos := loc.kllValsOff
+	if allFit {
+		for lvl := range loc.kllNumLevels {
+			ln := int(loc.kllLens[lvl])
+			if ln == 0 {
+				continue
+			}
+			lv := sc.KLL.levels[lvl]
+			for range ln {
+				lv = append(lv, int64(binary.LittleEndian.Uint64(src[pos:pos+8])))
+				pos += 8
+			}
+			sc.KLL.levels[lvl] = lv
+			sc.kllLevelBacking[lvl] = lv
+		}
+		sc.KLL.count += loc.kllCount
+		sc.compactKLLFlat()
+		return
+	}
+
+	maxChunk := int(sc.KLL.k) / 2
+	if maxChunk < 8 {
+		maxChunk = 8
+	}
+	for lvl := range loc.kllNumLevels {
+		rem := int(loc.kllLens[lvl])
+		for rem > 0 {
+			chunk := rem
+			if chunk > maxChunk && lvl < hcsMaxKLLLevels-1 {
+				chunk = maxChunk
+			}
+			lv := sc.KLL.levels[lvl]
+			if sc.kllLevelCap == 0 || cap(lv) < len(lv)+chunk {
+				lv = slices.Grow(lv, chunk)
+			}
+			for range chunk {
+				lv = append(lv, int64(binary.LittleEndian.Uint64(src[pos:pos+8])))
+				pos += 8
+			}
+			sc.KLL.levels[lvl] = lv
+			if sc.kllLevelCap > 0 {
+				sc.kllLevelBacking[lvl] = lv
+			}
+			rem -= chunk
+			sc.compactKLLFlat()
+		}
+	}
+	sc.KLL.count += loc.kllCount
+}
+
+func (sc *HCSMergeScratch) mergeTopKFromBytes(src []byte, loc *hcsSectionLoc) {
+	if !sc.HasTopK {
+		sc.HasTopK = true
+		sc.TopK.Cap = loc.topKCap
+		sc.TopK.Entries = sc.TopK.Entries[:0]
+	}
+	pos := loc.topKOff
+	for range int(loc.topKCount) {
+		key := int64(binary.LittleEndian.Uint64(src[pos : pos+8]))
+		cnt := binary.LittleEndian.Uint64(src[pos+8 : pos+16])
+		errBound := binary.LittleEndian.Uint64(src[pos+16 : pos+24])
+		pos += 24
+		sc.TopK.addWithErr(key, cnt, errBound)
+	}
+}
+
+// DecodeInto validates and decodes a single raw HCS1 payload into sc's reused
+// HCSBundle and flat backing arrays with 0 B/op, 0 allocs/op when reserved.
+// The returned pointer is valid until the next call to DecodeInto or Reset.
+func (sc *HCSMergeScratch) DecodeInto(src []byte) (*HCSBundle, error) {
+	var m HCSMoments
+	var loc hcsSectionLoc
+	if err := validateAndLocateHCS1(src, &m, &loc); err != nil {
+		return nil, err
+	}
+	sc.decodedBundle = HCSBundle{Moments: m}
+
+	if loc.flags&hcsFlagHLL != 0 {
+		sc.decodedHLL = HCSHLL{p: loc.hllP}
+		if loc.hllDense {
+			regCount := int(loc.hllCount)
+			if cap(sc.hllDenseScratch) < regCount {
+				sc.hllDenseScratch = make([]uint8, regCount)
+			} else {
+				sc.hllDenseScratch = sc.hllDenseScratch[:regCount]
+			}
+			hcsUnpack6Bit(src[loc.hllOff:loc.hllOff+loc.hllLen], sc.hllDenseScratch)
+			sc.decodedHLL.regs = sc.hllDenseScratch
+			sc.decodedHLL.dense = true
+		} else {
+			cnt := int(loc.hllCount)
+			if cap(sc.hllSparseScratch) < cnt {
+				sc.hllSparseScratch = make([]uint32, cnt)
+			} else {
+				sc.hllSparseScratch = sc.hllSparseScratch[:cnt]
+			}
+			pos := loc.hllOff
+			for i := range cnt {
+				sc.hllSparseScratch[i] = binary.LittleEndian.Uint32(src[pos : pos+4])
+				pos += 4
+			}
+			sc.decodedHLL.sparse = sc.hllSparseScratch
+		}
+		sc.decodedBundle.HLL = &sc.decodedHLL
+	}
+
+	if loc.hasKLL {
+		total := int(loc.kllTotal)
+		if cap(sc.kllDecodeVals) < total {
+			sc.kllDecodeVals = make([]int64, total)
+		} else {
+			sc.kllDecodeVals = sc.kllDecodeVals[:total]
+		}
+		pos := loc.kllValsOff
+		for i := range total {
+			sc.kllDecodeVals[i] = int64(binary.LittleEndian.Uint64(src[pos : pos+8]))
+			pos += 8
+		}
+		off := 0
+		for i := range loc.kllNumLevels {
+			ln := int(loc.kllLens[i])
+			sc.kllDecodeLevels[i] = sc.kllDecodeVals[off : off+ln : off+ln]
+			off += ln
+		}
+		sc.decodedKLL = HCSKLL{
+			k:      loc.kllK,
+			levels: sc.kllDecodeLevels[:loc.kllNumLevels],
+			count:  loc.kllCount,
+		}
+		sc.decodedBundle.KLL = &sc.decodedKLL
+	}
+
+	if loc.hasTopK {
+		n := int(loc.topKCount)
+		if cap(sc.topKScratch) < n {
+			sc.topKScratch = make([]HCSSpaceSavingEntry, n)
+		} else {
+			sc.topKScratch = sc.topKScratch[:n]
+		}
+		pos := loc.topKOff
+		for i := range n {
+			key := int64(binary.LittleEndian.Uint64(src[pos : pos+8]))
+			cnt := binary.LittleEndian.Uint64(src[pos+8 : pos+16])
+			errBound := binary.LittleEndian.Uint64(src[pos+16 : pos+24])
+			pos += 24
+			sc.topKScratch[i] = HCSSpaceSavingEntry{Key: key, Count: cnt, Err: errBound}
+		}
+		sc.decodedTopK = HCSSpaceSaving{Cap: loc.topKCap, Entries: sc.topKScratch}
+		sc.decodedBundle.TopK = &sc.decodedTopK
+	}
+	return &sc.decodedBundle, nil
 }

@@ -385,3 +385,211 @@ func BenchmarkHCS1Merge10kLeaves(b *testing.B) {
 		}
 	})
 }
+
+func makeColdHCS1Leaves(tb testing.TB, numLeaves int, dense bool) [][]byte {
+	tb.Helper()
+	rng := rand.New(rand.NewSource(9001))
+	leaves := make([][]byte, numLeaves)
+	for i := range numLeaves {
+		var b HCSBundle
+		hllP := uint8(12)
+		hllItems := 64
+		if dense {
+			hllItems = 3500
+		}
+		b.HLL = NewHCSHLL(hllP)
+		b.KLL = NewHCSKLL(64)
+		b.TopK = NewHCSSpaceSaving(16)
+		for j := range hllItems {
+			v := int64(i*500 + j)
+			if j%17 == 0 {
+				b.Moments.AddNull()
+				continue
+			}
+			b.Moments.AddInt64(v)
+			b.HLL.AddInt64(v)
+			if j < 160 {
+				b.KLL.Add(v + int64(rng.Intn(200)))
+				b.TopK.Add(int64(rng.Intn(32)), 1)
+			}
+		}
+		leaves[i] = MarshalHCS1Append(nil, &b)
+	}
+	return leaves
+}
+
+func TestHCSMergeScratchParityAndZeroAllocColdDecode(t *testing.T) {
+	for _, dense := range []bool{false, true} {
+		name := "sparse"
+		if dense {
+			name = "dense"
+		}
+		t.Run(name, func(t *testing.T) {
+			leaves := makeColdHCS1Leaves(t, 16, dense)
+
+			// Reference path via OpenHCS1 + Merge.
+			var refMoments HCSMoments
+			refHLL := NewHCSHLL(12)
+			refKLL := NewHCSKLL(64)
+			refTopK := NewHCSSpaceSaving(16)
+			for _, raw := range leaves {
+				b, err := OpenHCS1(raw)
+				if err != nil {
+					t.Fatalf("OpenHCS1: %v", err)
+				}
+				refMoments.Merge(b.Moments)
+				refHLL.Merge(b.HLL)
+				refKLL.Merge(b.KLL)
+				refTopK.Merge(b.TopK)
+			}
+
+			// New zero-alloc path via HCSMergeScratch.
+			sc := NewHCSMergeScratch(14, 64, 16) // intentionally reserve p=14 > leaf p=12
+			if err := sc.MergeLeavesBytes(leaves); err != nil {
+				t.Fatalf("MergeLeavesBytes: %v", err)
+			}
+			if sc.Moments != refMoments {
+				t.Fatalf("moments mismatch: got %+v want %+v", sc.Moments, refMoments)
+			}
+			if sc.HLL.Estimate() != refHLL.Estimate() {
+				t.Fatalf("HLL estimate mismatch: got %d want %d", sc.HLL.Estimate(), refHLL.Estimate())
+			}
+			if sc.HLL.IsDense() != refHLL.IsDense() {
+				t.Fatalf("HLL dense mismatch: got %v want %v", sc.HLL.IsDense(), refHLL.IsDense())
+			}
+			for _, q := range []float64{0.1, 0.5, 0.9} {
+				gotQ, okG := sc.Quantile(q)
+				wantQ, okW := refKLL.Quantile(q)
+				if okG != okW || gotQ != wantQ {
+					t.Fatalf("KLL q=%.1f mismatch: got (%d,%v) want (%d,%v)", q, gotQ, okG, wantQ, okW)
+				}
+			}
+			var topDst []HCSSpaceSavingEntry
+			topDst = sc.TopKInto(topDst, 8)
+			wantTop := refTopK.TopK(8)
+			if !slices.Equal(topDst, wantTop) {
+				t.Fatalf("TopK mismatch: got %+v want %+v", topDst, wantTop)
+			}
+
+			// DecodeInto parity against OpenHCS1.
+			refLeaf, err := OpenHCS1(leaves[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotLeaf, err := sc.DecodeInto(leaves[0])
+			if err != nil {
+				t.Fatalf("DecodeInto: %v", err)
+			}
+			if gotLeaf.Moments != refLeaf.Moments || gotLeaf.HLL.Estimate() != refLeaf.HLL.Estimate() {
+				t.Fatalf("DecodeInto mismatch")
+			}
+			gq, _ := gotLeaf.KLL.Quantile(0.5)
+			wq, _ := refLeaf.KLL.Quantile(0.5)
+			if gq != wq || !slices.Equal(gotLeaf.TopK.Entries, refLeaf.TopK.Entries) {
+				t.Fatalf("DecodeInto KLL/TopK mismatch")
+			}
+
+			// Fail-closed atomicity: corrupt leaf must not mutate sc.
+			if err := sc.MergeLeavesBytes(leaves); err != nil {
+				t.Fatal(err)
+			}
+			before := sc.Moments
+			bad := slices.Clone(leaves[0])
+			bad[len(bad)-1] ^= 0xff
+			if err := sc.MergeLeafBytes(bad); err == nil {
+				t.Fatal("expected error on corrupt leaf")
+			}
+			if sc.Moments != before {
+				t.Fatal("corrupt leaf mutated HCSMergeScratch state")
+			}
+			// Also test trailing byte rejection.
+			trailing := append(slices.Clone(leaves[0]), 0x00)
+			if err := sc.MergeLeafBytes(trailing); err == nil {
+				t.Fatal("expected error on trailing byte")
+			}
+
+			// Assert strict 0.00 allocs/run for cold-bytes decode & merge + quantile + topK + marshal.
+			var encBuf []byte
+			encBuf = MarshalHCS1Append(encBuf[:0], refLeaf)
+			for _, tc := range []struct {
+				label string
+				fn    func()
+			}{
+				{"MergeLeavesBytes", func() {
+					if err := sc.MergeLeavesBytes(leaves); err != nil {
+						panic(err)
+					}
+				}},
+				{"DecodeInto", func() {
+					if _, err := sc.DecodeInto(leaves[0]); err != nil {
+						panic(err)
+					}
+				}},
+				{"Quantile", func() { _, _ = sc.Quantile(0.5) }},
+				{"TopKInto", func() { topDst = sc.TopKInto(topDst[:0], 8) }},
+				{"MarshalHCS1Append", func() { encBuf = MarshalHCS1Append(encBuf[:0], refLeaf) }},
+			} {
+				tc.fn()
+				allocs := testing.AllocsPerRun(50, tc.fn)
+				if allocs != 0 {
+					t.Fatalf("%s/%s allocated %.2f allocs/run, want 0.00", name, tc.label, allocs)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkHCS1ColdDecodeAndMerge(b *testing.B) {
+	leaves := makeColdHCS1Leaves(b, 16, false)
+
+	b.Run("OpenHCS1_HeapPerLeaf_16Leaves", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			var m HCSMoments
+			h := NewHCSHLL(12)
+			k := NewHCSKLL(64)
+			ss := NewHCSSpaceSaving(16)
+			for _, raw := range leaves {
+				lb, err := OpenHCS1(raw)
+				if err != nil {
+					b.Fatal(err)
+				}
+				m.Merge(lb.Moments)
+				h.Merge(lb.HLL)
+				k.Merge(lb.KLL)
+				ss.Merge(lb.TopK)
+			}
+			_ = m
+		}
+	})
+
+	b.Run("HCSMergeScratch_16SparseLeaves", func(b *testing.B) {
+		sc := NewHCSMergeScratch(12, 64, 16)
+		if err := sc.MergeLeavesBytes(leaves); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if err := sc.MergeLeavesBytes(leaves); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	denseLeaves := makeColdHCS1Leaves(b, 16, true)
+	b.Run("HCSMergeScratch_16DenseLeaves", func(b *testing.B) {
+		sc := NewHCSMergeScratch(12, 64, 16)
+		if err := sc.MergeLeavesBytes(denseLeaves); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if err := sc.MergeLeavesBytes(denseLeaves); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

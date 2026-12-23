@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"reflect"
 	"slices"
 	"testing"
 )
@@ -383,6 +384,234 @@ func BenchmarkDML1VsVPK1Rewrite(b *testing.B) {
 		b.ResetTimer()
 		for range b.N {
 			_, _ = p.FilterSumInt64(&base, 1, 2, 10, 2, 100)
+		}
+	})
+}
+
+func dml1TypeHasPointer(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Ptr, reflect.UnsafePointer, reflect.Slice, reflect.Map, reflect.Chan, reflect.Func, reflect.Interface, reflect.String:
+		return true
+	case reflect.Array:
+		return dml1TypeHasPointer(t.Elem())
+	case reflect.Struct:
+		for i := range t.NumField() {
+			if dml1TypeHasPointer(t.Field(i).Type) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestDML1SlabPoolAndZeroAllocs(t *testing.T) {
+	if dml1TypeHasPointer(reflect.TypeOf(DML1Entry{})) {
+		t.Fatal("DML1Entry must be pointer-free (noscan)")
+	}
+	if dml1TypeHasPointer(reflect.TypeOf(dml1RowSlot{})) {
+		t.Fatal("dml1RowSlot must be pointer-free (noscan)")
+	}
+
+	const rows = 4096
+	schema, _, base, _ := buildDML1TestLeaf(t, rows)
+	pool, err := NewDML1SlabPool(DML1SlabPoolConfig{
+		MaxLogs:  2,
+		BaseRows: rows,
+		EntryCap: 128,
+		StrCap:   1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Exhaustion check.
+	p1, err := pool.Acquire(rows, uint16(len(schema.Cols)), schema.Hash())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := pool.Acquire(rows, uint16(len(schema.Cols)), schema.Hash())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Acquire(rows, uint16(len(schema.Cols)), schema.Hash()); err != ErrDML1PoolExhausted {
+		t.Fatalf("expected ErrDML1PoolExhausted, got %v", err)
+	}
+
+	// Burst overflow past initial EntryCap must remain correct and rebind on Release.
+	for i := range 200 {
+		if err := p2.UpdateInt64(uint32(i), 2, uint64(i+1), int64(i*3)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p2.PatchedRowCount() != 200 {
+		t.Fatalf("expected 200 patched rows, got %d", p2.PatchedRowCount())
+	}
+	pool.Release(p2)
+	pool.Release(p1)
+
+	// Re-acquire p2's slot and verify slab capacity was restored.
+	re1, err := pool.Acquire(rows, uint16(len(schema.Cols)), schema.Hash())
+	if err != nil {
+		t.Fatal(err)
+	}
+	re2, err := pool.Acquire(rows, uint16(len(schema.Cols)), schema.Hash())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cap(re1.entries) != 128 || cap(re2.entries) != 128 || len(re2.rowMap) != dml1NextMapCap(128) {
+		t.Fatalf("expected slab capacities restored after burst release: e1=%d e2=%d m2=%d",
+			cap(re1.entries), cap(re2.entries), len(re2.rowMap))
+	}
+	pool.Release(re2)
+	pool.Release(re1)
+
+	// Prepare serialized buffer for UnmarshalDML1Into zero-alloc check.
+	pSer, err := pool.Acquire(rows, uint16(len(schema.Cols)), schema.Hash())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 64 {
+		_ = pSer.UpdateInt64(uint32(i*3), 2, uint64(i+1), int64(100+i))
+	}
+	_ = pSer.UpdateBytes(5, 5, 100, []byte("slab-pooled-str"))
+	ser, err := pSer.MarshalAppend(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.Release(pSer)
+
+	// Verify 0.00 allocs/run for Acquire/128-distinct-row-updates/Release and UnmarshalDML1Into.
+	var encBuf []byte
+	for _, tc := range []struct {
+		name string
+		fn   func()
+	}{
+		{"Pool_Acquire_128Rows_Release", func() {
+			p, err := pool.Acquire(rows, uint16(len(schema.Cols)), schema.Hash())
+			if err != nil {
+				panic(err)
+			}
+			for i := range 128 {
+				if err := p.UpdateInt64(uint32(i*7), 2, uint64(i+1), int64(i)); err != nil {
+					panic(err)
+				}
+			}
+			pool.Release(p)
+		}},
+		{"Pool_UnmarshalDML1Into_and_Marshal", func() {
+			p, err := pool.Acquire(rows, uint16(len(schema.Cols)), schema.Hash())
+			if err != nil {
+				panic(err)
+			}
+			if err := UnmarshalDML1Into(ser, schema.Hash(), p); err != nil {
+				panic(err)
+			}
+			encBuf, err = p.MarshalAppend(encBuf[:0])
+			if err != nil {
+				panic(err)
+			}
+			pool.Release(p)
+		}},
+	} {
+		tc.fn()
+		if allocs := testing.AllocsPerRun(50, tc.fn); allocs != 0 {
+			t.Fatalf("%s allocated %.2f allocs/run, want 0.00", tc.name, allocs)
+		}
+	}
+
+	// Parity check for UnmarshalDML1Into vs UnmarshalDML1.
+	ref, err := UnmarshalDML1(ser, schema.Hash())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := pool.Acquire(rows, uint16(len(schema.Cols)), schema.Hash())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Release(dst)
+	if err := UnmarshalDML1Into(ser, schema.Hash(), dst); err != nil {
+		t.Fatal(err)
+	}
+	rc, rs := ref.FilterSumInt64(&base, 1, 2, 10, 2, 1000)
+	dc, ds := dst.FilterSumInt64(&base, 1, 2, 10, 2, 1000)
+	if rc != dc || rs != ds {
+		t.Fatalf("UnmarshalDML1Into parity mismatch: got (%d,%d) want (%d,%d)", dc, ds, rc, rs)
+	}
+	var sb []byte
+	_, sb, ok := dst.GetStringInto(&base, 5, 5, 1000, sb[:0])
+	if !ok || string(sb) != "slab-pooled-str" {
+		t.Fatalf("UnmarshalDML1Into string mismatch: got (%q,%v)", sb, ok)
+	}
+}
+
+func BenchmarkDML1SlabPool(b *testing.B) {
+	const rows = 4096
+	schema, _, _, _ := buildDML1TestLeaf(b, rows)
+	pool, err := NewDML1SlabPool(DML1SlabPoolConfig{
+		MaxLogs:  4,
+		BaseRows: rows,
+		EntryCap: 128,
+		StrCap:   1024,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("NewDML1PatchLog_128Rows_Heap", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			p, err := NewDML1PatchLog(rows, uint16(len(schema.Cols)), schema.Hash())
+			if err != nil {
+				b.Fatal(err)
+			}
+			for i := range 128 {
+				_ = p.UpdateInt64(uint32(i*7), 2, uint64(i+1), int64(i))
+			}
+		}
+	})
+
+	b.Run("DML1SlabPool_128Rows_ZeroAlloc", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			p, err := pool.Acquire(rows, uint16(len(schema.Cols)), schema.Hash())
+			if err != nil {
+				b.Fatal(err)
+			}
+			for i := range 128 {
+				_ = p.UpdateInt64(uint32(i*7), 2, uint64(i+1), int64(i))
+			}
+			pool.Release(p)
+		}
+	})
+
+	pSer, _ := pool.Acquire(rows, uint16(len(schema.Cols)), schema.Hash())
+	for i := range 64 {
+		_ = pSer.UpdateInt64(uint32(i*3), 2, uint64(i+1), int64(100+i))
+	}
+	ser, _ := pSer.MarshalAppend(nil)
+	pool.Release(pSer)
+
+	b.Run("UnmarshalDML1_Heap", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if _, err := UnmarshalDML1(ser, schema.Hash()); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("UnmarshalDML1Into_SlabPool", func(b *testing.B) {
+		p, _ := pool.Acquire(rows, uint16(len(schema.Cols)), schema.Hash())
+		defer pool.Release(p)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if err := UnmarshalDML1Into(ser, schema.Hash(), p); err != nil {
+				b.Fatal(err)
+			}
 		}
 	})
 }
