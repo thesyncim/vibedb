@@ -33,6 +33,8 @@ const (
 	compactStreamRankAffine
 	compactStreamStructural
 	compactStreamDictFSST
+	compactStreamCrossDelta
+	compactStreamCrossFD
 	compactStreamKindLimit
 	compactDictionaryHashThreshold = 16
 	compactDictionaryScanPreferred = 128
@@ -1944,6 +1946,14 @@ func (v compactStreamView) validate() error {
 		var col TableDictFSSTColumn
 		if err := v.dict.OpenFSSTColumn(v.data, &col); err != nil || col.rows != v.count {
 			return corrupt("dict-fsst data")
+		}
+	case compactStreamCrossDelta:
+		if !v.validateCrossDeltaSyntax() {
+			return corrupt("cross-delta data")
+		}
+	case compactStreamCrossFD:
+		if !v.validateCrossFDSyntax() {
+			return corrupt("cross-fd data")
 		}
 	case compactStreamPrefixInt:
 		if v.width != 0 || v.dictCount != 2 || len(v.data) < 2 ||
