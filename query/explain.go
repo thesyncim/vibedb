@@ -33,6 +33,7 @@ type ExplainAnalysis struct {
 	Rows               int
 	ActualAccessPath   string
 	Stats              ExecStats
+	EngineStats        *ExplainEngineStats
 }
 
 // Explain renders the prepared logical plan as compact, versioned JSON. It
@@ -64,6 +65,7 @@ type explainPlan struct {
 	Node                  string            `json:"node"`
 	Table                 string            `json:"table,omitempty"`
 	AccessPath            string            `json:"access_path"`
+	Engine                string            `json:"engine,omitempty"`
 	ColumnarProjectedCols *int              `json:"columnar_projected_cols,omitempty"`
 	Scope                 string            `json:"scope"`
 	FilterColumns         []string          `json:"filter_columns,omitempty"`
@@ -188,6 +190,16 @@ type explainAnalyze struct {
 	ElapsedNS               int64  `json:"elapsed_ns"`
 	Rows                    int    `json:"rows"`
 	ActualAccessPath        string `json:"actual_access_path,omitempty"`
+	Engine                  string `json:"engine,omitempty"`
+	WireCodec               string `json:"wire_codec,omitempty"`
+	WireBytes               uint64 `json:"wire_bytes,omitempty"`
+	ZonemapSkippedLeaves    uint64 `json:"zonemap_skipped_leaves,omitempty"`
+	ZonemapScannedLeaves    uint64 `json:"zonemap_scanned_leaves,omitempty"`
+	FallbackReason          string `json:"fallback_reason,omitempty"`
+	BuffersHit              uint64 `json:"buffers_hit,omitempty"`
+	BuffersRead             uint64 `json:"buffers_read,omitempty"`
+	Allocs                  uint64 `json:"allocs,omitempty"`
+	AllocBytes              uint64 `json:"alloc_bytes,omitempty"`
 	Workers                 int    `json:"workers"`
 	RowsTotal               uint64 `json:"rows_total"`
 	RowsScanned             uint64 `json:"rows_scanned"`
@@ -228,10 +240,12 @@ func newExplainAnalyze(analysis *ExplainAnalysis) *explainAnalyze {
 		return nil
 	}
 	s := analysis.Stats
-	return &explainAnalyze{
+	out := &explainAnalyze{
 		ElapsedNS:               analysis.ElapsedNanoseconds,
 		Rows:                    analysis.Rows,
 		ActualAccessPath:        analysis.ActualAccessPath,
+		Engine:                  resolveExplainEngine(analysis).String(),
+		ZonemapSkippedLeaves:    s.DataSkippedStripes,
 		Workers:                 s.Workers,
 		RowsTotal:               s.RowsTotal,
 		RowsScanned:             s.RowsScanned,
@@ -266,6 +280,20 @@ func newExplainAnalyze(analysis *ExplainAnalysis) *explainAnalyze {
 		JoinBuildRows:           s.JoinBuildRows,
 		JoinPairs:               s.JoinPairs,
 	}
+	if es := analysis.EngineStats; es != nil {
+		out.WireCodec = es.WireCodec.String()
+		out.WireBytes = es.WireBytes
+		if es.ZonemapSkippedLeaves != 0 {
+			out.ZonemapSkippedLeaves = es.ZonemapSkippedLeaves
+		}
+		out.ZonemapScannedLeaves = es.ZonemapScannedLeaves
+		out.FallbackReason = es.FallbackReason.String()
+		out.BuffersHit = es.BuffersHit
+		out.BuffersRead = es.BuffersRead
+		out.Allocs = es.Allocs
+		out.AllocBytes = es.AllocBytes
+	}
+	return out
 }
 
 func (p *plan) explainJSONAnalysis(
@@ -293,6 +321,7 @@ func (p *plan) explainJSONAnalysis(
 		Node:          node,
 		Table:         collection,
 		AccessPath:    explainAccessPath(sourcePlan.where, sourcePlan.valuePaths, len(sourcePlan.joins), options),
+		Engine:        predictExplainEngine(sourcePlan, options).String(),
 		Scope:         "logical",
 		FilterColumns: explainColumns(sourcePlan.valuePaths, sourcePlan.filterCols),
 		LateColumns:   explainColumns(sourcePlan.valuePaths, sourcePlan.lateCols),
