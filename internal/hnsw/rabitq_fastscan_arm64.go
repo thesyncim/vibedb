@@ -5,32 +5,27 @@ package hnsw
 import (
 	"math/bits"
 	"simd/archsimd"
-	"unsafe"
 )
 
 // rabitqFastScan4Impl scores 4 contiguous RaBitQ code vectors simultaneously,
 // loading each query bit-plane vector ONCE per 128 dimensions (4x fewer query
 // loads than single-vector scoring) and accumulating in Uint8x16 lanes for up
-// to 15 iterations (15 * 8 = 120 <= 255, zero overflow) before calling
-// ReduceSum (addv.16b) — cutting cross-lane reductions by up to 15x.
+// to 15 iterations (15 * 8 = 120 <= 255, zero overflow) before flushing —
+// cutting cross-lane reductions by up to 15x.
 func rabitqFastScan4Impl(codes4, planes []uint64, words int, out *[4]uint32) {
-	if words < 2 {
+	if words < 2 || len(planes) < 4*words || len(codes4) < 4*words {
 		rabitqFastScan4Scalar(codes4, planes, words, out)
 		return
 	}
 	var t [4][4]uint32 // [vec][plane]
-	if len(planes) < 4*words || len(codes4) < 4*words {
-		rabitqFastScan4Scalar(codes4, planes, words, out)
-		return
-	}
-	p0Base := unsafe.Pointer(&planes[0])
-	p1Base := unsafe.Pointer(&planes[words])
-	p2Base := unsafe.Pointer(&planes[2*words])
-	p3Base := unsafe.Pointer(&planes[3*words])
-	c0Base := unsafe.Pointer(&codes4[0])
-	c1Base := unsafe.Pointer(&codes4[words])
-	c2Base := unsafe.Pointer(&codes4[2*words])
-	c3Base := unsafe.Pointer(&codes4[3*words])
+	p0 := planes[0:words:words]
+	p1 := planes[words : 2*words : 2*words]
+	p2 := planes[2*words : 3*words : 3*words]
+	p3 := planes[3*words : 4*words : 4*words]
+	c0 := codes4[0:words:words]
+	c1 := codes4[words : 2*words : 2*words]
+	c2 := codes4[2*words : 3*words : 3*words]
+	c3 := codes4[3*words : 4*words : 4*words]
 
 	w := 0
 	for w+2 <= words {
@@ -40,31 +35,30 @@ func rabitqFastScan4Impl(codes4, planes []uint64, words int, out *[4]uint32) {
 		var a30, a31, a32, a33 archsimd.Uint8x16
 		steps := 0
 		for ; steps < 15 && w+2 <= words; steps, w = steps+1, w+2 {
-			off := uintptr(w) * 8
-			v0 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(p0Base, off)))
-			v1 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(p1Base, off)))
-			v2 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(p2Base, off)))
-			v3 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(p3Base, off)))
+			v0 := archsimd.LoadUint64x2Array((*[2]uint64)(p0[w : w+2])).ReshapeToUint8s()
+			v1 := archsimd.LoadUint64x2Array((*[2]uint64)(p1[w : w+2])).ReshapeToUint8s()
+			v2 := archsimd.LoadUint64x2Array((*[2]uint64)(p2[w : w+2])).ReshapeToUint8s()
+			v3 := archsimd.LoadUint64x2Array((*[2]uint64)(p3[w : w+2])).ReshapeToUint8s()
 
-			d0 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(c0Base, off)))
+			d0 := archsimd.LoadUint64x2Array((*[2]uint64)(c0[w : w+2])).ReshapeToUint8s()
 			a00 = a00.Add(d0.And(v0).OnesCount())
 			a01 = a01.Add(d0.And(v1).OnesCount())
 			a02 = a02.Add(d0.And(v2).OnesCount())
 			a03 = a03.Add(d0.And(v3).OnesCount())
 
-			d1 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(c1Base, off)))
+			d1 := archsimd.LoadUint64x2Array((*[2]uint64)(c1[w : w+2])).ReshapeToUint8s()
 			a10 = a10.Add(d1.And(v0).OnesCount())
 			a11 = a11.Add(d1.And(v1).OnesCount())
 			a12 = a12.Add(d1.And(v2).OnesCount())
 			a13 = a13.Add(d1.And(v3).OnesCount())
 
-			d2 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(c2Base, off)))
+			d2 := archsimd.LoadUint64x2Array((*[2]uint64)(c2[w : w+2])).ReshapeToUint8s()
 			a20 = a20.Add(d2.And(v0).OnesCount())
 			a21 = a21.Add(d2.And(v1).OnesCount())
 			a22 = a22.Add(d2.And(v2).OnesCount())
 			a23 = a23.Add(d2.And(v3).OnesCount())
 
-			d3 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(c3Base, off)))
+			d3 := archsimd.LoadUint64x2Array((*[2]uint64)(c3[w : w+2])).ReshapeToUint8s()
 			a30 = a30.Add(d3.And(v0).OnesCount())
 			a31 = a31.Add(d3.And(v1).OnesCount())
 			a32 = a32.Add(d3.And(v2).OnesCount())
@@ -96,11 +90,11 @@ func rabitqFastScan4Impl(codes4, planes []uint64, words int, out *[4]uint32) {
 		t[3][3] += flush(a33)
 	}
 	if w < words {
-		q0 := planes[w]
-		q1 := planes[words+w]
-		q2 := planes[2*words+w]
-		q3 := planes[3*words+w]
-		for j, cv := range [4]uint64{codes4[w], codes4[words+w], codes4[2*words+w], codes4[3*words+w]} {
+		q0 := p0[w]
+		q1 := p1[w]
+		q2 := p2[w]
+		q3 := p3[w]
+		for j, cv := range [4]uint64{c0[w], c1[w], c2[w], c3[w]} {
 			t[j][0] += uint32(bits.OnesCount64(cv & q0))
 			t[j][1] += uint32(bits.OnesCount64(cv & q1))
 			t[j][2] += uint32(bits.OnesCount64(cv & q2))
@@ -122,18 +116,18 @@ func rabitqLUTScan16Impl(blk, lut []byte, byteGroups int, out *[16]uint32) {
 		return
 	}
 	mask0F := archsimd.BroadcastUint8x16(0x0f)
-	blkBase := unsafe.Pointer(&blk[0])
-	lutBase := unsafe.Pointer(&lut[0])
+	blk = blk[: byteGroups*16 : byteGroups*16]
+	lut = lut[: byteGroups*32 : byteGroups*32]
 	g := 0
 	for g < byteGroups {
 		var accLo, accHi archsimd.Uint16x8
 		end := min(g+128, byteGroups)
 		for ; g < end; g++ {
-			bOff := uintptr(g) * 16
-			lOff := uintptr(g) * 32
-			packed := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(blkBase, bOff)))
-			tabLo := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(lutBase, lOff)))
-			tabHi := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(lutBase, lOff+16)))
+			bOff := g * 16
+			lOff := g * 32
+			packed := archsimd.LoadUint8x16Array((*[16]uint8)(blk[bOff : bOff+16]))
+			tabLo := archsimd.LoadUint8x16Array((*[16]uint8)(lut[lOff : lOff+16]))
+			tabHi := archsimd.LoadUint8x16Array((*[16]uint8)(lut[lOff+16 : lOff+32]))
 
 			rLo := tabLo.LookupOrZero(packed.And(mask0F))
 			rHi := tabHi.LookupOrZero(packed.ShiftAllRight(4))
