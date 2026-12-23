@@ -308,21 +308,6 @@ func (o *primaryUnifiedOverlay) latestBucketRecords(
 	return o.sortLatestBucketRecords(dst, n)
 }
 
-func (o *primaryUnifiedOverlay) latestBucketRecordsFromHead(
-	dst *[storeio.CommonPrimaryLeafWideSlots]uint16,
-	bucket storeio.BucketID,
-	head uint32,
-	afterGeneration, generation uint64,
-) (int, error) {
-	n, err := o.latestBucketRecordsUnorderedFromHead(
-		dst, bucket, head, afterGeneration, generation,
-	)
-	if err != nil || n == 0 {
-		return n, err
-	}
-	return o.sortLatestBucketRecords(dst, n)
-}
-
 func (o *primaryUnifiedOverlay) bucketMultiSlot(bucket storeio.BucketID) bool {
 	if o == nil || !o.directoryReady.Load() {
 		return false
@@ -860,17 +845,6 @@ func (o *primaryUnifiedOverlay) recordFoldBoundary(generation uint64) {
 		return
 	}
 	appendFoldBoundary(o.foldInline[:], &o.foldCount, &o.foldOverflow, generation)
-}
-
-func (o *primaryUnifiedOverlay) bucketFolded(bucket storeio.BucketID) uint64 {
-	if o == nil || !o.hasBucketFold.Load() {
-		return 0
-	}
-	slot, found := o.bucketSlot(bucket)
-	if !found {
-		return 0
-	}
-	return o.buckets[slot].foldedGen.Load()
 }
 
 func (o *primaryUnifiedOverlay) bucketStaleBefore(bucket storeio.BucketID, generation uint64) uint64 {

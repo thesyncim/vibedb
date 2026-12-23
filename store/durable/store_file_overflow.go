@@ -56,29 +56,6 @@ func (c *Table) primaryOverflowPageCount(length int) int {
 	return 1 + (length-1)/perPage
 }
 
-// primaryOverflowExtentGeometry returns the uncompressed value bytes and
-// worst-case rounded extent length for the next page of an overflow chain.
-func (c *Table) primaryOverflowExtentGeometry(remaining int) (
-	piece int, extent uint32, ok bool,
-) {
-	quantum := uint64(c.options.PageSize)
-	maximum := uint64(c.options.MaxPageSize)
-	if remaining <= 0 || quantum == 0 || maximum < primaryOverflowPageOverhead {
-		return 0, 0, false
-	}
-	perPage := c.options.MaxPageSize - primaryOverflowPageOverhead
-	piece = min(perPage, remaining)
-	raw := uint64(primaryOverflowPageOverhead) + uint64(piece)
-	if raw > math.MaxUint64-(quantum-1) {
-		return 0, 0, false
-	}
-	rounded := (raw + quantum - 1) / quantum * quantum
-	if rounded < quantum || rounded > maximum || rounded > math.MaxUint32 {
-		return 0, 0, false
-	}
-	return piece, uint32(rounded), true
-}
-
 // primaryOverflowPieceExtent returns the exact quantum-aligned extent size for
 // piece after applying storeio's transparent LZ4 savings gate.
 func (c *Table) primaryOverflowPieceExtent(piece []byte) (uint32, bool) {

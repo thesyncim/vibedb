@@ -37,13 +37,6 @@ type catalogObjectFollower struct {
 	loaded [catalogObjectStatistics + 1]map[string][sha256.Size]byte
 }
 
-func (f *catalogObjectFollower) loadedDigest(kind catalogObjectKind, name string) ([sha256.Size]byte, bool) {
-	f.loadedMu.Lock()
-	defer f.loadedMu.Unlock()
-	d, ok := f.loaded[kind][name]
-	return d, ok
-}
-
 func (f *catalogObjectFollower) loadedNames(kind catalogObjectKind) map[string][sha256.Size]byte {
 	f.loadedMu.Lock()
 	defer f.loadedMu.Unlock()

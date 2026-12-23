@@ -15,10 +15,6 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-// primaryExactTermPostings maps a posting tile ID to its live slot mask (chunk
-// 0 only; each tile is one 64-slot bucket quadrant) while building one term.
-type primaryExactTermPostings map[uint32]uint64
-
 // primaryExactLeaf is one resident spanned term leaf: a bounded slice of one
 // physical index's ordered term sequence produced by the deterministic content-defined
 // cutter. encoded is the canonical IndexTermLeaf byte stream; it is GC-owned

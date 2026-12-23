@@ -631,43 +631,6 @@ func (c *Table) visitRangeRawCurrentBaseUntilFast(
 	}
 }
 
-func (c *Table) visitRangeRawCurrentBaseUntil(
-	cursor *storeio.PrimaryGraphCursor,
-	decoder *storeio.CompactPrimaryScanDecoder,
-	limit int,
-	scratch []byte,
-	bounds storeio.CommonPrimaryLeafBounds,
-	fn func(key, value []byte) error,
-) ([]byte, error) {
-	if cursor == nil || fn == nil {
-		return scratch, storeio.ErrCommonPrimaryLeafCorrupt
-	}
-	for {
-		cursor.AdoptSpliceScratch(scratch)
-		key, ref, err := cursor.VisitCurrentLeafInlineUntilDecoded(
-			decoder, limit, fn,
-		)
-		scratch = cursor.ReleaseSpliceScratch()
-		if err != nil {
-			return scratch, err
-		}
-		if ref == (storeio.PageRef{}) {
-			return scratch, nil
-		}
-		keyBytes := len(key)
-		scratch = append(scratch[:0], key...)
-		scratch, err = c.appendPrimaryOverflowValue(
-			scratch, ref, bounds,
-		)
-		if err != nil {
-			return scratch, err
-		}
-		if err = fn(scratch[:keyBytes:keyBytes], scratch[keyBytes:]); err != nil {
-			return scratch, err
-		}
-	}
-}
-
 // RangeRaw visits live rows in bytewise lexical key order. key and value are
 // borrowed only for the callback; overflow values reuse one bounded buffer.
 // Returning an error stops the scan immediately.

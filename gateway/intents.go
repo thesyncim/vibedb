@@ -37,13 +37,6 @@ func writeAccessScopes(
 	return bits, scopes
 }
 
-func readAccessScopes(
-	bound *BoundPlan,
-	target distribution.Target,
-) (uint8, []distributedtxn.IntentScope) {
-	return readAccessScopesInto(bound, target, nil)
-}
-
 func readAccessScopesInto(
 	bound *BoundPlan,
 	target distribution.Target,

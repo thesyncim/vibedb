@@ -1659,13 +1659,6 @@ func appendQuotedSQLIdentifier(dst []byte, name string) []byte {
 	return append(dst, '"')
 }
 
-func formatGatewayTableRef(name string) string {
-	if strings.HasPrefix(name, "pg_temp.") {
-		return "pg_temp." + quoteSQLIdentifier(strings.TrimPrefix(name, "pg_temp."))
-	}
-	return quoteSQLIdentifier(name)
-}
-
 func queryCellToDriverArg(cell query.Cell, wholeDoc bool) (any, error) {
 	if cell.IsNull() {
 		return nil, nil
