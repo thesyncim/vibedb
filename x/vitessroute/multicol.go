@@ -24,34 +24,37 @@ import (
 //
 // Provenance: ALGO-VITESS-MULTICOL-001.
 func resolveColumnBytes(columnCount int, columnBytes string, present bool) ([]int, error) {
-	var parts []string
-	if present {
-		parts = strings.Split(columnBytes, ",")
-	}
-	if len(parts) > columnCount {
-		return nil, &ConfigError{Reason: "column_bytes lists more entries than column_count"}
-	}
-
 	widths := make([]int, columnCount)
-	defined := make([]bool, columnCount)
+	var defined [distribution.KeyspaceWidth]bool
 	bytesUsed := 0
 	definedCount := 0
-	for idx, part := range parts {
-		if part == "" {
-			// Vitess treats an empty entry as an unspecified column.
-			continue
+	if present {
+		rest := columnBytes
+		idx := 0
+		for {
+			part, next, hasMore := strings.Cut(rest, ",")
+			if idx >= columnCount {
+				return nil, &ConfigError{Reason: "column_bytes lists more entries than column_count"}
+			}
+			if part != "" {
+				w, err := strconv.Atoi(part)
+				if err != nil {
+					return nil, &ConfigError{Reason: "column_bytes entry is not an integer"}
+				}
+				if w < 0 {
+					return nil, &ConfigError{Reason: "column_bytes entry is negative"}
+				}
+				widths[idx] = w
+				defined[idx] = true
+				bytesUsed += w
+				definedCount++
+			}
+			idx++
+			if !hasMore {
+				break
+			}
+			rest = next
 		}
-		w, err := strconv.Atoi(part)
-		if err != nil {
-			return nil, &ConfigError{Reason: "column_bytes entry is not an integer"}
-		}
-		if w < 0 {
-			return nil, &ConfigError{Reason: "column_bytes entry is negative"}
-		}
-		widths[idx] = w
-		defined[idx] = true
-		bytesUsed += w
-		definedCount++
 	}
 
 	pendingCol := columnCount - definedCount
@@ -93,22 +96,23 @@ func resolveColumnBytes(columnCount int, columnBytes string, present bool) ([]in
 // range Vitess NewKeyRangeFromPrefix derives from the partial keyspace id.
 //
 // Provenance: ALGO-VITESS-MULTICOL-001.
-func mapMultiCol(columnBytes []int, values []distribution.Scalar) (distribution.DestinationSet, error) {
-	ksid := make([]byte, 0, distribution.KeyspaceWidth)
+func mapMultiCol(columnBytes []uint8, values []distribution.Scalar) (distribution.DestinationSet, error) {
+	var ksid [distribution.KeyspaceWidth]byte
+	ksidLen := 0
 	for idx := range values {
 		h, err := xxhashPoint(values[idx])
 		if err != nil {
 			return distribution.DestinationSet{}, err
 		}
-		ksid = append(ksid, h[:columnBytes[idx]]...)
+		w := int(columnBytes[idx])
+		copy(ksid[ksidLen:ksidLen+w], h[:w])
+		ksidLen += w
 	}
 
 	if len(values) == len(columnBytes) {
-		var p distribution.KeyspacePoint
-		copy(p[:], ksid) // ksid is exactly 8 bytes for a full key
-		return distribution.DestinationSet{Points: []distribution.KeyspacePoint{p}}, nil
+		return distribution.DestinationSet{Points: []distribution.KeyspacePoint{ksid}}, nil
 	}
-	return distribution.DestinationSet{Ranges: []distribution.KeyRange{prefixRange(ksid)}}, nil
+	return distribution.DestinationSet{Ranges: []distribution.KeyRange{prefixRange(ksid[:ksidLen])}}, nil
 }
 
 // prefixRange reproduces Vitess NewKeyRangeFromPrefix/addOne for a partial
@@ -123,10 +127,10 @@ func prefixRange(prefix []byte) distribution.KeyRange {
 	var start distribution.KeyspacePoint
 	copy(start[:], prefix)
 
-	end := make([]byte, len(prefix))
-	copy(end, prefix)
+	var end [distribution.KeyspaceWidth]byte
+	copy(end[:len(prefix)], prefix)
 	overflow := true
-	for i := len(end) - 1; i >= 0; i-- {
+	for i := len(prefix) - 1; i >= 0; i-- {
 		if end[i] < 0xff {
 			end[i]++
 			overflow = false
@@ -138,7 +142,5 @@ func prefixRange(prefix []byte) distribution.KeyRange {
 		return distribution.KeyRange{Start: start, End: distribution.KeyspaceEnd{Max: true}}
 	}
 
-	var endPoint distribution.KeyspacePoint
-	copy(endPoint[:], end)
-	return distribution.KeyRange{Start: start, End: distribution.KeyspaceEnd{Point: endPoint}}
+	return distribution.KeyRange{Start: start, End: distribution.KeyspaceEnd{Point: end}}
 }

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -158,12 +159,33 @@ func buildKeyspace(raw rawKeyspace) (*Keyspace, error) {
 // not own: duplicate-member rejection and NUL-free decoded strings. The index
 // is byte-backed and bounded; decoded-key hashes are computed directly from
 // string tokens, so identities are never materialized as Go strings.
+var vschemaIndexPool = sync.Pool{
+	New: func() any {
+		buf := make([]vibejson.IndexEntry, 0, 64)
+		return &buf
+	},
+}
+
 func validateVSchemaJSON(data []byte) error {
 	needed, err := vibejson.RequiredIndexEntries(data)
 	if err != nil {
 		return err
 	}
-	index, err := vibejson.BuildIndexOptions(data, make([]vibejson.IndexEntry, needed), document.IndexOptions{
+	var entries []vibejson.IndexEntry
+	if needed <= 4096 {
+		bufPtr := vschemaIndexPool.Get().(*[]vibejson.IndexEntry)
+		if cap(*bufPtr) < needed {
+			*bufPtr = make([]vibejson.IndexEntry, needed)
+		}
+		entries = (*bufPtr)[:needed]
+		defer func() {
+			*bufPtr = (*bufPtr)[:0]
+			vschemaIndexPool.Put(bufPtr)
+		}()
+	} else {
+		entries = make([]vibejson.IndexEntry, needed)
+	}
+	index, err := vibejson.BuildIndexOptions(data, entries, document.IndexOptions{
 		MaxDepth: maxVSchemaJSONDepth,
 		HashKeys: false,
 	})
@@ -171,6 +193,11 @@ func validateVSchemaJSON(data []byte) error {
 		return err
 	}
 	return validateVSchemaNode(index.Root())
+}
+
+type vschemaSeenEntry struct {
+	hash uint32
+	node vibejson.Node
 }
 
 func validateVSchemaNode(node vibejson.Node) error {
@@ -188,8 +215,36 @@ func validateVSchemaNode(node vibejson.Node) error {
 		}
 	case document.Object:
 		count, _ := node.ObjectLen()
-		seen := make(map[uint32]vibejson.Node, count)
 		iter, _ := node.ObjectIter()
+		if count <= 16 {
+			var seenBuf [16]vschemaSeenEntry
+			seenLen := 0
+			for key, value, ok := iter.Next(); ok; key, value, ok = iter.Next() {
+				if jsonStringContainsNUL(key) {
+					return errors.New("NUL in decoded object member")
+				}
+				hash := hashDecodedJSONString(key)
+				found := false
+				for i := range seenLen {
+					if seenBuf[i].hash == hash {
+						found = true
+						if duplicateVSchemaKey(node, key, seenBuf[i].node) {
+							return fmt.Errorf("duplicate object member %s", key.Raw().Bytes())
+						}
+						break
+					}
+				}
+				if !found {
+					seenBuf[seenLen] = vschemaSeenEntry{hash: hash, node: key}
+					seenLen++
+				}
+				if err := validateVSchemaNode(value); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		seen := make(map[uint32]vibejson.Node, count)
 		for key, value, ok := iter.Next(); ok; key, value, ok = iter.Next() {
 			if jsonStringContainsNUL(key) {
 				return errors.New("NUL in decoded object member")
@@ -307,14 +362,24 @@ func buildMultiCol(params map[string]string) (distribution.Mapper, error) {
 	if !ok {
 		return nil, &ConfigError{Reason: "multicol requires the column_vindex param"}
 	}
-	subVindexes := strings.Split(vindexStr, ",")
-	if len(subVindexes) != count {
-		return nil, &ConfigError{Reason: "column_vindex must list exactly column_count sub-vindexes"}
-	}
-	for _, name := range subVindexes {
+	rest := vindexStr
+	seenVindexes := 0
+	for {
+		name, next, hasMore := strings.Cut(rest, ",")
+		seenVindexes++
+		if seenVindexes > count {
+			return nil, &ConfigError{Reason: "column_vindex must list exactly column_count sub-vindexes"}
+		}
 		if strings.TrimSpace(name) != "xxhash" {
 			return nil, &ConfigError{Reason: "multicol sub-vindexes must all be xxhash"}
 		}
+		if !hasMore {
+			break
+		}
+		rest = next
+	}
+	if seenVindexes != count {
+		return nil, &ConfigError{Reason: "column_vindex must list exactly column_count sub-vindexes"}
 	}
 
 	bytesStr, present := params[paramColumnBytes]
