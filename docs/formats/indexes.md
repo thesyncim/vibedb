@@ -4,11 +4,14 @@
 
 How are learned primary-key routers, flat single-layer vector graphs, and
 Block-Max WAND full-text posting indexes laid out and validated? This document
-specifies the byte layouts verified at revision `155c7b0d8`.
+specifies the byte layouts verified at revision `e0e0c5707`.
 
 ## Contents
 
 - [`VLI2` multi-level PGM learned index](#vli2-multi-level-pgm-learned-index)
+- [`RS01` (`RS1`) single-pass RadixSpline learned index](#rs01-rs1-single-pass-radixspline-learned-index)
+- [`VRB1` 64-bit banded Ribbon semi-join filter](#vrb1-64-bit-banded-ribbon-semi-join-filter)
+- [`SRF1` SuRF fast succinct trie range filter](#srf1-surf-fast-succinct-trie-range-filter)
 - [`VVR1` Vamana + RaBitQ-ex vector graph](#vvr1-vamana--rabitq-ex-vector-graph)
 - [`PGB1` and `BP1S` BP128 Block-Max WAND full-text index](#pgb1-and-bp1s-bp128-block-max-wand-full-text-index)
 
@@ -59,6 +62,110 @@ checks full Castagnoli CRC32C before trusting any offset, and validates every
 level offset and segment invariant (key monotonicity, finite non-negative slope,
 bounded intercept). Construction stops adding upper levels once the top level
 has `<= 16` segments (`vli2TopLinearThreshold = 16`).
+
+---
+
+## `RS01` (`RS1`) single-pass RadixSpline learned index
+
+Authoritative source: [`query/sota_radix_spline_index.go`](../../query/sota_radix_spline_index.go).
+
+The serialized magic bytes are ASCII **`"RS01"`** (`0x31305352` LE). `RS1`
+combines a flat radix lookup table with exact 128-bit integer streaming spline
+knots guaranteeing `lower_bound(keys, key)` falls within `±epsilon`.
+
+### Header (40 bytes, little-endian)
+
+| Offset | Length | Type | Field / constraint |
+| ---: | ---: | --- | --- |
+| 0 | 4 | ASCII | Magic `"RS01"` |
+| 4 | 1 | `u8` | Version `1` |
+| 5 | 1 | `u8` | `keyKind`: `0=uint64`, `1=int64` (sign-bit flipped) |
+| 6 | 1 | `u8` | `radixBits` in `[1, 16]` (`RadixSplineDefaultBits = 16`) |
+| 7 | 1 | `u8` | `radixShift` in `[0, 64]` |
+| 8 | 4 | `u32` | `epsilon` in `[1, 1<<20]` (`RadixSplineDefaultEpsilon = 32`) |
+| 12 | 4 | `u32` | `splineCount` (`0` iff `numKeys == 0`) |
+| 16 | 8 | `u64` | `numKeys` |
+| 24 | 8 | `u64` | `minKey` (`<= maxKey` when `numKeys > 0`) |
+| 32 | 8 | `u64` | `maxKey` |
+
+### Body and trailer
+
+1. **Radix table** (`((1 << radixBits) + 1) * 4` bytes, LE `u32`):
+   - `radix[0] == 0`, non-decreasing, bounded by `splineCount - 1`, final entry equals `splineCount - 1`.
+2. **Spline knots** (`splineCount * 16` bytes, LE):
+   - `[0, 8)` `key: u64` (strictly ascending; first equals `minKey`, last equals `maxKey`).
+   - `[8, 16)` `pos: u64` (non-decreasing, `<= numKeys`).
+3. **Trailer** (4 B LE): Castagnoli CRC32C over `[0, len-4)`.
+
+`OpenRadixSplineInto` verifies exact `uint64` length, CRC32C before touching
+tables, radix monotonicity, and knot ordering with zero allocations.
+
+---
+
+## `VRB1` 64-bit banded Ribbon semi-join filter
+
+Authoritative source: [`query/sota_ribbon_semijoin_filter.go`](../../query/sota_ribbon_semijoin_filter.go).
+
+Bit-sliced 64-bit GF(2) banded linear-system filter for semi-join pushdown,
+`IN (...)` pruning, and broadcast predicates (`fpBits` in `[1, 16]`, default
+`8` for FPR `2^-8`).
+
+### Header (24 bytes, little-endian)
+
+| Offset | Length | Type | Field / constraint |
+| ---: | ---: | --- | --- |
+| 0 | 4 | ASCII | Magic `"VRB1"` |
+| 4 | 1 | `u8` | Version `1` |
+| 5 | 1 | `u8` | `fpBits` in `[1, 16]` |
+| 6 | 2 | `u16` | Reserved (must be `0`) |
+| 8 | 8 | `u64` | `seed` |
+| 16 | 4 | `u32` | `numKeys` |
+| 20 | 4 | `u32` | `numSlots` (`<= 1<<28`; `0` iff `numKeys == 0`, else `>= numKeys`) |
+
+Payload: `numBlocks * fpBits * 8` bytes (LE `u64` words, where
+`numBlocks = ceil(numSlots / 64)` when `numSlots > 0`, else `0`).
+Trailing 4-byte LE Castagnoli CRC32C covers `[0, len-4)`.
+In memory, `UnmarshalRibbonFilterInto` appends one zero guard block of
+`fpBits` words so branchless probes avoid end-of-slice bounds branches.
+
+---
+
+## `SRF1` SuRF fast succinct trie range filter
+
+Authoritative source: [`internal/storeio/surf_filter.go`](../../internal/storeio/surf_filter.go).
+
+Encodes sorted unique byte keys as an upper LOUDS-Dense level stack and lower
+LOUDS-Sparse level stack with optional hash or order-preserving real suffixes.
+
+### Header (48 bytes, little-endian)
+
+| Offset | Length | Type | Field / constraint |
+| ---: | ---: | --- | --- |
+| 0 | 4 | ASCII | Magic `"SRF1"` |
+| 4 | 1 | `u8` | Version `1` |
+| 5 | 1 | `u8` | `suffixType`: `0=SuRFSuffixNone`, `1=SuRFSuffixHash`, `2=SuRFSuffixReal` |
+| 6 | 1 | `u8` | `suffixBits` (`0` for None; `[1, 16]` for Hash/Real) |
+| 7 | 1 | `u8` | Reserved (must be `0`) |
+| 8 | 4 | `u32` | `keyCount` |
+| 12 | 4 | `u32` | `denseLevels` |
+| 16 | 4 | `u32` | `denseNodes` (`> 0` iff `denseLevels > 0`) |
+| 20 | 4 | `u32` | `sparseNodes` |
+| 24 | 4 | `u32` | `sparseEdges` |
+| 28 | 4 | `u32` | `densePrefixLeaves` (`<= denseLeaves`) |
+| 32 | 4 | `u32` | `denseLeaves` (`<= totalLeaves`) |
+| 36 | 4 | `u32` | `sparsePrefixLeaves` (`<= totalLeaves - denseLeaves`) |
+| 40 | 4 | `u32` | `totalLeaves` |
+| 44 | 4 | `u32` | `sparseChildBase` (`<= sparseNodes`) |
+
+Payload order (contiguous):
+`dLabels`, `dLabelsRank`, `dChild`, `dChildRank`, `dPrefix`, `dPrefixRank`,
+`sLabels`, `sLOUDS`, `sLOUDSRank`, `sLOUDSStart`, `sChild`, `sChildRank`,
+`sPrefix`, `sPrefixRank`, `suffixes` (`ceil(totalLeaves * suffixBits / 8)` B).
+Trailing 4-byte LE Castagnoli CRC32C covers `[0, len-4)`.
+`OpenSuRFFilterInto` bounds total size (`<= 256 MiB`), guards `denseNodes * 256`,
+verifies exact `uint64` length and CRC32C, and checks exact popcounts of
+`sLOUDS == sparseNodes` (when `sparseEdges > 0`), `dPrefix == densePrefixLeaves`,
+and `sPrefix == sparsePrefixLeaves`.
 
 ---
 

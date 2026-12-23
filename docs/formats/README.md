@@ -3,10 +3,10 @@
 [Documentation](../README.md) · [Format 0](../format.md)
 
 This directory specifies the byte-level layouts of VibeDB's columnar storage
-leaves, sidecar bundles, binary WAL framing, and secondary index formats at
-repository revision `155c7b0d8`. Format 0 page envelopes, root slots, redo
-journals, cross-table markers, and replicated state records remain in
-[Format 0 on disk](../format.md).
+leaves, sidecar bundles, binary WAL framing, secondary index formats, and
+distributed exchange/replication encodings at repository revision `e0e0c5707`.
+Format 0 page envelopes, root slots, redo journals, cross-table markers, and
+replicated state records remain in [Format 0 on disk](../format.md).
 
 **All formats are unstable development formats.** Incompatible changes may
 reuse version byte `1` without backwards compatibility. Decoders must use
@@ -17,9 +17,11 @@ or failing checksums.
 
 | Specification | Question it answers |
 | --- | --- |
-| [Storage leaves and sidecar bundle](storage-leaves.md) | How are `VPK1`/`VPT2` leaves, `ALP1`, `FSST`, `BWV1`, `VPC2`, `VCC2`/`VCD1`/`VFD1`, `VRS1`/`VRT1`/`TVR1`, `DML1`, and `VSB1` (`VZM1`, `TBI1`/`BSI1`, `TDI1`/`VBD1`, `TVC1`, `VCS1`), `VSK1`, and `HCS1` laid out and validated? |
-| [WAL and durability](wal-and-durability.md) | How does the `VJW` codec family frame `VJW1` compressed journal batches, `VJW2` standalone binary WAL records, and `SMF1` checkpoint manifests, and how do torn-tail and corruption rules differ? |
-| [Indexes](indexes.md) | How are `VLI2` PGM learned indexes, `VVR1` Vamana + RaBitQ-ex vector graphs, and `PGB1`/`BP1S` BP128 Block-Max WAND full-text indexes encoded and checked? |
+| [Storage leaves and sidecar bundle](storage-leaves.md) | How are `VPK1`/`VPT2` leaves, `ALP1`, `FSST`, `BWV1` (ByteSlice and BitWeaving/V), `VPC2`, `CSC1`, `VCC2`/`VCD1`/`VFD1`, `VRS1`/`VRT1`/`TVR1`, `DML1`, `VSB1` (`VZM1`, `TBI1`/`BSI1`, `TDI1`/`VBD1`, `TVC1`, `VCS1`), `VBM1`, `VSK1`, and `HCS1` laid out and validated? |
+| [WAL and durability](wal-and-durability.md) | How do the `VJW` codec family (`VJW1`/`VJW2`), `VGCB` group-commit batch envelopes, and `SMF1` checkpoint manifests frame records, and how do torn-tail and corruption rules differ? |
+| [Indexes](indexes.md) | How are `VLI2` PGM learned indexes, `RS01` (`RS1`) RadixSpline learned indexes, `VRB1` banded Ribbon filters, `SRF1` SuRF range filters, `VVR1` Vamana + RaBitQ-ex vector graphs, and `PGB1`/`BP1S` BP128 Block-Max WAND full-text indexes encoded and checked? |
+| [Distributed exchange and replication](distributed-and-replication.md) | How are `VCR1` Raft batches, `VDS1` Merkle delta snapshots, `VZT1` shard streams, and `XCB2` exchange blocks framed? |
+| [Wire protocols](wire-protocols.md) | How are transport, RPC, and client wire frames encoded? |
 
 ## Conventions
 
@@ -49,7 +51,8 @@ against its authoritative source file.
 | `VPT2` | `0x32545056` | Multi-leaf `VPK1` + `VLI2` table container (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/vpk2_vli2_table.go`](../../internal/storeio/vpk2_vli2_table.go) |
 | `VPC2` | `0x32435056` | Per-column codec cascade frame (v1); see [context note](#context-disambiguation) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/vpk2_codec_cascade.go`](../../internal/storeio/vpk2_codec_cascade.go) |
 | `ALP1` | `0x31504c41` | Adaptive lossless float64 / decimal block (v1) | LE; optional trailing 4 B (`flags & 1`) over `[0, len-4)` | [`internal/storeio/alp_codec.go`](../../internal/storeio/alp_codec.go) |
-| `BWV1` | `0x31565742` | MSB-first byte-sliced integer column (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/bwv1_byteslice.go`](../../internal/storeio/bwv1_byteslice.go) |
+| `BWV1` | `0x31565742` | ByteSlice banks or BitWeaving/V bit-sliced column (v1); see [context note](#context-disambiguation) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/bwv1_byteslice.go`](../../internal/storeio/bwv1_byteslice.go), [`internal/storeio/bitweaving.go`](../../internal/storeio/bitweaving.go) |
+| `CSC1` | `0x31435343` | Recursive cascading column codec frame (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/sota_cascade_codec.go`](../../internal/storeio/sota_cascade_codec.go) |
 | `VS` | `0x5356` (2 B) | Structural string column header (v1, incl. FSST) | LE; validated by enclosing container | [`internal/storeio/structural_column.go`](../../internal/storeio/structural_column.go) |
 | `VTD1` | `0x31445456` | Shared table template + FSST dictionary (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/table_dict.go`](../../internal/storeio/table_dict.go) |
 | `VFC1` | `0x31434656` | Canonical shared-`TableDict` FSST column | LE; validated by enclosing leaf | [`internal/storeio/table_dict.go`](../../internal/storeio/table_dict.go) |
@@ -64,6 +67,7 @@ against its authoritative source file.
 | `VZM1` | `0x314d5a56` | Column-major extent zonemap table (v1) | LE; CRC32C validated | [`internal/storeio/zonemap_table.go`](../../internal/storeio/zonemap_table.go) |
 | `VZM2` | `0x324d5a56` | 2D/3D Morton/Hilbert zone-map pruner (v1) | LE; header `[20, 24)` over payload `[24, len)` | [`internal/storeio/vzm2_zorder_cluster.go`](../../internal/storeio/vzm2_zorder_cluster.go) |
 | `VRP1` | `0x31505256` | Hybrid Roaring + Run + Elias-Fano postings (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/roaring_postings.go`](../../internal/storeio/roaring_postings.go) |
+| `VBM1` | `0x314d4256` | Canonical 64K Array/Bitmap/Run container codec (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/bitmap/codec.go`](../../internal/bitmap/codec.go) |
 | `BSI1` | `0x31495342` | Bit-sliced index over `VRP1` slices (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/vrp1_bsi.go`](../../internal/storeio/vrp1_bsi.go) |
 | `VBD1` | `0x31444256` | Order-preserving string dictionary `BSI1` (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/vrp1_bsi_dict.go`](../../internal/storeio/vrp1_bsi_dict.go) |
 | `TBI1` | `0x31494254` | Snapshot-pinned table `BSI1` section (v1) | LE; trailing 4 B over `[0, len-4)` | [`store/durable/store_file_bsi.go`](../../store/durable/store_file_bsi.go) |
@@ -74,8 +78,13 @@ against its authoritative source file.
 | `HCS1` | `0x31534348` | Homomorphic sketch bundle (v1) | LE; trailing 4 B over `[0, len-4)` | [`query/sota_homomorphic_sketches.go`](../../query/sota_homomorphic_sketches.go) |
 | `VJW1` | `0x31574a56` | Front-coded LZ4 batch body inside `VRED` kind 7/8 | LE; protected by enclosing `VRED` CRC32C pair | [`internal/storeio/vjw_common.go`](../../internal/storeio/vjw_common.go), [`internal/storeio/vjw1_journal_codec.go`](../../internal/storeio/vjw1_journal_codec.go) |
 | `VJW2` | `0x32574a56` | Standalone binary WAL record frame (v1) | LE; header CRC `[24, 28)` + trailer CRC over `[0, len-4)` | [`internal/storeio/vjw_common.go`](../../internal/storeio/vjw_common.go), [`internal/storeio/vjw2_binary_wal.go`](../../internal/storeio/vjw2_binary_wal.go) |
+| `VGCB` | `0x42434756` | Group-commit batch WAL envelope (v1) | LE; header CRC `[24, 28)` + trailer CRC over `[0, len-4)` | [`store/durable/sota_group_commit_batcher.go`](../../store/durable/sota_group_commit_batcher.go) |
 | `SMF1` | `0x31464d53` | Columnar checkpoint manifest (`MANIFEST.sota`, v1) | LE; trailing 4 B over `[0, len-4)` | [`store/durable/sota_vjw2_durable_wal.go`](../../store/durable/sota_vjw2_durable_wal.go) |
+| `VDS1` | `0x31534456` | Merkle leaf delta snapshot stream frame (v1) | LE; trailing 4 B over `[0, len-4)` + 128-bit leaf fingerprint | [`replication/sota_delta_snapshot_stream.go`](../../replication/sota_delta_snapshot_stream.go) |
 | `VLI2` | `0x32494c56` | Multi-level PGM learned index (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/vli2_pgm_index.go`](../../internal/storeio/vli2_pgm_index.go) |
+| `RS01` | `0x31305352` | Single-pass RadixSpline (`RS1`) learned index (v1) | LE; trailing 4 B over `[0, len-4)` | [`query/sota_radix_spline_index.go`](../../query/sota_radix_spline_index.go) |
+| `VRB1` | `0x31425256` | 64-bit banded Ribbon semi-join filter (v1) | LE; trailing 4 B over `[0, len-4)` | [`query/sota_ribbon_semijoin_filter.go`](../../query/sota_ribbon_semijoin_filter.go) |
+| `SRF1` | `0x31465253` | SuRF fast succinct trie range filter (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/surf_filter.go`](../../internal/storeio/surf_filter.go) |
 | `VVR1` | `0x31525656` | Flat Vamana + RaBitQ-ex vector graph (v1) | LE; header `[52, 56)` over `[0, 52) ∥ [56, len)` | [`internal/hnsw/vamana_rabitq_flat.go`](../../internal/hnsw/vamana_rabitq_flat.go) |
 | `PGB1` | `0x31424750` | BP128 inverted BM25 full-text index (v1) | LE; header `[32, 36)` over payload `[36, len)` | [`internal/pgfts/bm25_bp128.go`](../../internal/pgfts/bm25_bp128.go) |
 | `BP1S` | `0x53315042` | Snapshot-pinned durable `PGB1` sidecar (v1) | LE; header `[32, 36)` over payload `[36, len)` | [`store/durable/store_file_fts_bp128.go`](../../store/durable/store_file_fts_bp128.go) |
@@ -90,12 +99,13 @@ Format 0 envelope magics (`SJINL000`, `SJPAGE00`, `SGMIGR00`, `VJOURNAL`,
 
 ## Context disambiguation
 
-Three 4-byte ASCII tags are intentionally reused across distinct container
-contexts. Always dispatch by the enclosing file, page kind, or section slot
+Four 4-byte ASCII tags are intentionally reused across distinct container
+contexts. Always dispatch by the enclosing file, page kind, or decoder API
 before matching magic bytes.
 
 | Tag | Context A | Context B |
 | --- | --- | --- |
+| `BWV1` | MSB-first ByteSlice bank column, 32-byte header ([`bwv1_byteslice.go`](../../internal/storeio/bwv1_byteslice.go)) | BitWeaving/V vertical bit-sliced column, 24-byte header ([`bitweaving.go`](../../internal/storeio/bitweaving.go)) |
 | `VCS1` | Compact primary leaf stripe ([format.md](../format.md#read-a-compact-leaf), [`compact_primary_stripe.go`](../../internal/storeio/compact_primary_stripe.go)) | Table/column statistics block inside `VSB1` section 4 ([`vcs1_stats.go`](../../internal/storeio/vcs1_stats.go)) |
 | `VFD1` | Functional-dependency dictionary fold inside `TVC1` ([`vcc1_correlation.go`](../../internal/storeio/vcc1_correlation.go)) | Shared-`TableDict` FSST string column inside a compact leaf ([`table_dict.go`](../../internal/storeio/table_dict.go)) |
 | `VPC2` | Per-column codec cascade frame ([`vpk2_codec_cascade.go`](../../internal/storeio/vpk2_codec_cascade.go)) | Local publisher checkpoint file `.publisher-v1` ([format.md](../format.md#local-publisher-checkpoint)) |

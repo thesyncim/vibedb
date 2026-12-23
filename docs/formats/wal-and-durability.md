@@ -5,7 +5,7 @@
 How does the canonical `VJW` codec family encode both compressed recovery
 journal batches and standalone binary WAL frames, and how does recovery
 distinguish a torn trailing append from corruption? This page specifies the
-wire bytes verified at revision `155c7b0d8`.
+wire bytes verified at revision `e0e0c5707`.
 
 For the Format 0 recovery journal header (`VJOURNAL`), `VRED` envelope,
 flag-8 publisher proof chaining, and `VTXNMRK\x00` cross-table decision log,
@@ -18,6 +18,7 @@ see [Recovery journal](../format.md#recovery-journal).
 - [`VJW2` standalone binary WAL frame](#vjw2-standalone-binary-wal-frame)
 - [Torn-tail vs corruption recovery rules](#torn-tail-vs-corruption-recovery-rules)
 - [Dual-buffer ring state encoding](#dual-buffer-ring-state-encoding)
+- [`VGCB` group-commit batch envelope](#vgcb-group-commit-batch-envelope)
 - [`SMF1` checkpoint manifest (`MANIFEST.sota`)](#smf1-checkpoint-manifest-manifestsota)
 
 ---
@@ -180,6 +181,57 @@ Writers reserve space via CAS and encode `VJW2` frames + both CRC32Cs outside
 any mutex. The single flusher seals the active ring, flips to the peer ring,
 writes the sealed ring sequentially, calls `fsync` (`SOTASyncStrict`) or
 `F_FULLFSYNC` (`SOTASyncPowerSafe`), and wakes epoch waiters.
+
+---
+
+## `VGCB` group-commit batch envelope
+
+Authoritative source: [`store/durable/sota_group_commit_batcher.go`](../../store/durable/sota_group_commit_batcher.go).
+
+`GroupCommitBatcher` packs concurrent writer `CommitTicket` submissions into a
+single contiguous `VGCB` envelope written and synced once per wave
+(`gcbMaxBatchBytes = 16 MiB`, `gcbDefaultMaxBatch = 512`).
+
+### Envelope header (28 bytes, little-endian)
+
+| Offset | Length | Type | Field / constraint |
+| ---: | ---: | --- | --- |
+| 0 | 4 | ASCII | Magic `"VGCB"` |
+| 4 | 1 | `u8` | Version `1` |
+| 5 | 1 | `u8` | Reserved (must be `0`) |
+| 6 | 2 | `u16` | `flags` (must be `0`) |
+| 8 | 8 | `u64` | `batchGen` (strictly increasing from `1`) |
+| 16 | 4 | `u32` | `recordCount` (`> 0`) |
+| 20 | 4 | `u32` | `payloadBytes` |
+| 24 | 4 | `u32` | `headerCRC32C`: Castagnoli CRC32C over `[0, 24)` |
+
+### Packed records (17-byte header each, little-endian)
+
+Each of `recordCount` records inside `[28, 28 + payloadBytes)` contains:
+
+| Record offset | Length | Type | Field / constraint |
+| ---: | ---: | --- | --- |
+| 0 | 1 | `u8` | `op`: `1=CommitOpPut`, `2=CommitOpDelete`, `3=CommitOpLeaf` |
+| 1 | 8 | `u64` | `lsn` |
+| 9 | 4 | `u32` | `keyLen` |
+| 13 | 4 | `u32` | `valLen` |
+| 17 | `keyLen` | `byte[]` | Raw key bytes |
+| `17+keyLen` | `valLen` | `byte[]` | Raw value bytes |
+
+Trailing 4-byte LE `batchCRC32C` covers `[0, 28 + payloadBytes)`.
+
+### Recovery rules (`ScanGroupCommitBytes`)
+
+- All-zero tail (`rem[0] == 0` and all remaining bytes `0`) returns clean EOF at `pos`;
+  non-zero bytes after a zero byte fail closed with `ErrGroupCommitCorrupt`.
+- Short trailing header matching a valid `"VGCB" + ver(1) + rsv(0) + flags(0)` prefix
+  returns clean truncation at `pos`.
+- Valid `headerCRC32C` with `total <= 16 MiB` and `len(rem) < total` returns clean
+  truncation at `pos`.
+- Bad magic/version/flags, `headerCRC32C` failure, non-monotonic `batchGen`,
+  `total > 16 MiB`, bad `batchCRC32C`, invalid `op`, or record boundary mismatch
+  (sum of records `!= payloadBytes`) fails closed with `ErrGroupCommitCorrupt`
+  before any record in that batch is emitted.
 
 ---
 

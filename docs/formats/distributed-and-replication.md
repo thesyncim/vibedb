@@ -13,6 +13,7 @@ polynomial (`crc32.Castagnoli`).
 ## Contents
 
 - [`VCR1`: columnar Raft batch codec](#vcr1-columnar-raft-batch-codec)
+- [`VDS1`: Merkle leaf delta snapshot stream](#vds1-merkle-leaf-delta-snapshot-stream)
 - [`VZT1`: zero-transcode shard streaming](#vzt1-zero-transcode-shard-streaming)
 - [`XCB2`: columnar exchange block framing](#xcb2-columnar-exchange-block-framing)
 - [Source map](#source-map)
@@ -141,6 +142,44 @@ When `CompactBatchEncoder` wraps a `Mutation` batch inside `VCR1`
   - Mask `0x00fe_feff_ffff_ff00` must be `0`.
 - On any decode error, `DecodeVCR1ViewInto` sets `dst.Rows = 0` before
   returning `ErrVCR1Corrupt` or `ErrVCR1Limit`.
+
+## `VDS1`: Merkle leaf delta snapshot stream
+
+Implemented in
+[`replication/sota_delta_snapshot_stream.go`](../../replication/sota_delta_snapshot_stream.go).
+
+`VDS1` transfers only dirty or deleted leaves between a leader and follower
+whose states are summarized by a flat binary Merkle tree (`VDSMerkleTree`) of
+deterministic 128-bit `VDSFingerprint` hashes (endian-independent
+little-endian `bits.Mul64` dual-lane hash; internal nodes use level-separated
+`CombineNodeFingerprint`).
+
+### Frame layout (48-byte header + payload + 4-byte CRC32C)
+
+| Offset | Length | Type | Field / constraint |
+| ---: | ---: | --- | --- |
+| 0 | 4 | ASCII | Magic `"VDS1"` |
+| 4 | 1 | `u8` | Version `1` |
+| 5 | 1 | `u8` | `kind`: `1=VDSFrameReplace`, `2=VDSFrameDelete`, `3=VDSFrameCommit` |
+| 6 | 2 | `u16` | Reserved (must be `0`) |
+| 8 | 8 | `u64` | `SnapshotID` |
+| 16 | 8 | `u64` | `SeqNo` |
+| 24 | 4 | `u32` | `LeafIndex` |
+| 28 | 4 | `u32` | `payloadLen` (`<= VDSMaxLeafBytes = 16 MiB`; must be `0` for Delete and Commit) |
+| 32 | 16 | `2 * u64` | `Fingerprint` (128-bit leaf hash for Replace; root hash for Commit) |
+| 48 | `payloadLen` | `byte[]` | Raw leaf payload (empty for Delete/Commit) |
+| `48+payloadLen` | 4 | `u32` | Castagnoli CRC32C over `[0, 48 + payloadLen)` |
+
+### Fail-closed validation
+
+- `DecodeVDSFrame` checks minimum size (`52` bytes, returning `ErrVDSTruncated`),
+  magic, version, valid `kind`, zero reserved bytes, `payloadLen <= 16 MiB`,
+  empty payload on Delete/Commit, full length via `uint64` arithmetic,
+  CRC32C (`ErrVDSCorrupt`), and for `VDSFrameReplace` recomputes
+  `ComputeFingerprint(payload) == Fingerprint` (`ErrVDSFingerprintMismatch`).
+- `VDSFrameCommit` verifies the follower's reconstructed global Merkle root
+  (`ErrVDSRootMismatch`). Sequence/snapshot checks emit `ErrVDSOutOfOrder` and
+  `ErrVDSSnapshotMismatch`.
 
 ## `VZT1`: zero-transcode shard streaming
 
@@ -341,6 +380,7 @@ Wire encoding after `headerCRC` depends on `xcb2FlagLZ4`, `sideLen`, and
 | --- | --- |
 | `VCR1` columnar codec | [`internal/replication/vcr1_columnar_batch_log.go`](../../internal/replication/vcr1_columnar_batch_log.go) |
 | `VCR1` mutation-batch envelope and `CompactBatchCursor` | [`internal/replication/compact_batch_codec.go`](../../internal/replication/compact_batch_codec.go) |
+| `VDS1` Merkle delta snapshot stream | [`replication/sota_delta_snapshot_stream.go`](../../replication/sota_delta_snapshot_stream.go) |
 | Replication limits | [`internal/replication/types.go`](../../internal/replication/types.go) |
 | `VZT1` stream framing | [`gateway/sota_zero_transcode_stream.go`](../../gateway/sota_zero_transcode_stream.go) |
 | `VZT1` grouped and aggregate consumers | [`gateway/exchange_grouped.go`](../../gateway/exchange_grouped.go), [`gateway/sota_distributed_agg.go`](../../gateway/sota_distributed_agg.go) |

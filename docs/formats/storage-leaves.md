@@ -5,7 +5,7 @@
 How are typed columnar leaves, compressed column blocks, differential MVCC
 patches, and snapshot-pinned sidecar bundles encoded on disk? This document
 specifies every byte offset, flag bit, CRC32C range, and fail-closed validation
-rule for each format at revision `155c7b0d8`.
+rule for each format at revision `e0e0c5707`.
 
 ## Contents
 
@@ -14,13 +14,15 @@ rule for each format at revision `155c7b0d8`.
 - [`VPT2` multi-leaf table container](#vpt2-multi-leaf-table-container)
 - [`VPC2` per-column codec cascade frame](#vpc2-per-column-codec-cascade-frame)
 - [`ALP1` adaptive lossless float64 and decimal block](#alp1-adaptive-lossless-float64-and-decimal-block)
-- [`BWV1` MSB-first byte-sliced integer column](#bwv1-msb-first-byte-sliced-integer-column)
+- [`BWV1` byte-sliced and BitWeaving/V integer columns](#bwv1-byte-sliced-and-bitweavingv-integer-columns)
+- [`CSC1` recursive cascading column codec](#csc1-recursive-cascading-column-codec)
 - [`VS` structural string column (including FSST)](#vs-structural-string-column-including-fsst)
 - [`VCC2`, `VCD1`, and `VFD1` cross-column correlation](#vcc2-vcd1-and-vfd1-cross-column-correlation)
 - [`VRS1`, `VRT1`, and `TVR1` fixed-schema typed storage](#vrs1-vrt1-and-tvr1-fixed-schema-typed-storage)
 - [`DML1` differential MVCC patch log](#dml1-differential-mvcc-patch-log)
 - [`VSB1` snapshot-pinned sidecar bundle](#vsb1-snapshot-pinned-sidecar-bundle)
 - [`VRP1`, `BSI1`, `VBD1`, and `VCS1` sidecar payloads](#vrp1-bsi1-vbd1-and-vcs1-sidecar-payloads)
+- [`VBM1` canonical 64K container bitmap](#vbm1-canonical-64k-container-bitmap)
 - [`VSK1` smart skip index](#vsk1-smart-skip-index)
 - [`HCS1` homomorphic sketch bundle](#hcs1-homomorphic-sketch-bundle)
 
@@ -72,7 +74,7 @@ Authoritative source: [`internal/storeio/vpk1_binary_leaf.go`](../../internal/st
 | --- | ---: | --- | --- |
 | `VPK1Int64` | 0 | `VPK1EncIntConst` | Empty if `nonNull == 0`; else `base: i64 LE` (8 B) |
 | `VPK1Int64` | 1–4 | `VPK1EncIntU8`..`U64` | `base: i64 LE` (8 B) + `rows * {1,2,4,8}` B LE unsigned deltas |
-| `VPK1Int64` | 6 | `VPK1EncIntBWV1` | Embedded [`BWV1`](#bwv1-msb-first-byte-sliced-integer-column) block (`AllValid` required; `bitWidth == StoredBanks()`) |
+| `VPK1Int64` | 6 | `VPK1EncIntBWV1` | Embedded [`BWV1` ByteSlice](#bwv1-byte-sliced-and-bitweavingv-integer-columns) block (`AllValid` required; `bitWidth == StoredBanks()`) |
 | `VPK1Int64` | 7 | `VPK1EncIntDoubleDelta` | `first: u64`, `firstD: u64`, `baseDD: u64`, `w: u8` (`<= 64`, equals `bitWidth`), packed `(rows-2) * w` bits (`AllValid` and `rows >= 3` required) |
 | `VPK1Float64` | 0 | `VPK1EncFloatRaw` | `rows * 8` B IEEE-754 LE |
 | `VPK1Float64` | 1 | `VPK1EncFloatConst` | Empty if `nonNull == 0`; else 8 B IEEE-754 LE |
@@ -80,12 +82,12 @@ Authoritative source: [`internal/storeio/vpk1_binary_leaf.go`](../../internal/st
 | `VPK1Float64` | 3 | `VPK1EncFloatGorilla` | Bit-exact Gorilla/Chimp XOR stream (`AllValid` required) |
 | `VPK1Bool` | 0 | `VPK1EncBoolBitset` | `ceil(rows / 8)` B LSB-first bitset |
 | `VPK1String` | 0 | `VPK1EncStrRaw` | `(rows+1) * u32 LE` monotonic offsets + concatenated bytes |
-| `VPK1String` | 1–2 | `VPK1EncStrDict8` / `Dict16` | `dictCount: u16` (`<= 256` for Dict8) + `(dictCount+1) * u32` offsets + dict bytes + `rows * {1,2}` B codes |
+| `VPK1String` | 1–2 | `vpk1StrDict8` / `vpk1StrDict16` | `dictCount: u16` (`<= 256` for Dict8) + `(dictCount+1) * u32` offsets + dict bytes + `rows * {1,2}` B codes |
 | `VPK1String` | 3 | `VPK1EncStrFSST` | Embedded [`VS` StructuralFSST](#vs-structural-string-column-including-fsst) column (`AllValid` required) |
 | `VPK1String` | 4 | `VPK1EncStrSharedFSST` | `dictID: u64 LE` + raw offset index + FSST code bytes referencing a [`VPTD`](#vptd-table-shared-fsst-dictionary) (`AllValid` required) |
 
-`VPK1EncIntBitpack = 5` is declared as a constant in `vpk1_binary_leaf.go` and
-rejected as corrupt by `OpenVPK1WithDictInto`.
+Integer encoding tag `5` is not implemented and is rejected as corrupt by
+`OpenVPK1WithDictInto`.
 
 ### `RawColumnChunk` zero-copy view
 
@@ -221,7 +223,12 @@ exception stream.
 
 ---
 
-## `BWV1` MSB-first byte-sliced integer column
+## `BWV1` byte-sliced and BitWeaving/V integer columns
+
+Two distinct layouts share the `"BWV1"` magic tag and are selected strictly by
+caller decoder API (never auto-detected by magic alone).
+
+### ByteSlice bank layout (32-byte header)
 
 Authoritative source: [`internal/storeio/bwv1_byteslice.go`](../../internal/storeio/bwv1_byteslice.go).
 
@@ -247,6 +254,77 @@ unsigned lexicographic byte order.
 `OpenBWV1View` validates exact length using `uint64` arithmetic, `minKey <= maxKey`,
 canonical `firstDiff == bwv1FirstDiffBank(minKey, maxKey)` when `count > 0`, and
 CRC32C.
+
+### BitWeaving/V vertical bit-sliced layout (24-byte header)
+
+Authoritative sources: [`internal/storeio/bitweaving.go`](../../internal/storeio/bitweaving.go),
+[`internal/storeio/bitweaving_scan.go`](../../internal/storeio/bitweaving_scan.go).
+
+Encodes FOR-shifted unsigned or sign-bit-flipped `int64` values into L1D-sized
+groups of up to `bwvGroupWords = 16` 64-bit words (`1,024` rows per group),
+storing bit planes **MSB-first** so early-stop predicate scans
+(`BitWeavingEq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`, fused `Between`) halt as soon as
+all candidate lanes in a 64-row word are resolved.
+
+| Offset | Length | Type | Field / constraint |
+| ---: | ---: | --- | --- |
+| 0 | 4 | ASCII | Magic `"BWV1"` |
+| 4 | 1 | `u8` | Version `1` |
+| 5 | 1 | `u8` | `bitWidth` in `[0, 64]` |
+| 6 | 2 | `u16` | `flags`: bit `0` (`bwvFlagNulls = 1`), bit `1` (`bwvFlagSigned = 2`); bits `2..15` must be `0` |
+| 8 | 4 | `u32` | `rows` |
+| 12 | 4 | `u32` | `bodyLen` (equals `nullBytes + numWords * bitWidth * 8`, where `numWords = ceil(rows / 64)`) |
+| 16 | 8 | `u64` | `base` (order-preserving minimum; if `bitWidth < 64`, `base <= MaxUint64 - ((1<<bitWidth)-1)`) |
+| 24 | `bodyLen` | `byte[]` | Optional `numWords * 8` validity bitmap (bit=1 non-null; unused tail bits must be `0`) + MSB-first bit-plane groups |
+| `24+bodyLen` | 4 | `u32` | Castagnoli CRC32C over `[0, 24+bodyLen)` |
+
+`OpenBitWeavingInto` validates magic, version, `bitWidth <= 64`, reserved flag
+bits, overflow-guarded `base`, exact `bodyLen`, CRC32C, and zeroed validity
+bitmap tail bits.
+
+---
+
+## `CSC1` recursive cascading column codec
+
+Authoritative source: [`internal/storeio/sota_cascade_codec.go`](../../internal/storeio/sota_cascade_codec.go).
+
+`CSC1` encodes one typed column as a recursive tree of compression nodes
+(depth bounded by `cscMaxDepth = 4`) chosen via O(1) stratified sampling
+(`cscSampleMax = 64`). Predicate pushdown (`CascadeOpEq`, `Ne`, `Lt`, `Le`, `Gt`,
+`Ge`, `Between`, `In`) evaluates directly over the compressed representation.
+
+### Header (16 bytes, little-endian)
+
+| Offset | Length | Type | Field / constraint |
+| ---: | ---: | --- | --- |
+| 0 | 4 | ASCII | Magic `"CSC1"` |
+| 4 | 1 | `u8` | Version `1` |
+| 5 | 1 | `u8` | `colType`: `0=CascadeTypeInt64`, `1=CascadeTypeFloat64`, `2=CascadeTypeBytes` |
+| 6 | 2 | `u16` | `flags`: bit `0` (`cscFlagNulls = 1`); bits `1..15` must be `0` |
+| 8 | 4 | `u32` | `rows` |
+| 12 | 4 | `u32` | `bodyLen` (`>= 1`; `16 + bodyLen + 4 == len(src)`) |
+| 16 | `bodyLen` | `byte[]` | Optional `ceil(rows / 8)` validity bitmap (when `flags & 1 != 0`; unused tail bits must be `0`) + root node |
+| `16+bodyLen` | 4 | `u32` | Castagnoli CRC32C over `[0, 16+bodyLen)` |
+
+### Recursive node scheme tags (leading `u8`)
+
+| Tag | Constant | Role |
+| ---: | --- | --- |
+| 0 | `CascadeConstant` | Single constant value for all rows in node |
+| 1 | `CascadeUncompressedInt` | Raw LE `int64` values |
+| 2 | `CascadeBitPackFOR` | Frame-of-reference base + bit-packed offsets |
+| 3 | `CascadeDeltaFOR` | First-order delta + FOR bit-packing |
+| 4 | `CascadeRLE` | Run-length encoding with recursive value and run-length child nodes |
+| 5 | `CascadeDict` | Dictionary (`<= cscMaxDict = 4096`) with recursive dict and code child nodes (supports dict-of-FSST) |
+| 6 | `CascadeALP` | Embedded [`ALP1`](#alp1-adaptive-lossless-float64-and-decimal-block) float64 block |
+| 7 | `CascadePseudoDecimal` | Fixed decimal scaling (`scale <= 6`) + exception list (`excN <= rows`) |
+| 8 | `CascadeFSST` | Length-prefixed embedded [`VS` StructuralFSST](#vs-structural-string-column-including-fsst) payload |
+| 9 | `CascadeUncompressedBytes` | `(rows + 1) * u32` LE offsets + concatenated raw bytes |
+| 10 | `CascadeSparseNull` | Top-level view tag reported when `cscFlagNulls` is set |
+
+`OpenCascadeInto` validates magic, version, `colType`, reserved flags, exact
+length, CRC32C, zeroed null-bitmap tail bits, depth bound (`<= cscMaxDepth + 1`),
+and consumes the entire body with zero trailing bytes.
 
 ---
 
@@ -545,6 +623,46 @@ Followed by:
 `OpenVCS1Into` enforces `nonNull + nullCount == rowCount`, `minVal <= maxVal`,
 `hasHist == (bucketCount > 0)`, histogram bucket sums equal to `nonNull`, and
 strictly bounded MCV counts.
+
+---
+
+## `VBM1` canonical 64K container bitmap
+
+Authoritative sources: [`internal/bitmap/codec.go`](../../internal/bitmap/codec.go),
+[`internal/bitmap/container.go`](../../internal/bitmap/container.go).
+
+`VBM1` is the canonical wire codec for shared pointer-free 64K-doc adaptive
+`Array`/`Bitmap`/`Run` containers (`ChunkSize = 65536`, `ChunkWords = 1024`,
+`MaxArrayCard = 4096`).
+
+### Header (28 bytes, little-endian)
+
+| Offset | Length | Type | Field / constraint |
+| ---: | ---: | --- | --- |
+| 0 | 4 | ASCII | Magic `"VBM1"` |
+| 4 | 1 | `u8` | Version `1` |
+| 5 | 3 | `byte[3]` | Reserved (must be `0`) |
+| 8 | 4 | `u32` | `card` (must equal sum of chunk cardinalities) |
+| 12 | 4 | `u32` | `chunkCount` (`<= 65536`) |
+| 16 | 4 | `u32` | `arrLen` (`u16` elements) |
+| 20 | 4 | `u32` | `bmpLen` (`u64` words) |
+| 24 | 4 | `u32` | `runLen` (`u32` packed runs) |
+
+### Body and trailer
+
+1. **Chunk directory** (`chunkCount * 16 B`, strictly ascending `key: u16`):
+   - `[0, 2)` `key: u16`
+   - `[2]` `kind: u8` (`0=ChunkArray`, `1=ChunkBitmap`, `2=ChunkRun`)
+   - `[3]` reserved (`0`)
+   - `[4, 8)` `card: u32` (`1..65536`)
+   - `[8, 12)` `off: u32` (index into corresponding slab)
+   - `[12, 16)` `count: u32` (`1..4096` for Array, `1024` for Bitmap, `1..65535` for Run)
+2. **Slabs**: `Arrays[arrLen]` (`u16`), `Bitmaps[bmpLen]` (`u64`), `Runs[runLen]` (`u32`, packed `start | ((end-start) << 16)`).
+3. **Trailer** (4 B LE): Castagnoli CRC32C over `[0, len-4)`.
+
+`UnmarshalInto` computes exact total size with `uint64` arithmetic, validates
+CRC32C, rejects non-zero reserved bytes, enforces strictly ascending chunk keys,
+verifies slab bounds for every chunk, and checks `sumCard == card`.
 
 ---
 
