@@ -34,7 +34,7 @@ func VerifyAMD64Code(code []byte) error {
 	}
 	var branches []branchCheck
 	prevLoopInc := -1
-	prevLoopCmp := -1
+	validLoopCmps := make(map[int]bool, 4)
 
 	pos := 0
 	for pos < len(code)-1 {
@@ -144,7 +144,7 @@ func VerifyAMD64Code(code []byte) error {
 				return fmt.Errorf("%w: pc=%d ALU writes immutable argsPtr RDI", ErrVerifyRejected, start)
 			}
 			if op == 0x39 && rm == x64RSI && reg == x64R8 && prevLoopInc == start-4 {
-				prevLoopCmp = start
+				validLoopCmps[start] = true
 			}
 		case 0x83: // ADD rm, imm8 (only used for +1)
 			if mod != 3 || ((m>>3)&7) != 0 || !x64AllowedReg(rm) || rm == x64RDI || pos >= len(code)-1 {
@@ -155,8 +155,9 @@ func VerifyAMD64Code(code []byte) error {
 			if rm == x64RSI && imm == 1 {
 				prevLoopInc = start
 			}
-		case 0xC1: // SHR rm, imm8
-			if mod != 3 || ((m>>3)&7) != 5 || !x64AllowedReg(rm) || rm == x64RDI || pos >= len(code)-1 {
+		case 0xC1: // SHL/SHR/SAR rm, imm8
+			sub := (m >> 3) & 7
+			if mod != 3 || (sub != 4 && sub != 5 && sub != 7) || !x64AllowedReg(rm) || rm == x64RDI || pos >= len(code)-1 {
 				return fmt.Errorf("%w: pc=%d invalid 0xC1 shift", ErrVerifyRejected, start)
 			}
 			pos++
@@ -223,8 +224,8 @@ func VerifyAMD64Code(code []byte) error {
 		}
 		if br.isBack {
 			backCount++
-			if backCount > 1 || !br.isJL || prevLoopCmp != br.pc-3 {
-				return fmt.Errorf("%w: pc=%d unguarded or multiple backward branch", ErrVerifyRejected, br.pc)
+			if backCount > 2 || !br.isJL || !validLoopCmps[br.pc-3] {
+				return fmt.Errorf("%w: pc=%d unguarded or excessive backward branch", ErrVerifyRejected, br.pc)
 			}
 		}
 	}

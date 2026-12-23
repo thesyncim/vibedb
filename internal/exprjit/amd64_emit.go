@@ -24,6 +24,7 @@ const (
 	x64R10 uint8 = 10
 	x64R11 uint8 = 11
 
+	x64CondBE uint8 = 0x6
 	x64CondE  uint8 = 0x4
 	x64CondNE uint8 = 0x5
 	x64CondAE uint8 = 0x3
@@ -68,6 +69,8 @@ func (a *x64Asm) negR(rd uint8)      { a.emit(rex(1, 0, 0, rd), 0xF7, modrm(3, 3
 func (a *x64Asm) shlCL(rd uint8)     { a.emit(rex(1, 0, 0, rd), 0xD3, modrm(3, 4, rd)) }
 func (a *x64Asm) sarCL(rd uint8)     { a.emit(rex(1, 0, 0, rd), 0xD3, modrm(3, 7, rd)) }
 func (a *x64Asm) shrCL(rd uint8)     { a.emit(rex(1, 0, 0, rd), 0xD3, modrm(3, 5, rd)) }
+func (a *x64Asm) shlImm(rd, s uint8) { a.emit(rex(1, 0, 0, rd), 0xC1, modrm(3, 4, rd), s&63) }
+func (a *x64Asm) sarImm(rd, s uint8) { a.emit(rex(1, 0, 0, rd), 0xC1, modrm(3, 7, rd), s&63) }
 func (a *x64Asm) shrImm(rd, s uint8) { a.emit(rex(1, 0, 0, rd), 0xC1, modrm(3, 5, rd), s&63) }
 func (a *x64Asm) addImm1(rd uint8)   { a.emit(rex(1, 0, 0, rd), 0x83, modrm(3, 0, rd), 1) }
 func (a *x64Asm) testRR(rn, rm uint8) {
@@ -125,6 +128,9 @@ func EmitAMD64(vp *VerifiedProgram) ([]byte, error) {
 	var a x64Asm
 
 	getNull := func(dst uint8, nodeIdx int) {
+		if dst == x64RDX {
+			panic("exprjit: getNull dst must not be RDX")
+		}
 		if nodeIdx < 64 {
 			a.movRR(dst, x64R10)
 			a.shrImm(dst, uint8(nodeIdx))
@@ -306,6 +312,8 @@ func EmitAMD64(vp *VerifiedProgram) ([]byte, error) {
 			loadNode(x64RAX, int(n.B))
 			getNull(x64RCX, int(n.B))
 			a.testRR(x64RCX, x64RCX)
+			// Restore RDX = 0 because getNull overwrote RDX with 1.
+			a.movImm64(x64RDX, 0)
 			a.cmovCC(x64CondNE, x64RAX, x64RDX)
 			loadNode(x64RCX, i)
 			a.orRR(x64RAX, x64RCX)
@@ -328,28 +336,30 @@ func EmitAMD64(vp *VerifiedProgram) ([]byte, error) {
 			loadNode(x64RCX, int(n.C))
 			a.cmovCC(x64CondE, x64RAX, x64RCX)
 			storeNode(i, x64RAX)
-			loadNode(x64RDX, int(n.A))
+			// Stash effective condition (!nullA && valA!=0) in R9 because
+			// getNull clobbers RDX and ZF.
+			loadNode(x64RAX, int(n.A))
 			getNull(x64RCX, int(n.A))
 			a.testRR(x64RCX, x64RCX)
-			a.movImm64(x64RAX, 0)
-			a.cmovCC(x64CondNE, x64RDX, x64RAX)
-			a.testRR(x64RDX, x64RDX)
+			a.movImm64(x64RDX, 0)
+			a.cmovCC(x64CondNE, x64RAX, x64RDX)
+			a.movRR(x64R9, x64RAX)
 			getNull(x64RAX, int(n.B))
 			getNull(x64RCX, int(n.C))
+			a.testRR(x64R9, x64R9)
 			a.cmovCC(x64CondE, x64RAX, x64RCX)
 			setNullBit(i, x64RAX)
 		case OpCoalesce:
-			getNull(x64RDX, int(n.A))
-			a.testRR(x64RDX, x64RDX)
+			getNull(x64RAX, int(n.A))
+			a.testRR(x64RAX, x64RAX)
 			loadNode(x64RAX, int(n.A))
 			loadNode(x64RCX, int(n.B))
 			a.cmovCC(x64CondNE, x64RAX, x64RCX)
 			storeNode(i, x64RAX)
-			getNull(x64RDX, int(n.A))
-			a.testRR(x64RDX, x64RDX)
+			// COALESCE(A, B) is NULL iff both A and B are NULL.
 			getNull(x64RAX, int(n.A))
 			getNull(x64RCX, int(n.B))
-			a.cmovCC(x64CondNE, x64RAX, x64RCX)
+			a.andRR(x64RAX, x64RCX)
 			setNullBit(i, x64RAX)
 		}
 	}
