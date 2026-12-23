@@ -17,6 +17,14 @@ func EmitAMD64NoNull(vp *VerifiedProgram) ([]byte, error) {
 		return nil, ErrInvalidIR
 	}
 	p := &vp.Program
+	if p.Sink == SinkProjectI64 || p.Sink == SinkProjectF64 || p.Sink == SinkFilterBitmask || p.Sink == SinkHashGroupSum {
+		return nil, ErrUnsupported
+	}
+	for i := range p.Nodes {
+		if p.Nodes[i].Op == OpNullIf {
+			return nil, ErrUnsupported
+		}
+	}
 	nodes := p.Nodes
 	var a x64Asm
 
@@ -413,6 +421,12 @@ func EmitAMD64NoNull(vp *VerifiedProgram) ([]byte, error) {
 				a.movRR(x64RCX, x64RAX)
 				a.shrImm(x64RCX, 31)
 				a.xorRR(x64RAX, x64RCX)
+				storeNode(i, x64RAX)
+			case OpIsDistinctFrom:
+				loadNode(x64RAX, int(n.A))
+				loadNode(x64RCX, int(n.B))
+				a.cmpRR(x64RAX, x64RCX)
+				a.setCC(x64CondNE, x64RAX)
 				storeNode(i, x64RAX)
 			}
 		}

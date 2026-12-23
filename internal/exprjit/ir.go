@@ -98,9 +98,20 @@ const (
 	OpF64Gt
 	OpF64Ge
 	OpI64ToF64
-	OpPrefixEq  // 8-byte big-endian prefix equality: uint64(A) == uint64(B)
-	OpPrefixLt  // 8-byte big-endian prefix unsigned less-than: uint64(A) < uint64(B)
-	OpHashMix64 // SplitMix64 bijective 64-bit hash mix
+	OpPrefixEq       // 8-byte big-endian prefix equality: uint64(A) == uint64(B)
+	OpPrefixLt       // 8-byte big-endian prefix unsigned less-than: uint64(A) < uint64(B)
+	OpHashMix64      // SplitMix64 bijective 64-bit hash mix
+	OpNullIf         // NULLIF(A, B): NULL if both non-null and A == B, else A
+	OpIsDistinctFrom // A IS DISTINCT FROM B (NULL-safe, always non-null bool)
+	OpF64Between     // float64 A >= B && A <= C (IEEE-754 ordered, strict 3VL)
+	OpF64Min2        // float64 min(A, B): if A <= B { A } else { B }
+	OpF64Max2        // float64 max(A, B): if A >= B { A } else { B }
+	OpF64Sqrt        // float64 hardware sqrt(A) (IEEE-754)
+	OpF64Select      // branchless float64 CASE WHEN A THEN B ELSE C END
+	OpF64Coalesce    // float64 COALESCE(A, B)
+	OpF64IsNull      // float64 A IS NULL (always non-null bool)
+	OpF64IsNotNull   // float64 A IS NOT NULL (always non-null bool)
+	OpF64ToI64Trunc  // float64 -> int64 NaN/Inf/overflow-safe truncation
 	opMax
 )
 
@@ -118,9 +129,145 @@ const (
 	SinkSumF64
 	SinkMinMaxSumCountF64
 	SinkGroupCodeSumF64
-	SinkHashGroupSum // arbitrary-cardinality power-of-2 open-addressed hash table
+	SinkHashGroupSum  // arbitrary-cardinality power-of-2 open-addressed hash table
+	SinkProjectI64    // materialize int64 ValueNode into OutI64 + optional OutNulls
+	SinkProjectF64    // materialize float64 ValueNode into OutF64 + optional OutNulls
+	SinkFilterBitmask // materialize passing FilterNode rows into packed OutBitmask
 	sinkMax
 )
+
+// NullRule classifies an opcode's SQL 3-valued NULL propagation behavior.
+type NullRule uint8
+
+const (
+	// NullStrict propagates NULL if any operand is NULL.
+	NullStrict NullRule = iota
+	// NullNever always produces a non-NULL result (e.g. constants, IS NULL, IS DISTINCT FROM).
+	NullNever
+	// NullSpecial implements non-strict 3VL rules (AND, OR, SELECT, COALESCE, NULLIF).
+	NullSpecial
+)
+
+// OpMeta is the single source of truth describing one SSA opcode.
+// Consulted by verify.go, opt.go, doc checks, and TestAllBackendsCoverAllOpsAndSinks.
+type OpMeta struct {
+	Name         string
+	Arity        uint8
+	ArgTypes     [3]ValueType // TypeInvalid means polymorphic (checked by VerifyIR)
+	RetType      ValueType    // TypeInvalid means polymorphic (inherits operand type)
+	Pure         bool
+	Commutative  bool
+	NullRule     NullRule
+	SIMDEligible bool
+	FPEligible   bool
+}
+
+// SinkMeta is the single source of truth describing one SinkKind.
+type SinkMeta struct {
+	Name       string
+	NeedsValue bool
+	ValueType  ValueType // TypeInvalid if ValueNode must be -1
+	NeedsGroup bool
+	NeedsF64   bool
+}
+
+var opMeta = [opMax]OpMeta{
+	OpColRef:         {Name: "ColRef", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullSpecial, SIMDEligible: true},
+	OpConstI64:       {Name: "ConstI64", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullNever, SIMDEligible: true},
+	OpAdd:            {Name: "Add", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true},
+	OpSub:            {Name: "Sub", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict, SIMDEligible: true},
+	OpMul:            {Name: "Mul", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict},
+	OpBitAnd:         {Name: "BitAnd", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true},
+	OpBitOr:          {Name: "BitOr", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true},
+	OpBitXor:         {Name: "BitXor", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true},
+	OpShl:            {Name: "Shl", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
+	OpShr:            {Name: "Shr", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
+	OpNeg:            {Name: "Neg", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
+	OpAbs:            {Name: "Abs", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
+	OpEq:             {Name: "Eq", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true},
+	OpNe:             {Name: "Ne", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true},
+	OpLt:             {Name: "Lt", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
+	OpLe:             {Name: "Le", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
+	OpGt:             {Name: "Gt", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
+	OpGe:             {Name: "Ge", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
+	OpBetween:        {Name: "Between", Arity: 3, ArgTypes: [3]ValueType{TypeInt64, TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
+	OpAnd:            {Name: "And", Arity: 2, ArgTypes: [3]ValueType{TypeBool, TypeBool}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullSpecial, SIMDEligible: true},
+	OpOr:             {Name: "Or", Arity: 2, ArgTypes: [3]ValueType{TypeBool, TypeBool}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullSpecial, SIMDEligible: true},
+	OpNot:            {Name: "Not", Arity: 1, ArgTypes: [3]ValueType{TypeBool}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
+	OpSelect:         {Name: "Select", Arity: 3, ArgTypes: [3]ValueType{TypeBool, TypeInvalid, TypeInvalid}, RetType: TypeInvalid, Pure: true, NullRule: NullSpecial},
+	OpCoalesce:       {Name: "Coalesce", Arity: 2, ArgTypes: [3]ValueType{TypeInvalid, TypeInvalid}, RetType: TypeInvalid, Pure: true, NullRule: NullSpecial},
+	OpIsNull:         {Name: "IsNull", Arity: 1, ArgTypes: [3]ValueType{TypeInvalid}, RetType: TypeBool, Pure: true, NullRule: NullNever},
+	OpIsNotNull:      {Name: "IsNotNull", Arity: 1, ArgTypes: [3]ValueType{TypeInvalid}, RetType: TypeBool, Pure: true, NullRule: NullNever},
+	OpMin2:           {Name: "Min2", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict},
+	OpMax2:           {Name: "Max2", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict},
+	OpDivConst:       {Name: "DivConst", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
+	OpModConst:       {Name: "ModConst", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
+	OpInBitset64:     {Name: "InBitset64", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
+	OpBitsetLookup:   {Name: "BitsetLookup", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict},
+	OpF64ColRef:      {Name: "F64ColRef", Arity: 0, RetType: TypeFloat64, Pure: true, NullRule: NullSpecial, SIMDEligible: true, FPEligible: true},
+	OpF64Const:       {Name: "F64Const", Arity: 0, RetType: TypeFloat64, Pure: true, NullRule: NullNever, SIMDEligible: true, FPEligible: true},
+	OpF64Add:         {Name: "F64Add", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Sub:         {Name: "F64Sub", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Mul:         {Name: "F64Mul", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Div:         {Name: "F64Div", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Neg:         {Name: "F64Neg", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Abs:         {Name: "F64Abs", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Eq:          {Name: "F64Eq", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Ne:          {Name: "F64Ne", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Lt:          {Name: "F64Lt", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Le:          {Name: "F64Le", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Gt:          {Name: "F64Gt", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Ge:          {Name: "F64Ge", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpI64ToF64:       {Name: "I64ToF64", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, FPEligible: true},
+	OpPrefixEq:       {Name: "PrefixEq", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullStrict},
+	OpPrefixLt:       {Name: "PrefixLt", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict},
+	OpHashMix64:      {Name: "HashMix64", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
+	OpNullIf:         {Name: "NullIf", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullSpecial},
+	OpIsDistinctFrom: {Name: "IsDistinctFrom", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullNever},
+	OpF64Between:     {Name: "F64Between", Arity: 3, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, FPEligible: true},
+	OpF64Min2:        {Name: "F64Min2", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, FPEligible: true},
+	OpF64Max2:        {Name: "F64Max2", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, FPEligible: true},
+	OpF64Sqrt:        {Name: "F64Sqrt", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, FPEligible: true},
+	OpF64Select:      {Name: "F64Select", Arity: 3, ArgTypes: [3]ValueType{TypeBool, TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullSpecial, FPEligible: true},
+	OpF64Coalesce:    {Name: "F64Coalesce", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullSpecial, FPEligible: true},
+	OpF64IsNull:      {Name: "F64IsNull", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullNever, FPEligible: true},
+	OpF64IsNotNull:   {Name: "F64IsNotNull", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullNever, FPEligible: true},
+	OpF64ToI64Trunc:  {Name: "F64ToI64Trunc", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict, FPEligible: true},
+}
+
+var sinkMeta = [sinkMax]SinkMeta{
+	SinkCount:               {Name: "Count", NeedsValue: false, ValueType: TypeInvalid},
+	SinkSumI64:              {Name: "SumI64", NeedsValue: true, ValueType: TypeInt64},
+	SinkMinMaxSumCount:      {Name: "MinMaxSumCount", NeedsValue: true, ValueType: TypeInt64},
+	SinkFilterIndices:       {Name: "FilterIndices", NeedsValue: false, ValueType: TypeInvalid},
+	SinkGroupCodeSum:        {Name: "GroupCodeSum", NeedsValue: true, ValueType: TypeInt64, NeedsGroup: true},
+	SinkGroupMinMaxSumCount: {Name: "GroupMinMaxSumCount", NeedsValue: true, ValueType: TypeInt64, NeedsGroup: true},
+	SinkSumF64:              {Name: "SumF64", NeedsValue: true, ValueType: TypeFloat64, NeedsF64: true},
+	SinkMinMaxSumCountF64:   {Name: "MinMaxSumCountF64", NeedsValue: true, ValueType: TypeFloat64, NeedsF64: true},
+	SinkGroupCodeSumF64:     {Name: "GroupCodeSumF64", NeedsValue: true, ValueType: TypeFloat64, NeedsGroup: true, NeedsF64: true},
+	SinkHashGroupSum:        {Name: "HashGroupSum", NeedsValue: true, ValueType: TypeInt64, NeedsGroup: true},
+	SinkProjectI64:          {Name: "ProjectI64", NeedsValue: true, ValueType: TypeInt64},
+	SinkProjectF64:          {Name: "ProjectF64", NeedsValue: true, ValueType: TypeFloat64, NeedsF64: true},
+	SinkFilterBitmask:       {Name: "FilterBitmask", NeedsValue: false, ValueType: TypeInvalid},
+}
+
+// LookupOpMeta returns declarative metadata for op.
+func LookupOpMeta(op Op) (OpMeta, bool) {
+	if op <= OpInvalid || op >= opMax {
+		return OpMeta{}, false
+	}
+	m := opMeta[op]
+	return m, m.Name != ""
+}
+
+// LookupSinkMeta returns declarative metadata for s.
+func LookupSinkMeta(s SinkKind) (SinkMeta, bool) {
+	if s <= SinkInvalid || s >= sinkMax {
+		return SinkMeta{}, false
+	}
+	m := sinkMeta[s]
+	return m, m.Name != ""
+}
 
 // Node is one SSA instruction in topological DAG order (A, B, C < node index).
 type Node struct {
@@ -163,6 +310,10 @@ type EvalInput struct {
 	HashKeys    []int64            // power-of-2 flat table for SinkHashGroupSum
 	HashSums    []int64            // power-of-2 sums for SinkHashGroupSum
 	HashCounts  []uint64           // power-of-2 counts (0 = empty sentinel, no reserved key!)
+	OutI64      []int64            // output column for SinkProjectI64 (len >= RowCount)
+	OutF64      []float64          // output column for SinkProjectF64 (len >= RowCount)
+	OutNulls    []uint64           // optional LSB-first null bitmap for SinkProjectI64/F64
+	OutBitmask  []uint64           // packed LSB-first selection bitmask for SinkFilterBitmask
 }
 
 // EvalResult receives scalar aggregate outputs or written index count.
@@ -207,6 +358,10 @@ type batchArgs struct {
 	HashCountsPtr uintptr          // offset 352 (SinkHashGroupSum)
 	HashCap       uint64           // offset 360 (power of 2)
 	HashOverflow  uint64           // offset 368 (1 if table full)
+	OutI64Ptr     uintptr          // offset 376 (SinkProjectI64)
+	OutF64Ptr     uintptr          // offset 384 (SinkProjectF64)
+	OutNullsPtr   uintptr          // offset 392 (optional SinkProjectI64/F64 null bitmap)
+	OutBitmaskPtr uintptr          // offset 400 (SinkFilterBitmask)
 }
 
 const (
@@ -235,7 +390,11 @@ const (
 	offHashCountsPtr = 352
 	offHashCap       = 360
 	offHashOverflow  = 368
-	batchArgsSize    = 376
+	offOutI64Ptr     = 376
+	offOutF64Ptr     = 384
+	offOutNullsPtr   = 392
+	offOutBitmaskPtr = 400
+	batchArgsSize    = 408
 )
 
 // Fingerprint returns a canonical 64-bit xxHash64 digest of the IR program.
@@ -331,6 +490,18 @@ func CheckBounds(p *Program, in *EvalInput) error {
 			len(in.Cols[p.GroupCol]) < in.RowCount {
 			return ErrBounds
 		}
+	case SinkProjectI64:
+		if len(in.OutI64) < in.RowCount || (len(in.OutNulls) > 0 && len(in.OutNulls) < needWords) {
+			return ErrBounds
+		}
+	case SinkProjectF64:
+		if len(in.OutF64) < in.RowCount || (len(in.OutNulls) > 0 && len(in.OutNulls) < needWords) {
+			return ErrBounds
+		}
+	case SinkFilterBitmask:
+		if len(in.OutBitmask) < needWords {
+			return ErrBounds
+		}
 	}
 	return nil
 }
@@ -387,4 +558,20 @@ func EncodePrefixBE(s string) int64 {
 	var b [8]byte
 	copy(b[:], s)
 	return int64(binary.BigEndian.Uint64(b[:]))
+}
+
+// F64ToI64Trunc converts x to int64 by truncating toward zero with Go/PG-safe
+// saturation: NaN -> 0, x >= 2^63 -> MaxInt64, x <= -2^63 -> MinInt64.
+// Matches ARM64 FCVTZS and guarded AMD64 VCVTTSD2SI / RV64D FCVT.L.D bit-for-bit.
+func F64ToI64Trunc(x float64) int64 {
+	if math.IsNaN(x) {
+		return 0
+	}
+	if x >= 9223372036854775808.0 {
+		return math.MaxInt64
+	}
+	if x <= -9223372036854775808.0 {
+		return math.MinInt64
+	}
+	return int64(x)
 }

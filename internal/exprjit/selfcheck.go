@@ -162,6 +162,17 @@ func VerifyCompiledAgainstOracle(cp *CompiledProgram, vp *VerifiedProgram) error
 				in.HashSums = make([]int64, selfHashCap)
 				in.HashCounts = make([]uint64, selfHashCap)
 			}
+			if p.Sink == SinkProjectI64 && rowCount > 0 {
+				in.OutI64 = make([]int64, rowCount)
+				in.OutNulls = make([]uint64, (rowCount+63)>>6)
+			}
+			if p.Sink == SinkProjectF64 && rowCount > 0 {
+				in.OutF64 = make([]float64, rowCount)
+				in.OutNulls = make([]uint64, (rowCount+63)>>6)
+			}
+			if p.Sink == SinkFilterBitmask && rowCount > 0 {
+				in.OutBitmask = make([]uint64, (rowCount+63)>>6)
+			}
 			return in
 		}
 
@@ -187,6 +198,70 @@ func VerifyCompiledAgainstOracle(cp *CompiledProgram, vp *VerifiedProgram) error
 					return fmt.Errorf("selfcheck %s: hash slot %d got=(k=%d c=%d s=%d) want=(k=%d c=%d s=%d)",
 						name, s, inGot.HashKeys[s], inGot.HashCounts[s], inGot.HashSums[s],
 						inWant.HashKeys[s], inWant.HashCounts[s], inWant.HashSums[s])
+				}
+			}
+		}
+		if p.Sink == SinkProjectI64 && rowCount > 0 {
+			for r := range rowCount {
+				wantNull := (inWant.OutNulls[r>>6] & (uint64(1) << uint(r&63))) != 0
+				gotNull := (inGot.OutNulls[r>>6] & (uint64(1) << uint(r&63))) != 0
+				if gotNull != wantNull {
+					return fmt.Errorf("selfcheck %s: OutNulls[%d] got=%v want=%v", name, r, gotNull, wantNull)
+				}
+				if !wantNull && inGot.OutI64[r] != inWant.OutI64[r] {
+					return fmt.Errorf("selfcheck %s: OutI64[%d] got=%d want=%d", name, r, inGot.OutI64[r], inWant.OutI64[r])
+				}
+			}
+		}
+		if p.Sink == SinkProjectF64 && rowCount > 0 {
+			for r := range rowCount {
+				wantNull := (inWant.OutNulls[r>>6] & (uint64(1) << uint(r&63))) != 0
+				gotNull := (inGot.OutNulls[r>>6] & (uint64(1) << uint(r&63))) != 0
+				if gotNull != wantNull {
+					return fmt.Errorf("selfcheck %s: OutNulls[%d] got=%v want=%v", name, r, gotNull, wantNull)
+				}
+				if !wantNull && !f64Match(inGot.OutF64[r], inWant.OutF64[r], false) {
+					return fmt.Errorf("selfcheck %s: OutF64[%d] got=%g want=%g", name, r, inGot.OutF64[r], inWant.OutF64[r])
+				}
+			}
+		}
+		if p.Sink == SinkFilterBitmask && rowCount > 0 {
+			nw := (rowCount + 63) >> 6
+			for w := range nw {
+				if inGot.OutBitmask[w] != inWant.OutBitmask[w] {
+					return fmt.Errorf("selfcheck %s: OutBitmask[%d] got=%#x want=%#x", name, w, inGot.OutBitmask[w], inWant.OutBitmask[w])
+				}
+			}
+		}
+		if p.Sink == SinkProjectI64 && rowCount > 0 {
+			for r := range rowCount {
+				wantNull := (inWant.OutNulls[r>>6] & (uint64(1) << uint(r&63))) != 0
+				gotNull := (inGot.OutNulls[r>>6] & (uint64(1) << uint(r&63))) != 0
+				if gotNull != wantNull {
+					return fmt.Errorf("selfcheck %s: OutNulls[%d] got=%v want=%v", name, r, gotNull, wantNull)
+				}
+				if !wantNull && inGot.OutI64[r] != inWant.OutI64[r] {
+					return fmt.Errorf("selfcheck %s: OutI64[%d] got=%d want=%d", name, r, inGot.OutI64[r], inWant.OutI64[r])
+				}
+			}
+		}
+		if p.Sink == SinkProjectF64 && rowCount > 0 {
+			for r := range rowCount {
+				wantNull := (inWant.OutNulls[r>>6] & (uint64(1) << uint(r&63))) != 0
+				gotNull := (inGot.OutNulls[r>>6] & (uint64(1) << uint(r&63))) != 0
+				if gotNull != wantNull {
+					return fmt.Errorf("selfcheck %s: OutNulls[%d] got=%v want=%v", name, r, gotNull, wantNull)
+				}
+				if !wantNull && !f64Match(inGot.OutF64[r], inWant.OutF64[r], false) {
+					return fmt.Errorf("selfcheck %s: OutF64[%d] got=%g want=%g", name, r, inGot.OutF64[r], inWant.OutF64[r])
+				}
+			}
+		}
+		if p.Sink == SinkFilterBitmask && rowCount > 0 {
+			nw := (rowCount + 63) >> 6
+			for w := range nw {
+				if inGot.OutBitmask[w] != inWant.OutBitmask[w] {
+					return fmt.Errorf("selfcheck %s: OutBitmask[%d] got=%#x want=%#x", name, w, inGot.OutBitmask[w], inWant.OutBitmask[w])
 				}
 			}
 		}

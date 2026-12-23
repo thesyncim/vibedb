@@ -199,6 +199,19 @@ func runRISCV64Emu(words []uint32, m *emuMem) error {
 				case 0x0D:
 					fregs[rd] = math.Float64bits(fa / fb)
 				}
+			case 0x2D: // FSQRT.D
+				if err := checkFP(rd | rs1); err != nil {
+					return err
+				}
+				fregs[rd] = math.Float64bits(math.Sqrt(math.Float64frombits(fregs[rs1])))
+			case 0x61: // FCVT.L.D RTZ
+				if err := checkWrite(rd); err != nil {
+					return err
+				}
+				if err := checkFP(rs1); err != nil {
+					return err
+				}
+				regs[rd] = uint64(F64ToI64Trunc(math.Float64frombits(fregs[rs1])))
 			case 0x51:
 				if err := checkWrite(rd); err != nil {
 					return err

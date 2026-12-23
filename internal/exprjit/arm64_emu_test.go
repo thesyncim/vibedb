@@ -392,6 +392,16 @@ func runARM64Emu(words []uint32, m *emuMem) error {
 				return err
 			}
 			v[rd][0] = v[rn][0] &^ (uint64(1) << 63)
+		case (w & 0xFFFFFC00) == 0x1E61C000: // FSQRT D
+			if err := checkV(rd | rn); err != nil {
+				return err
+			}
+			v[rd][0] = math.Float64bits(math.Sqrt(math.Float64frombits(v[rn][0])))
+		case (w & 0xFFFFFC00) == 0x9E780000: // FCVTZS Xd, Dn
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			x[rd] = uint64(F64ToI64Trunc(math.Float64frombits(v[rn][0])))
 		case (w & 0xFFE0FC1F) == 0x1E602000: // FCMP Dn, Dm
 			if err := checkV(rn | rm); err != nil {
 				return err

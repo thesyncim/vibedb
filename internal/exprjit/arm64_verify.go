@@ -309,9 +309,9 @@ func VerifyARM64Code(words []uint32) error {
 			ef.hasDeref = true
 			ef.derefBase = rn
 
-		// Scalar FP (strictly D0..D7): FMOV Xd,Dn / FMOV Dd,Xn / SCVTF Dd,Xn
-		case (w&0xFFFFFC00) == 0x9E660000 || (w&0xFFFFFC00) == 0x9E670000 || (w&0xFFFFFC00) == 0x9E620000:
-			if (w & 0xFFFFFC00) == 0x9E660000 {
+		// Scalar FP (strictly D0..D7): FMOV Xd,Dn / FMOV Dd,Xn / SCVTF Dd,Xn / FCVTZS Xd,Dn
+		case (w&0xFFFFFC00) == 0x9E660000 || (w&0xFFFFFC00) == 0x9E670000 || (w&0xFFFFFC00) == 0x9E620000 || (w&0xFFFFFC00) == 0x9E780000:
+			if (w&0xFFFFFC00) == 0x9E660000 || (w&0xFFFFFC00) == 0x9E780000 {
 				if err := checkDst(pc, rd, false); err != nil {
 					return err
 				}
@@ -319,7 +319,7 @@ func VerifyARM64Code(words []uint32) error {
 					return err
 				}
 				if rn > 7 {
-					return fmt.Errorf("%w: pc=%d FMOV reads forbidden D%d", ErrVerifyRejected, pc, rn)
+					return fmt.Errorf("%w: pc=%d FMOV/FCVTZS reads forbidden D%d", ErrVerifyRejected, pc, rn)
 				}
 				ef.clobMask = 1 << rd
 			} else {
@@ -328,13 +328,14 @@ func VerifyARM64Code(words []uint32) error {
 				}
 			}
 
-		// Scalar FP ALU & FCMP (strictly D0..D7): FADD/FSUB/FMUL/FDIV/FNEG/FABS/FCMP
+		// Scalar FP ALU & FCMP (strictly D0..D7): FADD/FSUB/FMUL/FDIV/FNEG/FABS/FSQRT/FCMP
 		case (w&0xFFE0FC00) == 0x1E602800 ||
 			(w&0xFFE0FC00) == 0x1E603800 ||
 			(w&0xFFE0FC00) == 0x1E600800 ||
 			(w&0xFFE0FC00) == 0x1E601800 ||
 			(w&0xFFFFFC00) == 0x1E614000 ||
 			(w&0xFFFFFC00) == 0x1E60C000 ||
+			(w&0xFFFFFC00) == 0x1E61C000 ||
 			(w&0xFFE0FC1F) == 0x1E602000:
 			if rd > 7 && (w&0xFFE0FC1F) != 0x1E602000 {
 				return fmt.Errorf("%w: pc=%d scalar FP writes forbidden D%d", ErrVerifyRejected, pc, rd)

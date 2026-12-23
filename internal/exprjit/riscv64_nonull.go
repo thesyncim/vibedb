@@ -13,6 +13,14 @@ func EmitRISCV64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	if vp == nil {
 		return nil, nil, ErrInvalidIR
 	}
+	if vp.Program.Sink == SinkProjectI64 || vp.Program.Sink == SinkProjectF64 || vp.Program.Sink == SinkFilterBitmask || vp.Program.Sink == SinkHashGroupSum {
+		return nil, nil, ErrUnsupported
+	}
+	for i := range vp.Program.Nodes {
+		if vp.Program.Nodes[i].Op == OpNullIf {
+			return nil, nil, ErrUnsupported
+		}
+	}
 	if w, raw, err := emitRISCV64NoNullMode(vp, len(vp.Program.Nodes) <= 16); err == nil {
 		return w, raw, nil
 	} else if len(vp.Program.Nodes) <= 16 {
@@ -215,6 +223,12 @@ func emitRISCV64NoNullMode(vp *VerifiedProgram, unroll bool) ([]uint32, []byte, 
 				a.mul(rvT0, rvT0, rvT1)
 				a.srli(rvT1, rvT0, 31)
 				a.xor(rvT0, rvT0, rvT1)
+				a.sd(rvA5, rvT0, off)
+			case OpIsDistinctFrom:
+				a.ld(rvT0, rvA5, int32(n.A)*8)
+				a.ld(rvT1, rvA5, int32(n.B)*8)
+				a.xor(rvT0, rvT0, rvT1)
+				a.sltu(rvT0, rvZero, rvT0)
 				a.sd(rvA5, rvT0, off)
 			}
 		}
