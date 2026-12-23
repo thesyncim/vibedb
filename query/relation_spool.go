@@ -41,12 +41,13 @@ var errRelationSpoolSizing = errors.New(
 // lifetime is tied to the single-consumer Statement that owns it, which is the
 // same ownership model future shared and reference-local CTE runtimes need.
 const (
-	spoolKindMask     uint8 = 0x07
-	spoolFlagBoolTrue uint8 = 1 << 3
-	spoolFlagIsInt    uint8 = 1 << 4
-	spoolFlagHasRaw   uint8 = 1 << 5
-	spoolFlagSameSval uint8 = 1 << 6
-	spoolFlagExternal uint8 = 1 << 7
+	spoolKindMask       uint8 = 0x07
+	spoolFlagBoolTrue   uint8 = 1 << 3 // kindBool only
+	spoolFlagCompactDec uint8 = 1 << 3 // kindNumber only: (mantissa<<4)|scale packed in ival
+	spoolFlagIsInt      uint8 = 1 << 4 // kindNumber only: exact int64 in ival
+	spoolFlagHasRaw     uint8 = 1 << 5
+	spoolFlagSameSval   uint8 = 1 << 6
+	spoolFlagExternal   uint8 = 1 << 7
 
 	spoolSlabNone      uint32 = 0x7fffffff
 	spoolSlabNullBytes uint32 = 0x7ffffffe
@@ -230,6 +231,123 @@ func (s *relationSpool) cellFromOwnedScalar(v scalar) spoolCell {
 	return s.setExternal(v)
 }
 
+var compactDecPow10 = [16]int64{
+	1,
+	10,
+	100,
+	1_000,
+	10_000,
+	100_000,
+	1_000_000,
+	10_000_000,
+	100_000_000,
+	1_000_000_000,
+	10_000_000_000,
+	100_000_000_000,
+	1_000_000_000_000,
+	10_000_000_000_000,
+	100_000_000_000_000,
+	1_000_000_000_000_000,
+}
+
+// packCompactDecimal encodes an optional '-', ASCII digits, '.', and 1..15
+// fractional digits (total length <= 16 bytes, <= 15 digits, fits cleanly in
+// 50 signed bits) into (mantissa<<4)|scale. Negative zero packs identically to
+// +0 so numeric total order agrees.
+func packCompactDecimal(raw []byte) (int64, bool) {
+	n := len(raw)
+	if n < 3 || n > 16 {
+		return 0, false
+	}
+	i := 0
+	neg := false
+	if raw[0] == '-' {
+		neg = true
+		i = 1
+	}
+	if i >= n {
+		return 0, false
+	}
+	d := raw[i] - '0'
+	if d > 9 {
+		return 0, false
+	}
+	mag := uint64(d)
+	i++
+	for ; i < n; i++ {
+		c := raw[i]
+		if c == '.' {
+			break
+		}
+		d := c - '0'
+		if d > 9 {
+			return 0, false
+		}
+		mag = mag*10 + uint64(d)
+	}
+	if i >= n-1 {
+		return 0, false
+	}
+	i++
+	fracStart := i
+	for ; i < n; i++ {
+		d := raw[i] - '0'
+		if d > 9 {
+			return 0, false
+		}
+		mag = mag*10 + uint64(d)
+	}
+	scale := n - fracStart
+	if scale > 15 {
+		return 0, false
+	}
+	m := int64(mag)
+	if neg && m != 0 {
+		m = -m
+	}
+	return (m << 4) | int64(scale), true
+}
+
+func compareScaledInt64(lm int64, ls int, rm int64, rs int) (int, bool) {
+	if ls == rs {
+		if lm < rm {
+			return -1, true
+		}
+		if lm > rm {
+			return 1, true
+		}
+		return 0, true
+	}
+	if ls < rs {
+		p := compactDecPow10[rs-ls]
+		limit := math.MaxInt64 / p
+		if lm > limit || lm < -limit {
+			return 0, false
+		}
+		scaled := lm * p
+		if scaled < rm {
+			return -1, true
+		}
+		if scaled > rm {
+			return 1, true
+		}
+		return 0, true
+	}
+	p := compactDecPow10[ls-rs]
+	limit := math.MaxInt64 / p
+	if rm > limit || rm < -limit {
+		return 0, false
+	}
+	scaled := rm * p
+	if lm < scaled {
+		return -1, true
+	}
+	if lm > scaled {
+		return 1, true
+	}
+	return 0, true
+}
+
 func compareSpoolCells(lo *relationSpool, lc spoolCell, ro *relationSpool, rc spoolCell) int {
 	if (lc.flags|rc.flags)&spoolFlagExternal != 0 {
 		return compareScalar(lo.scalarOf(lc), ro.scalarOf(rc))
@@ -254,14 +372,33 @@ func compareSpoolCells(lo *relationSpool, lc spoolCell, ro *relationSpool, rc sp
 		}
 		return 1
 	case kindNumber:
-		if (lc.flags&rc.flags)&spoolFlagIsInt != 0 {
-			if lc.ival < rc.ival {
-				return -1
+		const numFast = spoolFlagIsInt | spoolFlagCompactDec
+		lf, rf := lc.flags&numFast, rc.flags&numFast
+		if lf != 0 && rf != 0 {
+			if lf == rf && (lf == spoolFlagIsInt || (lc.ival&0x0f) == (rc.ival&0x0f)) {
+				if lc.ival < rc.ival {
+					return -1
+				}
+				if lc.ival > rc.ival {
+					return 1
+				}
+				return 0
 			}
-			if lc.ival > rc.ival {
-				return 1
+			var lm, rm int64
+			var ls, rs int
+			if lf&spoolFlagIsInt != 0 {
+				lm, ls = lc.ival, 0
+			} else {
+				lm, ls = lc.ival>>4, int(lc.ival&0x0f)
 			}
-			return 0
+			if rf&spoolFlagIsInt != 0 {
+				rm, rs = rc.ival, 0
+			} else {
+				rm, rs = rc.ival>>4, int(rc.ival&0x0f)
+			}
+			if cmp, ok := compareScaledInt64(lm, ls, rm, rs); ok {
+				return cmp
+			}
 		}
 		ls := lo.sliceAt(lc.slabID, lc.rawOff, lc.rawLen)
 		rs := ro.sliceAt(rc.slabID, rc.rawOff, rc.rawLen)
@@ -343,7 +480,7 @@ func (s *relationSpool) copySpoolCell(src *relationSpool, srcCol, srcRow int, ca
 	}
 	switch c.kind() {
 	case kindNumber:
-		if c.isInt() {
+		if c.isInt() || c.flags&spoolFlagCompactDec != 0 {
 			out.ival = c.ival
 		}
 	case kindString:
@@ -1056,6 +1193,9 @@ func (s *relationSpool) ownCellGrow(
 		if integer, ok := cell.Int64(); ok {
 			sc.flags |= spoolFlagIsInt
 			sc.ival = integer
+		} else if packed, ok := packCompactDecimal(raw); ok {
+			sc.flags |= spoolFlagCompactDec
+			sc.ival = packed
 		}
 		return sc, nil
 	case TypeString:
@@ -1382,6 +1522,9 @@ func (s *relationSpool) ownCell(cell Cell, cancel *CancelFlag) (spoolCell, error
 		if integer, ok := cell.Int64(); ok {
 			sc.flags |= spoolFlagIsInt
 			sc.ival = integer
+		} else if packed, ok := packCompactDecimal(raw); ok {
+			sc.flags |= spoolFlagCompactDec
+			sc.ival = packed
 		}
 		return sc, nil
 	case TypeString:

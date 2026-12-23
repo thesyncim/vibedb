@@ -92,3 +92,36 @@ func TestRelationSpoolNoscanGCPause(t *testing.T) {
 	frame.intermediate.release(charge)
 	spool.release()
 }
+
+func TestPackCompactDecimalParity(t *testing.T) {
+	if got := unsafe.Sizeof(spoolCell{}); got != 24 {
+		t.Fatalf("sizeof(spoolCell) = %d, want 24", got)
+	}
+	vals := []string{
+		"-1234567890.123", "-12.50", "-12.49", "-1.0", "-0.000", "0", "0.0", "0.00",
+		"0.001", "1", "1.0", "1.00", "12.49", "12.50", "1234567890.123",
+		"10000000000000000.5", "-10000000000000000.5", "1e20", "-1e-10",
+	}
+	rows := make([][]string, len(vals))
+	for i, v := range vals {
+		rows[i] = []string{v}
+	}
+	spool := buildRelationSpoolForTest(t, rows)
+	defer spool.release()
+	for i := range vals {
+		for j := range vals {
+			got := compareSpoolCells(&spool, spool.columns[0].cells[i], &spool, spool.columns[0].cells[j])
+			want := compareScalar(spool.scalarAt(0, i), spool.scalarAt(0, j))
+			if got != want {
+				t.Fatalf("compare(%s, %s) = %d, want %d", vals[i], vals[j], got, want)
+			}
+		}
+	}
+	// Verify raw spelling preservation (-0.000 and 1.00 stay exact).
+	if got := string(spool.rawAt(0, 4)); got != "-0.000" {
+		t.Fatalf("raw(-0.000) = %q", got)
+	}
+	if got := string(spool.rawAt(0, 11)); got != "1.00" {
+		t.Fatalf("raw(1.00) = %q", got)
+	}
+}

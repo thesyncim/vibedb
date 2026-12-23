@@ -1181,6 +1181,9 @@ func (w *windowOutputWriter) put(column, row int, cell Cell) error {
 			if integer, ok := cell.Int64(); ok {
 				sc.flags |= spoolFlagIsInt
 				sc.ival = integer
+			} else if packed, ok := packCompactDecimal(written); ok {
+				sc.flags |= spoolFlagCompactDec
+				sc.ival = packed
 			}
 			col[row] = sc
 			return nil
@@ -1289,6 +1292,9 @@ func (w *windowOutputWriter) put(column, row int, cell Cell) error {
 		if integer, ok := cell.Int64(); ok {
 			sc.flags |= spoolFlagIsInt
 			sc.ival = integer
+		} else if packed, ok := packCompactDecimal(raw); ok {
+			sc.flags |= spoolFlagCompactDec
+			sc.ival = packed
 		}
 		col[row] = sc
 	default:

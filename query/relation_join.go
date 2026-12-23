@@ -1062,7 +1062,21 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 				}
 				var val scalar
 				if useRoot {
-					val = rootOwner.scalarOf(rootCol[row])
+					c := rootCol[row]
+					if c.flags&spoolFlagExternal == 0 {
+						k := c.kind()
+						if k == kindNull {
+							j.next[row] = relationJoinEmpty
+							continue
+						}
+						if k == kindNumber && c.isInt() {
+							j.keyKinds[0] |= uint8(1) << kindNumber
+							j.buildI64[row] = c.ival
+							j.next[row] = 0
+							continue
+						}
+					}
+					val = rootOwner.scalarOf(c)
 				} else {
 					j.rightText = j.rightText[:0]
 					var err error
@@ -1787,7 +1801,23 @@ func (j *statementRelationJoin) walkStage(
 				}
 				var val scalar
 				if useRoot {
-					val = probeOwner.scalarOf(probeCol[rrow])
+					c := probeCol[rrow]
+					if c.flags&spoolFlagExternal == 0 {
+						switch c.kind() {
+						case kindNull:
+							val = scalar{kind: kindNull}
+						case kindNumber:
+							if c.isInt() {
+								val = scalar{kind: kindNumber, isInt: true, ival: c.ival}
+							} else {
+								val = probeOwner.scalarOf(c)
+							}
+						default:
+							val = probeOwner.scalarOf(c)
+						}
+					} else {
+						val = probeOwner.scalarOf(c)
+					}
 				} else {
 					j.rightText = j.rightText[:0]
 					var err error
