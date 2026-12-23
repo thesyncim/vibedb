@@ -304,6 +304,17 @@ func hashNodeKey(n Node) uint32 {
 }
 
 func optimizeCore(p *Program, ranges []ColRange, useRanges bool, dstNodes []Node) (Program, BlockStatus) {
+	// Float64 and semi-join bitmap probe programs bypass integer-only algebraic rewrites cleanly.
+	for i := range p.Nodes {
+		switch p.Nodes[i].Op {
+		case OpBitsetLookup, OpF64ColRef, OpF64Const, OpF64Add, OpF64Sub, OpF64Mul, OpF64Div,
+			OpF64Neg, OpF64Abs, OpF64Eq, OpF64Ne, OpF64Lt, OpF64Le, OpF64Gt, OpF64Ge, OpI64ToF64:
+			out := *p
+			out.Nodes = append(dstNodes[:0], p.Nodes...)
+			return out, BlockPartial
+		}
+	}
+
 	const cseSize = 256 // power of 2 >= 2 * MaxOps
 	var (
 		work       [MaxOps]Node

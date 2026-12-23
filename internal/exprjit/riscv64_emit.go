@@ -524,6 +524,25 @@ func EmitRISCV64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			storeNode(i, rvT0)
 			getNull(rvT0, int(n.A))
 			setNullBit(i, rvT0)
+		case OpBitsetLookup:
+			loadNode(rvT0, int(n.A))
+			a.ld(rvT1, rvA0, offBitsetBits)
+			oob := a.bgeu(rvT0, rvT1)
+			a.srli(rvT1, rvT0, 6)
+			a.slli(rvT1, rvT1, 3)
+			a.ld(rvA6, rvA0, offBitsetPtr)
+			a.add(rvA6, rvA6, rvT1)
+			a.ld(rvT1, rvA6, 0)
+			a.andi(rvT2, rvT0, 63)
+			a.srl(rvT0, rvT1, rvT2)
+			a.andi(rvT0, rvT0, 1)
+			doneP := a.beq(rvZero, rvZero)
+			a.patchB(oob, len(a.w))
+			a.addi(rvT0, rvZero, 0)
+			a.patchB(doneP, len(a.w))
+			storeNode(i, rvT0)
+			getNull(rvT0, int(n.A))
+			setNullBit(i, rvT0)
 		}
 	}
 

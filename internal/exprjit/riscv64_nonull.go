@@ -176,6 +176,23 @@ func emitRISCV64NoNullMode(vp *VerifiedProgram, unroll bool) ([]uint32, []byte, 
 				a.sltiu(rvT0, rvT0, 64)
 				a.and(rvT0, rvT1, rvT0)
 				a.sd(rvA5, rvT0, off)
+			case OpBitsetLookup:
+				a.ld(rvT0, rvA5, int32(n.A)*8)
+				a.ld(rvT1, rvA0, offBitsetBits)
+				oob := a.bgeu(rvT0, rvT1)
+				a.srli(rvT1, rvT0, 6)
+				a.slli(rvT1, rvT1, 3)
+				a.ld(rvA6, rvA0, offBitsetPtr)
+				a.add(rvA6, rvA6, rvT1)
+				a.ld(rvT1, rvA6, 0)
+				a.andi(rvT2, rvT0, 63)
+				a.srl(rvT0, rvT1, rvT2)
+				a.andi(rvT0, rvT0, 1)
+				doneP := a.beq(rvZero, rvZero)
+				a.patchB(oob, len(a.w))
+				a.addi(rvT0, rvZero, 0)
+				a.patchB(doneP, len(a.w))
+				a.sd(rvA5, rvT0, off)
 			}
 		}
 

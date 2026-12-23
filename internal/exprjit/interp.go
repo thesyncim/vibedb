@@ -1,5 +1,7 @@
 package exprjit
 
+import "math"
+
 // EvalInterpreted evaluates a verified program using pure safe Go with exact
 // SQL 3-valued NULL semantics. Serves as both the automatic fallback (on -tags nojit,
 // unsupported arch/OS, or rejected IR) and the differential fuzz oracle.
@@ -23,6 +25,10 @@ func EvalInterpreted(p *Program, in *EvalInput, res *EvalResult) error {
 	valIdx := p.ValueNode
 	grpCol := p.GroupCol
 	maxGrp := uint64(p.MaxGroups)
+	bitsetBits := in.BitsetBits
+	if bitsetBits == 0 && len(in.Bitset) > 0 {
+		bitsetBits = uint64(len(in.Bitset)) * 64
+	}
 
 	for r := range nRows {
 		wordIdx := r >> 6
@@ -221,6 +227,108 @@ func EvalInterpreted(p *Program, in *EvalInput, res *EvalResult) error {
 					vals[i] = 0
 				}
 				nulls[i] = nulls[n.A]
+			case OpBitsetLookup:
+				k := uint64(vals[n.A])
+				if k < bitsetBits && ((in.Bitset[k>>6]>>(k&63))&1) != 0 {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = nulls[n.A]
+			case OpF64ColRef:
+				c := int(n.Col)
+				vals[i] = int64(math.Float64bits(in.F64Cols[c][r]))
+				if len(in.ColNulls[c]) > 0 {
+					nulls[i] = (in.ColNulls[c][wordIdx] & bitMask) != 0
+				} else {
+					nulls[i] = false
+				}
+			case OpF64Const:
+				vals[i] = n.Imm
+				nulls[i] = false
+			case OpF64Neg:
+				vals[i] = int64(uint64(vals[n.A]) ^ (uint64(1) << 63))
+				nulls[i] = nulls[n.A]
+			case OpF64Abs:
+				vals[i] = int64(uint64(vals[n.A]) &^ (uint64(1) << 63))
+				nulls[i] = nulls[n.A]
+			case OpF64Add:
+				a := math.Float64frombits(uint64(vals[n.A]))
+				b := math.Float64frombits(uint64(vals[n.B]))
+				vals[i] = int64(math.Float64bits(a + b))
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpF64Sub:
+				a := math.Float64frombits(uint64(vals[n.A]))
+				b := math.Float64frombits(uint64(vals[n.B]))
+				vals[i] = int64(math.Float64bits(a - b))
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpF64Mul:
+				a := math.Float64frombits(uint64(vals[n.A]))
+				b := math.Float64frombits(uint64(vals[n.B]))
+				vals[i] = int64(math.Float64bits(a * b))
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpF64Div:
+				a := math.Float64frombits(uint64(vals[n.A]))
+				b := math.Float64frombits(uint64(vals[n.B]))
+				vals[i] = int64(math.Float64bits(a / b))
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpF64Eq:
+				a := math.Float64frombits(uint64(vals[n.A]))
+				b := math.Float64frombits(uint64(vals[n.B]))
+				if a == b {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpF64Ne:
+				a := math.Float64frombits(uint64(vals[n.A]))
+				b := math.Float64frombits(uint64(vals[n.B]))
+				if a != b {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpF64Lt:
+				a := math.Float64frombits(uint64(vals[n.A]))
+				b := math.Float64frombits(uint64(vals[n.B]))
+				if a < b {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpF64Le:
+				a := math.Float64frombits(uint64(vals[n.A]))
+				b := math.Float64frombits(uint64(vals[n.B]))
+				if a <= b {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpF64Gt:
+				a := math.Float64frombits(uint64(vals[n.A]))
+				b := math.Float64frombits(uint64(vals[n.B]))
+				if a > b {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpF64Ge:
+				a := math.Float64frombits(uint64(vals[n.A]))
+				b := math.Float64frombits(uint64(vals[n.B]))
+				if a >= b {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = nulls[n.A] || nulls[n.B]
+			case OpI64ToF64:
+				vals[i] = int64(math.Float64bits(float64(vals[n.A])))
+				nulls[i] = nulls[n.A]
 			}
 		}
 
@@ -285,6 +393,40 @@ func EvalInterpreted(p *Program, in *EvalInput, res *EvalResult) error {
 								in.GroupMaxs[g] = v
 							}
 						}
+						in.GroupCounts[g]++
+						res.Count++
+					}
+				}
+			}
+		case SinkSumF64:
+			if !nulls[valIdx] {
+				res.SumF64 += math.Float64frombits(uint64(vals[valIdx]))
+				res.Count++
+			}
+		case SinkMinMaxSumCountF64:
+			if !nulls[valIdx] {
+				v := math.Float64frombits(uint64(vals[valIdx]))
+				res.SumF64 += v
+				if !res.HasMin {
+					res.MinF64, res.MaxF64, res.HasMin = v, v, true
+				} else {
+					if v < res.MinF64 {
+						res.MinF64 = v
+					}
+					if v > res.MaxF64 {
+						res.MaxF64 = v
+					}
+				}
+				res.Count++
+			}
+		case SinkGroupCodeSumF64:
+			if !nulls[valIdx] {
+				gNull := len(in.ColNulls[grpCol]) > 0 && (in.ColNulls[grpCol][wordIdx]&bitMask) != 0
+				if !gNull {
+					g := uint64(in.Cols[grpCol][r])
+					if g < maxGrp {
+						cur := math.Float64frombits(uint64(in.GroupSums[g]))
+						in.GroupSums[g] = int64(math.Float64bits(cur + math.Float64frombits(uint64(vals[valIdx]))))
 						in.GroupCounts[g]++
 						res.Count++
 					}

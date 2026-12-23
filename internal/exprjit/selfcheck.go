@@ -61,6 +61,29 @@ func VerifyCompiledAgainstOracle(cp *CompiledProgram, vp *VerifiedProgram) error
 		cols[c] = buf
 	}
 
+	var f64Cols [MaxCols][]float64
+	f64Edges := [...]float64{
+		0.0, math.Copysign(0, -1), 1.0, -1.0, 2.5, -3.25,
+		math.SmallestNonzeroFloat64, -math.SmallestNonzeroFloat64,
+		1e-308, -1e-308, 1e12, -1e12,
+		math.Inf(1), math.Inf(-1), math.NaN(),
+	}
+	for c := range p.NumCols {
+		if (vp.F64ColMask & (1 << uint8(c))) != 0 {
+			fb := make([]float64, maxLen)
+			for r := range maxLen {
+				fb[r] = f64Edges[(r+c*3)%len(f64Edges)]
+			}
+			f64Cols[c] = fb
+		}
+	}
+	var bitset []uint64
+	var bitsetBits uint64
+	if vp.UsesBitset {
+		bitsetBits = 65
+		bitset = []uint64{0x8000_0000_0000_0055, 0x1}
+	}
+
 	// Null bitmap modes: none, all-null, alternating, word-boundary (63/64/65).
 	nullWords := (maxLen + 63) >> 6
 	buildNulls := func(mode int) [MaxCols][]uint64 {
@@ -93,11 +116,30 @@ func VerifyCompiledAgainstOracle(cp *CompiledProgram, vp *VerifiedProgram) error
 		return ns
 	}
 
+	f64Match := func(a, b float64, allowReassoc bool) bool {
+		if math.IsNaN(a) && math.IsNaN(b) {
+			return true
+		}
+		if math.Float64bits(a) == math.Float64bits(b) {
+			return true
+		}
+		if allowReassoc && !math.IsNaN(a) && !math.IsNaN(b) && !math.IsInf(a, 0) && !math.IsInf(b, 0) {
+			diff := math.Abs(a - b)
+			scale := math.Max(1.0, math.Max(math.Abs(a), math.Abs(b)))
+			return diff <= scale*1e-11
+		}
+		return false
+	}
+
 	runCase := func(name string, rowCount int, nulls [MaxCols][]uint64) error {
 		makeInput := func() EvalInput {
-			in := EvalInput{RowCount: rowCount, RowBase: 17}
+			in := EvalInput{RowCount: rowCount, RowBase: 17, Bitset: bitset, BitsetBits: bitsetBits}
 			for c := range p.NumCols {
-				in.Cols[c] = cols[c][:rowCount]
+				if (vp.F64ColMask & (1 << uint8(c))) != 0 {
+					in.F64Cols[c] = f64Cols[c][:rowCount]
+				} else {
+					in.Cols[c] = cols[c][:rowCount]
+				}
 				if len(nulls[c]) > 0 {
 					nw := (rowCount + 63) >> 6
 					in.ColNulls[c] = nulls[c][:nw]
@@ -106,7 +148,7 @@ func VerifyCompiledAgainstOracle(cp *CompiledProgram, vp *VerifiedProgram) error
 			if p.Sink == SinkFilterIndices && rowCount > 0 {
 				in.OutIndices = make([]uint32, rowCount)
 			}
-			if p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount {
+			if p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount || p.Sink == SinkGroupCodeSumF64 {
 				in.GroupSums = make([]int64, p.MaxGroups)
 				in.GroupCounts = make([]uint64, p.MaxGroups)
 			}
@@ -126,7 +168,10 @@ func VerifyCompiledAgainstOracle(cp *CompiledProgram, vp *VerifiedProgram) error
 		if err := EvalInterpreted(p, &inWant, &want); err != nil {
 			return fmt.Errorf("selfcheck %s: oracle eval failed: %w", name, err)
 		}
-		if got != want {
+		if got.Count != want.Count || got.Sum != want.Sum || got.Min != want.Min || got.Max != want.Max || got.HasMin != want.HasMin ||
+			!f64Match(got.SumF64, want.SumF64, vp.UsesF64) ||
+			!f64Match(got.MinF64, want.MinF64, false) ||
+			!f64Match(got.MaxF64, want.MaxF64, false) {
 			return fmt.Errorf("selfcheck %s: result mismatch got=%+v want=%+v", name, got, want)
 		}
 		if p.Sink == SinkFilterIndices && rowCount > 0 {
@@ -136,9 +181,16 @@ func VerifyCompiledAgainstOracle(cp *CompiledProgram, vp *VerifiedProgram) error
 				}
 			}
 		}
-		if p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount {
+		if p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount || p.Sink == SinkGroupCodeSumF64 {
 			for g := range p.MaxGroups {
-				if inGot.GroupCounts[g] != inWant.GroupCounts[g] || inGot.GroupSums[g] != inWant.GroupSums[g] {
+				if inGot.GroupCounts[g] != inWant.GroupCounts[g] {
+					return fmt.Errorf("selfcheck %s: group %d count got=%d want=%d", name, g, inGot.GroupCounts[g], inWant.GroupCounts[g])
+				}
+				if p.Sink == SinkGroupCodeSumF64 {
+					if !f64Match(math.Float64frombits(uint64(inGot.GroupSums[g])), math.Float64frombits(uint64(inWant.GroupSums[g])), false) {
+						return fmt.Errorf("selfcheck %s: group %d f64 sum mismatch", name, g)
+					}
+				} else if inGot.GroupSums[g] != inWant.GroupSums[g] {
 					return fmt.Errorf("selfcheck %s: group %d got=(c=%d s=%d) want=(c=%d s=%d)",
 						name, g, inGot.GroupCounts[g], inGot.GroupSums[g], inWant.GroupCounts[g], inWant.GroupSums[g])
 				}

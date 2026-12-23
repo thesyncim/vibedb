@@ -175,6 +175,34 @@ func VerifyRISCV64Code(words []uint32) error {
 			ef.isBranch = true
 			ef.isUncond = funct3 == 0 && rs1 == rvZero && rs2 == rvZero
 			ef.target = target
+		case rvOpFP:
+			// Strictly whitelisted RV64D caller-saved FP ops (F0..F7 only).
+			switch funct7 {
+			case 0x01, 0x05, 0x09, 0x0D: // FADD/FSUB/FMUL/FDIV.D
+				if funct3 != 7 || rd > 7 || rs1 > 7 || rs2 > 7 {
+					return fmt.Errorf("%w: pc=%d RV64D ALU forbidden reg/rm", ErrVerifyRejected, i)
+				}
+			case 0x51: // FEQ/FLT/FLE.D (writes GPR rd)
+				if funct3 > 2 || !rvAllowedWriteReg(rd) || rs1 > 7 || rs2 > 7 {
+					return fmt.Errorf("%w: pc=%d RV64D CMP forbidden reg/rm", ErrVerifyRejected, i)
+				}
+				ef.clobMask = 1 << rd
+			case 0x69: // FCVT.D.L (reads GPR rs1, writes F0..F7)
+				if funct3 != 7 || rs2 != 2 || rd > 7 || !rvAllowedReadReg(rs1) {
+					return fmt.Errorf("%w: pc=%d RV64D FCVT.D.L invalid", ErrVerifyRejected, i)
+				}
+			case 0x79: // FMV.D.X (reads GPR rs1, writes F0..F7)
+				if funct3 != 0 || rs2 != 0 || rd > 7 || !rvAllowedReadReg(rs1) {
+					return fmt.Errorf("%w: pc=%d RV64D FMV.D.X invalid", ErrVerifyRejected, i)
+				}
+			case 0x71: // FMV.X.D (reads F0..F7, writes GPR rd)
+				if funct3 != 0 || rs2 != 0 || !rvAllowedWriteReg(rd) || rs1 > 7 {
+					return fmt.Errorf("%w: pc=%d RV64D FMV.X.D invalid", ErrVerifyRejected, i)
+				}
+				ef.clobMask = 1 << rd
+			default:
+				return fmt.Errorf("%w: pc=%d forbidden RV64D funct7=%#x", ErrVerifyRejected, i, funct7)
+			}
 		default:
 			return fmt.Errorf("%w: pc=%d forbidden RV64IM opcode %#02x word=%#08x", ErrVerifyRejected, i, opcode, w)
 		}

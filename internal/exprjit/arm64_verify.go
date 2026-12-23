@@ -309,6 +309,60 @@ func VerifyARM64Code(words []uint32) error {
 			ef.hasDeref = true
 			ef.derefBase = rn
 
+		// Scalar FP (strictly D0..D7): FMOV Xd,Dn / FMOV Dd,Xn / SCVTF Dd,Xn
+		case (w&0xFFFFFC00) == 0x9E660000 || (w&0xFFFFFC00) == 0x9E670000 || (w&0xFFFFFC00) == 0x9E620000:
+			if (w & 0xFFFFFC00) == 0x9E660000 {
+				if err := checkDst(pc, rd, false); err != nil {
+					return err
+				}
+				if err := checkRowWrite(pc, rd, false); err != nil {
+					return err
+				}
+				if rn > 7 {
+					return fmt.Errorf("%w: pc=%d FMOV reads forbidden D%d", ErrVerifyRejected, pc, rn)
+				}
+				ef.clobMask = 1 << rd
+			} else {
+				if rd > 7 || rn >= 16 {
+					return fmt.Errorf("%w: pc=%d FP convert invalid D%d, X%d", ErrVerifyRejected, pc, rd, rn)
+				}
+			}
+
+		// Scalar FP ALU & FCMP (strictly D0..D7): FADD/FSUB/FMUL/FDIV/FNEG/FABS/FCMP
+		case (w&0xFFE0FC00) == 0x1E602800 ||
+			(w&0xFFE0FC00) == 0x1E603800 ||
+			(w&0xFFE0FC00) == 0x1E600800 ||
+			(w&0xFFE0FC00) == 0x1E601800 ||
+			(w&0xFFFFFC00) == 0x1E614000 ||
+			(w&0xFFFFFC00) == 0x1E60C000 ||
+			(w&0xFFE0FC1F) == 0x1E602000:
+			if rd > 7 && (w&0xFFE0FC1F) != 0x1E602000 {
+				return fmt.Errorf("%w: pc=%d scalar FP writes forbidden D%d", ErrVerifyRejected, pc, rd)
+			}
+			if rn > 7 {
+				return fmt.Errorf("%w: pc=%d scalar FP reads forbidden D%d", ErrVerifyRejected, pc, rn)
+			}
+			if (w&0xFFFFFC00) != 0x1E614000 && (w&0xFFFFFC00) != 0x1E60C000 && rm > 7 {
+				return fmt.Errorf("%w: pc=%d scalar FP reads forbidden D%d", ErrVerifyRejected, pc, rm)
+			}
+
+		// NEON 2D FP ALU/CMP (strictly V0..V7): FADD/FSUB/FMUL/FDIV/FNEG/FABS/FCMEQ/FCMGT/FCMGE
+		case (w&0xFFE0FC00) == 0x4E60D400 ||
+			(w&0xFFE0FC00) == 0x4EE0D400 ||
+			(w&0xFFE0FC00) == 0x6E60DC00 ||
+			(w&0xFFE0FC00) == 0x6E60FC00 ||
+			(w&0xFFFFFC00) == 0x6EE0F800 ||
+			(w&0xFFFFFC00) == 0x4EE0F800 ||
+			(w&0xFFE0FC00) == 0x4E60E400 ||
+			(w&0xFFE0FC00) == 0x6EE0E400 ||
+			(w&0xFFE0FC00) == 0x6E60E400:
+			if rd > 7 || rn > 7 {
+				return fmt.Errorf("%w: pc=%d NEON FP touches forbidden V%d/V%d", ErrVerifyRejected, pc, rd, rn)
+			}
+			if (w&0xFFFFFC00) != 0x6EE0F800 && (w&0xFFFFFC00) != 0x4EE0F800 && rm > 7 {
+				return fmt.Errorf("%w: pc=%d NEON FP touches forbidden V%d", ErrVerifyRejected, pc, rm)
+			}
+
 		// NEON 2D/16B vector ALU strictly on caller-saved V0..V7
 		case (w&0xFFE0FC00) == 0x4EE08400 ||
 			(w&0xFFE0FC00) == 0x6EE08400 ||

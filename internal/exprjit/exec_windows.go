@@ -3,6 +3,7 @@
 package exprjit
 
 import (
+	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -98,18 +99,33 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 	var spill [MaxOps]int64
 	args.Spill = uintptr(unsafe.Pointer(&spill[0]))
 	args.OutCount = res.Count
-	args.OutSum = res.Sum
-	args.OutMin = res.Min
-	args.OutMax = res.Max
+	if p.Sink == SinkSumF64 || p.Sink == SinkMinMaxSumCountF64 {
+		args.OutSum = int64(math.Float64bits(res.SumF64))
+		args.OutMin = int64(math.Float64bits(res.MinF64))
+		args.OutMax = int64(math.Float64bits(res.MaxF64))
+	} else {
+		args.OutSum = res.Sum
+		args.OutMin = res.Min
+		args.OutMax = res.Max
+	}
 	if res.HasMin {
 		args.HasMin = 1
 	}
 	args.MaxGroups = uint64(p.MaxGroups)
 
+	if cp.vp.UsesBitset && len(in.Bitset) > 0 {
+		args.BitsetPtr = uintptr(unsafe.Pointer(&in.Bitset[0]))
+		if in.BitsetBits > 0 {
+			args.BitsetBits = in.BitsetBits
+		} else {
+			args.BitsetBits = uint64(len(in.Bitset)) * 64
+		}
+	}
+
 	if p.Sink == SinkFilterIndices && len(in.OutIndices) > 0 {
 		args.OutIndices = uintptr(unsafe.Pointer(&in.OutIndices[0]))
 	}
-	if (p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount) && len(in.GroupSums) > 0 {
+	if (p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount || p.Sink == SinkGroupCodeSumF64) && len(in.GroupSums) > 0 {
 		args.GroupSums = uintptr(unsafe.Pointer(&in.GroupSums[0]))
 		args.GroupCounts = uintptr(unsafe.Pointer(&in.GroupCounts[0]))
 	}
@@ -135,7 +151,11 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 		var colHasNull uint64
 		wordOff := off >> 6
 		for c := range p.NumCols {
-			args.Cols[c] = uintptr(unsafe.Pointer(&in.Cols[c][off]))
+			if (cp.vp.F64ColMask & (1 << uint8(c))) != 0 {
+				args.F64Cols[c] = uintptr(unsafe.Pointer(&in.F64Cols[c][off]))
+			} else {
+				args.Cols[c] = uintptr(unsafe.Pointer(&in.Cols[c][off]))
+			}
 			if len(in.ColNulls[c]) > 0 {
 				args.ColNulls[c] = uintptr(unsafe.Pointer(&in.ColNulls[c][wordOff]))
 				colHasNull |= 1 << uint8(c)
@@ -153,9 +173,15 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 	}
 
 	res.Count = args.OutCount
-	res.Sum = args.OutSum
-	res.Min = args.OutMin
-	res.Max = args.OutMax
+	if p.Sink == SinkSumF64 || p.Sink == SinkMinMaxSumCountF64 {
+		res.SumF64 = math.Float64frombits(uint64(args.OutSum))
+		res.MinF64 = math.Float64frombits(uint64(args.OutMin))
+		res.MaxF64 = math.Float64frombits(uint64(args.OutMax))
+	} else {
+		res.Sum = args.OutSum
+		res.Min = args.OutMin
+		res.Max = args.OutMax
+	}
 	res.HasMin = args.HasMin != 0
 
 	runtime.KeepAlive(cp)
@@ -314,6 +340,18 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 func emitAndVerifyHost(vp *VerifiedProgram) ([]byte, []byte, error) {
 	switch runtime.GOARCH {
 	case "arm64":
+		if vp.UsesF64 {
+			_, raw, err := EmitARM64F64(vp)
+			if err != nil {
+				return nil, nil, err
+			}
+			if EligibleForARM64F64NEON(vp) {
+				if _, neonRaw, nerr := EmitARM64F64NEON(vp); nerr == nil {
+					return raw, neonRaw, nil
+				}
+			}
+			return raw, nil, nil
+		}
 		_, raw, err := EmitARM64(vp)
 		if err != nil {
 			return nil, nil, err
@@ -329,6 +367,18 @@ func emitAndVerifyHost(vp *VerifiedProgram) ([]byte, []byte, error) {
 		}
 		return raw, noNullRaw, nil
 	case "amd64":
+		if vp.UsesF64 {
+			raw, err := EmitAMD64F64(vp)
+			if err != nil {
+				return nil, nil, err
+			}
+			if hostHasAVX2() && EligibleForAMD64F64AVX2(vp) {
+				if avxRaw, aerr := EmitAMD64F64AVX2(vp); aerr == nil {
+					return raw, avxRaw, nil
+				}
+			}
+			return raw, nil, nil
+		}
 		raw, err := EmitAMD64(vp)
 		if err != nil {
 			return nil, nil, err

@@ -4,10 +4,13 @@ import "fmt"
 
 // VerifiedProgram holds a statically verified IR program and inferred node types.
 type VerifiedProgram struct {
-	Program Program
-	Types   []ValueType
-	UsedCol uint8 // bitmask of referenced columns
-	FP      uint64
+	Program    Program
+	Types      []ValueType
+	UsedCol    uint8 // bitmask of referenced columns
+	F64ColMask uint8 // bitmask of float64 columns referenced by OpF64ColRef
+	UsesF64    bool
+	UsesBitset bool
+	FP         uint64
 }
 
 // VerifyIR performs static eBPF-style validation on p: strict topological DAG
@@ -29,6 +32,9 @@ func VerifyIR(p *Program) (*VerifiedProgram, error) {
 
 	types := make([]ValueType, len(p.Nodes))
 	var usedCols uint8
+	var f64Cols uint8
+	usesF64 := false
+	usesBitset := false
 	checkRef := func(idx int32, limit int, want ValueType) error {
 		if idx < 0 || int(idx) >= limit {
 			return fmt.Errorf("%w: operand %d violates DAG order at node %d", ErrInvalidIR, idx, limit)
@@ -139,6 +145,56 @@ func VerifyIR(p *Program) (*VerifiedProgram, error) {
 				return nil, err
 			}
 			types[i] = TypeBool
+		case OpBitsetLookup:
+			if err := checkRef(n.A, i, TypeInt64); err != nil {
+				return nil, err
+			}
+			usesBitset = true
+			types[i] = TypeBool
+		case OpF64ColRef:
+			if int(n.Col) >= p.NumCols {
+				return nil, fmt.Errorf("%w: node %d F64 Col %d >= NumCols %d", ErrInvalidIR, i, n.Col, p.NumCols)
+			}
+			if (usedCols&(1<<n.Col)) != 0 && (f64Cols&(1<<n.Col)) == 0 {
+				return nil, fmt.Errorf("%w: node %d column %d used as both int64 and float64", ErrInvalidIR, i, n.Col)
+			}
+			usedCols |= 1 << n.Col
+			f64Cols |= 1 << n.Col
+			usesF64 = true
+			types[i] = TypeFloat64
+		case OpF64Const:
+			usesF64 = true
+			types[i] = TypeFloat64
+		case OpF64Neg, OpF64Abs:
+			if err := checkRef(n.A, i, TypeFloat64); err != nil {
+				return nil, err
+			}
+			usesF64 = true
+			types[i] = TypeFloat64
+		case OpF64Add, OpF64Sub, OpF64Mul, OpF64Div:
+			if err := checkRef(n.A, i, TypeFloat64); err != nil {
+				return nil, err
+			}
+			if err := checkRef(n.B, i, TypeFloat64); err != nil {
+				return nil, err
+			}
+			usesF64 = true
+			types[i] = TypeFloat64
+		case OpF64Eq, OpF64Ne, OpF64Lt, OpF64Le, OpF64Gt, OpF64Ge:
+			if err := checkRef(n.A, i, TypeFloat64); err != nil {
+				return nil, err
+			}
+			if err := checkRef(n.B, i, TypeFloat64); err != nil {
+				return nil, err
+			}
+			usesF64 = true
+			types[i] = TypeBool
+		case OpI64ToF64:
+			if err := checkRef(n.A, i, TypeInt64); err != nil {
+				return nil, err
+			}
+			usesF64 = true
+			types[i] = TypeFloat64
 		default:
 			return nil, fmt.Errorf("%w: node %d invalid op %d", ErrInvalidIR, i, n.Op)
 		}
@@ -168,6 +224,29 @@ func VerifyIR(p *Program) (*VerifiedProgram, error) {
 		if p.MaxGroups <= 0 || p.MaxGroups > MaxGroups {
 			return nil, fmt.Errorf("%w: MaxGroups %d out of [1,%d]", ErrInvalidIR, p.MaxGroups, MaxGroups)
 		}
+		if (f64Cols & (1 << uint8(p.GroupCol))) != 0 {
+			return nil, fmt.Errorf("%w: GroupCol %d cannot be a float64 column", ErrInvalidIR, p.GroupCol)
+		}
+		usedCols |= 1 << uint8(p.GroupCol)
+	case SinkSumF64, SinkMinMaxSumCountF64:
+		usesF64 = true
+		if err := checkRef(int32(p.ValueNode), len(p.Nodes), TypeFloat64); err != nil {
+			return nil, fmt.Errorf("%w: f64 value root invalid: %v", ErrInvalidIR, err)
+		}
+	case SinkGroupCodeSumF64:
+		usesF64 = true
+		if err := checkRef(int32(p.ValueNode), len(p.Nodes), TypeFloat64); err != nil {
+			return nil, fmt.Errorf("%w: f64 group-agg value root invalid: %v", ErrInvalidIR, err)
+		}
+		if p.GroupCol < 0 || p.GroupCol >= p.NumCols {
+			return nil, fmt.Errorf("%w: GroupCol %d out of [0,%d)", ErrInvalidIR, p.GroupCol, p.NumCols)
+		}
+		if p.MaxGroups <= 0 || p.MaxGroups > MaxGroups {
+			return nil, fmt.Errorf("%w: MaxGroups %d out of [1,%d]", ErrInvalidIR, p.MaxGroups, MaxGroups)
+		}
+		if (f64Cols & (1 << uint8(p.GroupCol))) != 0 {
+			return nil, fmt.Errorf("%w: GroupCol %d cannot be a float64 column", ErrInvalidIR, p.GroupCol)
+		}
 		usedCols |= 1 << uint8(p.GroupCol)
 	}
 
@@ -175,9 +254,12 @@ func VerifyIR(p *Program) (*VerifiedProgram, error) {
 	cloned.Nodes = make([]Node, len(p.Nodes))
 	copy(cloned.Nodes, p.Nodes)
 	return &VerifiedProgram{
-		Program: cloned,
-		Types:   types,
-		UsedCol: usedCols,
-		FP:      cloned.Fingerprint(),
+		Program:    cloned,
+		Types:      types,
+		UsedCol:    usedCols,
+		F64ColMask: f64Cols,
+		UsesF64:    usesF64,
+		UsesBitset: usesBitset,
+		FP:         cloned.Fingerprint(),
 	}, nil
 }
