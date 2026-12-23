@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"strings"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
@@ -306,6 +305,12 @@ func (s *MemoryParticipantStore) MarkReadSpan(ctx context.Context, groupID uint6
 		return err
 	}
 	g := s.getOrCreateGroup(groupID)
+	g.mu.RLock()
+	needUpdate := g.absentReadTS.Less(readTS)
+	g.mu.RUnlock()
+	if !needUpdate {
+		return nil
+	}
 	g.mu.Lock()
 	if g.absentReadTS.Less(readTS) {
 		g.absentReadTS = readTS
@@ -332,6 +337,10 @@ func (s *MemoryParticipantStore) ValidateReadSpans(ctx context.Context, groupID 
 	})
 }
 
+func hasBytesPrefix(s string, prefix []byte) bool {
+	return len(s) >= len(prefix) && s[:len(prefix)] == string(prefix)
+}
+
 func (g *memoryGroupStore) validateSpanLocked(groupID, txnID uint64, readTS hlc.Timestamp, sp ReadSpan) error {
 	if sp.After != nil && len(sp.After) != 16 || sp.Through != nil && len(sp.Through) != 16 {
 		return errInvalidPage
@@ -353,7 +362,7 @@ func (g *memoryGroupStore) validateSpanLocked(groupID, txnID uint64, readTS hlc.
 		if e.id > through {
 			break
 		}
-		if !strings.HasPrefix(e.key, string(sp.Prefix)) {
+		if !hasBytesPrefix(e.key, sp.Prefix) {
 			continue
 		}
 		ks := g.keys[e.key]
