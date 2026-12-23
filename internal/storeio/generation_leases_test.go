@@ -1028,20 +1028,20 @@ func TestGenerationLeasesReservedFloor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := range l.slots {
-		slot := &l.slots[i]
-		l.includeSlot(uint32(i))
+	for i := uint32(0); i < l.capacity; i++ {
+		slot := l.slotAt(i)
+		l.includeSlot(i)
 		slot.token.Store(leaseReserved)
 		if l.Minimum(100) != 0 || !l.AnyActive() || l.Stats(100).Active != 1 {
 			t.Fatalf("unprotected reservation in slot %d", i)
 		}
 		slot.token.Store(0)
 	}
-	l.slots[8].token.Store(leaseReserved)
+	l.slotAt(8).token.Store(leaseReserved)
 	if !errors.Is(l.Close(), ErrLeasesActive) {
 		t.Fatal("closed with a pending reservation")
 	}
-	l.slots[8].token.Store(0)
+	l.slotAt(8).token.Store(0)
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -1067,7 +1067,7 @@ func TestGenerationLeasesPinExactRecord(t *testing.T) {
 		t.Fatal("released record pinned")
 	}
 	leases.includeSlot(0)
-	leases.slots[0].token.Store(leaseReserved)
+	leases.slotAt(0).token.Store(leaseReserved)
 	if !leases.Pins(42) || !leases.Pins(43) || !leases.AnyAtOrAfter(43) {
 		t.Fatal("ignored unpublished reservation")
 	}
@@ -1079,7 +1079,7 @@ func TestGenerationLeasesScanGrowth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(l.scanSlots()) != 0 || l.Stats(100).Capacity != capacity {
+	if l.scanLimit() != 0 || l.Stats(100).Capacity != capacity || l.allocBlocks.Load() != 1 {
 		t.Fatal("unexpected initial lease coverage")
 	}
 	var leases [capacity]GenerationLease
@@ -1104,7 +1104,7 @@ func TestGenerationLeasesScanGrowth(t *testing.T) {
 	for i := range leases {
 		leases[i].Release()
 	}
-	if l.AnyActive() || len(l.scanSlots()) != capacity {
+	if l.AnyActive() || l.scanLimit() != capacity {
 		t.Fatal("unexpected coverage after release")
 	}
 }

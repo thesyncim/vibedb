@@ -17,6 +17,7 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // vrs1AutoBuildMinRows gates automatic VRS1 sidecar builds during live reads
@@ -31,6 +32,7 @@ const (
 	vrs1LateMatLimitCap   = 128
 	vrs1MaxExactFloatInt  = 1 << 53
 	vrs1MaxGroupInitSlots = 16
+	vrs1CellCacheMaxRows  = 16384
 )
 
 // compileTableVRS1Schema derives a TypedTupleSchema for an eligible fixed-schema
@@ -183,6 +185,190 @@ type stmtVRS1Cache struct {
 	colNames []string
 	plan     vrs1QueryPlan
 	eligible bool
+
+	// Single-goroutine stmt-local cache of immutable projected columns and
+	// optional pre-formatted query.Cell slices (for fast point & range reads).
+	// Keyed strictly on pointer equality with immutable *durable.TableVRS1Index.
+	factCacheOwner *durable.TableVRS1Index
+	factCache      *vrs1FactColCache
+	projCols       []*vrs1ColBuf
+	cellOwner      *durable.TableVRS1Index
+	cellCols       [][]query.Cell
+	cellRawArena   []byte
+	cellTextArena  []byte
+}
+
+func (vc *stmtVRS1Cache) ensureFactCache(idx *durable.TableVRS1Index) error {
+	if vc.factCacheOwner == idx && vc.factCache != nil {
+		return nil
+	}
+	fc := getOrBuildVRS1FactCache(idx)
+	n := len(vc.plan.projCols)
+	if cap(vc.projCols) < n {
+		vc.projCols = make([]*vrs1ColBuf, n)
+	} else {
+		vc.projCols = vc.projCols[:n]
+	}
+	for i, col := range vc.plan.projCols {
+		cb, err := fc.getCol(col, vc.plan.colKinds[i])
+		if err != nil {
+			vc.factCacheOwner = nil
+			vc.factCache = nil
+			clear(vc.projCols)
+			return err
+		}
+		vc.projCols[i] = cb
+	}
+	vc.factCache = fc
+	vc.factCacheOwner = idx
+	vc.cellOwner = nil
+	vc.cellCols = vc.cellCols[:0]
+	vc.cellRawArena = vc.cellRawArena[:0]
+	vc.cellTextArena = vc.cellTextArena[:0]
+	return nil
+}
+
+func (vc *stmtVRS1Cache) ensureProjCells(idx *durable.TableVRS1Index) ([][]query.Cell, error) {
+	if idx.RowCount > vrs1CellCacheMaxRows || len(vc.projCols) == 0 {
+		return nil, nil
+	}
+	if vc.cellOwner == idx && len(vc.cellCols) == len(vc.projCols) {
+		return vc.cellCols, nil
+	}
+	nCols := len(vc.projCols)
+	nRows := idx.RowCount
+	// Pre-size raw & text arenas so appends never reallocate and invalidate earlier slices.
+	rawNeed := 0
+	textNeed := 0
+	for i, cb := range vc.projCols {
+		switch vc.plan.colKinds[i] {
+		case durable.TypedColFloat64:
+			rawNeed += nRows * 24
+		case durable.TypedColText:
+			for r := 0; r < nRows; r++ {
+				s := cb.tSpans[r]
+				simple := true
+				for _, b := range s {
+					if b < 0x20 || b >= 0x80 || b == '"' || b == '\\' {
+						simple = false
+						break
+					}
+				}
+				if simple {
+					rawNeed += len(s) + 2
+				} else {
+					rawNeed += len(s)*6 + 2
+					textNeed += len(s)
+				}
+			}
+		}
+	}
+	if cap(vc.cellRawArena) < rawNeed {
+		vc.cellRawArena = make([]byte, 0, rawNeed)
+	} else {
+		vc.cellRawArena = vc.cellRawArena[:0]
+	}
+	if cap(vc.cellTextArena) < textNeed {
+		vc.cellTextArena = make([]byte, 0, textNeed)
+	} else {
+		vc.cellTextArena = vc.cellTextArena[:0]
+	}
+	rawCap := cap(vc.cellRawArena)
+	textCap := cap(vc.cellTextArena)
+
+	if cap(vc.cellCols) < nCols {
+		vc.cellCols = make([][]query.Cell, nCols)
+	} else {
+		vc.cellCols = vc.cellCols[:nCols]
+	}
+	for i, cb := range vc.projCols {
+		var dst []query.Cell
+		if cap(vc.cellCols[i]) < nRows {
+			dst = make([]query.Cell, nRows)
+		} else {
+			dst = vc.cellCols[i][:nRows]
+		}
+		nulls := cb.nulls
+		hasNulls := len(nulls) != 0
+		switch vc.plan.colKinds[i] {
+		case durable.TypedColInt64, durable.TypedColTimestamp:
+			ints := cb.ints
+			for r := 0; r < nRows; r++ {
+				if hasNulls && (nulls[r>>3]&(1<<(uint(r)&7))) != 0 {
+					dst[r] = query.NullCell()
+				} else {
+					dst[r] = query.Int64Cell(ints[r])
+				}
+			}
+		case durable.TypedColFloat64:
+			floats := cb.floats
+			for r := 0; r < nRows; r++ {
+				if hasNulls && (nulls[r>>3]&(1<<(uint(r)&7))) != 0 {
+					dst[r] = query.NullCell()
+				} else {
+					start := len(vc.cellRawArena)
+					vc.cellRawArena = strconv.AppendFloat(vc.cellRawArena, floats[r], 'g', -1, 64)
+					dst[r] = query.FloatSpellingCell(floats[r], vc.cellRawArena[start:len(vc.cellRawArena):len(vc.cellRawArena)])
+				}
+			}
+		case durable.TypedColBool:
+			bools := cb.bools
+			for r := 0; r < nRows; r++ {
+				if hasNulls && (nulls[r>>3]&(1<<(uint(r)&7))) != 0 {
+					dst[r] = query.NullCell()
+				} else {
+					dst[r] = query.BoolCell(bools[r])
+				}
+			}
+		case durable.TypedColText:
+			spans := cb.tSpans
+			for r := 0; r < nRows; r++ {
+				if hasNulls && (nulls[r>>3]&(1<<(uint(r)&7))) != 0 {
+					dst[r] = query.NullCell()
+					continue
+				}
+				raw := spans[r]
+				simple := true
+				for _, b := range raw {
+					if b < 0x20 || b >= 0x80 || b == '"' || b == '\\' {
+						simple = false
+						break
+					}
+				}
+				if simple {
+					start := len(vc.cellRawArena)
+					vc.cellRawArena = append(vc.cellRawArena, '"')
+					vc.cellRawArena = append(vc.cellRawArena, raw...)
+					vc.cellRawArena = append(vc.cellRawArena, '"')
+					dst[r] = query.QuotedStringCell(vc.cellRawArena[start:len(vc.cellRawArena):len(vc.cellRawArena)])
+				} else {
+					tStart := len(vc.cellTextArena)
+					vc.cellTextArena = append(vc.cellTextArena, raw...)
+					text := byteview.String(vc.cellTextArena[tStart:len(vc.cellTextArena):len(vc.cellTextArena)])
+					var cell query.Cell
+					var err error
+					vc.cellRawArena, cell, err = query.AppendTextCell(vc.cellRawArena, text)
+					if err != nil {
+						return nil, err
+					}
+					dst[r] = cell
+				}
+			}
+		default:
+			for r := 0; r < nRows; r++ {
+				dst[r] = query.NullCell()
+			}
+		}
+		vc.cellCols[i] = dst
+	}
+	if cap(vc.cellRawArena) != rawCap || cap(vc.cellTextArena) != textCap {
+		// Defensive guard against unexpected reallocation: never publish dangling pointers.
+		vc.cellOwner = nil
+		vc.cellCols = vc.cellCols[:0]
+		return nil, nil
+	}
+	vc.cellOwner = idx
+	return vc.cellCols, nil
 }
 
 type vrs1Pred struct {
@@ -1157,7 +1343,8 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 	var schema *durable.TypedTupleSchema
 	var pkCol int
 	var plan vrs1QueryPlan
-	if vc := s.vrs1Cache; vc != nil && vc.meta == meta {
+	vc := s.vrs1Cache
+	if vc != nil && vc.meta == meta {
 		if !vc.eligible {
 			return nil, false, nil
 		}
@@ -1173,7 +1360,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 			s.vrs1Cache = &stmtVRS1Cache{meta: meta, eligible: false}
 			return nil, false, nil
 		}
-		s.vrs1Cache = &stmtVRS1Cache{
+		vc = &stmtVRS1Cache{
 			meta:     meta,
 			schema:   compiledSchema,
 			pkCol:    compiledPK,
@@ -1181,6 +1368,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 			plan:     matchedPlan,
 			eligible: true,
 		}
+		s.vrs1Cache = vc
 		schema, pkCol, plan = compiledSchema, compiledPK, matchedPlan
 	}
 
@@ -1268,6 +1456,12 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 			return r, true, nil
 		}
 		r.reset(c, s, idx, plan, row, row+1)
+		if vc.ensureFactCache(idx) == nil {
+			r.cachedCols = vc.projCols
+			if cc, err := vc.ensureProjCells(idx); err == nil && len(cc) == len(vc.projCols) {
+				r.cachedCells = cc
+			}
+		}
 		if err := r.preparePoint(idx); err != nil {
 			r.releaseToPool()
 			return nil, false, nil
@@ -1296,6 +1490,12 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		r := vrs1RowsPool.Get().(*vrs1Rows)
 		r.reset(c, s, idx, plan, lo, hi)
 		if lo < hi {
+			if vc.ensureFactCache(idx) == nil {
+				r.cachedCols = vc.projCols
+				if cc, err := vc.ensureProjCells(idx); err == nil && len(cc) == len(vc.projCols) {
+					r.cachedCells = cc
+				}
+			}
 			if err := r.prepareColumns(idx); err != nil {
 				r.releaseToPool()
 				return nil, false, nil
@@ -1328,6 +1528,12 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		r := vrs1RowsPool.Get().(*vrs1Rows)
 		r.reset(c, s, idx, plan, 0, end)
 		if end > 0 {
+			if vc.ensureFactCache(idx) == nil {
+				r.cachedCols = vc.projCols
+				if cc, err := vc.ensureProjCells(idx); err == nil && len(cc) == len(vc.projCols) {
+					r.cachedCells = cc
+				}
+			}
 			if err := r.prepareColumns(idx); err != nil {
 				r.releaseToPool()
 				return nil, false, nil
@@ -1500,11 +1706,14 @@ type vrs1Rows struct {
 	aggErr         error
 	boolGroupIdx   [2]int // direct slots for bool GROUP BY
 
-	pointTxt [][]byte
-	pointInt []int64
-	pointNul []bool
-	pointFlt []float64
-	pointBol []bool
+	pointTxt       [][]byte
+	pointInt       []int64
+	pointNul       []bool
+	pointFlt       []float64
+	pointBol       []bool
+	pointFromCache bool
+	cachedCols     []*vrs1ColBuf
+	cachedCells    [][]query.Cell
 }
 
 func (r *vrs1Rows) reset(c *conn, s *stmt, idx *durable.TableVRS1Index, plan vrs1QueryPlan, start, end int) {
@@ -1524,6 +1733,12 @@ func (r *vrs1Rows) reset(c *conn, s *stmt, idx *durable.TableVRS1Index, plan vrs
 	r.aggErr = nil
 	r.rowList = r.rowList[:0]
 	r.groupOrder = r.groupOrder[:0]
+	r.cachedCols = nil
+	r.cachedCells = nil
+	if r.pointFromCache {
+		clear(r.pointTxt)
+		r.pointFromCache = false
+	}
 }
 
 func (r *vrs1Rows) releaseToPool() {
@@ -1534,6 +1749,12 @@ func (r *vrs1Rows) releaseToPool() {
 	r.conn = nil
 	r.stmt = nil
 	r.idx = nil
+	r.cachedCols = nil
+	r.cachedCells = nil
+	if r.pointFromCache {
+		clear(r.pointTxt)
+		r.pointFromCache = false
+	}
 	vrs1RowsPool.Put(r)
 }
 
@@ -2645,12 +2866,35 @@ func (r *vrs1Rows) preparePoint(idx *durable.TableVRS1Index) error {
 		r.pointFlt = r.pointFlt[:n]
 		r.pointBol = r.pointBol[:n]
 	}
+	row := r.cur
+	if len(r.cachedCols) == n {
+		r.pointFromCache = true
+		for i, cb := range r.cachedCols {
+			if len(cb.nulls) != 0 && (cb.nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
+				r.pointNul[i] = true
+				continue
+			}
+			r.pointNul[i] = false
+			switch r.plan.colKinds[i] {
+			case durable.TypedColInt64, durable.TypedColTimestamp:
+				r.pointInt[i] = cb.ints[row]
+			case durable.TypedColFloat64:
+				r.pointFlt[i] = cb.floats[row]
+			case durable.TypedColBool:
+				r.pointBol[i] = cb.bools[row]
+			case durable.TypedColText:
+				r.pointTxt[i] = cb.tSpans[row]
+			default:
+				return durable.ErrTableVRS1Schema
+			}
+		}
+		return nil
+	}
 	if cap(r.cols) < n {
 		r.cols = make([]vrs1ColBuf, n)
 	} else {
 		r.cols = r.cols[:n]
 	}
-	row := r.cur
 	for i, col := range r.plan.projCols {
 		kind := r.plan.colKinds[i]
 		switch kind {
@@ -2694,6 +2938,9 @@ func (r *vrs1Rows) preparePoint(idx *durable.TableVRS1Index) error {
 }
 
 func (r *vrs1Rows) prepareColumns(idx *durable.TableVRS1Index) error {
+	if len(r.cachedCols) == len(r.plan.projCols) {
+		return nil
+	}
 	n := len(r.plan.projCols)
 	if cap(r.cols) < n {
 		r.cols = make([]vrs1ColBuf, n)
@@ -2836,6 +3083,13 @@ func (r *vrs1Rows) materializeIntoResult(fr *fastQueryResult) (query.Cursor, err
 	}
 
 	if r.isPoint {
+		if len(r.cachedCells) == numCols {
+			row := r.cur
+			for i := range numCols {
+				cols[i].Cells[0] = r.cachedCells[i][row]
+			}
+			return query.NewResultCursor(&fr.res)
+		}
 		for i := range numCols {
 			if i >= len(r.plan.colKinds) || r.pointNul[i] {
 				cols[i].Cells[0] = query.NullCell()
@@ -2861,9 +3115,22 @@ func (r *vrs1Rows) materializeIntoResult(fr *fastQueryResult) (query.Cursor, err
 		return query.NewResultCursor(&fr.res)
 	}
 
+	if len(r.cachedCells) == numCols && !r.reverseSeq && !r.useRowList && !r.lateMat {
+		lo, hi := r.cur, r.end
+		for i := range numCols {
+			copy(cols[i].Cells, r.cachedCells[i][lo:hi])
+		}
+		return query.NewResultCursor(&fr.res)
+	}
+
 	for i := range numCols {
 		dst := cols[i].Cells
-		if i >= len(r.cols) {
+		var cb *vrs1ColBuf
+		if i < len(r.cachedCols) {
+			cb = r.cachedCols[i]
+		} else if i < len(r.cols) {
+			cb = &r.cols[i]
+		} else {
 			for outRow := range numRows {
 				dst[outRow] = query.NullCell()
 			}
@@ -2909,7 +3176,6 @@ func (r *vrs1Rows) materializeIntoResult(fr *fastQueryResult) (query.Cursor, err
 			}
 			continue
 		}
-		cb := &r.cols[i]
 		nulls := cb.nulls
 		hasNulls := len(nulls) != 0
 		switch cb.kind {
@@ -3213,7 +3479,12 @@ func (r *vrs1Rows) Next(dest []sqldriver.Value) error {
 	}
 
 	for i := range dest {
-		if i >= len(r.cols) {
+		var cb *vrs1ColBuf
+		if i < len(r.cachedCols) {
+			cb = r.cachedCols[i]
+		} else if i < len(r.cols) {
+			cb = &r.cols[i]
+		} else {
 			dest[i] = nil
 			continue
 		}
@@ -3241,7 +3512,6 @@ func (r *vrs1Rows) Next(dest []sqldriver.Value) error {
 			}
 			continue
 		}
-		cb := &r.cols[i]
 		if len(cb.nulls) != 0 && (cb.nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
 			dest[i] = nil
 			continue

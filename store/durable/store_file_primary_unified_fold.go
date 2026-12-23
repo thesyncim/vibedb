@@ -18,18 +18,18 @@ func (o *primaryUnifiedOverlay) primaryUnifiedFixedReplacements(
 	if o == nil || cap(dst) < storeio.CommonPrimaryLeafWideSlots {
 		return dst[:0], false, nil
 	}
-	var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
-	count, err := o.latestBucketRecordsUnordered(
-		&indexes, bucket, generation,
+	var indexStack [storeio.CommonPrimaryLeafWideSlots]uint16
+	indexes, err := o.appendLatestBucketRecordsUnordered(
+		indexStack[:0], bucket, generation,
 	)
 	if err != nil {
 		return dst[:0], false, err
 	}
-	if count == 0 {
+	if len(indexes) == 0 {
 		return dst[:0], false, nil
 	}
 	dst = dst[:0]
-	for _, index := range indexes[:count] {
+	for _, index := range indexes {
 		if int(index) >= len(o.records) {
 			return dst[:0], false, storeio.ErrCommonPrimaryLeafCorrupt
 		}

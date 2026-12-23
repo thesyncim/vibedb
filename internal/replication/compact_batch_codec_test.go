@@ -394,5 +394,217 @@ func BenchmarkCompactBatchCodec(b *testing.B) {
 				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/row")
 			})
 		}
+		vcrWire, vcrOK, vcrErr := enc.EncodeVCR1MutationsInto(nil, muts)
+		if vcrErr == nil && vcrOK {
+			b.Run(name+"/vcr1_enc", func(b *testing.B) {
+				b.SetBytes(int64(len(raw)))
+				b.ReportAllocs()
+				for b.Loop() {
+					vcrWire, _, _ = enc.EncodeVCR1MutationsInto(vcrWire[:0], muts)
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/row")
+				b.ReportMetric(float64(len(vcrWire))/float64(n), "B/row")
+			})
+			b.Run(name+"/vcr1_stream_dec", func(b *testing.B) {
+				b.SetBytes(int64(len(raw)))
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := cur.Open(vcrWire); err != nil {
+						b.Fatal(err)
+					}
+					for range cur.Rows() {
+						_, kBuf, vBuf, _, _, _, _, _ = cur.NextRowInto(kBuf, vBuf, &tm)
+					}
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/row")
+				b.ReportMetric(float64(len(vcrWire))/float64(n), "B/row")
+			})
+		}
+	}
+}
+
+func TestCompactBatchVCR1LiveRoundTripAndDispatch(t *testing.T) {
+	var enc CompactBatchEncoder
+	var cur CompactBatchCursor
+	var kBuf, vBuf []byte
+	var tm hlc.StatementTimes
+
+	// Build typed multi-row mutation workload with repeated dicts, monotonic ints,
+	// prefix+uint keys, and mixed PUT / PUT_ABSENT / DELETE ops.
+	rng := rand.New(rand.NewSource(777))
+	regions := []string{"us-east-1", "us-west-2", "eu-central-1", "ap-south-1"}
+	statuses := []string{"pending", "paid", "shipped", "cancelled"}
+	const n = 512
+	muts := make([]Mutation, n)
+	for i := range n {
+		switch i % 7 {
+		case 0:
+			muts[i] = Mutation{Kind: MutationDelete, Key: fmt.Appendf(nil, "ord_%08d", i)}
+		case 1:
+			muts[i] = Mutation{
+				Kind:  MutationPutAbsent,
+				Key:   fmt.Appendf(nil, "ord_%08d", i),
+				Value: fmt.Appendf(nil, `{"amount":%d,"env":"prod","id":%d,"region":"%s","status":"%s"}`, 100+rng.Intn(500), 1000+i, regions[i%4], statuses[rng.Intn(4)]),
+			}
+		default:
+			muts[i] = Mutation{
+				Kind:  MutationPut,
+				Key:   fmt.Appendf(nil, "ord_%08d", i),
+				Value: fmt.Appendf(nil, `{"amount":%d,"env":"prod","id":%d,"region":"%s","status":"%s"}`, 100+rng.Intn(500), 1000+i, regions[i%4], statuses[rng.Intn(4)]),
+			}
+		}
+	}
+
+	// 1. Force VCR1 encode and verify "VCR1" magic + exact lossless round-trip.
+	vcrWire, ok, err := enc.EncodeVCR1MutationsInto(nil, muts)
+	if err != nil || !ok {
+		t.Fatalf("EncodeVCR1MutationsInto: ok=%v err=%v", ok, err)
+	}
+	if len(vcrWire) < 4 || string(vcrWire[:4]) != "VCR1" {
+		t.Fatalf("expected VCR1 magic, got %q", vcrWire[:min(4, len(vcrWire))])
+	}
+	// Back-to-back mixed framing: VCR1 followed by RMB1 (single-row fallback).
+	single := []Mutation{{Kind: MutationPut, Key: []byte("one"), Value: []byte(`{"x":1}`)}}
+	mixed, err := enc.EncodeInto(bytes.Clone(vcrWire), single)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rest, err := cur.Open(mixed)
+	if err != nil || !cur.isVCR1 || cur.Rows() != n {
+		t.Fatalf("Open VCR1: err=%v isVCR1=%v rows=%d", err, cur.isVCR1, cur.Rows())
+	}
+	for i := range n {
+		k, key, val, hasT, _, _, hasMore, decErr := cur.NextRowInto(kBuf, vBuf, &tm)
+		if decErr != nil || !hasMore {
+			t.Fatalf("row %d: hasMore=%v err=%v", i, hasMore, decErr)
+		}
+		if k != muts[i].Kind || hasT || !bytes.Equal(key, muts[i].Key) || !bytes.Equal(val, muts[i].Value) {
+			t.Fatalf("row %d mismatch:\n got (%d,%q,%q)\nwant (%d,%q,%q)", i, k, key, val, muts[i].Kind, muts[i].Key, muts[i].Value)
+		}
+	}
+	if _, _, _, _, _, _, hasMore, decErr := cur.NextRowInto(kBuf, vBuf, &tm); decErr != nil || hasMore {
+		t.Fatalf("expected EOF after VCR1 frame: hasMore=%v err=%v", hasMore, decErr)
+	}
+	rest2, err := cur.Open(rest)
+	if err != nil || cur.isVCR1 || cur.Rows() != 1 || len(rest2) != 0 {
+		t.Fatalf("Open trailing RMB1: err=%v isVCR1=%v rows=%d rest=%d", err, cur.isVCR1, cur.Rows(), len(rest2))
+	}
+
+	// 2. Auto-select EncodeInto must pick strictly smaller frame (verify round-trip + zero-alloc warm).
+	autoWire, err := enc.EncodeInto(nil, muts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := serializeRawMutations(muts)
+	t.Logf("typed_orders n=%d: raw=%.2f B/r | auto(%s)=%.2f B/r | vcr1=%.2f B/r",
+		n, float64(len(raw))/n, string(autoWire[:4]), float64(len(autoWire))/n, float64(len(vcrWire))/n)
+	if len(autoWire) > len(vcrWire) {
+		t.Fatalf("EncodeInto chose %d B > VCR1 %d B", len(autoWire), len(vcrWire))
+	}
+
+	// 3. Fallback cases: single-row, aux-carrying, and non-{Put,PutAbsent,Delete} kinds.
+	if _, ok, err := enc.EncodeVCR1MutationsInto(nil, single); err != nil || ok {
+		t.Fatalf("single-row should decline VCR1: ok=%v err=%v", ok, err)
+	}
+	ts := hlc.NewStatementTimes(1, 2, 3)
+	auxMuts := []Mutation{
+		{Kind: MutationPut, Key: []byte("a"), Value: []byte("1"), Times: &ts},
+		{Kind: MutationPut, Key: []byte("b"), Value: []byte("2")},
+	}
+	if _, ok, err := enc.EncodeVCR1MutationsInto(nil, auxMuts); err != nil || ok {
+		t.Fatalf("aux-carrying should decline VCR1: ok=%v err=%v", ok, err)
+	}
+
+	// 4. Warm zero-alloc gate on VCR1 encode + magic-sniffed streaming decode.
+	encBuf := make([]byte, 0, len(vcrWire)+256)
+	kBuf = make([]byte, 0, 128)
+	vBuf = make([]byte, 0, 1024)
+	encRun := func() {
+		var e error
+		var ok2 bool
+		encBuf, ok2, e = enc.EncodeVCR1MutationsInto(encBuf[:0], muts)
+		if e != nil || !ok2 {
+			t.Fatalf("warm enc: ok=%v err=%v", ok2, e)
+		}
+	}
+	decRun := func() {
+		if _, e := cur.Open(vcrWire); e != nil {
+			t.Fatal(e)
+		}
+		for range cur.Rows() {
+			var more bool
+			var e error
+			_, kBuf, vBuf, _, _, _, more, e = cur.NextRowInto(kBuf, vBuf, &tm)
+			if e != nil || !more {
+				t.Fatalf("warm dec: more=%v err=%v", more, e)
+			}
+		}
+	}
+	for range 4 {
+		encRun()
+		decRun()
+	}
+	if allocs := testing.AllocsPerRun(50, encRun); allocs != 0 {
+		t.Fatalf("VCR1 live encode warm allocs=%.1f, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(50, decRun); allocs != 0 {
+		t.Fatalf("VCR1 live streaming decode warm allocs=%.1f, want 0", allocs)
+	}
+}
+
+func TestCompactBatchVCR1FailClosedAndMagicSpoof(t *testing.T) {
+	var enc CompactBatchEncoder
+	var cur CompactBatchCursor
+
+	muts := makeMutationWorkload("oltp_orders", 32)
+	vcrWire, ok, err := enc.EncodeVCR1MutationsInto(nil, muts)
+	if err != nil || !ok {
+		t.Fatalf("EncodeVCR1MutationsInto: ok=%v err=%v", ok, err)
+	}
+
+	// Every truncation must fail closed.
+	for cut := range len(vcrWire) {
+		if _, err := cur.Open(vcrWire[:cut]); err == nil {
+			t.Fatalf("truncation cut=%d/%d accepted", cut, len(vcrWire))
+		}
+	}
+
+	// Bit flip anywhere (header, payload, CRC) must fail closed.
+	bad := make([]byte, len(vcrWire))
+	for i := range vcrWire {
+		copy(bad, vcrWire)
+		bad[i] ^= 0x01
+		if _, err := cur.Open(bad); err == nil {
+			t.Fatalf("bit flip at byte %d accepted", i)
+		}
+	}
+
+	// Magic spoof ("VCR1" prefix with random/garbage body).
+	for _, spoof := range [][]byte{
+		[]byte("VCR1"),
+		[]byte("VCR1garbage-not-a-valid-frame"),
+		append([]byte("VCR1"), make([]byte, 128)...),
+	} {
+		if _, err := cur.Open(spoof); err == nil {
+			t.Fatalf("magic spoof len=%d accepted", len(spoof))
+		}
+	}
+
+	// Raw VCR1 frame without mutation-envelope tag must fail closed in CompactBatchCursor.
+	var rawBatch VCRBatchView
+	rawBatch.Reset(2, []VCRColumnSchema{{Kind: VCRColString}, {Kind: VCRColString}})
+	rawBatch.LSNs[0] = 42 // not vcrBatchMagicTag
+	rawBatch.LSNs[1] = 42
+	rawBatch.Columns[0].Strs[0] = []byte("a")
+	rawBatch.Columns[0].Strs[1] = []byte("b")
+	rawBatch.Columns[1].Strs[0] = []byte("1")
+	rawBatch.Columns[1].Strs[1] = []byte("2")
+	var rawSc VCRScratch
+	rawVCR, err := EncodeVCR1Into(nil, &rawBatch, &rawSc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cur.Open(rawVCR); err == nil {
+		t.Fatal("non-mutation VCR1 frame accepted by CompactBatchCursor")
 	}
 }

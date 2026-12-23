@@ -681,14 +681,14 @@ func (ix *Index) ensureSorted() {
 	if ix.sorted {
 		return
 	}
-	var ordScratch []int
+	var scratch postingSortScratch
 	for _, idx := range ix.postIdx {
 		p := &ix.postHdrs[idx]
 		// Sealed lists are sorted by construction; mutators unseal.
 		if p.sealed != nil || len(p.ids) < 2 {
 			continue
 		}
-		ordScratch = sortPostings(p, ordScratch)
+		sortPostingsWithScratch(p, &scratch)
 	}
 	ix.sorted = true
 }
@@ -724,14 +724,27 @@ func openBytesOf(p *postings) uint64 {
 	return 8*uint64(len(p.ids)) + 4*uint64(len(p.off)) + 4*uint64(len(p.pos))
 }
 
+type postingSortScratch struct {
+	ord []int
+	ids []DocID
+	pos []uint32
+	off []uint32
+}
+
 // sortPostings orders one posting list by ascending DocID. Already-sorted lists
 // return in O(n) with zero allocations; unsorted lists use O(n log n) sorting
 // with a caller-owned scratch buffer to avoid quadratic worst-case stalls on
 // multi-tier or out-of-order bulk ingestion.
 func sortPostings(p *postings, ordBuf []int) []int {
+	s := postingSortScratch{ord: ordBuf}
+	sortPostingsWithScratch(p, &s)
+	return s.ord
+}
+
+func sortPostingsWithScratch(p *postings, s *postingSortScratch) {
 	n := len(p.ids)
 	if n <= 1 {
-		return ordBuf
+		return
 	}
 	sorted := true
 	for i := 1; i < n; i++ {
@@ -741,37 +754,52 @@ func sortPostings(p *postings, ordBuf []int) []int {
 		}
 	}
 	if sorted {
-		return ordBuf
+		return
 	}
-	if cap(ordBuf) < n {
-		ordBuf = make([]int, n)
+	if cap(s.ord) < n {
+		s.ord = make([]int, n)
 	} else {
-		ordBuf = ordBuf[:n]
+		s.ord = s.ord[:n]
 	}
-	for i := range ordBuf {
-		ordBuf[i] = i
+	for i := range s.ord {
+		s.ord[i] = i
 	}
-	slices.SortFunc(ordBuf, func(a, b int) int {
+	slices.SortFunc(s.ord, func(a, b int) int {
 		if c := cmp.Compare(p.ids[a], p.ids[b]); c != 0 {
 			return c
 		}
 		return cmp.Compare(a, b)
 	})
-	ids := make([]DocID, n)
+	if cap(s.ids) < n {
+		s.ids = make([]DocID, n)
+	} else {
+		s.ids = s.ids[:n]
+	}
 	total := uint64(0)
-	for i, o := range ordBuf {
-		ids[i] = p.ids[o]
+	for i, o := range s.ord {
+		s.ids[i] = p.ids[o]
 		total += uint64(p.off[o+1] - p.off[o])
 	}
-	pos := make([]uint32, 0, total)
-	off := make([]uint32, n+1)
-	for i, o := range ordBuf {
-		off[i] = uint32(len(pos))
-		pos = append(pos, p.pos[p.off[o]:p.off[o+1]]...)
+	if uint64(cap(s.pos)) < total {
+		s.pos = make([]uint32, 0, total)
+	} else {
+		s.pos = s.pos[:0]
 	}
-	off[n] = uint32(len(pos))
-	p.ids, p.pos, p.off = ids, pos, off
-	return ordBuf
+	if cap(s.off) < n+1 {
+		s.off = make([]uint32, n+1)
+	} else {
+		s.off = s.off[:n+1]
+	}
+	for i, o := range s.ord {
+		s.off[i] = uint32(len(s.pos))
+		s.pos = append(s.pos, p.pos[p.off[o]:p.off[o+1]]...)
+	}
+	s.off[n] = uint32(len(s.pos))
+	// Copy sorted arrays back into p's existing backing slices so repeated
+	// sorts during incremental ingestion allocate zero bytes.
+	copy(p.ids[:n], s.ids)
+	copy(p.pos[:len(s.pos)], s.pos)
+	copy(p.off[:n+1], s.off)
 }
 
 // AppendLiveDocIDs appends all live document IDs in ix in ascending order to dst.

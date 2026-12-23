@@ -97,7 +97,10 @@ func (p *directPooledSession) workerLoop() {
 	defer close(p.workerDone)
 	const maxSerializationRetries = 8
 	for job := range p.workCh {
-		execStart := time.Now()
+		var execStart time.Time
+		if job.srv != nil && job.srv.stmtStats != nil {
+			execStart = time.Now()
+		}
 		p.resKind = 0
 		p.resRows = 0
 		p.resErr = nil
@@ -139,7 +142,9 @@ func (p *directPooledSession) workerLoop() {
 						_ = prepared.Close()
 					}
 				}
-				job.srv.recordStatementStat(job.dbName, job.userName, job.rawSQL, time.Since(execStart), result.RowsAffected)
+				if job.srv != nil && job.srv.stmtStats != nil {
+					job.srv.recordStatementStat(job.dbName, job.userName, job.rawSQL, time.Since(execStart), result.RowsAffected)
+				}
 				p.resKind = job.kind
 				p.resRows = result.RowsAffected
 				break
@@ -1164,7 +1169,7 @@ func (s *session) execute(p *portal, limit int32) error {
 		if stmt.deallocateAll {
 			s.deallocateAllStatements(stmt)
 		} else {
-			target, ok := s.statements[stmt.deallocateName]
+			target, ok := s.getStmt(stmt.deallocateName)
 			if !ok {
 				return newError(sqlstateInvalidStatementName,
 					fmt.Sprintf("prepared statement %q does not exist", stmt.deallocateName))
@@ -1173,7 +1178,7 @@ func (s *session) execute(p *portal, limit int32) error {
 				s.closePortalsOf(target)
 			}
 			target.release()
-			delete(s.statements, stmt.deallocateName)
+			s.deleteStmt(stmt.deallocateName)
 			s.statementBytes -= target.retainedBytes
 			s.statementBindBytes -= target.bindBytes
 			_ = s.syncConnMem()
@@ -1353,7 +1358,10 @@ func (s *session) executeRuntimeExec(p *portal) error {
 		return s.queryCanceledError()
 	}
 	s.invalidateRuntimePortals(p)
-	execStart := time.Now()
+	var execStart time.Time
+	if s.server != nil && s.server.stmtStats != nil {
+		execStart = time.Now()
+	}
 	result, err := p.stmt.runtime.Exec(p.operationContext(), p.args)
 	if err != nil {
 		_ = s.takeCancel()
@@ -1387,7 +1395,9 @@ func (s *session) executeRuntimeExec(p *portal) error {
 	if runtimeKindIsDDL(kind) && !sessionLocal {
 		s.server.recordCatalogDDLWithProbe(p.stmt.sql, s.probeSequenceCurrval)
 	}
-	s.server.recordStatementStat(s.database, s.user, p.stmt.sql, time.Since(execStart), result.RowsAffected)
+	if s.server != nil && s.server.stmtStats != nil {
+		s.server.recordStatementStat(s.database, s.user, p.stmt.sql, time.Since(execStart), result.RowsAffected)
+	}
 	s.w.commandCompleteRuntime(kind, result.RowsAffected, p.stmt.sql)
 	return nil
 }
@@ -2184,7 +2194,9 @@ func (s *session) executeRuntimeQuery(p *portal, limit int32) error {
 		if s.takeCancel() {
 			return s.queryCanceledError()
 		}
-		p.execStart = time.Now()
+		if s.server != nil && s.server.stmtStats != nil {
+			p.execStart = time.Now()
+		}
 		p.runtime.AllowStreaming(limit == 0)
 		if err := s.startRuntime(p); err != nil {
 			_ = s.takeCancel()
@@ -2281,7 +2293,9 @@ func (s *session) sendRuntimeRows(p *portal, kind sqlast.Kind, limit int32) erro
 		return asPGErrorIn(err, p.stmt.sql)
 	}
 	send()
-	s.server.recordStatementStat(s.database, s.user, p.stmt.sql, time.Since(p.execStart), int64(p.row))
+	if s.server != nil && s.server.stmtStats != nil {
+		s.server.recordStatementStat(s.database, s.user, p.stmt.sql, time.Since(p.execStart), int64(p.row))
+	}
 	if kind == sqlast.KindSelect {
 		s.w.commandCompleteSelect(p.row)
 	} else {
@@ -2309,6 +2323,13 @@ func (s *session) startRuntime(p *portal) error {
 }
 
 func (s *session) invalidateRuntimePortals(current *portal) {
+	if p := s.unnamedPortal; p != nil && p != current && p.state == portalActiveRuntime {
+		_ = p.runtime.Close()
+		p.state = portalInvalidated
+	}
+	if len(s.portals) == 0 {
+		return
+	}
 	for _, candidate := range s.portals {
 		if candidate == current || candidate.state != portalActiveRuntime {
 			continue
@@ -2323,14 +2344,22 @@ func (s *session) invalidateRuntimePortals(current *portal) {
 // portal and its copied arguments, result formats, snapshot, and cursor do not.
 func (s *session) closeRuntimePortals() {
 	changed := false
-	for name, candidate := range s.portals {
-		if candidate.stmt == nil || candidate.stmt.runtime == nil {
-			continue
-		}
-		delete(s.portals, name)
-		s.portalBytes -= candidate.retainedBytes
-		s.recyclePortal(candidate)
+	if p := s.unnamedPortal; p != nil && p.stmt != nil && p.stmt.runtime != nil {
+		s.unnamedPortal = nil
+		s.portalBytes -= p.retainedBytes
+		s.recyclePortal(p)
 		changed = true
+	}
+	if len(s.portals) != 0 {
+		for name, candidate := range s.portals {
+			if candidate.stmt == nil || candidate.stmt.runtime == nil {
+				continue
+			}
+			delete(s.portals, name)
+			s.portalBytes -= candidate.retainedBytes
+			s.recyclePortal(candidate)
+			changed = true
+		}
 	}
 	if changed {
 		_ = s.syncConnMem()
@@ -2347,17 +2376,30 @@ func invalidatedPortalError() *pgError {
 }
 
 func (s *session) deallocateAllStatements(running *prepared) {
-	for name, p := range s.portals {
-		if p.stmt == running {
-			continue
-		}
-		delete(s.portals, name)
+	if p := s.unnamedPortal; p != nil && p.stmt != running {
+		s.unnamedPortal = nil
 		s.portalBytes -= p.retainedBytes
 		s.recyclePortal(p)
 	}
-	for name, st := range s.statements {
+	if len(s.portals) != 0 {
+		for name, p := range s.portals {
+			if p.stmt == running {
+				continue
+			}
+			delete(s.portals, name)
+			s.portalBytes -= p.retainedBytes
+			s.recyclePortal(p)
+		}
+	}
+	if st := s.unnamedStmt; st != nil {
 		st.release()
-		delete(s.statements, name)
+		s.unnamedStmt = nil
+	}
+	if len(s.statements) != 0 {
+		for name, st := range s.statements {
+			st.release()
+			delete(s.statements, name)
+		}
 	}
 	s.statementBytes = 0
 	s.statementBindBytes = 0
@@ -2365,14 +2407,26 @@ func (s *session) deallocateAllStatements(running *prepared) {
 }
 
 func (s *session) discardAll() {
-	for name, p := range s.portals {
-		delete(s.portals, name)
+	if p := s.unnamedPortal; p != nil {
+		s.unnamedPortal = nil
 		s.recyclePortal(p)
 	}
+	if len(s.portals) != 0 {
+		for name, p := range s.portals {
+			delete(s.portals, name)
+			s.recyclePortal(p)
+		}
+	}
 	s.portalBytes = 0
-	for name, st := range s.statements {
+	if st := s.unnamedStmt; st != nil {
 		st.release()
-		delete(s.statements, name)
+		s.unnamedStmt = nil
+	}
+	if len(s.statements) != 0 {
+		for name, st := range s.statements {
+			st.release()
+			delete(s.statements, name)
+		}
 	}
 	s.clearSimpleCache()
 	s.statementBytes = 0

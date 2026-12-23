@@ -5,7 +5,57 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"sync"
 )
+
+type inplaceDupScratch struct {
+	slots  []uint32 // 1-based index into replacements
+	epochs []uint32
+	epoch  uint32
+}
+
+var inplaceDupPool = sync.Pool{
+	New: func() any {
+		return &inplaceDupScratch{
+			slots:  make([]uint32, 1024),
+			epochs: make([]uint32, 1024),
+		}
+	},
+}
+
+func (s *inplaceDupScratch) reset(minCap int) {
+	if len(s.slots) < minCap {
+		size := len(s.slots)
+		if size < 1024 {
+			size = 1024
+		}
+		for size < minCap {
+			size <<= 1
+		}
+		s.slots = make([]uint32, size)
+		s.epochs = make([]uint32, size)
+		s.epoch = 1
+		return
+	}
+	s.epoch++
+	if s.epoch == 0 {
+		clear(s.epochs)
+		s.epoch = 1
+	}
+}
+
+func inplaceKeyHash(key []byte) uint64 {
+	const (
+		offset64 = uint64(14695981039346656037)
+		prime64  = uint64(1099511628211)
+	)
+	h := offset64
+	for _, b := range key {
+		h ^= uint64(b)
+		h *= prime64
+	}
+	return h
+}
 
 type inplaceColumnWrite struct {
 	dataOff int   // byte offset of packed bit-array relative to page payload start
@@ -98,15 +148,35 @@ func TryPatchCompactLeafInPlaceReplacements(
 	var writeStack [64]inplaceColumnWrite
 	writes := writeStack[:0]
 	var valueBuf [256]byte
+	var dup *inplaceDupScratch
+	if len(replacements) > 32 {
+		dup = inplaceDupPool.Get().(*inplaceDupScratch)
+		dup.reset(len(replacements) * 2)
+		defer inplaceDupPool.Put(dup)
+	}
 	for i := range replacements {
 		rep := &replacements[i]
 		if len(rep.Key) == 0 || len(rep.Value) == 0 || !rep.Stamp.IsZero() {
 			return nil, 0, false, nil
 		}
-		for prev := 0; prev < i; prev++ {
-			if bytes.Equal(replacements[prev].Key, rep.Key) {
-				return nil, 0, false, nil
+		if dup == nil {
+			for prev := 0; prev < i; prev++ {
+				if bytes.Equal(replacements[prev].Key, rep.Key) {
+					return nil, 0, false, nil
+				}
 			}
+		} else {
+			mask := uint64(len(dup.slots) - 1)
+			slot := inplaceKeyHash(rep.Key) & mask
+			for dup.epochs[slot] == dup.epoch {
+				prev := dup.slots[slot] - 1
+				if bytes.Equal(replacements[prev].Key, rep.Key) {
+					return nil, 0, false, nil
+				}
+				slot = (slot + 1) & mask
+			}
+			dup.epochs[slot] = dup.epoch
+			dup.slots[slot] = uint32(i + 1)
 		}
 		var ok bool
 		var err error

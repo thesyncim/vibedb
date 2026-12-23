@@ -119,8 +119,14 @@ func BenchmarkExtendedWireShapes(b *testing.B) {
 			}
 			s.setTransport(conn)
 			defer func() {
+				if p := s.unnamedPortal; p != nil {
+					p.release()
+				}
 				for _, p := range s.portals {
 					p.release()
+				}
+				if st := s.unnamedStmt; st != nil {
+					st.release()
 				}
 				for _, st := range s.statements {
 					st.release()

@@ -586,7 +586,7 @@ func vecTopKSelectScalars(
 	if k <= 0 || n == 0 {
 		return selected[:0], true, nil
 	}
-	if len(col) > math.MaxUint32 {
+	if uint64(len(col)) > uint64(math.MaxUint32) {
 		return selected, false, nil
 	}
 	if cancel != nil {

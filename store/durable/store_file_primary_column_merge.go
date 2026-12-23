@@ -208,15 +208,15 @@ func (c *Table) foldPrimaryColumns(
 func (o *primaryUnifiedOverlay) appendBucketChanges(
 	dst []storeio.CompactPrimaryChange, bucket storeio.BucketID, generation uint64,
 ) ([]storeio.CompactPrimaryChange, error) {
-	var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
-	n, err := o.latestBucketRecords(&indexes, bucket, generation)
+	var indexStack [storeio.CommonPrimaryLeafWideSlots]uint16
+	indexes, err := o.appendLatestBucketRecords(indexStack[:0], bucket, generation)
 	if err != nil {
 		return dst, err
 	}
 	records := o.records
 	arena := o.arena
 	arenaLen := uint32(len(arena))
-	for _, index := range indexes[:n] {
+	for _, index := range indexes {
 		record := &records[index]
 		keyEnd, valueEnd := record.keyOffset+uint32(record.keyLen), record.valueOff+record.valueLen
 		if keyEnd > arenaLen {

@@ -19,7 +19,7 @@ func (c *PageCache) initDirectory(slots, span int) {
 	// memory.
 	c.firstFrames = make([]pageCacheFrame, min(slots, frameBlockSize))
 	c.table = make([]atomic.Uint32, tableSize)
-	c.dirtyFrames = make([]uint32, 0, slots)
+	c.dirtyFrames = make([]uint32, 0, min(slots, frameBlockSize))
 	c.dirtyZoneSlots = make([]uint16, zones)
 	c.dirtyOpenZones = make([]uint64, (zones+63)/64)
 	c.evictionScratch = make([]uint32, span)
