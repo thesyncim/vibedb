@@ -81,6 +81,7 @@ type Producer struct {
 	order       []int32
 	part        colwire.Rows
 	encoded     []byte
+	csb2        csb2EncState
 	producer    uint16
 	sink        BatchSink
 	finished    bool
@@ -109,6 +110,7 @@ func NewProducer(
 	}
 	for i := range p.blocks {
 		p.blocks[i].held = colwire.NewRows(p.columns, 0)
+		p.blocks[i].stage = make([]csb2ColStage, p.columns)
 		p.blocks[i].reset(p.columns)
 	}
 	return p, nil
@@ -172,8 +174,7 @@ func (p *Producer) addPage(ctx context.Context, rows *colwire.Rows, from, n int)
 				fit++
 			}
 			if fit != 0 {
-				p.part.Gather(rows, order[:fit])
-				if err := b.add(p.encoded[:0], &p.part); err != nil {
+				if err := b.addIndexed(p.encoded[:0], rows, order[:fit], &p.part); err != nil {
 					return errors.Join(ErrProducerState, err)
 				}
 			}
@@ -209,7 +210,7 @@ func (p *Producer) push(ctx context.Context, partition uint32, final bool) error
 	batch := Batch{Producer: p.producer, Sequence: sequence, Rows: uint32(b.rows), Final: final}
 	if batch.Rows != 0 {
 		var err error
-		if batch.Data, err = b.finish(p.encoded[:0]); err == nil && len(batch.Data) > p.maxBytes {
+		if batch.Data, err = b.finish(p.encoded[:0], &p.csb2); err == nil && len(batch.Data) > p.maxBytes {
 			err = ErrBlockLimit
 		}
 		if err != nil {
