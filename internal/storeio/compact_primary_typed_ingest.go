@@ -87,10 +87,41 @@ func (c *TypedIngestColumn) hasNullInRange(start, count int) bool {
 }
 
 var (
-	typedNullBytes  = []byte("null")
-	typedTrueBytes  = []byte("true")
-	typedFalseBytes = []byte("false")
+	typedNullBytes   = []byte("null")
+	typedTrueBytes   = []byte("true")
+	typedFalseBytes  = []byte("false")
+	eighthFracSuffix = [8]string{"", ".125", ".25", ".375", ".5", ".625", ".75", ".875"}
 )
+
+// appendFastShortFloat appends common exact integers and eighth-step decimals
+// (|v| < 1e6, matching strconv 'g' formatting byte-for-byte) without invoking
+// general Ryu/Grisu formatting.
+func appendFastShortFloat(dst []byte, v float64) ([]byte, bool) {
+	if v == 0 {
+		return append(dst, '0'), true
+	}
+	neg := v < 0
+	abs := v
+	if neg {
+		abs = -v
+	}
+	if abs >= 1e6 {
+		return dst, false
+	}
+	q := abs * 8
+	qi := int64(q)
+	if float64(qi) != q {
+		return dst, false
+	}
+	if neg {
+		dst = append(dst, '-')
+	}
+	dst = strconv.AppendInt(dst, qi>>3, 10)
+	if rem := qi & 7; rem != 0 {
+		dst = append(dst, eighthFracSuffix[rem]...)
+	}
+	return dst, true
+}
 
 // BuildCompactPrimaryTypedTemplate builds the canonical VCS1 single-shape
 // inline template matching appendCompactPrimaryTemplate byte-for-byte for a
@@ -183,6 +214,7 @@ func (e *CompactPrimaryTypedIngestEncoder) Reset(quotedKeys []string) error {
 	e.stream.fsstHintBody = nil
 	e.stream.fsstHintView = nil
 	e.stream.tableDict = nil
+	e.stream.skipHighCardDict = true
 	if len(e.frozenFSST) < e.holes {
 		e.frozenFSST = make([][]byte, e.holes)
 		e.frozenReady = make([]bool, e.holes)
@@ -540,7 +572,10 @@ func (e *CompactPrimaryTypedIngestEncoder) formatColumnWindow(
 				v = 0
 			}
 			s := len(arena)
-			encoded, ok := vibejsonsimd.AppendFloat64(arena, v)
+			encoded, ok := appendFastShortFloat(arena, v)
+			if !ok {
+				encoded, ok = vibejsonsimd.AppendFloat64(arena, v)
+			}
 			if !ok {
 				encoded = strconv.AppendFloat(arena, v, 'g', -1, 64)
 			}
