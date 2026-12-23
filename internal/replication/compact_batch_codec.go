@@ -2,8 +2,10 @@ package replication
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"hash"
 	"hash/crc32"
 	"math"
 	"slices"
@@ -1591,10 +1593,16 @@ func (c *CompactBatchCursor) nextRowInto(keyDst, valDst []byte, timesDst *hlc.St
 }
 
 type compactBatchCursorScratch struct {
-	cursor CompactBatchCursor
-	key    [MaxMutationKeyBytes]byte
-	val    []byte
-	times  hlc.StatementTimes
+	cursor         CompactBatchCursor
+	key            [MaxMutationKeyBytes]byte
+	val            []byte
+	times          hlc.StatementTimes
+	hash           hash.Hash
+	framing        [8]byte
+	relationHeader [relationBatchHeaderBytes]byte
+	mutationHeader [mutationHeaderBytes]byte
+	compare        [mutationDigestCompareBytes]byte
+	digest         [sha256.Size]byte
 }
 
 var compactBatchCursorScratchPool = sync.Pool{

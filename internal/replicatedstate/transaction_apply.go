@@ -1199,28 +1199,43 @@ func (m *Machine) planSingleTargetApply(
 			return transactionCommandPlan{}, ErrAdmissionBound
 		}
 		batch := relations.Batch()
-		if blockedNow, blockErr := transactionBatchBlocked(snapshot, batch); blockErr != nil {
+		var (
+			blockedNow bool
+			blockErr   error
+		)
+		if batch.IsCompact() {
+			blockedNow, blockErr = m.transactionBatchBlockedCompact(snapshot, batch)
+		} else {
+			blockedNow, blockErr = transactionBatchBlocked(snapshot, batch)
+		}
+		if blockErr != nil {
 			return transactionCommandPlan{}, fmt.Errorf("%w: check direct intent", blockErr)
 		} else if blockedNow {
 			blocked = true
 		}
-		var destination []byte
-		if scratch != nil {
-			destination = scratch.transactionRelationRecord[relationOrdinal][:0]
-		}
-		row, appendErr := AppendTransactionRelationPayload(destination, control.ID, batch)
-		if appendErr != nil {
-			return transactionCommandPlan{}, fmt.Errorf("%w: encode direct relation", appendErr)
-		}
-		if scratch != nil {
-			scratch.transactionRelationRecord[relationOrdinal] = row
-			if relationOrdinal+1 > scratch.transactionRelationUsed {
-				scratch.transactionRelationUsed = relationOrdinal + 1
+		var payload TransactionRelationPayloadView
+		if batch.IsCompact() {
+			payload = TransactionRelationPayloadView{ID: control.ID, Relation: batch.Relation, Batch: batch}
+		} else {
+			var destination []byte
+			if scratch != nil {
+				destination = scratch.transactionRelationRecord[relationOrdinal][:0]
 			}
-		}
-		payload, openErr := OpenTransactionRelationPayload(row)
-		if openErr != nil {
-			return transactionCommandPlan{}, fmt.Errorf("%w: reopen direct relation", openErr)
+			row, appendErr := AppendTransactionRelationPayload(destination, control.ID, batch)
+			if appendErr != nil {
+				return transactionCommandPlan{}, fmt.Errorf("%w: encode direct relation", appendErr)
+			}
+			if scratch != nil {
+				scratch.transactionRelationRecord[relationOrdinal] = row
+				if relationOrdinal+1 > scratch.transactionRelationUsed {
+					scratch.transactionRelationUsed = relationOrdinal + 1
+				}
+			}
+			var openErr error
+			payload, openErr = OpenTransactionRelationPayload(row)
+			if openErr != nil {
+				return transactionCommandPlan{}, fmt.Errorf("%w: reopen direct relation", openErr)
+			}
 		}
 		payloads = append(payloads, payload)
 		if scratch != nil && len(payloads) > scratch.transactionPayloadsUsed {
@@ -1661,6 +1676,14 @@ func (m *Machine) planStoredTransactionMutations(
 	m.bundlePlan = m.bundlePlan[:0]
 	clear(m.bundleRelations)
 	m.bundleRelations = m.bundleRelations[:0]
+	if command.IsCompactBatches() {
+		m.rmbKeyArena = m.rmbKeyArena[:0]
+		m.rmbValArena = m.rmbValArena[:0]
+		m.rmbTimesArena = m.rmbTimesArena[:0]
+		if need := command.MutationCount(); cap(m.rmbTimesArena) < need {
+			m.rmbTimesArena = make([]hlc.StatementTimes, 0, need)
+		}
+	}
 	var affectedRows int64
 	for _, row := range rows {
 		batch := row.Batch
