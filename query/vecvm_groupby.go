@@ -1,0 +1,556 @@
+package query
+
+import (
+	"bytes"
+	"encoding/binary"
+	"math/bits"
+)
+
+// UVecAggState holds exact per-group aggregates for COUNT, SUM, MIN, MAX, AVG,
+// and exact COUNT(DISTINCT). 100% pointer-free (noscan).
+type UVecAggState struct {
+	Count         uint64
+	ValCount      uint64
+	DistinctCount uint64
+	SumInt        int64
+	MinInt        int64
+	MaxInt        int64
+	SumF64        float64
+	MinF64        float64
+	MaxF64        float64
+}
+
+// Avg returns the exact arithmetic mean for the group (0 when ValCount == 0).
+func (a UVecAggState) Avg() float64 {
+	if a.ValCount == 0 {
+		return 0
+	}
+	return a.SumF64 / float64(a.ValCount)
+}
+
+func uvecMatchTag8(ctrl uint64, tag uint8) uint64 {
+	x := ctrl ^ (uvecSWAROnes * uint64(tag))
+	return ^(((x & uvecSWARLows) + uvecSWARLows) | x) & uvecCtrlEmpty
+}
+
+func uvecNextGroupCount(distinctEst int) int {
+	distinctEst = max(distinctEst, 1)
+	needSlots := (uint64(distinctEst)*uvecMaxLoadDen + uvecMaxLoadNum - 1) / uvecMaxLoadNum
+	needGroups := (needSlots + uvecGroupWidth - 1) / uvecGroupWidth
+	groups := 1
+	for uint64(groups) < needGroups {
+		groups <<= 1
+	}
+	return groups
+}
+
+func uvecFillCtrlEmpty(ctrls []uint64) {
+	for i := range ctrls {
+		ctrls[i] = uvecCtrlEmpty
+	}
+}
+
+func uvecPlaceSlot(ctrls []uint64, slots []uint32, groupMask, h uint64, entryID uint32) {
+	tag := uint8((h >> 32) & 0x7f)
+	g := h & groupMask
+	for {
+		cw := ctrls[g]
+		if emp := cw & uvecCtrlEmpty; emp != 0 {
+			lane := bits.TrailingZeros64(emp) >> 3
+			shift := uint(lane * 8)
+			ctrls[g] = (cw &^ (uint64(0xff) << shift)) | (uint64(tag) << shift)
+			slots[int(g*uvecGroupWidth)+lane] = entryID
+			return
+		}
+		g = (g + 1) & groupMask
+	}
+}
+
+func uvecAllocTable(groups int) (ctrls []uint64, slots []uint32, mask uint64, limit int) {
+	totalSlots := groups * uvecGroupWidth
+	ctrls = make([]uint64, groups)
+	uvecFillCtrlEmpty(ctrls)
+	slots = make([]uint32, totalSlots)
+	return ctrls, slots, uint64(groups - 1), (totalSlots * uvecMaxLoadNum) / uvecMaxLoadDen
+}
+
+// uvecDistinctTable tracks unique (groupID, valKeyBytes) entries in a flat
+// 100% noscan 8-way SWAR hash table for exact COUNT(DISTINCT).
+type uvecDistinctTable struct {
+	ctrls     []uint64
+	slots     []uint32 // 1-based entry index
+	groupMask uint64
+	count     int
+	limit     int
+
+	entGroup []uint32
+	entOff   []uint32
+	entLen   []uint32
+	entHash  []uint64
+	arena    []byte
+}
+
+func (d *uvecDistinctTable) reset(est int) {
+	groups := uvecNextGroupCount(max(est, 16))
+	totalSlots := groups * uvecGroupWidth
+	if cap(d.ctrls) < groups {
+		d.ctrls = make([]uint64, groups)
+	} else {
+		d.ctrls = d.ctrls[:groups]
+	}
+	uvecFillCtrlEmpty(d.ctrls)
+	if cap(d.slots) < totalSlots {
+		d.slots = make([]uint32, totalSlots)
+	} else {
+		d.slots = d.slots[:totalSlots]
+		clear(d.slots)
+	}
+	d.groupMask = uint64(groups - 1)
+	d.count = 0
+	d.limit = (totalSlots * uvecMaxLoadNum) / uvecMaxLoadDen
+	d.entGroup = d.entGroup[:0]
+	d.entOff = d.entOff[:0]
+	d.entLen = d.entLen[:0]
+	d.entHash = d.entHash[:0]
+	d.arena = d.arena[:0]
+}
+
+func (d *uvecDistinctTable) grow() {
+	d.ctrls, d.slots, d.groupMask, d.limit = uvecAllocTable(max(len(d.ctrls)*2, 1))
+	for i := range d.count {
+		uvecPlaceSlot(d.ctrls, d.slots, d.groupMask, d.entHash[i], uint32(i+1))
+	}
+}
+
+func (d *uvecDistinctTable) add(groupID uint32, valBytes []byte) bool {
+	h := uvecHashBytes(valBytes, uvecHashSeed^uint64(groupID)*uvecHashK2)
+	tag := uint8((h >> 32) & 0x7f)
+	g := h & d.groupMask
+	for {
+		cw := d.ctrls[g]
+		m := uvecMatchTag8(cw, tag)
+		for m != 0 {
+			lane := bits.TrailingZeros64(m) >> 3
+			m &= m - 1
+			eid := d.slots[int(g*uvecGroupWidth)+lane] - 1
+			if d.entGroup[eid] == groupID &&
+				d.entHash[eid] == h &&
+				int(d.entLen[eid]) == len(valBytes) &&
+				bytes.Equal(d.arena[d.entOff[eid]:d.entOff[eid]+d.entLen[eid]], valBytes) {
+				return false
+			}
+		}
+		if emp := cw & uvecCtrlEmpty; emp != 0 {
+			if d.count >= d.limit {
+				d.grow()
+				g = h & d.groupMask
+				continue
+			}
+			lane := bits.TrailingZeros64(emp) >> 3
+			shift := uint(lane * 8)
+			d.ctrls[g] = (cw &^ (uint64(0xff) << shift)) | (uint64(tag) << shift)
+			off := uint32(len(d.arena))
+			d.arena = append(d.arena, valBytes...)
+			d.entGroup = append(d.entGroup, groupID)
+			d.entOff = append(d.entOff, off)
+			d.entLen = append(d.entLen, uint32(len(valBytes)))
+			d.entHash = append(d.entHash, h)
+			d.count++
+			d.slots[int(g*uvecGroupWidth)+lane] = uint32(d.count)
+			return true
+		}
+		g = (g + 1) & d.groupMask
+	}
+}
+
+// UniversalGroupBy is a 100% pointer-free (noscan) 8-way SWAR composite
+// multi-key hash aggregation table supporting arbitrary combinations of
+// int64, float64, GermanString, date, timestamp, and nullable keys.
+// Not safe for concurrent use by multiple goroutines.
+type UniversalGroupBy struct {
+	ctrls     []uint64
+	slots     []uint32 // 1-based group index
+	groupMask uint64
+	limit     int
+
+	KeyOff   []uint32
+	KeyLen   []uint32
+	KeyHash  []uint64
+	KeyArena []byte
+	Aggs     []UVecAggState
+
+	trackDistinct bool
+	distinct      uvecDistinctTable
+
+	keyScratch [256]byte
+	keyBuf     []byte
+	valScratch [16]byte
+	strBuf     [UVecShortMax]byte
+}
+
+// NewUniversalGroupBy constructs a reusable composite GROUP BY table sized for
+// capHint distinct groups.
+func NewUniversalGroupBy(capHint int, trackDistinct bool) *UniversalGroupBy {
+	g := &UniversalGroupBy{trackDistinct: trackDistinct}
+	g.Reset(capHint)
+	return g
+}
+
+// Len returns the number of distinct composite groups.
+func (g *UniversalGroupBy) Len() int { return len(g.Aggs) }
+
+// Reset clears all groups while retaining all flat slabs for 0 B/0 warm reuse.
+func (g *UniversalGroupBy) Reset(capHint int) {
+	capHint = max(capHint, 16)
+	if len(g.ctrls) == 0 || capHint > g.limit {
+		groups := uvecNextGroupCount(capHint)
+		totalSlots := groups * uvecGroupWidth
+		if cap(g.ctrls) < groups {
+			g.ctrls = make([]uint64, groups)
+		} else {
+			g.ctrls = g.ctrls[:groups]
+		}
+		if cap(g.slots) < totalSlots {
+			g.slots = make([]uint32, totalSlots)
+		} else {
+			g.slots = g.slots[:totalSlots]
+		}
+		g.groupMask = uint64(groups - 1)
+		g.limit = (totalSlots * uvecMaxLoadNum) / uvecMaxLoadDen
+	}
+	uvecFillCtrlEmpty(g.ctrls)
+	clear(g.slots)
+	g.KeyOff = g.KeyOff[:0]
+	g.KeyLen = g.KeyLen[:0]
+	g.KeyHash = g.KeyHash[:0]
+	g.KeyArena = g.KeyArena[:0]
+	g.Aggs = g.Aggs[:0]
+	if g.trackDistinct {
+		g.distinct.reset(capHint)
+	}
+}
+
+func (g *UniversalGroupBy) grow() {
+	g.ctrls, g.slots, g.groupMask, g.limit = uvecAllocTable(max(len(g.ctrls)*2, 1))
+	for i := range len(g.Aggs) {
+		uvecPlaceSlot(g.ctrls, g.slots, g.groupMask, g.KeyHash[i], uint32(i+1))
+	}
+}
+
+// encodeRowKey writes canonical composite key bytes into g.keyBuf (NULL=0x00,
+// non-NULL=0x01 + canonical payload) so NULL==NULL, -0.0==+0.0, and NaN==NaN.
+func (g *UniversalGroupBy) encodeRowKey(keyCols []UVecReg, row int, strArena []byte) []byte {
+	dst := g.keyScratch[:0]
+	if len(g.keyBuf) > 0 {
+		dst = g.keyBuf[:0]
+	}
+	for i := range keyCols {
+		c := &keyCols[i]
+		if c.Null.IsNull(row) {
+			dst = append(dst, 0x00)
+			continue
+		}
+		dst = append(dst, 0x01)
+		switch c.Kind {
+		case UVecTypeFloat64:
+			var tmp [8]byte
+			binary.LittleEndian.PutUint64(tmp[:], uvecCanonicalFloat64Bits(c.F64[row]))
+			dst = append(dst, tmp[:]...)
+		case UVecTypeString:
+			sb := c.Str[row].Bytes(strArena, &g.strBuf)
+			var ltmp [4]byte
+			binary.LittleEndian.PutUint32(ltmp[:], uint32(len(sb)))
+			dst = append(dst, ltmp[:]...)
+			dst = append(dst, sb...)
+		default:
+			var tmp [8]byte
+			binary.LittleEndian.PutUint64(tmp[:], uint64(c.I64[row]))
+			dst = append(dst, tmp[:]...)
+		}
+	}
+	if len(dst) > len(g.keyScratch) {
+		g.keyBuf = dst
+	}
+	return dst
+}
+
+func (g *UniversalGroupBy) findOrInsertGroup(keyBytes []byte) uint32 {
+	h := uvecHashBytes(keyBytes, uvecHashSeed)
+	tag := uint8((h >> 32) & 0x7f)
+	grp := h & g.groupMask
+	for {
+		cw := g.ctrls[grp]
+		m := uvecMatchTag8(cw, tag)
+		for m != 0 {
+			lane := bits.TrailingZeros64(m) >> 3
+			m &= m - 1
+			gid := g.slots[int(grp*uvecGroupWidth)+lane] - 1
+			if g.KeyHash[gid] == h &&
+				int(g.KeyLen[gid]) == len(keyBytes) &&
+				bytes.Equal(g.KeyArena[g.KeyOff[gid]:g.KeyOff[gid]+g.KeyLen[gid]], keyBytes) {
+				return gid
+			}
+		}
+		if emp := cw & uvecCtrlEmpty; emp != 0 {
+			if len(g.Aggs) >= g.limit {
+				g.grow()
+				grp = h & g.groupMask
+				continue
+			}
+			lane := bits.TrailingZeros64(emp) >> 3
+			shift := uint(lane * 8)
+			g.ctrls[grp] = (cw &^ (uint64(0xff) << shift)) | (uint64(tag) << shift)
+			off := uint32(len(g.KeyArena))
+			g.KeyArena = append(g.KeyArena, keyBytes...)
+			g.KeyOff = append(g.KeyOff, off)
+			g.KeyLen = append(g.KeyLen, uint32(len(keyBytes)))
+			g.KeyHash = append(g.KeyHash, h)
+			g.Aggs = append(g.Aggs, UVecAggState{})
+			gid := uint32(len(g.Aggs) - 1)
+			g.slots[int(grp*uvecGroupWidth)+lane] = gid + 1
+			return gid
+		}
+		grp = (grp + 1) & g.groupMask
+	}
+}
+
+// AddBatch aggregates up to 1,024 rows across arbitrary composite keyCols,
+// optional valCol (nil for COUNT(*)), and optional selection vector sel.
+// Warm calls execute with 0 B/op, 0 allocs/op.
+func (g *UniversalGroupBy) AddBatch(keyCols []UVecReg, valCol *UVecReg, rows int, sel []uint16, strArena []byte) {
+	applyRow := func(r int) {
+		kb := g.encodeRowKey(keyCols, r, strArena)
+		gid := g.findOrInsertGroup(kb)
+		ag := &g.Aggs[gid]
+		ag.Count++
+		if valCol == nil || valCol.Null.IsNull(r) {
+			return
+		}
+		switch valCol.Kind {
+		case UVecTypeFloat64:
+			fv := valCol.F64[r]
+			if ag.ValCount == 0 {
+				ag.SumF64, ag.MinF64, ag.MaxF64 = fv, fv, fv
+			} else {
+				ag.SumF64 += fv
+				ag.MinF64 = min(ag.MinF64, fv)
+				ag.MaxF64 = max(ag.MaxF64, fv)
+			}
+			ag.ValCount++
+			if g.trackDistinct {
+				binary.LittleEndian.PutUint64(g.valScratch[:8], uvecCanonicalFloat64Bits(fv))
+				if g.distinct.add(gid, g.valScratch[:8]) {
+					ag.DistinctCount++
+				}
+			}
+		case UVecTypeString:
+			sb := valCol.Str[r].Bytes(strArena, &g.strBuf)
+			ag.ValCount++
+			if g.trackDistinct && g.distinct.add(gid, sb) {
+				ag.DistinctCount++
+			}
+		default:
+			iv := valCol.I64[r]
+			fv := float64(iv)
+			if ag.ValCount == 0 {
+				ag.SumInt, ag.MinInt, ag.MaxInt = iv, iv, iv
+				ag.SumF64, ag.MinF64, ag.MaxF64 = fv, fv, fv
+			} else {
+				ag.SumInt += iv
+				ag.MinInt = min(ag.MinInt, iv)
+				ag.MaxInt = max(ag.MaxInt, iv)
+				ag.SumF64 += fv
+				ag.MinF64 = min(ag.MinF64, fv)
+				ag.MaxF64 = max(ag.MaxF64, fv)
+			}
+			ag.ValCount++
+			if g.trackDistinct {
+				binary.LittleEndian.PutUint64(g.valScratch[:8], uint64(iv))
+				if g.distinct.add(gid, g.valScratch[:8]) {
+					ag.DistinctCount++
+				}
+			}
+		}
+	}
+
+	if sel != nil {
+		for _, r := range sel {
+			applyRow(int(r))
+		}
+		return
+	}
+	for r := range rows {
+		applyRow(r)
+	}
+}
+
+// Lookup returns the aggregate state for the composite key encoded by keyCols[row].
+func (g *UniversalGroupBy) Lookup(keyCols []UVecReg, row int, strArena []byte) (UVecAggState, bool) {
+	kb := g.encodeRowKey(keyCols, row, strArena)
+	h := uvecHashBytes(kb, uvecHashSeed)
+	tag := uint8((h >> 32) & 0x7f)
+	grp := h & g.groupMask
+	for {
+		cw := g.ctrls[grp]
+		m := uvecMatchTag8(cw, tag)
+		for m != 0 {
+			lane := bits.TrailingZeros64(m) >> 3
+			m &= m - 1
+			gid := g.slots[int(grp*uvecGroupWidth)+lane] - 1
+			if g.KeyHash[gid] == h &&
+				int(g.KeyLen[gid]) == len(kb) &&
+				bytes.Equal(g.KeyArena[g.KeyOff[gid]:g.KeyOff[gid]+g.KeyLen[gid]], kb) {
+				return g.Aggs[gid], true
+			}
+		}
+		if cw&uvecCtrlEmpty != 0 {
+			return UVecAggState{}, false
+		}
+		grp = (grp + 1) & g.groupMask
+	}
+}
+
+func vecDictEqAndGroupSumU32(
+	dcol, gcol []uint32,
+	vcol []int64,
+	dnulls, gnulls, vnulls []uint64,
+	offset int,
+	target uint32,
+	noFilter bool,
+	groupSums []int64,
+	groupCounts []uint64,
+	maxUsed int,
+) (int, error) {
+	n := len(gcol)
+	gcap := uint32(len(groupCounts))
+	var maxCode uint32
+	if maxUsed > 0 {
+		maxCode = uint32(maxUsed - 1)
+	}
+	if noFilter && gnulls == nil && vnulls == nil {
+		for i := range n {
+			g := gcol[i]
+			if g >= gcap {
+				return maxUsed, ErrVecVMGroupDomainExceeded
+			}
+			maxCode = max(maxCode, g)
+			groupSums[g] += vcol[i]
+			groupCounts[g]++
+		}
+		if n > 0 && int(maxCode)+1 > maxUsed {
+			maxUsed = int(maxCode) + 1
+		}
+		return maxUsed, nil
+	}
+	if !noFilter && dnulls == nil && gnulls == nil && vnulls == nil {
+		hasAny := maxUsed > 0
+		i := 0
+		for ; i+8 <= n; i += 8 {
+			m := vecBoolU64(dcol[i] == target) | (vecBoolU64(dcol[i+1] == target) << 1) |
+				(vecBoolU64(dcol[i+2] == target) << 2) | (vecBoolU64(dcol[i+3] == target) << 3) |
+				(vecBoolU64(dcol[i+4] == target) << 4) | (vecBoolU64(dcol[i+5] == target) << 5) |
+				(vecBoolU64(dcol[i+6] == target) << 6) | (vecBoolU64(dcol[i+7] == target) << 7)
+			if m == 0 {
+				continue
+			}
+			off := &vecCompressOffsets8[m]
+			for j := range int(vecCompressCount8[m]) {
+				ri := i + int(off[j])
+				g := gcol[ri]
+				if g >= gcap {
+					return maxUsed, ErrVecVMGroupDomainExceeded
+				}
+				maxCode = max(maxCode, g)
+				hasAny = true
+				groupSums[g] += vcol[ri]
+				groupCounts[g]++
+			}
+		}
+		for ; i < n; i++ {
+			if dcol[i] != target {
+				continue
+			}
+			g := gcol[i]
+			if g >= gcap {
+				return maxUsed, ErrVecVMGroupDomainExceeded
+			}
+			maxCode = max(maxCode, g)
+			hasAny = true
+			groupSums[g] += vcol[i]
+			groupCounts[g]++
+		}
+		if hasAny && int(maxCode)+1 > maxUsed {
+			maxUsed = int(maxCode) + 1
+		}
+		return maxUsed, nil
+	}
+	for i := range n {
+		if !noFilter && ((dnulls != nil && vecIsNull(dnulls, offset+i)) || dcol[i] != target) {
+			continue
+		}
+		if (gnulls != nil && vecIsNull(gnulls, offset+i)) || (vnulls != nil && vecIsNull(vnulls, offset+i)) {
+			continue
+		}
+		g := gcol[i]
+		if g >= gcap {
+			return maxUsed, ErrVecVMGroupDomainExceeded
+		}
+		maxUsed = max(maxUsed, int(g)+1)
+		groupSums[g] += vcol[i]
+		groupCounts[g]++
+	}
+	return maxUsed, nil
+}
+
+func (vm *VecVM) execFilterAndTopKI64(op VecCmpOp, fcol, vcol []int64, fnulls, vnulls []uint64, offset int, target int64, k int, isMin bool) {
+	n := min(len(fcol), len(vcol))
+	if fnulls == nil && vnulls == nil {
+		switch op {
+		case VecCmpGT:
+			for i := range n {
+				if fcol[i] > target {
+					vm.topKPushCandidate(vcol[i], int64(offset+i), k, isMin)
+				}
+			}
+		case VecCmpGE:
+			for i := range n {
+				if fcol[i] >= target {
+					vm.topKPushCandidate(vcol[i], int64(offset+i), k, isMin)
+				}
+			}
+		case VecCmpLT:
+			for i := range n {
+				if fcol[i] < target {
+					vm.topKPushCandidate(vcol[i], int64(offset+i), k, isMin)
+				}
+			}
+		case VecCmpLE:
+			for i := range n {
+				if fcol[i] <= target {
+					vm.topKPushCandidate(vcol[i], int64(offset+i), k, isMin)
+				}
+			}
+		case VecCmpEQ:
+			for i := range n {
+				if fcol[i] == target {
+					vm.topKPushCandidate(vcol[i], int64(offset+i), k, isMin)
+				}
+			}
+		case VecCmpNE:
+			for i := range n {
+				if fcol[i] != target {
+					vm.topKPushCandidate(vcol[i], int64(offset+i), k, isMin)
+				}
+			}
+		}
+		return
+	}
+	for i := range n {
+		if (fnulls != nil && vecIsNull(fnulls, offset+i)) || (vnulls != nil && vecIsNull(vnulls, offset+i)) {
+			continue
+		}
+		if vecCmpI64(op, fcol[i], target) {
+			vm.topKPush(vcol[i], int64(offset+i), k, isMin)
+		}
+	}
+}

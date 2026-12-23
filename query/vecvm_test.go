@@ -27,18 +27,12 @@ func bitIsSet(bm []uint64, i int) bool {
 
 func TestVecVMPointerFreeLayout(t *testing.T) {
 	instrType := reflect.TypeFor[VecInstr]()
-	if typeContainsPointer(instrType) {
-		t.Fatalf("VecInstr must be pointer-free (noscan)")
-	}
-	if instrType.Size() != 24 {
-		t.Fatalf("VecInstr size = %d bytes, want 24", instrType.Size())
+	if typeContainsPointer(instrType) || instrType.Size() != 24 {
+		t.Fatalf("VecInstr ptr=%v size=%d, want (false, 24)", typeContainsPointer(instrType), instrType.Size())
 	}
 	entryType := reflect.TypeFor[VecTopKEntry]()
-	if typeContainsPointer(entryType) {
-		t.Fatalf("VecTopKEntry must be pointer-free (noscan)")
-	}
-	if entryType.Size() != 16 {
-		t.Fatalf("VecTopKEntry size = %d bytes, want 16", entryType.Size())
+	if typeContainsPointer(entryType) || entryType.Size() != 16 {
+		t.Fatalf("VecTopKEntry ptr=%v size=%d, want (false, 16)", typeContainsPointer(entryType), entryType.Size())
 	}
 }
 
@@ -69,7 +63,7 @@ func TestVecVMValidationErrors(t *testing.T) {
 }
 
 func TestVecVMScanFilterAndSumParity(t *testing.T) {
-	const n = 2573 // spans 3 tiles with non-aligned tail
+	const n = 2573
 	rng := rand.New(rand.NewPCG(11, 29))
 	fcol := make([]int64, n)
 	scol := make([]int64, n)
@@ -120,7 +114,6 @@ func TestVecVMScanFilterAndSumParity(t *testing.T) {
 				}
 			}
 
-			// Fused direct-col super-operator.
 			vm.Reset()
 			progFused := []VecInstr{
 				{Op: VecOpFilterAndSumI64, Dst: 0, SrcA: 0, Aux: 1, Cmp: op, Flags: VecFlagDirectCol, Imm: threshold},
@@ -133,7 +126,6 @@ func TestVecVMScanFilterAndSumParity(t *testing.T) {
 					op, withNulls, vm.AccSum(0), vm.AccCount(0), wantSum, wantCnt)
 			}
 
-			// Unfused Scan -> FilterCmp -> Sum (non-null path).
 			if !withNulls {
 				vm.Reset()
 				progUnfused := []VecInstr{
@@ -151,7 +143,6 @@ func TestVecVMScanFilterAndSumParity(t *testing.T) {
 				}
 			}
 
-			// Direct mask mode parity on first tile.
 			vm.Reset()
 			progMask := []VecInstr{
 				{Op: VecOpFilterCmpI64, Dst: 0, SrcA: 0, Cmp: op, Flags: VecFlagDirectCol | VecFlagOutMask, Imm: threshold},
@@ -169,13 +160,11 @@ func TestVecVMScanFilterAndSumParity(t *testing.T) {
 		}
 	}
 
-	// ScanF64 + FilterCmpF64 (IEEE 754 NaN and -0.0)
 	vm.Reset()
-	progF64 := []VecInstr{
+	if err := vm.execTile([]VecInstr{
 		{Op: VecOpScanF64, Dst: 0, Aux: 0},
 		{Op: VecOpFilterCmpF64, Dst: 0, SrcA: 0, Cmp: VecCmpEQ, Imm: int64(math.Float64bits(0.0))},
-	}
-	if err := vm.execTile(progF64, inNoNull, 0, VecVMVectorLen); err != nil {
+	}, inNoNull, 0, VecVMVectorLen); err != nil {
 		t.Fatal(err)
 	}
 	wantF64Cnt := 0
@@ -187,19 +176,16 @@ func TestVecVMScanFilterAndSumParity(t *testing.T) {
 	if vm.selLen[0] != wantF64Cnt {
 		t.Fatalf("FilterCmpF64 == 0.0 got %d, want %d", vm.selLen[0], wantF64Cnt)
 	}
-	// NaN must match NE
 	vm.Reset()
-	progF64NE := []VecInstr{
+	if err := vm.execTile([]VecInstr{
 		{Op: VecOpFilterCmpF64, Dst: 0, SrcA: 0, Cmp: VecCmpNE, Flags: VecFlagDirectCol, Imm: int64(math.Float64bits(0.0))},
-	}
-	if err := vm.execTile(progF64NE, inNoNull, 0, VecVMVectorLen); err != nil {
+	}, inNoNull, 0, VecVMVectorLen); err != nil {
 		t.Fatal(err)
 	}
 	if vm.selLen[0] != VecVMVectorLen-wantF64Cnt {
 		t.Fatalf("FilterCmpF64 != 0.0 got %d, want %d", vm.selLen[0], VecVMVectorLen-wantF64Cnt)
 	}
 
-	// ScanDictU32 + FilterDictEqU32 + FilterAndSumI64 with selection vector
 	const wantCode = uint32(5)
 	var wantDictSum, wantDictCnt int64
 	for i := range n {
@@ -209,12 +195,11 @@ func TestVecVMScanFilterAndSumParity(t *testing.T) {
 		}
 	}
 	vm.Reset()
-	progDictSel := []VecInstr{
+	if err := vm.Run([]VecInstr{
 		{Op: VecOpScanDictU32, Dst: 0, Aux: 0},
 		{Op: VecOpFilterDictEqU32, Dst: 0, SrcA: 0, Imm: int64(wantCode)},
 		{Op: VecOpFilterAndSumI64, Dst: 1, SrcA: 0, Aux: 1, SrcB: 0, Cmp: VecCmpGT, Flags: VecFlagDirectCol | VecFlagUseSel, Imm: 0},
-	}
-	if err := vm.Run(progDictSel, inNoNull, n); err != nil {
+	}, inNoNull, n); err != nil {
 		t.Fatal(err)
 	}
 	if vm.AccSum(1) != wantDictSum || vm.AccCount(1) != wantDictCnt {
@@ -226,20 +211,14 @@ func TestVecVMArithMulAddI64Parity(t *testing.T) {
 	const n = 2201
 	a := make([]int64, n)
 	b := make([]int64, n)
+	var wantImm, wantBin int64
 	for i := range n {
 		a[i] = int64(i%97) - 48
 		b[i] = int64((i * 13) % 101)
-	}
-	in := &VecVMInput{I64: [][]int64{a, b}}
-	vm := NewVecVM()
-
-	// Imm form: a*7 - 19
-	var wantImm, wantBin int64
-	for i := range n {
 		wantImm += a[i]*7 - 19
 		wantBin += a[i]*3 + b[i]
 	}
-	vm.Reset()
+	vm := NewVecVM()
 	if err := vm.Run([]VecInstr{
 		{Op: VecOpScanI64, Dst: 0, Aux: 0},
 		{Op: VecOpArithMulAddI64, Dst: 1, SrcA: 0, Imm: 7, Imm2: -19},
@@ -247,7 +226,7 @@ func TestVecVMArithMulAddI64Parity(t *testing.T) {
 		{Op: VecOpScanI64, Dst: 2, Aux: 1},
 		{Op: VecOpArithMulAddI64, Dst: 3, SrcA: 0, SrcB: 2, Flags: VecFlagBinAdd, Imm: 3},
 		{Op: VecOpSumI64, Dst: 1, SrcA: 3},
-	}, in, n); err != nil {
+	}, &VecVMInput{I64: [][]int64{a, b}}, n); err != nil {
 		t.Fatal(err)
 	}
 	if vm.AccSum(0) != wantImm || vm.AccSum(1) != wantBin {
@@ -273,7 +252,6 @@ func TestVecVMDictEqAndGroupSumU32Parity(t *testing.T) {
 
 	vm := NewVecVM()
 	vm.ConfigureGroupDomain(128)
-
 	for _, tc := range []struct {
 		name     string
 		noFilter bool
@@ -285,10 +263,7 @@ func TestVecVMDictEqAndGroupSumU32Parity(t *testing.T) {
 		{"unfiltered_null", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			in := &VecVMInput{
-				U32: [][]uint32{dcol, gcol},
-				I64: [][]int64{vcol},
-			}
+			in := &VecVMInput{U32: [][]uint32{dcol, gcol}, I64: [][]int64{vcol}}
 			var dn, gn, vn []uint64
 			if tc.nulls {
 				dn, gn, vn = dnulls, gnulls, vnulls
@@ -317,22 +292,19 @@ func TestVecVMDictEqAndGroupSumU32Parity(t *testing.T) {
 			}, in, n); err != nil {
 				t.Fatal(err)
 			}
-			for g := uint32(0); g < 128; g++ {
-				gs, gc := vm.GroupSum(g)
-				if gs != wantSum[g] || gc != wantCnt[g] {
+			for g := range uint32(128) {
+				if gs, gc := vm.GroupSum(g); gs != wantSum[g] || gc != wantCnt[g] {
 					t.Fatalf("group %d: got (%d,%d), want (%d,%d)", g, gs, gc, wantSum[g], wantCnt[g])
 				}
 			}
 		})
 	}
 
-	// Out-of-range group code returns ErrVecVMGroupDomainExceeded.
 	bad := []uint32{uint32(vm.groupCap)}
-	badIn := &VecVMInput{U32: [][]uint32{bad, bad}, I64: [][]int64{{1}}}
 	vm.Reset()
 	if err := vm.Run([]VecInstr{
 		{Op: VecOpDictEqAndGroupSumU32, SrcA: 0, SrcB: 1, Aux: 0, Flags: VecFlagDirectCol | VecFlagNoFilter},
-	}, badIn, 1); !errors.Is(err, ErrVecVMGroupDomainExceeded) {
+	}, &VecVMInput{U32: [][]uint32{bad, bad}, I64: [][]int64{{1}}}, 1); !errors.Is(err, ErrVecVMGroupDomainExceeded) {
 		t.Fatalf("got err=%v, want ErrVecVMGroupDomainExceeded", err)
 	}
 }
@@ -344,7 +316,6 @@ func TestVecVMFilterAndTopKI64Parity(t *testing.T) {
 	vcol := make([]int64, n)
 	for i := range n {
 		fcol[i] = int64(rng.IntN(100))
-		// Small value domain guarantees frequent ties to exercise RowID tie-breaking.
 		vcol[i] = int64(rng.IntN(500) - 250)
 	}
 	fnulls := makeNullBitmap(n, 13)
@@ -363,12 +334,10 @@ func TestVecVMFilterAndTopKI64Parity(t *testing.T) {
 				}
 				var ref []VecTopKEntry
 				for i := range n {
-					if bitIsSet(fn, i) || bitIsSet(vn, i) {
+					if bitIsSet(fn, i) || bitIsSet(vn, i) || fcol[i] < 50 {
 						continue
 					}
-					if fcol[i] >= 50 {
-						ref = append(ref, VecTopKEntry{Val: vcol[i], RowID: int64(i)})
-					}
+					ref = append(ref, VecTopKEntry{Val: vcol[i], RowID: int64(i)})
 				}
 				slices.SortFunc(ref, func(a, b VecTopKEntry) int {
 					if a.Val != b.Val {
@@ -414,10 +383,7 @@ func TestVecVMZeroAllocWarm(t *testing.T) {
 		dcol[i] = uint32(i % 8)
 		gcol[i] = uint32(i % 64)
 	}
-	in := &VecVMInput{
-		I64: [][]int64{fcol, scol},
-		U32: [][]uint32{dcol, gcol},
-	}
+	in := &VecVMInput{I64: [][]int64{fcol, scol}, U32: [][]uint32{dcol, gcol}}
 	vm := NewVecVM()
 	vm.ConfigureGroupDomain(64)
 	topKOut := make([]VecTopKEntry, 0, 16)
@@ -464,8 +430,6 @@ func TestVecVMZeroAllocWarm(t *testing.T) {
 		})
 	}
 }
-
-// --- Unfused interface-dispatch baseline operators for honest benchmarks ---
 
 type unfusedBatch struct {
 	i64 [][]int64
@@ -552,7 +516,7 @@ func (o *unfusedFilterDictEqOp) next(b *unfusedBatch) bool {
 var vecBenchSink int64
 
 func BenchmarkVecVMFilterAndSum(b *testing.B) {
-	const totalRows = 1 << 16 // 65,536 rows (64 L1 tiles)
+	const totalRows = 1 << 16
 	rng := rand.New(rand.NewPCG(123, 456))
 	fcol := make([]int64, totalRows)
 	scol := make([]int64, totalRows)
@@ -566,15 +530,9 @@ func BenchmarkVecVMFilterAndSum(b *testing.B) {
 	for _, tc := range []struct {
 		name      string
 		threshold int64
-	}{
-		{"sel01", 98},
-		{"sel10", 89},
-		{"sel50", 49},
-		{"sel90", 9},
-	} {
+	}{{"sel01", 98}, {"sel10", 89}, {"sel50", 49}, {"sel90", 9}} {
 		b.Run(tc.name+"/UnfusedInterface", func(b *testing.B) {
-			var batch unfusedBatch
-			batch.i64 = make([][]int64, 2)
+			batch := unfusedBatch{i64: make([][]int64, 2)}
 			b.ResetTimer()
 			for range b.N {
 				scan := &unfusedScanOp{in: in, total: totalRows}
@@ -587,25 +545,6 @@ func BenchmarkVecVMFilterAndSum(b *testing.B) {
 					}
 				}
 				vecBenchSink = sum
-			}
-			el := b.Elapsed().Seconds()
-			b.ReportMetric(b.Elapsed().Seconds()*1e9/float64(b.N*totalRows), "ns/row")
-			b.ReportMetric(float64(b.N*totalRows)/el, "rows/s")
-		})
-		b.Run(tc.name+"/UnfusedVecVM", func(b *testing.B) {
-			prog := []VecInstr{
-				{Op: VecOpScanI64, Dst: 0, Aux: 0},
-				{Op: VecOpScanI64, Dst: 1, Aux: 1},
-				{Op: VecOpFilterCmpI64, Dst: 0, SrcA: 0, Cmp: VecCmpGT, Imm: tc.threshold},
-				{Op: VecOpSumI64, Dst: 0, SrcA: 1, SrcB: 0, Flags: VecFlagUseSel},
-			}
-			b.ResetTimer()
-			for range b.N {
-				vm.Reset()
-				if err := vm.Run(prog, in, totalRows); err != nil {
-					b.Fatal(err)
-				}
-				vecBenchSink = vm.AccSum(0)
 			}
 			el := b.Elapsed().Seconds()
 			b.ReportMetric(el*1e9/float64(b.N*totalRows), "ns/row")
@@ -637,7 +576,7 @@ func BenchmarkVecVMDictEqGroupSum(b *testing.B) {
 	gcol := make([]uint32, totalRows)
 	vcol := make([]int64, totalRows)
 	for i := range totalRows {
-		dcol[i] = uint32(rng.IntN(10)) // 10% match target=3
+		dcol[i] = uint32(rng.IntN(10))
 		gcol[i] = uint32(rng.IntN(64))
 		vcol[i] = int64(rng.IntN(1000))
 	}
@@ -646,24 +585,18 @@ func BenchmarkVecVMDictEqGroupSum(b *testing.B) {
 	vm.ConfigureGroupDomain(64)
 
 	b.Run("UnfusedInterface", func(b *testing.B) {
-		var batch unfusedBatch
-		batch.i64 = make([][]int64, 1)
-		batch.u32 = make([][]uint32, 2)
-		var sums [64]int64
-		var cnts [64]uint64
+		batch := unfusedBatch{i64: make([][]int64, 1), u32: make([][]uint32, 2)}
 		b.ResetTimer()
 		for range b.N {
-			sums = [64]int64{}
-			cnts = [64]uint64{}
+			var sums [64]int64
+			var cnts [64]uint64
 			scan := &unfusedScanOp{in: in, total: totalRows}
 			filt := &unfusedFilterDictEqOp{child: scan, colIdx: 0, target: 3}
 			for filt.next(&batch) {
-				gs := batch.u32[1]
-				vs := batch.i64[0]
+				gs, vs := batch.u32[1], batch.i64[0]
 				for _, r := range batch.sel {
-					g := gs[r]
-					sums[g] += vs[r]
-					cnts[g]++
+					sums[gs[r]] += vs[r]
+					cnts[gs[r]]++
 				}
 			}
 			vecBenchSink = sums[0] + int64(cnts[0])
@@ -672,7 +605,6 @@ func BenchmarkVecVMDictEqGroupSum(b *testing.B) {
 		b.ReportMetric(el*1e9/float64(b.N*totalRows), "ns/row")
 		b.ReportMetric(float64(b.N*totalRows)/el, "rows/s")
 	})
-
 	b.Run("FusedVecVM", func(b *testing.B) {
 		prog := []VecInstr{
 			{Op: VecOpDictEqAndGroupSumU32, SrcA: 0, SrcB: 1, Aux: 0, Flags: VecFlagDirectCol, Imm: 3},
@@ -705,45 +637,19 @@ func BenchmarkVecVMFilterAndTopK(b *testing.B) {
 	in := &VecVMInput{I64: [][]int64{fcol, vcol}}
 	vm := NewVecVM()
 	out := make([]VecTopKEntry, 0, topK)
-
-	b.Run("UnfusedFilterSort", func(b *testing.B) {
-		buf := make([]VecTopKEntry, 0, totalRows)
-		b.ResetTimer()
-		for range b.N {
-			buf = buf[:0]
-			for i := range totalRows {
-				if fcol[i] >= 50 {
-					buf = append(buf, VecTopKEntry{Val: vcol[i], RowID: int64(i)})
-				}
-			}
-			slices.SortFunc(buf, func(a, b VecTopKEntry) int {
-				if a.Val != b.Val {
-					return cmp.Compare(b.Val, a.Val)
-				}
-				return cmp.Compare(a.RowID, b.RowID)
-			})
-			vecBenchSink = buf[0].Val
+	prog := []VecInstr{
+		{Op: VecOpFilterAndTopKI64, SrcA: 0, SrcB: 1, Cmp: VecCmpGE, Flags: VecFlagDirectCol, Aux: topK, Imm: 50},
+	}
+	b.ResetTimer()
+	for range b.N {
+		vm.Reset()
+		if err := vm.Run(prog, in, totalRows); err != nil {
+			b.Fatal(err)
 		}
-		el := b.Elapsed().Seconds()
-		b.ReportMetric(el*1e9/float64(b.N*totalRows), "ns/row")
-		b.ReportMetric(float64(b.N*totalRows)/el, "rows/s")
-	})
-
-	b.Run("FusedVecVM_TopK16", func(b *testing.B) {
-		prog := []VecInstr{
-			{Op: VecOpFilterAndTopKI64, SrcA: 0, SrcB: 1, Cmp: VecCmpGE, Flags: VecFlagDirectCol, Aux: topK, Imm: 50},
-		}
-		b.ResetTimer()
-		for range b.N {
-			vm.Reset()
-			if err := vm.Run(prog, in, totalRows); err != nil {
-				b.Fatal(err)
-			}
-			out = vm.TopKResults(out)
-			vecBenchSink = out[0].Val
-		}
-		el := b.Elapsed().Seconds()
-		b.ReportMetric(el*1e9/float64(b.N*totalRows), "ns/row")
-		b.ReportMetric(float64(b.N*totalRows)/el, "rows/s")
-	})
+		out = vm.TopKResults(out)
+		vecBenchSink = out[0].Val
+	}
+	el := b.Elapsed().Seconds()
+	b.ReportMetric(el*1e9/float64(b.N*totalRows), "ns/row")
+	b.ReportMetric(float64(b.N*totalRows)/el, "rows/s")
 }
