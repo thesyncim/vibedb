@@ -93,6 +93,12 @@ func FitCompactPrimaryStripePrefix(
 	return count, last, nil
 }
 
+// CompactPrimaryStripeExtentClass returns the 4 KiB-aligned extent size class
+// holding a compact leaf of need total bytes (header + payload + trailer).
+func CompactPrimaryStripeExtentClass(need int) int {
+	return compactPrimaryStripeExtentClass(need)
+}
+
 // EncodeCompactPrimaryStripeImage seals a payload returned by
 // FitCompactPrimaryStripePrefix as a leaf in the smallest extent class that
 // holds it. The payload lives in the builder's scratch: encode it before the

@@ -117,17 +117,35 @@ func (c *Table) CopyBulkIngestAscending(rows []CopyBulkRow) (IngestStats, error)
 // This lets transaction commit paths feed sorted in-memory write sets directly
 // into IngestSorted without copying all rows into a second slice.
 type CopyBulkIterSource struct {
-	count int
-	pos   int
-	mark  int
-	save  int
-	at    func(i int) (key, value []byte)
+	count     int
+	pos       int
+	mark      int
+	save      int
+	canonical bool
+	at        func(i int) (key, value []byte)
 }
 
 // NewCopyBulkIterSource constructs an IngestSource backed by random-access
 // callback at over [0, count).
 func NewCopyBulkIterSource(count int, at func(i int) (key, value []byte)) *CopyBulkIterSource {
 	return &CopyBulkIterSource{count: count, at: at}
+}
+
+// SetCanonical marks rows yielded by s as already schema-validated and
+// canonicalized by the caller so IngestSorted skips redundant per-row schema
+// and canonicalization passes while retaining all key/value size and order
+// checks.
+func (s *CopyBulkIterSource) SetCanonical(enabled bool) *CopyBulkIterSource {
+	if s != nil {
+		s.canonical = enabled
+	}
+	return s
+}
+
+// PrevalidatedCanonical reports whether rows yielded by s are pre-validated
+// canonical JSON documents.
+func (s *CopyBulkIterSource) PrevalidatedCanonical() bool {
+	return s != nil && s.canonical
 }
 
 // Next yields the next row from at.

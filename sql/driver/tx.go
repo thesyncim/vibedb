@@ -2310,7 +2310,7 @@ func (state *txTable) applyWrites(table *durable.Table) error {
 		src := durable.NewCopyBulkIterSource(len(state.writes.order), func(i int) ([]byte, []byte) {
 			k := state.writes.order[i]
 			return byteview.Bytes(k), state.writes.pending[k].document()
-		})
+		}).SetCanonical(true)
 		_, err := table.CopyBulkIngestSorted(src)
 		return err
 	}
