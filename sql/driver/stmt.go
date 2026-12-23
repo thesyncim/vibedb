@@ -49,6 +49,7 @@ type stmt struct {
 	pointProjSc        *durable.PointFieldScratch
 	pointProjVals      [8]durable.PointFieldValue
 	vrs1Cache          *stmtVRS1Cache
+	vrs1JoinCache      *stmtVRS1JoinCache
 	primaryRange       *primaryRangeProgram
 	primaryPoint       bool
 	serialPointSafe    bool
@@ -311,6 +312,7 @@ func (s *stmt) Close() error {
 	s.hnswPlan = nil
 	s.sidecar = nil
 	s.pointPredicate = nil
+	s.vrs1JoinCache = nil
 	if p := s.projection; p != nil && s.conn != nil && s.conn.temps != nil {
 		p.schema = nil
 		clear(p.cells)
@@ -445,6 +447,9 @@ func (s *stmt) QueryContext(
 		defer func() { err = scope.finish(err) }()
 	}
 	if r, ok, err := s.tryExecVRS1Query(ctx, args); ok {
+		return r, err
+	}
+	if r, ok, err := s.tryExecVRS1JoinQuery(ctx, args); ok {
 		return r, err
 	}
 	if r, ok, err := s.tryExecPGFTSCount(ctx, args); ok {
