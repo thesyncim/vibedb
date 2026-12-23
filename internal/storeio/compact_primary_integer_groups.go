@@ -272,7 +272,19 @@ func compactPacked4MaxBelowScalar(data []byte, count, limit int) bool {
 	}
 	lim := uint8(limit)
 	pairs := count >> 1
-	for i := range pairs {
+	i := 0
+	if pairs >= 8 {
+		add := uint64(16-lim) * 0x0101010101010101
+		for ; i+8 <= pairs; i += 8 {
+			w := binary.LittleEndian.Uint64(data[i:])
+			lo := (w & 0x0f0f0f0f0f0f0f0f) + add
+			hi := ((w >> 4) & 0x0f0f0f0f0f0f0f0f) + add
+			if (lo|hi)&0x1010101010101010 != 0 {
+				return false
+			}
+		}
+	}
+	for ; i < pairs; i++ {
 		b := data[i]
 		if b&0x0f >= lim || b>>4 >= lim {
 			return false
@@ -293,28 +305,30 @@ func compactUnpackPacked4x32Scalar(dst *[32]uint8, src *[16]uint8) {
 }
 
 func compactUnpackPacked7x16Scalar(dst *[16]uint16, src *[16]uint8) {
-	p0 := uint64(src[0]) | uint64(src[1])<<8 | uint64(src[2])<<16 | uint64(src[3])<<24 |
-		uint64(src[4])<<32 | uint64(src[5])<<40 | uint64(src[6])<<48
+	p0 := binary.LittleEndian.Uint64(src[0:8])
 	for i := range 8 {
 		dst[i] = uint16((p0 >> uint(i*7)) & 127)
 	}
-	p1 := uint64(src[7]) | uint64(src[8])<<8 | uint64(src[9])<<16 | uint64(src[10])<<24 |
-		uint64(src[11])<<32 | uint64(src[12])<<40 | uint64(src[13])<<48
+	p1 := binary.LittleEndian.Uint64(src[7:15])
 	for i := range 8 {
 		dst[8+i] = uint16((p1 >> uint(i*7)) & 127)
 	}
 }
 
 func compactUnpackPacked10x32Scalar(dst *[32]uint16, src *[40]uint8) {
-	for g := range 8 {
-		c := g * 5
-		p := uint64(src[c]) | uint64(src[c+1])<<8 | uint64(src[c+2])<<16 | uint64(src[c+3])<<24 | uint64(src[c+4])<<32
+	for g := range 7 {
+		p := binary.LittleEndian.Uint64(src[g*5:])
 		o := g * 4
 		dst[o] = uint16(p & 1023)
 		dst[o+1] = uint16((p >> 10) & 1023)
 		dst[o+2] = uint16((p >> 20) & 1023)
 		dst[o+3] = uint16((p >> 30) & 1023)
 	}
+	p := uint64(src[35]) | uint64(src[36])<<8 | uint64(src[37])<<16 | uint64(src[38])<<24 | uint64(src[39])<<32
+	dst[28] = uint16(p & 1023)
+	dst[29] = uint16((p >> 10) & 1023)
+	dst[30] = uint16((p >> 20) & 1023)
+	dst[31] = uint16((p >> 30) & 1023)
 }
 
 func compactPackedMaxBelow(data []byte, count, width, limit int) bool {
