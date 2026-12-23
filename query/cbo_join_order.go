@@ -28,12 +28,14 @@ type CBOMultiWayRelation struct {
 
 // CBOJoinEdge describes one join predicate connecting two relations in [0..n-1].
 type CBOJoinEdge struct {
-	Left        uint8
-	Right       uint8
-	LeftColID   uint32
-	RightColID  uint32
-	EquiJoin    bool
-	Selectivity float64 // optional explicit override; 0 derives from VCS1 NDV & nulls
+	Left           uint8
+	Right          uint8
+	LeftColID      uint32
+	RightColID     uint32
+	EquiJoin       bool
+	Selectivity    float64            // optional explicit override; 0 derives from VCS1 NDV & nulls
+	LeftSafeBound  *SafeBoundColStats // optional degree-sequence stats for skew-safe upper bounds
+	RightSafeBound *SafeBoundColStats // optional degree-sequence stats for skew-safe upper bounds
 }
 
 // CBOJoinOrderInput holds the complete multi-way join graph for OptimizeJoinOrder.
@@ -43,6 +45,10 @@ type CBOJoinOrderInput struct {
 	NodeCount         uint16
 	Params            CBOCostParams
 	AllowCrossProduct bool
+	// Optional lock-free LEO runtime cardinality feedback ring. Nil adds zero overhead.
+	LEO          *LEOFeedbackTable
+	TableEpochs  []uint64 // optional per-relation mutation epoch indexed by relation index
+	JoinGraphKey uint64   // optional precomputed join-graph hash for LEO join feedback keys
 }
 
 // CBODPScratch holds flat, pointer-free (noscan) DPsub working memory so warm
@@ -74,6 +80,8 @@ type CBODPScratch struct {
 	edgeL    [32]uint8
 	edgeR    [32]uint8
 	edgeEqui [32]bool
+	edgeLSB  [32]*SafeBoundColStats
+	edgeRSB  [32]*SafeBoundColStats
 	edgeLen  int
 }
 
@@ -185,6 +193,56 @@ func cboEdgeSelectivity(
 	return 0.10
 }
 
+// RecordLEOJoinFeedback records observed join output cardinality for a DPsub
+// partition (mask = sub | comp) using the exact key lookup performed inside
+// optimizeJoinOrderDPSub.
+func RecordLEOJoinFeedback(
+	tbl *LEOFeedbackTable,
+	mask, sub, comp uint16,
+	joinGraphKey, epoch uint64,
+	estimatedRows float64,
+	actualRows uint64,
+) bool {
+	if tbl == nil {
+		return false
+	}
+	return tbl.Record(MakeLEOKey(uint64(mask), uint64(sub), uint64(comp), joinGraphKey), epoch, estimatedRows, actualRows)
+}
+
+// cboApplySafeBound adjusts a naive join cardinality estimate using SafeBound
+// degree-sequence upper bounds when both sides carry stats. On skewed columns
+// (MaxDeg > 2x avg degree), it replaces naive independence underestimates with
+// the provable SafeBound upper bound; otherwise it caps estimates at bound.
+func cboApplySafeBound(outRows float64, lSB, rSB *SafeBoundColStats) float64 {
+	if lSB == nil || rSB == nil || lSB.L1 == 0 || rSB.L1 == 0 {
+		return outRows
+	}
+	bound := float64(EstimateBinaryJoinBound(*lSB, *rSB))
+	if bound < 1 {
+		bound = 1
+	}
+	if outRows > bound {
+		return bound
+	}
+	lAvg := float64(lSB.L1) / float64(max(lSB.NDV, 1))
+	rAvg := float64(rSB.L1) / float64(max(rSB.NDV, 1))
+	if float64(lSB.MaxDeg) > 2.0*lAvg || float64(rSB.MaxDeg) > 2.0*rAvg {
+		return bound
+	}
+	return outRows
+}
+
+func cboJoinMaskEpoch(epochs []uint64, mask uint16) uint64 {
+	var maxE uint64
+	for tmp := mask; tmp != 0; tmp &= tmp - 1 {
+		idx := bits.TrailingZeros16(tmp)
+		if idx < len(epochs) && epochs[idx] > maxE {
+			maxE = epochs[idx]
+		}
+	}
+	return maxE
+}
+
 // OptimizeJoinOrder computes a cost-optimal bushy PhysicalPlan DAG for multi-way
 // joins using VCS1 statistics. For n <= MaxCBODPRelations (10) it runs exact
 // bushy DPsub with zero heap allocations on warm scratch; larger join graphs
@@ -235,6 +293,16 @@ func optimizeJoinOrderDPSub(in CBOJoinOrderInput, params CBOCostParams, sc *CBOD
 			w = 64
 		}
 		est := ac.EstimatedRows
+		if in.LEO != nil {
+			colMask, predShape := BuildLEOPredShape(r.Preds)
+			var ep uint64
+			if i < len(in.TableEpochs) {
+				ep = in.TableEpochs[i]
+			}
+			if adj, ok := in.LEO.AdjustEstimate(MakeLEOKey(uint64(r.TableID), colMask, predShape, 0), ep, est); ok {
+				est = adj
+			}
+		}
 		if est < 1 {
 			est = 1
 		}
@@ -272,6 +340,8 @@ func optimizeJoinOrderDPSub(in CBOJoinOrderInput, params CBOCostParams, sc *CBOD
 			sc.edgeR[eLen] = e.Right
 			sc.edgeEqui[eLen] = e.EquiJoin
 			sc.edgeSel[eLen] = cboEdgeSelectivity(in.Relations, e)
+			sc.edgeLSB[eLen] = e.LeftSafeBound
+			sc.edgeRSB[eLen] = e.RightSafeBound
 			eLen++
 		}
 	}
@@ -337,6 +407,21 @@ func optimizeJoinOrderDPSub(in CBOJoinOrderInput, params CBOCostParams, sc *CBOD
 			lW := sc.width[sub]
 			rW := sc.width[comp]
 			outRows := lRows * rRows * crossSel
+			if hasEdge {
+				for ei := range eLen {
+					lb := uint16(1) << uint(sc.edgeL[ei])
+					rb := uint16(1) << uint(sc.edgeR[ei])
+					if (sub&lb != 0 && comp&rb != 0) || (sub&rb != 0 && comp&lb != 0) {
+						outRows = cboApplySafeBound(outRows, sc.edgeLSB[ei], sc.edgeRSB[ei])
+					}
+				}
+			}
+			if in.LEO != nil {
+				ep := cboJoinMaskEpoch(in.TableEpochs, mask)
+				if adj, ok := in.LEO.AdjustEstimate(MakeLEOKey(uint64(mask), uint64(sub), uint64(comp), in.JoinGraphKey), ep, outRows); ok {
+					outRows = adj
+				}
+			}
 			if outRows < 1 {
 				outRows = 1
 			}

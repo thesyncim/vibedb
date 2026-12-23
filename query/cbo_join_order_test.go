@@ -406,3 +406,110 @@ func BenchmarkCBOJoinOrderDPSub(b *testing.B) {
 		})
 	}
 }
+
+func TestOptimizeJoinOrderLEOFedbackAndSafeBound(t *testing.T) {
+	// 1. SafeBound skew guard raises naive underestimate to provable upper bound.
+	skewedDeg := make([]uint64, 50)
+	skewedDeg[0] = 5_000 // heavy hitter
+	for i := 1; i < len(skewedDeg); i++ {
+		skewedDeg[i] = 1
+	}
+	sbL := BuildSafeBoundFromDegrees(skewedDeg)
+	sbR := BuildSafeBoundFromDegrees(skewedDeg)
+	naive := float64(EstimateNaiveIndependence(sbL, sbR))
+	wantBound := float64(EstimateBinaryJoinBound(sbL, sbR))
+	got := cboApplySafeBound(naive, &sbL, &sbR)
+	if got != wantBound || got <= naive {
+		t.Fatalf("SafeBound skew guard: got=%.0f want=%.0f (naive=%.0f)", got, wantBound, naive)
+	}
+
+	// Verify DPsub with SafeBound picks valid plan and allocates 0 B/0 warm.
+	rels := []CBOMultiWayRelation{
+		{TableID: 1, Caps: CBOStorageCaps{RowBytes: 64}},
+		{TableID: 2, Caps: CBOStorageCaps{RowBytes: 64}},
+	}
+	edges := []CBOJoinEdge{
+		{Left: 0, Right: 1, LeftColID: 1, RightColID: 1, EquiJoin: true, LeftSafeBound: &sbL, RightSafeBound: &sbR},
+	}
+	sc := NewCBODPScratch()
+	inSB := CBOJoinOrderInput{Relations: rels, Edges: edges, Params: DefaultCBOCostParams()}
+	planSB, ok := OptimizeJoinOrder(inSB, sc)
+	if !ok || planSB.Root < 0 {
+		t.Fatal("OptimizeJoinOrder with SafeBound failed")
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		_, _ = OptimizeJoinOrder(inSB, sc)
+	}); allocs != 0 {
+		t.Fatalf("OptimizeJoinOrder (SafeBound) allocs = %.2f, want 0.00", allocs)
+	}
+
+	// 2. LEO runtime feedback scales DPsub join cardinality and allocates 0 B/0 warm.
+	leo := NewLEOFeedbackTable(DefaultLEOConfig())
+	inNoLEO := CBOJoinOrderInput{
+		Relations: rels,
+		Edges:     []CBOJoinEdge{{Left: 0, Right: 1, LeftColID: 1, RightColID: 1, EquiJoin: true}},
+		Params:    DefaultCBOCostParams(),
+	}
+	basePlan, ok := OptimizeJoinOrder(inNoLEO, sc)
+	if !ok {
+		t.Fatal("base OptimizeJoinOrder failed")
+	}
+	baseRows := basePlan.Node(basePlan.Root).EstRows
+	// Record 10x larger actual cardinality at epoch 1.
+	RecordLEOJoinFeedback(leo, 0b11, 0b01, 0b10, 0xabcd, 1, baseRows, uint64(baseRows*10))
+	inLEO := inNoLEO
+	inLEO.LEO = leo
+	inLEO.TableEpochs = []uint64{1, 1}
+	inLEO.JoinGraphKey = 0xabcd
+	leoPlan, ok := OptimizeJoinOrder(inLEO, sc)
+	if !ok {
+		t.Fatal("LEO OptimizeJoinOrder failed")
+	}
+	leoRows := leoPlan.Node(leoPlan.Root).EstRows
+	if leoRows <= baseRows*1.5 {
+		t.Fatalf("expected LEO feedback to raise est rows above base: got %.1f vs base %.1f", leoRows, baseRows)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		_, _ = OptimizeJoinOrder(inLEO, sc)
+	}); allocs != 0 {
+		t.Fatalf("OptimizeJoinOrder (LEO) allocs = %.2f, want 0.00", allocs)
+	}
+}
+
+func BenchmarkOptimizeJoinOrderLEOSafeBound(b *testing.B) {
+	deg := make([]uint64, 64)
+	deg[0] = 4_000
+	for i := 1; i < len(deg); i++ {
+		deg[i] = 2
+	}
+	sb := BuildSafeBoundFromDegrees(deg)
+	leo := NewLEOFeedbackTable(DefaultLEOConfig())
+	RecordLEOJoinFeedback(leo, 0b11, 0b01, 0b10, 0x42, 1, 1000, 10000)
+
+	rels := []CBOMultiWayRelation{
+		{TableID: 1, Caps: CBOStorageCaps{RowBytes: 64}},
+		{TableID: 2, Caps: CBOStorageCaps{RowBytes: 64}},
+		{TableID: 3, Caps: CBOStorageCaps{RowBytes: 64}},
+	}
+	edges := []CBOJoinEdge{
+		{Left: 0, Right: 1, LeftColID: 1, RightColID: 1, EquiJoin: true, LeftSafeBound: &sb, RightSafeBound: &sb},
+		{Left: 1, Right: 2, LeftColID: 2, RightColID: 2, EquiJoin: true},
+	}
+	sc := NewCBODPScratch()
+	in := CBOJoinOrderInput{
+		Relations:    rels,
+		Edges:        edges,
+		Params:       DefaultCBOCostParams(),
+		LEO:          leo,
+		TableEpochs:  []uint64{1, 1, 1},
+		JoinGraphKey: 0x42,
+	}
+	_, _ = OptimizeJoinOrder(in, sc)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, ok := OptimizeJoinOrder(in, sc); !ok {
+			b.Fatal("OptimizeJoinOrder failed")
+		}
+	}
+}

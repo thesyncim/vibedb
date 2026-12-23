@@ -1146,6 +1146,11 @@ func (p *plan) runFileSnapshotBatched(
 		e.file.workers[worker].eval.bindCorrelations(e.Workspace.correlations)
 	}
 	if inline && columns != nil && p.grouped && rangeSource == nil && skipFilter == nil {
+		if snapshot.Len() > hyperDefaultRadixThreshold {
+			if res, fastStats, handled, fastErr := p.tryRunFastIntGroups(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
+				return res, fastStats, fastErr
+			}
+		}
 		if res, fastStats, handled, fastErr := p.tryRunFileAdaptiveIntGroups(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
 			return res, fastStats, fastErr
 		}
@@ -2112,4 +2117,84 @@ func (p *plan) tryRunFileAdaptiveIntGroups(
 	stats.Batches = st.batches
 	stats.PeakBatchRows = st.peakRows
 	return e.Result, stats, true, nil
+}
+
+// ============================================================================
+// Live Wave F7 Execution Hooks (CDE, FSE1, UniversalVecVM)
+// ============================================================================
+
+// ExecFileCDERLEAgg evaluates exact SUM/COUNT/MIN/MAX directly over a
+// run-length-encoded int64 column without decompressing runs. Zero allocs.
+func ExecFileCDERLEAgg(rle *CDERLEInt64) (CDEAggI64, error) {
+	if rle == nil {
+		return CDEAggI64{}, nil
+	}
+	return rle.SumCountMinMax()
+}
+
+// ExecFileCDEDictFilterEq evaluates an exact equality count directly over a
+// dictionary-encoded column without decoding row payloads. Zero allocs warm.
+func ExecFileCDEDictFilterEq(col *CDEDictColumn, needle []byte, sc *CDEDictFilterScratch) (uint64, error) {
+	if col == nil {
+		return 0, nil
+	}
+	if err := col.PrepareEq(needle, sc); err != nil {
+		return 0, err
+	}
+	return col.CountMatching(sc), nil
+}
+
+// ExecFileCDEFORSum computes an exact 128-bit sum directly over a FOR bit-packed
+// int64 column without materializing per-row values. Zero allocs.
+func ExecFileCDEFORSum(col *CDEFORColumn) (CDEInt128, uint64, error) {
+	if col == nil {
+		return CDEInt128{}, 0, nil
+	}
+	return col.Sum()
+}
+
+// ExecFileFSEStarJoinAgg dispatches a factorized star-join aggregate pushdown
+// (A |><| B |><| C) without materializing the Cartesian join product.
+// Zero allocs warm with caller-owned FSEScratch.
+func ExecFileFSEStarJoinAgg(a, b, c *FSERelation, sc *FSEScratch) (FSEJoinAggResult, error) {
+	return FSEStarJoinAgg(a, b, c, sc)
+}
+
+// ExecFileFSEChainJoinAgg dispatches a factorized chain-join aggregate pushdown
+// without materializing intermediate join pairs. Zero allocs warm.
+func ExecFileFSEChainJoinAgg(b *FSERelation, a *FSEChainBridge, c *FSERelation, sc *FSEScratch) (FSEJoinAggResult, error) {
+	return FSEChainJoinAgg(b, a, c, sc)
+}
+
+// ExecFileUniversalVecVM executes a vectorized string/date/3-valued-NULL
+// bytecode program over a 1,024-row batch and optionally extracts strictly
+// TRUE rows into selDst[:0] when condReg >= 0. Zero allocs warm.
+func ExecFileUniversalVecVM(
+	vm *UniversalVecVM,
+	prog *UVecProgram,
+	batch *UVecBatch,
+	condReg int,
+	selDst []uint16,
+) ([]uint16, error) {
+	if err := vm.EvalBatch(prog, batch); err != nil {
+		return selDst[:0], err
+	}
+	if condReg >= 0 {
+		return vm.FilterInto(selDst, condReg, batch.Rows), nil
+	}
+	return selDst[:0], nil
+}
+
+// ExecFileUniversalGroupBy accumulates a 1,024-row batch across arbitrary
+// composite (int64, float64, GermanString, date, timestamp, nullable) keys
+// into the reusable 8-way SWAR noscan UniversalGroupBy table. Zero allocs warm.
+func ExecFileUniversalGroupBy(
+	gb *UniversalGroupBy,
+	keyCols []UVecReg,
+	valCol *UVecReg,
+	rows int,
+	sel []uint16,
+	strArena []byte,
+) {
+	gb.AddBatch(keyCols, valCol, rows, sel, strArena)
 }
