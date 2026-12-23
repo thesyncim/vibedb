@@ -521,16 +521,10 @@ func ReplicatedRequestFrameBytes(request *ReplicatedRequest) (int, error) {
 	if !validReplicatedRequest(request) {
 		return 0, ErrReplicatedWire
 	}
-	total := 242 // common prefix through the complete ServingFence
-	add := func(n int) error {
-		if n < 0 || n > maxFrameBody-total {
-			return errFrameTooLarge
-		}
-		total += n
-		return nil
-	}
+	fc := frameSizeCounter{total: 242} // common prefix through the complete ServingFence
+	add := fc.add
 	addBytes := func(value []byte) error {
-		return add(4 + len(value))
+		return fc.add(4 + len(value))
 	}
 	switch request.Operation {
 	case ReplicatedPropose:
@@ -594,7 +588,7 @@ func ReplicatedRequestFrameBytes(request *ReplicatedRequest) (int, error) {
 	if err := add(frontendContinuationTailBytes(request)); err != nil {
 		return 0, err
 	}
-	return total + 5, nil
+	return fc.total + 5, nil
 }
 
 // ValidateReplicatedRequest exposes the exact native request grammar to
@@ -723,40 +717,34 @@ func (f *FrameEncoder) EncodeReplicatedRequestBorrowed(w io.Writer, request *Rep
 		releaseReplicatedBorrowedScratch(scratch, len(e.b))
 		return errFrameTooLarge
 	}
-	e.b[0] = tag
-	binary.BigEndian.PutUint32(e.b[1:5], uint32(len(e.b)+len(payload)+len(continuation.b)-1))
+	totalLen := len(e.b) + len(payload) + len(continuation.b)
+	stampFrameLen(e.b, tag, totalLen)
 	if scratch == nil {
 		if len(continuation.b) != 0 {
 			e.b = append(e.b, continuation.b...)
 		}
-		written, err := w.Write(e.b)
-		if err == nil && written != len(e.b) {
-			return io.ErrShortWrite
-		}
-		return err
+		return writeFullChecked(w, e.b)
 	}
-	if len(e.b)+len(payload)+len(continuation.b) <= replicatedBorrowedCoalesceBytes {
+	if totalLen <= replicatedBorrowedCoalesceBytes {
 		e.b = append(e.b, payload...)
 		e.b = append(e.b, continuation.b...)
-		written, err := w.Write(e.b)
+		err := writeFullChecked(w, e.b)
 		releaseReplicatedBorrowedScratch(scratch, len(e.b))
-		if err == nil && written != len(e.b) {
-			return io.ErrShortWrite
-		}
 		return err
 	}
-	buffers := net.Buffers{e.b}
+	var bufsArr [3][]byte
+	bufsArr[0] = e.b
+	count := 1
 	if len(payload) != 0 {
-		buffers = append(buffers, payload)
+		bufsArr[count] = payload
+		count++
 	}
 	if len(continuation.b) != 0 {
-		buffers = append(buffers, continuation.b)
+		bufsArr[count] = continuation.b
+		count++
 	}
-	written, err := buffers.WriteTo(w)
+	err := writeBuffersChecked(w, net.Buffers(bufsArr[:count]), totalLen)
 	releaseReplicatedBorrowedScratch(scratch, len(e.b))
-	if err == nil && written != int64(len(e.b)+len(payload)+len(continuation.b)) {
-		return io.ErrShortWrite
-	}
 	return err
 }
 
@@ -1144,6 +1132,22 @@ func EncodeReplicatedResponse(w io.Writer, response *ReplicatedResponse) error {
 // and borrowed payload without allocating or copying megabytes. Any in-process
 // semantic SQL result is encoded directly into the encoder's owned arena before
 // a single Write.
+func encodeReplicatedResponsePrefix(e *encbuf, response *ReplicatedResponse) {
+	e.u8(replicatedWireVersion)
+	e.u8(uint8(response.Kind))
+	e.u8(uint8(response.Refusal))
+	e.u8(uint8(response.Outcome.Code))
+	if response.HasState {
+		e.u8(1)
+		encodeReplicatedMemberState(e, response.State)
+	} else {
+		e.u8(0)
+	}
+	e.u64(response.Outcome.AppliedIndex)
+	e.u64(response.Outcome.CompletionAppliedSequence)
+	e.fixed32(response.RequestDigest)
+}
+
 func (f *FrameEncoder) EncodeReplicatedResponse(w io.Writer, response *ReplicatedResponse) error {
 	if w == nil || !validReplicatedResponse(response) {
 		return ErrReplicatedWire
@@ -1158,19 +1162,7 @@ func (f *FrameEncoder) EncodeReplicatedResponse(w io.Writer, response *Replicate
 		}
 		scratch := replicatedBorrowedScratchPool.Get().(*replicatedBorrowedScratch)
 		e := encbuf{b: scratch.bytes[:5]}
-		e.u8(replicatedWireVersion)
-		e.u8(uint8(response.Kind))
-		e.u8(uint8(response.Refusal))
-		e.u8(uint8(response.Outcome.Code))
-		if response.HasState {
-			e.u8(1)
-			encodeReplicatedMemberState(&e, response.State)
-		} else {
-			e.u8(0)
-		}
-		e.u64(response.Outcome.AppliedIndex)
-		e.u64(response.Outcome.CompletionAppliedSequence)
-		encodeReplicatedDigest(&e, response.RequestDigest)
+		encodeReplicatedResponsePrefix(&e, response)
 		if isReadResponse {
 			// validReplicatedResponse guarantees len(response.Completion) == 0.
 			e.u32(0)
@@ -1194,16 +1186,12 @@ func (f *FrameEncoder) EncodeReplicatedResponse(w io.Writer, response *Replicate
 			}
 			return errFrameTooLarge
 		}
-		e.b[0] = tagReplicatedResponse
-		binary.BigEndian.PutUint32(e.b[1:5], uint32(totalLen-1))
+		stampFrameLen(e.b, tagReplicatedResponse, totalLen)
 		if totalLen <= replicatedBorrowedCoalesceBytes {
 			e.b = append(e.b, payload...)
 			e.b = append(e.b, trailer...)
-			written, err := w.Write(e.b)
+			err := writeFullChecked(w, e.b)
 			releaseReplicatedBorrowedScratch(scratch, len(e.b))
-			if err == nil && written != len(e.b) {
-				return io.ErrShortWrite
-			}
 			return err
 		}
 		var err error
@@ -1216,28 +1204,11 @@ func (f *FrameEncoder) EncodeReplicatedResponse(w io.Writer, response *Replicate
 				bufsArr[2] = trailer
 				count = 3
 			}
-			buffers := net.Buffers(bufsArr[:count])
-			var written int64
-			written, err = buffers.WriteTo(w)
-			if err == nil && written != int64(totalLen) {
-				err = io.ErrShortWrite
-			}
+			err = writeBuffersChecked(w, net.Buffers(bufsArr[:count]), totalLen)
 		} else {
-			var n int
-			n, err = w.Write(e.b)
-			if err == nil && n != len(e.b) {
-				err = io.ErrShortWrite
-			}
-			if err == nil {
-				n, err = w.Write(payload)
-				if err == nil && n != len(payload) {
-					err = io.ErrShortWrite
-				}
-			}
-			if err == nil && len(trailer) != 0 {
-				n, err = w.Write(trailer)
-				if err == nil && n != len(trailer) {
-					err = io.ErrShortWrite
+			if err = writeFullChecked(w, e.b); err == nil {
+				if err = writeFullChecked(w, payload); err == nil && len(trailer) != 0 {
+					err = writeFullChecked(w, trailer)
 				}
 			}
 		}
@@ -1247,19 +1218,7 @@ func (f *FrameEncoder) EncodeReplicatedResponse(w io.Writer, response *Replicate
 	bodyHint := replicatedReadResponseFixedBodyBytes + estimateShardResponseWireBytes(response.sqlResult)
 	e := newFrameEncoder(f.arena, bodyHint)
 	defer func() { f.arena = keepFrameArena(e.b) }()
-	e.u8(replicatedWireVersion)
-	e.u8(uint8(response.Kind))
-	e.u8(uint8(response.Refusal))
-	e.u8(uint8(response.Outcome.Code))
-	if response.HasState {
-		e.u8(1)
-		encodeReplicatedMemberState(&e, response.State)
-	} else {
-		e.u8(0)
-	}
-	e.u64(response.Outcome.AppliedIndex)
-	e.u64(response.Outcome.CompletionAppliedSequence)
-	encodeReplicatedDigest(&e, response.RequestDigest)
+	encodeReplicatedResponsePrefix(&e, response)
 	e.bytes(response.Completion)
 	if isReadResponse {
 		e.u64(response.ReadApplied)
@@ -1324,7 +1283,7 @@ func appendEncodedShardResponseFrame(e *encbuf, resp *ShardResponse) error {
 	if frameLen-5 > maxFrameBody {
 		return errFrameTooLarge
 	}
-	binary.BigEndian.PutUint32(e.b[frameStart+1:frameStart+5], uint32(frameLen-1))
+	stampFrameLen(e.b[frameStart:], tagResponse, frameLen)
 	return nil
 }
 
@@ -1357,14 +1316,12 @@ func decodeReplicatedResponseLimit(r io.Reader, maxBody int) (*ReplicatedRespons
 	}
 	response.Outcome.AppliedIndex = d.u64()
 	response.Outcome.CompletionAppliedSequence = d.u64()
-	response.RequestDigest = decodeReplicatedDigest(&d)
-	response.Completion = d.slice()
-	response.Completion = response.Completion[:len(response.Completion):len(response.Completion)]
+	response.RequestDigest = d.fixed32()
+	response.Completion = d.sliceClipped()
 	response.Outcome.CompletionBytes = len(response.Completion)
 	if isReplicatedReadResponseKind(response.Kind) {
 		response.ReadApplied = d.u64()
-		response.Value = d.slice()
-		response.Value = response.Value[:len(response.Value):len(response.Value)]
+		response.Value = d.sliceClipped()
 	}
 	if replicatedResponseCarriesIntentOwner(response) {
 		response.IntentOwner = d.fixed16()
@@ -1586,17 +1543,11 @@ func replicatedResponseCarriesLockHolder(response *ReplicatedResponse) bool {
 }
 
 func encodeReplicatedDigest(e *encbuf, digest [32]byte) {
-	e.b = append(e.b, digest[:]...)
+	e.fixed32(digest)
 }
 
-func decodeReplicatedDigest(d *deccur) (digest [32]byte) {
-	if len(d.b) < len(digest) {
-		d.fail(errTruncated)
-		return digest
-	}
-	copy(digest[:], d.b[:len(digest)])
-	d.b = d.b[len(digest):]
-	return digest
+func decodeReplicatedDigest(d *deccur) [32]byte {
+	return d.fixed32()
 }
 
 func encodeReplicatedMembership(e *encbuf, request ReplicatedMembershipRequest) {
