@@ -466,3 +466,201 @@ func TestTypedLengthResults(t *testing.T) {
 		}
 	}
 }
+
+func TestTypedResultsComplexMultiTenantTextOutput(t *testing.T) {
+	srv, err := NewServer(testDatabase(t, "items", nil), Options{Auth: Trust(), Database: "typed", DefaultTypedResults: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	c := dial(t, srv)
+	c.startup(map[string]string{"user": "tester", "database": "typed"})
+
+	for _, ddl := range []string{
+		`CREATE TABLE accounts (
+			tenant_id integer NOT NULL,
+			account_id text NOT NULL,
+			name text NOT NULL,
+			name_tsv tsvector NOT NULL,
+			PRIMARY KEY (tenant_id, account_id)
+		)`,
+		`CREATE TABLE entities (
+			tenant_id integer NOT NULL,
+			entity_id text NOT NULL,
+			kind text NOT NULL,
+			title text NOT NULL,
+			title_tsv tsvector NOT NULL,
+			attrs jsonb NOT NULL,
+			disabled boolean NOT NULL DEFAULT false,
+			hidden boolean NOT NULL DEFAULT false,
+			is_public boolean NOT NULL DEFAULT false,
+			deleted_at bigint,
+			last_event_at bigint,
+			created_at bigint NOT NULL,
+			PRIMARY KEY (tenant_id, entity_id)
+		)`,
+		`CREATE TABLE memberships (
+			tenant_id integer NOT NULL,
+			entity_id text NOT NULL,
+			account_id text NOT NULL,
+			deleted_at bigint,
+			PRIMARY KEY (tenant_id, entity_id, account_id)
+		)`,
+	} {
+		requireWireOK(t, c.query(ddl))
+	}
+
+	requireWireOK(t, c.query(`INSERT INTO accounts (tenant_id, account_id, name, name_tsv) VALUES
+		(1, 'acct-00001', 'person-0001', to_tsvector('simple', 'person member')),
+		(1, 'acct-00002', 'person-0002', to_tsvector('simple', 'rareacct01 member')),
+		(1, 'acct-00010', 'team-0010', to_tsvector('simple', 'team member'))`))
+	requireWireOK(t, c.query(`INSERT INTO entities (tenant_id, entity_id, kind, title, title_tsv, attrs, disabled, hidden, is_public, deleted_at, last_event_at, created_at) VALUES
+		(1, 'ent-000101', 'group', 'alpha one', to_tsvector('simple', 'rareterm01 group'), '{"tier":"gold","region":"eu"}'::jsonb, false, false, true, NULL, 1700000002000, 1700000001000),
+		(1, 'ent-000102', 'direct', 'beta two', to_tsvector('simple', 'alpha direct'), '{"tier":"gold","region":"eu"}'::jsonb, false, false, false, NULL, 1700000003000, 1700000001500)`))
+	requireWireOK(t, c.query(`INSERT INTO memberships (tenant_id, entity_id, account_id, deleted_at) VALUES
+		(1, 'ent-000101', 'acct-00001', NULL),
+		(1, 'ent-000101', 'acct-00002', NULL),
+		(1, 'ent-000101', 'acct-00010', NULL),
+		(1, 'ent-000102', 'acct-00010', NULL)`))
+
+	queries := []struct {
+		name     string
+		sql      string
+		wantOIDs []int32
+		wantRow  []string
+	}{
+		{
+			name: "aliased_select",
+			sql:  `SELECT e.entity_id FROM entities e WHERE e.tenant_id = 1 ORDER BY e.entity_id ASC LIMIT 1`,
+			wantOIDs: []int32{
+				oidText,
+			},
+			wantRow: []string{"ent-000101"},
+		},
+		{
+			name: "cross_table_or_exists",
+			sql: `SELECT e.entity_id
+FROM entities e
+WHERE e.tenant_id = 1
+  AND e.deleted_at IS NULL
+  AND (
+    e.title_tsv @@ to_tsquery('simple', 'rareterm01')
+    OR EXISTS (
+      SELECT 1
+      FROM memberships m
+      JOIN accounts a ON a.tenant_id = m.tenant_id AND a.account_id = m.account_id
+      WHERE m.tenant_id = e.tenant_id
+        AND m.entity_id = e.entity_id
+        AND m.deleted_at IS NULL
+        AND a.name_tsv @@ to_tsquery('simple', 'rareacct01')
+    )
+  )
+ORDER BY GREATEST(e.last_event_at, e.created_at) DESC NULLS LAST, e.entity_id ASC
+LIMIT 1`,
+			wantOIDs: []int32{oidText},
+			wantRow:  []string{"ent-000101"},
+		},
+		{
+			name: "materialized_cte_lateral",
+			sql: `WITH filtered AS MATERIALIZED (
+  SELECT e.tenant_id, e.entity_id,
+    ROW_NUMBER() OVER (ORDER BY GREATEST(e.last_event_at, e.created_at) DESC NULLS LAST, e.entity_id ASC) AS _row_order
+  FROM entities e
+  WHERE e.tenant_id = 1
+    AND e.deleted_at IS NULL
+    AND EXISTS (
+      SELECT 1 FROM memberships m
+      WHERE m.tenant_id = e.tenant_id AND m.entity_id = e.entity_id AND m.account_id = 'acct-00010' AND m.deleted_at IS NULL
+    )
+  ORDER BY GREATEST(e.last_event_at, e.created_at) DESC NULLS LAST, e.entity_id ASC
+  LIMIT 1
+)
+SELECT f.entity_id, a.account_id
+FROM filtered f
+JOIN LATERAL (
+  SELECT m.account_id FROM memberships m
+  WHERE m.tenant_id = f.tenant_id AND m.entity_id = f.entity_id AND m.deleted_at IS NULL
+  ORDER BY m.account_id ASC LIMIT 1
+) a ON true
+ORDER BY f._row_order`,
+			wantOIDs: []int32{oidText, oidText},
+			wantRow:  []string{"ent-000102", "acct-00010"},
+		},
+		{
+			name: "semi_join_attrs",
+			sql: `SELECT e.entity_id
+FROM entities e
+WHERE e.tenant_id = 1
+  AND e.deleted_at IS NULL
+  AND e.disabled IS NOT true
+  AND e.hidden IS NOT true
+  AND e.attrs @> '{"tier":"gold"}'::jsonb
+  AND EXISTS (
+    SELECT 1 FROM memberships m
+    WHERE m.tenant_id = e.tenant_id AND m.entity_id = e.entity_id AND m.account_id = 'acct-00010' AND m.deleted_at IS NULL
+  )
+ORDER BY GREATEST(e.last_event_at, e.created_at) DESC NULLS LAST, e.entity_id ASC
+LIMIT 1`,
+			wantOIDs: []int32{oidText},
+			wantRow:  []string{"ent-000102"},
+		},
+		{
+			name: "multi_member_intersection",
+			sql: `SELECT e.entity_id
+FROM entities e
+WHERE e.tenant_id = 1
+  AND e.deleted_at IS NULL
+  AND NOT (e.attrs ? 'suppressed_reason')
+  AND EXISTS (
+    SELECT 1 FROM memberships m
+    WHERE m.tenant_id = e.tenant_id AND m.entity_id = e.entity_id AND m.account_id = 'acct-00001' AND m.deleted_at IS NULL
+  )
+  AND EXISTS (
+    SELECT 1 FROM memberships m
+    WHERE m.tenant_id = e.tenant_id AND m.entity_id = e.entity_id AND m.account_id = 'acct-00002' AND m.deleted_at IS NULL
+  )
+ORDER BY GREATEST(e.last_event_at, e.created_at) DESC NULLS LAST, e.entity_id ASC
+LIMIT 1`,
+			wantOIDs: []int32{oidText},
+			wantRow:  []string{"ent-000101"},
+		},
+	}
+
+	checkResult := func(t *testing.T, label string, msgs []backendMessage, wantOIDs []int32, wantRow []string) {
+		t.Helper()
+		requireWireOK(t, msgs)
+		desc := decodeRowDescription(t, find(t, msgs, msgRowDescription).body)
+		if len(desc) != len(wantOIDs) {
+			t.Fatalf("%s: got %d cols, want %d", label, len(desc), len(wantOIDs))
+		}
+		for i, wantOID := range wantOIDs {
+			if desc[i].oid != wantOID {
+				t.Fatalf("%s: col[%d] (%s) OID = %d, want %d", label, i, desc[i].name, desc[i].oid, wantOID)
+			}
+		}
+		rows := rowsOf(t, msgs)
+		if len(rows) != 1 || len(rows[0]) != len(wantRow) {
+			t.Fatalf("%s: rows = %q, want single row %q", label, rows, wantRow)
+		}
+		for i, want := range wantRow {
+			if got := string(rows[0][i]); got != want {
+				t.Fatalf("%s: col[%d] = %q, want unquoted %q", label, i, got, want)
+			}
+		}
+	}
+
+	for _, q := range queries {
+		t.Run("simple/"+q.name, func(t *testing.T) {
+			checkResult(t, "simple/"+q.name, c.query(q.sql), q.wantOIDs, q.wantRow)
+		})
+		t.Run("extended/"+q.name, func(t *testing.T) {
+			c.send(msgParse, parseMsg("", q.sql))
+			c.send(msgBind, bindMsg("", "", nil, nil, nil))
+			c.send(msgDescribe, append([]byte{'P'}, 0))
+			c.send(msgExecute, executeMsg("", 1))
+			c.send(msgSync, nil)
+			checkResult(t, "extended/"+q.name, c.until(msgReadyForQuery), q.wantOIDs, q.wantRow)
+		})
+	}
+}
