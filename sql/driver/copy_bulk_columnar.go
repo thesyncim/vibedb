@@ -88,6 +88,7 @@ type CopyBulkWriter struct {
 	docArena     []byte
 	firstBatch   bool
 	bytesAdded   uint64
+	slab         *txCopyBulkSlab
 }
 
 // BeginCopyBulk prepares a direct typed bulk COPY writer for table/cols inside
@@ -277,6 +278,19 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 		}
 	}
 	checkDisk := state.snapshot != nil && !state.snapshot.IsEmpty()
+	canDirectSlab := !checkDisk &&
+		t.distributedTarget == nil &&
+		state.writes.spill == nil &&
+		state.writes.count() == 0 &&
+		state.copySlab == nil &&
+		colMeta[pkPos].schemaTyp == store.SchemaInteger &&
+		colMeta[pkPos].typed.kind == typedNone ||
+		(!checkDisk && t.distributedTarget == nil && state.writes.spill == nil && state.writes.count() == 0 && state.copySlab == nil && colMeta[pkPos].schemaTyp == store.SchemaInteger && (colMeta[pkPos].typed.kind == typedInt2 || colMeta[pkPos].typed.kind == typedInt4 || colMeta[pkPos].typed.kind == typedInt8))
+	if canDirectSlab && (layout.incarnation.collection == nil || layout.incarnation.collection.IsEmpty()) {
+		// Direct typed slab stages column-major chunks without Go map or JSON assembly.
+	} else {
+		canDirectSlab = false
+	}
 	db.mu.Unlock()
 
 	if err := contextCheckpoint(ctx); err != nil {
@@ -299,7 +313,15 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 	} else if clk.Transaction != 0 {
 		nowTime = time.Unix(0, clk.Transaction).UTC()
 	}
-	return &CopyBulkWriter{
+	var slab *txCopyBulkSlab
+	if canDirectSlab {
+		slab = borrowCopySlab(colMeta, pkPos, layout.limits, nowTime)
+		if slab != nil {
+			state.copySlab = slab
+			state.copyBulk = true
+		}
+	}
+	w := &CopyBulkWriter{
 		session:      s,
 		tx:           t,
 		state:        state,
@@ -311,14 +333,18 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 		pkKind:       pkKind,
 		pkTyped:      colMeta[pkPos].typed,
 		checkDisk:    checkDisk,
-		docBuf:       make([]byte, 0, 256),
-		keyBuf:       make([]byte, 0, 64),
-		valBuf:       make([]byte, 0, 128),
-		keyOffs:      make([]uint32, 0, 4097),
-		docOffs:      make([]uint32, 0, 4097),
-		keyArena:     make([]byte, 0, 4096*16),
-		docArena:     make([]byte, 0, 4096*96),
 		firstBatch:   true,
 		allAscending: true,
-	}, true, nil
+		slab:         slab,
+	}
+	if slab == nil {
+		w.docBuf = make([]byte, 0, 256)
+		w.keyBuf = make([]byte, 0, 64)
+		w.valBuf = make([]byte, 0, 128)
+		w.keyOffs = make([]uint32, 0, 4097)
+		w.docOffs = make([]uint32, 0, 4097)
+		w.keyArena = make([]byte, 0, 4096*16)
+		w.docArena = make([]byte, 0, 4096*96)
+	}
+	return w, true, nil
 }

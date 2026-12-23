@@ -50,7 +50,7 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 				}
 			}
 		}
-		if w.state.writes.pending == nil {
+		if w.slab == nil && w.state.writes.pending == nil {
 			w.state.writes.pending = make(map[string]*txMutation, max(rows, 4096))
 		}
 		w.firstBatch = false
@@ -68,6 +68,21 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 					return fmt.Errorf("null value in column %q of relation %q violates not-null constraint", cm.jsonKey, w.table)
 				}
 			}
+		}
+	}
+
+	if w.slab != nil && w.state.copySlab == w.slab {
+		if err := w.slab.appendBatch(cols, rows); err != nil {
+			return err
+		}
+		w.bytesAdded = w.slab.bytesAdded
+		w.state.copyBytes = w.slab.bytesAdded
+		return nil
+	}
+	if w.slab != nil {
+		w.slab = nil
+		if w.state.writes.pending == nil && w.state.writes.spill == nil {
+			w.state.writes.pending = make(map[string]*txMutation, max(rows, 4096))
 		}
 	}
 
@@ -492,4 +507,5 @@ func (w *CopyBulkWriter) Close() {
 	w.docOffs = nil
 	w.keyArena = nil
 	w.docArena = nil
+	w.slab = nil
 }

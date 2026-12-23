@@ -203,3 +203,30 @@ func (s *CopyBulkIterSource) Rewind() error {
 	s.pos = s.save
 	return nil
 }
+
+// CopyTypedIngestSource feeds strictly ascending, fixed-schema typed column
+// windows directly into CopyBulkIngestTyped without formatting or re-parsing
+// canonical JSON documents.
+type CopyTypedIngestSource struct {
+	// QuotedKeys are pre-quoted JSON field prefixes (e.g. `"id":`), sorted
+	// strictly ascending by field name.
+	QuotedKeys []string
+	// RowCount is the total number of rows to ingest.
+	RowCount int
+	// Window returns typed column slices covering sorted rows
+	// [rowStart, rowStart+maxCount) indexed from 0, reusing dst when possible.
+	Window func(rowStart, maxCount int, dst []storeio.TypedIngestColumn) []storeio.TypedIngestColumn
+	// KeyAt appends the orderedkey encoding of sorted row index absRow to dst.
+	KeyAt func(dst []byte, absRow int) []byte
+}
+
+// CopyBulkIngestTyped loads a strictly ascending typed column stream directly
+// into an empty table as standard single-shape VCS1 compact primary leaves.
+// It returns ErrIngestUnsupported when c is non-empty, has active secondary
+// indexes, or cannot use sorted ingest.
+func (c *Table) CopyBulkIngestTyped(src *CopyTypedIngestSource) (IngestStats, error) {
+	if c == nil || src == nil {
+		return IngestStats{}, ErrClosed
+	}
+	return c.ingestTyped(src)
+}
