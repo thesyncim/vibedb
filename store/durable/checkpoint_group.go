@@ -371,8 +371,9 @@ type CheckpointGroup struct {
 	// tests. It is nil in production; see SetCertificateSyncForTesting.
 	certificateSync atomic.Pointer[func(*os.File) error]
 
-	log     *TxnLog
-	members []checkpointGroupMember
+	log              *TxnLog
+	members          []checkpointGroupMember
+	retentionMembers [checkpointGroupSlots][]checkpointGroupMember
 	// walBackedOrder and walBackedVector are checkpointWALBackedLocked's
 	// reusable snapshot-order and published-member buffers; guarded by mu.
 	walBackedOrder  []*Table
@@ -2918,8 +2919,10 @@ func (g *CheckpointGroup) retentionSlotsLocked() (
 		); err != nil {
 			return slots, 0, err
 		}
-		checksum := checkpointGroupCertificateChecksumValid(raw[:])
-		certificate, err := decodeCheckpointGroupCertificate(raw[:])
+		checksum := false
+		var certificate checkpointGroupCertificate
+		var err error
+		certificate, g.retentionMembers[slot], checksum, err = decodeCheckpointGroupCertificateInto(raw[:], g.retentionMembers[slot])
 		if err == nil {
 			slots[slot].certificate = certificate
 			slots[slot].valid = true
@@ -3025,31 +3028,28 @@ func checkpointGroupCertificateLineageDigest(
 func checkpointRetentionWitnessCommitment(
 	witness CheckpointRetentionWitness,
 ) [sha256.Size]byte {
-	h := sha256.New()
-	_, _ = h.Write(checkpointRetentionWitnessDomain)
-	var scalar [8]byte
-	binary.LittleEndian.PutUint64(scalar[:], witness.applied)
-	_, _ = h.Write(scalar[:])
-	_, _ = h.Write(witness.commitment[:])
-	var result [sha256.Size]byte
-	_ = h.Sum(result[:0])
-	return result
+	var buf [128]byte
+	pos := copy(buf[:], checkpointRetentionWitnessDomain)
+	binary.LittleEndian.PutUint64(buf[pos:pos+8], witness.applied)
+	pos += 8
+	pos += copy(buf[pos:], witness.commitment[:])
+	return sha256.Sum256(buf[:pos])
 }
 
 func checkpointRetentionSealCommitment(
 	certificate checkpointGroupCertificate,
 	applied uint64,
 ) [24]byte {
-	h := sha256.New()
-	_, _ = h.Write(checkpointRetentionSealDomain)
-	var scalar [8]byte
-	binary.LittleEndian.PutUint64(scalar[:], applied)
-	_, _ = h.Write(scalar[:])
-	_, _ = h.Write(certificate.markerID[:])
+	var buf [128]byte
+	pos := copy(buf[:], checkpointRetentionSealDomain)
+	binary.LittleEndian.PutUint64(buf[pos:pos+8], applied)
+	pos += 8
+	pos += copy(buf[pos:], certificate.markerID[:])
 	lineage := checkpointGroupCertificateLineageDigest(certificate)
-	_, _ = h.Write(lineage[:])
+	pos += copy(buf[pos:], lineage[:])
+	sum := sha256.Sum256(buf[:pos])
 	var result [24]byte
-	copy(result[:], h.Sum(nil))
+	copy(result[:], sum[:24])
 	return result
 }
 
@@ -3423,24 +3423,41 @@ func encodeCheckpointGroupCertificate(c checkpointGroupCertificate) ([]byte, err
 	return buf, nil
 }
 
+func bytesAllZero(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func decodeCheckpointGroupCertificate(buf []byte) (checkpointGroupCertificate, error) {
-	if len(buf) != checkpointGroupSlotBytes ||
+	c, _, _, err := decodeCheckpointGroupCertificateInto(buf, nil)
+	return c, err
+}
+
+func decodeCheckpointGroupCertificateInto(
+	buf []byte,
+	memberDst []checkpointGroupMember,
+) (checkpointGroupCertificate, []checkpointGroupMember, bool, error) {
+	if len(buf) != checkpointGroupSlotBytes {
+		return checkpointGroupCertificate{}, memberDst, false, ErrCheckpointGroupCorrupt
+	}
+	checksum := checkpointGroupCertificateChecksumValid(buf)
+	if !checksum ||
 		!slices.Equal(buf[:8], checkpointGroupMagic[:]) ||
 		binary.LittleEndian.Uint16(buf[8:10]) != checkpointGroupFormat ||
-		binary.LittleEndian.Uint16(buf[10:12]) != checkpointGroupHeaderBytes {
-		return checkpointGroupCertificate{}, ErrCheckpointGroupCorrupt
-	}
-	h := sha256.New()
-	_, _ = h.Write(checkpointGroupDigestDomain)
-	_, _ = h.Write(buf[:checkpointGroupChecksumOffset])
-	if !slices.Equal(buf[checkpointGroupChecksumOffset:], h.Sum(nil)) {
-		return checkpointGroupCertificate{}, ErrCheckpointGroupCorrupt
+		binary.LittleEndian.Uint16(buf[10:12]) != checkpointGroupHeaderBytes ||
+		buf[15] != 0 {
+		return checkpointGroupCertificate{}, memberDst, checksum, ErrCheckpointGroupCorrupt
 	}
 	count := int(binary.LittleEndian.Uint16(buf[12:14]))
 	if count == 0 || count > checkpointGroupMaxMembers ||
 		checkpointGroupHeaderBytes+count*checkpointGroupMemberBytes > checkpointGroupRetentionAppliedOffset {
-		return checkpointGroupCertificate{}, ErrCheckpointGroupCorrupt
+		return checkpointGroupCertificate{}, memberDst, checksum, ErrCheckpointGroupCorrupt
 	}
+	memberDst = slices.Grow(memberDst[:0], count)[:count]
 	c := checkpointGroupCertificate{
 		sequence:     binary.LittleEndian.Uint64(buf[16:24]),
 		applied:      binary.LittleEndian.Uint64(buf[24:32]),
@@ -3461,7 +3478,7 @@ func decodeCheckpointGroupCertificate(buf []byte) (checkpointGroupCertificate, e
 		retentionApplied: binary.LittleEndian.Uint64(
 			buf[checkpointGroupRetentionAppliedOffset:checkpointGroupRetentionCommitOffset],
 		),
-		members: make([]checkpointGroupMember, count),
+		members: memberDst,
 	}
 	copy(c.markerID[:], buf[56:72])
 	copy(c.seedState[:], buf[80:112])
@@ -3470,27 +3487,26 @@ func decodeCheckpointGroupCertificate(buf []byte) (checkpointGroupCertificate, e
 		c.retentionCommitment[:],
 		buf[checkpointGroupRetentionCommitOffset:checkpointGroupRetentionEndOffset],
 	)
+	memberEnd := checkpointGroupHeaderBytes + count*checkpointGroupMemberBytes
 	if c.sequence == 0 || c.markerEpoch == 0 || c.markerID == ([16]byte{}) ||
-		c.txnBase > c.txnHighWater || !validCheckpointGroupSeedCertificate(c) {
-		return checkpointGroupCertificate{}, ErrCheckpointGroupCorrupt
+		c.txnBase > c.txnHighWater || !validCheckpointGroupSeedCertificate(c) ||
+		!bytesAllZero(buf[memberEnd:checkpointGroupRetentionAppliedOffset]) {
+		return checkpointGroupCertificate{}, memberDst, checksum, ErrCheckpointGroupCorrupt
 	}
-	membership := sha256.New()
 	for i := range c.members {
 		off := checkpointGroupHeaderBytes + i*checkpointGroupMemberBytes
-		copy(c.members[i].nameDigest[:], buf[off:off+32])
-		copy(c.members[i].storeID[:], buf[off+32:off+48])
-		copy(c.members[i].journalID[:], buf[off+48:off+64])
-		_, _ = membership.Write(buf[off : off+checkpointGroupMemberBytes])
+		var member checkpointGroupMember
+		copy(member.nameDigest[:], buf[off:off+32])
+		copy(member.storeID[:], buf[off+32:off+48])
+		copy(member.journalID[:], buf[off+48:off+64])
+		c.members[i] = member
 	}
-	if !slices.Equal(buf[144:168], membership.Sum(nil)[:24]) ||
+	membershipSum := sha256.Sum256(buf[checkpointGroupHeaderBytes:memberEnd])
+	if !slices.Equal(buf[144:168], membershipSum[:24]) ||
 		!validCheckpointGroupRetentionSeal(c) {
-		return checkpointGroupCertificate{}, ErrCheckpointGroupCorrupt
+		return checkpointGroupCertificate{}, memberDst, checksum, ErrCheckpointGroupCorrupt
 	}
-	canonical, err := encodeCheckpointGroupCertificate(c)
-	if err != nil || !slices.Equal(buf, canonical) {
-		return checkpointGroupCertificate{}, ErrCheckpointGroupCorrupt
-	}
-	return c, nil
+	return c, memberDst, checksum, nil
 }
 
 func validCheckpointGroupRetentionSeal(c checkpointGroupCertificate) bool {
@@ -3591,10 +3607,12 @@ func checkpointGroupCertificateChecksumValid(buf []byte) bool {
 	if len(buf) != checkpointGroupSlotBytes {
 		return false
 	}
+	var sum [sha256.Size]byte
 	h := sha256.New()
 	_, _ = h.Write(checkpointGroupDigestDomain)
 	_, _ = h.Write(buf[:checkpointGroupChecksumOffset])
-	return slices.Equal(buf[checkpointGroupChecksumOffset:], h.Sum(nil))
+	h.Sum(sum[:0])
+	return slices.Equal(buf[checkpointGroupChecksumOffset:], sum[:])
 }
 
 func validateCheckpointGroupCertificate(
