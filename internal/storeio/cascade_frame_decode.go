@@ -307,6 +307,70 @@ func decodeBytesBody(dst [][]byte, src []byte, codec CascadeCodec, scratch *Casc
 		}
 		return nil
 
+	case CascadeCodecFixedRaw:
+		if len(src) < 4 {
+			return ErrCascadeCorrupt
+		}
+		elemLen := uint64(binary.LittleEndian.Uint32(src[0:4]))
+		if elemLen > uint64(vpc2MaxStrBytes) || uint64(4)+uint64(n)*elemLen != uint64(len(src)) {
+			return ErrCascadeCorrupt
+		}
+		data := src[4:]
+		el := int(elemLen)
+		for i := range n {
+			off := i * el
+			dst[i] = data[off : off+el : off+el]
+		}
+		return nil
+
+	case CascadeCodecFixedHex:
+		if len(src) < 5 {
+			return ErrCascadeCorrupt
+		}
+		elemLen := uint64(binary.LittleEndian.Uint32(src[0:4]))
+		caseFlag := src[4]
+		if caseFlag > 1 || elemLen == 0 || elemLen > uint64(vpc2MaxStrBytes) {
+			return ErrCascadeCorrupt
+		}
+		packedElem := (elemLen + 1) >> 1
+		if uint64(5)+uint64(n)*packedElem != uint64(len(src)) {
+			return ErrCascadeCorrupt
+		}
+		totalOut := uint64(n) * elemLen
+		if totalOut > uint64(vpc2MaxRawBody) {
+			return ErrCascadeLimit
+		}
+		hexTab := "0123456789abcdef"
+		if caseFlag == 1 {
+			hexTab = "0123456789ABCDEF"
+		}
+		out := slices.Grow(scratch.hexBuf[:0], int(totalOut))[:int(totalOut)]
+		el := int(elemLen)
+		pe := int(packedElem)
+		in := src[5:]
+		odd := (el & 1) == 1
+		for i := range n {
+			p := in[i*pe : (i+1)*pe]
+			o := out[i*el : (i+1)*el]
+			j := 0
+			for k := 0; j+1 < el; k++ {
+				b := p[k]
+				o[j] = hexTab[b>>4]
+				o[j+1] = hexTab[b&0x0f]
+				j += 2
+			}
+			if odd {
+				b := p[pe-1]
+				if b&0x0f != 0 {
+					return ErrCascadeCorrupt
+				}
+				o[el-1] = hexTab[b>>4]
+			}
+			dst[i] = o[:el:el]
+		}
+		scratch.hexBuf = out
+		return nil
+
 	case CascadeCodecRaw:
 		offBytes := uint64(n+1) * 4
 		if offBytes > uint64(len(src)) {

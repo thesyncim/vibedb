@@ -86,13 +86,13 @@ func EncodeCascadeFloat64Into(dst []byte, vals []float64, scratch *CascadeScratc
 	scratch.u64Buf = u
 
 	choice := SelectFloat64Codec(vals, scratch)
-	body, codec := encodeF64WithFallback(scratch, u, choice)
+	body, codec := encodeF64WithFallback(scratch, vals, u, choice)
 	out, _, lz4Wrapped, err := finalizeVPC2FrameWithLZ4(dst[:0], CascadeColFloat64, codec, uint32(n), body, scratch)
 	return out, codec, lz4Wrapped, err
 }
 
-// DecodeCascadeFloat64Into validates header, CRC32C, optional LZ4 unwrap, and
-// codec invariants, restoring bit-exact float64 values into reusable dst.
+// DecodeCascadeFloat64Into validates header, CRC32C, optional LZ4/VRA1 unwrap,
+// and codec invariants, restoring bit-exact float64 values into reusable dst.
 func DecodeCascadeFloat64Into(dst []float64, frame []byte, scratch *CascadeScratch) ([]float64, CascadeCodec, error) {
 	if scratch == nil {
 		var local CascadeScratch
@@ -107,6 +107,18 @@ func DecodeCascadeFloat64Into(dst []float64, frame []byte, scratch *CascadeScrat
 			return dst[:0], CascadeCodecRaw, ErrCascadeCorrupt
 		}
 		return dst[:0], codec, nil
+	}
+	if codec == CascadeCodecALP {
+		var av ALPView
+		rest, err := OpenALP(body, &av)
+		if err != nil || len(rest) != 0 || av.Rows() != n {
+			return dst[:0], CascadeCodecRaw, ErrCascadeCorrupt
+		}
+		dst, err = av.DecodeALPFloat64Into(dst[:0], &scratch.alp)
+		if err != nil {
+			return dst[:0], CascadeCodecRaw, ErrCascadeCorrupt
+		}
+		return dst, codec, nil
 	}
 	u := slices.Grow(scratch.u64Buf[:0], n)[:n]
 	if err := decodeU64Body(u, body, codec, scratch); err != nil {
@@ -200,7 +212,7 @@ func finalizeVPC2FrameWithLZ4(dst []byte, kind CascadeColKind, codec CascadeCode
 	stored := rawBody
 	var flags uint8
 	lz4Wrapped := false
-	// Attempt optional LZ4 outer wrap only when payload is large enough to amortize LZ4.
+	// Attempt optional LZ4 or VRA1 rANS outer wrap, picking strictly smallest.
 	if rawLen >= 64 {
 		bound := lz4.CompressBlockBound(rawLen)
 		if cap(scratch.lz4Buf) < bound {
@@ -214,6 +226,14 @@ func finalizeVPC2FrameWithLZ4(dst []byte, kind CascadeColKind, codec CascadeCode
 			stored = scratch.lz4Buf[:compLen]
 			flags = vpc2FlagLZ4
 			lz4Wrapped = true
+		}
+		// Try VRA1 rANS outer wrap and keep it when strictly smaller than both raw and LZ4.
+		var rErr error
+		scratch.ransBuf, _, rErr = EncodeRANSInto(scratch.ransBuf[:0], rawBody, &scratch.rans)
+		if rErr == nil && len(scratch.ransBuf) > 0 && len(scratch.ransBuf) < len(stored) {
+			stored = scratch.ransBuf
+			flags = vpc2FlagRANS
+			lz4Wrapped = false
 		}
 	}
 	total := uint64(vpc2HeaderLen) + uint64(len(stored)) + uint64(vpc2TrailerLen)
@@ -244,7 +264,7 @@ func openVPC2Frame(frame []byte, wantKind CascadeColKind, scratch *CascadeScratc
 	}
 	codec := CascadeCodec(frame[6])
 	flags := frame[7]
-	if flags&^vpc2FlagLZ4 != 0 {
+	if flags&^(vpc2FlagLZ4|vpc2FlagRANS) != 0 || flags&(vpc2FlagLZ4|vpc2FlagRANS) == (vpc2FlagLZ4|vpc2FlagRANS) {
 		return CascadeCodecRaw, 0, nil, ErrCascadeCorrupt
 	}
 	if binary.LittleEndian.Uint32(frame[20:24]) != 0 {
@@ -259,7 +279,7 @@ func openVPC2Frame(frame []byte, wantKind CascadeColKind, scratch *CascadeScratc
 	if uint64(vpc2HeaderLen)+uint64(storedLen)+uint64(vpc2TrailerLen) != uint64(len(frame)) {
 		return CascadeCodecRaw, 0, nil, ErrCascadeCorrupt
 	}
-	if flags&vpc2FlagLZ4 == 0 && storedLen != rawLen {
+	if flags&(vpc2FlagLZ4|vpc2FlagRANS) == 0 && storedLen != rawLen {
 		return CascadeCodecRaw, 0, nil, ErrCascadeCorrupt
 	}
 
@@ -271,8 +291,16 @@ func openVPC2Frame(frame []byte, wantKind CascadeColKind, scratch *CascadeScratc
 	}
 
 	stored := frame[vpc2HeaderLen:payloadEnd]
-	if flags&vpc2FlagLZ4 == 0 {
+	if flags&(vpc2FlagLZ4|vpc2FlagRANS) == 0 {
 		return codec, int(rows), stored, nil
+	}
+	if flags&vpc2FlagRANS != 0 {
+		var rErr error
+		scratch.rawBuf, _, rErr = DecodeRANSInto(scratch.rawBuf[:0], stored, int(rawLen), &scratch.rans)
+		if rErr != nil || len(scratch.rawBuf) != int(rawLen) {
+			return CascadeCodecRaw, 0, nil, ErrCascadeCorrupt
+		}
+		return codec, int(rows), scratch.rawBuf, nil
 	}
 	if cap(scratch.rawBuf) < int(rawLen) {
 		scratch.rawBuf = make([]byte, int(rawLen))

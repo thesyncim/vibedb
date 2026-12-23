@@ -559,3 +559,149 @@ func BenchmarkVPC2ClickBenchCascade(b *testing.B) {
 		b.ReportMetric(float64(rawURLBytes)/float64(len(bFrame)), "ratio_x")
 	})
 }
+
+func TestVPC2RANSFixedHexAndALP(t *testing.T) {
+	var sc CascadeScratch
+	rng := rand.New(rand.NewPCG(701, 709))
+
+	// 1. Lowercase 32-hex strings -> FixedHex (2:1 nibble packing, 0 allocs warm).
+	const n = 2048
+	lowerHex := make([][]byte, n)
+	const hexChars = "0123456789abcdef"
+	for i := range n {
+		b := make([]byte, 32)
+		for j := range b {
+			b[j] = hexChars[rng.IntN(16)]
+		}
+		lowerHex[i] = b
+	}
+	frame, codec, _, err := EncodeCascadeBytesInto(nil, lowerHex, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if codec != CascadeCodecFixedHex {
+		t.Fatalf("lowerHex codec = %s, want fixed_hex", codec)
+	}
+	rawStrBytes := n * 32
+	if len(frame) >= rawStrBytes*6/10 {
+		t.Fatalf("lowerHex frame=%d B did not achieve ~2x packing over %d B", len(frame), rawStrBytes)
+	}
+	var outB [][]byte
+	outB, gotCodec, err := DecodeCascadeBytesViewInto(outB[:0], frame, &sc)
+	if err != nil || gotCodec != CascadeCodecFixedHex || len(outB) != n {
+		t.Fatalf("lowerHex decode: codec=%s len=%d err=%v", gotCodec, len(outB), err)
+	}
+	for i := range n {
+		if !bytes.Equal(outB[i], lowerHex[i]) {
+			t.Fatalf("lowerHex[%d] mismatch", i)
+		}
+	}
+	if a := testing.AllocsPerRun(50, func() {
+		outB, _, err = DecodeCascadeBytesViewInto(outB[:0], frame, &sc)
+		if err != nil {
+			panic(err)
+		}
+	}); a != 0 {
+		t.Fatalf("FixedHex warm decode allocated %.2f allocs/run, want 0", a)
+	}
+
+	// 2. Odd-length uppercase hex strings -> FixedHex + fail-closed trailing nibble check.
+	upperOdd := make([][]byte, 128)
+	const hexUpper = "0123456789ABCDEF"
+	for i := range upperOdd {
+		b := make([]byte, 15)
+		for j := range b {
+			b[j] = hexUpper[rng.IntN(16)]
+		}
+		upperOdd[i] = b
+	}
+	uFrame, uCodec, _, err := EncodeCascadeBytesInto(nil, upperOdd, &sc)
+	if err != nil || uCodec != CascadeCodecFixedHex {
+		t.Fatalf("upperOdd encode: codec=%s err=%v", uCodec, err)
+	}
+	outB, _, err = DecodeCascadeBytesViewInto(outB[:0], uFrame, &sc)
+	if err != nil || len(outB) != len(upperOdd) {
+		t.Fatalf("upperOdd decode failed: err=%v", err)
+	}
+	for i := range upperOdd {
+		if !bytes.Equal(outB[i], upperOdd[i]) {
+			t.Fatalf("upperOdd[%d] mismatch", i)
+		}
+	}
+	// Flip trailing odd nibble (must fail closed).
+	badOdd := bytes.Clone(uFrame)
+	badOdd[vpc2HeaderLen+5+7] |= 0x01
+	binary.LittleEndian.PutUint32(badOdd[len(badOdd)-vpc2TrailerLen:], crc32.Checksum(badOdd[:len(badOdd)-vpc2TrailerLen], cascadeCRCTable))
+	if _, _, err := DecodeCascadeBytesViewInto(outB[:0], badOdd, &sc); !errors.Is(err, ErrCascadeCorrupt) {
+		t.Fatalf("dirty odd nibble: got %v want ErrCascadeCorrupt", err)
+	}
+
+	// 3. Reject mutually exclusive LZ4|RANS flags.
+	badFlags := bytes.Clone(frame)
+	badFlags[7] = vpc2FlagLZ4 | vpc2FlagRANS
+	binary.LittleEndian.PutUint32(badFlags[len(badFlags)-vpc2TrailerLen:], crc32.Checksum(badFlags[:len(badFlags)-vpc2TrailerLen], cascadeCRCTable))
+	if _, _, err := DecodeCascadeBytesViewInto(outB[:0], badFlags, &sc); !errors.Is(err, ErrCascadeCorrupt) {
+		t.Fatalf("LZ4|RANS flags: got %v want ErrCascadeCorrupt", err)
+	}
+
+	// 4. Fixed-length dashed UUID-style strings -> FixedRaw (zero +4 B/row offset bloat).
+	dashed := make([][]byte, 256)
+	for i := range dashed {
+		b := make([]byte, 36)
+		for j := range b {
+			if j == 8 || j == 13 || j == 18 || j == 23 {
+				b[j] = '-'
+			} else {
+				b[j] = hexChars[rng.IntN(16)]
+			}
+		}
+		dashed[i] = b
+	}
+	dFrame, dCodec, _, err := EncodeCascadeBytesInto(nil, dashed, &sc)
+	if err != nil || dCodec != CascadeCodecFixedRaw {
+		t.Fatalf("dashed encode: codec=%s err=%v", dCodec, err)
+	}
+	outB, _, err = DecodeCascadeBytesViewInto(outB[:0], dFrame, &sc)
+	if err != nil || len(outB) != len(dashed) {
+		t.Fatalf("dashed decode: err=%v", err)
+	}
+	for i := range dashed {
+		if !bytes.Equal(outB[i], dashed[i]) {
+			t.Fatalf("dashed[%d] mismatch", i)
+		}
+	}
+
+	// 5. Decimal telemetry floats -> bit-exact ALP (incl. -0.0, NaN payload, +-Inf) + 0 allocs warm.
+	floats := make([]float64, 4096)
+	for i := range floats {
+		floats[i] = float64(rng.IntN(10_000)) / 100.0
+	}
+	floats[0] = math.Copysign(0, -1)
+	floats[1] = math.Inf(1)
+	floats[2] = math.Inf(-1)
+	floats[3] = math.Float64frombits(0x7ff8000000005678)
+	fFrame, fCodec, _, err := EncodeCascadeFloat64Into(nil, floats, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fOut []float64
+	fOut, gotFC, err := DecodeCascadeFloat64Into(fOut[:0], fFrame, &sc)
+	if err != nil || gotFC != fCodec || len(fOut) != len(floats) {
+		t.Fatalf("floats decode: codec=%s len=%d err=%v", gotFC, len(fOut), err)
+	}
+	for i := range floats {
+		if math.Float64bits(fOut[i]) != math.Float64bits(floats[i]) {
+			t.Fatalf("floats[%d] bit mismatch: got %x want %x", i, math.Float64bits(fOut[i]), math.Float64bits(floats[i]))
+		}
+	}
+	if a := testing.AllocsPerRun(50, func() {
+		fOut, _, err = DecodeCascadeFloat64Into(fOut[:0], fFrame, &sc)
+		if err != nil {
+			panic(err)
+		}
+	}); a != 0 {
+		t.Fatalf("float64 warm decode (codec=%s) allocated %.2f allocs/run, want 0", fCodec, a)
+	}
+	t.Logf("decimal telemetry floats (4096 rows): raw=%d B -> VPC2=%d B (%.2fx, codec=%s)",
+		len(floats)*8, len(fFrame), float64(len(floats)*8)/float64(len(fFrame)), fCodec)
+}

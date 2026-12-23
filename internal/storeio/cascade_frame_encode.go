@@ -45,11 +45,12 @@ func encodeU64WithFallback(scratch *CascadeScratch, vals []uint64, choice Cascad
 	return buf, CascadeCodecRaw
 }
 
-func encodeF64WithFallback(scratch *CascadeScratch, vals []uint64, choice CascadeCodec) ([]byte, CascadeCodec) {
+func encodeF64WithFallback(scratch *CascadeScratch, floats []float64, vals []uint64, choice CascadeCodec) ([]byte, CascadeCodec) {
 	n := len(vals)
 	rawSize := n * 8
 	var ok bool
 	buf := scratch.bodyBuf[:0]
+	bestCodec := CascadeCodecRaw
 	switch choice {
 	case CascadeCodecConst:
 		if buf, ok = tryEncodeU64Const(buf, vals); ok {
@@ -63,14 +64,30 @@ func encodeF64WithFallback(scratch *CascadeScratch, vals []uint64, choice Cascad
 		}
 	case CascadeCodecGorilla:
 		if buf, ok = tryEncodeGorillaXOR(buf, vals, rawSize); ok {
-			scratch.bodyBuf = buf
-			return buf, CascadeCodecGorilla
+			bestCodec = CascadeCodecGorilla
 		}
 	case CascadeCodecDict:
 		if buf, ok = tryEncodeU64Dict(buf, vals, scratch, rawSize); ok {
-			scratch.bodyBuf = buf
-			return buf, CascadeCodecDict
+			bestCodec = CascadeCodecDict
 		}
+	}
+	// Trial bit-exact ALP decimal-scaled float encoding when it strictly beats
+	// the current best (and rawSize).
+	bestLen := rawSize
+	if bestCodec != CascadeCodecRaw {
+		bestLen = len(buf)
+	}
+	if n >= 8 {
+		scratch.alpBuf, _ = EncodeALPFloat64Into(scratch.alpBuf[:0], floats, false, &scratch.alp)
+		if len(scratch.alpBuf) > 0 && len(scratch.alpBuf) < bestLen {
+			buf = append(buf[:0], scratch.alpBuf...)
+			scratch.bodyBuf = buf
+			return buf, CascadeCodecALP
+		}
+	}
+	if bestCodec != CascadeCodecRaw {
+		scratch.bodyBuf = buf
+		return buf, bestCodec
 	}
 	buf = encodeU64Raw(scratch.bodyBuf[:0], vals)
 	scratch.bodyBuf = buf
@@ -333,9 +350,120 @@ func encodeBytesWithFallback(scratch *CascadeScratch, vals [][]byte, choice Casc
 			return buf, CascadeCodecDict, nil
 		}
 	}
+	// Fixed-length and 4-bit hex nibble fast paths eliminate +4 B/row offset bloat.
+	if buf, ok = tryEncodeBytesFixedHex(buf, vals, rawSize); ok {
+		scratch.bodyBuf = buf
+		return buf, CascadeCodecFixedHex, nil
+	}
+	if buf, ok = tryEncodeBytesFixedRaw(buf, vals, rawSize); ok {
+		scratch.bodyBuf = buf
+		return buf, CascadeCodecFixedRaw, nil
+	}
 	buf = encodeBytesRaw(scratch.bodyBuf[:0], vals)
 	scratch.bodyBuf = buf
 	return buf, CascadeCodecRaw, nil
+}
+
+func cascadeHexVal(b byte) (byte, bool, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', false, true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, false, true
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10, true, true
+	default:
+		return 0, false, false
+	}
+}
+
+// tryEncodeBytesFixedHex encodes equal-length pure-hex strings (lowercase or
+// uppercase, not mixed) 2:1 into packed 4-bit nibbles.
+func tryEncodeBytesFixedHex(dst []byte, vals [][]byte, maxBytes int) ([]byte, bool) {
+	n := len(vals)
+	if n == 0 || len(vals[0]) == 0 {
+		return dst[:0], false
+	}
+	elemLen := len(vals[0])
+	packedElem := (elemLen + 1) >> 1
+	total := 5 + n*packedElem
+	if total >= maxBytes {
+		return dst[:0], false
+	}
+	hasLower, hasUpper := false, false
+	for i := range n {
+		s := vals[i]
+		if len(s) != elemLen {
+			return dst[:0], false
+		}
+		for j := range elemLen {
+			c := s[j]
+			if c >= '0' && c <= '9' {
+				continue
+			}
+			if c >= 'a' && c <= 'f' {
+				hasLower = true
+				continue
+			}
+			if c >= 'A' && c <= 'F' {
+				hasUpper = true
+				continue
+			}
+			return dst[:0], false
+		}
+		if hasLower && hasUpper {
+			return dst[:0], false
+		}
+	}
+	var caseFlag byte
+	if hasUpper {
+		caseFlag = 1
+	}
+	dst = slices.Grow(dst[:0], total)[:total]
+	binary.LittleEndian.PutUint32(dst[0:4], uint32(elemLen))
+	dst[4] = caseFlag
+	pos := 5
+	for i := range n {
+		s := vals[i]
+		j := 0
+		for ; j+1 < elemLen; j += 2 {
+			hi, _, _ := cascadeHexVal(s[j])
+			lo, _, _ := cascadeHexVal(s[j+1])
+			dst[pos] = (hi << 4) | lo
+			pos++
+		}
+		if j < elemLen {
+			hi, _, _ := cascadeHexVal(s[j])
+			dst[pos] = hi << 4
+			pos++
+		}
+	}
+	return dst, true
+}
+
+// tryEncodeBytesFixedRaw encodes equal-length strings without +4 B/row offsets.
+func tryEncodeBytesFixedRaw(dst []byte, vals [][]byte, maxBytes int) ([]byte, bool) {
+	n := len(vals)
+	if n == 0 {
+		return dst[:0], false
+	}
+	elemLen := len(vals[0])
+	total := 4 + n*elemLen
+	if total >= maxBytes {
+		return dst[:0], false
+	}
+	for i := 1; i < n; i++ {
+		if len(vals[i]) != elemLen {
+			return dst[:0], false
+		}
+	}
+	dst = slices.Grow(dst[:0], total)[:total]
+	binary.LittleEndian.PutUint32(dst[0:4], uint32(elemLen))
+	pos := 4
+	for i := range n {
+		pos += copy(dst[pos:], vals[i])
+	}
+	return dst, true
 }
 
 func tryEncodeBytesConst(dst []byte, vals [][]byte) ([]byte, bool) {
