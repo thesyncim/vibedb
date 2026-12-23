@@ -57,8 +57,9 @@ var (
 	indexTermLeafMagic              = [4]byte{'V', 'J', 'T', 'L'}
 	indexTermLeafCRC                = crc32.MakeTable(crc32.Castagnoli)
 	indexTermLeafNativeLittleEndian = func() bool {
-		value := uint16(1)
-		return *(*byte)(unsafe.Pointer(&value)) == 1
+		var b [2]byte
+		binary.NativeEndian.PutUint16(b[:], 1)
+		return b[0] == 1
 	}()
 
 	// ErrIndexTermLeafCorrupt reports a checksum-valid but structurally or

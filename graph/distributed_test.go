@@ -207,7 +207,7 @@ func TestTraversalFragmentedFrames(t *testing.T) {
 	if err := writeIDs(&buf, scratch, responseHeader, ids); err != nil {
 		t.Fatal(err)
 	}
-	got, err := readIDs(shortRead{&buf}, scratch, responseHeader, nil, 16)
+	got, _, err := readIDs(shortRead{&buf}, scratch, responseHeader, nil, 16, nil)
 	if err != nil || !slices.Equal(got, ids) {
 		t.Fatal(got, err)
 	}
