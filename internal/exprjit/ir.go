@@ -16,7 +16,7 @@ const (
 	MaxGroups = 65536
 	// MorselRows is the chunk size executed per native entry so Go safepoints
 	// and async preemption remain responsive.
-	MorselRows = 4096
+	MorselRows = 16384
 
 	// DefaultCodeCacheBytes bounds total executable pages retained by a CodeCache (4 MiB).
 	DefaultCodeCacheBytes = 4 << 20

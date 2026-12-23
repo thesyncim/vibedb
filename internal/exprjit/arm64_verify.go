@@ -6,8 +6,9 @@ import "fmt"
 // word BEFORE mprotect(PROT_READ|PROT_EXEC). Enforces:
 //   - Only whitelisted pure ALU, branchless select, validated-base load/store,
 //     in-bounds forward branches, and final RET (0xD65F03C0).
-//   - At most ONE backward conditional branch (the loop edge), and the loop
-//     counter X1 must strictly advance via ADD X1, X1, #1 immediately before it.
+//   - At most TWO backward conditional branches (optional 4x unrolled main
+//     loop plus scalar tail loop), each requiring strict loop-counter advance
+//     immediately before the branch.
 //   - Zero writes to Rd >= 16 (protects X16..X28, X29/FP, X30/LR, SP), and X0
 //     (argsPtr) is never written.
 //   - Zero SVC/HVC/SMC/BRK/HLT/BL/BLR/BR/MSR/MRS or unknown opcodes.
@@ -32,12 +33,8 @@ func VerifyARM64Code(words []uint32) error {
 		}
 		return nil
 	}
-	checkRowWrite := func(pc int, rd uint32, isLoopInc bool) error {
-		if rd == a64Row && !isLoopInc {
-			// Allowed once in prologue (MOVZ X1, #0) or at the verified loop increment.
-			if pc <= 4 {
-				return nil
-			}
+	checkRowWrite := func(pc int, rd uint32, isAllowed bool) error {
+		if rd == a64Row && !isAllowed {
 			return fmt.Errorf("%w: pc=%d unexpected write to loop counter X1", ErrVerifyRejected, pc)
 		}
 		return nil
@@ -78,8 +75,22 @@ func VerifyARM64Code(words []uint32) error {
 			if err := checkDst(pc, rd, false); err != nil {
 				return err
 			}
-			isLoopInc := w == 0x91000421 // ADD X1, X1, #1
-			if err := checkRowWrite(pc, rd, isLoopInc); err != nil {
+			isScalarInc := w == 0x91000421    // ADD X1, X1, #1
+			isUnrollInc := w == 0x91001021 && // ADD X1, X1, #4
+				pc+3 < len(words) &&
+				words[pc+1] == 0x91000C23 && // ADD X3, X1, #3
+				words[pc+2] == 0xEB02007F && // CMP X3, X2
+				(words[pc+3]&0xFF00001F) == (0x54000000|a64CondLT)
+			if err := checkRowWrite(pc, rd, isScalarInc || isUnrollInc); err != nil {
+				return err
+			}
+
+		// SUB Xd, Xn, #imm12
+		case (w & 0xFFC00000) == 0xD1000000:
+			if err := checkDst(pc, rd, false); err != nil {
+				return err
+			}
+			if err := checkRowWrite(pc, rd, false); err != nil {
 				return err
 			}
 
@@ -92,9 +103,17 @@ func VerifyARM64Code(words []uint32) error {
 				return fmt.Errorf("%w: pc=%d SUBS imm must target XZR", ErrVerifyRejected, pc)
 			}
 
-		// Pure 64-bit ALU reg-reg: ADD, SUB, AND, BIC, ORR, EOR, MUL
-		case (w&0xFFE0FC00) == 0x8B000000 ||
-			(w&0xFFE0FC00) == 0xCB000000 ||
+		// ADD Xd, Xn, Xm, LSL #imm6 (includes plain ADD Xd, Xn, Xm when imm6 == 0)
+		case (w & 0xFFE00000) == 0x8B000000:
+			if err := checkDst(pc, rd, false); err != nil {
+				return err
+			}
+			if err := checkRowWrite(pc, rd, false); err != nil {
+				return err
+			}
+
+		// Pure 64-bit ALU reg-reg: SUB, AND, BIC, ORR, EOR, MUL
+		case (w&0xFFE0FC00) == 0xCB000000 ||
 			(w&0xFFE0FC00) == 0x8A000000 ||
 			(w&0xFFE0FC00) == 0x8A200000 ||
 			(w&0xFFE0FC00) == 0xAA000000 ||
@@ -111,6 +130,12 @@ func VerifyARM64Code(words []uint32) error {
 		case (w & 0xFFE0FC00) == 0xEB000000:
 			if rd != 31 {
 				return fmt.Errorf("%w: pc=%d SUBS reg must target XZR", ErrVerifyRejected, pc)
+			}
+
+		// CCMP Xn, Xm/#imm5, #nzcv, cond (flags only, never writes a GPR)
+		case (w&0xFFE00C10) == 0xFA400000 || (w&0xFFE00C10) == 0xFA400800:
+			if rn >= 16 && rn != a64XZR {
+				return fmt.Errorf("%w: pc=%d CCMP reads forbidden register X%d", ErrVerifyRejected, pc, rn)
 			}
 
 		// Variable shifts: LSLV, LSRV, ASRV
@@ -144,7 +169,7 @@ func VerifyARM64Code(words []uint32) error {
 				return err
 			}
 
-		// LDR Xt, [Xn, #uimm*8] (only from argsPtr X0 or scratch X3..X5)
+		// LDR Xt, [Xn, #uimm*8] (from argsPtr X0 or hoisted base X3..X15)
 		case (w & 0xFFC00000) == 0xF9400000:
 			if err := checkDst(pc, rd, false); err != nil {
 				return err
@@ -152,12 +177,31 @@ func VerifyARM64Code(words []uint32) error {
 			if err := checkRowWrite(pc, rd, false); err != nil {
 				return err
 			}
-			if rn != a64Args && (rn < a64TmpA || rn > a64TmpC) {
+			if rn != a64Args && (rn < a64TmpA || rn >= 16) {
 				return fmt.Errorf("%w: pc=%d LDR base X%d not permitted", ErrVerifyRejected, pc, rn)
 			}
 			off := ((w >> 10) & 0xFFF) << 3
 			if rn == a64Args && off >= batchArgsSize {
 				return fmt.Errorf("%w: pc=%d LDR args offset %d out of bounds", ErrVerifyRejected, pc, off)
+			}
+
+		// LDP Xt1, Xt2, [Xn, #imm7*8] (signed offset, non-indexing, base X3..X15)
+		case (w & 0xFFC00000) == 0xA9400000:
+			rt2 := (w >> 10) & 31
+			if err := checkDst(pc, rd, false); err != nil {
+				return err
+			}
+			if err := checkDst(pc, rt2, false); err != nil {
+				return err
+			}
+			if err := checkRowWrite(pc, rd, false); err != nil {
+				return err
+			}
+			if err := checkRowWrite(pc, rt2, false); err != nil {
+				return err
+			}
+			if rn < a64TmpA || rn >= 16 {
+				return fmt.Errorf("%w: pc=%d LDP base X%d not permitted", ErrVerifyRejected, pc, rn)
 			}
 
 		// STR Xt, [Xn, #uimm*8] (only to argsPtr output fields or validated spill base X5)
@@ -171,7 +215,7 @@ func VerifyARM64Code(words []uint32) error {
 				return fmt.Errorf("%w: pc=%d STR base X%d forbidden", ErrVerifyRejected, pc, rn)
 			}
 
-		// LDR Xt, [Xn, Xm, LSL #3] (only scratch base X3..X5)
+		// LDR Xt, [Xn, Xm, LSL #3] (hoisted/scratch base X3..X15)
 		case (w & 0xFFE0FC00) == 0xF8607800:
 			if err := checkDst(pc, rd, false); err != nil {
 				return err
@@ -179,14 +223,14 @@ func VerifyARM64Code(words []uint32) error {
 			if err := checkRowWrite(pc, rd, false); err != nil {
 				return err
 			}
-			if rn < a64TmpA || rn > a64TmpC {
+			if rn < a64TmpA || rn >= 16 {
 				return fmt.Errorf("%w: pc=%d indexed LDR base X%d forbidden", ErrVerifyRejected, pc, rn)
 			}
 			_ = rm
 
-		// STR Xt, [Xn, Xm, LSL #3] or STR Wt, [Xn, Xm, LSL #2] (only scratch base X3..X5)
+		// STR Xt, [Xn, Xm, LSL #3] or STR Wt, [Xn, Xm, LSL #2] (hoisted/scratch base X3..X15)
 		case (w&0xFFE0FC00) == 0xF8207800 || (w&0xFFE0FC00) == 0xB8207800:
-			if rn < a64TmpA || rn > a64TmpC {
+			if rn < a64TmpA || rn >= 16 {
 				return fmt.Errorf("%w: pc=%d indexed STR base X%d forbidden", ErrVerifyRejected, pc, rn)
 			}
 
@@ -207,11 +251,12 @@ func VerifyARM64Code(words []uint32) error {
 			}
 			if target <= pc {
 				backBranches++
-				if backBranches > 1 {
-					return fmt.Errorf("%w: pc=%d multiple backward branches forbidden", ErrVerifyRejected, pc)
+				if backBranches > 2 {
+					return fmt.Errorf("%w: pc=%d too many backward branches", ErrVerifyRejected, pc)
 				}
-				// Require strict loop advance: ADD X1, X1, #1; CMP X1, X2; B.LT
-				if pc < 2 || words[pc-2] != 0x91000421 || words[pc-1] != 0xEB02003F || (w&15) != a64CondLT {
+				isScalarLoop := pc >= 2 && words[pc-2] == 0x91000421 && words[pc-1] == 0xEB02003F && (w&15) == a64CondLT
+				isUnrollLoop := pc >= 3 && words[pc-3] == 0x91001021 && words[pc-2] == 0x91000C23 && words[pc-1] == 0xEB02007F && (w&15) == a64CondLT
+				if !isScalarLoop && !isUnrollLoop {
 					return fmt.Errorf("%w: pc=%d unguarded backward branch", ErrVerifyRejected, pc)
 				}
 			}

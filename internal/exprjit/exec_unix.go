@@ -26,13 +26,14 @@ func callJITCode(codePtr, argsPtr uintptr)
 func NativeJITSupported() bool { return true }
 
 type execEntry struct {
-	fp      uint64
-	vp      *VerifiedProgram
-	mem     []byte
-	codePtr uintptr
-	native  bool
-	refs    atomic.Int64
-	lastUse atomic.Uint64
+	fp            uint64
+	vp            *VerifiedProgram
+	mem           []byte
+	codePtr       uintptr
+	codeNoNullPtr uintptr
+	native        bool
+	refs          atomic.Int64
+	lastUse       atomic.Uint64
 }
 
 func (e *execEntry) release() {
@@ -40,6 +41,7 @@ func (e *execEntry) release() {
 		_ = unix.Munmap(e.mem)
 		e.mem = nil
 		e.codePtr = 0
+		e.codeNoNullPtr = 0
 	}
 }
 
@@ -115,10 +117,17 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 	}
 
 	codePtr := cp.entry.codePtr
+	noNullPtr := cp.entry.codeNoNullPtr
+	// Branchless SinkFilterIndices writes outIndices[outCount] before incrementing;
+	// only select it when res.Count + RowCount is guaranteed <= len(OutIndices).
+	allowNoNull := noNullPtr != 0
+	if p.Sink == SinkFilterIndices && int(res.Count)+in.RowCount > len(in.OutIndices) {
+		allowNoNull = false
+	}
 	argsPtr := uintptr(unsafe.Pointer(&args))
 	total := in.RowCount
 
-	// Execute in MorselRows (4,096) chunks so GC safepoints never stall.
+	// Execute in MorselRows (16,384) chunks so GC safepoints never stall.
 	for off := 0; off < total; off += MorselRows {
 		chunk := min(MorselRows, total-off)
 		args.RowCount = uint64(chunk)
@@ -137,7 +146,11 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 		}
 		args.ColHasNull = colHasNull
 
-		callJITCode(codePtr, argsPtr)
+		if allowNoNull && colHasNull == 0 {
+			callJITCode(noNullPtr, argsPtr)
+		} else {
+			callJITCode(codePtr, argsPtr)
+		}
 	}
 
 	res.Count = args.OutCount
@@ -233,13 +246,13 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 	}
 	c.mu.Unlock()
 
-	raw, err := emitAndVerifyHost(vp)
+	raw, noNullRaw, err := emitAndVerifyHost(vp)
 	if err != nil {
 		// Verifier failures are hard security errors, never silently ignored.
 		return nil, err
 	}
 
-	mem, codePtr, err := mapWXExecutable(raw, c.pageSize)
+	mem, codePtr, noNullPtr, err := mapWXExecutablePair(raw, noNullRaw, c.pageSize)
 	if err != nil {
 		// OS runtime denied executable mmap/mprotect: safe interpreter fallback.
 		e := &execEntry{fp: vp.FP, vp: vp, native: false}
@@ -275,11 +288,12 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 	}
 	c.clock++
 	e := &execEntry{
-		fp:      vp.FP,
-		vp:      vp,
-		mem:     mem,
-		codePtr: codePtr,
-		native:  true,
+		fp:            vp.FP,
+		vp:            vp,
+		mem:           mem,
+		codePtr:       codePtr,
+		codeNoNullPtr: noNullPtr,
+		native:        true,
 	}
 	e.refs.Store(1) // cache's own reference
 	e.lastUse.Store(c.clock)
@@ -288,36 +302,56 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 	return newCompiledHandle(e), nil
 }
 
-func emitAndVerifyHost(vp *VerifiedProgram) ([]byte, error) {
+func emitAndVerifyHost(vp *VerifiedProgram) ([]byte, []byte, error) {
 	switch runtime.GOARCH {
 	case "arm64":
 		_, raw, err := EmitARM64(vp)
-		return raw, err
+		if err != nil {
+			return nil, nil, err
+		}
+		_, noNullRaw, err := EmitARM64NoNull(vp)
+		if err != nil {
+			return nil, nil, err
+		}
+		return raw, noNullRaw, nil
 	case "amd64":
-		return EmitAMD64(vp)
+		raw, err := EmitAMD64(vp)
+		return raw, nil, err
 	default:
-		return nil, ErrUnsupported
+		return nil, nil, ErrUnsupported
 	}
 }
 
-func mapWXExecutable(code []byte, pageSize int) ([]byte, uintptr, error) {
+func mapWXExecutablePair(code, noNullCode []byte, pageSize int) ([]byte, uintptr, uintptr, error) {
 	if pageSize <= 0 {
 		pageSize = 4096
 	}
-	allocLen := (len(code) + pageSize - 1) &^ (pageSize - 1)
+	noNullOff := (len(code) + 15) &^ 15
+	total := len(code)
+	if len(noNullCode) > 0 {
+		total = noNullOff + len(noNullCode)
+	}
+	allocLen := (total + pageSize - 1) &^ (pageSize - 1)
 	if allocLen == 0 {
-		return nil, 0, ErrVerifyRejected
+		return nil, 0, 0, ErrVerifyRejected
 	}
 	mem, err := unix.Mmap(-1, 0, allocLen, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	copy(mem, code)
+	if len(noNullCode) > 0 {
+		copy(mem[noNullOff:], noNullCode)
+	}
 	if err := unix.Mprotect(mem, unix.PROT_READ|unix.PROT_EXEC); err != nil {
 		_ = unix.Munmap(mem)
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	ptr := uintptr(unsafe.Pointer(&mem[0]))
-	flushICacheHost(ptr, uintptr(len(code)))
-	return mem, ptr, nil
+	var noNullPtr uintptr
+	if len(noNullCode) > 0 {
+		noNullPtr = ptr + uintptr(noNullOff)
+	}
+	flushICacheHost(ptr, uintptr(total))
+	return mem, ptr, noNullPtr, nil
 }
