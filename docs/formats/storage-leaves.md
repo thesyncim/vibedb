@@ -854,7 +854,7 @@ computing `metaLen == leavesLen + bboxesLen + descsLen`.
 
 ## `HCS1` homomorphic sketch bundle
 
-Authoritative source: [`query/sota_homomorphic_sketches.go`](../../query/sota_homomorphic_sketches.go).
+Authoritative source: [`query/homomorphic_sketches.go`](../../query/homomorphic_sketches.go).
 
 | Offset | Length | Type | Field / constraint |
 | ---: | ---: | --- | --- |

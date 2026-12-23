@@ -26,7 +26,7 @@ A client selects framing during PostgreSQL v3 startup by sending startup
 parameter `_vibedb_wire` (`SOTAWireParam`). Two entry points implement this
 negotiation: [`pgwire.Server`](../../pgwire/session_auth.go) (full
 authentication, TLS, and catalog session setup) and
-[`ServeSOTAWireConn`](../../pgwire/session_sota_wire.go) (standalone batch
+[`ServeSOTAWireConn`](../../pgwire/session_wire.go) (standalone batch
 listener).
 
 ### Accepted values
@@ -102,7 +102,7 @@ Implemented in [`pgwire/session_auth.go`](../../pgwire/session_auth.go)
 
 ### `ServeSOTAWireConn` handshake sequence
 
-Implemented in [`pgwire/session_sota_wire.go`](../../pgwire/session_sota_wire.go):
+Implemented in [`pgwire/session_wire.go`](../../pgwire/session_wire.go):
 
 1. Reads an 8-byte big-endian `(pktLen, code)` header in a loop.
    - Bounds: `8 <= pktLen <= sotaWireMaxStartupBytes` (`65,536` bytes),
@@ -140,7 +140,7 @@ Implemented in [`pgwire/session_sota_wire.go`](../../pgwire/session_sota_wire.go
 
 ## `VBPW`: binary batch pipeline
 
-Implemented in [`pgwire/sota_vbp_wire.go`](../../pgwire/sota_vbp_wire.go).
+Implemented in [`pgwire/vbp_wire.go`](../../pgwire/vbp_wire.go).
 Encodes a batch of `QueryCount` pipelined calls or results in columnar layout,
 with optional connection-scoped ring dictionary and temporal column anchors.
 All multi-byte fixed-width integers are **little-endian**. Variable-length
@@ -281,7 +281,7 @@ Bit-packed arrays write `bw` bits per value LSB-first across
 ## `VZW1`: passthrough tunnel
 
 Implemented in
-[`pgwire/sota_vzw1_edge_tunnel.go`](../../pgwire/sota_vzw1_edge_tunnel.go).
+[`pgwire/vzw1_edge_tunnel.go`](../../pgwire/vzw1_edge_tunnel.go).
 Carries already-encoded column chunks verbatim alongside raw PostgreSQL v3
 control/protocol bytes, bounded by a global and per-connection memory budget.
 All integers are **little-endian**.
@@ -416,9 +416,9 @@ Binary field encodings follow PostgreSQL network byte order. `pgEpochDays` =
 | Topic | Source |
 | --- | --- |
 | Handshake and upgrade (`pgwire.Server`) | [`pgwire/server.go`](../../pgwire/server.go), [`pgwire/session_auth.go`](../../pgwire/session_auth.go), [`pgwire/proto.go`](../../pgwire/proto.go), [`pgwire/pgerror.go`](../../pgwire/pgerror.go) |
-| Standalone negotiation and framing loops | [`pgwire/session_sota_wire.go`](../../pgwire/session_sota_wire.go) |
-| `VBPW` codec and session ring | [`pgwire/sota_vbp_wire.go`](../../pgwire/sota_vbp_wire.go) |
-| `VZW1` tunnel, budget, and edge proxy | [`pgwire/sota_vzw1_edge_tunnel.go`](../../pgwire/sota_vzw1_edge_tunnel.go) |
+| Standalone negotiation and framing loops | [`pgwire/session_wire.go`](../../pgwire/session_wire.go) |
+| `VBPW` codec and session ring | [`pgwire/vbp_wire.go`](../../pgwire/vbp_wire.go) |
+| `VZW1` tunnel, budget, and edge proxy | [`pgwire/vzw1_edge_tunnel.go`](../../pgwire/vzw1_edge_tunnel.go) |
 | Zero-alloc `VectoredRowBatchEncoder` (`DataRow` batching) | [`pgwire/vectored_row_batch.go`](../../pgwire/vectored_row_batch.go) |
 | Unified `VWF1` / stateful `VWS1` remote wire transport | [`shardservice/columnar_wire_transport.go`](../../shardservice/columnar_wire_transport.go), [`pgwire/remote_stream_codec.go`](../../pgwire/remote_stream_codec.go), [`internal/wire/stateful_stream.go`](../../internal/wire/stateful_stream.go) |
 | `PGCOPY` binary codec and typed binders | [`pgwire/copy_binary.go`](../../pgwire/copy_binary.go), [`pgwire/copy.go`](../../pgwire/copy.go), [`pgwire/typed_params.go`](../../pgwire/typed_params.go) |
