@@ -120,6 +120,11 @@ type primaryUnifiedOverlayBucket struct {
 	foldCount    atomic.Uint32
 	foldInline   [4]atomic.Uint64
 	foldOverflow atomic.Pointer[[]uint64]
+	// multiSlot is set when a largeUnindexed bucket exceeds 256 distinct pending
+	// keys in one overlay window. Readers and folds then deduplicate by full key
+	// instead of the 256-entry uint8 slot table. Cleared only on full recycle so
+	// older snapshot readers always observe it.
+	multiSlot atomic.Bool
 }
 
 type primaryUnifiedOverlay struct {
@@ -680,15 +685,29 @@ func (o *primaryUnifiedOverlay) pendingInsertSlotOccupied(
 	return occupied[slot>>6]&(uint64(1)<<uint(slot&63)) != 0
 }
 
-// chooseLargeUnindexedSlot assigns a collision-free overlay-local identity.
-// Large unindexed compact stripes have no persisted uint8 posting geometry;
-// the slot exists only so the bounded overlay can coalesce repeated keys.
+// chooseLargeUnindexedSlot assigns an overlay-local identity for a wide
+// unindexed leaf. Up to 256 distinct keys per bucket receive collision-free
+// uint8 slots on the fast bitmap path; beyond 256 keys the bucket switches to
+// multiSlot (key-deduplicated on fold/scan) so hot largeUnindexed leaves keep
+// absorbing writes across the full overlay window instead of forcing early folds.
 func (o *primaryUnifiedOverlay) chooseLargeUnindexedSlot(
 	bucket storeio.BucketID, hash uint64,
 ) (uint8, bool) {
-	return o.chooseLargeUnindexedSlotWithAdditional(
+	if slot, ok := o.chooseLargeUnindexedSlotWithAdditional(
 		bucket, hash, [4]uint64{},
-	)
+	); ok {
+		return slot, true
+	}
+	if o == nil {
+		return 0, false
+	}
+	bucketSlot, found := o.bucketSlot(bucket)
+	if !found || o.buckets[bucketSlot].head.Load() == 0 ||
+		o.count.Load() >= uint32(len(o.records)) {
+		return 0, false
+	}
+	o.buckets[bucketSlot].multiSlot.Store(true)
+	return uint8(hash), true
 }
 
 // chooseLargeUnindexedSlotWithAdditional is the batch form of the large
