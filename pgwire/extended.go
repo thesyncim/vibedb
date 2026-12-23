@@ -245,7 +245,7 @@ func (s *session) finishExtendedBatch() error {
 
 func (s *session) handleParse() error {
 	m := &s.msg
-	old := s.statements[m.name]
+	old, _ := s.getStmt(m.name)
 	if m.name != "" {
 		// The unnamed statement is replaceable by design; a named one is not,
 		// and silently replacing it would strand any portal built from it on a
@@ -325,7 +325,7 @@ func (s *session) handleParse() error {
 		s.statementBindBytes -= old.bindBytes
 		_ = s.syncConnMem()
 	}
-	s.statements[ownedName] = stmt
+	s.setStmt(ownedName, stmt)
 	stmt.pipelineDeferred = directPipelineEligible(s.sql, stmt)
 	if stmt.pipelineDeferred {
 		stmt.pipelineSpec = analyzeDirectPipelineSpec(stmt.lowered)
@@ -485,7 +485,7 @@ func (s *session) handleBind() error {
 		return asPGError(err)
 	}
 	m := &s.msg
-	stmt, ok := s.statements[m.name]
+	stmt, ok := s.getStmt(m.name)
 	if !ok {
 		return newError(sqlstateInvalidStatementName,
 			fmt.Sprintf("prepared statement %q does not exist", m.name))
@@ -527,8 +527,8 @@ func (s *session) handleBind() error {
 	// new ones. That produced wrong rows rather than an error.
 	var p *portal
 	reused := false
-	if old, ok := s.portals[m.portal]; ok {
-		delete(s.portals, m.portal)
+	if old, ok := s.getPortal(m.portal); ok {
+		s.deletePortal(m.portal)
 		s.portalBytes -= old.retainedBytes
 		old.resetForBind(m.portal, stmt)
 		p = old
@@ -579,7 +579,7 @@ func (s *session) handleBind() error {
 	if p.name != "" {
 		p.name = strings.Clone(p.name)
 	}
-	s.portals[p.name] = p
+	s.setPortal(p.name, p)
 	published = true
 	s.statementBindBytes += bindBytes - stmt.bindBytes
 	stmt.bindBytes = bindBytes
@@ -831,7 +831,7 @@ func checkFormats(what string, codes []int16, items int) error {
 func (s *session) handleDescribe() error {
 	m := &s.msg
 	if m.target == targetStatement {
-		stmt, ok := s.statements[m.name]
+		stmt, ok := s.getStmt(m.name)
 		if !ok {
 			return newError(sqlstateInvalidStatementName,
 				fmt.Sprintf("prepared statement %q does not exist", m.name))
@@ -852,7 +852,7 @@ func (s *session) handleDescribe() error {
 		s.w.parameterDesc(stmt)
 		return s.describeRows(stmt, nil)
 	}
-	p, ok := s.portals[m.portal]
+	p, ok := s.getPortal(m.portal)
 	if !ok {
 		return newError(sqlstateInvalidCursorName,
 			fmt.Sprintf("portal %q does not exist", m.portal))
@@ -882,7 +882,7 @@ func (s *session) handleExecute() error {
 	}
 
 	m := &s.msg
-	p, ok := s.portals[m.portal]
+	p, ok := s.getPortal(m.portal)
 	if !ok {
 		return newError(sqlstateInvalidCursorName,
 			fmt.Sprintf("portal %q does not exist", m.portal))
@@ -976,15 +976,15 @@ func (s *session) beforeExtendedExecute(stmt *prepared) error {
 func (s *session) handleClose() error {
 	m := &s.msg
 	if m.target == targetStatement {
-		if stmt, ok := s.statements[m.name]; ok {
+		if stmt, ok := s.getStmt(m.name); ok {
 			s.closePortalsOf(stmt)
 			stmt.release()
-			delete(s.statements, m.name)
+			s.deleteStmt(m.name)
 			s.statementBytes -= stmt.retainedBytes
 			s.statementBindBytes -= stmt.bindBytes
 		}
-	} else if p, ok := s.portals[m.portal]; ok {
-		delete(s.portals, m.portal)
+	} else if p, ok := s.getPortal(m.portal); ok {
+		s.deletePortal(m.portal)
 		s.portalBytes -= p.retainedBytes
 		s.recyclePortal(p)
 	}
@@ -1003,6 +1003,14 @@ func (s *session) handleClose() error {
 // destroys its plan, and a portal that outlived the plan it was bound to would
 // be a dangling pointer with a wire protocol in front of it.
 func (s *session) closePortalsOf(stmt *prepared) {
+	if p := s.unnamedPortal; p != nil && p.stmt == stmt {
+		s.unnamedPortal = nil
+		s.portalBytes -= p.retainedBytes
+		s.recyclePortal(p)
+	}
+	if len(s.portals) == 0 {
+		return
+	}
 	for name, p := range s.portals {
 		if p.stmt == stmt {
 			delete(s.portals, name)
