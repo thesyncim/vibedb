@@ -1,4 +1,4 @@
-//go:build (arm64 || amd64) && unix && !nojit
+//go:build (arm64 || amd64 || riscv64) && unix && !nojit
 
 package exprjit
 
@@ -316,6 +316,16 @@ func emitAndVerifyHost(vp *VerifiedProgram) ([]byte, []byte, error) {
 		return raw, noNullRaw, nil
 	case "amd64":
 		raw, err := EmitAMD64(vp)
+		if err != nil {
+			return nil, nil, err
+		}
+		noNullRaw, err := EmitAMD64NoNull(vp)
+		if err != nil {
+			return nil, nil, err
+		}
+		return raw, noNullRaw, nil
+	case "riscv64":
+		_, raw, err := EmitRISCV64(vp)
 		return raw, nil, err
 	default:
 		return nil, nil, ErrUnsupported
