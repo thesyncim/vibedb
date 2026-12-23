@@ -392,6 +392,7 @@ type chunkStreamWriter struct {
 	blobBuf        []byte
 	compBuf        []byte
 	lz4Comp        *lz4.Compressor
+	codecScratch   *chunkCodecScratch
 	entries        []ChunkRecipeEntry
 	reusedChunks   uint64
 	newChunks      uint64
@@ -524,7 +525,12 @@ func (w *chunkStreamWriter) flushChunk() error {
 
 	// Encode and atomically persist the new content-addressed chunk blob.
 	if w.compressLZ4 && w.lz4Comp == nil {
-		w.lz4Comp = new(lz4.Compressor)
+		if w.codecScratch == nil {
+			w.codecScratch = acquireChunkCodecScratch()
+		}
+		w.lz4Comp = &w.codecScratch.comp
+		w.compBuf = w.codecScratch.compBuf
+		w.blobBuf = w.codecScratch.encBuf
 	}
 	encoded, _, nextCompBuf, err := encodeChunkBlob(w.blobBuf[:0], raw, chunkHash, w.compressLZ4, w.lz4Comp, w.compBuf)
 	if err != nil {
@@ -1054,6 +1060,12 @@ func (r *BackupRepository) collectChunked(
 					src := sources[idx]
 					var groupRes groupChunkResult
 					err := Retry(workerCtx, opts.IO.Retry, func(_ int) error {
+						sc := acquireChunkCodecScratch()
+						if cap(sc.rawBuf) < chunkBytes {
+							sc.rawBuf = make([]byte, 0, chunkBytes)
+						} else {
+							sc.rawBuf = sc.rawBuf[:0]
+						}
 						csw := &chunkStreamWriter{
 							ctx:           workerCtx,
 							repo:          r,
@@ -1061,10 +1073,20 @@ func (r *BackupRepository) collectChunked(
 							compressLZ4:   opts.CompressLZ4,
 							maxBytes:      maxArtifactBytes,
 							artifactHash:  sha256.New(),
-							buf:           make([]byte, 0, chunkBytes),
+							buf:           sc.rawBuf,
+							blobBuf:       sc.encBuf[:0],
+							compBuf:       sc.compBuf[:0],
+							lz4Comp:       &sc.comp,
+							codecScratch:  sc,
 							createdByOp:   createdByOp,
 							createdByOpMu: &createdByOpMu,
 						}
+						defer func() {
+							sc.rawBuf = csw.buf[:0]
+							sc.encBuf = csw.blobBuf[:0]
+							sc.compBuf = csw.compBuf[:0]
+							releaseChunkCodecScratch(sc)
+						}()
 						dstWriter := ThrottleWriter(workerCtx, csw, limiter)
 						cut, exportErr := src.Exporter.Export(workerCtx, LiveRequest{
 							Operation:    operation,

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -735,11 +736,10 @@ func TestScrubRepositoryDetectsEveryCorruptionAndRangeHole(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Flip LZ4 stream byte AND re-sign trailing SHA-256 to prove LZ4
+		// Flip LZ4 stream byte AND update header CRC32C to prove LZ4
 		// decompression itself catches invalid compressed data.
 		raw[chunkBlobHeaderBytes] ^= 0xFF
-		sum := sha256.Sum256(raw[:len(raw)-chunkBlobTrailerBytes])
-		copy(raw[len(raw)-chunkBlobTrailerBytes:], sum[:])
+		binary.BigEndian.PutUint32(raw[20:24], computeChunkBlobCRC32C(raw))
 		if err := os.WriteFile(cPath, raw, 0o600); err != nil {
 			t.Fatal(err)
 		}

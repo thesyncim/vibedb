@@ -6,13 +6,53 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/pierrec/lz4/v4"
 )
+
+var (
+	chunkCastagnoli = crc32.MakeTable(crc32.Castagnoli)
+	chunkCodecPool  = sync.Pool{
+		New: func() any { return &chunkCodecScratch{} },
+	}
+)
+
+// chunkCodecScratch owns reusable LZ4 compression and chunk I/O buffers pooled
+// across sequential chunk encode/decode operations to avoid steady-state GC churn.
+type chunkCodecScratch struct {
+	comp    lz4.Compressor
+	compBuf []byte
+	encBuf  []byte
+	decBuf  []byte
+	rawBuf  []byte
+}
+
+func acquireChunkCodecScratch() *chunkCodecScratch {
+	return chunkCodecPool.Get().(*chunkCodecScratch)
+}
+
+func releaseChunkCodecScratch(sc *chunkCodecScratch) {
+	if sc == nil {
+		return
+	}
+	sc.compBuf = sc.compBuf[:0]
+	sc.encBuf = sc.encBuf[:0]
+	sc.decBuf = sc.decBuf[:0]
+	sc.rawBuf = sc.rawBuf[:0]
+	chunkCodecPool.Put(sc)
+}
+
+func computeChunkBlobCRC32C(encoded []byte) uint32 {
+	// Header layout: [0:20] metadata, [20:24] crc32c, [24:56] rawSHA256, [56:] payload.
+	c := crc32.Checksum(encoded[0:20], chunkCastagnoli)
+	return crc32.Update(c, chunkCastagnoli, encoded[24:])
+}
 
 func growBytes(dst []byte, n int) []byte {
 	start := len(dst)
@@ -30,10 +70,10 @@ const (
 	// and LZ4 decompression-bomb protection.
 	MaxDedupChunkBytes = 4 << 20
 
-	chunkBlobVersion      = uint8(1)
+	chunkBlobVersion      = uint8(2)
 	chunkBlobFlagLZ4      = uint8(1)
 	chunkBlobHeaderBytes  = 56
-	chunkBlobTrailerBytes = sha256.Size
+	chunkBlobTrailerBytes = 0
 
 	chunkRecipeVersion           = uint16(1)
 	chunkRecipeFlagParentRef     = uint16(1)
@@ -63,6 +103,7 @@ type chunkBlobHeader struct {
 	Flags        uint8
 	RawBytes     uint32
 	PayloadBytes uint32
+	CRC32C       uint32
 	RawSHA256    [sha256.Size]byte
 }
 
@@ -111,10 +152,15 @@ func encodeChunkBlob(
 			} else {
 				nextCompBuf = nextCompBuf[:bound]
 			}
+			var pooled *chunkCodecScratch
 			if comp == nil {
-				comp = new(lz4.Compressor)
+				pooled = acquireChunkCodecScratch()
+				comp = &pooled.comp
 			}
 			n, compErr := comp.CompressBlock(raw, nextCompBuf)
+			if pooled != nil {
+				releaseChunkCodecScratch(pooled)
+			}
 			if compErr == nil && n > 0 && n < len(raw) {
 				payload = nextCompBuf[:n]
 				flags = chunkBlobFlagLZ4
@@ -122,7 +168,7 @@ func encodeChunkBlob(
 			}
 		}
 	}
-	totalLen := chunkBlobHeaderBytes + len(payload) + chunkBlobTrailerBytes
+	totalLen := chunkBlobHeaderBytes + len(payload)
 	if cap(dst) < totalLen {
 		dst = make([]byte, totalLen)
 	} else {
@@ -136,14 +182,13 @@ func encodeChunkBlob(
 	binary.BigEndian.PutUint32(dst[16:20], uint32(len(payload)))
 	clear(dst[20:24])
 	copy(dst[24:56], rawHash[:])
-	copy(dst[chunkBlobHeaderBytes:chunkBlobHeaderBytes+len(payload)], payload)
-	sum := sha256.Sum256(dst[:chunkBlobHeaderBytes+len(payload)])
-	copy(dst[chunkBlobHeaderBytes+len(payload):], sum[:])
+	copy(dst[chunkBlobHeaderBytes:totalLen], payload)
+	binary.BigEndian.PutUint32(dst[20:24], computeChunkBlobCRC32C(dst))
 	return dst, compressed, nextCompBuf, nil
 }
 
 func decodeChunkBlob(encoded []byte, expectedRawHash [sha256.Size]byte, dstBuf []byte) ([]byte, chunkBlobHeader, error) {
-	if len(encoded) < chunkBlobHeaderBytes+chunkBlobTrailerBytes {
+	if len(encoded) < chunkBlobHeaderBytes {
 		return nil, chunkBlobHeader{}, fmt.Errorf("%w: chunk blob truncated (%d bytes)", ErrChunkCorrupt, len(encoded))
 	}
 	if [8]byte(encoded[0:8]) != chunkBlobMagic {
@@ -154,31 +199,29 @@ func decodeChunkBlob(encoded []byte, expectedRawHash [sha256.Size]byte, dstBuf [
 		Flags:        encoded[9],
 		RawBytes:     binary.BigEndian.Uint32(encoded[12:16]),
 		PayloadBytes: binary.BigEndian.Uint32(encoded[16:20]),
+		CRC32C:       binary.BigEndian.Uint32(encoded[20:24]),
 	}
 	copy(hdr.RawSHA256[:], encoded[24:56])
 	if hdr.Version != chunkBlobVersion ||
 		hdr.Flags&^chunkBlobFlagLZ4 != 0 ||
-		encoded[10] != 0 || encoded[11] != 0 ||
-		binary.BigEndian.Uint32(encoded[20:24]) != 0 {
+		encoded[10] != 0 || encoded[11] != 0 {
 		return nil, chunkBlobHeader{}, fmt.Errorf("%w: invalid chunk blob header flags/reserved", ErrChunkCorrupt)
 	}
 	if hdr.RawBytes == 0 || hdr.RawBytes > MaxDedupChunkBytes || hdr.PayloadBytes == 0 {
 		return nil, chunkBlobHeader{}, fmt.Errorf("%w: invalid chunk blob lengths raw=%d payload=%d", ErrChunkCorrupt, hdr.RawBytes, hdr.PayloadBytes)
 	}
-	wantLen := uint64(chunkBlobHeaderBytes) + uint64(hdr.PayloadBytes) + uint64(chunkBlobTrailerBytes)
+	wantLen := uint64(chunkBlobHeaderBytes) + uint64(hdr.PayloadBytes)
 	if uint64(len(encoded)) != wantLen {
 		return nil, chunkBlobHeader{}, fmt.Errorf("%w: chunk blob length mismatch got=%d want=%d", ErrChunkCorrupt, len(encoded), wantLen)
 	}
-	checksumOff := len(encoded) - chunkBlobTrailerBytes
-	gotTrailer := sha256.Sum256(encoded[:checksumOff])
-	if gotTrailer != [sha256.Size]byte(encoded[checksumOff:]) {
-		return nil, chunkBlobHeader{}, fmt.Errorf("%w: chunk blob sha256 checksum mismatch", ErrChunkCorrupt)
+	if computeChunkBlobCRC32C(encoded) != hdr.CRC32C {
+		return nil, chunkBlobHeader{}, fmt.Errorf("%w: chunk blob crc32c checksum mismatch", ErrChunkCorrupt)
 	}
 	if expectedRawHash != ([sha256.Size]byte{}) && hdr.RawSHA256 != expectedRawHash {
 		return nil, chunkBlobHeader{}, fmt.Errorf("%w: chunk header raw sha256 mismatch", ErrChunkCorrupt)
 	}
 
-	payload := encoded[chunkBlobHeaderBytes:checksumOff]
+	payload := encoded[chunkBlobHeaderBytes:]
 	var raw []byte
 	if hdr.CompressedLZ4() {
 		targetLen := int(hdr.RawBytes)
