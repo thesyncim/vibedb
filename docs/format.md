@@ -725,6 +725,21 @@ domain, its last command digest is H(pin command), and it has no holder
 session. These fields explain why a byte comparison with session-based
 acquisition can differ.
 
+## Related binary format specifications
+
+- [Internal storage and index formats](formats/README.md) holds the master
+  magic registry and context disambiguation table.
+- [Storage leaves and sidecar bundle](formats/storage-leaves.md) covers
+  `VPK1`/`VPT2`, `ALP1`, `BWV1`, `VPC2`, `FSST`, `VCC2`/`VCD1`/`VFD1`,
+  `VRS1`/`VRT1`/`TVR1`, `DML1`, `VSB1` (`VZM1`, `TBI1`/`BSI1`, `TDI1`/`VBD1`,
+  `TVC1`, `VCS1`), `VSK1`, and `HCS1`.
+- [WAL and durability formats](formats/wal-and-durability.md) covers the `VJW`
+  codec family (`VJW1` journal batches, `VJW2` standalone WAL frames) and
+  `SMF1` checkpoint manifests.
+- [Index formats](formats/indexes.md) covers `VLI2` PGM learned indexes,
+  `VVR1` Vamana + RaBitQ-ex vector graphs, and `PGB1`/`BP1S` BP128 Block-Max
+  WAND full-text indexes.
+
 ## Source map
 
 - [Store codecs and format fixtures](../internal/storeio/) define the byte layouts.
