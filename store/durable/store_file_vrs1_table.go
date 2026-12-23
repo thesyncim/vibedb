@@ -1,0 +1,791 @@
+package durable
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"hash/fnv"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+
+	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/document"
+)
+
+const (
+	tableVRS1Magic0 = 'T'
+	tableVRS1Magic1 = 'V'
+	tableVRS1Magic2 = 'R'
+	tableVRS1Magic3 = '1'
+	tableVRS1Ver    = 1
+	tableVRS1HdrLen = 76
+	tableVRS1CRCLen = 4
+)
+
+var (
+	// ErrTableVRS1Corrupt is returned when a persisted TVR1 block fails framing,
+	// CRC32C, schema hash, trailing-byte, or inner VRS1 validation.
+	ErrTableVRS1Corrupt = errors.New("vibedb: corrupt table VRS1 stripe")
+	// ErrTableVRS1Schema is returned when a TVR1 block does not match the caller's
+	// compiled TypedTupleSchema.
+	ErrTableVRS1Schema = errors.New("vibedb: table VRS1 schema mismatch")
+	tableVRS1CRC32C    = crc32.MakeTable(crc32.Castagnoli)
+)
+
+// TableVRS1Index is a snapshot-pinned, zero-JSON, zero-unsafe, Castagnoli
+// CRC32C-verified VRS1 columnar stripe backed by storeio.CompactVRT1Stripe.
+//
+// When pkCol >= 0 and the table rows are strictly ascending by that int64 column,
+// LookupInt64Key performs O(log N) binary search over pkVals with zero extra
+// key bytes on disk and zero warm allocations.
+type TableVRS1Index struct {
+	Identity   SnapshotIdentity
+	RowCount   int
+	SchemaHash uint64
+	PKCol      int // -1 when no strictly-ascending int64 PK is available
+	schema     *TypedTupleSchema
+	rawStripe  []byte
+	stripe     storeio.CompactVRT1Stripe
+	pkVals     []int64 // in-memory projected PK column for O(log N) binary search (0 B on disk)
+}
+
+func computeTypedSchemaHash(schema *TypedTupleSchema) uint64 {
+	h := fnv.New64a()
+	var buf [8]byte
+	binary.LittleEndian.PutUint32(buf[:4], uint32(len(schema.cols)))
+	_, _ = h.Write(buf[:4])
+	for i, c := range schema.cols {
+		buf[0] = byte(c.kind)
+		_, _ = h.Write(buf[:1])
+		binary.LittleEndian.PutUint32(buf[:4], uint32(len(schema.names[i])))
+		_, _ = h.Write(buf[:4])
+		_, _ = h.Write([]byte(schema.names[i]))
+	}
+	return h.Sum64()
+}
+
+// MatchesSnapshot reports whether idx was built from the exact immutable cut s.
+func (idx *TableVRS1Index) MatchesSnapshot(s *Snapshot) bool {
+	if idx == nil || s == nil || s.collection == nil || s.state == nil {
+		return false
+	}
+	return idx.Identity == snapshotIdentityOf(s)
+}
+
+// MatchesTableState reports whether idx matches c's currently published visible state.
+func (idx *TableVRS1Index) MatchesTableState(c *Table) bool {
+	if idx == nil || c == nil || c.primaryUnifiedOverlay.hasPending() {
+		return false
+	}
+	st := c.visibleState.Load()
+	if st == nil {
+		return false
+	}
+	if idx.Identity.StoreID != c.storeID ||
+		idx.Identity.Generation != st.root.Generation ||
+		idx.Identity.PrimaryRoot != st.root.PrimaryRoot ||
+		idx.Identity.FileEnd != st.fileEnd {
+		return false
+	}
+	return c.observeLogicalView(true).generation == idx.Identity.Generation
+}
+
+// AttachVRS1 installs idx atomically on c. Readers validate SnapshotIdentity
+// wait-free, so any subsequent write invalidates idx automatically with zero locks.
+func (c *Table) AttachVRS1(idx *TableVRS1Index) {
+	if c == nil {
+		return
+	}
+	c.attachedVRS1.Store(idx)
+}
+
+// AttachedVRS1ForSnapshot returns c's attached TableVRS1Index if it matches s exactly.
+func (c *Table) AttachedVRS1ForSnapshot(s *Snapshot) *TableVRS1Index {
+	if c == nil || s == nil {
+		return nil
+	}
+	idx := c.attachedVRS1.Load()
+	if idx == nil || !idx.MatchesSnapshot(s) {
+		return nil
+	}
+	return idx
+}
+
+// AttachedVRS1Live returns c's attached TableVRS1Index if it matches c's current
+// published visible state (wait-free, zero locks, zero allocations).
+func (c *Table) AttachedVRS1Live() *TableVRS1Index {
+	if c == nil {
+		return nil
+	}
+	idx := c.attachedVRS1.Load()
+	if idx == nil || !idx.MatchesTableState(c) {
+		return nil
+	}
+	return idx
+}
+
+// Schema returns the compiled TypedTupleSchema backing idx.
+func (idx *TableVRS1Index) Schema() *TypedTupleSchema {
+	if idx == nil {
+		return nil
+	}
+	return idx.schema
+}
+
+// Stripe returns the underlying validated CompactVRT1Stripe view.
+func (idx *TableVRS1Index) Stripe() storeio.CompactVRT1Stripe {
+	if idx == nil {
+		return storeio.CompactVRT1Stripe{}
+	}
+	return idx.stripe
+}
+
+// Bytes returns the compressed VRS1 stripe byte length (excluding in-memory pkVals).
+func (idx *TableVRS1Index) Bytes() int {
+	if idx == nil {
+		return 0
+	}
+	return len(idx.rawStripe)
+}
+
+// WireBytes returns the full CRC32C-framed TVR1 persisted byte length.
+func (idx *TableVRS1Index) WireBytes() int {
+	if idx == nil {
+		return 0
+	}
+	return tableVRS1HdrLen + len(idx.rawStripe) + tableVRS1CRCLen
+}
+
+// LookupInt64Key performs O(log N) binary search over the table's strictly ascending
+// int64 primary key column with zero allocations and zero JSON parsing.
+func (idx *TableVRS1Index) LookupInt64Key(target int64) (int, bool, error) {
+	if idx == nil || idx.PKCol < 0 || len(idx.pkVals) != idx.RowCount {
+		return -1, false, ErrTableVRS1Schema
+	}
+	vals := idx.pkVals
+	pos := sort.Search(len(vals), func(i int) bool { return vals[i] >= target })
+	if pos < len(vals) && vals[pos] == target {
+		return pos, true, nil
+	}
+	return -1, false, nil
+}
+
+// LookupInt64Range returns the half-open row range [lo, hi) with minPK <= pk <= maxPK.
+func (idx *TableVRS1Index) LookupInt64Range(minPK, maxPK int64) (int, int, error) {
+	if idx == nil || idx.PKCol < 0 || len(idx.pkVals) != idx.RowCount {
+		return 0, 0, ErrTableVRS1Schema
+	}
+	if maxPK < minPK {
+		return 0, 0, nil
+	}
+	vals := idx.pkVals
+	lo := sort.Search(len(vals), func(i int) bool { return vals[i] >= minPK })
+	hi := sort.Search(len(vals), func(i int) bool { return vals[i] > maxPK })
+	return lo, hi, nil
+}
+
+// ReadRowInt64 reads one int64/timestamp cell directly from the VRS1 stripe.
+func (idx *TableVRS1Index) ReadRowInt64(col, row int) (int64, bool, error) {
+	if idx == nil {
+		return 0, false, ErrTableVRS1Schema
+	}
+	if col == idx.PKCol && row >= 0 && row < len(idx.pkVals) {
+		return idx.pkVals[row], false, nil
+	}
+	return idx.stripe.ReadRowInt64(col, row)
+}
+
+// ReadRowText reads one text cell into dst directly from the VRS1 stripe.
+func (idx *TableVRS1Index) ReadRowText(dst []byte, col, row int, scratch *storeio.VRT1StripeScratch) ([]byte, bool, error) {
+	if idx == nil {
+		return dst, false, ErrTableVRS1Schema
+	}
+	return idx.stripe.ReadRowText(dst, col, row, scratch)
+}
+
+// ProjectInt64ColumnInto decodes one int64/timestamp column directly from VRS1.
+func (idx *TableVRS1Index) ProjectInt64ColumnInto(dst []int64, nullsDst []byte, col int) ([]int64, []byte, error) {
+	if idx == nil {
+		return nil, nil, ErrTableVRS1Schema
+	}
+	return idx.stripe.ProjectInt64ColumnInto(dst, nullsDst, col)
+}
+
+// ProjectFloat64ColumnInto decodes one float64 column directly from VRS1.
+func (idx *TableVRS1Index) ProjectFloat64ColumnInto(dst []float64, nullsDst []byte, col int, scratch *storeio.VRT1StripeScratch) ([]float64, []byte, error) {
+	if idx == nil {
+		return nil, nil, ErrTableVRS1Schema
+	}
+	return idx.stripe.ProjectFloat64ColumnInto(dst, nullsDst, col, scratch)
+}
+
+// ProjectBoolColumnInto decodes one bool column directly from VRS1.
+func (idx *TableVRS1Index) ProjectBoolColumnInto(dst []bool, nullsDst []byte, col int) ([]bool, []byte, error) {
+	if idx == nil {
+		return nil, nil, ErrTableVRS1Schema
+	}
+	return idx.stripe.ProjectBoolColumnInto(dst, nullsDst, col)
+}
+
+// ProjectUUIDColumnInto decodes one UUID column directly from VRS1.
+func (idx *TableVRS1Index) ProjectUUIDColumnInto(dst [][16]byte, nullsDst []byte, col int) ([][16]byte, []byte, error) {
+	if idx == nil {
+		return nil, nil, ErrTableVRS1Schema
+	}
+	return idx.stripe.ProjectUUIDColumnInto(dst, nullsDst, col)
+}
+
+// ProjectTextColumnInto decodes one text column directly from VRS1.
+func (idx *TableVRS1Index) ProjectTextColumnInto(dstBytes []byte, dstSpans [][]byte, nullsDst []byte, col int, scratch *storeio.VRT1StripeScratch) ([]byte, [][]byte, []byte, error) {
+	if idx == nil {
+		return nil, nil, nil, ErrTableVRS1Schema
+	}
+	return idx.stripe.ProjectTextColumnInto(dstBytes, dstSpans, nullsDst, col, scratch)
+}
+
+func finalizeTableVRS1Index(id SnapshotIdentity, schema *TypedTupleSchema, pkCol int, rawStripe []byte) (*TableVRS1Index, error) {
+	stripe, err := OpenTypedTupleStripe(rawStripe, schema)
+	if err != nil {
+		return nil, err
+	}
+	rowCount := stripe.RowCount()
+	effectivePK := -1
+	var pkVals []int64
+	if pkCol >= 0 && pkCol < len(schema.cols) {
+		k := schema.cols[pkCol].kind
+		if (k == TypedColInt64 || k == TypedColTimestamp) && rowCount > 0 {
+			vals, nulls, pErr := stripe.ProjectInt64ColumnInto(make([]int64, rowCount), make([]byte, (rowCount+7)/8), pkCol)
+			if pErr == nil && len(vals) == rowCount {
+				ok := true
+				for r := range rowCount {
+					if len(nulls) != 0 && (nulls[r>>3]&(1<<(uint(r)&7))) != 0 {
+						ok = false
+						break
+					}
+					if r > 0 && vals[r] <= vals[r-1] {
+						ok = false
+						break
+					}
+				}
+				if ok {
+					effectivePK = pkCol
+					pkVals = vals
+				}
+			}
+		} else if (k == TypedColInt64 || k == TypedColTimestamp) && rowCount == 0 {
+			effectivePK = pkCol
+		}
+	}
+	return &TableVRS1Index{
+		Identity:   id,
+		RowCount:   rowCount,
+		SchemaHash: computeTypedSchemaHash(schema),
+		PKCol:      effectivePK,
+		schema:     schema,
+		rawStripe:  rawStripe,
+		stripe:     stripe,
+		pkVals:     pkVals,
+	}, nil
+}
+
+// BuildTableVRS1FromTuples builds a snapshot-pinned TableVRS1Index directly from
+// canonical VRT1 tuples with zero JSON encoding or parsing.
+func BuildTableVRS1FromTuples(
+	id SnapshotIdentity,
+	schema *TypedTupleSchema,
+	pkCol int,
+	tuples [][]byte,
+	scratch *TypedTupleStripeScratch,
+) (*TableVRS1Index, error) {
+	if schema == nil || schema.stripe == nil {
+		return nil, ErrTableVRS1Schema
+	}
+	raw, err := EncodeTypedTuplesToStripeInto(nil, schema, tuples, scratch)
+	if err != nil {
+		return nil, err
+	}
+	return finalizeTableVRS1Index(id, schema, pkCol, raw)
+}
+
+// BuildTableVRS1FromSnapshot builds a snapshot-pinned TableVRS1Index from s.
+// Columnar VCSB tables transpose straight from columnbatch.Batch with zero JSON;
+// VCS1 document tables parse top-level fields with stack-backed vibejson index.
+func BuildTableVRS1FromSnapshot(
+	s *Snapshot,
+	schema *TypedTupleSchema,
+	pkCol int,
+) (*TableVRS1Index, error) {
+	if s == nil || s.collection == nil || s.state == nil {
+		return nil, ErrClosed
+	}
+	if schema == nil || schema.stripe == nil {
+		return nil, ErrTableVRS1Schema
+	}
+	estRows := int(s.Len())
+	if estRows < 0 {
+		estRows = 0
+	}
+	ncols := len(schema.cols)
+	nulls := make([][]bool, ncols)
+	ints := make([][]int64, ncols)
+	floats := make([][]float64, ncols)
+	bools := make([][]bool, ncols)
+	texts := make([][][]byte, ncols)
+	var textArena []byte
+	type textSpan struct {
+		col, row, off, n int
+	}
+	var textSpans []textSpan
+	for i, c := range schema.cols {
+		nulls[i] = make([]bool, 0, estRows)
+		switch c.kind {
+		case TypedColInt64, TypedColTimestamp:
+			ints[i] = make([]int64, 0, estRows)
+		case TypedColFloat64:
+			floats[i] = make([]float64, 0, estRows)
+		case TypedColBool:
+			bools[i] = make([]bool, 0, estRows)
+		case TypedColText:
+			texts[i] = make([][]byte, 0, estRows)
+		default:
+			return nil, fmt.Errorf("%w: snapshot build does not support kind %d", ErrTableVRS1Schema, c.kind)
+		}
+	}
+
+	rowCount := 0
+	if s.collection.isColumnar() {
+		batch := columnbatch.GetBatch()
+		defer columnbatch.PutBatch(batch)
+		colIdx := make([]int, ncols)
+		for i, name := range schema.names {
+			found := -1
+			for bi, spec := range s.collection.options.ColumnarCols {
+				if spec.Name == name {
+					found = bi
+					break
+				}
+			}
+			if found < 0 {
+				return nil, fmt.Errorf("%w: columnar column %q missing", ErrTableVRS1Schema, name)
+			}
+			colIdx[i] = found
+		}
+		err := s.ScanColumnarInto(colIdx, batch, func(b *columnbatch.Batch) error {
+			for r := range b.Rows {
+				for i, c := range schema.cols {
+					bc := &b.Cols[i]
+					if bc.IsNull(r) {
+						nulls[i] = append(nulls[i], true)
+						switch c.kind {
+						case TypedColInt64, TypedColTimestamp:
+							ints[i] = append(ints[i], 0)
+						case TypedColFloat64:
+							floats[i] = append(floats[i], 0)
+						case TypedColBool:
+							bools[i] = append(bools[i], false)
+						case TypedColText:
+							texts[i] = append(texts[i], nil)
+						}
+						continue
+					}
+					nulls[i] = append(nulls[i], false)
+					switch c.kind {
+					case TypedColInt64, TypedColTimestamp:
+						if bc.Type != columnbatch.TypeInt64 {
+							return ErrTableVRS1Schema
+						}
+						ints[i] = append(ints[i], bc.I64[r])
+					case TypedColFloat64:
+						switch bc.Type {
+						case columnbatch.TypeFloat64:
+							floats[i] = append(floats[i], bc.F64[r])
+						case columnbatch.TypeInt64:
+							floats[i] = append(floats[i], float64(bc.I64[r]))
+						default:
+							return ErrTableVRS1Schema
+						}
+					case TypedColBool:
+						if bc.Type != columnbatch.TypeBool {
+							return ErrTableVRS1Schema
+						}
+						bools[i] = append(bools[i], bc.Bool(r))
+					case TypedColText:
+						if bc.Type != columnbatch.TypeBytes {
+							return ErrTableVRS1Schema
+						}
+						raw := bc.Bytes(r)
+						off := len(textArena)
+						textArena = append(textArena, raw...)
+						textSpans = append(textSpans, textSpan{col: i, row: rowCount, off: off, n: len(raw)})
+						texts[i] = append(texts[i], nil)
+					}
+				}
+				rowCount++
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var entries [32]vibejson.IndexEntry
+		var unescBuf []byte
+		err := s.RangeRaw(func(_, doc []byte) error {
+			idx, err := vibejson.BuildIndex(doc, entries[:])
+			var root vibejson.Node
+			if errors.Is(err, document.ErrIndexFull) {
+				parsed, parseErr := vibejson.ParseOptions(doc, vibejson.Options{ZeroCopy: true})
+				if parseErr != nil {
+					return parseErr
+				}
+				root = parsed.Node()
+			} else if err != nil {
+				return err
+			} else {
+				root = idx.Root()
+			}
+			for i, c := range schema.cols {
+				node, ok := root.Get(schema.names[i])
+				if !ok || node.Kind() == document.Null {
+					nulls[i] = append(nulls[i], true)
+					switch c.kind {
+					case TypedColInt64, TypedColTimestamp:
+						ints[i] = append(ints[i], 0)
+					case TypedColFloat64:
+						floats[i] = append(floats[i], 0)
+					case TypedColBool:
+						bools[i] = append(bools[i], false)
+					case TypedColText:
+						texts[i] = append(texts[i], nil)
+					}
+					continue
+				}
+				switch c.kind {
+				case TypedColInt64, TypedColTimestamp:
+					if node.Kind() != document.Number {
+						return ErrTableVRS1Schema
+					}
+					v, ok := node.Int64()
+					if !ok {
+						return ErrTableVRS1Schema
+					}
+					nulls[i] = append(nulls[i], false)
+					ints[i] = append(ints[i], v)
+				case TypedColFloat64:
+					if node.Kind() != document.Number {
+						return ErrTableVRS1Schema
+					}
+					f, ok := node.Float64()
+					if !ok {
+						return ErrTableVRS1Schema
+					}
+					nulls[i] = append(nulls[i], false)
+					floats[i] = append(floats[i], f)
+				case TypedColBool:
+					if node.Kind() != document.Bool {
+						return ErrTableVRS1Schema
+					}
+					b, ok := node.Bool()
+					if !ok {
+						return ErrTableVRS1Schema
+					}
+					nulls[i] = append(nulls[i], false)
+					bools[i] = append(bools[i], b)
+				case TypedColText:
+					if node.Kind() != document.String {
+						return ErrTableVRS1Schema
+					}
+					var raw []byte
+					if cleanRaw, clean := node.StringBytes(); clean {
+						raw = cleanRaw
+					} else {
+						var ok bool
+						unescBuf, ok = node.AppendText(unescBuf[:0])
+						if !ok {
+							return ErrTableVRS1Schema
+						}
+						raw = unescBuf
+					}
+					off := len(textArena)
+					textArena = append(textArena, raw...)
+					textSpans = append(textSpans, textSpan{col: i, row: rowCount, off: off, n: len(raw)})
+					nulls[i] = append(nulls[i], false)
+					texts[i] = append(texts[i], nil)
+				}
+			}
+			rowCount++
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Materialize borrowed text spans after textArena stops growing.
+	for _, sp := range textSpans {
+		texts[sp.col][sp.row] = textArena[sp.off : sp.off+sp.n]
+	}
+
+	// Pack per-column NULL bitmaps and VRT1ColumnInputs.
+	inputs := make([]storeio.VRT1ColumnInput, ncols)
+	nb := (rowCount + 7) / 8
+	for i, c := range schema.cols {
+		var bm []byte
+		anyNull := false
+		for r, isNull := range nulls[i] {
+			if isNull {
+				if bm == nil {
+					bm = make([]byte, nb)
+				}
+				bm[r>>3] |= 1 << (uint(r) & 7)
+				anyNull = true
+			}
+		}
+		if !anyNull {
+			bm = nil
+		}
+		switch c.kind {
+		case TypedColInt64, TypedColTimestamp:
+			inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColumnKind(c.kind), Nulls: bm, Ints: ints[i]}
+		case TypedColFloat64:
+			inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColFloat64, Nulls: bm, Floats: floats[i]}
+		case TypedColBool:
+			inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColBool, Nulls: bm, Bools: bools[i]}
+		case TypedColText:
+			inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColText, Nulls: bm, Texts: texts[i]}
+		}
+	}
+
+	var sc storeio.VRT1StripeScratch
+	rawStripe, err := storeio.EncodeCompactVRT1StripeInto(nil, schema.stripe, rowCount, inputs, &sc)
+	if err != nil {
+		return nil, err
+	}
+	return finalizeTableVRS1Index(snapshotIdentityOf(s), schema, pkCol, rawStripe)
+}
+
+// AppendTableVRS1Into serializes idx as a CRC32C-framed, fail-closed TVR1 block.
+func AppendTableVRS1Into(dst []byte, idx *TableVRS1Index) []byte {
+	if idx == nil {
+		return dst
+	}
+	total := tableVRS1HdrLen + len(idx.rawStripe) + tableVRS1CRCLen
+	start := len(dst)
+	if need := start + total; need > cap(dst) {
+		grown := make([]byte, start, need)
+		copy(grown, dst)
+		dst = grown
+	}
+	dst = dst[:start+total]
+	buf := dst[start : start+total]
+	buf[0] = tableVRS1Magic0
+	buf[1] = tableVRS1Magic1
+	buf[2] = tableVRS1Magic2
+	buf[3] = tableVRS1Magic3
+	buf[4] = tableVRS1Ver
+	buf[5] = 0
+	binary.LittleEndian.PutUint16(buf[6:8], uint16(len(idx.schema.cols)))
+	copy(buf[8:24], idx.Identity.StoreID[:])
+	binary.LittleEndian.PutUint64(buf[24:32], idx.Identity.Generation)
+	binary.LittleEndian.PutUint64(buf[32:40], idx.Identity.PrimaryRoot.Offset)
+	binary.LittleEndian.PutUint32(buf[40:44], idx.Identity.PrimaryRoot.Length)
+	binary.LittleEndian.PutUint32(buf[44:48], 0)
+	binary.LittleEndian.PutUint64(buf[48:56], idx.Identity.FileEnd)
+	binary.LittleEndian.PutUint64(buf[56:64], uint64(idx.RowCount))
+	binary.LittleEndian.PutUint64(buf[64:72], idx.SchemaHash)
+	binary.LittleEndian.PutUint32(buf[72:76], uint32(len(idx.rawStripe)))
+	copy(buf[tableVRS1HdrLen:], idx.rawStripe)
+	crc := crc32.Checksum(buf[:tableVRS1HdrLen+len(idx.rawStripe)], tableVRS1CRC32C)
+	binary.LittleEndian.PutUint32(buf[tableVRS1HdrLen+len(idx.rawStripe):], crc)
+	return dst
+}
+
+// DecodeTableVRS1Into validates framing, CRC32C, schema hash, trailing bytes,
+// and inner VRS1 stripe before populating out. Fail-closed on any corruption.
+func DecodeTableVRS1Into(src []byte, schema *TypedTupleSchema, pkCol int, out *TableVRS1Index) error {
+	if schema == nil || schema.stripe == nil || out == nil {
+		return ErrTableVRS1Schema
+	}
+	if len(src) < tableVRS1HdrLen+tableVRS1CRCLen {
+		return fmt.Errorf("%w: truncated header (%d)", ErrTableVRS1Corrupt, len(src))
+	}
+	if src[0] != tableVRS1Magic0 || src[1] != tableVRS1Magic1 ||
+		src[2] != tableVRS1Magic2 || src[3] != tableVRS1Magic3 {
+		return fmt.Errorf("%w: bad magic", ErrTableVRS1Corrupt)
+	}
+	if src[4] != tableVRS1Ver {
+		return fmt.Errorf("%w: unsupported version %d", ErrTableVRS1Corrupt, src[4])
+	}
+	if src[5] != 0 || binary.LittleEndian.Uint32(src[44:48]) != 0 {
+		return fmt.Errorf("%w: non-zero reserved flags", ErrTableVRS1Corrupt)
+	}
+	wantCRC := binary.LittleEndian.Uint32(src[len(src)-tableVRS1CRCLen:])
+	gotCRC := crc32.Checksum(src[:len(src)-tableVRS1CRCLen], tableVRS1CRC32C)
+	if gotCRC != wantCRC {
+		return fmt.Errorf("%w: CRC32C mismatch", ErrTableVRS1Corrupt)
+	}
+	colCount := int(binary.LittleEndian.Uint16(src[6:8]))
+	if colCount != len(schema.cols) {
+		return fmt.Errorf("%w: column count mismatch (%d != %d)", ErrTableVRS1Schema, colCount, len(schema.cols))
+	}
+	gotHash := binary.LittleEndian.Uint64(src[64:72])
+	if gotHash != computeTypedSchemaHash(schema) {
+		return fmt.Errorf("%w: schema hash mismatch", ErrTableVRS1Schema)
+	}
+	stripeLen := int(binary.LittleEndian.Uint32(src[72:76]))
+	if stripeLen < 0 || tableVRS1HdrLen+stripeLen+tableVRS1CRCLen != len(src) {
+		return fmt.Errorf("%w: stripe length mismatch (%d)", ErrTableVRS1Corrupt, stripeLen)
+	}
+	var id SnapshotIdentity
+	copy(id.StoreID[:], src[8:24])
+	id.Generation = binary.LittleEndian.Uint64(src[24:32])
+	id.PrimaryRoot.Offset = binary.LittleEndian.Uint64(src[32:40])
+	id.PrimaryRoot.Length = binary.LittleEndian.Uint32(src[40:44])
+	id.FileEnd = binary.LittleEndian.Uint64(src[48:56])
+	hdrRows := binary.LittleEndian.Uint64(src[56:64])
+
+	rawStripe := bytes.Clone(src[tableVRS1HdrLen : tableVRS1HdrLen+stripeLen])
+	decoded, err := finalizeTableVRS1Index(id, schema, pkCol, rawStripe)
+	if err != nil {
+		return err
+	}
+	if uint64(decoded.RowCount) != hdrRows {
+		return fmt.Errorf("%w: row count mismatch (%d != %d)", ErrTableVRS1Corrupt, decoded.RowCount, hdrRows)
+	}
+	*out = *decoded
+	return nil
+}
+
+// SaveTableVRS1File atomically persists idx to path (write temp + fsync + rename).
+func SaveTableVRS1File(path string, idx *TableVRS1Index) error {
+	if idx == nil {
+		return ErrTableVRS1Schema
+	}
+	wire := AppendTableVRS1Into(nil, idx)
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".vrs1-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(wire); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+// LoadTableVRS1File reads and fail-closed validates a persisted TVR1 sidecar file.
+func LoadTableVRS1File(path string, schema *TypedTupleSchema, pkCol int) (*TableVRS1Index, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var idx TableVRS1Index
+	if err := DecodeTableVRS1Into(data, schema, pkCol, &idx); err != nil {
+		return nil, err
+	}
+	return &idx, nil
+}
+
+// FormatRowJSONInto encodes row from idx into dst as compact JSON.
+// Used when upper layers require raw JSON representation.
+func (idx *TableVRS1Index) FormatRowJSONInto(dst []byte, row int, scratch *storeio.VRT1StripeScratch) ([]byte, error) {
+	if idx == nil || row < 0 || row >= idx.RowCount {
+		return dst, ErrTableVRS1Corrupt
+	}
+	var txtBuf [64]byte
+	dst = append(dst, '{')
+	for ci, c := range idx.schema.cols {
+		if ci > 0 {
+			dst = append(dst, ',')
+		}
+		dst = append(dst, '"')
+		dst = append(dst, idx.schema.names[ci]...)
+		dst = append(dst, '"', ':')
+		switch c.kind {
+		case TypedColInt64, TypedColTimestamp:
+			v, isNull, err := idx.ReadRowInt64(ci, row)
+			if err != nil {
+				return dst, err
+			}
+			if isNull {
+				dst = append(dst, "null"...)
+			} else {
+				dst = strconv.AppendInt(dst, v, 10)
+			}
+		case TypedColFloat64:
+			vals, nulls, err := idx.stripe.ProjectFloat64ColumnInto(nil, nil, ci, scratch)
+			if err != nil {
+				return dst, err
+			}
+			if len(nulls) != 0 && (nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
+				dst = append(dst, "null"...)
+			} else if math.IsNaN(vals[row]) || math.IsInf(vals[row], 0) {
+				dst = append(dst, "null"...)
+			} else {
+				dst = strconv.AppendFloat(dst, vals[row], 'g', -1, 64)
+			}
+		case TypedColBool:
+			vals, nulls, err := idx.stripe.ProjectBoolColumnInto(nil, nil, ci)
+			if err != nil {
+				return dst, err
+			}
+			if len(nulls) != 0 && (nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
+				dst = append(dst, "null"...)
+			} else if vals[row] {
+				dst = append(dst, "true"...)
+			} else {
+				dst = append(dst, "false"...)
+			}
+		case TypedColText:
+			raw, isNull, err := idx.stripe.ReadRowText(txtBuf[:0], ci, row, scratch)
+			if err != nil {
+				return dst, err
+			}
+			if isNull {
+				dst = append(dst, "null"...)
+			} else {
+				dst = append(dst, '"')
+				for _, b := range raw {
+					if b == '"' || b == '\\' {
+						dst = append(dst, '\\', b)
+					} else if b < 0x20 {
+						const hex = "0123456789abcdef"
+						dst = append(dst, '\\', 'u', '0', '0', hex[b>>4], hex[b&0xf])
+					} else {
+						dst = append(dst, b)
+					}
+				}
+				dst = append(dst, '"')
+			}
+		default:
+			return dst, ErrTableVRS1Schema
+		}
+	}
+	return append(dst, '}'), nil
+}

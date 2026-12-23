@@ -48,6 +48,7 @@ type stmt struct {
 	pointCandidate     bool
 	pointProjSc        *durable.PointFieldScratch
 	pointProjVals      [8]durable.PointFieldValue
+	vrs1Cache          *stmtVRS1Cache
 	primaryRange       *primaryRangeProgram
 	primaryPoint       bool
 	serialPointSafe    bool
@@ -442,6 +443,9 @@ func (s *stmt) QueryContext(
 	}
 	if scope != nil {
 		defer func() { err = scope.finish(err) }()
+	}
+	if r, ok, err := s.tryExecVRS1Query(ctx, args); ok {
+		return r, err
 	}
 	return s.queryRows(ctx, args)
 }
