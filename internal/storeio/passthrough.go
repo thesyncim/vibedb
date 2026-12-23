@@ -500,3 +500,152 @@ func bytesEqual(a, b []byte) bool {
 	}
 	return true
 }
+
+// UUIDBytes returns row's raw 16-byte UUID directly without ASCII formatting.
+func (r *RawStreamView) UUIDBytes(row int) ([16]byte, bool) {
+	var out [16]byte
+	if r == nil || r.kind != RawStreamStructural || r.st.kind != StructuralUUID || row < 0 || row >= r.rows {
+		return out, false
+	}
+	copy(out[:], r.st.uuidData[row*16:row*16+16])
+	return out, true
+}
+
+// IPv4Bytes returns row's raw 4-byte IPv4 address directly without ASCII formatting.
+func (r *RawStreamView) IPv4Bytes(row int) ([4]byte, bool) {
+	var out [4]byte
+	if r == nil || r.kind != RawStreamStructural || r.st.kind != StructuralIP || r.st.ipSize != 4 || row < 0 || row >= r.rows {
+		return out, false
+	}
+	copy(out[:], r.st.ipData[row*4:row*4+4])
+	return out, true
+}
+
+// DecodeTimestampMicros batch-unpacks a StructuralTimestamp column into PG-epoch
+// microseconds (floor(nanos/1000) - pgEpochMicros) without ASCII parsing.
+func (r *RawStreamView) DecodeTimestampMicros(dst []int64, pgEpochMicros int64) ([]int64, bool, bool) {
+	if r == nil || r.kind != RawStreamStructural || r.st.kind != StructuralTimestamp {
+		return dst[:0], false, false
+	}
+	st := &r.st
+	n := st.rows
+	if cap(dst) < n {
+		dst = make([]int64, n)
+	} else {
+		dst = dst[:n]
+	}
+	base := st.tsBase
+	scale := st.tsScale
+	w := st.tsWidth
+	data := st.tsData
+	for i := range n {
+		nanos := base + int64(unpackBitsAt(data, i, w))*scale
+		us := nanos / 1000
+		if nanos < 0 && nanos%1000 != 0 {
+			us--
+		}
+		dst[i] = us - pgEpochMicros
+	}
+	suf := st.tsSuffix
+	isUTC := len(suf) == 1 && suf[0] == 'Z' ||
+		(len(suf) == 6 && suf[0] == '+' && suf[1] == '0' && suf[2] == '0' && suf[3] == ':' && suf[4] == '0' && suf[5] == '0')
+	return dst, isUTC, true
+}
+
+// DecodeALPMantissas unpacks an exception-free StructuralALP decimal column
+// directly into dst using SIMD UnpackFORInt64 (or delta prefix-sum), returning
+// the fixed decimal scale and ok=true when every row fits cleanly in int64.
+func (r *RawStreamView) DecodeALPMantissas(dst []int64) (scale uint8, ok bool, out []int64) {
+	if r == nil || r.kind != RawStreamStructural || r.st.kind != StructuralALP {
+		return 0, false, dst[:0]
+	}
+	v := &r.st.alp
+	if v.excCount != 0 || (v.mode != ALPModeDecimalFOR && v.mode != ALPModeDecimalDelta) || v.scale > 18 {
+		return 0, false, dst[:0]
+	}
+	n := v.rows
+	if cap(dst) < n {
+		dst = make([]int64, n)
+	} else {
+		dst = dst[:n]
+	}
+	if n == 0 {
+		return v.scale, true, dst
+	}
+	if v.mode == ALPModeDecimalFOR {
+		columnbatch.UnpackFORInt64(dst, v.packed, v.base, int(v.width))
+		return v.scale, true, dst
+	}
+	dst[0] = v.base
+	if n > 1 {
+		columnbatch.UnpackFORInt64(dst[1:], v.packed, v.dBase, int(v.width))
+		prev := dst[0]
+		for i := 1; i < n; i++ {
+			prev += dst[i]
+			dst[i] = prev
+		}
+	}
+	return v.scale, true, dst
+}
+
+// DecodeFSSTAll sequentially decodes every row of a StructuralFSST column into
+// dst and writes cumulative end offsets into ends (O(rows), avoiding per-row
+// rawOffsetIndex block rescans).
+func (r *RawStreamView) DecodeFSSTAll(dst []byte, ends []uint32) ([]byte, []uint32, bool) {
+	if r == nil || r.kind != RawStreamStructural || r.st.kind != StructuralFSST {
+		return dst[:0], ends[:0], false
+	}
+	st := &r.st
+	n := st.rows
+	if cap(ends) < n {
+		ends = make([]uint32, n)
+	} else {
+		ends = ends[:n]
+	}
+	dst = dst[:0]
+	idx := st.fsst.offsets
+	raw := st.fsst.data
+	if n == 0 {
+		return dst, ends, true
+	}
+	// Pre-grow generously for typical FSST expansion (~3x).
+	if cap(dst) < len(raw)*3+64 {
+		dst = make([]byte, 0, len(raw)*3+64)
+	}
+	off := 0
+	switch idx.lenWidth {
+	case 1:
+		for i := range n {
+			if i%structuralOffsetBlockRows == 0 {
+				off = int(binary.LittleEndian.Uint32(idx.bases[(i/structuralOffsetBlockRows)*4:]))
+			}
+			l := int(idx.lens[i])
+			dst = st.fsst.decode(dst, raw[off:off+l])
+			ends[i] = uint32(len(dst))
+			off += l
+		}
+	case 2:
+		for i := range n {
+			if i%structuralOffsetBlockRows == 0 {
+				off = int(binary.LittleEndian.Uint32(idx.bases[(i/structuralOffsetBlockRows)*4:]))
+			}
+			l := int(binary.LittleEndian.Uint16(idx.lens[i*2:]))
+			dst = st.fsst.decode(dst, raw[off:off+l])
+			ends[i] = uint32(len(dst))
+			off += l
+		}
+	case 4:
+		for i := range n {
+			if i%structuralOffsetBlockRows == 0 {
+				off = int(binary.LittleEndian.Uint32(idx.bases[(i/structuralOffsetBlockRows)*4:]))
+			}
+			l := int(binary.LittleEndian.Uint32(idx.lens[i*4:]))
+			dst = st.fsst.decode(dst, raw[off:off+l])
+			ends[i] = uint32(len(dst))
+			off += l
+		}
+	default:
+		return dst[:0], ends[:0], false
+	}
+	return dst, ends, true
+}
