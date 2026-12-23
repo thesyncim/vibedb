@@ -10,10 +10,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
+	"weak"
 
 	"github.com/thesyncim/vibedb/internal/filterterm"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -46,6 +49,7 @@ type statementRelationJoin struct {
 	swissSlots     []int32
 	swissGroupMask uint64
 	buildIntOnly   bool
+	pinnedBuild    *PinnedDimTable
 	matched        []uint32
 	keepPairs      bool // the stage leaves its result as pairs, see joinedPairs
 	pairLeft       []int32
@@ -271,16 +275,20 @@ type relationJoinOperand struct {
 	offset     int
 	columns    int
 
-	query   *Query
-	cursor  Statement
-	stmt    *Statement
-	lateral *statementLateral
-	fn      *statementTableFunction
-	cte     *statementCTEReference
-	exec    Exec
-	spool   relationSpool
-	active  int64
-	bound   *relationSpool
+	query    *Query
+	cursor   Statement
+	stmt     *Statement
+	lateral  *statementLateral
+	fn       *statementTableFunction
+	cte      *statementCTEReference
+	exec     Exec
+	spool    relationSpool
+	active   int64
+	bound    *relationSpool
+	dimChunk *store.Chunk
+	dimGen   uint64
+	dimLen   int
+	dimValid bool
 }
 
 type relationJoinSource struct {
@@ -304,11 +312,13 @@ type relationJoinPreparedPath struct {
 }
 
 type relationJoinPath struct {
-	source int
-	column int
-	root   bool
-	spec   string
-	suffix vibejson.CompiledPointer
+	source      int
+	column      int
+	root        bool
+	singleKeyOK bool
+	singleKey   string
+	spec        string
+	suffix      vibejson.CompiledPointer
 }
 
 type relationJoinKey struct {
@@ -730,6 +740,125 @@ func (j *statementRelationJoin) resolve(source int, name, relation string) (int,
 	return found, nil
 }
 
+var (
+	relationJoinDimCache     = NewPinnedDimJoinCache(DefaultPinnedDimCacheMaxEntries)
+	relationJoinDimIDReg     dimTableIDRegistry
+	relationJoinDimKeySpecMu sync.RWMutex
+	relationJoinDimKeySpecs  = make(map[dimSpecStamp]string)
+)
+
+const dimTableIDMaxEntries = 256
+
+type dimSpecStamp struct {
+	tableID uint64
+	keyMask uint64
+}
+
+type dimTableIDEntry struct {
+	ptr     uintptr
+	weakPtr weak.Pointer[store.Chunk]
+	tableID uint64
+}
+
+type dimTableIDDir struct {
+	entries []dimTableIDEntry
+}
+
+type dimTableIDRegistry struct {
+	dir    atomic.Pointer[dimTableIDDir]
+	mu     sync.Mutex
+	nextID uint64
+}
+
+func (r *dimTableIDRegistry) lookup(chunk *store.Chunk) uint64 {
+	if chunk == nil {
+		return 0
+	}
+	ptr := uintptr(unsafe.Pointer(chunk))
+	d := r.dir.Load()
+	if d != nil {
+		for i := range d.entries {
+			e := &d.entries[i]
+			if e.ptr == ptr && e.weakPtr.Value() == chunk {
+				return e.tableID
+			}
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d = r.dir.Load()
+	var kept []dimTableIDEntry
+	if d != nil {
+		for i := range d.entries {
+			e := d.entries[i]
+			if v := e.weakPtr.Value(); v != nil {
+				if v == chunk {
+					return e.tableID
+				}
+				kept = append(kept, e)
+			}
+		}
+	}
+	if len(kept) >= dimTableIDMaxEntries {
+		kept = kept[len(kept)-dimTableIDMaxEntries+1:]
+	}
+	r.nextID++
+	id := r.nextID
+	kept = append(kept, dimTableIDEntry{
+		ptr:     ptr,
+		weakPtr: weak.Make(chunk),
+		tableID: id,
+	})
+	r.dir.Store(&dimTableIDDir{entries: kept})
+	return id
+}
+
+func hashDimKeySpec(spec string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := 0; i < len(spec); i++ {
+		h ^= uint64(spec[i])
+		h *= prime64
+	}
+	return h
+}
+
+func registerDimKeySpec(tableID, keyMask uint64, spec string) bool {
+	stamp := dimSpecStamp{tableID: tableID, keyMask: keyMask}
+	relationJoinDimKeySpecMu.RLock()
+	if existing, ok := relationJoinDimKeySpecs[stamp]; ok {
+		relationJoinDimKeySpecMu.RUnlock()
+		return existing == spec
+	}
+	relationJoinDimKeySpecMu.RUnlock()
+	relationJoinDimKeySpecMu.Lock()
+	defer relationJoinDimKeySpecMu.Unlock()
+	if existing, ok := relationJoinDimKeySpecs[stamp]; ok {
+		return existing == spec
+	}
+	if len(relationJoinDimKeySpecs) >= DefaultPinnedDimCacheMaxEntries*4 {
+		clear(relationJoinDimKeySpecs)
+	}
+	relationJoinDimKeySpecs[stamp] = spec
+	return true
+}
+
+func (j *statementRelationJoin) findDimBuildOperand(buildSpool *relationSpool) *relationJoinOperand {
+	if buildSpool == nil {
+		return nil
+	}
+	for i := range j.operands {
+		op := &j.operands[i]
+		if op.dimValid && &op.spool == buildSpool {
+			return op
+		}
+	}
+	return nil
+}
+
 func (j *statementRelationJoin) preparePath(path *sqlast.PathExpr) (relationJoinPath, error) {
 	if path == nil {
 		return relationJoinPath{}, fmt.Errorf("query: nil generalized join path")
@@ -776,6 +905,10 @@ func (j *statementRelationJoin) preparePath(path *sqlast.PathExpr) (relationJoin
 	}
 	prepared.root = len(segments) == 0
 	if !prepared.root {
+		if len(segments) == 1 && !segments[0].IsIndex && flatJSONKeyEligible(segments[0].Key) {
+			prepared.singleKey = segments[0].Key
+			prepared.singleKeyOK = true
+		}
 		var buf [64]byte
 		data := appendRelationJoinPointer(buf[:0], segments)
 		prepared.spec = string(data)
@@ -919,6 +1052,10 @@ func (j *statementRelationJoin) materializeOperand(
 ) error {
 	op := &j.operands[index]
 	op.bound = nil
+	op.dimChunk = nil
+	op.dimGen = 0
+	op.dimLen = 0
+	op.dimValid = false
 	op.spool.reset()
 	op.active = 0
 	if err := cancellationError(parent.Options.Cancel); err != nil {
@@ -962,6 +1099,21 @@ func (j *statementRelationJoin) materializeOperand(
 		nestedSource, err := src.subquerySource(owner.Table(), op.ref.Name)
 		if err != nil {
 			return err
+		}
+		if nestedSource.kind == sourceDatabase {
+			if snap, ok := nestedSource.catalog.Table(op.ref.Name); ok && snap.Len() > 0 {
+				var chunk0 *store.Chunk
+				snap.EachChunk(func(_ uint32, c *store.Chunk) bool {
+					chunk0 = c
+					return false
+				})
+				if chunk0 != nil {
+					op.dimChunk = chunk0
+					op.dimGen = snap.Generation()
+					op.dimLen = snap.Len()
+					op.dimValid = true
+				}
+			}
 		}
 		op.exec.Options = parent.Options
 		op.exec.Options.ResultRows = -1
@@ -1200,6 +1352,7 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 	}
 	j.acquireScratch()
 	j.buildIntOnly = false
+	j.pinnedBuild = nil
 	matchedBytes := int64(0)
 	if stage.ref.Join == sqlast.JoinFull {
 		matchedBytes = saturatedProduct(int64(right.rows), int64(unsafe.Sizeof(uint32(0))))
@@ -1252,6 +1405,42 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 				buildPath = stage.keys[0].left
 				buildSpool = left
 			}
+			var dimCacheKey PinnedDimCacheKey
+			var dimCacheable bool
+			if buildOp := j.findDimBuildOperand(buildSpool); buildOp != nil && buildOp.dimLen == buildRows && buildPath.spec != "" {
+				tableID := relationJoinDimIDReg.lookup(buildOp.dimChunk)
+				if tableID != 0 {
+					keyMask := hashDimKeySpec(buildPath.spec)
+					if registerDimKeySpec(tableID, keyMask, buildPath.spec) {
+						dimCacheKey = PinnedDimCacheKey{
+							TableID:    tableID,
+							VisibleGen: buildOp.dimGen,
+							KeyColMask: keyMask,
+						}
+						dimCacheable = true
+						if cached := relationJoinDimCache.Lookup(dimCacheKey); cached != nil && cached.AllInt64() && cached.Len() <= buildRows {
+							j.pinnedBuild = cached
+							j.buildIntOnly = true
+							if cached.Len() > 0 {
+								j.keyKinds[0] |= uint8(1) << kindNumber
+							}
+							if stage.ref.Join == sqlast.JoinFull {
+								if cap(j.matched) < right.rows {
+									j.matched = make([]uint32, right.rows)
+								} else {
+									j.matched = j.matched[:right.rows]
+								}
+								j.epoch++
+								if j.epoch == 0 {
+									clear(j.matched)
+									j.epoch = 1
+								}
+							}
+							return base, cancellationError(cancel)
+						}
+					}
+				}
+			}
 			j.buildI64 = resize(j.buildI64, buildRows)
 			allInt := true
 			bailAt := 0
@@ -1267,6 +1456,26 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 					if err := cancellationCheckpoint(cancel, row); err != nil {
 						return 0, err
 					}
+				}
+				if !useRoot && buildPath.singleKeyOK {
+					k, isNull, fastOK, fb, err := relationJoinPathInt64Fast(buildSpool, row, buildPath, &j.rightText)
+					if err != nil {
+						return 0, err
+					}
+					if fastOK {
+						j.keyKinds[0] |= uint8(1) << kindNumber
+						j.buildI64[row] = k
+						j.next[row] = 0
+						continue
+					}
+					if isNull {
+						j.next[row] = relationJoinEmpty
+						continue
+					}
+					allInt = false
+					bailAt = row
+					_ = fb
+					break
 				}
 				var val scalar
 				if useRoot {
@@ -1308,6 +1517,24 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 				break
 			}
 			if allInt {
+				if dimCacheable {
+					nonNullKeys := make([]int64, 0, buildRows)
+					nonNullRows := make([]uint64, 0, buildRows)
+					for row := 0; row < buildRows; row++ {
+						if j.next[row] == relationJoinEmpty {
+							continue
+						}
+						nonNullKeys = append(nonNullKeys, j.buildI64[row])
+						nonNullRows = append(nonNullRows, uint64(row))
+					}
+					if cached, _, cacheErr := relationJoinDimCache.GetOrBuildInt64(dimCacheKey, nonNullKeys, nonNullRows); cacheErr == nil && cached != nil {
+						j.pinnedBuild = cached
+						j.buildIntOnly = true
+						builtFastInt = true
+					}
+				}
+			}
+			if allInt && !builtFastInt {
 				groups := swissGroupCountForCapHint(buildRows)
 				slotCount := groups * swissGroupWidth
 				j.swissGroupMask = uint64(groups - 1)
@@ -1740,6 +1967,210 @@ func validateRelationJoinKeyDomains(
 	return nil
 }
 
+func flatJSONKeyEligible(key string) bool {
+	for i := 0; i < len(key); i++ {
+		b := key[i]
+		if b < 0x20 || b == '"' || b == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func skipFlatJSONWS(raw []byte, i int) int {
+	for i < len(raw) {
+		b := raw[i]
+		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+			break
+		}
+		i++
+	}
+	return i
+}
+
+// findFlatObjectKeyLastWins scans a trusted top-level JSON object for key
+// without allocating or constructing a vibejson trustedSeeker. It enforces
+// exact last-wins duplicate-key semantics and returns ok=false on nested
+// containers, escaped keys, or unexpected syntax so callers fall back to
+// CompiledPointer.GetRawTrusted.
+func findFlatObjectKeyLastWins(raw []byte, key string) (resolved []byte, found bool, ok bool) {
+	n := len(raw)
+	i := skipFlatJSONWS(raw, 0)
+	if i >= n || raw[i] != '{' {
+		return nil, false, false
+	}
+	i = skipFlatJSONWS(raw, i+1)
+	if i < n && raw[i] == '}' {
+		return nil, false, true
+	}
+	for {
+		if i >= n || raw[i] != '"' {
+			return nil, false, false
+		}
+		kStart := i + 1
+		i = kStart
+		for i < n {
+			b := raw[i]
+			if b == '"' {
+				break
+			}
+			if b == '\\' {
+				return nil, false, false
+			}
+			i++
+		}
+		if i >= n {
+			return nil, false, false
+		}
+		kEnd := i
+		match := kEnd-kStart == len(key) && string(raw[kStart:kEnd]) == key
+		i = skipFlatJSONWS(raw, i+1)
+		if i >= n || raw[i] != ':' {
+			return nil, false, false
+		}
+		i = skipFlatJSONWS(raw, i+1)
+		if i >= n {
+			return nil, false, false
+		}
+		vStart := i
+		switch raw[i] {
+		case '{', '[':
+			return nil, false, false
+		case '"':
+			i++
+			for i < n {
+				b := raw[i]
+				if b == '\\' {
+					i += 2
+					continue
+				}
+				if b == '"' {
+					break
+				}
+				i++
+			}
+			if i >= n {
+				return nil, false, false
+			}
+			i++
+		default:
+			for i < n {
+				b := raw[i]
+				if b == ',' || b == '}' || b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+					break
+				}
+				if b == '{' || b == '[' || b == ']' || b == '"' {
+					return nil, false, false
+				}
+				i++
+			}
+		}
+		if match {
+			resolved = raw[vStart:i]
+			found = true
+		}
+		i = skipFlatJSONWS(raw, i)
+		if i >= n {
+			return nil, false, false
+		}
+		if raw[i] == ',' {
+			i = skipFlatJSONWS(raw, i+1)
+			continue
+		}
+		if raw[i] == '}' {
+			return resolved, found, true
+		}
+		return nil, false, false
+	}
+}
+
+func parseFastJSONInt64(raw []byte) (int64, bool) {
+	n := len(raw)
+	if n == 0 || n > 19 {
+		return 0, false
+	}
+	i := 0
+	neg := false
+	if raw[0] == '-' {
+		neg = true
+		i = 1
+		if i >= n || raw[i] == '0' {
+			return 0, false
+		}
+	} else if n > 1 && raw[0] == '0' {
+		return 0, false
+	}
+	if n-i > 18 {
+		return 0, false
+	}
+	var v int64
+	for ; i < n; i++ {
+		d := raw[i] - '0'
+		if d > 9 {
+			return 0, false
+		}
+		v = v*10 + int64(d)
+	}
+	if neg {
+		return -v, true
+	}
+	return v, true
+}
+
+func relationJoinPathInt64Fast(
+	spool *relationSpool,
+	row int,
+	path relationJoinPath,
+	text *[]byte,
+) (key int64, isNull bool, ok bool, fallback scalar, err error) {
+	if spool == nil || path.column < 0 || path.column >= len(spool.columns) ||
+		row < 0 || row >= spool.rows {
+		return 0, true, false, scalar{kind: kindNull}, nil
+	}
+	root := spool.scalarAt(path.column, row)
+	raw := root.raw
+	if len(raw) == 0 {
+		return 0, true, false, scalar{kind: kindNull}, nil
+	}
+	resolved, found, flatOK := findFlatObjectKeyLastWins(raw, path.singleKey)
+	if flatOK {
+		if !found {
+			return 0, true, false, scalar{kind: kindNull}, nil
+		}
+		if iv, intOK := parseFastJSONInt64(resolved); intOK {
+			return iv, false, true, scalar{}, nil
+		}
+		if len(resolved) == 4 && string(resolved) == "null" {
+			return 0, true, false, scalar{kind: kindNull}, nil
+		}
+		*text = (*text)[:0]
+		s := classifyRawInto(vibejson.RawValue{Src: resolved}, text)
+		if s.kind == kindNull {
+			return 0, true, false, s, nil
+		}
+		if s.kind == kindNumber && s.isInt {
+			return s.ival, false, true, scalar{}, nil
+		}
+		return 0, false, false, s, nil
+	}
+	*text = (*text)[:0]
+	rawResolved, found, err := path.suffix.GetRawTrusted(raw)
+	if err != nil {
+		return 0, false, false, scalar{}, err
+	}
+	if !found {
+		return 0, true, false, scalar{kind: kindNull}, nil
+	}
+	s := classifyRawInto(rawResolved, text)
+	if s.kind == kindNull {
+		return 0, true, false, s, nil
+	}
+	if s.kind == kindNumber && s.isInt {
+		return s.ival, false, true, scalar{}, nil
+	}
+	return 0, false, false, s, nil
+}
+
 func relationJoinPathScalar(
 	spool *relationSpool,
 	row int,
@@ -1757,6 +2188,14 @@ func relationJoinPathScalar(
 	raw := root.raw
 	if len(raw) == 0 {
 		return scalar{kind: kindNull}, nil
+	}
+	if path.singleKeyOK {
+		if resolved, found, ok := findFlatObjectKeyLastWins(raw, path.singleKey); ok {
+			if !found {
+				return scalar{kind: kindNull}, nil
+			}
+			return classifyRawInto(vibejson.RawValue{Src: resolved}, text), nil
+		}
 	}
 	resolved, ok, err := path.suffix.GetRawTrusted(raw)
 	if err != nil {
@@ -2040,22 +2479,27 @@ func (j *statementRelationJoin) walkStage(
 				probeOwner = right.colOwner(probePath.column)
 			}
 			nextChain := j.next
+			pb := j.pinnedBuild
 			for rrow := 0; rrow < right.rows; rrow++ {
 				if cancel != nil {
 					if err := cancellationCheckpoint(cancel, rrow); err != nil {
 						return pairs, err
 					}
 				}
+				var probeKey int64
+				keyOK := false
+				isNull := false
 				var val scalar
 				if useRoot {
 					c := probeCol[rrow]
 					if c.flags&spoolFlagExternal == 0 {
 						switch c.kind() {
 						case kindNull:
-							val = scalar{kind: kindNull}
+							isNull = true
 						case kindNumber:
 							if c.isInt() {
-								val = scalar{kind: kindNumber, isInt: true, ival: c.ival}
+								probeKey = c.ival
+								keyOK = true
 							} else {
 								val = probeOwner.scalarOf(c)
 							}
@@ -2065,6 +2509,12 @@ func (j *statementRelationJoin) walkStage(
 					} else {
 						val = probeOwner.scalarOf(c)
 					}
+				} else if probePath.singleKeyOK {
+					var err error
+					probeKey, isNull, keyOK, val, err = relationJoinPathInt64Fast(right, rrow, probePath, &j.rightText)
+					if err != nil {
+						return pairs, err
+					}
 				} else {
 					j.rightText = j.rightText[:0]
 					var err error
@@ -2072,15 +2522,16 @@ func (j *statementRelationJoin) walkStage(
 					if err != nil {
 						return pairs, err
 					}
-				}
-				found := false
-				if val.kind != kindNull {
-					var probeKey int64
-					keyOK := false
-					if val.kind == kindNumber && val.isInt {
+					if val.kind == kindNull {
+						isNull = true
+					} else if val.kind == kindNumber && val.isInt {
 						probeKey = val.ival
 						keyOK = true
-					} else {
+					}
+				}
+				found := false
+				if !isNull {
+					if !keyOK {
 						if err := validateRelationJoinKeyDomains(
 							stage.keyPositions[0], stage.keyReversed[0],
 							j.keyKinds[0], val, true,
@@ -2089,7 +2540,30 @@ func (j *statementRelationJoin) walkStage(
 						}
 						probeKey, keyOK = scalarExactInt64(val)
 					}
-					if keyOK {
+					if keyOK && pb != nil {
+						h := hashExactJoinInt64(pb.seed, probeKey)
+						if !pb.bloomOn || joinBloomTestBlock(&pb.bloom.blocks[uint32(h>>32)&pb.bloom.mask], uint32(h)) {
+							for idx := pb.buckets[uint32(h)&pb.mask]; idx != joinBuildEmpty; idx = pb.next[idx] {
+								if pb.intKeys[idx] != probeKey {
+									continue
+								}
+								lrow := int(pb.rows[idx])
+								if hasResidual {
+									ok, err := evalResidual(lrow, rrow)
+									if err != nil {
+										return pairs, err
+									}
+									if !ok {
+										continue
+									}
+								}
+								found = true
+								if err := emit(lrow, rrow); err != nil {
+									return pairs, err
+								}
+							}
+						}
+					} else if keyOK {
 						h := swissHashInt64(probeKey, j.intSeed)
 						h2 := byte(h & 0x7f)
 						head := int32(relationJoinEmpty)
@@ -2218,6 +2692,7 @@ func (j *statementRelationJoin) walkStage(
 			probeOwner = left.colOwner(probePath.column)
 		}
 		nextChain := j.next
+		pb := j.pinnedBuild
 		isFull := stage.ref.Join == sqlast.JoinFull
 		emitUnmatchedLeft := stage.ref.Join == sqlast.JoinLeft || isFull
 		for lrow := 0; lrow < left.rows; lrow++ {
@@ -2226,16 +2701,20 @@ func (j *statementRelationJoin) walkStage(
 					return pairs, err
 				}
 			}
+			var probeKey int64
+			keyOK := false
+			isNull := false
 			var val scalar
 			if useRoot {
 				c := probeCol[lrow]
 				if c.flags&spoolFlagExternal == 0 {
 					switch c.kind() {
 					case kindNull:
-						val = scalar{kind: kindNull}
+						isNull = true
 					case kindNumber:
 						if c.isInt() {
-							val = scalar{kind: kindNumber, isInt: true, ival: c.ival}
+							probeKey = c.ival
+							keyOK = true
 						} else {
 							val = probeOwner.scalarOf(c)
 						}
@@ -2245,6 +2724,12 @@ func (j *statementRelationJoin) walkStage(
 				} else {
 					val = probeOwner.scalarOf(c)
 				}
+			} else if probePath.singleKeyOK {
+				var err error
+				probeKey, isNull, keyOK, val, err = relationJoinPathInt64Fast(left, lrow, probePath, &j.leftText)
+				if err != nil {
+					return pairs, err
+				}
 			} else {
 				j.leftText = j.leftText[:0]
 				var err error
@@ -2252,15 +2737,16 @@ func (j *statementRelationJoin) walkStage(
 				if err != nil {
 					return pairs, err
 				}
-			}
-			found := false
-			if val.kind != kindNull {
-				var probeKey int64
-				keyOK := false
-				if val.kind == kindNumber && val.isInt {
+				if val.kind == kindNull {
+					isNull = true
+				} else if val.kind == kindNumber && val.isInt {
 					probeKey = val.ival
 					keyOK = true
-				} else {
+				}
+			}
+			found := false
+			if !isNull {
+				if !keyOK {
 					if err := validateRelationJoinKeyDomains(
 						stage.keyPositions[0], stage.keyReversed[0],
 						j.keyKinds[0], val, false,
@@ -2269,7 +2755,33 @@ func (j *statementRelationJoin) walkStage(
 					}
 					probeKey, keyOK = scalarExactInt64(val)
 				}
-				if keyOK {
+				if keyOK && pb != nil {
+					h := hashExactJoinInt64(pb.seed, probeKey)
+					if !pb.bloomOn || joinBloomTestBlock(&pb.bloom.blocks[uint32(h>>32)&pb.bloom.mask], uint32(h)) {
+						for idx := pb.buckets[uint32(h)&pb.mask]; idx != joinBuildEmpty; idx = pb.next[idx] {
+							if pb.intKeys[idx] != probeKey {
+								continue
+							}
+							rrow := int(pb.rows[idx])
+							if hasResidual {
+								ok, err := evalResidual(lrow, rrow)
+								if err != nil {
+									return pairs, err
+								}
+								if !ok {
+									continue
+								}
+							}
+							found = true
+							if isFull {
+								j.matched[rrow] = j.epoch
+							}
+							if err := emit(lrow, rrow); err != nil {
+								return pairs, err
+							}
+						}
+					}
+				} else if keyOK {
 					h := swissHashInt64(probeKey, j.intSeed)
 					h2 := byte(h & 0x7f)
 					head := int32(relationJoinEmpty)
@@ -2939,6 +3451,7 @@ func (j *statementRelationJoin) resetTransientBuffers() {
 	j.swissGroupMask = 0
 	j.acquireScratch()
 	j.buildIntOnly = false
+	j.pinnedBuild = nil
 	if int64(cap(j.matched))*uint32Bytes > maxRetainedOperatorSlabBytes {
 		j.matched = nil
 		j.epoch = 0
@@ -2978,6 +3491,10 @@ func (j *statementRelationJoin) releaseExecution(frame *statementFrame) {
 		frame.intermediate.release(op.active)
 		op.active = 0
 		op.bound = nil
+		op.dimChunk = nil
+		op.dimGen = 0
+		op.dimLen = 0
+		op.dimValid = false
 	}
 	for i := range j.spools {
 		j.spools[i].reset()
@@ -3009,6 +3526,10 @@ func (j *statementRelationJoin) discardExecution() {
 		op.spool.reset()
 		op.active = 0
 		op.bound = nil
+		op.dimChunk = nil
+		op.dimGen = 0
+		op.dimLen = 0
+		op.dimValid = false
 	}
 	for i := range j.spools {
 		j.spools[i].reset()
