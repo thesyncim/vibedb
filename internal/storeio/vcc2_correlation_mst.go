@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"encoding/binary"
 	"errors"
-	"hash/crc32"
 	"math"
 	"math/bits"
 	"slices"
@@ -20,27 +19,28 @@ const (
 	vcc2HeaderLen   = 24
 	vcc2DirEntryLen = 20
 	vcc2TrailerLen  = 4
-	vcc2MaxCols     = 64
 	vcc2MaxRows     = 1 << 24
 	vcc2SampleRows  = 256
-
-	vcc2EncIntConst      uint8 = 0
-	vcc2EncIntFOR        uint8 = 1
-	vcc2EncIntAffine     uint8 = 2
-	vcc2EncStrRaw        uint8 = 10
-	vcc2EncStrDict       uint8 = 11
-	vcc2EncStrFDFromDict uint8 = 12
 )
 
 var (
-	vcc2CRCTable = crc32.MakeTable(crc32.Castagnoli)
-
 	// ErrVCC2Corrupt is returned on any magic, version, bounds, CRC32C, or inner encoding error.
 	ErrVCC2Corrupt = errors.New("storeio: corrupt VCC2 correlation frame")
 	// ErrVCC2Cycle is returned when a directory contains a parent-link cycle.
 	ErrVCC2Cycle = errors.New("storeio: cycle detected in VCC2 MST directory")
 	// ErrVCC2InvalidInput is returned on empty/mismatched encoder input.
 	ErrVCC2InvalidInput = errors.New("storeio: invalid VCC2 encode input")
+)
+
+// Canonical aliases unifying VCC2 MST types with the single VCC engine namespace.
+type (
+	VCCColKind       = VCC2ColKind
+	VCCColumnInput   = VCC2ColumnInput
+	VCCEdgeDesc      = VCC2EdgeDesc
+	VCCPlan          = VCC2Plan
+	VCCEncodeScratch = VCC2EncodeScratch
+	VCCDecodeScratch = VCC2DecodeScratch
+	VCCView          = VCC2View
 )
 
 // VCC2ColKind identifies the physical type of one column inside a VCC2 frame.
@@ -84,9 +84,9 @@ type VCC2EncodeScratch struct {
 	dictHash  []uint32
 	dictOff   []uint32
 	dictBuf   []byte
-	colCodes  [vcc2MaxCols][]uint16
-	colDictN  [vcc2MaxCols]int
-	colIsDict [vcc2MaxCols]bool
+	colCodes  [VCCMaxCols][]uint16
+	colDictN  [VCCMaxCols]int
+	colIsDict [VCCMaxCols]bool
 	resTmp    []uint64
 	excRows   []uint32
 	excVals   []int64
@@ -102,9 +102,9 @@ type VCC2EncodeScratch struct {
 
 // VCC2DecodeScratch holds reusable per-column buffers for 0 B/op, 0 allocs/op warm decoding.
 type VCC2DecodeScratch struct {
-	ints  [vcc2MaxCols][]int64
-	codes [vcc2MaxCols][]uint16
-	seen  [vcc2MaxCols]bool
+	ints  [VCCMaxCols][]int64
+	codes [VCCMaxCols][]uint16
+	seen  [VCCMaxCols]bool
 }
 
 type vcc2CandidateEdge struct {
@@ -138,13 +138,6 @@ func vcc2SampleIndices(rows int, dst *[vcc2SampleRows]int) int {
 		n++
 	}
 	return n
-}
-
-func vcc2PackedLen(rows int, bw int) int {
-	if rows == 0 || bw == 0 {
-		return 0
-	}
-	return int((uint64(rows)*uint64(bw) + 7) >> 3)
 }
 
 func vcc2AffinePredict(x int64, mul int64, div uint32, bias int64) int64 {
@@ -204,7 +197,7 @@ func vcc2EstimateAffine(
 		}
 	}
 	span := uint64(mx) - uint64(mn)
-	if bw := bits.Len64(span); bw >= 64 || 26+vcc2PackedLen(totalRows, bw) >= indepBytes {
+	if bw := bits.Len64(span); bw >= 64 || 26+vccPackedBytes(totalRows, uint8(bw)) >= indepBytes {
 		return 0, false
 	}
 	for i := probe; i < sampN; i++ {
@@ -222,7 +215,7 @@ func vcc2EstimateAffine(
 		return 0, false
 	}
 	// Header: parent(1)+bw(1)+div(4)+mul(8)+bias(8)+excCount(4) = 26 bytes.
-	return 26 + vcc2PackedLen(totalRows, bw), true
+	return 26 + vccPackedBytes(totalRows, uint8(bw)), true
 }
 
 func vcc2SampleDict(
@@ -326,7 +319,7 @@ func vcc2EstimateStrFD(
 // builds the optimal acyclic Maximum Spanning Forest (guaranteeing zero cycles).
 func AnalyzeVCC2MST(cols []VCC2ColumnInput, sc *VCC2EncodeScratch) (VCC2Plan, error) {
 	colCount := len(cols)
-	if colCount == 0 || colCount > vcc2MaxCols {
+	if colCount == 0 || colCount > VCCMaxCols {
 		return VCC2Plan{}, ErrVCC2InvalidInput
 	}
 	rows := vcc2ColLen(&cols[0])
@@ -341,12 +334,12 @@ func AnalyzeVCC2MST(cols []VCC2ColumnInput, sc *VCC2EncodeScratch) (VCC2Plan, er
 	var sampIdx [vcc2SampleRows]int
 	sampN := vcc2SampleIndices(rows, &sampIdx)
 
-	var indepBuf [vcc2MaxCols]int
+	var indepBuf [VCCMaxCols]int
 	indepBytes := indepBuf[:colCount]
-	var strUniq [vcc2MaxCols]int
-	var strDictHdr [vcc2MaxCols]int
-	var strSampleOK [vcc2MaxCols]bool
-	var strCodes [vcc2MaxCols][vcc2SampleRows]uint16
+	var strUniq [VCCMaxCols]int
+	var strDictHdr [VCCMaxCols]int
+	var strSampleOK [VCCMaxCols]bool
+	var strCodes [VCCMaxCols][vcc2SampleRows]uint16
 
 	for c := range colCount {
 		if rows == 0 || sampN == 0 {
@@ -364,7 +357,7 @@ func AnalyzeVCC2MST(cols []VCC2ColumnInput, sc *VCC2EncodeScratch) (VCC2Plan, er
 				}
 			}
 			bw := bits.Len64(uint64(mx) - uint64(mn))
-			indepBytes[c] = 9 + vcc2PackedLen(rows, bw)
+			indepBytes[c] = 9 + vccPackedBytes(rows, uint8(bw))
 		} else {
 			uniq, sRaw, sUniqBytes, ok := vcc2SampleDict(cols[c].Strings, &sampIdx, sampN, &strCodes[c], sc)
 			strSampleOK[c] = ok
@@ -387,7 +380,7 @@ func AnalyzeVCC2MST(cols []VCC2ColumnInput, sc *VCC2EncodeScratch) (VCC2Plan, er
 	}
 
 	// Collect strictly positive-saving directed candidate edges.
-	var candsBuf [vcc2MaxCols * 4]vcc2CandidateEdge
+	var candsBuf [VCCMaxCols * 4]vcc2CandidateEdge
 	cands := candsBuf[:0]
 	type mulDiv struct {
 		m int64
@@ -448,7 +441,7 @@ func AnalyzeVCC2MST(cols []VCC2ColumnInput, sc *VCC2EncodeScratch) (VCC2Plan, er
 						best = vcc2CandidateEdge{
 							parent: p,
 							child:  c,
-							enc:    vcc2EncIntAffine,
+							enc:    VCCEncIntAffine,
 							mul:    trials[ti].m,
 							div:    trials[ti].d,
 							saving: indepBytes[c] - cost,
@@ -468,7 +461,7 @@ func AnalyzeVCC2MST(cols []VCC2ColumnInput, sc *VCC2EncodeScratch) (VCC2Plan, er
 					cands = append(cands, vcc2CandidateEdge{
 						parent: p,
 						child:  c,
-						enc:    vcc2EncStrFDFromDict,
+						enc:    VCCEncStrFDFromDict,
 						saving: indepBytes[c] - est,
 					})
 				}
@@ -495,9 +488,9 @@ func AnalyzeVCC2MST(cols []VCC2ColumnInput, sc *VCC2EncodeScratch) (VCC2Plan, er
 	for i := range colCount {
 		parent[i] = -1
 		if cols[i].Kind == VCC2Int64 {
-			enc[i] = vcc2EncIntFOR
+			enc[i] = VCCEncIntFOR
 		} else {
-			enc[i] = vcc2EncStrDict
+			enc[i] = VCCEncStrDict
 		}
 	}
 
@@ -549,7 +542,7 @@ func AnalyzeVCC2MST(cols []VCC2ColumnInput, sc *VCC2EncodeScratch) (VCC2Plan, er
 }
 
 func vcc2TopoOrder(parent []int) ([]int, error) {
-	var buf [vcc2MaxCols]int
+	var buf [VCCMaxCols]int
 	n, err := vcc2TopoOrderInto(parent, buf[:0])
 	if err != nil {
 		return nil, err
@@ -561,8 +554,8 @@ func vcc2TopoOrder(parent []int) ([]int, error) {
 
 func vcc2TopoOrderInto(parent []int, dst []int) (int, error) {
 	n := len(parent)
-	var visited [vcc2MaxCols]uint8 // 0=unvisited, 1=visiting, 2=done
-	var stack [vcc2MaxCols]int
+	var visited [VCCMaxCols]uint8 // 0=unvisited, 1=visiting, 2=done
+	var stack [VCCMaxCols]int
 	outLen := 0
 	for start := range n {
 		if visited[start] != 0 {
@@ -655,7 +648,7 @@ func vcc2GrowDictHash(sc *VCC2EncodeScratch) {
 // Castagnoli CRC32C-authenticated VCC2 frame to dst.
 func EncodeVCC2Into(dst []byte, cols []VCC2ColumnInput, plan *VCC2Plan, sc *VCC2EncodeScratch) ([]byte, VCC2Plan, error) {
 	colCount := len(cols)
-	if colCount == 0 || colCount > vcc2MaxCols {
+	if colCount == 0 || colCount > VCCMaxCols {
 		return dst, VCC2Plan{}, ErrVCC2InvalidInput
 	}
 	rows := vcc2ColLen(&cols[0])
@@ -725,20 +718,20 @@ func EncodeVCC2Into(dst []byte, cols []VCC2ColumnInput, plan *VCC2Plan, sc *VCC2
 		useChild := false
 		if edge.Parent >= 0 && rows > 0 {
 			p := edge.Parent
-			if in.Kind == VCC2Int64 && edge.Encoding == vcc2EncIntAffine && cols[p].Kind == VCC2Int64 {
+			if in.Kind == VCC2Int64 && edge.Encoding == VCCEncIntAffine && cols[p].Kind == VCC2Int64 {
 				var cBW uint8
 				var cExc uint32
 				var ok bool
 				sc.tmpBuf, cBW, cExc, ok = vcc2EncodeIntAffine(sc.tmpBuf[:0], cols[p].Ints, in.Ints, p, edge.Mul, edge.Div, rows, sc)
 				if ok && len(sc.tmpBuf) < len(sc.indepBuf) {
 					sc.payload = append(sc.payload, sc.tmpBuf...)
-					enc = vcc2EncIntAffine
+					enc = VCCEncIntAffine
 					parent = p
 					bw = cBW
 					excN = cExc
 					useChild = true
 				}
-			} else if in.Kind == VCC2String && edge.Encoding == vcc2EncStrFDFromDict && sc.colIsDict[p] && sc.colIsDict[c] {
+			} else if in.Kind == VCC2String && edge.Encoding == VCCEncStrFDFromDict && sc.colIsDict[p] && sc.colIsDict[c] {
 				var cExc uint32
 				var ok bool
 				sc.tmpBuf, cExc, ok = vcc2EncodeStrFDFromDict(
@@ -754,7 +747,7 @@ func EncodeVCC2Into(dst []byte, cols []VCC2ColumnInput, plan *VCC2Plan, sc *VCC2
 				)
 				if ok && len(sc.tmpBuf) < len(sc.indepBuf) {
 					sc.payload = append(sc.payload, sc.tmpBuf...)
-					enc = vcc2EncStrFDFromDict
+					enc = VCCEncStrFDFromDict
 					parent = p
 					dictN = uint32(sc.colDictN[c])
 					excN = cExc
@@ -769,7 +762,7 @@ func EncodeVCC2Into(dst []byte, cols []VCC2ColumnInput, plan *VCC2Plan, sc *VCC2
 			bw = indepBW
 			dictN = indepDictN
 			parent = -1
-			if in.Kind == VCC2String && enc != vcc2EncStrDict {
+			if in.Kind == VCC2String && enc != VCCEncStrDict {
 				sc.colIsDict[c] = false
 			}
 		}
@@ -817,14 +810,14 @@ func EncodeVCC2Into(dst []byte, cols []VCC2ColumnInput, plan *VCC2Plan, sc *VCC2
 	binary.LittleEndian.PutUint32(hdr[20:24], 0)
 
 	copy(dst[start+vcc2HeaderLen:start+vcc2HeaderLen+len(sc.payload)], sc.payload)
-	crc := crc32.Checksum(dst[start:start+vcc2HeaderLen+len(sc.payload)], vcc2CRCTable)
+	crc := PageChecksum(dst[start : start+vcc2HeaderLen+len(sc.payload)])
 	binary.LittleEndian.PutUint32(dst[start+vcc2HeaderLen+len(sc.payload):], crc)
 	return dst, chosen, nil
 }
 
 func vcc2EncodeIntRoot(dst []byte, vals []int64, rows int) ([]byte, uint8, uint8) {
 	if rows == 0 {
-		return dst, vcc2EncIntConst, 0
+		return dst, VCCEncIntConst, 0
 	}
 	mn, mx := vals[0], vals[0]
 	for _, v := range vals[1:] {
@@ -835,75 +828,16 @@ func vcc2EncodeIntRoot(dst []byte, vals []int64, rows int) ([]byte, uint8, uint8
 		}
 	}
 	if mn == mx {
-		return binary.LittleEndian.AppendUint64(dst, uint64(mn)), vcc2EncIntConst, 0
+		return binary.LittleEndian.AppendUint64(dst, uint64(mn)), VCCEncIntConst, 0
 	}
-	bw := bits.Len64(uint64(mx) - uint64(mn))
+	bw := uint8(bits.Len64(uint64(mx) - uint64(mn)))
 	dst = binary.LittleEndian.AppendUint64(dst, uint64(mn))
-	dst = append(dst, uint8(bw))
+	dst = append(dst, bw)
 	pStart := len(dst)
-	pLen := vcc2PackedLen(rows, bw)
+	pLen := vccPackedBytes(rows, bw)
 	dst = appendZeroTail(dst, pLen)
-	vcc2PackBits(dst[pStart:pStart+pLen], vals, mn, bw)
-	return dst, vcc2EncIntFOR, uint8(bw)
-}
-
-func vcc2PackBits(dst []byte, vals []int64, base int64, bw int) {
-	if bw == 0 || len(vals) == 0 {
-		return
-	}
-	if bw == 64 {
-		for i, v := range vals {
-			binary.LittleEndian.PutUint64(dst[i*8:], uint64(v)-uint64(base))
-		}
-		return
-	}
-	mask := (uint64(1) << uint(bw)) - 1
-	var bitPos uint
-	baseU := uint64(base)
-	for _, v := range vals {
-		d := (uint64(v) - baseU) & mask
-		left := uint(bw)
-		sh := uint(0)
-		for left > 0 {
-			bi := int(bitPos >> 3)
-			bo := bitPos & 7
-			take := min(8-bo, left)
-			dst[bi] |= byte((d>>sh)&((1<<take)-1)) << bo
-			bitPos += take
-			sh += take
-			left -= take
-		}
-	}
-}
-
-func vcc2UnpackBitsInto(dst []int64, src []byte, base int64, bw int, count int) {
-	if bw == 0 {
-		for i := range count {
-			dst[i] = base
-		}
-		return
-	}
-	if bw == 64 {
-		for i := range count {
-			dst[i] = int64(uint64(base) + binary.LittleEndian.Uint64(src[i*8:]))
-		}
-		return
-	}
-	baseU := uint64(base)
-	var bitPos uint
-	for i := range count {
-		var v uint64
-		bitsRead := uint(0)
-		for bitsRead < uint(bw) {
-			bi := int(bitPos >> 3)
-			bo := bitPos & 7
-			take := min(8-bo, uint(bw)-bitsRead)
-			v |= ((uint64(src[bi]) >> bo) & ((1 << take) - 1)) << bitsRead
-			bitPos += take
-			bitsRead += take
-		}
-		dst[i] = int64(baseU + v)
-	}
+	packI64DeltaLE(dst[pStart:pStart+pLen], vals, mn, bw)
+	return dst, VCCEncIntFOR, bw
 }
 
 func vcc2EncodeIntAffine(
@@ -922,49 +856,21 @@ func vcc2EncodeIntAffine(
 		sc.resTmp = make([]uint64, rows)
 	}
 	diffs := sc.resTmp[:rows]
-	var mn, mx int64
+	var mn int64
 	for i := range rows {
 		pred := vcc2AffinePredict(pVals[i], mul, div, 0)
 		d := cVals[i] - pred
 		diffs[i] = uint64(d)
-		if i == 0 {
-			mn, mx = d, d
-		} else {
-			if d < mn {
-				mn = d
-			}
-			if d > mx {
-				mx = d
-			}
+		if i == 0 || d < mn {
+			mn = d
 		}
 	}
-	// Select PFOR bitwidth minimizing (packed + 12*exceptions) bytes.
-	var hist [65]int
+	// Select PFOR bitwidth minimizing (packed + 12*exceptions) bytes; cap at <= 5% rows.
 	mnU := uint64(mn)
-	for i := range rows {
-		hist[bits.Len64(diffs[i]-mnU)]++
-	}
-	bestBW := bits.Len64(uint64(mx) - mnU)
-	bestExc := 0
-	bestCost := vcc2PackedLen(rows, bestBW)
-	above := 0
-	for bw := 63; bw >= 0; bw-- {
-		above += hist[bw+1]
-		// Cap PFOR exceptions at <= 5% of rows so decode stays flat and blazing fast.
-		if above*20 > rows {
-			break
-		}
-		cost := vcc2PackedLen(rows, bw) + above*12
-		if cost < bestCost {
-			bestCost = cost
-			bestBW = bw
-			bestExc = above
-		}
-	}
+	bestBW, _ := vccSelectPFORBitWidth(diffs, mnU, rows/20)
 	if bestBW > 64 {
 		return dst, 0, 0, false
 	}
-	_ = bestExc
 	sc.excRows = sc.excRows[:0]
 	sc.excVals = sc.excVals[:0]
 	var mask uint64
@@ -975,18 +881,17 @@ func vcc2EncodeIntAffine(
 	}
 
 	// Header: parent(1) | bw(1) | div(4) | mul(8) | bias(8) | excCount(4) = 26B
-	dst = append(dst, uint8(parent), uint8(bestBW))
+	dst = append(dst, uint8(parent), bestBW)
 	dst = binary.LittleEndian.AppendUint32(dst, div)
 	dst = binary.LittleEndian.AppendUint64(dst, uint64(mul))
-	dst = binary.LittleEndian.AppendUint64(dst, uint64(mn))
+	dst = binary.LittleEndian.AppendUint64(dst, mnU)
 	excCountPos := len(dst)
 	dst = binary.LittleEndian.AppendUint32(dst, 0)
 
 	pStart := len(dst)
-	pLen := vcc2PackedLen(rows, bestBW)
+	pLen := vccPackedBytes(rows, bestBW)
 	dst = appendZeroTail(dst, pLen)
 	packed := dst[pStart : pStart+pLen]
-	var bitPos uint
 	for i := range rows {
 		d := diffs[i] - mnU
 		if bestBW < 64 && d > mask {
@@ -994,21 +899,10 @@ func vcc2EncodeIntAffine(
 			sc.excVals = append(sc.excVals, cVals[i])
 			d = 0
 		}
-		if bestBW == 64 {
-			binary.LittleEndian.PutUint64(packed[i*8:], d)
-			continue
-		}
-		left := uint(bestBW)
-		sh := uint(0)
-		for left > 0 {
-			bi := int(bitPos >> 3)
-			bo := bitPos & 7
-			take := min(8-bo, left)
-			packed[bi] |= byte((d>>sh)&((1<<take)-1)) << bo
-			bitPos += take
-			sh += take
-			left -= take
-		}
+		diffs[i] = d
+	}
+	if bestBW > 0 {
+		packU64LE(packed, diffs, bestBW)
 	}
 	excCount := uint32(len(sc.excRows))
 	binary.LittleEndian.PutUint32(dst[excCountPos:excCountPos+4], excCount)
@@ -1016,7 +910,7 @@ func vcc2EncodeIntAffine(
 		dst = binary.LittleEndian.AppendUint32(dst, sc.excRows[i])
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(sc.excVals[i]))
 	}
-	return dst, uint8(bestBW), excCount, true
+	return dst, bestBW, excCount, true
 }
 
 func vcc2EncodeStrRoot(dst []byte, strs [][]byte, rows, colIdx int, sc *VCC2EncodeScratch) ([]byte, uint8, uint32) {
@@ -1106,7 +1000,7 @@ func vcc2EncodeStrRoot(dst []byte, strs [][]byte, rows, colIdx int, sc *VCC2Enco
 				binary.LittleEndian.PutUint16(out[r*2:], codes[r])
 			}
 		}
-		return dst, vcc2EncStrDict, uint32(dictCount)
+		return dst, VCCEncStrDict, uint32(dictCount)
 	}
 	sc.colIsDict[colIdx] = false
 	sc.colDictN[colIdx] = 0
@@ -1121,7 +1015,7 @@ func vcc2EncodeStrRoot(dst []byte, strs [][]byte, rows, colIdx int, sc *VCC2Enco
 	for r := range rows {
 		dst = append(dst, strs[r]...)
 	}
-	return dst, vcc2EncStrRaw, 0
+	return dst, VCCEncStrRaw, 0
 }
 
 func vcc2EncodeStrFDFromDict(
@@ -1291,8 +1185,8 @@ type VCC2View struct {
 	rows        int
 	colCount    int
 	edgeCount   int
-	cols        [vcc2MaxCols]vcc2ColMeta
-	decodeOrder [vcc2MaxCols]int
+	cols        [VCCMaxCols]vcc2ColMeta
+	decodeOrder [VCCMaxCols]int
 }
 
 // Rows returns the row count.
@@ -1320,6 +1214,26 @@ func (v *VCC2View) Encoding(col int) uint8 {
 	return v.cols[col].enc
 }
 
+// ColumnMeta returns validated zero-copy column metadata for col without
+// requiring callers to re-parse frame headers or directory entries.
+func (v *VCC2View) ColumnMeta(col int) (VCCColMeta, bool) {
+	if v == nil || col < 0 || col >= v.colCount {
+		return VCCColMeta{}, false
+	}
+	cm := &v.cols[col]
+	return VCCColMeta{
+		Kind:      cm.kind,
+		Encoding:  cm.enc,
+		Parent:    cm.parent,
+		BitWidth:  cm.bitWidth,
+		DictCount: cm.dictCount,
+		ExcCount:  cm.excCount,
+		Mul:       cm.mul,
+		Div:       cm.div,
+		Bias:      cm.baseInt,
+	}, true
+}
+
 // OpenVCC2ViewInto strictly validates magic, version, flags, exact length,
 // Castagnoli CRC32C, acyclic MST parent links (rejecting cycles with ErrVCC2Cycle),
 // contiguous non-overlapping offsets, and every inner section before populating dst.
@@ -1343,14 +1257,14 @@ func OpenVCC2ViewInto(src []byte, dst *VCC2View) error {
 	edgeCount := int(binary.LittleEndian.Uint16(src[16:18]))
 	res16 := binary.LittleEndian.Uint16(src[18:20])
 	res32 := binary.LittleEndian.Uint32(src[20:24])
-	if colCount <= 0 || colCount > vcc2MaxCols || rowsU > vcc2MaxRows || res16 != 0 || res32 != 0 {
+	if colCount <= 0 || colCount > VCCMaxCols || rowsU > vcc2MaxRows || res16 != 0 || res32 != 0 {
 		return ErrVCC2Corrupt
 	}
 	if uint64(vcc2HeaderLen)+uint64(payloadLen)+uint64(vcc2TrailerLen) != uint64(len(src)) {
 		return ErrVCC2Corrupt
 	}
 	wantCRC := binary.LittleEndian.Uint32(src[vcc2HeaderLen+payloadLen:])
-	if crc32.Checksum(src[:vcc2HeaderLen+payloadLen], vcc2CRCTable) != wantCRC {
+	if PageChecksum(src[:vcc2HeaderLen+payloadLen]) != wantCRC {
 		return ErrVCC2Corrupt
 	}
 	payload := src[vcc2HeaderLen : vcc2HeaderLen+payloadLen]
@@ -1360,11 +1274,11 @@ func OpenVCC2ViewInto(src []byte, dst *VCC2View) error {
 	}
 	rows := int(rowsU)
 	actualEdges := 0
-	var parents [vcc2MaxCols]int
+	var parents [VCCMaxCols]int
 	type byteSpan struct {
 		start, end int
 	}
-	var spans [vcc2MaxCols]byteSpan
+	var spans [VCCMaxCols]byteSpan
 
 	for c := range colCount {
 		de := payload[c*vcc2DirEntryLen : (c+1)*vcc2DirEntryLen]
@@ -1403,7 +1317,7 @@ func OpenVCC2ViewInto(src []byte, dst *VCC2View) error {
 		switch kind {
 		case VCC2Int64:
 			switch enc {
-			case vcc2EncIntConst:
+			case VCCEncIntConst:
 				if parent != -1 {
 					return ErrVCC2Corrupt
 				}
@@ -1417,7 +1331,7 @@ func OpenVCC2ViewInto(src []byte, dst *VCC2View) error {
 					return ErrVCC2Corrupt
 				}
 				cm.baseInt = int64(binary.LittleEndian.Uint64(payload[off : off+8]))
-			case vcc2EncIntFOR:
+			case VCCEncIntFOR:
 				if parent != -1 || off+9 > end || bw > 64 {
 					return ErrVCC2Corrupt
 				}
@@ -1425,13 +1339,13 @@ func OpenVCC2ViewInto(src []byte, dst *VCC2View) error {
 				if payload[off+8] != bw {
 					return ErrVCC2Corrupt
 				}
-				pLen := vcc2PackedLen(rows, int(bw))
+				pLen := vccPackedBytes(rows, bw)
 				if off+9+pLen != end {
 					return ErrVCC2Corrupt
 				}
 				cm.packedOff = uint32(off + 9)
 				cm.packedLen = uint32(pLen)
-			case vcc2EncIntAffine:
+			case VCCEncIntAffine:
 				if parent < 0 || off+26 > end || bw > 64 {
 					return ErrVCC2Corrupt
 				}
@@ -1447,7 +1361,7 @@ func OpenVCC2ViewInto(src []byte, dst *VCC2View) error {
 				if binary.LittleEndian.Uint32(payload[off+22:off+26]) != excN || int(excN) > rows {
 					return ErrVCC2Corrupt
 				}
-				pLen := vcc2PackedLen(rows, int(bw))
+				pLen := vccPackedBytes(rows, bw)
 				excBytes := uint64(excN) * 12
 				if uint64(off+26)+uint64(pLen)+excBytes != uint64(end) {
 					return ErrVCC2Corrupt
@@ -1455,21 +1369,15 @@ func OpenVCC2ViewInto(src []byte, dst *VCC2View) error {
 				cm.packedOff = uint32(off + 26)
 				cm.packedLen = uint32(pLen)
 				cm.excOff = uint32(off + 26 + pLen)
-				// Verify strictly ascending exception row IDs.
-				var prevRow uint32
-				for ei := range int(excN) {
-					er := binary.LittleEndian.Uint32(payload[int(cm.excOff)+ei*12:])
-					if int(er) >= rows || (ei > 0 && er <= prevRow) {
-						return ErrVCC2Corrupt
-					}
-					prevRow = er
+				if !vccValidateExcRows(payload[cm.excOff:end], int(excN), rows, 12) {
+					return ErrVCC2Corrupt
 				}
 			default:
 				return ErrVCC2Corrupt
 			}
 		case VCC2String:
 			switch enc {
-			case vcc2EncStrRaw:
+			case VCCEncStrRaw:
 				if parent != -1 {
 					return ErrVCC2Corrupt
 				}
@@ -1477,20 +1385,13 @@ func OpenVCC2ViewInto(src []byte, dst *VCC2View) error {
 				if off+offBytes > end {
 					return ErrVCC2Corrupt
 				}
-				var prev uint32
-				for r := range rows + 1 {
-					v := binary.LittleEndian.Uint32(payload[off+r*4:])
-					if (r == 0 && v != 0) || v < prev {
-						return ErrVCC2Corrupt
-					}
-					prev = v
-				}
-				if uint64(off+offBytes)+uint64(prev) != uint64(end) {
+				prev, ok := vccValidateOffsets(payload[off:off+offBytes], rows)
+				if !ok || uint64(off+offBytes)+uint64(prev) != uint64(end) {
 					return ErrVCC2Corrupt
 				}
 				cm.rawOffStart = uint32(off)
 				cm.rawBytesOff = uint32(off + offBytes)
-			case vcc2EncStrDict:
+			case VCCEncStrDict:
 				if parent != -1 || off+2 > end {
 					return ErrVCC2Corrupt
 				}
@@ -1503,13 +1404,9 @@ func OpenVCC2ViewInto(src []byte, dst *VCC2View) error {
 				if offStart+offBytes > end {
 					return ErrVCC2Corrupt
 				}
-				var prev uint32
-				for d := range dc + 1 {
-					v := binary.LittleEndian.Uint32(payload[offStart+d*4:])
-					if (d == 0 && v != 0) || v < prev {
-						return ErrVCC2Corrupt
-					}
-					prev = v
+				prev, ok := vccValidateOffsets(payload[offStart:offStart+offBytes], dc)
+				if !ok {
+					return ErrVCC2Corrupt
 				}
 				bytesOff := offStart + offBytes
 				codeB := 1
@@ -1524,7 +1421,7 @@ func OpenVCC2ViewInto(src []byte, dst *VCC2View) error {
 				cm.dictBytesOff = uint32(bytesOff)
 				cm.dictBytesLen = prev
 				cm.codesOff = uint32(codesOff)
-			case vcc2EncStrFDFromDict:
+			case VCCEncStrFDFromDict:
 				if parent < 0 || off+3 > end {
 					return ErrVCC2Corrupt
 				}
@@ -1540,13 +1437,9 @@ func OpenVCC2ViewInto(src []byte, dst *VCC2View) error {
 				if offStart+offBytes > end {
 					return ErrVCC2Corrupt
 				}
-				var prev uint32
-				for d := range dc + 1 {
-					v := binary.LittleEndian.Uint32(payload[offStart+d*4:])
-					if (d == 0 && v != 0) || v < prev {
-						return ErrVCC2Corrupt
-					}
-					prev = v
+				prev, ok := vccValidateOffsets(payload[offStart:offStart+offBytes], dc)
+				if !ok {
+					return ErrVCC2Corrupt
 				}
 				bytesOff := offStart + offBytes
 				mapLenOff := bytesOff + int(prev)
@@ -1583,14 +1476,14 @@ func OpenVCC2ViewInto(src []byte, dst *VCC2View) error {
 						return ErrVCC2Corrupt
 					}
 				}
-				var prevRow uint32
+				if !vccValidateExcRows(payload[excOff:end], int(excN), rows, 6) {
+					return ErrVCC2Corrupt
+				}
 				for ei := range int(excN) {
-					er := binary.LittleEndian.Uint32(payload[excOff+ei*6:])
 					ec := int(binary.LittleEndian.Uint16(payload[excOff+ei*6+4:]))
-					if int(er) >= rows || ec >= dc || (ei > 0 && er <= prevRow) {
+					if ec >= dc {
 						return ErrVCC2Corrupt
 					}
-					prevRow = er
 				}
 				cm.dictOffStart = uint32(offStart)
 				cm.dictBytesOff = uint32(bytesOff)
@@ -1635,13 +1528,13 @@ func OpenVCC2ViewInto(src []byte, dst *VCC2View) error {
 	}
 	for c := range colCount {
 		cm := &dst.cols[c]
-		if cm.enc == vcc2EncIntAffine {
+		if cm.enc == VCCEncIntAffine {
 			if dst.cols[cm.parent].kind != VCC2Int64 {
 				return ErrVCC2Corrupt
 			}
-		} else if cm.enc == vcc2EncStrFDFromDict {
+		} else if cm.enc == VCCEncStrFDFromDict {
 			pcm := &dst.cols[cm.parent]
-			if pcm.kind != VCC2String || (pcm.enc != vcc2EncStrDict && pcm.enc != vcc2EncStrFDFromDict) {
+			if pcm.kind != VCC2String || (pcm.enc != VCCEncStrDict && pcm.enc != VCCEncStrFDFromDict) {
 				return ErrVCC2Corrupt
 			}
 			if pcm.dictCount != cm.mapLen {
@@ -1685,16 +1578,19 @@ func (v *VCC2View) DecodeInt64ColumnInto(col int, dst []int64, sc *VCC2DecodeScr
 func (v *VCC2View) decodeIntColRecursive(col int, dst []int64, sc *VCC2DecodeScratch) ([]int64, error) {
 	cm := &v.cols[col]
 	switch cm.enc {
-	case vcc2EncIntConst:
+	case VCCEncIntConst:
 		base := cm.baseInt
 		for i := range v.rows {
 			dst[i] = base
 		}
 		return dst, nil
-	case vcc2EncIntFOR:
-		vcc2UnpackBitsInto(dst, v.payload[cm.packedOff:int(cm.packedOff)+int(cm.packedLen)], cm.baseInt, int(cm.bitWidth), v.rows)
+	case VCCEncIntFOR:
+		unpackU64ToI64LE(dst, v.payload[cm.packedOff:int(cm.packedOff)+int(cm.packedLen)], cm.bitWidth)
+		if cm.baseInt != 0 {
+			vccAddConstImpl(dst, dst, cm.baseInt)
+		}
 		return dst, nil
-	case vcc2EncIntAffine:
+	case VCCEncIntAffine:
 		p := cm.parent
 		var pBuf []int64
 		if sc.seen[p] {
@@ -1711,17 +1607,23 @@ func (v *VCC2View) decodeIntColRecursive(col int, dst []int64, sc *VCC2DecodeScr
 			sc.ints[p] = pBuf
 			sc.seen[p] = true
 		}
-		vcc2UnpackBitsInto(dst, v.payload[cm.packedOff:int(cm.packedOff)+int(cm.packedLen)], cm.baseInt, int(cm.bitWidth), v.rows)
+		unpackU64ToI64LE(dst, v.payload[cm.packedOff:int(cm.packedOff)+int(cm.packedLen)], cm.bitWidth)
 		mul := cm.mul
 		div := cm.div
 		if div <= 1 {
-			mU := uint64(mul)
-			for i := range v.rows {
-				dst[i] = int64(mU*uint64(pBuf[i]) + uint64(dst[i]))
+			if mul == 1 {
+				vccAddDeltaImpl(dst, pBuf, dst, cm.baseInt)
+			} else {
+				mU := uint64(mul)
+				baseU := uint64(cm.baseInt)
+				for i := range v.rows {
+					dst[i] = int64(mU*uint64(pBuf[i]) + baseU + uint64(dst[i]))
+				}
 			}
 		} else {
+			baseU := uint64(cm.baseInt)
 			for i := range v.rows {
-				dst[i] = vcc2AffinePredict(pBuf[i], mul, div, dst[i])
+				dst[i] = vcc2AffinePredict(pBuf[i], mul, div, int64(baseU+uint64(dst[i])))
 			}
 		}
 		for ei := range int(cm.excCount) {
@@ -1736,15 +1638,15 @@ func (v *VCC2View) decodeIntColRecursive(col int, dst []int64, sc *VCC2DecodeScr
 	}
 }
 
-// DecodeStringCodesInto decodes dictionary codes for a vcc2EncStrDict or
-// vcc2EncStrFDFromDict column (walking only its MST parent chain) into dst with
+// DecodeStringCodesInto decodes dictionary codes for a VCCEncStrDict or
+// VCCEncStrFDFromDict column (walking only its MST parent chain) into dst with
 // 0 B/op, 0 allocs/op warm.
 func (v *VCC2View) DecodeStringCodesInto(col int, dst []uint16, sc *VCC2DecodeScratch) ([]uint16, error) {
 	if col < 0 || col >= v.colCount || v.cols[col].kind != VCC2String {
 		return dst[:0], ErrVCC2Corrupt
 	}
 	cm := &v.cols[col]
-	if cm.enc != vcc2EncStrDict && cm.enc != vcc2EncStrFDFromDict {
+	if cm.enc != VCCEncStrDict && cm.enc != VCCEncStrFDFromDict {
 		return dst[:0], ErrVCC2Corrupt
 	}
 	if cap(dst) < v.rows {
@@ -1765,7 +1667,7 @@ func (v *VCC2View) DecodeStringCodesInto(col int, dst []uint16, sc *VCC2DecodeSc
 
 func (v *VCC2View) decodeStrCodesRecursive(col int, dst []uint16, sc *VCC2DecodeScratch) ([]uint16, error) {
 	cm := &v.cols[col]
-	if cm.enc == vcc2EncStrDict {
+	if cm.enc == VCCEncStrDict {
 		cOff := int(cm.codesOff)
 		if cm.dictCount <= 256 {
 			for i := range v.rows {
@@ -1778,7 +1680,7 @@ func (v *VCC2View) decodeStrCodesRecursive(col int, dst []uint16, sc *VCC2Decode
 		}
 		return dst, nil
 	}
-	// vcc2EncStrFDFromDict: decode parent codes first, then apply array lookup + sparse exceptions.
+	// VCCEncStrFDFromDict: decode parent codes first, then apply array lookup + sparse exceptions.
 	p := cm.parent
 	var pCodes []uint16
 	if sc.seen[p] {
@@ -1820,7 +1722,7 @@ func (v *VCC2View) DictEntryBytes(col int, code uint16) ([]byte, bool) {
 		return nil, false
 	}
 	cm := &v.cols[col]
-	if (cm.enc != vcc2EncStrDict && cm.enc != vcc2EncStrFDFromDict) || uint32(code) >= cm.dictCount {
+	if (cm.enc != VCCEncStrDict && cm.enc != VCCEncStrFDFromDict) || uint32(code) >= cm.dictCount {
 		return nil, false
 	}
 	s := binary.LittleEndian.Uint32(v.payload[int(cm.dictOffStart)+int(code)*4:])
@@ -1834,7 +1736,7 @@ func (v *VCC2View) DecodeStringAtInto(col, row int, dst []byte) ([]byte, bool) {
 		return dst, false
 	}
 	cm := &v.cols[col]
-	if cm.enc == vcc2EncStrRaw {
+	if cm.enc == VCCEncStrRaw {
 		s := binary.LittleEndian.Uint32(v.payload[int(cm.rawOffStart)+row*4:])
 		e := binary.LittleEndian.Uint32(v.payload[int(cm.rawOffStart)+(row+1)*4:])
 		return append(dst, v.payload[int(cm.rawBytesOff)+int(s):int(cm.rawBytesOff)+int(e)]...), true
@@ -1852,24 +1754,15 @@ func (v *VCC2View) DecodeStringAtInto(col, row int, dst []byte) ([]byte, bool) {
 
 func (v *VCC2View) strCodeAt(col, row int) (uint16, bool) {
 	cm := &v.cols[col]
-	if cm.enc == vcc2EncStrDict {
+	if cm.enc == VCCEncStrDict {
 		if cm.dictCount <= 256 {
 			return uint16(v.payload[int(cm.codesOff)+row]), true
 		}
 		return binary.LittleEndian.Uint16(v.payload[int(cm.codesOff)+row*2:]), true
 	}
-	// Binary search sparse exceptions first.
-	lo, hi := 0, int(cm.excCount)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		er := int(binary.LittleEndian.Uint32(v.payload[int(cm.excOff)+mid*6:]))
-		if er == row {
-			return binary.LittleEndian.Uint16(v.payload[int(cm.excOff)+mid*6+4:]), true
-		}
-		if er < row {
-			lo = mid + 1
-		} else {
-			hi = mid
+	if cm.excCount > 0 {
+		if idx, hit := vccFindExcIndex(v.payload[cm.excOff:], int(cm.excCount), 6, uint32(row)); hit {
+			return binary.LittleEndian.Uint16(v.payload[int(cm.excOff)+idx*6+4:]), true
 		}
 	}
 	pc, ok := v.strCodeAt(cm.parent, row)

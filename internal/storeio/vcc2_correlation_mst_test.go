@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"hash/crc32"
 	"math"
 	"testing"
 )
@@ -169,6 +168,12 @@ func TestVCC2TPCAndClickBenchRoundTrip(t *testing.T) {
 	if view.Rows() != rows || view.ColCount() != len(cols) || view.EdgeCount() != edgesFound {
 		t.Fatalf("view header mismatch: rows=%d cols=%d edges=%d", view.Rows(), view.ColCount(), view.EdgeCount())
 	}
+	for c, e := range plan.Edges {
+		meta, ok := view.ColumnMeta(c)
+		if !ok || meta.Kind != e.Kind || meta.Encoding != e.Encoding || meta.Parent != e.Parent {
+			t.Fatalf("ColumnMeta(%d) = (%+v,%v), want kind=%d enc=%d parent=%d", c, meta, ok, e.Kind, e.Encoding, e.Parent)
+		}
+	}
 	// Verify uncorrelated noise column stayed a root.
 	if view.Parent(12) != -1 {
 		t.Fatalf("expected noise col 12 to be ROOT, got parent=%d", view.Parent(12))
@@ -275,9 +280,9 @@ func TestVCC2CycleRejectionAndFailClosed(t *testing.T) {
 	cyclicPlan := VCC2Plan{
 		ColCount: 3,
 		Edges: []VCC2EdgeDesc{
-			{Col: 0, Kind: VCC2Int64, Parent: 2, Encoding: vcc2EncIntAffine, Mul: 1, Div: 1},
-			{Col: 1, Kind: VCC2Int64, Parent: 0, Encoding: vcc2EncIntAffine, Mul: 1, Div: 1},
-			{Col: 2, Kind: VCC2Int64, Parent: 1, Encoding: vcc2EncIntAffine, Mul: 1, Div: 1},
+			{Col: 0, Kind: VCC2Int64, Parent: 2, Encoding: VCCEncIntAffine, Mul: 1, Div: 1},
+			{Col: 1, Kind: VCC2Int64, Parent: 0, Encoding: VCCEncIntAffine, Mul: 1, Div: 1},
+			{Col: 2, Kind: VCC2Int64, Parent: 1, Encoding: VCCEncIntAffine, Mul: 1, Div: 1},
 		},
 	}
 	if _, _, err := EncodeVCC2Into(nil, cols, &cyclicPlan, nil); !errors.Is(err, ErrVCC2Cycle) {
@@ -292,7 +297,7 @@ func TestVCC2CycleRejectionAndFailClosed(t *testing.T) {
 	}
 	var v VCC2View
 	reCRC := func(b []byte) {
-		binary.LittleEndian.PutUint32(b[len(b)-vcc2TrailerLen:], crc32.Checksum(b[:len(b)-vcc2TrailerLen], vcc2CRCTable))
+		binary.LittleEndian.PutUint32(b[len(b)-vcc2TrailerLen:], PageChecksum(b[:len(b)-vcc2TrailerLen]))
 	}
 
 	// Bad magic, version, flags, reserved, truncation, trailing byte, CRC flip.
@@ -350,7 +355,7 @@ func TestVCC2CycleRejectionAndFailClosed(t *testing.T) {
 	d1 := d0 + 26
 	// Col 0 -> parent 1
 	cycFrame[off0] = byte(VCC2Int64)
-	cycFrame[off0+1] = vcc2EncIntAffine
+	cycFrame[off0+1] = VCCEncIntAffine
 	cycFrame[off0+2] = 1
 	cycFrame[off0+3] = 0
 	binary.LittleEndian.PutUint32(cycFrame[off0+4:off0+8], uint32(d0))
@@ -361,7 +366,7 @@ func TestVCC2CycleRejectionAndFailClosed(t *testing.T) {
 	binary.LittleEndian.PutUint32(cycFrame[p0+2:p0+6], 1)
 	// Col 1 -> parent 0
 	cycFrame[off1] = byte(VCC2Int64)
-	cycFrame[off1+1] = vcc2EncIntAffine
+	cycFrame[off1+1] = VCCEncIntAffine
 	cycFrame[off1+2] = 0
 	cycFrame[off1+3] = 0
 	binary.LittleEndian.PutUint32(cycFrame[off1+4:off1+8], uint32(d1))

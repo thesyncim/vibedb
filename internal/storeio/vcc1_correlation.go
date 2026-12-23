@@ -45,7 +45,34 @@ const (
 
 	// DefaultVFDMaxExcPct bounds exception rate for functional-dependency folding.
 	DefaultVFDMaxExcPct = 5
+
+	// VCCMaxCols bounds the column count inside a multi-column VCC MST frame.
+	VCCMaxCols = 64
+
+	// Canonical physical column encodings shared by the VCC MST engine and CBO bridge.
+	VCCEncIntConst      uint8 = 0
+	VCCEncIntFOR        uint8 = 1
+	VCCEncIntAffine     uint8 = 2
+	VCCEncStrRaw        uint8 = 10
+	VCCEncStrDict       uint8 = 11
+	VCCEncStrFDFromDict uint8 = 12
 )
+
+// VCCColMeta exposes validated zero-copy column metadata from a VCC MST frame.
+type VCCColMeta struct {
+	Kind      VCC2ColKind
+	Encoding  uint8
+	Parent    int // -1 for root
+	BitWidth  uint8
+	DictCount uint32
+	ExcCount  uint32
+	Mul       int64
+	Div       uint32
+	Bias      int64
+}
+
+// VCCScratch is the canonical alias for reusable correlation codec scratch.
+type VCCScratch = VCC1Scratch
 
 var (
 	// ErrVCC1Corrupt is returned when a VCD1 or VFD1 block fails framing,
@@ -111,12 +138,89 @@ func (v *CrossDeltaView) HasNulls() bool { return v.hasNullB }
 // NullBM returns the validated NULL row bitmap (empty if !HasNulls()).
 func (v *CrossDeltaView) NullBM() *RoaringView { return &v.nullBM }
 
-func vcdPackedBytes(rows int, bw uint8) int {
+func vccPackedBytes(rows int, bw uint8) int {
 	if bw == 0 || rows == 0 {
 		return 0
 	}
 	totalBits := uint64(rows) * uint64(bw)
 	return int((totalBits + 7) >> 3)
+}
+
+// vccSelectPFORBitWidth chooses the PFOR bit width minimizing (packed + 12*exceptions)
+// bytes while bounding exception count by maxExc.
+func vccSelectPFORBitWidth(vals []uint64, baseU uint64, maxExc int) (bestBW, maxBW uint8) {
+	var hist [65]int
+	n := len(vals)
+	for _, v := range vals {
+		bw := uint8(bits.Len64(v - baseU))
+		hist[bw]++
+		if bw > maxBW {
+			maxBW = bw
+		}
+	}
+	bestBW = maxBW
+	bestCost := vccPackedBytes(n, maxBW)
+	excRunning := 0
+	for bw := int(maxBW) - 1; bw >= 0; bw-- {
+		excRunning += hist[bw+1]
+		if excRunning > maxExc {
+			break
+		}
+		cost := vccPackedBytes(n, uint8(bw)) + excRunning*12
+		if cost < bestCost {
+			bestCost = cost
+			bestBW = uint8(bw)
+		}
+	}
+	return bestBW, maxBW
+}
+
+// vccValidateExcRows verifies that count exception entries of stride bytes
+// begin with strictly ascending u32 rowIDs < rows.
+func vccValidateExcRows(excRaw []byte, count, rows, stride int) bool {
+	var prevID uint32
+	for i := range count {
+		id := binary.LittleEndian.Uint32(excRaw[i*stride : i*stride+4])
+		if int(id) >= rows || (i > 0 && id <= prevID) {
+			return false
+		}
+		prevID = id
+	}
+	return true
+}
+
+// vccFindExcIndex binary-searches sorted u32 rowIDs stored at offset 0 of each
+// stride-byte exception record.
+func vccFindExcIndex(excRaw []byte, count, stride int, rowID uint32) (int, bool) {
+	lo, hi := 0, count
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		id := binary.LittleEndian.Uint32(excRaw[mid*stride : mid*stride+4])
+		if id < rowID {
+			lo = mid + 1
+		} else if id > rowID {
+			hi = mid
+		} else {
+			return mid, true
+		}
+	}
+	return -1, false
+}
+
+// vccValidateOffsets verifies count+1 monotonic u32 LE offsets starting at 0.
+func vccValidateOffsets(raw []byte, count int) (uint32, bool) {
+	if len(raw) < (count+1)*4 {
+		return 0, false
+	}
+	var prev uint32
+	for i := range count + 1 {
+		cur := binary.LittleEndian.Uint32(raw[i*4 : i*4+4])
+		if (i == 0 && cur != 0) || cur < prev {
+			return 0, false
+		}
+		prev = cur
+	}
+	return prev, true
 }
 
 // BuildCrossDeltaInto encodes colB relative to colA using PFOR-selected
@@ -175,41 +279,18 @@ func BuildCrossDeltaInto(
 		minD = 0
 	}
 
-	var hist [65]int
-	maxBW := uint8(0)
 	for i := range n {
 		if !allNonNull && !validB[i] {
 			deltas[i] = 0
-			hist[0]++
 			continue
 		}
-		u := uint64(colB[i]-colA[i]) - uint64(minD)
-		deltas[i] = u
-		bw := uint8(bits.Len64(u))
-		hist[bw]++
-		if bw > maxBW {
-			maxBW = bw
-		}
+		deltas[i] = uint64(colB[i]-colA[i]) - uint64(minD)
 	}
 
 	// Pick optimal PFOR bit width minimizing packed + exceptions (12 B/exc).
-	// Also test skipping negative tail outliers by storing them as exceptions
-	// if needed; here histogram covers positive offsets relative to minD.
-	bestBW := maxBW
-	bestCost := vcdPackedBytes(n, maxBW)
-	excRunning := 0
-	for bw := int(maxBW) - 1; bw >= 0; bw-- {
-		excRunning += hist[bw+1]
-		// Cap exceptions at 10% to keep decode cache-friendly and predictable.
-		if excRunning > n/10 && excRunning > 8 {
-			break
-		}
-		cost := vcdPackedBytes(n, uint8(bw)) + excRunning*12
-		if cost < bestCost {
-			bestCost = cost
-			bestBW = uint8(bw)
-		}
-	}
+	// Cap exceptions at 10% (min 8) to keep decode cache-friendly and predictable.
+	maxExc := max(n/10, 8)
+	bestBW, maxBW := vccSelectPFORBitWidth(deltas, 0, maxExc)
 
 	var nullVRP []byte
 	flags := uint8(0)
@@ -244,7 +325,7 @@ func BuildCrossDeltaInto(
 		}
 	}
 
-	packedLen := vcdPackedBytes(n, bestBW)
+	packedLen := vccPackedBytes(n, bestBW)
 	excLen := len(sc.excRows) * 12
 	totalBytes := vcdHdrLen + packedLen + excLen + len(nullVRP) + vcdCRCLen
 	limit := n * 8
@@ -302,6 +383,36 @@ func packU64LE(dst []byte, vals []uint64, bw uint8) {
 	}
 	for _, v := range vals {
 		acc |= v << accBits
+		accBits += uint(bw)
+		for accBits >= 8 {
+			dst[pos] = byte(acc)
+			pos++
+			acc >>= 8
+			accBits -= 8
+		}
+	}
+	if accBits > 0 {
+		dst[pos] = byte(acc)
+	}
+}
+
+func packI64DeltaLE(dst []byte, vals []int64, base int64, bw uint8) {
+	if bw == 0 || len(vals) == 0 {
+		return
+	}
+	baseU := uint64(base)
+	if bw == 64 {
+		for i, v := range vals {
+			binary.LittleEndian.PutUint64(dst[i*8:i*8+8], uint64(v)-baseU)
+		}
+		return
+	}
+	mask := (uint64(1) << bw) - 1
+	var acc uint64
+	var accBits uint
+	pos := 0
+	for _, v := range vals {
+		acc |= ((uint64(v) - baseU) & mask) << accBits
 		accBits += uint(bw)
 		for accBits >= 8 {
 			dst[pos] = byte(acc)
@@ -389,7 +500,7 @@ func OpenVCD1Into(raw []byte, dst *CrossDeltaView) error {
 	nullLen := binary.LittleEndian.Uint32(raw[24:28])
 	packedLen := binary.LittleEndian.Uint32(raw[28:32])
 
-	wantPacked := uint64(vcdPackedBytes(int(rows), bw))
+	wantPacked := uint64(vccPackedBytes(int(rows), bw))
 	if uint64(packedLen) != wantPacked {
 		return ErrVCC1Corrupt
 	}
@@ -406,13 +517,8 @@ func OpenVCD1Into(raw []byte, dst *CrossDeltaView) error {
 	nStart := eStart + int(excLen)
 	excRaw := raw[eStart:nStart]
 
-	var prevID uint32
-	for i := uint32(0); i < excCount; i++ {
-		id := binary.LittleEndian.Uint32(excRaw[int(i)*12 : int(i)*12+4])
-		if id >= rows || (i > 0 && id <= prevID) {
-			return ErrVCC1Corrupt
-		}
-		prevID = id
+	if !vccValidateExcRows(excRaw, int(excCount), int(rows), 12) {
+		return ErrVCC1Corrupt
 	}
 	var nullBM RoaringView
 	if hasNull {
@@ -728,16 +834,14 @@ func OpenVFD1Into(raw []byte, dst *FuncDepView) error {
 	}
 	offsetsRaw := raw[oStart:dStart]
 	dataB := raw[dStart:eStart]
-	if binary.LittleEndian.Uint32(offsetsRaw[0:4]) != 0 {
+	lastOff, ok := vccValidateOffsets(offsetsRaw, int(cardB))
+	if !ok || lastOff != dataBLen {
 		return ErrVCC1Corrupt
 	}
-	prev := uint32(0)
 	var prevEntry []byte
+	prev := uint32(0)
 	for i := uint32(1); i <= cardB; i++ {
 		cur := binary.LittleEndian.Uint32(offsetsRaw[int(i)*4 : int(i)*4+4])
-		if cur < prev || cur > dataBLen {
-			return ErrVCC1Corrupt
-		}
 		entry := dataB[prev:cur]
 		if i > 1 && bytes.Compare(prevEntry, entry) >= 0 {
 			return ErrVCC1Corrupt
@@ -745,21 +849,15 @@ func OpenVFD1Into(raw []byte, dst *FuncDepView) error {
 		prevEntry = entry
 		prev = cur
 	}
-	if prev != dataBLen {
+	excRaw := raw[eStart:end]
+	if !vccValidateExcRows(excRaw, int(excCount), int(rows), 8) {
 		return ErrVCC1Corrupt
 	}
-	excRaw := raw[eStart:end]
-	var prevID uint32
 	for i := uint32(0); i < excCount; i++ {
-		id := binary.LittleEndian.Uint32(excRaw[int(i)*8 : int(i)*8+4])
 		cb := binary.LittleEndian.Uint32(excRaw[int(i)*8+4 : int(i)*8+8])
-		if id >= rows || (i > 0 && id <= prevID) {
-			return ErrVCC1Corrupt
-		}
 		if cb != VFDNullCode && cb >= cardB {
 			return ErrVCC1Corrupt
 		}
-		prevID = id
 	}
 
 	dst.raw = raw
@@ -778,17 +876,8 @@ func OpenVFD1Into(raw []byte, dst *FuncDepView) error {
 // colA's code at rowID (or VFDNullCode if colA is NULL). 0 B/op, 0 allocs/op warm.
 func (v *FuncDepView) LookupRowCode(rowID uint32, codeA uint32) uint32 {
 	if v.excCount > 0 {
-		lo, hi := 0, int(v.excCount)
-		for lo < hi {
-			mid := int(uint(lo+hi) >> 1)
-			id := binary.LittleEndian.Uint32(v.excRaw[mid*8 : mid*8+4])
-			if id < rowID {
-				lo = mid + 1
-			} else if id > rowID {
-				hi = mid
-			} else {
-				return binary.LittleEndian.Uint32(v.excRaw[mid*8+4 : mid*8+8])
-			}
+		if idx, hit := vccFindExcIndex(v.excRaw, int(v.excCount), 8, rowID); hit {
+			return binary.LittleEndian.Uint32(v.excRaw[idx*8+4 : idx*8+8])
 		}
 	}
 	if codeA == VFDNullCode {

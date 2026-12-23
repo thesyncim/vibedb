@@ -1,26 +1,10 @@
 package query
 
 import (
-	"encoding/binary"
 	"errors"
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
-)
-
-const (
-	vcc2CBOHdrLen    = 24
-	vcc2CBODirLen    = 20
-	vcc2CBOMaxCols   = 64
-	vcc2CBOKindInt64 = 1
-	vcc2CBOKindStr   = 2
-
-	vcc2CBOEncIntConst      uint8 = 0
-	vcc2CBOEncIntFOR        uint8 = 1
-	vcc2CBOEncIntAffine     uint8 = 2
-	vcc2CBOEncStrRaw        uint8 = 10
-	vcc2CBOEncStrDict       uint8 = 11
-	vcc2CBOEncStrFDFromDict uint8 = 12
 )
 
 // ErrVCC2CBOInvalid is returned when a VCC2 frame fails validation or exceeds CBO limits.
@@ -70,8 +54,8 @@ type VCC2CBOModel struct {
 	Rows      uint64
 	ColCount  int
 	EdgeCount int
-	Cols      [vcc2CBOMaxCols]VCC2CBOColMeta
-	corrBuf   [vcc2CBOMaxCols]storeio.VCS1CorrEntry
+	Cols      [storeio.VCCMaxCols]VCC2CBOColMeta
+	corrBuf   [storeio.VCCMaxCols]storeio.VCS1CorrEntry
 	corrCount int
 }
 
@@ -106,10 +90,9 @@ func ExtractVCC2CBOModelInto(tableID uint32, vcc2Raw []byte, fdOut *FDGraph, dst
 	}
 	colCount := view.ColCount()
 	rows := uint64(view.Rows())
-	if colCount <= 0 || colCount > vcc2CBOMaxCols {
+	if colCount <= 0 || colCount > storeio.VCCMaxCols {
 		return ErrVCC2CBOInvalid
 	}
-	payload := vcc2Raw[vcc2CBOHdrLen:]
 
 	*dst = VCC2CBOModel{
 		TableID:  tableID,
@@ -117,66 +100,58 @@ func ExtractVCC2CBOModelInto(tableID uint32, vcc2Raw []byte, fdOut *FDGraph, dst
 		ColCount: colCount,
 	}
 
-	// Pass 1: extract per-column directory metadata & affine parameters.
+	// Pass 1: read validated zero-copy column metadata directly from the canonical VCC view.
 	for c := range colCount {
-		de := payload[c*vcc2CBODirLen : (c+1)*vcc2CBODirLen]
-		kind := de[0]
-		enc := de[1]
-		parent := int(int8(de[2]))
-		bw := de[3]
-		off := int(binary.LittleEndian.Uint32(de[4:8]))
-		dLen := int(binary.LittleEndian.Uint32(de[8:12]))
-		dictN := binary.LittleEndian.Uint32(de[12:16])
-		excN := binary.LittleEndian.Uint32(de[16:20])
-
+		vm, ok := view.ColumnMeta(c)
+		if !ok {
+			return ErrVCC2CBOInvalid
+		}
 		var excRate float64
-		if rows > 0 && excN > 0 {
-			excRate = float64(excN) / float64(rows)
+		if rows > 0 && vm.ExcCount > 0 {
+			excRate = float64(vm.ExcCount) / float64(rows)
 			if excRate > 1 {
 				excRate = 1
 			}
 		}
 		cm := VCC2CBOColMeta{
-			Kind:      kind,
-			Encoding:  enc,
-			Parent:    parent,
-			BitWidth:  bw,
-			DictCount: dictN,
-			ExcCount:  excN,
+			Kind:      uint8(vm.Kind),
+			Encoding:  vm.Encoding,
+			Parent:    vm.Parent,
+			BitWidth:  vm.BitWidth,
+			DictCount: vm.DictCount,
+			ExcCount:  vm.ExcCount,
 			ExcRate:   excRate,
 		}
-		switch enc {
-		case vcc2CBOEncIntConst:
+		switch vm.Encoding {
+		case storeio.VCCEncIntConst:
 			if rows > 0 {
 				cm.NDV = 1
 			}
-		case vcc2CBOEncIntFOR:
-			if bw >= 62 {
+		case storeio.VCCEncIntFOR:
+			if vm.BitWidth >= 62 {
 				cm.NDV = rows
 			} else {
-				est := uint64(1) << bw
+				est := uint64(1) << vm.BitWidth
 				if rows > 0 && est > rows {
 					est = rows
 				}
 				cm.NDV = est
 			}
-		case vcc2CBOEncIntAffine:
-			if off+26 <= len(payload) && dLen >= 26 {
-				cm.Div = binary.LittleEndian.Uint32(payload[off+2 : off+6])
-				cm.Mul = int64(binary.LittleEndian.Uint64(payload[off+6 : off+14]))
-				cm.Bias = int64(binary.LittleEndian.Uint64(payload[off+14 : off+22]))
-			}
-			cm.ResidualBW = bw
+		case storeio.VCCEncIntAffine:
+			cm.Div = vm.Div
+			cm.Mul = vm.Mul
+			cm.Bias = vm.Bias
+			cm.ResidualBW = vm.BitWidth
 			cm.NDV = rows
-		case vcc2CBOEncStrDict:
-			cm.NDV = uint64(dictN)
-		case vcc2CBOEncStrFDFromDict:
-			cm.NDV = uint64(dictN)
-			cm.ExactFD = excN == 0
-		case vcc2CBOEncStrRaw:
+		case storeio.VCCEncStrDict:
+			cm.NDV = uint64(vm.DictCount)
+		case storeio.VCCEncStrFDFromDict:
+			cm.NDV = uint64(vm.DictCount)
+			cm.ExactFD = vm.ExcCount == 0
+		case storeio.VCCEncStrRaw:
 			cm.NDV = rows
 		}
-		if parent >= 0 {
+		if vm.Parent >= 0 {
 			dst.EdgeCount++
 		}
 		dst.Cols[c] = cm
@@ -202,7 +177,7 @@ func ExtractVCC2CBOModelInto(tableID uint32, vcc2Raw []byte, fdOut *FDGraph, dst
 			ColB: colB,
 		}
 		switch cm.Encoding {
-		case vcc2CBOEncStrFDFromDict:
+		case storeio.VCCEncStrFDFromDict:
 			ce.Flags = storeio.VCS1CorrFlagVFD1
 			fdMilli := uint16(1000)
 			if rows > 0 && cm.ExcCount > 0 {
@@ -247,7 +222,7 @@ func ExtractVCC2CBOModelInto(tableID uint32, vcc2Raw []byte, fdOut *FDGraph, dst
 				})
 			}
 
-		case vcc2CBOEncIntAffine:
+		case storeio.VCCEncIntAffine:
 			ce.Flags = storeio.VCS1CorrFlagVCD1
 			corrMag := int64(math.Round(1000.0 * (1.0 - cm.ExcRate) * (1.0 - float64(cm.ResidualBW)/64.0)))
 			if corrMag < 0 {
@@ -312,7 +287,7 @@ func (m *VCC2CBOModel) FDChainDetermines(detCol, depCol int) (ok bool, hops int,
 	for step := range m.ColCount {
 		cm := &m.Cols[cur]
 		p := cm.Parent
-		if p < 0 || cm.Encoding != vcc2CBOEncStrFDFromDict {
+		if p < 0 || cm.Encoding != storeio.VCCEncStrFDFromDict {
 			return false, 0, 0
 		}
 		pExact *= (1.0 - cm.ExcRate)
@@ -367,7 +342,7 @@ func (m *VCC2CBOModel) EstimateConjunctiveSelectivity(preds []VCC2CBOPredicate) 
 	}
 
 	// Track which columns are constrained by preds using fixed stack arrays (0 allocs).
-	var predOf [vcc2CBOMaxCols]int
+	var predOf [storeio.VCCMaxCols]int
 	for i := range m.ColCount {
 		predOf[i] = -1
 	}
@@ -391,14 +366,14 @@ func (m *VCC2CBOModel) EstimateConjunctiveSelectivity(preds []VCC2CBOPredicate) 
 
 		// Case 1: String FD chain (city -> state -> country -> tz, exact or approximate).
 		// Walk upward to the closest constrained ancestor; accumulate exactness product.
-		if cm.Encoding == vcc2CBOEncStrFDFromDict {
+		if cm.Encoding == storeio.VCCEncStrFDFromDict {
 			folded := false
 			cur := c
 			pExact := 1.0
 			for step := 0; step < m.ColCount; step++ {
 				curM := &m.Cols[cur]
 				par := curM.Parent
-				if par < 0 || curM.Encoding != vcc2CBOEncStrFDFromDict {
+				if par < 0 || curM.Encoding != storeio.VCCEncStrFDFromDict {
 					break
 				}
 				pExact *= (1.0 - curM.ExcRate)
@@ -422,7 +397,7 @@ func (m *VCC2CBOModel) EstimateConjunctiveSelectivity(preds []VCC2CBOPredicate) 
 		}
 
 		// Case 2: Affine / rational int64 edge (orderdate -> shipdate -> receiptdate, price -> total).
-		if cm.Encoding == vcc2CBOEncIntAffine && cm.Parent >= 0 {
+		if cm.Encoding == storeio.VCCEncIntAffine && cm.Parent >= 0 {
 			if pi := predOf[cm.Parent]; pi >= 0 {
 				pp := &preds[pi]
 				cond := s
