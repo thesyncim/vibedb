@@ -2129,6 +2129,231 @@ func primaryExactIndexPageBound(
 	return total, nil
 }
 
+type exactBulkTermMeta struct {
+	off    uint32
+	length uint32
+}
+
+type exactBulkTermSlot struct {
+	hash   uint64
+	termID uint32 // 1-based; 0 means empty slot
+	_      uint32
+}
+
+type exactBulkPostingSlot struct {
+	key  uint64 // uint64(termID)<<32 | uint64(tileID); 0 means empty slot
+	bits uint64
+}
+
+// exactBulkTermCollector accumulates (term, tileID, bit) postings in flat,
+// pointer-free open-addressed tables, avoiding per-term heap-allocated Go maps
+// during bulk exact-index builds.
+type exactBulkTermCollector struct {
+	termArena    []byte
+	termMeta     []exactBulkTermMeta
+	termSlots    []exactBulkTermSlot
+	postingSlots []exactBulkPostingSlot
+	postingCount int
+}
+
+func exactBulkMix64(x uint64) uint64 {
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	return x ^ (x >> 31)
+}
+
+func (c *exactBulkTermCollector) termBytes(termID uint32) []byte {
+	meta := c.termMeta[termID-1]
+	return c.termArena[meta.off : meta.off+meta.length]
+}
+
+func (c *exactBulkTermCollector) growTerms() {
+	nextSize := len(c.termSlots) * 2
+	if nextSize < 16 {
+		nextSize = 16
+	}
+	next := make([]exactBulkTermSlot, nextSize)
+	mask := uint64(nextSize - 1)
+	for _, slot := range c.termSlots {
+		if slot.termID == 0 {
+			continue
+		}
+		idx := slot.hash & mask
+		for next[idx].termID != 0 {
+			idx = (idx + 1) & mask
+		}
+		next[idx] = slot
+	}
+	c.termSlots = next
+}
+
+func (c *exactBulkTermCollector) growPostings() {
+	nextSize := len(c.postingSlots) * 2
+	if nextSize < 16 {
+		nextSize = 16
+	}
+	next := make([]exactBulkPostingSlot, nextSize)
+	mask := uint64(nextSize - 1)
+	for _, slot := range c.postingSlots {
+		if slot.key == 0 {
+			continue
+		}
+		idx := exactBulkMix64(slot.key) & mask
+		for next[idx].key != 0 {
+			idx = (idx + 1) & mask
+		}
+		next[idx] = slot
+	}
+	c.postingSlots = next
+}
+
+func (c *exactBulkTermCollector) internTerm(key []byte) (uint32, error) {
+	if (len(c.termMeta)+1)*10 > len(c.termSlots)*7 {
+		c.growTerms()
+	}
+	h := exactContribHash(key)
+	mask := uint64(len(c.termSlots) - 1)
+	idx := h & mask
+	for {
+		slot := c.termSlots[idx]
+		if slot.termID == 0 {
+			if uint64(len(c.termMeta)) >= uint64(^uint32(0)) ||
+				uint64(len(c.termArena))+uint64(len(key)) > uint64(^uint32(0)) {
+				return 0, storeio.ErrInvalidWrite
+			}
+			off := uint32(len(c.termArena))
+			c.termArena = append(c.termArena, key...)
+			c.termMeta = append(c.termMeta, exactBulkTermMeta{
+				off:    off,
+				length: uint32(len(key)),
+			})
+			termID := uint32(len(c.termMeta))
+			c.termSlots[idx] = exactBulkTermSlot{hash: h, termID: termID}
+			return termID, nil
+		}
+		if slot.hash == h && bytes.Equal(c.termBytes(slot.termID), key) {
+			return slot.termID, nil
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+func (c *exactBulkTermCollector) add(key []byte, tileID uint32, bit uint64) error {
+	termID, err := c.internTerm(key)
+	if err != nil {
+		return err
+	}
+	if (c.postingCount+1)*10 > len(c.postingSlots)*7 {
+		c.growPostings()
+	}
+	pkey := uint64(termID)<<32 | uint64(tileID)
+	mask := uint64(len(c.postingSlots) - 1)
+	idx := exactBulkMix64(pkey) & mask
+	for {
+		slot := &c.postingSlots[idx]
+		if slot.key == 0 {
+			slot.key = pkey
+			slot.bits = bit
+			c.postingCount++
+			return nil
+		}
+		if slot.key == pkey {
+			slot.bits |= bit
+			return nil
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+func (c *exactBulkTermCollector) buildTerms(storeID [16]byte) ([]storeio.IndexTermLeafTerm, error) {
+	termCount := len(c.termMeta)
+	if termCount == 0 {
+		return nil, nil
+	}
+	order := make([]uint32, termCount)
+	for i := range order {
+		order[i] = uint32(i + 1)
+	}
+	slices.SortFunc(order, func(a, b uint32) int {
+		return bytes.Compare(c.termBytes(a), c.termBytes(b))
+	})
+	ranks := make([]uint32, termCount)
+	for rank, termID := range order {
+		ranks[termID-1] = uint32(rank)
+	}
+	offsets := make([]int, termCount+1)
+	for _, slot := range c.postingSlots {
+		if slot.key == 0 {
+			continue
+		}
+		termID := uint32(slot.key >> 32)
+		offsets[ranks[termID-1]+1]++
+	}
+	for i := 1; i <= termCount; i++ {
+		offsets[i] += offsets[i-1]
+	}
+	cursors := make([]int, termCount)
+	copy(cursors, offsets[:termCount])
+	postingSlab := make([]storeio.IndexTermLeafPosting, c.postingCount)
+	for _, slot := range c.postingSlots {
+		if slot.key == 0 {
+			continue
+		}
+		termID := uint32(slot.key >> 32)
+		tileID := uint32(slot.key)
+		rank := ranks[termID-1]
+		pos := cursors[rank]
+		cursors[rank] = pos + 1
+		postingSlab[pos] = storeio.IndexTermLeafPosting{
+			Posting: storeio.TermPosting{
+				TileID: tileID,
+				Rows:   uint16(bits.OnesCount64(slot.bits)),
+			},
+			Live:       &primaryExactChunk0LiveSentinel,
+			Chunk0Bits: slot.bits,
+			Chunk0Only: true,
+		}
+	}
+	out := make([]storeio.IndexTermLeafTerm, termCount)
+	for rank, termID := range order {
+		record, ok := storeio.OpenIndexTermKeyRecord(storeID, c.termBytes(termID))
+		if !ok {
+			return nil, fmt.Errorf(
+				"%w: canonical exact term", storeio.ErrInvalidWrite,
+			)
+		}
+		start, end := offsets[rank], offsets[rank+1]
+		postings := postingSlab[start:end:end]
+		if len(postings) > 1 {
+			if len(postings) <= 16 {
+				for i := 1; i < len(postings); i++ {
+					p := postings[i]
+					j := i - 1
+					for j >= 0 && postings[j].Posting.TileID > p.Posting.TileID {
+						postings[j+1] = postings[j]
+						j--
+					}
+					postings[j+1] = p
+				}
+			} else {
+				slices.SortFunc(postings, func(a, b storeio.IndexTermLeafPosting) int {
+					if a.Posting.TileID < b.Posting.TileID {
+						return -1
+					}
+					if a.Posting.TileID > b.Posting.TileID {
+						return 1
+					}
+					return 0
+				})
+			}
+		}
+		out[rank] = storeio.IndexTermLeafTerm{Key: record, Postings: postings}
+	}
+	return out, nil
+}
+
 // buildPrimaryExactIndexes derives every physical index's posting tiles from
 // the placements the primary build assigned each row, cuts each index's term
 // sequence into spanned leaves through the shared content-defined cutter,
@@ -2145,24 +2370,9 @@ func buildPrimaryExactIndexes(
 	if len(indexes) == 0 {
 		return storeio.PageRef{}, nil
 	}
-	live := make(map[uint32]*[storeio.TermPostingTileChunks]uint64)
-	for _, placement := range placements {
-		tileID := uint32(placement.Bucket)<<2 | uint32(placement.Slot>>6)
-		mask := live[tileID]
-		if mask == nil {
-			mask = new([storeio.TermPostingTileChunks]uint64)
-			live[tileID] = mask
-		}
-		mask[0] |= uint64(1) << uint(placement.Slot&63)
-	}
-
-	byIndex := make([]map[string]map[uint32]uint64, len(indexes))
-	for i := range byIndex {
-		byIndex[i] = make(map[string]map[uint32]uint64)
-	}
+	byIndex := make([]exactBulkTermCollector, len(indexes))
 	var components [store.MaxIndexColumns]storeio.IndexTermComponent
 	var canonical [storeio.IndexTermMaxKeyBytes]byte
-	var termArena []byte
 	for row, record := range records {
 		placement := placements[row]
 		tileID := uint32(placement.Bucket)<<2 | uint32(placement.Slot>>6)
@@ -2178,15 +2388,9 @@ func buildPrimaryExactIndexes(
 			if !present {
 				continue
 			}
-			indexTerms := byIndex[indexID]
-			postings := indexTerms[string(key)]
-			if postings == nil {
-				postings = make(map[uint32]uint64)
-				start := len(termArena)
-				termArena = append(termArena, key...)
-				indexTerms[byteview.String(termArena[start:len(termArena):len(termArena)])] = postings
+			if err := byIndex[indexID].add(key, tileID, bit); err != nil {
+				return storeio.PageRef{}, err
 			}
-			postings[tileID] |= bit
 		}
 	}
 
@@ -2194,11 +2398,12 @@ func buildPrimaryExactIndexes(
 	rootEntries := make([]storeio.PrimaryExactRootEntry, len(indexes))
 	var catalogPages []storeio.PageRef
 	for indexID := range indexes {
-		ordered, err := buildPrimaryExactTerms(sink.StoreIdentity(), byIndex[indexID], live)
+		ordered, err := byIndex[indexID].buildTerms(sink.StoreIdentity())
 		if err != nil {
 			return storeio.PageRef{}, err
 		}
 		if len(ordered) == 0 {
+			byIndex[indexID] = exactBulkTermCollector{}
 			continue
 		}
 		pack, packErr := newPrimaryExactPackBuilder(
@@ -2243,6 +2448,7 @@ func buildPrimaryExactIndexes(
 		rootEntries[indexID] = storeio.PrimaryExactRootEntry{
 			Catalog: catalogRef, LeafCount: uint32(len(staged)),
 		}
+		byIndex[indexID] = exactBulkTermCollector{}
 	}
 	rootPage, err := sink.AllocatePage(storeio.PagePrimaryExactRoot, pageSize, 0)
 	if err != nil {
