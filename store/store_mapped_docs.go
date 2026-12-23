@@ -401,7 +401,11 @@ func (s *Segment) NarrowAt(i int, ref ShapeTapeRef, ordinal int) ShapeNarrowValu
 		value.Info = uint32(s.source[off+4]) << document.InfoKindShift
 	default:
 		off := persistAlign8(srcEnd) + uint64(ordinal)*uint64(unsafe.Sizeof(ShapeNarrowValue{}))
-		value = *(*ShapeNarrowValue)(unsafe.Pointer(&s.source[off]))
+		b := s.source[off : off+8]
+		value = ShapeNarrowValue{
+			Span: binary.LittleEndian.Uint32(b[0:4]),
+			Info: binary.LittleEndian.Uint32(b[4:8]),
+		}
 	}
 	runtime.KeepAlive(s.mappedDocs)
 	return value

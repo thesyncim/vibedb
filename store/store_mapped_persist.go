@@ -23,10 +23,7 @@ const (
 // persistNativeLittleEndian reports whether the host stores integers
 // little-endian, so the bulk entry sections can be aliased (native) or must be
 // decoded word by word (big-endian). Determined once at init.
-var persistNativeLittleEndian = func() bool {
-	x := uint16(1)
-	return *(*byte)(unsafe.Pointer(&x)) == 1
-}()
+var persistNativeLittleEndian = binary.NativeEndian.Uint16([]byte{1, 0}) == 1
 
 // persistAlign8 rounds n up to the next multiple of eight, the alignment the
 // entry sections take so an aliased IndexEntry view meets its 4-byte load
