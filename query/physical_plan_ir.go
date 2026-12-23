@@ -55,6 +55,8 @@ const (
 	JoinHashRepartition
 	JoinMerge
 	JoinNestedLoop
+	JoinSemi
+	JoinAnti
 )
 
 // String returns the canonical join strategy name.
@@ -66,6 +68,10 @@ func (j PhysicalJoinStrategy) String() string {
 		return "MergeJoin"
 	case JoinNestedLoop:
 		return "NestedLoop"
+	case JoinSemi:
+		return "SemiJoin"
+	case JoinAnti:
+		return "AntiJoin"
 	default:
 		return "HashBroadcast"
 	}
