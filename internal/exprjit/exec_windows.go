@@ -242,7 +242,15 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 	}
 	c.mu.Unlock()
 
-	raw, noNullRaw, err := emitAndVerifyHost(vp)
+	optP, optErr := Optimize(&vp.Program)
+	optVP := vp
+	if optErr == nil {
+		if ovp, verr := VerifyIR(optP); verr == nil {
+			optVP = ovp
+		}
+	}
+
+	raw, noNullRaw, err := emitAndVerifyHost(optVP)
 	if err != nil {
 		return nil, err
 	}
@@ -254,7 +262,7 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 
 	e := &execEntry{
 		fp:            vp.FP,
-		vp:            vp,
+		vp:            optVP,
 		base:          base,
 		allocLen:      allocLen,
 		codePtr:       codePtr,
@@ -262,7 +270,8 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 		native:        true,
 	}
 	e.refs.Store(1)
-	probe := &CompiledProgram{entry: e, vp: vp}
+	probe := &CompiledProgram{entry: e, vp: optVP}
+	// Self-check optimized native code directly against the UNOPTIMIZED oracle vp.
 	if err := VerifyCompiledAgainstOracle(probe, vp); err != nil {
 		e.dropRef()
 		fb := &execEntry{fp: vp.FP, vp: vp, native: false}

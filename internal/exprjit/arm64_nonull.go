@@ -669,6 +669,19 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 				if pl.loc[i] < 0 {
 					storeVal(i, dst)
 				}
+			case OpInBitset64:
+				ra := loadVal(int(n.A), a64TmpA)
+				a.loadImm64(a64TmpB, n.Imm)
+				a.sub(a64TmpA, ra, a64TmpB)
+				a.loadImm64(a64TmpB, int64(n.Mask))
+				a.lsrv(a64TmpB, a64TmpB, a64TmpA)
+				a.movZ(a64TmpC, 1, 0)
+				a.and(a64TmpB, a64TmpB, a64TmpC)
+				a.cmpImm(a64TmpA, 64)
+				a.csel(dst, a64TmpB, a64XZR, a64CondCC)
+				if pl.loc[i] < 0 {
+					storeVal(i, dst)
+				}
 			}
 		}
 

@@ -213,6 +213,14 @@ func EvalInterpreted(p *Program, in *EvalInput, res *EvalResult) error {
 					vals[i] = vals[n.A] % n.Imm
 				}
 				nulls[i] = nulls[n.A]
+			case OpInBitset64:
+				d := uint64(vals[n.A]) - uint64(n.Imm)
+				if d < 64 && ((n.Mask>>d)&1) != 0 {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = nulls[n.A]
 			}
 		}
 

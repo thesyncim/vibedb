@@ -250,7 +250,15 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 	}
 	c.mu.Unlock()
 
-	raw, noNullRaw, err := emitAndVerifyHost(vp)
+	optP, optErr := Optimize(&vp.Program)
+	optVP := vp
+	if optErr == nil {
+		if ovp, verr := VerifyIR(optP); verr == nil {
+			optVP = ovp
+		}
+	}
+
+	raw, noNullRaw, err := emitAndVerifyHost(optVP)
 	if err != nil {
 		// Verifier failures are hard security errors, never silently ignored.
 		return nil, err
@@ -265,14 +273,15 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 
 	probeEntry := &execEntry{
 		fp:            vp.FP,
-		vp:            vp,
+		vp:            optVP,
 		mem:           mem,
 		codePtr:       codePtr,
 		codeNoNullPtr: noNullPtr,
 		native:        true,
 	}
 	probeEntry.refs.Store(1)
-	probe := &CompiledProgram{entry: probeEntry, vp: vp}
+	probe := &CompiledProgram{entry: probeEntry, vp: optVP}
+	// Self-check optimized native machine code directly against the UNOPTIMIZED oracle vp.
 	if err := VerifyCompiledAgainstOracle(probe, vp); err != nil {
 		// Fail closed to pure-Go interpreter if oracle self-check detects any mismatch.
 		probeEntry.dropRef()

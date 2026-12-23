@@ -134,6 +134,11 @@ func VerifyIR(p *Program) (*VerifiedProgram, error) {
 				return nil, err
 			}
 			types[i] = TypeInt64
+		case OpInBitset64:
+			if err := checkRef(n.A, i, TypeInt64); err != nil {
+				return nil, err
+			}
+			types[i] = TypeBool
 		default:
 			return nil, fmt.Errorf("%w: node %d invalid op %d", ErrInvalidIR, i, n.Op)
 		}

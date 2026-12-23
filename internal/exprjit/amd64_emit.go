@@ -456,6 +456,22 @@ func EmitAMD64(vp *VerifiedProgram) ([]byte, error) {
 			storeNode(i, x64RAX)
 			getNull(x64RAX, int(n.A))
 			setNullBit(i, x64RAX)
+		case OpInBitset64:
+			loadNode(x64RAX, int(n.A))
+			a.movImm64(x64RCX, n.Imm)
+			a.subRR(x64RAX, x64RCX)
+			a.movRR(x64RCX, x64RAX)
+			a.movImm64(x64RDX, int64(n.Mask))
+			a.shrCL(x64RDX)
+			a.movImm64(x64R9, 1)
+			a.andRR(x64RDX, x64R9)
+			a.movImm64(x64RCX, 64)
+			a.cmpRR(x64RAX, x64RCX)
+			a.movImm64(x64RCX, 0)
+			a.cmovCC(x64CondAE, x64RDX, x64RCX)
+			storeNode(i, x64RDX)
+			getNull(x64RAX, int(n.A))
+			setNullBit(i, x64RAX)
 		}
 	}
 

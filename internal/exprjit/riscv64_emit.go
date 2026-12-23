@@ -512,6 +512,18 @@ func EmitRISCV64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			storeNode(i, rvT0)
 			getNull(rvT0, int(n.A))
 			setNullBit(i, rvT0)
+		case OpInBitset64:
+			loadNode(rvT0, int(n.A))
+			a.loadImm64(rvT1, n.Imm)
+			a.sub(rvT0, rvT0, rvT1)
+			a.loadImm64(rvT1, int64(n.Mask))
+			a.srl(rvT1, rvT1, rvT0)
+			a.andi(rvT1, rvT1, 1)
+			a.sltiu(rvT0, rvT0, 64)
+			a.and(rvT0, rvT1, rvT0)
+			storeNode(i, rvT0)
+			getNull(rvT0, int(n.A))
+			setNullBit(i, rvT0)
 		}
 	}
 

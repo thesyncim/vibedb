@@ -166,6 +166,16 @@ func emitRISCV64NoNullMode(vp *VerifiedProgram, unroll bool) ([]uint32, []byte, 
 				a.ld(rvT0, rvA5, int32(n.A)*8)
 				a.emitMagicDivMod(rvT0, rvT0, n.Imm, true)
 				a.sd(rvA5, rvT0, off)
+			case OpInBitset64:
+				a.ld(rvT0, rvA5, int32(n.A)*8)
+				a.loadImm64(rvT1, n.Imm)
+				a.sub(rvT0, rvT0, rvT1)
+				a.loadImm64(rvT1, int64(n.Mask))
+				a.srl(rvT1, rvT1, rvT0)
+				a.andi(rvT1, rvT1, 1)
+				a.sltiu(rvT0, rvT0, 64)
+				a.and(rvT0, rvT1, rvT0)
+				a.sd(rvA5, rvT0, off)
 			}
 		}
 
