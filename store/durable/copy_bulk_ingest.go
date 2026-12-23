@@ -122,6 +122,9 @@ type CopyBulkIterSource struct {
 	mark      int
 	save      int
 	canonical bool
+	holes     int
+	segLens   []uint16
+	lensAt    func(i int) []uint16
 	at        func(i int) (key, value []byte)
 }
 
@@ -146,6 +149,35 @@ func (s *CopyBulkIterSource) SetCanonical(enabled bool) *CopyBulkIterSource {
 // canonical JSON documents.
 func (s *CopyBulkIterSource) PrevalidatedCanonical() bool {
 	return s != nil && s.canonical
+}
+
+// SetFixedSchema attaches static-segment lengths and a per-row hole-length
+// accessor so IngestSorted builds compact primary leaves directly without
+// re-parsing JSON documents.
+func (s *CopyBulkIterSource) SetFixedSchema(holes int, segLens []uint16, lensAt func(i int) []uint16) *CopyBulkIterSource {
+	if s == nil || holes <= 0 || len(segLens) != holes+1 || lensAt == nil {
+		return s
+	}
+	s.holes = holes
+	s.segLens = segLens
+	s.lensAt = lensAt
+	return s
+}
+
+// BulkFixedSchema returns the fixed-schema descriptor for s, if configured.
+func (s *CopyBulkIterSource) BulkFixedSchema() (holes int, segLens []uint16, ok bool) {
+	if s == nil || s.holes <= 0 || len(s.segLens) != s.holes+1 || s.lensAt == nil {
+		return 0, nil, false
+	}
+	return s.holes, s.segLens, true
+}
+
+// BulkRowHoleLens returns the hole lengths for the row most recently yielded by Next.
+func (s *CopyBulkIterSource) BulkRowHoleLens() []uint16 {
+	if s == nil || s.lensAt == nil || s.mark < 0 || s.mark >= s.count {
+		return nil
+	}
+	return s.lensAt(s.mark)
 }
 
 // Next yields the next row from at.

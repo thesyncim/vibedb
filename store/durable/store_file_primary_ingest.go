@@ -121,6 +121,15 @@ type ingestWorkspace struct {
 	stats     IngestStats
 	canonical bool
 
+	hasBulkShape      bool
+	bulkHoles         int
+	bulkStaticBytes   int
+	bulkSegLens       []uint16
+	bulkHeadLens      []uint16
+	bulkHoleLens      []uint16
+	savedBulkShape    bool
+	savedBulkHoleLens []uint16
+
 	// head is the next unconsumed source row, borrowed from the source.
 	headKey, headValue []byte
 	headRemove, headOK bool
@@ -243,6 +252,7 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 		if c.primaryUnifiedBuilder != nil {
 			c.primaryUnifiedBuilder.SetBulkFSSTHints(false)
 			c.primaryUnifiedBuilder.SetBulkCanonical(false)
+			c.primaryUnifiedBuilder.SetBulkFixedSchema(0, 0, nil, nil)
 		}
 	}()
 	if c.primaryUnifiedBuilder != nil {
@@ -313,6 +323,8 @@ func (ws *ingestWorkspace) save() {
 	ws.savedArena = append(ws.savedArena[:0], ws.arena...)
 	ws.savedHeadOK, ws.savedDone = ws.headOK, ws.srcDone
 	ws.savedLastKey = append(ws.savedLastKey[:0], ws.lastKey...)
+	ws.savedBulkShape = ws.hasBulkShape
+	ws.savedBulkHoleLens = append(ws.savedBulkHoleLens[:0], ws.bulkHoleLens...)
 	ws.src.Mark()
 }
 
@@ -322,6 +334,8 @@ func (c *Table) ingestRestore(ws *ingestWorkspace) error {
 	ws.spans = append(ws.spans[:0], ws.savedSpans...)
 	ws.arena = append(ws.arena[:0], ws.savedArena...)
 	ws.lastKey = append(ws.lastKey[:0], ws.savedLastKey...)
+	ws.hasBulkShape = ws.savedBulkShape
+	ws.bulkHoleLens = append(ws.bulkHoleLens[:0], ws.savedBulkHoleLens...)
 	if err := ws.src.Rewind(); err != nil {
 		return err
 	}
@@ -339,6 +353,27 @@ func (ws *ingestWorkspace) reset(src IngestSource) {
 		ws.canonical = cs.PrevalidatedCanonical()
 	} else {
 		ws.canonical = false
+	}
+	ws.hasBulkShape = false
+	ws.bulkHoles = 0
+	ws.bulkStaticBytes = 0
+	ws.bulkSegLens = nil
+	ws.bulkHeadLens = nil
+	ws.bulkHoleLens = ws.bulkHoleLens[:0]
+	if fs, ok := src.(interface {
+		BulkFixedSchema() (holes int, segLens []uint16, ok bool)
+		BulkRowHoleLens() []uint16
+	}); ok {
+		if holes, segLens, fok := fs.BulkFixedSchema(); fok && holes > 0 && len(segLens) == holes+1 {
+			staticBytes := 0
+			for _, l := range segLens {
+				staticBytes += int(l)
+			}
+			ws.hasBulkShape = true
+			ws.bulkHoles = holes
+			ws.bulkStaticBytes = staticBytes
+			ws.bulkSegLens = segLens
+		}
 	}
 	ws.headOK, ws.srcDone = false, false
 	ws.lastKey = ws.lastKey[:0]
@@ -391,6 +426,13 @@ func (c *Table) ingestAdvance(ws *ingestWorkspace, count bool) error {
 		}
 	}
 	ws.headKey, ws.headValue, ws.headRemove, ws.headOK = key, value, remove, true
+	if ws.hasBulkShape {
+		if fs, ok := ws.src.(interface{ BulkRowHoleLens() []uint16 }); ok {
+			ws.bulkHeadLens = fs.BulkRowHoleLens()
+		} else {
+			ws.bulkHeadLens = nil
+		}
+	}
 	return nil
 }
 
@@ -608,6 +650,9 @@ func (c *Table) ingestLeaf(
 	if err != nil {
 		return false, err
 	}
+	if len(old) != 0 {
+		ws.hasBulkShape = false
+	}
 	ws.stats.LeavesRewritten++
 	ws.retired = append(ws.retired, leaf.ref)
 	// The first output leaf takes over the leaf's identity and fence.
@@ -728,8 +773,16 @@ func (c *Table) ingestAppendRange(ws *ingestWorkspace, upper []byte) (bool, erro
 // chain when it does not fit inline.
 func (c *Table) ingestAppendHead(ws *ingestWorkspace) error {
 	if c.primaryOverflowValueIsInline(len(ws.headValue)) {
+		if ws.hasBulkShape {
+			if len(ws.bulkHeadLens) == ws.bulkHoles {
+				ws.bulkHoleLens = append(ws.bulkHoleLens, ws.bulkHeadLens...)
+			} else {
+				ws.hasBulkShape = false
+			}
+		}
 		return ws.appendRow(ws.headKey, storeio.CommonPrimaryLeafValue{Inline: ws.headValue})
 	}
+	ws.hasBulkShape = false
 	head, err := c.stagePrimaryOverflowChain(ws.tx, ws.headValue, ws.generation)
 	if err != nil {
 		return err
@@ -791,7 +844,13 @@ func (c *Table) ingestCut(ws *ingestWorkspace, final bool) error {
 				Slot: uint8(i),
 			})
 		}
+		if ws.hasBulkShape && len(ws.bulkHoleLens) >= window*ws.bulkHoles {
+			c.primaryUnifiedBuilder.SetBulkFixedSchema(ws.bulkHoles, ws.bulkStaticBytes, ws.bulkSegLens, ws.bulkHoleLens)
+		} else {
+			c.primaryUnifiedBuilder.SetBulkFixedSchema(0, 0, nil, nil)
+		}
 		n, payload, err := storeio.FitCompactPrimaryStripePrefix(ws.records, c.primaryUnifiedBuilder, ws.hint)
+		c.primaryUnifiedBuilder.SetBulkFixedSchema(0, 0, nil, nil)
 		if err != nil {
 			return err
 		}
@@ -831,6 +890,15 @@ func (c *Table) ingestCut(ws *ingestWorkspace, final bool) error {
 
 // shift drops the first n pending rows and compacts the arena.
 func (ws *ingestWorkspace) shift(n int) {
+	if ws.hasBulkShape {
+		off := n * ws.bulkHoles
+		if n == len(ws.spans) || off >= len(ws.bulkHoleLens) {
+			ws.bulkHoleLens = ws.bulkHoleLens[:0]
+		} else {
+			copy(ws.bulkHoleLens, ws.bulkHoleLens[off:])
+			ws.bulkHoleLens = ws.bulkHoleLens[:len(ws.bulkHoleLens)-off]
+		}
+	}
 	if n == len(ws.spans) {
 		ws.spans, ws.arena = ws.spans[:0], ws.arena[:0]
 		return

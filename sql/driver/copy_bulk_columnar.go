@@ -254,6 +254,28 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 		state.statementRevision = state.conflictRevision
 		t.tables[layout.name] = state
 	}
+	if state.copyHoleCount == 0 {
+		var segLens []uint16
+		segOK := true
+		for i := range colMeta {
+			if colMeta[i].inputIdx < 0 {
+				continue
+			}
+			// Leading '{' for first emitted field or ',' for subsequent fields, plus quotedKey.
+			sl := 1 + len(colMeta[i].quotedKey)
+			if sl > 0xFFFF {
+				segOK = false
+				break
+			}
+			segLens = append(segLens, uint16(sl))
+		}
+		if segOK && len(segLens) > 0 {
+			segLens = append(segLens, 1) // trailing '}'
+			state.copySegLens = segLens
+			state.copyHoleCount = len(segLens) - 1
+			state.copyHoleLensOK = true
+		}
+	}
 	checkDisk := state.snapshot != nil && !state.snapshot.IsEmpty()
 	db.mu.Unlock()
 
