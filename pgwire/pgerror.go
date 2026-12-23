@@ -3,10 +3,11 @@ package pgwire
 import (
 	"context"
 	"errors"
-	"reflect"
+	"runtime"
 	"strconv"
 	"syscall"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
@@ -180,33 +181,42 @@ const maxProtocolErrorTreeNodes = 1024
 // Runtime/storage errors are small trees, so the bound also fails closed on a
 // hostile or accidentally unbounded custom wrapper without constraining any
 // legitimate chain.
+type errorHeader struct {
+	typ  uintptr
+	data uintptr
+}
+
+func errorNodeID(e error) errorHeader {
+	return *(*errorHeader)(unsafe.Pointer(&e))
+}
+
 func errorTreeAcyclic(root error) bool {
 	if root == nil {
 		return true
 	}
+	defer runtime.KeepAlive(root)
 	// Fast path: walk linear single-unwrap chains up to 16 nodes with zero
 	// heap allocations. Fall back to the full DFS on any errors.Join fan-out
-	// or deeper chain.
+	// or deeper chain. Comparing the 2-word interface header identifies cycles
+	// without reflect and never panics on uncomparable error types.
 	const inlineCap = 16
-	var seen [inlineCap]error
+	var seen [inlineCap]errorHeader
 	seenN := 0
 	cur := root
 	linear := true
 	for cur != nil {
-		comparable := reflect.TypeOf(cur).Comparable()
-		if comparable {
-			for i := 0; i < seenN; i++ {
-				if seen[i] == cur {
-					return false
-				}
+		id := errorNodeID(cur)
+		for i := 0; i < seenN; i++ {
+			if seen[i] == id {
+				return false
 			}
-			if seenN >= inlineCap {
-				linear = false
-				break
-			}
-			seen[seenN] = cur
-			seenN++
 		}
+		if seenN >= inlineCap {
+			linear = false
+			break
+		}
+		seen[seenN] = id
+		seenN++
 		if _, isMulti := cur.(interface{ Unwrap() []error }); isMulti {
 			linear = false
 			break
@@ -219,10 +229,6 @@ func errorTreeAcyclic(root error) bool {
 		if next == nil {
 			return true
 		}
-		if !comparable && seenN >= inlineCap {
-			linear = false
-			break
-		}
 		cur = next
 	}
 	if linear {
@@ -234,8 +240,8 @@ func errorTreeAcyclic(root error) bool {
 		exit bool
 	}
 	type stateEntry struct {
-		err error
-		st  uint8
+		id errorHeader
+		st uint8
 	}
 	var stackBuf [inlineCap]frame
 	stack := append(stackBuf[:0], frame{err: root})
@@ -243,39 +249,39 @@ func errorTreeAcyclic(root error) bool {
 	// two states distinguishes a real cycle from a shared errors.Join subtree.
 	var inlineState [inlineCap]stateEntry
 	inlineN := 0
-	var state map[error]uint8
-	getState := func(e error) uint8 {
+	var state map[errorHeader]uint8
+	getState := func(id errorHeader) uint8 {
 		if state != nil {
-			return state[e]
+			return state[id]
 		}
 		for i := 0; i < inlineN; i++ {
-			if inlineState[i].err == e {
+			if inlineState[i].id == id {
 				return inlineState[i].st
 			}
 		}
 		return 0
 	}
-	setState := func(e error, st uint8) {
+	setState := func(id errorHeader, st uint8) {
 		if state != nil {
-			state[e] = st
+			state[id] = st
 			return
 		}
 		for i := 0; i < inlineN; i++ {
-			if inlineState[i].err == e {
+			if inlineState[i].id == id {
 				inlineState[i].st = st
 				return
 			}
 		}
 		if inlineN < inlineCap {
-			inlineState[inlineN] = stateEntry{err: e, st: st}
+			inlineState[inlineN] = stateEntry{id: id, st: st}
 			inlineN++
 			return
 		}
-		state = make(map[error]uint8, inlineCap*2)
+		state = make(map[errorHeader]uint8, inlineCap*2)
 		for i := 0; i < inlineN; i++ {
-			state[inlineState[i].err] = inlineState[i].st
+			state[inlineState[i].id] = inlineState[i].st
 		}
-		state[e] = st
+		state[id] = st
 	}
 	visited := 0
 	for len(stack) != 0 {
@@ -286,22 +292,18 @@ func errorTreeAcyclic(root error) bool {
 			continue
 		}
 
-		comparable := reflect.TypeOf(current.err).Comparable()
+		id := errorNodeID(current.err)
 		if current.exit {
-			if comparable {
-				setState(current.err, 2)
-			}
+			setState(id, 2)
 			continue
 		}
-		if comparable {
-			switch getState(current.err) {
-			case 1:
-				return false
-			case 2:
-				continue
-			}
-			setState(current.err, 1)
+		switch getState(id) {
+		case 1:
+			return false
+		case 2:
+			continue
 		}
+		setState(id, 1)
 		visited++
 		if visited > maxProtocolErrorTreeNodes {
 			return false

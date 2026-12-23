@@ -1,0 +1,120 @@
+name: Linux amd64 AVX2/SIMD & Scale Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      benchtime:
+        description: 'Go benchmark duration per sub-benchmark (e.g. 500ms, 1s, 2s)'
+        required: false
+        default: '500ms'
+        type: string
+      count:
+        description: 'Benchmark repeat count (e.g. 1, 3, 5)'
+        required: false
+        default: '1'
+        type: string
+      run_scale_smoke:
+        description: 'Run bench/scale out-of-RAM smoke test on Linux amd64'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-amd64-simd-bench-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GOEXPERIMENT: simd
+
+jobs:
+  bench:
+    name: Linux amd64 AVX2 SIMD Benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27'
+
+      - name: Capture CPU and kernel info
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/linux-amd64-simd-bench"
+          mkdir -p "${out}"
+          {
+            echo "### Host & CPU Flags"
+            uname -a
+            lscpu | grep -E "Model name|Architecture|CPU\(s\)|Flags" || true
+          } | tee "${out}/host.txt"
+
+      - name: Run GOEXPERIMENT=simd AVX2 package benchmarks
+        shell: bash
+        env:
+          BENCHTIME: ${{ inputs.benchtime || '500ms' }}
+          BENCHCOUNT: ${{ inputs.count || '1' }}
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/linux-amd64-simd-bench"
+          pkgs=(
+            ./internal/hnsw
+            ./internal/sparsevec
+            ./internal/pgfts
+            ./internal/storeio
+            ./internal/colwire
+          )
+          for pkg in "${pkgs[@]}"; do
+            name="$(echo "${pkg}" | tr '/.' '_')"
+            echo "=== ${pkg} ==="
+            go test -run=^$ -bench=. -benchmem -benchtime="${BENCHTIME}" -count="${BENCHCOUNT}" "${pkg}" \
+              | tee "${out}/${name}.txt"
+          done
+
+      - name: Run bench/scale out-of-RAM smoke
+        if: ${{ inputs.run_scale_smoke != false }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/linux-amd64-simd-bench"
+          go run ./bench/scale \
+            -rows=40000 \
+            -cache-mb=8 \
+            -payload-bytes=1024 \
+            -ops=20000 \
+            | tee "${out}/bench_scale.txt"
+
+      - name: Publish Markdown summary
+        if: always()
+        shell: bash
+        run: |
+          out="${RUNNER_TEMP}/linux-amd64-simd-bench"
+          {
+            echo "## Linux amd64 AVX2/SIMD Benchmarks (\`GOEXPERIMENT=simd\`)"
+            echo ""
+            if [ -s "${out}/host.txt" ]; then
+              echo '```text'
+              cat "${out}/host.txt"
+              echo '```'
+            fi
+            for f in "${out}"/*.txt; do
+              [ "$(basename "${f}")" = "host.txt" ] && continue
+              [ -s "${f}" ] || continue
+              echo "### $(basename "${f}" .txt)"
+              echo '```text'
+              tail -n 60 "${f}"
+              echo '```'
+            done
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-amd64-simd-bench-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/linux-amd64-simd-bench
+          if-no-files-found: warn
+          retention-days: 30

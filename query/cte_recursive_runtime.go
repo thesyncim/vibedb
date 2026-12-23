@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"reflect"
 	"strings"
 	"sync/atomic"
 )
@@ -340,14 +339,15 @@ func prepareRecursiveCTEDescriptor(
 }
 
 func recursiveCTETermNil(term RecursiveCTETerm) bool {
-	if term == nil {
+	switch t := term.(type) {
+	case nil:
 		return true
-	}
-	value := reflect.ValueOf(term)
-	switch value.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map,
-		reflect.Pointer, reflect.Slice:
-		return value.IsNil()
+	case *RecursiveCTEPreparedTerm:
+		return t == nil
+	case *RecursiveCTECallbackTerm:
+		return t == nil
+	case *RecursiveCTEStatementTerm:
+		return t == nil
 	default:
 		return false
 	}
