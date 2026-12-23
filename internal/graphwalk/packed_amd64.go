@@ -9,20 +9,38 @@ func containsWide(ids []byte, target uint32) bool {
 		return containsScalar(ids, target)
 	}
 	v := archsimd.BroadcastUint32x8(target)
-	for len(ids) >= 64 {
-		a := v.Equal(archsimd.LoadUint8x32(ids[:32]).ReshapeToUint32s())
-		b := v.Equal(archsimd.LoadUint8x32(ids[32:64]).ReshapeToUint32s())
-		if a.Or(b).ToBits() != 0 {
+	i := 0
+	for i+64 <= len(ids) {
+		b := ids[i : i+64 : i+64]
+		a := v.Equal(archsimd.LoadUint8x32(b[:32]).ReshapeToUint32s())
+		c := v.Equal(archsimd.LoadUint8x32(b[32:64]).ReshapeToUint32s())
+		if a.Or(c).ToBits() != 0 {
 			return true
 		}
-		ids = ids[64:]
+		i += 64
 	}
-	return containsScalar(ids, target)
+	if i+32 <= len(ids) {
+		if v.Equal(archsimd.LoadUint8x32(ids[i:i+32]).ReshapeToUint32s()).ToBits() != 0 {
+			return true
+		}
+		i += 32
+	}
+	if i+16 <= len(ids) {
+		v4 := archsimd.BroadcastUint32x4(target)
+		if v4.Equal(archsimd.LoadUint8x16(ids[i:i+16]).ReshapeToUint32s()).ToBits() != 0 {
+			return true
+		}
+		i += 16
+	}
+	return containsScalar(ids[i:], target)
 }
 
 func skipWeights(data []byte, bound int64, stride int) int {
 	if !archsimd.X86.AVX2() {
 		return skipWeightsScalar(data, bound, stride)
+	}
+	if stride < 64 || stride > len(data) {
+		return 0
 	}
 	v := archsimd.BroadcastInt64x4(bound)
 	i := 0

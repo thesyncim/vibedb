@@ -295,7 +295,7 @@ func (s *Statement) prepareRelationJoin(
 					s.text, ref.Query, 0, s.cteCatalog(),
 					argBase+ref.Query.ParamBase,
 					s.parameterTypeHints,
-					unknownOutputPrepareMode{preserveDocument: s.preserveDocumentUnknown},
+					s.childPrepareMode(s.preserveDocumentUnknown, false),
 				)
 			}
 			if err != nil {
@@ -860,6 +860,23 @@ func errorsAsResultBudget(
 
 const relationJoinEmpty = int32(-1)
 
+var relationJoinEmpty16 = [16]int32{
+	relationJoinEmpty, relationJoinEmpty, relationJoinEmpty, relationJoinEmpty,
+	relationJoinEmpty, relationJoinEmpty, relationJoinEmpty, relationJoinEmpty,
+	relationJoinEmpty, relationJoinEmpty, relationJoinEmpty, relationJoinEmpty,
+	relationJoinEmpty, relationJoinEmpty, relationJoinEmpty, relationJoinEmpty,
+}
+
+func fillRelationJoinBucketsEmpty(buckets []int32) {
+	i := 0
+	for ; i+16 <= len(buckets); i += 16 {
+		copy(buckets[i:i+16], relationJoinEmpty16[:])
+	}
+	for ; i < len(buckets); i++ {
+		buckets[i] = relationJoinEmpty
+	}
+}
+
 func (j *statementRelationJoin) runStage(
 	stage *relationJoinStage,
 	left *relationSpool,
@@ -1012,9 +1029,7 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 		} else {
 			j.buckets = j.buckets[:bucketCount]
 		}
-		for i := range j.buckets {
-			j.buckets[i] = relationJoinEmpty
-		}
+		fillRelationJoinBucketsEmpty(j.buckets)
 		mask := uint64(bucketCount - 1)
 
 		// Single-key exact-int64 fast build: stores compact 8B/row int64 keys

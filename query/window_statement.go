@@ -203,7 +203,7 @@ func (s *Statement) prepareWindow(
 	input, err := prepareTreeInCorrelationContext(
 		s.text, &w.inputTree, s.subqueryLimit, ctes, argBase, correlation,
 		s.parameterTypeHints,
-		unknownOutputPrepareMode{preserveDocument: s.preserveDocumentUnknown},
+		s.childPrepareMode(s.preserveDocumentUnknown, false),
 	)
 	if err != nil {
 		return err

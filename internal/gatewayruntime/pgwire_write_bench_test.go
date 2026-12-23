@@ -246,9 +246,9 @@ func TestPostgreSQLTableWritersCacheAndZeroFsyncSteadyState(t *testing.T) {
 			beforeInfo.ModTime(), beforeInfo.Size(), afterInfo.ModTime(), afterInfo.Size())
 	}
 	// Verify legacy lane remained clean (needsDrain == false).
-	w.mu.RLock()
+	w.mu.Lock()
 	lane := w.writers["bench"]
-	w.mu.RUnlock()
+	w.mu.Unlock()
 	if lane == nil || lane.needsDrain.Load() {
 		t.Fatalf("expected clean bench lane with needsDrain=false, got lane=%v needsDrain=%v", lane != nil, lane != nil && lane.needsDrain.Load())
 	}

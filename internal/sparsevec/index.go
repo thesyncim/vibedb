@@ -35,7 +35,7 @@ type SparseIndex struct {
 	// Direct O(1) termID -> activeLists index for Dim <= maxDirectLists;
 	// sparse map fallback for ultra-large dimensions (> 1M).
 	listIdx     []int32
-	listMap     map[uint32]int32
+	listMap     u32Int32Map
 	activeLists []postingList
 
 	// Contiguous flat arenas populated on Seal() / Open() to minimize GC scan
@@ -49,7 +49,7 @@ type SparseIndex struct {
 
 	// External docID <-> dense sequential internal slot mapping & tombstones.
 	docIDs          []uint64
-	docIDToInternal map[uint64]uint32
+	docIDToInternal u64U32Map
 	deleted         []uint64
 	deletedCount    int
 
@@ -67,7 +67,7 @@ func NewIndex(cfg Config) (*SparseIndex, error) {
 		cfg:             norm,
 		quant:           norm.Quantization,
 		docIDs:          make([]uint64, 0, norm.InitialCapacity),
-		docIDToInternal: make(map[uint64]uint32, norm.InitialCapacity),
+		docIDToInternal: newU64U32Map(norm.InitialCapacity),
 	}
 	if norm.Dim <= maxDirectLists {
 		idx.listIdx = make([]int32, norm.Dim)
@@ -75,7 +75,7 @@ func NewIndex(cfg Config) (*SparseIndex, error) {
 			idx.listIdx[i] = -1
 		}
 	} else {
-		idx.listMap = make(map[uint32]int32)
+		idx.listMap.init(16)
 	}
 	if norm.InitialCapacity > 0 {
 		idx.deleted = make([]uint64, (norm.InitialCapacity+63)/64)
@@ -112,13 +112,13 @@ func (idx *SparseIndex) Insert(docID uint64, vec SparseVec) error {
 		return ErrIndexFull
 	}
 
-	if oldSlot, exists := idx.docIDToInternal[docID]; exists {
+	if oldSlot, exists := idx.docIDToInternal.get(docID); exists {
 		idx.markDeletedLocked(oldSlot)
 	}
 
 	slot := uint32(len(idx.docIDs))
 	idx.docIDs = append(idx.docIDs, docID)
-	idx.docIDToInternal[docID] = slot
+	idx.docIDToInternal.set(docID, slot)
 	if needWords := (len(idx.docIDs) + 63) / 64; len(idx.deleted) < needWords {
 		idx.deleted = append(idx.deleted, 0)
 	}
@@ -140,11 +140,11 @@ func (idx *SparseIndex) Delete(docID uint64) bool {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
-	slot, exists := idx.docIDToInternal[docID]
+	slot, exists := idx.docIDToInternal.get(docID)
 	if !exists {
 		return false
 	}
-	delete(idx.docIDToInternal, docID)
+	idx.docIDToInternal.del(docID)
 	return idx.markDeletedLocked(slot)
 }
 
@@ -170,7 +170,7 @@ func (idx *SparseIndex) lookupListLocked(termID uint32) *postingList {
 		}
 		return &idx.activeLists[li]
 	}
-	if li, ok := idx.listMap[termID]; ok {
+	if li, ok := idx.listMap.get(termID); ok {
 		return &idx.activeLists[li]
 	}
 	return nil
@@ -186,12 +186,12 @@ func (idx *SparseIndex) getOrCreateListLocked(termID uint32) *postingList {
 		idx.listIdx[termID] = li
 		return &idx.activeLists[li]
 	}
-	if li, ok := idx.listMap[termID]; ok {
+	if li, ok := idx.listMap.get(termID); ok {
 		return &idx.activeLists[li]
 	}
 	li := int32(len(idx.activeLists))
 	idx.activeLists = append(idx.activeLists, postingList{termID: termID})
-	idx.listMap[termID] = li
+	idx.listMap.set(termID, li)
 	return &idx.activeLists[li]
 }
 

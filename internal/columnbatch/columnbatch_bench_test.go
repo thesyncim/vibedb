@@ -269,7 +269,7 @@ func BenchmarkFilterBytesPrefix_Dict_4096(b *testing.B) {
 }
 
 func BenchmarkUnpackFORInt64_4096(b *testing.B) {
-	for _, bw := range []int{1, 2, 4, 8, 16} {
+	for _, bw := range []int{1, 2, 4, 8, 10, 12, 16} {
 		b.Run(fmt.Sprintf("bw%d", bw), func(b *testing.B) {
 			var col Column
 			col.Init(ColSpec{Name: "x", Type: TypeInt64})

@@ -204,7 +204,7 @@ func (s *Statement) prepareCTEDefinitions(argBase int) error {
 		child, err := prepareTreeInContext(
 			s.text, definition.Query, 0, catalog, def.argBase,
 			s.parameterTypeHints,
-			unknownOutputPrepareMode{preserveDocument: s.preserveDocumentUnknown},
+			s.childPrepareMode(s.preserveDocumentUnknown, false),
 		)
 		if err != nil {
 			return err

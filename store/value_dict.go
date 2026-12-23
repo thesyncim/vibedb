@@ -49,12 +49,12 @@ import (
 // for concurrent use; a multi-document engine shards one per worker exactly as
 // it shards a ShapeCache.
 type ValueInterner struct {
-	table  []uint32 // open-addressing slots holding id+1; zero marks empty
-	hashes []uint32 // id -> content hash, reused when the table rehashes
-	values [][]byte // id -> arena-backed raw span; the bytes never move
-	counts []uint32 // id -> occurrences interned so far, saturating at max uint32
-	chunk  []byte   // current arena chunk, appended to only within capacity
-	bytes  int64    // total distinct value bytes held across all chunks
+	table  []uint32     // open-addressing slots holding id+1; zero marks empty
+	spans  []internSpan // id -> hash + pointer-free span inside chunks
+	counts []uint32     // id -> occurrences interned so far, saturating at max uint32
+	chunk  []byte       // current arena chunk, appended to only within capacity
+	chunks [][]byte     // immutable arena chunks (1 entry per 64 KiB)
+	bytes  int64        // total distinct value bytes held across all chunks
 }
 
 // The arena and table bounds mirror the key interner's: geometric chunk growth
@@ -72,7 +72,7 @@ const (
 // every id in [0, Len) is assigned. This is the dictionary's entry count, the
 // numerator of its deduplication ratio against the occurrences it replaced.
 func (in *ValueInterner) Len() int {
-	return len(in.values)
+	return len(in.spans)
 }
 
 // Bytes returns the total distinct value bytes the dictionary holds — the sum
@@ -90,7 +90,9 @@ func (in *ValueInterner) Bytes() int64 {
 // read rests on: Value(Intern(v)) is byte-identical to v for every v, and stays
 // so for the interner's lifetime because the arena never moves an interned span.
 func (in *ValueInterner) Value(id uint32) []byte {
-	return in.values[id]
+	sp := in.spans[id]
+	end := sp.off + sp.length
+	return in.chunks[sp.chunk][sp.off:end:end]
 }
 
 // Count returns how many times an interned value has been interned — its
@@ -131,15 +133,17 @@ func (in *ValueInterner) lookup(hash uint32, value string) (uint32, bool) {
 		return 0, false
 	}
 	mask := uint32(len(table) - 1)
-	hashes := in.hashes
-	values := in.values
+	spans := in.spans
+	chunks := in.chunks
 	for slot := hash & mask; ; slot = (slot + 1) & mask {
 		stored := table[slot]
 		if stored == 0 {
 			return 0, false
 		}
 		id := stored - 1
-		if hashes[id] == hash && byteview.String(values[id]) == value {
+		sp := spans[id]
+		if sp.hash == hash && sp.length == uint32(len(value)) &&
+			byteview.String(chunks[sp.chunk][sp.off:sp.off+sp.length]) == value {
 			return id, true
 		}
 	}
@@ -151,15 +155,17 @@ func (in *ValueInterner) intern(hash uint32, value string) uint32 {
 	table := in.table
 	if len(table) != 0 {
 		mask := uint32(len(table) - 1)
-		hashes := in.hashes
-		values := in.values
+		spans := in.spans
+		chunks := in.chunks
 		for slot := hash & mask; ; slot = (slot + 1) & mask {
 			stored := table[slot]
 			if stored == 0 {
 				return in.insertAt(hash, value, slot, true)
 			}
 			id := stored - 1
-			if hashes[id] == hash && byteview.String(values[id]) == value {
+			sp := spans[id]
+			if sp.hash == hash && sp.length == uint32(len(value)) &&
+				byteview.String(chunks[sp.chunk][sp.off:sp.off+sp.length]) == value {
 				if in.counts[id] != ^uint32(0) {
 					in.counts[id]++
 				}
@@ -175,17 +181,17 @@ func (in *ValueInterner) intern(hash uint32, value string) uint32 {
 // existing value bytes stay put — and records the id at slot (re-probing only
 // if growing the table invalidated slot).
 func (in *ValueInterner) insertAt(hash uint32, value string, slot uint32, haveSlot bool) uint32 {
-	if uint64(len(in.values)) >= 1<<32-1 {
+	if uint64(len(in.spans)) >= 1<<32-1 {
 		// Table slots store id+1 in a uint32; the arena alone makes this
 		// unreachable in practice, so the guard only pins the invariant that a
 		// dictionary identifier round-trips through a uint32 value reference.
 		panic("vibedb: ValueInterner exceeds 32-bit identifiers")
 	}
-	if (len(in.values)+1)*4 >= len(in.table)*3 {
+	if (len(in.spans)+1)*4 >= len(in.table)*3 {
 		in.grow()
 		haveSlot = false
 	}
-	if len(in.chunk)+len(value) > cap(in.chunk) {
+	if len(in.chunks) == 0 || len(in.chunk)+len(value) > cap(in.chunk) {
 		size := max(2*cap(in.chunk), valueDictMinChunk)
 		if size > valueDictMaxChunk {
 			size = valueDictMaxChunk
@@ -194,12 +200,14 @@ func (in *ValueInterner) insertAt(hash uint32, value string, slot uint32, haveSl
 			size = len(value)
 		}
 		in.chunk = make([]byte, 0, size)
+		in.chunks = append(in.chunks, in.chunk)
 	}
-	start := len(in.chunk)
+	chunkIdx := uint32(len(in.chunks) - 1)
+	start := uint32(len(in.chunk))
 	in.chunk = append(in.chunk, value...)
-	id := uint32(len(in.values))
-	in.values = append(in.values, in.chunk[start:len(in.chunk):len(in.chunk)])
-	in.hashes = append(in.hashes, hash)
+	in.chunks[chunkIdx] = in.chunk
+	id := uint32(len(in.spans))
+	in.spans = append(in.spans, internSpan{hash: hash, chunk: chunkIdx, off: start, length: uint32(len(value))})
 	in.counts = append(in.counts, 1)
 	in.bytes += int64(len(value))
 	if !haveSlot {
@@ -219,8 +227,8 @@ func (in *ValueInterner) grow() {
 	size := max(2*len(in.table), valueDictMinTable)
 	table := make([]uint32, size)
 	mask := uint32(size - 1)
-	for id, hash := range in.hashes {
-		slot := hash & mask
+	for id, sp := range in.spans {
+		slot := sp.hash & mask
 		for table[slot] != 0 {
 			slot = (slot + 1) & mask
 		}

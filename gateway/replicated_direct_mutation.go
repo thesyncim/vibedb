@@ -78,6 +78,7 @@ type directMutationEncodeWorkspace struct {
 	fingerprintHasher hash.Hash
 	fingerprintHeader [directMutationFingerprintHeaderBytes]byte
 	fingerprintDigest replication.Digest
+	compactEnc        replication.CompactBatchEncoder
 }
 
 const directMutationMaxPoolCommandBytes = 64 << 10
@@ -308,7 +309,11 @@ func appendReplicatedDirectMutationCommandPrepared(
 	} else {
 		outer.Fingerprint = directMutationFingerprint(keyDigest, request.RequestDigest, controlBytes)
 	}
-	dst, err = replication.AppendCommand(dst, outer)
+	if workspace != nil {
+		dst, _, err = replication.AppendCommandCompact(dst, outer, &workspace.compactEnc)
+	} else {
+		dst, err = replication.AppendCommand(dst, outer)
+	}
 	if err != nil {
 		return dst, distributedtxn.ReplicatedCommand{}, fmt.Errorf("gateway: encode direct command: %w", errors.Join(err, ErrReplicatedTransaction))
 	}

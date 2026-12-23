@@ -89,15 +89,15 @@ func BenchmarkMemoryUniqueProbe(b *testing.B) {
 	for i := range 10000 {
 		tbl.rows.insert(fmt.Sprint(i), fmt.Appendf(nil, `{"code":"c%d"}`, i))
 	}
-	var probe memoryUniqueProbe
-	if err := probe.open(b.Context(), tbl); err != nil {
+	u, err := tbl.rows.openUnique(b.Context(), tbl.meta.Indexes)
+	if err != nil {
 		b.Fatal(err)
 	}
 	doc := []byte(`{"code":"c9999"}`)
 	b.ReportAllocs()
 	for b.Loop() {
-		if key, ok, err := probe.lookup("code", doc); err != nil || !ok || key != "9999" {
-			b.Fatal(key, ok, err)
+		if row, err := u.holder(&tbl.rows, 0, doc, -1); err != nil || row != 9999 {
+			b.Fatal(row, err)
 		}
 	}
 }
