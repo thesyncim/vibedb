@@ -662,6 +662,9 @@ func (e *Executor) queryWithProfileValidation(
 		if shared {
 			e.publishPhysical(q.SQL, snap.Generation(), bound, cache)
 		}
+		if bound.limitOffset == nil && pl.offset > 0 {
+			applyDistributedTopKPushdown(prepared.statement.Select, &q, pl, profile)
+		}
 		// The routed shells were borrowed for this dispatch alone; the
 		// dispatch below joins every fan-out worker before returning, so
 		// they are dead on every exit after this point.
@@ -1705,6 +1708,8 @@ func (e *Executor) fanout(ctx context.Context, pl *plan, p Profile) (*Result, er
 				parts[i] = results[i].Rows
 			}
 		}
+	} else if len(pl.order) > 0 && pl.hasLimit && pl.limit >= 0 && pl.offset >= 0 && len(results) > 0 {
+		columns, rows, err = mergeDistributedTopKOwned(results, pl.order, pl.offset, pl.limit, pl.hasLimit)
 	} else {
 		columns, rows, err = mergeRowsWindow(results, pl.order, pl.offset, pl.limit, pl.hasLimit)
 	}
