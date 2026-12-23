@@ -471,19 +471,7 @@ func encodeSQLReadError(response *ShardResponse, limit int) ([]byte, error) {
 }
 
 func stampEncodedSQLObservedTimestamp(encoded []byte, ts hlc.Timestamp, limit int) ([]byte, error) {
-	if ts.IsEmpty() || len(encoded) < 5 {
-		return encoded, nil
-	}
-	extra := 1 + hlc.BinarySize
-	if len(encoded)+extra > min(limit, maxFrameBody+5) {
-		return nil, errSQLReadFrameBound
-	}
-	out := make([]byte, len(encoded), len(encoded)+extra)
-	copy(out, encoded)
-	out = append(out, observedTimestampMarker)
-	out = ts.AppendBinary(out)
-	binary.BigEndian.PutUint32(out[1:5], uint32(len(out)-1))
-	return out, nil
+	return stampEncodedSQLObservedTimestampInto(encoded[:len(encoded):len(encoded)], ts, limit)
 }
 
 // stampEncodedSQLObservedTimestampInto appends the observed timestamp trailer
