@@ -5,9 +5,27 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/storeio"
 	queryplanner "github.com/thesyncim/vibedb/planner"
+	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
+
+// estimateBoundSelectivityWithVCS1 evaluates bound equality constraints using
+// the unified query.CBOSelectivityANDWithFD engine when a verified VCS1StatsView
+// is available, keeping distributed and local CBO estimates identical.
+func estimateBoundSelectivityWithVCS1(
+	view *storeio.VCS1StatsView,
+	fds *query.FDGraph,
+	tableID uint32,
+	preds []query.CBOPredicate,
+) (Estimate, bool) {
+	if view == nil || !view.Verified || len(preds) == 0 {
+		return Estimate{}, false
+	}
+	sel := UnifiedCBOSelectivityAND(view, fds, tableID, preds)
+	return queryplanner.ExactEstimate(sel), true
+}
 
 // Keep parameter binding proportional to the query predicates, not the number
 // of published columns. The shared constraint compiler still decides whether
