@@ -972,11 +972,32 @@ func distributedResultHeader(column *sqlast.ResultColumn) string {
 	if column.Agg == sqlast.AggCount && column.Path == nil {
 		return "count(*)"
 	}
-	spec := ""
+	var specBuf [64]byte
+	var spec []byte
 	if column.Path != nil {
-		spec = string(column.Path.AppendSpec(nil))
+		spec = column.Path.AppendSpec(specBuf[:0])
 	}
-	return strings.ToLower(column.Agg.String()) + "(" + spec + ")"
+	var name string
+	switch column.Agg {
+	case sqlast.AggCount:
+		name = "count"
+	case sqlast.AggSum:
+		name = "sum"
+	case sqlast.AggAvg:
+		name = "avg"
+	case sqlast.AggMin:
+		name = "min"
+	case sqlast.AggMax:
+		name = "max"
+	default:
+		name = strings.ToLower(column.Agg.String())
+	}
+	var outBuf [80]byte
+	out := append(outBuf[:0], name...)
+	out = append(out, '(')
+	out = append(out, spec...)
+	out = append(out, ')')
+	return string(out)
 }
 
 func scalarHasAggregate(expr *sqlast.ScalarExpr) bool {

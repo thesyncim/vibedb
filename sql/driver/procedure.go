@@ -37,10 +37,23 @@ type Procedure struct {
 	block   *sqlfunc.CompiledFunc
 }
 
+type procedureSnap struct {
+	entries    map[string]*Procedure
+	generation uint64
+}
+
 type procedureCatalog struct {
 	generation atomic.Uint64
+	snap       atomic.Pointer[procedureSnap]
 	mu         sync.Mutex
 	entries    map[string]*Procedure
+}
+
+func (r *procedureCatalog) lookup(name string) (*Procedure, uint64, bool) {
+	if snap := r.snap.Load(); snap != nil {
+		return snap.entries[name], snap.generation, true
+	}
+	return nil, 0, false
 }
 
 type procedureFile struct {
@@ -57,10 +70,10 @@ func (c *conn) procedureRegistry() (*procedureCatalog, string) {
 
 // ProcedureName returns the canonical catalog key.
 func ProcedureName(schema, name string) (string, error) {
-	if schema != "" && !strings.EqualFold(schema, "public") {
+	if schema != "" && !sota5EqFoldASCII(schema, "public") {
 		return "", &wasmFuncError{"3F000", "only public procedures are supported"}
 	}
-	return strings.ToLower(name), nil
+	return sota5ToLowerASCIIFast(name), nil
 }
 
 // CompileProcedure validates the body and resolves parameter ordinals.
@@ -75,7 +88,7 @@ func CompileProcedure(spec sqlfunc.FuncSpec) (*Procedure, error) {
 			return nil, &wasmFuncError{"0A000", "unsupported procedure input type " + x.Type}
 		}
 		for _, prev := range spec.Params[:i] {
-			if x.Name != "" && strings.EqualFold(x.Name, prev.Name) {
+			if x.Name != "" && sota5EqFoldASCII(x.Name, prev.Name) {
 				return nil, &wasmFuncError{"42P13", "duplicate procedure argument"}
 			}
 		}
@@ -194,6 +207,7 @@ func (r *procedureCatalog) load(path string) error {
 		}
 	}
 	r.entries = entries
+	r.snap.Store(&procedureSnap{entries: entries, generation: r.generation.Load()})
 	return nil
 }
 
@@ -255,12 +269,15 @@ func (c *conn) changeProcedure(ctx context.Context, tree *ast.Statement) (driver
 		c.db.advanceLayoutEpochLocked()
 		if err = atomicWriteFile(path, data, c.db.directorySync); err != nil {
 			r.entries = nil
+			r.snap.Store(nil)
 			r.generation.Add(1)
 			return nil, err
 		}
 	}
 	r.entries = next
-	r.generation.Add(1)
+	nextGen := r.generation.Load() + 1
+	r.snap.Store(&procedureSnap{entries: next, generation: nextGen})
+	r.generation.Store(nextGen)
 	return driver.RowsAffected(0), nil
 }
 
@@ -290,13 +307,16 @@ func (s *stmt) prepareCall(ctx context.Context) error {
 		return err
 	}
 	r, path := s.conn.procedureRegistry()
-	r.mu.Lock()
-	err = r.load(path)
-	def := r.entries[name]
-	generation := r.generation.Load()
-	r.mu.Unlock()
-	if err != nil {
-		return err
+	def, generation, loaded := r.lookup(name)
+	if !loaded {
+		r.mu.Lock()
+		err = r.load(path)
+		def = r.entries[name]
+		generation = r.generation.Load()
+		r.mu.Unlock()
+		if err != nil {
+			return err
+		}
 	}
 	if def == nil || len(def.spec.Params) != len(call.Args) {
 		return missingProcedure(name)

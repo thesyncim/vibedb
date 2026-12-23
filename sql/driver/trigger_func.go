@@ -61,6 +61,23 @@ func (c *conn) lookupTriggerFunction(name string) (*sqlfunc.Trigger, error) {
 	return sqlfunc.CompileTrigger(body)
 }
 
+func eqPublicASCII(s string) bool {
+	const want = "public"
+	if len(s) != len(want) {
+		return false
+	}
+	for i := 0; i < len(want); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // Trigger functions share CREATE/DROP FUNCTION syntax but never enter the
 // scalar registry. A bound trigger owns its predicate until explicitly dropped.
 func (c *conn) changeTriggerFunctionLocked(stmt *preparedWASMFuncDDL) (bool, error) {
@@ -70,7 +87,7 @@ func (c *conn) changeTriggerFunctionLocked(stmt *preparedWASMFuncDDL) (bool, err
 	} else {
 		name, schema = stmt.drop.Name, stmt.drop.Schema
 	}
-	if schema != "" && !strings.EqualFold(schema, "public") {
+	if schema != "" && !eqPublicASCII(schema) {
 		if c.memory != nil || stmt.create != nil && stmt.create.ReturnType == "TRIGGER" {
 			return true, &wasmFuncError{"3F000", "trigger functions require the public schema"}
 		}

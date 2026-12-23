@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -76,9 +77,15 @@ type tinLeafRefDelta struct {
 	deleted bool
 }
 
+type tinIndexEntry struct {
+	name  string
+	index *tin.Index
+}
+
 type tinSnapshotBuild struct {
 	generation     uint64
 	indexes        map[string]*tin.Index
+	indexesRCU     atomic.Pointer[[]tinIndexEntry]
 	readers        map[string]*tin.SealedReader
 	readerSections map[string]tinStreamSection
 	layers         map[string]*tin.Layered
@@ -258,13 +265,34 @@ func (b *tinSnapshotBuild) diskBacked() bool {
 // hydrated them into Go heap. Only the explicit *tin.Index API
 // (TinIndex, TinIndexForPath) asks for it; queries and derivations read the
 // disk-backed views directly.
+func (b *tinSnapshotBuild) publishIndexesRCULocked() {
+	if len(b.indexes) == 0 {
+		return
+	}
+	entries := make([]tinIndexEntry, 0, len(b.indexes))
+	for name, ix := range b.indexes {
+		if ix != nil {
+			entries = append(entries, tinIndexEntry{name: name, index: ix})
+		}
+	}
+	b.indexesRCU.Store(&entries)
+}
+
 func (b *tinSnapshotBuild) ensureIndex(name string) (*tin.Index, error) {
 	if b == nil {
 		return nil, store.ErrIndexNotFound
 	}
+	if entries := b.indexesRCU.Load(); entries != nil {
+		for _, e := range *entries {
+			if e.name == name {
+				return e.index, nil
+			}
+		}
+	}
 	b.materializeMu.Lock()
 	defer b.materializeMu.Unlock()
 	if ix, ok := b.indexes[name]; ok && ix != nil {
+		b.publishIndexesRCULocked()
 		return ix, nil
 	}
 	sr, ok := b.readers[name]
@@ -298,6 +326,7 @@ func (b *tinSnapshotBuild) ensureIndex(name string) (*tin.Index, error) {
 		b.indexes = make(map[string]*tin.Index, len(b.readers))
 	}
 	b.indexes[name] = ix
+	b.publishIndexesRCULocked()
 	return ix, nil
 }
 
@@ -361,10 +390,11 @@ func (c *Table) TinIndexForPath(snap *Snapshot, path string) (*tin.Index, error)
 // materialize returns the pinned build's heap index for name, holding the
 // pin while a disk-backed build reads its base.
 func (p *tinSnapshotPin) materialize(name string) (*tin.Index, error) {
-	if !p.enter() {
+	stripe, ok := p.enterStripe()
+	if !ok {
 		return nil, ErrClosed
 	}
-	defer p.release()
+	defer p.releaseStripe(stripe)
 	return p.build.ensureIndex(name)
 }
 
@@ -1699,10 +1729,11 @@ func (c *Table) TinSearch(
 	if err != nil {
 		return nil, err
 	}
-	if !pin.enter() {
+	stripe, ok := pin.enterStripe()
+	if !ok {
 		return nil, ErrClosed
 	}
-	defer pin.release()
+	defer pin.releaseStripe(stripe)
 	build := pin.build
 	// Every shape streams from a disk-backed build; a corrupt block fails
 	// the search closed rather than hydrating around it.

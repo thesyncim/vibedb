@@ -221,8 +221,9 @@ func (opener *gatewayShardControlOpener) putIdle(
 	}
 	for len(kept) >= opener.maxIdlePerEndpoint {
 		toClose = append(toClose, kept[0].conn)
-		kept[0] = gatewayIdleShardControlConn{}
-		kept = kept[1:]
+		copy(kept, kept[1:])
+		kept[len(kept)-1] = gatewayIdleShardControlConn{}
+		kept = kept[:len(kept)-1]
 		opener.idleCount--
 	}
 	maxTotal := cap(opener.slots)
@@ -244,8 +245,9 @@ func (opener *gatewayShardControlOpener) putIdle(
 		if foundOldest {
 			bucket := opener.pool[oldestKey]
 			toClose = append(toClose, bucket[0].conn)
-			bucket[0] = gatewayIdleShardControlConn{}
-			bucket = bucket[1:]
+			copy(bucket, bucket[1:])
+			bucket[len(bucket)-1] = gatewayIdleShardControlConn{}
+			bucket = bucket[:len(bucket)-1]
 			opener.idleCount--
 			if len(bucket) == 0 {
 				delete(opener.pool, oldestKey)
@@ -254,8 +256,9 @@ func (opener *gatewayShardControlOpener) putIdle(
 			}
 		} else if len(kept) > 0 {
 			toClose = append(toClose, kept[0].conn)
-			kept[0] = gatewayIdleShardControlConn{}
-			kept = kept[1:]
+			copy(kept, kept[1:])
+			kept[len(kept)-1] = gatewayIdleShardControlConn{}
+			kept = kept[:len(kept)-1]
 			opener.idleCount--
 		} else {
 			opener.mu.Unlock()

@@ -629,16 +629,16 @@ func readBody(r bodyReader, cfg Config, nodeCount int, entryPoint, maxLevel int3
 
 	// Reconstruct idToNode and reject duplicate live docIDs.
 	liveCount := nodeCount - deletedCount
-	idToNode := make(map[uint64]uint32, liveCount)
+	var idToNode u64ToU32Table
+	idToNode.init(liveCount)
 	for u := 0; u < nodeCount; u++ {
 		if (deleted[u>>6] & (uint64(1) << (u & 63))) != 0 {
 			continue
 		}
 		did := docIDs[u]
-		if _, dup := idToNode[did]; dup {
+		if _, dup := idToNode.set(did, uint32(u)); dup {
 			return nil, fmt.Errorf("%w: duplicate live docID %d", ErrCorruptFile, did)
 		}
-		idToNode[did] = uint32(u)
 	}
 
 	// Section 3: nodeLevels.

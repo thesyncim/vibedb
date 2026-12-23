@@ -963,23 +963,41 @@ func (e *StripeEncoder) encodeBytesColumn(dst []byte, col *Column, rows int) ([]
 	firstSet := false
 	var firstSlice []byte
 	allSame := true
-	for i := 0; i < rows; i++ {
-		if hasNulls && (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
-			continue
+	if !hasNulls {
+		for i, ref := range refs {
+			uOff := ref >> refOffBits
+			uLen := ref & refLenMask
+			if uOff > arenaLenU64 || uLen > arenaLenU64-uOff {
+				return nil, 0, ErrBoundsExceeded
+			}
+			s := arena[int(uOff):int(uOff+uLen)]
+			if i == 0 {
+				firstSlice = s
+				firstSet = true
+			} else if !bytes.Equal(s, firstSlice) {
+				allSame = false
+				break
+			}
 		}
-		ref := refs[i]
-		uOff := ref >> refOffBits
-		uLen := ref & refLenMask
-		if uOff > arenaLenU64 || uLen > arenaLenU64-uOff {
-			return nil, 0, ErrBoundsExceeded
-		}
-		s := arena[int(uOff):int(uOff+uLen)]
-		if !firstSet {
-			firstSlice = s
-			firstSet = true
-		} else if !bytes.Equal(s, firstSlice) {
-			allSame = false
-			break
+	} else {
+		for i := 0; i < rows; i++ {
+			if (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
+				continue
+			}
+			ref := refs[i]
+			uOff := ref >> refOffBits
+			uLen := ref & refLenMask
+			if uOff > arenaLenU64 || uLen > arenaLenU64-uOff {
+				return nil, 0, ErrBoundsExceeded
+			}
+			s := arena[int(uOff):int(uOff+uLen)]
+			if !firstSet {
+				firstSlice = s
+				firstSet = true
+			} else if !bytes.Equal(s, firstSlice) {
+				allSame = false
+				break
+			}
 		}
 	}
 	if allSame && firstSet {
@@ -1007,14 +1025,28 @@ func (e *StripeEncoder) encodeBytesColumn(dst []byte, col *Column, rows int) ([]
 		_ = indices[rows-1]
 		var dictArenaLen uint64
 		dictOK := true
+		probed127 := false
 
 		for i, rawRef := range refs {
 			var s []byte
 			var ref uint64
-			if !hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0 {
+			if hasNulls {
+				if (nulls[i>>6]>>(uint(i)&63))&1 == 0 {
+					uOff := rawRef >> refOffBits
+					uLen := rawRef & refLenMask
+					if uOff+uLen > arenaLenU64 {
+						e.dictEntries = entries[:0]
+						return nil, 0, ErrBoundsExceeded
+					}
+					if uLen > 0 {
+						s = arena[int(uOff):int(uOff+uLen)]
+						ref = rawRef
+					}
+				}
+			} else {
 				uOff := rawRef >> refOffBits
 				uLen := rawRef & refLenMask
-				if uOff > arenaLenU64 || uLen > arenaLenU64-uOff {
+				if uOff+uLen > arenaLenU64 {
 					e.dictEntries = entries[:0]
 					return nil, 0, ErrBoundsExceeded
 				}
@@ -1024,8 +1056,9 @@ func (e *StripeEncoder) encodeBytesColumn(dst []byte, col *Column, rows int) ([]
 				}
 			}
 
+			n := len(s)
 			var head, tail, h uint64
-			if n := len(s); n >= 8 {
+			if n >= 8 {
 				head = binary.LittleEndian.Uint64(s[0:8])
 				tail = binary.LittleEndian.Uint64(s[n-8 : n])
 				h = (head ^ bits.RotateLeft64(tail, 31) ^ uint64(n)*0x165667b19e3779f9) * 0x9e3779b185ebca87
@@ -1033,34 +1066,27 @@ func (e *StripeEncoder) encodeBytesColumn(dst []byte, col *Column, rows int) ([]
 				if n > 16 {
 					h = dictHashBytesTail(s, h)
 				}
+			} else if n >= 4 {
+				head = uint64(binary.LittleEndian.Uint32(s[0:4])) | (uint64(binary.LittleEndian.Uint32(s[n-4:n])) << 32)
+				h = (head ^ uint64(n)*0xc2b2ae3d27d4eb4f) * 0x9e3779b185ebca87
+				h ^= h >> 33
+			} else if n > 0 {
+				head = uint64(s[0]) | (uint64(s[n>>1]) << 8) | (uint64(s[n-1]) << 16)
+				h = (head ^ uint64(n)*0xc2b2ae3d27d4eb4f) * 0x9e3779b185ebca87
+				h ^= h >> 33
 			} else {
-				head, tail, h = dictKeyTiny(s)
+				h = 0x165667b19e3779f9
 			}
 			genTag := genPrefix | (uint64(uint32(h>>32)) << 16)
 			pos := int(h) & dictHashTableMask
 			var idx uint32
 			for {
 				slot := table[pos]
-				if slot>>48 != gen {
-					if len(entries) >= dictLimit {
-						dictOK = false
-						break
-					}
-					idx = uint32(len(entries))
-					dictArenaLen += uint64(len(s))
-					if dictArenaLen > stripeMaxArenaSize {
-						e.dictEntries = entries[:0]
-						return nil, 0, ErrBoundsExceeded
-					}
-					table[pos] = genTag | uint64(idx)
-					entries = append(entries, dictEntry{ref: ref, head: head, tail: tail})
-					break
-				}
 				if slot&^uint64(0xffff) == genTag {
 					candIdx := uint32(slot & 0xffff)
 					cand := entries[candIdx]
 					candLen := int(cand.ref & refLenMask)
-					if candLen == len(s) && cand.head == head && cand.tail == tail {
+					if candLen == n && cand.head == head && cand.tail == tail {
 						if candLen <= 16 {
 							idx = candIdx
 							break
@@ -1071,6 +1097,28 @@ func (e *StripeEncoder) encodeBytesColumn(dst []byte, col *Column, rows int) ([]
 							break
 						}
 					}
+				} else if slot>>48 != gen {
+					if len(entries) >= dictLimit {
+						dictOK = false
+						break
+					}
+					idx = uint32(len(entries))
+					dictArenaLen += uint64(n)
+					if dictArenaLen > stripeMaxArenaSize {
+						e.dictEntries = entries[:0]
+						return nil, 0, ErrBoundsExceeded
+					}
+					table[pos] = genTag | uint64(idx)
+					entries = append(entries, dictEntry{ref: ref, head: head, tail: tail})
+					if rows >= 256 && ((i == 31 && len(entries) == 32) || (!probed127 && i >= 127 && len(entries) >= 120)) {
+						if i >= 127 {
+							probed127 = true
+						}
+						if !e.dictProbeHasRepeat(col, refs, arena, arenaLenU64, entries, rows, i+1) {
+							dictOK = false
+						}
+					}
+					break
 				}
 				pos = (pos + 1) & dictHashTableMask
 			}
@@ -1078,19 +1126,6 @@ func (e *StripeEncoder) encodeBytesColumn(dst []byte, col *Column, rows int) ([]
 				break
 			}
 			indices[i] = idx
-
-			if i == 31 && rows >= 256 && len(entries) == 32 {
-				if !e.dictProbeHasRepeat(col, refs, arena, arenaLenU64, entries, rows, 32) {
-					dictOK = false
-					break
-				}
-			}
-			if i == 127 && rows >= 256 && len(entries) >= 120 {
-				if !e.dictProbeHasRepeat(col, refs, arena, arenaLenU64, entries, rows, 128) {
-					dictOK = false
-					break
-				}
-			}
 		}
 		e.dictEntries = entries
 
@@ -1125,34 +1160,42 @@ func (e *StripeEncoder) encodeBytesColumn(dst []byte, col *Column, rows int) ([]
 			dictEst := uint64(8) + uint64(len(entries))*4 + dictArenaLen + codesBytes
 			rawEst := uint64(4) + uint64(rows)*4 + arenaLenU64
 			if dictEst < rawEst {
-				dst = binary.LittleEndian.AppendUint32(dst, uint32(len(entries)))
-				dst = binary.LittleEndian.AppendUint32(dst, uint32(dictArenaLen))
-				for _, entry := range entries {
-					dst = binary.LittleEndian.AppendUint32(dst, uint32(entry.ref&refLenMask))
-				}
+				hdrAndDictBytes := 8 + len(entries)*4 + int(dictArenaLen)
+				var out []byte
+				dst, out = extendUninit(dst, hdrAndDictBytes)
+				binary.LittleEndian.PutUint32(out[0:4], uint32(len(entries)))
+				binary.LittleEndian.PutUint32(out[4:8], uint32(dictArenaLen))
+				lenPos := 8
+				dataPos := 8 + len(entries)*4
 				for _, entry := range entries {
 					uLen := entry.ref & refLenMask
+					binary.LittleEndian.PutUint32(out[lenPos:lenPos+4], uint32(uLen))
+					lenPos += 4
 					if uLen > 0 {
 						off := int(entry.ref >> refOffBits)
-						dst = append(dst, arena[off:off+int(uLen)]...)
+						dataPos += copy(out[dataPos:dataPos+int(uLen)], arena[off:off+int(uLen)])
 					}
 				}
 				if useDictRLE {
-					dst = binary.LittleEndian.AppendUint32(dst, uint32(runs))
+					var rleOut []byte
+					dst, rleOut = extendUninit(dst, int(rleCodesBytes))
+					binary.LittleEndian.PutUint32(rleOut[0:4], uint32(runs))
+					rlePos := 4
 					runCode := uint16(indices[0])
 					runLen := uint16(1)
 					for _, c := range indices[1:] {
 						if uint16(c) == runCode {
 							runLen++
 						} else {
-							dst = binary.LittleEndian.AppendUint16(dst, runLen)
-							dst = binary.LittleEndian.AppendUint16(dst, runCode)
+							binary.LittleEndian.PutUint16(rleOut[rlePos:rlePos+2], runLen)
+							binary.LittleEndian.PutUint16(rleOut[rlePos+2:rlePos+4], runCode)
+							rlePos += 4
 							runCode = uint16(c)
 							runLen = 1
 						}
 					}
-					dst = binary.LittleEndian.AppendUint16(dst, runLen)
-					dst = binary.LittleEndian.AppendUint16(dst, runCode)
+					binary.LittleEndian.PutUint16(rleOut[rlePos:rlePos+2], runLen)
+					binary.LittleEndian.PutUint16(rleOut[rlePos+2:rlePos+4], runCode)
 					return dst, EncRLE, nil
 				}
 				dst = append(dst, uint8(bw))
@@ -1188,9 +1231,12 @@ func (e *StripeEncoder) encodeBytesColumn(dst []byte, col *Column, rows int) ([]
 	lenOff := 4
 	dataOff := 4 + rows*4
 	if contiguous {
-		for _, ref := range refs {
-			binary.LittleEndian.PutUint32(rawScratch[lenOff:lenOff+4], uint32(ref&refLenMask))
-			lenOff += 4
+		lenBuf := rawScratch[4:dataOff]
+		if len(lenBuf) >= 4 {
+			_ = lenBuf[rows*4-1]
+		}
+		for i, ref := range refs {
+			binary.LittleEndian.PutUint32(lenBuf[i*4:i*4+4], uint32(ref&refLenMask))
 		}
 		copy(rawScratch[dataOff:dataOff+int(totalBytes)], arena[:int(totalBytes)])
 	} else {

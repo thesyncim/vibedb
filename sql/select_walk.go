@@ -53,12 +53,47 @@ func unknownKindError(what string, kind uint8) error {
 }
 
 type selectWalk struct {
-	visit   func(*SelectStmt) error
-	scalars func(*ScalarExpr) error
-	shallow bool // stop at each query
-	strict  bool // fail on an unknown kind
-	first   *SelectStmt
-	seen    map[*SelectStmt]bool
+	visit       func(*SelectStmt) error
+	scalars     func(*ScalarExpr) error
+	shallow     bool // stop at each query
+	strict      bool // fail on an unknown kind
+	first       *SelectStmt
+	inlineSeen  [8]*SelectStmt
+	inlineSeenN uint8
+	seen        map[*SelectStmt]bool
+}
+
+func (w *selectWalk) markSeen(s *SelectStmt) bool {
+	if s == w.first {
+		return false
+	}
+	if w.first == nil {
+		w.first = s
+		return true
+	}
+	if w.seen != nil {
+		if w.seen[s] {
+			return false
+		}
+		w.seen[s] = true
+		return true
+	}
+	for i := uint8(0); i < w.inlineSeenN; i++ {
+		if w.inlineSeen[i] == s {
+			return false
+		}
+	}
+	if int(w.inlineSeenN) < len(w.inlineSeen) {
+		w.inlineSeen[w.inlineSeenN] = s
+		w.inlineSeenN++
+		return true
+	}
+	w.seen = make(map[*SelectStmt]bool, len(w.inlineSeen)*2)
+	for i := uint8(0); i < w.inlineSeenN; i++ {
+		w.seen[w.inlineSeen[i]] = true
+	}
+	w.seen[s] = true
+	return true
 }
 
 func (w *selectWalk) statement(tree *Statement) error {
@@ -216,17 +251,8 @@ func (w *selectWalk) columnDef(c *ColumnDef) error {
 }
 
 func (w *selectWalk) query(s *SelectStmt) error {
-	if s == nil || s == w.first || w.seen[s] {
+	if s == nil || !w.markSeen(s) {
 		return nil
-	}
-	// A single SELECT needs no visited map.
-	if w.first == nil {
-		w.first = s
-	} else {
-		if w.seen == nil {
-			w.seen = make(map[*SelectStmt]bool)
-		}
-		w.seen[s] = true
 	}
 	if w.visit != nil {
 		if err := w.visit(s); err != nil || w.shallow {

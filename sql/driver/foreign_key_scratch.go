@@ -8,6 +8,7 @@ import (
 
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // A pool entry belongs to a single statement, including all its cascade
@@ -185,6 +186,10 @@ func (p *fkMutationPlan) close() {
 	}
 	clear(p.insertTape[:cap(p.insertTape)])
 	p.triggerOwner, p.memoryConn, p.memory, p.actions = nil, nil, nil, nil
+	for i := range p.commitWritesN {
+		p.commitWritesInline[i] = sota6CommitWrite{}
+	}
+	p.commitWritesN = 0
 	p.db, p.tx, p.env, p.commitWrites = nil, nil, ExprEnv{}, nil
 	fkPlans.Put(p)
 }
@@ -239,6 +244,47 @@ func (p *fkMutationPlan) pointers(paths []string) ([]vibejson.CompiledPointer, e
 	return ptrs, err
 }
 
+type sota6SeenTuples struct {
+	arena    [512]byte
+	used     int
+	spans    [16]struct{ off, n uint16 }
+	count    int
+	overflow map[string]struct{}
+}
+
+func (s *sota6SeenTuples) has(key []byte) bool {
+	for i := range s.count {
+		sp := s.spans[i]
+		if int(sp.n) == len(key) && string(s.arena[sp.off:sp.off+sp.n]) == byteview.String(key) {
+			return true
+		}
+	}
+	if s.overflow != nil {
+		_, dup := s.overflow[byteview.String(key)]
+		return dup
+	}
+	return false
+}
+
+func (s *sota6SeenTuples) add(key []byte) bool {
+	if s.has(key) {
+		return false
+	}
+	if s.count < len(s.spans) && len(key) <= len(s.arena)-s.used {
+		off := s.used
+		copy(s.arena[off:], key)
+		s.spans[s.count] = struct{ off, n uint16 }{uint16(off), uint16(len(key))}
+		s.used += len(key)
+		s.count++
+		return true
+	}
+	if s.overflow == nil {
+		s.overflow = make(map[string]struct{}, 16)
+	}
+	s.overflow[string(key)] = struct{}{}
+	return true
+}
+
 // Only changed tuples can introduce a duplicate. Compare them with each
 // other and the untouched rows, skipping all old keys to allow swaps.
 func (p *fkMutationPlan) validateUniqueOverlay(t *tempTable) error {
@@ -252,7 +298,7 @@ func (p *fkMutationPlan) validateUniqueOverlay(t *tempTable) error {
 			return err
 		}
 		index := compiledUniqueIndex{name: idx.Name, paths: ptrs}
-		seen := make(map[string]struct{})
+		var seen sota6SeenTuples
 		var single []byte
 		var first [128]byte
 		var buf [128]byte
@@ -273,10 +319,9 @@ func (p *fkMutationPlan) validateUniqueOverlay(t *tempTable) error {
 				single = append(first[:0], scratch...)
 				continue
 			}
-			if _, dup := seen[string(scratch)]; dup || slices.Equal(single, scratch) {
+			if slices.Equal(single, scratch) || !seen.add(scratch) {
 				return fmt.Errorf("%w: index %q on table %q", ErrUniqueConstraint, idx.Name, t.name)
 			}
-			seen[string(scratch)] = struct{}{}
 		}
 		if single == nil {
 			continue
@@ -293,7 +338,7 @@ func (p *fkMutationPlan) validateUniqueOverlay(t *tempTable) error {
 			if !participates {
 				continue
 			}
-			if _, dup := seen[string(scratch)]; dup || slices.Equal(single, scratch) {
+			if slices.Equal(single, scratch) || seen.has(scratch) {
 				return fmt.Errorf("%w: index %q on table %q", ErrUniqueConstraint, idx.Name, t.name)
 			}
 		}

@@ -62,7 +62,8 @@ func AppendCanonical(dst []byte, message Message) ([]byte, error) {
 		return dst, ErrInvalidWire
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, CanonicalMessageBytes)...)
+	var buf [CanonicalMessageBytes]byte
+	dst = append(dst, buf[:]...)
 	raw := dst[start:]
 	copy(raw[:8], wireMagic[:])
 	raw[8] = byte(message.Kind)

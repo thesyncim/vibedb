@@ -2008,7 +2008,7 @@ func (s *Statement) collectSubqueries(e *sqlast.Expr, argBase int) error {
 		stmt, err := prepareTreeInContext(
 			s.text, e.Subquery, limit, s.cteCatalog(), argBase+e.Subquery.ParamBase,
 			s.parameterTypeHints,
-			s.childPrepareMode(s.preserveDocumentUnknown, false),
+			s.childPrepareMode(false, false),
 		)
 		if err != nil {
 			return err

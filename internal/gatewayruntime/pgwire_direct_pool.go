@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/trace"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,6 +26,8 @@ import (
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 )
@@ -58,9 +59,12 @@ type postgresDirectSlot struct {
 	pendingBuf   postgresDirectPending
 	// rebound is the retained recipe re-bound to the current serving route
 	// while a refused identity is re-driven as a fresh invocation.
-	rebound gateway.DurableSQLDirectPlan
-	queries [1]gateway.Query
-	rng     *randv2.ChaCha8
+	rebound           gateway.DurableSQLDirectPlan
+	queries           [1]gateway.Query
+	paramScratch      []shardservice.Param
+	paramBytesScratch []byte
+	paramTypeScratch  []driver.ParamType
+	rng               *randv2.ChaCha8
 }
 
 // Only single-Raft-group autocommit requests use this pool. Direct issuer
@@ -332,17 +336,34 @@ func postgresDirectUnknown(id replication.ID128, err error) error {
 // Keeping the same validation boundary as the journal writer makes this a
 // byte-for-byte semantic replacement for the old marshal/unmarshal copy on
 // the direct hot path.
+const (
+	postgresDirectMaxRetainedParams     = 64
+	postgresDirectMaxRetainedParamBytes = 4096
+)
+
 func ownPostgresWriteQuery(q gateway.Query) (gateway.Query, error) {
+	var scratch postgresDirectSlot
+	return ownPostgresWriteQueryInto(q, &scratch)
+}
+
+func ownPostgresWriteQueryInto(q gateway.Query, slot *postgresDirectSlot) (gateway.Query, error) {
 	owned := q
 	if len(q.Params) != 0 {
-		owned.Params = slices.Clone(q.Params)
+		if cap(slot.paramScratch) < len(q.Params) {
+			slot.paramScratch = make([]shardservice.Param, len(q.Params))
+		}
+		owned.Params = slot.paramScratch[:len(q.Params)]
+		copy(owned.Params, q.Params)
 		totalBytes := 0
 		for index := range owned.Params {
 			totalBytes += len(owned.Params[index].Bytes)
 		}
 		var backing []byte
 		if totalBytes != 0 {
-			backing = make([]byte, totalBytes)
+			if cap(slot.paramBytesScratch) < totalBytes {
+				slot.paramBytesScratch = make([]byte, totalBytes)
+			}
+			backing = slot.paramBytesScratch[:totalBytes]
 		}
 		offset := 0
 		for index := range owned.Params {
@@ -361,7 +382,11 @@ func ownPostgresWriteQuery(q gateway.Query) (gateway.Query, error) {
 	// empty slice therefore round-trips as nil; preserve that normalization so
 	// the typed fast path has exactly the same version/error behavior.
 	if len(q.ParamTypes) != 0 {
-		owned.ParamTypes = slices.Clone(q.ParamTypes)
+		if cap(slot.paramTypeScratch) < len(q.ParamTypes) {
+			slot.paramTypeScratch = make([]driver.ParamType, len(q.ParamTypes))
+		}
+		owned.ParamTypes = slot.paramTypeScratch[:len(q.ParamTypes)]
+		copy(owned.ParamTypes, q.ParamTypes)
 	} else {
 		owned.ParamTypes = nil
 	}
@@ -476,9 +501,24 @@ func (p *postgresDirectPool) settle(slot *postgresDirectSlot) {
 	}
 }
 
+func (s *postgresDirectSlot) clearParamScratch() {
+	if cap(s.paramScratch) > postgresDirectMaxRetainedParams {
+		s.paramScratch = nil
+	} else {
+		clear(s.paramScratch)
+	}
+	if cap(s.paramBytesScratch) > postgresDirectMaxRetainedParamBytes {
+		s.paramBytesScratch = nil
+	}
+	if cap(s.paramTypeScratch) > postgresDirectMaxRetainedParams {
+		s.paramTypeScratch = nil
+	}
+}
+
 func (s *postgresDirectSlot) clearPending() {
 	s.pending = nil
 	s.pendingBuf = postgresDirectPending{}
+	s.clearParamScratch()
 }
 
 // Preparation is read-only. Admission backpressure or a changing leader can
@@ -574,9 +614,10 @@ func (p *postgresDirectPool) Write(ctx context.Context, q gateway.Query) (*gatew
 			return
 		}
 		slot.queries[0] = gateway.Query{}
+		slot.clearParamScratch()
 		p.slots <- slot
 	}()
-	owned, err := ownPostgresWriteQuery(q)
+	owned, err := ownPostgresWriteQueryInto(q, slot)
 	if err != nil {
 		return nil, true, err
 	}

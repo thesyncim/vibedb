@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"errors"
 
+	"github.com/pierrec/lz4/v4"
+
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -52,6 +54,9 @@ const (
 	StreamEncALPDecimal
 	StreamEncDict
 	StreamEncStructural
+	// StreamEncTextLZ4 stores raw, front-coded, or CSW1-FSST string blocks
+	// compressed with LZ4 inside the outer CSB2 CRC32C envelope.
+	StreamEncTextLZ4
 )
 
 // StreamColSpec defines one column of a CSB2 multi-column stream.
@@ -99,6 +104,27 @@ type dictSnap struct {
 // StreamBatchEncoder encodes multi-column streaming batches into CRC32C-checked
 // CSB2 frames using FOR-delta ints, ALP1 floats/decimals, cross-frame CSD1
 // dictionaries, and CSW1 structural string codecs.
+type csb2FastScratch struct {
+	rawBuf   []byte
+	i64      []int64
+	u64      []uint64
+	packed   []byte
+	codeToID []uint32
+	ids      []uint32
+	lz4Comp  *lz4.Compressor
+	lz4Src   []byte
+	lz4Dst   []byte
+	cswTmp   []byte
+}
+
+// StreamDictIndexed lets callers supplying already-dictionary-coded columns
+// (e.g. storeio.ColumnBlockDict) intern only Unique entries instead of hashing
+// every row.
+type StreamDictIndexed struct {
+	Unique [][]byte
+	Codes  []int64
+}
+
 type StreamBatchEncoder struct {
 	spec       []StreamColSpec
 	dicts      []*StreamDictEncoder
@@ -106,6 +132,7 @@ type StreamBatchEncoder struct {
 	u64Scratch []uint64
 	forScratch []uint64
 	dictSnaps  []dictSnap
+	fast       csb2FastScratch
 	frameSeq   uint32
 }
 
@@ -140,6 +167,13 @@ func (e *StreamBatchEncoder) FrameSeq() uint32 { return e.frameSeq }
 // EncodeBatchInto encodes cols as the next CSB2 frame appended to dst.
 // Zero heap allocations occur once dst, e, and cols backing arrays are warm.
 func (e *StreamBatchEncoder) EncodeBatchInto(dst []byte, cols []StreamColData) ([]byte, error) {
+	return e.EncodeBatchIndexedInto(dst, cols, nil)
+}
+
+// EncodeBatchIndexedInto behaves like EncodeBatchInto while allowing any
+// StreamColDict column with non-empty dictIdx[i].Unique to intern only its
+// unique dictionary entries instead of hashing every row.
+func (e *StreamBatchEncoder) EncodeBatchIndexedInto(dst []byte, cols []StreamColData, dictIdx []StreamDictIndexed) ([]byte, error) {
 	if e == nil || len(cols) != len(e.spec) || len(cols) > streamBatchMaxCols {
 		return dst, ErrStreamBatchSchema
 	}
@@ -151,7 +185,13 @@ func (e *StreamBatchEncoder) EncodeBatchInto(dst []byte, cols []StreamColData) (
 			n = len(cols[i].Ints)
 		case StreamColFloat64:
 			n = len(cols[i].Floats)
-		case StreamColDecimal, StreamColDict, StreamColStructural:
+		case StreamColDict:
+			if i < len(dictIdx) && len(dictIdx[i].Unique) > 0 {
+				n = len(dictIdx[i].Codes)
+			} else {
+				n = len(cols[i].Strings)
+			}
+		case StreamColDecimal, StreamColStructural:
 			n = len(cols[i].Strings)
 		default:
 			return dst, ErrStreamBatchSchema
@@ -216,7 +256,10 @@ func (e *StreamBatchEncoder) EncodeBatchInto(dst []byte, cols []StreamColData) (
 			dst, _ = EncodeALPFloat64WireInto(dst, cols[i].Floats, &e.sc)
 		case StreamColDecimal:
 			enc = StreamEncALPDecimal
-			dst, _ = EncodeALPDecimalWireInto(dst, cols[i].Strings, &e.sc)
+			var ok bool
+			if dst, ok = tryAppendDecimalFORCSW1Fast(dst, cols[i].Strings, &e.fast); !ok {
+				dst, _ = EncodeALPDecimalWireInto(dst, cols[i].Strings, &e.sc)
+			}
 		case StreamColDict:
 			enc = StreamEncDict
 			ed := e.dicts[i]
@@ -227,14 +270,24 @@ func (e *StreamBatchEncoder) EncodeBatchInto(dst []byte, cols []StreamColData) (
 				gen:     ed.generation,
 			})
 			var err error
-			dst, _, err = ed.EncodeFrameInto(dst, cols[i].Strings, &e.sc)
+			if i < len(dictIdx) && len(dictIdx[i].Unique) > 0 {
+				dst, e.fast.codeToID, e.fast.ids, _, err = e.EncodeDictIndexedInto(
+					i, dst, dictIdx[i].Unique, dictIdx[i].Codes, e.fast.codeToID, e.fast.ids,
+				)
+			} else {
+				dst, _, err = ed.EncodeFrameInto(dst, cols[i].Strings, &e.sc)
+			}
 			if err != nil {
 				rollback()
 				return dst[:start], err
 			}
 		case StreamColStructural:
-			enc = StreamEncStructural
-			dst, _ = EncodeStructuralWireInto(dst, cols[i].Strings, &e.sc)
+			var ok bool
+			if dst, ok = appendCSW1StructuralFast(dst, cols[i].Strings, &e.fast); ok {
+				enc = StreamEncStructural
+			} else {
+				dst, enc = encodeStructuralOrTextLZ4Into(dst, cols[i].Strings, &e.sc, &e.fast)
+			}
 		}
 		colLen := len(dst) - colStart
 		off := dirOff + i*streamBatchDirEntryLen
@@ -265,6 +318,7 @@ type StreamBatchDecoder struct {
 	dicts      []*StreamDictDecoder
 	sc         StreamDictScratch
 	u64Scratch []uint64
+	lz4Scratch []byte
 	dictSnaps  []dictSnap
 	frameSeq   uint32
 }
@@ -336,6 +390,112 @@ func parseCSB2Header(frame []byte) (colCount, rowCount int, seq uint32, dirOff, 
 	return colCount, int(rows), seq, dirOff, bodyOff, payloadLen, nil
 }
 
+// CSB2FrameView is a CRC32C-validated, zero-alloc view over one CSB2 frame so
+// downstream renderers (such as pgwire DataRow writers) can stream each column
+// directly from its compressed representation without decoding intermediate rows.
+type CSB2FrameView struct {
+	RowCount int
+	ColCount int
+	FrameSeq uint32
+	raw      []byte
+	dirOff   int
+	offs     []int // length ColCount+1 byte offsets into raw
+}
+
+// OpenCSB2FrameView validates frame's CRC32C, header, and directory once,
+// populating dst with zero heap allocations once dst is warm.
+func OpenCSB2FrameView(frame []byte, dst *CSB2FrameView) error {
+	if dst == nil {
+		return ErrStreamBatchCorrupt
+	}
+	colCount, rowCount, seq, dirOff, bodyOff, _, err := parseCSB2Header(frame)
+	if err != nil {
+		return err
+	}
+	need := colCount + 1
+	if cap(dst.offs) < need {
+		dst.offs = make([]int, need)
+	} else {
+		dst.offs = dst.offs[:need]
+	}
+	pos := bodyOff
+	dst.offs[0] = pos
+	for i := range colCount {
+		off := dirOff + i*streamBatchDirEntryLen
+		pos += int(binary.LittleEndian.Uint32(frame[off+1 : off+5]))
+		dst.offs[i+1] = pos
+	}
+	dst.RowCount = rowCount
+	dst.ColCount = colCount
+	dst.FrameSeq = seq
+	dst.raw = frame
+	dst.dirOff = dirOff
+	return nil
+}
+
+// Column returns the wire encoding tag and validated payload slice for col.
+func (v *CSB2FrameView) Column(col int) (StreamColEnc, []byte) {
+	enc := StreamColEnc(v.raw[v.dirOff+col*streamBatchDirEntryLen])
+	s, e := v.offs[col], v.offs[col+1]
+	return enc, v.raw[s:e:e]
+}
+
+// BeginDictSnapshots starts an atomic snapshot window for streaming CSD1 columns.
+func (d *StreamBatchDecoder) BeginDictSnapshots() {
+	d.dictSnaps = d.dictSnaps[:0]
+}
+
+// RollbackDictSnapshots reverts all CSD1 columns decoded since BeginDictSnapshots.
+func (d *StreamBatchDecoder) RollbackDictSnapshots() {
+	for _, sn := range d.dictSnaps {
+		dd := d.dicts[sn.col]
+		dd.ends = dd.ends[:sn.count]
+		dd.data = dd.data[:sn.dataLen]
+		dd.generation = sn.gen
+	}
+	d.dictSnaps = d.dictSnaps[:0]
+}
+
+// CommitFrame completes a validated frame decode and advances FrameSeq.
+func (d *StreamBatchDecoder) CommitFrame() {
+	d.dictSnaps = d.dictSnaps[:0]
+	d.frameSeq++
+}
+
+// DecodeDictColumnIDsInto validates and applies a CSD1 column payload inside a
+// BeginDictSnapshots/CommitFrame window, unpacking row IDs into dstIDs without
+// materializing a [][]byte slice (0 allocs warm).
+func (d *StreamBatchDecoder) DecodeDictColumnIDsInto(col int, dstIDs []uint32, payload []byte) ([]uint32, error) {
+	if d == nil || col < 0 || col >= len(d.dicts) || d.dicts[col] == nil {
+		return dstIDs[:0], ErrStreamBatchSchema
+	}
+	dd := d.dicts[col]
+	d.dictSnaps = append(d.dictSnaps, dictSnap{
+		col:     col,
+		count:   len(dd.ends),
+		dataLen: len(dd.data),
+		gen:     dd.generation,
+	})
+	return dd.DecodeFrameIDsInto(dstIDs, payload)
+}
+
+// DictEntry returns the bytes of dictionary entry id for column col in O(1).
+func (d *StreamBatchDecoder) DictEntry(col int, id uint32) ([]byte, bool) {
+	if d == nil || col < 0 || col >= len(d.dicts) || d.dicts[col] == nil {
+		return nil, false
+	}
+	return d.dicts[col].Entry(id)
+}
+
+// DictState returns the current entry count and generation for dictionary column col.
+func (d *StreamBatchDecoder) DictState(col int) (count int, gen uint64, ok bool) {
+	if d == nil || col < 0 || col >= len(d.dicts) || d.dicts[col] == nil {
+		return 0, 0, false
+	}
+	dd := d.dicts[col]
+	return len(dd.ends), dd.generation, true
+}
+
 // OpenBatchColumn validates frame's CRC32C and directory, returning the encoded
 // payload slice for one column without decoding any other column. When the
 // column is ALP1 float64 or decimal, callers can run direct compressed range
@@ -378,7 +538,7 @@ func (d *StreamBatchDecoder) DecodeBatchInto(dst *StreamBatchOutput, frame []byt
 	// Verify every column encoding matches declared schema before mutating state.
 	for i, s := range d.spec {
 		enc := StreamColEnc(frame[dirOff+i*streamBatchDirEntryLen])
-		if enc != expectedStreamEnc(s.Type) {
+		if !validStreamEnc(s.Type, enc) {
 			return ErrStreamBatchSchema
 		}
 	}
@@ -457,10 +617,18 @@ func (d *StreamBatchDecoder) DecodeBatchInto(dst *StreamBatchOutput, frame []byt
 			dst.Cols[i].Strings = r
 
 		case StreamColStructural:
-			b, r, _, err := DecodeStructuralWireInto(dst.StringBytes[i][:0], dst.Cols[i].Strings[:0], payload, &d.sc)
-			if err != nil {
+			enc := StreamColEnc(frame[off])
+			var b []byte
+			var r [][]byte
+			var derr error
+			if enc == StreamEncTextLZ4 {
+				b, r, d.lz4Scratch, derr = DecodeTextLZ4Into(dst.StringBytes[i][:0], dst.Cols[i].Strings[:0], d.lz4Scratch, payload, rowCount)
+			} else {
+				b, r, _, derr = DecodeStructuralWireInto(dst.StringBytes[i][:0], dst.Cols[i].Strings[:0], payload, &d.sc)
+			}
+			if derr != nil {
 				rollback()
-				return err
+				return derr
 			}
 			dst.StringBytes[i] = b
 			dst.Cols[i].Strings = r
@@ -470,6 +638,13 @@ func (d *StreamBatchDecoder) DecodeBatchInto(dst *StreamBatchOutput, frame []byt
 	d.dictSnaps = d.dictSnaps[:0]
 	d.frameSeq++
 	return nil
+}
+
+func validStreamEnc(t StreamColType, enc StreamColEnc) bool {
+	if t == StreamColStructural {
+		return enc == StreamEncStructural || enc == StreamEncTextLZ4
+	}
+	return enc == expectedStreamEnc(t)
 }
 
 func expectedStreamEnc(t StreamColType) StreamColEnc {

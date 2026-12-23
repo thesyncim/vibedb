@@ -156,12 +156,12 @@ func oracleShortestPath(
 		return oracleReconstruct(parent, src, dst, path), uint64(hops[dst]), true
 	}
 
-	h := pathHeapPush(s.heap[:0], pathHeapEntry{node: src})
+	h := pathHeapPush(s.heap[:0], makePathHeapEntry(0, 0, src))
 	for len(h) > 0 {
 		var top pathHeapEntry
 		h, top = pathHeapPop(h)
-		u := top.node
-		if state[u] == settled || top.cost != cost[u] || top.hops != hops[u] {
+		u := top.node()
+		if state[u] == settled || top.cost != cost[u] || top.hops() != hops[u] {
 			continue
 		}
 		state[u] = settled
@@ -192,7 +192,7 @@ func oracleShortestPath(
 					cost[v] = nc
 					hops[v] = nh
 					parent[v] = u
-					h = pathHeapPush(h, pathHeapEntry{cost: nc, hops: nh, node: v})
+					h = pathHeapPush(h, makePathHeapEntry(nc, nh, v))
 				case nc == cost[v] && nh == hops[v] && u < parent[v]:
 					parent[v] = u
 				}

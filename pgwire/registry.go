@@ -16,6 +16,16 @@ import (
 // to its definition and adds a table entry for every registry setting the
 // table does not list, so a setting defined once in the registry is settable,
 // shown and validated here without a second declaration.
+type paramIndexEntry struct {
+	canonical string
+	p         *parameter
+}
+
+// paramIndex maps lowercase parameter names to their canonical entry in
+// parameters. It is populated once in init after every settings.All entry has
+// been registered and is strictly read-only thereafter.
+var paramIndex map[string]paramIndexEntry
+
 func init() {
 	for _, def := range settings.All() {
 		if _, p, ok := lookupParameter(def.Name); ok {
@@ -31,6 +41,39 @@ func init() {
 			why:     def.Short,
 		}
 	}
+	paramIndex = make(map[string]paramIndexEntry, len(parameters))
+	for canonical, p := range parameters {
+		paramIndex[asciiLowerIfUpper(canonical)] = paramIndexEntry{canonical: canonical, p: p}
+	}
+}
+
+// lookupParameterFast resolves name case-insensitively against parameters in
+// O(1) without allocating on common names (<= 64 bytes).
+func lookupParameterFast(name string) (string, *parameter, bool) {
+	if e, ok := paramIndex[name]; ok {
+		return e.canonical, e.p, true
+	}
+	if !hasASCIIUpper(name) {
+		return name, nil, false
+	}
+	var stack [64]byte
+	if len(name) <= len(stack) {
+		for i := 0; i < len(name); i++ {
+			c := name[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			stack[i] = c
+		}
+		if e, ok := paramIndex[string(stack[:len(name)])]; ok {
+			return e.canonical, e.p, true
+		}
+		return name, nil, false
+	}
+	if e, ok := paramIndex[strings.ToLower(name)]; ok {
+		return e.canonical, e.p, true
+	}
+	return name, nil, false
 }
 
 // registryCheck validates a value with the registry's parser, which reports
@@ -196,7 +239,7 @@ func (s *session) buildDBRoleSettingRows() ([]column, [][]*string, error) {
 
 // quoteArrayElement renders one text[] element in PostgreSQL's array output.
 func quoteArrayElement(v string) string {
-	if v != "" && !strings.ContainsAny(v, "{},\"\\ \t\n") && !strings.EqualFold(v, "NULL") {
+	if v != "" && !strings.ContainsAny(v, "{},\"\\ \t\n") && !eqFoldASCIIUpper(v, "NULL") {
 		return v
 	}
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(v) + `"`

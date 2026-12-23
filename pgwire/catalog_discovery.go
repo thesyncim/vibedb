@@ -176,7 +176,7 @@ func discoveryTokens(sql string, check func() error) ([]string, error) {
 			for i < len(sql) && (sql[i] >= 'a' && sql[i] <= 'z' || sql[i] >= 'A' && sql[i] <= 'Z' || sql[i] >= '0' && sql[i] <= '9' || sql[i] == '_' || sql[i] == '$') {
 				i++
 			}
-			out = append(out, strings.ToLower(sql[start:i]))
+			out = append(out, toLowerASCIIIfNeeded(sql[start:i]))
 			continue
 		}
 		if strings.HasPrefix(sql[i:], "::") {
@@ -191,6 +191,15 @@ func discoveryTokens(sql string, check func() error) ([]string, error) {
 		out = out[:len(out)-1]
 	}
 	return out, nil
+}
+
+func toLowerASCIIIfNeeded(s string) string {
+	for i := range len(s) {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			return strings.ToLower(s)
+		}
+	}
+	return s
 }
 
 type discoveryFilter struct {

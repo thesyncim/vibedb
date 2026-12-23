@@ -837,6 +837,31 @@ func (s *postgresSession) hasClusterRelation(name string) bool {
 	return false
 }
 
+func seqEqFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		ca, cb := a[i], b[i]
+		if ca == cb {
+			continue
+		}
+		if ca|cb >= 0x80 {
+			return strings.EqualFold(a, b)
+		}
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
 func normalizeClusterSequenceName(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -844,7 +869,7 @@ func normalizeClusterSequenceName(raw string) string {
 	}
 	if idx := strings.IndexByte(s, '.'); idx > 0 {
 		schema := unquoteSequenceIdent(strings.TrimSpace(s[:idx]))
-		if strings.EqualFold(schema, "public") {
+		if seqEqFoldASCII(schema, "public") {
 			s = strings.TrimSpace(s[idx+1:])
 		}
 	}
@@ -867,7 +892,7 @@ func rewriteInfoSchemaSequencesSQL(sql string) (string, bool) {
 	if len(sql) < len("information_schema.sequences") {
 		return sql, false
 	}
-	if !strings.Contains(strings.ToLower(sql), "information_schema") {
+	if !containsFoldASCII(sql, "INFORMATION_SCHEMA") {
 		return sql, false
 	}
 	const replacement = "pg_catalog.information_schema_sequences"
@@ -970,7 +995,7 @@ func rewriteInfoSchemaSequencesSQL(sql string) (string, bool) {
 				i++
 				continue
 			}
-			if strings.EqualFold(schema, "information_schema") {
+			if seqEqFoldASCII(schema, "information_schema") {
 				j := afterSchema
 				for j < n && (sql[j] == ' ' || sql[j] == '\t' || sql[j] == '\n' || sql[j] == '\r') {
 					j++
@@ -981,7 +1006,7 @@ func rewriteInfoSchemaSequencesSQL(sql string) (string, bool) {
 						j++
 					}
 					rel, afterRel, relOK := readIdentToken(j)
-					if relOK && strings.EqualFold(rel, "sequences") && (afterRel >= n || !isIdentByte(sql[afterRel])) {
+					if relOK && seqEqFoldASCII(rel, "sequences") && (afterRel >= n || !isIdentByte(sql[afterRel])) {
 						if !changed {
 							b.Grow(len(sql) + 16)
 							changed = true

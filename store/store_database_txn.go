@@ -512,6 +512,22 @@ func orderTxnTableRefs(dst []*Table, targets []*Table) ([]*Table, error) {
 		return append(dst[:0], only), nil
 	}
 	ordered := append(dst[:0], targets...)
+	if len(ordered) == 2 {
+		a, b := ordered[0], ordered[1]
+		if a == nil || b == nil {
+			return nil, fmt.Errorf("%w: nil table", ErrTxnTable)
+		}
+		if a.name == "" || b.name == "" {
+			return nil, fmt.Errorf("%w: unnamed table", ErrTxnTable)
+		}
+		if a.name == b.name {
+			return nil, fmt.Errorf("%w: duplicate name %q", ErrTxnTable, a.name)
+		}
+		if a.name > b.name {
+			ordered[0], ordered[1] = b, a
+		}
+		return ordered, nil
+	}
 	slices.SortFunc(ordered, func(a, b *Table) int {
 		if a == nil && b == nil {
 			return 0

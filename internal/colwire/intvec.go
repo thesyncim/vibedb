@@ -48,13 +48,18 @@ type vecStats struct {
 func statVec(vals []int64) vecStats {
 	n := len(vals)
 	first := vals[0]
-	lo, hi := first, first
-	var stepLo, stepHi int64
-	var orZigzag uint64
-	if n > 1 {
-		stepLo = int64(uint64(vals[1]) - uint64(first))
-		stepHi = stepLo
+	if n == 1 {
+		return vecStats{
+			min:     first,
+			max:     first,
+			runs:    1,
+			forSize: 1 + varintLen(first),
+		}
 	}
+	lo, hi := first, first
+	stepLo := int64(uint64(vals[1]) - uint64(first))
+	stepHi := stepLo
+	var orZigzag uint64
 	prev := first
 	same := 0
 	for _, v := range vals[1:] {
@@ -64,7 +69,7 @@ func statVec(vals []int64) vecStats {
 		stepLo = min(stepLo, step)
 		stepHi = max(stepHi, step)
 		orZigzag |= uint64((step << 1) ^ (step >> 63))
-		if v == prev {
+		if step == 0 {
 			same++
 		}
 		prev = v
@@ -72,22 +77,20 @@ func statVec(vals []int64) vecStats {
 	s := vecStats{min: lo, max: hi, minStep: stepLo, maxStep: stepHi, runs: n - same}
 	s.forBits = bits.Len64(uint64(s.max) - uint64(s.min))
 	s.forSize = 1 + varintLen(s.min) + columnbatch.PackedByteLen(n, s.forBits)
-	if n > 1 {
-		s.stepBits = bits.Len64(uint64(s.maxStep) - uint64(s.minStep))
-		s.deltaSize = 2 + varintLen(first) + varintLen(s.minStep) + columnbatch.PackedByteLen(n-1, s.stepBits)
-		s.deltaUsable = s.deltaSize < s.forSize
-		s.forDeltaBits = uint8(bits.Len64(orZigzag))
-		if s.forDeltaBits < 64 {
-			if packedLen, ok := BitpackByteLen(n-1, s.forDeltaBits); ok {
-				s.forDeltaSize = 10 + packedLen
-				best := s.forSize
-				if s.deltaUsable {
-					best = s.deltaSize
-				}
-				if s.forDeltaSize < best {
-					s.forDeltaUsable = true
-					s.deltaUsable = false
-				}
+	s.stepBits = bits.Len64(uint64(s.maxStep) - uint64(s.minStep))
+	s.deltaSize = 2 + varintLen(first) + varintLen(s.minStep) + columnbatch.PackedByteLen(n-1, s.stepBits)
+	s.deltaUsable = s.deltaSize < s.forSize
+	s.forDeltaBits = uint8(bits.Len64(orZigzag))
+	if s.forDeltaBits < 64 {
+		if packedLen, ok := BitpackByteLen(n-1, s.forDeltaBits); ok {
+			s.forDeltaSize = 10 + packedLen
+			best := s.forSize
+			if s.deltaUsable {
+				best = s.deltaSize
+			}
+			if s.forDeltaSize < best {
+				s.forDeltaUsable = true
+				s.deltaUsable = false
 			}
 		}
 	}

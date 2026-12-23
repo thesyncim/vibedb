@@ -130,6 +130,33 @@ func (c *conn) matchTempFilterKeys(
 	return keys, nil
 }
 
+type inlineSeenStrings struct {
+	inline   [16]string
+	n        int
+	overflow map[string]struct{}
+}
+
+func (s *inlineSeenStrings) add(key string) bool {
+	for i := range s.n {
+		if s.inline[i] == key {
+			return false
+		}
+	}
+	if s.n < len(s.inline) {
+		s.inline[s.n] = key
+		s.n++
+		return true
+	}
+	if s.overflow == nil {
+		s.overflow = make(map[string]struct{}, 16)
+	}
+	if _, dup := s.overflow[key]; dup {
+		return false
+	}
+	s.overflow[key] = struct{}{}
+	return true
+}
+
 func (c *conn) execPermUpdateWithTempDep(
 	ctx context.Context,
 	s *stmt,
@@ -180,7 +207,13 @@ func (c *conn) execPermUpdateWithTempDep(
 	}
 	limits := tempMutationLimits()
 	assignments := tree.Assignments
-	patches := make([]jsonObjectPatch, len(assignments))
+	var patchesBuf [8]jsonObjectPatch
+	var patches []jsonObjectPatch
+	if len(assignments) <= len(patchesBuf) {
+		patches = patchesBuf[:len(assignments)]
+	} else {
+		patches = make([]jsonObjectPatch, len(assignments))
+	}
 	type matchedRow struct {
 		pkVal  any
 		newDoc []byte
@@ -192,17 +225,16 @@ func (c *conn) execPermUpdateWithTempDep(
 	}
 	var rowsToUpdate []matchedRow
 	var joined joinedReturning
-	seen := make(map[string]struct{})
+	var seen inlineSeenStrings
 	for cur.Next() {
 		oldDoc := cur.Cell(0).Payload()
 		key, kErr := tableDocumentKey(permTbl, oldDoc, limits.MaxKeyBytes)
 		if kErr != nil {
 			return nil, kErr
 		}
-		if _, dup := seen[key]; dup {
+		if !seen.add(key) {
 			continue
 		}
-		seen[key] = struct{}{}
 		pkRaw, found, pErr := pkPtr.GetRaw(oldDoc)
 		if pErr != nil || !found {
 			return nil, errors.New("vibedb: matched permanent row missing primary key")
@@ -241,19 +273,20 @@ func (c *conn) execPermUpdateWithTempDep(
 		}
 		return result{affected: 0}, nil
 	}
-	updSQL := fmt.Sprintf("UPDATE %s SET \"$doc\" = ? WHERE %s = ?", quoteSQLIdent(tree.Table), quoteSQLIdent(pkCol))
+	updSQL := "UPDATE " + quoteSQLIdent(tree.Table) + ` SET "$doc" = ? WHERE ` + quoteSQLIdent(pkCol) + " = ?"
 	updStmt, err := c.prepareContext(ctx, updSQL)
 	if err != nil {
 		return nil, err
 	}
 	defer updStmt.Close()
 	c.pointDocs.Reset()
+	var uArgs [2]any
 	for i, r := range rowsToUpdate {
-		uArgs := []any{r.newDoc, r.pkVal}
+		uArgs[0], uArgs[1] = r.newDoc, r.pkVal
 		if c.tx != nil {
-			_, err = c.tx.execPreparedMutationContext(ctx, updStmt, uArgs)
+			_, err = c.tx.execPreparedMutationContext(ctx, updStmt, uArgs[:])
 		} else {
-			_, err = c.execPreparedMutationContext(ctx, updStmt, uArgs)
+			_, err = c.execPreparedMutationContext(ctx, updStmt, uArgs[:])
 		}
 		if err != nil {
 			return nil, err

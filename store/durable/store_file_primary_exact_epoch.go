@@ -1053,21 +1053,58 @@ func (c *Table) resolvePrimaryExactState(
 		pending != nil && pending.termRecordsAdded != 0 {
 		// seenTiles is per-entry newest-wins scratch; entries are the exact
 		// set of touched (index, term) pairs, so this pass is O(window).
-		seenTiles := make(map[uint32]bool, 8)
+		var seenTileStack [16]uint32
+		seenTileCount := 0
+		var seenTiles map[uint32]struct{}
 		for i := 0; i < epoch.termEntryN; i++ {
 			entryIdx := uint32(i + 1)
 			entry := &epoch.termEntries[i]
 			terms := byIndex[entry.indexID]
 			termBytes := epoch.termBytesFor(entry)
 			var ownedTerm string
-			clear(seenTiles)
+			seenTileCount = 0
+			if seenTiles != nil {
+				clear(seenTiles)
+			}
 			for recIdx := pendingTermHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; {
 				record := epoch.termRecords.at(recIdx)
 				recIdx = record.next
-				if record.gen > atGen || seenTiles[record.tileID] {
+				if record.gen > atGen {
 					continue
 				}
-				seenTiles[record.tileID] = true
+				seen := false
+				if seenTileCount <= len(seenTileStack) {
+					for j := 0; j < seenTileCount; j++ {
+						if seenTileStack[j] == record.tileID {
+							seen = true
+							break
+						}
+					}
+					if !seen {
+						if seenTileCount < len(seenTileStack) {
+							seenTileStack[seenTileCount] = record.tileID
+							seenTileCount++
+						} else {
+							if seenTiles == nil {
+								seenTiles = make(map[uint32]struct{}, len(seenTileStack)*2)
+							}
+							for j := 0; j < len(seenTileStack); j++ {
+								seenTiles[seenTileStack[j]] = struct{}{}
+							}
+							seenTiles[record.tileID] = struct{}{}
+							seenTileCount = len(seenTileStack) + 1
+						}
+					}
+				} else {
+					if _, ok := seenTiles[record.tileID]; ok {
+						seen = true
+					} else {
+						seenTiles[record.tileID] = struct{}{}
+					}
+				}
+				if seen {
+					continue
+				}
 				if dropTile(record.tileID) {
 					continue
 				}

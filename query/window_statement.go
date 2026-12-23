@@ -67,7 +67,7 @@ type statementWindow struct {
 	orderInput    []int
 	ordinalSpec   []string
 	specData      []byte
-	viewColumns   [][]scalar
+	viewColumns   []spoolColumn
 	view          relationSpool
 
 	lastRows uint64
@@ -1135,11 +1135,12 @@ func (s *statementWindowStage) validateRangeOrder(
 			Cause:  fmt.Errorf("query: RANGE ORDER BY has no input column"),
 		}
 	}
-	for row, value := range input.columns[column] {
+	for row := range input.columns[column].cells {
 		if err := cancellationCheckpoint(cancel, row); err != nil {
 			return err
 		}
-		if value.kind != kindNull && value.kind != kindNumber {
+		kind := input.kindAt(column, row)
+		if kind != kindNull && kind != kindNumber {
 			return &WindowArgumentError{
 				Clause: "RANGE ORDER BY",
 				Cause: fmt.Errorf(
@@ -1153,9 +1154,14 @@ func (s *statementWindowStage) validateRangeOrder(
 
 func (w *statementWindow) bindView() {
 	w.viewColumns = w.viewColumns[:0]
-	w.viewColumns = append(w.viewColumns, w.inputSpool.columns...)
-	for i := range w.stages {
-		w.viewColumns = append(w.viewColumns, w.stages[i].executor.result.columns...)
+	for i, c := range w.inputSpool.columns {
+		w.viewColumns = append(w.viewColumns, spoolColumn{cells: c.cells, owner: w.inputSpool.colOwner(i)})
+	}
+	for s := range w.stages {
+		res := &w.stages[s].executor.result
+		for i, c := range res.columns {
+			w.viewColumns = append(w.viewColumns, spoolColumn{cells: c.cells, owner: res.colOwner(i)})
+		}
 	}
 	w.view.columns = w.viewColumns
 	w.view.rows = w.inputSpool.rows

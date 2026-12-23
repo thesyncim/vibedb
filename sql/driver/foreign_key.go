@@ -16,6 +16,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const (
@@ -263,16 +264,27 @@ func (d *database) buildForeignKeyMetaLocked(
 		return foreignKeyMeta{}, fmt.Errorf("%w: foreign key must specify at least one column", ErrInvalidForeignKey)
 	}
 	cols := make([]string, len(def.Columns))
-	seenCols := make(map[string]struct{}, len(def.Columns))
+	var seenCols map[string]struct{}
+	if len(def.Columns) > 4 {
+		seenCols = make(map[string]struct{}, len(def.Columns))
+	}
 	for i, p := range def.Columns {
 		if p == nil {
 			return foreignKeyMeta{}, fmt.Errorf("%w: invalid foreign key column", ErrInvalidForeignKey)
 		}
 		ptr := string(p.AppendPointer(nil))
-		if _, dup := seenCols[ptr]; dup {
-			return foreignKeyMeta{}, fmt.Errorf("%w: duplicate column %q in foreign key", ErrInvalidForeignKey, ptr)
+		if seenCols != nil {
+			if _, dup := seenCols[ptr]; dup {
+				return foreignKeyMeta{}, fmt.Errorf("%w: duplicate column %q in foreign key", ErrInvalidForeignKey, ptr)
+			}
+			seenCols[ptr] = struct{}{}
+		} else {
+			for j := range i {
+				if cols[j] == ptr {
+					return foreignKeyMeta{}, fmt.Errorf("%w: duplicate column %q in foreign key", ErrInvalidForeignKey, ptr)
+				}
+			}
 		}
-		seenCols[ptr] = struct{}{}
 		if !columnExistsInTableMeta(childMeta, ptr) {
 			return foreignKeyMeta{}, fmt.Errorf("%w: column %q of relation %q does not exist", query.ErrUndefinedColumn, strings.TrimPrefix(ptr, "/"), childTableName)
 		}
@@ -295,16 +307,27 @@ func (d *database) buildForeignKeyMetaLocked(
 		refCols = append([]string(nil), tablePrimaryKeyPointers(parentMeta)...)
 	} else {
 		refCols = make([]string, len(def.RefColumns))
-		seenRef := make(map[string]struct{}, len(def.RefColumns))
+		var seenRef map[string]struct{}
+		if len(def.RefColumns) > 4 {
+			seenRef = make(map[string]struct{}, len(def.RefColumns))
+		}
 		for i, p := range def.RefColumns {
 			if p == nil {
 				return foreignKeyMeta{}, fmt.Errorf("%w: invalid referenced column", ErrInvalidForeignKey)
 			}
 			ptr := string(p.AppendPointer(nil))
-			if _, dup := seenRef[ptr]; dup {
-				return foreignKeyMeta{}, fmt.Errorf("%w: duplicate referenced column %q", ErrInvalidForeignKey, ptr)
+			if seenRef != nil {
+				if _, dup := seenRef[ptr]; dup {
+					return foreignKeyMeta{}, fmt.Errorf("%w: duplicate referenced column %q", ErrInvalidForeignKey, ptr)
+				}
+				seenRef[ptr] = struct{}{}
+			} else {
+				for j := range i {
+					if refCols[j] == ptr {
+						return foreignKeyMeta{}, fmt.Errorf("%w: duplicate referenced column %q", ErrInvalidForeignKey, ptr)
+					}
+				}
 			}
-			seenRef[ptr] = struct{}{}
 			if !columnExistsInTableMeta(parentMeta, ptr) {
 				return foreignKeyMeta{}, fmt.Errorf("%w: referenced column %q of relation %q does not exist", query.ErrUndefinedColumn, strings.TrimPrefix(ptr, "/"), def.RefTable)
 			}
@@ -564,6 +587,90 @@ func buildIndexProbesFromRaw(
 // validateInsertForeignKeysAutocommitLocked validates outgoing FKs for an
 // autocommit INSERT batch (VALUES or INSERT ... SELECT). Uses direct O(log N)
 // PK ContainsKey / unique index probes with zero full-table scans on parent.
+type sota6SnapCache struct {
+	inline   [8]sota6SnapEntry
+	n        int
+	overflow map[string]*durable.Snapshot
+}
+
+type sota6SnapEntry struct {
+	name string
+	snap *durable.Snapshot
+}
+
+func (c *sota6SnapCache) lookup(name string) (*durable.Snapshot, bool) {
+	for i := range c.n {
+		if c.inline[i].name == name {
+			return c.inline[i].snap, true
+		}
+	}
+	if c.overflow != nil {
+		s, ok := c.overflow[name]
+		return s, ok
+	}
+	return nil, false
+}
+
+func (c *sota6SnapCache) set(name string, snap *durable.Snapshot) {
+	if c.n < len(c.inline) {
+		c.inline[c.n] = sota6SnapEntry{name: name, snap: snap}
+		c.n++
+		return
+	}
+	if c.overflow == nil {
+		c.overflow = make(map[string]*durable.Snapshot, 8)
+	}
+	c.overflow[name] = snap
+}
+
+func (c *sota6SnapCache) close() {
+	for i := range c.n {
+		if s := c.inline[i].snap; s != nil {
+			_ = s.Close()
+		}
+	}
+	for _, s := range c.overflow {
+		if s != nil {
+			_ = s.Close()
+		}
+	}
+}
+
+type sota6SeenStrings struct {
+	inline   [16]string
+	n        int
+	overflow map[string]struct{}
+}
+
+func (s *sota6SeenStrings) has(key string) bool {
+	for i := range s.n {
+		if s.inline[i] == key {
+			return true
+		}
+	}
+	if s.overflow != nil {
+		_, dup := s.overflow[key]
+		return dup
+	}
+	return false
+}
+
+func (s *sota6SeenStrings) add(key string) bool {
+	if s.has(key) {
+		return false
+	}
+	if s.n < len(s.inline) {
+		s.inline[s.n] = key
+		s.n++
+		return true
+	}
+	if s.overflow == nil {
+		s.overflow = make(map[string]struct{}, 16)
+	}
+	s.overflow[key] = struct{}{}
+	return true
+}
+
 func (d *database) validateInsertForeignKeysAutocommitLocked(
 	ctx context.Context,
 	childName string,
@@ -578,28 +685,22 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 		return compiled.fkErr
 	}
 	// Cache parent snapshots per parent table name for this statement.
-	snaps := make(map[string]*durable.Snapshot, len(childTable.meta.ForeignKeys))
-	defer func() {
-		for _, s := range snaps {
-			if s != nil {
-				_ = s.Close()
-			}
-		}
-	}()
+	var snaps sota6SnapCache
+	defer snaps.close()
 	getSnap := func(name string) (*durable.Snapshot, error) {
-		if s, ok := snaps[name]; ok {
+		if s, ok := snaps.lookup(name); ok {
 			return s, nil
 		}
 		pt := d.tables[name]
 		if pt == nil || pt.collection == nil {
-			snaps[name] = nil
+			snaps.set(name, nil)
 			return nil, nil
 		}
 		s, err := pt.collection.Snapshot()
 		if err != nil {
 			return nil, err
 		}
-		snaps[name] = s
+		snaps.set(name, s)
 		return s, nil
 	}
 
@@ -684,7 +785,7 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 					return fmt.Errorf("%w: constraint %q on table %q: invalid key value", ErrForeignKeyViolation, fk.Name, childName)
 				}
 				if isSelf {
-					if _, inBatch := selfSeedByKey[string(keyBytes)]; inBatch {
+					if _, inBatch := selfSeedByKey[byteview.String(keyBytes)]; inBatch {
 						continue
 					}
 				}
@@ -704,7 +805,7 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 				if isSelf {
 					tk, ok := appendOrderedTupleFromRaw(keyStack[:0], rawVals, perm)
 					if ok {
-						if _, inBatch := selfUniqueTuples[string(tk)]; inBatch {
+						if _, inBatch := selfUniqueTuples[byteview.String(tk)]; inBatch {
 							continue
 						}
 					}
@@ -877,13 +978,15 @@ type fkMutationPlan struct {
 	// commitWrites, at commit (tx nil), holds the committing transaction's
 	// final write sets, which overlay the live store like a tx's pending
 	// writes do.
-	commitWrites map[string]*txWriteSet
-	snapshots    map[string]*durable.Snapshot
-	edits        map[string]map[string]*fkPlannedEdit
-	editOrder    map[string][]string
-	dirtyTables  []string
-	scratch      fkPlanScratch
-	insertTape   []vibejson.IndexEntry
+	commitWritesInline [4]sota6CommitWrite
+	commitWritesN      int
+	commitWrites       map[string]*txWriteSet
+	snapshots          map[string]*durable.Snapshot
+	edits              map[string]map[string]*fkPlannedEdit
+	editOrder          map[string][]string
+	dirtyTables        []string
+	scratch            fkPlanScratch
+	insertTape         []vibejson.IndexEntry
 }
 
 func (p *fkMutationPlan) getTable(name string) (*table, error) {
@@ -915,9 +1018,22 @@ func (p *fkMutationPlan) getTable(name string) (*table, error) {
 	return t, nil
 }
 
+type sota6CommitWrite struct {
+	name   string
+	writes *txWriteSet
+}
+
 func (p *fkMutationPlan) txPending(tableName string) *txWriteSet {
 	if p.tx == nil {
-		return p.commitWrites[tableName]
+		for i := range p.commitWritesN {
+			if p.commitWritesInline[i].name == tableName {
+				return p.commitWritesInline[i].writes
+			}
+		}
+		if p.commitWrites != nil {
+			return p.commitWrites[tableName]
+		}
+		return nil
 	}
 	st := p.tx.tables[tableName]
 	if st == nil {
@@ -1616,10 +1732,10 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 	}
 	var firstWrites [4]plannedChildWrite
 	planned := firstWrites[:0]
-	seenOld := make(map[string]struct{})
+	var seenOld sota6SeenStrings
 	for _, g := range groups {
 		for _, child := range g.children {
-			if _, dup := seenOld[child.key]; dup {
+			if seenOld.has(child.key) {
 				continue
 			}
 			curDoc, present, err := p.effectiveDoc(childName, child.key)
@@ -1629,7 +1745,7 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 			if !present {
 				continue
 			}
-			seenOld[child.key] = struct{}{}
+			seenOld.add(child.key)
 			slot := -1
 			var oldBuf, patchBuf, rewriteBuf []byte
 			if p.memory != nil && p.scratch.ndocs < len(p.scratch.docs) {
@@ -2079,9 +2195,16 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 	// is built, so a write set of any size is checked in bounded memory.
 	plan := newFKMutationPlan(db, nil, t.conn.exprEnv())
 	defer plan.close()
-	plan.commitWrites = make(map[string]*txWriteSet, len(dirty))
-	for i := range dirty {
-		plan.commitWrites[dirty[i].name] = &dirty[i].state.writes
+	if len(dirty) <= len(plan.commitWritesInline) {
+		for i := range dirty {
+			plan.commitWritesInline[i] = sota6CommitWrite{name: dirty[i].name, writes: &dirty[i].state.writes}
+		}
+		plan.commitWritesN = len(dirty)
+	} else {
+		plan.commitWrites = make(map[string]*txWriteSet, len(dirty))
+		for i := range dirty {
+			plan.commitWrites[dirty[i].name] = &dirty[i].state.writes
+		}
 	}
 
 	ctx := context.Background()

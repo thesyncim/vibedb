@@ -840,16 +840,19 @@ func (c *Table) snapshotGateHeldFreshInto(snapshot *Snapshot) error {
 // and closing it early would invalidate the cut for every other reader of the
 // same capture.
 func (s DatabaseSnapshot) Table(name string) (*Snapshot, bool) {
-	i, found := slices.BinarySearchFunc(
-		s.entries, name,
-		func(entry databaseSnapshotEntry, target string) int {
-			return strings.Compare(entry.name, target)
-		},
-	)
-	if !found {
+	lo, hi := 0, len(s.entries)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if s.entries[mid].name < name {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo >= len(s.entries) || s.entries[lo].name != name {
 		return nil, false
 	}
-	return s.entries[i].snapshot, true
+	return s.entries[lo].snapshot, true
 }
 
 // TableHandle returns the captured view for an exact pre-opened durable

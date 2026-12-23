@@ -9,6 +9,88 @@ import (
 // before the ordinary parser prepares a statement. String contents, field
 // paths, aliases and error byte positions are preserved. Unknown namespaces
 // remain unsupported; this is not general schema resolution.
+type publicWordClass uint8
+
+const (
+	publicWordOther publicWordClass = iota
+	publicWordDDL
+	publicWordTruncate
+	publicWordIndex
+	publicWordGuard
+	publicWordTableIntro
+	publicWordDDLTableIntro
+	publicWordOn
+	publicWordPublic
+)
+
+func classifyPublicWord(word string) publicWordClass {
+	switch len(word) {
+	case 2:
+		if eqFoldASCIIUpper(word, "IF") {
+			return publicWordGuard
+		}
+		if eqFoldASCIIUpper(word, "ON") {
+			return publicWordOn
+		}
+	case 3:
+		if eqFoldASCIIUpper(word, "NOT") {
+			return publicWordGuard
+		}
+	case 4:
+		if eqFoldASCIIUpper(word, "FROM") || eqFoldASCIIUpper(word, "JOIN") || eqFoldASCIIUpper(word, "INTO") {
+			return publicWordTableIntro
+		}
+		if eqFoldASCIIUpper(word, "DROP") {
+			return publicWordDDL
+		}
+		if eqFoldASCIIUpper(word, "ONLY") {
+			return publicWordGuard
+		}
+	case 5:
+		if eqFoldASCIIUpper(word, "ALTER") {
+			return publicWordDDL
+		}
+		if eqFoldASCIIUpper(word, "TABLE") {
+			return publicWordDDLTableIntro
+		}
+		if eqFoldASCIIUpper(word, "INDEX") {
+			return publicWordIndex
+		}
+		if eqFoldASCIIUpper(word, "USING") {
+			return publicWordTableIntro
+		}
+	case 6:
+		if eqFoldASCIIUpper(word, "PUBLIC") {
+			return publicWordPublic
+		}
+		if eqFoldASCIIUpper(word, "CREATE") {
+			return publicWordDDL
+		}
+		if eqFoldASCIIUpper(word, "UPDATE") {
+			return publicWordTableIntro
+		}
+		if eqFoldASCIIUpper(word, "EXISTS") {
+			return publicWordGuard
+		}
+	case 8:
+		if eqFoldASCIIUpper(word, "TRUNCATE") {
+			return publicWordTruncate
+		}
+		if eqFoldASCIIUpper(word, "SEQUENCE") {
+			return publicWordDDLTableIntro
+		}
+	case 10:
+		if eqFoldASCIIUpper(word, "REFERENCES") {
+			return publicWordDDLTableIntro
+		}
+	case 12:
+		if eqFoldASCIIUpper(word, "CONCURRENTLY") {
+			return publicWordGuard
+		}
+	}
+	return publicWordOther
+}
+
 func lowerPublicRelations(text string, check func() error) (string, bool, error) {
 	s := newScanner(text, check)
 	var lowered []byte
@@ -63,7 +145,25 @@ func lowerPublicRelations(text string, check func() error) (string, bool, error)
 				continue
 			}
 		}
-		if expectTable && ((quoted && word == "public") || (!quoted && strings.EqualFold(word, "public"))) {
+		if quoted {
+			if expectTable && word == "public" {
+				end := s.pos
+				if s.symbol('.') {
+					if lowered == nil {
+						lowered = []byte(text)
+					}
+					for i := start; i < end; i++ {
+						lowered[i] = ' '
+					}
+					lowered[s.pos-1] = ' '
+				}
+			}
+			firstWord = false
+			expectTable = false
+			continue
+		}
+		cls := classifyPublicWord(word)
+		if expectTable && cls == publicWordPublic {
 			end := s.pos
 			if s.symbol('.') {
 				if lowered == nil {
@@ -76,18 +176,18 @@ func lowerPublicRelations(text string, check func() error) (string, bool, error)
 			}
 		}
 		if firstWord {
-			ddl = !quoted && (strings.EqualFold(word, "CREATE") || strings.EqualFold(word, "DROP") || strings.EqualFold(word, "ALTER") || strings.EqualFold(word, "TRUNCATE"))
+			ddl = cls == publicWordDDL || cls == publicWordTruncate
 			firstWord = false
 		}
-		if ddl && !quoted && strings.EqualFold(word, "INDEX") {
+		if ddl && cls == publicWordIndex {
 			indexDDL = true
 		}
 		// Optional DDL guards do not consume the following object-name slot.
-		if ddl && expectTable && !quoted && (strings.EqualFold(word, "IF") || strings.EqualFold(word, "NOT") || strings.EqualFold(word, "EXISTS") || strings.EqualFold(word, "ONLY") || strings.EqualFold(word, "CONCURRENTLY")) {
+		if ddl && expectTable && cls == publicWordGuard {
 			continue
 		}
-		expectTable = !quoted && (strings.EqualFold(word, "FROM") || strings.EqualFold(word, "JOIN") || strings.EqualFold(word, "UPDATE") || strings.EqualFold(word, "INTO") || strings.EqualFold(word, "USING") ||
-			ddl && (strings.EqualFold(word, "TABLE") || strings.EqualFold(word, "TRUNCATE") || strings.EqualFold(word, "INDEX") || strings.EqualFold(word, "SEQUENCE") || strings.EqualFold(word, "REFERENCES") || indexDDL && strings.EqualFold(word, "ON")))
+		expectTable = cls == publicWordTableIntro ||
+			ddl && (cls == publicWordDDLTableIntro || cls == publicWordIndex || cls == publicWordTruncate || (indexDDL && cls == publicWordOn))
 	}
 	if lowered == nil {
 		return text, false, nil
@@ -146,7 +246,7 @@ func requirePublicSearchPath(v string) error {
 	for _, part := range strings.Split(v, ",") {
 		p := strings.TrimSpace(part)
 		p = strings.Trim(p, `"'`)
-		if p == "" || strings.EqualFold(p, "public") || strings.EqualFold(p, "pg_catalog") || strings.EqualFold(p, "$user") {
+		if p == "" || eqFoldASCIIUpper(p, "PUBLIC") || eqFoldASCIIUpper(p, "PG_CATALOG") || eqFoldASCIIUpper(p, "$USER") {
 			continue
 		}
 		return fmt.Errorf("only the public search_path is supported")

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -64,14 +65,16 @@ type ActionExecutor interface {
 }
 
 type JournalExecutor struct {
-	mu      sync.Mutex
-	file    *os.File
-	limits  JournalLimits
-	fileEnd int64
-	records map[stepKey]*replayRecord
-	actions ActionExecutor
-	sticky  error
-	closed  bool
+	mu       sync.Mutex
+	file     *os.File
+	limits   JournalLimits
+	fileEnd  int64
+	records  map[stepKey]*replayRecord
+	actions  ActionExecutor
+	frameBuf []byte
+	entryBuf []byte
+	sticky   error
+	closed   bool
 }
 
 func OpenJournalExecutor(
@@ -211,11 +214,6 @@ func (executor *JournalExecutor) ExecuteControl(
 	if executor == nil || ctx == nil || !validRequest(&request) {
 		return Response{}, ErrWire
 	}
-	requestFrame, err := AppendRequest(nil, &request)
-	if err != nil {
-		return Response{}, err
-	}
-	requestDigest := sha256.Sum256(requestFrame)
 	key := stepKey{operation: request.Operation, step: request.Step}
 	executor.mu.Lock()
 	defer executor.mu.Unlock()
@@ -225,6 +223,12 @@ func (executor *JournalExecutor) ExecuteControl(
 	if executor.sticky != nil {
 		return Response{}, executor.sticky
 	}
+	requestFrame, err := AppendRequest(executor.frameBuf[:0], &request)
+	if err != nil {
+		return Response{}, err
+	}
+	executor.frameBuf = requestFrame
+	requestDigest := sha256.Sum256(requestFrame)
 	record := executor.records[key]
 	if record != nil {
 		if record.requestDigest != requestDigest {
@@ -253,15 +257,16 @@ func (executor *JournalExecutor) ExecuteControl(
 	if response.Code.Retryable() {
 		return response, nil
 	}
-	responseFrame, err := AppendResponse(nil, &response)
+	responseFrame, err := AppendResponse(executor.frameBuf[:0], &response)
 	if err != nil {
 		return Response{}, err
 	}
+	executor.frameBuf = responseFrame
 	responseDigest := sha256.Sum256(responseFrame)
 	if err = executor.appendEntry(journalResult, key, responseDigest, responseFrame); err != nil {
 		return Response{}, err
 	}
-	record.response = responseFrame
+	record.response = bytes.Clone(responseFrame)
 	return response, nil
 }
 
@@ -272,7 +277,13 @@ func (executor *JournalExecutor) appendEntry(
 	if executor.fileEnd+int64(entryBytes) > executor.limits.MaxFileBytes {
 		return ErrJournalBound
 	}
-	entry := make([]byte, entryBytes)
+	if cap(executor.entryBuf) < entryBytes {
+		executor.entryBuf = slices.Grow(executor.entryBuf[:0], entryBytes)[:entryBytes]
+	} else {
+		executor.entryBuf = executor.entryBuf[:entryBytes]
+	}
+	entry := executor.entryBuf
+	clear(entry[:journalHeaderBytes])
 	copy(entry[:4], journalMagic[:])
 	entry[4] = byte(kind)
 	binary.LittleEndian.PutUint32(entry[8:12], uint32(len(payload)))

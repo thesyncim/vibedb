@@ -245,9 +245,20 @@ func (f segmentedTabletRouterFence) at(index int) byte {
 
 func (f segmentedTabletRouterFence) copyTo(dst []byte, from int) int {
 	n := 0
-	for at := from; at < f.length(); at++ {
-		dst[n] = f.at(at)
-		n++
+	if from < len(f.a) {
+		n += copy(dst[n:], f.a[from:])
+		from = 0
+	} else {
+		from -= len(f.a)
+	}
+	if from < len(f.b) {
+		n += copy(dst[n:], f.b[from:])
+		from = 0
+	} else {
+		from -= len(f.b)
+	}
+	if from < len(f.c) {
+		n += copy(dst[n:], f.c[from:])
 	}
 	return n
 }
@@ -267,25 +278,34 @@ func segmentedTabletRouterFencePrefix(
 func segmentedTabletRouterCompareFenceSuffixKey(
 	restartPrefix, suffix, key []byte,
 ) int {
-	compared := min(len(restartPrefix), len(key))
-	if order := bytes.Compare(restartPrefix[:compared], key[:compared]); order != 0 {
-		return order
+	if len(restartPrefix) != 0 {
+		if len(key) == 0 {
+			return 1
+		}
+		if restartPrefix[0] != key[0] {
+			if restartPrefix[0] < key[0] {
+				return -1
+			}
+			return 1
+		}
+		compared := min(len(restartPrefix), len(key))
+		if compared > 1 {
+			if order := bytes.Compare(restartPrefix[1:compared], key[1:compared]); order != 0 {
+				return order
+			}
+		}
+		if compared != len(restartPrefix) {
+			return 1
+		}
+		key = key[compared:]
 	}
-	if compared != len(restartPrefix) {
+	if len(suffix) != 0 && len(key) != 0 && suffix[0] != key[0] {
+		if suffix[0] < key[0] {
+			return -1
+		}
 		return 1
 	}
-	key = key[compared:]
-	compared = min(len(suffix), len(key))
-	if order := bytes.Compare(suffix[:compared], key[:compared]); order != 0 {
-		return order
-	}
-	if compared != len(suffix) {
-		return 1
-	}
-	if compared < len(key) {
-		return -1
-	}
-	return 0
+	return bytes.Compare(suffix, key)
 }
 
 func segmentedTabletRouterCompareFences(
@@ -997,18 +1017,20 @@ func (v *SegmentedTabletRouterView) rootFence(rank int) segmentedTabletRouterFen
 }
 
 func (p *segmentedTabletRouterAnchorView) upperBound(key []byte) int {
-	common := p.keys[:p.common]
-	compared := min(len(common), len(key))
-	if order := bytes.Compare(common[:compared], key[:compared]); order != 0 {
-		if order > 0 {
+	if p.common != 0 {
+		common := p.keys[:p.common]
+		compared := min(len(common), len(key))
+		if order := bytes.Compare(common[:compared], key[:compared]); order != 0 {
+			if order > 0 {
+				return 1
+			}
+			return int(p.count)
+		}
+		if compared != len(common) {
 			return 1
 		}
-		return int(p.count)
+		key = key[compared:]
 	}
-	if compared != len(common) {
-		return 1
-	}
-	key = key[compared:]
 	switch p.headBytes {
 	case 4:
 		if len(key) >= 4 {
@@ -1027,9 +1049,9 @@ func (p *segmentedTabletRouterAnchorView) upperBound(key []byte) int {
 						continue
 					}
 				}
-				fence := p.fenceAt(mid)
+				restartPrefix, suffix := p.fenceSuffixAdmitted(mid)
 				if segmentedTabletRouterCompareFenceSuffixKey(
-					fence.b, fence.c, key,
+					restartPrefix, suffix, key,
 				) <= 0 {
 					low = mid + 1
 				} else {
@@ -1055,9 +1077,9 @@ func (p *segmentedTabletRouterAnchorView) upperBound(key []byte) int {
 						continue
 					}
 				}
-				fence := p.fenceAt(mid)
+				restartPrefix, suffix := p.fenceSuffixAdmitted(mid)
 				if segmentedTabletRouterCompareFenceSuffixKey(
-					fence.b, fence.c, key,
+					restartPrefix, suffix, key,
 				) <= 0 {
 					low = mid + 1
 				} else {
@@ -1083,9 +1105,9 @@ func (p *segmentedTabletRouterAnchorView) upperBound(key []byte) int {
 						continue
 					}
 				}
-				fence := p.fenceAt(mid)
+				restartPrefix, suffix := p.fenceSuffixAdmitted(mid)
 				if segmentedTabletRouterCompareFenceSuffixKey(
-					fence.b, fence.c, key,
+					restartPrefix, suffix, key,
 				) <= 0 {
 					low = mid + 1
 				} else {
@@ -1098,9 +1120,9 @@ func (p *segmentedTabletRouterAnchorView) upperBound(key []byte) int {
 	low, high := 1, int(p.count)
 	for low < high {
 		mid := int(uint(low+high) >> 1)
-		fence := p.fenceAt(mid)
+		restartPrefix, suffix := p.fenceSuffixAdmitted(mid)
 		if segmentedTabletRouterCompareFenceSuffixKey(
-			fence.b, fence.c, key,
+			restartPrefix, suffix, key,
 		) <= 0 {
 			low = mid + 1
 		} else {
@@ -1108,6 +1130,23 @@ func (p *segmentedTabletRouterAnchorView) upperBound(key []byte) int {
 		}
 	}
 	return low
+}
+
+func (p *segmentedTabletRouterAnchorView) fenceSuffixAdmitted(
+	rank int,
+) (restartPrefix, suffix []byte) {
+	offsets := p.offsets
+	keys := p.keys
+	start := int(binary.LittleEndian.Uint16(offsets[rank*2:]))
+	end := int(binary.LittleEndian.Uint16(offsets[(rank+1)*2:]))
+	suffix = keys[start+1 : end]
+	if rem := rank & (segmentedTabletRouterRestart - 1); rem != 0 {
+		shared := int(keys[start])
+		restartRank := rank - rem
+		restartStart := int(binary.LittleEndian.Uint16(offsets[restartRank*2:]))
+		restartPrefix = keys[restartStart+1 : restartStart+1+shared]
+	}
+	return restartPrefix, suffix
 }
 
 func (p *segmentedTabletRouterAnchorView) fenceAt(
@@ -1184,19 +1223,14 @@ func (p *segmentedTabletRouterAnchorView) handleAt(
 	var zone BucketZone
 	copy(zone[:], src[14:18])
 	logicalID, ok := SegmentedTabletRouterLeafLogicalID(bucket)
-	if !ok {
+	if !ok || p.leafKind != PagePrimaryLeaf ||
+		offsetUnits == 0 || generation == 0 || generation > p.generation {
 		return PageRef{}, BucketZone{}, false
 	}
-	ref := PageRef{
+	return PageRef{
 		Offset: offsetUnits << 3, LogicalID: logicalID,
-		Generation: generation, Length: length, Kind: p.leafKind,
-	}
-	if segmentedTabletRouterValidateLeafRef(
-		ref, bucket, p.leafKind, p.generation,
-	) != nil {
-		return PageRef{}, BucketZone{}, false
-	}
-	return ref, zone, true
+		Generation: generation, Length: length, Kind: PagePrimaryLeaf,
+	}, zone, true
 }
 
 func (v *SegmentedTabletRouterView) anchorRef(
@@ -1864,21 +1898,13 @@ func segmentedTabletRouterEncodeAnchorRef(dst []byte, ref PageRef) {
 }
 
 func segmentedTabletRouterGetUint48(src []byte) uint64 {
-	return uint64(src[0]) |
-		uint64(src[1])<<8 |
-		uint64(src[2])<<16 |
-		uint64(src[3])<<24 |
-		uint64(src[4])<<32 |
-		uint64(src[5])<<40
+	return uint64(binary.LittleEndian.Uint32(src)) |
+		uint64(binary.LittleEndian.Uint16(src[4:]))<<32
 }
 
 func segmentedTabletRouterPutUint48(dst []byte, value uint64) {
-	dst[0] = byte(value)
-	dst[1] = byte(value >> 8)
-	dst[2] = byte(value >> 16)
-	dst[3] = byte(value >> 24)
-	dst[4] = byte(value >> 32)
-	dst[5] = byte(value >> 40)
+	binary.LittleEndian.PutUint32(dst, uint32(value))
+	binary.LittleEndian.PutUint16(dst[4:], uint16(value>>32))
 }
 
 func segmentedTabletRouterSeal(image []byte, trailer int) {

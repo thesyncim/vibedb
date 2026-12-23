@@ -184,14 +184,99 @@ func errorTreeAcyclic(root error) bool {
 	if root == nil {
 		return true
 	}
+	// Fast path: walk linear single-unwrap chains up to 16 nodes with zero
+	// heap allocations. Fall back to the full DFS on any errors.Join fan-out
+	// or deeper chain.
+	const inlineCap = 16
+	var seen [inlineCap]error
+	seenN := 0
+	cur := root
+	linear := true
+	for cur != nil {
+		comparable := reflect.TypeOf(cur).Comparable()
+		if comparable {
+			for i := 0; i < seenN; i++ {
+				if seen[i] == cur {
+					return false
+				}
+			}
+			if seenN >= inlineCap {
+				linear = false
+				break
+			}
+			seen[seenN] = cur
+			seenN++
+		}
+		if _, isMulti := cur.(interface{ Unwrap() []error }); isMulti {
+			linear = false
+			break
+		}
+		u, ok := cur.(interface{ Unwrap() error })
+		if !ok {
+			return true
+		}
+		next := u.Unwrap()
+		if next == nil {
+			return true
+		}
+		if !comparable && seenN >= inlineCap {
+			linear = false
+			break
+		}
+		cur = next
+	}
+	if linear {
+		return true
+	}
+
 	type frame struct {
 		err  error
 		exit bool
 	}
-	stack := []frame{{err: root}}
+	type stateEntry struct {
+		err error
+		st  uint8
+	}
+	var stackBuf [inlineCap]frame
+	stack := append(stackBuf[:0], frame{err: root})
 	// State 1 is on the active DFS path; state 2 is fully visited. Keeping the
 	// two states distinguishes a real cycle from a shared errors.Join subtree.
-	state := make(map[error]uint8)
+	var inlineState [inlineCap]stateEntry
+	inlineN := 0
+	var state map[error]uint8
+	getState := func(e error) uint8 {
+		if state != nil {
+			return state[e]
+		}
+		for i := 0; i < inlineN; i++ {
+			if inlineState[i].err == e {
+				return inlineState[i].st
+			}
+		}
+		return 0
+	}
+	setState := func(e error, st uint8) {
+		if state != nil {
+			state[e] = st
+			return
+		}
+		for i := 0; i < inlineN; i++ {
+			if inlineState[i].err == e {
+				inlineState[i].st = st
+				return
+			}
+		}
+		if inlineN < inlineCap {
+			inlineState[inlineN] = stateEntry{err: e, st: st}
+			inlineN++
+			return
+		}
+		state = make(map[error]uint8, inlineCap*2)
+		for i := 0; i < inlineN; i++ {
+			state[inlineState[i].err] = inlineState[i].st
+		}
+		state[e] = st
+	}
 	visited := 0
 	for len(stack) != 0 {
 		last := len(stack) - 1
@@ -204,18 +289,18 @@ func errorTreeAcyclic(root error) bool {
 		comparable := reflect.TypeOf(current.err).Comparable()
 		if current.exit {
 			if comparable {
-				state[current.err] = 2
+				setState(current.err, 2)
 			}
 			continue
 		}
 		if comparable {
-			switch state[current.err] {
+			switch getState(current.err) {
 			case 1:
 				return false
 			case 2:
 				continue
 			}
-			state[current.err] = 1
+			setState(current.err, 1)
 		}
 		visited++
 		if visited > maxProtocolErrorTreeNodes {

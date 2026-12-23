@@ -239,6 +239,11 @@ func countJSONArray(s []byte, topLevelOnly bool, depth int) (int64, int, error) 
 func skipJSONString(s []byte, start int) (int, error) {
 	i := start + 1
 	for i < len(s) {
+		rel := findJSONEscape(s[i:])
+		if rel < 0 {
+			return 0, fmt.Errorf("%w: unterminated JSON string", ErrTypeMismatch)
+		}
+		i += rel
 		c := s[i]
 		if c == '"' {
 			return i + 1, nil
@@ -247,19 +252,20 @@ func skipJSONString(s []byte, start int) (int, error) {
 			i += 2
 			continue
 		}
-		if c < 0x20 {
-			return 0, fmt.Errorf("%w: unescaped control character in JSON string", ErrTypeMismatch)
-		}
-		i++
+		return 0, fmt.Errorf("%w: unescaped control character in JSON string", ErrTypeMismatch)
 	}
 	return 0, fmt.Errorf("%w: unterminated JSON string", ErrTypeMismatch)
 }
 
 func appendJSONStringUnescaped(dst, s []byte, start, startLen int) ([]byte, int, error) {
 	i := start + 1
-	// Fast path: scan for '"' or '\\'.
 	segStart := i
 	for i < len(s) {
+		rel := findJSONEscape(s[i:])
+		if rel < 0 {
+			return dst, 0, fmt.Errorf("%w: unterminated JSON string", ErrTypeMismatch)
+		}
+		i += rel
 		c := s[i]
 		if c == '"' {
 			if len(dst)-startLen+(i-segStart) > MaxOutputBytes {
@@ -444,6 +450,11 @@ func walkPGArrayToString(dst, s, sep, nullStr []byte, hasNullStr bool, startLen 
 			segStart := i
 			closed := false
 			for i < len(s) {
+				rel := findQuoteOrSlash(s[i:])
+				if rel < 0 {
+					return dst, 0, fmt.Errorf("%w: unterminated quoted element in PostgreSQL array", ErrTypeMismatch)
+				}
+				i += rel
 				if s[i] == '"' {
 					if len(dst)-startLen+(i-segStart) > MaxOutputBytes {
 						return dst, 0, ErrOutputLimit
@@ -568,16 +579,17 @@ func countPGArray(s []byte, topLevelOnly bool, depth int) (int64, int, error) {
 			i++
 			closed := false
 			for i < len(s) {
+				rel := findQuoteOrSlash(s[i:])
+				if rel < 0 {
+					return 0, 0, fmt.Errorf("%w: unterminated quoted element in PostgreSQL array", ErrTypeMismatch)
+				}
+				i += rel
 				if s[i] == '"' {
 					i++
 					closed = true
 					break
 				}
-				if s[i] == '\\' {
-					i += 2
-					continue
-				}
-				i++
+				i += 2
 			}
 			if !closed {
 				return 0, 0, fmt.Errorf("%w: unterminated quoted element in PostgreSQL array", ErrTypeMismatch)
@@ -748,7 +760,7 @@ func trimASCIISpace(b []byte) []byte {
 }
 
 func isASCIISpace(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
+	return c <= ' ' && (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f')
 }
 
 func equalASCIIFoldBytes(b []byte, asciiUpper string) bool {

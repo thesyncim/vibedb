@@ -91,6 +91,31 @@ func childColumnRequired(snap *Snapshot, table, column string) bool {
 // arity (1..4), and—when the referenced parent table is self or already exists
 // in snap—targets a matching PRIMARY KEY or UNIQUE column tuple (order-independent,
 // matching PostgreSQL semantics).
+func eqFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		ca, cb := a[i], b[i]
+		if ca == cb {
+			continue
+		}
+		if ca|cb >= 0x80 {
+			return strings.EqualFold(a, b)
+		}
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
 func ValidateClusterCreateTableForeignKeys(snap *Snapshot, create *sqlast.CreateTableStmt) error {
 	if create == nil {
 		return nil
@@ -152,7 +177,7 @@ func ValidateClusterCreateTableForeignKeys(snap *Snapshot, create *sqlast.Create
 			return fmt.Errorf("%w: number of referencing (%d) and referenced (%d) columns do not match",
 				sqldriver.ErrInvalidForeignKey, len(childPtrs), len(refPtrs))
 		}
-		if strings.EqualFold(refTable, create.Table) {
+		if eqFoldASCII(refTable, create.Table) {
 			targetPtrs := refPtrs
 			if len(targetPtrs) == 0 {
 				if len(selfPKPtrs) == 0 || len(childPtrs) != len(selfPKPtrs) {
@@ -273,7 +298,7 @@ func snapshotTableHasUniqueBacking(snap *Snapshot, table string, targetPtrs []st
 // table that another table references. A self-reference does not count.
 func checkReferencedTable(snap *Snapshot, table string, drop bool) error {
 	for _, ref := range snap.referencingForeignKeys(table) {
-		if !strings.EqualFold(ref.childTable, table) {
+		if !eqFoldASCII(ref.childTable, table) {
 			return &sqldriver.ReferencedTableError{Table: table, Child: ref.childTable, Constraint: ref.fk.Name, Drop: drop}
 		}
 	}
@@ -481,7 +506,11 @@ func (e *Executor) validateClusterForeignKeysAutocommit(
 		if len(distinct) == 0 {
 			continue
 		}
-		found := make(map[string]struct{}, len(distinct))
+		var foundBits uint16
+		var found map[string]struct{}
+		if len(distinct) > 16 {
+			found = make(map[string]struct{}, len(distinct))
+		}
 		batchSize := fkCompositeBatchLimit(len(refCols))
 		if batchSize == 0 || batchSize > len(tuples) {
 			batchSize = len(tuples)
@@ -517,12 +546,22 @@ func (e *Executor) validateClusterForeignKeysAutocommit(
 			}
 			for row := range res.Rows.Len() {
 				if _, key, ok := rowToScalarTuple(&res.Rows, row, len(refCols)); ok {
-					found[key] = struct{}{}
+					if found != nil {
+						found[key] = struct{}{}
+					} else if idx := slices.Index(distinct, key); idx >= 0 {
+						foundBits |= 1 << uint(idx)
+					}
 				}
 			}
 		}
-		for _, key := range distinct {
-			if _, ok := found[key]; !ok {
+		for i, key := range distinct {
+			var hit bool
+			if found != nil {
+				_, hit = found[key]
+			} else {
+				hit = foundBits&(1<<uint(i)) != 0
+			}
+			if !hit {
 				return fmt.Errorf("%w: insert or update on table %q violates foreign key constraint %q referencing %q",
 					sqldriver.ErrForeignKeyViolation, table, fk.Name, fk.RefTable)
 			}
@@ -532,7 +571,9 @@ func (e *Executor) validateClusterForeignKeysAutocommit(
 }
 
 func distinctScalarTuples(tuples [][]distribution.Scalar) [][]distribution.Scalar {
-	seen := make(map[string]struct{}, len(tuples))
+	var keysBuf [16]string
+	keys := keysBuf[:0]
+	var seen map[string]struct{}
 	out := make([][]distribution.Scalar, 0, len(tuples))
 	for _, tup := range tuples {
 		if len(tup) == 0 {
@@ -542,10 +583,22 @@ func distinctScalarTuples(tuples [][]distribution.Scalar) [][]distribution.Scala
 		if err != nil {
 			continue
 		}
-		if _, dup := seen[key]; dup {
+		if seen != nil {
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+		} else if slices.Contains(keys, key) {
 			continue
+		} else if len(keys) < len(keysBuf) {
+			keys = append(keys, key)
+		} else {
+			seen = make(map[string]struct{}, len(tuples))
+			for _, k := range keys {
+				seen[k] = struct{}{}
+			}
+			seen[key] = struct{}{}
 		}
-		seen[key] = struct{}{}
 		out = append(out, tup)
 	}
 	return out
@@ -604,7 +657,9 @@ func (e *Executor) validateClusterForeignKeysOnDeleteAutocommit(
 			}
 			tuples = extracted
 		} else {
-			seen := make(map[string]struct{}, len(pkTuples))
+			var seenBuf [16]string
+			seenKeys := seenBuf[:0]
+			var seen map[string]struct{}
 			batchSize := fkCompositeBatchLimit(len(parentPKCols))
 			if batchSize == 0 || batchSize > len(pkTuples) {
 				batchSize = len(pkTuples)
@@ -640,10 +695,22 @@ func (e *Executor) validateClusterForeignKeysOnDeleteAutocommit(
 					if !ok {
 						continue
 					}
-					if _, dup := seen[key]; dup {
+					if seen != nil {
+						if _, dup := seen[key]; dup {
+							continue
+						}
+						seen[key] = struct{}{}
+					} else if slices.Contains(seenKeys, key) {
 						continue
+					} else if len(seenKeys) < len(seenBuf) {
+						seenKeys = append(seenKeys, key)
+					} else {
+						seen = make(map[string]struct{}, max(len(pkTuples), len(seenKeys)*2))
+						for _, k := range seenKeys {
+							seen[k] = struct{}{}
+						}
+						seen[key] = struct{}{}
 					}
-					seen[key] = struct{}{}
 					tuples = append(tuples, tup)
 				}
 			}
@@ -845,47 +912,113 @@ func scalarToUpdateOperand(s distribution.Scalar) (sqlast.Operand, bool) {
 }
 
 func extractDistinctFKTuples(docs [][]byte, ptrs []vibejson.CompiledPointer) ([]string, [][]distribution.Scalar, error) {
-	seen := make(map[string]struct{}, len(docs))
-	distinct := make([]string, 0, len(docs))
-	tuples := make([][]distribution.Scalar, 0, len(docs))
+	if len(docs) == 0 || len(ptrs) == 0 {
+		return nil, nil, nil
+	}
+	if len(docs) == 1 {
+		tup, complete, err := extractScalarTuple(docs[0], ptrs)
+		if err != nil || !complete {
+			return nil, nil, err
+		}
+		k, err := canonicalScalarTupleKey(tup)
+		if err != nil {
+			return nil, nil, err
+		}
+		return []string{k}, [][]distribution.Scalar{tup}, nil
+	}
+	var stackEntries [64]vibejson.IndexEntry
+	entries := stackEntries[:]
+	var stackVals [4]distribution.Scalar
+	var seen map[string]struct{}
+	var distinct []string
+	var tuples [][]distribution.Scalar
+	var scalarSlab []distribution.Scalar
 	for _, doc := range docs {
-		tup, complete, err := extractScalarTuple(doc, ptrs)
+		var vals []distribution.Scalar
+		if len(ptrs) <= len(stackVals) {
+			vals = stackVals[:len(ptrs)]
+		} else {
+			vals = make([]distribution.Scalar, len(ptrs))
+		}
+		var complete bool
+		var err error
+		entries, complete, err = extractScalarTupleInto(doc, ptrs, entries, vals)
 		if err != nil {
 			return nil, nil, err
 		}
 		if !complete {
 			continue
 		}
-		k, err := canonicalScalarTupleKey(tup)
+		k, err := canonicalScalarTupleKey(vals)
 		if err != nil {
 			return nil, nil, err
 		}
-		if _, dup := seen[k]; dup {
+		if seen != nil {
+			if _, dup := seen[k]; dup {
+				continue
+			}
+			seen[k] = struct{}{}
+		} else if slices.Contains(distinct, k) {
 			continue
+		} else if len(distinct) >= 16 {
+			seen = make(map[string]struct{}, max(len(docs), len(distinct)*2))
+			for _, existing := range distinct {
+				seen[existing] = struct{}{}
+			}
+			seen[k] = struct{}{}
 		}
-		seen[k] = struct{}{}
+		if distinct == nil {
+			distinct = make([]string, 0, len(docs))
+			tuples = make([][]distribution.Scalar, 0, len(docs))
+			scalarSlab = make([]distribution.Scalar, 0, len(docs)*len(ptrs))
+		}
+		start := len(scalarSlab)
+		scalarSlab = append(scalarSlab, vals...)
 		distinct = append(distinct, k)
-		tuples = append(tuples, tup)
+		tuples = append(tuples, scalarSlab[start:start+len(vals):start+len(vals)])
 	}
 	return distinct, tuples, nil
 }
 
-func extractScalarTuple(doc []byte, ptrs []vibejson.CompiledPointer) ([]distribution.Scalar, bool, error) {
-	var stackEntries [64]vibejson.IndexEntry
-	entries := stackEntries[:]
+func extractScalarTupleInto(
+	doc []byte,
+	ptrs []vibejson.CompiledPointer,
+	entries []vibejson.IndexEntry,
+	dst []distribution.Scalar,
+) ([]vibejson.IndexEntry, bool, error) {
 	idx, err := vibejson.BuildIndex(doc, entries)
 	if errors.Is(err, jsondoc.ErrIndexFull) {
 		needed, reqErr := vibejson.RequiredIndexEntries(doc)
 		if reqErr != nil {
-			return nil, false, reqErr
+			return entries, false, reqErr
 		}
-		entries = make([]vibejson.IndexEntry, needed)
+		if cap(entries) < needed {
+			entries = make([]vibejson.IndexEntry, needed)
+		} else {
+			entries = entries[:needed]
+		}
 		idx, err = vibejson.BuildIndex(doc, entries)
 	}
 	if err != nil {
-		return nil, false, err
+		return entries, false, err
 	}
 	root := idx.Root()
+	for i, ptr := range ptrs {
+		node, found, pErr := root.PointerCompiled(ptr)
+		if pErr != nil || !found || node.Raw().IsNull() {
+			return entries, false, nil
+		}
+		scalar, sErr := rawValueToFKScalar(node.Raw())
+		if sErr != nil {
+			return entries, false, sErr
+		}
+		dst[i] = scalar
+	}
+	return entries, true, nil
+}
+
+func extractScalarTuple(doc []byte, ptrs []vibejson.CompiledPointer) ([]distribution.Scalar, bool, error) {
+	var stackEntries [64]vibejson.IndexEntry
 	var stackVals [4]distribution.Scalar
 	var vals []distribution.Scalar
 	if len(ptrs) <= len(stackVals) {
@@ -893,16 +1026,9 @@ func extractScalarTuple(doc []byte, ptrs []vibejson.CompiledPointer) ([]distribu
 	} else {
 		vals = make([]distribution.Scalar, len(ptrs))
 	}
-	for i, ptr := range ptrs {
-		node, found, pErr := root.PointerCompiled(ptr)
-		if pErr != nil || !found || node.Raw().IsNull() {
-			return nil, false, nil
-		}
-		scalar, sErr := rawValueToFKScalar(node.Raw())
-		if sErr != nil {
-			return nil, false, sErr
-		}
-		vals[i] = scalar
+	_, ok, err := extractScalarTupleInto(doc, ptrs, stackEntries[:], vals)
+	if err != nil || !ok {
+		return nil, false, err
 	}
 	return slices.Clone(vals), true, nil
 }

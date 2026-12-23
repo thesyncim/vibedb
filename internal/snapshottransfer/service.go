@@ -163,7 +163,7 @@ func (s *Service) Serve(ctx context.Context, conn rafttransport.PeerConnection) 
 		_ = conn.Close()
 		return fmt.Errorf("snapshottransfer: read chunk request: %w", err)
 	}
-	return s.serveRequest(ctx, conn, request)
+	return s.serveRequestStopped(ctx, conn, request)
 }
 
 func (s *Service) serveRequest(
@@ -177,6 +177,12 @@ func (s *Service) serveRequest(
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
+	return s.serveRequestStopped(ctx, conn, request)
+}
+
+func (s *Service) serveRequestStopped(
+	ctx context.Context, conn rafttransport.PeerConnection, request [requestBytes]byte,
+) error {
 	responded, err := s.answer(ctx, conn, request)
 	return endStream(conn, s.writeDeadline, responded, err)
 }
@@ -338,17 +344,15 @@ func (s *Service) answerAdmitted(
 	}
 	chunkLimit := uint32(workspaceBytes)
 	if s.budget != nil {
-		for _, resource := range []migrationbudget.Resource{
-			migrationbudget.ResourceCPU, migrationbudget.ResourceDiskRead,
-			migrationbudget.ResourceNetworkSend,
-		} {
-			burst := s.budget.Burst(resource)
-			if burst == 0 {
-				return ErrBound
-			}
-			if burst < uint64(chunkLimit) {
-				chunkLimit = uint32(burst)
-			}
+		var ok bool
+		if chunkLimit, ok = clampChunkToBurst(s.budget, migrationbudget.ResourceCPU, chunkLimit); !ok {
+			return ErrBound
+		}
+		if chunkLimit, ok = clampChunkToBurst(s.budget, migrationbudget.ResourceDiskRead, chunkLimit); !ok {
+			return ErrBound
+		}
+		if chunkLimit, ok = clampChunkToBurst(s.budget, migrationbudget.ResourceNetworkSend, chunkLimit); !ok {
+			return ErrBound
 		}
 	}
 	expected := expectedChunkBytesLimited(d, offset, chunkLimit)
@@ -443,6 +447,17 @@ func expectedChunkBytesLimited(d Descriptor, offset uint64, limit uint32) uint64
 		return 0
 	}
 	return min(uint64(limit), d.ArtifactBytes-offset)
+}
+
+func clampChunkToBurst(budget *migrationbudget.Budget, resource migrationbudget.Resource, limit uint32) (uint32, bool) {
+	burst := budget.Burst(resource)
+	if burst == 0 {
+		return 0, false
+	}
+	if burst < uint64(limit) {
+		return uint32(burst), true
+	}
+	return limit, true
 }
 
 func (s *Service) reserveResident(bytes int64) bool {

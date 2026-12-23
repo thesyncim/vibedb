@@ -56,7 +56,7 @@ type RangeIndex struct {
 
 	// Mutation-side lookup table: docID -> packed (kind, slotIndex).
 	// Never accessed on Lookup* read paths.
-	docLoc map[uint64]uint64
+	docLoc u64U64Map
 }
 
 // NewRangeIndex creates an empty global RangeIndex.
@@ -72,14 +72,14 @@ func NewRangeIndexWithCapacity(capHint int) *RangeIndex {
 	return &RangeIndex{
 		deltaMinLower: PosInfDay,
 		deltaMaxUpper: NegInfDay,
-		docLoc:        make(map[uint64]uint64, capHint),
+		docLoc:        newU64U64Map(capHint),
 	}
 }
 
 // Len returns the number of live (non-deleted) rows in the index.
 func (idx *RangeIndex) Len() int {
 	idx.mu.RLock()
-	n := len(idx.docLoc)
+	n := idx.docLoc.len()
 	idx.mu.RUnlock()
 	return n
 }
@@ -87,7 +87,7 @@ func (idx *RangeIndex) Len() int {
 // Contains reports whether docID is currently live in the index.
 func (idx *RangeIndex) Contains(docID uint64) bool {
 	idx.mu.RLock()
-	_, ok := idx.docLoc[docID]
+	_, ok := idx.docLoc.get(docID)
 	idx.mu.RUnlock()
 	return ok
 }
@@ -96,7 +96,7 @@ func (idx *RangeIndex) Contains(docID uint64) bool {
 func (idx *RangeIndex) Get(docID uint64) (DateRange, bool) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
-	loc, ok := idx.docLoc[docID]
+	loc, ok := idx.docLoc.get(docID)
 	if !ok {
 		return EmptyRange, false
 	}
@@ -127,7 +127,7 @@ func (idx *RangeIndex) Update(docID uint64, r DateRange) bool {
 	r = r.Canonical()
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	if _, ok := idx.docLoc[docID]; !ok {
+	if _, ok := idx.docLoc.get(docID); !ok {
 		return false
 	}
 	idx.upsertLocked(docID, r)
@@ -143,13 +143,13 @@ func (idx *RangeIndex) Delete(docID uint64) bool {
 }
 
 func (idx *RangeIndex) upsertLocked(docID uint64, r DateRange) {
-	if _, exists := idx.docLoc[docID]; exists {
+	if _, exists := idx.docLoc.get(docID); exists {
 		idx.deleteLocked(docID)
 	}
 	if r.IsEmpty() {
 		slot := len(idx.emptyDocIDs)
 		idx.emptyDocIDs = append(idx.emptyDocIDs, docID)
-		idx.docLoc[docID] = packLoc(locKindEmpty, slot)
+		idx.docLoc.set(docID, packLoc(locKindEmpty, slot))
 		return
 	}
 	slot := len(idx.deltaDocIDs)
@@ -167,7 +167,7 @@ func (idx *RangeIndex) upsertLocked(docID uint64, r DateRange) {
 			idx.deltaMaxUpper = r.Upper
 		}
 	}
-	idx.docLoc[docID] = packLoc(locKindDelta, slot)
+	idx.docLoc.set(docID, packLoc(locKindDelta, slot))
 
 	if len(idx.deltaDocIDs) >= deltaCompactThreshold {
 		idx.compactLocked()
@@ -175,11 +175,11 @@ func (idx *RangeIndex) upsertLocked(docID uint64, r DateRange) {
 }
 
 func (idx *RangeIndex) deleteLocked(docID uint64) bool {
-	loc, ok := idx.docLoc[docID]
+	loc, ok := idx.docLoc.get(docID)
 	if !ok {
 		return false
 	}
-	delete(idx.docLoc, docID)
+	idx.docLoc.del(docID)
 	kind, slot := unpackLoc(loc)
 	switch kind {
 	case locKindBase:
@@ -196,7 +196,7 @@ func (idx *RangeIndex) deleteLocked(docID uint64) bool {
 			idx.deltaLowers[slot] = idx.deltaLowers[last]
 			idx.deltaUppers[slot] = idx.deltaUppers[last]
 			idx.deltaDocIDs[slot] = movedID
-			idx.docLoc[movedID] = packLoc(locKindDelta, slot)
+			idx.docLoc.set(movedID, packLoc(locKindDelta, slot))
 		}
 		idx.deltaLowers = idx.deltaLowers[:last]
 		idx.deltaUppers = idx.deltaUppers[:last]
@@ -210,7 +210,7 @@ func (idx *RangeIndex) deleteLocked(docID uint64) bool {
 		if slot != last {
 			movedID := idx.emptyDocIDs[last]
 			idx.emptyDocIDs[slot] = movedID
-			idx.docLoc[movedID] = packLoc(locKindEmpty, slot)
+			idx.docLoc.set(movedID, packLoc(locKindEmpty, slot))
 		}
 		idx.emptyDocIDs = idx.emptyDocIDs[:last]
 	}
@@ -331,7 +331,7 @@ func (idx *RangeIndex) compactLocked() {
 	idx.rebuildBlocksLocked()
 
 	for i, docID := range idx.baseDocIDs {
-		idx.docLoc[docID] = packLoc(locKindBase, i)
+		idx.docLoc.set(docID, packLoc(locKindBase, i))
 	}
 }
 

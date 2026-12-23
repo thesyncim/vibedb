@@ -238,6 +238,23 @@ func DescribePropertyGraph(d *sqlast.CreatePropertyGraphStmt, src string) (Sessi
 	}, nil
 }
 
+func hasPrefixFoldVibeDB(s string) bool {
+	const want = "vibedb_"
+	if len(s) < len(want) {
+		return false
+	}
+	for i := 0; i < len(want); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func validatePropertyGraphName(name string) error {
 	if name == "" {
 		return errors.New("vibedb: property graph name must not be empty")
@@ -251,7 +268,7 @@ func validatePropertyGraphName(name string) error {
 	if isVirtualCatalogTable(name) {
 		return fmt.Errorf("vibedb: property graph name %q conflicts with a system catalog relation", name)
 	}
-	if strings.HasPrefix(strings.ToLower(name), "vibedb_") {
+	if hasPrefixFoldVibeDB(name) {
 		return fmt.Errorf("vibedb: property graph name %q uses reserved prefix vibedb_", name)
 	}
 	return nil

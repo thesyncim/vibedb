@@ -244,7 +244,7 @@ func TestReplicatedMuxHighConcurrencyCancelStress(t *testing.T) {
 	}
 	wg.Wait()
 	if mux.Closed() {
-		t.Fatalf("mux unexpectedly closed during cancel stress")
+		t.Fatalf("mux unexpectedly closed during cancel stress: %v", mux.closedErr())
 	}
 	if okCount.Load() == 0 {
 		t.Fatalf("expected successful RPCs during stress")

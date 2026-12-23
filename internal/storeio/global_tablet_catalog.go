@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"unsafe"
 )
 
@@ -1196,13 +1195,21 @@ func (v *GlobalTabletCatalogNodeView) entriesWithInsertedChild(
 		arena = append(arena, suffix...)
 		spans[ordinal] = floorSpan{start: start, end: len(arena)}
 	}
-	insertAt := sort.Search(v.Count(), func(ordinal int) bool {
+	lo, hi := 0, v.Count()
+	for lo < hi {
+		ordinal := int(uint(lo+hi) >> 1)
 		if ordinal == 0 {
-			return false
+			lo = ordinal + 1
+			continue
 		}
 		span := spans[ordinal]
-		return bytes.Compare(arena[span.start:span.end], floor) >= 0
-	})
+		if bytes.Compare(arena[span.start:span.end], floor) >= 0 {
+			hi = ordinal
+		} else {
+			lo = ordinal + 1
+		}
+	}
+	insertAt := lo
 	if insertAt < v.Count() {
 		span := spans[insertAt]
 		if bytes.Equal(arena[span.start:span.end], floor) {

@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"hash"
 	"slices"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -287,36 +289,106 @@ func (grant CommittedFrontendContinuationGrant) Valid() bool {
 	return grant.GrantDigest == grant.Digest()
 }
 
+type continuationDigestWorkspace struct {
+	h   hash.Hash
+	sum [sha256.Size]byte
+	buf [1024]byte
+}
+
+var continuationDigestPool = sync.Pool{
+	New: func() any {
+		return &continuationDigestWorkspace{h: sha256.New()}
+	},
+}
+
+const continuationDigestDomain = "vibedb/serviceauthz/frontend-continuation/v1\x00"
+
 // Digest computes the canonical committed grant identity. GrantDigest itself
 // is excluded so NewCommittedFrontendContinuationGrant can fill it once.
 func (grant CommittedFrontendContinuationGrant) Digest() [32]byte {
-	hash := sha256.New()
-	_, _ = hash.Write([]byte("vibedb/serviceauthz/frontend-continuation/v1\x00"))
-	_, _ = hash.Write(grant.TrustDomain.ClusterID[:])
-	_, _ = hash.Write(grant.TrustDomain.ClusterIncarnation[:])
-	_, _ = hash.Write(grant.PhysicalNode[:])
-	writeU64(hash, grant.PhysicalIncarnation)
-	_, _ = hash.Write(grant.PeerKeyDigest[:])
-	_, _ = hash.Write(grant.GatewayServiceID[:])
-	_, _ = hash.Write(grant.GatewaySessionID[:])
-	writeU64(hash, grant.GatewaySessionRevision)
-	_, _ = hash.Write(grant.DrainID[:])
-	writeU64(hash, grant.AdmissionEpoch)
-	_, _ = hash.Write(grant.AdmissionClosedProofDigest[:])
-	writeU64(hash, grant.Revision)
-	// State is the lifecycle of one committed grant identity.  It is
-	// deliberately excluded from the digest so Prepared -> Enforcing ->
-	// Retired transitions retain the same proof identity; the directory cut
-	// carries the authenticated lifecycle transition separately.
-	writeU64(hash, uint64(len(grant.AcceptedConnectionTokens)))
+	const fixedHeaderBytes = len(continuationDigestDomain) + 16 + 16 + 16 + 8 + 32 + 16 + 16 + 8 + 32 + 8 + 32 + 8 + 8
+	nTokens := len(grant.AcceptedConnectionTokens)
+	nProtos := len(grant.AcceptedConnectionProtocols)
+	// Fast stack path for typical grants (<= 8 tokens) avoids pool & heap entirely.
+	if nTokens <= 8 && nProtos <= 8 {
+		var stack [fixedHeaderBytes + 8*33]byte
+		pos := copy(stack[:], continuationDigestDomain)
+		pos += copy(stack[pos:], grant.TrustDomain.ClusterID[:])
+		pos += copy(stack[pos:], grant.TrustDomain.ClusterIncarnation[:])
+		pos += copy(stack[pos:], grant.PhysicalNode[:])
+		binary.BigEndian.PutUint64(stack[pos:pos+8], grant.PhysicalIncarnation)
+		pos += 8
+		pos += copy(stack[pos:], grant.PeerKeyDigest[:])
+		pos += copy(stack[pos:], grant.GatewayServiceID[:])
+		pos += copy(stack[pos:], grant.GatewaySessionID[:])
+		binary.BigEndian.PutUint64(stack[pos:pos+8], grant.GatewaySessionRevision)
+		pos += 8
+		pos += copy(stack[pos:], grant.DrainID[:])
+		binary.BigEndian.PutUint64(stack[pos:pos+8], grant.AdmissionEpoch)
+		pos += 8
+		pos += copy(stack[pos:], grant.AdmissionClosedProofDigest[:])
+		binary.BigEndian.PutUint64(stack[pos:pos+8], grant.Revision)
+		pos += 8
+		binary.BigEndian.PutUint64(stack[pos:pos+8], uint64(nTokens))
+		pos += 8
+		for _, token := range grant.AcceptedConnectionTokens {
+			pos += copy(stack[pos:], token[:])
+		}
+		for _, protocol := range grant.AcceptedConnectionProtocols {
+			stack[pos] = byte(protocol)
+			pos++
+		}
+		return sha256.Sum256(stack[:pos])
+	}
+
+	ws := continuationDigestPool.Get().(*continuationDigestWorkspace)
+	ws.h.Reset()
+	pos := copy(ws.buf[:], continuationDigestDomain)
+	pos += copy(ws.buf[pos:], grant.TrustDomain.ClusterID[:])
+	pos += copy(ws.buf[pos:], grant.TrustDomain.ClusterIncarnation[:])
+	pos += copy(ws.buf[pos:], grant.PhysicalNode[:])
+	binary.BigEndian.PutUint64(ws.buf[pos:pos+8], grant.PhysicalIncarnation)
+	pos += 8
+	pos += copy(ws.buf[pos:], grant.PeerKeyDigest[:])
+	pos += copy(ws.buf[pos:], grant.GatewayServiceID[:])
+	pos += copy(ws.buf[pos:], grant.GatewaySessionID[:])
+	binary.BigEndian.PutUint64(ws.buf[pos:pos+8], grant.GatewaySessionRevision)
+	pos += 8
+	pos += copy(ws.buf[pos:], grant.DrainID[:])
+	binary.BigEndian.PutUint64(ws.buf[pos:pos+8], grant.AdmissionEpoch)
+	pos += 8
+	pos += copy(ws.buf[pos:], grant.AdmissionClosedProofDigest[:])
+	binary.BigEndian.PutUint64(ws.buf[pos:pos+8], grant.Revision)
+	pos += 8
+	binary.BigEndian.PutUint64(ws.buf[pos:pos+8], uint64(nTokens))
+	pos += 8
+	// Batch tokens and protocol bytes through the pooled heap buffer so zero
+	// slices escape across the hash.Hash interface.
 	for _, token := range grant.AcceptedConnectionTokens {
-		_, _ = hash.Write(token[:])
+		if pos+len(token) > len(ws.buf) {
+			_, _ = ws.h.Write(ws.buf[:pos])
+			pos = 0
+		}
+		pos += copy(ws.buf[pos:], token[:])
 	}
-	for _, protocol := range grant.AcceptedConnectionProtocols {
-		_, _ = hash.Write([]byte{byte(protocol)})
+	for i := 0; i < nProtos; {
+		if pos == len(ws.buf) {
+			_, _ = ws.h.Write(ws.buf[:pos])
+			pos = 0
+		}
+		take := min(len(ws.buf)-pos, nProtos-i)
+		for j := range take {
+			ws.buf[pos+j] = byte(grant.AcceptedConnectionProtocols[i+j])
+		}
+		pos += take
+		i += take
 	}
-	var digest [32]byte
-	copy(digest[:], hash.Sum(nil))
+	if pos > 0 {
+		_, _ = ws.h.Write(ws.buf[:pos])
+	}
+	ws.h.Sum(ws.sum[:0])
+	digest := ws.sum
+	continuationDigestPool.Put(ws)
 	return digest
 }
 
@@ -437,8 +509,8 @@ func (gate *ServiceDirectoryGate) CheckFrontendContinuation(
 // All parts of a request decision must use this same immutable publication.
 // Reloading the gate between checking a grant and its Active service fences
 // can combine two individually denying cuts into an allowed request.
-func (state directoryState) checkFrontendContinuation(
-	binding ServiceBinding, peer AuthenticatedPeer, policyGeneration uint64,
+func (state *directoryState) checkFrontendContinuation(
+	binding *ServiceBinding, peer AuthenticatedPeer, policyGeneration uint64,
 	envelope FrontendContinuationEnvelope, actual FrontendContinuationScopeRecord,
 ) DecisionCode {
 	if !envelope.Valid() || !actual.Valid() || !sameContinuationScope(envelope.Scope, actual) {
@@ -448,21 +520,23 @@ func (state directoryState) checkFrontendContinuation(
 		binding.Roles&ServiceRoleGateway == 0 {
 		return DecisionDenyNoPrincipal
 	}
-	grant, found := state.continuations[envelope.GrantDigest]
+	grant, found := state.lookupContinuationPtr(envelope.GrantDigest)
+	if !found || grant.State == ContinuationGrantRetired ||
+		grant.TrustDomain != peer.Identity.TrustDomain ||
+		grant.GatewayServiceID != peer.Identity.Node || grant.PeerKeyDigest != peer.KeyDigest ||
+		grant.GatewaySessionID != binding.SessionID || grant.GatewaySessionRevision != binding.SessionRevision {
+		return DecisionDenyCapability
+	}
 	tokenIndex, tokenFound := continuationTokenIndex(grant.AcceptedConnectionTokens, envelope.ConnToken)
 	// The owned grant was validated before this cut was published. Rehashing
 	// every token and scope per request would make admission linear in the
 	// entire drain roster rather than the two binary searches below.
-	if !found || grant.State == ContinuationGrantRetired ||
-		grant.TrustDomain != peer.Identity.TrustDomain ||
-		grant.GatewayServiceID != peer.Identity.Node || grant.PeerKeyDigest != peer.KeyDigest ||
-		grant.GatewaySessionID != binding.SessionID || grant.GatewaySessionRevision != binding.SessionRevision ||
-		!tokenFound || tokenIndex >= len(grant.AcceptedConnectionProtocols) ||
+	if !tokenFound || tokenIndex >= len(grant.AcceptedConnectionProtocols) ||
 		grant.AcceptedConnectionProtocols[tokenIndex] != envelope.Scope.Protocol ||
 		(actual.Action == FrontendActionForwardedData && !containsContinuationScope(state.cut.ForwardedScopes, actual)) {
 		return DecisionDenyCapability
 	}
-	if !grantMatchesBindingFields(grant, binding) {
+	if !grantMatchesBindingFields(*grant, *binding) {
 		return DecisionDenyCapability
 	}
 	return DecisionAllow
@@ -546,7 +620,7 @@ func (gate *ServiceDirectoryGate) ServiceCutRefreshNeeded(
 		if !envelope.Valid() || !sameContinuationScope(envelope.Scope, actual) {
 			return false
 		}
-		grant, found := state.continuations[envelope.GrantDigest]
+		grant, found := state.lookupContinuationPtr(envelope.GrantDigest)
 		if !found || grant.State == ContinuationGrantRetired ||
 			grant.TrustDomain != peer.Identity.TrustDomain ||
 			grant.GatewayServiceID != peer.Identity.Node || grant.PeerKeyDigest != peer.KeyDigest ||
@@ -556,7 +630,7 @@ func (gate *ServiceDirectoryGate) ServiceCutRefreshNeeded(
 		tokenIndex, tokenFound := continuationTokenIndex(grant.AcceptedConnectionTokens, envelope.ConnToken)
 		if !tokenFound || tokenIndex >= len(grant.AcceptedConnectionProtocols) ||
 			grant.AcceptedConnectionProtocols[tokenIndex] != envelope.Scope.Protocol ||
-			!grantMatchesBindingFields(grant, binding) {
+			!grantMatchesBindingFields(*grant, *binding) {
 			return false
 		}
 		if actual.Action == FrontendActionForwardedData {
@@ -580,8 +654,8 @@ func (gate *ServiceDirectoryGate) ServiceCutRefreshNeeded(
 // Active/Draining service binding with a closed internal action grammar. Once
 // those immutable identity and lifecycle checks pass, the only remaining
 // denial this helper recognizes is absence of the exact committed fence.
-func (state directoryState) serviceCutRefreshNeededInternal(
-	binding ServiceBinding, peer AuthenticatedPeer, authority Authority,
+func (state *directoryState) serviceCutRefreshNeededInternal(
+	binding *ServiceBinding, peer AuthenticatedPeer, authority Authority,
 	scope FrontendContinuationScopeRecord,
 ) bool {
 	if authority.Node != peer.Identity.Node || authority.Generation != state.cut.PolicyGeneration ||
@@ -589,7 +663,7 @@ func (state directoryState) serviceCutRefreshNeededInternal(
 		return false
 	}
 	action, operation, ok := internalScopeAction(scope)
-	if !ok || !roleAllowsAction(binding, action) {
+	if !ok || !roleAllowsAction(*binding, action) {
 		return false
 	}
 	switch action {
@@ -615,8 +689,8 @@ func (state directoryState) serviceCutRefreshNeededInternal(
 	return !binding.allowsInternalFence(request.fence())
 }
 
-func (state directoryState) checkInternalScope(
-	binding ServiceBinding, peer AuthenticatedPeer, authority Authority, scope FrontendContinuationScopeRecord,
+func (state *directoryState) checkInternalScope(
+	binding *ServiceBinding, peer AuthenticatedPeer, authority Authority, scope FrontendContinuationScopeRecord,
 ) DecisionCode {
 	if authority.Generation != state.cut.PolicyGeneration || authority.Node != peer.Identity.Node {
 		return DecisionDenyNoPrincipal

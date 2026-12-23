@@ -655,12 +655,13 @@ func encodeTxnDecisionRecord(
 		)
 	}
 	buf := dst[:padded]
-	clear(buf)
 	binary.LittleEndian.PutUint32(buf[0:4], txnMarkerRecordMagic)
 	binary.LittleEndian.PutUint16(buf[4:6], TxnMarkerRecordKindDecision)
+	buf[6], buf[7] = 0, 0
 	binary.LittleEndian.PutUint64(buf[8:16], sequence)
 	binary.LittleEndian.PutUint64(buf[16:24], txnID)
 	binary.LittleEndian.PutUint32(buf[24:28], uint32(len(targets)))
+	buf[28], buf[29], buf[30], buf[31] = 0, 0, 0, 0
 	cursor := TxnMarkerRecordPrefixSize
 	for i := range targets {
 		copy(buf[cursor:cursor+16], targets[i].StoreID[:])
@@ -673,6 +674,9 @@ func encodeTxnDecisionRecord(
 	checksum := PageChecksum(buf[:cursor])
 	binary.LittleEndian.PutUint32(buf[cursor:cursor+4], checksum)
 	binary.LittleEndian.PutUint32(buf[cursor+4:cursor+8], ^checksum)
+	if cursor+8 < len(buf) {
+		clear(buf[cursor+8:])
+	}
 	return padded, nil
 }
 
@@ -696,9 +700,9 @@ func encodeTxnRetirementRecord(
 		)
 	}
 	buf := dst[:padded]
-	clear(buf)
 	binary.LittleEndian.PutUint32(buf[0:4], txnMarkerRecordMagic)
 	binary.LittleEndian.PutUint16(buf[4:6], TxnMarkerRecordKindRetirement)
+	buf[6], buf[7] = 0, 0
 	binary.LittleEndian.PutUint64(buf[8:16], sequence)
 	copy(buf[16:32], storeID[:])
 	checksum := PageChecksum(buf[:TxnMarkerRecordPrefixSize])
@@ -708,6 +712,9 @@ func encodeTxnRetirementRecord(
 	binary.LittleEndian.PutUint32(
 		buf[TxnMarkerRecordPrefixSize+4:TxnMarkerRecordPrefixSize+8], ^checksum,
 	)
+	if TxnMarkerRecordPrefixSize+8 < len(buf) {
+		clear(buf[TxnMarkerRecordPrefixSize+8:])
+	}
 	return padded, nil
 }
 

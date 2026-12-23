@@ -508,7 +508,7 @@ func TestOrdinalSpaceLazyInitAndZeroMapIdentity(t *testing.T) {
 	// Before any FilterSet / ordinal lookup, OrdinalSpace must stay lazy (uninitialized).
 	if eng.Ordinals.dense == nil || eng.Ordinals.count != 0 || eng.Ordinals.idToOrd != nil {
 		t.Fatalf("OrdinalSpace initialized eagerly at NewEngine: count=%d dense=%v mapLen=%d",
-			eng.Ordinals.count, eng.Ordinals.dense != nil, len(eng.Ordinals.idToOrd))
+			eng.Ordinals.count, eng.Ordinals.dense != nil, eng.Ordinals.idToOrd.len())
 	}
 
 	// Unfiltered SearchInto must NOT trigger OrdinalSpace initialization.
@@ -542,7 +542,7 @@ func TestOrdinalSpaceLazyInitAndZeroMapIdentity(t *testing.T) {
 			eng.Ordinals.Identity(), eng.Ordinals.Count(), fix.numDocs)
 	}
 	if eng.Ordinals.idToOrd != nil {
-		t.Fatalf("identity OrdinalSpace allocated O(N) idToOrd map of len %d, want nil", len(eng.Ordinals.idToOrd))
+		t.Fatalf("identity OrdinalSpace allocated O(N) idToOrd map of len %d, want nil", eng.Ordinals.idToOrd.len())
 	}
 	if eng.Ordinals.dense != nil || eng.Ordinals.sparse != nil || eng.Ordinals.colbert != nil || eng.Ordinals.text != nil {
 		t.Fatal("OrdinalSpace retained sidecar pointers after lazy build completed")

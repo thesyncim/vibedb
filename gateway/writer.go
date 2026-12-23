@@ -913,34 +913,105 @@ type capturedPrimaryExpectation struct {
 // unique value that another of its rows still holds at that point, as
 // PostgreSQL's row-by-row check does. The index participants see only the
 // statement's final entries, where such a swap looks legal.
+type capturedUniqueClaim struct {
+	index    *preparedGlobalIndex
+	entryOff uint32
+	entryLen uint32
+}
+
 type capturedUniqueClaims struct {
-	table string
-	rows  int
-	taken map[string]struct{} // index name, NUL, entry key
+	table    string
+	rows     int
+	inline   [16]capturedUniqueClaim
+	count    int
+	arenaLen int
+	arenaBuf [512]byte
+	arena    []byte
+	taken    map[string]struct{} // spill above len(inline): index name, NUL, entry key
+}
+
+func (c *capturedUniqueClaims) bytesOf(cl capturedUniqueClaim) []byte {
+	if c.arena != nil {
+		return c.arena[cl.entryOff : cl.entryOff+cl.entryLen]
+	}
+	return c.arenaBuf[cl.entryOff : cl.entryOff+cl.entryLen]
+}
+
+func (c *capturedUniqueClaims) containsInline(index *preparedGlobalIndex, entry []byte) bool {
+	name := index.program.metadata.Name
+	for i := range c.count {
+		cl := c.inline[i]
+		if cl.index.program.metadata.Name == name &&
+			int(cl.entryLen) == len(entry) &&
+			bytes.Equal(c.bytesOf(cl), entry) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *capturedUniqueClaims) take(index *preparedGlobalIndex, entry []byte) error {
 	if c.rows < 2 || index.program.metadata.Flags&IndexUnique == 0 {
 		return nil
 	}
-	key := index.program.metadata.Name + "\x00" + string(entry)
-	if _, held := c.taken[key]; held {
+	if c.taken != nil {
+		key := index.program.metadata.Name + "\x00" + string(entry)
+		if _, held := c.taken[key]; held {
+			return uniqueGlobalIndexViolationError(c.table, index.program.metadata.Name)
+		}
+		c.taken[key] = struct{}{}
+		return nil
+	}
+	if c.containsInline(index, entry) {
 		return uniqueGlobalIndexViolationError(c.table, index.program.metadata.Name)
 	}
-	if c.taken == nil {
-		c.taken = make(map[string]struct{}, c.rows)
+	if c.count < len(c.inline) {
+		var off int
+		if c.arena == nil && c.arenaLen+len(entry) <= len(c.arenaBuf) {
+			off = c.arenaLen
+			copy(c.arenaBuf[off:], entry)
+			c.arenaLen += len(entry)
+		} else {
+			if c.arena == nil {
+				c.arena = make([]byte, c.arenaLen, max(len(c.arenaBuf)*2, c.arenaLen+len(entry)))
+				copy(c.arena, c.arenaBuf[:c.arenaLen])
+			}
+			off = len(c.arena)
+			c.arena = append(c.arena, entry...)
+		}
+		c.inline[c.count] = capturedUniqueClaim{
+			index:    index,
+			entryOff: uint32(off),
+			entryLen: uint32(len(entry)),
+		}
+		c.count++
+		return nil
 	}
-	c.taken[key] = struct{}{}
+	c.taken = make(map[string]struct{}, max(c.rows, c.count+1))
+	for i := range c.count {
+		cl := c.inline[i]
+		c.taken[cl.index.program.metadata.Name+"\x00"+string(c.bytesOf(cl))] = struct{}{}
+	}
+	c.taken[index.program.metadata.Name+"\x00"+string(entry)] = struct{}{}
+	c.count = 0
+	c.arenaLen = 0
+	c.arena = nil
 	return nil
 }
 
 // free reports a row giving up entry. Had an earlier row taken it, that row
 // took a value this one still held.
 func (c *capturedUniqueClaims) free(index *preparedGlobalIndex, entry []byte) error {
-	if len(c.taken) == 0 || index.program.metadata.Flags&IndexUnique == 0 {
+	if index.program.metadata.Flags&IndexUnique == 0 {
 		return nil
 	}
-	if _, held := c.taken[index.program.metadata.Name+"\x00"+string(entry)]; held {
+	if c.taken != nil {
+		if _, held := c.taken[index.program.metadata.Name+"\x00"+string(entry)]; held {
+			return uniqueGlobalIndexViolationError(c.table, index.program.metadata.Name)
+		}
+		return nil
+	}
+	if c.count != 0 && c.containsInline(index, entry) {
 		return uniqueGlobalIndexViolationError(c.table, index.program.metadata.Name)
 	}
 	return nil

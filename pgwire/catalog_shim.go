@@ -808,7 +808,7 @@ func catalogColumnTypeName(t sqlast.JSONType) string {
 	if display == sqlast.TypeAny&^sqlast.TypeNull {
 		return "any"
 	}
-	return strings.ToLower(display.String())
+	return asciiLowerIfUpper(display.String())
 }
 
 // --- the verbatim psql 18.x query texts -------------------------------------

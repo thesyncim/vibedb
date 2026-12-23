@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -101,8 +102,37 @@ type pgNotifyCommand struct {
 	alias   string
 }
 
+const notifyLinearLimit = 16
+
+type notifyChannelEntry struct {
+	name string
+	subs []*session
+}
+
+type notifySnapshot struct {
+	entries []notifyChannelEntry
+	byName  map[string][]*session // populated when len(entries) > notifyLinearLimit
+}
+
+func (s *notifySnapshot) lookup(channel string) []*session {
+	if s == nil {
+		return nil
+	}
+	if s.byName != nil {
+		return s.byName[channel]
+	}
+	for i := range s.entries {
+		if s.entries[i].name == channel {
+			return s.entries[i].subs
+		}
+	}
+	return nil
+}
+
 // notifyHub routes notifications between sessions on one Server.
 type notifyHub struct {
+	snap atomic.Pointer[notifySnapshot]
+
 	mu       sync.RWMutex
 	channels map[string]map[*session]struct{}
 	bySess   map[*session]map[string]struct{}
@@ -115,6 +145,32 @@ func newNotifyHub() *notifyHub {
 	}
 }
 
+// rebuildSnapshotLocked publishes a fresh immutable snapshot for wait-free
+// publish() calls. Must be called with h.mu held for writing.
+func (h *notifyHub) rebuildSnapshotLocked() {
+	n := len(h.channels)
+	if n == 0 {
+		h.snap.Store(nil)
+		return
+	}
+	entries := make([]notifyChannelEntry, 0, n)
+	var byName map[string][]*session
+	if n > notifyLinearLimit {
+		byName = make(map[string][]*session, n)
+	}
+	for ch, subs := range h.channels {
+		list := make([]*session, 0, len(subs))
+		for sub := range subs {
+			list = append(list, sub)
+		}
+		entries = append(entries, notifyChannelEntry{name: ch, subs: list})
+		if byName != nil {
+			byName[ch] = list
+		}
+	}
+	h.snap.Store(&notifySnapshot{entries: entries, byName: byName})
+}
+
 // subscribe registers s on channel (idempotent) and returns s's active channel count.
 func (h *notifyHub) subscribe(s *session, channel string) int {
 	h.mu.Lock()
@@ -124,6 +180,7 @@ func (h *notifyHub) subscribe(s *session, channel string) int {
 		subs = make(map[*session]struct{}, 1)
 		h.channels[channel] = subs
 	}
+	_, existed := subs[s]
 	subs[s] = struct{}{}
 	chans := h.bySess[s]
 	if chans == nil {
@@ -131,6 +188,9 @@ func (h *notifyHub) subscribe(s *session, channel string) int {
 		h.bySess[s] = chans
 	}
 	chans[channel] = struct{}{}
+	if !existed {
+		h.rebuildSnapshotLocked()
+	}
 	return len(chans)
 }
 
@@ -138,11 +198,18 @@ func (h *notifyHub) subscribe(s *session, channel string) int {
 func (h *notifyHub) unsubscribe(s *session, channel string) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	changed := false
 	if subs := h.channels[channel]; subs != nil {
-		delete(subs, s)
-		if len(subs) == 0 {
-			delete(h.channels, channel)
+		if _, ok := subs[s]; ok {
+			delete(subs, s)
+			changed = true
+			if len(subs) == 0 {
+				delete(h.channels, channel)
+			}
 		}
+	}
+	if changed {
+		h.rebuildSnapshotLocked()
 	}
 	chans := h.bySess[s]
 	if chans == nil {
@@ -173,25 +240,24 @@ func (h *notifyHub) unsubscribeAll(s *session) {
 		}
 	}
 	delete(h.bySess, s)
+	h.rebuildSnapshotLocked()
 }
 
 // publish delivers (pid, channel, payload) to every session currently listening
-// on channel without blocking on slow or stalled listeners.
+// on channel without blocking on slow or stalled listeners. Wait-free on the
+// hub lookup path.
 func (h *notifyHub) publish(pid int32, channel, payload string) int {
-	h.mu.RLock()
-	subs := h.channels[channel]
+	subs := h.snap.Load().lookup(channel)
 	if len(subs) == 0 {
-		h.mu.RUnlock()
 		return 0
 	}
 	n := notification{pid: pid, channel: channel, payload: payload}
 	delivered := 0
-	for sub := range subs {
+	for _, sub := range subs {
 		if sub.enqueueNotification(n) {
 			delivered++
 		}
 	}
-	h.mu.RUnlock()
 	return delivered
 }
 

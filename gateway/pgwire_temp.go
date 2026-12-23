@@ -181,16 +181,36 @@ func (s *postgresSession) mergeTempTableInfos(ctx context.Context, perm []driver
 	if err != nil || len(tempInfos) == 0 {
 		return perm
 	}
-	shadowed := make(map[string]struct{}, len(tempInfos))
-	for i := range tempInfos {
-		shadowed[tempInfos[i].Name] = struct{}{}
-	}
+	return mergeTempTableInfosList(perm, tempInfos)
+}
+
+func mergeTempTableInfosList(perm, tempInfos []driver.TableInfo) []driver.TableInfo {
 	merged := make([]driver.TableInfo, 0, len(perm)+len(tempInfos))
-	for i := range perm {
-		if _, ok := shadowed[perm[i].Name]; ok {
-			continue
+	if len(tempInfos) <= 16 {
+		for i := range perm {
+			name := perm[i].Name
+			shadowed := false
+			for j := range tempInfos {
+				if tempInfos[j].Name == name {
+					shadowed = true
+					break
+				}
+			}
+			if !shadowed {
+				merged = append(merged, perm[i])
+			}
 		}
-		merged = append(merged, perm[i])
+	} else {
+		shadowed := make(map[string]struct{}, len(tempInfos))
+		for i := range tempInfos {
+			shadowed[tempInfos[i].Name] = struct{}{}
+		}
+		for i := range perm {
+			if _, ok := shadowed[perm[i].Name]; ok {
+				continue
+			}
+			merged = append(merged, perm[i])
+		}
 	}
 	merged = append(merged, tempInfos...)
 	slices.SortFunc(merged, func(a, b driver.TableInfo) int {

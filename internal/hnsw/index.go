@@ -41,9 +41,9 @@ type Index struct {
 	maxLevel   int32
 
 	// Document ID mapping and soft-delete tombstones.
-	docIDs       []uint64          // dense nodeID -> external docID
-	idToNode     map[uint64]uint32 // live docID -> dense nodeID
-	deleted      []uint64          // tombstone bitset (1 bit per nodeID)
+	docIDs       []uint64      // dense nodeID -> external docID
+	idToNode     u64ToU32Table // live docID -> dense nodeID
+	deleted      []uint64      // tombstone bitset (1 bit per nodeID)
 	deletedCount int
 
 	// Deterministic PRNG state for level generation (protected by mu.Lock).
@@ -78,10 +78,10 @@ func New(cfg Config) (*Index, error) {
 		store:      store,
 		entryPoint: -1,
 		maxLevel:   -1,
-		idToNode:   make(map[uint64]uint32, norm.InitialCapacity),
 		rngState:   norm.Seed,
 		ins:        newInsertScratch(norm.Dim, norm.Quantization, norm.InitialCapacity),
 	}
+	idx.idToNode.init(norm.InitialCapacity)
 	if norm.InitialCapacity > 0 {
 		if err := idx.reserveGraph(norm.InitialCapacity); err != nil {
 			return nil, err
@@ -171,7 +171,7 @@ func (idx *Index) TotalNodes() int {
 // Contains reports whether docID is currently live in the index.
 func (idx *Index) Contains(docID uint64) bool {
 	idx.mu.RLock()
-	_, ok := idx.idToNode[docID]
+	_, ok := idx.idToNode.get(docID)
 	idx.mu.RUnlock()
 	return ok
 }
@@ -181,11 +181,10 @@ func (idx *Index) Contains(docID uint64) bool {
 func (idx *Index) Delete(docID uint64) bool {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	nodeID, ok := idx.idToNode[docID]
+	nodeID, ok := idx.idToNode.del(docID)
 	if !ok {
 		return false
 	}
-	delete(idx.idToNode, docID)
 	idx.setDeletedLocked(nodeID)
 	return true
 }
@@ -217,7 +216,7 @@ func (idx *Index) Stats() Stats {
 		int64(len(idx.upperCounts))*2
 	metaBytes := int64(len(idx.docIDs))*8 +
 		int64(len(idx.deleted))*8 +
-		int64(len(idx.idToNode))*24 // approximate map bucket footprint
+		idx.idToNode.bytes()
 
 	return Stats{
 		Dim:            idx.dim,
@@ -311,10 +310,9 @@ func (idx *Index) insertLocked(docID uint64, vec []float32) error {
 	}
 
 	// If docID already existed, tombstone the previous node now that allocation succeeded.
-	if oldNode, exists := idx.idToNode[docID]; exists {
+	if oldNode, exists := idx.idToNode.set(docID, nodeID); exists {
 		idx.setDeletedLocked(oldNode)
 	}
-	idx.idToNode[docID] = nodeID
 
 	// First node becomes entry point.
 	if idx.entryPoint < 0 {

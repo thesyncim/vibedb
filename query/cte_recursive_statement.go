@@ -594,11 +594,10 @@ func (b *statementRecursiveBinding) materializeInto(
 		return 0, err
 	}
 	for column := 0; column < columns; column++ {
-		for row := 0; row < rows; row++ {
-			if err = cancellationCheckpoint(cancel, row); err != nil {
-				return 0, err
-			}
-			destination.columns[column][row] = source.columns[column][row]
+		destination.columns[column].owner = source.colOwner(column)
+		copy(destination.columns[column].cells, source.columns[column].cells[:rows])
+		if err = cancellationCheckpoint(cancel, column); err != nil {
+			return 0, err
 		}
 	}
 	return charge, cancellationError(cancel)

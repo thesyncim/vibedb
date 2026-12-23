@@ -3,10 +3,10 @@ package pitr
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"sort"
 	"strings"
@@ -635,7 +635,9 @@ func scrubBlobStreaming(
 		}}, snapPayloadBuf, nil
 	}
 
-	h := sha256.New()
+	h := sha256Pool.Get().(hash.Hash)
+	h.Reset()
+	defer sha256Pool.Put(h)
 	var (
 		totalSize int64
 		magic     [8]byte
@@ -694,7 +696,9 @@ func scrubBlobStreaming(
 			Detail:       fmt.Sprintf("artifact %q size mismatch: manifest=%d actual=%d", art.Path, art.SizeBytes, totalSize),
 		})
 	}
-	actualSHA := hex.EncodeToString(h.Sum(nil))
+	var sum [32]byte
+	h.Sum(sum[:0])
+	actualSHA := hex.EncodeToString(sum[:])
 	if actualSHA != art.SHA256 {
 		findings = append(findings, ScrubFinding{
 			Kind:         "blob_checksum_mismatch",

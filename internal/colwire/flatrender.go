@@ -214,6 +214,27 @@ func putInt(dst []byte, v int64) int {
 		off = 1
 		u = -u
 	}
+	if u < 10000 {
+		if u < 10 {
+			dst[off] = byte('0' + u)
+			return off + 1
+		}
+		if u < 100 {
+			p := u * 2
+			dst[off], dst[off+1] = digitPairs[p], digitPairs[p+1]
+			return off + 2
+		}
+		if u < 1000 {
+			h, r := u/100, u%100*2
+			dst[off] = byte('0' + h)
+			dst[off+1], dst[off+2] = digitPairs[r], digitPairs[r+1]
+			return off + 3
+		}
+		hi, lo := u/100*2, u%100*2
+		dst[off], dst[off+1] = digitPairs[hi], digitPairs[hi+1]
+		dst[off+2], dst[off+3] = digitPairs[lo], digitPairs[lo+1]
+		return off + 4
+	}
 	return off + putDigits(dst[off:], u, decimalDigits(u))
 }
 
