@@ -558,12 +558,54 @@ func applyInplaceColumnWrites(
 	copy(page, stripe.page)
 	binary.LittleEndian.PutUint64(page[24:32], generation)
 	payload := page[PageHeaderSize : PageHeaderSize+len(stripe.payload)]
-	for i := range writes {
-		w := writes[i]
-		compactOverwriteBits(payload[w.dataOff:], w.bitOff, int(w.width), w.value)
+	trailer := len(page) - PageTrailerSize
+	// Crossover on Apple M4 Max: 134.8 ns/patch vs 1,150 ns PMULL9 64 KiB scan
+	// (~8 writes incl. generation header); fall back to sealPage above 8 writes.
+	const maxIncrementalCRCWrites = 7
+	useInc := len(writes) <= maxIncrementalCRCWrites &&
+		trailer >= PageHeaderSize &&
+		allZero(page[13:16]) && allZero(page[56:64])
+	var crc uint32
+	if useInc {
+		oldCRC := binary.LittleEndian.Uint32(stripe.page[trailer : trailer+4])
+		oldInv := binary.LittleEndian.Uint32(stripe.page[trailer+4:])
+		if oldCRC != ^oldInv {
+			useInc = false
+		} else {
+			crc = CRC32CPatchBytes(oldCRC, stripe.page[24:32], page[24:32], trailer-32)
+		}
 	}
-	if _, err := sealPage(page, false); err != nil {
-		return nil, 0, false, fmt.Errorf("%w: inplace compact patch seal: %v", ErrInvalidWrite, err)
+	if useInc {
+		var oldBuf [16]byte
+		for i := range writes {
+			w := writes[i]
+			byteStart := w.bitOff >> 3
+			byteEnd := (w.bitOff + int(w.width) + 7) >> 3
+			pageStart := PageHeaderSize + w.dataOff + byteStart
+			pageEnd := PageHeaderSize + w.dataOff + byteEnd
+			n := pageEnd - pageStart
+			if n > 0 && n <= len(oldBuf) && pageEnd <= trailer {
+				copy(oldBuf[:n], page[pageStart:pageEnd])
+				compactOverwriteBits(payload[w.dataOff:], w.bitOff, int(w.width), w.value)
+				crc = CRC32CPatchBytes(crc, oldBuf[:n], page[pageStart:pageEnd], trailer-pageEnd)
+			} else {
+				compactOverwriteBits(payload[w.dataOff:], w.bitOff, int(w.width), w.value)
+				useInc = false
+			}
+		}
+	} else {
+		for i := range writes {
+			w := writes[i]
+			compactOverwriteBits(payload[w.dataOff:], w.bitOff, int(w.width), w.value)
+		}
+	}
+	if useInc {
+		binary.LittleEndian.PutUint32(page[trailer:trailer+4], crc)
+		binary.LittleEndian.PutUint32(page[trailer+4:], ^crc)
+	} else {
+		if _, err := sealPage(page, false); err != nil {
+			return nil, 0, false, fmt.Errorf("%w: inplace compact patch seal: %v", ErrInvalidWrite, err)
+		}
 	}
 	return page, stripe.rows, true, nil
 }
