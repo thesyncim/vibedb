@@ -266,3 +266,140 @@ func BenchmarkTryPatchCompactLeafInPlaceVsMerge(b *testing.B) {
 		}
 	})
 }
+
+func TestTryPatchCompactLeafInPlaceVCC1(t *testing.T) {
+	const rows = 256
+	records := make([]CommonPrimaryLeafRecord, rows)
+	keys := make([][]byte, rows)
+	geos := [][2]string{{"US", "USD"}, {"DE", "EUR"}, {"JP", "JPY"}, {"GB", "GBP"}}
+	baseTS := int64(1704067200)
+	createdVals := make([]int64, rows)
+	updatedVals := make([]int64, rows)
+	scoreVals := make([]int, rows)
+	for i := range rows {
+		keys[i] = fmt.Appendf(nil, "ord:%06d", i)
+		g := geos[i%len(geos)]
+		// Non-linear hashed sequences so created_at is FOR, updated_at is CrossDelta,
+		// country is Dictionary, currency is CrossFD, and score is independent FOR.
+		h1 := (uint32(i)*2654435761 + 12345) >> 16
+		h2 := (uint32(i)*2246822519 + 54321) >> 22
+		h3 := (uint32(i)*3266489917 + 77777) >> 22
+		createdVals[i] = baseTS + int64(h1%50000)
+		updatedVals[i] = createdVals[i] + int64(h2%60)
+		scoreVals[i] = int(h3 % 1000)
+		doc := fmt.Appendf(nil,
+			`{"country":"%s","created_at":%d,"currency":"%s","score":%d,"updated_at":%d}`,
+			g[0], createdVals[i], g[1], scoreVals[i], updatedVals[i],
+		)
+		records[i] = CommonPrimaryLeafRecord{
+			Key:   keys[i],
+			Value: CommonPrimaryLeafValue{Inline: doc},
+			Slot:  uint8(i % CommonPrimaryLeafWideSlots),
+		}
+	}
+	storeID := [16]byte{9, 8, 7, 6, 5, 4, 3, 2, 1, 2, 3, 4, 5, 6, 7, 8}
+	builder := NewUnifiedPrimaryLeafBuilder()
+	const extent = 65536
+	page, err := EncodeCompactPrimaryStripe(
+		make([]byte, extent),
+		CommonPrimaryLeafHeader{StoreID: storeID, Generation: 1, Bucket: 0, PageSize: extent},
+		records, builder,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logicalID, _ := CommonPrimaryLeafLogicalID(0)
+	view, err := OpenCompactPrimaryStripe(
+		page, storeID, 0,
+		PageRef{Offset: 4096, Length: extent, LogicalID: logicalID, Generation: 1, Kind: PagePrimaryLeaf},
+		1, unifiedTestBounds(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.payload[11]&compactPrimaryHasVCC1 == 0 {
+		t.Fatal("expected VCC1-encoded leaf fixture")
+	}
+
+	hdr := CommonPrimaryLeafHeader{StoreID: storeID, Generation: 2, Bucket: 0}
+	dst := make([]byte, extent)
+
+	// 1. Patching independent FOR column (score) must succeed in-place at 0 allocs warm.
+	indepDoc := func(i, score int) []byte {
+		g := geos[i%len(geos)]
+		return fmt.Appendf(nil,
+			`{"country":"%s","created_at":%d,"currency":"%s","score":%d,"updated_at":%d}`,
+			g[0], createdVals[i], g[1], score, updatedVals[i],
+		)
+	}
+	changes := []CompactPrimaryChange{
+		{Key: keys[10], Value: CommonPrimaryLeafValue{Inline: indepDoc(10, 777)}},
+		{Key: keys[200], Value: CommonPrimaryLeafValue{Inline: indepDoc(200, 123)}},
+	}
+	gotPage, gotRows, ok, err := TryPatchCompactLeafInPlace(dst, hdr, &view, changes, builder)
+	if err != nil || !ok || gotRows != rows {
+		t.Fatalf("TryPatchCompactLeafInPlace(VCC1 independent) = (%d,%v,%v), want (%d,true,nil)", gotRows, ok, err, rows)
+	}
+	wantPage, _, err := MergeCompactPrimaryStripe(make([]byte, extent), hdr, &view, changes, CompactPrimaryStripeMaxRows, builder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyStripeDecodedParity(t, gotPage, wantPage, storeID, 2)
+	if allocs := testing.AllocsPerRun(200, func() {
+		_, _, ok, err := TryPatchCompactLeafInPlace(dst, hdr, &view, changes, builder)
+		if err != nil || !ok {
+			t.Fatalf("warm VCC1 inplace patch failed: ok=%v err=%v", ok, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm VCC1 inplace patch allocs = %.2f, want 0", allocs)
+	}
+
+	// 2. Patching a refHole (created_at or country) or dependent hole (updated_at or currency)
+	// must fail closed cleanly without mutating dst.
+	failCases := []struct {
+		name string
+		doc  []byte
+	}{
+		{"ref_int_created_at", fmt.Appendf(nil, `{"country":"DE","created_at":%d,"currency":"EUR","score":%d,"updated_at":%d}`, createdVals[1]+99, scoreVals[1], updatedVals[1])},
+		{"ref_dict_country", fmt.Appendf(nil, `{"country":"JP","created_at":%d,"currency":"EUR","score":%d,"updated_at":%d}`, createdVals[1], scoreVals[1], updatedVals[1])},
+		{"dep_cross_delta_updated_at", fmt.Appendf(nil, `{"country":"DE","created_at":%d,"currency":"EUR","score":%d,"updated_at":%d}`, createdVals[1], scoreVals[1], updatedVals[1]+50)},
+		{"dep_cross_fd_currency", fmt.Appendf(nil, `{"country":"DE","created_at":%d,"currency":"JPY","score":%d,"updated_at":%d}`, createdVals[1], scoreVals[1], updatedVals[1])},
+	}
+	for _, tc := range failCases {
+		t.Run("fail_closed_"+tc.name, func(t *testing.T) {
+			clear(dst[:len(page)])
+			p, _, ok, err := TryPatchCompactLeafInPlace(dst, hdr, &view, []CompactPrimaryChange{
+				{Key: keys[1], Value: CommonPrimaryLeafValue{Inline: tc.doc}},
+			}, builder)
+			if err != nil || ok || p != nil {
+				t.Fatalf("expected fail-closed on %s, got len=%d ok=%v err=%v", tc.name, len(p), ok, err)
+			}
+			for _, b := range dst[:len(page)] {
+				if b != 0 {
+					t.Fatalf("fail-closed %s mutated dst", tc.name)
+				}
+			}
+		})
+	}
+
+	// 3. PatchCompactPrimaryStripeReplacements on a widened independent FOR hole
+	// must replan only that hole, preserve compactPrimaryHasVCC1, and match row-for-row.
+	widenDoc := indepDoc(10, 99999999)
+	reps := []CommonPrimaryUnifiedReplacement{{Key: keys[10], Value: widenDoc, Slot: uint8(10 % CommonPrimaryLeafWideSlots)}}
+	patched, ok, err := view.PatchCompactPrimaryStripeReplacements(dst, 2, reps, builder)
+	if err != nil || !ok {
+		t.Fatalf("PatchCompactPrimaryStripeReplacements(VCC1 widened) = (%v,%v)", ok, err)
+	}
+	if patched[PageHeaderSize+11]&compactPrimaryHasVCC1 == 0 {
+		t.Fatal("expected PatchCompactPrimaryStripeReplacements to preserve compactPrimaryHasVCC1")
+	}
+	wantWidened, _, err := MergeCompactPrimaryStripe(
+		make([]byte, extent), hdr, &view,
+		[]CompactPrimaryChange{{Key: keys[10], Value: CommonPrimaryLeafValue{Inline: widenDoc}}},
+		CompactPrimaryStripeMaxRows, builder,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyStripeDecodedParity(t, patched, wantWidened, storeID, 2)
+}

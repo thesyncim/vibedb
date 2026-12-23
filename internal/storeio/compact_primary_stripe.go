@@ -1346,13 +1346,67 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 		}
 	}
 	hasVCC1Source := v.payload[11]&compactPrimaryHasVCC1 != 0
+	var vccExpandedMask uint64
 	if hasVCC1Source {
-		// Expand every modified shape to replan all holes 0..holes-1 so
-		// cross-column references stay exact and byte-identical to full build.
+		// Expand a modified shape to all holes 0..holes-1 ONLY when at least
+		// one modified hole is CrossDelta/CrossFD or is referenced by one.
+		// Independent holes (e.g. score on a leaf with correlated timestamps)
+		// replan strictly alone so untouched FSST/dict/prefix columns never
+		// re-decode or re-train.
+		var checkedShapes uint64
 		for _, m := range patch.patchMods {
-			entry, entryOK := v.shapeEntry(int(m.shape))
+			s := int(m.shape)
+			if s < 64 && checkedShapes&(1<<uint(s)) != 0 {
+				continue
+			}
+			if s < 64 {
+				checkedShapes |= 1 << uint(s)
+			}
+			entry, entryOK := v.shapeEntry(s)
 			if !entryOK {
 				return nil, false, corrupt("group shape")
+			}
+			var depOrRefMask uint16
+			sr := entry.streamRaw
+			for h := range entry.template.holes {
+				st, adm := admittedCompactStreamWithDict(sr, v.dict)
+				if !adm {
+					return nil, false, corrupt("group stream")
+				}
+				if st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD {
+					if h < vccMaxRefHoles {
+						depOrRefMask |= 1 << uint(h)
+					}
+					minHdr := vccCrossDeltaHdrBytes
+					if st.kind == compactStreamCrossFD {
+						minHdr = vccCrossFDHdrBytes
+					}
+					if len(st.data) < minHdr {
+						return nil, false, corrupt("group vcc1 stream")
+					}
+					refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
+					if refHole < h && refHole < vccMaxRefHoles {
+						depOrRefMask |= 1 << uint(refHole)
+					}
+				}
+				sr = sr[st.encoded:]
+			}
+			needsExpand := false
+			for _, mm := range patch.patchMods {
+				if int(mm.shape) != s {
+					continue
+				}
+				h := int(mm.hole)
+				if h < vccMaxRefHoles && depOrRefMask&(1<<uint(h)) != 0 {
+					needsExpand = true
+					break
+				}
+			}
+			if !needsExpand {
+				continue
+			}
+			if s < 64 {
+				vccExpandedMask |= 1 << uint(s)
 			}
 			for h := range entry.template.holes {
 				seen := false
@@ -1516,14 +1570,12 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 		encoded := patch.stream.encodeShapeWithRankContext(
 			patch.patchValues, ranks, v.rows, rankContextPtr, v,
 		)
-		if hasVCC1Source || entry.rows >= vccMinShapeRows {
-			// Re-evaluate VCC1 whenever patching a VCC1 leaf so the result stays
-			// byte-identical to EncodeBestCompactPrimaryStripe.
-			if hasVCC1Source {
-				if vccStream, used := patch.vcc.maybeEncodeShapeVCC1(int(group.hole), encoded); used {
-					encoded = vccStream
-					patchHasVCC1 = true
-				}
+		if hasVCC1Source && (shape >= 64 || vccExpandedMask&(1<<uint(shape)) != 0) {
+			// Re-evaluate VCC1 only when the shape's holes 0..holes-1 were
+			// expanded in order so patch.vcc holds every prior reference hole.
+			if vccStream, used := patch.vcc.maybeEncodeShapeVCC1(int(group.hole), encoded); used {
+				encoded = vccStream
+				patchHasVCC1 = true
 			}
 		}
 		patchHasStructural = patchHasStructural || encoded.kind == compactStreamStructural
@@ -1590,31 +1642,31 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 			// contains a CrossDelta/CrossFD stream.
 			if !patchHasVCC1 {
 				for s := range v.shapeCount {
-					replanned := false
-					for _, g := range patch.patchGroups {
-						if int(g.shape) == s {
-							replanned = true
-							break
-						}
-					}
-					if replanned {
-						continue
-					}
 					se, ok := v.shapeEntry(s)
 					if !ok {
 						continue
 					}
 					sr := se.streamRaw
-					for range se.template.holes {
+					for h := range se.template.holes {
 						st, adm := admittedCompactStreamWithDict(sr, v.dict)
 						if !adm {
 							break
+						}
+						sr = sr[st.encoded:]
+						replanned := false
+						for _, g := range patch.patchGroups {
+							if int(g.shape) == s && int(g.hole) == h {
+								replanned = true
+								break
+							}
+						}
+						if replanned {
+							continue
 						}
 						if st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD {
 							patchHasVCC1 = true
 							break
 						}
-						sr = sr[st.encoded:]
 					}
 					if patchHasVCC1 {
 						break

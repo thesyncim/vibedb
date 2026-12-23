@@ -18,9 +18,12 @@ type inplaceColumnWrite struct {
 // into a copy of stripe.page when every modified column value fits inside its
 // existing fixed-width FOR, Date, or Dictionary bit-slot without widening,
 // adding dictionary entries, changing shapes, inserting, deleting, or touching
-// overflow rows. On success it updates the page header generation, recomputes
-// the page CRC32C trailer, and returns the patched page slice and row count
-// with zero full-leaf decode or retraining.
+// overflow rows. On VCC1 leaves, independent holes may still be patched in
+// place as long as no modified hole is CrossDelta/CrossFD or referenced by one,
+// and every CrossDelta/CrossFD hole verifies unchanged against its cached
+// reference. On success it updates the page header generation, recomputes the
+// page CRC32C trailer, and returns the patched page slice and row count with
+// zero full-leaf decode or retraining.
 //
 // Any ineligible change (insert, delete, overflow, shape change, bit-width
 // overflow, missing dictionary entry, stamped/union stripe, duplicate/unsorted
@@ -163,6 +166,36 @@ func collectInplaceColumnWrites(
 	streamBaseOff := stripe.shapeStart + shapeOff + compactPrimaryShapeHeader + templateBytes
 
 	previousCanonical, previousStatic := uint32(0), uint32(0)
+	hasVCC1Flag := stripe.payload[11]&compactPrimaryHasVCC1 != 0
+	var refUsedMask uint16
+	if hasVCC1Flag {
+		scanRaw := entry.streamRaw
+		for h := 0; h < entry.template.holes; h++ {
+			st, adm := admittedCompactStreamWithDict(scanRaw, stripe.dict)
+			if !adm {
+				return writes, false, nil
+			}
+			if st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD {
+				minHdr := vccCrossDeltaHdrBytes
+				if st.kind == compactStreamCrossFD {
+					minHdr = vccCrossFDHdrBytes
+				}
+				if len(st.data) < minHdr {
+					return writes, false, nil
+				}
+				refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
+				if refHole >= h || refHole >= vccMaxRefHoles {
+					return writes, false, nil
+				}
+				refUsedMask |= 1 << uint(refHole)
+			}
+			scanRaw = scanRaw[st.encoded:]
+		}
+	}
+	var refInt [vccMaxRefHoles]int64
+	var refDict [vccMaxRefHoles]uint32
+	var refIntMask, refDictMask uint16
+
 	streamRaw := entry.streamRaw
 	holeStreamOff := 0
 	for hole := 0; hole < entry.template.holes; hole++ {
@@ -189,19 +222,78 @@ func collectInplaceColumnWrites(
 			coord = stream.shapeCoordinate(rank, ordinal)
 		}
 		newValue := canonical.canonical[span.Start:span.End]
-		streamDataOff := streamBaseOff + holeStreamOff +
-			compactStreamHeader + 2*stream.dictCount + len(stream.dictData)
-		if streamDataOff < 0 || streamDataOff+len(stream.data) > payloadLen {
-			return writes, false, nil
+		isRefHole := hasVCC1Flag && hole < vccMaxRefHoles && refUsedMask&(1<<uint(hole)) != 0
+		if isRefHole {
+			switch stream.kind {
+			case compactStreamFOR, compactStreamDelta, compactStreamDeltaPack, compactStreamDate:
+				rv, ok := stream.vccIntAt(coord)
+				if !ok {
+					return writes, false, nil
+				}
+				refInt[hole] = rv
+				refIntMask |= 1 << uint(hole)
+			case compactStreamDictionary:
+				rid, ok := stream.vccDictIDAt(coord)
+				if !ok {
+					return writes, false, nil
+				}
+				refDict[hole] = rid
+				refDictMask |= 1 << uint(hole)
+			default:
+				return writes, false, nil
+			}
 		}
-
-		w, needsWrite, canPatch := computeInplaceColumnWrite(
-			&stream, streamDataOff, coord, newValue, valueBuf[:0],
-		)
+		var w inplaceColumnWrite
+		var needsWrite, canPatch bool
+		switch stream.kind {
+		case compactStreamCrossDelta:
+			if !hasVCC1Flag || len(stream.data) < vccCrossDeltaHdrBytes {
+				return writes, false, nil
+			}
+			refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
+			if refHole >= hole || refHole >= vccMaxRefHoles || refIntMask&(1<<uint(refHole)) == 0 {
+				return writes, false, nil
+			}
+			oldVal, ok := stream.appendCrossDeltaAt(valueBuf[:0], coord, refInt[refHole])
+			if !ok || !bytes.Equal(oldVal, newValue) {
+				return writes, false, nil
+			}
+			canPatch = true
+		case compactStreamCrossFD:
+			if !hasVCC1Flag || len(stream.data) < vccCrossFDHdrBytes {
+				return writes, false, nil
+			}
+			refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
+			if refHole >= hole || refHole >= vccMaxRefHoles || refDictMask&(1<<uint(refHole)) == 0 {
+				return writes, false, nil
+			}
+			bID, ok := stream.crossFDIDAt(coord, refDict[refHole])
+			if !ok {
+				return writes, false, nil
+			}
+			oldEntry, ok := stream.dictionaryEntry(bID)
+			if !ok || !bytes.Equal(oldEntry, newValue) {
+				return writes, false, nil
+			}
+			canPatch = true
+		default:
+			streamDataOff := streamBaseOff + holeStreamOff +
+				compactStreamHeader + 2*stream.dictCount + len(stream.dictData)
+			if streamDataOff < 0 || streamDataOff+len(stream.data) > payloadLen {
+				return writes, false, nil
+			}
+			w, needsWrite, canPatch = computeInplaceColumnWrite(
+				&stream, streamDataOff, coord, newValue, valueBuf[:0],
+			)
+		}
 		if !canPatch {
 			return writes, false, nil
 		}
 		if needsWrite {
+			if isRefHole {
+				// Never mutate a hole referenced by any CrossDelta/CrossFD hole in place.
+				return writes, false, nil
+			}
 			writes = append(writes, w)
 		}
 		holeStreamOff += stream.encoded
