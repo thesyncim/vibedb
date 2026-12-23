@@ -64,29 +64,110 @@ type resolvedSetting struct {
 // name under one is invalid rather than a placeholder.
 var reservedParameterPrefixes = [...]string{"vibedb", "hnsw", "pg_trgm", "ivfflat", "sparsevec"}
 
+func eqFoldASCIIUpper(s, upper string) bool {
+	if len(s) != len(upper) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		if c != upper[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func eqFoldASCIILower(s, lower string) bool {
+	if len(s) != len(lower) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func hasPrefixFoldASCIIUpper(s, upper string) bool {
+	return len(s) >= len(upper) && eqFoldASCIIUpper(s[:len(upper)], upper)
+}
+
+func hasSuffixFoldASCIIUpper(s, upper string) bool {
+	return len(s) >= len(upper) && eqFoldASCIIUpper(s[len(s)-len(upper):], upper)
+}
+
+func asciiLowerIfUpper(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			b := make([]byte, len(s))
+			copy(b, s[:i])
+			for ; i < len(s); i++ {
+				c := s[i]
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				b[i] = c
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
+func lookupPGParameterContext(name string) (pgParameterContext, bool) {
+	if ctx, ok := pgParameterContexts[name]; ok {
+		return ctx, true
+	}
+	if !hasASCIIUpper(name) {
+		return 0, false
+	}
+	var stack [64]byte
+	if len(name) <= len(stack) {
+		for i := 0; i < len(name); i++ {
+			c := name[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			stack[i] = c
+		}
+		ctx, ok := pgParameterContexts[string(stack[:len(name)])]
+		return ctx, ok
+	}
+	ctx, ok := pgParameterContexts[strings.ToLower(name)]
+	return ctx, ok
+}
+
 // resolveSetting resolves name, or returns PostgreSQL's error for a name that
 // is unknown (42704) or an invalid custom name (42602).
 func resolveSetting(name string) (resolvedSetting, *pgError) {
-	if canonical, p, ok := lookupParameter(name); ok {
+	if canonical, p, ok := lookupParameterFast(name); ok {
 		return resolvedSetting{name: canonical, p: p, class: settingProvided}, nil
 	}
-	if strings.IndexByte(name, '.') >= 0 {
+	if dot := strings.IndexByte(name, '.'); dot >= 0 {
 		if !validCustomParameterName(name) {
 			return resolvedSetting{}, newError(sqlstateInvalidName,
 				fmt.Sprintf("invalid configuration parameter name %q", name)).
 				withDetail("Custom parameter names must be two or more simple identifiers separated by dots.")
 		}
-		prefix := name[:strings.IndexByte(name, '.')]
+		prefix := name[:dot]
 		for _, reserved := range reservedParameterPrefixes {
-			if strings.EqualFold(prefix, reserved) {
+			if eqFoldASCIILower(prefix, reserved) {
 				return resolvedSetting{}, newError(sqlstateInvalidName,
 					fmt.Sprintf("invalid configuration parameter name %q", name)).
 					withDetail(fmt.Sprintf("%q is a reserved prefix.", reserved))
 			}
 		}
-		return resolvedSetting{name: strings.ToLower(name), p: customParameter, class: settingCustom}, nil
+		return resolvedSetting{name: asciiLowerIfUpper(name), p: customParameter, class: settingCustom}, nil
 	}
-	if context, ok := pgParameterContexts[strings.ToLower(name)]; ok {
+	if context, ok := lookupPGParameterContext(name); ok {
 		return resolvedSetting{name: name, class: settingUnprovided, context: context}, nil
 	}
 	return resolvedSetting{}, unrecognizedParameter(name)
@@ -169,7 +250,7 @@ func resolveSettable(name string) (resolvedSetting, *pgError) {
 // reports. With missingOK an unknown or invalid name yields NULL instead of
 // its error, as in PostgreSQL.
 func (s *session) currentSetting(name string, missingOK bool) (*string, error) {
-	if strings.EqualFold(name, "all") {
+	if eqFoldASCIIUpper(name, "ALL") {
 		if missingOK {
 			return nil, nil
 		}
@@ -259,21 +340,21 @@ func parseSettingSelectCancelable(
 			calls, wireParams, recognized, err = nil, 0, false, s.cancelErr
 		}
 	}()
-	if !strings.EqualFold(s.word(), "SELECT") {
+	if !eqFoldASCIIUpper(s.word(), "SELECT") {
 		return nil, 0, false, nil
 	}
 	nextPositional := 0
 	sawDollar, sawQ := false, false
 	for {
 		word := s.word()
-		if strings.EqualFold(word, "pg_catalog") && s.symbol('.') {
+		if eqFoldASCIIUpper(word, "PG_CATALOG") && s.symbol('.') {
 			word = s.word()
 		}
 		var call settingCall
 		switch {
-		case strings.EqualFold(word, "set_config"):
+		case eqFoldASCIIUpper(word, "SET_CONFIG"):
 			call.setConfig, call.alias = true, "set_config"
-		case strings.EqualFold(word, "current_setting"):
+		case eqFoldASCIIUpper(word, "CURRENT_SETTING"):
 			call.alias = "current_setting"
 		default:
 			return nil, 0, false, nil
@@ -353,10 +434,12 @@ func parseSettingArg(s *scanner, nextPositional *int) (arg pgNotifyArg, dollar, 
 		arg, q = pgNotifyArg{isParam: true, param: *nextPositional}, true
 	default:
 		switch w := s.word(); {
-		case strings.EqualFold(w, "NULL"):
+		case eqFoldASCIIUpper(w, "NULL"):
 			arg = pgNotifyArg{isNull: true}
-		case strings.EqualFold(w, "TRUE"), strings.EqualFold(w, "FALSE"):
-			arg = pgNotifyArg{literal: strings.ToLower(w)}
+		case eqFoldASCIIUpper(w, "TRUE"):
+			arg = pgNotifyArg{literal: "true"}
+		case eqFoldASCIIUpper(w, "FALSE"):
+			arg = pgNotifyArg{literal: "false"}
 		default:
 			return pgNotifyArg{}, false, false, false
 		}

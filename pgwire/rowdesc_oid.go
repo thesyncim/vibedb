@@ -202,12 +202,11 @@ func (c *rowDescCatalog) initTables(tables []sqldriver.TableInfo) {
 }
 
 func hasPGCatalogPrefix(name string) bool {
-	return len(name) >= len("pg_catalog.") && strings.EqualFold(name[:len("pg_catalog.")], "pg_catalog.")
+	return hasPrefixFoldASCIIUpper(name, "PG_CATALOG.")
 }
 
 func hasVirtualCatalogPrefix(name string) bool {
-	return hasPGCatalogPrefix(name) ||
-		(len(name) >= len("information_schema.") && strings.EqualFold(name[:len("information_schema.")], "information_schema."))
+	return hasPGCatalogPrefix(name) || hasPrefixFoldASCIIUpper(name, "INFORMATION_SCHEMA.")
 }
 
 func (c *rowDescCatalog) findTable(name string) (int, bool) {
