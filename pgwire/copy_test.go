@@ -1046,10 +1046,11 @@ func (f backendFunc) NewSession(ctx context.Context, id SessionIdentity) (Backen
 }
 
 func TestCatalogDiscoveryShapesLoadedWithVibeJSON(t *testing.T) {
-	if len(discoveryShapes) == 0 {
+	shapes := loadDiscoveryShapes()
+	if len(shapes) == 0 {
 		t.Fatal("discoveryShapes is empty")
 	}
-	for i, s := range discoveryShapes {
+	for i, s := range shapes {
 		if s.Name == "" || s.SQL == "" || len(s.Columns) == 0 || len(s.tokens) == 0 {
 			t.Fatalf("shape[%d] incomplete: name=%q cols=%d tokens=%d", i, s.Name, len(s.Columns), len(s.tokens))
 		}

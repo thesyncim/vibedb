@@ -392,7 +392,7 @@ func TestUnrecognizedCatalogQueryKeepsOriginalParseError(t *testing.T) {
 	withShim := collect(connectIntrospectionCatalog(t))
 
 	saved := catalogShapes
-	savedDiscovery := discoveryShapes
+	savedDiscovery := loadDiscoveryShapes()
 	catalogShapes = nil
 	discoveryShapes = nil
 	defer func() { catalogShapes = saved; discoveryShapes = savedDiscovery }()

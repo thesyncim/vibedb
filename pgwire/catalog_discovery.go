@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -127,40 +128,90 @@ type discoveryQuery struct {
 	tokens []string
 }
 
-var discoveryShapes = func() []discoveryShape {
-	var shapes []discoveryShape
-	if err := vibejson.Unmarshal(byteview.Bytes(golandQueriesJSON), &shapes); err != nil {
-		panic(err)
-	}
-	var jdbc []discoveryShape
-	if err := vibejson.Unmarshal(byteview.Bytes(jdbcQueriesJSON), &jdbc); err != nil {
-		panic(err)
-	}
-	shapes = append(shapes, jdbc...)
-	var incremental []discoveryShape
-	if err := vibejson.Unmarshal(byteview.Bytes(golandIncrementalQueriesJSON), &incremental); err != nil {
-		panic(err)
-	}
-	shapes = append(shapes, incremental...)
-	var aux []discoveryShape
-	if err := vibejson.Unmarshal(byteview.Bytes(golandAuxQueriesJSON), &aux); err != nil {
-		panic(err)
-	}
-	shapes = append(shapes, aux...)
-	for i := range shapes {
-		shapes[i].tokens, _ = discoveryTokens(shapes[i].SQL, nil)
-		shapes[i].resultCols = buildDiscoveryResultColumns(&shapes[i])
-		idx := make(map[string]int, len(shapes[i].resultCols))
-		for ci, c := range shapes[i].resultCols {
-			idx[c.name] = ci
+var (
+	discoveryShapesOnce sync.Once
+	discoveryShapes     []discoveryShape
+)
+
+func loadDiscoveryShapes() []discoveryShape {
+	discoveryShapesOnce.Do(func() {
+		var shapes []discoveryShape
+		if err := vibejson.Unmarshal(byteview.Bytes(golandQueriesJSON), &shapes); err != nil {
+			panic(err)
 		}
-		shapes[i].colIndex = idx
-		if strings.HasPrefix(shapes[i].Name, "JDBC ") {
-			shapes[i].uniqueOnly = strings.Contains(strings.Join(shapes[i].tokens, " "), "and i . indisunique")
+		var jdbc []discoveryShape
+		if err := vibejson.Unmarshal(byteview.Bytes(jdbcQueriesJSON), &jdbc); err != nil {
+			panic(err)
+		}
+		shapes = append(shapes, jdbc...)
+		var incremental []discoveryShape
+		if err := vibejson.Unmarshal(byteview.Bytes(golandIncrementalQueriesJSON), &incremental); err != nil {
+			panic(err)
+		}
+		shapes = append(shapes, incremental...)
+		var aux []discoveryShape
+		if err := vibejson.Unmarshal(byteview.Bytes(golandAuxQueriesJSON), &aux); err != nil {
+			panic(err)
+		}
+		shapes = append(shapes, aux...)
+		for i := range shapes {
+			shapes[i].tokens, _ = discoveryTokens(shapes[i].SQL, nil)
+			shapes[i].resultCols = buildDiscoveryResultColumns(&shapes[i])
+			idx := make(map[string]int, len(shapes[i].resultCols))
+			for ci, c := range shapes[i].resultCols {
+				idx[c.name] = ci
+			}
+			shapes[i].colIndex = idx
+			if strings.HasPrefix(shapes[i].Name, "JDBC ") {
+				shapes[i].uniqueOnly = strings.Contains(strings.Join(shapes[i].tokens, " "), "and i . indisunique")
+			}
+		}
+		discoveryShapes = shapes
+	})
+	return discoveryShapes
+}
+
+func containsFoldASCII(s, needle string) bool {
+	if len(needle) == 0 {
+		return true
+	}
+	if len(s) < len(needle) {
+		return false
+	}
+	first := needle[0]
+	limit := len(s) - len(needle)
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		match := true
+		for j := 1; j < len(needle); j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != needle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
 		}
 	}
-	return shapes
-}()
+	return false
+}
+
+func mayMatchDiscovery(sql string) bool {
+	return containsFoldASCII(sql, "pg_") ||
+		containsFoldASCII(sql, "information_schema") ||
+		containsFoldASCII(sql, "current_schema") ||
+		containsFoldASCII(sql, "datestyle")
+}
 
 // A finite scanner, deliberately incapable of accepting unrecognized SQL.
 // Quoted tokens keep their case and escapes; comments cannot join tokens.
@@ -413,6 +464,9 @@ func (f discoveryFilter) includes(name string) bool {
 }
 
 func (s *session) discoveryShim(text string, check func() error) (*fixedResult, bool, error) {
+	if !mayMatchDiscovery(text) {
+		return nil, false, nil
+	}
 	tokens, err := discoveryTokens(text, check)
 	if err != nil {
 		return nil, false, err
@@ -420,8 +474,9 @@ func (s *session) discoveryShim(text string, check func() error) (*fixedResult, 
 	if len(tokens) == 0 {
 		return nil, false, nil
 	}
-	for i := range discoveryShapes {
-		shape := &discoveryShapes[i]
+	shapes := loadDiscoveryShapes()
+	for i := range shapes {
+		shape := &shapes[i]
 		if check != nil {
 			if err := check(); err != nil {
 				return nil, false, err

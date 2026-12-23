@@ -12,7 +12,7 @@ import (
 
 func TestGoLandDiscoveryCapturedQueries(t *testing.T) {
 	c := connectIntrospectionCatalog(t)
-	for _, shape := range discoveryShapes {
+	for _, shape := range loadDiscoveryShapes() {
 		if shape.Name == "RetrieveDateStyle" {
 			continue
 		}
@@ -43,13 +43,34 @@ func TestGoLandDiscoveryCapturedQueries(t *testing.T) {
 
 func discoveryTestShape(t *testing.T, name string) *discoveryShape {
 	t.Helper()
-	for i := range discoveryShapes {
-		if discoveryShapes[i].Name == name {
-			return &discoveryShapes[i]
+	shapes := loadDiscoveryShapes()
+	for i := range shapes {
+		if shapes[i].Name == name {
+			return &shapes[i]
 		}
 	}
 	t.Fatalf("missing shape %q", name)
 	return nil
+}
+
+func TestDiscoveryShapesLazyGuardAndWarmZeroAlloc(t *testing.T) {
+	if mayMatchDiscovery("SELECT id FROM users") || mayMatchDiscovery("SELEC * FROM broken") {
+		t.Fatal("ordinary SQL unexpectedly triggered discovery guard")
+	}
+	shapes := loadDiscoveryShapes()
+	if len(shapes) == 0 {
+		t.Fatal("loadDiscoveryShapes returned empty slice")
+	}
+	for _, s := range shapes {
+		if !mayMatchDiscovery(s.SQL) {
+			t.Fatalf("mayMatchDiscovery rejected shape %q", s.Name)
+		}
+	}
+	if a := testing.AllocsPerRun(50, func() {
+		_ = loadDiscoveryShapes()
+	}); a != 0 {
+		t.Fatalf("warm loadDiscoveryShapes allocated %.2f times, want 0", a)
+	}
 }
 
 func TestDiscoveryCatalogValuesAndFilters(t *testing.T) {
@@ -252,7 +273,7 @@ func TestGoLandSearchPathBinaryAndJDBCIsolation(t *testing.T) {
 }
 
 func TestDiscoveryMatcherRejectsSemanticChanges(t *testing.T) {
-	for _, shape := range discoveryShapes {
+	for _, shape := range loadDiscoveryShapes() {
 		if shape.Name == "RetrieveDateStyle" {
 			continue
 		}
@@ -271,7 +292,7 @@ func TestDiscoveryMatcherRejectsSemanticChanges(t *testing.T) {
 
 func TestGoLandPreparedSchemaDiscovery(t *testing.T) {
 	c := connectIntrospectionCatalog(t)
-	for _, shape := range discoveryShapes {
+	for _, shape := range loadDiscoveryShapes() {
 		if strings.HasPrefix(shape.Name, "JDBC ") || !strings.Contains(shape.SQL, ":schema_id") {
 			continue
 		}
@@ -327,9 +348,10 @@ func BenchmarkDiscoveryCatalog(b *testing.B) {
 
 	for _, name := range []string{"RetrieveTables", "RetrieveColumns", "RetrieveIndices", "RetrieveIndexColumns", "RetrieveConstraints", "JDBC columns documents", "JDBC indexes"} {
 		var shape *discoveryShape
-		for i := range discoveryShapes {
-			if discoveryShapes[i].Name == name {
-				shape = &discoveryShapes[i]
+		shapes := loadDiscoveryShapes()
+		for i := range shapes {
+			if shapes[i].Name == name {
+				shape = &shapes[i]
 				break
 			}
 		}
