@@ -304,6 +304,17 @@ func (d *memoryColumns) index(name string) int {
 	return -1
 }
 
+func (m *memoryRows) supportsFastColumnExec() bool {
+	return m != nil && m.columns != nil && m.count > 0
+}
+
+func (m *memoryRows) decodeInt64ColumnInto(col int, dst []int64) ([]int64, bool) {
+	if m == nil || m.columns == nil {
+		return dst, false
+	}
+	return decodeMemoryColumnInt64Into(m.columns, col, m.first, m.count, dst)
+}
+
 func (m *memoryRows) columnPoint(where *sqlast.Expr, args []any) (int, bool) {
 	if where == nil || where.Kind != sqlast.ExprCompare || where.Op != sqlast.OpEq || where.Negated ||
 		where.Subquery != nil || where.RightPath != nil {
