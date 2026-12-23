@@ -216,7 +216,6 @@ func EncodeMaterializationJournal(
 	}
 
 	slot := dst[:MaterializationJournalSize]
-	clear(slot)
 	copy(slot[0:8], materializationJournalMagic)
 	binary.LittleEndian.PutUint32(slot[8:12], materializationJournalVersion)
 	binary.LittleEndian.PutUint32(slot[12:16], MaterializationJournalSize)
@@ -259,8 +258,12 @@ func EncodeMaterializationJournal(
 		binary.LittleEndian.PutUint16(record[2:4], uint16(len(patch.Data)))
 		binary.LittleEndian.PutUint32(record[4:8], patch.Offset)
 		binary.LittleEndian.PutUint32(record[8:12], dataCursor)
+		record[12], record[13], record[14], record[15] = 0, 0, 0, 0
 		copy(slot[int(dataOffset+dataCursor):], patch.Data)
 		dataCursor += uint32(len(patch.Data))
+	}
+	if dataEnd := int(dataOffset + dataCursor); dataEnd < materializationTrailerAt {
+		clear(slot[dataEnd:materializationTrailerAt])
 	}
 	checksum := PageChecksum(slot[:materializationTrailerAt])
 	binary.LittleEndian.PutUint32(slot[materializationTrailerAt:materializationTrailerAt+4], checksum)
@@ -938,7 +941,7 @@ func (v MaterializationJournalView) afterPatchDigest(
 	return digest, nil
 }
 
-var materializationZeroes [256]byte
+var materializationZeroes [4096]byte
 
 func materializationUpdateZeroes(checksum uint32, length int) uint32 {
 	for length > len(materializationZeroes) {
