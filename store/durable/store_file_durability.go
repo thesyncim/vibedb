@@ -97,9 +97,10 @@ func (c *Table) canonicalFramePathEligible() bool {
 		(!c.anyActiveReaders() || c.syncJournalLane())
 }
 
-// On 64-bit Go, 17 pointer-free 280-byte states fit the same 4864-byte
-// allocation class as 16. Never recycle a slot while a reader may hold it.
-const fileStateSlabEntries = 17
+// On 64-bit Go, 58 pointer-free 280-byte states (16,240 B) pack tightly into
+// the 16 KiB allocation class (99.1% fill), cutting slab allocations by 3.4x
+// vs 17-entry slabs. Never recycle a slot while a reader may hold it.
+const fileStateSlabEntries = 58
 
 // nextFileState carves an immutable publication from a small pointer-free
 // slab. The writer consumes each address once. A snapshot can retain an old

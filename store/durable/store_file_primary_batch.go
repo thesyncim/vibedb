@@ -2870,6 +2870,15 @@ func (c *Table) keepPrimaryBatchLeafImage(
 		}
 	}
 	leaf.imageOffset = len(c.batchPrimaryLeafArena)
+	if need := len(c.batchPrimaryLeafArena) + len(image); need > cap(c.batchPrimaryLeafArena) {
+		newCap := max(cap(c.batchPrimaryLeafArena)*2, need)
+		if newCap >= 64<<10 {
+			newCap = (newCap + (64<<10 - 1)) &^ (64<<10 - 1)
+		}
+		grown := make([]byte, len(c.batchPrimaryLeafArena), newCap)
+		copy(grown, c.batchPrimaryLeafArena)
+		c.batchPrimaryLeafArena = grown
+	}
 	c.batchPrimaryLeafArena = append(c.batchPrimaryLeafArena, image...)
 	leaf.imageLength = len(c.batchPrimaryLeafArena) - leaf.imageOffset
 }
