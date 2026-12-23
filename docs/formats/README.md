@@ -4,7 +4,7 @@
 
 This directory specifies the byte-level layouts of VibeDB's columnar storage
 leaves, sidecar bundles, binary WAL framing, secondary index formats, and
-distributed exchange/replication encodings at repository revision `4d2a91f96`.
+distributed exchange/replication encodings at repository revision `0473501d1`.
 Format 0 page envelopes, root slots, redo journals, cross-table markers, and
 replicated state records remain in [Format 0 on disk](../format.md).
 
@@ -121,10 +121,17 @@ against its authoritative source file.
 | `GSH1` | `0x31485347` | Grammar-shredded string column frame (v1) | LE; header/body CRC32C | [`internal/codec/shred.go`](../../internal/codec/shred.go) (`ShredMagic`, `OpenShredFrame`) |
 | `DLOC` | `0x434f4c44` | Derived bit-packed leaf locator permutation (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/derive/locator.go`](../../internal/derive/locator.go) (`OpenLocatorInto`) |
 | `DRUN` | `0x4e555244` | Derived append-at-fold secondary index run (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/derive/run.go`](../../internal/derive/run.go) (`OpenRunInto`) |
+| `CTR1` | `0x31525443` | Unified MDL columnar tree codec frame (v1) | LE; header/body CRC32C (`24 B` hdr, `4 B` trailer) | [`internal/codec/tree.go`](../../internal/codec/tree.go) (`TreeMagic`, `EncodeTreeInto`, `OpenTree`) |
+| `HXP1` | `0x31505848` | 4-bit hex/UUID nibble-packed column frame (v1) | LE; header/body CRC32C (`28 B` hdr, `4 B` trailer) | [`internal/codec/hex_pack.go`](../../internal/codec/hex_pack.go) (`HexPackMagic`, `OpenHexPack`) |
+| `LCI1` | `0x3149434c` | Learned-CDF monotone leaf directory (v1) | LE; CRC32C validated (`48 B` hdr, `4 B` trailer) | [`internal/index/learned_cdf.go`](../../internal/index/learned_cdf.go) (`LearnedCDF`, `OpenLCI1`) |
+| `VWF1` | `0x31465756` | Unified columnar wire frame (v1) | LE; CRC32C validated (`32 B` hdr, `4 B` trailer) | [`internal/wire/frame.go`](../../internal/wire/frame.go) (`FrameMagic`, `EncodeFrameInto`) |
 
-In-memory execution format (no serialized on-disk magic): `VSM1` is the
-register-fused superinstruction VM plan in [`query/fused_superop_vm.go`](../../query/fused_superop_vm.go)
-(`CompileFusedProgram`, `FusedProgram`).
+In-memory execution and composition modules (no serialized on-disk magic):
+- `VSM1`: register-fused superinstruction VM plan in [`query/fused_superop_vm.go`](../../query/fused_superop_vm.go) (`CompileFusedProgram`, `FusedProgram`).
+- `internal/compose`: end-to-end storage spine proof over `sim`, `delta`, `ledger`, and `derive` in [`internal/compose/engine.go`](../../internal/compose/engine.go).
+- `internal/exprjit` / `TieredExprExecutor`: native W^X expression JIT and tiered bridge in [`internal/exprjit/ir.go`](../../internal/exprjit/ir.go) and [`query/jit_bridge.go`](../../query/jit_bridge.go).
+- `ComposedStarEngine`: star-schema HTAP pipeline over `pipe`, `VAC1`, and `VSM1` in [`query/composed_olap.go`](../../query/composed_olap.go).
+- WCB radix-partitioned SWAR hash join/agg in [`internal/pipe/radix_hash.go`](../../internal/pipe/radix_hash.go).
 
 Format 0 envelope magics (`SJINL000`, `SJPAGE00`, `SGMIGR00`, `VJOURNAL`,
 `VRED`, `VTXNMRK\x00`, `VTMR`, `VPC2` checkpoint, `VSP1`, `VDBCAT\x00\x01`,
