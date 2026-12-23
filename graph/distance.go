@@ -72,21 +72,19 @@ func (r *DistanceReader) initWorkspace(dir string, mapped bool) error {
 	if !mapped {
 		capacity = min(n, distanceQueuePage)
 	}
-	size := int(8*words + 4*capacity)
-	var b []byte
 	if mapped {
+		size := int(8*words + 4*capacity)
 		data, release, err := vgraph.MapGraphWork(dir, size)
 		if err != nil {
 			return err
 		}
-		b, r.release = data, release
-	} else {
-		// Align the bitmap as uint64 even on 32-bit platforms.
-		slab := make([]uint64, words+(capacity+1)/2)
-		b = unsafe.Slice((*byte)(unsafe.Pointer(&slab[0])), size)
+		r.release = release
+		r.seen = unsafe.Slice((*uint64)(unsafe.Pointer(&data[0])), int(words))
+		r.queue = unsafe.Slice((*NodeID)(unsafe.Pointer(&data[8*words])), int(capacity))[:0]
+		return nil
 	}
-	r.seen = unsafe.Slice((*uint64)(unsafe.Pointer(&b[0])), int(words))
-	r.queue = unsafe.Slice((*NodeID)(unsafe.Pointer(&b[8*words])), int(capacity))[:0]
+	r.seen = make([]uint64, words)
+	r.queue = make([]NodeID, 0, capacity)
 	return nil
 }
 

@@ -123,26 +123,32 @@ func writeShardRows(ctx context.Context, f *os.File, src TraversalSource, ids Ne
 	// through a row. Never publish a truncated adjacency list.
 	fallible, _ := src.(interface{ Err() error })
 	var row []Edge
-	var block [4096]vgraph.CSREdge
+	const blockCap = 4096
+	var enc [blockCap * int(stride)]byte
 	var buf []uint32
 	var emit func([]uint32) error
 	if ids != nil {
-		buf = make([]uint32, len(block))
+		buf = make([]uint32, blockCap)
 		emit = func(batch []uint32) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if len(batch) > len(block) || uint64(len(batch)) > maxEdges-count {
+			if len(batch) > blockCap || uint64(len(batch)) > maxEdges-count {
 				return ErrAnalysisCapacity
 			}
-			for i, v := range batch {
+			off := 0
+			for _, v := range batch {
 				if v >= nodes {
 					return ErrInvalidNodeID
 				}
-				block[i] = vgraph.CSREdge{Target: v, Span: uint32(InvalidSpanID)}
+				d := enc[off : off+16 : off+16]
+				binary.NativeEndian.PutUint32(d[0:4], v)
+				binary.NativeEndian.PutUint32(d[4:8], uint32(InvalidSpanID))
+				clear(d[8:16])
+				off += 16
 			}
 			count += uint64(len(batch))
-			_, err := data.Write(unsafe.Slice((*byte)(unsafe.Pointer(&block[0])), len(batch)*int(stride)))
+			_, err := data.Write(enc[:off])
 			return err
 		}
 	}
@@ -170,18 +176,26 @@ func writeShardRows(ctx context.Context, f *os.File, src TraversalSource, ids Ne
 					return 0, ErrAnalysisCapacity
 				}
 				count += uint64(len(row))
-				for pos := 0; pos < len(row); pos += len(block) {
+				for pos := 0; pos < len(row); pos += blockCap {
 					if err := ctx.Err(); err != nil {
 						return 0, err
 					}
-					chunk := row[pos:][:min(len(block), len(row)-pos)]
-					for i, e := range chunk {
+					chunk := row[pos:][:min(blockCap, len(row)-pos)]
+					off := 0
+					for _, e := range chunk {
 						if uint32(e.Target) >= nodes {
 							return 0, ErrInvalidNodeID
 						}
-						block[i] = toVGraphEdge(e)
+						d := enc[off : off+16 : off+16]
+						binary.NativeEndian.PutUint32(d[0:4], uint32(e.Target))
+						binary.NativeEndian.PutUint32(d[4:8], uint32(e.Span))
+						binary.NativeEndian.PutUint32(d[8:12], uint32(e.FromDay))
+						d[12] = uint8(e.Type)
+						d[13] = e.Confidence
+						binary.NativeEndian.PutUint16(d[14:16], e.Condition)
+						off += 16
 					}
-					if _, err := data.Write(unsafe.Slice((*byte)(unsafe.Pointer(&block[0])), len(chunk)*int(stride))); err != nil {
+					if _, err := data.Write(enc[:off]); err != nil {
 						return 0, err
 					}
 				}

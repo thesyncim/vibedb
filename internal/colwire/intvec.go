@@ -3,7 +3,6 @@ package colwire
 import (
 	"encoding/binary"
 	"math/bits"
-	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 )
@@ -153,9 +152,8 @@ func (s *vecStats) plainSize() int {
 func (e *Encoder) appendPlainVec(dst []byte, vals []int64, s *vecStats) []byte {
 	if s.forDeltaUsable {
 		dst = append(dst, vecFORDelta)
-		uvals := unsafe.Slice((*uint64)(unsafe.Pointer(unsafe.SliceData(vals))), len(vals))
 		var ok bool
-		dst, e.forDeltaScratch, _, ok = FORDeltaEncodeU64Into(dst, uvals, e.forDeltaScratch)
+		dst, e.forDeltaScratch, _, ok = FORDeltaEncodeI64Into(dst, vals, e.forDeltaScratch)
 		if ok {
 			return dst
 		}
@@ -317,8 +315,7 @@ func (d *Decoder) readModeVec(r *reader, mode byte, n int) []int64 {
 		if r.bad {
 			return nil
 		}
-		uout := unsafe.Slice((*uint64)(unsafe.Pointer(unsafe.SliceData(out))), n)
-		if _, ok := FORDeltaDecodeU64Into(uout[:0], raw, n); !ok {
+		if _, d.forDeltaScratch, ok = FORDeltaDecodeI64Into(out, raw, n, d.forDeltaScratch); !ok {
 			r.bad = true
 			return nil
 		}

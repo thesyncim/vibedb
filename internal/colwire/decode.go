@@ -85,15 +85,16 @@ type Decoder struct {
 	// cells Column returns count too.
 	MaxBytes int
 
-	rows  int
-	cols  []View
-	ints  []int64
-	used  int
-	spent int // bytes of MaxBytes used by this batch
-	arena []byte
-	text  []byte
-	kind  []query.Cell
-	dict  []query.Cell
+	rows            int
+	cols            []View
+	ints            []int64
+	used            int
+	spent           int // bytes of MaxBytes used by this batch
+	arena           []byte
+	text            []byte
+	kind            []query.Cell
+	dict            []query.Cell
+	forDeltaScratch []uint64
 }
 
 // View is one decoded column. Values of each kind are dense in row order

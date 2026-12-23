@@ -43,7 +43,7 @@ go test ./internal/unsafeaudit
 <summary>Files that import unsafe</summary>
 
 <!-- unsafe-file-list:start -->
-The root module contains 142 non-test Go files that import `unsafe`:
+The root module contains 138 non-test Go files that import `unsafe`:
 
 ```text
 autosplit/recorder.go
@@ -64,7 +64,6 @@ graph/traversal_stream.go
 graph/workspace.go
 internal/colbert/sealed_v2.go
 internal/colwire/decode.go
-internal/colwire/intvec.go
 internal/distributedtxn/replicated_codec.go
 internal/exchange/registry.go
 internal/gatewayruntime/serve_request_wire.go
@@ -82,7 +81,6 @@ internal/rafttransport/frame.go
 internal/replicatedstate/apply_batch.go
 internal/replicatedstate/codec_overlap.go
 internal/replicatedstate/mutation_canonical.go
-internal/replication/completion.go
 internal/replication/types.go
 internal/sparsevec/sealed_v2.go
 internal/spill/anonymous_linux.go
@@ -113,7 +111,6 @@ internal/storeio/sealed_mmap.go
 internal/storeio/sealed_mmap_windows.go
 internal/storeio/unified_canonical_form.go
 internal/tin/fold_wide.go
-internal/txnclock/history.go
 internal/vgraph/layout.go
 internal/vgraph/mmap_windows.go
 internal/wasmext/pool.go
@@ -166,7 +163,6 @@ sql/driver/tx_spill_trim_darwin.go
 sql/driver/tx_spill_unix.go
 sql/driver/write.go
 sql/parser_read_reuse.go
-sql/print.go
 store/durable/store_file_free_scratch.go
 store/durable/store_file_hole_punch_darwin.go
 store/durable/store_file_index_bound.go
