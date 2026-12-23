@@ -568,3 +568,77 @@ func BenchmarkCascadeCodec64k(b *testing.B) {
 		}
 	})
 }
+
+func TestCascadeBytesNullNestedNoScratchAliasing(t *testing.T) {
+	// Construct a nullable bytes column whose non-null payload triggers nested
+	// CascadeRLE / CascadeDict decoding so sc.spansBuf/sc.rowBuf would collide
+	// without dedicated non-null and depth-indexed scratch buffers.
+	const n = 512
+	vals := make([][]byte, n)
+	valid := make([]bool, n)
+	nullBM := make([]byte, (n+7)/8)
+	palette := [][]byte{
+		[]byte("alpha-tenant-region-east"),
+		[]byte("beta-tenant-region-west"),
+		[]byte("gamma-tenant-region-central"),
+		[]byte("delta-tenant-region-north"),
+	}
+	for i := range n {
+		if i%5 == 0 {
+			valid[i] = false
+			continue
+		}
+		valid[i] = true
+		nullBM[i>>3] |= 1 << (uint(i) & 7)
+		vals[i] = palette[(i/8)%len(palette)]
+	}
+	var sc SotaCascadeScratch
+	enc, _ := EncodeSotaCascadeBytesInto(nil, vals, nullBM, &sc)
+	var v CascadeView
+	if err := OpenCascadeInto(enc, &v); err != nil {
+		t.Fatalf("OpenCascadeInto: %v", err)
+	}
+	if !v.HasNulls() {
+		t.Fatalf("expected HasNulls=true")
+	}
+
+	// Verify exact parity between sc != nil and sc == nil.
+	refData, refSpans, err := v.DecodeBytesInto(nil, nil, nil)
+	if err != nil {
+		t.Fatalf("decode ref: %v", err)
+	}
+	gotData := make([]byte, 0, len(refData))
+	gotSpans := make([]ColumnSpan, 0, n)
+	gotData, gotSpans, err = v.DecodeBytesInto(gotData, gotSpans, &sc)
+	if err != nil {
+		t.Fatalf("decode scratch: %v", err)
+	}
+	if len(gotSpans) != n || len(refSpans) != n {
+		t.Fatalf("span len got=%d ref=%d want=%d", len(gotSpans), len(refSpans), n)
+	}
+	for i := range n {
+		if !valid[i] {
+			if gotSpans[i] != (ColumnSpan{}) {
+				t.Fatalf("row %d expected NULL span, got %+v", i, gotSpans[i])
+			}
+			continue
+		}
+		gs := gotData[gotSpans[i].Start:gotSpans[i].End]
+		rs := refData[refSpans[i].Start:refSpans[i].End]
+		if !bytes.Equal(gs, vals[i]) || !bytes.Equal(gs, rs) {
+			t.Fatalf("row %d mismatch: got=%q ref=%q want=%q", i, gs, rs, vals[i])
+		}
+	}
+
+	// Verify 0.00 allocs/run warm on DecodeBytesInto with nested nulls & scratch.
+	allocs := testing.AllocsPerRun(50, func() {
+		var err error
+		gotData, gotSpans, err = v.DecodeBytesInto(gotData[:0], gotSpans[:0], &sc)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("DecodeBytesInto(hasNulls, nested) warm allocs=%.2f, want 0", allocs)
+	}
+}

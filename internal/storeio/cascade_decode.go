@@ -244,6 +244,10 @@ func decodeCascadeFloatNodeInto(dst []float64, node []byte, rows int, sc *SotaCa
 }
 
 func decodeCascadeBytesNodeInto(data []byte, spans []ColumnSpan, node []byte, rows int, sc *SotaCascadeScratch) ([]byte, []ColumnSpan, error) {
+	return decodeCascadeBytesNodeDepthInto(data, spans, node, rows, sc, 0)
+}
+
+func decodeCascadeBytesNodeDepthInto(data []byte, spans []ColumnSpan, node []byte, rows int, sc *SotaCascadeScratch, depth int) ([]byte, []ColumnSpan, error) {
 	if cap(spans) < rows {
 		spans = make([]ColumnSpan, rows)
 	} else {
@@ -303,16 +307,16 @@ func decodeCascadeBytesNodeInto(data []byte, spans []ColumnSpan, node []byte, ro
 		var rSpans []ColumnSpan
 		var rLens []int64
 		var err error
-		if sc != nil {
-			rData, rSpans, err = decodeCascadeBytesNodeInto(sc.rowBuf[:0], sc.spansBuf[:0], body[4:4+vl], rc, sc)
+		if sc != nil && depth < len(sc.depthRowBuf) {
+			rData, rSpans, err = decodeCascadeBytesNodeDepthInto(sc.depthRowBuf[depth][:0], sc.depthSpanBuf[depth][:0], body[4:4+vl], rc, sc, depth+1)
 			if err != nil {
 				return nil, nil, err
 			}
-			sc.rowBuf, sc.spansBuf = rData, rSpans
-			rLens, err = decodeCascadeIntNodeInto(sc.runLens, body[4+vl:], rc, sc)
-			sc.runLens = rLens
+			sc.depthRowBuf[depth], sc.depthSpanBuf[depth] = rData, rSpans
+			rLens, err = decodeCascadeIntNodeInto(sc.depthLensBuf[depth][:0], body[4+vl:], rc, sc)
+			sc.depthLensBuf[depth] = rLens
 		} else {
-			rData, rSpans, err = decodeCascadeBytesNodeInto(nil, nil, body[4:4+vl], rc, nil)
+			rData, rSpans, err = decodeCascadeBytesNodeDepthInto(nil, nil, body[4:4+vl], rc, nil, depth+1)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -340,16 +344,16 @@ func decodeCascadeBytesNodeInto(data []byte, spans []ColumnSpan, node []byte, ro
 		var dSpans []ColumnSpan
 		var codes []int64
 		var err error
-		if sc != nil {
-			dData, dSpans, err = decodeCascadeBytesNodeInto(sc.rowBuf[:0], sc.spansBuf[:0], body[4:4+dl], dc, sc)
+		if sc != nil && depth < len(sc.depthRowBuf) {
+			dData, dSpans, err = decodeCascadeBytesNodeDepthInto(sc.depthRowBuf[depth][:0], sc.depthSpanBuf[depth][:0], body[4:4+dl], dc, sc, depth+1)
 			if err != nil {
 				return nil, nil, err
 			}
-			sc.rowBuf, sc.spansBuf = dData, dSpans
-			codes, err = decodeCascadeIntNodeInto(sc.dictCodes, body[4+dl:], rows, sc)
-			sc.dictCodes = codes
+			sc.depthRowBuf[depth], sc.depthSpanBuf[depth] = dData, dSpans
+			codes, err = decodeCascadeIntNodeInto(sc.depthLensBuf[depth][:0], body[4+dl:], rows, sc)
+			sc.depthLensBuf[depth] = codes
 		} else {
-			dData, dSpans, err = decodeCascadeBytesNodeInto(nil, nil, body[4:4+dl], dc, nil)
+			dData, dSpans, err = decodeCascadeBytesNodeDepthInto(nil, nil, body[4:4+dl], dc, nil, depth+1)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -456,10 +460,10 @@ func (v *CascadeView) DecodeBytesInto(data []byte, spans []ColumnSpan, sc *SotaC
 	var nnSpans []ColumnSpan
 	var err error
 	if sc != nil {
-		nnData, nnSpans, err = decodeCascadeBytesNodeInto(sc.tmpBuf[:0], sc.spansBuf[:0], v.rootNode, v.nonNullRows, sc)
-		sc.tmpBuf, sc.spansBuf = nnData, nnSpans
+		nnData, nnSpans, err = decodeCascadeBytesNodeDepthInto(sc.nnDataBuf[:0], sc.nnSpansBuf[:0], v.rootNode, v.nonNullRows, sc, 0)
+		sc.nnDataBuf, sc.nnSpansBuf = nnData, nnSpans
 	} else {
-		nnData, nnSpans, err = decodeCascadeBytesNodeInto(nil, nil, v.rootNode, v.nonNullRows, nil)
+		nnData, nnSpans, err = decodeCascadeBytesNodeDepthInto(nil, nil, v.rootNode, v.nonNullRows, nil, 0)
 	}
 	if err != nil {
 		return nil, nil, err
