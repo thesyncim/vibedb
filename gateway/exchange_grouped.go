@@ -3,8 +3,11 @@ package gateway
 import (
 	"context"
 	cryptorand "crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -299,6 +302,10 @@ func consumeReducedPartition(
 		exchangeDecoders.Put(decoder)
 	}()
 	var block colwire.Rows
+	var vztReader VZT1StreamReader
+	var vztView VZT1FrameView
+	var vztCols [][]query.Cell
+	var vztArena []byte
 	var hasAck bool
 	var ackProducer uint16
 	var ackSequence uint32
@@ -311,6 +318,42 @@ func consumeReducedPartition(
 			return nil
 		}
 		hasAck, ackProducer, ackSequence = true, batch.Producer, batch.Sequence
+		if IsVZT1(batch.Data) {
+			lim := VZT1Limits{
+				MaxCols:       uint16(columns),
+				MaxFrameBytes: len(batch.Data),
+			}
+			vztReader.Reset(batch.Data, lim)
+			var keptTotal uint64
+			for {
+				ok, err := vztReader.Next(&vztView)
+				if err != nil {
+					return errors.Join(ErrMergeSchema, err)
+				}
+				if !ok {
+					break
+				}
+				if vztView.ShouldSkipChunk() || vztView.RowCount == 0 {
+					continue
+				}
+				payloadBytes, err := decodeVZT1FrameToRows(&vztView, columns, &block, &vztCols, &vztArena)
+				if err != nil {
+					return errors.Join(ErrMergeSchema, err)
+				}
+				if err := totals.add(profile, uint64(vztView.KeepRows), payloadBytes); err != nil {
+					return err
+				}
+				rows.AppendRange(&block, 0, block.Len())
+				keptTotal += uint64(vztView.KeepRows)
+			}
+			if len(vztReader.Remaining()) != 0 {
+				return errors.Join(ErrMergeSchema, ErrVZT1BadDescriptor)
+			}
+			if batch.Rows != 0 && keptTotal != uint64(batch.Rows) {
+				return errors.Join(ErrMergeSchema, ErrVZT1BadPushdown)
+			}
+			continue
+		}
 		if batch.Rows == 0 {
 			continue
 		}
@@ -323,6 +366,289 @@ func consumeReducedPartition(
 		rows.AppendRange(&block, 0, block.Len())
 		decoder.Detach()
 	}
+}
+
+// decodeVZT1FrameToRows decodes selected rows of a validated VZT1FrameView into
+// dst using reusable column/byte buffers. String/float payloads are copied into
+// owned arena storage so dst remains valid after the wire buffer is recycled.
+func decodeVZT1FrameToRows(
+	view *VZT1FrameView,
+	wantCols int,
+	dst *colwire.Rows,
+	colBufs *[][]query.Cell,
+	arena *[]byte,
+) (uint64, error) {
+	if int(view.ColCount) != wantCols {
+		return 0, ErrVZT1BadDescriptor
+	}
+	keep := int(view.KeepRows)
+	nRows := int(view.RowCount)
+	if len(*colBufs) < wantCols {
+		next := make([][]query.Cell, wantCols)
+		copy(next, *colBufs)
+		*colBufs = next
+	}
+	bufs := (*colBufs)[:wantCols]
+	dst.Reset(0)
+	var payloadBytes uint64
+
+	// Precompute raw byte offsets for variable-length columns only when needed.
+	var varOffs [][]uint32
+	for c := range wantCols {
+		cv := &view.Cols[c]
+		if cv.Encoding == VZT1EncRawBytes && cv.Flags&VZT1ColFlagAllNull == 0 && cv.Flags&VZT1ColFlagEmpty == 0 {
+			if varOffs == nil {
+				varOffs = make([][]uint32, wantCols)
+			}
+			offs := make([]uint32, nRows+1)
+			pos := uint64(0)
+			data := cv.Data
+			for r := range nRows {
+				offs[r] = uint32(pos)
+				if cv.IsNull(uint32(r)) {
+					continue
+				}
+				if pos+4 > uint64(len(data)) {
+					return 0, ErrVZT1Truncated
+				}
+				ln := uint64(binary.LittleEndian.Uint32(data[pos : pos+4]))
+				pos += 4
+				if ln > uint64(len(data))-pos {
+					return 0, ErrVZT1Truncated
+				}
+				pos += ln
+			}
+			offs[nRows] = uint32(pos)
+			if pos != uint64(len(data)) {
+				return 0, ErrVZT1BadDescriptor
+			}
+			varOffs[c] = offs
+		}
+	}
+
+	for c := range wantCols {
+		cv := &view.Cols[c]
+		col := bufs[c]
+		if cap(col) < keep {
+			col = make([]query.Cell, keep)
+		} else {
+			col = col[:keep]
+		}
+		bufs[c] = col
+
+		if cv.Flags&VZT1ColFlagAllNull != 0 {
+			for i := range keep {
+				col[i] = query.NullCell()
+			}
+			dst.SetColumn(c, col)
+			continue
+		}
+		switch cv.Encoding {
+		case VZT1EncRawI64:
+			if uint64(len(cv.Data)) != uint64(nRows)*8 {
+				return 0, ErrVZT1BadDescriptor
+			}
+			out := 0
+			view.ForEachSelected(func(r uint32) {
+				if cv.IsNull(r) {
+					col[out] = query.NullCell()
+				} else {
+					v := int64(binary.LittleEndian.Uint64(cv.Data[r*8 : r*8+8]))
+					col[out] = query.Int64Cell(v)
+					payloadBytes += 8
+				}
+				out++
+			})
+		case VZT1EncRawF64:
+			if uint64(len(cv.Data)) != uint64(nRows)*8 {
+				return 0, ErrVZT1BadDescriptor
+			}
+			out := 0
+			view.ForEachSelected(func(r uint32) {
+				if cv.IsNull(r) {
+					col[out] = query.NullCell()
+				} else {
+					fv := math.Float64frombits(binary.LittleEndian.Uint64(cv.Data[r*8 : r*8+8]))
+					start := len(*arena)
+					*arena = strconv.AppendFloat(*arena, fv, 'g', -1, 64)
+					col[out] = query.FloatSpellingCell(fv, (*arena)[start:])
+					payloadBytes += uint64(len(*arena) - start)
+				}
+				out++
+			})
+		case VZT1EncRawU32:
+			if uint64(len(cv.Data)) != uint64(nRows)*4 {
+				return 0, ErrVZT1BadDescriptor
+			}
+			out := 0
+			view.ForEachSelected(func(r uint32) {
+				if cv.IsNull(r) {
+					col[out] = query.NullCell()
+				} else {
+					v := binary.LittleEndian.Uint32(cv.Data[r*4 : r*4+4])
+					col[out] = query.Int64Cell(int64(v))
+					payloadBytes += 4
+				}
+				out++
+			})
+		case VZT1EncRawBool:
+			need := (uint64(nRows) + 7) >> 3
+			if uint64(len(cv.Data)) != need {
+				return 0, ErrVZT1BadDescriptor
+			}
+			out := 0
+			view.ForEachSelected(func(r uint32) {
+				if cv.IsNull(r) {
+					col[out] = query.NullCell()
+				} else {
+					b := (cv.Data[r>>3]>>(r&7))&1 != 0
+					col[out] = query.BoolCell(b)
+					payloadBytes++
+				}
+				out++
+			})
+		case VZT1EncRawBytes:
+			if cv.Flags&VZT1ColFlagEmpty != 0 {
+				for i := range keep {
+					col[i] = query.NullCell()
+				}
+				dst.SetColumn(c, col)
+				continue
+			}
+			offs := varOffs[c]
+			data := cv.Data
+			out := 0
+			var parseErr error
+			view.ForEachSelected(func(r uint32) {
+				if parseErr != nil {
+					return
+				}
+				if cv.IsNull(r) {
+					col[out] = query.NullCell()
+				} else {
+					off := offs[r]
+					ln := binary.LittleEndian.Uint32(data[off : off+4])
+					raw := data[off+4 : off+4+ln]
+					start := len(*arena)
+					*arena = append(*arena, raw...)
+					owned := (*arena)[start:]
+					cell, err := query.ParseJSONCell(owned)
+					if err != nil {
+						parseErr = err
+						return
+					}
+					col[out] = cell
+					payloadBytes += uint64(len(owned))
+				}
+				out++
+			})
+			if parseErr != nil {
+				return 0, parseErr
+			}
+		default:
+			return 0, ErrVZT1BadDescriptor
+		}
+		dst.SetColumn(c, col)
+	}
+	return payloadBytes, nil
+}
+
+// encodeGroupedRowsVZT1Into encodes JSON/typed grouped rows into a CRC32C-protected
+// VZT1 frame using VZT1StreamWriter. Variable-length columns use length-prefixed
+// canonical JSON bytes; integer-only columns use VZT1EncRawI64 for zero-transcode
+// wire density.
+func encodeGroupedRowsVZT1Into(
+	dst []byte,
+	rows *colwire.Rows,
+	writer *VZT1StreamWriter,
+	opts *VZT1PushdownOpts,
+) ([]byte, uint32, error) {
+	nRows := rows.Len()
+	ncols := rows.Columns()
+	cols := make([]VZT1ColumnInput, ncols)
+	nullBytes := (nRows + 7) >> 3
+	for c := range ncols {
+		src := rows.Column(c)
+		allInt := true
+		for r := range nRows {
+			if src[r].IsNull() {
+				continue
+			}
+			if _, ok := src[r].Int64(); !ok {
+				allInt = false
+				break
+			}
+		}
+		var nullMask []byte
+		hasNull := false
+		if allInt {
+			raw := make([]byte, nRows*8)
+			for r := range nRows {
+				if src[r].IsNull() {
+					if !hasNull {
+						nullMask = make([]byte, nullBytes)
+						hasNull = true
+					}
+					nullMask[r>>3] |= 1 << uint(r&7)
+					continue
+				}
+				v, _ := src[r].Int64()
+				binary.LittleEndian.PutUint64(raw[r*8:], uint64(v))
+			}
+			var cf uint8
+			if hasNull {
+				cf = VZT1ColFlagHasNullMask
+			}
+			cols[c] = VZT1ColumnInput{Encoding: VZT1EncRawI64, Flags: cf, NullMask: nullMask, Data: raw}
+		} else {
+			var raw []byte
+			var scratch [64]byte
+			for r := range nRows {
+				if src[r].IsNull() {
+					if !hasNull {
+						nullMask = make([]byte, nullBytes)
+						hasNull = true
+					}
+					nullMask[r>>3] |= 1 << uint(r&7)
+					continue
+				}
+				jb := src[r].AppendJSON(scratch[:0])
+				raw = binary.LittleEndian.AppendUint32(raw, uint32(len(jb)))
+				raw = append(raw, jb...)
+			}
+			var cf uint8
+			if hasNull {
+				cf = VZT1ColFlagHasNullMask
+			}
+			cols[c] = VZT1ColumnInput{Encoding: VZT1EncRawBytes, Flags: cf, NullMask: nullMask, Data: raw}
+		}
+	}
+	spec := VZT1ChunkSpec{
+		Cols:     cols,
+		RowCount: uint32(nRows),
+		Flags:    VZT1FlagFinalChunk,
+	}
+	if opts != nil {
+		spec.SelMask = opts.SelMask
+		spec.Bloom = opts.Bloom
+		spec.BloomK = opts.BloomK
+		spec.BloomBlocks = opts.BloomBlocks
+		spec.BWV1 = opts.BWV1
+		if !opts.Final {
+			spec.Flags &^= VZT1FlagFinalChunk
+		}
+	}
+	out, err := writer.WriteChunkInto(dst, &spec)
+	if err != nil {
+		return dst, 0, err
+	}
+	kept := uint32(nRows)
+	if spec.SelMask != nil {
+		if pop, ok := vzt1PopcountAndCheckMask(spec.SelMask, uint32(nRows)); ok {
+			kept = pop
+		}
+	}
+	return out, kept, nil
 }
 
 func runExchangePartitions(
