@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/bits"
 	"slices"
 	"sync"
 
@@ -78,12 +79,14 @@ func (c *Table) rangeRawCurrentFrom(
 		c.snapshotFullScanCalls.Add(1)
 	}
 
-	var captured primaryCurrentScanOverlayCapture
-	view, pin, rooted, err := c.capturePrimaryCurrentScan(&captured)
+	var captured *primaryCurrentScanOverlayCapture
+	view, pin, rooted, captured, err := c.capturePrimaryCurrentScan(captured)
 	if err != nil {
+		releasePrimaryCurrentScanOverlayCapture(captured)
 		return scratch, err
 	}
 	if !rooted && (!c.deferredCanonicalLane() || c.primaryRouter.Load() == nil) {
+		releasePrimaryCurrentScanOverlayCapture(captured)
 		// Without a deferred canonical lane and router, Snapshot does not
 		// materialize and needs no group cut; keep its leased scan.
 		snapshot, snapshotErr := c.Snapshot()
@@ -106,37 +109,101 @@ func (c *Table) rangeRawCurrentFrom(
 		// physical checkpoint. That escalation surfaces the inner fence's
 		// ErrCheckpointGroupPressure, and only the common group owner may
 		// checkpoint the member set before the one retry.
-		view, pin, err = c.capturePrimaryCurrentScanMaterialized(&captured)
+		view, pin, captured, err = c.capturePrimaryCurrentScanMaterialized(captured)
 		if errors.Is(err, ErrCheckpointGroupPressure) {
 			if group := c.checkpointGroup.Load(); group != nil {
 				if checkpointErr := group.Checkpoint(); checkpointErr != nil {
+					releasePrimaryCurrentScanOverlayCapture(captured)
 					return scratch, errors.Join(err, checkpointErr)
 				}
-				view, pin, err = c.capturePrimaryCurrentScanMaterialized(&captured)
+				view, pin, captured, err = c.capturePrimaryCurrentScanMaterialized(captured)
 			}
 		}
 		if err != nil {
+			releasePrimaryCurrentScanOverlayCapture(captured)
 			return scratch, err
 		}
 	}
+	defer releasePrimaryCurrentScanOverlayCapture(captured)
 	defer pin.release()
-	return c.rangeRawCurrentAt(view, &captured, lower, scratch, fn)
+	return c.rangeRawCurrentAt(view, captured, lower, scratch, fn)
 }
 
 // primaryCurrentScanOverlayCapture mirrors the overlay's fixed open-addressed
 // bucket directory. Each packed word is bucket<<32|head; head zero is empty.
-// Copying all 2,048 words under the short structural fence is bounded and
-// avoids a map, allocation, or long writer exclusion during callbacks.
+// Clean scans leave captured nil (zero pool access, zero 16 KiB zero, zero
+// 2,048-slot atomic sweep); dirty scans pool the directory and track written
+// slots via a 256 B bitmask.
 type primaryCurrentScanOverlayCapture struct {
-	bucket [primaryUnifiedOverlayBucketTable]uint64
+	bucket    [primaryUnifiedOverlayBucketTable]uint64
+	dirtyMask [primaryUnifiedOverlayBucketTable / 64]uint64
+	dirty     bool
+}
+
+var primaryCurrentScanCapturePool = sync.Pool{
+	New: func() any { return new(primaryCurrentScanOverlayCapture) },
+}
+
+func acquirePrimaryCurrentScanOverlayCapture() *primaryCurrentScanOverlayCapture {
+	return primaryCurrentScanCapturePool.Get().(*primaryCurrentScanOverlayCapture)
+}
+
+func releasePrimaryCurrentScanOverlayCapture(d *primaryCurrentScanOverlayCapture) {
+	if d == nil {
+		return
+	}
+	d.clearDirty()
+	primaryCurrentScanCapturePool.Put(d)
+}
+
+func capturePrimaryCurrentScanOverlay(
+	d *primaryCurrentScanOverlayCapture,
+	overlay *primaryUnifiedOverlay,
+	baseGeneration, generation uint64,
+) (*primaryCurrentScanOverlayCapture, error) {
+	if overlay == nil || generation <= baseGeneration ||
+		!overlay.directoryReady.Load() || overlay.bucketCount.Load() == 0 {
+		if d != nil {
+			d.clearDirty()
+		}
+		return d, nil
+	}
+	if d == nil {
+		d = acquirePrimaryCurrentScanOverlayCapture()
+	}
+	if err := d.capture(overlay, baseGeneration, generation); err != nil {
+		return d, err
+	}
+	return d, nil
+}
+
+func (d *primaryCurrentScanOverlayCapture) clearDirty() {
+	if !d.dirty {
+		return
+	}
+	for w := range d.dirtyMask {
+		mask := d.dirtyMask[w]
+		if mask == 0 {
+			continue
+		}
+		base := w << 6
+		for mask != 0 {
+			bit := bits.TrailingZeros64(mask)
+			d.bucket[base+bit] = 0
+			mask &= mask - 1
+		}
+		d.dirtyMask[w] = 0
+	}
+	d.dirty = false
 }
 
 func (d *primaryCurrentScanOverlayCapture) capture(
 	overlay *primaryUnifiedOverlay,
 	baseGeneration, generation uint64,
 ) error {
-	*d = primaryCurrentScanOverlayCapture{}
-	if overlay == nil || generation <= baseGeneration || !overlay.directoryReady.Load() {
+	d.clearDirty()
+	if overlay == nil || generation <= baseGeneration ||
+		!overlay.directoryReady.Load() || overlay.bucketCount.Load() == 0 {
 		return nil
 	}
 	for index := range overlay.buckets {
@@ -156,6 +223,8 @@ func (d *primaryCurrentScanOverlayCapture) capture(
 			return storeio.ErrCommonPrimaryLeafCorrupt
 		}
 		d.bucket[index] = uint64(record.bucket)<<32 | uint64(head)
+		d.dirtyMask[index>>6] |= uint64(1) << uint(index&63)
+		d.dirty = true
 	}
 	return nil
 }
@@ -163,6 +232,9 @@ func (d *primaryCurrentScanOverlayCapture) capture(
 func (d *primaryCurrentScanOverlayCapture) head(
 	bucket storeio.BucketID,
 ) uint32 {
+	if d == nil || !d.dirty {
+		return 0
+	}
 	mask := uint32(primaryUnifiedOverlayBucketTable - 1)
 	slot := primaryUnifiedOverlayBucketHash(bucket) & mask
 	for range primaryUnifiedOverlayBucketTable {
@@ -195,19 +267,22 @@ func (p *primaryCurrentScanPin) release() {
 
 func (c *Table) capturePrimaryCurrentScan(
 	captured *primaryCurrentScanOverlayCapture,
-) (fileLogicalView, primaryCurrentScanPin, bool, error) {
+) (fileLogicalView, primaryCurrentScanPin, bool, *primaryCurrentScanOverlayCapture, error) {
 	if !c.rcuEpochs.Diverted() && !c.primaryPendingParentsNonEmpty.Load() {
 		if view, epoch, ok := c.enterReadEpoch(); ok {
 			if !c.rcuEpochs.Diverted() && !c.primaryPendingParentsNonEmpty.Load() &&
 				view.state.root.PrimaryRoot != (storeio.PageRef{}) {
-				if err := captured.capture(
+				var err error
+				captured, err = capturePrimaryCurrentScanOverlay(
+					captured,
 					c.primaryUnifiedOverlay,
 					view.state.root.PrimaryRoot.Generation,
 					view.generation,
-				); err == nil {
+				)
+				if err == nil {
 					return view, primaryCurrentScanPin{
 						epoch: epoch, direct: true,
-					}, true, nil
+					}, true, captured, nil
 				}
 			}
 			epoch.Exit()
@@ -216,10 +291,10 @@ func (c *Table) capturePrimaryCurrentScan(
 	c.writer.RLock()
 	defer c.writer.RUnlock()
 	if c.closed {
-		return fileLogicalView{}, primaryCurrentScanPin{}, false, ErrClosed
+		return fileLogicalView{}, primaryCurrentScanPin{}, false, captured, ErrClosed
 	}
 	if len(c.primaryPendingParents) != 0 {
-		return fileLogicalView{}, primaryCurrentScanPin{}, false, nil
+		return fileLogicalView{}, primaryCurrentScanPin{}, false, captured, nil
 	}
 	return c.capturePrimaryCurrentScanWriterHeld(captured)
 }
@@ -230,28 +305,28 @@ func (c *Table) capturePrimaryCurrentScan(
 // so no publication can interleave between the fold and the captured cut.
 func (c *Table) capturePrimaryCurrentScanMaterialized(
 	captured *primaryCurrentScanOverlayCapture,
-) (fileLogicalView, primaryCurrentScanPin, error) {
+) (fileLogicalView, primaryCurrentScanPin, *primaryCurrentScanOverlayCapture, error) {
 	if concurrentPrimaryExclusiveWaitHook != nil {
 		concurrentPrimaryExclusiveWaitHook("current-scan")
 	}
 	c.writer.Lock()
 	defer c.writer.Unlock()
 	if c.closed {
-		return fileLogicalView{}, primaryCurrentScanPin{}, ErrClosed
+		return fileLogicalView{}, primaryCurrentScanPin{}, captured, ErrClosed
 	}
 	if len(c.primaryPendingParents) != 0 ||
 		c.primaryUnifiedOverlay.hasPending() {
 		if err := c.materializePrimaryParentsLocked(
 			primaryMaterializationSnapshot,
 		); err != nil {
-			return fileLogicalView{}, primaryCurrentScanPin{}, err
+			return fileLogicalView{}, primaryCurrentScanPin{}, captured, err
 		}
 	}
 	if len(c.primaryPendingParents) != 0 {
-		return fileLogicalView{}, primaryCurrentScanPin{}, storeio.ErrGenerationOrder
+		return fileLogicalView{}, primaryCurrentScanPin{}, captured, storeio.ErrGenerationOrder
 	}
-	view, pin, _, err := c.capturePrimaryCurrentScanWriterHeld(captured)
-	return view, pin, err
+	view, pin, _, nextCaptured, err := c.capturePrimaryCurrentScanWriterHeld(captured)
+	return view, pin, nextCaptured, err
 }
 
 // capturePrimaryCurrentScanWriterHeld pins the current rooted generation and
@@ -259,54 +334,60 @@ func (c *Table) capturePrimaryCurrentScanMaterialized(
 // and has proved the lane has no pending parents.
 func (c *Table) capturePrimaryCurrentScanWriterHeld(
 	captured *primaryCurrentScanOverlayCapture,
-) (fileLogicalView, primaryCurrentScanPin, bool, error) {
+) (fileLogicalView, primaryCurrentScanPin, bool, *primaryCurrentScanOverlayCapture, error) {
 	if view, epoch, ok := c.enterReadEpoch(); ok {
 		state := view.state
 		if state.root.PrimaryRoot == (storeio.PageRef{}) {
 			epoch.Exit()
-			return fileLogicalView{}, primaryCurrentScanPin{}, false,
+			return fileLogicalView{}, primaryCurrentScanPin{}, false, captured,
 				storeio.ErrSegmentedTabletRouterCorrupt
 		}
-		if err := captured.capture(
+		var err error
+		captured, err = capturePrimaryCurrentScanOverlay(
+			captured,
 			c.primaryUnifiedOverlay,
 			state.root.PrimaryRoot.Generation,
 			view.generation,
-		); err != nil {
+		)
+		if err != nil {
 			epoch.Exit()
-			return fileLogicalView{}, primaryCurrentScanPin{}, false, err
+			return fileLogicalView{}, primaryCurrentScanPin{}, false, captured, err
 		}
 		return view, primaryCurrentScanPin{
 			epoch: epoch, direct: true,
-		}, true, nil
+		}, true, captured, nil
 	}
 
 	c.snapshotGate.RLock()
 	view, stateErr := c.visibleLogicalView()
 	if stateErr != nil {
 		c.snapshotGate.RUnlock()
-		return fileLogicalView{}, primaryCurrentScanPin{}, false, stateErr
+		return fileLogicalView{}, primaryCurrentScanPin{}, false, captured, stateErr
 	}
 	lease, leaseErr := c.leases.Acquire(view.retentionGeneration())
 	c.snapshotGate.RUnlock()
 	if leaseErr != nil {
-		return fileLogicalView{}, primaryCurrentScanPin{}, false,
+		return fileLogicalView{}, primaryCurrentScanPin{}, false, captured,
 			publicReaderLeaseError(leaseErr)
 	}
 	state := view.state
 	if state.root.PrimaryRoot == (storeio.PageRef{}) {
 		lease.Release()
-		return fileLogicalView{}, primaryCurrentScanPin{}, false,
+		return fileLogicalView{}, primaryCurrentScanPin{}, false, captured,
 			storeio.ErrSegmentedTabletRouterCorrupt
 	}
-	if err := captured.capture(
+	var err error
+	captured, err = capturePrimaryCurrentScanOverlay(
+		captured,
 		c.primaryUnifiedOverlay,
 		state.root.PrimaryRoot.Generation,
 		view.generation,
-	); err != nil {
+	)
+	if err != nil {
 		lease.Release()
-		return fileLogicalView{}, primaryCurrentScanPin{}, false, err
+		return fileLogicalView{}, primaryCurrentScanPin{}, false, captured, err
 	}
-	return view, primaryCurrentScanPin{lease: lease}, true, nil
+	return view, primaryCurrentScanPin{lease: lease}, true, captured, nil
 }
 
 type compactPrimaryScanBundle struct {
