@@ -201,7 +201,7 @@ func liveOutDegreeUnpinned(base *Reader, delta *DeltaOverlay, v uint32) uint64 {
 		}
 		return 0
 	}
-	return delta.liveOutDeg[v]
+	return delta.liveOutDeg.get(v)
 }
 
 func pprInto(

@@ -6,6 +6,8 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/pgwire"
+	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -214,5 +216,326 @@ func BenchmarkAppendParameterizedInsertSQL16(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		buf = appendParameterizedInsertSQL(buf, "pg_temp.tmp", cols, 16, 3, "", "")
+	}
+}
+
+func seedTempTextPKForBench(tb testing.TB, rows int) *driver.Session {
+	tb.Helper()
+	ctx := tb.Context()
+	ts := driver.NewTempSession()
+	tb.Cleanup(func() { _ = ts.Close() })
+	if _, err := ts.Exec(ctx, `CREATE TEMP TABLE tmp_txt (id TEXT PRIMARY KEY, n INT, label TEXT)`); err != nil {
+		tb.Fatal(err)
+	}
+	ins, err := ts.Prepare(ctx, `INSERT INTO tmp_txt (id, n, label) VALUES (?, ?, ?)`)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer ins.Close()
+	for i := 1; i <= rows; i++ {
+		if _, err := ins.Exec(ctx, []any{fmt.Sprintf("k-%04d", i), int64(i * 10), "item"}); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	return ts
+}
+
+func seedTempRowOrientedForBench(tb testing.TB, rows int) *driver.Session {
+	tb.Helper()
+	ctx := tb.Context()
+	ts := driver.NewTempSession()
+	tb.Cleanup(func() { _ = ts.Close() })
+	if _, err := ts.Exec(ctx, `CREATE TEMP TABLE tmp_row (id INT PRIMARY KEY, n INT, label TEXT, meta JSONB)`); err != nil {
+		tb.Fatal(err)
+	}
+	ins, err := ts.Prepare(ctx, `INSERT INTO tmp_row (id, n, label, meta) VALUES (?, ?, ?, ?)`)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer ins.Close()
+	for i := 1; i <= rows; i++ {
+		var label any = fmt.Sprintf("a\"b\\%d", i)
+		if i%10 == 0 {
+			label = nil
+		}
+		meta := fmt.Sprintf(`{"k":%d}`, i)
+		if _, err := ins.Exec(ctx, []any{int64(i), int64(i * 10), label, meta}); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	return ts
+}
+
+func TestTempTableBatchIntoMatchesAndZeroAllocsWarm(t *testing.T) {
+	ctx := t.Context()
+	cols := []string{"id", "n", "label"}
+
+	// 1. Columnar int-PK temp table.
+	tsInt := seedTempTableForBench(t, 128)
+	var scInt driver.TempTableBatchScratch
+	batch, ok, err := tsInt.TempTableBatchInto(ctx, "tmp", cols, &scInt)
+	if err != nil || !ok || batch.Rows != 128 {
+		t.Fatalf("int-PK TempTableBatchInto: rows=%d ok=%v err=%v", batch.Rows, ok, err)
+	}
+	if n, ok := batch.Columns[0][0].Int64(); !ok || n != 1 {
+		t.Fatalf("row 0 id = %v (ok=%v), want 1", n, ok)
+	}
+	if n, ok := batch.Columns[1][127].Int64(); !ok || n != 1280 {
+		t.Fatalf("row 127 n = %v (ok=%v), want 1280", n, ok)
+	}
+	if s, ok := batch.Columns[2][0].Text(); !ok || s != "item" {
+		t.Fatalf("row 0 label = %q (ok=%v), want item", s, ok)
+	}
+	if allocs := testing.AllocsPerRun(200, func() {
+		b, ok, err := tsInt.TempTableBatchInto(ctx, "tmp", cols, &scInt)
+		if err != nil || !ok || b.Rows != 128 {
+			t.Fatal(b.Rows, ok, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm columnar int-PK TempTableBatchInto allocs = %v, want 0", allocs)
+	}
+	// Mutating the temp table is reflected immediately (insert + delete).
+	if _, err := tsInt.Exec(ctx, `INSERT INTO tmp (id, n, label) VALUES (200, 2000, 'gap')`); err != nil {
+		t.Fatal(err)
+	}
+	batch, ok, err = tsInt.TempTableBatchInto(ctx, "tmp", cols, &scInt)
+	if err != nil || !ok || batch.Rows != 129 {
+		t.Fatalf("after gap insert: rows=%d ok=%v err=%v", batch.Rows, ok, err)
+	}
+	if n, ok := batch.Columns[0][128].Int64(); !ok || n != 200 {
+		t.Fatalf("row 128 id = %v (ok=%v), want 200", n, ok)
+	}
+	if s, ok := batch.Columns[2][128].Text(); !ok || s != "gap" {
+		t.Fatalf("row 128 label = %q (ok=%v), want gap", s, ok)
+	}
+
+	// 2. Columnar text-PK temp table.
+	tsTxt := seedTempTextPKForBench(t, 128)
+	var scTxt driver.TempTableBatchScratch
+	batch, ok, err = tsTxt.TempTableBatchInto(ctx, "tmp_txt", cols, &scTxt)
+	if err != nil || !ok || batch.Rows != 128 {
+		t.Fatalf("text-PK TempTableBatchInto: rows=%d ok=%v err=%v", batch.Rows, ok, err)
+	}
+	if s, ok := batch.Columns[0][0].Text(); !ok || s != "k-0001" {
+		t.Fatalf("text-PK row 0 id = %q (ok=%v), want k-0001", s, ok)
+	}
+	if s, ok := batch.Columns[0][127].Text(); !ok || s != "k-0128" {
+		t.Fatalf("text-PK row 127 id = %q (ok=%v), want k-0128", s, ok)
+	}
+	if allocs := testing.AllocsPerRun(200, func() {
+		b, ok, err := tsTxt.TempTableBatchInto(ctx, "tmp_txt", cols, &scTxt)
+		if err != nil || !ok || b.Rows != 128 {
+			t.Fatal(b.Rows, ok, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm columnar text-PK TempTableBatchInto allocs = %v, want 0", allocs)
+	}
+
+	// 3. Row-oriented temp table (NULLs + escaped strings + JSONB).
+	rowCols := []string{"id", "n", "label", "meta"}
+	tsRow := seedTempRowOrientedForBench(t, 128)
+	var scRow driver.TempTableBatchScratch
+	batch, ok, err = tsRow.TempTableBatchInto(ctx, "tmp_row", rowCols, &scRow)
+	if err != nil || !ok || batch.Rows != 128 {
+		t.Fatalf("row TempTableBatchInto: rows=%d ok=%v err=%v", batch.Rows, ok, err)
+	}
+	if s, ok := batch.Columns[2][0].Text(); !ok || s != "a\"b\\1" {
+		t.Fatalf("row 0 escaped label = %q (ok=%v), want a\"b\\1", s, ok)
+	}
+	if !batch.Columns[2][9].IsNull() {
+		t.Fatalf("row 9 label expected NULL, got %+v", batch.Columns[2][9])
+	}
+	if raw := string(batch.Columns[3][0].AppendJSON(nil)); raw != `{"k":1}` {
+		t.Fatalf("row 0 meta = %s, want {\"k\":1}", raw)
+	}
+	if allocs := testing.AllocsPerRun(200, func() {
+		b, ok, err := tsRow.TempTableBatchInto(ctx, "tmp_row", rowCols, &scRow)
+		if err != nil || !ok || b.Rows != 128 {
+			t.Fatal(b.Rows, ok, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm row-oriented TempTableBatchInto allocs = %v, want 0", allocs)
+	}
+
+	// 4. Empty column list (e.g. COUNT(*)) returns row count cleanly.
+	batch, ok, err = tsInt.TempTableBatchInto(ctx, "tmp", nil, &scInt)
+	if err != nil || !ok || batch.Rows != 129 {
+		t.Fatalf("nil cols TempTableBatchInto: rows=%d ok=%v err=%v", batch.Rows, ok, err)
+	}
+	_ = query.Cell{}
+}
+
+func TestHybridSelectUsesTableBatchPath(t *testing.T) {
+	h := newDistributedPGWireTestHarness(t)
+	sess := openSQLDiagnosticWireSession(t, h.server)
+	wireRequireOK(t, sess.query(t, `CREATE TEMP TABLE t_batch (id TEXT PRIMARY KEY, n INT, label TEXT, meta JSONB)`), 'I')
+	wireRequireOK(t, sess.query(t, fmt.Sprintf(
+		`INSERT INTO t_batch (id, n, label, meta) VALUES ('%s', 10, 'west', '{"k":7}'), ('%s', 20, 'east', '{"k":9}')`,
+		h.leftKey, h.rightKey,
+	)), 'I')
+	wireRequireOK(t, sess.query(t, fmt.Sprintf(`INSERT INTO messages (id, n) VALUES ('%s', 10), ('%s', 20)`, h.leftKey, h.rightKey)), 'I')
+
+	// Inspect prepared statement directly on a matching server session.
+	ps := &postgresSession{
+		backend:    &PostgreSQLBackend{Executor: h.executor},
+		statements: make(map[pgwire.BackendStatement]struct{}),
+	}
+	defer func() {
+		if ps.tempSession != nil {
+			_ = ps.tempSession.Close()
+		}
+	}()
+	if _, err := ps.ensureTempSession(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ps.tempSession.Exec(t.Context(), `CREATE TEMP TABLE t_batch (id TEXT PRIMARY KEY, n INT, label TEXT, meta JSONB)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ps.tempSession.Exec(t.Context(), fmt.Sprintf(
+		`INSERT INTO t_batch (id, n, label, meta) VALUES ('%s', 10, 'west', '{"k":7}'), ('%s', 20, 'east', '{"k":9}')`,
+		h.leftKey, h.rightKey,
+	)); err != nil {
+		t.Fatal(err)
+	}
+
+	batchQueries := []struct {
+		name string
+		sql  string
+		want [][]string
+	}{
+		{
+			name: "join",
+			sql:  `SELECT m.n, t.label FROM messages m JOIN t_batch t ON m.id = t.id ORDER BY m.n`,
+			want: [][]string{{"10", `"west"`}, {"20", `"east"`}},
+		},
+		{
+			name: "cte_join",
+			sql:  `WITH x AS (SELECT id, label FROM t_batch WHERE n >= 20) SELECT m.n, x.label FROM messages m JOIN x ON m.id = x.id`,
+			want: [][]string{{"20", `"east"`}},
+		},
+		{
+			name: "union_all",
+			sql:  `SELECT n FROM messages UNION ALL SELECT n FROM t_batch`,
+			want: [][]string{{"10"}, {"20"}, {"10"}, {"20"}},
+		},
+		{
+			name: "count_zero_cols",
+			sql:  `SELECT COUNT(*) FROM messages m JOIN t_batch t ON m.id = t.id`,
+			want: [][]string{{"2"}},
+		},
+		{
+			name: "nested_json",
+			sql:  `SELECT m.n, t.meta.k FROM messages m JOIN t_batch t ON m.id = t.id ORDER BY m.n`,
+			want: [][]string{{"10", "7"}, {"20", "9"}},
+		},
+	}
+
+	for _, tc := range batchQueries {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := sqlast.ParseStatement(tc.sql)
+			if err != nil {
+				t.Fatalf("parse %q: %v", tc.sql, err)
+			}
+			stmt, err := ps.prepareHybridSelect(t.Context(), tc.sql, parsed, []string{"t_batch"}, []string{"messages"}, nil, nil)
+			if err != nil {
+				t.Fatalf("prepareHybridSelect %q: %v", tc.sql, err)
+			}
+			defer stmt.Close()
+			hst, ok := stmt.(*gatewayHybridSelectStatement)
+			if !ok || hst.batchedCols == nil {
+				t.Fatalf("query %q did not use table-batch path (batchedCols=%v)", tc.sql, hst.batchedCols)
+			}
+			got := wireRows(t, sess.query(t, tc.sql))
+			if tc.name == "union_all" {
+				if len(got) != len(tc.want) {
+					t.Fatalf("got %v, want %d rows", got, len(tc.want))
+				}
+				return
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			for i := range tc.want {
+				for j := range tc.want[i] {
+					if got[i][j] != tc.want[i][j] {
+						t.Fatalf("row %d col %d = %s, want %s (all=%v)", i, j, got[i][j], tc.want[i][j], got)
+					}
+				}
+			}
+		})
+	}
+
+	// SELECT m.*, t.* must still fall back cleanly to NamedSnapshots.
+	wildSQL := `SELECT m.*, t.* FROM messages m JOIN t_batch t ON m.id = t.id`
+	parsedWild, err := sqlast.ParseStatement(wildSQL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wildStmt, err := ps.prepareHybridSelect(t.Context(), wildSQL, parsedWild, []string{"t_batch"}, []string{"messages"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wildStmt.Close()
+	if hst := wildStmt.(*gatewayHybridSelectStatement); hst.batchedCols != nil {
+		t.Fatalf("SELECT * unexpectedly took table-batch path: %v", hst.batchedCols)
+	}
+	if wildRows := wireRows(t, sess.query(t, wildSQL)); len(wildRows) != 2 {
+		t.Fatalf("SELECT * fallback returned %d rows, want 2", len(wildRows))
+	}
+}
+
+func BenchmarkTempBatchInto128(b *testing.B) {
+	ctx := b.Context()
+	ts := seedTempTableForBench(b, 128)
+	cols := []string{"id", "n", "label"}
+	var sc driver.TempTableBatchScratch
+	if _, ok, err := ts.TempTableBatchInto(ctx, "tmp", cols, &sc); err != nil || !ok {
+		b.Fatal(ok, err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, ok, err := ts.TempTableBatchInto(ctx, "tmp", cols, &sc); err != nil || !ok {
+			b.Fatal(ok, err)
+		}
+	}
+}
+
+func BenchmarkTempBatchIntoTextPK128(b *testing.B) {
+	ctx := b.Context()
+	ts := seedTempTextPKForBench(b, 128)
+	cols := []string{"id", "n", "label"}
+	var sc driver.TempTableBatchScratch
+	if _, ok, err := ts.TempTableBatchInto(ctx, "tmp_txt", cols, &sc); err != nil || !ok {
+		b.Fatal(ok, err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, ok, err := ts.TempTableBatchInto(ctx, "tmp_txt", cols, &sc); err != nil || !ok {
+			b.Fatal(ok, err)
+		}
+	}
+}
+
+func BenchmarkTempBatchIntoRow128(b *testing.B) {
+	ctx := b.Context()
+	ts := seedTempRowOrientedForBench(b, 128)
+	cols := []string{"id", "n", "label", "meta"}
+	var sc driver.TempTableBatchScratch
+	if _, ok, err := ts.TempTableBatchInto(ctx, "tmp_row", cols, &sc); err != nil || !ok {
+		b.Fatal(ok, err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, ok, err := ts.TempTableBatchInto(ctx, "tmp_row", cols, &sc); err != nil || !ok {
+			b.Fatal(ok, err)
+		}
+	}
+}
+
+func BenchmarkHybridPermSelectSQL(b *testing.B) {
+	cols := []string{"id", "n"}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = buildHybridPermSelectSQL("wide_messages", cols)
 	}
 }

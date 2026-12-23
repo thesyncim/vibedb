@@ -210,6 +210,7 @@ type rangeCooldownState struct {
 type projectedNode struct {
 	id           distribution.EndpointID
 	domain       string
+	domainID     uint32
 	healthy      bool
 	draining     bool
 	diskUsed     uint64
@@ -291,6 +292,7 @@ type Planner struct {
 	nodes        []projectedNode
 	candidates   []plannerCandidate
 	movedRange   []bool
+	domainNames  []string
 	rangeHistory map[uint64]rangeCooldownState
 	nodeCooldown map[distribution.EndpointID]uint64
 }
@@ -421,14 +423,29 @@ func (p *Planner) PlanInto(
 
 	minEligiblePressure := uint64(math.MaxUint64)
 	hasEligibleTarget := false
+	p.domainNames = p.domainNames[:0]
 	for i := range state.Nodes {
 		src := &state.Nodes[i]
 		if src.ID == "" {
 			return out, stats, ErrInvalidPlannerConfig
 		}
+		var domainID uint32
+		if src.FailureDomain != "" {
+			for j, existing := range p.domainNames {
+				if existing == src.FailureDomain {
+					domainID = uint32(j + 1)
+					break
+				}
+			}
+			if domainID == 0 {
+				p.domainNames = append(p.domainNames, src.FailureDomain)
+				domainID = uint32(len(p.domainNames))
+			}
+		}
 		pn := projectedNode{
 			id:         src.ID,
 			domain:     src.FailureDomain,
+			domainID:   domainID,
 			healthy:    src.Healthy,
 			draining:   src.Draining,
 			diskUsed:   src.DiskUsedBytes,
@@ -473,7 +490,11 @@ func (p *Planner) PlanInto(
 			continue
 		}
 		stats.ConsideredRanges++
-		hist, hasHist := p.rangeHistory[r.ID]
+		var hist rangeCooldownState
+		var hasHist bool
+		if len(p.rangeHistory) > 0 {
+			hist, hasHist = p.rangeHistory[r.ID]
+		}
 		if hasHist && state.Tick < hist.backoffUntil {
 			stats.SkippedCooldown++
 			continue
@@ -514,7 +535,7 @@ func (p *Planner) PlanInto(
 					stats.SkippedCooldown++
 					continue
 				}
-				if p.policy.NodeCooldownTicks > 0 {
+				if p.policy.NodeCooldownTicks > 0 && len(p.nodeCooldown) > 0 {
 					if lastNodeTick, ok := p.nodeCooldown[src.id]; ok &&
 						state.Tick < lastNodeTick+p.policy.NodeCooldownTicks {
 						stats.SkippedCooldown++
@@ -565,7 +586,11 @@ func (p *Planner) PlanInto(
 			continue
 		}
 		r := &state.Ranges[cand.rangeIdx]
-		hist, hasHist := p.rangeHistory[r.ID]
+		var hist rangeCooldownState
+		var hasHist bool
+		if len(p.rangeHistory) > 0 {
+			hist, hasHist = p.rangeHistory[r.ID]
+		}
 		srcBefore := src.pressurePPM
 		srcAfter := projectedNodePressureAfterRemove(src, r)
 
@@ -654,7 +679,7 @@ func (p *Planner) selectTargetLocked(
 	srcNode := &p.nodes[srcIdx]
 	domainsBefore := 0
 	if p.policy.EnforceFailureDomains {
-		domainsBefore = countDistinctDomains(r.Replicas, -1, "", p.nodes)
+		domainsBefore = countDistinctDomains(r.Replicas, -1, 0, p.nodes)
 	}
 
 	for dstIdx := range p.nodes {
@@ -669,14 +694,14 @@ func (p *Planner) selectTargetLocked(
 			continue
 		}
 		// Failure-domain preservation / improvement constraint.
-		if p.policy.EnforceFailureDomains && dst.domain != "" {
-			if remainingReplicasShareDomain(r.Replicas, srcIdx, dst.domain, p.nodes) {
+		if p.policy.EnforceFailureDomains && dst.domainID != 0 {
+			if remainingReplicasShareDomain(r.Replicas, srcIdx, dst.domainID, p.nodes) {
 				if skip == skipCapacity {
 					skip = skipDomain
 				}
 				continue
 			}
-			domainsAfter := countDistinctDomains(r.Replicas, srcIdx, dst.domain, p.nodes)
+			domainsAfter := countDistinctDomains(r.Replicas, srcIdx, dst.domainID, p.nodes)
 			if reason == MoveReasonFailureDomainRepair && domainsAfter <= domainsBefore {
 				if skip == skipCapacity {
 					skip = skipDomain
@@ -840,12 +865,12 @@ func rangeHasNode(replicas []int, nodeIdx int) bool {
 }
 
 func replicaSharesDomain(replicas []int, pos int, nodes []projectedNode) bool {
-	domain := nodes[replicas[pos]].domain
-	if domain == "" {
+	domainID := nodes[replicas[pos]].domainID
+	if domainID == 0 {
 		return false
 	}
 	for i, rep := range replicas {
-		if i != pos && nodes[rep].domain == domain {
+		if i != pos && nodes[rep].domainID == domainID {
 			return true
 		}
 	}
@@ -855,17 +880,17 @@ func replicaSharesDomain(replicas []int, pos int, nodes []projectedNode) bool {
 func remainingReplicasShareDomain(
 	replicas []int,
 	removedNode int,
-	targetDomain string,
+	targetDomainID uint32,
 	nodes []projectedNode,
 ) bool {
-	if targetDomain == "" {
+	if targetDomainID == 0 {
 		return false
 	}
 	for _, rep := range replicas {
 		if rep == removedNode {
 			continue
 		}
-		if nodes[rep].domain == targetDomain {
+		if nodes[rep].domainID == targetDomainID {
 			return true
 		}
 	}
@@ -875,33 +900,32 @@ func remainingReplicasShareDomain(
 func countDistinctDomains(
 	replicas []int,
 	replacedNode int,
-	replacementDomain string,
+	replacementDomainID uint32,
 	nodes []projectedNode,
 ) int {
 	// Ranges have small RF (typically 3, at most 5-7), so inline fixed stack
 	// deduplication stays zero-allocation.
-	var seen [16]string
+	var seen [16]uint32
 	count := 0
-	add := func(domain string) {
-		if domain == "" {
-			return
-		}
-		for i := 0; i < count; i++ {
-			if seen[i] == domain {
-				return
-			}
-		}
-		if count < len(seen) {
-			seen[count] = domain
-			count++
-		}
-	}
 	for _, rep := range replicas {
+		domainID := nodes[rep].domainID
 		if rep == replacedNode {
-			add(replacementDomain)
+			domainID = replacementDomainID
+		}
+		if domainID == 0 {
 			continue
 		}
-		add(nodes[rep].domain)
+		dup := false
+		for i := 0; i < count; i++ {
+			if seen[i] == domainID {
+				dup = true
+				break
+			}
+		}
+		if !dup && count < len(seen) {
+			seen[count] = domainID
+			count++
+		}
 	}
 	return count
 }

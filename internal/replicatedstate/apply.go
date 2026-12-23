@@ -1801,12 +1801,28 @@ func (m *Machine) planBundleCommandUnaccounted(
 		m.bundlePlan = m.bundlePlan[:0]
 		clear(m.bundleRelations)
 		m.bundleRelations = m.bundleRelations[:0]
+		if command.IsCompactBatches() {
+			m.rmbKeyArena = m.rmbKeyArena[:0]
+			m.rmbValArena = m.rmbValArena[:0]
+			m.rmbTimesArena = m.rmbTimesArena[:0]
+			if need := command.MutationCount(); cap(m.rmbTimesArena) < need {
+				m.rmbTimesArena = make([]hlc.StatementTimes, 0, need)
+			}
+		}
 		plan.stagesRows = retainedPrune || command.MutationCount() != 0
 		plan.resultCode = ResultApplied
 		relationBatches := command.RelationBatches()
 		for relationBatches.Next() {
 			batch := relationBatches.Batch()
-			blocked, blockErr := transactionBatchBlocked(systemSnapshot, batch)
+			var (
+				blocked  bool
+				blockErr error
+			)
+			if batch.IsCompact() {
+				blocked, blockErr = m.transactionBatchBlockedCompact(systemSnapshot, batch)
+			} else {
+				blocked, blockErr = transactionBatchBlocked(systemSnapshot, batch)
+			}
 			if blockErr != nil {
 				return commandPlan{}, blockErr
 			}
@@ -2324,11 +2340,12 @@ func (m *Machine) planMutations(
 	}
 	clear(m.mutationPlan)
 	ordered := m.mutationPlan[:0]
-	var localRefusal MutationRefusal
-	refusal := &localRefusal
+	refusal := &m.lastRefusal
 	if scratch != nil {
 		refusal = &scratch.refusal
 		scratch.hasRefusal = false
+	} else {
+		m.hasLastRefusal = false
 	}
 	refusal.Reset()
 	recordRefusal := func(row uint32, code uint32) (uint32, bool) {
@@ -2341,7 +2358,6 @@ func (m *Machine) planMutations(
 		if scratch != nil {
 			scratch.hasRefusal = true
 		} else {
-			m.lastRefusal = *refusal
 			m.hasLastRefusal = true
 		}
 		return code, true
@@ -2354,12 +2370,71 @@ func (m *Machine) planMutations(
 		clear(times)
 		m.mutationTimes = times[:0]
 	}()
-	iterator := batch.Mutations()
+	isCompact := batch.IsCompact()
+	var (
+		iterator   replication.MutationIterator
+		compactCur *replication.CompactBatchCursor
+	)
+	if isCompact {
+		if m.rmbCursor == nil {
+			m.rmbCursor = new(replication.CompactBatchCursor)
+		}
+		compactCur = m.rmbCursor
+		tail, openErr := compactCur.Open(batch.MutationBytes())
+		if openErr != nil || len(tail) != 0 || compactCur.Rows() != batch.MutationCount() {
+			return nil, 0, 0, replication.ErrCompactBatchCorrupt
+		}
+		if need := len(m.rmbTimesArena) + batch.MutationCount(); cap(m.rmbTimesArena) < need {
+			grown := make([]hlc.StatementTimes, len(m.rmbTimesArena), need)
+			copy(grown, m.rmbTimesArena)
+			m.rmbTimesArena = grown
+		}
+	} else {
+		iterator = batch.Mutations()
+	}
 	var ordinal uint16
-	for iterator.Next() {
+	for {
+		var mutation replication.MutationView
+		if isCompact {
+			mv, ok, decErr := compactCur.NextMutationInto(m.rmbRowKey[:0], m.rmbRowVal[:0], &m.rmbRowTimes)
+			if decErr != nil {
+				return nil, 0, 0, decErr
+			}
+			if !ok {
+				break
+			}
+			m.rmbRowVal = mv.Value
+			kStart := len(m.rmbKeyArena)
+			m.rmbKeyArena = append(m.rmbKeyArena, mv.Key...)
+			mv.Key = m.rmbKeyArena[kStart:len(m.rmbKeyArena):len(m.rmbKeyArena)]
+			if mv.Kind == replication.MutationDeleteDigestEqual ||
+				mv.Kind == replication.MutationPutDigestEqual ||
+				mv.Kind == replication.MutationCheckDigestEqual {
+				cStart := len(m.rmbValArena)
+				m.rmbValArena = binary.LittleEndian.AppendUint64(m.rmbValArena, mv.ExpectedValueLength)
+				m.rmbValArena = append(m.rmbValArena, mv.ExpectedValueDigest[:]...)
+				cEnd := len(m.rmbValArena)
+				mv.Compare = m.rmbValArena[cStart:cEnd:cEnd]
+			}
+			if mv.Kind.StoresRow() && len(mv.Value) > 0 {
+				vStart := len(m.rmbValArena)
+				m.rmbValArena = append(m.rmbValArena, mv.Value...)
+				mv.Value = m.rmbValArena[vStart:len(m.rmbValArena):len(m.rmbValArena)]
+			}
+			if mv.Times != nil {
+				tIdx := len(m.rmbTimesArena)
+				m.rmbTimesArena = append(m.rmbTimesArena, *mv.Times)
+				mv.Times = &m.rmbTimesArena[tIdx]
+			}
+			mutation = mv
+		} else {
+			if !iterator.Next() {
+				break
+			}
+			mutation = iterator.Mutation()
+		}
 		mutationOrdinal := ordinal
 		ordinal++
-		mutation := iterator.Mutation()
 		if relation.kind == RelationJSON &&
 			mutation.Kind != replication.MutationPut &&
 			mutation.Kind != replication.MutationPutAbsentOrEqual &&

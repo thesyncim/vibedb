@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -353,6 +354,19 @@ type BatchStream interface {
 // runtime cursor; distributed sessions install a materialized query cursor and
 // a release callback. Neither path adds interface dispatch or allocation per
 // row. A value must not be copied while open.
+// ColwireBatchStream delivers decoded colwire batches directly to pgwire's
+// direct DataRow encoder without materializing query.Cell slices. The returned
+// decoder remains valid until the next call or Close.
+type ColwireBatchStream interface {
+	NextColwireBatch() (dec *colwire.Decoder, ok bool, err error)
+	Close() error
+}
+
+// cwptSentinelDecoder marks rowEncoder.cwDec non-nil when encoding directly
+// from a CWPT passthrough frame via ColwireDataRowWriter.cwpt. It is never
+// dereferenced while ColwireDataRowWriter.cwptActive is true.
+var cwptSentinelDecoder = new(colwire.Decoder)
+
 type BackendRows struct {
 	allowStream  bool
 	stream       BatchStream
@@ -360,6 +374,17 @@ type BackendRows struct {
 	local        sqldriver.Cursor
 	materialized query.Cursor
 	release      func() error
+	cwActive     bool
+	cwBatch      *colwire.Decoder
+	cwStream     ColwireBatchStream
+	cwPos        int
+	cwDone       bool
+	cwptActive   bool
+	cwptRest     []byte
+	cwptDec      colwire.PassthroughDecoder
+	cwptLoaded   bool
+	cwptPlanned  bool
+	cwptPos      int
 	open         bool
 	remote       bool
 }
@@ -404,11 +429,151 @@ func (rows *BackendRows) SetStream(stream BatchStream) error {
 	return nil
 }
 
+// SetColwireBatch transfers one decoded colwire batch directly into pgwire's
+// zero-alloc DataRow encoder without building intermediate query.Cell slices.
+func (rows *BackendRows) SetColwireBatch(dec *colwire.Decoder, release func() error) error {
+	if err := rows.CheckDestination(); err != nil {
+		return err
+	}
+	if dec == nil {
+		return errors.New("pgwire: nil colwire batch")
+	}
+	rows.cwActive = true
+	rows.cwBatch = dec
+	rows.cwStream = nil
+	rows.cwPos = 0
+	rows.cwDone = false
+	rows.release = release
+	rows.open, rows.remote = true, true
+	return nil
+}
+
+// SetColwireStream attaches a forward-only stream of decoded colwire batches
+// encoded directly into PGWire DataRow frames without query.Cell materialization.
+func (rows *BackendRows) SetColwireStream(stream ColwireBatchStream) error {
+	if !rows.StreamingAllowed() || stream == nil {
+		return errors.New("pgwire: streaming destination unavailable")
+	}
+	rows.cwActive = true
+	rows.cwBatch = nil
+	rows.cwStream = stream
+	rows.cwPos = 0
+	rows.cwDone = false
+	rows.open, rows.remote = true, true
+	return nil
+}
+
+// SetCWPTStream transfers one or more consecutive CWPT passthrough frames
+// directly into pgwire's zero-alloc CWPTDataRowWriter without building
+// colwire.Decoder vectors or query.Cell slices.
+func (rows *BackendRows) SetCWPTStream(data []byte, release func() error) error {
+	if err := rows.CheckDestination(); err != nil {
+		return err
+	}
+	if len(data) == 0 || !colwire.IsPassthrough(data) {
+		return errors.New("pgwire: invalid CWPT stream")
+	}
+	rows.cwptActive = true
+	rows.cwptRest = data
+	rows.cwptLoaded = false
+	rows.cwptPlanned = false
+	rows.cwptPos = 0
+	rows.release = release
+	rows.open, rows.remote = true, true
+	return nil
+}
+
 // nextRun advances over up to limit consecutive rows, loads them into e and
 // returns their number, zero at the end.
 func (rows *BackendRows) nextRun(limit int, e *rowEncoder) (int, error) {
 	if rows == nil || !rows.open {
 		return 0, nil
+	}
+	if rows.cwptActive {
+		for {
+			if !rows.cwptLoaded || rows.cwptPos >= rows.cwptDec.Rows() {
+				if len(rows.cwptRest) == 0 {
+					e.last = true
+					return 0, nil
+				}
+				rest, err := rows.cwptDec.Decode(rows.cwptRest)
+				if err != nil {
+					return 0, err
+				}
+				rows.cwptRest = rest
+				rows.cwptLoaded = true
+				rows.cwptPlanned = false
+				rows.cwptPos = 0
+			}
+			if rows.cwptDec.Rows() == 0 {
+				rows.cwptLoaded = false
+				continue
+			}
+			if !rows.cwptPlanned {
+				if e.cw == nil {
+					e.cw = new(ColwireDataRowWriter)
+				}
+				if err := e.cw.beginCWPTBatch(&rows.cwptDec, e.schema, e.formats); err != nil {
+					return 0, err
+				}
+				e.cwDec = cwptSentinelDecoder
+				rows.cwptPlanned = true
+			}
+			avail := min(limit, rows.cwptDec.Rows()-rows.cwptPos)
+			e.cwFrom = rows.cwptPos
+			rows.cwptPos += avail
+			if rows.cwptPos >= rows.cwptDec.Rows() && len(rows.cwptRest) == 0 {
+				e.last = true
+			}
+			return avail, nil
+		}
+	}
+	if rows.cwActive {
+		for {
+			if rows.cwBatch == nil || rows.cwPos >= rows.cwBatch.Rows() {
+				if rows.cwStream == nil {
+					e.last = true
+					return 0, nil
+				}
+				if rows.cwDone {
+					e.last = true
+					return 0, nil
+				}
+				dec, ok, err := rows.cwStream.NextColwireBatch()
+				if err != nil {
+					return 0, err
+				}
+				if !ok || dec == nil {
+					rows.cwDone = true
+					e.last = true
+					return 0, nil
+				}
+				rows.cwBatch = dec
+				rows.cwPos = 0
+				e.cwDec = nil
+			}
+			if rows.cwBatch.Rows() == 0 {
+				rows.cwPos = 0
+				if rows.cwStream == nil {
+					e.last = true
+					return 0, nil
+				}
+				rows.cwBatch = nil
+				continue
+			}
+			if e.cwDec != rows.cwBatch {
+				if err := e.beginColwire(rows.cwBatch, rows.cwPos); err != nil {
+					return 0, err
+				}
+			}
+			avail := min(limit, rows.cwBatch.Rows()-rows.cwPos)
+			e.cwFrom = rows.cwPos
+			rows.cwPos += avail
+			if rows.cwPos >= rows.cwBatch.Rows() && rows.cwStream == nil {
+				e.last = true
+			}
+			return avail, nil
+		}
 	}
 	if !rows.remote {
 		cursor := rows.local.Runs()
@@ -485,6 +650,37 @@ func (rows *BackendRows) Close() error {
 	rows.open = false
 	if !rows.remote {
 		return rows.local.Close()
+	}
+	if rows.cwptActive {
+		rows.cwptActive = false
+		rows.cwptRest = nil
+		rows.cwptLoaded = false
+		rows.cwptPlanned = false
+		rows.cwptPos = 0
+		rows.cwptDec.Release()
+		release := rows.release
+		rows.release = nil
+		if release != nil {
+			return release()
+		}
+		return nil
+	}
+	if rows.cwActive {
+		rows.cwActive = false
+		rows.cwBatch = nil
+		rows.cwPos = 0
+		rows.cwDone = false
+		if rows.cwStream != nil {
+			st := rows.cwStream
+			rows.cwStream = nil
+			return st.Close()
+		}
+		release := rows.release
+		rows.release = nil
+		if release != nil {
+			return release()
+		}
+		return nil
 	}
 	if rows.stream != nil {
 		st, err := rows.stream, rows.streamErr

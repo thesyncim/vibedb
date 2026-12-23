@@ -460,7 +460,7 @@ func (w *ColumnBlockWorkspace) openShape(
 	base := len(w.views)
 	raw := entry.streamRaw
 	for range p.views {
-		view, ok := admittedCompactStream(raw)
+		view, ok := admittedCompactStreamWithDict(raw, leaf.dict)
 		if !ok || !view.matchesShapeRows(entry.rows, leaf.rows) {
 			return false
 		}

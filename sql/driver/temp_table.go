@@ -2320,6 +2320,340 @@ func (s *Session) TempTableReaderInto(ctx context.Context, name string, dst *tab
 	return true, nil
 }
 
+// TempTableBatchScratch retains column buffers and compiled pointers across
+// TempTableBatchInto calls so warm hybrid reads allocate nothing.
+type TempTableBatchScratch struct {
+	Cols     [][]query.Cell
+	Arena    []byte
+	Decoded  []byte
+	names    []string
+	pointers []vibejson.CompiledPointer
+	fieldIdx []int
+}
+
+func (sc *TempTableBatchScratch) ensureCols(cols []string) error {
+	if len(sc.names) == len(cols) && slices.Equal(sc.names, cols) {
+		return nil
+	}
+	sc.names = append(sc.names[:0], cols...)
+	if cap(sc.Cols) < len(cols) {
+		sc.Cols = make([][]query.Cell, len(cols))
+	} else {
+		sc.Cols = sc.Cols[:len(cols)]
+	}
+	if cap(sc.pointers) < len(cols) {
+		sc.pointers = make([]vibejson.CompiledPointer, len(cols))
+	} else {
+		sc.pointers = sc.pointers[:len(cols)]
+	}
+	if cap(sc.fieldIdx) < len(cols) {
+		sc.fieldIdx = make([]int, len(cols))
+	} else {
+		sc.fieldIdx = sc.fieldIdx[:len(cols)]
+	}
+	var ptrBuf []byte
+	for i, name := range cols {
+		ptrBuf = append(ptrBuf[:0], '/')
+		for j := 0; j < len(name); j++ {
+			switch name[j] {
+			case '~':
+				ptrBuf = append(ptrBuf, '~', '0')
+			case '/':
+				ptrBuf = append(ptrBuf, '~', '1')
+			default:
+				ptrBuf = append(ptrBuf, name[j])
+			}
+		}
+		ptr, err := vibejson.CompilePointer(string(ptrBuf))
+		if err != nil {
+			sc.names = nil
+			return err
+		}
+		sc.pointers[i] = ptr
+	}
+	return nil
+}
+
+// TempTableBatchInto extracts only the named top-level columns of a session
+// temporary table into a query.TableBatch backed by scratch, avoiding building
+// a store.Table or store.Snapshot. Columnar integer/dictionary temp tables are
+// read directly without JSON encoding or parsing.
+func (s *Session) TempTableBatchInto(
+	ctx context.Context,
+	name string,
+	cols []string,
+	scratch *TempTableBatchScratch,
+) (query.TableBatch, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return query.TableBatch{}, false, err
+	}
+	if s == nil || s.conn == nil || s.conn.temps == nil || scratch == nil {
+		return query.TableBatch{}, false, nil
+	}
+	tbl, _, _ := s.conn.temps.lookup(name)
+	if tbl == nil {
+		return query.TableBatch{}, false, nil
+	}
+	if err := scratch.ensureCols(cols); err != nil {
+		return query.TableBatch{}, true, err
+	}
+	rows := tbl.rows.count
+	for c := range cols {
+		if cap(scratch.Cols[c]) < rows {
+			scratch.Cols[c] = make([]query.Cell, rows)
+		} else {
+			scratch.Cols[c] = scratch.Cols[c][:rows]
+		}
+	}
+	if rows == 0 || len(cols) == 0 {
+		return query.TableBatch{Table: name, Rows: rows, Columns: scratch.Cols}, true, nil
+	}
+	// Fast path: columnar temp table (integer or text PK) reads cells straight
+	// from typed pages, dictionaries, and text key slabs with zero whole-row
+	// JSON serialization.
+	if d := tbl.rows.columns; d != nil {
+		allFound := true
+		for c, colName := range cols {
+			fi := -1
+			for i := range d.fields {
+				if d.fields[i].name == colName {
+					fi = i
+					break
+				}
+			}
+			if fi < 0 {
+				allFound = false
+				break
+			}
+			scratch.fieldIdx[c] = fi
+		}
+		if allFound {
+			scratch.Arena = scratch.Arena[:0]
+			scratch.Decoded = scratch.Decoded[:0]
+			for c := range cols {
+				fi := scratch.fieldIdx[c]
+				f := &d.fields[fi]
+				dst := scratch.Cols[c]
+				if fi == d.primary && d.keys != nil {
+					for r := range rows {
+						start := len(scratch.Arena)
+						scratch.Arena = d.keys.appendJSON(scratch.Arena, r)
+						cell, parseErr := query.ParseJSONCellInto(scratch.Arena[start:len(scratch.Arena):len(scratch.Arena)], &scratch.Decoded)
+						if parseErr != nil {
+							return query.TableBatch{}, true, parseErr
+						}
+						dst[r] = cell
+					}
+				} else if f.text != nil {
+					vals := f.text.values
+					for r := range rows {
+						dst[r] = vals[f.code(r)]
+					}
+				} else {
+					for r := range rows {
+						dst[r] = query.Int64Cell(d.integer(fi, r, tbl.rows.first))
+					}
+				}
+			}
+			return query.TableBatch{Table: name, Rows: rows, Columns: scratch.Cols}, true, nil
+		}
+	}
+	scratch.Arena = scratch.Arena[:0]
+	scratch.Decoded = scratch.Decoded[:0]
+	var rowErr error
+	r := 0
+	tbl.rows.all(func(_ string, doc []byte) bool {
+		if r&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				rowErr = err
+				return false
+			}
+		}
+		if handled, err := extractTempRowFields(doc, cols, scratch, r); err != nil {
+			rowErr = err
+			return false
+		} else if handled {
+			r++
+			return true
+		}
+		for c := range cols {
+			raw, ok, err := scratch.pointers[c].GetRawTrusted(doc)
+			if err != nil {
+				rowErr = err
+				return false
+			}
+			if !ok {
+				scratch.Cols[c][r] = query.Cell{}
+				continue
+			}
+			b := raw.Bytes()
+			start := len(scratch.Arena)
+			scratch.Arena = append(scratch.Arena, b...)
+			cell, parseErr := query.ParseJSONCellInto(scratch.Arena[start:len(scratch.Arena):len(scratch.Arena)], &scratch.Decoded)
+			if parseErr != nil {
+				rowErr = parseErr
+				return false
+			}
+			scratch.Cols[c][r] = cell
+		}
+		r++
+		return true
+	})
+	if rowErr != nil {
+		return query.TableBatch{}, true, rowErr
+	}
+	return query.TableBatch{Table: name, Rows: r, Columns: scratch.Cols}, true, nil
+}
+
+// extractTempRowFields scans a trusted JSON object once and extracts all
+// requested top-level columns into scratch.Cols[c][row]. It returns handled=false
+// for non-objects or escaped keys so the caller falls back to CompiledPointer.
+func extractTempRowFields(doc []byte, cols []string, scratch *TempTableBatchScratch, row int) (bool, error) {
+	i := skipJSONWS(doc, 0)
+	if i >= len(doc) || doc[i] != '{' {
+		return false, nil
+	}
+	i++
+	// Clear target slots up front so missing columns stay invalid Cell{}.
+	for c := range cols {
+		scratch.Cols[c][row] = query.Cell{}
+	}
+	remaining := len(cols)
+	first := true
+	for {
+		i = skipJSONWS(doc, i)
+		if i >= len(doc) {
+			return false, nil
+		}
+		if doc[i] == '}' {
+			return true, nil
+		}
+		if !first {
+			if doc[i] != ',' {
+				return false, nil
+			}
+			i = skipJSONWS(doc, i+1)
+		}
+		first = false
+		if i >= len(doc) || doc[i] != '"' {
+			return false, nil
+		}
+		kStart := i + 1
+		kEnd := kStart
+		for kEnd < len(doc) && doc[kEnd] != '"' {
+			if doc[kEnd] == '\\' {
+				return false, nil
+			}
+			kEnd++
+		}
+		if kEnd >= len(doc) {
+			return false, nil
+		}
+		key := doc[kStart:kEnd]
+		i = skipJSONWS(doc, kEnd+1)
+		if i >= len(doc) || doc[i] != ':' {
+			return false, nil
+		}
+		vStart := skipJSONWS(doc, i+1)
+		vEnd, ok := skipTrustedJSONVal(doc, vStart)
+		if !ok {
+			return false, nil
+		}
+		i = vEnd
+		// Match against requested columns (handles duplicate names cleanly).
+		var matchedCell query.Cell
+		matched := false
+		for c, col := range cols {
+			if len(key) == len(col) && string(key) == col {
+				if !matched {
+					start := len(scratch.Arena)
+					scratch.Arena = append(scratch.Arena, doc[vStart:vEnd]...)
+					cell, parseErr := query.ParseJSONCellInto(scratch.Arena[start:len(scratch.Arena):len(scratch.Arena)], &scratch.Decoded)
+					if parseErr != nil {
+						return true, parseErr
+					}
+					matchedCell = cell
+					matched = true
+				}
+				scratch.Cols[c][row] = matchedCell
+				remaining--
+			}
+		}
+		if remaining == 0 {
+			return true, nil
+		}
+	}
+}
+
+func skipJSONWS(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func skipTrustedJSONVal(b []byte, i int) (int, bool) {
+	if i >= len(b) {
+		return 0, false
+	}
+	switch b[i] {
+	case '"':
+		i++
+		for i < len(b) {
+			if b[i] == '\\' {
+				i += 2
+				continue
+			}
+			if b[i] == '"' {
+				return i + 1, true
+			}
+			i++
+		}
+		return 0, false
+	case '{', '[':
+		depth := 1
+		i++
+		for i < len(b) && depth > 0 {
+			switch b[i] {
+			case '"':
+				i++
+				for i < len(b) {
+					if b[i] == '\\' {
+						i += 2
+						continue
+					}
+					if b[i] == '"' {
+						i++
+						break
+					}
+					i++
+				}
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+			i++
+		}
+		return i, depth == 0
+	default:
+		for i < len(b) {
+			switch b[i] {
+			case ',', '}', ']', ' ', '\t', '\r', '\n':
+				return i, true
+			}
+			i++
+		}
+		return i, true
+	}
+}
+
 // TempTableDocs returns a snapshot copy of all live raw JSON documents in the
 // named session temporary table (in deterministic insertion order).
 func (s *Session) TempTableDocs(name string) ([][]byte, bool) {

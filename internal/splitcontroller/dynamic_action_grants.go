@@ -3,8 +3,10 @@ package splitcontroller
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/gateway"
 )
@@ -14,8 +16,9 @@ import (
 // historical entries loaded by directory scan; gateway replay repopulates it
 // after restart before actions become reachable.
 type DynamicShardActionGrants struct {
-	mu     sync.RWMutex
+	mu     sync.Mutex
 	grants map[shardActionGrantKey]ShardActionGrant
+	snap   atomic.Pointer[map[shardActionGrantKey]ShardActionGrant]
 	limit  int
 }
 
@@ -23,9 +26,10 @@ func NewDynamicShardActionGrants(limit int) (*DynamicShardActionGrants, error) {
 	if limit <= 0 || limit > AbsoluteMaxShardActionGrants {
 		return nil, ErrRemoteExecution
 	}
-	return &DynamicShardActionGrants{
-		grants: make(map[shardActionGrantKey]ShardActionGrant, min(limit, 64)), limit: limit,
-	}, nil
+	g := make(map[shardActionGrantKey]ShardActionGrant, min(limit, 64))
+	out := &DynamicShardActionGrants{grants: g, limit: limit}
+	out.snap.Store(&g)
+	return out, nil
 }
 
 // Install publishes one operation's complete local capability set atomically.
@@ -62,6 +66,8 @@ func (grants *DynamicShardActionGrants) Install(input []ShardActionGrant) error 
 	for index, key := range keys {
 		grants.grants[key] = input[index]
 	}
+	next := maps.Clone(grants.grants)
+	grants.snap.Store(&next)
 	return nil
 }
 
@@ -94,6 +100,8 @@ func (grants *DynamicShardActionGrants) rebindCatalog(
 	if !found {
 		return ErrRemoteExecution
 	}
+	next := maps.Clone(grants.grants)
+	grants.snap.Store(&next)
 	return nil
 }
 
@@ -103,13 +111,17 @@ func (grants *DynamicShardActionGrants) resolve(
 	if grants == nil {
 		return ShardActionGrant{}, false
 	}
-	grants.mu.RLock()
-	grant, found := grants.grants[shardActionGrantKey{operation, digest, target}]
+	snapPtr := grants.snap.Load()
+	if snapPtr == nil {
+		return ShardActionGrant{}, false
+	}
+	table := *snapPtr
+	grant, found := table[shardActionGrantKey{operation, digest, target}]
 	if !found {
 		// A source's exact seal is already part of its admitted plan. Reuse
 		// that one executor/lease only for post-seal actions, without creating
 		// a duplicate lifecycle owner or accepting arbitrary later epochs.
-		for key, candidate := range grants.grants {
+		for key, candidate := range table {
 			if key.operation != operation || key.digest != digest || candidate.Plan == nil ||
 				candidate.Actions&sourceSplitActionMask() == 0 {
 				continue
@@ -129,7 +141,6 @@ func (grants *DynamicShardActionGrants) resolve(
 			}
 		}
 	}
-	grants.mu.RUnlock()
 	return grant, found
 }
 
@@ -145,10 +156,16 @@ func (grants *DynamicShardActionGrants) retire(operation OperationID, digest [32
 		return
 	}
 	grants.mu.Lock()
+	deleted := false
 	for key := range grants.grants {
 		if key.operation == operation && key.digest == digest {
 			delete(grants.grants, key)
+			deleted = true
 		}
+	}
+	if deleted {
+		next := maps.Clone(grants.grants)
+		grants.snap.Store(&next)
 	}
 	grants.mu.Unlock()
 }

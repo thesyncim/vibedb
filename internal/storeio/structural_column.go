@@ -26,6 +26,10 @@ const (
 	// StructuralFSST stores strings compressed with a per-column FSST symbol
 	// table (1..8 byte symbols, code 255 escape) and O(1) random-access decode.
 	StructuralFSST
+	// StructuralALP stores unquoted exact JSON decimal spellings compressed
+	// with ALP1 (dominant scale + FOR / FOR-delta mantissas + exact raw
+	// exceptions).
+	StructuralALP
 )
 
 func (k StructuralKind) String() string {
@@ -40,6 +44,8 @@ func (k StructuralKind) String() string {
 		return "ip"
 	case StructuralFSST:
 		return "fsst"
+	case StructuralALP:
+		return "alp"
 	default:
 		return "unknown"
 	}
@@ -97,6 +103,9 @@ type StructuralColumn struct {
 
 	// FSST metadata.
 	fsst fsstDecoder
+
+	// ALP exact JSON decimal metadata.
+	alp ALPView
 }
 
 // Kind returns the encoding kind.
@@ -116,6 +125,7 @@ type StructuralScratch struct {
 	ipRaws     []byte
 	decodeEnds []int
 	fsst       fsstScratch
+	alp        ALPScratch
 }
 
 // EncodeStructuralStrings encodes rows with the smallest lossless
@@ -180,6 +190,52 @@ func EncodeStructuralStringsInto(dst []byte, rows [][]byte, scratch *StructuralS
 	return dst, bestKind
 }
 
+// encodeStructuralBestInto tries structural encodings (Timestamp, UUID, IP,
+// FSST) without building the raw fallback buffer, accepting a candidate only
+// when its encoded size is strictly smaller than limit.
+func encodeStructuralBestInto(dst []byte, rows [][]byte, limit int, scratch *StructuralScratch) ([]byte, StructuralKind) {
+	if len(rows) == 0 || limit <= structuralHdrLen {
+		return dst, StructuralRaw
+	}
+	start := len(dst)
+	bestLen := limit
+	bestKind := StructuralRaw
+	if enc, ok := tryEncodeTimestamps(scratch.candBuf[:0], rows, scratch); ok {
+		scratch.candBuf = enc
+		if len(enc) < bestLen {
+			dst = append(dst[:start], enc...)
+			bestLen = len(enc)
+			bestKind = StructuralTimestamp
+		}
+	}
+	if enc, ok := tryEncodeUUIDs(scratch.candBuf[:0], rows, scratch); ok {
+		scratch.candBuf = enc
+		if len(enc) < bestLen {
+			dst = append(dst[:start], enc...)
+			bestLen = len(enc)
+			bestKind = StructuralUUID
+		}
+	}
+	if enc, ok := tryEncodeIPs(scratch.candBuf[:0], rows, scratch); ok {
+		scratch.candBuf = enc
+		if len(enc) < bestLen {
+			dst = append(dst[:start], enc...)
+			bestLen = len(enc)
+			bestKind = StructuralIP
+		}
+	}
+	if bestKind == StructuralRaw {
+		if enc, ok := tryEncodeFSST(scratch.candBuf[:0], rows, &scratch.fsst); ok {
+			scratch.candBuf = enc
+			if len(enc) < bestLen {
+				dst = append(dst[:start], enc...)
+				bestKind = StructuralFSST
+			}
+		}
+	}
+	return dst, bestKind
+}
+
 // DecodeStructuralColumn parses and strictly validates src. Any truncation,
 // unknown version/kind, overflow, or trailing bytes fails closed.
 func DecodeStructuralColumn(src []byte) (*StructuralColumn, error) {
@@ -194,6 +250,13 @@ func DecodeStructuralColumn(src []byte) (*StructuralColumn, error) {
 // caller-owned dst without allocating on the heap. Any truncation, unknown
 // version/kind, overflow, or trailing bytes fails closed and resets dst.
 func DecodeStructuralColumnInto(dst *StructuralColumn, src []byte) error {
+	return openStructuralColumnInto(dst, src, true)
+}
+
+// openStructuralColumnInto parses src into caller-owned dst without heap
+// allocation. When validate is false (admitted data), it skips full-column
+// walks such as FSST byte validation.
+func openStructuralColumnInto(dst *StructuralColumn, src []byte, validate bool) error {
 	if dst == nil {
 		return ErrStructuralCorrupt
 	}
@@ -223,7 +286,9 @@ func DecodeStructuralColumnInto(dst *StructuralColumn, src []byte) error {
 	case StructuralIP:
 		err = dst.parseIP(body)
 	case StructuralFSST:
-		err = dst.parseFSST(body)
+		err = dst.parseFSSTMode(body, validate)
+	case StructuralALP:
+		err = dst.parseALP(body)
 	default:
 		err = ErrStructuralCorrupt
 	}
@@ -260,6 +325,82 @@ func (c *StructuralColumn) resetMetadata() {
 	c.fsst.symCnt = 0
 	c.fsst.offsets = rawOffsetIndex{}
 	c.fsst.data = nil
+	c.alp = ALPView{}
+}
+
+func tryEncodeALP(dst []byte, rows [][]byte, sc *ALPScratch) ([]byte, bool) {
+	if len(rows) == 0 {
+		return dst, false
+	}
+	for _, r := range rows {
+		if len(r) == 0 || len(r) > 0xFFFF || (r[0] != '-' && (r[0] < '0' || r[0] > '9')) {
+			return dst, false
+		}
+	}
+	start := len(dst)
+	dst = appendStructuralHeader(dst, StructuralALP, len(rows))
+	var mode ALPMode
+	dst, mode = EncodeALPDecimalStringsInto(dst, rows, false, sc)
+	if mode != ALPModeDecimalFOR && mode != ALPModeDecimalDelta {
+		return dst[:start], false
+	}
+	return dst, true
+}
+
+func (c *StructuralColumn) parseALP(body []byte) error {
+	rest, err := OpenALP(body, &c.alp)
+	if err != nil || len(rest) != 0 || c.alp.rows != c.rows ||
+		(c.alp.mode != ALPModeDecimalFOR && c.alp.mode != ALPModeDecimalDelta) {
+		return ErrStructuralCorrupt
+	}
+	return nil
+}
+
+// rowLen returns the exact decoded byte length of row without allocating.
+func (c *StructuralColumn) rowLen(row int) (int, bool) {
+	if row < 0 || row >= c.rows {
+		return 0, false
+	}
+	switch c.kind {
+	case StructuralRaw:
+		s, e, err := c.rawOff.rowSpan(row, len(c.rawData))
+		return e - s, err == nil
+	case StructuralTimestamp:
+		n := 19 + len(c.tsSuffix)
+		if c.tsFrac > 0 {
+			n += 1 + int(c.tsFrac)
+		}
+		return n, true
+	case StructuralUUID:
+		return 36, true
+	case StructuralIP:
+		var buf [40]byte
+		sz := int(c.ipSize)
+		off := row * sz
+		if sz == 4 {
+			var b [4]byte
+			copy(b[:], c.ipData[off:off+4])
+			return len(netip.AddrFrom4(b).AppendTo(buf[:0])), true
+		}
+		var b [16]byte
+		copy(b[:], c.ipData[off:off+16])
+		return len(netip.AddrFrom16(b).AppendTo(buf[:0])), true
+	case StructuralFSST:
+		s, e, err := c.fsst.offsets.rowSpan(row, len(c.fsst.data))
+		if err != nil {
+			return 0, false
+		}
+		return c.fsst.decodedLen(c.fsst.data[s:e]), true
+	case StructuralALP:
+		if idx := c.alp.findExcIndex(uint32(row)); idx >= 0 {
+			return int(binary.LittleEndian.Uint16(c.alp.excLens[idx*2:])), true
+		}
+		var buf [64]byte
+		b, err := c.alp.DecodeALPDecimalStringInto(buf[:0], row)
+		return len(b), err == nil
+	default:
+		return 0, false
+	}
 }
 
 // DecodeRow appends row's exact original UTF-8 bytes to dst.
@@ -300,6 +441,8 @@ func (c *StructuralColumn) DecodeRow(dst []byte, row int) ([]byte, error) {
 			return dst, err
 		}
 		return c.fsst.decode(dst, c.fsst.data[s:e]), nil
+	case StructuralALP:
+		return c.alp.DecodeALPDecimalStringInto(dst, row)
 	default:
 		return dst, ErrStructuralCorrupt
 	}

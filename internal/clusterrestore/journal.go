@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 )
 
 var progressMagic = [8]byte{'V', 'B', 'R', 'S', 'P', 'R', 'O', 'G'}
@@ -57,8 +58,10 @@ func appendProgress(dst []byte, progress activationProgress) []byte {
 	if progress.Catalog != ([sha256.Size]byte{}) {
 		catalogBytes = sha256.Size
 	}
-	dst = append(dst, make([]byte, 56+len(progress.Roots)*rootWitnessBytes+catalogBytes+sha256.Size)...)
+	total := 56 + len(progress.Roots)*rootWitnessBytes + catalogBytes + sha256.Size
+	dst = slices.Grow(dst, total)[:start+total]
 	raw := dst[start:]
+	clear(raw)
 	copy(raw[:8], progressMagic[:])
 	binary.BigEndian.PutUint16(raw[8:10], 1)
 	binary.BigEndian.PutUint32(raw[12:16], uint32(len(progress.Roots)))
@@ -68,7 +71,7 @@ func appendProgress(dst []byte, progress activationProgress) []byte {
 	copy(raw[24:56], progress.Operation[:])
 	offset := 56
 	for _, witness := range progress.Roots {
-		copy(raw[offset:offset+rootWitnessBytes], appendRootWitness(nil, witness))
+		appendRootWitness(raw[offset:offset:offset+rootWitnessBytes], witness)
 		offset += rootWitnessBytes
 	}
 	if catalogBytes != 0 {
@@ -111,8 +114,9 @@ func openProgress(raw []byte, maximumRoots int) (activationProgress, error) {
 
 func appendRootWitness(dst []byte, witness RootWitness) []byte {
 	start := len(dst)
-	dst = append(dst, make([]byte, rootWitnessBytes)...)
+	dst = slices.Grow(dst, rootWitnessBytes)[:start+rootWitnessBytes]
 	raw := dst[start:]
+	clear(raw)
 	copy(raw[:72], witness.TargetGroup[:])
 	copy(raw[72:104], witness.ArtifactManifest[:])
 	copy(raw[104:136], witness.SanitizedImageDigest[:])

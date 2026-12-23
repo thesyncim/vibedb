@@ -266,7 +266,7 @@ func plannerOrdering(order []OrderKey) []queryplanner.OrderingColumn {
 		}
 		out[i] = queryplanner.OrderingColumn{
 			Column: queryplanner.ColumnID(order[i].Column), Direction: direction,
-			NullsFirst: order[i].nullsFirst(),
+			NullsFirst: order[i].NullsFirst(),
 		}
 	}
 	return out

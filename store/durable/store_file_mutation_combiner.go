@@ -31,9 +31,10 @@ const (
 )
 
 type primaryMutationRequest struct {
-	kind  primaryMutationKind
-	key   []byte
-	value []byte
+	kind     primaryMutationKind
+	borrowed bool // caller retains key/value until done fires; skip copy & clear
+	key      []byte
+	value    []byte
 
 	created bool
 	deleted bool
@@ -70,11 +71,32 @@ func acquirePrimaryMutationRequest(
 	return req
 }
 
+func acquirePrimaryMutationRequestBorrowed(
+	kind primaryMutationKind, key, value []byte,
+) *primaryMutationRequest {
+	req := primaryMutationRequestPool.Get().(*primaryMutationRequest)
+	req.kind = kind
+	req.borrowed = true
+	req.key = key
+	req.value = value
+	req.created = false
+	req.deleted = false
+	req.err = nil
+	return req
+}
+
 func releasePrimaryMutationRequest(req *primaryMutationRequest) {
 	req.kind = 0
 	req.created = false
 	req.deleted = false
 	req.err = nil
+	if req.borrowed {
+		req.borrowed = false
+		req.key = nil
+		req.value = nil
+		primaryMutationRequestPool.Put(req)
+		return
+	}
 	if cap(req.key) > primaryMutationPoolMaxBufBytes {
 		req.key = nil
 	} else {
@@ -103,6 +125,7 @@ type primaryMutationCombiner struct {
 	capacity int
 	groupMax int
 	byteMax  int
+	waiters  int
 	running  bool
 	closed   bool
 }
@@ -168,12 +191,16 @@ func (c *Table) submitPrimaryMutation(
 	kind primaryMutationKind,
 	key, value []byte,
 ) (created, deleted bool, err error) {
-	request := acquirePrimaryMutationRequest(kind, key, value)
+	// Caller blocks on <-request.done before returning, so borrowing key/value
+	// eliminates 2x memcpy, 2x clear, and pinned pooled payload buffers.
+	request := acquirePrimaryMutationRequestBorrowed(kind, key, value)
 
 	combiner := c.mutationCombiner
 	combiner.mu.Lock()
 	for len(combiner.queue) >= combiner.capacity && !combiner.closed {
+		combiner.waiters++
 		combiner.cond.Wait()
+		combiner.waiters--
 	}
 	if combiner.closed {
 		combiner.mu.Unlock()
@@ -219,7 +246,9 @@ func (c *Table) takePrimaryMutationGroup() []*primaryMutationRequest {
 	defer combiner.mu.Unlock()
 	if len(combiner.queue) == 0 {
 		combiner.running = false
-		combiner.cond.Broadcast()
+		if combiner.waiters > 0 {
+			combiner.cond.Broadcast()
+		}
 		return nil
 	}
 	group := combiner.group[:0]
@@ -243,7 +272,9 @@ func (c *Table) takePrimaryMutationGroup() []*primaryMutationRequest {
 	clear(combiner.queue[remaining:])
 	combiner.queue = combiner.queue[:remaining]
 	combiner.group = group
-	combiner.cond.Broadcast()
+	if combiner.waiters > 0 {
+		combiner.cond.Broadcast()
+	}
 	return group
 }
 
@@ -261,6 +292,18 @@ func (c *Table) applyPrimaryMutationGroup(
 		return
 	}
 
+	// Pre-validate key/value bounds and JSON syntax outside c.writer so only
+	// schema checking (which reuses c.schemaIndexScratch) runs under the lock.
+	validCount := 0
+	for _, request := range group {
+		if request.err = c.validatePrimaryMutationPayload(request); request.err == nil {
+			validCount++
+		}
+	}
+	if validCount == 0 {
+		return
+	}
+
 	// A prior one-document fast-path mutation may have left the bounded resident
 	// overlay pending. Fold it first so Update starts from a canonical leaf image;
 	// the fold is device-silent on this journal-backed lane because those records
@@ -271,7 +314,9 @@ func (c *Table) applyPrimaryMutationGroup(
 		c.writer.Unlock()
 		if foldErr != nil {
 			for _, request := range group {
-				request.err = foldErr
+				if request.err == nil {
+					request.err = foldErr
+				}
 			}
 			return
 		}
@@ -281,8 +326,13 @@ func (c *Table) applyPrimaryMutationGroup(
 		var seen [64]primaryMutationPresence
 		seenCount := 0
 		for _, request := range group {
-			if request.err = c.validatePrimaryMutationRequest(request); request.err != nil {
+			if request.err != nil {
 				continue
+			}
+			if request.kind == primaryMutationPut && !c.options.OpaqueValues {
+				if request.err = c.validatePrimarySchema(request.value); request.err != nil {
+					continue
+				}
 			}
 			present := false
 			seenAt := -1
@@ -363,7 +413,7 @@ type primaryMutationPresence struct {
 	present bool
 }
 
-func (c *Table) validatePrimaryMutationRequest(
+func (c *Table) validatePrimaryMutationPayload(
 	request *primaryMutationRequest,
 ) error {
 	if len(request.key) == 0 ||
@@ -380,9 +430,18 @@ func (c *Table) validatePrimaryMutationRequest(
 		return ErrDocumentTooLarge
 	}
 	if !c.options.OpaqueValues {
-		if err := vibejson.Validate(request.value); err != nil {
-			return err
-		}
+		return vibejson.Validate(request.value)
+	}
+	return nil
+}
+
+func (c *Table) validatePrimaryMutationRequest(
+	request *primaryMutationRequest,
+) error {
+	if err := c.validatePrimaryMutationPayload(request); err != nil {
+		return err
+	}
+	if request.kind == primaryMutationPut && !c.options.OpaqueValues {
 		return c.validatePrimarySchema(request.value)
 	}
 	return nil

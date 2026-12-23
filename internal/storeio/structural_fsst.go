@@ -98,6 +98,10 @@ func tryEncodeFSST(dst []byte, rows [][]byte, sc *fsstScratch) ([]byte, bool) {
 }
 
 func (c *StructuralColumn) parseFSST(body []byte) error {
+	return c.parseFSSTMode(body, true)
+}
+
+func (c *StructuralColumn) parseFSSTMode(body []byte, validate bool) error {
 	if len(body) < 1 {
 		return ErrStructuralCorrupt
 	}
@@ -126,11 +130,11 @@ func (c *StructuralColumn) parseFSST(body []byte) error {
 	}
 	for i := range symCnt {
 		l := int(dec.lens[i])
-		var v uint64
-		for b := range l {
-			v |= uint64(body[b]) << (b * 8)
+		if len(body) >= 8 {
+			dec.syms[i] = binary.LittleEndian.Uint64(body)
+		} else {
+			dec.syms[i] = loadUpTo8(body[:l])
 		}
-		dec.syms[i] = v
 		body = body[l:]
 	}
 	clear(dec.syms[symCnt:])
@@ -139,33 +143,51 @@ func (c *StructuralColumn) parseFSST(body []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := idx.validate(len(data)); err != nil {
-		return err
-	}
-	for row := range c.rows {
-		s, e, err := idx.rowSpan(row, len(data))
-		if err != nil {
+	if validate {
+		if err := idx.validate(len(data)); err != nil {
 			return err
 		}
-		p := s
-		for p < e {
-			code := data[p]
-			if code == fsstEscapeCode {
-				if p+1 >= e {
+		for row := range c.rows {
+			s, e, err := idx.rowSpan(row, len(data))
+			if err != nil {
+				return err
+			}
+			p := s
+			for p < e {
+				code := data[p]
+				if code == fsstEscapeCode {
+					if p+1 >= e {
+						return ErrStructuralCorrupt
+					}
+					p += 2
+					continue
+				}
+				if int(code) >= symCnt {
 					return ErrStructuralCorrupt
 				}
-				p += 2
-				continue
+				p++
 			}
-			if int(code) >= symCnt {
-				return ErrStructuralCorrupt
-			}
-			p++
 		}
 	}
 	dec.offsets = idx
 	dec.data = data
 	return nil
+}
+
+// decodedLen returns the exact decoded byte length of one compressed row.
+func (d *fsstDecoder) decodedLen(src []byte) int {
+	n := 0
+	for p := 0; p < len(src); {
+		code := src[p]
+		if code == fsstEscapeCode {
+			n++
+			p += 2
+			continue
+		}
+		n += int(d.lens[code])
+		p++
+	}
+	return n
 }
 
 // decode appends one compressed row's exact original bytes to dst.
@@ -248,17 +270,19 @@ type fsstTable struct {
 	maxByFirst [256]uint8
 }
 
+var fsstAllEscape [65536]uint8
+
+func init() {
+	for i := range fsstAllEscape {
+		fsstAllEscape[i] = fsstEscapeCode
+	}
+}
+
 func (t *fsstTable) reset() {
 	t.count = 0
-	for i := range t.short1 {
-		t.short1[i] = fsstEscapeCode
-	}
-	for i := range t.short2 {
-		t.short2[i] = fsstEscapeCode
-	}
-	for i := range t.hash {
-		t.hash[i] = fsstEscapeCode
-	}
+	copy(t.short1[:], fsstAllEscape[:len(t.short1)])
+	copy(t.short2[:], fsstAllEscape[:])
+	copy(t.hash[:], fsstAllEscape[:len(t.hash)])
 	clear(t.maxByFirst[:])
 }
 
@@ -382,6 +406,10 @@ func buildFSSTSampleInto(dst [][]byte, rows [][]byte) [][]byte {
 	}
 	dst = dst[:0]
 	step := max(1, len(rows)/512)
+	// Avoid power-of-two strides aliasing with cyclic column values (e.g. hosts[i%4] at 2048 rows).
+	if step > 1 && step&1 == 0 {
+		step--
+	}
 	used := 0
 	for i := 0; i < len(rows) && used < fsstSampleCap; i += step {
 		r := rows[i]
