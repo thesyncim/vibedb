@@ -388,8 +388,8 @@ func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
 			header := lease.Header()
 			if storeio.PrimaryLeafClassPayload(lease.Payload()) ==
 				storeio.CommonPrimaryLeafCompact {
-				stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-					header, lease.Payload(), c.storeID, pending.leafRoute.Bucket,
+				stripe, ok := storeio.AdmittedCachedCompactPrimaryStripePage(
+					header, lease.Page(), c.storeID, pending.leafRoute.Bucket,
 				)
 				if !ok {
 					pageBytes := len(lease.Page())
@@ -458,11 +458,13 @@ func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
 					leafHeader := stripe.Header()
 					leafHeader.Generation = generation
 					if renderErr == nil {
+						c.primaryUnifiedBuilder.SetBaseFSSTHint(&stripe)
 						image, renderErr =
 							storeio.EncodeBestCompactPrimaryStripe(
 								c.primaryLeafScratch, leafHeader, c.storeID,
 								records, c.primaryUnifiedBuilder,
 							)
+						c.primaryUnifiedBuilder.SetBaseFSSTHint(nil)
 						if renderErr != nil {
 							renderErr = fmt.Errorf(
 								"encode compact checkpoint bucket=%d rows=%d: %w",
