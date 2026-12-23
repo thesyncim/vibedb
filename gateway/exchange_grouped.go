@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
@@ -248,25 +249,38 @@ func (e *Executor) fanoutRepartitionGrouped(
 	for i := range columns {
 		columns[i] = shardservice.Column{Name: pl.aggHeaders[i], TypeOID: exchangeJSONOID}
 	}
-	e.metrics.observeResult(totals.rows, totals.bytes)
+	e.metrics.observeResult(totals.rows.Load(), totals.bytes.Load())
 	return &Result{Kind: shardservice.ResponseRows, Columns: columns, Rows: rows}, nil
 }
 
 type exchangeResultTotals struct {
-	mu    sync.Mutex
-	rows  uint64
-	bytes uint64
+	rows  atomic.Uint64
+	bytes atomic.Uint64
+}
+
+func addAtomicBounded(counter *atomic.Uint64, delta uint64) (uint64, bool) {
+	for {
+		cur := counter.Load()
+		if ^uint64(0)-cur < delta {
+			return 0, false
+		}
+		next := cur + delta
+		if counter.CompareAndSwap(cur, next) {
+			return next, true
+		}
+	}
 }
 
 func (t *exchangeResultTotals) add(profile Profile, rows, bytes uint64) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if ^uint64(0)-t.rows < rows || ^uint64(0)-t.bytes < bytes {
+	totalRows, ok := addAtomicBounded(&t.rows, rows)
+	if !ok {
 		return ErrResultLimit
 	}
-	t.rows += rows
-	t.bytes += bytes
-	return checkAggregate(profile, t.rows, t.bytes)
+	totalBytes, ok := addAtomicBounded(&t.bytes, bytes)
+	if !ok {
+		return ErrResultLimit
+	}
+	return checkAggregate(profile, totalRows, totalBytes)
 }
 
 func consumeReducedPartition(
@@ -322,13 +336,16 @@ func runExchangePartitions(
 	jobs := make(chan int)
 	workers := min(max(1, concurrency), partitions)
 	var wait sync.WaitGroup
-	var once sync.Once
-	var firstErr error
+	errs := make([]error, partitions)
+	var failed atomic.Bool
 	for range workers {
 		wait.Go(func() {
 			for partition := range jobs {
 				if err := operation(workCtx, partition); err != nil {
-					once.Do(func() { firstErr = err; cancel() })
+					errs[partition] = err
+					if failed.CompareAndSwap(false, true) {
+						cancel()
+					}
 					return
 				}
 			}
@@ -343,8 +360,10 @@ func runExchangePartitions(
 	}
 	close(jobs)
 	wait.Wait()
-	if firstErr != nil {
-		return firstErr
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
 	}
 	return ctx.Err()
 }
@@ -401,24 +420,23 @@ func (e *Executor) fanoutReplicatedRepartitionGrouped(
 		partCh[i] = make(chan colwire.Rows, 16)
 	}
 
-	var (
-		errMu         sync.Mutex
-		firstErr      error
-		tsMu          sync.Mutex
-		maxObservedTS hlc.Timestamp
-		columnsMu     sync.Mutex
-		columns       []shardservice.Column
-	)
+	// Each producer writes only into its own cache-line-padded slot; metadata
+	// is merged lock-free after all producers finish.
+	type repartitionProducerSlot struct {
+		maxTS   hlc.Timestamp
+		columns []shardservice.Column
+		_       [64]byte
+	}
+	producerSlots := make([]repartitionProducerSlot, len(pl.calls))
+	var firstErr atomic.Pointer[error]
 	recordErr := func(err error) {
 		if err == nil {
 			return
 		}
-		errMu.Lock()
-		if firstErr == nil {
-			firstErr = err
+		cp := err
+		if firstErr.CompareAndSwap(nil, &cp) {
 			cancel()
 		}
-		errMu.Unlock()
 	}
 
 	// Start parallel hash-partition reducer workers.
@@ -457,6 +475,7 @@ func (e *Executor) fanoutReplicatedRepartitionGrouped(
 			if err != nil {
 				return err
 			}
+			slot := &producerSlots[idx]
 			buckets := make([][]int, partitions)
 			var places []uint32
 			return e.client.DoBatches(sctx, pl.calls[idx].address, &req, func(batch *shardservice.ShardResponse) error {
@@ -465,18 +484,12 @@ func (e *Executor) fanoutReplicatedRepartitionGrouped(
 				}
 				if obsTS := batch.ObservedTimestamp(); !obsTS.IsEmpty() {
 					e.observeShardTimestamp(obsTS)
-					tsMu.Lock()
-					if maxObservedTS.Less(obsTS) {
-						maxObservedTS = obsTS
+					if slot.maxTS.Less(obsTS) {
+						slot.maxTS = obsTS
 					}
-					tsMu.Unlock()
 				}
-				if len(batch.Columns) > 0 {
-					columnsMu.Lock()
-					if len(columns) == 0 {
-						columns = batch.Columns
-					}
-					columnsMu.Unlock()
+				if len(slot.columns) == 0 && len(batch.Columns) > 0 {
+					slot.columns = batch.Columns
 				}
 				if batch.Rows.Len() == 0 {
 					return nil
@@ -496,12 +509,17 @@ func (e *Executor) fanoutReplicatedRepartitionGrouped(
 				for row, part := range places {
 					buckets[part] = append(buckets[part], row)
 				}
+				totalRows := owned.Len()
 				for part, positions := range buckets {
 					if len(positions) == 0 {
 						continue
 					}
+					partBatch := owned
+					if len(positions) != totalRows {
+						partBatch = owned.Select(positions)
+					}
 					select {
-					case partCh[part] <- owned.Select(positions):
+					case partCh[part] <- partBatch:
 					case <-pctx.Done():
 						return pctx.Err()
 					}
@@ -515,11 +533,22 @@ func (e *Executor) fanoutReplicatedRepartitionGrouped(
 	}
 	reducerWG.Wait()
 
-	if firstErr != nil {
-		return nil, firstErr
+	if errPtr := firstErr.Load(); errPtr != nil {
+		return nil, *errPtr
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+
+	var maxObservedTS hlc.Timestamp
+	var columns []shardservice.Column
+	for i := range producerSlots {
+		if maxObservedTS.Less(producerSlots[i].maxTS) {
+			maxObservedTS = producerSlots[i].maxTS
+		}
+		if len(columns) == 0 && len(producerSlots[i].columns) > 0 {
+			columns = producerSlots[i].columns
+		}
 	}
 
 	var totalRows, totalBytes uint64

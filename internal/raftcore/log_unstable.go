@@ -48,8 +48,14 @@ type unstable struct {
 	// entries[:offsetInProgress-offset] are being written to storage.
 	// Like offset, offsetInProgress is exclusive, meaning that it
 	// contains the index following the largest in-progress entry.
-	// Invariant: offset <= offsetInProgress
+	// offsetInProgress is exclusive, meaning that it contains the index following
+	// the largest in-progress entry. Invariant: offset <= offsetInProgress
 	offsetInProgress uint64
+
+	// syncReuse enables reusing syncBase across synchronous Advance boundaries.
+	// It is cleared in Advance only after len(entries) == 0.
+	syncReuse bool
+	syncBase  []*pb.Entry
 
 	logger Logger
 }
@@ -198,12 +204,40 @@ func (u *unstable) restore(s *pb.Snapshot) {
 	u.snapshotInProgress = false
 }
 
+func (u *unstable) releaseSyncBase() {
+	if len(u.entries) == 0 && u.syncBase != nil {
+		clear(u.syncBase[:cap(u.syncBase)])
+	}
+}
+
+func (u *unstable) appendOne(e *pb.Entry) {
+	if e.GetIndex() == u.offset+uint64(len(u.entries)) {
+		if len(u.entries) == 0 && u.syncReuse && u.syncBase != nil && cap(u.syncBase) >= 1 {
+			u.entries = append(u.syncBase[:0], e)
+		} else {
+			u.entries = append(u.entries, e)
+		}
+		if u.syncReuse && cap(u.entries) <= 64 && cap(u.entries) > cap(u.syncBase) {
+			u.syncBase = u.entries
+		}
+		return
+	}
+	u.truncateAndAppend([]*pb.Entry{e})
+}
+
 func (u *unstable) truncateAndAppend(ents []*pb.Entry) {
 	fromIndex := ents[0].GetIndex()
 	switch {
 	case fromIndex == u.offset+uint64(len(u.entries)):
 		// fromIndex is the next index in the u.entries, so append directly.
-		u.entries = append(u.entries, ents...)
+		if len(u.entries) == 0 && u.syncReuse && u.syncBase != nil && len(ents) <= cap(u.syncBase) {
+			u.entries = append(u.syncBase[:0], ents...)
+		} else {
+			u.entries = append(u.entries, ents...)
+		}
+		if u.syncReuse && cap(u.entries) <= 64 && cap(u.entries) > cap(u.syncBase) {
+			u.syncBase = u.entries
+		}
 	case fromIndex <= u.offset:
 		u.logger.Infof("replace the unstable entries from index %d", fromIndex)
 		// The log is being truncated to before our current offset

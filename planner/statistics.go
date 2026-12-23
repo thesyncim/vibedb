@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/big"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 	"unsafe"
@@ -613,13 +614,63 @@ func AppendCanonicalStatisticNumber(dst, value []byte) ([]byte, error) {
 		}
 	}
 
+	adjustment := -fractionDigits + trailingZeros + significantDigits - 1
+	expBytes := value[exponentAt:]
+	if exponentAt < len(value) {
+		expBytes = value[exponentAt+1:]
+	}
+	var expInt int64
+	fastExp := len(value) < (1 << 30)
+	if fastExp && exponentAt < len(value) {
+		negExp := false
+		i := 0
+		if expBytes[0] == '-' {
+			negExp = true
+			i = 1
+		} else if expBytes[0] == '+' {
+			i = 1
+		}
+		if len(expBytes)-i > 17 {
+			fastExp = false
+		} else {
+			var mag int64
+			for ; i < len(expBytes); i++ {
+				mag = mag*10 + int64(expBytes[i]-'0')
+			}
+			if negExp {
+				expInt = -mag
+			} else {
+				expInt = mag
+			}
+		}
+	}
+	if fastExp {
+		expTotal := expInt + adjustment
+		if negative {
+			dst = append(dst, '-')
+		}
+		dst = append(dst, value[first])
+		if significantDigits > 1 {
+			dst = append(dst, '.')
+			for index := first + 1; index <= last; index++ {
+				if value[index] != '.' {
+					dst = append(dst, value[index])
+				}
+			}
+		}
+		if expTotal != 0 {
+			dst = append(dst, 'e')
+			dst = strconv.AppendInt(dst, expTotal, 10)
+		}
+		return dst, nil
+	}
+
 	var exponent big.Int
 	if exponentAt < len(value) {
-		if _, ok := exponent.SetString(byteview.String(value[exponentAt+1:]), 10); !ok {
+		if _, ok := exponent.SetString(byteview.String(expBytes), 10); !ok {
 			return dst, errors.New("number has an invalid exponent")
 		}
 	}
-	adjustment := -fractionDigits + trailingZeros + significantDigits - 1
 	var adjustmentInteger big.Int
 	adjustmentInteger.SetInt64(adjustment)
 	exponent.Add(&exponent, &adjustmentInteger)

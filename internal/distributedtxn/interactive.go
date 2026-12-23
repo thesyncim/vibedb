@@ -227,6 +227,7 @@ type InteractiveCoordinator struct {
 	scanValidator ScanFenceValidator
 	// Bind optional scan capabilities once for the life of the participant.
 	pager       scratchPager
+	colPager    ParticipantColumnPager
 	pageSupport interface{ SupportsKeyPages() bool }
 	// spans reports that the participant validates read spans.
 	spans         bool
@@ -278,6 +279,7 @@ func NewInteractiveCoordinator(cfg InteractiveConfig) (*InteractiveCoordinator, 
 		cfg: cfg,
 	}
 	coord.pager, _ = cfg.Participants.(scratchPager)
+	coord.colPager, _ = cfg.Participants.(ParticipantColumnPager)
 	coord.pageSupport, _ = cfg.Participants.(interface{ SupportsKeyPages() bool })
 	coord.spans = CanValidateSpans(cfg.Participants)
 	if !coord.spans {

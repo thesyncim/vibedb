@@ -345,8 +345,8 @@ type Runtime struct {
 	publishedFrontendDrainCutValid  bool
 	publishedFrontendDrainSource    publishedFrontendDrainSource
 	publishedFrontendDrainSourceOK  bool
-	controlRosterMu                 sync.RWMutex
-	controlRoster                   map[rafttransport.NodeID]map[uint64]struct{}
+	controlRosterMu                 sync.Mutex
+	controlRoster                   atomic.Pointer[controlRosterSnapshot]
 	controlReadDeadline             rafttransport.DeadlineFunc
 	controlWriteDeadline            rafttransport.DeadlineFunc
 	controlHandshakeDeadline        rafttransport.DeadlineFunc

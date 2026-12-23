@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unsafe"
 
 	"github.com/thesyncim/vibejson"
 )
@@ -360,6 +361,47 @@ func TestSetKernelOverflowGuards(t *testing.T) {
 	}
 }
 
+func TestSetKernelSwissTableCapacityAndLoad(t *testing.T) {
+	cases := []struct {
+		entries   int
+		wantSlots int
+	}{
+		{0, 0},
+		{1, 16},
+		{14, 16},
+		{15, 32},
+		{28, 32},
+		{29, 64},
+		{65536, 131072},
+	}
+	for _, tc := range cases {
+		got, err := setTableCapacity(tc.entries)
+		if err != nil {
+			t.Fatalf("setTableCapacity(%d): %v", tc.entries, err)
+		}
+		if got != tc.wantSlots {
+			t.Fatalf("setTableCapacity(%d) = %d, want %d", tc.entries, got, tc.wantSlots)
+		}
+		if tc.entries > 0 {
+			maxAllowed := (got * int(swissMaxLoadNum)) / int(swissMaxLoadDen)
+			if tc.entries > maxAllowed {
+				t.Fatalf("entries %d exceeds 87.5%% load %d for %d slots", tc.entries, maxAllowed, got)
+			}
+		}
+	}
+	// Verify retained byte charge includes 1-byte ctrl per slot plus 16-byte mirror tail.
+	const entries = 28
+	const slots = 32
+	got := setWorkspaceRetainedBytes(slots, entries, entries)
+	withoutCtrl := int64(slots)*int64(unsafe.Sizeof(uint32(0))) +
+		int64(entries)*int64(unsafe.Sizeof(setHashEntry{})) +
+		int64(entries)*int64(unsafe.Sizeof(setRowRef{}))
+	if got != withoutCtrl+int64(slots+swissGroupWidth) {
+		t.Fatalf("setWorkspaceRetainedBytes(%d,%d,%d) = %d, want %d",
+			slots, entries, entries, got, withoutCtrl+int64(slots+swissGroupWidth))
+	}
+}
+
 func TestSetKernelCancellationPublishesNothingAndRecovers(t *testing.T) {
 	left := buildSetTestSpool(t, [][]string{{`1`}, {`2`}, {`3`}})
 	right := buildSetTestSpool(t, [][]string{{`2`}, {`4`}})
@@ -566,15 +608,15 @@ func TestSetKernelRaceSafeIndependentExecutorsAndCancellation(t *testing.T) {
 var setSink int
 
 type setTestCapacities struct {
-	slots, entries, selected int
-	columns, data            int
+	ctrl, slots, entries, selected int
+	columns, data                  int
 }
 
 func setExecutorCapacities(e *setExecutor) setTestCapacities {
 	return setTestCapacities{
-		slots: cap(e.workspace.slots), entries: cap(e.workspace.entries),
-		selected: cap(e.workspace.selected), columns: cap(e.result.columns),
-		data: e.result.dataCapacity(),
+		ctrl: cap(e.workspace.ctrl), slots: cap(e.workspace.slots),
+		entries: cap(e.workspace.entries), selected: cap(e.workspace.selected),
+		columns: cap(e.result.columns), data: e.result.dataCapacity(),
 	}
 }
 

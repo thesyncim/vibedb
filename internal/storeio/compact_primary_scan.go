@@ -111,7 +111,7 @@ func (d *CompactPrimaryScanDecoder) prepare(
 		d.shapes[shape] = meta
 		streamRaw := entry.streamRaw
 		for hole := 0; hole < entry.template.holes; hole++ {
-			stream, admitted := admittedCompactStream(streamRaw)
+			stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 			if !admitted || !stream.matchesShapeRows(entry.rows, v.rows) {
 				return
 			}

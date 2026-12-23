@@ -71,10 +71,16 @@ type distributedMetricsSlot struct {
 	faults          atomic.Uint64
 }
 
+type distributedMetricsView struct {
+	slots  []*distributedMetricsSlot
+	active []int
+}
+
 type DistributedMetrics struct {
 	opener DistributedMetricsOpen
-	mu     sync.RWMutex
-	slots  []distributedMetricsSlot
+	mu     sync.Mutex
+	view   atomic.Pointer[distributedMetricsView]
+	slots  []*distributedMetricsSlot
 	active []int
 }
 
@@ -119,7 +125,10 @@ func NewDistributedMetrics(opener DistributedMetricsOpen, routes []ReplicatedRou
 	if count > AbsoluteMaxDistributedMetricSamples-len(nodes) {
 		return nil, ErrDistributedMetrics
 	}
-	metrics := &DistributedMetrics{opener: opener, slots: make([]distributedMetricsSlot, count+len(nodes))}
+	metrics := &DistributedMetrics{opener: opener, slots: make([]*distributedMetricsSlot, count+len(nodes))}
+	for i := range metrics.slots {
+		metrics.slots[i] = &distributedMetricsSlot{}
+	}
 	index := 0
 	for _, route := range routes {
 		for _, endpoint := range route.Replicas {
@@ -147,6 +156,7 @@ func NewDistributedMetrics(opener DistributedMetricsOpen, routes []ReplicatedRou
 	for index := range metrics.active {
 		metrics.active[index] = index
 	}
+	metrics.view.Store(&distributedMetricsView{slots: metrics.slots, active: metrics.active})
 	return metrics, nil
 }
 
@@ -154,9 +164,10 @@ func (metrics *DistributedMetrics) Len() int {
 	if metrics == nil {
 		return 0
 	}
-	metrics.mu.RLock()
-	defer metrics.mu.RUnlock()
-	return len(metrics.active)
+	if v := metrics.view.Load(); v != nil {
+		return len(v.active)
+	}
+	return 0
 }
 
 // UpdateNodeAggregates replaces the node-aggregate directory with the current
@@ -194,7 +205,7 @@ func (metrics *DistributedMetrics) UpdateNodeAggregates(endpoints []ReplicatedEn
 	missing := 0
 	indices := make(map[distributedMetricsNodeIdentity]int, len(unique))
 	for index := range metrics.slots {
-		slot := &metrics.slots[index]
+		slot := metrics.slots[index]
 		if !slot.nodeAggregate {
 			continue
 		}
@@ -222,7 +233,7 @@ func (metrics *DistributedMetrics) UpdateNodeAggregates(endpoints []ReplicatedEn
 		index, found := indices[identity]
 		if !found {
 			index = len(metrics.slots)
-			metrics.slots = append(metrics.slots, distributedMetricsSlot{
+			metrics.slots = append(metrics.slots, &distributedMetricsSlot{
 				node: endpoint.Node, nodeIncarnation: endpoint.NodeIncarnation,
 				controlAddress: endpoint.ControlAddress, nodeAggregate: true,
 			})
@@ -230,7 +241,12 @@ func (metrics *DistributedMetrics) UpdateNodeAggregates(endpoints []ReplicatedEn
 			continue
 		}
 		if metrics.slots[index].controlAddress == "" {
-			metrics.slots[index].controlAddress = endpoint.ControlAddress
+			old := metrics.slots[index]
+			metrics.slots[index] = &distributedMetricsSlot{
+				group: old.group, member: old.member, node: old.node,
+				nodeIncarnation: old.nodeIncarnation, controlAddress: endpoint.ControlAddress,
+				nodeAggregate: old.nodeAggregate,
+			}
 		}
 	}
 	active := make([]int, 0, len(metrics.slots))
@@ -243,7 +259,10 @@ func (metrics *DistributedMetrics) UpdateNodeAggregates(endpoints []ReplicatedEn
 		identity := distributedMetricsNodeIdentity{node: endpoint.Node, incarnation: endpoint.NodeIncarnation}
 		active = append(active, indices[identity])
 	}
+	slotsSnap := make([]*distributedMetricsSlot, len(metrics.slots))
+	copy(slotsSnap, metrics.slots)
 	metrics.active = active
+	metrics.view.Store(&distributedMetricsView{slots: slotsSnap, active: active})
 	return nil
 }
 
@@ -253,15 +272,13 @@ func (metrics *DistributedMetrics) RefreshOne(ctx context.Context, index int) er
 	if metrics == nil || ctx == nil {
 		return ErrDistributedMetrics
 	}
-	metrics.mu.RLock()
-	if index < 0 || index >= len(metrics.active) {
-		metrics.mu.RUnlock()
+	view := metrics.view.Load()
+	if view == nil || index < 0 || index >= len(view.active) {
 		return ErrDistributedMetrics
 	}
-	slot := &metrics.slots[metrics.active[index]]
+	slot := view.slots[view.active[index]]
 	node, nodeIncarnation, controlAddress := slot.node, slot.nodeIncarnation, slot.controlAddress
 	group, member, nodeAggregate := slot.group, slot.member, slot.nodeAggregate
-	metrics.mu.RUnlock()
 	if !slot.refreshing.CompareAndSwap(false, true) {
 		return ErrDistributedMetrics
 	}
@@ -474,15 +491,13 @@ func (metrics *DistributedMetrics) snapshotAt(index int) (DistributedMetricsSamp
 	if metrics == nil {
 		return DistributedMetricsSample{}, [9]uint64{}, [27]uint64{}, [4]uint64{}, ErrDistributedMetrics
 	}
-	metrics.mu.RLock()
-	if index < 0 || index >= len(metrics.active) {
-		metrics.mu.RUnlock()
+	view := metrics.view.Load()
+	if view == nil || index < 0 || index >= len(view.active) {
 		return DistributedMetricsSample{}, [9]uint64{}, [27]uint64{}, [4]uint64{}, ErrDistributedMetrics
 	}
-	slot := &metrics.slots[metrics.active[index]]
+	slot := view.slots[view.active[index]]
 	group, member, node, nodeAggregate := slot.group, slot.member, slot.node, slot.nodeAggregate
 	nodeIncarnation := slot.nodeIncarnation
-	metrics.mu.RUnlock()
 	var values [9]uint64
 	var stages [27]uint64
 	var budget [4]uint64

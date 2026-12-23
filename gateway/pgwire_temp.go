@@ -496,15 +496,70 @@ func (p *gatewayTempDirectStatement) Close() error {
 
 // --- 2. Hybrid SELECT (JOIN / Subquery / CTE across RF3 perm + temp) ---------
 
+type hybridPermBatchScratch struct {
+	cols     [][]query.Cell
+	arena    []byte
+	decoded  []byte
+	pointers []vibejson.CompiledPointer
+	names    []string
+}
+
+func (sc *hybridPermBatchScratch) ensureCols(cols []string) error {
+	if len(sc.names) == len(cols) && slices.Equal(sc.names, cols) {
+		return nil
+	}
+	sc.names = append(sc.names[:0], cols...)
+	if cap(sc.cols) < len(cols) {
+		sc.cols = make([][]query.Cell, len(cols))
+	} else {
+		sc.cols = sc.cols[:len(cols)]
+	}
+	if cap(sc.pointers) < len(cols) {
+		sc.pointers = make([]vibejson.CompiledPointer, len(cols))
+	} else {
+		sc.pointers = sc.pointers[:len(cols)]
+	}
+	var ptrBuf []byte
+	for i, name := range cols {
+		ptrBuf = append(ptrBuf[:0], '/')
+		for j := 0; j < len(name); j++ {
+			switch name[j] {
+			case '~':
+				ptrBuf = append(ptrBuf, '~', '0')
+			case '/':
+				ptrBuf = append(ptrBuf, '~', '1')
+			default:
+				ptrBuf = append(ptrBuf, name[j])
+			}
+		}
+		ptr, err := vibejson.CompilePointer(string(ptrBuf))
+		if err != nil {
+			sc.names = nil
+			return err
+		}
+		sc.pointers[i] = ptr
+	}
+	return nil
+}
+
 type gatewayHybridSelectStatement struct {
-	session    *postgresSession
-	compiled   *query.Statement
-	tree       *sqlast.SelectStmt
-	tempRefs   []string
-	permRefs   []string
-	explain    bool
-	analyze    bool
-	paramTypes []driver.ParamType
+	session     *postgresSession
+	compiled    *query.Statement
+	tree        *sqlast.SelectStmt
+	tempRefs    []string
+	permRefs    []string
+	batchedCols map[string][]string
+	permSQL     []string
+	tempScratch []driver.TempTableBatchScratch
+	permBatches []hybridPermBatchScratch
+	permColBuf  [][][]query.Cell
+	batches     []query.TableBatch
+	exec        query.Exec
+	execInUse   bool
+	releaseFn   func() error
+	explain     bool
+	analyze     bool
+	paramTypes  []driver.ParamType
 	// columnTypes is as in postgresStatement.
 	columnTypes []sqlast.SQLType
 	named       []query.NamedSnapshot
@@ -534,30 +589,99 @@ func (s *postgresSession) prepareHybridSelect(
 		return nil, err
 	}
 	tree := parsed.Select
-	var compiled *query.Statement
-	var err error
-	if len(queryParameterTypes) == 0 {
-		compiled, err = query.PrepareParsedStatement(text, tree)
-	} else {
-		compiled, err = query.PrepareParsedStatementWithParameterTypes(text, tree, queryParameterTypes)
+	var (
+		compiled    *query.Statement
+		batchedCols map[string][]string
+		permSQL     []string
+		tempScratch []driver.TempTableBatchScratch
+		permBatches []hybridPermBatchScratch
+		permColBuf  [][][]query.Cell
+		err         error
+	)
+	if live := coordinatorLiveColumns(tree); live != nil && allHybridTablesInMap(tempRefs, permRefs, live) {
+		compiled, err = query.PrepareTableBatchJoin(text, tree, queryParameterTypes, live)
+		if err != nil {
+			return nil, err
+		}
+		if compiled.ReadsTableBatches() {
+			batchedCols = live
+			tempScratch = make([]driver.TempTableBatchScratch, len(tempRefs))
+			permBatches = make([]hybridPermBatchScratch, len(permRefs))
+			permColBuf = make([][][]query.Cell, len(permRefs))
+			permSQL = make([]string, len(permRefs))
+			for i, permRef := range permRefs {
+				permSQL[i] = buildHybridPermSelectSQL(permRef, live[permRef])
+			}
+		}
 	}
-	if err != nil {
-		return nil, err
+	if compiled == nil {
+		if len(queryParameterTypes) == 0 {
+			compiled, err = query.PrepareParsedStatement(text, tree)
+		} else {
+			compiled, err = query.PrepareParsedStatementWithParameterTypes(text, tree, queryParameterTypes)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	st := &gatewayHybridSelectStatement{
-		session:    s,
-		compiled:   compiled,
-		tree:       tree,
-		tempRefs:   tempRefs,
-		permRefs:   permRefs,
-		explain:    parsed.Explain,
-		analyze:    parsed.Analyze,
-		paramTypes: postgresSelectParameterTypes(compiled),
+		session:     s,
+		compiled:    compiled,
+		tree:        tree,
+		tempRefs:    tempRefs,
+		permRefs:    permRefs,
+		batchedCols: batchedCols,
+		permSQL:     permSQL,
+		tempScratch: tempScratch,
+		permBatches: permBatches,
+		permColBuf:  permColBuf,
+		explain:     parsed.Explain,
+		analyze:     parsed.Analyze,
+		paramTypes:  postgresSelectParameterTypes(compiled),
 
 		columnTypes: inferredParameterTypes(columnTypes),
 	}
+	st.releaseFn = func() error {
+		st.execInUse = false
+		if st.closed {
+			st.exec.Release()
+		}
+		return nil
+	}
 	s.statements[st] = struct{}{}
 	return st, nil
+}
+
+func allHybridTablesInMap(tempRefs, permRefs []string, live map[string][]string) bool {
+	for _, name := range tempRefs {
+		if _, ok := live[name]; !ok {
+			return false
+		}
+	}
+	for _, name := range permRefs {
+		if _, ok := live[name]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func buildHybridPermSelectSQL(tableName string, cols []string) string {
+	var b strings.Builder
+	b.WriteString("SELECT ")
+	if len(cols) == 0 {
+		b.WriteString("NULL")
+	} else {
+		for i, col := range cols {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString(quoteSQLIdentifier(col))
+		}
+	}
+	b.WriteString(" FROM ")
+	b.WriteString(quoteSQLIdentifier(tableName))
+	return b.String()
 }
 
 func (s *postgresSession) validatePermanentTablesExist(ctx context.Context, permRefs []string) error {
@@ -652,6 +776,9 @@ func (p *gatewayHybridSelectStatement) Close() error {
 		p.compiled.Release()
 		p.compiled = nil
 	}
+	if !p.execInUse {
+		p.exec.Release()
+	}
 	delete(p.session.statements, p)
 	return nil
 }
@@ -674,7 +801,13 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 		return err
 	}
 	if s.activeRole != "" && len(p.permRefs) > 0 {
-		checks := make([]driver.RBACRequirement, len(p.permRefs))
+		var checkStack [8]driver.RBACRequirement
+		var checks []driver.RBACRequirement
+		if len(p.permRefs) <= len(checkStack) {
+			checks = checkStack[:len(p.permRefs)]
+		} else {
+			checks = make([]driver.RBACRequirement, len(p.permRefs))
+		}
 		for i, tbl := range p.permRefs {
 			checks[i] = driver.RBACRequirement{Table: tbl, Priv: uint8(sqlast.PrivSelect)}
 		}
@@ -700,38 +833,72 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 	}
 
 	started := time.Now()
-	named := p.named[:0]
-	for _, tempRef := range p.tempRefs {
-		snap, ok, snapErr := s.tempSession.TempTableSnapshot(ctx, tempRef)
-		if snapErr != nil {
-			return snapErr
+	var src query.Source
+	if p.batchedCols != nil {
+		batches := p.batches[:0]
+		for i, tempRef := range p.tempRefs {
+			batch, ok, batchErr := s.tempSession.TempTableBatchInto(ctx, tempRef, p.batchedCols[tempRef], &p.tempScratch[i])
+			if batchErr != nil {
+				return batchErr
+			}
+			if !ok {
+				return fmt.Errorf("%w: %q", driver.ErrTableNotFound, tempRef)
+			}
+			batches = append(batches, batch)
 		}
-		if !ok {
-			return fmt.Errorf("%w: %q", driver.ErrTableNotFound, tempRef)
+		for i, permRef := range p.permRefs {
+			batch, fetchErr := s.buildPermanentTableBatchInto(ctx, permRef, p.permSQL[i], p.batchedCols[permRef], &p.permBatches[i], &p.permColBuf[i])
+			if fetchErr != nil {
+				return fetchErr
+			}
+			batches = append(batches, batch)
 		}
-		named = append(named, query.NamedSnapshot{Name: tempRef, Snapshot: snap})
+		p.batches = batches
+		src = query.FromTableBatches(batches)
+	} else {
+		named := p.named[:0]
+		for _, tempRef := range p.tempRefs {
+			snap, ok, snapErr := s.tempSession.TempTableSnapshot(ctx, tempRef)
+			if snapErr != nil {
+				return snapErr
+			}
+			if !ok {
+				return fmt.Errorf("%w: %q", driver.ErrTableNotFound, tempRef)
+			}
+			named = append(named, query.NamedSnapshot{Name: tempRef, Snapshot: snap})
+		}
+		for _, permRef := range p.permRefs {
+			var snap store.Snapshot
+			var fetchErr error
+			snap, p.permScratch, fetchErr = s.buildPermanentTableSnapshotInto(ctx, permRef, p.permScratch)
+			if fetchErr != nil {
+				return fetchErr
+			}
+			named = append(named, query.NamedSnapshot{Name: permRef, Snapshot: snap})
+		}
+		p.named = named
+		driving := p.compiled.Table()
+		if driving == "" {
+			if len(p.permRefs) > 0 {
+				driving = p.permRefs[0]
+			} else if len(p.tempRefs) > 0 {
+				driving = p.tempRefs[0]
+			}
+		}
+		src = query.FromNamedSnapshots(named, driving)
 	}
 
-	for _, permRef := range p.permRefs {
-		var snap store.Snapshot
-		var fetchErr error
-		snap, p.permScratch, fetchErr = s.buildPermanentTableSnapshotInto(ctx, permRef, p.permScratch)
-		if fetchErr != nil {
-			return fetchErr
-		}
-		named = append(named, query.NamedSnapshot{Name: permRef, Snapshot: snap})
+	var exec *query.Exec
+	var release func() error
+	if !p.execInUse {
+		p.execInUse = true
+		exec = &p.exec
+		release = p.releaseFn
+	} else {
+		exec = &query.Exec{}
+		release = func() error { exec.Release(); return nil }
 	}
-	p.named = named
-
-	driving := p.compiled.Table()
-	if driving == "" {
-		if len(p.permRefs) > 0 {
-			driving = p.permRefs[0]
-		} else if len(p.tempRefs) > 0 {
-			driving = p.tempRefs[0]
-		}
-	}
-	exec := &query.Exec{Options: query.ExecOptions{
+	exec.Options = query.ExecOptions{
 		Clock:             p.session.clock.current,
 		Cancel:            s.flag,
 		Memory:            s.statementMemory(),
@@ -741,10 +908,10 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 		SpillBytes:        s.tempFileLimit,
 		Sequences:         s.sequenceSession(),
 		Extensions:        s.queryExtensions(),
-	}}
-	cursor, runErr := p.compiled.RunInto(exec, query.FromNamedSnapshots(named, driving), args)
+	}
+	cursor, runErr := p.compiled.RunInto(exec, src, args)
 	if runErr != nil {
-		exec.Release()
+		_ = release()
 		return runErr
 	}
 	if p.explain && p.analyze {
@@ -753,7 +920,7 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 			returned++
 		}
 		stats := exec.Stats
-		exec.Release()
+		_ = release()
 		plan, planErr := p.compiled.ExplainAnalyze(query.ExplainOptions{}, query.ExplainAnalysis{
 			ElapsedNanoseconds: time.Since(started).Nanoseconds(),
 			Rows:               returned,
@@ -765,11 +932,123 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 		}
 		return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
 	}
-	if setErr := rows.SetMaterialized(cursor, func() error { exec.Release(); return nil }); setErr != nil {
-		exec.Release()
+	if setErr := rows.SetMaterialized(cursor, release); setErr != nil {
+		_ = release()
 		return setErr
 	}
 	return nil
+}
+
+// buildPermanentTableBatchInto reads only the live projected columns of a
+// permanent RF3 cluster table directly into a query.TableBatch without building
+// a store.Builder or store.Table snapshot.
+func (s *postgresSession) buildPermanentTableBatchInto(
+	ctx context.Context,
+	tableName string,
+	scanSQL string,
+	cols []string,
+	scratch *hybridPermBatchScratch,
+	colBuf *[][]query.Cell,
+) (query.TableBatch, error) {
+	var totalBytes int64
+	budget := s.intermediate
+	if budget == 0 {
+		budget = query.DefaultIntermediateBytes
+	}
+
+	if s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write == nil) {
+		if s.backend == nil || s.backend.Executor == nil || s.backend.Executor.catalog == nil {
+			return query.TableBatch{}, ErrNoCatalog
+		}
+		catalogSnap := s.backend.Executor.catalog.Current()
+		if catalogSnap == nil {
+			return query.TableBatch{}, ErrNoCatalog
+		}
+		if err := scratch.ensureCols(cols); err != nil {
+			return query.TableBatch{}, err
+		}
+		for c := range cols {
+			scratch.cols[c] = scratch.cols[c][:0]
+		}
+		scratch.arena = scratch.arena[:0]
+		scratch.decoded = scratch.decoded[:0]
+		dtx := s.distTx
+		if dtx == nil {
+			var beginErr error
+			dtx, beginErr = s.beginStandaloneTx(ctx, driver.TxOptions{ReadOnly: true})
+			if beginErr != nil {
+				return query.TableBatch{}, beginErr
+			}
+			defer func() { _ = dtx.Rollback(ctx) }()
+		}
+		token := dtx.txn.EnterStatement()
+		defer endDistributedStatement(ctx, dtx.txn, token)
+		nrows := 0
+		scanErr := dtx.scanTable(ctx, catalogSnap, tableName, nil, func(_ uint64, _ int, b *tableaccess.RowBatch) error {
+			for i := range b.Len() {
+				doc := b.Doc(i)
+				for c := range cols {
+					raw, ok, err := scratch.pointers[c].GetRawTrusted(doc)
+					if err != nil {
+						return err
+					}
+					if !ok {
+						scratch.cols[c] = append(scratch.cols[c], query.Cell{})
+						continue
+					}
+					rb := raw.Bytes()
+					if err := admitHybridDocBytes(&totalBytes, budget, len(rb)); err != nil {
+						return err
+					}
+					start := len(scratch.arena)
+					scratch.arena = append(scratch.arena, rb...)
+					cell, parseErr := query.ParseJSONCellInto(scratch.arena[start:len(scratch.arena):len(scratch.arena)], &scratch.decoded)
+					if parseErr != nil {
+						return parseErr
+					}
+					scratch.cols[c] = append(scratch.cols[c], cell)
+				}
+				nrows++
+			}
+			return nil
+		})
+		if scanErr != nil {
+			return query.TableBatch{}, scanErr
+		}
+		return query.TableBatch{Table: tableName, Rows: nrows, Columns: scratch.cols}, nil
+	}
+
+	res, qErr := s.backend.Executor.queryForMutation(ctx, Query{
+		SQL:   scanSQL,
+		Class: ClassBatch,
+	})
+	if qErr != nil {
+		return query.TableBatch{}, postgresReadFailure(ctx, qErr)
+	}
+	nrows := res.Rows.Len()
+	if cap(*colBuf) < len(cols) {
+		*colBuf = make([][]query.Cell, len(cols))
+	} else {
+		*colBuf = (*colBuf)[:len(cols)]
+	}
+	outCols := *colBuf
+	if nrows > 0 && len(cols) > 0 {
+		if res.Rows.Columns() < len(cols) {
+			return query.TableBatch{}, ErrMalformedRequest
+		}
+		for c := range cols {
+			column := res.Rows.Column(c)
+			outCols[c] = column
+			for r := range column {
+				if err := admitHybridDocBytes(&totalBytes, budget, query.CellPayloadSize(&column[r])); err != nil {
+					return query.TableBatch{}, err
+				}
+			}
+		}
+	} else {
+		clear(outCols)
+	}
+	return query.TableBatch{Table: tableName, Rows: nrows, Columns: outCols}, nil
 }
 
 func admitHybridDocBytes(totalBytes *int64, budget int64, docLen int) error {

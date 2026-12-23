@@ -330,7 +330,7 @@ func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumns(base *CompactPrimaryStrip
 		streamRaw := entry.streamRaw
 		holes := entry.template.holes
 		for hole := range holes {
-			stream, ok := admittedCompactStream(streamRaw)
+			stream, ok := admittedCompactStreamWithDict(streamRaw, base.dict)
 			if !ok || !stream.matchesShapeRows(entry.rows, base.rows) {
 				return ErrCommonPrimaryLeafCorrupt
 			}

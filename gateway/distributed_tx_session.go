@@ -371,6 +371,24 @@ func (a *ShardParticipantAdapter) ScanKeyPageInto(ctx context.Context, groupID u
 	return distributedtxn.ReadKeyPage(ctx, a.Store, groupID, prefix, after, limit, scratch)
 }
 
+// ScanColumnPageInto forwards single-round-trip paged column scans when the
+// wrapped store implements distributedtxn.ParticipantColumnPager.
+func (a *ShardParticipantAdapter) ScanColumnPageInto(
+	ctx context.Context,
+	groupID uint64,
+	prefix, after []byte,
+	columns []string,
+	cut hlc.ReadCut,
+	readerTxnID uint64,
+	limit int,
+	dst *distributedtxn.ColumnPage,
+) ([]byte, error) {
+	if cp, ok := a.Store.(distributedtxn.ParticipantColumnPager); ok {
+		return cp.ScanColumnPageInto(ctx, groupID, prefix, after, columns, cut, readerTxnID, limit, dst)
+	}
+	return nil, distributedtxn.ErrColumnPageFallback
+}
+
 // CleanupTxn forwards per-transaction cleanup when the wrapped store
 // implements distributedtxn.ParticipantTxnCleaner.
 func (a *ShardParticipantAdapter) CleanupTxn(txnID uint64) {

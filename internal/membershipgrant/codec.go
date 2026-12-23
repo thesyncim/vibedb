@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"slices"
 )
 
 var ErrCodec = errors.New("membershipgrant: invalid canonical grant")
@@ -19,7 +20,8 @@ func AppendCanonical(dst []byte, grant Grant) ([]byte, error) {
 		return dst, ErrCodec
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, CanonicalGrantBytes)...)
+	dst = slices.Grow(dst, CanonicalGrantBytes)[:start+CanonicalGrantBytes]
+	clear(dst[start:])
 	raw := dst[start:]
 	copy(raw[:8], canonicalGrantMagic[:])
 	offset := 8

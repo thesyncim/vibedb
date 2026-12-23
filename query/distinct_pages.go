@@ -2,6 +2,7 @@ package query
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 
 	"github.com/thesyncim/vibedb/store"
@@ -61,6 +62,7 @@ func (a *AggregatePages) addOutputDistinct(s *Statement, e *Exec, seg *store.Seg
 		a.statement, a.exec = s, e
 	}
 	g, r := a.grouped, a.reader
+	g.slab.configure(d.visibleCount, 0)
 	d.inExec.Options = e.Options
 	d.inExec.Options.ResultRows = -1
 	d.inExec.Options.ResultBytes = -1
@@ -90,7 +92,7 @@ func (a *AggregatePages) addOutputDistinct(s *Statement, e *Exec, seg *store.Seg
 		}
 		d.keyScratch = key
 		hash := keyhash.Bytes(key)
-		_, pos, found := g.index.lookupBytesSlot(key, hash, g.groups)
+		_, pos, found := g.slab.index.lookupBytesSlot(key, hash, g.slab.descs, g.slab.keyData)
 		if found {
 			continue
 		}
@@ -98,35 +100,32 @@ func (a *AggregatePages) addOutputDistinct(s *Statement, e *Exec, seg *store.Seg
 		if e.Options.MemoryBytes > 0 && charge > e.Options.MemoryBytes {
 			return &WorkBudgetError{Resource: "computed DISTINCT key", Bytes: charge, Limit: e.Options.MemoryBytes}
 		}
-		if len(g.groups) > 0 && charge > r.target-g.bytes {
+		if len(g.slab.descs) > 0 && charge > r.target-g.bytes {
 			if err := r.flush(g, nil); err != nil {
 				return err
 			}
-			_, pos, _ = g.index.lookupBytesSlot(key, hash, g.groups)
+			g.slab.configure(d.visibleCount, 0)
+			_, pos, _ = g.slab.index.lookupBytesSlot(key, hash, g.slab.descs, g.slab.keyData)
 		}
-		owned, err := g.arena.takeString(key)
-		if err != nil {
-			return err
+		valOff := uint64(len(g.slab.valData))
+		if valOff > math.MaxUint32 {
+			return fmt.Errorf("query: distinct value slab exceeds 4 GiB")
 		}
-		values, err := g.arena.takeHeads(d.visibleCount)
-		if err != nil {
-			return err
-		}
-		for i := range values {
+		for i := range d.visibleCount {
 			d.valArena = d.valArena[:0]
 			v := scalarFromResultCell(c.Cell(i), &d.valArena)
 			if v.kind == kindNumber && v.isInt && len(v.num) == 0 {
 				v.num = strconv.AppendInt(d.valArena[:0], v.ival, 10)
 				d.valArena = v.num
 			}
-			buf, err := g.arena.takeBytes(scalarOwnBytes(v))
-			if err != nil {
-				return err
-			}
-			_, values[i] = ownScalarInto(buf, v)
+			g.slab.valData = appendSlabScalar(g.slab.valData, v)
 		}
-		g.groups = append(g.groups, fileGroup{key: owned, scalars: values, first: r.first, bytes: charge})
-		g.index.insertAt(pos, hash, len(g.groups)-1)
+		id, err := g.slab.appendHeader(key, r.first, charge, uint32(valOff))
+		if err != nil {
+			g.slab.valData = g.slab.valData[:valOff]
+			return err
+		}
+		g.slab.index.insertAt(pos, hash, id)
 		g.bytes = saturatedBytes(g.bytes, charge)
 		r.first++
 	}
