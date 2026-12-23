@@ -13,8 +13,8 @@ import (
 // compact binary pipelining on a connection.
 const SOTAWireParam = "_vibedb_wire"
 
-// SOTAWireVBP1 is the startup parameter value that selects VBP1 framing.
-const SOTAWireVBP1 = "vbp1"
+// SOTAWireVBP is the startup parameter value that selects unified VBP framing.
+const SOTAWireVBP = "vbp"
 
 // SOTAWirePGv3 is the startup parameter value (and default) for PostgreSQL v3
 // extended pipelining.
@@ -26,8 +26,8 @@ type SOTAWireMode uint8
 const (
 	// SOTAWireModePGv3 selects PostgreSQL v3 extended-protocol batch execution.
 	SOTAWireModePGv3 SOTAWireMode = iota
-	// SOTAWireModeVBP1 selects VBP1 compact binary batch framing.
-	SOTAWireModeVBP1
+	// SOTAWireModeVBP selects unified VBP compact binary batch framing.
+	SOTAWireModeVBP
 )
 
 const (
@@ -38,23 +38,23 @@ const (
 var (
 	// ErrSOTAWireUnsupported reports an unknown or unconfigured wire mode.
 	ErrSOTAWireUnsupported = errors.New("pgwire: unsupported wire mode")
-	// ErrSOTAWireFrameLimit reports a VBP1 or startup frame outside safety bounds.
+	// ErrSOTAWireFrameLimit reports a VBP or startup frame outside safety bounds.
 	ErrSOTAWireFrameLimit = errors.New("pgwire: wire frame exceeds safety limit")
-	// ErrSOTAWireCRCRequired reports a VBP1 request missing VBP1FlagCRC32C when
+	// ErrSOTAWireCRCRequired reports a VBP request missing VBPFlagCRC32C when
 	// RequireCRC32C is enabled.
-	ErrSOTAWireCRCRequired = errors.New("pgwire: VBP1 CRC32C flag required")
+	ErrSOTAWireCRCRequired = errors.New("pgwire: VBP CRC32C flag required")
 	// ErrSOTAWireProtocol reports malformed startup or framing bytes.
 	ErrSOTAWireProtocol = errors.New("pgwire: malformed wire protocol frame")
 )
 
-// SOTAWireConfig configures ServeSOTAWireConn and HandlePipelinedOrVBP1.
+// SOTAWireConfig configures ServeSOTAWireConn and HandlePipelinedOrVBP.
 type SOTAWireConfig struct {
 	MaxFrameBytes int
 	Limits        PipelineBatchLimits
 	ReadTimeout   time.Duration
 	WriteTimeout  time.Duration
 	PipelineExec  PipelineBatchExecutor
-	VBP1Exec      VBP1BatchExecutor
+	VBPExec       VBPBatchExecutor
 	StartupParams func(params map[string]string) error
 	RequireCRC32C bool
 	OnFrame       func(mode SOTAWireMode, reqBytes, respBytes int)
@@ -68,7 +68,7 @@ func (c SOTAWireConfig) maxFrame() int {
 }
 
 // ServeSOTAWireConn performs PostgreSQL v3 startup negotiation (including
-// optional _vibedb_wire=vbp1 switching) on conn and serves batches until clean
+// optional _vibedb_wire=vbp switching) on conn and serves batches until clean
 // close, EOF, or protocol error.
 func ServeSOTAWireConn(conn net.Conn, cfg SOTAWireConfig) error {
 	if conn == nil {
@@ -97,14 +97,14 @@ func ServeSOTAWireConn(conn net.Conn, cfg SOTAWireConfig) error {
 		}
 		mode = SOTAWireModePGv3
 		ackVal = SOTAWirePGv3
-	case SOTAWireVBP1:
-		if cfg.VBP1Exec == nil {
+	case SOTAWireVBP:
+		if cfg.VBPExec == nil {
 			err := ErrSOTAWireUnsupported
 			_ = writeSOTAStartupError(conn, cfg.WriteTimeout, sqlstateFeatureNotSupported, err.Error())
 			return err
 		}
-		mode = SOTAWireModeVBP1
-		ackVal = SOTAWireVBP1
+		mode = SOTAWireModeVBP
+		ackVal = SOTAWireVBP
 	default:
 		err := ErrSOTAWireUnsupported
 		_ = writeSOTAStartupError(conn, cfg.WriteTimeout, sqlstateFeatureNotSupported, "unsupported _vibedb_wire mode")
@@ -114,22 +114,22 @@ func ServeSOTAWireConn(conn net.Conn, cfg SOTAWireConfig) error {
 	if err := writeSOTAStartupOK(conn, cfg.WriteTimeout, ackVal); err != nil {
 		return err
 	}
-	return HandlePipelinedOrVBP1(conn, mode, cfg)
+	return HandlePipelinedOrVBP(conn, mode, cfg)
 }
 
-// HandlePipelinedOrVBP1 runs the negotiated live framing loop on conn after
+// HandlePipelinedOrVBP runs the negotiated live framing loop on conn after
 // startup completes. Both modes reuse caller/session-local scratch buffers and
 // emit each batch response in a single Write syscall.
-func HandlePipelinedOrVBP1(conn net.Conn, mode SOTAWireMode, cfg SOTAWireConfig) error {
+func HandlePipelinedOrVBP(conn net.Conn, mode SOTAWireMode, cfg SOTAWireConfig) error {
 	if conn == nil {
 		return ErrSOTAWireProtocol
 	}
 	switch mode {
-	case SOTAWireModeVBP1:
-		if cfg.VBP1Exec == nil {
+	case SOTAWireModeVBP:
+		if cfg.VBPExec == nil {
 			return ErrSOTAWireUnsupported
 		}
-		return serveVBP1Loop(conn, cfg)
+		return serveVBPLoop(conn, cfg)
 	case SOTAWireModePGv3:
 		if cfg.PipelineExec == nil {
 			return ErrSOTAWireUnsupported
@@ -140,12 +140,13 @@ func HandlePipelinedOrVBP1(conn net.Conn, mode SOTAWireMode, cfg SOTAWireConfig)
 	}
 }
 
-func serveVBP1Loop(conn net.Conn, cfg SOTAWireConfig) error {
+func serveVBPLoop(conn net.Conn, cfg SOTAWireConfig) error {
 	maxFrame := cfg.maxFrame()
 	var lenHdr [4]byte
 	inBuf := make([]byte, min(sotaWireDefaultBufBytes, maxFrame))
 	respBuf := make([]byte, 4, min(sotaWireDefaultBufBytes, maxFrame)+4)
-	var reqSc, respSc VBP1Scratch
+	var reqSc, respSc VBPScratch
+	var reqSess, respSess *VBPSession
 
 	for {
 		setSOTADeadline(conn, conn.SetReadDeadline, cfg.ReadTimeout)
@@ -157,10 +158,9 @@ func serveVBP1Loop(conn net.Conn, cfg SOTAWireConfig) error {
 		}
 		frameLen := int(binary.LittleEndian.Uint32(lenHdr[:]))
 		if frameLen == 0 {
-			// Clean close sentinel.
 			return nil
 		}
-		if frameLen < vbp1HeaderBytes || frameLen > maxFrame {
+		if frameLen < vbpBaseHdrBytes || frameLen > maxFrame {
 			return ErrSOTAWireFrameLimit
 		}
 		if cap(inBuf) < frameLen {
@@ -170,11 +170,23 @@ func serveVBP1Loop(conn net.Conn, cfg SOTAWireConfig) error {
 		if _, err := io.ReadFull(conn, frame); err != nil {
 			return err
 		}
-		if cfg.RequireCRC32C && frame[5]&VBP1FlagCRC32C == 0 {
+		if cfg.RequireCRC32C && frame[5]&VBPFlagCRC32C == 0 {
 			return ErrSOTAWireCRCRequired
 		}
 
-		out, err := ExecuteVBP1BatchInto(respBuf[:4], frame, cfg.VBP1Exec, &reqSc, &respSc)
+		// Stateless frames pass nil sessions; stateful frames lazily initialize
+		// lockstep per-connection ring-dictionary & temporal anchor sessions.
+		var curReqSess, curRespSess *VBPSession
+		if frame[5]&VBPFlagStateless == 0 {
+			if reqSess == nil {
+				reqSess = NewVBPSession(0)
+				respSess = NewVBPSession(0)
+			}
+			curReqSess = reqSess
+			curRespSess = respSess
+		}
+
+		out, err := ExecuteVBPBatchInto(respBuf[:4], frame, cfg.VBPExec, curReqSess, curRespSess, &reqSc, &respSc)
 		if err != nil {
 			return err
 		}
@@ -186,11 +198,11 @@ func serveVBP1Loop(conn net.Conn, cfg SOTAWireConfig) error {
 		respBuf = out
 
 		setSOTADeadline(conn, conn.SetWriteDeadline, cfg.WriteTimeout)
-		if err := WriteVBP1Frame(conn, out); err != nil {
+		if err := WriteVBPFrame(conn, out); err != nil {
 			return err
 		}
 		if cfg.OnFrame != nil {
-			cfg.OnFrame(SOTAWireModeVBP1, 4+frameLen, len(out))
+			cfg.OnFrame(SOTAWireModeVBP, 4+frameLen, len(out))
 		}
 	}
 }
@@ -406,7 +418,7 @@ func writeSOTAStartupOK(conn net.Conn, timeout time.Duration, modeVal string) er
 	// ReadyForQuery ('Z', len=5, 'I')
 	out = appendReadyForQuery(out, statusIdle)
 	setSOTADeadline(conn, conn.SetWriteDeadline, timeout)
-	return WriteVBP1Frame(conn, out)
+	return WriteVBPFrame(conn, out)
 }
 
 func writeSOTAStartupError(conn net.Conn, timeout time.Duration, code, msg string) error {
@@ -417,7 +429,7 @@ func writeSOTAStartupError(conn net.Conn, timeout time.Duration, code, msg strin
 		Message:  msg,
 	})
 	setSOTADeadline(conn, conn.SetWriteDeadline, timeout)
-	return WriteVBP1Frame(conn, out)
+	return WriteVBPFrame(conn, out)
 }
 
 func appendSOTAParamStatus(dst []byte, key, val string) []byte {
