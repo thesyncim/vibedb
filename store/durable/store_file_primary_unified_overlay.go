@@ -99,15 +99,17 @@ var (
 // updates, while atomics keep lock-free scans and online-index reconciliation
 // race-free.
 type primaryUnifiedOverlayBucket struct {
-	bucket        atomic.Uint32
-	head          atomic.Uint32
-	reservedBytes atomic.Uint32
-	fixedBytes    atomic.Uint32
-	wideKeys      atomic.Int32
-	rawBytes      atomic.Int64
-	waitingBytes  atomic.Int64
-	rows          atomic.Int32
-	insertSlots   [4]atomic.Uint64
+	bucket         atomic.Uint32
+	head           atomic.Uint32
+	reservedBytes  atomic.Uint32
+	fixedBytes     atomic.Uint32
+	wideKeys       atomic.Int32
+	rawBytes       atomic.Int64
+	waitingBytes   atomic.Int64
+	rows           atomic.Int32
+	insertSlots    [4]atomic.Uint64
+	usedSlots      [4]atomic.Uint64
+	usedSlotsEpoch atomic.Uint64 // folded + 1; 0 means invalid/untracked
 	// scalarBase/shape/hole bind the conservative compact fold envelope to one
 	// immutable source leaf and one numeric column for the current pending epoch.
 	// They are writer-owned admission metadata; no durable record grammar or
@@ -631,19 +633,35 @@ func (o *primaryUnifiedOverlay) chooseLargeUnindexedSlotWithAdditional(
 	recordsLen := uint32(len(records))
 	bucket32 := uint32(bucket)
 	if found {
-		for head := o.buckets[bucketSlot].head.Load(); head != 0; {
+		entry := &o.buckets[bucketSlot]
+		if head := entry.head.Load(); head != 0 {
 			if head > recordsLen {
 				return 0, false
 			}
 			record := &records[head-1]
-			if record.bucket != bucket32 || record.generation <= folded {
-				break
+			if record.bucket == bucket32 && record.generation > folded {
+				if entry.usedSlotsEpoch.Load() == folded+1 && entry.head.Load() == head {
+					used[0] |= entry.usedSlots[0].Load()
+					used[1] |= entry.usedSlots[1].Load()
+					used[2] |= entry.usedSlots[2].Load()
+					used[3] |= entry.usedSlots[3].Load()
+				} else {
+					for head != 0 {
+						if head > recordsLen {
+							return 0, false
+						}
+						rec := &records[head-1]
+						if rec.bucket != bucket32 || rec.generation <= folded {
+							break
+						}
+						used[rec.slot>>6] |= uint64(1) << uint(rec.slot&63)
+						if rec.bucketPrevious >= head {
+							return 0, false
+						}
+						head = rec.bucketPrevious
+					}
+				}
 			}
-			used[record.slot>>6] |= uint64(1) << uint(record.slot&63)
-			if record.bucketPrevious >= head {
-				return 0, false
-			}
-			head = record.bucketPrevious
 		}
 	}
 	start := uint8(hash)
@@ -670,8 +688,15 @@ func (o *primaryUnifiedOverlay) chooseLargeUnindexedSlotWithAdditional(
 func (o *primaryUnifiedOverlay) lookup(
 	bucket storeio.BucketID, hash uint64, key []byte, generation uint64,
 ) ([]byte, primaryUnifiedOverlayDisposition, uint8) {
+	value, disposition, slot, _ := o.lookupWithWide(bucket, hash, key, generation)
+	return value, disposition, slot
+}
+
+func (o *primaryUnifiedOverlay) lookupWithWide(
+	bucket storeio.BucketID, hash uint64, key []byte, generation uint64,
+) ([]byte, primaryUnifiedOverlayDisposition, uint8, bool) {
 	if o == nil || o.count.Load() == 0 {
-		return nil, primaryUnifiedOverlayMissing, 0
+		return nil, primaryUnifiedOverlayMissing, 0, false
 	}
 	// A fold that keeps the visible generation leaves the pre-fold and the
 	// post-fold route indistinguishable to a reader at that generation, so such
@@ -681,9 +706,11 @@ func (o *primaryUnifiedOverlay) lookup(
 	// leaves. Later generations resolve against the new base and ignore every
 	// folded record; this also lets a writer fall back structurally when an
 	// in-flight old reader temporarily prevents arena recycling.
-	stale := o.folded.Load()
+	globalStale := o.folded.Load()
+	stale := globalStale
 	if generation <= stale {
-		stale = o.staleBoundaryBefore(generation)
+		globalStale = o.staleBoundaryBefore(generation)
+		stale = globalStale
 	}
 	if bStale := o.bucketStaleBefore(bucket, generation); bStale > stale {
 		stale = bStale
@@ -692,9 +719,13 @@ func (o *primaryUnifiedOverlay) lookup(
 	arena := o.arena
 	arenaLen := uint64(len(arena))
 	bucket32 := uint32(bucket)
+	keyLen := uint16(len(key))
 	head := o.heads[hash&(primaryUnifiedOverlayTable-1)].Load()
 	for head != 0 {
 		record := &records[head-1]
+		if record.generation <= globalStale {
+			break
+		}
 		if record.generation <= stale {
 			head = record.previous
 			continue
@@ -702,6 +733,7 @@ func (o *primaryUnifiedOverlay) lookup(
 		if record.generation <= generation &&
 			record.bucket == bucket32 &&
 			record.hash == hash &&
+			record.keyLen == keyLen &&
 			uint64(record.keyOffset)+uint64(record.keyLen) <= arenaLen &&
 			bytes.Equal(
 				arena[record.keyOffset:uint32(record.keyOffset)+uint32(record.keyLen)],
@@ -709,20 +741,21 @@ func (o *primaryUnifiedOverlay) lookup(
 			) {
 			end := uint64(record.valueOff) + uint64(record.valueLen)
 			if end > arenaLen {
-				return nil, primaryUnifiedOverlayMissing, 0
+				return nil, primaryUnifiedOverlayMissing, 0, false
 			}
+			wide := record.reservationWide != 0
 			if record.kind == primaryUnifiedOverlayDelete {
-				return nil, primaryUnifiedOverlayDeleted, record.slot
+				return nil, primaryUnifiedOverlayDeleted, record.slot, wide
 			}
 			if record.kind != primaryUnifiedOverlayPut {
-				return nil, primaryUnifiedOverlayMissing, 0
+				return nil, primaryUnifiedOverlayMissing, 0, false
 			}
 			return arena[record.valueOff:uint32(end):uint32(end)],
-				primaryUnifiedOverlayValue, record.slot
+				primaryUnifiedOverlayValue, record.slot, wide
 		}
 		head = record.previous
 	}
-	return nil, primaryUnifiedOverlayMissing, 0
+	return nil, primaryUnifiedOverlayMissing, 0, false
 }
 
 // pendingKeyReservationWide reports the newest pending fold shape for key.
@@ -976,6 +1009,27 @@ func (o *primaryUnifiedOverlay) prepareWithLeafReservation(
 	reservationWide bool,
 	scalarPatch storeio.CommonPrimaryUnifiedScalarPatch,
 ) (primaryUnifiedOverlayPrepared, error) {
+	return o.prepareWithLeafReservationKnownWide(
+		bucket, hash, generation, key, value,
+		rawDelta, countDelta, kind, stableSlot,
+		fixedLeafBytes, reservationWide, scalarPatch,
+		false, false,
+	)
+}
+
+func (o *primaryUnifiedOverlay) prepareWithLeafReservationKnownWide(
+	bucket storeio.BucketID,
+	hash uint64,
+	generation uint64,
+	key, value []byte,
+	rawDelta, countDelta int,
+	kind, stableSlot uint8,
+	fixedLeafBytes uint32,
+	reservationWide bool,
+	scalarPatch storeio.CommonPrimaryUnifiedScalarPatch,
+	previousWideKnown bool,
+	knownPreviousWide bool,
+) (primaryUnifiedOverlayPrepared, error) {
 	if o == nil || generation == 0 || len(key) == 0 ||
 		kind != primaryUnifiedOverlayPut &&
 			kind != primaryUnifiedOverlayDelete ||
@@ -1025,9 +1079,17 @@ func (o *primaryUnifiedOverlay) prepareWithLeafReservation(
 	}
 	fixedBytes := uint32(uint64(fixedLeafBytes) + uint64(o.parentBytes))
 	fixedBytes = max(fixedBytes, currentFixed)
-	previousWide, err := o.pendingKeyReservationWide(bucket, hash, key)
-	if err != nil {
-		return primaryUnifiedOverlayPrepared{}, err
+	var previousWide bool
+	var err error
+	if slotEmpty {
+		previousWide = false
+	} else if previousWideKnown {
+		previousWide = knownPreviousWide
+	} else {
+		previousWide, err = o.pendingKeyReservationWide(bucket, hash, key)
+		if err != nil {
+			return primaryUnifiedOverlayPrepared{}, err
+		}
 	}
 	wideKeys := currentWide
 	if reservationWide && !previousWide {
@@ -1498,6 +1560,7 @@ func (o *primaryUnifiedOverlay) publishBatch(
 		for slot := range bucket.insertSlots {
 			bucket.insertSlots[slot].Store(state.insertSlots[slot])
 		}
+		bucket.usedSlotsEpoch.Store(0)
 		bucket.scalarBase = state.scalarBase
 		bucket.scalarShape = state.scalarShape
 		bucket.scalarHole = state.scalarHole
@@ -1526,6 +1589,7 @@ func (o *primaryUnifiedOverlay) publishBatch(
 func (o *primaryUnifiedOverlay) publish(prepared primaryUnifiedOverlayPrepared) {
 	record := &o.records[prepared.index]
 	bucket := &o.buckets[prepared.bucketSlot]
+	folded := o.folded.Load()
 	if prepared.newBucket {
 		bucket.bucket.Store(record.bucket)
 		bucket.reservedBytes.Store(0)
@@ -1537,7 +1601,22 @@ func (o *primaryUnifiedOverlay) publish(prepared primaryUnifiedOverlayPrepared) 
 		for i := range bucket.insertSlots {
 			bucket.insertSlots[i].Store(0)
 		}
+		for i := range bucket.usedSlots {
+			bucket.usedSlots[i].Store(0)
+		}
+		bucket.usedSlotsEpoch.Store(folded + 1)
 		o.bucketCount.Add(1)
+	} else {
+		prevHead := bucket.head.Load()
+		if prevHead == 0 || o.records[prevHead-1].generation <= folded {
+			for i := range bucket.usedSlots {
+				bucket.usedSlots[i].Store(0)
+			}
+			bucket.usedSlotsEpoch.Store(folded + 1)
+		}
+	}
+	if bucket.usedSlotsEpoch.Load() == folded+1 {
+		bucket.usedSlots[record.slot>>6].Or(uint64(1) << uint(record.slot&63))
 	}
 	// prepared was computed from the immediately preceding published state by
 	// the serialized overlay publisher. Store the exact final-state reservation,
@@ -2259,6 +2338,10 @@ func (o *primaryUnifiedOverlay) markBucketFolded(bucket storeio.BucketID, genera
 	for i := range entry.insertSlots {
 		entry.insertSlots[i].Store(0)
 	}
+	for i := range entry.usedSlots {
+		entry.usedSlots[i].Store(0)
+	}
+	entry.usedSlotsEpoch.Store(0)
 	entry.scalarBase = storeio.PageRef{}
 	entry.scalarShape = 0
 	entry.scalarHole = 0
@@ -2308,6 +2391,10 @@ func (o *primaryUnifiedOverlay) markFolded(generation uint64, recycle bool) {
 		for slot := range bucket.insertSlots {
 			bucket.insertSlots[slot].Store(0)
 		}
+		for slot := range bucket.usedSlots {
+			bucket.usedSlots[slot].Store(0)
+		}
+		bucket.usedSlotsEpoch.Store(0)
 		bucket.scalarBase = storeio.PageRef{}
 		bucket.scalarShape = 0
 		bucket.scalarHole = 0
