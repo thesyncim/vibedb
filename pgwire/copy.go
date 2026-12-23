@@ -38,6 +38,7 @@ type copyFormat uint8
 const (
 	copyFormatText copyFormat = iota
 	copyFormatCSV
+	copyFormatBinary
 )
 
 type copyCommand struct {
@@ -402,16 +403,14 @@ func parseCopyOption(s *scanner, cmd *copyCommand, delimiterSet, nullSet, escape
 		case "CSV":
 			cmd.format = copyFormatCSV
 		case "BINARY":
-			return newError(sqlstateFeatureNotSupported,
-				"COPY FORMAT binary is not supported; use text or csv")
+			cmd.format = copyFormatBinary
 		default:
 			return newError(sqlstateSyntaxError, fmt.Sprintf("unrecognized COPY format %q", val))
 		}
 	case "CSV":
 		cmd.format = copyFormatCSV
 	case "BINARY":
-		return newError(sqlstateFeatureNotSupported,
-			"COPY BINARY is not supported; use text or csv")
+		cmd.format = copyFormatBinary
 	case "DELIMITER":
 		if strings.EqualFold(s.peekWord(), "AS") {
 			_ = s.word()
@@ -649,10 +648,10 @@ type copyValueSlot struct {
 }
 
 const (
-	defaultCopyBatchRows      = 64
+	defaultCopyBatchRows      = 4096
 	copyBatchSavepointName    = "__vibedb_copy_batch"
-	copyBatchMaxRetainedArena = 1 << 20
-	copyOutFrameBytes         = 32 << 10
+	copyBatchMaxRetainedArena = 2 << 20
+	copyOutFrameBytes         = 60 << 10
 )
 
 func formatCopyTableRef(schema, table string) string {
@@ -733,10 +732,16 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) (resultErr error) {
 	}
 	numCols := len(cols)
 	colInfos := make([]sqldriver.ColumnInfo, numCols)
+	colKinds := make([]copyBinaryKind, numCols)
 	colRetains := make([]bool, numCols)
 	for i, colName := range cols {
 		colInfos[i] = colMap[strings.ToLower(colName)]
+		colKinds[i] = resolveCopyBinaryKind(colInfos[i])
 		colRetains[i] = copyColumnRetainsBytes(colInfos[i])
+	}
+	if cmd.format == copyFormatBinary && (len(cmd.forceNull) > 0 || len(cmd.forceNotNull) > 0 || cmd.header) {
+		return newError(sqlstateFeatureNotSupported,
+			"COPY HEADER/FORCE_NULL/FORCE_NOT_NULL are not supported in binary format")
 	}
 	ctx := s.operationContext()
 	// Prepare the 1-row INSERT up front to validate target table/columns and
@@ -790,7 +795,11 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) (resultErr error) {
 	}
 
 	// Send CopyInResponse and flush so the client begins streaming CopyData.
-	s.w.copyInResponse(formatText, numCols)
+	wireFormat := byte(formatText)
+	if cmd.format == copyFormatBinary {
+		wireFormat = byte(formatBinary)
+	}
+	s.w.copyInResponse(wireFormat, numCols)
 	if err := s.w.flush(); err != nil {
 		if startedTx {
 			_ = s.sql.Rollback(context.WithoutCancel(ctx))
@@ -849,7 +858,11 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) (resultErr error) {
 		batchArena []byte
 	)
 	if batchRows > 1 {
-		batchArena = make([]byte, 0, min(batchRows*128, 32<<10))
+		batchArena = make([]byte, 0, min(batchRows*128, 128<<10))
+	}
+	var binDec copyBinaryDecoder
+	if cmd.format == copyFormatBinary {
+		binDec.reset(numCols)
 	}
 
 	flushBatch := func() error {
@@ -1069,6 +1082,67 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) (resultErr error) {
 		return nil
 	}
 
+	processBinaryRow := func(fields []copyField) error {
+		lineNum++
+		if chunkLimit > 0 && chunkRows+batchCount >= chunkLimit {
+			if flushErr := flushBatch(); flushErr != nil {
+				return flushErr
+			}
+			if diskErr := resourceguard.CheckDiskWatermark(); diskErr != nil {
+				return asPGError(diskErr)
+			}
+			if job != nil && !sealed {
+				if err := job.Publish(ctx, uint64(rowCount)); err != nil {
+					return asPGError(err)
+				}
+				sealed = true
+			}
+			if commitErr := s.sql.Commit(ctx); commitErr != nil {
+				startedTx = false
+				return asPGError(commitErr)
+			}
+			startedTx = false
+			if beginErr := s.sql.Begin(ctx, sqldriver.TxOptions{}); beginErr != nil {
+				return asPGError(beginErr)
+			}
+			startedTx = true
+			chunkRows = 0
+		} else if total := rowCount + int64(batchCount); total > 0 && total%256 == 0 {
+			if job != nil && total%4096 == 0 {
+				if e := job.Report(ctx, uint64(rowCount)); e != nil {
+					return asPGError(e)
+				}
+			}
+			if diskErr := resourceguard.CheckDiskWatermark(); diskErr != nil {
+				return asPGError(diskErr)
+			}
+		}
+		if chunkLimit == 0 && rowLimit > 0 && rowCount+int64(batchCount) >= int64(rowLimit) {
+			return newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
+				"COPY FROM on this endpoint is atomic and carries at most %d rows in one transaction; "+
+					"the load was rolled back with nothing written: split it into loads of at most %d rows or SET vibedb.copy_chunk_rows = %d",
+				rowLimit, rowLimit, rowLimit))
+		}
+		base := batchCount * numCols
+		for i, f := range fields {
+			if f.isNull {
+				batchArgs[base+i] = nil
+				continue
+			}
+			val, convErr := convertCopyBinaryFieldSlot(f.data, colKinds[i], &batchSlots[base+i], &batchArena)
+			if convErr != nil {
+				return copyLineError(convErr, cmd.table, lineNum)
+			}
+			batchArgs[base+i] = val
+		}
+		batchLines[batchCount] = lineNum
+		batchCount++
+		if batchCount >= batchRows {
+			return flushBatch()
+		}
+		return nil
+	}
+
 	for {
 		tag, body, readErr := s.nextMessage(maxMessageBody, s.server.opts.MessageReadTimeout, waitCopyData)
 		if readErr != nil {
@@ -1078,6 +1152,15 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) (resultErr error) {
 		switch tag {
 		case msgCopyData:
 			if copyErr != nil || eofMarker {
+				continue
+			}
+			if cmd.format == copyFormatBinary {
+				if err := binDec.feed(body, numCols, processBinaryRow); err != nil {
+					copyErr = copyLineError(err, cmd.table, lineNum)
+				}
+				if binDec.eofTrailer {
+					eofMarker = true
+				}
 				continue
 			}
 			var buf []byte
@@ -1123,7 +1206,13 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) (resultErr error) {
 				pending = append(pending[:0], body[consumed:]...)
 			}
 		case msgCopyDone:
-			if copyErr == nil && !eofMarker && len(pending) > 0 {
+			if cmd.format == copyFormatBinary {
+				if copyErr == nil {
+					if err := binDec.finish(); err != nil {
+						copyErr = copyLineError(err, cmd.table, lineNum)
+					}
+				}
+			} else if copyErr == nil && !eofMarker && len(pending) > 0 {
 				copyErr = processLine(pending)
 			}
 			if copyErr == nil {
@@ -1207,11 +1296,35 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 	defer rows.Close()
 
 	colNames := stmt.Columns()
-	s.w.copyOutResponse(formatText, len(colNames))
+	colKinds := make([]copyBinaryKind, len(colNames))
+	srcTable := cmd.table
+	srcSchema := cmd.schema
+	if srcTable == "" && cmd.query != "" {
+		if sel, pErr := sqlast.Parse(cmd.query); pErr == nil && len(sel.From) == 1 && sel.From[0].Kind == sqlast.RelationTable {
+			srcTable = sel.From[0].Name
+		}
+	}
+	if srcTable != "" {
+		tmpCmd := &copyCommand{schema: srcSchema, table: srcTable}
+		if _, colMap, rErr := s.resolveCopyColumns(tmpCmd); rErr == nil {
+			for i, name := range colNames {
+				if info, ok := colMap[strings.ToLower(name)]; ok {
+					colKinds[i] = resolveCopyBinaryKind(info)
+				}
+			}
+		}
+	}
+	wireFormat := byte(formatText)
+	if cmd.format == copyFormatBinary {
+		wireFormat = byte(formatBinary)
+	}
+	s.w.copyOutResponse(wireFormat, len(colNames))
 
 	cellScratch := make([]byte, 0, 64)
 	s.w.begin(msgCopyData)
-	if cmd.header {
+	if cmd.format == copyFormatBinary {
+		s.w.buf = appendCopyBinaryHeader(s.w.buf)
+	} else if cmd.header {
 		s.w.buf = appendCopyHeaderRow(s.w.buf, colNames, cmd)
 		if len(s.w.buf) >= copyOutFrameBytes+5 {
 			s.w.end()
@@ -1226,34 +1339,72 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 	}
 
 	var count int64
-	for rows.Next() {
-		if count&63 == 0 {
-			if s.w.err != nil {
-				s.w.buf = s.w.buf[:0]
-				return s.w.err
+	if cmd.format == copyFormatBinary {
+		var fcBuf [2]byte
+		binary.BigEndian.PutUint16(fcBuf[:], uint16(len(colNames)))
+		for rows.Next() {
+			if count&255 == 0 {
+				if s.w.err != nil {
+					s.w.buf = s.w.buf[:0]
+					return s.w.err
+				}
+				if s.takeCancel() {
+					s.w.buf = s.w.buf[:0]
+					return s.queryCanceledError()
+				}
 			}
-			if s.takeCancel() {
-				s.w.buf = s.w.buf[:0]
-				return s.queryCanceledError()
+			s.w.buf = append(s.w.buf, fcBuf[:]...)
+			for i := range colNames {
+				var encErr error
+				s.w.buf, cellScratch, encErr = appendCopyBinaryCell(s.w.buf, cellScratch, rows.Cell(i), colKinds[i])
+				if encErr != nil {
+					s.w.buf = s.w.buf[:0]
+					return encErr
+				}
+			}
+			count++
+			if len(s.w.buf) >= copyOutFrameBytes+5 {
+				s.w.end()
+				if cap(s.w.buf) > retainedBuffer {
+					s.w.buf = nil
+				}
+				if s.w.err != nil {
+					return s.w.err
+				}
+				s.w.begin(msgCopyData)
 			}
 		}
-		for i := range colNames {
-			if i > 0 {
-				s.w.buf = append(s.w.buf, cmd.delimiter)
+		s.w.buf = appendCopyBinaryTrailer(s.w.buf)
+	} else {
+		for rows.Next() {
+			if count&255 == 0 {
+				if s.w.err != nil {
+					s.w.buf = s.w.buf[:0]
+					return s.w.err
+				}
+				if s.takeCancel() {
+					s.w.buf = s.w.buf[:0]
+					return s.queryCanceledError()
+				}
 			}
-			s.w.buf, cellScratch = appendCopyCell(s.w.buf, cellScratch, rows.Cell(i), cmd)
-		}
-		s.w.buf = append(s.w.buf, '\n')
-		count++
-		if len(s.w.buf) >= copyOutFrameBytes+5 {
-			s.w.end()
-			if cap(s.w.buf) > retainedBuffer {
-				s.w.buf = nil
+			for i := range colNames {
+				if i > 0 {
+					s.w.buf = append(s.w.buf, cmd.delimiter)
+				}
+				s.w.buf, cellScratch = appendCopyCellTyped(s.w.buf, cellScratch, rows.Cell(i), colKinds[i], cmd)
 			}
-			if s.w.err != nil {
-				return s.w.err
+			s.w.buf = append(s.w.buf, '\n')
+			count++
+			if len(s.w.buf) >= copyOutFrameBytes+5 {
+				s.w.end()
+				if cap(s.w.buf) > retainedBuffer {
+					s.w.buf = nil
+				}
+				if s.w.err != nil {
+					return s.w.err
+				}
+				s.w.begin(msgCopyData)
 			}
-			s.w.begin(msgCopyData)
 		}
 	}
 	if err := rows.Close(); err != nil {
@@ -1443,54 +1594,54 @@ func (p *copyLineParser) parseLine(line []byte, cmd *copyCommand, forceNull, for
 func (p *copyLineParser) parseTextLine(line []byte, cmd *copyCommand) error {
 	delim := cmd.delimiter
 	nullStr := cmd.nullStr
-	if bytes.IndexByte(line, '\\') < 0 {
-		// Fast path: no backslashes anywhere in the line — zero unescaping needed.
-		pos := 0
-		for {
-			idx := bytes.IndexByte(line[pos:], delim)
-			var part []byte
-			if idx < 0 {
-				part = line[pos:]
-			} else {
-				part = line[pos : pos+idx]
-			}
-			if len(part) == len(nullStr) && string(part) == nullStr {
-				p.fields = append(p.fields, copyField{isNull: true})
-			} else {
-				p.fields = append(p.fields, copyField{data: part})
-			}
-			if idx < 0 {
-				return nil
-			}
-			pos += idx + 1
-		}
-	}
-	// Backslash-aware scan: an escaped delimiter (e.g. \|) stays inside the field.
+	// Single-pass SWAR scan handles clean lines (no backslash) with zero pre-pass.
+	n := len(line)
 	start := 0
-	for i := 0; i < len(line); i++ {
+	hasBackslash := false
+	i := 0
+	for i < n {
+		for n-i >= 8 {
+			w := binary.LittleEndian.Uint64(line[i : i+8])
+			mask := swarHasByte(w, delim) | swarHasByte(w, '\\')
+			if mask != 0 {
+				i += bits.TrailingZeros64(mask) / 8
+				break
+			}
+			i += 8
+		}
+		if i >= n {
+			break
+		}
 		c := line[i]
 		if c == '\\' {
-			if i+1 >= len(line) {
+			if i+1 >= n {
 				return newError(sqlstateCopyDataException, "invalid TEXT line: trailing backslash at end of line")
 			}
-			i++
+			hasBackslash = true
+			i += 2
 			continue
 		}
 		if c == delim {
 			part := line[start:i]
 			if len(part) == len(nullStr) && string(part) == nullStr {
 				p.fields = append(p.fields, copyField{isNull: true})
-			} else {
+			} else if hasBackslash {
 				p.fields = append(p.fields, copyField{data: p.unescapeText(part)})
+			} else {
+				p.fields = append(p.fields, copyField{data: part})
 			}
 			start = i + 1
+			hasBackslash = false
 		}
+		i++
 	}
 	part := line[start:]
 	if len(part) == len(nullStr) && string(part) == nullStr {
 		p.fields = append(p.fields, copyField{isNull: true})
-	} else {
+	} else if hasBackslash {
 		p.fields = append(p.fields, copyField{data: p.unescapeText(part)})
+	} else {
+		p.fields = append(p.fields, copyField{data: part})
 	}
 	return nil
 }
@@ -1523,6 +1674,21 @@ func (p *copyLineParser) parseCSVLine(line []byte, cmd *copyCommand, forceNull, 
 			needScratch := false
 			closed := false
 			for i < n {
+				for n-i >= 8 {
+					w := binary.LittleEndian.Uint64(line[i : i+8])
+					mask := swarHasByte(w, quote)
+					if escape != quote {
+						mask |= swarHasByte(w, escape)
+					}
+					if mask != 0 {
+						i += bits.TrailingZeros64(mask) / 8
+						break
+					}
+					i += 8
+				}
+				if i >= n {
+					break
+				}
 				c := line[i]
 				if c == escape {
 					if escape == quote {
@@ -1588,6 +1754,15 @@ func (p *copyLineParser) parseCSVLine(line []byte, cmd *copyCommand, forceNull, 
 			}
 		} else {
 			start := i
+			for n-i >= 8 {
+				w := binary.LittleEndian.Uint64(line[i : i+8])
+				mask := swarHasByte(w, delim) | swarHasByte(w, quote)
+				if mask != 0 {
+					i += bits.TrailingZeros64(mask) / 8
+					break
+				}
+				i += 8
+			}
 			for i < n && line[i] != delim {
 				if line[i] == quote {
 					return newError(sqlstateCopyDataException, "invalid CSV line: unescaped quote in unquoted field")
@@ -1777,6 +1952,23 @@ func convertCopyFieldSlot(raw []byte, col sqldriver.ColumnInfo, slot *copyValueS
 			bits, name = 16, "smallint"
 		case sqlast.SQLTypeInt4:
 			bits, name = 32, "integer"
+		}
+		if v, okFast := parseCopyInt64Fast(raw); okFast {
+			switch bits {
+			case 64:
+				slot.i64 = v
+				return &slot.i64, nil
+			case 32:
+				if v >= math.MinInt32 && v <= math.MaxInt32 {
+					slot.i64 = v
+					return &slot.i64, nil
+				}
+			case 16:
+				if v >= math.MinInt16 && v <= math.MaxInt16 {
+					slot.i64 = v
+					return &slot.i64, nil
+				}
+			}
 		}
 		v, err := pginput.Integer(byteview.String(raw), bits, nil)
 		switch err {
@@ -2060,6 +2252,10 @@ func appendCopyHeaderRow(dst []byte, colNames []string, cmd *copyCommand) []byte
 }
 
 func appendCopyCell(dst, cellScratch []byte, cell query.Cell, cmd *copyCommand) ([]byte, []byte) {
+	return appendCopyCellTyped(dst, cellScratch, cell, copyBinText, cmd)
+}
+
+func appendCopyCellTyped(dst, cellScratch []byte, cell query.Cell, kind copyBinaryKind, cmd *copyCommand) ([]byte, []byte) {
 	if cell.IsNull() {
 		return append(dst, cmd.nullStr...), cellScratch
 	}
@@ -2067,11 +2263,27 @@ func appendCopyCell(dst, cellScratch []byte, cell query.Cell, cmd *copyCommand) 
 	switch cell.Type() {
 	case query.TypeString:
 		val, _ = cell.TextBytes()
+		if kind == copyBinTimestamp || kind == copyBinTimestamptz {
+			if formatted, ok := appendTimestampText(cellScratch[:0], val, kind == copyBinTimestamptz); ok {
+				cellScratch = formatted
+				val = cellScratch
+			}
+		}
 	case query.TypeBool:
 		if b, _ := cell.Bool(); b {
 			val = copyTrueBytes
 		} else {
 			val = copyFalseBytes
+		}
+	case query.TypeNumber:
+		if iv, ok := cell.Int64(); ok {
+			cellScratch = strconv.AppendInt(cellScratch[:0], iv, 10)
+			val = cellScratch
+		} else if raw := cell.Payload(); raw != nil {
+			val = raw
+		} else {
+			cellScratch = cell.AppendJSON(cellScratch[:0])
+			val = cellScratch
 		}
 	default:
 		if raw := cell.Payload(); raw != nil {
