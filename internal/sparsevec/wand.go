@@ -23,6 +23,8 @@ type SearchScratch struct {
 	sealedLists  []postingList
 	prefixMax    []float32
 	winPrefixMax []float32
+	actIdx       []uint32
+	actMax       []float32
 	scores       [searchWinSize]float32
 	chunkMaxes   [searchWinSize >> 4]float32
 	cands        []windowCand
@@ -51,6 +53,8 @@ func NewSearchScratch() *SearchScratch {
 		sealedLists:  make([]postingList, 0, 128),
 		prefixMax:    make([]float32, 0, 128),
 		winPrefixMax: make([]float32, 0, 128),
+		actIdx:       make([]uint32, 0, 128),
+		actMax:       make([]float32, 0, 128),
 		cands:        make([]windowCand, 0, searchWinSize),
 		heap:         make([]Hit, 0, 64),
 		hits:         make([]Hit, 0, 64),
@@ -333,15 +337,30 @@ func (c *listCursor) scatterWindowFiltered(wStart, wEnd uint32, scores []float32
 				n := len(ids)
 				if n > 0 {
 					_ = ws[n-1]
-					i := 0
-					for ; i+4 <= n; i += 4 {
-						scores[ids[i]-wStart] += float32(ws[i]) * qScale
-						scores[ids[i+1]-wStart] += float32(ws[i+1]) * qScale
-						scores[ids[i+2]-wStart] += float32(ws[i+2]) * qScale
-						scores[ids[i+3]-wStart] += float32(ws[i+3]) * qScale
-					}
-					for ; i < n; i++ {
-						scores[ids[i]-wStart] += float32(ws[i]) * qScale
+					if wEnd-wStart == searchWinSize && len(scores) >= int(searchWinSize) {
+						sc := scores[:searchWinSize]
+						const mask = searchWinSize - 1
+						i := 0
+						for ; i+4 <= n; i += 4 {
+							sc[(ids[i]-wStart)&mask] += float32(ws[i]) * qScale
+							sc[(ids[i+1]-wStart)&mask] += float32(ws[i+1]) * qScale
+							sc[(ids[i+2]-wStart)&mask] += float32(ws[i+2]) * qScale
+							sc[(ids[i+3]-wStart)&mask] += float32(ws[i+3]) * qScale
+						}
+						for ; i < n; i++ {
+							sc[(ids[i]-wStart)&mask] += float32(ws[i]) * qScale
+						}
+					} else {
+						i := 0
+						for ; i+4 <= n; i += 4 {
+							scores[ids[i]-wStart] += float32(ws[i]) * qScale
+							scores[ids[i+1]-wStart] += float32(ws[i+1]) * qScale
+							scores[ids[i+2]-wStart] += float32(ws[i+2]) * qScale
+							scores[ids[i+3]-wStart] += float32(ws[i+3]) * qScale
+						}
+						for ; i < n; i++ {
+							scores[ids[i]-wStart] += float32(ws[i]) * qScale
+						}
 					}
 				}
 				c.jumpToBlock(c.blkIdx + 1)
@@ -386,15 +405,30 @@ func (c *listCursor) scatterWindowFiltered(wStart, wEnd uint32, scores []float32
 			n := len(ids)
 			if n > 0 {
 				_ = ws[n-1]
-				i := 0
-				for ; i+4 <= n; i += 4 {
-					scores[ids[i]-wStart] += float32(ws[i]) * qScale
-					scores[ids[i+1]-wStart] += float32(ws[i+1]) * qScale
-					scores[ids[i+2]-wStart] += float32(ws[i+2]) * qScale
-					scores[ids[i+3]-wStart] += float32(ws[i+3]) * qScale
-				}
-				for ; i < n; i++ {
-					scores[ids[i]-wStart] += float32(ws[i]) * qScale
+				if wEnd-wStart == searchWinSize && len(scores) >= int(searchWinSize) {
+					sc := scores[:searchWinSize]
+					const mask = searchWinSize - 1
+					i := 0
+					for ; i+4 <= n; i += 4 {
+						sc[(ids[i]-wStart)&mask] += float32(ws[i]) * qScale
+						sc[(ids[i+1]-wStart)&mask] += float32(ws[i+1]) * qScale
+						sc[(ids[i+2]-wStart)&mask] += float32(ws[i+2]) * qScale
+						sc[(ids[i+3]-wStart)&mask] += float32(ws[i+3]) * qScale
+					}
+					for ; i < n; i++ {
+						sc[(ids[i]-wStart)&mask] += float32(ws[i]) * qScale
+					}
+				} else {
+					i := 0
+					for ; i+4 <= n; i += 4 {
+						scores[ids[i]-wStart] += float32(ws[i]) * qScale
+						scores[ids[i+1]-wStart] += float32(ws[i+1]) * qScale
+						scores[ids[i+2]-wStart] += float32(ws[i+2]) * qScale
+						scores[ids[i+3]-wStart] += float32(ws[i+3]) * qScale
+					}
+					for ; i < n; i++ {
+						scores[ids[i]-wStart] += float32(ws[i]) * qScale
+					}
 				}
 			}
 			c.jumpToBlock(c.blkIdx + 1)
@@ -905,14 +939,45 @@ func searchCursorsInto(
 		winNonEss := nonEss
 
 		// Compute tight per-window Block-Max upper bounds for non-essential lists,
-		// and check whether the entire 4096-doc window can be skipped immediately!
+		// keeping only lists that actually overlap [wStart, wEnd) sorted by
+		// window-local upper bound ascending (so the heaviest active lists are
+		// checked first during candidate refinement).
 		var winNonEssMax float32
+		if cap(scratch.actIdx) < winNonEss {
+			scratch.actIdx = make([]uint32, winNonEss)
+		}
+		if cap(scratch.actMax) < winNonEss {
+			scratch.actMax = make([]float32, winNonEss)
+		}
+		actIdx := scratch.actIdx[:0]
+		actMax := scratch.actMax[:0]
 		if winNonEss > 0 {
 			for i := 0; i < winNonEss; i++ {
-				winNonEssMax += cursors[i].windowMaxUpper(wStart, wEnd)
+				wm := cursors[i].windowMaxUpper(wStart, wEnd)
+				if wm > 0 {
+					actIdx = append(actIdx, uint32(i))
+					actMax = append(actMax, wm)
+				}
+			}
+			nAct := len(actIdx)
+			for i := 1; i < nAct; i++ {
+				km := actMax[i]
+				ki := actIdx[i]
+				j := i - 1
+				for j >= 0 && actMax[j] > km {
+					actMax[j+1] = actMax[j]
+					actIdx[j+1] = actIdx[j]
+					j--
+				}
+				actMax[j+1] = km
+				actIdx[j+1] = ki
+			}
+			for i := 0; i < nAct; i++ {
+				winNonEssMax += actMax[i]
 				winPrefixMax[i] = winNonEssMax
 			}
 		}
+		nActive := len(actIdx)
 		if len(heap) == k && pruneThresh > 0 {
 			var winEssMax float32
 			for i := winNonEss; i < T; i++ {
@@ -929,13 +994,14 @@ func searchCursorsInto(
 		scores := scratch.scores[:winLen]
 
 		// Adaptive Windowed Strategy:
-		// If deferring non-essential lists yields a positive SIMD cutoff
-		// (pruneThresh > winNonEssMax), scatter ONLY essential lists and refine
-		// the few surviving candidates against non-essential lists.
-		// Otherwise, scatter ALL lists in one L1-hot pass (with optional Seismic
-		// block-max skipping when alpha < 1.0) and extract top-K via SIMD dynamic-
-		// threshold scanning in a single pass with zero binary searches!
-		if winNonEss == 0 || len(heap) < k || pruneThresh <= winNonEssMax {
+		// If deferring non-essential lists yields a strong SIMD cutoff, scatter
+		// ONLY essential lists and refine the few surviving candidates against
+		// active non-essential lists. Otherwise (including weak cutoffs where
+		// candidate refinement via gallopGE costs more than sequential L1 scatter),
+		// scatter ALL lists in one L1-hot pass and extract top-K via SIMD
+		// dynamic-threshold scanning with zero binary searches.
+		if nActive == 0 || len(heap) < k || pruneThresh <= winNonEssMax ||
+			(pruneThresh-winNonEssMax)*3 < pruneThresh {
 			var blkSkipEps float32
 			if alpha < 1.0 && len(heap) == k && pruneThresh > 0 {
 				// Bounded per-term Seismic block-max threshold: guarantees total
@@ -1072,16 +1138,24 @@ func searchCursorsInto(
 					continue
 				}
 				skipDoc := false
-				for i := winNonEss - 1; i >= 0; i-- {
+				for j := nActive - 1; j >= 0; j-- {
 					var remWinUpper float32
-					if i > 0 {
-						remWinUpper = winPrefixMax[i-1]
+					if j > 0 {
+						remWinUpper = winPrefixMax[j-1]
 					}
-					if score+winPrefixMax[i] <= pruneThresh {
+					if score+winPrefixMax[j] <= pruneThresh {
 						skipDoc = true
 						break
 					}
-					blkMax := cursors[i].blockUpperAt(doc)
+					c := &cursors[actIdx[j]]
+					var blkMax float32
+					if c.curDoc == sentinelDoc || doc < c.curDoc {
+						blkMax = 0
+					} else if doc > c.curBlockMaxDoc {
+						blkMax = c.blockUpperAt(doc)
+					} else {
+						blkMax = c.qVal * c.pl.blockMaxW[c.blkIdx]
+					}
 					if blkMax == 0 {
 						if score+remWinUpper <= pruneThresh {
 							skipDoc = true
@@ -1093,8 +1167,10 @@ func searchCursorsInto(
 						skipDoc = true
 						break
 					}
-					if cursors[i].seekInCurrentBlock(doc) {
-						score += cursors[i].curScore(quant)
+					if doc == c.curDoc {
+						score += c.curScore(quant)
+					} else if c.seekInCurrentBlock(doc) {
+						score += c.curScore(quant)
 					}
 				}
 				if skipDoc {

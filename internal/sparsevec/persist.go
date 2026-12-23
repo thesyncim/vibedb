@@ -23,7 +23,8 @@ const (
 	vspvFooterSize           = 44
 
 	vspvFlagHasNegative uint32 = 1 << 0
-	vspvKnownFlags             = vspvFlagHasNegative
+	vspvFlagBP128       uint32 = 1 << 1
+	vspvKnownFlags             = vspvFlagHasNegative | vspvFlagBP128
 
 	vspvIOBufSize = 256 << 10
 )
@@ -124,7 +125,7 @@ func (idx *SparseIndex) WriteTo(w io.Writer) (int64, error) {
 	shaH := sha256.New()
 	hw := &hashedWriter{w: cw, crc: crcH, sha: shaH}
 
-	var flags uint32
+	flags := vspvFlagBP128
 	if idx.hasNegative {
 		flags |= vspvFlagHasNegative
 	}
@@ -259,16 +260,26 @@ func (idx *SparseIndex) writeBodyLocked(w io.Writer) error {
 			}
 			buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(pl.blockMaxW[b]))
 
-			// Delta-uvarint docIDs within block (first is absolute, rest are delta-1).
-			var prev uint32
-			for p := start; p < end; p++ {
-				d := pl.docIDs[p]
-				if p == start {
-					buf = binary.AppendUvarint(buf, uint64(d))
-				} else {
-					buf = binary.AppendUvarint(buf, uint64(d-prev-1))
+			// BP128 block-packed docIDs: firstDoc as uvarint, then 1-byte bit width
+			// (when bLen > 1) followed by tightly packed (delta-1) values.
+			firstDoc := pl.docIDs[start]
+			buf = binary.AppendUvarint(buf, uint64(firstDoc))
+			if bLen > 1 {
+				var deltas [BlockSize - 1]uint32
+				var maxDelta uint32
+				prev := firstDoc
+				for i := 0; i < bLen-1; i++ {
+					d := pl.docIDs[start+1+i]
+					gap := d - prev - 1
+					deltas[i] = gap
+					if gap > maxDelta {
+						maxDelta = gap
+					}
+					prev = d
 				}
-				prev = d
+				width := bits.Len32(maxDelta)
+				buf = append(buf, uint8(width))
+				buf = packBP32(buf, deltas[:bLen-1], width)
 			}
 
 			if signedBit != 0 {
@@ -350,34 +361,51 @@ func ReadFrom(r io.Reader) (*SparseIndex, error) {
 		return nil, err
 	}
 	idx.hasNegative = (flags & vspvFlagHasNegative) != 0
+	useBP128 := (flags & vspvFlagBP128) != 0
 
-	// Section 1: docIDs.
+	// Section 1: docIDs (bulk read in 64 KiB chunks).
 	idx.docIDs = make([]uint64, numDocs)
-	var b8 [8]byte
-	for i := uint32(0); i < numDocs; i++ {
-		if _, err := io.ReadFull(hr, b8[:]); err != nil {
+	var chunkBuf [64 << 10]byte
+	for i := 0; i < int(numDocs); {
+		batch := int(numDocs) - i
+		if maxBatch := len(chunkBuf) / 8; batch > maxBatch {
+			batch = maxBatch
+		}
+		raw := chunkBuf[:batch*8]
+		if _, err := io.ReadFull(hr, raw); err != nil {
 			return nil, fmt.Errorf("%w: truncated docIDs: %v", ErrCorruptFile, err)
 		}
-		idx.docIDs[i] = binary.LittleEndian.Uint64(b8[:])
+		for j := 0; j < batch; j++ {
+			idx.docIDs[i+j] = binary.LittleEndian.Uint64(raw[j*8:])
+		}
+		i += batch
 	}
 
-	// Section 2: tombstones.
+	// Section 2: tombstones (bulk read in 64 KiB chunks).
 	words := (int(numDocs) + 63) / 64
 	idx.deleted = make([]uint64, words)
 	var actualDeleted uint32
-	for i := 0; i < words; i++ {
-		if _, err := io.ReadFull(hr, b8[:]); err != nil {
+	for i := 0; i < words; {
+		batch := words - i
+		if maxBatch := len(chunkBuf) / 8; batch > maxBatch {
+			batch = maxBatch
+		}
+		raw := chunkBuf[:batch*8]
+		if _, err := io.ReadFull(hr, raw); err != nil {
 			return nil, fmt.Errorf("%w: truncated tombstones: %v", ErrCorruptFile, err)
 		}
-		w := binary.LittleEndian.Uint64(b8[:])
-		if i == words-1 && numDocs%64 != 0 {
-			validMask := (uint64(1) << (numDocs % 64)) - 1
-			if w&^validMask != 0 {
-				return nil, fmt.Errorf("%w: out-of-range tombstone bits set", ErrCorruptFile)
+		for j := 0; j < batch; j++ {
+			w := binary.LittleEndian.Uint64(raw[j*8:])
+			if i+j == words-1 && numDocs%64 != 0 {
+				validMask := (uint64(1) << (numDocs % 64)) - 1
+				if w&^validMask != 0 {
+					return nil, fmt.Errorf("%w: out-of-range tombstone bits set", ErrCorruptFile)
+				}
 			}
+			idx.deleted[i+j] = w
+			actualDeleted += uint32(bits.OnesCount64(w))
 		}
-		idx.deleted[i] = w
-		actualDeleted += uint32(bits.OnesCount64(w))
+		i += batch
 	}
 	if actualDeleted != deletedCount {
 		return nil, fmt.Errorf("%w: tombstone count %d != header %d", ErrCorruptFile, actualDeleted, deletedCount)
@@ -404,7 +432,8 @@ func ReadFrom(r io.Reader) (*SparseIndex, error) {
 	arenaBlkScale := make([]float32, 0, totalBlocks)
 
 	var b4 [4]byte
-	var b2 [2]byte
+	var bpBuf [BlockSize * 4]byte
+	var bpDeltas [BlockSize - 1]uint32
 	var seenPostings, seenBlocks uint64
 	var curTerm uint64
 
@@ -476,36 +505,81 @@ func ReadFrom(r io.Reader) (*SparseIndex, error) {
 			}
 
 			var blkLastDoc uint32
-			for p := 0; p < bLen; p++ {
-				delta, err := readUvarint(hr)
+			if useBP128 {
+				firstDoc, err := readUvarint(hr)
 				if err != nil {
-					return nil, fmt.Errorf("%w: truncated docID varint: %v", ErrCorruptFile, err)
+					return nil, fmt.Errorf("%w: truncated block first docID: %v", ErrCorruptFile, err)
 				}
-				var d uint64
-				if p == 0 {
-					d = delta
-					if b > 0 && d <= uint64(prevDoc) {
-						return nil, fmt.Errorf("%w: non-monotonic block start docID", ErrCorruptFile)
-					}
-				} else {
-					d = uint64(prevDoc) + delta + 1
+				if b > 0 && firstDoc <= uint64(prevDoc) {
+					return nil, fmt.Errorf("%w: non-monotonic block start docID", ErrCorruptFile)
 				}
-				if d >= uint64(numDocs) {
-					return nil, fmt.Errorf("%w: docID %d >= numDocs %d", ErrCorruptFile, d, numDocs)
+				if firstDoc >= uint64(numDocs) {
+					return nil, fmt.Errorf("%w: docID %d >= numDocs %d", ErrCorruptFile, firstDoc, numDocs)
 				}
-				prevDoc = uint32(d)
+				prevDoc = uint32(firstDoc)
 				blkLastDoc = prevDoc
 				arenaDocIDs = append(arenaDocIDs, prevDoc)
+				if bLen > 1 {
+					widthByte, err := hr.ReadByte()
+					if err != nil {
+						return nil, fmt.Errorf("%w: truncated BP128 width: %v", ErrCorruptFile, err)
+					}
+					width := int(widthByte)
+					if width > 32 {
+						return nil, fmt.Errorf("%w: invalid BP128 width %d", ErrCorruptFile, width)
+					}
+					nBytes := ((bLen-1)*width + 7) / 8
+					if nBytes > 0 {
+						if _, err := io.ReadFull(hr, bpBuf[:nBytes]); err != nil {
+							return nil, fmt.Errorf("%w: truncated BP128 deltas: %v", ErrCorruptFile, err)
+						}
+					}
+					if !unpackBP32(bpBuf[:nBytes], bpDeltas[:bLen-1], width) {
+						return nil, fmt.Errorf("%w: non-zero BP128 padding bits", ErrCorruptFile)
+					}
+					for p := 0; p < bLen-1; p++ {
+						d := uint64(prevDoc) + uint64(bpDeltas[p]) + 1
+						if d >= uint64(numDocs) {
+							return nil, fmt.Errorf("%w: docID %d >= numDocs %d", ErrCorruptFile, d, numDocs)
+						}
+						prevDoc = uint32(d)
+						blkLastDoc = prevDoc
+						arenaDocIDs = append(arenaDocIDs, prevDoc)
+					}
+				}
+			} else {
+				for p := 0; p < bLen; p++ {
+					delta, err := readUvarint(hr)
+					if err != nil {
+						return nil, fmt.Errorf("%w: truncated docID varint: %v", ErrCorruptFile, err)
+					}
+					var d uint64
+					if p == 0 {
+						d = delta
+						if b > 0 && d <= uint64(prevDoc) {
+							return nil, fmt.Errorf("%w: non-monotonic block start docID", ErrCorruptFile)
+						}
+					} else {
+						d = uint64(prevDoc) + delta + 1
+					}
+					if d >= uint64(numDocs) {
+						return nil, fmt.Errorf("%w: docID %d >= numDocs %d", ErrCorruptFile, d, numDocs)
+					}
+					prevDoc = uint32(d)
+					blkLastDoc = prevDoc
+					arenaDocIDs = append(arenaDocIDs, prevDoc)
+				}
 			}
 
 			var scale float32
 			if signedFlag == 1 {
 				scale = 1
+				raw := bpBuf[:bLen*4]
+				if _, err := io.ReadFull(hr, raw); err != nil {
+					return nil, fmt.Errorf("%w: truncated f32 weights: %v", ErrCorruptFile, err)
+				}
 				for p := 0; p < bLen; p++ {
-					if _, err := io.ReadFull(hr, b4[:]); err != nil {
-						return nil, fmt.Errorf("%w: truncated f32 weights: %v", ErrCorruptFile, err)
-					}
-					v := math.Float32frombits(binary.LittleEndian.Uint32(b4[:]))
+					v := math.Float32frombits(binary.LittleEndian.Uint32(raw[p*4:]))
 					if !isFiniteF32(v) {
 						return nil, fmt.Errorf("%w: non-finite weight", ErrCorruptFile)
 					}
@@ -520,11 +594,14 @@ func ReadFrom(r io.Reader) (*SparseIndex, error) {
 				}
 			} else {
 				scale = float32(float64(bMaxW) / 65535.0)
+				raw := bpBuf[:bLen*2]
+				if _, err := io.ReadFull(hr, raw); err != nil {
+					return nil, fmt.Errorf("%w: truncated u16 weights: %v", ErrCorruptFile, err)
+				}
+				off := len(arenaW16)
+				arenaW16 = arenaW16[:off+bLen]
 				for p := 0; p < bLen; p++ {
-					if _, err := io.ReadFull(hr, b2[:]); err != nil {
-						return nil, fmt.Errorf("%w: truncated u16 weights: %v", ErrCorruptFile, err)
-					}
-					arenaW16 = append(arenaW16, binary.LittleEndian.Uint16(b2[:]))
+					arenaW16[off+p] = binary.LittleEndian.Uint16(raw[p*2:])
 				}
 			}
 
@@ -597,6 +674,56 @@ func ReadFrom(r io.Reader) (*SparseIndex, error) {
 
 func readUvarint(r io.ByteReader) (uint64, error) {
 	return binary.ReadUvarint(r)
+}
+
+func packBP32(dst []byte, vals []uint32, width int) []byte {
+	if width == 0 || len(vals) == 0 {
+		return dst
+	}
+	var acc uint64
+	var nbits uint
+	for _, v := range vals {
+		acc |= uint64(v) << nbits
+		nbits += uint(width)
+		for nbits >= 8 {
+			dst = append(dst, byte(acc))
+			acc >>= 8
+			nbits -= 8
+		}
+	}
+	if nbits > 0 {
+		dst = append(dst, byte(acc))
+	}
+	return dst
+}
+
+func unpackBP32(src []byte, dst []uint32, width int) bool {
+	n := len(dst)
+	if n == 0 {
+		return len(src) == 0
+	}
+	if width == 0 {
+		if len(src) != 0 {
+			return false
+		}
+		clear(dst)
+		return true
+	}
+	mask := (uint64(1) << uint(width)) - 1
+	var acc uint64
+	var nbits uint
+	si := 0
+	for i := 0; i < n; i++ {
+		for nbits < uint(width) {
+			acc |= uint64(src[si]) << nbits
+			si++
+			nbits += 8
+		}
+		dst[i] = uint32(acc & mask)
+		acc >>= uint(width)
+		nbits -= uint(width)
+	}
+	return si == len(src) && acc == 0
 }
 
 type countingWriter struct {
