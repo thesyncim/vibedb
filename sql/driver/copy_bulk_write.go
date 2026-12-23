@@ -213,6 +213,9 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 		// Check duplicates against prior batches in this transaction.
 		// Keys strictly above w.maxKey cannot collide with any prior batch.
 		if !w.hasMaxKey || bytes.Compare(kb, w.maxKey) <= 0 {
+			if w.hasMaxKey {
+				w.allAscending = false
+			}
 			if w.state.writes.spill != nil {
 				if _, ok := w.state.writes.spill.get(byteview.String(kb)); ok {
 					return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(kb))
@@ -230,6 +233,7 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 				}
 				if cmp > 0 {
 					w.batchAsc = false
+					w.allAscending = false
 					if w.seenLocal == nil {
 						w.seenLocal = make(map[string]struct{}, rows)
 					}
@@ -293,13 +297,19 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 			order[r] = ks
 		}
 		w.bytesAdded += uint64(len(keyArena) + len(docArena))
+		w.state.copyBytes = w.bytesAdded
 		estHeap := w.bytesAdded + uint64(w.state.writes.count())*txSpillHeapBytesPerKey
 		if txSpillSupported && estHeap > uint64(txSpillThreshold) {
+			w.state.copySorted = false
 			if err := w.tx.spillWrites(w.state); err != nil {
 				return err
 			}
+		} else {
+			w.state.copySorted = w.allAscending
+			w.state.copyBulk = true
 		}
 	} else {
+		w.state.copySorted = false
 		rev := w.state.statementRevision
 		set := w.state.writes.spill
 		for r := range rows {

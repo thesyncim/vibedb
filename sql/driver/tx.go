@@ -123,6 +123,9 @@ type txTable struct {
 	keyChunk       []byte
 	keyChunks      [][]byte
 	truncated      bool
+	copySorted     bool
+	copyBulk       bool
+	copyBytes      uint64
 }
 
 // tx owns one coherent generation-leased cut. Read Committed replaces its base
@@ -2109,8 +2112,12 @@ func (t *tx) Commit() error {
 		}
 	}
 
+	singleEmptySortedIngest := len(dirty) == 1 && t.distributedTarget == nil && dirty[0].state.copyBulk && dirty[0].state.writes.spill == nil && len(dirty[0].state.writes.order) >= 256 && dirty[0].state.copyBytes <= 12<<20 && dirty[0].table.collection.IsEmpty() && dirty[0].table.collection.CanIngestSorted()
 	for i := range dirty {
 		if dirty[i].unchanged {
+			continue
+		}
+		if singleEmptySortedIngest && dirty[i].state.copyBulk && dirty[i].state.writes.spill == nil {
 			continue
 		}
 		if err := t.validateWriteSet(
@@ -2139,7 +2146,9 @@ func (t *tx) Commit() error {
 	}
 
 	var err error
-	if !t.stagedFits(dirty) && t.stagedCommitAllowed(dirty) {
+	if singleEmptySortedIngest {
+		err = t.commitOneTable(dirty[0].name, dirty[0].table, dirty[0].state)
+	} else if !t.stagedFits(dirty) && t.stagedCommitAllowed(dirty) {
 		err = t.commitStaged(dirty)
 	} else if len(dirty) == 1 && t.distributedTarget == nil {
 		err = t.commitOneTable(dirty[0].name, dirty[0].table, dirty[0].state)
@@ -2293,6 +2302,18 @@ func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
 }
 
 func (state *txTable) applyWrites(table *durable.Table) error {
+	if state.copyBulk && state.writes.spill == nil && len(state.writes.order) >= 256 && table.CanIngestSorted() {
+		if !state.copySorted {
+			slices.Sort(state.writes.order)
+			state.copySorted = true
+		}
+		src := durable.NewCopyBulkIterSource(len(state.writes.order), func(i int) ([]byte, []byte) {
+			k := state.writes.order[i]
+			return byteview.Bytes(k), state.writes.pending[k].document()
+		})
+		_, err := table.CopyBulkIngestSorted(src)
+		return err
+	}
 	var pos int
 	return table.ApplyWrites(func() ([]byte, []byte, bool, bool) {
 		return state.writes.nextWrite(&pos)
