@@ -1713,6 +1713,13 @@ type vrs1Rows struct {
 	aggGroupCol    int // index in workCols holding GROUP BY key column
 	aggErr         error
 	boolGroupIdx   [2]int // direct slots for bool GROUP BY
+	// Generation-stamped direct lookup table for int64 GROUP BY keys in [0, vrs1DirectGroupCap).
+	// Resets in O(1) by incrementing groupDirectGen.
+	groupDirectIdx []int32
+	groupDirectGen []uint32
+	groupDirectSum []int64
+	groupDirectCnt []int64
+	groupDirectCur uint32
 
 	pointTxt       [][]byte
 	pointInt       []int64
@@ -2393,7 +2400,9 @@ func vrs1HashBytes(b []byte) uint64 {
 	return h
 }
 
-func (r *vrs1Rows) resetGroupTable() {
+const vrs1DirectGroupCap = 1024
+
+func (r *vrs1Rows) resetGroupTable(needHash bool) {
 	r.numGroups = 0
 	r.hasNullGroup = false
 	r.nullGroupIdx = -1
@@ -2402,6 +2411,9 @@ func (r *vrs1Rows) resetGroupTable() {
 	r.groupTextArena = r.groupTextArena[:0]
 	r.groupAggs = r.groupAggs[:0]
 	r.groupOrder = r.groupOrder[:0]
+	if !needHash {
+		return
+	}
 	if len(r.groupSlots) == 0 {
 		r.groupSlots = make([]vrs1GroupSlot, vrs1MaxGroupInitSlots)
 	}
@@ -2410,6 +2422,189 @@ func (r *vrs1Rows) resetGroupTable() {
 		r.groupSlots[i].groupIdx = -1
 	}
 	r.groupMask = uint64(len(r.groupSlots) - 1)
+}
+
+func (r *vrs1Rows) prepareDirectGroupTable() ([]int32, []uint32, []int64, []int64, uint32) {
+	if len(r.groupDirectIdx) < vrs1DirectGroupCap {
+		r.groupDirectIdx = make([]int32, vrs1DirectGroupCap)
+		r.groupDirectGen = make([]uint32, vrs1DirectGroupCap)
+		r.groupDirectSum = make([]int64, vrs1DirectGroupCap)
+		r.groupDirectCnt = make([]int64, vrs1DirectGroupCap)
+		r.groupDirectCur = 0
+	}
+	r.groupDirectCur++
+	if r.groupDirectCur == 0 {
+		clear(r.groupDirectGen)
+		r.groupDirectCur = 1
+	}
+	return r.groupDirectIdx, r.groupDirectGen, r.groupDirectSum, r.groupDirectCnt, r.groupDirectCur
+}
+
+// backfillGroupSlots populates r.groupSlots from r.groupKeys so the generic
+// hash-table loop can seamlessly continue after a direct-array key misses
+// [0, vrs1DirectGroupCap).
+func (r *vrs1Rows) backfillGroupSlots(keyKind durable.TypedColumnKind) {
+	need := max(vrs1MaxGroupInitSlots, 1)
+	for need < (r.numGroups+1)*2 {
+		need *= 2
+	}
+	if len(r.groupSlots) < need {
+		r.groupSlots = make([]vrs1GroupSlot, need)
+	}
+	for i := range r.groupSlots {
+		r.groupSlots[i].hash = 0
+		r.groupSlots[i].groupIdx = -1
+	}
+	mask := uint64(len(r.groupSlots) - 1)
+	r.groupMask = mask
+	for gi := range r.groupKeys {
+		k := &r.groupKeys[gi]
+		if k.isNull {
+			continue
+		}
+		var h uint64
+		switch keyKind {
+		case durable.TypedColInt64, durable.TypedColTimestamp:
+			h = vrs1HashInt64(k.i64)
+		}
+		pos := h & mask
+		for r.groupSlots[pos].hash != 0 {
+			pos = (pos + 1) & mask
+		}
+		r.groupSlots[pos] = vrs1GroupSlot{hash: h, groupIdx: int32(gi)}
+	}
+}
+
+// execAggInt64GroupFast evaluates unfiltered non-null int64/timestamp GROUP BY
+// with non-null int64 COUNT/SUM/AVG aggregates using a generation-stamped
+// direct-index table for keys in [0, vrs1DirectGroupCap).
+// Returns (resumeRow, handled, err). If handled is false, the caller resumes
+// the generic loop starting at resumeRow with r.groupSlots already backfilled.
+func (r *vrs1Rows) execAggInt64GroupFast(plan vrs1QueryPlan, lo, hi int) (int, bool, error) {
+	gCol := &r.workCols[r.aggGroupCol]
+	if len(gCol.nulls) != 0 {
+		return lo, false, nil
+	}
+	nAgg := len(plan.aggOutputs)
+	singleValSlot := -1
+	sameValCol := true
+	for i, ao := range plan.aggOutputs {
+		if ao.agg == sqlast.AggNone {
+			continue
+		}
+		if ao.agg == sqlast.AggCount && ao.col < 0 {
+			continue
+		}
+		if ao.agg != sqlast.AggCount && ao.agg != sqlast.AggSum && ao.agg != sqlast.AggAvg {
+			return lo, false, nil
+		}
+		if ao.colKind != durable.TypedColInt64 && ao.colKind != durable.TypedColTimestamp {
+			return lo, false, nil
+		}
+		slot := r.aggWorkIdx[i]
+		if len(r.workCols[slot].nulls) != 0 {
+			return lo, false, nil
+		}
+		if ao.agg == sqlast.AggSum || ao.agg == sqlast.AggAvg {
+			if singleValSlot < 0 {
+				singleValSlot = slot
+			} else if singleValSlot != slot {
+				sameValCol = false
+			}
+		}
+	}
+
+	gInts := gCol.ints
+	directIdx, directGen, directSum, directCnt, gen := r.prepareDirectGroupTable()
+
+	// Ultra-fast single-value-column path: 1 direct sum + 1 direct count per row,
+	// flushing into r.groupAggs once per distinct group at loop exit (or backfill).
+	if sameValCol && singleValSlot >= 0 {
+		vInts := r.workCols[singleValSlot].ints
+		flushDirect := func() {
+			for gi := range r.numGroups {
+				k := r.groupKeys[gi].i64
+				s := directSum[k]
+				c := directCnt[k]
+				base := gi * nAgg
+				for ai := range nAgg {
+					agg := plan.aggOutputs[ai].agg
+					if agg == sqlast.AggNone {
+						continue
+					}
+					acc := &r.groupAggs[base+ai]
+					acc.count = c
+					if agg == sqlast.AggSum || agg == sqlast.AggAvg {
+						acc.sumI64 = s
+						acc.hasVal = true
+					}
+				}
+			}
+		}
+		if len(gInts) < hi || len(vInts) < hi {
+			return lo, false, nil
+		}
+		for row := lo; row < hi; row++ {
+			k := gInts[row]
+			if uint64(k) >= vrs1DirectGroupCap {
+				flushDirect()
+				r.backfillGroupSlots(plan.groupKind)
+				return row, false, nil
+			}
+			if directGen[k] != gen {
+				gi := r.allocGroup(vrs1GroupKey{i64: k})
+				directIdx[k] = int32(gi)
+				directGen[k] = gen
+				directSum[k] = 0
+				directCnt[k] = 0
+			}
+			v := vInts[row]
+			s := directSum[k]
+			if (s > 0 && v > math.MaxInt64-s) || (s < 0 && v < math.MinInt64-s) {
+				return row, true, durable.ErrTableVRS1Schema
+			}
+			directSum[k] = s + v
+			directCnt[k]++
+		}
+		flushDirect()
+		return hi, true, nil
+	}
+
+	for row := lo; row < hi; row++ {
+		k := gInts[row]
+		if uint64(k) >= vrs1DirectGroupCap {
+			r.backfillGroupSlots(plan.groupKind)
+			return row, false, nil
+		}
+		var gi int
+		if directGen[k] == gen {
+			gi = int(directIdx[k])
+		} else {
+			gi = r.allocGroup(vrs1GroupKey{i64: k})
+			directIdx[k] = int32(gi)
+			directGen[k] = gen
+		}
+		base := gi * nAgg
+		aggs := r.groupAggs[base : base+nAgg]
+		for ai := range nAgg {
+			ao := plan.aggOutputs[ai]
+			if ao.agg == sqlast.AggNone {
+				continue
+			}
+			acc := &aggs[ai]
+			acc.count++
+			if ao.agg == sqlast.AggCount {
+				continue
+			}
+			v := r.workCols[r.aggWorkIdx[ai]].ints[row]
+			if (acc.sumI64 > 0 && v > math.MaxInt64-acc.sumI64) || (acc.sumI64 < 0 && v < math.MinInt64-acc.sumI64) {
+				return row, true, durable.ErrTableVRS1Schema
+			}
+			acc.sumI64 += v
+			acc.hasVal = true
+		}
+	}
+	return hi, true, nil
 }
 
 func (r *vrs1Rows) growGroupTable(keyKind durable.TypedColumnKind) {
@@ -2533,7 +2728,7 @@ func (r *vrs1Rows) allocGroup(key vrs1GroupKey) int {
 func (r *vrs1Rows) execAgg(idx *durable.TableVRS1Index, plan vrs1QueryPlan, preds []vrs1BoundPred, alwaysNone bool, limit int64) error {
 	r.isAgg = true
 	r.numAggOutputs = len(plan.aggOutputs)
-	r.resetGroupTable()
+	r.resetGroupTable(plan.hasGroupBy && plan.groupKind != durable.TypedColBool)
 
 	if alwaysNone || (plan.hasLimit && limit == 0) {
 		if !plan.hasGroupBy && !(plan.hasLimit && limit == 0) {
@@ -2594,7 +2789,20 @@ func (r *vrs1Rows) execAgg(idx *durable.TableVRS1Index, plan vrs1QueryPlan, pred
 		r.allocGroup(vrs1GroupKey{})
 	}
 
-	for row := lo; row < hi; row++ {
+	startRow := lo
+	if activePreds == 0 && plan.hasGroupBy && (plan.groupKind == durable.TypedColInt64 || plan.groupKind == durable.TypedColTimestamp) {
+		nextRow, handled, ferr := r.execAggInt64GroupFast(plan, lo, hi)
+		if ferr != nil {
+			return ferr
+		}
+		if handled {
+			startRow = hi
+		} else {
+			startRow = nextRow
+		}
+	}
+
+	for row := startRow; row < hi; row++ {
 		if activePreds > 0 && !r.rowMatches(preds, row) {
 			continue
 		}
