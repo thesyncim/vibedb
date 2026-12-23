@@ -32,6 +32,7 @@ type residentRouteNode struct {
 	searchKeys   []uint64
 	searchPrefix []byte
 	searchSkip   int
+	vli1         vli1Model
 }
 
 func newResidentRouteLeaf(entries []residentRouteEntry) *residentRouteNode {
@@ -112,6 +113,7 @@ func (n *residentRouteNode) initSearchLeaves(owned []residentRouteEntry) {
 			n.searchKeys[i] = packLexicalWindow(f[skip:])
 		}
 	}
+	n.vli1.build(n.searchKeys, first)
 }
 
 func (n *residentRouteNode) initSearchBranches(children []*residentRouteNode) {
@@ -139,6 +141,7 @@ func (n *residentRouteNode) initSearchBranches(children []*residentRouteNode) {
 			n.searchKeys[i] = packLexicalWindow(f[skip:])
 		}
 	}
+	n.vli1.build(n.searchKeys, first)
 }
 
 func (n *residentRouteNode) searchFloorBranches(key []byte, packed uint64) int {
@@ -161,6 +164,16 @@ func (n *residentRouteNode) searchFloorBranches(key []byte, packed uint64) int {
 	}
 	keys := n.searchKeys
 	children := n.children
+	if n.vli1.active != 0 {
+		idx, tie := vli1SearchFloor(keys, &n.vli1, window)
+		if !tie {
+			return idx
+		}
+		for idx > 0 && keys[idx] == window && bytes.Compare(children[idx].first, key) > 0 {
+			idx--
+		}
+		return idx
+	}
 	lo, hi := 0, count
 	for lo < hi {
 		m := int(uint(lo+hi) >> 1)
@@ -194,6 +207,16 @@ func (n *residentRouteNode) searchFloorLeaves(key []byte, packed uint64) int {
 	}
 	keys := n.searchKeys
 	leaves := n.leaves
+	if n.vli1.active != 0 {
+		idx, tie := vli1SearchFloor(keys, &n.vli1, window)
+		if !tie {
+			return idx
+		}
+		for idx > 0 && keys[idx] == window && bytes.Compare(leaves[idx].fence, key) > 0 {
+			idx--
+		}
+		return idx
+	}
 	lo, hi := 0, count
 	for lo < hi {
 		m := int(uint(lo+hi) >> 1)
