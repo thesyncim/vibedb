@@ -723,7 +723,6 @@ func (s *relationSpool) materialize(
 	cancel *CancelFlag,
 	resource string,
 ) (int64, error) {
-	s.acquirePooled()
 	wasEmpty := cap(s.columns) == 0 && s.dataCap == 0
 	s.reset()
 	if columns < 0 {
@@ -744,6 +743,10 @@ func (s *relationSpool) materialize(
 	if err := cancellationError(cancel); err != nil {
 		return s.abortMaterialize(wasEmpty, frame, charge, err)
 	}
+	// Acquire pooled backing buffers only after initial header admission
+	// succeeds, and after recording wasEmpty so any later budget failure
+	// returns pooled storage and leaves an initially empty spool zeroed.
+	s.acquirePooled()
 
 	rowCellBytes := saturatedProduct(
 		int64(columns), int64(unsafe.Sizeof(spoolCell{})),
