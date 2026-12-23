@@ -544,7 +544,7 @@ func (c *conn) tryInsertColumnarValuesDirect(
 						ps := keySpans[prev]
 						seen[string(keyArena[ps.start:ps.end])] = struct{}{}
 					}
-					if _, dup := seen[string(curKey)]; dup {
+					if _, dup := seen[byteview.String(curKey)]; dup {
 						return nil, true, fmt.Errorf(
 							"%w: %q appears twice in one VALUES batch",
 							ErrDuplicatePrimaryKey, string(curKey),
@@ -553,14 +553,13 @@ func (c *conn) tryInsertColumnarValuesDirect(
 					seen[string(curKey)] = struct{}{}
 				}
 			} else {
-				ks := string(curKey)
-				if _, dup := seen[ks]; dup {
+				if _, dup := seen[byteview.String(curKey)]; dup {
 					return nil, true, fmt.Errorf(
 						"%w: %q appears twice in one VALUES batch",
-						ErrDuplicatePrimaryKey, ks,
+						ErrDuplicatePrimaryKey, string(curKey),
 					)
 				}
-				seen[ks] = struct{}{}
+				seen[string(curKey)] = struct{}{}
 			}
 		}
 	}
