@@ -15,8 +15,9 @@ import (
 const (
 	// Keep small mappings (including 4 KiB..2 MiB accounting and cold-residency
 	// tests) on the direct mmap/munmap path so their residency and release
-	// behavior remain completely unchanged.
-	arenaPoolMinSize        = 4 << 20
+	// behavior remain completely unchanged, while pooling small-table arenas
+	// starting at 3 MiB.
+	arenaPoolMinSize        = 3 << 20
 	arenaPoolMaxSingleBytes = 128 << 20
 	arenaPoolMaxBytes       = 256 << 20
 	arenaPoolMaxEntries     = 8
@@ -109,20 +110,35 @@ func releaseArena(arena []byte) error {
 				}
 			}
 		}
-		canPool := tracked && wantCap == cap(arena) &&
-			len(arenaPoolIdle) < arenaPoolMaxEntries &&
-			arenaPoolIdleBytes+int64(cap(arena)) <= arenaPoolMaxBytes
+		canPool := tracked && wantCap == cap(arena)
 		arenaPoolMu.Unlock()
 
 		if canPool && clearResidentArenaPages(arena) {
+			var evictedBuf [arenaPoolMaxEntries]pooledArena
+			evicted := evictedBuf[:0]
 			arenaPoolMu.Lock()
-			if curCap, stillLive := arenaPoolLive[ptr]; stillLive && curCap == cap(arena) &&
-				len(arenaPoolIdle) < arenaPoolMaxEntries &&
-				arenaPoolIdleBytes+int64(cap(arena)) <= arenaPoolMaxBytes {
+			if curCap, stillLive := arenaPoolLive[ptr]; stillLive && curCap == cap(arena) {
 				delete(arenaPoolLive, ptr)
+				// Evict the oldest (coldest) idle entries to keep the most
+				// recently used hot arena resident within the byte/entry caps.
+				for len(arenaPoolIdle) > 0 &&
+					(len(arenaPoolIdle) >= arenaPoolMaxEntries ||
+						arenaPoolIdleBytes+int64(cap(arena)) > arenaPoolMaxBytes) {
+					cold := arenaPoolIdle[0]
+					copy(arenaPoolIdle, arenaPoolIdle[1:])
+					arenaPoolIdle[len(arenaPoolIdle)-1] = pooledArena{}
+					arenaPoolIdle = arenaPoolIdle[:len(arenaPoolIdle)-1]
+					arenaPoolIdleBytes -= int64(cap(cold.arena))
+					evicted = append(evicted, cold)
+				}
 				arenaPoolIdle = append(arenaPoolIdle, pooledArena{ptr: ptr, arena: arena})
 				arenaPoolIdleBytes += int64(cap(arena))
 				arenaPoolMu.Unlock()
+				for _, cold := range evicted {
+					if err := syscall.Munmap(cold.arena); err == nil {
+						arenaMappedBytes.Add(-int64(cap(cold.arena)))
+					}
+				}
 				return nil
 			}
 			arenaPoolMu.Unlock()
