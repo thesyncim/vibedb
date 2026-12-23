@@ -32,6 +32,7 @@ type RawColumnSink interface {
 		filter *durable.ProjectionFilter,
 		lower, upper []byte,
 		lowerExclusive bool,
+		sqlLimit int,
 		rowLimit int,
 		cancel *CancelFlag,
 	) (rows int, handled bool, err error)
@@ -124,7 +125,7 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 	if err := cancellationError(e.Options.Cancel); err != nil {
 		return true, err
 	}
-	if limit < 0 && len(lower) == 0 && len(upper) == 0 && !exclusive {
+	if len(lower) == 0 && len(upper) == 0 && !exclusive {
 		if raw, ok := sink.(RawColumnSink); ok {
 			identity := true
 			for i, out := range c.outputs {
@@ -139,8 +140,8 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 					maxRows = int(min(capByBytes, math.MaxInt))
 				}
 			}
-			if identity && (resultBytes < 0 || maxRows > 0) {
-				rows, handled, rawErr := raw.TryStreamRaw(src.file, c.filter, lower, upper, exclusive, maxRows, e.Options.Cancel)
+			if identity && (limit == 0 || resultBytes < 0 || maxRows > 0) && (limit < 0 || maxRows < 0 || limit <= maxRows) {
+				rows, handled, rawErr := raw.TryStreamRaw(src.file, c.filter, lower, upper, exclusive, limit, maxRows, e.Options.Cancel)
 				if rawErr != nil {
 					return true, rawErr
 				}

@@ -166,11 +166,14 @@ func (s *sqlReadSink) AppendSpellings(values [][]byte, outputs []int) error {
 
 func (s *sqlReadSink) SplitShapes() bool { return !s.started || s.w.SplitShapes() }
 
+var errCWPTLimitReached = errors.New("shardservice: cwpt sql limit reached")
+
 func (s *sqlReadSink) TryStreamRaw(
 	snap *durable.Snapshot,
 	filter *durable.ProjectionFilter,
 	lower, upper []byte,
 	lowerExclusive bool,
+	sqlLimit int,
 	rowLimit int,
 	cancel *query.CancelFlag,
 ) (int, bool, error) {
@@ -185,34 +188,72 @@ func (s *sqlReadSink) TryStreamRaw(
 	if err != nil {
 		return 0, false, nil
 	}
+	if sqlLimit == 0 {
+		b = append(b, emptyResult...)
+		s.cwptOut = b
+		s.cwptRows = 0
+		s.cwptUsed = true
+		s.started = true
+		return 0, true, nil
+	}
 	total := 0
+	hitLimit := false
 	res, err := snap.VisitRawColumnStreams(filter, lower, upper, lowerExclusive, nil, &s.raw, func(frame durable.RawStreamFrame) error {
 		if cancel != nil && cancel.Canceled() {
 			return errSQLReadFrameBound
 		}
-		if rowLimit >= 0 && (frame.Rows > rowLimit-total) {
+		take := frame.Rows
+		if sqlLimit >= 0 && take >= sqlLimit-total {
+			take = sqlLimit - total
+			if take <= 0 {
+				hitLimit = true
+				return errCWPTLimitReached
+			}
+			hitLimit = true
+		}
+		if rowLimit >= 0 && take > rowLimit-total {
 			return errSQLReadFrameBound
 		}
 		var aerr error
 		switch frame.Kind {
 		case durable.RawFrameSingle:
-			b, aerr = colwire.AppendPassthroughBatch(b, frame.Rows, frame.Streams)
+			if take < frame.Rows {
+				b, aerr = colwire.AppendPassthroughBatchTake(b, frame.Rows, take, frame.Streams)
+			} else {
+				b, aerr = colwire.AppendPassthroughBatch(b, frame.Rows, frame.Streams)
+			}
 		case durable.RawFrameMasked:
-			b, aerr = colwire.AppendMaskedPassthroughBatch(b, frame.Rows, frame.Masked)
+			if take < frame.Rows {
+				b, aerr = colwire.AppendMaskedPassthroughBatchTake(b, frame.Rows, take, frame.Masked)
+			} else {
+				b, aerr = colwire.AppendMaskedPassthroughBatch(b, frame.Rows, frame.Masked)
+			}
 		case durable.RawFrameMultiShape:
-			b, aerr = colwire.AppendMultiShapePassthroughBatch(b, frame.Multi)
+			if take < frame.Rows {
+				b, aerr = colwire.AppendMultiShapePassthroughBatchTake(b, take, frame.Multi)
+			} else {
+				b, aerr = colwire.AppendMultiShapePassthroughBatch(b, frame.Multi)
+			}
 		default:
 			return errSQLReadFrameBound
 		}
 		if aerr != nil {
 			return aerr
 		}
-		total += frame.Rows
+		total += take
 		if len(b) > s.limit {
 			return errSQLReadFrameBound
 		}
+		if hitLimit {
+			return errCWPTLimitReached
+		}
 		return nil
 	})
+	if hitLimit && errors.Is(err, errCWPTLimitReached) {
+		err = nil
+		res.Handled = true
+		res.Rows = total
+	}
 	if err != nil || !res.Handled {
 		if cap(b) <= cap(s.dst) {
 			s.dst = b[:0]

@@ -18,13 +18,14 @@ import (
 //	body   = col_entry * cols
 //	col    = kind(u8: storeio.RawStreamKind) | subkind(u8) | raw_len(u32) | raw(raw_len)
 const (
-	passthroughMagic0  = 'C'
-	passthroughMagic1  = 'W'
-	passthroughMagic2  = 'P'
-	passthroughMagic3  = 'T'
-	passthroughVersion = 1
-	passthroughHdrLen  = 20
-	passthroughColHdr  = 6
+	passthroughMagic0    = 'C'
+	passthroughMagic1    = 'W'
+	passthroughMagic2    = 'P'
+	passthroughMagic3    = 'T'
+	passthroughVersion   = 1
+	passthroughHdrLen    = 20
+	passthroughColHdr    = 6
+	passthroughFlagLimit = 0x80
 )
 
 // IsPassthrough reports whether src starts with a passthrough frame magic.
@@ -44,7 +45,7 @@ func AppendPassthroughBatch(dst []byte, rows int, cols []storeio.RawColumnStream
 	bodyLen := uint64(0)
 	for i := range cols {
 		c := &cols[i]
-		if c.Kind < storeio.RawStreamFOR || c.Kind > storeio.RawStreamRankAffine ||
+		if c.Kind < storeio.RawStreamFOR || c.Kind > storeio.RawStreamAlphabet ||
 			c.Rows != rows || len(c.Raw) == 0 || uint64(len(c.Raw)) > math.MaxUint32 {
 			return dst, ErrCorrupt
 		}
@@ -160,7 +161,9 @@ func (d *PassthroughDecoder) Decode(src []byte) ([]byte, error) {
 		return nil, ErrCorrupt
 	}
 	flags := src[5]
-	if flags != 0 && flags != passthroughFlagMasked && flags != passthroughFlagMultiShape {
+	hasLimit := flags&passthroughFlagLimit != 0
+	baseFlags := flags &^ passthroughFlagLimit
+	if baseFlags != 0 && baseFlags != passthroughFlagMasked && baseFlags != passthroughFlagMultiShape {
 		d.Release()
 		return nil, ErrCorrupt
 	}
@@ -179,16 +182,32 @@ func (d *PassthroughDecoder) Decode(src []byte) ([]byte, error) {
 		d.Release()
 		return nil, ErrCorrupt
 	}
-	switch flags {
+	takeRows := int(rows)
+	if hasLimit {
+		if len(body) < 4 {
+			d.Release()
+			return nil, ErrCorrupt
+		}
+		tk := binary.LittleEndian.Uint32(body[0:4])
+		if tk == 0 || tk > rows {
+			d.Release()
+			return nil, ErrCorrupt
+		}
+		takeRows = int(tk)
+		body = body[4:]
+	}
+	switch baseFlags {
 	case passthroughFlagMasked:
 		if err := d.decodeMasked(body, ncols, int(rows)); err != nil {
 			return nil, err
 		}
+		d.rows = takeRows
 		return src[passthroughHdrLen+int(bodyLen):], nil
 	case passthroughFlagMultiShape:
 		if err := d.decodeMultiShape(body, ncols, int(rows)); err != nil {
 			return nil, err
 		}
+		d.rows = takeRows
 		return src[passthroughHdrLen+int(bodyLen):], nil
 	}
 	d.growCols(ncols, false)
@@ -217,7 +236,7 @@ func (d *PassthroughDecoder) Decode(src []byte) ([]byte, error) {
 		d.Release()
 		return nil, ErrCorrupt
 	}
-	d.rows = int(rows)
+	d.rows = takeRows
 	d.numCols = ncols
 	d.multiShape = false
 	d.shapeCount = 1
@@ -311,6 +330,9 @@ func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *Passt
 				return nil, ErrCorrupt
 			}
 			ws.ints[i] = ints
+			if count < len(ints) {
+				ints = ints[:count]
+			}
 			dst[i] = storeio.ColumnBlock{
 				Kind:  storeio.ColumnBlockInts,
 				Nulls: nulls,
@@ -328,6 +350,9 @@ func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *Passt
 			}
 			ws.entries[i] = entries
 			ws.ints[i] = codes
+			if count < len(codes) {
+				codes = codes[:count]
+			}
 			dst[i] = storeio.ColumnBlock{
 				Kind:    storeio.ColumnBlockDict,
 				Nulls:   nulls,
@@ -335,7 +360,7 @@ func (d *PassthroughDecoder) DecodeToBlocks(dst []storeio.ColumnBlock, ws *Passt
 				Codes:   codes,
 				Entries: entries,
 			}
-		case storeio.RawStreamStructural:
+		case storeio.RawStreamStructural, storeio.RawStreamAlphabet:
 			data := ws.data[i][:0]
 			var spans []storeio.ColumnSpan
 			if cap(ws.spans[i]) < count {

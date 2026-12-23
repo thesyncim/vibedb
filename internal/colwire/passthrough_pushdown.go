@@ -152,14 +152,14 @@ func maskedColEncodedLen(c *storeio.RawMaskedColumnStream, shapeRows, maskBytes 
 		}
 		return passthroughMaskedColHdr, nil
 	case storeio.RawColAllPresent:
-		if c.Stream.Kind < storeio.RawStreamFOR || c.Stream.Kind > storeio.RawStreamRankAffine ||
+		if c.Stream.Kind < storeio.RawStreamFOR || c.Stream.Kind > storeio.RawStreamAlphabet ||
 			c.Stream.Rows != shapeRows || len(c.Stream.Raw) == 0 || len(c.Present) != 0 ||
 			uint64(len(c.Stream.Raw)) > math.MaxUint32 {
 			return 0, ErrCorrupt
 		}
 		return uint64(passthroughMaskedColHdr) + uint64(len(c.Stream.Raw)), nil
 	case storeio.RawColMasked:
-		if c.Stream.Kind < storeio.RawStreamFOR || c.Stream.Kind > storeio.RawStreamRankAffine ||
+		if c.Stream.Kind < storeio.RawStreamFOR || c.Stream.Kind > storeio.RawStreamAlphabet ||
 			c.Stream.Rows <= 0 || c.Stream.Rows > shapeRows || len(c.Stream.Raw) == 0 ||
 			len(c.Present) != maskBytes || uint64(len(c.Stream.Raw)) > math.MaxUint32 {
 			return 0, ErrCorrupt
@@ -956,4 +956,62 @@ func (d *PassthroughDecoder) decodeOneMaskedCol(body []byte, pos, idx, shapeRows
 	default:
 		return 0, ErrCorrupt
 	}
+}
+
+// applyPassthroughTake wraps the frame starting at start with passthroughFlagLimit
+// and a 4-byte little-endian takeRows prefix inside the CRC32C-protected body.
+func applyPassthroughTake(dst []byte, start, rows, takeRows int) ([]byte, error) {
+	if takeRows <= 0 || takeRows > rows {
+		return dst[:start], ErrCorrupt
+	}
+	if takeRows == rows {
+		return dst, nil
+	}
+	bodyLen := uint64(len(dst) - start - passthroughHdrLen)
+	if bodyLen+4 > math.MaxUint32 {
+		return dst[:start], ErrCorrupt
+	}
+	dst = slices.Grow(dst, 4)[:len(dst)+4]
+	bodyStart := start + passthroughHdrLen
+	copy(dst[bodyStart+4:], dst[bodyStart:len(dst)-4])
+	binary.LittleEndian.PutUint32(dst[bodyStart:bodyStart+4], uint32(takeRows))
+	dst[start+5] |= passthroughFlagLimit
+	newBodyLen := uint32(bodyLen + 4)
+	binary.LittleEndian.PutUint32(dst[start+12:start+16], newBodyLen)
+	body := dst[bodyStart : bodyStart+int(newBodyLen)]
+	binary.LittleEndian.PutUint32(dst[start+16:start+20], crc32.Checksum(body, castagnoli))
+	return dst, nil
+}
+
+// AppendPassthroughBatchTake appends a single-shape CWPT frame capped to takeRows
+// without re-encoding or copying columns out of the leaf.
+func AppendPassthroughBatchTake(dst []byte, rows, takeRows int, cols []storeio.RawColumnStream) ([]byte, error) {
+	start := len(dst)
+	dst, err := AppendPassthroughBatch(dst, rows, cols)
+	if err != nil {
+		return dst, err
+	}
+	return applyPassthroughTake(dst, start, rows, takeRows)
+}
+
+// AppendMaskedPassthroughBatchTake appends a masked single-shape CWPT frame
+// capped to takeRows without re-encoding columns.
+func AppendMaskedPassthroughBatchTake(dst []byte, rows, takeRows int, cols []storeio.RawMaskedColumnStream) ([]byte, error) {
+	start := len(dst)
+	dst, err := AppendMaskedPassthroughBatch(dst, rows, cols)
+	if err != nil {
+		return dst, err
+	}
+	return applyPassthroughTake(dst, start, rows, takeRows)
+}
+
+// AppendMultiShapePassthroughBatchTake appends a multi-shape CWPT frame capped
+// to takeRows without re-encoding columns.
+func AppendMultiShapePassthroughBatchTake(dst []byte, takeRows int, batch storeio.RawMultiShapeBatch) ([]byte, error) {
+	start := len(dst)
+	dst, err := AppendMultiShapePassthroughBatch(dst, batch)
+	if err != nil {
+		return dst, err
+	}
+	return applyPassthroughTake(dst, start, batch.Rows, takeRows)
 }

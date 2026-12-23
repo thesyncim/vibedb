@@ -50,7 +50,9 @@ func ScanPassthroughStream(src []byte, limits DecodeLimits) (rows int, rest []by
 			return 0, nil, ErrCorrupt
 		}
 		flags := src[5]
-		if flags != 0 && flags != passthroughFlagMasked && flags != passthroughFlagMultiShape {
+		hasLimit := flags&passthroughFlagLimit != 0
+		baseFlags := flags &^ passthroughFlagLimit
+		if baseFlags != 0 && baseFlags != passthroughFlagMasked && baseFlags != passthroughFlagMultiShape {
 			return 0, nil, ErrCorrupt
 		}
 		ncols := int(binary.LittleEndian.Uint16(src[6:8]))
@@ -59,16 +61,29 @@ func ScanPassthroughStream(src []byte, limits DecodeLimits) (rows int, rest []by
 		wantSum := binary.LittleEndian.Uint32(src[16:20])
 		if ncols != limits.Columns ||
 			uint64(bodyLen) > uint64(len(src)-passthroughHdrLen) ||
-			(limits.Rows > 0 && uint64(nrows) > uint64(limits.Rows-total)) ||
-			(limits.Bytes > 0 && uint64(bodyLen) > uint64(limits.Bytes-totalBytes)) ||
-			(nrows != 0 && ncols > 0 && uint64(nrows) > uint64(limits.Cells)/uint64(ncols)-uint64(total)) {
+			(limits.Bytes > 0 && uint64(bodyLen) > uint64(limits.Bytes-totalBytes)) {
 			return 0, nil, ErrCorrupt
 		}
 		body := src[passthroughHdrLen : passthroughHdrLen+int(bodyLen)]
 		if crc32.Checksum(body, castagnoli) != wantSum {
 			return 0, nil, ErrCorrupt
 		}
-		total += int(nrows)
+		emitRows := nrows
+		if hasLimit {
+			if len(body) < 4 {
+				return 0, nil, ErrCorrupt
+			}
+			tk := binary.LittleEndian.Uint32(body[0:4])
+			if tk == 0 || tk > nrows {
+				return 0, nil, ErrCorrupt
+			}
+			emitRows = tk
+		}
+		if (limits.Rows > 0 && uint64(emitRows) > uint64(limits.Rows-total)) ||
+			(emitRows != 0 && ncols > 0 && uint64(emitRows) > uint64(limits.Cells)/uint64(ncols)-uint64(total)) {
+			return 0, nil, ErrCorrupt
+		}
+		total += int(emitRows)
 		totalBytes += int(bodyLen)
 		src = src[passthroughHdrLen+int(bodyLen):]
 	}
