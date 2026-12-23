@@ -670,6 +670,30 @@ func Parse(src string) (*SelectStmt, error) {
 	return dst, nil
 }
 
+func looksLikeInsertPrefix(src string) bool {
+	i := 0
+	for i < len(src) {
+		switch src[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			goto check
+		}
+	}
+check:
+	if len(src)-i < 7 {
+		return false
+	}
+	s := src[i : i+7]
+	return (s[0]|0x20) == 'i' &&
+		(s[1]|0x20) == 'n' &&
+		(s[2]|0x20) == 's' &&
+		(s[3]|0x20) == 'e' &&
+		(s[4]|0x20) == 'r' &&
+		(s[5]|0x20) == 't' &&
+		(s[6] == ' ' || s[6] == '\t' || s[6] == '\n' || s[6] == '\r')
+}
+
 // reset returns every arena and scratch buffer to empty while keeping the
 // storage behind it, and loads the first token.
 func (p *Parser) reset(src string) {
@@ -686,6 +710,29 @@ func (p *Parser) reset(src string) {
 		p.exprs.first = 4
 		p.conds.first = 4
 		p.ctes.first = 4
+		if len(src) >= 1024 && looksLikeInsertPrefix(src) {
+			estOps := len(src) / 14
+			if estOps < 64 {
+				estOps = 64
+			} else if estOps > 4096 {
+				estOps = 4096
+			}
+			p.ops.first = estOps
+			estText := len(src) / 2
+			if estText < 256 {
+				estText = 256
+			} else if estText > 32768 {
+				estText = 32768
+			}
+			p.text.first = estText
+			estRows := len(src) / 60
+			if estRows < 16 {
+				estRows = 16
+			} else if estRows > 512 {
+				estRows = 512
+			}
+			p.rows = make([]InsertRow, 0, estRows)
+		}
 	}
 	p.text.rewind()
 	p.exprs.rewind()

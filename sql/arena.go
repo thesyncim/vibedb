@@ -88,6 +88,8 @@ func (a *chunkArena[T]) reserve(n int) []T {
 	size := len(a.head) * 2
 	if len(a.chunks) != 0 {
 		size = len(a.chunks[len(a.chunks)-1]) * 2
+	} else if a.first > size {
+		size = a.first
 	}
 	for size < n {
 		size *= 2

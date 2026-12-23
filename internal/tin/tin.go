@@ -676,19 +676,67 @@ func (ix *Index) compactDocTermsLocked() {
 // ensureSorted orders every posting list by document and the vocabulary by
 // spelling. Adds append in document-id order only by luck, so the first
 // Match or Score after a batch of Adds pays one amortized sort.
+var (
+	postingSortScratchHot  atomic.Pointer[postingSortScratch]
+	postingSortScratchPool sync.Pool
+)
+
+const postingSortScratchMaxCap = 65536
+
+func getPostingSortScratch() *postingSortScratch {
+	if p := postingSortScratchHot.Swap(nil); p != nil {
+		return p
+	}
+	if p, ok := postingSortScratchPool.Get().(*postingSortScratch); ok {
+		return p
+	}
+	return &postingSortScratch{}
+}
+
+func putPostingSortScratch(s *postingSortScratch) {
+	if s == nil {
+		return
+	}
+	if cap(s.ord) > postingSortScratchMaxCap {
+		s.ord = nil
+	} else {
+		s.ord = s.ord[:0]
+	}
+	if cap(s.ids) > postingSortScratchMaxCap {
+		s.ids = nil
+	} else {
+		s.ids = s.ids[:0]
+	}
+	if cap(s.pos) > postingSortScratchMaxCap {
+		s.pos = nil
+	} else {
+		s.pos = s.pos[:0]
+	}
+	if cap(s.off) > postingSortScratchMaxCap {
+		s.off = nil
+	} else {
+		s.off = s.off[:0]
+	}
+	if postingSortScratchHot.CompareAndSwap(nil, s) {
+		return
+	}
+	postingSortScratchPool.Put(s)
+}
+
 func (ix *Index) ensureSorted() {
 	ix.orderVocabulary()
 	if ix.sorted {
 		return
 	}
-	var scratch postingSortScratch
+	scratch := getPostingSortScratch()
+	defer putPostingSortScratch(scratch)
 	for _, idx := range ix.postIdx {
 		p := &ix.postHdrs[idx]
 		// Sealed lists are sorted by construction; mutators unseal.
 		if p.sealed != nil || len(p.ids) < 2 {
 			continue
 		}
-		sortPostingsWithScratch(p, &scratch)
+		sortPostingsWithScratch(p, scratch)
 	}
 	ix.sorted = true
 }
