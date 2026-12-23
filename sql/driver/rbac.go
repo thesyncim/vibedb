@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/settings"
@@ -680,6 +681,37 @@ func addRBACRequirement(reqs []rbacRequirement, table string, priv sqlast.TableP
 	return append(reqs, rbacRequirement{table: table, priv: mask})
 }
 
+type rbacSelectVisitor struct {
+	s      *stmt
+	target string
+	own    [2]*sqlast.SelectStmt
+	fn     func(*sqlast.SelectStmt) error
+}
+
+var rbacSelectVisitorPool = sync.Pool{
+	New: func() any {
+		v := &rbacSelectVisitor{}
+		v.fn = v.visit
+		return v
+	},
+}
+
+func (v *rbacSelectVisitor) visit(q *sqlast.SelectStmt) error {
+	covered := q == v.own[0] || q == v.own[1]
+	for i := range q.From {
+		ref := &q.From[i]
+		if ref.Kind != sqlast.RelationTable {
+			continue
+		}
+		if covered && ref.Name == v.target {
+			covered = false
+			continue
+		}
+		v.s.rbacChecks = addRBACRequirement(v.s.rbacChecks, ref.Name, sqlast.PrivSelect)
+	}
+	return nil
+}
+
 // populateStatementRBAC computes the statement's privilege requirements from
 // the authored AST (before view expansion so GRANT SELECT ON view works).
 //
@@ -769,21 +801,12 @@ func populateStatementRBAC(s *stmt, tree *sqlast.Statement) {
 	if target != "" && sqlast.ReadsTarget(tree) {
 		s.rbacChecks = addRBACRequirement(s.rbacChecks, target, sqlast.PrivSelect)
 	}
-	if err := sqlast.WalkStatementSelects(tree, func(q *sqlast.SelectStmt) error {
-		covered := q == own[0] || q == own[1]
-		for i := range q.From {
-			ref := &q.From[i]
-			if ref.Kind != sqlast.RelationTable {
-				continue
-			}
-			if covered && ref.Name == target {
-				covered = false
-				continue
-			}
-			s.rbacChecks = addRBACRequirement(s.rbacChecks, ref.Name, sqlast.PrivSelect)
-		}
-		return nil
-	}); err != nil {
+	v := rbacSelectVisitorPool.Get().(*rbacSelectVisitor)
+	v.s, v.target, v.own = s, target, own
+	err := sqlast.WalkStatementSelects(tree, v.fn)
+	v.s, v.target, v.own = nil, "", [2]*sqlast.SelectStmt{}
+	rbacSelectVisitorPool.Put(v)
+	if err != nil {
 		// The statement may read a table that was not found.
 		s.rbacSuperuser = true
 		s.rbacAction = "an expression without a privilege check"
