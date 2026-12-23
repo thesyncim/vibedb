@@ -8,6 +8,46 @@ import (
 	"sync/atomic"
 )
 
+const featureGateLinearLimit = 16
+
+type featureGateEntry struct {
+	name    string
+	minPack uint32
+}
+
+type featureGateSnapshot struct {
+	entries []featureGateEntry
+	byName  map[string]uint32 // populated when len(entries) > featureGateLinearLimit
+}
+
+func (s *featureGateSnapshot) lookup(name string) (uint32, bool) {
+	if s == nil {
+		return 0, false
+	}
+	if s.byName != nil {
+		p, ok := s.byName[name]
+		return p, ok
+	}
+	for i := range s.entries {
+		if s.entries[i].name == name {
+			return s.entries[i].minPack, true
+		}
+	}
+	return 0, false
+}
+
+func newFeatureGateSnapshot(entries []featureGateEntry) *featureGateSnapshot {
+	snap := &featureGateSnapshot{entries: entries}
+	if len(entries) > featureGateLinearLimit {
+		m := make(map[string]uint32, len(entries))
+		for _, e := range entries {
+			m[e.name] = e.minPack
+		}
+		snap.byName = m
+	}
+	return snap
+}
+
 func packVersion(v Version) uint32 {
 	return uint32(v.Major)<<16 | uint32(v.Minor)
 }
@@ -29,9 +69,9 @@ func unpackVersion(packed uint32) Version {
 // capabilities without a restart.
 type FeatureGate struct {
 	active atomic.Uint32
+	snap   atomic.Pointer[featureGateSnapshot]
 
-	mu     sync.RWMutex
-	custom map[string]Version
+	mu sync.Mutex // serializes rare Register mutations (copy-on-write snapshot)
 }
 
 // NewFeatureGate constructs a FeatureGate initialized at initialActive.
@@ -39,13 +79,16 @@ func NewFeatureGate(initialActive Version) (*FeatureGate, error) {
 	if !initialActive.Valid() {
 		return nil, fmt.Errorf("%w: zero initial active version", ErrInvalidVersion)
 	}
-	fg := &FeatureGate{
-		custom: make(map[string]Version, len(builtinFeatureSpecs)),
+	entries := make([]featureGateEntry, len(builtinFeatureSpecs))
+	for i, spec := range builtinFeatureSpecs {
+		entries[i] = featureGateEntry{
+			name:    spec.name,
+			minPack: packVersion(FeatureMinVersion(spec.feature)),
+		}
 	}
+	fg := &FeatureGate{}
 	fg.active.Store(packVersion(initialActive))
-	for _, spec := range builtinFeatureSpecs {
-		fg.custom[spec.name] = FeatureMinVersion(spec.feature)
-	}
+	fg.snap.Store(newFeatureGateSnapshot(entries))
 	return fg, nil
 }
 
@@ -101,47 +144,56 @@ func (g *FeatureGate) Register(name string, minVersion Version) error {
 	if name == "" || !minVersion.Valid() {
 		return fmt.Errorf("%w: invalid capability registration %q -> %s", ErrInvalidVersion, name, minVersion)
 	}
+	targetPack := packVersion(minVersion)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if existing, ok := g.custom[name]; ok {
-		if existing != minVersion {
-			return fmt.Errorf("%w: capability %q already registered at %s (got %s)", ErrInvalidVersion, name, existing, minVersion)
+	cur := g.snap.Load()
+	if existingPack, ok := cur.lookup(name); ok {
+		if existingPack != targetPack {
+			return fmt.Errorf("%w: capability %q already registered at %s (got %s)", ErrInvalidVersion, name, unpackVersion(existingPack), minVersion)
 		}
 		return nil
 	}
-	g.custom[name] = minVersion
+	var prev []featureGateEntry
+	if cur != nil {
+		prev = cur.entries
+	}
+	nextEntries := make([]featureGateEntry, len(prev)+1)
+	copy(nextEntries, prev)
+	nextEntries[len(prev)] = featureGateEntry{name: name, minPack: targetPack}
+	g.snap.Store(newFeatureGateSnapshot(nextEntries))
 	return nil
 }
 
 // EnabledByName reports whether the named capability is registered and enabled
 // at the current ActiveVersion. Unknown capabilities fail closed (false).
+// Wait-free and allocation-free.
 func (g *FeatureGate) EnabledByName(name string) bool {
 	if g == nil {
 		return false
 	}
-	active := g.ActiveVersion()
-	if !active.Valid() {
+	activePack := g.active.Load()
+	if activePack == 0 {
 		return false
 	}
-	g.mu.RLock()
-	minV, ok := g.custom[name]
-	g.mu.RUnlock()
-	if !ok || !minV.Valid() {
+	minPack, ok := g.snap.Load().lookup(name)
+	if !ok || minPack == 0 {
 		return false
 	}
-	return active.Compare(minV) >= 0
+	return activePack >= minPack
 }
 
 // MinVersionByName returns the minimum ActiveVersion required for a named
-// capability, if registered.
+// capability, if registered. Wait-free and allocation-free.
 func (g *FeatureGate) MinVersionByName(name string) (Version, bool) {
 	if g == nil {
 		return Version{}, false
 	}
-	g.mu.RLock()
-	minV, ok := g.custom[name]
-	g.mu.RUnlock()
-	return minV, ok
+	minPack, ok := g.snap.Load().lookup(name)
+	if !ok {
+		return Version{}, false
+	}
+	return unpackVersion(minPack), true
 }
 
 // EnabledFeatures returns the sorted list of all registered capability names
@@ -150,18 +202,20 @@ func (g *FeatureGate) EnabledFeatures() []string {
 	if g == nil {
 		return nil
 	}
-	active := g.ActiveVersion()
-	if !active.Valid() {
+	activePack := g.active.Load()
+	if activePack == 0 {
 		return nil
 	}
-	g.mu.RLock()
-	out := make([]string, 0, len(g.custom))
-	for name, minV := range g.custom {
-		if minV.Valid() && active.Compare(minV) >= 0 {
-			out = append(out, name)
+	snap := g.snap.Load()
+	if snap == nil {
+		return nil
+	}
+	out := make([]string, 0, len(snap.entries))
+	for _, e := range snap.entries {
+		if e.minPack != 0 && activePack >= e.minPack {
+			out = append(out, e.name)
 		}
 	}
-	g.mu.RUnlock()
 	sort.Strings(out)
 	return out
 }
