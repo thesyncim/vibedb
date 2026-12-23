@@ -3,6 +3,7 @@ package pgfts
 import (
 	"fmt"
 	"strconv"
+	"strings"
 	"unicode"
 	"unicode/utf8"
 )
@@ -187,19 +188,14 @@ func WebsearchToTSQueryInto(dst *TSQuery, cfg Config, text string) *TSQuery {
 		// Quoted phrase: "..."
 		if text[i] == '"' {
 			// Scan ahead for a matching closing quote.
-			closeIdx := -1
-			for k := i + 1; k < n; k++ {
-				if text[k] == '"' {
-					closeIdx = k
-					break
-				}
-			}
-			if closeIdx == -1 {
+			closeRel := strings.IndexByte(text[i+1:], '"')
+			if closeRel < 0 {
 				// Unmatched quote: per PG 11+ websearch spec, ignore stray '"'
 				// without syntax error and parse remaining words normally.
 				i++
 				continue
 			}
+			closeIdx := i + 1 + closeRel
 			inner := text[i+1 : closeIdx]
 			i = closeIdx + 1
 			dst.scratch.toks = dst.scratch.toks[:0]
@@ -694,7 +690,11 @@ func FormatTSQueryAppend(dst []byte, q *TSQuery) []byte {
 
 // String returns the canonical PostgreSQL text representation of q.
 func (q *TSQuery) String() string {
-	return string(FormatTSQueryAppend(nil, q))
+	if q == nil || q.Empty() {
+		return ""
+	}
+	buf := make([]byte, 0, len(q.Arena)+len(q.Nodes)*6)
+	return string(FormatTSQueryAppend(buf, q))
 }
 
 func opPrecedence(op QueryOp) int {
