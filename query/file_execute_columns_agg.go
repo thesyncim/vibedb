@@ -2,6 +2,7 @@ package query
 
 import (
 	"cmp"
+	"math"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
@@ -341,12 +342,26 @@ type fastIntGroupTable struct {
 	peakRows    int
 	declined    bool
 	lease       aggregateLease
+
+	// High-cardinality HyperExecAgg path (active when snapshot.Len() > hyperDefaultRadixThreshold).
+	hyperMode         bool
+	hyperArena        HyperAggArena
+	hyperKeys         []int64
+	hyperVals         []int64
+	hyperZeroLen      int
+	hyperPosSat       uint64
+	hyperNegSat       uint64
+	hyperOverflowRisk bool
 }
 
 func (g *fastIntGroupTable) release() {
 	g.slots = nil
 	g.groups = nil
 	g.gen = 0
+	g.hyperKeys = nil
+	g.hyperVals = nil
+	g.hyperZeroLen = 0
+	g.hyperMode = false
 }
 
 func (g *fastIntGroupTable) reset() {
@@ -361,6 +376,10 @@ func (g *fastIntGroupTable) reset() {
 	}
 	g.groups = g.groups[:0]
 	g.rows, g.batches, g.peakRows, g.declined = 0, 0, 0, false
+	g.hyperMode = false
+	g.hyperKeys = g.hyperKeys[:0]
+	g.hyperVals = g.hyperVals[:0]
+	g.hyperPosSat, g.hyperNegSat, g.hyperOverflowRisk = 0, 0, false
 }
 
 func (g *fastIntGroupTable) grow() bool {
@@ -391,7 +410,53 @@ func (g *fastIntGroupTable) grow() bool {
 }
 
 func (g *fastIntGroupTable) residentBytes() int64 {
+	if g.hyperMode {
+		return int64(cap(g.hyperKeys))*8 + int64(cap(g.hyperVals))*8 + int64(cap(g.groups))*32
+	}
 	return int64(cap(g.slots))*16 + int64(cap(g.groups))*32
+}
+
+func (g *fastIntGroupTable) consumeHyper(keys, vals []int64) bool {
+	if g.memoryLimit > 0 {
+		need := int64(len(g.hyperKeys)+len(keys)) * 16
+		if need > g.memoryLimit {
+			return false
+		}
+	}
+	g.hyperKeys = append(g.hyperKeys, keys...)
+	if vals != nil {
+		// Track saturating positive and negative magnitudes separately.
+		// If posSat <= MaxInt64 && negSat <= MaxInt64, no subset sum can ever overflow int64.
+		posSat := g.hyperPosSat
+		negSat := g.hyperNegSat
+		for _, v := range vals {
+			if v >= 0 {
+				uv := uint64(v)
+				if posSat > uint64(math.MaxInt64)-uv {
+					posSat = math.MaxUint64
+					g.hyperOverflowRisk = true
+					break
+				}
+				posSat += uv
+			} else {
+				uv := uint64(-v)
+				if uv > uint64(math.MaxInt64) || negSat > uint64(math.MaxInt64)-uv {
+					negSat = math.MaxUint64
+					g.hyperOverflowRisk = true
+					break
+				}
+				negSat += uv
+			}
+		}
+		g.hyperPosSat = posSat
+		g.hyperNegSat = negSat
+		if g.hyperOverflowRisk {
+			return false
+		}
+		g.hyperZeroLen = 0
+		g.hyperVals = append(g.hyperVals, vals...)
+	}
+	return true
 }
 
 func (g *fastIntGroupTable) consume(b *tableaccess.RowBatch) error {
@@ -418,6 +483,19 @@ func (g *fastIntGroupTable) consume(b *tableaccess.RowBatch) error {
 			return tableaccess.ErrStop
 		}
 		vals = vb.Ints[:n]
+	}
+
+	if g.hyperMode {
+		if !g.consumeHyper(keys, vals) {
+			g.declined = true
+			return tableaccess.ErrStop
+		}
+		g.rows += uint64(n)
+		g.batches++
+		if n > g.peakRows {
+			g.peakRows = n
+		}
+		return nil
 	}
 
 	slots := g.slots
@@ -488,8 +566,10 @@ func (p *plan) tryRunFastIntGroups(
 	stats ExecStats,
 ) (Result, ExecStats, bool, error) {
 	shape, ok := p.integerGroupsPlan()
-	if res, fastStats, handled, fastErr := p.tryRunLateMatGroupBy(e, snapshot, skipFilter, n, stats, ok); handled {
-		return res, fastStats, true, fastErr
+	if !ok || snapshot.Len() <= hyperDefaultRadixThreshold {
+		if res, fastStats, handled, fastErr := p.tryRunLateMatGroupBy(e, snapshot, skipFilter, n, stats, ok); handled {
+			return res, fastStats, true, fastErr
+		}
 	}
 	if !ok || (p.hasLimit && p.limit == 0) {
 		return Result{}, ExecStats{}, false, nil
@@ -523,6 +603,20 @@ func (p *plan) tryRunFastIntGroups(
 	}
 	g.reset()
 	g.keyCol, g.valCol, g.hasSum, g.memoryLimit = keyCol, valCol, shape.hasSum, n.memoryBytes
+	snapRows := snapshot.Len()
+	if snapRows > hyperDefaultRadixThreshold {
+		need := int64(snapRows) * 16
+		if n.memoryBytes <= 0 || need <= n.memoryBytes {
+			g.hyperMode = true
+			if cap(g.hyperKeys) < int(snapRows) {
+				g.hyperKeys = make([]int64, 0, snapRows)
+			}
+			if cap(g.hyperVals) < int(snapRows) {
+				g.hyperVals = make([]int64, 0, snapRows)
+				g.hyperZeroLen = 0
+			}
+		}
+	}
 
 	if len(e.file.spans) < 1 {
 		e.file.spans = resize(e.file.spans, 1)
@@ -544,9 +638,38 @@ func (p *plan) tryRunFastIntGroups(
 	if err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
-	if g.declined || g.rows != snapshot.Len() {
+	if g.declined || g.rows != snapRows {
 		g.release()
 		return Result{}, ExecStats{}, false, nil
+	}
+	if g.hyperMode {
+		kSlice := g.hyperKeys
+		vSlice := g.hyperVals
+		if !g.hasSum {
+			vSlice = vSlice[:len(kSlice)]
+			if g.hyperZeroLen < len(kSlice) {
+				clear(vSlice[g.hyperZeroLen:])
+				g.hyperZeroLen = len(kSlice)
+			}
+		}
+		hWorkers := n.workers
+		if e.Options.Workers == 1 {
+			hWorkers = 1
+		}
+		hGroups, herr := HyperExecAgg(&g.hyperArena, kSlice, vSlice, HyperConfig{Workers: hWorkers})
+		if herr != nil {
+			g.release()
+			return Result{}, ExecStats{}, false, nil
+		}
+		if cap(g.groups) < len(hGroups) {
+			g.groups = make([]fastIntGroupEntry, len(hGroups))
+		} else {
+			g.groups = g.groups[:len(hGroups)]
+		}
+		for i := range hGroups {
+			hg := hGroups[i]
+			g.groups[i] = fastIntGroupEntry{key: hg.Key, count: int(hg.Count), sum: hg.Sum}
+		}
 	}
 	if err := e.Workspace.checkCanceled(); err != nil {
 		return Result{}, ExecStats{}, true, err

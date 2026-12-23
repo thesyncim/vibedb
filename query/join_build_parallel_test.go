@@ -381,3 +381,117 @@ func BenchmarkJoinBuildParallelProbe(b *testing.B) {
 		}
 	}
 }
+
+func TestJoinBuildParallelHyperInt64ParityAndZeroAllocs(t *testing.T) {
+	rng := rand.New(rand.NewPCG(101, 202))
+	const buildN = 40_000
+	const probeN = 40_000
+
+	var b joinBuild
+	for i := range buildN {
+		k := int64(rng.IntN(buildN / 2)) // heavy duplicates
+		loc := store.Location{Chunk: uint32(i / 64), Slot: uint8(i % 64)}
+		if err := b.add(scalar{kind: kindNumber, isInt: true, ival: k}, loc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.index(); err != nil {
+		t.Fatal(err)
+	}
+
+	probe := make([]int64, probeN)
+	for i := range probeN {
+		probe[i] = int64(rng.IntN(buildN))
+	}
+
+	pack := func(ps []joinProbePair) []uint64 {
+		out := make([]uint64, len(ps))
+		for i, p := range ps {
+			out[i] = (uint64(p.probeIdx) << 32) | (uint64(p.buildChunk) << 8) | uint64(p.buildSlot)
+		}
+		slices.Sort(out)
+		return out
+	}
+
+	var refSc joinProbeScratch
+	refPairs := b.probeInt64PairsMorsel(nil, probe, 0, probeN, joinProbeInner, true, &refSc)
+	want := pack(refPairs)
+
+	var arena joinProbeArena
+	for _, w := range []int{1, 4} {
+		got, stats := b.probeInt64PairsBatch(nil, probe, joinProbeInner, joinProbeOptions{Workers: w}, &arena)
+		if stats.Matched != uint64(len(want)) {
+			t.Fatalf("w=%d matched=%d, want %d", w, stats.Matched, len(want))
+		}
+		if !slices.Equal(pack(got), want) {
+			t.Fatalf("w=%d hyper multiset parity mismatch (got %d, want %d)", w, len(got), len(want))
+		}
+	}
+
+	// Zero-alloc warm gate for single-worker HyperExec join dispatch.
+	var dst []joinProbePair
+	opts1 := joinProbeOptions{Workers: 1}
+	dst, _ = b.probeInt64PairsBatch(dst, probe, joinProbeInner, opts1, &arena)
+	allocs := testing.AllocsPerRun(10, func() {
+		dst, _ = b.probeInt64PairsBatch(dst, probe, joinProbeInner, opts1, &arena)
+	})
+	if allocs != 0 {
+		t.Fatalf("probeInt64PairsBatch (hyper 1w) allocated %.2f times/run warm, want 0.00", allocs)
+	}
+}
+
+func BenchmarkJoinBuildHyperVsMorsel(b *testing.B) {
+	const buildN = 100_000
+	const probeN = 100_000
+	var jb joinBuild
+	for i := range buildN {
+		k := int64(i * 2)
+		loc := store.Location{Chunk: uint32(i / 64), Slot: uint8(i % 64)}
+		if err := jb.add(scalar{kind: kindNumber, isInt: true, ival: k}, loc); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := jb.index(); err != nil {
+		b.Fatal(err)
+	}
+	probe := make([]int64, probeN)
+	for i := range probeN {
+		probe[i] = int64(i)
+	}
+
+	b.Run("MorselDirect_1w", func(b *testing.B) {
+		var sc joinProbeScratch
+		var dst []joinProbePair
+		dst = jb.probeInt64PairsMorsel(dst, probe, 0, probeN, joinProbeInner, true, &sc)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			dst = jb.probeInt64PairsMorsel(dst[:0], probe, 0, probeN, joinProbeInner, true, &sc)
+		}
+		b.ReportMetric(float64(probeN*b.N)/b.Elapsed().Seconds(), "rows/s")
+	})
+	b.Run("HyperExec_1w", func(b *testing.B) {
+		var arena joinProbeArena
+		var dst []joinProbePair
+		opts := joinProbeOptions{Workers: 1}
+		dst, _ = jb.probeInt64PairsBatch(dst, probe, joinProbeInner, opts, &arena)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			dst, _ = jb.probeInt64PairsBatch(dst, probe, joinProbeInner, opts, &arena)
+		}
+		b.ReportMetric(float64(probeN*b.N)/b.Elapsed().Seconds(), "rows/s")
+	})
+	b.Run("HyperExec_4w", func(b *testing.B) {
+		var arena joinProbeArena
+		var dst []joinProbePair
+		opts := joinProbeOptions{Workers: 4}
+		dst, _ = jb.probeInt64PairsBatch(dst, probe, joinProbeInner, opts, &arena)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			dst, _ = jb.probeInt64PairsBatch(dst, probe, joinProbeInner, opts, &arena)
+		}
+		b.ReportMetric(float64(probeN*b.N)/b.Elapsed().Seconds(), "rows/s")
+	})
+}

@@ -187,3 +187,156 @@ func TestColumnFastAggsGroupsZeroAllocsViaRun(t *testing.T) {
 		})
 	}
 }
+
+func TestColumnFastAggsHyperGroupByParityAndZeroAllocs(t *testing.T) {
+	const rows = 65_536
+	const groups = 16_384
+	snap, heap := filePackedIntegerExtremaSnapshot(t, rows,
+		durable.Options{Table: store.Options{ChunkDocuments: 64}},
+		func(row int) []byte {
+			return fmt.Appendf(nil, `{"id":%d,"bucket":%d,"score":%d}`, row, row%groups, (row%97)-48)
+		},
+	)
+	defer snap.Close()
+
+	for _, tc := range []struct {
+		name string
+		q    *Query
+	}{
+		{"group_sum_asc", Select(Path("bucket"), Count(), Sum("score")).GroupBy("bucket").OrderBy("bucket", Asc)},
+		{"group_sum_desc_limit", Select(Path("bucket"), Count(), Sum("score")).GroupBy("bucket").OrderBy("bucket", Desc).Limit(50)},
+		{"group_count_only", Select(Path("bucket"), Count()).GroupBy("bucket").OrderBy("bucket", Asc)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := Exec{Options: ExecOptions{MemoryBytes: 512 << 20}}
+			if err := tc.q.RunInto(&want, FromSnapshot(heap)); err != nil {
+				t.Fatal(err)
+			}
+			defer want.Release()
+			wantKey := resultKey(want.Result)
+
+			p, err := tc.q.compiled()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, w := range []int{1, 4} {
+				got := Exec{Options: ExecOptions{Workers: w, AggregateBytes: 128 << 20}}
+				defer got.Release()
+				n, err := normalizeFileOptions(got.Options)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rr, rb, err := normalizeResultBudget(got.Options)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ab, err := normalizeAggregateBytes(got.Options)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cols := p.columnScan(&got.file.columns)
+				run := func() {
+					got.Result.RowCount = 0
+					got.Result.fileData.reset()
+					got.Result.beginResultBudget(rr, rb)
+					got.Workspace.aggregateBudget.begin(ab)
+					got.Workspace.heapWorkBudget.disable()
+					got.Stats = ExecStats{}
+					st := ExecStats{Workers: n.workers, RowsTotal: snap.Len()}
+					res, st2, handled, runErr := p.tryRunFastIntGroups(&got, snap, cols, &got.file.columns, nil, n, st)
+					if runErr != nil {
+						t.Fatal(runErr)
+					}
+					if !handled {
+						t.Fatalf("w=%d tryRunFastIntGroups returned handled=false", w)
+					}
+					got.Result, got.Stats = res, st2
+				}
+				run()
+				if !got.file.fastGroups.hyperMode {
+					t.Fatalf("w=%d expected hyperMode=true for %d rows", w, rows)
+				}
+				if gotKey := resultKey(got.Result); gotKey != wantKey {
+					t.Fatalf("w=%d parity mismatch", w)
+				}
+				if w == 1 {
+					run() // warm
+					if allocs := testing.AllocsPerRun(5, run); allocs != 0 {
+						t.Fatalf("w=1 warm allocs = %.2f, want 0.00", allocs)
+					}
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkColumnFastAggsHyperGroupBy(b *testing.B) {
+	const rows = 65_536
+	const groups = 32_768
+	snap, _ := filePackedIntegerExtremaSnapshot(b, rows,
+		durable.Options{Table: store.Options{ChunkDocuments: 64}},
+		func(row int) []byte {
+			return fmt.Appendf(nil, `{"id":%d,"bucket":%d,"score":%d}`, row, row%groups, (row%97)-48)
+		},
+	)
+	defer snap.Close()
+	q := Select(Path("bucket"), Count(), Sum("score")).GroupBy("bucket")
+	p, err := q.compiled()
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("AdaptiveIntGroups_1w", func(b *testing.B) {
+		e := Exec{Options: ExecOptions{Workers: 1, AggregateBytes: 128 << 20}}
+		defer e.Release()
+		if err := q.RunInto(&e, FromFile(snap)); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if err := q.RunInto(&e, FromFile(snap)); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ReportMetric(float64(rows*b.N)/b.Elapsed().Seconds(), "rows/s")
+	})
+
+	for _, w := range []int{1, 4} {
+		b.Run(fmt.Sprintf("HyperGroupBy_%dw", w), func(b *testing.B) {
+			e := Exec{Options: ExecOptions{Workers: w, AggregateBytes: 128 << 20}}
+			defer e.Release()
+			n, _ := normalizeFileOptions(e.Options)
+			rr, rb, _ := normalizeResultBudget(e.Options)
+			ab, _ := normalizeAggregateBytes(e.Options)
+			cols := p.columnScan(&e.file.columns)
+			run := func() {
+				e.Result.RowCount = 0
+				e.Result.fileData.reset()
+				e.Result.beginResultBudget(rr, rb)
+				e.Workspace.aggregateBudget.begin(ab)
+				e.Workspace.heapWorkBudget.disable()
+				e.Stats = ExecStats{}
+				st := ExecStats{Workers: n.workers, RowsTotal: snap.Len()}
+				res, st2, handled, runErr := p.tryRunFastIntGroups(&e, snap, cols, &e.file.columns, nil, n, st)
+				if runErr != nil {
+					b.Fatal(runErr)
+				}
+				if !handled {
+					b.Fatal("expected handled=true")
+				}
+				e.Result, e.Stats = res, st2
+			}
+			run()
+			if !e.file.fastGroups.hyperMode {
+				b.Fatal("expected hyperMode=true")
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				run()
+			}
+			b.ReportMetric(float64(rows*b.N)/b.Elapsed().Seconds(), "rows/s")
+		})
+	}
+}
