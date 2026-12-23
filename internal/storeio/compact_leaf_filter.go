@@ -30,6 +30,12 @@ const (
 	LeafPredIsNotNull
 )
 
+// RequiresPresence reports whether op cannot match when the column key is
+// absent from a leaf template or row.
+func (op LeafPredicateOp) RequiresPresence() bool {
+	return op.requiresPresence()
+}
+
 func (op LeafPredicateOp) requiresPresence() bool {
 	switch op {
 	case LeafPredIsNull, LeafPredIsMissing:

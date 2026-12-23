@@ -19,6 +19,13 @@ type DurableLateMatScratch struct {
 	Cursor   storeio.PrimaryGraphCursor
 	Fallback []byte
 	LateMat  storeio.LateMatScratch
+	// Proven-absent single-key cache stamped by (storeID, primaryRoot) for
+	// immutable clean generations (zero false negatives, zero allocations).
+	absentStore [16]byte
+	absentRoot  storeio.PageRef
+	absentCount int
+	absentLen   [8]uint8
+	absentKeys  [8][64]byte
 }
 
 // Close releases any snapshot or cursor resources currently retained by s.
@@ -104,6 +111,25 @@ func (s *Snapshot) ExecuteLateMat(
 	if len(query.Preds) > 32 || len(query.OrPreds) > 32 || len(query.Project) > 64 {
 		return DurableLateMatResult{Handled: false}, nil
 	}
+	// Fast exact skip when a required AND-key was already proven absent from
+	// every leaf of this exact immutable (StoreID, PrimaryRoot) generation.
+	if sc.absentStore != root.StoreID || sc.absentRoot != root.PrimaryRoot {
+		sc.absentStore = root.StoreID
+		sc.absentRoot = root.PrimaryRoot
+		sc.absentCount = 0
+	} else if sc.absentCount > 0 {
+		for i := range query.Preds {
+			p := &query.Preds[i]
+			if p.Negate || !p.Op.RequiresPresence() || len(p.Key) == 0 || len(p.Key) > 64 {
+				continue
+			}
+			for j := range sc.absentCount {
+				if int(sc.absentLen[j]) == len(p.Key) && string(sc.absentKeys[j][:sc.absentLen[j]]) == string(p.Key) {
+					return DurableLateMatResult{Handled: true}, nil
+				}
+			}
+		}
+	}
 	leafBounds := storeio.CommonPrimaryLeafBounds{
 		FileEnd:           s.state.fileEnd,
 		NextLogicalID:     root.NextLogicalID,
@@ -127,6 +153,26 @@ func (s *Snapshot) ExecuteLateMat(
 	for {
 		_, view, ok := cursor.CurrentUnifiedLeaf()
 		if !ok {
+			if limit < 0 && res.Leaves > 0 && res.SkippedLeaves == res.Leaves &&
+				len(query.Preds) == 1 && len(query.OrPreds) == 0 &&
+				!query.Preds[0].Negate && query.Preds[0].Op.RequiresPresence() &&
+				len(query.Preds[0].Key) > 0 && len(query.Preds[0].Key) <= 64 &&
+				sc.absentCount < len(sc.absentKeys) {
+				k := query.Preds[0].Key
+				dup := false
+				for j := range sc.absentCount {
+					if int(sc.absentLen[j]) == len(k) && string(sc.absentKeys[j][:sc.absentLen[j]]) == string(k) {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					slot := sc.absentCount
+					sc.absentLen[slot] = uint8(len(k))
+					copy(sc.absentKeys[slot][:len(k)], k)
+					sc.absentCount++
+				}
+			}
 			res.Handled = true
 			return res, nil
 		}
