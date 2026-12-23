@@ -80,8 +80,6 @@ type CBODPScratch struct {
 	edgeL    [32]uint8
 	edgeR    [32]uint8
 	edgeEqui [32]bool
-	edgeLSB  [32]*SafeBoundColStats
-	edgeRSB  [32]*SafeBoundColStats
 	edgeLen  int
 }
 
@@ -328,6 +326,7 @@ func optimizeJoinOrderDPSub(in CBOJoinOrderInput, params CBOCostParams, sc *CBOD
 		sc.validGen[bit] = gen
 	}
 
+	var edgeLSB, edgeRSB [32]*SafeBoundColStats
 	eLen := 0
 	for _, e := range in.Edges {
 		if int(e.Left) >= n || int(e.Right) >= n || e.Left == e.Right {
@@ -340,8 +339,8 @@ func optimizeJoinOrderDPSub(in CBOJoinOrderInput, params CBOCostParams, sc *CBOD
 			sc.edgeR[eLen] = e.Right
 			sc.edgeEqui[eLen] = e.EquiJoin
 			sc.edgeSel[eLen] = cboEdgeSelectivity(in.Relations, e)
-			sc.edgeLSB[eLen] = e.LeftSafeBound
-			sc.edgeRSB[eLen] = e.RightSafeBound
+			edgeLSB[eLen] = e.LeftSafeBound
+			edgeRSB[eLen] = e.RightSafeBound
 			eLen++
 		}
 	}
@@ -412,7 +411,7 @@ func optimizeJoinOrderDPSub(in CBOJoinOrderInput, params CBOCostParams, sc *CBOD
 					lb := uint16(1) << uint(sc.edgeL[ei])
 					rb := uint16(1) << uint(sc.edgeR[ei])
 					if (sub&lb != 0 && comp&rb != 0) || (sub&rb != 0 && comp&lb != 0) {
-						outRows = cboApplySafeBound(outRows, sc.edgeLSB[ei], sc.edgeRSB[ei])
+						outRows = cboApplySafeBound(outRows, edgeLSB[ei], edgeRSB[ei])
 					}
 				}
 			}
