@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"slices"
 	"strings"
 	"sync"
@@ -202,19 +203,23 @@ type observedKeySnapshot struct {
 }
 
 type txnReadEntry struct {
-	keyOff uint32
-	keyLen uint32
-	obs    observedKeySnapshot
+	keyOff  uint32
+	keyLen  uint32
+	keyHash uint64
+	obs     observedKeySnapshot
 }
 
 // txnReadLog stores one transaction's observed key snapshots on a shard group
-// in a pooled flat slice + byte arena. Small OLTP transactions (<= 16 keys)
-// avoid map allocations and per-read string conversions completely; larger
-// transactions lazily materialize an O(1) lookup index.
+// in a pooled flat pointer-free slice + byte arena + open-addressed index slab.
+// Small OLTP transactions (<= 16 keys) scan linearly; larger transactions
+// lazily materialize an O(1) pointer-free hash index with zero Go pointers and
+// zero per-key heap string allocations.
 type txnReadLog struct {
-	entries    []txnReadEntry
-	keyBuf     []byte
-	index      map[string]uint32
+	entries []txnReadEntry
+	keyBuf  []byte
+	// index is a power-of-two open-addressed table holding 1-based entry indices
+	// (0 = empty). Pointer-free so the entire read log is invisible to GC.
+	index      []uint32
 	lastAccess int64
 	// spill holds the log once it outgrows the heap form; entries, keyBuf
 	// and index are then empty. A borrowed log shares another's spill and
@@ -265,8 +270,9 @@ func acquireTxnReadLog() *txnReadLog {
 	log := txnReadLogPool.Get().(*txnReadLog)
 	log.entries = log.entries[:0]
 	log.keyBuf = log.keyBuf[:0]
-	if log.index != nil {
+	if len(log.index) != 0 {
 		clear(log.index)
+		log.index = log.index[:0]
 	}
 	log.lastAccess = 0
 	log.spill, log.borrowed, log.scratchDir, log.noLockedChecks = nil, false, "", false
@@ -292,14 +298,73 @@ func releaseTxnReadLog(log *txnReadLog) {
 		log.keyBuf = log.keyBuf[:0]
 	}
 	if log.index != nil {
-		if len(log.index) > txnReadLogMaxPoolIndex {
+		if cap(log.index) > txnReadLogMaxPoolIndex*4 {
 			log.index = nil
-		} else {
+		} else if len(log.index) != 0 {
 			clear(log.index)
+			log.index = log.index[:0]
 		}
 	}
 	log.lastAccess = 0
 	txnReadLogPool.Put(log)
+}
+
+func txnReadHash(key []byte) uint64 {
+	return maphash.Bytes(txnReadSpillSeed, key)
+}
+
+func (l *txnReadLog) indexInsert(entryIdx uint32, h uint64) {
+	mask := uint64(len(l.index) - 1)
+	slot := h & mask
+	for l.index[slot] != 0 {
+		slot = (slot + 1) & mask
+	}
+	l.index[slot] = entryIdx + 1
+}
+
+func (l *txnReadLog) indexRebuild() {
+	size := 64
+	for size < len(l.entries)*2 {
+		size <<= 1
+	}
+	if cap(l.index) >= size {
+		l.index = l.index[:size]
+		clear(l.index)
+	} else {
+		l.index = make([]uint32, size)
+	}
+	for i := range l.entries {
+		l.indexInsert(uint32(i), l.entries[i].keyHash)
+	}
+}
+
+func (l *txnReadLog) findEntry(key []byte) (int, uint64, bool) {
+	if len(l.index) != 0 {
+		h := txnReadHash(key)
+		mask := uint64(len(l.index) - 1)
+		slot := h & mask
+		for {
+			raw := l.index[slot]
+			if raw == 0 {
+				return -1, h, false
+			}
+			idx := raw - 1
+			e := &l.entries[idx]
+			if e.keyHash == h && int(e.keyLen) == len(key) &&
+				bytes.Equal(l.keyBuf[e.keyOff:e.keyOff+e.keyLen], key) {
+				return int(idx), h, true
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+	for i := range l.entries {
+		e := &l.entries[i]
+		if int(e.keyLen) == len(key) &&
+			bytes.Equal(l.keyBuf[e.keyOff:e.keyOff+e.keyLen], key) {
+			return i, 0, true
+		}
+	}
+	return -1, 0, false
 }
 
 func (l *txnReadLog) len() int {
@@ -319,18 +384,8 @@ func (l *txnReadLog) lookup(key []byte) (observedKeySnapshot, bool) {
 	if l == nil || len(l.entries) == 0 {
 		return observedKeySnapshot{}, false
 	}
-	if l.index != nil {
-		if idx, ok := l.index[string(key)]; ok {
-			return l.entries[idx].obs, true
-		}
-		return observedKeySnapshot{}, false
-	}
-	for i := range l.entries {
-		e := &l.entries[i]
-		if int(e.keyLen) == len(key) &&
-			bytes.Equal(l.keyBuf[e.keyOff:e.keyOff+e.keyLen], key) {
-			return e.obs, true
-		}
+	if idx, _, ok := l.findEntry(key); ok {
+		return l.entries[idx].obs, true
 	}
 	return observedKeySnapshot{}, false
 }
@@ -348,25 +403,34 @@ func (l *txnReadLog) record(key []byte, found bool, val []byte, nowNano int64) {
 			return
 		}
 	}
-	if _, exists := l.lookup(key); exists {
+	_, h, exists := l.findEntry(key)
+	if exists {
 		return
+	}
+	if len(l.index) != 0 && h == 0 {
+		h = txnReadHash(key)
 	}
 	off := uint32(len(l.keyBuf))
 	l.keyBuf = append(l.keyBuf, key...)
 	idx := uint32(len(l.entries))
 	l.entries = append(l.entries, txnReadEntry{
-		keyOff: off,
-		keyLen: uint32(len(key)),
-		obs:    makeObservedKeySnapshot(found, val),
+		keyOff:  off,
+		keyLen:  uint32(len(key)),
+		keyHash: h,
+		obs:     makeObservedKeySnapshot(found, val),
 	})
-	if l.index != nil {
-		l.index[string(key)] = idx
+	if len(l.index) != 0 {
+		if len(l.entries)*2 > len(l.index) {
+			l.indexRebuild()
+		} else {
+			l.indexInsert(idx, h)
+		}
 	} else if len(l.entries) > txnReadLogLinearThreshold {
-		l.index = make(map[string]uint32, len(l.entries)*2)
 		for i := range l.entries {
 			e := &l.entries[i]
-			l.index[string(l.keyBuf[e.keyOff:e.keyOff+e.keyLen])] = uint32(i)
+			e.keyHash = txnReadHash(l.keyBuf[e.keyOff : e.keyOff+e.keyLen])
 		}
+		l.indexRebuild()
 	}
 }
 
@@ -383,13 +447,7 @@ func (l *txnReadLog) clonePooled() *txnReadLog {
 	dst.keyBuf = append(dst.keyBuf[:0], l.keyBuf...)
 	dst.lastAccess = l.lastAccess
 	if len(dst.entries) > txnReadLogLinearThreshold {
-		if dst.index == nil {
-			dst.index = make(map[string]uint32, len(dst.entries)*2)
-		}
-		for i := range dst.entries {
-			e := &dst.entries[i]
-			dst.index[string(dst.keyBuf[e.keyOff:e.keyOff+e.keyLen])] = uint32(i)
-		}
+		dst.indexRebuild()
 	}
 	return dst
 }
@@ -2189,7 +2247,6 @@ func (s *ReplicatedShardParticipantStore) capturePreImages(
 	g *replicatedParticipantGroup,
 	intents []distributedtxn.WriteIntent,
 ) map[string]replicatedPreImage {
-	preImages := make(map[string]replicatedPreImage, len(intents))
 	queries := make([]replicatedPointBatchQuery, 0, len(intents))
 	g.mu.RLock()
 	for _, intent := range intents {
@@ -2212,8 +2269,9 @@ func (s *ReplicatedShardParticipantStore) capturePreImages(
 	}
 	g.mu.RUnlock()
 	if len(queries) == 0 {
-		return preImages
+		return nil
 	}
+	preImages := make(map[string]replicatedPreImage, len(queries))
 	answers, err := s.readPointsBatchFromShard(ctx, groupID, queries)
 	if err != nil {
 		// Fall back to best-effort per-key capture if batch read hits an error.
@@ -3385,15 +3443,26 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 		}
 		var rangeChecks []byte
 		if spans != nil && spans.Len() != 0 {
-			writes := make(map[string]struct{}, len(intents))
-			for i := range intents {
-				writes[string(intents[i].Key)] = struct{}{}
+			var writes map[string]struct{}
+			if len(intents) > 8 {
+				writes = make(map[string]struct{}, len(intents))
+				for i := range intents {
+					writes[string(intents[i].Key)] = struct{}{}
+				}
 			}
 			var onePhase rangeCheckOnePhase
 			checkErr := s.streamRangeChecks(snap, txnReads, spans, id,
 				func(key []byte, _ observedKeySnapshot) bool {
-					_, ok := writes[string(key)]
-					return ok
+					if writes != nil {
+						_, ok := writes[string(key)]
+						return ok
+					}
+					for i := range intents {
+						if bytes.Equal(intents[i].Key, key) {
+							return true
+						}
+					}
+					return false
 				}, &onePhase)
 			if errors.Is(checkErr, errRangeChecksStop) {
 				// The checks exceed one command's work: they cannot all
