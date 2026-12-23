@@ -73,6 +73,12 @@ const (
 	OpNot
 	OpSelect   // branchless CASE WHEN A THEN B ELSE C END
 	OpCoalesce // returns A if non-null, else B
+	OpIsNull
+	OpIsNotNull
+	OpMin2
+	OpMax2
+	OpDivConst // Granlund-Montgomery signed magic division by Imm (Imm != 0)
+	OpModConst // x - (x / Imm) * Imm using signed magic division (Imm != 0)
 	opMax
 )
 
@@ -86,6 +92,7 @@ const (
 	SinkMinMaxSumCount
 	SinkFilterIndices
 	SinkGroupCodeSum
+	SinkGroupMinMaxSumCount
 	sinkMax
 )
 
@@ -119,8 +126,10 @@ type EvalInput struct {
 	Cols        [MaxCols][]int64
 	ColNulls    [MaxCols][]uint64 // optional LSB-first 64-bit word null masks (1 = NULL)
 	OutIndices  []uint32          // required for SinkFilterIndices (len >= RowCount)
-	GroupSums   []int64           // required for SinkGroupCodeSum (len >= MaxGroups)
-	GroupCounts []uint64          // required for SinkGroupCodeSum (len >= MaxGroups)
+	GroupSums   []int64           // required for SinkGroupCodeSum / SinkGroupMinMaxSumCount
+	GroupCounts []uint64          // required for SinkGroupCodeSum / SinkGroupMinMaxSumCount
+	GroupMins   []int64           // required for SinkGroupMinMaxSumCount
+	GroupMaxs   []int64           // required for SinkGroupMinMaxSumCount
 }
 
 // EvalResult receives scalar aggregate outputs or written index count.
@@ -151,6 +160,8 @@ type batchArgs struct {
 	NullFlagPtr uintptr          // offset 216 (optional [MaxOps]uint64? unused when bitmask)
 	ColHasNull  uint64           // offset 224 (bit c = 1 iff ColNulls[c] != 0)
 	HasMin      uint64           // offset 232 (1 iff OutMin/OutMax initialized)
+	GroupMins   uintptr          // offset 240
+	GroupMaxs   uintptr          // offset 248
 }
 
 const (
@@ -169,7 +180,9 @@ const (
 	offSpill       = 208
 	offColHasNull  = 224
 	offHasMin      = 232
-	batchArgsSize  = 240
+	offGroupMins   = 240
+	offGroupMaxs   = 248
+	batchArgsSize  = 256
 )
 
 // Fingerprint returns a canonical 64-bit xxHash64 digest of the IR program.
@@ -230,6 +243,13 @@ func CheckBounds(p *Program, in *EvalInput) error {
 		if p.GroupCol < 0 || p.GroupCol >= p.NumCols ||
 			len(in.Cols[p.GroupCol]) < in.RowCount ||
 			len(in.GroupSums) < p.MaxGroups || len(in.GroupCounts) < p.MaxGroups {
+			return ErrBounds
+		}
+	case SinkGroupMinMaxSumCount:
+		if p.GroupCol < 0 || p.GroupCol >= p.NumCols ||
+			len(in.Cols[p.GroupCol]) < in.RowCount ||
+			len(in.GroupSums) < p.MaxGroups || len(in.GroupCounts) < p.MaxGroups ||
+			len(in.GroupMins) < p.MaxGroups || len(in.GroupMaxs) < p.MaxGroups {
 			return ErrBounds
 		}
 	}

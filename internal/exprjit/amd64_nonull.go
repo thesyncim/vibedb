@@ -134,6 +134,36 @@ func EmitAMD64NoNull(vp *VerifiedProgram) ([]byte, error) {
 			if isConst[n.A] {
 				isConst[i], constVal[i] = true, constVal[n.A]
 			}
+		case OpIsNull:
+			isConst[i], constVal[i] = true, 0
+		case OpIsNotNull:
+			isConst[i], constVal[i] = true, 1
+		case OpMin2:
+			if isConst[n.A] && isConst[n.B] {
+				isConst[i], constVal[i] = true, min(constVal[n.A], constVal[n.B])
+			}
+		case OpMax2:
+			if isConst[n.A] && isConst[n.B] {
+				isConst[i], constVal[i] = true, max(constVal[n.A], constVal[n.B])
+			}
+		case OpDivConst:
+			if isConst[n.A] {
+				isConst[i] = true
+				if n.Imm == -1 {
+					constVal[i] = -constVal[n.A]
+				} else {
+					constVal[i] = constVal[n.A] / n.Imm
+				}
+			}
+		case OpModConst:
+			if isConst[n.A] {
+				isConst[i] = true
+				if n.Imm == -1 {
+					constVal[i] = 0
+				} else {
+					constVal[i] = constVal[n.A] % n.Imm
+				}
+			}
 		}
 	}
 
@@ -312,6 +342,20 @@ func EmitAMD64NoNull(vp *VerifiedProgram) ([]byte, error) {
 				// Under NOT-NULL guarantee, COALESCE(a, b) is identically a.
 				loadNode(x64RAX, int(n.A))
 				storeNode(i, x64RAX)
+			case OpMin2, OpMax2:
+				loadNode(x64RAX, int(n.A))
+				loadNode(x64RCX, int(n.B))
+				a.cmpRR(x64RAX, x64RCX)
+				if n.Op == OpMin2 {
+					a.cmovCC(x64CondG, x64RAX, x64RCX)
+				} else {
+					a.cmovCC(x64CondL, x64RAX, x64RCX)
+				}
+				storeNode(i, x64RAX)
+			case OpDivConst, OpModConst:
+				loadNode(x64RAX, int(n.A))
+				a.emitMagicDivMod(x64RAX, n.Imm, n.Op == OpModConst)
+				storeNode(i, x64RAX)
 			}
 		}
 
@@ -382,6 +426,48 @@ func EmitAMD64NoNull(vp *VerifiedProgram) ([]byte, error) {
 			a.loadIdx8(x64RDX, x64R9, x64RCX)
 			a.addRR(x64RDX, x64RAX)
 			a.storeIdx8(x64R9, x64RCX, x64RDX)
+			a.loadDisp32(x64R9, x64RDI, offGroupCounts)
+			a.loadIdx8(x64RDX, x64R9, x64RCX)
+			a.addImm1(x64RDX)
+			a.storeIdx8(x64R9, x64RCX, x64RDX)
+			a.addImm1(x64R10)
+			a.patchRel32(skipG, len(a.b))
+			a.patchRel32(skipR, len(a.b))
+		case SinkGroupMinMaxSumCount:
+			a.testRR(x64RDX, x64RDX)
+			skipG := a.jccRel32(x64CondE)
+			gc := uint32(p.GroupCol)
+			a.loadDisp32(x64R9, x64RDI, offCols+gc*8)
+			a.loadIdx8(x64RCX, x64R9, x64RSI)
+			a.loadDisp32(x64RDX, x64RDI, offMaxGroups)
+			a.cmpRR(x64RCX, x64RDX)
+			skipR := a.jccRel32(x64CondAE)
+			loadNode(x64RAX, p.ValueNode)
+			a.loadDisp32(x64R9, x64RDI, offGroupSums)
+			a.loadIdx8(x64RDX, x64R9, x64RCX)
+			a.addRR(x64RDX, x64RAX)
+			a.storeIdx8(x64R9, x64RCX, x64RDX)
+			a.loadDisp32(x64R9, x64RDI, offGroupCounts)
+			a.loadIdx8(x64RDX, x64R9, x64RCX)
+			a.testRR(x64RDX, x64RDX)
+			hasGI := a.jccRel32(x64CondNE)
+			a.loadDisp32(x64R9, x64RDI, offGroupMins)
+			a.storeIdx8(x64R9, x64RCX, x64RAX)
+			a.loadDisp32(x64R9, x64RDI, offGroupMaxs)
+			a.storeIdx8(x64R9, x64RCX, x64RAX)
+			doneGM := a.jmpRel32()
+			a.patchRel32(hasGI, len(a.b))
+			a.loadDisp32(x64R9, x64RDI, offGroupMins)
+			a.loadIdx8(x64RDX, x64R9, x64RCX)
+			a.cmpRR(x64RAX, x64RDX)
+			a.cmovCC(x64CondL, x64RDX, x64RAX)
+			a.storeIdx8(x64R9, x64RCX, x64RDX)
+			a.loadDisp32(x64R9, x64RDI, offGroupMaxs)
+			a.loadIdx8(x64RDX, x64R9, x64RCX)
+			a.cmpRR(x64RAX, x64RDX)
+			a.cmovCC(x64CondG, x64RDX, x64RAX)
+			a.storeIdx8(x64R9, x64RCX, x64RDX)
+			a.patchRel32(doneGM, len(a.b))
 			a.loadDisp32(x64R9, x64RDI, offGroupCounts)
 			a.loadIdx8(x64RDX, x64R9, x64RCX)
 			a.addImm1(x64RDX)

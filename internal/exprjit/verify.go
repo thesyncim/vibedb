@@ -113,6 +113,27 @@ func VerifyIR(p *Program) (*VerifiedProgram, error) {
 				return nil, err
 			}
 			types[i] = types[n.A]
+		case OpIsNull, OpIsNotNull:
+			if err := checkRef(n.A, i, TypeInvalid); err != nil {
+				return nil, err
+			}
+			types[i] = TypeBool
+		case OpMin2, OpMax2:
+			if err := checkRef(n.A, i, TypeInt64); err != nil {
+				return nil, err
+			}
+			if err := checkRef(n.B, i, TypeInt64); err != nil {
+				return nil, err
+			}
+			types[i] = TypeInt64
+		case OpDivConst, OpModConst:
+			if n.Imm == 0 {
+				return nil, fmt.Errorf("%w: node %d division/modulo by zero", ErrInvalidIR, i)
+			}
+			if err := checkRef(n.A, i, TypeInt64); err != nil {
+				return nil, err
+			}
+			types[i] = TypeInt64
 		default:
 			return nil, fmt.Errorf("%w: node %d invalid op %d", ErrInvalidIR, i, n.Op)
 		}
@@ -132,9 +153,9 @@ func VerifyIR(p *Program) (*VerifiedProgram, error) {
 		if err := checkRef(int32(p.ValueNode), len(p.Nodes), TypeInt64); err != nil {
 			return nil, fmt.Errorf("%w: value root invalid: %v", ErrInvalidIR, err)
 		}
-	case SinkGroupCodeSum:
+	case SinkGroupCodeSum, SinkGroupMinMaxSumCount:
 		if err := checkRef(int32(p.ValueNode), len(p.Nodes), TypeInt64); err != nil {
-			return nil, fmt.Errorf("%w: group-sum value root invalid: %v", ErrInvalidIR, err)
+			return nil, fmt.Errorf("%w: group-agg value root invalid: %v", ErrInvalidIR, err)
 		}
 		if p.GroupCol < 0 || p.GroupCol >= p.NumCols {
 			return nil, fmt.Errorf("%w: GroupCol %d out of [0,%d)", ErrInvalidIR, p.GroupCol, p.NumCols)

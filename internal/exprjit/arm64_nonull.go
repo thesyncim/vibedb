@@ -247,10 +247,10 @@ func buildNoNullPlan(p *Program) (noNullPlan, int) {
 	if p.FilterNode >= 0 {
 		mark(p.FilterNode)
 	}
-	if p.ValueNode >= 0 && (p.Sink == SinkSumI64 || p.Sink == SinkMinMaxSumCount || p.Sink == SinkGroupCodeSum) {
+	if p.ValueNode >= 0 && (p.Sink == SinkSumI64 || p.Sink == SinkMinMaxSumCount || p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount) {
 		mark(p.ValueNode)
 	}
-	if p.Sink == SinkGroupCodeSum && p.GroupCol >= 0 {
+	if (p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount) && p.GroupCol >= 0 {
 		pl.usedCols[p.GroupCol] = true
 	}
 
@@ -276,7 +276,7 @@ func buildNoNullPlan(p *Program) (noNullPlan, int) {
 		pl.regOutCount = take()
 		pl.regOutIdx = take()
 		pl.regRowBase = take()
-	case SinkGroupCodeSum:
+	case SinkGroupCodeSum, SinkGroupMinMaxSumCount:
 		pl.regGSum = take()
 		pl.regGCnt = take()
 		pl.regMaxGrp = take()
@@ -406,7 +406,7 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 		a.ldrOff(pl.regOutCount, a64Args, offOutCount)
 		a.ldrOff(pl.regOutIdx, a64Args, offOutIndices)
 		a.ldrOff(pl.regRowBase, a64Args, offRowBase)
-	case SinkGroupCodeSum:
+	case SinkGroupCodeSum, SinkGroupMinMaxSumCount:
 		a.ldrOff(pl.regGSum, a64Args, offGroupSums)
 		a.ldrOff(pl.regGCnt, a64Args, offGroupCounts)
 		a.ldrOff(pl.regMaxGrp, a64Args, offMaxGroups)
@@ -641,6 +641,34 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 				if pl.loc[i] < 0 {
 					storeVal(i, dst)
 				}
+			case OpIsNull:
+				a.movZ(dst, 0, 0)
+				if pl.loc[i] < 0 {
+					storeVal(i, dst)
+				}
+			case OpIsNotNull:
+				a.movZ(dst, 1, 0)
+				if pl.loc[i] < 0 {
+					storeVal(i, dst)
+				}
+			case OpMin2, OpMax2:
+				ra := loadVal(int(n.A), a64TmpA)
+				rb := loadVal(int(n.B), a64TmpB)
+				a.cmp(ra, rb)
+				if n.Op == OpMin2 {
+					a.csel(dst, ra, rb, a64CondLE)
+				} else {
+					a.csel(dst, ra, rb, a64CondGE)
+				}
+				if pl.loc[i] < 0 {
+					storeVal(i, dst)
+				}
+			case OpDivConst, OpModConst:
+				ra := loadVal(int(n.A), a64TmpC)
+				a.emitMagicDivMod(dst, ra, n.Imm, n.Op == OpModConst)
+				if pl.loc[i] < 0 {
+					storeVal(i, dst)
+				}
 			}
 		}
 
@@ -728,6 +756,55 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 				a.patchCBZ(skipF, rf, endG)
 			}
 			a.patchBCond(skipG, a64CondHS, endG)
+		case SinkGroupMinMaxSumCount:
+			skipF := -1
+			var rf uint32
+			if p.FilterNode >= 0 {
+				rf = loadVal(p.FilterNode, a64TmpA)
+				skipF = a.pos()
+				a.cbz(rf, 0)
+			}
+			loadColRow(uint32(p.GroupCol), rowOff, a64TmpB)
+			a.cmp(a64TmpB, pl.regMaxGrp)
+			skipG := a.pos()
+			a.bCond(a64CondHS, 0)
+			rv := loadVal(p.ValueNode, a64TmpA)
+			a.ldrIdx8(a64TmpC, pl.regGSum, a64TmpB)
+			a.add(a64TmpC, a64TmpC, rv)
+			a.strIdx8(a64TmpC, pl.regGSum, a64TmpB)
+			a.ldrIdx8(a64TmpC, pl.regGCnt, a64TmpB)
+			hasGI := a.pos()
+			a.cbnz(a64TmpC, 0)
+			a.ldrOff(a64TmpC, a64Args, offGroupMins)
+			a.strIdx8(rv, a64TmpC, a64TmpB)
+			a.ldrOff(a64TmpC, a64Args, offGroupMaxs)
+			a.strIdx8(rv, a64TmpC, a64TmpB)
+			doneGM := a.pos()
+			a.b(0)
+			a.patchCBNZ(hasGI, a64TmpC, a.pos())
+			a.ldrOff(a64TmpC, a64Args, offGroupMins)
+			a.ldrIdx8(a64TmpC, a64TmpC, a64TmpB)
+			a.cmp(rv, a64TmpC)
+			a.csel(a64TmpC, rv, a64TmpC, a64CondLT)
+			a.ldrOff(a64TmpA, a64Args, offGroupMins)
+			a.strIdx8(a64TmpC, a64TmpA, a64TmpB)
+			rv = loadVal(p.ValueNode, a64TmpA)
+			a.ldrOff(a64TmpC, a64Args, offGroupMaxs)
+			a.ldrIdx8(a64TmpC, a64TmpC, a64TmpB)
+			a.cmp(rv, a64TmpC)
+			a.csel(a64TmpC, rv, a64TmpC, a64CondGT)
+			a.ldrOff(a64TmpA, a64Args, offGroupMaxs)
+			a.strIdx8(a64TmpC, a64TmpA, a64TmpB)
+			a.patch(doneGM, 0x14000000|(uint32(a.pos()-doneGM)&0x03FFFFFF))
+			a.ldrIdx8(a64TmpC, pl.regGCnt, a64TmpB)
+			a.addImm(a64TmpC, a64TmpC, 1)
+			a.strIdx8(a64TmpC, pl.regGCnt, a64TmpB)
+			a.addImm(pl.regOutCount, pl.regOutCount, 1)
+			endG := a.pos()
+			if skipF >= 0 {
+				a.patchCBZ(skipF, rf, endG)
+			}
+			a.patchBCond(skipG, a64CondHS, endG)
 		}
 	}
 
@@ -769,7 +846,7 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	switch p.Sink {
 	case SinkCount, SinkFilterIndices:
 		a.strOff(pl.regOutCount, a64Args, offOutCount)
-	case SinkSumI64, SinkGroupCodeSum:
+	case SinkSumI64, SinkGroupCodeSum, SinkGroupMinMaxSumCount:
 		if p.Sink == SinkSumI64 {
 			a.strOff(pl.regOutSum, a64Args, offOutSum)
 		}

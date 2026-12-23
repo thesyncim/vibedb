@@ -111,9 +111,13 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 	if p.Sink == SinkFilterIndices && len(in.OutIndices) > 0 {
 		args.OutIndices = uintptr(unsafe.Pointer(&in.OutIndices[0]))
 	}
-	if p.Sink == SinkGroupCodeSum && len(in.GroupSums) > 0 {
+	if (p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount) && len(in.GroupSums) > 0 {
 		args.GroupSums = uintptr(unsafe.Pointer(&in.GroupSums[0]))
 		args.GroupCounts = uintptr(unsafe.Pointer(&in.GroupCounts[0]))
+	}
+	if p.Sink == SinkGroupMinMaxSumCount && len(in.GroupMins) > 0 {
+		args.GroupMins = uintptr(unsafe.Pointer(&in.GroupMins[0]))
+		args.GroupMaxs = uintptr(unsafe.Pointer(&in.GroupMaxs[0]))
 	}
 
 	codePtr := cp.entry.codePtr
@@ -308,6 +312,11 @@ func emitAndVerifyHost(vp *VerifiedProgram) ([]byte, []byte, error) {
 		_, raw, err := EmitARM64(vp)
 		if err != nil {
 			return nil, nil, err
+		}
+		if EligibleForARM64NEON(vp) {
+			if _, neonRaw, nerr := EmitARM64NEON(vp); nerr == nil {
+				return raw, neonRaw, nil
+			}
 		}
 		_, noNullRaw, err := EmitARM64NoNull(vp)
 		if err != nil {

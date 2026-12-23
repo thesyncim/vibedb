@@ -50,7 +50,8 @@ func VerifyRISCV64Code(words []uint32) error {
 			switch funct3 {
 			case 0, 3, 4, 7:
 			case 1, 5:
-				if (w>>26)&0x3F != 0 {
+				top := (w >> 26) & 0x3F
+				if top != 0 && !(funct3 == 5 && top == 0x10) { // allow SRAI (funct7/6 = 0x10)
 					return fmt.Errorf("%w: pc=%d OP-IMM shift invalid upper bits", ErrVerifyRejected, i)
 				}
 			default:
@@ -66,7 +67,7 @@ func VerifyRISCV64Code(words []uint32) error {
 			}
 			ok := (funct7 == 0x00 && funct3 <= 7) ||
 				(funct7 == 0x20 && (funct3 == 0 || funct3 == 5)) ||
-				(funct7 == 0x01 && funct3 == 0) // MUL only
+				(funct7 == 0x01 && (funct3 == 0 || funct3 == 1)) // MUL, MULH only
 			if !ok {
 				return fmt.Errorf("%w: pc=%d OP forbidden funct7=%#x funct3=%d", ErrVerifyRejected, i, funct7, funct3)
 			}

@@ -3,6 +3,7 @@ package exprjit
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 )
 
 // ARM64 register discipline (only caller-saved X0..X15 may be written):
@@ -95,6 +96,66 @@ func (a *a64Asm) sub(rd, rn, rm uint32) {
 func (a *a64Asm) cmp(rn, rm uint32) {
 	a.emit(0xEB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | a64XZR)
 }
+func (a *a64Asm) smulh(rd, rn, rm uint32) {
+	a.emit(0x9B407C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+func (a *a64Asm) asrImm(rd, rn, s uint32) {
+	s &= 63
+	a.emit(0x9340FC00 | (s << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+func (a *a64Asm) emitMagicDivMod(dst, ra uint32, d int64, isMod bool) {
+	if d == 1 {
+		if isMod {
+			a.movZ(dst, 0, 0)
+		} else if dst != ra {
+			a.orr(dst, a64XZR, ra)
+		}
+		return
+	}
+	if d == -1 {
+		if isMod {
+			a.movZ(dst, 0, 0)
+		} else {
+			a.sub(dst, a64XZR, ra)
+		}
+		return
+	}
+	if d == math.MinInt64 {
+		a.loadImm64(a64TmpB, math.MinInt64)
+		a.cmp(ra, a64TmpB)
+		if isMod {
+			a.csel(dst, a64XZR, ra, a64CondEQ)
+		} else {
+			a.cset(dst, a64CondEQ)
+		}
+		return
+	}
+	md := ComputeMagicDiv64(d)
+	if ra != a64TmpC {
+		a.orr(a64TmpC, a64XZR, ra)
+	}
+	a.loadImm64(a64TmpB, md.Magic)
+	a.smulh(a64TmpA, a64TmpC, a64TmpB)
+	if md.AddSub == 1 {
+		a.add(a64TmpA, a64TmpA, a64TmpC)
+	}
+	if md.Shift > 0 {
+		a.asrImm(a64TmpA, a64TmpA, uint32(md.Shift))
+	}
+	a.lsrImm(a64TmpB, a64TmpA, 63)
+	a.add(a64TmpA, a64TmpA, a64TmpB)
+	if md.Negate {
+		a.sub(a64TmpA, a64XZR, a64TmpA)
+	}
+	if isMod {
+		a.loadImm64(a64TmpB, d)
+		a.mul(a64TmpA, a64TmpA, a64TmpB)
+		a.sub(dst, a64TmpC, a64TmpA)
+	} else if dst != a64TmpA {
+		a.orr(dst, a64XZR, a64TmpA)
+	}
+}
+
 func (a *a64Asm) mul(rd, rn, rm uint32) {
 	a.emit(0x9B007C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
 }
@@ -503,6 +564,46 @@ func EmitARM64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.getNull(a64TmpB, int(n.B))
 			a.csel(a64TmpA, a64TmpA, a64TmpB, a64CondEQ)
 			a.setNull(i, a64TmpA)
+
+		case OpIsNull:
+			a.getNull(dst, int(n.A))
+			if loc[i] < 0 {
+				storeVal(i, dst)
+			}
+
+		case OpIsNotNull:
+			a.getNull(dst, int(n.A))
+			a.movZ(a64TmpB, 1, 0)
+			a.eor(dst, dst, a64TmpB)
+			if loc[i] < 0 {
+				storeVal(i, dst)
+			}
+
+		case OpMin2, OpMax2:
+			ra := loadVal(int(n.A), a64TmpA)
+			rb := loadVal(int(n.B), a64TmpB)
+			a.cmp(ra, rb)
+			if n.Op == OpMin2 {
+				a.csel(dst, ra, rb, a64CondLE)
+			} else {
+				a.csel(dst, ra, rb, a64CondGE)
+			}
+			if loc[i] < 0 {
+				storeVal(i, dst)
+			}
+			a.getNull(a64TmpA, int(n.A))
+			a.getNull(a64TmpB, int(n.B))
+			a.orr(a64TmpA, a64TmpA, a64TmpB)
+			a.setNull(i, a64TmpA)
+
+		case OpDivConst, OpModConst:
+			ra := loadVal(int(n.A), a64TmpC)
+			a.emitMagicDivMod(dst, ra, n.Imm, n.Op == OpModConst)
+			if loc[i] < 0 {
+				storeVal(i, dst)
+			}
+			a.getNull(a64TmpA, int(n.A))
+			a.setNull(i, a64TmpA)
 		}
 	}
 
@@ -607,6 +708,67 @@ func EmitARM64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 		a.add(a64TmpA, a64TmpA, rv)
 		a.strIdx8(a64TmpA, a64TmpC, a64NullLo)
 		// GroupCounts[g]++
+		a.ldrOff(a64TmpC, a64Args, offGroupCounts)
+		a.ldrIdx8(a64TmpA, a64TmpC, a64NullLo)
+		a.addImm(a64TmpA, a64TmpA, 1)
+		a.strIdx8(a64TmpA, a64TmpC, a64NullLo)
+		a.ldrOff(a64TmpA, a64Args, offOutCount)
+		a.addImm(a64TmpA, a64TmpA, 1)
+		a.strOff(a64TmpA, a64Args, offOutCount)
+	case SinkGroupMinMaxSumCount:
+		a.getNull(a64TmpA, p.ValueNode)
+		skipValNull = a.pos()
+		a.cbnz(a64TmpA, 0)
+		gc := uint32(p.GroupCol)
+		a.ldrOff(a64TmpB, a64Args, offColNulls+gc*8)
+		noGNull := a.pos()
+		a.cbz(a64TmpB, 0)
+		a.lsrImm(a64TmpC, a64Row, 6)
+		a.ldrIdx8(a64TmpB, a64TmpB, a64TmpC)
+		a.lsrv(a64TmpB, a64TmpB, a64Row)
+		a.movZ(a64TmpC, 1, 0)
+		a.and(a64TmpB, a64TmpB, a64TmpC)
+		skipGrpNull = a.pos()
+		a.cbnz(a64TmpB, 0)
+		a.patchCBZ(noGNull, a64TmpB, a.pos())
+		a.ldrOff(a64TmpB, a64Args, offCols+gc*8)
+		a.ldrIdx8(a64TmpB, a64TmpB, a64Row)
+		a.ldrOff(a64TmpC, a64Args, offMaxGroups)
+		a.cmp(a64TmpB, a64TmpC)
+		skipGrpRange = a.pos()
+		a.bCond(2, 0)
+		a.orr(a64NullLo, a64XZR, a64TmpB)
+		rv := loadVal(p.ValueNode, a64NullHi)
+		if rv != a64NullHi {
+			a.orr(a64NullHi, a64XZR, rv)
+			rv = a64NullHi
+		}
+		a.ldrOff(a64TmpC, a64Args, offGroupSums)
+		a.ldrIdx8(a64TmpA, a64TmpC, a64NullLo)
+		a.add(a64TmpA, a64TmpA, rv)
+		a.strIdx8(a64TmpA, a64TmpC, a64NullLo)
+		a.ldrOff(a64TmpC, a64Args, offGroupCounts)
+		a.ldrIdx8(a64TmpB, a64TmpC, a64NullLo)
+		hasGInit := a.pos()
+		a.cbnz(a64TmpB, 0)
+		a.ldrOff(a64TmpC, a64Args, offGroupMins)
+		a.strIdx8(rv, a64TmpC, a64NullLo)
+		a.ldrOff(a64TmpC, a64Args, offGroupMaxs)
+		a.strIdx8(rv, a64TmpC, a64NullLo)
+		doneGMM := a.pos()
+		a.b(0)
+		a.patchCBNZ(hasGInit, a64TmpB, a.pos())
+		a.ldrOff(a64TmpC, a64Args, offGroupMins)
+		a.ldrIdx8(a64TmpA, a64TmpC, a64NullLo)
+		a.cmp(rv, a64TmpA)
+		a.csel(a64TmpA, rv, a64TmpA, a64CondLT)
+		a.strIdx8(a64TmpA, a64TmpC, a64NullLo)
+		a.ldrOff(a64TmpC, a64Args, offGroupMaxs)
+		a.ldrIdx8(a64TmpA, a64TmpC, a64NullLo)
+		a.cmp(rv, a64TmpA)
+		a.csel(a64TmpA, rv, a64TmpA, a64CondGT)
+		a.strIdx8(a64TmpA, a64TmpC, a64NullLo)
+		a.patch(doneGMM, 0x14000000|(uint32(a.pos()-doneGMM)&0x03FFFFFF))
 		a.ldrOff(a64TmpC, a64Args, offGroupCounts)
 		a.ldrIdx8(a64TmpA, a64TmpC, a64NullLo)
 		a.addImm(a64TmpA, a64TmpA, 1)

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"math/bits"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -18,6 +19,8 @@ const (
 	emuOutBase   uint64 = 0x3000_0000
 	emuGSumBase  uint64 = 0x4000_0000
 	emuGCntBase  uint64 = 0x5000_0000
+	emuGMinBase  uint64 = 0x5100_0000
+	emuGMaxBase  uint64 = 0x5200_0000
 	emuColsBase  uint64 = 0x6000_0000
 	emuNullBase  uint64 = 0x7000_0000
 	emuStride    uint64 = 0x0010_0000 // 1 MiB per column slot
@@ -40,6 +43,10 @@ func (m *emuMem) readU64(addr uint64) (uint64, error) {
 		return uint64(m.in.GroupSums[(addr-emuGSumBase)/8]), nil
 	case addr >= emuGCntBase && addr < emuGCntBase+uint64(len(m.in.GroupCounts))*8:
 		return m.in.GroupCounts[(addr-emuGCntBase)/8], nil
+	case addr >= emuGMinBase && addr < emuGMinBase+uint64(len(m.in.GroupMins))*8:
+		return uint64(m.in.GroupMins[(addr-emuGMinBase)/8]), nil
+	case addr >= emuGMaxBase && addr < emuGMaxBase+uint64(len(m.in.GroupMaxs))*8:
+		return uint64(m.in.GroupMaxs[(addr-emuGMaxBase)/8]), nil
 	case addr >= emuColsBase && addr < emuColsBase+MaxCols*emuStride:
 		c := (addr - emuColsBase) / emuStride
 		off := (addr - emuColsBase) % emuStride
@@ -71,6 +78,12 @@ func (m *emuMem) writeU64(addr, val uint64) error {
 		return nil
 	case addr >= emuGCntBase && addr < emuGCntBase+uint64(len(m.in.GroupCounts))*8:
 		m.in.GroupCounts[(addr-emuGCntBase)/8] = val
+		return nil
+	case addr >= emuGMinBase && addr < emuGMinBase+uint64(len(m.in.GroupMins))*8:
+		m.in.GroupMins[(addr-emuGMinBase)/8] = int64(val)
+		return nil
+	case addr >= emuGMaxBase && addr < emuGMaxBase+uint64(len(m.in.GroupMaxs))*8:
+		m.in.GroupMaxs[(addr-emuGMaxBase)/8] = int64(val)
 		return nil
 	}
 	return fmt.Errorf("OOB/forbidden write64 addr=%#x", addr)
@@ -105,10 +118,14 @@ func newEmuMem(p *Program, in *EvalInput, res *EvalResult) *emuMem {
 	if p.Sink == SinkFilterIndices && len(in.OutIndices) > 0 {
 		put(offOutIndices, emuOutBase)
 	}
-	if p.Sink == SinkGroupCodeSum && len(in.GroupSums) > 0 {
+	if (p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount) && len(in.GroupSums) > 0 {
 		put(offGroupSums, emuGSumBase)
 		put(offGroupCounts, emuGCntBase)
 		put(offMaxGroups, uint64(p.MaxGroups))
+		if p.Sink == SinkGroupMinMaxSumCount {
+			put(offGroupMins, emuGMinBase)
+			put(offGroupMaxs, emuGMaxBase)
+		}
 	}
 	put(offSpill, emuSpillBase)
 	return m
@@ -317,9 +334,32 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 				regs[rm] = uint64(int64(regs[rm]) >> sh)
 			}
 		case 0xF7:
-			a := regs[rm]
-			fl.setSub(0, a)
-			regs[rm] = 0 - a
+			sub := (modrm >> 3) & 7
+			if sub == 3 {
+				a := regs[rm]
+				fl.setSub(0, a)
+				regs[rm] = 0 - a
+			} else if sub == 5 {
+				if err := checkAllowed(x64RAX); err != nil {
+					return err
+				}
+				if err := checkAllowed(x64RDX); err != nil {
+					return err
+				}
+				x := int64(regs[x64RAX])
+				y := int64(regs[rm])
+				hi, lo := bits.Mul64(uint64(x), uint64(y))
+				if x < 0 {
+					hi -= uint64(y)
+				}
+				if y < 0 {
+					hi -= uint64(x)
+				}
+				regs[x64RAX] = lo
+				regs[x64RDX] = hi
+			} else {
+				return fmt.Errorf("unsupported 0xF7 /%d", sub)
+			}
 		case 0x8B, 0x89:
 			if err := checkAllowed(reg); err != nil {
 				return err
@@ -409,6 +449,8 @@ func TestAMD64EmulatorDifferentialFuzz20000(t *testing.T) {
 	idxA, idxB := make([]uint32, maxRows), make([]uint32, maxRows)
 	gSumA, gCntA := make([]int64, 64), make([]uint64, 64)
 	gSumB, gCntB := make([]int64, 64), make([]uint64, 64)
+	gMinA, gMaxA := make([]int64, 64), make([]int64, 64)
+	gMinB, gMaxB := make([]int64, 64), make([]int64, 64)
 
 	for iter := range 10000 {
 		p := genRandomProgram(rng)
@@ -426,8 +468,8 @@ func TestAMD64EmulatorDifferentialFuzz20000(t *testing.T) {
 		}
 		rows := rowSchedule[iter%len(rowSchedule)]
 		for pass := range 2 {
-			inA := EvalInput{RowCount: rows, RowBase: iter & 255, Cols: cols, OutIndices: idxA, GroupSums: gSumA, GroupCounts: gCntA}
-			inB := EvalInput{RowCount: rows, RowBase: iter & 255, Cols: cols, OutIndices: idxB, GroupSums: gSumB, GroupCounts: gCntB}
+			inA := EvalInput{RowCount: rows, RowBase: iter & 255, Cols: cols, OutIndices: idxA, GroupSums: gSumA, GroupCounts: gCntA, GroupMins: gMinA, GroupMaxs: gMaxA}
+			inB := EvalInput{RowCount: rows, RowBase: iter & 255, Cols: cols, OutIndices: idxB, GroupSums: gSumB, GroupCounts: gCntB, GroupMins: gMinB, GroupMaxs: gMaxB}
 			code := codeNoNull
 			if pass == 1 {
 				code = codeNull
@@ -438,11 +480,15 @@ func TestAMD64EmulatorDifferentialFuzz20000(t *testing.T) {
 					}
 				}
 			}
-			if p.Sink == SinkGroupCodeSum {
+			if p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount {
 				clear(gSumA[:p.MaxGroups])
 				clear(gCntA[:p.MaxGroups])
 				clear(gSumB[:p.MaxGroups])
 				clear(gCntB[:p.MaxGroups])
+				clear(gMinA[:p.MaxGroups])
+				clear(gMaxA[:p.MaxGroups])
+				clear(gMinB[:p.MaxGroups])
+				clear(gMaxB[:p.MaxGroups])
 			}
 			var resA, resB EvalResult
 			if err := EvalInterpreted(p, &inA, &resA); err != nil {
@@ -459,8 +505,13 @@ func TestAMD64EmulatorDifferentialFuzz20000(t *testing.T) {
 			if p.Sink == SinkFilterIndices && !slices.Equal(idxA[:resA.Count], idxB[:resB.Count]) {
 				t.Fatalf("iter %d pass %d filter indices mismatch", iter, pass)
 			}
-			if p.Sink == SinkGroupCodeSum && (!slices.Equal(gSumA[:p.MaxGroups], gSumB[:p.MaxGroups]) || !slices.Equal(gCntA[:p.MaxGroups], gCntB[:p.MaxGroups])) {
-				t.Fatalf("iter %d pass %d group mismatch", iter, pass)
+			if (p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount) &&
+				(!slices.Equal(gSumA[:p.MaxGroups], gSumB[:p.MaxGroups]) || !slices.Equal(gCntA[:p.MaxGroups], gCntB[:p.MaxGroups])) {
+				t.Fatalf("iter %d pass %d group sum/count mismatch", iter, pass)
+			}
+			if p.Sink == SinkGroupMinMaxSumCount &&
+				(!slices.Equal(gMinA[:p.MaxGroups], gMinB[:p.MaxGroups]) || !slices.Equal(gMaxA[:p.MaxGroups], gMaxB[:p.MaxGroups])) {
+				t.Fatalf("iter %d pass %d group min/max mismatch", iter, pass)
 			}
 		}
 	}

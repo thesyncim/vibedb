@@ -1,6 +1,9 @@
 package exprjit
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
 
 // RV64IM caller-saved register discipline (strictly disjoint from Go reserved
 // and callee-saved registers):
@@ -92,19 +95,81 @@ func (a *rvAsm) srli(rd, rs1, sh uint32)         { a.emit(rvI(rvOpImm, 5, rd, rs
 func (a *rvAsm) add(rd, rs1, rs2 uint32)         { a.emit(rvR(rvOpReg, 0, 0x00, rd, rs1, rs2)) }
 func (a *rvAsm) sub(rd, rs1, rs2 uint32)         { a.emit(rvR(rvOpReg, 0, 0x20, rd, rs1, rs2)) }
 func (a *rvAsm) mul(rd, rs1, rs2 uint32)         { a.emit(rvR(rvOpReg, 0, 0x01, rd, rs1, rs2)) }
-func (a *rvAsm) sll(rd, rs1, rs2 uint32)         { a.emit(rvR(rvOpReg, 1, 0x00, rd, rs1, rs2)) }
-func (a *rvAsm) slt(rd, rs1, rs2 uint32)         { a.emit(rvR(rvOpReg, 2, 0x00, rd, rs1, rs2)) }
-func (a *rvAsm) sltu(rd, rs1, rs2 uint32)        { a.emit(rvR(rvOpReg, 3, 0x00, rd, rs1, rs2)) }
-func (a *rvAsm) xor(rd, rs1, rs2 uint32)         { a.emit(rvR(rvOpReg, 4, 0x00, rd, rs1, rs2)) }
-func (a *rvAsm) srl(rd, rs1, rs2 uint32)         { a.emit(rvR(rvOpReg, 5, 0x00, rd, rs1, rs2)) }
-func (a *rvAsm) sra(rd, rs1, rs2 uint32)         { a.emit(rvR(rvOpReg, 5, 0x20, rd, rs1, rs2)) }
-func (a *rvAsm) or(rd, rs1, rs2 uint32)          { a.emit(rvR(rvOpReg, 6, 0x00, rd, rs1, rs2)) }
-func (a *rvAsm) and(rd, rs1, rs2 uint32)         { a.emit(rvR(rvOpReg, 7, 0x00, rd, rs1, rs2)) }
-func (a *rvAsm) ld(rd, rs1 uint32, off int32)    { a.emit(rvI(rvOpLoad, 3, rd, rs1, off)) }
-func (a *rvAsm) sd(rs1, rs2 uint32, off int32)   { a.emit(rvS(rvOpStore, 3, rs1, rs2, off)) }
-func (a *rvAsm) sw(rs1, rs2 uint32, off int32)   { a.emit(rvS(rvOpStore, 2, rs1, rs2, off)) }
-func (a *rvAsm) lui(rd, imm20 uint32)            { a.emit(rvU(rvOpLUI, rd, imm20&0xFFFFF)) }
-func (a *rvAsm) mov(rd, rs uint32)               { a.addi(rd, rs, 0) }
+func (a *rvAsm) mulh(rd, rs1, rs2 uint32)        { a.emit(rvR(rvOpReg, 1, 0x01, rd, rs1, rs2)) }
+func (a *rvAsm) srai(rd, rs1, sh uint32) {
+	a.emit(rvI(rvOpImm, 5, rd, rs1, int32(0x400|(sh&63))))
+}
+func (a *rvAsm) emitMagicDivMod(dst, src uint32, d int64, isMod bool) {
+	if d == 1 {
+		if isMod {
+			a.addi(dst, rvZero, 0)
+		} else if dst != src {
+			a.mov(dst, src)
+		}
+		return
+	}
+	if d == -1 {
+		if isMod {
+			a.addi(dst, rvZero, 0)
+		} else {
+			a.sub(dst, rvZero, src)
+		}
+		return
+	}
+	if d == math.MinInt64 {
+		if src != rvT3 {
+			a.mov(rvT3, src)
+		}
+		a.loadImm64(rvT1, math.MinInt64)
+		a.xor(rvT0, rvT3, rvT1)
+		a.sltiu(rvT0, rvT0, 1) // 1 iff src == MinInt64
+		if isMod {
+			a.xori(rvT0, rvT0, 1)
+			a.sub(rvT0, rvZero, rvT0)
+			a.and(dst, rvT3, rvT0)
+		} else if dst != rvT0 {
+			a.mov(dst, rvT0)
+		}
+		return
+	}
+	md := ComputeMagicDiv64(d)
+	if src != rvT3 {
+		a.mov(rvT3, src)
+	}
+	a.loadImm64(rvT1, md.Magic)
+	a.mulh(rvT0, rvT3, rvT1)
+	if md.AddSub == 1 {
+		a.add(rvT0, rvT0, rvT3)
+	}
+	if md.Shift > 0 {
+		a.srai(rvT0, rvT0, uint32(md.Shift))
+	}
+	a.srli(rvT1, rvT0, 63)
+	a.add(rvT0, rvT0, rvT1)
+	if md.Negate {
+		a.sub(rvT0, rvZero, rvT0)
+	}
+	if isMod {
+		a.loadImm64(rvT1, d)
+		a.mul(rvT0, rvT0, rvT1)
+		a.sub(dst, rvT3, rvT0)
+	} else if dst != rvT0 {
+		a.mov(dst, rvT0)
+	}
+}
+func (a *rvAsm) sll(rd, rs1, rs2 uint32)       { a.emit(rvR(rvOpReg, 1, 0x00, rd, rs1, rs2)) }
+func (a *rvAsm) slt(rd, rs1, rs2 uint32)       { a.emit(rvR(rvOpReg, 2, 0x00, rd, rs1, rs2)) }
+func (a *rvAsm) sltu(rd, rs1, rs2 uint32)      { a.emit(rvR(rvOpReg, 3, 0x00, rd, rs1, rs2)) }
+func (a *rvAsm) xor(rd, rs1, rs2 uint32)       { a.emit(rvR(rvOpReg, 4, 0x00, rd, rs1, rs2)) }
+func (a *rvAsm) srl(rd, rs1, rs2 uint32)       { a.emit(rvR(rvOpReg, 5, 0x00, rd, rs1, rs2)) }
+func (a *rvAsm) sra(rd, rs1, rs2 uint32)       { a.emit(rvR(rvOpReg, 5, 0x20, rd, rs1, rs2)) }
+func (a *rvAsm) or(rd, rs1, rs2 uint32)        { a.emit(rvR(rvOpReg, 6, 0x00, rd, rs1, rs2)) }
+func (a *rvAsm) and(rd, rs1, rs2 uint32)       { a.emit(rvR(rvOpReg, 7, 0x00, rd, rs1, rs2)) }
+func (a *rvAsm) ld(rd, rs1 uint32, off int32)  { a.emit(rvI(rvOpLoad, 3, rd, rs1, off)) }
+func (a *rvAsm) sd(rs1, rs2 uint32, off int32) { a.emit(rvS(rvOpStore, 3, rs1, rs2, off)) }
+func (a *rvAsm) sw(rs1, rs2 uint32, off int32) { a.emit(rvS(rvOpStore, 2, rs1, rs2, off)) }
+func (a *rvAsm) lui(rd, imm20 uint32)          { a.emit(rvU(rvOpLUI, rd, imm20&0xFFFFF)) }
+func (a *rvAsm) mov(rd, rs uint32)             { a.addi(rd, rs, 0) }
 func (a *rvAsm) beq(rs1, rs2 uint32) int {
 	pos := len(a.w)
 	a.emit(rvB(0, rs1, rs2, 0))
@@ -417,6 +482,36 @@ func EmitRISCV64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.and(rvT1, rvT1, rvT3)
 			a.xor(rvT0, rvT0, rvT1)
 			setNullBit(i, rvT0)
+		case OpIsNull:
+			getNull(rvT0, int(n.A))
+			storeNode(i, rvT0)
+		case OpIsNotNull:
+			getNull(rvT0, int(n.A))
+			a.xori(rvT0, rvT0, 1)
+			storeNode(i, rvT0)
+		case OpMin2, OpMax2:
+			loadNode(rvT0, int(n.A))
+			loadNode(rvT1, int(n.B))
+			if n.Op == OpMin2 {
+				a.slt(rvT2, rvT1, rvT0) // 1 if B < A
+			} else {
+				a.slt(rvT2, rvT0, rvT1) // 1 if A < B
+			}
+			a.sub(rvT2, rvZero, rvT2)
+			a.xor(rvT1, rvT1, rvT0)
+			a.and(rvT1, rvT1, rvT2)
+			a.xor(rvT0, rvT0, rvT1)
+			storeNode(i, rvT0)
+			getNull(rvT0, int(n.A))
+			getNull(rvT1, int(n.B))
+			a.or(rvT0, rvT0, rvT1)
+			setNullBit(i, rvT0)
+		case OpDivConst, OpModConst:
+			loadNode(rvT3, int(n.A))
+			a.emitMagicDivMod(rvT0, rvT3, n.Imm, n.Op == OpModConst)
+			storeNode(i, rvT0)
+			getNull(rvT0, int(n.A))
+			setNullBit(i, rvT0)
 		}
 	}
 
@@ -514,6 +609,73 @@ func EmitRISCV64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 		a.ld(rvT3, rvA6, 0)
 		a.add(rvT3, rvT3, rvT0)
 		a.sd(rvA6, rvT3, 0)
+		a.ld(rvA6, rvA0, offGroupCounts)
+		a.add(rvA6, rvA6, rvT2)
+		a.ld(rvT3, rvA6, 0)
+		a.addi(rvT3, rvT3, 1)
+		a.sd(rvA6, rvT3, 0)
+		a.ld(rvT0, rvA0, offOutCount)
+		a.addi(rvT0, rvT0, 1)
+		a.sd(rvA0, rvT0, offOutCount)
+	case SinkGroupMinMaxSumCount:
+		getNull(rvT0, p.ValueNode)
+		skipVal = a.bne(rvT0, rvZero)
+		gc := int32(p.GroupCol) * 8
+		a.ld(rvA6, rvA0, offColNulls+gc)
+		noGN := a.beq(rvA6, rvZero)
+		a.srli(rvT0, rvA1, 6)
+		a.slli(rvT0, rvT0, 3)
+		a.add(rvA6, rvA6, rvT0)
+		a.ld(rvT0, rvA6, 0)
+		a.andi(rvT1, rvA1, 63)
+		a.srl(rvT0, rvT0, rvT1)
+		a.andi(rvT0, rvT0, 1)
+		skipGrpN = a.bne(rvT0, rvZero)
+		a.patchB(noGN, len(a.w))
+		a.ld(rvA6, rvA0, offCols+gc)
+		a.slli(rvT0, rvA1, 3)
+		a.add(rvA6, rvA6, rvT0)
+		a.ld(rvT1, rvA6, 0)
+		a.ld(rvT2, rvA0, offMaxGroups)
+		skipGrpR = a.bgeu(rvT1, rvT2)
+		loadNode(rvT0, p.ValueNode)
+		a.slli(rvT2, rvT1, 3) // byte offset = g * 8
+		a.ld(rvA6, rvA0, offGroupSums)
+		a.add(rvA6, rvA6, rvT2)
+		a.ld(rvT3, rvA6, 0)
+		a.add(rvT3, rvT3, rvT0)
+		a.sd(rvA6, rvT3, 0)
+		a.ld(rvA6, rvA0, offGroupCounts)
+		a.add(rvA6, rvA6, rvT2)
+		a.ld(rvT3, rvA6, 0)
+		hasGI := a.bne(rvT3, rvZero)
+		a.ld(rvA6, rvA0, offGroupMins)
+		a.add(rvA6, rvA6, rvT2)
+		a.sd(rvA6, rvT0, 0)
+		a.ld(rvA6, rvA0, offGroupMaxs)
+		a.add(rvA6, rvA6, rvT2)
+		a.sd(rvA6, rvT0, 0)
+		doneGM := a.beq(rvZero, rvZero)
+		a.patchB(hasGI, len(a.w))
+		a.ld(rvA6, rvA0, offGroupMins)
+		a.add(rvA6, rvA6, rvT2)
+		a.ld(rvT4, rvA6, 0)
+		a.slt(rvT5, rvT0, rvT4)
+		a.sub(rvT5, rvZero, rvT5)
+		a.xor(rvT6, rvT0, rvT4)
+		a.and(rvT6, rvT6, rvT5)
+		a.xor(rvT4, rvT4, rvT6)
+		a.sd(rvA6, rvT4, 0)
+		a.ld(rvA6, rvA0, offGroupMaxs)
+		a.add(rvA6, rvA6, rvT2)
+		a.ld(rvT4, rvA6, 0)
+		a.slt(rvT5, rvT4, rvT0)
+		a.sub(rvT5, rvZero, rvT5)
+		a.xor(rvT6, rvT0, rvT4)
+		a.and(rvT6, rvT6, rvT5)
+		a.xor(rvT4, rvT4, rvT6)
+		a.sd(rvA6, rvT4, 0)
+		a.patchB(doneGM, len(a.w))
 		a.ld(rvA6, rvA0, offGroupCounts)
 		a.add(rvA6, rvA6, rvT2)
 		a.ld(rvT3, rvA6, 0)

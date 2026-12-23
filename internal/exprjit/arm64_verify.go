@@ -75,13 +75,18 @@ func VerifyARM64Code(words []uint32) error {
 			if err := checkDst(pc, rd, false); err != nil {
 				return err
 			}
-			isScalarInc := w == 0x91000421    // ADD X1, X1, #1
+			isScalarInc := w == 0x91000421  // ADD X1, X1, #1
+			isNeonInc := w == 0x91000821 && // ADD X1, X1, #2
+				pc+3 < len(words) &&
+				words[pc+1] == 0x91000423 && // ADD X3, X1, #1
+				words[pc+2] == 0xEB02007F && // CMP X3, X2
+				(words[pc+3]&0xFF00001F) == (0x54000000|a64CondLT)
 			isUnrollInc := w == 0x91001021 && // ADD X1, X1, #4
 				pc+3 < len(words) &&
 				words[pc+1] == 0x91000C23 && // ADD X3, X1, #3
 				words[pc+2] == 0xEB02007F && // CMP X3, X2
 				(words[pc+3]&0xFF00001F) == (0x54000000|a64CondLT)
-			if err := checkRowWrite(pc, rd, isScalarInc || isUnrollInc); err != nil {
+			if err := checkRowWrite(pc, rd, isScalarInc || isNeonInc || isUnrollInc); err != nil {
 				return err
 			}
 
@@ -112,13 +117,14 @@ func VerifyARM64Code(words []uint32) error {
 				return err
 			}
 
-		// Pure 64-bit ALU reg-reg: SUB, AND, BIC, ORR, EOR, MUL
+		// Pure 64-bit ALU reg-reg: SUB, AND, BIC, ORR, EOR, MUL, SMULH
 		case (w&0xFFE0FC00) == 0xCB000000 ||
 			(w&0xFFE0FC00) == 0x8A000000 ||
 			(w&0xFFE0FC00) == 0x8A200000 ||
 			(w&0xFFE0FC00) == 0xAA000000 ||
 			(w&0xFFE0FC00) == 0xCA000000 ||
-			(w&0xFFE0FC00) == 0x9B007C00:
+			(w&0xFFE0FC00) == 0x9B007C00 ||
+			(w&0xFFE0FC00) == 0x9B407C00:
 			if err := checkDst(pc, rd, false); err != nil {
 				return err
 			}
@@ -149,8 +155,8 @@ func VerifyARM64Code(words []uint32) error {
 				return err
 			}
 
-		// UBFM (LSR/UBFX) and BFM (BFI 1-bit)
-		case (w&0xFFC00000) == 0xD3400000 || (w&0xFFC00000) == 0xB3400000:
+		// UBFM (LSR/UBFX), SBFM (ASR imm), and BFM (BFI 1-bit)
+		case (w&0xFFC00000) == 0xD3400000 || (w&0xFFC00000) == 0x93400000 || (w&0xFFC00000) == 0xB3400000:
 			if err := checkDst(pc, rd, false); err != nil {
 				return err
 			}
@@ -234,6 +240,50 @@ func VerifyARM64Code(words []uint32) error {
 				return fmt.Errorf("%w: pc=%d indexed STR base X%d forbidden", ErrVerifyRejected, pc, rn)
 			}
 
+		// LDR Qd, [Xn, #uimm*16] (strictly V0..V7, validated base X3..X15)
+		case (w & 0xFFC00000) == 0x3DC00000:
+			if rd > 7 {
+				return fmt.Errorf("%w: pc=%d NEON LDR writes forbidden V%d (only V0..V7 allowed)", ErrVerifyRejected, pc, rd)
+			}
+			if rn < a64TmpA || rn >= 16 {
+				return fmt.Errorf("%w: pc=%d NEON LDR base X%d forbidden", ErrVerifyRejected, pc, rn)
+			}
+
+		// NEON 2D/16B vector ALU strictly on caller-saved V0..V7:
+		//   ADD.2D (0x4EE08400), SUB.2D (0x6EE08400),
+		//   CMEQ.2D (0x6EE08C00), CMGT.2D (0x4EE03400),
+		//   AND.16B (0x4E201C00), ORR.16B (0x4EA01C00),
+		//   EOR.16B (0x6E201C00), BSL.16B (0x6E601C00).
+		case (w&0xFFE0FC00) == 0x4EE08400 ||
+			(w&0xFFE0FC00) == 0x6EE08400 ||
+			(w&0xFFE0FC00) == 0x6EE08C00 ||
+			(w&0xFFE0FC00) == 0x4EE03400 ||
+			(w&0xFFE0FC00) == 0x4E201C00 ||
+			(w&0xFFE0FC00) == 0x4EA01C00 ||
+			(w&0xFFE0FC00) == 0x6E201C00 ||
+			(w&0xFFE0FC00) == 0x6E601C00:
+			if rd > 7 || rn > 7 || rm > 7 {
+				return fmt.Errorf("%w: pc=%d NEON op touches forbidden reg V%d/V%d/V%d (only V0..V7 allowed)", ErrVerifyRejected, pc, rd, rn, rm)
+			}
+
+		// NEON DUP Vd.2D, Xn (0x4E080C00) — reject Rn>=16 (note Rn=31 is SP in DUP!)
+		case (w & 0xFFFFFC00) == 0x4E080C00:
+			if rd > 7 || rn >= 16 {
+				return fmt.Errorf("%w: pc=%d NEON DUP invalid V%d, X%d", ErrVerifyRejected, pc, rd, rn)
+			}
+
+		// NEON UMOV Xd, Vn.D[0/1] (0x4E083C00 / 0x4E183C00)
+		case (w&0xFFFFFC00) == 0x4E083C00 || (w&0xFFFFFC00) == 0x4E183C00:
+			if err := checkDst(pc, rd, false); err != nil {
+				return err
+			}
+			if err := checkRowWrite(pc, rd, false); err != nil {
+				return err
+			}
+			if rn > 7 {
+				return fmt.Errorf("%w: pc=%d NEON UMOV reads forbidden V%d (only V0..V7 allowed)", ErrVerifyRejected, pc, rn)
+			}
+
 		// B #imm26 (forward only)
 		case (w & 0xFC000000) == 0x14000000:
 			imm := int32(w<<6) >> 6
@@ -255,8 +305,9 @@ func VerifyARM64Code(words []uint32) error {
 					return fmt.Errorf("%w: pc=%d too many backward branches", ErrVerifyRejected, pc)
 				}
 				isScalarLoop := pc >= 2 && words[pc-2] == 0x91000421 && words[pc-1] == 0xEB02003F && (w&15) == a64CondLT
+				isNeonLoop := pc >= 3 && words[pc-3] == 0x91000821 && words[pc-2] == 0x91000423 && words[pc-1] == 0xEB02007F && (w&15) == a64CondLT
 				isUnrollLoop := pc >= 3 && words[pc-3] == 0x91001021 && words[pc-2] == 0x91000C23 && words[pc-1] == 0xEB02007F && (w&15) == a64CondLT
-				if !isScalarLoop && !isUnrollLoop {
+				if !isScalarLoop && !isNeonLoop && !isUnrollLoop {
 					return fmt.Errorf("%w: pc=%d unguarded backward branch", ErrVerifyRejected, pc)
 				}
 			}
