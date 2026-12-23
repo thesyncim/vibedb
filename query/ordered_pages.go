@@ -363,12 +363,115 @@ func (o *OrderedPages) trim() error {
 	if !o.p.hasLimit || len(o.desc) <= o.p.limit {
 		return nil
 	}
+	if len(o.p.order) == 1 && len(o.desc) > 32 && o.p.limit > 0 && o.p.limit <= len(o.desc)/4 {
+		top, ok, err := trimSingleIntDesc(o.desc, o.p.limit, o.p.order[0].dir.nullsFirst(), o.manager.cancel)
+		if err != nil {
+			return err
+		}
+		if ok {
+			o.desc = top
+			return nil
+		}
+	}
 	top, err := topNFuncCancelable(o.desc, o.p.limit, o.manager.cancel, o.compareFunc())
 	if err != nil {
 		return err
 	}
 	o.desc = top
 	return nil
+}
+
+// orderedDescLess reports whether a sorts strictly before b when both belong to
+// {slabKeyInt, slabKeyNull}. It uses pre-flipped order-preserving uint64 keys
+// and ascending row ordinals, matching OrderedPages.compareFunc with zero
+// closure calls and zero slab dereferences.
+func orderedDescLess(a, b orderedRowDesc, nullsFirst bool) bool {
+	ac, bc := a.keyClass(), b.keyClass()
+	if ac == slabKeyInt && bc == slabKeyInt {
+		if a.key != b.key {
+			return a.key < b.key
+		}
+		return a.ordinal < b.ordinal
+	}
+	if ac == bc {
+		return a.ordinal < b.ordinal
+	}
+	return (ac == slabKeyNull) == nullsFirst
+}
+
+func siftDownOrderedDesc(heap []orderedRowDesc, root int, nullsFirst bool) {
+	n := len(heap)
+	for {
+		left := 2*root + 1
+		if left >= n {
+			return
+		}
+		worst := left
+		if right := left + 1; right < n && orderedDescLess(heap[left], heap[right], nullsFirst) {
+			worst = right
+		}
+		if !orderedDescLess(heap[root], heap[worst], nullsFirst) {
+			return
+		}
+		heap[root], heap[worst] = heap[worst], heap[root]
+		root = worst
+	}
+}
+
+// trimSingleIntDesc performs in-place Top-K selection on o.desc when all keys
+// are int64 or NULL. Every modification is a swap so returning ok=false upon
+// encountering slabKeySlow leaves o.desc a valid permutation for fallback.
+func trimSingleIntDesc(
+	items []orderedRowDesc,
+	k int,
+	nullsFirst bool,
+	cancel *CancelFlag,
+) ([]orderedRowDesc, bool, error) {
+	n := len(items)
+	for i := range k {
+		if items[i].keyClass() == slabKeySlow {
+			return items, false, nil
+		}
+	}
+	heap := items[:k]
+	for i := k/2 - 1; i >= 0; i-- {
+		siftDownOrderedDesc(heap, i, nullsFirst)
+	}
+	cut := heap[0]
+	cutClass := cut.keyClass()
+	for i := k; i < n; i++ {
+		if cancel != nil && i&4095 == 0 {
+			if err := cancellationCheckpoint(cancel, i); err != nil {
+				return nil, true, err
+			}
+		}
+		cand := items[i]
+		cc := cand.keyClass()
+		if cc == slabKeySlow {
+			return items, false, nil
+		}
+		if cc == slabKeyInt && cutClass == slabKeyInt {
+			if cand.key > cut.key || (cand.key == cut.key && cand.ordinal >= cut.ordinal) {
+				continue
+			}
+		} else if !orderedDescLess(cand, cut, nullsFirst) {
+			continue
+		}
+		heap[0], items[i] = items[i], heap[0]
+		siftDownOrderedDesc(heap, 0, nullsFirst)
+		cut = heap[0]
+		cutClass = cut.keyClass()
+	}
+	for end := k - 1; end > 0; end-- {
+		heap[0], heap[end] = heap[end], heap[0]
+		siftDownOrderedDesc(heap[:end], 0, nullsFirst)
+	}
+	if cancel != nil {
+		if err := cancellationError(cancel); err != nil {
+			return nil, true, err
+		}
+	}
+	return heap, true, nil
 }
 
 // materializeRange decodes o.desc[start:end] into o.rows and o.buf, borrowing
