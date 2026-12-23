@@ -84,6 +84,9 @@ type Node struct {
 	// stamps is the leader-side commit-clock projection that lets an entry
 	// carry a compact delta instead of an absolute stamp.
 	stamps entryStampProjection
+	// proposeBuf frames small leader proposals without allocating a throwaway
+	// slice before raftcore copies the bytes into its log entry.
+	proposeBuf [MaxEntryStampBytes + 64]byte
 }
 
 type snapshotBaseProbe struct {
@@ -355,8 +358,8 @@ func newNode(
 		published:            pub,
 		issuedReads:          make(map[readContextKey]readIssue),
 		cancelledReads:       make(map[readContextKey]cancelledRead),
-		commitIndex:          raw.BasicStatus().GetCommit(),
-		observedTerm:         raw.BasicStatus().GetTerm(),
+		commitIndex:          raw.CommitIndex(),
+		observedTerm:         raw.Term(),
 		pendingDurableLast: func() uint64 {
 			if last > pub.Applied {
 				return last
@@ -479,7 +482,7 @@ func (n *Node) observeCurrentTerm() {
 	if n == nil || n.raw == nil {
 		return
 	}
-	term := n.raw.BasicStatus().GetTerm()
+	term := n.raw.Term()
 	if term != n.observedTerm {
 		n.observedTerm = term
 		n.currentTermCommit = false
@@ -501,7 +504,7 @@ func (n *Node) CurrentTermCommittedReadOnly() bool {
 	if n == nil || n.raw == nil {
 		return false
 	}
-	return n.raw.BasicStatus().GetTerm() == n.observedTerm && n.currentTermCommit
+	return n.raw.Term() == n.observedTerm && n.currentTermCommit
 }
 
 // PendingConfiguration reports whether a configuration proposal has entered
@@ -583,7 +586,7 @@ func (n *Node) CommitMetrics() CommitMetrics {
 }
 
 func (n *Node) observeCommitAdvancement() {
-	commit := n.raw.BasicStatus().GetCommit()
+	commit := n.raw.CommitIndex()
 	if commit <= n.commitIndex {
 		return
 	}
@@ -597,7 +600,7 @@ func (n *Node) observeCommitAdvancement() {
 func (n *Node) Progress(memberID uint64) (MemberProgress, bool) {
 	// RawNode.WithProgress visits the tracker even on followers. Those entries
 	// are not replication evidence and must never be published as a leader cut.
-	if n == nil || n.raw.BasicStatus().RaftState != raft.StateLeader ||
+	if n == nil || n.raw.RaftState() != raft.StateLeader ||
 		memberID == raft.None || raft.IsLocalMsgTarget(memberID) {
 		return MemberProgress{}, false
 	}
@@ -1250,10 +1253,10 @@ func (n *Node) AdvanceReady() error {
 	}
 	n.raw.Advance(n.ready)
 	if len(n.snapshotBaseProbes) != 0 {
-		status := n.raw.BasicStatus()
-		if status.RaftState == raft.StateLeader {
+		term, state := n.raw.TermAndState()
+		if state == raft.StateLeader {
 			for _, probe := range n.snapshotBaseProbes {
-				if status.GetTerm() == probe.term {
+				if term == probe.term {
 					// No snapshot was transferred. Clear its pause without asserting
 					// that the peer installed anything; its append response is the sole proof.
 					n.raw.ReportSnapshot(probe.to, raft.SnapshotFailure)
@@ -1402,8 +1405,8 @@ func (n *Node) validateTimeoutNow(message *pb.Message) error {
 		len(message.Responses) != 0 {
 		return errors.New("raftmodel: malformed leader-transfer message")
 	}
-	status := n.raw.BasicStatus()
-	if status.GetTerm() == 0 || message.GetTerm() != status.GetTerm() || status.Lead != message.GetFrom() {
+	status := n.raw.ScalarStatus()
+	if status.Term == 0 || message.GetTerm() != status.Term || status.Lead != message.GetFrom() {
 		return errors.New("raftmodel: leader-transfer message is not from the current-term leader")
 	}
 	fromVoter := false
@@ -1461,7 +1464,7 @@ func (n *Node) ValidateLeaderTransferTarget(transferee uint64) error {
 		raft.IsLocalMsgTarget(transferee) {
 		return ErrInvalidTransferee
 	}
-	status := n.raw.BasicStatus()
+	status := n.raw.ScalarStatus()
 	if status.RaftState != raft.StateLeader {
 		return ErrNotLeader
 	}
@@ -1518,7 +1521,7 @@ func (n *Node) AbortLeaderTransfer() (bool, error) {
 	if n == nil || n.raw == nil {
 		return false, ErrNotLeader
 	}
-	status := n.raw.BasicStatus()
+	status := n.raw.ScalarStatus()
 	if status.RaftState != raft.StateLeader || status.LeadTransferee == raft.None {
 		return false, nil
 	}
@@ -1528,7 +1531,7 @@ func (n *Node) AbortLeaderTransfer() (bool, error) {
 	n.raw.TransferLeader(n.id)
 	n.observeCommitAdvancement()
 	n.recordProtocolInput(1, 0)
-	if n.raw.BasicStatus().LeadTransferee != raft.None {
+	if n.raw.ScalarStatus().LeadTransferee != raft.None {
 		return false, ErrLeaderTransferPending
 	}
 	return true, nil
@@ -1549,7 +1552,12 @@ func (n *Node) Propose(data []byte) error {
 	if len(data) != 0 {
 		var encoded EntryStamp
 		stamp, encoded = n.stampNext()
-		framed = AppendEntryData(make([]byte, 0, EntryStampSize(encoded)+len(data)), encoded, data)
+		need := EntryStampSize(encoded) + len(data)
+		if n.raw.RaftState() == raft.StateLeader && need <= len(n.proposeBuf) {
+			framed = AppendEntryData(n.proposeBuf[:0], encoded, data)
+		} else {
+			framed = AppendEntryData(make([]byte, 0, need), encoded, data)
+		}
 	} else {
 		// An unstamped append still counts toward the projection of the
 		// current term, so the term must be observed first.
@@ -1640,7 +1648,7 @@ func (n *Node) ProposeConfChange(change pb.ConfChangeI) error {
 	if err != nil {
 		return fmt.Errorf("raftmodel: read last index before configuration proposal: %w", err)
 	}
-	if lastIndex != n.published.Applied || n.raw.BasicStatus().Applied != n.published.Applied {
+	if lastIndex != n.published.Applied || n.raw.ScalarStatus().Applied != n.published.Applied {
 		return ErrConfChangePending
 	}
 	if _, err := n.preflightConfChange(change, n.published.Applied); err != nil {

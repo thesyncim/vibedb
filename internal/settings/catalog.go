@@ -224,6 +224,19 @@ func (c *Catalog) Normalize() {
 	c.normalizeRows()
 }
 
+func isLowerSettingName(name string) bool {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= 0x80 {
+			return name == strings.ToLower(name)
+		}
+		if c >= 'A' && c <= 'Z' {
+			return false
+		}
+	}
+	return true
+}
+
 // Validate checks that every entry names a known or custom setting with a
 // valid canonical value and that no row or name repeats.
 func (c Catalog) Validate() error {
@@ -241,7 +254,7 @@ func (c Catalog) Validate() error {
 				}
 				continue
 			}
-			if !IsCustomName(e.Name) || e.Name != strings.ToLower(e.Name) {
+			if !IsCustomName(e.Name) || !isLowerSettingName(e.Name) {
 				return fmt.Errorf("settings: %s entry %q is not a known or custom setting", where, e.Name)
 			}
 		}

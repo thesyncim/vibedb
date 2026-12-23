@@ -7,6 +7,7 @@ import (
 
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/keyhash"
 )
 
 func durableGroupedCorpus(tb testing.TB, n int) *durable.Snapshot {
@@ -158,6 +159,80 @@ func BenchmarkFileGroupedInteger(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
+		})
+	}
+}
+
+func BenchmarkFileGroupIndexProbeAndReset(b *testing.B) {
+	for _, n := range []int{64, 4096, 65536, 200000} {
+		groups := make([]fileGroup, n)
+		keyBytes := make([][]byte, n)
+		hashes := make([]uint32, n)
+		missKeys := make([][]byte, n)
+		missHashes := make([]uint32, n)
+		for i := range n {
+			k := fmt.Sprintf("tenant-%07d-group", i)
+			groups[i] = fileGroup{key: k}
+			keyBytes[i] = []byte(k)
+			hashes[i] = keyhash.Bytes(keyBytes[i])
+			mk := fmt.Sprintf("missing-%07d-item", i)
+			missKeys[i] = []byte(mk)
+			missHashes[i] = keyhash.Bytes(missKeys[i])
+		}
+		var idx fileGroupIndex
+		for i := range n {
+			idx.insertHash(hashes[i], i)
+		}
+		bytesPerGroup := float64(idx.retainedBytes()) / float64(n)
+
+		b.Run(fmt.Sprintf("n=%d/lookup_hit", n), func(b *testing.B) {
+			b.ReportAllocs()
+			var sink int
+			b.ResetTimer()
+			for b.Loop() {
+				for i := range n {
+					id, _, ok := idx.lookupBytesSlot(keyBytes[i], hashes[i], groups)
+					if !ok {
+						b.Fatal("unexpected miss")
+					}
+					sink += id
+				}
+			}
+			_ = sink
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/(float64(b.N)*float64(n)), "ns/key")
+			b.ReportMetric(bytesPerGroup, "B/group")
+		})
+
+		b.Run(fmt.Sprintf("n=%d/lookup_miss", n), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				for i := range n {
+					_, _, ok := idx.lookupBytesSlot(missKeys[i], missHashes[i], groups)
+					if ok {
+						b.Fatal("unexpected hit")
+					}
+				}
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/(float64(b.N)*float64(n)), "ns/key")
+			b.ReportMetric(bytesPerGroup, "B/group")
+		})
+
+		b.Run(fmt.Sprintf("n=%d/reset_insert", n), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				idx.reset()
+				for i := range n {
+					_, pos, ok := idx.lookupBytesSlot(keyBytes[i], hashes[i], groups)
+					if ok {
+						b.Fatal("unexpected hit")
+					}
+					idx.insertAt(pos, hashes[i], i)
+				}
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/(float64(b.N)*float64(n)), "ns/key")
+			b.ReportMetric(bytesPerGroup, "B/group")
 		})
 	}
 }

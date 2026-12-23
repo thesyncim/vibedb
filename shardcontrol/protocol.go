@@ -8,9 +8,21 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"slices"
+	"sync"
 
 	vibejson "github.com/thesyncim/vibejson"
 )
+
+var canonicalScratchPool = sync.Pool{New: func() any {
+	b := make([]byte, 0, 1024)
+	return &b
+}}
+
+var frameScratchPool = sync.Pool{New: func() any {
+	b := make([]byte, 0, 1024)
+	return &b
+}}
 
 var ErrWire = errors.New("shardcontrol: invalid control frame")
 
@@ -140,8 +152,20 @@ func canonicalPayload(payload []byte, allowEmpty bool) bool {
 	if len(payload) > MaxPayloadBytes || !vibejson.Valid(payload) {
 		return false
 	}
-	canonical, err := vibejson.AppendCanonicalize(nil, payload)
-	return err == nil && bytes.Equal(canonical, payload)
+	if len(payload) <= 512 {
+		var stack [512]byte
+		canonical, err := vibejson.AppendCanonicalize(stack[:0], payload)
+		return err == nil && bytes.Equal(canonical, payload)
+	}
+	bufPtr := canonicalScratchPool.Get().(*[]byte)
+	buf := (*bufPtr)[:0]
+	canonical, err := vibejson.AppendCanonicalize(buf, payload)
+	ok := err == nil && bytes.Equal(canonical, payload)
+	if cap(canonical) <= 64<<10 {
+		*bufPtr = canonical[:0]
+		canonicalScratchPool.Put(bufPtr)
+	}
+	return ok
 }
 
 func validRequest(request *Request) bool {
@@ -167,11 +191,12 @@ func AppendRequest(dst []byte, request *Request) ([]byte, error) {
 		return dst, ErrWire
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, frameHeaderBytes+requestFixedBodyBytes+len(request.Payload))...)
+	need := frameHeaderBytes + requestFixedBodyBytes + len(request.Payload)
+	dst = slices.Grow(dst, need)[:start+need]
 	copy(dst[start:start+8], requestMagic[:])
 	binary.LittleEndian.PutUint32(dst[start+8:start+frameHeaderBytes], uint32(requestFixedBodyBytes+len(request.Payload)))
 	body := dst[start+frameHeaderBytes:]
-	body[0], body[1], body[2] = wireFormat, byte(request.Action), request.Child
+	body[0], body[1], body[2], body[3] = wireFormat, byte(request.Action), request.Child, 0
 	copy(body[4:36], request.Operation[:])
 	copy(body[36:68], request.Step[:])
 	copy(body[68:100], request.PlanDigest[:])
@@ -206,11 +231,12 @@ func AppendResponse(dst []byte, response *Response) ([]byte, error) {
 		return dst, ErrWire
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, frameHeaderBytes+responseFixedBodyBytes+len(response.Payload))...)
+	need := frameHeaderBytes + responseFixedBodyBytes + len(response.Payload)
+	dst = slices.Grow(dst, need)[:start+need]
 	copy(dst[start:start+8], responseMagic[:])
 	binary.LittleEndian.PutUint32(dst[start+8:start+frameHeaderBytes], uint32(responseFixedBodyBytes+len(response.Payload)))
 	body := dst[start+frameHeaderBytes:]
-	body[0], body[1] = wireFormat, byte(response.Code)
+	body[0], body[1], body[2], body[3] = wireFormat, byte(response.Code), 0, 0
 	copy(body[4:36], response.Operation[:])
 	copy(body[36:68], response.Step[:])
 	copy(body[68:100], response.ResultDigest[:])
@@ -240,11 +266,16 @@ func OpenResponse(frame []byte) (Response, error) {
 }
 
 func WriteRequest(writer io.Writer, request *Request) error {
-	frame, err := AppendRequest(nil, request)
-	if err != nil {
-		return err
+	bufPtr := frameScratchPool.Get().(*[]byte)
+	frame, err := AppendRequest((*bufPtr)[:0], request)
+	if err == nil {
+		err = writeFull(writer, frame)
 	}
-	return writeFull(writer, frame)
+	if cap(frame) <= 64<<10 {
+		*bufPtr = frame[:0]
+		frameScratchPool.Put(bufPtr)
+	}
+	return err
 }
 
 func ReadRequest(reader io.Reader) (Request, error) {
@@ -256,11 +287,16 @@ func ReadRequest(reader io.Reader) (Request, error) {
 }
 
 func WriteResponse(writer io.Writer, response *Response) error {
-	frame, err := AppendResponse(nil, response)
-	if err != nil {
-		return err
+	bufPtr := frameScratchPool.Get().(*[]byte)
+	frame, err := AppendResponse((*bufPtr)[:0], response)
+	if err == nil {
+		err = writeFull(writer, frame)
 	}
-	return writeFull(writer, frame)
+	if cap(frame) <= 64<<10 {
+		*bufPtr = frame[:0]
+		frameScratchPool.Put(bufPtr)
+	}
+	return err
 }
 
 func ReadResponse(reader io.Reader) (Response, error) {

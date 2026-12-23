@@ -1,6 +1,9 @@
 package ext
 
-import "unicode/utf8"
+import (
+	"encoding/binary"
+	"unicode/utf8"
+)
 
 // latinUnaccentTable maps Unicode code points U+00C0..U+017F (Latin-1
 // Supplement letters + Latin Extended-A) to 1 or 2 ASCII replacement bytes.
@@ -49,14 +52,28 @@ var latinUnaccentTable = [0x0180 - 0x00C0][2]byte{
 
 // AppendUnaccent removes accents and folds European/Portuguese Latin
 // diacritics and ligatures from src directly into dst with 0 B/op, 0 allocs/op.
-// Pure ASCII input takes a single bulk-copy fast path.
+// Pure ASCII input takes a single SWAR-accelerated bulk-copy fast path.
 func AppendUnaccent(dst, src []byte) []byte {
-	// Fast path: scan for first non-ASCII byte.
+	// Fast path: SWAR 8-byte scan for first non-ASCII byte.
 	firstNonASCII := -1
-	for i := 0; i < len(src); i++ {
-		if src[i] >= utf8.RuneSelf {
-			firstNonASCII = i
+	i := 0
+	for ; i+8 <= len(src); i += 8 {
+		if binary.LittleEndian.Uint64(src[i:i+8])&0x8080808080808080 != 0 {
+			for j := i; j < i+8; j++ {
+				if src[j] >= utf8.RuneSelf {
+					firstNonASCII = j
+					break
+				}
+			}
 			break
+		}
+	}
+	if firstNonASCII < 0 {
+		for ; i < len(src); i++ {
+			if src[i] >= utf8.RuneSelf {
+				firstNonASCII = i
+				break
+			}
 		}
 	}
 	if firstNonASCII < 0 {
@@ -64,7 +81,7 @@ func AppendUnaccent(dst, src []byte) []byte {
 	}
 	dst = append(dst, src[:firstNonASCII]...)
 
-	i := firstNonASCII
+	i = firstNonASCII
 	n := len(src)
 	for i < n {
 		if src[i] < utf8.RuneSelf {

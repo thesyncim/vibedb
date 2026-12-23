@@ -651,18 +651,18 @@ func TestGroupedCorrelatedMarkRetainedArenaRebasesEveryView(t *testing.T) {
 	check := func(t *testing.T, binding *markBinding) {
 		t.Helper()
 		for i := range binding.keys {
-			if !markScalarPointsIntoArena(binding.keys[i], binding.text) {
-				t.Fatalf("key %d views an abandoned arena generation", i)
+			if !markCellInArena(binding.keys[i], binding.text) {
+				t.Fatalf("key %d addresses outside the retained arena", i)
 			}
 		}
 		for i := range binding.values {
-			if !markScalarPointsIntoArena(binding.values[i].value, binding.text) {
-				t.Fatalf("value %d views an abandoned arena generation", i)
+			if !markCellInArena(binding.values[i].value, binding.text) {
+				t.Fatalf("value %d addresses outside the retained arena", i)
 			}
 		}
 		for i := range binding.groups {
-			if !markScalarPointsIntoArena(binding.groups[i].first, binding.text) {
-				t.Fatalf("scalar group %d views an abandoned arena generation", i)
+			if !markCellInArena(binding.groups[i].first, binding.text) {
+				t.Fatalf("scalar group %d addresses outside the retained arena", i)
 			}
 		}
 	}
@@ -689,25 +689,11 @@ func TestGroupedCorrelatedMarkRetainedArenaRebasesEveryView(t *testing.T) {
 	}
 }
 
-func markScalarPointsIntoArena(value scalar, arena []byte) bool {
-	n := markScalarPayloadBytes(value)
-	if n == 0 {
+func markCellInArena(cell markCell, arena []byte) bool {
+	if cell.size == 0 {
 		return true
 	}
-	base := uintptr(unsafe.Pointer(unsafe.SliceData(arena)))
-	end := base + uintptr(len(arena))
-	var address uintptr
-	switch value.kind {
-	case kindNumber:
-		address = uintptr(unsafe.Pointer(unsafe.SliceData(value.num)))
-	case kindString:
-		address = uintptr(unsafe.Pointer(unsafe.StringData(value.sval)))
-	case kindContainer:
-		address = uintptr(unsafe.Pointer(unsafe.SliceData(value.raw)))
-	default:
-		return true
-	}
-	return address >= base && address+uintptr(n) <= end
+	return uint64(cell.off)+uint64(cell.size) <= uint64(len(arena))
 }
 
 func TestGroupedCorrelatedMarkRandomizedDifferential(t *testing.T) {

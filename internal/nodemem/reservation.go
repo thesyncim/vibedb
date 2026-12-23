@@ -39,8 +39,9 @@ type Reservation struct {
 	shed     atomic.Bool
 	regState atomic.Uint32
 
-	// shard is assigned lazily on first registration and reused across
-	// statements on the same Reservation, eliminating global counter contention.
+	// shard is assigned lazily from a P-local pool on first Begin and reused
+	// across statements on the same Reservation, eliminating global counter
+	// contention and cross-stripe skew on Raise/Release.
 	shard         uint8
 	shardAssigned bool
 
@@ -57,6 +58,10 @@ type Reservation struct {
 func (r *Reservation) Begin(l *Ledger) {
 	if r.ledger.Load() != nil {
 		r.Release()
+	}
+	if !r.shardAssigned {
+		r.shard = pickShard()
+		r.shardAssigned = true
 	}
 	r.epoch++
 	if r.epoch == 0 {
@@ -123,11 +128,11 @@ func (r *Reservation) Raise(mark *atomic.Int64, used int64) error {
 		}
 		target := roundUpQuantum(used)
 		delta := target - m
-		if !l.Query.tryCharge(delta) {
+		if !l.Query.tryChargeStripe(delta, r.shard&creditShardMask, true) {
 			return &QueryShareError{Requested: delta, Used: l.Query.Used(), Limit: l.Query.limit}
 		}
 		if !mark.CompareAndSwap(m, target) {
-			l.Query.release(delta)
+			l.Query.releaseStripe(delta, r.shard&creditShardMask)
 			continue
 		}
 		r.charged(l, delta)
@@ -151,7 +156,7 @@ func (r *Reservation) RaiseOwned(mark *int64, used int64) error {
 	}
 	target := roundUpQuantum(used)
 	delta := target - *mark
-	if !l.Query.tryCharge(delta) {
+	if !l.Query.tryChargeStripe(delta, r.shard&creditShardMask, true) {
 		return &QueryShareError{Requested: delta, Used: l.Query.Used(), Limit: l.Query.limit}
 	}
 	*mark = target
@@ -165,7 +170,7 @@ func (r *Reservation) charged(l *Ledger, delta int64) {
 		// Release raced concurrently with this Raise: return any residual
 		// charge immediately so the query share can never leak.
 		if leaked := r.bytes.Swap(0); leaked > 0 {
-			l.Query.release(leaked)
+			l.Query.releaseStripe(leaked, r.shard&creditShardMask)
 		}
 		return
 	}
@@ -193,5 +198,5 @@ func (r *Reservation) Release() {
 	if prev == regStateRegistered {
 		l.unregister(r)
 	}
-	l.Query.release(charged)
+	l.Query.releaseStripe(charged, r.shard&creditShardMask)
 }

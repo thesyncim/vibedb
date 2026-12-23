@@ -169,7 +169,8 @@ func AppendControlRequest(dst []byte, command Command, request Request, authoriz
 		return dst, ErrInvalid
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, ControlRequestBytes)...)
+	var buf [ControlRequestBytes]byte
+	dst = append(dst, buf[:]...)
 	raw := dst[start:]
 	copy(raw[:8], requestMagic[:])
 	raw[8] = byte(command)

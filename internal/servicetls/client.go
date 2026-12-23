@@ -43,21 +43,26 @@ func (connection *clientConnection) Close() error {
 	return err
 }
 
+type clientSnap struct {
+	tls        *rafttransport.PeerTLS
+	endpoints  map[string]rafttransport.NodeID
+	generation uint64
+	closed     bool
+}
+
 // Client is a bounded, rotation-safe authenticated dial capability. Returned
 // streams retain a connection slot until Close, so an outer protocol pool may
 // reuse them without weakening the global bound.
 type Client struct {
-	mu          sync.Mutex
-	tls         *rafttransport.PeerTLS
 	class       rafttransport.TrafficClass
-	endpoints   map[string]rafttransport.NodeID
 	dial        RawDial
 	deadline    rafttransport.DeadlineFunc
-	generation  uint64
-	closed      bool
-	active      map[*clientConnection]struct{}
 	connections chan struct{}
 	handshakes  chan struct{}
+	snap        atomic.Pointer[clientSnap]
+
+	mu     sync.Mutex
+	active map[*clientConnection]struct{}
 
 	authenticated atomic.Uint64
 	rejected      atomic.Uint64
@@ -99,10 +104,20 @@ func NewClient(options ClientOptions) (*Client, error) {
 	if _, err = options.TLS.ClientConfig(options.Endpoints[0].Node, options.Class); err != nil {
 		return nil, errors.Join(ErrInvalidProfile, err)
 	}
-	return &Client{tls: options.TLS, class: options.Class, endpoints: endpoints,
-		dial: options.Dial, deadline: options.HandshakeDeadline, generation: 1,
-		active: make(map[*clientConnection]struct{}), connections: make(chan struct{}, options.MaxConnections),
-		handshakes: make(chan struct{}, options.MaxHandshakes)}, nil
+	client := &Client{
+		class:       options.Class,
+		dial:        options.Dial,
+		deadline:    options.HandshakeDeadline,
+		active:      make(map[*clientConnection]struct{}),
+		connections: make(chan struct{}, options.MaxConnections),
+		handshakes:  make(chan struct{}, options.MaxHandshakes),
+	}
+	client.snap.Store(&clientSnap{
+		tls:        options.TLS,
+		endpoints:  endpoints,
+		generation: 1,
+	})
+	return client, nil
 }
 
 func (client *Client) release(connection *clientConnection) {
@@ -121,14 +136,12 @@ func (client *Client) Dial(ctx context.Context, address string) (net.Conn, error
 	if client == nil || ctx == nil {
 		return nil, ErrInvalidProfile
 	}
-	client.mu.Lock()
-	expected, found := client.endpoints[address]
-	if client.closed || !found {
-		client.mu.Unlock()
+	s := client.snap.Load()
+	expected, found := s.endpoints[address]
+	if s.closed || !found {
 		return nil, ErrUnauthorized
 	}
-	profile, generation := client.tls, client.generation
-	client.mu.Unlock()
+	profile, generation := s.tls, s.generation
 	select {
 	case client.connections <- struct{}{}:
 	default:
@@ -162,7 +175,8 @@ func (client *Client) Dial(ctx context.Context, address string) (net.Conn, error
 	}
 	tracked := &clientConnection{PeerConnection: connection, owner: client}
 	client.mu.Lock()
-	if client.closed || client.generation != generation || client.endpoints[address] != expected {
+	cur := client.snap.Load()
+	if cur.closed || cur.generation != generation || cur.endpoints[address] != expected {
 		client.mu.Unlock()
 		_ = connection.Close()
 		return nil, ErrUnauthorized
@@ -185,12 +199,16 @@ func (client *Client) Rotate(profile *rafttransport.PeerTLS, endpoints []Endpoin
 		return errors.Join(ErrInvalidProfile, err)
 	}
 	client.mu.Lock()
-	if client.closed || profile.LocalIdentity() != client.tls.LocalIdentity() {
+	cur := client.snap.Load()
+	if cur.closed || profile.LocalIdentity() != cur.tls.LocalIdentity() {
 		client.mu.Unlock()
 		return ErrInvalidProfile
 	}
-	client.tls, client.endpoints = profile, next
-	client.generation++
+	client.snap.Store(&clientSnap{
+		tls:        profile,
+		endpoints:  next,
+		generation: cur.generation + 1,
+	})
 	retired := make([]*clientConnection, 0, len(client.active))
 	for connection := range client.active {
 		retired = append(retired, connection)
@@ -207,12 +225,17 @@ func (client *Client) Close() error {
 		return ErrInvalidProfile
 	}
 	client.mu.Lock()
-	if client.closed {
+	cur := client.snap.Load()
+	if cur.closed {
 		client.mu.Unlock()
 		return nil
 	}
-	client.closed = true
-	client.generation++
+	client.snap.Store(&clientSnap{
+		tls:        cur.tls,
+		endpoints:  cur.endpoints,
+		generation: cur.generation + 1,
+		closed:     true,
+	})
 	retired := make([]*clientConnection, 0, len(client.active))
 	for connection := range client.active {
 		retired = append(retired, connection)
@@ -228,8 +251,9 @@ func (client *Client) Stats() ClientStats {
 	if client == nil {
 		return ClientStats{}
 	}
+	generation := client.snap.Load().generation
 	client.mu.Lock()
-	generation, active := client.generation, len(client.active)
+	active := len(client.active)
 	client.mu.Unlock()
 	return ClientStats{Authenticated: client.authenticated.Load(), Rejected: client.rejected.Load(),
 		Generation: generation, Active: active}

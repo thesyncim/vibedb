@@ -7,6 +7,7 @@ import (
 
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/keyhash"
 )
 
 // DocumentTemplate interns one exactly verified structural tape for a
@@ -21,7 +22,8 @@ type DocumentTemplate struct {
 }
 
 const (
-	storeDocumentTemplateNone = ^uint32(0)
+	storeDocumentTemplateNone  = ^uint32(0)
+	storeDocumentCandidateNone = ^uint16(0)
 	// Template discovery is deliberately bounded. A hostile stream of unique
 	// layouts must not turn bulk construction into one map/object per row.
 	storeDocumentTemplateLimit = 4096
@@ -53,9 +55,11 @@ func (l storeOwnedRowLayout) template() (uint32, bool) {
 
 type storeDocumentTemplateCandidate struct {
 	index    vibejson.Index
+	hash     uint64
+	saving   uint64
 	firstRow int
 	template uint32
-	saving   uint64
+	next     uint16
 }
 
 func storeDocumentTemplateEligible(index vibejson.Index) bool {
@@ -81,10 +85,8 @@ func storeDocumentTemplateHash(index vibejson.Index) uint64 {
 		if e.Flags()&document.TapeFlagKey == 0 {
 			continue
 		}
-		for _, b := range index.Src[e.Start:e.End] {
-			h ^= uint64(b)
-			h *= 0x100000001b3
-		}
+		h ^= uint64(keyhash.Bytes(index.Src[e.Start:e.End])) * 0x9e3779b97f4a7c15
+		h = h<<31 | h>>(64-31)
 	}
 	h ^= h >> 30
 	h *= 0xbf58476d1ce4e5b9
@@ -137,12 +139,15 @@ func newStoreDocumentTemplate(index vibejson.Index) *DocumentTemplate {
 // intervening rows; the asserted saving is an exact multiple of eight.
 func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]*DocumentTemplate, []storeOwnedRowLayout, int, error) {
 	layouts := make([]storeOwnedRowLayout, count)
-	buckets := make(map[uint64][]uint16)
+	// Pointer-free open-addressed bucket heads (candidateID + 1; 0 = empty),
+	// chained through candidate.next. Replaces map[uint64][]uint16 and avoids
+	// per-bucket slice heap allocations.
+	buckets := make([]uint16, 128)
 	candidates := make([]storeDocumentTemplateCandidate, 0, 64)
 	templates := make([]*DocumentTemplate, 0, 16)
 	var recent [4]uint16
 	for i := range recent {
-		recent[i] = ^uint16(0)
+		recent[i] = storeDocumentCandidateNone
 	}
 	recentNext := 0
 	row := 0
@@ -166,6 +171,7 @@ func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]*Documen
 				row++
 				continue
 			}
+			rowTplKind, rowTplWidth, rowTplSpans := uint8(0), uint64(0), 0
 			matched := false
 			admit := func(candidateID uint16) bool {
 				candidate := &candidates[candidateID]
@@ -179,24 +185,31 @@ func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]*Documen
 					kind, _ := storeDocumentTemplateStorage(candidate.index)
 					layouts[candidate.firstRow] = storeMakeOwnedRowLayout(kind, candidate.template, true)
 				}
-				kind, _ := storeDocumentTemplateStorage(index)
-				layouts[row] = storeMakeOwnedRowLayout(kind, candidate.template, true)
+				rowTplKind, rowTplWidth, rowTplSpans = storeDocumentTemplateMetrics(index)
+				layouts[row] = storeMakeOwnedRowLayout(rowTplKind, candidate.template, true)
 				matched = true
 				recent[recentNext] = candidateID
 				recentNext = (recentNext + 1) & (len(recent) - 1)
 				return true
 			}
 			for _, candidateID := range recent {
-				if candidateID != ^uint16(0) && admit(candidateID) {
+				if candidateID != storeDocumentCandidateNone && admit(candidateID) {
 					break
 				}
 			}
 			if !matched {
 				hash := storeDocumentTemplateHash(index)
-				for _, candidateID := range buckets[hash] {
-					if admit(candidateID) {
+				slot := int(hash & uint64(len(buckets)-1))
+				for head := buckets[slot]; head != 0; {
+					candidateID := head - 1
+					if candidates[candidateID].hash == hash && admit(candidateID) {
 						break
 					}
+					head = candidates[candidateID].next
+					if head == storeDocumentCandidateNone {
+						break
+					}
+					head++
 				}
 				if !matched && len(candidates) < storeDocumentTemplateLimit {
 					classicEnd, ok := storeOwnedDocumentEnd(total, index, ref, narrowKind, narrowWidth, false)
@@ -204,17 +217,37 @@ func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]*Documen
 						valid = false
 						return false
 					}
-					templateEnd, ok := storeOwnedDocumentEnd(total, index, ref, narrowKind, narrowWidth, true)
+					rowTplKind, rowTplWidth, rowTplSpans = storeDocumentTemplateMetrics(index)
+					templateEnd, ok := storeOwnedTemplateDocumentEnd(total, index, rowTplKind, rowTplWidth, rowTplSpans)
 					if !ok || templateEnd > classicEnd || (classicEnd-templateEnd)&7 != 0 {
 						valid = false
 						return false
 					}
+					if len(candidates)*2 >= len(buckets) {
+						newBuckets := make([]uint16, len(buckets)*2)
+						mask := uint64(len(newBuckets) - 1)
+						for ci := range candidates {
+							ns := int(candidates[ci].hash & mask)
+							if prev := newBuckets[ns]; prev != 0 {
+								candidates[ci].next = prev - 1
+							} else {
+								candidates[ci].next = storeDocumentCandidateNone
+							}
+							newBuckets[ns] = uint16(ci) + 1
+						}
+						buckets = newBuckets
+						slot = int(hash & mask)
+					}
 					candidateID := uint16(len(candidates))
+					next := storeDocumentCandidateNone
+					if prev := buckets[slot]; prev != 0 {
+						next = prev - 1
+					}
 					candidates = append(candidates, storeDocumentTemplateCandidate{
-						index: index, firstRow: row, template: storeDocumentTemplateNone,
-						saving: classicEnd - templateEnd,
+						index: index, hash: hash, firstRow: row, template: storeDocumentTemplateNone,
+						saving: classicEnd - templateEnd, next: next,
 					})
-					buckets[hash] = append(buckets[hash], candidateID)
+					buckets[slot] = candidateID + 1
 					recent[recentNext] = candidateID
 					recentNext = (recentNext + 1) & (len(recent) - 1)
 					total = classicEnd
@@ -222,7 +255,7 @@ func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]*Documen
 			}
 			if matched {
 				var ok bool
-				total, ok = storeOwnedDocumentEnd(total, index, ref, narrowKind, narrowWidth, true)
+				total, ok = storeOwnedTemplateDocumentEnd(total, index, rowTplKind, rowTplWidth, rowTplSpans)
 				if !ok {
 					valid = false
 					return false
@@ -248,6 +281,22 @@ func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]*Documen
 		return nil, nil, 0, ErrCheckpointTooLarge
 	}
 	return templates, layouts, int(total), nil
+}
+
+func storeOwnedTemplateDocumentEnd(start uint64, index vibejson.Index, kind uint8, width uint64, count int) (uint64, bool) {
+	if uint64(len(index.Src)) > uint64(math.MaxInt)-start {
+		return 0, false
+	}
+	end := (start + uint64(len(index.Src)) + 1) &^ 1
+	if width != 0 && uint64(count) > uint64(math.MaxInt)/width {
+		return 0, false
+	}
+	nbytes := uint64(count) * width
+	if end > uint64(math.MaxInt) || nbytes > uint64(math.MaxInt)-end {
+		return 0, false
+	}
+	end = persistAlign8(end + nbytes)
+	return end, end <= uint64(math.MaxInt)
 }
 
 func storeOwnedDocumentEnd(start uint64, index vibejson.Index, ref ShapeTapeRef, narrowKind uint8, narrowWidth uint64, template bool) (uint64, bool) {
@@ -322,6 +371,30 @@ func storeOwnedNarrowStorageWidth(kind uint8) uint64 {
 // row. The root span lives in the row descriptor, so only non-key descendants
 // participate. The choice is per row; one template may serve mixed document
 // sizes without widening its small rows.
+// storeDocumentTemplateMetrics selects the narrowest span encoding and counts
+// non-key descendant spans in a single pass over index.Entries.
+func storeDocumentTemplateMetrics(index vibejson.Index) (uint8, uint64, int) {
+	shortSrc := len(index.Src) <= int(^uint8(0))
+	wideSpan := false
+	count := 0
+	for i := 1; i < len(index.Entries); i++ {
+		entry := &index.Entries[i]
+		if entry.Flags()&document.TapeFlagKey == 0 {
+			count++
+			if !shortSrc && !wideSpan && entry.End-entry.Start > uint32(^uint8(0)) {
+				wideSpan = true
+			}
+		}
+	}
+	if shortSrc {
+		return storeOwnedDocTemplate8, storeOwnedTemplate8SpanLen, count
+	}
+	if wideSpan {
+		return storeOwnedDocTemplate, storeOwnedTemplateSpanLen, count
+	}
+	return storeOwnedDocTemplateLength8, storeOwnedTemplateLength8SpanLen, count
+}
+
 func storeDocumentTemplateStorage(index vibejson.Index) (uint8, uint64) {
 	if len(index.Src) <= int(^uint8(0)) {
 		return storeOwnedDocTemplate8, storeOwnedTemplate8SpanLen

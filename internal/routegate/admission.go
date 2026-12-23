@@ -37,16 +37,42 @@ func (e *DrainStalledError) Unwrap() []error {
 }
 
 const (
-	gateDrainingBit = uint64(1 << 63)
-	gateWaiterBit   = uint64(1 << 62)
-	gateHoldMask    = ^(gateDrainingBit | gateWaiterBit)
+	gateDrainingBit    = uint64(1 << 63)
+	gateWaiterBit      = uint64(1 << 62)
+	gateHoldMask       = ^(gateDrainingBit | gateWaiterBit)
+	admissionShards    = 16
+	admissionShardMask = admissionShards - 1
 )
+
+var (
+	admissionShardIDs = [admissionShards]uint8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	admissionPool     sync.Pool
+	admissionAssign   atomic.Uint64
+)
+
+func pickAdmissionShard() uint8 {
+	if v := admissionPool.Get(); v != nil {
+		p := v.(*uint8)
+		idx := *p
+		admissionPool.Put(p)
+		return idx
+	}
+	idx := uint8((admissionAssign.Add(1) - 1) & admissionShardMask)
+	admissionPool.Put(&admissionShardIDs[idx])
+	return idx
+}
+
+type admissionShard struct {
+	state atomic.Uint64 // bit 63: draining, bit 62: waiter sleeping, bits 0..61: active holds
+	_     [120]byte
+}
 
 // HoldToken represents one active read/write admission hold on an
 // AdmissionGate. It is a stack value (zero heap allocations) whose Release
 // method is idempotent so double-release cannot underflow active holds.
 type HoldToken struct {
 	gate   *AdmissionGate
+	shard  uint8
 	active bool
 }
 
@@ -60,7 +86,7 @@ func (t *HoldToken) Release() bool {
 		return false
 	}
 	t.active = false
-	t.gate.releaseHold()
+	t.gate.releaseHold(t.shard)
 	return true
 }
 
@@ -79,17 +105,23 @@ type AdmissionMetrics struct {
 
 // AdmissionGate coordinates steady-state shard read/write holds against
 // bounded exclusive topology drains with zero heap allocations on steady-state
-// acquire and release.
+// acquire and release. Uncontended gates use shard 0 directly (single CAS, no
+// pool call); once concurrent CAS contention is observed, admission switches
+// permanently to 16 cache-line-padded shards via per-P hint pooling so 16-core
+// callers scale without bouncing a shared cache line.
 type AdmissionGate struct {
-	// Hot lock-free admission state isolated on its own 128-byte cache line.
-	state atomic.Uint64 // bit 63: draining, bit 62: waiter sleeping, bits 0..61: active holds
-	_     [120]byte
+	shards [admissionShards]admissionShard
+
+	// Read-mostly flags isolated from hot shard lines.
+	draining atomic.Bool
+	striped  atomic.Bool
+	_        [126]byte
 
 	drainMu sync.Mutex
 	waitCh  chan struct{}
 
-	// Diagnostic counters (separated from hot state line to prevent false sharing
-	// with rejection/drain paths).
+	// Diagnostic counters (separated from hot shard lines to prevent false
+	// sharing with rejection/drain paths).
 	rejectedDraining      atomic.Uint64
 	drainsStarted         atomic.Uint64
 	drainsCompleted       atomic.Uint64
@@ -108,8 +140,26 @@ func (g *AdmissionGate) TryAcquireHold() (HoldToken, error) {
 	if g == nil {
 		return HoldToken{}, nil
 	}
+	var shard uint8
+	if g.striped.Load() {
+		shard = pickAdmissionShard()
+	} else {
+		state := &g.shards[0].state
+		cur := state.Load()
+		if cur&gateDrainingBit != 0 || cur&gateHoldMask == gateHoldMask {
+			g.rejectedDraining.Add(1)
+			return HoldToken{}, ErrDrainActive
+		}
+		if state.CompareAndSwap(cur, cur+1) {
+			return HoldToken{gate: g, shard: 0, active: true}, nil
+		}
+		// Observed real contention on shard 0; enable striping permanently.
+		g.striped.Store(true)
+		shard = pickAdmissionShard()
+	}
+	state := &g.shards[shard].state
 	for {
-		cur := g.state.Load()
+		cur := state.Load()
 		if cur&gateDrainingBit != 0 {
 			g.rejectedDraining.Add(1)
 			return HoldToken{}, ErrDrainActive
@@ -118,35 +168,36 @@ func (g *AdmissionGate) TryAcquireHold() (HoldToken, error) {
 			g.rejectedDraining.Add(1)
 			return HoldToken{}, ErrDrainActive
 		}
-		if g.state.CompareAndSwap(cur, cur+1) {
-			return HoldToken{gate: g, active: true}, nil
+		if state.CompareAndSwap(cur, cur+1) {
+			return HoldToken{gate: g, shard: shard, active: true}, nil
 		}
 	}
 }
 
-func (g *AdmissionGate) releaseHold() {
+func (g *AdmissionGate) releaseHold(shard uint8) {
+	state := &g.shards[shard].state
 	for {
-		cur := g.state.Load()
+		cur := state.Load()
 		if cur&gateHoldMask == 0 {
 			return
 		}
 		next := cur - 1
-		if g.state.CompareAndSwap(cur, next) {
+		if state.CompareAndSwap(cur, next) {
 			if next == (gateDrainingBit | gateWaiterBit) {
-				g.wakeWaiter()
+				g.wakeWaiter(shard)
 			}
 			return
 		}
 	}
 }
 
-func (g *AdmissionGate) wakeWaiter() {
+func (g *AdmissionGate) wakeWaiter(shard uint8) {
 	g.drainMu.Lock()
+	g.shards[shard].state.And(^gateWaiterBit)
 	if g.waitCh != nil {
 		close(g.waitCh)
 		g.waitCh = nil
 	}
-	g.state.And(^gateWaiterBit)
 	g.drainMu.Unlock()
 }
 
@@ -187,16 +238,14 @@ func (g *AdmissionGate) BeginDrain() error {
 	if g == nil {
 		return nil
 	}
-	for {
-		cur := g.state.Load()
-		if cur&gateDrainingBit != 0 {
-			return ErrDrainAlreadyActive
-		}
-		if g.state.CompareAndSwap(cur, cur|gateDrainingBit) {
-			g.drainsStarted.Add(1)
-			return nil
-		}
+	if !g.draining.CompareAndSwap(false, true) {
+		return ErrDrainAlreadyActive
 	}
+	for i := range g.shards {
+		g.shards[i].state.Or(gateDrainingBit)
+	}
+	g.drainsStarted.Add(1)
+	return nil
 }
 
 // WaitDrain waits for all active holds acquired before BeginDrain to release,
@@ -208,40 +257,12 @@ func (g *AdmissionGate) WaitDrain(ctx context.Context, maxWait time.Duration) er
 	if g == nil {
 		return nil
 	}
-	// Fast path: zero holds active, no allocations.
-	if g.state.Load()&gateHoldMask == 0 {
+	// Fast path: zero holds active across all shards, no allocations.
+	if g.ActiveHolds() == 0 {
 		g.drainsCompleted.Add(1)
 		return nil
 	}
 	start := time.Now()
-	g.drainMu.Lock()
-	var ch chan struct{}
-	for {
-		cur := g.state.Load()
-		if cur&gateHoldMask == 0 {
-			g.drainMu.Unlock()
-			g.drainsCompleted.Add(1)
-			return nil
-		}
-		if ch == nil {
-			ch = make(chan struct{})
-			g.waitCh = ch
-		}
-		if g.state.CompareAndSwap(cur, cur|gateWaiterBit) {
-			break
-		}
-	}
-	g.drainMu.Unlock()
-
-	cleanupWaiter := func() {
-		g.drainMu.Lock()
-		if g.waitCh == ch {
-			g.waitCh = nil
-			g.state.And(^gateWaiterBit)
-		}
-		g.drainMu.Unlock()
-	}
-
 	var timer *time.Timer
 	var timerCh <-chan time.Time
 	if maxWait > 0 {
@@ -254,30 +275,77 @@ func (g *AdmissionGate) WaitDrain(ctx context.Context, maxWait time.Duration) er
 		ctxDone = ctx.Done()
 	}
 
-	select {
-	case <-ch:
-		cleanupWaiter()
-		g.drainsCompleted.Add(1)
-		return nil
-	case <-timerCh:
-		cleanupWaiter()
-		if g.state.Load()&gateHoldMask == 0 {
+	for {
+		g.drainMu.Lock()
+		var ch chan struct{}
+		armed := false
+		for i := range g.shards {
+			state := &g.shards[i].state
+			for {
+				cur := state.Load()
+				if cur&gateHoldMask == 0 {
+					break
+				}
+				if ch == nil {
+					ch = make(chan struct{})
+					g.waitCh = ch
+				}
+				if cur&gateWaiterBit != 0 || state.CompareAndSwap(cur, cur|gateWaiterBit) {
+					armed = true
+					break
+				}
+			}
+		}
+		if !armed {
+			if g.waitCh == ch && ch != nil {
+				g.waitCh = nil
+			}
+			g.drainMu.Unlock()
 			g.drainsCompleted.Add(1)
 			return nil
 		}
-		g.drainsStalled.Add(1)
-		return &DrainStalledError{
-			ActiveHolds: g.state.Load() & gateHoldMask,
-			Elapsed:     time.Since(start),
+		g.drainMu.Unlock()
+
+		cleanupWaiter := func() {
+			g.drainMu.Lock()
+			if g.waitCh == ch {
+				g.waitCh = nil
+				for i := range g.shards {
+					g.shards[i].state.And(^gateWaiterBit)
+				}
+			}
+			g.drainMu.Unlock()
 		}
-	case <-ctxDone:
-		cleanupWaiter()
-		if g.state.Load()&gateHoldMask == 0 {
-			g.drainsCompleted.Add(1)
-			return nil
+
+		select {
+		case <-ch:
+			cleanupWaiter()
+			if g.ActiveHolds() == 0 {
+				g.drainsCompleted.Add(1)
+				return nil
+			}
+			// Another shard still has active holds; re-arm and wait.
+		case <-timerCh:
+			cleanupWaiter()
+			holds := g.ActiveHolds()
+			if holds == 0 {
+				g.drainsCompleted.Add(1)
+				return nil
+			}
+			g.drainsStalled.Add(1)
+			return &DrainStalledError{
+				ActiveHolds: holds,
+				Elapsed:     time.Since(start),
+			}
+		case <-ctxDone:
+			cleanupWaiter()
+			if g.ActiveHolds() == 0 {
+				g.drainsCompleted.Add(1)
+				return nil
+			}
+			g.drainsCanceled.Add(1)
+			return ctx.Err()
 		}
-		g.drainsCanceled.Add(1)
-		return ctx.Err()
 	}
 }
 
@@ -293,7 +361,10 @@ func (g *AdmissionGate) EndDrain() {
 		close(g.waitCh)
 		g.waitCh = nil
 	}
-	g.state.And(^(gateDrainingBit | gateWaiterBit))
+	for i := range g.shards {
+		g.shards[i].state.And(^(gateDrainingBit | gateWaiterBit))
+	}
+	g.draining.Store(false)
 	g.drainMu.Unlock()
 }
 
@@ -302,12 +373,16 @@ func (g *AdmissionGate) ActiveHolds() uint64 {
 	if g == nil {
 		return 0
 	}
-	return g.state.Load() & gateHoldMask
+	var total uint64
+	for i := range g.shards {
+		total += g.shards[i].state.Load() & gateHoldMask
+	}
+	return total
 }
 
 // Draining reports whether an exclusive drain is currently active.
 func (g *AdmissionGate) Draining() bool {
-	return g != nil && g.state.Load()&gateDrainingBit != 0
+	return g != nil && g.draining.Load()
 }
 
 // Metrics returns a lock-free, zero-allocation diagnostic snapshot.
@@ -315,10 +390,9 @@ func (g *AdmissionGate) Metrics() AdmissionMetrics {
 	if g == nil {
 		return AdmissionMetrics{}
 	}
-	s := g.state.Load()
 	return AdmissionMetrics{
-		ActiveHolds:           s & gateHoldMask,
-		Draining:              s&gateDrainingBit != 0,
+		ActiveHolds:           g.ActiveHolds(),
+		Draining:              g.draining.Load(),
 		RejectedDraining:      g.rejectedDraining.Load(),
 		DrainsStarted:         g.drainsStarted.Load(),
 		DrainsCompleted:       g.drainsCompleted.Load(),

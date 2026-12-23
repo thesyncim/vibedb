@@ -229,7 +229,7 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 	examined := 0
 	changed := false
 	bulkRoot := b.root
-	var pending map[uint64][]storeIndexChunkMask
+	var bulk storeIndexBulkMap
 	for maxChunks <= 0 || examined < maxChunks {
 		id, _, ok := b.scan.next(b.cursor)
 		if !ok {
@@ -245,33 +245,65 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 			continue
 		}
 		var storage [MaxChunkDocuments]storeIndexHashMask
-		for _, entry := range storeIndexCollectChunk(storage[:0], b.exact, chunk) {
-			if pending == nil {
-				pending = make(map[uint64][]storeIndexChunkMask)
+		entries := storeIndexCollectChunk(storage[:0], b.exact, chunk)
+		if len(entries) != 0 {
+			if len(bulk.nodes) == 0 {
+				est := len(entries)
+				if maxChunks <= 0 && b.info.TotalChunks > b.info.CoveredChunks {
+					rem := int(b.info.TotalChunks - b.info.CoveredChunks)
+					if rem > 1 {
+						est = min(len(entries)*rem, 1<<20)
+					}
+				} else if maxChunks > 1 {
+					est = min(len(entries)*maxChunks, 1<<20)
+				}
+				bulk.reserve(est)
 			}
-			pending[entry.hash] = append(pending[entry.hash], storeIndexChunkMask{chunk: id, mask: entry.mask})
+			for _, entry := range entries {
+				bulk.add(entry.hash, id, entry.mask)
+			}
 		}
 		b.mark(id)
 		changed = true
 	}
-	if len(pending) != 0 {
-		if bulkRoot == nil {
-			b.root = storeIndexBuildBulk(pending)
-		} else {
-			b.root = storeIndexApplyBulk(bulkRoot, pending)
-		}
-	}
 	if b.base == nil && b.info.CoveredChunks == b.info.TotalChunks {
-		base, err := newStorePackedIndex(storeIndexPending(b.root))
-		if err != nil {
-			// Keep the complete heap root and Building state retryable. A later
-			// BackfillIndex call can retry only the fold without rescanning rows.
-			return storeLogicalIndexInfo(name, b), err
+		var (
+			base *storePackedIndex
+			err  error
+		)
+		if bulkRoot == nil && len(bulk.groups) != 0 {
+			base, err = newStorePackedIndexFromBulk(&bulk)
+			if err != nil {
+				// Keep the complete heap root and Building state retryable. A later
+				// BackfillIndex call can retry only the fold without rescanning rows.
+				b.root = storeIndexBuildBulkMap(&bulk)
+				return storeLogicalIndexInfo(name, b), err
+			}
+		} else {
+			if len(bulk.groups) != 0 {
+				if bulkRoot == nil {
+					b.root = storeIndexBuildBulkMap(&bulk)
+				} else {
+					b.root = storeIndexApplyBulkMap(bulkRoot, &bulk)
+				}
+			}
+			base, err = newStorePackedIndexFromRoot(b.root)
+			if err != nil {
+				// Keep the complete heap root and Building state retryable. A later
+				// BackfillIndex call can retry only the fold without rescanning rows.
+				return storeLogicalIndexInfo(name, b), err
+			}
 		}
 		b.base = base
 		b.root = nil
 		b.dirty = storeIndexMaskVector{}
 		changed = true
+	} else if len(bulk.groups) != 0 {
+		if bulkRoot == nil {
+			b.root = storeIndexBuildBulkMap(&bulk)
+		} else {
+			b.root = storeIndexApplyBulkMap(bulkRoot, &bulk)
+		}
 	}
 	b.updateState()
 	if changed {

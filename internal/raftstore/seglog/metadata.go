@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"hash"
 	"hash/crc32"
 )
 
@@ -148,7 +149,15 @@ type catalogRecord struct {
 //	3868..4060 four 48-byte retired checkpoint ID/hash descriptors
 //	4060..4092 HMAC-SHA256; 4092..4096 CRC32C
 func marshalMetadataSlot(dst []byte, slot metadataSlot, key [32]byte) error {
-	if len(dst) != metadataSlotBytes || key == ([32]byte{}) || validateMetadataSlot(slot) != nil {
+	if key == ([32]byte{}) {
+		return ErrBounds
+	}
+	var sum [32]byte
+	return marshalMetadataSlotMAC(dst, slot, hmac.New(sha256.New, key[:]), &sum)
+}
+
+func marshalMetadataSlotMAC(dst []byte, slot metadataSlot, mac hash.Hash, sum *[32]byte) error {
+	if len(dst) != metadataSlotBytes || mac == nil || validateMetadataSlot(slot) != nil {
 		return ErrBounds
 	}
 	clear(dst)
@@ -189,9 +198,10 @@ func marshalMetadataSlot(dst []byte, slot metadataSlot, key [32]byte) error {
 		copy(dst[start:start+16], slot.RetiredCheckpoints[i].ID[:])
 		copy(dst[start+16:start+48], slot.RetiredCheckpoints[i].Hash[:])
 	}
-	mac := hmac.New(sha256.New, key[:])
+	mac.Reset()
 	_, _ = mac.Write(dst[:metadataSlotMACOffset])
-	copy(dst[metadataSlotMACOffset:metadataSlotCRCOffset], mac.Sum(nil))
+	_ = mac.Sum(sum[:0])
+	copy(dst[metadataSlotMACOffset:metadataSlotCRCOffset], sum[:])
 	binary.LittleEndian.PutUint32(dst[metadataSlotCRCOffset:], crc32.Checksum(dst[:metadataSlotCRCOffset], crcTable))
 	return nil
 }
@@ -202,9 +212,11 @@ func unmarshalMetadataSlot(src []byte, key [32]byte) (metadataSlot, error) {
 	}
 	mac := hmac.New(sha256.New, key[:])
 	_, _ = mac.Write(src[:metadataSlotMACOffset])
+	var sum [32]byte
+	_ = mac.Sum(sum[:0])
 	retiredCount := src[497]
 	retiredCheckpointCount := src[3832]
-	if retiredCount > maxRetiredSegments || retiredCheckpointCount > maxRetiredCheckpoints || !hmac.Equal(src[metadataSlotMACOffset:metadataSlotCRCOffset], mac.Sum(nil)) || !allZero(src[502:retiredDescriptorsOffset]) || !allZero(src[retiredDescriptorsOffset+int(retiredCount)*retiredDescriptorBytes:3832]) || !allZero(src[3833:retiredCheckpointOffset]) || !allZero(src[retiredCheckpointOffset+int(retiredCheckpointCount)*48:metadataSlotMACOffset]) {
+	if retiredCount > maxRetiredSegments || retiredCheckpointCount > maxRetiredCheckpoints || !hmac.Equal(src[metadataSlotMACOffset:metadataSlotCRCOffset], sum[:]) || !allZero(src[502:retiredDescriptorsOffset]) || !allZero(src[retiredDescriptorsOffset+int(retiredCount)*retiredDescriptorBytes:3832]) || !allZero(src[3833:retiredCheckpointOffset]) || !allZero(src[retiredCheckpointOffset+int(retiredCheckpointCount)*48:metadataSlotMACOffset]) {
 		return metadataSlot{}, ErrCorrupt
 	}
 	flags := binary.LittleEndian.Uint32(src[12:16])
@@ -436,7 +448,15 @@ func validReserveDescriptorBytes(src []byte) bool {
 // exactly: id/gen/fileID/bytes/records/index geometry/hash. Previous segment
 // identity is derived from the authenticated catalog chain and segment header.
 func marshalCatalogRecord(dst []byte, record catalogRecord, key [32]byte) ([32]byte, error) {
-	if len(dst) != catalogRecordBytes || key == ([32]byte{}) || validateCatalogRecord(record) != nil {
+	if key == ([32]byte{}) {
+		return [32]byte{}, ErrBounds
+	}
+	var sum [32]byte
+	return marshalCatalogRecordMAC(dst, record, hmac.New(sha256.New, key[:]), &sum)
+}
+
+func marshalCatalogRecordMAC(dst []byte, record catalogRecord, mac hash.Hash, sum *[32]byte) ([32]byte, error) {
+	if len(dst) != catalogRecordBytes || mac == nil || validateCatalogRecord(record) != nil {
 		return [32]byte{}, ErrBounds
 	}
 	clear(dst)
@@ -462,9 +482,10 @@ func marshalCatalogRecord(dst []byte, record catalogRecord, key [32]byte) ([32]b
 		binary.LittleEndian.PutUint64(dst[68:76], record.AnchorGeneration)
 		copy(dst[76:108], record.AnchorHash[:])
 	}
-	mac := hmac.New(sha256.New, key[:])
+	mac.Reset()
 	_, _ = mac.Write(dst[:catalogMACOffset])
-	copy(dst[catalogMACOffset:catalogCRCOffset], mac.Sum(nil))
+	_ = mac.Sum(sum[:0])
+	copy(dst[catalogMACOffset:catalogCRCOffset], sum[:])
 	binary.LittleEndian.PutUint32(dst[catalogCRCOffset:], crc32.Checksum(dst[:catalogCRCOffset], crcTable))
 	return sha256.Sum256(dst), nil
 }
@@ -492,7 +513,9 @@ func unmarshalCatalogRecord(src []byte, key [32]byte) (catalogRecord, [32]byte, 
 	}
 	mac := hmac.New(sha256.New, key[:])
 	_, _ = mac.Write(src[:catalogMACOffset])
-	if !hmac.Equal(src[catalogMACOffset:catalogCRCOffset], mac.Sum(nil)) {
+	var sum [32]byte
+	_ = mac.Sum(sum[:0])
+	if !hmac.Equal(src[catalogMACOffset:catalogCRCOffset], sum[:]) {
 		return catalogRecord{}, [32]byte{}, ErrCorrupt
 	}
 	r := catalogRecord{Kind: catalogKind(src[10]), Generation: binary.LittleEndian.Uint64(src[12:20]), PreviousTail: binary.LittleEndian.Uint64(src[20:28])}

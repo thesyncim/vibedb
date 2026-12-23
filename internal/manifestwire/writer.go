@@ -17,6 +17,13 @@ type Writer struct {
 
 func NewWriter(capacity int) Writer { return Writer{data: make([]byte, 0, capacity)} }
 
+// Reset clears written bytes and error state while retaining backing capacity
+// so callers can reuse a Writer with 0 allocations.
+func (w *Writer) Reset() {
+	w.data = w.data[:0]
+	w.err = nil
+}
+
 func (w *Writer) Raw(s string)      { w.data = append(w.data, s...) }
 func (w *Writer) Str(key, s string) { w.Key(key); w.data = vibejson.AppendStringHTML(w.data, s) }
 func (w *Writer) Number(key string, n uint64) {

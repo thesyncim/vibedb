@@ -1,7 +1,6 @@
 package replication
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"unicode/utf8"
@@ -141,6 +140,18 @@ func completionResultDigest(
 	resultLength uint64,
 	result []byte,
 ) Digest {
+	// Fast stack path for inline results avoids sha256.New() and interface Write dispatch.
+	const prefixLen = 37 + 14 // len(completionResultDomain) + metadata
+	if len(result) <= 256-prefixLen {
+		var buf [256]byte
+		pos := copy(buf[:], completionResultDomain)
+		binary.LittleEndian.PutUint32(buf[pos:pos+4], resultCode)
+		binary.LittleEndian.PutUint16(buf[pos+4:pos+6], resultFormat)
+		binary.LittleEndian.PutUint64(buf[pos+6:pos+14], resultLength)
+		pos += 14
+		pos += copy(buf[pos:], result)
+		return sha256.Sum256(buf[:pos])
+	}
 	var metadata [14]byte
 	binary.LittleEndian.PutUint32(metadata[0:4], resultCode)
 	binary.LittleEndian.PutUint16(metadata[4:6], resultFormat)
@@ -356,7 +367,7 @@ func OpenCompletion(src []byte) (CompletionView, error) {
 	if len(src) > MaxCompletionEnvelopeBytes {
 		return CompletionView{}, ErrEnvelopeTooLarge
 	}
-	if !bytes.Equal(src[:8], completionMagic[:]) {
+	if string(src[:8]) != string(completionMagic[:]) {
 		return CompletionView{}, corrupt("completion magic")
 	}
 	format := binary.LittleEndian.Uint16(src[8:10])

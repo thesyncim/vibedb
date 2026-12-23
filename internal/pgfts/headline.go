@@ -3,6 +3,7 @@ package pgfts
 import (
 	"bytes"
 	"fmt"
+	"math/bits"
 	"strconv"
 	"strings"
 	"unicode"
@@ -187,7 +188,8 @@ func HeadlineAppend(dst []byte, cfg Config, doc string, q *TSQuery, opts Headlin
 	}
 
 	// Scan doc into word tokens preserving exact UTF-8 byte offsets.
-	words := scanHeadlineWords(cfg, doc, q, qLeaves[:nLeaves])
+	var wordsBuf [64]hlWord
+	words := scanHeadlineWords(cfg, doc, q, qLeaves[:nLeaves], wordsBuf[:0])
 	if len(words) == 0 {
 		return append(dst, doc...)
 	}
@@ -196,7 +198,7 @@ func HeadlineAppend(dst []byte, cfg Config, doc string, q *TSQuery, opts Headlin
 	// queries highlight occurrences that participate in matching phrases (falling
 	// back to lexical matches if the query didn't match as a phrase).
 	if hasPhrase && q != nil && !q.Empty() {
-		refineHeadlinePhraseMatches(q, words)
+		refineHeadlinePhraseMatches(q, qLeaves[:nLeaves], words)
 	}
 
 	// Mode 1: HighlightAll emits the complete document with matches wrapped.
@@ -228,7 +230,8 @@ func HeadlineAppend(dst []byte, cfg Config, doc string, q *TSQuery, opts Headlin
 	}
 
 	// Mode 3: Multi-fragment cover selection (MaxFragments > 0).
-	frags := selectHeadlineFragments(words, opts)
+	var fragsBuf [16]hlSpan
+	frags := selectHeadlineFragments(words, opts, fragsBuf[:0])
 	for i, fr := range frags {
 		if i > 0 {
 			dst = append(dst, opts.FragmentDelimiter...)
@@ -262,11 +265,12 @@ func collectHeadlineLeaves(q *TSQuery, idx int32, dst []int32, n int) (int, bool
 	}
 }
 
-func scanHeadlineWords(cfg Config, doc string, q *TSQuery, leafNodes []int32) []hlWord {
-	var words []hlWord
+func scanHeadlineWords(cfg Config, doc string, q *TSQuery, leafNodes []int32, words []hlWord) []hlWord {
 	var foldedBuf [128]byte
-	var pToks []tin.PortToken
-	var pArena []byte
+	var pToksBuf [8]tin.PortToken
+	var pArenaBuf [128]byte
+	pToks := pToksBuf[:0]
+	pArena := pArenaBuf[:0]
 	var pos uint32
 
 	i, n := 0, len(doc)
@@ -401,81 +405,25 @@ func scanHeadlineWords(cfg Config, doc string, q *TSQuery, leafNodes []int32) []
 
 // refineHeadlinePhraseMatches keeps lexical matches active while preferring
 // exact phrase occurrences when the query root is an OpPhrase.
-func refineHeadlinePhraseMatches(q *TSQuery, words []hlWord) {
+func refineHeadlinePhraseMatches(q *TSQuery, qLeaves []int32, words []hlWord) {
 	if q.Nodes[q.Root].Op != OpPhrase {
 		return
 	}
 	// Check if any exact phrase sequence occurs; if so, highlight only the words
 	// participating in actual phrase hits.
-	inPhrase := make([]bool, len(words))
+	var inPhraseBuf [64]bool
+	inPhrase := inPhraseBuf[:0]
+	if len(words) <= len(inPhraseBuf) {
+		inPhrase = inPhraseBuf[:len(words)]
+	} else {
+		inPhrase = make([]bool, len(words))
+	}
 	anyPhrase := false
 
-	// Build leaf index map from nodeIdx -> bit index (matching collectHeadlineLeaves).
-	var qLeaves [64]int32
-	nLeaves, _ := collectHeadlineLeaves(q, q.Root, qLeaves[:], 0)
-	nodeBit := make(map[int32]uint64, nLeaves)
-	for i := 0; i < nLeaves; i++ {
-		nodeBit[qLeaves[i]] = uint64(1) << uint(i)
-	}
-
-	var markPhrase func(idx int32, endWordIdx int) bool
-	markPhrase = func(idx int32, endWordIdx int) bool {
-		if endWordIdx < 0 || endWordIdx >= len(words) {
-			return false
-		}
-		n := q.Nodes[idx]
-		switch n.Op {
-		case OpLexeme:
-			bit := nodeBit[idx]
-			if bit != 0 && (words[endWordIdx].leafMask&bit) != 0 {
-				return true
-			}
-			return false
-		case OpNot:
-			return !markPhrase(n.Left, endWordIdx)
-		case OpAnd:
-			return markPhrase(n.Left, endWordIdx) && markPhrase(n.Right, endWordIdx)
-		case OpOr:
-			return markPhrase(n.Left, endWordIdx) || markPhrase(n.Right, endWordIdx)
-		case OpPhrase:
-			wR, _ := phraseNodeWidth(q, n.Right)
-			leftIdx := endWordIdx - int(n.Dist) - int(wR)
-			return markPhrase(n.Right, endWordIdx) && markPhrase(n.Left, leftIdx)
-		default:
-			return false
-		}
-	}
-
-	var applyMark func(idx int32, endWordIdx int)
-	applyMark = func(idx int32, endWordIdx int) {
-		if endWordIdx < 0 || endWordIdx >= len(words) {
-			return
-		}
-		n := q.Nodes[idx]
-		switch n.Op {
-		case OpLexeme:
-			bit := nodeBit[idx]
-			if bit != 0 && (words[endWordIdx].leafMask&bit) != 0 {
-				inPhrase[endWordIdx] = true
-			}
-		case OpPhrase:
-			wR, _ := phraseNodeWidth(q, n.Right)
-			applyMark(n.Right, endWordIdx)
-			applyMark(n.Left, endWordIdx-int(n.Dist)-int(wR))
-		case OpAnd, OpOr:
-			if markPhrase(n.Left, endWordIdx) {
-				applyMark(n.Left, endWordIdx)
-			}
-			if markPhrase(n.Right, endWordIdx) {
-				applyMark(n.Right, endWordIdx)
-			}
-		}
-	}
-
 	for wi := range words {
-		if markPhrase(q.Root, wi) {
+		if markHeadlinePhrase(q, qLeaves, words, q.Root, wi) {
 			anyPhrase = true
-			applyMark(q.Root, wi)
+			applyHeadlinePhraseMark(q, qLeaves, words, inPhrase, q.Root, wi)
 		}
 	}
 	if anyPhrase {
@@ -485,13 +433,69 @@ func refineHeadlinePhraseMatches(q *TSQuery, words []hlWord) {
 	}
 }
 
-func popcount64(x uint64) int {
-	c := 0
-	for x != 0 {
-		x &= x - 1
-		c++
+func headlineLeafBit(qLeaves []int32, idx int32) uint64 {
+	for i, leaf := range qLeaves {
+		if leaf == idx {
+			return uint64(1) << uint(i)
+		}
 	}
-	return c
+	return 0
+}
+
+func markHeadlinePhrase(q *TSQuery, qLeaves []int32, words []hlWord, idx int32, endWordIdx int) bool {
+	if endWordIdx < 0 || endWordIdx >= len(words) {
+		return false
+	}
+	n := q.Nodes[idx]
+	switch n.Op {
+	case OpLexeme:
+		bit := headlineLeafBit(qLeaves, idx)
+		return bit != 0 && (words[endWordIdx].leafMask&bit) != 0
+	case OpNot:
+		return !markHeadlinePhrase(q, qLeaves, words, n.Left, endWordIdx)
+	case OpAnd:
+		return markHeadlinePhrase(q, qLeaves, words, n.Left, endWordIdx) &&
+			markHeadlinePhrase(q, qLeaves, words, n.Right, endWordIdx)
+	case OpOr:
+		return markHeadlinePhrase(q, qLeaves, words, n.Left, endWordIdx) ||
+			markHeadlinePhrase(q, qLeaves, words, n.Right, endWordIdx)
+	case OpPhrase:
+		wR, _ := phraseNodeWidth(q, n.Right)
+		leftIdx := endWordIdx - int(n.Dist) - int(wR)
+		return markHeadlinePhrase(q, qLeaves, words, n.Right, endWordIdx) &&
+			markHeadlinePhrase(q, qLeaves, words, n.Left, leftIdx)
+	default:
+		return false
+	}
+}
+
+func applyHeadlinePhraseMark(q *TSQuery, qLeaves []int32, words []hlWord, inPhrase []bool, idx int32, endWordIdx int) {
+	if endWordIdx < 0 || endWordIdx >= len(words) {
+		return
+	}
+	n := q.Nodes[idx]
+	switch n.Op {
+	case OpLexeme:
+		bit := headlineLeafBit(qLeaves, idx)
+		if bit != 0 && (words[endWordIdx].leafMask&bit) != 0 {
+			inPhrase[endWordIdx] = true
+		}
+	case OpPhrase:
+		wR, _ := phraseNodeWidth(q, n.Right)
+		applyHeadlinePhraseMark(q, qLeaves, words, inPhrase, n.Right, endWordIdx)
+		applyHeadlinePhraseMark(q, qLeaves, words, inPhrase, n.Left, endWordIdx-int(n.Dist)-int(wR))
+	case OpAnd, OpOr:
+		if markHeadlinePhrase(q, qLeaves, words, n.Left, endWordIdx) {
+			applyHeadlinePhraseMark(q, qLeaves, words, inPhrase, n.Left, endWordIdx)
+		}
+		if markHeadlinePhrase(q, qLeaves, words, n.Right, endWordIdx) {
+			applyHeadlinePhraseMark(q, qLeaves, words, inPhrase, n.Right, endWordIdx)
+		}
+	}
+}
+
+func popcount64(x uint64) int {
+	return bits.OnesCount64(x)
 }
 
 func selectBestHeadlineSpan(words []hlWord, opts HeadlineOptions, loBound, hiBound int) hlSpan {
@@ -602,11 +606,21 @@ func expandHeadlineSpan(words []hlWord, span hlSpan, opts HeadlineOptions, loBou
 	return span
 }
 
-func selectHeadlineFragments(words []hlWord, opts HeadlineOptions) []hlSpan {
+func selectHeadlineFragments(words []hlWord, opts HeadlineOptions, selected []hlSpan) []hlSpan {
 	maxFrags := opts.MaxFragments
 	n := len(words)
-	used := make([]bool, n)
-	selected := make([]hlSpan, 0, maxFrags)
+	var usedBuf [64]bool
+	var used []bool
+	if n <= len(usedBuf) {
+		used = usedBuf[:n]
+	} else {
+		used = make([]bool, n)
+	}
+	if maxFrags > cap(selected) {
+		selected = make([]hlSpan, 0, maxFrags)
+	} else {
+		selected = selected[:0]
+	}
 
 	for len(selected) < maxFrags {
 		var best hlSpan

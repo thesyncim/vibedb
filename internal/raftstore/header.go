@@ -243,11 +243,13 @@ func marshalCurrentSlot(state currentState, slot int, header headerState) ([]byt
 	if slot < 0 || slot >= CurrentSlotCount || state.generation == 0 || state.generation%CurrentSlotCount != uint64(slot+1)%CurrentSlotCount {
 		return nil, [12]byte{}, fmt.Errorf("%w: current slot generation", ErrInvalid)
 	}
-	payload, err := marshalCurrentPayload(state)
+	var payloadBuf [256]byte
+	payload, err := appendCurrentPayload(payloadBuf[:0], state)
 	if err != nil {
 		return nil, [12]byte{}, err
 	}
-	objectTag := makeObjectTag(header.nonceKey, "current-slot", state.generation, currentTagContext(slot, header.fileID), payload)
+	tagCtx := currentTagContextArray(slot, header.fileID)
+	objectTag := makeObjectTag(header.nonceKey, "current-slot", state.generation, tagCtx[:], payload)
 	aead, err := makeObjectAEAD(header.dataKey, "current-slot", state.generation, objectTag)
 	if err != nil {
 		return nil, [12]byte{}, err
@@ -273,11 +275,10 @@ func marshalCurrentSlot(state currentState, slot int, header headerState) ([]byt
 	copy(result[64:96], objectTag[:])
 	copy(result[currentPrefixBytes:], header.keyID)
 	aadEnd := currentPrefixBytes + len(header.keyID)
-	aad := make([]byte, 0, aadEnd+len(header.headerDigest))
-	aad = append(aad, result[:aadEnd]...)
-	aad = append(aad, header.headerDigest[:]...)
-	ciphertext := aead.Seal(nil, nonce[:], payload, aad)
-	copy(result[aadEnd:], ciphertext)
+	var aadBuf [currentPrefixBytes + MaxKeyIDBytes + sha256.Size]byte
+	aadLen := copy(aadBuf[:], result[:aadEnd])
+	aadLen += copy(aadBuf[aadLen:], header.headerDigest[:])
+	aead.Seal(result[aadEnd:aadEnd], nonce[:], payload, aadBuf[:aadLen])
 	sealSectorChecksum(result)
 	return result, nonce, nil
 }
@@ -328,17 +329,23 @@ func unmarshalCurrentSlot(data []byte, slot int, header headerState) (slotDecode
 		return slotDecode{}, err
 	}
 	aadEnd := currentPrefixBytes + keyLength
-	aad := make([]byte, 0, aadEnd+len(header.headerDigest))
-	aad = append(aad, data[:aadEnd]...)
-	aad = append(aad, header.headerDigest[:]...)
-	plaintext, err := aead.Open(nil, nonce[:], data[aadEnd:end], aad)
+	var aadBuf [currentPrefixBytes + MaxKeyIDBytes + sha256.Size]byte
+	aadLen := copy(aadBuf[:], data[:aadEnd])
+	aadLen += copy(aadBuf[aadLen:], header.headerDigest[:])
+	var plainBuf [256]byte
+	var plainDst []byte
+	if plainLength <= len(plainBuf) {
+		plainDst = plainBuf[:0]
+	}
+	plaintext, err := aead.Open(plainDst, nonce[:], data[aadEnd:end], aadBuf[:aadLen])
 	if err != nil {
 		return slotDecode{}, errors.Join(ErrKeyMismatch, ErrCorrupt, fmt.Errorf("authenticate current slot: %w", err))
 	}
 	if len(plaintext) != plainLength {
 		return slotDecode{}, fmt.Errorf("%w: current plaintext length", ErrCorrupt)
 	}
-	if makeObjectTag(header.nonceKey, "current-slot", generation, currentTagContext(slot, header.fileID), plaintext) != objectTag {
+	tagCtx := currentTagContextArray(slot, header.fileID)
+	if makeObjectTag(header.nonceKey, "current-slot", generation, tagCtx[:], plaintext) != objectTag {
 		return slotDecode{}, fmt.Errorf("%w: current object tag", ErrCorrupt)
 	}
 	state, err := unmarshalCurrentPayload(plaintext)
@@ -351,6 +358,10 @@ func unmarshalCurrentSlot(data []byte, slot int, header headerState) (slotDecode
 }
 
 func marshalCurrentPayload(state currentState) ([]byte, error) {
+	return appendCurrentPayload(make([]byte, 0, 236), state)
+}
+
+func appendCurrentPayload(dst []byte, state currentState) ([]byte, error) {
 	if state.hard == nil || state.walEnd < HeaderBytes || state.first == 0 || state.last == ^uint64(0) ||
 		state.snapshotID == ([16]byte{}) || state.snapshotIndex == 0 || state.snapshotTerm == 0 || state.snapshotChunks == 0 ||
 		state.topologyRecoveryEpoch == 0 {
@@ -360,7 +371,7 @@ func marshalCurrentPayload(state currentState) ([]byte, error) {
 	if state.retryPresent {
 		flags = 1
 	}
-	result := make([]byte, 0, 224)
+	result := dst
 	result = appendUint16(result, codecVersion)
 	result = appendUint16(result, flags)
 	result = appendUint64(result, uint64(state.walEnd))
@@ -513,15 +524,27 @@ func validSectorChecksum(data []byte) bool {
 }
 
 func allZero(data []byte) bool {
-	var value byte
-	for _, item := range data {
-		value |= item
+	var words uint64
+	i := 0
+	for ; i+8 <= len(data); i += 8 {
+		words |= binary.LittleEndian.Uint64(data[i:])
 	}
-	return value == 0
+	var tail byte
+	for ; i < len(data); i++ {
+		tail |= data[i]
+	}
+	return words == 0 && tail == 0
 }
 
 func currentTagContext(slot int, fileID [16]byte) []byte {
 	result := make([]byte, 17)
+	result[0] = byte(slot)
+	copy(result[1:], fileID[:])
+	return result
+}
+
+func currentTagContextArray(slot int, fileID [16]byte) [17]byte {
+	var result [17]byte
 	result[0] = byte(slot)
 	copy(result[1:], fileID[:])
 	return result

@@ -1,56 +1,70 @@
 package query
 
-import "github.com/thesyncim/vibejson/x/keyhash"
+import (
+	"math"
+	"math/bits"
+	"unsafe"
+
+	"github.com/thesyncim/vibejson/x/keyhash"
+)
 
 const fileGroupIndexInitCap = 64
 
 // fileGroupIndexSlot is one probe entry in a fileGroupIndex. It contains no Go
 // pointers so its backing slice is allocated in noscan spans and never scanned
-// by the garbage collector.
+// by the garbage collector. At 8 B/slot plus 1 B ctrl at 87.5% max load, the
+// table uses 10.29 B/group (down from 22.86 B/group at 16 B/slot, 70% load).
 type fileGroupIndexSlot struct {
-	gen     uint32
 	hash    uint32
-	groupID int
+	groupID uint32
 }
 
-// fileGroupIndex is a generation-stamped, open-addressed hash table mapping
-// encoded group keys (stored in an external []fileGroup slice) to their group
-// index.
-//
-// Resetting the table between batches increments the generation stamp in O(1)
-// without zeroing the slot array; the array is only cleared on uint32
-// wraparound (once every 2^32-1 resets).
+var fileGroupIndexEmptyCtrl = [swissGroupWidth]byte{
+	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
+	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
+	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
+	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
+}
+
+func fillFileGroupIndexCtrlEmpty(ctrl []byte) {
+	for i := 0; i < len(ctrl); i += swissGroupWidth {
+		copy(ctrl[i:i+swissGroupWidth], fileGroupIndexEmptyCtrl[:])
+	}
+}
+
+// fileGroupIndex is a 100% pointer-free (noscan), 16-way SIMD H2 SwissTable
+// mapping encoded group keys (stored in an external []fileGroup slice) to their
+// group index at 87.5% max load (14/16 slots per group).
 type fileGroupIndex struct {
-	slots []fileGroupIndexSlot
-	gen   uint32
-	count int
-	limit int // max count before grow: floor(len(slots)*7/10)
+	ctrl      []byte               // len = len(slots) + 16 mirror tail
+	slots     []fileGroupIndexSlot // 8 B/slot, noscan
+	groupMask uint
+	count     int
+	limit     int // max count before grow: len(slots)*7/8
 }
 
 func (t *fileGroupIndex) len() int {
 	return t.count
 }
 
-// reset invalidates all entries in O(1) while retaining the backing slice.
-// Only uint32 generation wraparound zeroes the slice.
-func (t *fileGroupIndex) reset() {
-	t.count = 0
-	if len(t.slots) == 0 {
-		return
-	}
-	t.gen++
-	if t.gen == 0 {
-		clear(t.slots)
-		t.gen = 1
-	}
+func (t *fileGroupIndex) retainedBytes() uint64 {
+	return uint64(cap(t.ctrl)) +
+		uint64(cap(t.slots))*uint64(unsafe.Sizeof(fileGroupIndexSlot{}))
 }
 
-// release drops the backing slice and resets all metadata.
-func (t *fileGroupIndex) release() {
-	t.slots = nil
-	t.gen = 0
+// reset clears all occupied entries while retaining the backing slabs.
+// Repeated resets on an already empty table are O(1) no-ops.
+func (t *fileGroupIndex) reset() {
+	if t.count == 0 {
+		return
+	}
 	t.count = 0
-	t.limit = 0
+	fillFileGroupIndexCtrlEmpty(t.ctrl)
+}
+
+// release drops the backing slices and resets all metadata.
+func (t *fileGroupIndex) release() {
+	*t = fileGroupIndex{}
 }
 
 func (t *fileGroupIndex) lookupBytes(key []byte, groups []fileGroup) (int, bool) {
@@ -75,24 +89,32 @@ func (t *fileGroupIndex) lookupBytesSlot(
 	key []byte, hash uint32, groups []fileGroup,
 ) (id int, pos uint, ok bool) {
 	slots := t.slots
-	if t.count == 0 {
-		if len(slots) == 0 {
-			return 0, 0, false
-		}
-		return 0, uint(hash) & uint(len(slots)-1), false
+	if len(slots) == 0 {
+		return 0, 0, false
 	}
-	mask := uint(len(slots) - 1)
-	gen := t.gen
-	pos = uint(hash) & mask
+	mask := t.groupMask
+	g := uint(hash>>7) & mask
+	if t.count == 0 {
+		return 0, g * swissGroupWidth, false
+	}
+	h2 := byte(hash & 0x7f)
+	ctrl := t.ctrl
+	step := uint(1)
 	for {
-		s := slots[pos]
-		if s.gen != gen {
-			return 0, pos, false
+		base := g * swissGroupWidth
+		grp := (*[16]byte)(ctrl[base:])
+		for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
+			cand := base + uint(bits.TrailingZeros16(matches))
+			s := slots[cand]
+			if s.hash == hash && string(key) == groups[s.groupID].key {
+				return int(s.groupID), cand, true
+			}
 		}
-		if s.hash == hash && string(key) == groups[s.groupID].key {
-			return s.groupID, pos, true
+		if empty := swissMatchEmpty(grp); empty != 0 {
+			return 0, base + uint(bits.TrailingZeros16(empty)), false
 		}
-		pos = (pos + 1) & mask
+		g = (g + step) & mask
+		step++
 	}
 }
 
@@ -118,24 +140,32 @@ func (t *fileGroupIndex) lookupStringSlot(
 	key string, hash uint32, groups []fileGroup,
 ) (id int, pos uint, ok bool) {
 	slots := t.slots
-	if t.count == 0 {
-		if len(slots) == 0 {
-			return 0, 0, false
-		}
-		return 0, uint(hash) & uint(len(slots)-1), false
+	if len(slots) == 0 {
+		return 0, 0, false
 	}
-	mask := uint(len(slots) - 1)
-	gen := t.gen
-	pos = uint(hash) & mask
+	mask := t.groupMask
+	g := uint(hash>>7) & mask
+	if t.count == 0 {
+		return 0, g * swissGroupWidth, false
+	}
+	h2 := byte(hash & 0x7f)
+	ctrl := t.ctrl
+	step := uint(1)
 	for {
-		s := slots[pos]
-		if s.gen != gen {
-			return 0, pos, false
+		base := g * swissGroupWidth
+		grp := (*[16]byte)(ctrl[base:])
+		for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
+			cand := base + uint(bits.TrailingZeros16(matches))
+			s := slots[cand]
+			if s.hash == hash && key == groups[s.groupID].key {
+				return int(s.groupID), cand, true
+			}
 		}
-		if s.hash == hash && key == groups[s.groupID].key {
-			return s.groupID, pos, true
+		if empty := swissMatchEmpty(grp); empty != 0 {
+			return 0, base + uint(bits.TrailingZeros16(empty)), false
 		}
-		pos = (pos + 1) & mask
+		g = (g + step) & mask
+		step++
 	}
 }
 
@@ -143,14 +173,21 @@ func (t *fileGroupIndex) lookupStringSlot(
 // an immediately preceding lookup*Slot miss, avoiding a second probe when no
 // growth is required.
 func (t *fileGroupIndex) insertAt(pos uint, hash uint32, groupID int) {
+	if uint64(groupID) > math.MaxUint32 {
+		panic("query: file group index group ID overflow")
+	}
 	if t.count >= t.limit {
 		t.insertHash(hash, groupID)
 		return
 	}
+	h2 := byte(hash & 0x7f)
+	t.ctrl[pos] = h2
+	if pos < swissGroupWidth {
+		t.ctrl[uint(len(t.slots))+pos] = h2
+	}
 	t.slots[pos] = fileGroupIndexSlot{
-		gen:     t.gen,
 		hash:    hash,
-		groupID: groupID,
+		groupID: uint32(groupID),
 	}
 	t.count++
 }
@@ -159,22 +196,37 @@ func (t *fileGroupIndex) insertAt(pos uint, hash uint32, groupID int) {
 // keyhash. Callers must check lookup* first so duplicate keys are never
 // inserted into the table.
 func (t *fileGroupIndex) insertHash(hash uint32, groupID int) {
+	if uint64(groupID) > math.MaxUint32 {
+		panic("query: file group index group ID overflow")
+	}
 	if t.count >= t.limit {
 		t.grow()
 	}
+	ctrl := t.ctrl
 	slots := t.slots
-	mask := uint(len(slots) - 1)
-	gen := t.gen
-	pos := uint(hash) & mask
-	for slots[pos].gen == gen {
-		pos = (pos + 1) & mask
+	mask := t.groupMask
+	h2 := byte(hash & 0x7f)
+	g := uint(hash>>7) & mask
+	step := uint(1)
+	for {
+		base := g * swissGroupWidth
+		grp := (*[16]byte)(ctrl[base:])
+		if empty := swissMatchEmpty(grp); empty != 0 {
+			idx := base + uint(bits.TrailingZeros16(empty))
+			ctrl[idx] = h2
+			if idx < swissGroupWidth {
+				ctrl[uint(len(slots))+idx] = h2
+			}
+			slots[idx] = fileGroupIndexSlot{
+				hash:    hash,
+				groupID: uint32(groupID),
+			}
+			t.count++
+			return
+		}
+		g = (g + step) & mask
+		step++
 	}
-	slots[pos] = fileGroupIndexSlot{
-		gen:     gen,
-		hash:    hash,
-		groupID: groupID,
-	}
-	t.count++
 }
 
 func (t *fileGroupIndex) grow() {
@@ -183,32 +235,45 @@ func (t *fileGroupIndex) grow() {
 	if len(t.slots) == 0 {
 		newCap = fileGroupIndexInitCap
 	} else {
-		if len(t.slots) > maxInt/2 {
+		if len(t.slots) > (maxInt-swissGroupWidth)/2 {
 			panic("query: file group index capacity overflow")
 		}
 		newCap = len(t.slots) * 2
 	}
+	newCtrl := make([]byte, newCap+swissGroupWidth)
+	fillFileGroupIndexCtrlEmpty(newCtrl)
 	newSlots := make([]fileGroupIndexSlot, newCap)
-	const newGen = uint32(1)
+	newMask := uint(newCap/swissGroupWidth - 1)
 	if t.count > 0 {
-		oldGen := t.gen
-		mask := uint(newCap - 1)
-		for _, s := range t.slots {
-			if s.gen != oldGen {
+		oldCtrl := t.ctrl
+		oldSlots := t.slots
+		for i := range oldSlots {
+			h2 := oldCtrl[i]
+			if h2 == swissCtrlEmpty {
 				continue
 			}
-			pos := uint(s.hash) & mask
-			for newSlots[pos].gen == newGen {
-				pos = (pos + 1) & mask
-			}
-			newSlots[pos] = fileGroupIndexSlot{
-				gen:     newGen,
-				hash:    s.hash,
-				groupID: s.groupID,
+			s := oldSlots[i]
+			g := uint(s.hash>>7) & newMask
+			step := uint(1)
+			for {
+				base := g * swissGroupWidth
+				grp := (*[16]byte)(newCtrl[base:])
+				if empty := swissMatchEmpty(grp); empty != 0 {
+					idx := base + uint(bits.TrailingZeros16(empty))
+					newCtrl[idx] = h2
+					if idx < swissGroupWidth {
+						newCtrl[uint(newCap)+idx] = h2
+					}
+					newSlots[idx] = s
+					break
+				}
+				g = (g + step) & newMask
+				step++
 			}
 		}
 	}
+	t.ctrl = newCtrl
 	t.slots = newSlots
-	t.gen = newGen
-	t.limit = newCap/10*7 + (newCap%10)*7/10
+	t.groupMask = newMask
+	t.limit = (newCap * int(swissMaxLoadNum)) / int(swissMaxLoadDen)
 }

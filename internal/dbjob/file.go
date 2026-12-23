@@ -175,7 +175,11 @@ func (f *FileStore) SwapJobs(ctx context.Context, old, next []byte) (bool, error
 	if len(next) > MaxBytes || len(next) == 0 {
 		return false, ErrJobDirectory
 	}
-	buf := make([]byte, header+len(next))
+	total := header + len(next)
+	if cap(f.scratch) < total {
+		f.scratch = make([]byte, total, min(header+MaxBytes, max(4096, total*2)))
+	}
+	buf := f.scratch[:total]
 	copy(buf[header:], next)
 	return true, f.write(buf)
 }
@@ -203,6 +207,7 @@ func (f *FileStore) apply(ctx context.Context, stage bool, change func(*director
 func (f *FileStore) prepare(change func(*directory) (bool, error)) ([]byte, error) {
 	d := &f.dir
 	*d = directory{}
+	cleared := 0
 	if len(f.current) > 0 {
 		if len(f.current) < 13 {
 			return nil, ErrJobDirectory
@@ -214,26 +219,35 @@ func (f *FileStore) prepare(change func(*directory) (bool, error)) ([]byte, erro
 		if cap(f.rows) < n {
 			f.rows = make([]Record, max(n, historyLimit+4))
 		}
-		if err := decodeInto(f.current, d, f.rows); err != nil {
+		cleared = n
+		if err := decodeInto(f.current, d, f.rows[:n]); err != nil {
+			clear(f.rows[:n])
+			*d = directory{}
 			return nil, err
 		}
 	}
-	defer func() { clear(f.rows); *d = directory{} }()
+	defer func() {
+		if cleared > 0 {
+			clear(f.rows[:cleared])
+		}
+		*d = directory{}
+	}()
 	changed, err := change(d)
 	if !changed || err != nil {
 		return nil, err
 	}
 	d.Revision++
-	if cap(f.scratch) < header {
-		f.scratch = make([]byte, header, 4096)
+	size, err := encodeSize(d)
+	if err != nil {
+		return nil, err
+	}
+	total := header + size
+	if cap(f.scratch) < total {
+		f.scratch = make([]byte, total, min(header+MaxBytes, max(4096, total*2)))
 	}
 	raw, err := encodeInto(f.scratch[header:header], d)
 	if err != nil {
 		return nil, err
-	}
-	if cap(f.scratch) < header+len(raw) {
-		f.scratch = make([]byte, header+len(raw), min(header+MaxBytes, header+len(raw)*2))
-		copy(f.scratch[header:], raw)
 	}
 	return f.scratch[:header+len(raw)], nil
 }

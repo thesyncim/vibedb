@@ -391,7 +391,7 @@ type chunkStreamWriter struct {
 	buf            []byte
 	blobBuf        []byte
 	compBuf        []byte
-	lz4Comp        lz4.Compressor
+	lz4Comp        *lz4.Compressor
 	entries        []ChunkRecipeEntry
 	reusedChunks   uint64
 	newChunks      uint64
@@ -523,7 +523,10 @@ func (w *chunkStreamWriter) flushChunk() error {
 	}
 
 	// Encode and atomically persist the new content-addressed chunk blob.
-	encoded, _, nextCompBuf, err := encodeChunkBlob(w.blobBuf[:0], raw, chunkHash, w.compressLZ4, &w.lz4Comp, w.compBuf)
+	if w.compressLZ4 && w.lz4Comp == nil {
+		w.lz4Comp = new(lz4.Compressor)
+	}
+	encoded, _, nextCompBuf, err := encodeChunkBlob(w.blobBuf[:0], raw, chunkHash, w.compressLZ4, w.lz4Comp, w.compBuf)
 	if err != nil {
 		return err
 	}

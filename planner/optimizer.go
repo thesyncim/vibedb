@@ -125,9 +125,12 @@ type Optimizer struct {
 	Model     Model
 	Objective Objective
 
-	cache         map[bestKey]uint32
+	cacheSlots    []cacheSlot
+	cacheGen      uint32
+	cacheCount    int
 	cacheEntries  []bestEntry
 	active        map[bestKey]uint32
+	activeInMap   bool
 	activeEntries []activeEntry
 	childScratch  []*Plan
 	plans         uint32
@@ -168,6 +171,13 @@ func (o *Optimizer) Statistics() OptimizerStatistics {
 	return o.stats
 }
 
+type cacheSlot struct {
+	hash  uint64
+	group GroupID
+	index uint32
+	gen   uint32
+}
+
 type bestKey struct {
 	group GroupID
 	hash  uint64
@@ -181,11 +191,15 @@ type bestEntry struct {
 }
 
 type activeEntry struct {
+	key      bestKey
 	required PhysicalProperties
 	next     uint32
 }
 
-const noPropertyEntry = ^uint32(0)
+const (
+	noPropertyEntry      = ^uint32(0)
+	activeStackThreshold = 16
+)
 
 // Optimize explores rules, then returns the cheapest plan satisfying required.
 func (o *Optimizer) Optimize(ctx context.Context, root GroupID, required PhysicalProperties) (*Plan, error) {
@@ -229,18 +243,21 @@ func (o *Optimizer) Optimize(ctx context.Context, root GroupID, required Physica
 	if !o.Objective.valid() {
 		return nil, ErrInvalidObjective
 	}
-	if o.cache == nil {
-		o.cache = make(map[bestKey]uint32, o.Memo.GroupCount())
-	} else {
-		clear(o.cache)
+	o.cacheGen++
+	if o.cacheGen == 0 {
+		clear(o.cacheSlots)
+		o.cacheGen = 1
+	}
+	o.cacheCount = 0
+	if len(o.cacheSlots) == 0 {
+		o.growCache(max(32, nextIndexPow2(o.Memo.GroupCount()*2)))
 	}
 	clear(o.cacheEntries)
 	o.cacheEntries = o.cacheEntries[:0]
-	if o.active == nil {
-		o.active = make(map[bestKey]uint32)
-	} else {
+	if len(o.active) != 0 {
 		clear(o.active)
 	}
+	o.activeInMap = false
 	clear(o.activeEntries)
 	o.activeEntries = o.activeEntries[:0]
 	clear(o.childScratch)
@@ -273,13 +290,127 @@ func (o *Optimizer) optimizeGroup(group GroupID, required PhysicalProperties, up
 	}
 	o.depth++
 	o.stats.PeakSearchDepth = max(o.stats.PeakSearchDepth, o.depth)
-	defer func() { o.depth-- }()
+	plan, err := o.optimizeGroupBody(group, required, upperBound)
+	o.depth--
+	return plan, err
+}
+
+func (o *Optimizer) lookupCache(key bestKey) (uint32, bool) {
+	if len(o.cacheSlots) == 0 {
+		return noPropertyEntry, false
+	}
+	mask := uint64(len(o.cacheSlots) - 1)
+	for pos := key.hash & mask; ; pos = (pos + 1) & mask {
+		slot := o.cacheSlots[pos]
+		if slot.gen != o.cacheGen {
+			return noPropertyEntry, false
+		}
+		if slot.hash == key.hash && slot.group == key.group {
+			return slot.index, true
+		}
+	}
+}
+
+func (o *Optimizer) setCacheHead(key bestKey, index uint32) {
+	if len(o.cacheSlots) == 0 {
+		o.growCache(32)
+	} else if (o.cacheCount+1)*10 > len(o.cacheSlots)*7 {
+		o.growCache(len(o.cacheSlots) * 2)
+	}
+	mask := uint64(len(o.cacheSlots) - 1)
+	for pos := key.hash & mask; ; pos = (pos + 1) & mask {
+		slot := &o.cacheSlots[pos]
+		if slot.gen != o.cacheGen {
+			*slot = cacheSlot{hash: key.hash, group: key.group, index: index, gen: o.cacheGen}
+			o.cacheCount++
+			return
+		}
+		if slot.hash == key.hash && slot.group == key.group {
+			slot.index = index
+			return
+		}
+	}
+}
+
+func (o *Optimizer) growCache(size int) {
+	old := o.cacheSlots
+	next := make([]cacheSlot, size)
+	gen := o.cacheGen
+	if gen == 0 {
+		gen = 1
+		o.cacheGen = 1
+	}
+	mask := uint64(size - 1)
+	for _, slot := range old {
+		if slot.gen != gen {
+			continue
+		}
+		pos := slot.hash & mask
+		for next[pos].gen == gen {
+			pos = (pos + 1) & mask
+		}
+		next[pos] = slot
+	}
+	o.cacheSlots = next
+}
+
+func (o *Optimizer) pushActive(key bestKey, required PhysicalProperties) uint32 {
+	activeIndex := uint32(len(o.activeEntries))
+	if !o.activeInMap && len(o.activeEntries) < activeStackThreshold {
+		o.activeEntries = append(o.activeEntries, activeEntry{
+			key: key, required: required, next: noPropertyEntry,
+		})
+		return activeIndex
+	}
+	if !o.activeInMap {
+		if o.active == nil {
+			o.active = make(map[bestKey]uint32, activeStackThreshold*2)
+		}
+		for i := range o.activeEntries {
+			e := &o.activeEntries[i]
+			if head, exists := o.active[e.key]; exists {
+				e.next = head
+			} else {
+				e.next = noPropertyEntry
+			}
+			o.active[e.key] = uint32(i)
+		}
+		o.activeInMap = true
+	}
+	activeNext := noPropertyEntry
+	if head, exists := o.active[key]; exists {
+		activeNext = head
+	}
+	o.activeEntries = append(o.activeEntries, activeEntry{
+		key: key, required: required, next: activeNext,
+	})
+	o.active[key] = activeIndex
+	return activeIndex
+}
+
+func (o *Optimizer) popActive(activeIndex uint32, key bestKey) {
+	if o.activeInMap {
+		entry := o.activeEntries[activeIndex]
+		if entry.next == noPropertyEntry {
+			delete(o.active, key)
+		} else {
+			o.active[key] = entry.next
+		}
+		if len(o.active) == 0 {
+			o.activeInMap = false
+		}
+	}
+	o.activeEntries[activeIndex] = activeEntry{}
+	o.activeEntries = o.activeEntries[:activeIndex]
+}
+
+func (o *Optimizer) optimizeGroupBody(group GroupID, required PhysicalProperties, upperBound float64) (*Plan, error) {
 	if err := o.ctx.Err(); err != nil {
 		return nil, err
 	}
 	key := bestKey{group: group, hash: required.hash(o.Memo.indexSalt)}
-	for index, exists := o.cache[key]; exists; {
-		entry := o.cacheEntries[index]
+	for index, exists := o.lookupCache(key); exists; {
+		entry := &o.cacheEntries[index]
 		if entry.required.Equal(required) {
 			if entry.plan != nil {
 				o.stats.PropertyCacheHits++
@@ -304,15 +435,24 @@ func (o *Optimizer) optimizeGroup(group GroupID, required PhysicalProperties, up
 		}
 		index = entry.next
 	}
-	for index, exists := o.active[key]; exists; {
-		active := o.activeEntries[index]
-		if active.required.Equal(required) {
-			return nil, fmt.Errorf("%w: cyclic dependency at group %d requiring %s", ErrInvalidMemo, group, required.String())
+	if !o.activeInMap {
+		for i := range o.activeEntries {
+			active := &o.activeEntries[i]
+			if active.key.hash == key.hash && active.key.group == key.group && active.required.Equal(required) {
+				return nil, fmt.Errorf("%w: cyclic dependency at group %d requiring %s", ErrInvalidMemo, group, required.String())
+			}
 		}
-		if active.next == noPropertyEntry {
-			break
+	} else {
+		for index, exists := o.active[key]; exists; {
+			active := &o.activeEntries[index]
+			if active.required.Equal(required) {
+				return nil, fmt.Errorf("%w: cyclic dependency at group %d requiring %s", ErrInvalidMemo, group, required.String())
+			}
+			if active.next == noPropertyEntry {
+				break
+			}
+			index = active.next
 		}
-		index = active.next
 	}
 	if o.stats.PropertyStates >= o.Memo.limits.MaxPropertyStates {
 		return nil, fmt.Errorf("%w: property states reached %d", ErrSearchBudget, o.Memo.limits.MaxPropertyStates)
@@ -325,25 +465,13 @@ func (o *Optimizer) optimizeGroup(group GroupID, required PhysicalProperties, up
 		return nil, err
 	}
 	o.stats.PropertyStates++
-	activeNext := noPropertyEntry
-	if head, exists := o.active[key]; exists {
-		activeNext = head
-	}
-	activeIndex := uint32(len(o.activeEntries))
-	o.activeEntries = append(o.activeEntries, activeEntry{
-		required: required, next: activeNext,
-	})
-	o.active[key] = activeIndex
-	defer func() {
-		entry := o.activeEntries[activeIndex]
-		if entry.next == noPropertyEntry {
-			delete(o.active, key)
-		} else {
-			o.active[key] = entry.next
-		}
-		o.activeEntries[activeIndex] = activeEntry{}
-		o.activeEntries = o.activeEntries[:activeIndex]
-	}()
+	activeIndex := o.pushActive(key, required)
+	best, err := o.searchGroup(group, required, upperBound, key)
+	o.popActive(activeIndex, key)
+	return best, err
+}
+
+func (o *Optimizer) searchGroup(group GroupID, required PhysicalProperties, upperBound float64, key bestKey) (*Plan, error) {
 
 	var best *Plan
 	localBound := upperBound
@@ -485,7 +613,8 @@ func (o *Optimizer) nonMemoryScore(cost Cost) float64 {
 }
 
 func (o *Optimizer) upsertCacheEntry(key bestKey, required PhysicalProperties, plan *Plan, prunedBound float64) {
-	for index, exists := o.cache[key]; exists; {
+	head, exists := o.lookupCache(key)
+	for index := head; exists; {
 		entry := &o.cacheEntries[index]
 		if entry.required.Equal(required) {
 			if plan != nil {
@@ -502,14 +631,14 @@ func (o *Optimizer) upsertCacheEntry(key bestKey, required PhysicalProperties, p
 		index = entry.next
 	}
 	next := noPropertyEntry
-	if head, exists := o.cache[key]; exists {
+	if exists {
 		next = head
 	}
 	index := uint32(len(o.cacheEntries))
 	o.cacheEntries = append(o.cacheEntries, bestEntry{
 		required: clonePhysicalProperties(required), plan: plan, prunedBound: prunedBound, next: next,
 	})
-	o.cache[key] = index
+	o.setCacheHead(key, index)
 	o.stats.PropertyCacheEntries++
 }
 
@@ -738,16 +867,20 @@ func betterPlan(candidate, current *Plan, objective Objective) bool {
 	}
 	// Stable dimension comparisons avoid a platform-dependent winner if two
 	// weighted sums round to the same float.
-	for _, pair := range [][2]float64{
-		{candidate.Cost.Network, current.Cost.Network},
-		{candidate.Cost.IO, current.Cost.IO},
-		{candidate.Cost.CPU, current.Cost.CPU},
-		{candidate.Cost.Startup, current.Cost.Startup},
-		{candidate.Cost.Memory, current.Cost.Memory},
-	} {
-		if pair[0] != pair[1] {
-			return pair[0] < pair[1]
-		}
+	if candidate.Cost.Network != current.Cost.Network {
+		return candidate.Cost.Network < current.Cost.Network
+	}
+	if candidate.Cost.IO != current.Cost.IO {
+		return candidate.Cost.IO < current.Cost.IO
+	}
+	if candidate.Cost.CPU != current.Cost.CPU {
+		return candidate.Cost.CPU < current.Cost.CPU
+	}
+	if candidate.Cost.Startup != current.Cost.Startup {
+		return candidate.Cost.Startup < current.Cost.Startup
+	}
+	if candidate.Cost.Memory != current.Cost.Memory {
+		return candidate.Cost.Memory < current.Cost.Memory
 	}
 	if candidate.fingerprint.high != current.fingerprint.high {
 		return candidate.fingerprint.high < current.fingerprint.high

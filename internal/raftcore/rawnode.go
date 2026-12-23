@@ -38,8 +38,16 @@ type RawNode struct {
 
 	// Mutable fields.
 	prevSoftSt     *SoftState
-	prevHardSt     *pb.HardState
+	prevTerm       uint64
+	prevVote       uint64
+	prevCommit     uint64
+	hardStateSlots [2]hardStateSlab
+	hardStateIdx   uint8
+	lastReadyMsgs  []*pb.Message
 	stepsOnAdvance []*pb.Message
+	proposeBox     proposeSlot
+	appendRespBox  msgSlab
+	applyRespBox   msgSlab
 }
 
 // NewRawNode instantiates a RawNode from the given configuration.
@@ -52,14 +60,33 @@ type RawNode struct {
 func NewRawNode(config *Config) (*RawNode, error) {
 	r := newRaft(config)
 	r.recycle = config.AsyncStorageWrites
+	r.raftLog.unstable.syncReuse = !config.AsyncStorageWrites && !StateTraceDeployed
 	rn := &RawNode{
 		raft: r,
 	}
 	rn.asyncStorageWrites = config.AsyncStorageWrites
 	ss := r.softState()
 	rn.prevSoftSt = &ss
-	rn.prevHardSt = r.hardState()
+	rn.prevTerm = r.Term
+	rn.prevVote = r.Vote
+	rn.prevCommit = r.raftLog.committed
 	return rn, nil
+}
+
+func (rn *RawNode) nextHardState(r *raft) *pb.HardState {
+	if rn.asyncStorageWrites || StateTraceDeployed {
+		return r.hardState()
+	}
+	s := &rn.hardStateSlots[rn.hardStateIdx&1]
+	s.term = r.Term
+	s.vote = r.Vote
+	s.commit = r.raftLog.committed
+	s.hs = pb.HardState{
+		Term:   &s.term,
+		Vote:   &s.vote,
+		Commit: &s.commit,
+	}
+	return &s.hs
 }
 
 // Tick advances the internal logical clock by a single tick.
@@ -90,11 +117,16 @@ func (rn *RawNode) Campaign() error {
 
 // Propose proposes data be appended to the raft log.
 func (rn *RawNode) Propose(data []byte) error {
-	return rn.raft.Step(&pb.Message{
-		Type:    pb.MsgProp.Enum(),
-		From:    new(rn.raft.id),
-		Entries: []*pb.Entry{{Data: data}},
-	})
+	p := &rn.proposeBox
+	p.from = rn.raft.id
+	p.entry = pb.Entry{Data: data}
+	p.entries[0] = &p.entry
+	p.msg = pb.Message{
+		Type:    &ptrMsgProp,
+		From:    &p.from,
+		Entries: p.entries[:],
+	}
+	return rn.raft.Step(&p.msg)
 }
 
 // ProposeConfChange proposes a config change. See (Node).ProposeConfChange for
@@ -120,7 +152,7 @@ func (rn *RawNode) Step(m *pb.Message) error {
 	if IsLocalMsg(m.GetType()) && !IsLocalMsgTarget(m.GetFrom()) {
 		return ErrStepLocalMsg
 	}
-	if IsResponseMsg(m.GetType()) && !IsLocalMsgTarget(m.GetFrom()) && rn.raft.trk.Progress[m.GetFrom()] == nil {
+	if IsResponseMsg(m.GetType()) && !IsLocalMsgTarget(m.GetFrom()) && rn.raft.lookupProgress(m.GetFrom()) == nil {
 		return ErrStepPeerNotFound
 	}
 	return rn.raft.Step(m)
@@ -151,8 +183,8 @@ func (rn *RawNode) readyWithoutAccept() Ready {
 		escapingSoftSt := softSt
 		rd.SoftState = &escapingSoftSt
 	}
-	if r.Term != rn.prevHardSt.GetTerm() || r.Vote != rn.prevHardSt.GetVote() || r.raftLog.committed != rn.prevHardSt.GetCommit() {
-		rd.HardState = r.hardState()
+	if r.Term != rn.prevTerm || r.Vote != rn.prevVote || r.raftLog.committed != rn.prevCommit {
+		rd.HardState = rn.nextHardState(r)
 	}
 	if r.raftLog.hasNextUnstableSnapshot() {
 		rd.Snapshot = r.raftLog.nextUnstableSnapshot()
@@ -160,7 +192,7 @@ func (rn *RawNode) readyWithoutAccept() Ready {
 	if len(r.readStates) != 0 {
 		rd.ReadStates = r.readStates
 	}
-	rd.MustSync = MustSync(r.hardState(), rn.prevHardSt, len(rd.Entries))
+	rd.MustSync = len(rd.Entries) != 0 || r.Vote != rn.prevVote || r.Term != rn.prevTerm
 
 	if rn.asyncStorageWrites {
 		// If async storage writes are enabled, enqueue messages to
@@ -223,177 +255,91 @@ func needStorageAppendRespMsg(r *raft, rd Ready) bool {
 // that should be delivered after the rest of the message is processed. Used
 // with AsyncStorageWrites.
 func newStorageAppendMsg(r *raft, rd Ready) *pb.Message {
-	m := &pb.Message{
-		Type:    pb.MsgStorageAppend.Enum(),
-		To:      new(LocalAppendThread),
-		From:    new(r.id),
+	s := new(msgSlab)
+	s.from = r.id
+	s.msg = pb.Message{
+		Type:    &ptrMsgStorageAppend,
+		To:      &ptrLocalAppend,
+		From:    &s.from,
 		Entries: rd.Entries,
 	}
 	if !IsEmptyHardState(rd.HardState) {
-		// If the Ready includes a HardState update, assign each of its fields
-		// to the corresponding fields in the Message. This allows clients to
-		// reconstruct the HardState and save it to stable storage.
-		//
-		// If the Ready does not include a HardState update, make sure to not
-		// assign a value to any of the fields so that a HardState reconstructed
-		// from them will be empty (return true from raft.IsEmptyHardState).
-		m.Term = new(rd.GetTerm())
-		m.Vote = new(rd.GetVote())
-		m.Commit = new(rd.GetCommit())
+		s.term = rd.GetTerm()
+		s.vote = rd.GetVote()
+		s.commit = rd.GetCommit()
+		s.msg.Term = &s.term
+		s.msg.Vote = &s.vote
+		s.msg.Commit = &s.commit
 	}
 	if !IsEmptySnap(rd.Snapshot) {
-		m.Snapshot = rd.Snapshot
+		s.msg.Snapshot = rd.Snapshot
 	}
-	// Attach all messages in msgsAfterAppend as responses to be delivered after
-	// the message is processed, along with a self-directed MsgStorageAppendResp
-	// to acknowledge the entry stability.
-	//
-	// NB: it is important for performance that MsgStorageAppendResp message be
-	// handled after self-directed MsgAppResp messages on the leader (which will
-	// be contained in msgsAfterAppend). This ordering allows the MsgAppResp
-	// handling to use a fast-path in r.raftLog.term() before the newly appended
-	// entries are removed from the unstable log.
-	m.Responses = r.msgsAfterAppend
+	s.msg.Responses = r.msgsAfterAppend
 	if needStorageAppendRespMsg(r, rd) {
-		resp := newStorageAppendRespMsg(r, rd)
-		m.Responses = append(m.GetResponses(), resp)
+		resp := newStorageAppendRespMsgInto(new(msgSlab), r, rd)
+		s.msg.Responses = append(s.msg.GetResponses(), resp)
 	}
-	return m
+	return &s.msg
 }
 
-// newStorageAppendRespMsg creates the message that should be returned to node
-// after the unstable log entries, hard state, and snapshot in the current Ready
-// (along with those in all prior Ready structs) have been saved to stable
-// storage.
 func newStorageAppendRespMsg(r *raft, rd Ready) *pb.Message {
-	m := &pb.Message{
-		Type: pb.MsgStorageAppendResp.Enum(),
-		To:   new(r.id),
-		From: new(LocalAppendThread),
-		// Dropped after term change, see below.
-		Term: new(r.Term),
+	return newStorageAppendRespMsgInto(new(msgSlab), r, rd)
+}
+
+func newStorageAppendRespMsgInto(s *msgSlab, r *raft, rd Ready) *pb.Message {
+	s.to = r.id
+	s.term = r.Term
+	s.msg = pb.Message{
+		Type: &ptrMsgStorageAppendResp,
+		To:   &s.to,
+		From: &ptrLocalAppend,
+		Term: &s.term,
 	}
 	if r.raftLog.hasNextOrInProgressUnstableEnts() {
-		// If the raft log has unstable entries, attach the last index and term of the
-		// append to the response message. This (index, term) tuple will be handed back
-		// and consulted when the stability of those log entries is signaled to the
-		// unstable. If the (index, term) match the unstable log by the time the
-		// response is received (unstable.stableTo), the unstable log can be truncated.
-		//
-		// However, with just this logic, there would be an ABA problem[^1] that could
-		// lead to the unstable log and the stable log getting out of sync temporarily
-		// and leading to an inconsistent view. Consider the following example with 5
-		// nodes, A B C D E:
-		//
-		//  1. A is the leader.
-		//  2. A proposes some log entries but only B receives these entries.
-		//  3. B gets the Ready and the entries are appended asynchronously.
-		//  4. A crashes and C becomes leader after getting a vote from D and E.
-		//  5. C proposes some log entries and B receives these entries, overwriting the
-		//     previous unstable log entries that are in the process of being appended.
-		//     The entries have a larger term than the previous entries but the same
-		//     indexes. It begins appending these new entries asynchronously.
-		//  6. C crashes and A restarts and becomes leader again after getting the vote
-		//     from D and E.
-		//  7. B receives the entries from A which are the same as the ones from step 2,
-		//     overwriting the previous unstable log entries that are in the process of
-		//     being appended from step 5. The entries have the original terms and
-		//     indexes from step 2. Recall that log entries retain their original term
-		//     numbers when a leader replicates entries from previous terms. It begins
-		//     appending these new entries asynchronously.
-		//  8. The asynchronous log appends from the first Ready complete and stableTo
-		//     is called.
-		//  9. However, the log entries from the second Ready are still in the
-		//     asynchronous append pipeline and will overwrite (in stable storage) the
-		//     entries from the first Ready at some future point. We can't truncate the
-		//     unstable log yet or a future read from Storage might see the entries from
-		//     step 5 before they have been replaced by the entries from step 7.
-		//     Instead, we must wait until we are sure that the entries are stable and
-		//     that no in-progress appends might overwrite them before removing entries
-		//     from the unstable log.
-		//
-		// To prevent these kinds of problems, we also attach the current term to the
-		// MsgStorageAppendResp (above). If the term has changed by the time the
-		// MsgStorageAppendResp if returned, the response is ignored and the unstable
-		// log is not truncated. The unstable log is only truncated when the term has
-		// remained unchanged from the time that the MsgStorageAppend was sent to the
-		// time that the MsgStorageAppendResp is received, indicating that no-one else
-		// is in the process of truncating the stable log.
-		//
-		// However, this replaces a correctness problem with a liveness problem. If we
-		// only attempted to truncate the unstable log when appending new entries but
-		// also occasionally dropped these responses, then quiescence of new log entries
-		// could lead to the unstable log never being truncated.
-		//
-		// To combat this, we attempt to truncate the log on all MsgStorageAppendResp
-		// messages where the unstable log is not empty, not just those associated with
-		// entry appends. This includes MsgStorageAppendResp messages associated with an
-		// updated HardState, which occur after a term change.
-		//
-		// In other words, we set Index and LogTerm in a block that looks like:
-		//
-		//  if r.raftLog.hasNextOrInProgressUnstableEnts() { ... }
-		//
-		// not like:
-		//
-		//  if len(rd.Entries) > 0 { ... }
-		//
-		// To do so, we attach r.raftLog.lastIndex() and r.raftLog.lastTerm(), not the
-		// (index, term) of the last entry in rd.Entries. If rd.Entries is not empty,
-		// these will be the same. However, if rd.Entries is empty, we still want to
-		// attest that this (index, term) is correct at the current term, in case the
-		// MsgStorageAppend that contained the last entry in the unstable slice carried
-		// an earlier term and was dropped.
-		//
-		// A MsgStorageAppend with a new term is emitted on each term change. This is
-		// the same condition that causes MsgStorageAppendResp messages with earlier
-		// terms to be ignored. As a result, we are guaranteed that, assuming a bounded
-		// number of term changes, there will eventually be a MsgStorageAppendResp
-		// message that is not ignored. This means that entries in the unstable log
-		// which have been appended to stable storage will eventually be truncated and
-		// dropped from memory.
-		//
-		// [^1]: https://en.wikipedia.org/wiki/ABA_problem
 		last := r.raftLog.lastEntryID()
-		m.Index = new(last.index)
-		m.LogTerm = new(last.term)
+		s.index = last.index
+		s.logTerm = last.term
+		s.msg.Index = &s.index
+		s.msg.LogTerm = &s.logTerm
 	}
 	if !IsEmptySnap(rd.Snapshot) {
-		m.Snapshot = rd.Snapshot
+		s.msg.Snapshot = rd.Snapshot
 	}
-	return m
+	return &s.msg
 }
 
 func needStorageApplyMsg(rd Ready) bool     { return len(rd.CommittedEntries) > 0 }
 func needStorageApplyRespMsg(rd Ready) bool { return needStorageApplyMsg(rd) }
 
-// newStorageApplyMsg creates the message that should be sent to the local
-// apply thread to instruct it to apply committed log entries. The message
-// also carries a response that should be delivered after the rest of the
-// message is processed. Used with AsyncStorageWrites.
 func newStorageApplyMsg(r *raft, rd Ready) *pb.Message {
 	ents := rd.CommittedEntries
-	return &pb.Message{
-		Type:      pb.MsgStorageApply.Enum(),
-		To:        new(LocalApplyThread),
-		From:      new(r.id),
-		Term:      new(uint64(0)), // committed entries don't apply under a specific term
+	s := new(msgSlab)
+	s.from = r.id
+	s.msg = pb.Message{
+		Type:      &ptrMsgStorageApply,
+		To:        &ptrLocalApply,
+		From:      &s.from,
+		Term:      &ptrZeroU64,
 		Entries:   ents,
-		Responses: []*pb.Message{newStorageApplyRespMsg(r, ents)},
+		Responses: []*pb.Message{newStorageApplyRespMsgInto(new(msgSlab), r, ents)},
 	}
+	return &s.msg
 }
 
-// newStorageApplyRespMsg creates the message that should be returned to node
-// after the committed entries in the current Ready (along with those in all
-// prior Ready structs) have been applied to the local state machine.
 func newStorageApplyRespMsg(r *raft, ents []*pb.Entry) *pb.Message {
-	return &pb.Message{
-		Type:    pb.MsgStorageApplyResp.Enum(),
-		To:      new(r.id),
-		From:    new(LocalApplyThread),
-		Term:    new(uint64(0)), // committed entries don't apply under a specific term
+	return newStorageApplyRespMsgInto(new(msgSlab), r, ents)
+}
+
+func newStorageApplyRespMsgInto(s *msgSlab, r *raft, ents []*pb.Entry) *pb.Message {
+	s.to = r.id
+	s.msg = pb.Message{
+		Type:    &ptrMsgStorageApplyResp,
+		To:      &s.to,
+		From:    &ptrLocalApply,
+		Term:    &ptrZeroU64,
 		Entries: ents,
 	}
+	return &s.msg
 }
 
 // acceptReady is called when the consumer of the RawNode has decided to go
@@ -404,7 +350,10 @@ func (rn *RawNode) acceptReady(rd Ready) {
 		rn.prevSoftSt = rd.SoftState
 	}
 	if !IsEmptyHardState(rd.HardState) {
-		rn.prevHardSt = rd.HardState
+		rn.prevTerm = rd.GetTerm()
+		rn.prevVote = rd.GetVote()
+		rn.prevCommit = rd.GetCommit()
+		rn.hardStateIdx ^= 1
 	}
 	if len(rd.ReadStates) != 0 {
 		rn.raft.readStates = nil
@@ -419,16 +368,22 @@ func (rn *RawNode) acceptReady(rd Ready) {
 			}
 		}
 		if needStorageAppendRespMsg(rn.raft, rd) {
-			m := newStorageAppendRespMsg(rn.raft, rd)
+			m := newStorageAppendRespMsgInto(&rn.appendRespBox, rn.raft, rd)
 			rn.stepsOnAdvance = append(rn.stepsOnAdvance, m)
 		}
 		if needStorageApplyRespMsg(rd) {
-			m := newStorageApplyRespMsg(rn.raft, rd.CommittedEntries)
+			m := newStorageApplyRespMsgInto(&rn.applyRespBox, rn.raft, rd.CommittedEntries)
 			rn.stepsOnAdvance = append(rn.stepsOnAdvance, m)
 		}
 	}
 	rn.raft.msgs = nil
-	rn.raft.msgsAfterAppend = nil
+	if !rn.asyncStorageWrites {
+		rn.lastReadyMsgs = rd.Messages
+		clear(rn.raft.msgsAfterAppend)
+		rn.raft.msgsAfterAppend = rn.raft.msgsAfterAppend[:0]
+	} else {
+		rn.raft.msgsAfterAppend = nil
+	}
 	rn.raft.raftLog.acceptUnstable()
 	if len(rd.CommittedEntries) > 0 {
 		ents := rd.CommittedEntries
@@ -453,7 +408,7 @@ func (rn *RawNode) HasReady() bool {
 	if softSt := r.softState(); softSt != *rn.prevSoftSt {
 		return true
 	}
-	if hardSt := r.hardState(); !IsEmptyHardState(hardSt) && !isHardStateEqual(hardSt, rn.prevHardSt) {
+	if r.Term != rn.prevTerm || r.Vote != rn.prevVote || r.raftLog.committed != rn.prevCommit {
 		return true
 	}
 	if r.raftLog.hasNextUnstableSnapshot() {
@@ -485,9 +440,31 @@ func (rn *RawNode) Advance(_ Ready) {
 	}
 	for i, m := range rn.stepsOnAdvance {
 		_ = rn.raft.Step(m)
+		for j := range rn.raft.selfAckSlots {
+			if m == &rn.raft.selfAckSlots[j].msg {
+				rn.raft.selfAckSlots[j].msg = pb.Message{}
+				rn.raft.selfAckSlots[j].busy = false
+				break
+			}
+		}
 		rn.stepsOnAdvance[i] = nil
 	}
 	rn.stepsOnAdvance = rn.stepsOnAdvance[:0]
+	if msgs := rn.lastReadyMsgs; msgs != nil {
+		if rn.raft.syncMsgBusy != 0 {
+			for _, m := range msgs {
+				rn.raft.releaseSyncMsg(m)
+			}
+		}
+		if rn.raft.msgs == nil && cap(msgs) <= 8 {
+			clear(msgs)
+			rn.raft.msgs = msgs[:0]
+		}
+		rn.lastReadyMsgs = nil
+	}
+	if rn.raft.raftLog.unstable.syncReuse {
+		rn.raft.raftLog.unstable.releaseSyncBase()
+	}
 }
 
 // Status returns the current status of the given group. This allocates, see
@@ -502,6 +479,44 @@ func (rn *RawNode) Status() Status {
 func (rn *RawNode) BasicStatus() BasicStatus {
 	return getBasicStatus(rn.raft)
 }
+
+// ScalarStatus holds the fixed-width fields of BasicStatus without allocating
+// a pb.HardState on the heap.
+type ScalarStatus struct {
+	Term           uint64
+	Commit         uint64
+	Lead           uint64
+	Applied        uint64
+	LeadTransferee uint64
+	RaftState      StateType
+}
+
+// ScalarStatus returns the fixed-width fields of BasicStatus without allocating.
+func (rn *RawNode) ScalarStatus() ScalarStatus {
+	r := rn.raft
+	return ScalarStatus{
+		Term:           r.Term,
+		Commit:         r.raftLog.committed,
+		Lead:           r.lead,
+		Applied:        r.raftLog.applied,
+		LeadTransferee: r.leadTransferee,
+		RaftState:      r.state,
+	}
+}
+
+// TermAndState returns the current term and Raft role without allocating.
+func (rn *RawNode) TermAndState() (uint64, StateType) {
+	return rn.raft.Term, rn.raft.state
+}
+
+// Term returns the current Raft term without allocating.
+func (rn *RawNode) Term() uint64 { return rn.raft.Term }
+
+// RaftState returns the current Raft role without allocating.
+func (rn *RawNode) RaftState() StateType { return rn.raft.state }
+
+// CommitIndex returns the current Raft commit index without allocating.
+func (rn *RawNode) CommitIndex() uint64 { return rn.raft.raftLog.committed }
 
 // ProgressType indicates the type of replica a Progress corresponds to.
 type ProgressType = upstream.ProgressType

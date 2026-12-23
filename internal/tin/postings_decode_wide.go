@@ -36,8 +36,9 @@ func addOneU32(dst []uint32) {
 		ones := archsimd.BroadcastUint32x4(1)
 		i := 0
 		for ; i+4 <= len(dst); i += 4 {
-			v := archsimd.LoadUint32x4(dst[i : i+4])
-			v.Add(ones).Store(dst[i : i+4])
+			p := (*[4]uint32)(dst[i : i+4])
+			v := archsimd.LoadUint32x4Array(p)
+			v.Add(ones).StoreArray(p)
 		}
 		for ; i < len(dst); i++ {
 			dst[i]++
@@ -57,15 +58,17 @@ func u32ToF64Plus1Wide(src []uint32, dst []float64) {
 		return
 	}
 	_ = dst[n-1]
+	dst = dst[:n]
 	magicHi := archsimd.BroadcastUint32x4(0x43300000)
 	bias := archsimd.BroadcastFloat64x2((1 << 52) - 1)
 	i := 0
 	for ; i+4 <= n; i += 4 {
-		v := archsimd.LoadUint32x4(src[i : i+4])
+		v := archsimd.LoadUint32x4Array((*[4]uint32)(src[i : i+4]))
 		lo := v.InterleaveLo(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
 		hi := v.InterleaveHi(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
-		lo.Store(dst[i : i+2])
-		hi.Store(dst[i+2 : i+4])
+		d := (*[4]float64)(dst[i : i+4])
+		lo.StoreArray((*[2]float64)(d[0:2]))
+		hi.StoreArray((*[2]float64)(d[2:4]))
 	}
 	for ; i < n; i++ {
 		dst[i] = float64(src[i]) + 1
@@ -86,15 +89,17 @@ func u32ToF64Wide(src []uint32, dst []float64) {
 		return
 	}
 	_ = dst[n-1]
+	dst = dst[:n]
 	magicHi := archsimd.BroadcastUint32x4(0x43300000)
 	bias := archsimd.BroadcastFloat64x2(1 << 52)
 	i := 0
 	for ; i+4 <= n; i += 4 {
-		v := archsimd.LoadUint32x4(src[i : i+4])
+		v := archsimd.LoadUint32x4Array((*[4]uint32)(src[i : i+4]))
 		lo := v.InterleaveLo(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
 		hi := v.InterleaveHi(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
-		lo.Store(dst[i : i+2])
-		hi.Store(dst[i+2 : i+4])
+		d := (*[4]float64)(dst[i : i+4])
+		lo.StoreArray((*[2]float64)(d[0:2]))
+		hi.StoreArray((*[2]float64)(d[2:4]))
 	}
 	for ; i < n; i++ {
 		dst[i] = float64(src[i])
@@ -107,13 +112,14 @@ func unpackBlock16Wide(src []uint32, n int, dst []uint32) {
 	mask16 := archsimd.BroadcastUint32x4(0xFFFF)
 	i, wi := 0, 0
 	for ; i+8 <= n; i += 8 {
-		v := archsimd.LoadUint32x4(src[wi : wi+4])
+		v := archsimd.LoadUint32x4Array((*[4]uint32)(src[wi : wi+4]))
 		wi += 4
 		lo := v.And(mask16)
 		hi := v.ShiftAllRight(16)
 		// Interleave [lo0, hi0, lo1, hi1] and [lo2, hi2, lo3, hi3].
-		lo.InterleaveLo(hi).Store(dst[i : i+4])
-		lo.InterleaveHi(hi).Store(dst[i+4 : i+8])
+		d := (*[8]uint32)(dst[i : i+8])
+		lo.InterleaveLo(hi).StoreArray((*[4]uint32)(d[0:4]))
+		lo.InterleaveHi(hi).StoreArray((*[4]uint32)(d[4:8]))
 	}
 	for ; i+2 <= n; i += 2 {
 		v := src[wi]
@@ -132,22 +138,23 @@ func unpackBlock8Wide(src []uint32, n int, dst []uint32) {
 	mask8 := archsimd.BroadcastUint32x4(0xFF)
 	i, wi := 0, 0
 	for ; i+16 <= n; i += 16 {
-		v := archsimd.LoadUint32x4(src[wi : wi+4])
+		v := archsimd.LoadUint32x4Array((*[4]uint32)(src[wi : wi+4]))
 		wi += 4
 		b0 := v.And(mask8)
 		b1 := v.ShiftAllRight(8).And(mask8)
 		b2 := v.ShiftAllRight(16).And(mask8)
 		b3 := v.ShiftAllRight(24)
 		// Pair (b0,b1) and (b2,b3), then interleave 64-bit pairs.
+		d := (*[16]uint32)(dst[i : i+16])
 		p01Lo := b0.InterleaveLo(b1).ReshapeToUint64s()
 		p23Lo := b2.InterleaveLo(b3).ReshapeToUint64s()
-		p01Lo.InterleaveLo(p23Lo).ReshapeToUint32s().Store(dst[i : i+4])
-		p01Lo.InterleaveHi(p23Lo).ReshapeToUint32s().Store(dst[i+4 : i+8])
+		p01Lo.InterleaveLo(p23Lo).ReshapeToUint32s().StoreArray((*[4]uint32)(d[0:4]))
+		p01Lo.InterleaveHi(p23Lo).ReshapeToUint32s().StoreArray((*[4]uint32)(d[4:8]))
 
 		p01Hi := b0.InterleaveHi(b1).ReshapeToUint64s()
 		p23Hi := b2.InterleaveHi(b3).ReshapeToUint64s()
-		p01Hi.InterleaveLo(p23Hi).ReshapeToUint32s().Store(dst[i+8 : i+12])
-		p01Hi.InterleaveHi(p23Hi).ReshapeToUint32s().Store(dst[i+12 : i+16])
+		p01Hi.InterleaveLo(p23Hi).ReshapeToUint32s().StoreArray((*[4]uint32)(d[8:12]))
+		p01Hi.InterleaveHi(p23Hi).ReshapeToUint32s().StoreArray((*[4]uint32)(d[12:16]))
 	}
 	for ; i+4 <= n; i += 4 {
 		v := src[wi]

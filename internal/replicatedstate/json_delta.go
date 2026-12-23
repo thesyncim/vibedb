@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"math"
 	"math/big"
+	"math/bits"
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // materializeJSONInt64Delta evaluates a JID1 operation against the row read
@@ -236,7 +238,11 @@ func materializeJSONInt64DeltaSingle(
 	memberCount, _ := root.ObjectLen()
 	targetMember := -1
 	var currentValue []byte
-	keyScratch := make([]byte, 0, len(column)+8)
+	var keyBuf [64]byte
+	keyScratch := keyBuf[:0]
+	if len(column)+8 > len(keyBuf) {
+		keyScratch = make([]byte, 0, len(column)+8)
+	}
 	for member := 0; ; member++ {
 		key, value, ok := iter.NextRaw()
 		if !ok {
@@ -257,7 +263,7 @@ func materializeJSONInt64DeltaSingle(
 			// SQL NULL arithmetic remains NULL. The regular final schema
 			// validator decides whether this column permits NULL.
 		} else {
-			var number [20]byte
+			var number [42]byte
 			newValue, ok = appendJSONIntegerDelta(number[:0], currentValue, delta)
 			if !ok {
 				return nil, ResultInvalidDocument
@@ -359,7 +365,13 @@ func materializeJSONInt64Deltas(
 	if !ok {
 		return nil, ResultInvalidDocument
 	}
-	fields := make([]jsonInt64DeltaField, 0, iterator.Remaining())
+	var inlineFields [8]jsonInt64DeltaField
+	var fields []jsonInt64DeltaField
+	if iterator.Remaining() <= len(inlineFields) {
+		fields = inlineFields[:0]
+	} else {
+		fields = make([]jsonInt64DeltaField, 0, iterator.Remaining())
+	}
 	for {
 		column, delta, next := iterator.Next()
 		if !next {
@@ -385,7 +397,8 @@ func materializeJSONInt64Deltas(
 		return nil, ResultInvalidDocument
 	}
 	memberCount, _ := root.ObjectLen()
-	keyScratch := make([]byte, 0, 32)
+	var keyBuf [64]byte
+	keyScratch := keyBuf[:0]
 	for member := 0; ; member++ {
 		key, value, next := iter.NextRaw()
 		if !next {
@@ -538,31 +551,139 @@ func addInt64Delta(current, delta int64) (int64, bool) {
 }
 
 // appendJSONIntegerDelta appends the exact result of adding delta to one
-// exponent-free JSON integer. The usual int64 case stays allocation-free; a
-// wider valid SchemaInteger value takes the exact big.Int fallback so INTEGER
-// retains its repository-wide arbitrary-precision JSON semantics.
+// exponent-free JSON integer. All signed 128-bit integers (including int64
+// overflows) stay allocation-free; wider valid SchemaInteger values take the
+// exact big.Int fallback so INTEGER retains its repository-wide
+// arbitrary-precision JSON semantics.
 func appendJSONIntegerDelta(dst, current []byte, delta int64) ([]byte, bool) {
+	if jsonIntegerSpelling(current) {
+		if neg, hi, lo, ok := parseSigned128(current); ok {
+			dNeg := delta < 0
+			dLo := uint64(delta)
+			if dNeg {
+				dLo = -dLo
+			}
+			if neg == dNeg {
+				nLo, c1 := bits.Add64(lo, dLo, 0)
+				nHi, c2 := bits.Add64(hi, 0, c1)
+				if c2 == 0 {
+					return appendSigned128(dst, neg, nHi, nLo), true
+				}
+			} else if hi > 0 || lo >= dLo {
+				nLo, borrow := bits.Sub64(lo, dLo, 0)
+				nHi, _ := bits.Sub64(hi, 0, borrow)
+				return appendSigned128(dst, neg, nHi, nLo), true
+			} else {
+				return appendSigned128(dst, dNeg, 0, dLo-lo), true
+			}
+		}
+		return appendBigJSONIntegerDelta(dst, current, delta)
+	}
 	if value, ok := (vibejson.RawValue{Src: current}).Int64(); ok {
 		next, ok := addInt64Delta(value, delta)
 		if !ok {
-			// A result outside int64 is still a valid JSON INTEGER. Fall through
-			// to the exact-width path instead of rejecting it.
 			return appendBigJSONIntegerDelta(dst, current, delta)
 		}
 		return strconv.AppendInt(dst, next, 10), true
 	}
-	return appendBigJSONIntegerDelta(dst, current, delta)
+	return nil, false
+}
+
+func parseSigned128(b []byte) (neg bool, hi, lo uint64, ok bool) {
+	if len(b) == 0 {
+		return false, 0, 0, false
+	}
+	i := 0
+	if b[0] == '-' {
+		neg = true
+		i = 1
+		if i == len(b) {
+			return false, 0, 0, false
+		}
+	}
+	for ; i < len(b); i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			return false, 0, 0, false
+		}
+		d := uint64(c - '0')
+		pHi, pLo := bits.Mul64(lo, 10)
+		hHi, hLo := bits.Mul64(hi, 10)
+		if hHi != 0 {
+			return false, 0, 0, false
+		}
+		nLo, c1 := bits.Add64(pLo, d, 0)
+		nHi, c2 := bits.Add64(pHi, hLo, c1)
+		if c2 != 0 {
+			return false, 0, 0, false
+		}
+		hi, lo = nHi, nLo
+	}
+	if hi == 0 && lo == 0 {
+		neg = false
+	}
+	return neg, hi, lo, true
+}
+
+func appendSigned128(dst []byte, neg bool, hi, lo uint64) []byte {
+	if neg && (hi != 0 || lo != 0) {
+		dst = append(dst, '-')
+	}
+	if hi == 0 {
+		return strconv.AppendUint(dst, lo, 10)
+	}
+	const chunk = uint64(1e19)
+	var parts [3]uint64
+	n := 0
+	for hi != 0 || lo != 0 {
+		var rem uint64
+		hi, rem = bits.Div64(0, hi, chunk)
+		lo, rem = bits.Div64(rem, lo, chunk)
+		parts[n] = rem
+		n++
+	}
+	dst = strconv.AppendUint(dst, parts[n-1], 10)
+	for i := n - 2; i >= 0; i-- {
+		var pad [20]byte
+		s := strconv.AppendUint(pad[:0], parts[i], 10)
+		for range 19 - len(s) {
+			dst = append(dst, '0')
+		}
+		dst = append(dst, s...)
+	}
+	return dst
 }
 
 func appendBigJSONIntegerDelta(dst, current []byte, delta int64) ([]byte, bool) {
 	if !jsonIntegerSpelling(current) {
 		return nil, false
 	}
-	value, ok := new(big.Int).SetString(string(current), 10)
-	if !ok {
+	if neg, hi, lo, ok := parseSigned128(current); ok {
+		dNeg := delta < 0
+		dLo := uint64(delta)
+		if dNeg {
+			dLo = -dLo
+		}
+		if neg == dNeg {
+			nLo, c1 := bits.Add64(lo, dLo, 0)
+			nHi, c2 := bits.Add64(hi, 0, c1)
+			if c2 == 0 {
+				return appendSigned128(dst, neg, nHi, nLo), true
+			}
+		} else if hi > 0 || lo >= dLo {
+			nLo, borrow := bits.Sub64(lo, dLo, 0)
+			nHi, _ := bits.Sub64(hi, 0, borrow)
+			return appendSigned128(dst, neg, nHi, nLo), true
+		} else {
+			return appendSigned128(dst, dNeg, 0, dLo-lo), true
+		}
+	}
+	var value, term big.Int
+	if _, ok := value.SetString(byteview.String(current), 10); !ok {
 		return nil, false
 	}
-	value.Add(value, big.NewInt(delta))
+	term.SetInt64(delta)
+	value.Add(&value, &term)
 	return value.Append(dst, 10), true
 }
 

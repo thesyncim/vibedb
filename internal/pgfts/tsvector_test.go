@@ -1,7 +1,6 @@
 package pgfts
 
 import (
-	"bytes"
 	"strings"
 	"testing"
 )
@@ -42,19 +41,32 @@ func TestParseConfigAliases(t *testing.T) {
 }
 
 func TestEnglishStopwordsSortedAndPorterStemming(t *testing.T) {
-	for i := 1; i < len(englishStopwords); i++ {
-		if bytes.Compare(englishStopwords[i-1], englishStopwords[i]) >= 0 {
-			t.Fatalf("englishStopwords not strictly sorted at %d: %q >= %q",
-				i, englishStopwords[i-1], englishStopwords[i])
+	for i := 1; i < enStopCount; i++ {
+		prev := enStopDataStr[enStopOff[i-1]:enStopOff[i]]
+		cur := enStopDataStr[enStopOff[i]:enStopOff[i+1]]
+		if prev >= cur {
+			t.Fatalf("enStopDataStr not strictly sorted at %d: %q >= %q", i, prev, cur)
 		}
 	}
-	for i, w := range portugueseStopwordsPrefix {
-		if i > 0 && bytes.Compare(portugueseStopwordsPrefix[i-1], w) >= 0 {
-			t.Fatalf("portugueseStopwordsPrefix not strictly sorted at %d: %q >= %q",
-				i, portugueseStopwordsPrefix[i-1], w)
+	for i := 0; i < enStopCount; i++ {
+		w := enStopDataStr[enStopOff[i]:enStopOff[i+1]]
+		if !IsEnglishStopword([]byte(w)) {
+			t.Fatalf("packed English stopword %q did not match IsEnglishStopword", w)
 		}
-		if !IsStopword(ConfigPortuguese, w) {
-			t.Fatalf("portugueseStopwordsPrefix[%d] = %q is not a tin Portuguese stopword", i, w)
+	}
+	for i := 0; i < ptStopCount; i++ {
+		w := ptStopDataStr[ptStopOff[i]:ptStopOff[i+1]]
+		if i > 0 {
+			prev := ptStopDataStr[ptStopOff[i-1]:ptStopOff[i]]
+			if prev >= w {
+				t.Fatalf("ptStopDataStr not strictly sorted at %d: %q >= %q", i, prev, w)
+			}
+		}
+		if !IsStopword(ConfigPortuguese, []byte(w)) {
+			t.Fatalf("ptStopDataStr[%d] = %q is not a tin Portuguese stopword", i, w)
+		}
+		if !hasPortugueseStopwordWithPrefix([]byte(w)) {
+			t.Fatalf("hasPortugueseStopwordWithPrefix(%q) = false", w)
 		}
 	}
 	for _, sw := range []string{"the", "and", "of", "to", "in", "is", "are", "with", "that", "for"} {

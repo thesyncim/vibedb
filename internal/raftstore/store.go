@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -70,6 +71,114 @@ type Store struct {
 	// every mutator waits in lockMutation until writeIdle closes.
 	writing   bool
 	writeIdle chan struct{}
+	readSnap  atomic.Pointer[storeReadSnapshot]
+}
+
+// storeReadSnapshot is the immutable RCU view served to standalone (non-family)
+// Store readers with zero lock acquisition and zero cache-line writes.
+type storeReadSnapshot struct {
+	closed                bool
+	usableErr             error
+	recoveredTornSlot     bool
+	syncCount             uint64
+	currentCommit         uint64
+	recordSequence        uint64
+	walEnd                int64
+	liveBytes             int64
+	first                 uint64
+	last                  uint64
+	baseTerm              uint64
+	hardTerm              uint64
+	hardVote              uint64
+	hardCommit            uint64
+	entries               []*pb.Entry // immutable capped CoW slice
+	snapshot              *pb.Snapshot
+	confState             *pb.ConfState
+	snapshotIndex         uint64
+	identity              Identity
+	wrapped               []byte
+	topologyRecoveryEpoch uint64
+}
+
+func (store *Store) publishReadSnapshotLocked() {
+	if store == nil {
+		return
+	}
+	if store.family != nil {
+		// Family-attached stores can transition in generation_activate.go /
+		// generation_adopt.go; keep those on store.mu.RLock().
+		store.readSnap.Store(nil)
+		return
+	}
+	var usableErr error
+	if store.closed || store.file == nil {
+		usableErr = ErrClosed
+	} else if store.poisoned != nil {
+		if store.poisonUnknown {
+			usableErr = errors.Join(ErrPersistenceUnknown, store.poisoned)
+		} else {
+			usableErr = store.poisoned
+		}
+	} else if store.activationPending {
+		usableErr = ErrGenerationActivationPending
+	} else if store.pending != nil && !store.writing {
+		usableErr = ErrPersistenceUnknown
+	}
+	entries := store.image.entries
+	if len(entries) > 0 {
+		entries = entries[:len(entries):len(entries)]
+	}
+	var snap *pb.Snapshot
+	var conf *pb.ConfState
+	var snapIdx uint64
+	if store.header.snapshot != nil {
+		snap = store.header.snapshot
+		conf = snap.GetMetadata().GetConfState()
+		snapIdx = snap.GetMetadata().GetIndex()
+	}
+	hardTerm, hardVote, hardCommit := store.image.hard.GetTerm(), store.image.hard.GetVote(), store.image.hard.GetCommit()
+	currentCommit := store.current.hard.GetCommit()
+	if prev := store.readSnap.Load(); prev != nil &&
+		prev.closed == store.closed &&
+		prev.usableErr == usableErr &&
+		prev.recoveredTornSlot == store.recoveredTornSlot &&
+		prev.syncCount == store.syncCount &&
+		prev.currentCommit == currentCommit &&
+		prev.recordSequence == store.current.recordSequence &&
+		prev.walEnd == store.current.walEnd &&
+		prev.liveBytes == store.image.liveBytes &&
+		prev.first == store.image.first &&
+		prev.last == store.image.last &&
+		prev.baseTerm == store.image.baseTerm &&
+		prev.hardTerm == hardTerm &&
+		prev.hardVote == hardVote &&
+		prev.hardCommit == hardCommit &&
+		len(prev.entries) == len(entries) {
+		return
+	}
+	store.readSnap.Store(&storeReadSnapshot{
+		closed:                store.closed,
+		usableErr:             usableErr,
+		recoveredTornSlot:     store.recoveredTornSlot,
+		syncCount:             store.syncCount,
+		currentCommit:         currentCommit,
+		recordSequence:        store.current.recordSequence,
+		walEnd:                store.current.walEnd,
+		liveBytes:             store.image.liveBytes,
+		first:                 store.image.first,
+		last:                  store.image.last,
+		baseTerm:              store.image.baseTerm,
+		hardTerm:              hardTerm,
+		hardVote:              hardVote,
+		hardCommit:            hardCommit,
+		entries:               entries,
+		snapshot:              snap,
+		confState:             conf,
+		snapshotIndex:         snapIdx,
+		identity:              store.header.identity,
+		wrapped:               store.header.wrapped,
+		topologyRecoveryEpoch: store.header.topologyRecoveryEpoch,
+	})
 }
 
 // lockMutation acquires the store for a state transition. It waits out a
@@ -96,6 +205,16 @@ type Metrics struct {
 func (store *Store) Metrics() Metrics {
 	if store == nil {
 		return Metrics{}
+	}
+	if snap := store.readSnap.Load(); snap != nil {
+		if snap.closed {
+			return Metrics{}
+		}
+		live := snap.liveBytes
+		if live < 0 {
+			live = 0
+		}
+		return Metrics{LiveBytes: uint64(live), Entries: uint64(len(snap.entries)), Syncs: snap.syncCount}
 	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
@@ -381,6 +500,7 @@ func openCreatedSource(
 		err = store.settleCreatedSourceLocked()
 	}
 	store.publishAdmissionLocked()
+	store.publishReadSnapshotLocked()
 	store.mu.Unlock()
 	if !exact {
 		return nil, errors.Join(ErrInvalid, store.Close())
@@ -471,6 +591,7 @@ func resumeCreatedSource(
 		return cleanup(persistenceError("resume WAL family manifest", true, err))
 	}
 	store.family = family
+	store.readSnap.Store(nil)
 	if err := store.settleCreatedSourceLocked(); err != nil {
 		return nil, errors.Join(err, store.Close())
 	}
@@ -982,6 +1103,7 @@ func openFamilySelectedStore(root *os.Root, parentPath string, directoryInfo os.
 		current: current, image: image, generation: generation, recoveredTornSlot: recoveredTorn,
 		family: family, activationPending: family != nil && family.state.phase == familyPhaseSelecting,
 	}
+	store.publishReadSnapshotLocked()
 	return store, nil
 }
 
@@ -1115,6 +1237,7 @@ func (store *Store) checkLocked() error {
 func (store *Store) BeginIncarnation() (uint64, error) {
 	store.lockMutation()
 	defer store.mu.Unlock()
+	defer store.publishReadSnapshotLocked()
 	defer store.publishAdmissionLocked()
 	if err := store.checkBaseLocked(); err != nil {
 		return 0, err
@@ -1210,6 +1333,7 @@ func (store *Store) CurrentIncarnation() uint64 {
 func (store *Store) ResumePristineIncarnation(expected uint64) error {
 	store.lockMutation()
 	defer store.mu.Unlock()
+	defer store.publishReadSnapshotLocked()
 	defer store.publishAdmissionLocked()
 	if err := store.checkBaseLocked(); err != nil {
 		return err
@@ -1239,6 +1363,18 @@ func (store *Store) ResumePristineIncarnation(expected uint64) error {
 // bound used by higher-level admission proofs. It neither reserves WAL space
 // nor predicts whether ReserveReady will succeed for the next input.
 func (store *Store) CapacityProfile() (CapacityProfile, error) {
+	if store != nil {
+		if snap := store.readSnap.Load(); snap != nil {
+			if snap.usableErr != nil {
+				return CapacityProfile{}, snap.usableErr
+			}
+			return CapacityProfile{
+				Format:       CapacityFormatImmutableBase,
+				LogBaseIndex: snap.snapshotIndex,
+				MaxEntries:   store.options.maxEntries,
+			}, nil
+		}
+	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	if err := store.checkLocked(); err != nil {
@@ -1269,6 +1405,36 @@ func (store *Store) ReserveReady() error {
 func (store *Store) ReserveReadyCount(limit int) (int, error) {
 	if limit <= 0 {
 		return 0, ErrInvalid
+	}
+	if store != nil {
+		if snap := store.readSnap.Load(); snap != nil {
+			if snap.usableErr != nil {
+				return 0, snap.usableErr
+			}
+			requiredLiveBytes := int64(MinimumReadyLiveBytes)
+			if store.options.maxLiveBytes < requiredLiveBytes {
+				requiredLiveBytes = store.options.maxLiveBytes
+			}
+			requiredEntries := uint64(MaxReadyEntries)
+			if store.options.maxEntries < requiredEntries {
+				requiredEntries = store.options.maxEntries
+			}
+			availableRecords := store.options.maxRecords - snap.recordSequence
+			availableBytes := uint64(0)
+			if remaining := store.options.maxFileBytes - snap.walEnd; remaining > 0 {
+				availableBytes = uint64(remaining) / uint64(store.options.maxRecordBytes)
+			}
+			availableLive := uint64(0)
+			if snap.liveBytes >= 0 && snap.liveBytes <= store.options.maxLiveBytes {
+				availableLive = uint64(store.options.maxLiveBytes-snap.liveBytes) / uint64(requiredLiveBytes)
+			}
+			availableEntries := (store.options.maxEntries - uint64(len(snap.entries))) / requiredEntries
+			count := min(uint64(limit), availableRecords, availableBytes, availableLive, availableEntries)
+			if count == 0 {
+				return 0, ErrFull
+			}
+			return int(count), nil
+		}
 	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
@@ -1302,6 +1468,15 @@ func (store *Store) ReserveReadyCount(limit int) (int, error) {
 
 // RemainingBytes reports the unused portion of the fixed physical allocation.
 func (store *Store) RemainingBytes() int64 {
+	if store == nil {
+		return 0
+	}
+	if snap := store.readSnap.Load(); snap != nil {
+		if snap.closed {
+			return 0
+		}
+		return store.options.maxFileBytes - snap.walEnd
+	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	if store == nil || store.closed {
@@ -1318,6 +1493,7 @@ func (store *Store) RemainingBytes() int64 {
 func (store *Store) PersistGroup(batches []raftmodel.PersistBatch) error {
 	store.lockMutation()
 	defer store.mu.Unlock()
+	defer store.publishReadSnapshotLocked()
 	defer store.publishAdmissionLocked()
 	if err := store.checkBaseLocked(); err != nil {
 		return err
@@ -1507,6 +1683,7 @@ func (store *Store) PersistGroup(batches []raftmodel.PersistBatch) error {
 func (store *Store) Persist(batch raftmodel.PersistBatch) error {
 	store.lockMutation()
 	defer store.mu.Unlock()
+	defer store.publishReadSnapshotLocked()
 	defer store.publishAdmissionLocked()
 	if err := store.checkBaseLocked(); err != nil {
 		return err
@@ -1837,6 +2014,7 @@ func emptyReadyDigest(mustSync bool) [32]byte {
 func (store *Store) poisonNamespace(err error, unknown bool) {
 	store.poisoned = errors.Join(ErrNamespaceChanged, err)
 	store.poisonUnknown = unknown
+	store.publishReadSnapshotLocked()
 }
 
 func (store *Store) proveCurrentNamespace() error {
@@ -1868,6 +2046,15 @@ func cachedNULPathMatches(cached, path string) bool {
 
 // InitialState implements raft.Storage.
 func (store *Store) InitialState() (*pb.HardState, *pb.ConfState, error) {
+	if store != nil {
+		if snap := store.readSnap.Load(); snap != nil {
+			if snap.usableErr != nil {
+				return nil, nil, snap.usableErr
+			}
+			term, vote, commit := snap.hardTerm, snap.hardVote, snap.hardCommit
+			return &pb.HardState{Term: &term, Vote: &vote, Commit: &commit}, cloneConfState(snap.confState), nil
+		}
+	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	if err := store.checkLocked(); err != nil {
@@ -1879,6 +2066,14 @@ func (store *Store) InitialState() (*pb.HardState, *pb.ConfState, error) {
 // DurableCommit returns the exact persisted HardState commit index without
 // cloning protobuf state. It is safe for bounded control-plane qualification.
 func (store *Store) DurableCommit() (uint64, error) {
+	if store != nil {
+		if snap := store.readSnap.Load(); snap != nil {
+			if snap.usableErr != nil {
+				return 0, snap.usableErr
+			}
+			return snap.currentCommit, nil
+		}
+	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	if err := store.checkLocked(); err != nil {
@@ -1891,6 +2086,14 @@ func (store *Store) DurableCommit() (uint64, error) {
 // without cloning protobuf state. Like InitialState, commit includes live
 // commit-only knowledge; use DurableCommit for the persisted commit floor.
 func (store *Store) LogBounds() (last, commit uint64, err error) {
+	if store != nil {
+		if snap := store.readSnap.Load(); snap != nil {
+			if snap.usableErr != nil {
+				return 0, 0, snap.usableErr
+			}
+			return snap.last, snap.hardCommit, nil
+		}
+	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	if err := store.checkLocked(); err != nil {
@@ -1905,6 +2108,34 @@ func (store *Store) LogBounds() (last, commit uint64, err error) {
 // Store-owned pointer vector; conflicting suffix publication uses copy-on-write
 // so a reader may safely retain the returned slice.
 func (store *Store) Entries(lo, hi, maxSize uint64) ([]*pb.Entry, error) {
+	if store != nil {
+		if snap := store.readSnap.Load(); snap != nil {
+			if snap.usableErr != nil {
+				return nil, snap.usableErr
+			}
+			if lo < snap.first {
+				return nil, raft.ErrCompacted
+			}
+			if hi < lo || hi > snap.last+1 {
+				return nil, raft.ErrUnavailable
+			}
+			if lo == hi {
+				return nil, nil
+			}
+			selected := snap.entries[int(lo-snap.first):int(hi-snap.first)]
+			limit := 1
+			size := uint64(proto.Size(selected[0]))
+			for limit < len(selected) {
+				next := uint64(proto.Size(selected[limit]))
+				if size > math.MaxUint64-next || size+next > maxSize {
+					break
+				}
+				size += next
+				limit++
+			}
+			return selected[:limit:limit], nil
+		}
+	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	if err := store.checkLocked(); err != nil {
@@ -1936,6 +2167,24 @@ func (store *Store) Entries(lo, hi, maxSize uint64) ([]*pb.Entry, error) {
 
 // Term implements raft.Storage.
 func (store *Store) Term(index uint64) (uint64, error) {
+	if store != nil {
+		if snap := store.readSnap.Load(); snap != nil {
+			if snap.usableErr != nil {
+				return 0, snap.usableErr
+			}
+			base := snap.first - 1
+			if index == base {
+				return snap.baseTerm, nil
+			}
+			if index < base {
+				return 0, raft.ErrCompacted
+			}
+			if index > snap.last {
+				return 0, raft.ErrUnavailable
+			}
+			return snap.entries[index-snap.first].GetTerm(), nil
+		}
+	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	if err := store.checkLocked(); err != nil {
@@ -1956,6 +2205,14 @@ func (store *Store) Term(index uint64) (uint64, error) {
 
 // LastIndex implements raft.Storage.
 func (store *Store) LastIndex() (uint64, error) {
+	if store != nil {
+		if snap := store.readSnap.Load(); snap != nil {
+			if snap.usableErr != nil {
+				return 0, snap.usableErr
+			}
+			return snap.last, nil
+		}
+	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	if err := store.checkLocked(); err != nil {
@@ -1969,6 +2226,17 @@ func (store *Store) LastIndex() (uint64, error) {
 // published copy-on-write vector capped at its length, so later appends and
 // generation adoption never mutate what the view holds.
 func (store *Store) FrozenLogView() (raftmodel.FrozenLog, error) {
+	if store != nil {
+		if snap := store.readSnap.Load(); snap != nil {
+			if snap.usableErr != nil {
+				return raftmodel.FrozenLog{}, snap.usableErr
+			}
+			return raftmodel.FrozenLog{
+				First: snap.first, Last: snap.last, BaseTerm: snap.baseTerm,
+				Entries: snap.entries,
+			}, nil
+		}
+	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	if err := store.checkLocked(); err != nil {
@@ -1983,6 +2251,14 @@ func (store *Store) FrozenLogView() (raftmodel.FrozenLog, error) {
 
 // FirstIndex implements raft.Storage.
 func (store *Store) FirstIndex() (uint64, error) {
+	if store != nil {
+		if snap := store.readSnap.Load(); snap != nil {
+			if snap.usableErr != nil {
+				return 0, snap.usableErr
+			}
+			return snap.first, nil
+		}
+	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	if err := store.checkLocked(); err != nil {
@@ -1994,6 +2270,14 @@ func (store *Store) FirstIndex() (uint64, error) {
 // Snapshot implements raft.Storage and returns the detached immutable base
 // sealed into this WAL generation.
 func (store *Store) Snapshot() (*pb.Snapshot, error) {
+	if store != nil {
+		if snap := store.readSnap.Load(); snap != nil {
+			if snap.usableErr != nil {
+				return nil, snap.usableErr
+			}
+			return cloneSnapshot(snap.snapshot), nil
+		}
+	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	if err := store.checkLocked(); err != nil {
@@ -2005,6 +2289,14 @@ func (store *Store) Snapshot() (*pb.Snapshot, error) {
 // SnapshotIndex returns the base index of the sealed immutable snapshot without
 // cloning its payload.
 func (store *Store) SnapshotIndex() (uint64, error) {
+	if store != nil {
+		if snap := store.readSnap.Load(); snap != nil {
+			if snap.usableErr != nil {
+				return 0, snap.usableErr
+			}
+			return snap.snapshotIndex, nil
+		}
+	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	if err := store.checkLocked(); err != nil {
@@ -2015,6 +2307,15 @@ func (store *Store) SnapshotIndex() (uint64, error) {
 
 // Identity returns a detached copy of the sealed immutable identity.
 func (store *Store) Identity() Identity {
+	if store == nil {
+		return Identity{}
+	}
+	if snap := store.readSnap.Load(); snap != nil {
+		result := snap.identity
+		result.Distribution = strings.Clone(result.Distribution)
+		result.Shard = strings.Clone(result.Shard)
+		return result
+	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	if store == nil {
@@ -2028,6 +2329,12 @@ func (store *Store) Identity() Identity {
 
 // WrappedKeyMetadata returns detached opaque provider metadata.
 func (store *Store) WrappedKeyMetadata() []byte {
+	if store == nil {
+		return nil
+	}
+	if snap := store.readSnap.Load(); snap != nil {
+		return append([]byte(nil), snap.wrapped...)
+	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	if store == nil {
@@ -2056,6 +2363,12 @@ func (store *Store) AuthenticatedWrappedKeyMetadata(key Key) ([]byte, error) {
 }
 
 func (store *Store) TopologyRecoveryEpoch() uint64 {
+	if store == nil {
+		return 0
+	}
+	if snap := store.readSnap.Load(); snap != nil {
+		return snap.topologyRecoveryEpoch
+	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	if store == nil {
@@ -2070,12 +2383,24 @@ func (store *Store) TopologyRecoveryEpoch() uint64 {
 // emit high-severity telemetry and quarantine the member before serving or
 // topology rejoin.
 func (store *Store) RecoveredTornCurrentSlot() bool {
+	if store == nil {
+		return false
+	}
+	if snap := store.readSnap.Load(); snap != nil {
+		return snap.recoveredTornSlot
+	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	return store != nil && store.recoveredTornSlot
 }
 
 func (store *Store) SyncCount() uint64 {
+	if store == nil {
+		return 0
+	}
+	if snap := store.readSnap.Load(); snap != nil {
+		return snap.syncCount
+	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	if store == nil {
@@ -2092,6 +2417,7 @@ func (store *Store) Close() error {
 	}
 	store.lockMutation()
 	defer store.mu.Unlock()
+	defer store.publishReadSnapshotLocked()
 	defer store.publishAdmissionLocked()
 	if store.closed {
 		return nil

@@ -576,7 +576,8 @@ func AppendEnrollmentRequest(dst []byte, intent EnrollmentIntent) ([]byte, error
 		return dst, ErrEnrollmentControl
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, enrollmentRequestHeaderBytes+len(endpoint))...)
+	dst = slices.Grow(dst, enrollmentRequestHeaderBytes+len(endpoint))
+	dst = dst[:start+enrollmentRequestHeaderBytes+len(endpoint)]
 	b := dst[start:]
 	copy(b[0:8], enrollmentRequestMagic[:])
 	b[8] = enrollmentControlVersion

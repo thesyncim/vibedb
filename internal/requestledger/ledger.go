@@ -1,6 +1,7 @@
 package requestledger
 
 import (
+	"encoding/binary"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,12 @@ const (
 
 	ledgerShardCount = 64
 	ledgerCacheLine  = 128
+
+	// Cap retained per-slot result buffer capacity on Ack/delete so a single
+	// unusually large payload never stays pinned inside a recycled slab slot.
+	ledgerMaxRetainedResultCap = 4096
+	ledgerQuotaBatchEntries    = 64
+	ledgerQuotaBatchBytes      = ledgerQuotaBatchEntries * LedgerEntryOverheadBytes
 )
 
 var (
@@ -116,50 +123,206 @@ type ledgerEntry struct {
 	expiresAt     int64
 	done          chan struct{}
 
-	// Intrusive doubly-linked list links (either shard.inFlight or shard.evictable).
-	prev *ledgerEntry
-	next *ledgerEntry
+	// Intrusive doubly-linked list links (1-based slab index; 0 means nil).
+	prevPlusOne int32
+	nextPlusOne int32
+	slot        int32
 }
 
 type ledgerList struct {
-	head *ledgerEntry
-	tail *ledgerEntry
+	headPlusOne int32
+	tailPlusOne int32
 }
 
-func (l *ledgerList) pushBack(e *ledgerEntry) {
-	e.prev = l.tail
-	e.next = nil
-	if l.tail != nil {
-		l.tail.next = e
+func (l *ledgerList) pushBack(slab []ledgerEntry, e *ledgerEntry) {
+	idx := e.slot + 1
+	e.prevPlusOne = l.tailPlusOne
+	e.nextPlusOne = 0
+	if l.tailPlusOne != 0 {
+		slab[l.tailPlusOne-1].nextPlusOne = idx
 	} else {
-		l.head = e
+		l.headPlusOne = idx
 	}
-	l.tail = e
+	l.tailPlusOne = idx
 }
 
-func (l *ledgerList) remove(e *ledgerEntry) {
-	if e.prev != nil {
-		e.prev.next = e.next
-	} else if l.head == e {
-		l.head = e.next
+func (l *ledgerList) remove(slab []ledgerEntry, e *ledgerEntry) {
+	idx := e.slot + 1
+	if e.prevPlusOne != 0 {
+		slab[e.prevPlusOne-1].nextPlusOne = e.nextPlusOne
+	} else if l.headPlusOne == idx {
+		l.headPlusOne = e.nextPlusOne
 	}
-	if e.next != nil {
-		e.next.prev = e.prev
-	} else if l.tail == e {
-		l.tail = e.prev
+	if e.nextPlusOne != 0 {
+		slab[e.nextPlusOne-1].prevPlusOne = e.prevPlusOne
+	} else if l.tailPlusOne == idx {
+		l.tailPlusOne = e.prevPlusOne
 	}
-	e.prev = nil
-	e.next = nil
+	e.prevPlusOne = 0
+	e.nextPlusOne = 0
 }
 
 type ledgerShard struct {
 	mu         sync.Mutex
-	entries    map[Digest]*ledgerEntry
+	slab       []ledgerEntry
+	index      []int32 // 0 = empty, >0 = 1-based slab index; backward-shift delete
+	indexLen   int
+	freeHead   int32 // 0 = empty, >0 = 1-based slab index
 	inFlight   ledgerList
 	acked      ledgerList
 	completed  ledgerList
 	highwaters map[Digest]uint64
-	_          [ledgerCacheLine]byte
+	quotaE     int64
+	quotaB     int64
+
+	// Single-writer counters updated under mu via Store(Load()+delta) so Stats
+	// stays lock-free and hot paths avoid atomic RMW instructions and cross-core
+	// cache-line bouncing.
+	entries        atomic.Int64
+	bytes          atomic.Int64
+	inFlightCount  atomic.Int64
+	committedCount atomic.Int64
+	ackedCount     atomic.Int64
+	hits           atomic.Uint64
+	evictions      atomic.Uint64
+	expirations    atomic.Uint64
+	aborts         atomic.Uint64
+	rejections     atomic.Uint64
+
+	_ [ledgerCacheLine]byte
+}
+
+func addShardInt64(c *atomic.Int64, delta int64) {
+	c.Store(c.Load() + delta)
+}
+
+func addShardUint64(c *atomic.Uint64, delta uint64) {
+	c.Store(c.Load() + delta)
+}
+
+func digestHash(d Digest) uint64 {
+	return binary.LittleEndian.Uint64(d[0:8])*0x9e3779b97f4a7c15 ^ binary.LittleEndian.Uint64(d[8:16])
+}
+
+func (s *ledgerShard) find(key Digest) *ledgerEntry {
+	if len(s.index) == 0 {
+		return nil
+	}
+	mask := uint64(len(s.index) - 1)
+	pos := digestHash(key) & mask
+	for {
+		v := s.index[pos]
+		if v == 0 {
+			return nil
+		}
+		e := &s.slab[v-1]
+		if e.keyDigest == key {
+			return e
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+func (s *ledgerShard) growIndex() {
+	newCap := len(s.index) * 2
+	if newCap == 0 {
+		newCap = 16
+	}
+	newIdx := make([]int32, newCap)
+	mask := uint64(newCap - 1)
+	for _, v := range s.index {
+		if v == 0 {
+			continue
+		}
+		pos := digestHash(s.slab[v-1].keyDigest) & mask
+		for newIdx[pos] != 0 {
+			pos = (pos + 1) & mask
+		}
+		newIdx[pos] = v
+	}
+	s.index = newIdx
+}
+
+func (s *ledgerShard) indexInsert(e *ledgerEntry) {
+	if (s.indexLen+1)*10 > len(s.index)*7 {
+		s.growIndex()
+	}
+	mask := uint64(len(s.index) - 1)
+	pos := digestHash(e.keyDigest) & mask
+	for s.index[pos] != 0 {
+		pos = (pos + 1) & mask
+	}
+	s.index[pos] = e.slot + 1
+	s.indexLen++
+}
+
+func (s *ledgerShard) indexDelete(key Digest) {
+	if len(s.index) == 0 {
+		return
+	}
+	mask := uint64(len(s.index) - 1)
+	pos := digestHash(key) & mask
+	for {
+		v := s.index[pos]
+		if v == 0 {
+			return
+		}
+		if s.slab[v-1].keyDigest == key {
+			break
+		}
+		pos = (pos + 1) & mask
+	}
+	// Backward-shift deletion avoids tombstones permanently.
+	empty := pos
+	for {
+		pos = (pos + 1) & mask
+		v := s.index[pos]
+		if v == 0 {
+			s.index[empty] = 0
+			s.indexLen--
+			return
+		}
+		home := digestHash(s.slab[v-1].keyDigest) & mask
+		if (empty < pos && (home <= empty || home > pos)) ||
+			(empty > pos && (home <= empty && home > pos)) {
+			s.index[empty] = v
+			empty = pos
+		}
+	}
+}
+
+func (s *ledgerShard) allocEntry() *ledgerEntry {
+	if s.freeHead != 0 {
+		idx := s.freeHead - 1
+		e := &s.slab[idx]
+		s.freeHead = e.nextPlusOne
+		e.nextPlusOne = 0
+		e.prevPlusOne = 0
+		e.slot = idx
+		return e
+	}
+	idx := int32(len(s.slab))
+	s.slab = append(s.slab, ledgerEntry{slot: idx})
+	return &s.slab[idx]
+}
+
+func (s *ledgerShard) freeEntry(e *ledgerEntry) {
+	if cap(e.result) > ledgerMaxRetainedResultCap {
+		e.result = nil
+	} else if e.result != nil {
+		e.result = e.result[:0]
+	}
+	e.keyDigest = Digest{}
+	e.requestDigest = Digest{}
+	e.status = EntryNotFound
+	e.outcome = 0
+	e.affectedRows = 0
+	e.bytes = 0
+	e.expiresAt = 0
+	e.done = nil
+	e.prevPlusOne = 0
+	e.nextPlusOne = s.freeHead
+	s.freeHead = e.slot + 1
 }
 
 // Ledger is a 64-way cache-line-sharded, strictly memory-bounded in-memory
@@ -176,19 +339,16 @@ type Ledger struct {
 
 	_ [ledgerCacheLine]byte
 
-	totalEntries   atomic.Int64
-	totalBytes     atomic.Int64
-	inFlightCount  atomic.Int64
-	committedCount atomic.Int64
-	ackedCount     atomic.Int64
+	// Global reserved quota pools. Steady-state shard operations satisfy
+	// capacity locally from shard.quotaE/quotaB with zero global atomics.
+	reservedEntries atomic.Int64
+	reservedBytes   atomic.Int64
 
 	_ [ledgerCacheLine]byte
 
-	hits        atomic.Uint64
-	evictions   atomic.Uint64
-	expirations atomic.Uint64
-	aborts      atomic.Uint64
-	rejections  atomic.Uint64
+	// Rare off-shard counters (invalid-argument rejections, highwater hits).
+	globalHits       atomic.Uint64
+	globalRejections atomic.Uint64
 
 	_ [ledgerCacheLine]byte
 
@@ -226,18 +386,24 @@ func ledgerShardIndex(digest Digest) uint32 {
 }
 
 func (l *Ledger) Stats() LedgerStats {
-	return LedgerStats{
-		Entries:     l.totalEntries.Load(),
-		Bytes:       l.totalBytes.Load(),
-		InFlight:    l.inFlightCount.Load(),
-		Committed:   l.committedCount.Load(),
-		Acked:       l.ackedCount.Load(),
-		Hits:        l.hits.Load(),
-		Evictions:   l.evictions.Load(),
-		Expirations: l.expirations.Load(),
-		Aborts:      l.aborts.Load(),
-		Rejections:  l.rejections.Load(),
+	stats := LedgerStats{
+		Hits:       l.globalHits.Load(),
+		Rejections: l.globalRejections.Load(),
 	}
+	for i := range l.shards {
+		s := &l.shards[i]
+		stats.Entries += s.entries.Load()
+		stats.Bytes += s.bytes.Load()
+		stats.InFlight += s.inFlightCount.Load()
+		stats.Committed += s.committedCount.Load()
+		stats.Acked += s.ackedCount.Load()
+		stats.Hits += s.hits.Load()
+		stats.Evictions += s.evictions.Load()
+		stats.Expirations += s.expirations.Load()
+		stats.Aborts += s.aborts.Load()
+		stats.Rejections += s.rejections.Load()
+	}
+	return stats
 }
 
 // AdvanceHighwater monotonically raises the retired sequence watermark for an
@@ -292,7 +458,7 @@ func (l *Ledger) LookupInto(dst []byte, keyDigest Digest, nowUnixNano int64) (En
 	}
 	shard := &l.shards[ledgerShardIndex(keyDigest)]
 	shard.mu.Lock()
-	entry := shard.entries[keyDigest]
+	entry := shard.find(keyDigest)
 	if entry == nil {
 		shard.mu.Unlock()
 		return EntrySnapshot{}, dst[:0], false
@@ -308,11 +474,11 @@ func (l *Ledger) LookupInto(dst []byte, keyDigest Digest, nowUnixNano int64) (En
 		out = append(out, entry.result...)
 	}
 	if entry.status == EntryCommitted || entry.status == EntryAborted {
-		shard.completed.remove(entry)
-		shard.completed.pushBack(entry)
+		shard.completed.remove(shard.slab, entry)
+		shard.completed.pushBack(shard.slab, entry)
 	}
+	addShardUint64(&shard.hits, 1)
 	shard.mu.Unlock()
-	l.hits.Add(1)
 	return snap, out, true
 }
 
@@ -326,7 +492,7 @@ func (l *Ledger) LookupView(keyDigest Digest, nowUnixNano int64, fn func(EntrySn
 	}
 	shard := &l.shards[ledgerShardIndex(keyDigest)]
 	shard.mu.Lock()
-	entry := shard.entries[keyDigest]
+	entry := shard.find(keyDigest)
 	if entry == nil {
 		shard.mu.Unlock()
 		return false
@@ -338,14 +504,14 @@ func (l *Ledger) LookupView(keyDigest Digest, nowUnixNano int64, fn func(EntrySn
 	}
 	snap := entry.snapshot()
 	if entry.status == EntryCommitted || entry.status == EntryAborted {
-		shard.completed.remove(entry)
-		shard.completed.pushBack(entry)
+		shard.completed.remove(shard.slab, entry)
+		shard.completed.pushBack(shard.slab, entry)
 	}
+	addShardUint64(&shard.hits, 1)
 	if fn != nil {
 		fn(snap, entry.result)
 	}
 	shard.mu.Unlock()
-	l.hits.Add(1)
 	return true
 }
 
@@ -364,7 +530,7 @@ func (l *Ledger) LookupKey(dst []byte, key RequestKey, nowUnixNano int64) (Entry
 		return EntrySnapshot{}, dst[:0], false, err
 	}
 	if covered {
-		l.hits.Add(1)
+		l.globalHits.Add(1)
 		return EntrySnapshot{
 			KeyDigest: keyDigest,
 			Status:    EntryRetiredByHighwater,
@@ -388,7 +554,7 @@ func (l *Ledger) BeginKey(dst []byte, key RequestKey, requestDigest Digest, nowU
 		return BeginResult{}, dst[:0], err
 	}
 	if covered {
-		l.hits.Add(1)
+		l.globalHits.Add(1)
 		return BeginResult{
 			Snapshot: EntrySnapshot{
 				KeyDigest:     keyDigest,
@@ -413,7 +579,7 @@ func (l *Ledger) BeginInto(dst []byte, keyDigest, requestDigest Digest, nowUnixN
 		return BeginResult{}, dst[:0], ErrInvalidKey
 	}
 	if LedgerEntryOverheadBytes > l.maxBytes || l.maxEntries < 1 {
-		l.rejections.Add(1)
+		l.globalRejections.Add(1)
 		return BeginResult{}, dst[:0], ErrLedgerFull
 	}
 
@@ -426,12 +592,13 @@ func (l *Ledger) BeginInto(dst []byte, keyDigest, requestDigest Digest, nowUnixN
 		return res, out, err
 	}
 
-	// Fast path: reserve global capacity while holding only this shard's lock.
-	reserved := l.tryReserveGlobal(1, LedgerEntryOverheadBytes)
+	// Fast path: satisfy capacity from this shard's local quota pool (0 global atomics),
+	// borrowing a batch only on growth or cold start.
+	reserved := l.tryReserveShardLocked(shard, 1, LedgerEntryOverheadBytes)
 	if !reserved {
 		// Reclaim expired and oldest evictable entries from this shard first.
 		l.evictFromShardLocked(shard, nowUnixNano, 1, LedgerEntryOverheadBytes, l.maxEvictSteps)
-		reserved = l.tryReserveGlobal(1, LedgerEntryOverheadBytes)
+		reserved = l.tryReserveShardLocked(shard, 1, LedgerEntryOverheadBytes)
 	}
 	if reserved {
 		entry := l.insertInFlightLocked(shard, keyDigest, requestDigest, nowUnixNano)
@@ -441,16 +608,17 @@ func (l *Ledger) BeginInto(dst []byte, keyDigest, requestDigest Digest, nowUnixN
 	}
 	shard.mu.Unlock()
 
-	// Slow path: probe neighboring shards one at a time (never holding >1 lock).
+	// Slow path: reclaim unused quota and evict neighboring shards one at a time.
 	if !l.evictAcrossShardsAndReserve(shardIdx, nowUnixNano, 1, LedgerEntryOverheadBytes) {
-		l.rejections.Add(1)
+		l.globalRejections.Add(1)
 		return BeginResult{}, dst[:0], ErrLedgerFull
 	}
 
 	// Re-acquire target shard lock and verify no concurrent admission raced us.
 	shard.mu.Lock()
+	shard.quotaE += 1
+	shard.quotaB += LedgerEntryOverheadBytes
 	if res, out, hit, err := l.checkExistingForBeginLocked(shard, dst, keyDigest, requestDigest, nowUnixNano); hit || err != nil {
-		l.releaseGlobal(1, LedgerEntryOverheadBytes)
 		shard.mu.Unlock()
 		return res, out, err
 	}
@@ -477,7 +645,7 @@ func (l *Ledger) Commit(
 		// Result alone exceeds the entire ledger byte budget; clean up the
 		// in-flight entry so it never leaks.
 		l.Abort(keyDigest, requestDigest)
-		l.rejections.Add(1)
+		l.globalRejections.Add(1)
 		return ErrTooLarge
 	}
 
@@ -485,7 +653,7 @@ func (l *Ledger) Commit(
 	shard := &l.shards[shardIdx]
 
 	shard.mu.Lock()
-	entry := shard.entries[keyDigest]
+	entry := shard.find(keyDigest)
 	if entry == nil || entry.status != EntryInFlight {
 		shard.mu.Unlock()
 		return ErrInvalidState
@@ -495,10 +663,10 @@ func (l *Ledger) Commit(
 		return ErrRequestDigestConflict
 	}
 
-	reserved := addBytes == 0 || l.tryReserveGlobal(0, addBytes)
+	reserved := addBytes == 0 || l.tryReserveShardLocked(shard, 0, addBytes)
 	if !reserved {
 		l.evictFromShardLocked(shard, nowUnixNano, 0, addBytes, l.maxEvictSteps)
-		reserved = l.tryReserveGlobal(0, addBytes)
+		reserved = l.tryReserveShardLocked(shard, 0, addBytes)
 	}
 	if reserved {
 		l.finishCommitLocked(shard, entry, outcome, affectedRows, result, nowUnixNano)
@@ -508,14 +676,14 @@ func (l *Ledger) Commit(
 	shard.mu.Unlock()
 
 	if !l.evictAcrossShardsAndReserve(shardIdx, nowUnixNano, 0, addBytes) {
-		l.rejections.Add(1)
+		l.globalRejections.Add(1)
 		return ErrLedgerFull
 	}
 
 	shard.mu.Lock()
-	entry = shard.entries[keyDigest]
+	shard.quotaB += addBytes
+	entry = shard.find(keyDigest)
 	if entry == nil || entry.status != EntryInFlight || entry.requestDigest != requestDigest {
-		l.releaseGlobal(0, addBytes)
 		shard.mu.Unlock()
 		return ErrInvalidState
 	}
@@ -532,14 +700,14 @@ func (l *Ledger) Abort(keyDigest, requestDigest Digest) bool {
 	}
 	shard := &l.shards[ledgerShardIndex(keyDigest)]
 	shard.mu.Lock()
-	entry := shard.entries[keyDigest]
+	entry := shard.find(keyDigest)
 	if entry == nil || entry.status != EntryInFlight || entry.requestDigest != requestDigest {
 		shard.mu.Unlock()
 		return false
 	}
 	l.deleteEntryLocked(shard, entry, false)
+	addShardUint64(&shard.aborts, 1)
 	shard.mu.Unlock()
-	l.aborts.Add(1)
 	return true
 }
 
@@ -551,27 +719,30 @@ func (l *Ledger) Ack(keyDigest Digest, nowUnixNano int64) bool {
 	}
 	shard := &l.shards[ledgerShardIndex(keyDigest)]
 	shard.mu.Lock()
-	entry := shard.entries[keyDigest]
+	entry := shard.find(keyDigest)
 	if entry == nil || (entry.status != EntryCommitted && entry.status != EntryAborted) {
 		shard.mu.Unlock()
 		return false
 	}
 	freed := int64(len(entry.result))
-	entry.result = nil
+	if cap(entry.result) > ledgerMaxRetainedResultCap {
+		entry.result = nil
+	} else if entry.result != nil {
+		entry.result = entry.result[:0]
+	}
 	entry.bytes -= freed
 	entry.status = EntryAcked
 	if nowUnixNano > 0 && l.completedTTL > 0 {
 		entry.expiresAt = addInt64Sat(nowUnixNano, l.completedTTL)
 	}
-	shard.completed.remove(entry)
-	shard.acked.pushBack(entry)
-	shard.mu.Unlock()
-
+	shard.completed.remove(shard.slab, entry)
+	shard.acked.pushBack(shard.slab, entry)
 	if freed > 0 {
-		l.releaseGlobal(0, freed)
+		addShardInt64(&shard.bytes, -freed)
 	}
-	l.committedCount.Add(-1)
-	l.ackedCount.Add(1)
+	addShardInt64(&shard.committedCount, -1)
+	addShardInt64(&shard.ackedCount, 1)
+	shard.mu.Unlock()
 	return true
 }
 
@@ -588,16 +759,16 @@ func (l *Ledger) EvictExpired(nowUnixNano int64, maxPerShard int) int {
 		shard := &l.shards[i]
 		shard.mu.Lock()
 		evicted := 0
-		for evicted < maxPerShard && shard.inFlight.head != nil {
-			head := shard.inFlight.head
+		for evicted < maxPerShard && shard.inFlight.headPlusOne != 0 {
+			head := &shard.slab[shard.inFlight.headPlusOne-1]
 			if head.expiresAt <= 0 || nowUnixNano < head.expiresAt {
 				break
 			}
 			l.deleteEntryLocked(shard, head, true)
 			evicted++
 		}
-		for evicted < maxPerShard && shard.acked.head != nil {
-			head := shard.acked.head
+		for evicted < maxPerShard && shard.acked.headPlusOne != 0 {
+			head := &shard.slab[shard.acked.headPlusOne-1]
 			if head.expiresAt <= 0 || nowUnixNano < head.expiresAt {
 				break
 			}
@@ -607,13 +778,14 @@ func (l *Ledger) EvictExpired(nowUnixNano int64, maxPerShard int) int {
 		// completed is LRU-ordered; scan a bounded prefix from head so
 		// expired entries behind recently accessed items are still reaped.
 		scanned := 0
-		for cur := shard.completed.head; cur != nil && evicted < maxPerShard && scanned < scanLimit; scanned++ {
-			next := cur.next
+		for curIdx := shard.completed.headPlusOne; curIdx != 0 && evicted < maxPerShard && scanned < scanLimit; scanned++ {
+			cur := &shard.slab[curIdx-1]
+			nextIdx := cur.nextPlusOne
 			if cur.expiresAt > 0 && nowUnixNano >= cur.expiresAt {
 				l.deleteEntryLocked(shard, cur, true)
 				evicted++
 			}
-			cur = next
+			curIdx = nextIdx
 		}
 		shard.mu.Unlock()
 		total += evicted
@@ -639,7 +811,7 @@ func (l *Ledger) checkExistingForBeginLocked(
 	keyDigest, requestDigest Digest,
 	nowUnixNano int64,
 ) (BeginResult, []byte, bool, error) {
-	entry := shard.entries[keyDigest]
+	entry := shard.find(keyDigest)
 	if entry == nil {
 		return BeginResult{}, dst[:0], false, nil
 	}
@@ -650,7 +822,7 @@ func (l *Ledger) checkExistingForBeginLocked(
 	if entry.requestDigest != requestDigest {
 		return BeginResult{}, dst[:0], false, ErrRequestDigestConflict
 	}
-	l.hits.Add(1)
+	addShardUint64(&shard.hits, 1)
 	res := BeginResult{
 		Snapshot:  entry.snapshot(),
 		Duplicate: true,
@@ -668,8 +840,8 @@ func (l *Ledger) checkExistingForBeginLocked(
 	}
 	// Touch LRU for committed/aborted entries.
 	if entry.status == EntryCommitted || entry.status == EntryAborted {
-		shard.completed.remove(entry)
-		shard.completed.pushBack(entry)
+		shard.completed.remove(shard.slab, entry)
+		shard.completed.pushBack(shard.slab, entry)
 	}
 	return res, out, true, nil
 }
@@ -679,19 +851,17 @@ func (l *Ledger) insertInFlightLocked(
 	keyDigest, requestDigest Digest,
 	nowUnixNano int64,
 ) *ledgerEntry {
-	if shard.entries == nil {
-		shard.entries = make(map[Digest]*ledgerEntry)
-	}
-	entry := &ledgerEntry{
-		keyDigest:     keyDigest,
-		requestDigest: requestDigest,
-		status:        EntryInFlight,
-		bytes:         LedgerEntryOverheadBytes,
-		expiresAt:     addInt64Sat(nowUnixNano, l.inFlightTTL),
-	}
-	shard.entries[keyDigest] = entry
-	shard.inFlight.pushBack(entry)
-	l.inFlightCount.Add(1)
+	entry := shard.allocEntry()
+	entry.keyDigest = keyDigest
+	entry.requestDigest = requestDigest
+	entry.status = EntryInFlight
+	entry.bytes = LedgerEntryOverheadBytes
+	entry.expiresAt = addInt64Sat(nowUnixNano, l.inFlightTTL)
+	shard.indexInsert(entry)
+	shard.inFlight.pushBack(shard.slab, entry)
+	addShardInt64(&shard.entries, 1)
+	addShardInt64(&shard.bytes, LedgerEntryOverheadBytes)
+	addShardInt64(&shard.inFlightCount, 1)
 	return entry
 }
 
@@ -703,12 +873,14 @@ func (l *Ledger) finishCommitLocked(
 	result []byte,
 	nowUnixNano int64,
 ) {
-	shard.inFlight.remove(entry)
+	shard.inFlight.remove(shard.slab, entry)
 	if len(result) > 0 {
-		copied := make([]byte, len(result))
-		copy(copied, result)
-		entry.result = copied
-		entry.bytes += int64(len(copied))
+		entry.result = append(entry.result[:0], result...)
+		n := int64(len(result))
+		entry.bytes += n
+		addShardInt64(&shard.bytes, n)
+	} else {
+		entry.result = entry.result[:0]
 	}
 	entry.outcome = outcome
 	entry.affectedRows = affectedRows
@@ -718,39 +890,39 @@ func (l *Ledger) finishCommitLocked(
 		entry.status = EntryAborted
 	}
 	entry.expiresAt = addInt64Sat(nowUnixNano, l.completedTTL)
-	shard.completed.pushBack(entry)
+	shard.completed.pushBack(shard.slab, entry)
 	if entry.done != nil {
 		close(entry.done)
 		entry.done = nil
 	}
-	l.inFlightCount.Add(-1)
-	l.committedCount.Add(1)
+	addShardInt64(&shard.inFlightCount, -1)
+	addShardInt64(&shard.committedCount, 1)
 }
 
 func (l *Ledger) deleteEntryLocked(shard *ledgerShard, entry *ledgerEntry, expired bool) {
-	delete(shard.entries, entry.keyDigest)
+	shard.indexDelete(entry.keyDigest)
 	switch entry.status {
 	case EntryInFlight:
-		shard.inFlight.remove(entry)
-		l.inFlightCount.Add(-1)
+		shard.inFlight.remove(shard.slab, entry)
+		addShardInt64(&shard.inFlightCount, -1)
 		if entry.done != nil {
 			close(entry.done)
 			entry.done = nil
 		}
 	case EntryAcked:
-		shard.acked.remove(entry)
-		l.ackedCount.Add(-1)
+		shard.acked.remove(shard.slab, entry)
+		addShardInt64(&shard.ackedCount, -1)
 	default:
-		shard.completed.remove(entry)
-		l.committedCount.Add(-1)
+		shard.completed.remove(shard.slab, entry)
+		addShardInt64(&shard.committedCount, -1)
 	}
 	freed := entry.bytes
-	entry.result = nil
-	entry.bytes = 0
-	l.releaseGlobal(1, freed)
+	addShardInt64(&shard.entries, -1)
+	addShardInt64(&shard.bytes, -freed)
 	if expired {
-		l.expirations.Add(1)
+		addShardUint64(&shard.expirations, 1)
 	}
+	shard.freeEntry(entry)
 }
 
 func (l *Ledger) evictFromShardLocked(
@@ -763,8 +935,8 @@ func (l *Ledger) evictFromShardLocked(
 	steps := 0
 
 	// 1. Reclaim expired in-flight entries first (head is oldest).
-	for steps < maxSteps && shard.inFlight.head != nil {
-		head := shard.inFlight.head
+	for steps < maxSteps && shard.inFlight.headPlusOne != 0 {
+		head := &shard.slab[shard.inFlight.headPlusOne-1]
 		if head.expiresAt <= 0 || nowUnixNano < head.expiresAt {
 			break
 		}
@@ -779,13 +951,13 @@ func (l *Ledger) evictFromShardLocked(
 	}
 
 	// 2. Reclaim acked tombstones ahead of un-acked completed entries.
-	for steps < maxSteps && shard.acked.head != nil {
-		head := shard.acked.head
+	for steps < maxSteps && shard.acked.headPlusOne != 0 {
+		head := &shard.slab[shard.acked.headPlusOne-1]
 		b := head.bytes
 		expired := head.expiresAt > 0 && nowUnixNano >= head.expiresAt
 		l.deleteEntryLocked(shard, head, expired)
 		if !expired {
-			l.evictions.Add(1)
+			addShardUint64(&shard.evictions, 1)
 		}
 		freedEntries++
 		freedBytes += b
@@ -796,13 +968,13 @@ func (l *Ledger) evictFromShardLocked(
 	}
 
 	// 3. Reclaim oldest LRU completed/aborted entries.
-	for steps < maxSteps && shard.completed.head != nil {
-		head := shard.completed.head
+	for steps < maxSteps && shard.completed.headPlusOne != 0 {
+		head := &shard.slab[shard.completed.headPlusOne-1]
 		b := head.bytes
 		expired := head.expiresAt > 0 && nowUnixNano >= head.expiresAt
 		l.deleteEntryLocked(shard, head, expired)
 		if !expired {
-			l.evictions.Add(1)
+			addShardUint64(&shard.evictions, 1)
 		}
 		freedEntries++
 		freedBytes += b
@@ -815,17 +987,78 @@ func (l *Ledger) evictFromShardLocked(
 	return freedEntries, freedBytes
 }
 
+func (l *Ledger) tryReserveShardLocked(shard *ledgerShard, addEntries, addBytes int64) bool {
+	curE := shard.entries.Load()
+	curB := shard.bytes.Load()
+	needE := curE + addEntries - shard.quotaE
+	needB := curB + addBytes - shard.quotaB
+	if needE <= 0 && needB <= 0 {
+		return true
+	}
+	if needE < 0 {
+		needE = 0
+	}
+	if needB < 0 {
+		needB = 0
+	}
+	// Try borrowing a small batch first so growth amortizes global atomic ops.
+	wantE := needE
+	if wantE > 0 {
+		batchE := max(min(l.maxEntries/ledgerShardCount, ledgerQuotaBatchEntries), needE)
+		wantE = batchE
+	}
+	wantB := needB
+	if wantB > 0 {
+		batchB := max(min(l.maxBytes/ledgerShardCount, ledgerQuotaBatchBytes), needB)
+		wantB = batchB
+	}
+	if l.tryReserveGlobal(wantE, wantB) {
+		shard.quotaE += wantE
+		shard.quotaB += wantB
+		return true
+	}
+	if (wantE != needE || wantB != needB) && l.tryReserveGlobal(needE, needB) {
+		shard.quotaE += needE
+		shard.quotaB += needB
+		return true
+	}
+	return false
+}
+
+func (l *Ledger) releaseUnusedQuotaLocked(shard *ledgerShard) {
+	if freeE := shard.quotaE - shard.entries.Load(); freeE > 0 {
+		shard.quotaE -= freeE
+		l.reservedEntries.Add(-freeE)
+	}
+	if freeB := shard.quotaB - shard.bytes.Load(); freeB > 0 {
+		shard.quotaB -= freeB
+		l.reservedBytes.Add(-freeB)
+	}
+}
+
 func (l *Ledger) evictAcrossShardsAndReserve(startShard uint32, nowUnixNano int64, needEntries, needBytes int64) bool {
 	stepsPerShard := l.maxEvictSteps
 	if est := int(needBytes/LedgerEntryOverheadBytes) + 1; est > stepsPerShard {
 		stepsPerShard = min(est, 256)
 	}
-	// Probe shards incrementally, holding at most one shard lock at a time.
+	// First reclaim any unused reserved quota without evicting live entries.
+	for probe := uint32(1); probe < ledgerShardCount; probe++ {
+		idx := (startShard + probe) & (ledgerShardCount - 1)
+		shard := &l.shards[idx]
+		shard.mu.Lock()
+		l.releaseUnusedQuotaLocked(shard)
+		shard.mu.Unlock()
+		if l.tryReserveGlobal(needEntries, needBytes) {
+			return true
+		}
+	}
+	// Next evict incrementally across shards, holding at most one shard lock at a time.
 	for probe := uint32(0); probe < ledgerShardCount; probe++ {
 		idx := (startShard + probe) & (ledgerShardCount - 1)
 		shard := &l.shards[idx]
 		shard.mu.Lock()
 		l.evictFromShardLocked(shard, nowUnixNano, needEntries, needBytes, stepsPerShard)
+		l.releaseUnusedQuotaLocked(shard)
 		shard.mu.Unlock()
 		if l.tryReserveGlobal(needEntries, needBytes) {
 			return true
@@ -837,39 +1070,30 @@ func (l *Ledger) evictAcrossShardsAndReserve(startShard uint32, nowUnixNano int6
 func (l *Ledger) tryReserveGlobal(addEntries, addBytes int64) bool {
 	if addEntries > 0 {
 		for {
-			cur := l.totalEntries.Load()
+			cur := l.reservedEntries.Load()
 			if cur+addEntries > l.maxEntries {
 				return false
 			}
-			if l.totalEntries.CompareAndSwap(cur, cur+addEntries) {
+			if l.reservedEntries.CompareAndSwap(cur, cur+addEntries) {
 				break
 			}
 		}
 	}
 	if addBytes > 0 {
 		for {
-			cur := l.totalBytes.Load()
+			cur := l.reservedBytes.Load()
 			if cur+addBytes > l.maxBytes {
 				if addEntries > 0 {
-					l.totalEntries.Add(-addEntries)
+					l.reservedEntries.Add(-addEntries)
 				}
 				return false
 			}
-			if l.totalBytes.CompareAndSwap(cur, cur+addBytes) {
+			if l.reservedBytes.CompareAndSwap(cur, cur+addBytes) {
 				break
 			}
 		}
 	}
 	return true
-}
-
-func (l *Ledger) releaseGlobal(remEntries, remBytes int64) {
-	if remBytes > 0 {
-		l.totalBytes.Add(-remBytes)
-	}
-	if remEntries > 0 {
-		l.totalEntries.Add(-remEntries)
-	}
 }
 
 func addInt64Sat(base, delta int64) int64 {

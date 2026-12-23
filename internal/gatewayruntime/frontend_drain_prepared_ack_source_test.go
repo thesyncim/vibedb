@@ -139,8 +139,8 @@ func TestFrontendDrainProofAckAdmitsParticipantButCannotInitiateDrain(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	runtime := &Runtime{config: Config{TLSProfile: profile, Authorization: policy}, serviceDirectory: gate,
-		controlRoster: map[rafttransport.NodeID]map[uint64]struct{}{profile.LocalIdentity().Node: {1: {}}}}
+	runtime := &Runtime{config: Config{TLSProfile: profile, Authorization: policy}, serviceDirectory: gate}
+	runtime.setControlRoster(map[rafttransport.NodeID]map[uint64]struct{}{profile.LocalIdentity().Node: {1: {}}})
 	base, err := newFrontendParticipantScanRequest(node)
 	if err != nil {
 		t.Fatal(err)

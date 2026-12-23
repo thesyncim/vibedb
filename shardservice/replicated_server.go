@@ -1508,8 +1508,12 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 		wireState = replicatedStateAtApplied(proposalState, result.Outcome.AppliedIndex)
 		response := ensureReplicatedResponse(dst)
 		var mutationRefusal []byte
-		if result.RefusalLen > 0 {
-			mutationRefusal = result.Refusal[:result.RefusalLen:result.RefusalLen]
+		if result.RefusalLen > 0 && int(result.RefusalLen) <= len(result.Refusal) {
+			// Copy out of result.Refusal instead of slicing the inline array so
+			// storing MutationRefusal on response does not force the entire
+			// raftservice.Result onto the heap on every normal applied write.
+			mutationRefusal = make([]byte, int(result.RefusalLen))
+			copy(mutationRefusal, result.Refusal[:result.RefusalLen])
 		}
 		*response = ReplicatedResponse{
 			Kind: ReplicatedCompletion, HasState: true, State: wireState,
