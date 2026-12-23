@@ -383,17 +383,43 @@ func TestWaitingRowsSplitFoldByteBudgetAndZeroAllocs(t *testing.T) {
 	}
 
 	// Warm zero-alloc gate on byte-budget checks and pending-parent topology check.
-	var tbl Table
-	tbl.state.Store(&fileStoreState{})
-	tbl.primaryUnifiedOverlay = overlay
-	tbl.primaryPendingParents = []filePrimaryPendingParent{
-		{resident: storeio.ResidentPrimaryRoute{Bucket: bucketB}},
+	// Attach a real compact leaf (no overflow rows) matching #1283's volatileRef admission check.
+	f, err := os.Create(filepath.Join(t.TempDir(), "pending.vjc"))
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer f.Close()
+	tbl, err := Create(f, Options{
+		Backend:            BackendPortable,
+		Durability:         DurabilityBufferedVisible,
+		RecoveryJournal:    true,
+		CheckpointStrength: CheckpointPowerSafe,
+		InlineValueBytes:   3964,
+		MaxDocumentBytes:   64 << 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tbl.Close()
+	if _, err := tbl.Put([]byte("k"), []byte(`{"a":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	route, ok := tbl.primaryRouter.Load().RouteAtRank(0)
+	if !ok {
+		t.Fatal("expected primary route after Flush")
+	}
+	tbl.primaryPendingParents = []filePrimaryPendingParent{
+		{resident: route, volatileRef: route.Ref},
+	}
+	defer func() { tbl.primaryPendingParents = nil }()
 	allocs := testing.AllocsPerRun(50, func() {
 		_ = overlay.waitingBytesExceeded()
 		_ = overlay.bucketWaitingBytes(bucketB)
 		_ = overlay.nearFull()
-		if !tbl.canAbsorbOverlayIntoBatchTopology(bucketB) {
+		if !tbl.canAbsorbOverlayIntoBatchTopology(route.Bucket) {
 			t.Fatal("expected single pending parent on source to be absorbable")
 		}
 	})
