@@ -1,0 +1,530 @@
+package query
+
+import (
+	"math"
+	"strconv"
+
+	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibejson/x/byteview"
+)
+
+const maxDirectPointColumns = 8
+
+// directPointProgram is an immutable prepare-time plan for a single-table
+// primary-key equality point SELECT projecting up to 8 top-level JSON fields:
+//
+//	SELECT col1[, col2...] FROM tbl WHERE keyCol = ?
+//
+// When executed against a storage-validated raw document (sourceValidatedRaw),
+// it scans the flat JSON object once with zero allocations, verifies exact
+// equality on keyCol against the bound argument, and writes the projected
+// cells directly into Exec.Result — bypassing per-call AST lowering, plan
+// compilation, VibeJSON tape building, and chunkArena allocation. Any escape,
+// nested value on a referenced key, duplicate referenced key, type mismatch,
+// missing key, or non-equality falls back to the full Statement engine.
+type directPointProgram struct {
+	whereKey    string
+	whereParam  int
+	paramType   ParameterType
+	colCount    int
+	projKeys    [maxDirectPointColumns]string
+	projHeaders [maxDirectPointColumns]string
+}
+
+func compileDirectPointProgram(s *Statement, dst *directPointProgram) bool {
+	if s == nil || s.tree == nil || s.nested != nil || s.distinctOn != nil || s.extAgg != nil || s.tablePlan != nil {
+		return false
+	}
+	if s.hasLimit || s.driverLimit || s.offset != 0 || s.subqueryLimit != 0 || s.requiresCatalog || s.correlation != nil {
+		return false
+	}
+	if len(s.having.nodes) != 0 || s.UsesFullText() {
+		return false
+	}
+	t := s.tree
+	if t.With != nil || t.Set != nil || t.Distinct || t.GroupBy != nil || t.Having != nil ||
+		len(t.Windows) != 0 || len(t.OrderBy) != 0 || t.Limit != nil || t.Offset != nil {
+		return false
+	}
+	if len(t.From) != 1 || t.From[0].Kind != sqlast.RelationTable || t.From[0].Name == "" {
+		return false
+	}
+	w := t.Where
+	if w == nil || w.Kind != sqlast.ExprCompare || w.Op != sqlast.OpEq || w.Negated ||
+		w.RightPath != nil || w.Subquery != nil || w.Path == nil ||
+		len(w.Path.Segments) != 1 || w.Path.Segments[0].IsIndex || w.Path.JSONStep {
+		return false
+	}
+	if w.Value.Kind != sqlast.OperandParam || w.Value.Ordinal < 0 || w.Value.Ordinal >= s.params {
+		return false
+	}
+	n := len(t.Columns)
+	if n == 0 || n > maxDirectPointColumns || s.outputs != n || len(s.names) != n {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		c := &t.Columns[i]
+		if c.Agg != sqlast.AggNone || c.AggDistinct || c.AggFilter != nil || len(c.AggOrder) != 0 ||
+			c.Window != nil || c.Scalar != nil || c.Path == nil ||
+			len(c.Path.Segments) != 1 || c.Path.Segments[0].IsIndex || c.Path.JSONStep {
+			return false
+		}
+	}
+	*dst = directPointProgram{
+		whereKey:   w.Path.Segments[0].Key,
+		whereParam: w.Value.Ordinal,
+		colCount:   n,
+	}
+	if dst.whereParam < len(s.paramTypes) {
+		pt := s.paramTypes[dst.whereParam]
+		if pt != ParameterTypeUnspecified {
+			dst.paramType = pt
+		}
+	}
+	for i := 0; i < n; i++ {
+		c := &t.Columns[i]
+		dst.projKeys[i] = c.Path.Segments[0].Key
+		dst.projHeaders[i] = s.names[i]
+	}
+	return true
+}
+
+// IsDirectPoint reports whether s has a compiled zero-alloc direct point
+// projection program (SELECT col1[, col2...] FROM tbl WHERE keyCol = ?).
+func (s *Statement) IsDirectPoint() bool {
+	return s != nil && s.hasDirectPoint
+}
+
+// RunDirectPointRaw executes a compiled direct point SELECT directly against
+// raw without entering RunInto's clock-pinning, intermediate-budget, or
+// lowering layers. Returns (Cursor{}, false, nil) on any fallback condition.
+func (s *Statement) RunDirectPointRaw(e *Exec, raw []byte, args []any, src Source) (Cursor, bool, error) {
+	if s == nil || !s.hasDirectPoint || e == nil || len(raw) == 0 {
+		return Cursor{}, false, nil
+	}
+	clearExecBorrowedViews(e)
+	e.Result.borrow(src)
+	e.Stats = ExecStats{}
+	return s.tryRunDirectPointRaw(e, raw, args)
+}
+
+func (s *Statement) tryRunDirectPointRaw(e *Exec, raw []byte, args []any) (Cursor, bool, error) {
+	if !s.hasDirectPoint || e.pointMatchesBound || e.Options.Cancel != nil && e.Options.Cancel.Canceled() {
+		return Cursor{}, false, nil
+	}
+	prog := &s.directPoint
+	if len(args) != s.params || e.Result.rootIntermediateActive {
+		return Cursor{}, false, nil
+	}
+
+	// Extract bound comparison value; fall back on any exotic/boxed type.
+	const (
+		argInt uint8 = iota + 1
+		argStr
+		argBool
+	)
+	var (
+		argKind uint8
+		argI    int64
+		argS    string
+		argB    bool
+	)
+	switch v := args[prog.whereParam].(type) {
+	case int64:
+		argKind, argI = argInt, v
+	case *int64:
+		if v == nil {
+			return Cursor{}, false, nil
+		}
+		argKind, argI = argInt, *v
+	case string:
+		argKind, argS = argStr, v
+	case *string:
+		if v == nil {
+			return Cursor{}, false, nil
+		}
+		argKind, argS = argStr, *v
+	case bool:
+		argKind, argB = argBool, v
+	case *bool:
+		if v == nil {
+			return Cursor{}, false, nil
+		}
+		argKind, argB = argBool, *v
+	default:
+		return Cursor{}, false, nil
+	}
+	if prog.paramType != ParameterTypeUnspecified {
+		switch prog.paramType {
+		case ParameterTypeBool:
+			if argKind != argBool {
+				return Cursor{}, false, nil
+			}
+		case ParameterTypeText, ParameterTypeVarchar, ParameterTypeName, ParameterTypeBPChar:
+			if argKind != argStr {
+				return Cursor{}, false, nil
+			}
+		default:
+			return Cursor{}, false, nil
+		}
+	}
+
+	resultRows, resultBytes, limitErr := normalizeResultBudget(e.Options)
+	if limitErr != nil {
+		return Cursor{}, true, limitErr
+	}
+
+	// Single-pass zero-alloc flat RFC 8259 object scan.
+	pos := skipJSONWS(raw, 0)
+	if pos >= len(raw) || raw[pos] != '{' {
+		return Cursor{}, false, nil
+	}
+	pos = skipJSONWS(raw, pos+1)
+
+	var (
+		whereSeen bool
+		whereOK   bool
+		projSeen  [maxDirectPointColumns]bool
+		projCells [maxDirectPointColumns]Cell
+		nCols     = prog.colCount
+		matched   int
+	)
+	for pos < len(raw) {
+		if raw[pos] == '}' {
+			pos = skipJSONWS(raw, pos+1)
+			if pos != len(raw) {
+				return Cursor{}, false, nil
+			}
+			break
+		}
+		if matched > 0 {
+			if raw[pos] != ',' {
+				return Cursor{}, false, nil
+			}
+			pos = skipJSONWS(raw, pos+1)
+		}
+		matched++
+		key, next, ok := scanCleanJSONString(raw, pos)
+		if !ok {
+			return Cursor{}, false, nil
+		}
+		pos = skipJSONWS(raw, next)
+		if pos >= len(raw) || raw[pos] != ':' {
+			return Cursor{}, false, nil
+		}
+		pos = skipJSONWS(raw, pos+1)
+		if pos >= len(raw) {
+			return Cursor{}, false, nil
+		}
+
+		isWhere := byteview.String(key) == prog.whereKey
+		projMask := uint8(0)
+		for i := 0; i < nCols; i++ {
+			if byteview.String(key) == prog.projKeys[i] {
+				if projSeen[i] {
+					return Cursor{}, false, nil
+				}
+				projMask |= 1 << i
+			}
+		}
+		if isWhere && whereSeen {
+			return Cursor{}, false, nil
+		}
+
+		if !isWhere && projMask == 0 {
+			end, ok := skipJSONValue(raw, pos)
+			if !ok {
+				return Cursor{}, false, nil
+			}
+			pos = skipJSONWS(raw, end)
+			continue
+		}
+
+		// Parse referenced primitive value.
+		cell, end, valKind, iVal, sVal, bVal, ok := scanDirectPointValue(raw, pos)
+		if !ok {
+			return Cursor{}, false, nil
+		}
+		pos = skipJSONWS(raw, end)
+
+		if isWhere {
+			whereSeen = true
+			switch argKind {
+			case argInt:
+				whereOK = valKind == argInt && iVal == argI
+			case argStr:
+				whereOK = valKind == argStr && sVal == argS
+			case argBool:
+				whereOK = valKind == argBool && bVal == argB
+			}
+		}
+		if projMask != 0 {
+			for i := 0; i < nCols; i++ {
+				if projMask&(1<<i) != 0 {
+					projSeen[i] = true
+					projCells[i] = cell
+				}
+			}
+		}
+	}
+	if !whereSeen || !whereOK {
+		// Delegate misses and non-matching types to the full engine for exact
+		// SQL empty-result and comparison semantics.
+		return Cursor{}, false, nil
+	}
+
+	// Enforce result budgets before populating Exec.Result.
+	if resultRows >= 0 && resultRows < 1 {
+		return Cursor{}, false, nil
+	}
+	if resultBytes >= 0 {
+		var used int64
+		for i := 0; i < nCols; i++ {
+			if projSeen[i] {
+				used += int64(len(projCells[i].raw)) + int64(len(projCells[i].text))
+			} else {
+				used += int64(len(nullBytes))
+			}
+		}
+		if used > resultBytes {
+			return Cursor{}, false, nil
+		}
+	}
+
+	res := &e.Result
+	res.beginResultBudget(resultRows, resultBytes)
+	if cap(res.Columns) < nCols {
+		res.Columns = make([]ResultColumn, nCols)
+	} else {
+		res.Columns = res.Columns[:nCols]
+	}
+	for i := 0; i < nCols; i++ {
+		col := &res.Columns[i]
+		col.Header = prog.projHeaders[i]
+		if cap(col.Cells) < 1 {
+			col.Cells = make([]Cell, 1)
+		} else {
+			col.Cells = col.Cells[:1]
+		}
+		if projSeen[i] {
+			col.Cells[0] = projCells[i]
+		} else {
+			col.Cells[0] = Cell{kind: TypeNull, flag: cellMissing, raw: nullBytes}
+		}
+	}
+	res.RowCount = 1
+	e.Stats = ExecStats{
+		Workers:        1,
+		RowsTotal:      1,
+		RowsScanned:    1,
+		CandidateRows:  1,
+		PeakBatchRows:  1,
+		PeakBatchBytes: int64(len(raw)),
+	}
+	return s.cursor(res), true, nil
+}
+
+func skipJSONWS(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func scanCleanJSONString(b []byte, i int) ([]byte, int, bool) {
+	if i >= len(b) || b[i] != '"' {
+		return nil, 0, false
+	}
+	start := i + 1
+	for j := start; j < len(b); j++ {
+		c := b[j]
+		if c == '"' {
+			return b[start:j], j + 1, true
+		}
+		if c == '\\' || c < 0x20 {
+			return nil, 0, false
+		}
+	}
+	return nil, 0, false
+}
+
+func scanDirectPointValue(b []byte, i int) (cell Cell, end int, kind uint8, iv int64, sv string, bv bool, ok bool) {
+	const (
+		argInt  uint8 = 1
+		argStr  uint8 = 2
+		argBool uint8 = 3
+	)
+	switch b[i] {
+	case '"':
+		unq, next, valid := scanCleanJSONString(b, i)
+		if !valid {
+			return Cell{}, 0, 0, 0, "", false, false
+		}
+		s := byteview.String(unq)
+		return Cell{kind: TypeString, text: s, raw: b[i:next]}, next, argStr, 0, s, false, true
+	case 't':
+		if i+4 <= len(b) && b[i+1] == 'r' && b[i+2] == 'u' && b[i+3] == 'e' {
+			return Cell{kind: TypeBool, flag: cellTrue, raw: trueBytes}, i + 4, argBool, 0, "", true, true
+		}
+		return Cell{}, 0, 0, 0, "", false, false
+	case 'f':
+		if i+5 <= len(b) && b[i+1] == 'a' && b[i+2] == 'l' && b[i+3] == 's' && b[i+4] == 'e' {
+			return Cell{kind: TypeBool, raw: falseBytes}, i + 5, argBool, 0, "", false, true
+		}
+		return Cell{}, 0, 0, 0, "", false, false
+	case 'n':
+		if i+4 <= len(b) && b[i+1] == 'u' && b[i+2] == 'l' && b[i+3] == 'l' {
+			return Cell{kind: TypeNull, raw: nullBytes}, i + 4, 0, 0, "", false, true
+		}
+		return Cell{}, 0, 0, 0, "", false, false
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		neg := false
+		j := i
+		if b[j] == '-' {
+			neg = true
+			j++
+			if j >= len(b) || b[j] < '0' || b[j] > '9' {
+				return Cell{}, 0, 0, 0, "", false, false
+			}
+		}
+		var mag uint64
+		const maxNeg = uint64(1) << 63
+		digitsStart := j
+		for j < len(b) {
+			c := b[j]
+			if c >= '0' && c <= '9' {
+				d := uint64(c - '0')
+				if mag > (maxNeg-d)/10 {
+					return Cell{}, 0, 0, 0, "", false, false
+				}
+				mag = mag*10 + d
+				j++
+				continue
+			}
+			if c == '.' || c == 'e' || c == 'E' {
+				// Delegate fractional/exponent numbers to full engine.
+				return Cell{}, 0, 0, 0, "", false, false
+			}
+			break
+		}
+		if j == digitsStart || (j-digitsStart > 1 && b[digitsStart] == '0') {
+			return Cell{}, 0, 0, 0, "", false, false
+		}
+		var v int64
+		if neg {
+			if mag == maxNeg {
+				v = math.MinInt64
+			} else if mag == 0 {
+				// -0 falls back so canonical formatting matches full engine.
+				return Cell{}, 0, 0, 0, "", false, false
+			} else {
+				v = -int64(mag)
+			}
+		} else {
+			if mag > math.MaxInt64 {
+				return Cell{}, 0, 0, 0, "", false, false
+			}
+			v = int64(mag)
+		}
+		return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(v), raw: b[i:j]}, j, argInt, v, "", false, true
+	default:
+		return Cell{}, 0, 0, 0, "", false, false
+	}
+}
+
+func skipJSONValue(b []byte, i int) (int, bool) {
+	if i >= len(b) {
+		return 0, false
+	}
+	switch b[i] {
+	case '"':
+		for j := i + 1; j < len(b); j++ {
+			c := b[j]
+			if c == '"' {
+				return j + 1, true
+			}
+			if c == '\\' {
+				j++
+				if j >= len(b) {
+					return 0, false
+				}
+				continue
+			}
+			if c < 0x20 {
+				return 0, false
+			}
+		}
+		return 0, false
+	case '{', '[':
+		depth := 1
+		for j := i + 1; j < len(b); j++ {
+			switch b[j] {
+			case '"':
+				j++
+				for j < len(b) {
+					c := b[j]
+					if c == '"' {
+						break
+					}
+					if c == '\\' {
+						j++
+						if j >= len(b) {
+							return 0, false
+						}
+					} else if c < 0x20 {
+						return 0, false
+					}
+					j++
+				}
+				if j >= len(b) {
+					return 0, false
+				}
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return j + 1, true
+				}
+			}
+		}
+		return 0, false
+	case 't':
+		if i+4 <= len(b) && b[i+1] == 'r' && b[i+2] == 'u' && b[i+3] == 'e' {
+			return i + 4, true
+		}
+		return 0, false
+	case 'f':
+		if i+5 <= len(b) && b[i+1] == 'a' && b[i+2] == 'l' && b[i+3] == 's' && b[i+4] == 'e' {
+			return i + 5, true
+		}
+		return 0, false
+	case 'n':
+		if i+4 <= len(b) && b[i+1] == 'u' && b[i+2] == 'l' && b[i+3] == 'l' {
+			return i + 4, true
+		}
+		return 0, false
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		j := i + 1
+		for j < len(b) {
+			c := b[j]
+			if (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' {
+				j++
+				continue
+			}
+			break
+		}
+		// Ensure skipped number is syntactically valid.
+		if _, err := strconv.ParseFloat(byteview.String(b[i:j]), 64); err != nil {
+			return 0, false
+		}
+		return j, true
+	default:
+		return 0, false
+	}
+}
