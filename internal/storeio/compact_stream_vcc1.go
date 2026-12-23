@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"math/bits"
 	"slices"
+	"strconv"
 )
 
 // Inline cross-column stream kinds for VCS1 compact primary leaves.
@@ -813,7 +814,7 @@ func (v compactStreamView) vccIntAt(ordinal int) (int64, bool) {
 	case compactStreamDelta:
 		return v.restartInteger(ordinal, 0)
 	case compactStreamDeltaPack:
-		return v.packedDeltaInteger(ordinal)
+		return v.vccPackedDeltaIntAt(ordinal)
 	case compactStreamDate:
 		base := int32(binary.LittleEndian.Uint32(v.data))
 		return int64(base + int32(compactReadBits(v.data[4:], ordinal*int(v.width), int(v.width)))), true
@@ -822,11 +823,81 @@ func (v compactStreamView) vccIntAt(ordinal int) (int64, bool) {
 	}
 }
 
+// vccPackedDeltaIntAt decodes one row from a compactStreamDeltaPack stream
+// using a 64-bit bit-buffer refill loop instead of per-element compactReadBits
+// calls across up to 63 deltas per restart block.
+func (v compactStreamView) vccPackedDeltaIntAt(row int) (int64, bool) {
+	if row < 0 || row >= v.count {
+		return 0, false
+	}
+	block := row / compactStreamRestart
+	if block*4+4 > len(v.data) {
+		return 0, false
+	}
+	cursor := int(binary.LittleEndian.Uint32(v.data[block*4:]))
+	if len(v.data)-cursor < 9 {
+		return 0, false
+	}
+	value := int64(binary.LittleEndian.Uint64(v.data[cursor:]))
+	width := int(v.data[cursor+8])
+	steps := row - block*compactStreamRestart
+	if steps == 0 || width == 0 {
+		return value, true
+	}
+	packed := v.data[cursor+9:]
+	if width <= 32 && len(packed) >= 8 {
+		mask := (uint64(1) << width) - 1
+		var buf uint64
+		var have int
+		bitOff := 0
+		for steps > 0 {
+			if have < width {
+				pos := bitOff >> 3
+				if pos+8 > len(packed) {
+					break
+				}
+				buf = binary.LittleEndian.Uint64(packed[pos:]) >> (bitOff & 7)
+				have = 64 - (bitOff & 7)
+			}
+			u := buf & mask
+			buf >>= width
+			have -= width
+			bitOff += width
+			value += int64(u>>1) ^ -int64(u&1)
+			steps--
+		}
+		for steps > 0 {
+			u := compactReadBits(packed, bitOff, width)
+			bitOff += width
+			value += int64(u>>1) ^ -int64(u&1)
+			steps--
+		}
+		return value, true
+	}
+	bitOff := 0
+	for range steps {
+		u := compactReadBits(packed, bitOff, width)
+		bitOff += width
+		value += int64(u>>1) ^ -int64(u&1)
+	}
+	return value, true
+}
+
 func (v compactStreamView) vccDictIDAt(ordinal int) (uint32, bool) {
 	if v.kind != compactStreamDictionary || ordinal < 0 || ordinal >= v.count {
 		return 0, false
 	}
-	return uint32(compactReadBits(v.data, ordinal*int(v.width), int(v.width))), true
+	w := int(v.width)
+	if w == 0 {
+		return 0, true
+	}
+	bit := ordinal * w
+	byteIdx := bit >> 3
+	shift := bit & 7
+	if w <= 8 && byteIdx < len(v.data) && shift+w <= 8 {
+		return uint32((v.data[byteIdx] >> shift) & ((1 << w) - 1)), true
+	}
+	return uint32(compactReadBits(v.data, bit, w)), true
 }
 
 func (v compactStreamView) decodeCrossDeltaAt(ordinal int, refVal int64) (val int64, isDate, ok bool) {
@@ -877,7 +948,95 @@ func (v compactStreamView) appendCrossDeltaAt(dst []byte, ordinal int, refVal in
 	if isDate {
 		return appendCompactDate(dst, int32(val)), true
 	}
-	return AppendCanonicalInt(dst, val), true
+	return vccAppendCanonicalInt(dst, val), true
+}
+
+// vccAppendCanonicalInt extends AppendCanonicalInt's decimal-pair fast path to
+// 7..10 digit values (covering Unix epoch timestamps and medium counters) so
+// VCC1 leaf decoding avoids strconv.AppendInt/formatBase10 on the hot path.
+func vccAppendCanonicalInt(dst []byte, v int64) []byte {
+	if v >= 0 {
+		if v < 1_000_000 {
+			return AppendCanonicalInt(dst, v)
+		}
+		if v >= 100_000_000 && v < 10_000_000_000 {
+			return vccAppendUint9to10(dst, uint64(v))
+		}
+		return strconv.AppendInt(dst, v, 10)
+	}
+	if v > -1_000_000 {
+		return AppendCanonicalInt(dst, v)
+	}
+	if v <= -100_000_000 && v > -10_000_000_000 {
+		dst = append(dst, '-')
+		return vccAppendUint9to10(dst, uint64(-v))
+	}
+	return strconv.AppendInt(dst, v, 10)
+}
+
+func vccAppendUint9to10(dst []byte, v uint64) []byte {
+	hi := v / 100_000_000
+	lo := v - hi*100_000_000
+	if hi >= 10 {
+		at := hi * 2
+		dst = append(dst, canonicalDecimalPairs[at], canonicalDecimalPairs[at+1])
+	} else {
+		dst = append(dst, byte(hi)+'0')
+	}
+	return appendFixedUint8(dst, uint32(lo))
+}
+
+func vccCanonicalIntLen(v int64) int {
+	neg := 0
+	var u uint64
+	if v < 0 {
+		neg = 1
+		u = uint64(-v)
+	} else {
+		u = uint64(v)
+	}
+	switch {
+	case u < 10:
+		return neg + 1
+	case u < 100:
+		return neg + 2
+	case u < 1_000:
+		return neg + 3
+	case u < 10_000:
+		return neg + 4
+	case u < 100_000:
+		return neg + 5
+	case u < 1_000_000:
+		return neg + 6
+	case u < 10_000_000:
+		return neg + 7
+	case u < 100_000_000:
+		return neg + 8
+	case u < 1_000_000_000:
+		return neg + 9
+	case u < 10_000_000_000:
+		return neg + 10
+	case u < 100_000_000_000:
+		return neg + 11
+	case u < 1_000_000_000_000:
+		return neg + 12
+	case u < 10_000_000_000_000:
+		return neg + 13
+	case u < 100_000_000_000_000:
+		return neg + 14
+	case u < 1_000_000_000_000_000:
+		return neg + 15
+	case u < 10_000_000_000_000_000:
+		return neg + 16
+	case u < 100_000_000_000_000_000:
+		return neg + 17
+	case u < 1_000_000_000_000_000_000:
+		return neg + 18
+	case u < 10_000_000_000_000_000_000:
+		return neg + 19
+	default:
+		return neg + 20
+	}
 }
 
 // decodeCrossDeltaBatchInto reconstructs all v.count values using NEON/AVX2
@@ -928,6 +1087,16 @@ func (v compactStreamView) crossFDIDAt(ordinal int, refID uint32) (int, bool) {
 	refDictCount := int(binary.LittleEndian.Uint16(v.data[2:]))
 	excCount := int(binary.LittleEndian.Uint16(v.data[4:]))
 	mapWidth := int(v.data[6])
+	if excCount == 0 && mapWidth == 1 {
+		if int(refID) >= refDictCount || vccCrossFDHdrBytes+int(refID) >= len(v.data) {
+			return 0, false
+		}
+		bID := int(v.data[vccCrossFDHdrBytes+int(refID)])
+		if bID >= v.dictCount {
+			return 0, false
+		}
+		return bID, true
+	}
 	mapLen := refDictCount * mapWidth
 	stride := 2 + mapWidth
 	if excCount != 0 {
@@ -990,25 +1159,123 @@ func (v *CompactPrimaryStripeView) appendValueOrdinalVCC1(
 	entry compactPrimaryShapeView,
 	row, ordinal int,
 ) ([]byte, bool) {
+	holes := entry.template.holes
+	if len(entry.template.ends) < (holes+1)*4 {
+		return dst, false
+	}
 	start := len(dst)
 	var refInt [vccMaxRefHoles]int64
 	var refDict [vccMaxRefHoles]uint32
 	var refIntMask uint16
 	var refDictMask uint16
 
+	static := entry.template.static
+	ends := entry.template.ends
 	streamRaw := entry.streamRaw
 	previous := uint32(0)
-	for hole := 0; hole < entry.template.holes; hole++ {
-		end := binary.LittleEndian.Uint32(entry.template.ends[hole*4:])
-		dst = append(dst, entry.template.static[previous:end]...)
+	for hole := range holes {
+		end := binary.LittleEndian.Uint32(ends[hole*4:])
+		dst = append(dst, static[previous:end]...)
 		previous = end
-		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
-		if !admitted {
+		if len(streamRaw) < compactStreamHeader {
 			return dst[:start], false
 		}
-		var ok bool
-		switch stream.kind {
+		kind := streamRaw[0]
+		width := streamRaw[1]
+		dictCount := int(binary.LittleEndian.Uint16(streamRaw[2:]))
+		count := int(binary.LittleEndian.Uint32(streamRaw[4:]))
+		dictBytes := int(binary.LittleEndian.Uint16(streamRaw[8:]))
+		dataBytes := int(binary.LittleEndian.Uint16(streamRaw[10:]))
+		dirBytes := 2 * dictCount
+		total64 := uint64(compactStreamHeader) + uint64(dirBytes) +
+			uint64(dictBytes) + uint64(dataBytes)
+		if total64 > uint64(len(streamRaw)) {
+			return dst[:start], false
+		}
+		total := int(total64)
+		dataOff := compactStreamHeader + dirBytes + dictBytes
+		data := streamRaw[dataOff:total]
+		switch kind {
+		case compactStreamDictionary:
+			if ordinal < 0 || ordinal >= count {
+				return dst[:start], false
+			}
+			var id uint32
+			if width == 0 {
+				id = 0
+			} else {
+				bit := ordinal * int(width)
+				byteIdx := bit >> 3
+				shift := bit & 7
+				if width <= 8 && byteIdx < len(data) && shift+int(width) <= 8 {
+					id = uint32((data[byteIdx] >> shift) & ((1 << width) - 1))
+				} else {
+					id = uint32(compactReadBits(data, bit, int(width)))
+				}
+			}
+			if hole < vccMaxRefHoles {
+				refDict[hole] = id
+				refDictMask |= 1 << uint(hole)
+			}
+			if dictCount == 1 && width == 0 {
+				dst = append(dst, streamRaw[compactStreamHeader+dirBytes:dataOff]...)
+			} else {
+				dictDir := streamRaw[compactStreamHeader : compactStreamHeader+dirBytes]
+				dictData := streamRaw[compactStreamHeader+dirBytes : dataOff]
+				if int(id) >= dictCount {
+					return dst[:start], false
+				}
+				es := uint32(0)
+				if id != 0 {
+					es = uint32(binary.LittleEndian.Uint16(dictDir[(id-1)*2:]))
+				}
+				ee := uint32(binary.LittleEndian.Uint16(dictDir[id*2:]))
+				if ee < es || uint64(ee) > uint64(len(dictData)) {
+					return dst[:start], false
+				}
+				dst = append(dst, dictData[es:ee]...)
+			}
+		case compactStreamCrossFD:
+			if len(data) < vccCrossFDHdrBytes || ordinal < 0 || ordinal >= count {
+				return dst[:start], false
+			}
+			refHole := int(binary.LittleEndian.Uint16(data[0:]))
+			if refHole >= hole || refHole >= vccMaxRefHoles || refDictMask&(1<<uint(refHole)) == 0 {
+				return dst[:start], false
+			}
+			stream := compactStreamView{
+				kind: kind, width: width, count: count, dictCount: dictCount,
+				dictDir:  streamRaw[compactStreamHeader : compactStreamHeader+dirBytes],
+				dictData: streamRaw[compactStreamHeader+dirBytes : dataOff],
+				data:     data, encoded: total, dict: v.dict,
+			}
+			var ok bool
+			dst, ok = stream.appendCrossFDAt(dst, ordinal, refDict[refHole])
+			if !ok {
+				return dst[:start], false
+			}
+		case compactStreamCrossDelta:
+			if len(data) < vccCrossDeltaHdrBytes || ordinal < 0 || ordinal >= count {
+				return dst[:start], false
+			}
+			refHole := int(binary.LittleEndian.Uint16(data[0:]))
+			if refHole >= hole || refHole >= vccMaxRefHoles || refIntMask&(1<<uint(refHole)) == 0 {
+				return dst[:start], false
+			}
+			stream := compactStreamView{
+				kind: kind, width: width, count: count, dictCount: dictCount,
+				data: data, encoded: total, dict: v.dict,
+			}
+			var ok bool
+			dst, ok = stream.appendCrossDeltaAt(dst, ordinal, refInt[refHole])
+			if !ok {
+				return dst[:start], false
+			}
 		case compactStreamFOR, compactStreamDelta, compactStreamDeltaPack, compactStreamDate:
+			stream := compactStreamView{
+				kind: kind, width: width, count: count, dictCount: dictCount,
+				data: data, encoded: total, dict: v.dict,
+			}
 			val, decOK := stream.vccIntAt(ordinal)
 			if !decOK {
 				return dst[:start], false
@@ -1017,16 +1284,82 @@ func (v *CompactPrimaryStripeView) appendValueOrdinalVCC1(
 				refInt[hole] = val
 				refIntMask |= 1 << uint(hole)
 			}
-			if stream.kind == compactStreamDate {
+			if kind == compactStreamDate {
 				dst = appendCompactDate(dst, int32(val))
 			} else {
-				dst = AppendCanonicalInt(dst, val)
+				dst = vccAppendCanonicalInt(dst, val)
 			}
-			ok = true
+		default:
+			stream := compactStreamView{
+				kind: kind, width: width, count: count, dictCount: dictCount,
+				dictDir:  streamRaw[compactStreamHeader : compactStreamHeader+dirBytes],
+				dictData: streamRaw[compactStreamHeader+dirBytes : dataOff],
+				data:     data, encoded: total, dict: v.dict,
+			}
+			var ok bool
+			dst, ok = stream.appendValue(dst, stream.shapeCoordinate(row, ordinal))
+			if !ok {
+				return dst[:start], false
+			}
+		}
+		streamRaw = streamRaw[total:]
+	}
+	return append(dst, static[previous:]...), true
+}
+
+func (v *CompactPrimaryStripeView) valueLengthVCC1(
+	entry compactPrimaryShapeView,
+	row, ordinal int,
+) (int, bool) {
+	holes := entry.template.holes
+	ends := entry.template.ends
+	static := entry.template.static
+	if len(ends) < (holes+1)*4 {
+		return 0, false
+	}
+	var refInt [vccMaxRefHoles]int64
+	var refDict [vccMaxRefHoles]uint32
+	var refIntMask uint16
+	var refDictMask uint16
+
+	length := 0
+	previous := uint32(0)
+	streamRaw := entry.streamRaw
+	for hole := range holes {
+		end := binary.LittleEndian.Uint32(ends[hole*4:])
+		if end < previous || uint64(end) > uint64(len(static)) {
+			return 0, false
+		}
+		part := int(end - previous)
+		if length > int(^uint(0)>>1)-part {
+			return 0, false
+		}
+		length += part
+		previous = end
+
+		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
+		if !admitted {
+			return 0, false
+		}
+		switch stream.kind {
+		case compactStreamFOR, compactStreamDelta, compactStreamDeltaPack, compactStreamDate:
+			val, decOK := stream.vccIntAt(ordinal)
+			if !decOK {
+				return 0, false
+			}
+			if hole < vccMaxRefHoles {
+				refInt[hole] = val
+				refIntMask |= 1 << uint(hole)
+			}
+			if stream.kind == compactStreamDate {
+				part = 12
+			} else {
+				part = vccCanonicalIntLen(val)
+			}
 		case compactStreamDictionary:
 			id, decOK := stream.vccDictIDAt(ordinal)
 			if !decOK {
-				return dst[:start], false
+				return 0, false
 			}
 			if hole < vccMaxRefHoles {
 				refDict[hole] = id
@@ -1034,49 +1367,65 @@ func (v *CompactPrimaryStripeView) appendValueOrdinalVCC1(
 			}
 			val, entryOK := stream.dictionaryEntry(int(id))
 			if !entryOK {
-				return dst[:start], false
+				return 0, false
 			}
-			dst = append(dst, val...)
-			ok = true
+			part = len(val)
 		case compactStreamCrossDelta:
 			if len(stream.data) < vccCrossDeltaHdrBytes {
-				return dst[:start], false
+				return 0, false
 			}
 			refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
 			if refHole >= hole || refHole >= vccMaxRefHoles || refIntMask&(1<<uint(refHole)) == 0 {
-				return dst[:start], false
+				return 0, false
 			}
-			dst, ok = stream.appendCrossDeltaAt(dst, ordinal, refInt[refHole])
+			val, isDate, decOK := stream.decodeCrossDeltaAt(ordinal, refInt[refHole])
+			if !decOK {
+				return 0, false
+			}
+			if isDate {
+				part = 12
+			} else {
+				part = vccCanonicalIntLen(val)
+			}
 		case compactStreamCrossFD:
 			if len(stream.data) < vccCrossFDHdrBytes {
-				return dst[:start], false
+				return 0, false
 			}
 			refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
 			if refHole >= hole || refHole >= vccMaxRefHoles || refDictMask&(1<<uint(refHole)) == 0 {
-				return dst[:start], false
+				return 0, false
 			}
-			dst, ok = stream.appendCrossFDAt(dst, ordinal, refDict[refHole])
+			bID, decOK := stream.crossFDIDAt(ordinal, refDict[refHole])
+			if !decOK {
+				return 0, false
+			}
+			val, entryOK := stream.dictionaryEntry(bID)
+			if !entryOK {
+				return 0, false
+			}
+			part = len(val)
 		default:
-			dst, ok = stream.appendValue(dst, stream.shapeCoordinate(row, ordinal))
+			var ok bool
+			part, _, ok = compactProjectionValueLen(stream, stream.shapeCoordinate(row, ordinal))
+			if !ok {
+				return 0, false
+			}
 		}
-		if !ok {
-			return dst[:start], false
+		if length > int(^uint(0)>>1)-part {
+			return 0, false
 		}
+		length += part
 		streamRaw = streamRaw[stream.encoded:]
 	}
-	return append(dst, entry.template.static[previous:]...), true
-}
-
-func (v *CompactPrimaryStripeView) valueLengthVCC1(
-	entry compactPrimaryShapeView,
-	row, ordinal int,
-) (int, bool) {
-	var scratch [512]byte
-	rendered, ok := v.appendValueOrdinalVCC1(scratch[:0], entry, row, ordinal)
-	if !ok {
+	last := binary.LittleEndian.Uint32(ends[holes*4:])
+	if last < previous || uint64(last) > uint64(len(static)) {
 		return 0, false
 	}
-	return len(rendered), true
+	part := int(last - previous)
+	if length > int(^uint(0)>>1)-part {
+		return 0, false
+	}
+	return length + part, true
 }
 
 // appendStreamHoleVCC1 decodes one hole stream while maintaining the stack-local
