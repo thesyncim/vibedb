@@ -1,6 +1,7 @@
 package query
 
 import (
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -307,6 +308,58 @@ func (l *vecJITLowerer) lowerExpr(e *sqlast.Expr) (int32, bool) {
 		}
 		return r, true
 
+	case sqlast.ExprIn:
+		// Lower integer IN (...) lists fitting in a 64-value window directly to
+		// branchless exprjit.OpInBitset64.
+		if e.Subquery != nil || len(e.List) == 0 || len(e.List) > 64 {
+			return 0, false
+		}
+		var a int32
+		var ok bool
+		if e.Path != nil {
+			a, _, ok = l.pathRef(e.Path)
+		} else if e.ScalarLeft != nil {
+			a, ok = l.lowerScalar(e.ScalarLeft)
+		} else {
+			return 0, false
+		}
+		if !ok {
+			return 0, false
+		}
+		vals := make([]int64, len(e.List))
+		minV, maxV := int64(math.MaxInt64), int64(math.MinInt64)
+		for i, op := range e.List {
+			if op.Kind != sqlast.OperandNumber {
+				return 0, false
+			}
+			v, err := strconv.ParseInt(op.Text, 10, 64)
+			if err != nil {
+				return 0, false
+			}
+			vals[i] = v
+			if v < minV {
+				minV = v
+			}
+			if v > maxV {
+				maxV = v
+			}
+		}
+		if uint64(maxV)-uint64(minV) >= 64 || minV > math.MaxInt64-63 {
+			return 0, false
+		}
+		var mask uint64
+		for _, v := range vals {
+			mask |= uint64(1) << uint(v-minV)
+		}
+		r, ok := l.addNode(exprjit.InBitset64(a, minV, mask))
+		if !ok {
+			return 0, false
+		}
+		if e.Negated {
+			return l.addNode(exprjit.Unary(exprjit.OpNot, r))
+		}
+		return r, true
+
 	default:
 		return 0, false
 	}
@@ -598,7 +651,7 @@ func attachVecPipelineJIT(plan *VecPipelinePlan, schema VecPipelineSchema, opts 
 		return
 	}
 
-	prog := &exprjit.Program{
+	rawProg := &exprjit.Program{
 		Nodes:      l.nodes,
 		NumCols:    l.numCols,
 		FilterNode: filterNode,
@@ -606,6 +659,10 @@ func attachVecPipelineJIT(plan *VecPipelinePlan, schema VecPipelineSchema, opts 
 		GroupCol:   groupCol,
 		MaxGroups:  maxGroups,
 		Sink:       sink,
+	}
+	prog := rawProg
+	if opt, oerr := exprjit.Optimize(rawProg); oerr == nil {
+		prog = opt
 	}
 	if _, err := exprjit.VerifyIR(prog); err != nil {
 		plan.JITReason = "ir-rejected"
@@ -905,4 +962,35 @@ func (p *VecPipelinePlan) tryExecuteBatchesJIT(batches []VecPipelineBatch, sc *V
 	default:
 		return false, res, nil
 	}
+}
+
+// EvalJITZoneStatus evaluates p.JITProg's filter predicate statically against
+// block-level zone-map ranges via exprjit.PartialEvalInto (0 ns whole-block
+// skip when status == exprjit.BlockSkip). Reusing dstNodes runs at 0 B/op,
+// 0 allocs/op warm.
+func (p *VecPipelinePlan) EvalJITZoneStatus(ranges []exprjit.ColRange, dstNodes []exprjit.Node) (exprjit.Program, exprjit.BlockStatus, error) {
+	if p == nil || p.JITProg == nil {
+		return exprjit.Program{}, exprjit.BlockPartial, ErrVecPipelineUnsupported
+	}
+	vp, err := exprjit.VerifyIR(p.JITProg)
+	if err != nil {
+		return exprjit.Program{}, exprjit.BlockPartial, err
+	}
+	opt, st := exprjit.PartialEvalInto(vp, ranges, dstNodes)
+	return opt, st, nil
+}
+
+// EvalJITPackedInto compiles and executes a single-column predicate directly
+// over compressed uint8/uint16 FOR or dictionary bytes without unpacking to
+// int64. Warm calls with a compiled handle run at 0 B/op, 0 allocs/op.
+func EvalJITPackedInto(q exprjit.PackedQuery, col exprjit.PackedCol, rowCount, rowBase int, outIndices []uint32, res *exprjit.EvalResult) (usedNative bool, err error) {
+	cp, err := exprjit.CompilePacked(q)
+	if err != nil {
+		return false, err
+	}
+	defer cp.Release()
+	if err := cp.Eval(col, rowCount, rowBase, outIndices, res); err != nil {
+		return false, err
+	}
+	return cp.IsNative(), nil
 }

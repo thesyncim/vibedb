@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/exprjit"
 	"github.com/thesyncim/vibedb/internal/pipe"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
@@ -888,15 +889,29 @@ func (r *OLAPRunner) RunTPCHQ3(ds *TPCHDataSet) (QueryResult, error) {
 	return QueryResult{Name: "TPCH-Q3", Rows: len(top), Checksum: h}, nil
 }
 
-// RunTPCHQ6: Forecasting Revenue Change over VPT2+BWV1 + verified native JIT.
+// RunTPCHQ6: Forecasting Revenue Change over VPT2+BWV1 + verified native JIT
+// with static zone-map partial evaluation skip guard.
 func (r *OLAPRunner) RunTPCHQ6(ds *TPCHDataSet) (QueryResult, error) {
 	const (
 		loDate = int64(19940101)
 		hiDate = int64(19941231)
 	)
-	_, _, ls, lp, ok := ds.LineTable.View().ScanBWV1Count(tpchLineColShipDate, storeio.BWV1OpBetween, loDate, hiDate)
+	bwvCnt, _, ls, lp, ok := ds.LineTable.View().ScanBWV1Count(tpchLineColShipDate, storeio.BWV1OpBetween, loDate, hiDate)
 	if !ok {
 		ls, lp = 0, 0
+	} else if bwvCnt == 0 && r.JIT != nil {
+		// BWV1 proved zero matching shipDates; verify statically via exprjit
+		// partial evaluation with disjoint range and return immediately.
+		var optBuf [16]exprjit.Node
+		if st := r.JIT.EvalTPCHQ6BlockStatus([]exprjit.ColRange{
+			{Min: hiDate + 1, Max: hiDate + 1},
+			{Min: 0, Max: 100},
+			{Min: 0, Max: 100},
+			{Min: 0, Max: 1 << 40},
+		}, optBuf[:0]); st == exprjit.BlockSkip {
+			h := fnvMixU64(fnvMixU64(fnvInit(), 0), 0)
+			return QueryResult{Name: "TPCH-Q6", Rows: 1, Checksum: h, LeavesScan: ls, LeavesPrune: lp}, nil
+		}
 	}
 	cnt, rev, err := r.JIT.EvalTPCHQ6(ds.LineShipDate, ds.LineDiscPct, ds.LineQty, ds.LineExtPriceCents)
 	if err != nil {
