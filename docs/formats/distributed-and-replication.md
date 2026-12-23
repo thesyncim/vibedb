@@ -147,7 +147,7 @@ When `CompactBatchEncoder` wraps a `Mutation` batch inside `VCR1`
 ## `VDS1`: Merkle leaf delta snapshot stream
 
 Implemented in
-[`replication/sota_delta_snapshot_stream.go`](../../replication/sota_delta_snapshot_stream.go).
+[`replication/delta_snapshot_stream.go`](../../replication/delta_snapshot_stream.go).
 
 `VDS1` transfers only dirty or deleted leaves between a leader and follower
 whose states are summarized by a flat binary Merkle tree (`VDSMerkleTree`) of
@@ -423,7 +423,7 @@ Wire encoding after `headerCRC` depends on `xcb2FlagLZ4`, `sideLen`, and
 | --- | --- |
 | `VCR1` columnar codec | [`internal/replication/vcr1_columnar_batch_log.go`](../../internal/replication/vcr1_columnar_batch_log.go) |
 | `VCR1` mutation-batch envelope and `CompactBatchCursor` | [`internal/replication/compact_batch_codec.go`](../../internal/replication/compact_batch_codec.go) |
-| `VDS1` Merkle delta snapshot stream | [`replication/sota_delta_snapshot_stream.go`](../../replication/sota_delta_snapshot_stream.go) |
+| `VDS1` Merkle delta snapshot stream | [`replication/delta_snapshot_stream.go`](../../replication/delta_snapshot_stream.go) |
 | `VDSQ` deterministic cross-shard batch envelope | [`replication/deterministic_sequencer.go`](../../replication/deterministic_sequencer.go) |
 | Replication limits | [`internal/replication/types.go`](../../internal/replication/types.go) |
 | `VZT1` stream framing | [`gateway/zero_transcode_stream.go`](../../gateway/zero_transcode_stream.go) |

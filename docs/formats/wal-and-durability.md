@@ -186,7 +186,7 @@ writes the sealed ring sequentially, calls `fsync` (`SOTASyncStrict`) or
 
 ## `VGCB` group-commit batch envelope
 
-Authoritative source: [`store/durable/sota_group_commit_batcher.go`](../../store/durable/sota_group_commit_batcher.go).
+Authoritative source: [`store/durable/group_commit_batcher.go`](../../store/durable/group_commit_batcher.go).
 
 `GroupCommitBatcher` packs concurrent writer `CommitTicket` submissions into a
 single contiguous `VGCB` envelope written and synced once per wave
