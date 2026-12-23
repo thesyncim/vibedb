@@ -124,10 +124,69 @@ func resolveLateMatWorkers(s *Snapshot, requested int) int {
 	return requested
 }
 
+// lateMatAggWorker holds pooled per-worker scratch for parallel ExecuteLateMatAgg.
+type lateMatAggWorker struct {
+	cur         storeio.PrimaryGraphCursor
+	lm          storeio.LateMatScratch
+	fallback    []byte
+	acc         [32]storeio.LeafAggAcc
+	res         DurableLateMatResult
+	unsupported bool
+	err         error
+}
+
+func (w *lateMatAggWorker) reset() {
+	clear(w.acc[:])
+	w.res = DurableLateMatResult{}
+	w.unsupported = false
+	w.err = nil
+}
+
+// lateMatGBWorker holds pooled per-worker scratch (including the multi-MB
+// storeio.GroupByScratch) for parallel ExecuteLateMatGroupBy so repeated
+// parallel queries allocate ~0 B for worker state.
+type lateMatGBWorker struct {
+	cur         storeio.PrimaryGraphCursor
+	gb          storeio.GroupByScratch
+	fallback    []byte
+	rows        []storeio.LeafGroupRow
+	res         DurableLateMatResult
+	unsupported bool
+	err         error
+}
+
+func (w *lateMatGBWorker) reset(aggCount int) {
+	w.gb.Reset(aggCount)
+	w.rows = nil
+	w.res = DurableLateMatResult{}
+	w.unsupported = false
+	w.err = nil
+}
+
+type lateMatFenceScratch struct {
+	fences [][]byte
+	buf    []byte
+	tmp    []byte
+	starts []int
+	ends   []int
+}
+
+type lateMatMergeSlots struct {
+	intSlots []int32
+	strSlots []int32
+}
+
+var (
+	lateMatAggWorkerPool = sync.Pool{New: func() any { return new(lateMatAggWorker) }}
+	lateMatGBWorkerPool  = sync.Pool{New: func() any { return new(lateMatGBWorker) }}
+	lateMatFencePool     = sync.Pool{New: func() any { return new(lateMatFenceScratch) }}
+	lateMatMergeSlotPool = sync.Pool{New: func() any { return new(lateMatMergeSlots) }}
+)
+
 // planLateMatMorsels partitions the snapshot's immutable primary leaf graph
 // into disjoint half-open fence intervals [lo, hi) using SkipLeaves (anchor
 // fences only, zero leaf payload reads).
-func planLateMatMorsels(s *Snapshot, leafBounds storeio.CommonPrimaryLeafBounds) ([][]byte, error) {
+func planLateMatMorsels(s *Snapshot, leafBounds storeio.CommonPrimaryLeafBounds, fs *lateMatFenceScratch) ([][]byte, error) {
 	var cur storeio.PrimaryGraphCursor
 	root := &s.state.root
 	if err := storeio.InitPrimaryGraphCursor(
@@ -137,23 +196,35 @@ func planLateMatMorsels(s *Snapshot, leafBounds storeio.CommonPrimaryLeafBounds)
 	}
 	defer cur.Close()
 
-	var fences [][]byte
-	var buf []byte
+	fs.fences = fs.fences[:0]
+	fs.buf = fs.buf[:0]
+	fs.tmp = fs.tmp[:0]
+	fs.starts = fs.starts[:0]
+	fs.ends = fs.ends[:0]
 	for {
 		var ok bool
 		var err error
-		buf, ok, err = cur.SkipLeaves(lateMatMorselLeaves, buf)
+		fs.tmp, ok, err = cur.SkipLeaves(lateMatMorselLeaves, fs.tmp)
 		if err != nil {
 			return nil, err
 		}
 		if !ok {
 			break
 		}
-		cp := make([]byte, len(buf))
-		copy(cp, buf)
-		fences = append(fences, cp)
+		off := len(fs.buf)
+		fs.buf = append(fs.buf, fs.tmp...)
+		fs.starts = append(fs.starts, off)
+		fs.ends = append(fs.ends, len(fs.buf))
 	}
-	return fences, nil
+	if cap(fs.fences) < len(fs.starts) {
+		fs.fences = make([][]byte, len(fs.starts))
+	} else {
+		fs.fences = fs.fences[:len(fs.starts)]
+	}
+	for i := range fs.starts {
+		fs.fences[i] = fs.buf[fs.starts[i]:fs.ends[i]]
+	}
+	return fs.fences, nil
 }
 
 // ExecuteLateMatAggWorkers evaluates ExecuteLateMatAgg using morsel-driven
@@ -189,7 +260,9 @@ func (s *Snapshot) ExecuteLateMatAggWorkers(
 		NextLogicalID:     root.NextLogicalID,
 		AllocationQuantum: root.PageSize,
 	}
-	fences, err := planLateMatMorsels(s, leafBounds)
+	fs := lateMatFencePool.Get().(*lateMatFenceScratch)
+	defer lateMatFencePool.Put(fs)
+	fences, err := planLateMatMorsels(s, leafBounds, fs)
 	if err != nil {
 		return DurableLateMatResult{Handled: false}, err
 	}
@@ -201,13 +274,19 @@ func (s *Snapshot) ExecuteLateMatAggWorkers(
 		workers = nMorsels
 	}
 
-	type aggWorkerState struct {
-		acc         [32]storeio.LeafAggAcc
-		res         DurableLateMatResult
-		unsupported bool
-		err         error
+	var statesBuf [lateMatMaxParallelRows]*lateMatAggWorker
+	states := statesBuf[:workers]
+	for wi := range workers {
+		w := lateMatAggWorkerPool.Get().(*lateMatAggWorker)
+		w.reset()
+		states[wi] = w
 	}
-	states := make([]aggWorkerState, workers)
+	defer func() {
+		for wi := range workers {
+			lateMatAggWorkerPool.Put(states[wi])
+			states[wi] = nil
+		}
+	}()
 	var nextMorsel atomic.Uint64
 	var aborted atomic.Bool
 	catBounds := s.catalogBounds()
@@ -215,10 +294,7 @@ func (s *Snapshot) ExecuteLateMatAggWorkers(
 
 	var wg sync.WaitGroup
 	runWorker := func(wi int) {
-		st := &states[wi]
-		var cur storeio.PrimaryGraphCursor
-		var lm storeio.LateMatScratch
-		var fallback []byte
+		st := states[wi]
 		localAcc := st.acc[:len(specs)]
 
 		for !aborted.Load() {
@@ -234,20 +310,20 @@ func (s *Snapshot) ExecuteLateMatAggWorkers(
 				hi = fences[mi]
 			}
 			if err := storeio.InitPrimaryGraphCursor(
-				&cur, s.collection.cache, root.PrimaryRoot, catBounds, leafBounds, lo, hi,
+				&st.cur, s.collection.cache, root.PrimaryRoot, catBounds, leafBounds, lo, hi,
 			); err != nil {
 				st.err = err
 				aborted.Store(true)
 				return
 			}
-			cur.AdoptSpliceScratch(fallback)
+			st.cur.AdoptSpliceScratch(st.fallback)
 			for !aborted.Load() {
-				_, view, ok := cur.CurrentUnifiedLeaf()
+				_, view, ok := st.cur.CurrentUnifiedLeaf()
 				if !ok {
 					break
 				}
 				if len(lo) > 0 || len(hi) > 0 {
-					start, end, rok := cur.CurrentUnifiedLeafRange()
+					start, end, rok := st.cur.CurrentUnifiedLeafRange()
 					if !rok || start >= end {
 						break
 					}
@@ -260,7 +336,7 @@ func (s *Snapshot) ExecuteLateMatAggWorkers(
 				if tableDict != nil {
 					view = view.WithTableDict(tableDict)
 				}
-				m, supported, err := view.ExecuteLateMatAgg(query, specs, localAcc, &lm)
+				m, supported, err := view.ExecuteLateMatAgg(query, specs, localAcc, &st.lm)
 				if err != nil {
 					st.err = err
 					aborted.Store(true)
@@ -273,21 +349,21 @@ func (s *Snapshot) ExecuteLateMatAggWorkers(
 				}
 				st.res.Leaves++
 				st.res.Matched += m
-				if lm.SkippedByTemplate {
+				if st.lm.SkippedByTemplate {
 					st.res.SkippedLeaves++
 				}
-				if lm.ShortCircuited {
+				if st.lm.ShortCircuited {
 					st.res.ShortCircuitLeaves++
 				}
-				if err := cur.NextLeaf(); err != nil {
+				if err := st.cur.NextLeaf(); err != nil {
 					st.err = err
 					aborted.Store(true)
 					break
 				}
 			}
-			fallback = cur.ReleaseSpliceScratch()
-			cur.Close()
-			cur = storeio.PrimaryGraphCursor{}
+			st.fallback = st.cur.ReleaseSpliceScratch()
+			st.cur.Close()
+			st.cur = storeio.PrimaryGraphCursor{}
 		}
 	}
 
@@ -305,7 +381,7 @@ func (s *Snapshot) ExecuteLateMatAggWorkers(
 	copy(saved[:len(acc)], acc)
 	var total DurableLateMatResult
 	for wi := range workers {
-		st := &states[wi]
+		st := states[wi]
 		if st.err != nil {
 			copy(acc, saved[:len(acc)])
 			return DurableLateMatResult{Handled: false}, st.err
@@ -363,7 +439,9 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 		NextLogicalID:     root.NextLogicalID,
 		AllocationQuantum: root.PageSize,
 	}
-	fences, err := planLateMatMorsels(s, leafBounds)
+	fs := lateMatFencePool.Get().(*lateMatFenceScratch)
+	defer lateMatFencePool.Put(fs)
+	fences, err := planLateMatMorsels(s, leafBounds, fs)
 	if err != nil {
 		return nil, DurableLateMatResult{Handled: false}, err
 	}
@@ -375,14 +453,19 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 		workers = nMorsels
 	}
 
-	type gbWorkerState struct {
-		gb          storeio.GroupByScratch
-		rows        []storeio.LeafGroupRow
-		res         DurableLateMatResult
-		unsupported bool
-		err         error
+	var statesBuf [lateMatMaxParallelRows]*lateMatGBWorker
+	states := statesBuf[:workers]
+	for wi := range workers {
+		w := lateMatGBWorkerPool.Get().(*lateMatGBWorker)
+		w.reset(len(specs))
+		states[wi] = w
 	}
-	states := make([]gbWorkerState, workers)
+	defer func() {
+		for wi := range workers {
+			lateMatGBWorkerPool.Put(states[wi])
+			states[wi] = nil
+		}
+	}()
 	var nextMorsel atomic.Uint64
 	var aborted atomic.Bool
 	catBounds := s.catalogBounds()
@@ -390,10 +473,7 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 
 	var wg sync.WaitGroup
 	runWorker := func(wi int) {
-		st := &states[wi]
-		st.gb.Reset(len(specs))
-		var cur storeio.PrimaryGraphCursor
-		var fallback []byte
+		st := states[wi]
 
 		for !aborted.Load() {
 			mi := int(nextMorsel.Add(1) - 1)
@@ -408,20 +488,20 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 				hi = fences[mi]
 			}
 			if err := storeio.InitPrimaryGraphCursor(
-				&cur, s.collection.cache, root.PrimaryRoot, catBounds, leafBounds, lo, hi,
+				&st.cur, s.collection.cache, root.PrimaryRoot, catBounds, leafBounds, lo, hi,
 			); err != nil {
 				st.err = err
 				aborted.Store(true)
 				return
 			}
-			cur.AdoptSpliceScratch(fallback)
+			st.cur.AdoptSpliceScratch(st.fallback)
 			for !aborted.Load() {
-				_, view, ok := cur.CurrentUnifiedLeaf()
+				_, view, ok := st.cur.CurrentUnifiedLeaf()
 				if !ok {
 					break
 				}
 				if len(lo) > 0 || len(hi) > 0 {
-					start, end, rok := cur.CurrentUnifiedLeafRange()
+					start, end, rok := st.cur.CurrentUnifiedLeafRange()
 					if !rok || start >= end {
 						break
 					}
@@ -453,15 +533,15 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 				if st.gb.LateMat.ShortCircuited {
 					st.res.ShortCircuitLeaves++
 				}
-				if err := cur.NextLeaf(); err != nil {
+				if err := st.cur.NextLeaf(); err != nil {
 					st.err = err
 					aborted.Store(true)
 					break
 				}
 			}
-			fallback = cur.ReleaseSpliceScratch()
-			cur.Close()
-			cur = storeio.PrimaryGraphCursor{}
+			st.fallback = st.cur.ReleaseSpliceScratch()
+			st.cur.Close()
+			st.cur = storeio.PrimaryGraphCursor{}
 		}
 		if !aborted.Load() {
 			st.rows = st.gb.Finalize()
@@ -482,7 +562,7 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 	totalKeyBytes := 0
 	totalEst := 0
 	for wi := range workers {
-		st := &states[wi]
+		st := states[wi]
 		if st.err != nil {
 			return nil, DurableLateMatResult{Handled: false}, st.err
 		}
@@ -506,12 +586,27 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 	merged := make([]storeio.LeafGroupRow, 0, min(totalEst, 4096))
 	keySlab := make([]byte, 0, totalKeyBytes)
 	nullIdx := -1
+	ms := lateMatMergeSlotPool.Get().(*lateMatMergeSlots)
+	defer lateMatMergeSlotPool.Put(ms)
 	slotCap := 16
 	for slotCap < totalEst*2 {
 		slotCap <<= 1
 	}
-	intSlots := make([]int32, slotCap) // 1-based index into merged; 0 = empty
-	strSlots := make([]int32, slotCap)
+	if cap(ms.intSlots) < slotCap {
+		ms.intSlots = make([]int32, slotCap)
+		ms.strSlots = make([]int32, slotCap)
+	} else {
+		ms.intSlots = ms.intSlots[:slotCap]
+		ms.strSlots = ms.strSlots[:slotCap]
+		clear(ms.intSlots)
+		clear(ms.strSlots)
+	}
+	intSlots := ms.intSlots
+	strSlots := ms.strSlots
+	defer func() {
+		ms.intSlots = intSlots
+		ms.strSlots = strSlots
+	}()
 	mask := uint64(slotCap - 1)
 	hashU64 := func(x uint64) uint64 {
 		x ^= x >> 30
