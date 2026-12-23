@@ -93,6 +93,7 @@ type statementSetSQL struct {
 	// lineage is discovered only after the prepared relation graph exists, so an
 	// unknown placeholder must remain JSON-capable until that post-prepare mark.
 	preserveDocumentUnknown bool
+	tableColumns            map[string][]string
 
 	requiresCatalog bool
 	directCatalog   bool
@@ -242,6 +243,7 @@ func prepareSetSQLStatement(
 	argBase int,
 	parameterTypes []ParameterType,
 	preserveDocumentUnknown bool,
+	tableColumns ...map[string][]string,
 ) (*Statement, error) {
 	if tree == nil || tree.Set == nil || tree.Set.Root == nil {
 		return nil, fmt.Errorf("query: invalid empty SQL set expression: %w", ErrSetTreePlan)
@@ -260,6 +262,10 @@ func prepareSetSQLStatement(
 		nested.ownsCTEs = true
 	}
 	nested.ctes = ctes
+	var tc map[string][]string
+	if len(tableColumns) != 0 {
+		tc = tableColumns[0]
+	}
 	runner := &statementSetSQL{
 		expression:              tree.Set.Root,
 		tail:                    tree.Set.Tail,
@@ -270,6 +276,7 @@ func prepareSetSQLStatement(
 		subqueryCap:             subqueryLimit,
 		parameterTypeHints:      parameterTypes,
 		preserveDocumentUnknown: preserveDocumentUnknown,
+		tableColumns:            tc,
 	}
 	nested.set = runner
 	if err := runner.prepare(src); err != nil {
@@ -310,7 +317,10 @@ func (r *statementSetSQL) prepare(src string) error {
 	if r == nil || r.expression == nil || r.params < 0 || r.rangeBase < 0 {
 		return fmt.Errorf("query: invalid SQL set-expression descriptor: %w", ErrSetTreePlan)
 	}
-	defer func() { r.parameterTypeHints = nil }()
+	defer func() {
+		r.parameterTypeHints = nil
+		r.tableColumns = nil
+	}()
 	r.paramTypes = nil
 	r.paramTypePositions = r.paramTypePositions[:0]
 	for local := range r.params {
@@ -451,6 +461,8 @@ func (r *statementSetSQL) lowerExpr(
 			r.parameterTypeHints, unknownOutputPrepareMode{
 				deferScalar:      !r.preserveDocumentUnknown,
 				preserveDocument: r.preserveDocumentUnknown,
+				relationJoin:     r.tableColumns != nil,
+				tableColumns:     r.tableColumns,
 			},
 		)
 		if err != nil {
@@ -484,7 +496,10 @@ func (r *statementSetSQL) lowerExpr(
 		}
 		stmt, err := prepareTreeInContext(
 			src, expr.Select, 0, r.ctes, r.rootArgBase+expr.ParamBase,
-			r.parameterTypeHints,
+			r.parameterTypeHints, unknownOutputPrepareMode{
+				relationJoin: r.tableColumns != nil,
+				tableColumns: r.tableColumns,
+			},
 		)
 		if err != nil {
 			return setSQLLowered{}, err

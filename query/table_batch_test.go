@@ -158,36 +158,60 @@ func TestTableBatchJoinMatchesDocuments(t *testing.T) {
 	}
 }
 
-// Other statements keep reading tables.
+// Multi-table non-plain-join shapes and nested JSON paths also read batches
+// directly and match documents cell-for-cell.
 func TestTableBatchJoinShapes(t *testing.T) {
-	for _, sql := range []string{
-		`SELECT o.id FROM orders o JOIN customers c ON o.customer = c.id WHERE EXISTS (SELECT 1 FROM regions)`,
-		`SELECT o.id FROM orders o JOIN (SELECT id FROM customers) c ON o.customer = c.id`,
-		`WITH c AS (SELECT id FROM customers) SELECT o.id FROM orders o JOIN c ON o.customer = c.id`,
-		`SELECT o.id, ROW_NUMBER() OVER (ORDER BY o.id) FROM orders o JOIN customers c ON o.customer = c.id`,
-		`SELECT DISTINCT ON (c.region) c.region, o.id FROM orders o JOIN customers c ON o.customer = c.id ORDER BY c.region, o.id`,
-		`SELECT c.region, string_agg(o.note, ',' ORDER BY o.id) FROM orders o JOIN customers c ON o.customer = c.id GROUP BY c.region`,
+	for _, tc := range []struct {
+		sql  string
+		args []any
+	}{
+		{sql: `SELECT o.id FROM orders o JOIN customers c ON o.customer = c.id WHERE EXISTS (SELECT 1 FROM regions)`},
+		{sql: `SELECT o.id FROM orders o JOIN (SELECT id FROM customers) c ON o.customer = c.id ORDER BY o.id`},
+		{sql: `WITH c AS (SELECT id FROM customers) SELECT o.id FROM orders o JOIN c ON o.customer = c.id ORDER BY o.id`},
+		{sql: `SELECT o.id, ROW_NUMBER() OVER (ORDER BY o.id) FROM orders o JOIN customers c ON o.customer = c.id ORDER BY o.id`},
+		{sql: `SELECT DISTINCT ON (c.region) c.region, o.id FROM orders o JOIN customers c ON o.customer = c.id ORDER BY c.region, o.id`},
+		{sql: `SELECT c.region, string_agg(o.note, ',' ORDER BY o.id) FROM orders o JOIN customers c ON o.customer = c.id GROUP BY c.region ORDER BY c.region`},
+		{sql: `SELECT id FROM orders UNION ALL SELECT id FROM customers ORDER BY 1`},
+		{sql: `SELECT id FROM orders WHERE customer IN (SELECT id FROM customers WHERE region = 'n') ORDER BY id`},
+		{sql: `SELECT id, (SELECT COUNT(*) FROM regions) FROM orders ORDER BY id`},
+		{sql: `WITH c AS (SELECT id, meta.k.n AS kn FROM orders WHERE meta.k.n > 6) SELECT c.id, c.kn, cu.name FROM c JOIN customers cu ON c.id = cu.id ORDER BY c.id`},
+		{sql: `SELECT d.id, d.name FROM (SELECT o.id AS id, c.name AS name FROM orders o JOIN customers c ON o.customer = c.id) AS d ORDER BY d.id`},
+		{sql: `SELECT id, meta.k.n, meta.tags[1] FROM orders WHERE meta.k.n >= 7 ORDER BY id`},
+		{sql: `SELECT id, meta.k.n FROM orders WHERE meta @> '{"k":{"n":7}}' ORDER BY id`},
+		{sql: `SELECT id, meta.k.n FROM orders WHERE meta.k.n = ? ORDER BY id`, args: []any{int64(7)}},
+		{sql: `SELECT COUNT(*), SUM(meta.k.n), MAX(meta.k.n) FROM orders`},
 	} {
-		tree, err := sqlast.Parse(sql)
-		if err != nil {
-			t.Fatal(sql, err)
-		}
-		s, err := PrepareTableBatchJoin(sql, tree, nil, tableBatchColumns)
-		if err != nil {
-			t.Fatal(sql, err)
-		}
-		if s.ReadsTableBatches() {
-			t.Fatalf("%s reads batches", sql)
-		}
-		_, documents := tableBatchSources(t, 1, s.Table())
-		if strings.Contains(sql, "other") {
-			s.Release()
-			continue // not stored
-		}
-		if got := tableBatchResult(t, s, documents, nil); strings.HasPrefix(got, "error") {
-			t.Fatalf("%s: %s", sql, got)
-		}
-		s.Release()
+		t.Run(tc.sql, func(t *testing.T) {
+			tree, err := sqlast.Parse(tc.sql)
+			if err != nil {
+				t.Fatal(tc.sql, err)
+			}
+			want, err := PrepareParsedStatement(tc.sql, tree)
+			if err != nil {
+				t.Fatal(tc.sql, err)
+			}
+			defer want.Release()
+			got, err := PrepareTableBatchJoin(tc.sql, tree, nil, tableBatchColumns)
+			if err != nil {
+				t.Fatal(tc.sql, err)
+			}
+			defer got.Release()
+			if !got.ReadsTableBatches() {
+				t.Fatalf("%s does not read batches", tc.sql)
+			}
+			if !slices.Equal(got.Columns(), want.Columns()) {
+				t.Fatalf("columns %q, want %q", got.Columns(), want.Columns())
+			}
+			for _, size := range []int{1, 2, 100} {
+				batches, documents := tableBatchSources(t, size, want.Table())
+				rows := tableBatchResult(t, want, documents, tc.args)
+				for range 2 {
+					if columns := tableBatchResult(t, got, batches, tc.args); columns != rows {
+						t.Fatalf("batches of %d rows:\n%swant\n%s", size, columns, rows)
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -396,6 +420,10 @@ func TestSingleTableBatchWarmZeroAllocs(t *testing.T) {
 		{"grouped_agg", `SELECT customer, COUNT(*), SUM(id) FROM orders GROUP BY customer`, nil},
 		{"param_filter", `SELECT id, note FROM orders WHERE customer = ? ORDER BY id`, []any{int64(1)}},
 		{"scalar_expr", `SELECT id, id + 1 FROM orders WHERE id > 1 ORDER BY id`, nil},
+		{"nested_path_filter_order", `SELECT id, meta.k.n, meta.tags[1] FROM orders WHERE id = 1 ORDER BY id`, nil},
+		{"nested_path_contains", `SELECT id, meta.k.n FROM orders WHERE meta @> '{"k":{"n":7}}' ORDER BY id`, nil},
+		{"nested_path_param", `SELECT id, meta.k.n FROM orders WHERE id = ? ORDER BY id`, []any{int64(1)}},
+		{"nested_path_agg", `SELECT COUNT(*), SUM(meta.k.n), MAX(meta.k.n) FROM orders WHERE id <> 4`, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tree, err := sqlast.Parse(tc.sql)

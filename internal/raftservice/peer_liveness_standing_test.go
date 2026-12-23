@@ -66,7 +66,7 @@ func TestPeerLivenessForgetsRetiredPeer(t *testing.T) {
 	liveness.check(start)
 	sink.take()
 	liveness.forget(a)
-	if _, ok := (*liveness.peers.Load())[a]; ok {
+	if liveness.peers.Load().lookup(a) != nil {
 		t.Fatal("retired peer still tracked")
 	}
 	for index := 1; index <= 10; index++ {

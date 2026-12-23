@@ -266,10 +266,10 @@ func readRangeIndex(br *bufio.Reader, knownSize int64) (*RangeIndex, error) {
 			) {
 				return nil, fmt.Errorf("%w: intervals not strictly sorted at %d", ErrCorruptFile, i)
 			}
-			if _, dup := idx.docLoc[docID]; dup {
+			if _, dup := idx.docLoc.get(docID); dup {
 				return nil, fmt.Errorf("%w: duplicate docID=%d", ErrCorruptFile, docID)
 			}
-			idx.docLoc[docID] = packLoc(locKindBase, i)
+			idx.docLoc.set(docID, packLoc(locKindBase, i))
 		}
 
 		words := (nonEmpty + 63) / 64
@@ -287,11 +287,11 @@ func readRangeIndex(br *bufio.Reader, knownSize int64) (*RangeIndex, error) {
 			}
 			docID := zigzagDeltaDecodeU64(zz, prevEmpty)
 			prevEmpty = docID
-			if _, dup := idx.docLoc[docID]; dup {
+			if _, dup := idx.docLoc.get(docID); dup {
 				return nil, fmt.Errorf("%w: duplicate empty docID=%d", ErrCorruptFile, docID)
 			}
 			idx.emptyDocIDs[i] = docID
-			idx.docLoc[docID] = packLoc(locKindEmpty, i)
+			idx.docLoc.set(docID, packLoc(locKindEmpty, i))
 		}
 	}
 

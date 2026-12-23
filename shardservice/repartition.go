@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/exchange"
@@ -98,6 +99,10 @@ func (s *repartitionPeerSink) Push(ctx context.Context, partition uint32, batch 
 	return nil
 }
 
+var exchangeCancelDonePool = sync.Pool{
+	New: func() any { return make(chan struct{}, 1) },
+}
+
 func roundTripExchangePeer(ctx context.Context, conn net.Conn, enc *FrameEncoder, req *ShardRequest) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -110,15 +115,16 @@ func roundTripExchangePeer(ctx context.Context, conn net.Conn, enc *FrameEncoder
 	// A context that can never be done (notably the Background default
 	// above) needs no trip arm at all.
 	if ctx.Done() != nil {
-		callbackDone := make(chan struct{})
+		done := exchangeCancelDonePool.Get().(chan struct{})
 		stop := context.AfterFunc(ctx, func() {
 			_ = conn.SetDeadline(time.Now())
-			close(callbackDone)
+			done <- struct{}{}
 		})
 		defer func() {
 			if !stop() {
-				<-callbackDone
+				<-done
 			}
+			exchangeCancelDonePool.Put(done)
 		}()
 	}
 	if err := enc.EncodeRequest(conn, req); err != nil {

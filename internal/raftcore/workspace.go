@@ -5,6 +5,99 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
+// Immutable enum pointers shared across messages to avoid per-message .Enum()
+// heap allocations. Callers must never mutate the pointees.
+var (
+	ptrMsgHup               = pb.MsgHup
+	ptrMsgBeat              = pb.MsgBeat
+	ptrMsgProp              = pb.MsgProp
+	ptrMsgApp               = pb.MsgApp
+	ptrMsgAppResp           = pb.MsgAppResp
+	ptrMsgSnap              = pb.MsgSnap
+	ptrMsgUnreachable       = pb.MsgUnreachable
+	ptrMsgSnapStatus        = pb.MsgSnapStatus
+	ptrMsgCheckQuorum       = pb.MsgCheckQuorum
+	ptrMsgTransferLeader    = pb.MsgTransferLeader
+	ptrMsgTimeoutNow        = pb.MsgTimeoutNow
+	ptrMsgReadIndex         = pb.MsgReadIndex
+	ptrMsgForgetLeader      = pb.MsgForgetLeader
+	ptrMsgStorageAppend     = pb.MsgStorageAppend
+	ptrMsgStorageAppendResp = pb.MsgStorageAppendResp
+	ptrMsgStorageApply      = pb.MsgStorageApply
+	ptrMsgStorageApplyResp  = pb.MsgStorageApplyResp
+
+	ptrEntryNormal = pb.EntryNormal
+	ptrZeroU64     = uint64(0)
+	ptrLocalAppend = LocalAppendThread
+	ptrLocalApply  = LocalApplyThread
+)
+
+// msgSlab co-locates a pb.Message with its scalar pointer targets so building
+// a Raft message performs at most one heap allocation (or zero when recycled).
+type msgSlab struct {
+	msg        pb.Message
+	from       uint64
+	to         uint64
+	term       uint64
+	index      uint64
+	logTerm    uint64
+	commit     uint64
+	vote       uint64
+	rejectHint uint64
+	reject     bool
+	busy       bool
+}
+
+type entrySlab struct {
+	entry pb.Entry
+	term  uint64
+	index uint64
+	typ   pb.EntryType
+}
+
+type hardStateSlab struct {
+	hs     pb.HardState
+	term   uint64
+	vote   uint64
+	commit uint64
+}
+
+type proposeSlot struct {
+	msg     pb.Message
+	from    uint64
+	entry   pb.Entry
+	entries [1]*pb.Entry
+}
+
+func cloneEntryDirect(src *pb.Entry, term, index uint64) *pb.Entry {
+	if src == nil || len(src.ProtoReflect().GetUnknown()) != 0 {
+		return nil
+	}
+	s := new(entrySlab)
+	s.term = term
+	s.index = index
+	s.entry.Term = &s.term
+	s.entry.Index = &s.index
+	if src.Type != nil {
+		if *src.Type == pb.EntryNormal {
+			s.entry.Type = &ptrEntryNormal
+		} else {
+			s.typ = *src.Type
+			s.entry.Type = &s.typ
+		}
+	}
+	if src.Data != nil {
+		if len(src.Data) == 0 {
+			s.entry.Data = []byte{}
+		} else {
+			data := make([]byte, len(src.Data))
+			copy(data, src.Data)
+			s.entry.Data = data
+		}
+	}
+	return &s.entry
+}
+
 // One local request per readOnly epoch. Extra concurrent requests and
 // forwarded reads follow the ordinary upstream path.
 type localRead struct {
