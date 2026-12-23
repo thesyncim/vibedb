@@ -98,6 +98,92 @@ func TestOLAPJITEngineParityAndZeroAllocs(t *testing.T) {
 		t.Fatalf("EvalHitsQ29 got=(%d,%d,%v) want=(%d,%d)", c29, s29, err, w29c, w29s)
 	}
 
+	// Verify JIT-MULTI-2 extensions: NEON-eligible TPCH-Q1, EvalHitsQ7MultiAgg,
+	// EvalDateYearSum (OpDivConst), EvalClampSum (OpMin2/OpMax2), EvalNonNullCount (OpIsNotNull).
+	vpQ1, err := exprjit.VerifyIR(eng.tpchQ1)
+	if err != nil || !exprjit.EligibleForARM64NEON(vpQ1) {
+		t.Fatalf("expected tpchQ1 to be NEON-eligible (err=%v)", err)
+	}
+	var w1qCnt uint64
+	var w1qSum int64
+	for i := range n {
+		if ship[i] <= 19980902 {
+			w1qCnt++
+			w1qSum += qty[i]
+		}
+	}
+	gotQ1c, gotQ1s, err := eng.EvalTPCHQ1FilterSum(ship, qty)
+	if err != nil || gotQ1c != w1qCnt || gotQ1s != w1qSum {
+		t.Fatalf("EvalTPCHQ1FilterSum got=(%d,%d,%v) want=(%d,%d)", gotQ1c, gotQ1s, err, w1qCnt, w1qSum)
+	}
+
+	var mSums, mMins, mMaxs [16]int64
+	var mCnts [16]uint64
+	if err := eng.EvalHitsQ7MultiAgg(adv, rw, mSums[:], mCnts[:], mMins[:], mMaxs[:]); err != nil {
+		t.Fatalf("EvalHitsQ7MultiAgg: %v", err)
+	}
+	var w7Sum, w7Min, w7Max [16]int64
+	var w7MCnt [16]uint64
+	for i := range n {
+		if adv[i] != 0 {
+			g := adv[i]
+			v := rw[i]
+			if w7MCnt[g] == 0 {
+				w7Min[g], w7Max[g] = v, v
+			} else {
+				if v < w7Min[g] {
+					w7Min[g] = v
+				}
+				if v > w7Max[g] {
+					w7Max[g] = v
+				}
+			}
+			w7Sum[g] += v
+			w7MCnt[g]++
+		}
+	}
+	for id := 1; id < 16; id++ {
+		if mCnts[id] != w7MCnt[id] || mSums[id] != w7Sum[id] ||
+			(w7MCnt[id] > 0 && (mMins[id] != w7Min[id] || mMaxs[id] != w7Max[id])) {
+			t.Fatalf("EvalHitsQ7MultiAgg id=%d mismatch: got=(%d,%d,%d,%d) want=(%d,%d,%d,%d)",
+				id, mCnts[id], mSums[id], mMins[id], mMaxs[id], w7MCnt[id], w7Sum[id], w7Min[id], w7Max[id])
+		}
+	}
+
+	var wantYearSum, wantClampSum int64
+	for i := range n {
+		wantYearSum += ship[i] / 10000
+		v := rw[i]
+		if v > 1920 {
+			v = 1920
+		}
+		if v < 1024 {
+			v = 1024
+		}
+		wantClampSum += v
+	}
+	gotYearSum, err := eng.EvalDateYearSum(ship)
+	if err != nil || gotYearSum != wantYearSum {
+		t.Fatalf("EvalDateYearSum got=(%d,%v) want=%d", gotYearSum, err, wantYearSum)
+	}
+	gotClampSum, err := eng.EvalClampSum(rw)
+	if err != nil || gotClampSum != wantClampSum {
+		t.Fatalf("EvalClampSum got=(%d,%v) want=%d", gotClampSum, err, wantClampSum)
+	}
+	nullMask := make([]uint64, (n+63)>>6)
+	var wantNN uint64
+	for i := range n {
+		if i%11 == 0 {
+			nullMask[i>>6] |= 1 << uint(i&63)
+		} else {
+			wantNN++
+		}
+	}
+	gotNN, err := eng.EvalNonNullCount(rw, nullMask)
+	if err != nil || gotNN != wantNN {
+		t.Fatalf("EvalNonNullCount got=(%d,%v) want=%d", gotNN, err, wantNN)
+	}
+
 	// Verify exact parity vs interpreter on TPCH-Q6.
 	var in exprjit.EvalInput
 	in.RowCount = n
@@ -136,6 +222,30 @@ func TestOLAPJITEngineParityAndZeroAllocs(t *testing.T) {
 		_, _, _ = eng.EvalTPCHQ6(ship, disc, qty, ext)
 	}); a != 0 {
 		t.Fatalf("EvalTPCHQ6 warm allocs=%.2f, want 0", a)
+	}
+	if a := testing.AllocsPerRun(20, func() {
+		clear(mSums[:])
+		clear(mCnts[:])
+		clear(mMins[:])
+		clear(mMaxs[:])
+		_ = eng.EvalHitsQ7MultiAgg(adv, rw, mSums[:], mCnts[:], mMins[:], mMaxs[:])
+	}); a != 0 {
+		t.Fatalf("EvalHitsQ7MultiAgg warm allocs=%.2f, want 0", a)
+	}
+	if a := testing.AllocsPerRun(20, func() {
+		_, _ = eng.EvalDateYearSum(ship)
+	}); a != 0 {
+		t.Fatalf("EvalDateYearSum warm allocs=%.2f, want 0", a)
+	}
+	if a := testing.AllocsPerRun(20, func() {
+		_, _ = eng.EvalClampSum(rw)
+	}); a != 0 {
+		t.Fatalf("EvalClampSum warm allocs=%.2f, want 0", a)
+	}
+	if a := testing.AllocsPerRun(20, func() {
+		_, _ = eng.EvalNonNullCount(rw, nullMask)
+	}); a != 0 {
+		t.Fatalf("EvalNonNullCount warm allocs=%.2f, want 0", a)
 	}
 	if a := testing.AllocsPerRun(20, func() {
 		clear(gSums[:])

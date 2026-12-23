@@ -12,15 +12,19 @@ import (
 // Safe for concurrent read-only evaluation once constructed; zero background
 // goroutines, zero unsafe, and 0 B/op, 0 allocs/op warm.
 type OLAPJITEngine struct {
-	exec     *TieredExprExecutor
-	tpchQ1   *exprjit.Program
-	tpchQ6   *exprjit.Program
-	hitsQ1   *exprjit.Program
-	hitsQ2A  *exprjit.Program
-	hitsQ2B  *exprjit.Program
-	hitsQ7   *exprjit.Program
-	hitsQ29  *exprjit.Program
-	hitsQ23F *exprjit.Program
+	exec        *TieredExprExecutor
+	tpchQ1      *exprjit.Program
+	tpchQ6      *exprjit.Program
+	hitsQ1      *exprjit.Program
+	hitsQ2A     *exprjit.Program
+	hitsQ2B     *exprjit.Program
+	hitsQ7      *exprjit.Program
+	hitsQ7Multi *exprjit.Program
+	hitsQ29     *exprjit.Program
+	hitsQ23F    *exprjit.Program
+	divYearSum  *exprjit.Program
+	clampSum    *exprjit.Program
+	nonNullCnt  *exprjit.Program
 }
 
 // NewOLAPJITEngine constructs and registers the verified expression DAGs in a
@@ -28,14 +32,15 @@ type OLAPJITEngine struct {
 func NewOLAPJITEngine() *OLAPJITEngine {
 	exec := NewTieredExprExecutor(exprjit.DefaultCodeCacheBytes)
 
-	// TPCH-Q1 filter+sum: WHERE ship <= 19980902, SUM(qty).
+	// TPCH-Q1 filter+sum: WHERE ship <= 19980902 (equiv 19980903 > ship), SUM(qty).
+	// Formulated with OpGt and <= 5 nodes to hit ARM64 NEON 2-wide SIMD directly.
 	// Cols: 0=ship, 1=qty.
 	tpchQ1 := &exprjit.Program{
 		NumCols: 2,
 		Nodes: []exprjit.Node{
+			{Op: exprjit.OpConstI64, Imm: 19980903, A: -1, B: -1, C: -1},
 			{Op: exprjit.OpColRef, Col: 0, A: -1, B: -1, C: -1},
-			{Op: exprjit.OpConstI64, Imm: 19980902, A: -1, B: -1, C: -1},
-			{Op: exprjit.OpLe, A: 0, B: 1, C: -1},
+			{Op: exprjit.OpGt, A: 0, B: 1, C: -1},
 			{Op: exprjit.OpColRef, Col: 1, A: -1, B: -1, C: -1},
 		},
 		FilterNode: 2,
@@ -153,16 +158,81 @@ func NewOLAPJITEngine() *OLAPJITEngine {
 		Sink:       exprjit.SinkFilterIndices,
 	}
 
+	// CB-Q7 multi-agg: SELECT AdvEngineID, COUNT(*), SUM(rw), MIN(rw), MAX(rw)
+	// WHERE AdvEngineID <> 0 GROUP BY AdvEngineID in ONE native pass.
+	// Cols: 0=AdvEngineID, 1=ResolutionWidth.
+	hitsQ7Multi := &exprjit.Program{
+		NumCols: 2,
+		Nodes: []exprjit.Node{
+			{Op: exprjit.OpColRef, Col: 0, A: -1, B: -1, C: -1},
+			{Op: exprjit.OpConstI64, Imm: 0, A: -1, B: -1, C: -1},
+			{Op: exprjit.OpNe, A: 0, B: 1, C: -1},
+			{Op: exprjit.OpColRef, Col: 1, A: -1, B: -1, C: -1},
+		},
+		FilterNode: 2,
+		ValueNode:  3,
+		GroupCol:   0,
+		MaxGroups:  16,
+		Sink:       exprjit.SinkGroupMinMaxSumCount,
+	}
+
+	// Granlund-Montgomery signed magic-divide year sum: SUM(yyyymmdd / 10000).
+	divYearSum := &exprjit.Program{
+		NumCols: 1,
+		Nodes: []exprjit.Node{
+			{Op: exprjit.OpColRef, Col: 0, A: -1, B: -1, C: -1},
+			{Op: exprjit.OpDivConst, Imm: 10000, A: 0, B: -1, C: -1},
+		},
+		FilterNode: -1,
+		ValueNode:  1,
+		GroupCol:   -1,
+		Sink:       exprjit.SinkSumI64,
+	}
+
+	// Branchless LEAST/GREATEST clamp sum: SUM(GREATEST(lo, LEAST(hi, val))).
+	// Cols: 0=val, nodes[1]=lo, nodes[2]=hi.
+	clampSum := &exprjit.Program{
+		NumCols: 1,
+		Nodes: []exprjit.Node{
+			{Op: exprjit.OpColRef, Col: 0, A: -1, B: -1, C: -1},
+			{Op: exprjit.OpConstI64, Imm: 1024, A: -1, B: -1, C: -1},
+			{Op: exprjit.OpConstI64, Imm: 1920, A: -1, B: -1, C: -1},
+			{Op: exprjit.OpMin2, A: 0, B: 2, C: -1},
+			{Op: exprjit.OpMax2, A: 3, B: 1, C: -1},
+		},
+		FilterNode: -1,
+		ValueNode:  4,
+		GroupCol:   -1,
+		Sink:       exprjit.SinkSumI64,
+	}
+
+	// Non-null count via OpIsNotNull (constant 1 in NOT-NULL fast loops).
+	nonNullCnt := &exprjit.Program{
+		NumCols: 1,
+		Nodes: []exprjit.Node{
+			{Op: exprjit.OpColRef, Col: 0, A: -1, B: -1, C: -1},
+			{Op: exprjit.OpIsNotNull, A: 0, B: -1, C: -1},
+		},
+		FilterNode: 1,
+		ValueNode:  -1,
+		GroupCol:   -1,
+		Sink:       exprjit.SinkCount,
+	}
+
 	return &OLAPJITEngine{
-		exec:     exec,
-		tpchQ1:   tpchQ1,
-		tpchQ6:   tpchQ6,
-		hitsQ1:   hitsQ1,
-		hitsQ2A:  hitsQ2A,
-		hitsQ2B:  hitsQ2B,
-		hitsQ7:   hitsQ7,
-		hitsQ29:  hitsQ29,
-		hitsQ23F: hitsQ23F,
+		exec:        exec,
+		tpchQ1:      tpchQ1,
+		tpchQ6:      tpchQ6,
+		hitsQ1:      hitsQ1,
+		hitsQ2A:     hitsQ2A,
+		hitsQ2B:     hitsQ2B,
+		hitsQ7:      hitsQ7,
+		hitsQ7Multi: hitsQ7Multi,
+		hitsQ29:     hitsQ29,
+		hitsQ23F:    hitsQ23F,
+		divYearSum:  divYearSum,
+		clampSum:    clampSum,
+		nonNullCnt:  nonNullCnt,
 	}
 }
 
@@ -243,6 +313,60 @@ func (e *OLAPJITEngine) EvalHitsQ7(adv []int64, groupSums []int64, groupCounts [
 	in.GroupCounts = groupCounts
 	var res exprjit.EvalResult
 	return e.exec.Eval(e.hitsQ7, &in, &res)
+}
+
+// EvalHitsQ7MultiAgg runs ClickBench Q7 with fused COUNT/SUM/MIN/MAX of
+// ResolutionWidth grouped by AdvEngineID in ONE native SinkGroupMinMaxSumCount pass.
+// Caller must zero all 4 output slices[:16] before calling.
+func (e *OLAPJITEngine) EvalHitsQ7MultiAgg(adv, resWidth []int64, gSums []int64, gCnts []uint64, gMins, gMaxs []int64) error {
+	var in exprjit.EvalInput
+	in.RowCount = len(adv)
+	in.Cols[0] = adv
+	in.Cols[1] = resWidth
+	in.GroupSums = gSums
+	in.GroupCounts = gCnts
+	in.GroupMins = gMins
+	in.GroupMaxs = gMaxs
+	var res exprjit.EvalResult
+	return e.exec.Eval(e.hitsQ7Multi, &in, &res)
+}
+
+// EvalDateYearSum computes SUM(yyyymmdd / 10000) via Granlund-Montgomery signed
+// magic multiply-high (zero hardware divide).
+func (e *OLAPJITEngine) EvalDateYearSum(dates []int64) (int64, error) {
+	var in exprjit.EvalInput
+	in.RowCount = len(dates)
+	in.Cols[0] = dates
+	var res exprjit.EvalResult
+	if err := e.exec.Eval(e.divYearSum, &in, &res); err != nil {
+		return 0, err
+	}
+	return res.Sum, nil
+}
+
+// EvalClampSum computes SUM(GREATEST(1024, LEAST(1920, vals))) via branchless OpMin2/OpMax2.
+func (e *OLAPJITEngine) EvalClampSum(vals []int64) (int64, error) {
+	var in exprjit.EvalInput
+	in.RowCount = len(vals)
+	in.Cols[0] = vals
+	var res exprjit.EvalResult
+	if err := e.exec.Eval(e.clampSum, &in, &res); err != nil {
+		return 0, err
+	}
+	return res.Sum, nil
+}
+
+// EvalNonNullCount counts non-NULL rows via OpIsNotNull (constant-folded in NOT-NULL fast loops).
+func (e *OLAPJITEngine) EvalNonNullCount(vals []int64, nulls []uint64) (uint64, error) {
+	var in exprjit.EvalInput
+	in.RowCount = len(vals)
+	in.Cols[0] = vals
+	in.ColNulls[0] = nulls
+	var res exprjit.EvalResult
+	if err := e.exec.Eval(e.nonNullCnt, &in, &res); err != nil {
+		return 0, err
+	}
+	return res.Count, nil
 }
 
 // EvalHitsQ29 runs ClickBench Q29 via verified native JIT (or interpreter fallback).
