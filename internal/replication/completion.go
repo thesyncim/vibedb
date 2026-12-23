@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"unicode/utf8"
-	"unsafe"
 )
 
 var completionMagic = [8]byte{'V', 'D', 'B', 'C', 'M', 'P', 0, 0}
@@ -174,8 +173,6 @@ func AppendCompletion(dst []byte, completion Completion) ([]byte, error) {
 		ClusterID:              completion.ClusterID,
 		ClusterIncarnation:     completion.ClusterIncarnation,
 		TopologyRecoveryEpoch:  completion.TopologyRecoveryEpoch,
-		Distribution:           completionStringBytes(completion.Distribution),
-		Shard:                  completionStringBytes(completion.Shard),
 		AllocationGeneration:   completion.AllocationGeneration,
 		ShardIncarnation:       completion.ShardIncarnation,
 		GroupID:                completion.GroupID,
@@ -197,23 +194,29 @@ func AppendCompletion(dst []byte, completion Completion) ([]byte, error) {
 		ResultLength:           completion.ResultLength,
 		ResultDigest:           completion.ResultDigest,
 		InlineResult:           completion.InlineResult,
-	})
+	}, completion.Distribution, completion.Shard, true)
 }
 
 // AppendCompletionBytes appends one canonical completion envelope from
 // borrowed byte-native identities. It has the same validation, wire format,
 // alias rejection, and allocation contract as AppendCompletion.
 func AppendCompletionBytes(dst []byte, completion CompletionBytes) ([]byte, error) {
-	return appendCompletion(dst, completion)
+	return appendCompletion(dst, completion, "", "", false)
 }
 
-func appendCompletion(dst []byte, completion CompletionBytes) ([]byte, error) {
-	total, err := measureCompletion(completion)
+func appendCompletion(dst []byte, completion CompletionBytes, distStr, shardStr string, fromStrings bool) ([]byte, error) {
+	total, err := measureCompletion(completion, distStr, shardStr, fromStrings)
 	if err != nil {
 		return dst, err
 	}
-	if completionOverlapsAppendRegion(dst, total, completion) {
+	if completionOverlapsAppendRegion(dst, total, completion, distStr, shardStr, fromStrings) {
 		return dst, semantic("completion input aliases destination append region")
+	}
+	distLen := len(completion.Distribution)
+	shardLen := len(completion.Shard)
+	if fromStrings {
+		distLen = len(distStr)
+		shardLen = len(shardStr)
 	}
 	start := len(dst)
 	dst = extendZeroed(dst, total)
@@ -247,13 +250,18 @@ func appendCompletion(dst []byte, completion CompletionBytes) ([]byte, error) {
 	copy(frame[256:264], completion.RetryHome[:])
 	appendU64(frame, 264, completion.ResultLength)
 	appendU16(frame, 272, uint16(len(completion.Tenant)))
-	appendU16(frame, 274, uint16(len(completion.Distribution)))
-	appendU16(frame, 276, uint16(len(completion.Shard)))
+	appendU16(frame, 274, uint16(distLen))
+	appendU16(frame, 276, uint16(shardLen))
 
 	cursor := completionHeaderBytes
 	cursor += copy(frame[cursor:], completion.Tenant)
-	cursor += copy(frame[cursor:], completion.Distribution)
-	cursor += copy(frame[cursor:], completion.Shard)
+	if fromStrings {
+		cursor += copy(frame[cursor:], distStr)
+		cursor += copy(frame[cursor:], shardStr)
+	} else {
+		cursor += copy(frame[cursor:], completion.Distribution)
+		cursor += copy(frame[cursor:], completion.Shard)
+	}
 	cursor += copy(frame[cursor:], completion.InlineResult)
 	if cursor != total-envelopeChecksumBytes {
 		panic("replication: measured completion size diverged during encode")
@@ -262,22 +270,37 @@ func appendCompletion(dst []byte, completion CompletionBytes) ([]byte, error) {
 	return dst, nil
 }
 
-func completionOverlapsAppendRegion(dst []byte, total int, completion CompletionBytes) bool {
+func completionOverlapsAppendRegion(dst []byte, total int, completion CompletionBytes, distStr, shardStr string, fromStrings bool) bool {
 	region := writableAppendRegion(dst, total)
-	return len(region) != 0 && (byteSlicesOverlap(region, completion.Tenant) ||
+	if len(region) == 0 {
+		return false
+	}
+	if fromStrings {
+		return byteSlicesOverlap(region, completion.Tenant) ||
+			byteSliceStringOverlap(region, distStr) ||
+			byteSliceStringOverlap(region, shardStr) ||
+			byteSlicesOverlap(region, completion.InlineResult)
+	}
+	return byteSlicesOverlap(region, completion.Tenant) ||
 		byteSlicesOverlap(region, completion.Distribution) ||
 		byteSlicesOverlap(region, completion.Shard) ||
-		byteSlicesOverlap(region, completion.InlineResult))
+		byteSlicesOverlap(region, completion.InlineResult)
 }
 
-func measureCompletion(completion CompletionBytes) (int, error) {
-	if err := validateCompletion(completion); err != nil {
+func measureCompletion(completion CompletionBytes, distStr, shardStr string, fromStrings bool) (int, error) {
+	if err := validateCompletion(completion, distStr, shardStr, fromStrings); err != nil {
 		return 0, err
+	}
+	distLen := len(completion.Distribution)
+	shardLen := len(completion.Shard)
+	if fromStrings {
+		distLen = len(distStr)
+		shardLen = len(shardStr)
 	}
 	total := uint64(completionHeaderBytes + envelopeChecksumBytes)
 	for _, size := range [...]int{
-		len(completion.Tenant), len(completion.Distribution),
-		len(completion.Shard), len(completion.InlineResult),
+		len(completion.Tenant), distLen,
+		shardLen, len(completion.InlineResult),
 	} {
 		var ok bool
 		total, ok = checkedAdd(total, uint64(size), MaxCompletionEnvelopeBytes)
@@ -288,7 +311,7 @@ func measureCompletion(completion CompletionBytes) (int, error) {
 	return int(total), nil
 }
 
-func validateCompletion(completion CompletionBytes) error {
+func validateCompletion(completion CompletionBytes, distStr, shardStr string, fromStrings bool) error {
 	if !nonzero128(completion.ClusterID) || !nonzero128(completion.ClusterIncarnation) ||
 		!nonzero128(completion.ShardIncarnation) || !nonzero128(completion.GroupID) ||
 		!nonzero128(completion.ClientID) || !nonzeroDigest(completion.Fingerprint) ||
@@ -308,11 +331,20 @@ func validateCompletion(completion CompletionBytes) error {
 	if len(completion.Tenant) == 0 || len(completion.Tenant) > MaxIdentityBytes {
 		return semantic("tenant identity length")
 	}
-	if err := validateTextIdentityBytes("distribution", completion.Distribution, MaxIdentityBytes); err != nil {
-		return err
-	}
-	if err := validateTextIdentityBytes("shard", completion.Shard, MaxIdentityBytes); err != nil {
-		return err
+	if fromStrings {
+		if err := validateTextIdentityString("distribution", distStr, MaxIdentityBytes); err != nil {
+			return err
+		}
+		if err := validateTextIdentityString("shard", shardStr, MaxIdentityBytes); err != nil {
+			return err
+		}
+	} else {
+		if err := validateTextIdentityBytes("distribution", completion.Distribution, MaxIdentityBytes); err != nil {
+			return err
+		}
+		if err := validateTextIdentityBytes("shard", completion.Shard, MaxIdentityBytes); err != nil {
+			return err
+		}
 	}
 	if completion.ResultLength > MaxCompletionResultBytes {
 		return ErrEnvelopeTooLarge
@@ -341,12 +373,14 @@ func validateCompletion(completion CompletionBytes) error {
 	return nil
 }
 
-func completionStringBytes(value string) []byte {
-	if len(value) == 0 {
-		return nil
+func validateTextIdentityString(field, value string, limit int) error {
+	if len(value) == 0 || len(value) > limit {
+		return semantic(field + " identity length")
 	}
-	// The encoder treats all input spans as immutable and never retains them.
-	return unsafe.Slice(unsafe.StringData(value), len(value))
+	if !utf8.ValidString(value) {
+		return semantic(field + " identity is not valid UTF-8")
+	}
+	return nil
 }
 
 func validateTextIdentityBytes(field string, value []byte, limit int) error {

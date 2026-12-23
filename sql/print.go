@@ -5,7 +5,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"unsafe"
 )
 
 // UnprintableError reports a syntax tree that [AppendSelect] has no SQL text
@@ -1674,24 +1673,29 @@ func (p *printer) boolean(e *Expr) {
 	}
 }
 
+type sharedKey struct {
+	path   *PathExpr
+	scalar *ScalarExpr
+}
+
 // sharedNode identifies the left side that a lowered comparison shares with
 // its neighbours.
-func sharedNode(e *Expr) unsafe.Pointer {
+func sharedNode(e *Expr) sharedKey {
 	switch {
 	case e.Kind == ExprCompare && e.Subquery == nil && e.Path != nil:
-		return unsafe.Pointer(e.Path)
+		return sharedKey{path: e.Path}
 	case e.Kind == ExprScalarCompare:
 		if left := e.ScalarLeft; left.Path != nil {
-			return unsafe.Pointer(left.Path)
+			return sharedKey{path: left.Path}
 		}
-		return unsafe.Pointer(e.ScalarLeft)
+		return sharedKey{scalar: e.ScalarLeft}
 	}
-	return nil
+	return sharedKey{}
 }
 
 func sharedLeftRun(kids []*Expr) int {
 	node := sharedNode(kids[0])
-	if node == nil {
+	if node == (sharedKey{}) {
 		return 0
 	}
 	n := 1

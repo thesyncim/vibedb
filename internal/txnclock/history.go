@@ -1,6 +1,6 @@
 package txnclock
 
-import "unsafe"
+import "strings"
 
 // ExternalHistory is bounded first-committer-wins history whose revisions are
 // assigned by an external database-global sequencer. One history belongs to one
@@ -62,39 +62,83 @@ func (h *ExternalHistory) recordAt(
 		h.Floor = 0
 	}
 
-	newKeys, newBytes := countNewExternalKeys(h.Writes, keys, unique)
-	if len(h.Writes)+newKeys > HistoryKeys {
+	if h.Writes == nil && unique && len(keys) <= HistoryKeys {
+		var b strings.Builder
+		totalBytes := 0
+		for _, key := range keys {
+			totalBytes += len(key)
+		}
+		if totalBytes > 0 {
+			b.Grow(totalBytes)
+		}
+		for _, key := range keys {
+			if len(key) > 0 {
+				b.WriteString(key)
+			}
+		}
+		slab := b.String()
+		h.Writes = make(map[string]uint64, len(keys))
+		off := 0
+		for _, key := range keys {
+			n := len(key)
+			if n == 0 {
+				h.Writes[""] = revision
+				continue
+			}
+			h.Writes[slab[off:off+n]] = revision
+			off += n
+		}
+		return
+	}
+	var stackIdx [64]uint32
+	var idxBuf []uint32
+	if len(keys) <= len(stackIdx) {
+		idxBuf = stackIdx[:0]
+	} else {
+		idxBuf = make([]uint32, 0, len(keys))
+	}
+	newIdx, newBytes := collectNewExternalKeys(h.Writes, keys, unique, idxBuf)
+	if len(h.Writes)+len(newIdx) > HistoryKeys {
 		h.prune(oldest)
-		newKeys, newBytes = countNewExternalKeys(h.Writes, keys, unique)
-		if len(h.Writes)+newKeys > HistoryKeys {
+		newIdx, newBytes = collectNewExternalKeys(h.Writes, keys, unique, newIdx[:0])
+		if len(h.Writes)+len(newIdx) > HistoryKeys {
 			h.Floor = revision
 			h.Writes = nil
 			return
 		}
 	}
 	if h.Writes == nil {
-		h.Writes = make(map[string]uint64, newKeys)
+		h.Writes = make(map[string]uint64, len(newIdx))
 	}
-	// Copy all new keys into one immutable byte slab instead of calling
-	// strings.Clone per key (eliminates up to 4,096 heap allocations per batch).
-	var slab []byte
-	if newBytes > 0 {
-		slab = make([]byte, newBytes)
-	}
-	off := 0
-	for _, key := range keys {
-		if _, exists := h.Writes[key]; exists {
-			h.Writes[key] = revision
-			continue
+	if len(newIdx) != len(keys) {
+		for _, key := range keys {
+			if _, exists := h.Writes[key]; exists {
+				h.Writes[key] = revision
+			}
 		}
-		if len(key) == 0 {
+	}
+	// Copy all new keys into one immutable string slab instead of calling
+	// strings.Clone per key (eliminates up to 4,096 heap allocations per batch).
+	var b strings.Builder
+	if newBytes > 0 {
+		b.Grow(newBytes)
+	}
+	for _, i := range newIdx {
+		key := keys[i]
+		if len(key) > 0 {
+			b.WriteString(key)
+		}
+	}
+	slab := b.String()
+	off := 0
+	for _, i := range newIdx {
+		n := len(keys[i])
+		if n == 0 {
 			h.Writes[""] = revision
 			continue
 		}
-		copy(slab[off:], key)
-		cloned := unsafe.String(&slab[off], len(key))
-		off += len(key)
-		h.Writes[cloned] = revision
+		h.Writes[slab[off:off+n]] = revision
+		off += n
 	}
 }
 
@@ -114,12 +158,16 @@ func (h *ExternalHistory) prune(oldest uint64) {
 		h.Writes = nil
 		return
 	}
-	writes := make(map[string]uint64, remaining)
-	var slab []byte
-	if totalBytes > 0 {
-		slab = make([]byte, totalBytes)
+	type prunedEntry struct {
+		length   uint32
+		revision uint64
 	}
-	off := 0
+	writes := make(map[string]uint64, remaining)
+	var b strings.Builder
+	if totalBytes > 0 {
+		b.Grow(totalBytes)
+	}
+	entries := make([]prunedEntry, 0, remaining)
 	for key, revision := range h.Writes {
 		if revision <= oldest {
 			continue
@@ -128,22 +176,29 @@ func (h *ExternalHistory) prune(oldest uint64) {
 			writes[""] = revision
 			continue
 		}
-		copy(slab[off:], key)
-		cloned := unsafe.String(&slab[off], len(key))
-		off += len(key)
-		writes[cloned] = revision
+		b.WriteString(key)
+		entries = append(entries, prunedEntry{length: uint32(len(key)), revision: revision})
+	}
+	slab := b.String()
+	off := 0
+	for _, e := range entries {
+		n := int(e.length)
+		writes[slab[off:off+n]] = e.revision
+		off += n
 	}
 	h.Writes = writes
 }
 
-func countNewExternalKeys(
+func collectNewExternalKeys(
 	writes map[string]uint64,
 	keys []string,
 	unique bool,
-) (count, totalBytes int) {
+	dst []uint32,
+) (idx []uint32, totalBytes int) {
+	idx = dst[:0]
 	if !unique && len(keys) > 16 {
 		seen := make(map[string]struct{}, len(keys))
-		for _, key := range keys {
+		for i, key := range keys {
 			if _, exists := writes[key]; exists {
 				continue
 			}
@@ -151,10 +206,10 @@ func countNewExternalKeys(
 				continue
 			}
 			seen[key] = struct{}{}
-			count++
+			idx = append(idx, uint32(i))
 			totalBytes += len(key)
 		}
-		return count, totalBytes
+		return idx, totalBytes
 	}
 	for i, key := range keys {
 		if _, exists := writes[key]; exists {
@@ -172,8 +227,8 @@ func countNewExternalKeys(
 				continue
 			}
 		}
-		count++
+		idx = append(idx, uint32(i))
 		totalBytes += len(key)
 	}
-	return count, totalBytes
+	return idx, totalBytes
 }

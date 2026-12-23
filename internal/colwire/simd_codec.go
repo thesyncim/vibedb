@@ -169,6 +169,44 @@ func FORDeltaEncodeU64Into(dst []byte, vals []uint64, scratch []uint64) ([]byte,
 		orAll |= z
 		prev = cur
 	}
+	return finishFORDeltaEncode(dst, base, scratch, orAll)
+}
+
+// FORDeltaEncodeI64Into encodes signed int64 values using the same wire format
+// as FORDeltaEncodeU64Into without requiring unsafe slice conversion.
+func FORDeltaEncodeI64Into(dst []byte, vals []int64, scratch []uint64) ([]byte, []uint64, uint8, bool) {
+	n := len(vals)
+	if n == 0 {
+		return dst, scratch[:0], 0, true
+	}
+	base := uint64(vals[0])
+	if n == 1 {
+		var hdr [9]byte
+		binary.LittleEndian.PutUint64(hdr[0:8], base)
+		hdr[8] = 0
+		return append(dst, hdr[:]...), scratch[:0], 0, true
+	}
+	deltas := n - 1
+	if cap(scratch) < deltas {
+		scratch = make([]uint64, deltas)
+	} else {
+		scratch = scratch[:deltas]
+	}
+	var orAll uint64
+	prev := base
+	for i := range deltas {
+		cur := uint64(vals[i+1])
+		d := int64(cur - prev)
+		z := uint64((d << 1) ^ (d >> 63))
+		scratch[i] = z
+		orAll |= z
+		prev = cur
+	}
+	return finishFORDeltaEncode(dst, base, scratch, orAll)
+}
+
+func finishFORDeltaEncode(dst []byte, base uint64, scratch []uint64, orAll uint64) ([]byte, []uint64, uint8, bool) {
+	deltas := len(scratch)
 	bw := uint8(bits.Len64(orAll))
 	need, ok := BitpackByteLen(deltas, bw)
 	if !ok {
@@ -191,6 +229,57 @@ func FORDeltaEncodeU64Into(dst []byte, vals []uint64, scratch []uint64) ([]byte,
 		}
 	}
 	return dst, scratch, bw, true
+}
+
+// FORDeltaDecodeI64Into decodes count signed int64 values encoded by
+// FORDeltaEncodeU64Into or FORDeltaEncodeI64Into using caller-owned scratch
+// without requiring unsafe slice conversion.
+func FORDeltaDecodeI64Into(dst []int64, src []byte, count int, scratch []uint64) ([]int64, []uint64, bool) {
+	if count == 0 {
+		return dst[:0], scratch[:0], true
+	}
+	if len(src) < 9 {
+		return dst[:0], scratch[:0], false
+	}
+	base := binary.LittleEndian.Uint64(src[0:8])
+	bw := src[8]
+	if bw > 64 {
+		return dst[:0], scratch[:0], false
+	}
+	deltas := count - 1
+	need, ok := BitpackByteLen(deltas, bw)
+	if !ok || len(src) < 9+need {
+		return dst[:0], scratch[:0], false
+	}
+	if cap(dst) < count {
+		dst = make([]int64, count)
+	} else {
+		dst = dst[:count]
+	}
+	dst[0] = int64(base)
+	if deltas == 0 {
+		return dst, scratch[:0], true
+	}
+	if bw == 0 {
+		v := int64(base)
+		for i := 1; i < count; i++ {
+			dst[i] = v
+		}
+		return dst, scratch[:0], true
+	}
+	if cap(scratch) < deltas {
+		scratch = make([]uint64, deltas)
+	} else {
+		scratch = scratch[:deltas]
+	}
+	bitpackDecodeU64Impl(scratch, src[9:9+need], bw)
+	cur := base
+	for i, z := range scratch {
+		d := uint64(int64(z>>1) ^ -int64(z&1))
+		cur += d
+		dst[i+1] = int64(cur)
+	}
+	return dst, scratch, true
 }
 
 // FORDeltaDecodeU64Into decodes count values encoded by FORDeltaEncodeU64Into.
