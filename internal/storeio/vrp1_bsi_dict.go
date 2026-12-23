@@ -234,14 +234,14 @@ func BuildDictBSIFromStringsInto(dst []byte, vals []string, valid []bool, maxCar
 }
 
 func buildDictBSIFromSorted(dst []byte, unique [][]byte, dataLen int, ids []int64, valid []bool, sc *DictBSIScratch) ([]byte, error) {
-	if len(ids) > int(^uint32(0)) || dataLen > int(^uint32(0)) {
+	if uint64(len(ids)) > math.MaxUint32 || uint64(dataLen) > math.MaxUint32 {
 		return dst, errors.New("storeio: VBD1 size overflow")
 	}
 	bsiBytes, err := BuildBSIInto(nil, ids, valid, &sc.BSI)
 	if err != nil {
 		return dst, err
 	}
-	if len(bsiBytes) > int(^uint32(0)) {
+	if uint64(len(bsiBytes)) > math.MaxUint32 {
 		return dst, errors.New("storeio: VBD1 BSI payload overflow")
 	}
 	start := len(dst)

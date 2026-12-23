@@ -146,7 +146,7 @@ func (e *CompactBatchEncoder) EncodeInto(dst []byte, muts []Mutation) ([]byte, e
 		maxRows = MaxMutations
 	}
 	n := len(muts)
-	if n > maxRows || n > math.MaxUint32 {
+	if n > maxRows || uint64(n) > math.MaxUint32 {
 		return dst, ErrCompactBatchCorrupt
 	}
 	for i := range muts {
