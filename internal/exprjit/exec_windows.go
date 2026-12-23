@@ -1,0 +1,380 @@
+//go:build (amd64 || arm64) && windows && !nojit
+
+package exprjit
+
+import (
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+// Windows strict W^X runtime:
+//   1. VirtualAlloc(0, allocLen, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE)
+//   2. Copy statically verified machine code into writable mapping
+//   3. VirtualProtect(addr, allocLen, PAGE_EXECUTE_READ, &oldProt) (never RWX!)
+//   4. FlushInstructionCache (needed on arm64; no-op on amd64)
+//   5. Invoke via NOSPLIT|NOFRAME trampoline with runtime.KeepAlive.
+
+func callJITCode(codePtr, argsPtr uintptr)
+
+// NativeJITSupported reports whether native W^X execution is compiled in.
+func NativeJITSupported() bool { return true }
+
+type execEntry struct {
+	fp            uint64
+	vp            *VerifiedProgram
+	base          uintptr
+	allocLen      uintptr
+	codePtr       uintptr
+	codeNoNullPtr uintptr
+	native        bool
+	refs          atomic.Int64
+	lastUse       atomic.Uint64
+}
+
+func (e *execEntry) release() {
+	if e.base != 0 {
+		_ = windows.VirtualFree(e.base, 0, windows.MEM_RELEASE)
+		e.base = 0
+		e.allocLen = 0
+		e.codePtr = 0
+		e.codeNoNullPtr = 0
+	}
+}
+
+func (e *execEntry) dropRef() {
+	if e != nil && e.refs.Add(-1) == 0 {
+		e.release()
+	}
+}
+
+// CompiledProgram is an immutable handle to a verified native (or fallback
+// interpreted) expression program. Safe for concurrent Eval across goroutines.
+type CompiledProgram struct {
+	entry    *execEntry
+	vp       *VerifiedProgram
+	released atomic.Bool
+}
+
+// Release drops this handle's reference to the backing executable mapping.
+func (cp *CompiledProgram) Release() {
+	if cp != nil && cp.released.CompareAndSwap(false, true) {
+		cp.entry.dropRef()
+	}
+}
+
+func newCompiledHandle(e *execEntry) *CompiledProgram {
+	e.refs.Add(1)
+	cp := &CompiledProgram{entry: e, vp: e.vp}
+	runtime.SetFinalizer(cp, func(c *CompiledProgram) { c.Release() })
+	return cp
+}
+
+// IsNative reports whether cp executes verified native machine code.
+func (cp *CompiledProgram) IsNative() bool {
+	return cp != nil && cp.entry != nil && cp.entry.native
+}
+
+// Eval executes cp in MorselRows chunks with 0 B/op and 0 allocs/op warm.
+func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
+	if cp == nil || cp.vp == nil || res == nil {
+		return ErrBounds
+	}
+	if !cp.IsNative() {
+		return EvalInterpreted(&cp.vp.Program, in, res)
+	}
+	p := &cp.vp.Program
+	if err := CheckBounds(p, in); err != nil {
+		return err
+	}
+	if in.RowCount == 0 {
+		return nil
+	}
+
+	var args batchArgs
+	var spill [MaxOps]int64
+	args.Spill = uintptr(unsafe.Pointer(&spill[0]))
+	args.OutCount = res.Count
+	args.OutSum = res.Sum
+	args.OutMin = res.Min
+	args.OutMax = res.Max
+	if res.HasMin {
+		args.HasMin = 1
+	}
+	args.MaxGroups = uint64(p.MaxGroups)
+
+	if p.Sink == SinkFilterIndices && len(in.OutIndices) > 0 {
+		args.OutIndices = uintptr(unsafe.Pointer(&in.OutIndices[0]))
+	}
+	if (p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount) && len(in.GroupSums) > 0 {
+		args.GroupSums = uintptr(unsafe.Pointer(&in.GroupSums[0]))
+		args.GroupCounts = uintptr(unsafe.Pointer(&in.GroupCounts[0]))
+	}
+	if p.Sink == SinkGroupMinMaxSumCount && len(in.GroupMins) > 0 {
+		args.GroupMins = uintptr(unsafe.Pointer(&in.GroupMins[0]))
+		args.GroupMaxs = uintptr(unsafe.Pointer(&in.GroupMaxs[0]))
+	}
+
+	codePtr := cp.entry.codePtr
+	noNullPtr := cp.entry.codeNoNullPtr
+	allowNoNull := noNullPtr != 0
+	if p.Sink == SinkFilterIndices && int(res.Count)+in.RowCount > len(in.OutIndices) {
+		allowNoNull = false
+	}
+	argsPtr := uintptr(unsafe.Pointer(&args))
+	total := in.RowCount
+
+	for off := 0; off < total; off += MorselRows {
+		chunk := min(MorselRows, total-off)
+		args.RowCount = uint64(chunk)
+		args.RowBase = uint64(in.RowBase + off)
+
+		var colHasNull uint64
+		wordOff := off >> 6
+		for c := range p.NumCols {
+			args.Cols[c] = uintptr(unsafe.Pointer(&in.Cols[c][off]))
+			if len(in.ColNulls[c]) > 0 {
+				args.ColNulls[c] = uintptr(unsafe.Pointer(&in.ColNulls[c][wordOff]))
+				colHasNull |= 1 << uint8(c)
+			} else {
+				args.ColNulls[c] = 0
+			}
+		}
+		args.ColHasNull = colHasNull
+
+		if allowNoNull && colHasNull == 0 {
+			callJITCode(noNullPtr, argsPtr)
+		} else {
+			callJITCode(codePtr, argsPtr)
+		}
+	}
+
+	res.Count = args.OutCount
+	res.Sum = args.OutSum
+	res.Min = args.OutMin
+	res.Max = args.OutMax
+	res.HasMin = args.HasMin != 0
+
+	runtime.KeepAlive(cp)
+	runtime.KeepAlive(in)
+	runtime.KeepAlive(&spill)
+	runtime.KeepAlive(&args)
+	return nil
+}
+
+// CodeCache manages bounded W^X VirtualAlloc executable pages on Windows.
+type CodeCache struct {
+	mu       sync.Mutex
+	maxBytes int
+	used     int
+	clock    uint64
+	closed   bool
+	entries  map[uint64]*execEntry
+	pageSize int
+}
+
+// NewCodeCache creates a bounded W^X code cache (<= 0 selects DefaultCodeCacheBytes = 4 MiB).
+func NewCodeCache(maxBytes int) *CodeCache {
+	if maxBytes <= 0 {
+		maxBytes = DefaultCodeCacheBytes
+	}
+	return &CodeCache{
+		maxBytes: maxBytes,
+		entries:  make(map[uint64]*execEntry),
+		pageSize: 4096,
+	}
+}
+
+// EntryCount returns the number of cached programs.
+func (c *CodeCache) EntryCount() int {
+	c.mu.Lock()
+	n := len(c.entries)
+	c.mu.Unlock()
+	return n
+}
+
+// UsedBytes returns total executable mapping bytes currently retained.
+func (c *CodeCache) UsedBytes() int {
+	c.mu.Lock()
+	u := c.used
+	c.mu.Unlock()
+	return u
+}
+
+// Close releases all retained executable allocations.
+func (c *CodeCache) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	c.closed = true
+	for k, e := range c.entries {
+		delete(c.entries, k)
+		e.dropRef()
+	}
+	c.used = 0
+	return nil
+}
+
+// Compile verifies p, emits native machine code, verifies it statically, maps
+// it W^X via VirtualAlloc(RW) -> VirtualProtect(RX) -> FlushInstructionCache,
+// runs the oracle self-check, and caches it by Fingerprint().
+func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
+	vp, err := VerifyIR(p)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, ErrCacheClosed
+	}
+	if e, ok := c.entries[vp.FP]; ok {
+		c.clock++
+		e.lastUse.Store(c.clock)
+		cp := newCompiledHandle(e)
+		c.mu.Unlock()
+		return cp, nil
+	}
+	c.mu.Unlock()
+
+	raw, noNullRaw, err := emitAndVerifyHost(vp)
+	if err != nil {
+		return nil, err
+	}
+	base, allocLen, codePtr, noNullPtr, err := mapWXWindowsPair(raw, noNullRaw, c.pageSize)
+	if err != nil {
+		e := &execEntry{fp: vp.FP, vp: vp, native: false}
+		return &CompiledProgram{entry: e, vp: vp}, nil
+	}
+
+	e := &execEntry{
+		fp:            vp.FP,
+		vp:            vp,
+		base:          base,
+		allocLen:      allocLen,
+		codePtr:       codePtr,
+		codeNoNullPtr: noNullPtr,
+		native:        true,
+	}
+	e.refs.Store(1)
+	probe := &CompiledProgram{entry: e, vp: vp}
+	if err := VerifyCompiledAgainstOracle(probe, vp); err != nil {
+		e.dropRef()
+		fb := &execEntry{fp: vp.FP, vp: vp, native: false}
+		return &CompiledProgram{entry: fb, vp: vp}, nil
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		e.dropRef()
+		return nil, ErrCacheClosed
+	}
+	if existing, ok := c.entries[vp.FP]; ok {
+		e.dropRef()
+		c.clock++
+		existing.lastUse.Store(c.clock)
+		return newCompiledHandle(existing), nil
+	}
+	for c.used+int(allocLen) > c.maxBytes && len(c.entries) > 0 {
+		var victimKey uint64
+		var victimUse uint64 = ^uint64(0)
+		for k, ve := range c.entries {
+			if lu := ve.lastUse.Load(); lu < victimUse {
+				victimUse = lu
+				victimKey = k
+			}
+		}
+		v := c.entries[victimKey]
+		c.used -= int(v.allocLen)
+		delete(c.entries, victimKey)
+		v.dropRef()
+	}
+	c.clock++
+	e.lastUse.Store(c.clock)
+	c.entries[vp.FP] = e
+	c.used += int(allocLen)
+	return newCompiledHandle(e), nil
+}
+
+func emitAndVerifyHost(vp *VerifiedProgram) ([]byte, []byte, error) {
+	switch runtime.GOARCH {
+	case "arm64":
+		_, raw, err := EmitARM64(vp)
+		if err != nil {
+			return nil, nil, err
+		}
+		if EligibleForARM64NEON(vp) {
+			if _, neonRaw, nerr := EmitARM64NEON(vp); nerr == nil {
+				return raw, neonRaw, nil
+			}
+		}
+		_, noNullRaw, err := EmitARM64NoNull(vp)
+		if err != nil {
+			return nil, nil, err
+		}
+		return raw, noNullRaw, nil
+	case "amd64":
+		raw, err := EmitAMD64(vp)
+		if err != nil {
+			return nil, nil, err
+		}
+		if hostHasAVX2() && EligibleForAMD64AVX2(vp) {
+			if avxRaw, aerr := EmitAMD64AVX2(vp); aerr == nil {
+				return raw, avxRaw, nil
+			}
+		}
+		noNullRaw, err := EmitAMD64NoNull(vp)
+		if err != nil {
+			return nil, nil, err
+		}
+		return raw, noNullRaw, nil
+	default:
+		return nil, nil, ErrUnsupported
+	}
+}
+
+var procRtlMoveMemory = windows.NewLazySystemDLL("kernel32.dll").NewProc("RtlMoveMemory")
+
+func mapWXWindowsPair(code, noNullCode []byte, pageSize int) (uintptr, uintptr, uintptr, uintptr, error) {
+	if pageSize <= 0 {
+		pageSize = 4096
+	}
+	noNullOff := (len(code) + 15) &^ 15
+	total := len(code)
+	if len(noNullCode) > 0 {
+		total = noNullOff + len(noNullCode)
+	}
+	allocLen := uintptr((total + pageSize - 1) &^ (pageSize - 1))
+	if allocLen == 0 {
+		return 0, 0, 0, 0, ErrVerifyRejected
+	}
+	base, err := windows.VirtualAlloc(0, allocLen, windows.MEM_COMMIT|windows.MEM_RESERVE, windows.PAGE_READWRITE)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	if len(code) > 0 {
+		_, _, _ = procRtlMoveMemory.Call(base, uintptr(unsafe.Pointer(&code[0])), uintptr(len(code)))
+		runtime.KeepAlive(code)
+	}
+	if len(noNullCode) > 0 {
+		_, _, _ = procRtlMoveMemory.Call(base+uintptr(noNullOff), uintptr(unsafe.Pointer(&noNullCode[0])), uintptr(len(noNullCode)))
+		runtime.KeepAlive(noNullCode)
+	}
+	var oldProt uint32
+	if err := windows.VirtualProtect(base, allocLen, windows.PAGE_EXECUTE_READ, &oldProt); err != nil {
+		_ = windows.VirtualFree(base, 0, windows.MEM_RELEASE)
+		return 0, 0, 0, 0, err
+	}
+	flushICacheHost(base, uintptr(total))
+	var noNullPtr uintptr
+	if len(noNullCode) > 0 {
+		noNullPtr = base + uintptr(noNullOff)
+	}
+	return base, allocLen, base, noNullPtr, nil
+}

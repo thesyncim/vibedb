@@ -1,11 +1,11 @@
-//go:build !((arm64 || amd64 || riscv64) && unix) || nojit
+//go:build (!((arm64 || amd64 || riscv64) && unix) && !((arm64 || amd64) && windows)) || nojit
 
 package exprjit
 
 // NativeJITSupported reports whether native execution is compiled in on this platform.
 func NativeJITSupported() bool { return false }
 
-// CompiledProgram is an executable handle (falls back to EvalInterpreted here).
+// CompiledProgram is an executable handle (runs 4x-unrolled pure-Go fallback or EvalInterpreted).
 type CompiledProgram struct {
 	vp *VerifiedProgram
 }
@@ -13,7 +13,7 @@ type CompiledProgram struct {
 // CodeCache retains compiled expression programs (no executable pages here).
 type CodeCache struct{}
 
-// NewCodeCache creates a fallback code cache that runs EvalInterpreted.
+// NewCodeCache creates a fallback code cache that runs pure-Go evaluation.
 func NewCodeCache(_ int) *CodeCache { return &CodeCache{} }
 
 // Close releases cached executable memory (no-op on fallback builds).
@@ -25,7 +25,7 @@ func (c *CodeCache) EntryCount() int { return 0 }
 // UsedBytes returns the executable bytes retained (0 on fallback builds).
 func (c *CodeCache) UsedBytes() int { return 0 }
 
-// Compile verifies p and returns an interpreted fallback handle.
+// Compile verifies p and returns a pure-Go fallback handle.
 func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 	vp, err := VerifyIR(p)
 	if err != nil {
@@ -34,9 +34,20 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 	return &CompiledProgram{vp: vp}, nil
 }
 
-// Eval runs the verified program through the safe-Go interpreter fallback.
+// Eval runs the verified program through the 4x-unrolled NOT-NULL fast path
+// when eligible, falling back seamlessly to the full 3VL interpreter.
 func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
-	return EvalInterpreted(&cp.vp.Program, in, res)
+	if cp == nil || cp.vp == nil || res == nil {
+		return ErrBounds
+	}
+	p := &cp.vp.Program
+	if err := CheckBounds(p, in); err != nil {
+		return err
+	}
+	if evalFallbackFastNoNull(p, in, res) {
+		return nil
+	}
+	return EvalInterpreted(p, in, res)
 }
 
 // IsNative reports whether cp executes verified native machine code.

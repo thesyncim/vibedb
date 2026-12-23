@@ -263,14 +263,31 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 		return &CompiledProgram{entry: e, vp: vp}, nil
 	}
 
+	probeEntry := &execEntry{
+		fp:            vp.FP,
+		vp:            vp,
+		mem:           mem,
+		codePtr:       codePtr,
+		codeNoNullPtr: noNullPtr,
+		native:        true,
+	}
+	probeEntry.refs.Store(1)
+	probe := &CompiledProgram{entry: probeEntry, vp: vp}
+	if err := VerifyCompiledAgainstOracle(probe, vp); err != nil {
+		// Fail closed to pure-Go interpreter if oracle self-check detects any mismatch.
+		probeEntry.dropRef()
+		fb := &execEntry{fp: vp.FP, vp: vp, native: false}
+		return &CompiledProgram{entry: fb, vp: vp}, nil
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
-		_ = unix.Munmap(mem)
+		probeEntry.dropRef()
 		return nil, ErrCacheClosed
 	}
 	if existing, ok := c.entries[vp.FP]; ok {
-		_ = unix.Munmap(mem)
+		probeEntry.dropRef()
 		c.clock++
 		existing.lastUse.Store(c.clock)
 		return newCompiledHandle(existing), nil
@@ -291,19 +308,10 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 		v.dropRef()
 	}
 	c.clock++
-	e := &execEntry{
-		fp:            vp.FP,
-		vp:            vp,
-		mem:           mem,
-		codePtr:       codePtr,
-		codeNoNullPtr: noNullPtr,
-		native:        true,
-	}
-	e.refs.Store(1) // cache's own reference
-	e.lastUse.Store(c.clock)
-	c.entries[vp.FP] = e
+	probeEntry.lastUse.Store(c.clock)
+	c.entries[vp.FP] = probeEntry
 	c.used += len(mem)
-	return newCompiledHandle(e), nil
+	return newCompiledHandle(probeEntry), nil
 }
 
 func emitAndVerifyHost(vp *VerifiedProgram) ([]byte, []byte, error) {
@@ -328,6 +336,11 @@ func emitAndVerifyHost(vp *VerifiedProgram) ([]byte, []byte, error) {
 		if err != nil {
 			return nil, nil, err
 		}
+		if hostHasAVX2() && EligibleForAMD64AVX2(vp) {
+			if avxRaw, aerr := EmitAMD64AVX2(vp); aerr == nil {
+				return raw, avxRaw, nil
+			}
+		}
 		noNullRaw, err := EmitAMD64NoNull(vp)
 		if err != nil {
 			return nil, nil, err
@@ -335,7 +348,13 @@ func emitAndVerifyHost(vp *VerifiedProgram) ([]byte, []byte, error) {
 		return raw, noNullRaw, nil
 	case "riscv64":
 		_, raw, err := EmitRISCV64(vp)
-		return raw, nil, err
+		if err != nil {
+			return nil, nil, err
+		}
+		if _, noNullRaw, nerr := EmitRISCV64NoNull(vp); nerr == nil {
+			return raw, noNullRaw, nil
+		}
+		return raw, nil, nil
 	default:
 		return nil, nil, ErrUnsupported
 	}
