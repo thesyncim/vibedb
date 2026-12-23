@@ -4,7 +4,7 @@
 
 This directory specifies the byte-level layouts of VibeDB's columnar storage
 leaves, sidecar bundles, binary WAL framing, secondary index formats, and
-distributed exchange/replication encodings at repository revision `d3c96e218`.
+distributed exchange/replication encodings at repository revision `a1b0e614f`.
 Format 0 page envelopes, root slots, redo journals, cross-table markers, and
 replicated state records remain in [Format 0 on disk](../format.md).
 
@@ -17,6 +17,7 @@ or failing checksums.
 
 | Specification | Question it answers |
 | --- | --- |
+| [9-layer consolidation architecture](ARCHITECTURE.md) | How do VibeDB's current magics collapse into 9 layers and 8 surviving magics, which formats are live-wired vs standalone, and what invariants gate each cutover? |
 | [Storage leaves and sidecar bundle](storage-leaves.md) | How are `VPK1`/`VPT2` leaves, `ALP1`, `FSST`, `BWV1` (ByteSlice and BitWeaving/V), `VPC2`, `CSC1`, `VCC2`/`VCD1`/`VFD1`, `VRS1`/`VRT1`/`TVR1`, `DML1`, `TTD1`, `VDV1`, `VCSW`, `VLD1`, `VPR1`, `VSB1` (`VZM1`, `TBI1`/`BSI1`, `TDI1`/`VBD1`, `TVC1`, `VCS1`), `VBM1`, `VSK1`, and `HCS1` laid out and validated? |
 | [WAL and durability](wal-and-durability.md) | How do the `VJW` codec family (`VJW1`/`VJW2`), `VGCB` group-commit batch envelopes, and `SMF1` checkpoint manifests frame records, and how do torn-tail and corruption rules differ? |
 | [Indexes](indexes.md) | How are `VLI2` PGM learned indexes, `RS01` (`RS1`) RadixSpline learned indexes, `VRB1` banded Ribbon filters, `SRF1` SuRF range filters, `DRF1` Rosetta range filters, `HLC1` Hilbert leaf directories, `HK1\x01` HeavyKeeper sketches, `VVR1` Vamana + RaBitQ-ex vector graphs, and `PGB1`/`BP1S` BP128 Block-Max WAND full-text indexes encoded and checked? |
@@ -101,6 +102,16 @@ against its authoritative source file.
 | `VJDS` | `0x53444a56` | Dense single-row exact-term leaf | LE; enclosing `SJPAGE00` checksum pair | [`internal/storeio/index_term_dense.go`](../../internal/storeio/index_term_dense.go) |
 | `VXP1` | `0x31505856` | Primary exact leaf pack (v1) | LE; CRC32C validated | [`internal/storeio/primary_exact_pack.go`](../../internal/storeio/primary_exact_pack.go) |
 | `VCSB` | `0x42534356` | Columnar primary leaf (v1) | LE; enclosing `SJPAGE00` checksum pair | [`internal/storeio/columnar_primary_leaf.go`](../../internal/storeio/columnar_primary_leaf.go) |
+| `VJS1` | `0x31534a56` | Adaptive structural JSONB column shredder (v1) | LE; trailing 4 B over `[0, len-4)` | [`internal/storeio/jsonb_shredder.go`](../../internal/storeio/jsonb_shredder.go) |
+| `VER1` | `0x31524556` | Inline extent reclaim store manifest (v1) | LE; per-extent and manifest CRC32C | [`store/durable/extent_reclaim.go`](../../store/durable/extent_reclaim.go) |
+| `VHA1` | `0x31414856` | Hot-update in-leaf absorber checkpoint frame (v1) | LE; CRC32C validated | [`internal/storeio/hot_update_absorber.go`](../../internal/storeio/hot_update_absorber.go) |
+| `VBF1` | `0x31464256` | Buffered inline delta sorted leaf (v1) | LE; header CRC `[28, 32)` + frame CRC `[len-4, len)` | [`internal/storeio/buffered_delta_leaf.go`](../../internal/storeio/buffered_delta_leaf.go) |
+| `VDW1` | `0x31574456` | Delta-compressed WAL batch frame (v1) | LE; header CRC + body CRC | [`store/durable/delta_compressed_wal.go`](../../store/durable/delta_compressed_wal.go) |
+| `VPKQ` | `0x514b5056` | Prefix-quotient sorted key index (v1) | LE; trailing 4 B over `[0, len-4)` (embeds `VBM1`) | [`internal/storeio/prefix_quotient_index.go`](../../internal/storeio/prefix_quotient_index.go) |
+| `VDP1` | `0x31504456` | Dense packed leaf with tail-swap arena (v1) | LE; CRC32C validated | [`internal/storeio/dense_packed_leaf.go`](../../internal/storeio/dense_packed_leaf.go) |
+| `VSP1` | `0x31505356` | Split image archive or out-of-core spill block; see [context note](#context-disambiguation) | LE; archive checksum / spill header `[20, 24)` + trailer | [`internal/storeio/image_archive.go`](../../internal/storeio/image_archive.go), [`query/sota_out_of_core_exec.go`](../../query/sota_out_of_core_exec.go) |
+| `ISDM` | `0x4d445349` | Instant schema evolution DDL manifest (v1) | LE; trailing 4 B over `[0, len-4)` | [`sql/driver/instant_schema_ddl.go`](../../sql/driver/instant_schema_ddl.go) |
+| `VMH1` | `0x31484d56` | Inline MVCC horizon and version-folding state (v1) | LE; CRC32C validated | [`internal/storeio/mvcc_horizon_gc.go`](../../internal/storeio/mvcc_horizon_gc.go) |
 
 Format 0 envelope magics (`SJINL000`, `SJPAGE00`, `SGMIGR00`, `VJOURNAL`,
 `VRED`, `VTXNMRK\x00`, `VTMR`, `VPC2` checkpoint, `VSP1`, `VDBCAT\x00\x01`,
@@ -108,7 +119,7 @@ Format 0 envelope magics (`SJINL000`, `SJPAGE00`, `SGMIGR00`, `VJOURNAL`,
 
 ## Context disambiguation
 
-Four 4-byte ASCII tags are intentionally reused across distinct container
+Five 4-byte ASCII tags are intentionally reused across distinct container
 contexts. Always dispatch by the enclosing file, page kind, or decoder API
 before matching magic bytes.
 
@@ -118,3 +129,4 @@ before matching magic bytes.
 | `VCS1` | Compact primary leaf stripe ([format.md](../format.md#read-a-compact-leaf), [`compact_primary_stripe.go`](../../internal/storeio/compact_primary_stripe.go)) | Table/column statistics block inside `VSB1` section 4 ([`vcs1_stats.go`](../../internal/storeio/vcs1_stats.go)) |
 | `VFD1` | Functional-dependency dictionary fold inside `TVC1` ([`vcc1_correlation.go`](../../internal/storeio/vcc1_correlation.go)) | Shared-`TableDict` FSST string column inside a compact leaf ([`table_dict.go`](../../internal/storeio/table_dict.go)) |
 | `VPC2` | Per-column codec cascade frame ([`cascade_frame_codec.go`](../../internal/storeio/cascade_frame_codec.go)) | Local publisher checkpoint file `.publisher-v1` ([format.md](../format.md#local-publisher-checkpoint)) |
+| `VSP1` | Format 0 split image archive ([`image_archive.go`](../../internal/storeio/image_archive.go)) | Out-of-core query spill block ([`sota_out_of_core_exec.go`](../../query/sota_out_of_core_exec.go)) |
