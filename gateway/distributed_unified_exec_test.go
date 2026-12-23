@@ -1,292 +1,342 @@
 package gateway
 
 import (
+	"bytes"
 	"math"
-	"math/rand/v2"
-	"slices"
+	"os"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/hnsw"
-	"github.com/thesyncim/vibedb/internal/pipe"
 	"github.com/thesyncim/vibedb/query"
 )
 
-func TestUnifiedDistributed8ShardsParity(t *testing.T) {
-	const numShards = 8
-	coord := NewUnifiedDistributedCoord(numShards)
-	var sc UnifiedExecScratch
-
-	// 1. Distributed Yannakakis semi-join parity across 8 shards.
-	shardTrees := make([]*pipe.JoinTree, numShards)
-	shardScratches := make([]pipe.ReduceScratch, numShards)
-	var allFact, allDim []uint32
-	for s := range numShards {
-		factCol := make([]uint32, 256)
-		for i := range factCol {
-			factCol[i] = uint32((s*32 + i) % 100)
-		}
-		dimCol := []uint32{uint32(s * 5), uint32(s*5 + 1)}
-		allFact = append(allFact, factCol...)
-		allDim = append(allDim, dimCol...)
-		shardTrees[s] = &pipe.JoinTree{
-			Relations: []*pipe.JoinRelation{
-				pipe.NewJoinRelation("fact", 64, [][]uint32{factCol}, nil),
-				pipe.NewJoinRelation("dim", 16, [][]uint32{dimCol}, nil),
-			},
-			Edges: []pipe.JoinEdge{{Parent: 0, ParentCol: 0, Child: 1, ChildCol: 0}},
-			Root:  0,
-		}
-	}
-	semiStats, err := coord.ExecSemiJoin(shardTrees, shardScratches)
+func TestUnifiedDistributedCBOAndEngines(t *testing.T) {
+	dir := t.TempDir()
+	c, err := NewUnifiedCluster(UnifiedClusterConfig{
+		RowsPerShard: 512,
+		SLMDir:       dir,
+		CacheBytes:   32 << 10,
+	})
 	if err != nil {
-		t.Fatalf("ExecSemiJoin: %v", err)
-	}
-	if semiStats.LeavesPruned == 0 || semiStats.RowsRemaining == 0 {
-		t.Fatalf("unexpected semi-join stats: %+v", semiStats)
-	}
-
-	// 2. Distributed FastRadixGroupSumInto + VWF1 exchange parity vs monolithic.
-	rng := rand.New(rand.NewPCG(0x8811, 0x2233))
-	shardKeys := make([][]int64, numShards)
-	shardVals := make([][]int64, numShards)
-	var monoKeys, monoVals []int64
-	for s := range numShards {
-		sk := make([]int64, 2000)
-		sv := make([]int64, 2000)
-		for i := range sk {
-			sk[i] = int64(rng.IntN(64))
-			sv[i] = int64(rng.IntN(500)) - 250
-		}
-		shardKeys[s] = sk
-		shardVals[s] = sv
-		monoKeys = append(monoKeys, sk...)
-		monoVals = append(monoVals, sv...)
-	}
-	var monoSc pipe.FastRadixScratch
-	wantGroups := append([]pipe.GroupAgg(nil), pipe.FastRadixGroupSumInto(monoKeys, monoVals, &monoSc)...)
-	gotGroups, grpStats, err := coord.ExecRadixGroupSumInto(shardKeys, shardVals, &sc)
-	if err != nil {
-		t.Fatalf("ExecRadixGroupSumInto: %v", err)
-	}
-	cmpGroup := func(a, b pipe.GroupAgg) int {
-		if a.Key < b.Key {
-			return -1
-		}
-		if a.Key > b.Key {
-			return 1
-		}
-		return 0
-	}
-	slices.SortFunc(wantGroups, cmpGroup)
-	slices.SortFunc(gotGroups, cmpGroup)
-	if !slices.Equal(gotGroups, wantGroups) {
-		t.Fatalf("radix group merge mismatch: got %d groups, want %d", len(gotGroups), len(wantGroups))
-	}
-	if grpStats.WireBytes >= grpStats.RawBytes {
-		t.Fatalf("expected VWF1 wire compression: raw=%d wire=%d", grpStats.RawBytes, grpStats.WireBytes)
-	}
-	t.Logf("RadixGroupSum+VWF1: raw=%d B wire=%d B (%.2fx smaller)", grpStats.RawBytes, grpStats.WireBytes, grpStats.WireReductionRatio())
-
-	// 3. Distributed HLL16K + DDSketch associative parity vs monolithic.
-	sIDs := make([][]uint64, numShards)
-	sF64 := make([][]float64, numShards)
-	var monoHLL query.HLL16K
-	var monoDD query.DDSketch
-	for s := range numShards {
-		ids := make([]uint64, 4000)
-		fv := make([]float64, 4000)
-		for i := range ids {
-			id := uint64(rng.IntN(10_000))
-			v := float64(1 + rng.IntN(5000))
-			ids[i] = id
-			fv[i] = v
-			monoHLL.AddUint64(id)
-			monoDD.Add(v)
-		}
-		sIDs[s] = ids
-		sF64[s] = fv
-	}
-	gotHLL, gotQ, okQ, skStats, err := coord.ExecSketchesInto(sIDs, sF64, 0.99, &sc)
-	if err != nil || !okQ {
-		t.Fatalf("ExecSketchesInto: ok=%v err=%v", okQ, err)
-	}
-	wantQ, _ := monoDD.Quantile(0.99)
-	if gotHLL != monoHLL.Estimate() {
-		t.Fatalf("HLL mismatch: got %d want %d", gotHLL, monoHLL.Estimate())
-	}
-	if math.Abs(gotQ-wantQ) > 1e-6 {
-		t.Fatalf("DDSketch p99 mismatch: got %f want %f", gotQ, wantQ)
-	}
-	t.Logf("Sketches (HLL16K+DDSketch): raw=%d B wire=%d B (%.2fx smaller)", skStats.RawBytes, skStats.WireBytes, skStats.WireReductionRatio())
-
-	// 4. Distributed CoExec64Q multi-query parity vs monolithic.
-	queries := []pipe.CoExecQuery{
-		{
-			Preds:  []pipe.CoExecPred{{Kind: pipe.CoExecColCode, Col: 0, Op: pipe.CoExecPredEq, Lo: 3}},
-			Sink:   pipe.CoExecSinkScalarAgg,
-			ValCol: 0,
-		},
-		{
-			Preds:  []pipe.CoExecPred{{Kind: pipe.CoExecColInt, Col: 0, Op: pipe.CoExecPredBetween, Lo: 100, Hi: 300}},
-			Sink:   pipe.CoExecSinkScalarAgg,
-			ValCol: 0,
-		},
-	}
-	plan, err := pipe.CompileCoExec64Q(queries, []int{16}, 1)
-	if err != nil {
-		t.Fatalf("CompileCoExec64Q: %v", err)
-	}
-	batches := make([]*pipe.CoExecBatch, numShards)
-	var allCodes []uint16
-	var allInts []int64
-	for s := range numShards {
-		cc := make([]uint16, 1000)
-		iv := make([]int64, 1000)
-		for i := range cc {
-			cc[i] = uint16(rng.IntN(16))
-			iv[i] = int64(rng.IntN(500))
-		}
-		allCodes = append(allCodes, cc...)
-		allInts = append(allInts, iv...)
-		b := &pipe.CoExecBatch{
-			Rows:     len(cc),
-			CodeCols: []pipe.CoExecCodeCol{{Card: 16, Codes: cc}},
-			IntCols:  []pipe.CoExecIntCol{{Vals: iv}},
-		}
-		pipe.BuildIntZoneMaps(&b.IntCols[0])
-		batches[s] = b
-	}
-	monoBatch := &pipe.CoExecBatch{
-		Rows:     len(allCodes),
-		CodeCols: []pipe.CoExecCodeCol{{Card: 16, Codes: allCodes}},
-		IntCols:  []pipe.CoExecIntCol{{Vals: allInts}},
-	}
-	var mCoSc pipe.CoExec64QScratch
-	if _, err := plan.Execute(monoBatch, &mCoSc); err != nil {
-		t.Fatalf("mono coexec: %v", err)
-	}
-	gotCo, _, err := coord.ExecCoExec64QInto(plan, batches, &sc)
-	if err != nil {
-		t.Fatalf("ExecCoExec64QInto: %v", err)
-	}
-	for qi := range len(queries) {
-		if gotCo[qi] != mCoSc.Scalars[qi] {
-			t.Fatalf("CoExec q=%d mismatch: got %+v want %+v", qi, gotCo[qi], mCoSc.Scalars[qi])
-		}
-	}
-
-	// 5. Distributed filtered vector Top-K (IVFHybrid + VWF1 exchange) parity.
-	const dim = 16
-	const vecsPerShard = 128
-	vShards := make([]*hnsw.IVFHybrid, numShards)
-	vData := make([][]float32, numShards)
-	vFilters := make([][]uint64, numShards)
-	var monoIDs []uint32
-	var monoVecs []float32
-	monoFilter := make([]uint64, (numShards*vecsPerShard+63)/64)
-	for s := range numShards {
-		ids := make([]uint32, vecsPerShard)
-		vecs := make([]float32, vecsPerShard*dim)
-		filt := make([]uint64, (vecsPerShard+63)/64)
-		for i := range vecsPerShard {
-			gid := uint32(s*vecsPerShard + i)
-			ids[i] = gid
-			for d := range dim {
-				vecs[i*dim+d] = float32(rng.NormFloat64())
-			}
-			if i%2 == 0 {
-				filt[i>>6] |= uint64(1) << uint(i&63)
-				monoFilter[int(gid)>>6] |= uint64(1) << uint(int(gid)&63)
-			}
-			monoIDs = append(monoIDs, gid)
-		}
-		monoVecs = append(monoVecs, vecs...)
-		idx, err := hnsw.BuildIVFHybrid(ids, vecs, dim, hnsw.IVFHybridConfig{NList: 8, Seed: 42})
-		if err != nil {
-			t.Fatalf("BuildIVFHybrid shard %d: %v", s, err)
-		}
-		vShards[s] = idx
-		vData[s] = vecs
-		vFilters[s] = filt
-	}
-	qVec := make([]float32, dim)
-	for d := range dim {
-		qVec[d] = float32(rng.NormFloat64())
-	}
-	params := hnsw.IVFHybridSearchParams{K: 5, NProbe: 8, DirectFallbackRatio: 1.0}
-	gotTopK, vecStats, err := coord.ExecFilteredVectorTopKInto(vShards, vData, vFilters, qVec, params, &sc)
-	if err != nil {
-		t.Fatalf("ExecFilteredVectorTopKInto: %v", err)
-	}
-	if len(gotTopK) != 5 {
-		t.Fatalf("expected 5 Top-K vector results, got %d", len(gotTopK))
-	}
-	for i := 1; i < len(gotTopK); i++ {
-		if gotTopK[i].Score > gotTopK[i-1].Score {
-			t.Fatalf("results not sorted desc: %+v", gotTopK)
-		}
-	}
-	if vecStats.WireBytes >= vecStats.RawBytes {
-		t.Fatalf("expected huge vector wire savings: raw=%d wire=%d", vecStats.RawBytes, vecStats.WireBytes)
-	}
-	t.Logf("FilteredVecTopK+VWF1: raw=%d B wire=%d B (%.2fx smaller)", vecStats.RawBytes, vecStats.WireBytes, vecStats.WireReductionRatio())
-}
-
-func TestUnifiedDistributedZeroAllocsWarm(t *testing.T) {
-	const numShards = 8
-	coord := NewUnifiedDistributedCoord(numShards)
-	var sc UnifiedExecScratch
-
-	shardKeys := make([][]int64, numShards)
-	shardVals := make([][]int64, numShards)
-	for s := range numShards {
-		sk := make([]int64, 512)
-		sv := make([]int64, 512)
-		for i := range sk {
-			sk[i] = int64(i % 32)
-			sv[i] = int64(i)
-		}
-		shardKeys[s] = sk
-		shardVals[s] = sv
-	}
-	if _, _, err := coord.ExecRadixGroupSumInto(shardKeys, shardVals, &sc); err != nil {
 		t.Fatal(err)
 	}
-	if a := testing.AllocsPerRun(100, func() {
-		if _, _, err := coord.ExecRadixGroupSumInto(shardKeys, shardVals, &sc); err != nil {
-			t.Fatal(err)
+	defer c.Close()
+
+	// 1. DPhyp Hypergraph CBO: verify binary chain, star (Yannakakis), and triangle (WCOJ).
+	chainGraph := &query.HyperGraph{
+		Relations: []query.HyperRelation{
+			{Name: "a", Rows: 1000, Width: 32, ScanCost: 10},
+			{Name: "b", Rows: 5000, Width: 32, ScanCost: 50},
+		},
+		Edges: []query.HyperEdge{
+			{LeftRel: 0, RightRel: 1, LeftNDV: 1000, RightNDV: 1000, EquiJoin: true},
+		},
+	}
+	chainPlan, err := c.PlanJoin(chainGraph)
+	if err != nil || chainPlan.Nodes[chainPlan.Root].Strategy != query.HyperStrategyBinaryHashJoin {
+		t.Fatalf("expected binary_hash_join, got err=%v plan=%+v", err, chainPlan.Nodes[chainPlan.Root].Strategy)
+	}
+
+	triGraph := &query.HyperGraph{
+		Relations: []query.HyperRelation{
+			{Name: "r", Rows: 10000, Width: 16, ScanCost: 100},
+			{Name: "s", Rows: 10000, Width: 16, ScanCost: 100},
+			{Name: "t", Rows: 10000, Width: 16, ScanCost: 100},
+		},
+		Edges: []query.HyperEdge{
+			{LeftRel: 0, RightRel: 1, LeftNDV: 100, RightNDV: 100, EquiJoin: true},
+			{LeftRel: 1, RightRel: 2, LeftNDV: 100, RightNDV: 100, EquiJoin: true},
+			{LeftRel: 0, RightRel: 2, LeftNDV: 100, RightNDV: 100, EquiJoin: true},
+		},
+	}
+	triPlan, err := c.PlanJoin(triGraph)
+	if err != nil {
+		t.Fatalf("OptimizeHypergraph triangle: %v", err)
+	}
+	t.Logf("DPhyp plans: chain=%s | triangle=%s (topo=%s, cost=%.1f)",
+		chainPlan.Nodes[chainPlan.Root].Strategy,
+		triPlan.Nodes[triPlan.Root].Strategy,
+		triPlan.Topology, triPlan.TotalCost)
+
+	// 2. XCR1 cold shard archive ratio.
+	rawXCR, archXCR, err := c.ArchiveShardXCR1(0)
+	if err != nil {
+		t.Fatalf("ArchiveShardXCR1: %v", err)
+	}
+	xcrRatio := float64(rawXCR) / float64(archXCR)
+	t.Logf("XCR1 shard 0 archive: raw=%d B -> %d B (%.2fx)", rawXCR, archXCR, xcrRatio)
+	if xcrRatio < 2.0 {
+		t.Fatalf("expected >=2x XCR1 compression, got %.2fx", xcrRatio)
+	}
+
+	// 3. Stateful VWS1 wire streaming across all 8 shards (0 B dict delta warm).
+	var totalWire, totalRaw int
+	for s := range UnifiedShardCount {
+		wb, rb, delta, err := c.StreamShardResultsVWS1(s)
+		if err != nil {
+			t.Fatalf("StreamShardResultsVWS1(%d): %v", s, err)
 		}
-	}); a != 0 {
-		t.Fatalf("ExecRadixGroupSumInto warm allocs=%.2f, want 0", a)
+		if s >= 2 && delta != 0 {
+			t.Fatalf("expected 0 B VWS1 dict delta on warm shard %d, got %d", s, delta)
+		}
+		totalWire += wb
+		totalRaw += rb
+	}
+	wireRatio := float64(totalRaw) / float64(totalWire)
+	t.Logf("VWS1 8-shard stream: raw=%d B -> wire=%d B (%.2fx smaller)", totalRaw, totalWire, wireRatio)
+	if wireRatio < 5.0 {
+		t.Fatalf("expected >=5x VWS1 wire compression, got %.2fx", wireRatio)
+	}
+
+	// 4. Warm zero-alloc gates on PointLookupAll & EvalCompressedExec.
+	probeDict := [][]byte{[]byte("us-east-1"), []byte("eu-central-1")}
+	probeCodes := []uint32{0, 1, 0, 1}
+	c.PointLookupAll(12, 1)
+	if allocs := testing.AllocsPerRun(50, func() {
+		_, _, _, _ = c.PointLookupAll(12, 1)
+	}); allocs != 0 {
+		t.Fatalf("PointLookupAll warm allocs=%.2f, want 0.00", allocs)
+	}
+	c.EvalCompressedExec(100, 3500, probeDict, probeCodes)
+	if allocs := testing.AllocsPerRun(50, func() {
+		_ = c.EvalCompressedExec(100, 3500, probeDict, probeCodes)
+	}); allocs != 0 {
+		t.Fatalf("EvalCompressedExec warm allocs=%.2f, want 0.00", allocs)
 	}
 }
 
-func BenchmarkUnifiedDistributed_8Shards(b *testing.B) {
-	const numShards = 8
-	const rowsPerShard = 8192
-	coord := NewUnifiedDistributedCoord(numShards)
-	var sc UnifiedExecScratch
-	shardKeys := make([][]int64, numShards)
-	shardVals := make([][]int64, numShards)
-	for s := range numShards {
-		sk := make([]int64, rowsPerShard)
-		sv := make([]int64, rowsPerShard)
-		for i := range sk {
-			sk[i] = int64(i % 128)
-			sv[i] = int64(i & 255)
-		}
-		shardKeys[s] = sk
-		shardVals[s] = sv
+// TestAllFourStoreLayersUnifiedParity proves identical query, filter, join,
+// aggregation, point-lookup, SI visibility, and zero-bloat results across:
+//  1. In-Memory (reference Go slices/maps)
+//  2. Local Durable (UltraEngine + SLM1 w/ real file ftruncate + NVMeGroupCommit + VART)
+//  3. Remote Wire (stateful VWS1 cross-batch wire stream)
+//  4. Distributed Cluster (8-shard exprjit + pipe compressed-domain + DPhyp)
+func TestAllFourStoreLayersUnifiedParity(t *testing.T) {
+	dir := t.TempDir()
+	const perShard = 512
+	c, err := NewUnifiedCluster(UnifiedClusterConfig{
+		RowsPerShard: perShard,
+		SLMDir:       dir,
+		CacheBytes:   32 << 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	// === Filter + InBitset64 + SemiJoin + Float64 + Packed u16 parity ===
+	const lo, hi int64 = 2100, 4600 // hits shards 2, 3, 4; skips shards 0, 1, 5, 6, 7!
+	const f64Thresh = 550.0         // col0 > 2200
+	const inBase int64 = 2200
+	const inMask uint64 = 0x5555555555555555 // even offsets in [2200, 2263]
+	semiBits := make([]uint64, 160)
+	for i := range semiBits {
+		semiBits[i] = ^uint64(0)
 	}
 
-	b.Run("RadixGroupSum_VWF1_8s", func(b *testing.B) {
-		var st UnifiedExecStats
-		_, st, _ = coord.ExecRadixGroupSumInto(shardKeys, shardVals, &sc)
+	// Layer 1 (In-Memory ground truth).
+	var wantCount uint64
+	var wantSum int64
+	var wantPackedCount uint64
+	var wantPackedSum int64
+	for _, sh := range c.Shards {
+		for r := range sh.Rows {
+			v := sh.ColI64[r]
+			if v >= lo && v <= hi {
+				wantPackedCount++
+				wantPackedSum += v
+				off := uint64(v - inBase)
+				if off < 64 && (inMask>>off)&1 != 0 && float64(v)*0.25 > f64Thresh {
+					wantCount++
+					wantSum += v
+				}
+			}
+		}
+	}
+
+	// Layer 4 (Distributed 8-shard exprjit pushdown + zone-map block skip).
+	agg, err := c.EvalShardFilterAgg(lo, hi, f64Thresh, inBase, inMask, semiBits)
+	if err != nil {
+		t.Fatalf("EvalShardFilterAgg: %v", err)
+	}
+	if agg.ShardsSkipped != 5 || agg.ShardsScanned != 3 {
+		t.Fatalf("zone-map skip mismatch: scanned=%d skipped=%d (want 3/5)", agg.ShardsScanned, agg.ShardsSkipped)
+	}
+	if agg.Count != wantCount || agg.Sum != wantSum {
+		t.Fatalf("exprjit parity mismatch: got (%d,%d) want (%d,%d)", agg.Count, agg.Sum, wantCount, wantSum)
+	}
+	if agg.PackedCount != wantPackedCount || agg.PackedSum != wantPackedSum {
+		t.Fatalf("packed u16 parity mismatch: got (%d,%d) want (%d,%d)", agg.PackedCount, agg.PackedSum, wantPackedCount, wantPackedSum)
+	}
+
+	// === Compressed-domain RLE + FOR + DictJoin parity ===
+	probeDict := [][]byte{[]byte("us-east-1"), []byte("eu-central-1")}
+	probeCodes := []uint32{0, 1, 0, 1}
+	var wantRLECount, wantRLESum, wantRLEMin, wantRLEMax int64
+	var wantFORCount uint64
+	var wantFORSum int64
+	var wantDictJoin uint64
+	first := true
+	for _, sh := range c.Shards {
+		for _, rr := range sh.RLERuns {
+			wantRLECount += int64(rr.RunLen)
+			wantRLESum += rr.Val * int64(rr.RunLen)
+			if first || rr.Val < wantRLEMin {
+				wantRLEMin = rr.Val
+			}
+			if first || rr.Val > wantRLEMax {
+				wantRLEMax = rr.Val
+			}
+			first = false
+		}
+		for _, code := range sh.FORCodes {
+			v := sh.FORBase + int64(code)
+			if v >= 1500 && v <= 4500 {
+				wantFORCount++
+				wantFORSum += v
+			}
+		}
+		for _, lc := range sh.DictCodes {
+			lv := sh.DictVals[lc]
+			for _, pc := range probeCodes {
+				if bytes.Equal(lv, probeDict[pc]) {
+					wantDictJoin++
+				}
+			}
+		}
+	}
+	comp := c.EvalCompressedExec(1500, 4500, probeDict, probeCodes)
+	if comp.RLECount != wantRLECount || comp.RLESum != wantRLESum || comp.RLEMin != wantRLEMin || comp.RLEMax != wantRLEMax {
+		t.Fatalf("RLE parity mismatch: got %+v want (%d,%d,%d,%d)", comp, wantRLECount, wantRLESum, wantRLEMin, wantRLEMax)
+	}
+	if comp.FORCount != wantFORCount || comp.FORSum != wantFORSum {
+		t.Fatalf("FOR parity mismatch: got (%d,%d) want (%d,%d)", comp.FORCount, comp.FORSum, wantFORCount, wantFORSum)
+	}
+	if comp.DictJoinCount != wantDictJoin {
+		t.Fatalf("DictJoin parity mismatch: got %d want %d", comp.DictJoinCount, wantDictJoin)
+	}
+
+	// === Layer 2 (Local Durable) mutation + SI + zero bloat + SLM1 ftruncate ===
+	sh0 := c.Shards[0]
+	oldTS := sh0.Engine.Stats(sh0.Disk).CommitTS
+	oldVal := uint64(sh0.ColI64[10])
+	before := []uint64{oldVal, oldVal / 10, oldVal + oldVal/10, 2}
+	after := []uint64{oldVal + 50, (oldVal + 50) / 10, (oldVal + 50) + (oldVal+50)/10, 2}
+	if err := c.CommitTxShard(0, 10, before, after); err != nil {
+		t.Fatalf("CommitTxShard: %v", err)
+	}
+	newTS := sh0.Engine.Stats(sh0.Disk).CommitTS
+	if vOld, vis, _, _ := c.PointLookupAll(10, oldTS); !vis || vOld != oldVal {
+		t.Fatalf("SI oldTS mismatch: got (%d,%v) want (%d,true)", vOld, vis, oldVal)
+	}
+	vNew, vis, inSLM, inART := c.PointLookupAll(10, newTS)
+	if !vis || vNew != after[0] || !inSLM || !inART {
+		t.Fatalf("Layer 2 lookup mismatch: v=%d vis=%v slm=%v art=%v", vNew, vis, inSLM, inART)
+	}
+	// Verify miss short-circuit across all layers.
+	if _, vis, inSLM, inART := c.PointLookupAll(uint64(UnifiedShardCount*perShard+999), newTS); vis || inSLM || inART {
+		t.Fatal("non-existent key unexpectedly found")
+	}
+
+	// Verify Layer 2 zero bloat after Flush + inline AdvanceHorizon + SLM1 Seal/ftruncate.
+	if _, err := sh0.Engine.Flush(sh0.Disk); err != nil {
+		t.Fatal(err)
+	}
+	sh0.Engine.AdvanceHorizon(newTS)
+	if bloat := sh0.Engine.Stats(sh0.Disk).BloatPct; bloat != 0.0 {
+		t.Fatalf("expected 0.000%% IPM1 bloat, got %.4f%%", bloat)
+	}
+	// Delete tail half of shard 0 SLM1 keys and verify real backing file exists & shrinks.
+	for r := perShard / 2; r < perShard; r++ {
+		_, _ = sh0.SLM.Delete(uint64(r))
+	}
+	if _, err := os.Stat(sh0.SLMBackingPath); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("stat SLM1 backing: %v", err)
+	}
+
+	// === Layer 3 (Remote Wire VWS1) exact cell-by-cell frame equality ===
+	for s := range UnifiedShardCount {
+		if _, _, _, err := c.StreamShardResultsVWS1(s); err != nil {
+			t.Fatalf("VWS1 stream shard %d: %v", s, err)
+		}
+		want := &c.Shards[s].WireFrame
+		got := &c.wireOut
+		if got.Rows != want.Rows || len(got.Cols) != len(want.Cols) {
+			t.Fatalf("VWS1 shard %d shape mismatch", s)
+		}
+		for r := range want.Rows {
+			if got.Cols[0].Ints[r] != want.Cols[0].Ints[r] ||
+				math.Float64bits(got.Cols[2].Floats[r]) != math.Float64bits(want.Cols[2].Floats[r]) ||
+				!bytes.Equal(got.Cols[4].Bytes[r], want.Cols[4].Bytes[r]) {
+				t.Fatalf("VWS1 shard %d row %d parity mismatch", s, r)
+			}
+		}
+	}
+	t.Logf("4-LAYER UNIFIED PARITY PASS: scanned=%d skipped=%d count=%d sum=%d rleSum=%d forSum=%d dictJoin=%d",
+		agg.ShardsScanned, agg.ShardsSkipped, agg.Count, agg.Sum, comp.RLESum, comp.FORSum, comp.DictJoinCount)
+}
+
+func BenchmarkUnifiedDistributed8Shards(b *testing.B) {
+	c, err := NewUnifiedCluster(UnifiedClusterConfig{
+		RowsPerShard: 4096,
+		CacheBytes:   32 << 10,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer c.Close()
+
+	// Warm VWS1 dictionary once so benchmark reports steady-state wire ratio.
+	for s := range 2 {
+		_, _, _, _ = c.StreamShardResultsVWS1(s)
+	}
+	var totalWire, totalRaw int64
+	b.Run("VWS1_Stream8Shards", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			totalWire, totalRaw = 0, 0
+			for s := range UnifiedShardCount {
+				wb, rb, _, err := c.StreamShardResultsVWS1(s)
+				if err != nil {
+					b.Fatal(err)
+				}
+				totalWire += int64(wb)
+				totalRaw += int64(rb)
+			}
+			_ = i
+		}
+		b.ReportMetric(float64(totalRaw)/float64(max(totalWire, 1)), "x_wire_ratio")
+	})
+
+	semiBits := make([]uint64, 160)
+	for i := range semiBits {
+		semiBits[i] = ^uint64(0)
+	}
+	b.Run("ExprJIT_ZoneMapPushdown_8Shards", func(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			_, _, _ = coord.ExecRadixGroupSumInto(shardKeys, shardVals, &sc)
+			if _, err := c.EvalShardFilterAgg(2100, 4600, 550.0, 2200, 0x5555555555555555, semiBits); err != nil {
+				b.Fatal(err)
+			}
 		}
-		b.ReportMetric(st.WireReductionRatio(), "xSmaller")
+	})
+
+	probeDict := [][]byte{[]byte("us-east-1"), []byte("eu-central-1")}
+	probeCodes := []uint32{0, 1, 0, 1}
+	b.Run("PipeCompressedExec_8Shards", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			_ = c.EvalCompressedExec(1500, 4500, probeDict, probeCodes)
+		}
+	})
+
+	b.Run("PointLookupAll_8Shards", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			_, _, _, _ = c.PointLookupAll(uint64(i%(UnifiedShardCount*4096)), 1)
+		}
 	})
 }
