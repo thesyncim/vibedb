@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -20,7 +21,7 @@ func TestFlatInsertDirectPlanEligibilityAndParity(t *testing.T) {
 	}{
 		{"plain", `CREATE TABLE plain (id TEXT PRIMARY KEY, grp TEXT, qty INTEGER)`, `INSERT INTO plain (id, grp, qty) VALUES ('k1', 'g1', 1)`, true, false},
 		{"checked", `CREATE TABLE checked (id TEXT PRIMARY KEY, grp TEXT NOT NULL DEFAULT 'none', qty INTEGER CHECK (qty > 0))`, `INSERT INTO checked (id, qty) VALUES ('k1', 1)`, true, false},
-		{"timestamp", `CREATE TABLE ts (id TEXT PRIMARY KEY, t TIMESTAMP)`, `INSERT INTO ts (id, t) VALUES ('k1', '2020-01-01')`, false, false},
+		{"timestamp", `CREATE TABLE ts (id TEXT PRIMARY KEY, t TIMESTAMP)`, `INSERT INTO ts (id, t) VALUES ('k1', '2020-01-01')`, true, false},
 		{"generated", `CREATE TABLE g (id TEXT PRIMARY KEY, qty INTEGER, d INTEGER GENERATED ALWAYS AS (qty * 2) STORED)`, `INSERT INTO g (id, qty) VALUES ('k1', 2)`, false, false},
 		{"json", `CREATE TABLE j (id TEXT PRIMARY KEY, data JSONB)`, `INSERT INTO j (id, data) VALUES ('k1', '{}')`, false, false},
 		{"identity", `CREATE TABLE idt (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v TEXT)`, `INSERT INTO idt (id, v) VALUES (1, 'a')`, false, true},
@@ -136,4 +137,250 @@ func TestFlatInsertDirectPlanWithStoreSchema(t *testing.T) {
 	}); allocs != 0 {
 		t.Fatalf("allocs = %v, want 0", allocs)
 	}
+}
+
+func TestParseFastCanonicalTimestampParityAndZeroAllocs(t *testing.T) {
+	cases := []struct {
+		in         string
+		wantOKTZ   bool
+		wantOKNoTZ bool
+	}{
+		{"2026-01-15", true, true},
+		{"1999-12-31", true, true},
+		{"2000-02-29", true, true},
+		{"2024-02-29", true, true},
+		{"1900-02-29", false, false},
+		{"2023-02-29", false, false},
+		{"0000-01-01T00:00:00Z", true, true},
+		{"9999-12-31T23:59:59.999999Z", true, true},
+		{"0000-01-01T00:00:00+01:00", false, true},
+		{"9999-12-31T23:59:59-01:00", false, true},
+		{"2026-01-15T12:34:56Z", true, true},
+		{"2026-01-15T12:34:56.1Z", true, true},
+		{"2026-01-15T12:34:56.123456Z", true, true},
+		{"2026-01-15T12:34:56.123456789Z", true, true},
+		{"2026-01-15 12:34:56+00", true, true},
+		{"2026-01-15 12:34:56.5-05", true, true},
+		{"2000-01-01T00:30:00+02:00", true, true},
+		{"1999-12-31 23:30:00.987654-02:30", true, true},
+		{"2026-01-15 12:34:56", true, true},
+		{"2026-01-15T12:34:56", true, true},
+		{"2026-01-15T12:34:56.1234567890Z", false, false},
+		{"2026-01-15T12:34:56.", false, false},
+		{"2026-01-15T12:34:56+24:00", false, false},
+		{"2026-01-15T12:34:56+05:60", false, false},
+		{"2026-01-15T12:34:56+0530", false, false},
+		{"2026-01-15 12:34:56 UTC", false, false},
+		{" 2026-01-15T12:34:56Z", false, false},
+		{"2026-01-15T12:34:56Z ", false, false},
+		{"2026-13-01T00:00:00Z", false, false},
+		{"2026-04-31T00:00:00Z", false, false},
+		{"2026-01-01T24:00:00Z", false, false},
+		{"infinity", false, false},
+		{"-infinity", false, false},
+		{"not-a-timestamp", false, false},
+	}
+	var dst [64]byte
+	for _, tc := range cases {
+		for _, withTZ := range []bool{true, false} {
+			kind := sqlast.TimestampTypeNoTZ
+			wantOKCase := tc.wantOKNoTZ
+			if withTZ {
+				kind = sqlast.TimestampTypeWithTZ
+				wantOKCase = tc.wantOKTZ
+			}
+			got, ok := parseFastCanonicalTimestamp(dst[:0], []byte(tc.in), withTZ)
+			if ok != wantOKCase {
+				t.Fatalf("parseFastCanonicalTimestamp(%q, withTZ=%v) ok=%v, want %v (got=%q)", tc.in, withTZ, ok, wantOKCase, got)
+			}
+			if !ok {
+				continue
+			}
+			want, wantOK := sqlast.CanonicalizeTimestampForKind(tc.in, kind)
+			if !wantOK || string(got) != want {
+				t.Fatalf("parseFastCanonicalTimestamp(%q, withTZ=%v) = %q, want %q (ok=%v)", tc.in, withTZ, got, want, wantOK)
+			}
+		}
+	}
+
+	raw := []byte("2026-01-15 12:34:56.123456+02:00")
+	if allocs := testing.AllocsPerRun(200, func() {
+		out, ok := parseFastCanonicalTimestamp(dst[:0], raw, true)
+		if !ok || len(out) != 27 {
+			t.Fatalf("unexpected result: ok=%v out=%q", ok, out)
+		}
+	}); allocs != 0 {
+		t.Fatalf("parseFastCanonicalTimestamp allocs=%v, want 0", allocs)
+	}
+}
+
+func TestCoerceTypedColumnsAtIntoZeroAllocs(t *testing.T) {
+	c := insertRowsConstraints(t, `CREATE TABLE events (id BIGINT PRIMARY KEY, val DOUBLE PRECISION, label TEXT, flag BOOLEAN, ts TIMESTAMPTZ)`)
+	doc := []byte(`{"flag":true,"id":42,"label":"ok","ts":"2026-01-15 12:34:56+00","val":3.5}`)
+	want := `{"flag":true,"id":42,"label":"ok","ts":"2026-01-15T12:34:56.000000Z","val":3.5}`
+	dst := make([]byte, 0, 128)
+	out, err := coerceTypedColumnsAtInto(dst, doc, c.meta, 1<<16, time.Time{})
+	if err != nil || string(out) != want {
+		t.Fatalf("coerceTypedColumnsAtInto = %q, %v; want %q", out, err, want)
+	}
+	if allocs := testing.AllocsPerRun(200, func() {
+		var err error
+		out, err = coerceTypedColumnsAtInto(dst[:0], doc, c.meta, 1<<16, time.Time{})
+		if err != nil || len(out) != len(want) {
+			t.Fatalf("err=%v out=%q", err, out)
+		}
+	}); allocs != 0 {
+		t.Fatalf("coerceTypedColumnsAtInto warm allocs=%v, want 0", allocs)
+	}
+}
+
+func TestFlatInsertDirectPlanTimestampAndPointers(t *testing.T) {
+	c := insertRowsConstraints(t, `CREATE TABLE events (id BIGINT PRIMARY KEY, val DOUBLE PRECISION, label TEXT, flag BOOLEAN, ts TIMESTAMPTZ)`)
+	var parser sqlast.Parser
+	var stmt sqlast.Statement
+	if err := parser.ParseStatement(&stmt, `INSERT INTO events (id, val, label, flag, ts) VALUES (?, ?, ?, ?, ?)`); err != nil {
+		t.Fatal(err)
+	}
+	var layout query.InsertFlatLayout
+	enc := NewFlatInsertEncoder(&layout, stmt.Insert, c)
+	rows := c.InsertRows(1, stmt.Insert.Overriding, ExprEnv{}, 1<<16, nil)
+	var plan FlatInsertPlan
+
+	id := int64(99)
+	val := 12.25
+	label := "alpha_0123456789"
+	flag := true
+	ts := "2026-01-15 12:34:56.123456+02:00"
+	args := []any{&id, &val, &label, &flag, &ts}
+	buf1 := make([]byte, 0, 128)
+	buf2 := make([]byte, 0, 128)
+
+	buf1, got, err := rows.PrepareFlatInto(buf1[:0], &enc, &plan, &stmt.Insert.Rows[0], args, true)
+	if err != nil || !plan.ok {
+		t.Fatalf("PrepareFlatInto ok=%v err=%v", plan.ok, err)
+	}
+	buf2, err = enc.EncodeInto(buf2[:0], &stmt.Insert.Rows[0], args, 1<<16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := rows.Prepare(buf2, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+
+	// Verify NULLs and invalid timestamp fallback parity.
+	nullArgs := []any{&id, nil, nil, nil, nil}
+	buf1, gotNull, err := rows.PrepareFlatInto(buf1[:0], &enc, &plan, &stmt.Insert.Rows[0], nullArgs, true)
+	if err != nil {
+		t.Fatalf("null PrepareFlatInto: %v", err)
+	}
+	if string(gotNull) != `{"flag":null,"id":99,"label":null,"ts":null,"val":null}` {
+		t.Fatalf("null got=%s", gotNull)
+	}
+	badTS := "not-a-ts"
+	badArgs := []any{&id, &val, &label, &flag, &badTS}
+	if _, _, err := rows.PrepareFlatInto(buf1[:0], &enc, &plan, &stmt.Insert.Rows[0], badArgs, true); err == nil {
+		t.Fatal("expected error for invalid timestamp")
+	}
+
+	// Verify warm zero-alloc direct path.
+	if allocs := testing.AllocsPerRun(200, func() {
+		var err error
+		if buf1, _, err = rows.PrepareFlatInto(buf1[:0], &enc, &plan, &stmt.Insert.Rows[0], args, true); err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("PrepareFlatInto timestamp+ptr warm allocs=%v, want 0", allocs)
+	}
+}
+
+func BenchmarkParseFastCanonicalTimestamp(b *testing.B) {
+	in := "2026-01-15 12:34:56.123456+02:00"
+	raw := []byte(in)
+	var dst [64]byte
+	b.Run("LegacyTimeParse", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, ok := sqlast.CanonicalizeTimestampForKind(in, sqlast.TimestampTypeWithTZ); !ok {
+				b.Fatal("bad")
+			}
+		}
+	})
+	b.Run("FastASCII", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, ok := parseFastCanonicalTimestamp(dst[:0], raw, true); !ok {
+				b.Fatal("bad")
+			}
+		}
+	})
+}
+
+func BenchmarkCoerceTypedColumnsTimestamp(b *testing.B) {
+	c := insertRowsConstraints(b, `CREATE TABLE events (id BIGINT PRIMARY KEY, val DOUBLE PRECISION, label TEXT, flag BOOLEAN, ts TIMESTAMPTZ)`)
+	doc := []byte(`{"flag":true,"id":42,"label":"ok","ts":"2026-01-15 12:34:56+00","val":3.5}`)
+	dst := make([]byte, 0, 128)
+	b.Run("OwnedOut", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := coerceTypedColumnsAt(doc, c.meta, 1<<16, time.Time{}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("IntoScratch", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := coerceTypedColumnsAtInto(dst[:0], doc, c.meta, 1<<16, time.Time{}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkFlatInsertDirectTypedRow(b *testing.B) {
+	c := insertRowsConstraints(b, `CREATE TABLE events (id BIGINT PRIMARY KEY, val DOUBLE PRECISION, label TEXT, flag BOOLEAN, ts TIMESTAMPTZ)`)
+	var parser sqlast.Parser
+	var stmt sqlast.Statement
+	if err := parser.ParseStatement(&stmt, `INSERT INTO events (id, val, label, flag, ts) VALUES (?, ?, ?, ?, ?)`); err != nil {
+		b.Fatal(err)
+	}
+	var layout query.InsertFlatLayout
+	enc := NewFlatInsertEncoder(&layout, stmt.Insert, c)
+	rows := c.InsertRows(1, stmt.Insert.Overriding, ExprEnv{}, 1<<16, nil)
+	var plan FlatInsertPlan
+	id := int64(99)
+	val := 12.25
+	label := "alpha_0123456789"
+	flag := true
+	ts := "2026-01-15 12:34:56.123456+02:00"
+	args := []any{&id, &val, &label, &flag, &ts}
+	buf := make([]byte, 0, 256)
+
+	b.Run("EncodeIntoAndPrepare", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var err error
+			buf, err = enc.EncodeInto(buf[:0], &stmt.Insert.Rows[0], args, 1<<16)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if _, err = rows.Prepare(buf, true); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("PrepareFlatIntoDirect", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var err error
+			buf, _, err = rows.PrepareFlatInto(buf[:0], &enc, &plan, &stmt.Insert.Rows[0], args, true)
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

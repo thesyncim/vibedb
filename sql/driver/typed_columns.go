@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/thesyncim/vibedb/ext"
@@ -217,9 +218,287 @@ func coerceTypedColumns(document []byte, meta *tableMeta, maxDocumentBytes int) 
 	return coerceTypedColumnsAt(document, meta, maxDocumentBytes, time.Time{})
 }
 
+type coerceTypedScratch struct {
+	patches    []jsonObjectPatch
+	patchArena []byte
+	docBuf     []byte
+}
+
+var coerceTypedScratchPool = sync.Pool{
+	New: func() any {
+		return &coerceTypedScratch{
+			patches:    make([]jsonObjectPatch, 0, 8),
+			patchArena: make([]byte, 0, 256),
+			docBuf:     make([]byte, 0, 256),
+		}
+	},
+}
+
+const coerceTypedScratchMaxBytes = 64 << 10
+
+func releaseCoerceTypedScratch(s *coerceTypedScratch) {
+	if s == nil {
+		return
+	}
+	clear(s.patches)
+	s.patches = s.patches[:0]
+	if cap(s.patchArena) <= coerceTypedScratchMaxBytes {
+		s.patchArena = s.patchArena[:0]
+	} else {
+		s.patchArena = make([]byte, 0, 256)
+	}
+	if cap(s.docBuf) <= coerceTypedScratchMaxBytes {
+		s.docBuf = s.docBuf[:0]
+	} else {
+		s.docBuf = make([]byte, 0, 256)
+	}
+	coerceTypedScratchPool.Put(s)
+}
+
+func appendCoercePatch(scratch *coerceTypedScratch, colKey string, raw []byte, asJSONString bool) *coerceTypedScratch {
+	if scratch == nil {
+		scratch = coerceTypedScratchPool.Get().(*coerceTypedScratch)
+	}
+	start := len(scratch.patchArena)
+	if asJSONString {
+		scratch.patchArena = appendJSONStringBytes(scratch.patchArena, raw)
+	} else {
+		scratch.patchArena = append(scratch.patchArena, raw...)
+	}
+	scratch.patches = append(scratch.patches, jsonObjectPatch{
+		column: colKey,
+		value:  scratch.patchArena[start:len(scratch.patchArena)],
+	})
+	return scratch
+}
+
+// parseFastCanonicalTimestamp parses canonical RFC3339, ISO-8601, and
+// PostgreSQL space-separated ASCII timestamps (plus bare YYYY-MM-DD dates)
+// without allocations or time.Parse overhead, appending the fixed-width
+// 27-byte UTC microsecond form "YYYY-MM-DDTHH:MM:SS.uuuuuuZ" to dst.
+// Non-canonical inputs (whitespace, named zones, infinity, malformed dates,
+// out-of-range years) return (dst, false) so callers fall back to
+// sqlast.CanonicalizeTimestampForKind.
+func parseFastCanonicalTimestamp(dst, raw []byte, withTZ bool) ([]byte, bool) {
+	n := len(raw)
+	if n < 10 || raw[4] != '-' || raw[7] != '-' {
+		return dst, false
+	}
+	y, okY := parseASCII4Digits(raw[0:4])
+	m, okM := parseASCII2Digits(raw[5:7])
+	d, okD := parseASCII2Digits(raw[8:10])
+	if !okY || !okM || !okD || m < 1 || m > 12 || d < 1 || d > fastDaysInMonth(y, m) {
+		return dst, false
+	}
+	if n == 10 {
+		return appendCanonicalTimestamp27(dst, y, m, d, 0, 0, 0, 0), true
+	}
+	if n < 19 || (raw[10] != 'T' && raw[10] != ' ') || raw[13] != ':' || raw[16] != ':' {
+		return dst, false
+	}
+	h, okH := parseASCII2Digits(raw[11:13])
+	mi, okMi := parseASCII2Digits(raw[14:16])
+	se, okSe := parseASCII2Digits(raw[17:19])
+	if !okH || !okMi || !okSe || h > 23 || mi > 59 || se > 59 {
+		return dst, false
+	}
+	pos := 19
+	micro := 0
+	if pos < n && raw[pos] == '.' {
+		pos++
+		fracStart := pos
+		mul := 100000
+		for pos < n && raw[pos] >= '0' && raw[pos] <= '9' {
+			if pos-fracStart >= 9 {
+				return dst, false
+			}
+			if mul > 0 {
+				micro += int(raw[pos]-'0') * mul
+				mul /= 10
+			}
+			pos++
+		}
+		if pos == fracStart {
+			return dst, false
+		}
+	}
+	offSec := 0
+	if pos < n {
+		switch raw[pos] {
+		case 'Z':
+			if pos+1 != n {
+				return dst, false
+			}
+		case '+', '-':
+			sign := 1
+			if raw[pos] == '-' {
+				sign = -1
+			}
+			rem := n - pos
+			if rem != 3 && rem != 6 {
+				return dst, false
+			}
+			oh, okOH := parseASCII2Digits(raw[pos+1 : pos+3])
+			if !okOH || oh > 23 {
+				return dst, false
+			}
+			om := 0
+			if rem == 6 {
+				if raw[pos+3] != ':' {
+					return dst, false
+				}
+				var okOM bool
+				om, okOM = parseASCII2Digits(raw[pos+4 : pos+6])
+				if !okOM || om > 59 {
+					return dst, false
+				}
+			}
+			offSec = sign * (oh*3600 + om*60)
+		default:
+			return dst, false
+		}
+	}
+	if withTZ && offSec != 0 {
+		totalSec := fastDaysFromCivil(y, m, d)*86400 + int64(h)*3600 + int64(mi)*60 + int64(se) - int64(offSec)
+		days := totalSec / 86400
+		remSec := totalSec % 86400
+		if remSec < 0 {
+			remSec += 86400
+			days--
+		}
+		y, m, d = fastCivilFromDays(days)
+		if y < 0 || y > 9999 {
+			return dst, false
+		}
+		h = int(remSec / 3600)
+		remSec %= 3600
+		mi = int(remSec / 60)
+		se = int(remSec % 60)
+	}
+	return appendCanonicalTimestamp27(dst, y, m, d, h, mi, se, micro), true
+}
+
+func parseASCII2Digits(b []byte) (int, bool) {
+	d0, d1 := b[0]-'0', b[1]-'0'
+	if d0 > 9 || d1 > 9 {
+		return 0, false
+	}
+	return int(d0)*10 + int(d1), true
+}
+
+func parseASCII4Digits(b []byte) (int, bool) {
+	d0, d1, d2, d3 := b[0]-'0', b[1]-'0', b[2]-'0', b[3]-'0'
+	if d0 > 9 || d1 > 9 || d2 > 9 || d3 > 9 {
+		return 0, false
+	}
+	return int(d0)*1000 + int(d1)*100 + int(d2)*10 + int(d3), true
+}
+
+func fastDaysInMonth(y, m int) int {
+	switch m {
+	case 1, 3, 5, 7, 8, 10, 12:
+		return 31
+	case 4, 6, 9, 11:
+		return 30
+	case 2:
+		if (y%4 == 0 && y%100 != 0) || y%400 == 0 {
+			return 29
+		}
+		return 28
+	}
+	return 0
+}
+
+// fastDaysFromCivil returns days since 1970-01-01 (Howard Hinnant algorithm).
+func fastDaysFromCivil(y, m, d int) int64 {
+	yy := int64(y)
+	if m <= 2 {
+		yy--
+	}
+	era := yy
+	if era < 0 {
+		era -= 399
+	}
+	era /= 400
+	yoe := yy - era*400
+	mm := int64(m)
+	if mm > 2 {
+		mm -= 3
+	} else {
+		mm += 9
+	}
+	doy := (153*mm+2)/5 + int64(d) - 1
+	doe := yoe*365 + yoe/4 - yoe/100 + doy
+	return era*146097 + doe - 719468
+}
+
+// fastCivilFromDays converts days since 1970-01-01 back to (y, m, d).
+func fastCivilFromDays(z int64) (int, int, int) {
+	z += 719468
+	era := z
+	if era < 0 {
+		era -= 146096
+	}
+	era /= 146097
+	doe := z - era*146097
+	yoe := (doe - doe/1460 + doe/36524 - doe/146096) / 365
+	y := yoe + era*400
+	doy := doe - (365*yoe + yoe/4 - yoe/100)
+	mp := (5*doy + 2) / 153
+	d := doy - (153*mp+2)/5 + 1
+	m := mp + 3
+	if mp >= 10 {
+		m = mp - 9
+	}
+	if m <= 2 {
+		y++
+	}
+	return int(y), int(m), int(d)
+}
+
+func appendCanonicalTimestamp27(dst []byte, y, m, d, h, mi, se, micro int) []byte {
+	var b [27]byte
+	b[0] = byte('0' + y/1000)
+	b[1] = byte('0' + (y/100)%10)
+	b[2] = byte('0' + (y/10)%10)
+	b[3] = byte('0' + y%10)
+	b[4] = '-'
+	b[5] = byte('0' + m/10)
+	b[6] = byte('0' + m%10)
+	b[7] = '-'
+	b[8] = byte('0' + d/10)
+	b[9] = byte('0' + d%10)
+	b[10] = 'T'
+	b[11] = byte('0' + h/10)
+	b[12] = byte('0' + h%10)
+	b[13] = ':'
+	b[14] = byte('0' + mi/10)
+	b[15] = byte('0' + mi%10)
+	b[16] = ':'
+	b[17] = byte('0' + se/10)
+	b[18] = byte('0' + se%10)
+	b[19] = '.'
+	b[20] = byte('0' + micro/100000)
+	b[21] = byte('0' + (micro/10000)%10)
+	b[22] = byte('0' + (micro/1000)%10)
+	b[23] = byte('0' + (micro/100)%10)
+	b[24] = byte('0' + (micro/10)%10)
+	b[25] = byte('0' + micro%10)
+	b[26] = 'Z'
+	return append(dst, b[:]...)
+}
+
 // coerceTypedColumnsAt reads 'now' and 'today' as the given time; the zero
 // time means the system clock.
 func coerceTypedColumnsAt(document []byte, meta *tableMeta, maxDocumentBytes int, now time.Time) ([]byte, error) {
+	return coerceTypedColumnsAtInto(nil, document, meta, maxDocumentBytes, now)
+}
+
+// coerceTypedColumnsAtInto writes a patched document into dst (when non-nil and
+// independent of document) so warm callers perform zero heap allocations even
+// when canonicalizing timestamps or other typed columns. If nothing changes, it
+// returns document itself without copying.
+func coerceTypedColumnsAtInto(dst, document []byte, meta *tableMeta, maxDocumentBytes int, now time.Time) ([]byte, error) {
 	cols := typedColumnsOf(meta)
 	if len(cols) == 0 {
 		return document, nil
@@ -228,9 +507,9 @@ func coerceTypedColumnsAt(document []byte, meta *tableMeta, maxDocumentBytes int
 	if err != nil {
 		return document, nil
 	}
-	defer releasePooledJSONIndex(poolBuf)
 	iter, isObj := idx.Root().ObjectIter()
 	if !isObj {
+		releasePooledJSONIndex(poolBuf)
 		return document, nil
 	}
 	var (
@@ -239,7 +518,7 @@ func coerceTypedColumnsAt(document []byte, meta *tableMeta, maxDocumentBytes int
 		outScratch  [128]byte
 		vecScratch  [64]float32
 		keyText     = keyScratch[:0]
-		patches     []jsonObjectPatch
+		scratch     *coerceTypedScratch
 	)
 	for {
 		key, val, hasNext := iter.NextRaw()
@@ -253,6 +532,8 @@ func coerceTypedColumnsAt(document []byte, meta *tableMeta, maxDocumentBytes int
 			var textErr error
 			keyText, _, textErr = key.AppendText(keyText[:0])
 			if textErr != nil {
+				releasePooledJSONIndex(poolBuf)
+				releaseCoerceTypedScratch(scratch)
 				return nil, textErr
 			}
 			keyBytes = keyText
@@ -270,53 +551,84 @@ func coerceTypedColumnsAt(document []byte, meta *tableMeta, maxDocumentBytes int
 		if col.kind >= typedInt2 {
 			out, changed, err := assignInteger(col, val.Src, &val, textScratch[:0], outScratch[:0])
 			if err != nil {
+				releasePooledJSONIndex(poolBuf)
+				releaseCoerceTypedScratch(scratch)
 				return nil, err
 			}
 			if changed {
-				patches = append(patches, jsonObjectPatch{column: col.key, value: append([]byte(nil), out...)})
+				scratch = appendCoercePatch(scratch, col.key, out, false)
 			}
 			continue
 		}
 		if col.kind == typedVector {
 			out, changed, err := canonicalVector(col, val.Src, vecScratch[:0], outScratch[:0])
 			if err != nil {
+				releasePooledJSONIndex(poolBuf)
+				releaseCoerceTypedScratch(scratch)
 				return nil, err
 			}
 			if changed {
-				patches = append(patches, jsonObjectPatch{column: col.key, value: append([]byte(nil), out...)})
+				scratch = appendCoercePatch(scratch, col.key, out, false)
 			}
 			continue
 		}
 		if len(val.Src) < 2 || val.Src[0] != '"' {
+			releasePooledJSONIndex(poolBuf)
+			releaseCoerceTypedScratch(scratch)
 			return nil, typedSyntaxError(col)
 		}
 		text, clean := val.StringBytes()
 		if !clean {
 			decoded, ok, decErr := val.AppendText(textScratch[:0])
 			if decErr != nil || !ok {
+				releasePooledJSONIndex(poolBuf)
+				releaseCoerceTypedScratch(scratch)
 				return nil, typedSyntaxError(col)
 			}
 			text = decoded
 		}
-		if (col.kind == typedTimestamp || col.kind == typedTimestampTZ) && sqlast.IsCanonicalTimestamptzASCII(text) {
-			continue
+		if col.kind == typedTimestamp || col.kind == typedTimestampTZ {
+			if sqlast.IsCanonicalTimestamptzASCII(text) {
+				continue
+			}
+			if fastOut, ok := parseFastCanonicalTimestamp(outScratch[:0], text, col.kind == typedTimestampTZ); ok {
+				scratch = appendCoercePatch(scratch, col.key, fastOut, true)
+				continue
+			}
 		}
 		if now.IsZero() && (col.kind == typedDate || col.kind == typedTime || col.kind == typedTimeTZ) {
 			now = time.Now()
 		}
-		out, err := appendCanonicalTypedText(outScratch[:0], col, string(text), now)
+		out, err := appendCanonicalTypedText(outScratch[:0], col, byteview.String(text), now)
 		if err != nil {
+			releasePooledJSONIndex(poolBuf)
+			releaseCoerceTypedScratch(scratch)
 			return nil, err
 		}
 		if bytes.Equal(out, text) {
 			continue
 		}
-		patches = append(patches, jsonObjectPatch{column: col.key, value: appendJSONStringBytes(nil, out)})
+		scratch = appendCoercePatch(scratch, col.key, out, true)
 	}
-	if len(patches) == 0 {
+	releasePooledJSONIndex(poolBuf)
+	if scratch == nil || len(scratch.patches) == 0 {
+		releaseCoerceTypedScratch(scratch)
 		return document, nil
 	}
-	return patchJSONObject(document, patches, maxDocumentBytes)
+	if dst != nil {
+		out, patchErr := patchJSONObjectInto(dst[:0], document, scratch.patches, maxDocumentBytes)
+		releaseCoerceTypedScratch(scratch)
+		return out, patchErr
+	}
+	patched, err := patchJSONObjectInto(scratch.docBuf[:0], document, scratch.patches, maxDocumentBytes)
+	if err != nil {
+		releaseCoerceTypedScratch(scratch)
+		return nil, err
+	}
+	owned := make([]byte, len(patched))
+	copy(owned, patched)
+	releaseCoerceTypedScratch(scratch)
+	return owned, nil
 }
 
 // appendCanonicalTypedText parses text with the column type's input function
