@@ -4,7 +4,9 @@ import (
 	"context"
 	sqldriver "database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,7 +24,10 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-const pgftsCatalogSidecarFilename = "pgfts_indexes.json"
+const (
+	pgftsCatalogSidecarFilename = "pgfts_indexes.json"
+	bp128LazyRebuildThreshold   = 32
+)
 
 var pgftsMapMagic = [8]byte{'V', 'F', 'M', 'A', 'P', '0', '0', '1'}
 
@@ -39,21 +44,28 @@ type pgftsCatalogFile struct {
 }
 
 type pgftsIndexEntry struct {
-	mu         sync.RWMutex
-	meta       pgftsIndexMeta
-	vftsPath   string
-	mapPath    string
-	colPtr     vibejson.CompiledPointer
-	idx        *tin.Index
-	nextDocID  uint64
-	docIDToKey []string
-	keyToDocID map[string]uint64
-	strBuf     []byte
-	tsvScratch pgfts.TSVector
-	tokBuf     []byte
-	posSlots   []int // reusable position -> lexeme index slot table
-	dirty      bool
-	dirtyOps   int
+	mu            sync.RWMutex
+	meta          pgftsIndexMeta
+	vftsPath      string
+	vbp1Path      string
+	mapPath       string
+	colPtr        vibejson.CompiledPointer
+	idx           *tin.Index
+	bp128         *pgfts.BP128Index
+	bp128DocIDs   []uint32 // bp128DocID -> entry docID (empty when dense: docID == bpID+1)
+	bp128Dead     []uint64 // bitset indexed by bp128DocID (1 = deleted since build)
+	bp128HasDead  bool
+	bp128Stale    bool
+	bp128DirtyOps int
+	nextDocID     uint64
+	docIDToKey    []string
+	keyToDocID    map[string]uint64
+	strBuf        []byte
+	tsvScratch    pgfts.TSVector
+	tokBuf        []byte
+	posSlots      []int // reusable position -> lexeme index slot table
+	dirty         bool
+	dirtyOps      int
 }
 
 type pgftsRegistrySnap struct {
@@ -231,6 +243,7 @@ func newPGFTSIndexEntry(dataDir string, meta pgftsIndexMeta) (*pgftsIndexEntry, 
 	return &pgftsIndexEntry{
 		meta:       meta,
 		vftsPath:   filepath.Join(dataDir, meta.FileBase+".vfts"),
+		vbp1Path:   filepath.Join(dataDir, meta.FileBase+".vbp1"),
 		mapPath:    filepath.Join(dataDir, meta.FileBase+".vfmap"),
 		colPtr:     ptr,
 		idx:        tin.NewIndexWithAnalyzer(tin.AnalyzerDefault),
@@ -325,6 +338,14 @@ func (e *pgftsIndexEntry) persistLocked(tableGen uint64, syncDirFn func(string) 
 			return fmt.Errorf("vibedb: save pgfts tin snapshot %q: %w", e.meta.Name, err)
 		}
 	}
+	if e.bp128 != nil && !e.bp128Stale && !e.bp128HasDead {
+		rawBP := e.bp128.MarshalAppend(nil)
+		if err := atomicWriteFile(e.vbp1Path, rawBP, syncDirFn); err != nil {
+			return fmt.Errorf("vibedb: save pgfts bp128 snapshot %q: %w", e.meta.Name, err)
+		}
+	} else {
+		_ = os.Remove(e.vbp1Path)
+	}
 	if err := saveSidecarMapFile(e.mapPath, pgftsMapMagic, tableGen, e.nextDocID, e.docIDToKey, e.keyToDocID, syncDirFn); err != nil {
 		return fmt.Errorf("vibedb: save pgfts map %q: %w", e.meta.Name, err)
 	}
@@ -357,6 +378,7 @@ func (d *database) pgftsRegistryLocked() (*pgftsRegistry, error) {
 		if !exists {
 			pruned = true
 			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vfts"))
+			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vbp1"))
 			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vfmap"))
 			continue
 		}
@@ -378,6 +400,12 @@ func (d *database) pgftsRegistryLocked() (*pgftsRegistry, error) {
 					entry.docIDToKey = idToKey
 					entry.keyToDocID = keyToID
 					loaded = true
+					if rawBP, bpErr := os.ReadFile(entry.vbp1Path); bpErr == nil {
+						if bp, uBPErr := pgfts.UnmarshalBP128Index(rawBP); uBPErr == nil &&
+							bp.NumDocs() == int(nextID) && isDenseDocIDMap(idToKey, nextID) {
+							entry.bp128 = bp
+						}
+					}
 				}
 			}
 		}
@@ -395,14 +423,63 @@ func (d *database) pgftsRegistryLocked() (*pgftsRegistry, error) {
 	return reg, nil
 }
 
-func (d *database) rebuildPGFTSEntryLocked(e *pgftsIndexEntry, t *table) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.nextDocID = 0
-	e.docIDToKey = make([]string, 1)
-	e.keyToDocID = make(map[string]uint64)
-	e.idx = tin.NewIndexWithAnalyzer(tin.AnalyzerDefault)
+func isDenseDocIDMap(idToKey []string, nextID uint64) bool {
+	if uint64(len(idToKey)) != nextID+1 {
+		return false
+	}
+	for i := 1; i < len(idToKey); i++ {
+		if idToKey[i] == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *pgftsIndexEntry) markBP128DeadLocked(docID uint64) {
+	if e.bp128 == nil {
+		return
+	}
+	if len(e.bp128DocIDs) != 0 {
+		e.bp128Stale = true
+		return
+	}
+	if docID == 0 {
+		return
+	}
+	bpID := docID - 1
+	if bpID >= uint64(e.bp128.NumDocs()) {
+		e.bp128Stale = true
+		return
+	}
+	word := int(bpID >> 6)
+	if word >= len(e.bp128Dead) {
+		grow := make([]uint64, word+1)
+		copy(grow, e.bp128Dead)
+		e.bp128Dead = grow
+	}
+	e.bp128Dead[word] |= 1 << (bpID & 63)
+	e.bp128HasDead = true
+}
+
+func (e *pgftsIndexEntry) bp128IsDeadLocked(bpID uint32) bool {
+	if !e.bp128HasDead {
+		return false
+	}
+	word := int(bpID >> 6)
+	if word >= len(e.bp128Dead) {
+		return false
+	}
+	return (e.bp128Dead[word] & (1 << (bpID & 63))) != 0
+}
+
+func (e *pgftsIndexEntry) rebuildBP128Locked(t *table) error {
 	if t == nil || t.collection == nil {
+		e.bp128 = pgfts.NewBP128Builder(pgfts.ConfigSimple).Build()
+		e.bp128DocIDs = nil
+		e.bp128Dead = e.bp128Dead[:0]
+		e.bp128HasDead = false
+		e.bp128Stale = false
+		e.bp128DirtyOps = 0
 		return nil
 	}
 	limits, err := tableMutationLimits(t)
@@ -414,7 +491,78 @@ func (d *database) rebuildPGFTSEntryLocked(e *pgftsIndexEntry, t *table) error {
 		return err
 	}
 	defer snap.Close()
-	return rangeTableSnapshotRaw(t, snap, limits.MaxKeyBytes, func(key, doc []byte) error {
+	builder := pgfts.NewBP128Builder(pgfts.ConfigSimple)
+	docIDs := make([]uint32, 0, len(e.keyToDocID))
+	dense := true
+	err = rangeTableSnapshotRaw(t, snap, limits.MaxKeyBytes, func(key, doc []byte) error {
+		docID, ok := e.keyToDocID[string(key)]
+		if !ok || docID == 0 || docID > uint64(^uint32(0)) {
+			return nil
+		}
+		var hasStr bool
+		var exErr error
+		e.strBuf, hasStr, exErr = extractJSONStringBytes(e.colPtr, doc, e.strBuf)
+		if exErr != nil || !hasStr || len(e.strBuf) == 0 {
+			return nil
+		}
+		if pErr := pgfts.ParseTSVectorInto(&e.tsvScratch, byteview.String(e.strBuf)); pErr != nil {
+			return nil
+		}
+		if e.tsvScratch.Len() == 0 {
+			return nil
+		}
+		bpID := builder.AddTSVector(&e.tsvScratch)
+		docIDs = append(docIDs, uint32(docID))
+		if uint64(bpID)+1 != docID {
+			dense = false
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	e.bp128 = builder.Build()
+	if dense && uint64(len(docIDs)) == e.nextDocID {
+		e.bp128DocIDs = nil
+	} else {
+		e.bp128DocIDs = docIDs
+	}
+	clear(e.bp128Dead)
+	e.bp128Dead = e.bp128Dead[:0]
+	e.bp128HasDead = false
+	e.bp128Stale = false
+	e.bp128DirtyOps = 0
+	return nil
+}
+
+func (d *database) rebuildPGFTSEntryLocked(e *pgftsIndexEntry, t *table) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.nextDocID = 0
+	e.docIDToKey = make([]string, 1)
+	e.keyToDocID = make(map[string]uint64)
+	e.idx = tin.NewIndexWithAnalyzer(tin.AnalyzerDefault)
+	e.bp128DocIDs = nil
+	clear(e.bp128Dead)
+	e.bp128Dead = e.bp128Dead[:0]
+	e.bp128HasDead = false
+	e.bp128Stale = false
+	e.bp128DirtyOps = 0
+	builder := pgfts.NewBP128Builder(pgfts.ConfigSimple)
+	if t == nil || t.collection == nil {
+		e.bp128 = builder.Build()
+		return nil
+	}
+	limits, err := tableMutationLimits(t)
+	if err != nil {
+		return err
+	}
+	snap, err := t.collection.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer snap.Close()
+	err = rangeTableSnapshotRaw(t, snap, limits.MaxKeyBytes, func(key, doc []byte) error {
 		var hasStr bool
 		var exErr error
 		e.strBuf, hasStr, exErr = extractJSONStringBytes(e.colPtr, doc, e.strBuf)
@@ -434,8 +582,14 @@ func (d *database) rebuildPGFTSEntryLocked(e *pgftsIndexEntry, t *table) error {
 		e.docIDToKey = append(e.docIDToKey, keyStr)
 		e.keyToDocID[keyStr] = docID
 		e.idx.AddBytes(tin.DocID(docID), tokens)
+		builder.AddTSVector(&e.tsvScratch)
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	e.bp128 = builder.Build()
+	return nil
 }
 
 func (c *conn) execPGFTSIndexDDL(ctx context.Context, ddl *preparedSidecarIndexDDL) (sqldriver.Result, error) {
@@ -489,6 +643,7 @@ func (c *conn) execPGFTSIndexDDL(ctx context.Context, ddl *preparedSidecarIndexD
 	if err := c.db.persistPGFTSCatalogLocked(); err != nil {
 		reg.removeEntry(meta.Name)
 		_ = os.Remove(entry.vftsPath)
+		_ = os.Remove(entry.vbp1Path)
 		_ = os.Remove(entry.mapPath)
 		return nil, err
 	}
@@ -509,6 +664,7 @@ func (d *database) tryDropPGFTSIndexLocked(drop *sqlast.DropIndexStmt) (bool, er
 		return true, err
 	}
 	_ = os.Remove(removed.vftsPath)
+	_ = os.Remove(removed.vbp1Path)
 	_ = os.Remove(removed.mapPath)
 	d.advanceLayoutEpochLocked()
 	return true, nil
@@ -536,6 +692,9 @@ func (e *pgftsIndexEntry) upsertDocLocked(key string, doc []byte) {
 	if oldID, exists := e.keyToDocID[key]; exists {
 		e.idx.Remove(tin.DocID(oldID))
 		e.idx.AddBytes(tin.DocID(oldID), tokens)
+		e.markBP128DeadLocked(oldID)
+		e.bp128Stale = true
+		e.bp128DirtyOps++
 		e.dirty = true
 		e.dirtyOps++
 		return
@@ -546,6 +705,8 @@ func (e *pgftsIndexEntry) upsertDocLocked(key string, doc []byte) {
 	e.docIDToKey = append(e.docIDToKey, ownedKey)
 	e.keyToDocID[ownedKey] = docID
 	e.idx.AddBytes(tin.DocID(docID), tokens)
+	e.bp128Stale = true
+	e.bp128DirtyOps++
 	e.dirty = true
 	e.dirtyOps++
 }
@@ -560,6 +721,8 @@ func (e *pgftsIndexEntry) deleteKeyLocked(key string) {
 		e.docIDToKey[oldID] = ""
 	}
 	e.idx.Remove(tin.DocID(oldID))
+	e.markBP128DeadLocked(oldID)
+	e.bp128DirtyOps++
 	e.dirty = true
 	e.dirtyOps++
 }
@@ -670,6 +833,13 @@ func (d *database) pgftsOnTruncateTableLocked(tableName string, t *table) {
 		e.docIDToKey = make([]string, 1)
 		e.keyToDocID = make(map[string]uint64)
 		e.idx = tin.NewIndexWithAnalyzer(tin.AnalyzerDefault)
+		e.bp128 = pgfts.NewBP128Builder(pgfts.ConfigSimple).Build()
+		e.bp128DocIDs = nil
+		clear(e.bp128Dead)
+		e.bp128Dead = e.bp128Dead[:0]
+		e.bp128HasDead = false
+		e.bp128Stale = false
+		e.bp128DirtyOps = 0
 		_ = e.persistLocked(tableGen, d.directorySync)
 		e.mu.Unlock()
 	}
@@ -683,6 +853,7 @@ func (d *database) pgftsOnDropTableLocked(tableName string) {
 	for _, e := range entries {
 		d.pgftsIdx.removeEntry(e.meta.Name)
 		_ = os.Remove(e.vftsPath)
+		_ = os.Remove(e.vbp1Path)
 		_ = os.Remove(e.mapPath)
 	}
 	_ = d.persistPGFTSCatalogLocked()
@@ -729,12 +900,109 @@ const (
 )
 
 type pgftsQueryPlan struct {
-	tableName    string
-	colPath      string
-	builder      pgftsQueryBuilderKind
-	cfg          pgfts.Config
-	constText    string
-	paramOrdinal int // -1 when constText is used
+	tableName       string
+	colPath         string
+	builder         pgftsQueryBuilderKind
+	cfg             pgfts.Config
+	constText       string
+	paramOrdinal    int // -1 when constText is used
+	countOnly       bool
+	constQueryValid bool
+	constQuery      pgfts.TSQuery
+	constTINQL      []byte
+	constExactBP128 bool
+}
+
+type pgftsBP128Worker struct {
+	bpScratch pgfts.BP128Scratch
+	hits      []pgfts.BM25Hit
+	query     pgfts.TSQuery
+}
+
+var pgftsBP128Pool = sync.Pool{
+	New: func() any { return &pgftsBP128Worker{} },
+}
+
+type pgftsCountRows struct {
+	cols   []string
+	val    int64
+	done   bool
+	closed bool
+}
+
+var pgftsCountRowsPool = sync.Pool{
+	New: func() any { return &pgftsCountRows{} },
+}
+
+func (r *pgftsCountRows) Columns() []string { return r.cols }
+
+func (r *pgftsCountRows) Close() error {
+	if r.closed {
+		return nil
+	}
+	r.closed = true
+	r.cols = nil
+	r.val = 0
+	r.done = true
+	pgftsCountRowsPool.Put(r)
+	return nil
+}
+
+func (r *pgftsCountRows) Next(dest []sqldriver.Value) error {
+	if r.closed || r.done {
+		return io.EOF
+	}
+	r.done = true
+	if len(dest) > 0 {
+		dest[0] = r.val
+	}
+	return nil
+}
+
+func buildPGFTSQueryInto(dst *pgfts.TSQuery, builder pgftsQueryBuilderKind, cfg pgfts.Config, qText string) bool {
+	switch builder {
+	case pgftsBuildRaw:
+		if err := pgfts.ParseTSQueryInto(dst, qText); err != nil {
+			return false
+		}
+	case pgftsBuildToTSQuery:
+		if err := pgfts.ToTSQueryInto(dst, cfg, qText); err != nil {
+			return false
+		}
+	case pgftsBuildPlain:
+		pgfts.PlainToTSQueryInto(dst, cfg, qText)
+	case pgftsBuildPhrase:
+		pgfts.PhraseToTSQueryInto(dst, cfg, qText)
+	case pgftsBuildWebsearch:
+		pgfts.WebsearchToTSQueryInto(dst, cfg, qText)
+	default:
+		return false
+	}
+	// Clear pre-stem RawLen so CompileToTINQLInto emits the stemmed lexemes
+	// that match the AnalyzerDefault lexeme-stream TIN index 1-to-1.
+	for i := range dst.Nodes {
+		dst.Nodes[i].RawLen = 0
+	}
+	return true
+}
+
+func isSimpleCountStarSelect(sel *sqlast.SelectStmt) bool {
+	if sel == nil || sel.Where == nil || sel.Where.Kind != sqlast.ExprScalarTruth {
+		return false
+	}
+	if len(sel.From) != 1 || sel.From[0].Kind != sqlast.RelationTable || sel.From[0].Query != nil ||
+		len(sel.GroupBy) != 0 || sel.Having != nil || sel.Distinct || len(sel.Windows) != 0 ||
+		len(sel.OrderBy) != 0 || sel.Limit != nil || sel.Offset != nil ||
+		sel.Set != nil || sel.With != nil || sel.LockMode != 0 || sel.Correlation != nil {
+		return false
+	}
+	if len(sel.Columns) != 1 {
+		return false
+	}
+	col := sel.Columns[0]
+	return col.Agg == sqlast.AggCount && !col.AggDistinct &&
+		col.AggFilter == nil && col.Path == nil &&
+		col.Window == nil && col.Scalar == nil
 }
 
 func compilePGFTSQueryPlan(sel *sqlast.SelectStmt) *pgftsQueryPlan {
@@ -779,8 +1047,197 @@ func compilePGFTSQueryPlan(sel *sqlast.SelectStmt) *pgftsQueryPlan {
 		}
 	}
 	walk(sel.Where)
+	if found != nil {
+		found.countOnly = isSimpleCountStarSelect(sel)
+		if found.paramOrdinal < 0 {
+			if buildPGFTSQueryInto(&found.constQuery, found.builder, found.cfg, found.constText) {
+				found.constQueryValid = true
+				found.constExactBP128 = pgfts.SupportsExactBP128Query(&found.constQuery)
+				if !found.constQuery.Empty() {
+					found.constTINQL, _ = pgfts.CompileToTINQLInto(nil, &found.constQuery)
+				}
+			}
+		}
+	}
 	return found
 }
+
+func (e *pgftsIndexEntry) ensureBP128(t *table) {
+	e.mu.RLock()
+	needRebuild := e.bp128 == nil || (e.bp128Stale && e.bp128DirtyOps >= bp128LazyRebuildThreshold)
+	e.mu.RUnlock()
+	if !needRebuild || t == nil || t.collection == nil {
+		return
+	}
+	e.mu.Lock()
+	if e.bp128 == nil || (e.bp128Stale && e.bp128DirtyOps >= bp128LazyRebuildThreshold) {
+		_ = e.rebuildBP128Locked(t)
+	}
+	e.mu.Unlock()
+}
+
+func (s *stmt) tryExecPGFTSCount(ctx context.Context, args []any) (sqldriver.Rows, bool, error) {
+	if s.sidecar == nil || s.sidecar.pgftsPlan == nil || !s.sidecar.pgftsPlan.countOnly {
+		return nil, false, nil
+	}
+	if s.conn.tx != nil || s.conn.pointRead != nil || s.tempOp || s.hasTempDep ||
+		s.explain || s.mutation != nil || s.views != nil || s.conn.columns != nil ||
+		s.query == nil || s.outputProcedure() != nil || s.portal != nil {
+		return nil, false, nil
+	}
+	plan := s.sidecar.pgftsPlan
+	if s.query.Table() != plan.tableName {
+		return nil, false, nil
+	}
+	if s.conn.db == nil || s.conn.db.pgftsIdx == nil {
+		return nil, false, nil
+	}
+	if err := s.checkPositionalArgumentCount(len(args)); err != nil {
+		clear(args)
+		return nil, true, err
+	}
+	if err := s.coerceArgs(args); err != nil {
+		clear(args)
+		return nil, true, err
+	}
+	if err := s.conn.usable(ctx); err != nil {
+		clear(args)
+		return nil, true, err
+	}
+	if s.conn.open {
+		clear(args)
+		return nil, true, errors.New("vibedb: close the current rows before querying again on this connection")
+	}
+	if err := s.checkRBAC(); err != nil {
+		clear(args)
+		return nil, true, err
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		clear(args)
+		return nil, true, err
+	}
+
+	c := s.conn
+	if err := rlockContext(ctx, &c.db.mu); err != nil {
+		clear(args)
+		return nil, true, err
+	}
+	t := c.db.tables[plan.tableName]
+	entry := c.db.pgftsIdx.lookup(plan.tableName, plan.colPath)
+	if t == nil || entry == nil || t.meta.isUnpopulatedMatView() {
+		c.db.mu.RUnlock()
+		return nil, false, nil
+	}
+	if t.collection == nil {
+		c.db.mu.RUnlock()
+		clear(args)
+		return s.newPGFTSCountRows(0), true, nil
+	}
+
+	var w *pgftsBP128Worker
+	var q *pgfts.TSQuery
+	if plan.constQueryValid {
+		if !plan.constExactBP128 && !plan.constQuery.Empty() {
+			c.db.mu.RUnlock()
+			return nil, false, nil
+		}
+		q = &plan.constQuery
+	} else if plan.paramOrdinal < 0 {
+		// Invalid constant tsquery syntax: let normal path raise the exact error.
+		c.db.mu.RUnlock()
+		return nil, false, nil
+	} else {
+		qBytes, ok := bindStringArg(plan.constText, plan.paramOrdinal, args)
+		if !ok {
+			c.db.mu.RUnlock()
+			return nil, false, nil
+		}
+		w = pgftsBP128Pool.Get().(*pgftsBP128Worker)
+		if !buildPGFTSQueryInto(&w.query, plan.builder, plan.cfg, byteview.String(qBytes)) {
+			pgftsBP128Pool.Put(w)
+			c.db.mu.RUnlock()
+			return nil, false, nil
+		}
+		q = &w.query
+	}
+	if q.Empty() {
+		if w != nil {
+			pgftsBP128Pool.Put(w)
+		}
+		c.db.mu.RUnlock()
+		clear(args)
+		return s.newPGFTSCountRows(0), true, nil
+	}
+	if !pgfts.SupportsExactBP128Query(q) {
+		if w != nil {
+			pgftsBP128Pool.Put(w)
+		}
+		c.db.mu.RUnlock()
+		return nil, false, nil
+	}
+
+	entry.ensureBP128(t)
+	entry.mu.RLock()
+	bp := entry.bp128
+	if bp == nil || entry.bp128Stale {
+		entry.mu.RUnlock()
+		if w != nil {
+			pgftsBP128Pool.Put(w)
+		}
+		c.db.mu.RUnlock()
+		return nil, false, nil
+	}
+	if bp.NumDocs() == 0 {
+		entry.mu.RUnlock()
+		if w != nil {
+			pgftsBP128Pool.Put(w)
+		}
+		c.db.mu.RUnlock()
+		clear(args)
+		return s.newPGFTSCountRows(0), true, nil
+	}
+	if w == nil {
+		w = pgftsBP128Pool.Get().(*pgftsBP128Worker)
+	}
+	hits, handled, bpErr := bp.SearchBM25ExactInto(q, bp.NumDocs(), w.hits[:0], &w.bpScratch)
+	w.hits = hits
+	if bpErr != nil || !handled {
+		entry.mu.RUnlock()
+		pgftsBP128Pool.Put(w)
+		c.db.mu.RUnlock()
+		return nil, false, nil
+	}
+	var count int64
+	if !entry.bp128HasDead {
+		count = int64(len(hits))
+	} else {
+		for i := range hits {
+			if !entry.bp128IsDeadLocked(hits[i].DocID) {
+				count++
+			}
+		}
+	}
+	entry.mu.RUnlock()
+	pgftsBP128Pool.Put(w)
+	c.db.mu.RUnlock()
+	clear(args)
+	return s.newPGFTSCountRows(count), true, nil
+}
+
+func (s *stmt) newPGFTSCountRows(count int64) *pgftsCountRows {
+	cols := s.query.Columns()
+	if len(cols) != 1 {
+		cols = pgftsDefaultCountCols
+	}
+	r := pgftsCountRowsPool.Get().(*pgftsCountRows)
+	r.cols = cols
+	r.val = count
+	r.done = false
+	r.closed = false
+	return r
+}
+
+var pgftsDefaultCountCols = []string{"count"}
 
 func parseTSQueryExprPlan(tableName, colPath string, qExpr *sqlast.ScalarExpr) *pgftsQueryPlan {
 	if qExpr == nil {
@@ -878,66 +1335,105 @@ func (c *conn) pgftsQuerySource(
 	if entry == nil {
 		return query.Source{}, false, nil
 	}
-	qBytes, ok := bindStringArg(plan.constText, plan.paramOrdinal, args)
-	if !ok {
-		return query.Source{}, false, nil
-	}
-	qText := byteview.String(qBytes)
 	sc := c.ensureSidecars()
 
-	switch plan.builder {
-	case pgftsBuildRaw:
-		if err := pgfts.ParseTSQueryInto(&sc.pgftsQuery, qText); err != nil {
+	var q *pgfts.TSQuery
+	var tinql []byte
+	if plan.constQueryValid {
+		q = &plan.constQuery
+		tinql = plan.constTINQL
+	} else {
+		qBytes, ok := bindStringArg(plan.constText, plan.paramOrdinal, args)
+		if !ok {
 			return query.Source{}, false, nil
 		}
-	case pgftsBuildToTSQuery:
-		if err := pgfts.ToTSQueryInto(&sc.pgftsQuery, plan.cfg, qText); err != nil {
+		if !buildPGFTSQueryInto(&sc.pgftsQuery, plan.builder, plan.cfg, byteview.String(qBytes)) {
 			return query.Source{}, false, nil
 		}
-	case pgftsBuildPlain:
-		pgfts.PlainToTSQueryInto(&sc.pgftsQuery, plan.cfg, qText)
-	case pgftsBuildPhrase:
-		pgfts.PhraseToTSQueryInto(&sc.pgftsQuery, plan.cfg, qText)
-	case pgftsBuildWebsearch:
-		pgfts.WebsearchToTSQueryInto(&sc.pgftsQuery, plan.cfg, qText)
-	default:
-		return query.Source{}, false, nil
+		q = &sc.pgftsQuery
 	}
-	if sc.pgftsQuery.Empty() {
+	if q.Empty() {
 		return query.FromSnapshot(store.Snapshot{}), true, nil
 	}
-	// Clear pre-stem RawLen so CompileToTINQLInto emits the stemmed lexemes
-	// that match the AnalyzerDefault lexeme-stream TIN index 1-to-1.
-	for i := range sc.pgftsQuery.Nodes {
-		sc.pgftsQuery.Nodes[i].RawLen = 0
-	}
-	tinql, _ := pgfts.CompileToTINQLInto(sc.pgftsTINQL[:0], &sc.pgftsQuery)
-	sc.pgftsTINQL = tinql
-	if len(tinql) == 0 || (len(tinql) == 1 && tinql[0] == '*') {
-		// Unselective match-all fallback: let full scan run directly.
-		return query.Source{}, false, nil
+
+	entry.ensureBP128(t)
+	exactBP := plan.constExactBP128
+	if !plan.constQueryValid {
+		exactBP = pgfts.SupportsExactBP128Query(q)
 	}
 
 	entry.mu.RLock()
-	idx := entry.idx
-	if idx == nil {
-		entry.mu.RUnlock()
-		return query.Source{}, false, nil
-	}
-	parsedTIN, err := idx.ParseTINQL(byteview.String(tinql))
-	if err != nil {
-		entry.mu.RUnlock()
-		return query.Source{}, false, nil
-	}
-	tinIDs := idx.Match(parsedTIN, sc.tinDocIDs[:0])
-	sc.tinDocIDs = tinIDs
-	if len(tinIDs) == 0 {
-		entry.mu.RUnlock()
-		return query.FromSnapshot(store.Snapshot{}), true, nil
-	}
 	docIDs := sc.docIDs[:0]
-	for _, id := range tinIDs {
-		docIDs = append(docIDs, uint64(id))
+	bpUsed := false
+	if exactBP && entry.bp128 != nil && !entry.bp128Stale {
+		bp := entry.bp128
+		if bp.NumDocs() == 0 {
+			entry.mu.RUnlock()
+			return query.FromSnapshot(store.Snapshot{}), true, nil
+		}
+		w := pgftsBP128Pool.Get().(*pgftsBP128Worker)
+		hits, handled, bpErr := bp.SearchBM25ExactInto(q, bp.NumDocs(), w.hits[:0], &w.bpScratch)
+		w.hits = hits
+		if bpErr == nil && handled {
+			bpUsed = true
+			for i := range hits {
+				bpID := hits[i].DocID
+				if entry.bp128IsDeadLocked(bpID) {
+					continue
+				}
+				var docID uint64
+				if len(entry.bp128DocIDs) == 0 {
+					docID = uint64(bpID) + 1
+				} else if int(bpID) < len(entry.bp128DocIDs) {
+					docID = uint64(entry.bp128DocIDs[bpID])
+				} else {
+					continue
+				}
+				docIDs = append(docIDs, docID)
+			}
+		}
+		pgftsBP128Pool.Put(w)
+		if bpUsed {
+			if len(docIDs) == 0 {
+				sc.docIDs = docIDs
+				entry.mu.RUnlock()
+				return query.FromSnapshot(store.Snapshot{}), true, nil
+			}
+			if len(docIDs) > 1 {
+				slices.Sort(docIDs)
+			}
+		}
+	}
+
+	if !bpUsed {
+		if !plan.constQueryValid {
+			tinql, _ = pgfts.CompileToTINQLInto(sc.pgftsTINQL[:0], q)
+			sc.pgftsTINQL = tinql
+		}
+		if len(tinql) == 0 || (len(tinql) == 1 && tinql[0] == '*') {
+			// Unselective match-all fallback: let full scan run directly.
+			entry.mu.RUnlock()
+			return query.Source{}, false, nil
+		}
+		idx := entry.idx
+		if idx == nil {
+			entry.mu.RUnlock()
+			return query.Source{}, false, nil
+		}
+		parsedTIN, err := idx.ParseTINQL(byteview.String(tinql))
+		if err != nil {
+			entry.mu.RUnlock()
+			return query.Source{}, false, nil
+		}
+		tinIDs := idx.Match(parsedTIN, sc.tinDocIDs[:0])
+		sc.tinDocIDs = tinIDs
+		if len(tinIDs) == 0 {
+			entry.mu.RUnlock()
+			return query.FromSnapshot(store.Snapshot{}), true, nil
+		}
+		for _, id := range tinIDs {
+			docIDs = append(docIDs, uint64(id))
+		}
 	}
 	sc.docIDs = docIDs
 
