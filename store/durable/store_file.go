@@ -607,6 +607,13 @@ type tableIndexes struct {
 	structuralExactOldReady bool
 	structuralScratch       *structuralPostingScratch
 	structuralExactStream   *exactStreamScratch
+	// exactIndexPlan caches the compiled static prefix trie and shared-prefix
+	// canonical-term DAG for c.options.indexes at exactIndexPlanHash.
+	// Compiled once per index epoch and invalidated on index add/drop/alter.
+	exactIndexPlan      *ExactIndexPlan
+	exactIndexPlanHash  uint64
+	exactIndexPlanReady bool
+	exactTrieScratch    *ExactTermScratch
 	// foldParentScratch collects parent-page offsets when fold placement
 	// admission counts the distinct parents of a window near its limit.
 	foldParentScratch []uint64

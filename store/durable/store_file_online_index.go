@@ -1607,6 +1607,7 @@ catalogChanges:
 	c.options.indexNameIDs = candidate.indexNameIDs
 	c.options.uniqueIndexIDs = candidate.uniqueIndexIDs
 	c.options.indexCatalogHash = candidate.indexCatalogHash
+	c.invalidateExactIndexPlanLocked()
 	if clearsEpoch {
 		// The last physical index is gone. A snapshot pinned below this
 		// generation still resolves through the old epoch until the reclaim
