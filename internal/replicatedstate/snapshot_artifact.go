@@ -117,6 +117,11 @@ type SnapshotArtifactOptions struct {
 	// block compression whenever it reduces wire size. Readers decompress
 	// flagged chunks transparently.
 	CompressLZ4 bool
+	// CompressUCT1 encodes each chunk's (key, value) rows with the UCT1
+	// MDL-racing columnar container whenever it is strictly smaller than raw
+	// (and strictly smaller than LZ4 if both are enabled). Readers decode
+	// legacy raw, LZ4, and UCT1 chunks transparently.
+	CompressUCT1 bool
 	// AsOf, when set, rewinds every user relation to the cut's timestamp
 	// with its pinned before-images. The cut must cover the snapshot: same
 	// binding and relation manifest, applied at or after it. System and
@@ -435,7 +440,9 @@ type snapshotArtifactWriter struct {
 	target         int
 	payload        []byte
 	compressLZ4    bool
+	compressUCT1   bool
 	lz4Scratch     *snapshotLZ4Scratch
+	uct1Scratch    *SnapshotUCT1Scratch
 	hashScratch    *snapshotSHA256Scratch
 	collection     SnapshotArtifactTable
 	relation       replication.RelationID
@@ -543,9 +550,19 @@ func WriteSnapshotArtifact(
 		lz4Scratch = snapshotLZ4Pool.Get().(*snapshotLZ4Scratch)
 		defer snapshotLZ4Pool.Put(lz4Scratch)
 	}
+	var uct1Scratch *SnapshotUCT1Scratch
+	if options.CompressUCT1 {
+		uct1Scratch = snapshotUCT1Pool.Get().(*SnapshotUCT1Scratch)
+		defer func() {
+			if cap(uct1Scratch.encoded) <= snapshotMaxPooledDecompressBytes {
+				snapshotUCT1Pool.Put(uct1Scratch)
+			}
+		}()
+	}
 	writer := snapshotArtifactWriter{
-		w: w, target: target, payload: payload, compressLZ4: options.CompressLZ4,
-		lz4Scratch: lz4Scratch, hashScratch: hashScratch,
+		w: w, target: target, payload: payload,
+		compressLZ4: options.CompressLZ4, compressUCT1: options.CompressUCT1,
+		lz4Scratch: lz4Scratch, uct1Scratch: uct1Scratch, hashScratch: hashScratch,
 		encodedBytes: uint64(len(header)), headerDigest: headerDigest,
 		previousDigest: headerDigest, bundle: bundle,
 	}
@@ -883,6 +900,22 @@ func (w *snapshotArtifactWriter) flush() error {
 			uncompressedLen = uint32(rawLen)
 		}
 	}
+	if w.compressUCT1 && rawLen > 64 {
+		us := w.uct1Scratch
+		if us == nil {
+			us = snapshotUCT1Pool.Get().(*SnapshotUCT1Scratch)
+			w.uct1Scratch = us
+		}
+		enc, uErr := EncodeSnapshotChunkUCT1(us.encoded[:0], w.payload, w.chunkRows, us)
+		if uErr == nil {
+			us.encoded = enc
+			if len(enc) > 0 && len(enc) < len(wirePayload) {
+				wirePayload = enc
+				flags = snapshotArtifactChunkFlagUCT1
+				uncompressedLen = uint32(rawLen)
+			}
+		}
+	}
 	total, err := w.prepareChunkWithFlags(len(wirePayload), w.chunkRows, flags, uncompressedLen)
 	if err != nil {
 		return err
@@ -1045,7 +1078,7 @@ func (w *snapshotArtifactWriter) prepareChunkWithFlags(
 	}
 	binary.LittleEndian.PutUint32(w.chunkHeader[28:32], rows)
 	binary.LittleEndian.PutUint32(w.chunkHeader[32:36], uint32(payloadBytes))
-	if flags == snapshotArtifactChunkFlagLZ4 {
+	if flags == snapshotArtifactChunkFlagLZ4 || flags == snapshotArtifactChunkFlagUCT1 {
 		binary.LittleEndian.PutUint32(w.chunkHeader[36:40], uncompressedBytes)
 	}
 	copy(w.chunkHeader[48:80], w.previousDigest[:])
@@ -1244,6 +1277,12 @@ func ContinueSnapshotArtifact(
 			snapshotDecompressPool.Put(decompScratch)
 		}
 	}()
+	var uct1Scratch *SnapshotUCT1Scratch
+	defer func() {
+		if uct1Scratch != nil && cap(uct1Scratch.encoded) <= snapshotMaxPooledDecompressBytes {
+			snapshotUCT1Pool.Put(uct1Scratch)
+		}
+	}()
 	var decompressed []byte
 	var transactionScratch snapshotArtifactTransactionScratch
 	for {
@@ -1298,18 +1337,33 @@ func ContinueSnapshotArtifact(
 					decompScratch = snapshotDecompressPool.Get().(*snapshotBufScratch)
 					decompressed = decompScratch.buf
 				}
-				if cap(decompressed) < uncompressed {
-					decompressed = make([]byte, uncompressed)
+				if chunk.UCT1 {
+					if uct1Scratch == nil {
+						uct1Scratch = snapshotUCT1Pool.Get().(*SnapshotUCT1Scratch)
+					}
+					var decompErr error
+					decompressed, decompErr = DecodeSnapshotChunkUCT1Into(
+						decompressed[:0], payload, chunk.Rows, uncompressed, uct1Scratch,
+					)
+					if decompErr != nil {
+						return SnapshotArtifactManifest{}, &current, decompErr
+					}
+					decompScratch.buf = decompressed
+					rowPayload = decompressed
 				} else {
-					decompressed = decompressed[:uncompressed]
+					if cap(decompressed) < uncompressed {
+						decompressed = make([]byte, uncompressed)
+					} else {
+						decompressed = decompressed[:uncompressed]
+					}
+					decompScratch.buf = decompressed
+					n, decompErr := lz4.UncompressBlock(payload, decompressed)
+					if decompErr != nil || n != uncompressed {
+						return SnapshotArtifactManifest{}, &current,
+							fmt.Errorf("%w: chunk lz4 payload", ErrSnapshotArtifact)
+					}
+					rowPayload = decompressed
 				}
-				decompScratch.buf = decompressed
-				n, decompErr := lz4.UncompressBlock(payload, decompressed)
-				if decompErr != nil || n != uncompressed {
-					return SnapshotArtifactManifest{}, &current,
-						fmt.Errorf("%w: chunk lz4 payload", ErrSnapshotArtifact)
-				}
-				rowPayload = decompressed
 			}
 			chunkBytes := uint64(snapshotArtifactChunkHeaderBytes + payloadBytes + sha256.Size)
 			if current.manifest.Chunks == math.MaxUint64 ||
@@ -1658,6 +1712,7 @@ type snapshotArtifactChunk struct {
 	Relation          replication.RelationID
 	Rows              uint64
 	Compressed        bool
+	UCT1              bool
 	UncompressedBytes uint64
 }
 
@@ -1789,12 +1844,13 @@ func validateSnapshotArtifactChunkHeader(
 		!bytes.Equal(header[0:8], snapshotArtifactChunkMagic[:]) ||
 		binary.LittleEndian.Uint16(header[8:10]) != snapshotArtifactFormat ||
 		binary.LittleEndian.Uint16(header[10:12]) != snapshotArtifactChunkHeaderBytes ||
-		(header[25] != 0 && header[25] != snapshotArtifactChunkFlagLZ4) ||
+		(header[25] != 0 && header[25] != snapshotArtifactChunkFlagLZ4 && header[25] != snapshotArtifactChunkFlagUCT1) ||
 		!allZero(header[40:48]) || !allZero(header[80:96]) {
 		return snapshotArtifactChunk{}, 0, fmt.Errorf("%w: chunk header", ErrSnapshotArtifact)
 	}
 	flags := header[25]
-	compressed := flags == snapshotArtifactChunkFlagLZ4
+	isUCT1 := flags == snapshotArtifactChunkFlagUCT1
+	compressed := flags == snapshotArtifactChunkFlagLZ4 || isUCT1
 	uncompressedBytes := uint64(binary.LittleEndian.Uint32(header[36:40]))
 	if !compressed && uncompressedBytes != 0 {
 		return snapshotArtifactChunk{}, 0, fmt.Errorf("%w: chunk header", ErrSnapshotArtifact)
@@ -1837,7 +1893,7 @@ func validateSnapshotArtifactChunkHeader(
 	}
 	return snapshotArtifactChunk{
 		Sequence: sequence, Table: collection, Relation: relation, Rows: rows,
-		Compressed: compressed, UncompressedBytes: uncompressedBytes,
+		Compressed: compressed, UCT1: isUCT1, UncompressedBytes: uncompressedBytes,
 	}, int(payloadBytes), nil
 }
 
