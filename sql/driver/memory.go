@@ -33,6 +33,7 @@ type memoryConnector struct {
 	stopRefresh      atomic.Bool
 	mu               sync.Mutex
 	catalog          *tempCatalog
+	fast             *MemoryFastExecutor
 	active           bool
 }
 
@@ -56,8 +57,19 @@ func (m *memoryConnector) Connect(ctx context.Context) (driver.Conn, error) {
 func (m *memoryConnector) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.fast != nil {
+		_ = m.fast.Close()
+		m.fast = nil
+	}
 	m.catalog = nil
 	return nil
+}
+
+func (m *memoryConnector) fastExec() *MemoryFastExecutor {
+	if m.fast == nil {
+		m.fast = NewMemoryFastExecutor(0)
+	}
+	return m.fast
 }
 func (m *memoryConnector) release() {
 	m.mu.Lock()

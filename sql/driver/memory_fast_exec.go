@@ -52,6 +52,9 @@ type MemoryFastExecutor struct {
 	maxOut     []int64
 	optNodes   []exprjit.Node
 	packedMap  map[exprjit.PackedQuery]*exprjit.CompiledPacked
+	wireProg   exprjit.Program
+	wireCols   [exprjit.MaxCols]int
+	wireKeyBuf [256]byte
 	radix      pipe.FastRadixScratch
 	rleSc      pipe.RLEGroupScratch
 	dictJoinSc pipe.DictJoinScratch
