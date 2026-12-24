@@ -1,3 +1,5 @@
+//go:build !noext
+
 package driver
 
 import (
@@ -29,18 +31,6 @@ import (
 const rangeCatalogSidecarFilename = "range_indexes.json"
 
 var rangeMapMagic = [8]byte{'V', 'R', 'M', 'A', 'P', '0', '0', '1'}
-
-var osReadFile = os.ReadFile
-
-// ErrExclusionViolation reports that an INSERT or UPDATE conflicts with an
-// existing row under a declared EXCLUDE USING gist constraint (PostgreSQL
-// SQLSTATE 23P01: exclusion_violation).
-var ErrExclusionViolation = &exclusionViolationSentinel{}
-
-type exclusionViolationSentinel struct{}
-
-func (*exclusionViolationSentinel) Error() string    { return "vibedb: exclusion constraint violated" }
-func (*exclusionViolationSentinel) SQLState() string { return "23P01" }
 
 // sentinelEqualityRange is stored in PartitionedRangeIndex for pure-equality
 // EXCLUDE USING gist (col1 WITH =, col2 WITH =) constraints so any duplicate
@@ -1558,25 +1548,6 @@ func planFromOperand(tableName, colPath string, op rangeQueryOp, val sqlast.Oper
 		}
 	default:
 		return nil
-	}
-}
-
-func bindStringArg(constText string, ordinal int, args []any) ([]byte, bool) {
-	if ordinal < 0 {
-		return byteview.Bytes(constText), true
-	}
-	if ordinal >= len(args) {
-		return nil, false
-	}
-	switch v := args[ordinal].(type) {
-	case string:
-		return byteview.Bytes(v), true
-	case []byte:
-		return v, true
-	case vibejson.RawValue:
-		return v.Bytes(), true
-	default:
-		return nil, false
 	}
 }
 

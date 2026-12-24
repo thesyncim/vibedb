@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/hnsw"
 	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -393,7 +392,7 @@ type conn struct {
 	colDocs        [][]byte
 	hnswEfSearch   int
 	hnswQueryVec   []float32
-	hnswResults    []hnsw.SearchResult
+	hnswResults    hnswSearchResults
 	hnswSnap       durable.Snapshot
 	hnswFilter     hnswFilterEval
 	hnswFilterFn   func(uint64) bool

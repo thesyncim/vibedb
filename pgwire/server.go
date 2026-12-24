@@ -2,7 +2,6 @@ package pgwire
 
 import (
 	"crypto/rand"
-	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -92,12 +91,7 @@ type Options struct {
 	// forgotten production setting from silently disabling authentication.
 	Auth Authenticator
 
-	// TLSConfig enables PostgreSQL SSLRequest negotiation. NewServer clones the
-	// configuration before serving, so callers must use callbacks such as
-	// GetCertificate for live certificate rotation instead of mutating the
-	// supplied value. A nil configuration preserves plaintext-only operation
-	// and answers SSLRequest with 'N'.
-	TLSConfig *tls.Config
+	tlsOptions
 
 	// RequireTLS rejects ordinary startup and cancellation packets received in
 	// plaintext. It requires TLSConfig. Leave it false only when plaintext is an
@@ -305,17 +299,8 @@ func NewServerWithBackend(backend Backend, opts Options) (*Server, error) {
 	if err := opts.Auth.validate(); err != nil {
 		return nil, err
 	}
-	if opts.RequireTLS && opts.TLSConfig == nil {
-		return nil, errors.New("pgwire: RequireTLS requires a non-nil TLSConfig")
-	}
-	if opts.TLSConfig != nil {
-		if len(opts.TLSConfig.Certificates) == 0 &&
-			opts.TLSConfig.GetCertificate == nil &&
-			opts.TLSConfig.GetConfigForClient == nil {
-			return nil, errors.New(
-				"pgwire: TLSConfig must provide a certificate or certificate callback")
-		}
-		opts.TLSConfig = opts.TLSConfig.Clone()
+	if err := opts.validateTLS(); err != nil {
+		return nil, err
 	}
 	if opts.MaxConnections < UnlimitedConnections {
 		return nil, fmt.Errorf("pgwire: MaxConnections must be >= %d", UnlimitedConnections)

@@ -1,3 +1,5 @@
+//go:build !noext
+
 package driver
 
 import (
@@ -25,6 +27,12 @@ import (
 const sparseCatalogSidecarFilename = "sparsevec_indexes.json"
 
 var sparseMapMagic = [8]byte{'V', 'S', 'M', 'A', 'P', '0', '0', '1'}
+
+type (
+	sparseSearchScratchPtr = *sparsevec.SearchScratch
+	sparseHitSlice         = []sparsevec.Hit
+	sparseQueryVec         = sparsevec.SparseVec
+)
 
 type sparseIndexMeta struct {
 	Table        string `json:"table"`

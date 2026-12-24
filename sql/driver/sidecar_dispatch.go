@@ -13,9 +13,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/pgfts"
-	"github.com/thesyncim/vibedb/internal/sparsevec"
 	"github.com/thesyncim/vibedb/internal/tin"
-	"github.com/thesyncim/vibedb/internal/trgm"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -81,13 +79,13 @@ func (s *stmtSidecarState) release() {
 type connSidecarState struct {
 	snap                durable.Snapshot
 	docIDs              []uint64
-	trgmScratch         *trgm.SearchScratch
-	trgmHits            []trgm.Hit
+	trgmScratch         trgmSearchScratchPtr
+	trgmHits            trgmHitSlice
 	trgmSimThreshold    float32
 	hasTrgmSimThreshold bool
-	sparseScratch       *sparsevec.SearchScratch
-	sparseHits          []sparsevec.Hit
-	sparseQuery         sparsevec.SparseVec
+	sparseScratch       sparseSearchScratchPtr
+	sparseHits          sparseHitSlice
+	sparseQuery         sparseQueryVec
 	sparseFilter        sparseFilterEval
 	sparseFilterFn      func(uint64) bool
 	pgftsQuery          pgfts.TSQuery

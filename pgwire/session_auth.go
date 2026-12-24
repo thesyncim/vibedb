@@ -1,7 +1,6 @@
 package pgwire
 
 import (
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -55,7 +54,7 @@ func (s *session) startup() error {
 				return fatal(sqlstateProtocolViolation,
 					requestName+" cannot be sent after TLS is established")
 			}
-			if code == codeSSLRequest && s.server.opts.TLSConfig != nil {
+			if code == codeSSLRequest && s.tlsEnabled() {
 				// The SSLRequest packet and the TLS ClientHello are separate
 				// request/response steps. Refusing already-buffered bytes prevents
 				// plaintext selected by the old reader from crossing the transport
@@ -68,13 +67,9 @@ func (s *session) startup() error {
 				if err := s.flush(); err != nil {
 					return err
 				}
-				tlsConn := tls.Server(s.conn, s.server.opts.TLSConfig)
-				deadline(tlsConn, tlsConn.SetDeadline, s.server.opts.ReadTimeout)
-				if err := tlsConn.Handshake(); err != nil {
-					return fmt.Errorf("pgwire: TLS handshake: %w", err)
+				if err := s.handshakeTLS(); err != nil {
+					return err
 				}
-				_ = tlsConn.SetDeadline(time.Time{})
-				s.setTransport(tlsConn)
 				tlsActive = true
 				continue
 			}
