@@ -684,3 +684,201 @@ func TestDetachBoundArgsIsolationAndBoundedAllocs(t *testing.T) {
 		t.Fatalf("detachBoundArgs allocs for 8 params = %.1f, want <= 3", allocs)
 	}
 }
+
+func TestStatStatementsPreparedCacheLifecycleAndRace(t *testing.T) {
+	reg := newStmtStatsRegistry(4)
+	stmt := &prepared{sql: "SELECT id, name FROM users WHERE id = $1"}
+
+	// First record populates the per-prepared cache.
+	reg.recordForPrepared(stmt, "appdb", "alice", time.Millisecond, 1)
+	if stmt.statTable == nil || stmt.statEntry == nil {
+		t.Fatal("expected prepared cache to be populated after first record")
+	}
+	firstTbl, firstEntry := stmt.statTable, stmt.statEntry
+
+	// Second record hits the direct cache pointer with zero allocations.
+	reg.recordForPrepared(stmt, "appdb", "alice", 2*time.Millisecond, 3)
+	if stmt.statTable != firstTbl || stmt.statEntry != firstEntry {
+		t.Fatal("expected warm record to reuse cached table and entry")
+	}
+	if got := firstEntry.calls.Load(); got != 2 {
+		t.Fatalf("entry calls = %d, want 2", got)
+	}
+	if got := firstEntry.rows.Load(); got != 4 {
+		t.Fatalf("entry rows = %d, want 4", got)
+	}
+
+	// Changing database/user invalidates the cached entry cleanly.
+	reg.recordForPrepared(stmt, "otherdb", "alice", time.Millisecond, 1)
+	if stmt.statEntry == firstEntry {
+		t.Fatal("expected database change to switch cached entry")
+	}
+	if stmt.statEntry.key.database != "otherdb" {
+		t.Fatalf("cached database = %q, want %q", stmt.statEntry.key.database, "otherdb")
+	}
+	if got := firstEntry.calls.Load(); got != 2 {
+		t.Fatalf("previous entry calls mutated = %d, want 2", got)
+	}
+
+	// Reset publishes a new table pointer; stale cached entry must not be mutated.
+	staleEntry := stmt.statEntry
+	staleTbl := stmt.statTable
+	reg.reset()
+	reg.recordForPrepared(stmt, "otherdb", "alice", 500*time.Microsecond, 2)
+	if stmt.statTable == staleTbl || stmt.statEntry == staleEntry {
+		t.Fatal("expected reset() to invalidate cached table and entry")
+	}
+	if got := staleEntry.calls.Load(); got != 1 {
+		t.Fatalf("stale entry calls after reset = %d, want 1", got)
+	}
+	if got := stmt.statEntry.calls.Load(); got != 1 {
+		t.Fatalf("new entry calls after reset = %d, want 1", got)
+	}
+
+	// Eviction publishes a new table pointer and forces re-insertion cleanly.
+	oldTbl := stmt.statTable
+	oldEntry := stmt.statEntry
+	for i := range 6 {
+		q := fmt.Sprintf("SELECT col_%d FROM evict_%d", i, i)
+		for range 5 {
+			reg.record("otherdb", "alice", q, time.Millisecond, 1)
+		}
+	}
+	reg.recordForPrepared(stmt, "otherdb", "alice", time.Millisecond, 1)
+	if stmt.statTable == oldTbl || stmt.statEntry == oldEntry {
+		t.Fatal("expected eviction to invalidate cached table and entry")
+	}
+
+	// release() clears cached pointers.
+	stmt.release()
+	if stmt.statTable != nil || stmt.statEntry != nil {
+		t.Fatal("expected release() to clear cached stats pointers")
+	}
+
+	// Concurrent stress with per-goroutine prepared caches, snapshots, and resets.
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			p := &prepared{sql: fmt.Sprintf("SELECT id FROM items_%d WHERE id = $1", id%3)}
+			for i := range 500 {
+				reg.recordForPrepared(p, "appdb", "alice", time.Duration(i+1)*time.Microsecond, 1)
+				if i%100 == 0 {
+					_ = reg.snapshot()
+				}
+				if id == 0 && i == 250 {
+					reg.reset()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestStatStatementsPreparedCacheZeroAllocs(t *testing.T) {
+	reg := newStmtStatsRegistry(DefaultMaxStatementStats)
+	stmt := &prepared{sql: "SELECT id, name FROM users WHERE id = $1"}
+	reg.recordForPrepared(stmt, "appdb", "alice", time.Millisecond, 1)
+	allocs := testing.AllocsPerRun(1000, func() {
+		reg.recordForPrepared(stmt, "appdb", "alice", 250*time.Microsecond, 1)
+	})
+	if allocs != 0 {
+		t.Fatalf("warm recordForPrepared allocs = %.2f, want 0", allocs)
+	}
+}
+
+func TestStatStatementsPreparedCacheUnnamedReuseAndDeallocate(t *testing.T) {
+	// Direct unit check: reuseUnnamedParse clears cached statTable/statEntry.
+	reg := newStmtStatsRegistry(DefaultMaxStatementStats)
+	rt := &parseReuseStatement{reusable: true}
+	localStmt := &prepared{
+		name: "", sql: "SELECT val FROM pcache_items WHERE id = $1",
+		runtime: rt, paramOIDs: []int32{oidText},
+	}
+	reg.recordForPrepared(localStmt, "appdb", "alice", time.Millisecond, 1)
+	if localStmt.statTable == nil || localStmt.statEntry == nil {
+		t.Fatal("expected prepared stats cache to be populated")
+	}
+	localSess := &session{unnamedStmt: localStmt}
+	if !localSess.reuseUnnamedParse(localStmt, &frontendMessage{
+		query: localStmt.sql, paramOIDs: []int32{oidText},
+	}) {
+		t.Fatal("expected reuseUnnamedParse to succeed")
+	}
+	if localStmt.statTable != nil || localStmt.statEntry != nil {
+		t.Fatal("expected reuseUnnamedParse to clear statTable and statEntry")
+	}
+	localStmt.release()
+
+	// End-to-end live TCP check: unnamed reuse, named DEALLOCATE, reset, and exact counts.
+	s := newTestServer(t, Options{})
+	c := dial(t, s)
+	c.startup(map[string]string{"user": "alice", "database": "appdb"})
+	_ = c.query(`CREATE TABLE pcache_items (id INTEGER PRIMARY KEY, val TEXT)`)
+	_ = c.query(`INSERT INTO pcache_items (id, val) VALUES (1, 'a'), (2, 'b')`)
+	_ = c.query(`SELECT pg_stat_statements_reset()`)
+
+	for _, id := range []string{"1", "2"} {
+		c.send(msgParse, parseMsg("", `SELECT val FROM pcache_items WHERE id = $1`))
+		c.send(msgBind, bindMsg("", "", nil, [][]byte{[]byte(id)}, nil))
+		c.send(msgExecute, executeMsg("", 0))
+		c.send(msgSync, nil)
+		_ = c.until(msgReadyForQuery)
+	}
+
+	c.send(msgParse, parseMsg("named_q", `SELECT val FROM pcache_items WHERE id = $1`))
+	for _, id := range []string{"1", "2"} {
+		c.send(msgBind, bindMsg("", "named_q", nil, [][]byte{[]byte(id)}, nil))
+		c.send(msgExecute, executeMsg("", 0))
+		c.send(msgSync, nil)
+		_ = c.until(msgReadyForQuery)
+	}
+	_ = c.query(`DEALLOCATE named_q`)
+
+	rows := rowsOf(t, c.query(`SELECT calls, rows, query FROM pg_stat_statements WHERE query = 'SELECT val FROM pcache_items WHERE id = $1'`))
+	if len(rows) != 1 || string(rows[0][0]) != "4" || string(rows[0][1]) != "4" {
+		t.Fatalf("expected 1 entry with (4, 4), got %v", rows)
+	}
+}
+
+func BenchmarkStmtStatsRecordPreparedHotPath(b *testing.B) {
+	reg := newStmtStatsRegistry(DefaultMaxStatementStats)
+	const q = "SELECT id, name FROM users WHERE id = 42 AND status = 'active'"
+	warm := &prepared{sql: q}
+	reg.recordForPrepared(warm, "appdb", "alice", time.Millisecond, 1)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		p := &prepared{sql: q}
+		reg.recordForPrepared(p, "appdb", "alice", time.Millisecond, 1)
+		for pb.Next() {
+			reg.recordForPrepared(p, "appdb", "alice", 250*time.Microsecond, 1)
+		}
+	})
+}
+
+func BenchmarkStmtStatsRecordSingle(b *testing.B) {
+	reg := newStmtStatsRegistry(DefaultMaxStatementStats)
+	const q = "SELECT id, name FROM users WHERE id = 42 AND status = 'active'"
+	reg.record("appdb", "alice", q, time.Millisecond, 1)
+
+	b.Run("map_lookup", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			reg.record("appdb", "alice", q, 250*time.Microsecond, 1)
+		}
+	})
+
+	b.Run("prepared_cache", func(b *testing.B) {
+		p := &prepared{sql: q}
+		reg.recordForPrepared(p, "appdb", "alice", time.Millisecond, 1)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			reg.recordForPrepared(p, "appdb", "alice", 250*time.Microsecond, 1)
+		}
+	})
+}

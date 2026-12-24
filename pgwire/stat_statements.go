@@ -135,9 +135,34 @@ func newStmtStatsRegistry(maxEntries int) *stmtStatsRegistry {
 	return r
 }
 
-func (r *stmtStatsRegistry) record(database, user, rawSQL string, dur time.Duration, rows int64) {
-	if r == nil || r.maxEntries <= 0 || rawSQL == "" {
+func (r *stmtStatsRegistry) recordForPrepared(stmt *prepared, database, user string, dur time.Duration, rows int64) {
+	if r == nil || r.maxEntries <= 0 || stmt == nil {
 		return
+	}
+	rawSQL := stmt.sql
+	if rawSQL == "" {
+		return
+	}
+	if tbl := r.table.Load(); tbl != nil &&
+		stmt.statTable == tbl &&
+		stmt.statEntry != nil &&
+		stmt.statEntry.key.database == database &&
+		stmt.statEntry.key.user == user {
+		stmt.statEntry.record(dur, rows)
+		return
+	}
+	tbl, entry := r.recordAndGet(database, user, rawSQL, dur, rows)
+	stmt.statTable = tbl
+	stmt.statEntry = entry
+}
+
+func (r *stmtStatsRegistry) record(database, user, rawSQL string, dur time.Duration, rows int64) {
+	_, _ = r.recordAndGet(database, user, rawSQL, dur, rows)
+}
+
+func (r *stmtStatsRegistry) recordAndGet(database, user, rawSQL string, dur time.Duration, rows int64) (*stmtStatsTable, *stmtStatsEntry) {
+	if r == nil || r.maxEntries <= 0 || rawSQL == "" {
+		return nil, nil
 	}
 	var queryID int64
 	var ok bool
@@ -159,7 +184,7 @@ func (r *stmtStatsRegistry) record(database, user, rawSQL string, dur time.Durat
 		queryID, ok = hashNormalizedSQL(rawSQL)
 	}
 	if !ok {
-		return
+		return nil, nil
 	}
 	key := stmtStatsKey{database: database, user: user, queryID: queryID}
 
@@ -168,7 +193,7 @@ func (r *stmtStatsRegistry) record(database, user, rawSQL string, dur time.Durat
 	if tbl := r.table.Load(); tbl != nil {
 		if entry, exists := tbl.entries[key]; exists {
 			entry.record(dur, rows)
-			return
+			return tbl, entry
 		}
 	}
 
@@ -186,7 +211,7 @@ func (r *stmtStatsRegistry) record(database, user, rawSQL string, dur time.Durat
 		curEntries = cur.entries
 		if entry, ok := curEntries[key]; ok {
 			entry.record(dur, rows)
-			return
+			return cur, entry
 		}
 	}
 
@@ -227,7 +252,9 @@ func (r *stmtStatsRegistry) record(database, user, rawSQL string, dur time.Durat
 	entry.minNanos.Store(math.MaxUint64)
 	entry.record(dur, rows)
 	nextEntries[key] = entry
-	r.table.Store(&stmtStatsTable{entries: nextEntries})
+	nextTable := &stmtStatsTable{entries: nextEntries}
+	r.table.Store(nextTable)
+	return nextTable, entry
 }
 
 func (r *stmtStatsRegistry) reset() {
