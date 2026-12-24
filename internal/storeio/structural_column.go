@@ -472,6 +472,21 @@ func (c *StructuralColumn) DecodeAllInto(dst []byte, out [][]byte, scratch *Stru
 		ends = make([]int, c.rows)
 	}
 	dst = dst[:0]
+	if c.kind == StructuralFSST && cap(dst) == 0 && c.rows > 0 {
+		total := 0
+		valid := true
+		for i := range c.rows {
+			s, e, err := c.fsst.offsets.rowSpan(i, len(c.fsst.data))
+			if err != nil {
+				valid = false
+				break
+			}
+			total += c.fsst.decodedLen(c.fsst.data[s:e])
+		}
+		if valid && total >= 0 {
+			dst = make([]byte, 0, total+8)
+		}
+	}
 	for i := range c.rows {
 		var err error
 		if dst, err = c.DecodeRow(dst, i); err != nil {

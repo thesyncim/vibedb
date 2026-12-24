@@ -612,6 +612,7 @@ func EncodeCompactVRT1StripeInto(
 	if scratch == nil {
 		scratch = &VRT1StripeScratch{}
 	}
+	freshDst := dst == nil
 	for i, c := range schema.cols {
 		in := cols[i]
 		if in.Kind != c.kind {
@@ -768,6 +769,11 @@ func EncodeCompactVRT1StripeInto(
 	}
 	crc := crc32.Checksum(dst[start:], vrt1StripeCRCTable)
 	dst = binary.LittleEndian.AppendUint32(dst, crc)
+	if freshDst && cap(dst) > len(dst)+len(dst)/8 {
+		trimmed := make([]byte, len(dst))
+		copy(trimmed, dst)
+		return trimmed, nil
+	}
 	return dst, nil
 }
 
