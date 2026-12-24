@@ -69,6 +69,7 @@ type MemoryFastExecutor struct {
 	hll        query.HLL16K
 	dd         query.DDSketch
 	winScratch query.ASOFWindowScratch
+	pax        paxExecCache
 }
 
 // NewMemoryFastExecutor constructs a reusable executor backed by a bounded
@@ -90,6 +91,7 @@ func (e *MemoryFastExecutor) Close() error {
 		}
 		delete(e.packedMap, k)
 	}
+	e.pax.reset()
 	if e.jit == nil {
 		return nil
 	}
