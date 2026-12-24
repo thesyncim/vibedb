@@ -782,6 +782,7 @@ type Table struct {
 	// unindexed primary mutations. It shares one journal barrier across a
 	// contended group and hands the group to the existing atomic Update path.
 	mutationCombiner     *primaryMutationCombiner
+	fieldDeltaGroup      fieldDeltaCombiner
 	pendingVisible       []*fileStoreState
 	journal              *storeio.RecoveryJournal
 	holePunchDisabled    bool

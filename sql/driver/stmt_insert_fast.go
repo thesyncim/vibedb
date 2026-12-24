@@ -339,7 +339,7 @@ func compileSimpleInsertDirectPlan(spec *simpleInsertSpec, meta *tableMeta, epoc
 // checks) and updates PGFTS BP128DeltaOverlay directly with the already-built
 // TSVector (zero SQL re-parse, zero JSON re-parse, zero keyToDocID allocation).
 func (c *conn) tryExecSimpleInsertWithGenLocked(ctx context.Context, d *database, t *table, spec *simpleInsertSpec) (sqldriver.Result, bool, error) {
-	if d.rbac.Load() != nil || t.collection == nil || d.stageHasNonPGFTSDerivedIndexesLocked(spec.table) {
+	if c.activeRole != "" || t.collection == nil || d.stageHasNonPGFTSDerivedIndexesLocked(spec.table) {
 		return nil, false, nil
 	}
 	meta := t.meta

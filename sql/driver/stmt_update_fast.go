@@ -130,20 +130,20 @@ func (p *Prepared) ExecDirectPGv3Int64(
 		return 0, false, nil
 	}
 
-	db.mu.Lock()
+	db.mu.RLock()
 	if db.closed {
-		db.mu.Unlock()
+		db.mu.RUnlock()
 		return 0, false, nil
 	}
 	tableName := upd.Table
 	tbl := db.tables[tableName]
 	if tbl == nil || tbl.collection == nil || tbl.meta == nil || tbl.isColumnar() {
-		db.mu.Unlock()
+		db.mu.RUnlock()
 		return 0, false, nil
 	}
 	if db.hasReferencingForeignKeysLocked(tableName) ||
 		(db.rangeIdx != nil && db.rangeIdx.hasExcludes(tableName)) {
-		db.mu.Unlock()
+		db.mu.RUnlock()
 		return 0, false, nil
 	}
 	epoch := db.layoutEpoch.Load()
@@ -152,7 +152,7 @@ func (p *Prepared) ExecDirectPGv3Int64(
 		var ok bool
 		entry, ok = validateFastIntUpdateCol(tableName, col, tbl, epoch)
 		if !ok {
-			db.mu.Unlock()
+			db.mu.RUnlock()
 			return 0, false, nil
 		}
 		fastIntUpdateCache.store(entry)
@@ -160,31 +160,38 @@ func (p *Prepared) ExecDirectPGv3Int64(
 
 	op, pkParamIdx, operand, ok := matchFastIntUpdateOperands(upd, assign, entry, params, paramCount)
 	if !ok {
-		db.mu.Unlock()
+		db.mu.RUnlock()
 		return 0, false, nil
 	}
 
-	var keyBuf [64]byte
-	pkKey := orderedkey.AppendInt64Ascending(keyBuf[:0], params[pkParamIdx])
+	pkKey := orderedkey.AppendInt64Ascending(c.insertKeyRaw[:0], params[pkParamIdx])
+	c.insertKeyRaw = pkKey
 	if len(pkKey) == 0 {
-		db.mu.Unlock()
+		db.mu.RUnlock()
 		return 0, false, nil
 	}
 	h, updated, derr := tbl.collection.UpdateJSONIntFieldDirect(pkKey, entry.fieldKey, op, operand)
 	if !h || derr != nil {
-		db.mu.Unlock()
+		db.mu.RUnlock()
 		return 0, false, derr
 	}
 	if updated {
-		if !tbl.conflicts.recordWriteIfNoActive() {
-			keyCopy := [1]string{string(pkKey)}
-			tbl.conflicts.recordKeys(keyCopy[:])
+		if tbl.conflicts.recordWriteNoActiveAtomic() {
+			db.mu.RUnlock()
+			return 1, true, nil
 		}
-	}
-	db.mu.Unlock()
-	if updated {
+		db.mu.RUnlock()
+		db.mu.Lock()
+		if !db.closed && db.tables[tableName] == tbl {
+			if !tbl.conflicts.recordWriteIfNoActive() {
+				keyCopy := [1]string{string(pkKey)}
+				tbl.conflicts.recordKeys(keyCopy[:])
+			}
+		}
+		db.mu.Unlock()
 		return 1, true, nil
 	}
+	db.mu.RUnlock()
 	return 0, true, nil
 }
 

@@ -2163,6 +2163,11 @@ func (d *database) settleTxnReattachLocked() error {
 // only after a table file was already committed. This ordering prevents a
 // durable catalog from claiming a data file that was never published, while
 // ensuring later acknowledged writes cannot depend on an unrecorded file.
+func (d *database) hasPendingCatalogWorkLocked() bool {
+	return d.catalogWritePending || d.catalogFencePending ||
+		d.tableDirFencePending || len(d.txnReattach) != 0 || len(d.retired) != 0
+}
+
 func (d *database) settleCatalogLocked() error {
 	if err := d.retryNamespaceFencesLocked(); err != nil {
 		return err

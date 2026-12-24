@@ -309,6 +309,9 @@ func (c *Table) Close() error {
 			request.signal()
 		}
 	}
+	for _, request := range c.fieldDeltaGroup.stop() {
+		request.signal()
+	}
 	c.mutationWait.Wait()
 	if c.primaryConcurrentContexts != nil {
 		c.primaryConcurrentContexts.waitDrained()

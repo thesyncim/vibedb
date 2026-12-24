@@ -1269,31 +1269,65 @@ func (c *conn) tryExecSimpleInsertLiteral(ctx context.Context, src string) (sqld
 	if d == nil {
 		return nil, false, nil
 	}
-	if err := lockContext(ctx, &d.mu); err != nil {
+	if err := rlockContext(ctx, &d.mu); err != nil {
 		return nil, true, err
 	}
-	locked := true
+	rlocked := true
+	locked := false
 	defer func() {
-		if locked {
+		if rlocked {
+			d.mu.RUnlock()
+		} else if locked {
 			d.mu.Unlock()
 		}
 	}()
 	if d.closed {
 		return nil, false, nil
 	}
-	if err := d.settleCatalogLocked(); err != nil {
-		return nil, true, err
+	if d.hasPendingCatalogWorkLocked() {
+		d.mu.RUnlock()
+		rlocked = false
+		if err := lockContext(ctx, &d.mu); err != nil {
+			return nil, true, err
+		}
+		locked = true
+		if d.closed {
+			return nil, false, nil
+		}
+		if err := d.settleCatalogLocked(); err != nil {
+			return nil, true, err
+		}
 	}
 	t := d.tables[spec.table]
 	if t == nil || t.meta == nil {
 		return nil, false, nil
 	}
-	if d.rbac.Load() != nil ||
+	if c.activeRole != "" ||
 		t.collection == nil ||
 		!t.meta.tableCaps().Has(TableCapSimpleInsertEligible) ||
 		d.stageHasDerivedIndexesLocked(spec.table) ||
 		t.meta.Schema == nil ||
 		spec.nCols != len(t.meta.Schema.Fields) {
+		if rlocked {
+			d.mu.RUnlock()
+			rlocked = false
+			if err := lockContext(ctx, &d.mu); err != nil {
+				return nil, true, err
+			}
+			locked = true
+			if d.closed {
+				return nil, false, nil
+			}
+			if d.hasPendingCatalogWorkLocked() {
+				if err := d.settleCatalogLocked(); err != nil {
+					return nil, true, err
+				}
+			}
+			t = d.tables[spec.table]
+			if t == nil || t.meta == nil {
+				return nil, false, nil
+			}
+		}
 		if res, handled, derr := c.tryExecSimpleInsertWithGenLocked(ctx, d, t, &spec); handled {
 			return res, true, derr
 		}
@@ -1387,15 +1421,26 @@ func (c *conn) tryExecSimpleInsertLiteral(ctx context.Context, src string) (sqld
 		return nil, false, nil
 	}
 	c.insertKeyRaw = key
-	found, err := t.collection.ContainsKey(key)
+	created, err := t.collection.PutIfAbsent(key, buf)
 	if err != nil {
-		return nil, true, err
+		return nil, true, mapDurableUniqueConstraintError(err)
 	}
-	if found {
+	if !created {
 		return nil, true, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
 	}
-	if _, err := t.collection.Put(key, buf); err != nil {
-		return nil, true, mapDurableUniqueConstraintError(err)
+	if !t.conflicts.recordWriteNoActiveAtomic() {
+		if rlocked {
+			d.mu.RUnlock()
+			rlocked = false
+			d.mu.Lock()
+			locked = true
+		}
+		if !d.closed && d.tables[spec.table] == t {
+			if !t.conflicts.recordWriteIfNoActive() {
+				keyCopy := [1]string{string(key)}
+				t.conflicts.recordKeys(keyCopy[:])
+			}
+		}
 	}
 	return affectedResult(1), true, nil
 }

@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	sqldriver "database/sql/driver"
 	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/tableaccess"
@@ -725,7 +726,32 @@ func (a *fileAccess) Commit(ctx context.Context) error {
 		}
 	} else {
 		before := t.collection.Generation()
-		err = a.put()
+		if a.canReleaseDBLockForPut() {
+			// Release the exclusive database lock down to RLock across the
+			// durable Put/fsync so concurrent writers enter store/durable's
+			// leader-follower group committer together instead of serializing
+			// one fsync at a time. DDL/Close/DROP still wait on d.mu.Lock().
+			d.mu.Unlock()
+			d.mu.RLock()
+			err = func() error {
+				defer func() {
+					d.mu.RUnlock()
+					d.mu.Lock()
+				}()
+				if d.closed || d.tables[a.name] != t {
+					return sqldriver.ErrBadConn
+				}
+				return a.put()
+			}()
+			if d.closed || d.tables[a.name] != t {
+				if err != nil {
+					return err
+				}
+				return sqldriver.ErrBadConn
+			}
+		} else {
+			err = a.put()
+		}
 		if !collectionMutationPublished(t.collection, before, err) {
 			return err
 		}
@@ -734,6 +760,21 @@ func (a *fileAccess) Commit(ctx context.Context) error {
 	d.hnswOnPutSeedsLocked(a.name, t, a.rows)
 	d.sidecarsOnPutSeedsMaybeSkipPGFTSLocked(a.name, t, a.rows, a.pgftsUnchanged)
 	return err
+}
+
+func (a *fileAccess) canReleaseDBLockForPut() bool {
+	if a == nil || a.c == nil || a.c.db == nil || a.table == nil {
+		return false
+	}
+	t := a.table
+	if a.c.tx != nil || a.c.inExplicitTransaction() || t.isColumnar() ||
+		t.collection == nil || len(a.rows) != 1 || a.keys != nil || a.moved {
+		return false
+	}
+	if a.c.db.stageHasDerivedIndexesLocked(a.name) {
+		return false
+	}
+	return len(t.meta.Indexes) == 0 && len(t.meta.ForeignKeys) == 0 && len(t.meta.Triggers) == 0
 }
 
 // storeRowsLocked writes rows as one atomic batch and tells everything that
