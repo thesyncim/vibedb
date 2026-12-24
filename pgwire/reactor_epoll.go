@@ -35,18 +35,45 @@ func newReactorPoller() (*reactorPoller, error) {
 }
 
 func (p *reactorPoller) arm(fd int, events uint32) {
-	ev := unix.EpollEvent{Events: events | unix.EPOLLONESHOT, Fd: int32(fd)}
+	ev := unix.EpollEvent{Events: events, Fd: int32(fd)}
 	if err := unix.EpollCtl(p.epfd, unix.EPOLL_CTL_MOD, fd, &ev); err == unix.ENOENT {
 		_ = unix.EpollCtl(p.epfd, unix.EPOLL_CTL_ADD, fd, &ev)
 	}
 }
 
 func (p *reactorPoller) queueRead(fd int) {
-	p.arm(fd, unix.EPOLLIN)
+	ev := unix.EpollEvent{Events: unix.EPOLLIN, Fd: int32(fd)}
+	if err := unix.EpollCtl(p.epfd, unix.EPOLL_CTL_ADD, fd, &ev); err == unix.EEXIST {
+		_ = unix.EpollCtl(p.epfd, unix.EPOLL_CTL_MOD, fd, &ev)
+	}
 }
 
 func (p *reactorPoller) queueWrite(fd int) {
+	ev := unix.EpollEvent{Events: unix.EPOLLOUT, Fd: int32(fd)}
+	if err := unix.EpollCtl(p.epfd, unix.EPOLL_CTL_ADD, fd, &ev); err == unix.EEXIST {
+		_ = unix.EpollCtl(p.epfd, unix.EPOLL_CTL_MOD, fd, &ev)
+	}
+}
+
+func (p *reactorPoller) transitionToWrite(fd int, prev reactorArmState) {
+	if prev == reactorArmWrite {
+		return
+	}
 	p.arm(fd, unix.EPOLLOUT)
+}
+
+func (p *reactorPoller) transitionToRead(fd int, prev reactorArmState) {
+	if prev == reactorArmRead {
+		return
+	}
+	p.arm(fd, unix.EPOLLIN)
+}
+
+func (p *reactorPoller) deleteSync(fd int, armed reactorArmState) {
+	if armed == reactorArmNone {
+		return
+	}
+	_ = unix.EpollCtl(p.epfd, unix.EPOLL_CTL_DEL, fd, nil)
 }
 
 func (p *reactorPoller) wake() {

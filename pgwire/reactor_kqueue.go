@@ -38,11 +38,13 @@ func newReactorPoller() (*reactorPoller, error) {
 	return p, nil
 }
 
+var reactorZeroTimespec unix.Timespec
+
 func (p *reactorPoller) queueRead(fd int) {
 	p.changes = append(p.changes, unix.Kevent_t{
 		Ident:  uint64(fd),
 		Filter: unix.EVFILT_READ,
-		Flags:  unix.EV_ADD | unix.EV_ENABLE | unix.EV_ONESHOT,
+		Flags:  unix.EV_ADD | unix.EV_ENABLE,
 	})
 }
 
@@ -50,8 +52,100 @@ func (p *reactorPoller) queueWrite(fd int) {
 	p.changes = append(p.changes, unix.Kevent_t{
 		Ident:  uint64(fd),
 		Filter: unix.EVFILT_WRITE,
-		Flags:  unix.EV_ADD | unix.EV_ENABLE | unix.EV_ONESHOT,
+		Flags:  unix.EV_ADD | unix.EV_ENABLE,
 	})
+}
+
+func (p *reactorPoller) queueDeleteRead(fd int) {
+	p.changes = append(p.changes, unix.Kevent_t{
+		Ident:  uint64(fd),
+		Filter: unix.EVFILT_READ,
+		Flags:  unix.EV_DELETE,
+	})
+}
+
+func (p *reactorPoller) queueDeleteWrite(fd int) {
+	p.changes = append(p.changes, unix.Kevent_t{
+		Ident:  uint64(fd),
+		Filter: unix.EVFILT_WRITE,
+		Flags:  unix.EV_DELETE,
+	})
+}
+
+func (p *reactorPoller) transitionToWrite(fd int, prev reactorArmState) {
+	if prev == reactorArmWrite {
+		return
+	}
+	if prev == reactorArmRead {
+		p.queueDeleteRead(fd)
+	}
+	p.queueWrite(fd)
+}
+
+func (p *reactorPoller) transitionToRead(fd int, prev reactorArmState) {
+	if prev == reactorArmRead {
+		return
+	}
+	if prev == reactorArmWrite {
+		p.queueDeleteWrite(fd)
+	}
+	p.queueRead(fd)
+}
+
+func (p *reactorPoller) dropPending(fd int) bool {
+	if len(p.changes) == 0 {
+		return false
+	}
+	target := uint64(fd)
+	w := 0
+	dropped := false
+	for _, ev := range p.changes {
+		if ev.Ident == target {
+			dropped = true
+			continue
+		}
+		p.changes[w] = ev
+		w++
+	}
+	if dropped {
+		p.changes = p.changes[:w]
+	}
+	return dropped
+}
+
+func (p *reactorPoller) deleteSync(fd int, armed reactorArmState) {
+	if p.dropPending(fd) {
+		// An unflushed transition was dropped, so remove whichever filter may
+		// currently be registered in kqueue (ENOENT is benign).
+		d1 := [1]unix.Kevent_t{{
+			Ident:  uint64(fd),
+			Filter: unix.EVFILT_READ,
+			Flags:  unix.EV_DELETE,
+		}}
+		_, _ = unix.Kevent(p.kq, d1[:], nil, nil)
+		d2 := [1]unix.Kevent_t{{
+			Ident:  uint64(fd),
+			Filter: unix.EVFILT_WRITE,
+			Flags:  unix.EV_DELETE,
+		}}
+		_, _ = unix.Kevent(p.kq, d2[:], nil, nil)
+		return
+	}
+	var filter int16
+	switch armed {
+	case reactorArmRead:
+		filter = unix.EVFILT_READ
+	case reactorArmWrite:
+		filter = unix.EVFILT_WRITE
+	default:
+		return
+	}
+	del := [1]unix.Kevent_t{{
+		Ident:  uint64(fd),
+		Filter: filter,
+		Flags:  unix.EV_DELETE,
+	}}
+	_, _ = unix.Kevent(p.kq, del[:], nil, nil)
 }
 
 func (p *reactorPoller) wake() {
@@ -65,12 +159,20 @@ func (p *reactorPoller) wake() {
 
 func (p *reactorPoller) wait(timeoutMS int) (int, error) {
 	var ts *unix.Timespec
-	if timeoutMS >= 0 {
+	if timeoutMS == 0 {
+		ts = &reactorZeroTimespec
+	} else if timeoutMS > 0 {
 		t := unix.NsecToTimespec(int64(timeoutMS) * 1e6)
 		ts = &t
 	}
-	n, err := unix.Kevent(p.kq, p.changes, p.events[:], ts)
-	p.changes = p.changes[:0]
+	var changes []unix.Kevent_t
+	if len(p.changes) > 0 {
+		changes = p.changes
+	}
+	n, err := unix.Kevent(p.kq, changes, p.events[:], ts)
+	if len(p.changes) > 0 {
+		p.changes = p.changes[:0]
+	}
 	if err != nil {
 		if err == unix.EINTR {
 			return 0, nil
