@@ -1785,8 +1785,10 @@ func foldStripePlanFor(
 }
 
 const (
-	primaryExactFoldPoolMaxEntries = 4096
-	primaryExactFoldPoolMaxArena   = 256 << 10
+	primaryExactFoldPoolMaxPostings = 65536   // ~6.5 MiB worst-case (104 B/posting)
+	primaryExactFoldPoolMaxTerms    = 16384   // ~896 KiB worst-case (56 B/term)
+	primaryExactFoldPoolMaxOffsets  = 16384   // ~128 KiB worst-case (8 B/offset)
+	primaryExactFoldPoolMaxArena    = 4 << 20 // 4 MiB worst-case
 )
 
 type primaryExactFoldScratch struct {
@@ -1796,10 +1798,13 @@ type primaryExactFoldScratch struct {
 	keyOffsets []int
 }
 
-var primaryExactFoldScratchPool sync.Pool
+// primaryExactFoldScratchSlot retains one reusable scratch slab across GC
+// cycles so low GOGC (e.g. GOGC=25) does not wipe a sync.Pool between
+// consecutive leaf splits and trigger multi-MB mallocgcLarge/madvise churn.
+var primaryExactFoldScratchSlot atomic.Pointer[primaryExactFoldScratch]
 
 func getPrimaryExactFoldScratch() *primaryExactFoldScratch {
-	if p, ok := primaryExactFoldScratchPool.Get().(*primaryExactFoldScratch); ok {
+	if p := primaryExactFoldScratchSlot.Swap(nil); p != nil {
 		return p
 	}
 	return &primaryExactFoldScratch{}
@@ -1809,24 +1814,39 @@ func putPrimaryExactFoldScratch(sc *primaryExactFoldScratch) {
 	if sc == nil {
 		return
 	}
-	if cap(sc.terms) > primaryExactFoldPoolMaxEntries ||
-		cap(sc.postings) > primaryExactFoldPoolMaxEntries ||
-		cap(sc.keyArena) > primaryExactFoldPoolMaxArena ||
-		cap(sc.keyOffsets) > primaryExactFoldPoolMaxEntries {
-		// Drop oversized fold scratch so GC reclaims peak fold buffers.
+	// Drop only individual oversized slices so GC reclaims peak buffers
+	// without forcing every subsequent fold to reallocate all four slabs.
+	if cap(sc.terms) > primaryExactFoldPoolMaxTerms {
+		sc.terms = nil
+	} else {
+		if len(sc.terms) > 0 {
+			clear(sc.terms)
+		}
+		sc.terms = sc.terms[:0]
+	}
+	// Every posting written by foldRebuildRange/foldPatchGiantTerm sets
+	// Component=nil and Live=&primaryExactChunk0LiveSentinel (a package-level
+	// sentinel), and TermPosting holds only value fields, so resetting len to 0
+	// retains no heap objects and skips multi-MB memclr calls per leaf split.
+	if cap(sc.postings) > primaryExactFoldPoolMaxPostings {
+		sc.postings = nil
+	} else {
+		sc.postings = sc.postings[:0]
+	}
+	if cap(sc.keyArena) > primaryExactFoldPoolMaxArena {
+		sc.keyArena = nil
+	} else {
+		sc.keyArena = sc.keyArena[:0]
+	}
+	if cap(sc.keyOffsets) > primaryExactFoldPoolMaxOffsets {
+		sc.keyOffsets = nil
+	} else {
+		sc.keyOffsets = sc.keyOffsets[:0]
+	}
+	if sc.terms == nil && sc.postings == nil && sc.keyArena == nil && sc.keyOffsets == nil {
 		return
 	}
-	if len(sc.terms) > 0 {
-		clear(sc.terms)
-	}
-	sc.terms = sc.terms[:0]
-	if len(sc.postings) > 0 {
-		clear(sc.postings)
-	}
-	sc.postings = sc.postings[:0]
-	sc.keyArena = sc.keyArena[:0]
-	sc.keyOffsets = sc.keyOffsets[:0]
-	primaryExactFoldScratchPool.Put(sc)
+	primaryExactFoldScratchSlot.CompareAndSwap(nil, sc)
 }
 
 func growFoldCap(cur, need int) int {
@@ -2060,8 +2080,24 @@ func (c *Table) foldRebuildRange(
 	keyArena := sc.keyArena[:0]
 	keyOffsets := sc.keyOffsets[:0]
 
-	emit := func(tileID uint32, maskBits uint64) error {
-		if _, ok := fresh.live.lookupWord(tileID); !ok {
+	if fresh.live == nil || len(fresh.live.slots) == 0 {
+		return nil, storeio.ErrPrimaryExactIndexCorrupt
+	}
+	liveSlots := fresh.live.slots
+	liveMask := uint32(len(liveSlots) - 1)
+	appendLivePosting := func(tileID uint32, maskBits uint64) error {
+		found := false
+		for at := primaryExactTileSlotHash(tileID) & liveMask; ; at = (at + 1) & liveMask {
+			slot := &liveSlots[at]
+			if !slot.occupied {
+				break
+			}
+			if slot.tileID == tileID {
+				found = true
+				break
+			}
+		}
+		if !found {
 			return storeio.ErrPrimaryExactIndexCorrupt
 		}
 		postings = append(postings, storeio.IndexTermLeafPosting{
@@ -2074,6 +2110,7 @@ func (c *Table) foldRebuildRange(
 		})
 		return nil
 	}
+	emit := appendLivePosting
 
 	// Base stream across the run's leaves; pieces of one term appear as
 	// consecutive equal keys and merge into one posting run.
