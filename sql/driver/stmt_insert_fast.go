@@ -63,6 +63,7 @@ type simpleInsertCache struct {
 	directPlan simpleInsertDirectPlan
 	tsvScratch pgfts.TSVector
 	tsvFmtBuf  []byte
+	typedCols  [simpleInsertMaxCols]durable.ExactTypedColumn
 }
 
 func (sc *simpleInsertCache) lookup(spec *simpleInsertSpec, meta *tableMeta, epoch *catalogLayoutEpoch) *stmt {
@@ -135,6 +136,7 @@ func (sc *simpleInsertCache) release() {
 	sc.next = 0
 	sc.directPlan = simpleInsertDirectPlan{}
 	sc.tsvFmtBuf = nil
+	clear(sc.typedCols[:])
 }
 
 func (d *database) stageHasNonPGFTSDerivedIndexesLocked(name string) bool {
@@ -421,7 +423,32 @@ func (c *conn) tryExecSimpleInsertWithGenLocked(ctx context.Context, d *database
 		return nil, true, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
 	}
 	before := t.collection.Generation()
-	_, putErr := t.collection.Put(key, buf)
+	nTyped := spec.nCols
+	for si := range spec.nCols {
+		lit := &spec.values[si]
+		if lit.kind == simpleInsertLitInt {
+			c.simpleInserts.typedCols[si] = durable.ExactTypedColumn{
+				Name: spec.cols[si],
+				Kind: durable.ExactTypedInt64,
+				I64:  lit.i64,
+			}
+		} else {
+			c.simpleInserts.typedCols[si] = durable.ExactTypedColumn{
+				Name: spec.cols[si],
+				Kind: durable.ExactTypedText,
+				Text: lit.text,
+			}
+		}
+	}
+	if plan.hasGen && nTyped < simpleInsertMaxCols {
+		c.simpleInserts.typedCols[nTyped] = durable.ExactTypedColumn{
+			Name: plan.genColName,
+			Kind: durable.ExactTypedText,
+			Text: byteview.String(tsvFmt),
+		}
+		nTyped++
+	}
+	_, putErr := t.collection.PutWithTypedColumns(key, buf, c.simpleInserts.typedCols[:nTyped])
 	if !collectionMutationPublished(t.collection, before, putErr) {
 		return nil, true, mapDurableUniqueConstraintError(putErr)
 	}

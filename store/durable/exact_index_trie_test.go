@@ -2,7 +2,9 @@ package durable
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -374,4 +376,281 @@ func BenchmarkExactIndexPlanVsBaseline(b *testing.B) {
 			_ = plan.DeriveLeafTermsInto(docs, &sc, emitLeafNoOp)
 		}
 	})
+}
+
+func makeFlatCompositeSpecs(count int) [][]string {
+	all := [][]string{
+		{"/a"},
+		{"/a", "/b"},
+		{"/a", "/b", "/c"},
+		{"/grp"},
+		{"/grp", "/tag"},
+		{"/a", "/grp"},
+		{"/tag", "/c"},
+		{"/a", "/tag"},
+	}
+	return all[:count]
+}
+
+func TestExactIndexPlanTypedColumnsParityAndFailClosed(t *testing.T) {
+	// Nested plan must report IsFlatOnly()==false and fail closed cleanly.
+	nestedPlan, err := CompileExactIndexPlan(compileTestExactIndexes(t, makeExactTrieSpecs()))
+	if err != nil {
+		t.Fatalf("compile nested: %v", err)
+	}
+	if nestedPlan.IsFlatOnly() {
+		t.Fatal("expected nestedPlan.IsFlatOnly() == false")
+	}
+	var sc ExactTermScratch
+	if ok, err := nestedPlan.EncodeFromTypedColumnsInto(
+		[]ExactTypedColumn{{Name: "a", Kind: ExactTypedInt64, I64: 1}}, &sc, nil,
+	); ok || err != nil {
+		t.Fatalf("nested EncodeFromTypedColumnsInto = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	type typedCase struct {
+		name string
+		doc  string
+		cols []ExactTypedColumn
+	}
+	escStr := "a\"b\\c\n\t\r\b\f\x00café🚀"
+	escJSON, _ := json.Marshal(escStr)
+	cases := []typedCase{
+		{
+			name: "full_mixed_types",
+			doc:  fmt.Sprintf(`{"a":100,"b":"grp-1","c":true,"grp":42,"tag":%s}`, escJSON),
+			cols: []ExactTypedColumn{
+				{Name: "a", Kind: ExactTypedInt64, I64: 100},
+				{Name: "b", Kind: ExactTypedText, Text: "grp-1"},
+				{Name: "c", Kind: ExactTypedBool, Bool: true},
+				{Name: "grp", Kind: ExactTypedInt64, I64: 42},
+				{Name: "tag", Kind: ExactTypedText, Text: escStr},
+			},
+		},
+		{
+			name: "float_equiv_100",
+			doc:  `{"a":1.0e2,"b":"","c":false,"grp":-1.25e-5,"tag":"bytes-val"}`,
+			cols: []ExactTypedColumn{
+				{Name: "a", Kind: ExactTypedFloat64, F64: 100.0},
+				{Name: "b", Kind: ExactTypedText, Text: ""},
+				{Name: "c", Kind: ExactTypedBool, Bool: false},
+				{Name: "grp", Kind: ExactTypedFloat64, F64: -1.25e-5},
+				{Name: "tag", Kind: ExactTypedBytes, Bytes: []byte("bytes-val")},
+			},
+		},
+		{
+			name: "int64_extremes_and_zero",
+			doc:  fmt.Sprintf(`{"a":%d,"b":%d,"c":0,"grp":-0.0,"tag":null}`, int64(math.MinInt64), int64(math.MaxInt64)),
+			cols: []ExactTypedColumn{
+				{Name: "a", Kind: ExactTypedInt64, I64: math.MinInt64},
+				{Name: "b", Kind: ExactTypedInt64, I64: math.MaxInt64},
+				{Name: "c", Kind: ExactTypedInt64, I64: 0},
+				{Name: "grp", Kind: ExactTypedFloat64, F64: math.Copysign(0, -1)},
+				{Name: "tag", Kind: ExactTypedNull},
+			},
+		},
+		{
+			name: "missing_trailing_cols_and_unindexed",
+			doc:  `{"a":7,"noise":"ignored","tag":"only-tag"}`,
+			cols: []ExactTypedColumn{
+				{Name: "a", Kind: ExactTypedInt64, I64: 7},
+				{Name: "noise", Kind: ExactTypedText, Text: "ignored"},
+				{Name: "tag", Kind: ExactTypedText, Text: "only-tag"},
+			},
+		},
+		{
+			name: "duplicate_col_last_wins",
+			doc:  `{"a":1,"a":9,"b":"first","b":"second"}`,
+			cols: []ExactTypedColumn{
+				{Name: "a", Kind: ExactTypedInt64, I64: 1},
+				{Name: "a", Kind: ExactTypedInt64, I64: 9},
+				{Name: "b", Kind: ExactTypedText, Text: "first"},
+				{Name: "b", Kind: ExactTypedText, Text: "second"},
+			},
+		},
+		{
+			name: "null_and_pi",
+			doc:  `{"a":null,"b":3.141592653589793,"c":true,"grp":null}`,
+			cols: []ExactTypedColumn{
+				{Name: "a", Kind: ExactTypedNull},
+				{Name: "b", Kind: ExactTypedFloat64, F64: math.Pi},
+				{Name: "c", Kind: ExactTypedBool, Bool: true},
+				{Name: "grp", Kind: ExactTypedNull},
+			},
+		},
+	}
+
+	var refComps [store.MaxIndexColumns]storeio.IndexTermComponent
+	var refKey [storeio.IndexTermMaxKeyBytes]byte
+	for _, nIdx := range []int{1, 4, 8} {
+		indexes := compileTestExactIndexes(t, makeFlatCompositeSpecs(nIdx))
+		plan, err := CompileExactIndexPlan(indexes)
+		if err != nil {
+			t.Fatalf("compile %d: %v", nIdx, err)
+		}
+		if !plan.IsFlatOnly() {
+			t.Fatalf("expected flat plan for %d indexes", nIdx)
+		}
+		for _, tc := range cases {
+			typedTerms := make(map[int][]byte)
+			ok, err := plan.EncodeFromTypedColumnsInto(tc.cols, &sc, func(idxID int, term []byte) error {
+				typedTerms[idxID] = append([]byte(nil), term...)
+				return nil
+			})
+			if err != nil || !ok {
+				t.Fatalf("idx=%d case=%s EncodeFromTypedColumnsInto ok=%v err=%v", nIdx, tc.name, ok, err)
+			}
+			// Compare against both ExtractFieldsInto+EncodeIndexTermInto AND appendPrimaryExactDocumentTerm.
+			raw := []byte(tc.doc)
+			mask, err := plan.ExtractFieldsInto(raw, &sc.extractSc)
+			if err != nil {
+				t.Fatalf("idx=%d case=%s ExtractFieldsInto: %v", nIdx, tc.name, err)
+			}
+			sc.resetForPlan(plan, mask)
+			for idxID, exact := range indexes {
+				trieTerm, trieOK, err := plan.EncodeIndexTermInto(idxID, &sc.extractSc, &sc)
+				if err != nil {
+					t.Fatalf("idx=%d case=%s trie error: %v", nIdx, tc.name, err)
+				}
+				refTerm, refOK, refErr := appendPrimaryExactDocumentTerm(refKey[:0], refComps[:], exact, raw)
+				if refErr != nil {
+					t.Fatalf("idx=%d case=%s ref error: %v", nIdx, tc.name, refErr)
+				}
+				gotTerm, gotOK := typedTerms[idxID]
+				if gotOK != refOK || gotOK != trieOK || !bytes.Equal(gotTerm, refTerm) || !bytes.Equal(gotTerm, trieTerm) {
+					t.Fatalf("idx=%d case=%s index=%d mismatch:\n  typed=(%v,%x)\n  trie =(%v,%x)\n  ref  =(%v,%x)",
+						nIdx, tc.name, idxID, gotOK, gotTerm, trieOK, trieTerm, refOK, refTerm)
+				}
+			}
+
+			// Verify PlanMutationInto with pendingTypedActive matches JSON INSERT parity.
+			mutTyped := make(map[int][]byte)
+			mutJSON := make(map[int][]byte)
+			sc.pendingTyped = tc.cols
+			sc.pendingTypedActive = true
+			_, err = plan.PlanMutationInto(nil, raw, false, false, &sc, func(idxID int, term []byte, add bool) error {
+				if !add {
+					t.Fatalf("unexpected delete on insert")
+				}
+				mutTyped[idxID] = append([]byte(nil), term...)
+				return nil
+			})
+			sc.pendingTyped = nil
+			sc.pendingTypedActive = false
+			if err != nil {
+				t.Fatalf("idx=%d case=%s PlanMutationInto typed: %v", nIdx, tc.name, err)
+			}
+			_, err = plan.PlanMutationInto(nil, raw, false, false, &sc, func(idxID int, term []byte, add bool) error {
+				mutJSON[idxID] = append([]byte(nil), term...)
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("idx=%d case=%s PlanMutationInto json: %v", nIdx, tc.name, err)
+			}
+			if len(mutTyped) != len(mutJSON) {
+				t.Fatalf("idx=%d case=%s mut count mismatch: typed=%d json=%d", nIdx, tc.name, len(mutTyped), len(mutJSON))
+			}
+			for id, want := range mutJSON {
+				if !bytes.Equal(mutTyped[id], want) {
+					t.Fatalf("idx=%d case=%s id=%d mut mismatch: got=%x want=%x", nIdx, tc.name, id, mutTyped[id], want)
+				}
+			}
+		}
+
+		// Fail-closed cases on flat plan.
+		for _, bad := range [][]ExactTypedColumn{
+			{{Name: "a", Kind: ExactTypedFloat64, F64: math.NaN()}},
+			{{Name: "a", Kind: ExactTypedFloat64, F64: math.Inf(1)}},
+			{{Name: "a", Kind: ExactTypedFloat64, F64: math.Inf(-1)}},
+			{{Name: "a", Kind: ExactTypedText, Text: string([]byte{0xff, 0xfe})}},
+			{{Name: "a", Kind: ExactTypedBytes, Bytes: []byte{0xc3, 0x28}}},
+			{{Name: "a", Kind: ExactTypedKind(99)}},
+		} {
+			if ok, err := plan.EncodeFromTypedColumnsInto(bad, &sc, nil); ok || err != nil {
+				t.Fatalf("expected fail-closed (false, nil) for %+v, got (%v, %v)", bad, ok, err)
+			}
+		}
+	}
+}
+
+func TestExactIndexPlanTypedColumnsZeroAllocsWarm(t *testing.T) {
+	cols := []ExactTypedColumn{
+		{Name: "a", Kind: ExactTypedInt64, I64: 10042},
+		{Name: "b", Kind: ExactTypedText, Text: "group-alpha"},
+		{Name: "c", Kind: ExactTypedBool, Bool: true},
+		{Name: "grp", Kind: ExactTypedInt64, I64: 7},
+		{Name: "tag", Kind: ExactTypedText, Text: "distributed-consensus"},
+	}
+	var sc ExactTermScratch
+	var sink int
+	emit := func(_ int, term []byte) error {
+		sink += len(term)
+		return nil
+	}
+	for _, nIdx := range []int{1, 4, 8} {
+		plan, err := CompileExactIndexPlan(compileTestExactIndexes(t, makeFlatCompositeSpecs(nIdx)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := plan.EncodeFromTypedColumnsInto(cols, &sc, emit); !ok || err != nil {
+			t.Fatalf("warmup idx=%d ok=%v err=%v", nIdx, ok, err)
+		}
+		allocs := testing.AllocsPerRun(200, func() {
+			if ok, err := plan.EncodeFromTypedColumnsInto(cols, &sc, emit); !ok || err != nil {
+				t.Fatalf("run idx=%d ok=%v err=%v", nIdx, ok, err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("idx=%d EncodeFromTypedColumnsInto allocs = %.2f, want 0", nIdx, allocs)
+		}
+	}
+	_ = sink
+}
+
+func BenchmarkExactIndexPlanTypedVsJSON(b *testing.B) {
+	doc := []byte(`{"a":10042,"b":"group-alpha","c":true,"grp":7,"tag":"distributed-consensus","noise":"ignored-payload-123456"}`)
+	cols := []ExactTypedColumn{
+		{Name: "a", Kind: ExactTypedInt64, I64: 10042},
+		{Name: "b", Kind: ExactTypedText, Text: "group-alpha"},
+		{Name: "c", Kind: ExactTypedBool, Bool: true},
+		{Name: "grp", Kind: ExactTypedInt64, I64: 7},
+		{Name: "tag", Kind: ExactTypedText, Text: "distributed-consensus"},
+		{Name: "noise", Kind: ExactTypedText, Text: "ignored-payload-123456"},
+	}
+	var sink int
+	emit := func(_ int, term []byte) error {
+		sink += len(term)
+		return nil
+	}
+	emitMut := func(_ int, term []byte, _ bool) error {
+		sink += len(term)
+		return nil
+	}
+	for _, nIdx := range []int{1, 4, 8} {
+		indexes := compileTestExactIndexes(b, makeFlatCompositeSpecs(nIdx))
+		plan, err := CompileExactIndexPlan(indexes)
+		if err != nil {
+			b.Fatal(err)
+		}
+		var sc ExactTermScratch
+		b.Run(fmt.Sprintf("Indexes=%d/Mode=TypedDAG", nIdx), func(b *testing.B) {
+			_, _ = plan.EncodeFromTypedColumnsInto(cols, &sc, emit)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				_, _ = plan.EncodeFromTypedColumnsInto(cols, &sc, emit)
+			}
+			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "ops/s")
+		})
+		b.Run(fmt.Sprintf("Indexes=%d/Mode=JSONTrie", nIdx), func(b *testing.B) {
+			_, _ = plan.PlanMutationInto(nil, doc, false, false, &sc, emitMut)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				_, _ = plan.PlanMutationInto(nil, doc, false, false, &sc, emitMut)
+			}
+			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "ops/s")
+		})
+	}
+	_ = sink
 }
