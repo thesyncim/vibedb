@@ -3,10 +3,61 @@ package query
 import (
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/exprjit"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
 )
+
+const fileBP128JITCacheBytes = 2 << 20
+
+var (
+	fileBP128JITCacheOnce sync.Once
+	fileBP128JITCache     *exprjit.CodeCache
+)
+
+func getFileBP128JITCache() *exprjit.CodeCache {
+	fileBP128JITCacheOnce.Do(func() {
+		fileBP128JITCache = exprjit.NewCodeCache(fileBP128JITCacheBytes)
+	})
+	return fileBP128JITCache
+}
+
+// CompileFileBP128JIT compiles a verified BM25 Top-K program via the shared
+// bounded exprjit CodeCache. Callers receive a zero-alloc-warm CompiledProgram
+// (or a pure-Go fallback handle on non-JIT targets).
+func CompileFileBP128JIT(spec exprjit.BM25TopKSpec) (*exprjit.CompiledProgram, error) {
+	prog, err := exprjit.BuildTINBM25TopKProgram(spec)
+	if err != nil {
+		return nil, err
+	}
+	return getFileBP128JITCache().Compile(prog)
+}
+
+// FileBP128JITQuery binds a compiled BuildTINBM25TopKProgram and its borrowed
+// columnar inputs (docIDs, docLens, per-term TFs, posting bitsets) for exact
+// zero-alloc warm Top-K scoring over a FileBP128Bundle.
+type FileBP128JITQuery struct {
+	Program    *exprjit.CompiledProgram
+	Terms      []uint64 // FNV-1a hashes matching translateFileTINQLToPGFTS
+	DocIDs     []int64
+	DocLens    []float64
+	TFCols     [exprjit.MaxCols][]float64
+	Bitsets    [exprjit.MaxBitsets][]uint64
+	BitsetBits [exprjit.MaxBitsets]uint64
+}
+
+func (jq *FileBP128JITQuery) matchesTerms(terms []fileBP128Term) bool {
+	if jq == nil || jq.Program == nil || len(jq.Terms) == 0 || len(jq.Terms) != len(terms) {
+		return false
+	}
+	for i := range terms {
+		if jq.Terms[i] != terms[i].hash {
+			return false
+		}
+	}
+	return true
+}
 
 // FileBP128Bundle binds a generation-pinned durable.BP128TableIndex to a table
 // snapshot for wait-free live BM25 top-K dispatch in query.RunInto. Any
@@ -19,6 +70,7 @@ type FileBP128Bundle struct {
 	Router     *storeio.ResidentPrimaryRouter
 	Table      *durable.BP128TableIndex
 	BMW        *pgfts.BP128BMWIndex
+	JIT        *FileBP128JITQuery
 }
 
 func (b *FileBP128Bundle) matchesSnapshot(s *durable.Snapshot, fieldPath string) bool {
@@ -50,6 +102,8 @@ type fileBP128Scratch struct {
 	hits         []durable.BP128TableHit
 	docBuf       []byte
 	terms        []fileBP128Term
+	jitIdx       []int32
+	jitScore     []float64
 }
 
 // AttachFileBP128 registers (or replaces) a snapshot-pinned BP128TableIndex
@@ -305,11 +359,79 @@ func translateFileTINQLToPGFTS(dst *pgfts.TSQuery, raw string, termsOut *[]fileB
 	return true
 }
 
+func (b *FileBP128Bundle) searchJITTopKInto(
+	need int,
+	sc *fileBP128Scratch,
+) (hits []durable.BP128TableHit, ok bool, err error) {
+	jq := b.JIT
+	if jq == nil || jq.Program == nil || need <= 0 || len(jq.DocIDs) == 0 {
+		return nil, false, nil
+	}
+	if cap(sc.jitIdx) < need {
+		sc.jitIdx = make([]int32, need)
+		sc.jitScore = make([]float64, need)
+	} else {
+		sc.jitIdx = sc.jitIdx[:need]
+		sc.jitScore = sc.jitScore[:need]
+	}
+	in := exprjit.EvalInput{
+		RowCount:        len(jq.DocIDs),
+		TopK:            need,
+		OutTopKIdx:      sc.jitIdx,
+		OutTopKScore:    sc.jitScore,
+		Bitsets:         jq.Bitsets,
+		BitsetSlotsBits: jq.BitsetBits,
+	}
+	in.Cols[0] = jq.DocIDs
+	in.F64Cols[1] = jq.DocLens
+	for c := 2; c < exprjit.MaxCols; c++ {
+		in.F64Cols[c] = jq.TFCols[c]
+	}
+	var res exprjit.EvalResult
+	if evalErr := jq.Program.Eval(&in, &res); evalErr != nil {
+		return nil, false, evalErr
+	}
+	n := int(res.Count)
+	if cap(sc.hits) < n {
+		sc.hits = make([]durable.BP128TableHit, n)
+	} else {
+		sc.hits = sc.hits[:n]
+	}
+	for i := range n {
+		docID := uint32(sc.jitIdx[i])
+		k := b.Table.Key(docID)
+		if len(k) == 0 {
+			return nil, false, nil
+		}
+		sc.hits[i] = durable.BP128TableHit{
+			DocID: docID,
+			Key:   k,
+			Score: float32(sc.jitScore[i]),
+		}
+	}
+	// Sort top-K hits by Score DESC, DocID ASC (insertion sort; K is small).
+	for i := 1; i < n; i++ {
+		cur := sc.hits[i]
+		j := i - 1
+		for j >= 0 && (sc.hits[j].Score < cur.Score || (sc.hits[j].Score == cur.Score && sc.hits[j].DocID > cur.DocID)) {
+			sc.hits[j+1] = sc.hits[j]
+			j--
+		}
+		sc.hits[j+1] = cur
+	}
+	return sc.hits, true, nil
+}
+
 func (b *FileBP128Bundle) searchTopKInto(
 	q *pgfts.TSQuery,
 	need int,
 	sc *fileBP128Scratch,
 ) (hits []durable.BP128TableHit, usedBMW bool, ok bool, err error) {
+	if b.JIT != nil && b.JIT.matchesTerms(sc.terms) {
+		if jHits, jOK, jErr := b.searchJITTopKInto(need, sc); jErr == nil && jOK {
+			return jHits, false, true, nil
+		}
+	}
 	if b.BMW != nil {
 		raw, bmwOK, bmwErr := b.BMW.SearchTSQueryBMWInto(q, need, sc.bmwHits[:0], &sc.bmwScratch)
 		sc.bmwHits = raw
