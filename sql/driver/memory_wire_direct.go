@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"encoding/binary"
+	"math"
 
 	"github.com/thesyncim/vibedb/internal/exprjit"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -720,12 +721,40 @@ func (p *Prepared) writeMemoryDirectScan(
 	if hasLimit && limit < total {
 		total = limit
 	}
+	if anyFallible && flush != nil {
+		infallible := true
+		for i, s := range slots {
+			switch colOIDs[i] {
+			case pgDirectOIDInt2:
+				f := &d.fields[s]
+				if (s == d.primary && d.keys != nil) || f.text != nil || f.lo < math.MinInt16 || f.hi > math.MaxInt16 {
+					infallible = false
+				}
+			case pgDirectOIDInt4:
+				f := &d.fields[s]
+				if (s == d.primary && d.keys != nil) || f.text != nil || f.lo < math.MinInt32 || f.hi > math.MaxInt32 {
+					infallible = false
+				}
+			case pgDirectOIDJSON:
+				infallible = false
+			}
+			if !infallible {
+				break
+			}
+		}
+		if infallible {
+			anyFallible = false
+		} else if total > 0 && total*width*12 >= pgDirectFlushThreshold {
+			return dst[:baseLen], 0, false, nil
+		}
+	}
 
 	var keyBuf [maxPageKeyBytes]byte
 	first := tbl.rows.first
 	flushedAny := false
+	const memDirectFlushAt = pgDirectFlushThreshold >> 1
 	for outRow := range total {
-		if flush != nil && outRow > 0 && len(dst) >= pgDirectFlushThreshold {
+		if flush != nil && outRow > 0 && len(dst) >= memDirectFlushAt {
 			if anyFallible {
 				return dst[:baseLen], 0, false, nil
 			}

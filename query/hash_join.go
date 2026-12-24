@@ -969,7 +969,7 @@ func (h *hashJoin) close(s *Statement) error {
 	}
 	h.batches[0].Reset()
 	h.batches[1].Reset()
-	if h.file != nil || h.large || cap(h.arena) > hashJoinRetainBytes {
+	if h.file != nil || cap(h.arena) > hashJoinRetainBytes {
 		return err
 	}
 	h.arena, h.ends, h.key, h.pending = h.arena[:0], h.ends[:0], h.key[:0], h.pending[:0]
