@@ -107,6 +107,7 @@ type UnifiedDecoded struct {
 type UnifiedTableScratch struct {
 	treeFrame  TreeFrame
 	treeCols   []TreeColumn
+	treeEncode TreeEncodeScratch
 	treeDecode TreeDecodeScratch
 	xcrCols    []XCR1Column
 	xcrScratch XCR1Scratch
@@ -192,7 +193,7 @@ func EncodeUnifiedTableInto(dst []byte, cols []UnifiedColumn, sc *UnifiedTableSc
 				sc.treeCols[i] = TreeColumn{Kind: TreeBytes, Bytes: cols[i].Bytes}
 			}
 		}
-		ctrFrame, _, cErr := EncodeTreeInto(sc.ctrBuf[:0], sc.treeCols)
+		ctrFrame, _, cErr := EncodeTreeWithScratchInto(sc.ctrBuf[:0], sc.treeCols, &sc.treeEncode)
 		if cErr == nil {
 			sc.ctrBuf = ctrFrame
 			st.CTR1Bytes = len(ctrFrame)

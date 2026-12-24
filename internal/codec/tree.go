@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/bits"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -139,11 +140,77 @@ func (f *TreeFrame) ColCount() int { return len(f.cols) }
 // Strategy returns the MDL-selected strategy for column colIdx.
 func (f *TreeFrame) Strategy(colIdx int) TreeStrategy { return f.cols[colIdx].strategy }
 
+// TreeEncodeScratch holds caller-owned reusable buffers for 0 B/op, 0 allocs/op
+// warm CTR1 frame encoding. Not safe for concurrent use on the same instance.
+type TreeEncodeScratch struct {
+	rans  storeio.RANSScratch
+	shred ShredEncodeScratch
+
+	body         []byte
+	metas        []treeColMeta
+	statCols     []TreeColStats
+	prevStrCodes [][]uint32
+	prevStrCards []uint32
+	strCodesPool [][]uint32
+
+	bestBuf []byte
+	rawBuf  []byte
+	candBuf []byte
+	ransBuf []byte
+
+	deltas     []int64
+	res        []int64
+	ratioPay   []byte
+	forRaw     []byte
+	forDeltas  []uint64
+	forBuf     []byte
+	forComp    []byte
+	forOut     [9]byte
+	intDict    openInt64Map
+	intDictArr []int64
+	intCodes   []uint16
+	intHdr     []byte
+	intCodeB   []byte
+	intComp    []byte
+
+	fltBits   []int64
+	fltScaled []int64
+	fltPay    []byte
+	alpBuf    []byte
+
+	bytesDictIdx bytemap.Table[uint32]
+	bytesDict    [][]byte
+	bytesDictRaw []byte
+	bytesDictCmp []byte
+	bytesCodeB   []byte
+	bytesCodeCmp []byte
+	bytesOut     []byte
+	hexBuf       []byte
+	shredBuf     []byte
+	shredComp    []byte
+	oct          [4][]int64
+	dotOut       []byte
+	dotEnc       []byte
+	condDictBuf  [][]byte
+	condSeen     []bool
+	condPack     []byte
+	condComp     []byte
+	condModelBuf []byte
+	condColBuf   []byte
+}
+
 // EncodeTreeInto encodes cols into a CRC32C-protected CTR1 frame appended to
 // dst[:0]. Every column independently runs an MDL race over raw, VRA1, FOR,
 // Delta, Dict, HexPack (HXP1), Grammar Shredding (GSH1+VRA1), Cond (CNCD+VRA1),
 // ScaledInt, and lossless inter-column predictors (Diff, Ratio, Sum).
 func EncodeTreeInto(dst []byte, cols []TreeColumn) ([]byte, TreeStats, error) {
+	return EncodeTreeWithScratchInto(dst, cols, nil)
+}
+
+// EncodeTreeWithScratchInto encodes cols into a CRC32C-protected CTR1 frame
+// appended to dst[:0] while reusing caller-owned scratch buffers to eliminate
+// warm heap allocations.
+func EncodeTreeWithScratchInto(dst []byte, cols []TreeColumn, sc *TreeEncodeScratch) ([]byte, TreeStats, error) {
 	nCols := len(cols)
 	if nCols == 0 {
 		out := growBytes(dst, ctrHdrLen+ctrCRCLen)
@@ -156,19 +223,42 @@ func EncodeTreeInto(dst []byte, cols []TreeColumn) ([]byte, TreeStats, error) {
 			return dst[:0], TreeStats{}, ErrTreeCorrupt
 		}
 	}
+	if sc == nil {
+		sc = &TreeEncodeScratch{}
+	}
+	if cap(sc.metas) < nCols {
+		sc.metas = make([]treeColMeta, nCols)
+	} else {
+		sc.metas = sc.metas[:nCols]
+	}
+	if cap(sc.statCols) < nCols {
+		sc.statCols = make([]TreeColStats, nCols)
+	} else {
+		sc.statCols = sc.statCols[:nCols]
+	}
+	if cap(sc.prevStrCodes) < nCols {
+		sc.prevStrCodes = make([][]uint32, nCols)
+		sc.prevStrCards = make([]uint32, nCols)
+	} else {
+		sc.prevStrCodes = sc.prevStrCodes[:nCols]
+		sc.prevStrCards = sc.prevStrCards[:nCols]
+		clear(sc.prevStrCodes)
+		clear(sc.prevStrCards)
+	}
+	if cap(sc.strCodesPool) < nCols {
+		grown := make([][]uint32, nCols)
+		copy(grown, sc.strCodesPool)
+		sc.strCodesPool = grown
+	} else {
+		sc.strCodesPool = sc.strCodesPool[:nCols]
+	}
 
-	var sc storeio.RANSScratch
-	var body []byte
-	metas := make([]treeColMeta, nCols)
-	stats := TreeStats{RowCount: nRows, Cols: make([]TreeColStats, nCols)}
-
-	// Keep dictionary codes of previously encoded string columns for Cond edges.
-	prevStrCodes := make([][]uint32, nCols)
-	prevStrCards := make([]uint32, nCols)
+	metas := sc.metas
+	stats := TreeStats{RowCount: nRows, Cols: sc.statCols}
 
 	// Reserve metadata table (12 bytes per column).
 	metaLen := nCols * 12
-	body = growBytes(body, metaLen)
+	body := growBytes(sc.body, metaLen)
 
 	for ci, col := range cols {
 		var strat TreeStrategy
@@ -179,20 +269,21 @@ func EncodeTreeInto(dst []byte, cols []TreeColumn) ([]byte, TreeStats, error) {
 		switch col.Kind {
 		case TreeInt64:
 			rawBytes = nRows * 8
-			strat, p0, p1, payload = encodeBestInt64(col.Ints, cols[:ci], &sc)
+			strat, p0, p1, payload = encodeBestInt64(col.Ints, cols[:ci], sc)
 		case TreeFloat64:
 			rawBytes = nRows * 8
-			strat, payload = encodeBestFloat64(col.Floats, &sc)
+			strat, payload = encodeBestFloat64(col.Floats, sc)
 		case TreeBytes:
 			for _, s := range col.Bytes {
 				rawBytes += len(s)
 			}
 			var codes []uint32
 			var card uint32
-			strat, p0, payload, codes, card = encodeBestBytes(col.Bytes, prevStrCodes[:ci], prevStrCards[:ci], &sc)
-			prevStrCodes[ci] = codes
-			prevStrCards[ci] = card
+			strat, p0, payload, codes, card = encodeBestBytes(col.Bytes, ci, sc.prevStrCodes[:ci], sc.prevStrCards[:ci], sc)
+			sc.prevStrCodes[ci] = codes
+			sc.prevStrCards[ci] = card
 		default:
+			sc.body = body
 			return dst[:0], TreeStats{}, ErrTreeCorrupt
 		}
 		metas[ci] = treeColMeta{
@@ -207,6 +298,7 @@ func EncodeTreeInto(dst []byte, cols []TreeColumn) ([]byte, TreeStats, error) {
 		stats.RawBytes += rawBytes
 		stats.Cols[ci] = TreeColStats{Index: ci, Kind: col.Kind, Strategy: strat, RawBytes: rawBytes, EncBytes: len(payload)}
 	}
+	sc.body = body
 
 	for ci, m := range metas {
 		p := ci * 12
@@ -248,22 +340,27 @@ func writeTreeHdr(out []byte, rows, cols, bodyLen uint32) {
 
 // --- Int64 MDL Tree ---------------------------------------------------------
 
-func encodeBestInt64(vals []int64, prev []TreeColumn, sc *storeio.RANSScratch) (TreeStrategy, uint16, uint16, []byte) {
+func encodeBestInt64(vals []int64, prev []TreeColumn, sc *TreeEncodeScratch) (TreeStrategy, uint16, uint16, []byte) {
 	n := len(vals)
 	bestStrat := StratRaw
 	var bestP0, bestP1 uint16
-	best := make([]byte, n*8)
+	raw := growBytes(sc.rawBuf, n*8)
 	for i, v := range vals {
-		binary.LittleEndian.PutUint64(best[i*8:], uint64(v))
+		binary.LittleEndian.PutUint64(raw[i*8:], uint64(v))
 	}
+	sc.rawBuf = raw
+	best := growBytes(sc.bestBuf, len(raw))
+	copy(best, raw)
 	consider := func(st TreeStrategy, p0, p1 uint16, cand []byte) {
 		if len(cand) > 0 && len(cand) < len(best) {
-			bestStrat, bestP0, bestP1, best = st, p0, p1, cand
+			bestStrat, bestP0, bestP1 = st, p0, p1
+			best = append(best[:0], cand...)
 		}
 	}
 
 	// 1. Direct VRA1 over raw bytes.
-	if c, _, err := storeio.EncodeRANSInto(nil, best, sc); err == nil {
+	if c, _, err := storeio.EncodeRANSInto(sc.ransBuf[:0], raw, &sc.rans); err == nil {
+		sc.ransBuf = c
 		consider(StratRANS, 0, 0, c)
 	}
 	// 2. FOR + FOR+VRA1.
@@ -271,11 +368,12 @@ func encodeBestInt64(vals []int64, prev []TreeColumn, sc *storeio.RANSScratch) (
 	consider(StratFORRANS, 0, 0, encodeFORBytes(vals, true, sc))
 	// 3. Delta + FOR + VRA1.
 	if n > 1 {
-		deltas := make([]int64, n)
+		deltas := growInt64(sc.deltas, n)
 		deltas[0] = vals[0]
 		for i := 1; i < n; i++ {
 			deltas[i] = vals[i] - vals[i-1]
 		}
+		sc.deltas = deltas
 		consider(StratDeltaFORRANS, 0, 0, encodeFORBytes(deltas, true, sc))
 	}
 	// 4. Dictionary + VRA1 (low NDV).
@@ -283,7 +381,8 @@ func encodeBestInt64(vals []int64, prev []TreeColumn, sc *storeio.RANSScratch) (
 		consider(StratDictRANS, 0, 0, dictCand)
 	}
 	// 5. Lossless inter-column predictors against earlier int64 columns.
-	res := make([]int64, n)
+	res := growInt64(sc.res, n)
+	sc.res = res
 	for pi := len(prev) - 1; pi >= 0; pi-- {
 		if prev[pi].Kind != TreeInt64 {
 			continue
@@ -305,7 +404,10 @@ func encodeBestInt64(vals []int64, prev []TreeColumn, sc *storeio.RANSScratch) (
 			binary.LittleEndian.PutUint64(hdr[0:8], uint64(num))
 			binary.LittleEndian.PutUint64(hdr[8:16], uint64(den))
 			binary.LittleEndian.PutUint64(hdr[16:24], uint64(rnd))
-			pay := append(hdr[:], encodeFORBytes(res, true, sc)...)
+			enc := encodeFORBytes(res, true, sc)
+			pay := append(sc.ratioPay[:0], hdr[:]...)
+			pay = append(pay, enc...)
+			sc.ratioPay = pay
 			consider(StratRatioPred, uint16(pi), 0, pay)
 		}
 	}
@@ -341,6 +443,7 @@ func encodeBestInt64(vals []int64, prev []TreeColumn, sc *storeio.RANSScratch) (
 			}
 		}
 	}
+	sc.bestBuf = best
 	return bestStrat, bestP0, bestP1, best
 }
 
@@ -385,9 +488,9 @@ func detectExactRatio(y, x []int64) (num, den, rnd int64, ok bool) {
 	if sx == 0 {
 		return 0, 0, 0, false
 	}
-	for _, d := range []int64{100, 1000} {
+	for _, d := range [2]int64{100, 1000} {
 		n := (sy*d + sx/2) / sx
-		for _, r := range []int64{d / 2, 0} {
+		for _, r := range [2]int64{d / 2, 0} {
 			matches := 0
 			for i := range lim {
 				if y[i] == (x[i]*n+r)/d {
@@ -404,10 +507,11 @@ func detectExactRatio(y, x []int64) (num, den, rnd int64, ok bool) {
 
 // encodeFORBytes encodes vals as minVal(8B) + widthBytes(1B) + fixed-width
 // delta bytes (optionally wrapped in VRA1). widthBytes == 0 stores constant in 9B.
-func encodeFORBytes(vals []int64, useRANS bool, sc *storeio.RANSScratch) []byte {
+func encodeFORBytes(vals []int64, useRANS bool, sc *TreeEncodeScratch) []byte {
 	n := len(vals)
-	var out [9]byte
+	out := &sc.forOut
 	if n == 0 {
+		clear(out[:])
 		return out[:]
 	}
 	mn, mx := vals[0], vals[0]
@@ -428,7 +532,7 @@ func encodeFORBytes(vals []int64, useRANS bool, sc *storeio.RANSScratch) []byte 
 	}
 	// For tight bit-widths (<= 16), also compare packed bits vs byte-aligned VRA1.
 	bw := uint8(bits.Len64(span))
-	raw := make([]byte, n*int(wb))
+	raw := growBytes(sc.forRaw, n*int(wb))
 	for i, v := range vals {
 		d := uint64(v) - uint64(mn)
 		off := i * int(wb)
@@ -436,107 +540,154 @@ func encodeFORBytes(vals []int64, useRANS bool, sc *storeio.RANSScratch) []byte 
 			raw[off+b] = byte(d >> (uint(b) * 8))
 		}
 	}
+	sc.forRaw = raw
 	if !useRANS {
 		// Store bit-packed deltas when smaller than byte-aligned.
 		bpLen := int(packedByteLen(uint64(n), bw))
 		if bpLen < len(raw) {
-			deltas := make([]uint64, n)
+			deltas := sc.forDeltas
+			if cap(deltas) < n {
+				deltas = make([]uint64, n)
+			} else {
+				deltas = deltas[:n]
+			}
 			for i, v := range vals {
 				deltas[i] = uint64(v) - uint64(mn)
 			}
-			buf := make([]byte, 9, 9+bpLen)
+			sc.forDeltas = deltas
+			buf := growBytes(sc.forBuf, 9)[:9]
 			copy(buf, out[:])
 			buf[8] = bw | 0x80
-			return appendPackedU64(buf, deltas, bw)
+			buf = appendPackedU64(buf, deltas, bw)
+			sc.forBuf = buf
+			return buf
 		}
-		return append(out[:], raw...)
+		buf := append(sc.forBuf[:0], out[:]...)
+		buf = append(buf, raw...)
+		sc.forBuf = buf
+		return buf
 	}
-	comp, _, err := storeio.EncodeRANSInto(nil, raw, sc)
-	if err == nil && len(comp) < len(raw) {
-		return append(out[:], comp...)
+	comp, _, err := storeio.EncodeRANSInto(sc.forComp[:0], raw, &sc.rans)
+	if err == nil {
+		sc.forComp = comp
+		if len(comp) < len(raw) {
+			buf := append(sc.forBuf[:0], out[:]...)
+			buf = append(buf, comp...)
+			sc.forBuf = buf
+			return buf
+		}
 	}
 	// Fall back to bit-packing inside FOR payload if rANS did not shrink.
 	if int(packedByteLen(uint64(n), bw)) < len(raw) {
-		deltas := make([]uint64, n)
+		deltas := sc.forDeltas
+		if cap(deltas) < n {
+			deltas = make([]uint64, n)
+		} else {
+			deltas = deltas[:n]
+		}
 		for i, v := range vals {
 			deltas[i] = uint64(v) - uint64(mn)
 		}
-		buf := make([]byte, 9, 10+packedByteLen(uint64(n), bw))
+		sc.forDeltas = deltas
+		buf := growBytes(sc.forBuf, 9)[:9]
 		copy(buf, out[:])
 		buf[8] = bw | 0x80
-		return appendPackedU64(buf, deltas, bw)
+		buf = appendPackedU64(buf, deltas, bw)
+		sc.forBuf = buf
+		return buf
 	}
-	return append(out[:], raw...)
+	buf := append(sc.forBuf[:0], out[:]...)
+	buf = append(buf, raw...)
+	sc.forBuf = buf
+	return buf
 }
 
-func encodeInt64DictRANS(vals []int64, sc *storeio.RANSScratch) ([]byte, bool) {
-	dict := make([]int64, 0, 32)
-	idx := make(map[int64]uint16, 32)
-	codes := make([]uint16, len(vals))
+func encodeInt64DictRANS(vals []int64, sc *TreeEncodeScratch) ([]byte, bool) {
+	sc.intDict.reset(64)
+	dict := sc.intDictArr[:0]
+	codes := sc.intCodes
+	if cap(codes) < len(vals) {
+		codes = make([]uint16, len(vals))
+	} else {
+		codes = codes[:len(vals)]
+	}
 	for i, v := range vals {
-		c, ok := idx[v]
-		if !ok {
+		c, isNew := sc.intDict.getOrInsert(v, uint32(len(dict)))
+		if isNew {
 			if len(dict) >= treeMaxDictInt {
+				sc.intDictArr = dict
+				sc.intCodes = codes
 				return nil, false
 			}
-			c = uint16(len(dict))
-			idx[v] = c
 			dict = append(dict, v)
 		}
-		codes[i] = c
+		codes[i] = uint16(c)
 	}
-	var hdr []byte
-	hdr = appendU16LE(hdr, uint16(len(dict)))
+	sc.intDictArr = dict
+	sc.intCodes = codes
+	hdr := appendU16LE(sc.intHdr[:0], uint16(len(dict)))
 	for _, dv := range dict {
 		hdr = binary.LittleEndian.AppendUint64(hdr, uint64(dv))
 	}
 	var codeBytes []byte
 	if len(dict) <= 256 {
-		codeBytes = make([]byte, len(codes))
+		codeBytes = growBytes(sc.intCodeB, len(codes))
 		for i, c := range codes {
 			codeBytes[i] = byte(c)
 		}
 	} else {
-		codeBytes = make([]byte, len(codes)*2)
+		codeBytes = growBytes(sc.intCodeB, len(codes)*2)
 		for i, c := range codes {
 			binary.LittleEndian.PutUint16(codeBytes[i*2:], c)
 		}
 	}
-	comp, _, err := storeio.EncodeRANSInto(nil, codeBytes, sc)
+	sc.intCodeB = codeBytes
+	comp, _, err := storeio.EncodeRANSInto(sc.intComp[:0], codeBytes, &sc.rans)
 	if err != nil {
+		sc.intHdr = hdr
 		return nil, false
 	}
-	return append(hdr, comp...), true
+	sc.intComp = comp
+	hdr = append(hdr, comp...)
+	sc.intHdr = hdr
+	return hdr, true
 }
 
 // --- Float64 MDL Tree -------------------------------------------------------
 
-func encodeBestFloat64(vals []float64, sc *storeio.RANSScratch) (TreeStrategy, []byte) {
+func encodeBestFloat64(vals []float64, sc *TreeEncodeScratch) (TreeStrategy, []byte) {
 	n := len(vals)
 	bestStrat := StratRaw
-	best := make([]byte, n*8)
+	raw := growBytes(sc.rawBuf, n*8)
 	for i, v := range vals {
-		binary.LittleEndian.PutUint64(best[i*8:], math.Float64bits(v))
+		binary.LittleEndian.PutUint64(raw[i*8:], math.Float64bits(v))
 	}
+	sc.rawBuf = raw
+	best := growBytes(sc.bestBuf, len(raw))
+	copy(best, raw)
 	consider := func(st TreeStrategy, cand []byte) {
 		if len(cand) > 0 && len(cand) < len(best) {
-			bestStrat, best = st, cand
+			bestStrat = st
+			best = append(best[:0], cand...)
 		}
 	}
-	if c, _, err := storeio.EncodeRANSInto(nil, best, sc); err == nil {
+	if c, _, err := storeio.EncodeRANSInto(sc.ransBuf[:0], raw, &sc.rans); err == nil {
+		sc.ransBuf = c
 		consider(StratRANS, c)
 	}
 	// Exact float bit-dictionary + VRA1.
-	bitsArr := make([]int64, n)
+	bitsArr := growInt64(sc.fltBits, n)
 	for i, v := range vals {
 		bitsArr[i] = int64(math.Float64bits(v))
 	}
+	sc.fltBits = bitsArr
 	if dc, ok := encodeInt64DictRANS(bitsArr, sc); ok {
 		consider(StratDictRANS, dc)
 	}
 	// Exact decimal-scaled int64 (100% IEEE754 bit-exact roundtrip verified!).
-	for _, scale := range []float64{100, 1000, 10000} {
-		scaled := make([]int64, n)
+	scaled := growInt64(sc.fltScaled, n)
+	sc.fltScaled = scaled
+	for _, scale := range [3]float64{100, 1000, 10000} {
 		exact := true
 		for i, v := range vals {
 			if math.IsNaN(v) || math.IsInf(v, 0) || math.Abs(v)*scale > 9e15 {
@@ -553,37 +704,48 @@ func encodeBestFloat64(vals []float64, sc *storeio.RANSScratch) (TreeStrategy, [
 		if exact {
 			var sh [8]byte
 			binary.LittleEndian.PutUint64(sh[:], math.Float64bits(scale))
-			consider(StratScaledInt, append(sh[:], encodeFORBytes(scaled, true, sc)...))
+			enc := encodeFORBytes(scaled, true, sc)
+			pay := append(sc.fltPay[:0], sh[:]...)
+			pay = append(pay, enc...)
+			sc.fltPay = pay
+			consider(StratScaledInt, pay)
 			break
 		}
 	}
 	// Lossless AFM1 (ALP decimal scaling + Delta-FOR + byte-transposed XOR/Delta
 	// + VRA1 + sorted exact IEEE-754 exception patches for -0.0/NaN/±Inf/subnormal).
-	if afm := MarshalALPInto(nil, vals); len(afm) > 0 {
+	if afm := MarshalALPInto(sc.alpBuf[:0], vals); len(afm) > 0 {
+		sc.alpBuf = afm
 		consider(StratAFM1, afm)
 	}
+	sc.bestBuf = best
 	return bestStrat, best
 }
 
 // --- Bytes MDL Tree ---------------------------------------------------------
 
-func encodeBestBytes(rows [][]byte, prevCodes [][]uint32, prevCards []uint32, sc *storeio.RANSScratch) (TreeStrategy, uint16, []byte, []uint32, uint32) {
-	rawBody := encodeRawBytesPayload(rows)
+func encodeBestBytes(rows [][]byte, ci int, prevCodes [][]uint32, prevCards []uint32, sc *TreeEncodeScratch) (TreeStrategy, uint16, []byte, []uint32, uint32) {
+	rawBody := encodeRawBytesPayloadInto(sc.rawBuf, rows)
+	sc.rawBuf = rawBody
 	bestStrat := StratRaw
 	var bestP0 uint16
-	best := rawBody
+	best := growBytes(sc.bestBuf, len(rawBody))
+	copy(best, rawBody)
 	consider := func(st TreeStrategy, p0 uint16, cand []byte) {
 		if len(cand) > 0 && len(cand) < len(best) {
-			bestStrat, bestP0, best = st, p0, cand
+			bestStrat, bestP0 = st, p0
+			best = append(best[:0], cand...)
 		}
 	}
 
 	// 1. Raw bytes through VRA1.
-	if c, _, err := storeio.EncodeRANSInto(nil, rawBody, sc); err == nil {
+	if c, _, err := storeio.EncodeRANSInto(sc.ransBuf[:0], rawBody, &sc.rans); err == nil {
+		sc.ransBuf = c
 		consider(StratRANS, 0, c)
 	}
 	// 2. 4-bit hex/UUID nibble packing (HXP1).
-	if hp, ok := TryEncodeHexPackInto(nil, rows); ok {
+	if hp, ok := TryEncodeHexPackInto(sc.hexBuf[:0], rows); ok {
+		sc.hexBuf = hp
 		consider(StratHexPack, 0, hp)
 	}
 	// 2b. Dotted-quad canonical uint8 tuples (e.g. IPv4) compressed per-octet via FOR+VRA1.
@@ -591,9 +753,11 @@ func encodeBestBytes(rows [][]byte, prevCodes [][]uint32, prevCards []uint32, sc
 		consider(StratDotQuad, 0, dq)
 	}
 	// 3. GSH1 grammar shredding + VRA1 wrapper.
-	shred := MarshalShredInto(nil, rows)
+	shred := MarshalShredWithScratchInto(sc.shredBuf[:0], rows, &sc.shred)
+	sc.shredBuf = shred
 	if len(shred) > 0 {
-		if sr, _, err := storeio.EncodeRANSInto(nil, shred, sc); err == nil {
+		if sr, _, err := storeio.EncodeRANSInto(sc.shredComp[:0], shred, &sc.rans); err == nil {
+			sc.shredComp = sr
 			consider(StratShredRANS, 0, sr)
 		} else {
 			consider(StratShredRANS, 0, shred)
@@ -602,7 +766,7 @@ func encodeBestBytes(rows [][]byte, prevCodes [][]uint32, prevCards []uint32, sc
 	// 4. Dictionary + VRA1 (and optional Cond Bayes-net child against earlier low-NDV string col).
 	var myCodes []uint32
 	var myCard uint32
-	if dictCand, codes, card, ok := encodeBytesDictRANS(rows, sc); ok {
+	if dictCand, codes, card, ok := encodeBytesDictRANS(rows, ci, sc); ok {
 		myCodes, myCard = codes, card
 		consider(StratDictRANS, 0, dictCand)
 		// Try Cond against each previous low-NDV string column.
@@ -622,37 +786,46 @@ func encodeBestBytes(rows [][]byte, prevCodes [][]uint32, prevCards []uint32, sc
 			if err != nil {
 				continue
 			}
-			mf, err := m.MarshalModelInto(nil)
+			mf, err := m.MarshalModelInto(sc.condModelBuf[:0])
 			if err != nil {
 				continue
 			}
-			cf, err := cc.MarshalInto(nil)
+			sc.condModelBuf = mf
+			cf, err := cc.MarshalInto(sc.condColBuf[:0])
 			if err != nil {
 				continue
 			}
+			sc.condColBuf = cf
 			// Pack dict entries + model frame + Cond frame wrapped in VRA1.
-			dictHdr := encodeDictEntriesBytes(rows, codes, card)
-			var pack []byte
+			dictHdr := encodeDictEntriesBytes(rows, codes, card, sc)
+			pack := sc.condPack[:0]
 			pack = appendU32LE(pack, uint32(len(dictHdr)))
 			pack = appendU32LE(pack, uint32(len(mf)))
 			pack = append(pack, dictHdr...)
 			pack = append(pack, mf...)
 			pack = append(pack, cf...)
-			if cr, _, err := storeio.EncodeRANSInto(nil, pack, sc); err == nil {
+			sc.condPack = pack
+			if cr, _, err := storeio.EncodeRANSInto(sc.condComp[:0], pack, &sc.rans); err == nil {
+				sc.condComp = cr
 				consider(StratCondRANS, uint16(pi), cr)
 			}
 		}
 	}
+	sc.bestBuf = best
 	return bestStrat, bestP0, best, myCodes, myCard
 }
 
 func encodeRawBytesPayload(rows [][]byte) []byte {
+	return encodeRawBytesPayloadInto(nil, rows)
+}
+
+func encodeRawBytesPayloadInto(dst []byte, rows [][]byte) []byte {
 	n := len(rows)
 	dataLen := 0
 	for _, r := range rows {
 		dataLen += len(r)
 	}
-	out := make([]byte, (n+1)*4+dataLen)
+	out := growBytes(dst, (n+1)*4+dataLen)
 	off := 0
 	for i, r := range rows {
 		binary.LittleEndian.PutUint32(out[i*4:], uint32(off))
@@ -663,65 +836,96 @@ func encodeRawBytesPayload(rows [][]byte) []byte {
 	return out
 }
 
-func encodeBytesDictRANS(rows [][]byte, sc *storeio.RANSScratch) ([]byte, []uint32, uint32, bool) {
+func encodeBytesDictRANS(rows [][]byte, ci int, sc *TreeEncodeScratch) ([]byte, []uint32, uint32, bool) {
 	n := len(rows)
-	idx := make(map[string]uint32, 32)
-	var dict [][]byte
-	codes := make([]uint32, n)
+	sc.bytesDictIdx.Reset()
+	dict := sc.bytesDict[:0]
+	var codes []uint32
+	if ci < len(sc.strCodesPool) {
+		codes = sc.strCodesPool[ci]
+	}
+	if cap(codes) < n {
+		codes = make([]uint32, n)
+	} else {
+		codes = codes[:n]
+	}
 	for i, r := range rows {
-		c, ok := idx[string(r)]
+		c, ok := sc.bytesDictIdx.Get(r)
 		if !ok {
 			if len(dict) >= treeMaxDictStr {
+				sc.bytesDict = dict
+				if ci < len(sc.strCodesPool) {
+					sc.strCodesPool[ci] = codes
+				}
 				return nil, nil, 0, false
 			}
 			c = uint32(len(dict))
-			idx[string(r)] = c
+			sc.bytesDictIdx.Put(r, c)
 			dict = append(dict, r)
 		}
 		codes[i] = c
 	}
-	dictRaw := encodeRawBytesPayload(dict)
-	dictComp, _, err := storeio.EncodeRANSInto(nil, dictRaw, sc)
-	if err != nil {
-		dictComp = dictRaw
+	sc.bytesDict = dict
+	if ci < len(sc.strCodesPool) {
+		sc.strCodesPool[ci] = codes
+	}
+	dictRaw := encodeRawBytesPayloadInto(sc.bytesDictRaw, dict)
+	sc.bytesDictRaw = dictRaw
+	dictComp := dictRaw
+	if dc, _, err := storeio.EncodeRANSInto(sc.bytesDictCmp[:0], dictRaw, &sc.rans); err == nil {
+		sc.bytesDictCmp = dc
+		dictComp = dc
 	}
 	var codeBytes []byte
 	codeWidth := uint8(1)
 	if len(dict) <= 256 {
-		codeBytes = make([]byte, n)
+		codeBytes = growBytes(sc.bytesCodeB, n)
 		for i, c := range codes {
 			codeBytes[i] = byte(c)
 		}
 	} else {
 		codeWidth = 2
-		codeBytes = make([]byte, n*2)
+		codeBytes = growBytes(sc.bytesCodeB, n*2)
 		for i, c := range codes {
 			binary.LittleEndian.PutUint16(codeBytes[i*2:], uint16(c))
 		}
 	}
-	codeComp, _, err := storeio.EncodeRANSInto(nil, codeBytes, sc)
-	if err != nil {
-		codeComp = codeBytes
+	sc.bytesCodeB = codeBytes
+	codeComp := codeBytes
+	if cc, _, err := storeio.EncodeRANSInto(sc.bytesCodeCmp[:0], codeBytes, &sc.rans); err == nil {
+		sc.bytesCodeCmp = cc
+		codeComp = cc
 	}
-	var out []byte
+	out := sc.bytesOut[:0]
 	out = append(out, codeWidth)
 	out = appendU32LE(out, uint32(len(dict)))
 	out = appendU32LE(out, uint32(len(dictComp)))
 	out = append(out, dictComp...)
 	out = append(out, codeComp...)
+	sc.bytesOut = out
 	return out, codes, uint32(len(dict)), true
 }
 
-func encodeDictEntriesBytes(rows [][]byte, codes []uint32, card uint32) []byte {
-	dict := make([][]byte, card)
-	seen := make([]bool, card)
-	for i, c := range codes {
-		if !seen[c] {
-			seen[c] = true
-			dict[c] = rows[i]
+func encodeDictEntriesBytes(rows [][]byte, codes []uint32, card uint32, sc *TreeEncodeScratch) []byte {
+	c := int(card)
+	dict := growByteSlices(sc.condDictBuf, c)
+	seen := sc.condSeen
+	if cap(seen) < c {
+		seen = make([]bool, c)
+	} else {
+		seen = seen[:c]
+		clear(seen)
+	}
+	for i, code := range codes {
+		if !seen[code] {
+			seen[code] = true
+			dict[code] = rows[i]
 		}
 	}
-	return encodeRawBytesPayload(dict)
+	sc.condDictBuf = dict
+	sc.condSeen = seen
+	sc.bytesDictRaw = encodeRawBytesPayloadInto(sc.bytesDictRaw, dict)
+	return sc.bytesDictRaw
 }
 
 // --- Open & Decode ----------------------------------------------------------
@@ -1360,12 +1564,14 @@ func growByteSlices(s [][]byte, n int) [][]byte {
 // encodeDotQuadInto packs canonical dotted-quad strings (a.b.c.d with 0..255
 // non-leading-zero decimal octets, e.g. IPv4 addresses) into 4 independent
 // FOR+VRA1 octet columns for exact bit-exact roundtrip.
-func encodeDotQuadInto(rows [][]byte, sc *storeio.RANSScratch) ([]byte, bool) {
+func encodeDotQuadInto(rows [][]byte, sc *TreeEncodeScratch) ([]byte, bool) {
 	n := len(rows)
 	if n == 0 {
 		return nil, false
 	}
-	oct := [4][]int64{make([]int64, n), make([]int64, n), make([]int64, n), make([]int64, n)}
+	for k := range 4 {
+		sc.oct[k] = growInt64(sc.oct[k], n)
+	}
 	for r, s := range rows {
 		if len(s) < 7 || len(s) > 15 {
 			return nil, false
@@ -1397,15 +1603,16 @@ func encodeDotQuadInto(rows [][]byte, sc *storeio.RANSScratch) ([]byte, bool) {
 			} else if p != len(s) {
 				return nil, false
 			}
-			oct[k][r] = int64(v)
+			sc.oct[k][r] = int64(v)
 		}
 	}
-	var out []byte
+	out := sc.dotOut[:0]
 	for k := range 4 {
-		enc := encodeFORBytes(oct[k], true, sc)
+		enc := encodeFORBytes(sc.oct[k], true, sc)
 		out = appendU32LE(out, uint32(len(enc)))
 		out = append(out, enc...)
 	}
+	sc.dotOut = out
 	return out, true
 }
 
