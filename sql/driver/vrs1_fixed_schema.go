@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/exprjit"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -196,6 +197,19 @@ type stmtVRS1Cache struct {
 	cellCols       [][]query.Cell
 	cellRawArena   []byte
 	cellTextArena  []byte
+
+	// Cached immutable work columns (for agg / filter / order-limit) and
+	// compiled exprjit programs keyed on immutable *durable.TableVRS1Index.
+	jitColsOwner  *durable.TableVRS1Index
+	jitFactCache  *vrs1FactColCache
+	jitWorkCols   []*vrs1ColBuf
+	jitWorkMap    []int
+	jitNullWords  [][]uint64
+	jitSafeSum    []bool
+	jitAggProg    *exprjit.CompiledProgram
+	jitAggFP      uint64
+	jitFilterProg *exprjit.CompiledProgram
+	jitFilterFP   uint64
 }
 
 func (vc *stmtVRS1Cache) ensureFactCache(idx *durable.TableVRS1Index) error {
@@ -1337,14 +1351,14 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 	}
 	col := t.collection
 	meta := t.meta
-	idx := col.AttachedVRS1Live()
+	idx, delta, hasLive := col.AttachedVRS1LiveWithDelta()
 	var needAutoBuild bool
-	if idx == nil && col.Len() >= vrs1AutoBuildMinRows {
+	if !hasLive && col.Len() >= vrs1AutoBuildMinRows {
 		needAutoBuild = true
 	}
 	c.db.mu.RUnlock()
 
-	if idx == nil && !needAutoBuild {
+	if !hasLive && !needAutoBuild {
 		return nil, false, nil
 	}
 	var schema *durable.TypedTupleSchema
@@ -1417,16 +1431,23 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		}
 		col.AttachVRS1(built)
 		idx = built
+		delta = nil
 	}
 
-	// Re-check snapshot identity after any auto-build (concurrent write fallback).
-	if !idx.MatchesTableState(col) {
-		return nil, false, nil
+	// Re-check snapshot/delta identity after any auto-build (concurrent write fallback).
+	if delta == nil {
+		if !idx.MatchesTableState(col) {
+			var ok bool
+			idx, delta, ok = col.AttachedVRS1LiveWithDelta()
+			if !ok {
+				return nil, false, nil
+			}
+		}
 	}
 
 	// Defer single non-PK equality COUNT(*) to an attached fresh AutoSidecar
 	// BSI/dict index, which avoids a full VRS1 column scan.
-	if vrs1ShouldDeferToAutoSidecar(col, meta, idx, plan) {
+	if delta == nil && vrs1ShouldDeferToAutoSidecar(col, meta, idx, plan) {
 		return nil, false, nil
 	}
 
@@ -1435,7 +1456,11 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		clear(args)
 		r := vrs1RowsPool.Get().(*vrs1Rows)
 		r.reset(c, s, idx, plan, 0, 1)
-		r.countVal = int64(idx.RowCount)
+		if delta != nil {
+			r.countVal = int64(delta.EffectiveRowCount)
+		} else {
+			r.countVal = int64(idx.RowCount)
+		}
 		c.open = true
 		return r, true, nil
 
@@ -1451,6 +1476,19 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		if !ok || idx.PKCol < 0 {
 			return nil, false, nil
 		}
+		if delta != nil {
+			if dIdx, ins := delta.LookupInsertPK(pkVal); ins {
+				clear(args)
+				r := vrs1RowsPool.Get().(*vrs1Rows)
+				r.reset(c, s, idx, plan, 0, 1)
+				if err := r.preparePointDelta(delta, dIdx); err != nil {
+					r.releaseToPool()
+					return nil, false, nil
+				}
+				c.open = true
+				return r, true, nil
+			}
+		}
 		row, found, err := idx.LookupInt64Key(pkVal)
 		if err != nil {
 			return nil, false, nil
@@ -1461,6 +1499,21 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 			r.reset(c, s, idx, plan, 0, 0)
 			c.open = true
 			return r, true, nil
+		}
+		if delta != nil {
+			if dIdx, status := delta.LookupBasePatch(row); status == durable.VRS1PatchDeleted {
+				r.reset(c, s, idx, plan, 0, 0)
+				c.open = true
+				return r, true, nil
+			} else if status == durable.VRS1PatchUpdated {
+				r.reset(c, s, idx, plan, 0, 1)
+				if err := r.preparePointDelta(delta, dIdx); err != nil {
+					r.releaseToPool()
+					return nil, false, nil
+				}
+				c.open = true
+				return r, true, nil
+			}
 		}
 		r.reset(c, s, idx, plan, row, row+1)
 		if vc.ensureFactCache(idx) == nil {
@@ -1495,6 +1548,15 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		}
 		clear(args)
 		r := vrs1RowsPool.Get().(*vrs1Rows)
+		if delta != nil {
+			r.reset(c, s, idx, plan, 0, 0)
+			if err := r.prepareRangeDelta(idx, delta, lo, hi, loVal, hiVal, plan.hasOrder && plan.orderDesc); err != nil {
+				r.releaseToPool()
+				return nil, false, nil
+			}
+			c.open = true
+			return r, true, nil
+		}
 		r.reset(c, s, idx, plan, lo, hi)
 		r.reverseSeq = plan.hasOrder && plan.orderDesc
 		if lo < hi {
@@ -1529,6 +1591,16 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 			}
 		}
 		clear(args)
+		if delta != nil {
+			r := vrs1RowsPool.Get().(*vrs1Rows)
+			r.reset(c, s, idx, plan, 0, 0)
+			if err := r.prepareScanDelta(idx, delta, plan.hasLimit, limit); err != nil {
+				r.releaseToPool()
+				return nil, false, nil
+			}
+			c.open = true
+			return r, true, nil
+		}
 		end := idx.RowCount
 		if plan.hasLimit && limit < int64(end) {
 			end = int(limit)
@@ -1580,7 +1652,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 			r.releaseToPool()
 			return nil, false, nil
 		}
-		if err := r.execExtended(idx, plan, preds, alwaysNone, limit); err != nil {
+		if err := r.execExtended(vc, idx, delta, plan, preds, alwaysNone, limit); err != nil {
 			r.releaseToPool()
 			return nil, false, nil
 		}
@@ -1727,8 +1799,16 @@ type vrs1Rows struct {
 	pointFlt       []float64
 	pointBol       []bool
 	pointFromCache bool
+	workFromCache  bool
 	cachedCols     []*vrs1ColBuf
 	cachedCells    [][]query.Cell
+
+	// Reusable flat scratch for exprjit execution.
+	jitHashKeys   []int64
+	jitHashSums   []int64
+	jitHashCounts []uint64
+	jitOutIdx     []uint32
+	jitNodes      [exprjit.MaxOps]exprjit.Node
 }
 
 func (r *vrs1Rows) reset(c *conn, s *stmt, idx *durable.TableVRS1Index, plan vrs1QueryPlan, start, end int) {
@@ -1750,6 +1830,11 @@ func (r *vrs1Rows) reset(c *conn, s *stmt, idx *durable.TableVRS1Index, plan vrs
 	r.groupOrder = r.groupOrder[:0]
 	r.cachedCols = nil
 	r.cachedCells = nil
+	if r.workFromCache {
+		clear(r.workCols)
+		clear(r.cols)
+		r.workFromCache = false
+	}
 	if r.pointFromCache {
 		clear(r.pointTxt)
 		r.pointFromCache = false
@@ -1766,6 +1851,11 @@ func (r *vrs1Rows) releaseToPool() {
 	r.idx = nil
 	r.cachedCols = nil
 	r.cachedCells = nil
+	if r.workFromCache {
+		clear(r.workCols)
+		clear(r.cols)
+		r.workFromCache = false
+	}
 	if r.pointFromCache {
 		clear(r.pointTxt)
 		r.pointFromCache = false
@@ -1807,12 +1897,12 @@ func (r *vrs1Rows) loadWorkCol(idx *durable.TableVRS1Index, col int, kind durabl
 	return slot, nil
 }
 
-func (r *vrs1Rows) execExtended(idx *durable.TableVRS1Index, plan vrs1QueryPlan, preds []vrs1BoundPred, alwaysNone bool, limit int64) error {
+func (r *vrs1Rows) execExtended(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, delta *durable.VRS1DeltaOverlay, plan vrs1QueryPlan, preds []vrs1BoundPred, alwaysNone bool, limit int64) error {
 	r.workMap = r.workMap[:0]
 	r.workCols = r.workCols[:0]
 
 	if plan.shape == vrs1ShapeAgg {
-		return r.execAgg(idx, plan, preds, alwaysNone, limit)
+		return r.execAgg(vc, idx, delta, plan, preds, alwaysNone, limit)
 	}
 
 	if alwaysNone || (plan.hasLimit && limit == 0) {
@@ -1824,7 +1914,7 @@ func (r *vrs1Rows) execExtended(idx *durable.TableVRS1Index, plan vrs1QueryPlan,
 	if err != nil {
 		return err
 	}
-	if lo >= hi {
+	if lo >= hi && delta == nil {
 		r.cur, r.end = 0, 0
 		return nil
 	}
@@ -1836,7 +1926,7 @@ func (r *vrs1Rows) execExtended(idx *durable.TableVRS1Index, plan vrs1QueryPlan,
 			continue
 		}
 		activePreds++
-		slot, err := r.loadWorkCol(idx, preds[i].col, preds[i].kind)
+		slot, err := r.loadCachedOrWorkCol(vc, idx, preds[i].col, preds[i].kind)
 		if err != nil {
 			return err
 		}
@@ -1844,7 +1934,7 @@ func (r *vrs1Rows) execExtended(idx *durable.TableVRS1Index, plan vrs1QueryPlan,
 	}
 
 	// Fast PK-ordered shortcut: rows inside VRS1 are already sorted ascending by pkCol.
-	if plan.hasOrder && idx.PKCol >= 0 && plan.orderCol == idx.PKCol && activePreds == 0 {
+	if delta == nil && plan.hasOrder && idx.PKCol >= 0 && plan.orderCol == idx.PKCol && activePreds == 0 {
 		if plan.hasLimit && limit > 0 && limit <= vrs1LateMatLimitCap && int(limit)*4 < hi-lo {
 			k := int(limit)
 			rows := r.rowList[:0]
@@ -1887,7 +1977,7 @@ func (r *vrs1Rows) execExtended(idx *durable.TableVRS1Index, plan vrs1QueryPlan,
 
 	// FilterScan without ORDER BY.
 	if !plan.hasOrder {
-		if activePreds == 0 {
+		if delta == nil && activePreds == 0 {
 			end := hi
 			if plan.hasLimit && limit < int64(hi-lo) {
 				end = lo + int(limit)
@@ -1895,10 +1985,40 @@ func (r *vrs1Rows) execExtended(idx *durable.TableVRS1Index, plan vrs1QueryPlan,
 			r.cur, r.end = lo, end
 			return r.prepareColumns(idx)
 		}
+		if delta == nil && !plan.hasLimit && activePreds > 0 {
+			if jRows, handled, jErr := r.tryExecVRS1FilterJIT(vc, idx, delta, preds, lo, hi); jErr == nil && handled {
+				r.rowList = jRows
+				r.useRowList = true
+				r.cur, r.end = 0, len(jRows)
+				if len(jRows) == 0 {
+					return nil
+				}
+				return r.prepareSelectedOutput(idx, plan, jRows)
+			}
+		}
 		rows := r.rowList[:0]
 		for row := lo; row < hi; row++ {
-			if r.rowMatches(preds, row) {
+			if delta != nil {
+				if _, st := delta.LookupBasePatch(row); st != durable.VRS1PatchNone {
+					continue
+				}
+			}
+			if activePreds == 0 || r.rowMatches(preds, row) {
 				rows = append(rows, row)
+				if plan.hasLimit && int64(len(rows)) >= limit {
+					break
+				}
+			}
+		}
+		if delta != nil && (!plan.hasLimit || int64(len(rows)) < limit) {
+			for dr := range delta.RowCount {
+				if (lo != 0 || hi != idx.RowCount) && !vrs1DeltaRowInPKRange(delta, dr, idx, preds) {
+					continue
+				}
+				if activePreds > 0 && !vrs1DeltaRowMatches(delta, preds, dr) {
+					continue
+				}
+				rows = append(rows, idx.RowCount+dr)
 				if plan.hasLimit && int64(len(rows)) >= limit {
 					break
 				}
@@ -1910,11 +2030,14 @@ func (r *vrs1Rows) execExtended(idx *durable.TableVRS1Index, plan vrs1QueryPlan,
 		if len(rows) == 0 {
 			return nil
 		}
+		if delta != nil {
+			return r.prepareTaggedRowOutput(idx, delta, plan, rows)
+		}
 		return r.prepareSelectedOutput(idx, plan, rows)
 	}
 
 	// ORDER BY <col> [ASC|DESC] [NULLS FIRST|LAST] [LIMIT K].
-	orderSlot, err := r.loadWorkCol(idx, plan.orderCol, plan.orderKind)
+	orderSlot, err := r.loadCachedOrWorkCol(vc, idx, plan.orderCol, plan.orderKind)
 	if err != nil {
 		return err
 	}
@@ -1922,7 +2045,7 @@ func (r *vrs1Rows) execExtended(idx *durable.TableVRS1Index, plan vrs1QueryPlan,
 	hasNulls := len(orderCB.nulls) != 0
 
 	// Ultra-fast non-null, no-filter Top-K path for int64 / float64.
-	if activePreds == 0 && !hasNulls && plan.hasLimit && limit > 0 && limit < int64(hi-lo) {
+	if delta == nil && activePreds == 0 && !hasNulls && plan.hasLimit && limit > 0 && limit < int64(hi-lo) {
 		k := int(limit)
 		if plan.orderKind == durable.TypedColInt64 || plan.orderKind == durable.TypedColTimestamp {
 			rows := r.topKInt64NoNull(orderCB.ints, lo, hi, k, plan.orderDesc)
@@ -1938,6 +2061,43 @@ func (r *vrs1Rows) execExtended(idx *durable.TableVRS1Index, plan vrs1QueryPlan,
 			r.cur, r.end = 0, len(rows)
 			return r.prepareSelectedOutput(idx, plan, rows)
 		}
+	}
+
+	// Delta-aware ORDER BY path: collect live tagged rows, sort, limit, materialize.
+	if delta != nil {
+		rows := r.rowList[:0]
+		for row := lo; row < hi; row++ {
+			if _, st := delta.LookupBasePatch(row); st != durable.VRS1PatchNone {
+				continue
+			}
+			if activePreds == 0 || r.rowMatches(preds, row) {
+				rows = append(rows, row)
+			}
+		}
+		for dr := range delta.RowCount {
+			if (lo != 0 || hi != idx.RowCount) && !vrs1DeltaRowInPKRange(delta, dr, idx, preds) {
+				continue
+			}
+			if activePreds > 0 && !vrs1DeltaRowMatches(delta, preds, dr) {
+				continue
+			}
+			rows = append(rows, idx.RowCount+dr)
+		}
+		baseCount := idx.RowCount
+		orderColIdx := plan.orderCol
+		slices.SortFunc(rows, func(a, b int) int {
+			return vrs1CompareTaggedOrder(a, b, baseCount, orderCB, delta, orderColIdx, plan.orderDesc, plan.orderNullsFirst)
+		})
+		if plan.hasLimit && limit >= 0 && int64(len(rows)) > limit {
+			rows = rows[:int(limit)]
+		}
+		r.rowList = rows
+		r.useRowList = true
+		r.cur, r.end = 0, len(rows)
+		if len(rows) == 0 {
+			return nil
+		}
+		return r.prepareTaggedRowOutput(idx, delta, plan, rows)
 	}
 
 	// General Top-K heap when LIMIT K is smaller than range, else full sort.
@@ -2725,7 +2885,7 @@ func (r *vrs1Rows) allocGroup(key vrs1GroupKey) int {
 	return gi
 }
 
-func (r *vrs1Rows) execAgg(idx *durable.TableVRS1Index, plan vrs1QueryPlan, preds []vrs1BoundPred, alwaysNone bool, limit int64) error {
+func (r *vrs1Rows) execAgg(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, delta *durable.VRS1DeltaOverlay, plan vrs1QueryPlan, preds []vrs1BoundPred, alwaysNone bool, limit int64) error {
 	r.isAgg = true
 	r.numAggOutputs = len(plan.aggOutputs)
 	r.resetGroupTable(plan.hasGroupBy && plan.groupKind != durable.TypedColBool)
@@ -2751,14 +2911,28 @@ func (r *vrs1Rows) execAgg(idx *durable.TableVRS1Index, plan vrs1QueryPlan, pred
 			continue
 		}
 		activePreds++
-		slot, err := r.loadWorkCol(idx, preds[i].col, preds[i].kind)
+	}
+
+	// Fast native exprjit path for ungrouped aggregates and single-column int64
+	// GROUP BY SUM/COUNT/AVG (handles bounded delta overlays in O(D)).
+	if handled, jErr := r.tryExecVRS1AggJIT(vc, idx, delta, plan, preds, activePreds, lo, hi, limit); jErr != nil {
+		return jErr
+	} else if handled {
+		return nil
+	}
+
+	for i := range preds {
+		if preds[i].skip {
+			continue
+		}
+		slot, err := r.loadCachedOrWorkCol(vc, idx, preds[i].col, preds[i].kind)
 		if err != nil {
 			return err
 		}
 		preds[i].bufIdx = slot
 	}
 
-	// Load needed aggregate / group columns.
+	// Load needed aggregate / group columns from immutable fact cache.
 	if cap(r.aggWorkIdx) < len(plan.aggOutputs) {
 		r.aggWorkIdx = make([]int, len(plan.aggOutputs))
 	} else {
@@ -2766,7 +2940,7 @@ func (r *vrs1Rows) execAgg(idx *durable.TableVRS1Index, plan vrs1QueryPlan, pred
 	}
 	r.aggGroupCol = -1
 	if plan.hasGroupBy {
-		slot, err := r.loadWorkCol(idx, plan.groupCol, plan.groupKind)
+		slot, err := r.loadCachedOrWorkCol(vc, idx, plan.groupCol, plan.groupKind)
 		if err != nil {
 			return err
 		}
@@ -2777,7 +2951,7 @@ func (r *vrs1Rows) execAgg(idx *durable.TableVRS1Index, plan vrs1QueryPlan, pred
 			r.aggWorkIdx[i] = -1
 			continue
 		}
-		slot, err := r.loadWorkCol(idx, ao.col, ao.colKind)
+		slot, err := r.loadCachedOrWorkCol(vc, idx, ao.col, ao.colKind)
 		if err != nil {
 			return err
 		}
@@ -2790,7 +2964,7 @@ func (r *vrs1Rows) execAgg(idx *durable.TableVRS1Index, plan vrs1QueryPlan, pred
 	}
 
 	startRow := lo
-	if activePreds == 0 && plan.hasGroupBy && (plan.groupKind == durable.TypedColInt64 || plan.groupKind == durable.TypedColTimestamp) {
+	if delta == nil && activePreds == 0 && plan.hasGroupBy && (plan.groupKind == durable.TypedColInt64 || plan.groupKind == durable.TypedColTimestamp) {
 		nextRow, handled, ferr := r.execAggInt64GroupFast(plan, lo, hi)
 		if ferr != nil {
 			return ferr
@@ -2803,6 +2977,11 @@ func (r *vrs1Rows) execAgg(idx *durable.TableVRS1Index, plan vrs1QueryPlan, pred
 	}
 
 	for row := startRow; row < hi; row++ {
+		if delta != nil {
+			if _, st := delta.LookupBasePatch(row); st != durable.VRS1PatchNone {
+				continue
+			}
+		}
 		if activePreds > 0 && !r.rowMatches(preds, row) {
 			continue
 		}
@@ -2928,6 +3107,18 @@ func (r *vrs1Rows) execAgg(idx *durable.TableVRS1Index, plan vrs1QueryPlan, pred
 		}
 	}
 
+	// Fold any live delta-overlay rows (updates + inserts).
+	if delta != nil {
+		if err := r.foldDeltaAggRows(idx, delta, plan, preds, activePreds, lo, hi); err != nil {
+			return err
+		}
+	}
+
+	r.finishAggOrder(plan, limit)
+	return nil
+}
+
+func (r *vrs1Rows) finishAggOrder(plan vrs1QueryPlan, limit int64) {
 	// Build output group order.
 	ord := r.groupOrder[:0]
 	for g := range r.numGroups {
@@ -2944,12 +3135,11 @@ func (r *vrs1Rows) execAgg(idx *durable.TableVRS1Index, plan vrs1QueryPlan, pred
 			return c
 		})
 	}
-	if plan.hasLimit && int64(len(ord)) > limit {
+	if plan.hasLimit && limit >= 0 && int64(len(ord)) > limit {
 		ord = ord[:int(limit)]
 	}
 	r.groupOrder = ord
 	r.cur, r.end = 0, len(ord)
-	return nil
 }
 
 func (r *vrs1Rows) compareGroupOutput(ga, gb, outOrd int, ao vrs1AggOutput, groupKind durable.TypedColumnKind) int {
