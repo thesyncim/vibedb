@@ -3,6 +3,7 @@ package pgcompare
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -15,6 +16,8 @@ type Config struct {
 	OLAPIters int
 	FTSIters  int
 	WriteOps  int
+	Conns     int
+	ConcOps   int
 }
 
 // DefaultConfig returns a balanced live benchmark configuration that runs
@@ -28,6 +31,7 @@ func DefaultConfig() Config {
 		OLAPIters: 30,
 		FTSIters:  50,
 		WriteOps:  100,
+		Conns:     16,
 	}
 }
 
@@ -183,6 +187,147 @@ func SeedAndBenchmark(engine string, c *PGClient, cfg Config) ([]Metric, error) 
 	}); err != nil {
 		return nil, err
 	}
+	return metrics, nil
+}
+
+// RunConcurrentBenchmarks executes multi-connection PGv3 TCP OLTP benchmarks
+// (Point SELECT, Durable INSERT, Durable UPDATE) across cfg.Conns parallel
+// clients synchronized at a common start barrier. It reuses primary as worker
+// 0 so total open connections equals cfg.Conns (respecting PostgreSQL's
+// max_connections=16 default in StartNativePostgres).
+func RunConcurrentBenchmarks(engine, addr, user, database string, primary *PGClient, cfg Config) ([]Metric, error) {
+	if cfg.Conns <= 0 || cfg.ConcOps <= 0 {
+		return nil, nil
+	}
+	if primary == nil {
+		return nil, fmt.Errorf("%s concurrent: nil primary client", engine)
+	}
+	conns := cfg.Conns
+	totalOps := cfg.ConcOps
+	if cfg.Items < conns {
+		return nil, fmt.Errorf("%s concurrent: items=%d must be >= conns=%d", engine, cfg.Items, conns)
+	}
+
+	clients := make([]*PGClient, conns)
+	clients[0] = primary
+	defer func() {
+		for i := 1; i < conns; i++ {
+			if clients[i] != nil {
+				_ = clients[i].Close()
+			}
+		}
+	}()
+	for i := 1; i < conns; i++ {
+		c, err := DialPG(addr, user, database, 5*time.Second)
+		if err != nil {
+			return nil, fmt.Errorf("%s concurrent dial worker %d: %w", engine, i, err)
+		}
+		clients[i] = c
+	}
+
+	for w, c := range clients {
+		if err := c.Prepare("conc_pt_sel", "SELECT id, grp, val, body FROM items WHERE id = $1"); err != nil {
+			return nil, fmt.Errorf("%s concurrent prepare conc_pt_sel worker %d: %w", engine, w, err)
+		}
+		if err := c.Prepare("conc_upd_one", "UPDATE items SET val = val + 1 WHERE id = $1"); err != nil {
+			return nil, fmt.Errorf("%s concurrent prepare conc_upd_one worker %d: %w", engine, w, err)
+		}
+		if _, err := c.QueryPreparedInt("conc_pt_sel", int64(w)+1); err != nil {
+			return nil, fmt.Errorf("%s concurrent warmup worker %d: %w", engine, w, err)
+		}
+	}
+
+	baseOps := totalOps / conns
+	remOps := totalOps % conns
+	workerOps := make([]int, conns)
+	workerStart := make([]int, conns)
+	offset := 0
+	for w := range conns {
+		n := baseOps
+		if w < remOps {
+			n++
+		}
+		workerOps[w] = n
+		workerStart[w] = offset
+		offset += n
+	}
+
+	runParallel := func(name string, fn func(w int, c *PGClient, localIdx, globalStart int) error) (Metric, error) {
+		var ready, wg sync.WaitGroup
+		start := make(chan struct{})
+		errs := make([]error, conns)
+		ready.Add(conns)
+		wg.Add(conns)
+		for w := range conns {
+			go func(worker int) {
+				defer wg.Done()
+				c := clients[worker]
+				n := workerOps[worker]
+				off := workerStart[worker]
+				ready.Done()
+				<-start
+				for i := range n {
+					if err := fn(worker, c, i, off); err != nil {
+						errs[worker] = fmt.Errorf("%s %s worker %d op %d: %w", engine, name, worker, i, err)
+						return
+					}
+				}
+			}(w)
+		}
+		ready.Wait()
+		t0 := time.Now()
+		close(start)
+		wg.Wait()
+		elapsed := time.Since(t0)
+		for _, err := range errs {
+			if err != nil {
+				return Metric{}, err
+			}
+		}
+		rate := float64(totalOps) / elapsed.Seconds()
+		return Metric{Name: name, Unit: "ops/s", Value: rate, Rows: int64(totalOps), Higher: true}, nil
+	}
+
+	var metrics []Metric
+	chunkSize := cfg.Items / conns
+
+	selName := fmt.Sprintf("OLTP (%dc): Concurrent Point SELECT (id=$1)", conns)
+	selMetric, err := runParallel(selName, func(w int, c *PGClient, i, off int) error {
+		id := int64((off+i)%cfg.Items) + 1
+		_, err := c.QueryPreparedInt("conc_pt_sel", id)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	metrics = append(metrics, selMetric)
+
+	concBaseID := int64(cfg.Items + cfg.WriteOps + 1)
+	insName := fmt.Sprintf("OLTP (%dc): Concurrent Durable INSERT (autocommit)", conns)
+	insMetric, err := runParallel(insName, func(w int, c *PGClient, i, off int) error {
+		id := concBaseID + int64(off+i)
+		doc := ftsDocs[(off+i)%len(ftsDocs)]
+		q := fmt.Sprintf("INSERT INTO items (id, grp, val, body) VALUES (%d, %d, %d, '%s')",
+			id, ((off+i)%cfg.Groups)+1, (off+i)*7, doc)
+		_, err := c.ExecSimple(q)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	metrics = append(metrics, insMetric)
+
+	updName := fmt.Sprintf("OLTP (%dc): Concurrent Durable UPDATE (autocommit)", conns)
+	updMetric, err := runParallel(updName, func(w int, c *PGClient, i, _ int) error {
+		id := int64(w*chunkSize+(i%chunkSize)) + 1
+		_, err := c.QueryPreparedInt("conc_upd_one", id)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	metrics = append(metrics, updMetric)
+
 	return metrics, nil
 }
 
