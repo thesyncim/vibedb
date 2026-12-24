@@ -344,6 +344,9 @@ func (c *Table) applyPrimaryBatch(batch *WriteBatch) (published bool, ticket uin
 	// delta checkpoint ineligible.
 	c.batchPrimaryAdmitted = c.batchPrimaryAdmitted[:0]
 	c.publishPrimaryBatch(staged)
+	if staged.tailSplit != nil && staged.tailSplit.nextRouter != nil {
+		c.advanceLeafDirLCITailLocked(staged.tailSplit.nextRouter, staged.generation)
+	}
 	c.markVRS1MutationsAfterPublishLocked(staged)
 	if c.buffered() {
 		// Buffered-visible deposits its already-published batch's redo record

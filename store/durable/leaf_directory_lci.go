@@ -15,6 +15,7 @@ const (
 	lciScratchMaxFences = 16384
 	lciScratchMaxPrefix = 256
 	lciInlinePrefixCap  = 32
+	lciTailCap          = 32
 )
 
 type leafDirLCIScratch struct {
@@ -73,6 +74,8 @@ type leafDirLCI struct {
 	keyLen     int // exact length required when uniformLen == true
 	maxKeyLen  int // len(prefix) + 8 when uniformLen == false
 	fences     []uint64
+	tailLen    int
+	tailFences [lciTailCap]uint64
 	model      *index.LearnedCDF
 	rankView   storeio.ResidentPrimaryRankView
 }
@@ -235,7 +238,94 @@ func (d *leafDirLCI) lookupRank(key []byte) (int, bool) {
 		return 0, false
 	}
 	// FindLeaf returns -1 for key < fences[0] (rank 0) and i for fences[i] (rank i+1).
+	if d.tailLen > 0 && uk >= d.tailFences[0] {
+		lo, hi := 0, d.tailLen
+		for lo+1 < hi {
+			mid := (lo + hi) >> 1
+			if uk >= d.tailFences[mid] {
+				lo = mid
+			} else {
+				hi = mid
+			}
+		}
+		return len(d.fences) + 1 + lo, true
+	}
 	return d.model.FindLeaf(uk, d.fences) + 1, true
+}
+
+// advanceLeafDirLCITailLocked extends the cached LCI1 directory in O(added)
+// time immediately after a proven rightmost tail split without rescanning
+// existing fences or rebuilding LearnedCDF. Falls back cleanly (leaving the
+// stale cache for the next full rebuild) whenever the appended fence is
+// ineligible or the inline tail buffer is full.
+func (c *Table) advanceLeafDirLCITailLocked(router *storeio.ResidentPrimaryRouter, generation uint64) {
+	if c == nil || router == nil {
+		return
+	}
+	dir := c.lciDir.Load()
+	if dir == nil || !dir.eligible || dir.routerLen < lciMinLeaves {
+		return
+	}
+	newLen := router.Len()
+	added := newLen - dir.routerLen
+	if added <= 0 || dir.tailLen+added > lciTailCap {
+		return
+	}
+	var nextTail [lciTailCap]uint64
+	copy(nextTail[:dir.tailLen], dir.tailFences[:dir.tailLen])
+	var prevFence uint64
+	if dir.tailLen > 0 {
+		prevFence = dir.tailFences[dir.tailLen-1]
+	} else {
+		prevFence = dir.fences[len(dir.fences)-1]
+	}
+	for i := range added {
+		rank := dir.routerLen - 1 + i
+		r, ok := router.RouteAtRank(rank)
+		if !ok {
+			return
+		}
+		f, ok := router.UpperFence(r)
+		if !ok || len(f) == 0 {
+			return
+		}
+		if !dir.uniformLen {
+			if len(f) < len(dir.prefix) {
+				return
+			}
+			suf := f[len(dir.prefix):]
+			if len(suf) > 8 || (len(suf) > 0 && suf[len(suf)-1] == 0) {
+				return
+			}
+		}
+		uf, ok := dir.encodeKey(f)
+		if !ok || uf <= prevFence {
+			return
+		}
+		nextTail[dir.tailLen+i] = uf
+		prevFence = uf
+	}
+	next := &leafDirLCI{
+		router:     router,
+		generation: generation,
+		routerLen:  newLen,
+		eligible:   true,
+		uniformLen: dir.uniformLen,
+		keyLen:     dir.keyLen,
+		maxKeyLen:  dir.maxKeyLen,
+		fences:     dir.fences,
+		tailLen:    dir.tailLen + added,
+		tailFences: nextTail,
+		model:      dir.model,
+		rankView:   router.BuildRankView(),
+	}
+	if len(dir.prefix) <= lciInlinePrefixCap {
+		copy(next.prefixBuf[:len(dir.prefix)], dir.prefix)
+		next.prefix = next.prefixBuf[:len(dir.prefix)]
+	} else {
+		next.prefix = dir.prefix
+	}
+	c.lciDir.Store(next)
 }
 
 func (c *Table) leafDirLCIFor(router *storeio.ResidentPrimaryRouter, generation uint64) *leafDirLCI {
