@@ -286,3 +286,78 @@ func TestBP128DeltaZeroAllocsWarm(t *testing.T) {
 		}
 	}
 }
+
+func TestBP128DeltaLaterBlockTopKRegression(t *testing.T) {
+	// Place low-scoring tf=1 base docs in early blocks and high-scoring tf=5
+	// short base docs in later blocks with an active delta overlay (tombstone +
+	// insert) so liveAvgLen differs from base.avgDocLen.
+	builder := NewBP128Builder(ConfigSimple)
+	const baseDocs = 1024
+	for d := range baseDocs {
+		switch d {
+		case 700:
+			builder.AddDocBytes([]byte("alpha alpha alpha alpha alpha"))
+		case 850:
+			builder.AddDocBytes([]byte("alpha alpha alpha beta beta"))
+		case 950:
+			builder.AddDocBytes([]byte("alpha alpha alpha alpha gamma"))
+		default:
+			if d%3 == 0 {
+				builder.AddDocBytes([]byte("alpha beta pad1 pad2 pad3 pad4 pad5 pad6 pad7 pad8"))
+			} else {
+				builder.AddDocBytes([]byte("alpha gamma pad1 pad2 pad3 pad4 pad5 pad6 pad7 pad8 pad9 pad10"))
+			}
+		}
+	}
+	base := builder.Build()
+	delta := NewBP128DeltaOverlay(base.NumDocs())
+	delta.Kill(5, base.DocLen(5))
+	delta.Kill(12, base.DocLen(12))
+	var tsv TSVector
+	ToTSVectorBytesInto(&tsv, ConfigSimple, []byte("alpha deltaextra pad1 pad2 pad3 pad4 pad5"))
+	delta.AddTSVector(&tsv)
+
+	var sc BP128Scratch
+	for _, qs := range []string{"alpha", "alpha | beta", "alpha & gamma", "alpha & !beta"} {
+		q := mustParseTSQuery(t, qs)
+		exhaustive, handled, err := SearchBM25ExactWithDeltaInto(base, delta, q, baseDocs+delta.DeltaDocs(), nil, &sc)
+		if err != nil || !handled {
+			t.Fatalf("exhaustive %q: handled=%v err=%v", qs, handled, err)
+		}
+		for _, k := range []int{1, 2, 5} {
+			got, gHandled, gErr := SearchBM25ExactWithDeltaInto(base, delta, q, k, nil, &sc)
+			if gErr != nil || !gHandled {
+				t.Fatalf("query %q k=%d: handled=%v err=%v", qs, k, gHandled, gErr)
+			}
+			want := exhaustive
+			if len(want) > k {
+				want = want[:k]
+			}
+			if len(got) != len(want) {
+				t.Fatalf("query %q k=%d: len got=%d want=%d", qs, k, len(got), len(want))
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("query %q k=%d hit[%d]: got=%+v want=%+v", qs, k, i, got[i], want[i])
+				}
+			}
+		}
+		hits := make([]BM25Hit, 0, 5)
+		for range 5 {
+			hits, _, err = SearchBM25ExactWithDeltaInto(base, delta, q, 5, hits[:0], &sc)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		allocs := testing.AllocsPerRun(50, func() {
+			var err error
+			hits, _, err = SearchBM25ExactWithDeltaInto(base, delta, q, 5, hits[:0], &sc)
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("query %q: got %.2f allocs/run, want 0.00", qs, allocs)
+		}
+	}
+}
