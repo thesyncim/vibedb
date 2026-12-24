@@ -1,22 +1,16 @@
 package durable
 
 import (
-	"bytes"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
-// primaryMutationCombineWindow is intentionally short. It is long enough for
-// callers that arrived together at a synchronous writer to join one batch, but
-// far below the device-fence latency this path is meant to amortize. A lone
-// synchronous mutation still pays its normal journal barrier once.
-const primaryMutationCombineWindow = 50 * time.Microsecond
-
-const primaryMutationCombinerMaxGroup = 64
+const primaryMutationCombinerMaxGroup = groupCommitMaxBatch
 
 // primaryMutationPoolMaxBufBytes caps the per-request key/value buffer capacity
 // retained in primaryMutationRequestPool so occasional oversized writes never
@@ -31,10 +25,12 @@ const (
 )
 
 type primaryMutationRequest struct {
-	kind     primaryMutationKind
-	borrowed bool // caller retains key/value until done fires; skip copy & clear
-	key      []byte
-	value    []byte
+	kind        primaryMutationKind
+	borrowed    bool // caller retains key/value until done fires; skip copy & clear
+	promoted    bool // outgoing leader transferred leadership to this waiter
+	needsDirect bool // fallback outside c.writer after pre-publish isolation
+	key         []byte
+	value       []byte
 
 	created bool
 	deleted bool
@@ -67,6 +63,8 @@ func acquirePrimaryMutationRequest(
 	}
 	req.created = false
 	req.deleted = false
+	req.promoted = false
+	req.needsDirect = false
 	req.err = nil
 	return req
 }
@@ -77,6 +75,8 @@ func acquirePrimaryMutationRequestBorrowed(
 	req := primaryMutationRequestPool.Get().(*primaryMutationRequest)
 	req.kind = kind
 	req.borrowed = true
+	req.promoted = false
+	req.needsDirect = false
 	req.key = key
 	req.value = value
 	req.created = false
@@ -89,6 +89,8 @@ func releasePrimaryMutationRequest(req *primaryMutationRequest) {
 	req.kind = 0
 	req.created = false
 	req.deleted = false
+	req.promoted = false
+	req.needsDirect = false
 	req.err = nil
 	if req.borrowed {
 		req.borrowed = false
@@ -112,28 +114,41 @@ func releasePrimaryMutationRequest(req *primaryMutationRequest) {
 	primaryMutationRequestPool.Put(req)
 }
 
-// primaryMutationCombiner is a bounded arrival queue. It is only used for the
-// journal-backed synchronous lane, where a group can replace N journal appends
-// and N barriers with one batch append and one barrier. The queue is not a
-// reader-visible structure: one worker drains it into Table.Update, whose
-// existing one-root publication keeps the group's state atomic.
+// primaryMutationCombiner is a bounded arrival queue for synchronous
+// leader-follower WAL group commit. Zero background goroutines are spawned: the
+// first contending caller becomes the leader on its own goroutine, drains all
+// waiters that arrived while the previous F_FULLFSYNC was in flight, commits
+// them in one coalesced journal batch and one F_FULLFSYNC, signals followers,
+// and hands leadership directly to the next queued waiter if any.
 type primaryMutationCombiner struct {
-	mu       sync.Mutex
-	cond     *sync.Cond
-	queue    []*primaryMutationRequest
-	group    []*primaryMutationRequest
-	capacity int
-	groupMax int
-	byteMax  int
-	waiters  int
-	running  bool
-	closed   bool
+	// leaderState encodes: 0 = idle, -1 = leader active, >0 = unix nanos
+	// deadline for post-wave burst affinity (prevents newly woken writers from
+	// stealing a solo F_FULLFSYNC right after a contended batch).
+	leaderState   atomic.Int64
+	queueLen      atomic.Int32
+	lastBatchSize atomic.Int32
+	closedFlag    atomic.Bool
+	mu            sync.Mutex
+	cond          *sync.Cond
+	queue         []*primaryMutationRequest
+	group         []*primaryMutationRequest
+	seen          []primaryMutationPresence
+	seenTable     [groupCommitSeenBuckets]int16
+	seenKeys      [groupCommitMaxBatch]uint16
+	seenUsed      int
+	seenReady     bool
+	capacity      int
+	groupMax      int
+	byteMax       int
+	waiters       int
+	running       bool
+	closed        bool
 }
 
 func newPrimaryMutationCombiner(
 	queueSlots, groupMax, byteMax int,
 ) *primaryMutationCombiner {
-	capacity := fileVisibilitySlots(queueSlots)
+	capacity := max(fileVisibilitySlots(queueSlots), min(groupMax, primaryMutationCombinerMaxGroup))
 	groupMax = min(groupMax, capacity, primaryMutationCombinerMaxGroup)
 	if groupMax < 1 {
 		groupMax = 1
@@ -141,6 +156,7 @@ func newPrimaryMutationCombiner(
 	combiner := &primaryMutationCombiner{
 		queue:    make([]*primaryMutationRequest, 0, capacity),
 		group:    make([]*primaryMutationRequest, 0, groupMax),
+		seen:     make([]primaryMutationPresence, 0, groupMax),
 		capacity: capacity,
 		groupMax: groupMax,
 		byteMax:  byteMax,
@@ -180,6 +196,13 @@ func (c *Table) shouldQueuePrimaryMutation(key, value []byte) bool {
 		len(value) > c.options.InlineValueBytes) {
 		return false
 	}
+	if st := c.mutationCombiner.leaderState.Load(); st != 0 {
+		if st < 0 || time.Now().UnixNano() < st {
+			return true
+		}
+		c.mutationCombiner.leaderState.CompareAndSwap(st, 0)
+		c.mutationCombiner.lastBatchSize.Store(0)
+	}
 	if c.writer.TryLock() {
 		c.writer.Unlock()
 		return false
@@ -191,12 +214,27 @@ func (c *Table) submitPrimaryMutation(
 	kind primaryMutationKind,
 	key, value []byte,
 ) (created, deleted bool, err error) {
-	// Caller blocks on <-request.done before returning, so borrowing key/value
-	// eliminates 2x memcpy, 2x clear, and pinned pooled payload buffers.
+	// Caller blocks until completion (or runs as leader itself), so borrowing
+	// key/value eliminates 2x memcpy, 2x clear, and pinned payload buffers.
 	request := acquirePrimaryMutationRequestBorrowed(kind, key, value)
 
 	combiner := c.mutationCombiner
 	combiner.mu.Lock()
+	if combiner.closed {
+		combiner.mu.Unlock()
+		releasePrimaryMutationRequest(request)
+		return false, false, ErrClosed
+	}
+	if !combiner.running {
+		combiner.running = true
+		combiner.leaderState.Store(-1)
+		c.mutationWait.Add(1)
+		combiner.mu.Unlock()
+		c.runGroupCommitLeader(request)
+		created, deleted, err = request.created, request.deleted, request.err
+		releasePrimaryMutationRequest(request)
+		return created, deleted, err
+	}
 	for len(combiner.queue) >= combiner.capacity && !combiner.closed {
 		combiner.waiters++
 		combiner.cond.Wait()
@@ -207,37 +245,28 @@ func (c *Table) submitPrimaryMutation(
 		releasePrimaryMutationRequest(request)
 		return false, false, ErrClosed
 	}
-	combiner.queue = append(combiner.queue, request)
 	if !combiner.running {
 		combiner.running = true
+		combiner.leaderState.Store(-1)
 		c.mutationWait.Add(1)
-		go c.runPrimaryMutationCombiner()
+		combiner.mu.Unlock()
+		c.runGroupCommitLeader(request)
+		created, deleted, err = request.created, request.deleted, request.err
+		releasePrimaryMutationRequest(request)
+		return created, deleted, err
 	}
+	combiner.queue = append(combiner.queue, request)
+	combiner.queueLen.Store(int32(len(combiner.queue)))
 	combiner.mu.Unlock()
 
 	<-request.done
+	if request.promoted {
+		request.promoted = false
+		c.runGroupCommitLeader(request)
+	}
 	created, deleted, err = request.created, request.deleted, request.err
 	releasePrimaryMutationRequest(request)
 	return created, deleted, err
-}
-
-func (c *Table) runPrimaryMutationCombiner() {
-	defer c.mutationWait.Done()
-	for {
-		// Let concurrent callers already inside the API reach the bounded queue.
-		// This is the only intentional wait in this lane; the normal single-writer
-		// path remains unchanged for non-synchronous tables.
-		time.Sleep(primaryMutationCombineWindow)
-		group := c.takePrimaryMutationGroup()
-		if len(group) == 0 {
-			return
-		}
-		c.applyPrimaryMutationGroup(group)
-		for i, request := range group {
-			group[i] = nil
-			request.signal()
-		}
-	}
 }
 
 func (c *Table) takePrimaryMutationGroup() []*primaryMutationRequest {
@@ -246,6 +275,8 @@ func (c *Table) takePrimaryMutationGroup() []*primaryMutationRequest {
 	defer combiner.mu.Unlock()
 	if len(combiner.queue) == 0 {
 		combiner.running = false
+		combiner.leaderState.Store(0)
+		combiner.queueLen.Store(0)
 		if combiner.waiters > 0 {
 			combiner.cond.Broadcast()
 		}
@@ -271,146 +302,12 @@ func (c *Table) takePrimaryMutationGroup() []*primaryMutationRequest {
 	}
 	clear(combiner.queue[remaining:])
 	combiner.queue = combiner.queue[:remaining]
+	combiner.queueLen.Store(int32(remaining))
 	combiner.group = group
 	if combiner.waiters > 0 {
 		combiner.cond.Broadcast()
 	}
 	return group
-}
-
-func (c *Table) applyPrimaryMutationGroup(
-	group []*primaryMutationRequest,
-) {
-	if len(group) == 1 {
-		c.applyPrimaryMutationDirect(group[0])
-		return
-	}
-	if !c.primaryMutationCombinerEligible() {
-		for _, request := range group {
-			c.applyPrimaryMutationDirect(request)
-		}
-		return
-	}
-
-	// Pre-validate key/value bounds and JSON syntax outside c.writer so only
-	// schema checking (which reuses c.schemaIndexScratch) runs under the lock.
-	validCount := 0
-	for _, request := range group {
-		if request.err = c.validatePrimaryMutationPayload(request); request.err == nil {
-			validCount++
-		}
-	}
-	if validCount == 0 {
-		return
-	}
-
-	// A prior one-document fast-path mutation may have left the bounded resident
-	// overlay pending. Fold it first so Update starts from a canonical leaf image;
-	// the fold is device-silent on this journal-backed lane because those records
-	// were already synced before their original publication.
-	if c.primaryUnifiedOverlay.hasPending() {
-		c.writer.Lock()
-		foldErr := c.materializePrimaryOverlayPressureLocked()
-		c.writer.Unlock()
-		if foldErr != nil {
-			for _, request := range group {
-				if request.err == nil {
-					request.err = foldErr
-				}
-			}
-			return
-		}
-	}
-
-	batchErr := c.updatePrimaryBatchPrivate(func(batch *WriteBatch) error {
-		var seen [64]primaryMutationPresence
-		seenCount := 0
-		for _, request := range group {
-			if request.err != nil {
-				continue
-			}
-			if request.kind == primaryMutationPut && !c.options.OpaqueValues {
-				if request.err = c.validatePrimarySchema(request.value); request.err != nil {
-					continue
-				}
-			}
-			present := false
-			seenAt := -1
-			for at := 0; at < seenCount; at++ {
-				if bytes.Equal(seen[at].key, request.key) {
-					seenAt = at
-					present = seen[at].present
-					break
-				}
-			}
-			if seenAt < 0 {
-				var presentErr error
-				present, presentErr = c.primaryKeyPresentLocked(request.key)
-				if presentErr != nil {
-					request.err = presentErr
-					continue
-				}
-				seen[seenCount] = primaryMutationPresence{
-					key:     request.key,
-					present: present,
-				}
-				seenCount++
-			}
-			switch request.kind {
-			case primaryMutationPut:
-				request.created = !present
-				if seenAt < 0 {
-					seen[seenCount-1].present = true
-				} else {
-					seen[seenAt].present = true
-				}
-				err := batch.Put(request.key, request.value)
-				if err != nil {
-					request.err = err
-				}
-			case primaryMutationDelete:
-				request.deleted = present
-				if seenAt < 0 {
-					seen[seenCount-1].present = false
-				} else {
-					seen[seenAt].present = false
-				}
-				err := batch.Delete(request.key)
-				if err != nil {
-					request.err = err
-				}
-			default:
-				request.err = errors.New("vibedb: invalid primary mutation kind")
-			}
-		}
-		return nil
-	})
-	if batchErr == nil {
-		return
-	}
-	// A live online-index race or a defensive lane change means no callback ran;
-	// retry those requests through the exact single-document path. Other errors
-	// may follow publication and therefore must be returned, never replayed.
-	if errors.Is(batchErr, ErrPrimaryBatchUnsupportedLane) {
-		for _, request := range group {
-			if request.err == nil {
-				c.applyPrimaryMutationDirect(request)
-			}
-		}
-		return
-	}
-	for _, request := range group {
-		if request.err == nil {
-			request.created = false
-			request.deleted = false
-			request.err = batchErr
-		}
-	}
-}
-
-type primaryMutationPresence struct {
-	key     []byte
-	present bool
 }
 
 func (c *Table) validatePrimaryMutationPayload(
@@ -509,15 +406,24 @@ func (c *Table) applyPrimaryMutationDirect(
 	}
 }
 
+type primaryMutationPresence struct {
+	key     []byte
+	present bool
+}
+
 func (c *primaryMutationCombiner) stop() []*primaryMutationRequest {
 	c.mu.Lock()
 	c.closed = true
+	c.closedFlag.Store(true)
+	c.leaderState.Store(0)
+	c.lastBatchSize.Store(0)
 	var pending []*primaryMutationRequest
 	if len(c.queue) != 0 {
 		pending = make([]*primaryMutationRequest, len(c.queue))
 		copy(pending, c.queue)
 		clear(c.queue)
 		c.queue = c.queue[:0]
+		c.queueLen.Store(0)
 	}
 	c.cond.Broadcast()
 	c.mu.Unlock()
