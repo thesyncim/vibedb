@@ -18,6 +18,7 @@ type Config struct {
 	WriteOps  int
 	Conns     int
 	ConcOps   int
+	Pipe      int
 }
 
 // DefaultConfig returns a balanced live benchmark configuration that runs
@@ -32,6 +33,7 @@ func DefaultConfig() Config {
 		FTSIters:  50,
 		WriteOps:  100,
 		Conns:     16,
+		Pipe:      16,
 	}
 }
 
@@ -327,6 +329,209 @@ func RunConcurrentBenchmarks(engine, addr, user, database string, primary *PGCli
 		return nil, err
 	}
 	metrics = append(metrics, updMetric)
+
+	return metrics, nil
+}
+
+// RunUnixAndPipelineBenchmarks runs multi-connection AF_UNIX OLTP rows and
+// PGv3 pipeline-mode rows (using AF_UNIX when unixSock is non-empty, or TCP
+// addr otherwise). Callers should close any previously open primary client
+// first so total open connections remains exactly cfg.Conns.
+func RunUnixAndPipelineBenchmarks(engine, addr, unixSock, user, database string, cfg Config) ([]Metric, error) {
+	if cfg.Conns <= 0 || cfg.ConcOps <= 0 {
+		return nil, nil
+	}
+	if unixSock == "" && cfg.Pipe <= 0 {
+		return nil, nil
+	}
+	conns := cfg.Conns
+	totalOps := cfg.ConcOps
+	if cfg.Items < conns {
+		return nil, fmt.Errorf("%s unix/pipe: items=%d must be >= conns=%d", engine, cfg.Items, conns)
+	}
+
+	dial := func() (*PGClient, error) {
+		if unixSock != "" {
+			return DialUnix(unixSock, user, database, 5*time.Second)
+		}
+		return DialPG(addr, user, database, 5*time.Second)
+	}
+
+	clients := make([]*PGClient, conns)
+	defer func() {
+		for _, c := range clients {
+			if c != nil {
+				_ = c.Close()
+			}
+		}
+	}()
+	for i := range conns {
+		c, err := dial()
+		if err != nil {
+			return nil, fmt.Errorf("%s unix/pipe dial worker %d: %w", engine, i, err)
+		}
+		clients[i] = c
+	}
+
+	for w, c := range clients {
+		if err := c.Prepare("up_pt_sel", "SELECT id, grp, val, body FROM items WHERE id = $1"); err != nil {
+			return nil, fmt.Errorf("%s unix/pipe prepare up_pt_sel worker %d: %w", engine, w, err)
+		}
+		if err := c.Prepare("up_upd_one", "UPDATE items SET val = val + 1 WHERE id = $1"); err != nil {
+			return nil, fmt.Errorf("%s unix/pipe prepare up_upd_one worker %d: %w", engine, w, err)
+		}
+		if _, err := c.QueryPreparedInt("up_pt_sel", int64(w)+1); err != nil {
+			return nil, fmt.Errorf("%s unix/pipe warmup worker %d: %w", engine, w, err)
+		}
+	}
+
+	baseOps := totalOps / conns
+	remOps := totalOps % conns
+	workerOps := make([]int, conns)
+	workerStart := make([]int, conns)
+	offset := 0
+	for w := range conns {
+		n := baseOps
+		if w < remOps {
+			n++
+		}
+		workerOps[w] = n
+		workerStart[w] = offset
+		offset += n
+	}
+
+	runParallel := func(name string, fn func(w int, c *PGClient, n, off int) error) (Metric, error) {
+		var ready, wg sync.WaitGroup
+		start := make(chan struct{})
+		errs := make([]error, conns)
+		ready.Add(conns)
+		wg.Add(conns)
+		for w := range conns {
+			go func(worker int) {
+				defer wg.Done()
+				c := clients[worker]
+				n := workerOps[worker]
+				off := workerStart[worker]
+				ready.Done()
+				<-start
+				if err := fn(worker, c, n, off); err != nil {
+					errs[worker] = fmt.Errorf("%s %s worker %d: %w", engine, name, worker, err)
+				}
+			}(w)
+		}
+		ready.Wait()
+		t0 := time.Now()
+		close(start)
+		wg.Wait()
+		elapsed := time.Since(t0)
+		for _, err := range errs {
+			if err != nil {
+				return Metric{}, err
+			}
+		}
+		rate := float64(totalOps) / elapsed.Seconds()
+		return Metric{Name: name, Unit: "ops/s", Value: rate, Rows: int64(totalOps), Higher: true}, nil
+	}
+
+	var metrics []Metric
+	chunkSize := cfg.Items / conns
+
+	if unixSock != "" {
+		selName := fmt.Sprintf("OLTP (%dc, AF_UNIX): Concurrent Point SELECT (id=$1)", conns)
+		selMetric, err := runParallel(selName, func(w int, c *PGClient, n, off int) error {
+			for i := range n {
+				id := int64((off+i)%cfg.Items) + 1
+				if _, err := c.QueryPreparedInt("up_pt_sel", id); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		metrics = append(metrics, selMetric)
+
+		unixBaseID := int64(cfg.Items + cfg.WriteOps + cfg.ConcOps + 1)
+		insName := fmt.Sprintf("OLTP (%dc, AF_UNIX): Concurrent Durable INSERT (autocommit)", conns)
+		insMetric, err := runParallel(insName, func(w int, c *PGClient, n, off int) error {
+			for i := range n {
+				id := unixBaseID + int64(off+i)
+				doc := ftsDocs[(off+i)%len(ftsDocs)]
+				q := fmt.Sprintf("INSERT INTO items (id, grp, val, body) VALUES (%d, %d, %d, '%s')",
+					id, ((off+i)%cfg.Groups)+1, (off+i)*7, doc)
+				if _, err := c.ExecSimple(q); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		metrics = append(metrics, insMetric)
+
+		updName := fmt.Sprintf("OLTP (%dc, AF_UNIX): Concurrent Durable UPDATE (autocommit)", conns)
+		updMetric, err := runParallel(updName, func(w int, c *PGClient, n, _ int) error {
+			for i := range n {
+				id := int64(w*chunkSize+(i%chunkSize)) + 1
+				if _, err := c.QueryPreparedInt("up_upd_one", id); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		metrics = append(metrics, updMetric)
+	}
+
+	if cfg.Pipe > 0 {
+		selName := fmt.Sprintf("OLTP (%dc, pipe=%d): Pipelined Point SELECT (id=$1)", conns, cfg.Pipe)
+		selMetric, err := runParallel(selName, func(w int, c *PGClient, n, off int) error {
+			ids := make([]int64, 0, cfg.Pipe)
+			for i := 0; i < n; i += cfg.Pipe {
+				end := min(i+cfg.Pipe, n)
+				ids = ids[:0]
+				for j := i; j < end; j++ {
+					ids = append(ids, int64((off+j)%cfg.Items)+1)
+				}
+				rows, err := c.QueryPreparedIntPipeline("up_pt_sel", ids)
+				if err != nil {
+					return err
+				}
+				if rows != int64(len(ids)) {
+					return fmt.Errorf("expected %d rows, got %d", len(ids), rows)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		metrics = append(metrics, selMetric)
+
+		updName := fmt.Sprintf("OLTP (%dc, pipe=%d): Pipelined Durable UPDATE (autocommit)", conns, cfg.Pipe)
+		updMetric, err := runParallel(updName, func(w int, c *PGClient, n, _ int) error {
+			ids := make([]int64, 0, cfg.Pipe)
+			for i := 0; i < n; i += cfg.Pipe {
+				end := min(i+cfg.Pipe, n)
+				ids = ids[:0]
+				for j := i; j < end; j++ {
+					ids = append(ids, int64(w*chunkSize+(j%chunkSize))+1)
+				}
+				if _, err := c.QueryPreparedIntPipeline("up_upd_one", ids); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		metrics = append(metrics, updMetric)
+	}
 
 	return metrics, nil
 }

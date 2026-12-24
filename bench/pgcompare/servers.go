@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -20,16 +21,19 @@ var ErrPostgresNotFound = errors.New("pgcompare: initdb/postgres not found in PA
 
 // ServerProcess tracks an isolated child database server process.
 type ServerProcess struct {
-	Name      string
-	Addr      string
-	DataDir   string
-	Database  string
-	User      string
-	cmd       *exec.Cmd
-	peakRSSKB atomic.Int64
-	stopPoll  chan struct{}
-	pollDone  chan struct{}
-	stopped   bool
+	Name       string
+	Addr       string
+	UnixSocket string
+	DataDir    string
+	Database   string
+	User       string
+	sockDir    string
+	cleanupDir bool
+	cmd        *exec.Cmd
+	peakRSSKB  atomic.Int64
+	stopPoll   chan struct{}
+	pollDone   chan struct{}
+	stopped    bool
 }
 
 // FindPostgresBinaries resolves initdb and postgres from PATH (falling back
@@ -110,11 +114,42 @@ func StartNativePostgresWithSync(baseDir, walSyncMethod string) (*ServerProcess,
 	if err != nil {
 		return nil, err
 	}
+	pgSockDir := ""
+	unixSock := ""
+	cleanupSockDir := false
+	if runtime.GOOS != "windows" {
+		shortName := "ps"
+		if walSyncMethod != "" {
+			shortName = "psw"
+		}
+		pgSockDir = filepath.Join(baseDir, shortName)
+		cand := filepath.Join(pgSockDir, fmt.Sprintf(".s.PGSQL.%d", port))
+		if len(cand) >= 100 {
+			tmpSock, tmpErr := os.MkdirTemp("", "vpgs-")
+			if tmpErr == nil {
+				pgSockDir = tmpSock
+				cleanupSockDir = true
+				cand = filepath.Join(pgSockDir, fmt.Sprintf(".s.PGSQL.%d", port))
+			}
+		}
+		if len(cand) < 100 {
+			if err := os.MkdirAll(pgSockDir, 0o700); err != nil {
+				return nil, err
+			}
+			unixSock = cand
+		} else {
+			if cleanupSockDir {
+				_ = os.RemoveAll(pgSockDir)
+			}
+			pgSockDir = ""
+			cleanupSockDir = false
+		}
+	}
 	args := []string{
 		"-D", dataDir,
 		"-h", "127.0.0.1",
 		"-p", strconv.Itoa(port),
-		"-k", "",
+		"-k", pgSockDir,
 		"-c", "fsync=on",
 		"-c", "synchronous_commit=on",
 		"-c", "max_connections=16",
@@ -130,18 +165,24 @@ func StartNativePostgresWithSync(baseDir, walSyncMethod string) (*ServerProcess,
 	cmd.Stdout = &pgLog
 	cmd.Stderr = &pgLog
 	if err := cmd.Start(); err != nil {
+		if cleanupSockDir {
+			_ = os.RemoveAll(pgSockDir)
+		}
 		return nil, fmt.Errorf("postgres start failed: %v", err)
 	}
 
 	sp := &ServerProcess{
-		Name:     name,
-		Addr:     addr,
-		DataDir:  dataDir,
-		Database: "postgres",
-		User:     "postgres",
-		cmd:      cmd,
-		stopPoll: make(chan struct{}),
-		pollDone: make(chan struct{}),
+		Name:       name,
+		Addr:       addr,
+		UnixSocket: unixSock,
+		DataDir:    dataDir,
+		Database:   "postgres",
+		User:       "postgres",
+		sockDir:    pgSockDir,
+		cleanupDir: cleanupSockDir,
+		cmd:        cmd,
+		stopPoll:   make(chan struct{}),
+		pollDone:   make(chan struct{}),
 	}
 	sp.startRSSPoller()
 	if err := waitPGReady(addr, "postgres", "postgres", 15*time.Second); err != nil {
@@ -174,9 +215,37 @@ func StartVibeDBServerWithSync(binPath, baseDir, walSyncMethod string) (*ServerP
 	if err != nil {
 		return nil, err
 	}
+	vibeSockDir := ""
+	unixSock := ""
+	cleanupSockDir := false
+	if runtime.GOOS != "windows" {
+		sockFile := "vs.sock"
+		if walSyncMethod != "" && walSyncMethod != "auto" {
+			sockFile = "vsw.sock"
+		}
+		cand := filepath.Join(baseDir, sockFile)
+		if len(cand) >= 100 {
+			tmpSock, tmpErr := os.MkdirTemp("", "vvdb-")
+			if tmpErr == nil {
+				vibeSockDir = tmpSock
+				cleanupSockDir = true
+				cand = filepath.Join(vibeSockDir, "v.sock")
+			}
+		}
+		if len(cand) < 100 {
+			unixSock = cand
+		} else if cleanupSockDir {
+			_ = os.RemoveAll(vibeSockDir)
+			vibeSockDir = ""
+			cleanupSockDir = false
+		}
+	}
 	args := []string{
 		"-addr", addr,
 		"-dir", dataDir,
+	}
+	if unixSock != "" {
+		args = append(args, "-unix-sock", unixSock)
 	}
 	if walSyncMethod != "" {
 		args = append(args, "-wal-sync-method", walSyncMethod)
@@ -186,18 +255,24 @@ func StartVibeDBServerWithSync(binPath, baseDir, walSyncMethod string) (*ServerP
 	cmd.Stdout = &srvLog
 	cmd.Stderr = &srvLog
 	if err := cmd.Start(); err != nil {
+		if cleanupSockDir {
+			_ = os.RemoveAll(vibeSockDir)
+		}
 		return nil, fmt.Errorf("vibesrv start failed: %w", err)
 	}
 
 	sp := &ServerProcess{
-		Name:     name,
-		Addr:     addr,
-		DataDir:  dataDir,
-		Database: "bench",
-		User:     "postgres",
-		cmd:      cmd,
-		stopPoll: make(chan struct{}),
-		pollDone: make(chan struct{}),
+		Name:       name,
+		Addr:       addr,
+		UnixSocket: unixSock,
+		DataDir:    dataDir,
+		Database:   "bench",
+		User:       "postgres",
+		sockDir:    vibeSockDir,
+		cleanupDir: cleanupSockDir,
+		cmd:        cmd,
+		stopPoll:   make(chan struct{}),
+		pollDone:   make(chan struct{}),
 	}
 	sp.startRSSPoller()
 	if err := waitPGReady(addr, "postgres", "bench", 15*time.Second); err != nil {
@@ -284,6 +359,9 @@ func (sp *ServerProcess) Stop() error {
 	}
 	if maxKB := rusageMaxRSSKB(sp.cmd.ProcessState); maxKB > sp.peakRSSKB.Load() {
 		sp.peakRSSKB.Store(maxKB)
+	}
+	if sp.cleanupDir && sp.sockDir != "" {
+		_ = os.RemoveAll(sp.sockDir)
 	}
 	return waitErr
 }

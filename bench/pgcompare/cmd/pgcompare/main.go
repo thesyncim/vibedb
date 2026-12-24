@@ -27,6 +27,7 @@ func main() {
 	flag.IntVar(&cfg.WriteOps, "write-ops", cfg.WriteOps, "durable write ops")
 	flag.IntVar(&cfg.Conns, "conns", cfg.Conns, "parallel TCP connections for concurrent OLTP rows (0 disables, max 16)")
 	flag.IntVar(&cfg.ConcOps, "conc-ops", cfg.ConcOps, "total ops per concurrent OLTP workload (0 uses 2000 for fsync, 400 for fsync_writethrough)")
+	flag.IntVar(&cfg.Pipe, "pipe", cfg.Pipe, "PGv3 pipeline batch depth for pipelined OLTP rows (0 disables)")
 	flag.StringVar(&walSync, "wal-sync", walSync, "PostgreSQL wal_sync_method mode: auto (both on darwin, fsync elsewhere), both, fsync, or fsync_writethrough")
 	flag.Parse()
 
@@ -36,6 +37,10 @@ func main() {
 	}
 	if cfg.ConcOps < 0 {
 		fmt.Fprintf(os.Stderr, "pgcompare: invalid -conc-ops %d (want >= 0)\n", cfg.ConcOps)
+		os.Exit(2)
+	}
+	if cfg.Pipe < 0 {
+		fmt.Fprintf(os.Stderr, "pgcompare: invalid -pipe %d (want >= 0)\n", cfg.Pipe)
 		os.Exit(2)
 	}
 
@@ -188,6 +193,14 @@ func runEngine(name string, start func() (*pgcompare.ServerProcess, error), cfg 
 		}
 	}
 	_ = client.Close()
+	if runErr == nil && cfg.Conns > 0 && cfg.ConcOps > 0 && (srv.UnixSocket != "" || cfg.Pipe > 0) {
+		upMetrics, upErr := pgcompare.RunUnixAndPipelineBenchmarks(name, srv.Addr, srv.UnixSocket, srv.User, srv.Database, cfg)
+		if upErr != nil {
+			runErr = upErr
+		} else {
+			metrics = append(metrics, upMetrics...)
+		}
+	}
 	_ = srv.Stop()
 	if runErr != nil {
 		return pgcompare.EngineReport{}, runErr

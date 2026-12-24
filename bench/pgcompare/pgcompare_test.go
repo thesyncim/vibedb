@@ -119,6 +119,7 @@ func TestPGCompareLive(t *testing.T) {
 		WriteOps:  25,
 		Conns:     4,
 		ConcOps:   40,
+		Pipe:      8,
 	}
 
 	run := func(name string, start func() (*ServerProcess, error)) EngineReport {
@@ -142,6 +143,14 @@ func TestPGCompareLive(t *testing.T) {
 			}
 		}
 		_ = client.Close()
+		if runErr == nil && cfg.Conns > 0 && cfg.ConcOps > 0 && (srv.UnixSocket != "" || cfg.Pipe > 0) {
+			upMetrics, upErr := RunUnixAndPipelineBenchmarks(name, srv.Addr, srv.UnixSocket, srv.User, srv.Database, cfg)
+			if upErr != nil {
+				runErr = upErr
+			} else {
+				metrics = append(metrics, upMetrics...)
+			}
+		}
 		_ = srv.Stop()
 		if runErr != nil {
 			t.Fatalf("%s benchmark: %v", name, runErr)
