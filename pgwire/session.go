@@ -34,8 +34,10 @@ import (
 
 // A session is one client connection.
 type session struct {
-	server *Server
-	conn   net.Conn
+	server   *Server
+	conn     net.Conn
+	origConn net.Conn
+	blocking atomic.Pointer[blockingTCPConn]
 	// baseContext carries the immutable accepted-socket token and its dynamic
 	// continuation provider. It is captured after pgwire admission and reused
 	// for every backend operation, including an idle session's next query.
@@ -316,6 +318,7 @@ func (s *session) operationContext() context.Context {
 // not be reused for encrypted records.
 func (s *session) setTransport(conn net.Conn) {
 	s.conn = conn
+	s.origConn = conn
 	s.r = newReader(conn, 4<<10)
 	s.w = newWriter(conn, 8<<10)
 	// The accepted connection may carry a leftover startup/handshake deadline.
@@ -803,9 +806,58 @@ func (s *session) backendError(err error, sql string) *pgError {
 	return pg
 }
 
+// wakeBlockingTransport unblocks a session waiting in a blocking socket syscall.
+func (s *session) wakeBlockingTransport() {
+	if bt := s.blocking.Load(); bt != nil {
+		bt.Shutdown()
+	}
+}
+
+func (s *session) demoteBlockingTransport() {
+	bt := s.blocking.Load()
+	if bt == nil {
+		return
+	}
+	bt.Demote()
+	s.blocking.Store(nil)
+}
+
+func (s *session) tryPromoteBlocking() (*blockingTCPConn, bool) {
+	if s.server == nil || s.r == nil || s.w == nil {
+		return nil, false
+	}
+	if s.r.buffered() != 0 || s.w.bw.Buffered() != 0 {
+		return nil, false
+	}
+	bt, ok := tryPromoteBlockingTCP(&s.server.blockingConns, s.conn)
+	if !ok {
+		return nil, false
+	}
+	s.conn = bt
+	s.blocking.Store(bt)
+	s.r.br.Reset(bt)
+	s.w.bw.Reset(bt)
+	s.w.beforeWrite = func() {
+		if s.replyWaiter != nil {
+			s.replyWaiter.AwaitReply()
+		}
+		s.refreshWriteDeadline(bt, s.server.opts.WriteTimeout)
+	}
+	return bt, true
+}
+
+func (s *session) releaseBlocking(bt *blockingTCPConn) {
+	s.blocking.Store(nil)
+	s.conn = bt.orig
+	_ = bt.Close()
+}
+
 // loop runs the message loop until the client terminates or the connection
 // fails.
 func (s *session) loop() error {
+	if bt, ok := s.tryPromoteBlocking(); ok {
+		defer s.releaseBlocking(bt)
+	}
 	for {
 		txStatus := s.transactionStatus()
 		idleClean := txStatus == statusIdle && !s.failed && len(s.directPending) == 0 && s.w.bw.Buffered() == 0
@@ -829,6 +881,7 @@ func (s *session) loop() error {
 			s.txDeadline = time.Time{}
 		}
 		if idleClean && s.notifyListenCount > 0 && s.r.buffered() == 0 {
+			s.demoteBlockingTransport()
 			var idleDeadline time.Time
 			if wait > 0 {
 				idleDeadline = time.Now().Add(wait)
@@ -996,6 +1049,13 @@ func isTimeout(err error) bool {
 func (s *session) dispatch(tag byte, body []byte) error {
 	defer s.r.discardPending()
 	defer s.msg.releaseBodyViews()
+	if tag == msgBind && !s.failed && len(s.directPending) == 0 {
+		s.stampMessage()
+		if handled, ferr := s.tryFusedBindExecuteSyncRaw(body); handled {
+			s.endImplicitTransaction()
+			return ferr
+		}
+	}
 	if err := decodeFrontend(&s.msg, tag, body); err != nil {
 		code := sqlstateProtocolViolation
 		if errors.Is(err, errUnimplementedSubprotocol) {

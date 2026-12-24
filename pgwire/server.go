@@ -262,6 +262,7 @@ type Server struct {
 	drainRevision uint64
 	nextPID       int32
 	live          int
+	blockingConns atomic.Int32
 
 	// wg tracks in-flight sessions so Close can wait for them. Waiting is what
 	// makes Close a usable shutdown: a caller that closes the server and then
@@ -667,6 +668,7 @@ func (s *Server) Close() error {
 	}
 	for _, sess := range sessions {
 		sess.shutdownCancel()
+		sess.wakeBlockingTransport()
 	}
 	for _, c := range conns {
 		_ = c.Close()
@@ -850,8 +852,9 @@ func (s *Server) terminateBackendByPID(callerUser string, pid int32) bool {
 		return false
 	}
 	target.shutdownCancel()
-	if target.conn != nil {
-		_ = target.conn.Close()
+	target.wakeBlockingTransport()
+	if target.origConn != nil {
+		_ = target.origConn.Close()
 	}
 	return true
 }
