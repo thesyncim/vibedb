@@ -266,20 +266,20 @@ func (o *logicalOverlay) recordMutation(
 	mutation finalMutation,
 	descriptors []mutationValueDescriptor,
 ) error {
-	if !mutation.described || int(mutation.descriptorIndex) >= len(descriptors) {
+	if !mutation.isDescribed() || int(mutation.descriptorIndex) >= len(descriptors) {
 		return ErrInvalidTable
 	}
 	descriptor := &descriptors[mutation.descriptorIndex]
-	if !mutation.beforeFound && (descriptor.beforeLength != 0 ||
+	if !mutation.isBeforeFound() && (descriptor.beforeLength != 0 ||
 		descriptor.beforeDigest != ([sha256.Size]byte{})) ||
-		mutation.delete && (descriptor.afterLength != 0 ||
+		mutation.isDelete() && (descriptor.afterLength != 0 ||
 			descriptor.afterDigest != ([sha256.Size]byte{})) {
 		return ErrInvalidTable
 	}
 	return o.recordResolved(
-		mutation.key, mutation.value, mutation.delete,
-		true, mutation.beforeFound, descriptor.beforeLength, descriptor.beforeDigest,
-		!mutation.delete, descriptor.afterLength, descriptor.afterDigest,
+		mutation.key, mutation.value, mutation.isDelete(),
+		true, mutation.isBeforeFound(), descriptor.beforeLength, descriptor.beforeDigest,
+		!mutation.isDelete(), descriptor.afterLength, descriptor.afterDigest,
 	)
 }
 

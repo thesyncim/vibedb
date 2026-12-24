@@ -625,7 +625,7 @@ func (w *beforeImageWindow) recordChanges(
 		relation := relations[span.ordinal].id
 		for i := span.start; i < span.end; i++ {
 			change := &changes[i]
-			if !w.appendLocked(stamp, ts, applied, relation, change.key, change.before, change.beforeFound) {
+			if !w.appendLocked(stamp, ts, applied, relation, change.key, change.before, change.isBeforeFound()) {
 				w.resetLocked(after)
 				return
 			}
@@ -692,14 +692,14 @@ func (s *beforeImageStaging) accept(
 		relation := relations[span.ordinal].id
 		for i := span.start; i < span.end; i++ {
 			change := &plan.changes[i]
-			if !change.described || int(change.descriptorIndex) >= len(s.slots) {
+			if !change.isDescribed() || int(change.descriptorIndex) >= len(s.slots) {
 				return ErrInvalidTable
 			}
 			slot := s.slots[change.descriptorIndex]
 			keyStart := uint32(len(s.bytes))
 			s.bytes = append(s.bytes, change.key...)
 			s.pending = append(s.pending, beforeImagePending{
-				relation: relation, found: change.beforeFound,
+				relation: relation, found: change.isBeforeFound(),
 				keyStart: keyStart, keyLength: uint32(len(change.key)),
 				start: slot.start, length: slot.length, ts: ts, applied: applied,
 			})

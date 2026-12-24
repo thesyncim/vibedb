@@ -83,10 +83,10 @@ func (t CapturedTransition) MutationCount() int { return len(t.mutations) }
 func (t CapturedTransition) Mutation(index int) TransitionMutation {
 	mutation := &t.mutations[index]
 	result := TransitionMutation{Relation: mutation.relation, Key: mutation.key}
-	if mutation.beforeFound {
+	if mutation.isBeforeFound() {
 		result.Before = mutation.before
 	}
-	if !mutation.delete {
+	if !mutation.isDelete() {
 		result.After = mutation.value
 	}
 	return result
@@ -99,10 +99,10 @@ func (t CapturedTransition) Bounds() TransitionCaptureBounds {
 	for i := range t.mutations {
 		mutation := &t.mutations[i]
 		result.KeyBytes += uint64(len(mutation.key))
-		if mutation.beforeFound {
+		if mutation.isBeforeFound() {
 			result.BeforeBytes += uint64(len(mutation.before))
 		}
-		if !mutation.delete {
+		if !mutation.isDelete() {
 			result.AfterBytes += uint64(len(mutation.value))
 		}
 	}
@@ -593,7 +593,7 @@ func validCapturedTransition(t CapturedTransition) bool {
 		if len(mutation.key) == 0 ||
 			count > MaxDistinctMutations || relation == 0 ||
 			previous != nil && bytes.Compare(previous, mutation.key) >= 0 ||
-			!mutation.beforeFound && mutation.delete {
+			!mutation.isBeforeFound() && mutation.isDelete() {
 			return false
 		}
 		previous = mutation.key

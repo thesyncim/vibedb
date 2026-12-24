@@ -796,6 +796,7 @@ func appendSnapshotArtifactHeaderWithLimit(
 		cursor += copy(header[cursor:], manifestDigest[:])
 		for i := range relations {
 			relation := &relations[i]
+			clear(header[cursor : cursor+snapshotArtifactRelationFixedBytes])
 			binary.LittleEndian.PutUint16(header[cursor:cursor+2], uint16(relation.Relation))
 			header[cursor+2] = byte(relation.Kind)
 			binary.LittleEndian.PutUint16(header[cursor+4:cursor+6], uint16(len(relation.Table)))

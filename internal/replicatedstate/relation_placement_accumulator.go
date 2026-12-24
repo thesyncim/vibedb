@@ -214,7 +214,7 @@ func (m *Machine) nextRelationPlacements(
 			if !ok {
 				return next, ErrSchemaProfile
 			}
-			if mutation.beforeFound {
+			if mutation.isBeforeFound() {
 				beforeDigest := sha256.Sum256(mutation.before)
 				if err := next[ordinal].removeDescriptor(
 					point, mutation.key, uint64(len(mutation.before)), beforeDigest,
@@ -222,7 +222,7 @@ func (m *Machine) nextRelationPlacements(
 					return next, err
 				}
 			}
-			if !mutation.delete {
+			if !mutation.isDelete() {
 				next[ordinal].addRaw(point, mutation.key, mutation.value)
 			}
 		}
