@@ -315,10 +315,10 @@ func DirSizeKB(dir string) (int64, error) {
 
 // BuildVibeServerBinary builds bench/pgcompare/cmd/vibesrv into outPath using
 // opt-out tags for the standalone SQL comparison binary. Default builds
-// (`go build ./...`) remain full-featured with WASM UDFs, ColBERT, and
-// replication enabled.
+// (`go build ./...`) remain full-featured with WASM UDFs, ColBERT,
+// replication, and optional extensions enabled.
 func BuildVibeServerBinary(repoRoot, outPath string) error {
-	cmd := exec.Command("go", "build", "-tags", "nowasm,nocolbert,norepl,nograph", "-o", outPath, "./bench/pgcompare/cmd/vibesrv")
+	cmd := exec.Command("go", "build", "-tags", "nowasm,nocolbert,norepl,nograph,noext", "-o", outPath, "./bench/pgcompare/cmd/vibesrv")
 	cmd.Dir = repoRoot
 	var out bytes.Buffer
 	cmd.Stdout = &out

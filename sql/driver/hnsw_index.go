@@ -1,3 +1,5 @@
+//go:build !noext
+
 package driver
 
 import (
@@ -41,6 +43,8 @@ const (
 )
 
 var hnswMapMagic = [8]byte{'V', 'H', 'M', 'A', 'P', '0', '0', '1'}
+
+type hnswSearchResults = []hnsw.SearchResult
 
 type hnswIndexMeta struct {
 	Table          string `json:"table"`
@@ -638,46 +642,6 @@ func (d *database) persistHNSWCatalogLocked() error {
 		return fmt.Errorf("vibedb: encode HNSW catalog: %w", err)
 	}
 	return atomicWriteFile(d.hnswCatalogPath(), payload, d.directorySync)
-}
-
-func atomicWriteFile(path string, data []byte, syncDirFn func(string) error) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	cleanup = false
-	if syncDirFn != nil {
-		if err := syncDirFn(dir); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // saveMapFileLocked atomically persists the dense docID <-> storageKey mapping
@@ -2183,13 +2147,6 @@ func (p *hnswQueryPlan) release() {
 		p.filterStmt.Release()
 		p.filterStmt = nil
 	}
-}
-
-func unwrapScalarCast(e *sqlast.ScalarExpr) *sqlast.ScalarExpr {
-	for e != nil && e.Kind == sqlast.ScalarCast {
-		e = e.Left
-	}
-	return e
 }
 
 func extractHNSWDistanceOrder(sel *sqlast.SelectStmt) (colPath string, metric hnsw.Metric, qExpr *sqlast.ScalarExpr, ok bool) {

@@ -1,3 +1,5 @@
+//go:build !noext
+
 package driver
 
 import (
@@ -25,6 +27,11 @@ import (
 const trgmCatalogSidecarFilename = "trgm_indexes.json"
 
 var trgmMapMagic = [8]byte{'V', 'T', 'M', 'A', 'P', '0', '0', '1'}
+
+type (
+	trgmSearchScratchPtr = *trgm.SearchScratch
+	trgmHitSlice         = []trgm.Hit
+)
 
 type trgmIndexMeta struct {
 	Table         string `json:"table"`
