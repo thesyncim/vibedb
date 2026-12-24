@@ -18,7 +18,7 @@ func makePGClientFrame(rows, page int, withNulls bool) *wire.Frame {
 	regs := []string{"us-east-1", "eu-west-1", "ap-northeast-1"}
 	methods := []string{"GET /v1/rows", "POST /v1/batch", "DELETE /v1/item"}
 	codes := []string{"200", "201", "204", "500"}
-	base := int64(1_760_000_000_000 + page*rows*10)
+	base := int64(1_760_000_000_000) + int64(page*rows*10)
 
 	c0 := make([]int64, rows)
 	c1 := make([]int64, rows)

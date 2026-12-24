@@ -258,7 +258,7 @@ func TestStreamDictV2ZeroAllocs(t *testing.T) {
 	// 1. All 5 CSW1 structural kinds decode at 0 allocs/run warm (no 3,072 B alloc!).
 	rawRows := make([][]byte, rows)
 	for i := range rows {
-		rawRows[i] = fmt.Appendf(nil, "%08x%08x", i*2654435761, i*2246822519)
+		rawRows[i] = fmt.Appendf(nil, "%08x%08x", uint64(i)*2654435761, uint64(i)*2246822519)
 	}
 	for _, tc := range []struct {
 		name string

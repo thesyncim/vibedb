@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -267,22 +266,10 @@ func (sp *ServerProcess) Stop() error {
 		_ = sp.cmd.Process.Kill()
 		waitErr = <-done
 	}
-	if sp.cmd.ProcessState != nil {
-		if ru, ok := sp.cmd.ProcessState.SysUsage().(*syscall.Rusage); ok && ru != nil {
-			maxKB := rusageMaxRSSToKB(int64(ru.Maxrss))
-			if maxKB > sp.peakRSSKB.Load() {
-				sp.peakRSSKB.Store(maxKB)
-			}
-		}
+	if maxKB := rusageMaxRSSKB(sp.cmd.ProcessState); maxKB > sp.peakRSSKB.Load() {
+		sp.peakRSSKB.Store(maxKB)
 	}
 	return waitErr
-}
-
-func rusageMaxRSSToKB(maxrss int64) int64 {
-	if runtime.GOOS == "darwin" {
-		return maxrss / 1024 // Darwin reports bytes.
-	}
-	return maxrss // Linux reports KiB.
 }
 
 func readProcessRSSKB(pid int) int64 {
