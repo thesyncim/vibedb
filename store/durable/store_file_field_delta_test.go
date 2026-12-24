@@ -600,3 +600,245 @@ func TestWALRingConcurrentStressNoLostWakeup(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdateJSONIntFieldDirectBatchCrossConnCoalescingAndZeroAllocs(t *testing.T) {
+	prev := pageio.DefaultWALSyncMethod()
+	if err := pageio.SetDefaultWALSyncMethod(pageio.WALSyncFsync); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pageio.SetDefaultWALSyncMethod(prev) })
+
+	path := filepath.Join(t.TempDir(), "fd_batch_coal.db")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl, err := Create(f, Options{Durability: DurabilitySync, RecoveryJournal: true})
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	defer tbl.Close()
+
+	const numRows = 64
+	keys := make([][]byte, numRows)
+	for i := range numRows {
+		id := int64(i + 1)
+		keys[i] = orderedkey.AppendInt64Ascending(nil, id)
+		doc := []byte(fmt.Sprintf(`{"id":%d,"val":%d}`, id, 0))
+		if _, err := tbl.Put(keys[i], doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fk := []byte(`"val":`)
+	// Verify 0.00 allocs/run warm for uncontended UpdateJSONIntFieldDirectBatch (K=8).
+	warmOps := make([]FieldDeltaBatchOp, 8)
+	for i := range warmOps {
+		warmOps[i] = FieldDeltaBatchOp{
+			Key:      keys[i],
+			FieldKey: fk,
+			Op:       FieldDeltaAddInt64,
+			Operand:  1,
+		}
+	}
+	// Warm once so combiner & scratch buffers are initialized.
+	if err := tbl.UpdateJSONIntFieldDirectBatch(warmOps); err != nil {
+		t.Fatal(err)
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if err := tbl.UpdateJSONIntFieldDirectBatch(warmOps); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("UpdateJSONIntFieldDirectBatch(K=8) warm allocs = %.2f, want 0", allocs)
+	}
+
+	// Verify 16 concurrent goroutines x K=16 pipelined ops coalesce in fieldDeltaCombiner
+	// with exact per-key FIFO semantics and strictly fewer syncs than independent batches.
+	const workers = 16
+	const batchK = 16
+	const waves = 8
+	before := tbl.Stats()
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for w := range workers {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			ops := make([]FieldDeltaBatchOp, batchK)
+			for wave := range waves {
+				for j := range batchK {
+					row := (w*batchK + j + wave) % numRows
+					ops[j] = FieldDeltaBatchOp{
+						Key:      keys[row],
+						FieldKey: fk,
+						Op:       FieldDeltaAddInt64,
+						Operand:  1,
+					}
+				}
+				if err := tbl.UpdateJSONIntFieldDirectBatch(ops); err != nil {
+					errCh <- err
+					return
+				}
+				for j := range batchK {
+					if !ops[j].Handled || !ops[j].Updated || ops[j].Err != nil {
+						errCh <- fmt.Errorf("w=%d wave=%d j=%d: %+v", w, wave, j, ops[j])
+						return
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	after := tbl.Stats()
+	syncs := after.JournalStrictSyncs - before.JournalStrictSyncs
+	t.Logf("16x16x%d updates (%d ops) committed in %d journal syncs (avg %.1f ops/sync)",
+		waves, workers*batchK*waves, syncs, float64(workers*batchK*waves)/float64(max(syncs, 1)))
+	if syncs >= workers*waves {
+		t.Fatalf("expected cross-connection coalescing (< %d syncs), got %d", workers*waves, syncs)
+	}
+	var expected [numRows]int64
+	for i := range 8 {
+		// testing.AllocsPerRun(50, ...) runs 1 warmup + 50 measured = 51, plus 1 explicit = 52.
+		expected[i] = 52
+	}
+	for w := range workers {
+		for wave := range waves {
+			for j := range batchK {
+				expected[(w*batchK+j+wave)%numRows]++
+			}
+		}
+	}
+	for i := range numRows {
+		raw, found, err := tbl.AppendRaw(nil, keys[i])
+		if err != nil || !found {
+			t.Fatalf("row %d: found=%v err=%v", i+1, found, err)
+		}
+		exp := fmt.Sprintf(`{"id":%d,"val":%d}`, i+1, expected[i])
+		if string(raw) != exp {
+			t.Fatalf("row %d: got %s, want %s", i+1, raw, exp)
+		}
+	}
+}
+
+func TestVRS1LivePatchPostCommitHooks(t *testing.T) {
+	prev := pageio.DefaultWALSyncMethod()
+	if err := pageio.SetDefaultWALSyncMethod(pageio.WALSyncFsync); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pageio.SetDefaultWALSyncMethod(prev) })
+
+	schema, err := CompileTypedTupleSchema([]TypedColumnSpec{
+		{Name: "id", Kind: TypedColInt64},
+		{Name: "grp", Kind: TypedColInt64},
+		{Name: "val", Kind: TypedColInt64},
+		{Name: "body", Kind: TypedColText},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(t.TempDir(), "vrs1_lp_hooks.db")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl, err := Create(f, Options{Durability: DurabilitySync, RecoveryJournal: true})
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	defer tbl.Close()
+
+	const nRows = 128
+	keys := make([][]byte, nRows)
+	for i := range nRows {
+		id := int64(i + 1)
+		keys[i] = orderedkey.AppendInt64Ascending(nil, id)
+		doc := []byte(fmt.Sprintf(`{"body":"doc-%d","grp":%d,"id":%d,"val":%d}`, id, id%8, id, id*10))
+		if _, err := tbl.Put(keys[i], doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tbl.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := BuildTableVRS1FromSnapshot(snap, schema, 0)
+	_ = snap.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl.AttachVRS1(idx)
+	defer idx.InvalidateLivePatch()
+
+	// 1. Single-row UpdateJSONIntFieldDirect updates live patch and keeps CoversTable true.
+	h, u, err := tbl.UpdateJSONIntFieldDirect(keys[4], []byte(`"val":`), FieldDeltaSetInt64, 55555)
+	if err != nil || !h || !u {
+		t.Fatalf("direct delta: h=%v u=%v err=%v", h, u, err)
+	}
+	lp := idx.LivePatch()
+	if lp == nil || !lp.CoversTable(tbl) {
+		t.Fatalf("expected live patch to cover table after direct delta")
+	}
+	if got, ok := lp.ReadLivePointRowInt64(4, 2); !ok || got != 55555 {
+		t.Fatalf("row 4 live val = (%d, %v), want (55555, true)", got, ok)
+	}
+
+	// 2. Batch UpdateJSONIntFieldDirectBatch (including FIFO same-key fold) updates live patch.
+	ops := []FieldDeltaBatchOp{
+		{Key: keys[9], FieldKey: []byte(`"val":`), Op: FieldDeltaAddInt64, Operand: 7},
+		{Key: keys[9], FieldKey: []byte(`"val":`), Op: FieldDeltaAddInt64, Operand: 3},
+		{Key: keys[19], FieldKey: []byte(`"val":`), Op: FieldDeltaSetInt64, Operand: 99999},
+	}
+	if err := tbl.UpdateJSONIntFieldDirectBatch(ops); err != nil {
+		t.Fatal(err)
+	}
+	if !lp.CoversTable(tbl) {
+		t.Fatalf("expected live patch to cover table after batch delta")
+	}
+	if got, ok := lp.ReadLivePointRowInt64(9, 2); !ok || got != 110 {
+		t.Fatalf("row 9 live val = (%d, %v), want (110, true)", got, ok)
+	}
+	if got, ok := lp.ReadLivePointRowInt64(19, 2); !ok || got != 99999 {
+		t.Fatalf("row 19 live val = (%d, %v), want (99999, true)", got, ok)
+	}
+	if got, ok := lp.ReadLivePointRowInt64(0, 2); !ok || got != 10 {
+		t.Fatalf("row 0 live val = (%d, %v), want (10, true)", got, ok)
+	}
+
+	// 3. Put marks row mutated so readers fail closed to AppendRaw.
+	if _, err := tbl.Put(keys[29], []byte(`{"body":"replaced","grp":1,"id":30,"val":777}`)); err != nil {
+		t.Fatal(err)
+	}
+	if !lp.IsRowMutated(29) {
+		t.Fatalf("expected row 29 to be marked mutated after Put")
+	}
+	if _, ok := lp.ReadLivePointRowInt64(29, 2); ok {
+		t.Fatalf("expected mutated row 29 ReadLivePointRowInt64 to return false")
+	}
+	// Neighbor remains live.
+	if got, ok := lp.ReadLivePointRowInt64(4, 2); !ok || got != 55555 {
+		t.Fatalf("row 4 after unrelated Put = (%d, %v), want (55555, true)", got, ok)
+	}
+
+	// 4. Delete marks row mutated.
+	if deleted, err := tbl.Delete(keys[39]); err != nil || !deleted {
+		t.Fatalf("Delete(row 40): deleted=%v err=%v", deleted, err)
+	}
+	if !lp.IsRowMutated(39) {
+		t.Fatalf("expected row 39 to be marked mutated after Delete")
+	}
+	if _, ok := lp.ReadLivePointRowInt64(39, 2); ok {
+		t.Fatalf("expected deleted row 39 ReadLivePointRowInt64 to return false")
+	}
+}
