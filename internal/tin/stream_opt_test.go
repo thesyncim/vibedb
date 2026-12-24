@@ -4,12 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"hash/crc32"
 	"math"
 	"slices"
 	"strings"
 	"testing"
 	"unsafe"
+
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 func TestInlineHapaxEncodingZeroReadAtAndParity(t *testing.T) {
@@ -681,7 +682,7 @@ func TestWriteLayeredStreamRawPassthroughCorruptBaseFailsClosed(t *testing.T) {
 		payOff := e.termMetaOff + uint64(e.nBlocks)*streamBlkHdrSize + uint64(hdrs[0].payloadRelOff)
 		raw[payOff] ^= 0x55
 		// Re-sign file CRC only; block payloadCRC stays mismatched.
-		c := crc32.Checksum(raw[:len(raw)-streamCRCSize], streamCRCTable)
+		c := crc32c.Checksum(raw[:len(raw)-streamCRCSize])
 		binary.LittleEndian.PutUint32(raw[len(raw)-streamCRCSize:], c)
 		srBad, err := OpenSealedAt(bytes.NewReader(raw), int64(len(raw)))
 		if err != nil {

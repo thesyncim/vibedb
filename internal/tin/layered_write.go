@@ -3,10 +3,11 @@ package tin
 import (
 	"encoding/binary"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"math"
 	"slices"
+
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 // WriteLayeredStream writes l's live view — base minus dead, plus delta —
@@ -507,7 +508,7 @@ func tryRawCopyBaseTerm(
 			idCntBytes := (uint64(bl.idsWords) + uint64(bl.cntsWords)) * 4
 			if idCntBytes > 0 {
 				start := uint64(bl.payloadRelOff)
-				if gotCRC := crc32.Checksum(pay[start:start+idCntBytes], streamCRCTable); gotCRC != bl.payloadCRC {
+				if gotCRC := crc32c.Checksum(pay[start : start+idCntBytes]); gotCRC != bl.payloadCRC {
 					return streamTermEntry{}, false, fmt.Errorf("tin stream: block payload crc mismatch (got %#08x, want %#08x)", gotCRC, bl.payloadCRC)
 				}
 			} else if bl.payloadCRC != 0 {

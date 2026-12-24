@@ -535,7 +535,7 @@ every `SetBytes` entry.
 
 ## `TTD1` columnar XOR time-travel delta log
 
-Authoritative source: [`store/durable/columnar_delta_log.go`](../../store/durable/columnar_delta_log.go).
+Authoritative source: `store/durable/columnar_delta_log.go` *(deleted in `#1804`)*.
 
 `TTD1` records only changed column deltas per update using self-inverse
 byte-masked XOR encoding inside pointer-free append-only slabs. Transactions
@@ -660,7 +660,7 @@ compaction at `DefaultLazyCompactWatermarkBps = 3000` (30.00%).
 
 ## `VPR1` piggyback inline repack metadata
 
-Authoritative source: [`internal/storeio/piggyback_repack.go`](../../internal/storeio/piggyback_repack.go).
+Authoritative source: `internal/storeio/piggyback_repack.go` *(deleted in `#1804`)*.
 
 `VPR1` persists per-leaf live/dead byte accounting used by the synchronous,
 micro-budgeted worst-first inline repacker and under-filled leaf coalescer

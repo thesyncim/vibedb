@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"hash/crc32"
 	"sort"
+
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 // Snapshot wire format for persisting a complete tin.Index across process
@@ -29,8 +30,6 @@ const (
 	snapshotWireMagic   = "tinI"
 	snapshotWireVersion = 1
 )
-
-var snapshotCRC32CTable = crc32.MakeTable(crc32.Castagnoli)
 
 func fnv64aBytes(b []byte) uint64 {
 	var h uint64 = fnvOffset
@@ -135,7 +134,7 @@ func (ix *Index) MarshalSnapshot() ([]byte, error) {
 		}
 	}
 
-	sum := crc32.Checksum(out, snapshotCRC32CTable)
+	sum := crc32c.Checksum(out)
 	out = binary.LittleEndian.AppendUint32(out, sum)
 	return out, nil
 }
@@ -149,7 +148,7 @@ func UnmarshalSnapshot(b []byte) (*Index, error) {
 	}
 	payload := b[:len(b)-4]
 	wantSum := binary.LittleEndian.Uint32(b[len(b)-4:])
-	if gotSum := crc32.Checksum(payload, snapshotCRC32CTable); gotSum != wantSum {
+	if gotSum := crc32c.Checksum(payload); gotSum != wantSum {
 		return nil, fmt.Errorf("tin snapshot wire: checksum mismatch")
 	}
 	r := &sealReader{b: payload}

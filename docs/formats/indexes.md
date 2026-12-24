@@ -70,7 +70,7 @@ has `<= 16` segments (`vli2TopLinearThreshold = 16`).
 
 ## `RS01` (`RS1`) single-pass RadixSpline learned index
 
-Authoritative source: [`query/sota_radix_spline_index.go`](../../query/sota_radix_spline_index.go).
+Authoritative source: `query/sota_radix_spline_index.go` *(deleted in `#1789`/`#1791`)*.
 
 The serialized magic bytes are ASCII **`"RS01"`** (`0x31305352` LE). `RS1`
 combines a flat radix lookup table with exact 128-bit integer streaming spline
@@ -107,7 +107,7 @@ tables, radix monotonicity, and knot ordering with zero allocations.
 
 ## `VRB1` 64-bit banded Ribbon semi-join filter
 
-Authoritative source: [`query/sota_ribbon_semijoin_filter.go`](../../query/sota_ribbon_semijoin_filter.go).
+Authoritative source: `query/sota_ribbon_semijoin_filter.go` *(deleted in `#1789`/`#1791`)*.
 
 Bit-sliced 64-bit GF(2) banded linear-system filter for semi-join pushdown,
 `IN (...)` pruning, and broadcast predicates (`fpBits` in `[1, 16]`, default
@@ -135,7 +135,7 @@ In memory, `UnmarshalRibbonFilterInto` appends one zero guard block of
 
 ## `SRF1` SuRF fast succinct trie range filter
 
-Authoritative source: [`internal/storeio/surf_filter.go`](../../internal/storeio/surf_filter.go).
+Authoritative source: `internal/storeio/surf_filter.go` *(deleted in `#1789`/`#1791`)*.
 
 Encodes sorted unique byte keys as an upper LOUDS-Dense level stack and lower
 LOUDS-Sparse level stack with optional hash or order-preserving real suffixes.
@@ -174,7 +174,7 @@ and `sPrefix == sparsePrefixLeaves`.
 
 ## `DRF1` dyadic Rosetta range filter
 
-Authoritative source: [`internal/storeio/rosetta_filter.go`](../../internal/storeio/rosetta_filter.go).
+Authoritative source: `internal/storeio/rosetta_filter.go` *(deleted in `#1789`/`#1791`)*.
 
 `DRF1` builds a hierarchy of byte-aligned Bloom filters over right-shifted
 dyadic prefixes of sorted `uint64` (or sign-bit-flipped `int64`) keys.
@@ -212,7 +212,7 @@ CRC32C covers `[0, len-4)`. Total size is capped at `rosettaMaxFileBytes = 256 M
 
 ## `HLC1` Hilbert 2D/3D leaf directory
 
-Authoritative source: [`internal/storeio/hilbert_cluster.go`](../../internal/storeio/hilbert_cluster.go).
+Authoritative source: `internal/storeio/hilbert_cluster.go` *(deleted in `#1789`/`#1791`)*.
 
 `HLC1` serializes sorted, disjoint 2D (`32x2 -> u64`) or 3D (`21x3 -> u64`,
 matching `VZM2` bit-for-bit) Hilbert curve leaf intervals `[Lo, Hi]`.

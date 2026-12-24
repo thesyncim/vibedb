@@ -22,7 +22,9 @@ packages exist for `internal/extent` (`CPC1`, `SLM1`/`SLA1`), `internal/delta`
 see [`docs/design/exprjit.md`](../design/exprjit.md)). All four store layers
 are **Unified / Wired**: In-Memory (`#1760`, `#1793`), Local Durable (`#1759`),
 Remote Wire (`#1758`, `#1776`, `#1792`), and Distributed Cluster (`#1757`).
-Dead prototypes `hilbert_cluster`, `rosetta_filter`/`rosetta_query`,
+- `internal/crc32c` (single shared Castagnoli `Table`, `Checksum`, `Update`), `internal/fastconv` (`DigitPairs`, `Append{Int,Uint}64`, `ParseFloat64Fast`, `FastDaysFromCivil`, `SWARMatchByte`), `internal/codec` `UCT1` (`unified_table_codec.go`, racing `CTR1`, `XCR1`, and `Raw`), and `VCC2` extended MDL tags `20..28` (`internal/storeio/vcc2_correlation_mst.go`, `#1807`: `7.42x` all-4 / `12.65x` 3-compressible on `bench/honestscale`).
+- Superseded files deleted in `#1804` (`VER1` `extent_reclaim.go`, `VPR1` `piggyback_repack.go`, `TTD1` `columnar_delta_log.go`, `VGCB` `group_commit_batcher.go`, `VDW1` `delta_compressed_wal.go`, `VBF1` `buffered_delta_leaf.go`, `VDP1` `dense_packed_leaf.go`, `VJS1` `jsonb_shredder*.go`, `olc_frame.go`, `adaptive_bitmatrix.go`, `vcs1_footer_merge.go`, `epoch_occ.go`, `wal_batch_pipeline.go`) and `#1806` (`vec_batch_exec.go`, `free_join.go`, `ooc_spill_pipeline.go`, `pgfts_eval_bp128.go`, `vrs1_export_fast.go`, `instant_schema_ddl.go`).
+- Dead prototypes `hilbert_cluster`, `rosetta_filter`/`rosetta_query`,
 `surf_filter`/`surf_query`, `sota_jsonb_gin_exec`, `sota_keyset_cursor_batch_in`,
 `sota_radix_spline_index`, `sota_ribbon_semijoin_filter`, `sota_vcc2_cbo_bridge`,
 and `sota_wcoj_leapfrog` are deleted (`#1789`, `#1791`); `pgwire/sota_vtr1_fragment_emitter.go`
@@ -138,8 +140,8 @@ at revision `98c64c427`:
 | --- | --- | --- | --- |
 | `SJPAGE00` | [`internal/storeio/page.go`](../../internal/storeio/page.go) | Wired | Format 0 page envelope |
 | `SJINL000` | [`internal/storeio/inline_superblock.go`](../../internal/storeio/inline_superblock.go) | Wired | Format 0 inline superblock |
-| `VER1` | [`store/durable/extent_reclaim.go`](../../store/durable/extent_reclaim.go) | Standalone | Inline extent allocator + CRC32C manifest |
-| `VPR1` | [`internal/storeio/piggyback_repack.go`](../../internal/storeio/piggyback_repack.go) | Standalone | Piggyback inline repack metadata |
+| `VER1` | `store/durable/extent_reclaim.go` *(deleted in `#1804`)* | Deleted | Inline extent allocator + CRC32C manifest |
+| `VPR1` | `internal/storeio/piggyback_repack.go` *(deleted in `#1804`)* | Deleted | Piggyback inline repack metadata |
 | `VSP1` (archive) | [`internal/storeio/image_archive.go`](../../internal/storeio/image_archive.go) | Wired | Format 0 split image archive; see [context disambiguation](#context-disambiguation) |
 | `CPC1` | [`internal/extent/compressed_cache.go`](../../internal/extent/compressed_cache.go) | Wired (`UltraEngine`) | Two-tier compressed resident cache policy domain (S3-FIFO + W-TinyLFU, LZ4/`VRA1`, `#1755`, `#1778`) |
 | `SLM1` / `SLA1` | [`internal/extent/slm_store.go`](../../internal/extent/slm_store.go) | Standalone | Slotted micro-extent store (`IPM1`, `BFF1`, `LCI1`, `CTR1`) and `CTR1`-compressed archive snapshot (`#1779`) |
@@ -152,10 +154,10 @@ at revision `98c64c427`:
 | `VRED` | [`internal/storeio/recovery_journal.go`](../../internal/storeio/recovery_journal.go) | Wired | Format 0 redo record frame |
 | `VJW1` | [`internal/storeio/vjw_common.go`](../../internal/storeio/vjw_common.go), [`internal/storeio/vjw1_journal_codec.go`](../../internal/storeio/vjw1_journal_codec.go) | Single-consumer | Front-coded LZ4 batch body inside `VRED` |
 | `VJW2` | [`internal/storeio/vjw_common.go`](../../internal/storeio/vjw_common.go), [`internal/storeio/vjw2_binary_wal.go`](../../internal/storeio/vjw2_binary_wal.go) | Wired | Standalone binary WAL record frame |
-| `VDW1` | [`store/durable/delta_compressed_wal.go`](../../store/durable/delta_compressed_wal.go) | Single-consumer | Delta-compressed WAL batch (used by `wal_batch_pipeline.go`) |
-| `VGCB` | [`store/durable/group_commit_batcher.go`](../../store/durable/group_commit_batcher.go) | Standalone | Group-commit batch WAL envelope |
+| `VDW1` | `store/durable/delta_compressed_wal.go` *(deleted in `#1804`)* | Deleted | Delta-compressed WAL batch |
+| `VGCB` | `store/durable/group_commit_batcher.go` *(deleted in `#1804`)* | Deleted | Group-commit batch WAL envelope |
 | `DML1` | [`internal/storeio/dml1_differential_mvcc.go`](../../internal/storeio/dml1_differential_mvcc.go) | Wired | Differential MVCC patch log |
-| `TTD1` | [`store/durable/columnar_delta_log.go`](../../store/durable/columnar_delta_log.go) | Standalone | Columnar XOR time-travel / MVCC delta log |
+| `TTD1` | `store/durable/columnar_delta_log.go` *(deleted in `#1804`)* | Deleted | Columnar XOR time-travel / MVCC delta log |
 | `SJMTRL00` | [`internal/storeio/materialization_journal.go`](../../internal/storeio/materialization_journal.go) | Wired | Materialization journal capsule |
 | `VDR1` | [`internal/delta/record.go`](../../internal/delta/record.go) | Standalone | Unified single-write commit delta record (`e59dd3de8`) |
 | `CWL1` | [`internal/delta/columnar_wal.go`](../../internal/delta/columnar_wal.go) | Standalone | Column-transposed differential WAL frame (`#1751`) |
@@ -172,8 +174,8 @@ at revision `98c64c427`:
 | `VPT2` | [`internal/storeio/vpk2_vli2_table.go`](../../internal/storeio/vpk2_vli2_table.go) | Wired | Multi-leaf `VPK1` + `VLI2` table container |
 | `VRS1` | [`internal/storeio/compact_primary_vrt1.go`](../../internal/storeio/compact_primary_vrt1.go) | Wired | Fixed-schema compact typed columnar stripe |
 | `VRT1` | [`store/durable/store_file_typed_tuple.go`](../../store/durable/store_file_typed_tuple.go), [`internal/storeio/compact_primary_vrt1.go`](../../internal/storeio/compact_primary_vrt1.go) | Wired | Fixed-schema single-row typed tuple |
-| `VBF1` | [`internal/storeio/buffered_delta_leaf.go`](../../internal/storeio/buffered_delta_leaf.go) | Standalone | B-epsilon-inspired leaf with inline delta buffer |
-| `VDP1` | [`internal/storeio/dense_packed_leaf.go`](../../internal/storeio/dense_packed_leaf.go) | Standalone | Dense packed leaf with tail-swap arena |
+| `VBF1` | `internal/storeio/buffered_delta_leaf.go` *(deleted in `#1804`)* | Deleted | B-epsilon-inspired leaf with inline delta buffer |
+| `VDP1` | `internal/storeio/dense_packed_leaf.go` *(deleted in `#1804`)* | Deleted | Dense packed leaf with tail-swap arena |
 | `VHA1` | [`internal/storeio/hot_update_absorber.go`](../../internal/storeio/hot_update_absorber.go) | Standalone | Hot-update in-leaf absorber checkpoint frame |
 | `VCSW` | [`internal/storeio/column_swap_update.go`](../../internal/storeio/column_swap_update.go) | Single-consumer | Copy-on-write column-swap chunk (`query/bulk_dml_exec.go`) |
 | `VDV1` | [`internal/storeio/delete_vector.go`](../../internal/storeio/delete_vector.go) | Standalone | 3-tier roaring leaf delete vector |
@@ -192,13 +194,13 @@ at revision `98c64c427`:
 | `ALP1` | [`internal/storeio/alp_codec.go`](../../internal/storeio/alp_codec.go) | Wired | Adaptive lossless float64 / decimal block |
 | `BWV1` | [`internal/storeio/bwv1_byteslice.go`](../../internal/storeio/bwv1_byteslice.go), [`internal/storeio/bitweaving.go`](../../internal/storeio/bitweaving.go) | Wired | ByteSlice bank or BitWeaving/V column; see [context disambiguation](#context-disambiguation) |
 | `VS` | [`internal/storeio/structural_column.go`](../../internal/storeio/structural_column.go) | Wired | 2-byte structural string/FSST column header |
-| `VJS1` | [`internal/storeio/jsonb_shredder.go`](../../internal/storeio/jsonb_shredder.go) | Single-consumer | Adaptive structural JSONB column shredder (`jsonb_shredder_codec.go`) |
+| `VJS1` | `internal/storeio/jsonb_shredder.go` *(deleted in `#1804`)* | Deleted | Adaptive structural JSONB column shredder |
 | `VPTD` | [`internal/storeio/vpk1_binary_leaf.go`](../../internal/storeio/vpk1_binary_leaf.go) | Wired | Model epoch: table-shared FSST dictionary |
 | `VTD1` | [`internal/storeio/table_dict.go`](../../internal/storeio/table_dict.go) | Wired | Model epoch: shared table template + FSST dictionary |
 | `VFC1` | [`internal/storeio/table_dict.go`](../../internal/storeio/table_dict.go) | Wired | Canonical shared-`TableDict` FSST column |
 | `VCD1` | [`internal/storeio/vcc1_correlation.go`](../../internal/storeio/vcc1_correlation.go) | Wired | Cross-column integer/timestamp delta block |
 | `VFD1` | [`internal/storeio/vcc1_correlation.go`](../../internal/storeio/vcc1_correlation.go), [`internal/storeio/table_dict.go`](../../internal/storeio/table_dict.go) | Wired | FD dict fold or shared-`TableDict` FSST col; see [context disambiguation](#context-disambiguation) |
-| `VCC2` | [`internal/storeio/vcc2_correlation_mst.go`](../../internal/storeio/vcc2_correlation_mst.go) | Wired | Model epoch: multi-column MST correlation frame |
+| `VCC2` | [`internal/storeio/vcc2_correlation_mst.go`](../../internal/storeio/vcc2_correlation_mst.go) | Wired | Model epoch: multi-column MST correlation frame (extended tags `20..28`, `#1807`) |
 | `TVC1` | [`store/durable/store_file_vcc1.go`](../../store/durable/store_file_vcc1.go) | Wired | Snapshot-pinned table `VCD1`/`VFD1` section |
 | `VRA1` | [`internal/storeio/rans_column_codec.go`](../../internal/storeio/rans_column_codec.go) | Wired (multi-file) | 8-way interleaved rANS column codec (used by `VPC2`, `codec`, `delta`, `extent`, `wire`) |
 | `CMDL` | [`internal/codec/cond_mdl.go`](../../internal/codec/cond_mdl.go) | Standalone | Model epoch: MDL Bayes-net conditional code model (`c026ba78c`) |
@@ -209,6 +211,7 @@ at revision `98c64c427`:
 | `AFM1` | [`internal/codec/alp_markov.go`](../../internal/codec/alp_markov.go) | Single-consumer | Lossless ALP float64 and order-1 Markov VRA1 codec (wired into `CTR1`, `#1724`) |
 | `FRL1` | [`internal/codec/formula_synth.go`](../../internal/codec/formula_synth.go) | Wired (multi-file) | Cross-column formula synthesis codec frame (`#1735`, `UltraEngine` `#1778`, remote wire `#1792`) |
 | `XCR1` | [`internal/codec/fd_quotient_xcr1.go`](../../internal/codec/fd_quotient_xcr1.go) | Wired (multi-file) | FD-quotient and conditional `VRA1` rANS columnar codec (`#1777`, remote wire `#1792`) |
+| `UCT1` | [`internal/codec/unified_table_codec.go`](../../internal/codec/unified_table_codec.go) | Standalone | Unified MDL-racing columnar table codec container (`CTR1`, `XCR1`, `Raw`, `#1807`) |
 
 ### L4 Derived State candidates
 
@@ -234,7 +237,7 @@ at revision `98c64c427`:
 | `VVR1` | [`internal/hnsw/vamana_rabitq_flat.go`](../../internal/hnsw/vamana_rabitq_flat.go) | Wired | Flat Vamana + RaBitQ-ex vector graph |
 | `PGB1` | [`internal/pgfts/bm25_bp128.go`](../../internal/pgfts/bm25_bp128.go) | Wired | BP128 inverted BM25 full-text index |
 | `BP1S` | [`store/durable/store_file_fts_bp128.go`](../../store/durable/store_file_fts_bp128.go) | Standalone | Snapshot-pinned durable `PGB1` sidecar |
-| `VSP1` (spill) | [`query/out_of_core_exec.go`](../../query/out_of_core_exec.go) | Single-consumer | Out-of-core query spill block (`ooc_spill_pipeline.go`) |
+| `VSP1` (spill) | [`query/out_of_core_exec.go`](../../query/out_of_core_exec.go) | Single-consumer | Out-of-core query spill block (`ooc_spill_pipeline.go` deleted in `#1806`) |
 | `VAC1` | [`query/algebraic_cube_index.go`](../../query/algebraic_cube_index.go) | Standalone | Algebraic prefix cube leaf summaries (`040ad9798`) |
 | `DLOC` | [`internal/derive/locator.go`](../../internal/derive/locator.go) | Standalone | Derived bit-packed leaf locator permutation (`09ebc09c2`) |
 | `DRUN` | [`internal/derive/run.go`](../../internal/derive/run.go) | Standalone | Derived append-at-fold secondary index run (`09ebc09c2`) |
@@ -256,7 +259,7 @@ at revision `98c64c427`:
 | `SMF1` | [`store/durable/wal_vjw.go`](../../store/durable/wal_vjw.go) | Standalone | Columnar checkpoint manifest |
 | `VSB1` | [`internal/storeio/vsb1_sidecar_bundle.go`](../../internal/storeio/vsb1_sidecar_bundle.go) | Wired | Snapshot-pinned sidecar bundle |
 | `TVR1` | [`store/durable/store_file_vrs1_table.go`](../../store/durable/store_file_vrs1_table.go) | Standalone | Snapshot-pinned durable `VRS1` table envelope |
-| `ISDM` | [`sql/driver/instant_schema_ddl.go`](../../sql/driver/instant_schema_ddl.go) | Standalone | Instant schema evolution DDL manifest |
+| `ISDM` | `sql/driver/instant_schema_ddl.go` *(deleted in `#1806`)* | Deleted | Instant schema evolution DDL manifest |
 | `VMH1` | [`internal/storeio/mvcc_horizon_gc.go`](../../internal/storeio/mvcc_horizon_gc.go) | Standalone | Per-table inline MVCC horizon / version-folding state |
 | `SGMIGR00` | [`internal/storeio/generation_migration_manifest.go`](../../internal/storeio/generation_migration_manifest.go) | Wired | Format 0 generation migration manifest |
 | `VTM1` / `VTCM` | [`internal/distributedtxn/manifest.go`](../../internal/distributedtxn/manifest.go) | Wired | Distributed transaction manifest frames |
