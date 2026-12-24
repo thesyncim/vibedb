@@ -264,8 +264,15 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 	}
 	ws := getIngestWorkspace()
 	ws.reset(src)
-	if primarySlotGeometryMaintained(c.state.Load().root) {
+	root := c.state.Load().root
+	if primarySlotGeometryMaintained(root) {
 		ws.rows = ingestIndexedFillRows
+	} else if root.DocumentCount != 0 && ws.rows > storeio.CommonPrimaryLeafWideSlots {
+		// Incremental merges into a non-empty unindexed table cap rewritten
+		// leaves at 256 rows instead of 4,096 so small random-PK commits do
+		// not re-encode whole 4 KiB-row stripes on every merge. Empty-table
+		// initial loads keep CompactPrimaryStripeMaxRows for peak density.
+		ws.rows = storeio.CommonPrimaryLeafWideSlots
 	}
 	if c.primaryExactActive() {
 		if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
@@ -304,7 +311,8 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 		}
 		var full errIngestTabletFull
 		pressure := errors.Is(err, storeio.ErrCheckpointRequired) && c.redoOwned && !flushed
-		anchors := errors.Is(err, ErrPrimaryMacroSplitRequired) && ws.limit > 8
+		anchors := (errors.Is(err, ErrPrimaryMacroSplitRequired) ||
+			errors.Is(err, storeio.ErrSegmentedTabletRouterNoSpace)) && ws.limit > 8
 		if !errors.As(err, &full) && !pressure && !anchors {
 			return ws.stats, fmt.Errorf("ingest step (flushed %v): %w", flushed, err)
 		}
@@ -1105,6 +1113,11 @@ func (c *Table) ingestLeaf(
 			return true, c.ingestCut(ws, true)
 		}
 	}
+	if len(ws.spans) > 0 && len(ws.spans) <= ws.rows {
+		// The full merged leaf fits inside one target window: probe its exact
+		// row count first instead of bisecting from the previous leaf's hint.
+		ws.hint = len(ws.spans)
+	}
 	return false, c.ingestCut(ws, true)
 }
 
@@ -1130,6 +1143,11 @@ func (c *Table) ingestAppendRange(ws *ingestWorkspace, upper []byte) (bool, erro
 		if ws.leaves >= ingestLeavesPerGeneration && ws.headBefore(upper) {
 			return true, nil
 		}
+	}
+	if len(ws.spans) > 0 && len(ws.spans) <= ws.rows {
+		// The full merged leaf fits inside one target window: probe its exact
+		// row count first instead of bisecting from the previous leaf's hint.
+		ws.hint = len(ws.spans)
 	}
 	return false, c.ingestCut(ws, true)
 }
@@ -1196,7 +1214,22 @@ func (c *Table) ingestCut(ws *ingestWorkspace, final bool) error {
 			(ws.windowBytes() < 4*storeio.CommonPrimaryLeafMaxExtentBytes || len(ws.spans) < ws.probeAt) {
 			return nil
 		}
+		if !final && ws.rows <= storeio.CommonPrimaryLeafWideSlots && len(ws.spans) < ws.rows*2 &&
+			ws.windowBytes() < 8*storeio.CommonPrimaryLeafMaxExtentBytes {
+			// Hold up to two target leaves so a single overflow row splits
+			// evenly instead of emitting a tiny trailing splinter leaf.
+			return nil
+		}
 		window := min(len(ws.spans), ws.rows)
+		hint := ws.hint
+		if final && ws.rows <= storeio.CommonPrimaryLeafWideSlots &&
+			len(ws.spans) > ws.rows && len(ws.spans) <= ws.rows*2 {
+			// Split a 1-to-2 leaf remainder evenly so incremental random-PK
+			// merges keep B-tree fill balanced at 50%-100% instead of creating
+			// (ws.rows, 1) splinter leaves.
+			window = len(ws.spans) / 2
+			hint = window
+		}
 		ws.records = ws.records[:0]
 		for i := range window {
 			s := ws.spans[i]
@@ -1214,7 +1247,7 @@ func (c *Table) ingestCut(ws *ingestWorkspace, final bool) error {
 		} else {
 			c.primaryUnifiedBuilder.SetBulkFixedSchema(0, 0, nil, nil)
 		}
-		n, payload, err := storeio.FitCompactPrimaryStripePrefix(ws.records, c.primaryUnifiedBuilder, ws.hint)
+		n, payload, err := storeio.FitCompactPrimaryStripePrefix(ws.records, c.primaryUnifiedBuilder, hint)
 		c.primaryUnifiedBuilder.SetBulkFixedSchema(0, 0, nil, nil)
 		if err != nil {
 			return err
@@ -1229,9 +1262,10 @@ func (c *Table) ingestCut(ws *ingestWorkspace, final bool) error {
 				return nil
 			}
 		}
-		if n > storeio.CommonPrimaryLeafWideSlots {
-			// The fit's last encode is this leaf: seal it instead of
-			// encoding the rows again. Narrow leaves re-place their slots.
+		if payload != nil {
+			// The fit's last encode is this leaf: seal it directly instead of
+			// encoding the same rows a second time. ws.records[:n] already
+			// carries canonical Slot=uint8(i) for narrow leaves.
 			ws.payload, ws.payloadRows = payload, n
 		}
 		for {
