@@ -150,6 +150,10 @@ type session struct {
 	portals            map[string]*portal
 	readDeadlineArmed  bool
 	writeDeadlineArmed bool
+	readDeadlineSetAt  time.Time
+	readDeadlineDur    time.Duration
+	writeDeadlineSetAt time.Time
+	writeDeadlineDur   time.Duration
 	// Simple queries execute synchronously and never suspend a portal.
 	// Allocate scratch only on first use and release all references after
 	// each statement, including failures.
@@ -316,6 +320,10 @@ func (s *session) setTransport(conn net.Conn) {
 	// The accepted connection may carry a leftover startup/handshake deadline.
 	s.readDeadlineArmed = true
 	s.writeDeadlineArmed = true
+	s.readDeadlineSetAt = time.Time{}
+	s.readDeadlineDur = 0
+	s.writeDeadlineSetAt = time.Time{}
+	s.writeDeadlineDur = 0
 	// bufio.Writer may flush from inside Write when one DataRow is larger than
 	// its buffer. Arming only session.flush is therefore too late: the socket
 	// write has already happened. Refresh immediately before every operation
@@ -324,13 +332,70 @@ func (s *session) setTransport(conn net.Conn) {
 		if s.replyWaiter != nil {
 			s.replyWaiter.AwaitReply()
 		}
-		if wt := s.server.opts.WriteTimeout; wt > 0 {
-			s.writeDeadlineArmed = true
-			deadline(conn, conn.SetWriteDeadline, wt)
-		} else if s.writeDeadlineArmed {
+		s.refreshWriteDeadline(conn, s.server.opts.WriteTimeout)
+	}
+}
+
+// minDeadlineRefreshInterval is the minimum timeout duration eligible for
+// horizon caching. Shorter timeouts always issue a fresh Set*Deadline syscall
+// so tight deadlines and timeout tests remain exact.
+const minDeadlineRefreshInterval = 200 * time.Millisecond
+
+// refreshReadDeadline keeps the connection's read deadline ahead of wait
+// without issuing a SetReadDeadline syscall on every message.
+func (s *session) refreshReadDeadline(wait time.Duration) {
+	if wait <= 0 {
+		if s.readDeadlineArmed {
+			s.readDeadlineArmed = false
+			s.readDeadlineSetAt = time.Time{}
+			s.readDeadlineDur = 0
+			deadline(s.conn, s.conn.SetReadDeadline, 0)
+		}
+		return
+	}
+	if wait < minDeadlineRefreshInterval {
+		s.readDeadlineArmed = true
+		s.readDeadlineSetAt = time.Time{}
+		s.readDeadlineDur = 0
+		deadline(s.conn, s.conn.SetReadDeadline, wait)
+		return
+	}
+	now := time.Now()
+	margin := min(wait/4, time.Second)
+	if !s.readDeadlineArmed || s.readDeadlineDur != wait || s.readDeadlineSetAt.IsZero() || now.Sub(s.readDeadlineSetAt) >= margin {
+		s.readDeadlineArmed = true
+		s.readDeadlineSetAt = now
+		s.readDeadlineDur = wait
+		_ = s.conn.SetReadDeadline(now.Add(wait))
+	}
+}
+
+// refreshWriteDeadline keeps conn's write deadline ahead of wt without issuing
+// a SetWriteDeadline syscall on every Sync or flush.
+func (s *session) refreshWriteDeadline(conn net.Conn, wt time.Duration) {
+	if wt <= 0 {
+		if s.writeDeadlineArmed {
 			s.writeDeadlineArmed = false
+			s.writeDeadlineSetAt = time.Time{}
+			s.writeDeadlineDur = 0
 			deadline(conn, conn.SetWriteDeadline, 0)
 		}
+		return
+	}
+	if wt < minDeadlineRefreshInterval {
+		s.writeDeadlineArmed = true
+		s.writeDeadlineSetAt = time.Time{}
+		s.writeDeadlineDur = 0
+		deadline(conn, conn.SetWriteDeadline, wt)
+		return
+	}
+	now := time.Now()
+	margin := min(wt/4, time.Second)
+	if !s.writeDeadlineArmed || s.writeDeadlineDur != wt || s.writeDeadlineSetAt.IsZero() || now.Sub(s.writeDeadlineSetAt) >= margin {
+		s.writeDeadlineArmed = true
+		s.writeDeadlineSetAt = now
+		s.writeDeadlineDur = wt
+		_ = conn.SetWriteDeadline(now.Add(wt))
 	}
 }
 
@@ -513,6 +578,11 @@ func (s *session) bindCancellationCheck() {
 // handshake: a cancel either arms this command before the reset or observes
 // the backend as idle and is ignored; it cannot arm the next command.
 func (s *session) endCancelable() {
+	state := s.idleActivityState()
+	var appName string
+	if len(s.params) > 0 {
+		appName = s.params["application_name"]
+	}
 	s.cancelMu.Lock()
 	if s.statementTimer != nil {
 		s.statementTimer.Stop()
@@ -520,20 +590,29 @@ func (s *session) endCancelable() {
 	s.statementDeadline = time.Time{}
 	s.statementTimedOut = false
 	s.cancelActive = false
+	s.activityState = state
+	s.activityAppName = appName
 	s.queryCancel.Reset()
 	s.cancelMu.Unlock()
-	s.refreshIdleActivityState()
+}
+
+func (s *session) idleActivityState() string {
+	switch s.transactionStatus() {
+	case statusInTx:
+		return "idle in transaction"
+	case statusFailedT:
+		return "idle in transaction (aborted)"
+	default:
+		return "idle"
+	}
 }
 
 func (s *session) refreshIdleActivityState() {
-	state := "idle"
-	switch s.transactionStatus() {
-	case statusInTx:
-		state = "idle in transaction"
-	case statusFailedT:
-		state = "idle in transaction (aborted)"
+	state := s.idleActivityState()
+	var appName string
+	if len(s.params) > 0 {
+		appName = s.params["application_name"]
 	}
-	appName := s.params["application_name"]
 	s.cancelMu.Lock()
 	if !s.cancelActive {
 		s.activityState = state
@@ -763,6 +842,8 @@ func (s *session) loop() error {
 					continue
 				}
 				s.readDeadlineArmed = !idleDeadline.IsZero()
+				s.readDeadlineSetAt = time.Time{}
+				s.readDeadlineDur = 0
 				_ = s.conn.SetReadDeadline(idleDeadline)
 				s.notifyWaiting = true
 				s.notifyWoken = false
@@ -853,13 +934,7 @@ const (
 func (s *session) nextMessage(max int, wait time.Duration, kind waitKind) (byte, []byte, error) {
 	s.r.discardPending()
 	if s.r.buffered() == 0 {
-		if wait > 0 {
-			s.readDeadlineArmed = true
-			deadline(s.conn, s.conn.SetReadDeadline, wait)
-		} else if s.readDeadlineArmed {
-			s.readDeadlineArmed = false
-			deadline(s.conn, s.conn.SetReadDeadline, 0)
-		}
+		s.refreshReadDeadline(wait)
 		if _, err := s.r.br.Peek(1); err != nil {
 			if wait > 0 && isTimeout(err) {
 				return 0, nil, s.timeoutError(kind)
@@ -868,17 +943,13 @@ func (s *session) nextMessage(max int, wait time.Duration, kind waitKind) (byte,
 		}
 	}
 	if !s.r.hasCompleteMessage() {
-		if mt := s.server.opts.MessageReadTimeout; mt > 0 {
-			s.readDeadlineArmed = true
-			deadline(s.conn, s.conn.SetReadDeadline, mt)
-		} else if s.readDeadlineArmed {
-			s.readDeadlineArmed = false
-			deadline(s.conn, s.conn.SetReadDeadline, 0)
-		}
+		s.refreshReadDeadline(s.server.opts.MessageReadTimeout)
 	}
 	tag, body, err := s.r.next(max)
 	if err != nil && isTimeout(err) {
 		s.readDeadlineArmed = false
+		s.readDeadlineSetAt = time.Time{}
+		s.readDeadlineDur = 0
 		deadline(s.conn, s.conn.SetReadDeadline, 0)
 		return 0, nil, fatal(sqlstateProtocolViolation, fmt.Sprintf(
 			"terminating connection: a frontend message did not arrive within %s of its first byte",
@@ -891,6 +962,8 @@ func (s *session) nextMessage(max int, wait time.Duration, kind waitKind) (byte,
 // deadline so nothing else on the connection inherits it.
 func (s *session) timeoutError(kind waitKind) *pgError {
 	s.readDeadlineArmed = false
+	s.readDeadlineSetAt = time.Time{}
+	s.readDeadlineDur = 0
 	deadline(s.conn, s.conn.SetReadDeadline, 0)
 	switch kind {
 	case waitIdleInTransaction:
