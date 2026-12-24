@@ -13,7 +13,7 @@ func makeStreamPage(page, rows int, withNulls bool) *Frame {
 	regions := []string{"us-east-1a", "us-west-2b", "eu-central-1c", "ap-northeast-1a"}
 	methods := []string{"POST /v1/orders/create", "GET /v1/accounts/profile", "PUT /v1/inventory/reserve", "DELETE /v1/sessions/active"}
 	statuses := []string{"200 OK", "201 Created", "204 No Content", "400 Bad Request", "503 Unavailable"}
-	baseTS := int64(1_760_000_000_000 + page*rows*10)
+	baseTS := int64(1_760_000_000_000) + int64(page*rows*10)
 
 	ints := make([]int64, rows)
 	lats := make([]int64, rows)
