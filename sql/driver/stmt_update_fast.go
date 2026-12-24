@@ -1,0 +1,378 @@
+package driver
+
+import (
+	"context"
+	"math"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/thesyncim/vibedb/internal/orderedkey"
+	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store/durable"
+)
+
+const (
+	fastIntUpdateCacheCap = 32
+
+	fastIntUpdateRequiredCaps = TableCapHasSchema |
+		TableCapNotColumnar |
+		TableCapNotMatView |
+		TableCapNoCompositePK |
+		TableCapNoTriggers |
+		TableCapNoChecks |
+		TableCapNoFK
+)
+
+type fastIntUpdateColEntry struct {
+	table    string
+	col      string
+	pkPath   string
+	colPath  string
+	fieldKey []byte // canonical JSON key token: `"col":`
+	meta     *tableMeta
+	epoch    *catalogLayoutEpoch
+	tbl      *table
+}
+
+type fastIntUpdateCacheState struct {
+	mu      sync.RWMutex
+	entries [fastIntUpdateCacheCap]fastIntUpdateColEntry
+	next    int
+}
+
+var fastIntUpdateCache fastIntUpdateCacheState
+
+func (c *fastIntUpdateCacheState) lookup(
+	tableName, col string,
+	meta *tableMeta,
+	epoch *catalogLayoutEpoch,
+	tbl *table,
+) (fastIntUpdateColEntry, bool) {
+	c.mu.RLock()
+	for i := range c.entries {
+		e := &c.entries[i]
+		if e.table == tableName && e.meta == meta && e.epoch == epoch && e.tbl == tbl &&
+			strings.EqualFold(e.col, col) {
+			out := *e
+			c.mu.RUnlock()
+			return out, true
+		}
+	}
+	c.mu.RUnlock()
+	return fastIntUpdateColEntry{}, false
+}
+
+func (c *fastIntUpdateCacheState) store(entry fastIntUpdateColEntry) {
+	c.mu.Lock()
+	for i := range c.entries {
+		e := &c.entries[i]
+		if e.table == entry.table && strings.EqualFold(e.col, entry.col) {
+			*e = entry
+			c.mu.Unlock()
+			return
+		}
+	}
+	c.entries[c.next] = entry
+	c.next = (c.next + 1) % fastIntUpdateCacheCap
+	c.mu.Unlock()
+}
+
+// ExecDirectPGv3Int64 executes an eligible single-PK UPDATE of one unindexed
+// top-level NOT NULL integer column (`SET col = col + $k`, `SET col = col + lit`,
+// `SET col = col - lit`, `SET col = $v`, or `SET col = lit WHERE pk = $p`)
+// directly from stack-parsed int64 parameters with zero heap allocations warm.
+//
+// Returns handled=false with zero side effects whenever any precondition is
+// not met, letting pgwire fall back cleanly to the general extended-protocol path.
+func (p *Prepared) ExecDirectPGv3Int64(
+	ctx context.Context,
+	params [2]int64,
+	paramCount int,
+) (affected int64, handled bool, err error) {
+	if p == nil || p.backend != nil || p.session == nil || p.session.conn == nil ||
+		p.closed || p.statement == nil {
+		return 0, false, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return 0, false, nil
+	}
+	s := p.statement
+	c := p.session.conn
+	if p.session.state != SessionIdle || p.session.current != nil ||
+		c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
+		c.pointRead != nil || s.mutationCTE || s.mutation == nil ||
+		s.explain || s.referencesGraph || s.tempOp || s.hasTempDep ||
+		s.portal != nil || s.outputProcedure() != nil || s.views != nil ||
+		c.exec.Options.Graph != nil || c.requireDirectWriteAllowed() != nil ||
+		(c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
+		return 0, false, nil
+	}
+	if s.tree == nil || s.tree.Kind != sqlast.KindUpdate || s.tree.Update == nil {
+		return 0, false, nil
+	}
+	upd := s.tree.Update
+	if upd.Returning != nil || len(upd.OrderBy) != 0 ||
+		upd.Limit != nil || len(upd.Assignments) != 1 ||
+		upd.Filter == nil || upd.Filter.Where == nil || len(upd.Filter.From) != 1 ||
+		upd.Filter.From[0].Kind != sqlast.RelationTable ||
+		paramCount < 1 || paramCount > 2 {
+		return 0, false, nil
+	}
+	db := c.db
+	if db == nil {
+		return 0, false, nil
+	}
+
+	assign := &upd.Assignments[0]
+	col := assign.Column
+	if col == "" {
+		return 0, false, nil
+	}
+
+	db.mu.Lock()
+	if db.closed {
+		db.mu.Unlock()
+		return 0, false, nil
+	}
+	tableName := upd.Table
+	tbl := db.tables[tableName]
+	if tbl == nil || tbl.collection == nil || tbl.meta == nil || tbl.isColumnar() {
+		db.mu.Unlock()
+		return 0, false, nil
+	}
+	if db.hasReferencingForeignKeysLocked(tableName) ||
+		(db.rangeIdx != nil && db.rangeIdx.hasExcludes(tableName)) {
+		db.mu.Unlock()
+		return 0, false, nil
+	}
+	epoch := db.layoutEpoch.Load()
+	entry, cached := fastIntUpdateCache.lookup(tableName, col, tbl.meta, epoch, tbl)
+	if !cached {
+		var ok bool
+		entry, ok = validateFastIntUpdateCol(tableName, col, tbl, epoch)
+		if !ok {
+			db.mu.Unlock()
+			return 0, false, nil
+		}
+		fastIntUpdateCache.store(entry)
+	}
+
+	op, pkParamIdx, operand, ok := matchFastIntUpdateOperands(upd, assign, entry, params, paramCount)
+	if !ok {
+		db.mu.Unlock()
+		return 0, false, nil
+	}
+
+	var keyBuf [64]byte
+	pkKey := orderedkey.AppendInt64Ascending(keyBuf[:0], params[pkParamIdx])
+	if len(pkKey) == 0 {
+		db.mu.Unlock()
+		return 0, false, nil
+	}
+	h, updated, derr := tbl.collection.UpdateJSONIntFieldDirect(pkKey, entry.fieldKey, op, operand)
+	if !h || derr != nil {
+		db.mu.Unlock()
+		return 0, false, derr
+	}
+	if updated {
+		if !tbl.conflicts.recordWriteIfNoActive() {
+			keyCopy := [1]string{string(pkKey)}
+			tbl.conflicts.recordKeys(keyCopy[:])
+		}
+	}
+	db.mu.Unlock()
+	if updated {
+		return 1, true, nil
+	}
+	return 0, true, nil
+}
+
+func validateFastIntUpdateCol(
+	tableName, col string,
+	tbl *table,
+	epoch *catalogLayoutEpoch,
+) (fastIntUpdateColEntry, bool) {
+	meta := tbl.meta
+	if meta == nil || meta.Schema == nil || !meta.tableCaps().Has(fastIntUpdateRequiredCaps) {
+		return fastIntUpdateColEntry{}, false
+	}
+	if len(meta.PrimaryKeys) > 1 {
+		return fastIntUpdateColEntry{}, false
+	}
+	pkPath := meta.PrimaryKey
+	if len(pkPath) < 2 || pkPath[0] != '/' {
+		return fastIntUpdateColEntry{}, false
+	}
+	pkCol := pkPath[1:]
+	if strings.IndexByte(pkCol, '/') >= 0 || strings.IndexByte(pkCol, '"') >= 0 ||
+		strings.EqualFold(col, pkCol) ||
+		strings.IndexByte(col, '/') >= 0 || strings.IndexByte(col, '"') >= 0 {
+		return fastIntUpdateColEntry{}, false
+	}
+
+	var pkOK, colOK bool
+	canonicalCol := col
+	colLower := strings.ToLower(col)
+	for fi := range meta.Schema.Fields {
+		f := &meta.Schema.Fields[fi]
+		if f.Path == pkPath {
+			if !isFastIntSQLType(f.SQLType) {
+				return fastIntUpdateColEntry{}, false
+			}
+			pkOK = true
+			continue
+		}
+		if len(f.Path) >= 2 && f.Path[0] == '/' && strings.EqualFold(f.Path[1:], col) {
+			if f.GeneratedExpr != "" || !f.Required || !isFastIntSQLType(f.SQLType) {
+				return fastIntUpdateColEntry{}, false
+			}
+			colOK = true
+			canonicalCol = f.Path[1:]
+			colLower = strings.ToLower(canonicalCol)
+			continue
+		}
+		if f.GeneratedExpr != "" && exprMentionsIdentFold(f.GeneratedExpr, colLower) {
+			return fastIntUpdateColEntry{}, false
+		}
+	}
+	if !pkOK || !colOK {
+		return fastIntUpdateColEntry{}, false
+	}
+
+	colPath := "/" + canonicalCol
+	for i := range meta.Indexes {
+		idx := &meta.Indexes[i]
+		for _, fp := range idx.Paths {
+			if fp == colPath || strings.EqualFold(fp, colPath) {
+				return fastIntUpdateColEntry{}, false
+			}
+		}
+	}
+	return fastIntUpdateColEntry{
+		table:    tableName,
+		col:      canonicalCol,
+		pkPath:   pkPath,
+		colPath:  colPath,
+		fieldKey: []byte(`"` + canonicalCol + `":`),
+		meta:     meta,
+		epoch:    epoch,
+		tbl:      tbl,
+	}, true
+}
+
+func matchFastIntUpdateOperands(
+	upd *sqlast.UpdateStmt,
+	assign *sqlast.UpdateAssignment,
+	entry fastIntUpdateColEntry,
+	params [2]int64,
+	paramCount int,
+) (op durable.FieldDeltaOp, pkParamIdx int, operand int64, ok bool) {
+	where := upd.Filter.Where
+	if where.Kind != sqlast.ExprCompare || where.Op != sqlast.OpEq ||
+		where.Subquery != nil || where.Path == nil || where.RightPath != nil {
+		return 0, 0, 0, false
+	}
+	var pbuf [128]byte
+	if string(where.Path.AppendPointer(pbuf[:0])) != entry.pkPath {
+		return 0, 0, 0, false
+	}
+	if where.Value.Kind != sqlast.OperandParam || where.Value.Ordinal < 0 || where.Value.Ordinal >= paramCount {
+		return 0, 0, 0, false
+	}
+	pkParamIdx = where.Value.Ordinal
+
+	switch assign.Value.Kind {
+	case sqlast.OperandParam:
+		if assign.Value.Ordinal < 0 || assign.Value.Ordinal >= paramCount {
+			return 0, 0, 0, false
+		}
+		if max(pkParamIdx, assign.Value.Ordinal)+1 != paramCount {
+			return 0, 0, 0, false
+		}
+		return durable.FieldDeltaSetInt64, pkParamIdx, params[assign.Value.Ordinal], true
+	case sqlast.OperandNumber:
+		if pkParamIdx+1 != paramCount {
+			return 0, 0, 0, false
+		}
+		v, err := strconv.ParseInt(assign.Value.Text, 10, 64)
+		if err != nil {
+			return 0, 0, 0, false
+		}
+		return durable.FieldDeltaSetInt64, pkParamIdx, v, true
+	case sqlast.OperandExpression:
+		expr := assign.Expr
+		if expr == nil || expr.Kind != sqlast.ScalarBinary ||
+			(expr.Op != sqlast.ScalarAdd && expr.Op != sqlast.ScalarSubtract) {
+			return 0, 0, 0, false
+		}
+		if expr.Left == nil || expr.Left.Kind != sqlast.ScalarPath || expr.Left.Path == nil {
+			return 0, 0, 0, false
+		}
+		var lpbuf [128]byte
+		if string(expr.Left.Path.AppendPointer(lpbuf[:0])) != entry.colPath {
+			return 0, 0, 0, false
+		}
+		if expr.Right == nil || expr.Right.Kind != sqlast.ScalarLiteral {
+			return 0, 0, 0, false
+		}
+		rhs := expr.Right.Value
+		switch rhs.Kind {
+		case sqlast.OperandNumber:
+			if pkParamIdx+1 != paramCount {
+				return 0, 0, 0, false
+			}
+			delta, err := strconv.ParseInt(rhs.Text, 10, 64)
+			if err != nil {
+				return 0, 0, 0, false
+			}
+			if expr.Op == sqlast.ScalarSubtract {
+				if delta == math.MinInt64 {
+					return 0, 0, 0, false
+				}
+				delta = -delta
+			}
+			return durable.FieldDeltaAddInt64, pkParamIdx, delta, true
+		case sqlast.OperandParam:
+			if expr.Op != sqlast.ScalarAdd || rhs.Ordinal < 0 || rhs.Ordinal >= paramCount {
+				return 0, 0, 0, false
+			}
+			if max(pkParamIdx, rhs.Ordinal)+1 != paramCount {
+				return 0, 0, 0, false
+			}
+			return durable.FieldDeltaAddInt64, pkParamIdx, params[rhs.Ordinal], true
+		default:
+			return 0, 0, 0, false
+		}
+	default:
+		return 0, 0, 0, false
+	}
+}
+
+func isFastIntSQLType(sqlType string) bool {
+	switch strings.ToLower(strings.TrimSpace(sqlType)) {
+	case "int", "integer", "int4", "bigint", "int8", "smallint", "int2":
+		return true
+	default:
+		return false
+	}
+}
+
+func exprMentionsIdentFold(expr, targetLower string) bool {
+	n := len(expr)
+	for i := 0; i < n; {
+		if !isSimpleIdentStart(expr[i]) {
+			i++
+			continue
+		}
+		start := i
+		i++
+		for i < n && isSimpleIdentPart(expr[i]) {
+			i++
+		}
+		if strings.EqualFold(expr[start:i], targetLower) {
+			return true
+		}
+	}
+	return false
+}

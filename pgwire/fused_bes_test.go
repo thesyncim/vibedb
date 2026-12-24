@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"path/filepath"
 	"testing"
 
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -631,5 +632,140 @@ func BenchmarkFusedBESvsUnfused(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestFusedBindExecuteSyncDirectDML(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "fused_dml.db")
+	db, err := sqldriver.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	srv, err := NewServer(db, Options{Auth: Trust(), Database: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	sqlSess, err := srv.backend.NewSession(context.Background(), SessionIdentity{User: "alice", Database: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlSess.Close()
+	conn := &x5CountingConn{}
+	s := &session{
+		server:       srv,
+		sql:          sqlSess,
+		user:         "alice",
+		database:     "test",
+		typedResults: true,
+		statements:   make(map[string]*prepared),
+		portals:      make(map[string]*portal),
+	}
+	s.setTransport(conn)
+
+	execSimple := func(q string) {
+		t.Helper()
+		resp := runSessionBytes(t, s, conn, appendPGMsg(nil, msgQuery, append([]byte(q), 0)))
+		if len(resp) > 0 && resp[0] == msgErrorResponse {
+			t.Fatalf("execSimple %q error: %q", q, resp)
+		}
+	}
+	execSimple(`CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, body TEXT NOT NULL)`)
+	execSimple(`CREATE INDEX items_grp_idx ON items (grp)`)
+	execSimple(`INSERT INTO items (id, grp, val, body) VALUES (1, 10, 50, 'a'),(2, 20, 60, 'b')`)
+
+	var pb []byte
+	pb = append(pb, "upd_one"...)
+	pb = append(pb, 0)
+	pb = append(pb, `UPDATE items SET val = val + 1 WHERE id = $1`...)
+	pb = append(pb, 0)
+	pb = binary.BigEndian.AppendUint16(pb, 0)
+	_ = runSessionBytes(t, s, conn, append(appendPGMsg(nil, msgParse, pb), appendPGMsg(nil, msgSync, nil)...))
+
+	// Hit -> UPDATE 1.
+	var sink bytes.Buffer
+	conn.out = &sink
+	fusedHit := buildFusedBES("upd_one", nil, [][]byte{[]byte("1")}, nil)
+	conn.in.Reset(fusedHit)
+	tag, body, err := s.nextMessage(maxMessageBody, 0, waitIdleSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := decodeFrontend(&s.msg, tag, body); err != nil {
+		t.Fatal(err)
+	}
+	if h, herr := s.tryFusedBindExecuteSync(); !h || herr != nil {
+		st, ok := s.getStmt(s.msg.name)
+		var kind any
+		var ret, impl bool
+		var wp int
+		var pt, pkinds, porder any
+		var rtType string
+		var da int64
+		var dh bool
+		var derr error
+		if ok && st != nil && st.runtime != nil {
+			kind, ret, wp, pt = st.runtime.Kind(), st.runtime.ReturnsRows(), st.wireParams, st.paramTypes
+			pkinds, porder = st.paramKinds, st.paramOrder
+			var de BackendDirectPGv3ExecInt64
+			de, impl = st.runtime.(BackendDirectPGv3ExecInt64)
+			if impl {
+				da, dh, derr = de.ExecDirectPGv3Int64(context.Background(), [2]int64{1, 0}, 1)
+			}
+			rtType = fmt.Sprintf("%T", st.runtime)
+		}
+		pk, perr := s.r.br.Peek(s.r.pending + fusedExecuteSyncLen)
+		tm := perr == nil && len(pk) >= s.r.pending+fusedExecuteSyncLen && fusedTailMatches(pk[s.r.pending:])
+		t.Fatalf("tryFusedBindExecuteSync DML hit: h=%v err=%v ok=%v kind=%v ret=%v impl=%v rt=%s direct=(%d,%v,%v) nParams=%d wp=%d pt=%v pkinds=%v porder=%v state=%v portal=%q dp=%d failed=%v ie=%v es=%v esc=%v tailMatch=%v",
+			h, herr, ok, kind, ret, impl, rtType, da, dh, derr, len(s.msg.params), wp, pt, pkinds, porder, s.sql.State(), s.msg.portal, len(s.directPending), s.failed, s.implicitExtended, s.extendedStandalone, s.extendedSessionChange, tm)
+	}
+	s.r.discardPending()
+	wantHit := append(append([]byte{}, fusedBindCompleteBytes[:]...), fusedUpdate1Bytes[:]...)
+	wantHit = append(wantHit, msgReadyForQuery, 0, 0, 0, 5, 'I')
+	if !bytes.Equal(sink.Bytes(), wantHit) {
+		t.Fatalf("hit wire mismatch:\ngot:  %x\nwant: %x", sink.Bytes(), wantHit)
+	}
+
+	// Missing row -> UPDATE 0.
+	sink.Reset()
+	fusedMiss := buildFusedBES("upd_one", nil, [][]byte{[]byte("999")}, nil)
+	conn.in.Reset(fusedMiss)
+	tag, body, err = s.nextMessage(maxMessageBody, 0, waitIdleSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := decodeFrontend(&s.msg, tag, body); err != nil {
+		t.Fatal(err)
+	}
+	if h, herr := s.tryFusedBindExecuteSync(); !h || herr != nil {
+		t.Fatalf("tryFusedBindExecuteSync DML miss: handled=%v err=%v", h, herr)
+	}
+	s.r.discardPending()
+	wantMiss := append(append([]byte{}, fusedBindCompleteBytes[:]...), fusedUpdate0Bytes[:]...)
+	wantMiss = append(wantMiss, msgReadyForQuery, 0, 0, 0, 5, 'I')
+	if !bytes.Equal(sink.Bytes(), wantMiss) {
+		t.Fatalf("miss wire mismatch:\ngot:  %x\nwant: %x", sink.Bytes(), wantMiss)
+	}
+
+	// Verify 0 allocs warm on tryFusedBindExecuteSyncRaw.
+	conn.out = &sink
+	allocs := testing.AllocsPerRun(20, func() {
+		conn.in.Reset(fusedHit)
+		sink.Reset()
+		tag, body, nerr := s.nextMessage(maxMessageBody, 0, waitIdleSession)
+		if nerr != nil || tag != msgBind {
+			t.Fatalf("nextMessage = (%q, %v)", string(tag), nerr)
+		}
+		h, herr := s.tryFusedBindExecuteSyncRaw(body)
+		s.r.discardPending()
+		if !h || herr != nil {
+			t.Fatalf("raw fused DML: handled=%v err=%v", h, herr)
+		}
+	})
+	conn.out = nil
+	if allocs != 0 {
+		t.Fatalf("tryFusedBindExecuteSyncRaw DML warm allocs = %.2f, want 0", allocs)
 	}
 }

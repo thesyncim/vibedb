@@ -24,6 +24,10 @@ var (
 	fusedBindCompleteBytes = [5]byte{msgBindComplete, 0, 0, 0, 4}
 	fusedSelect1Bytes      = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'S', 'E', 'L', 'E', 'C', 'T', ' ', '1', 0}
 	fusedSelect0Bytes      = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'S', 'E', 'L', 'E', 'C', 'T', ' ', '0', 0}
+	fusedUpdate1Bytes      = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'U', 'P', 'D', 'A', 'T', 'E', ' ', '1', 0}
+	fusedUpdate0Bytes      = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'U', 'P', 'D', 'A', 'T', 'E', ' ', '0', 0}
+	fusedDelete1Bytes      = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'D', 'E', 'L', 'E', 'T', 'E', ' ', '1', 0}
+	fusedDelete0Bytes      = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'D', 'E', 'L', 'E', 'T', 'E', ' ', '0', 0}
 )
 
 type fusedBESFlusher struct {
@@ -116,12 +120,24 @@ func (s *session) tryFusedBindExecuteSync() (bool, error) {
 		return false, nil
 	}
 	stmt, ok := s.getStmt(m.name)
-	if !ok || stmt == nil || stmt.runtime == nil || len(stmt.directColOIDs) == 0 ||
-		!stmt.runtime.ReturnsRows() || stmt.runtime.Kind() != sqlast.KindSelect {
+	if !ok || stmt == nil || stmt.runtime == nil {
 		return false, nil
 	}
-	dw, ok := stmt.runtime.(BackendDirectPGv3Int64Writer)
-	if !ok {
+	kind := stmt.runtime.Kind()
+	returnsRows := stmt.runtime.ReturnsRows()
+	var dw BackendDirectPGv3Int64Writer
+	var de BackendDirectPGv3ExecInt64
+	if returnsRows && kind == sqlast.KindSelect && len(stmt.directColOIDs) != 0 {
+		dw, ok = stmt.runtime.(BackendDirectPGv3Int64Writer)
+		if !ok {
+			return false, nil
+		}
+	} else if !returnsRows && (kind == sqlast.KindUpdate || kind == sqlast.KindDelete) {
+		de, ok = stmt.runtime.(BackendDirectPGv3ExecInt64)
+		if !ok {
+			return false, nil
+		}
+	} else {
 		return false, nil
 	}
 	nParams := len(m.params)
@@ -131,7 +147,7 @@ func (s *session) tryFusedBindExecuteSync() (bool, error) {
 	if len(m.paramFormats) != 0 && checkFormats("parameter", m.paramFormats, nParams) != nil {
 		return false, nil
 	}
-	if len(m.resultFormats) != 0 && checkFormats("result", m.resultFormats, len(stmt.cols)) != nil {
+	if returnsRows && len(m.resultFormats) != 0 && checkFormats("result", m.resultFormats, len(stmt.cols)) != nil {
 		return false, nil
 	}
 	if stmt.paramOrder != nil {
@@ -166,6 +182,9 @@ func (s *session) tryFusedBindExecuteSync() (bool, error) {
 		params[i] = v
 	}
 
+	if de != nil {
+		return s.execFusedDirectDML(stmt, de, kind, params, nParams)
+	}
 	return s.execFusedDirect(stmt, dw, params, nParams, m.resultFormats)
 }
 
@@ -207,19 +226,31 @@ func (s *session) tryFusedBindExecuteSyncRaw(body []byte) (bool, error) {
 	} else {
 		stmt, ok = s.statements[string(view.stmtName(body))]
 	}
-	if !ok || stmt == nil || stmt.runtime == nil || len(stmt.directColOIDs) == 0 ||
-		!stmt.runtime.ReturnsRows() || stmt.runtime.Kind() != sqlast.KindSelect {
+	if !ok || stmt == nil || stmt.runtime == nil {
 		return false, nil
 	}
-	dw, ok := stmt.runtime.(BackendDirectPGv3Int64Writer)
-	if !ok {
+	kind := stmt.runtime.Kind()
+	returnsRows := stmt.runtime.ReturnsRows()
+	var dw BackendDirectPGv3Int64Writer
+	var de BackendDirectPGv3ExecInt64
+	if returnsRows && kind == sqlast.KindSelect && len(stmt.directColOIDs) != 0 {
+		dw, ok = stmt.runtime.(BackendDirectPGv3Int64Writer)
+		if !ok {
+			return false, nil
+		}
+	} else if !returnsRows && (kind == sqlast.KindUpdate || kind == sqlast.KindDelete) {
+		de, ok = stmt.runtime.(BackendDirectPGv3ExecInt64)
+		if !ok {
+			return false, nil
+		}
+	} else {
 		return false, nil
 	}
 	nParams := int(view.paramCount)
 	if nParams != stmt.wireParams || nParams > 2 {
 		return false, nil
 	}
-	if !view.resultFormatsValidFor(len(stmt.cols)) {
+	if returnsRows && !view.resultFormatsValidFor(len(stmt.cols)) {
 		return false, nil
 	}
 	if stmt.paramOrder != nil {
@@ -252,11 +283,111 @@ func (s *session) tryFusedBindExecuteSyncRaw(body []byte) (bool, error) {
 		}
 		params[i] = v
 	}
+	if de != nil {
+		return s.execFusedDirectDML(stmt, de, kind, params, nParams)
+	}
 	resultFormats, ok := view.copyResultFormats(s.fusedFlusher.resultFmts[:], body)
 	if !ok {
 		return false, nil
 	}
 	return s.execFusedDirect(stmt, dw, params, nParams, resultFormats)
+}
+
+func appendFusedCommandCompleteDML(dst []byte, kind sqlast.Kind, affected int64) []byte {
+	switch kind {
+	case sqlast.KindUpdate:
+		switch affected {
+		case 1:
+			return append(dst, fusedUpdate1Bytes[:]...)
+		case 0:
+			return append(dst, fusedUpdate0Bytes[:]...)
+		}
+		start := len(dst)
+		dst = append(dst, msgCommandComplete, 0, 0, 0, 0, 'U', 'P', 'D', 'A', 'T', 'E', ' ')
+		dst = strconv.AppendInt(dst, affected, 10)
+		dst = append(dst, 0)
+		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(len(dst)-start-1))
+		return dst
+	default:
+		switch affected {
+		case 1:
+			return append(dst, fusedDelete1Bytes[:]...)
+		case 0:
+			return append(dst, fusedDelete0Bytes[:]...)
+		}
+		start := len(dst)
+		dst = append(dst, msgCommandComplete, 0, 0, 0, 0, 'D', 'E', 'L', 'E', 'T', 'E', ' ')
+		dst = strconv.AppendInt(dst, affected, 10)
+		dst = append(dst, 0)
+		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(len(dst)-start-1))
+		return dst
+	}
+}
+
+func (s *session) execFusedDirectDML(
+	stmt *prepared,
+	de BackendDirectPGv3ExecInt64,
+	kind sqlast.Kind,
+	params [2]int64,
+	nParams int,
+) (bool, error) {
+	s.beginCancelable()
+	if s.takeCancel() {
+		s.endCancelable()
+		return false, nil
+	}
+	var execStart time.Time
+	if s.server != nil && s.server.stmtStats != nil {
+		execStart = time.Now()
+	}
+
+	affected, handled, derr := de.ExecDirectPGv3Int64(s.operationContext(), params, nParams)
+	if !handled {
+		_ = s.takeCancel()
+		s.endCancelable()
+		return false, nil
+	}
+
+	if old := s.unnamedPortal; old != nil {
+		s.deletePortal("")
+		s.portalBytes -= old.retainedBytes
+		s.recyclePortal(old)
+	}
+	s.r.pending += fusedExecuteSyncLen
+	s.r.received += fusedExecuteSyncLen
+	_ = s.takeCancel()
+
+	if derr != nil {
+		s.endCancelable()
+		return true, asPGErrorIn(derr, stmt.sql)
+	}
+	if s.server != nil && s.server.stmtStats != nil {
+		s.server.recordStatementStatForPrepared(stmt, s.database, s.user, time.Since(execStart), affected)
+	}
+
+	w := s.w
+	pipelineWait := s.r.hasCompleteMessage() && w.bw.Available() >= 256 && !s.failed
+	if !pipelineWait && w.bw.Buffered() == 0 && !s.notifyPending.Load() && s.conn != nil {
+		s.endCancelable()
+		status := s.transactionStatus()
+		out := append(w.buf[:0], fusedBindCompleteBytes[:]...)
+		out = appendFusedCommandCompleteDML(out, kind, affected)
+		out = append(out, msgReadyForQuery, 0, 0, 0, 5, status)
+		w.buf = out
+		derr := w.writeDirect(s.conn, out)
+		w.buf = w.buf[:0]
+		return true, derr
+	}
+
+	out := append(w.buf[:0], fusedBindCompleteBytes[:]...)
+	out = appendFusedCommandCompleteDML(out, kind, affected)
+	w.write(out)
+	w.buf = out[:0]
+	s.writeReadyForQuery()
+	if pipelineWait {
+		return true, nil
+	}
+	return true, s.flush()
 }
 
 func (s *session) execFusedDirect(

@@ -844,6 +844,18 @@ type BackendDirectPGv3Int64Writer interface {
 	) (written []byte, rows int64, handled bool, err error)
 }
 
+// BackendDirectPGv3ExecInt64 is implemented by BackendStatement values that
+// support zero-argument-slice fused Bind+Execute(0)+Sync execution of
+// non-returning DML statements (such as single-PK UPDATE or DELETE) directly
+// from stack-parsed int64 parameters.
+type BackendDirectPGv3ExecInt64 interface {
+	ExecDirectPGv3Int64(
+		ctx context.Context,
+		params [2]int64,
+		paramCount int,
+	) (affected int64, handled bool, err error)
+}
+
 type embeddedStatement struct{ *sqldriver.Prepared }
 
 func (statement *embeddedStatement) SessionLocal() bool {

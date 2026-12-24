@@ -1,0 +1,172 @@
+package driver
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/pageio"
+)
+
+func TestExecDirectPGv3Int64ParityDeclineAndZeroAllocs(t *testing.T) {
+	ctx := context.Background()
+	prev := pageio.DefaultWALSyncMethod()
+	if err := pageio.SetDefaultWALSyncMethod(pageio.WALSyncFsync); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pageio.SetDefaultWALSyncMethod(prev) })
+
+	dbPath := filepath.Join(t.TempDir(), "fast_upd.db")
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	exec := func(sql string) {
+		t.Helper()
+		p, err := sess.Prepare(ctx, sql)
+		if err != nil {
+			t.Fatalf("prepare %q: %v", sql, err)
+		}
+		defer p.Close()
+		if _, err := p.Exec(ctx, nil); err != nil {
+			t.Fatalf("exec %q: %v", sql, err)
+		}
+	}
+	exec(`CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, body TEXT NOT NULL, tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', body)) STORED)`)
+	exec(`CREATE INDEX items_grp_idx ON items (grp)`)
+	exec(`CREATE INDEX items_tsv_gin ON items USING gin (tsv)`)
+	exec(`INSERT INTO items (id, grp, val, body) VALUES (1, 10, 100, 'consensus raft'),(2, 20, 200, 'columnar simd')`)
+
+	// Eligible: unindexed NOT NULL int column with literal delta.
+	updAdd1, err := sess.Prepare(ctx, `UPDATE items SET val = val + 1 WHERE id = $1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer updAdd1.Close()
+
+	affected, handled, err := updAdd1.ExecDirectPGv3Int64(ctx, [2]int64{1, 0}, 1)
+	if err != nil || !handled || affected != 1 {
+		t.Fatalf("updAdd1: affected=%d handled=%v err=%v", affected, handled, err)
+	}
+	// Missing key -> handled=true, affected=0.
+	affected, handled, err = updAdd1.ExecDirectPGv3Int64(ctx, [2]int64{999, 0}, 1)
+	if err != nil || !handled || affected != 0 {
+		t.Fatalf("updAdd1 miss: affected=%d handled=%v err=%v", affected, handled, err)
+	}
+
+	// Eligible: parameterized SET val = $1 WHERE id = $2.
+	updSet, err := sess.Prepare(ctx, `UPDATE items SET val = $1 WHERE id = $2`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer updSet.Close()
+	affected, handled, err = updSet.ExecDirectPGv3Int64(ctx, [2]int64{500, 2}, 2)
+	if err != nil || !handled || affected != 1 {
+		t.Fatalf("updSet: affected=%d handled=%v err=%v", affected, handled, err)
+	}
+
+	// Eligible: parameterized delta SET val = val + $1 WHERE id = $2.
+	updAddP, err := sess.Prepare(ctx, `UPDATE items SET val = val + $1 WHERE id = $2`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer updAddP.Close()
+	affected, handled, err = updAddP.ExecDirectPGv3Int64(ctx, [2]int64{25, 2}, 2)
+	if err != nil || !handled || affected != 1 {
+		t.Fatalf("updAddP: affected=%d handled=%v err=%v", affected, handled, err)
+	}
+
+	// Ineligible: indexed column grp must decline cleanly.
+	updIdx, err := sess.Prepare(ctx, `UPDATE items SET grp = grp + 1 WHERE id = $1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer updIdx.Close()
+	if _, handled, err := updIdx.ExecDirectPGv3Int64(ctx, [2]int64{1, 0}, 1); err != nil || handled {
+		t.Fatalf("indexed col must decline: handled=%v err=%v", handled, err)
+	}
+
+	// Ineligible: open explicit transaction must decline cleanly.
+	if err := sess.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, handled, err := updAdd1.ExecDirectPGv3Int64(ctx, [2]int64{1, 0}, 1); err != nil || handled {
+		t.Fatalf("in-tx must decline: handled=%v err=%v", handled, err)
+	}
+	_ = sess.Rollback(ctx)
+
+	// Prove 0.00 allocs/run warm on updAdd1.
+	a0, h0, uerr0 := updAdd1.ExecDirectPGv3Int64(ctx, [2]int64{1, 0}, 1)
+	if uerr0 != nil || !h0 || a0 != 1 {
+		t.Fatalf("pre-warm ExecDirectPGv3Int64: a=%d h=%v err=%v state=%v tx=%v depth=%d",
+			a0, h0, uerr0, sess.state, sess.conn.tx != nil, sess.conn.clock.depth)
+	}
+	i := 0
+	allocs := testing.AllocsPerRun(20, func() {
+		i++
+		a, h, uerr := updAdd1.ExecDirectPGv3Int64(ctx, [2]int64{1, 0}, 1)
+		if uerr != nil || !h || a != 1 {
+			c := sess.conn.db.tables["items"].collection
+			t.Fatalf("warm iter=%d: a=%d h=%v err=%v stats=%+v", i, a, h, uerr, c.Stats())
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("ExecDirectPGv3Int64 warm allocs = %.2f, want 0", allocs)
+	}
+
+	// Read back before close and after reopen (verify durability + exact values).
+	readVal := func(s *Session, id int64) int64 {
+		t.Helper()
+		p, err := s.Prepare(ctx, `SELECT val FROM items WHERE id = $1`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		var cur Cursor
+		if err := p.QueryInto(ctx, []any{id}, &cur); err != nil {
+			t.Fatal(err)
+		}
+		defer cur.Close()
+		if !cur.Next() {
+			t.Fatalf("row %d missing", id)
+		}
+		v, ok := cur.Cell(0).Int64()
+		if !ok {
+			t.Fatalf("row %d cell not int64: %v", id, cur.Cell(0))
+		}
+		return v
+	}
+	want1 := readVal(sess, 1)
+	if want1 != 123 { // 100 + 1 + 1 (pre-warm) + 1 (AllocsPerRun warmup) + 20 (AllocsPerRun)
+		t.Fatalf("id=1 val=%d, want 123", want1)
+	}
+	if got2 := readVal(sess, 2); got2 != 525 {
+		t.Fatalf("id=2 val=%d, want 525", got2)
+	}
+	_ = sess.Close()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db2, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	sess2, err := db2.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess2.Close()
+	if got1 := readVal(sess2, 1); got1 != want1 {
+		t.Fatalf("after reopen id=1 val=%d, want %d", got1, want1)
+	}
+	if got2 := readVal(sess2, 2); got2 != 525 {
+		t.Fatalf("after reopen id=2 val=%d, want 525", got2)
+	}
+}
