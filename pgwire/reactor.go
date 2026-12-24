@@ -206,7 +206,14 @@ func (p *reactorPool) handOff(sess *session, origConn net.Conn) bool {
 	// Unregister origConn's FD from Go's runtime netpoller immediately.
 	_ = origConn.Close()
 
-	// Bind session transport to rc (reusing existing 4 KiB / 8 KiB buffers).
+	// Bind session transport to rc (reusing existing 4 KiB / 8 KiB buffers)
+	// and release idle startup scratch to keep per-connection RSS low.
+	if len(sess.r.buf) == 0 && cap(sess.r.buf) > 0 {
+		sess.r.buf = nil
+	}
+	if len(sess.w.buf) == 0 && cap(sess.w.buf) > 0 {
+		sess.w.buf = nil
+	}
 	sess.handedOff = true
 	sess.conn = rc
 	sess.r.br.Reset(rc)
@@ -494,11 +501,16 @@ func (sh *reactorShard) handleRead(rc *reactorConn) {
 
 	// Inline miss (write DML, Parse, SimpleQuery, partial/pipelined frame,
 	// Terminate, LISTEN, or streaming SELECT): fd is already disarmed by
-	// EV_ONESHOT/EPOLLONESHOT. Hand off to an unpinned Go worker.
+	// EV_ONESHOT/EPOLLONESHOT. Stage unread bytes directly into rxRing with
+	// zero extra allocation and hand off to an unpinned Go worker.
 	delete(sh.conns, rc.fd)
-	rem := make([]byte, len(data)-pos)
-	copy(rem, data[pos:])
-	go sh.runWorker(rc, rem, false)
+	if pos < len(data) {
+		if rc.rxRing == nil {
+			rc.rxRing = new(reactorRing)
+		}
+		rc.rxRing.Write(data[pos:])
+	}
+	go sh.runWorker(rc, nil, false)
 }
 
 func (sh *reactorShard) runWorker(rc *reactorConn, initial []byte, expired bool) {

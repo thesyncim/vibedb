@@ -5,6 +5,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/thesyncim/vibedb/pgwire"
 )
 
 // Config controls dataset size and timed iteration counts for RunComparison.
@@ -19,6 +21,7 @@ type Config struct {
 	Conns     int
 	ConcOps   int
 	Pipe      int
+	VDB1      bool
 }
 
 // DefaultConfig returns a balanced live benchmark configuration that runs
@@ -661,6 +664,204 @@ func seedData(c *PGClient, cfg Config) error {
 		}
 	}
 	return nil
+}
+
+// RunVDB1Benchmarks benchmarks VibeDB's native VDB1 binary wire protocol
+// (pgwire.BinaryClient) over AF_UNIX across cfg.Conns parallel connections.
+func RunVDB1Benchmarks(engine, addr, unixSock, user, database string, cfg Config) ([]Metric, error) {
+	if cfg.Conns <= 0 || cfg.ConcOps <= 0 {
+		return nil, nil
+	}
+	network, target := "tcp", addr
+	if unixSock != "" {
+		network, target = "unix", unixSock
+	}
+	conns := cfg.Conns
+	totalOps := cfg.ConcOps
+	if cfg.Items < conns {
+		return nil, fmt.Errorf("%s vdb1: items=%d must be >= conns=%d", engine, cfg.Items, conns)
+	}
+
+	clients := make([]*pgwire.BinaryClient, conns)
+	selIDs := make([]uint32, conns)
+	updIDs := make([]uint32, conns)
+	defer func() {
+		for _, c := range clients {
+			if c != nil {
+				_ = c.Close()
+			}
+		}
+	}()
+	var warmDst [512]byte
+	for i := range conns {
+		c, err := pgwire.DialBinary(network, target, user, database)
+		if err != nil {
+			return nil, fmt.Errorf("%s vdb1 dial worker %d: %w", engine, i, err)
+		}
+		clients[i] = c
+		sid, _, err := c.Prepare("SELECT id, grp, val, body FROM items WHERE id = $1")
+		if err != nil {
+			return nil, fmt.Errorf("%s vdb1 prepare select worker %d: %w", engine, i, err)
+		}
+		uid, _, err := c.Prepare("UPDATE items SET val = val + 1 WHERE id = $1")
+		if err != nil {
+			return nil, fmt.Errorf("%s vdb1 prepare update worker %d: %w", engine, i, err)
+		}
+		selIDs[i] = sid
+		updIDs[i] = uid
+		if _, _, err := c.ExecInt64(sid, int64(i)+1, warmDst[:0]); err != nil {
+			return nil, fmt.Errorf("%s vdb1 warmup worker %d: %w", engine, i, err)
+		}
+	}
+
+	baseOps := totalOps / conns
+	remOps := totalOps % conns
+	workerOps := make([]int, conns)
+	workerStart := make([]int, conns)
+	offset := 0
+	for w := range conns {
+		n := baseOps
+		if w < remOps {
+			n++
+		}
+		workerOps[w] = n
+		workerStart[w] = offset
+		offset += n
+	}
+
+	runParallel := func(name string, fn func(w int, c *pgwire.BinaryClient, n, off int) error) (Metric, error) {
+		var ready, wg sync.WaitGroup
+		start := make(chan struct{})
+		errs := make([]error, conns)
+		ready.Add(conns)
+		wg.Add(conns)
+		for w := range conns {
+			go func(worker int) {
+				defer wg.Done()
+				ready.Done()
+				<-start
+				if err := fn(worker, clients[worker], workerOps[worker], workerStart[worker]); err != nil {
+					errs[worker] = fmt.Errorf("%s %s worker %d: %w", engine, name, worker, err)
+				}
+			}(w)
+		}
+		ready.Wait()
+		t0 := time.Now()
+		close(start)
+		wg.Wait()
+		elapsed := time.Since(t0)
+		for _, err := range errs {
+			if err != nil {
+				return Metric{}, err
+			}
+		}
+		rate := float64(totalOps) / elapsed.Seconds()
+		return Metric{Name: name, Unit: "ops/s", Value: rate, Rows: int64(totalOps), Higher: true}, nil
+	}
+
+	var metrics []Metric
+	chunkSize := cfg.Items / conns
+
+	selName := fmt.Sprintf("VDB1 (%dc, AF_UNIX): Concurrent Point SELECT (id=$1)", conns)
+	m, err := runParallel(selName, func(w int, c *pgwire.BinaryClient, n, off int) error {
+		dst := make([]byte, 0, 512)
+		sid := selIDs[w]
+		for i := range n {
+			id := int64((off+i)%cfg.Items) + 1
+			var err error
+			if _, dst, err = c.ExecInt64(sid, id, dst[:0]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	metrics = append(metrics, m)
+
+	updName := fmt.Sprintf("VDB1 (%dc, AF_UNIX): Concurrent Durable UPDATE (autocommit)", conns)
+	m, err = runParallel(updName, func(w int, c *pgwire.BinaryClient, n, _ int) error {
+		dst := make([]byte, 0, 64)
+		uid := updIDs[w]
+		for i := range n {
+			id := int64(w*chunkSize+(i%chunkSize)) + 1
+			var err error
+			if _, dst, err = c.ExecInt64(uid, id, dst[:0]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	metrics = append(metrics, m)
+
+	if cfg.Pipe > 0 {
+		selPipeName := fmt.Sprintf("VDB1 (%dc, pipe=%d): Pipelined Point SELECT (id=$1)", conns, cfg.Pipe)
+		m, err = runParallel(selPipeName, func(w int, c *pgwire.BinaryClient, n, off int) error {
+			ids := make([]int64, 0, cfg.Pipe)
+			dst := make([]byte, 0, cfg.Pipe*256)
+			sid := selIDs[w]
+			for i := 0; i < n; i += cfg.Pipe {
+				end := min(i+cfg.Pipe, n)
+				ids = ids[:0]
+				for j := i; j < end; j++ {
+					ids = append(ids, int64((off+j)%cfg.Items)+1)
+				}
+				var rows uint64
+				var err error
+				rows, dst, err = c.ExecInt64Pipeline(sid, ids, dst[:0])
+				if err != nil {
+					return err
+				}
+				if rows != uint64(len(ids)) {
+					return fmt.Errorf("expected %d rows, got %d", len(ids), rows)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		metrics = append(metrics, m)
+
+		updPipeName := fmt.Sprintf("VDB1 (%dc, pipe=%d): Pipelined Durable UPDATE (autocommit)", conns, cfg.Pipe)
+		m, err = runParallel(updPipeName, func(w int, c *pgwire.BinaryClient, n, _ int) error {
+			ids := make([]int64, 0, cfg.Pipe)
+			dst := make([]byte, 0, cfg.Pipe*16)
+			uid := updIDs[w]
+			for i := 0; i < n; i += cfg.Pipe {
+				end := min(i+cfg.Pipe, n)
+				ids = ids[:0]
+				for j := i; j < end; j++ {
+					ids = append(ids, int64(w*chunkSize+(j%chunkSize))+1)
+				}
+				if _, dst, err = c.ExecInt64Pipeline(uid, ids, dst[:0]); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		metrics = append(metrics, m)
+	}
+	return metrics, nil
+}
+
+// FormatSingleEngineTable renders a Markdown table for engine-only rows (such
+// as native VDB1 binary wire).
+func FormatSingleEngineTable(rep EngineReport) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "| Workload | %s | Rows |\n", rep.Engine)
+	sb.WriteString("|---|---:|---:|\n")
+	for _, m := range rep.Metrics {
+		fmt.Fprintf(&sb, "| %s | %.1f %s | %d |\n", m.Name, m.Value, m.Unit, m.Rows)
+	}
+	return sb.String()
 }
 
 // FormatComparisonTable renders a Markdown side-by-side comparison table.

@@ -41,7 +41,22 @@ var (
 
 	// ErrBinaryWireProtocol reports a malformed or unsupported VDB1 frame.
 	ErrBinaryWireProtocol = errors.New("pgwire: invalid binary wire frame")
+
+	pipeBinAffected1Replies [pipeDMLMaxBatch * binReplyHdrLen]byte
+	pipeBinAffected0Replies [pipeDMLMaxBatch * binReplyHdrLen]byte
 )
+
+func init() {
+	var one1 [binReplyHdrLen]byte
+	one1[0] = binStatusOK
+	binary.BigEndian.PutUint32(one1[1:5], 1)
+	var one0 [binReplyHdrLen]byte
+	one0[0] = binStatusOK
+	for i := range pipeDMLMaxBatch {
+		copy(pipeBinAffected1Replies[i*binReplyHdrLen:], one1[:])
+		copy(pipeBinAffected0Replies[i*binReplyHdrLen:], one0[:])
+	}
+}
 
 func (s *session) peekBinaryWireMagic() (bool, error) {
 	if s.r == nil || s.r.br == nil {
@@ -245,7 +260,7 @@ func (s *session) runOneBinaryTurn() bool {
 		return true
 
 	case binOpExecInt64:
-		var hdr [23]byte
+		hdr := &s.fusedFlusher.binHdr
 		if _, err := io.ReadFull(s.r.br, hdr[:15]); err != nil {
 			return false
 		}
@@ -269,6 +284,17 @@ func (s *session) runOneBinaryTurn() bool {
 			return true
 		}
 		stmt := s.binaryStmts[stmtID]
+		if stmt.runtime != nil && !stmt.runtime.ReturnsRows() {
+			kind := stmt.runtime.Kind()
+			if (kind == sqlast.KindUpdate || kind == sqlast.KindDelete) &&
+				(stmt.paramOrder == nil || (nParams == 1 && stmt.paramOrder[0] == 1) || (nParams == 2 && stmt.paramOrder[0] == 1 && stmt.paramOrder[1] == 2)) {
+				if be, ok := stmt.runtime.(BackendDirectPGv3ExecInt64Batch); ok {
+					if handled, okWrite := s.tryExecBinaryDMLBatch(stmt, be, flags, nParams, stmtID, params); handled {
+						return okWrite
+					}
+				}
+			}
+		}
 		return s.execBinaryWorker(stmt, flags, params, nParams)
 
 	default:
@@ -282,6 +308,102 @@ func (s *session) prepareBinaryStatement(sqlText string) (*prepared, error) {
 		return nil, errors.New("session closed")
 	}
 	return s.prepare("", sqlText, nil)
+}
+
+func prebakedPipeBinDMLReplies(affected []int64) []byte {
+	k := len(affected)
+	if k == 0 || k > pipeDMLMaxBatch {
+		return nil
+	}
+	first := affected[0]
+	if first != 0 && first != 1 {
+		return nil
+	}
+	for i := 1; i < k; i++ {
+		if affected[i] != first {
+			return nil
+		}
+	}
+	if first == 1 {
+		return pipeBinAffected1Replies[:k*binReplyHdrLen]
+	}
+	return pipeBinAffected0Replies[:k*binReplyHdrLen]
+}
+
+func (s *session) tryExecBinaryDMLBatch(
+	stmt *prepared,
+	be BackendDirectPGv3ExecInt64Batch,
+	flags byte,
+	nParams int,
+	stmtID uint32,
+	firstParams [2]int64,
+) (handled bool, keepOpen bool) {
+	reqLen := binExecReq1Len
+	if nParams == 2 {
+		reqLen = binExecReq2Len
+	}
+	avail := s.r.br.Buffered()
+	if avail < reqLen {
+		return false, true
+	}
+	peek, err := s.r.br.Peek(avail)
+	if err != nil || len(peek) < reqLen {
+		return false, true
+	}
+	paramsBuf := &s.fusedFlusher.dmlParams
+	paramsBuf[0] = firstParams
+	k := 1
+	off := 0
+	for k < pipeDMLMaxBatch && off+reqLen <= len(peek) {
+		f := peek[off : off+reqLen]
+		if f[0] != binOpExecInt64 || f[1] != flags ||
+			int(binary.BigEndian.Uint16(f[2:4])) != nParams ||
+			binary.BigEndian.Uint32(f[4:8]) != stmtID {
+			break
+		}
+		var opParams [2]int64
+		opParams[0] = int64(binary.BigEndian.Uint64(f[8:16]))
+		if nParams == 2 {
+			opParams[1] = int64(binary.BigEndian.Uint64(f[16:24]))
+		}
+		paramsBuf[k] = opParams
+		k++
+		off += reqLen
+	}
+	if k < 2 {
+		return false, true
+	}
+	affected := s.fusedFlusher.dmlAffected[:k]
+	bh, berr := be.ExecDirectPGv3Int64Batch(s.operationContext(), paramsBuf[:k], nParams, affected)
+	if !bh && berr == nil {
+		return false, true
+	}
+	_, _ = s.r.br.Discard(off)
+	if berr != nil {
+		_ = s.writeBinaryError(binStatusError, berr.Error())
+		return true, true
+	}
+	if pre := prebakedPipeBinDMLReplies(affected); pre != nil {
+		_, werr := s.conn.Write(pre)
+		return true, werr == nil
+	}
+	need := k * binReplyHdrLen
+	out := s.w.buf[:0]
+	if cap(out) < need {
+		out = make([]byte, need)
+	} else {
+		out = out[:need]
+	}
+	for i := range k {
+		base := i * binReplyHdrLen
+		out[base] = binStatusOK
+		binary.BigEndian.PutUint32(out[base+1:base+5], uint32(affected[i]))
+		binary.BigEndian.PutUint32(out[base+5:base+9], 0)
+	}
+	s.w.buf = out
+	_, werr := s.conn.Write(out)
+	s.w.buf = out[:0]
+	return true, werr == nil
 }
 
 func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, nParams int) bool {

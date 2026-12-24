@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"bytes"
 	"encoding/binary"
 	"strconv"
 	"time"
@@ -14,6 +15,8 @@ const (
 	fusedExecuteSyncLen        = 15
 	fusedTailLo         uint64 = uint64(msgExecute)<<56 | 9<<24
 	fusedTailHi         uint64 = uint64(msgSync)<<32 | 4
+	pipeDMLMaxBatch            = 16
+	pipeDMLReplyLen            = 25 // BindComplete(5) + CommandComplete("UPDATE 1")(14) + ReadyForQuery('I')(6)
 )
 
 var (
@@ -28,13 +31,38 @@ var (
 	fusedUpdate0Bytes      = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'U', 'P', 'D', 'A', 'T', 'E', ' ', '0', 0}
 	fusedDelete1Bytes      = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'D', 'E', 'L', 'E', 'T', 'E', ' ', '1', 0}
 	fusedDelete0Bytes      = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'D', 'E', 'L', 'E', 'T', 'E', ' ', '0', 0}
+	fusedReadyIdleBytes    = [6]byte{msgReadyForQuery, 0, 0, 0, 5, statusIdle}
+
+	pipeUpdate1Replies [pipeDMLMaxBatch * pipeDMLReplyLen]byte
+	pipeUpdate0Replies [pipeDMLMaxBatch * pipeDMLReplyLen]byte
+	pipeDelete1Replies [pipeDMLMaxBatch * pipeDMLReplyLen]byte
+	pipeDelete0Replies [pipeDMLMaxBatch * pipeDMLReplyLen]byte
 )
 
+func init() {
+	fillPipeReplyTable := func(dst *[pipeDMLMaxBatch * pipeDMLReplyLen]byte, cmd [14]byte) {
+		var one [pipeDMLReplyLen]byte
+		copy(one[0:5], fusedBindCompleteBytes[:])
+		copy(one[5:19], cmd[:])
+		copy(one[19:25], fusedReadyIdleBytes[:])
+		for i := range pipeDMLMaxBatch {
+			copy(dst[i*pipeDMLReplyLen:], one[:])
+		}
+	}
+	fillPipeReplyTable(&pipeUpdate1Replies, fusedUpdate1Bytes)
+	fillPipeReplyTable(&pipeUpdate0Replies, fusedUpdate0Bytes)
+	fillPipeReplyTable(&pipeDelete1Replies, fusedDelete1Bytes)
+	fillPipeReplyTable(&pipeDelete0Replies, fusedDelete0Bytes)
+}
+
 type fusedBESFlusher struct {
-	s          *session
-	sent       bool
-	fn         func([]byte) error
-	resultFmts [pgMaxBindParamSpans]int16
+	s           *session
+	sent        bool
+	fn          func([]byte) error
+	resultFmts  [pgMaxBindParamSpans]int16
+	dmlParams   [pipeDMLMaxBatch][2]int64
+	dmlAffected [pipeDMLMaxBatch]int64
+	binHdr      [23]byte
 }
 
 func (f *fusedBESFlusher) flush(buf []byte) error {
@@ -284,6 +312,15 @@ func (s *session) tryFusedBindExecuteSyncRaw(body []byte) (bool, error) {
 		params[i] = v
 	}
 	if de != nil {
+		if !s.notifyPending.Load() {
+			if be, hasBatch := stmt.runtime.(BackendDirectPGv3ExecInt64Batch); hasBatch {
+				if batchK, tailBytes := s.scanFusedDMLBatch(stmt, view.stmtName(body), params, nParams); batchK >= 2 {
+					if handled, berr := s.execFusedDirectDMLBatch(stmt, be, kind, batchK, nParams, tailBytes); handled {
+						return true, berr
+					}
+				}
+			}
+		}
 		return s.execFusedDirectDML(stmt, de, kind, params, nParams)
 	}
 	resultFormats, ok := view.copyResultFormats(s.fusedFlusher.resultFmts[:], body)
@@ -454,6 +491,212 @@ func appendFusedCommandCompleteDML(dst []byte, kind sqlast.Kind, affected int64)
 		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(len(dst)-start-1))
 		return dst
 	}
+}
+
+func prebakedPipeDMLReplies(kind sqlast.Kind, affected []int64) []byte {
+	k := len(affected)
+	if k == 0 || k > pipeDMLMaxBatch {
+		return nil
+	}
+	first := affected[0]
+	if first != 0 && first != 1 {
+		return nil
+	}
+	for i := 1; i < k; i++ {
+		if affected[i] != first {
+			return nil
+		}
+	}
+	n := k * pipeDMLReplyLen
+	if kind == sqlast.KindUpdate {
+		if first == 1 {
+			return pipeUpdate1Replies[:n]
+		}
+		return pipeUpdate0Replies[:n]
+	}
+	if first == 1 {
+		return pipeDelete1Replies[:n]
+	}
+	return pipeDelete0Replies[:n]
+}
+
+func stampPipeDMLReplies(dst []byte, kind sqlast.Kind, affected []int64, status byte) []byte {
+	if status == statusIdle {
+		if pre := prebakedPipeDMLReplies(kind, affected); pre != nil {
+			need := len(pre)
+			if cap(dst) < need {
+				dst = make([]byte, need)
+			} else {
+				dst = dst[:need]
+			}
+			copy(dst, pre)
+			return dst
+		}
+	}
+	out := dst[:0]
+	for _, aff := range affected {
+		out = append(out, fusedBindCompleteBytes[:]...)
+		out = appendFusedCommandCompleteDML(out, kind, aff)
+		out = append(out, msgReadyForQuery, 0, 0, 0, 5, status)
+	}
+	return out
+}
+
+// scanFusedDMLBatch peeks ahead in s.r.br for up to pipeDMLMaxBatch-1
+// additional back-to-back Bind + Execute(0) + Sync frames targeting the exact
+// same prepared statement and parameter count.
+//
+// It performs zero allocations and never mutates reader state. Returns batchK
+// (total ops including firstParams) and totalTailBytes covering the first
+// frame's Execute+Sync plus all coalesced subsequent frames.
+func (s *session) scanFusedDMLBatch(
+	stmt *prepared,
+	firstStmtName []byte,
+	firstParams [2]int64,
+	nParams int,
+) (batchK int, totalTailBytes int) {
+	avail := s.r.br.Buffered()
+	remStart := s.r.pending + fusedExecuteSyncLen
+	if avail-remStart < 5+fusedExecuteSyncLen {
+		return 1, fusedExecuteSyncLen
+	}
+	peek, err := s.r.br.Peek(avail)
+	if err != nil || len(peek) < remStart+5+fusedExecuteSyncLen {
+		return 1, fusedExecuteSyncLen
+	}
+	var declaredOIDs [2]int32
+	for i := range nParams {
+		if i < len(stmt.paramOIDs) {
+			declaredOIDs[i] = stmt.paramOIDs[i]
+		}
+	}
+	paramsBuf := &s.fusedFlusher.dmlParams
+	paramsBuf[0] = firstParams
+	k := 1
+	off := remStart
+	for k < pipeDMLMaxBatch && off+5 <= len(peek) && peek[off] == msgBind {
+		msgLen := int(binary.BigEndian.Uint32(peek[off+1 : off+5]))
+		if msgLen < 4 {
+			break
+		}
+		bindEnd := off + 1 + msgLen
+		if bindEnd+fusedExecuteSyncLen > len(peek) {
+			break
+		}
+		if !fusedTailMatches(peek[bindEnd:]) {
+			break
+		}
+		bindBody := peek[off+5 : bindEnd]
+		var view pgBindView
+		if !parseBindZeroCopy(bindBody, &view) || view.portalLen != 0 || int(view.paramCount) != nParams {
+			break
+		}
+		if !bytes.Equal(view.stmtName(bindBody), firstStmtName) {
+			break
+		}
+		var opParams [2]int64
+		ok := true
+		for i := range nParams {
+			v, isNull, parsed := view.decodeInt64(bindBody, i, declaredOIDs[i])
+			if !parsed || isNull {
+				ok = false
+				break
+			}
+			opParams[i] = v
+		}
+		if !ok {
+			break
+		}
+		paramsBuf[k] = opParams
+		k++
+		off = bindEnd + fusedExecuteSyncLen
+	}
+	return k, off - s.r.pending
+}
+
+func (s *session) execFusedDirectDMLBatch(
+	stmt *prepared,
+	be BackendDirectPGv3ExecInt64Batch,
+	kind sqlast.Kind,
+	batchK int,
+	nParams int,
+	totalTailBytes int,
+) (bool, error) {
+	s.beginCancelable()
+	if s.takeCancel() {
+		s.endCancelable()
+		return false, nil
+	}
+	var stats *stmtStatsRegistry
+	var execStart time.Time
+	if s.server != nil {
+		if stats = s.server.stmtStats; stats != nil {
+			execStart = time.Now()
+		}
+	}
+	params := s.fusedFlusher.dmlParams[:batchK]
+	affected := s.fusedFlusher.dmlAffected[:batchK]
+	handled, derr := be.ExecDirectPGv3Int64Batch(s.operationContext(), params, nParams, affected)
+	if !handled && derr == nil {
+		_ = s.takeCancel()
+		s.endCancelable()
+		return false, nil
+	}
+	if old := s.unnamedPortal; old != nil {
+		s.deletePortal("")
+		s.portalBytes -= old.retainedBytes
+		s.recyclePortal(old)
+	}
+	s.r.pending += totalTailBytes
+	s.r.received += int64(totalTailBytes)
+	_ = s.takeCancel()
+	if derr != nil {
+		s.endCancelable()
+		return true, asPGErrorIn(derr, stmt.sql)
+	}
+	if stats != nil {
+		perOp := time.Since(execStart) / time.Duration(batchK)
+		for i := range batchK {
+			stats.recordForPreparedShard(stmt, s.database, s.user, uint64(s.pid), perOp, affected[i])
+		}
+	}
+	w := s.w
+	pipelineWait := s.r.hasCompleteMessage() && w.bw.Available() >= 256 && !s.failed
+	if !pipelineWait && w.bw.Buffered() == 0 && !s.notifyPending.Load() && s.conn != nil {
+		s.endCancelable()
+		status := s.transactionStatus()
+		if status == statusIdle {
+			if pre := prebakedPipeDMLReplies(kind, affected); pre != nil {
+				return true, w.writeDirect(s.conn, pre)
+			}
+		}
+		out := stampPipeDMLReplies(w.buf[:0], kind, affected, status)
+		w.buf = out
+		werr := w.writeDirect(s.conn, out)
+		w.buf = w.buf[:0]
+		return true, werr
+	}
+	s.endCancelable()
+	status := s.transactionStatus()
+	if status == statusIdle {
+		if pre := prebakedPipeDMLReplies(kind, affected); pre != nil {
+			w.write(pre)
+		} else {
+			out := stampPipeDMLReplies(w.buf[:0], kind, affected, status)
+			w.buf = out
+			w.write(out)
+			w.buf = out[:0]
+		}
+	} else {
+		out := stampPipeDMLReplies(w.buf[:0], kind, affected, status)
+		w.buf = out
+		w.write(out)
+		w.buf = out[:0]
+	}
+	if pipelineWait {
+		return true, nil
+	}
+	return true, s.flush()
 }
 
 func (s *session) execFusedDirectDML(

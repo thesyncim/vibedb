@@ -856,6 +856,19 @@ type BackendDirectPGv3ExecInt64 interface {
 	) (affected int64, handled bool, err error)
 }
 
+// BackendDirectPGv3ExecInt64Batch is implemented by BackendStatement values
+// that execute K eligible non-returning DML statements of the same prepared
+// statement in one durable write wave and one DataSync, storing exact per-op
+// affected row counts into outAffected[:len(params)].
+type BackendDirectPGv3ExecInt64Batch interface {
+	ExecDirectPGv3Int64Batch(
+		ctx context.Context,
+		params [][2]int64,
+		paramCount int,
+		outAffected []int64,
+	) (handled bool, err error)
+}
+
 type embeddedStatement struct{ *sqldriver.Prepared }
 
 func (statement *embeddedStatement) SessionLocal() bool {

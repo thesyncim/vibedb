@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -753,21 +754,33 @@ func unwrapSingleSelect(sel *sqlast.SelectStmt) *sqlast.SelectStmt {
 // Computed expressions (arithmetic, aggregates, window functions, literals,
 // CASE, scalar functions, CAST, set operations) always keep TableOID = 0 and
 // AttrNum = 0 per the PostgreSQL wire specification.
+var rowDescParserPool = sync.Pool{
+	New: func() any { return new(sqlast.Parser) },
+}
+
+func acquireRowDescParser() *sqlast.Parser {
+	return rowDescParserPool.Get().(*sqlast.Parser)
+}
+
+func releaseRowDescParser(p *sqlast.Parser, sqlLen int) {
+	if p == nil {
+		return
+	}
+	if sqlLen > retainedBuffer {
+		p.Release()
+		return
+	}
+	rowDescParserPool.Put(p)
+}
+
 func (s *session) enrichResultColumns(cols []column, sqlText string, applyTyped bool) {
 	if s == nil || s.sql == nil || len(cols) == 0 || sqlText == "" {
 		return
 	}
-	if s.rowDescParser == nil {
-		s.rowDescParser = new(sqlast.Parser)
-	}
-	if len(sqlText) > retainedBuffer {
-		defer func() {
-			s.rowDescParser.Release()
-			s.rowDescParser = nil
-		}()
-	}
+	parser := acquireRowDescParser()
+	defer releaseRowDescParser(parser, len(sqlText))
 	var stmt sqlast.Statement
-	if err := s.rowDescParser.ParseStatement(&stmt, sqlText); err != nil {
+	if err := parser.ParseStatement(&stmt, sqlText); err != nil {
 		return
 	}
 	if stmt.Explain {
@@ -1537,17 +1550,10 @@ func (s *session) inferColumnParamOIDs(p *prepared, sqlText string) {
 	if s == nil || s.sql == nil || p == nil || p.wireParams == 0 || sqlText == "" {
 		return
 	}
-	if s.rowDescParser == nil {
-		s.rowDescParser = new(sqlast.Parser)
-	}
-	if len(sqlText) > retainedBuffer {
-		defer func() {
-			s.rowDescParser.Release()
-			s.rowDescParser = nil
-		}()
-	}
+	parser := acquireRowDescParser()
+	defer releaseRowDescParser(parser, len(sqlText))
 	var stmt sqlast.Statement
-	if err := s.rowDescParser.ParseStatement(&stmt, sqlText); err != nil {
+	if err := parser.ParseStatement(&stmt, sqlText); err != nil {
 		return
 	}
 	needsPhysicalCatalog := true
