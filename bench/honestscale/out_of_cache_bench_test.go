@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"syscall"
 	"testing"
 	"time"
 
@@ -52,18 +51,6 @@ func (z *zipfSampler) sample(rng *rand.Rand) int {
 		}
 	}
 	return lo
-}
-
-func maxRSSBytes() uint64 {
-	var ru syscall.Rusage
-	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
-		return 0
-	}
-	// On Darwin ru.Maxrss is in bytes; on Linux it is in KiB.
-	if runtime.GOOS == "darwin" {
-		return uint64(ru.Maxrss)
-	}
-	return uint64(ru.Maxrss) * 1024
 }
 
 func runOutOfCacheWorkload(t *testing.T, name string, rows, ops int, useZipf bool) {
