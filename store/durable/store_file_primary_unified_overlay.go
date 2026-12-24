@@ -194,6 +194,11 @@ type primaryUnifiedOverlay struct {
 	// writer. Publish the immutable slice header before any bucket head.
 	directoryReady atomic.Bool
 	buckets        []primaryUnifiedOverlayBucket
+
+	// Writer-owned RAM-only split tracking for sync-journal multi-bucket
+	// overlay bursts. Flushed to disk before any checkpoint/snapshot/close.
+	ramSplits      []overlayRAMSplitTablet
+	ramSplitActive atomic.Bool
 }
 
 type primaryUnifiedOverlayPrepared struct {
@@ -454,7 +459,7 @@ func (o *primaryUnifiedOverlay) hasPending() bool {
 	if o == nil {
 		return false
 	}
-	return o.bucketCount.Load() != 0
+	return o.bucketCount.Load() != 0 || o.ramSplitActive.Load()
 }
 
 func (o *primaryUnifiedOverlay) waitingBytesExceeded() bool {

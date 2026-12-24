@@ -40,6 +40,9 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			if staged, handled, err := c.stagePrimaryBatchOrdinaryOverlayLocked(batch); handled {
 				return staged, err
 			}
+			if staged, handled, err := c.stageMultiBucketRAMSplitLocked(batch); handled {
+				return staged, err
+			}
 		}
 	}
 	// A single indexed leaf can carry its pending rows into the upcoming

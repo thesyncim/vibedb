@@ -504,6 +504,9 @@ func (c *Table) preparePrimaryUnifiedOverlayParentsLocked(
 	if overlay == nil || !overlay.hasPending() {
 		return nil
 	}
+	if overlay.ramSplitActive.Load() {
+		return c.flushOverlayRAMSplitsLocked()
+	}
 	var buckets [primaryUnifiedOverlayBuckets]storeio.BucketID
 	var keys [primaryUnifiedOverlayBuckets][]byte
 	count, err := overlay.pendingBuckets(&buckets, &keys)
