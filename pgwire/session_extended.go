@@ -434,6 +434,7 @@ type prepared struct {
 	rowDescBin     []byte
 	rowDescCustom  []byte
 	rowDescFormats []int16
+	directColOIDs  []int32
 
 	// Per-prepared pg_stat_statements direct entry cache; invalidated
 	// whenever stmtStatsRegistry publishes a new table pointer (reset,
@@ -458,6 +459,7 @@ func (p *prepared) release() {
 	p.rowDescBin = nil
 	p.rowDescCustom = nil
 	p.rowDescFormats = nil
+	p.directColOIDs = nil
 	p.statTable = nil
 	p.statEntry = nil
 }
@@ -904,6 +906,10 @@ func (s *session) prepare(
 	if runtime.ReturnsRows() {
 		p.cols = columnsFor(nil, runtime.Columns(), runtime.AppendSchema(nil))
 		s.enrichResultColumns(p.cols, lowered, s.typedResults)
+		p.directColOIDs = make([]int32, len(p.cols))
+		for i, col := range p.cols {
+			p.directColOIDs[i] = col.typ.oid
+		}
 	}
 	if ep, ok := s.sql.(BackendCatalogEpoch); ok {
 		p.catalogEpoch = ep.CatalogEpoch()
@@ -2204,6 +2210,9 @@ func (s *session) executeRuntimeQuery(p *portal, limit int32) error {
 		}
 		if s.server != nil && s.server.stmtStats != nil {
 			p.execStart = time.Now()
+		}
+		if handled, err := s.tryExecuteDirectPGv3(p, kind, limit); handled {
+			return err
 		}
 		p.runtime.AllowStreaming(limit == 0)
 		if err := s.startRuntime(p); err != nil {
