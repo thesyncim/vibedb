@@ -157,6 +157,7 @@ type bp128Cursor struct {
 	curDoc     uint32
 	curTF      uint32
 	blockMax   float64
+	termMax    float64
 	positive   bool
 	exhausted  bool
 	docs       [bp128BlockDocs]uint32
@@ -508,6 +509,20 @@ func bm25Score(idf float64, tf uint32, docLen uint32, avgDocLen float64) float64
 	return idf * (tff * (bp128DefaultK1 + 1.0)) / (tff + bp128DefaultK1*norm)
 }
 
+func (idx *BP128Index) termUpperBound(bs, be int, idf, avgDocLen float64) float64 {
+	if idf <= 0 {
+		return 0
+	}
+	var maxSc float64
+	for bi := bs; bi < be; bi++ {
+		blk := idx.blockMeta[bi]
+		if sc := bm25Score(idf, uint32(blk.maxTF), uint32(blk.minDocLen), avgDocLen); sc > maxSc {
+			maxSc = sc
+		}
+	}
+	return maxSc
+}
+
 func (idx *BP128Index) loadBlock(c *bp128Cursor, blockIdx int) {
 	blk := idx.blockMeta[blockIdx]
 	cnt := int(blk.count)
@@ -627,6 +642,7 @@ func (idx *BP128Index) SearchBM25Into(q *TSQuery, k int, dst []BM25Hit, sc *BP12
 		c.idf = bm25IDF(idx.numDocs, int(idx.termDF[ti]))
 		c.blockStart = bs
 		c.blockEnd = be
+		c.termMax = idx.termUpperBound(bs, be, c.idf, idx.avgDocLen)
 		c.exhausted = false
 		idx.loadBlock(c, bs)
 		active++
@@ -658,9 +674,9 @@ func (idx *BP128Index) SearchBM25Into(q *TSQuery, k int, dst []BM25Hit, sc *BP12
 			if c.curDoc < minDoc {
 				minDoc = c.curDoc
 			}
-			totalMax += c.blockMax
+			totalMax += c.termMax
 		}
-		if live == 0 || (len(dst) == k && totalMax <= threshold) {
+		if live == 0 || (len(dst) == k && float32(totalMax+totalMax*1e-12) < float32(threshold)) {
 			break
 		}
 		// Compute tight block-max sum for minDoc (only cursors whose current block can contain minDoc).
@@ -1114,6 +1130,7 @@ func (idx *BP128Index) searchBM25ExactInternal(q *TSQuery, k int, global *BP128G
 			c.idf = idf
 			c.blockStart = bs
 			c.blockEnd = be
+			c.termMax = idx.termUpperBound(bs, be, c.idf, avgDocLen)
 			c.positive = !negated
 			c.exhausted = false
 			idx.loadBlock(c, bs)
@@ -1163,9 +1180,9 @@ func (idx *BP128Index) searchBM25ExactInternal(q *TSQuery, k int, global *BP128G
 			if c.curDoc < minDoc {
 				minDoc = c.curDoc
 			}
-			totalMax += c.blockMax
+			totalMax += c.termMax
 		}
-		if livePos == 0 || (len(dst) == k && totalMax <= threshold) {
+		if livePos == 0 || (len(dst) == k && float32(totalMax+totalMax*1e-12) < float32(threshold)) {
 			break
 		}
 		// Advance any negated cursors up to minDoc so exact AST eval sees their state.

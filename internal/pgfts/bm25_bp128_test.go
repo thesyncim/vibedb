@@ -572,3 +572,77 @@ func BenchmarkBP128CountVsSearch(b *testing.B) {
 		}
 	})
 }
+
+func TestBP128LaterBlockTopKRegression(t *testing.T) {
+	// Place low-scoring tf=1 docs across early BP128 blocks and high-scoring
+	// tf=5 short docs in later blocks. Previously SearchBM25Into and
+	// searchBM25ExactInternal pruned globally using only block 0's blockMax and
+	// terminated before reaching the true top-K documents.
+	builder := NewBP128Builder(ConfigSimple)
+	const totalDocs = 1024
+	for d := range totalDocs {
+		switch d {
+		case 700:
+			builder.AddDocBytes([]byte("alpha alpha alpha alpha alpha"))
+		case 850:
+			builder.AddDocBytes([]byte("alpha alpha alpha beta beta"))
+		case 950:
+			builder.AddDocBytes([]byte("alpha alpha alpha alpha gamma"))
+		default:
+			if d%3 == 0 {
+				builder.AddDocBytes([]byte("alpha beta pad1 pad2 pad3 pad4 pad5 pad6 pad7 pad8"))
+			} else {
+				builder.AddDocBytes([]byte("alpha gamma pad1 pad2 pad3 pad4 pad5 pad6 pad7 pad8 pad9 pad10"))
+			}
+		}
+	}
+	idx := builder.Build()
+	var sc BP128Scratch
+
+	for _, qs := range []string{"alpha", "alpha | beta", "alpha & gamma", "alpha & !beta"} {
+		var q TSQuery
+		if err := ParseTSQueryInto(&q, qs); err != nil {
+			t.Fatalf("parse %q: %v", qs, err)
+		}
+		exhaustive, handled, err := idx.SearchBM25ExactInto(&q, idx.NumDocs(), nil, &sc)
+		if err != nil || !handled {
+			t.Fatalf("exhaustive %q: handled=%v err=%v", qs, handled, err)
+		}
+		for _, k := range []int{1, 2, 5} {
+			got, gHandled, gErr := idx.SearchBM25ExactInto(&q, k, nil, &sc)
+			if gErr != nil || !gHandled {
+				t.Fatalf("query %q k=%d: handled=%v err=%v", qs, k, gHandled, gErr)
+			}
+			want := exhaustive
+			if len(want) > k {
+				want = want[:k]
+			}
+			if len(got) != len(want) {
+				t.Fatalf("query %q k=%d: len got=%d want=%d", qs, k, len(got), len(want))
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("query %q k=%d hit[%d]: got=%+v want=%+v", qs, k, i, got[i], want[i])
+				}
+			}
+		}
+		// Warm 0.00 allocs/run check.
+		hits := make([]BM25Hit, 0, 5)
+		for range 5 {
+			hits, _, err = idx.SearchBM25ExactInto(&q, 5, hits[:0], &sc)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		allocs := testing.AllocsPerRun(50, func() {
+			var err error
+			hits, _, err = idx.SearchBM25ExactInto(&q, 5, hits[:0], &sc)
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("query %q: got %.2f allocs/run, want 0.00", qs, allocs)
+		}
+	}
+}
