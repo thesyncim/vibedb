@@ -269,6 +269,36 @@ func TestShredZeroAllocsWarm(t *testing.T) {
 	}
 }
 
+func TestOpenShredFrameIntoZeroAllocs(t *testing.T) {
+	rows := makeAPIPathRows(256)
+	framed := MarshalShredInto(nil, rows)
+	var sf ShredFrame
+	var buf []byte
+	if err := OpenShredFrameInto(&sf, framed); err != nil {
+		t.Fatalf("OpenShredFrameInto: %v", err)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if err := OpenShredFrameInto(&sf, framed); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		buf, err = sf.DecodeAtInto(buf[:0], 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("OpenShredFrameInto+DecodeAtInto warm allocs=%.2f, want 0.00", allocs)
+	}
+	if openAllocs := testing.AllocsPerRun(50, func() {
+		of, err := OpenShredFrame(framed)
+		if err != nil || of.RowCount() != len(rows) {
+			t.Fatal(err)
+		}
+	}); openAllocs > 2 {
+		t.Fatalf("OpenShredFrame warm allocs=%.2f, want <= 2.00 (inline arrays)", openAllocs)
+	}
+}
+
 var shredBenchSink uint64
 
 func BenchmarkShredVsRawAndFSST(b *testing.B) {

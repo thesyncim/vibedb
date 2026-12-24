@@ -667,8 +667,8 @@ func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error
 	e.nextDocID = 0
 	e.deadDocs = 0
 	e.docIDToKey = make([]string, 1)
-	e.keyToDocID = make(map[string]uint64)
-	e.idx = tin.NewIndexWithAnalyzer(tin.AnalyzerDefault)
+	e.keyToDocID = nil
+	e.idx = nil
 	e.bp128DocIDs = nil
 	clear(e.bp128Dead)
 	e.bp128Dead = e.bp128Dead[:0]
@@ -678,6 +678,7 @@ func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error
 	builder := pgfts.NewBP128Builder(pgfts.ConfigSimple)
 	if t == nil || t.collection == nil {
 		e.bp128 = builder.Build()
+		e.releaseRedundantTINLocked()
 		return nil
 	}
 	limits, err := tableMutationLimits(t)
@@ -699,24 +700,19 @@ func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error
 		if pErr := pgfts.ParseTSVectorInto(&e.tsvScratch, byteview.String(e.strBuf)); pErr != nil {
 			return nil
 		}
-		tokens := e.appendTSVectorLexemeStream(&e.tsvScratch)
-		if len(tokens) == 0 {
+		if len(e.tsvScratch.Entries) == 0 {
 			return nil
 		}
 		e.nextDocID++
-		docID := e.nextDocID
-		keyStr := string(key)
-		e.docIDToKey = append(e.docIDToKey, keyStr)
-		e.keyToDocID[keyStr] = docID
-		e.idx.AddBytes(tin.DocID(docID), tokens)
+		e.docIDToKey = append(e.docIDToKey, string(key))
 		builder.AddTSVector(&e.tsvScratch)
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	e.idx.Seal()
 	e.bp128 = builder.Build()
+	e.releaseRedundantTINLocked()
 	return nil
 }
 
@@ -767,6 +763,7 @@ func (c *conn) execPGFTSIndexDDL(ctx context.Context, ddl *preparedSidecarIndexD
 	if err := entry.persistLocked(tableGen, c.db.directorySync); err != nil {
 		return nil, err
 	}
+	entry.releaseRedundantTINLocked()
 	reg.addEntry(entry)
 	if err := c.db.persistPGFTSCatalogLocked(); err != nil {
 		reg.removeEntry(meta.Name)
@@ -1040,6 +1037,7 @@ func (d *database) flushPGFTSIndexesLocked() error {
 			if err := e.persistLocked(tableGen, d.directorySync); err != nil && firstErr == nil {
 				firstErr = err
 			}
+			e.releaseRedundantTINLocked()
 		}
 		e.mu.Unlock()
 	}
@@ -1332,7 +1330,7 @@ func (s *stmt) tryExecPGFTSCount(ctx context.Context, args []any) (sqldriver.Row
 		clear(args)
 		return s.newPGFTSCountRows(0), true, nil
 	}
-	if !pgfts.SupportsExactBP128Query(q) {
+	if !plan.constQueryValid && !pgfts.SupportsExactBP128Query(q) {
 		if w != nil {
 			pgftsBP128Pool.Put(w)
 		}
