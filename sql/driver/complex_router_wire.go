@@ -1,6 +1,8 @@
 package driver
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	sqldriver "database/sql/driver"
 	"encoding/json"
@@ -15,7 +17,11 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson"
+	jsondoc "github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // complexRouterKind discriminates purely structural multi-tenant Top-K plans
@@ -29,11 +35,12 @@ const (
 	complexKindDisjunctivePublic
 	complexKindCrossTableOR
 	complexKindMaterializedCTELateral
+	complexKindSemiJoinFTSTopK
 )
 
 func (k complexRouterKind) explainKind() query.ComplexFastPathKind {
 	switch k {
-	case complexKindSemiJoin:
+	case complexKindSemiJoin, complexKindSemiJoinFTSTopK:
 		return query.ComplexFastPathSemiJoinTopK
 	case complexKindMultiMember:
 		return query.ComplexFastPathMultiMemberBitmap
@@ -84,6 +91,164 @@ type complexRouterPlan struct {
 	offset      int
 	outHeaders  []string
 	hasTieBreak bool
+	sj          *semiJoinFTSPlan
+}
+
+type semiJoinValKind uint8
+
+const (
+	sjNull semiJoinValKind = iota
+	sjInt64
+	sjFloat64
+	sjString
+	sjBool
+)
+
+type semiJoinVal struct {
+	kind semiJoinValKind
+	i    int64
+	f    float64
+	s    string
+	b    bool
+}
+
+func (v semiJoinVal) equalTo(other semiJoinVal) bool {
+	if v.kind == sjNull || other.kind == sjNull {
+		return false
+	}
+	if v.kind == other.kind {
+		switch v.kind {
+		case sjInt64:
+			return v.i == other.i
+		case sjFloat64:
+			return v.f == other.f
+		case sjString:
+			return v.s == other.s
+		case sjBool:
+			return v.b == other.b
+		}
+	}
+	if (v.kind == sjInt64 && other.kind == sjFloat64) || (v.kind == sjFloat64 && other.kind == sjInt64) {
+		return compareSemiJoinNumeric(v, other) == 0
+	}
+	return false
+}
+
+func compareSemiJoinNumeric(a, b semiJoinVal) int {
+	if a.kind == sjInt64 && b.kind == sjInt64 {
+		return cmp.Compare(a.i, b.i)
+	}
+	var af, bf float64
+	if a.kind == sjInt64 {
+		af = float64(a.i)
+	} else {
+		af = a.f
+	}
+	if b.kind == sjInt64 {
+		bf = float64(b.i)
+	} else {
+		bf = b.f
+	}
+	return cmp.Compare(af, bf)
+}
+
+func compareSemiJoinOrder(a, b semiJoinVal, desc, nullsFirst bool) int {
+	if a.kind == sjNull || b.kind == sjNull {
+		if a.kind == b.kind {
+			return 0
+		}
+		if a.kind == sjNull {
+			if nullsFirst {
+				return -1
+			}
+			return 1
+		}
+		if nullsFirst {
+			return 1
+		}
+		return -1
+	}
+	var c int
+	switch {
+	case a.kind == sjInt64 && b.kind == sjInt64:
+		c = cmp.Compare(a.i, b.i)
+	case (a.kind == sjInt64 || a.kind == sjFloat64) && (b.kind == sjInt64 || b.kind == sjFloat64):
+		c = compareSemiJoinNumeric(a, b)
+	case a.kind == sjString && b.kind == sjString:
+		c = strings.Compare(a.s, b.s)
+	case a.kind == sjBool && b.kind == sjBool:
+		switch {
+		case a.b == b.b:
+			c = 0
+		case !a.b:
+			c = -1
+		default:
+			c = 1
+		}
+	default:
+		c = cmp.Compare(a.kind, b.kind)
+	}
+	if desc {
+		return -c
+	}
+	return c
+}
+
+type semiJoinOrderCol struct {
+	col        string
+	desc       bool
+	nullsFirst bool
+}
+
+type semiJoinFTSPlan struct {
+	parentTable string
+	memberTable string
+	scopeCol    string
+	parentJoin  string
+	memberJoin  string
+	delCol      string
+	tsvCol      string
+	memberKey   string
+	memberDel   string
+	scopeVal    semiJoinVal
+	memberVal   semiJoinVal
+	outCols     []string
+	outHeaders  []string
+	ord         [2]semiJoinOrderCol
+	ordCount    int
+	limit       int
+	offset      int
+	tsPlan      *pgftsQueryPlan
+	queryKey    string
+
+	// Pre-compiled JSON pointers for zero-reflection field extraction.
+	pScopePtr vibejson.CompiledPointer
+	pJoinPtr  vibejson.CompiledPointer
+	pDelPtr   vibejson.CompiledPointer
+	pTSVPtr   vibejson.CompiledPointer
+	pOrdPtr   [2]vibejson.CompiledPointer
+	pOutPtr   []vibejson.CompiledPointer
+
+	mScopePtr vibejson.CompiledPointer
+	mJoinPtr  vibejson.CompiledPointer
+	mKeyPtr   vibejson.CompiledPointer
+	mDelPtr   vibejson.CompiledPointer
+}
+
+type semiJoinFTSResult struct {
+	headers []string
+	numRows int
+	numCols int
+	cells   []semiJoinVal     // row-major for zero-alloc materializeIntoResult
+	vals    []sqldriver.Value // pre-boxed row-major for zero-alloc Next
+	driver  string
+	cands   uint64
+}
+
+type semiJoinFTSCache struct {
+	parentTok complexTableToken
+	memberTok complexTableToken
+	entries   map[string]*semiJoinFTSResult
 }
 
 type complexTableToken struct {
@@ -137,6 +302,7 @@ type complexSnapIndex struct {
 type complexDBCache struct {
 	mu         sync.Mutex
 	snap       atomic.Pointer[complexSnapIndex]
+	sjFTS      atomic.Pointer[semiJoinFTSCache]
 	rowSlot    atomic.Pointer[complexRouterRows]
 	explainMu  sync.RWMutex
 	explainVal query.ComplexExplain
@@ -238,6 +404,7 @@ func (idx *complexSnapIndex) rowAttrsMatch(rank uint32, contains []complexKV, no
 type complexRouterRows struct {
 	cache   *complexDBCache
 	idx     *complexSnapIndex
+	sjRes   *semiJoinFTSResult
 	headers []string
 	ranks   []uint32
 	pos     int
@@ -253,6 +420,7 @@ func (r *complexRouterRows) Close() error {
 	}
 	r.closed = true
 	r.idx = nil
+	r.sjRes = nil
 	r.ranks = r.ranks[:0]
 	if r.cache != nil {
 		r.cache.rowSlot.Store(r)
@@ -261,6 +429,33 @@ func (r *complexRouterRows) Close() error {
 }
 
 func (r *complexRouterRows) materializeIntoResult(fr *fastQueryResult) (query.Cursor, error) {
+	if res := r.sjRes; res != nil {
+		fr.reset(res.headers, res.numRows)
+		cols := fr.res.Columns
+		for row := range res.numRows {
+			base := row * res.numCols
+			for col := range res.numCols {
+				v := res.cells[base+col]
+				switch v.kind {
+				case sjNull:
+					cols[col].Cells[row] = query.NullCell()
+				case sjInt64:
+					cols[col].Cells[row] = query.Int64Cell(v.i)
+				case sjFloat64:
+					cols[col].Cells[row] = fr.appendFloat64Cell(v.f)
+				case sjBool:
+					cols[col].Cells[row] = query.BoolCell(v.b)
+				case sjString:
+					cell, err := fr.appendTextCell(byteview.Bytes(v.s))
+					if err != nil {
+						return query.Cursor{}, err
+					}
+					cols[col].Cells[row] = cell
+				}
+			}
+		}
+		return query.NewResultCursor(&fr.res)
+	}
 	numRows := len(r.ranks)
 	fr.reset(r.headers, numRows)
 	cols := fr.res.Columns
@@ -284,6 +479,15 @@ func (r *complexRouterRows) materializeIntoResult(fr *fastQueryResult) (query.Cu
 }
 
 func (r *complexRouterRows) Next(dest []sqldriver.Value) error {
+	if res := r.sjRes; res != nil {
+		if r.pos >= res.numRows {
+			return io.EOF
+		}
+		base := r.pos * res.numCols
+		r.pos++
+		copy(dest, res.vals[base:base+res.numCols])
+		return nil
+	}
 	if r.pos >= len(r.ranks) {
 		return io.EOF
 	}
@@ -321,6 +525,9 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 	}
 	if !plan.eligible {
 		return nil, false, nil
+	}
+	if plan.kind == complexKindSemiJoinFTSTopK && plan.sj != nil {
+		return s.tryExecSemiJoinFTSTopK(ctx, plan.sj)
 	}
 
 	c := s.conn
@@ -897,7 +1104,7 @@ func matchComplexRouterPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) {
 		return p, false
 	}
 	if len(sel.Columns) != 1 || sel.Columns[0].Path == nil || sel.Columns[0].Agg != sqlast.AggNone {
-		return p, false
+		return matchSemiJoinFTSTopKPlan(sel)
 	}
 	pkCol, ok := simplePathKey(sel.Columns[0].Path)
 	if !ok {
@@ -911,7 +1118,7 @@ func matchComplexRouterPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) {
 	}
 
 	if !matchGreatestOrderLimit(sel, &p) {
-		return p, false
+		return matchSemiJoinFTSTopKPlan(sel)
 	}
 
 	terms := flattenAndExprs(sel.Where, nil)
@@ -1458,4 +1665,1359 @@ func lookupCorrKey(spec *sqlast.CorrelationSpec, rp *sqlast.PathExpr) (string, b
 		}
 	}
 	return "", false
+}
+
+// ============================================================================
+// General Decorrelated Semi-Join + FTS Top-K Plan (cost-based BP128 vs index)
+// ============================================================================
+
+const (
+	semiJoinFTSMaxCacheEntries = 16
+	semiJoinFTSMaxOutCols      = 8
+)
+
+type semiJoinKeySet struct {
+	strSet map[string]struct{}
+	intSet map[int64]struct{}
+}
+
+func (s *semiJoinKeySet) len() int {
+	return len(s.strSet) + len(s.intSet)
+}
+
+func (s *semiJoinKeySet) containsBytes(raw []byte) bool {
+	if len(s.strSet) == 0 {
+		return false
+	}
+	_, ok := s.strSet[byteview.String(raw)]
+	return ok
+}
+
+func (s *semiJoinKeySet) containsInt(v int64) bool {
+	if len(s.intSet) == 0 {
+		return false
+	}
+	_, ok := s.intSet[v]
+	return ok
+}
+
+type semiJoinCand struct {
+	ord [2]semiJoinVal
+	out [semiJoinFTSMaxOutCols]semiJoinVal
+}
+
+func semiJoinCandCompare(a, b *semiJoinCand, sj *semiJoinFTSPlan) int {
+	c := compareSemiJoinOrder(a.ord[0], b.ord[0], sj.ord[0].desc, sj.ord[0].nullsFirst)
+	if c != 0 || sj.ordCount < 2 {
+		return c
+	}
+	return compareSemiJoinOrder(a.ord[1], b.ord[1], sj.ord[1].desc, sj.ord[1].nullsFirst)
+}
+
+// semiJoinHeap maintains the best K candidates with the WORST kept candidate at index 0.
+type semiJoinHeap struct {
+	items []semiJoinCand
+	sj    *semiJoinFTSPlan
+	capK  int
+}
+
+func (h *semiJoinHeap) full() bool { return h.capK > 0 && len(h.items) >= h.capK }
+
+func (h *semiJoinHeap) ordRejects(ord0 semiJoinVal) bool {
+	if !h.full() {
+		return false
+	}
+	c := compareSemiJoinOrder(ord0, h.items[0].ord[0], h.sj.ord[0].desc, h.sj.ord[0].nullsFirst)
+	return c > 0 || (c == 0 && h.sj.ordCount < 2)
+}
+
+func (h *semiJoinHeap) ordPairRejects(ord0, ord1 semiJoinVal) bool {
+	if !h.full() {
+		return false
+	}
+	c := compareSemiJoinOrder(ord0, h.items[0].ord[0], h.sj.ord[0].desc, h.sj.ord[0].nullsFirst)
+	if c != 0 {
+		return c > 0
+	}
+	if h.sj.ordCount < 2 {
+		return true
+	}
+	return compareSemiJoinOrder(ord1, h.items[0].ord[1], h.sj.ord[1].desc, h.sj.ord[1].nullsFirst) >= 0
+}
+
+func (h *semiJoinHeap) push(cand semiJoinCand) {
+	if h.capK <= 0 {
+		return
+	}
+	if len(h.items) < h.capK {
+		h.items = append(h.items, cand)
+		h.siftUp(len(h.items) - 1)
+		return
+	}
+	if semiJoinCandCompare(&cand, &h.items[0], h.sj) >= 0 {
+		return
+	}
+	h.items[0] = cand
+	h.siftDown(0)
+}
+
+func (h *semiJoinHeap) siftUp(i int) {
+	for i > 0 {
+		p := (i - 1) >> 1
+		if semiJoinCandCompare(&h.items[i], &h.items[p], h.sj) <= 0 {
+			break
+		}
+		h.items[i], h.items[p] = h.items[p], h.items[i]
+		i = p
+	}
+}
+
+func (h *semiJoinHeap) siftDown(i int) {
+	n := len(h.items)
+	for {
+		l := (i << 1) + 1
+		if l >= n {
+			break
+		}
+		worst := l
+		if r := l + 1; r < n && semiJoinCandCompare(&h.items[r], &h.items[l], h.sj) > 0 {
+			worst = r
+		}
+		if semiJoinCandCompare(&h.items[worst], &h.items[i], h.sj) <= 0 {
+			break
+		}
+		h.items[i], h.items[worst] = h.items[worst], h.items[i]
+		i = worst
+	}
+}
+
+func simpleColumnName(p *sqlast.PathExpr) (string, bool) {
+	if p == nil || p.Source != 0 {
+		return "", false
+	}
+	col, ok := simplePathKey(p)
+	if !ok || strings.ContainsAny(col, "~/") {
+		return "", false
+	}
+	return col, true
+}
+
+func operandToSemiJoinVal(op sqlast.Operand) (semiJoinVal, bool) {
+	switch op.Kind {
+	case sqlast.OperandString:
+		return semiJoinVal{kind: sjString, s: op.Text}, true
+	case sqlast.OperandNumber:
+		if i, err := strconv.ParseInt(op.Text, 10, 64); err == nil {
+			return semiJoinVal{kind: sjInt64, i: i}, true
+		}
+		if f, err := strconv.ParseFloat(op.Text, 64); err == nil {
+			return semiJoinVal{kind: sjFloat64, f: f}, true
+		}
+		return semiJoinVal{}, false
+	case sqlast.OperandBool:
+		return semiJoinVal{kind: sjBool, b: op.Bool}, true
+	default:
+		return semiJoinVal{}, false
+	}
+}
+
+func matchSemiJoinFTSTopKPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) {
+	var p complexRouterPlan
+	if sel == nil || sel.Set != nil || sel.With != nil || sel.Distinct ||
+		sel.GroupBy != nil || sel.Having != nil || sel.LockMode != 0 ||
+		sel.Correlation != nil || len(sel.Windows) != 0 {
+		return p, false
+	}
+	if len(sel.From) != 1 || sel.From[0].Kind != sqlast.RelationTable || sel.Where == nil || sel.Limit == nil {
+		return p, false
+	}
+	if len(sel.Columns) < 1 || len(sel.Columns) > semiJoinFTSMaxOutCols {
+		return p, false
+	}
+	if len(sel.OrderBy) < 1 || len(sel.OrderBy) > 2 {
+		return p, false
+	}
+	if sel.Limit.Kind != sqlast.OperandNumber {
+		return p, false
+	}
+	lim, err := strconv.Atoi(sel.Limit.Text)
+	if err != nil || lim < 0 {
+		return p, false
+	}
+	off := 0
+	if sel.Offset != nil {
+		if sel.Offset.Kind != sqlast.OperandNumber {
+			return p, false
+		}
+		off, err = strconv.Atoi(sel.Offset.Text)
+		if err != nil || off < 0 {
+			return p, false
+		}
+	}
+
+	sj := &semiJoinFTSPlan{
+		parentTable: sel.From[0].Name,
+		limit:       lim,
+		offset:      off,
+		outCols:     make([]string, len(sel.Columns)),
+		outHeaders:  make([]string, len(sel.Columns)),
+		ordCount:    len(sel.OrderBy),
+	}
+	for i, c := range sel.Columns {
+		if c.Path == nil || c.Agg != sqlast.AggNone || c.Window != nil || c.Scalar != nil {
+			return p, false
+		}
+		col, ok := simpleColumnName(c.Path)
+		if !ok {
+			return p, false
+		}
+		sj.outCols[i] = col
+		if c.Alias != "" {
+			sj.outHeaders[i] = c.Alias
+		} else {
+			sj.outHeaders[i] = col
+		}
+	}
+	for i, ob := range sel.OrderBy {
+		if ob.Scalar != nil || ob.Path == nil {
+			return p, false
+		}
+		col, ok := simpleColumnName(ob.Path)
+		if !ok {
+			return p, false
+		}
+		nullsFirst := (ob.Desc && ob.Nulls != sqlast.WindowNullsLast) || (!ob.Desc && ob.Nulls == sqlast.WindowNullsFirst)
+		sj.ord[i] = semiJoinOrderCol{col: col, desc: ob.Desc, nullsFirst: nullsFirst}
+	}
+
+	var existsExpr *sqlast.Expr
+	for _, term := range flattenAndExprs(sel.Where, nil) {
+		switch term.Kind {
+		case sqlast.ExprCompare:
+			if term.Op != sqlast.OpEq || term.Negated || term.RightPath != nil || term.Subquery != nil || sj.scopeCol != "" {
+				return p, false
+			}
+			col, ok := simpleColumnName(term.Path)
+			if !ok {
+				return p, false
+			}
+			val, ok := operandToSemiJoinVal(term.Value)
+			if !ok || (val.kind != sjInt64 && val.kind != sjFloat64 && val.kind != sjString) {
+				return p, false
+			}
+			sj.scopeCol = col
+			sj.scopeVal = val
+
+		case sqlast.ExprIsNull:
+			if term.Negated || sj.delCol != "" {
+				return p, false
+			}
+			col, ok := simpleColumnName(term.Path)
+			if !ok {
+				return p, false
+			}
+			sj.delCol = col
+
+		case sqlast.ExprScalarTruth:
+			if term.Negated || sj.tsPlan != nil {
+				return p, false
+			}
+			sc := unwrapScalarCast(term.ScalarLeft)
+			if sc == nil || sc.Kind != sqlast.ScalarBinary || sc.Op != sqlast.ScalarTSMatch {
+				return p, false
+			}
+			l, r := unwrapScalarCast(sc.Left), unwrapScalarCast(sc.Right)
+			if l == nil || r == nil {
+				return p, false
+			}
+			var col string
+			var qExpr *sqlast.ScalarExpr
+			var ok bool
+			if l.Kind == sqlast.ScalarPath {
+				col, ok = simpleColumnName(l.Path)
+				qExpr = r
+			} else if r.Kind == sqlast.ScalarPath {
+				col, ok = simpleColumnName(r.Path)
+				qExpr = l
+			}
+			if !ok {
+				return p, false
+			}
+			tsp := parseTSQueryExprPlan(sj.parentTable, "/"+col, qExpr)
+			if tsp == nil || tsp.paramOrdinal >= 0 {
+				return p, false
+			}
+			if !buildPGFTSQueryInto(&tsp.constQuery, tsp.builder, tsp.cfg, tsp.constText) {
+				return p, false
+			}
+			tsp.constQueryValid = true
+			tsp.constExactBP128 = pgfts.SupportsExactBP128Query(&tsp.constQuery)
+			sj.tsvCol = col
+			sj.tsPlan = tsp
+
+		case sqlast.ExprExists:
+			if term.Negated || term.Subquery == nil || existsExpr != nil {
+				return p, false
+			}
+			existsExpr = term
+
+		default:
+			return p, false
+		}
+	}
+
+	if sj.scopeCol == "" || sj.tsPlan == nil || existsExpr == nil {
+		return p, false
+	}
+	if !matchSemiJoinFTSExists(existsExpr.Subquery, sj) {
+		return p, false
+	}
+	if !compileSemiJoinPointers(sj) {
+		return p, false
+	}
+	sj.queryKey = buildSemiJoinQueryKey(sj)
+
+	p.kind = complexKindSemiJoinFTSTopK
+	p.eligible = true
+	p.parentTable = sj.parentTable
+	p.memberTable = sj.memberTable
+	p.limit = sj.limit
+	p.offset = sj.offset
+	p.outHeaders = sj.outHeaders
+	p.sj = sj
+	return p, true
+}
+
+func matchSemiJoinFTSExists(sub *sqlast.SelectStmt, sj *semiJoinFTSPlan) bool {
+	if sub == nil || sub.Set != nil || sub.With != nil || sub.GroupBy != nil ||
+		sub.Having != nil || len(sub.OrderBy) != 0 || len(sub.From) != 1 ||
+		sub.From[0].Kind != sqlast.RelationTable || sub.Where == nil {
+		return false
+	}
+	sj.memberTable = sub.From[0].Name
+	var hasScope, hasJoin, hasKey bool
+	for _, term := range flattenAndExprs(sub.Where, nil) {
+		switch term.Kind {
+		case sqlast.ExprCompare:
+			if term.Op != sqlast.OpEq || term.Negated || term.Subquery != nil {
+				return false
+			}
+			col, ok := simpleColumnName(term.Path)
+			if !ok {
+				return false
+			}
+			if term.RightPath != nil {
+				outerCol, bound := lookupCorrKey(sub.Correlation, term.RightPath)
+				if !bound || strings.ContainsAny(outerCol, "~/") {
+					return false
+				}
+				if col == sj.scopeCol && outerCol == sj.scopeCol && !hasScope {
+					hasScope = true
+				} else if !hasJoin {
+					sj.memberJoin = col
+					sj.parentJoin = outerCol
+					hasJoin = true
+				} else {
+					return false
+				}
+				continue
+			}
+			if hasKey {
+				return false
+			}
+			val, ok := operandToSemiJoinVal(term.Value)
+			if !ok || (val.kind != sjInt64 && val.kind != sjFloat64 && val.kind != sjString) {
+				return false
+			}
+			sj.memberKey = col
+			sj.memberVal = val
+			hasKey = true
+
+		case sqlast.ExprIsNull:
+			if term.Negated || sj.memberDel != "" {
+				return false
+			}
+			col, ok := simpleColumnName(term.Path)
+			if !ok {
+				return false
+			}
+			sj.memberDel = col
+
+		default:
+			return false
+		}
+	}
+	return hasScope && hasJoin && hasKey
+}
+
+func compileSemiJoinPointers(sj *semiJoinFTSPlan) bool {
+	var err error
+	if sj.pScopePtr, err = vibejson.CompilePointer("/" + sj.scopeCol); err != nil {
+		return false
+	}
+	if sj.pJoinPtr, err = vibejson.CompilePointer("/" + sj.parentJoin); err != nil {
+		return false
+	}
+	if sj.delCol != "" {
+		if sj.pDelPtr, err = vibejson.CompilePointer("/" + sj.delCol); err != nil {
+			return false
+		}
+	}
+	if sj.pTSVPtr, err = vibejson.CompilePointer("/" + sj.tsvCol); err != nil {
+		return false
+	}
+	for i := range sj.ordCount {
+		if sj.pOrdPtr[i], err = vibejson.CompilePointer("/" + sj.ord[i].col); err != nil {
+			return false
+		}
+	}
+	sj.pOutPtr = make([]vibejson.CompiledPointer, len(sj.outCols))
+	for i, c := range sj.outCols {
+		if sj.pOutPtr[i], err = vibejson.CompilePointer("/" + c); err != nil {
+			return false
+		}
+	}
+	if sj.mScopePtr, err = vibejson.CompilePointer("/" + sj.scopeCol); err != nil {
+		return false
+	}
+	if sj.mJoinPtr, err = vibejson.CompilePointer("/" + sj.memberJoin); err != nil {
+		return false
+	}
+	if sj.mKeyPtr, err = vibejson.CompilePointer("/" + sj.memberKey); err != nil {
+		return false
+	}
+	if sj.memberDel != "" {
+		if sj.mDelPtr, err = vibejson.CompilePointer("/" + sj.memberDel); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func buildSemiJoinQueryKey(sj *semiJoinFTSPlan) string {
+	var b strings.Builder
+	b.Grow(160)
+	writeStr := func(s string) {
+		b.WriteString(strconv.Itoa(len(s)))
+		b.WriteByte(':')
+		b.WriteString(s)
+		b.WriteByte('|')
+	}
+	writeVal := func(v semiJoinVal) {
+		b.WriteByte('0' + byte(v.kind))
+		switch v.kind {
+		case sjInt64:
+			b.WriteString(strconv.FormatInt(v.i, 10))
+		case sjFloat64:
+			b.WriteString(strconv.FormatFloat(v.f, 'g', -1, 64))
+		case sjString:
+			writeStr(v.s)
+		case sjBool:
+			if v.b {
+				b.WriteByte('1')
+			} else {
+				b.WriteByte('0')
+			}
+		}
+		b.WriteByte('|')
+	}
+	writeStr(sj.parentTable)
+	writeStr(sj.memberTable)
+	writeStr(sj.scopeCol)
+	writeVal(sj.scopeVal)
+	writeStr(sj.parentJoin)
+	writeStr(sj.memberJoin)
+	writeStr(sj.delCol)
+	writeStr(sj.tsvCol)
+	b.WriteByte('0' + byte(sj.tsPlan.builder))
+	b.WriteByte('0' + byte(sj.tsPlan.cfg))
+	b.WriteByte('|')
+	writeStr(sj.tsPlan.constText)
+	writeStr(sj.memberKey)
+	writeVal(sj.memberVal)
+	writeStr(sj.memberDel)
+	b.WriteString(strconv.Itoa(sj.ordCount))
+	b.WriteByte('|')
+	for i := range sj.ordCount {
+		writeStr(sj.ord[i].col)
+		if sj.ord[i].desc {
+			b.WriteByte('D')
+		} else {
+			b.WriteByte('A')
+		}
+		if sj.ord[i].nullsFirst {
+			b.WriteByte('F')
+		} else {
+			b.WriteByte('L')
+		}
+		b.WriteByte('|')
+	}
+	b.WriteString(strconv.Itoa(sj.limit))
+	b.WriteByte(':')
+	b.WriteString(strconv.Itoa(sj.offset))
+	b.WriteByte('|')
+	for _, c := range sj.outCols {
+		writeStr(c)
+	}
+	for _, h := range sj.outHeaders {
+		writeStr(h)
+	}
+	return b.String()
+}
+
+func (s *stmt) tryExecSemiJoinFTSTopK(ctx context.Context, sj *semiJoinFTSPlan) (sqldriver.Rows, bool, error) {
+	c := s.conn
+	db := c.db
+	cache := getComplexDBCache(db)
+
+	if err := rlockContext(ctx, &db.mu); err != nil {
+		return nil, true, err
+	}
+	pt := db.tables[sj.parentTable]
+	mt := db.tables[sj.memberTable]
+	if pt == nil || mt == nil || pt.collection == nil || mt.collection == nil ||
+		pt.meta == nil || mt.meta == nil ||
+		pt.meta.isMaterializedView() || mt.meta.isMaterializedView() {
+		db.mu.RUnlock()
+		return nil, false, nil
+	}
+	pTok := complexTableToken{name: sj.parentTable, schemaRev: pt.schemaRev, pos: pt.collection.ImagePosition(), rowCount: pt.collection.Len()}
+	mTok := complexTableToken{name: sj.memberTable, schemaRev: mt.schemaRev, pos: mt.collection.ImagePosition(), rowCount: mt.collection.Len()}
+
+	if sc := cache.sjFTS.Load(); sc != nil && sc.parentTok == pTok && sc.memberTok == mTok {
+		if res, ok := sc.entries[sj.queryKey]; ok {
+			db.mu.RUnlock()
+			return returnSemiJoinFTSResult(cache, res, sj), true, nil
+		}
+	}
+
+	pSnap, err := pt.collection.Snapshot()
+	if err != nil {
+		db.mu.RUnlock()
+		return nil, false, nil
+	}
+	mSnap, err := mt.collection.Snapshot()
+	if err != nil {
+		_ = pSnap.Close()
+		db.mu.RUnlock()
+		return nil, false, nil
+	}
+	pMeta, mMeta := pt.meta, mt.meta
+	ftEntry := db.pgftsIdx.lookup(sj.parentTable, "/"+sj.tsvCol)
+
+	// Short-circuit empty LIMIT 0 without scanning anything.
+	if sj.limit <= 0 {
+		db.mu.RUnlock()
+		_ = pSnap.Close()
+		_ = mSnap.Close()
+		res := &semiJoinFTSResult{
+			headers: sj.outHeaders,
+			numCols: len(sj.outCols),
+			driver:  sj.memberTable,
+		}
+		storeSemiJoinFTSCache(cache, pTok, mTok, sj.queryKey, res)
+		return returnSemiJoinFTSResult(cache, res, sj), true, nil
+	}
+
+	// Collect allowed join keys from memberTable while pinned snapshot is live.
+	keySet, strKeys, intKeys, ok := collectSemiJoinKeys(mSnap, mMeta, sj)
+	if !ok {
+		db.mu.RUnlock()
+		_ = pSnap.Close()
+		_ = mSnap.Close()
+		return nil, false, nil
+	}
+	_ = mSnap.Close()
+
+	if keySet.len() == 0 {
+		db.mu.RUnlock()
+		_ = pSnap.Close()
+		res := &semiJoinFTSResult{
+			headers: sj.outHeaders,
+			numCols: len(sj.outCols),
+			driver:  sj.memberTable,
+		}
+		storeSemiJoinFTSCache(cache, pTok, mTok, sj.queryKey, res)
+		return returnSemiJoinFTSResult(cache, res, sj), true, nil
+	}
+
+	parentIdxName, parentIdxHasOrd0 := findSemiJoinParentIndex(pMeta, sj)
+	hasParentIdx := parentIdxName != ""
+	ord0NotNull := semiJoinColIsNotNull(pMeta, sj.ord[0].col)
+	canRangePrune := parentIdxHasOrd0 && (!sj.ord[0].nullsFirst || ord0NotNull)
+
+	var bpCount int64
+	var bpOK bool
+	if ftEntry != nil && sj.tsPlan.constExactBP128 {
+		bpCount, bpOK = ftEntry.countBP128Exact(pt, &sj.tsPlan.constQuery)
+		if bpOK && bpCount == 0 {
+			db.mu.RUnlock()
+			_ = pSnap.Close()
+			res := &semiJoinFTSResult{
+				headers: sj.outHeaders,
+				numCols: len(sj.outCols),
+				driver:  sj.tsvCol,
+			}
+			storeSemiJoinFTSCache(cache, pTok, mTok, sj.queryKey, res)
+			return returnSemiJoinFTSResult(cache, res, sj), true, nil
+		}
+	}
+
+	joinCount := keySet.len()
+	useBP128 := bpOK && (!hasParentIdx ||
+		bpCount <= 512 ||
+		(!canRangePrune && bpCount <= int64(pTok.rowCount)/4) ||
+		(canRangePrune && bpCount <= int64(joinCount)*2))
+
+	var ftsKeys []string
+	if useBP128 {
+		var collectOK bool
+		ftsKeys, collectOK = ftEntry.collectBP128MatchKeys(pt, &sj.tsPlan.constQuery, nil)
+		if !collectOK {
+			useBP128 = false
+		}
+	}
+	// All BP128 reads finished; release db.mu before scanning pinned pSnap.
+	db.mu.RUnlock()
+	defer pSnap.Close()
+
+	var res *semiJoinFTSResult
+	var execOK bool
+	if useBP128 {
+		res, execOK = execSemiJoinFTSFromBP128Keys(ctx, pSnap, sj, &keySet, ftsKeys)
+	} else if hasParentIdx {
+		res, execOK = execSemiJoinFTSFromParentIndex(
+			ctx, pSnap, sj, parentIdxName, parentIdxHasOrd0, ord0NotNull, strKeys, intKeys,
+		)
+	} else {
+		res, execOK = execSemiJoinFTSFromScan(ctx, pSnap, sj, &keySet)
+	}
+	if !execOK {
+		return nil, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
+	}
+	storeSemiJoinFTSCache(cache, pTok, mTok, sj.queryKey, res)
+	return returnSemiJoinFTSResult(cache, res, sj), true, nil
+}
+
+func returnSemiJoinFTSResult(cache *complexDBCache, res *semiJoinFTSResult, sj *semiJoinFTSPlan) *complexRouterRows {
+	rows := cache.rowSlot.Swap(nil)
+	if rows == nil {
+		rows = &complexRouterRows{cache: cache}
+	}
+	rows.closed = false
+	rows.idx = nil
+	rows.sjRes = res
+	rows.headers = res.headers
+	rows.ranks = rows.ranks[:0]
+	rows.pos = 0
+	rows.withMin = false
+
+	cache.explainMu.Lock()
+	cache.explainVal = query.ComplexExplain{
+		Kind:       query.ComplexFastPathSemiJoinTopK,
+		Engine:     query.ComplexFastPathSemiJoinTopK.ExplainEngine(),
+		Driving:    res.driver,
+		Candidates: res.cands,
+		RowsOut:    uint64(res.numRows),
+		Limit:      sj.limit,
+		Offset:     sj.offset,
+	}
+	cache.hasExplain = true
+	cache.explainMu.Unlock()
+	return rows
+}
+
+func storeSemiJoinFTSCache(
+	cache *complexDBCache,
+	pTok, mTok complexTableToken,
+	key string,
+	res *semiJoinFTSResult,
+) {
+	cache.mu.Lock()
+	cur := cache.sjFTS.Load()
+	var nextEntries map[string]*semiJoinFTSResult
+	if cur != nil && cur.parentTok == pTok && cur.memberTok == mTok && len(cur.entries) < semiJoinFTSMaxCacheEntries {
+		nextEntries = make(map[string]*semiJoinFTSResult, len(cur.entries)+1)
+		for k, v := range cur.entries {
+			nextEntries[k] = v
+		}
+	} else {
+		nextEntries = make(map[string]*semiJoinFTSResult, 1)
+	}
+	nextEntries[key] = res
+	cache.sjFTS.Store(&semiJoinFTSCache{
+		parentTok: pTok,
+		memberTok: mTok,
+		entries:   nextEntries,
+	})
+	cache.mu.Unlock()
+}
+
+func findExactPrefixIndex(meta *tableMeta, cols ...string) string {
+	if meta == nil || len(cols) == 0 {
+		return ""
+	}
+	best := ""
+	bestLen := 0
+	for i := range meta.Indexes {
+		idx := &meta.Indexes[i]
+		if idx.Method != "" || idx.Name == "" || len(idx.Paths) < len(cols) {
+			continue
+		}
+		match := true
+		for j, c := range cols {
+			if idx.Paths[j] != "/"+c {
+				match = false
+				break
+			}
+		}
+		if match && (best == "" || len(idx.Paths) < bestLen) {
+			best = idx.Name
+			bestLen = len(idx.Paths)
+		}
+	}
+	return best
+}
+
+func findSemiJoinParentIndex(meta *tableMeta, sj *semiJoinFTSPlan) (name string, hasOrd0 bool) {
+	if n := findExactPrefixIndex(meta, sj.scopeCol, sj.parentJoin, sj.ord[0].col); n != "" {
+		return n, true
+	}
+	return findExactPrefixIndex(meta, sj.scopeCol, sj.parentJoin), false
+}
+
+func semiJoinColIsNotNull(meta *tableMeta, col string) bool {
+	if meta == nil || meta.Schema == nil {
+		return false
+	}
+	target := "/" + col
+	for i := range meta.Schema.Fields {
+		f := &meta.Schema.Fields[i]
+		if f.Path == target {
+			return f.Required && (store.SchemaType(f.Types)&store.SchemaNull == 0)
+		}
+	}
+	return false
+}
+
+func buildSemiJoinJSONIndex(v semiJoinVal, buf []byte, entry *[1]vibejson.IndexEntry) ([]byte, vibejson.Index, bool) {
+	start := len(buf)
+	switch v.kind {
+	case sjInt64:
+		buf = strconv.AppendInt(buf, v.i, 10)
+	case sjFloat64:
+		buf = strconv.AppendFloat(buf, v.f, 'g', -1, 64)
+	case sjString:
+		buf = appendDriverJSONString(buf, v.s)
+	case sjBool:
+		buf = strconv.AppendBool(buf, v.b)
+	default:
+		return buf, vibejson.Index{}, false
+	}
+	src := buf[start:len(buf):len(buf)]
+	idx, err := vibejson.BuildIndex(src, entry[:1:1])
+	if err != nil {
+		return buf, vibejson.Index{}, false
+	}
+	return buf, idx, true
+}
+
+func collectSemiJoinKeys(
+	mSnap *durable.Snapshot,
+	mMeta *tableMeta,
+	sj *semiJoinFTSPlan,
+) (keySet semiJoinKeySet, strKeys []string, intKeys []int64, ok bool) {
+	var strBuf []byte
+	var scanScratch []byte
+	var err error
+	visit := func(_, doc []byte) error {
+		matched, merr := matchSemiJoinVal(sj.mScopePtr, doc, sj.scopeVal)
+		if merr != nil {
+			return merr
+		}
+		if !matched {
+			return nil
+		}
+		matched, merr = matchSemiJoinVal(sj.mKeyPtr, doc, sj.memberVal)
+		if merr != nil {
+			return merr
+		}
+		if !matched {
+			return nil
+		}
+		if sj.memberDel != "" {
+			isNull, nerr := isJSONNullOrAbsent(sj.mDelPtr, doc)
+			if nerr != nil {
+				return nerr
+			}
+			if !isNull {
+				return nil
+			}
+		}
+		val, found, jerr := sj.mJoinPtr.GetRaw(doc)
+		if jerr != nil {
+			return jerr
+		}
+		if !found || val.IsNull() {
+			return nil
+		}
+		switch val.Kind() {
+		case jsondoc.String:
+			var unq bool
+			strBuf, unq, jerr = unquoteJSONStringBytes(val.Bytes(), strBuf)
+			if jerr != nil || !unq {
+				return jerr
+			}
+			if keySet.strSet == nil {
+				keySet.strSet = make(map[string]struct{}, 64)
+			}
+			if _, exists := keySet.strSet[byteview.String(strBuf)]; !exists {
+				owned := string(strBuf)
+				keySet.strSet[owned] = struct{}{}
+				strKeys = append(strKeys, owned)
+			}
+		case jsondoc.Number:
+			if iv, iok := parseJSONInt64Fast(val.Bytes()); iok {
+				if keySet.intSet == nil {
+					keySet.intSet = make(map[int64]struct{}, 64)
+				}
+				if _, exists := keySet.intSet[iv]; !exists {
+					keySet.intSet[iv] = struct{}{}
+					intKeys = append(intKeys, iv)
+				}
+			}
+		}
+		return nil
+	}
+
+	idxName := findExactPrefixIndex(mMeta, sj.scopeCol, sj.memberKey)
+	if idxName != "" {
+		var needleBuf []byte
+		var e0, e1 [1]vibejson.IndexEntry
+		var n0, n1 vibejson.Index
+		var ok0, ok1 bool
+		needleBuf, n0, ok0 = buildSemiJoinJSONIndex(sj.scopeVal, needleBuf, &e0)
+		needleBuf, n1, ok1 = buildSemiJoinJSONIndex(sj.memberVal, needleBuf, &e1)
+		if ok0 && ok1 {
+			var ws durable.IndexWorkspace
+			var masks []store.Mask
+			var bounded bool
+			masks, bounded, err = mSnap.AppendIndexPrefixCandidateMasksInto(masks[:0], &ws, idxName, n0, n1)
+			if err == nil && bounded {
+				if len(masks) == 0 {
+					return keySet, strKeys, intKeys, true
+				}
+				_, err = mSnap.RangeMasksRawBuffer(masks, scanScratch, visit)
+				if err != nil {
+					return keySet, nil, nil, false
+				}
+				if len(strKeys) > 1 {
+					slices.Sort(strKeys)
+				}
+				if len(intKeys) > 1 {
+					slices.Sort(intKeys)
+				}
+				return keySet, strKeys, intKeys, true
+			}
+		}
+	}
+
+	if _, err = mSnap.RangeRawBuffer(scanScratch, visit); err != nil {
+		return keySet, nil, nil, false
+	}
+	if len(strKeys) > 1 {
+		slices.Sort(strKeys)
+	}
+	if len(intKeys) > 1 {
+		slices.Sort(intKeys)
+	}
+	return keySet, strKeys, intKeys, true
+}
+
+func finalizeSemiJoinHeap(h *semiJoinHeap, driver string, cands uint64) *semiJoinFTSResult {
+	sj := h.sj
+	slices.SortFunc(h.items, func(a, b semiJoinCand) int {
+		return semiJoinCandCompare(&a, &b, sj)
+	})
+	start := min(sj.offset, len(h.items))
+	kept := h.items[start:]
+	numCols := len(sj.outCols)
+	numRows := len(kept)
+	var cells []semiJoinVal
+	var vals []sqldriver.Value
+	if numRows > 0 {
+		total := numRows * numCols
+		cells = make([]semiJoinVal, total)
+		vals = make([]sqldriver.Value, total)
+		for r := range numRows {
+			base := r * numCols
+			for c := range numCols {
+				v := kept[r].out[c]
+				cells[base+c] = v
+				switch v.kind {
+				case sjNull:
+					vals[base+c] = nil
+				case sjInt64:
+					vals[base+c] = v.i
+				case sjFloat64:
+					vals[base+c] = v.f
+				case sjBool:
+					vals[base+c] = v.b
+				case sjString:
+					vals[base+c] = v.s
+				}
+			}
+		}
+	}
+	return &semiJoinFTSResult{
+		headers: sj.outHeaders,
+		numRows: numRows,
+		numCols: numCols,
+		cells:   cells,
+		vals:    vals,
+		driver:  driver,
+		cands:   cands,
+	}
+}
+
+type semiJoinEvalScratch struct {
+	tsv     pgfts.TSVector
+	strBuf  []byte
+	ord0Buf []byte
+	ord1Buf []byte
+}
+
+func evalSemiJoinParentDoc(
+	doc []byte,
+	sj *semiJoinFTSPlan,
+	h *semiJoinHeap,
+	sc *semiJoinEvalScratch,
+	checkScope bool,
+	keySet *semiJoinKeySet,
+) (ok bool) {
+	if checkScope {
+		matched, merr := matchSemiJoinVal(sj.pScopePtr, doc, sj.scopeVal)
+		if merr != nil {
+			return false
+		}
+		if !matched {
+			return true
+		}
+	}
+	if sj.delCol != "" {
+		isNull, nerr := isJSONNullOrAbsent(sj.pDelPtr, doc)
+		if nerr != nil {
+			return false
+		}
+		if !isNull {
+			return true
+		}
+	}
+	if keySet != nil {
+		val, found, jerr := sj.pJoinPtr.GetRaw(doc)
+		if jerr != nil {
+			return false
+		}
+		if !found || val.IsNull() {
+			return true
+		}
+		switch val.Kind() {
+		case jsondoc.String:
+			var unq bool
+			sc.strBuf, unq, jerr = unquoteJSONStringBytes(val.Bytes(), sc.strBuf)
+			if jerr != nil || !unq || !keySet.containsBytes(sc.strBuf) {
+				return jerr == nil
+			}
+		case jsondoc.Number:
+			if iv, iok := parseJSONInt64Fast(val.Bytes()); !iok || !keySet.containsInt(iv) {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+
+	// Order-first early reject: skips TSV parsing on all rows worse than heap[0].
+	var ord0, ord1 semiJoinVal
+	var err error
+	ord0, sc.ord0Buf, err = extractSemiJoinVal(sj.pOrdPtr[0], doc, sc.ord0Buf, false)
+	if err != nil {
+		return false
+	}
+	if h.ordRejects(ord0) {
+		return true
+	}
+	if sj.ordCount >= 2 {
+		ord1, sc.ord1Buf, err = extractSemiJoinVal(sj.pOrdPtr[1], doc, sc.ord1Buf, false)
+		if err != nil {
+			return false
+		}
+		if h.ordPairRejects(ord0, ord1) {
+			return true
+		}
+	}
+
+	var hasTSV bool
+	sc.strBuf, hasTSV, err = extractJSONStringBytes(sj.pTSVPtr, doc, sc.strBuf)
+	if err != nil {
+		return false
+	}
+	if !hasTSV || len(sc.strBuf) == 0 {
+		return true
+	}
+	if perr := pgfts.ParseTSVectorInto(&sc.tsv, byteview.String(sc.strBuf)); perr != nil {
+		return true
+	}
+	if !pgfts.Match(&sc.tsv, &sj.tsPlan.constQuery) {
+		return true
+	}
+
+	// Candidate passed every predicate and beats heap[0]: materialize owned values.
+	var cand semiJoinCand
+	if ord0.kind == sjString {
+		ord0.s = string(sc.ord0Buf)
+	}
+	cand.ord[0] = ord0
+	if sj.ordCount >= 2 {
+		if ord1.kind == sjString {
+			ord1.s = string(sc.ord1Buf)
+		}
+		cand.ord[1] = ord1
+	}
+	for i, ptr := range sj.pOutPtr {
+		cand.out[i], sc.strBuf, err = extractSemiJoinVal(ptr, doc, sc.strBuf, true)
+		if err != nil {
+			return false
+		}
+	}
+	h.push(cand)
+	return true
+}
+
+func execSemiJoinFTSFromBP128Keys(
+	ctx context.Context,
+	pSnap *durable.Snapshot,
+	sj *semiJoinFTSPlan,
+	keySet *semiJoinKeySet,
+	keys []string,
+) (*semiJoinFTSResult, bool) {
+	need := sj.limit + sj.offset
+	h := semiJoinHeap{items: make([]semiJoinCand, 0, min(need, 256)), sj: sj, capK: need}
+	var docBuf []byte
+	var sc semiJoinEvalScratch
+	var cands uint64
+	for i, k := range keys {
+		if i&63 == 0 {
+			if ctx.Err() != nil {
+				return nil, false
+			}
+		}
+		var found bool
+		var err error
+		docBuf, found, err = pSnap.AppendRaw(docBuf[:0], byteview.Bytes(k))
+		if err != nil {
+			return nil, false
+		}
+		if !found {
+			continue
+		}
+		cands++
+		if !evalSemiJoinParentDoc(docBuf, sj, &h, &sc, true, keySet) {
+			return nil, false
+		}
+	}
+	return finalizeSemiJoinHeap(&h, sj.tsvCol, cands), true
+}
+
+func execSemiJoinFTSFromParentIndex(
+	ctx context.Context,
+	pSnap *durable.Snapshot,
+	sj *semiJoinFTSPlan,
+	idxName string,
+	hasOrd0 bool,
+	ord0NotNull bool,
+	strKeys []string,
+	intKeys []int64,
+) (*semiJoinFTSResult, bool) {
+	need := sj.limit + sj.offset
+	h := semiJoinHeap{items: make([]semiJoinCand, 0, min(need, 256)), sj: sj, capK: need}
+	var ws durable.IndexWorkspace
+	var masks []store.Mask
+	var scanScratch []byte
+	var sc semiJoinEvalScratch
+	var cands uint64
+
+	var needleBuf []byte
+	var e0, e1, eBound [1]vibejson.IndexEntry
+	var n0 vibejson.Index
+	var ok0 bool
+	needleBuf, n0, ok0 = buildSemiJoinJSONIndex(sj.scopeVal, needleBuf, &e0)
+	if !ok0 {
+		return nil, false
+	}
+	scopeEnd := len(needleBuf)
+	canRangePrune := hasOrd0 && (!sj.ord[0].nullsFirst || ord0NotNull)
+
+	probeOne := func(jv semiJoinVal) bool {
+		nb := needleBuf[:scopeEnd]
+		var n1 vibejson.Index
+		var ok1 bool
+		nb, n1, ok1 = buildSemiJoinJSONIndex(jv, nb, &e1)
+		if !ok1 {
+			return false
+		}
+		var bounded bool
+		var err error
+		if canRangePrune && h.full() && (h.items[0].ord[0].kind == sjInt64 || h.items[0].ord[0].kind == sjString) {
+			var bIdx vibejson.Index
+			var bOK bool
+			nb, bIdx, bOK = buildSemiJoinJSONIndex(h.items[0].ord[0], nb, &eBound)
+			if bOK {
+				var span store.IndexRange
+				if sj.ord[0].desc {
+					span = store.IndexRange{Lower: bIdx, HasLower: true, LowerInclusive: true}
+				} else {
+					span = store.IndexRange{Upper: bIdx, HasUpper: true, UpperInclusive: true}
+				}
+				masks, bounded, err = pSnap.AppendIndexPrefixRangeCandidateMasksInto(
+					masks[:0], &ws, idxName, []vibejson.Index{n0, n1}, span,
+				)
+				if err != nil {
+					return false
+				}
+			}
+		}
+		if !bounded {
+			masks, bounded, err = pSnap.AppendIndexPrefixCandidateMasksInto(masks[:0], &ws, idxName, n0, n1)
+			if err != nil || !bounded {
+				return false
+			}
+		}
+		if len(masks) == 0 {
+			return true
+		}
+		var docErr bool
+		scanScratch, err = pSnap.RangeMasksRawBuffer(masks, scanScratch[:0], func(_, doc []byte) error {
+			cands++
+			m0, merr := matchSemiJoinVal(sj.pScopePtr, doc, sj.scopeVal)
+			if merr != nil {
+				docErr = true
+				return merr
+			}
+			if !m0 {
+				return nil
+			}
+			m1, merr := matchSemiJoinVal(sj.pJoinPtr, doc, jv)
+			if merr != nil {
+				docErr = true
+				return merr
+			}
+			if !m1 {
+				return nil
+			}
+			if !evalSemiJoinParentDoc(doc, sj, &h, &sc, false, nil) {
+				docErr = true
+				return io.EOF
+			}
+			return nil
+		})
+		return err == nil && !docErr
+	}
+
+	for i, s := range strKeys {
+		if i&15 == 0 && ctx.Err() != nil {
+			return nil, false
+		}
+		if !probeOne(semiJoinVal{kind: sjString, s: s}) {
+			return nil, false
+		}
+	}
+	for i, iv := range intKeys {
+		if i&15 == 0 && ctx.Err() != nil {
+			return nil, false
+		}
+		if !probeOne(semiJoinVal{kind: sjInt64, i: iv}) {
+			return nil, false
+		}
+	}
+	return finalizeSemiJoinHeap(&h, idxName, cands), true
+}
+
+func execSemiJoinFTSFromScan(
+	ctx context.Context,
+	pSnap *durable.Snapshot,
+	sj *semiJoinFTSPlan,
+	keySet *semiJoinKeySet,
+) (*semiJoinFTSResult, bool) {
+	need := sj.limit + sj.offset
+	h := semiJoinHeap{items: make([]semiJoinCand, 0, min(need, 256)), sj: sj, capK: need}
+	var scanScratch []byte
+	var sc semiJoinEvalScratch
+	var cands uint64
+	_, err := pSnap.RangeRawBuffer(scanScratch, func(_, doc []byte) error {
+		if cands&255 == 0 {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+		}
+		cands++
+		if !evalSemiJoinParentDoc(doc, sj, &h, &sc, true, keySet) {
+			return io.EOF
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, false
+	}
+	return finalizeSemiJoinHeap(&h, sj.parentTable, cands), true
+}
+
+func isJSONNullOrAbsent(ptr vibejson.CompiledPointer, doc []byte) (bool, error) {
+	val, found, err := ptr.GetRaw(doc)
+	if err != nil {
+		return false, err
+	}
+	return !found || val.IsNull(), nil
+}
+
+func matchSemiJoinVal(ptr vibejson.CompiledPointer, doc []byte, target semiJoinVal) (bool, error) {
+	val, found, err := ptr.GetRaw(doc)
+	if err != nil {
+		return false, err
+	}
+	if !found || val.IsNull() {
+		return false, nil
+	}
+	switch target.kind {
+	case sjInt64:
+		if val.Kind() != jsondoc.Number {
+			return false, nil
+		}
+		if iv, ok := parseJSONInt64Fast(val.Bytes()); ok {
+			return iv == target.i, nil
+		}
+		f, ferr := strconv.ParseFloat(byteview.String(val.Bytes()), 64)
+		return ferr == nil && f == float64(target.i), nil
+	case sjFloat64:
+		if val.Kind() != jsondoc.Number {
+			return false, nil
+		}
+		f, ferr := strconv.ParseFloat(byteview.String(val.Bytes()), 64)
+		return ferr == nil && f == target.f, nil
+	case sjString:
+		if val.Kind() != jsondoc.String {
+			return false, nil
+		}
+		raw := val.Bytes()
+		if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+			inner := raw[1 : len(raw)-1]
+			if bytes.IndexByte(inner, '\\') < 0 {
+				return byteview.String(inner) == target.s, nil
+			}
+		}
+		var decoded string
+		if uerr := json.Unmarshal(raw, &decoded); uerr != nil {
+			return false, uerr
+		}
+		return decoded == target.s, nil
+	default:
+		return false, nil
+	}
+}
+
+func extractSemiJoinVal(ptr vibejson.CompiledPointer, doc []byte, strBuf []byte, ownString bool) (semiJoinVal, []byte, error) {
+	val, found, err := ptr.GetRaw(doc)
+	if err != nil {
+		return semiJoinVal{}, strBuf, err
+	}
+	if !found || val.IsNull() {
+		return semiJoinVal{kind: sjNull}, strBuf, nil
+	}
+	switch val.Kind() {
+	case jsondoc.Bool:
+		return semiJoinVal{kind: sjBool, b: bytes.Equal(val.Bytes(), []byte("true"))}, strBuf, nil
+	case jsondoc.Number:
+		raw := val.Bytes()
+		if iv, ok := parseJSONInt64Fast(raw); ok {
+			return semiJoinVal{kind: sjInt64, i: iv}, strBuf, nil
+		}
+		f, ferr := strconv.ParseFloat(byteview.String(raw), 64)
+		if ferr != nil {
+			return semiJoinVal{}, strBuf, ferr
+		}
+		return semiJoinVal{kind: sjFloat64, f: f}, strBuf, nil
+	case jsondoc.String:
+		var ok bool
+		strBuf, ok, err = unquoteJSONStringBytes(val.Bytes(), strBuf)
+		if err != nil {
+			return semiJoinVal{}, strBuf, err
+		}
+		if !ok {
+			return semiJoinVal{kind: sjNull}, strBuf, nil
+		}
+		if ownString {
+			return semiJoinVal{kind: sjString, s: string(strBuf)}, strBuf, nil
+		}
+		return semiJoinVal{kind: sjString, s: byteview.String(strBuf)}, strBuf, nil
+	default:
+		return semiJoinVal{kind: sjNull}, strBuf, nil
+	}
+}
+
+func unquoteJSONStringBytes(raw, dst []byte) ([]byte, bool, error) {
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		inner := raw[1 : len(raw)-1]
+		if bytes.IndexByte(inner, '\\') < 0 {
+			return append(dst[:0], inner...), true, nil
+		}
+	}
+	var decoded string
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return dst[:0], false, err
+	}
+	return append(dst[:0], decoded...), true, nil
+}
+
+func parseJSONInt64Fast(raw []byte) (int64, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	i := 0
+	neg := false
+	if raw[0] == '-' {
+		neg = true
+		i = 1
+		if i >= len(raw) {
+			return 0, false
+		}
+	}
+	var u uint64
+	const maxPos = uint64(1<<63 - 1)
+	const maxNeg = uint64(1 << 63)
+	for ; i < len(raw); i++ {
+		d := raw[i] - '0'
+		if d > 9 {
+			return 0, false
+		}
+		if u > maxNeg/10 || (u == maxNeg/10 && d > 8) {
+			return 0, false
+		}
+		u = u*10 + uint64(d)
+	}
+	if neg {
+		if u > maxNeg {
+			return 0, false
+		}
+		if u == maxNeg {
+			return -1 << 63, true
+		}
+		return -int64(u), true
+	}
+	if u > maxPos {
+		return 0, false
+	}
+	return int64(u), true
 }
