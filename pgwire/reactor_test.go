@@ -298,6 +298,92 @@ func TestReactorInlineZeroAllocsWarm(t *testing.T) {
 	}
 }
 
+func TestReactorFlatFDTableAndStickyTransitions(t *testing.T) {
+	poller, err := newReactorPoller()
+	if err != nil {
+		t.Fatalf("newReactorPoller: %v", err)
+	}
+	defer poller.close()
+
+	sh := &reactorShard{
+		poller:    poller,
+		connsByFD: make([]*reactorConn, 4),
+		maxFD:     -1,
+	}
+	// Grow beyond initial slice capacity and verify maxFD / timedConns tracking.
+	rc1 := &reactorConn{fd: 3, idleDeadlineNS: 12345}
+	rc2 := &reactorConn{fd: 9}
+	rcHigh := &reactorConn{fd: reactorMaxFlatFD + 5, idleDeadlineNS: 67890}
+	sh.attachConn(rc1)
+	sh.attachConn(rc2)
+	sh.attachConn(rcHigh)
+	if sh.connCount != 3 || sh.timedConns != 2 || sh.maxFD != 9 {
+		t.Fatalf("after attach: count=%d timed=%d maxFD=%d", sh.connCount, sh.timedConns, sh.maxFD)
+	}
+	if sh.lookupConn(3) != rc1 || sh.lookupConn(9) != rc2 || sh.lookupConn(rcHigh.fd) != rcHigh || sh.lookupConn(5) != nil {
+		t.Fatal("lookupConn mismatch")
+	}
+	sh.detachConn(rc2)
+	if sh.connCount != 2 || sh.timedConns != 2 || sh.maxFD != 3 {
+		t.Fatalf("after detach rc2: count=%d timed=%d maxFD=%d", sh.connCount, sh.timedConns, sh.maxFD)
+	}
+	sh.detachConn(rc1)
+	sh.detachConn(rcHigh)
+	if sh.connCount != 0 || sh.timedConns != 0 || sh.maxFD != -1 {
+		t.Fatalf("after detach all: count=%d timed=%d maxFD=%d", sh.connCount, sh.timedConns, sh.maxFD)
+	}
+	if got := sh.nextTimeoutMS(); got != -1 {
+		t.Fatalf("empty nextTimeoutMS = %d, want -1", got)
+	}
+
+	// End-to-end sticky write burst -> inline read handoff -> terminate.
+	_, srv := setupReactorTestDB(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() { _ = srv.Serve(ln) }()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	pgTrustHandshake(t, conn)
+	parseTestStmt(t, conn, "pt", `SELECT id, val FROM items WHERE id = $1`)
+
+	var rbuf [4096]byte
+	// Consecutive DML writes keep the worker sticky.
+	for i := range 6 {
+		sql := fmt.Sprintf(`UPDATE items SET val = %d WHERE id = 2`, 100+i)
+		q := appendPGMsg(nil, msgQuery, append([]byte(sql), 0))
+		if _, err := conn.Write(q); err != nil {
+			t.Fatalf("write update %d: %v", i, err)
+		}
+		n := readPGUntilReady(t, conn, rbuf[:])
+		if !bytes.Contains(rbuf[:n], []byte("UPDATE 1")) {
+			t.Fatalf("update %d reply = %q, want UPDATE 1", i, rbuf[:n])
+		}
+	}
+	// Switching straight into fused Point SELECTs returns cleanly to the reactor.
+	single := buildFusedBES("pt", nil, [][]byte{[]byte("2")}, nil)
+	for range 4 {
+		if _, err := conn.Write(single); err != nil {
+			t.Fatalf("write select: %v", err)
+		}
+		n := readPGUntilReady(t, conn, rbuf[:])
+		if rbuf[0] != msgBindComplete || !bytes.Contains(rbuf[:n], []byte("SELECT 1")) {
+			t.Fatalf("select reply = %q, want BindComplete + SELECT 1", rbuf[:n])
+		}
+	}
+	if _, err := conn.Write(appendPGMsg(nil, msgTerminate, nil)); err != nil {
+		t.Fatalf("write terminate: %v", err)
+	}
+}
+
 func BenchmarkReactor16cUnixAndPipelined(b *testing.B) {
 	_, srv := setupReactorTestDB(b)
 	for _, network := range []string{"tcp", "unix"} {
