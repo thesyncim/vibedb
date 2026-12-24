@@ -11,7 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/exprjit"
 )
 
-func seedVRS1JITDB(t *testing.T, dir string, rows int) (*Database, *sql.DB) {
+func seedVRS1JITDB(t testing.TB, dir string, rows int) (*Database, *sql.DB) {
 	t.Helper()
 	db, err := Open(filepath.Join(dir, "jit.vdb"))
 	if err != nil {
