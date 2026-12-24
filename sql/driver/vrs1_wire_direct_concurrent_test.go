@@ -809,3 +809,282 @@ func BenchmarkWireFrameCache(b *testing.B) {
 		}
 	})
 }
+
+func TestVRS1WireDirectContiguousRangeAndMutatedCountAll(t *testing.T) {
+	ctx := context.Background()
+	db := setupConcurrentVRS1DB(t, 2500)
+	defer db.Close()
+
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	// 1. Clean ascending Range BETWEEN (single-copy, empty, clamped, multi-flush).
+	pAsc, err := sess.Prepare(ctx, `SELECT id, grp, val FROM items WHERE id BETWEEN $1 AND $2 ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pAsc.Close()
+	if cur, err := pAsc.Query(ctx, []any{int64(1), int64(5)}); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = cur.Close()
+	}
+	colOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+	dst := make([]byte, 0, 4096)
+
+	// Build reference helper using the legacy per-row encoder.
+	encodeRef := func(lo, hi int64, desc bool) ([]byte, int64) {
+		vc := pAsc.statement.vrs1Cache
+		idx := vc.wfOwner
+		if idx == nil {
+			t.Fatal("wfOwner nil after range warmup")
+		}
+		l, h, lerr := idx.LookupInt64Range(lo, hi)
+		if lerr != nil {
+			t.Fatal(lerr)
+		}
+		if l >= h {
+			return nil, 0
+		}
+		var out []byte
+		for i := range h - l {
+			row := l + i
+			if desc {
+				row = h - 1 - i
+			}
+			var ok bool
+			out, ok = encodeVRS1CachedRowDirectPGv3(out, vc.projCols, row, colOIDs, nil)
+			if !ok {
+				t.Fatalf("ref encode failed at row %d", row)
+			}
+		}
+		return out, int64(h - l)
+	}
+
+	// Warm wire frame cache once.
+	dst, _, _, err = pAsc.WriteDirectPGv3Int64(ctx, dst[:0], colOIDs, nil, [2]int64{10, 73}, 2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rangeCases := []struct {
+		name   string
+		lo, hi int64
+	}{
+		{"empty_inverted", 100, 50},
+		{"empty_above", 9000, 9100},
+		{"empty_below", -100, -10},
+		{"clamped_low", -5, 10},
+		{"clamped_high", 2490, 3000},
+		{"range_64", 100, 163},
+		{"single_row", 42, 42},
+	}
+	for _, tc := range rangeCases {
+		wantBytes, wantRows := encodeRef(tc.lo, tc.hi, false)
+		var gotRows int64
+		var handled bool
+		dst, gotRows, handled, err = pAsc.WriteDirectPGv3Int64(ctx, dst[:0], colOIDs, nil, [2]int64{tc.lo, tc.hi}, 2, nil)
+		if err != nil || !handled || gotRows != wantRows || !bytes.Equal(dst, wantBytes) {
+			t.Fatalf("%s: got (rows=%d handled=%v err=%v len=%d) want (rows=%d len=%d)",
+				tc.name, gotRows, handled, err, len(dst), wantRows, len(wantBytes))
+		}
+	}
+
+	// Multi-flush range across all 2,500 rows (> pgDirectFlushAt = 32 KiB).
+	wantAll, wantAllRows := encodeRef(1, 2500, false)
+	var streamed []byte
+	flushCnt := 0
+	streamBuf := make([]byte, 0, 256)
+	streamBuf, gotAllRows, handledAll, errAll := pAsc.WriteDirectPGv3Int64(
+		ctx, streamBuf[:0], colOIDs, nil, [2]int64{1, 2500}, 2,
+		func(chunk []byte) error {
+			flushCnt++
+			streamed = append(streamed, chunk...)
+			return nil
+		},
+	)
+	if errAll != nil || !handledAll || gotAllRows != wantAllRows {
+		t.Fatalf("multi-flush: rows=%d/%d handled=%v err=%v", gotAllRows, wantAllRows, handledAll, errAll)
+	}
+	streamed = append(streamed, streamBuf...)
+	if flushCnt == 0 || !bytes.Equal(streamed, wantAll) {
+		t.Fatalf("multi-flush mismatch: flushes=%d gotLen=%d wantLen=%d", flushCnt, len(streamed), len(wantAll))
+	}
+	if cap(streamBuf) > pgDirectFlushThreshold {
+		t.Fatalf("multi-flush grew buffer cap to %d > %d", cap(streamBuf), pgDirectFlushThreshold)
+	}
+
+	// Inline flush rejection leaves dst restored and returns handled=false.
+	prefix := []byte("HDR12")
+	inlineBuf := make([]byte, len(prefix), pgDirectFlushThreshold)
+	copy(inlineBuf, prefix)
+	sentinelErr := fmt.Errorf("inline reject")
+	outInline, _, handledInline, errInline := pAsc.WriteDirectPGv3Int64(
+		ctx, inlineBuf, colOIDs, nil, [2]int64{1, 2500}, 2,
+		func([]byte) error { return sentinelErr },
+	)
+	if handledInline || errInline != sentinelErr || !bytes.Equal(outInline, prefix) {
+		t.Fatalf("inline reject: handled=%v err=%v out=%q", handledInline, errInline, outInline)
+	}
+
+	// Descending ORDER BY id DESC parity.
+	pDesc, err := sess.Prepare(ctx, `SELECT id, grp, val FROM items WHERE id BETWEEN $1 AND $2 ORDER BY id DESC`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pDesc.Close()
+	if cur, err := pDesc.Query(ctx, []any{int64(1), int64(5)}); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = cur.Close()
+	}
+	wantDesc, wantDescRows := encodeRef(100, 163, true)
+	dst, gotDescRows, handledDesc, errDesc := pDesc.WriteDirectPGv3Int64(ctx, dst[:0], colOIDs, nil, [2]int64{100, 163}, 2, nil)
+	if errDesc != nil || !handledDesc || gotDescRows != wantDescRows || !bytes.Equal(dst, wantDesc) {
+		t.Fatalf("desc range mismatch: rows=%d/%d handled=%v err=%v", gotDescRows, wantDescRows, handledDesc, errDesc)
+	}
+
+	// Zero-alloc gate on clean Range-64.
+	if a := testing.AllocsPerRun(500, func() {
+		var h bool
+		dst, _, h, err = pAsc.WriteDirectPGv3Int64(ctx, dst[:0], colOIDs, nil, [2]int64{100, 163}, 2, nil)
+		if err != nil || !h {
+			t.Fatalf("range64 hot: handled=%v err=%v", h, err)
+		}
+	}); a != 0 {
+		t.Fatalf("WriteDirectPGv3Int64 Range-64 warm allocs = %.2f, want 0", a)
+	}
+
+	// 2. O(1) mutated-table SELECT COUNT(*) parity after INSERT + DELETE + >2000 inserts.
+	pCnt, err := sess.Prepare(ctx, `SELECT COUNT(*) FROM items`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pCnt.Close()
+	if cur, err := pCnt.Query(ctx, nil); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = cur.Close()
+	}
+	if err := sess.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 2100; i++ {
+		if _, err := sess.Exec(ctx, fmt.Sprintf(`INSERT INTO items (id, grp, val) VALUES (%d, %d, %d)`, 10000+i, i%8, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 1; i <= 50; i++ {
+		if _, err := sess.Exec(ctx, fmt.Sprintf(`DELETE FROM items WHERE id = %d`, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := sess.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const wantCount int64 = 2500 + 2100 - 50
+	cntOIDs := []int32{pgDirectOIDInt8}
+	var cntDst []byte
+	cntDst, start := pgv3enc.BeginDataRow(cntDst, 1)
+	cntDst = pgv3enc.AppendInt64Text(cntDst, wantCount)
+	cntDst = pgv3enc.FinishDataRow(cntDst, start)
+
+	dst, gotCntRows, handledCnt, errCnt := pCnt.WriteDirectPGv3Int64(ctx, dst[:0], cntOIDs, nil, [2]int64{}, 0, nil)
+	if errCnt != nil || !handledCnt || gotCntRows != 1 || !bytes.Equal(dst, cntDst) {
+		t.Fatalf("mutated COUNT(*) direct: rows=%d handled=%v err=%v got=%q want=%q",
+			gotCntRows, handledCnt, errCnt, dst, cntDst)
+	}
+	cur, err := pCnt.Query(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cur.Next() {
+		_ = cur.Close()
+		t.Fatal("mutated COUNT(*) query returned no row")
+	}
+	gotQ, okQ := cur.Cell(0).Int64()
+	_ = cur.Close()
+	if !okQ || gotQ != wantCount {
+		t.Fatalf("mutated COUNT(*) query=%d (ok=%v), want %d", gotQ, okQ, wantCount)
+	}
+	if a := testing.AllocsPerRun(500, func() {
+		var h bool
+		dst, _, h, err = pCnt.WriteDirectPGv3Int64(ctx, dst[:0], cntOIDs, nil, [2]int64{}, 0, nil)
+		if err != nil || !h {
+			t.Fatalf("mutated COUNT(*) hot: handled=%v err=%v", h, err)
+		}
+	}); a != 0 {
+		t.Fatalf("mutated COUNT(*) warm allocs = %.2f, want 0", a)
+	}
+}
+
+func BenchmarkWireFrameRange64(b *testing.B) {
+	ctx := context.Background()
+	db := setupConcurrentVRS1DB(b, 10000)
+	defer db.Close()
+
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer sess.Close()
+	p, err := sess.Prepare(ctx, `SELECT id, grp, val FROM items WHERE id BETWEEN $1 AND $2 ORDER BY id`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer p.Close()
+	if cur, err := p.Query(ctx, []any{int64(1), int64(5)}); err != nil {
+		b.Fatal(err)
+	} else {
+		_ = cur.Close()
+	}
+	colOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+	dst := make([]byte, 0, 8192)
+	dst, _, _, err = p.WriteDirectPGv3Int64(ctx, dst[:0], colOIDs, nil, [2]int64{100, 163}, 2, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	vc := p.statement.vrs1Cache
+	wf := vc.wfEntry
+	projCols := vc.projCols
+
+	b.Run("before_per_row_loop", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			out := dst[:0]
+			for row := 99; row < 163; row++ {
+				var ok bool
+				out, ok = encodeVRS1CachedRowDirectPGv3(out, projCols, row, colOIDs, nil)
+				if !ok {
+					b.Fatal("encodeVRS1CachedRowDirectPGv3 failed")
+				}
+			}
+			dst = out
+		}
+	})
+	b.Run("after_single_copy", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var ok bool
+			var rerr error
+			dst, _, ok, rerr = wf.encodeRange(dst[:0], 99, 163, nil)
+			if rerr != nil || !ok {
+				b.Fatalf("encodeRange failed: ok=%v err=%v", ok, rerr)
+			}
+		}
+	})
+	b.Run("after_write_direct_range64", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var h bool
+			var rerr error
+			dst, _, h, rerr = p.WriteDirectPGv3Int64(ctx, dst[:0], colOIDs, nil, [2]int64{100, 163}, 2, nil)
+			if rerr != nil || !h {
+				b.Fatalf("WriteDirectPGv3Int64 failed: handled=%v err=%v", h, rerr)
+			}
+		}
+	})
+}

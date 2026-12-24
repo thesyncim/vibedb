@@ -596,3 +596,123 @@ func TestPipeDMLRowDescParserPool(t *testing.T) {
 		t.Fatal("expected s.rowDescParser to remain nil after inferColumnParamOIDs")
 	}
 }
+
+func TestReactorInlineRange64AndMutatedCountAll(t *testing.T) {
+	db, srv := setupReactorTestDB(t)
+	defer db.Close()
+
+	sqlSess, err := srv.backend.NewSession(context.Background(), SessionIdentity{User: "alice", Database: "appdb"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlSess.Close()
+	s := newSession(srv, &x5CountingConn{})
+	s.sql = sqlSess
+	s.typedResults = true
+	s.w.beforeWrite = nil
+	defer s.release()
+
+	rngStmt, err := s.prepare("rng", `SELECT id, val FROM items WHERE id BETWEEN $1 AND $2 ORDER BY id`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.setStmt("rng", rngStmt)
+	cntStmt, err := s.prepare("cnt", `SELECT COUNT(*) FROM items`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.setStmt("cnt", cntStmt)
+
+	// Prime VRS1 caches.
+	rngWire := buildFusedBES("rng", nil, [][]byte{[]byte("10"), []byte("73")}, nil)
+	rngBodyLen := int(binary.BigEndian.Uint32(rngWire[1:5]))
+	rngBody := rngWire[5 : 1+rngBodyLen]
+	cntWire := buildFusedBES("cnt", nil, nil, nil)
+	cntBodyLen := int(binary.BigEndian.Uint32(cntWire[1:5]))
+	cntBody := cntWire[5 : 1+cntBodyLen]
+
+	txBuf := make([]byte, 0, reactorScratchSize)
+	out, ok := s.tryFusedBindExecuteSyncInline(rngBody, txBuf[:0])
+	if !ok {
+		// One standard execution warms VRS1 cache; then inline must hit.
+		var cur BackendRows
+		if qerr := rngStmt.runtime.QueryInto(context.Background(), []any{int64(10), int64(73)}, &cur); qerr != nil {
+			t.Fatal(qerr)
+		}
+		_ = cur.Close()
+		out, ok = s.tryFusedBindExecuteSyncInline(rngBody, txBuf[:0])
+	}
+	if !ok || out[0] != msgBindComplete || !bytes.Contains(out, []byte("SELECT 64")) {
+		t.Fatalf("inline range64 failed: ok=%v len=%d", ok, len(out))
+	}
+	if a := testing.AllocsPerRun(200, func() {
+		var hit bool
+		txBuf, hit = s.tryFusedBindExecuteSyncInline(rngBody, txBuf[:0])
+		if !hit {
+			t.Fatal("inline range64 miss")
+		}
+	}); a != 0 {
+		t.Fatalf("inline range64 allocs=%.2f want 0", a)
+	}
+
+	// Mutate table with INSERT + DELETE, then verify inline COUNT(*) stays exact & 0 allocs.
+	wSess, err := db.NewSession(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wSess.Exec(context.Background(), `INSERT INTO items (id, val) VALUES (501, 5010), (502, 5020), (503, 5030)`); err != nil {
+		_ = wSess.Close()
+		t.Fatal(err)
+	}
+	if _, err := wSess.Exec(context.Background(), `DELETE FROM items WHERE id = 1`); err != nil {
+		_ = wSess.Close()
+		t.Fatal(err)
+	}
+	_ = wSess.Close()
+
+	out, ok = s.tryFusedBindExecuteSyncInline(cntBody, txBuf[:0])
+	if !ok {
+		var cur BackendRows
+		if qerr := cntStmt.runtime.QueryInto(context.Background(), nil, &cur); qerr != nil {
+			t.Fatal(qerr)
+		}
+		_ = cur.Close()
+		out, ok = s.tryFusedBindExecuteSyncInline(cntBody, txBuf[:0])
+	}
+	if !ok || out[0] != msgBindComplete || !bytes.Contains(out, []byte("202")) {
+		t.Fatalf("inline mutated COUNT(*) failed: ok=%v out=%q", ok, out)
+	}
+	if a := testing.AllocsPerRun(200, func() {
+		var hit bool
+		txBuf, hit = s.tryFusedBindExecuteSyncInline(cntBody, txBuf[:0])
+		if !hit {
+			t.Fatal("inline mutated COUNT(*) miss")
+		}
+	}); a != 0 {
+		t.Fatalf("inline mutated COUNT(*) allocs=%.2f want 0", a)
+	}
+
+	// Live TCP reactor check for Range-64.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() { _ = srv.Serve(ln) }()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	pgTrustHandshake(t, conn)
+	parseTestStmt(t, conn, "rng", `SELECT id, val FROM items WHERE id BETWEEN $1 AND $2 ORDER BY id`)
+	if _, err := conn.Write(buildFusedBES("rng", nil, [][]byte{[]byte("10"), []byte("73")}, nil)); err != nil {
+		t.Fatal(err)
+	}
+	var rb [8192]byte
+	n := readPGUntilReady(t, conn, rb[:])
+	if rb[0] != msgBindComplete || !bytes.Contains(rb[:n], []byte("SELECT 64")) {
+		t.Fatalf("live TCP reactor range64 mismatch: len=%d", n)
+	}
+}
