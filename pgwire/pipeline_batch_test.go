@@ -432,6 +432,163 @@ func TestExecutePipelinedBatchZeroAllocsWarm(t *testing.T) {
 	}
 }
 
+type mockWriteBatchExecutor struct {
+	mockPipelineExecutor
+	wbBegins  int
+	wbLastN   int
+	wbCommits int
+	wbAborts  int
+	failAtOp  int // 1-indexed Execute call to fail; 0 disables
+	commitErr error
+	execCalls int
+}
+
+func (m *mockWriteBatchExecutor) BeginWriteBatch(n int) error {
+	m.wbBegins++
+	m.wbLastN = n
+	return nil
+}
+
+func (m *mockWriteBatchExecutor) CommitWriteBatch() error {
+	if m.commitErr != nil {
+		return m.commitErr
+	}
+	m.wbCommits++
+	return nil
+}
+
+func (m *mockWriteBatchExecutor) AbortWriteBatch() {
+	m.wbAborts++
+}
+
+func (m *mockWriteBatchExecutor) Execute(portal []byte, maxRows int32, dst []byte) ([]byte, string, *PipelineError) {
+	m.execCalls++
+	if m.failAtOp > 0 && m.execCalls == m.failAtOp {
+		return dst, "", &PipelineError{Code: "23505", Message: "duplicate key value violates unique constraint"}
+	}
+	return dst, "INSERT 0 1", nil
+}
+
+func TestPipelineWriteBatchCoalesceAndMidBatchAbort(t *testing.T) {
+	const n = 16
+	var in []byte
+	for range n {
+		in = encodeTestBind(in, "", "ins", []int16{formatText}, [][]byte{[]byte("1")}, nil)
+		in = encodeTestExecute(in, "", 0)
+	}
+	in = encodeTestSync(in)
+
+	// Happy path: N=16 writes coalesce into ONE BeginWriteBatch + ONE CommitWriteBatch + 1 TCP write.
+	var sc PipelineBatchScratch
+	exec := &mockWriteBatchExecutor{}
+	dst := make([]byte, 0, 2048)
+	out, res, err := ExecutePipelinedBatchInto(dst[:0], in, exec, &sc, PipelineBatchLimits{})
+	if err != nil {
+		t.Fatalf("happy batch err: %v", err)
+	}
+	if exec.wbBegins != 1 || exec.wbLastN != n || exec.wbCommits != 1 || exec.wbAborts != 0 {
+		t.Fatalf("write batch stats = (begins=%d n=%d commits=%d aborts=%d), want (1 %d 1 0)",
+			exec.wbBegins, exec.wbLastN, exec.wbCommits, exec.wbAborts, n)
+	}
+	if res.WriteBatchesCommitted != 1 || res.WriteBatchesAborted != 0 || res.Errors != 0 || res.Syncs != 1 || res.OpsExecuted != 2*n {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	// Verify exact wire framing: N x (BindComplete + CommandComplete("INSERT 0 1")) + ReadyForQuery('I').
+	var want []byte
+	for range n {
+		want = append(want, pipelineBindComplete[:]...)
+		want = appendPipelineCommandComplete(want, "INSERT 0 1")
+	}
+	want = appendReadyForQuery(want, statusIdle)
+	if !bytes.Equal(out, want) {
+		t.Fatalf("wire output mismatch:\n got=%x\nwant=%x", out, want)
+	}
+	var sink bytes.Buffer
+	cw := &countingWriter{w: &sink}
+	if err := WritePipelineBatch(cw, out); err != nil {
+		t.Fatalf("WritePipelineBatch: %v", err)
+	}
+	if cw.writes.Load() != 1 {
+		t.Fatalf("expected 1 write call, got %d", cw.writes.Load())
+	}
+
+	// Warm allocs must be exactly 0.00.
+	allocs := testing.AllocsPerRun(100, func() {
+		var e error
+		dst, _, e = ExecutePipelinedBatchInto(dst[:0], in, exec, &sc, PipelineBatchLimits{})
+		if e != nil {
+			t.Fatal(e)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("write batch warm allocs = %.2f, want 0", allocs)
+	}
+
+	// Mid-batch error (duplicate PK at op 5): AbortWriteBatch, 0 CommitWriteBatch, skip until Sync.
+	sc.Reset()
+	execErr := &mockWriteBatchExecutor{failAtOp: 5}
+	outErr, resErr, err := ExecutePipelinedBatchInto(dst[:0], in, execErr, &sc, PipelineBatchLimits{})
+	if err != nil {
+		t.Fatalf("mid-batch err unexpected return err: %v", err)
+	}
+	if execErr.wbBegins != 1 || execErr.wbCommits != 0 || execErr.wbAborts != 1 {
+		t.Fatalf("mid-batch stats = (begins=%d commits=%d aborts=%d), want (1 0 1)",
+			execErr.wbBegins, execErr.wbCommits, execErr.wbAborts)
+	}
+	if resErr.WriteBatchesCommitted != 0 || resErr.WriteBatchesAborted != 1 || resErr.Errors != 1 || resErr.Syncs != 1 || resErr.InErrorRecovery {
+		t.Fatalf("mid-batch result = %+v", resErr)
+	}
+	if !bytes.Contains(outErr, []byte("23505")) || outErr[len(outErr)-1] != statusIdle {
+		t.Fatalf("expected SQLSTATE 23505 and trailing ReadyForQuery('I'), got %q", outErr)
+	}
+
+	// Commit failure: ErrorResponse + AbortWriteBatch + ReadyForQuery.
+	sc.Reset()
+	execCE := &mockWriteBatchExecutor{commitErr: errors.New("sync failed")}
+	outCE, resCE, err := ExecutePipelinedBatchInto(dst[:0], in, execCE, &sc, PipelineBatchLimits{})
+	if err != nil {
+		t.Fatalf("commit err unexpected return err: %v", err)
+	}
+	if execCE.wbBegins != 1 || execCE.wbCommits != 0 || execCE.wbAborts != 1 || resCE.Errors != 1 || resCE.WriteBatchesAborted != 1 {
+		t.Fatalf("commit fail stats/result: exec=(%d,%d,%d) res=%+v", execCE.wbBegins, execCE.wbCommits, execCE.wbAborts, resCE)
+	}
+	if !bytes.Contains(outCE, []byte("58030")) || outCE[len(outCE)-1] != statusIdle {
+		t.Fatalf("expected SQLSTATE 58030 and trailing ReadyForQuery('I'), got %q", outCE)
+	}
+
+	// Single-op batch (N=1) must bypass BeginWriteBatch.
+	sc.Reset()
+	var single []byte
+	single = encodeTestBind(single, "", "ins", []int16{formatText}, [][]byte{[]byte("1")}, nil)
+	single = encodeTestExecute(single, "", 0)
+	single = encodeTestSync(single)
+	execOne := &mockWriteBatchExecutor{}
+	_, _, err = ExecutePipelinedBatchInto(dst[:0], single, execOne, &sc, PipelineBatchLimits{})
+	if err != nil {
+		t.Fatalf("single op err: %v", err)
+	}
+	if execOne.wbBegins != 0 || execOne.wbCommits != 0 {
+		t.Fatalf("single op should bypass write batch, got begins=%d commits=%d", execOne.wbBegins, execOne.wbCommits)
+	}
+
+	// Non-matching Bind/Execute portal names must decline coalescing cleanly.
+	sc.Reset()
+	var mismatch []byte
+	mismatch = encodeTestBind(mismatch, "p1", "ins", nil, nil, nil)
+	mismatch = encodeTestExecute(mismatch, "p2", 0)
+	mismatch = encodeTestBind(mismatch, "p1", "ins", nil, nil, nil)
+	mismatch = encodeTestExecute(mismatch, "p2", 0)
+	mismatch = encodeTestSync(mismatch)
+	execMis := &mockWriteBatchExecutor{}
+	_, _, err = ExecutePipelinedBatchInto(dst[:0], mismatch, execMis, &sc, PipelineBatchLimits{})
+	if err != nil {
+		t.Fatalf("mismatch err: %v", err)
+	}
+	if execMis.wbBegins != 0 {
+		t.Fatalf("portal mismatch should decline write batch, got begins=%d", execMis.wbBegins)
+	}
+}
+
 func BenchmarkPipelineBatchExecute(b *testing.B) {
 	for _, n := range []int{1, 8, 64, 256} {
 		var in []byte
