@@ -21,9 +21,10 @@ func splitPackFixture(t testing.TB, spill bool) (*ImageSplit, *RecoveryJournal, 
 	s := new(ImageSplit)
 	t.Cleanup(s.Close)
 	s.Acknowledge(p)
+	entry := []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("k"), Value: testIncompressibleBytes(2<<10, 8)}}
 	for pass := range 3 {
-		for range 4 {
-			if _, err := r.AppendBatch(r.LiveEndGeneration()+1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("k"), Value: make([]byte, 48<<10)}}); err != nil {
+		for range 48 {
+			if _, err := r.AppendBatch(r.LiveEndGeneration()+1, entry); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -621,7 +622,7 @@ func TestWideSplitRetry(t *testing.T) {
 	defer s.Close()
 	s.Acknowledge(p)
 	for _, n := range []int{72, 1, 160, 1, 94} {
-		if _, err := r.AppendBatch(r.LiveEndGeneration()+1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("k"), Value: bytes.Repeat([]byte{byte(n)}, n<<10)}}); err != nil {
+		if _, err := r.AppendBatch(r.LiveEndGeneration()+1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("k"), Value: testIncompressibleBytes(n<<10, uint64(n))}}); err != nil {
 			t.Fatal(err)
 		}
 	}

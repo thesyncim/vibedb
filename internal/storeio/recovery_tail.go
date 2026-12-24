@@ -49,7 +49,9 @@ func (r *RecoveryJournal) ReadCommit(name string, p RecoveryPosition, reader *Im
 	if err != nil {
 		return p, nil, err
 	}
-	next, err := p.NextCommit(raw, r.header)
+	vjwSc := r.replayScratch.takeVJW()
+	defer func() { r.replayScratch.putVJW(vjwSc) }()
+	next, err := p.nextCommitWithVJW(raw, r.header, &vjwSc)
 	if err != nil {
 		return p, nil, err
 	}
@@ -75,10 +77,14 @@ func (r *RecoveryJournal) ReadCommit(name string, p RecoveryPosition, reader *Im
 // batch order, without materializing per-row views. The caller must first
 // establish header continuity (same journal or a verified growth).
 func (p RecoveryPosition) NextCommit(raw []byte, header RecoveryJournalHeader) (RecoveryPosition, error) {
+	return p.nextCommitWithVJW(raw, header, nil)
+}
+
+func (p RecoveryPosition) nextCommitWithVJW(raw []byte, header RecoveryJournalHeader, vjwSc *vjwDecodeScratch) (RecoveryPosition, error) {
 	if p.Offset > header.Capacity || uint64(len(raw)) > header.Capacity-p.Offset || p.Sequence == ^uint64(0) || p.Generation == ^uint64(0) {
 		return p, ErrJournalGap
 	}
-	rec, padded, err := scanRecoveryRecord(raw, header.SectorSize, p.Sequence, nil, true)
+	rec, padded, err := scanRecoveryRecordWithVJW(raw, header.SectorSize, p.Sequence, nil, vjwSc, true)
 	if err != nil {
 		return p, err
 	}

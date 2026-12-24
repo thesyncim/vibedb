@@ -338,8 +338,9 @@ func TestImageRotationReclaimsOnClose(t *testing.T) {
 	r, _ := createTestAdaptiveJournal(t, 0, 2<<20)
 	defer r.Close()
 	p := r.Position()
+	entry := []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("k"), Value: testIncompressibleBytes(3900, 3)}}
 	for i := 0; i < 20; i++ {
-		if _, err := r.AppendBatch(r.LiveEndGeneration()+1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("k"), Value: make([]byte, 3900)}}); err != nil {
+		if _, err := r.AppendBatch(r.LiveEndGeneration()+1, entry); err != nil {
 			t.Fatal(err)
 		}
 	}

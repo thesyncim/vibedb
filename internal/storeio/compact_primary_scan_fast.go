@@ -2682,7 +2682,7 @@ func (f *CompactPrimaryScanFast) compileExtShape(
 				if canFuse {
 					var stride int
 					var opKind uint8
-					exact := e.pad&4 != 0
+					exact := e.pad&4 != 0 && e.width != 0
 					switch {
 					case maxComb <= 15:
 						stride = 16
@@ -2786,7 +2786,7 @@ func (f *CompactPrimaryScanFast) compileExtShape(
 					maxFS = fs
 				}
 			}
-			exact := e.pad&4 != 0
+			exact := e.pad&4 != 0 && e.width != 0
 			var opKind uint8
 			switch {
 			case maxFrag <= 16 && maxFS+16 <= fragsLen:

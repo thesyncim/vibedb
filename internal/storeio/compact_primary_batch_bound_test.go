@@ -270,7 +270,7 @@ func TestConservativeScalarReplacementBatchPayloadChargesChangedIntegerColumnOnl
 			Key: []byte(benchcorpus.Key(row)),
 			Value: CommonPrimaryLeafValue{Inline: []byte(fmt.Sprintf(
 				`{"a":%d,"b":%d,"score":%d}`,
-				row%1000, (row*3)%1000, row%1000,
+				row%1000, (row*3)%1000, (row*row+13)%1000,
 			))},
 		}
 	}
