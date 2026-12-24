@@ -316,8 +316,8 @@ func (s *session) operationContext() context.Context {
 // not be reused for encrypted records.
 func (s *session) setTransport(conn net.Conn) {
 	s.conn = conn
-	s.r = newReader(conn, 16<<10)
-	s.w = newWriter(conn, retainedBuffer)
+	s.r = newReader(conn, 4<<10)
+	s.w = newWriter(conn, 8<<10)
 	// The accepted connection may carry a leftover startup/handshake deadline.
 	s.readDeadlineArmed = true
 	s.writeDeadlineArmed = true
