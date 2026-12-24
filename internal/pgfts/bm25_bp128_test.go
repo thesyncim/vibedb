@@ -456,3 +456,119 @@ func TestBP128ExactBooleanAndGlobalBM25ParityAndZeroAllocs(t *testing.T) {
 		t.Fatalf("SearchBM25ExactInto boolean allocs=%v, want 0", allocs)
 	}
 }
+
+func TestBP128CountExactParityAndZeroAllocs(t *testing.T) {
+	b := NewBP128Builder(ConfigEnglish)
+	vocab := []string{"consensus", "raft", "paxos", "quorum", "wal", "mvcc", "snapshot", "btree"}
+	for d := range 2000 {
+		var buf []byte
+		if d%3 == 0 {
+			buf = append(buf, "consensus "...)
+		}
+		if d%5 == 0 {
+			buf = append(buf, "raft "...)
+		}
+		if d%7 == 0 {
+			buf = append(buf, "paxos "...)
+		}
+		buf = append(buf, vocab[d%len(vocab)]...)
+		b.AddDocBytes(buf)
+	}
+	idx := b.Build()
+	var sc BP128Scratch
+	var hits []BM25Hit
+	queries := []string{
+		"consensus",
+		"consensus & raft",
+		"raft & consensus & paxos",
+		"consensus | paxos",
+		"(consensus | raft) & !paxos",
+		"consensus & missingterm",
+		"raft & raft",
+		"!missingterm",
+	}
+	isDead := func(id uint32) bool { return id%11 == 0 }
+	for _, qs := range queries {
+		var q TSQuery
+		if err := ToTSQueryInto(&q, ConfigEnglish, qs); err != nil {
+			t.Fatalf("parse %q: %v", qs, err)
+		}
+		wantHits, wantOK, err := idx.SearchBM25ExactInto(&q, idx.NumDocs(), hits[:0], &sc)
+		if err != nil {
+			t.Fatalf("SearchBM25ExactInto(%q): %v", qs, err)
+		}
+		hits = wantHits
+		got, gotOK, err := idx.CountExactInto(&q, &sc, nil)
+		if err != nil {
+			t.Fatalf("CountExactInto(%q): %v", qs, err)
+		}
+		if gotOK != wantOK || (wantOK && got != int64(len(wantHits))) {
+			t.Fatalf("query %q: got=(%d,%v) want=(%d,%v)", qs, got, gotOK, len(wantHits), wantOK)
+		}
+		if !wantOK {
+			continue
+		}
+		var wantLive int64
+		for _, h := range wantHits {
+			if !isDead(h.DocID) {
+				wantLive++
+			}
+		}
+		gotLive, liveOK, err := idx.CountExactInto(&q, &sc, isDead)
+		if err != nil || !liveOK || gotLive != wantLive {
+			t.Fatalf("query %q (dead filter): got=(%d,%v) want=%d err=%v", qs, gotLive, liveOK, wantLive, err)
+		}
+		// Warm 0-alloc gate for clean CountExactInto (isDead == nil).
+		for range 4 {
+			_, _, _ = idx.CountExactInto(&q, &sc, nil)
+		}
+		if allocs := testing.AllocsPerRun(50, func() {
+			if _, ok, err := idx.CountExactInto(&q, &sc, nil); err != nil || !ok {
+				t.Fatalf("CountExactInto(%q): ok=%v err=%v", qs, ok, err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("CountExactInto(%q) warm allocs=%.2f, want 0", qs, allocs)
+		}
+	}
+}
+
+func BenchmarkBP128CountVsSearch(b *testing.B) {
+	builder := NewBP128Builder(ConfigEnglish)
+	vocab := []string{"storage", "index", "query", "btree", "journal", "cache", "raft", "consensus", "shard", "tablet"}
+	for d := range 10000 {
+		var buf []byte
+		if d%3 == 0 {
+			buf = append(buf, "consensus "...)
+		}
+		if d%4 == 0 {
+			buf = append(buf, "raft "...)
+		}
+		buf = append(buf, vocab[d%len(vocab)]...)
+		builder.AddDocBytes(buf)
+	}
+	idx := builder.Build()
+	var q TSQuery
+	if err := ToTSQueryInto(&q, ConfigEnglish, "consensus & raft"); err != nil {
+		b.Fatal(err)
+	}
+	var sc BP128Scratch
+	hits := make([]BM25Hit, 0, idx.NumDocs())
+	b.Run("SearchBM25ExactInto", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var err error
+			hits, _, err = idx.SearchBM25ExactInto(&q, idx.NumDocs(), hits[:0], &sc)
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("CountExactInto", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, _, err := idx.CountExactInto(&q, &sc, nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

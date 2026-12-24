@@ -680,6 +680,327 @@ func (idx *BP128Index) SearchBM25Into(q *TSQuery, k int, dst []BM25Hit, sc *BP12
 	return dst, nil
 }
 
+// CountExactInto returns the exact count of documents matching a boolean
+// TSQuery (OpLexeme, OpAnd, OpOr, OpNot — no phrases, prefixes, or weights)
+// without unpacking term frequencies, computing BM25 scores, reading docLens,
+// or materializing a hit slice. For pure conjunctive queries it drives from the
+// rarest term and skip-advances whole BP128 blocks. When isDead is non-nil,
+// matching documents for which isDead returns true are excluded. Returns
+// handled=false for unsupported query shapes. Warm calls with isDead == nil
+// execute with 0 B/op, 0 allocs/op.
+func (idx *BP128Index) CountExactInto(q *TSQuery, sc *BP128Scratch, isDead func(uint32) bool) (int64, bool, error) {
+	if idx == nil {
+		return 0, false, nil
+	}
+	if q == nil || q.Empty() || idx.numDocs == 0 {
+		return 0, true, nil
+	}
+	if !SupportsExactBP128Query(q) {
+		return 0, false, nil
+	}
+	if sc == nil {
+		var local BP128Scratch
+		sc = &local
+	}
+	// Fast path: pure conjunctive AND / single-lexeme query with rarest-term driving.
+	if isPureConjunctiveBP128Node(q, q.Root) {
+		sc.terms = sc.terms[:0]
+		allFound := collectConjunctiveBP128Terms(idx, q, q.Root, &sc.terms)
+		if !allFound {
+			return 0, true, nil
+		}
+		if len(sc.terms) == 0 {
+			return 0, false, nil
+		}
+		slices.Sort(sc.terms)
+		u := 0
+		for _, ti := range sc.terms {
+			if u == 0 || sc.terms[u-1] != ti {
+				sc.terms[u] = ti
+				u++
+			}
+		}
+		sc.terms = sc.terms[:u]
+		// Order cursors by ascending term document frequency so the rarest term drives.
+		for i := 1; i < u; i++ {
+			ti := sc.terms[i]
+			df := idx.termDF[ti]
+			j := i
+			for j > 0 && idx.termDF[sc.terms[j-1]] > df {
+				sc.terms[j] = sc.terms[j-1]
+				j--
+			}
+			sc.terms[j] = ti
+		}
+		if cap(sc.cursors) < u {
+			sc.cursors = make([]bp128Cursor, u)
+		} else {
+			sc.cursors = sc.cursors[:u]
+		}
+		for i, ti := range sc.terms {
+			bs := int(idx.termBlockOffs[ti])
+			be := int(idx.termBlockOffs[ti+1])
+			if bs >= be {
+				return 0, true, nil
+			}
+			c := &sc.cursors[i]
+			c.termIdx = ti
+			c.blockStart = bs
+			c.blockEnd = be
+			c.positive = true
+			c.exhausted = false
+			idx.loadBlockDocs(c, bs)
+		}
+		cursors := sc.cursors[:u]
+		var count int64
+		if u == 1 {
+			c0 := &cursors[0]
+			if isDead == nil {
+				for !c0.exhausted {
+					count += int64(c0.docCount - c0.docIdx)
+					next := c0.blockIdx + 1
+					if next >= c0.blockEnd {
+						break
+					}
+					idx.loadBlockDocs(c0, next)
+				}
+				return count, true, nil
+			}
+			for !c0.exhausted {
+				for i := c0.docIdx; i < c0.docCount; i++ {
+					if !isDead(c0.docs[i]) {
+						count++
+					}
+				}
+				next := c0.blockIdx + 1
+				if next >= c0.blockEnd {
+					break
+				}
+				idx.loadBlockDocs(c0, next)
+			}
+			return count, true, nil
+		}
+		c0 := &cursors[0]
+		for !c0.exhausted {
+			target := c0.curDoc
+			aligned := true
+			for i := 1; i < u; i++ {
+				ci := &cursors[i]
+				if ci.curDoc < target {
+					idx.advanceCursorDocs(ci, target)
+				}
+				if ci.exhausted {
+					return count, true, nil
+				}
+				if ci.curDoc > target {
+					target = ci.curDoc
+					aligned = false
+					break
+				}
+			}
+			if !aligned {
+				idx.advanceCursorDocs(c0, target)
+				continue
+			}
+			if isDead == nil || !isDead(target) {
+				count++
+			}
+			idx.advanceCursorDocs(c0, target+1)
+		}
+		return count, true, nil
+	}
+
+	// General exact boolean count (OR / NOT / mixed) with zero TF decode or BM25 scoring.
+	nNodes := len(q.Nodes)
+	if cap(sc.nodeTerm) < nNodes {
+		sc.nodeTerm = make([]int, nNodes)
+	} else {
+		sc.nodeTerm = sc.nodeTerm[:nNodes]
+	}
+	for i := range sc.nodeTerm {
+		sc.nodeTerm[i] = -1
+	}
+	if cap(sc.cursors) < nNodes {
+		sc.cursors = make([]bp128Cursor, nNodes)
+	} else {
+		sc.cursors = sc.cursors[:0]
+	}
+	active := 0
+	var bind func(nodeIdx int32, negated bool)
+	bind = func(nodeIdx int32, negated bool) {
+		n := q.Nodes[nodeIdx]
+		switch n.Op {
+		case OpLexeme:
+			lex := q.Arena[n.LexOff : n.LexOff+n.LexLen]
+			ti := idx.findTerm(lex)
+			if ti < 0 {
+				sc.nodeTerm[nodeIdx] = -1
+				return
+			}
+			for ci := range active {
+				if sc.cursors[ci].termIdx == ti {
+					if !negated {
+						sc.cursors[ci].positive = true
+					}
+					sc.nodeTerm[nodeIdx] = ci
+					return
+				}
+			}
+			bs := int(idx.termBlockOffs[ti])
+			be := int(idx.termBlockOffs[ti+1])
+			if bs >= be {
+				sc.nodeTerm[nodeIdx] = -1
+				return
+			}
+			if active == len(sc.cursors) {
+				sc.cursors = sc.cursors[:active+1]
+			}
+			c := &sc.cursors[active]
+			c.termIdx = ti
+			c.blockStart = bs
+			c.blockEnd = be
+			c.positive = !negated
+			c.exhausted = false
+			idx.loadBlockDocs(c, bs)
+			sc.nodeTerm[nodeIdx] = active
+			active++
+		case OpNot:
+			bind(n.Left, !negated)
+		case OpAnd, OpOr:
+			bind(n.Left, negated)
+			bind(n.Right, negated)
+		}
+	}
+	bind(q.Root, false)
+	cursors := sc.cursors[:active]
+	if !bp128HasMatchableDoc(q, q.Root, sc.nodeTerm) {
+		return 0, true, nil
+	}
+	if !bp128RequiresPositiveMatch(q, q.Root, false) {
+		return 0, false, nil
+	}
+	var count int64
+	for {
+		minDoc := uint32(math.MaxUint32)
+		livePos := 0
+		for i := range cursors {
+			c := &cursors[i]
+			if c.exhausted || !c.positive {
+				continue
+			}
+			livePos++
+			if c.curDoc < minDoc {
+				minDoc = c.curDoc
+			}
+		}
+		if livePos == 0 {
+			break
+		}
+		for i := range cursors {
+			c := &cursors[i]
+			if !c.positive && !c.exhausted && c.curDoc < minDoc {
+				idx.advanceCursorDocs(c, minDoc)
+			}
+		}
+		if evalBP128Node(q, q.Root, sc.nodeTerm, cursors, minDoc) {
+			if isDead == nil || !isDead(minDoc) {
+				count++
+			}
+		}
+		for i := range cursors {
+			c := &cursors[i]
+			if c.positive && !c.exhausted && c.curDoc == minDoc {
+				idx.advanceCursorDocs(c, minDoc+1)
+			}
+		}
+	}
+	return count, true, nil
+}
+
+func collectConjunctiveBP128Terms(idx *BP128Index, q *TSQuery, nodeIdx int32, dst *[]int) bool {
+	n := q.Nodes[nodeIdx]
+	switch n.Op {
+	case OpLexeme:
+		ti := idx.findTerm(q.Arena[n.LexOff : n.LexOff+n.LexLen])
+		if ti < 0 {
+			return false
+		}
+		*dst = append(*dst, ti)
+		return true
+	case OpAnd:
+		return collectConjunctiveBP128Terms(idx, q, n.Left, dst) &&
+			collectConjunctiveBP128Terms(idx, q, n.Right, dst)
+	default:
+		return false
+	}
+}
+
+func (idx *BP128Index) loadBlockDocs(c *bp128Cursor, blockIdx int) {
+	blk := idx.blockMeta[blockIdx]
+	cnt := int(blk.count)
+	var prev uint32
+	if blockIdx > c.blockStart {
+		prev = idx.blockMeta[blockIdx-1].lastDocID
+	}
+	hasPrev := blockIdx > c.blockStart
+	docBytes := bp128PackedBytes(cnt, blk.docBits)
+	rawDocs := idx.postings[blk.dataOff : blk.dataOff+uint32(docBytes)]
+	if cnt == bp128BlockDocs {
+		bp128Unpack128Impl(rawDocs, blk.docBits, &c.docs)
+	} else {
+		bp128UnpackBlockScalar(rawDocs, cnt, blk.docBits, c.docs[:cnt])
+	}
+	for i := range cnt {
+		if hasPrev {
+			prev = prev + c.docs[i] + 1
+		} else {
+			prev = c.docs[i]
+			hasPrev = true
+		}
+		c.docs[i] = prev
+	}
+	c.blockIdx = blockIdx
+	c.docIdx = 0
+	c.docCount = cnt
+	c.curDoc = c.docs[0]
+}
+
+func (idx *BP128Index) advanceCursorDocs(c *bp128Cursor, target uint32) {
+	if c.exhausted || c.curDoc >= target {
+		return
+	}
+	if idx.blockMeta[c.blockIdx].lastDocID < target {
+		next := c.blockIdx + 1
+		for next < c.blockEnd && idx.blockMeta[next].lastDocID < target {
+			next++
+		}
+		if next >= c.blockEnd {
+			c.exhausted = true
+			return
+		}
+		idx.loadBlockDocs(c, next)
+	}
+	for c.docIdx < c.docCount && c.docs[c.docIdx] < target {
+		c.docIdx++
+	}
+	if c.docIdx >= c.docCount {
+		next := c.blockIdx + 1
+		if next >= c.blockEnd {
+			c.exhausted = true
+			return
+		}
+		idx.loadBlockDocs(c, next)
+		for c.docIdx < c.docCount && c.docs[c.docIdx] < target {
+			c.docIdx++
+		}
+		if c.docIdx >= c.docCount {
+			c.exhausted = true
+			return
+		}
+	}
+	c.curDoc = c.docs[c.docIdx]
+}
+
 // SearchBM25ExactInto evaluates an exact PostgreSQL boolean TSQuery
 // (OpLexeme, OpAnd, OpOr, OpNot — no phrases, prefixes, or weights) against idx
 // and returns the top-k matching documents scored by exact Okapi BM25 over

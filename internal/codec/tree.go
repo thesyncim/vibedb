@@ -126,6 +126,8 @@ type TreeDecodeScratch struct {
 	condDictArena  []byte
 	condKeyBuf     []byte
 	condKeyOff     []int
+	shred          ShredFrame
+	rowBuf         []byte
 }
 
 // RowCount returns the number of rows in the CTR1 frame.
@@ -1182,20 +1184,22 @@ func (f *TreeFrame) DecodeColumnBytesInto(dst [][]byte, arena []byte, colIdx int
 			}
 			sc.tmp = raw
 		}
-		sf, err := OpenShredFrame(raw)
-		if err != nil || sf.RowCount() != n {
+		if err := OpenShredFrameInto(&sc.shred, raw); err != nil || sc.shred.RowCount() != n {
 			return out[:0], ar, ErrTreeCorrupt
 		}
-		var rb []byte
+		rb := sc.rowBuf
 		for i := range n {
-			rb, err = sf.DecodeAtInto(rb[:0], i)
+			var err error
+			rb, err = sc.shred.DecodeAtInto(rb[:0], i)
 			if err != nil {
+				sc.rowBuf = rb
 				return out[:0], ar, err
 			}
 			s := len(ar)
 			ar = append(ar, rb...)
 			out[i] = ar[s:]
 		}
+		sc.rowBuf = rb
 		return out, ar, nil
 	case StratDictRANS:
 		if len(pay) < 9 {
