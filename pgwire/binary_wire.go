@@ -613,6 +613,181 @@ func (s *session) tryBinaryExecInline(in, dst []byte) (out []byte, consumed int,
 	return written, consumed, true
 }
 
+// tryBinaryDMLInline executes one or more back-to-back VDB1 DML frames
+// (binOpExecInt64 for UPDATE/DELETE or binOpExecTypedInsert) directly from raw
+// socket bytes on a detached sticky worker goroutine with zero rxRing,
+// bufio.Reader, or heap allocations.
+func (s *session) tryBinaryDMLInline(data []byte, rc *reactorConn) (consumed int, handled bool, alive bool) {
+	if s == nil || len(data) < 8 || s.sql == nil || s.sql.State() != sqldriver.SessionIdle || s.notifyPending.Load() {
+		return 0, false, true
+	}
+	switch data[0] {
+	case binOpExecInt64:
+		if len(data) < binExecReq1Len {
+			return 0, false, true
+		}
+		flags := data[1]
+		nParams := int(binary.BigEndian.Uint16(data[2:4]))
+		stmtID := binary.BigEndian.Uint32(data[4:8])
+		if nParams > 2 || int(stmtID) >= len(s.binaryStmts) || s.binaryStmts[stmtID] == nil {
+			return 0, false, true
+		}
+		reqLen := binExecReq1Len
+		var firstParams [2]int64
+		firstParams[0] = int64(binary.BigEndian.Uint64(data[8:16]))
+		if nParams == 2 {
+			if len(data) < binExecReq2Len {
+				return 0, false, true
+			}
+			reqLen = binExecReq2Len
+			firstParams[1] = int64(binary.BigEndian.Uint64(data[16:24]))
+		}
+		stmt := s.binaryStmts[stmtID]
+		if stmt.runtime == nil || stmt.runtime.ReturnsRows() {
+			return 0, false, true
+		}
+		kind := stmt.runtime.Kind()
+		if kind != sqlast.KindUpdate && kind != sqlast.KindDelete {
+			return 0, false, true
+		}
+		if stmt.paramOrder != nil &&
+			!(nParams == 1 && len(stmt.paramOrder) == 1 && stmt.paramOrder[0] == 1) &&
+			!(nParams == 2 && len(stmt.paramOrder) == 2 && stmt.paramOrder[0] == 1 && stmt.paramOrder[1] == 2) {
+			return 0, false, true
+		}
+		paramsBuf := &s.fusedFlusher.dmlParams
+		paramsBuf[0] = firstParams
+		k := 1
+		off := reqLen
+		for k < pipeDMLMaxBatch && off+reqLen <= len(data) {
+			f := data[off : off+reqLen]
+			if f[0] != binOpExecInt64 || f[1] != flags ||
+				int(binary.BigEndian.Uint16(f[2:4])) != nParams ||
+				binary.BigEndian.Uint32(f[4:8]) != stmtID {
+				break
+			}
+			var opParams [2]int64
+			opParams[0] = int64(binary.BigEndian.Uint64(f[8:16]))
+			if nParams == 2 {
+				opParams[1] = int64(binary.BigEndian.Uint64(f[16:24]))
+			}
+			paramsBuf[k] = opParams
+			k++
+			off += reqLen
+		}
+		var derr error
+		var affSlice []int64
+		var singleAff int64
+		if k >= 2 {
+			be, ok := stmt.runtime.(BackendDirectPGv3ExecInt64Batch)
+			if !ok {
+				k = 1
+				off = reqLen
+			} else {
+				affSlice = s.fusedFlusher.dmlAffected[:k]
+				bh, berr := be.ExecDirectPGv3Int64Batch(s.operationContext(), paramsBuf[:k], nParams, affSlice)
+				if !bh && berr == nil {
+					return 0, false, true
+				}
+				derr = berr
+			}
+		}
+		if k == 1 {
+			de, ok := stmt.runtime.(BackendDirectPGv3ExecInt64)
+			if !ok {
+				return 0, false, true
+			}
+			var sh bool
+			singleAff, sh, derr = de.ExecDirectPGv3Int64(s.operationContext(), firstParams, nParams)
+			if !sh {
+				return 0, false, true
+			}
+		}
+		if derr != nil {
+			_ = s.writeBinaryError(binStatusError, derr.Error())
+			return off, true, true
+		}
+		if k >= 2 {
+			if pre := prebakedPipeBinDMLReplies(affSlice); pre != nil {
+				_, werr := rc.Write(pre)
+				return off, true, werr == nil
+			}
+			need := k * binReplyHdrLen
+			out := s.w.buf[:0]
+			if cap(out) < need {
+				out = make([]byte, need)
+			} else {
+				out = out[:need]
+			}
+			for i := range k {
+				base := i * binReplyHdrLen
+				out[base] = binStatusOK
+				binary.BigEndian.PutUint32(out[base+1:base+5], uint32(affSlice[i]))
+				binary.BigEndian.PutUint32(out[base+5:base+9], 0)
+			}
+			s.w.buf = out
+			_, werr := rc.Write(out)
+			s.w.buf = out[:0]
+			return off, true, werr == nil
+		}
+		if singleAff == 1 {
+			_, werr := rc.Write(pipeBinAffected1Replies[:binReplyHdrLen])
+			return off, true, werr == nil
+		}
+		if singleAff == 0 {
+			_, werr := rc.Write(pipeBinAffected0Replies[:binReplyHdrLen])
+			return off, true, werr == nil
+		}
+		var out [binReplyHdrLen]byte
+		out[0] = binStatusOK
+		binary.BigEndian.PutUint32(out[1:5], uint32(singleAff))
+		_, werr := rc.Write(out[:])
+		return off, true, werr == nil
+
+	case binOpExecTypedInsert:
+		insRows := &s.fusedFlusher.insRows
+		stmtID, nParams, off, valid := decodeBinaryTypedInsertFrame(data, &insRows[0])
+		if !valid || int(stmtID) >= len(s.binaryStmts) || s.binaryStmts[stmtID] == nil {
+			return 0, false, true
+		}
+		stmt := s.binaryStmts[stmtID]
+		if stmt.runtime == nil || stmt.runtime.ReturnsRows() || stmt.runtime.Kind() != sqlast.KindInsert {
+			return 0, false, true
+		}
+		ib, ok := stmt.runtime.(BackendDirectPGv3InsertBatch)
+		if !ok {
+			return 0, false, true
+		}
+		k := 1
+		for k < pipeDMLMaxBatch && off < len(data) {
+			sid, np, c, v := decodeBinaryTypedInsertFrame(data[off:], &insRows[k])
+			if !v || sid != stmtID || np != nParams {
+				break
+			}
+			k++
+			off += c
+		}
+		affSlice := s.fusedFlusher.dmlAffected[:k]
+		ih, derr := ib.ExecDirectPGv3InsertBatch(s.operationContext(), insRows[:k], nParams, affSlice)
+		if !ih && derr == nil {
+			return 0, false, true
+		}
+		if derr != nil {
+			for range k {
+				if err := s.writeBinaryError(binStatusError, derr.Error()); err != nil {
+					return off, true, false
+				}
+			}
+			return off, true, true
+		}
+		_, werr := rc.Write(pipeBinAffected1Replies[:k*binReplyHdrLen])
+		return off, true, werr == nil
+
+	default:
+		return 0, false, true
+	}
+}
+
 // BinaryClient speaks the VDB1 compact binary wire protocol over TCP or AF_UNIX
 // against any pgwire.Server listener. Warm ExecInt64 and ExecInt64Pipeline calls
 // allocate 0 B/op.

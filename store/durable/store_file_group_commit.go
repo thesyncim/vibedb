@@ -33,14 +33,24 @@ const groupCommitBurstWait = 450 * time.Microsecond
 // instead use a zero-sleep adaptive quiet-gap spin capped at 15µs so active
 // 16-connection waves coalesce fully while idle or sparse waves exit fast.
 const (
-	groupCommitBurstHoldFastSync = 25 * time.Microsecond
-	groupCommitBurstWaitFastSync = 15 * time.Microsecond
-	groupCommitQuietGapFastSync  = 3 * time.Microsecond
+	groupCommitBurstHoldFastSync     = 25 * time.Microsecond
+	groupCommitBurstWaitFastSync     = 15 * time.Microsecond
+	groupCommitQuietGapFastSync      = 3 * time.Microsecond
+	groupCommitBatchHoldFastSync     = 75 * time.Microsecond
+	groupCommitBatchWaitFastSync     = 55 * time.Microsecond
+	groupCommitBatchQuietGapFastSync = 18 * time.Microsecond
 )
 
 func groupCommitBurstHoldForSync() time.Duration {
+	return groupCommitBurstHoldForSyncMode(false)
+}
+
+func groupCommitBurstHoldForSyncMode(batchWave bool) time.Duration {
 	if pageio.EffectiveWALSyncMethod() == pageio.WALSyncFsyncWritethrough {
 		return groupCommitBurstHold
+	}
+	if batchWave {
+		return groupCommitBatchHoldFastSync
 	}
 	return groupCommitBurstHoldFastSync
 }
@@ -148,6 +158,13 @@ func (c *primaryMutationCombiner) lookupOrInsertGroupCommitPresence(
 // in 20µs slices up to 450µs; on fsync/fdatasync (~20-30µs barriers) it never
 // sleeps and exits early once arrivals pause for groupCommitQuietGapFastSync.
 func awaitCombinerWave(queueLen *atomic.Int32, target int, closed *atomic.Bool) {
+	awaitCombinerWaveMode(queueLen, target, closed, false)
+}
+
+// awaitCombinerWaveMode tunes the fsync quiet-gap adaptive wait for pipelined
+// batch waves (batchWave=true: 9us quiet gap / 40us cap to coalesce up to 256
+// ops across concurrent pipe=16 clients) versus single-op waves (3us / 15us).
+func awaitCombinerWaveMode(queueLen *atomic.Int32, target int, closed *atomic.Bool, batchWave bool) {
 	if target <= 0 {
 		return
 	}
@@ -177,8 +194,15 @@ func awaitCombinerWave(queueLen *atomic.Int32, target int, closed *atomic.Bool) 
 			}
 		}
 	}
+	maxWait := groupCommitBurstWaitFastSync
+	quietGap := groupCommitQuietGapFastSync
+	if batchWave {
+		maxWait = groupCommitBatchWaitFastSync
+		quietGap = groupCommitBatchQuietGapFastSync
+	}
+	multiCore := runtime.GOMAXPROCS(0) > 1
 	now := time.Now()
-	deadline := now.Add(groupCommitBurstWaitFastSync)
+	deadline := now.Add(maxWait)
 	lastGrow := now
 	lastLen := queueLen.Load()
 	for {
@@ -196,10 +220,12 @@ func awaitCombinerWave(queueLen *atomic.Int32, target int, closed *atomic.Bool) 
 		if cur > lastLen {
 			lastLen = cur
 			lastGrow = now
-		} else if now.Sub(lastGrow) >= groupCommitQuietGapFastSync {
+		} else if now.Sub(lastGrow) >= quietGap {
 			return
 		}
-		runtime.Gosched()
+		if !multiCore {
+			runtime.Gosched()
+		}
 	}
 }
 

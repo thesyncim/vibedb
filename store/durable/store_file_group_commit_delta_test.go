@@ -315,6 +315,109 @@ func TestUpdateJSONIntFieldDirectLargeUnindexedFold(t *testing.T) {
 	}
 }
 
+func TestFieldDeltaBatchBatonHandoff16cPipe16(t *testing.T) {
+	setTestWALSyncFsync(t)
+	path := filepath.Join(t.TempDir(), "fd_baton_16c.db")
+	tbl, f := openTestSyncTable(t, path, true)
+	defer func() {
+		_ = tbl.Close()
+		_ = f.Close()
+	}()
+
+	const (
+		conns   = 16
+		batches = 10
+		pipe    = 16
+		numRows = conns * pipe
+	)
+	var kbuf [8]byte
+	for start := 1; start <= numRows; start += 32 {
+		end := min(start+31, numRows)
+		if err := tbl.Update(func(b *WriteBatch) error {
+			for i := start; i <= end; i++ {
+				binary.BigEndian.PutUint64(kbuf[:], uint64(i))
+				doc := fmt.Sprintf(`{"body":"r%d","grp":%d,"id":%d,"val":0}`, i, (i%8)+1, i)
+				if err := b.Put(kbuf[:], []byte(doc)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fieldKey := []byte(`"val":`)
+	var wg sync.WaitGroup
+	errs := make(chan error, conns)
+	start := make(chan struct{})
+	for c := range conns {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			keys := make([][8]byte, pipe)
+			ops := make([]FieldDeltaBatchOp, pipe)
+			for i := range pipe {
+				id := uint64(worker*pipe + i + 1)
+				binary.BigEndian.PutUint64(keys[i][:], id)
+				ops[i] = FieldDeltaBatchOp{
+					Key:      keys[i][:],
+					FieldKey: fieldKey,
+					Op:       FieldDeltaAddInt64,
+					Operand:  1,
+				}
+			}
+			<-start
+			for range batches {
+				if err := tbl.UpdateJSONIntFieldDirectBatch(ops); err != nil {
+					errs <- err
+					return
+				}
+				for i := range ops {
+					if !ops[i].Handled || !ops[i].Updated || ops[i].Err != nil {
+						errs <- fmt.Errorf("worker %d op %d: handled=%v updated=%v err=%v",
+							worker, i, ops[i].Handled, ops[i].Updated, ops[i].Err)
+						return
+					}
+				}
+			}
+		}(c)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	var raw []byte
+	for i := 1; i <= numRows; i++ {
+		binary.BigEndian.PutUint64(kbuf[:], uint64(i))
+		var found bool
+		var err error
+		raw, found, err = tbl.AppendRaw(raw[:0], kbuf[:])
+		if err != nil || !found {
+			t.Fatalf("row %d: found=%v err=%v", i, found, err)
+		}
+		var doc struct {
+			Val int64 `json:"val"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("row %d json: %v", i, err)
+		}
+		if doc.Val != batches {
+			t.Fatalf("row %d val = %d, want %d", i, doc.Val, batches)
+		}
+	}
+
+	// Verify groupCommitBurstHoldForSyncMode distinguishes batch vs single waves.
+	if got, want := groupCommitBurstHoldForSyncMode(true), groupCommitBatchHoldFastSync; got != want {
+		t.Fatalf("batch hold = %v, want %v", got, want)
+	}
+	if got, want := groupCommitBurstHoldForSyncMode(false), groupCommitBurstHoldFastSync; got != want {
+		t.Fatalf("single hold = %v, want %v", got, want)
+	}
+}
+
 func BenchmarkFieldDeltaGroupCommit(b *testing.B) {
 	setTestWALSyncFsync(b)
 	for _, clients := range []int{1, 16, 64, 256} {
