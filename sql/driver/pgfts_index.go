@@ -55,6 +55,7 @@ type pgftsIndexEntry struct {
 	colPtr          vibejson.CompiledPointer
 	idx             *tin.Index
 	bp128           *pgfts.BP128Index
+	bp128BMW        *pgfts.BP128BMWIndex
 	bp128Delta      *pgfts.BP128DeltaOverlay
 	bp128DeltaKeys  map[string]uint64 // keys appended via bp128Delta (bounded)
 	bp128DocIDs     []uint32          // bp128DocID -> entry docID (empty when dense: docID == bpID+1)
@@ -498,7 +499,7 @@ func (d *database) pgftsRegistryLocked() (*pgftsRegistry, error) {
 					if bp, uBPErr := pgfts.UnmarshalBP128Index(rawBP); uBPErr == nil && bp.NumDocs() == int(nextID) {
 						// BP128 serves all exact queries without loading the duplicate tin.Index
 						// or keyToDocID map; mutations and non-BP128 fallbacks reload lazily.
-						entry.bp128 = bp
+						entry.setBP128Locked(bp)
 						entry.nextDocID = nextID
 						entry.docIDToKey = idToKey
 						entry.docIDBaseSorted = sortedDocIDKeyPrefix(idToKey)
@@ -523,7 +524,7 @@ func (d *database) pgftsRegistryLocked() (*pgftsRegistry, error) {
 						if rawBP, bpErr := os.ReadFile(entry.vbp1Path); bpErr == nil {
 							if bp, uBPErr := pgfts.UnmarshalBP128Index(rawBP); uBPErr == nil &&
 								bp.NumDocs() == int(nextID) && isDenseDocIDMap(idToKey, nextID) {
-								entry.bp128 = bp
+								entry.setBP128Locked(bp)
 								entry.releaseRedundantTINLocked()
 							}
 						}
@@ -594,13 +595,22 @@ func (e *pgftsIndexEntry) ensureBP128DeltaLocked() *pgfts.BP128DeltaOverlay {
 	return e.bp128Delta
 }
 
+func (e *pgftsIndexEntry) setBP128Locked(bp *pgfts.BP128Index) {
+	e.bp128 = bp
+	if bp != nil && bp.NumDocs() > 0 && bp.NumTerms() > 0 {
+		e.bp128BMW = pgfts.BuildBP128BMW(bp)
+	} else {
+		e.bp128BMW = nil
+	}
+}
+
 func (e *pgftsIndexEntry) mergeBP128DeltaLocked() {
 	if e.bp128Delta == nil || e.bp128Delta.IsEmpty() {
 		return
 	}
 	hadDead := e.bp128HasDead || e.bp128Delta.HasDead()
 	merged := pgfts.MergeBP128Delta(e.bp128, e.bp128Delta)
-	e.bp128 = merged
+	e.setBP128Locked(merged)
 	e.bp128DocIDs = nil
 	clear(e.bp128Dead)
 	e.bp128Dead = e.bp128Dead[:0]
@@ -829,7 +839,7 @@ func (e *pgftsIndexEntry) bp128IsDeadLocked(bpID uint32) bool {
 
 func (e *pgftsIndexEntry) rebuildBP128Locked(t *table) error {
 	if t == nil || t.collection == nil {
-		e.bp128 = pgfts.NewBP128Builder(pgfts.ConfigSimple).Build()
+		e.setBP128Locked(pgfts.NewBP128Builder(pgfts.ConfigSimple).Build())
 		e.bp128DocIDs = nil
 		e.bp128Dead = e.bp128Dead[:0]
 		e.bp128HasDead = false
@@ -877,7 +887,7 @@ func (e *pgftsIndexEntry) rebuildBP128Locked(t *table) error {
 	if err != nil {
 		return err
 	}
-	e.bp128 = builder.Build()
+	e.setBP128Locked(builder.Build())
 	if dense && uint64(len(docIDs)) == e.nextDocID {
 		e.bp128DocIDs = nil
 	} else {
@@ -924,7 +934,7 @@ func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error
 	e.docIDBaseSorted = 0
 	builder := pgfts.NewBP128Builder(pgfts.ConfigSimple)
 	if t == nil || t.collection == nil {
-		e.bp128 = builder.Build()
+		e.setBP128Locked(builder.Build())
 		e.releaseRedundantTINLocked()
 		return nil
 	}
@@ -970,7 +980,7 @@ func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error
 	if sorted && e.nextDocID > 0 {
 		e.docIDBaseSorted = int(e.nextDocID)
 	}
-	e.bp128 = builder.Build()
+	e.setBP128Locked(builder.Build())
 	e.releaseRedundantTINLocked()
 	return nil
 }
@@ -1278,7 +1288,7 @@ func (d *database) pgftsOnTruncateTableLocked(tableName string, t *table) {
 		e.docIDToKey = make([]string, 1)
 		e.keyToDocID = make(map[string]uint64)
 		e.idx = tin.NewIndexWithAnalyzer(tin.AnalyzerDefault)
-		e.bp128 = pgfts.NewBP128Builder(pgfts.ConfigSimple).Build()
+		e.setBP128Locked(pgfts.NewBP128Builder(pgfts.ConfigSimple).Build())
 		e.bp128DocIDs = nil
 		clear(e.bp128Dead)
 		e.bp128Dead = e.bp128Dead[:0]
@@ -1377,9 +1387,10 @@ type pgftsQueryPlan struct {
 }
 
 type pgftsBP128Worker struct {
-	bpScratch pgfts.BP128Scratch
-	hits      []pgfts.BM25Hit
-	query     pgfts.TSQuery
+	bpScratch  pgfts.BP128Scratch
+	bmwScratch pgfts.BP128BMWScratch
+	hits       []pgfts.BM25Hit
+	query      pgfts.TSQuery
 }
 
 var pgftsBP128Pool = sync.Pool{
@@ -1788,6 +1799,43 @@ func parseTSQueryExprPlan(tableName, colPath string, qExpr *sqlast.ScalarExpr) *
 	return p
 }
 
+// searchTopKBM25Locked evaluates exact Okapi BM25 top-K scoring over q using
+// Block-Max WAND (BP128BMWIndex, 0.008 B/posting bounds) whenever the base
+// BP128Index has no live delta overlay or pending base tombstones, and merges
+// live BP128DeltaOverlay inserts/updates/deletes cleanly with exact live BM25
+// stats without ever reviving tin.Index.
+//
+// Caller must hold e.mu.RLock() (or e.mu.Lock()).
+// Warm calls reusing dst and w execute with 0 B/op, 0 allocs/op.
+func (e *pgftsIndexEntry) searchTopKBM25Locked(
+	q *pgfts.TSQuery,
+	k int,
+	dst []pgfts.BM25Hit,
+	w *pgftsBP128Worker,
+) (hits []pgfts.BM25Hit, handled bool, usedBMW bool, err error) {
+	bp := e.bp128
+	if bp == nil || e.bp128Stale || k <= 0 {
+		return dst[:0], false, false, nil
+	}
+	delta := e.bp128Delta
+	hasDelta := delta != nil && !delta.IsEmpty()
+	if !hasDelta && len(e.bp128Dead) == 0 && e.bp128BMW != nil {
+		hits, handled, err = e.bp128BMW.SearchTSQueryBMWInto(q, k, dst, &w.bmwScratch)
+		if err != nil {
+			return dst[:0], false, false, err
+		}
+		if handled {
+			return hits, true, true, nil
+		}
+	}
+	if hasDelta {
+		hits, handled, err = pgfts.SearchBM25ExactWithDeltaInto(bp, delta, q, k, dst, &w.bpScratch)
+		return hits, handled, false, err
+	}
+	hits, handled, err = bp.SearchBM25ExactInto(q, k, dst, &w.bpScratch)
+	return hits, handled, false, err
+}
+
 func (c *conn) pgftsQuerySource(
 	ctx context.Context,
 	plan *pgftsQueryPlan,
@@ -1844,11 +1892,7 @@ func (c *conn) pgftsQuerySource(
 		var hits []pgfts.BM25Hit
 		var handled bool
 		var bpErr error
-		if hasDelta {
-			hits, handled, bpErr = pgfts.SearchBM25ExactWithDeltaInto(bp, delta, q, bp.NumDocs()+delta.DeltaDocs(), w.hits[:0], &w.bpScratch)
-		} else {
-			hits, handled, bpErr = bp.SearchBM25ExactInto(q, bp.NumDocs(), w.hits[:0], &w.bpScratch)
-		}
+		hits, handled, _, bpErr = entry.searchTopKBM25Locked(q, bp.NumDocs()+delta.DeltaDocs(), w.hits[:0], w)
 		w.hits = hits
 		if bpErr == nil && handled {
 			bpUsed = true
