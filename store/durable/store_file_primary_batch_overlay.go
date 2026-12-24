@@ -63,8 +63,8 @@ func (c *Table) primaryBatchShouldSkipInsertOverlay(
 		}
 		_, baseFound := stripe.FindKey(key)
 		lease.Release()
-		_, disposition, _ := overlay.lookup(
-			resident.Bucket, resident.Hash, key, state.root.Generation,
+		_, disposition, _ := overlay.lookupPending(
+			resident.Bucket, resident.Hash, key,
 		)
 		isNewInsert := disposition == primaryUnifiedOverlayMissing && !baseFound
 		if isNewInsert {
@@ -235,9 +235,8 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 					storeio.ErrSegmentedTabletRouterCorrupt
 			}
 			rank, baseFound := stripe.FindKey(mutation.key)
-			current, disposition, overlaySlot := overlay.lookup(
+			current, disposition, overlaySlot := overlay.lookupPending(
 				leaf.resident.Bucket, mutation.resident.Hash, mutation.key,
-				state.root.Generation,
 			)
 			if mutation.remove {
 				if disposition == primaryUnifiedOverlayDeleted ||
@@ -679,9 +678,8 @@ func (c *Table) stagePrimaryBatchUnifiedOverlayLocked(
 					return stagedPrimaryBatch{}, false, nil
 				}
 			}
-			current, disposition, overlaySlot := overlay.lookup(
+			current, disposition, overlaySlot := overlay.lookupPending(
 				leaf.resident.Bucket, hash, mutation.key,
-				state.root.Generation,
 			)
 			oldLen := 0
 			switch disposition {

@@ -836,16 +836,15 @@ func (c *Table) tryConcurrentPrimaryPut(
 	}
 	defer stripe.mu.Unlock()
 
-	// Reload logical generation after acquiring stripe.mu so overlay lookup
-	// observes any prior writer that just published on this bucket; state/router
+	// Reload logical generation after acquiring stripe.mu; state/router
 	// remain pinned by c.writer.RLock().
 	logicalView, logicalOK = c.writerLogicalView()
 	if !logicalOK || logicalView.state == nil {
 		leafLease.Release()
 		return false, false, ErrClosed
 	}
-	current, disposition, overlaySlot, previousWide := c.primaryUnifiedOverlay.lookupWithWide(
-		route.Bucket, route.Hash, key, logicalView.generation,
+	current, disposition, overlaySlot, previousWide := c.primaryUnifiedOverlay.lookupPendingWithWide(
+		route.Bucket, route.Hash, key,
 	)
 	pendingInfo := c.primaryUnifiedOverlay.pendingBucketInfo(route.Bucket)
 	pendingRaw, pendingRows := pendingInfo.rawBytes, pendingInfo.rows
@@ -1145,8 +1144,8 @@ func (c *Table) tryConcurrentPrimaryDelete(
 		leafLease.Release()
 		return false, false, ErrClosed
 	}
-	current, disposition, overlaySlot, previousWide := c.primaryUnifiedOverlay.lookupWithWide(
-		route.Bucket, route.Hash, key, logicalView.generation,
+	current, disposition, overlaySlot, previousWide := c.primaryUnifiedOverlay.lookupPendingWithWide(
+		route.Bucket, route.Hash, key,
 	)
 	pendingInfo := c.primaryUnifiedOverlay.pendingBucketInfo(route.Bucket)
 	stableSlot := baseSlot

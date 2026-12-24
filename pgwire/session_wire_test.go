@@ -453,11 +453,16 @@ func TestSOTAWirePGv3PipelinedLiveTCPAndSingleWrite(t *testing.T) {
 	st := openRealDriverWireState(t, n)
 	pExec := &driverPipelineExec{st: st}
 	var srvRespWrites atomic.Int64
+	frameSeen := make(chan struct{}, 4)
 	addr, closeSrv := startSOTATestServer(t, SOTAWireConfig{
 		PipelineExec: pExec,
 		OnFrame: func(mode SOTAWireMode, _, _ int) {
 			if mode == SOTAWireModePGv3 {
 				srvRespWrites.Add(1)
+				select {
+				case frameSeen <- struct{}{}:
+				default:
+				}
 			}
 		},
 	})
@@ -493,6 +498,13 @@ func TestSOTAWirePGv3PipelinedLiveTCPAndSingleWrite(t *testing.T) {
 
 	if _, rows, errs, err := readPGv3UntilReady(conn, scratch[:]); err != nil || rows != n || errs != 0 {
 		t.Fatalf("pipelined read got rows=%d errs=%d err=%v (want rows=%d errs=0)", rows, errs, err, n)
+	}
+	// OnFrame runs right after WritePipelineBatch returns on the server goroutine;
+	// wait for the signal so reading srvRespWrites does not race the server write.
+	select {
+	case <-frameSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server OnFrame callback")
 	}
 	if pExec.begins.Load() != 1 || pExec.ends.Load() != 1 || srvRespWrites.Load() != 1 {
 		t.Fatalf("expected 1 Begin/End/Write for pipelined batch, got %d/%d/%d",

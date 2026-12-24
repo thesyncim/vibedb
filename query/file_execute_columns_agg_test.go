@@ -2,6 +2,7 @@ package query
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -110,7 +111,10 @@ func TestColumnFastAggsParityAndZeroAllocs(t *testing.T) {
 				t.Fatalf("expected tiny BufferedBytes after retiring runFileIntegerSum, got %d", got.Stats.BufferedBytes)
 			}
 			if tc.zeroAlloc {
+				prev := runtime.GOMAXPROCS(1)
+				run()
 				allocs := testing.AllocsPerRun(50, run)
+				runtime.GOMAXPROCS(prev)
 				if allocs != 0 {
 					t.Fatalf("%s expected 0 warm allocs, got %.2f", tc.name, allocs)
 				}

@@ -146,8 +146,8 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 	if baseFound && !slotOK {
 		return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	current, disposition, overlaySlot, previousWide := overlay.lookupWithWide(
-		route.Bucket, route.Hash, key, state.root.Generation,
+	current, disposition, overlaySlot, previousWide := overlay.lookupPendingWithWide(
+		route.Bucket, route.Hash, key,
 	)
 	bInfo := overlay.pendingBucketInfo(route.Bucket)
 	found := baseFound
@@ -359,8 +359,8 @@ func (c *Table) tryPrimaryUnifiedOverlayDelete(
 	if baseFound && !slotOK {
 		return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	current, disposition, overlaySlot, previousWide := overlay.lookupWithWide(
-		route.Bucket, route.Hash, key, state.root.Generation,
+	current, disposition, overlaySlot, previousWide := overlay.lookupPendingWithWide(
+		route.Bucket, route.Hash, key,
 	)
 	bInfo := overlay.pendingBucketInfo(route.Bucket)
 	stableSlot := baseSlot

@@ -364,8 +364,8 @@ func (c *Table) primaryKeyPresentLocked(key []byte) (bool, error) {
 		}
 		_, found := leaf.FindKey(key)
 		if c.primaryUnifiedOverlay != nil {
-			_, disposition, _ := c.primaryUnifiedOverlay.lookup(
-				route.Bucket, route.Hash, key, state.root.Generation,
+			_, disposition, _ := c.primaryUnifiedOverlay.lookupPending(
+				route.Bucket, route.Hash, key,
 			)
 			switch disposition {
 			case primaryUnifiedOverlayValue:

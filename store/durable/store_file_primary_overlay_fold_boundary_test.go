@@ -122,3 +122,55 @@ func TestPrimaryOverlayLookupHidesRecordsAcrossMultipleFolds(t *testing.T) {
 		t.Fatalf("gen=168 lookup = (%q, %d), want (v79, value)", got, disp)
 	}
 }
+
+func TestPrimaryOverlayLookupPendingHidesFoldedRecords(t *testing.T) {
+	overlay := newTestPrimaryUnifiedOverlay(1<<20, primaryUnifiedOverlayBuckets)
+	publish := func(bucket storeio.BucketID, hash, gen uint64, key, value string, slot uint8) {
+		t.Helper()
+		prepared, err := overlay.prepare(
+			bucket, hash, gen, []byte(key), []byte(value),
+			len(value), 1, primaryUnifiedOverlayPut, slot,
+		)
+		if err != nil {
+			t.Fatalf("prepare gen=%d: %v", gen, err)
+		}
+		overlay.publish(prepared)
+	}
+
+	publish(1, 245, 130, "a", "va", 245)
+	if got, disp, slot := overlay.lookupPending(1, 245, []byte("a")); disp != primaryUnifiedOverlayValue || string(got) != "va" || slot != 245 {
+		t.Fatalf("before fold: lookupPending = (%q, %d, %d), want (va, value, 245)", got, disp, slot)
+	}
+
+	// Non-recycling global fold at gen=130 clears the bucket directory while
+	// retaining gen=130 in o.heads for historical readers at gen=130.
+	overlay.markFolded(130, false)
+	if got, disp, slot := overlay.lookupPending(1, 245, []byte("a")); disp != primaryUnifiedOverlayMissing {
+		t.Fatalf("after markFolded(130, false): lookupPending resurrected folded record (%q, %d, %d)", got, disp, slot)
+	}
+	if got, disp, slot := overlay.lookup(1, 245, []byte("a"), 130); disp != primaryUnifiedOverlayValue || string(got) != "va" || slot != 245 {
+		t.Fatalf("historical reader at gen=130: lookup = (%q, %d, %d), want (va, value, 245)", got, disp, slot)
+	}
+	// A subsequent wide-leaf allocation sees an empty bucket directory and may
+	// legitimately reuse slot 245 for another key; writers see only pending records.
+	if newSlot, ok := overlay.chooseLargeUnindexedSlotWithAdditional(1, 245, [4]uint64{}); !ok || newSlot != 245 {
+		t.Fatalf("chooseLargeUnindexedSlotWithAdditional after fold = (%d, %v), want (245, true)", newSlot, ok)
+	}
+
+	// Per-bucket fold hides folded records for bucket 1 while preserving pending
+	// records in bucket 2.
+	publish(1, 10, 131, "b1", "v1", 10)
+	publish(2, 11, 131, "b2", "v2", 11)
+	overlay.markBucketFolded(1, 131)
+	if _, disp, _ := overlay.lookupPending(1, 10, []byte("b1")); disp != primaryUnifiedOverlayMissing {
+		t.Fatalf("after markBucketFolded(1, 131): bucket 1 still visible disp=%d", disp)
+	}
+	if got, disp, slot := overlay.lookupPending(2, 11, []byte("b2")); disp != primaryUnifiedOverlayValue || string(got) != "v2" || slot != 11 {
+		t.Fatalf("after markBucketFolded(1, 131): bucket 2 lookupPending = (%q, %d, %d), want (v2, value, 11)", got, disp, slot)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		_, _, _ = overlay.lookupPending(2, 11, []byte("b2"))
+	}); allocs != 0 {
+		t.Fatalf("lookupPending allocs/run = %.2f, want 0", allocs)
+	}
+}
