@@ -333,6 +333,7 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 			}
 		}
 	}
+	c.maybePreGrowAdaptiveJournalLocked()
 	return ws.stats, nil
 }
 

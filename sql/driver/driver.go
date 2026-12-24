@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1236,6 +1237,11 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 }
 
 func (c *conn) ExecContext(ctx context.Context, src string, args []sqldriver.NamedValue) (sqldriver.Result, error) {
+	if len(args) == 0 && c.tx == nil && c.memory == nil {
+		if res, ok, err := c.tryExecSimpleInsertLiteral(ctx, src); ok {
+			return res, err
+		}
+	}
 	s, err := c.PrepareContext(ctx, src)
 	if err != nil {
 		return nil, err
@@ -1243,6 +1249,148 @@ func (c *conn) ExecContext(ctx context.Context, src string, args []sqldriver.Nam
 	prepared := s.(*stmt)
 	defer prepared.Close()
 	return prepared.ExecContext(ctx, args)
+}
+
+func (c *conn) tryExecSimpleInsertLiteral(ctx context.Context, src string) (sqldriver.Result, bool, error) {
+	var spec simpleInsertSpec
+	if !parseSimpleInsertLiteral(src, &spec) {
+		return nil, false, nil
+	}
+	if err := c.usable(ctx); err != nil {
+		return nil, true, err
+	}
+	if c.open {
+		return nil, false, nil
+	}
+	if err := c.requireDirectWriteAllowed(); err != nil {
+		return nil, false, nil
+	}
+	d := c.db
+	if d == nil {
+		return nil, false, nil
+	}
+	if err := lockContext(ctx, &d.mu); err != nil {
+		return nil, true, err
+	}
+	defer d.mu.Unlock()
+	if d.closed || d.rbac.Load() != nil {
+		return nil, false, nil
+	}
+	if err := d.settleCatalogLocked(); err != nil {
+		return nil, true, err
+	}
+	t := d.tables[spec.table]
+	if t == nil || t.collection == nil || t.meta == nil || t.meta.Schema == nil ||
+		t.isColumnar() || t.meta.isMaterializedView() ||
+		len(t.meta.PrimaryKeys) != 0 ||
+		len(t.meta.Indexes) != 0 ||
+		len(t.meta.Triggers) != 0 ||
+		len(t.meta.Checks) != 0 ||
+		len(t.meta.ForeignKeys) != 0 ||
+		d.stageHasDerivedIndexesLocked(spec.table) {
+		return nil, false, nil
+	}
+	fields := t.meta.Schema.Fields
+	if spec.nCols != len(fields) || spec.nCols > simpleInsertMaxCols {
+		return nil, false, nil
+	}
+	// Map spec column order onto schema field order with zero allocations.
+	var fieldToSpec [simpleInsertMaxCols]int
+	for i := range spec.nCols {
+		fieldToSpec[i] = -1
+	}
+	for fi := range fields {
+		f := &fields[fi]
+		if f.GeneratedExpr != "" || f.DefaultSQL != "" || f.Identity != "" {
+			return nil, false, nil
+		}
+		if len(f.Path) < 2 || f.Path[0] != '/' {
+			return nil, false, nil
+		}
+		colName := f.Path[1:]
+		if strings.IndexByte(colName, '/') >= 0 || strings.IndexByte(colName, '"') >= 0 {
+			return nil, false, nil
+		}
+		matched := -1
+		for si := range spec.nCols {
+			if spec.cols[si] == colName {
+				matched = si
+				break
+			}
+		}
+		if matched < 0 || fieldToSpec[matched] >= 0 {
+			return nil, false, nil
+		}
+		fieldToSpec[matched] = fi
+		lit := &spec.values[matched]
+		switch lit.kind {
+		case simpleInsertLitInt:
+			if f.SQLType != "" && !strings.EqualFold(f.SQLType, "int") &&
+				!strings.EqualFold(f.SQLType, "integer") &&
+				!strings.EqualFold(f.SQLType, "bigint") &&
+				!strings.EqualFold(f.SQLType, "smallint") {
+				return nil, false, nil
+			}
+		case simpleInsertLitText:
+			if f.SQLType != "" && !strings.EqualFold(f.SQLType, "text") &&
+				!strings.EqualFold(f.SQLType, "varchar") {
+				return nil, false, nil
+			}
+			// Bail out if JSON escaping is required or text is invalid UTF-8.
+			for k := 0; k < len(lit.text); k++ {
+				b := lit.text[k]
+				if b < 0x20 || b == '"' || b == '\\' || b >= 0x80 {
+					return nil, false, nil
+				}
+			}
+		default:
+			return nil, false, nil
+		}
+	}
+	// Encode canonical JSON object directly into reusable connection buffer.
+	buf := c.flatInsertBuf[:0]
+	buf = append(buf, '{')
+	for si := range spec.nCols {
+		if si > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, '"')
+		buf = append(buf, spec.cols[si]...)
+		buf = append(buf, '"', ':')
+		lit := &spec.values[si]
+		if lit.kind == simpleInsertLitInt {
+			buf = strconv.AppendInt(buf, lit.i64, 10)
+		} else {
+			buf = append(buf, '"')
+			buf = append(buf, lit.text...)
+			buf = append(buf, '"')
+		}
+	}
+	buf = append(buf, '}')
+	c.flatInsertBuf = buf
+	limits, err := tableMutationLimits(t)
+	if err != nil {
+		return nil, true, err
+	}
+	if len(buf) > limits.MaxDocumentBytes {
+		return nil, true, durable.ErrDocumentTooLarge
+	}
+	key, _, err := appendDocumentKey(c.insertKeyRaw[:0], buf, t.meta.PrimaryKey, t.primary, limits.MaxKeyBytes)
+	if err != nil {
+		return nil, false, nil
+	}
+	c.insertKeyRaw = key
+	found, err := t.collection.ContainsKey(key)
+	if err != nil {
+		return nil, true, err
+	}
+	if found {
+		return nil, true, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
+	}
+	if _, err := t.collection.Put(key, buf); err != nil {
+		return nil, true, mapDurableUniqueConstraintError(err)
+	}
+	return affectedResult(1), true, nil
 }
 
 func (c *conn) Begin() (sqldriver.Tx, error) {
