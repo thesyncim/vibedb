@@ -1,0 +1,476 @@
+package durable
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func openSyncGroupCommitTable(t testing.TB, opts Options) (*Table, string) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "group-commit.vibe")
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl, err := Create(file, opts)
+	if err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = tbl.Close()
+		_ = file.Close()
+	})
+	return tbl, path
+}
+
+func TestDurableGroupCommitConcurrencyAndCrashRecovery(t *testing.T) {
+	for _, workers := range []int{16, 32, 64} {
+		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
+			opts := syncPrimaryJournalTestOptions()
+			tbl, path := openSyncGroupCommitTable(t, opts)
+
+			const opsPerWorker = 16
+			const hotKeys = 4
+			// Pre-seed one set of keys that workers will delete so Delete
+			// exercises real tombstones alongside inserts and overwrites.
+			for w := 0; w < workers; w++ {
+				key := fmt.Appendf(nil, "del-%03d", w)
+				val := fmt.Appendf(nil, `{"seed":%d}`, w)
+				created, err := tbl.Put(key, val)
+				if err != nil || !created {
+					t.Fatalf("seed put %q: created=%v err=%v", key, created, err)
+				}
+			}
+
+			// Record the final surviving state for each worker-owned key and
+			// the set of valid payloads ever written to hot shared keys.
+			expected := make(map[string]string, workers*2)
+			var expectedMu sync.Mutex
+			hotValues := make([]map[string]bool, hotKeys)
+			for i := range hotValues {
+				hotValues[i] = make(map[string]bool)
+			}
+			var hotMu sync.Mutex
+
+			before := tbl.Stats()
+			var start, done sync.WaitGroup
+			start.Add(1)
+			done.Add(workers)
+			var totalOps atomic.Uint64
+			var invalidErrs atomic.Uint64
+
+			for w := 0; w < workers; w++ {
+				go func(id int) {
+					defer done.Done()
+					start.Wait()
+					for step := 0; step < opsPerWorker; step++ {
+						switch step % 4 {
+						case 0:
+							// Unique per-worker insert/overwrite.
+							key := fmt.Appendf(nil, "own-%03d-%02d", id, step)
+							val := fmt.Appendf(nil, `{"s":%d,"w":%d}`, step, id)
+							created, err := tbl.Put(key, val)
+							if err != nil {
+								t.Errorf("worker %d put %q: %v", id, key, err)
+								return
+							}
+							if !created {
+								t.Errorf("worker %d put %q created=false, want true", id, key)
+							}
+							expectedMu.Lock()
+							expected[string(key)] = string(val)
+							expectedMu.Unlock()
+							totalOps.Add(1)
+
+						case 1:
+							// Hot shared-key overwrite.
+							hk := (id + step) % hotKeys
+							key := fmt.Appendf(nil, "hot-%02d", hk)
+							val := fmt.Appendf(nil, `{"s":%d,"w":%d}`, step, id)
+							if _, err := tbl.Put(key, val); err != nil {
+								t.Errorf("worker %d hot put %q: %v", id, key, err)
+								return
+							}
+							hotMu.Lock()
+							hotValues[hk][string(val)] = true
+							hotMu.Unlock()
+							totalOps.Add(1)
+
+						case 2:
+							// Delete seeded key once; repeat delete reports false.
+							key := fmt.Appendf(nil, "del-%03d", id)
+							wantDeleted := step == 2
+							deleted, err := tbl.Delete(key)
+							if err != nil {
+								t.Errorf("worker %d delete %q: %v", id, key, err)
+								return
+							}
+							if deleted != wantDeleted {
+								t.Errorf("worker %d step %d delete %q deleted=%v, want %v", id, step, key, deleted, wantDeleted)
+							}
+							totalOps.Add(1)
+
+						case 3:
+							// Inject malformed JSON from a subset of workers to
+							// verify per-writer error isolation inside a batch.
+							if id%8 == 0 && step == 3 {
+								key := fmt.Appendf(nil, "bad-%03d", id)
+								_, err := tbl.Put(key, []byte(`{invalid-json`))
+								if err == nil {
+									t.Errorf("worker %d invalid put unexpectedly succeeded", id)
+									return
+								}
+								invalidErrs.Add(1)
+								totalOps.Add(1)
+							} else {
+								key := fmt.Appendf(nil, "own-%03d-00", id)
+								val := fmt.Appendf(nil, `{"s":%d,"upd":true,"w":%d}`, step, id)
+								created, err := tbl.Put(key, val)
+								if err != nil {
+									t.Errorf("worker %d overwrite %q: %v", id, key, err)
+									return
+								}
+								if created {
+									t.Errorf("worker %d overwrite %q created=true, want false", id, key)
+								}
+								expectedMu.Lock()
+								expected[string(key)] = string(val)
+								expectedMu.Unlock()
+								totalOps.Add(1)
+							}
+						}
+					}
+				}(w)
+			}
+
+			start.Done()
+			done.Wait()
+
+			after := tbl.Stats()
+			ops := totalOps.Load()
+			validOps := ops - invalidErrs.Load()
+			syncs := after.JournalStrictSyncs - before.JournalStrictSyncs
+			if syncs >= validOps {
+				t.Fatalf("expected group commit coalescing: syncs=%d validOps=%d", syncs, validOps)
+			}
+			wantInvalid := uint64(workers / 8)
+			if got := invalidErrs.Load(); got != wantInvalid {
+				t.Fatalf("invalid JSON errors=%d, want %d", got, wantInvalid)
+			}
+			t.Logf("workers=%d ops=%d validOps=%d syncs=%d fsyncs/tx=%.4f writes/fsync=%.2f",
+				workers, ops, validOps, syncs, float64(syncs)/float64(validOps), float64(validOps)/float64(max(1, syncs)))
+
+			// Verify live state before close, then close and reopen to verify
+			// full crash-recovery parity from the durable WAL / root.
+			verifyState := func(label string, cur *Table) {
+				t.Helper()
+				for k, want := range expected {
+					got, found, err := cur.AppendRaw(nil, []byte(k))
+					if err != nil {
+						t.Fatalf("%s read %q: %v", label, k, err)
+					}
+					if !found || string(got) != want {
+						t.Fatalf("%s key %q = %q (found=%v), want %q", label, k, got, found, want)
+					}
+				}
+				for w := 0; w < workers; w++ {
+					key := fmt.Appendf(nil, "del-%03d", w)
+					if _, found, err := cur.AppendRaw(nil, key); err != nil {
+						t.Fatalf("%s read deleted %q: %v", label, key, err)
+					} else if found {
+						t.Fatalf("%s deleted key %q still present", label, key)
+					}
+				}
+				for w := 0; w < workers; w += 8 {
+					key := fmt.Appendf(nil, "bad-%03d", w)
+					if _, found, err := cur.AppendRaw(nil, key); err != nil {
+						t.Fatalf("%s read invalid %q: %v", label, key, err)
+					} else if found {
+						t.Fatalf("%s invalid key %q unexpectedly committed", label, key)
+					}
+				}
+				for hk := 0; hk < hotKeys; hk++ {
+					key := fmt.Appendf(nil, "hot-%02d", hk)
+					got, found, err := cur.AppendRaw(nil, key)
+					if err != nil {
+						t.Fatalf("%s read hot %q: %v", label, key, err)
+					}
+					if !found || !hotValues[hk][string(got)] {
+						t.Fatalf("%s hot key %q = %q (found=%v), not an acknowledged value", label, key, got, found)
+					}
+				}
+			}
+
+			verifyState("live", tbl)
+			if err := tbl.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			rfile, err := os.OpenFile(path, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = rfile.Close() }()
+			reopened, err := Open(rfile, opts)
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
+			defer func() { _ = reopened.Close() }()
+			verifyState("reopened", reopened)
+		})
+	}
+}
+
+func TestDurableGroupCommitSameKeyFIFO(t *testing.T) {
+	opts := syncPrimaryJournalTestOptions()
+	tbl, path := openSyncGroupCommitTable(t, opts)
+
+	key := []byte("fifo-shared-key")
+	reqs := []*primaryMutationRequest{
+		acquirePrimaryMutationRequestBorrowed(primaryMutationPut, key, []byte(`{"v":1}`)),
+		acquirePrimaryMutationRequestBorrowed(primaryMutationPut, key, []byte(`{"v":2}`)),
+		acquirePrimaryMutationRequestBorrowed(primaryMutationDelete, key, nil),
+		acquirePrimaryMutationRequestBorrowed(primaryMutationDelete, key, nil),
+		acquirePrimaryMutationRequestBorrowed(primaryMutationPut, key, []byte(`{"v":3}`)),
+	}
+	defer func() {
+		for _, r := range reqs {
+			releasePrimaryMutationRequest(r)
+		}
+	}()
+
+	tbl.writer.Lock()
+	needsDirect := tbl.applyPrimaryMutationGroupLocked(reqs)
+	tbl.writer.Unlock()
+	if needsDirect {
+		t.Fatal("unexpected fallback to direct path")
+	}
+
+	want := []struct {
+		created bool
+		deleted bool
+	}{
+		{created: true, deleted: false},
+		{created: false, deleted: false},
+		{created: false, deleted: true},
+		{created: false, deleted: false},
+		{created: true, deleted: false},
+	}
+	for i, r := range reqs {
+		if r.err != nil {
+			t.Fatalf("req %d err=%v", i, r.err)
+		}
+		if r.created != want[i].created || r.deleted != want[i].deleted {
+			t.Fatalf("req %d got (created=%v, deleted=%v), want (created=%v, deleted=%v)",
+				i, r.created, r.deleted, want[i].created, want[i].deleted)
+		}
+	}
+
+	if err := tbl.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	rfile, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rfile.Close() }()
+	reopened, err := Open(rfile, opts)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	got, found, err := reopened.AppendRaw(nil, key)
+	if err != nil || !found || !bytes.Equal(got, []byte(`{"v":3}`)) {
+		t.Fatalf("reopened %q = %q (found=%v, err=%v), want {\"v\":3}", key, got, found, err)
+	}
+}
+
+func TestDurableGroupCommitCloseWakesWaitersAndNoBackgroundGoroutines(t *testing.T) {
+	opts := syncPrimaryJournalTestOptions()
+	tbl, _ := openSyncGroupCommitTable(t, opts)
+
+	baseGoroutines := runtime.NumGoroutine()
+	const writers = 32
+	var start, done sync.WaitGroup
+	start.Add(1)
+	done.Add(writers)
+	for w := 0; w < writers; w++ {
+		go func(id int) {
+			defer done.Done()
+			start.Wait()
+			for i := 0; i < 64; i++ {
+				key := fmt.Appendf(nil, "close-%02d-%02d", id, i)
+				val := fmt.Appendf(nil, `{"w":%d,"i":%d}`, id, i)
+				_, err := tbl.Put(key, val)
+				if err != nil {
+					if !errors.Is(err, ErrClosed) {
+						t.Errorf("writer %d iter %d err=%v, want ErrClosed", id, i, err)
+					}
+					return
+				}
+			}
+		}(w)
+	}
+	start.Done()
+	time.Sleep(5 * time.Millisecond)
+	if err := tbl.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	finished := make(chan struct{})
+	go func() {
+		done.Wait()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for concurrent writers to wake after Close")
+	}
+	if after := runtime.NumGoroutine(); after > baseGoroutines+2 {
+		t.Fatalf("unexpected background goroutines retained: before=%d after=%d", baseGoroutines, after)
+	}
+}
+
+func BenchmarkDurableGroupCommit(b *testing.B) {
+	for _, clients := range []int{1, 8, 16, 32, 64} {
+		b.Run(fmt.Sprintf("clients=%d", clients), func(b *testing.B) {
+			opts := syncPrimaryJournalTestOptions()
+			opts.MaxBatchDocuments = 256
+			tbl, _ := openSyncGroupCommitTable(b, opts)
+
+			// Seed one key per client so writes hit steady-state same-size
+			// updates in the durable WAL without split noise.
+			keys := make([][]byte, clients)
+			vals := make([][][]byte, clients)
+			for c := 0; c < clients; c++ {
+				keys[c] = fmt.Appendf(nil, "gc-key-%04d", c)
+				vals[c] = make([][]byte, 64)
+				for i := range vals[c] {
+					vals[c][i] = fmt.Appendf(nil, `{"id":"%04d","seq":"%016d"}`, c, i+1)
+				}
+				if _, err := tbl.Put(keys[c], vals[c][0]); err != nil {
+					b.Fatalf("seed put: %v", err)
+				}
+			}
+
+			before := tbl.Stats()
+			totalOps := max(b.N, clients)
+			perClient := (totalOps + clients - 1) / clients
+
+			var startBarrier, done sync.WaitGroup
+			ready := make(chan struct{})
+			startBarrier.Add(clients)
+			done.Add(clients)
+			var errOnce sync.Once
+			var firstErr error
+			var completed atomic.Uint64
+
+			b.ResetTimer()
+			started := time.Now()
+			for c := 0; c < clients; c++ {
+				go func(id int) {
+					defer done.Done()
+					k := keys[id]
+					v := vals[id]
+					startBarrier.Done()
+					<-ready
+					for i := 0; i < perClient; i++ {
+						if _, err := tbl.Put(k, v[i&63]); err != nil {
+							errOnce.Do(func() { firstErr = err })
+							return
+						}
+						completed.Add(1)
+					}
+				}(c)
+			}
+			startBarrier.Wait()
+			started = time.Now()
+			close(ready)
+			done.Wait()
+			elapsed := time.Since(started)
+			b.StopTimer()
+			if firstErr != nil {
+				b.Fatal(firstErr)
+			}
+
+			after := tbl.Stats()
+			ops := completed.Load()
+			syncs := after.JournalStrictSyncs - before.JournalStrictSyncs
+			txPerSec := float64(ops) / elapsed.Seconds()
+			fsyncsPerTx := float64(syncs) / float64(max(1, ops))
+			b.ReportMetric(txPerSec, "tx/s")
+			b.ReportMetric(fsyncsPerTx, "fsyncs/tx")
+			b.ReportMetric(float64(ops)/float64(max(1, syncs)), "writes/fsync")
+		})
+	}
+	b.Run("serialized_direct/clients=16", func(b *testing.B) {
+		opts := syncPrimaryJournalTestOptions()
+		opts.MaxBatchDocuments = 256
+		tbl, _ := openSyncGroupCommitTable(b, opts)
+		const clients = 16
+		keys := make([][]byte, clients)
+		vals := make([][][]byte, clients)
+		for c := 0; c < clients; c++ {
+			keys[c] = fmt.Appendf(nil, "ser-key-%04d", c)
+			vals[c] = make([][]byte, 64)
+			for i := range vals[c] {
+				vals[c][i] = fmt.Appendf(nil, `{"id":"%04d","seq":"%016d"}`, c, i+1)
+			}
+			if _, err := tbl.Put(keys[c], vals[c][0]); err != nil {
+				b.Fatalf("seed put: %v", err)
+			}
+		}
+		before := tbl.Stats()
+		totalOps := max(b.N, clients)
+		perClient := (totalOps + clients - 1) / clients
+		var startBarrier, done sync.WaitGroup
+		ready := make(chan struct{})
+		startBarrier.Add(clients)
+		done.Add(clients)
+		var errOnce sync.Once
+		var firstErr error
+		var completed atomic.Uint64
+		b.ResetTimer()
+		started := time.Now()
+		for c := 0; c < clients; c++ {
+			go func(id int) {
+				defer done.Done()
+				k := keys[id]
+				v := vals[id]
+				startBarrier.Done()
+				<-ready
+				for i := 0; i < perClient; i++ {
+					if _, err := tbl.putPrimaryWithSplit(k, v[i&63]); err != nil {
+						errOnce.Do(func() { firstErr = err })
+						return
+					}
+					completed.Add(1)
+				}
+			}(c)
+		}
+		startBarrier.Wait()
+		started = time.Now()
+		close(ready)
+		done.Wait()
+		elapsed := time.Since(started)
+		b.StopTimer()
+		if firstErr != nil {
+			b.Fatal(firstErr)
+		}
+		after := tbl.Stats()
+		ops := completed.Load()
+		syncs := after.JournalStrictSyncs - before.JournalStrictSyncs
+		b.ReportMetric(float64(ops)/elapsed.Seconds(), "tx/s")
+		b.ReportMetric(float64(syncs)/float64(max(1, ops)), "fsyncs/tx")
+		b.ReportMetric(float64(ops)/float64(max(1, syncs)), "writes/fsync")
+	})
+}
