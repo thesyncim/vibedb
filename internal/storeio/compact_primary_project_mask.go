@@ -32,7 +32,9 @@ type maskShapeTemplate struct {
 	keyArena    []byte
 	members     []maskProjectMember
 
-	// Cached projection mapping for lastProjKeys.
+	// Cached top-level field-to-hole mapping for repeated point queries.
+	whereKey    string
+	whereMember int
 	projValid   bool
 	projCount   int
 	projKeys    [maxCompactPointCols]string
@@ -65,7 +67,8 @@ type MaskProjectScratch struct {
 	shapeStreams [][]compactStreamView
 	shapeVCCRefs [][vccMaxRefHoles]compactStreamView
 	shapeMaxHole []int
-	shapeNeeded  [][]uint8
+	// Reusable sequential-decode state across columns (zeroed lazily by bitmask).
+	seqState [maxMaskCachedShapes]compactStreamSequentialState
 	// Selected row metadata (strictly lexical order within leaf).
 	rowCount   int
 	colCount   int
@@ -271,13 +274,11 @@ func (v *CompactPrimaryStripeView) ExtractMaskColumnsSkipKeys(
 		sc.shapeMaxHole = make([]int, numShapes)
 		sc.shapeStreams = make([][]compactStreamView, numShapes)
 		sc.shapeVCCRefs = make([][vccMaxRefHoles]compactStreamView, numShapes)
-		sc.shapeNeeded = make([][]uint8, numShapes)
 	} else {
 		sc.shapeTplIdx = sc.shapeTplIdx[:numShapes]
 		sc.shapeMaxHole = sc.shapeMaxHole[:numShapes]
 		sc.shapeStreams = sc.shapeStreams[:numShapes]
 		sc.shapeVCCRefs = sc.shapeVCCRefs[:numShapes]
-		sc.shapeNeeded = sc.shapeNeeded[:numShapes]
 	}
 	for s := range numShapes {
 		sc.shapeTplIdx[s] = -1
@@ -307,33 +308,47 @@ func (v *CompactPrimaryStripeView) ExtractMaskColumnsSkipKeys(
 			} else {
 				sc.shapeStreams[s] = sc.shapeStreams[s][:needCount]
 			}
-			if cap(sc.shapeNeeded[s]) < needCount {
-				sc.shapeNeeded[s] = make([]uint8, needCount)
-			} else {
-				sc.shapeNeeded[s] = sc.shapeNeeded[s][:needCount]
-			}
-			clear(sc.shapeNeeded[s])
-			for ci := range projKeys {
-				mi := tpl.projMembers[ci]
-				if mi < 0 {
-					continue
-				}
-				m := &tpl.members[mi]
-				for h := int(m.holeStart); h < int(m.holeEnd); h++ {
-					sc.shapeNeeded[s][h] = 1
-				}
-			}
 			streamRaw := entry.streamRaw
 			streams := sc.shapeStreams[s]
+			var rawRefs [vccMaxRefHoles][]byte
+			var vccParsed uint32
 			for h := 0; h <= maxHole; h++ {
+				needed := h < len(tpl.needed) && tpl.needed[h] != 0
+				if !needed {
+					encLen, okLen := compactStreamEncodedLen(streamRaw)
+					if !okLen {
+						sc.rowCount = 0
+						return 0, false, nil
+					}
+					if hasVCC1 && h < vccMaxRefHoles {
+						rawRefs[h] = streamRaw[:encLen]
+					}
+					streamRaw = streamRaw[encLen:]
+					continue
+				}
 				stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 				if !admitted {
 					sc.rowCount = 0
 					return 0, false, nil
 				}
 				streams[h] = stream
-				if hasVCC1 && h < vccMaxRefHoles {
-					sc.shapeVCCRefs[s][h] = stream
+				if hasVCC1 {
+					if h < vccMaxRefHoles {
+						sc.shapeVCCRefs[s][h] = stream
+						vccParsed |= uint32(1) << uint(h)
+					}
+					if (stream.kind == compactStreamCrossDelta || stream.kind == compactStreamCrossFD) && len(stream.data) >= 2 {
+						refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
+						if refHole < h && refHole < vccMaxRefHoles && vccParsed&(uint32(1)<<uint(refHole)) == 0 {
+							refStream, refOK := admittedCompactStreamWithDict(rawRefs[refHole], v.dict)
+							if !refOK {
+								sc.rowCount = 0
+								return 0, false, nil
+							}
+							sc.shapeVCCRefs[s][refHole] = refStream
+							vccParsed |= uint32(1) << uint(refHole)
+						}
+					}
 				}
 				streamRaw = streamRaw[stream.encoded:]
 			}
@@ -355,13 +370,12 @@ func (v *CompactPrimaryStripeView) ExtractMaskColumnsSkipKeys(
 
 	for ci := range projKeys {
 		colBase := ci * nRows
-		var seqState [maxMaskCachedShapes]compactStreamSequentialState
-		var seqPrimed [maxMaskCachedShapes]bool
+		var seqPrimedMask uint16
+		var dpPrimedMask uint16
 		var dpBlock [maxMaskCachedShapes]int
 		var dpSteps [maxMaskCachedShapes]int
 		var dpVal [maxMaskCachedShapes]int64
 		var dpBitPos [maxMaskCachedShapes]int
-		var dpPrimed [maxMaskCachedShapes]bool
 		for ri := range nRows {
 			s := sc.shapes[ri]
 			tpl := &sc.cache[sc.shapeTplIdx[s]]
@@ -384,23 +398,27 @@ func (v *CompactPrimaryStripeView) ExtractMaskColumnsSkipKeys(
 					val, ok = decodeMaskDirectHoleVCC1(st, h, rank, ord, &sc.shapeVCCRefs[s], &sc.valueBuf)
 				} else if st.kind == compactStreamDeltaPack && sc.shapeTplIdx[s] < maxMaskCachedShapes {
 					ti := sc.shapeTplIdx[s]
+					bit := uint16(1) << uint(ti)
 					var iv int64
 					iv, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti], ok = packedDeltaIntegerSeq(
-						st, coord, dpPrimed[ti], dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti],
+						st, coord, dpPrimedMask&bit != 0, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti],
 					)
-					dpPrimed[ti] = ok
 					if ok {
+						dpPrimedMask |= bit
 						val = CompactPointValue{Kind: CompactPointInt64, IntVal: iv}
+					} else {
+						dpPrimedMask &^= bit
 					}
-				} else if (st.kind == compactStreamAlphabet || st.kind == compactStreamFOR) && sc.shapeTplIdx[s] < maxMaskCachedShapes {
+				} else if st.kind == compactStreamAlphabet && sc.shapeTplIdx[s] < maxMaskCachedShapes {
 					ti := sc.shapeTplIdx[s]
-					if !seqPrimed[ti] || seqState[ti].next != coord {
-						seqState[ti].seek(&st, coord)
-						seqPrimed[ti] = true
+					bit := uint16(1) << uint(ti)
+					if seqPrimedMask&bit == 0 || sc.seqState[ti].next != coord {
+						sc.seqState[ti].seek(&st, coord)
+						seqPrimedMask |= bit
 					}
 					start := len(sc.valueBuf)
 					var out []byte
-					out, ok = seqState[ti].appendValue(sc.valueBuf, &st, coord)
+					out, ok = sc.seqState[ti].appendValue(sc.valueBuf, &st, coord)
 					if ok {
 						sc.valueBuf = out
 						val, ok = parseCompactPointRaw(out[start:])
@@ -533,14 +551,21 @@ func (sc *MaskProjectScratch) resolveShapeTemplate(entry *compactPrimaryShapeVie
 		}
 	}
 	maxHole := -1
+	clear(c.needed[:min(c.holes, len(c.needed))])
 	for i, pk := range projKeys {
 		mi := -1
 		for m := 0; m < c.memberCount; m++ {
 			k := byteview.String(c.keyArena[c.members[m].keyStart:c.members[m].keyEnd])
 			if k == pk {
 				mi = m
-				if int(c.members[m].holeEnd)-1 > maxHole {
-					maxHole = int(c.members[m].holeEnd) - 1
+				mem := &c.members[m]
+				for h := int(mem.holeStart); h < int(mem.holeEnd); h++ {
+					if h < len(c.needed) {
+						c.needed[h] = 1
+					}
+				}
+				if int(mem.holeEnd)-1 > maxHole {
+					maxHole = int(mem.holeEnd) - 1
 				}
 				break
 			}
@@ -552,6 +577,21 @@ func (sc *MaskProjectScratch) resolveShapeTemplate(entry *compactPrimaryShapeVie
 	c.maxHole = maxHole
 	c.projValid = true
 	return idx
+}
+
+func compactStreamEncodedLen(src []byte) (int, bool) {
+	if len(src) < compactStreamHeader {
+		return 0, false
+	}
+	dictCount := int(binary.LittleEndian.Uint16(src[2:]))
+	dictBytes := int(binary.LittleEndian.Uint16(src[8:]))
+	dataBytes := int(binary.LittleEndian.Uint16(src[10:]))
+	total64 := uint64(compactStreamHeader) + uint64(2*dictCount) +
+		uint64(dictBytes) + uint64(dataBytes)
+	if total64 > uint64(len(src)) {
+		return 0, false
+	}
+	return int(total64), true
 }
 
 // parseMaskTemplate parses the top-level JSON object members of a compact
@@ -827,6 +867,18 @@ func packedDeltaIntegerSeq(
 
 func decodeMaskDirectHole(stream compactStreamView, coord int, valueBuf *[]byte) (CompactPointValue, bool) {
 	switch stream.kind {
+	case compactStreamFOR:
+		if len(stream.data) < 8 {
+			return CompactPointValue{}, false
+		}
+		base := int64(binary.LittleEndian.Uint64(stream.data))
+		iv := base + int64(compactReadBits(stream.data[8:], coord*int(stream.width), int(stream.width)))
+		return CompactPointValue{Kind: CompactPointInt64, IntVal: iv}, true
+	case compactStreamDelta:
+		if iv, ok := stream.restartInteger(coord, 0); ok {
+			return CompactPointValue{Kind: CompactPointInt64, IntVal: iv}, true
+		}
+		return CompactPointValue{}, false
 	case compactStreamDeltaPack:
 		if iv, ok := packedDeltaIntegerFast(stream, coord); ok {
 			return CompactPointValue{Kind: CompactPointInt64, IntVal: iv}, true
