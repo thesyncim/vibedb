@@ -326,9 +326,11 @@ type docMeta struct {
 }
 
 const (
-	openInitCap     = 4
-	openMinSlabRows = 32 * openInitCap
-	openMaxSlabRows = 1024 * openInitCap
+	openIDInitCap   = 1
+	openOffInitCap  = 2
+	openPosInitCap  = 1
+	openMinSlabRows = 32
+	openMaxSlabRows = 256
 )
 
 // postings is one term's posting list. ids is sorted exactly when the
@@ -370,7 +372,7 @@ func (ix *Index) putPostingsLocked(hash uint64, p postings) *postings {
 }
 
 func (ix *Index) allocOpenPostingsLocked(hash uint64) *postings {
-	if len(ix.idSlab) < openInitCap {
+	if len(ix.idSlab) < openIDInitCap || len(ix.offSlab) < openOffInitCap || len(ix.posSlab) < openPosInitCap {
 		n := ix.openSlabLen * 2
 		if n < openMinSlabRows {
 			n = openMinSlabRows
@@ -379,18 +381,18 @@ func (ix *Index) allocOpenPostingsLocked(hash uint64) *postings {
 		}
 		ix.openSlabLen = n
 		ix.idSlab = make([]DocID, n)
-		ix.offSlab = make([]uint32, n)
+		ix.offSlab = make([]uint32, n*openOffInitCap)
 		ix.posSlab = make([]uint32, n)
 	}
-	ids := ix.idSlab[:0:openInitCap]
-	ix.idSlab = ix.idSlab[openInitCap:]
+	ids := ix.idSlab[:0:openIDInitCap]
+	ix.idSlab = ix.idSlab[openIDInitCap:]
 
-	off := ix.offSlab[:1:openInitCap]
+	off := ix.offSlab[:1:openOffInitCap]
 	off[0] = 0
-	ix.offSlab = ix.offSlab[openInitCap:]
+	ix.offSlab = ix.offSlab[openOffInitCap:]
 
-	pos := ix.posSlab[:0:openInitCap]
-	ix.posSlab = ix.posSlab[openInitCap:]
+	pos := ix.posSlab[:0:openPosInitCap]
+	ix.posSlab = ix.posSlab[openPosInitCap:]
 
 	return ix.putPostingsLocked(hash, postings{ids: ids, off: off, pos: pos})
 }
@@ -776,6 +778,21 @@ func (ix *Index) Seal() {
 		compacted := make([]uint64, len(ix.docTerms))
 		copy(compacted, ix.docTerms)
 		ix.docTerms = compacted
+	}
+	if cap(ix.postHdrs) > 1024 && cap(ix.postHdrs)-len(ix.postHdrs) > len(ix.postHdrs)/4 {
+		compacted := make([]postings, len(ix.postHdrs))
+		copy(compacted, ix.postHdrs)
+		ix.postHdrs = compacted
+	}
+	if cap(ix.spellIdx) > 1024 && cap(ix.spellIdx)-len(ix.spellIdx) > len(ix.spellIdx)/4 {
+		compacted := make([]spellEntry, len(ix.spellIdx))
+		copy(compacted, ix.spellIdx)
+		ix.spellIdx = compacted
+	}
+	if cap(ix.spellArena) > 4096 && cap(ix.spellArena)-len(ix.spellArena) > len(ix.spellArena)/4 {
+		compacted := make([]byte, len(ix.spellArena))
+		copy(compacted, ix.spellArena)
+		ix.spellArena = compacted
 	}
 	ix.sorted = true
 }

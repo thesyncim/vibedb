@@ -1785,8 +1785,8 @@ func foldStripePlanFor(
 }
 
 const (
-	primaryExactFoldPoolMaxEntries = 32768
-	primaryExactFoldPoolMaxArena   = 1 << 20
+	primaryExactFoldPoolMaxEntries = 4096
+	primaryExactFoldPoolMaxArena   = 256 << 10
 )
 
 type primaryExactFoldScratch struct {
