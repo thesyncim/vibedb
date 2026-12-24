@@ -197,7 +197,7 @@ func (e *VectoredRowBatchEncoder) EncodeBatchFormats(
 				binary.BigEndian.PutUint32(l[:], uint32(len(entry)))
 				pd.data = append(pd.data, l[:]...)
 				pd.data = append(pd.data, entry...)
-				if len(pd.data) > math.MaxUint32 {
+				if uint64(len(pd.data)) > math.MaxUint32 {
 					return ErrVectoredBatchInvalid
 				}
 				pd.offsets = append(pd.offsets, uint32(len(pd.data)))
