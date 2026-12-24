@@ -342,6 +342,83 @@ func (e *pgftsIndexEntry) appendTSVectorLexemeStream(tsv *pgfts.TSVector) []byte
 	return dst
 }
 
+func (e *pgftsIndexEntry) ensureKeyMapLocked() {
+	if e.keyToDocID != nil {
+		return
+	}
+	m := make(map[string]uint64, len(e.docIDToKey))
+	for i := 1; i < len(e.docIDToKey); i++ {
+		if k := e.docIDToKey[i]; k != "" {
+			m[k] = uint64(i)
+		}
+	}
+	e.keyToDocID = m
+}
+
+// releaseRedundantTINLocked drops the duplicate in-RAM tin.Index, keyToDocID
+// map, and build scratch buffers once a clean, dense BP128Index is live. Any
+// subsequent mutation or non-BP128 fallback lazily reloads/rebuilds them via
+// ensureTINLoadedLocked.
+func (e *pgftsIndexEntry) releaseRedundantTINLocked() {
+	if e.bp128 == nil || e.bp128Stale || e.bp128HasDead {
+		return
+	}
+	e.idx = nil
+	e.keyToDocID = nil
+	e.strBuf = nil
+	e.tokBuf = nil
+	e.posSlots = nil
+	e.tsvScratch = pgfts.TSVector{}
+}
+
+func (e *pgftsIndexEntry) ensureTINLoadedLocked(t *table) {
+	e.ensureKeyMapLocked()
+	if e.idx != nil {
+		return
+	}
+	if !e.dirty && e.vftsPath != "" {
+		if rawSnap, err := os.ReadFile(e.vftsPath); err == nil {
+			if idx, uErr := tin.UnmarshalSnapshot(rawSnap); uErr == nil {
+				e.idx = idx
+				return
+			}
+		}
+	}
+	idx := tin.NewIndexWithAnalyzer(tin.AnalyzerDefault)
+	if t != nil && t.collection != nil && len(e.keyToDocID) > 0 {
+		if limits, err := tableMutationLimits(t); err == nil {
+			if snap, sErr := t.collection.Snapshot(); sErr == nil {
+				_ = rangeTableSnapshotRaw(t, snap, limits.MaxKeyBytes, func(key, doc []byte) error {
+					docID, ok := e.keyToDocID[string(key)]
+					if !ok || docID == 0 {
+						return nil
+					}
+					var hasStr bool
+					var exErr error
+					e.strBuf, hasStr, exErr = extractJSONStringBytes(e.colPtr, doc, e.strBuf)
+					if exErr != nil || !hasStr || len(e.strBuf) == 0 {
+						return nil
+					}
+					if pErr := pgfts.ParseTSVectorInto(&e.tsvScratch, byteview.String(e.strBuf)); pErr != nil {
+						return nil
+					}
+					tokens := e.appendTSVectorLexemeStream(&e.tsvScratch)
+					if len(tokens) == 0 {
+						return nil
+					}
+					idx.AddBytes(tin.DocID(docID), tokens)
+					return nil
+				})
+				snap.Close()
+			}
+		}
+	}
+	if idx.Docs() >= 256 {
+		idx.Seal()
+	}
+	e.idx = idx
+}
+
 func (e *pgftsIndexEntry) persistLocked(tableGen uint64, syncDirFn func(string) error) error {
 	if e.idx != nil {
 		raw, err := e.idx.MarshalSnapshot()
@@ -351,6 +428,8 @@ func (e *pgftsIndexEntry) persistLocked(tableGen uint64, syncDirFn func(string) 
 		if err := atomicWriteFile(e.vftsPath, raw, syncDirFn); err != nil {
 			return fmt.Errorf("vibedb: save pgfts tin snapshot %q: %w", e.meta.Name, err)
 		}
+	} else if e.bp128 != nil && !e.bp128Stale && !e.bp128HasDead {
+		_ = os.Remove(e.vftsPath)
 	}
 	if e.bp128 != nil && !e.bp128Stale && !e.bp128HasDead {
 		rawBP := e.bp128.MarshalAppend(nil)
@@ -360,6 +439,7 @@ func (e *pgftsIndexEntry) persistLocked(tableGen uint64, syncDirFn func(string) 
 	} else {
 		_ = os.Remove(e.vbp1Path)
 	}
+	e.ensureKeyMapLocked()
 	if err := saveSidecarMapFile(e.mapPath, pgftsMapMagic, tableGen, e.nextDocID, e.docIDToKey, e.keyToDocID, syncDirFn); err != nil {
 		return fmt.Errorf("vibedb: save pgfts map %q: %w", e.meta.Name, err)
 	}
@@ -407,22 +487,37 @@ func (d *database) pgftsRegistryLocked() (*pgftsRegistry, error) {
 		loaded := false
 		mapGen, nextID, idToKey, keyToID, mErr := loadSidecarMapFile(entry.mapPath, pgftsMapMagic)
 		if mErr == nil && mapGen == tableGen {
-			if rawSnap, rErr := os.ReadFile(entry.vftsPath); rErr == nil {
-				if idx, uErr := tin.UnmarshalSnapshot(rawSnap); uErr == nil {
-					entry.idx = idx
-					entry.nextDocID = nextID
-					entry.docIDToKey = idToKey
-					entry.keyToDocID = keyToID
-					for i := 1; i < len(idToKey); i++ {
-						if idToKey[i] == "" {
-							entry.deadDocs++
-						}
+			if isDenseDocIDMap(idToKey, nextID) {
+				if rawBP, bpErr := os.ReadFile(entry.vbp1Path); bpErr == nil {
+					if bp, uBPErr := pgfts.UnmarshalBP128Index(rawBP); uBPErr == nil && bp.NumDocs() == int(nextID) {
+						// BP128 serves all exact queries without loading the duplicate tin.Index
+						// or keyToDocID map; mutations and non-BP128 fallbacks reload lazily.
+						entry.bp128 = bp
+						entry.nextDocID = nextID
+						entry.docIDToKey = idToKey
+						loaded = true
 					}
-					loaded = true
-					if rawBP, bpErr := os.ReadFile(entry.vbp1Path); bpErr == nil {
-						if bp, uBPErr := pgfts.UnmarshalBP128Index(rawBP); uBPErr == nil &&
-							bp.NumDocs() == int(nextID) && isDenseDocIDMap(idToKey, nextID) {
-							entry.bp128 = bp
+				}
+			}
+			if !loaded {
+				if rawSnap, rErr := os.ReadFile(entry.vftsPath); rErr == nil {
+					if idx, uErr := tin.UnmarshalSnapshot(rawSnap); uErr == nil {
+						entry.idx = idx
+						entry.nextDocID = nextID
+						entry.docIDToKey = idToKey
+						entry.keyToDocID = keyToID
+						for i := 1; i < len(idToKey); i++ {
+							if idToKey[i] == "" {
+								entry.deadDocs++
+							}
+						}
+						loaded = true
+						if rawBP, bpErr := os.ReadFile(entry.vbp1Path); bpErr == nil {
+							if bp, uBPErr := pgfts.UnmarshalBP128Index(rawBP); uBPErr == nil &&
+								bp.NumDocs() == int(nextID) && isDenseDocIDMap(idToKey, nextID) {
+								entry.bp128 = bp
+								entry.releaseRedundantTINLocked()
+							}
 						}
 					}
 				}
@@ -510,6 +605,7 @@ func (e *pgftsIndexEntry) rebuildBP128Locked(t *table) error {
 		return err
 	}
 	defer snap.Close()
+	e.ensureKeyMapLocked()
 	builder := pgfts.NewBP128Builder(pgfts.ConfigSimple)
 	docIDs := make([]uint32, 0, len(e.keyToDocID))
 	dense := true
@@ -790,6 +886,7 @@ func (d *database) pgftsOnPutSeedsLocked(tableName string, t *table, seeds []see
 	}
 	for _, e := range d.pgftsIdx.tableEntries(tableName) {
 		e.mu.Lock()
+		e.ensureTINLoadedLocked(t)
 		for i := range seeds {
 			e.upsertDocLocked(seeds[i].key, seeds[i].document)
 		}
@@ -806,6 +903,7 @@ func (d *database) pgftsOnDeleteKeysLocked(tableName string, t *table, keys []st
 	}
 	for _, e := range d.pgftsIdx.tableEntries(tableName) {
 		e.mu.Lock()
+		e.ensureTINLoadedLocked(t)
 		for _, k := range keys {
 			e.deleteKeyLocked(k)
 		}
@@ -827,6 +925,7 @@ func (d *database) pgftsOnTxTableCommitLocked(tableName string, t *table, state 
 			continue
 		}
 		e.mu.Lock()
+		e.ensureTINLoadedLocked(t)
 		for wi := range state.writes.count() {
 			k, mut := state.writes.at(wi)
 			if !mut.existed && mut.remove {
@@ -848,6 +947,7 @@ func (d *database) pgftsOnFKEditsLocked(tableName string, t *table, keys []strin
 	}
 	for _, e := range d.pgftsIdx.tableEntries(tableName) {
 		e.mu.Lock()
+		e.ensureTINLoadedLocked(t)
 		for _, k := range keys {
 			ed := edits[k]
 			if ed == nil || (!ed.existed && ed.remove) {
@@ -1131,7 +1231,9 @@ func (e *pgftsIndexEntry) ensureBP128(t *table) {
 	e.mu.Lock()
 	if e.bp128 == nil || e.bp128Stale {
 		_ = e.rebuildBP128Locked(t)
-		if e.idx != nil && e.idx.Docs() >= 256 {
+		if e.bp128 != nil && !e.bp128Stale && !e.bp128HasDead {
+			e.releaseRedundantTINLocked()
+		} else if e.idx != nil && e.idx.Docs() >= 256 {
 			e.idx.Seal()
 		}
 	}
@@ -1478,16 +1580,32 @@ func (c *conn) pgftsQuerySource(
 			return query.Source{}, false, nil
 		}
 		idx := entry.idx
+		var tinIDs []tin.DocID
 		if idx == nil {
 			entry.mu.RUnlock()
-			return query.Source{}, false, nil
+			entry.mu.Lock()
+			entry.ensureTINLoadedLocked(t)
+			idx = entry.idx
+			if idx == nil {
+				entry.mu.Unlock()
+				return query.Source{}, false, nil
+			}
+			parsedTIN, err := idx.ParseTINQL(byteview.String(tinql))
+			if err != nil {
+				entry.mu.Unlock()
+				return query.Source{}, false, nil
+			}
+			tinIDs = idx.Match(parsedTIN, sc.tinDocIDs[:0])
+			entry.mu.Unlock()
+			entry.mu.RLock()
+		} else {
+			parsedTIN, err := idx.ParseTINQL(byteview.String(tinql))
+			if err != nil {
+				entry.mu.RUnlock()
+				return query.Source{}, false, nil
+			}
+			tinIDs = idx.Match(parsedTIN, sc.tinDocIDs[:0])
 		}
-		parsedTIN, err := idx.ParseTINQL(byteview.String(tinql))
-		if err != nil {
-			entry.mu.RUnlock()
-			return query.Source{}, false, nil
-		}
-		tinIDs := idx.Match(parsedTIN, sc.tinDocIDs[:0])
 		sc.tinDocIDs = tinIDs
 		if len(tinIDs) == 0 {
 			entry.mu.RUnlock()

@@ -716,3 +716,69 @@ func TestPGFTSSkipsUnchangedColumnOnUpdate(t *testing.T) {
 		t.Fatalf("post-update consensus count = %d, want 0", cnt)
 	}
 }
+
+func TestPGFTSReleasesTINAfterBP128AndLazyReloadsOnWrite(t *testing.T) {
+	ctx := context.Background()
+	dbHandle, sess := openBenchSession(t, "pgfts_release_tin.db")
+	_ = dbHandle
+	for _, q := range []string{
+		`CREATE TABLE docs (id INT PRIMARY KEY, body TEXT NOT NULL, tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', body)) STORED)`,
+		`CREATE INDEX docs_tsv_gin ON docs USING gin (tsv)`,
+		`INSERT INTO docs (id, body) VALUES (1, 'consensus raft quorum'), (2, 'bitmap filter scan')`,
+	} {
+		if _, err := sess.Exec(ctx, q); err != nil {
+			t.Fatalf("setup %q: %v", q, err)
+		}
+	}
+	entry := sess.conn.db.pgftsIdx.lookup("docs", "/tsv")
+	if entry == nil {
+		t.Fatal("missing pgfts entry")
+	}
+
+	var c Cursor
+	p, err := sess.Prepare(ctx, `SELECT COUNT(*) FROM docs WHERE tsv @@ to_tsquery('english', 'consensus')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if err := p.QueryInto(ctx, nil, &c); err != nil || !c.Next() {
+		t.Fatalf("query: %v", err)
+	}
+	cnt, _ := c.Cell(0).Int64()
+	_ = c.Close()
+	if cnt != 1 {
+		t.Fatalf("initial count = %d, want 1", cnt)
+	}
+	entry.mu.RLock()
+	idxAfterBP := entry.idx
+	keyMapAfterBP := entry.keyToDocID
+	entry.mu.RUnlock()
+	if idxAfterBP != nil || keyMapAfterBP != nil {
+		t.Fatalf("expected redundant tin.Index and keyToDocID released after BP128 build, got idx=%v keyMap=%v", idxAfterBP != nil, keyMapAfterBP != nil)
+	}
+
+	// Subsequent INSERT/DELETE must lazily rebuild tin.Index and keep exact results.
+	if _, err := sess.Exec(ctx, `INSERT INTO docs (id, body) VALUES (3, 'consensus leader election')`); err != nil {
+		t.Fatalf("insert after release: %v", err)
+	}
+	if _, err := sess.Exec(ctx, `DELETE FROM docs WHERE id = 1`); err != nil {
+		t.Fatalf("delete after release: %v", err)
+	}
+	if err := p.QueryInto(ctx, nil, &c); err != nil || !c.Next() {
+		t.Fatalf("post-write query: %v", err)
+	}
+	cnt, _ = c.Cell(0).Int64()
+	_ = c.Close()
+	if cnt != 1 {
+		t.Fatalf("post-write count = %d, want 1", cnt)
+	}
+
+	// Verify a fresh FTS query after mutation re-builds BP128 and releases TIN again.
+	entry.mu.RLock()
+	idxAfterRebuild := entry.idx
+	keyMapAfterRebuild := entry.keyToDocID
+	entry.mu.RUnlock()
+	if idxAfterRebuild != nil || keyMapAfterRebuild != nil {
+		t.Fatalf("expected redundant tin.Index and keyToDocID released after rebuild, got idx=%v keyMap=%v", idxAfterRebuild != nil, keyMapAfterRebuild != nil)
+	}
+}
