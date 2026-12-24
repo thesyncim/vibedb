@@ -97,24 +97,53 @@ func (t *fsstCountTable) grow() {
 }
 
 func (t *fsstCountTable) inc(sym fsstSymbol) {
-	if (len(t.active)+1)*2 > len(t.slots) {
-		t.grow()
-	}
 	gen := t.gen
 	gl := (gen << 4) | uint32(sym.len)
 	mask := t.mask
+	slots := t.slots
 	i := fsstMixSym(sym.val, sym.len) & mask
 	for {
-		s := &t.slots[i]
-		if s.genLen>>4 != gen {
+		s := &slots[i]
+		sgl := s.genLen
+		if sgl == gl && s.val == sym.val {
+			s.count++
+			return
+		}
+		if sgl>>4 != gen {
 			s.val = sym.val
 			s.count = 1
 			s.genLen = gl
 			t.active = append(t.active, i)
+			if len(t.active)*2 > len(slots) {
+				t.grow()
+			}
 			return
 		}
-		if s.genLen == gl && s.val == sym.val {
+		i = (i + 1) & mask
+	}
+}
+
+func (t *fsstCountTable) incPair2(val uint64) {
+	gen := t.gen
+	gl := (gen << 4) | 2
+	mask := t.mask
+	slots := t.slots
+	i := fsstMixSym(val, 2) & mask
+	for {
+		s := &slots[i]
+		sgl := s.genLen
+		if sgl == gl && s.val == val {
 			s.count++
+			return
+		}
+		if sgl>>4 != gen {
+			s.val = val
+			s.count = 1
+			s.genLen = gl
+			t.active = append(t.active, i)
+			if len(t.active)*2 > len(slots) {
+				t.grow()
+			}
 			return
 		}
 		i = (i + 1) & mask
@@ -1061,6 +1090,37 @@ type fsstCand struct {
 	gain uint64
 }
 
+func fsstCandBetter(a, b fsstCand) bool {
+	if a.gain != b.gain {
+		return a.gain > b.gain
+	}
+	if a.sym.len != b.sym.len {
+		return a.sym.len > b.sym.len
+	}
+	return a.sym.val < b.sym.val
+}
+
+// fsstMinHeapSiftDown restores the min-heap invariant (worst candidate at [0])
+// over the top-K selection heap used by trainFSSTInto.
+func fsstMinHeapSiftDown(h []fsstCand, i int) {
+	n := len(h)
+	for {
+		l := i*2 + 1
+		if l >= n {
+			return
+		}
+		worst := l
+		if r := l + 1; r < n && fsstCandBetter(h[worst], h[r]) {
+			worst = r
+		}
+		if !fsstCandBetter(h[i], h[worst]) {
+			return
+		}
+		h[i], h[worst] = h[worst], h[i]
+		i = worst
+	}
+}
+
 func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
 	table := &sc.table
 	table.reset()
@@ -1106,112 +1166,112 @@ func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
 	for gen := range fsstGenerations {
 		var singleCount [256]uint32
 		pairCount.reset()
-		for _, r := range sample {
-			i := 0
-			nr := len(r)
-			prevSym := fsstSymbol{}
-			if gen == 0 {
-				// Generation 0 contains only 1-byte symbols; index short1 directly.
-				for ; i < nr; i++ {
-					b := r[i]
-					code := table.short1[b]
-					if code != fsstEscapeCode {
-						singleCount[code]++
+		if gen == 0 {
+			// Generation 0 holds 1-byte symbols already tallied in byteCount.
+			for code := range table.count {
+				singleCount[code] = byteCount[byte(table.vals[code])]
+			}
+			for _, r := range sample {
+				nr := len(r)
+				if nr < 2 {
+					continue
+				}
+				prevVal := uint64(r[0])
+				for i := 1; i < nr; i++ {
+					curVal := uint64(r[i])
+					pairCount.incPair2(prevVal | (curVal << 8))
+					prevVal = curVal
+				}
+			}
+		} else {
+			for _, r := range sample {
+				i := 0
+				nr := len(r)
+				prevSym := fsstSymbol{}
+				for i < nr {
+					var code uint8
+					var n int
+					if i+8 <= nr {
+						first := r[i]
+						lm := table.lenMask[first]
+						if lm == 0 {
+							code, n = fsstEscapeCode, 1
+						} else {
+							code = fsstEscapeCode
+							if lm >= 0x04 {
+								word := binary.LittleEndian.Uint64(r[i : i+8])
+								if lm >= 0x20 {
+									for c := table.hash6[fsstHash6(word)]; c != fsstEscapeCode; c = table.next[c] {
+										if (word & table.masks[c]) == table.vals[c] {
+											code = c
+											n = int(table.lens[c])
+											break
+										}
+									}
+								}
+								if code == fsstEscapeCode && lm&0x10 != 0 {
+									w5 := word & 0xFFFFFFFFFF
+									for c := table.hash5[fsstHash5(word)]; c != fsstEscapeCode; c = table.next[c] {
+										if table.vals[c] == w5 {
+											code, n = c, 5
+											break
+										}
+									}
+								}
+								if code == fsstEscapeCode && lm&0x08 != 0 {
+									w4 := uint32(word)
+									for c := table.hash4[fsstHash4(word)]; c != fsstEscapeCode; c = table.next[c] {
+										if uint32(table.vals[c]) == w4 {
+											code, n = c, 4
+											break
+										}
+									}
+								}
+								if code == fsstEscapeCode && lm&0x04 != 0 {
+									w3 := uint32(word & 0xFFFFFF)
+									for c := table.hash3[fsstHash3(word)]; c != fsstEscapeCode; c = table.next[c] {
+										if uint32(table.vals[c]) == w3 {
+											code, n = c, 3
+											break
+										}
+									}
+								}
+							}
+							if code == fsstEscapeCode && lm&0x02 != 0 {
+								if c := table.short2[binary.LittleEndian.Uint16(r[i:i+2])]; c != fsstEscapeCode {
+									code, n = c, 2
+								}
+							}
+							if code == fsstEscapeCode && lm&0x01 != 0 {
+								if c := table.short1[first]; c != fsstEscapeCode {
+									code, n = c, 1
+								}
+							}
+							if code == fsstEscapeCode {
+								n = 1
+							}
+						}
+					} else {
+						code, n = table.findLongest(r[i:])
 					}
-					curSym := fsstSymbol{val: uint64(b), len: 1}
-					if prevSym.len > 0 {
-						pairCount.inc(fsstSymbol{
-							val: prevSym.val | (curSym.val << 8),
-							len: 2,
-						})
+					var curSym fsstSymbol
+					if code == fsstEscapeCode {
+						curSym = fsstSymbol{val: uint64(r[i]), len: 1}
+						i++
+					} else {
+						singleCount[code]++
+						curSym = fsstSymbol{val: table.vals[code], len: table.lens[code]}
+						i += n
+					}
+					if prevSym.len > 0 && prevSym.len+curSym.len <= fsstMaxSymLen {
+						merged := fsstSymbol{
+							val: prevSym.val | (curSym.val << (uint(prevSym.len) * 8)),
+							len: prevSym.len + curSym.len,
+						}
+						pairCount.inc(merged)
 					}
 					prevSym = curSym
 				}
-				continue
-			}
-			for i < nr {
-				var code uint8
-				var n int
-				if i+8 <= nr {
-					first := r[i]
-					lm := table.lenMask[first]
-					if lm == 0 {
-						code, n = fsstEscapeCode, 1
-					} else {
-						code = fsstEscapeCode
-						if lm >= 0x04 {
-							word := binary.LittleEndian.Uint64(r[i : i+8])
-							if lm >= 0x20 {
-								for c := table.hash6[fsstHash6(word)]; c != fsstEscapeCode; c = table.next[c] {
-									if (word & table.masks[c]) == table.vals[c] {
-										code = c
-										n = int(table.lens[c])
-										break
-									}
-								}
-							}
-							if code == fsstEscapeCode && lm&0x10 != 0 {
-								w5 := word & 0xFFFFFFFFFF
-								for c := table.hash5[fsstHash5(word)]; c != fsstEscapeCode; c = table.next[c] {
-									if table.vals[c] == w5 {
-										code, n = c, 5
-										break
-									}
-								}
-							}
-							if code == fsstEscapeCode && lm&0x08 != 0 {
-								w4 := uint32(word)
-								for c := table.hash4[fsstHash4(word)]; c != fsstEscapeCode; c = table.next[c] {
-									if uint32(table.vals[c]) == w4 {
-										code, n = c, 4
-										break
-									}
-								}
-							}
-							if code == fsstEscapeCode && lm&0x04 != 0 {
-								w3 := uint32(word & 0xFFFFFF)
-								for c := table.hash3[fsstHash3(word)]; c != fsstEscapeCode; c = table.next[c] {
-									if uint32(table.vals[c]) == w3 {
-										code, n = c, 3
-										break
-									}
-								}
-							}
-						}
-						if code == fsstEscapeCode && lm&0x02 != 0 {
-							if c := table.short2[binary.LittleEndian.Uint16(r[i:i+2])]; c != fsstEscapeCode {
-								code, n = c, 2
-							}
-						}
-						if code == fsstEscapeCode && lm&0x01 != 0 {
-							if c := table.short1[first]; c != fsstEscapeCode {
-								code, n = c, 1
-							}
-						}
-						if code == fsstEscapeCode {
-							n = 1
-						}
-					}
-				} else {
-					code, n = table.findLongest(r[i:])
-				}
-				var curSym fsstSymbol
-				if code == fsstEscapeCode {
-					curSym = fsstSymbol{val: uint64(r[i]), len: 1}
-					i++
-				} else {
-					singleCount[code]++
-					curSym = fsstSymbol{val: table.vals[code], len: table.lens[code]}
-					i += n
-				}
-				if prevSym.len > 0 && prevSym.len+curSym.len <= fsstMaxSymLen {
-					merged := fsstSymbol{
-						val: prevSym.val | (curSym.val << (uint(prevSym.len) * 8)),
-						len: prevSym.len + curSym.len,
-					}
-					pairCount.inc(merged)
-				}
-				prevSym = curSym
 			}
 		}
 
@@ -1252,31 +1312,52 @@ func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
 			gain := uint64(s.count) * uint64(sym.len)
 			candsMap.setMax(sym, gain)
 		}
-		cands := sc.cands[:0]
+		// Stream candidates directly into a bounded top-K min-heap (K = fsstMaxSymbols)
+		// so we select the exact same top 255 winners in O(M + K log K) instead of
+		// copying and sorting all M candidates with pdqsortCmpFunc.
+		var topHeap [fsstMaxSymbols]fsstCand
+		heapLen := 0
 		for _, idx := range candsMap.active {
 			s := candsMap.slots[idx]
-			cands = append(cands, fsstCand{
+			cand := fsstCand{
 				sym:  fsstSymbol{val: s.val, len: uint8(s.genLen & 0xf)},
 				gain: s.gain,
-			})
+			}
+			if heapLen < fsstMaxSymbols {
+				topHeap[heapLen] = cand
+				// Sift up: keep worst candidate at index 0.
+				i := heapLen
+				heapLen++
+				for i > 0 {
+					p := (i - 1) >> 1
+					if !fsstCandBetter(topHeap[p], topHeap[i]) {
+						break
+					}
+					topHeap[p], topHeap[i] = topHeap[i], topHeap[p]
+					i = p
+				}
+				continue
+			}
+			if fsstCandBetter(cand, topHeap[0]) {
+				topHeap[0] = cand
+				fsstMinHeapSiftDown(topHeap[:], 0)
+			}
 		}
-		slices.SortFunc(cands, func(a, b fsstCand) int {
-			if a.gain != b.gain {
-				return cmp.Compare(b.gain, a.gain)
+		// Pop min-heap in reverse order to yield winners sorted best-first
+		// with zero slices.SortFunc / pdqsortCmpFunc overhead.
+		var ordered [fsstMaxSymbols]fsstCand
+		rem := heapLen
+		for k := heapLen - 1; k >= 0; k-- {
+			ordered[k] = topHeap[0]
+			rem--
+			if rem > 0 {
+				topHeap[0] = topHeap[rem]
+				fsstMinHeapSiftDown(topHeap[:rem], 0)
 			}
-			if a.sym.len != b.sym.len {
-				return cmp.Compare(b.sym.len, a.sym.len)
-			}
-			return cmp.Compare(a.sym.val, b.sym.val)
-		})
-		sc.cands = cands
-
+		}
 		next.reset()
-		for _, c := range cands {
-			if next.count >= fsstMaxSymbols {
-				break
-			}
-			next.add(c.sym)
+		for k := range heapLen {
+			next.add(ordered[k].sym)
 		}
 		for _, e := range bytesList {
 			if next.count >= fsstMaxSymbols {

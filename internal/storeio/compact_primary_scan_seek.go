@@ -72,20 +72,18 @@ func (s *compactStreamSequentialState) seek(v *compactStreamView, row int) {
 				if next.width > 64 || within*next.width > (len(v.data)-next.cursor)*8 {
 					return
 				}
-			}
-			for i := 1; i < within; i++ {
-				var u uint64
-				if packed {
-					u = compactReadBits(v.data[next.cursor:], (i-1)*next.width, next.width)
-				} else {
+				if within > 1 && next.width > 0 {
+					next.value = decodePackedDeltaSteps(next.value, v.data[next.cursor:], next.width, within-1)
+				}
+			} else {
+				for i := 1; i < within; i++ {
 					value, n, ok := readCompactUvarint(v.data[next.cursor:])
 					if !ok {
 						return
 					}
-					u = value
 					next.cursor += n
+					next.value += int64(value>>1) ^ -int64(value&1)
 				}
-				next.value += int64(u>>1) ^ -int64(u&1)
 			}
 		}
 	case compactStreamAlphabet:
@@ -115,17 +113,31 @@ func (s *compactStreamSequentialState) seek(v *compactStreamView, row int) {
 		}
 		next.lengthBit = next.cursor * 8
 		next.bit = (next.cursor + lengthBytes) * 8
-		for i := 0; i < row%compactStreamRestart; i++ {
-			length := base + compactReadBits(v.data, next.lengthBit, next.width)
+		steps := row % compactStreamRestart
+		lw := next.width
+		lBit := next.lengthBit
+		valBit := next.bit
+		maxBit := len(v.data) * 8
+		elemW := int(v.width)
+		for range steps {
+			var delta uint64
+			if lw <= 8 && (lBit&7)+lw <= 8 {
+				delta = uint64((v.data[lBit>>3] >> uint(lBit&7)) & ((1 << uint(lw)) - 1))
+			} else {
+				delta = compactReadBits(v.data, lBit, lw)
+			}
+			length := base + delta
 			if length > CommonPrimaryLeafMaxExtentBytes {
 				return
 			}
-			next.lengthBit += next.width
-			next.bit += int(length) * int(v.width)
-			if next.bit > len(v.data)*8 {
+			lBit += lw
+			valBit += int(length) * elemW
+			if valBit > maxBit {
 				return
 			}
 		}
+		next.lengthBit = lBit
+		next.bit = valBit
 	default:
 		return
 	}
