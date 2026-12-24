@@ -586,3 +586,61 @@ func runIngestFaultWorkload(t *testing.T, options Options, fc *faultController, 
 	_ = file.Close()
 	return res, journal
 }
+
+// TestIngestSortedIndexedLeavesPostLoadHeadroom verifies that sorted ingest
+// into an exact-indexed table leaves slot headroom on output leaves (including
+// the trailing leaf of a 500-row chunk that previously landed at 244/256), so
+// an immediate post-load burst of 100 sequential autocommit puts executes
+// without a structural leaf split or extra barrier/root/header sync.
+func TestIngestSortedIndexedLeavesPostLoadHeadroom(t *testing.T) {
+	options := syncPrimaryJournalTestOptions()
+	options.Indexes = []store.IndexDefinition{
+		{Name: "g", Paths: []string{"/g"}},
+	}
+	coll, file, _ := newIngestTable(t, options)
+	defer file.Close()
+	defer coll.Close()
+	r := rand.New(rand.NewSource(17))
+	model := map[string]string{}
+	const chunk = 500
+	const chunks = 4
+	nextID := 0
+	for range chunks {
+		rows := make([]ingestRow, 0, chunk)
+		for range chunk {
+			k := ingestKey(nextID)
+			v := ingestIndexedValue(r, nextID, nextID+1, 100)
+			rows = append(rows, ingestRow{key: k, value: v})
+			model[k] = v
+			nextID++
+		}
+		if _, err := coll.IngestSorted(&sliceIngestSource{rows: rows}); err != nil {
+			t.Fatalf("ingest chunk: %v", err)
+		}
+	}
+	before := coll.Stats()
+	for i := range 100 {
+		k := ingestKey(nextID)
+		v := ingestIndexedValue(r, nextID, nextID+1, 100)
+		if _, err := coll.Put([]byte(k), []byte(v)); err != nil {
+			t.Fatalf("post-load put %d: %v", i, err)
+		}
+		model[k] = v
+		nextID++
+	}
+	after := coll.Stats()
+	if got := after.PrimaryLeafSplits - before.PrimaryLeafSplits; got != 0 {
+		t.Fatalf("post-load inserts triggered %d leaf splits, want 0", got)
+	}
+	if got := after.DeviceDataBarrierSyncs - before.DeviceDataBarrierSyncs; got != 0 {
+		t.Fatalf("post-load inserts triggered %d data barriers, want 0", got)
+	}
+	if got := after.DeviceRootSyncs - before.DeviceRootSyncs; got != 0 {
+		t.Fatalf("post-load inserts triggered %d root syncs, want 0", got)
+	}
+	if got := after.JournalHeaderSyncs - before.JournalHeaderSyncs; got != 0 {
+		t.Fatalf("post-load inserts triggered %d journal header syncs, want 0", got)
+	}
+	checkIngestContent(t, coll, model)
+	assertFoldMatchesRebuild(t, coll, "post-load")
+}

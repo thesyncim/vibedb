@@ -121,6 +121,10 @@ const (
 	// ingestFullLeafBytes: a leaf at least this large is full enough that rows
 	// beyond its last key start a new leaf instead of rewriting it.
 	ingestFullLeafBytes = 32 << 10
+	// ingestIndexedFillRows targets 75% fill (192 of 256 slots) when bulk
+	// ingesting into a table with stable posting slots, leaving B-tree
+	// headroom so post-load inserts avoid immediate structural split barriers.
+	ingestIndexedFillRows = storeio.CommonPrimaryLeafWideSlots * 3 / 4
 )
 
 // errIngestTabletFull aborts a step whose splice needs more leaves than its
@@ -261,7 +265,7 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 	ws := getIngestWorkspace()
 	ws.reset(src)
 	if primarySlotGeometryMaintained(c.state.Load().root) {
-		ws.rows = storeio.CommonPrimaryLeafWideSlots
+		ws.rows = ingestIndexedFillRows
 	}
 	if c.primaryExactActive() {
 		if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
