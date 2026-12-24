@@ -79,36 +79,46 @@ type fileSmallScan struct {
 	rawNumMap   []int
 
 	// Reusable scratch for direct mask-projected compact-stripe extraction.
-	maskProj        storeio.MaskProjectScratch
-	maskProjPlan    *plan
-	maskProjKeys    []string
-	maskValColMap   []int
-	maskNumColMap   []int
-	maskValNeedsRaw []bool
-	maskNumNeedsRaw []bool
-	maskText        []byte
-	maskSpans       []maskProjectedSpan
-	maskNumSpans    []maskProjectedSpan
-	maskRows        int
-	maskFellBack    bool
-	maskBatchFn     func(sc *storeio.MaskProjectScratch) error
-	maskRawFn       func(key, value []byte) error
-	maskAggBatchFn  func(sc *storeio.MaskProjectScratch) error
-	maskAgg         maskSingleRowAggPlan
-	maskAggCounts   [8]int
-	maskAggSums     [8]int64
-	maskAggNumN     [8]int
+	maskProj         storeio.MaskProjectScratch
+	maskProjPlan     *plan
+	maskProjKeys     []string
+	maskValColMap    []int
+	maskNumColMap    []int
+	maskValNeedsRaw  []bool
+	maskNumNeedsRaw  []bool
+	maskText         []byte
+	maskSpans        []maskProjectedSpan
+	maskNumSpans     []maskProjectedSpan
+	maskRows         int
+	maskFellBack     bool
+	maskBatchFn      func(sc *storeio.MaskProjectScratch) error
+	maskRawFn        func(key, value []byte) error
+	maskAggBatchFn   func(sc *storeio.MaskProjectScratch) error
+	maskGroupBatchFn func(sc *storeio.MaskProjectScratch) error
+	maskGroup        *maskGroupAggState
+	maskAgg          maskSingleRowAggPlan
+	maskAggCounts    [8]int
+	maskAggSums      [8]int64
+	maskAggNumN      [8]int
+	maskProjCovered  [store.MaxIndexColumns]string
+	maskProjCoveredN int
+	maskProjMode     uint8 // 0=full, 1=singleRowAgg, 2=groupAgg
 
 	// Reusable scratch for ordered composite-index Top-K early-stop scans.
-	orderedTopK  durable.OrderedTopKScratch
-	topKRowVals  [][]scalar
-	topKRowSlots []scalar
-	topKOutCells []scalar
-	topKOutSpans []maskProjectedSpan
-	topKOutText  []byte
-	topKOutRows  int
-	topKOutCols  int
-	topKRowFn    func(key []byte, vals []storeio.CompactPointValue) (bool, error)
+	orderedTopK   durable.OrderedTopKScratch
+	topKRowVals   [][]scalar
+	topKRowSlots  []scalar
+	topKOutCells  []scalar
+	topKOutSpans  []maskProjectedSpan
+	topKOutText   []byte
+	topKOutRows   int
+	topKOutCols   int
+	topKRowFn     func(key []byte, vals []storeio.CompactPointValue) (bool, error)
+	topKConst     []scalar
+	topKIsConst   []bool
+	topKConstBuf  []byte
+	topKPrefixIdx int
+	topKPrefixLen int
 }
 
 type maskProjectedSpan struct {
@@ -151,6 +161,7 @@ func compileMaskSingleRowAgg(
 	p *plan,
 	valMap []int,
 	numMap []int,
+	coveredEq []string,
 ) (maskSingleRowAggPlan, bool) {
 	var out maskSingleRowAggPlan
 	if !p.singleRow || p.grouped || len(p.order) != 0 ||
@@ -182,27 +193,34 @@ func compileMaskSingleRowAgg(
 	}
 	out.colCount = len(p.columns)
 	if p.where != nil {
-		if !appendMaskAggPreds(&out, p.where, valMap) {
+		if !appendMaskAggPreds(&out, p.where, p.valuePaths, valMap, coveredEq) {
 			return out, false
 		}
 	}
 	return out, true
 }
 
-func appendMaskAggPreds(out *maskSingleRowAggPlan, node *compiledPredicate, valMap []int) bool {
+func appendMaskAggPreds(out *maskSingleRowAggPlan, node *compiledPredicate, valuePaths []compiledPath, valMap []int, coveredEq []string) bool {
 	if node == nil {
 		return true
 	}
 	switch node.kind {
 	case predAnd:
 		for _, kid := range node.kids {
-			if !appendMaskAggPreds(out, kid, valMap) {
+			if !appendMaskAggPreds(out, kid, valuePaths, valMap, coveredEq) {
 				return false
 			}
 		}
 		return true
 	case predCmp:
-		if out.predCount >= len(out.preds) || node.col < 0 || node.col >= len(valMap) {
+		if node.col < 0 || node.col >= len(valMap) {
+			return false
+		}
+		if node.op == Eq && isSafeCoveredLiteral(node.lit) &&
+			isCoveredEqCol(valuePaths[node.col].indexPath(), coveredEq) {
+			return true
+		}
+		if out.predCount >= len(out.preds) {
 			return false
 		}
 		col := valMap[node.col]
@@ -1315,13 +1333,51 @@ func (p *plan) tryRunFileMasksProjected(
 	if s.maskBatchFn == nil {
 		s.maskBatchFn = s.onMaskProjectedBatch
 		s.maskAggBatchFn = s.onMaskProjectedAggBatch
+		s.maskGroupBatchFn = s.onMaskProjectedGroupAggBatch
 		s.maskRawFn = s.onMaskProjectedRaw
 	}
-	if s.maskProjPlan != p {
+	coveredEq := e.Workspace.storeCoveredEqCols[:e.Workspace.storeCoveredEqCount]
+	coveredSame := s.maskProjCoveredN == len(coveredEq)
+	if coveredSame {
+		for i := range coveredEq {
+			if s.maskProjCovered[i] != coveredEq[i] {
+				coveredSame = false
+				break
+			}
+		}
+	}
+	// Decide whether a column can be omitted because an exact index prefix already proved col = const.
+	isSkippedPredOnlyCol := func(vpIdx int) bool {
+		if !p.singleRow && !p.grouped {
+			return false
+		}
+		if len(coveredEq) == 0 || !isCoveredEqCol(p.valuePaths[vpIdx].indexPath(), coveredEq) {
+			return false
+		}
+		// Never skip a column referenced by SELECT, GROUP BY, or ORDER BY.
+		for _, gc := range p.groupCols {
+			if gc == vpIdx {
+				return false
+			}
+		}
+		for _, col := range p.columns {
+			if col.value == vpIdx {
+				return false
+			}
+		}
+		// Verify p.where references vpIdx only in top-level AND equality conjuncts with safe literals.
+		return predOnlySafeEqOnCol(p.where, vpIdx)
+	}
+	if s.maskProjPlan != p || !coveredSame || s.maskProjMode != 1 {
 		keys := s.maskProjKeys[:0]
 		valMap := resize(s.maskValColMap, len(p.valuePaths))
 		valRaw := resize(s.maskValNeedsRaw, len(p.valuePaths))
 		for i, vp := range p.valuePaths {
+			if isSkippedPredOnlyCol(i) {
+				valMap[i] = -1
+				valRaw[i] = false
+				continue
+			}
 			name := vp.name
 			found := -1
 			for j := range keys {
@@ -1364,6 +1420,9 @@ func (p *plan) tryRunFileMasksProjected(
 		s.maskNumColMap = numMap
 		s.maskValNeedsRaw = valRaw
 		s.maskNumNeedsRaw = numRaw
+		s.maskProjCoveredN = len(coveredEq)
+		copy(s.maskProjCovered[:], coveredEq)
+		s.maskProjMode = 1
 	}
 
 	s.p, s.e, s.stats, s.opts, s.ordered, s.covered, s.payload = p, e, *stats, opts, false, false, 0
@@ -1436,7 +1495,7 @@ func (p *plan) tryRunFileMasksProjected(
 		lower, upper, lowerExclusive = span.lower, span.upper, span.lowerExclusive
 	}
 	var err error
-	if fusedAgg, aggOK := compileMaskSingleRowAgg(p, s.maskValColMap, s.maskNumColMap); aggOK {
+	if fusedAgg, aggOK := compileMaskSingleRowAgg(p, s.maskValColMap, s.maskNumColMap, coveredEq); aggOK {
 		s.maskAgg = fusedAgg
 		clear(s.maskAggCounts[:fusedAgg.colCount])
 		clear(s.maskAggSums[:fusedAgg.colCount])
@@ -1561,6 +1620,39 @@ func (p *plan) tryRunFileMasksProjected(
 	}
 	if vrtSchema != nil {
 		return false, nil
+	}
+	if fusedGrp, grpOK := compileMaskGroupAgg(p, s.maskValColMap, s.maskNumColMap, coveredEq); grpOK {
+		if s.maskGroup == nil {
+			s.maskGroup = &maskGroupAggState{}
+		}
+		s.maskGroup.plan = fusedGrp
+		s.maskGroup.reset()
+		e.file.overflow, err = snapshot.VisitMasksProjectedBounds(
+			masks, s.maskProjKeys, lower, upper, lowerExclusive,
+			&s.maskProj, e.file.overflow[:0], s.maskGroupBatchFn, s.maskRawFn,
+		)
+		if errors.Is(err, errFileSmallDeclined) || s.maskFellBack {
+			s.stats.RowsScanned, s.stats.Batches, s.stats.PeakBatchRows, s.stats.PeakBatchBytes, s.stats.BufferedBytes = 0, 0, 0, 0, 0
+			return false, nil
+		}
+		if err != nil {
+			return true, err
+		}
+		s.stats.RowsScanned = uint64(s.maskRows)
+		s.stats.PeakBatchRows = s.maskRows
+		s.stats.Workers = 1
+		s.stats.Batches = 1
+		if err := p.fillMaskGroupResult(&e.Result, s.maskGroup, e.Options.Cancel); err != nil {
+			return true, err
+		}
+		return true, s.work.checkCanceled()
+	}
+	// If any valuePath was skipped as covered-eq and neither fused path accepted
+	// the plan, decline cleanly rather than reading valMap[i] == -1.
+	for _, m := range s.maskValColMap {
+		if m < 0 {
+			return false, nil
+		}
 	}
 	e.file.overflow, err = snapshot.VisitMasksProjectedBounds(
 		masks, s.maskProjKeys, lower, upper, lowerExclusive,
@@ -1927,11 +2019,35 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 	if s.topKRowFn == nil {
 		s.topKRowFn = s.onOrderedTopKRow
 	}
-	if s.maskProjPlan != p {
+	if s.maskProjPlan != p || s.maskProjMode != 2 || s.topKPrefixIdx != bestIdxPos || s.topKPrefixLen != bestPrefixLen ||
+		len(s.topKConst) != len(p.valuePaths) || len(s.topKIsConst) != len(p.valuePaths) {
 		keys := s.maskProjKeys[:0]
 		valMap := resize(s.maskValColMap, len(p.valuePaths))
 		valRaw := resize(s.maskValNeedsRaw, len(p.valuePaths))
+		isConst := resize(s.topKIsConst, len(p.valuePaths))
+		constVals := resize(s.topKConst, len(p.valuePaths))
+		clear(isConst)
+		clear(constVals)
 		for i, vp := range p.valuePaths {
+			needRaw := predicateNeedsRaw(p.where, i)
+			valRaw[i] = needRaw
+			// Columns proven equal to a constant by the matched exact index
+			// prefix do not need to be decoded from each compact primary leaf.
+			if !needRaw {
+				pName := vp.indexPath()
+				covered := false
+				for m := range bestPrefixLen {
+					if indexes[bestIdxPos].Columns[m] == pName {
+						isConst[i] = true
+						valMap[i] = -1
+						covered = true
+						break
+					}
+				}
+				if covered {
+					continue
+				}
+			}
 			name := vp.name
 			found := -1
 			for j := range keys {
@@ -1945,15 +2061,33 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 				keys = append(keys, name)
 			}
 			valMap[i] = found
-			valRaw[i] = predicateNeedsRaw(p.where, i)
 		}
 		if len(keys) == 0 || len(keys) > 64 {
 			return Result{}, ExecStats{}, false, nil
 		}
 		s.maskProjPlan = p
+		s.topKPrefixIdx = bestIdxPos
+		s.topKPrefixLen = bestPrefixLen
 		s.maskProjKeys = keys
 		s.maskValColMap = valMap
 		s.maskValNeedsRaw = valRaw
+		s.topKIsConst = isConst
+		s.topKConst = constVals
+		s.maskProjMode = 2
+	}
+	// Refresh constant scalars on every call so parameterized plans never reuse stale bounds.
+	s.topKConstBuf = s.topKConstBuf[:0]
+	for i, vp := range p.valuePaths {
+		if !s.topKIsConst[i] {
+			continue
+		}
+		pName := vp.indexPath()
+		for m := range bestPrefixLen {
+			if indexes[bestIdxPos].Columns[m] == pName {
+				s.topKConst[i] = classifyRawInto(vibejson.RawValue{Src: bestPrefix[m].Src}, &s.topKConstBuf)
+				break
+			}
+		}
 	}
 
 	s.p, s.e, s.stats, s.opts, s.ordered, s.covered, s.payload = p, e, stats, n, false, false, 0
@@ -2068,6 +2202,10 @@ func (s *fileSmallScan) onOrderedTopKRow(key []byte, vals []storeio.CompactPoint
 	p := s.p
 	s.maskText = s.maskText[:0]
 	for ci := range p.valuePaths {
+		if ci < len(s.topKIsConst) && s.topKIsConst[ci] {
+			s.topKRowSlots[ci] = s.topKConst[ci]
+			continue
+		}
 		cv := vals[s.maskValColMap[ci]]
 		switch cv.Kind {
 		case storeio.CompactPointInt64:
@@ -2113,6 +2251,10 @@ func (s *fileSmallScan) onOrderedTopKRow(key []byte, vals []storeio.CompactPoint
 		vc := p.columns[col].value
 		if vc < 0 {
 			s.topKOutCells = append(s.topKOutCells, scalar{kind: kindNull})
+			continue
+		}
+		if vc < len(s.topKIsConst) && s.topKIsConst[vc] {
+			s.topKOutCells = append(s.topKOutCells, s.topKConst[vc])
 			continue
 		}
 		cv := vals[s.maskValColMap[vc]]
