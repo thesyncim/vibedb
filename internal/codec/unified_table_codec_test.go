@@ -222,3 +222,94 @@ func TestUnifiedTableCodecRacesCTR1AndXCR1(t *testing.T) {
 	t.Logf("UCT1 case2 (float CTR1): raw=%d enc=%d (%.2fx)", fltSt.RawBytes, fltSt.EncBytes, float64(fltSt.RawBytes)/float64(fltSt.EncBytes))
 	t.Logf("UCT1 case3 (nulls XCR1): raw=%d enc=%d (%.2fx)", nullSt.RawBytes, nullSt.EncBytes, float64(nullSt.RawBytes)/float64(nullSt.EncBytes))
 }
+
+func TestUnifiedTableEncodeZeroAllocAndByteParity(t *testing.T) {
+	const n = 512
+	k := make([]int64, n)
+	v := make([]int64, n)
+	txt := make([][]byte, n)
+	samples := [][]byte{
+		[]byte("POST /v1/orders/10042/item/3?region=us-east"),
+		[]byte("GET /v1/orders/20099/item/7?region=eu-west"),
+		[]byte("POST /v1/orders/30155/item/12?region=ap-south"),
+	}
+	for i := range n {
+		k[i] = int64(i * 3)
+		v[i] = int64((i % 16) * 100)
+		txt[i] = samples[i%len(samples)]
+	}
+
+	// Byte-for-byte parity between fresh and scratch-reusing CTR1 & GSH1 encoders.
+	treeCols := []TreeColumn{
+		{Kind: TreeInt64, Ints: k},
+		{Kind: TreeInt64, Ints: v},
+		{Kind: TreeBytes, Bytes: txt},
+	}
+	refTree, _, err := EncodeTreeInto(nil, treeCols)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var treeSc TreeEncodeScratch
+	gotTree, _, err := EncodeTreeWithScratchInto(nil, treeCols, &treeSc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(refTree, gotTree) {
+		t.Fatalf("CTR1 byte mismatch: ref=%d B got=%d B", len(refTree), len(gotTree))
+	}
+
+	refShred := MarshalShredInto(nil, txt)
+	var shredSc ShredEncodeScratch
+	gotShred := MarshalShredWithScratchInto(nil, txt, &shredSc)
+	if !bytes.Equal(refShred, gotShred) {
+		t.Fatalf("GSH1 byte mismatch: ref=%d B got=%d B", len(refShred), len(gotShred))
+	}
+
+	// Strict warm 0.00 allocs/run on EncodeUnifiedTableInto (CTR1 int64 + bytes).
+	cols := []UnifiedColumn{
+		{Kind: UnifiedInt64, Ints: k},
+		{Kind: UnifiedInt64, Ints: v},
+		{Kind: UnifiedBytes, Bytes: txt},
+	}
+	var sc UnifiedTableScratch
+	var dst []byte
+	dst, _, err = EncodeUnifiedTableInto(dst[:0], cols, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Warm once more for all scratch slices.
+	dst, _, err = EncodeUnifiedTableInto(dst[:0], cols, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := testing.AllocsPerRun(50, func() {
+		var e error
+		dst, _, e = EncodeUnifiedTableInto(dst[:0], cols, &sc)
+		if e != nil {
+			t.Fatal(e)
+		}
+	}); a != 0 {
+		t.Fatalf("warm EncodeUnifiedTableInto (CTR1 int64+bytes) allocated %.2f allocs/run, want 0", a)
+	}
+
+	// Strict warm 0.00 allocs/run on EncodeUnifiedTableInto (XCR1 nullable int64).
+	nulls := make([]byte, (n+7)/8)
+	nulls[0] = 0x15
+	nullCols := []UnifiedColumn{
+		{Kind: UnifiedInt64, Ints: k, Nulls: nulls},
+		{Kind: UnifiedInt64, Ints: v},
+	}
+	dst, _, err = EncodeUnifiedTableInto(dst[:0], nullCols, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := testing.AllocsPerRun(50, func() {
+		var e error
+		dst, _, e = EncodeUnifiedTableInto(dst[:0], nullCols, &sc)
+		if e != nil {
+			t.Fatal(e)
+		}
+	}); a != 0 {
+		t.Fatalf("warm EncodeUnifiedTableInto (XCR1 nulls) allocated %.2f allocs/run, want 0", a)
+	}
+}
