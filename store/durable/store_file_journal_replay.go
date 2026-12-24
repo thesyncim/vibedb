@@ -284,6 +284,13 @@ func (c *Table) verifyCoveredEntry(d *recoveryDifferences, kind uint16, key, val
 		match = found && bytes.Equal(raw, value)
 	case storeio.RecoveryRecordKindDelete:
 		match = !found
+	case storeio.RecoveryRecordKindFieldDelta:
+		op, operand, fieldKey, ok := storeio.DecodeRecoveryFieldDeltaValue(value)
+		if !ok || op != storeio.RecoveryFieldDeltaOpSetInt64 || !found {
+			return false
+		}
+		curVal, parsed := parseCanonicalJSONIntFieldValue(raw, fieldKey)
+		match = parsed && curVal == operand
 	default:
 		return false
 	}
@@ -334,7 +341,9 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 		if firstMulti == 0 || rec.Generation > rootGeneration {
 			return
 		}
-		if rec.Kind == storeio.RecoveryRecordKindPut || rec.Kind == storeio.RecoveryRecordKindDelete {
+		if rec.Kind == storeio.RecoveryRecordKindPut ||
+			rec.Kind == storeio.RecoveryRecordKindDelete ||
+			rec.Kind == storeio.RecoveryRecordKindFieldDelta {
 			keep = c.verifyCoveredEntry(&differences, rec.Kind, rec.Key, rec.Value)
 			return
 		}
@@ -447,6 +456,43 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	// prefix under narrower reopen limits, so "covered" alone cannot prove the
 	// complete conditional batch was applied.
 	replayCoveredAtomicSuffix := false
+	applyFieldDelta := func(key, value []byte) (newDoc []byte, present, unchanged bool, err error) {
+		op, operand, fieldKey, ok := storeio.DecodeRecoveryFieldDeltaValue(value)
+		if !ok {
+			return nil, false, false, fmt.Errorf("%w: corrupt field-delta payload", storeio.ErrRecoveryJournalRecord)
+		}
+		raw, found, readErr := c.AppendRawAdmitted(c.primaryLeafScratch[:0], key, defaultRecoveryLeafAdmission)
+		if readErr != nil {
+			return nil, false, false, readErr
+		}
+		if !found {
+			return nil, false, true, nil
+		}
+		c.primaryLeafScratch = raw
+		var fdOp FieldDeltaOp
+		switch op {
+		case storeio.RecoveryFieldDeltaOpAddInt64:
+			fdOp = FieldDeltaAddInt64
+		case storeio.RecoveryFieldDeltaOpSetInt64:
+			fdOp = FieldDeltaSetInt64
+		default:
+			return nil, false, false, fmt.Errorf("%w: unknown field-delta op %d", storeio.ErrRecoveryJournalRecord, op)
+		}
+		if cap(c.primaryUnifiedCanonical) < len(raw)+24 {
+			c.primaryUnifiedCanonical = make([]byte, 0, len(raw)+24)
+		}
+		splicedDoc, _, same, spliced := spliceCanonicalJSONIntField(
+			c.primaryUnifiedCanonical[:0], raw, fieldKey, fdOp, operand,
+		)
+		c.primaryUnifiedCanonical = splicedDoc
+		if !spliced {
+			return nil, false, false, fmt.Errorf("%w: field-delta splice failed", storeio.ErrRecoveryJournalRecord)
+		}
+		if same {
+			return nil, true, true, nil
+		}
+		return splicedDoc, true, false, nil
+	}
 	apply := func(kind uint16, key, value []byte) error {
 		switch kind {
 		case storeio.RecoveryRecordKindPut:
@@ -461,6 +507,21 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 				applied++
 			}
 			return delErr
+		case storeio.RecoveryRecordKindFieldDelta:
+			newDoc, present, same, fdErr := applyFieldDelta(key, value)
+			if fdErr != nil {
+				return fdErr
+			}
+			if !present || same {
+				applied++
+				return nil
+			}
+			owned := append([]byte(nil), newDoc...)
+			_, putErr := c.Put(key, owned)
+			if putErr == nil {
+				applied++
+			}
+			return putErr
 		default:
 			return fmt.Errorf("%w: unknown replay kind %d",
 				storeio.ErrRecoveryJournalRecord, kind)
@@ -470,7 +531,8 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 		for i := range rec.Entries {
 			kind := rec.Entries[i].Kind
 			if kind != storeio.RecoveryRecordKindPut &&
-				kind != storeio.RecoveryRecordKindDelete {
+				kind != storeio.RecoveryRecordKindDelete &&
+				kind != storeio.RecoveryRecordKindFieldDelta {
 				return fmt.Errorf(
 					"%w: unknown replay kind %d",
 					storeio.ErrRecoveryJournalRecord, kind,
@@ -498,7 +560,7 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 			entryErr := error(nil)
 			stableBatch := false
 			currentFound := false
-			if bypassUnique {
+			if bypassUnique && entry.Kind != storeio.RecoveryRecordKindFieldDelta {
 				state := c.state.Load()
 				currentFound, entryErr = c.containsPrimaryGraph(state, entry.Key)
 				stableBatch = entryErr == nil && currentFound
@@ -576,6 +638,19 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 				case storeio.RecoveryRecordKindDelete:
 					if err := batch.appendRecovery(
 						entry.Key, nil, true,
+					); err != nil {
+						return err
+					}
+				case storeio.RecoveryRecordKindFieldDelta:
+					newDoc, present, same, fdErr := applyFieldDelta(entry.Key, entry.Value)
+					if fdErr != nil {
+						return fdErr
+					}
+					if !present || same {
+						continue
+					}
+					if err := batch.appendRecovery(
+						entry.Key, newDoc, false,
 					); err != nil {
 						return err
 					}

@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -221,6 +222,275 @@ func (p *Prepared) ExecDirectPGv3Int64(
 		return 1, true, nil
 	}
 	return 0, true, nil
+}
+
+// ExecDirectPGv3Int64Batch executes K eligible single-PK integer-field UPDATEs
+// of the same prepared statement in one durable field-delta wave (one overlay
+// prepareBatch, one sorted compact binary field-delta WAL batch record, one
+// DataSync, and one snapshotGate fence), storing exact per-op affected row
+// counts into outAffected[:len(params)].
+//
+// Runs with 0 allocs/op warm for batches up to 16 ops. If all ops are
+// ineligible before execution, returns handled=false with zero side effects.
+// If only a subset falls back (e.g. int64 overflow on one row), each remaining
+// op is executed individually via p.Exec so callers observe exact per-op
+// semantics and errors without double-applying committed siblings.
+func (p *Prepared) ExecDirectPGv3Int64Batch(
+	ctx context.Context,
+	params [][2]int64,
+	paramCount int,
+	outAffected []int64,
+) (handled bool, err error) {
+	k := len(params)
+	if k == 0 {
+		return true, nil
+	}
+	if len(outAffected) < k {
+		return false, nil
+	}
+	if k == 1 {
+		aff, h, execErr := p.ExecDirectPGv3Int64(ctx, params[0], paramCount)
+		outAffected[0] = aff
+		return h, execErr
+	}
+	if p == nil || p.backend != nil || p.session == nil || p.session.conn == nil ||
+		p.closed || p.statement == nil {
+		return false, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false, nil
+	}
+	s := p.statement
+	c := p.session.conn
+	if p.session.state != SessionIdle || p.session.current != nil ||
+		c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
+		c.pointRead != nil || s.mutationCTE || s.mutation == nil ||
+		s.explain || s.referencesGraph || s.tempOp || s.hasTempDep ||
+		s.portal != nil || s.outputProcedure() != nil || s.views != nil ||
+		c.exec.Options.Graph != nil || c.requireDirectWriteAllowed() != nil ||
+		(c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
+		return false, nil
+	}
+	if s.tree == nil || s.tree.Kind != sqlast.KindUpdate || s.tree.Update == nil {
+		return false, nil
+	}
+	upd := s.tree.Update
+	if upd.Returning != nil || len(upd.OrderBy) != 0 ||
+		upd.Limit != nil || len(upd.Assignments) != 1 ||
+		upd.Filter == nil || upd.Filter.Where == nil || len(upd.Filter.From) != 1 ||
+		upd.Filter.From[0].Kind != sqlast.RelationTable ||
+		paramCount < 1 || paramCount > 2 {
+		return false, nil
+	}
+	db := c.db
+	if db == nil {
+		return false, nil
+	}
+	assign := &upd.Assignments[0]
+	targetCol := assign.Column
+	if targetCol == "" {
+		return false, nil
+	}
+	tableName := upd.Table
+
+	const inlineCap = 16
+	var (
+		scratch     *fastIntUpdateBatchScratch
+		ops         []durable.FieldDeltaBatchOp
+		keyStrs     []string
+		lockKeys    []string
+		tbl         *table
+		col         *durable.Table
+		acquiredCnt int
+	)
+	if k <= inlineCap {
+		scratch = fastIntUpdateBatchPool.Get().(*fastIntUpdateBatchScratch)
+		defer func() {
+			clear(scratch.ops[:k])
+			clear(scratch.keyStrs[:k])
+			clear(scratch.lockKeys[:k])
+			fastIntUpdateBatchPool.Put(scratch)
+		}()
+		ops = scratch.ops[:k]
+		keyStrs = scratch.keyStrs[:k]
+		lockKeys = scratch.lockKeys[:0]
+	} else {
+		ops = make([]durable.FieldDeltaBatchOp, k)
+		keyStrs = make([]string, k)
+		lockKeys = make([]string, 0, k)
+	}
+
+	var extraKeys [][]byte
+	for {
+		lockKeys = lockKeys[:0]
+		acquiredCnt = 0
+		db.mu.RLock()
+		if db.closed || db.catalogNeedsSettleLocked() {
+			db.mu.RUnlock()
+			return false, nil
+		}
+		tbl = db.tables[tableName]
+		if tbl == nil || tbl.collection == nil || tbl.meta == nil || tbl.isColumnar() {
+			db.mu.RUnlock()
+			return false, nil
+		}
+		if db.hasReferencingForeignKeysLocked(tableName) ||
+			(db.rangeIdx != nil && db.rangeIdx.hasExcludes(tableName)) {
+			db.mu.RUnlock()
+			return false, nil
+		}
+		epoch := db.layoutEpoch.Load()
+		entry, cached := fastIntUpdateCache.lookup(tableName, targetCol, tbl.meta, epoch, tbl)
+		if !cached {
+			var ok bool
+			entry, ok = validateFastIntUpdateCol(tableName, targetCol, tbl, epoch)
+			if !ok {
+				db.mu.RUnlock()
+				return false, nil
+			}
+			fastIntUpdateCache.store(entry)
+		}
+		for i := range k {
+			op, pkParamIdx, operand, ok := matchFastIntUpdateOperands(upd, assign, entry, params[i], paramCount)
+			if !ok {
+				db.mu.RUnlock()
+				return false, nil
+			}
+			var pkKey []byte
+			if i < inlineCap {
+				pkKey = orderedkey.AppendInt64Ascending(scratch.keys[i][:0], params[i][pkParamIdx])
+			} else {
+				if extraKeys == nil {
+					extraKeys = make([][]byte, k-inlineCap)
+				}
+				pkKey = orderedkey.AppendInt64Ascending(extraKeys[i-inlineCap][:0], params[i][pkParamIdx])
+				extraKeys[i-inlineCap] = pkKey
+			}
+			if len(pkKey) == 0 {
+				db.mu.RUnlock()
+				return false, nil
+			}
+			ks := byteview.String(pkKey)
+			ops[i] = durable.FieldDeltaBatchOp{
+				Key:      pkKey,
+				FieldKey: entry.fieldKey,
+				Op:       op,
+				Operand:  operand,
+			}
+			keyStrs[i] = ks
+			lockKeys = append(lockKeys, ks)
+		}
+		// Acquire unique keys in ascending order so concurrent batches cannot deadlock.
+		slices.Sort(lockKeys)
+		var waitCh <-chan struct{}
+		for i := range lockKeys {
+			if i > 0 && lockKeys[i] == lockKeys[i-1] {
+				continue
+			}
+			w, ok := tryAcquireInflightKey(tbl, lockKeys[i])
+			if !ok {
+				waitCh = w
+				break
+			}
+			lockKeys[acquiredCnt] = lockKeys[i]
+			acquiredCnt++
+		}
+		if waitCh != nil {
+			for j := acquiredCnt - 1; j >= 0; j-- {
+				releaseInflightKey(tbl, lockKeys[j])
+			}
+			db.mu.RUnlock()
+			if ctx != nil {
+				select {
+				case <-waitCh:
+				case <-ctx.Done():
+					return false, ctx.Err()
+				}
+			} else {
+				<-waitCh
+			}
+			continue
+		}
+		col = tbl.collection
+		db.mu.RUnlock()
+		break
+	}
+
+	batchErr := col.UpdateJSONIntFieldDirectBatch(ops)
+	drainNow := false
+	anyHandled := false
+	anyUnhandled := false
+	db.mu.RLock()
+	active := !db.closed && db.tables[tableName] == tbl
+	for i := range k {
+		if ops[i].Handled {
+			anyHandled = true
+			if ops[i].Updated && ops[i].Err == nil && active {
+				if !tbl.conflicts.recordWriteNoActiveAtomic() {
+					if enqueuePendingConflict(db, tableName, tbl, string(ops[i].Key), nil, 0) {
+						drainNow = true
+					}
+				}
+			}
+		} else {
+			anyUnhandled = true
+		}
+	}
+	db.mu.RUnlock()
+	if drainNow {
+		db.mu.Lock()
+		db.drainPendingConflictsLocked()
+		db.mu.Unlock()
+	}
+	for j := acquiredCnt - 1; j >= 0; j-- {
+		releaseInflightKey(tbl, lockKeys[j])
+	}
+
+	if !anyHandled {
+		return false, batchErr
+	}
+	for i := range k {
+		if ops[i].Err != nil {
+			return false, ops[i].Err
+		}
+		if ops[i].Handled {
+			if ops[i].Updated {
+				outAffected[i] = 1
+			} else {
+				outAffected[i] = 0
+			}
+		}
+	}
+	if anyUnhandled {
+		for i := range k {
+			if ops[i].Handled {
+				continue
+			}
+			var vals []any
+			if paramCount == 1 {
+				vals = []any{params[i][0]}
+			} else {
+				vals = []any{params[i][0], params[i][1]}
+			}
+			res, execErr := p.Exec(ctx, vals)
+			if execErr != nil {
+				return true, execErr
+			}
+			outAffected[i] = res.RowsAffected
+		}
+	}
+	return true, nil
+}
+
+type fastIntUpdateBatchScratch struct {
+	ops      [16]durable.FieldDeltaBatchOp
+	keys     [16][32]byte
+	keyStrs  [16]string
+	lockKeys [16]string
+}
+
+var fastIntUpdateBatchPool = sync.Pool{
+	New: func() any { return new(fastIntUpdateBatchScratch) },
 }
 
 func validateFastIntUpdateCol(

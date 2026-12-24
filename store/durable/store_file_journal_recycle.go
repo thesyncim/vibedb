@@ -388,13 +388,19 @@ func (c *Table) finishDepositLocked(before, mutations uint64, err error) (uint64
 func (c *Table) journalBeforePublishLocked(
 	deleting bool, generation uint64, key, value []byte,
 ) error {
-	if !c.syncJournalLane() || c.journalReplaying || c.journalBypass {
-		return nil
-	}
 	kind := uint16(storeio.RecoveryRecordKindPut)
 	if deleting {
 		kind = storeio.RecoveryRecordKindDelete
 		value = nil
+	}
+	return c.journalRecordBeforePublishLocked(kind, generation, key, value)
+}
+
+func (c *Table) journalRecordBeforePublishLocked(
+	kind uint16, generation uint64, key, value []byte,
+) error {
+	if !c.syncJournalLane() || c.journalReplaying || c.journalBypass {
+		return nil
 	}
 	before := c.journal.Cursor()
 	if _, err := c.journal.Append(kind, generation, key, value); err != nil {

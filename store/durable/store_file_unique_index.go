@@ -160,11 +160,15 @@ func (c *Table) validatePrimaryUniqueRecoveryBatch(
 	for i := range entries {
 		kind := entries[i].Kind
 		if kind != storeio.RecoveryRecordKindPut &&
-			kind != storeio.RecoveryRecordKindDelete {
+			kind != storeio.RecoveryRecordKindDelete &&
+			kind != storeio.RecoveryRecordKindFieldDelta {
 			return fmt.Errorf(
 				"%w: unknown replay kind %d",
 				storeio.ErrRecoveryJournalRecord, kind,
 			)
+		}
+		if kind == storeio.RecoveryRecordKindFieldDelta {
+			continue
 		}
 		tileID, bits, found, err := c.primaryUniqueCurrentPosting(
 			entries[i].Key,
@@ -202,7 +206,8 @@ func (c *Table) validatePrimaryUniqueRecoveryBatch(
 		}
 		for i := range entries {
 			entry := &entries[i]
-			if entry.Kind == storeio.RecoveryRecordKindDelete {
+			if entry.Kind == storeio.RecoveryRecordKindDelete ||
+				entry.Kind == storeio.RecoveryRecordKindFieldDelta {
 				continue
 			}
 			term, present, termErr := appendPrimaryUniqueDocumentTerm(
