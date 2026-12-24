@@ -1,0 +1,658 @@
+package pgwire
+
+import (
+	"bufio"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"time"
+
+	sqlast "github.com/thesyncim/vibedb/sql"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+)
+
+const (
+	binaryWireVersion uint16 = 1
+
+	binOpPrepare   byte = 1
+	binOpExecInt64 byte = 2
+	binOpClose     byte = 3
+
+	binFlagBinaryResult byte = 1 << 0
+
+	binStatusOK           byte = 0
+	binStatusError        byte = 1
+	binStatusAuthRequired byte = 2
+	binStatusTLSRequired  byte = 3
+	binStatusBadProtocol  byte = 4
+
+	binExecReq1Len  = 16
+	binExecReq2Len  = 24
+	binReplyHdrLen  = 9
+	binMaxNameBytes = 256
+)
+
+var (
+	binaryWireMagic   = [8]byte{'V', 'D', 'B', '1', 0x00, 0x01, 0x00, 0x00}
+	binaryFormatSlice = [1]int16{formatBinary}
+	textFormatSlice   = [1]int16{formatText}
+
+	// ErrBinaryWireProtocol reports a malformed or unsupported VDB1 frame.
+	ErrBinaryWireProtocol = errors.New("pgwire: invalid binary wire frame")
+)
+
+func (s *session) peekBinaryWireMagic() (bool, error) {
+	if s.r == nil || s.r.br == nil {
+		return false, nil
+	}
+	if s.server != nil {
+		deadline(s.conn, s.conn.SetReadDeadline, s.server.opts.ReadTimeout)
+	}
+	p4, err := s.r.br.Peek(4)
+	if err != nil {
+		// Short/EOF connections fall straight through to normal startup handling.
+		if len(p4) > 0 && p4[0] == 'V' {
+			return false, err
+		}
+		return false, nil
+	}
+	if p4[0] != 'V' || p4[1] != 'D' || p4[2] != 'B' || p4[3] != '1' {
+		return false, nil
+	}
+	p8, err := s.r.br.Peek(8)
+	if err != nil {
+		return false, err
+	}
+	if len(p8) != 8 || p8[4] != 0x00 || p8[5] != 0x01 || p8[6] != 0x00 || p8[7] != 0x00 {
+		s.writeBinaryHandshakeErr(binStatusBadProtocol, "unsupported binary wire version or flags")
+		return true, ErrBinaryWireProtocol
+	}
+	_, _ = s.r.br.Discard(8)
+	return true, nil
+}
+
+func (s *session) writeBinaryHandshakeErr(status byte, msg string) {
+	if len(msg) > 1024 {
+		msg = msg[:1024]
+	}
+	var buf [3]byte
+	buf[0] = status
+	binary.BigEndian.PutUint16(buf[1:3], uint16(len(msg)))
+	_, _ = s.conn.Write(buf[:])
+	if len(msg) > 0 {
+		_, _ = io.WriteString(s.conn, msg)
+	}
+}
+
+func (s *session) binaryStartup() error {
+	var lenBuf [2]byte
+	if _, err := io.ReadFull(s.r.br, lenBuf[:]); err != nil {
+		return err
+	}
+	userLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if userLen == 0 || userLen > binMaxNameBytes {
+		s.writeBinaryHandshakeErr(binStatusBadProtocol, "invalid user length")
+		return ErrBinaryWireProtocol
+	}
+	var userBuf [binMaxNameBytes]byte
+	if _, err := io.ReadFull(s.r.br, userBuf[:userLen]); err != nil {
+		return err
+	}
+	if _, err := io.ReadFull(s.r.br, lenBuf[:]); err != nil {
+		return err
+	}
+	dbLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if dbLen > binMaxNameBytes {
+		s.writeBinaryHandshakeErr(binStatusBadProtocol, "invalid database length")
+		return ErrBinaryWireProtocol
+	}
+	var dbBuf [binMaxNameBytes]byte
+	if dbLen > 0 {
+		if _, err := io.ReadFull(s.r.br, dbBuf[:dbLen]); err != nil {
+			return err
+		}
+	}
+	if s.server.opts.RequireTLS {
+		s.writeBinaryHandshakeErr(binStatusTLSRequired, "TLS is required for this server")
+		return fatal(sqlstateInvalidAuthorization, "TLS is required for this server")
+	}
+	if _, isTrust := s.server.opts.Auth.(trustAuth); !isTrust {
+		s.writeBinaryHandshakeErr(binStatusAuthRequired, "binary wire requires trust authentication")
+		return fatal(sqlstateInvalidAuthorization, "binary wire requires trust authentication")
+	}
+	user := string(userBuf[:userLen])
+	database := string(dbBuf[:dbLen])
+	if database == "" {
+		database = user
+	}
+	if s.server.opts.Database != "" && database != s.server.opts.Database {
+		s.writeBinaryHandshakeErr(binStatusError, "database does not exist")
+		return fatal("3D000", fmt.Sprintf("database %q does not exist", database))
+	}
+	if err := s.reserveConnMem(); err != nil {
+		s.writeBinaryHandshakeErr(binStatusError, err.Error())
+		return err
+	}
+	s.user = user
+	s.database = database
+	s.typedResults = true
+	if !s.server.register(s) {
+		s.writeBinaryHandshakeErr(binStatusError, "too many connections")
+		return fatal(sqlstateTooManyConnections, "too many connections")
+	}
+	sqlSess, err := s.server.backend.NewSession(s.operationContext(), SessionIdentity{
+		User:     user,
+		Database: database,
+	})
+	if err != nil {
+		s.writeBinaryHandshakeErr(binStatusError, err.Error())
+		return err
+	}
+	s.sql = sqlSess
+	s.bindCancellationCheck()
+	s.binaryMode = true
+	s.refreshIdleActivityState()
+
+	if _, err := s.conn.Write([]byte{binStatusOK}); err != nil {
+		return err
+	}
+	return nil
+}
+
+// binaryLoop runs a binary-mode session when the reactor pool is unavailable
+// (for example on Windows).
+func (s *session) binaryLoop() error {
+	for s.runOneBinaryTurn() {
+	}
+	return nil
+}
+
+func (s *session) writeBinaryError(status byte, msg string) error {
+	if len(msg) > 4096 {
+		msg = msg[:4096]
+	}
+	var hdr [5]byte
+	hdr[0] = status
+	binary.BigEndian.PutUint32(hdr[1:5], uint32(len(msg)))
+	if _, err := s.conn.Write(hdr[:]); err != nil {
+		return err
+	}
+	if len(msg) > 0 {
+		_, err := io.WriteString(s.conn, msg)
+		return err
+	}
+	return nil
+}
+
+func (s *session) runOneBinaryTurn() bool {
+	if s.server != nil {
+		s.refreshReadDeadline(s.idleSessionTimeout)
+	}
+	op, err := s.r.br.ReadByte()
+	if err != nil {
+		return false
+	}
+	switch op {
+	case binOpClose:
+		s.terminated = true
+		return false
+
+	case binOpPrepare:
+		var lenBuf [4]byte
+		if _, err := io.ReadFull(s.r.br, lenBuf[:]); err != nil {
+			return false
+		}
+		sqlLen := int(binary.BigEndian.Uint32(lenBuf[:]))
+		if sqlLen <= 0 || sqlLen > maxMessageBody {
+			_ = s.writeBinaryError(binStatusBadProtocol, "invalid prepare SQL length")
+			return false
+		}
+		sqlBuf := make([]byte, sqlLen)
+		if _, err := io.ReadFull(s.r.br, sqlBuf); err != nil {
+			return false
+		}
+		sqlText := string(sqlBuf)
+		stmt, perr := s.prepareBinaryStatement(sqlText)
+		if perr != nil {
+			_ = s.writeBinaryError(binStatusError, perr.Error())
+			return true
+		}
+		stmtID := uint32(len(s.binaryStmts))
+		s.binaryStmts = append(s.binaryStmts, stmt)
+
+		nCols := len(stmt.directColOIDs)
+		if nCols == 0 {
+			nCols = len(stmt.cols)
+		}
+		resp := make([]byte, 7+4*nCols)
+		resp[0] = binStatusOK
+		binary.BigEndian.PutUint32(resp[1:5], stmtID)
+		binary.BigEndian.PutUint16(resp[5:7], uint16(nCols))
+		for i := range nCols {
+			var oid uint32
+			if i < len(stmt.directColOIDs) {
+				oid = uint32(stmt.directColOIDs[i])
+			} else {
+				oid = uint32(stmt.cols[i].typ.oid)
+			}
+			binary.BigEndian.PutUint32(resp[7+4*i:11+4*i], oid)
+		}
+		if _, err := s.conn.Write(resp); err != nil {
+			return false
+		}
+		return true
+
+	case binOpExecInt64:
+		var hdr [23]byte
+		if _, err := io.ReadFull(s.r.br, hdr[:15]); err != nil {
+			return false
+		}
+		flags := hdr[0]
+		nParams := int(binary.BigEndian.Uint16(hdr[1:3]))
+		stmtID := binary.BigEndian.Uint32(hdr[3:7])
+		var params [2]int64
+		if nParams > 2 {
+			_ = s.writeBinaryError(binStatusBadProtocol, "too many int64 parameters")
+			return false
+		}
+		params[0] = int64(binary.BigEndian.Uint64(hdr[7:15]))
+		if nParams == 2 {
+			if _, err := io.ReadFull(s.r.br, hdr[15:23]); err != nil {
+				return false
+			}
+			params[1] = int64(binary.BigEndian.Uint64(hdr[15:23]))
+		}
+		if int(stmtID) >= len(s.binaryStmts) || s.binaryStmts[stmtID] == nil {
+			_ = s.writeBinaryError(binStatusError, "unknown statement id")
+			return true
+		}
+		stmt := s.binaryStmts[stmtID]
+		return s.execBinaryWorker(stmt, flags, params, nParams)
+
+	default:
+		_ = s.writeBinaryError(binStatusBadProtocol, "unknown binary wire opcode")
+		return false
+	}
+}
+
+func (s *session) prepareBinaryStatement(sqlText string) (*prepared, error) {
+	if s.sql == nil {
+		return nil, errors.New("session closed")
+	}
+	return s.prepare("", sqlText, nil)
+}
+
+func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, nParams int) bool {
+	if stmt.runtime == nil {
+		_ = s.writeBinaryError(binStatusError, "statement closed")
+		return true
+	}
+	if !stmt.runtime.ReturnsRows() {
+		kind := stmt.runtime.Kind()
+		if de, ok := stmt.runtime.(BackendDirectPGv3ExecInt64); ok && (kind == sqlast.KindUpdate || kind == sqlast.KindDelete) &&
+			(stmt.paramOrder == nil || (nParams == 1 && stmt.paramOrder[0] == 1) || (nParams == 2 && stmt.paramOrder[0] == 1 && stmt.paramOrder[1] == 2)) {
+			affected, handled, err := de.ExecDirectPGv3Int64(s.operationContext(), params, nParams)
+			if handled {
+				if err != nil {
+					_ = s.writeBinaryError(binStatusError, err.Error())
+					return true
+				}
+				var out [binReplyHdrLen]byte
+				out[0] = binStatusOK
+				binary.BigEndian.PutUint32(out[1:5], uint32(affected))
+				binary.BigEndian.PutUint32(out[5:9], 0)
+				_, werr := s.conn.Write(out[:])
+				return werr == nil
+			}
+		}
+		var argsBuf [16]any
+		args := argsBuf[:nParams]
+		if stmt.paramOrder != nil {
+			if len(stmt.paramOrder) > len(argsBuf) {
+				_ = s.writeBinaryError(binStatusBadProtocol, "too many bound parameter references")
+				return true
+			}
+			args = argsBuf[:len(stmt.paramOrder)]
+			for i, ord := range stmt.paramOrder {
+				if ord < 1 || ord > nParams {
+					_ = s.writeBinaryError(binStatusBadProtocol, "parameter ordinal out of range")
+					return true
+				}
+				args[i] = params[ord-1]
+			}
+		} else {
+			for i := range nParams {
+				args[i] = params[i]
+			}
+		}
+		res, err := stmt.runtime.Exec(s.operationContext(), args)
+		if err != nil {
+			_ = s.writeBinaryError(binStatusError, err.Error())
+			return true
+		}
+		var out [binReplyHdrLen]byte
+		out[0] = binStatusOK
+		binary.BigEndian.PutUint32(out[1:5], uint32(res.RowsAffected))
+		binary.BigEndian.PutUint32(out[5:9], 0)
+		_, werr := s.conn.Write(out[:])
+		return werr == nil
+	}
+
+	// Select: try direct path first (warms VRS1 cache on first call).
+	fmts := binaryFormatSlice[:]
+	if flags&binFlagBinaryResult == 0 {
+		fmts = textFormatSlice[:]
+	}
+	if dw, ok := stmt.runtime.(BackendDirectPGv3Int64Writer); ok && len(stmt.directColOIDs) != 0 &&
+		(stmt.paramOrder == nil || (nParams == 1 && stmt.paramOrder[0] == 1) || (nParams == 2 && stmt.paramOrder[0] == 1 && stmt.paramOrder[1] == 2)) {
+		base := s.w.buf[:0]
+		if cap(base) < binReplyHdrLen {
+			base = make([]byte, binReplyHdrLen, 256)
+		} else {
+			base = base[:binReplyHdrLen]
+		}
+		written, rows, handled, err := dw.WriteDirectPGv3Int64(
+			s.operationContext(),
+			base,
+			stmt.directColOIDs,
+			fmts,
+			params,
+			nParams,
+			inlineRejectFlush,
+		)
+		s.w.buf = written
+		if handled && err == nil {
+			written[0] = binStatusOK
+			binary.BigEndian.PutUint32(written[1:5], uint32(rows))
+			binary.BigEndian.PutUint32(written[5:9], uint32(len(written)-binReplyHdrLen))
+			_, werr := s.conn.Write(written)
+			s.w.buf = written[:0]
+			return werr == nil
+		}
+	}
+
+	// General cursor fallback (also primes VRS1 cache on first execution).
+	var args [2]any
+	for i := range nParams {
+		args[i] = params[i]
+	}
+	var br BackendRows
+	if err := stmt.runtime.QueryInto(s.operationContext(), args[:nParams], &br); err != nil {
+		_ = s.writeBinaryError(binStatusError, err.Error())
+		return true
+	}
+	defer br.Close()
+	s.rows.reset(stmt.cols, fmts)
+	out := append(s.w.buf[:0], 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	var rowCount uint32
+	for {
+		n, err := br.nextRun(64, &s.rows)
+		if err != nil {
+			s.w.buf = out[:0]
+			_ = s.writeBinaryError(binStatusError, err.Error())
+			return true
+		}
+		if n == 0 {
+			break
+		}
+		rowCount += uint32(n)
+		out, _, err = s.rows.appendRows(out, 0, n, retainedBuffer)
+		if err != nil {
+			s.w.buf = out[:0]
+			_ = s.writeBinaryError(binStatusError, err.Error())
+			return true
+		}
+	}
+	out[0] = binStatusOK
+	binary.BigEndian.PutUint32(out[1:5], rowCount)
+	binary.BigEndian.PutUint32(out[5:9], uint32(len(out)-binReplyHdrLen))
+	_, werr := s.conn.Write(out)
+	s.w.buf = out[:0]
+	return werr == nil
+}
+
+// tryBinaryExecInline executes one complete VDB1 binOpExecInt64 read-only
+// SELECT directly on the reactor goroutine into dst with zero allocations and
+// zero bufio overhead.
+func (s *session) tryBinaryExecInline(in, dst []byte) (out []byte, consumed int, ok bool) {
+	if len(in) < binExecReq1Len || in[0] != binOpExecInt64 {
+		return dst, 0, false
+	}
+	if s.sql == nil || s.sql.State() != sqldriver.SessionIdle || s.notifyPending.Load() {
+		return dst, 0, false
+	}
+	flags := in[1]
+	nParams := int(binary.BigEndian.Uint16(in[2:4]))
+	stmtID := binary.BigEndian.Uint32(in[4:8])
+	if nParams > 2 || int(stmtID) >= len(s.binaryStmts) {
+		return dst, 0, false
+	}
+	consumed = binExecReq1Len
+	var params [2]int64
+	params[0] = int64(binary.BigEndian.Uint64(in[8:16]))
+	if nParams == 2 {
+		if len(in) < binExecReq2Len {
+			return dst, 0, false
+		}
+		consumed = binExecReq2Len
+		params[1] = int64(binary.BigEndian.Uint64(in[16:24]))
+	}
+	stmt := s.binaryStmts[stmtID]
+	if stmt == nil || stmt.runtime == nil || !stmt.runtime.ReturnsRows() || len(stmt.directColOIDs) == 0 {
+		return dst, 0, false
+	}
+	if stmt.paramOrder != nil {
+		if len(stmt.paramOrder) != nParams {
+			return dst, 0, false
+		}
+		for i := range nParams {
+			if stmt.paramOrder[i] != i+1 {
+				return dst, 0, false
+			}
+		}
+	}
+	dw, isDirect := stmt.runtime.(BackendDirectPGv3Int64Writer)
+	if !isDirect {
+		return dst, 0, false
+	}
+	fmts := binaryFormatSlice[:]
+	if flags&binFlagBinaryResult == 0 {
+		fmts = textFormatSlice[:]
+	}
+	baseLen := len(dst)
+	if cap(dst)-baseLen < binReplyHdrLen+64 {
+		return dst, 0, false
+	}
+	start := append(dst, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	written, rows, handled, werr := dw.WriteDirectPGv3Int64(
+		s.operationContext(),
+		start,
+		stmt.directColOIDs,
+		fmts,
+		params,
+		nParams,
+		inlineRejectFlush,
+	)
+	if !handled || werr != nil {
+		return dst[:baseLen], 0, false
+	}
+	written[baseLen] = binStatusOK
+	binary.BigEndian.PutUint32(written[baseLen+1:baseLen+5], uint32(rows))
+	binary.BigEndian.PutUint32(written[baseLen+5:baseLen+9], uint32(len(written)-baseLen-binReplyHdrLen))
+	return written, consumed, true
+}
+
+// BinaryClient speaks the VDB1 compact binary wire protocol over TCP or AF_UNIX
+// against any pgwire.Server listener. Warm ExecInt64 and ExecInt64Pipeline calls
+// allocate 0 B/op.
+type BinaryClient struct {
+	conn   net.Conn
+	br     *bufio.Reader
+	reqBuf [16]byte
+	hdrBuf [binReplyHdrLen]byte
+	pipeTx []byte
+}
+
+// DialBinary connects to a pgwire.Server over network ("tcp" or "unix") and
+// negotiates VDB1 binary mode.
+func DialBinary(network, addr, user, database string) (*BinaryClient, error) {
+	conn, err := net.Dial(network, addr)
+	if err != nil {
+		return nil, err
+	}
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	var hs []byte
+	hs = append(hs, binaryWireMagic[:]...)
+	hs = binary.BigEndian.AppendUint16(hs, uint16(len(user)))
+	hs = append(hs, user...)
+	hs = binary.BigEndian.AppendUint16(hs, uint16(len(database)))
+	hs = append(hs, database...)
+	if _, err := conn.Write(hs); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	br := bufio.NewReaderSize(conn, 16<<10)
+	status, err := br.ReadByte()
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if status != binStatusOK {
+		var lbuf [2]byte
+		_, _ = io.ReadFull(br, lbuf[:])
+		msg := make([]byte, binary.BigEndian.Uint16(lbuf[:]))
+		_, _ = io.ReadFull(br, msg)
+		_ = conn.Close()
+		return nil, fmt.Errorf("pgwire binary auth failed (status=%d): %s", status, string(msg))
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return &BinaryClient{conn: conn, br: br}, nil
+}
+
+// Prepare compiles sql on the server and returns its integer stmtID and output
+// column OIDs.
+func (c *BinaryClient) Prepare(sql string) (uint32, []int32, error) {
+	req := make([]byte, 5+len(sql))
+	req[0] = binOpPrepare
+	binary.BigEndian.PutUint32(req[1:5], uint32(len(sql)))
+	copy(req[5:], sql)
+	if _, err := c.conn.Write(req); err != nil {
+		return 0, nil, err
+	}
+	status, err := c.br.ReadByte()
+	if err != nil {
+		return 0, nil, err
+	}
+	if status != binStatusOK {
+		return 0, nil, c.readBinaryErr(status)
+	}
+	var hdr [6]byte
+	if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	stmtID := binary.BigEndian.Uint32(hdr[0:4])
+	nCols := int(binary.BigEndian.Uint16(hdr[4:6]))
+	oids := make([]int32, nCols)
+	if nCols > 0 {
+		raw := make([]byte, 4*nCols)
+		if _, err := io.ReadFull(c.br, raw); err != nil {
+			return 0, nil, err
+		}
+		for i := range nCols {
+			oids[i] = int32(binary.BigEndian.Uint32(raw[4*i : 4*i+4]))
+		}
+	}
+	return stmtID, oids, nil
+}
+
+func (c *BinaryClient) readBinaryErr(status byte) error {
+	var lbuf [4]byte
+	if _, err := io.ReadFull(c.br, lbuf[:]); err != nil {
+		return err
+	}
+	msg := make([]byte, binary.BigEndian.Uint32(lbuf[:]))
+	if _, err := io.ReadFull(c.br, msg); err != nil {
+		return err
+	}
+	return fmt.Errorf("pgwire binary error (status=%d): %s", status, string(msg))
+}
+
+// ExecInt64 executes a single prepared statement taking one int64 parameter and
+// appends the packed binary row payload into dst with zero allocations warm.
+func (c *BinaryClient) ExecInt64(stmtID uint32, param int64, dst []byte) (uint32, []byte, error) {
+	c.reqBuf[0] = binOpExecInt64
+	c.reqBuf[1] = binFlagBinaryResult
+	binary.BigEndian.PutUint16(c.reqBuf[2:4], 1)
+	binary.BigEndian.PutUint32(c.reqBuf[4:8], stmtID)
+	binary.BigEndian.PutUint64(c.reqBuf[8:16], uint64(param))
+	if _, err := c.conn.Write(c.reqBuf[:]); err != nil {
+		return 0, dst, err
+	}
+	return c.readOneReply(dst)
+}
+
+func (c *BinaryClient) readOneReply(dst []byte) (uint32, []byte, error) {
+	if _, err := io.ReadFull(c.br, c.hdrBuf[:]); err != nil {
+		return 0, dst, err
+	}
+	if c.hdrBuf[0] != binStatusOK {
+		return 0, dst, fmt.Errorf("pgwire binary exec error (status=%d)", c.hdrBuf[0])
+	}
+	rows := binary.BigEndian.Uint32(c.hdrBuf[1:5])
+	plen := int(binary.BigEndian.Uint32(c.hdrBuf[5:9]))
+	start := len(dst)
+	if cap(dst)-start < plen {
+		grown := make([]byte, start, start+plen)
+		copy(grown, dst)
+		dst = grown
+	}
+	dst = dst[:start+plen]
+	if plen > 0 {
+		if _, err := io.ReadFull(c.br, dst[start:]); err != nil {
+			return 0, dst[:start], err
+		}
+	}
+	return rows, dst, nil
+}
+
+// ExecInt64Pipeline writes len(ids) 16-byte ExecInt64 requests in one Write
+// call and reads all replies back into dst with zero allocations warm.
+func (c *BinaryClient) ExecInt64Pipeline(stmtID uint32, ids []int64, dst []byte) (uint64, []byte, error) {
+	need := len(ids) * binExecReq1Len
+	if cap(c.pipeTx) < need {
+		c.pipeTx = make([]byte, need)
+	}
+	buf := c.pipeTx[:need]
+	for i, id := range ids {
+		off := i * binExecReq1Len
+		buf[off] = binOpExecInt64
+		buf[off+1] = binFlagBinaryResult
+		binary.BigEndian.PutUint16(buf[off+2:off+4], 1)
+		binary.BigEndian.PutUint32(buf[off+4:off+8], stmtID)
+		binary.BigEndian.PutUint64(buf[off+8:off+16], uint64(id))
+	}
+	if _, err := c.conn.Write(buf); err != nil {
+		return 0, dst, err
+	}
+	var total uint64
+	for range ids {
+		rows, next, err := c.readOneReply(dst)
+		if err != nil {
+			return total, next, err
+		}
+		total += uint64(rows)
+		dst = next
+	}
+	return total, dst, nil
+}
+
+// Close sends binOpClose and closes the underlying connection.
+func (c *BinaryClient) Close() error {
+	_, _ = c.conn.Write([]byte{binOpClose})
+	return c.conn.Close()
+}
