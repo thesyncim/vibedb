@@ -22,10 +22,11 @@ const (
 
 // CBOMultiWayRelation describes one base relation entering multi-way join ordering.
 type CBOMultiWayRelation struct {
-	TableID uint32
-	Stats   *storeio.VCS1StatsView
-	Preds   []CBOPredicate
-	Caps    CBOStorageCaps
+	TableID     uint32
+	Stats       *storeio.VCS1StatsView
+	Preds       []CBOPredicate
+	Caps        CBOStorageCaps
+	Correlation *CorrelationGraph // optional VCC2 MST correlation forest; nil adds zero overhead
 }
 
 // CBOJoinEdge describes one join predicate connecting two relations in [0..n-1].
@@ -243,6 +244,47 @@ func cboJoinMaskEpoch(epochs []uint64, mask uint16) uint64 {
 	return maxE
 }
 
+// cboRelationAccessChoice computes the single-table access choice for r,
+// refining multi-column conjunction selectivity through r.Correlation when
+// VCC2 MST metadata is attached (0 B/op, 0 allocs/op on both paths).
+func cboRelationAccessChoice(r *CBOMultiWayRelation, params CBOCostParams) CBOAccessChoice {
+	ac := ChooseAccessPath(r.Stats, r.Preds, r.Caps, params)
+	if r.Correlation == nil || r.Correlation.EdgeCount() == 0 || len(r.Preds) < 2 {
+		return ac
+	}
+	var cPreds [MaxCorrelationCols]CorrelationPred
+	n := len(r.Preds)
+	if n > MaxCorrelationCols {
+		n = MaxCorrelationCols
+	}
+	for i := range n {
+		p := r.Preds[i]
+		cPreds[i] = CorrelationPred{
+			Col:         int(p.ColID),
+			Selectivity: CBOSelectivity(r.Stats, p),
+		}
+	}
+	corrSel := EstimateJointSelectivity(r.Correlation, cPreds[:n])
+	for i := MaxCorrelationCols; i < len(r.Preds); i++ {
+		corrSel *= CBOSelectivity(r.Stats, r.Preds[i])
+	}
+	corrSel = clamp01(corrSel)
+	rows := float64(1000)
+	if r.Stats != nil && r.Stats.Verified && r.Stats.RowCount > 0 {
+		rows = float64(r.Stats.RowCount)
+	}
+	estRows := rows * corrSel
+	if estRows < 1 && corrSel > 0 {
+		estRows = 1
+	}
+	if r.Caps.HasLimit && float64(r.Caps.Limit) < estRows {
+		estRows = float64(r.Caps.Limit)
+	}
+	ac.Selectivity = corrSel
+	ac.EstimatedRows = estRows
+	return ac
+}
+
 // OptimizeJoinOrder computes a cost-optimal bushy PhysicalPlan DAG for multi-way
 // joins using VCS1 statistics. For n <= MaxCBODPRelations (10) it runs exact
 // bushy DPsub with zero heap allocations on warm scratch; larger join graphs
@@ -260,7 +302,13 @@ func OptimizeJoinOrder(in CBOJoinOrderInput, sc *CBODPScratch) (PhysicalPlan, bo
 	}
 	if n == 1 {
 		r := &in.Relations[0]
-		return BuildSingleTablePlan(r.TableID, r.Stats, r.Preds, r.Caps, params)
+		plan, ok := BuildSingleTablePlan(r.TableID, r.Stats, r.Preds, r.Caps, params)
+		if ok && r.Correlation != nil && r.Correlation.EdgeCount() > 0 && len(r.Preds) >= 2 && plan.Root >= 0 {
+			ac := cboRelationAccessChoice(r, params)
+			plan.Nodes[plan.Root].Selectivity = ac.Selectivity
+			plan.Nodes[plan.Root].EstRows = ac.EstimatedRows
+		}
+		return plan, ok
 	}
 	if n > MaxCBODPRelations {
 		return optimizeJoinOrderGreedy(in, params)
@@ -287,7 +335,7 @@ func optimizeJoinOrderDPSub(in CBOJoinOrderInput, params CBOCostParams, sc *CBOD
 	for i := range n {
 		sc.relAdj[i] = 0
 		r := &in.Relations[i]
-		ac := ChooseAccessPath(r.Stats, r.Preds, r.Caps, params)
+		ac := cboRelationAccessChoice(r, params)
 		w := float64(r.Caps.RowBytes)
 		if w <= 0 {
 			w = 64
@@ -551,7 +599,7 @@ func optimizeJoinOrderGreedy(in CBOJoinOrderInput, params CBOCostParams) (Physic
 	comps := make([]comp, n)
 	for i := range n {
 		r := &in.Relations[i]
-		ac := ChooseAccessPath(r.Stats, r.Preds, r.Caps, params)
+		ac := cboRelationAccessChoice(r, params)
 		w := float64(r.Caps.RowBytes)
 		if w <= 0 {
 			w = 64

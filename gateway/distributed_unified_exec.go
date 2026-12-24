@@ -155,25 +155,33 @@ type UnifiedCluster struct {
 	HyperScratch *query.HyperDPhypScratch
 
 	// Reusable scratch for 0.00 allocs/run warm execution.
-	rleSc      pipe.RLEGroupScratch
-	dictSc     pipe.DictJoinScratch
-	xcrSc      codec.XCR1Scratch
-	xcrDec     codec.XCR1Decoded
-	xcrCols    []codec.XCR1Column
-	wireBuf    bytes.Buffer
-	wireEnv    []byte
-	wireOut    wire.Frame
-	vwsWriter  *shardservice.ColumnarWireWriter
-	vwsReader  *shardservice.ColumnarWireReader
-	keyBuf     [8]byte
-	optNodes   [exprjit.MaxOps]exprjit.Node
-	peNodes    [exprjit.MaxOps]exprjit.Node
-	evalIn     exprjit.EvalInput
-	evalRes    exprjit.EvalResult
-	evalOutIdx []uint32
-	rangesBuf  [1]exprjit.ColRange
-	groupAggs  []pipe.GroupAgg
-	forBaseMin int64
+	rleSc        pipe.RLEGroupScratch
+	dictSc       pipe.DictJoinScratch
+	xcrSc        codec.XCR1Scratch
+	xcrDec       codec.XCR1Decoded
+	xcrCols      []codec.XCR1Column
+	wireBuf      bytes.Buffer
+	wireEnv      []byte
+	wireOut      wire.Frame
+	vwsWriter    *shardservice.ColumnarWireWriter
+	vwsReader    *shardservice.ColumnarWireReader
+	shardExec    *shardservice.ShardExprJITExecutor
+	irBuf        []byte
+	pjaBuf       []byte
+	mergedAgg    shardservice.MergedScalarAgg
+	shardView    shardservice.ShardColumnView
+	lastPackedQ  exprjit.PackedQuery
+	lastPackedCP *exprjit.CompiledPacked
+	hasPackedCP  bool
+	keyBuf       [8]byte
+	optNodes     [exprjit.MaxOps]exprjit.Node
+	peNodes      [exprjit.MaxOps]exprjit.Node
+	evalIn       exprjit.EvalInput
+	evalRes      exprjit.EvalResult
+	evalOutIdx   []uint32
+	rangesBuf    [1]exprjit.ColRange
+	groupAggs    []pipe.GroupAgg
+	forBaseMin   int64
 }
 
 // UnifiedClusterConfig configures an 8-shard UnifiedCluster.
@@ -202,6 +210,7 @@ func NewUnifiedCluster(cfg UnifiedClusterConfig) (*UnifiedCluster, error) {
 	}
 	c.vwsWriter = shardservice.NewColumnarWireWriter(&c.wireBuf, shardservice.ColumnarWireConfig{Stateful: true})
 	c.vwsReader = shardservice.NewColumnarWireReader(&c.wireBuf, shardservice.ColumnarWireConfig{Stateful: true})
+	c.shardExec = shardservice.NewShardExprJITExecutor(1 << 20)
 
 	regions := [][]byte{
 		[]byte("us-east-1"),
@@ -377,6 +386,16 @@ func (c *UnifiedCluster) Close() error {
 			}
 		}
 	}
+	if c.lastPackedCP != nil {
+		c.lastPackedCP.Release()
+		c.lastPackedCP = nil
+		c.hasPackedCP = false
+	}
+	if c.shardExec != nil {
+		if err := c.shardExec.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	return firstErr
 }
 
@@ -460,8 +479,14 @@ func (c *UnifiedCluster) EvalShardFilterAgg(
 	if _, err := exprjit.VerifyIR(&optProg); err != nil {
 		return out, err
 	}
-	cp, jitErr := c.JITCache.Compile(&optProg)
-	useJIT := jitErr == nil
+	c.irBuf, err = exprjit.EncodeIRFrame(c.irBuf[:0], &optProg)
+	if err != nil {
+		return out, err
+	}
+	if c.shardExec == nil {
+		c.shardExec = shardservice.NewShardExprJITExecutor(1 << 20)
+	}
+	c.mergedAgg = shardservice.MergedScalarAgg{}
 
 	pq := exprjit.PackedQuery{
 		Width: 16,
@@ -471,10 +496,19 @@ func (c *UnifiedCluster) EvalShardFilterAgg(
 		Base:  c.forBaseMin,
 		Sink:  exprjit.SinkSumI64,
 	}
-	packedCP, err := exprjit.CompilePacked(pq)
-	if err != nil {
-		return out, err
+	if !c.hasPackedCP || c.lastPackedQ != pq {
+		nextPacked, pErr := exprjit.CompilePacked(pq)
+		if pErr != nil {
+			return out, pErr
+		}
+		if c.lastPackedCP != nil {
+			c.lastPackedCP.Release()
+		}
+		c.lastPackedCP = nextPacked
+		c.lastPackedQ = pq
+		c.hasPackedCP = true
 	}
+	packedCP := c.lastPackedCP
 
 	var peOut [exprjit.MaxOps]exprjit.Node
 	for _, sh := range c.Shards {
@@ -486,24 +520,17 @@ func (c *UnifiedCluster) EvalShardFilterAgg(
 		}
 		out.ShardsScanned++
 
-		c.evalIn.RowCount = sh.Rows
-		c.evalIn.RowBase = sh.RowBase
-		c.evalIn.Cols[0] = sh.ColI64
-		c.evalIn.F64Cols[1] = sh.ColF64
-		c.evalIn.Bitset = semiJoinBits
-		c.evalIn.BitsetBits = uint64(len(semiJoinBits) * 64)
-		c.evalRes = exprjit.EvalResult{}
-		if useJIT {
-			if err := cp.Eval(&c.evalIn, &c.evalRes); err != nil {
-				return out, err
-			}
-		} else {
-			if err := exprjit.EvalInterpreted(&optProg, &c.evalIn, &c.evalRes); err != nil {
-				return out, err
-			}
+		c.shardView.RowCount = sh.Rows
+		c.shardView.Cols[0] = sh.ColI64
+		c.shardView.F64Cols[1] = sh.ColF64
+		c.shardView.Bitset = semiJoinBits
+		c.pjaBuf, _, err = c.shardExec.ExecuteIRInto(c.pjaBuf[:0], c.irBuf, &c.shardView)
+		if err != nil {
+			return out, err
 		}
-		out.Count += c.evalRes.Count
-		out.Sum += c.evalRes.Sum
+		if err := shardservice.MergePartialAggInto(&c.mergedAgg, c.pjaBuf); err != nil {
+			return out, err
+		}
 
 		var pRes exprjit.EvalResult
 		if err := packedCP.Eval(sh.PackedU16, sh.Rows, sh.RowBase, c.evalOutIdx, &pRes); err != nil {
@@ -512,6 +539,8 @@ func (c *UnifiedCluster) EvalShardFilterAgg(
 		out.PackedCount += pRes.Count
 		out.PackedSum += pRes.Sum
 	}
+	out.Count = c.mergedAgg.Count
+	out.Sum = c.mergedAgg.SumI64
 	return out, nil
 }
 

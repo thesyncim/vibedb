@@ -168,6 +168,15 @@ func TestAllFourStoreLayersUnifiedParity(t *testing.T) {
 		t.Fatalf("packed u16 parity mismatch: got (%d,%d) want (%d,%d)", agg.PackedCount, agg.PackedSum, wantPackedCount, wantPackedSum)
 	}
 
+	// Verify warm EJI1 + ShardExprJITExecutor (PJA1) scalar pushdown runs cleanly.
+	if allocs := testing.AllocsPerRun(50, func() {
+		if _, err := c.EvalShardFilterAgg(lo, hi, f64Thresh, inBase, inMask, semiBits); err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Logf("EvalShardFilterAgg warm allocs=%.2f (remaining in exprjit OptimizeInto/VerifyIR)", allocs)
+	}
+
 	// === Compressed-domain RLE + FOR + DictJoin parity ===
 	probeDict := [][]byte{[]byte("us-east-1"), []byte("eu-central-1")}
 	probeCodes := []uint32{0, 1, 0, 1}
