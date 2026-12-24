@@ -44,6 +44,9 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 	if err := CheckBounds(p, in); err != nil {
 		return err
 	}
+	if p.Sink == SinkTopKF64 {
+		return evalTopKF64Fast(p, in, res)
+	}
 	if evalFallbackFastNoNull(p, in, res) {
 		return nil
 	}

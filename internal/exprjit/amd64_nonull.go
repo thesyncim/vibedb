@@ -378,14 +378,20 @@ func EmitAMD64NoNull(vp *VerifiedProgram) ([]byte, error) {
 				a.movImm64(x64RCX, 0)
 				a.cmovCC(x64CondAE, x64RDX, x64RCX)
 				storeNode(i, x64RDX)
-			case OpBitsetLookup:
+			case OpBitsetLookup, OpBitsetSlot:
+				ptrOff, bitsOff := uint32(offBitsetPtr), uint32(offBitsetBits)
+				if n.Op == OpBitsetSlot {
+					slot := int(n.Imm) & (MaxBitsets - 1)
+					ptrOff = uint32(offBitsetSlotsPtr + slot*8)
+					bitsOff = uint32(offBitsetSlotsBits + slot*8)
+				}
 				loadNode(x64RAX, int(n.A))
-				a.loadDisp32(x64RDX, x64RDI, offBitsetBits)
+				a.loadDisp32(x64RDX, x64RDI, bitsOff)
 				a.cmpRR(x64RAX, x64RDX)
 				oob := a.jccRel32(x64CondAE)
 				a.movRR(x64RCX, x64RAX)
 				a.shrImm(x64RCX, 6)
-				a.loadDisp32(x64R9, x64RDI, offBitsetPtr)
+				a.loadDisp32(x64R9, x64RDI, ptrOff)
 				a.loadIdx8(x64RDX, x64R9, x64RCX)
 				a.movRR(x64RCX, x64RAX)
 				a.shrCL(x64RDX)

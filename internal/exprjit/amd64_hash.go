@@ -379,14 +379,23 @@ func EmitAMD64Hash(vp *VerifiedProgram) ([]byte, error) {
 			storeNode(i, x64RAX)
 			getNull(x64RAX, int(n.A))
 			setNullBit(i, x64RAX)
-		case OpBitsetLookup:
+		case OpBitsetLookup, OpBitsetSlot:
+			ptrOff, bitsOff := uint32(offBitsetPtr), uint32(offBitsetBits)
+			if n.Op == OpBitsetSlot {
+				slot := int(n.Imm)
+				if slot < 0 || slot >= MaxBitsets {
+					return nil, ErrInvalidIR
+				}
+				ptrOff = uint32(offBitsetSlotsPtr + slot*8)
+				bitsOff = uint32(offBitsetSlotsBits + slot*8)
+			}
 			loadNode(x64RAX, int(n.A))
-			a.loadDisp32(x64RDX, x64RDI, offBitsetBits)
+			a.loadDisp32(x64RDX, x64RDI, bitsOff)
 			a.cmpRR(x64RAX, x64RDX)
 			oob := a.jccRel32(x64CondAE)
 			a.movRR(x64RCX, x64RAX)
 			a.shrImm(x64RAX, 6)
-			a.loadDisp32(x64R9, x64RDI, offBitsetPtr)
+			a.loadDisp32(x64R9, x64RDI, ptrOff)
 			a.loadIdx8(x64RAX, x64R9, x64RAX)
 			a.shrCL(x64RAX)
 			a.movImm64(x64RDX, 1)

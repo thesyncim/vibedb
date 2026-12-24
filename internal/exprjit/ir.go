@@ -13,6 +13,8 @@ const (
 	MaxOps = 128
 	// MaxCols bounds the number of input int64 columns referenced by a program.
 	MaxCols = 8
+	// MaxBitsets bounds the number of multi-bitmap slots probed by OpBitsetSlot.
+	MaxBitsets = 8
 	// MaxGroups bounds the cardinality of SinkGroupCodeSum hash-free code tables.
 	MaxGroups = 65536
 	// MorselRows is the chunk size executed per native entry so Go safepoints
@@ -112,6 +114,7 @@ const (
 	OpF64IsNull      // float64 A IS NULL (always non-null bool)
 	OpF64IsNotNull   // float64 A IS NOT NULL (always non-null bool)
 	OpF64ToI64Trunc  // float64 -> int64 NaN/Inf/overflow-safe truncation
+	OpBitsetSlot     // bounds-checked multi-bitmap probe on EvalInput.Bitsets[Imm] (Imm in 0..7)
 	opMax
 )
 
@@ -133,6 +136,7 @@ const (
 	SinkProjectI64    // materialize int64 ValueNode into OutI64 + optional OutNulls
 	SinkProjectF64    // materialize float64 ValueNode into OutF64 + optional OutNulls
 	SinkFilterBitmask // materialize passing FilterNode rows into packed OutBitmask
+	SinkTopKF64       // inline min-heap keeping top-K highest float64 scores (ties: lowest row index)
 	sinkMax
 )
 
@@ -233,6 +237,7 @@ var opMeta = [opMax]OpMeta{
 	OpF64IsNull:      {Name: "F64IsNull", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullNever, FPEligible: true},
 	OpF64IsNotNull:   {Name: "F64IsNotNull", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullNever, FPEligible: true},
 	OpF64ToI64Trunc:  {Name: "F64ToI64Trunc", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict, FPEligible: true},
+	OpBitsetSlot:     {Name: "BitsetSlot", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict},
 }
 
 var sinkMeta = [sinkMax]SinkMeta{
@@ -249,6 +254,7 @@ var sinkMeta = [sinkMax]SinkMeta{
 	SinkProjectI64:          {Name: "ProjectI64", NeedsValue: true, ValueType: TypeInt64},
 	SinkProjectF64:          {Name: "ProjectF64", NeedsValue: true, ValueType: TypeFloat64, NeedsF64: true},
 	SinkFilterBitmask:       {Name: "FilterBitmask", NeedsValue: false, ValueType: TypeInvalid},
+	SinkTopKF64:             {Name: "TopKF64", NeedsValue: true, ValueType: TypeFloat64, NeedsF64: true},
 }
 
 // LookupOpMeta returns declarative metadata for op.
@@ -295,25 +301,30 @@ type Program struct {
 // EvalInput supplies borrowed columnar buffers and optional output slices.
 // Lengths are verified before every call (both interpreted and native).
 type EvalInput struct {
-	RowCount    int
-	RowBase     int
-	Cols        [MaxCols][]int64
-	F64Cols     [MaxCols][]float64 // optional float64 columns for OpF64ColRef
-	ColNulls    [MaxCols][]uint64  // optional LSB-first 64-bit word null masks (1 = NULL)
-	Bitset      []uint64           // read-only semi-join bitmap for OpBitsetLookup
-	BitsetBits  uint64             // logical bit length (0 => len(Bitset)*64)
-	OutIndices  []uint32           // required for SinkFilterIndices (len >= RowCount)
-	GroupSums   []int64            // required for SinkGroupCodeSum / SinkGroupMinMaxSumCount / SinkGroupCodeSumF64 (float64 bits)
-	GroupCounts []uint64           // required for SinkGroupCodeSum / SinkGroupMinMaxSumCount / SinkGroupCodeSumF64
-	GroupMins   []int64            // required for SinkGroupMinMaxSumCount
-	GroupMaxs   []int64            // required for SinkGroupMinMaxSumCount
-	HashKeys    []int64            // power-of-2 flat table for SinkHashGroupSum
-	HashSums    []int64            // power-of-2 sums for SinkHashGroupSum
-	HashCounts  []uint64           // power-of-2 counts (0 = empty sentinel, no reserved key!)
-	OutI64      []int64            // output column for SinkProjectI64 (len >= RowCount)
-	OutF64      []float64          // output column for SinkProjectF64 (len >= RowCount)
-	OutNulls    []uint64           // optional LSB-first null bitmap for SinkProjectI64/F64
-	OutBitmask  []uint64           // packed LSB-first selection bitmask for SinkFilterBitmask
+	RowCount        int
+	RowBase         int
+	Cols            [MaxCols][]int64
+	F64Cols         [MaxCols][]float64   // optional float64 columns for OpF64ColRef
+	ColNulls        [MaxCols][]uint64    // optional LSB-first 64-bit word null masks (1 = NULL)
+	Bitset          []uint64             // read-only semi-join bitmap for OpBitsetLookup
+	BitsetBits      uint64               // logical bit length (0 => len(Bitset)*64)
+	Bitsets         [MaxBitsets][]uint64 // read-only posting bitmaps for OpBitsetSlot
+	BitsetSlotsBits [MaxBitsets]uint64   // logical bit lengths per slot (0 => len(Bitsets[s])*64)
+	OutIndices      []uint32             // required for SinkFilterIndices (len >= RowCount)
+	GroupSums       []int64              // required for SinkGroupCodeSum / SinkGroupMinMaxSumCount / SinkGroupCodeSumF64 (float64 bits)
+	GroupCounts     []uint64             // required for SinkGroupCodeSum / SinkGroupMinMaxSumCount / SinkGroupCodeSumF64
+	GroupMins       []int64              // required for SinkGroupMinMaxSumCount
+	GroupMaxs       []int64              // required for SinkGroupMinMaxSumCount
+	HashKeys        []int64              // power-of-2 flat table for SinkHashGroupSum
+	HashSums        []int64              // power-of-2 sums for SinkHashGroupSum
+	HashCounts      []uint64             // power-of-2 counts (0 = empty sentinel, no reserved key!)
+	OutI64          []int64              // output column for SinkProjectI64 (len >= RowCount)
+	OutF64          []float64            // output column for SinkProjectF64 (len >= RowCount)
+	OutNulls        []uint64             // optional LSB-first null bitmap for SinkProjectI64/F64
+	OutBitmask      []uint64             // packed LSB-first selection bitmask for SinkFilterBitmask
+	TopK            int                  // maximum retained rows for SinkTopKF64
+	OutTopKIdx      []int32              // min-heap row indices for SinkTopKF64 (len >= TopK)
+	OutTopKScore    []float64            // min-heap float64 scores for SinkTopKF64 (len >= TopK)
 }
 
 // EvalResult receives scalar aggregate outputs or written index count.
@@ -332,69 +343,73 @@ type EvalResult struct {
 // batchArgs matches the fixed ABI layout shared by emit_arm64.go, emit_amd64.go,
 // and exec_unix.go. Every field is 8-byte aligned and contains zero Go pointers.
 type batchArgs struct {
-	RowCount      uint64           // offset 0
-	RowBase       uint64           // offset 8
-	Cols          [MaxCols]uintptr // offset 16 (64 B)
-	ColNulls      [MaxCols]uintptr // offset 80 (64 B)
-	OutCount      uint64           // offset 144
-	OutSum        int64            // offset 152
-	OutMin        int64            // offset 160
-	OutMax        int64            // offset 168
-	OutIndices    uintptr          // offset 176
-	GroupSums     uintptr          // offset 184
-	GroupCounts   uintptr          // offset 192
-	MaxGroups     uint64           // offset 200
-	Spill         uintptr          // offset 208
-	NullFlagPtr   uintptr          // offset 216 (optional [MaxOps]uint64? unused when bitmask)
-	ColHasNull    uint64           // offset 224 (bit c = 1 iff ColNulls[c] != 0)
-	HasMin        uint64           // offset 232 (1 iff OutMin/OutMax initialized)
-	GroupMins     uintptr          // offset 240
-	GroupMaxs     uintptr          // offset 248
-	BitsetPtr     uintptr          // offset 256 (read-only semi-join bitmap)
-	BitsetBits    uint64           // offset 264 (bounds limit in bits)
-	F64Cols       [MaxCols]uintptr // offset 272 (64 B)
-	HashKeysPtr   uintptr          // offset 336 (SinkHashGroupSum)
-	HashSumsPtr   uintptr          // offset 344 (SinkHashGroupSum)
-	HashCountsPtr uintptr          // offset 352 (SinkHashGroupSum)
-	HashCap       uint64           // offset 360 (power of 2)
-	HashOverflow  uint64           // offset 368 (1 if table full)
-	OutI64Ptr     uintptr          // offset 376 (SinkProjectI64)
-	OutF64Ptr     uintptr          // offset 384 (SinkProjectF64)
-	OutNullsPtr   uintptr          // offset 392 (optional SinkProjectI64/F64 null bitmap)
-	OutBitmaskPtr uintptr          // offset 400 (SinkFilterBitmask)
+	RowCount        uint64              // offset 0
+	RowBase         uint64              // offset 8
+	Cols            [MaxCols]uintptr    // offset 16 (64 B)
+	ColNulls        [MaxCols]uintptr    // offset 80 (64 B)
+	OutCount        uint64              // offset 144
+	OutSum          int64               // offset 152
+	OutMin          int64               // offset 160
+	OutMax          int64               // offset 168
+	OutIndices      uintptr             // offset 176
+	GroupSums       uintptr             // offset 184
+	GroupCounts     uintptr             // offset 192
+	MaxGroups       uint64              // offset 200
+	Spill           uintptr             // offset 208
+	NullFlagPtr     uintptr             // offset 216 (optional [MaxOps]uint64? unused when bitmask)
+	ColHasNull      uint64              // offset 224 (bit c = 1 iff ColNulls[c] != 0)
+	HasMin          uint64              // offset 232 (1 iff OutMin/OutMax initialized)
+	GroupMins       uintptr             // offset 240
+	GroupMaxs       uintptr             // offset 248
+	BitsetPtr       uintptr             // offset 256 (read-only semi-join bitmap)
+	BitsetBits      uint64              // offset 264 (bounds limit in bits)
+	F64Cols         [MaxCols]uintptr    // offset 272 (64 B)
+	HashKeysPtr     uintptr             // offset 336 (SinkHashGroupSum)
+	HashSumsPtr     uintptr             // offset 344 (SinkHashGroupSum)
+	HashCountsPtr   uintptr             // offset 352 (SinkHashGroupSum)
+	HashCap         uint64              // offset 360 (power of 2)
+	HashOverflow    uint64              // offset 368 (1 if table full)
+	OutI64Ptr       uintptr             // offset 376 (SinkProjectI64)
+	OutF64Ptr       uintptr             // offset 384 (SinkProjectF64)
+	OutNullsPtr     uintptr             // offset 392 (optional SinkProjectI64/F64 null bitmap)
+	OutBitmaskPtr   uintptr             // offset 400 (SinkFilterBitmask)
+	BitsetSlotsPtr  [MaxBitsets]uintptr // offset 408 (64 B, OpBitsetSlot)
+	BitsetSlotsBits [MaxBitsets]uint64  // offset 472 (64 B, OpBitsetSlot)
 }
 
 const (
-	offRowCount      = 0
-	offRowBase       = 8
-	offCols          = 16
-	offColNulls      = 80
-	offOutCount      = 144
-	offOutSum        = 152
-	offOutMin        = 160
-	offOutMax        = 168
-	offOutIndices    = 176
-	offGroupSums     = 184
-	offGroupCounts   = 192
-	offMaxGroups     = 200
-	offSpill         = 208
-	offColHasNull    = 224
-	offHasMin        = 232
-	offGroupMins     = 240
-	offGroupMaxs     = 248
-	offBitsetPtr     = 256
-	offBitsetBits    = 264
-	offF64Cols       = 272
-	offHashKeysPtr   = 336
-	offHashSumsPtr   = 344
-	offHashCountsPtr = 352
-	offHashCap       = 360
-	offHashOverflow  = 368
-	offOutI64Ptr     = 376
-	offOutF64Ptr     = 384
-	offOutNullsPtr   = 392
-	offOutBitmaskPtr = 400
-	batchArgsSize    = 408
+	offRowCount        = 0
+	offRowBase         = 8
+	offCols            = 16
+	offColNulls        = 80
+	offOutCount        = 144
+	offOutSum          = 152
+	offOutMin          = 160
+	offOutMax          = 168
+	offOutIndices      = 176
+	offGroupSums       = 184
+	offGroupCounts     = 192
+	offMaxGroups       = 200
+	offSpill           = 208
+	offColHasNull      = 224
+	offHasMin          = 232
+	offGroupMins       = 240
+	offGroupMaxs       = 248
+	offBitsetPtr       = 256
+	offBitsetBits      = 264
+	offF64Cols         = 272
+	offHashKeysPtr     = 336
+	offHashSumsPtr     = 344
+	offHashCountsPtr   = 352
+	offHashCap         = 360
+	offHashOverflow    = 368
+	offOutI64Ptr       = 376
+	offOutF64Ptr       = 384
+	offOutNullsPtr     = 392
+	offOutBitmaskPtr   = 400
+	offBitsetSlotsPtr  = 408
+	offBitsetSlotsBits = 472
+	batchArgsSize      = 536
 )
 
 // Fingerprint returns a canonical 64-bit xxHash64 digest of the IR program.
@@ -440,6 +455,7 @@ func CheckBounds(p *Program, in *EvalInput) error {
 	}
 	needWords := (in.RowCount + 63) >> 6
 	var f64Mask uint8
+	var slotMask uint8
 	usesBitset := false
 	for i := range p.Nodes {
 		switch p.Nodes[i].Op {
@@ -447,6 +463,12 @@ func CheckBounds(p *Program, in *EvalInput) error {
 			f64Mask |= 1 << p.Nodes[i].Col
 		case OpBitsetLookup:
 			usesBitset = true
+		case OpBitsetSlot:
+			s := p.Nodes[i].Imm
+			if s < 0 || s >= MaxBitsets {
+				return ErrInvalidIR
+			}
+			slotMask |= 1 << uint8(s)
 		}
 	}
 	for c := range p.NumCols {
@@ -463,6 +485,13 @@ func CheckBounds(p *Program, in *EvalInput) error {
 	}
 	if usesBitset && in.BitsetBits > uint64(len(in.Bitset))*64 {
 		return ErrBounds
+	}
+	if slotMask != 0 {
+		for s := range MaxBitsets {
+			if (slotMask&(1<<uint8(s))) != 0 && in.BitsetSlotsBits[s] > uint64(len(in.Bitsets[s]))*64 {
+				return ErrBounds
+			}
+		}
 	}
 	switch p.Sink {
 	case SinkFilterIndices:
@@ -502,6 +531,10 @@ func CheckBounds(p *Program, in *EvalInput) error {
 		if len(in.OutBitmask) < needWords {
 			return ErrBounds
 		}
+	case SinkTopKF64:
+		if in.TopK < 0 || (in.TopK > 0 && (len(in.OutTopKIdx) < in.TopK || len(in.OutTopKScore) < in.TopK)) {
+			return ErrBounds
+		}
 	}
 	return nil
 }
@@ -530,6 +563,11 @@ func InBitset64(a int32, base int64, mask uint64) Node {
 // BitsetLookup returns a bounds-checked semi-join bitmap probe node on EvalInput.Bitset.
 func BitsetLookup(a int32) Node {
 	return Node{Op: OpBitsetLookup, A: a, B: -1, C: -1}
+}
+
+// BitsetSlot returns a bounds-checked multi-bitmap probe node on EvalInput.Bitsets[slot].
+func BitsetSlot(slot uint8, a int32) Node {
+	return Node{Op: OpBitsetSlot, Imm: int64(slot), A: a, B: -1, C: -1}
 }
 
 // F64ColRef returns a float64 column-load node.

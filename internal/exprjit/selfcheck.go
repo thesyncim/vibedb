@@ -83,6 +83,16 @@ func VerifyCompiledAgainstOracle(cp *CompiledProgram, vp *VerifiedProgram) error
 		bitsetBits = 65
 		bitset = []uint64{0x8000_0000_0000_0055, 0x1}
 	}
+	var bitsets [MaxBitsets][]uint64
+	var bitsetSlotsBits [MaxBitsets]uint64
+	if vp.BitsetSlotMask != 0 {
+		for s := range MaxBitsets {
+			if (vp.BitsetSlotMask & (1 << uint8(s))) != 0 {
+				bitsetSlotsBits[s] = 65
+				bitsets[s] = []uint64{0x8000_0000_0000_0055 ^ (uint64(s) * 0x1111_1111_1111_1111), uint64(s&1) | 1}
+			}
+		}
+	}
 
 	// Null bitmap modes: none, all-null, alternating, word-boundary (63/64/65).
 	nullWords := (maxLen + 63) >> 6
@@ -134,7 +144,14 @@ func VerifyCompiledAgainstOracle(cp *CompiledProgram, vp *VerifiedProgram) error
 	runCase := func(name string, rowCount int, nulls [MaxCols][]uint64) error {
 		const selfHashCap = 128 // power of 2 covering 65 rows with collisions
 		makeInput := func() EvalInput {
-			in := EvalInput{RowCount: rowCount, RowBase: 17, Bitset: bitset, BitsetBits: bitsetBits}
+			in := EvalInput{
+				RowCount:        rowCount,
+				RowBase:         17,
+				Bitset:          bitset,
+				BitsetBits:      bitsetBits,
+				Bitsets:         bitsets,
+				BitsetSlotsBits: bitsetSlotsBits,
+			}
 			for c := range p.NumCols {
 				if (vp.F64ColMask & (1 << uint8(c))) != 0 {
 					in.F64Cols[c] = f64Cols[c][:rowCount]
@@ -172,6 +189,11 @@ func VerifyCompiledAgainstOracle(cp *CompiledProgram, vp *VerifiedProgram) error
 			}
 			if p.Sink == SinkFilterBitmask && rowCount > 0 {
 				in.OutBitmask = make([]uint64, (rowCount+63)>>6)
+			}
+			if p.Sink == SinkTopKF64 {
+				in.TopK = 4
+				in.OutTopKIdx = make([]int32, 4)
+				in.OutTopKScore = make([]float64, 4)
 			}
 			return in
 		}
@@ -233,6 +255,14 @@ func VerifyCompiledAgainstOracle(cp *CompiledProgram, vp *VerifiedProgram) error
 				}
 			}
 		}
+		if p.Sink == SinkTopKF64 {
+			for k := range int(want.Count) {
+				if inGot.OutTopKIdx[k] != inWant.OutTopKIdx[k] || !f64Match(inGot.OutTopKScore[k], inWant.OutTopKScore[k], false) {
+					return fmt.Errorf("selfcheck %s: topK[%d] got=(%d,%g) want=(%d,%g)",
+						name, k, inGot.OutTopKIdx[k], inGot.OutTopKScore[k], inWant.OutTopKIdx[k], inWant.OutTopKScore[k])
+				}
+			}
+		}
 		if p.Sink == SinkProjectI64 && rowCount > 0 {
 			for r := range rowCount {
 				wantNull := (inWant.OutNulls[r>>6] & (uint64(1) << uint(r&63))) != 0
@@ -262,6 +292,14 @@ func VerifyCompiledAgainstOracle(cp *CompiledProgram, vp *VerifiedProgram) error
 			for w := range nw {
 				if inGot.OutBitmask[w] != inWant.OutBitmask[w] {
 					return fmt.Errorf("selfcheck %s: OutBitmask[%d] got=%#x want=%#x", name, w, inGot.OutBitmask[w], inWant.OutBitmask[w])
+				}
+			}
+		}
+		if p.Sink == SinkTopKF64 {
+			for k := range int(want.Count) {
+				if inGot.OutTopKIdx[k] != inWant.OutTopKIdx[k] || !f64Match(inGot.OutTopKScore[k], inWant.OutTopKScore[k], false) {
+					return fmt.Errorf("selfcheck %s: topK[%d] got=(%d,%g) want=(%d,%g)",
+						name, k, inGot.OutTopKIdx[k], inGot.OutTopKScore[k], inWant.OutTopKIdx[k], inWant.OutTopKScore[k])
 				}
 			}
 		}
