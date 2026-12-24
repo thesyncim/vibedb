@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sys/cpu"
 
 	"github.com/thesyncim/vibedb/internal/bufpoison"
+	"github.com/thesyncim/vibedb/internal/netpoll"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/routegate"
 )
@@ -276,6 +277,7 @@ func NewReplicatedMuxConn(conn net.Conn, opts ReplicatedMuxOptions) (*Replicated
 	if conn == nil {
 		return nil, ErrReplicatedWire
 	}
+	conn = netpoll.WrapAdaptivePollConn(conn)
 	maxInFlight := opts.MaxInFlight
 	if maxInFlight <= 0 {
 		maxInFlight = DefaultReplicatedMuxMaxInFlight

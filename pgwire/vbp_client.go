@@ -6,6 +6,8 @@ import (
 	"io"
 	"net"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/netpoll"
 )
 
 // VBPClientConfig configures DialVBP and NewVBPClient.
@@ -69,6 +71,7 @@ func NewVBPClient(conn net.Conn, cfg VBPClientConfig) (*VBPClient, error) {
 	if conn == nil {
 		return nil, ErrSOTAWireProtocol
 	}
+	conn = netpoll.WrapAdaptivePollConn(conn)
 	if err := sendVBPStartup(conn, cfg); err != nil {
 		return nil, err
 	}
