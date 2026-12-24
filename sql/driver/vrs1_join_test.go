@@ -124,7 +124,7 @@ func seedVRS1JoinDB(tb testing.TB, nOrders, nItems, nCats int, sparseDim bool) (
 			tb.Fatal(err)
 		}
 		for i := start; i < end; i++ {
-			var itemID any = itemIDOf((i*2654435761 + 17) % nItems)
+			var itemID any = itemIDOf(int((int64(i)*2654435761 + 17) % int64(nItems)))
 			if i%113 == 0 {
 				itemID = nil
 			} else if i%151 == 0 {

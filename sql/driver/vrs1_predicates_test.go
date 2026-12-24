@@ -44,7 +44,7 @@ func seedVRS1PredicatesDB(tb testing.TB, rows int, columnar bool) (*Database, *s
 		for i := start; i < end; i++ {
 			id := int64(i + 1)
 			// Deterministic pseudo-random spread for realistic Top-K selectivity.
-			val := int64(((i*2654435761 + 17) ^ (i >> 3)) % 1_000_003)
+			val := ((int64(i)*2654435761 + 17) ^ int64(i>>3)) % 1_000_003
 			score := float64(((i*97+13)%10000)+1) * 0.125
 			active := i%3 != 0
 			var region any = regions[i%len(regions)]

@@ -21,7 +21,7 @@ func makeRemoteTestFrame(rows int, page int) *wire.Frame {
 	regs := []string{"us-east-1", "eu-central-1", "ap-south-1"}
 	methods := []string{"GET /v1/items", "POST /v1/orders", "PUT /v1/state"}
 	codes := []string{"200", "201", "204", "400", "503"}
-	baseTS := int64(1_760_000_000_000 + page*rows*10)
+	baseTS := int64(1_760_000_000_000) + int64(page*rows*10)
 
 	c0 := make([]int64, rows)
 	c1 := make([]int64, rows)

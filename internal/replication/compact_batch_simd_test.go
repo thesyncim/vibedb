@@ -53,8 +53,8 @@ func TestCompactBatchSIMDMatchesScalar(t *testing.T) {
 func TestCompactBatchFastPathEdgeCases(t *testing.T) {
 	muts := []Mutation{
 		// Triggers int -> non-int transition for lazy recomputeHoleLCP.
-		{Kind: MutationPut, Key: []byte("k_0001"), Value: []byte(fmt.Sprintf(`{"c":"USD","n":%d,"s":"pfx_12345","x":12345}`, math.MinInt64))},
-		{Kind: MutationPut, Key: []byte("k_0002"), Value: []byte(fmt.Sprintf(`{"c":"USD","n":%d,"s":"pfx_12346","x":12346}`, math.MaxInt64))},
+		{Kind: MutationPut, Key: []byte("k_0001"), Value: []byte(fmt.Sprintf(`{"c":"USD","n":%d,"s":"pfx_12345","x":12345}`, int64(math.MinInt64)))},
+		{Kind: MutationPut, Key: []byte("k_0002"), Value: []byte(fmt.Sprintf(`{"c":"USD","n":%d,"s":"pfx_12346","x":12346}`, int64(math.MaxInt64)))},
 		{Kind: MutationPut, Key: []byte("k_0003"), Value: []byte(`{"c":"USD","n":-0,"s":"pfx_12347","x":"1234x"}`)},
 		{Kind: MutationPut, Key: []byte("k_0004"), Value: []byte(`{"c":"USD","n":0,"s":"pfx_12348","x":"1234y"}`)},
 		{Kind: MutationPut, Key: []byte("k_0005"), Value: []byte(`{"c":"USD","n":99,"s":"pfx_12349","x":"1234z"}`)},
