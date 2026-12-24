@@ -3,11 +3,10 @@ package gateway
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
-	"github.com/thesyncim/vibedb/internal/fastconv"
+	"github.com/thesyncim/vibedb/internal/pgv3enc"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -341,17 +340,17 @@ func encodeColwireDirectPGv3(
 			}
 			dst = dst[:0]
 		}
-		start := len(dst)
-		dst = append(dst, 'D', 0, 0, 0, 0, byte(width>>8), byte(width))
+		var start int
+		dst, start = pgv3enc.BeginDataRow(dst, uint16(width))
 		for c := range width {
 			k := kinds[c]
 			if k == cwDirectAllNull {
-				dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+				dst = pgv3enc.AppendNull(dst)
 				continue
 			}
 			v := dec.View(c)
 			if nulls := v.Nulls(); nulls != nil && (nulls[r>>3]&(1<<uint(r&7))) != 0 {
-				dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+				dst = pgv3enc.AppendNull(dst)
 				continue
 			}
 			vi := valIdx[c]
@@ -364,16 +363,13 @@ func encodeColwireDirectPGv3(
 			case cwDirectBool:
 				dst = appendGatewayDirectBool(dst, v.Bools()[vi] != 0, fmtCode)
 			case cwDirectStr:
-				raw := v.Strings().At(vi)
-				dst = binary.BigEndian.AppendUint32(dst, uint32(len(raw)))
-				dst = append(dst, raw...)
+				dst = pgv3enc.AppendBytes(dst, v.Strings().At(vi))
 			}
 		}
-		rowLen := len(dst) - start - 1
-		if rowLen > gatewayDirectMaxDataRowBytes {
+		if len(dst)-start-1 > gatewayDirectMaxDataRowBytes {
 			return dst[:baseLen], 0, false, nil
 		}
-		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(rowLen))
+		dst = pgv3enc.FinishDataRow(dst, start)
 	}
 	return dst, int64(rows), true, nil
 }
@@ -432,12 +428,12 @@ func encodeMaterializedDirectPGv3(
 			}
 			dst = dst[:0]
 		}
-		start := len(dst)
-		dst = append(dst, 'D', 0, 0, 0, 0, byte(width>>8), byte(width))
+		var start int
+		dst, start = pgv3enc.BeginDataRow(dst, uint16(width))
 		for c := range width {
 			cell := res.Columns[c].Cells[r]
 			if cell.Kind() == query.TypeNull {
-				dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+				dst = pgv3enc.AppendNull(dst)
 				continue
 			}
 			oid := colOIDs[c]
@@ -451,15 +447,13 @@ func encodeMaterializedDirectPGv3(
 				dst = appendGatewayDirectInt(dst, iv, oid, fmtCode)
 			default:
 				txt, _ := cell.Text()
-				dst = binary.BigEndian.AppendUint32(dst, uint32(len(txt)))
-				dst = append(dst, txt...)
+				dst = pgv3enc.AppendString(dst, txt)
 			}
 		}
-		rowLen := len(dst) - start - 1
-		if rowLen > gatewayDirectMaxDataRowBytes {
+		if len(dst)-start-1 > gatewayDirectMaxDataRowBytes {
 			return dst[:baseLen], 0, false, nil
 		}
-		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(rowLen))
+		dst = pgv3enc.FinishDataRow(dst, start)
 	}
 	return dst, int64(rows), true, nil
 }
@@ -468,27 +462,19 @@ func appendGatewayDirectInt(dst []byte, v int64, oid int32, format int16) []byte
 	if format == 1 {
 		switch oid {
 		case gatewayDirectOIDInt2:
-			return binary.BigEndian.AppendUint16(append(dst, 0, 0, 0, 2), uint16(int16(v)))
+			return pgv3enc.AppendInt16Bin(dst, int16(v))
 		case gatewayDirectOIDInt4:
-			return binary.BigEndian.AppendUint32(append(dst, 0, 0, 0, 4), uint32(int32(v)))
+			return pgv3enc.AppendInt32Bin(dst, int32(v))
 		default:
-			return binary.BigEndian.AppendUint64(append(dst, 0, 0, 0, 8), uint64(v))
+			return pgv3enc.AppendInt64Bin(dst, v)
 		}
 	}
-	at := len(dst)
-	dst = append(dst, 0, 0, 0, 0)
-	dst = fastconv.AppendInt64(dst, v)
-	binary.BigEndian.PutUint32(dst[at:at+4], uint32(len(dst)-at-4))
-	return dst
+	return pgv3enc.AppendInt64Text(dst, v)
 }
 
 func appendGatewayDirectBool(dst []byte, v bool, format int16) []byte {
-	b := byte(0)
-	if v {
-		b = 1
+	if format == 1 {
+		return pgv3enc.AppendBoolBin(dst, v)
 	}
-	if format == 0 {
-		b = "ft"[b]
-	}
-	return append(dst, 0, 0, 0, 1, b)
+	return pgv3enc.AppendBoolText(dst, v)
 }
