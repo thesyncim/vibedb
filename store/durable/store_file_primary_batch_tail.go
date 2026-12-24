@@ -16,10 +16,16 @@ import (
 // append-only journal or checkpoint-group batch. admitted aliases the newly admitted tail
 // frames in batchPrimaryAdmitted; that shared owner is responsible for abort
 // cleanup until marker decision.
+type primaryTailUpdatedLeaf struct {
+	route storeio.ResidentPrimaryRoute
+	ref   storeio.PageRef
+}
+
 type primaryTailSplitStage struct {
 	nextRouter             *storeio.ResidentPrimaryRouter
 	nextLineage            *primaryTailSplitLineage
 	retireAtPublish        []storeio.PageRef
+	updatedLeaves          []primaryTailUpdatedLeaf
 	nextFileEnd            uint64
 	nextLogicalID          uint64
 	nextDocumentCount      uint64
@@ -28,6 +34,7 @@ type primaryTailSplitStage struct {
 	routerRetireBytes      uint64
 	routerRetiredNextBytes uint64
 	reservationBytes       uint64
+	nextExtraFenceUsed     int
 	updatedRoute           storeio.ResidentPrimaryRoute
 	updatedRef             storeio.PageRef
 }
@@ -1168,7 +1175,19 @@ func (c *Table) publishPrimaryTailBatchGateHeld(staged stagedPrimaryBatch) {
 		} else {
 			c.primaryTailRetiredRouterBytes.Store(0)
 		}
+		for _, u := range stage.updatedLeaves {
+			if sibRoute, rOK := stage.nextRouter.ResolveBucketID(u.route.Bucket); rOK {
+				stage.nextRouter.UpdateLeaf(sibRoute, u.ref, staged.generation)
+			}
+		}
 		c.primaryRouter.Store(stage.nextRouter)
+	} else if len(stage.updatedLeaves) > 0 {
+		for _, u := range stage.updatedLeaves {
+			currentRouter.UpdateLeaf(u.route, u.ref, staged.generation)
+		}
+		if !hadReaders {
+			c.primaryTailRetiredRouterBytes.Store(0)
+		}
 	} else {
 		currentRouter.UpdateLeaf(
 			stage.updatedRoute, stage.updatedRef, staged.generation,
@@ -1200,6 +1219,9 @@ func (c *Table) publishPrimaryTailBatchGateHeld(staged stagedPrimaryBatch) {
 	c.refreshPrimaryTailSplitChargeLocked()
 	c.primaryTailFallbackOnce = false
 	if c.indexedTailScratch != nil && stage == &c.indexedTailScratch.stage {
+		if stage.nextExtraFenceUsed > c.indexedTailScratch.extraFenceUsed {
+			c.indexedTailScratch.extraFenceUsed = stage.nextExtraFenceUsed
+		}
 		*stage = primaryTailSplitStage{}
 	}
 	c.endReaderFence()
@@ -1292,11 +1314,16 @@ func (c *Table) primaryTailBatchCandidate(
 const indexedTailLimit = 64
 
 type indexedTailScratch struct {
-	fences  [2 * storeio.CommonPrimaryLeafMaxKeyBytes]byte
-	lineage [2]primaryTailSplitLineage
-	leaves  [2][indexedTailLimit]primaryTailSplitLeaf
-	stage   primaryTailSplitStage
-	retired [1]storeio.PageRef
+	fences         [2 * storeio.CommonPrimaryLeafMaxKeyBytes]byte
+	extraFences    [indexedTailLimit * 32]byte
+	extraFenceUsed int
+	lineage        [2]primaryTailSplitLineage
+	leaves         [2][indexedTailLimit]primaryTailSplitLeaf
+	stage          primaryTailSplitStage
+	retired        [indexedTailLimit]storeio.PageRef
+	updated        [indexedTailLimit]primaryTailUpdatedLeaf
+	origLeaves     [indexedTailLimit]primaryBatchLeaf
+	sibBase        [indexedTailLimit][]byte
 }
 
 // A split keeps all prior floors and adds one on the right. Both lineage
@@ -1349,7 +1376,7 @@ func (c *Table) tailStage(retire storeio.PageRef) *primaryTailSplitStage {
 		*stage = primaryTailSplitStage{}
 		s.retired[0] = retire
 		if retire != (storeio.PageRef{}) {
-			stage.retireAtPublish = s.retired[:]
+			stage.retireAtPublish = s.retired[:1]
 		}
 	} else {
 		stage = new(primaryTailSplitStage)

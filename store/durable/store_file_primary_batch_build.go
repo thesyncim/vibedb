@@ -304,7 +304,8 @@ func (c *Table) buildPrimaryBatchLeaf(
 		firstKey = final[0].Key
 	}
 	c.keepPrimaryBatchLeafImage(leaf, &stripe, image, firstKey)
-	if !leaf.stableSlots && c.primaryEpoch != nil && !c.absorbOverlayOnCOW && c.primaryTailSplit == nil {
+	if !leaf.stableSlots && c.primaryEpoch != nil && !c.absorbOverlayOnCOW &&
+		(c.primaryTailSplit == nil || !leaf.tailAppendOnly) {
 		// Slot-rewriting batch on an indexed table: retain the base
 		// page so exact preparation can diff contributions. Overlay-absorbed
 		// leaves keep the whole-bucket rebase (the base image alone no

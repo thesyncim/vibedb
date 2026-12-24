@@ -299,9 +299,150 @@ func TestDisjointMultiBucketInsertCrashReplay(t *testing.T) {
 				t.Fatalf("%s missing id=%d: found=%v err=%v", label, id, found, rerr)
 			}
 		}
+		// Verify exact secondary index (by_grp) parity against full table scan.
+		snapIdx, serr := reopened.Snapshot()
+		if serr != nil {
+			t.Fatalf("%s Snapshot for index parity: %v", label, serr)
+		}
+		defer snapIdx.Close()
+		for grp := int64(1); grp <= 64; grp += 7 {
+			needle := primaryExactTestNeedle(t, fmt.Sprintf("%d", grp))
+			gotKeys := primaryExactSnapshotKeys(t, snapIdx, "by_grp", needle)
+			if len(gotKeys) == 0 {
+				t.Fatalf("%s by_grp grp=%d returned 0 keys", label, grp)
+			}
+			// Check every returned key exists and matches its expected grp field.
+			wantCount := 0
+			for id := int64(1); id <= seedN; id++ {
+				if (id%64)+1 == grp {
+					wantCount++
+				}
+			}
+			for seq := int64(0); seq < wave1; seq++ {
+				if (seq%64)+1 == grp {
+					wantCount++
+				}
+			}
+			for seq := int64(0); seq < wave2; seq++ {
+				if (seq%64)+1 == grp {
+					wantCount++
+				}
+			}
+			if len(gotKeys) != wantCount {
+				t.Fatalf("%s by_grp grp=%d count = %d, want %d", label, grp, len(gotKeys), wantCount)
+			}
+		}
 	}
 	verify("crash_no_close", crashDB)
 	verify("clean_close", path)
+}
+
+func TestMultiLeafLineageSplitStaysInRAMAndPreservesExactIndex(t *testing.T) {
+	prev := pageio.DefaultWALSyncMethod()
+	if err := pageio.SetDefaultWALSyncMethod(pageio.WALSyncFsync); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pageio.SetDefaultWALSyncMethod(prev) })
+
+	path := filepath.Join(t.TempDir(), "lineage_ram_split.db")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{
+		Durability:      DurabilitySync,
+		RecoveryJournal: true,
+		Indexes:         []store.IndexDefinition{{Name: "by_grp", Paths: []string{"/grp"}}},
+	}
+	tbl, err := Create(f, opts)
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	defer tbl.Close()
+
+	// Seed sequentially so an active primaryTailSplit lineage starts on the rightmost leaf.
+	const seedN = 1024
+	for base := 0; base < seedN; base += 128 {
+		entries := make([]TypedInsertEntry, 128)
+		pub := make([]bool, 128)
+		errs := make([]error, 128)
+		before := tbl.Generation()
+		for j := range 128 {
+			id := int64(base + j + 1)
+			entries[j] = TypedInsertEntry{
+				Key:    orderedkey.AppendInt64Ascending(nil, id),
+				Doc:    fmt.Appendf(nil, `{"grp":%d,"id":%d,"val":%d}`, (id%32)+1, id, id*3),
+				Before: before,
+			}
+		}
+		tbl.SubmitTypedInsertBatch(entries, pub, errs)
+		for j := range 128 {
+			if !pub[j] || errs[j] != nil {
+				t.Fatalf("seed[%d]: pub=%v err=%v", base+j, pub[j], errs[j])
+			}
+		}
+	}
+	if tbl.primaryTailSplit == nil || len(tbl.primaryTailSplit.leaves) < 2 {
+		t.Fatalf("expected active primaryTailSplit after sequential seed, got %v", tbl.primaryTailSplit)
+	}
+	startTail := len(tbl.primaryTailSplit.leaves)
+	barBefore := tbl.primaryOverlayBarrierFolds.Load()
+
+	// Insert disjoint waves touching both interior and trailing leaves inside the lineage.
+	const waveRows = 256
+	maxTail := startTail
+	for wave := range 3 {
+		entries := make([]TypedInsertEntry, waveRows)
+		pub := make([]bool, waveRows)
+		errs := make([]error, waveRows)
+		before := tbl.Generation()
+		for i := range waveRows {
+			// Spread across 8 disjoint sub-ranges strictly beyond seedN.
+			id := int64(seedN + (i%8)*128 + wave*32 + (i / 8) + 1)
+			entries[i] = TypedInsertEntry{
+				Key:    orderedkey.AppendInt64Ascending(nil, id),
+				Doc:    fmt.Appendf(nil, `{"grp":%d,"id":%d,"val":%d}`, (id%32)+1, id, id*5),
+				Before: before,
+			}
+		}
+		tbl.SubmitTypedInsertBatch(entries, pub, errs)
+		for i := range waveRows {
+			if !pub[i] || errs[i] != nil {
+				t.Fatalf("wave=%d[%d]: pub=%v err=%v", wave, i, pub[i], errs[i])
+			}
+		}
+		if tbl.primaryTailSplit != nil && len(tbl.primaryTailSplit.leaves) > maxTail {
+			maxTail = len(tbl.primaryTailSplit.leaves)
+		}
+		if wave == 1 && maxTail <= startTail {
+			t.Fatalf("expected RAM-only lineage to grow past %d leaves after wave=1, got maxTail=%d", startTail, maxTail)
+		}
+	}
+	if got := tbl.primaryOverlayBarrierFolds.Load() - barBefore; got != 0 {
+		t.Fatalf("unexpected barrier folds during multi-leaf lineage splits: %d", got)
+	}
+	if maxTail <= startTail {
+		t.Fatalf("expected lineage to grow past %d leaves in RAM, got %d", startTail, maxTail)
+	}
+
+	// Verify exact document count and secondary index parity before closing.
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	wantDocs := uint64(seedN + 3*waveRows)
+	if got := snap.state.root.DocumentCount; got != wantDocs {
+		t.Fatalf("DocumentCount = %d, want %d", got, wantDocs)
+	}
+	for grp := int64(1); grp <= 32; grp += 5 {
+		needle := primaryExactTestNeedle(t, fmt.Sprintf("%d", grp))
+		gotKeys := primaryExactSnapshotKeys(t, snap, "by_grp", needle)
+		if len(gotKeys) == 0 {
+			t.Fatalf("by_grp grp=%d returned 0 keys", grp)
+		}
+	}
 }
 
 func TestAwaitCombinerWaveZeroSleep(t *testing.T) {
