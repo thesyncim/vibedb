@@ -2133,8 +2133,25 @@ func (c *Table) commitRemoveEmptyLeaf(
 func (c *Table) putPrimaryWithSplit(
 	key []byte, src []byte,
 ) (created bool, err error) {
+	var pendingSplitFence bool
+	var retrySynced bool
+	defer func() {
+		if !pendingSplitFence {
+			return
+		}
+		if fenceErr := c.finishPendingSplitFence(retrySynced); fenceErr != nil {
+			err = errors.Join(err, fenceErr)
+		}
+	}()
 	for attempt := 0; ; attempt++ {
+		syncsBefore := uint64(0)
+		if pendingSplitFence {
+			syncsBefore = c.journalStrictSyncs.Load()
+		}
 		created, err = c.putPrimary(key, src)
+		if pendingSplitFence && err == nil && c.journalStrictSyncs.Load() > syncsBefore {
+			retrySynced = true
+		}
 		if !errors.Is(err, ErrPrimaryLeafSplitRequired) {
 			if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
 				return created, fmt.Errorf(
@@ -2146,7 +2163,19 @@ func (c *Table) putPrimaryWithSplit(
 		if attempt >= primaryStructuralRetryLimit {
 			return false, err
 		}
-		if splitErr := c.splitPrimaryLeafForKey(key); splitErr != nil {
+		if pendingSplitFence {
+			if fenceErr := c.finishPendingSplitFence(false); fenceErr != nil {
+				return false, errors.Join(err, fenceErr)
+			}
+			pendingSplitFence = false
+			retrySynced = false
+		}
+		orderHeader := c.syncJournalLane() && !c.journalBypass && c.journalPowerSafe
+		ordered, splitErr := c.splitPrimaryLeafForKeyOrderHeader(key, orderHeader)
+		if ordered {
+			pendingSplitFence = true
+		}
+		if splitErr != nil {
 			return false, errors.Join(
 				err, fmt.Errorf("split primary after attempt %d: %w", attempt, splitErr),
 			)
@@ -2154,10 +2183,37 @@ func (c *Table) putPrimaryWithSplit(
 	}
 }
 
+func (c *Table) finishPendingSplitFence(synced bool) error {
+	c.writer.Lock()
+	defer c.writer.Unlock()
+	generation := c.pendingSplitFence
+	if generation == 0 {
+		return nil
+	}
+	c.pendingSplitFence = 0
+	if c.PersistenceError() != nil {
+		return nil
+	}
+	if !synced && c.journal != nil {
+		if err := c.journal.Sync(true); err != nil {
+			return c.poisonJournal(err)
+		}
+	}
+	if err := c.punchNewPhysicalGenerationLocked(generation); err != nil {
+		return err
+	}
+	return c.truncateTailIfSafeLocked()
+}
+
 // splitPrimaryLeafForKey runs one split structural transaction for the leaf
 // routed by key under the single-writer lock, waiting for durability when
 // synchronous.
 func (c *Table) splitPrimaryLeafForKey(key []byte) (err error) {
+	_, err = c.splitPrimaryLeafForKeyOrderHeader(key, false)
+	return err
+}
+
+func (c *Table) splitPrimaryLeafForKeyOrderHeader(key []byte, orderHeader bool) (ordered bool, err error) {
 	c.writer.Lock()
 	var generation uint64
 	defer func() {
@@ -2177,25 +2233,32 @@ func (c *Table) splitPrimaryLeafForKey(key []byte) (err error) {
 		}
 	}()
 	if c.closed {
-		return ErrClosed
+		return false, ErrClosed
 	}
 	if failure := c.PersistenceError(); failure != nil {
-		return failure
+		return false, failure
 	}
 	state := c.state.Load()
 	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
-		return ErrClosed
+		return false, ErrClosed
 	}
 	before := state.root.Generation
+	prevOrder := c.orderSplitHeader
+	if orderHeader {
+		c.orderSplitHeader = true
+	}
 	// key is borrowed for the call; structuralSplitPrimaryLeaf copies it where
 	// it persists, so pass it directly with no scratch round-trip.
-	if err := c.structuralSplitPrimaryLeaf(key); err != nil {
-		return err
+	splitErr := c.structuralSplitPrimaryLeaf(key)
+	c.orderSplitHeader = prevOrder
+	ordered = c.pendingSplitFence != 0
+	if splitErr != nil {
+		return ordered, splitErr
 	}
 	if after := c.state.Load(); after != nil && after.root.Generation > before {
 		generation = after.root.Generation
 	}
-	return nil
+	return ordered, nil
 }
 
 // deletePrimaryWithEmptyReclaim is the primary Delete entry point. When the

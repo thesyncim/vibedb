@@ -365,9 +365,27 @@ func (c *Table) applyPrimaryBatch(batch *WriteBatch) (published bool, ticket uin
 // already be held. On success with live == true the returned unwind clears
 // every admitted frame; call it on any failure before publish. On a no-op
 // batch (absent deletes only) live is false and unwind is a no-op.
+func (c *Table) maybePreGrowAdaptiveJournalLocked() {
+	// Pre-grow adaptive journals on populated tables (>= 4,096 rows) once to
+	// 256 KiB so subsequent autocommit writes avoid 4 KiB -> 64 KiB -> 256 KiB
+	// header growth syncs. Fresh tables remain at 64 KiB.
+	const adaptivePreGrowRowThreshold = 4096
+	const adaptivePreGrowCapacityBytes = uint64(256 << 10)
+	if cur := c.state.Load(); cur != nil &&
+		cur.root.DocumentCount >= adaptivePreGrowRowThreshold &&
+		c.syncJournalLane() && !c.journalReplaying {
+		if h := c.journal.Header(); h.AdaptiveCapacity && !h.SealedCapacity &&
+			h.Capacity < adaptivePreGrowCapacityBytes &&
+			h.MaxCapacity >= adaptivePreGrowCapacityBytes {
+			_ = c.journal.RaiseAdaptiveFloor(adaptivePreGrowCapacityBytes, c.journalPowerSafe)
+		}
+	}
+}
+
 func (c *Table) stagePrimaryBatchLocked(
 	batch *WriteBatch,
 ) (stagedPrimaryBatch, error) {
+	c.maybePreGrowAdaptiveJournalLocked()
 	// Repeated snapshots can seal every batch without advancing the
 	// reader floor. If those folds have exhausted the epoch
 	// reuse pool, let the next split advance the physical root. A single
@@ -404,6 +422,7 @@ func (c *Table) stagePrimaryBatchLocked(
 // the transaction's joint snapshot gates. Group checkpoints own a different
 // recovery boundary and continue to stage against their physical roots.
 func (c *Table) stageTxnParticipantLocked(batch *WriteBatch) (stagedPrimaryBatch, error) {
+	c.maybePreGrowAdaptiveJournalLocked()
 	if c.checkpointGroup.Load() == nil && c.useSyncPointCut() {
 		if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
 			return stagedPrimaryBatch{}, err

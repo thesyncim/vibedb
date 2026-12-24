@@ -2423,6 +2423,46 @@ func (rj *RecoveryJournal) UseAdaptiveWorkingCapacity() {
 	}
 }
 
+// RaiseAdaptiveFloor raises an adaptive journal's active capacity and working
+// floor to at least target (clamped to MaxCapacity and sector-aligned) so
+// populated tables stop paying repeated 4 KiB -> 64 KiB -> 256 KiB growth
+// header syncs on autocommit writes. Fresh tables keep their compact 64 KiB
+// initial capacity until a caller explicitly crosses its row threshold.
+func (rj *RecoveryJournal) RaiseAdaptiveFloor(target uint64, powerSafe bool) error {
+	if rj == nil || rj.file == nil {
+		return nil
+	}
+	if !rj.header.AdaptiveCapacity || rj.header.SealedCapacity {
+		return nil
+	}
+	if target > rj.header.MaxCapacity {
+		target = rj.header.MaxCapacity
+	}
+	sector := uint64(rj.header.SectorSize)
+	if sector == 0 || target <= rj.header.Capacity {
+		return nil
+	}
+	if remainder := target % sector; remainder != 0 {
+		var ok bool
+		target, ok = checkedSizeAdd(target, sector-remainder, rj.header.MaxCapacity)
+		if !ok {
+			target = rj.header.MaxCapacity
+		}
+	}
+	if target <= rj.header.Capacity {
+		return nil
+	}
+	prev := rj.adaptiveWorkingCapacity
+	if target > rj.adaptiveWorkingCapacity {
+		rj.adaptiveWorkingCapacity = target
+	}
+	if err := rj.GrowCapacity(target, powerSafe); err != nil {
+		rj.adaptiveWorkingCapacity = prev
+		return err
+	}
+	return nil
+}
+
 // GrowCapacity raises the preallocated record-region capacity to at least
 // minimum. It never shrinks the journal and never changes the live record
 // cursor, sequence, base generation, or record grammar.
