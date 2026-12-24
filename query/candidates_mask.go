@@ -2470,7 +2470,8 @@ func (p *compiledPredicate) findRangeBoundsWithScalars(
 ) (store.IndexRange, scalar, scalar, bool) {
 	var lower, upper *compiledPredicate
 	var lowerValue, upperValue scalar
-	p.collectRangeBounds(path, paths, w, &lower, &lowerValue, &upper, &upperValue)
+	var lowerInc, upperInc bool
+	p.collectRangeBounds(path, paths, w, false, &lower, &lowerValue, &lowerInc, &upper, &upperValue, &upperInc)
 	if lower == nil && upper == nil {
 		return store.IndexRange{}, scalar{}, scalar{}, false
 	}
@@ -2482,7 +2483,7 @@ func (p *compiledPredicate) findRangeBoundsWithScalars(
 		}
 		span.Lower = needle
 		span.HasLower = true
-		span.LowerInclusive = lower.op == Ge
+		span.LowerInclusive = lowerInc
 	}
 	if upper != nil {
 		needle, present, bindable := upper.comparisonNeedle(w)
@@ -2491,7 +2492,7 @@ func (p *compiledPredicate) findRangeBoundsWithScalars(
 		}
 		span.Upper = needle
 		span.HasUpper = true
-		span.UpperInclusive = upper.op == Le
+		span.UpperInclusive = upperInc
 	}
 	return span, lowerValue, upperValue, span.HasLower || span.HasUpper
 }
@@ -2500,42 +2501,134 @@ func (p *compiledPredicate) collectRangeBounds(
 	path string,
 	paths []compiledPath,
 	w *Workspace,
+	allowEq bool,
 	lower **compiledPredicate,
 	lowerValue *scalar,
+	lowerInc *bool,
 	upper **compiledPredicate,
 	upperValue *scalar,
+	upperInc *bool,
 ) {
 	if p == nil {
 		return
 	}
-	if p.kind == predAnd {
+	switch p.kind {
+	case predAnd:
 		for _, kid := range p.kids {
-			kid.collectRangeBounds(path, paths, w, lower, lowerValue, upper, upperValue)
+			kid.collectRangeBounds(path, paths, w, allowEq, lower, lowerValue, lowerInc, upper, upperValue, upperInc)
 		}
 		return
-	}
-	if (p.kind != predCmp && p.kind != predCmpBound) ||
-		!orderedRangeOp(p.op) || p.indexPath(paths) != path {
-		return
-	}
-	if _, present, bindable := p.comparisonNeedle(w); !bindable || !present {
-		return
-	}
-	value, present, bindable := p.comparisonScalar(w)
-	if !bindable || !present {
-		return
-	}
-	switch p.op {
-	case Gt, Ge:
-		if *lower == nil || compareScalar(value, *lowerValue) > 0 ||
-			compareScalar(value, *lowerValue) == 0 && p.op == Gt && (*lower).op == Ge {
-			*lower, *lowerValue = p, value
+	case predOr:
+		if len(p.kids) < 2 {
+			if len(p.kids) == 1 {
+				p.kids[0].collectRangeBounds(path, paths, w, allowEq, lower, lowerValue, lowerInc, upper, upperValue, upperInc)
+			}
+			return
 		}
-	case Lt, Le:
-		if *upper == nil || compareScalar(value, *upperValue) < 0 ||
-			compareScalar(value, *upperValue) == 0 && p.op == Lt && (*upper).op == Le {
-			*upper, *upperValue = p, value
+		var (
+			orLo, orHi       *compiledPredicate
+			orLoVal, orHiVal scalar
+			orLoInc, orHiInc bool
+			hasLo, hasHi     = true, true
+		)
+		for _, kid := range p.kids {
+			var (
+				kLo, kHi       *compiledPredicate
+				kLoVal, kHiVal scalar
+				kLoInc, kHiInc bool
+			)
+			kid.collectRangeBounds(path, paths, w, true, &kLo, &kLoVal, &kLoInc, &kHi, &kHiVal, &kHiInc)
+			if hasLo {
+				if kLo == nil {
+					hasLo = false
+				} else if orLo == nil {
+					orLo, orLoVal, orLoInc = kLo, kLoVal, kLoInc
+				} else if kLoVal.kind != orLoVal.kind {
+					hasLo = false
+				} else {
+					c := compareScalar(kLoVal, orLoVal)
+					if c < 0 || (c == 0 && kLoInc && !orLoInc) {
+						orLo, orLoVal, orLoInc = kLo, kLoVal, kLoInc
+					}
+				}
+			}
+			if hasHi {
+				if kHi == nil {
+					hasHi = false
+				} else if orHi == nil {
+					orHi, orHiVal, orHiInc = kHi, kHiVal, kHiInc
+				} else if kHiVal.kind != orHiVal.kind {
+					hasHi = false
+				} else {
+					c := compareScalar(kHiVal, orHiVal)
+					if c > 0 || (c == 0 && kHiInc && !orHiInc) {
+						orHi, orHiVal, orHiInc = kHi, kHiVal, kHiInc
+					}
+				}
+			}
+			if !hasLo && !hasHi {
+				return
+			}
 		}
+		if hasLo && orLo != nil {
+			mergeTighterLower(orLo, orLoVal, orLoInc, lower, lowerValue, lowerInc)
+		}
+		if hasHi && orHi != nil {
+			mergeTighterUpper(orHi, orHiVal, orHiInc, upper, upperValue, upperInc)
+		}
+		return
+	case predCmp, predCmpBound:
+		if p.indexPath(paths) != path {
+			return
+		}
+		isRange := orderedRangeOp(p.op)
+		if !isRange && !(allowEq && p.op == Eq) {
+			return
+		}
+		if _, present, bindable := p.comparisonNeedle(w); !bindable || !present {
+			return
+		}
+		value, present, bindable := p.comparisonScalar(w)
+		if !bindable || !present {
+			return
+		}
+		switch p.op {
+		case Gt, Ge:
+			mergeTighterLower(p, value, p.op == Ge, lower, lowerValue, lowerInc)
+		case Lt, Le:
+			mergeTighterUpper(p, value, p.op == Le, upper, upperValue, upperInc)
+		case Eq:
+			mergeTighterLower(p, value, true, lower, lowerValue, lowerInc)
+			mergeTighterUpper(p, value, true, upper, upperValue, upperInc)
+		}
+	}
+}
+
+func mergeTighterLower(
+	cand *compiledPredicate,
+	candVal scalar,
+	candInc bool,
+	lower **compiledPredicate,
+	lowerValue *scalar,
+	lowerInc *bool,
+) {
+	if *lower == nil || compareScalar(candVal, *lowerValue) > 0 ||
+		(compareScalar(candVal, *lowerValue) == 0 && !candInc && *lowerInc) {
+		*lower, *lowerValue, *lowerInc = cand, candVal, candInc
+	}
+}
+
+func mergeTighterUpper(
+	cand *compiledPredicate,
+	candVal scalar,
+	candInc bool,
+	upper **compiledPredicate,
+	upperValue *scalar,
+	upperInc *bool,
+) {
+	if *upper == nil || compareScalar(candVal, *upperValue) < 0 ||
+		(compareScalar(candVal, *upperValue) == 0 && !candInc && *upperInc) {
+		*upper, *upperValue, *upperInc = cand, candVal, candInc
 	}
 }
 

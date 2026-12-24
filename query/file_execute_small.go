@@ -10,9 +10,13 @@ import (
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson"
 )
 
-const fileSmallMaxRows = 256
+const (
+	fileSmallMaxRows    = 256
+	fileSmallAggMaxRows = 4096
+)
 
 var errFileSmallDeclined = errors.New("query: small candidate batch exceeded byte target")
 
@@ -64,6 +68,11 @@ type fileSmallScan struct {
 	projectionTextReserved     int64
 	projectionLateTextReserved int64
 	projectionFallbackReserved int64
+
+	// Reusable scratch for raw-columnar candidate aggregation/grouping.
+	rawAllPaths []compiledPath
+	rawAllDst   [][]vibejson.RawValue
+	rawNumMap   []int
 }
 
 func (p *plan) runFileSmall(e *Exec, snapshot *durable.Snapshot, span *FileRangeSource, masks []store.Mask, opts normalizedFileOptions, stats *ExecStats, ordered bool) (bool, error) {
@@ -701,4 +710,199 @@ func (p *plan) fileStreamLimit() int {
 		return p.limit
 	}
 	return int(^uint(0) >> 1)
+}
+
+// runFileSmallAgg executes bounded single-table grouped or scalar aggregate
+// queries directly over validated raw JSON candidate rows without building a
+// temporary Segment or structural tape. It declines cleanly (before publishing
+// any result) when paths are nested, keys are escaped, or the batch exceeds
+// byte limits so the general spill-capable executor remains authoritative.
+func (p *plan) runFileSmallAgg(
+	e *Exec,
+	snapshot *durable.Snapshot,
+	span *FileRangeSource,
+	masks []store.Mask,
+	opts normalizedFileOptions,
+	stats *ExecStats,
+) (bool, error) {
+	if len(p.valuePaths)+len(p.numPaths) == 0 {
+		return false, nil
+	}
+	if opts.batchRows > 0 && stats.CandidateRows > uint64(opts.batchRows) {
+		return false, nil
+	}
+	for _, path := range p.valuePaths {
+		if _, ok := rawTopLevelPathName(path); !ok {
+			return false, nil
+		}
+	}
+	for _, path := range p.numPaths {
+		if _, ok := rawTopLevelPathName(path); !ok {
+			return false, nil
+		}
+	}
+	if e.file.small == nil {
+		e.file.small = &fileSmallScan{}
+		e.file.small.row = e.file.small.appendRow
+	}
+	s := e.file.small
+	s.p, s.e, s.stats, s.opts, s.ordered, s.covered, s.payload = p, e, *stats, opts, false, false, 0
+	s.work.heapWorkParent = &e.Workspace.heapWorkBudget
+	s.work.heapWorkTextReserved = 0
+	s.work.cancel = e.Options.Cancel
+	s.work.eval.setWork(&e.Workspace.heapWorkBudget)
+	s.work.eval.bindTo(nil)
+	s.work.eval.bindMarks(nil)
+	s.work.eval.bindMatches(e.Workspace.matchQueries)
+	s.work.eval.bindCorrelations(e.Workspace.correlations)
+	s.batch = takeFileBatch(s.slots[:], 0, 0)
+	slot := &s.slots[0]
+	slot.byKey.reset()
+	clear(slot.groups)
+	slot.groups = slot.groups[:0]
+	slot.accs = resize(slot.accs, len(p.columns))
+	resetAggs(slot.accs)
+	s.arena.rewind()
+	s.span = span
+	defer func() {
+		s.span = nil
+		slot.byKey.reset()
+		clear(slot.groups)
+		slot.groups = slot.groups[:0]
+		clear(slot.accs)
+		s.arena.rewind()
+		clear(s.arena.heads)
+		for i := range s.rawAllDst {
+			clear(s.rawAllDst[i])
+			s.rawAllDst[i] = s.rawAllDst[i][:0]
+		}
+		s.batch.advance()
+		*stats = s.stats
+		s.p, s.e = nil, nil
+		s.work.heapWorkParent = nil
+		s.work.eval.setWork(nil)
+		s.work.eval.bindCorrelations(nil)
+		s.work.cancel = nil
+	}()
+	if p.hasLimit && p.limit == 0 && p.singleRow {
+		s.stats.Workers = 1
+		return true, prepareResult(&e.Result, p, 0)
+	}
+	var err error
+	if span != nil && masks != nil {
+		e.file.overflow, err = snapshot.RangeMasksBoundsRawBuffer(masks, span.lower, span.upper, e.file.overflow[:0], span.lowerExclusive, s.row)
+	} else if span != nil {
+		e.file.overflow, err = snapshot.RangeBoundsRawBuffer(span.lower, span.upper, e.file.overflow[:0], span.lowerExclusive, s.row)
+	} else {
+		e.file.overflow, err = snapshot.RangeMasksRawBuffer(masks, e.file.overflow[:0], s.row)
+	}
+	if errors.Is(err, errFileSmallDeclined) {
+		s.stats.RowsScanned, s.stats.Batches, s.stats.PeakBatchRows, s.stats.PeakBatchBytes, s.stats.BufferedBytes = 0, 0, 0, 0, 0
+		return false, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	rows := s.batch.docs.Len()
+	if rows > 0 {
+		allPaths := append(s.rawAllPaths[:0], p.valuePaths...)
+		numMap := resize(s.rawNumMap, len(p.numPaths))
+		for i, np := range p.numPaths {
+			found := -1
+			for j := range allPaths {
+				if allPaths[j].name == np.name {
+					found = j
+					break
+				}
+			}
+			if found < 0 {
+				found = len(allPaths)
+				allPaths = append(allPaths, np)
+			}
+			numMap[i] = found
+		}
+		s.rawAllPaths, s.rawNumMap = allPaths, numMap
+		allDst := resize(s.rawAllDst, len(allPaths))
+		for col := range allPaths {
+			dst := resize(allDst[col], rows)
+			clear(dst)
+			allDst[col] = dst
+		}
+		s.rawAllDst = allDst
+		for row := range rows {
+			if err := cancellationCheckpoint(s.work.cancel, row); err != nil {
+				return true, err
+			}
+			if !rawTopLevelScalars(s.batch.docs.Doc(row), allPaths, allDst, row) {
+				s.stats.RowsScanned, s.stats.Batches, s.stats.PeakBatchRows, s.stats.PeakBatchBytes, s.stats.BufferedBytes = 0, 0, 0, 0, 0
+				return false, nil
+			}
+		}
+		w := &s.work
+		ctx := &w.ctx
+		ctx.s, ctx.rows = nil, rows
+		w.raws = resize(w.raws, len(p.valuePaths))
+		for col := range p.valuePaths {
+			w.raws[col] = allDst[col][:rows]
+		}
+		ctx.values = resize(ctx.values, len(p.valuePaths))
+		classify := func(cols []int, text *[]byte) error {
+			need := 0
+			for _, col := range cols {
+				escaped, cerr := escapedTextBytesCancelable(w.raws[col], w.cancel)
+				if cerr != nil {
+					return cerr
+				}
+				need += escaped
+			}
+			return ctx.classifyColumns(p, cols, text, need, false, w)
+		}
+		w.text, w.lateText = w.text[:0], w.lateText[:0]
+		if err := classify(p.filterCols, &w.text); err != nil {
+			return true, err
+		}
+		if err := classify(p.lateCols, &w.lateText); err != nil {
+			return true, err
+		}
+		ctx.nums = resize(ctx.nums, len(p.numPaths))
+		for i := range p.numPaths {
+			ctx.nums[i], err = numericRawsCancelable(ctx.nums[i], allDst[numMap[i]][:rows], w.cancel)
+			if err != nil {
+				return true, err
+			}
+		}
+		part := filePartial{seq: 0}
+		if p.singleRow {
+			part.accs = slot.accs
+		}
+		part = p.reduceFilePartial(part, s.batch, w, slot, &s.arena, &e.Workspace.aggregateBudget, filePartialDetached)
+		s.stats.Batches = 1
+		s.stats.BufferedBytes = max(s.stats.BufferedBytes, part.bytes)
+		if part.err != nil {
+			return true, part.err
+		}
+		if p.grouped {
+			e.Result, err = p.fileGroupResultInto(e.Result, part.groups, &e.Workspace)
+			if err != nil {
+				return true, err
+			}
+			s.stats.Workers = 1
+			return true, s.work.checkCanceled()
+		}
+	}
+	s.stats.Workers = 1
+	if p.grouped {
+		e.Result, err = p.fileGroupResultInto(e.Result, nil, &e.Workspace)
+		if err != nil {
+			return true, err
+		}
+		return true, s.work.checkCanceled()
+	}
+	if err := prepareResult(&e.Result, p, 1); err != nil {
+		return true, err
+	}
+	if err := p.fillAggregateCells(&e.Result, 0, slot.accs, nil, &e.Workspace); err != nil {
+		return true, err
+	}
+	return true, s.work.checkCanceled()
 }
