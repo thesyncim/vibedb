@@ -109,9 +109,13 @@ func BenchmarkFileScan(b *testing.B) {
 // A warm scan allocates nothing, per row or per statement, with and without
 // a transaction's writes.
 func TestFileScanAllocs(t *testing.T) {
+	// An idle non-nil CancelFlag keeps unattached scans from triggering
+	// PromoteAndRefreshAutoSidecar's debounced background worker, whose
+	// allocations would pollute global testing.AllocsPerRun counts.
+	var cancel CancelFlag
 	for _, n := range []int{1, 32, 4096} {
 		for _, s := range scanShapes(t, n) {
-			exec := Exec{Options: ExecOptions{Workers: 1}}
+			exec := Exec{Options: ExecOptions{Workers: 1, Cancel: &cancel}}
 			run := func() {
 				if err := s.run(&exec); err != nil || exec.Result.RowCount != s.rows {
 					t.Fatalf("%s/%d: %d rows, %v", s.name, n, exec.Result.RowCount, err)
