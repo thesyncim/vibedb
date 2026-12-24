@@ -3,7 +3,42 @@ package storeio
 import (
 	"encoding/binary"
 	"math/bits"
+	"sync"
 )
+
+const bp128MaxPooledCap = 16384
+
+type bp128PackScratch struct {
+	deltas []uint32
+	rows   []uint32
+}
+
+var bp128PackScratchPool = sync.Pool{
+	New: func() any {
+		return &bp128PackScratch{}
+	},
+}
+
+func getBP128PackScratch() *bp128PackScratch {
+	return bp128PackScratchPool.Get().(*bp128PackScratch)
+}
+
+func putBP128PackScratch(sc *bp128PackScratch) {
+	if sc == nil {
+		return
+	}
+	if cap(sc.deltas) > bp128MaxPooledCap {
+		sc.deltas = nil
+	} else {
+		sc.deltas = sc.deltas[:0]
+	}
+	if cap(sc.rows) > bp128MaxPooledCap {
+		sc.rows = nil
+	} else {
+		sc.rows = sc.rows[:0]
+	}
+	bp128PackScratchPool.Put(sc)
+}
 
 const (
 	// indexTermLeafDirect1BP128 encodes a non-contiguous Direct1 posting run:
@@ -353,14 +388,22 @@ func appendIndexTermLeafBP128Block(dst []byte, position int, kind byte, postings
 	position++
 	position += putIndexTermLeafUvarint(dst[position:], uint64(postings[0].tileID))
 
-	// Reuse a pointer-free stack buffer for common lists; fall back cleanly for
-	// very large lists (> 256 postings).
+	// Reuse a pointer-free stack buffer for common lists and a bounded pool for
+	// larger lists (> 256 postings) to keep BP128 leaf emission zero-alloc warm.
 	var stackDeltas [256]uint32
 	var deltas []uint32
+	var sc *bp128PackScratch
 	if n-1 <= len(stackDeltas) {
 		deltas = stackDeltas[:n-1]
 	} else {
-		deltas = make([]uint32, n-1)
+		sc = getBP128PackScratch()
+		defer putBP128PackScratch(sc)
+		if cap(sc.deltas) < n-1 {
+			sc.deltas = make([]uint32, n-1)
+		} else {
+			sc.deltas = sc.deltas[:n-1]
+		}
+		deltas = sc.deltas
 	}
 	for i := 1; i < n; i++ {
 		deltas[i-1] = postings[i].tileID - postings[i-1].tileID - 1
@@ -380,7 +423,16 @@ func appendIndexTermLeafBP128Block(dst []byte, position int, kind byte, postings
 			if n <= len(stackRows) {
 				rows = stackRows[:n]
 			} else {
-				rows = make([]uint32, n)
+				if sc == nil {
+					sc = getBP128PackScratch()
+					defer putBP128PackScratch(sc)
+				}
+				if cap(sc.rows) < n {
+					sc.rows = make([]uint32, n)
+				} else {
+					sc.rows = sc.rows[:n]
+				}
+				rows = sc.rows
 			}
 			for i := range n {
 				rows[i] = uint32(bp128PostingRow(&postings[i]) - minRow)

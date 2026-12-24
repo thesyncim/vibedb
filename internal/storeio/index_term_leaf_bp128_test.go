@@ -371,3 +371,46 @@ func BenchmarkIndexTermLeafBP128NonContiguous(b *testing.B) {
 		})
 	}
 }
+
+func TestIndexTermLeafBP128LargePackZeroAllocs(t *testing.T) {
+	storeID := indexTermLeafTestStoreID()
+	for _, tc := range []struct {
+		name string
+		kind byte
+		mode string
+	}{
+		{"Direct1", indexTermLeafDirect1BP128, "direct1_narrow_rows"},
+		{"DirectN1", indexTermLeafDirectN1BP128, "directn1_same_chunk"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := makeBP128TestFixture(t, 512, func(i int) uint32 { return uint32(1 + i%7) }, tc.mode)
+			var b IndexTermLeafBuilder
+			// Warm builder and pooled BP128 scratch.
+			encoded, err := b.Append(nil, storeID, fixture.terms)
+			if err != nil {
+				t.Fatal(err)
+			}
+			view, err := OpenIndexTermLeaf(encoded, storeID, fixture.lookup)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := view.LookupDirectBlock(fixture.terms[0].Key); !ok {
+				t.Fatal("missing direct block")
+			}
+			dst := make([]byte, 0, len(encoded)+256)
+			allocs := testing.AllocsPerRun(20, func() {
+				var err error
+				dst, err = b.Append(dst[:0], storeID, fixture.terms)
+				if err != nil {
+					t.Fatal(err)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("%s Append(n=512) allocs = %.2f, want 0", tc.name, allocs)
+			}
+			if !bytes.Equal(dst, encoded) {
+				t.Fatalf("%s non-deterministic BP128 output", tc.name)
+			}
+		})
+	}
+}

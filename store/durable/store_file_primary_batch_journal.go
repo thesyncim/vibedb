@@ -105,6 +105,18 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 		tailCandidate := conditional && !c.isColumnar() && !c.absorbOverlayOnCOW && !suppressTailOnce &&
 			c.primaryTailBatchCandidate(state, conditional)
 		indexedTail := !conditional && !suppressTailOnce && c.primaryTailBatchCandidate(state, false)
+		if !conditional && !suppressTailOnce && !indexedTail &&
+			c.primaryTailSplit == nil && len(c.primaryPendingParents) > 1 &&
+			c.canSplitIndexedOverlay() && !c.primaryUnifiedOverlay.hasPending() &&
+			len(c.batchPrimaryLeaves) == 1 && len(c.batchPrimaryMutations) > 0 {
+			// Clear multi-parent leftovers from a prior physical split once so
+			// subsequent sequential waves re-enter the indexedTail append lane
+			// instead of ping-ponging through preparePrimaryBatchTopology.
+			if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
+				return stagedPrimaryBatch{}, err
+			}
+			continue
+		}
 		if c.primaryTailSplit != nil && !conditional && !indexedTail {
 			return stagedPrimaryBatch{}, errIndexedTailRetry
 		}

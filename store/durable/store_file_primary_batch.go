@@ -415,7 +415,10 @@ func (c *Table) stagePrimaryBatchLocked(
 	// continuous append window can still extend its existing lineage.
 	if len(c.primaryEpochRetired) >= primaryEpochPoolMaxSlabRetained &&
 		c.primaryTailSplit == nil && c.canSplitIndexedOverlay() && !c.primaryUnifiedOverlay.hasPending() {
-		c.primaryTailFallbackOnce = true
+		c.recyclePrimaryExactEpochsLocked()
+		if len(c.primaryEpochRetired) >= primaryEpochPoolMaxSlabRetained {
+			c.primaryTailFallbackOnce = true
+		}
 	}
 	// A tail can run out of journal, posting or page capacity. Fold
 	// the published window once, then retry from its new physical root.

@@ -576,7 +576,10 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 	var baseRows []storeio.CommonPrimaryLeafRecord
 	var err error
 	if c.primaryExactActive() {
-		if !leaf.tailAppendOnly || leaf.initialLen != storeio.CommonPrimaryLeafWideSlots || leaf.initialLen >= len(c.structuralRows) {
+		if !leaf.tailAppendOnly || leaf.initialLen == 0 ||
+			leaf.initialLen > storeio.CommonPrimaryLeafWideSlots ||
+			leaf.initialLen >= len(c.structuralRows) ||
+			len(c.structuralRows)-leaf.initialLen > storeio.CommonPrimaryLeafWideSlots {
 			return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
 		}
 		baseRows = c.structuralRows[:leaf.initialLen]
@@ -764,14 +767,21 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 	}
 	c.recordPrimaryTailSplitPeak(preplannerPeak)
 
-	cuts, unionKeys, err := c.planPrimaryBatchTopologyCuts(
-		baseRows, prospective, c.primaryExactActive(),
-	)
-	if err != nil {
-		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
-	}
-	if c.primaryExactActive() && (len(cuts) != 1 || !bytes.Equal(cuts[0], prospective[len(baseRows)].Key)) {
-		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
+	var cuts, unionKeys [][]byte
+	var singleCut [1][]byte
+	if c.primaryExactActive() {
+		// Split strictly at len(baseRows) so every existing row keeps its
+		// stable slot and only incoming rows enter the new trailing leaf.
+		// EncodeBestCompactPrimaryStripe below still validates both pages fit.
+		singleCut[0] = prospective[len(baseRows)].Key
+		cuts = singleCut[:]
+	} else {
+		cuts, unionKeys, err = c.planPrimaryBatchTopologyCuts(
+			baseRows, prospective, false,
+		)
+		if err != nil {
+			return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
+		}
 	}
 	newFloorCount := len(cuts) + 1
 	if len(cuts) == 0 || prefixCount+newFloorCount > maxFinalLeaves ||
@@ -805,22 +815,28 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 		newFloors[0] = c.primaryTailSplit.leaves[len(c.primaryTailSplit.leaves)-1].localFloor
 	}
 	for at, cut := range cuts {
-		lo, hi := 0, len(unionKeys)
-		for lo < hi {
-			mid := int(uint(lo+hi) >> 1)
-			if bytes.Compare(unionKeys[mid], cut) < 0 {
-				lo = mid + 1
-			} else {
-				hi = mid
+		var prevKey []byte
+		if c.primaryExactActive() {
+			prevKey = baseRows[len(baseRows)-1].Key
+		} else {
+			lo, hi := 0, len(unionKeys)
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				if bytes.Compare(unionKeys[mid], cut) < 0 {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
 			}
-		}
-		position := lo
-		if position <= 0 || position >= len(unionKeys) ||
-			!bytes.Equal(unionKeys[position], cut) {
-			return stagedPrimaryBatch{}, storeio.ErrInvalidWrite
+			position := lo
+			if position <= 0 || position >= len(unionKeys) ||
+				!bytes.Equal(unionKeys[position], cut) {
+				return stagedPrimaryBatch{}, storeio.ErrInvalidWrite
+			}
+			prevKey = unionKeys[position-1]
 		}
 		floor, floorErr := storeio.ShortestPrimaryFence(
-			space.take(len(cut)), unionKeys[position-1], cut,
+			space.take(len(cut)), prevKey, cut,
 		)
 		if floorErr != nil {
 			return stagedPrimaryBatch{}, floorErr
@@ -1273,7 +1289,7 @@ func (c *Table) primaryTailBatchCandidate(
 
 // Keep the published lineage untouched until the record is durable.
 // Readers own router snapshots and page leases, never these writer buffers.
-const indexedTailLimit = 16
+const indexedTailLimit = 64
 
 type indexedTailScratch struct {
 	fences  [2 * storeio.CommonPrimaryLeafMaxKeyBytes]byte

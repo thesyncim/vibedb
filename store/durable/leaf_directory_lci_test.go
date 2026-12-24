@@ -638,3 +638,92 @@ func TestFieldDeltaFoldsPendingParentsAfterInsert(t *testing.T) {
 		t.Fatalf("id=2 after update: found=%v err=%v got=%s", found, rerr, raw)
 	}
 }
+
+func TestIndexedTailPartialLeafAndReplay(t *testing.T) {
+	prev := pageio.DefaultWALSyncMethod()
+	if err := pageio.SetDefaultWALSyncMethod(pageio.WALSyncFsync); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pageio.SetDefaultWALSyncMethod(prev) })
+
+	path := filepath.Join(t.TempDir(), "partial_tail.db")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{
+		Durability:      DurabilitySync,
+		RecoveryJournal: true,
+		Indexes: []store.IndexDefinition{
+			{Name: "by_grp", Paths: []string{"/grp"}},
+		},
+	}
+	tbl, err := Create(f, opts)
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+
+	insertRange := func(startID, count int64) {
+		entries := make([]TypedInsertEntry, count)
+		pub := make([]bool, count)
+		errs := make([]error, count)
+		before := tbl.Generation()
+		for i := range count {
+			id := startID + i
+			entries[i] = TypedInsertEntry{
+				Key:    orderedkey.AppendInt64Ascending(nil, id),
+				Doc:    fmt.Appendf(nil, `{"grp":%d,"id":%d,"val":%d}`, (id%16)+1, id, id*3),
+				Before: before,
+			}
+		}
+		tbl.SubmitTypedInsertBatch(entries, pub, errs)
+		for i := range count {
+			if !pub[i] || errs[i] != nil {
+				t.Fatalf("id=%d: pub=%v err=%v", startID+i, pub[i], errs[i])
+			}
+		}
+	}
+
+	// Start with a partial leaf (128 < 256), then append 20 full 256-row waves
+	// (5,248 rows total -> 21 leaves), exercising partial-leaf indexedTail splits,
+	// b=2 guard, and pp=2 recovery.
+	insertRange(1, 128)
+	nextID := int64(129)
+	for range 20 {
+		insertRange(nextID, 256)
+		nextID += 256
+	}
+	total := nextID - 1
+	if err := tbl.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rf, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(rf, opts)
+	if err != nil {
+		_ = rf.Close()
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+
+	for id := int64(1); id <= total; id += 37 {
+		raw, found, rerr := reopened.AppendRaw(nil, orderedkey.AppendInt64Ascending(nil, id))
+		want := fmt.Sprintf(`{"grp":%d,"id":%d,"val":%d}`, (id%16)+1, id, id*3)
+		if rerr != nil || !found || string(raw) != want {
+			t.Fatalf("reopen id=%d: found=%v err=%v got=%s want=%s", id, found, rerr, raw, want)
+		}
+	}
+	// Verify exact secondary index cardinality matches across reopened table.
+	snap, err := reopened.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	if got := snap.state.root.DocumentCount; got != uint64(total) {
+		t.Fatalf("reopened DocumentCount = %d, want %d", got, total)
+	}
+}
