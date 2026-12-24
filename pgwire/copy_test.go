@@ -1292,3 +1292,90 @@ func TestCopyFromJobCancelAndProgress(t *testing.T) {
 		t.Fatalf("history=%s", rows)
 	}
 }
+
+func TestCopyFromStdinMemoryAndTempBulk(t *testing.T) {
+	t.Run("memory_db", func(t *testing.T) {
+		session := sqldriver.NewMemorySession()
+		srv, err := NewServerWithBackend(NewSessionBackend(
+			func(context.Context, SessionIdentity) (*sqldriver.Session, error) { return session, nil }),
+			Options{Database: "test", Auth: Trust()},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+		c := dial(t, srv)
+		c.startup(map[string]string{"user": "postgres", "database": "test"})
+
+		for _, m := range c.query(`CREATE TABLE mem_items (id BIGINT PRIMARY KEY, tag TEXT NOT NULL)`) {
+			if m.tag == msgErrorResponse {
+				t.Fatalf("CREATE TABLE failed: %s", m.body)
+			}
+		}
+		// Successful COPY on OpenMemory.
+		c.send(msgQuery, append([]byte(`COPY mem_items (id, tag) FROM STDIN`), 0))
+		if m := c.recv(); m.tag != msgCopyInResponse {
+			t.Fatalf("expected CopyInResponse, got %q: %s", m.tag, m.body)
+		}
+		c.send(msgCopyData, []byte("1\talpha\n2\tbeta\n"))
+		c.send(msgCopyDone, nil)
+		if tag := copyCommandTag(t, c.until(msgReadyForQuery)); tag != "COPY 2" {
+			t.Fatalf("COPY tag = %q, want COPY 2", tag)
+		}
+		// Failing COPY rolls back atomically (no partial prefix left behind).
+		c.send(msgQuery, append([]byte(`COPY mem_items (id, tag) FROM STDIN`), 0))
+		if m := c.recv(); m.tag != msgCopyInResponse {
+			t.Fatalf("expected CopyInResponse, got %q: %s", m.tag, m.body)
+		}
+		c.send(msgCopyData, []byte("3\tgamma\n2\tdup\n"))
+		c.send(msgCopyDone, nil)
+		errMsgs := c.until(msgReadyForQuery)
+		sawErr := false
+		for _, m := range errMsgs {
+			if m.tag == msgErrorResponse {
+				sawErr = true
+			}
+		}
+		if !sawErr {
+			t.Fatalf("expected ErrorResponse on duplicate PK, got %v", errMsgs)
+		}
+		rows := rowsOf(t, c.query(`SELECT COUNT(*) FROM mem_items`))
+		if len(rows) != 1 || string(rows[0][0]) != "2" {
+			t.Fatalf("after failed COPY count = %s, want 2", rows)
+		}
+	})
+
+	t.Run("durable_pg_temp", func(t *testing.T) {
+		db, err := sqldriver.Open(filepath.Join(t.TempDir(), "temp_copy.vdb"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		srv, err := NewServer(db, Options{Database: "test", Auth: Trust()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+		c := dial(t, srv)
+		c.startup(map[string]string{"user": "postgres", "database": "test"})
+
+		for _, m := range c.query(`CREATE TEMP TABLE tmp_items (id BIGINT PRIMARY KEY, tag TEXT NOT NULL)`) {
+			if m.tag == msgErrorResponse {
+				t.Fatalf("CREATE TEMP TABLE failed: %s", m.body)
+			}
+		}
+		c.send(msgQuery, append([]byte(`COPY pg_temp.tmp_items (id, tag) FROM STDIN`), 0))
+		if m := c.recv(); m.tag != msgCopyInResponse {
+			t.Fatalf("expected CopyInResponse, got %q: %s", m.tag, m.body)
+		}
+		c.send(msgCopyData, []byte("1\talpha\n2\tbeta\n3\tgamma\n"))
+		c.send(msgCopyDone, nil)
+		if tag := copyCommandTag(t, c.until(msgReadyForQuery)); tag != "COPY 3" {
+			t.Fatalf("COPY tag = %q, want COPY 3", tag)
+		}
+		rows := rowsOf(t, c.query(`SELECT COUNT(*) FROM pg_temp.tmp_items`))
+		if len(rows) != 1 || string(rows[0][0]) != "3" {
+			t.Fatalf("pg_temp count = %s, want 3", rows)
+		}
+	})
+}
