@@ -108,6 +108,22 @@ type PipelineBatchExecutor interface {
 	Sync(hadError bool) (status byte)
 }
 
+// PipelineWriteBatchExecutor is an optional extension of PipelineBatchExecutor
+// for committing N >= 2 consecutive Bind+Execute write operations before a Sync
+// boundary via a single coalesced transaction and single DataSync (fsync or
+// F_FULLFSYNC), preserving exact per-statement error and CommandComplete order.
+type PipelineWriteBatchExecutor interface {
+	// BeginWriteBatch opens one coalesced write transaction covering up to n
+	// consecutive Bind+Execute pairs preceding the next Sync message.
+	BeginWriteBatch(n int) error
+	// CommitWriteBatch durably commits all writes executed in the current batch
+	// with one DataSync. On non-nil error, AbortWriteBatch is called and an
+	// ErrorResponse is emitted before ReadyForQuery.
+	CommitWriteBatch() error
+	// AbortWriteBatch rolls back uncommitted writes from the current batch.
+	AbortWriteBatch()
+}
+
 // PipelineBatchResult summarizes one ExecutePipelinedBatchInto invocation.
 type PipelineBatchResult struct {
 	// Consumed is the exact prefix of in decoded and handled. Any remaining
@@ -121,6 +137,12 @@ type PipelineBatchResult struct {
 	Errors int
 	// Syncs counts Sync messages handled in this batch.
 	Syncs int
+	// WriteBatchesCommitted counts coalesced N>=2 Bind+Execute write batches
+	// committed via PipelineWriteBatchExecutor.CommitWriteBatch.
+	WriteBatchesCommitted int
+	// WriteBatchesAborted counts coalesced write batches rolled back via
+	// PipelineWriteBatchExecutor.AbortWriteBatch due to an error or early exit.
+	WriteBatchesAborted int
 	// TxStatus is the latest transaction status byte ('I', 'T', or 'E').
 	TxStatus byte
 	// InErrorRecovery is true when an ErrorResponse was emitted and no
@@ -268,10 +290,34 @@ func ExecutePipelinedBatchInto(
 	startLen := len(out)
 	hadError := scratch.skipUntilSync
 
+	wb, hasWB := exec.(PipelineWriteBatchExecutor)
+	wbActive := false
+	defer func() {
+		if wbActive {
+			wb.AbortWriteBatch()
+			res.WriteBatchesAborted++
+		}
+	}()
+
 	for i := range scratch.ops {
 		op := &scratch.ops[i]
 		if op.tag == msgSync {
 			hadErr := scratch.skipUntilSync
+			if wbActive {
+				if hadErr {
+					wb.AbortWriteBatch()
+					res.WriteBatchesAborted++
+				} else if cerr := wb.CommitWriteBatch(); cerr != nil {
+					wb.AbortWriteBatch()
+					res.WriteBatchesAborted++
+					out = appendPipelineError(out, &PipelineError{Code: "58030", Message: cerr.Error()})
+					res.Errors++
+					hadErr = true
+				} else {
+					res.WriteBatchesCommitted++
+				}
+				wbActive = false
+			}
 			scratch.skipUntilSync = false
 			hadError = false
 			nextStatus := exec.Sync(hadErr)
@@ -290,10 +336,27 @@ func ExecutePipelinedBatchInto(
 		if scratch.skipUntilSync {
 			continue
 		}
+		if !wbActive && hasWB && op.tag == msgBind {
+			if pairs := countPipelineWritePairs(in, scratch.ops, i); pairs >= 2 {
+				if berr := wb.BeginWriteBatch(pairs); berr != nil {
+					out = appendPipelineError(out, &PipelineError{Code: "58030", Message: berr.Error()})
+					scratch.skipUntilSync = true
+					hadError = true
+					res.Errors++
+					continue
+				}
+				wbActive = true
+			}
+		}
 		switch op.tag {
 		case msgBind:
 			b := materializePipelineBind(in, op, scratch)
 			if perr := exec.Bind(b); perr != nil {
+				if wbActive {
+					wb.AbortWriteBatch()
+					wbActive = false
+					res.WriteBatchesAborted++
+				}
 				out = appendPipelineError(out, perr)
 				scratch.skipUntilSync = true
 				hadError = true
@@ -308,6 +371,11 @@ func ExecutePipelinedBatchInto(
 			var perr *PipelineError
 			out, tag, perr = exec.Execute(portal, op.maxRows, out)
 			if perr != nil {
+				if wbActive {
+					wb.AbortWriteBatch()
+					wbActive = false
+					res.WriteBatchesAborted++
+				}
 				out = appendPipelineError(out, perr)
 				scratch.skipUntilSync = true
 				hadError = true
@@ -353,6 +421,38 @@ func ExecutePipelinedBatchInto(
 	}
 	res.InErrorRecovery = hadError || scratch.skipUntilSync
 	return out, res, nil
+}
+
+// countPipelineWritePairs counts consecutive (Bind, Execute) pairs starting at
+// start (ignoring Flush) that terminate at a Sync boundary and match on portal
+// name. Returns 0 if fewer than two pairs precede Sync or any other frame is
+// interleaved.
+func countPipelineWritePairs(in []byte, ops []pipelineOp, start int) int {
+	pairs := 0
+	for i := start; i < len(ops); {
+		tag := ops[i].tag
+		if tag == msgFlush {
+			i++
+			continue
+		}
+		if tag == msgSync {
+			if pairs >= 2 {
+				return pairs
+			}
+			return 0
+		}
+		if tag != msgBind || i+1 >= len(ops) || ops[i+1].tag != msgExecute {
+			return 0
+		}
+		b := &ops[i]
+		e := &ops[i+1]
+		if !bytes.Equal(spanBytes(in, b.portalOff, b.portalLen), spanBytes(in, e.portalOff, e.portalLen)) {
+			return 0
+		}
+		pairs++
+		i += 2
+	}
+	return 0
 }
 
 // WritePipelineBatch writes the entire encoded batch response in a single
