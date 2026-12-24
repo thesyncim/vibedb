@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"testing"
 )
@@ -539,4 +540,135 @@ func BenchmarkVCC2AnalyzeEncodeDecode(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestVCC2ExtendedEncodingsAndFailClosed(t *testing.T) {
+	const rows = 4096
+	// Monotonic delta timestamps, skewed discrete ints, wide >256-card dict strings,
+	// canonical IPv4 dotted quads, UUID hex strings with dashes, and raw repetitive strings.
+	ts := make([]int64, rows)
+	status := make([]int64, rows)
+	wide := make([][]byte, rows)
+	ips := make([][]byte, rows)
+	badIP := make([][]byte, rows)
+	uuids := make([][]byte, rows)
+	rawRep := make([][]byte, rows)
+	statuses := []int64{200, 200, 200, 200, 200, 201, 404, 503}
+	for i := range rows {
+		ts[i] = 1_750_000_000_000 + int64(i)*10 + int64(i%3)
+		status[i] = statuses[i%len(statuses)]
+		wide[i] = fmt.Appendf(nil, "/api/v1/resource/%03d", i%320)
+		ips[i] = fmt.Appendf(nil, "10.%d.%d.%d", i%4, (i/4)%32, (i*7)%255)
+		badIP[i] = fmt.Appendf(nil, "10.0%d.%d.%d", i%4, (i/4)%32, (i*7)%255)
+		uuids[i] = fmt.Appendf(nil, "%08x-%04x-%04x-%04x-%012x", uint32(i*2654435761), i%65536, (i*3)%65536, (i*7)%65536, uint64(i)*0x9e3779b9)
+		rawRep[i] = fmt.Appendf(nil, "log_prefix_constant_key=%06d;ok=true", i)
+	}
+	cols := []VCC2ColumnInput{
+		{Kind: VCC2Int64, Ints: ts},
+		{Kind: VCC2Int64, Ints: status},
+		{Kind: VCC2String, Strings: wide},
+		{Kind: VCC2String, Strings: ips},
+		{Kind: VCC2String, Strings: badIP},
+		{Kind: VCC2String, Strings: uuids},
+		{Kind: VCC2String, Strings: rawRep},
+	}
+	var esc VCC2EncodeScratch
+	frame, _, err := EncodeVCC2Into(nil, cols, nil, &esc)
+	if err != nil {
+		t.Fatalf("EncodeVCC2Into: %v", err)
+	}
+	var v VCC2View
+	if err := OpenVCC2ViewInto(frame, &v); err != nil {
+		t.Fatalf("OpenVCC2ViewInto: %v", err)
+	}
+	if v.Encoding(3) != VCCEncStrDotQuad {
+		t.Fatalf("expected DotQuad for canonical IPv4 col, got enc=%d", v.Encoding(3))
+	}
+	if v.Encoding(4) == VCCEncStrDotQuad {
+		t.Fatalf("leading-zero IPv4 must NOT use DotQuad")
+	}
+	if v.Encoding(5) != VCCEncStrHexPack {
+		t.Fatalf("expected HexPack for UUID col, got enc=%d", v.Encoding(5))
+	}
+
+	var dsc VCC2DecodeScratch
+	var iBuf []int64
+	var bBuf [][]byte
+	var ar []byte
+	for ci, col := range cols {
+		if col.Kind == VCC2Int64 {
+			iBuf, err = v.DecodeInt64ColumnInto(ci, iBuf[:0], &dsc)
+			if err != nil {
+				t.Fatalf("col %d int decode: %v", ci, err)
+			}
+			for r, want := range col.Ints {
+				if iBuf[r] != want {
+					t.Fatalf("col %d row %d got %d want %d", ci, r, iBuf[r], want)
+				}
+			}
+		} else {
+			bBuf, ar, err = v.DecodeStringColumnInto(ci, bBuf[:0], ar[:0], &dsc)
+			if err != nil {
+				t.Fatalf("col %d str decode: %v", ci, err)
+			}
+			for r, want := range col.Strings {
+				if !bytes.Equal(bBuf[r], want) {
+					t.Fatalf("col %d row %d got %q want %q", ci, r, bBuf[r], want)
+				}
+			}
+			// Warm zero-alloc gate on bulk string decode.
+			if a := testing.AllocsPerRun(20, func() {
+				var e error
+				bBuf, ar, e = v.DecodeStringColumnInto(ci, bBuf[:0], ar[:0], &dsc)
+				if e != nil || len(bBuf) != rows {
+					panic(e)
+				}
+			}); a != 0 {
+				t.Fatalf("col %d (enc=%d) warm DecodeStringColumnInto allocated %.2f allocs/run, want 0", ci, v.Encoding(ci), a)
+			}
+		}
+	}
+	// Warm zero-alloc gates on int extended encodings.
+	for ci := 0; ci < 2; ci++ {
+		iBuf, err = v.DecodeInt64ColumnInto(ci, iBuf[:0], &dsc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a := testing.AllocsPerRun(20, func() {
+			var e error
+			iBuf, e = v.DecodeInt64ColumnInto(ci, iBuf[:0], &dsc)
+			if e != nil || len(iBuf) != rows {
+				panic(e)
+			}
+		}); a != 0 {
+			t.Fatalf("col %d (enc=%d) warm DecodeInt64ColumnInto allocated %.2f allocs/run, want 0", ci, v.Encoding(ci), a)
+		}
+	}
+
+	// Verify point lookup on DotQuad, HexPack, and leading-zero RawRANS.
+	var pBuf []byte
+	for _, ci := range []int{3, 4, 5, 6} {
+		for _, r := range []int{0, 17, 1023, rows - 1} {
+			var ok bool
+			pBuf, ok = v.DecodeStringAtWithScratchInto(ci, r, pBuf[:0], &dsc)
+			if !ok || !bytes.Equal(pBuf, cols[ci].Strings[r]) {
+				t.Fatalf("point read col=%d row=%d got %q ok=%v want %q", ci, r, pBuf, ok, cols[ci].Strings[r])
+			}
+		}
+	}
+
+	// Zip-bomb / tampered VRA1 origLen inside VCC2 directory must fail closed.
+	mut := bytes.Clone(frame)
+	// Locate col 0's payload offset in dir entry 0.
+	off0 := int(binary.LittleEndian.Uint32(mut[vcc2HeaderLen+4 : vcc2HeaderLen+8]))
+	pStart := vcc2HeaderLen + off0
+	// Scan for VRA1 magic inside col 0 payload and corrupt its origLen field.
+	if idx := bytes.Index(mut[pStart:pStart+64], []byte("VRA1")); idx >= 0 {
+		binary.LittleEndian.PutUint32(mut[pStart+idx+6:pStart+idx+10], rows*99)
+		binary.LittleEndian.PutUint32(mut[len(mut)-vcc2TrailerLen:], PageChecksum(mut[:len(mut)-vcc2TrailerLen]))
+		var bad VCC2View
+		if err := OpenVCC2ViewInto(mut, &bad); err == nil {
+			t.Fatal("expected fail-closed error for tampered VRA1 origLen")
+		}
+	}
 }

@@ -174,3 +174,53 @@ func TestUnifiedCodecTreeBeatsGzipAllCorpora(t *testing.T) {
 		t.Errorf("CTR1 geo-mean=%.2fx below 6.00x target", gm)
 	}
 }
+
+func TestUnifiedTableCodecNeverWorseThanCTR1OrXCR1(t *testing.T) {
+	rows := *honestRows
+	if rows > 65536 {
+		rows = 65536
+	}
+	corpora := []*corpusTable{
+		makeWebAnalyticsCorpus(rows),
+		makeStarSchemaCorpus(rows),
+		makeAPILogsCorpus(rows),
+		makeTelemetryFloatsCorpus(rows),
+		makeIncompressibleCorpus(rows),
+	}
+	var sc codec.UnifiedTableScratch
+	var dec codec.UnifiedDecoded
+	for _, c := range corpora {
+		var uCols []codec.UnifiedColumn
+		for _, ic := range c.ints {
+			uCols = append(uCols, codec.UnifiedColumn{Kind: codec.UnifiedInt64, Ints: ic})
+		}
+		for _, fc := range c.floats {
+			uCols = append(uCols, codec.UnifiedColumn{Kind: codec.UnifiedFloat64, Floats: fc})
+		}
+		for _, bc := range c.strs {
+			uCols = append(uCols, codec.UnifiedColumn{Kind: codec.UnifiedBytes, Bytes: bc})
+		}
+		frame, st, err := codec.EncodeUnifiedTableInto(nil, uCols, &sc)
+		if err != nil {
+			t.Fatalf("%s UCT1 encode: %v", c.name, err)
+		}
+		if st.CTR1Bytes > 0 && st.EncBytes > st.CTR1Bytes+24 {
+			t.Errorf("%s UCT1 (%d) worse than CTR1 (%d)+24", c.name, st.EncBytes, st.CTR1Bytes)
+		}
+		if st.XCR1Bytes > 0 && st.EncBytes > st.XCR1Bytes+24 {
+			t.Errorf("%s UCT1 (%d) worse than XCR1 (%d)+24", c.name, st.EncBytes, st.XCR1Bytes)
+		}
+		if err := codec.DecodeUnifiedTableInto(&dec, frame, &sc); err != nil {
+			t.Fatalf("%s UCT1 decode: %v", c.name, err)
+		}
+		if a := testing.AllocsPerRun(10, func() {
+			if e := codec.DecodeUnifiedTableInto(&dec, frame, &sc); e != nil {
+				panic(e)
+			}
+		}); a != 0 {
+			t.Errorf("%s UCT1 warm decode allocated %.2f allocs/run, want 0", c.name, a)
+		}
+		t.Logf("%-20s | backend=%d | raw=%7d | ctr1=%7d | xcr1=%7d | uct1=%7d (%.2fx)",
+			c.name, st.Backend, c.rawBytes(), st.CTR1Bytes, st.XCR1Bytes, st.EncBytes, float64(c.rawBytes())/float64(st.EncBytes))
+	}
+}
