@@ -1295,6 +1295,9 @@ func (c *conn) tryExecSimpleInsertLiteral(ctx context.Context, src string) (sqld
 		d.stageHasDerivedIndexesLocked(spec.table) ||
 		t.meta.Schema == nil ||
 		spec.nCols != len(t.meta.Schema.Fields) {
+		if res, handled, derr := c.tryExecSimpleInsertWithGenLocked(ctx, d, t, &spec); handled {
+			return res, true, derr
+		}
 		meta := t.meta
 		epoch := d.layoutEpoch.Load()
 		locked = false

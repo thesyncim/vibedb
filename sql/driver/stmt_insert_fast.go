@@ -3,14 +3,43 @@ package driver
 import (
 	"context"
 	sqldriver "database/sql/driver"
+	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/thesyncim/vibedb/internal/pgfts"
+	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const (
 	simpleInsertMaxCols  = 32
 	simpleInsertCacheCap = 8
+
+	simpleInsertDirectGenCaps = TableCapHasSchema |
+		TableCapNotColumnar |
+		TableCapNotMatView |
+		TableCapNoCompositePK |
+		TableCapNoTriggers |
+		TableCapNoChecks |
+		TableCapNoFK |
+		TableCapNoDefaults |
+		TableCapNoIdentity
 )
+
+type simpleInsertDirectPlan struct {
+	table      string
+	nCols      int
+	cols       [simpleInsertMaxCols]string
+	colKinds   [simpleInsertMaxCols]simpleInsertLiteralKind
+	meta       *tableMeta
+	epoch      *catalogLayoutEpoch
+	hasGen     bool
+	genColName string
+	genColPath string
+	genSrcIdx  int
+	genCfg     pgfts.Config
+}
 
 type simpleInsertTemplate struct {
 	table string
@@ -27,10 +56,13 @@ type simpleInsertTemplate struct {
 // parsing, AST construction, and plan compilation while preserving full
 // durability, index maintenance, and constraint semantics.
 type simpleInsertCache struct {
-	entries [simpleInsertCacheCap]simpleInsertTemplate
-	next    int
-	hits    int64
-	misses  int64
+	entries    [simpleInsertCacheCap]simpleInsertTemplate
+	next       int
+	hits       int64
+	misses     int64
+	directPlan simpleInsertDirectPlan
+	tsvScratch pgfts.TSVector
+	tsvFmtBuf  []byte
 }
 
 func (sc *simpleInsertCache) lookup(spec *simpleInsertSpec, meta *tableMeta, epoch *catalogLayoutEpoch) *stmt {
@@ -101,6 +133,308 @@ func (sc *simpleInsertCache) release() {
 		sc.entries[i] = simpleInsertTemplate{}
 	}
 	sc.next = 0
+	sc.directPlan = simpleInsertDirectPlan{}
+	sc.tsvFmtBuf = nil
+}
+
+func (d *database) stageHasNonPGFTSDerivedIndexesLocked(name string) bool {
+	return (d.hnsw != nil && d.hnsw.hasTableIndexes(name)) ||
+		(d.rangeIdx != nil && d.rangeIdx.hasTableEntries(name)) ||
+		(d.trgmIdx != nil && d.trgmIdx.hasTableIndexes(name)) ||
+		(d.sparseIdx != nil && d.sparseIdx.hasTableIndexes(name))
+}
+
+// parseSimpleToTSVectorGenExpr strictly matches:
+//
+//	to_tsvector('<cfg>', <ident>)
+//
+// returning ok=false for any more complex expression so the full SQL engine
+// handles it.
+func parseSimpleToTSVectorGenExpr(expr string) (pgfts.Config, string, bool) {
+	i := skipASCIIWhitespace(expr, 0)
+	var ok bool
+	if i, ok = matchASCIIKeyword(expr, i, "to_tsvector"); !ok {
+		return 0, "", false
+	}
+	i = skipASCIIWhitespace(expr, i)
+	if i >= len(expr) || expr[i] != '(' {
+		return 0, "", false
+	}
+	i = skipASCIIWhitespace(expr, i+1)
+	if i >= len(expr) || expr[i] != '\'' {
+		return 0, "", false
+	}
+	i++
+	cfgStart := i
+	for i < len(expr) && expr[i] != '\'' {
+		i++
+	}
+	if i >= len(expr) || expr[i] != '\'' {
+		return 0, "", false
+	}
+	cfg, err := pgfts.ParseConfig(expr[cfgStart:i])
+	if err != nil {
+		return 0, "", false
+	}
+	i = skipASCIIWhitespace(expr, i+1)
+	if i >= len(expr) || expr[i] != ',' {
+		return 0, "", false
+	}
+	i = skipASCIIWhitespace(expr, i+1)
+	srcCol, next, ok := scanSimpleIdent(expr, i)
+	if !ok {
+		return 0, "", false
+	}
+	i = skipASCIIWhitespace(expr, next)
+	if i >= len(expr) || expr[i] != ')' {
+		return 0, "", false
+	}
+	i = skipASCIIWhitespace(expr, i+1)
+	if i != len(expr) {
+		return 0, "", false
+	}
+	return cfg, srcCol, true
+}
+
+func (sc *simpleInsertCache) matchDirectPlan(spec *simpleInsertSpec, meta *tableMeta, epoch *catalogLayoutEpoch) (*simpleInsertDirectPlan, bool) {
+	p := &sc.directPlan
+	if p.meta != meta || p.epoch != epoch || p.nCols != spec.nCols || p.table != spec.table {
+		return nil, false
+	}
+	for c := range spec.nCols {
+		if p.cols[c] != spec.cols[c] || p.colKinds[c] != spec.values[c].kind {
+			return nil, false
+		}
+	}
+	return p, true
+}
+
+func compileSimpleInsertDirectPlan(spec *simpleInsertSpec, meta *tableMeta, epoch *catalogLayoutEpoch) (simpleInsertDirectPlan, bool) {
+	if meta == nil || meta.Schema == nil || !meta.tableCaps().Has(simpleInsertDirectGenCaps) {
+		return simpleInsertDirectPlan{}, false
+	}
+	// Only exact scalar secondary indexes (maintained atomically by collection.Put) are allowed.
+	for i := range meta.Indexes {
+		if meta.Indexes[i].Method != "" {
+			return simpleInsertDirectPlan{}, false
+		}
+	}
+	fields := meta.Schema.Fields
+	if len(fields) == 0 || len(fields) > simpleInsertMaxCols {
+		return simpleInsertDirectPlan{}, false
+	}
+	var specMatched [simpleInsertMaxCols]bool
+	var plan simpleInsertDirectPlan
+	plan.table = spec.table
+	plan.nCols = spec.nCols
+	for i := range spec.nCols {
+		plan.cols[i] = spec.cols[i]
+		plan.colKinds[i] = spec.values[i].kind
+	}
+	plan.meta = meta
+	plan.epoch = epoch
+	plan.genSrcIdx = -1
+
+	var genSrcCol string
+	for fi := range fields {
+		f := &fields[fi]
+		if len(f.Path) < 2 || f.Path[0] != '/' {
+			return simpleInsertDirectPlan{}, false
+		}
+		colName := f.Path[1:]
+		if strings.IndexByte(colName, '/') >= 0 || strings.IndexByte(colName, '"') >= 0 {
+			return simpleInsertDirectPlan{}, false
+		}
+		if f.GeneratedExpr != "" {
+			if plan.hasGen || !strings.EqualFold(f.SQLType, "tsvector") {
+				return simpleInsertDirectPlan{}, false
+			}
+			cfg, srcCol, ok := parseSimpleToTSVectorGenExpr(f.GeneratedExpr)
+			if !ok {
+				return simpleInsertDirectPlan{}, false
+			}
+			plan.hasGen = true
+			plan.genColName = colName
+			plan.genColPath = f.Path
+			plan.genCfg = cfg
+			genSrcCol = srcCol
+			continue
+		}
+		matched := -1
+		for si := range spec.nCols {
+			if spec.cols[si] == colName {
+				matched = si
+				break
+			}
+		}
+		if matched < 0 || specMatched[matched] {
+			return simpleInsertDirectPlan{}, false
+		}
+		specMatched[matched] = true
+		lit := &spec.values[matched]
+		switch lit.kind {
+		case simpleInsertLitInt:
+			if f.SQLType != "" && !strings.EqualFold(f.SQLType, "int") &&
+				!strings.EqualFold(f.SQLType, "integer") &&
+				!strings.EqualFold(f.SQLType, "bigint") &&
+				!strings.EqualFold(f.SQLType, "smallint") {
+				return simpleInsertDirectPlan{}, false
+			}
+		case simpleInsertLitText:
+			if f.SQLType != "" && !strings.EqualFold(f.SQLType, "text") &&
+				!strings.EqualFold(f.SQLType, "varchar") {
+				return simpleInsertDirectPlan{}, false
+			}
+		default:
+			return simpleInsertDirectPlan{}, false
+		}
+	}
+	for si := range spec.nCols {
+		if !specMatched[si] {
+			return simpleInsertDirectPlan{}, false
+		}
+	}
+	if plan.hasGen {
+		for si := range spec.nCols {
+			if spec.cols[si] == genSrcCol {
+				if spec.values[si].kind != simpleInsertLitText {
+					return simpleInsertDirectPlan{}, false
+				}
+				plan.genSrcIdx = si
+				break
+			}
+		}
+		if plan.genSrcIdx < 0 {
+			return simpleInsertDirectPlan{}, false
+		}
+	}
+	return plan, true
+}
+
+// tryExecSimpleInsertWithGenLocked executes a single-row literal INSERT on a
+// table with exact scalar secondary indexes and/or a single STORED
+// to_tsvector('<cfg>', <col>) generated column directly against
+// t.collection.Put (preserving full F_FULLFSYNC durability and exact unique/PK
+// checks) and updates PGFTS BP128DeltaOverlay directly with the already-built
+// TSVector (zero SQL re-parse, zero JSON re-parse, zero keyToDocID allocation).
+func (c *conn) tryExecSimpleInsertWithGenLocked(ctx context.Context, d *database, t *table, spec *simpleInsertSpec) (sqldriver.Result, bool, error) {
+	if d.rbac.Load() != nil || t.collection == nil || d.stageHasNonPGFTSDerivedIndexesLocked(spec.table) {
+		return nil, false, nil
+	}
+	meta := t.meta
+	epoch := d.layoutEpoch.Load()
+	plan, ok := c.simpleInserts.matchDirectPlan(spec, meta, epoch)
+	if !ok {
+		compiled, cok := compileSimpleInsertDirectPlan(spec, meta, epoch)
+		if !cok {
+			return nil, false, nil
+		}
+		c.simpleInserts.directPlan = compiled
+		c.simpleInserts.misses++
+		plan = &c.simpleInserts.directPlan
+	} else {
+		c.simpleInserts.hits++
+	}
+	// Verify literal types and ASCII-clean strings for every column on each call.
+	for si := range spec.nCols {
+		lit := &spec.values[si]
+		if lit.kind == simpleInsertLitText {
+			for k := 0; k < len(lit.text); k++ {
+				b := lit.text[k]
+				if b < 0x20 || b == '"' || b == '\\' || b >= 0x80 {
+					return nil, false, nil
+				}
+			}
+		} else if lit.kind != simpleInsertLitInt {
+			return nil, false, nil
+		}
+	}
+	if plan.hasGen && spec.values[plan.genSrcIdx].kind != simpleInsertLitText {
+		return nil, false, nil
+	}
+
+	var tsv *pgfts.TSVector
+	var tsvFmt []byte
+	if plan.hasGen {
+		tsv = &c.simpleInserts.tsvScratch
+		pgfts.ToTSVectorBytesInto(tsv, plan.genCfg, byteview.Bytes(spec.values[plan.genSrcIdx].text))
+		tsvFmt = pgfts.FormatTSVectorAppend(c.simpleInserts.tsvFmtBuf[:0], tsv)
+		c.simpleInserts.tsvFmtBuf = tsvFmt
+		// Fall back cleanly if formatted tsvector ever needs JSON escaping.
+		for k := 0; k < len(tsvFmt); k++ {
+			b := tsvFmt[k]
+			if b < 0x20 || b == '"' || b == '\\' || b >= 0x80 {
+				return nil, false, nil
+			}
+		}
+	}
+
+	// Encode canonical JSON document directly into reusable connection buffer.
+	buf := c.flatInsertBuf[:0]
+	buf = append(buf, '{')
+	for si := range spec.nCols {
+		if si > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, '"')
+		buf = append(buf, spec.cols[si]...)
+		buf = append(buf, '"', ':')
+		lit := &spec.values[si]
+		if lit.kind == simpleInsertLitInt {
+			buf = strconv.AppendInt(buf, lit.i64, 10)
+		} else {
+			buf = append(buf, '"')
+			buf = append(buf, lit.text...)
+			buf = append(buf, '"')
+		}
+	}
+	if plan.hasGen {
+		if spec.nCols > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, '"')
+		buf = append(buf, plan.genColName...)
+		buf = append(buf, '"', ':', '"')
+		buf = append(buf, tsvFmt...)
+		buf = append(buf, '"')
+	}
+	buf = append(buf, '}')
+	c.flatInsertBuf = buf
+
+	limits, err := tableMutationLimits(t)
+	if err != nil {
+		return nil, true, err
+	}
+	if len(buf) > limits.MaxDocumentBytes {
+		return nil, true, durable.ErrDocumentTooLarge
+	}
+	key, _, err := appendDocumentKey(c.insertKeyRaw[:0], buf, meta.PrimaryKey, t.primary, limits.MaxKeyBytes)
+	if err != nil {
+		return nil, false, nil
+	}
+	c.insertKeyRaw = key
+	found, err := t.collection.ContainsKey(key)
+	if err != nil {
+		return nil, true, err
+	}
+	if found {
+		return nil, true, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
+	}
+	before := t.collection.Generation()
+	_, putErr := t.collection.Put(key, buf)
+	if !collectionMutationPublished(t.collection, before, putErr) {
+		return nil, true, mapDurableUniqueConstraintError(putErr)
+	}
+	keyStr := string(key)
+	var conflictKey [1]string
+	conflictKey[0] = keyStr
+	t.conflicts.recordKeys(conflictKey[:])
+	if plan.hasGen {
+		d.pgftsOnPutNewTSVLocked(spec.table, t, keyStr, plan.genColPath, tsv, buf)
+	} else {
+		d.pgftsOnPutNewTSVLocked(spec.table, t, keyStr, "", nil, buf)
+	}
+	return affectedResult(1), true, mapDurableUniqueConstraintError(putErr)
 }
 
 func buildSimpleInsertTemplateSQL(spec *simpleInsertSpec) string {
