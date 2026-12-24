@@ -30,8 +30,17 @@ func TestCheckParityAndSummaries(t *testing.T) {
 	if sum.MinMS != 1 || sum.P50MS != 5 || sum.P95MS != 9 || sum.MeanMS != 4.5 {
 		t.Fatalf("unexpected summary: %+v", sum)
 	}
-	if len(Patterns()) != 6 {
-		t.Fatalf("expected 6 query patterns (5 shapes with rare+common p1), got %d", len(Patterns()))
+	if len(Patterns()) != 14 {
+		t.Fatalf("expected 14 query patterns (p1-p5 + p6-p13), got %d", len(Patterns()))
+	}
+	if ops := BuildChurnOps(DefaultScale(), 20); len(ops) != 20 {
+		t.Fatalf("expected 20 churn ops, got %d", len(ops))
+	}
+	if len(SchemaStatements()) != 6 {
+		t.Fatalf("expected 6 schema tables, got %d", len(SchemaStatements()))
+	}
+	if len(IndexStatements()) != 14 {
+		t.Fatalf("expected 14 indexes, got %d", len(IndexStatements()))
 	}
 }
 
@@ -74,7 +83,16 @@ func TestLiveComplexMultiTenantPGCompare(t *testing.T) {
 	}
 	defer vdbClient.Close()
 
-	scale := Scale{Accounts: 200, Entities: 600, Memberships: 2400, Tenants: 2, Seed: 42}
+	scale := Scale{
+		Accounts:    200,
+		Entities:    600,
+		Memberships: 2400,
+		Events:      1200,
+		Annotations: 600,
+		ReadMarkers: 600,
+		Tenants:     2,
+		Seed:        42,
+	}
 	if warns, err := Seed(pgClient, scale); err != nil {
 		t.Fatalf("seed postgres: %v", err)
 	} else if len(warns) > 0 {
