@@ -205,7 +205,7 @@ func onlineUniqueCollisionScanWitness(
 	}
 	var components [store.MaxIndexColumns]storeio.IndexTermComponent
 	needle, present, err := appendOnlineIndexDocumentTerm(
-		nil, components[:], build.exact, []byte(`{"score":1,"row":0}`), true,
+		nil, components[:], build.exact, nil, []byte(`{"score":1,"row":0}`), true,
 	)
 	if err != nil || !present {
 		return 0, [4]uint64{}, fmt.Errorf("canonical needle present=%v: %w", present, err)
@@ -442,5 +442,122 @@ func assertOnlineIndexNames(
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
 		t.Fatalf("index names = %v, want %v", got, want)
+	}
+}
+
+func TestVRT1UniqueAndOnlineIndexTerms(t *testing.T) {
+	schema, err := CompileTypedTupleSchema([]TypedColumnSpec{
+		{Name: "id", Kind: TypedColInt64},
+		{Name: "email", Kind: TypedColText},
+		{Name: "tenant", Kind: TypedColText},
+		{Name: "handle", Kind: TypedColText},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encode := func(id int64, email, tenant, handle string, nullEmail bool) []byte {
+		vals := []TypedValue{
+			{Kind: TypedColInt64, Int64: id},
+			{Kind: TypedColText, Text: []byte(email), Null: nullEmail},
+			{Kind: TypedColText, Text: []byte(tenant)},
+			{Kind: TypedColText, Text: []byte(handle)},
+		}
+		raw, e := EncodeTypedTupleInto(nil, schema, vals)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return raw
+	}
+
+	// 1. Direct Put unique enforcement on VRT1 rows (single + compound + NULL exemption).
+	f1, err := os.CreateTemp(t.TempDir(), "vrt1-unique-put-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f1.Close()
+	c1, err := Create(f1, Options{
+		Backend: BackendPortable, ResidentBytes: 32 << 20,
+		MaxBatchDocuments: 8,
+		Indexes: []store.IndexDefinition{
+			{Name: "uq_email", Paths: []string{"/email"}, Unique: true},
+			{Name: "uq_th", Paths: []string{"/tenant", "/handle"}, Unique: true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1.SetTypedTupleSchema(schema)
+	defer c1.Close()
+
+	if _, err := c1.Put([]byte("k1"), encode(1, "ada@example.com", "t1", "ada", false)); err != nil {
+		t.Fatalf("put k1: %v", err)
+	}
+	if _, err := c1.Put([]byte("k2"), encode(2, "ada@example.com", "t1", "other", false)); !errors.Is(err, store.ErrUniqueIndexViolation) {
+		t.Fatalf("duplicate email err = %v, want ErrUniqueIndexViolation", err)
+	}
+	if _, err := c1.Put([]byte("k3"), encode(3, "grace@example.com", "t1", "ada", false)); !errors.Is(err, store.ErrUniqueIndexViolation) {
+		t.Fatalf("duplicate (tenant, handle) err = %v, want ErrUniqueIndexViolation", err)
+	}
+	// Self-replacement keeps its own unique value.
+	if _, err := c1.Put([]byte("k1"), encode(1, "ada@example.com", "t1", "ada", false)); err != nil {
+		t.Fatalf("self replace k1: %v", err)
+	}
+	// NULL email exempts both rows from uniqueness.
+	if _, err := c1.Put([]byte("n1"), encode(4, "", "t2", "h1", true)); err != nil {
+		t.Fatalf("put n1 null email: %v", err)
+	}
+	if _, err := c1.Put([]byte("n2"), encode(5, "", "t2", "h2", true)); err != nil {
+		t.Fatalf("put n2 null email: %v", err)
+	}
+
+	// 2. Online CreateUniqueIndex over existing VRT1 rows rejects duplicates.
+	f2, err := os.CreateTemp(t.TempDir(), "vrt1-online-unique-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f2.Close()
+	c2, err := Create(f2, Options{
+		Backend: BackendPortable, ResidentBytes: 32 << 20,
+		MaxBatchDocuments: 8,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2.SetTypedTupleSchema(schema)
+	defer c2.Close()
+	if _, err := c2.Put([]byte("a"), encode(1, "dup@example.com", "t1", "a", false)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c2.Put([]byte("b"), encode(2, "dup@example.com", "t1", "b", false)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c2.CreateUniqueIndex(store.IndexDefinition{Name: "uq_email", Paths: []string{"/email"}, Unique: true}); !errors.Is(err, store.ErrUniqueIndexViolation) {
+		t.Fatalf("online CreateUniqueIndex duplicate err = %v, want ErrUniqueIndexViolation", err)
+	}
+	if _, err := c2.CreateUniqueIndex(store.IndexDefinition{Name: "uq_th", Paths: []string{"/tenant", "/handle"}, Unique: true}); err != nil {
+		t.Fatalf("online CreateUniqueIndex distinct compound: %v", err)
+	}
+
+	// 3. Zero-alloc warm extraction on VRT1 unique & online index helpers.
+	exact, err := store.CompileExactIndex(store.IndexDefinition{
+		Name: "uq_th", Paths: []string{"/tenant", "/handle"}, Unique: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := encode(1, "ada@example.com", "t1", "ada", false)
+	var components [store.MaxIndexColumns]storeio.IndexTermComponent
+	var canonical [storeio.IndexTermMaxKeyBytes]byte
+	if got := testing.AllocsPerRun(50, func() {
+		term, present, e := appendPrimaryUniqueDocumentTerm(canonical[:0], components[:], exact, schema, raw)
+		if e != nil || !present || len(term) == 0 {
+			t.Fatalf("unique term: len=%d present=%v err=%v", len(term), present, e)
+		}
+		term, present, e = appendOnlineIndexDocumentTerm(canonical[:0], components[:], exact, schema, raw, true)
+		if e != nil || !present || len(term) == 0 {
+			t.Fatalf("online term: len=%d present=%v err=%v", len(term), present, e)
+		}
+	}); got != 0 {
+		t.Fatalf("warm VRT1 unique/online term extraction allocs = %.2f, want 0", got)
 	}
 }
