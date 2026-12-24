@@ -1,12 +1,20 @@
 package pgwire
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
+
+// simpleInsertFastExecutor is an optional session hook for executing a single
+// literal autocommit INSERT without opening an implicit transaction envelope
+// or double-scanning the simple Query text.
+type simpleInsertFastExecutor interface {
+	TryExecSimpleInsert(ctx context.Context, sql string) (rows int64, handled bool, err error)
+}
 
 // simpleQuery runs the 'Q' path: split, run each statement, and finish with one
 // ReadyForQuery.
@@ -32,6 +40,37 @@ func (s *session) simpleQuery(sql string) error {
 	// built from it, including named portals; the remaining unnamed portal may
 	// have been built from a named statement and is closed separately.
 	s.destroyUnnamed()
+	if s.sql.State() == sqldriver.SessionIdle {
+		if fast, ok := s.sql.(simpleInsertFastExecutor); ok {
+			if s.takeCancel() {
+				s.w.errorResponse(s.queryCanceledError())
+				s.writeReadyForQuery()
+				return s.flush()
+			}
+			if rows, handled, err := fast.TryExecSimpleInsert(s.operationContext(), sql); handled {
+				if err != nil {
+					pg, ok := classifiedProtocolError(err)
+					if !ok {
+						return err
+					}
+					s.w.errorResponse(pg)
+					if pg.severity == "FATAL" {
+						_ = s.flush()
+						return pg
+					}
+				} else if rows == 1 {
+					s.w.commandComplete("INSERT 0 1")
+				} else {
+					var tagBuf [24]byte
+					tag := strconv.AppendInt(append(tagBuf[:0], "INSERT 0 "...), rows, 10)
+					s.w.commandComplete(string(tag))
+				}
+				_ = s.takeCancel()
+				s.writeReadyForQuery()
+				return s.flush()
+			}
+		}
+	}
 	implicit, preflightErr := s.preflightSimpleQuery(sql)
 	if preflightErr != nil {
 		s.markTransactionFailed()

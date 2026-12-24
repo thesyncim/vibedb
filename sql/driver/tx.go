@@ -1171,31 +1171,93 @@ func (t *tx) canUseLivePointCut(
 			t.conn.updateAssignsPrimaryKey(statement) {
 			return false
 		}
-		if prepared == nil || !prepared.serialMutationSafe || !prepared.pointCandidate {
+		if prepared != nil && !prepared.serialMutationSafe {
 			return false
 		}
 		layout, exists := t.tableLayoutAtBegin(root)
-		if !exists || layout.incarnation == nil || prepared.pointPath != layout.incarnation.rowKeyPath() {
+		if !exists || layout.incarnation == nil {
 			return false
 		}
-		return isSinglePKEqPredicate(upd.Filter.Where, layout.incarnation.rowKeyPath())
+		if pk := layout.incarnation.rowKeyPath(); pk != "" {
+			if prepared == nil || !prepared.pointCandidate || prepared.pointPath != pk {
+				return false
+			}
+			return isSinglePKEqPredicate(upd.Filter.Where, pk)
+		}
+		return layout.incarnation.meta != nil &&
+			isCompositePKEqPredicate(upd.Filter.Where, layout.incarnation.meta.PrimaryKeys)
 	case query.DMLDelete:
 		del := tree.Delete
 		if del == nil || del.All || del.Filter == nil || del.Returning != nil ||
 			len(del.OrderBy) != 0 || del.Limit != nil {
 			return false
 		}
-		if prepared == nil || !prepared.serialMutationSafe || !prepared.pointCandidate {
+		if prepared != nil && !prepared.serialMutationSafe {
 			return false
 		}
 		layout, exists := t.tableLayoutAtBegin(root)
-		if !exists || layout.incarnation == nil || prepared.pointPath != layout.incarnation.rowKeyPath() {
+		if !exists || layout.incarnation == nil {
 			return false
 		}
-		return isSinglePKEqPredicate(del.Filter.Where, layout.incarnation.rowKeyPath())
+		if pk := layout.incarnation.rowKeyPath(); pk != "" {
+			if prepared == nil || !prepared.pointCandidate || prepared.pointPath != pk {
+				return false
+			}
+			return isSinglePKEqPredicate(del.Filter.Where, pk)
+		}
+		return layout.incarnation.meta != nil &&
+			isCompositePKEqPredicate(del.Filter.Where, layout.incarnation.meta.PrimaryKeys)
 	default:
 		return false
 	}
+}
+
+// isCompositePKEqPredicate reports whether where is a pure AND conjunction
+// binding every column of primaryKeys exactly once with a literal/parameter
+// equality predicate (no extra conjuncts, subqueries, or path comparisons).
+func isCompositePKEqPredicate(where *sqlast.Expr, primaryKeys []string) bool {
+	const maxCols = 16
+	n := len(primaryKeys)
+	if where == nil || n <= 1 || n > maxCols || containsRuntimeSQLPathComparison(where) {
+		return false
+	}
+	var seen [maxCols]bool
+	var matched int
+	var scratch [128]byte
+	var walk func(*sqlast.Expr) bool
+	walk = func(e *sqlast.Expr) bool {
+		if e == nil {
+			return false
+		}
+		if e.Kind == sqlast.ExprAnd {
+			if len(e.Kids) == 0 {
+				return false
+			}
+			for i := range e.Kids {
+				if !walk(e.Kids[i]) {
+					return false
+				}
+			}
+			return true
+		}
+		if e.Kind != sqlast.ExprCompare || e.Op != sqlast.OpEq ||
+			e.Subquery != nil || e.Path == nil || e.RightPath != nil || e.Agg != sqlast.AggNone {
+			return false
+		}
+		ptr := byteview.String(e.Path.AppendPointer(scratch[:0]))
+		for i, pk := range primaryKeys {
+			if pk == ptr {
+				if seen[i] {
+					return false
+				}
+				seen[i] = true
+				matched++
+				return true
+			}
+		}
+		return false
+	}
+	return walk(where) && matched == n
 }
 
 func isSinglePKEqPredicate(where *sqlast.Expr, primaryKey string) bool {

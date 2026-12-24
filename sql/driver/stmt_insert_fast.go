@@ -50,6 +50,25 @@ type simpleInsertTemplate struct {
 	stmt  *stmt
 }
 
+// TryExecSimpleInsert executes a single-row literal autocommit INSERT
+// directly without opening an implicit transaction envelope or running a
+// second SQL lexer/prepare pass. Returns handled=false for any statement
+// outside the narrow literal contract so callers fall back cleanly.
+func (s *Session) TryExecSimpleInsert(ctx context.Context, src string) (int64, bool, error) {
+	if s == nil || s.live() != nil || s.state != SessionIdle || s.current != nil || s.conn == nil {
+		return 0, false, nil
+	}
+	res, handled, err := s.conn.tryExecSimpleInsertLiteral(ctx, src)
+	if !handled {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, true, err
+	}
+	rows, _ := res.RowsAffected()
+	return rows, true, nil
+}
+
 // simpleInsertCache retains a bounded per-connection set of parameterized
 // single-row INSERT statements so repeated ExecContext literal INSERTs on
 // tables with secondary indexes or STORED generated columns skip SQL lexing,

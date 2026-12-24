@@ -53,6 +53,26 @@ func (c *conn) matchingKeysTransaction(
 		where, state.rowKeyPath(), args, c.pointKeys,
 		state.limits.MaxKeyBytes)
 	c.pointKeys = keys
+	if !point && err == nil && state.rowKeyPath() == "" &&
+		state.incarnation != nil && state.incarnation.meta != nil &&
+		len(state.incarnation.meta.PrimaryKeys) > 1 &&
+		isCompositePKEqPredicate(where, state.incarnation.meta.PrimaryKeys) {
+		if prog := compileCompositePrimaryRangeProgram(where, state.incarnation.meta.PrimaryKeys); prog != nil && prog.exactPoint {
+			binding, eligible, empty, bindErr := c.bindCompositePrimaryRangeProgram(prog, args, state.limits.MaxKeyBytes)
+			if bindErr != nil {
+				return nil, bindErr
+			}
+			if empty {
+				c.matchKeys = c.matchKeys[:0]
+				return c.matchKeys, nil
+			}
+			if eligible {
+				keys = append(c.pointKeys[:0], string(binding.lower))
+				c.pointKeys = keys
+				point = true
+			}
+		}
+	}
 	if point || err != nil {
 		if err != nil {
 			return nil, err
@@ -126,6 +146,11 @@ func (c *conn) matchingKeysTransaction(
 	})
 	if err != nil {
 		return nil, err
+	}
+	if state.livePointCut {
+		if err := state.ensureMaterializedSnapshot(); err != nil {
+			return nil, err
+		}
 	}
 	if state.snapshot != nil && !state.truncated {
 		if err := c.rangeMutationRows(state.incarnation, state.snapshot, where, args, state.limits.MaxKeyBytes, func(key, document []byte) error {
