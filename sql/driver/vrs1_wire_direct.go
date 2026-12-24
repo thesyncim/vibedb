@@ -34,6 +34,47 @@ const (
 	pgDirectFlushAt = pgDirectFlushThreshold >> 1
 )
 
+// resolveLiveVRS1Clean returns the live, delta-free VRS1 index for tableName.
+//
+// Wait-free fast path: when db is open and db.layoutEpoch matches the epoch
+// captured under db.mu.RLock alongside vc.cachedCol, skip db.mu.RLock and the
+// db.tables map lookup completely to eliminate 16-core rwlock cache-line
+// ping-pong. AttachedVRS1LiveWithDelta reads only immutable/atomic fields
+// (attachedVRS1, visibleState, storeID, primaryUnifiedOverlay.bucketCount,
+// logicalCut) and Database.Close sets closedAtomic without clearing
+// primaryUnifiedOverlay or visibleState.
+func (vc *stmtVRS1Cache) resolveLiveVRS1Clean(db *database, tableName string) (*durable.Table, *durable.TableVRS1Index, bool) {
+	if !db.closedAtomic.Load() {
+		if curEpoch := db.layoutEpoch.Load(); curEpoch != nil && curEpoch == vc.cachedLayoutEpoch && vc.cachedCol != nil {
+			col := vc.cachedCol
+			idx, delta, ok := col.AttachedVRS1LiveWithDelta()
+			if !ok || delta != nil || idx == nil {
+				return nil, nil, false
+			}
+			return col, idx, true
+		}
+	}
+	db.mu.RLock()
+	curEpoch := db.layoutEpoch.Load()
+	t := db.tables[tableName]
+	if t == nil || t.collection == nil || t.meta != vc.meta ||
+		t.meta.isUnpopulatedMatView() || t.meta.isMaterializedView() {
+		db.mu.RUnlock()
+		return nil, nil, false
+	}
+	col := t.collection
+	idx, delta, ok := col.AttachedVRS1LiveWithDelta()
+	db.mu.RUnlock()
+	if curEpoch != nil {
+		vc.cachedLayoutEpoch = curEpoch
+		vc.cachedCol = col
+	}
+	if !ok || delta != nil || idx == nil {
+		return nil, nil, false
+	}
+	return col, idx, true
+}
+
 // WriteDirectPGv3Int64 is the fused fast path for prepared idle VRS1
 // COUNT(*), PointPK, and RangePK SELECT statements whose parameters are
 // already parsed into stack int64s. It bypasses beginCall, bindValues,
@@ -119,17 +160,8 @@ func (p *Prepared) WriteDirectPGv3Int64(
 	}
 
 	tableName := s.tree.Select.From[0].Name
-	c.db.mu.RLock()
-	t := c.db.tables[tableName]
-	if t == nil || t.collection == nil || t.meta != vc.meta ||
-		t.meta.isUnpopulatedMatView() || t.meta.isMaterializedView() {
-		c.db.mu.RUnlock()
-		return dst, 0, false, nil
-	}
-	col := t.collection
-	idx, delta, ok := col.AttachedVRS1LiveWithDelta()
-	c.db.mu.RUnlock()
-	if !ok || delta != nil || idx == nil || !idx.MatchesTableState(col) {
+	col, idx, ok := vc.resolveLiveVRS1Clean(c.db, tableName)
+	if !ok || !idx.MatchesTableState(col) {
 		return dst, 0, false, nil
 	}
 	if vc.factCacheOwner != idx || len(vc.projCols) != width {
@@ -924,17 +956,8 @@ func (p *Prepared) tryWriteDirectPGv3Pipeline(
 	}
 
 	tableName := s.tree.Select.From[0].Name
-	c.db.mu.RLock()
-	t := c.db.tables[tableName]
-	if t == nil || t.collection == nil || t.meta != vc.meta ||
-		t.meta.isUnpopulatedMatView() || t.meta.isMaterializedView() {
-		c.db.mu.RUnlock()
-		return dst, 0, false, nil
-	}
-	col := t.collection
-	idx, delta, ok := col.AttachedVRS1LiveWithDelta()
-	c.db.mu.RUnlock()
-	if !ok || delta != nil || idx == nil || idx.RowCount < vrs1JITMinRows || !idx.MatchesTableState(col) {
+	col, idx, ok := vc.resolveLiveVRS1Clean(c.db, tableName)
+	if !ok || idx.RowCount < vrs1JITMinRows || !idx.MatchesTableState(col) {
 		return dst, 0, false, nil
 	}
 

@@ -154,12 +154,21 @@ func (r *reader) hasCompleteMessage() bool {
 // storage this reader does not keep. Without the split, a session that once
 // received a ten-megabyte statement would hold ten megabytes until it closed,
 // and a peer could open a thousand connections and do that deliberately.
+const initialReaderBody = 4 << 10
+
 func (r *reader) body(size int) []byte {
 	if size > retainedBuffer {
 		return make([]byte, size)
 	}
 	if cap(r.buf) < size {
-		r.buf = make([]byte, retainedBuffer)
+		grow := initialReaderBody
+		for grow < size {
+			grow <<= 1
+		}
+		if grow > retainedBuffer {
+			grow = retainedBuffer
+		}
+		r.buf = make([]byte, grow)
 	}
 	return r.buf[:size]
 }

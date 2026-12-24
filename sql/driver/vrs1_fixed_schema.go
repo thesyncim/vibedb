@@ -174,12 +174,14 @@ const (
 )
 
 type stmtVRS1Cache struct {
-	meta     *tableMeta
-	schema   *durable.TypedTupleSchema
-	pkCol    int
-	colNames []string
-	plan     vrs1QueryPlan
-	eligible bool
+	meta              *tableMeta
+	cachedLayoutEpoch *catalogLayoutEpoch
+	cachedCol         *durable.Table
+	schema            *durable.TypedTupleSchema
+	pkCol             int
+	colNames          []string
+	plan              vrs1QueryPlan
+	eligible          bool
 
 	// Single-goroutine stmt-local cache of immutable projected columns and
 	// optional pre-formatted query.Cell slices (for fast point & range reads).
@@ -1412,20 +1414,53 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 	}
 	tableName := s.tree.Select.From[0].Name
 	c := s.conn
-	c.db.mu.RLock()
-	t := c.db.tables[tableName]
-	if t == nil || t.collection == nil || t.meta == nil || !t.meta.tableCaps().Has(TableCapNotMatView|TableCapPopulated) {
+	vc := s.vrs1Cache
+	var (
+		t             *table
+		col           *durable.Table
+		meta          *tableMeta
+		idx           *durable.TableVRS1Index
+		delta         *durable.VRS1DeltaOverlay
+		hasLive       bool
+		needAutoBuild bool
+		fastHit       bool
+	)
+	// Wait-free fast path: skip c.db.mu.RLock() and map lookup when the
+	// published catalogLayoutEpoch pointer matches the cached table cut.
+	if vc != nil && !c.db.closedAtomic.Load() {
+		if curEpoch := c.db.layoutEpoch.Load(); curEpoch != nil && curEpoch == vc.cachedLayoutEpoch && vc.cachedCol != nil {
+			if !vc.eligible {
+				return nil, false, nil
+			}
+			col = vc.cachedCol
+			meta = vc.meta
+			idx, delta, hasLive = col.AttachedVRS1LiveWithDelta()
+			if !hasLive && col.Len() >= vrs1AutoBuildMinRows {
+				needAutoBuild = true
+			}
+			fastHit = true
+		}
+	}
+	if !fastHit {
+		c.db.mu.RLock()
+		curEpoch := c.db.layoutEpoch.Load()
+		t = c.db.tables[tableName]
+		if t == nil || t.collection == nil || t.meta == nil || !t.meta.tableCaps().Has(TableCapNotMatView|TableCapPopulated) {
+			c.db.mu.RUnlock()
+			return nil, false, nil
+		}
+		col = t.collection
+		meta = t.meta
+		idx, delta, hasLive = col.AttachedVRS1LiveWithDelta()
+		if !hasLive && col.Len() >= vrs1AutoBuildMinRows {
+			needAutoBuild = true
+		}
 		c.db.mu.RUnlock()
-		return nil, false, nil
+		if vc != nil && vc.meta == meta && curEpoch != nil {
+			vc.cachedLayoutEpoch = curEpoch
+			vc.cachedCol = col
+		}
 	}
-	col := t.collection
-	meta := t.meta
-	idx, delta, hasLive := col.AttachedVRS1LiveWithDelta()
-	var needAutoBuild bool
-	if !hasLive && col.Len() >= vrs1AutoBuildMinRows {
-		needAutoBuild = true
-	}
-	c.db.mu.RUnlock()
 
 	if !hasLive && !needAutoBuild {
 		return nil, false, nil
@@ -1433,21 +1468,31 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 	var schema *durable.TypedTupleSchema
 	var pkCol int
 	var plan vrs1QueryPlan
-	vc := s.vrs1Cache
 	if vc != nil && vc.meta == meta {
 		if !vc.eligible {
 			return nil, false, nil
 		}
 		schema, pkCol, plan = vc.schema, vc.pkCol, vc.plan
 	} else {
+		if t == nil {
+			c.db.mu.RLock()
+			curEpoch := c.db.layoutEpoch.Load()
+			t = c.db.tables[tableName]
+			if t == nil || t.collection == nil || t.meta != meta {
+				c.db.mu.RUnlock()
+				return nil, false, nil
+			}
+			c.db.mu.RUnlock()
+			_ = curEpoch
+		}
 		compiledSchema, compiledPK, colNames, ok := compileTableVRS1Schema(meta)
 		if !ok {
-			s.vrs1Cache = &stmtVRS1Cache{meta: meta, eligible: false}
+			s.vrs1Cache = &stmtVRS1Cache{meta: meta, cachedLayoutEpoch: c.db.layoutEpoch.Load(), cachedCol: col, eligible: false}
 			return nil, false, nil
 		}
 		matchedPlan, matched := s.matchVRS1Query(t, compiledSchema, compiledPK, colNames)
 		if !matched {
-			s.vrs1Cache = &stmtVRS1Cache{meta: meta, eligible: false}
+			s.vrs1Cache = &stmtVRS1Cache{meta: meta, cachedLayoutEpoch: c.db.layoutEpoch.Load(), cachedCol: col, eligible: false}
 			return nil, false, nil
 		}
 		vc = &stmtVRS1Cache{
