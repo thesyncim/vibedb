@@ -821,3 +821,144 @@ func TestPipeInsertPGv3AndVDB1BatchExactAndFailClosed(t *testing.T) {
 		t.Fatalf("inserted row count reply = %q, want containing 32", rb[:n])
 	}
 }
+
+func TestStickyWorkerInlineDMLLoopPGv3AndVDB1(t *testing.T) {
+	db, srv := setupReactorTestDB(t)
+	defer db.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() { _ = srv.Serve(ln) }()
+
+	// PGv3: UPDATE (single loop hitting sticky inline DML) -> pipe=8 UPDATE ->
+	// SELECT (transitions cleanly back to reactor) -> UPDATE -> Terminate.
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	pgTrustHandshake(t, conn)
+	parseTestStmt(t, conn, "upd", `UPDATE items SET val = val + 1 WHERE id = $1`)
+	parseTestStmt(t, conn, "sel", `SELECT id, val FROM items WHERE id = $1`)
+
+	var rb [4096]byte
+	const targetID = 7
+	// Send 10 sequential single UPDATEs (op 1 enters worker; ops 2..10 run directly on sticky loop).
+	for i := range 10 {
+		if _, err := conn.Write(buildFusedBES("upd", nil, [][]byte{[]byte(strconv.Itoa(targetID))}, nil)); err != nil {
+			t.Fatal(err)
+		}
+		n := readPGUntilReady(t, conn, rb[:])
+		if rb[0] != msgBindComplete || !bytes.Contains(rb[:n], []byte("UPDATE 1")) {
+			t.Fatalf("single UPDATE[%d] reply mismatch: %q", i, rb[:n])
+		}
+	}
+	// Send pipe=8 UPDATE batch on the same sticky worker.
+	var batch []byte
+	for range 8 {
+		batch = append(batch, buildFusedBES("upd", nil, [][]byte{[]byte(strconv.Itoa(targetID))}, nil)...)
+	}
+	if _, err := conn.Write(batch); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 8 {
+		n := readPGUntilReady(t, conn, rb[:])
+		if rb[0] != msgBindComplete || !bytes.Contains(rb[:n], []byte("UPDATE 1")) {
+			t.Fatalf("pipe=8 UPDATE[%d] reply mismatch: %q", i, rb[:n])
+		}
+	}
+	// Single UPDATE followed immediately by Terminate in the same TCP write.
+	var tail []byte
+	tail = append(tail, buildFusedBES("upd", nil, [][]byte{[]byte(strconv.Itoa(targetID))}, nil)...)
+	tail = append(tail, msgTerminate, 0, 0, 0, 4)
+
+	// Transition from sticky DML loop back to SELECT (7*10 + 18 = 88).
+	if _, err := conn.Write(buildFusedBES("sel", nil, [][]byte{[]byte(strconv.Itoa(targetID))}, nil)); err != nil {
+		t.Fatal(err)
+	}
+	n := readPGUntilReady(t, conn, rb[:])
+	if rb[0] != msgBindComplete || !bytes.Contains(rb[:n], []byte("SELECT 1")) || !bytes.Contains(rb[:n], []byte("88")) {
+		t.Fatalf("SELECT after sticky UPDATEs mismatch: %q", rb[:n])
+	}
+
+	// Send trailing UPDATE + Terminate on the same write.
+	if _, err := conn.Write(tail); err != nil {
+		t.Fatal(err)
+	}
+	n = readPGUntilReady(t, conn, rb[:])
+	if rb[0] != msgBindComplete || !bytes.Contains(rb[:n], []byte("UPDATE 1")) {
+		t.Fatalf("trailing UPDATE+Terminate reply mismatch: %q", rb[:n])
+	}
+
+	// VDB1: repeated single UPDATEs + pipe=8 UPDATEs + typed INSERTs on sticky loop.
+	bc, err := DialBinary("tcp", ln.Addr().String(), "alice", "appdb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Close()
+	uid, _, err := bc.Prepare(`UPDATE items SET val = val + 1 WHERE id = $1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	iid, _, err := bc.Prepare(`INSERT INTO items (id, val) VALUES ($1, $2)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid, _, err := bc.Prepare(`SELECT val FROM items WHERE id = $1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dst [128]byte
+	for i := range 6 {
+		aff, _, err := bc.ExecInt64(uid, targetID, dst[:0])
+		if err != nil || aff != 1 {
+			t.Fatalf("VDB1 single UPDATE[%d]: aff=%d err=%v", i, aff, err)
+		}
+	}
+	ids := make([]int64, 8)
+	for i := range ids {
+		ids[i] = targetID
+	}
+	if total, _, err := bc.ExecInt64Pipeline(uid, ids, dst[:0]); err != nil || total != 8 {
+		t.Fatalf("VDB1 pipe=8 UPDATE: total=%d err=%v", total, err)
+	}
+	insRows := make([][]BinaryInsertArg, 4)
+	for i := range insRows {
+		insRows[i] = []BinaryInsertArg{{IntVal: int64(3000 + i)}, {IntVal: int64(42 + i)}}
+	}
+	if total, err := bc.ExecTypedInsertPipeline(iid, insRows); err != nil || total != 4 {
+		t.Fatalf("VDB1 pipe=4 INSERT: total=%d err=%v", total, err)
+	}
+	// Verify final value via VDB1 SELECT: 88 + 1 + 6 + 8 = 103.
+	rows, payload, err := bc.ExecInt64(sid, targetID, dst[:0])
+	if err != nil || rows != 1 {
+		t.Fatalf("VDB1 SELECT after sticky DML: rows=%d err=%v", rows, err)
+	}
+	// Binary int8 DataRow: 'D'(1)+len(4)+cols(2)+flen(4)+val(8)
+	if len(payload) < 19 || int64(binary.BigEndian.Uint64(payload[len(payload)-8:])) != 103 {
+		t.Fatalf("VDB1 final val mismatch: payload=%x", payload)
+	}
+
+	// Verify prebakedPipeDMLReply1 returns exact 25-byte stamps with 0 allocs.
+	for _, tc := range []struct {
+		kind sqlast.Kind
+		aff  int64
+		want string
+	}{
+		{sqlast.KindUpdate, 1, "UPDATE 1"},
+		{sqlast.KindUpdate, 0, "UPDATE 0"},
+		{sqlast.KindDelete, 1, "DELETE 1"},
+		{sqlast.KindDelete, 0, "DELETE 0"},
+	} {
+		got := prebakedPipeDMLReply1(tc.kind, tc.aff)
+		if len(got) != pipeDMLReplyLen || got[0] != msgBindComplete || !bytes.Contains(got, []byte(tc.want)) {
+			t.Fatalf("prebakedPipeDMLReply1(%v,%d) = %q, want %s", tc.kind, tc.aff, got, tc.want)
+		}
+	}
+	if prebakedPipeDMLReply1(sqlast.KindUpdate, 2) != nil {
+		t.Fatal("expected nil prebaked reply for affected=2")
+	}
+}

@@ -669,89 +669,125 @@ const (
 	reactorStickyRecheck    = 32
 )
 
+func tryStickyReadInline(rc *reactorConn, sess *session, data []byte) (toReactor, alive, hit bool) {
+	var txBuf [reactorStickyProbeCap]byte
+	out, pos := drainInlineFrames(sess, data, txBuf[:0])
+	if len(out) == 0 {
+		return false, true, false
+	}
+	wn, werr := unix.Write(rc.fd, out)
+	if wn < 0 {
+		wn = 0
+	}
+	if werr != nil && werr != unix.EAGAIN && werr != unix.EWOULDBLOCK && werr != unix.EINTR {
+		return false, false, true
+	}
+	if wn < len(out) {
+		if rc.txRing == nil {
+			rc.txRing = new(reactorRing)
+		}
+		rc.txRing.Write(out[wn:])
+	}
+	if pos < len(data) {
+		if rc.rxRing == nil {
+			rc.rxRing = new(reactorRing)
+		}
+		rc.rxRing.Write(data[pos:])
+		if rc.txRing == nil || rc.txRing.IsEmpty() {
+			return false, true, true
+		}
+	}
+	// Inline read hit: return immediately to the persistent reactor.
+	return true, true, true
+}
+
+func (s *session) tryInlineDML(data []byte, rc *reactorConn) (consumed int, handled bool, alive bool) {
+	if s.binaryMode {
+		return s.tryBinaryDMLInline(data, rc)
+	}
+	return s.tryFusedDMLInline(data, rc)
+}
+
 // stickyWaitOrInline keeps write-heavy workers resident across back-to-back
 // requests to avoid addCh + poller.wake() + EV_ADD/EV_DELETE + goroutine spawn
-// ping-pong. When probeInline is true, it tries one fast inline execution on
-// the arriving frame so read-only loops immediately return to the reactor.
+// ping-pong. Arriving raw fused DML frames execute directly from the stack
+// buffer with zero rxRing/bufio round-trips; read hits return straight to the
+// persistent reactor.
 //
 // Returns (toReactor, alive):
 //   - (false, false): connection EOF/error/closed; caller must finalize rc.
 //   - (true, true):   return rc to the reactor shard and exit the worker.
 //   - (false, true):  next request is ready on rc; continue on this worker.
 func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probeInline bool) (toReactor, alive bool) {
-	if rc.closed.Load() || sh.pool.closed.Load() || sess.notifyPending.Load() {
-		return true, true
-	}
-	waitMS := reactorStickyPollStepMS
-	if rc.idleDeadlineNS != 0 {
-		rem := rc.idleDeadlineNS - time.Now().UnixNano()
-		if rem <= 0 {
+	var rxBuf [reactorStickyProbeCap]byte
+	didDML := false
+	for {
+		if rc.closed.Load() || sh.pool.closed.Load() || sess.notifyPending.Load() {
 			return true, true
 		}
-		if ms := int((rem + 999999) / 1e6); ms < waitMS {
-			if ms < 1 {
-				ms = 1
+		waitMS := reactorStickyPollStepMS
+		if rc.idleDeadlineNS != 0 {
+			rem := rc.idleDeadlineNS - time.Now().UnixNano()
+			if rem <= 0 {
+				return true, true
 			}
-			waitMS = ms
-		}
-	}
-	n, err := reactorPollFD(rc.fd, reactorPollRead, waitMS)
-	if err != nil || n <= 0 {
-		return true, true
-	}
-	if rc.closed.Load() || sh.pool.closed.Load() || sess.notifyPending.Load() {
-		return true, true
-	}
-	if !probeInline {
-		return false, true
-	}
-	var rxBuf [reactorStickyProbeCap]byte
-	rn, rerr := unix.Read(rc.fd, rxBuf[:])
-	if rn == 0 {
-		return false, false
-	}
-	if rn < 0 {
-		if rerr == unix.EAGAIN || rerr == unix.EWOULDBLOCK || rerr == unix.EINTR {
-			return false, true
-		}
-		return false, false
-	}
-	data := rxBuf[:rn]
-	if rn < len(rxBuf) {
-		var txBuf [reactorStickyProbeCap]byte
-		out, pos := drainInlineFrames(sess, data, txBuf[:0])
-		if len(out) > 0 {
-			wn, werr := unix.Write(rc.fd, out)
-			if wn < 0 {
-				wn = 0
+			if ms := int((rem + 999999) / 1e6); ms < waitMS {
+				if ms < 1 {
+					ms = 1
+				}
+				waitMS = ms
 			}
-			if werr != nil && werr != unix.EAGAIN && werr != unix.EWOULDBLOCK && werr != unix.EINTR {
+		}
+		n, err := reactorPollFD(rc.fd, reactorPollRead, waitMS)
+		if err != nil || n <= 0 {
+			return true, true
+		}
+		if rc.closed.Load() || sh.pool.closed.Load() || sess.notifyPending.Load() {
+			return true, true
+		}
+		rn, rerr := unix.Read(rc.fd, rxBuf[:])
+		if rn == 0 {
+			return false, false
+		}
+		if rn < 0 {
+			if rerr == unix.EAGAIN || rerr == unix.EWOULDBLOCK || rerr == unix.EINTR {
+				continue
+			}
+			return false, false
+		}
+		if sess.idleSessionTimeout > 0 {
+			rc.idleDeadlineNS = time.Now().Add(sess.idleSessionTimeout).UnixNano()
+		}
+		data := rxBuf[:rn]
+		if rn < len(rxBuf) {
+			if probeInline && !didDML {
+				toReactor, alive, hit := tryStickyReadInline(rc, sess, data)
+				if hit {
+					return toReactor, alive
+				}
+			}
+			consumed, ok, alive := sess.tryInlineDML(data, rc)
+			if !alive {
 				return false, false
 			}
-			if wn < len(out) {
-				if rc.txRing == nil {
-					rc.txRing = new(reactorRing)
+			if ok {
+				if consumed == len(data) {
+					didDML = true
+					continue
 				}
-				rc.txRing.Write(out[wn:])
-			}
-			if pos < len(data) {
 				if rc.rxRing == nil {
 					rc.rxRing = new(reactorRing)
 				}
-				rc.rxRing.Write(data[pos:])
-				if rc.txRing == nil || rc.txRing.IsEmpty() {
-					return false, true
-				}
+				rc.rxRing.Write(data[consumed:])
+				return false, true
 			}
-			// Inline read hit: return immediately to the persistent reactor.
-			return true, true
 		}
+		if rc.rxRing == nil {
+			rc.rxRing = new(reactorRing)
+		}
+		rc.rxRing.Write(data)
+		return false, true
 	}
-	if rc.rxRing == nil {
-		rc.rxRing = new(reactorRing)
-	}
-	rc.rxRing.Write(data)
-	return false, true
 }
 
 func (sh *reactorShard) runWorker(rc *reactorConn, initial []byte, expired bool) {
