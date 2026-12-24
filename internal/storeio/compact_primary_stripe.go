@@ -50,6 +50,7 @@ type compactPrimaryBuildScratch struct {
 	bulkFSSTEnabled   bool
 	bulkCanonical     bool
 	bulkFSSTHints     [][]byte
+	bulkShapeHints    [4]bulkShapeFSSTCache
 	bulkShapeOn       bool
 	bulkShapeHoles    int
 	bulkShapeStatic   int
@@ -91,6 +92,12 @@ func (b *UnifiedPrimaryLeafBuilder) SetBulkCanonical(enabled bool) {
 	b.compact.bulkCanonical = enabled
 }
 
+type bulkShapeFSSTCache struct {
+	template []byte
+	skipMask uint64
+	hints    [][]byte
+}
+
 // SetBulkFSSTHints toggles cross-leaf FSST symbol-table reuse during bulk
 // sorted ingest. Disabling clears all cached headers so hints never leak
 // across tables or unrelated builds.
@@ -102,6 +109,14 @@ func (b *UnifiedPrimaryLeafBuilder) SetBulkFSSTHints(enabled bool) {
 	if !enabled {
 		for i := range b.compact.bulkFSSTHints {
 			b.compact.bulkFSSTHints[i] = b.compact.bulkFSSTHints[i][:0]
+		}
+		for si := range b.compact.bulkShapeHints {
+			c := &b.compact.bulkShapeHints[si]
+			c.template = c.template[:0]
+			c.skipMask = 0
+			for hi := range c.hints {
+				c.hints[hi] = c.hints[hi][:0]
+			}
 		}
 	}
 }
@@ -674,23 +689,68 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 		scratch.vcc.reset()
 		var hintStreamRaw []byte
 		hintActive := false
-		if hv := scratch.stream.fsstHintView; hv != nil && outShape == 0 && hv.shapeCount == 1 {
-			if he, ok := hv.shapeEntry(0); ok && he.template.holes == plan.holes &&
-				bytes.Equal(he.template.raw, payload[templateStart:streamsStart]) {
+		hintRows := 0
+		if hv := scratch.stream.fsstHintView; hv != nil && payload[entryStart+6] == 0 {
+			templateRaw := payload[templateStart:streamsStart]
+			if he, ok := hv.shapeEntry(outShape); ok && he.template.holes == plan.holes &&
+				bytes.Equal(he.template.raw, templateRaw) {
 				hintStreamRaw = he.streamRaw
+				hintRows = he.rows
 				hintActive = true
+			} else {
+				for hi := range hv.shapeCount {
+					if hi == outShape {
+						continue
+					}
+					if he, ok := hv.shapeEntry(hi); ok && he.template.holes == plan.holes &&
+						bytes.Equal(he.template.raw, templateRaw) {
+						hintStreamRaw = he.streamRaw
+						hintRows = he.rows
+						hintActive = true
+						break
+					}
+				}
+			}
+		}
+		var bulkSlot *bulkShapeFSSTCache
+		if scratch.bulkFSSTEnabled && !hintActive && payload[entryStart+6] == 0 {
+			templateRaw := payload[templateStart:streamsStart]
+			for si := range scratch.bulkShapeHints {
+				c := &scratch.bulkShapeHints[si]
+				if len(c.template) == 0 {
+					c.template = append(c.template[:0], templateRaw...)
+					c.skipMask = 0
+					for hi := range c.hints {
+						c.hints[hi] = c.hints[hi][:0]
+					}
+					bulkSlot = c
+					break
+				}
+				if bytes.Equal(c.template, templateRaw) {
+					bulkSlot = c
+					break
+				}
 			}
 		}
 		for hole := range plan.holes {
 			scratch.stream.fsstHintBody = nil
+			scratch.stream.skipFSST = false
 			if hintActive {
 				if hs, adm := admittedCompactStreamWithDict(hintStreamRaw, scratch.stream.fsstHintView.dict); adm {
-					if hs.kind == compactStreamStructural {
+					if hs.kind == compactStreamStructural && len(hs.data) >= structuralHdrLen && StructuralKind(hs.data[3]) == StructuralFSST {
 						scratch.stream.fsstHintBody = hs.data
+					} else if hs.kind != compactStreamStructural && hintRows >= 16 && len(shapeRows) < hintRows*2 {
+						scratch.stream.skipFSST = true
 					}
 					hintStreamRaw = hintStreamRaw[hs.encoded:]
 				} else {
 					hintActive = false
+				}
+			} else if bulkSlot != nil && hole < 64 {
+				if hole < len(bulkSlot.hints) && len(bulkSlot.hints[hole]) > 0 {
+					scratch.stream.fsstHintBody = bulkSlot.hints[hole]
+				} else if bulkSlot.skipMask&(uint64(1)<<uint(hole)) != 0 {
+					scratch.stream.skipFSST = true
 				}
 			} else if scratch.bulkFSSTEnabled && outShape == 0 && hole < len(scratch.bulkFSSTHints) && len(scratch.bulkFSSTHints[hole]) > 0 {
 				scratch.stream.fsstHintBody = scratch.bulkFSSTHints[hole]
@@ -705,7 +765,22 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 			}
 			stream := scratch.stream.encodeShape(values, shapeRows, rowCount)
 			scratch.stream.fsstHintBody = nil
-			if scratch.bulkFSSTEnabled && outShape == 0 && hole < 64 && stream.kind == compactStreamStructural {
+			scratch.stream.skipFSST = false
+			if bulkSlot != nil && hole < 64 {
+				if stream.kind == compactStreamStructural && len(stream.data) >= structuralHdrLen && StructuralKind(stream.data[3]) == StructuralFSST {
+					if hdr, ok := fsstSerializedHeader(stream.data); ok {
+						for len(bulkSlot.hints) <= hole {
+							bulkSlot.hints = append(bulkSlot.hints, nil)
+						}
+						if !bytes.Equal(bulkSlot.hints[hole], hdr) {
+							bulkSlot.hints[hole] = append(bulkSlot.hints[hole][:0], hdr...)
+						}
+						bulkSlot.skipMask &^= uint64(1) << uint(hole)
+					}
+				} else if stream.kind != compactStreamStructural && len(shapeRows) >= 32 {
+					bulkSlot.skipMask |= uint64(1) << uint(hole)
+				}
+			} else if scratch.bulkFSSTEnabled && outShape == 0 && hole < 64 && stream.kind == compactStreamStructural {
 				if hdr, ok := fsstSerializedHeader(stream.data); ok {
 					for len(scratch.bulkFSSTHints) <= hole {
 						scratch.bulkFSSTHints = append(scratch.bulkFSSTHints, nil)
@@ -937,6 +1012,7 @@ func (b *UnifiedPrimaryLeafBuilder) SetBaseFSSTHint(base *CompactPrimaryStripeVi
 	}
 	b.compact.stream.fsstHintView = base
 	b.compact.stream.fsstHintBody = nil
+	b.compact.stream.skipFSST = false
 }
 
 func EncodeBestCompactPrimaryStripe(

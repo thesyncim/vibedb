@@ -404,14 +404,38 @@ func parseFSSTTableFromBody(t *fsstTable, src []byte) bool {
 }
 
 func tryEncodeFSST(dst []byte, rows [][]byte, sc *fsstScratch) ([]byte, bool) {
+	return tryEncodeFSSTBounded(dst, rows, int(^uint(0)>>1), sc)
+}
+
+func fsstTableHeaderBytes(t *fsstTable) int {
+	symBytes := 0
+	for i := range t.count {
+		symBytes += int(t.lens[i])
+	}
+	return 1 + t.count + symBytes
+}
+
+func tryEncodeFSSTBounded(dst []byte, rows [][]byte, maxPayload int, sc *fsstScratch) ([]byte, bool) {
 	if len(rows) == 0 {
 		return nil, false
 	}
 	totalRaw := 0
+	nonEmpty := 0
 	for _, r := range rows {
 		totalRaw += len(r)
+		if len(r) > 0 {
+			nonEmpty++
+		}
 	}
 	if totalRaw < 64 {
+		return nil, false
+	}
+	// Mathematical lower bound: even if every non-empty row encodes to a single
+	// 1-byte code, the frame still pays header + 1-byte count + >=2 bytes of
+	// symbol table + offset directory + >=1 byte per non-empty row.
+	offsetFixed := ((len(rows) + 15) >> 4) * 4
+	minPossible := structuralHdrLen + 3 + offsetFixed + len(rows) + nonEmpty
+	if minPossible >= maxPayload {
 		return nil, false
 	}
 
@@ -435,26 +459,41 @@ func tryEncodeFSST(dst []byte, rows [][]byte, sc *fsstScratch) ([]byte, bool) {
 	}
 	compLens := sc.compLens[:len(rows)]
 	compBuf := sc.compBuf[:0]
+	baseOverhead := structuralHdrLen + fsstTableHeaderBytes(table) + offsetFixed + len(rows)
+	aborted := false
 	for i, r := range rows {
+		if baseOverhead+len(compBuf) >= maxPayload {
+			aborted = true
+			break
+		}
 		start := len(compBuf)
 		compBuf = table.encodeRow(compBuf, r)
 		compLens[i] = len(compBuf) - start
 	}
-	if usedHint && len(compBuf) >= totalRaw {
+	if usedHint && (aborted || len(compBuf) >= totalRaw) {
 		sample := buildFSSTSampleInto(sc.sample[:0], rows)
 		sc.sample = sample
 		table = trainFSSTInto(sample, sc)
 		if table.count == 0 {
 			return nil, false
 		}
+		baseOverhead = structuralHdrLen + fsstTableHeaderBytes(table) + offsetFixed + len(rows)
 		compBuf = compBuf[:0]
+		aborted = false
 		for i, r := range rows {
+			if baseOverhead+len(compBuf) >= maxPayload {
+				aborted = true
+				break
+			}
 			start := len(compBuf)
 			compBuf = table.encodeRow(compBuf, r)
 			compLens[i] = len(compBuf) - start
 		}
 	}
 	sc.compBuf = compBuf
+	if aborted {
+		return nil, false
+	}
 
 	// Header + symbol table + offsets + compressed bytes.
 	dst = appendStructuralHeader(dst, StructuralFSST, len(rows))
