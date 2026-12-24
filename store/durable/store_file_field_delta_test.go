@@ -2,13 +2,18 @@ package durable
 
 import (
 	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 func TestSpliceCanonicalJSONIntField(t *testing.T) {
@@ -111,7 +116,7 @@ func TestSpliceCanonicalJSONIntField(t *testing.T) {
 	var buf [256]byte
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, unch, ok := spliceCanonicalJSONIntField(buf[:0], []byte(tc.doc), []byte(tc.fieldKey), tc.op, tc.operand)
+			got, _, unch, ok := spliceCanonicalJSONIntField(buf[:0], []byte(tc.doc), []byte(tc.fieldKey), tc.op, tc.operand)
 			if ok != tc.spliced || unch != tc.unchanged {
 				t.Fatalf("got (ok=%v unch=%v %q), want (ok=%v unch=%v %q)", ok, unch, got, tc.spliced, tc.unchanged, tc.want)
 			}
@@ -125,7 +130,7 @@ func TestSpliceCanonicalJSONIntField(t *testing.T) {
 	doc := []byte(`{"body":"distributed consensus raft","grp":2,"id":1,"val":37}`)
 	fk := []byte(`"val":`)
 	allocs := testing.AllocsPerRun(100, func() {
-		out, _, ok := spliceCanonicalJSONIntField(buf[:0], doc, fk, FieldDeltaAddInt64, 1)
+		out, _, _, ok := spliceCanonicalJSONIntField(buf[:0], doc, fk, FieldDeltaAddInt64, 1)
 		if !ok || len(out) == 0 {
 			t.Fatal("splice failed")
 		}
@@ -246,5 +251,352 @@ func TestUpdateJSONIntFieldDirectDurabilityAndZeroAllocs(t *testing.T) {
 				t.Fatalf("after reopen got %s, want %s", gotRaw, wantRaw)
 			}
 		})
+	}
+}
+
+func TestCompactFieldDeltaWALBytesAndCorruption(t *testing.T) {
+	// 1. Round-trip + fail-closed codec validation.
+	cases := []struct {
+		op      uint8
+		operand int64
+		fk      string
+	}{
+		{storeio.RecoveryFieldDeltaOpAddInt64, 1, `"val":`},
+		{storeio.RecoveryFieldDeltaOpAddInt64, -1, `"val":`},
+		{storeio.RecoveryFieldDeltaOpSetInt64, 0, `"counter":`},
+		{storeio.RecoveryFieldDeltaOpSetInt64, 123456789, `"val":`},
+		{storeio.RecoveryFieldDeltaOpSetInt64, math.MaxInt64, `"x":`},
+		{storeio.RecoveryFieldDeltaOpSetInt64, math.MinInt64, `"x":`},
+	}
+	var buf [128]byte
+	for _, tc := range cases {
+		raw, err := storeio.AppendRecoveryFieldDeltaValue(buf[:0], tc.op, tc.operand, []byte(tc.fk))
+		if err != nil {
+			t.Fatalf("append %+v: %v", tc, err)
+		}
+		gotOp, gotOperand, gotFK, ok := storeio.DecodeRecoveryFieldDeltaValue(raw)
+		if !ok || gotOp != tc.op || gotOperand != tc.operand || string(gotFK) != tc.fk {
+			t.Fatalf("decode %+v: got op=%d operand=%d fk=%q ok=%v", tc, gotOp, gotOperand, gotFK, ok)
+		}
+		// Truncated payload must fail closed.
+		if _, _, _, ok := storeio.DecodeRecoveryFieldDeltaValue(raw[:len(raw)-1]); ok {
+			t.Fatalf("truncated payload accepted for %+v", tc)
+		}
+		// Trailing byte must fail closed.
+		withExtra := append(append([]byte(nil), raw...), 0)
+		if _, _, _, ok := storeio.DecodeRecoveryFieldDeltaValue(withExtra); ok {
+			t.Fatalf("trailing byte accepted for %+v", tc)
+		}
+	}
+	// Invalid op and bad fieldKey tokens must fail closed.
+	if _, err := storeio.AppendRecoveryFieldDeltaValue(buf[:0], 2, 1, []byte(`"val":`)); !errors.Is(err, storeio.ErrInvalidWrite) {
+		t.Fatalf("invalid op err=%v, want ErrInvalidWrite", err)
+	}
+	for _, bad := range [][]byte{
+		{storeio.RecoveryFieldDeltaOpSetInt64, 0, 5, 'v', 'a', 'l', '"', ':'},       // missing opening quote
+		{storeio.RecoveryFieldDeltaOpSetInt64, 0, 5, '"', 'v', 'a', 'l', '"'},       // missing colon
+		{storeio.RecoveryFieldDeltaOpSetInt64, 0, 2, '"', ':'},                      // too short
+		{2, 0, 6, '"', 'v', 'a', 'l', '"', ':'},                                     // unknown op
+		{storeio.RecoveryFieldDeltaOpSetInt64, 0x80, 0x80, 0x80},                    // truncated varint
+		{storeio.RecoveryFieldDeltaOpSetInt64},                                      // empty
+		{storeio.RecoveryFieldDeltaOpSetInt64, 0, 99, '"', 'v', 'a', 'l', '"', ':'}, // len mismatch
+	} {
+		if _, _, _, ok := storeio.DecodeRecoveryFieldDeltaValue(bad); ok {
+			t.Fatalf("bad payload %x unexpectedly decoded", bad)
+		}
+	}
+
+	// 2. Compare 16-update batch wire size: full JSON Put vs compact binary FieldDelta.
+	const n = 16
+	keys := make([][]byte, n)
+	jsonVals := make([][]byte, n)
+	deltaVals := make([][]byte, n)
+	jsonEntries := make([]storeio.RecoveryBatchEntry, n)
+	deltaEntries := make([]storeio.RecoveryBatchEntry, n)
+	var jsonRawBytes, deltaRawBytes int
+	for i := range n {
+		keys[i] = orderedkey.AppendInt64Ascending(nil, int64(i+1))
+		// Mix per-row high-entropy text so VJW1 cannot collapse 16 full JSON rows
+		// into a single 512-byte sector (mirroring real workload records).
+		var tag [24]byte
+		h := uint64(i+1) * 0x9e3779b97f4a7c15
+		for j := range tag {
+			h ^= h << 13
+			h ^= h >> 7
+			h ^= h << 17
+			tag[j] = 'a' + byte(h%26)
+		}
+		jsonVals[i] = []byte(fmt.Sprintf(`{"body":"%s","grp":%d,"id":%d,"val":%d}`, tag, (i*17)%50, i+1, 1000+i))
+		dv, err := storeio.AppendRecoveryFieldDeltaValue(nil, storeio.RecoveryFieldDeltaOpSetInt64, int64(1000+i), []byte(`"val":`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		deltaVals[i] = dv
+		jsonRawBytes += len(jsonVals[i])
+		deltaRawBytes += len(dv)
+		jsonEntries[i] = storeio.RecoveryBatchEntry{Kind: storeio.RecoveryRecordKindPut, Key: keys[i], Value: jsonVals[i]}
+		deltaEntries[i] = storeio.RecoveryBatchEntry{Kind: storeio.RecoveryRecordKindFieldDelta, Key: keys[i], Value: deltaVals[i]}
+	}
+	jsonDir := t.TempDir()
+	deltaDir := t.TempDir()
+	makeJ := func(dir string) *storeio.RecoveryJournal {
+		p := filepath.Join(dir, "wal.vjrn")
+		jf, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		j, err := storeio.CreateRecoveryJournal(jf, storeio.RecoveryJournalHeader{
+			StoreID:        [16]byte{1},
+			JournalID:      [16]byte{2},
+			PageSize:       4096,
+			SectorSize:     storeio.RecoveryJournalMinSectorSize,
+			BaseGeneration: 1,
+			Capacity:       64 << 10,
+		})
+		if err != nil {
+			_ = jf.Close()
+			t.Fatal(err)
+		}
+		return j
+	}
+	jJSON := makeJ(jsonDir)
+	if _, err := jJSON.AppendBatch(2, jsonEntries); err != nil {
+		_ = jJSON.Close()
+		t.Fatal(err)
+	}
+	jsonBytes := jJSON.Cursor()
+	_ = jJSON.Close()
+
+	jDelta := makeJ(deltaDir)
+	if _, err := jDelta.AppendBatch(2, deltaEntries); err != nil {
+		_ = jDelta.Close()
+		t.Fatal(err)
+	}
+	deltaBytes := jDelta.Cursor()
+	_ = jDelta.Close()
+
+	t.Logf("16-update batch WAL bytes: JSON=%d (%.1f B/op, raw %d B), FieldDelta=%d (%.1f B/op, raw %d B), disk_ratio=%.2fx raw_ratio=%.2fx",
+		jsonBytes, float64(jsonBytes)/n, jsonRawBytes, deltaBytes, float64(deltaBytes)/n, deltaRawBytes,
+		float64(jsonBytes)/float64(deltaBytes), float64(jsonRawBytes)/float64(deltaRawBytes))
+	if deltaBytes != storeio.RecoveryJournalMinSectorSize {
+		t.Fatalf("expected 16-update compact FieldDelta batch to fit in 1 sector (%d B), got %d B",
+			storeio.RecoveryJournalMinSectorSize, deltaBytes)
+	}
+	if deltaBytes >= jsonBytes {
+		t.Fatalf("compact FieldDelta (%d B) must be strictly smaller than JSON (%d B)", deltaBytes, jsonBytes)
+	}
+
+	// 3. Checksum-valid standalone FieldDelta with corrupted payload must fail closed with ErrRecoveryJournalRecord.
+	badRec := make([]byte, storeio.RecoveryJournalMinSectorSize)
+	badPayload := []byte{storeio.RecoveryFieldDeltaOpSetInt64, 0, 5, 'x', 'a', 'l', '"', ':'} // missing leading quote
+	binary.LittleEndian.PutUint32(badRec[0:4], 0x44455256)                                    // "VRED"
+	binary.LittleEndian.PutUint16(badRec[4:6], storeio.RecoveryRecordKindFieldDelta)
+	binary.LittleEndian.PutUint64(badRec[8:16], 1)
+	binary.LittleEndian.PutUint64(badRec[16:24], 2)
+	binary.LittleEndian.PutUint32(badRec[24:28], uint32(len(keys[0])))
+	binary.LittleEndian.PutUint32(badRec[28:32], uint32(len(badPayload)))
+	cur := storeio.RecoveryJournalRecordPrefixSize
+	cur += copy(badRec[cur:], keys[0])
+	cur += copy(badRec[cur:], badPayload)
+	csum := storeio.PageChecksum(badRec[:cur])
+	binary.LittleEndian.PutUint32(badRec[cur:cur+4], csum)
+	binary.LittleEndian.PutUint32(badRec[cur+4:cur+8], ^csum)
+	if _, _, err := storeio.DecodeRecoveryRecord(badRec, storeio.RecoveryJournalMinSectorSize, 1); !errors.Is(err, storeio.ErrRecoveryJournalRecord) {
+		t.Fatalf("corrupt checksum-valid FieldDelta err=%v, want ErrRecoveryJournalRecord", err)
+	}
+
+	// 4. End-to-end table replay of uncheckpointed standalone + batch FieldDelta records.
+	prev := pageio.DefaultWALSyncMethod()
+	if err := pageio.SetDefaultWALSyncMethod(pageio.WALSyncFsync); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pageio.SetDefaultWALSyncMethod(prev) })
+
+	dbPath := filepath.Join(t.TempDir(), "replay_fd.db")
+	f, err := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{Durability: DurabilitySync, RecoveryJournal: true}
+	tbl, err := Create(f, opts)
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	for i := range n {
+		doc := []byte(fmt.Sprintf(`{"body":"payload %d","id":%d,"val":%d}`, i+1, i+1, i*10))
+		if _, err := tbl.Put(keys[i], doc); err != nil {
+			_ = tbl.Close()
+			t.Fatal(err)
+		}
+	}
+	// Issue standalone AddInt64 and batch SetInt64 updates without explicit Flush, then simulate reopen.
+	if h, u, err := tbl.UpdateJSONIntFieldDirect(keys[0], []byte(`"val":`), FieldDeltaAddInt64, 7); err != nil || !h || !u {
+		_ = tbl.Close()
+		t.Fatalf("standalone delta: h=%v u=%v err=%v", h, u, err)
+	}
+	batchOps := make([]FieldDeltaBatchOp, n)
+	for i := range n {
+		batchOps[i] = FieldDeltaBatchOp{
+			Key:      keys[i],
+			FieldKey: []byte(`"val":`),
+			Op:       FieldDeltaAddInt64,
+			Operand:  3,
+		}
+	}
+	if err := tbl.UpdateJSONIntFieldDirectBatch(batchOps); err != nil {
+		_ = tbl.Close()
+		t.Fatal(err)
+	}
+	// Re-open from disk and verify every single row reconstructed accurately.
+	if err := tbl.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f2, err := os.OpenFile(dbPath, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(f2, opts)
+	if err != nil {
+		_ = f2.Close()
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	for i := range n {
+		wantVal := i*10 + 3
+		if i == 0 {
+			wantVal += 7
+		}
+		want := []byte(fmt.Sprintf(`{"body":"payload %d","id":%d,"val":%d}`, i+1, i+1, wantVal))
+		got, found, err := reopened.AppendRaw(nil, keys[i])
+		if err != nil || !found || !bytes.Equal(got, want) {
+			t.Fatalf("row %d: found=%v err=%v got=%s want=%s", i+1, found, err, got, want)
+		}
+	}
+}
+
+func TestUpdateJSONIntFieldDirectBatch(t *testing.T) {
+	prev := pageio.DefaultWALSyncMethod()
+	if err := pageio.SetDefaultWALSyncMethod(pageio.WALSyncFsync); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pageio.SetDefaultWALSyncMethod(prev) })
+
+	path := filepath.Join(t.TempDir(), "batch_fd.db")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{Durability: DurabilitySync, RecoveryJournal: true}
+	tbl, err := Create(f, opts)
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	defer tbl.Close()
+
+	const rows = 8
+	keys := make([][]byte, rows)
+	for i := range rows {
+		keys[i] = orderedkey.AppendInt64Ascending(nil, int64(i+1))
+		doc := []byte(fmt.Sprintf(`{"body":"row %d","id":%d,"val":%d}`, i+1, i+1, i*10))
+		if _, err := tbl.Put(keys[i], doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Overflow row (row 8).
+	if h, _, err := tbl.UpdateJSONIntFieldDirect(keys[7], []byte(`"val":`), FieldDeltaSetInt64, math.MaxInt64); err != nil || !h {
+		t.Fatalf("set max: h=%v err=%v", h, err)
+	}
+	missKey := orderedkey.AppendInt64Ascending(nil, 9999)
+	ops := []FieldDeltaBatchOp{
+		{Key: keys[0], FieldKey: []byte(`"val":`), Op: FieldDeltaAddInt64, Operand: 5},
+		{Key: keys[0], FieldKey: []byte(`"val":`), Op: FieldDeltaAddInt64, Operand: 7}, // same-key FIFO fold -> +12
+		{Key: keys[1], FieldKey: []byte(`"val":`), Op: FieldDeltaSetInt64, Operand: 42},
+		{Key: missKey, FieldKey: []byte(`"val":`), Op: FieldDeltaAddInt64, Operand: 1}, // missing -> handled=true, updated=false
+		{Key: keys[7], FieldKey: []byte(`"val":`), Op: FieldDeltaAddInt64, Operand: 1}, // overflow -> handled=false
+	}
+	before := tbl.Stats()
+	if err := tbl.UpdateJSONIntFieldDirectBatch(ops); err != nil {
+		t.Fatal(err)
+	}
+	after := tbl.Stats()
+	if syncs := after.JournalStrictSyncs - before.JournalStrictSyncs; syncs != 1 {
+		t.Fatalf("batch syncs = %d, want 1", syncs)
+	}
+	if !ops[0].Handled || !ops[0].Updated || !ops[1].Handled || !ops[1].Updated {
+		t.Fatalf("same-key ops not handled/updated: %+v %+v", ops[0], ops[1])
+	}
+	if !ops[2].Handled || !ops[2].Updated {
+		t.Fatalf("set op not handled/updated: %+v", ops[2])
+	}
+	if !ops[3].Handled || ops[3].Updated {
+		t.Fatalf("missing key op want handled=true updated=false, got %+v", ops[3])
+	}
+	if ops[4].Handled || ops[4].Updated {
+		t.Fatalf("overflow op want handled=false updated=false, got %+v", ops[4])
+	}
+	got0, _, _ := tbl.AppendRaw(nil, keys[0])
+	if want := `{"body":"row 1","id":1,"val":12}`; string(got0) != want {
+		t.Fatalf("row 1 got %s, want %s", got0, want)
+	}
+	got1, _, _ := tbl.AppendRaw(nil, keys[1])
+	if want := `{"body":"row 2","id":2,"val":42}`; string(got1) != want {
+		t.Fatalf("row 2 got %s, want %s", got1, want)
+	}
+}
+
+func TestWALRingConcurrentStressNoLostWakeup(t *testing.T) {
+	prev := pageio.DefaultWALSyncMethod()
+	if err := pageio.SetDefaultWALSyncMethod(pageio.WALSyncFsync); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pageio.SetDefaultWALSyncMethod(prev) })
+
+	path := filepath.Join(t.TempDir(), "walring_stress.db")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl, err := Create(f, Options{Durability: DurabilitySync, RecoveryJournal: true})
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	defer tbl.Close()
+
+	const workers = 32
+	const perWorker = 16
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*perWorker)
+	for w := range workers {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			var kbuf [32]byte
+			for j := range perWorker {
+				id := int64(worker*perWorker + j + 1)
+				k := orderedkey.AppendInt64Ascending(kbuf[:0], id)
+				doc := []byte(fmt.Sprintf(`{"id":%d,"val":%d}`, id, id*2))
+				pub, perr := tbl.SubmitTypedInsert(k, doc, nil, tbl.Generation())
+				if perr != nil || !pub {
+					errCh <- fmt.Errorf("id=%d pub=%v err=%v", id, pub, perr)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	for id := int64(1); id <= workers*perWorker; id++ {
+		k := orderedkey.AppendInt64Ascending(nil, id)
+		got, found, err := tbl.AppendRaw(nil, k)
+		want := fmt.Sprintf(`{"id":%d,"val":%d}`, id, id*2)
+		if err != nil || !found || string(got) != want {
+			t.Fatalf("id=%d: found=%v err=%v got=%s want=%s", id, found, err, got, want)
+		}
 	}
 }

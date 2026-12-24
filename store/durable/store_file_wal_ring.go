@@ -11,7 +11,6 @@ import (
 
 const (
 	walRingSize      = 64
-	walRingMask      = walRingSize - 1
 	walRingKeyCap    = 64
 	walRingDocCap    = 512
 	walRingTypedCap  = 16
@@ -22,19 +21,14 @@ const (
 	walRingWaitFull  = 450 * time.Microsecond
 )
 
-// walRingSlot holds one caller-encoded typed insert payload. Slot ownership
-// moves strictly by monotonic atomic ticket:
-//   - Writer claims ticket, encodes key/doc/typedCols on its own core outside
-//     Table.writer, and stores ready = ticket + 1.
-//   - Wave leader consumes the contiguous ready window starting at tail, runs
-//     one sorted applyPrimaryBatch (one PrepareBatch + one DataSync + one
-//     exact-index batch update), signals waiters, and advances tail.
+// walRingSlot holds one caller-encoded typed insert payload. Encoding runs
+// completely lock-free on the calling core before the slot is enqueued on
+// walRing.queue under ring.mu; the wave leader drains strictly in FIFO enqueue
+// order, eliminating out-of-order ticket skips and lost wakeups.
 //
 // Zero unsafe operations and zero steady-state allocations for keys <= 64 B,
 // docs <= 512 B, and <= 16 typed columns.
 type walRingSlot struct {
-	ready     atomic.Uint64
-	inUse     atomic.Bool
 	keyBuf    [walRingKeyCap]byte
 	docBuf    [walRingDocCap]byte
 	key       []byte
@@ -46,19 +40,29 @@ type walRingSlot struct {
 	err       error
 	done      chan struct{}
 	promoted  bool
+	poolIdx   int8 // >=0 belongs to walRing.slots[poolIdx], -1 came from walRingSlotPool
+}
+
+var walRingSlotPool = sync.Pool{
+	New: func() any {
+		return &walRingSlot{
+			done:    make(chan struct{}, 1),
+			poolIdx: -1,
+		}
+	},
 }
 
 type walRing struct {
 	slots         [walRingSize]walRingSlot
-	head          atomic.Uint64
-	tail          uint64
+	free          [walRingSize]uint8
+	freeLen       int
 	leaderState   atomic.Int64 // 0=idle, -1=running, >0=hold deadline ns
 	queueLen      atomic.Int32
 	lastBatchSize atomic.Int32
 	mu            sync.Mutex
 	running       bool
+	queue         []*walRingSlot
 	group         [walRingMaxBatch]*walRingSlot
-	groupLen      int
 	sortOrder     [walRingMaxBatch]int
 }
 
@@ -71,9 +75,14 @@ func getWALRing(c *Table) *walRing {
 	if v, ok := walRings.Load(c); ok {
 		return v.(*walRing)
 	}
-	fresh := new(walRing)
+	fresh := &walRing{
+		freeLen: walRingSize,
+		queue:   make([]*walRingSlot, 0, walRingSize),
+	}
 	for i := range fresh.slots {
 		fresh.slots[i].done = make(chan struct{}, 1)
+		fresh.slots[i].poolIdx = int8(i)
+		fresh.free[i] = uint8(walRingSize - 1 - i)
 	}
 	actual, loaded := walRings.LoadOrStore(c, fresh)
 	if !loaded {
@@ -82,12 +91,41 @@ func getWALRing(c *Table) *walRing {
 	return actual.(*walRing)
 }
 
+func (r *walRing) acquireSlot() *walRingSlot {
+	r.mu.Lock()
+	if r.freeLen > 0 {
+		r.freeLen--
+		idx := r.free[r.freeLen]
+		r.mu.Unlock()
+		return &r.slots[idx]
+	}
+	r.mu.Unlock()
+	return walRingSlotPool.Get().(*walRingSlot)
+}
+
+func (r *walRing) releaseSlot(s *walRingSlot) {
+	s.key = nil
+	s.doc = nil
+	s.typedCols = nil
+	s.err = nil
+	s.published = false
+	s.promoted = false
+	if s.poolIdx >= 0 {
+		r.mu.Lock()
+		r.free[r.freeLen] = uint8(s.poolIdx)
+		r.freeLen++
+		r.mu.Unlock()
+		return
+	}
+	walRingSlotPool.Put(s)
+}
+
 func walRingTimings() (hold, wait time.Duration) {
 	return groupCommitBurstHoldForSync(), groupCommitBurstWaitForSync()
 }
 
 // SubmitTypedInsert encodes key, canonical JSON doc, and optional pre-derived
-// typed columns in parallel on the calling core into a pre-allocated ring slot
+// typed columns in parallel on the calling core into a pre-allocated slot
 // outside Table.writer. Uncontended single-writer calls execute
 // PutWithTypedColumns directly; concurrent writers coalesce into one sorted
 // RecoveryJournal PrepareBatch, one DataSync, and one exact-index batch update.
@@ -120,23 +158,9 @@ func (c *Table) SubmitTypedInsert(
 		ring.lastBatchSize.Store(0)
 	}
 
-	// Claim a monotonic ticket under ring.mu (~10ns), wait only if this slot
-	// is still being read by a returning writer, then encode outside locks in
-	// parallel on the calling core.
-	ring.mu.Lock()
-	for ring.head.Load()-ring.tail >= walRingSize {
-		ring.mu.Unlock()
-		runtime.Gosched()
-		ring.mu.Lock()
-	}
-	ticket := ring.head.Add(1) - 1
-	slot := &ring.slots[ticket&walRingMask]
-	ring.mu.Unlock()
-
-	for slot.inUse.Load() {
-		runtime.Gosched()
-	}
-	slot.inUse.Store(true)
+	// Acquire a free slot (~10ns), then encode key/doc/typedCols completely
+	// lock-free in parallel on the calling core.
+	slot := ring.acquireSlot()
 	slot.key = slot.keyBuf[:copy(slot.keyBuf[:], key)]
 	slot.doc = slot.docBuf[:copy(slot.docBuf[:], doc)]
 	nTyped := copy(slot.typedBuf[:], typedCols)
@@ -147,38 +171,27 @@ func (c *Table) SubmitTypedInsert(
 	slot.promoted = false
 
 	ring.mu.Lock()
-	slot.ready.Store(ticket + 1)
-	ring.queueLen.Add(1)
 	if !ring.running {
 		ring.running = true
 		ring.leaderState.Store(-1)
 		ring.mu.Unlock()
-		c.runWALRingLeader(ring, ticket)
-		published, err = slot.published, slot.err
-		slot.key = nil
-		slot.doc = nil
-		slot.typedCols = nil
-		slot.err = nil
-		slot.inUse.Store(false)
-		return published, err
-	}
-	ring.mu.Unlock()
-
-	<-slot.done
-	if slot.promoted {
-		slot.promoted = false
-		c.runWALRingLeader(ring, ticket)
+		c.runWALRingLeader(ring, slot)
+	} else {
+		ring.queue = append(ring.queue, slot)
+		ring.queueLen.Store(int32(len(ring.queue)))
+		ring.mu.Unlock()
+		<-slot.done
+		if slot.promoted {
+			slot.promoted = false
+			c.runWALRingLeader(ring, slot)
+		}
 	}
 	published, err = slot.published, slot.err
-	slot.key = nil
-	slot.doc = nil
-	slot.typedCols = nil
-	slot.err = nil
-	slot.inUse.Store(false)
+	ring.releaseSlot(slot)
 	return published, err
 }
 
-func (c *Table) runWALRingLeader(ring *walRing, startTicket uint64) {
+func (c *Table) runWALRingLeader(ring *walRing, self *walRingSlot) {
 	if prev := int(ring.lastBatchSize.Load()); prev >= 2 {
 		target := prev - 1
 		_, wait := walRingTimings()
@@ -199,32 +212,29 @@ func (c *Table) runWALRingLeader(ring *walRing, startTicket uint64) {
 		}
 	}
 
-	// Drain the contiguous ready window starting at startTicket.
 	ring.mu.Lock()
-	head := ring.head.Load()
-	n := 0
-	t := startTicket
-	for n < walRingMaxBatch && t < head {
-		s := &ring.slots[t&walRingMask]
-		if s.ready.Load() != t+1 {
-			break
-		}
-		ring.group[n] = s
-		ring.sortOrder[n] = n
-		n++
-		t++
+	ring.group[0] = self
+	ring.sortOrder[0] = 0
+	take := min(len(ring.queue), walRingMaxBatch-1)
+	for i := range take {
+		ring.group[1+i] = ring.queue[i]
+		ring.sortOrder[1+i] = 1 + i
 	}
-	ring.groupLen = n
-	ring.queueLen.Add(-int32(n))
-	ring.tail = t
+	n := 1 + take
+	rem := len(ring.queue) - take
+	if rem > 0 {
+		copy(ring.queue, ring.queue[take:])
+	}
+	clear(ring.queue[rem:])
+	ring.queue = ring.queue[:rem]
+	ring.queueLen.Store(int32(rem))
 	ring.mu.Unlock()
 
 	if n == 1 {
-		s := ring.group[0]
-		_, putErr := c.PutWithTypedColumns(s.key, s.doc, s.typedCols)
-		s.published = putErr == nil || c.Generation() != s.before
-		s.err = putErr
-	} else if n >= 2 {
+		_, putErr := c.PutWithTypedColumns(self.key, self.doc, self.typedCols)
+		self.published = putErr == nil || c.Generation() != self.before
+		self.err = putErr
+	} else {
 		c.flushWALRingBatch(ring.group[:n], ring.sortOrder[:n])
 	}
 
@@ -233,21 +243,23 @@ func (c *Table) runWALRingLeader(ring *walRing, startTicket uint64) {
 	for i := 1; i < n; i++ {
 		s := ring.group[i]
 		ring.group[i] = nil
-		s.ready.Store(0)
 		s.done <- struct{}{}
 	}
-	if n > 0 {
-		ring.group[0].ready.Store(0)
-		ring.group[0] = nil
-	}
-	ring.groupLen = 0
-	if ring.tail < ring.head.Load() {
+	ring.group[0] = nil
+	if len(ring.queue) > 0 {
 		if n >= 2 {
 			ring.lastBatchSize.Store(int32(n))
 		} else {
 			ring.lastBatchSize.Store(0)
 		}
-		nextSlot = &ring.slots[ring.tail&walRingMask]
+		nextSlot = ring.queue[0]
+		rem = len(ring.queue) - 1
+		if rem > 0 {
+			copy(ring.queue, ring.queue[1:])
+		}
+		ring.queue[rem] = nil
+		ring.queue = ring.queue[:rem]
+		ring.queueLen.Store(int32(rem))
 		nextSlot.promoted = true
 		ring.mu.Unlock()
 		nextSlot.done <- struct{}{}

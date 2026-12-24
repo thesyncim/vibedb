@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -168,5 +169,141 @@ func TestExecDirectPGv3Int64ParityDeclineAndZeroAllocs(t *testing.T) {
 	}
 	if got2 := readVal(sess2, 2); got2 != 525 {
 		t.Fatalf("after reopen id=2 val=%d, want 525", got2)
+	}
+}
+
+func TestExecDirectPGv3Int64Batch(t *testing.T) {
+	prev := pageio.EffectiveWALSyncMethod()
+	if err := pageio.SetDefaultWALSyncMethod(pageio.WALSyncFsync); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pageio.SetDefaultWALSyncMethod(prev) })
+
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "upd_batch.db")
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	execOne := func(q string) {
+		t.Helper()
+		p, err := sess.Prepare(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		if _, err := p.Exec(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	execOne(`CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, body TEXT NOT NULL)`)
+	execOne(`CREATE INDEX items_grp_idx ON items (grp)`)
+	for i := 1; i <= 16; i++ {
+		execOne(fmt.Sprintf(`INSERT INTO items (id, grp, val, body) VALUES (%d, %d, %d, 'row %d')`, i, i%4, i*10, i))
+	}
+
+	updAdd1, err := sess.Prepare(ctx, `UPDATE items SET val = val + 1 WHERE id = $1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer updAdd1.Close()
+
+	// Multi-key batch including duplicate id=1 and missing id=999.
+	params := [][2]int64{
+		{1, 0},
+		{2, 0},
+		{1, 0}, // duplicate key folded in FIFO order
+		{3, 0},
+		{4, 0},
+		{5, 0},
+		{6, 0},
+		{999, 0}, // missing row
+	}
+	out := make([]int64, len(params))
+	sess.conn.db.mu.RLock()
+	col := sess.conn.db.tables["items"].collection
+	sess.conn.db.mu.RUnlock()
+
+	before := col.Stats()
+	handled, err := updAdd1.ExecDirectPGv3Int64Batch(ctx, params, 1, out)
+	if err != nil || !handled {
+		t.Fatalf("batch: handled=%v err=%v", handled, err)
+	}
+	after := col.Stats()
+	if syncs := after.JournalStrictSyncs - before.JournalStrictSyncs; syncs != 1 {
+		t.Fatalf("ExecDirectPGv3Int64Batch syncs = %d, want 1", syncs)
+	}
+	wantAff := []int64{1, 1, 1, 1, 1, 1, 1, 0}
+	for i, w := range wantAff {
+		if out[i] != w {
+			t.Fatalf("out[%d] = %d, want %d", i, out[i], w)
+		}
+	}
+
+	// Prove 0.00 allocs/run warm for K=8.
+	warmParams := [][2]int64{{1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}, {6, 0}, {7, 0}, {8, 0}}
+	warmOut := make([]int64, len(warmParams))
+	if h, werr := updAdd1.ExecDirectPGv3Int64Batch(ctx, warmParams, 1, warmOut); werr != nil || !h {
+		t.Fatalf("pre-warm batch: h=%v err=%v", h, werr)
+	}
+	allocs := testing.AllocsPerRun(20, func() {
+		h, werr := updAdd1.ExecDirectPGv3Int64Batch(ctx, warmParams, 1, warmOut)
+		if werr != nil || !h {
+			t.Fatalf("warm batch: h=%v err=%v", h, werr)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("ExecDirectPGv3Int64Batch(K=8) warm allocs = %.2f, want 0", allocs)
+	}
+
+	// Verify exact values before and after reopen.
+	readVal := func(s *Session, id int64) int64 {
+		t.Helper()
+		p, err := s.Prepare(ctx, `SELECT val FROM items WHERE id = $1`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		var cur Cursor
+		if err := p.QueryInto(ctx, []any{id}, &cur); err != nil {
+			t.Fatal(err)
+		}
+		defer cur.Close()
+		if !cur.Next() {
+			t.Fatalf("row %d missing", id)
+		}
+		v, ok := cur.Cell(0).Int64()
+		if !ok {
+			t.Fatalf("row %d cell not int64", id)
+		}
+		return v
+	}
+	want1 := int64(10 + 2 + 1 + 1 + 20) // initial 10 + 2 (dup) + 1 (pre-warm) + 1 (AllocsPerRun warmup) + 20
+	if got1 := readVal(sess, 1); got1 != want1 {
+		t.Fatalf("id=1 val=%d, want %d", got1, want1)
+	}
+	_ = sess.Close()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	sess2, err := db2.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess2.Close()
+	if got1 := readVal(sess2, 1); got1 != want1 {
+		t.Fatalf("after reopen id=1 val=%d, want %d", got1, want1)
 	}
 }

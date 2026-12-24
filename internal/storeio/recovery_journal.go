@@ -158,13 +158,19 @@ const (
 	// are unchanged. A reader that does not carry stamps rejects the kind as
 	// unknown instead of dropping the version.
 	recoveryRecordKindStampedPut = uint16(6)
+	// recoveryRecordKindFieldDelta marks a compact single-column integer field
+	// mutation usable both standalone and as a batch entry (kinds 7 and 8 are
+	// reserved by VJW compressed batch wire wrappers). Its value is:
+	//   [op: 1 B (0=AddInt64, 1=SetInt64)][operand: zigzag uvarint][fieldKeyLen: 1 B][fieldKey]
+	// where fieldKey is the canonical quoted JSON key token (`"col":`).
+	recoveryRecordKindFieldDelta = uint16(9)
 
 	// RecoveryRecordKindPut, RecoveryRecordKindDelete, RecoveryRecordKindBatch,
-	// RecoveryRecordKindConditionalBatch, and RecoveryRecordKindDeltaBatch are
-	// the exported record kinds a store passes to append operations and matches
-	// on during Replay. Batch is one atomic generation, DeltaBatch is a
-	// consecutive-generation put/delete sequence, and ConditionalBatch is one
-	// conditional atomic generation.
+	// RecoveryRecordKindConditionalBatch, RecoveryRecordKindDeltaBatch, and
+	// RecoveryRecordKindFieldDelta are the exported record kinds a store passes
+	// to append operations and matches on during Replay. Batch is one atomic
+	// generation, DeltaBatch is a consecutive-generation put/delete sequence,
+	// and ConditionalBatch is one conditional atomic generation.
 	RecoveryRecordKindPut              = recoveryRecordKindPut
 	RecoveryRecordKindDelete           = recoveryRecordKindDelete
 	RecoveryRecordKindBatch            = recoveryRecordKindBatch
@@ -172,6 +178,12 @@ const (
 	RecoveryRecordKindDeltaBatch       = recoveryRecordKindDeltaBatch
 	// RecoveryRecordKindStampedPut is the batch entry kind of a versioned put.
 	RecoveryRecordKindStampedPut = recoveryRecordKindStampedPut
+	// RecoveryRecordKindFieldDelta is a compact integer field-delta record/entry.
+	RecoveryRecordKindFieldDelta = recoveryRecordKindFieldDelta
+	// RecoveryFieldDeltaOpAddInt64 adds a signed int64 delta to the field.
+	RecoveryFieldDeltaOpAddInt64 = uint8(0)
+	// RecoveryFieldDeltaOpSetInt64 replaces the field with a signed int64 value.
+	RecoveryFieldDeltaOpSetInt64 = uint8(1)
 	// RecoveryStampBytes prefixes a stamped put entry's value.
 	RecoveryStampBytes = 12
 
@@ -415,7 +427,8 @@ func recoveryBatchEntryKindAllowed(recordKind, entryKind uint16) bool {
 		recoveryRecordKindDeltaBatch:
 		return entryKind == recoveryRecordKindPut ||
 			entryKind == recoveryRecordKindDelete ||
-			entryKind == recoveryRecordKindStampedPut
+			entryKind == recoveryRecordKindStampedPut ||
+			entryKind == recoveryRecordKindFieldDelta
 	default:
 		return false
 	}
@@ -455,13 +468,67 @@ func decodeRecoveryStampedValue(raw []byte) (RowStamp, []byte, bool) {
 	return stamp, raw[RecoveryStampBytes:], true
 }
 
+// AppendRecoveryFieldDeltaValue appends a compact binary field-delta payload:
+//
+//	[op: 1 B][zigzag uvarint(operand): 1..10 B][fieldKeyLen: 1 B][fieldKey: N B]
+//
+// fieldKey must be a canonical JSON key token (`"name":`) between 3 and 255 bytes.
+func AppendRecoveryFieldDeltaValue(dst []byte, op uint8, operand int64, fieldKey []byte) ([]byte, error) {
+	if (op != RecoveryFieldDeltaOpAddInt64 && op != RecoveryFieldDeltaOpSetInt64) ||
+		len(fieldKey) < 3 || len(fieldKey) > 255 ||
+		fieldKey[0] != '"' || fieldKey[len(fieldKey)-1] != ':' {
+		return dst, fmt.Errorf("%w: field-delta journal entry", ErrInvalidWrite)
+	}
+	zz := (uint64(operand) << 1) ^ uint64(operand>>63)
+	dst = append(dst, op)
+	dst = binary.AppendUvarint(dst, zz)
+	dst = append(dst, byte(len(fieldKey)))
+	return append(dst, fieldKey...), nil
+}
+
+// DecodeRecoveryFieldDeltaValue decodes and strictly validates a compact binary
+// field-delta payload produced by AppendRecoveryFieldDeltaValue.
+func DecodeRecoveryFieldDeltaValue(raw []byte) (op uint8, operand int64, fieldKey []byte, ok bool) {
+	if len(raw) < 6 {
+		return 0, 0, nil, false
+	}
+	op = raw[0]
+	if op != RecoveryFieldDeltaOpAddInt64 && op != RecoveryFieldDeltaOpSetInt64 {
+		return 0, 0, nil, false
+	}
+	zz, n := binary.Uvarint(raw[1:])
+	if n <= 0 {
+		return 0, 0, nil, false
+	}
+	pos := 1 + n
+	if pos >= len(raw) {
+		return 0, 0, nil, false
+	}
+	fkLen := int(raw[pos])
+	pos++
+	if fkLen < 3 || pos+fkLen != len(raw) {
+		return 0, 0, nil, false
+	}
+	fk := raw[pos:]
+	if fk[0] != '"' || fk[fkLen-1] != ':' {
+		return 0, 0, nil, false
+	}
+	operand = int64(zz>>1) ^ -int64(zz&1)
+	return op, operand, fk, true
+}
+
 // recoveryBatchEntryWellFormed checks the value grammar an entry kind fixes.
 func recoveryBatchEntryWellFormed(kind uint16, value []byte) bool {
-	if kind != recoveryRecordKindStampedPut {
+	switch kind {
+	case recoveryRecordKindStampedPut:
+		_, _, ok := decodeRecoveryStampedValue(value)
+		return ok
+	case recoveryRecordKindFieldDelta:
+		_, _, _, ok := DecodeRecoveryFieldDeltaValue(value)
+		return ok
+	default:
 		return true
 	}
-	_, _, ok := decodeRecoveryStampedValue(value)
-	return ok
 }
 
 func checkedRecoveryBatchBodyAdd(
@@ -496,7 +563,8 @@ func checkedRecoveryBatchBodyLen(
 	for i := range entries {
 		if entries[i].Kind != recoveryRecordKindPut &&
 			entries[i].Kind != recoveryRecordKindDelete &&
-			entries[i].Kind != recoveryRecordKindStampedPut ||
+			entries[i].Kind != recoveryRecordKindStampedPut &&
+			entries[i].Kind != recoveryRecordKindFieldDelta ||
 			!recoveryBatchEntryWellFormed(entries[i].Kind, entries[i].Value) {
 			return 0, false
 		}
@@ -887,8 +955,14 @@ func EncodeRecoveryRecord(
 	if rec.Sequence == 0 || rec.Generation == 0 {
 		return 0, fmt.Errorf("%w: zero sequence or generation", ErrInvalidWrite)
 	}
-	if rec.Kind != recoveryRecordKindPut && rec.Kind != recoveryRecordKindDelete {
+	if rec.Kind != recoveryRecordKindPut && rec.Kind != recoveryRecordKindDelete &&
+		rec.Kind != recoveryRecordKindFieldDelta {
 		return 0, fmt.Errorf("%w: record kind", ErrInvalidWrite)
+	}
+	if rec.Kind == recoveryRecordKindFieldDelta {
+		if _, _, _, valid := DecodeRecoveryFieldDeltaValue(rec.Value); !valid {
+			return 0, fmt.Errorf("%w: field-delta value", ErrInvalidWrite)
+		}
 	}
 	if len(rec.Key) == 0 {
 		return 0, fmt.Errorf("%w: record key or value length", ErrInvalidWrite)
@@ -1049,6 +1123,7 @@ func scanRecoveryRecordWithVJW(src []byte, sectorSize uint32, expectedSequence u
 		return RecoveryRecord{}, 0, recoveryJournalTailError("sequence")
 	}
 	if kind != recoveryRecordKindPut && kind != recoveryRecordKindDelete &&
+		kind != recoveryRecordKindFieldDelta &&
 		recoveryRecordHasAuthenticatedCurrentLayout(src) {
 		return RecoveryRecord{}, 0, recoveryJournalSemanticError(
 			"checksum-valid unknown record kind",
@@ -1080,10 +1155,18 @@ func scanRecoveryRecordWithVJW(src []byte, sectorSize uint32, expectedSequence u
 			"checksum-valid standalone record framing",
 		)
 	}
-	if kind != recoveryRecordKindPut && kind != recoveryRecordKindDelete {
+	if kind != recoveryRecordKindPut && kind != recoveryRecordKindDelete &&
+		kind != recoveryRecordKindFieldDelta {
 		return RecoveryRecord{}, 0, recoveryJournalSemanticError(
 			"checksum-valid standalone record kind",
 		)
+	}
+	if kind == recoveryRecordKindFieldDelta {
+		if _, _, _, valid := DecodeRecoveryFieldDeltaValue(src[valueStart:bodyEnd]); !valid {
+			return RecoveryRecord{}, 0, recoveryJournalSemanticError(
+				"checksum-valid field-delta record value",
+			)
+		}
 	}
 	padded, ok := checkedRecoveryPadRaw(
 		sectorSize, bodyEnd+RecoveryJournalRecordTrailerSize,
@@ -1295,6 +1378,11 @@ func validateRecoveryRecord(rec RecoveryRecord) error {
 	switch rec.Kind {
 	case recoveryRecordKindPut, recoveryRecordKindDelete:
 		return nil
+	case recoveryRecordKindFieldDelta:
+		if _, _, _, ok := DecodeRecoveryFieldDeltaValue(rec.Value); !ok {
+			return recoveryJournalSemanticError("invalid field-delta value")
+		}
+		return nil
 	case recoveryRecordKindBatch:
 		if !recoveryBatchEntriesAllowed(rec.Kind, rec.Entries) {
 			return recoveryJournalSemanticError(
@@ -1312,7 +1400,8 @@ func validateRecoveryRecord(rec RecoveryRecord) error {
 		for i := range rec.Entries {
 			if rec.Entries[i].Kind != recoveryRecordKindPut &&
 				rec.Entries[i].Kind != recoveryRecordKindDelete &&
-				rec.Entries[i].Kind != recoveryRecordKindStampedPut {
+				rec.Entries[i].Kind != recoveryRecordKindStampedPut &&
+				rec.Entries[i].Kind != recoveryRecordKindFieldDelta {
 				return recoveryJournalSemanticError(
 					"unsupported delta-batch entry",
 				)
@@ -1374,6 +1463,7 @@ func (chain recoveryConditionalChain) advance(
 func recoveryRecordFamilyForKind(kind uint16) (recoveryRecordFamily, bool) {
 	switch kind {
 	case recoveryRecordKindPut, recoveryRecordKindDelete,
+		recoveryRecordKindFieldDelta,
 		recoveryRecordKindBatch, recoveryRecordKindConditionalBatch:
 		return recoveryRecordFamilyAtomic, true
 	case recoveryRecordKindDeltaBatch:

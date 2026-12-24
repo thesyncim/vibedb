@@ -26,6 +26,57 @@ const (
 	FieldDeltaSetInt64
 )
 
+// FieldDeltaBatchOp describes one integer field mutation executed inside
+// Table.UpdateJSONIntFieldDirectBatch.
+type FieldDeltaBatchOp struct {
+	Key      []byte
+	FieldKey []byte
+	Op       FieldDeltaOp
+	Operand  int64
+	Handled  bool
+	Updated  bool
+	Err      error
+}
+
+// UpdateJSONIntFieldDirectBatch applies K single-key top-level canonical
+// integer field mutations in one writer wave: one overlay prepareBatch, one
+// sorted compact binary field-delta VRED batch journal record (PrepareBatch),
+// one DataSync, and one snapshotGate reader fence.
+//
+// Each op's Handled, Updated, and Err fields are populated independently so
+// ineligible ops fall back cleanly without aborting eligible siblings.
+func (c *Table) UpdateJSONIntFieldDirectBatch(ops []FieldDeltaBatchOp) error {
+	if len(ops) == 0 {
+		return nil
+	}
+	if len(ops) == 1 {
+		op := &ops[0]
+		op.Handled, op.Updated, op.Err = c.UpdateJSONIntFieldDirect(
+			op.Key, op.FieldKey, op.Op, op.Operand,
+		)
+		return op.Err
+	}
+	if c == nil || c.options.OpaqueValues || c.isColumnar() || c.onlineIndexBuild.Load() ||
+		!c.syncJournalLane() || c.journal == nil || c.journalReplaying || c.journalBypass {
+		for i := range ops {
+			ops[i].Handled = false
+			ops[i].Updated = false
+			ops[i].Err = nil
+		}
+		return nil
+	}
+	c.writer.Lock()
+	defer c.writer.Unlock()
+	fc := getOrCreateFieldDeltaCombiner(c)
+	c.applyFieldDeltaBatchOpsLocked(fc, ops)
+	for i := range ops {
+		if ops[i].Err != nil {
+			return ops[i].Err
+		}
+	}
+	return nil
+}
+
 const (
 	fieldDeltaInlineKeyCap      = 64
 	fieldDeltaInlineFieldKeyCap = 64
@@ -184,7 +235,7 @@ func (c *Table) updateJSONIntFieldDirectLocked(
 	if cap(c.primaryUnifiedCanonical) < len(oldRaw)+24 {
 		c.primaryUnifiedCanonical = make([]byte, 0, len(oldRaw)+24)
 	}
-	newDoc, unchanged, spliced := spliceCanonicalJSONIntField(
+	newDoc, newVal, unchanged, spliced := spliceCanonicalJSONIntField(
 		c.primaryUnifiedCanonical[:0], oldRaw, fieldKey, op, operand,
 	)
 	if !spliced {
@@ -207,9 +258,21 @@ func (c *Table) updateJSONIntFieldDirectLocked(
 	if !c.primaryOverlayFoldFitsLocked(1) {
 		return false, false, nil
 	}
+
+	var fdBuf [80]byte
+	recKind := uint16(storeio.RecoveryRecordKindPut)
+	recVal := newDoc
+	if len(fieldKey) <= 255 {
+		if fdVal, fdErr := storeio.AppendRecoveryFieldDeltaValue(
+			fdBuf[:0], storeio.RecoveryFieldDeltaOpSetInt64, newVal, fieldKey,
+		); fdErr == nil {
+			recKind = storeio.RecoveryRecordKindFieldDelta
+			recVal = fdVal
+		}
+	}
 	hdr := c.journal.Header()
 	maxCap := c.journal.MaxCapacity()
-	padded := storeio.RecoveryRecordPaddedSize(hdr.SectorSize, len(key), len(newDoc))
+	padded := storeio.RecoveryRecordPaddedSize(hdr.SectorSize, len(key), len(recVal))
 	cursor := c.journal.Cursor()
 	if padded <= 0 || cursor > maxCap || uint64(padded) > maxCap-cursor {
 		return false, false, nil
@@ -227,8 +290,8 @@ func (c *Table) updateJSONIntFieldDirectLocked(
 	if prepErr != nil {
 		return false, false, nil
 	}
-	if err := c.journalBeforePublishLocked(
-		false, generation, key, newDoc,
+	if err := c.journalRecordBeforePublishLocked(
+		recKind, generation, key, recVal,
 	); err != nil {
 		return false, false, err
 	}
@@ -272,6 +335,9 @@ var fieldDeltaReqPool = sync.Pool{
 
 type fieldDeltaStaged struct {
 	key        []byte
+	fieldKey   []byte
+	finalVal   int64
+	deltaOK    bool
 	bucket     storeio.BucketID
 	hash       uint64
 	stableSlot uint8
@@ -280,6 +346,8 @@ type fieldDeltaStaged struct {
 	docLen     uint32
 	req0       *fieldDeltaReq
 	requests   []*fieldDeltaReq
+	batchIdx0  int
+	batchIdxs  []int
 	bucketIdx  int
 }
 
@@ -300,6 +368,7 @@ type fieldDeltaCombiner struct {
 	queue         []*fieldDeltaReq
 	group         []*fieldDeltaReq
 	arena         []byte
+	deltaArena    []byte
 	spliceScratch []byte
 	staged        []fieldDeltaStaged
 	buckets       []fieldDeltaBucketState
@@ -368,6 +437,7 @@ func (fc *fieldDeltaCombiner) initScratch() {
 		fc.seenReady = true
 	}
 	fc.arena = fc.arena[:0]
+	fc.deltaArena = fc.deltaArena[:0]
 	fc.staged = fc.staged[:0]
 	fc.buckets = fc.buckets[:0]
 	fc.seenUsed = 0
@@ -385,12 +455,18 @@ func (fc *fieldDeltaCombiner) resetScratch() {
 	fc.bUsed = 0
 	for i := range fc.staged {
 		fc.staged[i].key = nil
+		fc.staged[i].fieldKey = nil
+		fc.staged[i].finalVal = 0
+		fc.staged[i].deltaOK = false
 		fc.staged[i].req0 = nil
 		fc.staged[i].requests = nil
+		fc.staged[i].batchIdx0 = -1
+		fc.staged[i].batchIdxs = nil
 	}
 	fc.staged = fc.staged[:0]
 	fc.buckets = fc.buckets[:0]
 	fc.arena = fc.arena[:0]
+	fc.deltaArena = fc.deltaArena[:0]
 }
 
 func (fc *fieldDeltaCombiner) findStaged(key []byte) (idx int, slot uint32, found bool) {
@@ -530,6 +606,18 @@ func (c *Table) runFieldDeltaLeader(fc *fieldDeltaCombiner, self *fieldDeltaReq)
 }
 
 func (c *Table) applyFieldDeltaGroupLocked(fc *fieldDeltaCombiner, group []*fieldDeltaReq) {
+	c.applyFieldDeltaUnifiedLocked(fc, group, nil)
+}
+
+func (c *Table) applyFieldDeltaBatchOpsLocked(fc *fieldDeltaCombiner, ops []FieldDeltaBatchOp) {
+	c.applyFieldDeltaUnifiedLocked(fc, nil, ops)
+}
+
+func (c *Table) applyFieldDeltaUnifiedLocked(
+	fc *fieldDeltaCombiner,
+	group []*fieldDeltaReq,
+	ops []FieldDeltaBatchOp,
+) {
 	if c.closed || c.PersistenceError() != nil || c.onlineIndexBuild.Load() ||
 		!c.syncJournalLane() || c.journal == nil || c.journalReplaying || c.journalBypass ||
 		c.primaryUnifiedOverlay == nil || len(c.primaryPendingParents) != 0 {
@@ -555,9 +643,47 @@ func (c *Table) applyFieldDeltaGroupLocked(fc *fieldDeltaCombiner, group []*fiel
 	fc.initScratch()
 	defer fc.resetScratch()
 
-	for _, req := range group {
-		reqKey := req.key()
-		reqFieldKey := req.fieldKey()
+	total := len(group)
+	if ops != nil {
+		total = len(ops)
+	}
+	for ri := range total {
+		var req *fieldDeltaReq
+		var reqKey, reqFieldKey []byte
+		var reqOp FieldDeltaOp
+		var reqOperand int64
+		if ops != nil {
+			op := &ops[ri]
+			op.Handled = false
+			op.Updated = false
+			op.Err = nil
+			reqKey = op.Key
+			reqFieldKey = op.FieldKey
+			reqOp = op.Op
+			reqOperand = op.Operand
+			if len(reqKey) == 0 || len(reqFieldKey) < 3 ||
+				reqFieldKey[0] != '"' || reqFieldKey[len(reqFieldKey)-1] != ':' ||
+				len(reqKey) > c.options.MaxKeyBytes || len(reqKey) > storeio.CommonPrimaryLeafMaxKeyBytes {
+				continue
+			}
+		} else {
+			req = group[ri]
+			reqKey = req.key()
+			reqFieldKey = req.fieldKey()
+			reqOp = req.op
+			reqOperand = req.operand
+		}
+		mark := func(handled, updated bool, err error) {
+			if ops != nil {
+				ops[ri].Handled = handled
+				ops[ri].Updated = updated
+				ops[ri].Err = err
+			} else {
+				req.handled = handled
+				req.updated = updated
+				req.err = err
+			}
+		}
 		idx, slot, found := fc.findStaged(reqKey)
 		if found {
 			// Fold same-key updates in FIFO order before emitting one overlay
@@ -567,16 +693,15 @@ func (c *Table) applyFieldDeltaGroupLocked(fc *fieldDeltaCombiner, group []*fiel
 			if cap(fc.spliceScratch) < len(oldRaw)+24 {
 				fc.spliceScratch = make([]byte, 0, len(oldRaw)+24)
 			}
-			newDoc, unchanged, spliced := spliceCanonicalJSONIntField(
-				fc.spliceScratch[:0], oldRaw, reqFieldKey, req.op, req.operand,
+			newDoc, newVal, unchanged, spliced := spliceCanonicalJSONIntField(
+				fc.spliceScratch[:0], oldRaw, reqFieldKey, reqOp, reqOperand,
 			)
 			if !spliced {
 				continue
 			}
 			fc.spliceScratch = newDoc
 			if unchanged {
-				req.handled = true
-				req.updated = true
+				mark(true, true, nil)
 				continue
 			}
 			if len(newDoc) > c.options.InlineValueBytes {
@@ -593,9 +718,17 @@ func (c *Table) applyFieldDeltaGroupLocked(fc *fieldDeltaCombiner, group []*fiel
 			fc.arena = append(fc.arena, newDoc...)
 			st.docOff = off
 			st.docLen = uint32(len(newDoc))
-			st.requests = append(st.requests, req)
-			req.handled = true
-			req.updated = true
+			if st.deltaOK && bytes.Equal(st.fieldKey, reqFieldKey) {
+				st.finalVal = newVal
+			} else {
+				st.deltaOK = false
+			}
+			if ops != nil {
+				st.batchIdxs = append(st.batchIdxs, ri)
+			} else {
+				st.requests = append(st.requests, req)
+			}
+			mark(true, true, nil)
 			continue
 		}
 
@@ -605,7 +738,7 @@ func (c *Table) applyFieldDeltaGroupLocked(fc *fieldDeltaCombiner, group []*fiel
 		}
 		lease, acquireErr := router.AcquireLeaf(c.cache, route)
 		if acquireErr != nil {
-			req.err = acquireErr
+			mark(false, false, acquireErr)
 			continue
 		}
 		if storeio.PrimaryLeafClassPayload(lease.Payload()) != storeio.CommonPrimaryLeafCompact {
@@ -617,7 +750,7 @@ func (c *Table) applyFieldDeltaGroupLocked(fc *fieldDeltaCombiner, group []*fiel
 		)
 		if !ok {
 			lease.Release()
-			req.err = storeio.ErrCommonPrimaryLeafCorrupt
+			mark(false, false, storeio.ErrCommonPrimaryLeafCorrupt)
 			continue
 		}
 		largeUnindexed := stripe.Len() > storeio.CommonPrimaryLeafWideSlots
@@ -631,7 +764,7 @@ func (c *Table) applyFieldDeltaGroupLocked(fc *fieldDeltaCombiner, group []*fiel
 			baseSlot, slotOK = stripe.PostingSlot(baseRank)
 			if !slotOK {
 				lease.Release()
-				req.err = storeio.ErrCommonPrimaryLeafCorrupt
+				mark(false, false, storeio.ErrCommonPrimaryLeafCorrupt)
 				continue
 			}
 		}
@@ -646,14 +779,12 @@ func (c *Table) applyFieldDeltaGroupLocked(fc *fieldDeltaCombiner, group []*fiel
 			stableSlot = overlaySlot
 		case primaryUnifiedOverlayDeleted:
 			lease.Release()
-			req.handled = true
-			req.updated = false
+			mark(true, false, nil)
 			continue
 		case primaryUnifiedOverlayMissing:
 			if !baseFound {
 				lease.Release()
-				req.handled = true
-				req.updated = false
+				mark(true, false, nil)
 				continue
 			}
 			if _, overflow := stripe.OverflowRef(baseRank); overflow {
@@ -666,13 +797,13 @@ func (c *Table) applyFieldDeltaGroupLocked(fc *fieldDeltaCombiner, group []*fiel
 			)
 			if !decoded {
 				lease.Release()
-				req.err = storeio.ErrCommonPrimaryLeafCorrupt
+				mark(false, false, storeio.ErrCommonPrimaryLeafCorrupt)
 				continue
 			}
 			oldRaw = c.overflowValueScratch
 		default:
 			lease.Release()
-			req.err = storeio.ErrCommonPrimaryLeafCorrupt
+			mark(false, false, storeio.ErrCommonPrimaryLeafCorrupt)
 			continue
 		}
 		encodedBase := stripe.EncodedPayloadBytes()
@@ -681,16 +812,15 @@ func (c *Table) applyFieldDeltaGroupLocked(fc *fieldDeltaCombiner, group []*fiel
 		if cap(fc.spliceScratch) < len(oldRaw)+24 {
 			fc.spliceScratch = make([]byte, 0, len(oldRaw)+24)
 		}
-		newDoc, unchanged, spliced := spliceCanonicalJSONIntField(
-			fc.spliceScratch[:0], oldRaw, reqFieldKey, req.op, req.operand,
+		newDoc, newVal, unchanged, spliced := spliceCanonicalJSONIntField(
+			fc.spliceScratch[:0], oldRaw, reqFieldKey, reqOp, reqOperand,
 		)
 		if !spliced {
 			continue
 		}
 		fc.spliceScratch = newDoc
 		if unchanged {
-			req.handled = true
-			req.updated = true
+			mark(true, true, nil)
 			continue
 		}
 		if len(newDoc) > c.options.InlineValueBytes {
@@ -707,8 +837,11 @@ func (c *Table) applyFieldDeltaGroupLocked(fc *fieldDeltaCombiner, group []*fiel
 		off := uint32(len(fc.arena))
 		fc.arena = append(fc.arena, newDoc...)
 		idx = len(fc.staged)
-		fc.staged = append(fc.staged, fieldDeltaStaged{
+		st := fieldDeltaStaged{
 			key:        reqKey,
+			fieldKey:   reqFieldKey,
+			finalVal:   newVal,
+			deltaOK:    len(reqFieldKey) <= 255,
 			bucket:     route.Bucket,
 			hash:       route.Hash,
 			stableSlot: stableSlot,
@@ -716,11 +849,15 @@ func (c *Table) applyFieldDeltaGroupLocked(fc *fieldDeltaCombiner, group []*fiel
 			docOff:     off,
 			docLen:     uint32(len(newDoc)),
 			req0:       req,
+			batchIdx0:  -1,
 			bucketIdx:  bIdx,
-		})
+		}
+		if ops != nil {
+			st.batchIdx0 = ri
+		}
+		fc.staged = append(fc.staged, st)
 		fc.recordStaged(slot, idx)
-		req.handled = true
-		req.updated = true
+		mark(true, true, nil)
 	}
 
 	if len(fc.staged) == 0 {
@@ -729,6 +866,19 @@ func (c *Table) applyFieldDeltaGroupLocked(fc *fieldDeltaCombiner, group []*fiel
 	failStaged := func(err error) {
 		for i := range fc.staged {
 			st := &fc.staged[i]
+			if ops != nil {
+				if st.batchIdx0 >= 0 {
+					ops[st.batchIdx0].Handled = false
+					ops[st.batchIdx0].Updated = false
+					ops[st.batchIdx0].Err = err
+				}
+				for _, bi := range st.batchIdxs {
+					ops[bi].Handled = false
+					ops[bi].Updated = false
+					ops[bi].Err = err
+				}
+				continue
+			}
 			if st.req0 != nil {
 				st.req0.handled = false
 				st.req0.updated = false
@@ -778,6 +928,22 @@ func (c *Table) applyFieldDeltaGroupLocked(fc *fieldDeltaCombiner, group []*fiel
 			fixedLeafBytes:  overlay.maxLeafBytes,
 			reservationWide: true,
 		})
+		if st.deltaOK {
+			off := len(fc.deltaArena)
+			var encErr error
+			fc.deltaArena, encErr = storeio.AppendRecoveryFieldDeltaValue(
+				fc.deltaArena, storeio.RecoveryFieldDeltaOpSetInt64, st.finalVal, st.fieldKey,
+			)
+			if encErr == nil {
+				c.batchJournalEntries = append(c.batchJournalEntries, storeio.RecoveryBatchEntry{
+					Kind:  storeio.RecoveryRecordKindFieldDelta,
+					Key:   st.key,
+					Value: fc.deltaArena[off:],
+				})
+				continue
+			}
+			fc.deltaArena = fc.deltaArena[:off]
+		}
 		c.batchJournalEntries = append(c.batchJournalEntries, storeio.RecoveryBatchEntry{
 			Kind:  storeio.RecoveryRecordKindPut,
 			Key:   st.key,
@@ -887,24 +1053,15 @@ func (c *Table) finishFieldDeltaLeader(
 	}
 }
 
-// spliceCanonicalJSONIntField locates top-level fieldKey (formatted `"name":`)
-// inside a canonical JSON object, applies op to its base-10 signed int64 token,
-// and appends the updated canonical object into dst with zero allocations.
-// Returns spliced=false for any non-object, nested key collision, non-integer
-// literal, malformed escape, or checked int64 overflow.
-func spliceCanonicalJSONIntField(
-	dst, doc, fieldKey []byte,
-	op FieldDeltaOp,
-	operand int64,
-) (out []byte, unchanged bool, spliced bool) {
+func parseCanonicalJSONIntFieldValue(doc, fieldKey []byte) (int64, bool) {
 	n := len(doc)
 	if n < 2 || doc[0] != '{' || doc[n-1] != '}' {
-		return dst, false, false
+		return 0, false
 	}
 	i := 1
 	for i < n-1 {
 		if doc[i] != '"' {
-			return dst, false, false
+			return 0, false
 		}
 		keyStart := i
 		i++
@@ -916,15 +1073,14 @@ func spliceCanonicalJSONIntField(
 			i++
 		}
 		if i+1 >= n || doc[i] != '"' || doc[i+1] != ':' {
-			return dst, false, false
+			return 0, false
 		}
 		keyEnd := i + 2
 		valStart := keyEnd
-		matched := bytes.Equal(doc[keyStart:keyEnd], fieldKey)
-		if matched {
+		if bytes.Equal(doc[keyStart:keyEnd], fieldKey) {
 			valEnd := valStart
 			if valEnd >= n {
-				return dst, false, false
+				return 0, false
 			}
 			if doc[valEnd] == '-' {
 				valEnd++
@@ -934,57 +1090,126 @@ func spliceCanonicalJSONIntField(
 				valEnd++
 			}
 			if valEnd == digitsStart || valEnd >= n {
-				return dst, false, false
+				return 0, false
+			}
+			if doc[valEnd] != ',' && doc[valEnd] != '}' {
+				return 0, false
+			}
+			if valEnd-digitsStart > 1 && doc[digitsStart] == '0' {
+				return 0, false
+			}
+			return parseStrictInt64ASCII(doc[valStart:valEnd])
+		}
+		next, ok := skipCanonicalJSONValue(doc, valStart)
+		if !ok || next >= n {
+			return 0, false
+		}
+		if doc[next] == ',' {
+			i = next + 1
+			continue
+		}
+		return 0, false
+	}
+	return 0, false
+}
+
+// spliceCanonicalJSONIntField locates top-level fieldKey (formatted `"name":`)
+// inside a canonical JSON object, applies op to its base-10 signed int64 token,
+// and appends the updated canonical object into dst with zero allocations.
+// Returns spliced=false for any non-object, nested key collision, non-integer
+// literal, malformed escape, or checked int64 overflow.
+func spliceCanonicalJSONIntField(
+	dst, doc, fieldKey []byte,
+	op FieldDeltaOp,
+	operand int64,
+) (out []byte, newVal int64, unchanged bool, spliced bool) {
+	n := len(doc)
+	if n < 2 || doc[0] != '{' || doc[n-1] != '}' {
+		return dst, 0, false, false
+	}
+	i := 1
+	for i < n-1 {
+		if doc[i] != '"' {
+			return dst, 0, false, false
+		}
+		keyStart := i
+		i++
+		for i < n && doc[i] != '"' {
+			if doc[i] == '\\' {
+				i += 2
+				continue
+			}
+			i++
+		}
+		if i+1 >= n || doc[i] != '"' || doc[i+1] != ':' {
+			return dst, 0, false, false
+		}
+		keyEnd := i + 2
+		valStart := keyEnd
+		matched := bytes.Equal(doc[keyStart:keyEnd], fieldKey)
+		if matched {
+			valEnd := valStart
+			if valEnd >= n {
+				return dst, 0, false, false
+			}
+			if doc[valEnd] == '-' {
+				valEnd++
+			}
+			digitsStart := valEnd
+			for valEnd < n && doc[valEnd] >= '0' && doc[valEnd] <= '9' {
+				valEnd++
+			}
+			if valEnd == digitsStart || valEnd >= n {
+				return dst, 0, false, false
 			}
 			// Reject floats, exponents, strings, booleans, nulls, or trailing tokens.
 			if doc[valEnd] != ',' && doc[valEnd] != '}' {
-				return dst, false, false
+				return dst, 0, false, false
 			}
 			// Reject leading zeros (e.g. 00, -01).
 			if valEnd-digitsStart > 1 && doc[digitsStart] == '0' {
-				return dst, false, false
+				return dst, 0, false, false
 			}
 			oldVal, ok := parseStrictInt64ASCII(doc[valStart:valEnd])
 			if !ok {
-				return dst, false, false
+				return dst, 0, false, false
 			}
-			var newVal int64
 			switch op {
 			case FieldDeltaAddInt64:
 				if (operand > 0 && oldVal > math.MaxInt64-operand) ||
 					(operand < 0 && oldVal < math.MinInt64-operand) {
-					return dst, false, false
+					return dst, 0, false, false
 				}
 				newVal = oldVal + operand
 			case FieldDeltaSetInt64:
 				newVal = operand
 			default:
-				return dst, false, false
+				return dst, 0, false, false
 			}
 			if newVal == oldVal {
-				return dst, true, true
+				return dst, newVal, true, true
 			}
 			dst = append(dst, doc[:valStart]...)
 			dst = strconv.AppendInt(dst, newVal, 10)
 			dst = append(dst, doc[valEnd:]...)
-			return dst, false, true
+			return dst, newVal, false, true
 		}
 
 		// Skip non-matching value cleanly (strings with escapes, nested objects/arrays, scalars).
 		next, ok := skipCanonicalJSONValue(doc, valStart)
 		if !ok || next >= n {
-			return dst, false, false
+			return dst, 0, false, false
 		}
 		if doc[next] == ',' {
 			i = next + 1
 			continue
 		}
 		if doc[next] == '}' && next == n-1 {
-			return dst, false, false
+			return dst, 0, false, false
 		}
-		return dst, false, false
+		return dst, 0, false, false
 	}
-	return dst, false, false
+	return dst, 0, false, false
 }
 
 func parseStrictInt64ASCII(b []byte) (int64, bool) {
