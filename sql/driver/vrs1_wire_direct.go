@@ -1,11 +1,13 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"strconv"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/exprjit"
+	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/pgv3enc"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -34,24 +36,13 @@ const (
 	pgDirectFlushAt = pgDirectFlushThreshold >> 1
 )
 
-// resolveLiveVRS1Clean returns the live, delta-free VRS1 index for tableName.
-//
-// Wait-free fast path: when db is open and db.layoutEpoch matches the epoch
-// captured under db.mu.RLock alongside vc.cachedCol, skip db.mu.RLock and the
-// db.tables map lookup completely to eliminate 16-core rwlock cache-line
-// ping-pong. AttachedVRS1LiveWithDelta reads only immutable/atomic fields
-// (attachedVRS1, visibleState, storeID, primaryUnifiedOverlay.bucketCount,
-// logicalCut) and Database.Close sets closedAtomic without clearing
-// primaryUnifiedOverlay or visibleState.
-func (vc *stmtVRS1Cache) resolveLiveVRS1Clean(db *database, tableName string) (*durable.Table, *durable.TableVRS1Index, bool) {
+// resolveTableColWaitFree returns the live *durable.Table and immutable
+// *tableMeta for tableName using the wait-free layoutEpoch cache when valid.
+// Falls back to db.mu.RLock on cold cache or after a DDL epoch bump.
+func (vc *stmtVRS1Cache) resolveTableColWaitFree(db *database, tableName string) (*durable.Table, *tableMeta, bool) {
 	if !db.closedAtomic.Load() {
-		if curEpoch := db.layoutEpoch.Load(); curEpoch != nil && curEpoch == vc.cachedLayoutEpoch && vc.cachedCol != nil {
-			col := vc.cachedCol
-			idx, delta, ok := col.AttachedVRS1LiveWithDelta()
-			if !ok || delta != nil || idx == nil {
-				return nil, nil, false
-			}
-			return col, idx, true
+		if curEpoch := db.layoutEpoch.Load(); curEpoch != nil && curEpoch == vc.cachedLayoutEpoch && vc.cachedCol != nil && vc.meta != nil {
+			return vc.cachedCol, vc.meta, true
 		}
 	}
 	db.mu.RLock()
@@ -63,12 +54,30 @@ func (vc *stmtVRS1Cache) resolveLiveVRS1Clean(db *database, tableName string) (*
 		return nil, nil, false
 	}
 	col := t.collection
-	idx, delta, ok := col.AttachedVRS1LiveWithDelta()
+	meta := t.meta
 	db.mu.RUnlock()
 	if curEpoch != nil {
 		vc.cachedLayoutEpoch = curEpoch
 		vc.cachedCol = col
 	}
+	return col, meta, true
+}
+
+// resolveLiveVRS1Clean returns the live, delta-free VRS1 index for tableName.
+//
+// Wait-free fast path: when db is open and db.layoutEpoch matches the epoch
+// captured under db.mu.RLock alongside vc.cachedCol, skip db.mu.RLock and the
+// db.tables map lookup completely to eliminate 16-core rwlock cache-line
+// ping-pong. AttachedVRS1LiveWithDelta reads only immutable/atomic fields
+// (attachedVRS1, visibleState, storeID, primaryUnifiedOverlay.bucketCount,
+// logicalCut) and Database.Close sets closedAtomic without clearing
+// primaryUnifiedOverlay or visibleState.
+func (vc *stmtVRS1Cache) resolveLiveVRS1Clean(db *database, tableName string) (*durable.Table, *durable.TableVRS1Index, bool) {
+	col, _, ok := vc.resolveTableColWaitFree(db, tableName)
+	if !ok {
+		return nil, nil, false
+	}
+	idx, delta, ok := col.AttachedVRS1LiveWithDelta()
 	if !ok || delta != nil || idx == nil {
 		return nil, nil, false
 	}
@@ -160,13 +169,23 @@ func (p *Prepared) WriteDirectPGv3Int64(
 	}
 
 	tableName := s.tree.Select.From[0].Name
-	col, idx, ok := vc.resolveLiveVRS1Clean(c.db, tableName)
-	if !ok || !idx.MatchesTableState(col) {
+	col, meta, ok := vc.resolveTableColWaitFree(c.db, tableName)
+	if !ok {
+		return dst, 0, false, nil
+	}
+	idx, delta, liveOK := col.AttachedVRS1LiveWithDelta()
+	if !liveOK || delta != nil || idx == nil || !idx.MatchesTableState(col) {
+		if plan.shape == vrs1ShapePointPK {
+			return vc.writePointPKFromRawDirectPGv3(dst, col, meta, colOIDs, formats, params, paramCount)
+		}
 		return dst, 0, false, nil
 	}
 	if vc.factCacheOwner != idx || len(vc.projCols) != width {
 		if plan.shape != vrs1ShapeCountAll {
 			if err := vc.ensureFactCache(idx); err != nil {
+				if plan.shape == vrs1ShapePointPK {
+					return vc.writePointPKFromRawDirectPGv3(dst, col, meta, colOIDs, formats, params, paramCount)
+				}
 				return dst, 0, false, nil
 			}
 		}
@@ -276,6 +295,295 @@ func extractVRS1Int64OperandRaw(op sqlast.Operand, params [2]int64, paramCount i
 	default:
 		return 0, false
 	}
+}
+
+const dirtyJSONMaxProjCols = 32
+
+type dirtyJSONSpan struct {
+	start int
+	end   int
+	set   bool
+}
+
+// writePointPKFromRawDirectPGv3 serves single-column integer PK point lookups
+// directly from durable.Table.AppendRaw when VRS1 is dirty, superseded, or
+// absent. It stays MVCC-exact across primaryUnifiedOverlay and VCC1 stripes,
+// encodes PGv3 DataRow frames straight into dst, and allocates zero bytes when
+// warm.
+func (vc *stmtVRS1Cache) writePointPKFromRawDirectPGv3(
+	dst []byte,
+	col *durable.Table,
+	meta *tableMeta,
+	colOIDs []int32,
+	formats []int16,
+	params [2]int64,
+	paramCount int,
+) ([]byte, int64, bool, error) {
+	width := len(colOIDs)
+	plan := vc.plan
+	if width == 0 || width > dirtyJSONMaxProjCols ||
+		vc.pkCol < 0 || meta == nil || meta.Columnar || meta.Schema == nil ||
+		meta.PrimaryKey == "" || len(meta.PrimaryKeys) != 0 ||
+		len(plan.projCols) != width || len(plan.colKinds) != width {
+		return dst, 0, false, nil
+	}
+	pkVal, ok1 := extractVRS1Int64OperandRaw(plan.pkOp1, params, paramCount)
+	if !ok1 {
+		return dst, 0, false, nil
+	}
+	for i := range width {
+		ord := plan.projCols[i]
+		if ord < 0 || ord >= len(vc.colNames) || vc.colNames[ord] == "" {
+			return dst, 0, false, nil
+		}
+	}
+
+	var numBuf [32]byte
+	var keyBuf [48]byte
+	numBytes := strconv.AppendInt(numBuf[:0], pkVal, 10)
+	keySize, sizeOK := orderedkey.NumberEncodedSize(numBytes)
+	if !sizeOK || keySize > len(keyBuf) {
+		return dst, 0, false, nil
+	}
+	key, keyOK := orderedkey.AppendNumber(keyBuf[:0], numBytes, orderedkey.Ascending)
+	if !keyOK {
+		return dst, 0, false, nil
+	}
+
+	raw, found, rawErr := col.AppendRaw(vc.dirtyRawBuf[:0], key)
+	vc.dirtyRawBuf = raw
+	if rawErr != nil {
+		return dst, 0, false, nil
+	}
+	if !found {
+		return dst, 0, true, nil
+	}
+
+	var spans [dirtyJSONMaxProjCols]dirtyJSONSpan
+	if !scanFlatJSONProjectedSpans(raw, vc.colNames, plan.projCols, spans[:width]) {
+		return dst, 0, false, nil
+	}
+
+	baseLen := len(dst)
+	dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
+	for i := range width {
+		sp := spans[i]
+		if !sp.set {
+			dst = pgv3enc.AppendNull(dst)
+			continue
+		}
+		tok := raw[sp.start:sp.end]
+		if len(tok) == 4 && tok[0] == 'n' && tok[1] == 'u' && tok[2] == 'l' && tok[3] == 'l' {
+			dst = pgv3enc.AppendNull(dst)
+			continue
+		}
+		oid := colOIDs[i]
+		fmtCode := pgDirectFormatFor(formats, i)
+		var encOK bool
+		switch plan.colKinds[i] {
+		case durable.TypedColInt64, durable.TypedColTimestamp:
+			iv, iok := parseExactInt64JSON(tok)
+			if !iok {
+				return dst[:baseLen], 0, false, nil
+			}
+			dst, encOK = appendPGDirectInt64(dst, iv, oid, fmtCode)
+		case durable.TypedColFloat64:
+			if tok[0] == '"' {
+				return dst[:baseLen], 0, false, nil
+			}
+			fv, ferr := strconv.ParseFloat(string(tok), 64)
+			if ferr != nil {
+				return dst[:baseLen], 0, false, nil
+			}
+			dst, encOK = appendPGDirectFloat64(dst, fv, oid, fmtCode)
+		case durable.TypedColBool:
+			if len(tok) == 4 && tok[0] == 't' && tok[1] == 'r' && tok[2] == 'u' && tok[3] == 'e' {
+				dst, encOK = appendPGDirectBool(dst, true, oid, fmtCode)
+			} else if len(tok) == 5 && tok[0] == 'f' && tok[1] == 'a' && tok[2] == 'l' && tok[3] == 's' && tok[4] == 'e' {
+				dst, encOK = appendPGDirectBool(dst, false, oid, fmtCode)
+			} else {
+				return dst[:baseLen], 0, false, nil
+			}
+		case durable.TypedColText:
+			if len(tok) < 2 || tok[0] != '"' || tok[len(tok)-1] != '"' {
+				return dst[:baseLen], 0, false, nil
+			}
+			inner := tok[1 : len(tok)-1]
+			if bytes.IndexByte(inner, '\\') < 0 {
+				dst, encOK = appendPGDirectText(dst, inner, oid, fmtCode)
+			} else {
+				unescaped, uok := unescapeJSONStringBytes(vc.dirtyTextBuf[:0], tok)
+				vc.dirtyTextBuf = unescaped
+				if !uok {
+					return dst[:baseLen], 0, false, nil
+				}
+				dst, encOK = appendPGDirectText(dst, unescaped, oid, fmtCode)
+			}
+		default:
+			return dst[:baseLen], 0, false, nil
+		}
+		if !encOK {
+			return dst[:baseLen], 0, false, nil
+		}
+	}
+	rowLen := len(dst) - start - 1
+	if rowLen > pgDirectMaxDataRowBytes {
+		return dst[:baseLen], 0, false, nil
+	}
+	return pgv3enc.FinishDataRow(dst, start), 1, true, nil
+}
+
+func skipFlatJSONWS(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func scanJSONStringEnd(b []byte, start int) (end int, hasEscape bool, ok bool) {
+	if start >= len(b) || b[start] != '"' {
+		return 0, false, false
+	}
+	i := start + 1
+	for i < len(b) {
+		c := b[i]
+		if c == '"' {
+			return i + 1, hasEscape, true
+		}
+		if c == '\\' {
+			hasEscape = true
+			i += 2
+			if i > len(b) {
+				return 0, false, false
+			}
+			continue
+		}
+		if c < 0x20 {
+			return 0, false, false
+		}
+		i++
+	}
+	return 0, false, false
+}
+
+// scanFlatJSONProjectedSpans performs a single zero-alloc pass over a flat
+// JSON object and records token spans for the projected columns. Returns false
+// on nested values, escaped keys, or malformed JSON so callers fail closed.
+func scanFlatJSONProjectedSpans(raw []byte, colNames []string, projCols []int, out []dirtyJSONSpan) bool {
+	i := skipFlatJSONWS(raw, 0)
+	if i >= len(raw) || raw[i] != '{' {
+		return false
+	}
+	i = skipFlatJSONWS(raw, i+1)
+	if i < len(raw) && raw[i] == '}' {
+		i = skipFlatJSONWS(raw, i+1)
+		return i == len(raw)
+	}
+	for {
+		keyEnd, keyEsc, ok := scanJSONStringEnd(raw, i)
+		if !ok || keyEsc {
+			return false
+		}
+		key := raw[i+1 : keyEnd-1]
+		i = skipFlatJSONWS(raw, keyEnd)
+		if i >= len(raw) || raw[i] != ':' {
+			return false
+		}
+		i = skipFlatJSONWS(raw, i+1)
+		if i >= len(raw) {
+			return false
+		}
+		valStart := i
+		var valEnd int
+		switch raw[i] {
+		case '"':
+			end, _, sok := scanJSONStringEnd(raw, i)
+			if !sok {
+				return false
+			}
+			valEnd = end
+		case '{', '[':
+			return false
+		default:
+			j := i
+			for j < len(raw) {
+				c := raw[j]
+				if c == ',' || c == '}' || c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+					break
+				}
+				j++
+			}
+			if j == i {
+				return false
+			}
+			valEnd = j
+		}
+		for p, ord := range projCols {
+			if string(key) == colNames[ord] {
+				out[p] = dirtyJSONSpan{start: valStart, end: valEnd, set: true}
+			}
+		}
+		i = skipFlatJSONWS(raw, valEnd)
+		if i >= len(raw) {
+			return false
+		}
+		if raw[i] == ',' {
+			i = skipFlatJSONWS(raw, i+1)
+			continue
+		}
+		if raw[i] == '}' {
+			i = skipFlatJSONWS(raw, i+1)
+			return i == len(raw)
+		}
+		return false
+	}
+}
+
+func parseExactInt64JSON(b []byte) (int64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	neg := false
+	i := 0
+	if b[0] == '-' {
+		neg = true
+		i = 1
+		if i >= len(b) {
+			return 0, false
+		}
+	}
+	if b[i] == '0' && i+1 < len(b) {
+		return 0, false
+	}
+	var u uint64
+	const maxPos = uint64(1<<63 - 1)
+	const maxNeg = uint64(1 << 63)
+	for ; i < len(b); i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := uint64(c - '0')
+		if neg {
+			if u > (maxNeg-d)/10 {
+				return 0, false
+			}
+		} else {
+			if u > (maxPos-d)/10 {
+				return 0, false
+			}
+		}
+		u = u*10 + d
+	}
+	if neg {
+		return -int64(u), true
+	}
+	return int64(u), true
 }
 
 func encodeVRS1CachedRowDirectPGv3(
