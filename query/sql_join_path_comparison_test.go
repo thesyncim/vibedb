@@ -329,8 +329,13 @@ func TestLegacySQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 		// 8-byte *sqlScalarDecimal output scratch.
 		// Measured at 3528 (-24 B vs 3552: file=792 [docs=304, index=328],
 		// snapshot=16, bloom=40, build=144, scan=2264); lits offset stays 8.
-		if got := unsafe.Sizeof(joinBinding{}); got != 3528 {
-			t.Fatalf("joinBinding size = %d, want unchanged 3528", got)
+		// 3696 after joinBuild Bloom pushdown (#1485: +72 B for bloomDisabled,
+		// bloom, and bloomHashes), embedded topKScratch (#1497: +96 B), and
+		// liveComplex pointer (#1621: +8 B; -8 B alignment delta -> +168 B total).
+		// Making Workspace.topKScratch a lazy *vecTopKScratch pointer (-88 B)
+		// brings joinBinding down to 3608 (+72 B bloom + 8 B liveComplex).
+		if got := unsafe.Sizeof(joinBinding{}); got != 3608 {
+			t.Fatalf("joinBinding size = %d, want unchanged 3608", got)
 		}
 		if got := unsafe.Offsetof(joinBinding{}.lits); got != 8 {
 			t.Fatalf("joinBinding.lits offset = %d, want unchanged 8", got)
@@ -372,8 +377,11 @@ func TestLegacySQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 		// added to the Workspace fits existing padding. Measured on
 		// GOARCH=386 (linux/386 under emulation); the analytic 1988 it
 		// replaces was never run.
-		if got := unsafe.Sizeof(joinBinding{}); got != 1984 {
-			t.Fatalf("joinBinding size = %d, want unchanged 1984", got)
+		// 1984 before joinBuild Bloom pushdown (#1485), lazy topKScratch
+		// (*vecTopKScratch, +4 B), and lazy liveComplex pointer (#1621, +4 B).
+		// Verified at 2024 via GOOS=linux GOARCH=386 compile-time check.
+		if got := unsafe.Sizeof(joinBinding{}); got != 2024 {
+			t.Fatalf("joinBinding size = %d, want unchanged 2024", got)
 		}
 		if got := unsafe.Offsetof(joinBinding{}.lits); got != 4 {
 			t.Fatalf("joinBinding.lits offset = %d, want unchanged 4", got)

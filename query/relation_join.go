@@ -316,7 +316,6 @@ type relationJoinPath struct {
 	column      int
 	root        bool
 	singleKeyOK bool
-	singleKey   string
 	spec        string
 	suffix      vibejson.CompiledPointer
 }
@@ -906,7 +905,6 @@ func (j *statementRelationJoin) preparePath(path *sqlast.PathExpr) (relationJoin
 	prepared.root = len(segments) == 0
 	if !prepared.root {
 		if len(segments) == 1 && !segments[0].IsIndex && flatJSONKeyEligible(segments[0].Key) {
-			prepared.singleKey = segments[0].Key
 			prepared.singleKeyOK = true
 		}
 		var buf [64]byte
@@ -1973,7 +1971,7 @@ func validateRelationJoinKeyDomains(
 func flatJSONKeyEligible(key string) bool {
 	for i := 0; i < len(key); i++ {
 		b := key[i]
-		if b < 0x20 || b == '"' || b == '\\' {
+		if b < 0x20 || b == '"' || b == '\\' || b == '/' || b == '~' {
 			return false
 		}
 	}
@@ -2135,7 +2133,7 @@ func relationJoinPathInt64Fast(
 	if len(raw) == 0 {
 		return 0, true, false, scalar{kind: kindNull}, nil
 	}
-	resolved, found, flatOK := findFlatObjectKeyLastWins(raw, path.singleKey)
+	resolved, found, flatOK := findFlatObjectKeyLastWins(raw, path.spec[1:])
 	if flatOK {
 		if !found {
 			return 0, true, false, scalar{kind: kindNull}, nil
@@ -2193,7 +2191,7 @@ func relationJoinPathScalar(
 		return scalar{kind: kindNull}, nil
 	}
 	if path.singleKeyOK {
-		if resolved, found, ok := findFlatObjectKeyLastWins(raw, path.singleKey); ok {
+		if resolved, found, ok := findFlatObjectKeyLastWins(raw, path.spec[1:]); ok {
 			if !found {
 				return scalar{kind: kindNull}, nil
 			}

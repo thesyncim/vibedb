@@ -1977,8 +1977,8 @@ func (l *statementLateral) walkStage(
 					out.columns[column].owner = left.colOwner(column)
 					out.columns[column].cells[pairs] = left.columns[column].cells[lrow]
 				}
-				for column := 0; column < len(right.columns); column++ {
-					out.columns[stage.rightOffset+column].cells[pairs] = spoolNullBytesCell()
+				for column := stage.rightOffset; column < stage.outputColumns; column++ {
+					out.columns[column].cells[pairs] = spoolNullBytesCell()
 				}
 				if err := join.writeUsing(stage, left, right, out, pairs, lrow, -1); err != nil {
 					return pairs, err
