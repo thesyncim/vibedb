@@ -2,13 +2,14 @@
 
 package storeio
 
-import "os"
+import (
+	"os"
 
-func dataSync(file *os.File) error { return file.Sync() }
+	"github.com/thesyncim/vibedb/internal/pageio"
+)
 
-// filesystemSync implements the ordinary filesystem-strength checkpoint
-// boundary. Keeping it distinct avoids Darwin's os.File.Sync F_FULLFSYNC trap;
-// ordinary mode must not pay for a power-safe device-cache drain.
-func filesystemSync(file *os.File) error { return file.Sync() }
+func dataSync(file *os.File) error { return pageio.DataSync(file) }
 
-func dataBarrier(file *os.File) error { return dataSync(file) }
+func filesystemSync(file *os.File) error { return pageio.FilesystemSync(file) }
+
+func dataBarrier(file *os.File) error { return pageio.DataBarrier(file) }
