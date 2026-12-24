@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/paxblock"
 )
 
 func hasPtrField(t reflect.Type) bool {
@@ -224,6 +226,42 @@ func TestInMemColumnarPointerFreeAndParity(t *testing.T) {
 	}
 	if _, ok := nSnap.GetDictBytes(1, 1); ok {
 		t.Fatal("expected NULL dict string")
+	}
+}
+
+func TestInMemSnapshotToPAXTableParity(t *testing.T) {
+	const rows = 2500
+	tbl, _ := buildInMemBenchTable(t, rows)
+	// Delete one row to ensure tombstones are omitted on conversion.
+	if !tbl.Delete(42) {
+		t.Fatal("Delete(42) failed")
+	}
+	liveSnap := tbl.Snapshot()
+	paxTbl, err := liveSnap.ToPAXTable(1024)
+	if err != nil {
+		t.Fatalf("ToPAXTable: %v", err)
+	}
+	if paxTbl.RowCount() != rows-1 {
+		t.Fatalf("paxTbl.RowCount = %d, want %d", paxTbl.RowCount(), rows-1)
+	}
+	if paxTbl.SealedBlockCount() != 2 || paxTbl.HotRowCount() != rows-1-2048 {
+		t.Fatalf("unexpected block split: sealed=%d hot=%d", paxTbl.SealedBlockCount(), paxTbl.HotRowCount())
+	}
+	paxSnap := paxTbl.Snapshot()
+	if got := paxTbl.ToInMemSchema(); len(got.Cols) != len(liveSnap.schema.Cols) {
+		t.Fatalf("ToInMemSchema col count mismatch")
+	}
+	_, wantSum := liveSnap.FilterSumInt64(1, 0, 99, 2)
+	var qs paxblock.QueryScratch
+	gotSum, gotCnt, err := paxSnap.SumColI64(2, &qs)
+	if err != nil || gotCnt != rows-1 || gotSum != wantSum {
+		t.Fatalf("SumColI64 = (%d, %d, %v), want (%d, %d, nil)", gotSum, gotCnt, err, wantSum, rows-1)
+	}
+	if _, found, err := paxSnap.LookupPK(42, &qs); err != nil || found {
+		t.Fatalf("deleted PK 42 unexpectedly present in PAXTable")
+	}
+	if _, found, err := paxSnap.LookupPK(1234, &qs); err != nil || !found {
+		t.Fatalf("expected PK 1234 in PAXTable")
 	}
 }
 
