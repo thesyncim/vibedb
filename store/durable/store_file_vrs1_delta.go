@@ -7,6 +7,7 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibejson"
@@ -163,6 +164,46 @@ type VRS1DeltaOverlay struct {
 	Texts     [][][]byte
 	Nulls     [][]byte
 	textArena []byte
+
+	// Negative-cache sentinels stored on TableVRS1Index.delta so failed or
+	// superseded cuts fail fast in ~1 ns with zero allocations instead of
+	// repeatedly scanning and allocating overlay maps across reactor shards.
+	failed    bool
+	permanent bool
+}
+
+var vrs1DeltaBuildLocks [32]sync.Mutex
+
+func vrs1DeltaLockShard(id SnapshotIdentity) int {
+	h := id.Generation ^ id.FileEnd ^ id.PrimaryRoot.Offset ^ id.PrimaryRoot.LogicalID
+	h ^= uint64(id.StoreID[0])<<8 | uint64(id.StoreID[1])
+	return int((h ^ (h >> 16)) & uint64(len(vrs1DeltaBuildLocks)-1))
+}
+
+func publishVRS1DeltaFailed(idx *TableVRS1Index, gen uint64, permanent bool) {
+	sentinel := &VRS1DeltaOverlay{
+		BaseIdentity: idx.Identity,
+		Generation:   gen,
+		failed:       true,
+		permanent:    permanent,
+	}
+	for {
+		cur := idx.delta.Load()
+		if cur != nil && cur.BaseIdentity == idx.Identity {
+			if cur.permanent {
+				return
+			}
+			if cur.failed && cur.Generation >= gen && !permanent {
+				return
+			}
+			if !cur.failed && cur.Generation > gen && !permanent {
+				return
+			}
+		}
+		if idx.delta.CompareAndSwap(cur, sentinel) {
+			return
+		}
+	}
 }
 
 // IsNull reports whether column col at delta row r is NULL.
@@ -252,29 +293,72 @@ func (c *Table) AttachedVRS1LiveWithDelta() (*TableVRS1Index, *VRS1DeltaOverlay,
 	if view.generation == idx.Identity.Generation {
 		return idx, nil, true
 	}
-	// Wait-free hit on previously materialized delta overlay for this exact cut.
-	if d := idx.delta.Load(); d != nil &&
-		d.BaseIdentity == idx.Identity &&
-		d.Generation == view.generation {
-		return idx, d, true
+	// Wait-free hit on previously materialized delta overlay or negative-cache
+	// sentinel for this base snapshot (0 B / 0 allocs).
+	if d := idx.delta.Load(); d != nil && d.BaseIdentity == idx.Identity {
+		if d.failed {
+			if d.permanent || d.Generation == view.generation {
+				return nil, nil, false
+			}
+		} else if d.Generation == view.generation {
+			return idx, d, true
+		}
 	}
-	d, ok := buildVRS1DeltaOverlay(c, idx, view.generation)
+	// Fail fast before touching snapshotGate or allocating scratch maps when
+	// the base index or overlay is permanently ineligible for delta overlays.
+	if idx.schema == nil || idx.PKCol < 0 || idx.baseKeyKind == vrs1KeyUnknown {
+		publishVRS1DeltaFailed(idx, view.generation, true)
+		return nil, nil, false
+	}
+	o := c.primaryUnifiedOverlay
+	if o == nil || !o.directoryReady.Load() {
+		return nil, nil, false
+	}
+	if o.hasBucketFold.Load() || o.folded.Load() > idx.Identity.Generation {
+		publishVRS1DeltaFailed(idx, view.generation, true)
+		return nil, nil, false
+	}
+	// Prevent a thundering herd of concurrent readers from allocating and
+	// scanning duplicate delta overlays for the same base snapshot.
+	mu := &vrs1DeltaBuildLocks[vrs1DeltaLockShard(idx.Identity)]
+	if !mu.TryLock() {
+		return nil, nil, false
+	}
+	defer mu.Unlock()
+	// Re-check after acquiring the build token.
+	if d := idx.delta.Load(); d != nil && d.BaseIdentity == idx.Identity {
+		if d.failed {
+			if d.permanent || d.Generation == view.generation {
+				return nil, nil, false
+			}
+		} else if d.Generation == view.generation {
+			return idx, d, true
+		}
+	}
+	d, permanentFail, ok := buildVRS1DeltaOverlay(c, idx, view.generation)
 	if !ok {
+		publishVRS1DeltaFailed(idx, view.generation, permanentFail)
 		return nil, nil, false
 	}
 	if d == nil {
 		return idx, nil, true
 	}
-	// Publish newest immutable delta; keep the higher generation if racing.
+	// Publish newest immutable delta; never overwrite a permanent failure
+	// sentinel or a higher generation if racing.
 	for {
 		cur := idx.delta.Load()
-		if cur != nil && cur.BaseIdentity == d.BaseIdentity && cur.Generation >= d.Generation {
-			if cur.Generation == d.Generation {
-				return idx, cur, true
+		if cur != nil && cur.BaseIdentity == d.BaseIdentity {
+			if cur.permanent {
+				return nil, nil, false
 			}
-			// Return the exact delta matching our observed view so callers never
-			// observe a cut newer than view.generation inconsistently.
-			return idx, d, true
+			if !cur.failed && cur.Generation >= d.Generation {
+				if cur.Generation == d.Generation {
+					return idx, cur, true
+				}
+				// Return the exact delta matching our observed view so callers never
+				// observe a cut newer than view.generation inconsistently.
+				return idx, d, true
+			}
 		}
 		if idx.delta.CompareAndSwap(cur, d) {
 			return idx, d, true
@@ -289,12 +373,12 @@ type vrs1RawDeltaEntry struct {
 	gen  uint64
 }
 
-func buildVRS1DeltaOverlay(c *Table, idx *TableVRS1Index, wantGen uint64) (*VRS1DeltaOverlay, bool) {
+func buildVRS1DeltaOverlay(c *Table, idx *TableVRS1Index, wantGen uint64) (overlay *VRS1DeltaOverlay, permanentFail bool, ok bool) {
 	if c == nil || idx == nil || idx.schema == nil || idx.PKCol < 0 || idx.baseKeyKind == vrs1KeyUnknown {
-		return nil, false
+		return nil, true, false
 	}
 	if wantGen <= idx.Identity.Generation {
-		return nil, true
+		return nil, false, true
 	}
 
 	// Hold snapshotGate.RLock to prevent destructive same-size arena reuse or
@@ -307,28 +391,28 @@ func buildVRS1DeltaOverlay(c *Table, idx *TableVRS1Index, wantGen uint64) (*VRS1
 		idx.Identity.PrimaryRoot != st.root.PrimaryRoot ||
 		idx.Identity.FileEnd != st.fileEnd {
 		c.snapshotGate.RUnlock()
-		return nil, false
+		return nil, true, false
 	}
 	view, err := c.visibleLogicalView()
 	if err != nil || view.generation < idx.Identity.Generation {
 		c.snapshotGate.RUnlock()
-		return nil, false
+		return nil, false, false
 	}
 	if view.generation == idx.Identity.Generation {
 		c.snapshotGate.RUnlock()
-		return nil, true
+		return nil, false, true
 	}
 	targetGen := view.generation
 	o := c.primaryUnifiedOverlay
 	if o == nil || !o.directoryReady.Load() {
 		c.snapshotGate.RUnlock()
-		return nil, false
+		return nil, false, false
 	}
 	// If any fold modified leaf pages since idx was built, fail closed so the
 	// caller rebuilds a fresh base VRS1 stripe.
 	if o.hasBucketFold.Load() || o.folded.Load() > idx.Identity.Generation {
 		c.snapshotGate.RUnlock()
-		return nil, false
+		return nil, true, false
 	}
 
 	records := o.records
@@ -353,18 +437,18 @@ func buildVRS1DeltaOverlay(c *Table, idx *TableVRS1Index, wantGen uint64) (*VRS1
 		}
 		if head > recLen {
 			c.snapshotGate.RUnlock()
-			return nil, false
+			return nil, false, false
 		}
 		bkt := records[head-1].bucket
 		for head != 0 {
 			if head > recLen {
 				c.snapshotGate.RUnlock()
-				return nil, false
+				return nil, false, false
 			}
 			rec := &records[head-1]
 			if rec.bucket != bkt {
 				c.snapshotGate.RUnlock()
-				return nil, false
+				return nil, false, false
 			}
 			if rec.generation <= baseGen {
 				break
@@ -373,7 +457,7 @@ func buildVRS1DeltaOverlay(c *Table, idx *TableVRS1Index, wantGen uint64) (*VRS1
 				kEnd := uint64(rec.keyOffset) + uint64(rec.keyLen)
 				if kEnd > arenaLen {
 					c.snapshotGate.RUnlock()
-					return nil, false
+					return nil, false, false
 				}
 				key := arena[rec.keyOffset:kEnd:kEnd]
 				// Bucket chains walk strictly newest-to-oldest, so keep only the
@@ -384,7 +468,7 @@ func buildVRS1DeltaOverlay(c *Table, idx *TableVRS1Index, wantGen uint64) (*VRS1
 						prev := rec.bucketPrevious
 						if prev >= head {
 							c.snapshotGate.RUnlock()
-							return nil, false
+							return nil, false, false
 						}
 						head = prev
 						continue
@@ -394,13 +478,13 @@ func buildVRS1DeltaOverlay(c *Table, idx *TableVRS1Index, wantGen uint64) (*VRS1
 						vEnd := uint64(rec.valueOff) + uint64(rec.valueLen)
 						if rec.valueLen == 0 || vEnd > arenaLen {
 							c.snapshotGate.RUnlock()
-							return nil, false
+							return nil, false, false
 						}
 						vs = valSpan{off: uint32(len(valArena)), n: rec.valueLen}
 						valArena = append(valArena, arena[rec.valueOff:vEnd:vEnd]...)
 					} else if rec.kind != primaryUnifiedOverlayDelete {
 						c.snapshotGate.RUnlock()
-						return nil, false
+						return nil, false, false
 					}
 					vSpans[existingIdx] = vs
 					rawEntries[existingIdx].kind = rec.kind
@@ -408,7 +492,7 @@ func buildVRS1DeltaOverlay(c *Table, idx *TableVRS1Index, wantGen uint64) (*VRS1
 				} else {
 					if len(rawEntries) >= VRS1MaxDeltaRows {
 						c.snapshotGate.RUnlock()
-						return nil, false
+						return nil, true, false
 					}
 					ks := keySpan{off: uint32(len(keyArena)), n: uint32(rec.keyLen)}
 					keyArena = append(keyArena, key...)
@@ -417,13 +501,13 @@ func buildVRS1DeltaOverlay(c *Table, idx *TableVRS1Index, wantGen uint64) (*VRS1
 						vEnd := uint64(rec.valueOff) + uint64(rec.valueLen)
 						if rec.valueLen == 0 || vEnd > arenaLen {
 							c.snapshotGate.RUnlock()
-							return nil, false
+							return nil, false, false
 						}
 						vs = valSpan{off: uint32(len(valArena)), n: rec.valueLen}
 						valArena = append(valArena, arena[rec.valueOff:vEnd:vEnd]...)
 					} else if rec.kind != primaryUnifiedOverlayDelete {
 						c.snapshotGate.RUnlock()
-						return nil, false
+						return nil, false, false
 					}
 					entryIdx := len(rawEntries)
 					seen[string(keyArena[ks.off:ks.off+ks.n])] = entryIdx
@@ -438,7 +522,7 @@ func buildVRS1DeltaOverlay(c *Table, idx *TableVRS1Index, wantGen uint64) (*VRS1
 			prev := rec.bucketPrevious
 			if prev >= head {
 				c.snapshotGate.RUnlock()
-				return nil, false
+				return nil, false, false
 			}
 			head = prev
 		}
@@ -446,7 +530,7 @@ func buildVRS1DeltaOverlay(c *Table, idx *TableVRS1Index, wantGen uint64) (*VRS1
 	c.snapshotGate.RUnlock()
 
 	if len(rawEntries) == 0 {
-		return nil, true
+		return nil, false, true
 	}
 
 	// Materialize copied spans now that arenas stopped growing.
@@ -457,7 +541,11 @@ func buildVRS1DeltaOverlay(c *Table, idx *TableVRS1Index, wantGen uint64) (*VRS1
 		}
 	}
 
-	return compileVRS1DeltaEntries(idx, targetGen, rawEntries)
+	d, ok := compileVRS1DeltaEntries(idx, targetGen, rawEntries)
+	if !ok {
+		return nil, false, false
+	}
+	return d, false, true
 }
 
 func compileVRS1DeltaEntries(idx *TableVRS1Index, targetGen uint64, entries []vrs1RawDeltaEntry) (*VRS1DeltaOverlay, bool) {

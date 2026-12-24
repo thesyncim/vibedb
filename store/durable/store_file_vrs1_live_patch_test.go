@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -171,4 +172,81 @@ func TestVRS1LivePatch16GoroutinesRace(t *testing.T) {
 		idx.InvalidateLivePatch()
 	}()
 	wg.Wait()
+}
+
+func TestVRS1DeltaOverlayOverflowZeroAllocsAndNoStorm(t *testing.T) {
+	dir := t.TempDir()
+	dbFile, err := OpenDatabase(dir, DatabaseOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbFile.Close()
+	tbl, err := dbFile.CreateTable("items", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema, err := CompileTypedTupleSchema([]TypedColumnSpec{
+		{Name: "id", Kind: TypedColInt64},
+		{Name: "val", Kind: TypedColInt64},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keyBuf [32]byte
+	for i := 1; i <= 16; i++ {
+		key := orderedkey.AppendInt64Ascending(keyBuf[:0], int64(i))
+		doc := fmt.Appendf(nil, `{"id":%d,"val":%d}`, i, i*10)
+		if _, err := tbl.Put(key, doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := BuildTableVRS1FromSnapshot(snap, schema, 0)
+	_ = snap.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl.AttachVRS1(idx)
+
+	// Mutate > VRS1MaxDeltaRows distinct keys so the overlay permanently exceeds VRS1MaxDeltaRows.
+	for i := 1; i <= VRS1MaxDeltaRows+64; i++ {
+		key := orderedkey.AppendInt64Ascending(keyBuf[:0], int64(i))
+		doc := fmt.Appendf(nil, `{"id":%d,"val":%d}`, i, i*20)
+		if _, err := tbl.Put(key, doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Prime negative-cache sentinel once.
+	if _, _, ok := tbl.AttachedVRS1LiveWithDelta(); ok {
+		t.Fatal("expected AttachedVRS1LiveWithDelta to decline after >VRS1MaxDeltaRows mutations")
+	}
+
+	// Subsequent calls across 16 goroutines must be race-free and strictly 0 allocs/run.
+	var wg sync.WaitGroup
+	wg.Add(16)
+	for range 16 {
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				if _, _, ok := tbl.AttachedVRS1LiveWithDelta(); ok {
+					t.Error("expected permanent decline after overflow sentinel")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	allocs := testing.AllocsPerRun(500, func() {
+		if _, _, ok := tbl.AttachedVRS1LiveWithDelta(); ok {
+			t.Fatal("expected decline")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("AttachedVRS1LiveWithDelta after overflow allocs/run = %.2f, want 0", allocs)
+	}
 }
