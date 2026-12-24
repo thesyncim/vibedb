@@ -246,7 +246,10 @@ func TestSeedBatchOverlayCrashReopenParity(t *testing.T) {
 		t.Fatalf("unique 100-row insert: %v", err)
 	}
 
-	// Fail immediately after chunk 1 (64 rows) of the next 100-row batch.
+	// Fail immediately after chunk 1 (256 rows) of a 300-row staged batch.
+	// Disable sorted ingest so applyStageLocked uses the bounded chunk path.
+	prevIngest := txStageSortedIngest
+	txStageSortedIngest = false
 	injected := errors.New("injected mid-batch failure")
 	prevHook := stagedChunkAppliedHook
 	fired := false
@@ -257,12 +260,13 @@ func TestSeedBatchOverlayCrashReopenParity(t *testing.T) {
 		}
 		return nil
 	}
-	_, execErr := sess.Exec(ctx, buildMembershipBatchInsert(200, 100, keyAt))
+	_, execErr := sess.Exec(ctx, buildMembershipBatchInsert(200, 300, keyAt))
 	stagedChunkAppliedHook = prevHook
+	txStageSortedIngest = prevIngest
 	if !fired {
 		_ = sess.Close()
 		_ = db.Close()
-		t.Fatal("expected stagedChunkAppliedHook to fire on 100-row batch")
+		t.Fatal("expected stagedChunkAppliedHook to fire on 300-row batch")
 	}
 	if !errors.Is(execErr, durable.ErrCommitOutcomeUnknown) {
 		_ = sess.Close()
@@ -272,7 +276,7 @@ func TestSeedBatchOverlayCrashReopenParity(t *testing.T) {
 	_ = sess.Close()
 	_ = db.Close()
 
-	// Reopen: recovery must roll forward the remaining 36 rows idempotently.
+	// Reopen: recovery must roll forward the remaining 44 rows idempotently.
 	db2, err := Open(dbPath)
 	if err != nil {
 		t.Fatalf("reopen after mid-batch failure: %v", err)
@@ -299,7 +303,7 @@ func TestSeedBatchOverlayCrashReopenParity(t *testing.T) {
 			t.Fatalf("%s count = (%d, %v), want %d", tbl, got, ok, want)
 		}
 	}
-	checkCount("members", 300)
+	checkCount("members", 500)
 	checkCount("items", 100)
 }
 
@@ -351,5 +355,98 @@ func TestSeedBatchOverlayAtomicityOnConstraintFailure(t *testing.T) {
 	got, ok := cur.Cell(0).Int64()
 	if !ok || got != 1 {
 		t.Fatalf("COUNT(*) after failed 100-row insert = (%d, %v), want 1", got, ok)
+	}
+}
+
+// TestSeedZeroSpill256BatchAndDocArena verifies that default non-replicated
+// SQL tables admit 256-row batches without spilling to .txstage, route 257-row
+// batches through staging cleanly, and reuse txTable's docChunk arena with
+// zero per-row allocations on warm repeated batches.
+func TestSeedZeroSpill256BatchAndDocArena(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "zero_spill_256.vdb")
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	if _, err := sess.Exec(ctx, `CREATE TABLE members (
+		tenant_id BIGINT NOT NULL,
+		entity_id TEXT NOT NULL,
+		account_id TEXT NOT NULL,
+		deleted_at BIGINT,
+		PRIMARY KEY (tenant_id, entity_id, account_id)
+	)`); err != nil {
+		t.Fatal(err)
+	}
+
+	keyAt := func(i int) (int64, string, string) {
+		return 1, fmt.Sprintf("ent-%06d", i/4), fmt.Sprintf("acct-%05d", i)
+	}
+	prevHook := stagedChunkAppliedHook
+	stagedCalled := false
+	stagedChunkAppliedHook = func() error {
+		stagedCalled = true
+		return nil
+	}
+	if _, err := sess.Exec(ctx, buildMembershipBatchInsert(0, 256, keyAt)); err != nil {
+		stagedChunkAppliedHook = prevHook
+		t.Fatalf("256-row direct batch failed: %v", err)
+	}
+	stagedChunkAppliedHook = prevHook
+	if stagedCalled {
+		t.Fatal("256-row batch unexpectedly invoked staged commit apply")
+	}
+
+	rawDB := db.connector.db
+	rawDB.mu.RLock()
+	col := rawDB.tables["members"].collection
+	rawDB.mu.RUnlock()
+	if got := col.MaxBatchDocuments(); got != 256 {
+		t.Fatalf("default MaxBatchDocuments = %d, want 256", got)
+	}
+
+	if _, err := sess.Exec(ctx, buildMembershipBatchInsert(256, 257, keyAt)); err != nil {
+		t.Fatalf("257-row staged batch failed: %v", err)
+	}
+	cur, err := sess.Query(ctx, `SELECT COUNT(*) FROM members`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cur.Close()
+	if !cur.Next() {
+		t.Fatal("expected count row")
+	}
+	if got, ok := cur.Cell(0).Int64(); !ok || got != 513 {
+		t.Fatalf("COUNT(*) = (%d, %v), want 513", got, ok)
+	}
+
+	// Verify warm docChunk reuse allocates zero times across repeated 256-row batches.
+	var state txTable
+	doc := []byte(`{"tenant_id":1,"entity_id":"ent-000001","account_id":"acct-00001","deleted_at":null}`)
+	var keys [256]string
+	for i := range keys {
+		keys[i] = fmt.Sprintf("k-%03d", i)
+	}
+	layout := transactionTableLayout{limits: durable.Options{MaxBatchBytes: 1 << 20}}
+	// Warm once to grow docChunk, keyChunk, and reusable mutation pool.
+	runOnce := func() {
+		resetTableState(&state, "members", layout, true)
+		for i := range keys {
+			entry := state.reusable.take()
+			k := state.ownMutationKey(keys[i])
+			state.writes.insert(k, entry)
+			state.setMutationDocument(entry, doc, false)
+			state.stagedBytes += len(k) + len(doc)
+		}
+	}
+	runOnce()
+	if allocs := testing.AllocsPerRun(20, runOnce); allocs != 0 {
+		t.Fatalf("warm 256-row docChunk staging allocated %.2f times/run, want 0", allocs)
 	}
 }
