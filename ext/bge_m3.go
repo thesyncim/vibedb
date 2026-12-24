@@ -1,3 +1,5 @@
+//go:build !nocolbert
+
 package ext
 
 import (
