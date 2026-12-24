@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/exchange"
+	"github.com/thesyncim/vibedb/internal/netpoll"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -336,9 +337,14 @@ func NewClientWithOptions(dial DialFunc, opts ClientOptions) *Client {
 }
 
 // tcpDial is the default connector: one TCP connection honoring the context.
+// Plain non-TLS TCP connections are wrapped with adaptive busy-polling.
 func tcpDial(ctx context.Context, address string) (net.Conn, error) {
 	var d net.Dialer
-	return d.DialContext(ctx, "tcp", address)
+	conn, err := d.DialContext(ctx, "tcp", address)
+	if err != nil {
+		return nil, err
+	}
+	return netpoll.WrapAdaptivePollConn(conn), nil
 }
 
 // Do borrows or dials an exclusive connection to address, sends req, reads one

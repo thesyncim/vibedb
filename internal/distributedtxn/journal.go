@@ -11,9 +11,13 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 var (
@@ -33,6 +37,9 @@ const (
 	compactedTargetTombstoneBytes      = 4 + 32 + 32
 	maxRetainedJournalBufBytes         = 256 << 10
 	maxRetainedJournalOps              = 256
+	journalPreallocChunkBytes          = int64(1 << 20)
+	journalGroupCommitMaxBatch         = 256
+	journalGroupCommitBurstWait        = 200 * time.Microsecond
 	// maxGroupCommitBatchBytes keeps every coalesced Write within the single-entry
 	// torn-EOF-tail recovery bound (isTornEOFTail) and avoids 32-bit int overflow.
 	maxGroupCommitBatchBytes = uint64(journalEntryHeaderBytes) + MaxTargetRecordBytes + 4
@@ -237,6 +244,43 @@ type Journal struct {
 	drainCh               chan struct{}
 	compactDone           chan struct{}
 	syncHook              func(*os.File) error
+
+	// Preallocation tracking (protected by mu; tracks j.file identity so
+	// atomic compaction swaps automatically refresh offset/preallocEnd).
+	preallocFile *os.File
+	fileOffset   int64
+	preallocEnd  int64
+
+	// Zero-goroutine wave-coalescing group-commit state and counters.
+	lastBatchSize atomic.Int32
+	pendingLen    atomic.Int32
+	closingFlag   atomic.Bool
+	gcBatches     atomic.Uint64
+	gcOps         atomic.Uint64
+	gcSyncs       atomic.Uint64
+	gcMaxBatch    atomic.Uint64
+}
+
+// JournalGroupCommitStats summarizes coalesced fsync group-commit activity.
+type JournalGroupCommitStats struct {
+	Batches  uint64
+	Ops      uint64
+	Syncs    uint64
+	MaxBatch uint64
+}
+
+// GroupCommitStats returns a snapshot of the journal's leader-follower group
+// commit counters.
+func (j *Journal) GroupCommitStats() JournalGroupCommitStats {
+	if j == nil {
+		return JournalGroupCommitStats{}
+	}
+	return JournalGroupCommitStats{
+		Batches:  j.gcBatches.Load(),
+		Ops:      j.gcOps.Load(),
+		Syncs:    j.gcSyncs.Load(),
+		MaxBatch: j.gcMaxBatch.Load(),
+	}
 }
 
 // JournalUsage is an exact byte-accounting snapshot. ControlReserveBytes is
@@ -379,6 +423,7 @@ func OpenJournal(path string) (*Journal, error) {
 		return nil, err
 	}
 	if created {
+		_ = storeio.PreallocateFile(file, journalPreallocChunkBytes)
 		dir, openErr := os.Open(filepath.Dir(path))
 		if openErr != nil {
 			_ = file.Close()
@@ -391,19 +436,33 @@ func OpenJournal(path string) (*Journal, error) {
 			return nil, err
 		}
 	}
+	var initPrealloc int64
+	if created {
+		initPrealloc = journalPreallocChunkBytes
+	} else if st, serr := file.Stat(); serr == nil {
+		initPrealloc = st.Size()
+	}
 	j := &Journal{
 		file: file, coordinators: make(map[ID]*journalRecord),
 		targets: make(map[ID]*journalRecord), manifests: make(map[ID]*journalManifest),
 		decisions:           make(map[uint64]*journalDecisionRecord),
 		unresolvedDecisions: make(map[uint64]struct{}),
 		barrierChanged:      make(chan struct{}), path: path,
-		inFlightIDs: make(map[ID]chan struct{}),
-		pendingBuf:  make([]byte, 0, 4096),
-		flushBuf:    make([]byte, 0, 4096),
+		inFlightIDs:  make(map[ID]chan struct{}),
+		pendingBuf:   make([]byte, 0, 4096),
+		flushBuf:     make([]byte, 0, 4096),
+		preallocFile: file,
+		preallocEnd:  initPrealloc,
 	}
 	if err := j.recover(); err != nil {
 		_ = file.Close()
 		return nil, err
+	}
+	if st, serr := file.Stat(); serr == nil {
+		j.fileOffset = st.Size()
+		if j.fileOffset > j.preallocEnd {
+			j.preallocEnd = j.fileOffset
+		}
 	}
 	// A compaction temporary is never authoritative: before rename the current
 	// journal is authoritative, and after rename the temporary name is absent.
@@ -1089,6 +1148,7 @@ func (j *Journal) writeEntryLocked(kind journalEntryKind, state byte, revision u
 		return ErrTooLarge
 	}
 	j.directBuf = appendJournalEntry(j.directBuf[:0], kind, state, revision, id, payload)
+	j.ensurePreallocLocked(j.file, len(j.directBuf))
 	err := writeAndSyncJournalBuf(j.file, j.directBuf, j.syncHook)
 	if cap(j.directBuf) > maxRetainedJournalBufBytes {
 		j.directBuf = nil
@@ -1097,6 +1157,7 @@ func (j *Journal) writeEntryLocked(kind journalEntryKind, state byte, revision u
 		j.sticky = errors.Join(ErrOutcomeUnknown, err)
 		return j.sticky
 	}
+	j.fileOffset += int64(len(j.directBuf))
 	j.retainedBytes += entryBytes
 	return nil
 }
@@ -1244,6 +1305,7 @@ func (j *Journal) commitOpAndUnlock(
 
 	j.pendingBuf = appendJournalEntry(j.pendingBuf, op.kind, state, revision, op.id, payload)
 	j.pendingOps = append(j.pendingOps, op)
+	j.pendingLen.Store(int32(len(j.pendingOps)))
 
 	j.inFlightOps++
 	j.pendingRetainedBytes += entryBytes
@@ -1277,11 +1339,66 @@ func (j *Journal) commitOpAndUnlock(
 	return batch.err
 }
 
+func (j *Journal) ensurePreallocLocked(file *os.File, writeBytes int) {
+	if file == nil || writeBytes <= 0 {
+		return
+	}
+	if j.preallocFile != file {
+		j.preallocFile = file
+		if st, err := file.Stat(); err == nil {
+			j.fileOffset = st.Size()
+			j.preallocEnd = st.Size()
+		} else {
+			return
+		}
+	}
+	need := j.fileOffset + int64(writeBytes)
+	if need <= j.preallocEnd {
+		return
+	}
+	target := ((need + journalPreallocChunkBytes - 1) / journalPreallocChunkBytes) * journalPreallocChunkBytes
+	if err := storeio.PreallocateFile(file, target); err == nil {
+		j.preallocEnd = target
+	}
+}
+
+func (j *Journal) waitGroupCommitBurst(targetFollowers int) {
+	if targetFollowers <= 0 || j.closingFlag.Load() || int(j.pendingLen.Load()) >= targetFollowers {
+		return
+	}
+	deadline := time.Now().Add(journalGroupCommitBurstWait)
+	for spin := 0; ; spin++ {
+		if j.closingFlag.Load() || int(j.pendingLen.Load()) >= targetFollowers || !time.Now().Before(deadline) {
+			return
+		}
+		if spin < 32 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(20 * time.Microsecond)
+		}
+	}
+}
+
 func (j *Journal) flushPendingAsLeaderLocked() error {
+	// After a multi-writer wave, wait briefly (no background goroutine) so
+	// staggered siblings join this single F_FULLFSYNC batch. Adds zero delay
+	// on single-writer workloads where lastBatchSize < 2.
+	if prev := int(j.lastBatchSize.Load()); prev >= 2 && !j.closing && !j.closed && j.sticky == nil {
+		target := prev
+		if target > journalGroupCommitMaxBatch {
+			target = journalGroupCommitMaxBatch
+		}
+		j.mu.Unlock()
+		j.waitGroupCommitBurst(target)
+		j.mu.Lock()
+	}
+
 	batch := j.pendingBatch
 	j.pendingBatch = nil
 	j.flushBuf, j.pendingBuf = j.pendingBuf, j.flushBuf[:0]
 	j.flushOps, j.pendingOps = j.pendingOps, j.flushOps[:0]
+	j.pendingLen.Store(0)
+	batchLen := len(j.flushOps)
 
 	var err error
 	if j.sticky != nil {
@@ -1290,6 +1407,7 @@ func (j *Journal) flushPendingAsLeaderLocked() error {
 		file := j.file
 		syncHook := j.syncHook
 		buf := j.flushBuf
+		j.ensurePreallocLocked(file, len(buf))
 		j.mu.Unlock()
 
 		err = writeAndSyncJournalBuf(file, buf, syncHook)
@@ -1298,6 +1416,25 @@ func (j *Journal) flushPendingAsLeaderLocked() error {
 		if err != nil {
 			j.sticky = errors.Join(ErrOutcomeUnknown, err)
 			err = j.sticky
+		} else {
+			j.fileOffset += int64(len(buf))
+			j.gcSyncs.Add(1)
+		}
+	}
+
+	if batchLen > 0 {
+		j.gcBatches.Add(1)
+		j.gcOps.Add(uint64(batchLen))
+		for {
+			cur := j.gcMaxBatch.Load()
+			if uint64(batchLen) <= cur || j.gcMaxBatch.CompareAndSwap(cur, uint64(batchLen)) {
+				break
+			}
+		}
+		if batchLen >= 2 {
+			j.lastBatchSize.Store(int32(batchLen))
+		} else {
+			j.lastBatchSize.Store(0)
 		}
 	}
 
@@ -2119,6 +2256,7 @@ func (j *Journal) Close() error {
 		return nil
 	}
 	j.closing = true
+	j.closingFlag.Store(true)
 	j.drainInFlightLocked()
 	if j.closed {
 		return nil

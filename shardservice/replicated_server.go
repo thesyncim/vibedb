@@ -15,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/frontenddrain"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/netpoll"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -691,6 +692,8 @@ func (server *ReplicatedServer) serveReplicatedConn(
 		server.requestTimeout <= 0 || server.frames.limit <= 0 {
 		return ErrReplicatedWire
 	}
+	// Wrap only plain TCP/Unix connections; TLS and net.Pipe pass through unchanged.
+	conn = netpoll.WrapAdaptivePollConn(conn)
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	// One encoder, one reusable read buffer, and one buffered reader serve the

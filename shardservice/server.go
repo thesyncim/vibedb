@@ -13,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/exchange"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/netpoll"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/query"
@@ -367,6 +368,7 @@ func (s *Server) Serve(l net.Listener) error {
 			_ = conn.Close()
 			continue
 		}
+		conn = netpoll.WrapAdaptivePollConn(conn)
 		go s.serveAdmitted(conn)
 	}
 }
@@ -388,6 +390,7 @@ func (s *Server) ServeConn(conn net.Conn) {
 		_ = conn.Close()
 		return
 	}
+	conn = netpoll.WrapAdaptivePollConn(conn)
 	s.serveAdmitted(conn)
 }
 
