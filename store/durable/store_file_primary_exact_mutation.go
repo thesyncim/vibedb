@@ -304,7 +304,8 @@ func (c *Table) derivePublishedContribution(
 		quadrant := slot >> 6
 		bit := uint64(1) << uint(slot&63)
 		bucketLive[quadrant] |= bit
-		if plan != nil {
+		vrtSchema := c.TypedTupleSchema()
+		if plan != nil && !(vrtSchema != nil && IsTypedTuple(raw)) {
 			mask, extractErr := plan.ExtractFieldsInto(raw, &ts.extractSc)
 			if extractErr == nil {
 				ts.resetForPlan(plan, mask)
@@ -329,9 +330,20 @@ func (c *Table) derivePublishedContribution(
 			}
 		}
 		for indexID, exact := range indexes {
-			key, present, termErr := appendPrimaryExactDocumentTerm(
-				canonical[:0], components[:], exact, raw,
+			var (
+				key     []byte
+				present bool
+				termErr error
 			)
+			if vrtSchema != nil && IsTypedTuple(raw) {
+				key, present, termErr = appendVRT1ExactTerm(
+					canonical[:0], components[:], exact, vrtSchema, raw,
+				)
+			} else {
+				key, present, termErr = appendPrimaryExactDocumentTerm(
+					canonical[:0], components[:], exact, raw,
+				)
+			}
 			if termErr != nil {
 				return termErr
 			}
@@ -1188,29 +1200,33 @@ func (c *Table) preparePrimaryExactDeltaRaw(
 	// unavailable (>64 unique leaf paths / unsupported spec) or if JSON input
 	// is malformed or exceeds MaxExactTrieDepth.
 	handled := false
-	if plan := c.cachedExactIndexPlan(); plan != nil {
-		sc := c.exactTermScratch()
-		emitOK := true
-		_, planErr := plan.PlanMutationInto(
-			oldRaw, src, found, deleting, sc,
-			func(indexID int, term []byte, add bool) error {
-				stepOK, stepErr := emitTerm(indexID, term, add)
-				if stepErr != nil {
-					return stepErr
-				}
-				if !stepOK {
-					emitOK = false
-					return errExactPlanEmitStop
-				}
-				return nil
-			},
-		)
-		if planErr == nil {
-			handled = true
-		} else if errors.Is(planErr, errExactPlanEmitStop) && !emitOK {
-			return false, nil
-		} else if !errors.Is(planErr, ErrExactPlanMalformedJSON) {
-			return false, planErr
+	vrtSchema := c.TypedTupleSchema()
+	isVRT := vrtSchema != nil && ((found && IsTypedTuple(oldRaw)) || (!deleting && IsTypedTuple(src)))
+	if !isVRT {
+		if plan := c.cachedExactIndexPlan(); plan != nil {
+			sc := c.exactTermScratch()
+			emitOK := true
+			_, planErr := plan.PlanMutationInto(
+				oldRaw, src, found, deleting, sc,
+				func(indexID int, term []byte, add bool) error {
+					stepOK, stepErr := emitTerm(indexID, term, add)
+					if stepErr != nil {
+						return stepErr
+					}
+					if !stepOK {
+						emitOK = false
+						return errExactPlanEmitStop
+					}
+					return nil
+				},
+			)
+			if planErr == nil {
+				handled = true
+			} else if errors.Is(planErr, errExactPlanEmitStop) && !emitOK {
+				return false, nil
+			} else if !errors.Is(planErr, ErrExactPlanMalformedJSON) {
+				return false, planErr
+			}
 		}
 	}
 
@@ -1219,17 +1235,29 @@ func (c *Table) preparePrimaryExactDeltaRaw(
 			var oldTerm, newTerm []byte
 			oldPresent, newPresent := false, false
 			if found {
-				oldTerm, oldPresent, err = appendPrimaryExactDocumentTerm(
-					oldCanonical[:0], oldComponents[:], exact, oldRaw,
-				)
+				if vrtSchema != nil && IsTypedTuple(oldRaw) {
+					oldTerm, oldPresent, err = appendVRT1ExactTerm(
+						oldCanonical[:0], oldComponents[:], exact, vrtSchema, oldRaw,
+					)
+				} else {
+					oldTerm, oldPresent, err = appendPrimaryExactDocumentTerm(
+						oldCanonical[:0], oldComponents[:], exact, oldRaw,
+					)
+				}
 				if err != nil {
 					return false, err
 				}
 			}
 			if !deleting {
-				newTerm, newPresent, err = appendPrimaryExactDocumentTerm(
-					newCanonical[:0], newComponents[:], exact, src,
-				)
+				if vrtSchema != nil && IsTypedTuple(src) {
+					newTerm, newPresent, err = appendVRT1ExactTerm(
+						newCanonical[:0], newComponents[:], exact, vrtSchema, src,
+					)
+				} else {
+					newTerm, newPresent, err = appendPrimaryExactDocumentTerm(
+						newCanonical[:0], newComponents[:], exact, src,
+					)
+				}
 				if err != nil {
 					return false, err
 				}

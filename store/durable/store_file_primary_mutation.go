@@ -705,6 +705,11 @@ func (c *Table) ensureSyncJournalMutationRoomLocked(
 // them. It runs under the writer lock, so the reused IndexEntry arena is
 // writer-private.
 func (c *Table) validatePrimarySchema(src []byte) error {
+	if c != nil && IsTypedTuple(src) {
+		if vrtSchema := c.TypedTupleSchema(); vrtSchema != nil {
+			return ValidateTypedTuple(vrtSchema, src)
+		}
+	}
 	schema := c.options.Table.Schema
 	if schema == nil {
 		return nil

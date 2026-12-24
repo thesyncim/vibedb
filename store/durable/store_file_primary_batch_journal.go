@@ -50,7 +50,7 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 	single := c.batchOverlayPlanned && len(c.batchPrimaryLeaves) == 1 &&
 		c.canAbsorbOverlayIntoBatchCOW(c.batchPrimaryLeaves[0].resident.Bucket)
 	if c.packedLogicalCutPending() {
-		if !conditional && single && c.useSyncPointCut() && c.canSplitIndexedOverlay() {
+		if !conditional && single && c.useSyncPointCut() {
 			if err := c.expandSyncCutLocked(); err != nil {
 				return stagedPrimaryBatch{}, err
 			}

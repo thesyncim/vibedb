@@ -232,11 +232,9 @@ func (c *Table) updateJSONIntFieldDirectLocked(
 		return false, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
 
-	if cap(c.primaryUnifiedCanonical) < len(oldRaw)+24 {
-		c.primaryUnifiedCanonical = make([]byte, 0, len(oldRaw)+24)
-	}
-	newDoc, newVal, unchanged, spliced := spliceCanonicalJSONIntField(
-		c.primaryUnifiedCanonical[:0], oldRaw, fieldKey, op, operand,
+	vrtSchema := c.TypedTupleSchema()
+	newDoc, newVal, unchanged, spliced := c.mutateIntFieldRow(
+		c.primaryUnifiedCanonical[:0], oldRaw, fieldKey, op, operand, vrtSchema,
 	)
 	if !spliced {
 		return false, false, nil
@@ -643,6 +641,7 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 	fc.initScratch()
 	defer fc.resetScratch()
 
+	vrtSchema := c.TypedTupleSchema()
 	total := len(group)
 	if ops != nil {
 		total = len(ops)
@@ -690,11 +689,44 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 			// record and one journal redo entry.
 			st := &fc.staged[idx]
 			oldRaw := fc.arena[st.docOff : st.docOff+st.docLen]
-			if cap(fc.spliceScratch) < len(oldRaw)+24 {
-				fc.spliceScratch = make([]byte, 0, len(oldRaw)+24)
+			if vrtSchema != nil && IsTypedTuple(oldRaw) {
+				// Fast 1-instruction fixed-offset in-place patch directly in fc.arena:
+				// zero copy, zero length change, zero allocation.
+				colIdx := vrtSchema.ColumnIndexBytes(fieldNameFromKeyToken(reqFieldKey))
+				if colIdx < 0 {
+					continue
+				}
+				oldVal, isNull, rok := ReadTypedTupleInt64(oldRaw, vrtSchema, colIdx)
+				if !rok || isNull {
+					continue
+				}
+				newVal, ok := applyFieldDeltaInt64(oldVal, reqOp, reqOperand)
+				if !ok {
+					continue
+				}
+				if newVal == oldVal {
+					mark(true, true, nil)
+					continue
+				}
+				didPatch, patchErr := PatchTypedTupleInt64InPlace(oldRaw, vrtSchema, colIdx, newVal)
+				if patchErr != nil || !didPatch {
+					continue
+				}
+				if st.deltaOK && bytes.Equal(st.fieldKey, reqFieldKey) {
+					st.finalVal = newVal
+				} else {
+					st.deltaOK = false
+				}
+				if ops != nil {
+					st.batchIdxs = append(st.batchIdxs, ri)
+				} else {
+					st.requests = append(st.requests, req)
+				}
+				mark(true, true, nil)
+				continue
 			}
-			newDoc, newVal, unchanged, spliced := spliceCanonicalJSONIntField(
-				fc.spliceScratch[:0], oldRaw, reqFieldKey, reqOp, reqOperand,
+			newDoc, newVal, unchanged, spliced := c.mutateIntFieldRow(
+				fc.spliceScratch[:0], oldRaw, reqFieldKey, reqOp, reqOperand, vrtSchema,
 			)
 			if !spliced {
 				continue
@@ -809,11 +841,8 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 		encodedBase := stripe.EncodedPayloadBytes()
 		lease.Release()
 
-		if cap(fc.spliceScratch) < len(oldRaw)+24 {
-			fc.spliceScratch = make([]byte, 0, len(oldRaw)+24)
-		}
-		newDoc, newVal, unchanged, spliced := spliceCanonicalJSONIntField(
-			fc.spliceScratch[:0], oldRaw, reqFieldKey, reqOp, reqOperand,
+		newDoc, newVal, unchanged, spliced := c.mutateIntFieldRow(
+			fc.spliceScratch[:0], oldRaw, reqFieldKey, reqOp, reqOperand, vrtSchema,
 		)
 		if !spliced {
 			continue
@@ -1051,6 +1080,71 @@ func (c *Table) finishFieldDeltaLeader(
 	if nextLeader != nil {
 		nextLeader.signal()
 	}
+}
+
+func fieldNameFromKeyToken(fieldKey []byte) []byte {
+	if len(fieldKey) >= 4 && fieldKey[0] == '"' && fieldKey[len(fieldKey)-1] == ':' && fieldKey[len(fieldKey)-2] == '"' {
+		return fieldKey[1 : len(fieldKey)-2]
+	}
+	return nil
+}
+
+func applyFieldDeltaInt64(oldVal int64, op FieldDeltaOp, operand int64) (int64, bool) {
+	switch op {
+	case FieldDeltaAddInt64:
+		if (operand > 0 && oldVal > math.MaxInt64-operand) ||
+			(operand < 0 && oldVal < math.MinInt64-operand) {
+			return 0, false
+		}
+		return oldVal + operand, true
+	case FieldDeltaSetInt64:
+		return operand, true
+	default:
+		return 0, false
+	}
+}
+
+// mutateIntFieldRow applies op to fieldKey on either a pure native VRT1 binary
+// tuple (via 1-instruction fixed-offset PatchTypedTupleInt64InPlace, zero length
+// change) or a canonical JSON object (via spliceCanonicalJSONIntField).
+func (c *Table) mutateIntFieldRow(
+	dst, oldRaw, fieldKey []byte,
+	op FieldDeltaOp,
+	operand int64,
+	schema *TypedTupleSchema,
+) (out []byte, newVal int64, unchanged bool, ok bool) {
+	if schema != nil && IsTypedTuple(oldRaw) {
+		colIdx := schema.ColumnIndexBytes(fieldNameFromKeyToken(fieldKey))
+		if colIdx < 0 {
+			return dst, 0, false, false
+		}
+		oldVal, isNull, rok := ReadTypedTupleInt64(oldRaw, schema, colIdx)
+		if !rok || isNull {
+			return dst, 0, false, false
+		}
+		newVal, ok = applyFieldDeltaInt64(oldVal, op, operand)
+		if !ok {
+			return dst, 0, false, false
+		}
+		if newVal == oldVal {
+			return dst, newVal, true, true
+		}
+		if cap(dst) < len(oldRaw) {
+			dst = make([]byte, len(oldRaw))
+		} else {
+			dst = dst[:len(oldRaw)]
+		}
+		copy(dst, oldRaw)
+		didPatch, patchErr := PatchTypedTupleInt64InPlace(dst, schema, colIdx, newVal)
+		if patchErr != nil || !didPatch {
+			return dst, 0, false, false
+		}
+		return dst, newVal, false, true
+	}
+	if cap(dst) < len(oldRaw)+24 {
+		dst = make([]byte, 0, len(oldRaw)+24)
+	}
+	return spliceCanonicalJSONIntField(dst[:0], oldRaw, fieldKey, op, operand)
 }
 
 func parseCanonicalJSONIntFieldValue(doc, fieldKey []byte) (int64, bool) {
