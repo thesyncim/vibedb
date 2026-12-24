@@ -258,11 +258,7 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 	if err := c.flushPendingForStructural(); err != nil {
 		return IngestStats{}, err
 	}
-	ws := c.ingest
-	if ws == nil {
-		ws = &ingestWorkspace{}
-		c.ingest = ws
-	}
+	ws := getIngestWorkspace()
 	ws.reset(src)
 	if primarySlotGeometryMaintained(c.state.Load().root) {
 		ws.rows = storeio.CommonPrimaryLeafWideSlots
@@ -273,7 +269,7 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 		}
 	}
 	defer func() {
-		ws.src = nil
+		putIngestWorkspace(ws)
 		if c.primaryUnifiedBuilder != nil {
 			c.primaryUnifiedBuilder.SetBulkFSSTHints(false)
 			c.primaryUnifiedBuilder.SetBulkCanonical(false)
@@ -372,6 +368,63 @@ func (c *Table) ingestRestore(ws *ingestWorkspace) error {
 	return c.ingestAdvance(ws, false)
 }
 
+var ingestWorkspacePool sync.Pool
+
+const (
+	ingestPoolMaxArenaBytes = 2 << 20
+	ingestPoolMaxSpans      = 8192
+)
+
+func getIngestWorkspace() *ingestWorkspace {
+	if p, ok := ingestWorkspacePool.Get().(*ingestWorkspace); ok {
+		return p
+	}
+	return &ingestWorkspace{}
+}
+
+func putIngestWorkspace(ws *ingestWorkspace) {
+	if ws == nil {
+		return
+	}
+	if cap(ws.arena) > ingestPoolMaxArenaBytes ||
+		cap(ws.savedArena) > ingestPoolMaxArenaBytes ||
+		cap(ws.spans) > ingestPoolMaxSpans ||
+		cap(ws.savedSpans) > ingestPoolMaxSpans {
+		// Drop oversized workspaces so GC reclaims peak ingest buffers when idle.
+		return
+	}
+	ws.src = nil
+	ws.state = nil
+	ws.tx = nil
+	ws.payload = nil
+	ws.nextFence = nil
+	ws.siblingFlr = nil
+	ws.headKey = nil
+	ws.headValue = nil
+	ws.bulkSegLens = nil
+	ws.bulkHeadLens = nil
+	clear(ws.records)
+	ws.records = ws.records[:0]
+	clear(ws.final)
+	ws.final = ws.final[:0]
+	clear(ws.sibling)
+	ws.sibling = ws.sibling[:0]
+	clear(ws.retired)
+	ws.retired = ws.retired[:0]
+	clear(ws.overflow)
+	ws.overflow = ws.overflow[:0]
+	clear(ws.typedWin)
+	ws.typedWin = ws.typedWin[:0]
+	ws.spans = ws.spans[:0]
+	ws.savedSpans = ws.savedSpans[:0]
+	ws.arena = ws.arena[:0]
+	ws.savedArena = ws.savedArena[:0]
+	ws.fences = ws.fences[:0]
+	ws.bulkHoleLens = ws.bulkHoleLens[:0]
+	ws.savedBulkHoleLens = ws.savedBulkHoleLens[:0]
+	ingestWorkspacePool.Put(ws)
+}
+
 func (ws *ingestWorkspace) reset(src IngestSource) {
 	ws.src, ws.stats = src, IngestStats{}
 	if cs, ok := src.(interface{ PrevalidatedCanonical() bool }); ok {
@@ -438,11 +491,7 @@ func (c *Table) ingestTyped(src *CopyTypedIngestSource) (stats IngestStats, err 
 	if !c.IsEmpty() {
 		return IngestStats{}, ErrIngestUnsupported
 	}
-	ws := c.ingest
-	if ws == nil {
-		ws = &ingestWorkspace{}
-		c.ingest = ws
-	}
+	ws := getIngestWorkspace()
 	ws.stats = IngestStats{}
 	ws.hint = 0
 	ws.limit = ingestTabletLeafLimit
@@ -461,7 +510,10 @@ func (c *Table) ingestTyped(src *CopyTypedIngestSource) (stats IngestStats, err 
 	defer releaseIngestPageBuf(pageBuf)
 
 	winCols := ws.typedWin[:0]
-	defer func() { ws.typedWin = winCols[:0] }()
+	defer func() {
+		ws.typedWin = winCols[:0]
+		putIngestWorkspace(ws)
+	}()
 	var firstKeyBuf, lastKeyBuf, savedPrevMax []byte
 
 	c.ingestDeferFlush = c.redoOwned

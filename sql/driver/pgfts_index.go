@@ -1098,6 +1098,9 @@ func (e *pgftsIndexEntry) ensureBP128(t *table) {
 	e.mu.Lock()
 	if e.bp128 == nil || e.bp128Stale {
 		_ = e.rebuildBP128Locked(t)
+		if e.idx != nil && e.idx.Docs() >= 256 {
+			e.idx.Seal()
+		}
 	}
 	e.mu.Unlock()
 }

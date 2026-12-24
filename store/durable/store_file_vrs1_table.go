@@ -13,7 +13,6 @@ import (
 	"sort"
 	"strconv"
 	"sync"
-	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -253,9 +252,9 @@ func (idx *TableVRS1Index) ProjectTextColumnInto(dstBytes []byte, dstSpans [][]b
 }
 
 const (
-	vrs1PoolMaxRows      = 65536
-	vrs1PoolMaxTextArena = 4 << 20
-	vrs1PoolMaxTextSpans = 262144
+	vrs1PoolMaxRows      = 4096
+	vrs1PoolMaxTextArena = 128 << 10
+	vrs1PoolMaxTextSpans = 8192
 )
 
 type vrs1TextSpan struct {
@@ -282,7 +281,6 @@ type vrs1BuildScratch struct {
 }
 
 var (
-	vrs1BuildScratchHot  atomic.Pointer[vrs1BuildScratch]
 	vrs1BuildScratchPool sync.Pool
 	vrs1PKNullBufPool    sync.Pool
 )
@@ -308,9 +306,6 @@ func putVRS1PKNullBuf(p *vrs1ByteBuf) {
 }
 
 func getVRS1BuildScratch() *vrs1BuildScratch {
-	if p := vrs1BuildScratchHot.Swap(nil); p != nil {
-		return p
-	}
 	if p, ok := vrs1BuildScratchPool.Get().(*vrs1BuildScratch); ok {
 		return p
 	}
@@ -321,65 +316,52 @@ func putVRS1BuildScratch(sc *vrs1BuildScratch) {
 	if sc == nil {
 		return
 	}
+	if cap(sc.textArena) > vrs1PoolMaxTextArena ||
+		cap(sc.textSpans) > vrs1PoolMaxTextSpans ||
+		cap(sc.unescBuf) > vrs1PoolMaxTextArena {
+		// Drop oversized build scratch (including embedded stripeScratch) so
+		// GC reclaims peak build buffers immediately after a large snapshot build.
+		return
+	}
 	for i := range sc.texts {
-		clear(sc.texts[i])
 		if cap(sc.texts[i]) > vrs1PoolMaxRows {
-			sc.texts[i] = nil
-		} else {
-			sc.texts[i] = sc.texts[i][:0]
+			return
 		}
+		clear(sc.texts[i])
+		sc.texts[i] = sc.texts[i][:0]
 	}
 	for i := range sc.ints {
 		if cap(sc.ints[i]) > vrs1PoolMaxRows {
-			sc.ints[i] = nil
-		} else {
-			sc.ints[i] = sc.ints[i][:0]
+			return
 		}
+		sc.ints[i] = sc.ints[i][:0]
 	}
 	for i := range sc.floats {
 		if cap(sc.floats[i]) > vrs1PoolMaxRows {
-			sc.floats[i] = nil
-		} else {
-			sc.floats[i] = sc.floats[i][:0]
+			return
 		}
+		sc.floats[i] = sc.floats[i][:0]
 	}
 	for i := range sc.bools {
 		if cap(sc.bools[i]) > vrs1PoolMaxRows {
-			sc.bools[i] = nil
-		} else {
-			sc.bools[i] = sc.bools[i][:0]
+			return
 		}
+		sc.bools[i] = sc.bools[i][:0]
 	}
 	for i := range sc.nullBits {
 		if cap(sc.nullBits[i]) > (vrs1PoolMaxRows+7)/8 {
-			sc.nullBits[i] = nil
-		} else {
-			sc.nullBits[i] = sc.nullBits[i][:0]
+			return
 		}
+		sc.nullBits[i] = sc.nullBits[i][:0]
 	}
 	clear(sc.hasNull)
 	sc.hasNull = sc.hasNull[:0]
 	clear(sc.inputs)
 	sc.inputs = sc.inputs[:0]
-	if cap(sc.textArena) > vrs1PoolMaxTextArena {
-		sc.textArena = nil
-	} else {
-		sc.textArena = sc.textArena[:0]
-	}
-	if cap(sc.textSpans) > vrs1PoolMaxTextSpans {
-		sc.textSpans = nil
-	} else {
-		sc.textSpans = sc.textSpans[:0]
-	}
-	if cap(sc.unescBuf) > vrs1PoolMaxTextArena {
-		sc.unescBuf = nil
-	} else {
-		sc.unescBuf = sc.unescBuf[:0]
-	}
+	sc.textArena = sc.textArena[:0]
+	sc.textSpans = sc.textSpans[:0]
+	sc.unescBuf = sc.unescBuf[:0]
 	sc.colIdx = sc.colIdx[:0]
-	if vrs1BuildScratchHot.CompareAndSwap(nil, sc) {
-		return
-	}
 	vrs1BuildScratchPool.Put(sc)
 }
 
@@ -575,11 +557,11 @@ func BuildTableVRS1FromSnapshot(
 		}
 	}
 	if textCols > 0 && estRows > 0 {
-		estArena := min(estRows*16*textCols, vrs1PoolMaxTextArena)
+		estArena := min(estRows*32*textCols, 1<<20)
 		if cap(sc.textArena) < estArena {
 			sc.textArena = make([]byte, 0, estArena)
 		}
-		estSpans := min(estRows*textCols, vrs1PoolMaxTextSpans)
+		estSpans := min(estRows*textCols, 65536)
 		if cap(sc.textSpans) < estSpans {
 			sc.textSpans = make([]vrs1TextSpan, 0, estSpans)
 		}
