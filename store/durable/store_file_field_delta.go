@@ -65,16 +65,78 @@ func (c *Table) UpdateJSONIntFieldDirectBatch(ops []FieldDeltaBatchOp) error {
 		}
 		return nil
 	}
-	c.writer.Lock()
-	defer c.writer.Unlock()
-	fc := getOrCreateFieldDeltaCombiner(c)
-	c.applyFieldDeltaBatchOpsLocked(fc, ops)
-	for i := range ops {
-		if ops[i].Err != nil {
-			return ops[i].Err
+	if len(ops) > groupCommitMaxBatch {
+		c.writer.Lock()
+		defer c.writer.Unlock()
+		fc := getOrCreateFieldDeltaCombiner(c)
+		c.applyFieldDeltaBatchOpsLocked(fc, ops)
+		for i := range ops {
+			if ops[i].Err != nil {
+				return ops[i].Err
+			}
 		}
+		return nil
 	}
-	return nil
+	eligible := 0
+	lastEligible := -1
+	needsDirect := false
+	for i := range ops {
+		op := &ops[i]
+		op.Handled = false
+		op.Updated = false
+		op.Err = nil
+		if len(op.Key) == 0 || len(op.FieldKey) < 3 ||
+			op.FieldKey[0] != '"' || op.FieldKey[len(op.FieldKey)-1] != ':' ||
+			len(op.Key) > c.options.MaxKeyBytes || len(op.Key) > storeio.CommonPrimaryLeafMaxKeyBytes {
+			continue
+		}
+		if len(op.Key) > fieldDeltaInlineKeyCap || len(op.FieldKey) > fieldDeltaInlineFieldKeyCap {
+			needsDirect = true
+			break
+		}
+		eligible++
+		lastEligible = i
+	}
+	if needsDirect {
+		c.writer.Lock()
+		defer c.writer.Unlock()
+		fc := getOrCreateFieldDeltaCombiner(c)
+		c.applyFieldDeltaBatchOpsLocked(fc, ops)
+		for i := range ops {
+			if ops[i].Err != nil {
+				return ops[i].Err
+			}
+		}
+		return nil
+	}
+	if eligible == 0 {
+		return nil
+	}
+	if eligible == 1 {
+		op := &ops[lastEligible]
+		op.Handled, op.Updated, op.Err = c.UpdateJSONIntFieldDirect(
+			op.Key, op.FieldKey, op.Op, op.Operand,
+		)
+		return op.Err
+	}
+	// Fast uncontended 1-client path: skip sync.Pool and channel round-trip.
+	fc := getOrCreateFieldDeltaCombiner(c)
+	if st := fc.leaderState.Load(); st == 0 && fc.queueLen.Load() == 0 {
+		if c.writer.TryLock() {
+			c.applyFieldDeltaBatchOpsLocked(fc, ops)
+			c.writer.Unlock()
+			for i := range ops {
+				if ops[i].Err != nil {
+					return ops[i].Err
+				}
+			}
+			return nil
+		}
+	} else if st > 0 && time.Now().UnixNano() >= st {
+		fc.leaderState.CompareAndSwap(st, 0)
+		fc.lastBatchSize.Store(0)
+	}
+	return c.submitFieldDeltaBatchGroup(ops, eligible)
 }
 
 const (
@@ -304,7 +366,76 @@ func (c *Table) updateJSONIntFieldDirectLocked(
 	c.publishOverlayState(nextState, cut, generation)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
+	c.applyFieldDeltaLivePatch(key, fieldKey, newVal)
 	return true, true, nil
+}
+
+func (c *Table) applyFieldDeltaLivePatch(key, fieldKey []byte, newVal int64) {
+	idx := c.attachedVRS1.Load()
+	if idx == nil {
+		return
+	}
+	if !idx.MatchesBaseState(c) {
+		idx.InvalidateLivePatch()
+		return
+	}
+	pk, ok := decodeVRS1BaseKey(idx.baseKeyKind, key)
+	if !ok {
+		idx.InvalidateLivePatch()
+		return
+	}
+	colIdx := idx.schema.ColumnIndexBytes(fieldNameFromKeyToken(fieldKey))
+	if colIdx < 0 || !idx.ApplyLiveInt64PatchAt(colIdx, pk, newVal) {
+		idx.MarkRowMutated(pk)
+	}
+	if lp := idx.LivePatch(); lp != nil {
+		lp.RecordTrackedGeneration(c)
+	}
+}
+
+func (c *Table) applyFieldDeltaBatchLivePatch(staged []fieldDeltaStaged) {
+	idx := c.attachedVRS1.Load()
+	if idx == nil {
+		return
+	}
+	if !idx.MatchesBaseState(c) {
+		idx.InvalidateLivePatch()
+		return
+	}
+	for i := range staged {
+		st := &staged[i]
+		pk, ok := decodeVRS1BaseKey(idx.baseKeyKind, st.key)
+		if !ok {
+			idx.InvalidateLivePatch()
+			return
+		}
+		if !st.deltaOK {
+			idx.MarkRowMutated(pk)
+			continue
+		}
+		colIdx := idx.schema.ColumnIndexBytes(fieldNameFromKeyToken(st.fieldKey))
+		if colIdx < 0 || !idx.ApplyLiveInt64PatchAt(colIdx, pk, st.finalVal) {
+			idx.MarkRowMutated(pk)
+		}
+	}
+	if lp := idx.LivePatch(); lp != nil {
+		lp.RecordTrackedGeneration(c)
+	}
+}
+
+type fieldDeltaBatchWaiter struct {
+	rem  atomic.Int32
+	done chan struct{}
+	reqs []*fieldDeltaReq
+}
+
+var fieldDeltaBatchWaiterPool = sync.Pool{
+	New: func() any {
+		return &fieldDeltaBatchWaiter{
+			done: make(chan struct{}, 1),
+			reqs: make([]*fieldDeltaReq, 0, 16),
+		}
+	},
 }
 
 type fieldDeltaReq struct {
@@ -318,6 +449,7 @@ type fieldDeltaReq struct {
 	updated     bool
 	err         error
 	done        chan struct{}
+	batchWaiter *fieldDeltaBatchWaiter
 	promoted    bool
 }
 
@@ -526,6 +658,7 @@ func (c *Table) submitFieldDeltaGroup(
 	req.handled = false
 	req.updated = false
 	req.err = nil
+	req.batchWaiter = nil
 	req.promoted = false
 
 	fc := getOrCreateFieldDeltaCombiner(c)
@@ -550,57 +683,142 @@ func (c *Table) submitFieldDeltaGroup(
 	req.keyLen = 0
 	req.fieldKeyLen = 0
 	req.err = nil
+	req.batchWaiter = nil
 	fieldDeltaReqPool.Put(req)
 	return handled, updated, err
 }
 
+func (c *Table) submitFieldDeltaBatchGroup(ops []FieldDeltaBatchOp, eligible int) error {
+	bw := fieldDeltaBatchWaiterPool.Get().(*fieldDeltaBatchWaiter)
+	reqs := bw.reqs[:0]
+	if cap(reqs) < eligible {
+		reqs = make([]*fieldDeltaReq, 0, eligible)
+	}
+	for i := range ops {
+		op := &ops[i]
+		if len(op.Key) == 0 || len(op.FieldKey) < 3 ||
+			op.FieldKey[0] != '"' || op.FieldKey[len(op.FieldKey)-1] != ':' ||
+			len(op.Key) > c.options.MaxKeyBytes || len(op.Key) > storeio.CommonPrimaryLeafMaxKeyBytes {
+			continue
+		}
+		req := fieldDeltaReqPool.Get().(*fieldDeltaReq)
+		req.keyLen = uint8(copy(req.keyBuf[:], op.Key))
+		req.fieldKeyLen = uint8(copy(req.fieldKeyBuf[:], op.FieldKey))
+		req.op = op.Op
+		req.operand = op.Operand
+		req.handled = false
+		req.updated = false
+		req.err = nil
+		req.batchWaiter = bw
+		req.promoted = false
+		reqs = append(reqs, req)
+	}
+	bw.reqs = reqs
+	bw.rem.Store(int32(len(reqs)))
+
+	fc := getOrCreateFieldDeltaCombiner(c)
+	fc.mu.Lock()
+	if !fc.running {
+		fc.running = true
+		fc.leaderState.Store(-1)
+		c.mutationWait.Add(1)
+		fc.queue = append(fc.queue, reqs[1:]...)
+		fc.queueLen.Store(int32(len(fc.queue)))
+		fc.mu.Unlock()
+		c.runFieldDeltaLeader(fc, reqs[0])
+	} else {
+		fc.queue = append(fc.queue, reqs...)
+		fc.queueLen.Store(int32(len(fc.queue)))
+		fc.mu.Unlock()
+	}
+	<-bw.done
+
+	var firstErr error
+	ri := 0
+	for i := range ops {
+		op := &ops[i]
+		if len(op.Key) == 0 || len(op.FieldKey) < 3 ||
+			op.FieldKey[0] != '"' || op.FieldKey[len(op.FieldKey)-1] != ':' ||
+			len(op.Key) > c.options.MaxKeyBytes || len(op.Key) > storeio.CommonPrimaryLeafMaxKeyBytes {
+			continue
+		}
+		req := reqs[ri]
+		ri++
+		op.Handled = req.handled
+		op.Updated = req.updated
+		op.Err = req.err
+		if firstErr == nil && req.err != nil {
+			firstErr = req.err
+		}
+		req.keyLen = 0
+		req.fieldKeyLen = 0
+		req.err = nil
+		req.batchWaiter = nil
+		fieldDeltaReqPool.Put(req)
+	}
+	clear(reqs)
+	if cap(reqs) <= 64 {
+		bw.reqs = reqs[:0]
+	} else {
+		bw.reqs = nil
+	}
+	fieldDeltaBatchWaiterPool.Put(bw)
+	return firstErr
+}
+
 func (c *Table) runFieldDeltaLeader(fc *fieldDeltaCombiner, self *fieldDeltaReq) {
-	if prev := int(fc.lastBatchSize.Load()); prev >= 2 {
-		target := prev - 1
-		deadline := time.Now().Add(groupCommitBurstWaitForSync())
-		for spin := 0; ; spin++ {
-			if int(fc.queueLen.Load()) >= target {
-				break
-			}
-			remaining := time.Until(deadline)
-			if remaining <= 0 {
-				break
-			}
-			if spin < 32 || remaining <= 20*time.Microsecond {
-				runtime.Gosched()
-			} else {
-				time.Sleep(20 * time.Microsecond)
+	for {
+		if prev := int(fc.lastBatchSize.Load()); prev >= 2 {
+			target := prev - 1
+			deadline := time.Now().Add(groupCommitBurstWaitForSync())
+			for spin := 0; ; spin++ {
+				if int(fc.queueLen.Load()) >= target {
+					break
+				}
+				remaining := time.Until(deadline)
+				if remaining <= 0 {
+					break
+				}
+				if spin < 32 || remaining <= 20*time.Microsecond {
+					runtime.Gosched()
+				} else {
+					time.Sleep(20 * time.Microsecond)
+				}
 			}
 		}
-	}
 
-	c.writer.Lock()
-	fc.mu.Lock()
-	group := fc.group[:0]
-	group = append(group, self)
-	take := min(len(fc.queue), groupCommitMaxBatch-1)
-	group = append(group, fc.queue[:take]...)
-	rem := len(fc.queue) - take
-	if rem > 0 {
-		copy(fc.queue, fc.queue[take:])
-	}
-	clear(fc.queue[rem:])
-	fc.queue = fc.queue[:rem]
-	fc.queueLen.Store(int32(rem))
-	fc.group = group
-	fc.mu.Unlock()
+		c.writer.Lock()
+		fc.mu.Lock()
+		group := fc.group[:0]
+		group = append(group, self)
+		take := min(len(fc.queue), groupCommitMaxBatch-1)
+		group = append(group, fc.queue[:take]...)
+		rem := len(fc.queue) - take
+		if rem > 0 {
+			copy(fc.queue, fc.queue[take:])
+		}
+		clear(fc.queue[rem:])
+		fc.queue = fc.queue[:rem]
+		fc.queueLen.Store(int32(rem))
+		fc.group = group
+		fc.mu.Unlock()
 
-	batchSize := len(group)
-	if batchSize == 1 {
-		self.handled, self.updated, self.err = c.updateJSONIntFieldDirectLocked(
-			self.key(), self.fieldKey(), self.op, self.operand,
-		)
-	} else {
-		c.applyFieldDeltaGroupLocked(fc, group)
-	}
-	c.writer.Unlock()
+		batchSize := len(group)
+		if batchSize == 1 {
+			self.handled, self.updated, self.err = c.updateJSONIntFieldDirectLocked(
+				self.key(), self.fieldKey(), self.op, self.operand,
+			)
+		} else {
+			c.applyFieldDeltaGroupLocked(fc, group)
+		}
+		c.writer.Unlock()
 
-	c.finishFieldDeltaLeader(fc, group, batchSize)
+		nextBatch := c.finishFieldDeltaLeader(fc, group, batchSize)
+		if nextBatch == nil {
+			return
+		}
+		self = nextBatch
+	}
 }
 
 func (c *Table) applyFieldDeltaGroupLocked(fc *fieldDeltaCombiner, group []*fieldDeltaReq) {
@@ -1030,22 +1248,28 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 	c.publishOverlayState(nextState, cut, generation)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
+	c.applyFieldDeltaBatchLivePatch(fc.staged)
 }
 
 func (c *Table) finishFieldDeltaLeader(
 	fc *fieldDeltaCombiner,
 	group []*fieldDeltaReq,
 	batchSize int,
-) {
+) *fieldDeltaReq {
 	var nextLeader *fieldDeltaReq
 	fc.mu.Lock()
-	for i := 1; i < len(group); i++ {
+	for i := range group {
 		req := group[i]
 		group[i] = nil
-		req.signal()
+		if bw := req.batchWaiter; bw != nil {
+			if bw.rem.Add(-1) == 0 {
+				bw.done <- struct{}{}
+			}
+		} else if i >= 1 {
+			req.signal()
+		}
 	}
 	if len(group) > 0 {
-		group[0] = nil
 		fc.group = group[:0]
 	}
 	if len(fc.queue) > 0 {
@@ -1062,10 +1286,16 @@ func (c *Table) finishFieldDeltaLeader(
 		fc.queue[rem] = nil
 		fc.queue = fc.queue[:rem]
 		fc.queueLen.Store(int32(rem))
+		if nextLeader.batchWaiter != nil {
+			// Batch waiters block on bw.done rather than individual req.done,
+			// so the current leader keeps the baton for the next wave.
+			fc.mu.Unlock()
+			return nextLeader
+		}
 		nextLeader.promoted = true
 		fc.mu.Unlock()
 		nextLeader.signal()
-		return
+		return nil
 	}
 	fc.running = false
 	if batchSize >= 2 {
@@ -1077,9 +1307,7 @@ func (c *Table) finishFieldDeltaLeader(
 	}
 	fc.mu.Unlock()
 	c.mutationWait.Done()
-	if nextLeader != nil {
-		nextLeader.signal()
-	}
+	return nil
 }
 
 func fieldNameFromKeyToken(fieldKey []byte) []byte {

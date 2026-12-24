@@ -43,6 +43,7 @@ func (c *Table) Put(key []byte, src []byte) (created bool, err error) {
 	handled, concurrentCreated, concurrentErr :=
 		c.tryConcurrentPrimaryPut(key, src)
 	if handled {
+		c.markVRS1RowMutatedKey(key)
 		return concurrentCreated, nil
 	}
 	if errors.Is(concurrentErr, errConcurrentPrimaryPressure) {
@@ -54,6 +55,7 @@ func (c *Table) Put(key []byte, src []byte) (created bool, err error) {
 			c.tryConcurrentPrimaryPut(key, src)
 		if handled {
 			c.primaryConcurrentPressure.Unlock()
+			c.markVRS1RowMutatedKey(key)
 			return concurrentCreated, nil
 		}
 		if concurrentErr != nil &&
@@ -64,6 +66,7 @@ func (c *Table) Put(key []byte, src []byte) (created bool, err error) {
 		created, err = c.putPrimaryWithSplit(key, src)
 		if err == nil {
 			c.concurrentPrimaryFallbacks.Add(1)
+			c.markVRS1RowMutatedKey(key)
 		}
 		c.primaryConcurrentPressure.Unlock()
 		return created, err
@@ -77,7 +80,11 @@ func (c *Table) Put(key []byte, src []byte) (created bool, err error) {
 		)
 		return created, err
 	}
-	return c.putPrimaryWithSplit(key, src)
+	created, err = c.putPrimaryWithSplit(key, src)
+	if err == nil {
+		c.markVRS1RowMutatedKey(key)
+	}
+	return created, err
 }
 
 // PutIfAbsent atomically inserts key->src only if key does not currently exist,
@@ -113,7 +120,11 @@ func (c *Table) PutIfAbsent(key []byte, src []byte) (created bool, err error) {
 		)
 		return created, err
 	}
-	return c.putIfAbsentPrimaryDirect(key, src)
+	created, err = c.putIfAbsentPrimaryDirect(key, src)
+	if err == nil && created {
+		c.markVRS1RowMutatedKey(key)
+	}
+	return created, err
 }
 
 // Delete removes one document by key through the routed ordered-primary path.
@@ -144,6 +155,9 @@ func (c *Table) Delete(key []byte) (deleted bool, err error) {
 	handled, concurrentDeleted, concurrentErr :=
 		c.tryConcurrentPrimaryDelete(key)
 	if handled {
+		if concurrentDeleted {
+			c.markVRS1RowMutatedKey(key)
+		}
 		return concurrentDeleted, nil
 	}
 	if errors.Is(concurrentErr, errConcurrentPrimaryPressure) {
@@ -152,6 +166,9 @@ func (c *Table) Delete(key []byte) (deleted bool, err error) {
 			c.tryConcurrentPrimaryDelete(key)
 		if handled {
 			c.primaryConcurrentPressure.Unlock()
+			if concurrentDeleted {
+				c.markVRS1RowMutatedKey(key)
+			}
 			return concurrentDeleted, nil
 		}
 		if concurrentErr != nil &&
@@ -162,6 +179,7 @@ func (c *Table) Delete(key []byte) (deleted bool, err error) {
 		deleted, err = c.deletePrimaryWithEmptyReclaim(key)
 		if err == nil && deleted {
 			c.concurrentPrimaryFallbacks.Add(1)
+			c.markVRS1RowMutatedKey(key)
 		}
 		c.primaryConcurrentPressure.Unlock()
 		return deleted, err
@@ -175,7 +193,28 @@ func (c *Table) Delete(key []byte) (deleted bool, err error) {
 		)
 		return deleted, err
 	}
-	return c.deletePrimaryWithEmptyReclaim(key)
+	deleted, err = c.deletePrimaryWithEmptyReclaim(key)
+	if err == nil && deleted {
+		c.markVRS1RowMutatedKey(key)
+	}
+	return deleted, err
+}
+
+func (c *Table) markVRS1RowMutatedKey(key []byte) {
+	idx := c.attachedVRS1.Load()
+	if idx == nil {
+		return
+	}
+	if !idx.MatchesBaseState(c) {
+		idx.InvalidateLivePatch()
+		return
+	}
+	pk, ok := decodeVRS1BaseKey(idx.baseKeyKind, key)
+	if !ok {
+		idx.InvalidateLivePatch()
+		return
+	}
+	idx.MarkRowMutated(pk)
 }
 
 // Snapshot pins one immutable reader-visible rooted generation after any
