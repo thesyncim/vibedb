@@ -1671,24 +1671,117 @@ func compactReadBits(src []byte, bit, width int) uint64 {
 	}
 	byteIndex := bit >> 3
 	shift := bit & 7
-	if byteIndex+8 <= len(src) && shift+width <= 64 {
-		v := binary.LittleEndian.Uint64(src[byteIndex:]) >> shift
+	n := len(src)
+	if byteIndex+8 <= n && shift+width <= 64 {
+		v := binary.LittleEndian.Uint64(src[byteIndex:]) >> uint(shift)
 		if width == 64 {
 			return v
 		}
-		return v & ((uint64(1) << width) - 1)
+		return v & ((uint64(1) << uint(width)) - 1)
+	}
+	if byteIndex+4 <= n && shift+width <= 32 {
+		v := uint64(binary.LittleEndian.Uint32(src[byteIndex:]) >> uint(shift))
+		if width == 32 {
+			return v
+		}
+		return v & ((uint64(1) << uint(width)) - 1)
+	}
+	if byteIndex+2 <= n && shift+width <= 16 {
+		v := uint64(binary.LittleEndian.Uint16(src[byteIndex:]) >> uint(shift))
+		return v & ((uint64(1) << uint(width)) - 1)
+	}
+	if byteIndex < n && shift+width <= 8 {
+		return uint64((src[byteIndex] >> uint(shift)) & ((1 << uint(width)) - 1))
 	}
 	var value uint64
 	written := 0
 	for width > 0 {
-		byteIndex := bit >> 3
-		shift := bit & 7
+		byteIndex = bit >> 3
+		shift = bit & 7
 		take := min(width, 8-shift)
-		mask := byte(1<<take) - 1
-		value |= uint64((src[byteIndex]>>shift)&mask) << written
+		mask := byte(1<<uint(take)) - 1
+		value |= uint64((src[byteIndex]>>uint(shift))&mask) << uint(written)
 		written += take
 		bit += take
 		width -= take
+	}
+	return value
+}
+
+// decodePackedDeltaSteps applies steps zigzag-encoded packed deltas of bit
+// width w starting from value using a 64-bit bit-buffer refill loop with 4x
+// unrolling to eliminate per-element compactReadBits calls and multiplies.
+func decodePackedDeltaSteps(value int64, packed []byte, width, steps int) int64 {
+	if steps <= 0 || width <= 0 {
+		return value
+	}
+	if width <= 32 && len(packed) >= 8 {
+		w := uint(width)
+		w4 := width * 4
+		mask := (uint64(1) << w) - 1
+		var buf uint64
+		have := 0
+		bitOff := 0
+		n := len(packed)
+		for steps >= 4 {
+			if have < w4 {
+				pos := bitOff >> 3
+				if pos+8 > n {
+					break
+				}
+				sh := uint(bitOff & 7)
+				buf = binary.LittleEndian.Uint64(packed[pos:]) >> sh
+				have = 64 - int(sh)
+				if have < w4 {
+					break
+				}
+			}
+			u := buf & mask
+			value += int64(u>>1) ^ -int64(u&1)
+			buf >>= w
+			u = buf & mask
+			value += int64(u>>1) ^ -int64(u&1)
+			buf >>= w
+			u = buf & mask
+			value += int64(u>>1) ^ -int64(u&1)
+			buf >>= w
+			u = buf & mask
+			value += int64(u>>1) ^ -int64(u&1)
+			buf >>= w
+			have -= w4
+			bitOff += w4
+			steps -= 4
+		}
+		for steps > 0 {
+			if have < width {
+				pos := bitOff >> 3
+				if pos+8 > n {
+					break
+				}
+				sh := uint(bitOff & 7)
+				buf = binary.LittleEndian.Uint64(packed[pos:]) >> sh
+				have = 64 - int(sh)
+			}
+			u := buf & mask
+			value += int64(u>>1) ^ -int64(u&1)
+			buf >>= w
+			have -= width
+			bitOff += width
+			steps--
+		}
+		for steps > 0 {
+			u := compactReadBits(packed, bitOff, width)
+			value += int64(u>>1) ^ -int64(u&1)
+			bitOff += width
+			steps--
+		}
+		return value
+	}
+	bitOff := 0
+	for range steps {
+		u := compactReadBits(packed, bitOff, width)
+		value += int64(u>>1) ^ -int64(u&1)
+		bitOff += width
 	}
 	return value
 }
@@ -2684,12 +2777,11 @@ func (v compactStreamView) packedDeltaIntegerAt(row, prefix int) (int64, bool) {
 	cursor := int(binary.LittleEndian.Uint32(v.data[prefix+block*4:]))
 	value := int64(binary.LittleEndian.Uint64(v.data[cursor:]))
 	width := int(v.data[cursor+8])
-	packed := v.data[cursor+9:]
-	for at := block * compactStreamRestart; at < row; at++ {
-		u := compactReadBits(packed, (at-block*compactStreamRestart)*width, width)
-		value += int64(u>>1) ^ -int64(u&1)
+	steps := row - block*compactStreamRestart
+	if steps == 0 || width == 0 {
+		return value, true
 	}
-	return value, true
+	return decodePackedDeltaSteps(value, v.data[cursor+9:], width, steps), true
 }
 
 // prefixIntegerArithmeticDomain admits the exact linear PrefixInt descriptor
