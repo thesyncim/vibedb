@@ -425,28 +425,39 @@ func (sh *reactorShard) handleRead(rc *reactorConn) {
 		rc.idleDeadlineNS = time.Now().Add(rc.sess.idleSessionTimeout).UnixNano()
 	}
 
-	// Fast inline path: drain single or back-to-back pipelined fused
-	// Bind+Execute(0)+Sync read-only SELECT frames straight into sh.txBuf.
+	// Fast inline path: drain single or back-to-back pipelined requests
+	// straight into sh.txBuf (supports both VDB1 native binary and PGv3).
 	out := sh.txBuf[:0]
 	pos := 0
-	for pos+5 <= len(data) && data[pos] == msgBind {
-		msgLen := int(binary.BigEndian.Uint32(data[pos+1 : pos+5]))
-		if msgLen < 4 {
-			break
+	if rc.sess.binaryMode {
+		for pos < len(data) {
+			nextOut, used, ok := rc.sess.tryBinaryExecInline(data[pos:], out)
+			if !ok {
+				break
+			}
+			out = nextOut
+			pos += used
 		}
-		bindEnd := pos + 1 + msgLen
-		if bindEnd+fusedExecuteSyncLen > len(data) {
-			break
+	} else {
+		for pos+5 <= len(data) && data[pos] == msgBind {
+			msgLen := int(binary.BigEndian.Uint32(data[pos+1 : pos+5]))
+			if msgLen < 4 {
+				break
+			}
+			bindEnd := pos + 1 + msgLen
+			if bindEnd+fusedExecuteSyncLen > len(data) {
+				break
+			}
+			if !fusedTailMatches(data[bindEnd:]) {
+				break
+			}
+			nextOut, ok := rc.sess.tryFusedBindExecuteSyncInline(data[pos+5:bindEnd], out)
+			if !ok {
+				break
+			}
+			out = nextOut
+			pos = bindEnd + fusedExecuteSyncLen
 		}
-		if !fusedTailMatches(data[bindEnd:]) {
-			break
-		}
-		nextOut, ok := rc.sess.tryFusedBindExecuteSyncInline(data[pos+5:bindEnd], out)
-		if !ok {
-			break
-		}
-		out = nextOut
-		pos = bindEnd + fusedExecuteSyncLen
 	}
 
 	if len(out) > 0 {

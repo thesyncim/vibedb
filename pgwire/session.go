@@ -254,6 +254,9 @@ type session struct {
 	failed bool
 	// terminated marks a clean client Terminate, which is not an error.
 	terminated bool
+	// binaryMode marks a VDB1 native binary wire session.
+	binaryMode  bool
+	binaryStmts []*prepared
 	// handedOff marks ownership transferred to Server.reactors so serve/serveConn
 	// skip releasing resources now owned by reactorConn.finalize().
 	handedOff bool
@@ -652,6 +655,17 @@ func (s *session) serve() error {
 			s.server.unregister(s)
 		}
 	}()
+	if isBin, err := s.peekBinaryWireMagic(); err != nil {
+		return err
+	} else if isBin {
+		if err := s.binaryStartup(); err != nil {
+			return err
+		}
+		if s.server != nil && s.server.reactors != nil && s.server.reactors.handOff(s, s.conn) {
+			return nil
+		}
+		return s.binaryLoop()
+	}
 	if err := s.startup(); err != nil {
 		s.reportStartupFailure(err)
 		return err
@@ -744,6 +758,13 @@ func (s *session) release() {
 		s.rowDescParser.Release()
 		s.rowDescParser = nil
 	}
+	for i, st := range s.binaryStmts {
+		if st != nil {
+			st.release()
+			s.binaryStmts[i] = nil
+		}
+	}
+	s.binaryStmts = nil
 	if s.sql != nil {
 		_ = s.sql.Close()
 		s.sql = nil
@@ -1012,6 +1033,9 @@ func isTimeout(err error) bool {
 // a session running on an unpinned reactor worker goroutine. Returns false when
 // the session has ended (EOF, error, or Terminate).
 func (s *session) runOneReactorTurn() bool {
+	if s.binaryMode {
+		return s.runOneBinaryTurn()
+	}
 	txStatus := s.transactionStatus()
 	idleClean := txStatus == statusIdle && !s.failed && len(s.directPending) == 0 && s.w.bw.Buffered() == 0
 	if idleClean && s.notifyPending.Load() {
