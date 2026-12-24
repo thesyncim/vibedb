@@ -4,12 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"hash/crc32"
 	"math"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 func TestSealedStreamParityAndSkipping(t *testing.T) {
@@ -465,7 +466,7 @@ func TestSealedStreamTopKOrWANDParityAndSkipping(t *testing.T) {
 }
 
 func resignStreamCRC(b []byte) {
-	c := crc32.Checksum(b[:len(b)-streamCRCSize], streamCRCTable)
+	c := crc32c.Checksum(b[:len(b)-streamCRCSize])
 	binary.LittleEndian.PutUint32(b[len(b)-streamCRCSize:], c)
 }
 

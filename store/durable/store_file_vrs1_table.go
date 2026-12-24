@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"hash/fnv"
 	"math"
 	"os"
@@ -15,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
@@ -37,7 +37,6 @@ var (
 	// ErrTableVRS1Schema is returned when a TVR1 block does not match the caller's
 	// compiled TypedTupleSchema.
 	ErrTableVRS1Schema = errors.New("vibedb: table VRS1 schema mismatch")
-	tableVRS1CRC32C    = crc32.MakeTable(crc32.Castagnoli)
 )
 
 // TableVRS1Index is a snapshot-pinned, zero-JSON, zero-unsafe, Castagnoli
@@ -827,7 +826,7 @@ func AppendTableVRS1Into(dst []byte, idx *TableVRS1Index) []byte {
 	binary.LittleEndian.PutUint64(buf[64:72], idx.SchemaHash)
 	binary.LittleEndian.PutUint32(buf[72:76], uint32(len(idx.rawStripe)))
 	copy(buf[tableVRS1HdrLen:], idx.rawStripe)
-	crc := crc32.Checksum(buf[:tableVRS1HdrLen+len(idx.rawStripe)], tableVRS1CRC32C)
+	crc := crc32c.Checksum(buf[:tableVRS1HdrLen+len(idx.rawStripe)])
 	binary.LittleEndian.PutUint32(buf[tableVRS1HdrLen+len(idx.rawStripe):], crc)
 	return dst
 }
@@ -852,7 +851,7 @@ func DecodeTableVRS1Into(src []byte, schema *TypedTupleSchema, pkCol int, out *T
 		return fmt.Errorf("%w: non-zero reserved flags", ErrTableVRS1Corrupt)
 	}
 	wantCRC := binary.LittleEndian.Uint32(src[len(src)-tableVRS1CRCLen:])
-	gotCRC := crc32.Checksum(src[:len(src)-tableVRS1CRCLen], tableVRS1CRC32C)
+	gotCRC := crc32c.Checksum(src[:len(src)-tableVRS1CRCLen])
 	if gotCRC != wantCRC {
 		return fmt.Errorf("%w: CRC32C mismatch", ErrTableVRS1Corrupt)
 	}

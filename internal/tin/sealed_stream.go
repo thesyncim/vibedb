@@ -4,13 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"math"
 	"regexp"
 	"slices"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"github.com/thesyncim/vibedb/internal/filterset"
 )
 
@@ -91,8 +91,6 @@ const (
 )
 
 var (
-	streamCRCTable = crc32.MakeTable(crc32.Castagnoli)
-
 	sealedReadScratchPool = sync.Pool{
 		New: func() any { return &SealedReadScratch{} },
 	}
@@ -324,7 +322,7 @@ func (sw *streamWriter) flush() {
 		sw.buf = sw.buf[:0]
 		return
 	}
-	sw.crc = crc32.Update(sw.crc, streamCRCTable, sw.buf)
+	sw.crc = crc32c.Update(sw.crc, sw.buf)
 	_, sw.err = sw.w.Write(sw.buf)
 	sw.buf = sw.buf[:0]
 }
@@ -341,7 +339,7 @@ func (sw *streamWriter) write(p []byte) {
 		sw.flush()
 		if len(p) > cap(sw.buf) {
 			if sw.err == nil {
-				sw.crc = crc32.Update(sw.crc, streamCRCTable, p)
+				sw.crc = crc32c.Update(sw.crc, p)
 				_, sw.err = sw.w.Write(p)
 			}
 			sw.n += int64(len(p))
@@ -480,7 +478,7 @@ func WriteSealedStream(ix *Index, w io.Writer) (int64, error) {
 				}
 				var payCRC uint32
 				if len(payload) > idCntStart {
-					payCRC = crc32.Checksum(payload[idCntStart:], streamCRCTable)
+					payCRC = crc32c.Checksum(payload[idCntStart:])
 				}
 				for _, v := range s.bases[bl.baseOff : bl.baseOff+uint32(baseWordsLen)] {
 					payload = binary.LittleEndian.AppendUint32(payload, v)
@@ -644,7 +642,7 @@ func (e *streamTermEncoder) encodeOpen(ids []DocID, off, pos []uint32, docLength
 		}
 		var payCRC uint32
 		if len(payload) > idCntStart {
-			payCRC = crc32.Checksum(payload[idCntStart:], streamCRCTable)
+			payCRC = crc32c.Checksum(payload[idCntStart:])
 		}
 		for _, v := range e.packedBases {
 			payload = binary.LittleEndian.AppendUint32(payload, v)
@@ -825,7 +823,7 @@ func verifyStreamFileCRC(r io.ReaderAt, size int64) error {
 		}
 		n, err := r.ReadAt(buf[:chunk], off)
 		if n > 0 {
-			gotCRC = crc32.Update(gotCRC, streamCRCTable, buf[:n])
+			gotCRC = crc32c.Update(gotCRC, buf[:n])
 			off += int64(n)
 		}
 		if err != nil && err != io.EOF {
@@ -1713,7 +1711,7 @@ func (sr *SealedReader) readAndUnpackBlock(
 		if _, err := sr.r.ReadAt(scratch.rawBytes, off); err != nil {
 			return 0, err
 		}
-		if gotCRC := crc32.Checksum(scratch.rawBytes, streamCRCTable); gotCRC != bl.payloadCRC {
+		if gotCRC := crc32c.Checksum(scratch.rawBytes); gotCRC != bl.payloadCRC {
 			return 0, fmt.Errorf("tin stream: block payload crc mismatch (got %#08x, want %#08x)", gotCRC, bl.payloadCRC)
 		}
 		scratch.words = extendN(scratch.words[:0], nWords)

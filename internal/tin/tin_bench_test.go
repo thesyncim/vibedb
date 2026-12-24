@@ -3,13 +3,14 @@ package tin
 import (
 	"encoding/binary"
 	"fmt"
-	"hash/crc32"
 	"math"
 	"math/rand/v2"
 	"runtime"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 // TestUnpackBlockAllWidths exhaustively verifies unpackBlock, unpackBlockPlus1,
@@ -196,7 +197,7 @@ func TestSealedContiguousHighDocIDOverflow(t *testing.T) {
 // unsorted/duplicate entries, old version, or huge counts.
 func TestSnapshotWireMalformedFrontCodedDict(t *testing.T) {
 	sign := func(payload []byte) []byte {
-		sum := crc32.Checksum(payload, snapshotCRC32CTable)
+		sum := crc32c.Checksum(payload)
 		return binary.LittleEndian.AppendUint32(payload, sum)
 	}
 	header := func(ver byte, nDict uint32) []byte {
