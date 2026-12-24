@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -73,11 +74,21 @@ func (s *Session) ScanDocumentsAfter(
 		}
 	}()
 	ctx = withCooperativeCancellation(ctx, s.conn.exec.Options.Cancel)
+	vrt := snapshot.TypedTupleSchema()
+	var vrtBuf []byte
 	rows := 0
 	var retained int64
 	err = snapshot.RangeAfterRaw(after, func(key, document []byte) error {
 		if err := contextCheckpoint(ctx); err != nil {
 			return err
+		}
+		if vrt != nil && durable.IsTypedTuple(document) {
+			dec, derr := durable.AppendVRT1AsCanonicalJSON(vrtBuf[:0], vrt, document)
+			if derr != nil {
+				return derr
+			}
+			vrtBuf = dec
+			document = dec
 		}
 		rowBytes := int64(len(key) + len(document))
 		if rows >= maxRows || rowBytes > maxBytes-retained {
