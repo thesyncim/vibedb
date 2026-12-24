@@ -311,7 +311,9 @@ func TestDynamicQueryWorkersScalingAndPointQueryOverhead(t *testing.T) {
 
 	// 2. Large filtered aggregation scan scales up dynamically via the batched
 	// parallel worker pool when GOMAXPROCS > 1 and restores connection default Workers == 1.
-	aggStmt := prepareBenchSQL(t, session, `SELECT grp, COUNT(*), SUM(v) FROM big_scan WHERE v > 100 GROUP BY grp ORDER BY grp`)
+	// HAVING keeps this query on the batched parallel executor rather than the
+	// single-threaded VRS1 fixed-schema fast path.
+	aggStmt := prepareBenchSQL(t, session, `SELECT grp, COUNT(*), SUM(v) FROM big_scan WHERE v > 100 GROUP BY grp HAVING COUNT(*) > 0 ORDER BY grp`)
 	cur, err = aggStmt.Query(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
