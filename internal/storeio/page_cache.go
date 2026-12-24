@@ -29,10 +29,6 @@ type pageCachePinSlot struct {
 	_     [112]byte
 }
 
-type pageCachePinToken struct {
-	slot uint8
-}
-
 var (
 	// ErrPageCacheClosed reports use after Close has started.
 	ErrPageCacheClosed = errors.New("vibedb: Store page cache is closed")
@@ -384,21 +380,15 @@ type PageCache struct {
 	largestReadBatch uint32
 
 	nextPinSlot atomic.Uint32
-	shardPool   sync.Pool
 	pinSlots    [pageCacheShards]pageCachePinSlot
 }
 
-func (c *PageCache) getPinToken() *pageCachePinToken {
-	if tok, ok := c.shardPool.Get().(*pageCachePinToken); ok && tok != nil {
-		return tok
+func (c *PageCache) acquirePinSlot(index int) uint8 {
+	slotIdx := c.nextPinSlot.Add(1) & (pageCacheShards - 1)
+	if c.pinSlots[slotIdx].frame.CompareAndSwap(0, uint32(index+1)) {
+		return uint8(slotIdx + 1)
 	}
-	return &pageCachePinToken{slot: uint8(c.nextPinSlot.Add(1) & (pageCacheShards - 1))}
-}
-
-func (c *PageCache) putPinToken(tok *pageCachePinToken) {
-	if tok != nil {
-		c.shardPool.Put(tok)
-	}
+	return 0
 }
 
 func (c *PageCache) slotPinCount(index int) uint32 {
@@ -502,9 +492,9 @@ type PageLease struct {
 	// Release refuses to complete against a recycled frame, which keeps a
 	// double release from corrupting a new incarnation's pin count.
 	epoch uint64
-	// pinToken is non-nil when this lease holds a sharded zero-contention
-	// pinSlots entry instead of incrementing frame.pins.
-	pinToken *pageCachePinToken
+	// pinSlot is non-zero when this lease holds a sharded pinSlots entry
+	// (stored as slot+1) instead of incrementing frame.pins.
+	pinSlot uint8
 }
 
 // Header returns the immutable identity of the leased page.
@@ -543,9 +533,9 @@ func (l *PageLease) Release() {
 		return
 	}
 	cache := l.cache
-	tok := l.pinToken
-	l.pinToken = nil
-	cache.releaseWithToken(l.frame, l.key, l.epoch, tok)
+	pinSlot := l.pinSlot
+	l.pinSlot = 0
+	cache.releaseWithSlot(l.frame, l.key, l.epoch, pinSlot)
 	l.cache = nil
 	l.page = nil
 	l.payloadLength = 0
@@ -1989,12 +1979,12 @@ func (c *PageCache) tryPinFrameReady(
 	if c.closing.Load() {
 		return false
 	}
-	tok := c.getPinToken()
-	slot := &c.pinSlots[tok.slot]
-	usedSlot := slot.frame.CompareAndSwap(0, uint32(index+1))
-	if !usedSlot {
-		c.putPinToken(tok)
-		tok = nil
+	pinSlot := c.acquirePinSlot(index)
+	usedSlot := pinSlot != 0
+	var slot *pageCachePinSlot
+	if usedSlot {
+		slot = &c.pinSlots[pinSlot-1]
+	} else {
 		if frame.pins.Add(1) == 0 {
 			// Wrapped past saturation: undo and let the slow path report it.
 			frame.pins.Add(^uint32(0))
@@ -2005,7 +1995,6 @@ func (c *PageCache) tryPinFrameReady(
 		frame.state.Load() != uint32(pageCacheReady) || !matchFrameKey(frame, &key) {
 		if usedSlot {
 			slot.frame.Store(0)
-			c.putPinToken(tok)
 			if !c.framePinned(index, frame) && frame.flags.Load()&pageCacheFrameDoomed != 0 {
 				c.releaseDoomedAny(index)
 			}
@@ -2024,7 +2013,7 @@ func (c *PageCache) tryPinFrameReady(
 	}
 	recordS3FrameHit(frame)
 	if usedSlot {
-		// tok exclusively owns slot, so a plain atomic Store avoids a costly
+		// pinSlot exclusively owns slot, so a plain atomic Store avoids a costly
 		// LOCK XADD / LDADDAL RMW while remaining exact and -race clean.
 		slot.hits.Store(slot.hits.Load() + 1)
 	} else if hits := frame.hits.Add(1); hits == 0 {
@@ -2037,7 +2026,7 @@ func (c *PageCache) tryPinFrameReady(
 	}
 	*lease = PageLease{cache: c, frame: index, key: key,
 		payloadLength: frame.payloadLength, page: c.extentBytes(index, key.length),
-		epoch: epoch, pinToken: tok}
+		epoch: epoch, pinSlot: pinSlot}
 	return true
 }
 
@@ -2192,19 +2181,16 @@ func (c *PageCache) validateRef(ref PageRef) (pageCacheKey, error) {
 	}, nil
 }
 
-func (c *PageCache) releaseWithToken(index int, key pageCacheKey, epoch uint64, tok *pageCachePinToken) {
+func (c *PageCache) releaseWithSlot(index int, key pageCacheKey, epoch uint64, pinSlot uint8) {
 	if index < 0 || index >= c.frameCount {
-		c.putPinToken(tok)
 		return
 	}
 	frame := c.residentFrame(index)
 	if frame == nil {
-		c.putPinToken(tok)
 		return
 	}
-	if tok != nil {
-		c.pinSlots[tok.slot].frame.Store(0)
-		c.putPinToken(tok)
+	if pinSlot != 0 {
+		c.pinSlots[pinSlot-1].frame.Store(0)
 		if frame.flags.Load()&pageCacheFrameDoomed == 0 {
 			return
 		}

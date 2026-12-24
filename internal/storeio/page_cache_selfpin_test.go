@@ -1,6 +1,9 @@
 package storeio
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+)
 
 func TestPageCacheMarkUnreachableWriteAndSelfPinned(t *testing.T) {
 	cache, refs := newTwoSlotReadyPageCache(t)
@@ -90,5 +93,26 @@ func BenchmarkMarkUnreachablePinned(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		cache.MarkUnreachable(one)
+	}
+}
+
+func TestPageCachePinSlotZeroAllocsAfterGC(t *testing.T) {
+	cache, refs := newTwoSlotReadyPageCache(t)
+	defer func() {
+		if err := cache.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	ref := refs[0]
+	runtime.GC()
+	allocs := testing.AllocsPerRun(50, func() {
+		lease, err := cache.Acquire(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease.Release()
+	})
+	if allocs != 0 {
+		t.Fatalf("warm Acquire+Release allocated %v times after GC, want 0", allocs)
 	}
 }
