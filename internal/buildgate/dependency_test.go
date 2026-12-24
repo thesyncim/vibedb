@@ -67,7 +67,7 @@ func TestServingHotPathsDoNotImportStandardJSON(t *testing.T) {
 // out of serving codecs and heavy packages. Production buildgate sources may
 // import exactly manifestgen (identity derivation) and requestledger (its
 // semantics digest) from this module, and the in-module closure of those
-// imports is exactly those two plus systemkey.
+// imports is exactly those two plus crc32c (stdlib-only) and systemkey.
 func TestBuildgateModuleDependenciesStayMinimal(t *testing.T) {
 	const module = "github.com/thesyncim/vibedb/"
 	repository := repositoryRoot(t)
@@ -88,7 +88,7 @@ func TestBuildgateModuleDependenciesStayMinimal(t *testing.T) {
 		closure[next] = true
 		pending = append(pending, sortedKeys(moduleImports(t, repository, module, next))...)
 	}
-	wantClosure := []string{"internal/buildgate/manifestgen", "internal/requestledger", "internal/systemkey"}
+	wantClosure := []string{"internal/buildgate/manifestgen", "internal/crc32c", "internal/requestledger", "internal/systemkey"}
 	if !equalSets(closure, wantClosure) {
 		t.Fatalf("buildgate in-module dependency closure = %v, want exactly %v", sortedKeys(closure), wantClosure)
 	}
