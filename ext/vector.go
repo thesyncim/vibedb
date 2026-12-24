@@ -873,8 +873,8 @@ func evalBatchVectorNorm(rows int, inputs []BatchColumn, out *BatchOutput) error
 	return errInvalidArg("batch vector_norm requires KindVector32 or KindVector64 column")
 }
 
-func init() {
-	Register(&Extension{
+func registerVector() {
+	mustRegisterBuiltin(&Extension{
 		Name:        "vector",
 		Version:     "0.8.0",
 		Comment:     "vector data type and ivfflat and hnsw access methods",

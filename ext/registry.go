@@ -25,19 +25,45 @@ func NewRegistry() *Registry {
 	return r
 }
 
-var defaultRegistry = NewRegistry()
+var (
+	defaultRegistry = NewRegistry()
+	builtinsOnce    sync.Once
+)
 
-// DefaultRegistry returns the process-wide compile-time extension registry.
+func mustRegisterBuiltin(ext *Extension) {
+	if err := defaultRegistry.Register(ext); err != nil {
+		panic("ext.Register: " + err.Error())
+	}
+}
+
+func ensureBuiltinsRegistered() {
+	builtinsOnce.Do(func() {
+		registerCitext()
+		registerCompatExtensions()
+		registerDaterange()
+		registerFuzzystrmatch()
+		registerPgTrgm()
+		registerPgcrypto()
+		registerStatStatements()
+		registerToChar()
+		registerUnaccent()
+		registerUUIDOSSP()
+		registerVector()
+	})
+}
+
+// DefaultRegistry returns the process-wide compile-time extension registry,
+// lazily registering built-in extensions on first access.
 func DefaultRegistry() *Registry {
+	ensureBuiltinsRegistered()
 	return defaultRegistry
 }
 
 // Register adds ext to the global compile-time registry.
 // It panics on invalid or duplicate registrations, matching database/sql.Register.
 func Register(ext *Extension) {
-	if err := defaultRegistry.Register(ext); err != nil {
-		panic("ext.Register: " + err.Error())
-	}
+	ensureBuiltinsRegistered()
+	mustRegisterBuiltin(ext)
 }
 
 // Register adds ext to r. Extension names, required names, and function names

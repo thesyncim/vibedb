@@ -1369,8 +1369,8 @@ func evalBatchSoundex(rows int, inputs []BatchColumn, out *BatchOutput) error {
 	return nil
 }
 
-func init() {
-	Register(&Extension{
+func registerFuzzystrmatch() {
+	mustRegisterBuiltin(&Extension{
 		Name:        "fuzzystrmatch",
 		Version:     "1.2",
 		Comment:     "determine similarities and distance between strings",

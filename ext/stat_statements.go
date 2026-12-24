@@ -165,8 +165,8 @@ func (r *boundStatStatementsReset) EvalInto(dst []byte, _ []Arg) ([]byte, Kind, 
 	return dst, KindNull, true, nil
 }
 
-func init() {
-	Register(&Extension{
+func registerStatStatements() {
+	mustRegisterBuiltin(&Extension{
 		Name:        "pg_stat_statements",
 		Version:     "1.11",
 		Comment:     "track planning and execution statistics of all SQL statements executed",
