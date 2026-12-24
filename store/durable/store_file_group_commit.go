@@ -5,6 +5,8 @@ import (
 	"errors"
 	"runtime"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/pageio"
 )
 
 // groupCommitMaxBatch bounds how many synchronous writers one leader coalesces
@@ -18,13 +20,33 @@ const groupCommitMaxBatch = 256
 // instead of stealing a solo F_FULLFSYNC while their siblings are returning
 // from the previous barrier. It adds zero latency on uncontended 1-client
 // workloads (lastBatchSize is 0).
-const groupCommitBurstHold = 250 * time.Microsecond
+const groupCommitBurstHold = 500 * time.Microsecond
 
 // groupCommitBurstWait bounds how long a newly elected leader after a
 // multi-writer wave waits for queued siblings to catch up before issuing the
 // next F_FULLFSYNC (~3-4ms). Exits immediately once the wave refills or Close
 // begins.
-const groupCommitBurstWait = 200 * time.Microsecond
+const groupCommitBurstWait = 450 * time.Microsecond
+
+// On fsync/fdatasync (~20µs), sleeping 200-250µs wastes 10× the barrier cost.
+const (
+	groupCommitBurstHoldFastSync = 20 * time.Microsecond
+	groupCommitBurstWaitFastSync = 10 * time.Microsecond
+)
+
+func groupCommitBurstHoldForSync() time.Duration {
+	if pageio.EffectiveWALSyncMethod() == pageio.WALSyncFsyncWritethrough {
+		return groupCommitBurstHold
+	}
+	return groupCommitBurstHoldFastSync
+}
+
+func groupCommitBurstWaitForSync() time.Duration {
+	if pageio.EffectiveWALSyncMethod() == pageio.WALSyncFsyncWritethrough {
+		return groupCommitBurstWait
+	}
+	return groupCommitBurstWaitFastSync
+}
 
 // groupCommitSeenBuckets is a power-of-two open-addressed hash table size
 // (>= 2 * groupCommitMaxBatch) used by the leader for O(1) duplicate-key
@@ -123,15 +145,16 @@ func (c *Table) waitGroupCommitBurst(targetFollowers int) {
 		int(combiner.queueLen.Load()) >= targetFollowers {
 		return
 	}
-	deadline := time.Now().Add(groupCommitBurstWait)
+	deadline := time.Now().Add(groupCommitBurstWaitForSync())
 	for spin := 0; ; spin++ {
 		if combiner.closedFlag.Load() || int(combiner.queueLen.Load()) >= targetFollowers {
 			return
 		}
-		if !time.Now().Before(deadline) {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
 			return
 		}
-		if spin < 32 {
+		if spin < 32 || remaining <= 20*time.Microsecond {
 			runtime.Gosched()
 		} else {
 			time.Sleep(20 * time.Microsecond)
@@ -277,7 +300,7 @@ func (c *Table) finishGroupCommitLeader(
 		combiner.running = false
 		if batchSize >= 2 {
 			combiner.lastBatchSize.Store(int32(batchSize))
-			combiner.leaderState.Store(time.Now().Add(groupCommitBurstHold).UnixNano())
+			combiner.leaderState.Store(time.Now().Add(groupCommitBurstHoldForSync()).UnixNano())
 		} else {
 			combiner.lastBatchSize.Store(0)
 			combiner.leaderState.Store(0)

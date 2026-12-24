@@ -21,6 +21,7 @@ import (
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 func init() {
@@ -1269,6 +1270,176 @@ func (c *conn) tryExecSimpleInsertLiteral(ctx context.Context, src string) (sqld
 	if d == nil {
 		return nil, false, nil
 	}
+	for {
+		if err := rlockContext(ctx, &d.mu); err != nil {
+			return nil, true, err
+		}
+		if d.closed {
+			d.mu.RUnlock()
+			return nil, false, nil
+		}
+		if d.catalogNeedsSettleLocked() {
+			d.mu.RUnlock()
+			break
+		}
+		t := d.tables[spec.table]
+		if t == nil || t.meta == nil {
+			d.mu.RUnlock()
+			return nil, false, nil
+		}
+		if c.activeRole != "" ||
+			t.collection == nil ||
+			!t.meta.tableCaps().Has(TableCapSimpleInsertEligible) ||
+			d.stageHasDerivedIndexesLocked(spec.table) ||
+			t.meta.Schema == nil ||
+			spec.nCols != len(t.meta.Schema.Fields) {
+			d.mu.RUnlock()
+			break
+		}
+		fields := t.meta.Schema.Fields
+		// Map spec column order onto schema field order with zero allocations.
+		var fieldToSpec [simpleInsertMaxCols]int
+		for i := range spec.nCols {
+			fieldToSpec[i] = -1
+		}
+		for fi := range fields {
+			f := &fields[fi]
+			if len(f.Path) < 2 || f.Path[0] != '/' {
+				d.mu.RUnlock()
+				return nil, false, nil
+			}
+			colName := f.Path[1:]
+			if strings.IndexByte(colName, '/') >= 0 || strings.IndexByte(colName, '"') >= 0 {
+				d.mu.RUnlock()
+				return nil, false, nil
+			}
+			matched := -1
+			for si := range spec.nCols {
+				if spec.cols[si] == colName {
+					matched = si
+					break
+				}
+			}
+			if matched < 0 || fieldToSpec[matched] >= 0 {
+				d.mu.RUnlock()
+				return nil, false, nil
+			}
+			fieldToSpec[matched] = fi
+			lit := &spec.values[matched]
+			switch lit.kind {
+			case simpleInsertLitInt:
+				if f.SQLType != "" && !strings.EqualFold(f.SQLType, "int") &&
+					!strings.EqualFold(f.SQLType, "integer") &&
+					!strings.EqualFold(f.SQLType, "bigint") &&
+					!strings.EqualFold(f.SQLType, "smallint") {
+					d.mu.RUnlock()
+					return nil, false, nil
+				}
+			case simpleInsertLitText:
+				if f.SQLType != "" && !strings.EqualFold(f.SQLType, "text") &&
+					!strings.EqualFold(f.SQLType, "varchar") {
+					d.mu.RUnlock()
+					return nil, false, nil
+				}
+				// Bail out if JSON escaping is required or text is invalid UTF-8.
+				for k := 0; k < len(lit.text); k++ {
+					b := lit.text[k]
+					if b < 0x20 || b == '"' || b == '\\' || b >= 0x80 {
+						d.mu.RUnlock()
+						return nil, false, nil
+					}
+				}
+			default:
+				d.mu.RUnlock()
+				return nil, false, nil
+			}
+		}
+		// Encode canonical JSON object directly into reusable connection buffer.
+		buf := c.flatInsertBuf[:0]
+		buf = append(buf, '{')
+		for si := range spec.nCols {
+			if si > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, '"')
+			buf = append(buf, spec.cols[si]...)
+			buf = append(buf, '"', ':')
+			lit := &spec.values[si]
+			if lit.kind == simpleInsertLitInt {
+				buf = strconv.AppendInt(buf, lit.i64, 10)
+			} else {
+				buf = append(buf, '"')
+				buf = append(buf, lit.text...)
+				buf = append(buf, '"')
+			}
+		}
+		buf = append(buf, '}')
+		c.flatInsertBuf = buf
+		limits, err := tableMutationLimits(t)
+		if err != nil {
+			d.mu.RUnlock()
+			return nil, true, err
+		}
+		if len(buf) > limits.MaxDocumentBytes {
+			d.mu.RUnlock()
+			return nil, true, durable.ErrDocumentTooLarge
+		}
+		key, _, err := appendDocumentKey(c.insertKeyRaw[:0], buf, t.meta.PrimaryKey, t.primary, limits.MaxKeyBytes)
+		if err != nil {
+			d.mu.RUnlock()
+			return nil, false, nil
+		}
+		c.insertKeyRaw = key
+		keyStr := byteview.String(key)
+		waitCh, acquired := tryAcquireInflightKey(t, keyStr)
+		if !acquired {
+			d.mu.RUnlock()
+			select {
+			case <-waitCh:
+			case <-ctx.Done():
+				return nil, true, ctx.Err()
+			}
+			continue
+		}
+		found, err := t.collection.ContainsKey(key)
+		if err != nil {
+			d.mu.RUnlock()
+			releaseInflightKey(t, keyStr)
+			return nil, true, err
+		}
+		if found {
+			d.mu.RUnlock()
+			releaseInflightKey(t, keyStr)
+			return nil, true, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
+		}
+		col := t.collection
+		// Release db.mu.RLock before the durable Put so any concurrent brief
+		// db.mu.Lock (e.g. READ COMMITTED refresh or conflict drain) cannot
+		// convoy arriving writers behind F_FULLFSYNC/fsync. inflightKey keeps
+		// duplicate-PK checks on this key serialized, and durable.Table.Close
+		// waits on mutationWait before releasing storage.
+		d.mu.RUnlock()
+		_, err = col.Put(key, buf)
+		published := err == nil || errors.Is(err, durable.ErrCommitOutcomeUnknown)
+		drainNow := false
+		if published {
+			d.mu.RLock()
+			if !d.closed && d.tables[spec.table] == t && (len(t.conflicts.clock.Active) != 0 || t.conflicts.driverArmed) {
+				drainNow = enqueuePendingConflict(d, spec.table, t, string(key), nil, 0)
+			}
+			d.mu.RUnlock()
+		}
+		if drainNow {
+			d.mu.Lock()
+			d.drainPendingConflictsLocked()
+			d.mu.Unlock()
+		}
+		releaseInflightKey(t, keyStr)
+		if err != nil {
+			return nil, true, mapDurableUniqueConstraintError(err)
+		}
+		return affectedResult(1), true, nil
+	}
 	if err := lockContext(ctx, &d.mu); err != nil {
 		return nil, true, err
 	}
@@ -1278,6 +1449,7 @@ func (c *conn) tryExecSimpleInsertLiteral(ctx context.Context, src string) (sqld
 			d.mu.Unlock()
 		}
 	}()
+	d.drainPendingConflictsLocked()
 	if d.closed {
 		return nil, false, nil
 	}
@@ -1288,116 +1460,14 @@ func (c *conn) tryExecSimpleInsertLiteral(ctx context.Context, src string) (sqld
 	if t == nil || t.meta == nil {
 		return nil, false, nil
 	}
-	if d.rbac.Load() != nil ||
-		t.collection == nil ||
-		!t.meta.tableCaps().Has(TableCapSimpleInsertEligible) ||
-		d.stageHasDerivedIndexesLocked(spec.table) ||
-		t.meta.Schema == nil ||
-		spec.nCols != len(t.meta.Schema.Fields) {
-		if res, handled, derr := c.tryExecSimpleInsertWithGenLocked(ctx, d, t, &spec); handled {
-			return res, true, derr
-		}
-		meta := t.meta
-		epoch := d.layoutEpoch.Load()
-		locked = false
-		d.mu.Unlock()
-		return c.execSimpleInsertTemplate(ctx, &spec, meta, epoch)
+	if res, handled, derr := c.tryExecSimpleInsertWithGenLocked(ctx, d, t, &spec); handled {
+		return res, true, derr
 	}
-	fields := t.meta.Schema.Fields
-	// Map spec column order onto schema field order with zero allocations.
-	var fieldToSpec [simpleInsertMaxCols]int
-	for i := range spec.nCols {
-		fieldToSpec[i] = -1
-	}
-	for fi := range fields {
-		f := &fields[fi]
-		if len(f.Path) < 2 || f.Path[0] != '/' {
-			return nil, false, nil
-		}
-		colName := f.Path[1:]
-		if strings.IndexByte(colName, '/') >= 0 || strings.IndexByte(colName, '"') >= 0 {
-			return nil, false, nil
-		}
-		matched := -1
-		for si := range spec.nCols {
-			if spec.cols[si] == colName {
-				matched = si
-				break
-			}
-		}
-		if matched < 0 || fieldToSpec[matched] >= 0 {
-			return nil, false, nil
-		}
-		fieldToSpec[matched] = fi
-		lit := &spec.values[matched]
-		switch lit.kind {
-		case simpleInsertLitInt:
-			if f.SQLType != "" && !strings.EqualFold(f.SQLType, "int") &&
-				!strings.EqualFold(f.SQLType, "integer") &&
-				!strings.EqualFold(f.SQLType, "bigint") &&
-				!strings.EqualFold(f.SQLType, "smallint") {
-				return nil, false, nil
-			}
-		case simpleInsertLitText:
-			if f.SQLType != "" && !strings.EqualFold(f.SQLType, "text") &&
-				!strings.EqualFold(f.SQLType, "varchar") {
-				return nil, false, nil
-			}
-			// Bail out if JSON escaping is required or text is invalid UTF-8.
-			for k := 0; k < len(lit.text); k++ {
-				b := lit.text[k]
-				if b < 0x20 || b == '"' || b == '\\' || b >= 0x80 {
-					return nil, false, nil
-				}
-			}
-		default:
-			return nil, false, nil
-		}
-	}
-	// Encode canonical JSON object directly into reusable connection buffer.
-	buf := c.flatInsertBuf[:0]
-	buf = append(buf, '{')
-	for si := range spec.nCols {
-		if si > 0 {
-			buf = append(buf, ',')
-		}
-		buf = append(buf, '"')
-		buf = append(buf, spec.cols[si]...)
-		buf = append(buf, '"', ':')
-		lit := &spec.values[si]
-		if lit.kind == simpleInsertLitInt {
-			buf = strconv.AppendInt(buf, lit.i64, 10)
-		} else {
-			buf = append(buf, '"')
-			buf = append(buf, lit.text...)
-			buf = append(buf, '"')
-		}
-	}
-	buf = append(buf, '}')
-	c.flatInsertBuf = buf
-	limits, err := tableMutationLimits(t)
-	if err != nil {
-		return nil, true, err
-	}
-	if len(buf) > limits.MaxDocumentBytes {
-		return nil, true, durable.ErrDocumentTooLarge
-	}
-	key, _, err := appendDocumentKey(c.insertKeyRaw[:0], buf, t.meta.PrimaryKey, t.primary, limits.MaxKeyBytes)
-	if err != nil {
-		return nil, false, nil
-	}
-	c.insertKeyRaw = key
-	found, err := t.collection.ContainsKey(key)
-	if err != nil {
-		return nil, true, err
-	}
-	if found {
-		return nil, true, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
-	}
-	if _, err := t.collection.Put(key, buf); err != nil {
-		return nil, true, mapDurableUniqueConstraintError(err)
-	}
-	return affectedResult(1), true, nil
+	meta := t.meta
+	epoch := d.layoutEpoch.Load()
+	locked = false
+	d.mu.Unlock()
+	return c.execSimpleInsertTemplate(ctx, &spec, meta, epoch)
 }
 
 func (c *conn) Begin() (sqldriver.Tx, error) {
