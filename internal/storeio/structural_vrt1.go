@@ -578,6 +578,26 @@ func (o rawOffsetIndex) rowBounds(r int) (int, int, bool) {
 	return start, start + o.rowLen(r), true
 }
 
+func (c *StructuralColumn) vrt1RowLen(row int) (int, bool) {
+	m := &c.vrt
+	n := m.minLen
+	if m.flags&vrt1FlagHasTail == 0 {
+		return n, true
+	}
+	if m.tailFSST {
+		s, e, ok := m.fsst.offsets.rowBounds(row)
+		if !ok || e > len(m.fsst.data) {
+			return 0, false
+		}
+		return n + m.fsst.decodedLen(m.fsst.data[s:e]), true
+	}
+	s, e, ok := m.tailRaw.rowBounds(row)
+	if !ok || e > len(m.tailData) {
+		return 0, false
+	}
+	return n + (e - s), true
+}
+
 func (c *StructuralColumn) decodeVRT1Row(dst []byte, row int) ([]byte, error) {
 	body := c.raw[structuralHdrLen:]
 	m := &c.vrt

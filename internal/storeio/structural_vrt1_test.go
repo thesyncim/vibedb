@@ -80,18 +80,25 @@ func TestStructuralVRT1RoundTripAndCompression(t *testing.T) {
 				if !bytes.Equal(dst, want) {
 					t.Fatalf("row %d mismatch:\n got=%x\nwant=%x", i, dst, want)
 				}
+				gotLen, lenOK := col.rowLen(i)
+				if !lenOK || gotLen != len(want) {
+					t.Fatalf("rowLen(%d) = (%d, %v), want (%d, true)", i, gotLen, lenOK, len(want))
+				}
 			}
 			ratio := float64(rawBytes) / float64(len(enc.data))
 			t.Logf("%s: raw=%d compressed=%d (%.2fx smaller)", tc.name, rawBytes, len(enc.data), ratio)
 			if tc.rows >= 64 && ratio < 2.0 {
 				t.Fatalf("%s compression ratio too low: %.2fx (want >= 2.0x)", tc.name, ratio)
 			}
-			// Warm random-access decode must allocate 0 B/0.
+			// Warm random-access decode and rowLen must allocate 0 B/0.
 			if a := testing.AllocsPerRun(50, func() {
 				var err error
 				dst, err = col.DecodeRow(dst[:0], tc.rows/2)
 				if err != nil || len(dst) == 0 {
 					t.Fatal(err)
+				}
+				if gotLen, lenOK := col.rowLen(tc.rows / 2); !lenOK || gotLen != len(dst) {
+					t.Fatalf("rowLen mismatch: (%d, %v) vs %d", gotLen, lenOK, len(dst))
 				}
 			}); a != 0 {
 				t.Fatalf("DecodeRow warm allocs = %.2f, want 0", a)
