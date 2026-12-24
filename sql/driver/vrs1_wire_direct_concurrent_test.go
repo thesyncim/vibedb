@@ -1088,3 +1088,13 @@ func BenchmarkWireFrameRange64(b *testing.B) {
 		}
 	})
 }
+
+func TestVRS1FactColCacheGetColTryNonBlocking(t *testing.T) {
+	var fc vrs1FactColCache
+	fc.buildMu.Lock()
+	cb, ok, err := fc.getColTry(0, durable.TypedColInt64)
+	fc.buildMu.Unlock()
+	if err != nil || ok || cb != nil {
+		t.Fatalf("getColTry under contended buildMu = (%v, %v, %v), want (nil, false, nil)", cb, ok, err)
+	}
+}

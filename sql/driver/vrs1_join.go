@@ -158,6 +158,66 @@ func (fc *vrs1FactColCache) getCol(col int, kind durable.TypedColumnKind) (*vrs1
 	return &fc.cols[len(fc.cols)-1].buf, nil
 }
 
+// getColTry returns a cached column buffer without blocking if another
+// goroutine is currently decoding a cold column into fc. Returns ok=false on
+// lock contention so concurrent PointPK readers can serve directly from raw
+// storage instead of stalling on buildMu.
+func (fc *vrs1FactColCache) getColTry(col int, kind durable.TypedColumnKind) (*vrs1ColBuf, bool, error) {
+	fc.colMu.RLock()
+	for i := range fc.cols {
+		if fc.cols[i].col == col {
+			cb := &fc.cols[i].buf
+			fc.colMu.RUnlock()
+			return cb, true, nil
+		}
+	}
+	fc.colMu.RUnlock()
+
+	if !fc.buildMu.TryLock() {
+		return nil, false, nil
+	}
+	defer fc.buildMu.Unlock()
+	fc.colMu.RLock()
+	for i := range fc.cols {
+		if fc.cols[i].col == col {
+			cb := &fc.cols[i].buf
+			fc.colMu.RUnlock()
+			return cb, true, nil
+		}
+	}
+	fc.colMu.RUnlock()
+
+	var buf vrs1ColBuf
+	buf.kind = kind
+	var sc storeio.VRT1StripeScratch
+	var err error
+	switch kind {
+	case durable.TypedColInt64, durable.TypedColTimestamp:
+		buf.ints, buf.nulls, err = fc.owner.ProjectInt64ColumnInto(nil, nil, col)
+	case durable.TypedColFloat64:
+		buf.floats, buf.nulls, err = fc.owner.ProjectFloat64ColumnInto(nil, nil, col, &sc)
+	case durable.TypedColBool:
+		buf.bools, buf.nulls, err = fc.owner.ProjectBoolColumnInto(nil, nil, col)
+	case durable.TypedColText:
+		buf.tBytes, buf.tSpans, buf.nulls, err = fc.owner.ProjectTextColumnInto(nil, nil, nil, col, &sc)
+	default:
+		return nil, false, durable.ErrTableVRS1Schema
+	}
+	if err != nil {
+		return nil, false, err
+	}
+
+	fc.colMu.Lock()
+	defer fc.colMu.Unlock()
+	for i := range fc.cols {
+		if fc.cols[i].col == col {
+			return &fc.cols[i].buf, true, nil
+		}
+	}
+	fc.cols = append(fc.cols, vrs1CachedDimCol{col: col, buf: buf})
+	return &fc.cols[len(fc.cols)-1].buf, true, nil
+}
+
 const vrs1JoinFactCacheMaxEntries = 16
 
 type vrs1FactCacheKey struct {

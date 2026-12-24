@@ -34,13 +34,16 @@ const (
 )
 
 const (
-	reactorScratchSize     = 64 << 10
-	reactorMaxIdleTickMS   = 100
-	reactorMinIdleTimeout  = 200 * time.Millisecond
-	reactorQueueCap        = 512
-	reactorTimeoutWaitStep = 100
-	reactorMaxFlatFD       = 65536
-	reactorInitialFlatFD   = 128
+	reactorScratchSize      = 64 << 10
+	reactorMaxIdleTickMS    = 100
+	reactorMinIdleTimeout   = 200 * time.Millisecond
+	reactorQueueCap         = 512
+	reactorTimeoutWaitStep  = 100
+	reactorMaxFlatFD        = 65536
+	reactorInitialFlatFD    = 128
+	reactorSoloMaxConns     = 2
+	reactorSoloSpinBudget   = 20 * time.Microsecond
+	reactorSoloSpinCheckMod = 16
 )
 
 type reactorTimeoutErr struct{}
@@ -77,11 +80,12 @@ func reactorDeadlineToNano(t time.Time) int64 {
 // read-only PGv3 connections with zero per-connection goroutines and zero
 // LockOSThread pinning.
 type reactorPool struct {
-	mu        sync.RWMutex
-	shards    []*reactorShard
-	nextShard atomic.Uint64
-	wg        sync.WaitGroup
-	closed    atomic.Bool
+	mu          sync.RWMutex
+	shards      []*reactorShard
+	nextShard   atomic.Uint64
+	activeConns atomic.Int64
+	wg          sync.WaitGroup
+	closed      atomic.Bool
 }
 
 func newReactorPool(n int) *reactorPool {
@@ -228,6 +232,7 @@ func (p *reactorPool) handOff(sess *session, origConn net.Conn) bool {
 	}
 	sess.handedOff = true
 	sess.conn = rc
+	p.activeConns.Add(1)
 	sess.r.br.Reset(rc)
 	sess.w.bw.Reset(rc)
 	sess.w.beforeWrite = func() {
@@ -490,17 +495,59 @@ func drainInlineFrames(sess *session, data, out []byte) ([]byte, int) {
 	return out, pos
 }
 
+func (sh *reactorShard) trySoloReadSpin(rc *reactorConn) (data []byte, ok bool, closed bool) {
+	deadline := time.Now().Add(reactorSoloSpinBudget)
+	for spin := 0; ; spin++ {
+		if spin&reactorSoloSpinCheckMod == 0 {
+			if rc.closed.Load() || sh.pool.closed.Load() ||
+				sh.pool.activeConns.Load() > reactorSoloMaxConns ||
+				len(sh.addCh) > 0 ||
+				(spin > 0 && !time.Now().Before(deadline)) {
+				return nil, false, false
+			}
+		}
+		rn, rerr := unix.Read(rc.fd, sh.rxBuf[:])
+		if rn > 0 {
+			return sh.rxBuf[:rn], true, false
+		}
+		if rn == 0 {
+			return nil, false, true
+		}
+		if rerr != unix.EAGAIN && rerr != unix.EWOULDBLOCK && rerr != unix.EINTR {
+			return nil, false, true
+		}
+	}
+}
+
 func (sh *reactorShard) run() {
 	defer sh.pool.wg.Done()
 	defer sh.poller.close()
+	var lastReadRC *reactorConn
 	for {
 		sh.drainAddCh()
 		if sh.pool.closed.Load() {
+			lastReadRC = nil
 			sh.closeAllConns()
 			sh.drainAddCh()
 			if sh.connCount == 0 {
 				return
 			}
+		}
+		if lastReadRC != nil && sh.connCount == 1 && sh.pool.activeConns.Load() <= reactorSoloMaxConns && len(sh.addCh) == 0 {
+			rc := lastReadRC
+			if data, ok, eof := sh.trySoloReadSpin(rc); eof {
+				lastReadRC = nil
+				sh.detachConn(rc)
+				go rc.finalize()
+				continue
+			} else if ok {
+				if sh.processReadData(rc, data) {
+					continue
+				}
+				lastReadRC = nil
+				continue
+			}
+			lastReadRC = nil
 		}
 		var n int
 		var err error
@@ -510,6 +557,7 @@ func (sh *reactorShard) run() {
 			sh.closeAllConns()
 			return
 		}
+		lastReadRC = nil
 		for i := range n {
 			fd, kind := sh.poller.eventAt(i)
 			if kind == reactorEventWake {
@@ -527,7 +575,9 @@ func (sh *reactorShard) run() {
 			if kind == reactorEventWrite {
 				sh.handleWrite(rc)
 			} else if kind == reactorEventRead {
-				sh.handleRead(rc)
+				if sh.handleRead(rc) && n == 1 {
+					lastReadRC = rc
+				}
 			}
 		}
 		if sh.timedConns > 0 {
@@ -608,7 +658,10 @@ func (sh *reactorShard) handleRead(rc *reactorConn) bool {
 		}
 		data = sh.rxBuf[:rn]
 	}
+	return sh.processReadData(rc, data)
+}
 
+func (sh *reactorShard) processReadData(rc *reactorConn, data []byte) bool {
 	if rc.sess.idleSessionTimeout > 0 {
 		rc.idleDeadlineNS = time.Now().Add(rc.sess.idleSessionTimeout).UnixNano()
 	}
@@ -725,27 +778,50 @@ func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probe
 		if rc.closed.Load() || sh.pool.closed.Load() || sess.notifyPending.Load() {
 			return true, true
 		}
-		waitMS := reactorStickyPollStepMS
-		if rc.idleDeadlineNS != 0 {
-			rem := rc.idleDeadlineNS - time.Now().UnixNano()
-			if rem <= 0 {
+		var rn int
+		var rerr error
+		gotRead := false
+		if sh.pool.activeConns.Load() <= reactorSoloMaxConns {
+			deadline := time.Now().Add(reactorSoloSpinBudget)
+			for spin := 0; ; spin++ {
+				if spin&reactorSoloSpinCheckMod == 0 {
+					if rc.closed.Load() || sh.pool.closed.Load() || sess.notifyPending.Load() {
+						return true, true
+					}
+					if sh.pool.activeConns.Load() > reactorSoloMaxConns || (spin > 0 && !time.Now().Before(deadline)) {
+						break
+					}
+				}
+				rn, rerr = unix.Read(rc.fd, rxBuf[:])
+				if rn != -1 || (rerr != unix.EAGAIN && rerr != unix.EWOULDBLOCK && rerr != unix.EINTR) {
+					gotRead = true
+					break
+				}
+			}
+		}
+		if !gotRead {
+			waitMS := reactorStickyPollStepMS
+			if rc.idleDeadlineNS != 0 {
+				rem := rc.idleDeadlineNS - time.Now().UnixNano()
+				if rem <= 0 {
+					return true, true
+				}
+				if ms := int((rem + 999999) / 1e6); ms < waitMS {
+					if ms < 1 {
+						ms = 1
+					}
+					waitMS = ms
+				}
+			}
+			n, err := reactorPollFD(rc.fd, reactorPollRead, waitMS)
+			if err != nil || n <= 0 {
 				return true, true
 			}
-			if ms := int((rem + 999999) / 1e6); ms < waitMS {
-				if ms < 1 {
-					ms = 1
-				}
-				waitMS = ms
+			if rc.closed.Load() || sh.pool.closed.Load() || sess.notifyPending.Load() {
+				return true, true
 			}
+			rn, rerr = unix.Read(rc.fd, rxBuf[:])
 		}
-		n, err := reactorPollFD(rc.fd, reactorPollRead, waitMS)
-		if err != nil || n <= 0 {
-			return true, true
-		}
-		if rc.closed.Load() || sh.pool.closed.Load() || sess.notifyPending.Load() {
-			return true, true
-		}
-		rn, rerr := unix.Read(rc.fd, rxBuf[:])
 		if rn == 0 {
 			return false, false
 		}
@@ -898,6 +974,9 @@ func (rc *reactorConn) finalize() {
 		}
 		rc.closeMu.Unlock()
 		if rc.sess != nil {
+			if rc.shard != nil && rc.shard.pool != nil {
+				rc.shard.pool.activeConns.Add(-1)
+			}
 			rc.sess.release()
 			if srv := rc.sess.server; srv != nil {
 				srv.unregister(rc.sess)
