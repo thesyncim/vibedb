@@ -28,10 +28,11 @@ const groupCommitBurstHold = 500 * time.Microsecond
 // begins.
 const groupCommitBurstWait = 450 * time.Microsecond
 
-// On fsync/fdatasync (~20µs), sleeping 200-250µs wastes 10× the barrier cost.
+// On fsync/fdatasync (~20-30µs), sleeping 200-250µs wastes 8-10× the barrier
+// cost; 60µs/40µs catches 16-connection PGWire waves without oversleeping.
 const (
-	groupCommitBurstHoldFastSync = 20 * time.Microsecond
-	groupCommitBurstWaitFastSync = 10 * time.Microsecond
+	groupCommitBurstHoldFastSync = 60 * time.Microsecond
+	groupCommitBurstWaitFastSync = 40 * time.Microsecond
 )
 
 func groupCommitBurstHoldForSync() time.Duration {

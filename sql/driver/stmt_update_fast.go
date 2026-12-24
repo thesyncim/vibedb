@@ -10,6 +10,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const (
@@ -125,63 +126,97 @@ func (p *Prepared) ExecDirectPGv3Int64(
 	}
 
 	assign := &upd.Assignments[0]
-	col := assign.Column
-	if col == "" {
+	targetCol := assign.Column
+	if targetCol == "" {
 		return 0, false, nil
 	}
 
-	db.mu.Lock()
-	if db.closed {
-		db.mu.Unlock()
-		return 0, false, nil
-	}
 	tableName := upd.Table
-	tbl := db.tables[tableName]
-	if tbl == nil || tbl.collection == nil || tbl.meta == nil || tbl.isColumnar() {
-		db.mu.Unlock()
-		return 0, false, nil
-	}
-	if db.hasReferencingForeignKeysLocked(tableName) ||
-		(db.rangeIdx != nil && db.rangeIdx.hasExcludes(tableName)) {
-		db.mu.Unlock()
-		return 0, false, nil
-	}
-	epoch := db.layoutEpoch.Load()
-	entry, cached := fastIntUpdateCache.lookup(tableName, col, tbl.meta, epoch, tbl)
-	if !cached {
-		var ok bool
-		entry, ok = validateFastIntUpdateCol(tableName, col, tbl, epoch)
-		if !ok {
-			db.mu.Unlock()
+	var tbl *table
+	var col *durable.Table
+	var pkKey []byte
+	var keyStr string
+	var fieldKey []byte
+	var op durable.FieldDeltaOp
+	var operand int64
+	for {
+		db.mu.RLock()
+		if db.closed || db.catalogNeedsSettleLocked() {
+			db.mu.RUnlock()
 			return 0, false, nil
 		}
-		fastIntUpdateCache.store(entry)
+		tbl = db.tables[tableName]
+		if tbl == nil || tbl.collection == nil || tbl.meta == nil || tbl.isColumnar() {
+			db.mu.RUnlock()
+			return 0, false, nil
+		}
+		if db.hasReferencingForeignKeysLocked(tableName) ||
+			(db.rangeIdx != nil && db.rangeIdx.hasExcludes(tableName)) {
+			db.mu.RUnlock()
+			return 0, false, nil
+		}
+		epoch := db.layoutEpoch.Load()
+		entry, cached := fastIntUpdateCache.lookup(tableName, targetCol, tbl.meta, epoch, tbl)
+		if !cached {
+			var ok bool
+			entry, ok = validateFastIntUpdateCol(tableName, targetCol, tbl, epoch)
+			if !ok {
+				db.mu.RUnlock()
+				return 0, false, nil
+			}
+			fastIntUpdateCache.store(entry)
+		}
+		var pkParamIdx int
+		var ok bool
+		op, pkParamIdx, operand, ok = matchFastIntUpdateOperands(upd, assign, entry, params, paramCount)
+		if !ok {
+			db.mu.RUnlock()
+			return 0, false, nil
+		}
+		pkKey = orderedkey.AppendInt64Ascending(c.pointKeyRaw[:0], params[pkParamIdx])
+		c.pointKeyRaw = pkKey
+		if len(pkKey) == 0 {
+			db.mu.RUnlock()
+			return 0, false, nil
+		}
+		keyStr = byteview.String(pkKey)
+		waitCh, acquired := tryAcquireInflightKey(tbl, keyStr)
+		if !acquired {
+			db.mu.RUnlock()
+			if ctx != nil {
+				select {
+				case <-waitCh:
+				case <-ctx.Done():
+					return 0, false, ctx.Err()
+				}
+			} else {
+				<-waitCh
+			}
+			continue
+		}
+		col = tbl.collection
+		fieldKey = entry.fieldKey
+		db.mu.RUnlock()
+		break
 	}
-
-	op, pkParamIdx, operand, ok := matchFastIntUpdateOperands(upd, assign, entry, params, paramCount)
-	if !ok {
+	h, updated, derr := col.UpdateJSONIntFieldDirect(pkKey, fieldKey, op, operand)
+	drainNow := false
+	if h && updated && derr == nil {
+		db.mu.RLock()
+		if !db.closed && db.tables[tableName] == tbl && len(tbl.conflicts.clock.Active) != 0 {
+			drainNow = enqueuePendingConflict(db, tableName, tbl, string(pkKey), nil, 0)
+		}
+		db.mu.RUnlock()
+	}
+	if drainNow {
+		db.mu.Lock()
+		db.drainPendingConflictsLocked()
 		db.mu.Unlock()
-		return 0, false, nil
 	}
-
-	var keyBuf [64]byte
-	pkKey := orderedkey.AppendInt64Ascending(keyBuf[:0], params[pkParamIdx])
-	if len(pkKey) == 0 {
-		db.mu.Unlock()
-		return 0, false, nil
-	}
-	h, updated, derr := tbl.collection.UpdateJSONIntFieldDirect(pkKey, entry.fieldKey, op, operand)
+	releaseInflightKey(tbl, keyStr)
 	if !h || derr != nil {
-		db.mu.Unlock()
 		return 0, false, derr
 	}
-	if updated {
-		if !tbl.conflicts.recordWriteIfNoActive() {
-			keyCopy := [1]string{string(pkKey)}
-			tbl.conflicts.recordKeys(keyCopy[:])
-		}
-	}
-	db.mu.Unlock()
 	if updated {
 		return 1, true, nil
 	}
