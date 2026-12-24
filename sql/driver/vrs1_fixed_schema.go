@@ -41,13 +41,7 @@ const (
 // nested paths, or mixed union types cleanly return ok=false and continue on
 // the standard JSON path.
 func compileTableVRS1Schema(meta *tableMeta) (schema *durable.TypedTupleSchema, pkCol int, names []string, ok bool) {
-	if meta == nil || meta.Schema == nil || len(meta.Schema.Fields) == 0 || len(meta.Schema.Fields) > durable.MaxTypedTupleColumns {
-		return nil, -1, nil, false
-	}
-	if meta.isMaterializedView() || meta.isUnpopulatedMatView() {
-		return nil, -1, nil, false
-	}
-	if len(meta.PrimaryKeys) > 1 {
+	if meta == nil || !meta.tableCaps().Has(TableCapVRS1Eligible) {
 		return nil, -1, nil, false
 	}
 	specs := make([]durable.TypedColumnSpec, 0, len(meta.Schema.Fields))
@@ -1416,7 +1410,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 	c := s.conn
 	c.db.mu.RLock()
 	t := c.db.tables[tableName]
-	if t == nil || t.collection == nil || t.meta == nil || t.meta.isUnpopulatedMatView() || t.meta.isMaterializedView() {
+	if t == nil || t.collection == nil || t.meta == nil || !t.meta.tableCaps().Has(TableCapNotMatView|TableCapPopulated) {
 		c.db.mu.RUnlock()
 		return nil, false, nil
 	}

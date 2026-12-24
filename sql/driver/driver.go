@@ -1280,18 +1280,13 @@ func (c *conn) tryExecSimpleInsertLiteral(ctx context.Context, src string) (sqld
 		return nil, true, err
 	}
 	t := d.tables[spec.table]
-	if t == nil || t.collection == nil || t.meta == nil || t.meta.Schema == nil ||
-		t.isColumnar() || t.meta.isMaterializedView() ||
-		len(t.meta.PrimaryKeys) != 0 ||
-		len(t.meta.Indexes) != 0 ||
-		len(t.meta.Triggers) != 0 ||
-		len(t.meta.Checks) != 0 ||
-		len(t.meta.ForeignKeys) != 0 ||
+	if t == nil || t.collection == nil || t.meta == nil ||
+		!t.meta.tableCaps().Has(TableCapSimpleInsertEligible) ||
 		d.stageHasDerivedIndexesLocked(spec.table) {
 		return nil, false, nil
 	}
 	fields := t.meta.Schema.Fields
-	if spec.nCols != len(fields) || spec.nCols > simpleInsertMaxCols {
+	if spec.nCols != len(fields) {
 		return nil, false, nil
 	}
 	// Map spec column order onto schema field order with zero allocations.
@@ -1301,9 +1296,6 @@ func (c *conn) tryExecSimpleInsertLiteral(ctx context.Context, src string) (sqld
 	}
 	for fi := range fields {
 		f := &fields[fi]
-		if f.GeneratedExpr != "" || f.DefaultSQL != "" || f.Identity != "" {
-			return nil, false, nil
-		}
 		if len(f.Path) < 2 || f.Path[0] != '/' {
 			return nil, false, nil
 		}

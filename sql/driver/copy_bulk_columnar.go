@@ -159,12 +159,8 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 		db.mu.Unlock()
 		return nil, false, nil
 	}
-	tbl := layout.incarnation
-	meta := tbl.meta
-	if meta == nil || meta.Schema == nil || tbl.isColumnar() ||
-		len(layout.primaryKeys) > 1 || layout.primaryKey == "" ||
-		len(meta.Indexes) > 0 || len(meta.Triggers) > 0 ||
-		len(meta.Checks) > 0 || len(meta.ForeignKeys) > 0 {
+	meta := layout.incarnation.meta
+	if meta == nil || !layout.caps.Has(TableCapCopyBulkEligible) {
 		db.mu.Unlock()
 		return nil, false, nil
 	}
@@ -202,10 +198,6 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 		f := &fields[i]
 		fName, okPath := unescapeTopLevelPointerKey(f.Path)
 		if !okPath {
-			db.mu.Unlock()
-			return nil, false, nil
-		}
-		if f.GeneratedExpr != "" || f.Identity != "" {
 			db.mu.Unlock()
 			return nil, false, nil
 		}
