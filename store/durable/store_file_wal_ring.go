@@ -2,7 +2,6 @@ package durable
 
 import (
 	"bytes"
-	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -472,22 +471,7 @@ func (c *Table) runWALRingLeader(ring *walRing, self *walRingSlot) {
 	for {
 		if prev := int(ring.lastBatchSize.Load()); prev >= 2 {
 			target := min(prev-1, walRingMaxBatch-1)
-			_, wait := walRingTimings()
-			deadline := time.Now().Add(wait)
-			for spin := 0; ; spin++ {
-				if int(ring.queueLen.Load()) >= target {
-					break
-				}
-				remaining := time.Until(deadline)
-				if remaining <= 0 {
-					break
-				}
-				if spin < 32 || remaining <= 20*time.Microsecond {
-					runtime.Gosched()
-				} else {
-					time.Sleep(20 * time.Microsecond)
-				}
-			}
+			awaitCombinerWave(&ring.queueLen, target, nil)
 		}
 
 		ring.mu.Lock()

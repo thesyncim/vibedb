@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/pageio"
@@ -28,11 +29,13 @@ const groupCommitBurstHold = 500 * time.Microsecond
 // begins.
 const groupCommitBurstWait = 450 * time.Microsecond
 
-// On fsync/fdatasync (~20-30µs), sleeping 200-250µs wastes 8-10× the barrier
-// cost; 60µs/40µs catches 16-connection PGWire waves without oversleeping.
+// On fsync/fdatasync (~20-30µs), sleeping 20µs wastes most of the barrier cost;
+// instead use a zero-sleep adaptive quiet-gap spin capped at 15µs so active
+// 16-connection waves coalesce fully while idle or sparse waves exit fast.
 const (
-	groupCommitBurstHoldFastSync = 60 * time.Microsecond
-	groupCommitBurstWaitFastSync = 40 * time.Microsecond
+	groupCommitBurstHoldFastSync = 25 * time.Microsecond
+	groupCommitBurstWaitFastSync = 15 * time.Microsecond
+	groupCommitQuietGapFastSync  = 3 * time.Microsecond
 )
 
 func groupCommitBurstHoldForSync() time.Duration {
@@ -140,27 +143,69 @@ func (c *primaryMutationCombiner) lookupOrInsertGroupCommitPresence(
 // batch. After releasing c.writer, the leader signals all followers in the
 // batch and, if more waiters are already queued, transfers leadership and the
 // mutationWait token directly to queue[0] before returning its own result.
-func (c *Table) waitGroupCommitBurst(targetFollowers int) {
-	combiner := c.mutationCombiner
-	if targetFollowers <= 0 || combiner.closedFlag.Load() ||
-		int(combiner.queueLen.Load()) >= targetFollowers {
+// awaitCombinerWave waits briefly for queued followers to catch up before the
+// leader acquires the writer lock. On F_FULLFSYNC (3-4ms barriers) it sleeps
+// in 20µs slices up to 450µs; on fsync/fdatasync (~20-30µs barriers) it never
+// sleeps and exits early once arrivals pause for groupCommitQuietGapFastSync.
+func awaitCombinerWave(queueLen *atomic.Int32, target int, closed *atomic.Bool) {
+	if target <= 0 {
 		return
 	}
-	deadline := time.Now().Add(groupCommitBurstWaitForSync())
-	for spin := 0; ; spin++ {
-		if combiner.closedFlag.Load() || int(combiner.queueLen.Load()) >= targetFollowers {
-			return
-		}
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return
-		}
-		if spin < 32 || remaining <= 20*time.Microsecond {
-			runtime.Gosched()
-		} else {
-			time.Sleep(20 * time.Microsecond)
+	if closed != nil && closed.Load() {
+		return
+	}
+	if int(queueLen.Load()) >= target {
+		return
+	}
+	if pageio.EffectiveWALSyncMethod() == pageio.WALSyncFsyncWritethrough {
+		deadline := time.Now().Add(groupCommitBurstWait)
+		for spin := 0; ; spin++ {
+			if closed != nil && closed.Load() {
+				return
+			}
+			if int(queueLen.Load()) >= target {
+				return
+			}
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return
+			}
+			if spin < 32 || remaining <= 20*time.Microsecond {
+				runtime.Gosched()
+			} else {
+				time.Sleep(20 * time.Microsecond)
+			}
 		}
 	}
+	now := time.Now()
+	deadline := now.Add(groupCommitBurstWaitFastSync)
+	lastGrow := now
+	lastLen := queueLen.Load()
+	for {
+		if closed != nil && closed.Load() {
+			return
+		}
+		cur := queueLen.Load()
+		if int(cur) >= target {
+			return
+		}
+		now = time.Now()
+		if !now.Before(deadline) {
+			return
+		}
+		if cur > lastLen {
+			lastLen = cur
+			lastGrow = now
+		} else if now.Sub(lastGrow) >= groupCommitQuietGapFastSync {
+			return
+		}
+		runtime.Gosched()
+	}
+}
+
+func (c *Table) waitGroupCommitBurst(targetFollowers int) {
+	combiner := c.mutationCombiner
+	awaitCombinerWave(&combiner.queueLen, targetFollowers, &combiner.closedFlag)
 }
 
 func (c *Table) runGroupCommitLeader(self *primaryMutationRequest) {
