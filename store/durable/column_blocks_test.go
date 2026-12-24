@@ -1,6 +1,7 @@
 package durable
 
 import (
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -150,5 +151,63 @@ func TestColumnBlockShapes(t *testing.T) {
 	run()
 	if n := testing.AllocsPerRun(20, run); n != 0 {
 		t.Errorf("%v allocs per scan", n)
+	}
+}
+
+// Rows without columns are delivered as JSON documents even when the table
+// stores them as typed tuples, and decoding them does not allocate.
+func TestVisitColumnBlocksDeliversTypedRowsAsJSON(t *testing.T) {
+	_, table, schema := openPureVRT1TestTable(t, false)
+	defer table.Close()
+	const rows = 40
+	var want []string
+	for i := range rows {
+		raw, err := EncodeTypedTupleInto(nil, schema, []TypedValue{
+			{Kind: TypedColInt64, Int64: int64(i)}, {Kind: TypedColInt64, Int64: int64(i % 7)},
+			{Kind: TypedColInt64, Int64: int64(-i)}, {Kind: TypedColText, Text: []byte(fmt.Sprintf("body \"%d\"", i))},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := table.Put([]byte(fmt.Sprintf("k%03d", i)), raw); err != nil {
+			t.Fatal(err)
+		}
+		document, err := AppendVRT1AsCanonicalJSON(nil, schema, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, string(document))
+	}
+	snapshot, err := table.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+	filter, err := NewProjectionFilter([]string{"/id"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scratch ColumnBlockScratch
+	n, mismatch := 0, ""
+	visit := func(int, []storeio.ColumnBlock) error { return errors.New("typed rows have no columns") }
+	row := func(raw []byte) error {
+		if n >= rows || string(raw) != want[n] {
+			mismatch = fmt.Sprintf("row %d = %q", n, raw)
+		}
+		n++
+		return nil
+	}
+	read := func() {
+		n = 0
+		if _, err := snapshot.VisitColumnBlocks(filter, nil, nil, false, -1, 0, nil, &scratch, visit, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read()
+	if n != rows || mismatch != "" {
+		t.Fatalf("read %d rows, want %d; %s", n, rows, mismatch)
+	}
+	if allocs := testing.AllocsPerRun(20, read); allocs != 0 {
+		t.Fatalf("%v allocations per scan, want 0", allocs)
 	}
 }

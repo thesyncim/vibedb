@@ -57,6 +57,24 @@ func TestCopyExportDirectParity(t *testing.T) {
 
 			exec(`CREATE TABLE items (id BIGINT PRIMARY KEY, s2 SMALLINT, i4 INTEGER, f8 DOUBLE PRECISION, flag BOOLEAN, label TEXT, raw BYTEA, uid UUID, ts TIMESTAMPTZ)`)
 
+			// The simple INSERT path stores a new table's first row as a
+			// binary tuple, not JSON.
+			for i, row := range []string{`7, 'plain'`, `-7, ''`, `0, 'quote" comma, héllo'`} {
+				table := fmt.Sprintf("typed_%d", i)
+				exec(`CREATE TABLE ` + table + ` (id BIGINT PRIMARY KEY, grp INTEGER, body TEXT NOT NULL)`)
+				insert := func(id int) string {
+					return fmt.Sprintf(`INSERT INTO %s (id, grp, body) VALUES (%d, %s)`, table, id, row)
+				}
+				if n, handled, err := s.TryExecSimpleInsert(ctx, insert(0)); n != 1 || !handled || err != nil {
+					t.Fatalf("%s: n=%d handled=%v err=%v", insert(0), n, handled, err)
+				}
+				exec(insert(1))
+				for _, opts := range []string{"FORMAT text", "FORMAT csv, HEADER", "FORMAT binary"} {
+					checkCopyDirectMatchesStandard(t, ln.Addr().String(), table, opts, "(id, grp, body)")
+					checkCopyDirectMatchesStandard(t, ln.Addr().String(), table, opts, "(body, id)")
+				}
+			}
+
 			// 1. Empty table parity.
 			for _, opts := range []string{"FORMAT text", "FORMAT text, HEADER", "FORMAT csv", "FORMAT csv, HEADER", "FORMAT binary"} {
 				checkCopyDirectMatchesStandard(t, ln.Addr().String(), "items", opts, "(id, s2, i4, f8, flag, label, raw, uid, ts)")

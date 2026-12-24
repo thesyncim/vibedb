@@ -14,10 +14,12 @@ type ColumnBlockScratch struct {
 	lower    []byte
 	fallback []byte
 	overflow []byte
+	document []byte // a typed row as JSON
 
 	// The scan in progress.
 	cursor storeio.PrimaryGraphCursor
 	table  *Table
+	typed  *TypedTupleSchema // of the table's typed rows, or nil
 	bounds storeio.CommonPrimaryLeafBounds
 	row    func(raw []byte) error
 	inline func(raw []byte, overflow storeio.PageRef) error // readRow
@@ -39,12 +41,13 @@ func (s *ColumnBlockScratch) Scrub() {
 	clear(s.lower[:cap(s.lower)])
 	clear(s.fallback[:cap(s.fallback)])
 	clear(s.overflow[:cap(s.overflow)])
+	clear(s.document[:cap(s.document)])
 	s.storage.Scrub()
 }
 
 // Bytes reports the scratch's retained bytes.
 func (s *ColumnBlockScratch) Bytes() int64 {
-	return s.storage.Bytes() + int64(cap(s.lower)+cap(s.fallback)+cap(s.overflow))
+	return s.storage.Bytes() + int64(cap(s.lower)+cap(s.fallback)+cap(s.overflow)+cap(s.document))
 }
 
 // ColumnBlockResult counts the rows VisitColumnBlocks delivered; Native of
@@ -107,6 +110,7 @@ func (s *Snapshot) VisitColumnBlocks(
 		scratch.inline = scratch.readRow
 	}
 	scratch.table, scratch.bounds, scratch.row = s.collection, leafBounds, row
+	scratch.typed = s.collection.TypedTupleSchema()
 	defer scratch.finish()
 	var skipper storeio.LeafSkipper
 	if skip != nil && skip.count != 0 {
@@ -118,7 +122,8 @@ func (s *Snapshot) VisitColumnBlocks(
 	return ColumnBlockResult{Rows: rows, Native: native}, err
 }
 
-// readRow passes on a row that has no columns, out of line or not.
+// readRow passes on a row that has no columns as a JSON document, whether it
+// is stored out of line or as a typed tuple.
 func (s *ColumnBlockScratch) readRow(raw []byte, overflow storeio.PageRef) error {
 	if overflow != (storeio.PageRef{}) {
 		value, err := s.table.appendPrimaryOverflowValue(s.overflow[:0], overflow, s.bounds)
@@ -127,6 +132,13 @@ func (s *ColumnBlockScratch) readRow(raw []byte, overflow storeio.PageRef) error
 		}
 		s.overflow, raw = value, value
 	}
+	if s.typed != nil && IsTypedTuple(raw) {
+		document, err := AppendVRT1AsCanonicalJSON(s.document[:0], s.typed, raw)
+		if err != nil {
+			return err
+		}
+		s.document, raw = document, document
+	}
 	return s.row(raw)
 }
 
@@ -134,7 +146,7 @@ func (s *ColumnBlockScratch) finish() {
 	s.fallback = s.cursor.ReleaseSpliceScratch()
 	s.cursor.Close()
 	s.cursor = storeio.PrimaryGraphCursor{}
-	s.table, s.row = nil, nil
+	s.table, s.typed, s.row = nil, nil, nil
 }
 
 func (s *Snapshot) catalogBounds() storeio.GlobalTabletCatalogBounds {
