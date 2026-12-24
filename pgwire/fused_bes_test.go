@@ -374,6 +374,87 @@ func TestFusedBESZeroAllocsAndStats(t *testing.T) {
 	}
 }
 
+func TestFusedBESRawZeroCopyParityAndAllocs(t *testing.T) {
+	_, srv := setupVRS1DirectDB(t, 500)
+	s, conn := newFusedTestSession(t, srv, true)
+
+	i64 := func(v int64) []byte { return binary.BigEndian.AppendUint64(nil, uint64(v)) }
+	i32 := func(v int32) []byte { return binary.BigEndian.AppendUint32(nil, uint32(v)) }
+
+	queries := []struct {
+		name  string
+		sql   string
+		poids []int32
+		pf    []int16
+		args  [][]byte
+		rf    []int16
+		wantH bool
+	}{
+		{"pt_txt", `SELECT id, grp, score, active, label FROM vdirect WHERE id = $1`, nil, nil, [][]byte{[]byte("42")}, nil, true},
+		{"pt_bin_i64", `SELECT id, grp, score, active, label FROM vdirect WHERE id = $1`, []int32{oidInt8}, []int16{1}, [][]byte{i64(42)}, []int16{1}, true},
+		{"pt_bin_i32", `SELECT id, grp, score, active, label FROM vdirect WHERE id = $1`, []int32{oidInt4}, []int16{1}, [][]byte{i32(42)}, []int16{0, 1, 0, 1, 0}, true},
+		{"pt_null_decline", `SELECT id, grp, score, active, label FROM vdirect WHERE id = $1`, nil, nil, [][]byte{nil}, nil, false},
+		{"rng_txt", `SELECT id, grp, score, active, label FROM vdirect WHERE id BETWEEN $1 AND $2`, nil, nil, [][]byte{[]byte("100"), []byte("163")}, nil, true},
+	}
+
+	for i, q := range queries {
+		t.Run(q.name, func(t *testing.T) {
+			name := fmt.Sprintf("r_%d", i)
+			var pb []byte
+			pb = append(pb, name...)
+			pb = append(pb, 0)
+			pb = append(pb, q.sql...)
+			pb = append(pb, 0)
+			pb = binary.BigEndian.AppendUint16(pb, uint16(len(q.poids)))
+			for _, oid := range q.poids {
+				pb = binary.BigEndian.AppendUint32(pb, uint32(oid))
+			}
+			_ = runSessionBytes(t, s, conn, append(appendPGMsg(nil, msgParse, pb), appendPGMsg(nil, msgSync, nil)...))
+
+			req := buildFusedBES(name, q.pf, q.args, q.rf)
+			// Warm VRS1 cache once.
+			_ = runSessionBytes(t, s, conn, req)
+			wantOut := runSessionBytes(t, s, conn, req)
+
+			var gotBuf bytes.Buffer
+			conn.out = &gotBuf
+			conn.in.Reset(req)
+			tag, body, err := s.nextMessage(maxMessageBody, 0, waitIdleSession)
+			if err != nil || tag != msgBind {
+				t.Fatalf("nextMessage = (%q, %v)", string(tag), err)
+			}
+			handled, herr := s.tryFusedBindExecuteSyncRaw(body)
+			s.r.discardPending()
+			conn.out = nil
+			if handled != q.wantH || herr != nil {
+				t.Fatalf("tryFusedBindExecuteSyncRaw = (handled=%v, err=%v), want (%v, nil)", handled, herr, q.wantH)
+			}
+			if q.wantH && !bytes.Equal(gotBuf.Bytes(), wantOut) {
+				t.Fatalf("raw vs decoded byte mismatch:\n got=%x\nwant=%x", gotBuf.Bytes(), wantOut)
+			}
+
+			if q.name == "pt_txt" {
+				runRaw := func() {
+					conn.in.Reset(req)
+					tag, body, err := s.nextMessage(maxMessageBody, 0, waitIdleSession)
+					if err != nil || tag != msgBind {
+						t.Fatalf("nextMessage = (%q, %v)", string(tag), err)
+					}
+					h, herr := s.tryFusedBindExecuteSyncRaw(body)
+					s.r.discardPending()
+					if !h || herr != nil {
+						t.Fatalf("raw handled=%v err=%v", h, herr)
+					}
+				}
+				allocs := testing.AllocsPerRun(500, runRaw)
+				if allocs != 0 {
+					t.Fatalf("tryFusedBindExecuteSyncRaw warm allocs = %.2f, want 0", allocs)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkFusedBESvsUnfused(b *testing.B) {
 	db, err := sqldriver.Open(b.TempDir() + "/fused_bench.vdb")
 	if err != nil {

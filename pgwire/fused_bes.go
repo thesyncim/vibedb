@@ -2,7 +2,6 @@ package pgwire
 
 import (
 	"encoding/binary"
-	"math"
 	"strconv"
 	"time"
 
@@ -28,9 +27,10 @@ var (
 )
 
 type fusedBESFlusher struct {
-	s    *session
-	sent bool
-	fn   func([]byte) error
+	s          *session
+	sent       bool
+	fn         func([]byte) error
+	resultFmts [pgMaxBindParamSpans]int16
 }
 
 func (f *fusedBESFlusher) flush(buf []byte) error {
@@ -43,66 +43,6 @@ func (f *fusedBESFlusher) flush(buf []byte) error {
 	f.sent = true
 	f.s.w.write(buf)
 	return f.s.w.err
-}
-
-func parseFusedInt64Param(raw []byte, format int16, declaredOID int32) (int64, bool) {
-	if len(raw) == 0 {
-		return 0, false
-	}
-	if format == formatBinary {
-		switch len(raw) {
-		case 8:
-			if declaredOID != 0 && declaredOID != oidInt8 {
-				return 0, false
-			}
-			return int64(binary.BigEndian.Uint64(raw)), true
-		case 4:
-			if declaredOID != oidInt4 {
-				return 0, false
-			}
-			return int64(int32(binary.BigEndian.Uint32(raw))), true
-		case 2:
-			if declaredOID != oidInt2 {
-				return 0, false
-			}
-			return int64(int16(binary.BigEndian.Uint16(raw))), true
-		default:
-			return 0, false
-		}
-	}
-	if format != formatText {
-		return 0, false
-	}
-	neg := false
-	i := 0
-	if raw[0] == '-' {
-		neg = true
-		i = 1
-		if len(raw) == 1 {
-			return 0, false
-		}
-	}
-	const maxPos = uint64(math.MaxInt64)
-	const maxNeg = uint64(math.MaxInt64) + 1
-	limit := maxPos
-	if neg {
-		limit = maxNeg
-	}
-	var u uint64
-	for ; i < len(raw); i++ {
-		d := raw[i] - '0'
-		if d > 9 {
-			return 0, false
-		}
-		if u > (limit-uint64(d))/10 {
-			return 0, false
-		}
-		u = u*10 + uint64(d)
-	}
-	if neg {
-		return -int64(u), true
-	}
-	return int64(u), true
 }
 
 func fusedTailMatches(tail []byte) bool {
@@ -226,6 +166,106 @@ func (s *session) tryFusedBindExecuteSync() (bool, error) {
 		params[i] = v
 	}
 
+	return s.execFusedDirect(stmt, dw, params, nParams, m.resultFormats)
+}
+
+// tryFusedBindExecuteSyncRaw fuses a raw Bind body + buffered Execute(0) + Sync
+// straight from the session read buffer using a fixed [16]pgParamSpan table and
+// inline int64 decoding with zero [][]byte or []int16 slice allocations.
+//
+// Returns handled=false with zero bytes emitted and reader state unchanged on
+// any malformed frame or ineligible statement.
+func (s *session) tryFusedBindExecuteSyncRaw(body []byte) (bool, error) {
+	if len(s.directPending) != 0 || s.failed ||
+		s.implicitExtended || s.extendedStandalone || s.extendedSessionChange {
+		return false, nil
+	}
+	if s.sql == nil || s.sql.State() != sqldriver.SessionIdle {
+		return false, nil
+	}
+	if s.r == nil || s.r.br == nil || s.r.buffered() < fusedExecuteSyncLen {
+		return false, nil
+	}
+	peek, err := s.r.br.Peek(s.r.pending + fusedExecuteSyncLen)
+	if err != nil || len(peek) < s.r.pending+fusedExecuteSyncLen {
+		return false, nil
+	}
+	if !fusedTailMatches(peek[s.r.pending:]) {
+		return false, nil
+	}
+	var view pgBindView
+	if !parseBindZeroCopy(body, &view) {
+		return false, nil
+	}
+	if view.portalLen != 0 {
+		return false, nil
+	}
+	var stmt *prepared
+	var ok bool
+	if view.stmtLen == 0 {
+		stmt, ok = s.unnamedStmt, s.unnamedStmt != nil
+	} else {
+		stmt, ok = s.statements[string(view.stmtName(body))]
+	}
+	if !ok || stmt == nil || stmt.runtime == nil || len(stmt.directColOIDs) == 0 ||
+		!stmt.runtime.ReturnsRows() || stmt.runtime.Kind() != sqlast.KindSelect {
+		return false, nil
+	}
+	dw, ok := stmt.runtime.(BackendDirectPGv3Int64Writer)
+	if !ok {
+		return false, nil
+	}
+	nParams := int(view.paramCount)
+	if nParams != stmt.wireParams || nParams > 2 {
+		return false, nil
+	}
+	if !view.resultFormatsValidFor(len(stmt.cols)) {
+		return false, nil
+	}
+	if stmt.paramOrder != nil {
+		if len(stmt.paramOrder) != nParams {
+			return false, nil
+		}
+		for i := range nParams {
+			if stmt.paramOrder[i] != i+1 {
+				return false, nil
+			}
+		}
+	}
+	var params [2]int64
+	for i := range nParams {
+		if i < len(stmt.paramKinds) && stmt.paramKinds[i] != sqldriver.ParamScalar {
+			return false, nil
+		}
+		if i < len(stmt.paramTypes) &&
+			stmt.paramTypes[i] != sqldriver.ParamTypeUnspecified &&
+			stmt.paramTypes[i] != sqldriver.ParamTypeOther {
+			return false, nil
+		}
+		var declaredOID int32
+		if i < len(stmt.paramOIDs) {
+			declaredOID = stmt.paramOIDs[i]
+		}
+		v, isNull, parsed := view.decodeInt64(body, i, declaredOID)
+		if !parsed || isNull {
+			return false, nil
+		}
+		params[i] = v
+	}
+	resultFormats, ok := view.copyResultFormats(s.fusedFlusher.resultFmts[:], body)
+	if !ok {
+		return false, nil
+	}
+	return s.execFusedDirect(stmt, dw, params, nParams, resultFormats)
+}
+
+func (s *session) execFusedDirect(
+	stmt *prepared,
+	dw BackendDirectPGv3Int64Writer,
+	params [2]int64,
+	nParams int,
+	resultFormats []int16,
+) (bool, error) {
 	s.beginCancelable()
 	if s.takeCancel() {
 		s.endCancelable()
@@ -252,7 +292,7 @@ func (s *session) tryFusedBindExecuteSync() (bool, error) {
 		s.operationContext(),
 		dst,
 		stmt.directColOIDs,
-		m.resultFormats,
+		resultFormats,
 		params,
 		nParams,
 		f.fn,
