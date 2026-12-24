@@ -208,6 +208,10 @@ type stmtVRS1Cache struct {
 	jitAggFP      uint64
 	jitFilterProg *exprjit.CompiledProgram
 	jitFilterFP   uint64
+
+	// Cached immutable colview + ZoneMapIndex + DynamicTopKScanner for
+	// delta-free, predicate-free ORDER BY col LIMIT K queries.
+	topKCache vrs1TopKCache
 }
 
 func (vc *stmtVRS1Cache) ensureFactCache(idx *durable.TableVRS1Index) error {
@@ -2168,6 +2172,17 @@ func (r *vrs1Rows) execExtended(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, 
 	}
 	orderCB := &r.workCols[orderSlot]
 	hasNulls := len(orderCB.nulls) != 0
+
+	// Live DynamicTopKScanner over cached block zone maps (int64, timestamp,
+	// float64 with PG NaN ordering, and dict-encoded text; nullable or not),
+	// late-materializing payload columns strictly for the K winners.
+	if delta == nil && activePreds == 0 && lo == 0 && hi == idx.RowCount && plan.hasLimit && limit > 0 && limit < int64(hi-lo) {
+		if handled, tkErr := r.tryExecVRS1DynamicTopK(vc, idx, plan, lo, hi, int(limit)); tkErr != nil {
+			return tkErr
+		} else if handled {
+			return nil
+		}
+	}
 
 	// Ultra-fast non-null, no-filter Top-K path for int64 / float64.
 	if delta == nil && activePreds == 0 && !hasNulls && plan.hasLimit && limit > 0 && limit < int64(hi-lo) {
