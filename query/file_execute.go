@@ -1145,8 +1145,9 @@ func (p *plan) runFileSnapshotBatched(
 		e.file.workers[worker].eval.bindMatches(e.Workspace.matchQueries)
 		e.file.workers[worker].eval.bindCorrelations(e.Workspace.correlations)
 	}
-	if inline && columns != nil && p.grouped && rangeSource == nil && skipFilter == nil &&
-		(e.Options.Workers <= 1 || n.memoryBytes <= 0) {
+	if columns != nil && p.grouped && rangeSource == nil && skipFilter == nil &&
+		((inline && (e.Options.Workers <= 1 || n.memoryBytes <= 0)) ||
+			(p.where == nil && len(p.groupCols) == 1 && e.Options.MemoryBytes == 0 && snapshot.Len() <= hyperDefaultRadixThreshold)) {
 		if res, fastStats, handled, fastErr := p.tryRunFastIntGroups(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
 			return res, fastStats, fastErr
 		}
