@@ -372,6 +372,21 @@ func (sh *reactorShard) enqueue(rc *reactorConn) {
 	sh.poller.wake()
 }
 
+// requeue hands a worker's connection back to the shard. Holding p.mu across
+// the closed check keeps it from landing in addCh after the shard has exited,
+// where nothing would finalize it and Server.Close would wait forever.
+func (sh *reactorShard) requeue(rc *reactorConn) {
+	sh.pool.mu.RLock()
+	closed := sh.pool.closed.Load()
+	if !closed {
+		sh.enqueue(rc)
+	}
+	sh.pool.mu.RUnlock()
+	if closed {
+		rc.finalize()
+	}
+}
+
 func (sh *reactorShard) drainAddCh() {
 	for {
 		select {
@@ -869,8 +884,7 @@ func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probe
 func (sh *reactorShard) runWorker(rc *reactorConn, initial []byte, expired bool) {
 	sess := rc.sess
 	if expired {
-		err := sess.timeoutError(waitIdleSession)
-		sess.die(err)
+		sess.endErr = sess.die(sess.timeoutError(waitIdleSession))
 		rc.finalize()
 		return
 	}
@@ -919,7 +933,7 @@ func (sh *reactorShard) runWorker(rc *reactorConn, initial []byte, expired bool)
 				missStreak++
 				continue
 			}
-			sh.enqueue(rc)
+			sh.requeue(rc)
 			return
 		}
 		missStreak = 0
@@ -982,6 +996,9 @@ func (rc *reactorConn) finalize() {
 				srv.unregister(rc.sess)
 				srv.releaseConnection(rc)
 				srv.wg.Done()
+				if err := rc.sess.endErr; err != nil && srv.opts.OnError != nil {
+					srv.opts.OnError(err)
+				}
 			}
 		}
 	})

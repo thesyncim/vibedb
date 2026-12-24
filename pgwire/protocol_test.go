@@ -1478,10 +1478,16 @@ func TestAnOversizedMessageIsRefusedWithoutAllocating(t *testing.T) {
 	head[0] = msgQuery
 	binary.BigEndian.PutUint32(head[1:], 1<<31-1)
 	c.sendRaw(head[:])
-	// The server must drop the connection rather than wait for two gigabytes.
+	// The server must refuse at once rather than wait for two gigabytes, and
+	// then drop the connection.
+	m := c.recv()
+	fs := errorFields(m.body)
+	if m.tag != msgErrorResponse || fs['C'] != sqlstateProtocolViolation || fs['S'] != "FATAL" {
+		t.Fatalf("an absurd message length produced %q %s, want a FATAL 08P01", m.tag, formatError(m.body))
+	}
 	_ = c.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if _, err := c.br.ReadByte(); err == nil {
-		t.Fatal("the server accepted an absurd message length")
+		t.Fatal("the server sent something after a FATAL")
 	}
 }
 
