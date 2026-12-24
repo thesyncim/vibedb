@@ -287,12 +287,19 @@ func (e *pgftsIndexEntry) appendTSVectorLexemeStream(tsv *pgfts.TSVector) []byte
 		e.tokBuf = dst
 		return dst
 	}
-	slots := e.posSlots
 	need := int(maxPos) + 1
-	if cap(slots) < need {
-		slots = make([]int, need)
+	var stackSlots [64]int
+	var slots []int
+	useStack := need <= len(stackSlots)
+	if useStack {
+		slots = stackSlots[:need]
 	} else {
-		slots = slots[:need]
+		slots = e.posSlots
+		if cap(slots) < need {
+			slots = make([]int, need)
+		} else {
+			slots = slots[:need]
+		}
 	}
 	for i := range slots {
 		slots[i] = -1
@@ -308,7 +315,9 @@ func (e *pgftsIndexEntry) appendTSVectorLexemeStream(tsv *pgfts.TSVector) []byte
 			}
 		}
 	}
-	e.posSlots = slots
+	if !useStack {
+		e.posSlots = slots
+	}
 	for pos := 1; pos <= int(maxPos); pos++ {
 		if len(dst) > 0 {
 			dst = append(dst, ' ')
