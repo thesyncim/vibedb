@@ -1,3 +1,5 @@
+//go:build !norepl
+
 package driver
 
 import (
@@ -299,17 +301,6 @@ func prepareReplicatedTestRoot(
 	// Fault hooks compare directory identities with the opened catalog's
 	// canonical path (macOS temporary directories may have a /var alias).
 	return database.connector.db.path, database, binding, local
-}
-
-func testRuntimeExec(session *Session, statement string, values []any) error {
-	prepared, err := session.Prepare(context.Background(), statement)
-	if err == nil {
-		_, err = prepared.Exec(context.Background(), values)
-	}
-	if prepared != nil {
-		err = errors.Join(err, prepared.Close())
-	}
-	return err
 }
 
 func TestReplicatedShardStoreBindOpenIdentityAndDirectFence(t *testing.T) {

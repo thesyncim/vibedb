@@ -1,3 +1,5 @@
+//go:build !norepl
+
 package serviceauthz
 
 // This file contains the committed service-identity directory.  It is kept

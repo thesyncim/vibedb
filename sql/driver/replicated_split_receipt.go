@@ -1,3 +1,5 @@
+//go:build !norepl
+
 package driver
 
 import "github.com/thesyncim/vibedb/internal/replicatedstate"

@@ -1,3 +1,5 @@
+//go:build !norepl && !nograph
+
 package graphwalk
 
 import (
@@ -6,25 +8,6 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/replication"
 )
-
-// Projection selects edge rows and the fields to return to the gateway.
-type Projection struct {
-	Blocks               bool // groups of up to eight weights followed by IDs
-	Weight, Filter, Edge uint16
-	Predicate            []byte
-	Value                []byte
-}
-
-func (p Projection) Width() int {
-	n := 4
-	if p.Weight != 0 {
-		n += 8
-	}
-	if p.Edge != 0 {
-		n += 8
-	}
-	return n
-}
 
 // Probe reads one relation at a strong replicated read cut. Field ordinals
 // are one-based in the canonical schema order, fenced by SchemaHash. Zero

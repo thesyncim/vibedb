@@ -18,7 +18,6 @@ import (
 	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/dbjob"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/internal/settings"
@@ -646,7 +645,7 @@ type database struct {
 	schemaCheckpointAuthority [32]byte
 	schemaAuthorization       [32]byte
 	schemaCatalogCAS          [32]byte
-	schemaSourceRecovery      *replicatedstate.SchemaSourceRecoveryProof
+	schemaSourceRecovery      *driverSourceRecovery
 	// distributedTxnTable is the raw-ID keyed, SQL-invisible target
 	// state joined atomically with user-table publication. The larger staged
 	// mutation remains in the append-only transaction journal.
@@ -1277,7 +1276,7 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 		})
 		capturePath := d.replicatedCapturePath(meta)
 		hasSidecar, hasCaptureMember, sidecarErr := durable.CheckpointGroupHasMember(
-			d.dataDir, replicatedstate.TransitionCaptureTableName,
+			d.dataDir, driverTransitionCaptureTableName,
 		)
 		captureFile, captureErr := os.OpenFile(capturePath, os.O_RDWR, 0)
 		if os.IsNotExist(captureErr) {
@@ -1416,9 +1415,9 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 		for i, entry := range opened {
 			switch {
 			case entry.apply:
-				groupNames[i] = replicatedstate.SystemTableName
+				groupNames[i] = driverSystemTableName
 			case entry.capture:
-				groupNames[i] = replicatedstate.TransitionCaptureTableName
+				groupNames[i] = driverTransitionCaptureTableName
 			case entry.relation != 0:
 				groupNames[i] = d.replicatedRelationDirectory[entry.relation-1].Name
 			case entry.name != "":
@@ -1441,7 +1440,7 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 			collections, txnLog, checkpointGroup, err =
 				durable.OpenTablesWithSnapshotCheckpointGroup(
 					d.dataDir, txnOptions, requests, groupNames,
-					replicatedstate.SystemTableName,
+					driverSystemTableName,
 					durable.CheckpointGroupOptions{
 						CheckpointEvery:       replicatedCheckpointEvery,
 						BufferedJournalWrites: true,
@@ -1455,7 +1454,7 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 			collections, txnLog, checkpointGroup, err =
 				durable.OpenTablesWithSeededCheckpointGroup(
 					d.dataDir, txnOptions, requests, groupNames,
-					replicatedstate.SystemTableName,
+					driverSystemTableName,
 					durable.CheckpointGroupOptions{
 						CheckpointEvery:       replicatedCheckpointEvery,
 						BufferedJournalWrites: true,

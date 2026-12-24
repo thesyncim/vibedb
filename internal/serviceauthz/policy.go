@@ -1,3 +1,5 @@
+//go:build !norepl
+
 // Package serviceauthz provides fixed-width authorization for authenticated
 // application-service principals. TLS establishes the trust domain; policies
 // bind exact binary NodeIDs to compact capability bitsets.

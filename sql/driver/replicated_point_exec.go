@@ -1,3 +1,5 @@
+//go:build !norepl
+
 package driver
 
 import (
@@ -9,7 +11,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // A warm point execution consumes the detached result directly. It has no
@@ -157,23 +158,4 @@ func (s *stmt) queryPointExecution(ctx context.Context, args []any, paths [][]by
 	}
 	s.conn.open = true
 	return s.conn.resetRows(s, cursor, nil), nil
-}
-
-func primaryPathsMatchStrings(paths [][]byte, want []string) bool {
-	if len(paths) == 0 || len(paths) != len(want) {
-		return false
-	}
-	for i := range want {
-		if !bytes.Equal(paths[i], byteview.Bytes(want[i])) {
-			return false
-		}
-	}
-	return true
-}
-
-func primaryPathsMatchTable(paths [][]byte, primaryKey string, primaryKeys []string) bool {
-	if len(primaryKeys) > 1 {
-		return primaryPathsMatchStrings(paths, primaryKeys)
-	}
-	return len(paths) == 1 && bytes.Equal(paths[0], byteview.Bytes(primaryKey))
 }

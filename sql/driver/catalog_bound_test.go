@@ -1,3 +1,5 @@
+//go:build !norepl
+
 package driver
 
 import (
@@ -11,7 +13,6 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/query"
-	"github.com/thesyncim/vibedb/store"
 )
 
 func TestOpenRejectsCatalogLargerThanMetadataBound(t *testing.T) {
@@ -153,19 +154,6 @@ func TestCatalogSizePreflightAccountsForPlacementShardKey(t *testing.T) {
 	}
 	if delta, want := bound-baseBound, 3*(encodedJSONStringBytes(primary)-encodedJSONStringBytes("/id")); delta != want {
 		t.Fatalf("placement catalog bound delta = %d, want %d", delta, want)
-	}
-}
-
-func boundedCatalogTableMeta(materialized bool) *tableMeta {
-	return &tableMeta{
-		PrimaryKey: "/id",
-		Schema: &schemaMeta{
-			Root: uint16(store.SchemaObject),
-			Fields: []schemaFieldMeta{{
-				Path: "/id", Types: uint16(store.SchemaString), Required: true,
-			}},
-		},
-		Materialized: materialized,
 	}
 }
 

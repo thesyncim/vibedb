@@ -1,3 +1,5 @@
+//go:build !norepl
+
 package serviceauthz
 
 import (

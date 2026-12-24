@@ -1,3 +1,5 @@
+//go:build !norepl
+
 package driver
 
 import (
@@ -1279,13 +1281,6 @@ func preparedReadPrimaryPath(statement *stmt) string {
 		return statement.primaryRange.path
 	}
 	return ""
-}
-
-func layoutIdentityToken(epoch *catalogLayoutEpoch) *catalogLayoutIdentity {
-	if epoch == nil {
-		return nil
-	}
-	return epoch.identity
 }
 
 func cutFenceDigest(cut *replicatedstate.DataReadCut) [32]byte {
