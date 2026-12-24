@@ -98,7 +98,7 @@ func (a *AggregatePages) Close() error {
 	g := a.grouped
 	if g != nil {
 		large := cap(g.groups) > 64 || cap(g.index.slots) > 128 || cap(g.arena.bytes) > 8192 || cap(g.arena.heads) > 64 || cap(g.arena.accs) > 128 || g.slab.isLarge()
-		if large && (!a.stream || g.retainedBytes() > 640<<10) {
+		if large && (!a.stream || g.retainedBytes() > 2<<20) {
 			g = nil
 		} else {
 			clear(g.groups)

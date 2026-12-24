@@ -291,7 +291,7 @@ func makeOrderedPagesDataset(t testing.TB, rows, batch int) []*store.Segment {
 	var segs []*store.Segment
 	seg := &store.Segment{}
 	for i := range rows {
-		score := (i * 2654435761) & 0xfffff
+		score := int((uint64(i) * 2654435761) & 0xfffff)
 		k := fmt.Sprintf(`%d`, score)
 		if i%17 == 0 {
 			k = "null"
