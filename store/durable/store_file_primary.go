@@ -795,6 +795,9 @@ func (c *Table) setupResidentPrimaryLocked(state *fileStoreState) error {
 	); err != nil {
 		return fmt.Errorf("vibedb: configure opaque primary values: %w", err)
 	}
+	if c.TypedTupleSchema() != nil {
+		c.primaryUnifiedBuilder.SetAllowVRT1(true)
+	}
 	if err := c.primaryUnifiedBuilder.SetCompactPrimarySummaries(
 		c.options.skipIndexes,
 	); err != nil {

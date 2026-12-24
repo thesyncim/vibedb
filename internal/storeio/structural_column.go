@@ -30,6 +30,10 @@ const (
 	// with ALP1 (dominant scale + FOR / FOR-delta mantissas + exact raw
 	// exceptions).
 	StructuralALP
+	// StructuralVRT1 stores fixed-schema VRT1 binary tuple streams using
+	// byte-plane transposition (const / linear-step / dict16 / RLE / raw)
+	// over the shared fixed prefix and FSST/raw over variable-length tails.
+	StructuralVRT1
 )
 
 func (k StructuralKind) String() string {
@@ -46,6 +50,8 @@ func (k StructuralKind) String() string {
 		return "fsst"
 	case StructuralALP:
 		return "alp"
+	case StructuralVRT1:
+		return "vrt1"
 	default:
 		return "unknown"
 	}
@@ -106,6 +112,9 @@ type StructuralColumn struct {
 
 	// ALP exact JSON decimal metadata.
 	alp ALPView
+
+	// VRT1 byte-transposed binary tuple metadata.
+	vrt structuralVRT1Meta
 }
 
 // Kind returns the encoding kind.
@@ -289,6 +298,8 @@ func openStructuralColumnInto(dst *StructuralColumn, src []byte, validate bool) 
 		err = dst.parseFSSTMode(body, validate)
 	case StructuralALP:
 		err = dst.parseALP(body)
+	case StructuralVRT1:
+		err = dst.parseVRT1(body, validate)
 	default:
 		err = ErrStructuralCorrupt
 	}
@@ -326,6 +337,7 @@ func (c *StructuralColumn) resetMetadata() {
 	c.fsst.offsets = rawOffsetIndex{}
 	c.fsst.data = nil
 	c.alp = ALPView{}
+	c.vrt = structuralVRT1Meta{}
 }
 
 func tryEncodeALP(dst []byte, rows [][]byte, sc *ALPScratch) ([]byte, bool) {
@@ -443,6 +455,8 @@ func (c *StructuralColumn) DecodeRow(dst []byte, row int) ([]byte, error) {
 		return c.fsst.decode(dst, c.fsst.data[s:e]), nil
 	case StructuralALP:
 		return c.alp.DecodeALPDecimalStringInto(dst, row)
+	case StructuralVRT1:
+		return c.decodeVRT1Row(dst, row)
 	default:
 		return dst, ErrStructuralCorrupt
 	}

@@ -302,6 +302,11 @@ func (s *compactStreamScratch) encodeShapeWithRankContext(
 			if st, ok := s.tryEncodeStructuralOrDictFSST(values, structuralLimit); ok {
 				return st
 			}
+		} else if len(values[0]) >= vrt1TupleHeaderBytes &&
+			values[0][0] == 'V' && values[0][1] == 'R' && values[0][2] == 'T' && values[0][3] == '1' {
+			if st, ok := s.tryEncodeStructuralVRT1(values, structuralLimit); ok {
+				return st
+			}
 		} else if !allIntegers && len(values[0]) > 0 &&
 			(values[0][0] == '-' || values[0][0] >= '0' && values[0][0] <= '9') {
 			if st, ok := s.tryEncodeStructuralALP(values, structuralLimit); ok {
@@ -2462,7 +2467,7 @@ func (v compactStreamView) appendValue(dst []byte, row int) ([]byte, bool) {
 		if err := openStructuralColumnInto(&col, v.data, false); err != nil {
 			return dst[:start], false
 		}
-		quoted := col.kind != StructuralALP
+		quoted := col.kind != StructuralALP && col.kind != StructuralVRT1
 		if quoted {
 			dst = append(dst, '"')
 		}

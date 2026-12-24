@@ -151,6 +151,8 @@ type UnifiedPrimaryLeafBuilder struct {
 	indexStore   []vibejson.IndexEntry
 	ws           CanonicalWorkspace
 	opaqueValues bool
+	allowVRT1    bool
+	vrt1Shape    int
 	heap         []byte
 	spans        []UnifiedTokenSpan
 	rows         []unifiedPrimaryLeafRow
@@ -198,6 +200,18 @@ func (b *UnifiedPrimaryLeafBuilder) SetOpaqueValues(enabled bool) error {
 	}
 	b.opaqueValues = enabled
 	return nil
+}
+
+// SetAllowVRT1 enables mixed leaves containing both canonical JSON documents
+// (shredded normally into VCS1 columns) and VRT1 binary tuples (stored in
+// one dedicated raw shape compressed by StructuralVRT1). Unlike
+// SetOpaqueValues, JSON documents keep full columnar shredding compression and
+// column-block projection.
+func (b *UnifiedPrimaryLeafBuilder) SetAllowVRT1(enabled bool) {
+	if b == nil {
+		return
+	}
+	b.allowVRT1 = enabled
 }
 
 // SetCompactPrimarySummaries fixes the canonical path order used by compact
@@ -324,6 +338,10 @@ func (b *UnifiedPrimaryLeafBuilder) canonicalSpanIndex(
 	src []byte,
 ) (CanonicalSpanIndex, bool, error) {
 	if b == nil || b.opaqueValues || len(src) == 0 {
+		return CanonicalSpanIndex{}, false, nil
+	}
+	if b.allowVRT1 && len(src) >= vrt1TupleHeaderBytes &&
+		src[0] == 'V' && src[1] == 'R' && src[2] == 'T' && src[3] == '1' && src[4] == 1 {
 		return CanonicalSpanIndex{}, false, nil
 	}
 	index, err := b.buildIndex(src)
@@ -486,8 +504,9 @@ func (b *UnifiedPrimaryLeafBuilder) extractRows(count int) error {
 	b.spans = b.spans[:0]
 	b.rows = slices.Grow(b.rows[:0], count)[:0]
 	b.shapes = b.shapes[:0]
+	b.vrt1Shape = 0
 	b.resetCompactPrimarySummaries()
-	if b.compact.bulkShapeOn && !b.opaqueValues && len(b.compactSummaryPointers) == 0 && count > 0 {
+	if b.compact.bulkShapeOn && !b.opaqueValues && !b.allowVRT1 && len(b.compactSummaryPointers) == 0 && count > 0 {
 		if b.extractRowsFixedSchema(count) {
 			return nil
 		}
@@ -495,6 +514,7 @@ func (b *UnifiedPrimaryLeafBuilder) extractRows(count int) error {
 		b.spans = b.spans[:0]
 		b.rows = b.rows[:0]
 		b.shapes = b.shapes[:0]
+		b.vrt1Shape = 0
 		b.resetCompactPrimarySummaries()
 	}
 	for i := range count {
@@ -582,7 +602,9 @@ func (b *UnifiedPrimaryLeafBuilder) extractRow(i, count int) error {
 	if len(inline) == 0 {
 		return fmt.Errorf("%w: unified leaf empty value", ErrInvalidWrite)
 	}
-	if b.opaqueValues {
+	isVRT1 := b.allowVRT1 && len(inline) >= vrt1TupleHeaderBytes &&
+		inline[0] == 'V' && inline[1] == 'R' && inline[2] == 'T' && inline[3] == '1' && inline[4] == 1
+	if b.opaqueValues || isVRT1 {
 		if len(inline) > math.MaxInt32 {
 			return fmt.Errorf("%w: opaque unified leaf value", ErrInvalidWrite)
 		}
@@ -600,15 +622,29 @@ func (b *UnifiedPrimaryLeafBuilder) extractRow(i, count int) error {
 		row.spanEnd = int32(len(b.spans))
 		b.rows = append(b.rows, row)
 		at := len(b.rows) - 1
-		if len(b.shapes) == 0 {
+		if b.opaqueValues {
+			if len(b.shapes) == 0 {
+				b.shapes = append(b.shapes, unifiedPrimaryLeafShape{
+					firstRow: at,
+					holes:    1,
+					// Header plus two zero-length static segment ends.
+					entryBytes: 8 + 2*4,
+				})
+			}
+			b.rows[at].shape = 0
+			return nil
+		}
+		shapeIdx := b.vrt1Shape - 1
+		if shapeIdx < 0 || shapeIdx >= len(b.shapes) || b.shapes[shapeIdx].holes != 1 || b.shapes[shapeIdx].staticBytes != 0 {
+			shapeIdx = len(b.shapes)
 			b.shapes = append(b.shapes, unifiedPrimaryLeafShape{
-				firstRow: at,
-				holes:    1,
-				// Header plus two zero-length static segment ends.
+				firstRow:   at,
+				holes:      1,
 				entryBytes: 8 + 2*4,
 			})
+			b.vrt1Shape = shapeIdx + 1
 		}
-		b.rows[at].shape = 0
+		b.rows[at].shape = int32(shapeIdx)
 		return nil
 	}
 	index, err := b.buildIndex(inline)

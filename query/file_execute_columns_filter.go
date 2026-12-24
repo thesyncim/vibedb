@@ -190,6 +190,9 @@ func (p *plan) tryRunFastColumnFilterPacked(
 	e *Exec,
 	stats ExecStats,
 ) (ExecStats, bool, error) {
+	if snapshot.TypedTupleSchema() != nil {
+		return stats, false, nil
+	}
 	if err := e.Workspace.checkCanceled(); err != nil {
 		return stats, true, err
 	}
@@ -701,6 +704,9 @@ func (p *plan) tryRunFastColumnFilter(
 	n normalizedFileOptions,
 	stats ExecStats,
 ) (Result, ExecStats, bool, error) {
+	if snapshot.TypedTupleSchema() != nil {
+		return Result{}, ExecStats{}, false, nil
+	}
 	fp, ok := p.fastColumnFilter(colPlan)
 	if !ok {
 		return Result{}, ExecStats{}, false, nil

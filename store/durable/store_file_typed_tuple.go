@@ -85,14 +85,14 @@ func (c *Table) SetTypedTupleSchema(schema *TypedTupleSchema) {
 	}
 	if schema == nil {
 		tableTypedTupleSchemas.Delete(c)
-		if c.primaryUnifiedBuilder != nil && !c.options.OpaqueValues {
-			_ = c.primaryUnifiedBuilder.SetOpaqueValues(false)
+		if c.primaryUnifiedBuilder != nil {
+			c.primaryUnifiedBuilder.SetAllowVRT1(false)
 		}
 		return
 	}
 	tableTypedTupleSchemas.Store(c, schema)
 	if c.primaryUnifiedBuilder != nil {
-		_ = c.primaryUnifiedBuilder.SetOpaqueValues(true)
+		c.primaryUnifiedBuilder.SetAllowVRT1(true)
 	}
 }
 

@@ -1073,6 +1073,11 @@ func (p *plan) runFileSnapshotBatched(
 		columns = p.columnScan(&e.file.columns)
 	}
 	if columns != nil {
+		// Small full-table scans (<16k rows) run faster inline on the caller
+		// than paying 16-worker pool wake/park and madvise overhead.
+		if e.Options.Workers == 0 && stats.RowsTotal <= 16_384 {
+			inline = true
+		}
 		inline = inline || n.workers == 1
 		n.workers = int(min(uint64(n.workers), stats.RowsTotal/oneBatch+1))
 		stats.Workers = n.workers
