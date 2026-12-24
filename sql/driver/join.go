@@ -1100,9 +1100,14 @@ type driverDurableJoinProber struct {
 	curDst       *query.JoinProbeResult
 	visitDocFn   func(key, value []byte) error
 	visitTxDocFn func(key, value []byte) error
+	batchProbe   durable.BatchProbeScratch
+	batchSession durable.BatchProbeSession
+	batchActive  bool
+	projVals     [query.MaxProjectedJoinFields]durable.PointFieldValue
 }
 
 func (p *driverDurableJoinProber) resetBinding() {
+	p.EndPrimaryBatch()
 	p.name = ""
 	p.primaryCount = 0
 	p.maxKeyBytes = 0
@@ -1175,6 +1180,99 @@ func (p *driverDurableJoinProber) RowCount() uint64 {
 func (p *driverDurableJoinProber) EstimatedBytes() int64 { return p.estBytes }
 
 func (p *driverDurableJoinProber) ExactPrimaryKeyMatch() bool { return true }
+
+func (p *driverDurableJoinProber) BeginPrimaryBatch() {
+	if p.txState != nil || p.snapshot == nil || p.columnar || p.primaryCount == 0 {
+		p.batchActive = false
+		return
+	}
+	p.batchSession = p.snapshot.BeginBatchProbe(&p.batchProbe)
+	p.batchActive = true
+}
+
+func (p *driverDurableJoinProber) EndPrimaryBatch() {
+	if p.batchActive {
+		p.batchSession.End()
+		p.batchActive = false
+	}
+}
+
+func (p *driverDurableJoinProber) ProbePrimaryBatchInto(
+	keys []query.JoinKeyValue,
+	dst *query.JoinProbeResult,
+) (bool, error) {
+	if !p.batchActive || p.txState != nil || p.columnar || p.primaryCount == 0 || len(keys) != int(p.primaryCount) {
+		return p.ProbePrimaryInto(keys, dst)
+	}
+	maxBytes := p.maxKeyBytes
+	if maxBytes <= 0 {
+		maxBytes = int(^uint(0) >> 1)
+	}
+	p.keyBuf = p.keyBuf[:0]
+	for i := range keys {
+		var ok bool
+		p.keyBuf, ok = appendJoinKeyOrdered(p.keyBuf, keys[i], maxBytes-len(p.keyBuf))
+		if !ok {
+			return false, nil
+		}
+	}
+	start := len(dst.Data)
+	data, found, err := p.batchSession.ProbeRaw(p.keyBuf, dst.Data)
+	if err != nil || !found {
+		dst.Data = data[:start]
+		return false, err
+	}
+	dst.Data = data
+	dst.Ends = append(dst.Ends, len(dst.Data))
+	return true, nil
+}
+
+func (p *driverDurableJoinProber) ProbePrimaryProjectedBatch(
+	keys []query.JoinKeyValue,
+	projKeys []string,
+	dst []query.JoinProjectedValue,
+) (found, projected bool, err error) {
+	if !p.batchActive || p.txState != nil || p.columnar || p.primaryCount == 0 ||
+		len(keys) != int(p.primaryCount) || len(projKeys) == 0 ||
+		len(projKeys) > query.MaxProjectedJoinFields || len(dst) < len(projKeys) {
+		return false, false, nil
+	}
+	maxBytes := p.maxKeyBytes
+	if maxBytes <= 0 {
+		maxBytes = int(^uint(0) >> 1)
+	}
+	p.keyBuf = p.keyBuf[:0]
+	for i := range keys {
+		var ok bool
+		p.keyBuf, ok = appendJoinKeyOrdered(p.keyBuf, keys[i], maxBytes-len(p.keyBuf))
+		if !ok {
+			return false, false, nil
+		}
+	}
+	n := len(projKeys)
+	_, found, projected, err = p.batchSession.ProbeProjected(p.keyBuf, projKeys[0], projKeys, p.projVals[:n])
+	if err != nil || !projected || !found {
+		return found, projected, err
+	}
+	for i := 0; i < n; i++ {
+		v := p.projVals[i]
+		switch v.Kind {
+		case durable.PointFieldMissing:
+			dst[i] = query.JoinProjectedValue{Missing: true}
+		case durable.PointFieldNull:
+			dst[i] = query.JoinProjectedValue{Kind: query.TypeNull}
+		case durable.PointFieldBool:
+			dst[i] = query.JoinProjectedValue{Kind: query.TypeBool, Bool: v.BoolVal}
+		case durable.PointFieldInt64:
+			dst[i] = query.JoinProjectedValue{Kind: query.TypeNumber, Int64: v.IntVal}
+		case durable.PointFieldString:
+			dst[i] = query.JoinProjectedValue{Kind: query.TypeString, Text: v.Text}
+		default:
+			return false, false, nil
+		}
+	}
+	return true, true, nil
+}
 
 func (p *driverDurableJoinProber) AppendJoinIndexes(dst []query.JoinIndexInfo) []query.JoinIndexInfo {
 	if p.columnar {

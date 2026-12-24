@@ -1,0 +1,268 @@
+package durable
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func openBatchProbeTestTable(tb testing.TB, name string, n int) (*Table, [][]byte, [][]byte) {
+	tb.Helper()
+	file, err := os.OpenFile(filepath.Join(tb.TempDir(), name), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() { _ = file.Close() })
+	tbl, err := Create(file, Options{Durability: DurabilitySync})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() { _ = tbl.Close() })
+
+	keys := make([][]byte, n)
+	docs := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		keys[i] = fmt.Appendf(nil, "k%06d", i)
+		del := "null"
+		if i%17 == 0 {
+			del = fmt.Sprintf("%d", 1700000000+i)
+		}
+		docs[i] = fmt.Appendf(nil,
+			`{"account_id":"acct-%04d","deleted_at":%s,"entity_id":"ent-%06d","last_event_at":%d,"pad":"payload-padding-data-%06d","tenant_id":1}`,
+			i%50, del, i, 1700000000+i*10, i,
+		)
+	}
+	for first := 0; first < n; first += tbl.MaxBatchDocuments() {
+		last := min(first+tbl.MaxBatchDocuments(), n)
+		if err := tbl.Update(func(batch *WriteBatch) error {
+			for i := first; i < last; i++ {
+				if err := batch.Put(keys[i], docs[i]); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	if err := tbl.Flush(); err != nil {
+		tb.Fatalf("Flush: %v", err)
+	}
+	return tbl, keys, docs
+}
+
+func TestBatchProbeSortedLeafReuseAndParity(t *testing.T) {
+	const n = 2000
+	tbl, keys, docs := openBatchProbeTestTable(t, "batch_probe.vdb", n)
+
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	defer snap.Close()
+
+	var sc BatchProbeScratch
+	projKeys := []string{"deleted_at", "entity_id", "last_event_at"}
+	var vals [3]PointFieldValue
+	var rawBuf []byte
+
+	bs := snap.BeginBatchProbe(&sc)
+	for i := 0; i < n; i++ {
+		_, found, projected, err := bs.ProbeProjected(keys[i], projKeys[0], projKeys, vals[:])
+		if err != nil {
+			bs.End()
+			t.Fatalf("ProbeProjected(%d): %v", i, err)
+		}
+		if !found || !projected {
+			bs.End()
+			t.Fatalf("ProbeProjected(%d): found=%v projected=%v, want true/true", i, found, projected)
+		}
+		if i%17 == 0 {
+			if vals[0].Kind != PointFieldInt64 || vals[0].IntVal != int64(1700000000+i) {
+				bs.End()
+				t.Fatalf("row %d deleted_at=%+v, want int64 %d", i, vals[0], 1700000000+i)
+			}
+		} else if vals[0].Kind != PointFieldNull {
+			bs.End()
+			t.Fatalf("row %d deleted_at=%+v, want null", i, vals[0])
+		}
+		wantEntity := fmt.Sprintf("ent-%06d", i)
+		if vals[1].Kind != PointFieldString || string(vals[1].Text) != wantEntity {
+			bs.End()
+			t.Fatalf("row %d entity_id=%+v, want %q", i, vals[1], wantEntity)
+		}
+		if vals[2].Kind != PointFieldInt64 || vals[2].IntVal != int64(1700000000+i*10) {
+			bs.End()
+			t.Fatalf("row %d last_event_at=%+v, want %d", i, vals[2], 1700000000+i*10)
+		}
+	}
+	acquires := bs.LeafAcquires
+	hits := bs.LeafHits
+	bs.End()
+	if acquires == 0 || hits == 0 || hits <= acquires*10 {
+		t.Fatalf("expected high sorted-leaf reuse: acquires=%d hits=%d", acquires, hits)
+	}
+	t.Logf("sorted %d probes: leaf_acquires=%d leaf_hits=%d (%.1fx reuse)", n, acquires, hits, float64(hits+acquires)/float64(acquires))
+
+	// Verify ProbeRaw parity including misses and descending order.
+	bs = snap.BeginBatchProbe(&sc)
+	for i := n - 1; i >= 0; i -= 13 {
+		var ok bool
+		rawBuf, ok, err = bs.ProbeRaw(keys[i], rawBuf[:0])
+		if err != nil || !ok {
+			bs.End()
+			t.Fatalf("ProbeRaw(%d): ok=%v err=%v", i, ok, err)
+		}
+		if !bytes.Equal(rawBuf, docs[i]) {
+			bs.End()
+			t.Fatalf("ProbeRaw(%d) mismatch:\ngot:  %s\nwant: %s", i, rawBuf, docs[i])
+		}
+	}
+	if _, ok, err := bs.ProbeRaw([]byte("k999999"), rawBuf[:0]); err != nil || ok {
+		bs.End()
+		t.Fatalf("ProbeRaw(miss): ok=%v err=%v, want false/nil", ok, err)
+	}
+	bs.End()
+
+	// Verify BatchProbeProjectedInto helper and missing keys.
+	probeKeys := [][]byte{keys[10], []byte("k999999"), keys[17], keys[1999]}
+	dst := make([]PointFieldValue, len(probeKeys)*len(projKeys))
+	foundOut := make([]bool, len(probeKeys))
+	projOut := make([]bool, len(probeKeys))
+	if err := snap.BatchProbeProjectedInto(probeKeys, projKeys, dst, foundOut, projOut, &sc); err != nil {
+		t.Fatalf("BatchProbeProjectedInto: %v", err)
+	}
+	if !foundOut[0] || foundOut[1] || !foundOut[2] || !foundOut[3] {
+		t.Fatalf("foundOut=%v, want [true false true true]", foundOut)
+	}
+	for i, k := range probeKeys {
+		if !foundOut[i] {
+			continue
+		}
+		if !projOut[i] {
+			t.Fatalf("probeKeys[%d]=%q projected=false", i, k)
+		}
+		raw, ok, err := snap.AppendRaw(nil, k)
+		if err != nil || !ok {
+			t.Fatalf("AppendRaw(%q): ok=%v err=%v", k, ok, err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("Unmarshal: %v", err)
+		}
+		if string(dst[i*3+1].Text) != m["entity_id"] {
+			t.Fatalf("key %q entity_id=%q, want %v", k, dst[i*3+1].Text, m["entity_id"])
+		}
+	}
+}
+
+func TestBatchProbeWarmZeroAllocs(t *testing.T) {
+	const n = 500
+	tbl, keys, _ := openBatchProbeTestTable(t, "batch_probe_allocs.vdb", n)
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	defer snap.Close()
+
+	var sc BatchProbeScratch
+	projKeys := []string{"entity_id", "last_event_at"}
+	probeKeys := keys[:128]
+	dst := make([]PointFieldValue, len(probeKeys)*len(projKeys))
+	foundOut := make([]bool, len(probeKeys))
+	projOut := make([]bool, len(probeKeys))
+
+	if err := snap.BatchProbeProjectedInto(probeKeys, projKeys, dst, foundOut, projOut, &sc); err != nil {
+		t.Fatalf("warmup: %v", err)
+	}
+
+	allocs := testing.AllocsPerRun(20, func() {
+		if err := snap.BatchProbeProjectedInto(probeKeys, projKeys, dst, foundOut, projOut, &sc); err != nil {
+			t.Fatalf("BatchProbeProjectedInto: %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("BatchProbeProjectedInto allocated %.2f allocs/run, want 0", allocs)
+	}
+
+	var rawBuf []byte
+	bs := snap.BeginBatchProbe(&sc)
+	rawBuf, _, _ = bs.ProbeRaw(keys[0], rawBuf[:0])
+	bs.End()
+
+	rawAllocs := testing.AllocsPerRun(20, func() {
+		s := snap.BeginBatchProbe(&sc)
+		for _, k := range probeKeys {
+			var ok bool
+			rawBuf, ok, err = s.ProbeRaw(k, rawBuf[:0])
+			if err != nil || !ok {
+				s.End()
+				t.Fatalf("ProbeRaw: ok=%v err=%v", ok, err)
+			}
+		}
+		s.End()
+	})
+	if rawAllocs != 0 {
+		t.Fatalf("BatchProbeSession.ProbeRaw allocated %.2f allocs/run, want 0", rawAllocs)
+	}
+}
+
+func BenchmarkBatchProbeVsAppendRaw(b *testing.B) {
+	const n = 4000
+	tbl, keys, _ := openBatchProbeTestTable(b, "batch_probe_bench.vdb", n)
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer snap.Close()
+
+	projKeys := []string{"deleted_at", "entity_id", "last_event_at"}
+	var sc BatchProbeScratch
+	var vals [3]PointFieldValue
+	var rawBuf []byte
+
+	b.Run("AppendRaw_Sorted", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			for j := 0; j < n; j++ {
+				var ok bool
+				rawBuf, ok, err = snap.AppendRaw(rawBuf[:0], keys[j])
+				if err != nil || !ok {
+					b.Fatalf("AppendRaw: ok=%v err=%v", ok, err)
+				}
+			}
+		}
+	})
+	b.Run("BatchProbeRaw_Sorted", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			bs := snap.BeginBatchProbe(&sc)
+			for j := 0; j < n; j++ {
+				var ok bool
+				rawBuf, ok, err = bs.ProbeRaw(keys[j], rawBuf[:0])
+				if err != nil || !ok {
+					bs.End()
+					b.Fatalf("ProbeRaw: ok=%v err=%v", ok, err)
+				}
+			}
+			bs.End()
+		}
+	})
+	b.Run("BatchProbeProjected_Sorted", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			bs := snap.BeginBatchProbe(&sc)
+			for j := 0; j < n; j++ {
+				_, ok, proj, err := bs.ProbeProjected(keys[j], projKeys[0], projKeys, vals[:])
+				if err != nil || !ok || !proj {
+					bs.End()
+					b.Fatalf("ProbeProjected: ok=%v proj=%v err=%v", ok, proj, err)
+				}
+			}
+			bs.End()
+		}
+	})
+}
