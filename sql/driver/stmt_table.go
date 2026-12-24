@@ -506,6 +506,9 @@ type fileAccess struct {
 	raw  []byte
 	// values checks a row's column types when the store has yet to.
 	values *valuesInsert
+	// pgftsUnchanged is true when every row in this single-statement UPDATE
+	// batch kept every pgfts-indexed column byte-identical to its before-image.
+	pgftsUnchanged bool
 }
 
 func (a *fileAccess) Reader(string) (tableaccess.Reader, error) {
@@ -519,7 +522,7 @@ func (a *fileAccess) Release(context.Context, tableaccess.Mark) error { return n
 func (a *fileAccess) RollbackTo(context.Context, tableaccess.Mark) error {
 	clear(a.rows)
 	clear(a.removed)
-	a.rows, a.removed, a.moved = a.rows[:0], a.removed[:0], false
+	a.rows, a.removed, a.moved, a.pgftsUnchanged = a.rows[:0], a.removed[:0], false, false
 	return nil
 }
 
@@ -611,8 +614,10 @@ func (a *fileAccess) Apply(ctx context.Context, c *tableaccess.Changes) (int, er
 	}
 	defer a.claims.Release(maxRetainedAccessBytes)
 	n, bytes, taken := 0, 0, error(nil)
+	pgftsEntries := a.c.db.pgftsIdx.tableEntries(a.name)
+	pgftsUnchanged := len(pgftsEntries) != 0 && c.Len() != 0
 	for ; n < c.Len(); n++ {
-		oldKey, _ := c.Old(n)
+		oldKey, oldDoc := c.Old(n)
 		key, document := c.New(n)
 		if !a.claims.Take(c, n) {
 			taken = a.c.duplicateKey(byteview.String(key))
@@ -624,13 +629,18 @@ func (a *fileAccess) Apply(ctx context.Context, c *tableaccess.Changes) (int, er
 			a.moved = a.moved || moves
 		}
 		if kind == tableaccess.Delete {
+			pgftsUnchanged = false
 			continue
+		}
+		if pgftsUnchanged && (kind != tableaccess.Update || moves || len(oldDoc) == 0 || !pgftsAllColumnsUnchanged(pgftsEntries, oldDoc, document)) {
+			pgftsUnchanged = false
 		}
 		if bytes += len(key) + len(document); bytes > a.limits.MaxBatchBytes {
 			return 0, a.tooLarge(kind)
 		}
 		a.rows = append(a.rows, seedDocument{key: byteview.String(key), document: document})
 	}
+	a.pgftsUnchanged = pgftsUnchanged
 	if n > a.limits.MaxBatchDocuments && c.Kind(0) != tableaccess.Insert {
 		return 0, fmt.Errorf(
 			"vibedb: statement matches more than %d documents in table %q: %w",
@@ -717,7 +727,7 @@ func (a *fileAccess) Commit(ctx context.Context) error {
 	}
 	t.conflicts.recordSeeds(a.rows)
 	d.hnswOnPutSeedsLocked(a.name, t, a.rows)
-	d.sidecarsOnPutSeedsLocked(a.name, t, a.rows)
+	d.sidecarsOnPutSeedsMaybeSkipPGFTSLocked(a.name, t, a.rows, a.pgftsUnchanged)
 	return err
 }
 
