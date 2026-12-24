@@ -684,6 +684,7 @@ func SearchBM25ExactWithDeltaInto(base *BP128Index, delta *BP128DeltaOverlay, q 
 						c.idf = idf
 						c.blockStart = bs
 						c.blockEnd = be
+						c.termMax = base.termUpperBound(bs, be, c.idf, liveAvgLen)
 						c.positive = !negated
 						c.exhausted = false
 						base.loadBlock(c, bs)
@@ -742,9 +743,9 @@ func SearchBM25ExactWithDeltaInto(base *BP128Index, delta *BP128DeltaOverlay, q 
 				if c.curDoc < minDoc {
 					minDoc = c.curDoc
 				}
-				totalMax += c.blockMax
+				totalMax += c.termMax
 			}
-			if livePos == 0 || (len(dst) == k && totalMax <= threshold) {
+			if livePos == 0 || (len(dst) == k && float32(totalMax+totalMax*1e-12) < float32(threshold)) {
 				break
 			}
 			if !bp128BitsetTest(deadBits, minDoc) {
