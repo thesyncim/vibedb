@@ -1174,6 +1174,8 @@ func (p *driverDurableJoinProber) RowCount() uint64 {
 
 func (p *driverDurableJoinProber) EstimatedBytes() int64 { return p.estBytes }
 
+func (p *driverDurableJoinProber) ExactPrimaryKeyMatch() bool { return true }
+
 func (p *driverDurableJoinProber) AppendJoinIndexes(dst []query.JoinIndexInfo) []query.JoinIndexInfo {
 	if p.columnar {
 		return dst
