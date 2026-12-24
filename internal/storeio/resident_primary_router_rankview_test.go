@@ -53,6 +53,29 @@ func TestResidentPrimaryRankViewParityAndLiveUpdate(t *testing.T) {
 	if allocs != 0 {
 		t.Fatalf("RankView.RouteAtRank allocs/run = %.2f, want 0", allocs)
 	}
+
+	// BuildRankViewInto reuses dst with exact parity and 0 allocs/run warm.
+	dst := make([]*residentRouteCell, 0, count)
+	reused := router.BuildRankViewInto(dst)
+	if reused.Len() != count {
+		t.Fatalf("reused.Len() = %d, want %d", reused.Len(), count)
+	}
+	for rank := range count {
+		g, gok := reused.RouteAtRank(rank, uint64(rank+1))
+		w, wok := view.RouteAtRank(rank, uint64(rank+1))
+		if gok != wok || g.Ref != w.Ref || g.Bucket != w.Bucket || g.Rank() != w.Rank() {
+			t.Fatalf("reused rank %d mismatch: got=%+v want=%+v", rank, g, w)
+		}
+	}
+	intoAllocs := testing.AllocsPerRun(200, func() {
+		v := router.BuildRankViewInto(dst)
+		if v.Len() != count {
+			t.Fatal("unexpected len")
+		}
+	})
+	if intoAllocs != 0 {
+		t.Fatalf("BuildRankViewInto warm allocs/run = %.2f, want 0", intoAllocs)
+	}
 }
 
 func BenchmarkResidentPrimaryRankViewVsRoute(b *testing.B) {

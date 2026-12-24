@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/pgfts"
+	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -708,6 +710,472 @@ func (c *conn) tryExecSimpleInsertWithGenRLock(
 	return affectedResult(1), true, false, mapDurableUniqueConstraintError(putErr)
 }
 
+// DirectInsertMaxParams bounds the inline parameter count supported by
+// Prepared.ExecDirectPGv3InsertBatch.
+const DirectInsertMaxParams = 8
+
+// DirectInsertArg holds one bound scalar parameter for
+// Prepared.ExecDirectPGv3InsertBatch. TextVal is borrowed for the call only.
+type DirectInsertArg struct {
+	IntVal  int64
+	TextVal []byte
+	IsText  bool
+}
+
+// DirectInsertRow holds one row of bound scalar parameters for
+// Prepared.ExecDirectPGv3InsertBatch.
+type DirectInsertRow struct {
+	Args [DirectInsertMaxParams]DirectInsertArg
+}
+
+const fastInsertBatchInlineCap = 16
+
+type fastInsertBatchScratch struct {
+	spec      simpleInsertSpec
+	tsv       [fastInsertBatchInlineCap]pgfts.TSVector
+	tsvArena  []byte
+	docArena  []byte
+	keyArena  []byte
+	docOff    [fastInsertBatchInlineCap]int
+	docLen    [fastInsertBatchInlineCap]int
+	keyOff    [fastInsertBatchInlineCap]int
+	keyLen    [fastInsertBatchInlineCap]int
+	keyStrs   [fastInsertBatchInlineCap]string
+	lockKeys  [fastInsertBatchInlineCap]string
+	typedCols [fastInsertBatchInlineCap][simpleInsertMaxCols]durable.ExactTypedColumn
+	typedCnt  [fastInsertBatchInlineCap]int
+	entries   [fastInsertBatchInlineCap]durable.TypedInsertEntry
+	published [fastInsertBatchInlineCap]bool
+	errs      [fastInsertBatchInlineCap]error
+}
+
+var fastInsertBatchPool = sync.Pool{
+	New: func() any {
+		return &fastInsertBatchScratch{
+			tsvArena: make([]byte, 0, fastInsertBatchInlineCap*128),
+			docArena: make([]byte, 0, fastInsertBatchInlineCap*256),
+			keyArena: make([]byte, 0, fastInsertBatchInlineCap*32),
+		}
+	},
+}
+
+// ExecDirectPGv3InsertBatch executes K eligible single-row prepared INSERTs
+// (INSERT INTO tbl (c1, ..., cN) VALUES ($1, ..., $N)) in one durable
+// SubmitTypedInsertBatch wave (one sorted RecoveryJournal PrepareBatch and one
+// DataSync), storing 1 into outAffected[i] for each inserted row.
+//
+// Zero allocations warm for K <= 16. Fails closed (handled=false, err=nil,
+// zero side effects) on any ineligible statement shape, non-ASCII text,
+// unsupported column type, duplicate PK within the batch, or existing PK on
+// disk so the caller reports exact per-row errors via the standard path.
+func (p *Prepared) ExecDirectPGv3InsertBatch(
+	ctx context.Context,
+	rows []DirectInsertRow,
+	paramCount int,
+	outAffected []int64,
+) (handled bool, err error) {
+	k := len(rows)
+	if k == 0 {
+		return true, nil
+	}
+	if k > fastInsertBatchInlineCap || len(outAffected) < k || paramCount < 1 || paramCount > DirectInsertMaxParams {
+		return false, nil
+	}
+	if p == nil || p.backend != nil || p.session == nil || p.session.conn == nil ||
+		p.closed || p.statement == nil {
+		return false, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false, nil
+	}
+	s := p.statement
+	c := p.session.conn
+	if p.session.state != SessionIdle || p.session.current != nil ||
+		c.activeRole != "" || c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
+		c.pointRead != nil || s.mutationCTE || s.mutation == nil ||
+		s.explain || s.referencesGraph || s.tempOp || s.hasTempDep ||
+		s.portal != nil || s.outputProcedure() != nil || s.views != nil ||
+		c.exec.Options.Graph != nil || c.requireDirectWriteAllowed() != nil ||
+		(c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
+		return false, nil
+	}
+	if s.tree == nil || s.tree.Kind != sqlast.KindInsert || s.tree.Insert == nil {
+		return false, nil
+	}
+	ins := s.tree.Insert
+	if ins.Returning != nil || ins.HasConflictAction() || ins.Source != nil ||
+		ins.Overriding != 0 || len(ins.Rows) != 1 || len(ins.Columns) != paramCount ||
+		len(ins.Rows[0].Exprs) != 0 || len(ins.Rows[0].Values) != paramCount {
+		return false, nil
+	}
+	db := c.db
+	if db == nil {
+		return false, nil
+	}
+
+	sc := fastInsertBatchPool.Get().(*fastInsertBatchScratch)
+	defer func() {
+		clear(sc.keyStrs[:k])
+		clear(sc.lockKeys[:k])
+		for i := range k {
+			clear(sc.typedCols[i][:sc.typedCnt[i]])
+			sc.entries[i] = durable.TypedInsertEntry{}
+			sc.errs[i] = nil
+			sc.published[i] = false
+		}
+		sc.docArena = sc.docArena[:0]
+		sc.keyArena = sc.keyArena[:0]
+		sc.tsvArena = sc.tsvArena[:0]
+		fastInsertBatchPool.Put(sc)
+	}()
+
+	spec := &sc.spec
+	spec.table = ins.Table
+	spec.nCols = paramCount
+	for i := range paramCount {
+		col := ins.Columns[i]
+		if col == nil || len(col.Segments) != 1 || col.Segments[0].IsIndex {
+			return false, nil
+		}
+		v := &ins.Rows[0].Values[i]
+		if v.Kind != sqlast.OperandParam || v.Ordinal != i {
+			return false, nil
+		}
+		spec.cols[i] = col.Segments[0].Key
+		arg := &rows[0].Args[i]
+		if arg.IsText {
+			spec.values[i].kind = simpleInsertLitText
+			spec.values[i].text = byteview.String(arg.TextVal)
+		} else {
+			spec.values[i].kind = simpleInsertLitInt
+			spec.values[i].i64 = arg.IntVal
+		}
+	}
+	// All rows in the batch must share the exact same scalar type pattern.
+	for r := 1; r < k; r++ {
+		for i := range paramCount {
+			if rows[r].Args[i].IsText != rows[0].Args[i].IsText {
+				return false, nil
+			}
+		}
+	}
+	// Verify every text parameter is ASCII-clean (no control/quote/backslash/non-ASCII).
+	for r := range k {
+		for i := range paramCount {
+			arg := &rows[r].Args[i]
+			if !arg.IsText {
+				continue
+			}
+			for j := range arg.TextVal {
+				b := arg.TextVal[j]
+				if b < 0x20 || b == '"' || b == '\\' || b >= 0x80 {
+					return false, nil
+				}
+			}
+		}
+	}
+
+	db.mu.RLock()
+	if db.closed || db.stageHasNonPGFTSDerivedIndexesLocked(ins.Table) {
+		db.mu.RUnlock()
+		return false, nil
+	}
+	t := db.tables[ins.Table]
+	if t == nil || t.collection == nil || t.meta == nil || t.meta.Schema == nil {
+		db.mu.RUnlock()
+		return false, nil
+	}
+	meta := t.meta
+	// When PGv3 Parse left parameter OIDs unspecified (0), text decimal values
+	// for integer columns arrive as IsText=true. Coerce them in-place against the
+	// table schema so both typed and untyped prepared INSERTs hit the fast path.
+	for i := range paramCount {
+		if !rows[0].Args[i].IsText {
+			continue
+		}
+		colPath := "/" + spec.cols[i]
+		isIntCol := false
+		for fi := range meta.Schema.Fields {
+			f := &meta.Schema.Fields[fi]
+			if f.Path == colPath {
+				if strings.EqualFold(f.SQLType, "int") ||
+					strings.EqualFold(f.SQLType, "integer") ||
+					strings.EqualFold(f.SQLType, "bigint") ||
+					strings.EqualFold(f.SQLType, "smallint") {
+					isIntCol = true
+				}
+				break
+			}
+		}
+		if !isIntCol {
+			continue
+		}
+		for r := range k {
+			v, perr := strconv.ParseInt(byteview.String(rows[r].Args[i].TextVal), 10, 64)
+			if perr != nil {
+				db.mu.RUnlock()
+				return false, nil
+			}
+			rows[r].Args[i] = DirectInsertArg{IntVal: v}
+		}
+		spec.values[i].kind = simpleInsertLitInt
+		spec.values[i].i64 = rows[0].Args[i].IntVal
+		spec.values[i].text = ""
+	}
+	epoch := db.layoutEpoch.Load()
+	plan, ok := c.simpleInserts.matchDirectPlan(spec, meta, epoch)
+	if !ok {
+		compiled, cok := compileSimpleInsertDirectPlan(spec, meta, epoch)
+		if !cok {
+			db.mu.RUnlock()
+			return false, nil
+		}
+		c.simpleInserts.directPlan = compiled
+		c.simpleInserts.misses++
+		plan = &c.simpleInserts.directPlan
+	} else {
+		c.simpleInserts.hits++
+	}
+	if plan.hasGen && rows[0].Args[plan.genSrcIdx].IsText == false {
+		db.mu.RUnlock()
+		return false, nil
+	}
+	limits, err := tableMutationLimits(t)
+	if err != nil {
+		db.mu.RUnlock()
+		return true, err
+	}
+	col := t.collection
+	vrtSchema := col.TypedTupleSchema()
+	before := col.Generation()
+	hasGen := plan.hasGen
+	genColPath := plan.genColPath
+
+	docArena := sc.docArena[:0]
+	keyArena := sc.keyArena[:0]
+	tsvArena := sc.tsvArena[:0]
+	for r := range k {
+		for i := range paramCount {
+			arg := &rows[r].Args[i]
+			if arg.IsText {
+				spec.values[i].kind = simpleInsertLitText
+				spec.values[i].text = byteview.String(arg.TextVal)
+			} else {
+				spec.values[i].kind = simpleInsertLitInt
+				spec.values[i].i64 = arg.IntVal
+			}
+		}
+		var tsvFmt []byte
+		if hasGen {
+			tsv := &sc.tsv[r]
+			pgfts.ToTSVectorBytesInto(tsv, plan.genCfg, rows[r].Args[plan.genSrcIdx].TextVal)
+			tsvStart := len(tsvArena)
+			tsvArena = pgfts.FormatTSVectorAppend(tsvArena, tsv)
+			tsvFmt = tsvArena[tsvStart:]
+			for j := range tsvFmt {
+				b := tsvFmt[j]
+				if b < 0x20 || b == '"' || b == '\\' || b >= 0x80 {
+					sc.tsvArena = tsvArena
+					db.mu.RUnlock()
+					return false, nil
+				}
+			}
+		}
+		docStart := len(docArena)
+		keyStart := len(keyArena)
+		var isVRT bool
+		if vrtSchema != nil {
+			var docOut, keyOut []byte
+			var encOK bool
+			docOut, keyOut, encOK = encodeSimpleInsertVRT1(docArena[docStart:], keyArena[keyStart:], vrtSchema, spec, plan, tsvFmt, meta.PrimaryKey)
+			if encOK {
+				isVRT = true
+				if cap(docArena)-docStart >= len(docOut) && len(docOut) > 0 && &docOut[0] == &docArena[docStart:cap(docArena)][0] {
+					docArena = docArena[:docStart+len(docOut)]
+				} else {
+					docArena = append(docArena[:docStart], docOut...)
+				}
+				if cap(keyArena)-keyStart >= len(keyOut) && len(keyOut) > 0 && &keyOut[0] == &keyArena[keyStart:cap(keyArena)][0] {
+					keyArena = keyArena[:keyStart+len(keyOut)]
+				} else {
+					keyArena = append(keyArena[:keyStart], keyOut...)
+				}
+			}
+		}
+		if !isVRT {
+			docArena = append(docArena, '{')
+			for si := range paramCount {
+				if si > 0 {
+					docArena = append(docArena, ',')
+				}
+				docArena = append(docArena, '"')
+				docArena = append(docArena, spec.cols[si]...)
+				docArena = append(docArena, '"', ':')
+				if spec.values[si].kind == simpleInsertLitInt {
+					docArena = strconv.AppendInt(docArena, spec.values[si].i64, 10)
+				} else {
+					docArena = append(docArena, '"')
+					docArena = append(docArena, spec.values[si].text...)
+					docArena = append(docArena, '"')
+				}
+			}
+			if hasGen {
+				if paramCount > 0 {
+					docArena = append(docArena, ',')
+				}
+				docArena = append(docArena, '"')
+				docArena = append(docArena, plan.genColName...)
+				docArena = append(docArena, '"', ':', '"')
+				docArena = append(docArena, tsvFmt...)
+				docArena = append(docArena, '"')
+			}
+			docArena = append(docArena, '}')
+			keyOut, _, kerr := appendDocumentKey(keyArena[keyStart:], docArena[docStart:], meta.PrimaryKey, t.primary, limits.MaxKeyBytes)
+			if kerr != nil {
+				db.mu.RUnlock()
+				return false, nil
+			}
+			keyArena = append(keyArena[:keyStart], keyOut...)
+		}
+		docLen := len(docArena) - docStart
+		keyLen := len(keyArena) - keyStart
+		if docLen > limits.MaxDocumentBytes || keyLen > limits.MaxKeyBytes {
+			db.mu.RUnlock()
+			return false, nil
+		}
+		sc.docOff[r] = docStart
+		sc.docLen[r] = docLen
+		sc.keyOff[r] = keyStart
+		sc.keyLen[r] = keyLen
+
+		nTyped := paramCount
+		for si := range paramCount {
+			lit := &spec.values[si]
+			if lit.kind == simpleInsertLitInt {
+				sc.typedCols[r][si] = durable.ExactTypedColumn{
+					Name: spec.cols[si],
+					Kind: durable.ExactTypedInt64,
+					I64:  lit.i64,
+				}
+			} else {
+				sc.typedCols[r][si] = durable.ExactTypedColumn{
+					Name: spec.cols[si],
+					Kind: durable.ExactTypedText,
+					Text: lit.text,
+				}
+			}
+		}
+		if hasGen && nTyped < simpleInsertMaxCols {
+			sc.typedCols[r][nTyped] = durable.ExactTypedColumn{
+				Name: plan.genColName,
+				Kind: durable.ExactTypedText,
+				Text: byteview.String(tsvFmt),
+			}
+			nTyped++
+		}
+		sc.typedCnt[r] = nTyped
+	}
+	sc.docArena = docArena
+	sc.keyArena = keyArena
+	sc.tsvArena = tsvArena
+
+	// Build keyStrs and reject intra-batch duplicates (fail closed to standard path).
+	for r := range k {
+		kb := keyArena[sc.keyOff[r] : sc.keyOff[r]+sc.keyLen[r]]
+		ks := byteview.String(kb)
+		for prev := range r {
+			if sc.keyStrs[prev] == ks {
+				db.mu.RUnlock()
+				return false, nil
+			}
+		}
+		sc.keyStrs[r] = ks
+		sc.entries[r] = durable.TypedInsertEntry{
+			Key:       kb,
+			Doc:       docArena[sc.docOff[r] : sc.docOff[r]+sc.docLen[r]],
+			TypedCols: sc.typedCols[r][:sc.typedCnt[r]],
+			Before:    before,
+		}
+	}
+
+	acquired := 0
+	releaseAll := func() {
+		for i := range acquired {
+			releaseInflightKey(t, sc.lockKeys[i])
+		}
+	}
+	for r := range k {
+		ks := sc.keyStrs[r]
+		_, gotLock := tryAcquireInflightKey(t, ks)
+		if !gotLock {
+			releaseAll()
+			db.mu.RUnlock()
+			return false, nil
+		}
+		sc.lockKeys[acquired] = ks
+		acquired++
+		found, cerr := col.ContainsKey(sc.entries[r].Key)
+		if cerr != nil {
+			releaseAll()
+			db.mu.RUnlock()
+			return true, cerr
+		}
+		if found {
+			releaseAll()
+			db.mu.RUnlock()
+			return false, nil
+		}
+	}
+	db.mu.RUnlock()
+
+	col.SubmitTypedInsertBatch(sc.entries[:k], sc.published[:k], sc.errs[:k])
+
+	drainNow := false
+	var firstErr error
+	db.mu.RLock()
+	if !db.closed && db.tables[ins.Table] == t {
+		for r := range k {
+			if !sc.published[r] {
+				if firstErr == nil && sc.errs[r] != nil {
+					firstErr = sc.errs[r]
+				}
+				continue
+			}
+			if !t.conflicts.recordWriteNoActiveAtomic() {
+				if enqueuePendingConflict(db, ins.Table, t, string(sc.entries[r].Key), nil, 0) {
+					drainNow = true
+				}
+			}
+			if hasGen {
+				db.pgftsOnPutNewTSVLocked(ins.Table, t, string(sc.entries[r].Key), genColPath, &sc.tsv[r], sc.entries[r].Doc)
+			} else {
+				db.pgftsOnPutNewTSVLocked(ins.Table, t, string(sc.entries[r].Key), "", nil, sc.entries[r].Doc)
+			}
+			outAffected[r] = 1
+		}
+	} else {
+		for r := range k {
+			if sc.published[r] {
+				outAffected[r] = 1
+			} else if firstErr == nil && sc.errs[r] != nil {
+				firstErr = sc.errs[r]
+			}
+		}
+	}
+	db.mu.RUnlock()
+	if drainNow {
+		db.mu.Lock()
+		db.drainPendingConflictsLocked()
+		db.mu.Unlock()
+	}
+	releaseAll()
+	if firstErr != nil {
+		return true, mapDurableUniqueConstraintError(firstErr)
+	}
+	return true, nil
+}
+
+// buildSimpleInsertTemplateSQL builds the parameterized INSERT template SQL.
 func buildSimpleInsertTemplateSQL(spec *simpleInsertSpec) string {
 	var sb strings.Builder
 	sb.Grow(32 + len(spec.table) + spec.nCols*12)

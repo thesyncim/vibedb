@@ -16,9 +16,13 @@ import (
 const (
 	binaryWireVersion uint16 = 1
 
-	binOpPrepare   byte = 1
-	binOpExecInt64 byte = 2
-	binOpClose     byte = 3
+	binOpPrepare         byte = 1
+	binOpExecInt64       byte = 2
+	binOpClose           byte = 3
+	binOpExecTypedInsert byte = 4
+
+	binTypedArgInt64 byte = 0
+	binTypedArgText  byte = 1
 
 	binFlagBinaryResult byte = 1 << 0
 
@@ -296,6 +300,9 @@ func (s *session) runOneBinaryTurn() bool {
 			}
 		}
 		return s.execBinaryWorker(stmt, flags, params, nParams)
+
+	case binOpExecTypedInsert:
+		return s.handleBinaryTypedInsert()
 
 	default:
 		_ = s.writeBinaryError(binStatusBadProtocol, "unknown binary wire opcode")
@@ -771,6 +778,213 @@ func (c *BinaryClient) ExecInt64Pipeline(stmtID uint32, ids []int64, dst []byte)
 		dst = next
 	}
 	return total, dst, nil
+}
+
+// BinaryInsertArg holds one typed scalar parameter for
+// BinaryClient.ExecTypedInsertPipeline.
+type BinaryInsertArg struct {
+	IntVal  int64
+	TextVal []byte
+	IsText  bool
+}
+
+func decodeBinaryTypedInsertFrame(buf []byte, out *sqldriver.DirectInsertRow) (stmtID uint32, nParams int, consumed int, ok bool) {
+	if len(buf) < 8 || buf[0] != binOpExecTypedInsert {
+		return 0, 0, 0, false
+	}
+	nParams = int(binary.BigEndian.Uint16(buf[2:4]))
+	stmtID = binary.BigEndian.Uint32(buf[4:8])
+	if nParams < 1 || nParams > sqldriver.DirectInsertMaxParams {
+		return 0, 0, 0, false
+	}
+	off := 8
+	for i := range nParams {
+		if off >= len(buf) {
+			return 0, 0, 0, false
+		}
+		kind := buf[off]
+		off++
+		switch kind {
+		case binTypedArgInt64:
+			if off+8 > len(buf) {
+				return 0, 0, 0, false
+			}
+			out.Args[i] = sqldriver.DirectInsertArg{
+				IntVal: int64(binary.BigEndian.Uint64(buf[off : off+8])),
+			}
+			off += 8
+		case binTypedArgText:
+			if off+2 > len(buf) {
+				return 0, 0, 0, false
+			}
+			tlen := int(binary.BigEndian.Uint16(buf[off : off+2]))
+			off += 2
+			if off+tlen > len(buf) {
+				return 0, 0, 0, false
+			}
+			out.Args[i] = sqldriver.DirectInsertArg{
+				TextVal: buf[off : off+tlen],
+				IsText:  true,
+			}
+			off += tlen
+		default:
+			return 0, 0, 0, false
+		}
+	}
+	return stmtID, nParams, off, true
+}
+
+func (s *session) handleBinaryTypedInsert() bool {
+	// Read the 7-byte header after opcode (flags[1], nParams[2], stmtID[4]).
+	hdr := &s.fusedFlusher.binHdr
+	if _, err := io.ReadFull(s.r.br, hdr[:7]); err != nil {
+		return false
+	}
+	nParams := int(binary.BigEndian.Uint16(hdr[1:3]))
+	stmtID := binary.BigEndian.Uint32(hdr[3:7])
+	if nParams < 1 || nParams > sqldriver.DirectInsertMaxParams {
+		_ = s.writeBinaryError(binStatusBadProtocol, "invalid typed insert param count")
+		return false
+	}
+	if int(stmtID) >= len(s.binaryStmts) || s.binaryStmts[stmtID] == nil {
+		_ = s.writeBinaryError(binStatusError, "unknown statement id")
+		return false
+	}
+	stmt := s.binaryStmts[stmtID]
+	if stmt.runtime == nil || stmt.runtime.ReturnsRows() || stmt.runtime.Kind() != sqlast.KindInsert {
+		_ = s.writeBinaryError(binStatusError, "statement does not support typed insert")
+		return false
+	}
+	ib, ok := stmt.runtime.(BackendDirectPGv3InsertBatch)
+	if !ok {
+		_ = s.writeBinaryError(binStatusError, "statement does not support typed insert")
+		return false
+	}
+	// Decode first row's typed arguments into reusable scratch arena.
+	insRows := &s.fusedFlusher.insRows
+	argBuf := s.w.buf[:0]
+	for i := range nParams {
+		var kb [1]byte
+		if _, err := io.ReadFull(s.r.br, kb[:]); err != nil {
+			return false
+		}
+		switch kb[0] {
+		case binTypedArgInt64:
+			var vb [8]byte
+			if _, err := io.ReadFull(s.r.br, vb[:]); err != nil {
+				return false
+			}
+			insRows[0].Args[i] = sqldriver.DirectInsertArg{
+				IntVal: int64(binary.BigEndian.Uint64(vb[:])),
+			}
+		case binTypedArgText:
+			var lb [2]byte
+			if _, err := io.ReadFull(s.r.br, lb[:]); err != nil {
+				return false
+			}
+			tlen := int(binary.BigEndian.Uint16(lb[:]))
+			start := len(argBuf)
+			if cap(argBuf)-start < tlen {
+				grown := make([]byte, start, max(cap(argBuf)*2, start+tlen))
+				copy(grown, argBuf)
+				argBuf = grown
+			}
+			argBuf = argBuf[:start+tlen]
+			if tlen > 0 {
+				if _, err := io.ReadFull(s.r.br, argBuf[start:]); err != nil {
+					return false
+				}
+			}
+			insRows[0].Args[i] = sqldriver.DirectInsertArg{
+				TextVal: argBuf[start : start+tlen],
+				IsText:  true,
+			}
+		default:
+			_ = s.writeBinaryError(binStatusBadProtocol, "invalid typed insert arg kind")
+			return false
+		}
+	}
+	s.w.buf = argBuf
+
+	// Coalesce up to pipeDMLMaxBatch-1 additional pipelined typed INSERT frames
+	// already buffered in s.r.br for the exact same statement ID.
+	k := 1
+	discardBytes := 0
+	if avail := s.r.br.Buffered(); avail >= 8 {
+		if peek, err := s.r.br.Peek(avail); err == nil {
+			off := 0
+			for k < pipeDMLMaxBatch && off < len(peek) {
+				sid, np, consumed, valid := decodeBinaryTypedInsertFrame(peek[off:], &insRows[k])
+				if !valid || sid != stmtID || np != nParams {
+					break
+				}
+				k++
+				off += consumed
+			}
+			discardBytes = off
+		}
+	}
+	affected := s.fusedFlusher.dmlAffected[:k]
+	handled, derr := ib.ExecDirectPGv3InsertBatch(s.operationContext(), insRows[:k], nParams, affected)
+	s.w.buf = s.w.buf[:0]
+	if discardBytes > 0 {
+		_, _ = s.r.br.Discard(discardBytes)
+	}
+	if !handled || derr != nil {
+		msg := "typed insert declined"
+		if derr != nil {
+			msg = derr.Error()
+		}
+		for range k {
+			if err := s.writeBinaryError(binStatusError, msg); err != nil {
+				return false
+			}
+		}
+		return true
+	}
+	// Pre-baked reply stamp emitted only after DataSync succeeded.
+	_, werr := s.conn.Write(pipeBinAffected1Replies[:k*binReplyHdrLen])
+	return werr == nil
+}
+
+// ExecTypedInsertPipeline writes len(rows) binOpExecTypedInsert frames in one
+// Write call and reads all replies back, returning total inserted rows.
+// Zero allocations warm.
+func (c *BinaryClient) ExecTypedInsertPipeline(stmtID uint32, rows [][]BinaryInsertArg) (uint64, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	buf := c.pipeTx[:0]
+	for _, row := range rows {
+		nParams := len(row)
+		buf = append(buf, binOpExecTypedInsert, 0)
+		buf = binary.BigEndian.AppendUint16(buf, uint16(nParams))
+		buf = binary.BigEndian.AppendUint32(buf, stmtID)
+		for i := range nParams {
+			arg := &row[i]
+			if arg.IsText {
+				buf = append(buf, binTypedArgText)
+				buf = binary.BigEndian.AppendUint16(buf, uint16(len(arg.TextVal)))
+				buf = append(buf, arg.TextVal...)
+			} else {
+				buf = append(buf, binTypedArgInt64)
+				buf = binary.BigEndian.AppendUint64(buf, uint64(arg.IntVal))
+			}
+		}
+	}
+	c.pipeTx = buf
+	if _, err := c.conn.Write(buf); err != nil {
+		return 0, err
+	}
+	var total uint64
+	for range rows {
+		rowsAffected, _, err := c.readOneReply(nil)
+		if err != nil {
+			return total, err
+		}
+		total += uint64(rowsAffected)
+	}
+	return total, nil
 }
 
 // Close sends binOpClose and closes the underlying connection.

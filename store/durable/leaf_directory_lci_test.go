@@ -5,8 +5,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -190,6 +194,133 @@ func TestLeafDirectoryLCIZeroAllocWarm(t *testing.T) {
 	_ = sink
 	if routeAllocs != 0 {
 		t.Fatalf("routePrimaryWithLCI allocs/run = %.2f, want 0", routeAllocs)
+	}
+}
+
+func TestLeafDirLCIScratchSurvivesGCAndReusesAcrossGeneration(t *testing.T) {
+	sc := &leafDirLCIScratch{
+		raw:    make([][]byte, 0, 128),
+		prefix: make([]byte, 0, 64),
+	}
+	putLeafDirLCIScratch(sc)
+	runtime.GC()
+	got := getLeafDirLCIScratch()
+	if got != sc || cap(got.raw) < 128 || cap(got.prefix) < 64 {
+		t.Fatalf("expected scratch to survive runtime.GC(), got cap(raw)=%d cap(prefix)=%d", cap(got.raw), cap(got.prefix))
+	}
+	// Oversized raw slice drops independently while bounded prefix stays retained.
+	got.raw = make([][]byte, 0, lciScratchMaxFences+1)
+	putLeafDirLCIScratch(got)
+	got2 := getLeafDirLCIScratch()
+	if got2.raw != nil || cap(got2.prefix) < 64 {
+		t.Fatalf("expected oversized raw drop only, got raw=%v cap(prefix)=%d", got2.raw != nil, cap(got2.prefix))
+	}
+	putLeafDirLCIScratch(got2)
+
+	// Verify AdvanceGeneration reuses the cached *leafDirLCI pointer without rebuilding.
+	table, done := openManyLeafTable(t, 12_000)
+	defer done()
+	router := table.primaryRouter.Load()
+	gen := router.Generation()
+	first := table.leafDirLCIFor(router, gen)
+	if first == nil || !first.eligible {
+		t.Fatalf("expected eligible LCI directory")
+	}
+	router.AdvanceGeneration(gen + 1)
+	second := table.leafDirLCIFor(router, gen+1)
+	if second != first {
+		t.Fatalf("expected AdvanceGeneration to reuse cached *leafDirLCI without rebuilding")
+	}
+}
+
+func TestWALRingSubmitTypedInsertBatchCoalescing(t *testing.T) {
+	prev := pageio.DefaultWALSyncMethod()
+	if err := pageio.SetDefaultWALSyncMethod(pageio.WALSyncFsync); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pageio.SetDefaultWALSyncMethod(prev) })
+
+	path := filepath.Join(t.TempDir(), "walring_batch.db")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl, err := Create(f, Options{Durability: DurabilitySync, RecoveryJournal: true})
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	defer tbl.Close()
+
+	// Uncontended single-batch path (tests slots[1:] and direct apply).
+	const directK = 16
+	directEntries := make([]TypedInsertEntry, directK)
+	directPub := make([]bool, directK)
+	directErr := make([]error, directK)
+	before := tbl.Generation()
+	for i := range directK {
+		id := int64(i + 1)
+		directEntries[i] = TypedInsertEntry{
+			Key:    orderedkey.AppendInt64Ascending(nil, id),
+			Doc:    fmt.Appendf(nil, `{"id":%d,"val":%d}`, id, id*3),
+			Before: before,
+		}
+	}
+	tbl.SubmitTypedInsertBatch(directEntries, directPub, directErr)
+	for i := range directK {
+		if !directPub[i] || directErr[i] != nil {
+			t.Fatalf("direct[%d]: pub=%v err=%v", i, directPub[i], directErr[i])
+		}
+	}
+
+	// Concurrent 16 workers x 16 rows = 256 inserts (tests ring.running both true & false).
+	const workers = 16
+	const batchK = 16
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for w := range workers {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			entries := make([]TypedInsertEntry, batchK)
+			pub := make([]bool, batchK)
+			errs := make([]error, batchK)
+			b := tbl.Generation()
+			for j := range batchK {
+				id := int64(100 + w*batchK + j)
+				entries[j] = TypedInsertEntry{
+					Key:    orderedkey.AppendInt64Ascending(nil, id),
+					Doc:    fmt.Appendf(nil, `{"id":%d,"val":%d}`, id, id*5),
+					Before: b,
+				}
+			}
+			tbl.SubmitTypedInsertBatch(entries, pub, errs)
+			for j := range batchK {
+				if !pub[j] || errs[j] != nil {
+					errCh <- fmt.Errorf("w=%d j=%d: pub=%v err=%v", w, j, pub[j], errs[j])
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	for id := int64(1); id <= directK; id++ {
+		raw, found, rerr := tbl.AppendRaw(nil, orderedkey.AppendInt64Ascending(nil, id))
+		want := fmt.Sprintf(`{"id":%d,"val":%d}`, id, id*3)
+		if rerr != nil || !found || string(raw) != want {
+			t.Fatalf("direct id=%d: found=%v err=%v got=%s want=%s", id, found, rerr, raw, want)
+		}
+	}
+	for id := int64(100); id < 100+workers*batchK; id++ {
+		raw, found, rerr := tbl.AppendRaw(nil, orderedkey.AppendInt64Ascending(nil, id))
+		want := fmt.Sprintf(`{"id":%d,"val":%d}`, id, id*5)
+		if rerr != nil || !found || string(raw) != want {
+			t.Fatalf("conc id=%d: found=%v err=%v got=%s want=%s", id, found, rerr, raw, want)
+		}
 	}
 }
 

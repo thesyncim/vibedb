@@ -439,24 +439,37 @@ func (r *ResidentPrimaryRouter) BuildRankView() ResidentPrimaryRankView {
 	if r == nil || r.tree == nil || r.Len() == 0 {
 		return ResidentPrimaryRankView{}
 	}
+	return r.BuildRankViewInto(nil)
+}
+
+// BuildRankViewInto flattens the router's current rank-to-cell mapping into dst
+// (reusing its backing array with zero allocations when cap(dst) >= r.Len()).
+func (r *ResidentPrimaryRouter) BuildRankViewInto(dst []*residentRouteCell) ResidentPrimaryRankView {
+	if r == nil || r.tree == nil || r.Len() == 0 {
+		return ResidentPrimaryRankView{}
+	}
 	n := r.Len()
-	cells := make([]*residentRouteCell, n)
-	var fill func(*residentRouteNode, int) int
-	fill = func(node *residentRouteNode, pos int) int {
-		if len(node.children) == 0 {
-			for _, e := range node.leaves {
-				cells[pos] = e.cell
-				pos++
-			}
-			return pos
-		}
-		for _, child := range node.children {
-			pos = fill(child, pos)
+	if cap(dst) < n {
+		dst = make([]*residentRouteCell, n)
+	} else {
+		dst = dst[:n]
+	}
+	fillResidentRankView(r.tree, dst, 0)
+	return ResidentPrimaryRankView{cells: dst}
+}
+
+func fillResidentRankView(node *residentRouteNode, cells []*residentRouteCell, pos int) int {
+	if len(node.children) == 0 {
+		for _, e := range node.leaves {
+			cells[pos] = e.cell
+			pos++
 		}
 		return pos
 	}
-	fill(r.tree, 0)
-	return ResidentPrimaryRankView{cells: cells}
+	for _, child := range node.children {
+		pos = fillResidentRankView(child, cells, pos)
+	}
+	return pos
 }
 
 func (r *ResidentPrimaryRouter) buildPersistentTree() {

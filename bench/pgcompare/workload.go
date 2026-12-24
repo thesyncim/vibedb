@@ -1,7 +1,9 @@
 package pgcompare
 
 import (
+	"encoding/binary"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -383,6 +385,9 @@ func RunUnixAndPipelineBenchmarks(engine, addr, unixSock, user, database string,
 		if err := c.Prepare("up_upd_one", "UPDATE items SET val = val + 1 WHERE id = $1"); err != nil {
 			return nil, fmt.Errorf("%s unix/pipe prepare up_upd_one worker %d: %w", engine, w, err)
 		}
+		if err := c.Prepare("up_ins_one", "INSERT INTO items (id, grp, val, body) VALUES ($1, $2, $3, $4)"); err != nil {
+			return nil, fmt.Errorf("%s unix/pipe prepare up_ins_one worker %d: %w", engine, w, err)
+		}
 		if _, err := c.QueryPreparedInt("up_pt_sel", int64(w)+1); err != nil {
 			return nil, fmt.Errorf("%s unix/pipe warmup worker %d: %w", engine, w, err)
 		}
@@ -534,6 +539,59 @@ func RunUnixAndPipelineBenchmarks(engine, addr, unixSock, user, database string,
 			return nil, err
 		}
 		metrics = append(metrics, updMetric)
+
+		pipeInsBaseID := int64(cfg.Items + cfg.WriteOps + 2*totalOps + 1)
+		insPipeName := fmt.Sprintf("OLTP (%dc, pipe=%d): Pipelined Durable INSERT (autocommit)", conns, cfg.Pipe)
+		insPipeMetric, err := runParallel(insPipeName, func(w int, c *PGClient, n, off int) error {
+			var numBuf [3][24]byte
+			var params [4][]byte
+			for i := 0; i < n; i += cfg.Pipe {
+				end := min(i+cfg.Pipe, n)
+				c.buf = c.buf[:0]
+				for j := i; j < end; j++ {
+					seq := off + j
+					id := pipeInsBaseID + int64(seq)
+					grp := int64((seq % cfg.Groups) + 1)
+					val := int64(seq * 7)
+					doc := ftsDocs[seq%len(ftsDocs)]
+					params[0] = strconv.AppendInt(numBuf[0][:0], id, 10)
+					params[1] = strconv.AppendInt(numBuf[1][:0], grp, 10)
+					params[2] = strconv.AppendInt(numBuf[2][:0], val, 10)
+					params[3] = []byte(doc)
+					bindStart := len(c.buf)
+					c.buf = append(c.buf, 'B', 0, 0, 0, 0)
+					c.buf = appendCString(c.buf, "")
+					c.buf = appendCString(c.buf, "up_ins_one")
+					c.buf = binary.BigEndian.AppendUint16(c.buf, 0)
+					c.buf = binary.BigEndian.AppendUint16(c.buf, 4)
+					for p := range 4 {
+						c.buf = binary.BigEndian.AppendUint32(c.buf, uint32(len(params[p])))
+						c.buf = append(c.buf, params[p]...)
+					}
+					c.buf = binary.BigEndian.AppendUint16(c.buf, 0)
+					binary.BigEndian.PutUint32(c.buf[bindStart+1:bindStart+5], uint32(len(c.buf)-bindStart-1))
+					execStart := len(c.buf)
+					c.buf = append(c.buf, 'E', 0, 0, 0, 0)
+					c.buf = appendCString(c.buf, "")
+					c.buf = binary.BigEndian.AppendUint32(c.buf, 0)
+					binary.BigEndian.PutUint32(c.buf[execStart+1:execStart+5], uint32(len(c.buf)-execStart-1))
+					c.buf = append(c.buf, 'S', 0, 0, 0, 4)
+				}
+				if _, err := c.conn.Write(c.buf); err != nil {
+					return err
+				}
+				for range end - i {
+					if _, err := c.drainUntilReady(); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		metrics = append(metrics, insPipeMetric)
 	}
 
 	return metrics, nil
@@ -685,6 +743,7 @@ func RunVDB1Benchmarks(engine, addr, unixSock, user, database string, cfg Config
 	clients := make([]*pgwire.BinaryClient, conns)
 	selIDs := make([]uint32, conns)
 	updIDs := make([]uint32, conns)
+	insIDs := make([]uint32, conns)
 	defer func() {
 		for _, c := range clients {
 			if c != nil {
@@ -707,8 +766,13 @@ func RunVDB1Benchmarks(engine, addr, unixSock, user, database string, cfg Config
 		if err != nil {
 			return nil, fmt.Errorf("%s vdb1 prepare update worker %d: %w", engine, i, err)
 		}
+		iid, _, err := c.Prepare("INSERT INTO items (id, grp, val, body) VALUES ($1, $2, $3, $4)")
+		if err != nil {
+			return nil, fmt.Errorf("%s vdb1 prepare insert worker %d: %w", engine, i, err)
+		}
 		selIDs[i] = sid
 		updIDs[i] = uid
+		insIDs[i] = iid
 		if _, _, err := c.ExecInt64(sid, int64(i)+1, warmDst[:0]); err != nil {
 			return nil, fmt.Errorf("%s vdb1 warmup worker %d: %w", engine, i, err)
 		}
@@ -839,6 +903,44 @@ func RunVDB1Benchmarks(engine, addr, unixSock, user, database string, cfg Config
 					ids = append(ids, int64(w*chunkSize+(j%chunkSize))+1)
 				}
 				if _, dst, err = c.ExecInt64Pipeline(uid, ids, dst[:0]); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		metrics = append(metrics, m)
+
+		vdbInsBaseID := int64(cfg.Items + cfg.WriteOps + 4*totalOps + 1)
+		insPipeName := fmt.Sprintf("VDB1 (%dc, pipe=%d): Pipelined Durable INSERT (autocommit)", conns, cfg.Pipe)
+		docBytes := make([][]byte, len(ftsDocs))
+		for i, d := range ftsDocs {
+			docBytes[i] = []byte(d)
+		}
+		m, err = runParallel(insPipeName, func(w int, c *pgwire.BinaryClient, n, off int) error {
+			rowBuf := make([][]pgwire.BinaryInsertArg, cfg.Pipe)
+			argBacking := make([]pgwire.BinaryInsertArg, cfg.Pipe*4)
+			for i := range cfg.Pipe {
+				rowBuf[i] = argBacking[i*4 : (i+1)*4]
+			}
+			iid := insIDs[w]
+			for i := 0; i < n; i += cfg.Pipe {
+				end := min(i+cfg.Pipe, n)
+				batchLen := end - i
+				for j := range batchLen {
+					seq := off + i + j
+					id := vdbInsBaseID + int64(seq)
+					grp := int64((seq % cfg.Groups) + 1)
+					val := int64(seq * 7)
+					doc := docBytes[seq%len(docBytes)]
+					rowBuf[j][0] = pgwire.BinaryInsertArg{IntVal: id}
+					rowBuf[j][1] = pgwire.BinaryInsertArg{IntVal: grp}
+					rowBuf[j][2] = pgwire.BinaryInsertArg{IntVal: val}
+					rowBuf[j][3] = pgwire.BinaryInsertArg{TextVal: doc, IsText: true}
+				}
+				if _, err := c.ExecTypedInsertPipeline(iid, rowBuf[:batchLen]); err != nil {
 					return err
 				}
 			}

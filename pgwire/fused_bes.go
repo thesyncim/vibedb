@@ -17,6 +17,7 @@ const (
 	fusedTailHi         uint64 = uint64(msgSync)<<32 | 4
 	pipeDMLMaxBatch            = 16
 	pipeDMLReplyLen            = 25 // BindComplete(5) + CommandComplete("UPDATE 1")(14) + ReadyForQuery('I')(6)
+	pipeInsertReplyLen         = 27 // BindComplete(5) + CommandComplete("INSERT 0 1")(16) + ReadyForQuery('I')(6)
 )
 
 var (
@@ -31,12 +32,14 @@ var (
 	fusedUpdate0Bytes      = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'U', 'P', 'D', 'A', 'T', 'E', ' ', '0', 0}
 	fusedDelete1Bytes      = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'D', 'E', 'L', 'E', 'T', 'E', ' ', '1', 0}
 	fusedDelete0Bytes      = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'D', 'E', 'L', 'E', 'T', 'E', ' ', '0', 0}
+	fusedInsert1Bytes      = [16]byte{msgCommandComplete, 0, 0, 0, 15, 'I', 'N', 'S', 'E', 'R', 'T', ' ', '0', ' ', '1', 0}
 	fusedReadyIdleBytes    = [6]byte{msgReadyForQuery, 0, 0, 0, 5, statusIdle}
 
 	pipeUpdate1Replies [pipeDMLMaxBatch * pipeDMLReplyLen]byte
 	pipeUpdate0Replies [pipeDMLMaxBatch * pipeDMLReplyLen]byte
 	pipeDelete1Replies [pipeDMLMaxBatch * pipeDMLReplyLen]byte
 	pipeDelete0Replies [pipeDMLMaxBatch * pipeDMLReplyLen]byte
+	pipeInsert1Replies [pipeDMLMaxBatch * pipeInsertReplyLen]byte
 )
 
 func init() {
@@ -53,6 +56,13 @@ func init() {
 	fillPipeReplyTable(&pipeUpdate0Replies, fusedUpdate0Bytes)
 	fillPipeReplyTable(&pipeDelete1Replies, fusedDelete1Bytes)
 	fillPipeReplyTable(&pipeDelete0Replies, fusedDelete0Bytes)
+	var oneIns [pipeInsertReplyLen]byte
+	copy(oneIns[0:5], fusedBindCompleteBytes[:])
+	copy(oneIns[5:21], fusedInsert1Bytes[:])
+	copy(oneIns[21:27], fusedReadyIdleBytes[:])
+	for i := range pipeDMLMaxBatch {
+		copy(pipeInsert1Replies[i*pipeInsertReplyLen:], oneIns[:])
+	}
 }
 
 type fusedBESFlusher struct {
@@ -62,6 +72,7 @@ type fusedBESFlusher struct {
 	resultFmts  [pgMaxBindParamSpans]int16
 	dmlParams   [pipeDMLMaxBatch][2]int64
 	dmlAffected [pipeDMLMaxBatch]int64
+	insRows     [pipeDMLMaxBatch]sqldriver.DirectInsertRow
 	binHdr      [23]byte
 }
 
@@ -271,6 +282,12 @@ func (s *session) tryFusedBindExecuteSyncRaw(body []byte) (bool, error) {
 		if !ok {
 			return false, nil
 		}
+	} else if !returnsRows && kind == sqlast.KindInsert && !s.notifyPending.Load() {
+		ib, iok := stmt.runtime.(BackendDirectPGv3InsertBatch)
+		if !iok {
+			return false, nil
+		}
+		return s.tryFusedInsertBatch(body, &view, stmt, ib)
 	} else {
 		return false, nil
 	}
@@ -612,6 +629,176 @@ func (s *session) scanFusedDMLBatch(
 		off = bindEnd + fusedExecuteSyncLen
 	}
 	return k, off - s.r.pending
+}
+
+func decodeFusedInsertArg(view *pgBindView, body []byte, i int, declaredOID int32, out *sqldriver.DirectInsertArg) bool {
+	if i < 0 || i >= int(view.paramCount) {
+		return false
+	}
+	sp := view.params[i]
+	if sp.isNull {
+		return false
+	}
+	fmtCode := view.paramFormat(body, i)
+	if declaredOID == oidInt2 || declaredOID == oidInt4 || declaredOID == oidInt8 {
+		v, ok := decodeFusedInt64Span(body, sp, fmtCode, declaredOID)
+		if !ok {
+			return false
+		}
+		out.IntVal = v
+		out.TextVal = nil
+		out.IsText = false
+		return true
+	}
+	if declaredOID == oidText || declaredOID == oidVarchar || declaredOID == 0 {
+		out.IntVal = 0
+		out.TextVal = body[sp.off : sp.off+sp.len]
+		out.IsText = true
+		return true
+	}
+	return false
+}
+
+func (s *session) tryFusedInsertBatch(
+	firstBody []byte,
+	firstView *pgBindView,
+	stmt *prepared,
+	ib BackendDirectPGv3InsertBatch,
+) (bool, error) {
+	nParams := int(firstView.paramCount)
+	if nParams < 1 || nParams > sqldriver.DirectInsertMaxParams || nParams != stmt.wireParams {
+		return false, nil
+	}
+	if stmt.paramOrder != nil {
+		if len(stmt.paramOrder) != nParams {
+			return false, nil
+		}
+		for i := range nParams {
+			if stmt.paramOrder[i] != i+1 {
+				return false, nil
+			}
+		}
+	}
+	var declaredOIDs [sqldriver.DirectInsertMaxParams]int32
+	for i := range nParams {
+		if i < len(stmt.paramKinds) && stmt.paramKinds[i] != sqldriver.ParamScalar {
+			return false, nil
+		}
+		if i < len(stmt.paramOIDs) {
+			declaredOIDs[i] = stmt.paramOIDs[i]
+		}
+	}
+	insRows := &s.fusedFlusher.insRows
+	for i := range nParams {
+		if !decodeFusedInsertArg(firstView, firstBody, i, declaredOIDs[i], &insRows[0].Args[i]) {
+			return false, nil
+		}
+	}
+	firstStmtName := firstView.stmtName(firstBody)
+	k := 1
+	totalTailBytes := fusedExecuteSyncLen
+	avail := s.r.br.Buffered()
+	remStart := s.r.pending + fusedExecuteSyncLen
+	if avail-remStart >= 5+fusedExecuteSyncLen {
+		if peek, err := s.r.br.Peek(avail); err == nil && len(peek) >= remStart+5+fusedExecuteSyncLen {
+			off := remStart
+			for k < pipeDMLMaxBatch && off+5 <= len(peek) && peek[off] == msgBind {
+				msgLen := int(binary.BigEndian.Uint32(peek[off+1 : off+5]))
+				if msgLen < 4 {
+					break
+				}
+				bindEnd := off + 1 + msgLen
+				if bindEnd+fusedExecuteSyncLen > len(peek) || !fusedTailMatches(peek[bindEnd:]) {
+					break
+				}
+				bindBody := peek[off+5 : bindEnd]
+				var view pgBindView
+				if !parseBindZeroCopy(bindBody, &view) || view.portalLen != 0 || int(view.paramCount) != nParams {
+					break
+				}
+				if !bytes.Equal(view.stmtName(bindBody), firstStmtName) {
+					break
+				}
+				ok := true
+				for i := range nParams {
+					if !decodeFusedInsertArg(&view, bindBody, i, declaredOIDs[i], &insRows[k].Args[i]) {
+						ok = false
+						break
+					}
+				}
+				if !ok {
+					break
+				}
+				k++
+				off = bindEnd + fusedExecuteSyncLen
+			}
+			totalTailBytes = off - s.r.pending
+		}
+	}
+	s.beginCancelable()
+	if s.takeCancel() {
+		s.endCancelable()
+		return false, nil
+	}
+	var stats *stmtStatsRegistry
+	var execStart time.Time
+	if s.server != nil {
+		if stats = s.server.stmtStats; stats != nil {
+			execStart = time.Now()
+		}
+	}
+	affected := s.fusedFlusher.dmlAffected[:k]
+	handled, derr := ib.ExecDirectPGv3InsertBatch(s.operationContext(), insRows[:k], nParams, affected)
+	if !handled && derr == nil {
+		_ = s.takeCancel()
+		s.endCancelable()
+		return false, nil
+	}
+	if old := s.unnamedPortal; old != nil {
+		s.deletePortal("")
+		s.portalBytes -= old.retainedBytes
+		s.recyclePortal(old)
+	}
+	s.r.pending += totalTailBytes
+	s.r.received += int64(totalTailBytes)
+	_ = s.takeCancel()
+	if derr != nil {
+		s.endCancelable()
+		return true, asPGErrorIn(derr, stmt.sql)
+	}
+	if stats != nil {
+		perOp := time.Since(execStart) / time.Duration(k)
+		for i := range k {
+			stats.recordForPreparedShard(stmt, s.database, s.user, uint64(s.pid), perOp, affected[i])
+		}
+	}
+	// Pre-baked INSERT 0 1 reply stamp emitted only after DataSync succeeded.
+	pre := pipeInsert1Replies[:k*pipeInsertReplyLen]
+	w := s.w
+	pipelineWait := s.r.hasCompleteMessage() && w.bw.Available() >= 256 && !s.failed
+	if !pipelineWait && w.bw.Buffered() == 0 && !s.notifyPending.Load() && s.conn != nil && s.transactionStatus() == statusIdle {
+		s.endCancelable()
+		return true, w.writeDirect(s.conn, pre)
+	}
+	s.endCancelable()
+	status := s.transactionStatus()
+	if status == statusIdle {
+		w.write(pre)
+	} else {
+		out := w.buf[:0]
+		for range k {
+			out = append(out, fusedBindCompleteBytes[:]...)
+			out = append(out, fusedInsert1Bytes[:]...)
+			out = append(out, msgReadyForQuery, 0, 0, 0, 5, status)
+		}
+		w.buf = out
+		w.write(out)
+		w.buf = out[:0]
+	}
+	if pipelineWait {
+		return true, nil
+	}
+	return true, s.flush()
 }
 
 func (s *session) execFusedDirectDMLBatch(
