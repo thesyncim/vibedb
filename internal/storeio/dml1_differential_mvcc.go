@@ -3,6 +3,7 @@ package storeio
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"slices"
@@ -51,7 +52,7 @@ var (
 	ErrDML1PoolExhausted = errors.New("storeio: DML1 slab pool exhausted")
 )
 
-var dml1CRCTable = crc32.MakeTable(crc32.Castagnoli)
+var dml1CRCTable = crc32c.Table
 
 func dml1CRC32(hdrPrefix, payload []byte) uint32 {
 	c := crc32.Update(0, dml1CRCTable, hdrPrefix)

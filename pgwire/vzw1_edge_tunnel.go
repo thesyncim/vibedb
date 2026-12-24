@@ -3,6 +3,7 @@ package pgwire
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
 	"net"
@@ -54,7 +55,7 @@ const (
 )
 
 var (
-	vzw1CRCTable = crc32.MakeTable(crc32.Castagnoli)
+	vzw1CRCTable = crc32c.Table
 
 	// ErrVZW1BudgetExceeded is returned when a connection or global wire memory cap is hit.
 	ErrVZW1BudgetExceeded = errors.New("pgwire: vzw1 wire memory budget exceeded")

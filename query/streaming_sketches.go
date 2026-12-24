@@ -3,6 +3,7 @@ package query
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -56,7 +57,7 @@ const (
 )
 
 var (
-	sketchCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	sketchCRCTable = crc32c.Table
 	ddLogGamma     = math.Log(ddGamma)
 	ddInvLogGamma  = 1.0 / ddLogGamma
 	ddGammaMid     = 2.0 / (ddGamma + 1.0)

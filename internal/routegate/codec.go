@@ -7,6 +7,7 @@ package routegate
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"slices"
 )
@@ -25,7 +26,7 @@ var (
 	ErrScratch  = errors.New("routegate: insufficient caller scratch")
 
 	commandMagic = [4]byte{'V', 'R', 'G', 'T'}
-	castagnoli   = crc32.MakeTable(crc32.Castagnoli)
+	castagnoli   = crc32c.Table
 )
 
 // Identity is the stable digest of one topology operation. Zero is never a

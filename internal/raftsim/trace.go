@@ -3,6 +3,7 @@ package raftsim
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 )
 
@@ -21,7 +22,7 @@ const (
 
 var (
 	traceMagic = [8]byte{'V', 'D', 'B', 'S', 'I', 'M', 0, 0}
-	traceCRC   = crc32.MakeTable(crc32.Castagnoli)
+	traceCRC   = crc32c.Table
 
 	// ErrInvalidTrace reports malformed, noncanonical, corrupt, or unsupported
 	// trace bytes.

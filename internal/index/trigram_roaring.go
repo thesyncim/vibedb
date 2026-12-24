@@ -3,6 +3,7 @@ package index
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -29,7 +30,7 @@ const (
 // violation while decoding a TRG1 trigram index.
 var ErrTrigramCorrupt = errors.New("index: trg1 corrupt trigram index")
 
-var trgCRCTable = crc32.MakeTable(crc32.Castagnoli)
+var trgCRCTable = crc32c.Table
 
 func packTrigram(b0, b1, b2 byte) uint32 {
 	return uint32(b0) | (uint32(b1) << 8) | (uint32(b2) << 16)

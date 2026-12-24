@@ -2,6 +2,7 @@ package executionpin
 
 import (
 	"encoding/binary"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 )
 
@@ -13,7 +14,7 @@ const (
 
 var (
 	commandMagic = [4]byte{'V', 'E', 'L', 'P'}
-	castagnoli   = crc32.MakeTable(crc32.Castagnoli)
+	castagnoli   = crc32c.Table
 )
 
 type Operation uint8

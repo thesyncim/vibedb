@@ -3,6 +3,7 @@ package query
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math/bits"
 	"slices"
@@ -36,7 +37,7 @@ const (
 )
 
 var (
-	hkCastagnoliTable = crc32.MakeTable(crc32.Castagnoli)
+	hkCastagnoliTable = crc32c.Table
 
 	// ErrHeavyKeeperInvalid is returned when constructor arguments are invalid.
 	ErrHeavyKeeperInvalid = errors.New("query: invalid HeavyKeeper configuration")

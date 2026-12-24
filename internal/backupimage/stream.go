@@ -3,6 +3,7 @@ package backupimage
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
 
@@ -35,7 +36,7 @@ const (
 )
 
 var (
-	castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
+	castagnoliTable = crc32c.Table
 
 	// ErrCorrupt is returned on magic, version, CRC32C, flag, bounds, or LZ4 failure.
 	ErrCorrupt = errors.New("backupimage: corrupt BKI1 backup stream")

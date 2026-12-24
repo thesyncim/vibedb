@@ -3,6 +3,7 @@ package gateway
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
 	"math"
@@ -116,7 +117,7 @@ const (
 )
 
 var (
-	vzt1CRC32CTable = crc32.MakeTable(crc32.Castagnoli)
+	vzt1CRC32CTable = crc32c.Table
 
 	ErrVZT1Truncated     = errors.New("gateway: VZT1 frame truncated")
 	ErrVZT1BadMagic      = errors.New("gateway: VZT1 bad magic")

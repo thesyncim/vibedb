@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/binary"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
 	"math"
@@ -55,7 +56,7 @@ const (
 	tinSidecarCRCSize    = 4
 )
 
-var tinSidecarCRCTable = crc32.MakeTable(crc32.Castagnoli)
+var tinSidecarCRCTable = crc32c.Table
 
 func tinSidecarPath(primaryPath string) string {
 	if primaryPath == "" {

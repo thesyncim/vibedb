@@ -3,6 +3,7 @@ package index
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -27,7 +28,7 @@ const (
 )
 
 var (
-	efCRC32CTable = crc32.MakeTable(crc32.Castagnoli)
+	efCRC32CTable = crc32c.Table
 
 	errEFUnsorted   = errors.New("index: elias-fano input must be non-decreasing")
 	errEFTooLarge   = errors.New("index: elias-fano upper bitmap exceeds 31-bit directory limit")

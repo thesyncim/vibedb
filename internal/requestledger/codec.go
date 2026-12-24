@@ -2,11 +2,12 @@ package requestledger
 
 import (
 	"encoding/binary"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"slices"
 )
 
-var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+var castagnoli = crc32c.Table
 
 // growZeroed extends dst by n zeroed bytes (reserving totalExtra bytes of
 // capacity from len(dst) when totalExtra > n so callers with a pre-sized

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -85,7 +86,7 @@ const (
 )
 
 var (
-	vpk1CRCTable = crc32.MakeTable(crc32.Castagnoli)
+	vpk1CRCTable = crc32c.Table
 
 	// ErrVPK1Corrupt is returned on any magic, version, bounds, CRC32C, or encoding mismatch.
 	ErrVPK1Corrupt = errors.New("storeio: corrupt VPK1 binary leaf")

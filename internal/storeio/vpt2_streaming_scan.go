@@ -3,6 +3,7 @@ package storeio
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
 	"math"
@@ -50,7 +51,7 @@ var (
 	// ErrVPT2DSMemoryBudget reports that MaxMemoryBytes cannot fit a single scan slot.
 	ErrVPT2DSMemoryBudget = errors.New("storeio: VPT2 streaming scan memory budget too small")
 
-	vpt2DSCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	vpt2DSCRCTable = crc32c.Table
 )
 
 // VPT2DatasetOptions configures a streaming VPT2DatasetWriter.

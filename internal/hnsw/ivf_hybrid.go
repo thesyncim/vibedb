@@ -3,6 +3,7 @@ package hnsw
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -25,7 +26,7 @@ const (
 	ivhDefaultDirectThreshold = 0.005
 )
 
-var ivhCRCTable = crc32.MakeTable(crc32.Castagnoli)
+var ivhCRCTable = crc32c.Table
 
 // ErrCorruptIVFHybrid reports a truncated, malformed, non-finite, duplicate-index,
 // or checksum-failed IVH1 frame.

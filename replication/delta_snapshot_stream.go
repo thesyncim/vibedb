@@ -3,6 +3,7 @@ package replication
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math/bits"
 )
@@ -37,7 +38,7 @@ func (k VDSFrameKind) valid() bool {
 }
 
 var (
-	vdsCastagnoliTable = crc32.MakeTable(crc32.Castagnoli)
+	vdsCastagnoliTable = crc32c.Table
 
 	// ErrVDSCorrupt is returned on magic, version, flags, CRC32C, or bounds errors.
 	ErrVDSCorrupt = errors.New("replication: corrupt VDS1 frame")

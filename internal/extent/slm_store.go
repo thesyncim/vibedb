@@ -3,6 +3,7 @@ package extent
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"os"
@@ -29,7 +30,7 @@ const (
 )
 
 var (
-	slmCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	slmCRCTable = crc32c.Table
 
 	// ErrSLMCorrupt reports any magic, version, CRC32C, or structural violation.
 	ErrSLMCorrupt = errors.New("extent: corrupt SLM1 store or archive")

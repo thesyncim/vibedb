@@ -3,6 +3,7 @@ package storeio
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math/bits"
 	"slices"
@@ -23,7 +24,7 @@ const (
 	entryFlagDropped uint8 = 1 << 0
 )
 
-var vdvCRCTable = crc32.MakeTable(crc32.Castagnoli)
+var vdvCRCTable = crc32c.Table
 
 // ErrDeleteVectorCorrupt reports a truncated, malformed, overflowed, or
 // checksum-failed VDV1 delete-vector frame.

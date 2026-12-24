@@ -57,6 +57,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math/bits"
 	"math/rand/v2"
@@ -306,7 +307,7 @@ func openBatch(src []byte) (body []byte, last, ok bool) {
 	return body, last, crc32.Checksum(body, castagnoli) == sum
 }
 
-var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+var castagnoli = crc32c.Table
 
 // columnOverhead bounds one column's fixed bytes: shape, null bitmap
 // remainder, and the headers of every vector and section it can carry.

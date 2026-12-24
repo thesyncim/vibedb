@@ -3,6 +3,7 @@ package pgwire
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
 
@@ -33,7 +34,7 @@ const (
 )
 
 var (
-	remoteCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	remoteCRCTable = crc32c.Table
 
 	// ErrRemoteStreamCorrupt reports bad framing, magic, or CRC32C mismatch.
 	ErrRemoteStreamCorrupt = errors.New("pgwire: corrupt remote columnar stream")

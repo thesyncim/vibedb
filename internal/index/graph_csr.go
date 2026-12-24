@@ -3,6 +3,7 @@ package index
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math/bits"
 	"slices"
@@ -28,7 +29,7 @@ var (
 	// ErrGraphCorrupt reports any magic, version, CRC32C, bounds, or order violation.
 	ErrGraphCorrupt = errors.New("index: gcr1 corrupt graph image")
 
-	gcrCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	gcrCRCTable = crc32c.Table
 )
 
 // GraphScratch holds reusable caller-owned pointer-free buffers so warm BFS

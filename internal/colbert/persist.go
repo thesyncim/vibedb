@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash"
 	"hash/crc32"
 	"io"
@@ -30,7 +31,7 @@ const (
 var (
 	vcolbHeaderMagic = [8]byte{'V', 'C', 'O', 'L', 'B', '0', '0', '1'}
 	vcolbFooterMagic = [8]byte{'V', 'C', 'O', 'L', 'B', 'E', 'N', 'D'}
-	crc32cTable      = crc32.MakeTable(crc32.Castagnoli)
+	crc32cTable      = crc32c.Table
 )
 
 // Save atomically persists idx to path in the crash-safe .vcolb binary format

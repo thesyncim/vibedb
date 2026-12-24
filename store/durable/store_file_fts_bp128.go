@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"os"
 	"path/filepath"
@@ -27,7 +28,7 @@ const (
 // ErrBP128SidecarCorrupt reports a truncated, corrupt, or mismatched BP1S sidecar.
 var ErrBP128SidecarCorrupt = errors.New("durable: corrupt BP128 FTS sidecar")
 
-var bp128SidecarCRC = crc32.MakeTable(crc32.Castagnoli)
+var bp128SidecarCRC = crc32c.Table
 
 // BP128TableHit is one ranked table document returned by BP128TableIndex.
 type BP128TableHit struct {

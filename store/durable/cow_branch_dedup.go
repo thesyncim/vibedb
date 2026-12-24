@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"sync"
 )
@@ -43,7 +44,7 @@ const (
 )
 
 var (
-	cowCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	cowCRCTable = crc32c.Table
 
 	// ErrCowInvalid reports invalid arguments such as branch ID 0 or oversized payload.
 	ErrCowInvalid = errors.New("durable: vcdu invalid argument")

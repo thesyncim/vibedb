@@ -3,6 +3,7 @@ package schemainstall
 import (
 	"bytes"
 	"encoding/binary"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -12,7 +13,7 @@ const recordBytes = 636
 
 var (
 	recordMagic = [8]byte{'V', 'B', 'S', 'C', 'H', 'I', 'N', 0}
-	recordCRC   = crc32.MakeTable(crc32.Castagnoli)
+	recordCRC   = crc32c.Table
 )
 
 func encodeRecordBody(raw []byte, record Record) error {

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
 	"io/fs"
@@ -25,7 +26,7 @@ const (
 )
 
 var replicaActionJournalMagic = [8]byte{'V', 'B', 'R', 'A', 'J', 'R', 'N', 0}
-var replicaActionJournalCRC = crc32.MakeTable(crc32.Castagnoli)
+var replicaActionJournalCRC = crc32c.Table
 
 // FileJournal retains one atomically replaceable, checksummed record per
 // operation. It fails closed at maxRecords instead of evicting a completed

@@ -10,6 +10,7 @@ package leaf
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math/bits"
 )
@@ -29,7 +30,7 @@ const (
 	mbsMaxPayload = 16 << 20
 )
 
-var mbsCRCTable = crc32.MakeTable(crc32.Castagnoli)
+var mbsCRCTable = crc32c.Table
 
 // Fail-closed errors returned by MBS1 operations.
 var (

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"os"
@@ -501,7 +502,7 @@ func (e *hnswIndexEntry) searchVVR1WithScratch(query []float32, searchK, ef int,
 }
 
 var vvr1MapMagic = [8]byte{'V', 'V', 'R', 'M', 'A', 'P', '0', '1'}
-var vvr1MapCRC32C = crc32.MakeTable(crc32.Castagnoli)
+var vvr1MapCRC32C = crc32c.Table
 
 func saveVVR1MapFile(path string, docIDs []uint64, syncDirFn func(string) error) error {
 	payloadLen := len(docIDs) * 8

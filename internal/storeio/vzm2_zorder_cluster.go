@@ -3,6 +3,7 @@ package storeio
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"slices"
@@ -69,7 +70,7 @@ const (
 // ErrVZM2Corrupt reports a truncated, invalid, or corrupt VZM2 buffer.
 var ErrVZM2Corrupt = errors.New("storeio: corrupt VZM2 zone map")
 
-var vzm2CRCTable = crc32.MakeTable(crc32.Castagnoli)
+var vzm2CRCTable = crc32c.Table
 
 // MortonEncode2D interleaves x and y (full 32-bit coordinates) into a
 // strictly monotonic 64-bit Z-order code: even bits hold x, odd bits hold y.

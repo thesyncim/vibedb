@@ -3,6 +3,7 @@ package gateway
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math/bits"
 )
@@ -43,7 +44,7 @@ var (
 	ErrDistBloomMergeCompat = errors.New("distbloom: incompatible filter blockCount or seed")
 )
 
-var distBloomCastagnoliTable = crc32.MakeTable(crc32.Castagnoli)
+var distBloomCastagnoliTable = crc32c.Table
 
 // Eight odd multiplicative salts matching query/join_bloom.go (ALGO-BLOOM-BLOCKED-001).
 var distBloomSalt = [8]uint32{

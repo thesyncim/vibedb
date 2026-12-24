@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
 	"os"
@@ -26,7 +27,7 @@ const journalHeaderBytes = 4 + 1 + 3 + 4 + 32 + 32 + 32
 
 var (
 	journalMagic = [4]byte{'V', 'S', 'C', '1'}
-	journalCRC   = crc32.MakeTable(crc32.Castagnoli)
+	journalCRC   = crc32c.Table
 )
 
 type journalKind uint8

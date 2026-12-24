@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"slices"
@@ -17,7 +18,7 @@ import (
 )
 
 var (
-	chunkCastagnoli = crc32.MakeTable(crc32.Castagnoli)
+	chunkCastagnoli = crc32c.Table
 	chunkCodecPool  = sync.Pool{
 		New: func() any { return &chunkCodecScratch{} },
 	}

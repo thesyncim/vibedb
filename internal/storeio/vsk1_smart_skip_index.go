@@ -3,6 +3,7 @@ package storeio
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -47,7 +48,7 @@ const (
 // ErrVSK1Corrupt reports a truncated, overflowed, out-of-bounds, or CRC-failed VSK1 buffer.
 var ErrVSK1Corrupt = errors.New("storeio: corrupt VSK1 smart skip index")
 
-var vsk1CRCTable = crc32.MakeTable(crc32.Castagnoli)
+var vsk1CRCTable = crc32c.Table
 
 func vsk1CRC32(hdrPrefix, payload []byte) uint32 {
 	c := crc32.Update(0, vsk1CRCTable, hdrPrefix)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"slices"
 
@@ -16,7 +17,7 @@ const MaxAnalysisWireBytes = 16 << 20
 
 const analysisMagic = "VDBSTAT1"
 
-var analysisCRC = crc32.MakeTable(crc32.Castagnoli)
+var analysisCRC = crc32c.Table
 
 // MarshalBinary owns its output and preserves the exact unionable sketches and
 // priority sample. TableStatistics alone cannot represent this merge state.

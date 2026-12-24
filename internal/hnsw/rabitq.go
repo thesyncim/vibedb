@@ -3,6 +3,7 @@ package hnsw
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -552,7 +553,7 @@ func UnmarshalRaBitQ(src []byte) (*RaBitQStore, error) {
 	}, nil
 }
 
-var rabitqCastagnoli = crc32.MakeTable(crc32.Castagnoli)
+var rabitqCastagnoli = crc32c.Table
 
 func rabitqCRC32(b []byte) uint32 {
 	return crc32.Checksum(b, rabitqCastagnoli)

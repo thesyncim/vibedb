@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -32,7 +33,7 @@ const (
 
 var (
 	StripeMagic = [4]byte{'V', 'C', 'S', 'B'}
-	crc32cTable = crc32.MakeTable(crc32.Castagnoli)
+	crc32cTable = crc32c.Table
 )
 
 // Encoding identifies the physical encoding of a column stripe.

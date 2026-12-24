@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"encoding/binary"
+	"github.com/thesyncim/vibedb/internal/fastconv"
 	"math"
 	"math/bits"
 	"slices"
@@ -28,7 +29,7 @@ const (
 	cwptOpDictWire // pre-framed 4-byte BE length + exact bytes (null = -1)
 	cwptOpDictSlow
 	cwptOpTSMicrosBin  // pre-unpacked PG epoch µs -> appendFixed8
-	cwptOpTSMicrosText // pre-unpacked UTC µs -> digitPairs table
+	cwptOpTSMicrosText // pre-unpacked UTC µs -> fastconv.DigitPairs table
 	cwptOpTSMicrosTZText
 	cwptOpTSRowSlow
 	cwptOpUUIDBin // direct 16-byte raw copy
@@ -1418,11 +1419,11 @@ func appendScaledDecimalDigits(dst []byte, mant int64, scale int, stripNegZero b
 		r := (u - q*100) * 2
 		u = q
 		i -= 2
-		digits[i], digits[i+1] = digitPairs[r], digitPairs[r+1]
+		digits[i], digits[i+1] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
 	}
 	if u >= 10 {
 		i -= 2
-		digits[i], digits[i+1] = digitPairs[u*2], digitPairs[u*2+1]
+		digits[i], digits[i+1] = fastconv.DigitPairs[u*2], fastconv.DigitPairs[u*2+1]
 	} else {
 		i--
 		digits[i] = byte('0' + u)
@@ -1459,7 +1460,7 @@ func appendScaledIntNumericText(dst []byte, mant int64, scale int, stripNegZero,
 }
 
 // appendPGMicrosText formats PostgreSQL epoch microseconds directly using
-// civilFromDays and digitPairs without going through string re-parsing.
+// civilFromDays and fastconv.DigitPairs without going through string re-parsing.
 func appendPGMicrosText(dst []byte, pgMicros int64, withTZ bool) []byte {
 	unixMicros := pgMicros + pgEpochUnix*1_000_000
 	sec := unixMicros / 1_000_000
@@ -1505,10 +1506,10 @@ func appendIPv4Field(dst []byte, ip [4]byte, quoted, jsonb bool) []byte {
 		if b >= 100 {
 			h := b / 100
 			r := (b - h*100) * 2
-			dst = append(dst, '0'+h, digitPairs[r], digitPairs[r+1])
+			dst = append(dst, '0'+h, fastconv.DigitPairs[r], fastconv.DigitPairs[r+1])
 		} else if b >= 10 {
 			r := int(b) * 2
-			dst = append(dst, digitPairs[r], digitPairs[r+1])
+			dst = append(dst, fastconv.DigitPairs[r], fastconv.DigitPairs[r+1])
 		} else {
 			dst = append(dst, '0'+b)
 		}

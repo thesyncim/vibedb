@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
 	"math"
@@ -77,7 +78,7 @@ const (
 	stagedTransactionMaxBytes     = 1 << 30
 )
 
-var stagedCRCTable = crc32.MakeTable(crc32.Castagnoli)
+var stagedCRCTable = crc32c.Table
 
 // stagedChunkAppliedHook is a test seam called after each applied chunk.
 // Production leaves it nil.

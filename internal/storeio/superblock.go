@@ -4,7 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/crc32"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"io"
 	"os"
 )
@@ -34,7 +34,7 @@ var (
 	// merely because caller memory is undersized.
 	ErrRecoveryBufferTooSmall = errors.New("vibedb: Store recovery buffer too small")
 
-	pageChecksumTable = crc32.MakeTable(crc32.Castagnoli)
+	pageChecksumTable = crc32c.Table
 )
 
 // PageChecksum returns the deterministic CRC32C used by attached-Store pages.

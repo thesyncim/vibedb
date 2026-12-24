@@ -14,6 +14,7 @@ package derive
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math/bits"
 	"slices"
@@ -29,7 +30,7 @@ const (
 	locTrailerLen = 4
 )
 
-var castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
+var castagnoliTable = crc32c.Table
 
 // ErrCorruptLocator reports a truncated, malformed, checksum-failed, or
 // non-bijective DLOC locator frame.

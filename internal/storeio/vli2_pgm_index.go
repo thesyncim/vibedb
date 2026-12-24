@@ -3,6 +3,7 @@ package storeio
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -41,7 +42,7 @@ var (
 	// ErrVLI2InvalidEpsilon reports an epsilon outside [1, VLI2MaxEpsilon].
 	ErrVLI2InvalidEpsilon = errors.New("storeio: VLI2 epsilon out of range")
 
-	vli2CRCTable = crc32.MakeTable(crc32.Castagnoli)
+	vli2CRCTable = crc32c.Table
 )
 
 // vli2Segment is a fixed 24-byte piecewise linear segment:

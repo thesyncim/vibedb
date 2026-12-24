@@ -3,6 +3,7 @@ package index
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -25,7 +26,7 @@ const (
 )
 
 var (
-	bffCRC32CTable = crc32.MakeTable(crc32.Castagnoli)
+	bffCRC32CTable = crc32c.Table
 
 	errBFFBuildFailed = errors.New("index: binary fuse filter failed to converge")
 	errBFFTruncated   = errors.New("index: binary fuse filter data truncated")

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash"
 	"hash/crc32"
 	"io"
@@ -74,7 +75,7 @@ var (
 	ErrSealedEndianUnsupported = errors.New("storeio: big-endian sealed v2 unsupported")
 )
 
-var sealedCRC32CTable = crc32.MakeTable(crc32.Castagnoli)
+var sealedCRC32CTable = crc32c.Table
 
 // SealedScalar constrains zero-copy typed views to fixed-size, pointer-free
 // numeric scalar types so pointer-containing types can never compile.

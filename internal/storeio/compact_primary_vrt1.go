@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -28,7 +29,7 @@ const (
 )
 
 var (
-	vrt1StripeCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	vrt1StripeCRCTable = crc32c.Table
 
 	// ErrCompactVRT1Corrupt reports malformed, truncated, CRC-invalid, or non-canonical VRS1/VRT1 bytes.
 	ErrCompactVRT1Corrupt = errors.New("vibedb: corrupt VRS1 compact typed stripe")
