@@ -7,6 +7,8 @@ import (
 	"math/bits"
 	"sync"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/colview"
 )
 
 // InMemStripeSize is the L1-resident row count per columnar micro-stripe.
@@ -488,6 +490,173 @@ func (snap *InMemSnapshot) GetDictBytes(col int, rowID uint32) ([]byte, bool) {
 		return nil, false
 	}
 	return st.dicts[snap.colSlot[col]].getBytes(row)
+}
+
+var _ colview.TableReader = (*InMemSnapshot)(nil)
+
+func inMemColKindToView(k InMemColKind) colview.ColKind {
+	switch k {
+	case InMemColInt64:
+		return colview.ColInt64
+	case InMemColFloat64:
+		return colview.ColFloat64
+	case InMemColBool:
+		return colview.ColBool
+	case InMemColDictString:
+		return colview.ColDictText
+	default:
+		return colview.ColInvalid
+	}
+}
+
+// AsColView exposes snap through the shared zero-allocation colview.TableReader
+// contract. Returns nil when snap is nil.
+func (snap *InMemSnapshot) AsColView() colview.TableReader {
+	if snap == nil {
+		return nil
+	}
+	return snap
+}
+
+// Len returns the addressable row slot count of snap (including tombstones,
+// which report IsNull == true and ok == false on typed reads).
+func (snap *InMemSnapshot) Len() int {
+	if snap == nil {
+		return 0
+	}
+	if snap.totalRows > math.MaxInt {
+		return math.MaxInt
+	}
+	return int(snap.totalRows)
+}
+
+// NumCols returns the number of columns in snap's schema.
+func (snap *InMemSnapshot) NumCols() int {
+	if snap == nil {
+		return 0
+	}
+	return len(snap.schema.Cols)
+}
+
+// Kind returns the colview.ColKind for column col, or colview.ColInvalid if out
+// of bounds.
+func (snap *InMemSnapshot) Kind(col int) colview.ColKind {
+	if snap == nil || col < 0 || col >= len(snap.schema.Cols) {
+		return colview.ColInvalid
+	}
+	return inMemColKindToView(snap.schema.Cols[col].Kind)
+}
+
+// ColName returns the schema name for column col, or "" if out of bounds.
+func (snap *InMemSnapshot) ColName(col int) string {
+	if snap == nil || col < 0 || col >= len(snap.schema.Cols) {
+		return ""
+	}
+	return snap.schema.Cols[col].Name
+}
+
+// IsNull reports whether (col, row) is NULL, deleted, or out of bounds.
+func (snap *InMemSnapshot) IsNull(col, row int) bool {
+	if snap == nil || col < 0 || col >= len(snap.colSlot) || row < 0 || uint64(row) >= snap.totalRows {
+		return true
+	}
+	st := &snap.stripes[uint64(row)>>inMemStripeShift]
+	r := row & inMemStripeMask
+	if !st.isLive(r) {
+		return true
+	}
+	slot := snap.colSlot[col]
+	word := uint64(1) << uint(r&63)
+	switch snap.schema.Cols[col].Kind {
+	case InMemColInt64:
+		ic := &st.ints[slot]
+		return !ic.allValid && ic.validity[r>>6]&word == 0
+	case InMemColFloat64:
+		fc := &st.floats[slot]
+		return !fc.allValid && fc.validity[r>>6]&word == 0
+	case InMemColBool:
+		bc := &st.bools[slot]
+		return !bc.allValid && bc.validity[r>>6]&word == 0
+	case InMemColDictString:
+		dc := &st.dicts[slot]
+		return !dc.allValid && dc.validity[r>>6]&word == 0
+	default:
+		return true
+	}
+}
+
+// Int64 reads one live, non-NULL int64 cell from snap.
+func (snap *InMemSnapshot) Int64(col, row int) (int64, bool) {
+	if snap == nil || col < 0 || col >= len(snap.colSlot) || row < 0 || uint64(row) >= snap.totalRows {
+		return 0, false
+	}
+	if snap.schema.Cols[col].Kind != InMemColInt64 {
+		return 0, false
+	}
+	st := &snap.stripes[uint64(row)>>inMemStripeShift]
+	r := row & inMemStripeMask
+	if !st.isLive(r) {
+		return 0, false
+	}
+	return st.ints[snap.colSlot[col]].get(r)
+}
+
+// Float64 reads one live, non-NULL float64 cell from snap.
+func (snap *InMemSnapshot) Float64(col, row int) (float64, bool) {
+	if snap == nil || col < 0 || col >= len(snap.colSlot) || row < 0 || uint64(row) >= snap.totalRows {
+		return 0, false
+	}
+	if snap.schema.Cols[col].Kind != InMemColFloat64 {
+		return 0, false
+	}
+	st := &snap.stripes[uint64(row)>>inMemStripeShift]
+	r := row & inMemStripeMask
+	if !st.isLive(r) {
+		return 0, false
+	}
+	fc := &st.floats[snap.colSlot[col]]
+	if !fc.allValid && fc.validity[r>>6]&(uint64(1)<<uint(r&63)) == 0 {
+		return 0, false
+	}
+	return fc.vals[r], true
+}
+
+// Bool reads one live, non-NULL bool cell from snap.
+func (snap *InMemSnapshot) Bool(col, row int) (bool, bool) {
+	if snap == nil || col < 0 || col >= len(snap.colSlot) || row < 0 || uint64(row) >= snap.totalRows {
+		return false, false
+	}
+	if snap.schema.Cols[col].Kind != InMemColBool {
+		return false, false
+	}
+	st := &snap.stripes[uint64(row)>>inMemStripeShift]
+	r := row & inMemStripeMask
+	if !st.isLive(r) {
+		return false, false
+	}
+	bc := &st.bools[snap.colSlot[col]]
+	word := uint64(1) << uint(r&63)
+	if !bc.allValid && bc.validity[r>>6]&word == 0 {
+		return false, false
+	}
+	return bc.bits[r>>6]&word != 0, true
+}
+
+// DictBytes returns a zero-copy byte slice for one live, non-NULL dictionary
+// text cell from snap.
+func (snap *InMemSnapshot) DictBytes(col, row int) ([]byte, bool) {
+	if snap == nil || col < 0 || col >= len(snap.colSlot) || row < 0 || uint64(row) >= snap.totalRows {
+		return nil, false
+	}
+	if snap.schema.Cols[col].Kind != InMemColDictString {
+		return nil, false
+	}
+	st := &snap.stripes[uint64(row)>>inMemStripeShift]
+	r := row & inMemStripeMask
+	if !st.isLive(r) {
+		return nil, false
+	}
+	return st.dicts[snap.colSlot[col]].getBytes(r)
 }
 
 // RangeScanInt64 appends all live rowIDs whose col value falls in [lo, hi]

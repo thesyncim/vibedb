@@ -7,6 +7,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/codec"
+	"github.com/thesyncim/vibedb/internal/colview"
 	"github.com/thesyncim/vibedb/internal/delta"
 	"github.com/thesyncim/vibedb/internal/exprjit"
 	"github.com/thesyncim/vibedb/internal/index"
@@ -119,10 +120,7 @@ func growU64(buf []uint64, n int) []uint64 {
 }
 
 func isRowNull(nulls []uint64, row int) bool {
-	if len(nulls) == 0 {
-		return false
-	}
-	return (nulls[row>>6] & (1 << (uint(row) & 63))) != 0
+	return colview.IsNullBit(nulls, row)
 }
 
 // decodeMemoryColumnInt64Into extracts column col from *memoryColumns into dst
@@ -282,22 +280,58 @@ func (e *MemoryFastExecutor) EvalExpr(
 		return exprjit.ErrInvalidIR
 	}
 	m := &tbl.rows
-	var in exprjit.EvalInput
-	in.RowCount = m.count
-	in.ColNulls = nulls
+	var cols [exprjit.MaxCols][]int64
 	for c, slot := range colIndices {
 		buf, ok := m.decodeInt64ColumnInto(slot, e.cols[c])
 		if !ok {
 			return ErrMemoryFastUnsupported
 		}
 		e.cols[c] = buf
-		in.Cols[c] = buf
+		cols[c] = buf
 	}
+	return e.evalExprSlices(m.count, cols, nulls, prog, res)
+}
+
+// EvalExprView evaluates a verified exprjit.Program directly over a
+// colview.TableView without decoding or copying column buffers (0 B/op warm).
+func (e *MemoryFastExecutor) EvalExprView(
+	view colview.TableView,
+	colIndices []int,
+	prog *exprjit.Program,
+	res *exprjit.EvalResult,
+) error {
+	if prog == nil || res == nil || len(colIndices) != prog.NumCols || prog.NumCols > exprjit.MaxCols {
+		return exprjit.ErrInvalidIR
+	}
+	var cols [exprjit.MaxCols][]int64
+	var nulls [exprjit.MaxCols][]uint64
+	for c, slot := range colIndices {
+		buf, ok := view.Int64Slice(slot)
+		if !ok {
+			return ErrMemoryFastUnsupported
+		}
+		cols[c] = buf
+		nulls[c] = view.NullBitmap(slot)
+	}
+	return e.evalExprSlices(view.Len(), cols, nulls, prog, res)
+}
+
+func (e *MemoryFastExecutor) evalExprSlices(
+	rowCount int,
+	cols [exprjit.MaxCols][]int64,
+	nulls [exprjit.MaxCols][]uint64,
+	prog *exprjit.Program,
+	res *exprjit.EvalResult,
+) error {
+	var in exprjit.EvalInput
+	in.RowCount = rowCount
+	in.Cols = cols
+	in.ColNulls = nulls
 	if prog.Sink == exprjit.SinkFilterIndices {
-		if cap(e.idxOut) < m.count {
-			e.idxOut = make([]uint32, m.count)
+		if cap(e.idxOut) < rowCount {
+			e.idxOut = make([]uint32, rowCount)
 		} else {
-			e.idxOut = e.idxOut[:m.count]
+			e.idxOut = e.idxOut[:rowCount]
 		}
 		in.OutIndices = e.idxOut
 	}
@@ -386,6 +420,49 @@ func (e *MemoryFastExecutor) GroupByRadixInto(
 	return pipe.FastRadixGroupSumInto(keys, vals, &e.radix), nil
 }
 
+// GroupByRadixViewInto computes exact COUNT/SUM/MIN/MAX per distinct keyCol
+// value over a colview.TableView without copying when neither column has a null
+// bitmap (and without mutating caller slices when nulls are present). Allocates
+// 0 B/op warm.
+func (e *MemoryFastExecutor) GroupByRadixViewInto(
+	view colview.TableView,
+	keyCol, valCol int,
+) ([]pipe.GroupAgg, error) {
+	if view.Len() == 0 {
+		if view.NumCols() == 0 {
+			return nil, ErrMemoryFastUnsupported
+		}
+		e.radix.Groups = e.radix.Groups[:0]
+		return e.radix.Groups, nil
+	}
+	keys, ok := view.Int64Slice(keyCol)
+	if !ok {
+		return nil, ErrMemoryFastUnsupported
+	}
+	vals, ok := view.Int64Slice(valCol)
+	if !ok {
+		return nil, ErrMemoryFastUnsupported
+	}
+	keyNulls := view.NullBitmap(keyCol)
+	valNulls := view.NullBitmap(valCol)
+	if len(keyNulls) > 0 || len(valNulls) > 0 {
+		n := view.Len()
+		e.keysBuf = growI64(e.keysBuf, n)
+		e.valsBuf = growI64(e.valsBuf, n)
+		out := 0
+		for i := range n {
+			if isRowNull(keyNulls, i) || isRowNull(valNulls, i) {
+				continue
+			}
+			e.keysBuf[out] = keys[i]
+			e.valsBuf[out] = vals[i]
+			out++
+		}
+		keys, vals = e.keysBuf[:out], e.valsBuf[:out]
+	}
+	return pipe.FastRadixGroupSumInto(keys, vals, &e.radix), nil
+}
+
 // ApproxCountDistinct estimates COUNT(DISTINCT col) over tbl using query.HLL16K.
 // For integer columns it hashes int64 values directly; for dictionary-encoded
 // text columns it tracks seen dictionary codes and hashes each distinct string
@@ -433,6 +510,42 @@ func (e *MemoryFastExecutor) ApproxCountDistinct(tbl *tempTable, col int, nulls 
 		return 0, ErrMemoryFastUnsupported
 	}
 	e.valsBuf = vals
+	return e.approxCountDistinctInt64(vals, nulls), nil
+}
+
+// ApproxCountDistinctView estimates COUNT(DISTINCT col) directly over a
+// colview.TableView (ColInt64 or ColDictText) with 0 B/op warm.
+func (e *MemoryFastExecutor) ApproxCountDistinctView(view colview.TableView, col int) (uint64, error) {
+	kind := view.Kind(col)
+	if kind == colview.ColInvalid {
+		return 0, ErrMemoryFastUnsupported
+	}
+	e.hll.Reset()
+	n := view.Len()
+	if n == 0 {
+		return 0, nil
+	}
+	nulls := view.NullBitmap(col)
+	switch kind {
+	case colview.ColInt64:
+		vals, ok := view.Int64Slice(col)
+		if !ok {
+			return 0, ErrMemoryFastUnsupported
+		}
+		return e.approxCountDistinctInt64(vals, nulls), nil
+	case colview.ColDictText:
+		for i := range n {
+			if b, ok := view.DictBytes(col, i); ok {
+				e.hll.AddBytes(b)
+			}
+		}
+		return e.hll.Estimate(), nil
+	default:
+		return 0, ErrMemoryFastUnsupported
+	}
+}
+
+func (e *MemoryFastExecutor) approxCountDistinctInt64(vals []int64, nulls []uint64) uint64 {
 	if len(nulls) == 0 {
 		for _, v := range vals {
 			e.hll.AddUint64(uint64(v))
@@ -444,7 +557,7 @@ func (e *MemoryFastExecutor) ApproxCountDistinct(tbl *tempTable, col int, nulls 
 			}
 		}
 	}
-	return e.hll.Estimate(), nil
+	return e.hll.Estimate()
 }
 
 // PercentileCont estimates PERCENTILE_CONT(q) over integer column col of tbl
@@ -471,6 +584,29 @@ func (e *MemoryFastExecutor) PercentileCont(tbl *tempTable, col int, nulls []uin
 		return 0, false, ErrMemoryFastUnsupported
 	}
 	e.valsBuf = vals
+	v, ok := e.percentileContInt64(vals, nulls, q)
+	return v, ok, nil
+}
+
+// PercentileContView estimates PERCENTILE_CONT(q) directly over a ColInt64
+// column in a colview.TableView with 0 B/op warm.
+func (e *MemoryFastExecutor) PercentileContView(view colview.TableView, col int, q float64) (float64, bool, error) {
+	if q < 0 || q > 1 || math.IsNaN(q) {
+		return 0, false, errors.New("vibedb: quantile must be in [0, 1]")
+	}
+	vals, ok := view.Int64Slice(col)
+	if !ok {
+		return 0, false, ErrMemoryFastUnsupported
+	}
+	e.dd.Reset()
+	if len(vals) == 0 {
+		return 0, false, nil
+	}
+	v, ok := e.percentileContInt64(vals, view.NullBitmap(col), q)
+	return v, ok, nil
+}
+
+func (e *MemoryFastExecutor) percentileContInt64(vals []int64, nulls []uint64, q float64) (float64, bool) {
 	if len(nulls) == 0 {
 		for _, v := range vals {
 			e.dd.Add(float64(v))
@@ -482,8 +618,7 @@ func (e *MemoryFastExecutor) PercentileCont(tbl *tempTable, col int, nulls []uin
 			}
 		}
 	}
-	v, ok := e.dd.Quantile(q)
-	return v, ok, nil
+	return e.dd.Quantile(q)
 }
 
 // ASOFJoinInto runs an O(N + M) two-pointer ASOF LEFT JOIN directly over two
@@ -548,6 +683,20 @@ func (e *MemoryFastExecutor) SlidingMinMaxInto(tbl *tempTable, valCol, width int
 	e.minOut = growI64(e.minOut, n)
 	e.maxOut = growI64(e.maxOut, n)
 	e.minOut, e.maxOut = query.SlidingMinMaxInto(e.valsBuf, width, e.minOut, e.maxOut, &e.winScratch)
+	return e.minOut, e.maxOut, nil
+}
+
+// SlidingMinMaxViewInto computes exact trailing sliding-window MIN and MAX
+// directly over a ColInt64 column in a colview.TableView (0 B/op warm).
+func (e *MemoryFastExecutor) SlidingMinMaxViewInto(view colview.TableView, valCol, width int) ([]int64, []int64, error) {
+	vals, ok := view.Int64Slice(valCol)
+	if !ok {
+		return nil, nil, ErrMemoryFastUnsupported
+	}
+	n := len(vals)
+	e.minOut = growI64(e.minOut, n)
+	e.maxOut = growI64(e.maxOut, n)
+	e.minOut, e.maxOut = query.SlidingMinMaxInto(vals, width, e.minOut, e.maxOut, &e.winScratch)
 	return e.minOut, e.maxOut, nil
 }
 
@@ -626,11 +775,28 @@ func (e *MemoryFastExecutor) ComputeColumnRange(tbl *tempTable, col int, nulls [
 	if !ok {
 		return exprjit.ColRange{}, false
 	}
+	return computeColumnRangeInt64(e.valsBuf, nulls)
+}
+
+// ComputeColumnRangeView returns exact [min, max] bounds for a ColInt64 column
+// in a colview.TableView with 0 B/op warm.
+func (e *MemoryFastExecutor) ComputeColumnRangeView(view colview.TableView, col int) (exprjit.ColRange, bool) {
+	if view.Len() == 0 {
+		return exprjit.ColRange{}, false
+	}
+	vals, ok := view.Int64Slice(col)
+	if !ok {
+		return exprjit.ColRange{}, false
+	}
+	return computeColumnRangeInt64(vals, view.NullBitmap(col))
+}
+
+func computeColumnRangeInt64(vals []int64, nulls []uint64) (exprjit.ColRange, bool) {
 	mn := int64(math.MaxInt64)
 	mx := int64(math.MinInt64)
 	hasNulls := false
 	hasVal := false
-	for i, v := range e.valsBuf {
+	for i, v := range vals {
 		if isRowNull(nulls, i) {
 			hasNulls = true
 			continue
