@@ -131,3 +131,114 @@ func TestStructuralVRT1FailClosed(t *testing.T) {
 		t.Fatal("expected corrupt error for unknown plane kind")
 	}
 }
+
+func TestStructuralVRT1BytePlaneStream(t *testing.T) {
+	rows := makeSyntheticVRT1Rows(256, true)
+	rawBytes := 0
+	for _, r := range rows {
+		rawBytes += len(r)
+	}
+	var sc compactStreamScratch
+	enc, ok := sc.tryEncodeStructuralVRT1(rows, rawBytes)
+	if !ok {
+		t.Fatal("expected StructuralVRT1 encode ok")
+	}
+	var col StructuralColumn
+	if err := openStructuralColumnInto(&col, enc.data, true); err != nil {
+		t.Fatalf("openStructuralColumnInto: %v", err)
+	}
+	// Layout from makeSyntheticVRT1Rows:
+	// [0..7] hdr, [8] null bitmap, [9..16] id, [17..24] grp, [25..32] val, [33..36] varOff, [37..] tail.
+	specs := []VRT1FixedInt64PlaneSpec{
+		{ByteOffset: 9, NullByte: 8, NullBit: 1 << 0},
+		{ByteOffset: 17, NullByte: 8, NullBit: 1 << 1},
+		{ByteOffset: 25, NullByte: 8, NullBit: 1 << 2},
+	}
+	outInts := [][]int64{make([]int64, 256), make([]int64, 256), make([]int64, 256)}
+	outNulls := [][]bool{make([]bool, 256), make([]bool, 256), make([]bool, 256)}
+	var nullBuf []byte
+	got, nb, err := col.DecodeStructuralVRT1FixedInt64Planes(specs, outInts, outNulls, nullBuf)
+	nullBuf = nb
+	if err != nil || got != 256 {
+		t.Fatalf("DecodeStructuralVRT1FixedInt64Planes: got=%d err=%v", got, err)
+	}
+	for i, r := range rows {
+		wantID := int64(binary.LittleEndian.Uint64(r[9:17]))
+		wantGrp := int64(binary.LittleEndian.Uint64(r[17:25]))
+		wantVal := int64(binary.LittleEndian.Uint64(r[25:33]))
+		if outInts[0][i] != wantID || outInts[1][i] != wantGrp || outInts[2][i] != wantVal {
+			t.Fatalf("row %d mismatch: got=(%d,%d,%d) want=(%d,%d,%d)",
+				i, outInts[0][i], outInts[1][i], outInts[2][i], wantID, wantGrp, wantVal)
+		}
+		if outNulls[0][i] || outNulls[1][i] || outNulls[2][i] {
+			t.Fatalf("row %d unexpected null", i)
+		}
+	}
+	if a := testing.AllocsPerRun(50, func() {
+		var derr error
+		got, nullBuf, derr = col.DecodeStructuralVRT1FixedInt64Planes(specs, outInts, outNulls, nullBuf)
+		if derr != nil || got != 256 {
+			t.Fatal(derr)
+		}
+	}); a != 0 {
+		t.Fatalf("DecodeStructuralVRT1FixedInt64Planes warm allocs = %.2f, want 0", a)
+	}
+}
+
+func BenchmarkStructuralVRT1BytePlaneStream(b *testing.B) {
+	rows := makeSyntheticVRT1Rows(256, true)
+	rawBytes := 0
+	for _, r := range rows {
+		rawBytes += len(r)
+	}
+	var sc compactStreamScratch
+	enc, ok := sc.tryEncodeStructuralVRT1(rows, rawBytes)
+	if !ok {
+		b.Fatal("expected StructuralVRT1 encode ok")
+	}
+	var col StructuralColumn
+	if err := openStructuralColumnInto(&col, enc.data, false); err != nil {
+		b.Fatal(err)
+	}
+	specs := []VRT1FixedInt64PlaneSpec{
+		{ByteOffset: 17, NullByte: 8, NullBit: 1 << 1},
+		{ByteOffset: 25, NullByte: 8, NullBit: 1 << 2},
+	}
+	outInts := [][]int64{make([]int64, 256), make([]int64, 256)}
+	outNulls := [][]bool{make([]bool, 256), make([]bool, 256)}
+	var nullBuf []byte
+	var rowBuf []byte
+
+	b.Run("FullTupleDecode_WithFSST", func(b *testing.B) {
+		b.ReportAllocs()
+		var sum int64
+		for b.Loop() {
+			for r := range 256 {
+				var err error
+				rowBuf, err = col.DecodeRow(rowBuf[:0], r)
+				if err != nil {
+					b.Fatal(err)
+				}
+				sum += int64(binary.LittleEndian.Uint64(rowBuf[25:33]))
+			}
+		}
+		_ = sum
+	})
+
+	b.Run("BytePlaneStream_ZeroFSST", func(b *testing.B) {
+		b.ReportAllocs()
+		var sum int64
+		for b.Loop() {
+			var err error
+			var got int
+			got, nullBuf, err = col.DecodeStructuralVRT1FixedInt64Planes(specs, outInts, outNulls, nullBuf)
+			if err != nil || got != 256 {
+				b.Fatal(err)
+			}
+			for r := range 256 {
+				sum += outInts[1][r]
+			}
+		}
+		_ = sum
+	})
+}

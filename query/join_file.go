@@ -117,6 +117,8 @@ type fileJoinSide struct {
 	// candidate masks its bound scan walks.
 	overflow []byte
 	masks    []store.Mask
+	// vrtJSONBuf is reused when decoding typed binary tuples for batch collection.
+	vrtJSONBuf []byte
 	// batchRows counts the rows accumulated but not yet drained.
 	batchRows int
 }
@@ -716,18 +718,18 @@ func (j *planJoin) collectFile(
 	needKeys := j.innerPath == joinPrimaryKey
 	over := false
 	innerVRT := inner.TypedTupleSchema()
-	var vrtJSONBuf []byte
+	f.vrtJSONBuf = f.vrtJSONBuf[:0]
 	appendRow := func(key, value []byte) error {
 		if err := scan.checkCanceled(); err != nil {
 			return err
 		}
 		if innerVRT != nil && durable.IsTypedTuple(value) {
 			var derr error
-			vrtJSONBuf, derr = durable.AppendVRT1AsCanonicalJSON(vrtJSONBuf[:0], innerVRT, value)
+			f.vrtJSONBuf, derr = durable.AppendVRT1AsCanonicalJSON(f.vrtJSONBuf[:0], innerVRT, value)
 			if derr != nil {
 				return derr
 			}
-			value = vrtJSONBuf
+			value = f.vrtJSONBuf
 		}
 		if err := batchBudget.admitRow(
 			workBudget, j.inner, key, value, needKeys,
@@ -950,18 +952,20 @@ func (b *joinBinding) probeFile(cell scalar, pr *joinProbe) bool {
 	if !ok {
 		return false
 	}
+	if b.plan.where == nil {
+		return true
+	}
 	if vrtSchema := b.file.snapshot.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(raw) {
-		var derr error
-		raw, derr = durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, raw)
+		vrtOff := len(raw)
+		dec, derr := durable.AppendVRT1AsCanonicalJSON(pr.raw[:vrtOff], vrtSchema, raw)
+		pr.raw = dec
 		if derr != nil {
 			if pr.err == nil {
 				pr.err = derr
 			}
 			return false
 		}
-	}
-	if b.plan.where == nil {
-		return true
+		raw = dec[vrtOff:]
 	}
 	cols := pr.sized(len(b.plan.valuePaths))
 	pr.inner.text = pr.inner.text[:0]
