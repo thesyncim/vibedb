@@ -28,6 +28,7 @@ func main() {
 	flag.IntVar(&cfg.Conns, "conns", cfg.Conns, "parallel TCP connections for concurrent OLTP rows (0 disables, max 16)")
 	flag.IntVar(&cfg.ConcOps, "conc-ops", cfg.ConcOps, "total ops per concurrent OLTP workload (0 uses 2000 for fsync, 400 for fsync_writethrough)")
 	flag.IntVar(&cfg.Pipe, "pipe", cfg.Pipe, "PGv3 pipeline batch depth for pipelined OLTP rows (0 disables)")
+	flag.BoolVar(&cfg.VDB1, "vdb1", cfg.VDB1, "also benchmark VibeDB native VDB1 binary wire over AF_UNIX and pipeline")
 	flag.StringVar(&walSync, "wal-sync", walSync, "PostgreSQL wal_sync_method mode: auto (both on darwin, fsync elsewhere), both, fsync, or fsync_writethrough")
 	flag.Parse()
 
@@ -95,74 +96,94 @@ func main() {
 	switch walSync {
 	case "fsync":
 		fsyncCfg := withDefaultConcOps(cfg, 2000)
-		vibeRep, err := runEngine("VibeDB (fsync)", func() (*pgcompare.ServerProcess, error) {
+		vibeRep, vdb1Rep, err := runEngine("VibeDB (fsync)", func() (*pgcompare.ServerProcess, error) {
 			return pgcompare.StartVibeDBServerWithSync(vibeBin, tmpDir, "fsync")
-		}, fsyncCfg)
+		}, fsyncCfg, cfg.VDB1)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "pgcompare vibedb (fsync): %v\n", err)
 			os.Exit(1)
 		}
-		pgRep, err := runEngine("PG (fsync)", func() (*pgcompare.ServerProcess, error) {
+		pgRep, _, err := runEngine("PG (fsync)", func() (*pgcompare.ServerProcess, error) {
 			return pgcompare.StartNativePostgres(tmpDir)
-		}, fsyncCfg)
+		}, fsyncCfg, false)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "pgcompare postgres (fsync): %v\n", err)
 			os.Exit(1)
 		}
 		fmt.Print(pgcompare.FormatComparisonTable(vibeRep, pgRep))
+		if cfg.VDB1 && len(vdb1Rep.Metrics) > 0 {
+			fmt.Println()
+			fmt.Println("=== Native VDB1 Binary Wire (VibeDB fsync) ===")
+			fmt.Print(pgcompare.FormatSingleEngineTable(vdb1Rep))
+		}
 	case "fsync_writethrough":
 		wtCfg := withDefaultConcOps(cfg, 400)
-		vibeRep, err := runEngine("VibeDB (fsync_writethrough)", func() (*pgcompare.ServerProcess, error) {
+		vibeRep, vdb1Rep, err := runEngine("VibeDB (fsync_writethrough)", func() (*pgcompare.ServerProcess, error) {
 			return pgcompare.StartVibeDBServerWithSync(vibeBin, tmpDir, "fsync_writethrough")
-		}, wtCfg)
+		}, wtCfg, cfg.VDB1)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "pgcompare vibedb (fsync_writethrough): %v\n", err)
 			os.Exit(1)
 		}
-		pgRep, err := runEngine("PG (fsync_writethrough)", func() (*pgcompare.ServerProcess, error) {
+		pgRep, _, err := runEngine("PG (fsync_writethrough)", func() (*pgcompare.ServerProcess, error) {
 			return pgcompare.StartNativePostgresWithSync(tmpDir, "fsync_writethrough")
-		}, wtCfg)
+		}, wtCfg, false)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "pgcompare postgres (fsync_writethrough): %v\n", err)
 			os.Exit(1)
 		}
 		fmt.Print(pgcompare.FormatComparisonTable(vibeRep, pgRep))
+		if cfg.VDB1 && len(vdb1Rep.Metrics) > 0 {
+			fmt.Println()
+			fmt.Println("=== Native VDB1 Binary Wire (VibeDB fsync_writethrough) ===")
+			fmt.Print(pgcompare.FormatSingleEngineTable(vdb1Rep))
+		}
 	case "both":
 		fsyncCfg := withDefaultConcOps(cfg, 2000)
-		vibeDef, err := runEngine("VibeDB (fsync)", func() (*pgcompare.ServerProcess, error) {
+		vibeDef, vdb1Def, err := runEngine("VibeDB (fsync)", func() (*pgcompare.ServerProcess, error) {
 			return pgcompare.StartVibeDBServerWithSync(vibeBin, tmpDir, "fsync")
-		}, fsyncCfg)
+		}, fsyncCfg, cfg.VDB1)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "pgcompare vibedb (fsync): %v\n", err)
 			os.Exit(1)
 		}
-		pgDef, err := runEngine("PG (fsync)", func() (*pgcompare.ServerProcess, error) {
+		pgDef, _, err := runEngine("PG (fsync)", func() (*pgcompare.ServerProcess, error) {
 			return pgcompare.StartNativePostgres(tmpDir)
-		}, fsyncCfg)
+		}, fsyncCfg, false)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "pgcompare postgres (fsync): %v\n", err)
 			os.Exit(1)
 		}
 		fmt.Println("=== Matched mode: fsync ===")
 		fmt.Print(pgcompare.FormatComparisonTable(vibeDef, pgDef))
+		if cfg.VDB1 && len(vdb1Def.Metrics) > 0 {
+			fmt.Println()
+			fmt.Println("=== Native VDB1 Binary Wire (VibeDB fsync) ===")
+			fmt.Print(pgcompare.FormatSingleEngineTable(vdb1Def))
+		}
 		fmt.Println()
 		wtCfg := withDefaultConcOps(cfg, 400)
-		vibeFull, err := runEngine("VibeDB (fsync_writethrough)", func() (*pgcompare.ServerProcess, error) {
+		vibeFull, vdb1Full, err := runEngine("VibeDB (fsync_writethrough)", func() (*pgcompare.ServerProcess, error) {
 			return pgcompare.StartVibeDBServerWithSync(vibeBin, tmpDir, "fsync_writethrough")
-		}, wtCfg)
+		}, wtCfg, cfg.VDB1)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "pgcompare vibedb (fsync_writethrough): %v\n", err)
 			os.Exit(1)
 		}
-		pgFull, err := runEngine("PG (fsync_writethrough)", func() (*pgcompare.ServerProcess, error) {
+		pgFull, _, err := runEngine("PG (fsync_writethrough)", func() (*pgcompare.ServerProcess, error) {
 			return pgcompare.StartNativePostgresWithSync(tmpDir, "fsync_writethrough")
-		}, wtCfg)
+		}, wtCfg, false)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "pgcompare postgres (fsync_writethrough): %v\n", err)
 			os.Exit(1)
 		}
 		fmt.Println("=== Matched mode: fsync_writethrough (F_FULLFSYNC) ===")
 		fmt.Print(pgcompare.FormatComparisonTable(vibeFull, pgFull))
+		if cfg.VDB1 && len(vdb1Full.Metrics) > 0 {
+			fmt.Println()
+			fmt.Println("=== Native VDB1 Binary Wire (VibeDB fsync_writethrough) ===")
+			fmt.Print(pgcompare.FormatSingleEngineTable(vdb1Full))
+		}
 	}
 }
 
@@ -173,15 +194,15 @@ func withDefaultConcOps(cfg pgcompare.Config, defaultOps int) pgcompare.Config {
 	return cfg
 }
 
-func runEngine(name string, start func() (*pgcompare.ServerProcess, error), cfg pgcompare.Config) (pgcompare.EngineReport, error) {
+func runEngine(name string, start func() (*pgcompare.ServerProcess, error), cfg pgcompare.Config, runVDB1 bool) (pgcompare.EngineReport, pgcompare.EngineReport, error) {
 	srv, err := start()
 	if err != nil {
-		return pgcompare.EngineReport{}, err
+		return pgcompare.EngineReport{}, pgcompare.EngineReport{}, err
 	}
 	client, err := pgcompare.DialPG(srv.Addr, srv.User, srv.Database, 5*time.Second)
 	if err != nil {
 		_ = srv.Stop()
-		return pgcompare.EngineReport{}, err
+		return pgcompare.EngineReport{}, pgcompare.EngineReport{}, err
 	}
 	metrics, runErr := pgcompare.SeedAndBenchmark(name, client, cfg)
 	if runErr == nil && cfg.Conns > 0 && cfg.ConcOps > 0 {
@@ -201,9 +222,18 @@ func runEngine(name string, start func() (*pgcompare.ServerProcess, error), cfg 
 			metrics = append(metrics, upMetrics...)
 		}
 	}
+	var vdb1Rep pgcompare.EngineReport
+	if runErr == nil && runVDB1 && cfg.Conns > 0 && cfg.ConcOps > 0 {
+		vMetrics, vErr := pgcompare.RunVDB1Benchmarks(name, srv.Addr, srv.UnixSocket, srv.User, srv.Database, cfg)
+		if vErr != nil {
+			runErr = vErr
+		} else {
+			vdb1Rep = pgcompare.EngineReport{Engine: name, Metrics: vMetrics}
+		}
+	}
 	_ = srv.Stop()
 	if runErr != nil {
-		return pgcompare.EngineReport{}, runErr
+		return pgcompare.EngineReport{}, pgcompare.EngineReport{}, runErr
 	}
 	sizeKB, _ := pgcompare.DirSizeKB(srv.DataDir)
 	return pgcompare.EngineReport{
@@ -211,5 +241,5 @@ func runEngine(name string, start func() (*pgcompare.ServerProcess, error), cfg 
 		Metrics:   metrics,
 		DataDirKB: sizeKB,
 		PeakRSSKB: srv.PeakRSSKB(),
-	}, nil
+	}, vdb1Rep, nil
 }
