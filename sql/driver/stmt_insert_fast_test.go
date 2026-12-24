@@ -125,6 +125,130 @@ func TestExecSimpleInsertTemplateCacheParityAndInvalidation(t *testing.T) {
 	}
 }
 
+func TestExecSimpleInsertTemplateJSONLiteralCoercion(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "json_literal.vdb")
+	rawConn, err := (Driver{}).Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	c := rawConn.(*conn)
+	defer func() {
+		if err := c.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	}()
+
+	execMust := func(q string) {
+		t.Helper()
+		if _, err := c.ExecContext(ctx, q, nil); err != nil {
+			t.Fatalf("exec %q: %v", q, err)
+		}
+	}
+	queryRow := func(q string, dst []sqldriver.Value) {
+		t.Helper()
+		ps, err := c.PrepareContext(ctx, q)
+		if err != nil {
+			t.Fatalf("prepare %q: %v", q, err)
+		}
+		defer ps.Close()
+		rs, err := ps.(*stmt).QueryContext(ctx, nil)
+		if err != nil {
+			t.Fatalf("query %q: %v", q, err)
+		}
+		defer rs.Close()
+		if err := rs.Next(dst); err != nil {
+			t.Fatalf("next %q: %v", q, err)
+		}
+	}
+
+	execMust(`CREATE TABLE required (id BIGINT PRIMARY KEY, payload JSONB NOT NULL, doc JSON NOT NULL)`)
+	if _, err := c.ExecContext(ctx, `INSERT INTO required (id, payload, doc) VALUES (1, 'null', 'null')`, nil); err == nil {
+		t.Fatal("JSON null literal passed NOT NULL constraint")
+	}
+	if _, err := c.ExecContext(ctx, `INSERT INTO required (id, payload, doc) VALUES (1, 'null', '{}')`, nil); err == nil {
+		t.Fatal("JSONB null literal passed NOT NULL constraint")
+	}
+	if _, err := c.ExecContext(ctx, `INSERT INTO required (id, payload, doc) VALUES (1, '{}', 'null')`, nil); err == nil {
+		t.Fatal("JSON null literal passed NOT NULL constraint")
+	}
+	if c.simpleInserts.hits != 0 || c.simpleInserts.misses != 0 {
+		t.Fatalf("JSON literal inserts should bypass template cache, got hits=%d misses=%d",
+			c.simpleInserts.hits, c.simpleInserts.misses)
+	}
+
+	execMust(`CREATE TABLE docs (id BIGINT PRIMARY KEY, label TEXT, payload JSONB, doc JSON)`)
+	execMust(`INSERT INTO docs (id, label, payload, doc) VALUES (1, 'null', 'null', 'null')`)
+	execMust(`INSERT INTO docs (id, label, payload, doc) VALUES (2, 'obj', '{"a":1}', '[1,2]')`)
+	execMust(`INSERT INTO docs (id, label, payload, doc) VALUES (3, 'str', '"hello"', '"world"')`)
+
+	// Bound string "null" must stay a JSON string, not coerce to SQL/JSON NULL.
+	ps, err := c.PrepareContext(ctx, `INSERT INTO docs (id, label, payload, doc) VALUES (?, ?, ?, ?)`)
+	if err != nil {
+		t.Fatalf("prepare bound insert: %v", err)
+	}
+	_, err = ps.(*stmt).ExecContext(ctx, []sqldriver.NamedValue{
+		{Ordinal: 1, Value: int64(4)},
+		{Ordinal: 2, Value: "bound"},
+		{Ordinal: 3, Value: "null"},
+		{Ordinal: 4, Value: "null"},
+	})
+	_ = ps.Close()
+	if err != nil {
+		t.Fatalf("bound insert: %v", err)
+	}
+
+	valString := func(v sqldriver.Value) (string, bool) {
+		switch x := v.(type) {
+		case nil:
+			return "", false
+		case []byte:
+			return string(x), true
+		case string:
+			return x, true
+		default:
+			t.Fatalf("unexpected column value type %T (%#v)", v, v)
+			return "", false
+		}
+	}
+	assertRow := func(q string, wantLabel string, wantPayloadOK bool, wantPayload string, wantDocOK bool, wantDoc string) {
+		t.Helper()
+		var row [3]sqldriver.Value
+		queryRow(q, row[:])
+		label, labelOK := valString(row[0])
+		payload, payloadOK := valString(row[1])
+		doc, docOK := valString(row[2])
+		if !labelOK || label != wantLabel ||
+			payloadOK != wantPayloadOK || payload != wantPayload ||
+			docOK != wantDocOK || doc != wantDoc {
+			t.Fatalf("%s got (label=%q/%v, payload=%q/%v, doc=%q/%v), want (%q/true, %q/%v, %q/%v)",
+				q, label, labelOK, payload, payloadOK, doc, docOK,
+				wantLabel, wantPayload, wantPayloadOK, wantDoc, wantDocOK)
+		}
+	}
+
+	assertRow(`SELECT label, payload, doc FROM docs WHERE id = 1`, "null", false, "", false, "")
+	assertRow(`SELECT label, payload, doc FROM docs WHERE id = 2`, "obj", true, `{"a":1}`, true, `[1,2]`)
+	assertRow(`SELECT label, payload, doc FROM docs WHERE id = 3`, "str", true, `"hello"`, true, `"world"`)
+	assertRow(`SELECT label, payload, doc FROM docs WHERE id = 4`, "bound", true, `null`, true, `null`)
+
+	// Non-JSON text literal 'null' on a plain table still uses the cached template.
+	// Insert three rows: the first materializes the table file (bumping layoutEpoch).
+	execMust(`CREATE TABLE notes (id BIGINT PRIMARY KEY, label TEXT)`)
+	execMust(`INSERT INTO notes (id, label) VALUES (1, 'null')`)
+	execMust(`INSERT INTO notes (id, label) VALUES (2, 'null')`)
+	execMust(`INSERT INTO notes (id, label) VALUES (3, 'null')`)
+	var note [1]sqldriver.Value
+	queryRow(`SELECT label FROM notes WHERE id = 1`, note[:])
+	if got, ok := valString(note[0]); !ok || got != "null" {
+		t.Fatalf("notes id=1 label = %#v, want \"null\"", note[0])
+	}
+	if c.simpleInserts.hits < 1 {
+		t.Fatalf("expected non-JSON text 'null' insert to hit template cache, got hits=%d misses=%d",
+			c.simpleInserts.hits, c.simpleInserts.misses)
+	}
+}
+
 func TestParseSimpleInsertLiteralAndZeroAllocs(t *testing.T) {
 	var spec simpleInsertSpec
 	const q = `INSERT INTO items (id, grp, val, body) VALUES (10001, 42, -7, 'distributed consensus raft')`

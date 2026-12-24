@@ -512,6 +512,16 @@ func (c *conn) execSimpleInsertTemplate(ctx context.Context, spec *simpleInsertS
 	if c == nil || c.db == nil || c.open || c.tx != nil || c.memory != nil || meta == nil || spec.nCols == 0 {
 		return nil, false, nil
 	}
+	// Bound string parameters bypass SQL string-literal coercion (such as 'null' -> JSON null
+	// in operandValueWithValidation), so fall back to the full SQL path whenever a text literal
+	// targets a JSON/JSONB column.
+	if hasJSONColumns(meta) {
+		for i := range spec.nCols {
+			if spec.values[i].kind == simpleInsertLitText && isJSONColumn(meta, spec.cols[i]) {
+				return nil, false, nil
+			}
+		}
+	}
 	st := c.simpleInserts.lookup(spec, meta, epoch)
 	if st == nil {
 		prepared, err := c.PrepareContext(ctx, buildSimpleInsertTemplateSQL(spec))
