@@ -380,6 +380,8 @@ func (s *session) reuseUnnamedParse(old *prepared, m *frontendMessage) bool {
 	s.closePortalsOf(old)
 	s.statementBindBytes -= old.bindBytes
 	old.bindBytes = 0
+	old.statTable = nil
+	old.statEntry = nil
 	if s.portalBytes != prevPortalBytes {
 		_ = s.syncConnMem()
 	}

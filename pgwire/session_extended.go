@@ -434,6 +434,12 @@ type prepared struct {
 	rowDescBin     []byte
 	rowDescCustom  []byte
 	rowDescFormats []int16
+
+	// Per-prepared pg_stat_statements direct entry cache; invalidated
+	// whenever stmtStatsRegistry publishes a new table pointer (reset,
+	// eviction, or insertion), on reuseUnnamedParse, or on release.
+	statTable *stmtStatsTable
+	statEntry *stmtStatsEntry
 }
 
 func (p *prepared) release() {
@@ -452,6 +458,8 @@ func (p *prepared) release() {
 	p.rowDescBin = nil
 	p.rowDescCustom = nil
 	p.rowDescFormats = nil
+	p.statTable = nil
+	p.statEntry = nil
 }
 
 // A portal is one bound, executable instance of a prepared statement.
@@ -1396,7 +1404,7 @@ func (s *session) executeRuntimeExec(p *portal) error {
 		s.server.recordCatalogDDLWithProbe(p.stmt.sql, s.probeSequenceCurrval)
 	}
 	if s.server != nil && s.server.stmtStats != nil {
-		s.server.recordStatementStat(s.database, s.user, p.stmt.sql, time.Since(execStart), result.RowsAffected)
+		s.server.recordStatementStatForPrepared(p.stmt, s.database, s.user, time.Since(execStart), result.RowsAffected)
 	}
 	s.w.commandCompleteRuntime(kind, result.RowsAffected, p.stmt.sql)
 	return nil
@@ -2294,7 +2302,7 @@ func (s *session) sendRuntimeRows(p *portal, kind sqlast.Kind, limit int32) erro
 	}
 	send()
 	if s.server != nil && s.server.stmtStats != nil {
-		s.server.recordStatementStat(s.database, s.user, p.stmt.sql, time.Since(p.execStart), int64(p.row))
+		s.server.recordStatementStatForPrepared(p.stmt, s.database, s.user, time.Since(p.execStart), int64(p.row))
 	}
 	if kind == sqlast.KindSelect {
 		s.w.commandCompleteSelect(p.row)
