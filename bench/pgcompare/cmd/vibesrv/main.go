@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"sync"
 	"syscall"
 
 	"github.com/thesyncim/vibedb/internal/pageio"
@@ -22,6 +23,7 @@ func main() {
 		debug.SetGCPercent(25)
 	}
 	addr := flag.String("addr", "127.0.0.1:15432", "TCP listen address")
+	unixSock := flag.String("unix-sock", "", "optional AF_UNIX socket listen path")
 	dir := flag.String("dir", "", "database directory")
 	walSyncMethod := flag.String("wal-sync-method", "auto", "WAL sync method: auto, fsync, fdatasync, or fsync_writethrough")
 	flag.Parse()
@@ -63,13 +65,45 @@ func main() {
 		fmt.Fprintf(os.Stderr, "vibesrv: listen: %v\n", err)
 		os.Exit(1)
 	}
+	var unixLn net.Listener
+	if *unixSock != "" {
+		if err := os.MkdirAll(filepath.Dir(*unixSock), 0o700); err != nil {
+			_ = ln.Close()
+			_ = srv.Close()
+			_ = db.Close()
+			fmt.Fprintf(os.Stderr, "vibesrv: unix sock dir: %v\n", err)
+			os.Exit(1)
+		}
+		_ = os.Remove(*unixSock)
+		unixLn, err = net.Listen("unix", *unixSock)
+		if err != nil {
+			_ = ln.Close()
+			_ = srv.Close()
+			_ = db.Close()
+			fmt.Fprintf(os.Stderr, "vibesrv: unix listen: %v\n", err)
+			os.Exit(1)
+		}
+		defer os.Remove(*unixSock)
+	}
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
 		<-sigCh
 		_ = srv.Close()
 		_ = ln.Close()
+		if unixLn != nil {
+			_ = unixLn.Close()
+		}
 	}()
+	var wg sync.WaitGroup
+	if unixLn != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = srv.Serve(unixLn)
+		}()
+	}
 	_ = srv.Serve(ln)
+	wg.Wait()
 	_ = db.Close()
 }

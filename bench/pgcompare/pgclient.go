@@ -38,7 +38,7 @@ type PGClient struct {
 	msg  []byte
 }
 
-// DialPG connects to a PGv3 server at addr using trust auth.
+// DialPG connects to a PGv3 server at addr over TCP using trust auth.
 func DialPG(addr, user, database string, timeout time.Duration) (*PGClient, error) {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
@@ -50,6 +50,22 @@ func DialPG(addr, user, database string, timeout time.Duration) (*PGClient, erro
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
+	return newPGClient(conn, user, database)
+}
+
+// DialUnix connects to a PGv3 server over an AF_UNIX socket using trust auth.
+func DialUnix(sockPath, user, database string, timeout time.Duration) (*PGClient, error) {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	conn, err := net.DialTimeout("unix", sockPath, timeout)
+	if err != nil {
+		return nil, err
+	}
+	return newPGClient(conn, user, database)
+}
+
+func newPGClient(conn net.Conn, user, database string) (*PGClient, error) {
 	c := &PGClient{
 		conn: conn,
 		br:   bufio.NewReaderSize(conn, 64*1024),
@@ -216,6 +232,52 @@ func (c *PGClient) QueryPreparedInt(name string, v int64) (int64, error) {
 	var tmp [24]byte
 	s := strconv.AppendInt(tmp[:0], v, 10)
 	return c.QueryPreparedBytes(name, s)
+}
+
+// QueryPreparedIntPipeline executes len(ids) invocations of a single-int64
+// prepared statement using standard PGv3 pipeline mode: it writes all
+// Bind+Execute+Sync frames in a single buffered write and then drains all
+// len(ids) ReadyForQuery replies, returning total DataRows observed.
+func (c *PGClient) QueryPreparedIntPipeline(name string, ids []int64) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	c.buf = c.buf[:0]
+	var tmp [24]byte
+	for _, v := range ids {
+		p := strconv.AppendInt(tmp[:0], v, 10)
+		bindStart := len(c.buf)
+		c.buf = append(c.buf, 'B', 0, 0, 0, 0)
+		c.buf = appendCString(c.buf, "")
+		c.buf = appendCString(c.buf, name)
+		c.buf = binary.BigEndian.AppendUint16(c.buf, 0)
+		c.buf = binary.BigEndian.AppendUint16(c.buf, 1)
+		c.buf = binary.BigEndian.AppendUint32(c.buf, uint32(len(p)))
+		c.buf = append(c.buf, p...)
+		c.buf = binary.BigEndian.AppendUint16(c.buf, 0)
+		binary.BigEndian.PutUint32(c.buf[bindStart+1:bindStart+5], uint32(len(c.buf)-bindStart-1))
+
+		execStart := len(c.buf)
+		c.buf = append(c.buf, 'E', 0, 0, 0, 0)
+		c.buf = appendCString(c.buf, "")
+		c.buf = binary.BigEndian.AppendUint32(c.buf, 0)
+		binary.BigEndian.PutUint32(c.buf[execStart+1:execStart+5], uint32(len(c.buf)-execStart-1))
+
+		c.buf = append(c.buf, 'S', 0, 0, 0, 4)
+	}
+	if _, err := c.conn.Write(c.buf); err != nil {
+		return 0, err
+	}
+	var rows int64
+	var firstErr error
+	for range len(ids) {
+		r, err := c.drainUntilReady()
+		rows += r
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return rows, firstErr
 }
 
 // QueryPreparedBytes executes a prepared statement with raw text byte params.
