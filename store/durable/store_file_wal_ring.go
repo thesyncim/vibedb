@@ -14,7 +14,7 @@ const (
 	walRingKeyCap    = 64
 	walRingDocCap    = 512
 	walRingTypedCap  = 16
-	walRingMaxBatch  = 64
+	walRingMaxBatch  = 256
 	walRingHoldFsync = 60 * time.Microsecond
 	walRingWaitFsync = 40 * time.Microsecond
 	walRingHoldFull  = 500 * time.Microsecond
@@ -89,6 +89,8 @@ type walRing struct {
 	queue         []*walRingSlot
 	group         [walRingMaxBatch]*walRingSlot
 	sortOrder     [walRingMaxBatch]int
+	wakeWaiters   [walRingMaxBatch]*walRingBatchWaiter
+	wakeSlots     [walRingMaxBatch]*walRingSlot
 }
 
 var (
@@ -128,22 +130,49 @@ func (r *walRing) acquireSlot() *walRingSlot {
 	return walRingSlotPool.Get().(*walRingSlot)
 }
 
-func (r *walRing) releaseSlot(s *walRingSlot) {
-	s.key = nil
-	s.doc = nil
-	s.typedCols = nil
-	s.err = nil
-	s.published = false
-	s.batchWaiter = nil
-	s.promoted = false
-	if s.poolIdx >= 0 {
-		r.mu.Lock()
-		r.free[r.freeLen] = uint8(s.poolIdx)
-		r.freeLen++
-		r.mu.Unlock()
+func (r *walRing) acquireSlots(dst []*walRingSlot, n int) []*walRingSlot {
+	inline := 0
+	r.mu.Lock()
+	for inline < n && r.freeLen > 0 {
+		r.freeLen--
+		dst = append(dst, &r.slots[r.free[r.freeLen]])
+		inline++
+	}
+	r.mu.Unlock()
+	for inline < n {
+		dst = append(dst, walRingSlotPool.Get().(*walRingSlot))
+		inline++
+	}
+	return dst
+}
+
+func (r *walRing) releaseSlots(slots []*walRingSlot) {
+	needLock := false
+	for _, s := range slots {
+		s.key = nil
+		s.doc = nil
+		s.typedCols = nil
+		s.err = nil
+		s.published = false
+		s.batchWaiter = nil
+		s.promoted = false
+		if s.poolIdx >= 0 {
+			needLock = true
+		} else {
+			walRingSlotPool.Put(s)
+		}
+	}
+	if !needLock {
 		return
 	}
-	walRingSlotPool.Put(s)
+	r.mu.Lock()
+	for _, s := range slots {
+		if s.poolIdx >= 0 {
+			r.free[r.freeLen] = uint8(s.poolIdx)
+			r.freeLen++
+		}
+	}
+	r.mu.Unlock()
 }
 
 func walRingTimings() (hold, wait time.Duration) {
@@ -214,7 +243,9 @@ func (c *Table) SubmitTypedInsert(
 		}
 	}
 	published, err = slot.published, slot.err
-	ring.releaseSlot(slot)
+	var one [1]*walRingSlot
+	one[0] = slot
+	ring.releaseSlots(one[:])
 	return published, err
 }
 
@@ -298,9 +329,10 @@ func (c *Table) SubmitTypedInsertBatch(entries []TypedInsertEntry, outPublished 
 	if cap(slots) < n {
 		slots = make([]*walRingSlot, 0, n)
 	}
+	slots = ring.acquireSlots(slots, n)
 	for i := range n {
 		e := &entries[i]
-		slot := ring.acquireSlot()
+		slot := slots[i]
 		slot.key = slot.keyBuf[:copy(slot.keyBuf[:], e.Key)]
 		slot.doc = slot.docBuf[:copy(slot.docBuf[:], e.Doc)]
 		nTyped := copy(slot.typedBuf[:], e.TypedCols)
@@ -310,7 +342,6 @@ func (c *Table) SubmitTypedInsertBatch(entries []TypedInsertEntry, outPublished 
 		slot.err = nil
 		slot.batchWaiter = bw
 		slot.promoted = false
-		slots = append(slots, slot)
 	}
 	bw.slots = slots
 	bw.rem.Store(int32(n))
@@ -334,8 +365,8 @@ func (c *Table) SubmitTypedInsertBatch(entries []TypedInsertEntry, outPublished 
 		s := slots[i]
 		outPublished[i] = s.published
 		outErr[i] = s.err
-		ring.releaseSlot(s)
 	}
+	ring.releaseSlots(slots)
 	clear(slots)
 	if cap(slots) <= walRingMaxBatch {
 		bw.slots = slots[:0]
@@ -362,22 +393,45 @@ func (c *Table) applyTypedInsertBatchDirectLocked(entries []TypedInsertEntry, ou
 		return false
 	}
 	var order [walRingMaxBatch]int
+	sorted := true
 	for i := range n {
 		order[i] = i
 		outPublished[i] = false
 		outErr[i] = nil
+		if sorted && i > 0 && bytes.Compare(entries[i-1].Key, entries[i].Key) > 0 {
+			sorted = false
+		}
 	}
-	slices.SortFunc(order[:n], func(a, b int) int {
-		return bytes.Compare(entries[a].Key, entries[b].Key)
-	})
+	if !sorted {
+		slices.SortFunc(order[:n], func(a, b int) int {
+			return bytes.Compare(entries[a].Key, entries[b].Key)
+		})
+	}
 	batch := c.filePrivateWriteBatch()
 	staged := 0
+	deferred := 0
+	var prevKey []byte
+	hasPrev := false
 	for _, idx := range order[:n] {
 		e := &entries[idx]
-		if err := batch.Put(e.Key, e.Doc); err != nil {
+		if len(e.Key) == 0 || len(e.Key) > c.options.MaxKeyBytes {
+			outErr[idx] = ErrKeyTooLarge
+			continue
+		}
+		if len(e.Doc) > c.options.MaxDocumentBytes {
+			outErr[idx] = ErrDocumentTooLarge
+			continue
+		}
+		if hasPrev && bytes.Equal(e.Key, prevKey) {
+			deferred++
+			continue
+		}
+		if err := batch.appendRecovery(e.Key, e.Doc, false); err != nil {
 			outErr[idx] = err
 			continue
 		}
+		prevKey = e.Key
+		hasPrev = true
 		staged++
 	}
 	var batchErr error
@@ -387,12 +441,20 @@ func (c *Table) applyTypedInsertBatchDirectLocked(entries []TypedInsertEntry, ou
 	}
 	c.releasePrivateFileWriteBatch(batch)
 	if batchErr == nil {
+		prevKey = nil
+		hasPrev = false
 		for _, idx := range order[:n] {
-			if outErr[idx] == nil {
-				outPublished[idx] = true
+			if outErr[idx] != nil {
+				continue
 			}
+			if hasPrev && bytes.Equal(entries[idx].Key, prevKey) {
+				continue
+			}
+			prevKey = entries[idx].Key
+			hasPrev = true
+			outPublished[idx] = true
 		}
-		return false
+		return deferred > 0
 	}
 	if published || c.PersistenceError() != nil {
 		for _, idx := range order[:n] {
@@ -409,7 +471,7 @@ func (c *Table) applyTypedInsertBatchDirectLocked(entries []TypedInsertEntry, ou
 func (c *Table) runWALRingLeader(ring *walRing, self *walRingSlot) {
 	for {
 		if prev := int(ring.lastBatchSize.Load()); prev >= 2 {
-			target := prev - 1
+			target := min(prev-1, walRingMaxBatch-1)
 			_, wait := walRingTimings()
 			deadline := time.Now().Add(wait)
 			for spin := 0; ; spin++ {
@@ -454,17 +516,24 @@ func (c *Table) runWALRingLeader(ring *walRing, self *walRingSlot) {
 			c.flushWALRingBatch(ring.group[:n], ring.sortOrder[:n])
 		}
 
+		// Collect wake targets under ring.mu, then signal channels outside the
+		// lock so pthread_cond_signal / goready never holds ring.mu.
+		nWakeW := 0
+		nWakeS := 0
 		var nextSlot *walRingSlot
+		var promotedSlot *walRingSlot
 		ring.mu.Lock()
 		for i := range n {
 			s := ring.group[i]
 			ring.group[i] = nil
 			if bw := s.batchWaiter; bw != nil {
 				if bw.rem.Add(-1) == 0 {
-					bw.done <- struct{}{}
+					ring.wakeWaiters[nWakeW] = bw
+					nWakeW++
 				}
 			} else if i >= 1 {
-				s.done <- struct{}{}
+				ring.wakeSlots[nWakeS] = s
+				nWakeS++
 			}
 		}
 		if len(ring.queue) > 0 {
@@ -481,36 +550,59 @@ func (c *Table) runWALRingLeader(ring *walRing, self *walRingSlot) {
 			ring.queue[rem] = nil
 			ring.queue = ring.queue[:rem]
 			ring.queueLen.Store(int32(rem))
-			if nextSlot.batchWaiter != nil {
-				// Batch waiters block on bw.done rather than individual s.done.
-				ring.mu.Unlock()
-				self = nextSlot
-				continue
+			if nextSlot.batchWaiter == nil {
+				nextSlot.promoted = true
+				promotedSlot = nextSlot
 			}
-			nextSlot.promoted = true
-			ring.mu.Unlock()
-			nextSlot.done <- struct{}{}
-			return
-		}
-		ring.running = false
-		if n >= 2 {
-			hold, _ := walRingTimings()
-			ring.lastBatchSize.Store(int32(n))
-			ring.leaderState.Store(time.Now().Add(hold).UnixNano())
 		} else {
-			ring.lastBatchSize.Store(0)
-			ring.leaderState.Store(0)
+			ring.running = false
+			if n >= 2 {
+				hold, _ := walRingTimings()
+				ring.lastBatchSize.Store(int32(n))
+				ring.leaderState.Store(time.Now().Add(hold).UnixNano())
+			} else {
+				ring.lastBatchSize.Store(0)
+				ring.leaderState.Store(0)
+			}
 		}
 		ring.mu.Unlock()
+		for i := range nWakeW {
+			bw := ring.wakeWaiters[i]
+			ring.wakeWaiters[i] = nil
+			bw.done <- struct{}{}
+		}
+		for i := range nWakeS {
+			s := ring.wakeSlots[i]
+			ring.wakeSlots[i] = nil
+			s.done <- struct{}{}
+		}
+		if promotedSlot != nil {
+			promotedSlot.done <- struct{}{}
+			return
+		}
+		if nextSlot != nil {
+			self = nextSlot
+			continue
+		}
 		return
 	}
 }
 
 func (c *Table) flushWALRingBatch(group []*walRingSlot, order []int) {
-	// Sort indices by key ascending for optimal VJW front-coding and leaf locality.
-	slices.SortFunc(order, func(a, b int) int {
-		return bytes.Compare(group[a].key, group[b].key)
-	})
+	// Sort indices by key ascending for optimal VJW front-coding and leaf
+	// locality, skipping the sort when the wave is already ordered.
+	sorted := true
+	for i := 1; i < len(order); i++ {
+		if bytes.Compare(group[order[i-1]].key, group[order[i]].key) > 0 {
+			sorted = false
+			break
+		}
+	}
+	if !sorted {
+		slices.SortFunc(order, func(a, b int) int {
+			return bytes.Compare(group[a].key, group[b].key)
+		})
+	}
 
 	c.writer.Lock()
 	if c.closed {
@@ -532,13 +624,35 @@ func (c *Table) flushWALRingBatch(group []*walRingSlot, order []int) {
 
 	batch := c.filePrivateWriteBatch()
 	staged := 0
+	deferred := 0
+	var prevKey []byte
+	hasPrev := false
 	for _, idx := range order {
 		s := group[idx]
-		if err := batch.Put(s.key, s.doc); err != nil {
+		if len(s.key) == 0 || len(s.key) > c.options.MaxKeyBytes {
+			s.err = ErrKeyTooLarge
+			s.published = false
+			continue
+		}
+		if len(s.doc) > c.options.MaxDocumentBytes {
+			s.err = ErrDocumentTooLarge
+			s.published = false
+			continue
+		}
+		if hasPrev && bytes.Equal(s.key, prevKey) {
+			// Defer duplicate keys in the same wave so appendRecovery stays
+			// strictly duplicate-free while preserving per-slot semantics.
+			deferred++
+			s.published = false
+			continue
+		}
+		if err := batch.appendRecovery(s.key, s.doc, false); err != nil {
 			s.err = err
 			s.published = false
 			continue
 		}
+		prevKey = s.key
+		hasPrev = true
 		staged++
 	}
 	var batchErr error
@@ -550,11 +664,24 @@ func (c *Table) flushWALRingBatch(group []*walRingSlot, order []int) {
 	c.writer.Unlock()
 
 	if batchErr == nil {
+		prevKey = nil
+		hasPrev = false
 		for _, idx := range order {
 			s := group[idx]
-			if s.err == nil {
-				s.published = true
+			if s.err != nil {
+				continue
 			}
+			if hasPrev && bytes.Equal(s.key, prevKey) {
+				if deferred > 0 {
+					_, rErr := c.PutWithTypedColumns(s.key, s.doc, s.typedCols)
+					s.published = rErr == nil || c.Generation() != s.before
+					s.err = rErr
+				}
+				continue
+			}
+			prevKey = s.key
+			hasPrev = true
+			s.published = true
 		}
 		return
 	}

@@ -383,3 +383,258 @@ func BenchmarkLeafDirectoryLCIRoute(b *testing.B) {
 		_ = sink
 	})
 }
+
+func TestWALRing256ReplayAndDuplicates(t *testing.T) {
+	prev := pageio.DefaultWALSyncMethod()
+	if err := pageio.SetDefaultWALSyncMethod(pageio.WALSyncFsync); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pageio.SetDefaultWALSyncMethod(prev) })
+
+	path := filepath.Join(t.TempDir(), "walring256_replay.db")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{
+		Durability:        DurabilitySync,
+		RecoveryJournal:   true,
+		MaxBatchDocuments: 64, // deliberately smaller than walRingMaxBatch (256)
+		Indexes: []store.IndexDefinition{
+			{Name: "by_grp", Paths: []string{"/grp"}},
+		},
+	}
+	tbl, err := Create(f, opts)
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+
+	// Single 256-row wave containing distinct keys (> MaxBatchDocuments=64).
+	const fullN = 256
+	entries := make([]TypedInsertEntry, fullN)
+	pub := make([]bool, fullN)
+	errs := make([]error, fullN)
+	before := tbl.Generation()
+	for i := range fullN {
+		id := int64(i + 1)
+		entries[i] = TypedInsertEntry{
+			Key:    orderedkey.AppendInt64Ascending(nil, id),
+			Doc:    fmt.Appendf(nil, `{"grp":%d,"id":%d,"val":%d}`, (id%8)+1, id, id*11),
+			Before: before,
+		}
+	}
+	tbl.SubmitTypedInsertBatch(entries, pub, errs)
+	for i := range fullN {
+		if !pub[i] || errs[i] != nil {
+			t.Fatalf("wave256[%d]: pub=%v err=%v", i, pub[i], errs[i])
+		}
+	}
+
+	// Duplicate keys inside the same wave must preserve last-write-wins without
+	// triggering appendRecovery's duplicate-key error.
+	dupKey := orderedkey.AppendInt64Ascending(nil, 999)
+	dupEntries := []TypedInsertEntry{
+		{Key: dupKey, Doc: []byte(`{"grp":1,"id":999,"val":1}`), Before: tbl.Generation()},
+		{Key: orderedkey.AppendInt64Ascending(nil, 1000), Doc: []byte(`{"grp":2,"id":1000,"val":2}`), Before: tbl.Generation()},
+		{Key: dupKey, Doc: []byte(`{"grp":3,"id":999,"val":3}`), Before: tbl.Generation()},
+	}
+	dupPub := make([]bool, len(dupEntries))
+	dupErr := make([]error, len(dupEntries))
+	tbl.SubmitTypedInsertBatch(dupEntries, dupPub, dupErr)
+	for i := range dupEntries {
+		if !dupPub[i] || dupErr[i] != nil {
+			t.Fatalf("dup[%d]: pub=%v err=%v", i, dupPub[i], dupErr[i])
+		}
+	}
+	if err := tbl.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen with the same smaller MaxBatchDocuments=64 to exercise recovery
+	// replay of a >64-entry walRing batch record.
+	rf, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(rf, opts)
+	if err != nil {
+		_ = rf.Close()
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+
+	for i := range fullN {
+		id := int64(i + 1)
+		raw, found, rerr := reopened.AppendRaw(nil, orderedkey.AppendInt64Ascending(nil, id))
+		want := fmt.Sprintf(`{"grp":%d,"id":%d,"val":%d}`, (id%8)+1, id, id*11)
+		if rerr != nil || !found || string(raw) != want {
+			t.Fatalf("reopen id=%d: found=%v err=%v got=%s want=%s", id, found, rerr, raw, want)
+		}
+	}
+	raw, found, rerr := reopened.AppendRaw(nil, dupKey)
+	if rerr != nil || !found || string(raw) != `{"grp":3,"id":999,"val":3}` {
+		t.Fatalf("reopen dup key: found=%v err=%v got=%s", found, rerr, raw)
+	}
+	raw, found, rerr = reopened.AppendRaw(nil, orderedkey.AppendInt64Ascending(nil, 1000))
+	if rerr != nil || !found || string(raw) != `{"grp":2,"id":1000,"val":2}` {
+		t.Fatalf("reopen key=1000: found=%v err=%v got=%s", found, rerr, raw)
+	}
+}
+
+func TestLeafDirLCITailAppendParity(t *testing.T) {
+	const count = 12_000
+	table, done := openManyLeafTable(t, count)
+	defer done()
+	snap, err := table.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := table.primaryRouter.Load()
+	gen := snap.state.root.Generation
+	storeID := snap.state.root.StoreID
+	snap.Close()
+
+	if router == nil || router.Len() < lciMinLeaves+4 {
+		t.Fatalf("expected >= %d leaves, got %d", lciMinLeaves+4, router.Len())
+	}
+	full := buildLeafDirLCI(router, gen)
+	if full == nil || !full.eligible {
+		t.Fatalf("expected eligible LCI1 directory")
+	}
+
+	// Verify tailFences binary search matches router.Route exactly when the
+	// directory carries an appended tail suffix of up to lciTailCap fences.
+	baseFences := len(full.fences)
+	splitAt := baseFences - 8
+	tailDir := &leafDirLCI{
+		router:     router,
+		generation: gen,
+		routerLen:  router.Len(),
+		eligible:   true,
+		uniformLen: full.uniformLen,
+		prefix:     full.prefix,
+		keyLen:     full.keyLen,
+		maxKeyLen:  full.maxKeyLen,
+		fences:     full.fences[:splitAt],
+		tailLen:    baseFences - splitAt,
+		rankView:   router.BuildRankView(),
+	}
+	if len(full.prefix) <= lciInlinePrefixCap {
+		copy(tailDir.prefixBuf[:len(full.prefix)], full.prefix)
+		tailDir.prefix = tailDir.prefixBuf[:len(full.prefix)]
+	}
+	for i := splitAt; i < baseFences; i++ {
+		tailDir.tailFences[i-splitAt] = full.fences[i]
+	}
+	for i := range count {
+		k := []byte(benchReadKey(i))
+		wantRoute, wantOK := router.Route(k)
+		if !wantOK {
+			continue
+		}
+		if tailDir.tailLen > 0 {
+			uk, uok := tailDir.encodeKey(k)
+			if !uok {
+				t.Fatalf("encodeKey failed for %q", k)
+			}
+			if uk >= tailDir.tailFences[0] {
+				gotRank, gok := tailDir.lookupRank(k)
+				if !gok {
+					t.Fatalf("lookupRank failed for %q", k)
+				}
+				hash := storeio.KeyHashBytes(storeID, k)
+				gotRoute, rok := tailDir.rankView.RouteAtRank(gotRank, hash)
+				if !rok || gotRoute.Bucket != wantRoute.Bucket {
+					t.Fatalf("tail key %q: got rank=%d bucket=%v want bucket=%v", k, gotRank, gotRoute.Bucket, wantRoute.Bucket)
+				}
+			}
+		}
+	}
+	// Verify advanceLeafDirLCITailLocked is a safe no-op when routerLen matches.
+	table.lciDir.Store(full)
+	table.advanceLeafDirLCITailLocked(router, gen+1)
+	if got := table.lciDir.Load(); got != full {
+		t.Fatal("expected advanceLeafDirLCITailLocked to keep unchanged directory")
+	}
+	// Verify warm routePrimaryWithLCI executes with 0 allocs/op.
+	k := []byte(benchReadKey(count / 2))
+	allocs := testing.AllocsPerRun(200, func() {
+		_, _ = table.routePrimaryWithLCI(storeID, router, gen, k)
+	})
+	if allocs != 0 {
+		t.Fatalf("routePrimaryWithLCI allocs = %.2f, want 0", allocs)
+	}
+}
+
+func TestFieldDeltaFoldsPendingParentsAfterInsert(t *testing.T) {
+	prev := pageio.DefaultWALSyncMethod()
+	if err := pageio.SetDefaultWALSyncMethod(pageio.WALSyncFsync); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pageio.SetDefaultWALSyncMethod(prev) })
+
+	path := filepath.Join(t.TempDir(), "fd_pending.db")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{
+		Durability:      DurabilitySync,
+		RecoveryJournal: true,
+		Indexes: []store.IndexDefinition{
+			{Name: "by_grp", Paths: []string{"/grp"}},
+		},
+	}
+	tbl, err := Create(f, opts)
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	defer tbl.Close()
+
+	// Insert enough sequential rows to populate leaves and trigger tail splits.
+	const total = 1024
+	for base := 0; base < total; base += 128 {
+		var entries [128]TypedInsertEntry
+		var pub [128]bool
+		var errs [128]error
+		before := tbl.Generation()
+		for j := range 128 {
+			id := int64(base + j + 1)
+			entries[j] = TypedInsertEntry{
+				Key:    orderedkey.AppendInt64Ascending(nil, id),
+				Doc:    fmt.Appendf(nil, `{"grp":%d,"id":%d,"val":%d}`, (id%10)+1, id, id),
+				Before: before,
+			}
+		}
+		tbl.SubmitTypedInsertBatch(entries[:], pub[:], errs[:])
+		for j := range 128 {
+			if !pub[j] || errs[j] != nil {
+				t.Fatalf("seed[%d]: pub=%v err=%v", base+j, pub[j], errs[j])
+			}
+		}
+	}
+
+	// Both single and batch field-delta UPDATE must succeed immediately without
+	// leaving primaryPendingParents blocking the fast path.
+	k1 := orderedkey.AppendInt64Ascending(nil, 1)
+	h, upd, uerr := tbl.UpdateJSONIntFieldDirect(k1, []byte(`"val":`), FieldDeltaAddInt64, 10)
+	if !h || !upd || uerr != nil {
+		t.Fatalf("single field delta: handled=%v updated=%v err=%v", h, upd, uerr)
+	}
+	k2 := orderedkey.AppendInt64Ascending(nil, 2)
+	ops := []FieldDeltaBatchOp{{Key: k2, FieldKey: []byte(`"val":`), Op: FieldDeltaAddInt64, Operand: 20}}
+	if berr := tbl.UpdateJSONIntFieldDirectBatch(ops); berr != nil {
+		t.Fatalf("batch field delta err: %v", berr)
+	}
+	if !ops[0].Handled || !ops[0].Updated || ops[0].Err != nil {
+		t.Fatalf("batch field delta op: %+v", ops[0])
+	}
+	if raw, found, rerr := tbl.AppendRaw(nil, k1); rerr != nil || !found || string(raw) != `{"grp":2,"id":1,"val":11}` {
+		t.Fatalf("id=1 after update: found=%v err=%v got=%s", found, rerr, raw)
+	}
+	if raw, found, rerr := tbl.AppendRaw(nil, k2); rerr != nil || !found || string(raw) != `{"grp":3,"id":2,"val":22}` {
+		t.Fatalf("id=2 after update: found=%v err=%v got=%s", found, rerr, raw)
+	}
+}

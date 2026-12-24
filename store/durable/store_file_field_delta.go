@@ -205,8 +205,16 @@ func (c *Table) updateJSONIntFieldDirectLocked(
 ) (handled bool, updated bool, err error) {
 	if c.closed || c.PersistenceError() != nil || c.onlineIndexBuild.Load() ||
 		!c.syncJournalLane() || c.journal == nil || c.journalReplaying || c.journalBypass ||
-		c.primaryUnifiedOverlay == nil || len(c.primaryPendingParents) != 0 {
+		c.primaryUnifiedOverlay == nil {
 		return false, false, nil
+	}
+	if len(c.primaryPendingParents) != 0 {
+		if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
+			return false, false, err
+		}
+		if len(c.primaryPendingParents) != 0 {
+			return false, false, nil
+		}
 	}
 	view, vok := c.writerLogicalView()
 	if !vok || view.state == nil {
@@ -836,8 +844,16 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 ) {
 	if c.closed || c.PersistenceError() != nil || c.onlineIndexBuild.Load() ||
 		!c.syncJournalLane() || c.journal == nil || c.journalReplaying || c.journalBypass ||
-		c.primaryUnifiedOverlay == nil || len(c.primaryPendingParents) != 0 {
+		c.primaryUnifiedOverlay == nil {
 		return
+	}
+	if len(c.primaryPendingParents) != 0 {
+		// Fold pending split/insert parents once on the INSERT->UPDATE
+		// transition so the entire UPDATE burst runs on the batched field-delta
+		// fast path instead of falling back row-by-row.
+		if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil || len(c.primaryPendingParents) != 0 {
+			return
+		}
 	}
 	view, vok := c.writerLogicalView()
 	if !vok || view.state == nil {
