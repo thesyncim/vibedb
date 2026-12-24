@@ -325,6 +325,11 @@ func (w *txTableAccess) Scan(ctx context.Context, span tableaccess.Span, push *t
 		}
 		return nil
 	}
+	if state.livePointCut {
+		if err := state.ensureMaterializedSnapshot(); err != nil {
+			return err
+		}
+	}
 	w.t.promoteSerializableRead(state)
 	hasBase := state.snapshot != nil && !state.truncated
 	columnar := hasBase && state.incarnation != nil && state.incarnation.isColumnar()
