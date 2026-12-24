@@ -2,8 +2,12 @@
 
 package pgwire
 
-import "net"
+import (
+	"net"
+
+	"github.com/thesyncim/vibedb/internal/netpoll"
+)
 
 func wrapAdaptivePollConn(conn net.Conn) net.Conn {
-	return conn
+	return netpoll.WrapAdaptivePollConn(conn)
 }

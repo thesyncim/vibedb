@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sys/cpu"
 
 	"github.com/thesyncim/vibedb/internal/bufpoison"
+	"github.com/thesyncim/vibedb/internal/netpoll"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
@@ -687,6 +688,13 @@ func (server *ReplicatedServer) serveReplicatedMuxConn(
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return err
 	}
+	wrapped := netpoll.WrapAdaptivePollConn(conn)
+	readerWrapped := wrapped == conn
+	conn = wrapped
+	if !readerWrapped && reader != nil && reader.Buffered() == 0 {
+		reader.Reset(conn)
+		readerWrapped = true
+	}
 
 	connCtx, cancelConn := context.WithCancel(ctx)
 	defer cancelConn()
@@ -758,6 +766,10 @@ func (server *ReplicatedServer) serveReplicatedMuxConn(
 			return slotErr
 		}
 
+		if !readerWrapped && reader != nil && reader.Buffered() == 0 {
+			reader.Reset(conn)
+			readerWrapped = true
+		}
 		decoded, body, fromScratch, charged, err := decodeReplicatedMuxRequestIntoReuse(
 			reader, &server.frames, mc.routes, slot.scratch[:0], true, &mc.header, &slot.req,
 		)

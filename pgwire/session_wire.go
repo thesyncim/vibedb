@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/netpoll"
 )
 
 // SOTAWireParam is the PostgreSQL v3 startup parameter name used to negotiate
@@ -83,6 +85,7 @@ func ServeSOTAWireConn(conn net.Conn, cfg SOTAWireConfig) error {
 	if conn == nil {
 		return ErrSOTAWireProtocol
 	}
+	conn = netpoll.WrapAdaptivePollConn(conn)
 	params, err := readSOTAStartupParams(conn, cfg.ReadTimeout)
 	if err != nil {
 		return err
@@ -141,6 +144,7 @@ func HandlePipelinedOrVBP(conn net.Conn, mode SOTAWireMode, cfg SOTAWireConfig) 
 	if conn == nil {
 		return ErrSOTAWireProtocol
 	}
+	conn = netpoll.WrapAdaptivePollConn(conn)
 	switch mode {
 	case SOTAWireModeVBP:
 		if cfg.VBPExec == nil {
