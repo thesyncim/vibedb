@@ -969,6 +969,9 @@ func (r *vrs1Rows) loadCachedOrWorkCol(vc *stmtVRS1Cache, idx *durable.TableVRS1
 				r.workCols = r.workCols[:slot+1]
 				r.workCols[slot] = *cb
 			}
+			if slot < 64 {
+				r.workBorrowedMask |= 1 << uint(slot)
+			}
 			r.workFromCache = true
 			return slot, nil
 		}

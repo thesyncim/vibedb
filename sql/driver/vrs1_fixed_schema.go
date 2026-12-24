@@ -1877,15 +1877,18 @@ type vrs1Rows struct {
 	groupDirectCnt []int64
 	groupDirectCur uint32
 
-	pointTxt       [][]byte
-	pointInt       []int64
-	pointNul       []bool
-	pointFlt       []float64
-	pointBol       []bool
-	pointFromCache bool
-	workFromCache  bool
-	cachedCols     []*vrs1ColBuf
-	cachedCells    [][]query.Cell
+	pointTxt            [][]byte
+	pointInt            []int64
+	pointNul            []bool
+	pointFlt            []float64
+	pointBol            []bool
+	pointFromCache      bool
+	workFromCache       bool
+	workBorrowedMask    uint64
+	colBorrowedMask     uint64
+	colOverflowBorrowed bool
+	cachedCols          []*vrs1ColBuf
+	cachedCells         [][]query.Cell
 
 	// Reusable flat scratch for exprjit execution.
 	jitHashKeys   []int64
@@ -1915,9 +1918,31 @@ func (r *vrs1Rows) reset(c *conn, s *stmt, idx *durable.TableVRS1Index, plan vrs
 	r.cachedCols = nil
 	r.cachedCells = nil
 	if r.workFromCache {
-		clear(r.workCols)
-		clear(r.cols)
+		if len(r.workCols) > 64 {
+			clear(r.workCols)
+		} else {
+			m := r.workBorrowedMask
+			for wi := range r.workCols {
+				if (m & (1 << uint(wi))) != 0 {
+					r.workCols[wi] = vrs1ColBuf{}
+				}
+			}
+		}
+		r.workBorrowedMask = 0
 		r.workFromCache = false
+	}
+	if r.colOverflowBorrowed {
+		clear(r.cols)
+		r.colOverflowBorrowed = false
+		r.colBorrowedMask = 0
+	} else if r.colBorrowedMask != 0 {
+		m := r.colBorrowedMask
+		for i := range r.cols {
+			if (m & (1 << uint(i))) != 0 {
+				r.cols[i] = vrs1ColBuf{}
+			}
+		}
+		r.colBorrowedMask = 0
 	}
 	if r.pointFromCache {
 		clear(r.pointTxt)
@@ -1936,9 +1961,31 @@ func (r *vrs1Rows) releaseToPool() {
 	r.cachedCols = nil
 	r.cachedCells = nil
 	if r.workFromCache {
-		clear(r.workCols)
-		clear(r.cols)
+		if len(r.workCols) > 64 {
+			clear(r.workCols)
+		} else {
+			m := r.workBorrowedMask
+			for wi := range r.workCols {
+				if (m & (1 << uint(wi))) != 0 {
+					r.workCols[wi] = vrs1ColBuf{}
+				}
+			}
+		}
+		r.workBorrowedMask = 0
 		r.workFromCache = false
+	}
+	if r.colOverflowBorrowed {
+		clear(r.cols)
+		r.colOverflowBorrowed = false
+		r.colBorrowedMask = 0
+	} else if r.colBorrowedMask != 0 {
+		m := r.colBorrowedMask
+		for i := range r.cols {
+			if (m & (1 << uint(i))) != 0 {
+				r.cols[i] = vrs1ColBuf{}
+			}
+		}
+		r.colBorrowedMask = 0
 	}
 	if r.pointFromCache {
 		clear(r.pointTxt)
@@ -2558,7 +2605,15 @@ func (r *vrs1Rows) prepareSelectedOutput(idx *durable.TableVRS1Index, plan vrs1Q
 		}
 		if reused >= 0 {
 			r.cols[i] = r.workCols[reused]
+			if i < 64 {
+				r.colBorrowedMask |= 1 << uint(i)
+			} else {
+				r.colOverflowBorrowed = true
+			}
 			continue
+		}
+		if i < 64 {
+			r.colBorrowedMask &^= 1 << uint(i)
 		}
 		// Late-materialize untouched int64 / text columns for small LIMIT K.
 		if useLate && (kind == durable.TypedColInt64 || kind == durable.TypedColTimestamp) {

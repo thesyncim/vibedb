@@ -93,6 +93,12 @@ type ShredFrame struct {
 	vars       []shredVarMeta
 	rawOffsOff uint32
 	rawDataOff uint32
+
+	// Inline backing arrays avoid separate heap allocations for small frames
+	// without inflating OpenShredFrame's zero-fill footprint.
+	inlineSegs [16]shredSegDesc
+	inlineTpls [2]shredTemplateMeta
+	inlineVars [8]shredVarMeta
 }
 
 // RowCount returns the number of rows in the frame.
@@ -592,15 +598,26 @@ func matchTemplate(bt *buildTemplate, litArena, row []byte, toks []rawTok) bool 
 // OpenShredFrame strictly validates a GSH1 frame (magic, version, header/body
 // Castagnoli CRC32C, template/segment/offset bounds) and returns a read-only view.
 func OpenShredFrame(data []byte) (*ShredFrame, error) {
-	if len(data) < shredHdrLen+shredCRCLen {
-		return nil, ErrShredCorrupt
+	f := new(ShredFrame)
+	if err := OpenShredFrameInto(f, data); err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+// OpenShredFrameInto strictly validates a GSH1 frame and populates dst in place,
+// reusing dst's inline or previously grown slice backing arrays for 0 B/op,
+// 0 allocs/op warm decode.
+func OpenShredFrameInto(f *ShredFrame, data []byte) error {
+	if f == nil || len(data) < shredHdrLen+shredCRCLen {
+		return ErrShredCorrupt
 	}
 	if string(data[:4]) != ShredMagic || data[4] != ShredVersion || data[7] != 0 {
-		return nil, ErrShredCorrupt
+		return ErrShredCorrupt
 	}
 	wantHdrCRC := binary.LittleEndian.Uint32(data[24:28])
 	if crc32.Checksum(data[:24], shredCRCTable) != wantHdrCRC {
-		return nil, ErrShredCorrupt
+		return ErrShredCorrupt
 	}
 	mode := data[5]
 	tidBits := data[6]
@@ -609,70 +626,101 @@ func OpenShredFrame(data []byte) (*ShredFrame, error) {
 	fbCount := binary.LittleEndian.Uint32(data[16:20])
 	bodyLen := binary.LittleEndian.Uint32(data[20:24])
 	if uint64(shredHdrLen)+uint64(bodyLen)+uint64(shredCRCLen) != uint64(len(data)) {
-		return nil, ErrShredCorrupt
+		return ErrShredCorrupt
 	}
 	body := data[shredHdrLen : shredHdrLen+int(bodyLen)]
 	wantBodyCRC := binary.LittleEndian.Uint32(data[shredHdrLen+int(bodyLen):])
 	if crc32.Checksum(body, shredCRCTable) != wantBodyCRC {
-		return nil, ErrShredCorrupt
+		return ErrShredCorrupt
 	}
-	f := &ShredFrame{raw: data, body: body, mode: mode, tidBits: tidBits, rowCount: rowCount, tplCount: tplCount, fbCount: fbCount}
+	f.raw = data
+	f.body = body
+	f.mode = mode
+	f.tidBits = tidBits
+	f.localBits = 0
+	f.rowCount = rowCount
+	f.tplCount = tplCount
+	f.fbCount = fbCount
+	f.tidOff = 0
+	f.localOff = 0
+	f.fbDataOff = 0
+	f.fbOffsOff = 0
+	f.litArena = nil
+	f.segs = f.segs[:0]
+	f.templates = f.templates[:0]
+	f.vars = f.vars[:0]
+	f.rawOffsOff = 0
+	f.rawDataOff = 0
 	if mode == shredModeRaw {
 		offsBytes := (uint64(rowCount) + 1) * 4
 		if offsBytes > uint64(len(body)) {
-			return nil, ErrShredCorrupt
+			return ErrShredCorrupt
 		}
 		f.rawOffsOff = 0
 		f.rawDataOff = uint32(offsBytes)
 		if prev := binary.LittleEndian.Uint32(body[0:4]); prev != 0 {
-			return nil, ErrShredCorrupt
+			return ErrShredCorrupt
 		}
 		last := binary.LittleEndian.Uint32(body[int(rowCount)*4:])
 		if uint64(f.rawDataOff)+uint64(last) != uint64(len(body)) {
-			return nil, ErrShredCorrupt
+			return ErrShredCorrupt
 		}
-		return f, nil
+		return nil
 	}
 	if mode != shredModeShred || tplCount > ShredMaxTemplates || tidBits > 13 || len(body) < 1 {
-		return nil, ErrShredCorrupt
+		return ErrShredCorrupt
 	}
 	p := 0
 	f.localBits = body[p]
 	p++
 	if f.localBits > 32 || p+4 > len(body) {
-		return nil, ErrShredCorrupt
+		return ErrShredCorrupt
 	}
 	litLen := binary.LittleEndian.Uint32(body[p:])
 	p += 4
 	if uint64(p)+uint64(litLen) > uint64(len(body)) {
-		return nil, ErrShredCorrupt
+		return ErrShredCorrupt
 	}
 	f.litArena = body[p : p+int(litLen)]
 	p += int(litLen)
 	if p+4 > len(body) {
-		return nil, ErrShredCorrupt
+		return ErrShredCorrupt
 	}
 	segTotal := binary.LittleEndian.Uint32(body[p:])
 	p += 4
 	if uint64(p)+uint64(segTotal)*12 > uint64(len(body)) {
-		return nil, ErrShredCorrupt
+		return ErrShredCorrupt
 	}
-	f.segs = make([]shredSegDesc, segTotal)
+	nSeg := int(segTotal)
+	if nSeg <= len(f.inlineSegs) {
+		f.segs = f.inlineSegs[:nSeg]
+	} else if cap(f.segs) >= nSeg {
+		f.segs = f.segs[:nSeg]
+	} else {
+		f.segs = make([]shredSegDesc, nSeg)
+	}
 	for i := range segTotal {
 		k := body[p]
 		vi := binary.LittleEndian.Uint16(body[p+2:])
 		lo := binary.LittleEndian.Uint32(body[p+4:])
 		ll := binary.LittleEndian.Uint32(body[p+8:])
 		if k > segVarRaw || (k == segLit && uint64(lo)+uint64(ll) > uint64(litLen)) {
-			return nil, ErrShredCorrupt
+			return ErrShredCorrupt
 		}
 		f.segs[i] = shredSegDesc{kind: k, varIdx: vi, litOff: lo, litLen: ll}
 		p += 12
 	}
 	if uint64(p)+uint64(tplCount)*16 > uint64(len(body)) {
-		return nil, ErrShredCorrupt
+		return ErrShredCorrupt
 	}
-	f.templates = make([]shredTemplateMeta, tplCount)
+	nTpl := int(tplCount)
+	if nTpl <= len(f.inlineTpls) {
+		f.templates = f.inlineTpls[:nTpl]
+	} else if cap(f.templates) >= nTpl {
+		f.templates = f.templates[:nTpl]
+	} else {
+		f.templates = make([]shredTemplateMeta, nTpl)
+	}
 	var varTotal uint32
 	for i := range tplCount {
 		tm := shredTemplateMeta{
@@ -683,19 +731,26 @@ func OpenShredFrame(data []byte) (*ShredFrame, error) {
 			varOff:   binary.LittleEndian.Uint32(body[p+12:]),
 		}
 		if uint64(tm.segOff)+uint64(tm.segCount) > uint64(segTotal) || tm.segCount > ShredMaxSegs {
-			return nil, ErrShredCorrupt
+			return ErrShredCorrupt
 		}
 		if tm.varOff != varTotal {
-			return nil, ErrShredCorrupt
+			return ErrShredCorrupt
 		}
 		varTotal += uint32(tm.varCount)
 		f.templates[i] = tm
 		p += 16
 	}
 	if uint64(p)+uint64(varTotal)*28 > uint64(len(body)) {
-		return nil, ErrShredCorrupt
+		return ErrShredCorrupt
 	}
-	f.vars = make([]shredVarMeta, varTotal)
+	nVar := int(varTotal)
+	if nVar <= len(f.inlineVars) {
+		f.vars = f.inlineVars[:nVar]
+	} else if cap(f.vars) >= nVar {
+		f.vars = f.vars[:nVar]
+	} else {
+		f.vars = make([]shredVarMeta, nVar)
+	}
 	for i := range varTotal {
 		vm := shredVarMeta{
 			kind:     body[p],
@@ -708,21 +763,21 @@ func OpenShredFrame(data []byte) (*ShredFrame, error) {
 			auxOff:   binary.LittleEndian.Uint32(body[p+24:]),
 		}
 		if vm.bitWidth > 64 || uint64(vm.dataOff)+uint64(vm.dataLen) > uint64(len(body)) {
-			return nil, ErrShredCorrupt
+			return ErrShredCorrupt
 		}
 		f.vars[i] = vm
 		p += 28
 	}
 	tidBytes := packedByteLen(uint64(rowCount), tidBits)
 	if uint64(p)+tidBytes > uint64(len(body)) {
-		return nil, ErrShredCorrupt
+		return ErrShredCorrupt
 	}
 	f.tidOff = uint32(p)
 	p += int(tidBytes)
 	if f.localBits > 0 {
 		locBytes := packedByteLen(uint64(rowCount), f.localBits)
 		if uint64(p)+locBytes > uint64(len(body)) {
-			return nil, ErrShredCorrupt
+			return ErrShredCorrupt
 		}
 		f.localOff = uint32(p)
 		p += int(locBytes)
@@ -730,17 +785,17 @@ func OpenShredFrame(data []byte) (*ShredFrame, error) {
 	if fbCount > 0 {
 		offsBytes := (uint64(fbCount) + 1) * 4
 		if uint64(p)+offsBytes > uint64(len(body)) {
-			return nil, ErrShredCorrupt
+			return ErrShredCorrupt
 		}
 		f.fbOffsOff = uint32(p)
 		fbLen := binary.LittleEndian.Uint32(body[p+int(fbCount)*4:])
 		p += int(offsBytes)
 		if uint64(p)+uint64(fbLen) > uint64(len(body)) {
-			return nil, ErrShredCorrupt
+			return ErrShredCorrupt
 		}
 		f.fbDataOff = uint32(p)
 	}
-	return f, nil
+	return nil
 }
 
 // DecodeAtInto decodes row in O(1) random access into dst[:0], achieving
