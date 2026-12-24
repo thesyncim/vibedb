@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/pgv3enc"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 func setupConcurrentVRS1DB(tb testing.TB, rows int) *Database {
@@ -559,4 +560,252 @@ func TestVRS1WireDirectDirty16ReadersConcurrentWrites(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func TestVRS1WireDirectWireFrameLivePatchAndVRT1Parity(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "wf_lp_vrt1.vdb"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	if _, err := sess.Exec(ctx, `CREATE TABLE docs (
+		id BIGINT PRIMARY KEY,
+		grp BIGINT,
+		val BIGINT,
+		score DOUBLE PRECISION,
+		flag BOOLEAN,
+		body TEXT
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 256; i++ {
+		if _, err := sess.Exec(ctx, fmt.Sprintf(`INSERT INTO docs (id, grp, val, score, flag, body) VALUES (%d, %d, %d, %g, %t, 'wire-doc-%d')`,
+			i, i%8, i*10, float64(i)+0.5, i%2 == 0, i)); err != nil {
+			t.Fatalf("seed %d: %v", i, err)
+		}
+	}
+	if err := sess.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := db.RefreshTableVRS1("docs")
+	if err != nil || idx == nil {
+		t.Fatalf("RefreshTableVRS1: idx=%v err=%v", idx, err)
+	}
+	defer idx.InvalidateLivePatch()
+
+	p, err := sess.Prepare(ctx, `SELECT id, grp, val, score, flag, body FROM docs WHERE id = $1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	colOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDFloat8, pgDirectOIDBool, pgDirectOIDText}
+	dst := make([]byte, 0, 512)
+	if cur, err := p.Query(ctx, []any{int64(5)}); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = cur.Close()
+	}
+
+	// 1. Clean WireFrameCache parity & zero-alloc (text + binary).
+	for _, fmts := range [][]int16{nil, {1}} {
+		want, wantRows := encodeRowViaQueryForParity(t, p, ctx, 5, colOIDs, fmts)
+		var rows int64
+		var handled bool
+		dst, rows, handled, err = p.WriteDirectPGv3Int64(ctx, dst[:0], colOIDs, fmts, [2]int64{5}, 1, nil)
+		if err != nil || !handled || rows != wantRows || !bytes.Equal(dst, want) {
+			t.Fatalf("clean wf fmts=%v mismatch: rows=%d/%d handled=%v err=%v", fmts, rows, wantRows, handled, err)
+		}
+	}
+	allocsClean := testing.AllocsPerRun(500, func() {
+		var handled bool
+		dst, _, handled, err = p.WriteDirectPGv3Int64(ctx, dst[:0], colOIDs, nil, [2]int64{5}, 1, nil)
+		if err != nil || !handled {
+			t.Fatalf("clean wf hot err=%v handled=%v", err, handled)
+		}
+	})
+	if allocsClean != 0 {
+		t.Fatalf("clean WireFrameCache warm allocs = %.2f, want 0", allocsClean)
+	}
+
+	// 2. Live-patched int64 parity & zero-alloc via WireFrameCache partial patch.
+	if !idx.ApplyLiveInt64Patch("val", 5, 987654321) {
+		t.Fatal("ApplyLiveInt64Patch failed")
+	}
+	vc := p.statement.vrs1Cache
+	vc.livePatchOwner = nil // force refresh to pick up newly registered patch
+	for _, fmts := range [][]int16{nil, {1}} {
+		var rows int64
+		var handled bool
+		dst, rows, handled, err = p.WriteDirectPGv3Int64(ctx, dst[:0], colOIDs, fmts, [2]int64{5}, 1, nil)
+		if err != nil || !handled || rows != 1 {
+			t.Fatalf("live-patched fmts=%v: rows=%d handled=%v err=%v", fmts, rows, handled, err)
+		}
+		if fmts == nil && !bytes.Contains(dst, []byte("987654321")) {
+			t.Fatalf("live-patched text frame missing 987654321: %q", dst)
+		}
+		if fmts != nil {
+			var binVal [8]byte
+			binary.BigEndian.PutUint64(binVal[:], 987654321)
+			if !bytes.Contains(dst, binVal[:]) {
+				t.Fatalf("live-patched binary frame missing 987654321")
+			}
+		}
+	}
+	allocsLP := testing.AllocsPerRun(500, func() {
+		var handled bool
+		dst, _, handled, err = p.WriteDirectPGv3Int64(ctx, dst[:0], colOIDs, nil, [2]int64{5}, 1, nil)
+		if err != nil || !handled {
+			t.Fatalf("live-patch wf hot err=%v handled=%v", err, handled)
+		}
+	})
+	if allocsLP != 0 {
+		t.Fatalf("live-patched WireFrameCache warm allocs = %.2f, want 0", allocsLP)
+	}
+
+	// 3. Direct VRT1 binary tuple decode parity & zero-alloc.
+	vrtVals := []durable.TypedValue{
+		{Kind: durable.TypedColInt64, Int64: 5},
+		{Kind: durable.TypedColInt64, Int64: 3},
+		{Kind: durable.TypedColInt64, Int64: -42},
+		{Kind: durable.TypedColFloat64, Float: 12.25},
+		{Kind: durable.TypedColBool, Bool: true},
+		{Kind: durable.TypedColText, Text: []byte("native-vrt1-row")},
+	}
+	rawVRT, err := durable.EncodeTypedTupleInto(nil, vc.schema, vrtVals)
+	if err != nil {
+		t.Fatalf("EncodeTypedTupleInto: %v", err)
+	}
+	var wantVRT []byte
+	wantVRT, start := pgv3enc.BeginDataRow(wantVRT, uint16(len(colOIDs)))
+	wantVRT = pgv3enc.AppendInt64Text(wantVRT, 5)
+	wantVRT = pgv3enc.AppendInt64Text(wantVRT, 3)
+	wantVRT = pgv3enc.AppendInt64Text(wantVRT, -42)
+	wantVRT = pgv3enc.AppendFloat64Text(wantVRT, 12.25)
+	wantVRT = pgv3enc.AppendBoolText(wantVRT, true)
+	wantVRT = pgv3enc.AppendBytes(wantVRT, []byte("native-vrt1-row"))
+	wantVRT = pgv3enc.FinishDataRow(wantVRT, start)
+
+	gotVRT, vrRows, vrOK, vrErr := vc.encodeVRT1RowDirectPGv3(dst[:0], rawVRT, colOIDs, nil)
+	if vrErr != nil || !vrOK || vrRows != 1 || !bytes.Equal(gotVRT, wantVRT) {
+		t.Fatalf("VRT1 decode mismatch: rows=%d ok=%v err=%v\n got=%x\nwant=%x", vrRows, vrOK, vrErr, gotVRT, wantVRT)
+	}
+	allocsVRT := testing.AllocsPerRun(500, func() {
+		var ok bool
+		dst, _, ok, err = vc.encodeVRT1RowDirectPGv3(dst[:0], rawVRT, colOIDs, nil)
+		if err != nil || !ok {
+			t.Fatalf("VRT1 decode hot ok=%v err=%v", ok, err)
+		}
+	})
+	if allocsVRT != 0 {
+		t.Fatalf("VRT1 binary decode warm allocs = %.2f, want 0", allocsVRT)
+	}
+
+	// 4. MarkRowMutated forces fallback to live MVCC-exact AppendRaw.
+	if _, err := sess.Exec(ctx, `UPDATE docs SET val = 777777 WHERE id = 5`); err != nil {
+		t.Fatal(err)
+	}
+	idx.MarkRowMutated(5)
+	wantAfterMut, wantAfterRows := encodeRowViaQueryForParity(t, p, ctx, 5, colOIDs, nil)
+	var afterRows int64
+	var afterHandled bool
+	dst, afterRows, afterHandled, err = p.WriteDirectPGv3Int64(ctx, dst[:0], colOIDs, nil, [2]int64{5}, 1, nil)
+	if err != nil || !afterHandled || afterRows != wantAfterRows || !bytes.Equal(dst, wantAfterMut) {
+		t.Fatalf("mutated fallback mismatch: rows=%d/%d handled=%v err=%v", afterRows, wantAfterRows, afterHandled, err)
+	}
+}
+
+func BenchmarkWireFrameCache(b *testing.B) {
+	ctx := context.Background()
+	db := setupConcurrentVRS1DB(b, 10000)
+	defer db.Close()
+
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer sess.Close()
+	p, err := sess.Prepare(ctx, `SELECT id, grp, val FROM items WHERE id = $1`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer p.Close()
+	if cur, err := p.Query(ctx, []any{int64(42)}); err != nil {
+		b.Fatal(err)
+	} else {
+		_ = cur.Close()
+	}
+	colOIDs := []int32{pgDirectOIDInt8, pgDirectOIDInt8, pgDirectOIDInt8}
+	dst := make([]byte, 0, 256)
+	dst, _, _, err = p.WriteDirectPGv3Int64(ctx, dst[:0], colOIDs, nil, [2]int64{42}, 1, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	vc := p.statement.vrs1Cache
+	idx := vc.wfOwner
+	wf := vc.wfEntry
+
+	b.Run("wire_frame_clean", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var ok bool
+			dst, ok = wf.encodeRow(dst[:0], 41, nil)
+			if !ok {
+				b.Fatal("encodeRow failed")
+			}
+		}
+	})
+	b.Run("cached_row_encode", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var ok bool
+			dst, ok = encodeVRS1CachedRowDirectPGv3(dst[:0], vc.projCols, 41, colOIDs, nil)
+			if !ok {
+				b.Fatal("encodeVRS1CachedRowDirectPGv3 failed")
+			}
+		}
+	})
+	if !idx.ApplyLiveInt64Patch("val", 42, 999999) {
+		b.Fatal("ApplyLiveInt64Patch failed")
+	}
+	defer idx.InvalidateLivePatch()
+	lp := idx.LivePatch()
+	b.Run("wire_frame_live_patch", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var ok bool
+			dst, ok = wf.encodeRow(dst[:0], 41, lp)
+			if !ok {
+				b.Fatal("encodeRow live patch failed")
+			}
+		}
+	})
+	rawVRT, err := durable.EncodeTypedTupleInto(nil, vc.schema, []durable.TypedValue{
+		{Kind: durable.TypedColInt64, Int64: 42},
+		{Kind: durable.TypedColInt64, Int64: 2},
+		{Kind: durable.TypedColInt64, Int64: 999999},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("vrt1_raw_decode", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var ok bool
+			dst, _, ok, err = vc.encodeVRT1RowDirectPGv3(dst[:0], rawVRT, colOIDs, nil)
+			if err != nil || !ok {
+				b.Fatalf("encodeVRT1RowDirectPGv3 failed: ok=%v err=%v", ok, err)
+			}
+		}
+	})
 }
