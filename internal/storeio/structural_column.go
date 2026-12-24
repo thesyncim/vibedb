@@ -410,6 +410,8 @@ func (c *StructuralColumn) rowLen(row int) (int, bool) {
 		var buf [64]byte
 		b, err := c.alp.DecodeALPDecimalStringInto(buf[:0], row)
 		return len(b), err == nil
+	case StructuralVRT1:
+		return c.vrt1RowLen(row)
 	default:
 		return 0, false
 	}

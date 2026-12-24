@@ -276,7 +276,7 @@ func compactProjectionValueLenPtr(v *compactStreamView, row int) (length, peak i
 		if !ok {
 			return 0, 0, false
 		}
-		if col.kind != StructuralALP {
+		if col.kind != StructuralALP && col.kind != StructuralVRT1 {
 			n, ok = compactProjectionSafeAdd2(n, 2)
 		}
 		return n, n, ok
