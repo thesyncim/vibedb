@@ -26,6 +26,10 @@ const (
 	// cache used to skip scanNormalizedSQL on repeated prepared statements.
 	rawSQLCacheSize = 64
 
+	// stmtStatsShards is the number of 128-byte cache-line-isolated stripes
+	// lazily allocated for multi-session hot entries.
+	stmtStatsShards = 16
+
 	fnvOffset64 = 14695981039346656037
 	fnvPrime64  = 1099511628211
 )
@@ -54,22 +58,91 @@ type stmtStatsKey struct {
 	queryID  int64
 }
 
-type stmtStatsEntry struct {
-	key   stmtStatsKey
-	query string
-
+// stmtStatsStripe holds one shard's execution counters padded to 128 bytes
+// (Apple Silicon / server cache-line size) to eliminate cross-core false sharing.
+type stmtStatsStripe struct {
 	calls      atomic.Uint64
 	totalNanos atomic.Uint64
 	minNanos   atomic.Uint64
 	maxNanos   atomic.Uint64
 	rows       atomic.Int64
-	_          [64]byte // prevent false sharing across hot entries
+	_          [88]byte // 5*8 + 88 = 128 bytes
+}
+
+func (s *stmtStatsStripe) record(nanos uint64, rows int64) {
+	s.calls.Add(1)
+	s.totalNanos.Add(nanos)
+	if rows > 0 {
+		s.rows.Add(rows)
+	}
+	for {
+		old := s.minNanos.Load()
+		if nanos >= old {
+			break
+		}
+		if s.minNanos.CompareAndSwap(old, nanos) {
+			break
+		}
+	}
+	for {
+		old := s.maxNanos.Load()
+		if nanos <= old {
+			break
+		}
+		if s.maxNanos.CompareAndSwap(old, nanos) {
+			break
+		}
+	}
+}
+
+type stmtStatsEntry struct {
+	key   stmtStatsKey
+	query string
+
+	// Inline counters serve single-session and cold 1-hit entries with zero
+	// extra allocation. Once shards is lazily installed, all subsequent updates
+	// go exclusively to shards[shardIdx&(stmtStatsShards-1)]; totals() and
+	// snapshot() aggregate inline plus every shard.
+	calls      atomic.Uint64
+	totalNanos atomic.Uint64
+	minNanos   atomic.Uint64
+	maxNanos   atomic.Uint64
+	rows       atomic.Int64
+	shards     atomic.Pointer[[stmtStatsShards]stmtStatsStripe]
+	_          [56]byte // prevent false sharing across hot entries
+}
+
+func (e *stmtStatsEntry) ensureShards() *[stmtStatsShards]stmtStatsStripe {
+	if sp := e.shards.Load(); sp != nil {
+		return sp
+	}
+	next := new([stmtStatsShards]stmtStatsStripe)
+	for i := range next {
+		next[i].minNanos.Store(math.MaxUint64)
+	}
+	if e.shards.CompareAndSwap(nil, next) {
+		return next
+	}
+	return e.shards.Load()
 }
 
 func (e *stmtStatsEntry) record(dur time.Duration, rows int64) {
+	e.recordShard(0, dur, rows)
+}
+
+func (e *stmtStatsEntry) recordShard(shardIdx uint64, dur time.Duration, rows int64) {
 	var nanos uint64
 	if dur > 0 {
 		nanos = uint64(dur.Nanoseconds())
+	}
+	if sp := e.shards.Load(); sp != nil {
+		sp[shardIdx&(stmtStatsShards-1)].record(nanos, rows)
+		return
+	}
+	if shardIdx != 0 {
+		sp := e.ensureShards()
+		sp[shardIdx&(stmtStatsShards-1)].record(nanos, rows)
+		return
 	}
 	e.calls.Add(1)
 	e.totalNanos.Add(nanos)
@@ -94,6 +167,36 @@ func (e *stmtStatsEntry) record(dur time.Duration, rows int64) {
 			break
 		}
 	}
+}
+
+func (e *stmtStatsEntry) totals() (calls, totalNanos, minNanos, maxNanos uint64, rows int64) {
+	calls = e.calls.Load()
+	totalNanos = e.totalNanos.Load()
+	minNanos = e.minNanos.Load()
+	maxNanos = e.maxNanos.Load()
+	rows = e.rows.Load()
+	if sp := e.shards.Load(); sp != nil {
+		for i := range sp {
+			st := &sp[i]
+			c := st.calls.Load()
+			if c == 0 {
+				continue
+			}
+			calls += c
+			totalNanos += st.totalNanos.Load()
+			rows += st.rows.Load()
+			if mn := st.minNanos.Load(); mn < minNanos {
+				minNanos = mn
+			}
+			if mx := st.maxNanos.Load(); mx > maxNanos {
+				maxNanos = mx
+			}
+		}
+	}
+	if calls == 0 || minNanos == math.MaxUint64 {
+		minNanos = 0
+	}
+	return calls, totalNanos, minNanos, maxNanos, rows
 }
 
 type stmtStatsTable struct {
@@ -136,6 +239,10 @@ func newStmtStatsRegistry(maxEntries int) *stmtStatsRegistry {
 }
 
 func (r *stmtStatsRegistry) recordForPrepared(stmt *prepared, database, user string, dur time.Duration, rows int64) {
+	r.recordForPreparedShard(stmt, database, user, 0, dur, rows)
+}
+
+func (r *stmtStatsRegistry) recordForPreparedShard(stmt *prepared, database, user string, shardIdx uint64, dur time.Duration, rows int64) {
 	if r == nil || r.maxEntries <= 0 || stmt == nil {
 		return
 	}
@@ -148,19 +255,23 @@ func (r *stmtStatsRegistry) recordForPrepared(stmt *prepared, database, user str
 		stmt.statEntry != nil &&
 		stmt.statEntry.key.database == database &&
 		stmt.statEntry.key.user == user {
-		stmt.statEntry.record(dur, rows)
+		stmt.statEntry.recordShard(shardIdx, dur, rows)
 		return
 	}
-	tbl, entry := r.recordAndGet(database, user, rawSQL, dur, rows)
+	tbl, entry := r.recordAndGetShard(database, user, rawSQL, shardIdx, dur, rows)
 	stmt.statTable = tbl
 	stmt.statEntry = entry
 }
 
 func (r *stmtStatsRegistry) record(database, user, rawSQL string, dur time.Duration, rows int64) {
-	_, _ = r.recordAndGet(database, user, rawSQL, dur, rows)
+	_, _ = r.recordAndGetShard(database, user, rawSQL, 0, dur, rows)
 }
 
 func (r *stmtStatsRegistry) recordAndGet(database, user, rawSQL string, dur time.Duration, rows int64) (*stmtStatsTable, *stmtStatsEntry) {
+	return r.recordAndGetShard(database, user, rawSQL, 0, dur, rows)
+}
+
+func (r *stmtStatsRegistry) recordAndGetShard(database, user, rawSQL string, shardIdx uint64, dur time.Duration, rows int64) (*stmtStatsTable, *stmtStatsEntry) {
 	if r == nil || r.maxEntries <= 0 || rawSQL == "" {
 		return nil, nil
 	}
@@ -192,7 +303,7 @@ func (r *stmtStatsRegistry) recordAndGet(database, user, rawSQL string, dur time
 	// regardless of SQL length.
 	if tbl := r.table.Load(); tbl != nil {
 		if entry, exists := tbl.entries[key]; exists {
-			entry.record(dur, rows)
+			entry.recordShard(shardIdx, dur, rows)
 			return tbl, entry
 		}
 	}
@@ -210,7 +321,7 @@ func (r *stmtStatsRegistry) recordAndGet(database, user, rawSQL string, dur time
 	if cur != nil {
 		curEntries = cur.entries
 		if entry, ok := curEntries[key]; ok {
-			entry.record(dur, rows)
+			entry.recordShard(shardIdx, dur, rows)
 			return cur, entry
 		}
 	}
@@ -222,8 +333,7 @@ func (r *stmtStatsRegistry) recordAndGet(database, user, rawSQL string, dur time
 		var victimTotal uint64 = math.MaxUint64
 		first := true
 		for k, e := range curEntries {
-			c := e.calls.Load()
-			tot := e.totalNanos.Load()
+			c, tot, _, _, _ := e.totals()
 			if first || c < victimCalls || (c == victimCalls && (tot < victimTotal || (tot == victimTotal && k.queryID < victimKey.queryID))) {
 				first = false
 				victimKey = k
@@ -250,7 +360,7 @@ func (r *stmtStatsRegistry) recordAndGet(database, user, rawSQL string, dur time
 		query: truncateUTF8Bytes(norm, maxStatementStatQueryBytes),
 	}
 	entry.minNanos.Store(math.MaxUint64)
-	entry.record(dur, rows)
+	entry.recordShard(shardIdx, dur, rows)
 	nextEntries[key] = entry
 	nextTable := &stmtStatsTable{entries: nextEntries}
 	r.table.Store(nextTable)
@@ -279,16 +389,10 @@ func (r *stmtStatsRegistry) snapshot() []stmtStatsSnapshot {
 	}
 	out := make([]stmtStatsSnapshot, 0, len(tbl.entries))
 	for _, e := range tbl.entries {
-		calls := e.calls.Load()
+		calls, totalNanos, minNanos, maxNanos, rows := e.totals()
 		if calls == 0 {
 			continue
 		}
-		totalNanos := e.totalNanos.Load()
-		minNanos := e.minNanos.Load()
-		if minNanos == math.MaxUint64 {
-			minNanos = 0
-		}
-		maxNanos := e.maxNanos.Load()
 		totalMs := float64(totalNanos) / 1e6
 		out = append(out, stmtStatsSnapshot{
 			queryID:       e.key.queryID,
@@ -300,7 +404,7 @@ func (r *stmtStatsRegistry) snapshot() []stmtStatsSnapshot {
 			minExecTime:   float64(minNanos) / 1e6,
 			maxExecTime:   float64(maxNanos) / 1e6,
 			meanExecTime:  totalMs / float64(calls),
-			rows:          e.rows.Load(),
+			rows:          rows,
 			query:         e.query,
 		})
 	}

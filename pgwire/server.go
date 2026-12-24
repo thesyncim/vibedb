@@ -934,11 +934,12 @@ func (s *Server) MetricsSnapshot() MetricsSnapshot {
 		if tbl := s.stmtStats.table.Load(); tbl != nil {
 			out.StatementsTracked = uint64(len(tbl.entries))
 			for _, e := range tbl.entries {
-				out.StatementCallsTotal += e.calls.Load()
-				if r := e.rows.Load(); r > 0 {
-					out.StatementRowsTotal += uint64(r)
+				calls, totalNanos, _, _, rows := e.totals()
+				out.StatementCallsTotal += calls
+				if rows > 0 {
+					out.StatementRowsTotal += uint64(rows)
 				}
-				out.StatementExecNanosTotal += e.totalNanos.Load()
+				out.StatementExecNanosTotal += totalNanos
 			}
 		}
 	}
