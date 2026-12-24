@@ -3,6 +3,7 @@ package query
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -51,7 +52,7 @@ const (
 )
 
 var (
-	hcsCastagnoliTable = crc32.MakeTable(crc32.Castagnoli)
+	hcsCastagnoliTable = crc32c.Table
 
 	// ErrHCSCorrupt reports any framing, CRC32C, truncation, trailing-byte,
 	// overflow, or invariant failure during HCS1 decoding.

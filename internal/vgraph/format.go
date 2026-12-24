@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 
@@ -386,7 +387,7 @@ func (f HyperFilter) Matches(h HyperTuple) bool {
 	return true
 }
 
-var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
+var crc32cTable = crc32c.Table
 
 // sectionChecksums computes both Castagnoli CRC32C and XXH64 over payload bytes.
 func sectionChecksums(b []byte) (uint32, uint64) {

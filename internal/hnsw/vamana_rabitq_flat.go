@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"slices"
@@ -1010,7 +1011,7 @@ func (v *VamanaRaBitQ) SearchRerankInto(query, exactVecs []float32, k, ef, reran
 	return dstIDs, dstDists, nil
 }
 
-var vvr1CRC32CTable = crc32.MakeTable(crc32.Castagnoli)
+var vvr1CRC32CTable = crc32c.Table
 
 func vvr1CRC32(hdrPrefix, payload []byte) uint32 {
 	c := crc32.Update(0, vvr1CRC32CTable, hdrPrefix)

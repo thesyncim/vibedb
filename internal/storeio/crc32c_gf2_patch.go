@@ -1,7 +1,7 @@
 package storeio
 
 import (
-	"hash/crc32"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"math/bits"
 )
 
@@ -14,7 +14,7 @@ const crc32cCastagnoliPoly uint32 = 0x82F63B78
 // Total static footprint is 4 KiB (fits in L1 data cache).
 var crc32cShiftMat [32][32]uint32
 
-var crc32cCastagnoliTable = crc32.MakeTable(crc32.Castagnoli)
+var crc32cCastagnoliTable = crc32c.Table
 
 func init() {
 	// Build base matrix for appending 1 zero byte (8 zero-bit shifts).

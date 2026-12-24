@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
 	"math/bits"
@@ -32,7 +33,7 @@ const (
 var (
 	vtrgmHeaderMagic = [8]byte{'V', 'T', 'R', 'G', 'M', '0', '0', '1'}
 	vtrgmFooterMagic = [8]byte{'V', 'T', 'R', 'G', 'M', 'E', 'N', 'D'}
-	crc32cTable      = crc32.MakeTable(crc32.Castagnoli)
+	crc32cTable      = crc32c.Table
 )
 
 type countingCRCWriter struct {

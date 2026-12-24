@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math/bits"
 	"slices"
@@ -32,7 +33,7 @@ var (
 	ErrUnsupported   = errors.New("distributed transaction record format is unsupported")
 	ErrTooLarge      = errors.New("distributed transaction record exceeds its bound")
 	ErrInvalidState  = errors.New("distributed transaction state transition is invalid")
-	castagnoli       = crc32.MakeTable(crc32.Castagnoli)
+	castagnoli       = crc32c.Table
 	coordinatorMagic = [4]byte{'V', 'T', 'C', '1'}
 	targetMagic      = [4]byte{'V', 'T', 'P', '1'}
 )

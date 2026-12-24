@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash"
 	"hash/crc32"
 	"io"
@@ -33,7 +34,7 @@ const (
 var (
 	vrngHeaderMagic = [8]byte{'V', 'R', 'N', 'G', '0', '0', '0', '1'}
 	vrngFooterMagic = [8]byte{'V', 'R', 'N', 'G', 'E', 'N', 'D', '1'}
-	vrngCRC32CTable = crc32.MakeTable(crc32.Castagnoli)
+	vrngCRC32CTable = crc32c.Table
 )
 
 // Persistence sentinel errors (fail-closed on any corruption or mismatch).

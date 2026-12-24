@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"encoding/binary"
+	"github.com/thesyncim/vibedb/internal/fastconv"
 	"math"
 	"math/bits"
 	"slices"
@@ -1020,13 +1021,13 @@ func appendCSB2Float8TextBounded(dst []byte, v float64) []byte {
 					q2 := q / 100
 					r := (q - q2*100) * 2
 					tp -= 2
-					tmp[tp], tmp[tp+1] = digitPairs[r], digitPairs[r+1]
+					tmp[tp], tmp[tp+1] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
 					q = q2
 				}
 				if q >= 10 {
 					r := q * 2
 					tp -= 2
-					tmp[tp], tmp[tp+1] = digitPairs[r], digitPairs[r+1]
+					tmp[tp], tmp[tp+1] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
 				} else {
 					tp--
 					tmp[tp] = byte('0' + q)
@@ -1064,7 +1065,7 @@ func appendCSB2DecimalFORTextBounded(dst []byte, mant int64, scale uint8) []byte
 		whole := u / 100
 		frac := (u - whole*100) * 2
 		if whole == 0 {
-			out[p], out[p+1], out[p+2], out[p+3] = '0', '.', digitPairs[frac], digitPairs[frac+1]
+			out[p], out[p+1], out[p+2], out[p+3] = '0', '.', fastconv.DigitPairs[frac], fastconv.DigitPairs[frac+1]
 			p += 4
 		} else {
 			var tmp [12]byte
@@ -1073,19 +1074,19 @@ func appendCSB2DecimalFORTextBounded(dst []byte, mant int64, scale uint8) []byte
 				q := whole / 100
 				r := (whole - q*100) * 2
 				tp -= 2
-				tmp[tp], tmp[tp+1] = digitPairs[r], digitPairs[r+1]
+				tmp[tp], tmp[tp+1] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
 				whole = q
 			}
 			if whole >= 10 {
 				r := whole * 2
 				tp -= 2
-				tmp[tp], tmp[tp+1] = digitPairs[r], digitPairs[r+1]
+				tmp[tp], tmp[tp+1] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
 			} else {
 				tp--
 				tmp[tp] = byte('0' + whole)
 			}
 			p += copy(out[p:], tmp[tp:])
-			out[p], out[p+1], out[p+2] = '.', digitPairs[frac], digitPairs[frac+1]
+			out[p], out[p+1], out[p+2] = '.', fastconv.DigitPairs[frac], fastconv.DigitPairs[frac+1]
 			p += 3
 		}
 		out[0], out[1], out[2], out[3] = 0, 0, 0, byte(p-4)
@@ -1121,13 +1122,13 @@ func appendCSB2Float8TextField(dst []byte, v float64) []byte {
 					q2 := q / 100
 					r := (q - q2*100) * 2
 					p -= 2
-					tmp[p], tmp[p+1] = digitPairs[r], digitPairs[r+1]
+					tmp[p], tmp[p+1] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
 					q = q2
 				}
 				if q >= 10 {
 					r := q * 2
 					p -= 2
-					tmp[p], tmp[p+1] = digitPairs[r], digitPairs[r+1]
+					tmp[p], tmp[p+1] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
 				} else {
 					p--
 					tmp[p] = byte('0' + q)
@@ -1163,7 +1164,7 @@ func appendCSB2DecimalFORText(dst []byte, mant int64, scale uint8) []byte {
 		whole := u / 100
 		frac := (u - whole*100) * 2
 		if whole == 0 {
-			dst = append(dst, '0', '.', digitPairs[frac], digitPairs[frac+1])
+			dst = append(dst, '0', '.', fastconv.DigitPairs[frac], fastconv.DigitPairs[frac+1])
 		} else {
 			var tmp [12]byte
 			p := len(tmp)
@@ -1171,19 +1172,19 @@ func appendCSB2DecimalFORText(dst []byte, mant int64, scale uint8) []byte {
 				q := whole / 100
 				r := (whole - q*100) * 2
 				p -= 2
-				tmp[p], tmp[p+1] = digitPairs[r], digitPairs[r+1]
+				tmp[p], tmp[p+1] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
 				whole = q
 			}
 			if whole >= 10 {
 				r := whole * 2
 				p -= 2
-				tmp[p], tmp[p+1] = digitPairs[r], digitPairs[r+1]
+				tmp[p], tmp[p+1] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
 			} else {
 				p--
 				tmp[p] = byte('0' + whole)
 			}
 			dst = append(dst, tmp[p:]...)
-			dst = append(dst, '.', digitPairs[frac], digitPairs[frac+1])
+			dst = append(dst, '.', fastconv.DigitPairs[frac], fastconv.DigitPairs[frac+1])
 		}
 		dst[at+3] = byte(len(dst) - at - 4)
 		return dst
@@ -1198,13 +1199,13 @@ func appendCSB2DecimalFORText(dst []byte, mant int64, scale uint8) []byte {
 			q := u / 100
 			r := (u - q*100) * 2
 			pos -= 2
-			buf[pos], buf[pos+1] = digitPairs[r], digitPairs[r+1]
+			buf[pos], buf[pos+1] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
 			u = q
 		}
 		if u >= 10 {
 			r := u * 2
 			pos -= 2
-			buf[pos], buf[pos+1] = digitPairs[r], digitPairs[r+1]
+			buf[pos], buf[pos+1] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
 		} else {
 			pos--
 			buf[pos] = byte('0' + u)
@@ -1494,18 +1495,18 @@ func appendCSB2TimestampTextBounded(dst []byte, st *csb2ColState, unixMicros int
 			mi := ((secOfDay % 3600) / 60) * 2
 			se := (secOfDay % 60) * 2
 			st.tsSecBuf = [19]byte{
-				digitPairs[hi], digitPairs[hi+1],
-				digitPairs[lo], digitPairs[lo+1],
+				fastconv.DigitPairs[hi], fastconv.DigitPairs[hi+1],
+				fastconv.DigitPairs[lo], fastconv.DigitPairs[lo+1],
 				'-',
-				digitPairs[mm], digitPairs[mm+1],
+				fastconv.DigitPairs[mm], fastconv.DigitPairs[mm+1],
 				'-',
-				digitPairs[dd], digitPairs[dd+1],
+				fastconv.DigitPairs[dd], fastconv.DigitPairs[dd+1],
 				' ',
-				digitPairs[hh], digitPairs[hh+1],
+				fastconv.DigitPairs[hh], fastconv.DigitPairs[hh+1],
 				':',
-				digitPairs[mi], digitPairs[mi+1],
+				fastconv.DigitPairs[mi], fastconv.DigitPairs[mi+1],
 				':',
-				digitPairs[se], digitPairs[se+1],
+				fastconv.DigitPairs[se], fastconv.DigitPairs[se+1],
 			}
 			st.tsLastS = sec
 			copy(dst[at+4:at+23], st.tsSecBuf[:])
@@ -1516,9 +1517,9 @@ func appendCSB2TimestampTextBounded(dst []byte, st *csb2ColState, unixMicros int
 			mi := ((secOfDay % 3600) / 60) * 2
 			se := (secOfDay % 60) * 2
 			dst = append(dst,
-				digitPairs[h], digitPairs[h+1], ':',
-				digitPairs[mi], digitPairs[mi+1], ':',
-				digitPairs[se], digitPairs[se+1],
+				fastconv.DigitPairs[h], fastconv.DigitPairs[h+1], ':',
+				fastconv.DigitPairs[mi], fastconv.DigitPairs[mi+1], ':',
+				fastconv.DigitPairs[se], fastconv.DigitPairs[se+1],
 			)
 		}
 	}
@@ -1531,7 +1532,7 @@ func appendCSB2TimestampTextBounded(dst []byte, st *csb2ColState, unixMicros int
 			dst = dst[:pos+4]
 			dst[pos] = '.'
 			dst[pos+1] = byte('0' + d0)
-			dst[pos+2], dst[pos+3] = digitPairs[d12], digitPairs[d12+1]
+			dst[pos+2], dst[pos+3] = fastconv.DigitPairs[d12], fastconv.DigitPairs[d12+1]
 			end := pos + 4
 			if dst[end-1] == '0' {
 				end--
@@ -1546,9 +1547,9 @@ func appendCSB2TimestampTextBounded(dst []byte, st *csb2ColState, unixMicros int
 			d45 := (micros % 100) * 2
 			dst = dst[:pos+7]
 			dst[pos] = '.'
-			dst[pos+1], dst[pos+2] = digitPairs[d01], digitPairs[d01+1]
-			dst[pos+3], dst[pos+4] = digitPairs[d23], digitPairs[d23+1]
-			dst[pos+5], dst[pos+6] = digitPairs[d45], digitPairs[d45+1]
+			dst[pos+1], dst[pos+2] = fastconv.DigitPairs[d01], fastconv.DigitPairs[d01+1]
+			dst[pos+3], dst[pos+4] = fastconv.DigitPairs[d23], fastconv.DigitPairs[d23+1]
+			dst[pos+5], dst[pos+6] = fastconv.DigitPairs[d45], fastconv.DigitPairs[d45+1]
 			end := pos + 7
 			for end > pos+1 && dst[end-1] == '0' {
 				end--

@@ -3,6 +3,7 @@ package codec
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -92,7 +93,7 @@ var (
 	// ErrXCR1Input indicates invalid encoder input dimensions or column specs.
 	ErrXCR1Input = errors.New("codec: invalid XCR1 input")
 
-	xcrCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	xcrCRCTable = crc32c.Table
 )
 
 // XCR1Column describes one column in an XCR1 batch.

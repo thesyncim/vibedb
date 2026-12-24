@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
 	"os"
@@ -1461,7 +1462,7 @@ func (c *Cluster) CrashWithTornWALAndRestartNode(
 	}, nil
 }
 
-var seglogMetaCRCTable = crc32.MakeTable(crc32.Castagnoli)
+var seglogMetaCRCTable = crc32c.Table
 
 // locateActiveRaftWALSegment reads the dual-slot seglog META file inside a
 // stopped NodeStore's log directory to find the exact active segment-*.dat

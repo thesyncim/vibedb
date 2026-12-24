@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math/bits"
 	"sync"
@@ -55,7 +56,7 @@ const (
 
 var (
 	indexTermLeafMagic              = [4]byte{'V', 'J', 'T', 'L'}
-	indexTermLeafCRC                = crc32.MakeTable(crc32.Castagnoli)
+	indexTermLeafCRC                = crc32c.Table
 	indexTermLeafNativeLittleEndian = func() bool {
 		var b [2]byte
 		binary.NativeEndian.PutUint16(b[:], 1)

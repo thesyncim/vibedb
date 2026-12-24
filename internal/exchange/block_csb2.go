@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"slices"
@@ -40,7 +41,7 @@ const (
 )
 
 var (
-	xcb2CRCTable = crc32.MakeTable(crc32.Castagnoli)
+	xcb2CRCTable = crc32c.Table
 
 	csb2EncPool = sync.Pool{New: func() any { return new(csb2EncState) }}
 	csb2DecPool = sync.Pool{New: func() any { return new(csb2DecState) }}

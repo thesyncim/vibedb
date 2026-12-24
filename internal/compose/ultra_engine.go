@@ -19,6 +19,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 
@@ -42,7 +43,7 @@ const (
 )
 
 var (
-	ultraCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	ultraCRCTable = crc32c.Table
 
 	// ErrInvalidConfig reports invalid UltraEngine dimensions or bounds.
 	ErrInvalidConfig = errors.New("compose: invalid ultra engine config")

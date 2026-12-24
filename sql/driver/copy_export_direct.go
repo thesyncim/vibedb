@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/fastconv"
 	"math"
 	"math/bits"
 	"slices"
@@ -150,56 +151,8 @@ func releaseCopyExportScratch(sc *copyExportScratch) {
 	}
 }
 
-// itoa100 is an L1-resident two-digit lookup table for fast integer formatting.
-const itoa100 = "00010203040506070809" +
-	"10111213141516171819" +
-	"20212223242526272829" +
-	"30313233343536373839" +
-	"40414243444546474849" +
-	"50515253545556575859" +
-	"60616263646566676869" +
-	"70717273747576777879" +
-	"80818283848586878889" +
-	"90919293949596979899"
-
 func appendInt64Fast(dst []byte, v int64) []byte {
-	var u uint64
-	neg := v < 0
-	if neg {
-		u = uint64(-v)
-	} else {
-		u = uint64(v)
-	}
-	if u < 10 {
-		if neg {
-			return append(dst, '-', byte('0'+u))
-		}
-		return append(dst, byte('0'+u))
-	}
-	var buf [20]byte
-	i := len(buf)
-	for u >= 100 {
-		q := u / 100
-		r := (u - q*100) * 2
-		u = q
-		i -= 2
-		buf[i] = itoa100[r]
-		buf[i+1] = itoa100[r+1]
-	}
-	if u >= 10 {
-		r := u * 2
-		i -= 2
-		buf[i] = itoa100[r]
-		buf[i+1] = itoa100[r+1]
-	} else {
-		i--
-		buf[i] = byte('0' + u)
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return append(dst, buf[i:]...)
+	return fastconv.AppendInt64(dst, v)
 }
 
 func resolveCopyExportColKind(f *schemaFieldMeta) (copyExportColKind, bool) {
@@ -926,63 +879,14 @@ var pow10Fast = [23]float64{
 	1e20, 1e21, 1e22,
 }
 
-// parseFloat64Fast parses common decimal JSON numbers (<=15 significant digits,
-// no exponent, |fracDigits| <= 22) using Clinger's exact IEEE-754 theorem.
-// Returns ok=false for everything else so callers fall back to strconv.ParseFloat.
+// parseFloat64Fast delegates Clinger's exact IEEE-754 decimal fast path to
+// fastconv.ParseFloat64Fast. Preserves sql/driver's no-exponent contract
+// so callers fall back to strconv.ParseFloat for scientific notation and edge forms.
 func parseFloat64Fast(raw []byte) (float64, bool) {
-	n := len(raw)
-	if n == 0 || n > 24 {
+	if len(raw) == 0 || len(raw) > 24 || raw[0] == '+' || bytes.IndexByte(raw, 'e') >= 0 || bytes.IndexByte(raw, 'E') >= 0 {
 		return 0, false
 	}
-	i := 0
-	neg := false
-	if raw[0] == '-' {
-		neg = true
-		i = 1
-		if i >= n {
-			return 0, false
-		}
-	}
-	var mant uint64
-	totalDigits := 0
-	sigDigits := 0
-	frac := 0
-	seenDot := false
-	for ; i < n; i++ {
-		c := raw[i]
-		if c >= '0' && c <= '9' {
-			totalDigits++
-			if seenDot {
-				frac++
-			}
-			if sigDigits == 0 && c == '0' {
-				continue
-			}
-			if sigDigits < 15 {
-				mant = mant*10 + uint64(c-'0')
-				sigDigits++
-			} else {
-				return 0, false
-			}
-			continue
-		}
-		if c == '.' && !seenDot {
-			seenDot = true
-			continue
-		}
-		return 0, false
-	}
-	if totalDigits == 0 || frac >= len(pow10Fast) {
-		return 0, false
-	}
-	f := float64(mant)
-	if frac > 0 {
-		f /= pow10Fast[frac]
-	}
-	if neg {
-		f = -f
-	}
-	return f, true
+	return fastconv.ParseFloat64Fast(raw)
 }
 
 func (e *copyDirectEmitter) appendBinaryJSONFieldCached(dst, tmp, unescape, raw []byte, kind copyExportColKind) ([]byte, []byte, []byte, error) {

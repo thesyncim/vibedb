@@ -2,12 +2,12 @@ package storeio
 
 import (
 	"encoding/binary"
-	"hash/crc32"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 // Shared CRC32C table, hashes, and LSB-first bit packing helpers used by
 // both recursive CSC1 frames and VPC2 column frames.
-var cascadeCRCTable = crc32.MakeTable(crc32.Castagnoli)
+var cascadeCRCTable = crc32c.Table
 
 func cascadeBitMask(w uint8) uint64 {
 	if w == 64 {

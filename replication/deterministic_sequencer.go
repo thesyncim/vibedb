@@ -5,6 +5,7 @@ package replication
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math/bits"
 	"sync"
@@ -27,7 +28,7 @@ const (
 	detSlotTomb  uint8 = 2
 )
 
-var detCRC32Table = crc32.MakeTable(crc32.Castagnoli)
+var detCRC32Table = crc32c.Table
 
 // Fail-closed validation errors returned by VDSQ decoding and execution.
 var (

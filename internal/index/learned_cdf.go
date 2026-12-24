@@ -5,6 +5,7 @@ package index
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -39,7 +40,7 @@ var (
 	// ErrDuplicate reports an attempt to insert a fence key already in delta.
 	ErrDuplicate = errors.New("index: lci1 duplicate delta fence key")
 
-	lciCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	lciCRCTable = crc32c.Table
 )
 
 // Int64ToOrderKey maps signed int64 to uint64 preserving exact numeric order.

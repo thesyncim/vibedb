@@ -3,6 +3,7 @@ package storeio
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 )
@@ -30,7 +31,7 @@ const (
 )
 
 var (
-	bwv1CRC32CTable = crc32.MakeTable(crc32.Castagnoli)
+	bwv1CRC32CTable = crc32c.Table
 
 	ErrBWV1Corrupt = errors.New("storeio: corrupt BWV1 column")
 	ErrBWV1Op      = errors.New("storeio: invalid BWV1 predicate op")

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 
@@ -28,8 +29,8 @@ const (
 
 var durableRequestPlanMagic = [4]byte{'V', 'R', 'P', 'L'}
 var durableRequestLogicalRecipeMagic = [8]byte{'V', 'D', 'B', 'D', 'R', 'Q', 0, 0}
-var durableRequestPlanCRC = crc32.MakeTable(crc32.Castagnoli)
-var durableRequestLogicalRecipeCRC = crc32.MakeTable(crc32.Castagnoli)
+var durableRequestPlanCRC = crc32c.Table
+var durableRequestLogicalRecipeCRC = crc32c.Table
 
 type durableRequestPlanMeasurement struct {
 	RecipeBytes      uint64

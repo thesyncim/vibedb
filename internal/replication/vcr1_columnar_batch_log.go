@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -84,7 +85,7 @@ const (
 )
 
 var (
-	vcrCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	vcrCRCTable = crc32c.Table
 
 	// ErrVCR1Corrupt reports a malformed, truncated, CRC-mismatched, or
 	// offset-invalid VCR1 frame.

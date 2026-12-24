@@ -3,6 +3,7 @@ package storeio
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -34,7 +35,7 @@ var (
 	// ErrRANSInputLimit indicates an input exceeding the uint32 frame or caller limit.
 	ErrRANSInputLimit = errors.New("storeio: VRA1 rANS length exceeds limit")
 	// ransCRCTable is the immutable Castagnoli CRC32C table shared by all callers.
-	ransCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	ransCRCTable = crc32c.Table
 )
 
 // RANSMode identifies the VRA1 payload encoding mode.

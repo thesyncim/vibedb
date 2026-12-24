@@ -3,6 +3,7 @@ package codec
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -30,7 +31,7 @@ const (
 )
 
 var (
-	condCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	condCRCTable = crc32c.Table
 
 	// ErrCondCorrupt reports a corrupt or invalid conditional model or column frame.
 	ErrCondCorrupt = errors.New("codec: corrupt conditional code domain frame")

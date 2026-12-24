@@ -3,10 +3,11 @@ package indexio
 
 import (
 	"bufio"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 )
 
-var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+var castagnoli = crc32c.Table
 
 // Reader checksums only consumed bytes. The caller reads the footer from
 // the underlying buffered stream after Sum32. Batch byte-at-a-time varint

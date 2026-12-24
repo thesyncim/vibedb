@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math/bits"
 	"strconv"
@@ -36,7 +37,7 @@ const (
 )
 
 var (
-	shredCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	shredCRCTable = crc32c.Table
 	// ErrShredCorrupt reports any magic, version, CRC32C, or bounds failure.
 	ErrShredCorrupt = errors.New("codec: corrupt GSH1 shred frame")
 	// ErrShredRange reports an out-of-range row index on DecodeAtInto.

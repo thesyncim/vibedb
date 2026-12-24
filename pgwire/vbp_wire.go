@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
 	"math/bits"
@@ -97,7 +98,7 @@ const (
 
 var (
 	vbpMagic    = [4]byte{'V', 'B', 'P', 'W'}
-	vbpCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	vbpCRCTable = crc32c.Table
 
 	// ErrVBPCorrupt reports malformed framing, bad CRC32C, invalid encoding
 	// tag, bad ring slot ID, non-zero bitmap tail bits, or trailing garbage.

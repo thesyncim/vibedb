@@ -3,6 +3,7 @@ package query
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -45,7 +46,7 @@ var (
 	// leaf count exceeding vac1MaxLeaves.
 	ErrVAC1Bounds = errors.New("query: VAC1 leaf index or range out of bounds")
 
-	vac1CRCTable = crc32.MakeTable(crc32.Castagnoli)
+	vac1CRCTable = crc32c.Table
 )
 
 // CubeU128 holds a signed 128-bit two's-complement sum (Lo low, Hi high word).

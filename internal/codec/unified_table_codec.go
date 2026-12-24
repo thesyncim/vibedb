@@ -3,6 +3,7 @@ package codec
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 )
@@ -61,7 +62,7 @@ var (
 	// ErrUnifiedTableInput indicates invalid encoder dimensions or column specs.
 	ErrUnifiedTableInput = errors.New("codec: invalid UCT1 unified table input")
 
-	uctCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	uctCRCTable = crc32c.Table
 )
 
 // UnifiedColumn describes one dense or nullable column passed to EncodeUnifiedTableInto.

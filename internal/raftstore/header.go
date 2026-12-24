@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"slices"
 	"strings"
@@ -25,7 +26,7 @@ const (
 var (
 	staticMagic  = [8]byte{'V', 'D', 'B', 'R', 'W', 'A', 'L', 0}
 	currentMagic = [8]byte{'V', 'D', 'B', 'R', 'C', 'U', 'R', 0}
-	crcTable     = crc32.MakeTable(crc32.Castagnoli)
+	crcTable     = crc32c.Table
 )
 
 type headerState struct {

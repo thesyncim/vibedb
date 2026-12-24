@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
 	"io/fs"
@@ -24,7 +25,7 @@ const (
 )
 
 var sourceJournalMagic = [8]byte{'V', 'B', 'S', 'J', 'R', 'N', 0, 0}
-var sourceJournalCRC = crc32.MakeTable(crc32.Castagnoli)
+var sourceJournalCRC = crc32c.Table
 
 // SourceFileJournal retains one atomically replaceable, checksummed record per
 // snapshot export operation. Records are never evicted automatically: losing a

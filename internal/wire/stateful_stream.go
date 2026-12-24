@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 
@@ -35,7 +36,7 @@ const (
 )
 
 var (
-	vwsCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	vwsCRCTable = crc32c.Table
 
 	// ErrStreamCorrupt reports any magic, version, CRC32C, bounds, or codec failure.
 	ErrStreamCorrupt = errors.New("wire: corrupt VWS1 stream frame")

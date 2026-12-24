@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash"
 	"hash/crc32"
 	"io"
@@ -37,7 +38,7 @@ const (
 var (
 	fileHeaderMagic = [8]byte{'V', 'H', 'N', 'S', 'W', '0', '0', '1'}
 	fileFooterMagic = [8]byte{'V', 'H', 'N', 'S', 'W', 'E', 'N', 'D'}
-	crc32cTable     = crc32.MakeTable(crc32.Castagnoli)
+	crc32cTable     = crc32c.Table
 )
 
 // SaveToFile atomically persists the index to path in the compact .vhnsw binary

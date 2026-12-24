@@ -3,6 +3,7 @@ package storeio
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -24,7 +25,7 @@ const (
 )
 
 var (
-	vcswCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	vcswCRCTable = crc32c.Table
 
 	// ErrVCSWCorrupt reports a truncated, malformed, overflowed, or CRC-failed VCSW chunk.
 	ErrVCSWCorrupt = errors.New("storeio: corrupt VCSW column chunk")

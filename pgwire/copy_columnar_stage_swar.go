@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"encoding/binary"
+	"github.com/thesyncim/vibedb/internal/fastconv"
 	"math"
 	"math/bits"
 	"strconv"
@@ -33,8 +34,7 @@ var float64Pow10 = [23]float64{
 // all other lanes. The expression is carry-free, so a match in byte i never
 // produces a false positive in byte i+1.
 func swarMatchByte(w uint64, b byte) uint64 {
-	x := w ^ (uint64(b) * swarMask01)
-	return ^(((x & swarMask7F) + swarMask7F) | x | swarMask7F)
+	return fastconv.SWARMatchByte(w, b)
 }
 
 // swarFindTextNewline returns the index of the first '\n' in buf, or -1 if none.
@@ -275,106 +275,12 @@ func parseInt64Fast(raw []byte) (int64, bool) {
 	return v, true
 }
 
-// parseFloat64Fast decodes decimal ASCII float64 values with exact IEEE-754
-// rounding via Clinger's fast path (<=15 significant digits and |exp10|<=22).
-// Any input outside that exact domain (long mantissas, large exponents,
-// subnormals, hex floats, NaN/Inf, or malformed syntax) falls back to
-// strconv.ParseFloat with zero allocations.
+// parseFloat64Fast delegates Clinger's exact IEEE-754 decimal fast path to
+// fastconv.ParseFloat64Fast and falls back to strconv.ParseFloat with zero
+// allocations via byteview.String.
 func parseFloat64Fast(raw []byte) (float64, bool) {
-	n := len(raw)
-	if n == 0 {
-		return 0, false
-	}
-	if n <= 64 {
-		i := 0
-		neg := false
-		if raw[0] == '-' {
-			neg = true
-			i = 1
-		} else if raw[0] == '+' {
-			i = 1
-		}
-		if i < n {
-			var mant uint64
-			sigDigits := 0
-			totalDigits := 0
-			fracDigits := 0
-			sawDot := false
-			okFast := true
-			for i < n {
-				c := raw[i]
-				if c >= '0' && c <= '9' {
-					totalDigits++
-					if sigDigits > 0 || c != '0' {
-						sigDigits++
-						if sigDigits > 15 {
-							okFast = false
-							break
-						}
-						mant = mant*10 + uint64(c-'0')
-					}
-					if sawDot {
-						fracDigits++
-					}
-					i++
-					continue
-				}
-				if c == '.' && !sawDot {
-					sawDot = true
-					i++
-					continue
-				}
-				break
-			}
-			exp := 0
-			if okFast && totalDigits > 0 && i < n && (raw[i] == 'e' || raw[i] == 'E') {
-				i++
-				expNeg := false
-				if i < n && (raw[i] == '-' || raw[i] == '+') {
-					expNeg = raw[i] == '-'
-					i++
-				}
-				expDigits := 0
-				for i < n {
-					d := raw[i] - '0'
-					if d > 9 {
-						okFast = false
-						break
-					}
-					expDigits++
-					if exp <= 1000 {
-						exp = exp*10 + int(d)
-					}
-					i++
-				}
-				if expDigits == 0 || exp > 1000 {
-					okFast = false
-				} else if expNeg {
-					exp = -exp
-				}
-			}
-			if okFast && totalDigits > 0 && i == n {
-				if mant == 0 {
-					if neg {
-						return math.Copysign(0, -1), true
-					}
-					return 0, true
-				}
-				exp10 := exp - fracDigits
-				if exp10 >= -22 && exp10 <= 22 {
-					v := float64(mant)
-					if exp10 > 0 {
-						v *= float64Pow10[exp10]
-					} else if exp10 < 0 {
-						v /= float64Pow10[-exp10]
-					}
-					if neg {
-						v = -v
-					}
-					return v, true
-				}
-			}
-		}
+	if v, ok := fastconv.ParseFloat64Fast(raw); ok {
+		return v, true
 	}
 	v, err := strconv.ParseFloat(byteview.String(raw), 64)
 	if err != nil {
@@ -401,16 +307,16 @@ func appendPGDateDaysDirect(dst, raw []byte) ([]byte, error) {
 	yh := y / 100
 	yl := y - yh*100
 	var buf [10]byte
-	buf[0] = digitPairs[yh*2]
-	buf[1] = digitPairs[yh*2+1]
-	buf[2] = digitPairs[yl*2]
-	buf[3] = digitPairs[yl*2+1]
+	buf[0] = fastconv.DigitPairs[yh*2]
+	buf[1] = fastconv.DigitPairs[yh*2+1]
+	buf[2] = fastconv.DigitPairs[yl*2]
+	buf[3] = fastconv.DigitPairs[yl*2+1]
 	buf[4] = '-'
-	buf[5] = digitPairs[m*2]
-	buf[6] = digitPairs[m*2+1]
+	buf[5] = fastconv.DigitPairs[m*2]
+	buf[6] = fastconv.DigitPairs[m*2+1]
 	buf[7] = '-'
-	buf[8] = digitPairs[d*2]
-	buf[9] = digitPairs[d*2+1]
+	buf[8] = fastconv.DigitPairs[d*2]
+	buf[9] = fastconv.DigitPairs[d*2+1]
 	return append(dst, buf[:]...), nil
 }
 
@@ -418,7 +324,7 @@ func appendPGDateDaysDirect(dst, raw []byte) ([]byte, error) {
 // microseconds since 2000-01-01 00:00:00[Z] directly into canonical UTC text
 // ("YYYY-MM-DD HH:MM:SS[.ffffff]" or "YYYY-MM-DDTHH:MM:SS[.ffffff]Z" with
 // trailing fractional zeros stripped) using Hinnant civil-date arithmetic and
-// digitPairs lookup. Matches bindBinaryTimestamp byte-for-byte with zero
+// fastconv.DigitPairs lookup. Matches bindBinaryTimestamp byte-for-byte with zero
 // time.Time calls and zero allocations.
 func appendPGTimestampMicrosDirect(dst, raw []byte, withTZ bool) ([]byte, error) {
 	if len(raw) != 8 {
@@ -462,29 +368,29 @@ func appendPGTimestampMicrosDirect(dst, raw []byte, withTZ bool) ([]byte, error)
 	yh := y / 100
 	yl := y - yh*100
 	var buf [27]byte
-	buf[0] = digitPairs[yh*2]
-	buf[1] = digitPairs[yh*2+1]
-	buf[2] = digitPairs[yl*2]
-	buf[3] = digitPairs[yl*2+1]
+	buf[0] = fastconv.DigitPairs[yh*2]
+	buf[1] = fastconv.DigitPairs[yh*2+1]
+	buf[2] = fastconv.DigitPairs[yl*2]
+	buf[3] = fastconv.DigitPairs[yl*2+1]
 	buf[4] = '-'
-	buf[5] = digitPairs[m*2]
-	buf[6] = digitPairs[m*2+1]
+	buf[5] = fastconv.DigitPairs[m*2]
+	buf[6] = fastconv.DigitPairs[m*2+1]
 	buf[7] = '-'
-	buf[8] = digitPairs[d*2]
-	buf[9] = digitPairs[d*2+1]
+	buf[8] = fastconv.DigitPairs[d*2]
+	buf[9] = fastconv.DigitPairs[d*2+1]
 	if withTZ {
 		buf[10] = 'T'
 	} else {
 		buf[10] = ' '
 	}
-	buf[11] = digitPairs[h*2]
-	buf[12] = digitPairs[h*2+1]
+	buf[11] = fastconv.DigitPairs[h*2]
+	buf[12] = fastconv.DigitPairs[h*2+1]
 	buf[13] = ':'
-	buf[14] = digitPairs[mi*2]
-	buf[15] = digitPairs[mi*2+1]
+	buf[14] = fastconv.DigitPairs[mi*2]
+	buf[15] = fastconv.DigitPairs[mi*2+1]
 	buf[16] = ':'
-	buf[17] = digitPairs[se*2]
-	buf[18] = digitPairs[se*2+1]
+	buf[17] = fastconv.DigitPairs[se*2]
+	buf[18] = fastconv.DigitPairs[se*2+1]
 	n := 19
 	if micros > 0 {
 		fHi := micros / 10000
@@ -492,12 +398,12 @@ func appendPGTimestampMicrosDirect(dst, raw []byte, withTZ bool) ([]byte, error)
 		fMid := fRem / 100
 		fLo := fRem - fMid*100
 		buf[19] = '.'
-		buf[20] = digitPairs[fHi*2]
-		buf[21] = digitPairs[fHi*2+1]
-		buf[22] = digitPairs[fMid*2]
-		buf[23] = digitPairs[fMid*2+1]
-		buf[24] = digitPairs[fLo*2]
-		buf[25] = digitPairs[fLo*2+1]
+		buf[20] = fastconv.DigitPairs[fHi*2]
+		buf[21] = fastconv.DigitPairs[fHi*2+1]
+		buf[22] = fastconv.DigitPairs[fMid*2]
+		buf[23] = fastconv.DigitPairs[fMid*2+1]
+		buf[24] = fastconv.DigitPairs[fLo*2]
+		buf[25] = fastconv.DigitPairs[fLo*2+1]
 		n = 26
 		for n > 20 && buf[n-1] == '0' {
 			n--

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
 	"math"
@@ -44,7 +45,7 @@ const (
 )
 
 var (
-	oocCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	oocCRCTable = crc32c.Table
 
 	// ErrOOCBudgetExceeded is returned when a hard memory reservation is denied.
 	ErrOOCBudgetExceeded = errors.New("query: out-of-core memory budget exceeded")

@@ -3,6 +3,7 @@ package storeio
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math/bits"
 	"slices"
@@ -26,7 +27,7 @@ const (
 	defaultAgeEvery     uint32 = 1 << 16
 )
 
-var vhaCRCTable = crc32.MakeTable(crc32.Castagnoli)
+var vhaCRCTable = crc32c.Table
 
 // ErrHotAbsorberCorrupt reports a truncated, malformed, overflowed, or
 // checksum-failed VHA1 checkpoint frame.

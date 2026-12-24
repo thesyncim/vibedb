@@ -3,6 +3,7 @@ package hnsw
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -20,7 +21,7 @@ const (
 	hvqScaleBytes = 12
 )
 
-var hvqCRCTable = crc32.MakeTable(crc32.Castagnoli)
+var hvqCRCTable = crc32c.Table
 
 // ErrCorruptHybridCascade reports a truncated, malformed, non-finite, or
 // checksum-failed HVQ1 frame.

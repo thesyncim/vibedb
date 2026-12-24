@@ -3,6 +3,7 @@ package driver
 import (
 	"bytes"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/fastconv"
 	"math"
 	"strconv"
 	"sync"
@@ -411,25 +412,7 @@ func fastDaysInMonth(y, m int) int {
 
 // fastDaysFromCivil returns days since 1970-01-01 (Howard Hinnant algorithm).
 func fastDaysFromCivil(y, m, d int) int64 {
-	yy := int64(y)
-	if m <= 2 {
-		yy--
-	}
-	era := yy
-	if era < 0 {
-		era -= 399
-	}
-	era /= 400
-	yoe := yy - era*400
-	mm := int64(m)
-	if mm > 2 {
-		mm -= 3
-	} else {
-		mm += 9
-	}
-	doy := (153*mm+2)/5 + int64(d) - 1
-	doe := yoe*365 + yoe/4 - yoe/100 + doy
-	return era*146097 + doe - 719468
+	return int64(fastconv.FastDaysFromCivil(y, m, d))
 }
 
 // fastCivilFromDays converts days since 1970-01-01 back to (y, m, d).

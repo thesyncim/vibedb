@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash"
 	"hash/crc32"
 	"io"
@@ -32,7 +33,7 @@ const (
 var (
 	vspvHeaderMagic = [8]byte{'V', 'S', 'P', 'V', '0', '0', '0', '1'}
 	vspvFooterMagic = [8]byte{'V', 'S', 'P', 'V', 'E', 'N', 'D', '!'}
-	crc32cTable     = crc32.MakeTable(crc32.Castagnoli)
+	crc32cTable     = crc32c.Table
 )
 
 // Save atomically persists idx to path in the crash-safe .vspv binary format

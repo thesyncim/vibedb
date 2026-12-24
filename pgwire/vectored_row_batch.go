@@ -66,7 +66,7 @@ func (p *vectoredPreDict) reset() {
 // Design invariants:
 //   - Dictionary columns are length-prefixed and formatted ONCE per batch into
 //     reusable slabs; each row emits a single slice copy.
-//   - Integer text formatting reuses pgwire's L1 two-digit digitPairs table via
+//   - Integer text formatting reuses pgwire's L1 two-digit fastconv.DigitPairs table via
 //     appendIntField with a single capacity reservation per row.
 //   - Steady-state warm encoding performs zero heap allocations.
 //   - Not safe for concurrent use; one encoder serves one stream.

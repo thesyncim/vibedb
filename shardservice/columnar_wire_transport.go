@@ -3,6 +3,7 @@ package shardservice
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
 
@@ -33,7 +34,7 @@ const (
 )
 
 var (
-	colWireCRCTable = crc32.MakeTable(crc32.Castagnoli)
+	colWireCRCTable = crc32c.Table
 
 	// ErrColumnarWireCorrupt reports a bad envelope magic, CRC32C mismatch, or
 	// truncated/malformed VWF1/VWS1 payload.

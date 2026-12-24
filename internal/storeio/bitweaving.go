@@ -3,6 +3,7 @@ package storeio
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -25,7 +26,7 @@ const (
 // tail-bit, or bounds validation.
 var ErrBitWeavingCorrupt = errors.New("storeio: corrupt BWV1 bitweaving column")
 
-var bwvCastagnoli = crc32.MakeTable(crc32.Castagnoli)
+var bwvCastagnoli = crc32c.Table
 
 // BitWeavingView is a validated zero-copy view over a serialized BWV1 column.
 // Each group of up to 16 64-bit words (1,024 rows) stores bit planes MSB-first

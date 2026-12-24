@@ -2,6 +2,7 @@ package colwire
 
 import (
 	"bytes"
+	"github.com/thesyncim/vibedb/internal/fastconv"
 	"math/bits"
 	"slices"
 	"strconv"
@@ -471,7 +472,7 @@ func appendDigits(dst []byte, u uint64, n int) []byte {
 	for len(to) >= 2 {
 		pair := u % 100 * 2
 		u /= 100
-		to[len(to)-2], to[len(to)-1] = digitPairs[pair], digitPairs[pair+1]
+		to[len(to)-2], to[len(to)-1] = fastconv.DigitPairs[pair], fastconv.DigitPairs[pair+1]
 		to = to[:len(to)-2]
 	}
 	if len(to) != 0 {

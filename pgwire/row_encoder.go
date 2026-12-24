@@ -3,6 +3,7 @@ package pgwire
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"github.com/thesyncim/vibedb/internal/fastconv"
 	"math"
 	"math/bits"
 	"slices"
@@ -396,8 +397,8 @@ func writeInt64TextAt(buf []byte, pos int, v int64) int {
 		buf[pos+1] = 0
 		buf[pos+2] = 0
 		buf[pos+3] = 2
-		buf[pos+4] = digitPairs[r]
-		buf[pos+5] = digitPairs[r+1]
+		buf[pos+4] = fastconv.DigitPairs[r]
+		buf[pos+5] = fastconv.DigitPairs[r+1]
 		return pos + 6
 	}
 	u, sign := uint64(v), 0
@@ -423,10 +424,10 @@ func writeInt64TextAt(buf []byte, pos int, v int64) int {
 		r := (u - q*100) * 2
 		u = q
 		i -= 2
-		out[i], out[i+1] = digitPairs[r], digitPairs[r+1]
+		out[i], out[i+1] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
 	}
 	if u >= 10 {
-		out[i-2], out[i-1] = digitPairs[u*2], digitPairs[u*2+1]
+		out[i-2], out[i-1] = fastconv.DigitPairs[u*2], fastconv.DigitPairs[u*2+1]
 	} else {
 		out[i-1] = byte('0' + u)
 	}
@@ -854,12 +855,6 @@ func appendFixed8(dst []byte, v uint64) []byte {
 	return binary.BigEndian.AppendUint64(append(dst, 0, 0, 0, 8), v)
 }
 
-const digitPairs = "0001020304050607080910111213141516171819" +
-	"2021222324252627282930313233343536373839" +
-	"4041424344454647484950515253545556575859" +
-	"6061626364656667686970717273747576777879" +
-	"8081828384858687888990919293949596979899"
-
 var pow10 = [20]uint64{
 	1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
 	1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
@@ -873,7 +868,7 @@ func appendIntField(dst []byte, v int64) []byte {
 			return append(dst, 0, 0, 0, 1, byte('0'+v))
 		}
 		r := v * 2
-		return append(dst, 0, 0, 0, 2, digitPairs[r], digitPairs[r+1])
+		return append(dst, 0, 0, 0, 2, fastconv.DigitPairs[r], fastconv.DigitPairs[r+1])
 	}
 	u, sign := uint64(v), 0
 	if v < 0 {
@@ -899,10 +894,10 @@ func appendIntField(dst []byte, v int64) []byte {
 		r := (u - q*100) * 2
 		u = q
 		i -= 2
-		out[i], out[i+1] = digitPairs[r], digitPairs[r+1]
+		out[i], out[i+1] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
 	}
 	if u >= 10 {
-		out[i-2], out[i-1] = digitPairs[u*2], digitPairs[u*2+1]
+		out[i-2], out[i-1] = fastconv.DigitPairs[u*2], fastconv.DigitPairs[u*2+1]
 	} else {
 		out[i-1] = byte('0' + u)
 	}

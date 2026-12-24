@@ -2,6 +2,7 @@ package bitmap
 
 import (
 	"encoding/binary"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"slices"
@@ -18,7 +19,7 @@ const (
 	vbmTrailerLen = 4
 )
 
-var vbmCRCTable = crc32.MakeTable(crc32.Castagnoli)
+var vbmCRCTable = crc32c.Table
 
 // Wire layout ("VBM1", Castagnoli CRC32C protected):
 //   - Header (28 B): magic(4) + version(1) + reserved(3) + card(4) +

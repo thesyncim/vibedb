@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 
 	"github.com/thesyncim/vibedb/internal/imageblock"
@@ -21,7 +22,7 @@ type journalStage struct {
 	checksum   uint32
 }
 
-var stageCRC = crc32.MakeTable(crc32.Castagnoli)
+var stageCRC = crc32c.Table
 
 func (c *JournalCursor) freezeBytes(raw []byte) error {
 	st := &c.stage

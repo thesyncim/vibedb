@@ -3,6 +3,7 @@ package storeio
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 )
@@ -24,7 +25,7 @@ var (
 	// validation (magic, version, CRC32C, bounds, flags, or trailing bytes).
 	ErrLeafZoneCorrupt = errors.New("storeio: corrupt VZM1 zonemap table")
 
-	vzmCastagnoli = crc32.MakeTable(crc32.Castagnoli)
+	vzmCastagnoli = crc32c.Table
 )
 
 type vzmIntCol struct {

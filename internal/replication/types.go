@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"hash/crc32"
 	"slices"
@@ -395,7 +396,7 @@ var (
 	ErrEnvelopeSemantic  = errors.New("replication: invalid envelope semantics")
 )
 
-var castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
+var castagnoliTable = crc32c.Table
 
 func corrupt(reason string) error {
 	return fmt.Errorf("%w: %s", ErrEnvelopeCorrupt, reason)

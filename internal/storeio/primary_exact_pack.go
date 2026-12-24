@@ -3,7 +3,7 @@ package storeio
 import (
 	"encoding/binary"
 	"errors"
-	"hash/crc32"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"slices"
 
 	"github.com/pierrec/lz4/v4"
@@ -26,7 +26,7 @@ var (
 	ErrPrimaryExactPackBounds  = errors.New("storeio: primary exact pack bounds")
 	ErrPrimaryExactPackCorrupt = errors.New("storeio: corrupt primary exact pack")
 	ErrPrimaryExactPackIndex   = errors.New("storeio: primary exact pack index mismatch")
-	primaryExactPackCRCTable   = crc32.MakeTable(crc32.Castagnoli)
+	primaryExactPackCRCTable   = crc32c.Table
 )
 
 type PrimaryExactPackMember struct {

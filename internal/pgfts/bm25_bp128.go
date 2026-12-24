@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -38,7 +39,7 @@ const (
 // ErrBP128Corrupt reports a truncated, invalid, or corrupt PGB1 buffer.
 var ErrBP128Corrupt = errors.New("pgfts: corrupt BP128 BM25 index")
 
-var bp128Castagnoli = crc32.MakeTable(crc32.Castagnoli)
+var bp128Castagnoli = crc32c.Table
 
 // BM25Hit is one scored document returned by BP128Index.SearchBM25Into.
 type BM25Hit struct {

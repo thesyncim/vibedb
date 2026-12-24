@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
 	"slices"
@@ -48,7 +49,7 @@ var (
 	ErrCorrupt  = errors.New("seglog: corrupt")
 	ErrBounds   = errors.New("seglog: bounds exceeded")
 	ErrPoisoned = errors.New("seglog: poisoned handle")
-	crcTable    = crc32.MakeTable(crc32.Castagnoli)
+	crcTable    = crc32c.Table
 	headerMagic = [8]byte{'V', 'D', 'B', 'S', 'E', 'G', 'H', 0}
 	footerMagic = [8]byte{'V', 'D', 'B', 'S', 'E', 'G', 'F', 0}
 )

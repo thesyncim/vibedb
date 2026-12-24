@@ -1,6 +1,7 @@
 package colwire
 
 import (
+	"github.com/thesyncim/vibedb/internal/fastconv"
 	"slices"
 
 	"github.com/thesyncim/vibedb/query"
@@ -221,18 +222,18 @@ func putInt(dst []byte, v int64) int {
 		}
 		if u < 100 {
 			p := u * 2
-			dst[off], dst[off+1] = digitPairs[p], digitPairs[p+1]
+			dst[off], dst[off+1] = fastconv.DigitPairs[p], fastconv.DigitPairs[p+1]
 			return off + 2
 		}
 		if u < 1000 {
 			h, r := u/100, u%100*2
 			dst[off] = byte('0' + h)
-			dst[off+1], dst[off+2] = digitPairs[r], digitPairs[r+1]
+			dst[off+1], dst[off+2] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
 			return off + 3
 		}
 		hi, lo := u/100*2, u%100*2
-		dst[off], dst[off+1] = digitPairs[hi], digitPairs[hi+1]
-		dst[off+2], dst[off+3] = digitPairs[lo], digitPairs[lo+1]
+		dst[off], dst[off+1] = fastconv.DigitPairs[hi], fastconv.DigitPairs[hi+1]
+		dst[off+2], dst[off+3] = fastconv.DigitPairs[lo], fastconv.DigitPairs[lo+1]
 		return off + 4
 	}
 	return off + putDigits(dst[off:], u, decimalDigits(u))
@@ -255,12 +256,12 @@ func putDecimal(dst []byte, m int64, scale int) int {
 				off++
 			} else if whole < 100 {
 				p := whole * 2
-				dst[off], dst[off+1] = digitPairs[p], digitPairs[p+1]
+				dst[off], dst[off+1] = fastconv.DigitPairs[p], fastconv.DigitPairs[p+1]
 				off += 2
 			} else {
 				h, r := whole/100, whole%100*2
 				dst[off] = byte('0' + h)
-				dst[off+1], dst[off+2] = digitPairs[r], digitPairs[r+1]
+				dst[off+1], dst[off+2] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
 				off += 3
 			}
 		} else {
@@ -269,7 +270,7 @@ func putDecimal(dst []byte, m int64, scale int) int {
 			off += n
 		}
 		p := frac * 2
-		dst[off], dst[off+1], dst[off+2] = '.', digitPairs[p], digitPairs[p+1]
+		dst[off], dst[off+1], dst[off+2] = '.', fastconv.DigitPairs[p], fastconv.DigitPairs[p+1]
 		return off + 3
 	case 4:
 		whole, frac := u/10000, u%10000
@@ -279,7 +280,7 @@ func putDecimal(dst []byte, m int64, scale int) int {
 				off++
 			} else {
 				p := whole * 2
-				dst[off], dst[off+1] = digitPairs[p], digitPairs[p+1]
+				dst[off], dst[off+1] = fastconv.DigitPairs[p], fastconv.DigitPairs[p+1]
 				off += 2
 			}
 		} else {
@@ -289,8 +290,8 @@ func putDecimal(dst []byte, m int64, scale int) int {
 		}
 		hi, lo := frac/100*2, frac%100*2
 		dst[off] = '.'
-		dst[off+1], dst[off+2] = digitPairs[hi], digitPairs[hi+1]
-		dst[off+3], dst[off+4] = digitPairs[lo], digitPairs[lo+1]
+		dst[off+1], dst[off+2] = fastconv.DigitPairs[hi], fastconv.DigitPairs[hi+1]
+		dst[off+3], dst[off+4] = fastconv.DigitPairs[lo], fastconv.DigitPairs[lo+1]
 		return off + 5
 	}
 	unit := pow10u64[min(scale, len(pow10u64)-1)]
@@ -308,7 +309,7 @@ func putDigits(dst []byte, u uint64, n int) int {
 	for len(to) >= 2 {
 		pair := u % 100 * 2
 		u /= 100
-		to[len(to)-2], to[len(to)-1] = digitPairs[pair], digitPairs[pair+1]
+		to[len(to)-2], to[len(to)-1] = fastconv.DigitPairs[pair], fastconv.DigitPairs[pair+1]
 		to = to[:len(to)-2]
 	}
 	if len(to) != 0 {

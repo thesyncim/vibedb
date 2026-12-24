@@ -6,6 +6,7 @@ package leaf
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -34,7 +35,7 @@ var (
 )
 
 var (
-	castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
+	castagnoliTable = crc32c.Table
 
 	gf2Once           sync.Once
 	crc32cByteTab     [16][4][256]uint32 // 64 KiB: 4 loads/set-bit for rem < 64 KiB
@@ -167,7 +168,7 @@ type colMeta struct {
 //
 // Invariants:
 //   - Bytes holds [header (32 B) | colDir (colCount*16 B) | 8-byte-aligned packed columns].
-//   - StoredCRC == crc32.Checksum(Bytes, crc32.MakeTable(crc32.Castagnoli)).
+//   - StoredCRC == crc32.Checksum(Bytes, crc32c.Table).
 //   - Not safe for concurrent mutation; concurrent read-only access is safe.
 type InPlaceLeaf struct {
 	Bytes      []byte

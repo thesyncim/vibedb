@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"unicode/utf8"
@@ -113,7 +114,7 @@ var (
 	)
 	transactionManifestChainDomain = [8]byte{'V', 'T', 'M', 'C', 'H', 'N', '1', 0}
 	transactionManifestRootDomain  = [8]byte{'V', 'T', 'M', 'R', 'O', 'T', '1', 0}
-	transactionManifestCRC         = crc32.MakeTable(crc32.Castagnoli)
+	transactionManifestCRC         = crc32c.Table
 )
 
 // TransactionControl is the compact durable authority for one coordinator or
