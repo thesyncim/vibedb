@@ -1,0 +1,923 @@
+package storeio
+
+import (
+	"bytes"
+	"encoding/binary"
+	"math/bits"
+
+	"github.com/thesyncim/vibejson/x/byteview"
+)
+
+const (
+	maxMaskProjectMembers = 128
+	maxMaskCachedShapes   = 16
+	maxMaskSelectedRows   = CommonPrimaryLeafWideSlots
+)
+
+type maskProjectMember struct {
+	keyStart  uint32
+	keyEnd    uint32
+	valStart  uint32
+	valEnd    uint32
+	holeStart uint16
+	holeEnd   uint16
+	isDirect  bool
+}
+
+type maskShapeTemplate struct {
+	static      []byte
+	ends        []byte
+	holes       int
+	memberCount int
+	keyArena    []byte
+	members     []maskProjectMember
+
+	// Cached projection mapping for lastProjKeys.
+	projValid   bool
+	projCount   int
+	projKeys    [maxCompactPointCols]string
+	projMembers [maxCompactPointCols]int
+	maxHole     int
+	needed      [maxCompactPointCols]uint8
+	valid       bool
+}
+
+type maskShapeState struct {
+	tplIdx    int
+	maxHole   int
+	hasVCC1   bool
+	streams   []compactStreamView
+	vccRefs   [vccMaxRefHoles]compactStreamView
+	streamOk  bool
+	lastRank  int
+	lastCount int
+}
+
+// MaskProjectScratch owns all reusable buffers and per-shape template caches
+// for ExtractMaskColumnsInto. Safe for repeated zero-alloc calls across leaves
+// and queries on a single goroutine; never retains page-cache slices after
+// ExtractMaskColumnsInto returns except copied template bytes.
+type MaskProjectScratch struct {
+	cache     [maxMaskCachedShapes]maskShapeTemplate
+	cacheNext int
+	// Per-leaf decoded shape mappings and stream headers.
+	shapeTplIdx  []int
+	shapeStreams [][]compactStreamView
+	shapeVCCRefs [][vccMaxRefHoles]compactStreamView
+	shapeMaxHole []int
+	shapeNeeded  [][]uint8
+	// Selected row metadata (strictly lexical order within leaf).
+	rowCount   int
+	colCount   int
+	slots      []uint8
+	ranks      []int
+	shapes     []int
+	ordinals   []int
+	keyOffsets []uint32
+	keyEnds    []uint32
+	keyBuf     []byte
+	valueBuf   []byte
+	// Column-major decoded values: cols[col*rowCount + row].
+	cols []CompactPointValue
+	// Scratch used while resolving projKeys against a cached shape template.
+	tmpKey [CommonPrimaryLeafMaxKeyBytes]byte
+	// Temporary per-leaf shape ordinal counters for sparse multi-shape leaves.
+	shapeCursor [64]int
+}
+
+// RowCount reports the number of selected rows extracted by the last call to
+// ExtractMaskColumnsInto.
+func (sc *MaskProjectScratch) RowCount() int { return sc.rowCount }
+
+// ColCount reports the number of projected columns extracted by the last call.
+func (sc *MaskProjectScratch) ColCount() int { return sc.colCount }
+
+// Slot returns the posting slot ID of extracted row ri.
+func (sc *MaskProjectScratch) Slot(ri int) uint8 { return sc.slots[ri] }
+
+// Key returns the primary key bytes of extracted row ri, borrowed until the
+// next call reusing sc.
+func (sc *MaskProjectScratch) Key(ri int) []byte {
+	return sc.keyBuf[sc.keyOffsets[ri]:sc.keyEnds[ri]]
+}
+
+// Col returns the decoded value for column ci, row ri. String/Raw slices borrow
+// from sc until the next call reusing sc.
+func (sc *MaskProjectScratch) Col(ci, ri int) CompactPointValue {
+	return sc.cols[ci*sc.rowCount+ri]
+}
+
+// Scrub zeroes retained value and key buffers while preserving capacity.
+func (sc *MaskProjectScratch) Scrub() {
+	clear(sc.keyBuf[:cap(sc.keyBuf)])
+	clear(sc.valueBuf[:cap(sc.valueBuf)])
+	clear(sc.cols[:cap(sc.cols)])
+	sc.rowCount = 0
+	sc.colCount = 0
+}
+
+func (sc *MaskProjectScratch) resetLeaf(colCount int) {
+	sc.rowCount = 0
+	sc.colCount = colCount
+	sc.slots = sc.slots[:0]
+	sc.ranks = sc.ranks[:0]
+	sc.shapes = sc.shapes[:0]
+	sc.ordinals = sc.ordinals[:0]
+	sc.keyOffsets = sc.keyOffsets[:0]
+	sc.keyEnds = sc.keyEnds[:0]
+	sc.keyBuf = sc.keyBuf[:0]
+	sc.valueBuf = sc.valueBuf[:0]
+	sc.cols = sc.cols[:0]
+}
+
+// ExtractMaskColumnsInto decodes ONLY projKeys for the selected rows of a
+// compact primary leaf (single-shape or multi-shape, non-union, non-overflow)
+// without rendering untouched columns to JSON or re-parsing JSON documents.
+//
+// Returns (numRows, true, nil) when every selected row in [lower, upper) was
+// decoded directly into sc (readable via Slot/Key/Col). When any selected row
+// cannot be projected (overflow, union shape, escaped string/key, duplicate
+// top-level key, or malformed template), returns (0, false, nil) so the caller
+// can cleanly fall back to VisitSelectedPostingRows for just this leaf.
+func (v *CompactPrimaryStripeView) ExtractMaskColumnsInto(
+	selected [4]uint64,
+	projKeys []string,
+	lower, upper []byte,
+	lowerExclusive bool,
+	sc *MaskProjectScratch,
+) (numRows int, allProjected bool, err error) {
+	return v.ExtractMaskColumnsSkipKeys(selected, projKeys, lower, upper, lowerExclusive, false, sc)
+}
+
+// ExtractMaskColumnsSkipKeys is ExtractMaskColumnsInto that omits primary-key
+// decoding and keyBuf copies when skipKeys is true and lower/upper are empty.
+func (v *CompactPrimaryStripeView) ExtractMaskColumnsSkipKeys(
+	selected [4]uint64,
+	projKeys []string,
+	lower, upper []byte,
+	lowerExclusive bool,
+	skipKeys bool,
+	sc *MaskProjectScratch,
+) (numRows int, allProjected bool, err error) {
+	if v == nil || sc == nil || len(projKeys) == 0 || len(projKeys) > maxCompactPointCols {
+		return 0, false, nil
+	}
+	totalRows := v.Len()
+	if totalRows > maxMaskSelectedRows {
+		return 0, false, primaryExactCorrupt("compact indexed leaf")
+	}
+	sc.resetLeaf(len(projKeys))
+	if totalRows == 0 {
+		return 0, true, nil
+	}
+
+	// Step 1: Collect selected (rank, slot) pairs in exact lexical order,
+	// applying [lower, upper) bounds before touching any value stream.
+	hasBounds := len(lower) != 0 || len(upper) != 0
+	needKeys := hasBounds || !skipKeys
+	if len(v.slots) == 0 {
+		// Dense stripe: rank == posting slot ID.
+		for wordIdx, word := range selected {
+			for ; word != 0; word &= word - 1 {
+				rank := wordIdx*64 + bits.TrailingZeros64(word)
+				if rank >= totalRows {
+					break
+				}
+				if !sc.collectCandidate(v, rank, uint8(rank), lower, upper, lowerExclusive, hasBounds, needKeys) {
+					sc.rowCount = 0
+					return 0, false, nil
+				}
+			}
+		}
+	} else {
+		slot := -1
+		for i, word := range selected {
+			if word == 0 {
+				continue
+			}
+			if slot >= 0 || word&(word-1) != 0 {
+				slot = -2
+				break
+			}
+			slot = i*64 + bits.TrailingZeros64(word)
+		}
+		if slot == -1 {
+			return 0, true, nil
+		}
+		if slot >= 0 {
+			rank, ok := v.RankAtSlot(uint8(slot))
+			if !ok {
+				return 0, true, nil
+			}
+			if !sc.collectCandidate(v, rank, uint8(slot), lower, upper, lowerExclusive, hasBounds, needKeys) {
+				sc.rowCount = 0
+				return 0, false, nil
+			}
+		} else {
+			for rank, id := range v.slots {
+				if selected[id>>6]&(uint64(1)<<(id&63)) == 0 {
+					continue
+				}
+				if !sc.collectCandidate(v, rank, id, lower, upper, lowerExclusive, hasBounds, needKeys) {
+					sc.rowCount = 0
+					return 0, false, nil
+				}
+			}
+		}
+	}
+
+	nRows := len(sc.ranks)
+	if nRows == 0 {
+		return 0, true, nil
+	}
+
+	// Step 2: Determine (shape, ordinal) for each selected row. Single-shape
+	// leaves skip shape-code walking entirely (ordinal == rank).
+	if v.shapeCount == 1 {
+		if v.hasUnion && v.isUnionShape(0) {
+			sc.rowCount = 0
+			return 0, false, nil
+		}
+		for _, rank := range sc.ranks {
+			sc.shapes = append(sc.shapes, 0)
+			sc.ordinals = append(sc.ordinals, rank)
+		}
+	} else {
+		if v.shapeCount <= 0 {
+			sc.rowCount = 0
+			return 0, false, nil
+		}
+		for _, rank := range sc.ranks {
+			shape := v.rowShape(rank)
+			if shape < 0 || shape >= v.shapeCount || (v.hasUnion && v.isUnionShape(shape)) {
+				sc.rowCount = 0
+				return 0, false, nil
+			}
+			ord := v.shapeOrdinal(rank, shape)
+			if ord < 0 {
+				sc.rowCount = 0
+				return 0, false, nil
+			}
+			sc.shapes = append(sc.shapes, shape)
+			sc.ordinals = append(sc.ordinals, ord)
+		}
+	}
+
+	// Step 3: Resolve template member layouts and open ONLY stream headers up
+	// to maxHole once per distinct shape touched by the selected rows.
+	numShapes := v.shapeCount
+	if cap(sc.shapeTplIdx) < numShapes {
+		sc.shapeTplIdx = make([]int, numShapes)
+		sc.shapeMaxHole = make([]int, numShapes)
+		sc.shapeStreams = make([][]compactStreamView, numShapes)
+		sc.shapeVCCRefs = make([][vccMaxRefHoles]compactStreamView, numShapes)
+		sc.shapeNeeded = make([][]uint8, numShapes)
+	} else {
+		sc.shapeTplIdx = sc.shapeTplIdx[:numShapes]
+		sc.shapeMaxHole = sc.shapeMaxHole[:numShapes]
+		sc.shapeStreams = sc.shapeStreams[:numShapes]
+		sc.shapeVCCRefs = sc.shapeVCCRefs[:numShapes]
+		sc.shapeNeeded = sc.shapeNeeded[:numShapes]
+	}
+	for s := range numShapes {
+		sc.shapeTplIdx[s] = -1
+	}
+	hasVCC1 := len(v.payload) >= 12 && v.payload[11]&compactPrimaryHasVCC1 != 0
+
+	for _, s := range sc.shapes {
+		if sc.shapeTplIdx[s] >= 0 {
+			continue
+		}
+		entry, ok := v.shapeEntry(s)
+		if !ok {
+			sc.rowCount = 0
+			return 0, false, nil
+		}
+		tplIdx := sc.resolveShapeTemplate(&entry, projKeys)
+		if tplIdx < 0 {
+			sc.rowCount = 0
+			return 0, false, nil
+		}
+		tpl := &sc.cache[tplIdx]
+		maxHole := tpl.maxHole
+		if maxHole >= 0 {
+			needCount := maxHole + 1
+			if cap(sc.shapeStreams[s]) < needCount {
+				sc.shapeStreams[s] = make([]compactStreamView, needCount)
+			} else {
+				sc.shapeStreams[s] = sc.shapeStreams[s][:needCount]
+			}
+			if cap(sc.shapeNeeded[s]) < needCount {
+				sc.shapeNeeded[s] = make([]uint8, needCount)
+			} else {
+				sc.shapeNeeded[s] = sc.shapeNeeded[s][:needCount]
+			}
+			clear(sc.shapeNeeded[s])
+			for ci := range projKeys {
+				mi := tpl.projMembers[ci]
+				if mi < 0 {
+					continue
+				}
+				m := &tpl.members[mi]
+				for h := int(m.holeStart); h < int(m.holeEnd); h++ {
+					sc.shapeNeeded[s][h] = 1
+				}
+			}
+			streamRaw := entry.streamRaw
+			streams := sc.shapeStreams[s]
+			for h := 0; h <= maxHole; h++ {
+				stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
+				if !admitted {
+					sc.rowCount = 0
+					return 0, false, nil
+				}
+				streams[h] = stream
+				if hasVCC1 && h < vccMaxRefHoles {
+					sc.shapeVCCRefs[s][h] = stream
+				}
+				streamRaw = streamRaw[stream.encoded:]
+			}
+		}
+		sc.shapeMaxHole[s] = maxHole
+		sc.shapeTplIdx[s] = tplIdx
+	}
+
+	// Step 4: Decode requested columns directly into column-major sc.cols.
+	// Only touched column streams are read; unused streams (body, body_tsv,
+	// attachments, annotation_counts, etc.) are never decoded.
+	totalCells := len(projKeys) * nRows
+	if cap(sc.cols) < totalCells {
+		sc.cols = make([]CompactPointValue, totalCells)
+	} else {
+		sc.cols = sc.cols[:totalCells]
+	}
+	sc.rowCount = nRows
+
+	for ci := range projKeys {
+		colBase := ci * nRows
+		var seqState [maxMaskCachedShapes]compactStreamSequentialState
+		var seqPrimed [maxMaskCachedShapes]bool
+		var dpBlock [maxMaskCachedShapes]int
+		var dpSteps [maxMaskCachedShapes]int
+		var dpVal [maxMaskCachedShapes]int64
+		var dpBitPos [maxMaskCachedShapes]int
+		var dpPrimed [maxMaskCachedShapes]bool
+		for ri := range nRows {
+			s := sc.shapes[ri]
+			tpl := &sc.cache[sc.shapeTplIdx[s]]
+			mi := tpl.projMembers[ci]
+			if mi < 0 {
+				sc.cols[colBase+ri] = CompactPointValue{Kind: CompactPointMissing}
+				continue
+			}
+			m := &tpl.members[mi]
+			rank := sc.ranks[ri]
+			ord := sc.ordinals[ri]
+			streams := sc.shapeStreams[s]
+			if m.isDirect {
+				h := int(m.holeStart)
+				st := streams[h]
+				coord := st.shapeCoordinate(rank, ord)
+				var val CompactPointValue
+				var ok bool
+				if hasVCC1 && (st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD) {
+					val, ok = decodeMaskDirectHoleVCC1(st, h, rank, ord, &sc.shapeVCCRefs[s], &sc.valueBuf)
+				} else if st.kind == compactStreamDeltaPack && sc.shapeTplIdx[s] < maxMaskCachedShapes {
+					ti := sc.shapeTplIdx[s]
+					var iv int64
+					iv, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti], ok = packedDeltaIntegerSeq(
+						st, coord, dpPrimed[ti], dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti],
+					)
+					dpPrimed[ti] = ok
+					if ok {
+						val = CompactPointValue{Kind: CompactPointInt64, IntVal: iv}
+					}
+				} else if (st.kind == compactStreamAlphabet || st.kind == compactStreamFOR) && sc.shapeTplIdx[s] < maxMaskCachedShapes {
+					ti := sc.shapeTplIdx[s]
+					if !seqPrimed[ti] || seqState[ti].next != coord {
+						seqState[ti].seek(&st, coord)
+						seqPrimed[ti] = true
+					}
+					start := len(sc.valueBuf)
+					var out []byte
+					out, ok = seqState[ti].appendValue(sc.valueBuf, &st, coord)
+					if ok {
+						sc.valueBuf = out
+						val, ok = parseCompactPointRaw(out[start:])
+					}
+				} else {
+					val, ok = decodeMaskDirectHole(st, coord, &sc.valueBuf)
+				}
+				if !ok {
+					sc.rowCount = 0
+					return 0, false, nil
+				}
+				sc.cols[colBase+ri] = val
+				continue
+			}
+			// Nested object/array or static literal member: render only this
+			// member's subtree straight into sc.valueBuf as raw JSON bytes.
+			start := len(sc.valueBuf)
+			prev := m.valStart
+			ok := true
+			for h := int(m.holeStart); h < int(m.holeEnd); h++ {
+				end := binary.LittleEndian.Uint32(tpl.ends[h*4:])
+				sc.valueBuf = append(sc.valueBuf, tpl.static[prev:end]...)
+				prev = end
+				st := streams[h]
+				coord := st.shapeCoordinate(rank, ord)
+				if hasVCC1 && (st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD) {
+					sc.valueBuf, ok = appendMaskHoleVCC1(sc.valueBuf, st, h, rank, ord, &sc.shapeVCCRefs[s])
+				} else {
+					sc.valueBuf, ok = st.appendValue(sc.valueBuf, coord)
+				}
+				if !ok {
+					sc.rowCount = 0
+					return 0, false, nil
+				}
+			}
+			sc.valueBuf = append(sc.valueBuf, tpl.static[prev:m.valEnd]...)
+			raw := sc.valueBuf[start:]
+			if len(raw) == 0 {
+				sc.rowCount = 0
+				return 0, false, nil
+			}
+			if raw[0] == '"' || raw[0] == 't' || raw[0] == 'f' || raw[0] == 'n' ||
+				raw[0] == '-' || (raw[0] >= '0' && raw[0] <= '9') {
+				if parsed, pok := parseCompactPointRaw(raw); pok {
+					sc.cols[colBase+ri] = parsed
+					continue
+				}
+			}
+			sc.cols[colBase+ri] = CompactPointValue{Kind: CompactPointRaw, Raw: raw}
+		}
+	}
+
+	return nRows, true, nil
+}
+
+func (sc *MaskProjectScratch) collectCandidate(
+	v *CompactPrimaryStripeView,
+	rank int,
+	slot uint8,
+	lower, upper []byte,
+	lowerExclusive, hasBounds, needKeys bool,
+) bool {
+	if !needKeys {
+		if v.IsOverflow(rank) {
+			return false
+		}
+		sc.slots = append(sc.slots, slot)
+		sc.ranks = append(sc.ranks, rank)
+		return true
+	}
+	key, ok := v.AppendKey(sc.tmpKey[:0], rank)
+	if !ok {
+		return false
+	}
+	if hasBounds {
+		if len(lower) != 0 {
+			c := bytes.Compare(key, lower)
+			if c < 0 || (c == 0 && lowerExclusive) {
+				return true
+			}
+		}
+		if len(upper) != 0 && bytes.Compare(key, upper) >= 0 {
+			return true
+		}
+	}
+	if v.IsOverflow(rank) {
+		return false
+	}
+	start := uint32(len(sc.keyBuf))
+	sc.keyBuf = append(sc.keyBuf, key...)
+	end := uint32(len(sc.keyBuf))
+	sc.keyOffsets = append(sc.keyOffsets, start)
+	sc.keyEnds = append(sc.keyEnds, end)
+	sc.slots = append(sc.slots, slot)
+	sc.ranks = append(sc.ranks, rank)
+	return true
+}
+
+func (sc *MaskProjectScratch) resolveShapeTemplate(entry *compactPrimaryShapeView, projKeys []string) int {
+	tpl := &entry.template
+	idx := -1
+	for i := range sc.cache {
+		c := &sc.cache[i]
+		if c.valid && c.holes == tpl.holes &&
+			bytes.Equal(c.static, tpl.static) &&
+			bytes.Equal(c.ends, tpl.ends) {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		idx = sc.cacheNext
+		sc.cacheNext = (sc.cacheNext + 1) % maxMaskCachedShapes
+		if !parseMaskTemplate(&sc.cache[idx], tpl) {
+			sc.cache[idx].valid = false
+			return -1
+		}
+	}
+	c := &sc.cache[idx]
+	if c.projValid && c.projCount == len(projKeys) {
+		match := true
+		for i, k := range projKeys {
+			if c.projKeys[i] != k {
+				match = false
+				break
+			}
+		}
+		if match {
+			return idx
+		}
+	}
+	maxHole := -1
+	for i, pk := range projKeys {
+		mi := -1
+		for m := 0; m < c.memberCount; m++ {
+			k := byteview.String(c.keyArena[c.members[m].keyStart:c.members[m].keyEnd])
+			if k == pk {
+				mi = m
+				if int(c.members[m].holeEnd)-1 > maxHole {
+					maxHole = int(c.members[m].holeEnd) - 1
+				}
+				break
+			}
+		}
+		c.projMembers[i] = mi
+		c.projKeys[i] = pk
+	}
+	c.projCount = len(projKeys)
+	c.maxHole = maxHole
+	c.projValid = true
+	return idx
+}
+
+// parseMaskTemplate parses the top-level JSON object members of a compact
+// template purely from static + hole-end offsets without allocating a
+// vibejson.Index. Rejects escaped keys, duplicate keys, holes inside strings
+// or keys, or non-object roots.
+func parseMaskTemplate(dst *maskShapeTemplate, tpl *compactPrimaryTemplateView) bool {
+	dst.valid = false
+	dst.projValid = false
+	if tpl.holes < 0 || len(tpl.static) == 0 || len(tpl.ends) < (tpl.holes+1)*4 {
+		return false
+	}
+	static := tpl.static
+	ends := tpl.ends
+	holes := tpl.holes
+
+	pos := skipMaskWS(static, 0)
+	if pos >= len(static) || static[pos] != '{' {
+		return false
+	}
+	pos++
+	h := 0
+	dst.keyArena = dst.keyArena[:0]
+	dst.members = dst.members[:0]
+
+	for {
+		pos = skipMaskWS(static, pos)
+		if pos >= len(static) {
+			return false
+		}
+		if static[pos] == '}' {
+			if h != holes {
+				return false
+			}
+			break
+		}
+		if len(dst.members) >= maxMaskProjectMembers {
+			return false
+		}
+		// Reject holes positioned before or inside the member key.
+		if h < holes && int(binary.LittleEndian.Uint32(ends[h*4:])) <= pos {
+			return false
+		}
+		if static[pos] != '"' {
+			return false
+		}
+		keyStart := pos + 1
+		pos++
+		for pos < len(static) {
+			if h < holes && int(binary.LittleEndian.Uint32(ends[h*4:])) <= pos {
+				return false
+			}
+			ch := static[pos]
+			if ch == '\\' || ch < 0x20 {
+				return false
+			}
+			if ch == '"' {
+				break
+			}
+			pos++
+		}
+		if pos >= len(static) || static[pos] != '"' {
+			return false
+		}
+		keyEnd := pos
+		pos++
+		pos = skipMaskWS(static, pos)
+		if pos >= len(static) || static[pos] != ':' {
+			return false
+		}
+		pos++
+		// Advance hole pointer check: hole may sit immediately after ':'.
+		valStart := uint32(pos)
+		holeStart := h
+
+		// Direct single-hole value: ends[h] == pos (immediately after ':').
+		isDirect := false
+		var valEnd uint32
+		if h < holes && int(binary.LittleEndian.Uint32(ends[h*4:])) == pos {
+			afterWS := skipMaskWS(static, pos)
+			if afterWS < len(static) && (static[afterWS] == ',' || static[afterWS] == '}') {
+				isDirect = true
+				valEnd = uint32(pos)
+				h++
+				pos = afterWS
+			} else {
+				return false
+			}
+		} else {
+			// Static literal or nested object/array value.
+			depth := 0
+			for pos < len(static) {
+				// Holes inside nested values must be at value positions.
+				for h < holes && int(binary.LittleEndian.Uint32(ends[h*4:])) == pos {
+					if depth == 0 {
+						return false
+					}
+					h++
+				}
+				if h < holes && int(binary.LittleEndian.Uint32(ends[h*4:])) < pos {
+					return false
+				}
+				ch := static[pos]
+				switch ch {
+				case '"':
+					pos++
+					for pos < len(static) {
+						if h < holes && int(binary.LittleEndian.Uint32(ends[h*4:])) <= pos {
+							return false
+						}
+						sc := static[pos]
+						if sc == '\\' {
+							pos += 2
+							continue
+						}
+						if sc == '"' {
+							pos++
+							break
+						}
+						pos++
+					}
+					continue
+				case '{', '[':
+					depth++
+					pos++
+					continue
+				case '}', ']':
+					if depth == 0 {
+						goto memberDone
+					}
+					depth--
+					pos++
+					continue
+				case ',':
+					if depth == 0 {
+						goto memberDone
+					}
+					pos++
+					continue
+				default:
+					pos++
+				}
+			}
+		memberDone:
+			if depth != 0 || pos >= len(static) || (static[pos] != ',' && static[pos] != '}') {
+				return false
+			}
+			endTrim := pos
+			for endTrim > int(valStart) && isMaskWS(static[endTrim-1]) {
+				endTrim--
+			}
+			if endTrim == int(valStart) && h == holeStart {
+				return false
+			}
+			valEnd = uint32(endTrim)
+		}
+
+		// Reject duplicate top-level keys to keep member mapping exact.
+		kBytes := static[keyStart:keyEnd]
+		for prev := range dst.members {
+			if bytes.Equal(dst.keyArena[dst.members[prev].keyStart:dst.members[prev].keyEnd], kBytes) {
+				return false
+			}
+		}
+		ks := uint32(len(dst.keyArena))
+		dst.keyArena = append(dst.keyArena, kBytes...)
+		ke := uint32(len(dst.keyArena))
+		dst.members = append(dst.members, maskProjectMember{
+			keyStart:  ks,
+			keyEnd:    ke,
+			valStart:  valStart,
+			valEnd:    valEnd,
+			holeStart: uint16(holeStart),
+			holeEnd:   uint16(h),
+			isDirect:  isDirect,
+		})
+
+		if static[pos] == ',' {
+			pos++
+			continue
+		}
+		if static[pos] == '}' {
+			if h != holes {
+				return false
+			}
+			break
+		}
+		return false
+	}
+
+	dst.static = append(dst.static[:0], static...)
+	dst.ends = append(dst.ends[:0], ends...)
+	dst.holes = holes
+	dst.memberCount = len(dst.members)
+	dst.valid = true
+	return true
+}
+
+func skipMaskWS(b []byte, i int) int {
+	for i < len(b) && isMaskWS(b[i]) {
+		i++
+	}
+	return i
+}
+
+func isMaskWS(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+func packedDeltaIntegerSeq(
+	v compactStreamView,
+	row int,
+	primed bool,
+	prevBlock, prevSteps int,
+	prevVal int64,
+	prevBitPos int,
+) (int64, int, int, int64, int, bool) {
+	if v.kind != compactStreamDeltaPack || row < 0 || row >= v.count {
+		return 0, 0, 0, 0, 0, false
+	}
+	block := row / compactStreamRestart
+	cursor := int(binary.LittleEndian.Uint32(v.data[block*4:]))
+	steps := row - block*compactStreamRestart
+	var value int64
+	var startStep, bitPos int
+	if primed && block == prevBlock && steps >= prevSteps {
+		value = prevVal
+		startStep = prevSteps
+		bitPos = prevBitPos
+	} else {
+		value = int64(binary.LittleEndian.Uint64(v.data[cursor:]))
+		startStep = 0
+		bitPos = 0
+	}
+	if startStep == steps {
+		return value, block, steps, value, bitPos, true
+	}
+	width := int(v.data[cursor+8])
+	if width == 0 {
+		return value, block, steps, value, bitPos, true
+	}
+	if width > 32 {
+		val, ok := v.packedDeltaIntegerAt(row, 0)
+		return val, -1, 0, 0, 0, ok
+	}
+	packed := v.data[cursor+9:]
+	mask := (uint64(1) << uint(width)) - 1
+	uWidth := uint(width)
+	var word uint64
+	bitsLeft := 0
+	for i := startStep; i < steps; i++ {
+		if bitsLeft < width {
+			byteOff := bitPos >> 3
+			if byteOff+8 <= len(packed) {
+				word = binary.LittleEndian.Uint64(packed[byteOff:]) >> uint(bitPos&7)
+				bitsLeft = 64 - (bitPos & 7)
+			} else {
+				u := compactReadBits(packed, bitPos, width)
+				value += int64(u>>1) ^ -int64(u&1)
+				bitPos += width
+				bitsLeft = 0
+				continue
+			}
+		}
+		u := word & mask
+		value += int64(u>>1) ^ -int64(u&1)
+		word >>= uWidth
+		bitsLeft -= width
+		bitPos += width
+	}
+	return value, block, steps, value, bitPos, true
+}
+
+func decodeMaskDirectHole(stream compactStreamView, coord int, valueBuf *[]byte) (CompactPointValue, bool) {
+	switch stream.kind {
+	case compactStreamDeltaPack:
+		if iv, ok := packedDeltaIntegerFast(stream, coord); ok {
+			return CompactPointValue{Kind: CompactPointInt64, IntVal: iv}, true
+		}
+		return CompactPointValue{}, false
+	case compactStreamRankAffine:
+		if stream.rankAffineIsNumber() {
+			if iv, ok := stream.rankAffineInteger(coord); ok {
+				return CompactPointValue{Kind: CompactPointInt64, IntVal: iv}, true
+			}
+			return CompactPointValue{}, false
+		}
+	case compactStreamPrefixInt:
+		if first, step, ok := stream.barePrefixIntegerArithmetic(); ok {
+			return CompactPointValue{Kind: CompactPointInt64, IntVal: first + int64(coord)*step}, true
+		}
+	}
+	start := len(*valueBuf)
+	out, ok := stream.appendValue(*valueBuf, coord)
+	if !ok {
+		return CompactPointValue{}, false
+	}
+	*valueBuf = out
+	return parseCompactPointRaw(out[start:])
+}
+
+func decodeMaskDirectHoleVCC1(
+	stream compactStreamView,
+	hole, rank, ord int,
+	vccRefs *[vccMaxRefHoles]compactStreamView,
+	valueBuf *[]byte,
+) (CompactPointValue, bool) {
+	coord := stream.shapeCoordinate(rank, ord)
+	if stream.kind == compactStreamCrossDelta && len(stream.data) >= vccCrossDeltaHdrBytes && stream.data[3]&vccStreamFlagDate == 0 {
+		refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
+		if refHole < hole && refHole < vccMaxRefHoles {
+			refCoord := vccRefs[refHole].shapeCoordinate(rank, ord)
+			if refVal, ok := vccRefs[refHole].vccIntAt(refCoord); ok {
+				if iv, _, ok := stream.decodeCrossDeltaAt(coord, refVal); ok {
+					return CompactPointValue{Kind: CompactPointInt64, IntVal: iv}, true
+				}
+			}
+		}
+		return CompactPointValue{}, false
+	}
+	start := len(*valueBuf)
+	out, ok := appendMaskHoleVCC1(*valueBuf, stream, hole, rank, ord, vccRefs)
+	if !ok {
+		return CompactPointValue{}, false
+	}
+	*valueBuf = out
+	return parseCompactPointRaw(out[start:])
+}
+
+func appendMaskHoleVCC1(
+	dst []byte,
+	stream compactStreamView,
+	hole, rank, ord int,
+	vccRefs *[vccMaxRefHoles]compactStreamView,
+) ([]byte, bool) {
+	coord := stream.shapeCoordinate(rank, ord)
+	switch stream.kind {
+	case compactStreamCrossDelta:
+		if len(stream.data) < vccCrossDeltaHdrBytes {
+			return dst, false
+		}
+		refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
+		if refHole >= hole || refHole >= vccMaxRefHoles {
+			return dst, false
+		}
+		refCoord := vccRefs[refHole].shapeCoordinate(rank, ord)
+		refVal, ok := vccRefs[refHole].vccIntAt(refCoord)
+		if !ok {
+			return dst, false
+		}
+		return stream.appendCrossDeltaAt(dst, coord, refVal)
+	case compactStreamCrossFD:
+		if len(stream.data) < vccCrossFDHdrBytes {
+			return dst, false
+		}
+		refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
+		if refHole >= hole || refHole >= vccMaxRefHoles {
+			return dst, false
+		}
+		refCoord := vccRefs[refHole].shapeCoordinate(rank, ord)
+		refID, ok := vccRefs[refHole].vccDictIDAt(refCoord)
+		if !ok {
+			return dst, false
+		}
+		return stream.appendCrossFDAt(dst, coord, refID)
+	default:
+		return stream.appendValue(dst, coord)
+	}
+}

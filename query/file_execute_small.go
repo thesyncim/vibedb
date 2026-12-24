@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const (
@@ -73,6 +75,30 @@ type fileSmallScan struct {
 	rawAllPaths []compiledPath
 	rawAllDst   [][]vibejson.RawValue
 	rawNumMap   []int
+
+	// Reusable scratch for direct mask-projected compact-stripe extraction.
+	maskProj        storeio.MaskProjectScratch
+	maskProjPlan    *plan
+	maskProjKeys    []string
+	maskValColMap   []int
+	maskNumColMap   []int
+	maskValNeedsRaw []bool
+	maskNumNeedsRaw []bool
+	maskText        []byte
+	maskSpans       []maskProjectedSpan
+	maskNumSpans    []maskProjectedSpan
+	maskRows        int
+	maskFellBack    bool
+	maskBatchFn     func(sc *storeio.MaskProjectScratch) error
+	maskRawFn       func(key, value []byte) error
+}
+
+type maskProjectedSpan struct {
+	col   int
+	row   int
+	start int
+	end   int
+	isStr bool
 }
 
 func (p *plan) runFileSmall(e *Exec, snapshot *durable.Snapshot, span *FileRangeSource, masks []store.Mask, opts normalizedFileOptions, stats *ExecStats, ordered bool) (bool, error) {
@@ -905,4 +931,425 @@ func (p *plan) runFileSmallAgg(
 		return true, err
 	}
 	return true, s.work.checkCanceled()
+}
+
+// tryRunFileMasksProjected executes a bounded single-table masked query by
+// decoding ONLY referenced column streams directly from each
+// CompactPrimaryStripeView without reconstructing untouched columns or
+// re-parsing JSON documents. Falls back cleanly (before publishing any result)
+// when any selected leaf has overlay records, overflow rows, union shapes,
+// escaped strings/keys, or duplicate top-level keys.
+func (p *plan) tryRunFileMasksProjected(
+	e *Exec,
+	snapshot *durable.Snapshot,
+	span *FileRangeSource,
+	masks []store.Mask,
+	opts normalizedFileOptions,
+	stats *ExecStats,
+) (bool, error) {
+	if len(p.valuePaths)+len(p.numPaths) == 0 || (p.hasLimit && p.limit == 0) {
+		return false, nil
+	}
+	if opts.batchRows > 0 && stats.CandidateRows > uint64(opts.batchRows) {
+		return false, nil
+	}
+	if !snapshot.HasDocumentLeaves() {
+		return false, nil
+	}
+	for _, path := range p.valuePaths {
+		if _, ok := rawTopLevelPathName(path); !ok {
+			return false, nil
+		}
+	}
+	for _, path := range p.numPaths {
+		if _, ok := rawTopLevelPathName(path); !ok {
+			return false, nil
+		}
+	}
+	if e.file.small == nil {
+		e.file.small = &fileSmallScan{}
+		e.file.small.row = e.file.small.appendRow
+	}
+	s := e.file.small
+	if s.maskBatchFn == nil {
+		s.maskBatchFn = s.onMaskProjectedBatch
+		s.maskRawFn = s.onMaskProjectedRaw
+	}
+	if s.maskProjPlan != p {
+		keys := s.maskProjKeys[:0]
+		valMap := resize(s.maskValColMap, len(p.valuePaths))
+		valRaw := resize(s.maskValNeedsRaw, len(p.valuePaths))
+		for i, vp := range p.valuePaths {
+			name := vp.name
+			found := -1
+			for j := range keys {
+				if keys[j] == name {
+					found = j
+					break
+				}
+			}
+			if found < 0 {
+				found = len(keys)
+				keys = append(keys, name)
+			}
+			valMap[i] = found
+			valRaw[i] = predicateNeedsRaw(p.where, i)
+		}
+		numMap := resize(s.maskNumColMap, len(p.numPaths))
+		numRaw := resize(s.maskNumNeedsRaw, len(p.numPaths))
+		for i, np := range p.numPaths {
+			name := np.name
+			found := -1
+			for j := range keys {
+				if keys[j] == name {
+					found = j
+					break
+				}
+			}
+			if found < 0 {
+				found = len(keys)
+				keys = append(keys, name)
+			}
+			numMap[i] = found
+			numRaw[i] = false
+		}
+		if len(keys) == 0 || len(keys) > 64 {
+			return false, nil
+		}
+		s.maskProjPlan = p
+		s.maskProjKeys = keys
+		s.maskValColMap = valMap
+		s.maskNumColMap = numMap
+		s.maskValNeedsRaw = valRaw
+		s.maskNumNeedsRaw = numRaw
+	}
+
+	s.p, s.e, s.stats, s.opts, s.ordered, s.covered, s.payload = p, e, *stats, opts, false, false, 0
+	s.maskText = s.maskText[:0]
+	s.maskSpans = s.maskSpans[:0]
+	s.maskNumSpans = s.maskNumSpans[:0]
+	s.maskRows = 0
+	s.maskFellBack = false
+	s.work.heapWorkParent = &e.Workspace.heapWorkBudget
+	s.work.heapWorkTextReserved = 0
+	s.work.cancel = e.Options.Cancel
+	s.work.eval.setWork(&e.Workspace.heapWorkBudget)
+	s.work.eval.bindTo(nil)
+	s.work.eval.bindMarks(nil)
+	s.work.eval.bindMatches(e.Workspace.matchQueries)
+	s.work.eval.bindCorrelations(e.Workspace.correlations)
+	w := &s.work
+	ctx := &w.ctx
+	ctx.s = nil
+	ctx.values = resize(ctx.values, len(p.valuePaths))
+	for i := range ctx.values {
+		ctx.values[i] = ctx.values[i][:0]
+	}
+	ctx.nums = resize(ctx.nums, len(p.numPaths))
+	for i := range ctx.nums {
+		ctx.nums[i].vals = ctx.nums[i].vals[:0]
+		ctx.nums[i].i64 = ctx.nums[i].i64[:0]
+		ctx.nums[i].nulls = ctx.nums[i].nulls[:0]
+		ctx.nums[i].rows = 0
+		ctx.nums[i].hasNulls = false
+		ctx.nums[i].denseInt = false
+	}
+	slot := &s.slots[0]
+	slot.byKey.reset()
+	clear(slot.groups)
+	slot.groups = slot.groups[:0]
+	slot.accs = resize(slot.accs, len(p.columns))
+	resetAggs(slot.accs)
+	s.arena.rewind()
+	s.span = span
+	defer func() {
+		s.span = nil
+		slot.byKey.reset()
+		clear(slot.groups)
+		slot.groups = slot.groups[:0]
+		clear(slot.accs)
+		s.arena.rewind()
+		clear(s.arena.heads)
+		for i := range ctx.values {
+			clear(ctx.values[i])
+			ctx.values[i] = ctx.values[i][:0]
+		}
+		for i := range ctx.nums {
+			clear(ctx.nums[i].vals)
+			ctx.nums[i].vals = ctx.nums[i].vals[:0]
+		}
+		*stats = s.stats
+		s.p, s.e = nil, nil
+		s.work.heapWorkParent = nil
+		s.work.eval.setWork(nil)
+		s.work.eval.bindCorrelations(nil)
+		s.work.cancel = nil
+	}()
+
+	var lower, upper []byte
+	var lowerExclusive bool
+	if span != nil {
+		lower, upper, lowerExclusive = span.lower, span.upper, span.lowerExclusive
+	}
+	var err error
+	e.file.overflow, err = snapshot.VisitMasksProjectedBounds(
+		masks, s.maskProjKeys, lower, upper, lowerExclusive,
+		&s.maskProj, e.file.overflow[:0], s.maskBatchFn, s.maskRawFn,
+	)
+	if errors.Is(err, errFileSmallDeclined) || s.maskFellBack {
+		s.stats.RowsScanned, s.stats.Batches, s.stats.PeakBatchRows, s.stats.PeakBatchBytes, s.stats.BufferedBytes = 0, 0, 0, 0, 0
+		return false, nil
+	}
+	if err != nil {
+		return true, err
+	}
+
+	rows := s.maskRows
+	ctx.rows = rows
+	s.stats.RowsScanned = uint64(rows)
+	s.stats.PeakBatchRows = rows
+	s.stats.Workers = 1
+	s.stats.Batches = 1
+
+	if rows == 0 {
+		switch {
+		case p.grouped:
+			e.Result, err = p.fileGroupResultInto(e.Result, nil, &e.Workspace)
+			return true, err
+		case p.singleRow:
+			if err := prepareResult(&e.Result, p, 1); err != nil {
+				return true, err
+			}
+			return true, p.fillAggregateCells(&e.Result, 0, slot.accs, nil, &e.Workspace)
+		default:
+			return true, prepareResult(&e.Result, p, 0)
+		}
+	}
+
+	// Resolve deferred string/raw spans now that s.maskText has finished growing.
+	w.text = w.text[:0]
+	for i := range s.maskSpans {
+		sp := s.maskSpans[i]
+		raw := s.maskText[sp.start:sp.end:sp.end]
+		if sp.isStr {
+			ctx.values[sp.col][sp.row] = scalar{
+				kind: kindString,
+				sval: byteview.String(raw[1 : len(raw)-1]),
+				raw:  raw,
+			}
+		} else {
+			ctx.values[sp.col][sp.row] = classifyRawInto(vibejson.RawValue{Src: raw}, &w.text)
+		}
+	}
+	for i := range s.maskNumSpans {
+		sp := s.maskNumSpans[i]
+		raw := s.maskText[sp.start:sp.end:sp.end]
+		ctx.nums[sp.col].vals[sp.row] = classifyRawInto(vibejson.RawValue{Src: raw}, &w.text)
+	}
+	for i := range ctx.nums {
+		ctx.nums[i].rows = rows
+	}
+
+	mode := filePartialBorrowed
+	if p.grouped || p.singleRow {
+		mode = filePartialDetached
+	}
+	part := filePartial{seq: 0}
+	if p.singleRow {
+		part.accs = slot.accs
+	}
+	part = p.reduceFilePartial(part, fileBatch{seq: 0}, w, slot, &s.arena, &e.Workspace.aggregateBudget, mode)
+	s.stats.BufferedBytes = max(s.stats.BufferedBytes, part.bytes)
+	if part.err != nil {
+		return true, part.err
+	}
+	switch {
+	case p.grouped:
+		e.Result, err = p.fileGroupResultInto(e.Result, part.groups, &e.Workspace)
+	case p.singleRow:
+		if err = prepareResult(&e.Result, p, 1); err == nil {
+			err = p.fillAggregateCells(&e.Result, 0, slot.accs, nil, &e.Workspace)
+		}
+	default:
+		e.Result, err = p.fileRowResultInto(e.Result, part.rows, e.Options.Cancel)
+	}
+	if err != nil {
+		return true, err
+	}
+	return true, s.work.checkCanceled()
+}
+
+func (s *fileSmallScan) onMaskProjectedRaw(_, _ []byte) error {
+	s.maskFellBack = true
+	return errFileSmallDeclined
+}
+
+func (s *fileSmallScan) onMaskProjectedBatch(sc *storeio.MaskProjectScratch) error {
+	if err := s.work.checkCanceled(); err != nil {
+		return err
+	}
+	nRows := sc.RowCount()
+	if nRows == 0 {
+		return nil
+	}
+	ctx := &s.work.ctx
+	base := s.maskRows
+	p := s.p
+	filterKeys := s.span != nil && s.span.keep.filter != nil
+	if !filterKeys {
+		// Fast column-major path: matches sc.Col(col, ri) memory layout and
+		// avoids per-cell slice capacity checks.
+		end := base + nRows
+		for ci := range p.valuePaths {
+			dst := resize(ctx.values[ci], end)
+			ctx.values[ci] = dst
+			colIdx := s.maskValColMap[ci]
+			needRaw := s.maskValNeedsRaw[ci]
+			for ri := range nRows {
+				cv := sc.Col(colIdx, ri)
+				switch cv.Kind {
+				case storeio.CompactPointInt64:
+					if !needRaw {
+						dst[base+ri] = scalar{kind: kindNumber, isInt: true, ival: cv.IntVal}
+					} else {
+						start := len(s.maskText)
+						s.maskText = strconv.AppendInt(s.maskText, cv.IntVal, 10)
+						s.maskSpans = append(s.maskSpans, maskProjectedSpan{
+							col: ci, row: base + ri, start: start, end: len(s.maskText),
+						})
+						dst[base+ri] = scalar{}
+					}
+				case storeio.CompactPointString:
+					start := len(s.maskText)
+					s.maskText = append(s.maskText, cv.Raw...)
+					s.maskSpans = append(s.maskSpans, maskProjectedSpan{
+						col: ci, row: base + ri, start: start, end: len(s.maskText), isStr: true,
+					})
+					dst[base+ri] = scalar{}
+				case storeio.CompactPointRaw:
+					start := len(s.maskText)
+					s.maskText = append(s.maskText, cv.Raw...)
+					s.maskSpans = append(s.maskSpans, maskProjectedSpan{
+						col: ci, row: base + ri, start: start, end: len(s.maskText),
+					})
+					dst[base+ri] = scalar{}
+				case storeio.CompactPointNull:
+					dst[base+ri] = scalar{kind: kindNull, raw: nullBytes}
+				case storeio.CompactPointBool:
+					if cv.BoolVal {
+						dst[base+ri] = scalar{kind: kindBool, bval: true, raw: trueBytes}
+					} else {
+						dst[base+ri] = scalar{kind: kindBool, bval: false, raw: falseBytes}
+					}
+				default:
+					dst[base+ri] = scalar{}
+				}
+			}
+		}
+		for ni := range p.numPaths {
+			dst := resize(ctx.nums[ni].vals, end)
+			ctx.nums[ni].vals = dst
+			colIdx := s.maskNumColMap[ni]
+			for ri := range nRows {
+				cv := sc.Col(colIdx, ri)
+				switch cv.Kind {
+				case storeio.CompactPointInt64:
+					dst[base+ri] = scalar{kind: kindNumber, isInt: true, ival: cv.IntVal}
+				case storeio.CompactPointString:
+					start := len(s.maskText)
+					s.maskText = append(s.maskText, cv.Raw...)
+					s.maskNumSpans = append(s.maskNumSpans, maskProjectedSpan{
+						col: ni, row: base + ri, start: start, end: len(s.maskText), isStr: true,
+					})
+					dst[base+ri] = scalar{}
+				case storeio.CompactPointRaw:
+					start := len(s.maskText)
+					s.maskText = append(s.maskText, cv.Raw...)
+					s.maskNumSpans = append(s.maskNumSpans, maskProjectedSpan{
+						col: ni, row: base + ri, start: start, end: len(s.maskText),
+					})
+					dst[base+ri] = scalar{}
+				case storeio.CompactPointNull:
+					dst[base+ri] = scalar{kind: kindNull, raw: nullBytes}
+				case storeio.CompactPointBool:
+					if cv.BoolVal {
+						dst[base+ri] = scalar{kind: kindBool, bval: true, raw: trueBytes}
+					} else {
+						dst[base+ri] = scalar{kind: kindBool, bval: false, raw: falseBytes}
+					}
+				default:
+					dst[base+ri] = scalar{}
+				}
+			}
+		}
+		s.maskRows = end
+		return nil
+	}
+	kept := 0
+	for ri := range nRows {
+		if !s.span.kept(sc.Key(ri)) {
+			continue
+		}
+		rowIdx := base + kept
+		kept++
+		for ci := range p.valuePaths {
+			cv := sc.Col(s.maskValColMap[ci], ri)
+			scVal, needSpan, isStr, spanRaw := convertMaskPointValue(cv, s.maskValNeedsRaw[ci], &s.maskText)
+			if needSpan {
+				s.maskSpans = append(s.maskSpans, maskProjectedSpan{
+					col: ci, row: rowIdx, start: spanRaw.start, end: spanRaw.end, isStr: isStr,
+				})
+			}
+			ctx.values[ci] = append(ctx.values[ci], scVal)
+		}
+		for ni := range p.numPaths {
+			cv := sc.Col(s.maskNumColMap[ni], ri)
+			scVal, needSpan, isStr, spanRaw := convertMaskPointValue(cv, false, &s.maskText)
+			if needSpan {
+				s.maskNumSpans = append(s.maskNumSpans, maskProjectedSpan{
+					col: ni, row: rowIdx, start: spanRaw.start, end: spanRaw.end, isStr: isStr,
+				})
+			}
+			ctx.nums[ni].vals = append(ctx.nums[ni].vals, scVal)
+		}
+	}
+	s.maskRows = base + kept
+	return nil
+}
+
+type rawSpanRange struct{ start, end int }
+
+func convertMaskPointValue(
+	cv storeio.CompactPointValue,
+	needsRaw bool,
+	textBuf *[]byte,
+) (scalar, bool, bool, rawSpanRange) {
+	switch cv.Kind {
+	case storeio.CompactPointMissing:
+		return scalar{}, false, false, rawSpanRange{}
+	case storeio.CompactPointNull:
+		return scalar{kind: kindNull, raw: nullBytes}, false, false, rawSpanRange{}
+	case storeio.CompactPointBool:
+		if cv.BoolVal {
+			return scalar{kind: kindBool, bval: true, raw: trueBytes}, false, false, rawSpanRange{}
+		}
+		return scalar{kind: kindBool, bval: false, raw: falseBytes}, false, false, rawSpanRange{}
+	case storeio.CompactPointInt64:
+		if !needsRaw {
+			return scalar{kind: kindNumber, isInt: true, ival: cv.IntVal}, false, false, rawSpanRange{}
+		}
+		start := len(*textBuf)
+		*textBuf = strconv.AppendInt(*textBuf, cv.IntVal, 10)
+		return scalar{}, true, false, rawSpanRange{start: start, end: len(*textBuf)}
+	case storeio.CompactPointString:
+		start := len(*textBuf)
+		*textBuf = append(*textBuf, cv.Raw...)
+		return scalar{}, true, true, rawSpanRange{start: start, end: len(*textBuf)}
+	case storeio.CompactPointRaw:
+		start := len(*textBuf)
+		*textBuf = append(*textBuf, cv.Raw...)
+		return scalar{}, true, false, rawSpanRange{start: start, end: len(*textBuf)}
+	default:
+		return scalar{}, false, false, rawSpanRange{}
+	}
 }
