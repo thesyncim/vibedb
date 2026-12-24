@@ -251,7 +251,7 @@ func BenchmarkAdaptiveMorselVsFixed(b *testing.B) {
 	const rightN = 131_072
 	right := make([]uint64, rightN)
 	for i := range rightN {
-		right[i] = uint64(i*2654435761 + 7)
+		right[i] = uint64(i)*2654435761 + 7
 	}
 	left := make([]uint64, leftN)
 	for i := range leftN {
