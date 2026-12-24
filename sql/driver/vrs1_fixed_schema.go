@@ -198,6 +198,10 @@ type stmtVRS1Cache struct {
 	cellRawArena   []byte
 	cellTextArena  []byte
 
+	// Reusable stmt-local scratch for direct PointPK reads on mutated tables.
+	dirtyRawBuf  []byte
+	dirtyTextBuf []byte
+
 	// Cached immutable work columns (for agg / filter / order-limit) and
 	// compiled exprjit programs keyed on immutable *durable.TableVRS1Index.
 	jitColsOwner  *durable.TableVRS1Index
