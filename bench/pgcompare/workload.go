@@ -13,17 +13,19 @@ import (
 
 // Config controls dataset size and timed iteration counts for RunComparison.
 type Config struct {
-	Items     int
-	Groups    int
-	Orders    int
-	OLTPIters int
-	OLAPIters int
-	FTSIters  int
-	WriteOps  int
-	Conns     int
-	ConcOps   int
-	Pipe      int
-	VDB1      bool
+	Items        int
+	Groups       int
+	Orders       int
+	OLTPIters    int
+	OLAPIters    int
+	FTSIters     int
+	WriteOps     int
+	Conns        int
+	ConcOps      int
+	Pipe         int
+	VDB1         bool
+	IsPostgres   bool
+	PGVacuumFull bool
 }
 
 // DefaultConfig returns a balanced live benchmark configuration that runs
@@ -53,11 +55,37 @@ type Metric struct {
 
 // EngineReport holds all measurements collected from one engine run.
 type EngineReport struct {
-	Engine    string
-	Metrics   []Metric
-	DataDirKB int64
-	PeakRSSKB int64
-	LoadNote  string
+	Engine              string
+	Metrics             []Metric
+	DataDirKB           int64
+	DataDirPostVacuumKB int64
+	PGVacuumDur         time.Duration
+	PeakRSSKB           int64
+	LoadNote            string
+}
+
+// VacuumFullAnalyzeStatements returns the PostgreSQL-only compaction and
+// statistics maintenance sequence covering every table in createSchema plus a
+// trailing CHECKPOINT. VibeDB never runs VACUUM.
+func VacuumFullAnalyzeStatements() []string {
+	return []string{
+		"VACUUM (FULL, ANALYZE) categories",
+		"VACUUM (FULL, ANALYZE) items",
+		"VACUUM (FULL, ANALYZE) orders",
+		"CHECKPOINT",
+	}
+}
+
+// VacuumFullAnalyzePG executes VacuumFullAnalyzeStatements on PostgreSQL and
+// returns the elapsed wall time.
+func VacuumFullAnalyzePG(c *PGClient) (time.Duration, error) {
+	t0 := time.Now()
+	for _, stmt := range VacuumFullAnalyzeStatements() {
+		if _, err := c.ExecSimple(stmt); err != nil {
+			return time.Since(t0), fmt.Errorf("%s: %w", stmt, err)
+		}
+	}
+	return time.Since(t0), nil
 }
 
 var ftsDocs = []string{
@@ -82,6 +110,11 @@ func SeedAndBenchmark(engine string, c *PGClient, cfg Config) ([]Metric, error) 
 	}
 	if _, err := c.ExecSimple("ANALYZE"); err != nil {
 		return nil, fmt.Errorf("%s ANALYZE: %w", engine, err)
+	}
+	if cfg.IsPostgres && cfg.PGVacuumFull {
+		if _, err := VacuumFullAnalyzePG(c); err != nil {
+			return nil, fmt.Errorf("%s post-seed VACUUM (FULL, ANALYZE) + CHECKPOINT: %w", engine, err)
+		}
 	}
 
 	var metrics []Metric
@@ -989,8 +1022,19 @@ func FormatComparisonTable(vibe, pg EngineReport) string {
 		if vibe.DataDirKB > 0 {
 			ratio = fmt.Sprintf("%.2fx smaller", float64(pg.DataDirKB)/float64(vibe.DataDirKB))
 		}
-		fmt.Fprintf(&sb, "| Storage: Data dir (`du -sk`) | %.2f MiB | %.2f MiB | %s | - |\n",
-			float64(vibe.DataDirKB)/1024.0, float64(pg.DataDirKB)/1024.0, ratio)
+		if pg.DataDirPostVacuumKB > 0 {
+			fmt.Fprintf(&sb, "| Storage: Data dir (pre-VACUUM FULL) | %.2f MiB | %.2f MiB | %s | - |\n",
+				float64(vibe.DataDirKB)/1024.0, float64(pg.DataDirKB)/1024.0, ratio)
+			postRatio := ""
+			if vibe.DataDirKB > 0 {
+				postRatio = fmt.Sprintf("%.2fx smaller", float64(pg.DataDirPostVacuumKB)/float64(vibe.DataDirKB))
+			}
+			fmt.Fprintf(&sb, "| Storage: Data dir (PG post-VACUUM FULL vs VibeDB no-VACUUM) | %.2f MiB | %.2f MiB | %s | - |\n",
+				float64(vibe.DataDirKB)/1024.0, float64(pg.DataDirPostVacuumKB)/1024.0, postRatio)
+		} else {
+			fmt.Fprintf(&sb, "| Storage: Data dir (`du -sk`) | %.2f MiB | %.2f MiB | %s | - |\n",
+				float64(vibe.DataDirKB)/1024.0, float64(pg.DataDirKB)/1024.0, ratio)
+		}
 	}
 	if vibe.PeakRSSKB > 0 || pg.PeakRSSKB > 0 {
 		ratio := ""

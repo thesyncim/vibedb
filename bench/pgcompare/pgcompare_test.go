@@ -4,6 +4,7 @@ import (
 	"errors"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +34,43 @@ func TestFormatComparisonTable(t *testing.T) {
 		if !strings.Contains(tbl, want) {
 			t.Fatalf("table missing %q:\n%s", want, tbl)
 		}
+	}
+}
+
+func TestFormatComparisonTablePostVacuum(t *testing.T) {
+	vibe := EngineReport{
+		Engine:    "vibedb",
+		DataDirKB: 2048,
+		PeakRSSKB: 32768,
+	}
+	pg := EngineReport{
+		Engine:              "PG (fsync)",
+		DataDirKB:           10240,
+		DataDirPostVacuumKB: 8192,
+		PGVacuumDur:         120 * time.Millisecond,
+		PeakRSSKB:           65536,
+	}
+	tbl := FormatComparisonTable(vibe, pg)
+	for _, want := range []string{
+		"| Storage: Data dir (pre-VACUUM FULL) | 2.00 MiB | 10.00 MiB | 5.00x smaller | - |",
+		"| Storage: Data dir (PG post-VACUUM FULL vs VibeDB no-VACUUM) | 2.00 MiB | 8.00 MiB | 4.00x smaller | - |",
+	} {
+		if !strings.Contains(tbl, want) {
+			t.Fatalf("post-vacuum table missing %q:\n%s", want, tbl)
+		}
+	}
+}
+
+func TestVacuumFullAnalyzeStatements(t *testing.T) {
+	want := []string{
+		"VACUUM (FULL, ANALYZE) categories",
+		"VACUUM (FULL, ANALYZE) items",
+		"VACUUM (FULL, ANALYZE) orders",
+		"CHECKPOINT",
+	}
+	got := VacuumFullAnalyzeStatements()
+	if !slices.Equal(got, want) {
+		t.Fatalf("VacuumFullAnalyzeStatements() = %v, want %v", got, want)
 	}
 }
 
