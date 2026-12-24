@@ -9,7 +9,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -45,8 +44,10 @@ var (
 // CRC32C-verified VRS1 columnar stripe backed by storeio.CompactVRT1Stripe.
 //
 // When pkCol >= 0 and the table rows are strictly ascending by that int64 column,
-// LookupInt64Key performs O(log N) binary search over pkVals with zero extra
-// key bytes on disk and zero warm allocations.
+// LookupInt64Key and LookupInt64Range use an inline VLI2 learned PGM-Index
+// (epsilon=16, built at seal/load time with zero background goroutines) for
+// 1-probe multiply-add + bounded local search, falling back safely to inline
+// binary search for tiny or non-monotonic tables.
 type TableVRS1Index struct {
 	Identity    SnapshotIdentity
 	RowCount    int
@@ -55,7 +56,10 @@ type TableVRS1Index struct {
 	schema      *TypedTupleSchema
 	rawStripe   []byte
 	stripe      storeio.CompactVRT1Stripe
-	pkVals      []int64 // in-memory projected PK column for O(log N) binary search (0 B on disk)
+	pkVals      []int64 // in-memory projected PK column (0 B extra on disk)
+	pgmRaw      []byte  // serialized VLI2 learned PGM-Index backing pgmView
+	pgmView     storeio.VLI2View
+	hasPGM      bool
 	baseKeyKind vrs1BaseKeyKind
 	delta       atomic.Pointer[VRS1DeltaOverlay]
 	colView     atomic.Pointer[colview.TableView]
@@ -556,32 +560,98 @@ func (idx *TableVRS1Index) WireBytes() int {
 	return tableVRS1HdrLen + len(idx.rawStripe) + tableVRS1CRCLen
 }
 
-// LookupInt64Key performs O(log N) binary search over the table's strictly ascending
-// int64 primary key column with zero allocations and zero JSON parsing.
+// vrs1PGMMinRows skips learned PGM-Index construction on tiny tables where
+// inline binary search is already <= 6 cache-line probes with zero extra bytes.
+const vrs1PGMMinRows = 64
+
+// LookupInt64Key performs learned VLI2 PGM-Index lookup (1-probe multiply-add +
+// bounded ±epsilon search) over the table's strictly ascending int64 primary key
+// column, falling back to inline binary search for tiny tables. Zero allocations.
 func (idx *TableVRS1Index) LookupInt64Key(target int64) (int, bool, error) {
 	if idx == nil || idx.PKCol < 0 || len(idx.pkVals) != idx.RowCount {
 		return -1, false, ErrTableVRS1Schema
 	}
 	vals := idx.pkVals
-	pos := sort.Search(len(vals), func(i int) bool { return vals[i] >= target })
-	if pos < len(vals) && vals[pos] == target {
-		return pos, true, nil
+	if len(vals) == 0 {
+		return -1, false, nil
+	}
+	if idx.hasPGM {
+		pos, ok := idx.pgmView.SearchInt64(vals, target)
+		if ok {
+			return pos, true, nil
+		}
+		return -1, false, nil
+	}
+	lo, hi := 0, len(vals)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if vals[mid] < target {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(vals) && vals[lo] == target {
+		return lo, true, nil
 	}
 	return -1, false, nil
 }
 
-// LookupInt64Range returns the half-open row range [lo, hi) with minPK <= pk <= maxPK.
+// LookupInt64Range returns the half-open row range [lo, hi) with minPK <= pk <= maxPK
+// using the inline VLI2 PGM-Index (or inline binary search for tiny tables). Zero allocations.
 func (idx *TableVRS1Index) LookupInt64Range(minPK, maxPK int64) (int, int, error) {
 	if idx == nil || idx.PKCol < 0 || len(idx.pkVals) != idx.RowCount {
 		return 0, 0, ErrTableVRS1Schema
 	}
-	if maxPK < minPK {
+	if maxPK < minPK || len(idx.pkVals) == 0 {
 		return 0, 0, nil
 	}
 	vals := idx.pkVals
-	lo := sort.Search(len(vals), func(i int) bool { return vals[i] >= minPK })
-	hi := sort.Search(len(vals), func(i int) bool { return vals[i] > maxPK })
+	if idx.hasPGM {
+		lo := idx.pgmView.LowerBoundInt64(vals, minPK)
+		var hi int
+		if maxPK == math.MaxInt64 {
+			hi = len(vals)
+		} else {
+			hi = idx.pgmView.LowerBoundInt64(vals, maxPK+1)
+		}
+		if hi < lo {
+			hi = lo
+		}
+		return lo, hi, nil
+	}
+	lo, r := 0, len(vals)
+	for lo < r {
+		mid := int(uint(lo+r) >> 1)
+		if vals[mid] < minPK {
+			lo = mid + 1
+		} else {
+			r = mid
+		}
+	}
+	hi, r := lo, len(vals)
+	for hi < r {
+		mid := int(uint(hi+r) >> 1)
+		if vals[mid] <= maxPK {
+			hi = mid + 1
+		} else {
+			r = mid
+		}
+	}
 	return lo, hi, nil
+}
+
+// HasPGMIndex reports whether idx currently serves PK lookups via VLI2 PGM-Index.
+func (idx *TableVRS1Index) HasPGMIndex() bool {
+	return idx != nil && idx.hasPGM
+}
+
+// PGMBytes returns the serialized size of the attached VLI2 PGM-Index (0 if fallback).
+func (idx *TableVRS1Index) PGMBytes() int {
+	if idx == nil || !idx.hasPGM {
+		return 0
+	}
+	return len(idx.pgmRaw)
 }
 
 // ReadRowInt64 reads one int64/timestamp cell directly from the VRS1 stripe.
@@ -829,6 +899,9 @@ func finalizeTableVRS1Index(id SnapshotIdentity, schema *TypedTupleSchema, pkCol
 	rowCount := stripe.RowCount()
 	effectivePK := -1
 	var pkVals []int64
+	var pgmRaw []byte
+	var pgmView storeio.VLI2View
+	var hasPGM bool
 	if pkCol >= 0 && pkCol < len(schema.cols) {
 		k := schema.cols[pkCol].kind
 		if (k == TypedColInt64 || k == TypedColTimestamp) && rowCount > 0 {
@@ -849,6 +922,13 @@ func finalizeTableVRS1Index(id SnapshotIdentity, schema *TypedTupleSchema, pkCol
 				if ok {
 					effectivePK = pkCol
 					pkVals = vals
+					if len(vals) >= vrs1PGMMinRows {
+						if raw, view, vErr := storeio.BuildVLI2Int64Into(nil, vals, storeio.VLI2DefaultEpsilon); vErr == nil && view.Len() == uint64(len(vals)) {
+							pgmRaw = raw
+							pgmView = view
+							hasPGM = true
+						}
+					}
 				}
 			}
 			putVRS1PKNullBuf(nullBuf)
@@ -865,6 +945,9 @@ func finalizeTableVRS1Index(id SnapshotIdentity, schema *TypedTupleSchema, pkCol
 		rawStripe:  rawStripe,
 		stripe:     stripe,
 		pkVals:     pkVals,
+		pgmRaw:     pgmRaw,
+		pgmView:    pgmView,
+		hasPGM:     hasPGM,
 	}, nil
 }
 
@@ -1303,6 +1386,9 @@ func DecodeTableVRS1Into(src []byte, schema *TypedTupleSchema, pkCol int, out *T
 	out.rawStripe = decoded.rawStripe
 	out.stripe = decoded.stripe
 	out.pkVals = decoded.pkVals
+	out.pgmRaw = decoded.pgmRaw
+	out.pgmView = decoded.pgmView
+	out.hasPGM = decoded.hasPGM
 	out.baseKeyKind = decoded.baseKeyKind
 	out.delta.Store(nil)
 	out.colView.Store(nil)
