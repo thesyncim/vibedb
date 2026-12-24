@@ -182,10 +182,69 @@ func (c *statementCTE) markInsertDocumentOutput(
 	}
 }
 
+func collectReachableCTEs(root *sqlast.SelectStmt) map[*sqlast.SelectStmt]struct{} {
+	if root == nil || root.With == nil {
+		return nil
+	}
+	seen := make(map[*sqlast.SelectStmt]struct{}, len(root.With.CTEs))
+	queue := []*sqlast.SelectStmt{root}
+	enqueue := func(q *sqlast.SelectStmt) {
+		if q == nil || q == root {
+			return
+		}
+		if _, ok := seen[q]; ok {
+			return
+		}
+		seen[q] = struct{}{}
+		queue = append(queue, q)
+	}
+	var walkSet func(e *sqlast.SetExpr)
+	walkSet = func(e *sqlast.SetExpr) {
+		if e == nil {
+			return
+		}
+		switch e.Kind {
+		case sqlast.SetSelectExpr:
+			enqueue(e.Select)
+		case sqlast.SetTableExpr:
+			if e.Table != nil && (e.Table.Ref.Kind == sqlast.RelationCTE || e.Table.Ref.Kind == sqlast.RelationDerived) {
+				enqueue(e.Table.Ref.Query)
+			}
+		case sqlast.SetBinaryExpr:
+			walkSet(e.Left)
+			walkSet(e.Right)
+		case sqlast.SetGroupExpr:
+			walkSet(e.Child)
+		}
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur.Set != nil {
+			walkSet(cur.Set.Root)
+		}
+		for i := range cur.From {
+			ref := &cur.From[i]
+			if ref.Kind == sqlast.RelationCTE || ref.Kind == sqlast.RelationDerived {
+				enqueue(ref.Query)
+			}
+		}
+		_ = sqlast.EachSubquery(cur, func(sub *sqlast.SelectStmt) error {
+			enqueue(sub)
+			return nil
+		})
+	}
+	return seen
+}
+
 func (s *Statement) prepareCTEDefinitions(argBase int) error {
 	catalog := s.cteCatalog()
 	if catalog == nil || s.tree.With == nil {
 		return nil
+	}
+	var reachable map[*sqlast.SelectStmt]struct{}
+	if s.tableColumns != nil {
+		reachable = collectReachableCTEs(s.tree)
 	}
 	for i := range s.tree.With.CTEs {
 		definition := &s.tree.With.CTEs[i]
@@ -201,10 +260,17 @@ func (s *Statement) prepareCTEDefinitions(argBase int) error {
 		// binding means the body cannot reference itself, while nested local WITH
 		// clauses may legitimately resolve earlier definitions in this catalog.
 		catalog.defs = append(catalog.defs, def)
+		mode := s.childPrepareMode(s.preserveDocumentUnknown, false)
+		if reachable != nil {
+			if _, ok := reachable[definition.Query]; !ok {
+				mode.tableColumns = nil
+				mode.relationJoin = false
+			}
+		}
 		child, err := prepareTreeInContext(
 			s.text, definition.Query, 0, catalog, def.argBase,
 			s.parameterTypeHints,
-			s.childPrepareMode(s.preserveDocumentUnknown, false),
+			mode,
 		)
 		if err != nil {
 			return err

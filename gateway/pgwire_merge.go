@@ -81,6 +81,9 @@ func (s *postgresSession) prepareMerge(
 			if s.backend.Write == nil {
 				return nil, driver.ErrReadOnlyTransaction
 			}
+			if err := s.checkPlanRBAC(ctx, driver.ExtractStatementRBAC(parsed)); err != nil {
+				return nil, err
+			}
 			return nil, sqlast.NewFeatureNotSupportedError(text, 0, "MERGE requires distributed transactions")
 		}
 	}

@@ -2032,10 +2032,14 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 	s.rawColwire.Populated = false
 	s.rawColwire.IsCWPT = false
 	s.rawColwire.Buf = s.rawColwire.Buf[:0]
+	var rawTarget *shardservice.RawColwireTarget
+	if rows.WireDirectAllowed() {
+		rawTarget = &s.rawColwire
+	}
 	s.directTarget = shardservice.DirectSQLTarget{
 		Result:     &s.materialized,
 		Arena:      &s.materializedArena,
-		RawColwire: &s.rawColwire,
+		RawColwire: rawTarget,
 	}
 	queryCtx := ctx
 	if rows.StreamingAllowed() && !p.explain {

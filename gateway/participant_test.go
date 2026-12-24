@@ -83,13 +83,13 @@ func TestTxnReadLogNoscanAndOperations(t *testing.T) {
 	for _, l := range logs {
 		releaseTxnReadLog(l)
 	}
-	t.Logf("1000x64 txnReadLog: HeapObjects %d -> %d (+%d, %.2f/log)",
+	var delta int64 = int64(after.HeapObjects) - int64(before.HeapObjects)
+	t.Logf("1000x64 txnReadLog: HeapObjects %d -> %d (%+d, %.2f/log)",
 		before.HeapObjects, after.HeapObjects,
-		after.HeapObjects-before.HeapObjects,
-		float64(after.HeapObjects-before.HeapObjects)/1000.0)
-	if after.HeapObjects-before.HeapObjects > 5000 {
+		delta, float64(delta)/1000.0)
+	if delta > 5000 {
 		t.Fatalf("unexpected heap objects delta=%d (expected <= 5000 pointer-free slabs)",
-			after.HeapObjects-before.HeapObjects)
+			delta)
 	}
 }
 
