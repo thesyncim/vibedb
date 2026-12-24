@@ -7,7 +7,7 @@ import (
 	"hash/crc32"
 	"math"
 	"math/bits"
-	"sort"
+	"sync"
 )
 
 // Table-level MDL Bayes-net conditional code domain model (in-degree <= 2,
@@ -137,6 +137,42 @@ func SelectOptimalBitWidth(rankHist []uint32, n int, cardY uint32) (bestB uint8,
 	return bestB, bestCost, eps
 }
 
+type condLearnScratch struct {
+	margEnt   []float64
+	margOrder [][]uint32
+	counts    []uint32
+	used      []bool
+	ctxCounts []uint32
+	tbl       []uint32
+	arena     []uint32
+	rankOff   []uint32
+	inv       []uint32
+	rankHist  []uint32
+	sortTmp   []uint32
+}
+
+var condLearnPool = sync.Pool{
+	New: func() any { return &condLearnScratch{} },
+}
+
+func growU32Zero(s []uint32, n int) []uint32 {
+	if cap(s) < n {
+		return make([]uint32, n)
+	}
+	out := s[:n]
+	clear(out)
+	return out
+}
+
+func cloneU32Slice(src []uint32) []uint32 {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([]uint32, len(src))
+	copy(dst, src)
+	return dst
+}
+
 // LearnCondModel learns a table-level MDL Bayes-net DAG over dictionary-coded
 // columns. All columns must have identical row length n.
 func LearnCondModel(cols [][]uint32, cards []uint32, opts CondLearnOptions) (*CondModel, error) {
@@ -188,23 +224,44 @@ func LearnCondModel(cols [][]uint32, cards []uint32, opts CondLearnOptions) (*Co
 		return model, nil
 	}
 
-	// Precompute marginal entropy & ordering per column.
-	margEnt := make([]float64, mCols)
-	margOrder := make([][]uint32, mCols)
+	sc := condLearnPool.Get().(*condLearnScratch)
+	defer condLearnPool.Put(sc)
+
+	// Precompute marginal entropy & ordering per column using pooled scratch.
+	if cap(sc.margEnt) < mCols {
+		sc.margEnt = make([]float64, mCols)
+	} else {
+		sc.margEnt = sc.margEnt[:mCols]
+	}
+	if cap(sc.margOrder) < mCols {
+		grown := make([][]uint32, mCols)
+		copy(grown, sc.margOrder)
+		sc.margOrder = grown
+	} else {
+		sc.margOrder = sc.margOrder[:mCols]
+	}
+	if cap(sc.used) < mCols {
+		sc.used = make([]bool, mCols)
+	} else {
+		sc.used = sc.used[:mCols]
+		clear(sc.used)
+	}
+	margEnt := sc.margEnt
+	margOrder := sc.margOrder
+	used := sc.used
 	for c := range mCols {
-		counts := make([]uint32, cards[c])
+		sc.counts = growU32Zero(sc.counts, int(cards[c]))
 		for _, v := range cols[c] {
 			if v < cards[c] {
-				counts[v]++
+				sc.counts[v]++
 			}
 		}
-		margEnt[c] = shannonEntropy(counts, n)
-		margOrder[c] = sortedCodesByCount(counts)
+		margEnt[c] = shannonEntropy(sc.counts, n)
+		margOrder[c] = sortedCodesByCountInto(margOrder[c], sc.counts)
 	}
 
 	// Greedy edge selection sorted by positive net MDL gain while maintaining
 	// acyclicity and depth <= MaxDepth.
-	used := make([]bool, mCols)
 	for range mCols {
 		bestChild := -1
 		var bestEdge CondEdge
@@ -227,12 +284,14 @@ func LearnCondModel(cols [][]uint32, cards []uint32, opts CondLearnOptions) (*Co
 				if cards[p0] > 4096 || wouldCreateCycleOrExceedDepth(model, child, p0, -1, opts.MaxDepth) {
 					continue
 				}
-				cand, gain := evalCandidateEdge(cols, cards, child, p0, -1, margEnt[child], margOrder[child], opts.MinSupport, heat, baseBits)
+				cand, gain := evalCandidateEdge(cols, cards, child, p0, -1, margEnt[child], margOrder[child], opts.MinSupport, heat, baseBits, sc)
 				if gain > 0 && (bestChild < 0 ||
 					(cand.BitWidth == 0 && bestEdge.BitWidth > 0 && gain >= bestGain*0.98) ||
 					(!(bestEdge.BitWidth == 0 && cand.BitWidth > 0 && bestGain >= gain*0.98) && gain > bestGain)) {
 					bestGain = gain
 					bestChild = child
+					cand.RankOff = cloneU32Slice(cand.RankOff)
+					cand.Arena = cloneU32Slice(cand.Arena)
 					bestEdge = cand
 				}
 			}
@@ -253,10 +312,12 @@ func LearnCondModel(cols [][]uint32, cards []uint32, opts CondLearnOptions) (*Co
 						if wouldCreateCycleOrExceedDepth(model, child, p0, p1, opts.MaxDepth) {
 							continue
 						}
-						cand, gain := evalCandidateEdge(cols, cards, child, p0, p1, margEnt[child], margOrder[child], opts.MinSupport, heat, baseBits)
+						cand, gain := evalCandidateEdge(cols, cards, child, p0, p1, margEnt[child], margOrder[child], opts.MinSupport, heat, baseBits, sc)
 						if gain > bestGain {
 							bestGain = gain
 							bestChild = child
+							cand.RankOff = cloneU32Slice(cand.RankOff)
+							cand.Arena = cloneU32Slice(cand.Arena)
 							bestEdge = cand
 						}
 					}
@@ -282,6 +343,7 @@ func evalCandidateEdge(
 	minSupport int,
 	heatPenBit float64,
 	baseFlatBits float64,
+	sc *condLearnScratch,
 ) (CondEdge, float64) {
 	n := len(cols[child])
 	cardY := cards[child]
@@ -297,8 +359,10 @@ func evalCandidateEdge(
 	if uint64(nCtx)*uint64(cardY) > 1<<20 {
 		return CondEdge{}, -1
 	}
-	ctxCounts := make([]uint32, nCtx)
-	tbl := make([]uint32, nCtx*int(cardY))
+	ctxCounts := growU32Zero(sc.ctxCounts, nCtx)
+	tbl := growU32Zero(sc.tbl, nCtx*int(cardY))
+	sc.ctxCounts = ctxCounts
+	sc.tbl = tbl
 	for r := range n {
 		ctx := int(cols[p0][r])
 		if p1 >= 0 {
@@ -310,9 +374,9 @@ func evalCandidateEdge(
 	}
 
 	// Build arena with marginal backoff at offset 0 for low-support contexts.
-	arena := make([]uint32, 0, int(cardY)*4)
-	arena = append(arena, margOrder...)
-	rankOff := make([]uint32, nCtx)
+	arena := append(sc.arena[:0], margOrder...)
+	rankOff := growU32Zero(sc.rankOff, nCtx)
+	sc.rankOff = rankOff
 	supported := 0
 	condH := 0.0
 	for ctx := range nCtx {
@@ -327,14 +391,17 @@ func evalCandidateEdge(
 		condH += (float64(cnt) / float64(n)) * shannonEntropy(rowCounts, int(cnt))
 		off := uint32(len(arena))
 		rankOff[ctx] = off
-		arena = append(arena, sortedCodesByCount(rowCounts)...)
+		sc.sortTmp = sortedCodesByCountInto(sc.sortTmp, rowCounts)
+		arena = append(arena, sc.sortTmp...)
 	}
+	sc.arena = arena
 	if supported == 0 {
 		return CondEdge{}, -1
 	}
 
 	// Build inverse rank map for computing rank histogram across all rows.
-	inv := make([]uint32, nCtx*int(cardY))
+	inv := growU32Zero(sc.inv, nCtx*int(cardY))
+	sc.inv = inv
 	for ctx := range nCtx {
 		off := rankOff[ctx]
 		list := arena[off : off+cardY]
@@ -343,7 +410,8 @@ func evalCandidateEdge(
 			inv[base+int(code)] = uint32(rk)
 		}
 	}
-	rankHist := make([]uint32, cardY)
+	rankHist := growU32Zero(sc.rankHist, int(cardY))
+	sc.rankHist = rankHist
 	for r := range n {
 		ctx := int(cols[p0][r])
 		if p1 >= 0 {
@@ -405,19 +473,36 @@ func shannonEntropy(counts []uint32, total int) float64 {
 	return h
 }
 
-func sortedCodesByCount(counts []uint32) []uint32 {
-	out := make([]uint32, len(counts))
-	for i := range counts {
-		out[i] = uint32(i)
+func sortedCodesByCountInto(dst, counts []uint32) []uint32 {
+	n := len(counts)
+	if cap(dst) < n {
+		dst = make([]uint32, n)
+	} else {
+		dst = dst[:n]
 	}
-	sort.Slice(out, func(i, j int) bool {
-		ci, cj := counts[out[i]], counts[out[j]]
-		if ci != cj {
-			return ci > cj
+	for i := range n {
+		dst[i] = uint32(i)
+	}
+	// Deterministic zero-alloc shellsort (descending count, ascending code).
+	// Avoids sort.Slice's reflectlite.Swapper allocation on every call.
+	for gap := n >> 1; gap > 0; gap >>= 1 {
+		for i := gap; i < n; i++ {
+			v := dst[i]
+			cv := counts[v]
+			j := i
+			for j >= gap {
+				prev := dst[j-gap]
+				cp := counts[prev]
+				if cp > cv || (cp == cv && prev < v) {
+					break
+				}
+				dst[j] = prev
+				j -= gap
+			}
+			dst[j] = v
 		}
-		return out[i] < out[j]
-	})
-	return out
+	}
+	return dst
 }
 
 func wouldCreateCycleOrExceedDepth(m *CondModel, child, p0, p1, maxDepth int) bool {

@@ -6,6 +6,8 @@ import (
 	"hash/crc32"
 	"math"
 	"math/bits"
+	"slices"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -110,6 +112,44 @@ func alpDecodeVal(enc int64, exp, fac uint8) float64 {
 	return float64(enc) / alpPow10[exp-fac]
 }
 
+// alpEncodeScratch holds pooled reusable buffers for zero-alloc warm AFM1 encoding.
+type alpEncodeScratch struct {
+	rans       storeio.RANSScratch
+	raw        []byte
+	tx         []byte
+	bestBody   []byte
+	ransBuf    []byte
+	encs       []int64
+	deltas     []int64
+	patchIdx   []uint32
+	patchBits  []uint64
+	alpBest    []byte
+	alpTrial   []byte
+	deltasU    []uint64
+	packedData []byte
+	byteRaw    []byte
+	comp       []byte
+	streamOut  []byte
+}
+
+var alpEncodePool = sync.Pool{
+	New: func() any { return &alpEncodeScratch{} },
+}
+
+func growU32(s []uint32, n int) []uint32 {
+	if cap(s) < n {
+		return make([]uint32, n)
+	}
+	return s[:n]
+}
+
+func growU64(s []uint64, n int) []uint64 {
+	if cap(s) < n {
+		return make([]uint64, n)
+	}
+	return s[:n]
+}
+
 // MarshalALPInto encodes vals into a bit-exact, Castagnoli CRC32C-protected
 // AFM1 frame appended to dst[:0]. Strict MDL selection guarantees the output
 // never exceeds raw (8*len(vals) + 28 bytes).
@@ -137,46 +177,58 @@ func MarshalALPInto(dst []byte, vals []float64) []byte {
 		return out
 	}
 
-	// Baseline raw payload (always valid, guarantees zero expansion).
-	raw := make([]byte, n*8)
+	sc := alpEncodePool.Get().(*alpEncodeScratch)
+	defer alpEncodePool.Put(sc)
+	return marshalALPWithScratchInto(dst, vals, sc)
+}
+
+func marshalALPWithScratchInto(dst []byte, vals []float64, sc *alpEncodeScratch) []byte {
+	n := len(vals)
+	raw := growBytes(sc.raw, n*8)
 	for i, v := range vals {
 		binary.LittleEndian.PutUint64(raw[i*8:], math.Float64bits(v))
 	}
+	sc.raw = raw
+	bestBody := growBytes(sc.bestBody, len(raw))
+	copy(bestBody, raw)
 	bestMode := afmModeRaw
 	var bestExp, bestFac uint8
 	var bestPatches uint32
-	bestBody := raw
 
 	consider := func(mode, exp, fac uint8, patches uint32, body []byte) {
 		if len(body) > 0 && len(body) < len(bestBody) {
-			bestMode, bestExp, bestFac, bestPatches, bestBody = mode, exp, fac, patches, body
+			bestMode, bestExp, bestFac, bestPatches = mode, exp, fac, patches
+			bestBody = append(bestBody[:0], body...)
 		}
 	}
 
-	var rsc storeio.RANSScratch
-
 	// Candidate 1: direct VRA1 over raw IEEE-754 bytes.
-	if c, _, err := storeio.EncodeRANSInto(nil, raw, &rsc); err == nil {
+	if c, _, err := storeio.EncodeRANSInto(sc.ransBuf[:0], raw, &sc.rans); err == nil {
+		sc.ransBuf = c
 		consider(afmModeRANS, 0, 0, 0, c)
 	}
 
 	// Candidate 2: byte-transposed order-1 XOR + VRA1.
 	if n > 1 {
-		tx := make([]byte, n*8)
+		tx := growBytes(sc.tx, n*8)
+		sc.tx = tx
 		transposeXORBytes(tx, raw, n, false)
-		if c, _, err := storeio.EncodeRANSInto(nil, tx, &rsc); err == nil {
+		if c, _, err := storeio.EncodeRANSInto(sc.ransBuf[:0], tx, &sc.rans); err == nil {
+			sc.ransBuf = c
 			consider(afmModeByteXORRANS, 0, 0, 0, c)
 		}
 		transposeXORBytes(tx, raw, n, true)
-		if c, _, err := storeio.EncodeRANSInto(nil, tx, &rsc); err == nil {
+		if c, _, err := storeio.EncodeRANSInto(sc.ransBuf[:0], tx, &sc.rans); err == nil {
+			sc.ransBuf = c
 			consider(afmModeByteDeltaRANS, 0, 0, 0, c)
 		}
 	}
 
 	// Candidate 3: Lossless ALP decimal scaling + FOR/Delta-FOR + VRA1 + exact bit patches.
-	if body, exp, fac, pCnt, ok := tryEncodeALP(vals, &rsc); ok {
+	if body, exp, fac, pCnt, ok := tryEncodeALP(vals, sc); ok {
 		consider(afmModeALP, exp, fac, pCnt, body)
 	}
+	sc.bestBody = bestBody
 
 	out := growBytes(dst, afmHdrLen+len(bestBody)+afmCRCLen)
 	copy(out[afmHdrLen:], bestBody)
@@ -225,7 +277,7 @@ type alpCand struct {
 	hits int
 }
 
-func tryEncodeALP(vals []float64, rsc *storeio.RANSScratch) ([]byte, uint8, uint8, uint32, bool) {
+func tryEncodeALP(vals []float64, sc *alpEncodeScratch) ([]byte, uint8, uint8, uint32, bool) {
 	n := len(vals)
 	sampleLen := min(n, 64)
 	step := max(1, n/sampleLen)
@@ -253,13 +305,16 @@ func tryEncodeALP(vals []float64, rsc *storeio.RANSScratch) ([]byte, uint8, uint
 		return nil, 0, 0, 0, false
 	}
 
-	var best []byte
+	haveBest := false
 	var bestExp, bestFac uint8
 	var bestPatches uint32
-	encs := make([]int64, n)
-	deltas := make([]int64, n)
-	var patchIdx []uint32
-	var patchBits []uint64
+	encs := growInt64(sc.encs, n)
+	deltas := growInt64(sc.deltas, n)
+	sc.encs = encs
+	sc.deltas = deltas
+	patchIdx := sc.patchIdx[:0]
+	patchBits := sc.patchBits[:0]
+	best := sc.alpBest[:0]
 
 	for _, cand := range top {
 		if cand.hits == 0 {
@@ -297,7 +352,7 @@ func tryEncodeALP(vals []float64, rsc *storeio.RANSScratch) ([]byte, uint8, uint
 			continue
 		}
 		// Race subFOR vs subDeltaFOR.
-		for _, sub := range []uint8{afmSubFOR, afmSubDeltaFOR} {
+		for _, sub := range [2]uint8{afmSubFOR, afmSubDeltaFOR} {
 			src := encs
 			if sub == afmSubDeltaFOR {
 				deltas[0] = encs[0]
@@ -306,13 +361,13 @@ func tryEncodeALP(vals []float64, rsc *storeio.RANSScratch) ([]byte, uint8, uint
 				}
 				src = deltas
 			}
-			pay := encodeALPIntStream(src, sub, rsc)
+			pay := encodeALPIntStream(src, sub, sc)
 			// Append exact patch table: [patchIdx u32...][patchBits u64...].
 			total := len(pay) + len(patchIdx)*12
-			if best != nil && total >= len(best) {
+			if haveBest && total >= len(best) {
 				continue
 			}
-			buf := make([]byte, total)
+			buf := growBytes(sc.alpTrial, total)
 			copy(buf, pay)
 			po := len(pay)
 			for i, pi := range patchIdx {
@@ -322,11 +377,16 @@ func tryEncodeALP(vals []float64, rsc *storeio.RANSScratch) ([]byte, uint8, uint
 			for i, pb := range patchBits {
 				binary.LittleEndian.PutUint64(buf[bo+i*8:], pb)
 			}
-			best = buf
+			sc.alpTrial = buf
+			best = append(best[:0], buf...)
+			haveBest = true
 			bestExp, bestFac, bestPatches = cand.exp, cand.fac, uint32(len(patchIdx))
 		}
 	}
-	if best == nil {
+	sc.patchIdx = patchIdx
+	sc.patchBits = patchBits
+	sc.alpBest = best
+	if !haveBest {
 		return nil, 0, 0, 0, false
 	}
 	return best, bestExp, bestFac, bestPatches, true
@@ -334,7 +394,7 @@ func tryEncodeALP(vals []float64, rsc *storeio.RANSScratch) ([]byte, uint8, uint
 
 // encodeALPIntStream encodes src as [subMode:1][flags:1][base:8][width:1][dataLen:4][data].
 // flags bit0 = bit-packed, bit1 = VRA1-compressed byte-aligned deltas.
-func encodeALPIntStream(src []int64, subMode uint8, rsc *storeio.RANSScratch) []byte {
+func encodeALPIntStream(src []int64, subMode uint8, sc *alpEncodeScratch) []byte {
 	n := len(src)
 	mn, mx := src[0], src[0]
 	for _, v := range src[1:] {
@@ -349,48 +409,59 @@ func encodeALPIntStream(src []int64, subMode uint8, rsc *storeio.RANSScratch) []
 	bw := uint8(bits.Len64(span))
 	wb := uint8((int(bw) + 7) / 8)
 
-	var hdr [15]byte
-	hdr[0] = subMode
-	binary.LittleEndian.PutUint64(hdr[2:10], uint64(mn))
+	out := growBytes(sc.streamOut, 15)[:15]
+	out[0] = subMode
+	binary.LittleEndian.PutUint64(out[2:10], uint64(mn))
 	if wb == 0 {
-		hdr[1], hdr[10] = 0, 0
-		binary.LittleEndian.PutUint32(hdr[11:15], 0)
-		return hdr[:]
+		out[1], out[10] = 0, 0
+		binary.LittleEndian.PutUint32(out[11:15], 0)
+		sc.streamOut = out
+		return out
 	}
 
 	// Candidate A: exact bit-packed deltas.
 	bpLen := int(packedByteLen(uint64(n), bw))
 	bestFlags := uint8(0x01)
 	bestWidth := bw
-	var bestData []byte
-	deltasU := make([]uint64, n)
+	deltasU := growU64(sc.deltasU, n)
 	for i, v := range src {
 		deltasU[i] = uint64(v) - uint64(mn)
 	}
-	bestData = appendPackedU64(make([]byte, 0, bpLen), deltasU, bw)
+	sc.deltasU = deltasU
+	packed := slices.Grow(sc.packedData[:0], bpLen)[:0]
+	packed = appendPackedU64(packed, deltasU, bw)
+	sc.packedData = packed
+	bestData := packed
 
 	// Candidate B: byte-aligned deltas + VRA1.
-	byteRaw := make([]byte, n*int(wb))
+	byteRaw := growBytes(sc.byteRaw, n*int(wb))
 	for i, d := range deltasU {
 		off := i * int(wb)
 		for b := range int(wb) {
 			byteRaw[off+b] = byte(d >> (uint(b) * 8))
 		}
 	}
-	if comp, _, err := storeio.EncodeRANSInto(nil, byteRaw, rsc); err == nil && len(comp) < len(bestData) {
-		bestFlags = 0x02
-		bestWidth = wb
-		bestData = comp
-	} else if len(byteRaw) < len(bestData) {
+	sc.byteRaw = byteRaw
+	if comp, _, err := storeio.EncodeRANSInto(sc.comp[:0], byteRaw, &sc.rans); err == nil {
+		sc.comp = comp
+		if len(comp) < len(bestData) {
+			bestFlags = 0x02
+			bestWidth = wb
+			bestData = comp
+		}
+	}
+	if bestFlags == 0x01 && len(byteRaw) < len(bestData) {
 		bestFlags = 0x00
 		bestWidth = wb
 		bestData = byteRaw
 	}
 
-	hdr[1] = bestFlags
-	hdr[10] = bestWidth
-	binary.LittleEndian.PutUint32(hdr[11:15], uint32(len(bestData)))
-	return append(hdr[:], bestData...)
+	out[1] = bestFlags
+	out[10] = bestWidth
+	binary.LittleEndian.PutUint32(out[11:15], uint32(len(bestData)))
+	out = append(out, bestData...)
+	sc.streamOut = out
+	return out
 }
 
 func writeAFMHdr(out []byte, mode, exp, fac uint8, count, patches, bodyLen uint32) {

@@ -179,6 +179,13 @@ func TestALPZeroAllocsWarm(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var encSc alpEncodeScratch
+	framed = marshalALPWithScratchInto(framed[:0], ds["financial_prices"], &encSc)
+	if allocs := testing.AllocsPerRun(50, func() {
+		framed = marshalALPWithScratchInto(framed[:0], ds["financial_prices"], &encSc)
+	}); allocs != 0 {
+		t.Fatalf("MarshalALPInto warm allocs=%.2f, want 0.00", allocs)
+	}
 	if allocs := testing.AllocsPerRun(50, func() {
 		buf, _ = f.DecodeALPBatchInto(buf, &sc)
 	}); allocs != 0 {
