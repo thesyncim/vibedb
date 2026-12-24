@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"testing"
 )
 
@@ -81,6 +82,8 @@ func TestPagedShapesDoNotAllocate(t *testing.T) {
 					continue
 				}
 				t.Run(fmt.Sprintf("%s/%s/%d", mode, tc.name, n), func(t *testing.T) {
+					prev := runtime.GOMAXPROCS(1)
+					defer runtime.GOMAXPROCS(prev)
 					run := pagedShapeRunner(t, s, fmt.Sprintf("shape_%s_%d", tc.name, n), tc.sql)
 					if got := testing.AllocsPerRun(3, run); got != 0 {
 						t.Fatalf("%v allocations", got)
