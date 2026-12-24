@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -210,8 +211,17 @@ func TestInsertOnConflictDoUpdateMaintainsLocalExactIndex(t *testing.T) {
 		}
 		count := 0
 		var document string
+		vrt := snapshot.TypedTupleSchema()
 		if err := snapshot.RangeMasksRaw(masks, func(_, raw []byte) error {
 			count++
+			if vrt != nil && durable.IsTypedTuple(raw) {
+				decoded, derr := durable.AppendVRT1AsCanonicalJSON(nil, vrt, raw)
+				if derr != nil {
+					return derr
+				}
+				document = string(decoded)
+				return nil
+			}
 			document = string(append([]byte(nil), raw...))
 			return nil
 		}); err != nil {
