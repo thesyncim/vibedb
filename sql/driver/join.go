@@ -1109,6 +1109,7 @@ type driverDurableJoinProber struct {
 	batchSession     durable.BatchProbeSession
 	batchActive      bool
 	projVals         [query.MaxProjectedJoinFields]durable.PointFieldValue
+	prefixBitset     durable.ExactPrefixBitsetScratch
 	curRecv          query.IndexMaskBatchReceiver
 	visitProjBatchFn func(sc *storeio.MaskProjectScratch) error
 	visitProjRawFn   func(key, value []byte) error
@@ -1477,7 +1478,7 @@ func (p *driverDurableJoinProber) probeSnapshotIndex(
 		}
 	} else {
 		var bounded bool
-		p.masks, bounded, err = p.indexSession.AppendIndexPrefixCandidateMasks(p.masks[:0], indexName, p.needles[:arity]...)
+		p.masks, bounded, err = snap.AppendIndexPrefixCandidateMasksUnboundedInto(p.masks[:0], &p.prefixBitset, indexName, p.needles[:arity]...)
 		if err != nil {
 			return err
 		}
@@ -1539,7 +1540,7 @@ func (p *driverDurableJoinProber) ProbeIndexProjectedInto(
 		}
 	} else {
 		var bounded bool
-		p.masks, bounded, err = p.indexSession.AppendIndexPrefixCandidateMasks(p.masks[:0], indexName, p.needles[:n]...)
+		p.masks, bounded, err = p.snapshot.AppendIndexPrefixCandidateMasksUnboundedInto(p.masks[:0], &p.prefixBitset, indexName, p.needles[:n]...)
 		if err != nil {
 			return err
 		}
