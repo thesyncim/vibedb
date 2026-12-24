@@ -87,11 +87,22 @@ func integerGroupHash(key int64) uint64 {
 	return x ^ (x >> 33)
 }
 
+type fastSumFilterKind uint8
+
+const (
+	fastSumFilterNone fastSumFilterKind = iota
+	fastSumFilterInt
+	fastSumFilterDictEq
+	fastSumFilterDictPrefix
+)
+
 type fastColumnSumPlan struct {
-	hasFilter bool
-	filterCol int // index in fileColumns.wanted
-	filterOp  Op
-	filterVal int64
+	hasFilter  bool
+	filterKind fastSumFilterKind
+	filterCol  int // index in fileColumns.wanted
+	filterOp   Op
+	filterVal  int64
+	filterStr  string // unescaped string literal (Eq) or strict trailing-'%' LIKE prefix
 }
 
 func (p *plan) fastColumnSum(c *fileColumns) (fastColumnSumPlan, bool) {
@@ -121,19 +132,46 @@ func (p *plan) fastColumnSum(c *fileColumns) (fastColumnSumPlan, bool) {
 	out := fastColumnSumPlan{}
 	if p.where != nil {
 		w := p.where
-		if w.kind != predCmp || len(w.kids) != 0 || w.col < 0 || w.col >= len(c.values) ||
-			w.lit.kind != kindNumber || !w.lit.isInt {
+		if len(w.kids) != 0 || w.col < 0 || w.col >= len(c.values) {
 			return fastColumnSumPlan{}, false
 		}
-		switch w.op {
-		case Eq, Ne, Lt, Le, Gt, Ge:
+		switch w.kind {
+		case predCmp:
+			if w.lit.kind == kindNumber && w.lit.isInt {
+				switch w.op {
+				case Eq, Ne, Lt, Le, Gt, Ge:
+				default:
+					return fastColumnSumPlan{}, false
+				}
+				out.hasFilter = true
+				out.filterKind = fastSumFilterInt
+				out.filterCol = c.values[w.col]
+				out.filterOp = w.op
+				out.filterVal = w.lit.ival
+			} else if w.lit.kind == kindString && w.op == Eq && isSimpleUnescapedString(w.lit.sval) {
+				out.hasFilter = true
+				out.filterKind = fastSumFilterDictEq
+				out.filterCol = c.values[w.col]
+				out.filterOp = Eq
+				out.filterStr = w.lit.sval
+			} else {
+				return fastColumnSumPlan{}, false
+			}
+		case predLike:
+			if w.insensitive {
+				return fastColumnSumPlan{}, false
+			}
+			prefix, ok := parseStrictLikePrefix(w.pattern)
+			if !ok || !isSimpleUnescapedString(prefix) {
+				return fastColumnSumPlan{}, false
+			}
+			out.hasFilter = true
+			out.filterKind = fastSumFilterDictPrefix
+			out.filterCol = c.values[w.col]
+			out.filterStr = prefix
 		default:
 			return fastColumnSumPlan{}, false
 		}
-		out.hasFilter = true
-		out.filterCol = c.values[w.col]
-		out.filterOp = w.op
-		out.filterVal = w.lit.ival
 	}
 	return out, true
 }
@@ -198,11 +236,23 @@ func (p *plan) tryReduceFastSum(
 				}
 				chunkSum, chunkCount, overflow := columnbatch.SumInt64(&cb, nil)
 				if overflow {
-					return false, nil
+					rleRes := EvalLocalRLEAggFromInts(vals, nil)
+					if rleRes.Overflow {
+						return false, nil
+					}
+					colSum = rleRes.Sum
+					colCount = rleRes.Count
+					break
 				}
 				next := colSum + chunkSum
 				if ((colSum ^ next) & (chunkSum ^ next)) < 0 {
-					return false, nil
+					rleRes := EvalLocalRLEAggFromInts(vals, nil)
+					if rleRes.Overflow {
+						return false, nil
+					}
+					colSum = rleRes.Sum
+					colCount = rleRes.Count
+					break
 				}
 				colSum = next
 				colCount += chunkCount
@@ -230,6 +280,10 @@ func (p *plan) tryReduceFastSum(
 		slot.accs, part.accs = accs, accs
 		part.bytes = int64(len(accs)) * aggAccStructBytes
 		return true, nil
+	}
+
+	if fs.filterKind == fastSumFilterDictEq || fs.filterKind == fastSumFilterDictPrefix {
+		return p.tryReduceDictFilterSum(planCols, fs, rows, blocks, part, slot, budget)
 	}
 
 	fb := &blocks[fs.filterCol]
@@ -308,6 +362,63 @@ func (p *plan) tryReduceFastSum(
 	}
 
 	return false, nil
+}
+
+// tryReduceDictFilterSum reduces a single-row COUNT(*)/SUM(int) batch filtered
+// by a string equality or strict prefix LIKE directly over ColumnBlockDict
+// without decoding strings per row or mutating part/slot on fallback.
+func (p *plan) tryReduceDictFilterSum(
+	planCols *fileColumns,
+	fs fastColumnSumPlan,
+	rows int,
+	blocks []storeio.ColumnBlock,
+	part *filePartial,
+	slot *fileSlot,
+	budget *aggregateBudget,
+) (bool, error) {
+	if len(p.columns) > 8 {
+		return false, nil
+	}
+	fb := &blocks[fs.filterCol]
+	var valBlocks [8]*storeio.ColumnBlock
+	var colToSum [8]int
+	var sums [8]int64
+	numSums := 0
+	for i, col := range p.columns {
+		if col.agg == aggSum {
+			valBlocks[numSums] = &blocks[planCols.nums[col.num]]
+			colToSum[i] = numSums
+			numSums++
+		} else {
+			colToSum[i] = -1
+		}
+	}
+	isPrefix := fs.filterKind == fastSumFilterDictPrefix
+	count, ok := EvalLocalColumnBlockDictFilterSum(fb, rows, fs.filterStr, isPrefix, valBlocks[:numSums], sums[:numSums])
+	if !ok {
+		return false, nil
+	}
+	accs := part.accs
+	if accs == nil {
+		accs = resize(slot.accs, len(p.columns))
+		resetAggs(accs)
+	}
+	for i, col := range p.columns {
+		switch col.agg {
+		case aggCount:
+			accs[i].count += int(count)
+		case aggSum:
+			si := colToSum[i]
+			if valBlocks[si].Count != 0 && count > 0 {
+				if err := accs[i].addInt64Chunk(sums[si], int(count), budget); err != nil {
+					return true, err
+				}
+			}
+		}
+	}
+	slot.accs, part.accs = accs, accs
+	part.bytes = int64(len(accs)) * aggAccStructBytes
+	return true, nil
 }
 
 type fastIntGroupSlot struct {
