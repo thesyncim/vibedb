@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"os"
 	"path/filepath"
 )
@@ -216,7 +217,7 @@ func WriteVSB1FileAtomic(path string, data []byte) error {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := pageio.DataSync(tmp); err != nil {
 		_ = tmp.Close()
 		return err
 	}

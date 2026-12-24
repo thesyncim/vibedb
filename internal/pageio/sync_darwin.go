@@ -63,10 +63,15 @@ func FilesystemSync(file *os.File) error {
 	return fsyncFD(int(file.Fd()))
 }
 
-// DataBarrier orders a completed phase before a subsequent write via
-// F_BARRIERFSYNC on APFS/HFS, falling back to DataSync on filesystems that
-// reject F_BARRIERFSYNC.
+// DataBarrier orders a completed phase before a subsequent write. Under
+// fsync_writethrough it issues F_BARRIERFSYNC on APFS/HFS (falling back to
+// FullSyncFD on filesystems that reject it). Under PostgreSQL-aligned fsync /
+// fdatasync modes it delegates directly to DataSync so writes do not trigger
+// slower APFS barrier stalls.
 func DataBarrier(file *os.File) error {
+	if EffectiveWALSyncMethod() != WALSyncFsyncWritethrough {
+		return DataSync(file)
+	}
 	defer runtime.KeepAlive(file)
 	fd := file.Fd()
 	var err error

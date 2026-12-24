@@ -18,6 +18,7 @@ import (
 	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/dbjob"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/internal/settings"
@@ -2248,7 +2249,7 @@ func (d *database) persistCatalogJobLocked(id uint64) (published bool, err error
 	if _, err := tmp.Write(raw); err != nil {
 		return false, err
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := pageio.DataSync(tmp); err != nil {
 		return false, err
 	}
 	if err := tmp.Close(); err != nil {

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
@@ -268,7 +269,7 @@ func (d *database) persistSequenceStateLocked() error {
 	if _, err := tmp.Write(raw); err != nil {
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := pageio.DataSync(tmp); err != nil {
 		return err
 	}
 	if err := tmp.Close(); err != nil {

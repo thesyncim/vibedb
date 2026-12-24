@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"io"
 	"os"
 )
@@ -112,7 +113,7 @@ func (s *GenerationMigrationManifestStore) writeAt(image []byte, at int64) error
 	if _, err := s.file.WriteAt(image, at); err != nil {
 		return err
 	}
-	return s.file.Sync()
+	return pageio.DataSync(s.file)
 }
 
 // RecordRetirementIntent records, before a retirement root publishes at

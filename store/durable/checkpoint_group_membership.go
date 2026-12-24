@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -411,7 +412,7 @@ func selectCheckpointMembershipForRecovery(
 			return checkpointGroupCertificate{}, err
 		}
 	}
-	if err := file.Sync(); err != nil {
+	if err := pageio.DataSync(file); err != nil {
 		return checkpointGroupCertificate{}, journalCommitOutcomeUnknown(err)
 	}
 	if checkpointGroupFaultHook != nil {
@@ -654,7 +655,7 @@ func writeCheckpointMembershipCertificate(
 			return CheckpointMembershipWitness{}, err
 		}
 	}
-	if err := file.Sync(); err != nil {
+	if err := pageio.DataSync(file); err != nil {
 		return CheckpointMembershipWitness{}, journalCommitOutcomeUnknown(err)
 	}
 	if checkpointGroupFaultHook != nil {
@@ -693,7 +694,7 @@ func replaceCheckpointMembershipFile(
 		writeErr = checkpointGroupFaultHook(checkpointGroupAfterMembershipWrite)
 	}
 	if writeErr == nil {
-		writeErr = file.Sync()
+		writeErr = pageio.DataSync(file)
 	}
 	if err := errors.Join(writeErr, file.Close()); err != nil {
 		return errors.Join(err, log.root.Remove(checkpointMembershipTempFilename))

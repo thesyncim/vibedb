@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"hash/crc32"
 	"os"
 	"path/filepath"
@@ -288,7 +289,7 @@ func SaveBP128TableIndex(path string, t *BP128TableIndex) error {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := pageio.DataSync(tmp); err != nil {
 		_ = tmp.Close()
 		return err
 	}

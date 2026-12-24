@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"io"
 	"os"
 	"sync"
@@ -98,7 +99,7 @@ func (v *GenerationMigrationTabletVector) Put(tablet uint32, entry GenerationMig
 	return err
 }
 
-func (v *GenerationMigrationTabletVector) Sync() error { return v.file.Sync() }
+func (v *GenerationMigrationTabletVector) Sync() error { return pageio.DataSync(v.file) }
 
 func (v *GenerationMigrationTabletVector) Visit(fn func(uint32, GenerationMigrationTabletRef) error) error {
 	if v == nil || fn == nil {

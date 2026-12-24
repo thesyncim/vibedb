@@ -3,6 +3,7 @@ package durable
 import (
 	"errors"
 
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -162,7 +163,7 @@ func (c *Table) truncateTailIfSafeLocked() error {
 	if err := c.file.Truncate(int64(target)); err != nil {
 		return err
 	}
-	if err := c.file.Sync(); err != nil {
+	if err := pageio.DataSync(c.file); err != nil {
 		return err
 	}
 	c.observedFileSize = target

@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -751,7 +752,7 @@ func createCheckpointGroupCertificate(
 	if _, err := file.WriteAt(encoded[:], int64((certificate.sequence%checkpointGroupSlots)*checkpointGroupSlotBytes)); err != nil {
 		return cleanup(err)
 	}
-	if err := file.Sync(); err != nil {
+	if err := pageio.DataSync(file); err != nil {
 		return cleanup(err)
 	}
 	if err := file.Close(); err != nil {

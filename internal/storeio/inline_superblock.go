@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"io"
 	"os"
 )
@@ -709,7 +710,7 @@ func RewriteInlineSuperblockCopies(file *os.File, root InlineSuperblock) error {
 		// Keep one complete authenticated copy durable before replacing the
 		// other. Exact-root recovery is cold-path work, so the extra barrier
 		// buys a valid ordinary fallback if the process dies during repair.
-		if err := file.Sync(); err != nil {
+		if err := pageio.DataSync(file); err != nil {
 			return err
 		}
 	}

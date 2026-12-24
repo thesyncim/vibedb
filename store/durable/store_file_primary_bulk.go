@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
@@ -484,7 +485,7 @@ func createFromPrimaryGraphRecords(
 			_ = committer.Close()
 			return 0, err
 		}
-		if err := file.Sync(); err != nil {
+		if err := pageio.DataSync(file); err != nil {
 			_ = tx.Abort()
 			_ = committer.Close()
 			return 0, err

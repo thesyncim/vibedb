@@ -2,6 +2,7 @@ package storeio
 
 import (
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"os"
 )
 
@@ -118,7 +119,7 @@ func linkGenerationMigrationStagingExtent(
 	if _, err := file.WriteAt(image, int64(chainRef.Offset)); err != nil {
 		return manifest, err
 	}
-	if err := file.Sync(); err != nil {
+	if err := pageio.DataSync(file); err != nil {
 		return manifest, err
 	}
 	linked := manifest

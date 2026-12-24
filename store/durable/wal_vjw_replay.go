@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -155,7 +156,7 @@ func (e *SOTAEngine) Checkpoint() error {
 		if err := e.flushWALBufLocked(); err != nil {
 			return err
 		}
-		if err := e.walFile.Sync(); err != nil {
+		if err := pageio.DataSync(e.walFile); err != nil {
 			return err
 		}
 	}
@@ -420,7 +421,7 @@ func (e *SOTAEngine) truncateWALLocked() error {
 		if _, err := e.walFile.Seek(0, 0); err != nil {
 			return err
 		}
-		if err := e.walFile.Sync(); err != nil {
+		if err := pageio.DataSync(e.walFile); err != nil {
 			return err
 		}
 	}

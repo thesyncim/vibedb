@@ -5,6 +5,7 @@ package storeio
 import (
 	"os"
 
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"golang.org/x/sys/unix"
 )
 
@@ -62,7 +63,7 @@ func syncDirPlatform(dir string) error {
 	if err != nil {
 		return err
 	}
-	syncErr := d.Sync()
+	syncErr := pageio.DataSync(d)
 	closeErr := d.Close()
 	if syncErr != nil {
 		return syncErr

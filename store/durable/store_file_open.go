@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -494,7 +495,7 @@ func (c *Table) createInitialState() error {
 		); err != nil {
 			return err
 		}
-		if err := c.file.Sync(); err != nil {
+		if err := pageio.DataSync(c.file); err != nil {
 			return err
 		}
 	}
