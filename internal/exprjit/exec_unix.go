@@ -87,6 +87,9 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 		return ErrBounds
 	}
 	if !cp.IsNative() {
+		if cp.vp.Program.Sink == SinkTopKF64 {
+			return evalTopKF64Fast(&cp.vp.Program, in, res)
+		}
 		return EvalInterpreted(&cp.vp.Program, in, res)
 	}
 	p := &cp.vp.Program
@@ -121,6 +124,18 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 			args.BitsetBits = in.BitsetBits
 		} else {
 			args.BitsetBits = uint64(len(in.Bitset)) * 64
+		}
+	}
+	if cp.vp.BitsetSlotMask != 0 {
+		for s := range MaxBitsets {
+			if (cp.vp.BitsetSlotMask&(1<<uint8(s))) != 0 && len(in.Bitsets[s]) > 0 {
+				args.BitsetSlotsPtr[s] = uintptr(unsafe.Pointer(&in.Bitsets[s][0]))
+				if in.BitsetSlotsBits[s] > 0 {
+					args.BitsetSlotsBits[s] = in.BitsetSlotsBits[s]
+				} else {
+					args.BitsetSlotsBits[s] = uint64(len(in.Bitsets[s])) * 64
+				}
+			}
 		}
 	}
 
@@ -304,6 +319,10 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 	}
 	c.mu.Unlock()
 
+	if vp.Program.Sink == SinkTopKF64 {
+		e := &execEntry{fp: vp.FP, vp: vp, native: false}
+		return &CompiledProgram{entry: e, vp: vp}, nil
+	}
 	optP, optErr := Optimize(&vp.Program)
 	optVP := vp
 	if optErr == nil {

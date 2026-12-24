@@ -313,7 +313,7 @@ func optimizeCore(p *Program, ranges []ColRange, useRanges bool, dstNodes []Node
 			return out, BlockPartial
 		}
 		switch op {
-		case OpBitsetLookup, OpPrefixEq, OpPrefixLt, OpHashMix64, OpNullIf, OpIsDistinctFrom:
+		case OpBitsetLookup, OpBitsetSlot, OpPrefixEq, OpPrefixLt, OpHashMix64, OpNullIf, OpIsDistinctFrom:
 			out := *p
 			out.Nodes = append(dstNodes[:0], p.Nodes...)
 			return out, BlockPartial

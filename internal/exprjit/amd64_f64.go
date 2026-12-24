@@ -102,6 +102,9 @@ func EmitAMD64F64(vp *VerifiedProgram) ([]byte, error) {
 	if vp == nil {
 		return nil, ErrInvalidIR
 	}
+	if vp.Program.Sink == SinkTopKF64 {
+		return nil, ErrUnsupported
+	}
 	p := &vp.Program
 	nodes := p.Nodes
 	var a x64Asm
@@ -367,14 +370,23 @@ func EmitAMD64F64(vp *VerifiedProgram) ([]byte, error) {
 			storeN(i, x64RDX)
 			getNull(x64RAX, int(n.A))
 			setNullBit(i, x64RAX)
-		case OpBitsetLookup:
+		case OpBitsetLookup, OpBitsetSlot:
+			ptrOff, bitsOff := uint32(offBitsetPtr), uint32(offBitsetBits)
+			if n.Op == OpBitsetSlot {
+				slot := int(n.Imm)
+				if slot < 0 || slot >= MaxBitsets {
+					return nil, ErrInvalidIR
+				}
+				ptrOff = uint32(offBitsetSlotsPtr + slot*8)
+				bitsOff = uint32(offBitsetSlotsBits + slot*8)
+			}
 			loadN(x64RAX, int(n.A))
-			a.loadDisp32(x64RDX, x64RDI, offBitsetBits)
+			a.loadDisp32(x64RDX, x64RDI, bitsOff)
 			a.cmpRR(x64RAX, x64RDX)
 			oob := a.jccRel32(x64CondAE)
 			a.movRR(x64RCX, x64RAX)
 			a.shrImm(x64RCX, 6)
-			a.loadDisp32(x64R9, x64RDI, offBitsetPtr)
+			a.loadDisp32(x64R9, x64RDI, ptrOff)
 			a.loadIdx8(x64RDX, x64R9, x64RCX)
 			a.movRR(x64RCX, x64RAX)
 			a.shrCL(x64RDX)
@@ -386,6 +398,20 @@ func EmitAMD64F64(vp *VerifiedProgram) ([]byte, error) {
 			a.patchRel32(doneP, len(a.b))
 			storeN(i, x64RDX)
 			getNull(x64RAX, int(n.A))
+			setNullBit(i, x64RAX)
+		case OpPrefixEq, OpPrefixLt:
+			loadN(x64RAX, int(n.A))
+			loadN(x64RCX, int(n.B))
+			a.cmpRR(x64RAX, x64RCX)
+			cond := x64CondE
+			if n.Op == OpPrefixLt {
+				cond = x64CondB
+			}
+			a.setCC(cond, x64RAX)
+			storeN(i, x64RAX)
+			getNull(x64RAX, int(n.A))
+			getNull(x64RCX, int(n.B))
+			a.orRR(x64RAX, x64RCX)
 			setNullBit(i, x64RAX)
 		case OpSelect:
 			loadN(x64RAX, int(n.A))
@@ -461,6 +487,22 @@ func EmitAMD64F64(vp *VerifiedProgram) ([]byte, error) {
 			a.patchRel32(doneDF1, len(a.b))
 			a.patchRel32(doneDF2, len(a.b))
 			storeN(i, x64RAX)
+		case OpBetween:
+			loadN(x64RAX, int(n.A))
+			loadN(x64RCX, int(n.B))
+			a.cmpRR(x64RAX, x64RCX)
+			a.setCC(x64CondGE, x64RDX)
+			loadN(x64RCX, int(n.C))
+			a.cmpRR(x64RAX, x64RCX)
+			a.setCC(x64CondLE, x64RAX)
+			a.andRR(x64RAX, x64RDX)
+			storeN(i, x64RAX)
+			getNull(x64RAX, int(n.A))
+			getNull(x64RCX, int(n.B))
+			a.orRR(x64RAX, x64RCX)
+			getNull(x64RCX, int(n.C))
+			a.orRR(x64RAX, x64RCX)
+			setNullBit(i, x64RAX)
 		case OpF64Between:
 			loadN(x64RAX, int(n.A))
 			loadN(x64RCX, int(n.B))

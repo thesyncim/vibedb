@@ -338,13 +338,22 @@ func EmitRISCV64Hash(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			storeNode(i, rvT0)
 			getNull(rvT0, int(n.A))
 			setNullBit(i, rvT0)
-		case OpBitsetLookup:
+		case OpBitsetLookup, OpBitsetSlot:
+			ptrOff, bitsOff := int32(offBitsetPtr), int32(offBitsetBits)
+			if n.Op == OpBitsetSlot {
+				slot := int(n.Imm)
+				if slot < 0 || slot >= MaxBitsets {
+					return nil, nil, ErrInvalidIR
+				}
+				ptrOff = int32(offBitsetSlotsPtr + slot*8)
+				bitsOff = int32(offBitsetSlotsBits + slot*8)
+			}
 			loadNode(rvT0, int(n.A))
-			a.ld(rvT1, rvA0, offBitsetBits)
+			a.ld(rvT1, rvA0, bitsOff)
 			oob := a.bgeu(rvT0, rvT1)
 			a.srli(rvT1, rvT0, 6)
 			a.slli(rvT1, rvT1, 3)
-			a.ld(rvA6, rvA0, offBitsetPtr)
+			a.ld(rvA6, rvA0, ptrOff)
 			a.add(rvA6, rvA6, rvT1)
 			a.ld(rvT1, rvA6, 0)
 			a.andi(rvT2, rvT0, 63)

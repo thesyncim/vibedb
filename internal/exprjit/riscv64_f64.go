@@ -30,6 +30,9 @@ func EmitRISCV64F64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	if vp == nil {
 		return nil, nil, ErrInvalidIR
 	}
+	if vp.Program.Sink == SinkTopKF64 {
+		return nil, nil, ErrUnsupported
+	}
 	p := &vp.Program
 	nodes := p.Nodes
 	var a rvAsm
@@ -295,13 +298,22 @@ func EmitRISCV64F64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			storeN(i, rvT0)
 			getNull(rvT0, int(n.A))
 			setNullBit(i, rvT0)
-		case OpBitsetLookup:
+		case OpBitsetLookup, OpBitsetSlot:
+			ptrOff, bitsOff := int32(offBitsetPtr), int32(offBitsetBits)
+			if n.Op == OpBitsetSlot {
+				slot := int(n.Imm)
+				if slot < 0 || slot >= MaxBitsets {
+					return nil, nil, ErrInvalidIR
+				}
+				ptrOff = int32(offBitsetSlotsPtr + slot*8)
+				bitsOff = int32(offBitsetSlotsBits + slot*8)
+			}
 			loadN(rvT0, int(n.A))
-			a.ld(rvT1, rvA0, offBitsetBits)
+			a.ld(rvT1, rvA0, bitsOff)
 			oob := a.bgeu(rvT0, rvT1)
 			a.srli(rvT1, rvT0, 6)
 			a.slli(rvT1, rvT1, 3)
-			a.ld(rvA6, rvA0, offBitsetPtr)
+			a.ld(rvA6, rvA0, ptrOff)
 			a.add(rvA6, rvA6, rvT1)
 			a.ld(rvT1, rvA6, 0)
 			a.andi(rvT2, rvT0, 63)
@@ -313,6 +325,20 @@ func EmitRISCV64F64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			patchBSafe(doneP, len(a.w))
 			storeN(i, rvT0)
 			getNull(rvT0, int(n.A))
+			setNullBit(i, rvT0)
+		case OpPrefixEq, OpPrefixLt:
+			loadN(rvT0, int(n.A))
+			loadN(rvT1, int(n.B))
+			if n.Op == OpPrefixEq {
+				a.xor(rvT0, rvT0, rvT1)
+				a.sltiu(rvT0, rvT0, 1)
+			} else {
+				a.sltu(rvT0, rvT0, rvT1)
+			}
+			storeN(i, rvT0)
+			getNull(rvT0, int(n.A))
+			getNull(rvT1, int(n.B))
+			a.or(rvT0, rvT0, rvT1)
 			setNullBit(i, rvT0)
 		case OpSelect:
 			getNull(rvT0, int(n.A))
@@ -380,6 +406,22 @@ func EmitRISCV64F64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			patchBSafe(doneDF1, len(a.w))
 			patchBSafe(doneDF2, len(a.w))
 			storeN(i, rvT0)
+		case OpBetween:
+			loadN(rvT0, int(n.A))
+			loadN(rvT1, int(n.B))
+			a.slt(rvT2, rvT0, rvT1)
+			a.xori(rvT2, rvT2, 1)
+			loadN(rvT1, int(n.C))
+			a.slt(rvT3, rvT1, rvT0)
+			a.xori(rvT3, rvT3, 1)
+			a.and(rvT0, rvT2, rvT3)
+			storeN(i, rvT0)
+			getNull(rvT0, int(n.A))
+			getNull(rvT1, int(n.B))
+			a.or(rvT0, rvT0, rvT1)
+			getNull(rvT1, int(n.C))
+			a.or(rvT0, rvT0, rvT1)
+			setNullBit(i, rvT0)
 		case OpF64Between:
 			loadN(rvT0, int(n.A))
 			loadN(rvT1, int(n.B))

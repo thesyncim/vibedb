@@ -621,16 +621,25 @@ func EmitARM64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.getNull(a64TmpA, int(n.A))
 			a.setNull(i, a64TmpA)
 
-		case OpBitsetLookup:
+		case OpBitsetLookup, OpBitsetSlot:
+			ptrOff, bitsOff := uint32(offBitsetPtr), uint32(offBitsetBits)
+			if n.Op == OpBitsetSlot {
+				slot := int(n.Imm)
+				if slot < 0 || slot >= MaxBitsets {
+					return nil, nil, ErrInvalidIR
+				}
+				ptrOff = uint32(offBitsetSlotsPtr + slot*8)
+				bitsOff = uint32(offBitsetSlotsBits + slot*8)
+			}
 			ra := loadVal(int(n.A), a64TmpA)
 			if ra != a64TmpA {
 				a.orr(a64TmpA, a64XZR, ra)
 			}
-			a.ldrOff(a64TmpB, a64Args, offBitsetBits)
+			a.ldrOff(a64TmpB, a64Args, bitsOff)
 			a.cmp(a64TmpA, a64TmpB)
 			oob := a.pos()
 			a.bCond(a64CondHS, 0)
-			a.ldrOff(a64TmpB, a64Args, offBitsetPtr)
+			a.ldrOff(a64TmpB, a64Args, ptrOff)
 			a.lsrImm(a64TmpC, a64TmpA, 6)
 			a.ldrIdx8(a64TmpB, a64TmpB, a64TmpC)
 			a.lsrv(a64TmpB, a64TmpB, a64TmpA)

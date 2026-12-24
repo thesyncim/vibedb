@@ -39,7 +39,7 @@ func EmitARM64Hash(vp *VerifiedProgram) ([]uint32, []byte, []byte, error) {
 // SinkHashGroupSum over a single value column (no nulls fast path).
 func eligibleARM64HashFast(vp *VerifiedProgram) bool {
 	p := &vp.Program
-	return p.FilterNode < 0 && p.ValueNode >= 0 && p.Nodes[p.ValueNode].Op == OpColRef && !vp.UsesBitset
+	return p.FilterNode < 0 && p.ValueNode >= 0 && p.Nodes[p.ValueNode].Op == OpColRef && !vp.UsesBitset && vp.BitsetSlotMask == 0
 }
 
 func emitARM64SplitMix64(a *a64Asm, dst, src, tmpA, tmpB uint32) {
@@ -403,8 +403,8 @@ func emitARM64HashGeneral(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.movZ(a64TmpB, 1, 0)
 			a.eor(rStep, rSlot, a64TmpB)
 			a.bic(rStep, rStep, a64TmpA)
-			a.getNull(a64TmpC, int(n.B))
 			loadNode(a64TmpB, int(n.B))
+			a.getNull(a64TmpC, int(n.B))
 			a.movZ(a64TmpA, 1, 0)
 			a.eor(a64TmpA, a64TmpB, a64TmpA)
 			a.bic(a64TmpA, a64TmpA, a64TmpC)
@@ -415,21 +415,23 @@ func emitARM64HashGeneral(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			storeNode(i, rSlot)
 			// result null = (nullA | nullB) & !eitherFalse
 			a.getNull(a64TmpA, int(n.A))
-			a.orr(a64TmpA, a64TmpA, a64TmpC)
+			a.getNull(a64TmpB, int(n.B))
+			a.orr(a64TmpA, a64TmpA, a64TmpB)
 			a.bic(a64TmpA, a64TmpA, rStep)
 			a.setNull(i, a64TmpA)
 		case OpOr:
 			a.getNull(a64TmpA, int(n.A))
 			loadNode(rSlot, int(n.A))
 			a.bic(rStep, rSlot, a64TmpA)
-			a.getNull(a64TmpC, int(n.B))
 			loadNode(a64TmpB, int(n.B))
+			a.getNull(a64TmpC, int(n.B))
 			a.bic(a64TmpA, a64TmpB, a64TmpC)
 			a.orr(rStep, rStep, a64TmpA)
 			a.orr(a64TmpA, a64XZR, rStep)
 			storeNode(i, a64TmpA)
 			a.getNull(a64TmpA, int(n.A))
-			a.orr(a64TmpA, a64TmpA, a64TmpC)
+			a.getNull(a64TmpB, int(n.B))
+			a.orr(a64TmpA, a64TmpA, a64TmpB)
 			a.bic(a64TmpA, a64TmpA, rStep)
 			a.setNull(i, a64TmpA)
 		case OpIsNull:
@@ -502,14 +504,23 @@ func emitARM64HashGeneral(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			storeNode(i, a64TmpA)
 			a.getNull(a64TmpA, int(n.A))
 			a.setNull(i, a64TmpA)
-		case OpBitsetLookup:
+		case OpBitsetLookup, OpBitsetSlot:
+			ptrOff, bitsOff := uint32(offBitsetPtr), uint32(offBitsetBits)
+			if n.Op == OpBitsetSlot {
+				slot := int(n.Imm)
+				if slot < 0 || slot >= MaxBitsets {
+					return nil, nil, ErrInvalidIR
+				}
+				ptrOff = uint32(offBitsetSlotsPtr + slot*8)
+				bitsOff = uint32(offBitsetSlotsBits + slot*8)
+			}
 			loadNode(a64TmpA, int(n.A))
-			a.ldrOff(a64TmpB, a64Args, offBitsetBits)
+			a.ldrOff(a64TmpB, a64Args, bitsOff)
 			a.cmp(a64TmpA, a64TmpB)
 			oob := a.pos()
 			a.bCond(2, 0) // HS (unsigned >=)
 			a.lsrImm(a64TmpB, a64TmpA, 6)
-			a.ldrOff(a64TmpC, a64Args, offBitsetPtr)
+			a.ldrOff(a64TmpC, a64Args, ptrOff)
 			a.ldrIdx8(a64TmpB, a64TmpC, a64TmpB)
 			a.lsrv(a64TmpB, a64TmpB, a64TmpA)
 			a.movZ(a64TmpC, 1, 0)

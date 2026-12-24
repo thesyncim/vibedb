@@ -29,6 +29,14 @@ func EvalInterpreted(p *Program, in *EvalInput, res *EvalResult) error {
 	if bitsetBits == 0 && len(in.Bitset) > 0 {
 		bitsetBits = uint64(len(in.Bitset)) * 64
 	}
+	var slotBits [MaxBitsets]uint64
+	for s := range MaxBitsets {
+		if in.BitsetSlotsBits[s] > 0 {
+			slotBits[s] = in.BitsetSlotsBits[s]
+		} else if len(in.Bitsets[s]) > 0 {
+			slotBits[s] = uint64(len(in.Bitsets[s])) * 64
+		}
+	}
 
 	if p.Sink == SinkFilterBitmask && len(in.OutBitmask) > 0 {
 		clear(in.OutBitmask[:(nRows+63)>>6])
@@ -237,6 +245,15 @@ func EvalInterpreted(p *Program, in *EvalInput, res *EvalResult) error {
 			case OpBitsetLookup:
 				k := uint64(vals[n.A])
 				if k < bitsetBits && ((in.Bitset[k>>6]>>(k&63))&1) != 0 {
+					vals[i] = 1
+				} else {
+					vals[i] = 0
+				}
+				nulls[i] = nulls[n.A]
+			case OpBitsetSlot:
+				s := int(n.Imm)
+				k := uint64(vals[n.A])
+				if k < slotBits[s] && ((in.Bitsets[s][k>>6]>>(k&63))&1) != 0 {
 					vals[i] = 1
 				} else {
 					vals[i] = 0
@@ -590,6 +607,11 @@ func EvalInterpreted(p *Program, in *EvalInput, res *EvalResult) error {
 		case SinkFilterBitmask:
 			in.OutBitmask[wordIdx] |= bitMask
 			res.Count++
+		case SinkTopKF64:
+			if !nulls[valIdx] && in.TopK > 0 {
+				score := math.Float64frombits(uint64(vals[valIdx]))
+				topKF64Insert(in, res, int32(rowBase+uint32(r)), score)
+			}
 		}
 	}
 	return nil

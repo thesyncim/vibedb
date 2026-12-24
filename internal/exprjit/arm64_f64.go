@@ -81,6 +81,9 @@ func EmitARM64F64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	if vp == nil {
 		return nil, nil, ErrInvalidIR
 	}
+	if vp.Program.Sink == SinkTopKF64 {
+		return nil, nil, ErrUnsupported
+	}
 	p := &vp.Program
 	nodes := p.Nodes
 	var a a64Asm
@@ -328,13 +331,22 @@ func EmitARM64F64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			storeN(i, a64TmpA)
 			a.getNull(a64TmpA, int(n.A))
 			a.setNull(i, a64TmpA)
-		case OpBitsetLookup:
+		case OpBitsetLookup, OpBitsetSlot:
+			ptrOff, bitsOff := uint32(offBitsetPtr), uint32(offBitsetBits)
+			if n.Op == OpBitsetSlot {
+				slot := int(n.Imm)
+				if slot < 0 || slot >= MaxBitsets {
+					return nil, nil, ErrInvalidIR
+				}
+				ptrOff = uint32(offBitsetSlotsPtr + slot*8)
+				bitsOff = uint32(offBitsetSlotsBits + slot*8)
+			}
 			loadN(a64TmpA, int(n.A))
-			a.ldrOff(a64TmpB, a64Args, offBitsetBits)
+			a.ldrOff(a64TmpB, a64Args, bitsOff)
 			a.cmp(a64TmpA, a64TmpB)
 			oob := a.pos()
 			a.bCond(a64CondHS, 0)
-			a.ldrOff(a64TmpB, a64Args, offBitsetPtr)
+			a.ldrOff(a64TmpB, a64Args, ptrOff)
 			a.lsrImm(a64TmpC, a64TmpA, 6)
 			a.ldrIdx8(a64TmpB, a64TmpB, a64TmpC)
 			a.lsrv(a64TmpB, a64TmpB, a64TmpA)
@@ -347,6 +359,20 @@ func EmitARM64F64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.patch(doneP, 0x14000000|(uint32(a.pos()-doneP)&0x03FFFFFF))
 			storeN(i, a64TmpA)
 			a.getNull(a64TmpA, int(n.A))
+			a.setNull(i, a64TmpA)
+		case OpPrefixEq, OpPrefixLt:
+			loadN(a64TmpA, int(n.A))
+			loadN(a64TmpB, int(n.B))
+			a.cmp(a64TmpA, a64TmpB)
+			cond := a64CondEQ
+			if n.Op == OpPrefixLt {
+				cond = a64CondCC
+			}
+			a.cset(a64TmpA, cond)
+			storeN(i, a64TmpA)
+			a.getNull(a64TmpA, int(n.A))
+			a.getNull(a64TmpB, int(n.B))
+			a.orr(a64TmpA, a64TmpA, a64TmpB)
 			a.setNull(i, a64TmpA)
 		case OpSelect:
 			a.getNull(a64TmpA, int(n.A))
@@ -420,6 +446,25 @@ func EmitARM64F64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.patch(doneDF2, 0x14000000|(uint32(doneDF-doneDF2)&0x03FFFFFF))
 			storeN(i, a64TmpA)
 			a.movZ(a64TmpA, 0, 0)
+			a.setNull(i, a64TmpA)
+		case OpBetween:
+			loadN(a64TmpA, int(n.A))
+			loadN(a64TmpB, int(n.B))
+			a.cmp(a64TmpA, a64TmpB)
+			a.cset(a64TmpA, a64CondGE)
+			storeN(i, a64TmpA)
+			loadN(a64TmpA, int(n.A))
+			loadN(a64TmpB, int(n.C))
+			a.cmp(a64TmpA, a64TmpB)
+			a.cset(a64TmpB, a64CondLE)
+			loadN(a64TmpA, i)
+			a.and(a64TmpA, a64TmpA, a64TmpB)
+			storeN(i, a64TmpA)
+			a.getNull(a64TmpA, int(n.A))
+			a.getNull(a64TmpB, int(n.B))
+			a.orr(a64TmpA, a64TmpA, a64TmpB)
+			a.getNull(a64TmpB, int(n.C))
+			a.orr(a64TmpA, a64TmpA, a64TmpB)
 			a.setNull(i, a64TmpA)
 		case OpF64Between:
 			loadN(a64TmpA, int(n.A))

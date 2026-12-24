@@ -4,13 +4,14 @@ import "fmt"
 
 // VerifiedProgram holds a statically verified IR program and inferred node types.
 type VerifiedProgram struct {
-	Program    Program
-	Types      []ValueType
-	UsedCol    uint8 // bitmask of referenced columns
-	F64ColMask uint8 // bitmask of float64 columns referenced by OpF64ColRef
-	UsesF64    bool
-	UsesBitset bool
-	FP         uint64
+	Program        Program
+	Types          []ValueType
+	UsedCol        uint8 // bitmask of referenced columns
+	F64ColMask     uint8 // bitmask of float64 columns referenced by OpF64ColRef
+	UsesF64        bool
+	UsesBitset     bool
+	BitsetSlotMask uint8 // bit s = 1 iff OpBitsetSlot references slot s
+	FP             uint64
 }
 
 // VerifyIR performs static eBPF-style validation on p driven directly by the
@@ -37,6 +38,7 @@ func VerifyIR(p *Program) (*VerifiedProgram, error) {
 	var f64Cols uint8
 	usesF64 := sm.NeedsF64
 	usesBitset := false
+	var bitsetSlotMask uint8
 	checkRef := func(idx int32, limit int, want ValueType) error {
 		if idx < 0 || int(idx) >= limit {
 			return fmt.Errorf("%w: operand %d violates DAG order at node %d", ErrInvalidIR, idx, limit)
@@ -101,6 +103,11 @@ func VerifyIR(p *Program) (*VerifiedProgram, error) {
 			}
 		case OpBitsetLookup:
 			usesBitset = true
+		case OpBitsetSlot:
+			if n.Imm < 0 || n.Imm >= MaxBitsets {
+				return nil, fmt.Errorf("%w: node %d bitset slot %d out of [0,%d)", ErrInvalidIR, i, n.Imm, MaxBitsets)
+			}
+			bitsetSlotMask |= 1 << uint8(n.Imm)
 		}
 
 		types[i] = m.RetType
@@ -139,12 +146,13 @@ func VerifyIR(p *Program) (*VerifiedProgram, error) {
 	cloned.Nodes = make([]Node, len(p.Nodes))
 	copy(cloned.Nodes, p.Nodes)
 	return &VerifiedProgram{
-		Program:    cloned,
-		Types:      types,
-		UsedCol:    usedCols,
-		F64ColMask: f64Cols,
-		UsesF64:    usesF64,
-		UsesBitset: usesBitset,
-		FP:         cloned.Fingerprint(),
+		Program:        cloned,
+		Types:          types,
+		UsedCol:        usedCols,
+		F64ColMask:     f64Cols,
+		UsesF64:        usesF64,
+		UsesBitset:     usesBitset,
+		BitsetSlotMask: bitsetSlotMask,
+		FP:             cloned.Fingerprint(),
 	}, nil
 }

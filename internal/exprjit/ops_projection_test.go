@@ -86,6 +86,27 @@ func TestAllBackendsCoverAllOpsAndSinks(t *testing.T) {
 			if _, _, err := EmitRISCV64Hash(vp); err != nil {
 				t.Fatalf("sink %s EmitRISCV64Hash failed: %v", sm.Name, err)
 			}
+		case s == SinkTopKF64:
+			// SinkTopKF64 executes via verified inline-heap evalTopKF64Fast / EvalInterpreted
+			// across all platforms; confirm native F64 emitters fail closed rather than
+			// emitting partial code.
+			if _, _, err := EmitARM64F64(vp); err == nil {
+				t.Fatalf("sink %s EmitARM64F64 unexpectedly succeeded", sm.Name)
+			}
+			if _, err := EmitAMD64F64(vp); err == nil {
+				t.Fatalf("sink %s EmitAMD64F64 unexpectedly succeeded", sm.Name)
+			}
+			if _, _, err := EmitRISCV64F64(vp); err == nil {
+				t.Fatalf("sink %s EmitRISCV64F64 unexpectedly succeeded", sm.Name)
+			}
+			topIn := buildCanonicalInput(vp, 17)
+			var topGot EvalResult
+			if err := evalTopKF64Fast(p, &topIn, &topGot); err != nil {
+				t.Fatalf("sink %s evalTopKF64Fast failed: %v", sm.Name, err)
+			}
+			if topGot.Count != want.Count {
+				t.Fatalf("sink %s count mismatch got=%d want=%d", sm.Name, topGot.Count, want.Count)
+			}
 		case vp.UsesF64:
 			if _, _, err := EmitARM64F64(vp); err != nil {
 				t.Fatalf("sink %s EmitARM64F64 failed: %v", sm.Name, err)
@@ -155,6 +176,10 @@ func buildCanonicalOpProgram(op Op) *Program {
 	case OpBitsetLookup:
 		a := getI64(0)
 		nodes = append(nodes, BitsetLookup(a))
+		opIdx = len(nodes) - 1
+	case OpBitsetSlot:
+		a := getI64(0)
+		nodes = append(nodes, BitsetSlot(3, a))
 		opIdx = len(nodes) - 1
 	case OpSelect:
 		c := getBool()
@@ -239,6 +264,14 @@ func buildCanonicalInput(vp *VerifiedProgram, rows int) EvalInput {
 		in.Bitset = []uint64{0x55}
 		in.BitsetBits = 64
 	}
+	if vp.BitsetSlotMask != 0 {
+		for s := range MaxBitsets {
+			if (vp.BitsetSlotMask & (1 << uint8(s))) != 0 {
+				in.Bitsets[s] = []uint64{0x55 ^ (uint64(s) * 0x0f)}
+				in.BitsetSlotsBits[s] = 64
+			}
+		}
+	}
 	switch vp.Program.Sink {
 	case SinkFilterIndices:
 		in.OutIndices = make([]uint32, rows)
@@ -262,6 +295,10 @@ func buildCanonicalInput(vp *VerifiedProgram, rows int) EvalInput {
 		in.OutNulls = make([]uint64, nw)
 	case SinkFilterBitmask:
 		in.OutBitmask = make([]uint64, nw)
+	case SinkTopKF64:
+		in.TopK = 4
+		in.OutTopKIdx = make([]int32, 4)
+		in.OutTopKScore = make([]float64, 4)
 	}
 	return in
 }
