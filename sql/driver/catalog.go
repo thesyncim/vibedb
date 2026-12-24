@@ -166,12 +166,37 @@ type tableMeta struct {
 	// write and invalidated whenever advanceLayoutEpochLocked publishes a
 	// schema or constraint change.
 	compiledConstraints atomic.Pointer[compiledTableConstraints]
+
+	// caps caches the immutable TableCaps bitmask for this layout epoch.
+	// Refreshed eagerly in advanceLayoutEpochLocked and lazily on first read
+	// if zero (e.g. standalone test fixtures).
+	caps atomic.Uint64
 }
 
 func (m *tableMeta) invalidateCompiledConstraints() {
 	if m != nil {
 		m.compiledConstraints.Store(nil)
+		m.caps.Store(0)
 	}
+}
+
+func (m *tableMeta) refreshCaps() TableCaps {
+	if m == nil {
+		return tableCapInitialized
+	}
+	c := computeTableCaps(m)
+	m.caps.Store(uint64(c))
+	return c
+}
+
+func (m *tableMeta) tableCaps() TableCaps {
+	if m == nil {
+		return tableCapInitialized
+	}
+	if c := TableCaps(m.caps.Load()); c&tableCapInitialized != 0 {
+		return c
+	}
+	return m.refreshCaps()
 }
 
 func (m *tableMeta) addCheckConstraint(name, checkSQL string) {
@@ -367,6 +392,7 @@ type transactionTableLayout struct {
 	batchBytes     int
 	limitsErr      error
 	schemaRev      uint64
+	caps           TableCaps
 }
 
 // catalogLayoutIdentity can outlive its epoch without retaining the catalog.
@@ -435,6 +461,7 @@ func newCatalogLayoutEpochWithGraphs(
 				batchBytes:     limits.MaxBatchBytes,
 				limitsErr:      err,
 				schemaRev:      table.schemaRev,
+				caps:           table.meta.refreshCaps(),
 			}
 		}
 	}
@@ -644,6 +671,7 @@ func (d *database) advanceLayoutEpochLocked() {
 	for _, t := range d.tables {
 		if t != nil && t.meta != nil {
 			t.meta.invalidateCompiledConstraints()
+			t.meta.refreshCaps()
 		}
 	}
 	d.layoutEpoch.Store(newCatalogLayoutEpochWithGraphs(d.tables, d.catalog.Views, d.catalog.PropertyGraphs, d.propertyGraphs))
