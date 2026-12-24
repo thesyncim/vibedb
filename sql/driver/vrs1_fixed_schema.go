@@ -202,6 +202,12 @@ type stmtVRS1Cache struct {
 	dirtyRawBuf  []byte
 	dirtyTextBuf []byte
 
+	// Stmt-local pointers to shared immutable wire-frame arena and live patch.
+	wfOwner        *durable.TableVRS1Index
+	wfEntry        *vrs1WireFrameEntry
+	livePatchOwner *durable.TableVRS1Index
+	livePatch      *durable.VRS1LivePatch
+
 	// Cached immutable work columns (for agg / filter / order-limit) and
 	// compiled exprjit programs keyed on immutable *durable.TableVRS1Index.
 	jitColsOwner  *durable.TableVRS1Index

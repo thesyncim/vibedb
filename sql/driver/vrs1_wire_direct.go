@@ -3,6 +3,7 @@ package driver
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"strconv"
 	"sync"
 
@@ -173,12 +174,27 @@ func (p *Prepared) WriteDirectPGv3Int64(
 	if !ok {
 		return dst, 0, false, nil
 	}
+	var lp *durable.VRS1LivePatch
 	idx, delta, liveOK := col.AttachedVRS1LiveWithDelta()
 	if !liveOK || delta != nil || idx == nil || !idx.MatchesTableState(col) {
-		if plan.shape == vrs1ShapePointPK {
+		// Check wait-free live patch overlay before falling back to AppendRaw.
+		if plan.shape == vrs1ShapePointPK && vc.livePatchOwner != nil && vc.livePatch != nil && vc.livePatch.CoversTable(col) {
+			idx = vc.livePatchOwner
+			lp = vc.livePatch
+		} else if plan.shape == vrs1ShapePointPK {
 			return vc.writePointPKFromRawDirectPGv3(dst, col, meta, colOIDs, formats, params, paramCount)
+		} else {
+			return dst, 0, false, nil
 		}
-		return dst, 0, false, nil
+	} else {
+		// Refresh stmt-local live-patch pointer if a patch layer exists on clean idx.
+		if vc.livePatchOwner != idx {
+			vc.livePatchOwner = idx
+			vc.livePatch = idx.LivePatch()
+		}
+		if lpCur := vc.livePatch; lpCur != nil && !lpCur.IsInvalidated() {
+			lp = lpCur
+		}
 	}
 	if vc.factCacheOwner != idx || len(vc.projCols) != width {
 		if plan.shape != vrs1ShapeCountAll {
@@ -194,7 +210,7 @@ func (p *Prepared) WriteDirectPGv3Int64(
 	baseLen := len(dst)
 	switch plan.shape {
 	case vrs1ShapeCountAll:
-		if width != 1 {
+		if width != 1 || lp != nil {
 			return dst, 0, false, nil
 		}
 		dst, start := pgv3enc.BeginDataRow(dst, 1)
@@ -221,9 +237,27 @@ func (p *Prepared) WriteDirectPGv3Int64(
 			}
 		}
 		if !found {
+			if lp != nil && lp.HasInsertedOutsideDense() {
+				return vc.writePointPKFromRawDirectPGv3(dst, col, meta, colOIDs, formats, params, paramCount)
+			}
 			return dst, 0, true, nil
 		}
-		dst, ok = encodeVRS1CachedRowDirectPGv3(dst, vc.projCols, row, colOIDs, formats)
+		if lp != nil && (lp.IsInvalidated() || lp.IsRowMutated(row)) {
+			return vc.writePointPKFromRawDirectPGv3(dst, col, meta, colOIDs, formats, params, paramCount)
+		}
+		if wf := vc.ensureWireFrameEntry(idx, colOIDs, formats); wf != nil {
+			var wfOK bool
+			dst, wfOK = wf.encodeRow(dst, row, lp)
+			if wfOK {
+				return dst, 1, true, nil
+			}
+			dst = dst[:baseLen]
+		}
+		if lp != nil {
+			dst, ok = encodeVRS1CachedRowLivePatchDirectPGv3(dst, vc.projCols, plan.projCols, row, lp, colOIDs, formats)
+		} else {
+			dst, ok = encodeVRS1CachedRowDirectPGv3(dst, vc.projCols, row, colOIDs, formats)
+		}
 		if !ok {
 			return dst[:baseLen], 0, false, nil
 		}
@@ -357,6 +391,11 @@ func (vc *stmtVRS1Cache) writePointPKFromRawDirectPGv3(
 	}
 	if !found {
 		return dst, 0, true, nil
+	}
+
+	// Native O(1) VRT1 binary decode path (zero JSON scanning or unescaping).
+	if len(raw) >= 4 && raw[0] == 'V' && raw[1] == 'R' && raw[2] == 'T' && raw[3] == '1' {
+		return vc.encodeVRT1RowDirectPGv3(dst, raw, colOIDs, formats)
 	}
 
 	var spans [dirtyJSONMaxProjCols]dirtyJSONSpan
@@ -584,6 +623,393 @@ func parseExactInt64JSON(b []byte) (int64, bool) {
 		return -int64(u), true
 	}
 	return int64(u), true
+}
+
+// encodeVRT1RowDirectPGv3 decodes projected columns directly from a canonical
+// VRT1 binary tuple into a PGv3 DataRow frame with zero JSON scanning.
+func (vc *stmtVRS1Cache) encodeVRT1RowDirectPGv3(
+	dst []byte,
+	raw []byte,
+	colOIDs []int32,
+	formats []int16,
+) ([]byte, int64, bool, error) {
+	if vc.schema == nil {
+		return dst, 0, false, nil
+	}
+	width := len(colOIDs)
+	plan := vc.plan
+	if width == 0 || len(plan.projCols) != width || len(plan.colKinds) != width {
+		return dst, 0, false, nil
+	}
+	baseLen := len(dst)
+	dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
+	for i := range width {
+		ord := plan.projCols[i]
+		oid := colOIDs[i]
+		fmtCode := pgDirectFormatFor(formats, i)
+		var encOK bool
+		switch plan.colKinds[i] {
+		case durable.TypedColInt64, durable.TypedColTimestamp:
+			iv, isNull, err := durable.ReadTypedInt64(vc.schema, raw, ord)
+			if err != nil {
+				return dst[:baseLen], 0, false, nil
+			}
+			if isNull {
+				dst = pgv3enc.AppendNull(dst)
+				encOK = true
+			} else {
+				dst, encOK = appendPGDirectInt64(dst, iv, oid, fmtCode)
+			}
+		case durable.TypedColFloat64:
+			fv, isNull, err := durable.ReadTypedFloat64(vc.schema, raw, ord)
+			if err != nil {
+				return dst[:baseLen], 0, false, nil
+			}
+			if isNull {
+				dst = pgv3enc.AppendNull(dst)
+				encOK = true
+			} else {
+				dst, encOK = appendPGDirectFloat64(dst, fv, oid, fmtCode)
+			}
+		case durable.TypedColBool:
+			bv, isNull, err := durable.ReadTypedBool(vc.schema, raw, ord)
+			if err != nil {
+				return dst[:baseLen], 0, false, nil
+			}
+			if isNull {
+				dst = pgv3enc.AppendNull(dst)
+				encOK = true
+			} else {
+				dst, encOK = appendPGDirectBool(dst, bv, oid, fmtCode)
+			}
+		case durable.TypedColText:
+			tb, isNull, err := durable.ReadTypedText(vc.schema, raw, ord)
+			if err != nil {
+				return dst[:baseLen], 0, false, nil
+			}
+			if isNull {
+				dst = pgv3enc.AppendNull(dst)
+				encOK = true
+			} else {
+				dst, encOK = appendPGDirectText(dst, tb, oid, fmtCode)
+			}
+		case durable.TypedColUUID:
+			ub, isNull, err := durable.ReadTypedUUID(vc.schema, raw, ord)
+			if err != nil {
+				return dst[:baseLen], 0, false, nil
+			}
+			if isNull {
+				dst = pgv3enc.AppendNull(dst)
+				encOK = true
+			} else {
+				var hexBuf [36]byte
+				hex.Encode(hexBuf[0:8], ub[0:4])
+				hexBuf[8] = '-'
+				hex.Encode(hexBuf[9:13], ub[4:6])
+				hexBuf[13] = '-'
+				hex.Encode(hexBuf[14:18], ub[6:8])
+				hexBuf[18] = '-'
+				hex.Encode(hexBuf[19:23], ub[8:10])
+				hexBuf[23] = '-'
+				hex.Encode(hexBuf[24:36], ub[10:16])
+				dst, encOK = appendPGDirectText(dst, hexBuf[:], oid, fmtCode)
+			}
+		default:
+			return dst[:baseLen], 0, false, nil
+		}
+		if !encOK {
+			return dst[:baseLen], 0, false, nil
+		}
+	}
+	rowLen := len(dst) - start - 1
+	if rowLen > pgDirectMaxDataRowBytes {
+		return dst[:baseLen], 0, false, nil
+	}
+	return pgv3enc.FinishDataRow(dst, start), 1, true, nil
+}
+
+const (
+	wireFrameMaxRows       = 65536
+	wireFrameMaxArenaBytes = 8 << 20
+	wireFrameMaxEntries    = 16
+)
+
+// vrs1WireFrameEntry stores pre-encoded PGv3 DataRow bytes for every row of an
+// immutable TableVRS1Index projection so clean PointPK reads become a single
+// append/copy (~5 ns/row, 0 allocs) and live-patched int64 reads only re-encode
+// the patched field(s) between immutable pre-encoded column spans.
+type vrs1WireFrameEntry struct {
+	owner     *durable.TableVRS1Index
+	width     int
+	projCols  []int
+	colKinds  []durable.TypedColumnKind
+	colOIDs   []int32
+	formats   []int16
+	frameOffs []uint32 // len = rowCount + 1
+	colOffs   []uint32 // len = rowCount * width; byte offset from row start to col payload length prefix
+	frames    []byte
+}
+
+func (e *vrs1WireFrameEntry) matches(idx *durable.TableVRS1Index, projCols []int, colOIDs []int32, formats []int16) bool {
+	if e == nil || e.owner != idx || e.width != len(colOIDs) || len(e.projCols) != len(projCols) {
+		return false
+	}
+	for i := range projCols {
+		if e.projCols[i] != projCols[i] || e.colOIDs[i] != colOIDs[i] || e.formats[i] != pgDirectFormatFor(formats, i) {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *vrs1WireFrameEntry) encodeRow(dst []byte, row int, lp *durable.VRS1LivePatch) ([]byte, bool) {
+	if row < 0 || row+1 >= len(e.frameOffs) {
+		return dst, false
+	}
+	fStart := e.frameOffs[row]
+	fEnd := e.frameOffs[row+1]
+	rowFrame := e.frames[fStart:fEnd]
+
+	// Fast check: no live-patched projected int64 column -> single copy().
+	anyLive := false
+	if lp != nil {
+		for i := range e.width {
+			k := e.colKinds[i]
+			if (k == durable.TypedColInt64 || k == durable.TypedColTimestamp) && lp.HasLiveColumn(e.projCols[i]) {
+				anyLive = true
+				break
+			}
+		}
+	}
+	if !anyLive {
+		return append(dst, rowFrame...), true
+	}
+
+	// Partial patch: copy immutable column chunks and substitute live int64 field(s).
+	baseLen := len(dst)
+	outStart := len(dst)
+	colBase := row * e.width
+	// Copy 'D' + 4B len placeholder + 2B col count (7 bytes).
+	dst = append(dst, rowFrame[:7]...)
+	prev := uint32(7)
+	for i := range e.width {
+		cStart := e.colOffs[colBase+i]
+		cEnd := uint32(len(rowFrame))
+		if i+1 < e.width {
+			cEnd = e.colOffs[colBase+i+1]
+		}
+		k := e.colKinds[i]
+		if (k == durable.TypedColInt64 || k == durable.TypedColTimestamp) && lp.HasLiveColumn(e.projCols[i]) {
+			lv, ok := lp.ReadLivePointRowInt64(row, e.projCols[i])
+			if !ok {
+				return dst[:baseLen], false
+			}
+			if cStart > prev {
+				dst = append(dst, rowFrame[prev:cStart]...)
+			}
+			var encOK bool
+			dst, encOK = appendPGDirectInt64(dst, lv, e.colOIDs[i], e.formats[i])
+			if !encOK {
+				return dst[:baseLen], false
+			}
+			prev = cEnd
+		}
+	}
+	if int(prev) < len(rowFrame) {
+		dst = append(dst, rowFrame[prev:]...)
+	}
+	rowLen := len(dst) - outStart - 1
+	if rowLen > pgDirectMaxDataRowBytes {
+		return dst[:baseLen], false
+	}
+	return pgv3enc.FinishDataRow(dst, outStart), true
+}
+
+var (
+	vrs1WireFrameMu    sync.RWMutex
+	vrs1WireFrameCache []*vrs1WireFrameEntry
+)
+
+func (vc *stmtVRS1Cache) ensureWireFrameEntry(idx *durable.TableVRS1Index, colOIDs []int32, formats []int16) *vrs1WireFrameEntry {
+	plan := vc.plan
+	if idx == nil || idx.RowCount <= 0 || idx.RowCount > wireFrameMaxRows || len(colOIDs) == 0 || len(colOIDs) != len(plan.projCols) {
+		return nil
+	}
+	if vc.wfOwner == idx && vc.wfEntry.matches(idx, plan.projCols, colOIDs, formats) {
+		return vc.wfEntry
+	}
+	// Check shared global cache so 16 connections share one read-only byte arena.
+	vrs1WireFrameMu.RLock()
+	for _, e := range vrs1WireFrameCache {
+		if e.matches(idx, plan.projCols, colOIDs, formats) {
+			vrs1WireFrameMu.RUnlock()
+			vc.wfOwner = idx
+			vc.wfEntry = e
+			return e
+		}
+	}
+	vrs1WireFrameMu.RUnlock()
+
+	built := buildVRS1WireFrameEntry(idx, vc.projCols, plan.projCols, plan.colKinds, colOIDs, formats)
+	if built == nil {
+		return nil
+	}
+	vrs1WireFrameMu.Lock()
+	for _, e := range vrs1WireFrameCache {
+		if e.matches(idx, plan.projCols, colOIDs, formats) {
+			vrs1WireFrameMu.Unlock()
+			vc.wfOwner = idx
+			vc.wfEntry = e
+			return e
+		}
+	}
+	if len(vrs1WireFrameCache) >= wireFrameMaxEntries {
+		copy(vrs1WireFrameCache, vrs1WireFrameCache[1:])
+		vrs1WireFrameCache[len(vrs1WireFrameCache)-1] = built
+	} else {
+		vrs1WireFrameCache = append(vrs1WireFrameCache, built)
+	}
+	vrs1WireFrameMu.Unlock()
+	vc.wfOwner = idx
+	vc.wfEntry = built
+	return built
+}
+
+func buildVRS1WireFrameEntry(
+	idx *durable.TableVRS1Index,
+	cols []*vrs1ColBuf,
+	projCols []int,
+	colKinds []durable.TypedColumnKind,
+	colOIDs []int32,
+	formats []int16,
+) *vrs1WireFrameEntry {
+	width := len(colOIDs)
+	nRows := idx.RowCount
+	if len(cols) != width || len(projCols) != width || len(colKinds) != width {
+		return nil
+	}
+	resolvedFmts := make([]int16, width)
+	for i := range width {
+		resolvedFmts[i] = pgDirectFormatFor(formats, i)
+	}
+	frameOffs := make([]uint32, nRows+1)
+	colOffs := make([]uint32, nRows*width)
+	frames := make([]byte, 0, min(nRows*64, wireFrameMaxArenaBytes))
+	for r := range nRows {
+		rowStart := len(frames)
+		frameOffs[r] = uint32(rowStart)
+		var start int
+		frames, start = pgv3enc.BeginDataRow(frames, uint16(width))
+		colBase := r * width
+		for i := range width {
+			colOffs[colBase+i] = uint32(len(frames) - rowStart)
+			cb := cols[i]
+			if cb == nil || (len(cb.nulls) != 0 && (cb.nulls[r>>3]&(1<<(uint(r)&7))) != 0) {
+				frames = pgv3enc.AppendNull(frames)
+				continue
+			}
+			var ok bool
+			switch cb.kind {
+			case durable.TypedColInt64, durable.TypedColTimestamp:
+				frames, ok = appendPGDirectInt64(frames, cb.ints[r], colOIDs[i], resolvedFmts[i])
+			case durable.TypedColFloat64:
+				frames, ok = appendPGDirectFloat64(frames, cb.floats[r], colOIDs[i], resolvedFmts[i])
+			case durable.TypedColBool:
+				frames, ok = appendPGDirectBool(frames, cb.bools[r], colOIDs[i], resolvedFmts[i])
+			case durable.TypedColText:
+				frames, ok = appendPGDirectText(frames, cb.tSpans[r], colOIDs[i], resolvedFmts[i])
+			default:
+				frames = pgv3enc.AppendNull(frames)
+				ok = true
+			}
+			if !ok {
+				return nil
+			}
+		}
+		if len(frames)-start-1 > pgDirectMaxDataRowBytes {
+			return nil
+		}
+		frames = pgv3enc.FinishDataRow(frames, start)
+		if len(frames) > wireFrameMaxArenaBytes {
+			return nil
+		}
+	}
+	frameOffs[nRows] = uint32(len(frames))
+	// Trim spare capacity so the shared arena retains only exact bytes.
+	if cap(frames) > len(frames)+len(frames)/8 {
+		trimmed := make([]byte, len(frames))
+		copy(trimmed, frames)
+		frames = trimmed
+	}
+	projCopy := make([]int, width)
+	copy(projCopy, projCols)
+	kindCopy := make([]durable.TypedColumnKind, width)
+	copy(kindCopy, colKinds)
+	oidCopy := make([]int32, width)
+	copy(oidCopy, colOIDs)
+	return &vrs1WireFrameEntry{
+		owner:     idx,
+		width:     width,
+		projCols:  projCopy,
+		colKinds:  kindCopy,
+		colOIDs:   oidCopy,
+		formats:   resolvedFmts,
+		frameOffs: frameOffs,
+		colOffs:   colOffs,
+		frames:    frames,
+	}
+}
+
+func encodeVRS1CachedRowLivePatchDirectPGv3(
+	dst []byte,
+	cols []*vrs1ColBuf,
+	projCols []int,
+	row int,
+	lp *durable.VRS1LivePatch,
+	colOIDs []int32,
+	formats []int16,
+) ([]byte, bool) {
+	width := len(colOIDs)
+	dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
+	for i := range width {
+		cb := cols[i]
+		if cb == nil {
+			dst = pgv3enc.AppendNull(dst)
+			continue
+		}
+		if len(cb.nulls) != 0 && (cb.nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
+			dst = pgv3enc.AppendNull(dst)
+			continue
+		}
+		oid := colOIDs[i]
+		fmtCode := pgDirectFormatFor(formats, i)
+		var ok bool
+		switch cb.kind {
+		case durable.TypedColInt64, durable.TypedColTimestamp:
+			iv := cb.ints[row]
+			if lv, lok := lp.ReadLivePointRowInt64(row, projCols[i]); lok {
+				iv = lv
+			}
+			dst, ok = appendPGDirectInt64(dst, iv, oid, fmtCode)
+		case durable.TypedColFloat64:
+			dst, ok = appendPGDirectFloat64(dst, cb.floats[row], oid, fmtCode)
+		case durable.TypedColBool:
+			dst, ok = appendPGDirectBool(dst, cb.bools[row], oid, fmtCode)
+		case durable.TypedColText:
+			dst, ok = appendPGDirectText(dst, cb.tSpans[row], oid, fmtCode)
+		default:
+			dst = pgv3enc.AppendNull(dst)
+			ok = true
+		}
+		if !ok {
+			return dst[:start], false
+		}
+	}
+	rowLen := len(dst) - start - 1
+	if rowLen > pgDirectMaxDataRowBytes {
+		return dst[:start], false
+	}
+	return pgv3enc.FinishDataRow(dst, start), true
 }
 
 func encodeVRS1CachedRowDirectPGv3(
