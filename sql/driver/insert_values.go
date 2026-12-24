@@ -33,6 +33,7 @@ type valuesInsert struct {
 	memory *tempTable
 	// flatPlan caches the single-pass direct encoding/validation plan for fixed-schema VALUES inserts.
 	flatPlan   FlatInsertPlan
+	exprPlan   insertExprPlan
 	tsvScratch pgfts.TSVector
 	tsvBuf     []byte
 }
@@ -125,10 +126,10 @@ func (f *valuesInsert) encode(row *sqlast.InsertRow) ([]byte, error) {
 			arena = *f.documents
 		}
 		start := len(arena)
-		arena, err := encodeFlatInsertDocumentWithExprsInto(
+		arena, err := encodeFlatInsertDocumentWithExprsPlanInto(
 			arena, f.statement.InsertFlatFieldOrdinals(),
 			f.statement.SQL(), f.insert, row, f.args, limit, f.rows.env, meta,
-			&f.tsvScratch, &f.tsvBuf,
+			&f.tsvScratch, &f.tsvBuf, &f.exprPlan,
 		)
 		if f.documents != nil {
 			if err != nil {

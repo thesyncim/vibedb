@@ -5,6 +5,7 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -289,6 +290,141 @@ func tryEvalDirectToTSVector(expr *sqlast.ScalarExpr, args []any, tsv *pgfts.TSV
 	return pgfts.FormatTSVectorAppend(dst, tsv), true
 }
 
+// insertExprCol caches per-column metadata for flat INSERT VALUES statements
+// that include scalar expressions (to_tsvector, json/jsonb literal casts).
+type insertExprCol struct {
+	idx         int
+	quotedStart uint32
+	quotedEnd   uint32
+	isJSON      bool
+}
+
+// insertExprPlan caches column key JSON prefixes, output order, and JSON
+// column flags across all rows of one INSERT statement without per-row
+// PathExpr.Spec() or appendJSONString allocations.
+type insertExprPlan struct {
+	insert      *sqlast.InsertStmt
+	meta        *tableMeta
+	ordinalsLen int
+	cols        []insertExprCol
+	quotedBuf   []byte
+}
+
+func (p *insertExprPlan) reset() {
+	p.insert = nil
+	p.meta = nil
+	p.ordinalsLen = 0
+	p.cols = p.cols[:0]
+	p.quotedBuf = p.quotedBuf[:0]
+}
+
+func (p *insertExprPlan) prepare(insert *sqlast.InsertStmt, ordinals []uint32, meta *tableMeta) []insertExprCol {
+	nCols := len(insert.Columns)
+	useOrdinals := len(ordinals) == nCols
+	if p.insert == insert && p.meta == meta && p.ordinalsLen == len(ordinals) && len(p.cols) == nCols {
+		return p.cols
+	}
+	p.insert = insert
+	p.meta = meta
+	p.ordinalsLen = len(ordinals)
+	if cap(p.cols) < nCols {
+		p.cols = make([]insertExprCol, nCols)
+	} else {
+		p.cols = p.cols[:nCols]
+	}
+	p.quotedBuf = p.quotedBuf[:0]
+	for step := range nCols {
+		idx := step
+		if useOrdinals {
+			idx = int(ordinals[step])
+		}
+		col := insert.Columns[idx]
+		var key string
+		if len(col.Segments) == 1 && !col.Segments[0].IsIndex {
+			key = col.Segments[0].Key
+		} else {
+			key = col.Spec()
+		}
+		st := uint32(len(p.quotedBuf))
+		p.quotedBuf = appendJSONString(p.quotedBuf, key)
+		p.quotedBuf = append(p.quotedBuf, ':')
+		p.cols[step] = insertExprCol{
+			idx:         idx,
+			quotedStart: st,
+			quotedEnd:   uint32(len(p.quotedBuf)),
+			isJSON:      len(col.Segments) == 1 && !col.Segments[0].IsIndex && isJSONColumn(meta, col.Segments[0].Key),
+		}
+	}
+	return p.cols
+}
+
+// appendFlatInsertOperandDirect appends common literal and parameter operands
+// directly into dst without boxing into any. Returns ok=false for unusual,
+// pointer, raw, or invalid inputs so the caller falls back to
+// operandValueWithValidation + appendScalarJSON with identical error priority.
+func appendFlatInsertOperandDirect(dst []byte, op *sqlast.Operand, args []any, isJSON bool) ([]byte, bool) {
+	switch op.Kind {
+	case sqlast.OperandNumber:
+		if !validJSONNumber(op.Text) {
+			return dst, false
+		}
+		return append(dst, op.Text...), true
+	case sqlast.OperandString:
+		if op.Text == "null" && isJSON {
+			return append(dst, "null"...), true
+		}
+		return appendJSONString(dst, op.Text), true
+	case sqlast.OperandBool:
+		if op.Bool {
+			return append(dst, "true"...), true
+		}
+		return append(dst, "false"...), true
+	case sqlast.OperandNull:
+		return append(dst, "null"...), true
+	case sqlast.OperandParam:
+		if op.Ordinal >= len(args) {
+			return dst, false
+		}
+		switch v := args[op.Ordinal].(type) {
+		case nil:
+			return append(dst, "null"...), true
+		case bool:
+			if v {
+				return append(dst, "true"...), true
+			}
+			return append(dst, "false"...), true
+		case int:
+			return strconv.AppendInt(dst, int64(v), 10), true
+		case int8:
+			return strconv.AppendInt(dst, int64(v), 10), true
+		case int16:
+			return strconv.AppendInt(dst, int64(v), 10), true
+		case int32:
+			return strconv.AppendInt(dst, int64(v), 10), true
+		case int64:
+			return strconv.AppendInt(dst, v, 10), true
+		case uint:
+			return strconv.AppendUint(dst, uint64(v), 10), true
+		case uint8:
+			return strconv.AppendUint(dst, uint64(v), 10), true
+		case uint16:
+			return strconv.AppendUint(dst, uint64(v), 10), true
+		case uint32:
+			return strconv.AppendUint(dst, uint64(v), 10), true
+		case uint64:
+			return strconv.AppendUint(dst, v, 10), true
+		case string:
+			return appendJSONString(dst, v), true
+		case []byte:
+			return appendJSONString(dst, byteview.String(v)), true
+		default:
+			return dst, false
+		}
+	default:
+		return dst, false
+	}
+}
+
 func encodeFlatInsertDocumentWithExprs(
 	src string,
 	insert *sqlast.InsertStmt,
@@ -298,18 +434,7 @@ func encodeFlatInsertDocumentWithExprs(
 	env ExprEnv,
 	meta *tableMeta,
 ) ([]byte, error) {
-	return encodeFlatInsertDocumentWithExprsInto(nil, nil, src, insert, row, args, maxDocumentBytes, env, meta, nil, nil)
-}
-
-func matchDirectJSONLiteralCast(expr *sqlast.ScalarExpr, args []any) (string, bool) {
-	if expr == nil || expr.Kind != sqlast.ScalarCast || expr.Cast != sqlast.ScalarCastJSON {
-		return "", false
-	}
-	raw, ok := directScalarStringArg(expr.Left, args)
-	if !ok {
-		return "", false
-	}
-	return raw, true
+	return encodeFlatInsertDocumentWithExprsPlanInto(nil, nil, src, insert, row, args, maxDocumentBytes, env, meta, nil, nil, nil)
 }
 
 func encodeFlatInsertDocumentWithExprsInto(
@@ -325,27 +450,70 @@ func encodeFlatInsertDocumentWithExprsInto(
 	tsvScratch *pgfts.TSVector,
 	tsvBufPtr *[]byte,
 ) ([]byte, error) {
+	return encodeFlatInsertDocumentWithExprsPlanInto(dst, ordinals, src, insert, row, args, maxDocumentBytes, env, meta, tsvScratch, tsvBufPtr, nil)
+}
+
+func matchDirectJSONLiteralCast(expr *sqlast.ScalarExpr, args []any) (string, bool) {
+	if expr == nil || expr.Kind != sqlast.ScalarCast || expr.Cast != sqlast.ScalarCastJSON {
+		return "", false
+	}
+	raw, ok := directScalarStringArg(expr.Left, args)
+	if !ok {
+		return "", false
+	}
+	return strings.TrimSpace(raw), true
+}
+
+func encodeFlatInsertDocumentWithExprsPlanInto(
+	dst []byte,
+	ordinals []uint32,
+	src string,
+	insert *sqlast.InsertStmt,
+	row *sqlast.InsertRow,
+	args []any,
+	maxDocumentBytes int,
+	env ExprEnv,
+	meta *tableMeta,
+	tsvScratch *pgfts.TSVector,
+	tsvBufPtr *[]byte,
+	plan *insertExprPlan,
+) ([]byte, error) {
 	if len(insert.Columns) != len(row.Values) {
 		return dst, errors.New("vibedb: internal flat INSERT shape is incomplete")
 	}
 	nCols := len(insert.Columns)
 	var exprMapBuf [32]int
 	var exprMap []int
+	var tsvCfgBuf [32]pgfts.Config
+	var tsvCfgs []pgfts.Config
+	var tsvTextBuf [32]string
+	var tsvTexts []string
+	var jsonTrimBuf [32]string
+	var jsonTrims []string
 	if nCols <= len(exprMapBuf) {
 		exprMap = exprMapBuf[:nCols]
+		tsvCfgs = tsvCfgBuf[:nCols]
+		tsvTexts = tsvTextBuf[:nCols]
+		jsonTrims = jsonTrimBuf[:nCols]
 	} else {
 		exprMap = make([]int, nCols)
+		tsvCfgs = make([]pgfts.Config, nCols)
+		tsvTexts = make([]string, nCols)
+		jsonTrims = make([]string, nCols)
 	}
 	var cols []sqlast.ResultColumn
 	for i := range nCols {
 		exprMap[i] = -1
 		if i < len(row.Exprs) && row.Exprs[i] != nil {
-			if _, direct := matchDirectToTSVector(row.Exprs[i], args); direct {
+			if cfg, text, direct := matchDirectToTSVectorWithText(row.Exprs[i], args); direct {
 				exprMap[i] = -2 // sentinel: direct in-process to_tsvector
+				tsvCfgs[i] = cfg
+				tsvTexts[i] = text
 				continue
 			}
-			if raw, direct := matchDirectJSONLiteralCast(row.Exprs[i], args); direct && vibejson.Valid(byteview.Bytes(raw)) {
+			if trimmed, direct := matchDirectJSONLiteralCast(row.Exprs[i], args); direct && vibejson.Valid(byteview.Bytes(trimmed)) {
 				exprMap[i] = -3 // sentinel: direct in-process json/jsonb literal cast
+				jsonTrims[i] = trimmed
 				continue
 			}
 			exprMap[i] = len(cols)
@@ -387,14 +555,18 @@ func encodeFlatInsertDocumentWithExprsInto(
 	} else {
 		tsvBuf = tsvStack[:0]
 	}
+	var localPlan insertExprPlan
+	if plan == nil {
+		plan = &localPlan
+	}
+	planCols := plan.prepare(insert, ordinals, meta)
+	quotedBuf := plan.quotedBuf
+
 	dst = append(dst, '{')
 	wrote := 0
-	useOrdinals := len(ordinals) == nCols
 	for step := range nCols {
-		i := step
-		if useOrdinals {
-			i = int(ordinals[step])
-		}
+		pc := planCols[step]
+		i := pc.idx
 		if row.Values[i].Kind == sqlast.OperandDefault {
 			continue
 		}
@@ -402,23 +574,18 @@ func encodeFlatInsertDocumentWithExprsInto(
 			dst = append(dst, ',')
 		}
 		wrote++
-		dst = appendJSONString(dst, insert.Columns[i].Spec())
-		dst = append(dst, ':')
+		dst = append(dst, quotedBuf[pc.quotedStart:pc.quotedEnd]...)
 		if exprMap[i] == -2 {
-			var ok bool
-			tsvBuf, ok = tryEvalDirectToTSVector(row.Exprs[i], args, tsvScratch, tsvBuf[:0])
+			pgfts.ToTSVectorBytesInto(tsvScratch, tsvCfgs[i], byteview.Bytes(tsvTexts[i]))
+			tsvBuf = pgfts.FormatTSVectorAppend(tsvBuf[:0], tsvScratch)
 			if tsvBufPtr != nil {
 				*tsvBufPtr = tsvBuf
-			}
-			if !ok {
-				return dst[:start], errors.New("vibedb: direct to_tsvector evaluation failed")
 			}
 			dst = appendJSONString(dst, byteview.String(tsvBuf))
 			continue
 		}
 		if exprMap[i] == -3 {
-			raw, _ := directScalarStringArg(row.Exprs[i].Left, args)
-			dst = append(dst, strings.TrimSpace(raw)...)
+			dst = append(dst, jsonTrims[i]...)
 			continue
 		}
 		if exprMap[i] >= 0 {
@@ -434,6 +601,10 @@ func encodeFlatInsertDocumentWithExprsInto(
 				}
 				dst = append(dst, val...)
 			}
+			continue
+		}
+		var ok bool
+		if dst, ok = appendFlatInsertOperandDirect(dst, &row.Values[i], args, pc.isJSON); ok {
 			continue
 		}
 		val, err := operandValueWithValidation(row.Values[i], args, false, true, meta, insert.Columns[i].Segments[0].Key)
@@ -452,27 +623,27 @@ func encodeFlatInsertDocumentWithExprsInto(
 	return dst, nil
 }
 
-func matchDirectToTSVector(expr *sqlast.ScalarExpr, args []any) (pgfts.Config, bool) {
+func matchDirectToTSVectorWithText(expr *sqlast.ScalarExpr, args []any) (pgfts.Config, string, bool) {
 	if expr == nil || expr.Kind != sqlast.ScalarFunc || !strings.EqualFold(expr.Value.Text, "to_tsvector") {
-		return 0, false
+		return 0, "", false
 	}
 	switch len(expr.Whens) {
 	case 1:
-		_, ok := directScalarStringArg(expr.Whens[0].Result, args)
-		return pgfts.ConfigEnglish, ok
+		text, ok := directScalarStringArg(expr.Whens[0].Result, args)
+		return pgfts.ConfigEnglish, text, ok
 	case 2:
 		cfgStr, ok := directScalarStringArg(expr.Whens[0].Result, args)
 		if !ok {
-			return 0, false
+			return 0, "", false
 		}
 		cfg, err := pgfts.ParseConfig(cfgStr)
 		if err != nil {
-			return 0, false
+			return 0, "", false
 		}
-		_, ok = directScalarStringArg(expr.Whens[1].Result, args)
-		return cfg, ok
+		text, ok := directScalarStringArg(expr.Whens[1].Result, args)
+		return cfg, text, ok
 	default:
-		return 0, false
+		return 0, "", false
 	}
 }
 

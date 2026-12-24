@@ -787,3 +787,193 @@ func TestProfileTargetPatternLatencies(t *testing.T) {
 		})
 	}
 }
+
+func TestFlatInsertWithExprsEdgeCases(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "flat-exprs-edges.db")
+	db, err := sql.Open("vibedb", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if _, err := db.Exec(`CREATE TABLE docs (
+		tenant_id integer NOT NULL,
+		doc_id text NOT NULL,
+		title text NOT NULL,
+		title_tsv tsvector NOT NULL,
+		attrs jsonb,
+		note text,
+		flag boolean NOT NULL DEFAULT false,
+		score bigint,
+		PRIMARY KEY (tenant_id, doc_id)
+	)`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reordered columns, literal + whitespace-padded JSONB casts, JSON 'null'
+	// vs TEXT 'null', DEFAULT omission, booleans, negative/large ints, escapes.
+	if _, err := db.Exec(`INSERT INTO docs (doc_id, tenant_id, title, title_tsv, attrs, note, flag, score) VALUES
+		('d-1', 1, 'hello "world"', to_tsvector('simple', 'hello world'), '  {"a":1,"b":"x"}  '::jsonb, 'null', true, -42),
+		('d-2', 1, 'café résumé', to_tsvector('simple', 'cafe resume'), 'null'::jsonb, 'plain', false, 0),
+		('d-3', 2, 'zero', to_tsvector('simple', 'zero'), '{"k":true}'::jsonb, NULL, DEFAULT, 9007199254740993),
+		('d-4', 1, 'tab\there', to_tsvector('english', 'running fast'), '[]'::jsonb, 'ok', true, NULL)`); err != nil {
+		t.Fatalf("multi-row insert with exprs: %v", err)
+	}
+
+	// Parameterized INSERT with to_tsvector and jsonb cast.
+	if _, err := db.Exec(
+		`INSERT INTO docs (tenant_id, doc_id, title, title_tsv, attrs, note, flag, score) VALUES ($1, $2, $3, to_tsvector('simple', $4), $5::jsonb, $6, $7, $8)`,
+		1, "d-5", "param title", "param body", `{"p":2}`, "n", true, int64(12345),
+	); err != nil {
+		t.Fatalf("param insert with exprs: %v", err)
+	}
+
+	rows, err := db.Query(`SELECT doc_id, tenant_id, title, note, flag, score FROM docs ORDER BY tenant_id ASC, doc_id ASC`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got [][]string
+	for rows.Next() {
+		var docID, title string
+		var tenantID int64
+		var note sql.NullString
+		var flag bool
+		var score sql.NullInt64
+		if err := rows.Scan(&docID, &tenantID, &title, &note, &flag, &score); err != nil {
+			t.Fatal(err)
+		}
+		noteS := "<NULL>"
+		if note.Valid {
+			noteS = note.String
+		}
+		scoreS := "<NULL>"
+		if score.Valid {
+			scoreS = fmt.Sprintf("%d", score.Int64)
+		}
+		got = append(got, []string{docID, fmt.Sprintf("%d", tenantID), title, noteS, fmt.Sprintf("%t", flag), scoreS})
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	want := [][]string{
+		{"d-1", "1", `hello "world"`, "null", "true", "-42"},
+		{"d-2", "1", "café résumé", "plain", "false", "0"},
+		{"d-4", "1", `tab\there`, "ok", "true", "<NULL>"},
+		{"d-5", "1", "param title", "n", "true", "12345"},
+		{"d-3", "2", "zero", "<NULL>", "false", "9007199254740993"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("row count mismatch: got %v want %v", got, want)
+	}
+	for i := range want {
+		if !slices.Equal(got[i], want[i]) {
+			t.Fatalf("row %d mismatch:\n got: %v\nwant: %v", i, got[i], want[i])
+		}
+	}
+
+	// Verify UTF-8 / non-ASCII string keys in composite ordered index Top-K.
+	if _, err := db.Exec(`CREATE TABLE utf8_items (
+		tenant_id integer NOT NULL,
+		bucket_id text NOT NULL,
+		ts bigint NOT NULL,
+		item_id text NOT NULL,
+		PRIMARY KEY (tenant_id, item_id)
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE INDEX idx_utf8_bucket_ts ON utf8_items (tenant_id, bucket_id, ts, item_id)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO utf8_items (tenant_id, bucket_id, ts, item_id) VALUES
+		(1, 'café', 100, 'u-1'),
+		(1, 'café', 200, 'u-2'),
+		(1, 'café', 300, 'u-3'),
+		(1, 'other', 400, 'u-4')`); err != nil {
+		t.Fatal(err)
+	}
+	uRows, err := db.Query(`SELECT item_id, ts FROM utf8_items WHERE tenant_id = 1 AND bucket_id = 'café' ORDER BY ts DESC, item_id DESC LIMIT 2`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uRows.Close()
+	var utf8Got [][]string
+	for uRows.Next() {
+		var itemID string
+		var ts int64
+		if err := uRows.Scan(&itemID, &ts); err != nil {
+			t.Fatal(err)
+		}
+		utf8Got = append(utf8Got, []string{itemID, fmt.Sprintf("%d", ts)})
+	}
+	if err := uRows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	utf8Want := [][]string{{"u-3", "300"}, {"u-2", "200"}}
+	if len(utf8Got) != len(utf8Want) {
+		t.Fatalf("utf8 row count mismatch: got %v want %v", utf8Got, utf8Want)
+	}
+	for i := range utf8Want {
+		if !slices.Equal(utf8Got[i], utf8Want[i]) {
+			t.Fatalf("utf8 row %d mismatch: got %v want %v", i, utf8Got[i], utf8Want[i])
+		}
+	}
+}
+
+func TestFusedMaskSingleRowAggParity(t *testing.T) {
+	s := workloadScale{
+		accounts:    400,
+		entities:    1000,
+		events:      4000,
+		annotations: 2500,
+		readMarkers: 2500,
+		tenants:     2,
+		seed:        20261223,
+	}
+	indexedDB := seedWorkloadDB(t, s, true)
+	plainDB := seedWorkloadDB(t, s, false)
+
+	cases := []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "count_and_coalesce_sum_hit",
+			sql: `SELECT COUNT(*), COALESCE(SUM(unread_count), 0)
+				FROM read_markers
+				WHERE tenant_id = 1 AND account_id = 'acct-00010' AND unread_count > 0`,
+		},
+		{
+			name: "count_and_sum_empty",
+			sql: `SELECT COUNT(*), COALESCE(SUM(unread_count), 0)
+				FROM read_markers
+				WHERE tenant_id = 1 AND account_id = 'acct-00010' AND unread_count > 999999`,
+		},
+		{
+			name: "count_and_sum_raw_null_on_empty",
+			sql: `SELECT COUNT(*), SUM(unread_count)
+				FROM read_markers
+				WHERE tenant_id = 1 AND account_id = 'acct-00010' AND unread_count > 999999`,
+		},
+		{
+			name: "count_non_null_col_with_is_not_null",
+			sql: `SELECT COUNT(last_read_event_id), SUM(unread_count)
+				FROM read_markers
+				WHERE tenant_id = 1 AND account_id = 'acct-00010' AND last_read_event_id IS NOT NULL AND unread_count >= 1`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := collectAllRows(t, indexedDB, tc.sql)
+			want := collectAllRows(t, plainDB, tc.sql)
+			if len(got) != len(want) {
+				t.Fatalf("row count mismatch: got %v want %v", got, want)
+			}
+			for i := range want {
+				if !slices.Equal(got[i], want[i]) {
+					t.Fatalf("row %d mismatch: got %v want %v", i, got[i], want[i])
+				}
+			}
+		})
+	}
+}
