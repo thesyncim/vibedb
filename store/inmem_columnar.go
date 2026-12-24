@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/colview"
+	"github.com/thesyncim/vibedb/internal/paxblock"
 )
 
 // InMemStripeSize is the L1-resident row count per columnar micro-stripe.
@@ -516,6 +517,63 @@ func (snap *InMemSnapshot) AsColView() colview.TableReader {
 		return nil
 	}
 	return snap
+}
+
+// ToPAXTable materializes live rows from snap into a self-morphing multi-block
+// PAXTable backed by internal/paxblock (synchronously sealing full blocks).
+func (snap *InMemSnapshot) ToPAXTable(blockRows int) (*PAXTable, error) {
+	if snap == nil {
+		return nil, ErrInMemInvalidSchema
+	}
+	tbl, err := NewPAXTableFromInMem(snap.schema, blockRows)
+	if err != nil {
+		return nil, err
+	}
+	nCols := len(snap.schema.Cols)
+	row := make([]PAXCell, nCols)
+	for r := range snap.Len() {
+		si := r >> inMemStripeShift
+		sr := r & inMemStripeMask
+		if !snap.stripes[si].isLive(sr) {
+			continue
+		}
+		for c, cs := range snap.schema.Cols {
+			switch cs.Kind {
+			case InMemColInt64:
+				v, ok := snap.Int64(c, r)
+				if !ok {
+					row[c] = PAXNull(paxblock.ColInt64)
+				} else {
+					row[c] = PAXInt64(v)
+				}
+			case InMemColFloat64:
+				v, ok := snap.Float64(c, r)
+				if !ok {
+					row[c] = PAXNull(paxblock.ColFloat64)
+				} else {
+					row[c] = PAXFloat64(v)
+				}
+			case InMemColBool:
+				v, ok := snap.Bool(c, r)
+				if !ok {
+					row[c] = PAXNull(paxblock.ColBool)
+				} else {
+					row[c] = PAXBool(v)
+				}
+			case InMemColDictString:
+				v, ok := snap.DictBytes(c, r)
+				if !ok {
+					row[c] = PAXNull(paxblock.ColBytes)
+				} else {
+					row[c] = PAXBytes(v)
+				}
+			}
+		}
+		if err := tbl.InsertRow(row); err != nil {
+			return nil, err
+		}
+	}
+	return tbl, nil
 }
 
 // Len returns the addressable row slot count of snap (including tombstones,
