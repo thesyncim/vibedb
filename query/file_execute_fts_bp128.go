@@ -592,13 +592,22 @@ func (p *plan) tryRunFileFTSBP128(
 			e.Result.abortResult()
 			return false, nil
 		}
-		if t.maxBytes > 0 && t.batchBytes+int64(len(sc.docBuf)) > t.maxBytes {
+		doc := sc.docBuf
+		if vrtSchema := snapshot.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(doc) {
+			var derr error
+			doc, derr = durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, doc)
+			if derr != nil {
+				e.Result.abortResult()
+				return true, derr
+			}
+		}
+		if t.maxBytes > 0 && t.batchBytes+int64(len(doc)) > t.maxBytes {
 			e.Result.abortResult()
 			return false, nil
 		}
-		t.data = append(t.data, sc.docBuf...)
+		t.data = append(t.data, doc...)
 		t.ends = append(t.ends, len(t.data))
-		t.batchBytes += int64(len(sc.docBuf))
+		t.batchBytes += int64(len(doc))
 		t.fetched = append(t.fetched, fileTinRow{
 			idx:     idx,
 			arrival: idx,

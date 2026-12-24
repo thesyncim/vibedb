@@ -337,6 +337,16 @@ func validateUniquePostimages(
 				if err != nil {
 					return err
 				}
+				if oldFound {
+					if vrtSchema := snapshot.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(raw) {
+						var dec []byte
+						dec, err = durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, raw)
+						if err != nil {
+							return err
+						}
+						raw = append(raw[:0], dec...)
+					}
+				}
 				oldLoaded = true
 			}
 			oldCount := 0
@@ -444,6 +454,14 @@ func validateUniquePostimages(
 			}
 			if !found {
 				continue
+			}
+			if vrtSchema := snapshot.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(raw) {
+				var dec []byte
+				dec, err = durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, raw)
+				if err != nil {
+					return err
+				}
+				raw = append(raw[:0], dec...)
 			}
 			tuple, present, tupleErr := appendUniqueTupleKey(tupleBuf[:0], raw, index)
 			if tupleErr != nil {
@@ -626,6 +644,14 @@ func validateUniquePostimagesSmall(
 			}
 			if !found {
 				continue
+			}
+			if vrtSchema := snapshot.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(raw) {
+				var dec []byte
+				dec, err = durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, raw)
+				if err != nil {
+					return err
+				}
+				raw = append(raw[:0], dec...)
 			}
 			tuple, present, tupleErr := appendUniqueTupleKey(tupleBuf[:0], raw, index)
 			if tupleErr != nil {

@@ -115,9 +115,18 @@ func findUniqueConflictRowLocked(
 		if !hasMatch {
 			return "", dstDoc[:0], false, nil
 		}
+		vrt := snapshot.TypedTupleSchema()
 		scanErr := snapshot.RangeMasksRaw(*masks, func(key, raw []byte) error {
 			existingKey = string(key)
-			existingDoc = append(dstDoc[:0], raw...)
+			if vrt != nil && durable.IsTypedTuple(raw) {
+				var derr error
+				existingDoc, derr = durable.AppendVRT1AsCanonicalJSON(dstDoc[:0], vrt, raw)
+				if derr != nil {
+					return derr
+				}
+			} else {
+				existingDoc = append(dstDoc[:0], raw...)
+			}
 			found = true
 			return errStopUniqueProbe
 		})

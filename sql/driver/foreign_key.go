@@ -1374,12 +1374,22 @@ func (p *fkMutationPlan) scanReferencingChildren(
 	if err != nil {
 		return nil, err
 	}
+	vrt := childTable.collection.TypedTupleSchema()
+	var vrtBuf []byte
 	visitRow := func(key, doc []byte) error {
 		if err := contextCheckpoint(ctx); err != nil {
 			return err
 		}
 		if p.isKeyShadowed(childName, string(key)) {
 			return nil
+		}
+		if vrt != nil && durable.IsTypedTuple(doc) {
+			var derr error
+			vrtBuf, derr = durable.AppendVRT1AsCanonicalJSON(vrtBuf[:0], vrt, doc)
+			if derr != nil {
+				return derr
+			}
+			doc = vrtBuf
 		}
 		if !hasIdx {
 			ok, err := docMatches(doc)
@@ -1417,7 +1427,7 @@ func (p *fkMutationPlan) scanReferencingChildren(
 					return nil, err
 				}
 			}
-		} else if err := snap.RangeRaw(visitRow); err != nil {
+		} else if err := rangeTableSnapshotRaw(childTable, snap, 0, visitRow); err != nil {
 			return nil, err
 		}
 	}

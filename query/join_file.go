@@ -715,9 +715,19 @@ func (j *planJoin) collectFile(
 
 	needKeys := j.innerPath == joinPrimaryKey
 	over := false
+	innerVRT := inner.TypedTupleSchema()
+	var vrtJSONBuf []byte
 	appendRow := func(key, value []byte) error {
 		if err := scan.checkCanceled(); err != nil {
 			return err
+		}
+		if innerVRT != nil && durable.IsTypedTuple(value) {
+			var derr error
+			vrtJSONBuf, derr = durable.AppendVRT1AsCanonicalJSON(vrtJSONBuf[:0], innerVRT, value)
+			if derr != nil {
+				return derr
+			}
+			value = vrtJSONBuf
 		}
 		if err := batchBudget.admitRow(
 			workBudget, j.inner, key, value, needKeys,
@@ -939,6 +949,16 @@ func (b *joinBinding) probeFile(cell scalar, pr *joinProbe) bool {
 	}
 	if !ok {
 		return false
+	}
+	if vrtSchema := b.file.snapshot.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(raw) {
+		var derr error
+		raw, derr = durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, raw)
+		if derr != nil {
+			if pr.err == nil {
+				pr.err = derr
+			}
+			return false
+		}
 	}
 	if b.plan.where == nil {
 		return true

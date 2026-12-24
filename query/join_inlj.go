@@ -4249,6 +4249,13 @@ type snapshotJoinProber struct {
 }
 
 func (p *snapshotJoinProber) visitDoc(_, value []byte) error {
+	if vrtSchema := p.file.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(value) {
+		dec, err := durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, value)
+		if err != nil {
+			return err
+		}
+		value = dec
+	}
 	p.curDst.AppendDocument(value)
 	return nil
 }

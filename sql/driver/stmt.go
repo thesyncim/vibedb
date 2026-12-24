@@ -545,6 +545,15 @@ func (s *stmt) tryFastDirectPointQuery(ctx context.Context, args []any) (*rows, 
 		document, found, readErr = getColumnarRowJSONFromTable(document, t.collection, byteview.Bytes(keys[0]))
 	} else {
 		document, found, readErr = t.collection.AppendRaw(document, byteview.Bytes(keys[0]))
+		if readErr == nil && found {
+			if vrtSchema := t.collection.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(document) {
+				var dec []byte
+				dec, readErr = durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, document)
+				if readErr == nil {
+					document = append(document[:0], dec...)
+				}
+			}
+		}
 	}
 	c.pointRaw = document
 	c.db.mu.RUnlock()
@@ -1790,6 +1799,15 @@ func (c *conn) pointDiskTableSource(
 		}
 		var found bool
 		document, found, err = collection.AppendRaw(document, byteview.Bytes(keys[0]))
+		if err == nil && found {
+			if vrtSchema := collection.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(document) {
+				var dec []byte
+				dec, err = durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, document)
+				if err == nil {
+					document = append(document[:0], dec...)
+				}
+			}
+		}
 		c.pointRaw = document
 		if err != nil {
 			return query.Source{}, err
@@ -1819,6 +1837,15 @@ func (c *conn) pointDiskTableSource(
 			return query.Source{}, err
 		}
 		if found {
+			if vrtSchema := collection.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(document) {
+				var dec []byte
+				dec, err = durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, document)
+				if err != nil {
+					c.pointRaw = document
+					return query.Source{}, err
+				}
+				document = append(document[:0], dec...)
+			}
 			if err := budget.add(key, document); err != nil {
 				c.pointRaw = document
 				c.pointDocs.Reset()

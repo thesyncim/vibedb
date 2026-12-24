@@ -1517,6 +1517,7 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 		}
 		entry.table.file = entry.file
 		entry.table.collection = collection
+		attachSQLTypedTupleSchema(entry.table)
 		// After a crash the publisher may reconnect after ordinary SQL
 		// writers. Preserve the journal path for recovered columnar redo.
 		if checkpointGroup == nil && d.catalog.ReplicatedShardStore == nil {
@@ -2728,16 +2729,37 @@ func (d *database) materializeLocked(name string, documents []seedDocument) (*ta
 	options := durableOptions(t)
 	collection, err := durable.Create(file, options)
 	if err == nil {
+		var vrtSchema *durable.TypedTupleSchema
+		if !t.isColumnar() && !t.meta.isMaterializedView() && !t.meta.isUnpopulatedMatView() {
+			if s, ok := compileSQLTypedTupleSchema(t.meta); ok {
+				collection.SetTypedTupleSchema(s)
+				vrtSchema = s
+			}
+		}
 		switch {
 		case len(documents) == 0:
 		case t.isColumnar():
 			err = putColumnarSeeds(t, collection, documents)
 		case len(documents) == 1:
-			_, err = collection.Put([]byte(documents[0].key), documents[0].document)
+			doc := documents[0].document
+			if vrtSchema != nil {
+				if enc, ok := encodeJSONDocToVRT1(nil, vrtSchema, doc); ok {
+					doc = enc
+				}
+			}
+			_, err = collection.Put([]byte(documents[0].key), doc)
 		default:
 			err = collection.Update(func(batch *durable.WriteBatch) error {
+				var vrtBuf []byte
 				for _, document := range documents {
-					if putErr := batch.Put([]byte(document.key), document.document); putErr != nil {
+					doc := document.document
+					if vrtSchema != nil {
+						if enc, ok := encodeJSONDocToVRT1(vrtBuf[:0], vrtSchema, doc); ok {
+							vrtBuf = enc
+							doc = enc
+						}
+					}
+					if putErr := batch.Put([]byte(document.key), doc); putErr != nil {
 						return putErr
 					}
 				}
@@ -2761,6 +2783,7 @@ func (d *database) materializeLocked(name string, documents []seedDocument) (*ta
 			d.discardUnpublishedStorageLocked(collection, file, path))
 	}
 	t.file, t.collection = file, collection
+	attachSQLTypedTupleSchema(t)
 	t.meta.Materialized = true
 	d.catalogWritePending = true
 	// First materialization changes the readable physical layout while retaining
@@ -2820,6 +2843,7 @@ func (d *database) materializeColumnarBatchesLocked(
 			d.discardUnpublishedStorageLocked(collection, file, path))
 	}
 	t.file, t.collection = file, collection
+	attachSQLTypedTupleSchema(t)
 	t.meta.Materialized = true
 	d.catalogWritePending = true
 	d.advanceLayoutEpochLocked()

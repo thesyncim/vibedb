@@ -158,7 +158,22 @@ func rangeTableSnapshotRaw(
 	fn func(key, doc []byte) error,
 ) error {
 	if !t.isColumnar() {
-		return snapshot.RangeRaw(fn)
+		vrtSchema := snapshot.TypedTupleSchema()
+		if vrtSchema == nil {
+			return snapshot.RangeRaw(fn)
+		}
+		var jsonBuf []byte
+		return snapshot.RangeRaw(func(key, doc []byte) error {
+			if durable.IsTypedTuple(doc) {
+				var err error
+				jsonBuf, err = durable.AppendVRT1AsCanonicalJSON(jsonBuf[:0], vrtSchema, doc)
+				if err != nil {
+					return err
+				}
+				return fn(key, jsonBuf)
+			}
+			return fn(key, doc)
+		})
 	}
 	return scanColumnarSnapshotDocs(snapshot, func(doc []byte) error {
 		key, err := tableDocumentKey(t, doc, maxKeyBytes)
@@ -173,7 +188,20 @@ func snapshotAppendRawForTable(t *table, snapshot *durable.Snapshot, dst []byte,
 	if t.isColumnar() {
 		return getColumnarRowJSONFromSnapshot(dst, snapshot, key)
 	}
-	return snapshot.AppendRaw(dst, key)
+	raw, found, err := snapshot.AppendRaw(dst, key)
+	if err != nil || !found {
+		return raw, found, err
+	}
+	vrtSchema := snapshot.TypedTupleSchema()
+	if vrtSchema != nil && durable.IsTypedTuple(raw) {
+		var jsonBuf []byte
+		jsonBuf, err = durable.AppendVRT1AsCanonicalJSON(jsonBuf[:0], vrtSchema, raw)
+		if err != nil {
+			return dst[:0], false, err
+		}
+		return append(dst[:0], jsonBuf...), true, nil
+	}
+	return raw, true, nil
 }
 
 func collectionContainsKeyForTable(t *table, key []byte) (bool, error) {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -113,7 +114,19 @@ func (op *relationJoinOperand) materializeMutationTarget(src Source, cancel *Can
 			return fmt.Errorf("query: missing mutation target %q", name)
 		}
 		if snap != nil {
-			if err := snap.RangeRaw(visit); err != nil {
+			vrtSchema := snap.TypedTupleSchema()
+			var vrtJSONBuf []byte
+			if err := snap.RangeRaw(func(key, value []byte) error {
+				if vrtSchema != nil && durable.IsTypedTuple(value) {
+					var derr error
+					vrtJSONBuf, derr = durable.AppendVRT1AsCanonicalJSON(vrtJSONBuf[:0], vrtSchema, value)
+					if derr != nil {
+						return derr
+					}
+					value = vrtJSONBuf
+				}
+				return visit(key, value)
+			}); err != nil {
 				return err
 			}
 		}

@@ -47,6 +47,7 @@ type DurableReader struct {
 	lent     RowBatch // the columns of one page
 	blocksFn func(rows int, columns []storeio.ColumnBlock) error
 	rowFn    func(doc []byte) error
+	vrtBuf   []byte
 }
 
 // NewDurableReader reads snap.
@@ -88,6 +89,20 @@ func (r *DurableReader) Get(ctx context.Context, keys [][]byte, dst *RowBatch, f
 
 // fillRow copies one document out of the snapshot straight into the batch.
 func (r *DurableReader) fillRow(dst []byte) ([]byte, bool, error) {
+	if vrt := r.snap.TypedTupleSchema(); vrt != nil {
+		raw, found, err := r.snap.AppendRaw(r.vrtBuf[:0], r.fillKey)
+		if err != nil || !found {
+			r.vrtBuf = raw[:0]
+			return dst, found, err
+		}
+		if durable.IsTypedTuple(raw) {
+			r.vrtBuf = raw
+			out, derr := durable.AppendVRT1AsCanonicalJSON(dst, vrt, raw)
+			return out, true, derr
+		}
+		r.vrtBuf = raw[:0]
+		return append(dst, raw...), true, nil
+	}
 	return r.snap.AppendRaw(dst, r.fillKey)
 }
 
@@ -136,8 +151,18 @@ func (r *DurableReader) visitRow(key, value []byte) error {
 		}
 	}
 	b := &r.batch
-	if start := b.tail(); len(key) != 0 && len(b.data)-start == len(key)+len(value) &&
-		&b.data[start] == &key[0] {
+	start := b.tail()
+	inTail := len(key) != 0 && len(b.data)-start == len(key)+len(value) &&
+		&b.data[start] == &key[0]
+	if vrt := r.snap.TypedTupleSchema(); vrt != nil && durable.IsTypedTuple(value) {
+		var err error
+		r.vrtBuf, err = durable.AppendVRT1AsCanonicalJSON(r.vrtBuf[:0], vrt, value)
+		if err != nil {
+			return err
+		}
+		b.data = b.data[:start]
+		b.Append(key, r.vrtBuf)
+	} else if inTail {
 		b.adoptTail(start, start+len(key))
 	} else {
 		// Overflow rows and backends that do not decode in place.

@@ -390,37 +390,52 @@ func (c *conn) tryExecSimpleInsertWithGenLocked(ctx context.Context, d *database
 		}
 	}
 
-	// Encode canonical JSON document directly into reusable connection buffer.
-	buf := c.flatInsertBuf[:0]
-	buf = append(buf, '{')
-	for si := range spec.nCols {
-		if si > 0 {
-			buf = append(buf, ',')
-		}
-		buf = append(buf, '"')
-		buf = append(buf, spec.cols[si]...)
-		buf = append(buf, '"', ':')
-		lit := &spec.values[si]
-		if lit.kind == simpleInsertLitInt {
-			buf = strconv.AppendInt(buf, lit.i64, 10)
-		} else {
-			buf = append(buf, '"')
-			buf = append(buf, lit.text...)
-			buf = append(buf, '"')
+	// Encode pure VRT1 binary tuple directly when schema is attached (zero JSON).
+	var buf []byte
+	var key []byte
+	var isVRT bool
+	if vrtSchema := t.collection.TypedTupleSchema(); vrtSchema != nil {
+		var encOK bool
+		buf, key, encOK = encodeSimpleInsertVRT1(c.flatInsertBuf[:0], c.insertKeyRaw[:0], vrtSchema, spec, plan, tsvFmt, meta.PrimaryKey)
+		if encOK {
+			isVRT = true
+			c.flatInsertBuf = buf
+			c.insertKeyRaw = key
 		}
 	}
-	if plan.hasGen {
-		if spec.nCols > 0 {
-			buf = append(buf, ',')
+	if !isVRT {
+		// Encode canonical JSON document directly into reusable connection buffer.
+		buf = c.flatInsertBuf[:0]
+		buf = append(buf, '{')
+		for si := range spec.nCols {
+			if si > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, '"')
+			buf = append(buf, spec.cols[si]...)
+			buf = append(buf, '"', ':')
+			lit := &spec.values[si]
+			if lit.kind == simpleInsertLitInt {
+				buf = strconv.AppendInt(buf, lit.i64, 10)
+			} else {
+				buf = append(buf, '"')
+				buf = append(buf, lit.text...)
+				buf = append(buf, '"')
+			}
 		}
-		buf = append(buf, '"')
-		buf = append(buf, plan.genColName...)
-		buf = append(buf, '"', ':', '"')
-		buf = append(buf, tsvFmt...)
-		buf = append(buf, '"')
+		if plan.hasGen {
+			if spec.nCols > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, '"')
+			buf = append(buf, plan.genColName...)
+			buf = append(buf, '"', ':', '"')
+			buf = append(buf, tsvFmt...)
+			buf = append(buf, '"')
+		}
+		buf = append(buf, '}')
+		c.flatInsertBuf = buf
 	}
-	buf = append(buf, '}')
-	c.flatInsertBuf = buf
 
 	limits, err := tableMutationLimits(t)
 	if err != nil {
@@ -429,11 +444,15 @@ func (c *conn) tryExecSimpleInsertWithGenLocked(ctx context.Context, d *database
 	if len(buf) > limits.MaxDocumentBytes {
 		return nil, true, durable.ErrDocumentTooLarge
 	}
-	key, _, err := appendDocumentKey(c.insertKeyRaw[:0], buf, meta.PrimaryKey, t.primary, limits.MaxKeyBytes)
-	if err != nil {
+	if !isVRT {
+		key, _, err = appendDocumentKey(c.insertKeyRaw[:0], buf, meta.PrimaryKey, t.primary, limits.MaxKeyBytes)
+		if err != nil {
+			return nil, false, nil
+		}
+		c.insertKeyRaw = key
+	} else if len(key) > limits.MaxKeyBytes {
 		return nil, false, nil
 	}
-	c.insertKeyRaw = key
 	found, err := t.collection.ContainsKey(key)
 	if err != nil {
 		return nil, true, err
@@ -544,36 +563,50 @@ func (c *conn) tryExecSimpleInsertWithGenRLock(
 		}
 	}
 
-	buf := c.flatInsertBuf[:0]
-	buf = append(buf, '{')
-	for si := range spec.nCols {
-		if si > 0 {
-			buf = append(buf, ',')
-		}
-		buf = append(buf, '"')
-		buf = append(buf, spec.cols[si]...)
-		buf = append(buf, '"', ':')
-		lit := &spec.values[si]
-		if lit.kind == simpleInsertLitInt {
-			buf = strconv.AppendInt(buf, lit.i64, 10)
-		} else {
-			buf = append(buf, '"')
-			buf = append(buf, lit.text...)
-			buf = append(buf, '"')
+	var buf []byte
+	var key []byte
+	var isVRT bool
+	if vrtSchema := t.collection.TypedTupleSchema(); vrtSchema != nil {
+		var encOK bool
+		buf, key, encOK = encodeSimpleInsertVRT1(c.flatInsertBuf[:0], c.insertKeyRaw[:0], vrtSchema, spec, plan, tsvFmt, meta.PrimaryKey)
+		if encOK {
+			isVRT = true
+			c.flatInsertBuf = buf
+			c.insertKeyRaw = key
 		}
 	}
-	if plan.hasGen {
-		if spec.nCols > 0 {
-			buf = append(buf, ',')
+	if !isVRT {
+		buf = c.flatInsertBuf[:0]
+		buf = append(buf, '{')
+		for si := range spec.nCols {
+			if si > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, '"')
+			buf = append(buf, spec.cols[si]...)
+			buf = append(buf, '"', ':')
+			lit := &spec.values[si]
+			if lit.kind == simpleInsertLitInt {
+				buf = strconv.AppendInt(buf, lit.i64, 10)
+			} else {
+				buf = append(buf, '"')
+				buf = append(buf, lit.text...)
+				buf = append(buf, '"')
+			}
 		}
-		buf = append(buf, '"')
-		buf = append(buf, plan.genColName...)
-		buf = append(buf, '"', ':', '"')
-		buf = append(buf, tsvFmt...)
-		buf = append(buf, '"')
+		if plan.hasGen {
+			if spec.nCols > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, '"')
+			buf = append(buf, plan.genColName...)
+			buf = append(buf, '"', ':', '"')
+			buf = append(buf, tsvFmt...)
+			buf = append(buf, '"')
+		}
+		buf = append(buf, '}')
+		c.flatInsertBuf = buf
 	}
-	buf = append(buf, '}')
-	c.flatInsertBuf = buf
 
 	limits, err := tableMutationLimits(t)
 	if err != nil {
@@ -584,11 +617,15 @@ func (c *conn) tryExecSimpleInsertWithGenRLock(
 		d.mu.RUnlock()
 		return nil, true, false, durable.ErrDocumentTooLarge
 	}
-	key, _, err := appendDocumentKey(c.insertKeyRaw[:0], buf, meta.PrimaryKey, t.primary, limits.MaxKeyBytes)
-	if err != nil {
+	if !isVRT {
+		key, _, err = appendDocumentKey(c.insertKeyRaw[:0], buf, meta.PrimaryKey, t.primary, limits.MaxKeyBytes)
+		if err != nil {
+			return nil, false, false, nil
+		}
+		c.insertKeyRaw = key
+	} else if len(key) > limits.MaxKeyBytes {
 		return nil, false, false, nil
 	}
-	c.insertKeyRaw = key
 	keyStr := byteview.String(key)
 	waitCh, acquired := tryAcquireInflightKey(t, keyStr)
 	if !acquired {
