@@ -49,10 +49,7 @@ func (s *session) simpleQuery(sql string) error {
 			}
 			if rows, handled, err := fast.TryExecSimpleInsert(s.operationContext(), sql); handled {
 				if err != nil {
-					pg, ok := classifiedProtocolError(err)
-					if !ok {
-						return err
-					}
+					pg := s.backendError(err, sql)
 					s.w.errorResponse(pg)
 					if pg.severity == "FATAL" {
 						_ = s.flush()

@@ -430,7 +430,7 @@ func (c *Table) applyPrimaryMutationGroupLocked(
 		return true
 	}
 
-	// Pre-validate key/value bounds and JSON syntax before touching the overlay
+	// Pre-validate key/value bounds and row encoding before touching the overlay
 	// or WriteBatch so an invalid caller never fails valid siblings.
 	validCount := 0
 	for _, request := range group {
@@ -487,7 +487,9 @@ func (c *Table) applyPrimaryMutationGroupLocked(
 		if request.err != nil {
 			continue
 		}
-		if (request.kind == primaryMutationPut || request.kind == primaryMutationPutIfAbsent) && !c.options.OpaqueValues {
+		// A typed row was already checked against the schema above.
+		if (request.kind == primaryMutationPut || request.kind == primaryMutationPutIfAbsent) &&
+			!c.options.OpaqueValues && !IsTypedTuple(request.value) {
 			if request.err = c.validatePrimarySchema(request.value); request.err != nil {
 				continue
 			}

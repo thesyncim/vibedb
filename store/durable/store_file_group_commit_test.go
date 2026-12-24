@@ -474,3 +474,90 @@ func BenchmarkDurableGroupCommit(b *testing.B) {
 		b.ReportMetric(float64(ops)/float64(max(1, syncs)), "writes/fsync")
 	})
 }
+
+// A group must accept and reject exactly what a lone Put does: rows in either
+// format commit together, and a bad row fails alone.
+func TestDurableGroupCommitAcceptsTypedRowsLikeSinglePut(t *testing.T) {
+	_, tbl, schema := openPureVRT1TestTable(t, false)
+	_, solo, _ := openPureVRT1TestTable(t, false)
+	defer tbl.Close()
+	defer solo.Close()
+	typed := func(id int64) []byte {
+		row, err := EncodeTypedTupleInto(nil, schema, []TypedValue{
+			{Kind: TypedColInt64, Int64: id}, {Kind: TypedColInt64, Int64: id % 3},
+			{Kind: TypedColInt64, Int64: id * 7}, {Kind: TypedColText, Text: []byte("body")},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	corrupt := append(typed(90), 0xff)
+	truncated := typed(91)[:typedTupleHeaderBytes+1]
+	rows := []struct {
+		name  string
+		value []byte
+		bad   bool
+	}{
+		{"typed-0", typed(0), false},
+		{"typed-1", typed(1), false},
+		{"json", []byte(`{"id":2,"grp":2,"val":14,"body":"body"}`), false},
+		{"trailing", corrupt, true},
+		{"truncated", truncated, true},
+		{"bad-json", []byte(`{"id":`), true},
+		{"typed-3", typed(3), false},
+	}
+
+	errs := make([]error, len(rows))
+	var wg sync.WaitGroup
+	// Holding the writer makes every Put join one group.
+	tbl.writer.Lock()
+	for i := range rows {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, errs[i] = tbl.Put([]byte(rows[i].name), rows[i].value)
+		}()
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for int(tbl.mutationCombiner.queueLen.Load()) != len(rows)-1 {
+		if time.Now().After(deadline) {
+			tbl.writer.Unlock()
+			t.Fatalf("queued %d puts, want %d", tbl.mutationCombiner.queueLen.Load(), len(rows)-1)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	tbl.writer.Unlock()
+	wg.Wait()
+
+	for i, row := range rows {
+		_, soloErr := solo.Put([]byte(row.name), row.value)
+		if (soloErr != nil) != row.bad || (errs[i] != nil) != row.bad {
+			t.Errorf("%s: group error %v, single error %v, want rejected=%v", row.name, errs[i], soloErr, row.bad)
+		}
+		found, err := tbl.ContainsKey([]byte(row.name))
+		if err != nil || found == row.bad {
+			t.Errorf("%s: stored=%v err=%v, want stored=%v", row.name, found, err, !row.bad)
+		}
+	}
+}
+
+func TestValidatePrimaryMutationPayloadTypedRowAllocs(t *testing.T) {
+	_, tbl, schema := openPureVRT1TestTable(t, false)
+	defer tbl.Close()
+	row, err := EncodeTypedTupleInto(nil, schema, []TypedValue{
+		{Kind: TypedColInt64, Int64: 1}, {Kind: TypedColInt64, Int64: 1},
+		{Kind: TypedColInt64, Int64: 1}, {Kind: TypedColText, Text: []byte("body")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := &primaryMutationRequest{kind: primaryMutationPut, key: []byte("k"), value: row}
+	if n := testing.AllocsPerRun(100, func() {
+		if err := tbl.validatePrimaryMutationPayload(request); err != nil {
+			t.Fatal(err)
+		}
+	}); n != 0 {
+		t.Fatalf("validation allocated %v times, want 0", n)
+	}
+}

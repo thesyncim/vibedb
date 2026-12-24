@@ -46,6 +46,10 @@ type session struct {
 	clock    sessionClock
 	r        *reader
 	w        *writer
+	// readFailed is set when reading from the client failed, so there is
+	// nobody to send an error to. endErr is what ended a reactor session.
+	readFailed bool
+	endErr     error
 
 	// pid and secret are the backend key a cancel request names this session
 	// by. See session.cancel.
@@ -843,110 +847,133 @@ func (s *session) backendError(err error, sql string) *pgError {
 // fails.
 func (s *session) loop() error {
 	for {
-		txStatus := s.transactionStatus()
-		idleClean := txStatus == statusIdle && !s.failed && len(s.directPending) == 0 && s.w.bw.Buffered() == 0
-		if idleClean && s.notifyPending.Load() {
-			if err := s.flushNotifications(); err != nil {
-				return err
-			}
-		}
-		// The wait for the next message is bounded only by the session's own
-		// idle settings, as in PostgreSQL: idle_in_transaction_session_timeout
-		// inside a transaction block and idle_session_timeout outside one.
-		// With both at zero a session waits indefinitely and TCP keepalive
-		// finds a dead peer.
-		wait, waitKind := s.idleSessionTimeout, waitIdleSession
-		if txStatus != statusIdle {
-			wait, waitKind = s.idleInTxTimeout, waitIdleInTransaction
-			if !s.txDeadline.IsZero() {
-				wait, waitKind = s.transactionIdleWait(wait, waitKind)
-			}
-		} else {
-			s.txDeadline = time.Time{}
-		}
-		if idleClean && s.notifyListenCount > 0 && s.r.buffered() == 0 {
-			var idleDeadline time.Time
-			if wait > 0 {
-				idleDeadline = time.Now().Add(wait)
-			}
-			for s.r.buffered() == 0 {
-				s.notifyMu.Lock()
-				if len(s.notifyQueue) > 0 {
-					s.notifyMu.Unlock()
-					if err := s.flushNotifications(); err != nil {
-						return err
-					}
-					continue
-				}
-				s.readDeadlineArmed = !idleDeadline.IsZero()
-				s.readDeadlineSetAt = time.Time{}
-				s.readDeadlineDur = 0
-				_ = s.conn.SetReadDeadline(idleDeadline)
-				s.notifyWaiting = true
-				s.notifyWoken = false
-				s.notifyMu.Unlock()
-
-				_, peekErr := s.r.br.Peek(1)
-
-				s.notifyMu.Lock()
-				s.notifyWaiting = false
-				woken := s.notifyWoken
-				s.notifyWoken = false
-				s.notifyMu.Unlock()
-
-				if peekErr == nil {
-					break
-				}
-				if isTimeout(peekErr) {
-					if woken {
-						if err := s.flushNotifications(); err != nil {
-							return err
-						}
-					}
-					if !idleDeadline.IsZero() && !time.Now().Before(idleDeadline) {
-						return s.die(s.timeoutError(waitKind))
-					}
-					if woken {
-						continue
-					}
-				}
-				if s.terminated || errors.Is(peekErr, io.EOF) {
-					return nil
-				}
-				return peekErr
-			}
-		}
-		tag, body, err := s.nextMessage(maxMessageBody, wait, waitKind)
-		if err != nil {
-			if s.terminated || errors.Is(err, io.EOF) {
-				return nil
-			}
-			var expired *pgError
-			if errors.As(err, &expired) {
-				if (expired.code == sqlstateIdleInTransactionTimeout || expired.code == sqlstateTransactionTimeout) &&
-					s.sql != nil && s.sql.State() != sqldriver.SessionIdle {
-					// Release open transaction state, participant intents, and
-					// MVCC pins immediately before flushing FATAL to a peer
-					// that may no longer be reading.
-					s.closeRuntimePortals()
-					_ = s.sql.Rollback(s.operationContext())
-					s.restoreTxParams(true)
-					s.discardTxNotifications()
-				}
-				return s.die(expired)
-			}
+		if more, err := s.turn(); err != nil || !more {
 			return err
-		}
-		if err := s.dispatch(tag, body); err != nil {
-			return err
-		}
-		if s.terminated {
-			return nil
-		}
-		if s.transactionTimeout > 0 && s.wasTransactionTimeout() {
-			return s.endTimedOutTransaction()
 		}
 	}
+}
+
+// turn waits for one frontend message and handles it. It is shared by loop and
+// the reactor's workers, so a session behaves the same on either. more is false
+// once the session has ended; err is nil if the client ended it.
+func (s *session) turn() (more bool, err error) {
+	txStatus := s.transactionStatus()
+	idleClean := txStatus == statusIdle && !s.failed && len(s.directPending) == 0 && s.w.bw.Buffered() == 0
+	if idleClean && s.notifyPending.Load() {
+		if err := s.flushNotifications(); err != nil {
+			return false, s.endWith(err)
+		}
+	}
+	// The wait for the next message is bounded only by the session's own
+	// idle settings, as in PostgreSQL: idle_in_transaction_session_timeout
+	// inside a transaction block and idle_session_timeout outside one.
+	// With both at zero a session waits indefinitely and TCP keepalive
+	// finds a dead peer.
+	wait, waitKind := s.idleSessionTimeout, waitIdleSession
+	if txStatus != statusIdle {
+		wait, waitKind = s.idleInTxTimeout, waitIdleInTransaction
+		if !s.txDeadline.IsZero() {
+			wait, waitKind = s.transactionIdleWait(wait, waitKind)
+		}
+	} else {
+		s.txDeadline = time.Time{}
+	}
+	if idleClean && s.notifyListenCount > 0 && s.r.buffered() == 0 {
+		var idleDeadline time.Time
+		if wait > 0 {
+			idleDeadline = time.Now().Add(wait)
+		}
+		for s.r.buffered() == 0 {
+			s.notifyMu.Lock()
+			if len(s.notifyQueue) > 0 {
+				s.notifyMu.Unlock()
+				if err := s.flushNotifications(); err != nil {
+					return false, s.endWith(err)
+				}
+				continue
+			}
+			s.readDeadlineArmed = !idleDeadline.IsZero()
+			s.readDeadlineSetAt = time.Time{}
+			s.readDeadlineDur = 0
+			_ = s.conn.SetReadDeadline(idleDeadline)
+			s.notifyWaiting = true
+			s.notifyWoken = false
+			s.notifyMu.Unlock()
+
+			_, peekErr := s.r.br.Peek(1)
+
+			s.notifyMu.Lock()
+			s.notifyWaiting = false
+			woken := s.notifyWoken
+			s.notifyWoken = false
+			s.notifyMu.Unlock()
+
+			if peekErr == nil {
+				break
+			}
+			if isTimeout(peekErr) {
+				if woken {
+					if err := s.flushNotifications(); err != nil {
+						return false, s.endWith(err)
+					}
+				}
+				if !idleDeadline.IsZero() && !time.Now().Before(idleDeadline) {
+					return false, s.die(s.timeoutError(waitKind))
+				}
+				if woken {
+					continue
+				}
+			}
+			if s.terminated || errors.Is(peekErr, io.EOF) {
+				return false, nil
+			}
+			return false, peekErr
+		}
+	}
+	tag, body, err := s.nextMessage(maxMessageBody, wait, waitKind)
+	if err != nil {
+		if s.terminated || errors.Is(err, io.EOF) {
+			return false, nil
+		}
+		var expired *pgError
+		if errors.As(err, &expired) {
+			if (expired.code == sqlstateIdleInTransactionTimeout || expired.code == sqlstateTransactionTimeout) &&
+				s.sql != nil && s.sql.State() != sqldriver.SessionIdle {
+				// Release open transaction state, participant intents, and
+				// MVCC pins immediately before flushing FATAL to a peer
+				// that may no longer be reading.
+				s.closeRuntimePortals()
+				_ = s.sql.Rollback(s.operationContext())
+				s.restoreTxParams(true)
+				s.discardTxNotifications()
+			}
+			return false, s.die(expired)
+		}
+		return false, s.endWith(err)
+	}
+	if err := s.dispatch(tag, body); err != nil {
+		return false, s.endWith(err)
+	}
+	if s.terminated {
+		return false, nil
+	}
+	if s.transactionTimeout > 0 && s.wasTransactionTimeout() {
+		return false, s.endTimedOutTransaction()
+	}
+	return true, nil
+}
+
+// endWith ends the session with err and returns it. Unless the client already
+// has the reason, or its socket is what failed, it is told with a FATAL
+// ErrorResponse: a connection that just closes looks like a network fault.
+func (s *session) endWith(err error) error {
+	if s.terminated || s.readFailed || s.w.err != nil || s.w.fatalSent {
+		return err
+	}
+	e := *s.backendError(err, "")
+	e.severity = "FATAL"
+	_ = s.die(&e)
+	return err
 }
 
 // waitKind names the bound on the wait for a frontend message, and so the
@@ -976,6 +1003,7 @@ func (s *session) nextMessage(max int, wait time.Duration, kind waitKind) (byte,
 			if wait > 0 && isTimeout(err) {
 				return 0, nil, s.timeoutError(kind)
 			}
+			s.readFailed = true
 			return 0, nil, err
 		}
 	}
@@ -992,6 +1020,10 @@ func (s *session) nextMessage(max int, wait time.Duration, kind waitKind) (byte,
 			"terminating connection: a frontend message did not arrive within %s of its first byte",
 			s.server.opts.MessageReadTimeout))
 	}
+	if err == errBadLength || err == errMessageTooLarge {
+		return 0, nil, fatal(sqlstateProtocolViolation, err.Error())
+	}
+	s.readFailed = err != nil
 	return tag, body, err
 }
 
@@ -1022,6 +1054,17 @@ func isTimeout(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
+// runOneReactorTurn runs one turn on an unpinned reactor worker. It returns
+// false once the session has ended, leaving the reason in endErr.
+func (s *session) runOneReactorTurn() bool {
+	if s.binaryMode {
+		return s.runOneBinaryTurn()
+	}
+	more, err := s.turn()
+	s.endErr = err
+	return more && err == nil
+}
+
 // dispatch decodes and handles one frontend message.
 //
 // A decode failure is fatal. It has to be: the framing is intact (the message
@@ -1029,87 +1072,6 @@ func isTimeout(err error) bool {
 // about the message's contents, and there is no way to resynchronize a
 // disagreement about semantics. Continuing would mean guessing what the client
 // meant.
-// runOneReactorTurn processes one message (or idle LISTEN wait + message) for
-// a session running on an unpinned reactor worker goroutine. Returns false when
-// the session has ended (EOF, error, or Terminate).
-func (s *session) runOneReactorTurn() bool {
-	if s.binaryMode {
-		return s.runOneBinaryTurn()
-	}
-	txStatus := s.transactionStatus()
-	idleClean := txStatus == statusIdle && !s.failed && len(s.directPending) == 0 && s.w.bw.Buffered() == 0
-	if idleClean && s.notifyPending.Load() {
-		if err := s.flushNotifications(); err != nil {
-			return false
-		}
-	}
-	wait, waitKind := s.idleSessionTimeout, waitIdleSession
-	if txStatus != statusIdle {
-		wait, waitKind = s.idleInTxTimeout, waitIdleInTransaction
-		if !s.txDeadline.IsZero() {
-			wait, waitKind = s.transactionIdleWait(wait, waitKind)
-		}
-	} else {
-		s.txDeadline = time.Time{}
-	}
-	if idleClean && s.notifyListenCount > 0 && s.r.buffered() == 0 {
-		var idleDeadline time.Time
-		if wait > 0 {
-			idleDeadline = time.Now().Add(wait)
-		}
-		for s.r.buffered() == 0 {
-			s.notifyMu.Lock()
-			if len(s.notifyQueue) > 0 {
-				s.notifyMu.Unlock()
-				if err := s.flushNotifications(); err != nil {
-					return false
-				}
-				continue
-			}
-			s.readDeadlineArmed = !idleDeadline.IsZero()
-			s.readDeadlineSetAt = time.Time{}
-			s.readDeadlineDur = 0
-			_ = s.conn.SetReadDeadline(idleDeadline)
-			s.notifyWaiting = true
-			s.notifyWoken = false
-			s.notifyMu.Unlock()
-
-			_, peekErr := s.r.br.Peek(1)
-
-			s.notifyMu.Lock()
-			s.notifyWaiting = false
-			woken := s.notifyWoken
-			s.notifyWoken = false
-			s.notifyMu.Unlock()
-
-			if peekErr == nil {
-				break
-			}
-			if isTimeout(peekErr) {
-				if woken {
-					continue
-				}
-				_ = s.die(s.timeoutError(waitKind))
-				return false
-			}
-			return false
-		}
-		wait = 0
-	}
-	tag, body, err := s.nextMessage(maxMessageBody, wait, waitKind)
-	if err != nil {
-		var pg *pgError
-		if errors.As(err, &pg) {
-			_ = s.die(pg)
-		}
-		return false
-	}
-	if err := s.dispatch(tag, body); err != nil {
-		return false
-	}
-	return !s.terminated
-}
-
 func (s *session) dispatch(tag byte, body []byte) error {
 	defer s.r.discardPending()
 	defer s.msg.releaseBodyViews()

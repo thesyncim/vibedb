@@ -362,6 +362,9 @@ func classifiedProtocolError(err error) (*pgError, bool) {
 // that omits it forces every client to do the thing the field exists to
 // prevent.
 func (w *writer) errorResponse(e *pgError) {
+	if e.severity == "FATAL" {
+		w.fatalSent = true
+	}
 	w.begin(msgErrorResponse)
 	w.byte('S')
 	w.str(e.severity)

@@ -327,10 +327,17 @@ func (c *Table) validatePrimaryMutationPayload(
 		len(request.value) > c.options.InlineValueBytes {
 		return ErrDocumentTooLarge
 	}
-	if !c.options.OpaqueValues {
-		return vibejson.Validate(request.value)
+	if c.options.OpaqueValues {
+		return nil
 	}
-	return nil
+	// The same row formats as canonicalPrimaryMutationValue, which a mutation
+	// outside a group goes through.
+	if IsTypedTuple(request.value) {
+		if schema := c.TypedTupleSchema(); schema != nil {
+			return ValidateTypedTuple(schema, request.value)
+		}
+	}
+	return vibejson.Validate(request.value)
 }
 
 // primaryKeyPresentLocked reads logical presence from the writer's newest

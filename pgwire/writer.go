@@ -35,6 +35,9 @@ type writer struct {
 	commandBuf  [64]byte
 	err         error
 	beforeWrite func()
+	// fatalSent is set once a FATAL ErrorResponse is written: the client knows
+	// why the session ends, and a second one would be a protocol error.
+	fatalSent bool
 	// sent counts every byte written, for the vibedb.max_bytes_per_second
 	// rate. Counting unconditionally is cheaper than a branch.
 	sent int64
