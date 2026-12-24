@@ -964,17 +964,19 @@ func (c *Table) reservePrimaryUnifiedOverlayRetentionLocked(
 	return nil
 }
 
-// canAbsorbAllOverlayIntoBatchCOW reports whether the current batch can fold
-// every pending overlay bucket into volatile COW leaves in memory in the same
-// generation without forcing a synchronous disk fsync checkpoint.
+// canAbsorbTouchedOverlayIntoBatchCOW reports whether the current batch can fold
+// only its touched pending overlay bucket(s) into volatile COW leaves without
+// forcing a synchronous barrier across unrelated dirty overlay buckets.
 func (c *Table) canAbsorbTouchedOverlayIntoBatchCOW() bool {
 	if c == nil || c.primaryUnifiedOverlay == nil ||
 		!c.primaryUnifiedOverlay.hasPending() ||
 		c.primaryUnifiedOverlay.nearFull() ||
 		len(c.primaryPendingOverflowRetire) != 0 ||
-		c.primaryTailSplit != nil ||
-		c.primaryExactActive() {
+		c.primaryTailSplit != nil {
 		return false
+	}
+	if c.primaryExactActive() {
+		return c.canSplitIndexedOverlay()
 	}
 	state := c.state.Load()
 	return state != nil && state.root.IndexCount == 0

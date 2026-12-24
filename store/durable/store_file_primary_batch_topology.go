@@ -31,6 +31,12 @@ func (c *Table) canAbsorbOverlayIntoBatchTopology(
 	if c.primaryExactActive() && !c.canSplitIndexedOverlay() {
 		return false
 	}
+	if c.syncJournalLane() && c.primaryUnifiedOverlay.bucketCount.Load() > 1 {
+		// OrderRecycleBeforeBatch advances the journal header past the split
+		// generation, so a sync-journal split may only absorb when its source
+		// bucket is the sole pending overlay bucket.
+		return false
+	}
 	if len(c.primaryPendingParents) != 0 {
 		state := c.state.Load()
 		if len(c.primaryPendingParents) != 1 ||

@@ -49,8 +49,9 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 	c.absorbTouchedOnly = false
 	single := c.batchOverlayPlanned && len(c.batchPrimaryLeaves) == 1 &&
 		c.canAbsorbOverlayIntoBatchCOW(c.batchPrimaryLeaves[0].resident.Bucket)
+	touchedCOW := !single && c.canAbsorbTouchedOverlayIntoBatchCOW()
 	if c.packedLogicalCutPending() {
-		if !conditional && single && c.useSyncPointCut() {
+		if !conditional && (single || touchedCOW) && c.useSyncPointCut() {
 			if err := c.expandSyncCutLocked(); err != nil {
 				return stagedPrimaryBatch{}, err
 			}
@@ -61,7 +62,7 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 	if c.primaryUnifiedOverlay.hasPending() {
 		if single {
 			c.absorbOverlayOnCOW = true
-		} else if c.canAbsorbTouchedOverlayIntoBatchCOW() {
+		} else if touchedCOW {
 			c.absorbOverlayOnCOW = true
 			c.absorbTouchedOnly = true
 		} else if c.canAbsorbAllOverlayIntoBatchCOW() {
