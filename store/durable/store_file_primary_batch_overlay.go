@@ -539,6 +539,35 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 		if grouped {
 			return stagedPrimaryBatch{}, true, false, ErrCheckpointGroupPressure
 		}
+		folded, foldErr := c.foldPrimaryExactEpochInRAMLocked(state.root.Generation)
+		if foldErr != nil {
+			return stagedPrimaryBatch{}, true, false, foldErr
+		}
+		if folded {
+			prepared, prepareErr = overlay.prepareBatch(generation, c.batchOverlayMutations)
+			if prepareErr != nil {
+				return stagedPrimaryBatch{}, true, false, prepareErr
+			}
+			preparedExact, exactPressure, exactErr =
+				c.preparePrimaryBatchExactOverlayDeltas(generation)
+			if exactErr != nil {
+				overlay.abortBatch(&prepared)
+				return stagedPrimaryBatch{}, true, false, exactErr
+			}
+			if !exactPressure {
+				return stagedPrimaryBatch{
+					state:           base,
+					generation:      generation,
+					preparedExact:   preparedExact,
+					preparedOverlay: prepared,
+					overlayCount:    count,
+					syncOverlay:     syncOverlay,
+					live:            true,
+				}, true, false, nil
+			}
+			overlay.abortBatch(&prepared)
+			c.unwindPrimaryExactPrepared(&preparedExact)
+		}
 		return stagedPrimaryBatch{}, false, overlay.hasPending(), nil
 	}
 	return stagedPrimaryBatch{

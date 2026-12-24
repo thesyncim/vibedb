@@ -581,6 +581,10 @@ func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 		c.publishPrimaryTailBatchGateHeld(staged)
 		return
 	}
+	if staged.ramSplit != nil {
+		c.publishMultiBucketRAMSplitGateHeld(staged)
+		return
+	}
 	state := staged.state
 	generation := staged.generation
 	if staged.preparedOverlay.live {

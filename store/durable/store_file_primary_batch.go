@@ -147,6 +147,7 @@ type stagedPrimaryBatch struct {
 	preparedOverlay primaryUnifiedOverlayBatchPrepared
 	overlayCount    uint64
 	tailSplit       *primaryTailSplitStage
+	ramSplit        *multiBucketRAMSplitStage
 	syncOverlay     bool
 	columnarCut     bool
 	live            bool
