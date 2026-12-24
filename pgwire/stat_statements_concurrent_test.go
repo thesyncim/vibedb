@@ -69,6 +69,15 @@ func TestStmtStatsShardedExactTotalsAndConcurrentStress(t *testing.T) {
 		t.Fatalf("sharded max=%d ns, want %d ns", gotMax, wantMax.Load())
 	}
 
+	// Verify Server.MetricsSnapshot() aggregates all sharded counters accurately.
+	srv := &Server{stmtStats: reg}
+	metrics := srv.MetricsSnapshot()
+	if metrics.StatementCallsTotal != wantCalls || metrics.StatementRowsTotal != wantCalls || metrics.StatementExecNanosTotal != st.totalNanos {
+		t.Fatalf("Server.MetricsSnapshot() = (calls=%d rows=%d nanos=%d), want (%d, %d, %d)",
+			metrics.StatementCallsTotal, metrics.StatementRowsTotal, metrics.StatementExecNanosTotal,
+			wantCalls, wantCalls, st.totalNanos)
+	}
+
 	// Verify cold single-session entry allocates zero shard array.
 	coldReg := newStmtStatsRegistry(8)
 	coldStmt := &prepared{sql: "SELECT 1"}
