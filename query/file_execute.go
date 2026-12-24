@@ -944,6 +944,13 @@ func (p *plan) runFileSnapshotBatched(
 	if !work.active {
 		work.begin(n.memoryBytes)
 	}
+	if overlay == nil && !p.grouped && !p.hasAggregate && len(p.joins) == 0 && len(p.marks) == 0 &&
+		!p.requiresSQLDomainScan() && p.hasLimit && p.limit > 0 && p.limit <= fileSmallMaxRows &&
+		len(p.order) > 0 && p.where != nil && len(p.numPaths) == 0 {
+		if res, fastStats, handled, fastErr := p.tryRunFileOrderedIndexTopK(e, snapshot, rangeSource, n, stats); handled {
+			return res, fastStats, fastErr
+		}
+	}
 	candidateMasks, plannerBytes, err := p.fileCandidateMasksBoundedWithStats(
 		snapshot, &e.file.index, &e.Workspace, work.remaining()/2,
 		e.Options.GrowWorkBudgetOnIndexDecline, e.Options.TableStats,

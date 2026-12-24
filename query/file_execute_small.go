@@ -91,6 +91,17 @@ type fileSmallScan struct {
 	maskFellBack    bool
 	maskBatchFn     func(sc *storeio.MaskProjectScratch) error
 	maskRawFn       func(key, value []byte) error
+
+	// Reusable scratch for ordered composite-index Top-K early-stop scans.
+	orderedTopK  durable.OrderedTopKScratch
+	topKRowVals  [][]scalar
+	topKRowSlots []scalar
+	topKOutCells []scalar
+	topKOutSpans []maskProjectedSpan
+	topKOutText  []byte
+	topKOutRows  int
+	topKOutCols  int
+	topKRowFn    func(key []byte, vals []storeio.CompactPointValue) (bool, error)
 }
 
 type maskProjectedSpan struct {
@@ -1352,4 +1363,328 @@ func convertMaskPointValue(
 	default:
 		return scalar{}, false, false, rawSpanRange{}
 	}
+}
+
+// tryRunFileOrderedIndexTopK executes single-table ORDER BY ... LIMIT K
+// queries directly over a matching composite exact index in ASC or DESC order,
+// stopping immediately once K rows satisfy the full predicate. Returns
+// handled=false (leaving e.Result untouched) on any ineligible plan, overlay,
+// NULL/truncated/mixed-type order key, non-unique tie split, or projection
+// fallback.
+func (p *plan) tryRunFileOrderedIndexTopK(
+	e *Exec,
+	snapshot *durable.Snapshot,
+	span *FileRangeSource,
+	n normalizedFileOptions,
+	stats ExecStats,
+) (Result, ExecStats, bool, error) {
+	if len(p.valuePaths) == 0 || len(p.order) == 0 || !p.hasLimit || p.limit <= 0 ||
+		p.limit > fileSmallMaxRows || p.where == nil || len(p.numPaths) != 0 {
+		return Result{}, ExecStats{}, false, nil
+	}
+	if !snapshot.HasDocumentLeaves() {
+		return Result{}, ExecStats{}, false, nil
+	}
+	dir := p.order[0].dir
+	for _, ord := range p.order {
+		if ord.dir != dir || ord.value < 0 || ord.value >= len(p.valuePaths) {
+			return Result{}, ExecStats{}, false, nil
+		}
+	}
+	desc := dir.descending()
+	nullsFirst := dir.nullsFirst()
+	for _, vp := range p.valuePaths {
+		if _, ok := rawTopLevelPathName(vp); !ok {
+			return Result{}, ExecStats{}, false, nil
+		}
+	}
+	// Check every output column is a plain value reference (no computed expr).
+	for _, col := range p.columns {
+		if col.agg != aggNone || col.value >= len(p.valuePaths) {
+			return Result{}, ExecStats{}, false, nil
+		}
+	}
+
+	// Match a ready composite exact index: [m equality cols] + [len(p.order) order cols].
+	e.Workspace.storeIndexes = snapshot.AppendIndexes(e.Workspace.storeIndexes[:0])
+	indexes := e.Workspace.storeIndexes
+	bestIdxPos := -1
+	bestPrefixLen := 0
+	var bestPrefix [store.MaxIndexColumns]vibejson.Index
+	var curPrefix [store.MaxIndexColumns]vibejson.Index
+	for ii := range indexes {
+		idx := &indexes[ii]
+		if idx.Kind != store.IndexExact || idx.State != store.IndexReady || int(idx.ColumnCount) < 1+len(p.order) {
+			continue
+		}
+		maxPrefix := int(idx.ColumnCount) - len(p.order)
+		m := 0
+		for m < maxPrefix {
+			v, _, ok := p.where.findEquality(idx.Columns[m], p.valuePaths, &e.Workspace)
+			if !ok {
+				break
+			}
+			curPrefix[m] = v
+			m++
+		}
+		if m == 0 {
+			continue
+		}
+		matchedOrder := true
+		for j, ord := range p.order {
+			if idx.Columns[m+j] != p.valuePaths[ord.value].indexPath() {
+				matchedOrder = false
+				break
+			}
+		}
+		if !matchedOrder {
+			continue
+		}
+		if bestIdxPos < 0 || m > bestPrefixLen ||
+			(m == bestPrefixLen && idx.ColumnCount < indexes[bestIdxPos].ColumnCount) {
+			bestIdxPos = ii
+			bestPrefixLen = m
+			bestPrefix = curPrefix
+		}
+	}
+	if bestIdxPos < 0 {
+		return Result{}, ExecStats{}, false, nil
+	}
+
+	// Optional trailing range bound on index.Columns[bestPrefixLen] (includes
+	// sound keyset OR upper/lower bounds from candidates_mask.go).
+	var idxSpan store.IndexRange
+	if bestPrefixLen < int(indexes[bestIdxPos].ColumnCount) {
+		if sp, ok := p.where.findRangeBounds(indexes[bestIdxPos].Columns[bestPrefixLen], p.valuePaths, &e.Workspace); ok {
+			idxSpan = sp
+		}
+	}
+
+	if e.file.small == nil {
+		e.file.small = &fileSmallScan{}
+		e.file.small.row = e.file.small.appendRow
+	}
+	s := e.file.small
+	if s.topKRowFn == nil {
+		s.topKRowFn = s.onOrderedTopKRow
+	}
+	if s.maskProjPlan != p {
+		keys := s.maskProjKeys[:0]
+		valMap := resize(s.maskValColMap, len(p.valuePaths))
+		valRaw := resize(s.maskValNeedsRaw, len(p.valuePaths))
+		for i, vp := range p.valuePaths {
+			name := vp.name
+			found := -1
+			for j := range keys {
+				if keys[j] == name {
+					found = j
+					break
+				}
+			}
+			if found < 0 {
+				found = len(keys)
+				keys = append(keys, name)
+			}
+			valMap[i] = found
+			valRaw[i] = predicateNeedsRaw(p.where, i)
+		}
+		if len(keys) == 0 || len(keys) > 64 {
+			return Result{}, ExecStats{}, false, nil
+		}
+		s.maskProjPlan = p
+		s.maskProjKeys = keys
+		s.maskValColMap = valMap
+		s.maskValNeedsRaw = valRaw
+	}
+
+	s.p, s.e, s.stats, s.opts, s.ordered, s.covered, s.payload = p, e, stats, n, false, false, 0
+	s.span = span
+	s.topKOutRows = 0
+	s.topKOutCols = len(p.columns)
+	s.topKOutCells = s.topKOutCells[:0]
+	s.topKOutSpans = s.topKOutSpans[:0]
+	s.topKOutText = s.topKOutText[:0]
+	s.topKRowSlots = resize(s.topKRowSlots, len(p.valuePaths))
+	s.topKRowVals = resize(s.topKRowVals, len(p.valuePaths))
+	for i := range p.valuePaths {
+		s.topKRowVals[i] = s.topKRowSlots[i : i+1 : i+1]
+	}
+	s.work.heapWorkParent = &e.Workspace.heapWorkBudget
+	s.work.heapWorkTextReserved = 0
+	s.work.cancel = e.Options.Cancel
+	s.work.eval.setWork(&e.Workspace.heapWorkBudget)
+	s.work.eval.bindTo(nil)
+	s.work.eval.bindMarks(nil)
+	s.work.eval.bindMatches(e.Workspace.matchQueries)
+	s.work.eval.bindCorrelations(e.Workspace.correlations)
+	defer func() {
+		clear(s.topKRowSlots)
+		clear(s.topKOutCells)
+		s.topKOutCells = s.topKOutCells[:0]
+		s.topKOutSpans = s.topKOutSpans[:0]
+		s.span = nil
+		s.p, s.e = nil, nil
+		s.work.heapWorkParent = nil
+		s.work.eval.setWork(nil)
+		s.work.eval.bindCorrelations(nil)
+		s.work.cancel = nil
+	}()
+
+	var lower, upper []byte
+	var lowerExclusive bool
+	if span != nil {
+		lower, upper, lowerExclusive = span.lower, span.upper, span.lowerExclusive
+	}
+	res, err := snapshot.VisitIndexPrefixOrderedTopK(
+		indexes[bestIdxPos].Name,
+		bestPrefix[:bestPrefixLen],
+		idxSpan,
+		len(p.order),
+		desc,
+		nullsFirst,
+		s.maskProjKeys,
+		p.limit,
+		lower, upper, lowerExclusive,
+		&s.orderedTopK,
+		s.topKRowFn,
+	)
+	if err != nil {
+		return Result{}, ExecStats{}, true, err
+	}
+	if !res.Supported {
+		return Result{}, ExecStats{}, false, nil
+	}
+	if err := s.work.eval.firstError(); err != nil {
+		return Result{}, ExecStats{}, true, err
+	}
+
+	outRows := s.topKOutRows
+	if err := prepareResult(&e.Result, p, outRows); err != nil {
+		return Result{}, ExecStats{}, true, err
+	}
+	// Resolve deferred string/raw spans now that s.topKOutText has finished growing.
+	for i := range s.topKOutSpans {
+		sp := s.topKOutSpans[i]
+		raw := s.topKOutText[sp.start:sp.end:sp.end]
+		if sp.isStr {
+			s.topKOutCells[sp.row*s.topKOutCols+sp.col] = scalar{
+				kind: kindString,
+				sval: byteview.String(raw[1 : len(raw)-1]),
+				raw:  raw,
+			}
+		} else {
+			s.topKOutCells[sp.row*s.topKOutCols+sp.col] = classifyRawInto(vibejson.RawValue{Src: raw}, &s.work.text)
+		}
+	}
+	numCols := s.topKOutCols
+	for row := range outRows {
+		base := row * numCols
+		for col := range numCols {
+			cell := cellFromScalar(s.topKOutCells[base+col])
+			if err := e.Result.admitResultCell(cell); err != nil {
+				return Result{}, ExecStats{}, true, err
+			}
+			e.Result.Columns[col].Cells[row] = e.Result.ownFileCell(cell)
+		}
+	}
+	stats.Workers = 1
+	stats.IndexBounded = true
+	stats.IndexLookups = 1
+	stats.IndexPostingPages = res.IndexLeaves
+	stats.RowsScanned = uint64(res.Scanned)
+	stats.CandidateRows = uint64(res.Scanned)
+	stats.CandidateChunks = res.PrimaryBuckets
+	stats.Batches = 1
+	stats.PeakBatchRows = 1
+	return e.Result, stats, true, s.work.checkCanceled()
+}
+
+func (s *fileSmallScan) onOrderedTopKRow(key []byte, vals []storeio.CompactPointValue) (bool, error) {
+	if err := s.work.checkCanceled(); err != nil {
+		return false, err
+	}
+	if s.span != nil && !s.span.kept(key) {
+		return false, nil
+	}
+	p := s.p
+	s.maskText = s.maskText[:0]
+	for ci := range p.valuePaths {
+		cv := vals[s.maskValColMap[ci]]
+		switch cv.Kind {
+		case storeio.CompactPointInt64:
+			if !s.maskValNeedsRaw[ci] {
+				s.topKRowSlots[ci] = scalar{kind: kindNumber, isInt: true, ival: cv.IntVal}
+			} else {
+				start := len(s.maskText)
+				s.maskText = strconv.AppendInt(s.maskText, cv.IntVal, 10)
+				raw := s.maskText[start:len(s.maskText):len(s.maskText)]
+				s.topKRowSlots[ci] = scalar{kind: kindNumber, isInt: true, ival: cv.IntVal, num: raw, raw: raw}
+			}
+		case storeio.CompactPointString:
+			s.topKRowSlots[ci] = scalar{
+				kind: kindString,
+				sval: byteview.String(cv.Text),
+				raw:  cv.Raw,
+			}
+		case storeio.CompactPointRaw:
+			s.topKRowSlots[ci] = classifyRawInto(vibejson.RawValue{Src: cv.Raw}, &s.maskText)
+		case storeio.CompactPointNull:
+			s.topKRowSlots[ci] = scalar{kind: kindNull, raw: nullBytes}
+		case storeio.CompactPointBool:
+			if cv.BoolVal {
+				s.topKRowSlots[ci] = scalar{kind: kindBool, bval: true, raw: trueBytes}
+			} else {
+				s.topKRowSlots[ci] = scalar{kind: kindBool, bval: false, raw: falseBytes}
+			}
+		default:
+			s.topKRowSlots[ci] = scalar{}
+		}
+	}
+	if !p.where.eval(s.topKRowVals, 0, &s.work.eval) {
+		return false, s.work.eval.firstError()
+	}
+	if err := s.work.eval.firstError(); err != nil {
+		return false, err
+	}
+	// Copy only accepted output columns into s.topKOutCells/s.topKOutText.
+	row := s.topKOutRows
+	s.topKOutRows++
+	numCols := s.topKOutCols
+	for col := range numCols {
+		vc := p.columns[col].value
+		if vc < 0 {
+			s.topKOutCells = append(s.topKOutCells, scalar{kind: kindNull})
+			continue
+		}
+		cv := vals[s.maskValColMap[vc]]
+		switch cv.Kind {
+		case storeio.CompactPointInt64:
+			s.topKOutCells = append(s.topKOutCells, scalar{kind: kindNumber, isInt: true, ival: cv.IntVal})
+		case storeio.CompactPointString:
+			start := len(s.topKOutText)
+			s.topKOutText = append(s.topKOutText, cv.Raw...)
+			s.topKOutSpans = append(s.topKOutSpans, maskProjectedSpan{
+				col: col, row: row, start: start, end: len(s.topKOutText), isStr: true,
+			})
+			s.topKOutCells = append(s.topKOutCells, scalar{})
+		case storeio.CompactPointRaw:
+			start := len(s.topKOutText)
+			s.topKOutText = append(s.topKOutText, cv.Raw...)
+			s.topKOutSpans = append(s.topKOutSpans, maskProjectedSpan{
+				col: col, row: row, start: start, end: len(s.topKOutText),
+			})
+			s.topKOutCells = append(s.topKOutCells, scalar{})
+		case storeio.CompactPointNull:
+			s.topKOutCells = append(s.topKOutCells, scalar{kind: kindNull, raw: nullBytes})
+		case storeio.CompactPointBool:
+			if cv.BoolVal {
+				s.topKOutCells = append(s.topKOutCells, scalar{kind: kindBool, bval: true, raw: trueBytes})
+			} else {
+				s.topKOutCells = append(s.topKOutCells, scalar{kind: kindBool, bval: false, raw: falseBytes})
+			}
+		default:
+			s.topKOutCells = append(s.topKOutCells, scalar{})
+		}
+	}
+	return true, nil
 }
