@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
@@ -235,6 +237,7 @@ func (c *conn) beginTxInto(ctx context.Context, options sqldriver.TxOptions, sco
 		return nil, err
 	}
 	defer c.db.mu.Unlock()
+	c.db.drainPendingConflictsLocked()
 	if c.db.closed {
 		return nil, sqldriver.ErrBadConn
 	}
@@ -538,6 +541,7 @@ func (t *tx) refreshStatementCutMode(
 		return err
 	}
 	db := t.conn.db
+	db.drainPendingConflictsLocked()
 	if db.closed {
 		db.mu.Unlock()
 		return sqldriver.ErrBadConn
@@ -2287,8 +2291,18 @@ func (t *tx) Commit() error {
 	}
 	t.releaseSnapshots()
 
+	if t.isolation == IsolationReadCommitted && t.distributedTarget == nil && len(dirtyNames) == 1 {
+		if handled, err := t.tryCommitSinglePointRLock(dirtyNames[0]); handled {
+			if err == nil {
+				committed = true
+			}
+			return err
+		}
+	}
+
 	t.conn.db.mu.Lock()
 	defer t.conn.db.mu.Unlock()
+	t.conn.db.drainPendingConflictsLocked()
 	if err := t.conn.db.settleCatalogLocked(); err != nil {
 		return err
 	}
@@ -2801,13 +2815,23 @@ func (t *tx) finish() {
 			connection.db.rowLocks.releaseOwner(t)
 		}
 		if !t.readOnly && len(t.tables) > 0 {
-			connection.db.mu.Lock()
+			needsFinish := false
 			for _, state := range t.tables {
 				if state.conflicts != nil {
-					state.conflicts.finish(state.conflictRevision)
+					needsFinish = true
+					break
 				}
 			}
-			connection.db.mu.Unlock()
+			if needsFinish {
+				connection.db.mu.Lock()
+				connection.db.drainPendingConflictsLocked()
+				for _, state := range t.tables {
+					if state.conflicts != nil {
+						state.conflicts.finish(state.conflictRevision)
+					}
+				}
+				connection.db.mu.Unlock()
+			}
 		}
 		if connection.tx == t {
 			connection.tx = nil
@@ -2990,4 +3014,288 @@ func materializeFilteredOverlayInto(seg *store.Segment, state *txTable) error {
 		_, err := seg.Append(doc)
 		return err
 	})
+}
+
+const inflightKeyShardCount = 64
+
+type inflightKey struct {
+	table *table
+	key   string
+}
+
+type inflightKeyEntry struct {
+	ch chan struct{}
+}
+
+type inflightKeyShard struct {
+	mu   sync.Mutex
+	keys map[inflightKey]inflightKeyEntry
+}
+
+var inflightKeyShards [inflightKeyShardCount]inflightKeyShard
+
+func inflightShardFor(key string) *inflightKeyShard {
+	const (
+		offset32 = 2166136261
+		prime32  = 16777619
+	)
+	h := uint32(offset32)
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= prime32
+	}
+	return &inflightKeyShards[h&(inflightKeyShardCount-1)]
+}
+
+func tryAcquireInflightKey(tbl *table, key string) (waitCh chan struct{}, acquired bool) {
+	shard := inflightShardFor(key)
+	k := inflightKey{table: tbl, key: key}
+	shard.mu.Lock()
+	if shard.keys == nil {
+		shard.keys = make(map[inflightKey]inflightKeyEntry, 8)
+	}
+	if entry, exists := shard.keys[k]; exists {
+		if entry.ch == nil {
+			entry.ch = make(chan struct{})
+			shard.keys[k] = entry
+		}
+		shard.mu.Unlock()
+		return entry.ch, false
+	}
+	shard.keys[k] = inflightKeyEntry{}
+	shard.mu.Unlock()
+	return nil, true
+}
+
+func releaseInflightKey(tbl *table, key string) {
+	shard := inflightShardFor(key)
+	k := inflightKey{table: tbl, key: key}
+	shard.mu.Lock()
+	entry, exists := shard.keys[k]
+	if exists {
+		delete(shard.keys, k)
+	}
+	shard.mu.Unlock()
+	if exists && entry.ch != nil {
+		close(entry.ch)
+	}
+}
+
+type pendingConflictEntry struct {
+	db        *database
+	tableName string
+	tbl       *table
+	key       string
+	finishClk *txConflictClock
+	finishRev uint64
+}
+
+var (
+	pendingConflictsMu       sync.Mutex
+	pendingConflictsBuf      []pendingConflictEntry
+	pendingConflictsNonEmpty atomic.Bool
+)
+
+const pendingConflictsDrainLimit = 256
+
+func enqueuePendingConflict(d *database, tableName string, tbl *table, key string, finishClk *txConflictClock, finishRev uint64) bool {
+	pendingConflictsMu.Lock()
+	pendingConflictsBuf = append(pendingConflictsBuf, pendingConflictEntry{
+		db:        d,
+		tableName: tableName,
+		tbl:       tbl,
+		key:       key,
+		finishClk: finishClk,
+		finishRev: finishRev,
+	})
+	pendingConflictsNonEmpty.Store(true)
+	overflow := len(pendingConflictsBuf) >= pendingConflictsDrainLimit
+	pendingConflictsMu.Unlock()
+	return overflow
+}
+
+func hasPendingConflictKey(d *database, tbl *table, key string) bool {
+	if !pendingConflictsNonEmpty.Load() {
+		return false
+	}
+	pendingConflictsMu.Lock()
+	found := false
+	for i := range pendingConflictsBuf {
+		e := &pendingConflictsBuf[i]
+		if e.db == d && e.tbl == tbl && e.key == key {
+			found = true
+			break
+		}
+	}
+	pendingConflictsMu.Unlock()
+	return found
+}
+
+func (d *database) drainPendingConflictsLocked() {
+	if !pendingConflictsNonEmpty.Load() {
+		return
+	}
+	pendingConflictsMu.Lock()
+	if len(pendingConflictsBuf) == 0 {
+		pendingConflictsNonEmpty.Store(false)
+		pendingConflictsMu.Unlock()
+		return
+	}
+	var local [64]pendingConflictEntry
+	mine := local[:0]
+	keep := pendingConflictsBuf[:0]
+	for _, entry := range pendingConflictsBuf {
+		if entry.db == d {
+			mine = append(mine, entry)
+		} else {
+			keep = append(keep, entry)
+		}
+	}
+	clear(pendingConflictsBuf[len(keep):])
+	pendingConflictsBuf = keep
+	if len(pendingConflictsBuf) == 0 {
+		pendingConflictsNonEmpty.Store(false)
+	}
+	pendingConflictsMu.Unlock()
+
+	var one [1]string
+	for _, entry := range mine {
+		if d.tables[entry.tableName] == entry.tbl {
+			one[0] = entry.key
+			entry.tbl.conflicts.recordKeys(one[:])
+		}
+		if entry.finishClk != nil {
+			entry.finishClk.finish(entry.finishRev)
+		}
+	}
+}
+
+func (d *database) catalogNeedsSettleLocked() bool {
+	return d.catalogFencePending ||
+		d.tableDirFencePending ||
+		d.catalogWritePending ||
+		len(d.retired) != 0 ||
+		len(d.txnReattach) != 0
+}
+
+func (d *database) hasNonPGFTSDerivedIndexesLocked(name string) bool {
+	return (d.hnsw != nil && d.hnsw.hasTableIndexes(name)) ||
+		(d.rangeIdx != nil && d.rangeIdx.hasTableEntries(name)) ||
+		(d.trgmIdx != nil && d.trgmIdx.hasTableIndexes(name)) ||
+		(d.sparseIdx != nil && d.sparseIdx.hasTableIndexes(name))
+}
+
+// tryCommitSinglePointRLock commits an eligible single-table, single-key
+// READ COMMITTED write under db.mu.RLock so concurrent point commits coalesce
+// inside store/durable's leader-follower group commit combiner instead of
+// serializing on db.mu.Lock across F_FULLFSYNC/fsync.
+func (t *tx) tryCommitSinglePointRLock(name string) (handled bool, err error) {
+	state := t.tables[name]
+	if state == nil || state.copySlab != nil || state.copyBulk ||
+		state.writes.spill != nil || state.writes.count() != 1 || state.truncated {
+		return false, nil
+	}
+	key, mut := state.writes.at(0)
+	if mut.remove && !mut.existed {
+		return false, nil
+	}
+	d := t.conn.db
+	if d == nil {
+		return false, nil
+	}
+	for {
+		d.mu.RLock()
+		if d.closed || d.catalogNeedsSettleLocked() {
+			d.mu.RUnlock()
+			return false, nil
+		}
+		tbl := d.tables[name]
+		if tbl == nil || tbl != state.incarnation {
+			d.mu.RUnlock()
+			return true, fmt.Errorf(
+				"%w: table %q was dropped or replaced after BEGIN",
+				ErrTransactionConflict, name,
+			)
+		}
+		if tbl.collection == nil ||
+			tbl.isColumnar() ||
+			tableHasUniqueIndexes(tbl) ||
+			(tbl.meta != nil && len(tbl.meta.ForeignKeys) > 0) ||
+			d.hasReferencingForeignKeysLocked(name) ||
+			d.hasNonPGFTSDerivedIndexesLocked(name) {
+			d.mu.RUnlock()
+			return false, nil
+		}
+		waitCh, acquired := tryAcquireInflightKey(tbl, key)
+		if !acquired {
+			d.mu.RUnlock()
+			<-waitCh
+			continue
+		}
+		if state.conflicts != nil && hasPendingConflictKey(d, tbl, key) {
+			d.mu.RUnlock()
+			releaseInflightKey(tbl, key)
+			d.mu.Lock()
+			d.drainPendingConflictsLocked()
+			d.mu.Unlock()
+			continue
+		}
+		unchanged := state.conflicts != nil && !state.conflicts.changedSince(state.conflictRevision)
+		if !unchanged {
+			conflictKey, historyOverflow, conflict := t.writeConflict(state)
+			if conflict {
+				d.mu.RUnlock()
+				releaseInflightKey(tbl, key)
+				if historyOverflow {
+					return true, fmt.Errorf(
+						"%w: table %q exceeded its bounded conflict history after BEGIN",
+						ErrTransactionConflict, name,
+					)
+				}
+				return true, fmt.Errorf(
+					"%w: table %q key %q changed after BEGIN",
+					ErrTransactionConflict, name, conflictKey,
+				)
+			}
+		}
+		if verr := t.validateWriteSet(tbl.collection, name, state); verr != nil {
+			d.mu.RUnlock()
+			releaseInflightKey(tbl, key)
+			return true, verr
+		}
+		col := tbl.collection
+		beforeGeneration := col.Generation()
+		// Release db.mu.RLock before the durable Put/Delete so brief
+		// db.mu.Lock callers (e.g. refreshReadCommitted) cannot convoy 16-32
+		// concurrent commits behind F_FULLFSYNC/fsync. inflightKey keeps
+		// same-key operations serialized, and durable.Table.Close drains
+		// active mutations via mutationWait before tearing down storage.
+		d.mu.RUnlock()
+		var opErr error
+		if mut.remove {
+			_, opErr = col.Delete(byteview.Bytes(key))
+		} else {
+			_, opErr = col.Put(byteview.Bytes(key), mut.document())
+		}
+		published := collectionMutationPublished(col, beforeGeneration, opErr)
+		drainNow := false
+		if published {
+			d.mu.RLock()
+			if !d.closed && d.tables[name] == tbl {
+				d.pgftsOnTxTableCommitLocked(name, tbl, state)
+			}
+			if state.conflicts != nil || len(tbl.conflicts.clock.Active) != 0 || tbl.conflicts.driverArmed {
+				drainNow = enqueuePendingConflict(d, name, tbl, key, state.conflicts, state.conflictRevision)
+				state.conflicts = nil
+			}
+			d.mu.RUnlock()
+		}
+		if drainNow {
+			d.mu.Lock()
+			d.drainPendingConflictsLocked()
+			d.mu.Unlock()
+		}
+		releaseInflightKey(tbl, key)
+		return true, transactionBatchError(opErr)
+	}
 }
