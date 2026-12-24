@@ -25,6 +25,24 @@ import (
 //
 // The caller's parsed *sqlast.SelectStmt is never mutated; when at least one
 // subquery is decorrelated, s.tree is replaced with a private shallow clone.
+func scalarHasDecorrelateSubquery(sc *sqlast.ScalarExpr) bool {
+	if sc == nil {
+		return false
+	}
+	if sc.Kind == sqlast.ScalarSubquery && !sc.IsExists() {
+		return true
+	}
+	if scalarHasDecorrelateSubquery(sc.Left) || scalarHasDecorrelateSubquery(sc.Right) || scalarHasDecorrelateSubquery(sc.Else) {
+		return true
+	}
+	for i := range sc.Whens {
+		if scalarHasDecorrelateSubquery(sc.Whens[i].Match) || scalarHasDecorrelateSubquery(sc.Whens[i].Result) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Statement) decorrelateScalarAggregateSubqueries() bool {
 	if s == nil || s.tree == nil {
 		return false
@@ -36,29 +54,29 @@ func (s *Statement) decorrelateScalarAggregateSubqueries() bool {
 		selectHasWindows(tree) || len(tree.Columns) == 0 {
 		return false
 	}
-	// Bail out if the outer SELECT list already contains a direct aggregate.
+	// Bail out if the outer SELECT list already contains a direct aggregate or
+	// holds no scalar subqueries (avoids allocating map/closure state on normal queries).
+	hasSubquery := false
 	for i := range tree.Columns {
 		if tree.Columns[i].Agg != sqlast.AggNone {
 			return false
 		}
-	}
-
-	usedAliases := make(map[string]struct{}, len(tree.From)+2)
-	for i := range tree.From {
-		if tree.From[i].Alias != "" {
-			usedAliases[tree.From[i].Alias] = struct{}{}
-		} else if tree.From[i].Name != "" {
-			usedAliases[tree.From[i].Name] = struct{}{}
+		if scalarHasDecorrelateSubquery(tree.Columns[i].Scalar) {
+			hasSubquery = true
 		}
+	}
+	if !hasSubquery {
+		return false
 	}
 
 	var (
-		cloned     sqlast.SelectStmt
-		newCols    []sqlast.ResultColumn
-		newFrom    []sqlast.TableRef
-		nextAlias  int
-		rewritten  bool
-		outerAlias = tree.From[0].Alias
+		usedAliases map[string]struct{}
+		cloned      sqlast.SelectStmt
+		newCols     []sqlast.ResultColumn
+		newFrom     []sqlast.TableRef
+		nextAlias   int
+		rewritten   bool
+		outerAlias  = tree.From[0].Alias
 	)
 	if outerAlias == "" {
 		outerAlias = tree.From[0].Name
@@ -77,6 +95,16 @@ func (s *Statement) decorrelateScalarAggregateSubqueries() bool {
 	}
 
 	allocAlias := func() string {
+		if usedAliases == nil {
+			usedAliases = make(map[string]struct{}, len(tree.From)+2)
+			for i := range tree.From {
+				if tree.From[i].Alias != "" {
+					usedAliases[tree.From[i].Alias] = struct{}{}
+				} else if tree.From[i].Name != "" {
+					usedAliases[tree.From[i].Name] = struct{}{}
+				}
+			}
+		}
 		for {
 			cand := fmt.Sprintf("__dec_%d", nextAlias)
 			nextAlias++

@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -12,6 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibejson"
 )
 
 // Re-export the cold statistics vocabulary at the gateway catalog boundary so
@@ -521,7 +521,7 @@ func encodeVCS1ScalarKeys(kind storeio.VCS1Kind, canonical string) (orderKey, mc
 		return k, k
 	default:
 		var s string
-		if len(canonical) >= 2 && canonical[0] == '"' && json.Unmarshal([]byte(canonical), &s) == nil {
+		if len(canonical) >= 2 && canonical[0] == '"' && vibejson.Unmarshal([]byte(canonical), &s) == nil {
 			return storeio.VCS1OrderKeyString(s), storeio.VCS1HashString(s)
 		}
 		return storeio.VCS1OrderKeyString(canonical), storeio.VCS1HashString(canonical)

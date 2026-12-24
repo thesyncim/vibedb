@@ -330,7 +330,7 @@ var Distributed = []Feature{
 	{
 		Name: "Raft linearizable and follower point reads",
 		Primitive: Stage{StatusYes, "Leader reads use ReadIndex. Follower reads require explicit applied-position and serving fences. Serving probes read a fixed-width durable authorization fence without acquiring table snapshots or scanning hidden rows. Successful reads preserve the admitted request fence at the returned applied cut instead of taking a post-read probe.", []Reference{
-			ref("internal/raftservice/owner.go", "ReadPoint"), ref("internal/raftservice/owner.go", "syncCommandFenceFromSnapshot"), ref("internal/multiraft/host.go", "ReadIndex"), ref("shardservice/replicated_server.go", "replicatedReadState"),
+			ref("internal/raftservice/owner_reads.go", "ReadPoint"), ref("internal/raftservice/owner_snapshot.go", "syncCommandFenceFromSnapshot"), ref("internal/multiraft/host.go", "ReadIndex"), ref("shardservice/replicated_server.go", "replicatedReadState"),
 		}},
 		Integrated: Stage{StatusYes, "Replicated table profiles bind a public table and one scalar string/number ordered placement key to exact routes. The gateway follows leaders, refreshes a definitely stale catalog route once, and can select a sufficiently applied follower for the explicit follower contract. Composite and tenant-path placement keys remain absent.", []Reference{
 			ref("gateway/replicated_data_read.go", "ReplicatedDataReader"), ref("gateway/replicated_table.go", "ResolveReplicatedTableKey"),
@@ -447,7 +447,7 @@ var Distributed = []Feature{
 	{
 		Name: "Shared node log persistence",
 		Primitive: Stage{StatusYes, "One node store owns device-level Raft persistence for every group on a physical node. A bounded submission sequencer admits immutable per-group Ready submissions and persists them in authenticated waves with one data sync per wave; each group keeps its own log identity, incarnation, commit position, and applied state.", []Reference{
-			ref("internal/raftstore/node_store.go", "NodeStore"), ref("internal/raftstore/node_sequencer.go", "NodeSubmissionSequencer"), ref("internal/raftstore/seglog/engine.go", "PersistWave"),
+			ref("internal/raftstore/node_store.go", "NodeStore"), ref("internal/raftstore/node_sequencer.go", "NodeSubmissionSequencer"), ref("internal/raftstore/seglog/engine_append.go", "PersistWave"),
 		}},
 		Integrated: Stage{StatusYes, "The pipelined Raft runtime persists through a node-log group view. A sync error poisons the handle and reopen recovers it; an exact wave retry is a no-op. One node-wide checkpoint coordinator captures application checkpoints and reclaims retired segments.", []Reference{
 			ref("internal/raftstore/node_store.go", "GroupView"), ref("internal/raftstore/node_sequencer_test.go", "TestNodeSubmissionSequencerFusesFIFOAndCompletesInTicketOrder"),
