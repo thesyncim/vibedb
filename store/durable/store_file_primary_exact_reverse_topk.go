@@ -41,7 +41,6 @@ type OrderedTopKScratch struct {
 
 	// Per-chunk bucket-coalesced extraction scratch (0 B/0 warm).
 	buckets    []orderedTopKBucket
-	bucketMap  map[storeio.BucketID]int
 	batchVals  []storeio.CompactPointValue
 	batchValid []bool
 	batchSpans []orderedTopKCellSpan
@@ -399,12 +398,8 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 		}
 		// Ensure all postings in this chunk are single-bit and live; if any
 		// posting has multiple bits, fall back cleanly on the rare tie path.
+		// Chunks hold at most 64 postings so a linear scan beats AES map hashing.
 		buckets := sc.buckets[:0]
-		if sc.bucketMap == nil {
-			sc.bucketMap = make(map[storeio.BucketID]int, 16)
-		} else {
-			clear(sc.bucketMap)
-		}
 		for i := range n {
 			p := chunk[i]
 			if p.bits&^epoch.live.word(p.tileID) != 0 {
@@ -415,10 +410,16 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 			}
 			bucket := storeio.BucketID(p.tileID >> 2)
 			quadrant := p.tileID & 3
-			if bi, ok := sc.bucketMap[bucket]; ok {
-				buckets[bi].mask[quadrant] |= p.bits
+			found := -1
+			for bi := range buckets {
+				if buckets[bi].bucket == bucket {
+					found = bi
+					break
+				}
+			}
+			if found >= 0 {
+				buckets[found].mask[quadrant] |= p.bits
 			} else {
-				sc.bucketMap[bucket] = len(buckets)
 				var m [4]uint64
 				m[quadrant] = p.bits
 				buckets = append(buckets, orderedTopKBucket{bucket: bucket, mask: m, first: i})
@@ -744,59 +745,33 @@ func checkOrderedTermKey(
 			next = offset + 1
 		case 0x30: // tagNumber (ascending)
 			kind = orderedkey.KindNumber
-			i := offset + 1
-			if i >= len(body) {
+			end, ok := orderedkey.AscendingNumberEnd(body, offset)
+			if !ok {
 				return false
 			}
-			sign := body[i]
-			i++
-			switch sign {
-			case 0x20: // tagNumberZero
-				next = i
-			case 0x30, 0x10: // tagNumberPositive, tagNumberNegative
-				valMask := byte(0)
-				if sign == 0x10 {
-					valMask = 0xff
-				}
-				if i >= len(body) {
-					return false
-				}
-				hdr := body[i] ^ valMask
-				i++
-				if hdr == 0x80 {
-					// expHeaderZero
-				} else if hdr > 0x80 && hdr < 0x89 {
-					i += int(hdr - 0x80)
-				} else if hdr < 0x80 && hdr > 0x77 {
-					i += int(0x80 - hdr)
-				} else {
-					return checkOrderedTermKeyFallback(key, prefixLen, minArity, orderKinds, orderKindsSet)
-				}
-				for i < len(body) && (body[i]^valMask) != 0 {
-					i++
-				}
-				if i >= len(body) {
-					return false
-				}
-				next = i + 1
-			default:
-				return false
-			}
-		case 0x40: // tagString (ascending)
+			next = end
+		case 0x40: // tagString (ascending): 0x00 0x00 terminates, 0x00 0xff escapes NUL
 			kind = orderedkey.KindString
 			i := offset + 1
 			for i < len(body) {
 				b := body[i]
 				if b == 0 {
-					i++
-					goto strDone
-				}
-				if b == 1 {
 					if i+1 >= len(body) {
 						return false
 					}
-					i += 2
-					continue
+					esc := body[i+1]
+					if esc == 0 {
+						i += 2
+						goto strDone
+					}
+					if esc == 0xff {
+						i += 2
+						continue
+					}
+					return false
+				}
+				if b >= 0x80 {
+					return checkOrderedTermKeyFallback(key, prefixLen, minArity, orderKinds, orderKindsSet)
 				}
 				i++
 			}
