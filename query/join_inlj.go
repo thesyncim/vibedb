@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/storeio"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -128,6 +129,26 @@ type BatchJoinKeyProber interface {
 	) (found, projected bool, err error)
 }
 
+// IndexMaskBatchReceiver consumes projected columnar batches or per-leaf raw
+// fallbacks streamed from ProjectedIndexKeyProber without per-call closures.
+type IndexMaskBatchReceiver interface {
+	OnIndexProjectedBatch(sc *storeio.MaskProjectScratch) error
+	OnIndexProjectedRaw(doc []byte) error
+}
+
+// ProjectedIndexKeyProber may be implemented by JoinKeyProber implementations
+// that extract only requested top-level columns from secondary-index candidate
+// masks via VisitMasksProjectedBounds without rendering full JSON documents.
+type ProjectedIndexKeyProber interface {
+	ProbeIndexProjectedInto(
+		indexName string,
+		keys []JoinKeyValue,
+		projKeys []string,
+		sc *storeio.MaskProjectScratch,
+		recv IndexMaskBatchReceiver,
+	) error
+}
+
 // IndexedJoinSource resolves per-table JoinKeyProbers bound to the current
 // statement or transaction's pinned multi-table snapshot cut.
 type IndexedJoinSource interface {
@@ -181,6 +202,7 @@ type inljOperandFilter struct {
 	nullable bool
 	eqs      []inljLocalEq
 	exprs    []*sqlast.Expr
+	projKeys []string
 }
 
 type inljStagePlan struct {
@@ -220,6 +242,243 @@ type relationJoinINLJState struct {
 	extraPrepared   bool
 	projVals        [MaxProjectedJoinFields]JoinProjectedValue
 	projDocBuf      []byte
+	maskScratch     storeio.MaskProjectScratch
+	maskRecv        inljMaskBatchState
+}
+
+type inljFastLocalKind uint8
+
+const (
+	inljFastLocalIsNull inljFastLocalKind = iota + 1
+	inljFastLocalEqInt
+	inljFastLocalEqStr
+	inljFastLocalEqBool
+)
+
+type inljFastLocalPred struct {
+	kind   inljFastLocalKind
+	key    string
+	colIdx int
+	ival   int64
+	sval   string
+	bval   bool
+}
+
+type inljMaskBatchState struct {
+	j             *statementRelationJoin
+	op            *relationJoinOperand
+	frame         *statementFrame
+	cancel        *CancelFlag
+	stage0        *relationJoinStage
+	index         int
+	localExprs    []*sqlast.Expr
+	args          []any
+	projKeys      []string
+	fastPreds     [8]inljFastLocalPred
+	fastPredCount int
+	charge        int64
+	emitted       int
+	rowCellB      int64
+	allFast       bool
+}
+
+func (m *inljMaskBatchState) OnIndexProjectedBatch(sc *storeio.MaskProjectScratch) error {
+	j := m.j
+	st := j.inlj
+	op := m.op
+	nRows := sc.RowCount()
+	projKeys := m.projKeys
+	nCols := len(projKeys)
+	fastPreds := m.fastPreds[:m.fastPredCount]
+	for ri := 0; ri < nRows; ri++ {
+		if m.cancel != nil {
+			if err := cancellationCheckpoint(m.cancel, ri); err != nil {
+				return err
+			}
+		}
+		keep := true
+		for _, fp := range fastPreds {
+			v := sc.Col(fp.colIdx, ri)
+			switch fp.kind {
+			case inljFastLocalIsNull:
+				if v.Kind != storeio.CompactPointMissing && v.Kind != storeio.CompactPointNull {
+					keep = false
+				}
+			case inljFastLocalEqInt:
+				if v.Kind != storeio.CompactPointInt64 || v.IntVal != fp.ival {
+					keep = false
+				}
+			case inljFastLocalEqStr:
+				if v.Kind != storeio.CompactPointString || string(v.Text) != fp.sval {
+					keep = false
+				}
+			case inljFastLocalEqBool:
+				if v.Kind != storeio.CompactPointBool || v.BoolVal != fp.bval {
+					keep = false
+				}
+			}
+			if !keep {
+				break
+			}
+		}
+		if !keep {
+			continue
+		}
+		doc := appendMaskProjectedJSON(st.projDocBuf[:0], projKeys, nCols, sc, ri)
+		st.projDocBuf = doc
+		if err := reserveSpoolBytes(m.frame, "joined indexed operand spool", &m.charge, m.rowCellB); err != nil {
+			return err
+		}
+		slabID, off, owned, err := op.spool.appendOwnedBytesGrowSpan(doc, m.cancel, m.frame, "joined indexed operand spool", &m.charge)
+		if err != nil {
+			return err
+		}
+		op.spool.columns[0].cells = append(op.spool.columns[0].cells, op.spool.makeCell(kindContainer, len(owned) != 0, slabID, off, uint32(len(owned))))
+		m.emitted++
+	}
+	return nil
+}
+
+func (m *inljMaskBatchState) OnIndexProjectedRaw(doc []byte) error {
+	j := m.j
+	st := j.inlj
+	op := m.op
+	if len(m.localExprs) > 0 {
+		keep := true
+		needSlow := !m.allFast
+		if m.allFast {
+			for _, fp := range m.fastPreds[:m.fastPredCount] {
+				rawVal, found, ok := findFlatObjectKeyLastWins(doc, fp.key)
+				if !ok {
+					needSlow = true
+					break
+				}
+				switch fp.kind {
+				case inljFastLocalIsNull:
+					if found && (len(rawVal) != 4 || string(rawVal) != "null") {
+						keep = false
+					}
+				case inljFastLocalEqInt:
+					if !found {
+						keep = false
+					} else if iv, iok := parseFastJSONInt64(rawVal); iok {
+						if iv != fp.ival {
+							keep = false
+						}
+					} else {
+						needSlow = true
+					}
+				case inljFastLocalEqStr:
+					if !found || len(rawVal) < 2 || rawVal[0] != '"' || rawVal[len(rawVal)-1] != '"' {
+						if !found {
+							keep = false
+						} else {
+							needSlow = true
+						}
+					} else {
+						inner := rawVal[1 : len(rawVal)-1]
+						escaped := false
+						for b := range inner {
+							if inner[b] == '\\' {
+								escaped = true
+								break
+							}
+						}
+						if escaped {
+							needSlow = true
+						} else if string(inner) != fp.sval {
+							keep = false
+						}
+					}
+				case inljFastLocalEqBool:
+					if !found {
+						keep = false
+					} else if fp.bval {
+						if len(rawVal) != 4 || string(rawVal) != "true" {
+							keep = false
+						}
+					} else if len(rawVal) != 5 || string(rawVal) != "false" {
+						keep = false
+					}
+				}
+				if !keep || needSlow {
+					break
+				}
+			}
+		}
+		if needSlow {
+			keep = true
+			st.evalScratchExt[0] = scalar{kind: kindContainer, raw: doc}
+			for _, expr := range m.localExprs {
+				tv, err := j.evalJoinExpr(m.stage0, expr, &st.evalView, &st.evalScratch, 0, 0, m.args)
+				if err != nil {
+					return err
+				}
+				if tv != triTrue {
+					keep = false
+					break
+				}
+			}
+		}
+		if !keep {
+			return nil
+		}
+	}
+	if err := reserveSpoolBytes(m.frame, "joined indexed operand spool", &m.charge, m.rowCellB); err != nil {
+		return err
+	}
+	slabID, off, owned, err := op.spool.appendOwnedBytesGrowSpan(doc, m.cancel, m.frame, "joined indexed operand spool", &m.charge)
+	if err != nil {
+		return err
+	}
+	op.spool.columns[0].cells = append(op.spool.columns[0].cells, op.spool.makeCell(kindContainer, len(owned) != 0, slabID, off, uint32(len(owned))))
+	m.emitted++
+	return nil
+}
+
+func appendMaskProjectedJSON(
+	dst []byte,
+	keys []string,
+	nCols int,
+	sc *storeio.MaskProjectScratch,
+	ri int,
+) []byte {
+	dst = append(dst, '{')
+	wrote := false
+	for ci := 0; ci < nCols; ci++ {
+		v := sc.Col(ci, ri)
+		if v.Kind == storeio.CompactPointMissing {
+			continue
+		}
+		if wrote {
+			dst = append(dst, ',')
+		}
+		wrote = true
+		dst = append(dst, '"')
+		dst = append(dst, keys[ci]...)
+		dst = append(dst, '"', ':')
+		switch v.Kind {
+		case storeio.CompactPointNull:
+			dst = append(dst, "null"...)
+		case storeio.CompactPointBool:
+			if v.BoolVal {
+				dst = append(dst, "true"...)
+			} else {
+				dst = append(dst, "false"...)
+			}
+		case storeio.CompactPointInt64:
+			dst = strconv.AppendInt(dst, v.IntVal, 10)
+		case storeio.CompactPointString:
+			dst = append(dst, '"')
+			dst = append(dst, v.Text...)
+			dst = append(dst, '"')
+		case storeio.CompactPointRaw:
+			dst = append(dst, v.Raw...)
+		default:
+			dst = append(dst, "null"...)
+		}
+	}
+	return append(dst, '}')
 }
 
 func (st *relationJoinINLJState) resetTransient() {
@@ -244,6 +503,7 @@ func (st *relationJoinINLJState) resetTransient() {
 	st.rightScratch.reset()
 	st.indexesBuf = st.indexesBuf[:0]
 	st.projDocBuf = resetOrDropSlice(st.projDocBuf, 1)
+	st.maskRecv = inljMaskBatchState{}
 	st.snapAdapter.unbind()
 }
 
@@ -265,6 +525,8 @@ func (st *relationJoinINLJState) release() {
 	st.rightScratch.release()
 	st.indexesBuf = nil
 	st.projDocBuf = nil
+	st.maskScratch.Scrub()
+	st.maskRecv = inljMaskBatchState{}
 	st.whereConjuncts = nil
 	st.snapAdapter.release()
 }
@@ -717,6 +979,11 @@ func (j *statementRelationJoin) configureINLJ(
 	if j.operands[firstIdx].physical {
 		if m, ok := resolve(j.operands[firstIdx].ref.Name); ok {
 			outerEst = estimateOperandRowsWithIndexes(m, st.operandFilters[firstIdx].eqs)
+			if j.provenDomains && hasLocalIndexMatch(m.Indexes, st.operandFilters[firstIdx].eqs) {
+				if pks, ok := collectOperandProjectedKeys(owner, j, -1, firstIdx); ok && len(pks) <= MaxProjectedJoinFields {
+					st.operandFilters[firstIdx].projKeys = pks
+				}
+			}
 		}
 	}
 	hasLimit := owner.tree.Limit != nil && len(owner.tree.OrderBy) == 0 &&
@@ -2540,6 +2807,124 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 		st.localProbeKeys[c] = scalarToJoinKeyValue(val)
 	}
 
+	// Compile fast local predicates once before probing (zero allocs).
+	stage0 := &j.stages[0]
+	var fastBuf [8]inljFastLocalPred
+	var fastPreds []inljFastLocalPred
+	allFast := len(localExprs) > 0 && len(localExprs) <= len(fastBuf)
+	if allFast {
+		fastPreds = fastBuf[:len(localExprs)]
+		for idx, expr := range localExprs {
+			if expr == nil || expr.Negated || expr.Path == nil || expr.Path.MergedUsing != 0 ||
+				len(expr.Path.Segments) != 1 || expr.Path.Segments[0].IsIndex ||
+				expr.RightPath != nil || expr.Subquery != nil ||
+				expr.ScalarLeft != nil || expr.ScalarRight != nil || expr.Agg != sqlast.AggNone {
+				allFast = false
+				break
+			}
+			key := expr.Path.Segments[0].Key
+			switch {
+			case expr.Kind == sqlast.ExprIsNull:
+				fastPreds[idx] = inljFastLocalPred{kind: inljFastLocalIsNull, key: key}
+			case expr.Kind == sqlast.ExprCompare && expr.Op == sqlast.OpEq:
+				val, known, vErr := j.joinOperand(expr.Value, args)
+				if vErr != nil || !known {
+					allFast = false
+					break
+				}
+				switch {
+				case val.kind == kindNumber && val.isInt:
+					fastPreds[idx] = inljFastLocalPred{kind: inljFastLocalEqInt, key: key, ival: val.ival}
+				case val.kind == kindString:
+					fastPreds[idx] = inljFastLocalPred{kind: inljFastLocalEqStr, key: key, sval: val.sval}
+				case val.kind == kindBool:
+					fastPreds[idx] = inljFastLocalPred{kind: inljFastLocalEqBool, key: key, bval: val.bval}
+				default:
+					allFast = false
+				}
+			default:
+				allFast = false
+			}
+			if !allFast {
+				break
+			}
+		}
+	}
+
+	// Fast streaming path: project only referenced columns straight from
+	// CompactPrimaryStripeView masks via VisitMasksProjectedBounds, avoiding
+	// full JSON document rendering and st.localProbe double-copying.
+	if !match.index.Primary && index < len(st.operandFilters) && allFast {
+		projKeys := st.operandFilters[index].projKeys
+		if len(projKeys) > 0 && len(projKeys) <= MaxProjectedJoinFields {
+			if projProber, hasProj := prober.(ProjectedIndexKeyProber); hasProj {
+				allMapped := true
+				for idx := range fastPreds {
+					colIdx := -1
+					for ci, pk := range projKeys {
+						if pk == fastPreds[idx].key {
+							colIdx = ci
+							break
+						}
+					}
+					if colIdx < 0 {
+						allMapped = false
+						break
+					}
+					fastPreds[idx].colIdx = colIdx
+				}
+				if allMapped {
+					if err := op.spool.beginGrow(0, 1); err != nil {
+						return err
+					}
+					if len(localExprs) > 0 {
+						st.evalScratchCol[0] = spoolCell{flags: uint8(kindContainer) | spoolFlagExternal, rawOff: 0, slabID: spoolSlabNone, ival: -1}
+						st.evalScratchCols[0] = spoolColumn{cells: st.evalScratchCol[:]}
+						st.evalScratch.columns = st.evalScratchCols[:]
+						st.evalScratch.extScalars = st.evalScratchExt[:]
+						st.evalScratch.rows = 1
+						j.bindOperandView(index, &st.evalScratch)
+					}
+					st.maskRecv = inljMaskBatchState{
+						j:             j,
+						op:            op,
+						frame:         frame,
+						cancel:        cancel,
+						stage0:        stage0,
+						index:         index,
+						localExprs:    localExprs,
+						args:          args,
+						projKeys:      projKeys,
+						fastPredCount: len(fastPreds),
+						rowCellB:      int64(unsafe.Sizeof(spoolCell{})),
+						allFast:       true,
+					}
+					copy(st.maskRecv.fastPreds[:], fastPreds)
+					if err := projProber.ProbeIndexProjectedInto(
+						match.index.Name, st.localProbeKeys[:match.arity], projKeys, &st.maskScratch, &st.maskRecv,
+					); err != nil {
+						charge := st.maskRecv.charge
+						st.maskRecv = inljMaskBatchState{}
+						op.spool.reset()
+						frame.intermediate.release(charge)
+						return err
+					}
+					charge := st.maskRecv.charge
+					emitted := st.maskRecv.emitted
+					st.maskRecv = inljMaskBatchState{}
+					op.spool.rows = emitted
+					op.spool.plannedData = op.spool.dataLen
+					op.active = charge
+					op.bound = &op.spool
+					if index < len(st.operandFiltered) {
+						st.operandFiltered[index] = true
+					}
+					return nil
+				}
+			}
+		}
+	}
+
 	st.localProbe.Reset()
 	if match.index.Primary {
 		if _, err := prober.ProbePrimaryInto(st.localProbeKeys[:match.arity], &st.localProbe); err != nil {
@@ -2558,63 +2943,6 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 	}
 	rowCellBytes := int64(unsafe.Sizeof(spoolCell{}))
 
-	// Prepare reusable 1-row scratch spool on st to evaluate localExprs with 0 allocs.
-	stage0 := &j.stages[0]
-	type fastLocalKind uint8
-	const (
-		fastLocalIsNull fastLocalKind = iota + 1
-		fastLocalEqInt
-		fastLocalEqStr
-		fastLocalEqBool
-	)
-	type fastLocalPred struct {
-		kind fastLocalKind
-		key  string
-		ival int64
-		sval string
-		bval bool
-	}
-	var fastBuf [8]fastLocalPred
-	var fastPreds []fastLocalPred
-	allFast := len(localExprs) > 0 && len(localExprs) <= len(fastBuf)
-	if allFast {
-		fastPreds = fastBuf[:len(localExprs)]
-		for idx, expr := range localExprs {
-			if expr == nil || expr.Negated || expr.Path == nil || expr.Path.MergedUsing != 0 ||
-				len(expr.Path.Segments) != 1 || expr.Path.Segments[0].IsIndex ||
-				expr.RightPath != nil || expr.Subquery != nil ||
-				expr.ScalarLeft != nil || expr.ScalarRight != nil || expr.Agg != sqlast.AggNone {
-				allFast = false
-				break
-			}
-			key := expr.Path.Segments[0].Key
-			switch {
-			case expr.Kind == sqlast.ExprIsNull:
-				fastPreds[idx] = fastLocalPred{kind: fastLocalIsNull, key: key}
-			case expr.Kind == sqlast.ExprCompare && expr.Op == sqlast.OpEq:
-				val, known, vErr := j.joinOperand(expr.Value, args)
-				if vErr != nil || !known {
-					allFast = false
-					break
-				}
-				switch {
-				case val.kind == kindNumber && val.isInt:
-					fastPreds[idx] = fastLocalPred{kind: fastLocalEqInt, key: key, ival: val.ival}
-				case val.kind == kindString:
-					fastPreds[idx] = fastLocalPred{kind: fastLocalEqStr, key: key, sval: val.sval}
-				case val.kind == kindBool:
-					fastPreds[idx] = fastLocalPred{kind: fastLocalEqBool, key: key, bval: val.bval}
-				default:
-					allFast = false
-				}
-			default:
-				allFast = false
-			}
-			if !allFast {
-				break
-			}
-		}
-	}
 	if len(localExprs) > 0 {
 		st.evalScratchCol[0] = spoolCell{flags: uint8(kindContainer) | spoolFlagExternal, rawOff: 0, slabID: spoolSlabNone, ival: -1}
 		st.evalScratchCols[0] = spoolColumn{cells: st.evalScratchCol[:]}
@@ -2643,11 +2971,11 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 						break
 					}
 					switch fp.kind {
-					case fastLocalIsNull:
+					case inljFastLocalIsNull:
 						if found && (len(rawVal) != 4 || string(rawVal) != "null") {
 							keep = false
 						}
-					case fastLocalEqInt:
+					case inljFastLocalEqInt:
 						if !found {
 							keep = false
 						} else if iv, iok := parseFastJSONInt64(rawVal); iok {
@@ -2657,7 +2985,7 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 						} else {
 							needSlow = true
 						}
-					case fastLocalEqStr:
+					case inljFastLocalEqStr:
 						if !found || len(rawVal) < 2 || rawVal[0] != '"' || rawVal[len(rawVal)-1] != '"' {
 							if !found {
 								keep = false
@@ -2679,7 +3007,7 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 								keep = false
 							}
 						}
-					case fastLocalEqBool:
+					case inljFastLocalEqBool:
 						if !found {
 							keep = false
 						} else if fp.bval {

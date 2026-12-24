@@ -35,6 +35,7 @@ type CompactPointValue struct {
 }
 
 const maxCompactPointCols = 64
+const maxPointCachedShapes = 4
 
 // CompactPointScratch caches the parsed top-level field-to-hole mapping for the
 // last single-shape compact leaf template and owns reusable decode buffers so
@@ -79,6 +80,11 @@ type CompactPointScratch struct {
 	valueBuf []byte
 	needed   [maxCompactPointCols]uint8
 	results  [maxCompactPointCols]CompactPointValue
+
+	// Cached parsed shape templates for multi-shape non-union leaves and
+	// single-shape leaves containing static literal object members.
+	multiCache     [maxPointCachedShapes]maskShapeTemplate
+	multiCacheNext int
 }
 
 // FindKeyPoint looks up key in the compact stripe, using zero-closure fast
@@ -830,10 +836,10 @@ func (sc *CompactPointScratch) ensureTemplate(entry *compactPrimaryShapeView) bo
 }
 
 // ProjectPointFields decodes ONLY whereKey and the requested projKeys at row
-// rank from a single-shape, non-union, non-overflow compact primary leaf —
-// never rendering untouched columns to JSON and never allocating when warm.
-// Returns supported=false on any shape or value that requires the full JSON
-// render fallback.
+// rank from a single-shape or multi-shape non-union, non-overflow compact
+// primary leaf — never rendering untouched columns to JSON and never
+// allocating when warm. Returns supported=false on any shape or value that
+// requires the full JSON render fallback.
 func (v *CompactPrimaryStripeView) ProjectPointFields(
 	rank int,
 	whereKey string,
@@ -841,17 +847,20 @@ func (v *CompactPrimaryStripeView) ProjectPointFields(
 	dst []CompactPointValue,
 	sc *CompactPointScratch,
 ) (whereVal CompactPointValue, whereFound, supported bool) {
-	if v == nil || sc == nil || v.shapeCount != 1 || v.hasUnion ||
+	if v == nil || sc == nil || v.shapeCount <= 0 ||
 		rank < 0 || rank >= v.rows || v.IsOverflow(rank) ||
 		len(projKeys) > len(dst) || len(projKeys) > maxCompactPointCols {
 		return CompactPointValue{}, false, false
+	}
+	if v.shapeCount > 1 || v.hasUnion {
+		return v.projectPointFieldsMultiShape(rank, whereKey, projKeys, dst, sc)
 	}
 	entry, ok := v.shapeEntry(0)
 	if !ok || rank >= entry.rows {
 		return CompactPointValue{}, false, false
 	}
 	if !sc.ensureTemplate(&entry) {
-		return CompactPointValue{}, false, false
+		return v.projectPointFieldsMultiShape(rank, whereKey, projKeys, dst, sc)
 	}
 
 	holes := sc.holeCount
@@ -955,6 +964,180 @@ func (v *CompactPrimaryStripeView) ProjectPointFields(
 		}
 	}
 	return whereVal, true, true
+}
+
+// projectPointFieldsMultiShape handles multi-shape non-union leaves and
+// single-shape leaves containing static literal members (e.g. "deleted_at":null)
+// by reusing parseMaskTemplate and decoding only the holes required by whereKey
+// and projKeys at the row's exact shape ordinal.
+func (v *CompactPrimaryStripeView) projectPointFieldsMultiShape(
+	rank int,
+	whereKey string,
+	projKeys []string,
+	dst []CompactPointValue,
+	sc *CompactPointScratch,
+) (whereVal CompactPointValue, whereFound, supported bool) {
+	shape := 0
+	shapeRow := rank
+	if v.shapeCount > 1 {
+		shape = v.rowShape(rank)
+		if shape < 0 || shape >= v.shapeCount {
+			return CompactPointValue{}, false, false
+		}
+		if v.hasUnion && v.isUnionShape(shape) {
+			return CompactPointValue{}, false, false
+		}
+		shapeRow = v.shapeOrdinal(rank, shape)
+		if shapeRow < 0 {
+			return CompactPointValue{}, false, false
+		}
+	} else if v.hasUnion && v.isUnionShape(0) {
+		return CompactPointValue{}, false, false
+	}
+	entry, ok := v.shapeEntry(shape)
+	if !ok || shapeRow >= entry.rows {
+		return CompactPointValue{}, false, false
+	}
+
+	tpl := &entry.template
+	idx := -1
+	for i := range sc.multiCache {
+		c := &sc.multiCache[i]
+		if c.valid && c.holes == tpl.holes &&
+			bytes.Equal(c.static, tpl.static) &&
+			bytes.Equal(c.ends, tpl.ends) {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		idx = sc.multiCacheNext
+		sc.multiCacheNext = (sc.multiCacheNext + 1) % maxPointCachedShapes
+		if !parseMaskTemplate(&sc.multiCache[idx], tpl) {
+			sc.multiCache[idx].valid = false
+			return CompactPointValue{}, false, false
+		}
+	}
+	c := &sc.multiCache[idx]
+
+	var whereMember int
+	maxHole := -1
+	var localProjMembers [maxCompactPointCols]int
+	clear(sc.needed[:c.holes])
+	whereMember = -1
+	for i, pk := range projKeys {
+		mi := -1
+		for m := 0; m < c.memberCount; m++ {
+			k := byteview.String(c.keyArena[c.members[m].keyStart:c.members[m].keyEnd])
+			if k == pk {
+				mi = m
+				mem := c.members[m]
+				if mem.holeEnd > mem.holeStart {
+					if !mem.isDirect {
+						return CompactPointValue{}, false, false
+					}
+					h := int(mem.holeStart)
+					sc.needed[h] = 1
+					if h > maxHole {
+						maxHole = h
+					}
+				}
+				break
+			}
+		}
+		localProjMembers[i] = mi
+	}
+	if whereKey != "" {
+		for m := 0; m < c.memberCount; m++ {
+			k := byteview.String(c.keyArena[c.members[m].keyStart:c.members[m].keyEnd])
+			if k == whereKey {
+				whereMember = m
+				mem := c.members[m]
+				if mem.holeEnd > mem.holeStart {
+					if !mem.isDirect {
+						return CompactPointValue{}, false, false
+					}
+					h := int(mem.holeStart)
+					sc.needed[h] = 1
+					if h > maxHole {
+						maxHole = h
+					}
+				}
+				break
+			}
+		}
+		if whereMember < 0 {
+			for i := range projKeys {
+				dst[i] = CompactPointValue{Kind: CompactPointMissing}
+			}
+			return CompactPointValue{}, false, true
+		}
+	}
+
+	sc.valueBuf = sc.valueBuf[:0]
+	if maxHole >= 0 {
+		streamRaw := entry.streamRaw
+		hasVCC1 := len(v.payload) >= 12 && v.payload[11]&compactPrimaryHasVCC1 != 0
+		var vccRefs [vccMaxRefHoles]compactStreamView
+		for h := 0; h <= maxHole; h++ {
+			stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
+			if !admitted {
+				return CompactPointValue{}, false, false
+			}
+			if hasVCC1 && h < vccMaxRefHoles {
+				vccRefs[h] = stream
+			}
+			if sc.needed[h] != 0 {
+				var val CompactPointValue
+				var decOK bool
+				if hasVCC1 && (stream.kind == compactStreamCrossDelta || stream.kind == compactStreamCrossFD) {
+					val, decOK = decodeCompactPointCellVCC1(stream, h, shapeRow, &vccRefs, sc)
+				} else {
+					val, decOK = decodeCompactPointCell(stream, shapeRow, sc)
+				}
+				if !decOK {
+					return CompactPointValue{}, false, false
+				}
+				sc.results[h] = val
+			}
+			streamRaw = streamRaw[stream.encoded:]
+		}
+	}
+
+	resolveMember := func(mi int) (CompactPointValue, bool) {
+		if mi < 0 {
+			return CompactPointValue{Kind: CompactPointMissing}, true
+		}
+		mem := c.members[mi]
+		if mem.holeEnd == mem.holeStart {
+			raw := tpl.static[mem.valStart:mem.valEnd]
+			val, ok := parseCompactPointRaw(raw)
+			if !ok {
+				if len(raw) == 0 {
+					return CompactPointValue{}, false
+				}
+				return CompactPointValue{Kind: CompactPointRaw, Raw: raw}, true
+			}
+			return val, true
+		}
+		return sc.results[mem.holeStart], true
+	}
+
+	for i := range projKeys {
+		val, ok := resolveMember(localProjMembers[i])
+		if !ok {
+			return CompactPointValue{}, false, false
+		}
+		dst[i] = val
+	}
+	if whereKey != "" {
+		wv, ok := resolveMember(whereMember)
+		if !ok {
+			return CompactPointValue{}, false, false
+		}
+		return wv, true, true
+	}
+	return CompactPointValue{}, true, true
 }
 
 func decodeCompactPointCellVCC1(stream compactStreamView, hole, row int, vccRefs *[vccMaxRefHoles]compactStreamView, sc *CompactPointScratch) (CompactPointValue, bool) {
