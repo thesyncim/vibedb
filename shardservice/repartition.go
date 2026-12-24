@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/exchange"
+	"github.com/thesyncim/vibedb/internal/netpoll"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -63,6 +64,9 @@ func (s *repartitionPeerSink) Push(ctx context.Context, partition uint32, batch 
 		} else {
 			var dialer net.Dialer
 			conn, err = dialer.DialContext(ctx, "tcp", byteview.String(s.request.Targets[partition].Address))
+			if err == nil {
+				conn = netpoll.WrapAdaptivePollConn(conn)
+			}
 		}
 		if err != nil {
 			return err
