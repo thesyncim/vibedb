@@ -95,6 +95,8 @@ func snapshotCandidateMasks[S store.IndexSource](p *plan, snapshot S, caps sourc
 	}
 	w.storeMaskUsed = 0
 	w.storeIndexProbes = 0
+	w.storeCoveredEqCount = 0
+	w.storeTopLevelAnd = p.where.kind == predAnd && !requireExact
 	if p.requiresSQLDomainScan() {
 		return nil, false, nil
 	}
@@ -1300,6 +1302,14 @@ func evalCompoundPlan[S store.IndexSource](
 		}
 		w.storeIndexProbes++
 		w.keepStoreMasks(compoundMasks)
+		if w.storeTopLevelAnd && plan.index.Kind == store.IndexExact && plan.index.State == store.IndexReady {
+			for k := range plan.prefixLen {
+				if w.storeCoveredEqCount < len(w.storeCoveredEqCols) {
+					w.storeCoveredEqCols[w.storeCoveredEqCount] = plan.index.Columns[k]
+					w.storeCoveredEqCount++
+				}
+			}
+		}
 		return compoundMasks, true, plan.fullExact && requireExact, nil
 	}
 
@@ -1337,6 +1347,14 @@ func evalCompoundPlan[S store.IndexSource](
 		}
 		w.storeIndexProbes++
 		w.keepStoreMasks(compoundMasks)
+		if w.storeTopLevelAnd && plan.index.Kind == store.IndexExact && plan.index.State == store.IndexReady {
+			for k := range plan.prefixLen {
+				if w.storeCoveredEqCount < len(w.storeCoveredEqCols) {
+					w.storeCoveredEqCols[w.storeCoveredEqCount] = plan.index.Columns[k]
+					w.storeCoveredEqCount++
+				}
+			}
+		}
 		return compoundMasks, true, plan.fullExact && requireExact, nil
 	}
 
@@ -1386,6 +1404,17 @@ func evalCompoundPlan[S store.IndexSource](
 		w.storeMasks[mergeSlot] = merged
 		accSlot, mergeSlot = mergeSlot, accSlot
 		acc = merged
+	}
+	if w.storeTopLevelAnd && plan.index.Kind == store.IndexExact && plan.index.State == store.IndexReady {
+		for k := range plan.prefixLen {
+			if k == plan.inPos {
+				continue
+			}
+			if w.storeCoveredEqCount < len(w.storeCoveredEqCols) {
+				w.storeCoveredEqCols[w.storeCoveredEqCount] = plan.index.Columns[k]
+				w.storeCoveredEqCount++
+			}
+		}
 	}
 	return acc, true, plan.fullExact && requireExact, nil
 }
@@ -1657,6 +1686,9 @@ func (p *compiledPredicate) bestRangeIndex(
 }
 
 func orCandidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, caps sourceCaps, paths []compiledPath, indexes []store.IndexInfo, w *Workspace, requireExact bool) ([]store.Mask, bool, bool, error) {
+	savedTop := w.storeTopLevelAnd
+	w.storeTopLevelAnd = false
+	defer func() { w.storeTopLevelAnd = savedTop }()
 	var acc []store.Mask
 	allExact := true
 	for i, kid := range p.kids {

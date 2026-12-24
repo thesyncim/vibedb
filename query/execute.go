@@ -54,17 +54,20 @@ type Workspace struct {
 	// pointer while active; no execution path owns or resets it.
 	cancel *CancelFlag
 
-	raws             [][]vibejson.RawValue
-	numRaws          []vibejson.RawValue
-	selected         []int
-	candidates       [][]int
-	candidateUsed    int
-	storeMasks       [][]store.Mask
-	storeMaskUsed    int
-	storeIndexProbes int
-	storeRows        []store.Location
-	storeIndexes     []store.IndexInfo
-	emptyStoreMask   [1]store.Mask
+	raws                [][]vibejson.RawValue
+	numRaws             []vibejson.RawValue
+	selected            []int
+	candidates          [][]int
+	candidateUsed       int
+	storeMasks          [][]store.Mask
+	storeMaskUsed       int
+	storeIndexProbes    int
+	storeCoveredEqCols  [store.MaxIndexColumns]string
+	storeCoveredEqCount int
+	storeTopLevelAnd    bool
+	storeRows           []store.Location
+	storeIndexes        []store.IndexInfo
+	emptyStoreMask      [1]store.Mask
 	// needleScratch backs every AppendIndexMasks/AppendIndexCandidateMasks
 	// call the generic candidate planner (candidates_mask.go) makes: passing
 	// an already-existing, reused slice instead of building one from scalars

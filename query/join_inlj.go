@@ -244,6 +244,7 @@ type relationJoinINLJState struct {
 	projDocBuf      []byte
 	maskScratch     storeio.MaskProjectScratch
 	maskRecv        inljMaskBatchState
+	leftPK          *inljFused3WayLeftPKState
 }
 
 type inljFastLocalKind uint8
@@ -2295,7 +2296,17 @@ func estimateOperandRowsWithIndexes(meta JoinTableIndexMeta, localEqs []inljLoca
 		if m.fullMatch {
 			return max(1, min(rows, max(2, rows*0.02)))
 		}
-		return max(1, min(rows, max(4, rows*0.05)))
+		// Partial prefix selectivity improves sharply with each bound column:
+		// a single leading column (often a tenant key) is far broader than a
+		// multi-column prefix such as (tenant_id, account_id).
+		switch {
+		case m.arity <= 1:
+			return max(1, min(rows, max(4, rows*0.50)))
+		case m.arity == 2:
+			return max(1, min(rows, max(4, rows*0.02)))
+		default:
+			return max(1, min(rows, max(4, rows*0.005)))
+		}
 	}
 	if len(localEqs) > 0 {
 		return max(1, rows*0.1)
@@ -2448,6 +2459,15 @@ func (j *statementRelationJoin) runWithINLJ(
 				j.prepareOperandFilters(owner)
 			}
 			j.attachStageExtraWhere(owner)
+		}
+	}
+
+	if canUseINLJ && idxSource != nil {
+		if fusedSrc, handled, fErr := j.tryRunFused3WayLeftPK(owner, parent, idxSource, args, frame); fErr != nil {
+			j.releaseExecution(frame)
+			return Source{}, fErr
+		} else if handled {
+			return fusedSrc, nil
 		}
 	}
 
