@@ -98,12 +98,25 @@ type stmtVRS1JoinCache struct {
 }
 
 type vrs1FactColCache struct {
-	owner *durable.TableVRS1Index
-	colMu sync.RWMutex
-	cols  []vrs1CachedDimCol
+	owner   *durable.TableVRS1Index
+	buildMu sync.Mutex
+	colMu   sync.RWMutex
+	cols    []vrs1CachedDimCol
 }
 
 func (fc *vrs1FactColCache) getCol(col int, kind durable.TypedColumnKind) (*vrs1ColBuf, error) {
+	fc.colMu.RLock()
+	for i := range fc.cols {
+		if fc.cols[i].col == col {
+			cb := &fc.cols[i].buf
+			fc.colMu.RUnlock()
+			return cb, nil
+		}
+	}
+	fc.colMu.RUnlock()
+
+	fc.buildMu.Lock()
+	defer fc.buildMu.Unlock()
 	fc.colMu.RLock()
 	for i := range fc.cols {
 		if fc.cols[i].col == col {
@@ -174,6 +187,11 @@ func getOrBuildVRS1FactCache(idx *durable.TableVRS1Index) *vrs1FactColCache {
 
 	fc := &vrs1FactColCache{owner: idx}
 	vrs1GlobalFactCache.mu.Lock()
+	if ent, ok := vrs1GlobalFactCache.entries[key]; ok && ent.owner.Value() == idx {
+		existing := ent.cache
+		vrs1GlobalFactCache.mu.Unlock()
+		return existing
+	}
 	if vrs1GlobalFactCache.entries == nil {
 		vrs1GlobalFactCache.entries = make(map[vrs1FactCacheKey]vrs1FactCacheEntry, 8)
 	}
