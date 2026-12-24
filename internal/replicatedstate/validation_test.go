@@ -691,7 +691,7 @@ func TestMutationAttemptObserverIsSynchronousWithApply(t *testing.T) {
 func TestCanonicalImageDigestGolden(t *testing.T) {
 	overlay := []finalMutation{
 		{key: []byte("b"), value: []byte(`{"n":2}`)},
-		{key: []byte("z"), delete: true},
+		{key: []byte("z"), flags: finalMutationDelete},
 		{key: []byte("a"), value: []byte(`{"n":1}`)},
 	}
 	if _, err := canonicalImageDigest(
@@ -729,7 +729,7 @@ func FuzzCanonicalImageDigestValidationProfile(f *testing.F) {
 			t.Skip()
 		}
 		overlay := []finalMutation{{
-			key: bytes.Clone(key), value: bytes.Clone(value), delete: deleteMutation,
+			key: bytes.Clone(key), value: bytes.Clone(value), flags: finalMutationFlags(deleteMutation, false, false, false),
 		}}
 		beforeKey, beforeValue := bytes.Clone(overlay[0].key), bytes.Clone(overlay[0].value)
 		malformed := !deleteMutation && vibejson.Validate(value) != nil

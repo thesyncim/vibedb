@@ -2477,7 +2477,7 @@ func (m *Machine) planMutations(
 				return nil, 0, code, nil
 			}
 			if relation.kind == RelationGlobalIndex {
-				if relation.globalIndex.Unique && !ordered[at].delete &&
+				if relation.globalIndex.Unique && !ordered[at].isDelete() &&
 					mutation.Kind != replication.MutationDeleteDigestEqual {
 					// Two rows of one command claim the same unique entry.
 					code, _ := recordRefusal(uint32(mutationOrdinal), ResultUniqueIndexViolation)
@@ -2486,11 +2486,11 @@ func (m *Machine) planMutations(
 				code, _ := recordRefusal(uint32(mutationOrdinal), ResultIndexConflict)
 				return nil, 0, code, nil
 			}
-			ordered[at].delete = mutation.Kind == replication.MutationDelete ||
-				mutation.Kind == replication.MutationDeleteDigestEqual
+			ordered[at].setDelete(mutation.Kind == replication.MutationDelete ||
+				mutation.Kind == replication.MutationDeleteDigestEqual)
 			ordered[at].value = mutation.Value
 			ordered[at].ordinal = mutationOrdinal
-			ordered[at].returnDoc = mutation.ReturnDoc
+			ordered[at].setReturnDoc(mutation.ReturnDoc)
 			times = setMutationTimes(times, at, mutation.Times)
 			// before temporarily owns fixed conditional command metadata until
 			// the snapshot lookup below replaces it with the actual prior value.
@@ -2508,11 +2508,13 @@ func (m *Machine) planMutations(
 			ordinal: mutationOrdinal,
 			// A check carries no document, so it is validated like a delete:
 			// by key grammar and current ownership only.
-			delete: mutation.Kind == replication.MutationDelete ||
-				mutation.Kind == replication.MutationDeleteDigestEqual || mutation.Kind.Check(),
 			before:    mutation.Compare,
 			condition: finalMutationCondition(mutation.Kind),
-			returnDoc: mutation.ReturnDoc,
+			flags: finalMutationFlags(
+				mutation.Kind == replication.MutationDelete ||
+					mutation.Kind == replication.MutationDeleteDigestEqual || mutation.Kind.Check(),
+				false, false, mutation.ReturnDoc,
+			),
 		})
 		times = setMutationTimes(times, len(ordered)-1, mutation.Times)
 		if len(ordered) > target.Limits.MaxDistinctMutations {
@@ -2528,11 +2530,11 @@ func (m *Machine) planMutations(
 			break
 		}
 		rawUpperBytes += len(mutation.key)
-		if !mutation.delete && len(mutation.value) > target.Limits.MaxBatchBytes-rawUpperBytes {
+		if !mutation.isDelete() && len(mutation.value) > target.Limits.MaxBatchBytes-rawUpperBytes {
 			rawUpperExceeds = true
 			break
 		}
-		if !mutation.delete {
+		if !mutation.isDelete() {
 			rawUpperBytes += len(mutation.value)
 		}
 	}
@@ -2551,7 +2553,7 @@ func (m *Machine) planMutations(
 		// in mutation.value. It is command metadata, never a stored document, so
 		// only puts are constrained by the target document bound.
 		if len(mutation.key) > target.Limits.MaxKeyBytes ||
-			!mutation.delete && mutation.condition != mutationPutConflict && len(mutation.value) > target.Limits.MaxDocumentBytes {
+			!mutation.isDelete() && mutation.condition != mutationPutConflict && len(mutation.value) > target.Limits.MaxDocumentBytes {
 			code, _ := recordRefusal(uint32(mutation.ordinal), ResultTargetBound)
 			return nil, 0, code, nil
 		}
@@ -2560,7 +2562,7 @@ func (m *Machine) planMutations(
 		if err != nil {
 			return nil, 0, 0, err
 		}
-		mutation.beforeFound = found
+		mutation.setBeforeFound(found)
 		if mutation.condition.check() {
 			code, checkErr := planMutationCheck(
 				relation, mutation, compare, current, found, m.state.Binding.OwnedRange,
@@ -2620,7 +2622,7 @@ func (m *Machine) planMutations(
 		if mutation.condition == mutationPutPresent && !found {
 			continue
 		}
-		if !mutation.delete {
+		if !mutation.isDelete() {
 			if relation.kind == RelationJSON {
 				value, code := m.canonicalMutationValue(mutation.value)
 				if code != ResultApplied {
@@ -2644,7 +2646,7 @@ func (m *Machine) planMutations(
 		if target.Validation == ValidationDeterministicMutation {
 			validation := MutationValidation(0)
 			refusal.Reset()
-			if mutation.delete {
+			if mutation.isDelete() {
 				validation = target.Validator.ValidateDelete(mutation.key, current, found)
 			} else {
 				validation = validateMutationPutDetailed(target.Validator, mutation, written, refusal)
@@ -2655,7 +2657,7 @@ func (m *Machine) planMutations(
 				)
 				if retainedPrune {
 					switch {
-					case !mutation.delete:
+					case !mutation.isDelete():
 						validation = MutationValidationInvalid
 					case relation.kind == RelationGlobalIndex:
 						// Global rows move by their own authenticated key
@@ -2735,7 +2737,7 @@ func (m *Machine) planMutations(
 			mutation.value = nil
 		}
 		if relation.kind == RelationGlobalIndex {
-			if !mutation.delete {
+			if !mutation.isDelete() {
 				if found {
 					if globalIndexLocatorsEqual(
 						current, mutation.value, relation.globalIndex.LocatorCount,
@@ -2754,10 +2756,10 @@ func (m *Machine) planMutations(
 				}
 			}
 		}
-		if mutation.delete && !found || !mutation.delete && found && bytes.Equal(current, mutation.value) {
-			if !mutation.delete && found {
+		if mutation.isDelete() && !found || !mutation.isDelete() && found && bytes.Equal(current, mutation.value) {
+			if !mutation.isDelete() && found {
 				affectedRows++
-				if mutation.returnDoc && scratch != nil && scratch.captureReturnDocs {
+				if mutation.isReturnDoc() && scratch != nil && scratch.captureReturnDocs {
 					scratch.recordReturnDoc(uint16(batch.Relation), uint32(mutation.ordinal), current)
 				}
 			}
@@ -2772,14 +2774,14 @@ func (m *Machine) planMutations(
 			return nil, 0, ResultTargetBound, nil
 		}
 		stagedBytes += len(mutation.value)
-		if mutation.returnDoc && scratch != nil && scratch.captureReturnDocs {
-			if mutation.delete {
+		if mutation.isReturnDoc() && scratch != nil && scratch.captureReturnDocs {
+			if mutation.isDelete() {
 				scratch.recordReturnDoc(uint16(batch.Relation), uint32(mutation.ordinal), current)
 			} else {
 				scratch.recordReturnDoc(uint16(batch.Relation), uint32(mutation.ordinal), mutation.value)
 			}
 		}
-		if mutation.delete && mutation.returnDoc && m.returnedRowObserver != nil {
+		if mutation.isDelete() && mutation.isReturnDoc() && m.returnedRowObserver != nil {
 			mutation.before = bytes.Clone(current)
 		}
 		if !rawUpperExceeds {
@@ -2796,7 +2798,7 @@ func (m *Machine) planMutations(
 			if err != nil {
 				return nil, 0, 0, err
 			}
-			if found != mutation.beforeFound {
+			if found != mutation.isBeforeFound() {
 				return nil, 0, 0, ErrInconsistentSnapshot
 			}
 			if scratch != nil {
@@ -2856,7 +2858,7 @@ func validateRelationMutationOwnership(
 	owned distribution.KeyRange,
 ) MutationValidation {
 	if ownership, ok := validator.(OwnershipMutationValidator); ok {
-		if mutation.delete {
+		if mutation.isDelete() {
 			return ownership.ValidateDeleteOwnership(mutation.key, current, found, owned)
 		}
 		return ownership.ValidatePutOwnership(mutation.key, mutation.value, owned)
@@ -3027,18 +3029,18 @@ func describeFinalMutation(
 		return ErrInvalidTable
 	}
 	descriptor := mutationValueDescriptor{}
-	if mutation.beforeFound {
+	if mutation.isBeforeFound() {
 		descriptor.beforeLength = uint64(len(current))
 		descriptor.beforeDigest = sha256.Sum256(current)
 		scratch.logicalValueHashes++
 	}
-	if !mutation.delete {
+	if !mutation.isDelete() {
 		descriptor.afterLength = uint64(len(mutation.value))
 		descriptor.afterDigest = sha256.Sum256(mutation.value)
 		scratch.logicalAfterValueHashes++
 	}
 	mutation.descriptorIndex = uint16(len(scratch.descriptors))
-	mutation.described = true
+	mutation.setDescribed(true)
 	scratch.descriptors = append(scratch.descriptors, descriptor)
 	if staging := scratch.beforeImages; staging != nil {
 		staging.stage(mutation.descriptorIndex, current)
@@ -3527,7 +3529,7 @@ func (m *Machine) persistTransitionRows(
 			}
 			for mutationIndex := span.start; mutationIndex < span.end; mutationIndex++ {
 				mutation := &changes[mutationIndex]
-				if mutation.delete {
+				if mutation.isDelete() {
 					batchErr = relationBatch.Delete(mutation.key)
 				} else {
 					batchErr = relationBatch.Put(mutation.key, mutation.value)
@@ -3608,11 +3610,11 @@ func (m *Machine) persistTransitionRows(
 			relID := uint16(rel.ordinal) + 1
 			for j := rel.start; j < rel.end; j++ {
 				change := &plan.changes[j]
-				if !change.returnDoc {
+				if !change.isReturnDoc() {
 					continue
 				}
 				doc := change.value
-				if change.delete {
+				if change.isDelete() {
 					doc = change.before
 				}
 				m.returnedRowObserver(ReturnedRow{

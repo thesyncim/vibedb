@@ -415,7 +415,7 @@ func TestCheckpointBundleRejectsUnreservedTransitionCapture(t *testing.T) {
 
 func TestBaseRelationCaptureExcludesGlobalIndexMutations(t *testing.T) {
 	baseFirst := finalMutation{key: []byte("base-a"), value: []byte(`{"id":"a"}`)}
-	baseSecond := finalMutation{key: []byte("base-b"), delete: true, beforeFound: true,
+	baseSecond := finalMutation{key: []byte("base-b"), flags: finalMutationDelete | finalMutationBeforeFound,
 		before: []byte(`{"id":"b"}`)}
 	global := finalMutation{key: []byte("global-by-id/a"), value: []byte(`["a"]`)}
 	changes := []finalMutation{baseFirst, baseSecond, global}

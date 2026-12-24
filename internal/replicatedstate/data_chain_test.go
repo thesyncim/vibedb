@@ -25,9 +25,9 @@ func TestDataChainTransitionDigestDeterministicAndHistorySensitive(t *testing.T)
 		{key: []byte("a"), value: []byte(`{"n":1}`)},
 		{
 			key: []byte("b"), before: []byte(`{"n":1}`), value: []byte(`{"n":2}`),
-			beforeFound: true,
+			flags: finalMutationBeforeFound,
 		},
-		{key: []byte("c"), before: []byte(`{"n":3}`), beforeFound: true, delete: true},
+		{key: []byte("c"), before: []byte(`{"n":3}`), flags: finalMutationBeforeFound | finalMutationDelete},
 	}
 
 	baseline := mustDataChainTransitionDigest(t, nil, previous, contract, changes)
@@ -69,7 +69,7 @@ func TestDataChainTransitionDigestDeterministicAndHistorySensitive(t *testing.T)
 			name: "before existence", previous: previous, contract: contract,
 			changes: mutateFinalMutations(changes, func(changes []finalMutation) {
 				changes[0].before = []byte(`{"n":0}`)
-				changes[0].beforeFound = true
+				changes[0].setBeforeFound(true)
 			}),
 		},
 		{
@@ -81,7 +81,7 @@ func TestDataChainTransitionDigestDeterministicAndHistorySensitive(t *testing.T)
 		{
 			name: "delete marker", previous: previous, contract: contract,
 			changes: mutateFinalMutations(changes, func(changes []finalMutation) {
-				changes[2].delete = false
+				changes[2].setDelete(false)
 				changes[2].value = []byte(`{"n":4}`)
 			}),
 		},
@@ -107,22 +107,22 @@ func TestDataChainTransitionDigestStoredBeforeDescriptorsMatchRawValues(t *testi
 		{key: []byte("a"), value: []byte(`{"n":1}`)},
 		{
 			key: []byte("b"), before: []byte(`{"n":1}`), value: []byte(`{"n":2}`),
-			beforeFound: true,
+			flags: finalMutationBeforeFound,
 		},
-		{key: []byte("c"), before: []byte(`{"n":3}`), beforeFound: true, delete: true},
+		{key: []byte("c"), before: []byte(`{"n":3}`), flags: finalMutationBeforeFound | finalMutationDelete},
 	}
 	want := mustDataChainTransitionDigest(t, newDataChainHasher(), previous, contract, raw)
 	described := cloneFinalMutations(raw)
 	descriptors := make([]mutationValueDescriptor, len(described))
 	for index := range described {
-		described[index].described = true
+		described[index].setDescribed(true)
 		described[index].descriptorIndex = uint16(index)
-		if described[index].beforeFound {
+		if described[index].isBeforeFound() {
 			descriptors[index].beforeLength = uint64(len(described[index].before))
 			descriptors[index].beforeDigest = sha256.Sum256(described[index].before)
 			described[index].before = nil
 		}
-		if !described[index].delete {
+		if !described[index].isDelete() {
 			descriptors[index].afterLength = uint64(len(described[index].value))
 			descriptors[index].afterDigest = sha256.Sum256(described[index].value)
 		}
@@ -211,9 +211,9 @@ func TestReplicatedDigestGoldenVectors(t *testing.T) {
 		{key: []byte("a"), value: []byte(`{"n":1}`)},
 		{
 			key: []byte("b"), before: []byte(`{"n":1}`), value: []byte(`{"n":2}`),
-			beforeFound: true,
+			flags: finalMutationBeforeFound,
 		},
-		{key: []byte("c"), before: []byte(`{"n":3}`), beforeFound: true, delete: true},
+		{key: []byte("c"), before: []byte(`{"n":3}`), flags: finalMutationBeforeFound | finalMutationDelete},
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -294,7 +294,7 @@ func TestDataChainTransitionDigestRejectsNonCanonicalTransitions(t *testing.T) {
 	contract := sha256.Sum256([]byte("apply contract"))
 	valid := []finalMutation{
 		{key: []byte("a"), value: []byte(`{"n":1}`)},
-		{key: []byte("b"), before: []byte(`{"n":1}`), beforeFound: true, delete: true},
+		{key: []byte("b"), before: []byte(`{"n":1}`), flags: finalMutationBeforeFound | finalMutationDelete},
 	}
 	tests := []struct {
 		name        string
@@ -312,18 +312,18 @@ func TestDataChainTransitionDigestRejectsNonCanonicalTransitions(t *testing.T) {
 		},
 		{
 			name: "delete absent row", previous: previous, contract: contract,
-			changes: []finalMutation{{key: []byte("a"), delete: true}},
+			changes: []finalMutation{{key: []byte("a"), flags: finalMutationDelete}},
 		},
 		{
 			name: "missing before descriptor", previous: previous, contract: contract,
 			changes: []finalMutation{{
-				key: []byte("a"), beforeFound: true, delete: true,
+				key: []byte("a"), flags: finalMutationBeforeFound | finalMutationDelete,
 			}},
 		},
 		{
 			name: "descriptor for absent before", previous: previous, contract: contract,
 			changes: []finalMutation{{
-				key: []byte("a"), value: []byte(`{"n":1}`), described: true,
+				key: []byte("a"), value: []byte(`{"n":1}`), flags: finalMutationDescribed,
 			}},
 			descriptors: []mutationValueDescriptor{{beforeLength: 1}},
 		},
@@ -337,7 +337,7 @@ func TestDataChainTransitionDigestRejectsNonCanonicalTransitions(t *testing.T) {
 		{
 			name: "descriptor for deleted after", previous: previous, contract: contract,
 			changes: []finalMutation{{
-				key: []byte("a"), beforeFound: true, delete: true, described: true,
+				key: []byte("a"), flags: finalMutationBeforeFound | finalMutationDelete | finalMutationDescribed,
 			}},
 			descriptors: []mutationValueDescriptor{{beforeLength: 7, afterLength: 1}},
 		},
@@ -367,7 +367,7 @@ func TestDataChainTransitionDigestReusableWorkspaceAllocations(t *testing.T) {
 	contract := sha256.Sum256([]byte("apply contract"))
 	changes := []finalMutation{{
 		key: []byte("k"), before: []byte(`{"n":1}`), value: []byte(`{"n":2}`),
-		beforeFound: true,
+		flags: finalMutationBeforeFound,
 	}}
 	workspace := newDataChainHasher()
 	if allocations := testing.AllocsPerRun(1000, func() {
@@ -387,7 +387,7 @@ func BenchmarkDataChainTransitionDigestOneMutation(b *testing.B) {
 	contract := sha256.Sum256([]byte("apply contract"))
 	changes := []finalMutation{{
 		key: []byte("k"), before: []byte(`{"n":1}`), value: []byte(`{"n":2}`),
-		beforeFound: true,
+		flags: finalMutationBeforeFound,
 	}}
 	workspace := newDataChainHasher()
 	b.ReportAllocs()

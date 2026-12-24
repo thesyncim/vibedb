@@ -234,8 +234,8 @@ func TestBeforeImageWindowOversizedRecordResetsTheFloor(t *testing.T) {
 	pool := newBeforeImagePool(2*(128+4*beforeImageIndexCapacity(128)), 128)
 	window := newBeforeImageWindow(pool, beforeImageTS(1))
 	changes := []finalMutation{
-		{key: []byte("small"), before: []byte("x"), beforeFound: true},
-		{key: []byte("large"), before: bytes.Repeat([]byte("y"), 200), beforeFound: true},
+		{key: []byte("small"), before: []byte("x"), flags: finalMutationBeforeFound},
+		{key: []byte("large"), before: bytes.Repeat([]byte("y"), 200), flags: finalMutationBeforeFound},
 	}
 	relations := []relationTable{{id: 1}}
 	window.recordChanges(relations, changes, []plannedRelationChanges{{ordinal: 0, start: 0, end: 2}},
@@ -270,7 +270,7 @@ func TestBeforeImageWindowWarmAppendDoesNotAllocate(t *testing.T) {
 	}
 	staging := &window.staging
 	plan := commandPlan{
-		changes:   []finalMutation{{key: key, described: true, beforeFound: true}},
+		changes:   []finalMutation{{key: key, flags: finalMutationDescribed | finalMutationBeforeFound}},
 		relations: []plannedRelationChanges{{ordinal: 0, start: 0, end: 1}},
 	}
 	relations := []relationTable{{id: 1}}

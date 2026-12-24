@@ -61,6 +61,13 @@ var (
 	bundleApplySemanticsDigest = sha256.Sum256([]byte(deterministicBundleApplySemantics))
 )
 
+const (
+	finalMutationDelete uint8 = 1 << iota
+	finalMutationBeforeFound
+	finalMutationDescribed
+	finalMutationReturnDoc
+)
+
 type finalMutation struct {
 	key             []byte
 	value           []byte
@@ -68,10 +75,40 @@ type finalMutation struct {
 	ordinal         uint16
 	descriptorIndex uint16
 	condition       mutationCondition
-	delete          bool
-	beforeFound     bool
-	described       bool
-	returnDoc       bool
+	flags           uint8
+}
+
+func finalMutationFlags(del, beforeFound, described, returnDoc bool) uint8 {
+	var f uint8
+	if del {
+		f |= finalMutationDelete
+	}
+	if beforeFound {
+		f |= finalMutationBeforeFound
+	}
+	if described {
+		f |= finalMutationDescribed
+	}
+	if returnDoc {
+		f |= finalMutationReturnDoc
+	}
+	return f
+}
+
+func (m *finalMutation) isDelete() bool        { return m.flags&finalMutationDelete != 0 }
+func (m *finalMutation) isBeforeFound() bool   { return m.flags&finalMutationBeforeFound != 0 }
+func (m *finalMutation) isDescribed() bool     { return m.flags&finalMutationDescribed != 0 }
+func (m *finalMutation) isReturnDoc() bool     { return m.flags&finalMutationReturnDoc != 0 }
+func (m *finalMutation) setDelete(v bool)      { m.setFlag(finalMutationDelete, v) }
+func (m *finalMutation) setBeforeFound(v bool) { m.setFlag(finalMutationBeforeFound, v) }
+func (m *finalMutation) setDescribed(v bool)   { m.setFlag(finalMutationDescribed, v) }
+func (m *finalMutation) setReturnDoc(v bool)   { m.setFlag(finalMutationReturnDoc, v) }
+func (m *finalMutation) setFlag(bit uint8, v bool) {
+	if v {
+		m.flags |= bit
+	} else {
+		m.flags &^= bit
+	}
 }
 
 type mutationCondition uint8
@@ -218,7 +255,7 @@ func canonicalImageDigest(
 	if snapshot != nil {
 		err := snapshot.RangeRaw(func(key, value []byte) error {
 			for next < len(ordered) && bytes.Compare(ordered[next].key, key) < 0 {
-				if !ordered[next].delete {
+				if !ordered[next].isDelete() {
 					if err := h.add(ordered[next].key, ordered[next].value); err != nil {
 						return err
 					}
@@ -226,7 +263,7 @@ func canonicalImageDigest(
 				next++
 			}
 			if next < len(ordered) && bytes.Equal(ordered[next].key, key) {
-				if !ordered[next].delete {
+				if !ordered[next].isDelete() {
 					if err := h.add(ordered[next].key, ordered[next].value); err != nil {
 						return err
 					}
@@ -241,7 +278,7 @@ func canonicalImageDigest(
 		}
 	}
 	for next < len(ordered) {
-		if !ordered[next].delete {
+		if !ordered[next].isDelete() {
 			if err := h.add(ordered[next].key, ordered[next].value); err != nil {
 				return [32]byte{}, err
 			}
@@ -302,7 +339,7 @@ func dataChainTransitionDigest(
 	for index := range changes {
 		change := &changes[index]
 		var descriptor *mutationValueDescriptor
-		if change.described {
+		if change.isDescribed() {
 			if int(change.descriptorIndex) >= len(descriptors) {
 				return [32]byte{}, ErrInvalidTable
 			}
@@ -311,14 +348,14 @@ func dataChainTransitionDigest(
 			return [32]byte{}, ErrInvalidTable
 		}
 		if len(change.key) == 0 || prior != nil && bytes.Compare(prior, change.key) >= 0 ||
-			change.delete && !change.beforeFound || descriptor != nil &&
-			((!change.beforeFound && (descriptor.beforeLength != 0 ||
+			change.isDelete() && !change.isBeforeFound() || descriptor != nil &&
+			((!change.isBeforeFound() && (descriptor.beforeLength != 0 ||
 				descriptor.beforeDigest != ([sha256.Size]byte{}))) ||
-				(change.delete && (descriptor.afterLength != 0 ||
+				(change.isDelete() && (descriptor.afterLength != 0 ||
 					descriptor.afterDigest != ([sha256.Size]byte{})))) {
 			return [32]byte{}, ErrInvalidTable
 		}
-		if change.beforeFound {
+		if change.isBeforeFound() {
 			if descriptor != nil {
 				workspace.writeValueDescriptor(
 					true, descriptor.beforeLength, &descriptor.beforeDigest,
@@ -335,7 +372,7 @@ func dataChainTransitionDigest(
 		} else {
 			workspace.writeValueDescriptor(false, 0, nil)
 		}
-		if change.delete {
+		if change.isDelete() {
 			workspace.writeValueDescriptor(false, 0, nil)
 		} else if descriptor != nil {
 			workspace.writeValueDescriptor(
