@@ -779,6 +779,7 @@ type vrs1WireFrameEntry struct {
 	frameOffs []uint32 // len = rowCount + 1
 	colOffs   []uint32 // len = rowCount * width; byte offset from row start to col payload length prefix
 	frames    []byte
+	failed    bool
 }
 
 func (e *vrs1WireFrameEntry) matches(idx *durable.TableVRS1Index, projCols []int, colOIDs []int32, formats []int16) bool {
@@ -932,12 +933,40 @@ var (
 	vrs1WireFrameCache   []*vrs1WireFrameEntry
 )
 
+func newVRS1WireFrameFailed(
+	idx *durable.TableVRS1Index,
+	projCols []int,
+	colOIDs []int32,
+	formats []int16,
+) *vrs1WireFrameEntry {
+	width := len(colOIDs)
+	resolvedFmts := make([]int16, width)
+	for i := range width {
+		resolvedFmts[i] = pgDirectFormatFor(formats, i)
+	}
+	projCopy := make([]int, len(projCols))
+	copy(projCopy, projCols)
+	oidCopy := make([]int32, width)
+	copy(oidCopy, colOIDs)
+	return &vrs1WireFrameEntry{
+		owner:    idx,
+		width:    width,
+		projCols: projCopy,
+		colOIDs:  oidCopy,
+		formats:  resolvedFmts,
+		failed:   true,
+	}
+}
+
 func (vc *stmtVRS1Cache) ensureWireFrameEntry(idx *durable.TableVRS1Index, colOIDs []int32, formats []int16) *vrs1WireFrameEntry {
 	plan := vc.plan
 	if idx == nil || idx.RowCount <= 0 || idx.RowCount > wireFrameMaxRows || len(colOIDs) == 0 || len(colOIDs) != len(plan.projCols) {
 		return nil
 	}
 	if vc.wfOwner == idx && vc.wfEntry.matches(idx, plan.projCols, colOIDs, formats) {
+		if vc.wfEntry.failed {
+			return nil
+		}
 		return vc.wfEntry
 	}
 	// Check shared global cache so 16 connections share one read-only byte arena.
@@ -947,6 +976,9 @@ func (vc *stmtVRS1Cache) ensureWireFrameEntry(idx *durable.TableVRS1Index, colOI
 			vrs1WireFrameMu.RUnlock()
 			vc.wfOwner = idx
 			vc.wfEntry = e
+			if e.failed {
+				return nil
+			}
 			return e
 		}
 	}
@@ -966,6 +998,9 @@ func (vc *stmtVRS1Cache) ensureWireFrameEntry(idx *durable.TableVRS1Index, colOI
 			vrs1WireFrameMu.RUnlock()
 			vc.wfOwner = idx
 			vc.wfEntry = e
+			if e.failed {
+				return nil
+			}
 			return e
 		}
 	}
@@ -973,7 +1008,9 @@ func (vc *stmtVRS1Cache) ensureWireFrameEntry(idx *durable.TableVRS1Index, colOI
 
 	built := buildVRS1WireFrameEntry(idx, vc.projCols, plan.projCols, plan.colKinds, colOIDs, formats)
 	if built == nil {
-		return nil
+		// Negative-cache deterministic build declines (e.g., >8 MiB arena or
+		// unencodable row value) so warm queries never retry and allocate.
+		built = newVRS1WireFrameFailed(idx, plan.projCols, colOIDs, formats)
 	}
 	vrs1WireFrameMu.Lock()
 	for _, e := range vrs1WireFrameCache {
@@ -981,6 +1018,9 @@ func (vc *stmtVRS1Cache) ensureWireFrameEntry(idx *durable.TableVRS1Index, colOI
 			vrs1WireFrameMu.Unlock()
 			vc.wfOwner = idx
 			vc.wfEntry = e
+			if e.failed {
+				return nil
+			}
 			return e
 		}
 	}
@@ -993,6 +1033,9 @@ func (vc *stmtVRS1Cache) ensureWireFrameEntry(idx *durable.TableVRS1Index, colOI
 	vrs1WireFrameMu.Unlock()
 	vc.wfOwner = idx
 	vc.wfEntry = built
+	if built.failed {
+		return nil
+	}
 	return built
 }
 
