@@ -1238,6 +1238,47 @@ func (p *plan) runFileSmallAgg(
 // re-parsing JSON documents. Falls back cleanly (before publishing any result)
 // when any selected leaf has overlay records, overflow rows, union shapes,
 // escaped strings/keys, or duplicate top-level keys.
+func readVRT1CompactPointValue(vrt *durable.TypedTupleSchema, raw []byte, colIdx int) (storeio.CompactPointValue, bool) {
+	if colIdx < 0 {
+		return storeio.CompactPointValue{Kind: storeio.CompactPointMissing}, true
+	}
+	kind, err := vrt.ColumnKind(colIdx)
+	if err != nil {
+		return storeio.CompactPointValue{}, false
+	}
+	switch kind {
+	case durable.TypedColInt64, durable.TypedColTimestamp:
+		v, isNull, rerr := durable.ReadTypedInt64(vrt, raw, colIdx)
+		if rerr != nil {
+			return storeio.CompactPointValue{}, false
+		}
+		if isNull {
+			return storeio.CompactPointValue{Kind: storeio.CompactPointNull}, true
+		}
+		return storeio.CompactPointValue{Kind: storeio.CompactPointInt64, IntVal: v}, true
+	case durable.TypedColBool:
+		b, isNull, rerr := durable.ReadTypedBool(vrt, raw, colIdx)
+		if rerr != nil {
+			return storeio.CompactPointValue{}, false
+		}
+		if isNull {
+			return storeio.CompactPointValue{Kind: storeio.CompactPointNull}, true
+		}
+		return storeio.CompactPointValue{Kind: storeio.CompactPointBool, BoolVal: b}, true
+	case durable.TypedColText:
+		t, isNull, rerr := durable.ReadTypedText(vrt, raw, colIdx)
+		if rerr != nil {
+			return storeio.CompactPointValue{}, false
+		}
+		if isNull {
+			return storeio.CompactPointValue{Kind: storeio.CompactPointNull}, true
+		}
+		return storeio.CompactPointValue{Kind: storeio.CompactPointString, Text: t}, true
+	default:
+		return storeio.CompactPointValue{}, false
+	}
+}
+
 func (p *plan) tryRunFileMasksProjected(
 	e *Exec,
 	snapshot *durable.Snapshot,
@@ -1246,9 +1287,7 @@ func (p *plan) tryRunFileMasksProjected(
 	opts normalizedFileOptions,
 	stats *ExecStats,
 ) (bool, error) {
-	if snapshot.TypedTupleSchema() != nil {
-		return false, nil
-	}
+	vrtSchema := snapshot.TypedTupleSchema()
 	if len(p.valuePaths)+len(p.numPaths) == 0 || (p.hasLimit && p.limit == 0) {
 		return false, nil
 	}
@@ -1402,10 +1441,94 @@ func (p *plan) tryRunFileMasksProjected(
 		clear(s.maskAggCounts[:fusedAgg.colCount])
 		clear(s.maskAggSums[:fusedAgg.colCount])
 		clear(s.maskAggNumN[:fusedAgg.colCount])
-		e.file.overflow, err = snapshot.VisitMasksProjectedBounds(
-			masks, s.maskProjKeys, lower, upper, lowerExclusive,
-			&s.maskProj, e.file.overflow[:0], s.maskAggBatchFn, s.maskRawFn,
-		)
+		if vrtSchema != nil {
+			var vrtCols [64]int
+			for i, name := range s.maskProjKeys {
+				vrtCols[i] = vrtSchema.ColumnIndex(name)
+			}
+			agg := &s.maskAgg
+			filterKeys := s.span != nil && s.span.keep.filter != nil
+			e.file.overflow, err = snapshot.RangeMasksBoundsRawBuffer(
+				masks, lower, upper, e.file.overflow[:0], lowerExclusive,
+				func(key, value []byte) error {
+					if err := s.work.checkCanceled(); err != nil {
+						return err
+					}
+					if filterKeys && !s.span.kept(key) {
+						return nil
+					}
+					if !durable.IsTypedTuple(value) {
+						s.maskFellBack = true
+						return errFileSmallDeclined
+					}
+					s.maskRows++
+					for pi := range agg.predCount {
+						cv, ok := readVRT1CompactPointValue(vrtSchema, value, vrtCols[agg.preds[pi].col])
+						if !ok {
+							s.maskFellBack = true
+							return errFileSmallDeclined
+						}
+						m, mok := evalMaskAggPred(&agg.preds[pi], cv)
+						if !mok {
+							s.maskFellBack = true
+							return errFileSmallDeclined
+						}
+						if !m {
+							return nil
+						}
+					}
+					for c := range agg.colCount {
+						if agg.aggKind[c] == aggCount {
+							colIdx := agg.aggCol[c]
+							if colIdx < 0 {
+								s.maskAggCounts[c]++
+							} else {
+								cv, ok := readVRT1CompactPointValue(vrtSchema, value, vrtCols[colIdx])
+								if !ok {
+									s.maskFellBack = true
+									return errFileSmallDeclined
+								}
+								if cv.Kind != storeio.CompactPointNull && cv.Kind != storeio.CompactPointMissing {
+									s.maskAggCounts[c]++
+								}
+							}
+							continue
+						}
+						cv, ok := readVRT1CompactPointValue(vrtSchema, value, vrtCols[agg.aggCol[c]])
+						if !ok {
+							s.maskFellBack = true
+							return errFileSmallDeclined
+						}
+						if cv.Kind == storeio.CompactPointNull || cv.Kind == storeio.CompactPointMissing ||
+							cv.Kind == storeio.CompactPointString || cv.Kind == storeio.CompactPointBool {
+							continue
+						}
+						if cv.Kind != storeio.CompactPointInt64 {
+							s.maskFellBack = true
+							return errFileSmallDeclined
+						}
+						if s.maskAggNumN[c] == 0 {
+							s.maskAggSums[c] = cv.IntVal
+							s.maskAggNumN[c] = 1
+						} else {
+							sum, aok := checkedAddInt64(s.maskAggSums[c], cv.IntVal)
+							if !aok {
+								s.maskFellBack = true
+								return errFileSmallDeclined
+							}
+							s.maskAggSums[c] = sum
+							s.maskAggNumN[c]++
+						}
+					}
+					return nil
+				},
+			)
+		} else {
+			e.file.overflow, err = snapshot.VisitMasksProjectedBounds(
+				masks, s.maskProjKeys, lower, upper, lowerExclusive,
+				&s.maskProj, e.file.overflow[:0], s.maskAggBatchFn, s.maskRawFn,
+			)
+		}
 		if errors.Is(err, errFileSmallDeclined) || s.maskFellBack {
 			s.stats.RowsScanned, s.stats.Batches, s.stats.PeakBatchRows, s.stats.PeakBatchBytes, s.stats.BufferedBytes = 0, 0, 0, 0, 0
 			return false, nil
@@ -1435,6 +1558,9 @@ func (p *plan) tryRunFileMasksProjected(
 			return true, err
 		}
 		return true, s.work.checkCanceled()
+	}
+	if vrtSchema != nil {
+		return false, nil
 	}
 	e.file.overflow, err = snapshot.VisitMasksProjectedBounds(
 		masks, s.maskProjKeys, lower, upper, lowerExclusive,

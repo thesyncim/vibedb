@@ -1332,7 +1332,6 @@ func (p *driverDurableJoinProber) ProbePrimaryProjectedBatch(
 	dst []query.JoinProjectedValue,
 ) (found, projected bool, err error) {
 	if !p.batchActive || p.txState != nil || p.columnar || p.primaryCount == 0 ||
-		(p.snapshot != nil && p.snapshot.TypedTupleSchema() != nil) ||
 		len(keys) != int(p.primaryCount) || len(projKeys) == 0 ||
 		len(projKeys) > query.MaxProjectedJoinFields || len(dst) < len(projKeys) {
 		return false, false, nil
@@ -1350,6 +1349,67 @@ func (p *driverDurableJoinProber) ProbePrimaryProjectedBatch(
 		}
 	}
 	n := len(projKeys)
+	if p.snapshot != nil {
+		if vrt := p.snapshot.TypedTupleSchema(); vrt != nil {
+			raw, ok, rerr := p.batchSession.ProbeRaw(p.keyBuf, p.vrtBuf[:0])
+			if rerr != nil {
+				return false, false, rerr
+			}
+			p.vrtBuf = raw
+			if !ok {
+				return false, true, nil
+			}
+			if !durable.IsTypedTuple(raw) {
+				return false, false, nil
+			}
+			for i := 0; i < n; i++ {
+				colIdx := vrt.ColumnIndex(projKeys[i])
+				if colIdx < 0 {
+					dst[i] = query.JoinProjectedValue{Missing: true}
+					continue
+				}
+				kind, kerr := vrt.ColumnKind(colIdx)
+				if kerr != nil {
+					return false, false, nil
+				}
+				switch kind {
+				case durable.TypedColInt64, durable.TypedColTimestamp:
+					v, isNull, err := durable.ReadTypedInt64(vrt, raw, colIdx)
+					if err != nil {
+						return false, false, nil
+					}
+					if isNull {
+						dst[i] = query.JoinProjectedValue{Kind: query.TypeNull}
+					} else {
+						dst[i] = query.JoinProjectedValue{Kind: query.TypeNumber, Int64: v}
+					}
+				case durable.TypedColBool:
+					b, isNull, err := durable.ReadTypedBool(vrt, raw, colIdx)
+					if err != nil {
+						return false, false, nil
+					}
+					if isNull {
+						dst[i] = query.JoinProjectedValue{Kind: query.TypeNull}
+					} else {
+						dst[i] = query.JoinProjectedValue{Kind: query.TypeBool, Bool: b}
+					}
+				case durable.TypedColText:
+					t, isNull, err := durable.ReadTypedText(vrt, raw, colIdx)
+					if err != nil {
+						return false, false, nil
+					}
+					if isNull {
+						dst[i] = query.JoinProjectedValue{Kind: query.TypeNull}
+					} else {
+						dst[i] = query.JoinProjectedValue{Kind: query.TypeString, Text: t}
+					}
+				default:
+					return false, false, nil
+				}
+			}
+			return true, true, nil
+		}
+	}
 	_, found, projected, err = p.batchSession.ProbeProjected(p.keyBuf, projKeys[0], projKeys, p.projVals[:n])
 	if err != nil || !projected || !found {
 		return found, projected, err

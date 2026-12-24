@@ -362,7 +362,7 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 	remapped := false
 	scratch.shapeRemap = scratch.shapeRemap[:0]
 	scratch.shapeRaw = scratch.shapeRaw[:0]
-	if !builder.opaqueValues && shapeCount > 1 {
+	if !builder.opaqueValues && !builder.allowVRT1 && shapeCount > 1 {
 		existingRaw := -1
 		eligible := 0
 		saved := 0
@@ -838,7 +838,7 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 		payload[11] |= compactPrimaryHasVCC1
 	}
 	scratch.payload = payload
-	if !builder.opaqueValues && shapeCount > 1 && !hasVCC1 {
+	if !builder.opaqueValues && !builder.allowVRT1 && shapeCount > 1 && !hasVCC1 {
 		if unionPayload, used, uErr := tryBuildUnionStripePayload(rowCount, shapeCount, outShapeCount, hasOverflow, builder, payload, dict); uErr != nil {
 			return nil, uErr
 		} else if used {
