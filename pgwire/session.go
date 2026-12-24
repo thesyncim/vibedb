@@ -254,6 +254,10 @@ type session struct {
 	failed bool
 	// terminated marks a clean client Terminate, which is not an error.
 	terminated bool
+	// handedOff marks ownership transferred to Server.reactors so serve/serveConn
+	// skip releasing resources now owned by reactorConn.finalize().
+	handedOff bool
+	reactor   atomic.Pointer[reactorConn]
 
 	// directPool lends independent backend sessions to pipelined single-shard
 	// autocommit writes (see executeRuntimeExecAsync). Each borrowed session is
@@ -632,19 +636,30 @@ func (s *session) recordActivityQuery(sql string) {
 
 // serve runs the whole session.
 func (s *session) serve() error {
-	defer s.release()
+	defer func() {
+		if !s.handedOff {
+			s.release()
+		}
+	}()
 	// Unregistering is deferred before startup rather than after it, because
 	// startup can fail after the session has been admitted; a session that
 	// returned while still in the registry would be a permanently occupied
 	// connection slot and a cancel target that no longer exists. Unregistering
 	// a session that was never registered is a no-op, since a backend PID is
 	// assigned only on admission and is never zero.
-	defer s.server.unregister(s)
+	defer func() {
+		if !s.handedOff {
+			s.server.unregister(s)
+		}
+	}()
 	if err := s.startup(); err != nil {
 		s.reportStartupFailure(err)
 		return err
 	}
 	if s.terminated {
+		return nil
+	}
+	if s.server != nil && s.server.reactors != nil && s.server.reactors.handOff(s, s.conn) {
 		return nil
 	}
 	return s.loop()
@@ -993,9 +1008,94 @@ func isTimeout(err error) bool {
 // about the message's contents, and there is no way to resynchronize a
 // disagreement about semantics. Continuing would mean guessing what the client
 // meant.
+// runOneReactorTurn processes one message (or idle LISTEN wait + message) for
+// a session running on an unpinned reactor worker goroutine. Returns false when
+// the session has ended (EOF, error, or Terminate).
+func (s *session) runOneReactorTurn() bool {
+	txStatus := s.transactionStatus()
+	idleClean := txStatus == statusIdle && !s.failed && len(s.directPending) == 0 && s.w.bw.Buffered() == 0
+	if idleClean && s.notifyPending.Load() {
+		if err := s.flushNotifications(); err != nil {
+			return false
+		}
+	}
+	wait, waitKind := s.idleSessionTimeout, waitIdleSession
+	if txStatus != statusIdle {
+		wait, waitKind = s.idleInTxTimeout, waitIdleInTransaction
+		if !s.txDeadline.IsZero() {
+			wait, waitKind = s.transactionIdleWait(wait, waitKind)
+		}
+	} else {
+		s.txDeadline = time.Time{}
+	}
+	if idleClean && s.notifyListenCount > 0 && s.r.buffered() == 0 {
+		var idleDeadline time.Time
+		if wait > 0 {
+			idleDeadline = time.Now().Add(wait)
+		}
+		for s.r.buffered() == 0 {
+			s.notifyMu.Lock()
+			if len(s.notifyQueue) > 0 {
+				s.notifyMu.Unlock()
+				if err := s.flushNotifications(); err != nil {
+					return false
+				}
+				continue
+			}
+			s.readDeadlineArmed = !idleDeadline.IsZero()
+			s.readDeadlineSetAt = time.Time{}
+			s.readDeadlineDur = 0
+			_ = s.conn.SetReadDeadline(idleDeadline)
+			s.notifyWaiting = true
+			s.notifyWoken = false
+			s.notifyMu.Unlock()
+
+			_, peekErr := s.r.br.Peek(1)
+
+			s.notifyMu.Lock()
+			s.notifyWaiting = false
+			woken := s.notifyWoken
+			s.notifyWoken = false
+			s.notifyMu.Unlock()
+
+			if peekErr == nil {
+				break
+			}
+			if isTimeout(peekErr) {
+				if woken {
+					continue
+				}
+				_ = s.die(s.timeoutError(waitKind))
+				return false
+			}
+			return false
+		}
+		wait = 0
+	}
+	tag, body, err := s.nextMessage(maxMessageBody, wait, waitKind)
+	if err != nil {
+		var pg *pgError
+		if errors.As(err, &pg) {
+			_ = s.die(pg)
+		}
+		return false
+	}
+	if err := s.dispatch(tag, body); err != nil {
+		return false
+	}
+	return !s.terminated
+}
+
 func (s *session) dispatch(tag byte, body []byte) error {
 	defer s.r.discardPending()
 	defer s.msg.releaseBodyViews()
+	if tag == msgBind && !s.failed && len(s.directPending) == 0 {
+		s.stampMessage()
+		if handled, ferr := s.tryFusedBindExecuteSyncRaw(body); handled {
+			s.endImplicitTransaction()
+			return ferr
+		}
+	}
 	if err := decodeFrontend(&s.msg, tag, body); err != nil {
 		code := sqlstateProtocolViolation
 		if errors.Is(err, errUnimplementedSubprotocol) {

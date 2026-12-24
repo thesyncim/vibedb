@@ -262,6 +262,7 @@ type Server struct {
 	drainRevision uint64
 	nextPID       int32
 	live          int
+	reactors      *reactorPool
 
 	// wg tracks in-flight sessions so Close can wait for them. Waiting is what
 	// makes Close a usable shutdown: a caller that closes the server and then
@@ -398,6 +399,7 @@ func NewServerWithBackend(backend Backend, opts Options) (*Server, error) {
 		sessions:     map[int32]*session{},
 		conns:        map[net.Conn]struct{}{},
 		listeners:    map[net.Listener]struct{}{},
+		reactors:     newReactorPool(defaultReactorShards()),
 	}
 	if broker != nil {
 		srv.notifyUnsubscribe = broker.Subscribe(srv.deliverExternalNotification)
@@ -573,9 +575,13 @@ func (s *Server) serveConn(conn net.Conn) (err error) {
 	// Done was added by admitConnection. Declare it before the resource
 	// defers so LIFO ordering removes and closes the connection first.
 	defer s.wg.Done()
-	defer s.releaseConnection(conn)
-	defer conn.Close()
 	var sess *session
+	defer func() {
+		if sess == nil || !sess.handedOff {
+			s.releaseConnection(conn)
+			_ = conn.Close()
+		}
+	}()
 	defer func() {
 		if r := recover(); r != nil {
 			stack := debug.Stack()
@@ -671,6 +677,9 @@ func (s *Server) Close() error {
 	for _, c := range conns {
 		_ = c.Close()
 	}
+	if s.reactors != nil {
+		s.reactors.close()
+	}
 	s.unsubscribeNotifications()
 	s.wg.Wait()
 	return err
@@ -703,6 +712,22 @@ func (s *Server) releaseConnection(conn net.Conn) {
 	s.mu.Lock()
 	delete(s.conns, conn)
 	s.mu.Unlock()
+}
+
+// transferConnToReactor atomically replaces orig with rc in s.conns, records
+// sess.reactor, and takes a Server.wg reference so Server.Close() and
+// pg_terminate_backend always see rc without racing sess.conn.
+func (s *Server) transferConnToReactor(sess *session, orig, rc net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != serverRunning {
+		return false
+	}
+	sess.reactor.Store(rc.(*reactorConn))
+	delete(s.conns, orig)
+	s.conns[rc] = struct{}{}
+	s.wg.Add(1)
+	return true
 }
 
 func (s *Server) lifecycleState() serverLifecycleState {
@@ -850,7 +875,9 @@ func (s *Server) terminateBackendByPID(callerUser string, pid int32) bool {
 		return false
 	}
 	target.shutdownCancel()
-	if target.conn != nil {
+	if rc := target.reactor.Load(); rc != nil {
+		rc.Shutdown()
+	} else if target.conn != nil {
 		_ = target.conn.Close()
 	}
 	return true
