@@ -570,7 +570,17 @@ func (a *fileAccess) Get(ctx context.Context, keys [][]byte, dst *tableaccess.Ro
 		case columnar:
 			a.raw, found[i], err = getColumnarRowJSONFromTable(a.raw[:0], t.collection, key)
 		default:
-			a.raw, found[i], err = t.collection.AppendRaw(a.raw[:0], key)
+			var raw []byte
+			raw, found[i], err = t.collection.AppendRaw(a.raw[:0], key)
+			if err == nil && found[i] && durable.IsTypedTuple(raw) {
+				if vrt := t.collection.TypedTupleSchema(); vrt != nil {
+					a.raw, err = durable.AppendVRT1AsCanonicalJSON(nil, vrt, raw)
+				} else {
+					a.raw = raw
+				}
+			} else {
+				a.raw = raw
+			}
 		}
 		if err != nil {
 			return err

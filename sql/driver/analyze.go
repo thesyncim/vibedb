@@ -641,7 +641,17 @@ func computeTableStatsFull(
 		if meta != nil && meta.Columnar {
 			err = scanColumnarSnapshotDocs(snapshot, observeDoc)
 		} else {
+			vrtSchema := snapshot.TypedTupleSchema()
+			var jsonBuf []byte
 			err = snapshot.RangeRaw(func(_, doc []byte) error {
+				if vrtSchema != nil && durable.IsTypedTuple(doc) {
+					var derr error
+					jsonBuf, derr = durable.AppendVRT1AsCanonicalJSON(jsonBuf[:0], vrtSchema, doc)
+					if derr != nil {
+						return derr
+					}
+					return observeDoc(jsonBuf)
+				}
 				return observeDoc(doc)
 			})
 		}

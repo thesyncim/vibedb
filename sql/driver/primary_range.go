@@ -468,8 +468,20 @@ func (c *conn) rangeMutationRows(
 		if eligible {
 			// A subquery in the filter may bind its own key lookup in the
 			// connection's arena while this scan is running.
+			vrt := snapshot.TypedTupleSchema()
+			var vrtBuf []byte
 			return snapshot.RangeBoundsRaw(
-				bytes.Clone(bounds.lower), bytes.Clone(bounds.upper), bounds.lowerExclusive, fn)
+				bytes.Clone(bounds.lower), bytes.Clone(bounds.upper), bounds.lowerExclusive, func(key, document []byte) error {
+					if vrt != nil && durable.IsTypedTuple(document) {
+						var derr error
+						vrtBuf, derr = durable.AppendVRT1AsCanonicalJSON(vrtBuf[:0], vrt, document)
+						if derr != nil {
+							return derr
+						}
+						document = vrtBuf
+					}
+					return fn(key, document)
+				})
 		}
 	}
 	return rangeTableSnapshotRaw(t, snapshot, maxKeyBytes, fn)

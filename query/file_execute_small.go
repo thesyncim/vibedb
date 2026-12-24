@@ -28,21 +28,23 @@ var errFileSmallDeclined = errors.New("query: small candidate batch exceeded byt
 // Large candidate documents decline before evaluation and use the spill path.
 type fileSmallScan struct {
 	// span filters keys by ownership while a range scan runs.
-	span    *FileRangeSource
-	work    Workspace
-	docs    store.Segment
-	slots   [1]fileSlot
-	arena   fileArena
-	row     func([]byte, []byte) error
-	p       *plan
-	e       *Exec
-	stats   ExecStats
-	opts    normalizedFileOptions
-	batch   fileBatch
-	cells   []Cell
-	ordered bool
-	covered bool
-	payload int64
+	span      *FileRangeSource
+	work      Workspace
+	docs      store.Segment
+	slots     [1]fileSlot
+	arena     fileArena
+	row       func([]byte, []byte) error
+	p         *plan
+	e         *Exec
+	stats     ExecStats
+	opts      normalizedFileOptions
+	batch     fileBatch
+	cells     []Cell
+	ordered   bool
+	covered   bool
+	payload   int64
+	vrtSchema *durable.TypedTupleSchema
+	vrtBuf    []byte
 
 	// projection is the storage-native scalar projection lane used only for a
 	// certified primary range. Its scratch is retained on the Exec so a warm
@@ -427,7 +429,8 @@ func (p *plan) runFileSmall(e *Exec, snapshot *durable.Snapshot, span *FileRange
 		return true, err
 	}
 	s.span = span
-	defer func() { s.span = nil }()
+	s.vrtSchema = snapshot.TypedTupleSchema()
+	defer func() { s.span = nil; s.vrtSchema = nil }()
 	if ordered && masks == nil && (span == nil || span.keep.filter == nil) {
 		// The projected reader sees no keys, so a filtered span skips it.
 		if handled, runErr := s.tryFileProjected(snapshot, span, opts, &s.stats); handled {
@@ -558,6 +561,14 @@ func (s *fileSmallScan) appendRow(key, value []byte) error {
 	}
 	if !s.span.kept(key) {
 		return nil
+	}
+	if s.vrtSchema != nil && durable.IsTypedTuple(value) {
+		var derr error
+		s.vrtBuf, derr = durable.AppendVRT1AsCanonicalJSON(s.vrtBuf[:0], s.vrtSchema, value)
+		if derr != nil {
+			return derr
+		}
+		value = s.vrtBuf
 	}
 	// A secondary candidate batch must fit as a whole because its storage order
 	// need not agree with ORDER BY. Preserve the general executor for large rows.
@@ -1076,8 +1087,10 @@ func (p *plan) runFileSmallAgg(
 	resetAggs(slot.accs)
 	s.arena.rewind()
 	s.span = span
+	s.vrtSchema = snapshot.TypedTupleSchema()
 	defer func() {
 		s.span = nil
+		s.vrtSchema = nil
 		slot.byKey.reset()
 		clear(slot.groups)
 		slot.groups = slot.groups[:0]
@@ -1233,6 +1246,9 @@ func (p *plan) tryRunFileMasksProjected(
 	opts normalizedFileOptions,
 	stats *ExecStats,
 ) (bool, error) {
+	if snapshot.TypedTupleSchema() != nil {
+		return false, nil
+	}
 	if len(p.valuePaths)+len(p.numPaths) == 0 || (p.hasLimit && p.limit == 0) {
 		return false, nil
 	}
@@ -1349,8 +1365,10 @@ func (p *plan) tryRunFileMasksProjected(
 	resetAggs(slot.accs)
 	s.arena.rewind()
 	s.span = span
+	s.vrtSchema = snapshot.TypedTupleSchema()
 	defer func() {
 		s.span = nil
+		s.vrtSchema = nil
 		slot.byKey.reset()
 		clear(slot.groups)
 		slot.groups = slot.groups[:0]

@@ -890,12 +890,22 @@ func (p *plan) runFileTinJoinedFull(
 		}
 
 		var scanErr error
+		outerVRT := snapshot.TypedTupleSchema()
+		var vrtJSONBuf []byte
 		in.outerOverflow, scanErr = snapshot.RangeRawBuffer(in.outerOverflow[:0], func(_, value []byte) error {
 			if stopLimit {
 				return errFileExecutionStopped
 			}
 			if err := w.checkCanceled(); err != nil {
 				return err
+			}
+			if outerVRT != nil && durable.IsTypedTuple(value) {
+				var derr error
+				vrtJSONBuf, derr = durable.AppendVRT1AsCanonicalJSON(vrtJSONBuf[:0], outerVRT, value)
+				if derr != nil {
+					return derr
+				}
+				value = vrtJSONBuf
 			}
 			in.outerData = append(in.outerData, value...)
 			in.outerEnds = append(in.outerEnds, len(in.outerData))

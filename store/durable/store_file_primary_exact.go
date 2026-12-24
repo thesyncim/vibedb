@@ -2878,3 +2878,11 @@ func primaryExactExtent(
 	return extent, uint64(extent) >= uint64(need) &&
 		extent <= maxPageSize && bits.OnesCount32(extent) == 1
 }
+
+// TypedTupleSchema returns the compiled VRT1 schema attached to s's table, or nil.
+func (s *Snapshot) TypedTupleSchema() *TypedTupleSchema {
+	if s == nil || s.collection == nil {
+		return nil
+	}
+	return s.collection.TypedTupleSchema()
+}

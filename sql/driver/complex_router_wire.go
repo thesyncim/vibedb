@@ -2724,6 +2724,14 @@ func execSemiJoinFTSFromBP128Keys(
 		if !found {
 			continue
 		}
+		if vrtSchema := pSnap.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(docBuf) {
+			var dec []byte
+			dec, err = durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, docBuf)
+			if err != nil {
+				return nil, false
+			}
+			docBuf = append(docBuf[:0], dec...)
+		}
 		cands++
 		if !evalSemiJoinParentDoc(docBuf, sj, &h, &sc, true, keySet) {
 			return nil, false

@@ -1193,9 +1193,19 @@ func (b *markBinding) collectFile(inner *durable.Snapshot, work *heapWorkBudget)
 	b.file.data = b.file.data[:0]
 	b.file.ends = b.file.ends[:0]
 	var batchBudget fileJoinBatchBudget
+	vrtSchema := inner.TypedTupleSchema()
+	var vrtBuf []byte
 	appendRow := func(_ []byte, value []byte) error {
 		if err := scan.checkCanceled(); err != nil {
 			return err
+		}
+		if vrtSchema != nil && durable.IsTypedTuple(value) {
+			var derr error
+			vrtBuf, derr = durable.AppendVRT1AsCanonicalJSON(vrtBuf[:0], vrtSchema, value)
+			if derr != nil {
+				return derr
+			}
+			value = vrtBuf
 		}
 		if err := batchBudget.admitRow(work, b.plan.inner, nil, value, false); err != nil {
 			return err

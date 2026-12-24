@@ -97,6 +97,14 @@ func (c *conn) materializeDurableJoinSourceFiltered(
 					if !found {
 						continue
 					}
+					if vrtSchema := snapshot.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(pointBuf) {
+						var dec []byte
+						dec, err = durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, pointBuf)
+						if err != nil {
+							return err
+						}
+						pointBuf = append(pointBuf[:0], dec...)
+					}
 					if err := visit(dependency.name, keyBytes, pointBuf); err != nil {
 						return err
 					}
@@ -105,9 +113,19 @@ func (c *conn) materializeDurableJoinSourceFiltered(
 			}
 			if bounds != nil {
 				var err error
+				vrt := snapshot.TypedTupleSchema()
+				var vrtBuf []byte
 				pointBuf, err = snapshot.RangeBoundsRawBuffer(bounds.lower, bounds.upper, pointBuf[:0], bounds.lowerExclusive, func(key, value []byte) error {
 					if err := ctx.Err(); err != nil {
 						return err
+					}
+					if vrt != nil && durable.IsTypedTuple(value) {
+						var derr error
+						vrtBuf, derr = durable.AppendVRT1AsCanonicalJSON(vrtBuf[:0], vrt, value)
+						if derr != nil {
+							return derr
+						}
+						value = vrtBuf
 					}
 					return visit(dependency.name, key, value)
 				})
@@ -139,9 +157,19 @@ func (c *conn) materializeDurableJoinSourceFiltered(
 			if !errors.Is(colErr, durable.ErrColumnarLeafMismatch) {
 				return colErr
 			}
+			vrt := snapshot.TypedTupleSchema()
+			var vrtBuf []byte
 			if err := snapshot.RangeRaw(func(key, document []byte) error {
 				if err := ctx.Err(); err != nil {
 					return err
+				}
+				if vrt != nil && durable.IsTypedTuple(document) {
+					var derr error
+					vrtBuf, derr = durable.AppendVRT1AsCanonicalJSON(vrtBuf[:0], vrt, document)
+					if derr != nil {
+						return derr
+					}
+					document = vrtBuf
 				}
 				return visit(dependency.name, key, document)
 			}); err != nil {
@@ -371,19 +399,31 @@ func (transaction *tx) rangeVisible(ctx context.Context, state *txTable, visit f
 			}); err != nil {
 				return err
 			}
-		} else if err := state.snapshot.RangeRaw(func(key, document []byte) error {
-			if err := ctx.Err(); err != nil {
+		} else {
+			vrt := state.snapshot.TypedTupleSchema()
+			var vrtBuf []byte
+			if err := state.snapshot.RangeRaw(func(key, document []byte) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if shadowed := state.writes.has(string(key)); shadowed {
+					return nil
+				}
+				if !state.Keep(key) {
+					return nil
+				}
+				if vrt != nil && durable.IsTypedTuple(document) {
+					var derr error
+					vrtBuf, derr = durable.AppendVRT1AsCanonicalJSON(vrtBuf[:0], vrt, document)
+					if derr != nil {
+						return derr
+					}
+					document = vrtBuf
+				}
+				return visit(key, document)
+			}); err != nil {
 				return err
 			}
-			if shadowed := state.writes.has(string(key)); shadowed {
-				return nil
-			}
-			if !state.Keep(key) {
-				return nil
-			}
-			return visit(key, document)
-		}); err != nil {
-			return err
 		}
 	}
 	for wi := range state.writes.count() {
@@ -1113,6 +1153,7 @@ type driverDurableJoinProber struct {
 	curRecv          query.IndexMaskBatchReceiver
 	visitProjBatchFn func(sc *storeio.MaskProjectScratch) error
 	visitProjRawFn   func(key, value []byte) error
+	vrtBuf           []byte
 }
 
 func (p *driverDurableJoinProber) visitProjBatch(sc *storeio.MaskProjectScratch) error {
@@ -1120,6 +1161,16 @@ func (p *driverDurableJoinProber) visitProjBatch(sc *storeio.MaskProjectScratch)
 }
 
 func (p *driverDurableJoinProber) visitProjRaw(_, value []byte) error {
+	if p.snapshot != nil && durable.IsTypedTuple(value) {
+		if vrt := p.snapshot.TypedTupleSchema(); vrt != nil {
+			var err error
+			p.vrtBuf, err = durable.AppendVRT1AsCanonicalJSON(p.vrtBuf[:0], vrt, value)
+			if err != nil {
+				return err
+			}
+			value = p.vrtBuf
+		}
+	}
 	return p.curRecv.OnIndexProjectedRaw(value)
 }
 
@@ -1149,6 +1200,16 @@ func (p *driverDurableJoinProber) release() {
 }
 
 func (p *driverDurableJoinProber) visitDoc(_, value []byte) error {
+	if p.snapshot != nil && durable.IsTypedTuple(value) {
+		if vrt := p.snapshot.TypedTupleSchema(); vrt != nil {
+			var err error
+			p.vrtBuf, err = durable.AppendVRT1AsCanonicalJSON(p.vrtBuf[:0], vrt, value)
+			if err != nil {
+				return err
+			}
+			value = p.vrtBuf
+		}
+	}
 	p.curDst.AppendDocument(value)
 	return nil
 }
@@ -1159,6 +1220,16 @@ func (p *driverDurableJoinProber) visitTxDoc(key, value []byte) error {
 	}
 	if !p.txState.Keep(key) {
 		return nil
+	}
+	if p.txState.snapshot != nil && durable.IsTypedTuple(value) {
+		if vrt := p.txState.snapshot.TypedTupleSchema(); vrt != nil {
+			var err error
+			p.vrtBuf, err = durable.AppendVRT1AsCanonicalJSON(p.vrtBuf[:0], vrt, value)
+			if err != nil {
+				return err
+			}
+			value = p.vrtBuf
+		}
 	}
 	p.curDst.AppendDocument(value)
 	return nil
@@ -1240,6 +1311,16 @@ func (p *driverDurableJoinProber) ProbePrimaryBatchInto(
 		dst.Data = data[:start]
 		return false, err
 	}
+	if p.snapshot != nil && durable.IsTypedTuple(data[start:]) {
+		if vrt := p.snapshot.TypedTupleSchema(); vrt != nil {
+			dec, derr := durable.AppendVRT1AsCanonicalJSON(nil, vrt, data[start:])
+			if derr != nil {
+				dst.Data = data[:start]
+				return false, derr
+			}
+			data = append(data[:start], dec...)
+		}
+	}
 	dst.Data = data
 	dst.Ends = append(dst.Ends, len(dst.Data))
 	return true, nil
@@ -1251,6 +1332,7 @@ func (p *driverDurableJoinProber) ProbePrimaryProjectedBatch(
 	dst []query.JoinProjectedValue,
 ) (found, projected bool, err error) {
 	if !p.batchActive || p.txState != nil || p.columnar || p.primaryCount == 0 ||
+		(p.snapshot != nil && p.snapshot.TypedTupleSchema() != nil) ||
 		len(keys) != int(p.primaryCount) || len(projKeys) == 0 ||
 		len(projKeys) > query.MaxProjectedJoinFields || len(dst) < len(projKeys) {
 		return false, false, nil
@@ -1361,6 +1443,14 @@ func (p *driverDurableJoinProber) ProbePrimaryInto(
 			dst.Data = data[:start]
 			return false, err
 		}
+		if vrtSchema := p.txState.snapshot.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(data[start:]) {
+			dec, derr := durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, data[start:])
+			if derr != nil {
+				dst.Data = data[:start]
+				return false, derr
+			}
+			data = append(data[:start], dec...)
+		}
 		dst.Data = data
 		dst.Ends = append(dst.Ends, len(dst.Data))
 		return true, nil
@@ -1373,6 +1463,14 @@ func (p *driverDurableJoinProber) ProbePrimaryInto(
 	if err != nil || !found {
 		dst.Data = data[:start]
 		return false, err
+	}
+	if vrtSchema := p.snapshot.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(data[start:]) {
+		dec, derr := durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, data[start:])
+		if derr != nil {
+			dst.Data = data[:start]
+			return false, derr
+		}
+		data = append(data[:start], dec...)
 	}
 	dst.Data = data
 	dst.Ends = append(dst.Ends, len(dst.Data))
@@ -1505,7 +1603,7 @@ func (p *driverDurableJoinProber) ProbeIndexProjectedInto(
 	sc *storeio.MaskProjectScratch,
 	recv query.IndexMaskBatchReceiver,
 ) error {
-	if p.columnar || p.txState != nil || p.snapshot == nil || len(projKeys) == 0 || sc == nil || recv == nil {
+	if p.columnar || p.txState != nil || p.snapshot == nil || p.snapshot.TypedTupleSchema() != nil || len(projKeys) == 0 || sc == nil || recv == nil {
 		// Fall back cleanly to raw document delivery (preserving tx MVCC overlays).
 		var rawBuf query.JoinProbeResult
 		if err := p.ProbeIndexInto(indexName, keys, &rawBuf); err != nil {

@@ -933,6 +933,9 @@ func (s *fileSmallScan) tryFileProjected(
 	opts normalizedFileOptions,
 	stats *ExecStats,
 ) (handled bool, err error) {
+	if snapshot.TypedTupleSchema() != nil {
+		return false, nil
+	}
 	work := s.work.activeHeapWorkBudget()
 	mark := work.checkpoint()
 	initialStats := *stats

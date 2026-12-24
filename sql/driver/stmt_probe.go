@@ -227,9 +227,19 @@ func (p *uniqueProbe) findStored(base *uniqueBase, index compiledUniqueIndex, i 
 	if !any {
 		return nil
 	}
+	vrt := base.snapshot.TypedTupleSchema()
+	var vrtBuf []byte
 	err = base.snapshot.RangeMasksRaw(p.masks, func(key, doc []byte) error {
 		if base.written(key) {
 			return nil
+		}
+		if vrt != nil && durable.IsTypedTuple(doc) {
+			var derr error
+			vrtBuf, derr = durable.AppendVRT1AsCanonicalJSON(vrtBuf[:0], vrt, doc)
+			if derr != nil {
+				return derr
+			}
+			doc = vrtBuf
 		}
 		p.hold(i, key, doc, keep)
 		return errStopUniqueProbe

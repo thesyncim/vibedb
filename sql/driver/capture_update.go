@@ -250,6 +250,10 @@ func (s *stmt) captureMutationInto(
 			if !found {
 				return ErrTransactionConflict
 			}
+			scratch, err = decodeVRT1IfNeeded(nil, snapshot.TypedTupleSchema(), scratch)
+			if err != nil {
+				return err
+			}
 			replacement, err := ApplyColumnAssignments(
 				scratch, assignments, args, limits.MaxDocumentBytes,
 			)
@@ -308,6 +312,10 @@ func (s *stmt) captureMutationInto(
 			// disappearing selected key as a conflict instead of returning a
 			// capture that could not describe the eventual mutation.
 			return ErrTransactionConflict
+		}
+		scratch, err = decodeVRT1IfNeeded(nil, snapshot.TypedTupleSchema(), scratch)
+		if err != nil {
+			return err
 		}
 		if err := visit(byteview.Bytes(key), scratch); err != nil {
 			return err
@@ -493,6 +501,10 @@ func (s *stmt) captureMutationImagesInto(
 				if !found {
 					return ErrTransactionConflict
 				}
+				scratch, err = decodeVRT1IfNeeded(nil, snapshot.TypedTupleSchema(), scratch)
+				if err != nil {
+					return err
+				}
 				postimages = append(postimages, seedDocument{
 					key: key, document: document,
 				})
@@ -513,6 +525,10 @@ func (s *stmt) captureMutationImagesInto(
 				}
 				if !found {
 					return ErrTransactionConflict
+				}
+				scratch, err = decodeVRT1IfNeeded(nil, snapshot.TypedTupleSchema(), scratch)
+				if err != nil {
+					return err
 				}
 				replacement, materializeErr := materializeColumnAssignmentsWithMeta(
 					s.mutation, &s.conn.exec, scratch, assignments, args,
@@ -596,6 +612,10 @@ func (s *stmt) captureMutationImagesInto(
 			if !found {
 				return ErrTransactionConflict
 			}
+			scratch, err = decodeVRT1IfNeeded(nil, snapshot.TypedTupleSchema(), scratch)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -615,6 +635,10 @@ func (s *stmt) captureMutationImagesInto(
 		}
 		if !found {
 			return ErrTransactionConflict
+		}
+		scratch, err = decodeVRT1IfNeeded(nil, snapshot.TypedTupleSchema(), scratch)
+		if err != nil {
+			return err
 		}
 		var after []byte
 		if len(postimages) != 0 {

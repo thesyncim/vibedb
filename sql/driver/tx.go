@@ -1535,7 +1535,18 @@ func (s *txTable) appendRaw(dst []byte, key string) ([]byte, bool, error) {
 		return dst, false, nil
 	}
 	if s.livePointCut {
-		return s.incarnation.collection.AppendRaw(dst, byteview.Bytes(key))
+		raw, found, err := s.incarnation.collection.AppendRaw(dst, byteview.Bytes(key))
+		if err != nil || !found || !durable.IsTypedTuple(raw) {
+			return raw, found, err
+		}
+		if vrt := s.incarnation.collection.TypedTupleSchema(); vrt != nil {
+			dec, derr := durable.AppendVRT1AsCanonicalJSON(nil, vrt, raw)
+			if derr != nil {
+				return dst, false, derr
+			}
+			return append(dst[:len(dst)], dec...), true, nil
+		}
+		return raw, true, nil
 	}
 	if s.snapshot == nil {
 		return dst, false, nil
@@ -1543,7 +1554,18 @@ func (s *txTable) appendRaw(dst []byte, key string) ([]byte, bool, error) {
 	if s.incarnation.isColumnar() {
 		return getColumnarRowJSONFromSnapshot(dst, s.snapshot, byteview.Bytes(key))
 	}
-	return s.snapshot.AppendRaw(dst, byteview.Bytes(key))
+	raw, found, err := s.snapshot.AppendRaw(dst, byteview.Bytes(key))
+	if err != nil || !found || !durable.IsTypedTuple(raw) {
+		return raw, found, err
+	}
+	if vrt := s.snapshot.TypedTupleSchema(); vrt != nil {
+		dec, derr := durable.AppendVRT1AsCanonicalJSON(nil, vrt, raw)
+		if derr != nil {
+			return dst, false, derr
+		}
+		return append(dst[:len(dst)], dec...), true, nil
+	}
+	return raw, true, nil
 }
 
 func (s *txTable) contains(key string) (bool, error) {
@@ -2991,6 +3013,8 @@ func (s *txTable) Keep(key []byte) bool {
 func materializeFilteredOverlayInto(seg *store.Segment, state *txTable) error {
 	seg.Reset()
 	if state.snapshot != nil && state.snapshot.Len() > 0 {
+		vrt := state.snapshot.TypedTupleSchema()
+		var vrtBuf []byte
 		err := state.snapshot.RangeRaw(func(key, doc []byte) error {
 			if !state.Keep(key) {
 				return nil
@@ -3002,6 +3026,14 @@ func materializeFilteredOverlayInto(seg *store.Segment, state *txTable) error {
 				}
 				_, err := seg.Append(val)
 				return err
+			}
+			if vrt != nil && durable.IsTypedTuple(doc) {
+				var derr error
+				vrtBuf, derr = durable.AppendVRT1AsCanonicalJSON(vrtBuf[:0], vrt, doc)
+				if derr != nil {
+					return derr
+				}
+				doc = vrtBuf
 			}
 			_, err := seg.Append(doc)
 			return err
