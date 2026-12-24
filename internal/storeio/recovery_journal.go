@@ -2479,6 +2479,9 @@ func (rj *RecoveryJournal) GrowCapacity(
 		return err
 	}
 	total := int64(recoveryJournalRegionStart) + int64(minimum)
+	if minimum > 64<<10 {
+		_ = PreallocateFile(rj.file, total)
+	}
 	if err := recoveryJournalPreallocate(rj.file, total); err != nil {
 		return err
 	}
