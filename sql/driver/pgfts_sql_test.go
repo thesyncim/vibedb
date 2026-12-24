@@ -696,15 +696,16 @@ func TestPGFTSSkipsUnchangedColumnOnUpdate(t *testing.T) {
 	}
 	entry.mu.RUnlock()
 
-	// Updating the source column of the generated tsvector MUST update pgfts.
+	// Updating the source column of the generated tsvector MUST update pgfts
+	// incrementally via BP128DeltaOverlay without marking BP128 stale.
 	if _, err := sess.Exec(ctx, `UPDATE items SET body = 'bitmap vector search' WHERE id = 1`); err != nil {
 		t.Fatalf("update body col: %v", err)
 	}
 	entry.mu.RLock()
-	if entry.dirtyOps != dirtyBefore+1 || !entry.bp128Stale {
+	if entry.dirtyOps != dirtyBefore+1 || entry.bp128Stale || entry.idx != nil {
 		entry.mu.RUnlock()
-		t.Fatalf("body UPDATE did not update pgfts: dirtyOps %d->%d stale=%v",
-			dirtyBefore, entry.dirtyOps, entry.bp128Stale)
+		t.Fatalf("body UPDATE did not update pgfts via delta: dirtyOps %d->%d stale=%v idx=%v",
+			dirtyBefore, entry.dirtyOps, entry.bp128Stale, entry.idx != nil)
 	}
 	entry.mu.RUnlock()
 	if err := p.QueryInto(ctx, nil, &c); err != nil || !c.Next() {
@@ -780,5 +781,151 @@ func TestPGFTSReleasesTINAfterBP128AndLazyReloadsOnWrite(t *testing.T) {
 	entry.mu.RUnlock()
 	if idxAfterRebuild != nil || keyMapAfterRebuild != nil {
 		t.Fatalf("expected redundant tin.Index and keyToDocID released after rebuild, got idx=%v keyMap=%v", idxAfterRebuild != nil, keyMapAfterRebuild != nil)
+	}
+}
+
+func TestPGFTSBP128DeltaNoTINRevival(t *testing.T) {
+	ctx := context.Background()
+	_, sess := openBenchSession(t, "pgfts_delta_no_tin.db")
+	for _, q := range []string{
+		`CREATE TABLE docs (id INT PRIMARY KEY, tag TEXT NOT NULL, body TEXT NOT NULL, tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', body)) STORED)`,
+		`CREATE INDEX docs_tsv_gin ON docs USING gin (tsv)`,
+	} {
+		if _, err := sess.Exec(ctx, q); err != nil {
+			t.Fatalf("setup %q: %v", q, err)
+		}
+	}
+	var sb strings.Builder
+	sb.WriteString(`INSERT INTO docs (id, tag, body) VALUES `)
+	for i := 1; i <= 300; i++ {
+		if i > 1 {
+			sb.WriteByte(',')
+		}
+		body := "alpha common document"
+		if i%3 == 0 {
+			body = "beta common document"
+		}
+		fmt.Fprintf(&sb, "(%d, 'seed', '%s')", i, body)
+	}
+	if _, err := sess.Exec(ctx, sb.String()); err != nil {
+		t.Fatalf("seed batch: %v", err)
+	}
+
+	entry := sess.conn.db.pgftsIdx.lookup("docs", "/tsv")
+	if entry == nil {
+		t.Fatal("missing pgfts entry")
+	}
+	queryCount := func(term string) int64 {
+		t.Helper()
+		var c Cursor
+		p, err := sess.Prepare(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM docs WHERE tsv @@ to_tsquery('english', '%s')`, term))
+		if err != nil {
+			t.Fatalf("prepare count %q: %v", term, err)
+		}
+		defer p.Close()
+		if err := p.QueryInto(ctx, nil, &c); err != nil || !c.Next() {
+			t.Fatalf("query count %q: %v", term, err)
+		}
+		cnt, _ := c.Cell(0).Int64()
+		_ = c.Close()
+		return cnt
+	}
+	assertNoTIN := func(step string) {
+		t.Helper()
+		entry.mu.RLock()
+		defer entry.mu.RUnlock()
+		if entry.idx != nil {
+			t.Fatalf("%s: tin.Index was revived", step)
+		}
+		if entry.keyToDocID != nil {
+			t.Fatalf("%s: keyToDocID was rebuilt", step)
+		}
+		if entry.bp128Stale {
+			t.Fatalf("%s: bp128 was marked stale", step)
+		}
+	}
+
+	// Build clean dense BP128 and release duplicate tin.Index.
+	if got := queryCount("alpha"); got != 200 {
+		t.Fatalf("initial alpha count = %d, want 200", got)
+	}
+	assertNoTIN("initial BP128 build")
+
+	// Single-row INSERT routes strictly to BP128DeltaOverlay.
+	if _, err := sess.Exec(ctx, `INSERT INTO docs (id, tag, body) VALUES (301, 'new', 'zephyr alpha document')`); err != nil {
+		t.Fatalf("insert 301: %v", err)
+	}
+	assertNoTIN("after INSERT")
+	if got := queryCount("zephyr"); got != 1 {
+		t.Fatalf("zephyr count = %d, want 1", got)
+	}
+	assertNoTIN("after COUNT zephyr")
+
+	// UPDATE unrelated column leaves index untouched.
+	if _, err := sess.Exec(ctx, `UPDATE docs SET tag = 'upd-tag' WHERE id = 1`); err != nil {
+		t.Fatalf("update tag: %v", err)
+	}
+	assertNoTIN("after unrelated UPDATE")
+
+	// UPDATE indexed FTS column kills base doc and appends to delta overlay.
+	if _, err := sess.Exec(ctx, `UPDATE docs SET body = 'quasar beta document' WHERE id = 2`); err != nil {
+		t.Fatalf("update body: %v", err)
+	}
+	assertNoTIN("after indexed UPDATE")
+	if got := queryCount("quasar"); got != 1 {
+		t.Fatalf("quasar count = %d, want 1", got)
+	}
+	if got := queryCount("alpha"); got != 200 { // 200 base - 1 updated (id=2) + 1 inserted (id=301)
+		t.Fatalf("alpha count after update = %d, want 200", got)
+	}
+
+	// DELETE both a base doc (id=3) and a delta doc (id=301).
+	if _, err := sess.Exec(ctx, `DELETE FROM docs WHERE id IN (3, 301)`); err != nil {
+		t.Fatalf("delete 3, 301: %v", err)
+	}
+	assertNoTIN("after DELETE")
+	if got := queryCount("zephyr"); got != 0 {
+		t.Fatalf("zephyr count after delete = %d, want 0", got)
+	}
+	if got := queryCount("beta"); got != 100 { // 100 base - 1 deleted (id=3) + 1 updated (id=2)
+		t.Fatalf("beta count after delete = %d, want 100", got)
+	}
+
+	// SELECT rows via SearchBM25ExactWithDeltaInto path.
+	var c Cursor
+	pSel, err := sess.Prepare(ctx, `SELECT id FROM docs WHERE tsv @@ to_tsquery('english', 'quasar')`)
+	if err != nil {
+		t.Fatalf("prepare select: %v", err)
+	}
+	defer pSel.Close()
+	if err := pSel.QueryInto(ctx, nil, &c); err != nil {
+		t.Fatalf("select quasar: %v", err)
+	}
+	var ids []int64
+	for c.Next() {
+		id, _ := c.Cell(0).Int64()
+		ids = append(ids, id)
+	}
+	_ = c.Close()
+	if len(ids) != 1 || ids[0] != 2 {
+		t.Fatalf("quasar ids = %v, want [2]", ids)
+	}
+	assertNoTIN("after SELECT")
+
+	// Exceed DefaultBP128DeltaMaxDocs (1024) to exercise inline MergeBP128Delta without reviving tin.Index.
+	sb.Reset()
+	sb.WriteString(`INSERT INTO docs (id, tag, body) VALUES `)
+	for i := 400; i < 1500; i++ {
+		if i > 400 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, "(%d, 'ovf', 'overflow common')", i)
+	}
+	if _, err := sess.Exec(ctx, sb.String()); err != nil {
+		t.Fatalf("overflow insert batch: %v", err)
+	}
+	assertNoTIN("after overflow INSERTs")
+	if got := queryCount("overflow"); got != 1100 {
+		t.Fatalf("overflow count = %d, want 1100", got)
 	}
 }

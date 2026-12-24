@@ -47,30 +47,33 @@ type pgftsCatalogFile struct {
 }
 
 type pgftsIndexEntry struct {
-	mu            sync.RWMutex
-	meta          pgftsIndexMeta
-	vftsPath      string
-	vbp1Path      string
-	mapPath       string
-	colPtr        vibejson.CompiledPointer
-	idx           *tin.Index
-	bp128         *pgfts.BP128Index
-	bp128DocIDs   []uint32 // bp128DocID -> entry docID (empty when dense: docID == bpID+1)
-	bp128Dead     []uint64 // bitset indexed by bp128DocID (1 = deleted since build)
-	bp128HasDead  bool
-	bp128Stale    bool
-	bp128DirtyOps int
-	nextDocID     uint64
-	docIDToKey    []string
-	keyToDocID    map[string]uint64
-	strBuf        []byte
-	tsvScratch    pgfts.TSVector
-	tokBuf        []byte
-	posSlots      []int // reusable position -> lexeme index slot table
-	dirty         bool
-	dirtyOps      int
-	deadDocs      uint64
-	compactRuns   uint64
+	mu              sync.RWMutex
+	meta            pgftsIndexMeta
+	vftsPath        string
+	vbp1Path        string
+	mapPath         string
+	colPtr          vibejson.CompiledPointer
+	idx             *tin.Index
+	bp128           *pgfts.BP128Index
+	bp128Delta      *pgfts.BP128DeltaOverlay
+	bp128DeltaKeys  map[string]uint64 // keys appended via bp128Delta (bounded)
+	bp128DocIDs     []uint32          // bp128DocID -> entry docID (empty when dense: docID == bpID+1)
+	bp128Dead       []uint64          // bitset indexed by bp128DocID (1 = deleted since build)
+	bp128HasDead    bool
+	bp128Stale      bool
+	bp128DirtyOps   int
+	docIDBaseSorted int // docIDToKey[1 : docIDBaseSorted+1] strictly sorted (ignoring "" tombstones)
+	nextDocID       uint64
+	docIDToKey      []string
+	keyToDocID      map[string]uint64
+	strBuf          []byte
+	tsvScratch      pgfts.TSVector
+	tokBuf          []byte
+	posSlots        []int // reusable position -> lexeme index slot table
+	dirty           bool
+	dirtyOps        int
+	deadDocs        uint64
+	compactRuns     uint64
 }
 
 type pgftsRegistrySnap struct {
@@ -420,6 +423,9 @@ func (e *pgftsIndexEntry) ensureTINLoadedLocked(t *table) {
 }
 
 func (e *pgftsIndexEntry) persistLocked(tableGen uint64, syncDirFn func(string) error) error {
+	if e.idx == nil && e.bp128 != nil && !e.bp128Stale && len(e.bp128DocIDs) == 0 && e.bp128Delta != nil && !e.bp128Delta.IsEmpty() {
+		e.mergeBP128DeltaLocked()
+	}
 	if e.idx != nil {
 		raw, err := e.idx.MarshalSnapshot()
 		if err != nil {
@@ -495,6 +501,8 @@ func (d *database) pgftsRegistryLocked() (*pgftsRegistry, error) {
 						entry.bp128 = bp
 						entry.nextDocID = nextID
 						entry.docIDToKey = idToKey
+						entry.docIDBaseSorted = sortedDocIDKeyPrefix(idToKey)
+						entry.releaseRedundantTINLocked()
 						loaded = true
 					}
 				}
@@ -547,6 +555,185 @@ func isDenseDocIDMap(idToKey []string, nextID uint64) bool {
 		}
 	}
 	return true
+}
+
+// sortedDocIDKeyPrefix returns len(idToKey)-1 iff every non-empty key in
+// idToKey[1:] is strictly greater than the previous non-empty key, enabling
+// zero-alloc binary search without rebuilding keyToDocID.
+func sortedDocIDKeyPrefix(idToKey []string) int {
+	var prev string
+	hasPrev := false
+	for i := 1; i < len(idToKey); i++ {
+		k := idToKey[i]
+		if k == "" {
+			continue
+		}
+		if hasPrev && k <= prev {
+			return 0
+		}
+		prev = k
+		hasPrev = true
+	}
+	if len(idToKey) <= 1 {
+		return 0
+	}
+	return len(idToKey) - 1
+}
+
+func (e *pgftsIndexEntry) canUseBP128DeltaLocked() bool {
+	if e.idx != nil || e.bp128 == nil || e.bp128Stale || len(e.bp128DocIDs) != 0 {
+		return false
+	}
+	return e.nextDocID == uint64(e.bp128.NumDocs())+uint64(e.bp128Delta.DeltaDocs())
+}
+
+func (e *pgftsIndexEntry) ensureBP128DeltaLocked() *pgfts.BP128DeltaOverlay {
+	if e.bp128Delta == nil {
+		e.bp128Delta = pgfts.NewBP128DeltaOverlay(e.bp128.NumDocs())
+	}
+	return e.bp128Delta
+}
+
+func (e *pgftsIndexEntry) mergeBP128DeltaLocked() {
+	if e.bp128Delta == nil || e.bp128Delta.IsEmpty() {
+		return
+	}
+	hadDead := e.bp128HasDead || e.bp128Delta.HasDead()
+	merged := pgfts.MergeBP128Delta(e.bp128, e.bp128Delta)
+	e.bp128 = merged
+	e.bp128DocIDs = nil
+	clear(e.bp128Dead)
+	e.bp128Dead = e.bp128Dead[:0]
+	e.bp128HasDead = hadDead
+	e.bp128Stale = false
+	e.bp128Delta.Reset(merged.NumDocs())
+	e.bp128DirtyOps = 0
+}
+
+func (e *pgftsIndexEntry) binarySearchBaseKeyLocked(key string) uint64 {
+	lo, hi := 1, e.docIDBaseSorted+1
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		p := mid
+		for p < hi && e.docIDToKey[p] == "" {
+			p++
+		}
+		if p == hi {
+			hi = mid
+			continue
+		}
+		k := e.docIDToKey[p]
+		if k < key {
+			lo = p + 1
+		} else if k > key {
+			hi = mid
+		} else {
+			return uint64(p)
+		}
+	}
+	return 0
+}
+
+func (e *pgftsIndexEntry) lookupDocIDNoTINLocked(key string) uint64 {
+	if e.keyToDocID != nil {
+		return e.keyToDocID[key]
+	}
+	if e.bp128DeltaKeys != nil {
+		if id, ok := e.bp128DeltaKeys[key]; ok {
+			return id
+		}
+	}
+	if e.docIDBaseSorted > 0 {
+		return e.binarySearchBaseKeyLocked(key)
+	}
+	if e.docIDBaseSorted == 0 && e.bp128 != nil && e.bp128.NumDocs() == 0 && e.bp128DeltaKeys != nil {
+		// All live documents reside solely in bp128DeltaKeys; skip keyToDocID allocation.
+		return 0
+	}
+	if len(e.docIDToKey) > 1 {
+		e.ensureKeyMapLocked()
+		return e.keyToDocID[key]
+	}
+	return 0
+}
+
+func (e *pgftsIndexEntry) killBP128DeltaIDLocked(oldID uint64, key string) {
+	if oldID == 0 {
+		return
+	}
+	if int(oldID) < len(e.docIDToKey) {
+		e.docIDToKey[oldID] = ""
+	}
+	if e.bp128DeltaKeys != nil {
+		delete(e.bp128DeltaKeys, key)
+	}
+	if e.keyToDocID != nil {
+		delete(e.keyToDocID, key)
+	}
+	delta := e.ensureBP128DeltaLocked()
+	bpID := uint32(oldID - 1)
+	delta.Kill(bpID, e.bp128.DocLen(bpID))
+	e.bp128HasDead = true
+	e.deadDocs++
+}
+
+func (e *pgftsIndexEntry) upsertDeltaDocLocked(key string, doc []byte, knownNew bool) {
+	var hasStr bool
+	var err error
+	e.strBuf, hasStr, err = extractJSONStringBytes(e.colPtr, doc, e.strBuf)
+	if err != nil || !hasStr || len(e.strBuf) == 0 {
+		if !knownNew {
+			e.deleteDeltaKeyLocked(key)
+		}
+		return
+	}
+	if pErr := pgfts.ParseTSVectorInto(&e.tsvScratch, byteview.String(e.strBuf)); pErr != nil {
+		if !knownNew {
+			e.deleteDeltaKeyLocked(key)
+		}
+		return
+	}
+	if len(e.tsvScratch.Entries) == 0 {
+		if !knownNew {
+			e.deleteDeltaKeyLocked(key)
+		}
+		return
+	}
+	if !knownNew {
+		if oldID := e.lookupDocIDNoTINLocked(key); oldID > 0 {
+			e.killBP128DeltaIDLocked(oldID, key)
+		}
+	}
+	e.nextDocID++
+	docID := e.nextDocID
+	ownedKey := strings.Clone(key)
+	e.docIDToKey = append(e.docIDToKey, ownedKey)
+	if e.bp128DeltaKeys == nil {
+		e.bp128DeltaKeys = make(map[string]uint64, 16)
+	}
+	e.bp128DeltaKeys[ownedKey] = docID
+	if e.keyToDocID != nil {
+		e.keyToDocID[ownedKey] = docID
+	}
+	delta := e.ensureBP128DeltaLocked()
+	delta.AddTSVector(&e.tsvScratch)
+	e.bp128DirtyOps++
+	e.dirty = true
+	e.dirtyOps++
+	if delta.ShouldMerge(pgfts.DefaultBP128DeltaMaxDocs) {
+		e.mergeBP128DeltaLocked()
+	}
+}
+
+func (e *pgftsIndexEntry) deleteDeltaKeyLocked(key string) {
+	oldID := e.lookupDocIDNoTINLocked(key)
+	if oldID == 0 {
+		return
+	}
+	e.killBP128DeltaIDLocked(oldID, key)
+	e.bp128DirtyOps++
+	e.dirty = true
+	e.dirtyOps++
 }
 
 func (e *pgftsIndexEntry) markBP128DeadLocked(docID uint64) {
@@ -647,6 +834,9 @@ func (e *pgftsIndexEntry) rebuildBP128Locked(t *table) error {
 	e.bp128HasDead = false
 	e.bp128Stale = false
 	e.bp128DirtyOps = 0
+	e.bp128Delta = nil
+	e.bp128DeltaKeys = nil
+	e.docIDBaseSorted = sortedDocIDKeyPrefix(e.docIDToKey)
 	return nil
 }
 
@@ -675,6 +865,9 @@ func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error
 	e.bp128HasDead = false
 	e.bp128Stale = false
 	e.bp128DirtyOps = 0
+	e.bp128Delta = nil
+	e.bp128DeltaKeys = nil
+	e.docIDBaseSorted = 0
 	builder := pgfts.NewBP128Builder(pgfts.ConfigSimple)
 	if t == nil || t.collection == nil {
 		e.bp128 = builder.Build()
@@ -690,6 +883,9 @@ func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error
 		return err
 	}
 	defer snap.Close()
+	var prevKey string
+	hasPrev := false
+	sorted := true
 	err = rangeTableSnapshotRaw(t, snap, limits.MaxKeyBytes, func(key, doc []byte) error {
 		var hasStr bool
 		var exErr error
@@ -703,13 +899,22 @@ func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error
 		if len(e.tsvScratch.Entries) == 0 {
 			return nil
 		}
+		ownedKey := string(key)
+		if hasPrev && ownedKey <= prevKey {
+			sorted = false
+		}
+		prevKey = ownedKey
+		hasPrev = true
 		e.nextDocID++
-		e.docIDToKey = append(e.docIDToKey, string(key))
+		e.docIDToKey = append(e.docIDToKey, ownedKey)
 		builder.AddTSVector(&e.tsvScratch)
 		return nil
 	})
 	if err != nil {
 		return err
+	}
+	if sorted && e.nextDocID > 0 {
+		e.docIDBaseSorted = int(e.nextDocID)
 	}
 	e.bp128 = builder.Build()
 	e.releaseRedundantTINLocked()
@@ -883,6 +1088,13 @@ func (d *database) pgftsOnPutSeedsLocked(tableName string, t *table, seeds []see
 	}
 	for _, e := range d.pgftsIdx.tableEntries(tableName) {
 		e.mu.Lock()
+		if e.canUseBP128DeltaLocked() {
+			for i := range seeds {
+				e.upsertDeltaDocLocked(seeds[i].key, seeds[i].document, false)
+			}
+			e.mu.Unlock()
+			continue
+		}
 		e.ensureTINLoadedLocked(t)
 		for i := range seeds {
 			e.upsertDocLocked(seeds[i].key, seeds[i].document)
@@ -900,6 +1112,13 @@ func (d *database) pgftsOnDeleteKeysLocked(tableName string, t *table, keys []st
 	}
 	for _, e := range d.pgftsIdx.tableEntries(tableName) {
 		e.mu.Lock()
+		if e.canUseBP128DeltaLocked() {
+			for _, k := range keys {
+				e.deleteDeltaKeyLocked(k)
+			}
+			e.mu.Unlock()
+			continue
+		}
 		e.ensureTINLoadedLocked(t)
 		for _, k := range keys {
 			e.deleteKeyLocked(k)
@@ -922,6 +1141,21 @@ func (d *database) pgftsOnTxTableCommitLocked(tableName string, t *table, state 
 			continue
 		}
 		e.mu.Lock()
+		if e.canUseBP128DeltaLocked() {
+			for wi := range state.writes.count() {
+				k, mut := state.writes.at(wi)
+				if !mut.existed && mut.remove {
+					continue
+				}
+				if mut.remove || len(mut.document()) == 0 {
+					e.deleteDeltaKeyLocked(k)
+				} else {
+					e.upsertDeltaDocLocked(k, mut.document(), !mut.existed)
+				}
+			}
+			e.mu.Unlock()
+			continue
+		}
 		e.ensureTINLoadedLocked(t)
 		for wi := range state.writes.count() {
 			k, mut := state.writes.at(wi)
@@ -944,6 +1178,21 @@ func (d *database) pgftsOnFKEditsLocked(tableName string, t *table, keys []strin
 	}
 	for _, e := range d.pgftsIdx.tableEntries(tableName) {
 		e.mu.Lock()
+		if e.canUseBP128DeltaLocked() {
+			for _, k := range keys {
+				ed := edits[k]
+				if ed == nil || (!ed.existed && ed.remove) {
+					continue
+				}
+				if ed.remove || len(ed.newDoc) == 0 {
+					e.deleteDeltaKeyLocked(k)
+				} else {
+					e.upsertDeltaDocLocked(k, ed.newDoc, !ed.existed)
+				}
+			}
+			e.mu.Unlock()
+			continue
+		}
 		e.ensureTINLoadedLocked(t)
 		for _, k := range keys {
 			ed := edits[k]
@@ -982,6 +1231,9 @@ func (d *database) pgftsOnTruncateTableLocked(tableName string, t *table) {
 		e.bp128HasDead = false
 		e.bp128Stale = false
 		e.bp128DirtyOps = 0
+		e.bp128Delta = nil
+		e.bp128DeltaKeys = nil
+		e.docIDBaseSorted = 0
 		_ = e.persistLocked(tableGen, d.directorySync)
 		e.mu.Unlock()
 	}
@@ -1341,6 +1593,7 @@ func (s *stmt) tryExecPGFTSCount(ctx context.Context, args []any) (sqldriver.Row
 	entry.ensureBP128(t)
 	entry.mu.RLock()
 	bp := entry.bp128
+	delta := entry.bp128Delta
 	if bp == nil || entry.bp128Stale {
 		entry.mu.RUnlock()
 		if w != nil {
@@ -1349,7 +1602,7 @@ func (s *stmt) tryExecPGFTSCount(ctx context.Context, args []any) (sqldriver.Row
 		c.db.mu.RUnlock()
 		return nil, false, nil
 	}
-	if bp.NumDocs() == 0 {
+	if bp.NumDocs() == 0 && delta.LiveDeltaDocs() == 0 {
 		entry.mu.RUnlock()
 		if w != nil {
 			pgftsBP128Pool.Put(w)
@@ -1364,7 +1617,9 @@ func (s *stmt) tryExecPGFTSCount(ctx context.Context, args []any) (sqldriver.Row
 	var count int64
 	var handled bool
 	var bpErr error
-	if !entry.bp128HasDead {
+	if delta != nil && !delta.IsEmpty() {
+		count, handled, bpErr = pgfts.CountExactWithDeltaInto(bp, delta, q, &w.bpScratch)
+	} else if !entry.bp128HasDead {
 		count, handled, bpErr = bp.CountExactInto(q, &w.bpScratch, nil)
 	} else {
 		count, handled, bpErr = bp.CountExactInto(q, &w.bpScratch, entry.bp128IsDeadLocked)
@@ -1525,18 +1780,27 @@ func (c *conn) pgftsQuerySource(
 	bpUsed := false
 	if exactBP && entry.bp128 != nil && !entry.bp128Stale {
 		bp := entry.bp128
-		if bp.NumDocs() == 0 {
+		delta := entry.bp128Delta
+		hasDelta := delta != nil && !delta.IsEmpty()
+		if bp.NumDocs() == 0 && delta.LiveDeltaDocs() == 0 {
 			entry.mu.RUnlock()
 			return query.FromSnapshot(store.Snapshot{}), true, nil
 		}
 		w := pgftsBP128Pool.Get().(*pgftsBP128Worker)
-		hits, handled, bpErr := bp.SearchBM25ExactInto(q, bp.NumDocs(), w.hits[:0], &w.bpScratch)
+		var hits []pgfts.BM25Hit
+		var handled bool
+		var bpErr error
+		if hasDelta {
+			hits, handled, bpErr = pgfts.SearchBM25ExactWithDeltaInto(bp, delta, q, bp.NumDocs()+delta.DeltaDocs(), w.hits[:0], &w.bpScratch)
+		} else {
+			hits, handled, bpErr = bp.SearchBM25ExactInto(q, bp.NumDocs(), w.hits[:0], &w.bpScratch)
+		}
 		w.hits = hits
 		if bpErr == nil && handled {
 			bpUsed = true
 			for i := range hits {
 				bpID := hits[i].DocID
-				if entry.bp128IsDeadLocked(bpID) {
+				if !hasDelta && entry.bp128IsDeadLocked(bpID) {
 					continue
 				}
 				var docID uint64

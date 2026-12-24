@@ -135,13 +135,15 @@ type BP128ShardStats struct {
 // BP128Scratch holds reusable query state so SearchBM25Into,
 // SearchBM25ExactInto, and SearchBM25GlobalInto execute with 0 B/op, 0 allocs/op warm.
 type BP128Scratch struct {
-	docBuf   [bp128BlockDocs]uint32
-	tfBuf    [bp128BlockDocs]uint32
-	cursors  []bp128Cursor
-	terms    []int
-	nodeTerm []int // maps TSQuery node index -> cursor index (-1 if none)
-	topIDs   []uint32
-	topSc    []float32
+	docBuf        [bp128BlockDocs]uint32
+	tfBuf         [bp128BlockDocs]uint32
+	cursors       []bp128Cursor
+	terms         []int
+	nodeTerm      []int // maps TSQuery node index -> cursor index (-1 if none)
+	deltaCursors  []bp128DeltaCursor
+	deltaNodeTerm []int
+	topIDs        []uint32
+	topSc         []float32
 }
 
 type bp128Cursor struct {
@@ -689,6 +691,10 @@ func (idx *BP128Index) SearchBM25Into(q *TSQuery, k int, dst []BM25Hit, sc *BP12
 // handled=false for unsupported query shapes. Warm calls with isDead == nil
 // execute with 0 B/op, 0 allocs/op.
 func (idx *BP128Index) CountExactInto(q *TSQuery, sc *BP128Scratch, isDead func(uint32) bool) (int64, bool, error) {
+	return idx.countExactInternal(q, sc, isDead, nil)
+}
+
+func (idx *BP128Index) countExactInternal(q *TSQuery, sc *BP128Scratch, isDead func(uint32) bool, deadBits []uint64) (int64, bool, error) {
 	if idx == nil {
 		return 0, false, nil
 	}
@@ -755,7 +761,7 @@ func (idx *BP128Index) CountExactInto(q *TSQuery, sc *BP128Scratch, isDead func(
 		var count int64
 		if u == 1 {
 			c0 := &cursors[0]
-			if isDead == nil {
+			if isDead == nil && len(deadBits) == 0 {
 				for !c0.exhausted {
 					count += int64(c0.docCount - c0.docIdx)
 					next := c0.blockIdx + 1
@@ -768,7 +774,8 @@ func (idx *BP128Index) CountExactInto(q *TSQuery, sc *BP128Scratch, isDead func(
 			}
 			for !c0.exhausted {
 				for i := c0.docIdx; i < c0.docCount; i++ {
-					if !isDead(c0.docs[i]) {
+					id := c0.docs[i]
+					if !bp128DocIsDead(id, isDead, deadBits) {
 						count++
 					}
 				}
@@ -802,7 +809,7 @@ func (idx *BP128Index) CountExactInto(q *TSQuery, sc *BP128Scratch, isDead func(
 				idx.advanceCursorDocs(c0, target)
 				continue
 			}
-			if isDead == nil || !isDead(target) {
+			if !bp128DocIsDead(target, isDead, deadBits) {
 				count++
 			}
 			idx.advanceCursorDocs(c0, target+1)
@@ -903,7 +910,7 @@ func (idx *BP128Index) CountExactInto(q *TSQuery, sc *BP128Scratch, isDead func(
 			}
 		}
 		if evalBP128Node(q, q.Root, sc.nodeTerm, cursors, minDoc) {
-			if isDead == nil || !isDead(minDoc) {
+			if !bp128DocIsDead(minDoc, isDead, deadBits) {
 				count++
 			}
 		}
