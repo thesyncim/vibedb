@@ -63,6 +63,7 @@ type ColwireDataRowWriter struct {
 	verifyBuf     []byte
 	cwptActive    bool
 	cwpt          CWPTDataRowWriter
+	uct1Out       colwire.StreamBatchOutput
 }
 
 func (w *ColwireDataRowWriter) beginCWPTBatch(dec *colwire.PassthroughDecoder, cols []column, formats []int16) error {
@@ -978,4 +979,97 @@ func writeColwireBatch(w *writer, cw *ColwireDataRowWriter, dec *colwire.Decoder
 	}
 	w.write(w.buf)
 	return w.err
+}
+
+// AppendColumnarFrame decodes either a UCT1 frame ("UCT1") or a legacy CSB2
+// frame ("CSB2") directly into PostgreSQL DataRow messages appended to dst.
+// Reusing cw, uctSc, and csbDec performs zero allocations once buffers are warm.
+func (w *ColwireDataRowWriter) AppendColumnarFrame(
+	dst []byte,
+	frame []byte,
+	spec []colwire.StreamColSpec,
+	cols []column,
+	formats []int16,
+	uctSc *colwire.UCT1WireScratch,
+	csbDec *colwire.StreamBatchDecoder,
+) ([]byte, bool, error) {
+	if len(spec) != len(cols) {
+		return dst, false, rowWidthMismatch()
+	}
+	usedUCT1, err := colwire.DecodeColumnarFrameInto(&w.uct1Out, frame, spec, uctSc, csbDec)
+	if err != nil {
+		return dst, usedUCT1, err
+	}
+	rows := w.uct1Out.RowCount
+	if rows == 0 {
+		return dst, usedUCT1, nil
+	}
+	width := len(cols)
+	w.plans = slices.Grow(w.plans[:0], width)[:width]
+	for i := range width {
+		oid, format := cols[i].typ.oid, formatFor(formats, i)&1
+		if uint32(oid) < uint32(len(wireOps[0])) {
+			w.plans[i].op = wireOps[format][oid]
+		} else {
+			w.plans[i].op = opUnknown
+		}
+	}
+	batchStart := len(dst)
+	for row := range rows {
+		start := len(dst)
+		end := start + 5 + maxDataRowBytes - 4*width
+		if cap(dst)-len(dst) < encodeSlack {
+			dst = slices.Grow(dst, encodeSlack)
+		}
+		dst = append(dst, msgDataRow, 0, 0, 0, 0, byte(width>>8), byte(width))
+		for c := range width {
+			op := w.plans[c].op
+			end += 4
+			if cap(dst)-len(dst) < encodeSlack {
+				dst = slices.Grow(dst, encodeSlack)
+			}
+			switch spec[c].Type {
+			case colwire.StreamColInt64:
+				dst, err = appendDirectInt(dst, w.uct1Out.Cols[c].Ints[row], op)
+			case colwire.StreamColFloat64:
+				v := w.uct1Out.Cols[c].Floats[row]
+				switch op {
+				case opFloat8Binary:
+					dst = appendFixed8(dst, math.Float64bits(v))
+				case opFloat8, opJSON, opNumeric:
+					at := len(dst)
+					dst = appendFloat8Text(append(dst, 0, 0, 0, 0), v)
+					dst[at+3] = byte(len(dst) - at - 4)
+				default:
+					return dst[:batchStart], usedUCT1, cellTypeMismatch()
+				}
+			case colwire.StreamColDecimal, colwire.StreamColDict, colwire.StreamColStructural:
+				raw := w.uct1Out.Cols[c].Strings[row]
+				if len(dst)+4+len(raw) > end {
+					return dst[:batchStart], usedUCT1, rowTooLarge()
+				}
+				switch op {
+				case opString, opJSON, opNumeric:
+					dst = appendField(dst, raw)
+				case opJSONBBinary:
+					if len(dst)+5+len(raw) > end {
+						return dst[:batchStart], usedUCT1, rowTooLarge()
+					}
+					dst = append(append(appendUint32(dst, uint32(1+len(raw))), 1), raw...)
+				default:
+					dst, err = appendParsedField(dst, raw, op, end)
+				}
+			default:
+				return dst[:batchStart], usedUCT1, cellTypeMismatch()
+			}
+			if err != nil {
+				return dst[:batchStart], usedUCT1, err
+			}
+		}
+		if len(dst) > end {
+			return dst[:batchStart], usedUCT1, rowTooLarge()
+		}
+		binary.BigEndian.PutUint32(dst[start+1:], uint32(len(dst)-start-1))
+	}
+	return dst, usedUCT1, nil
 }
