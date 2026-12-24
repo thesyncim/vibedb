@@ -2337,3 +2337,62 @@ func (c *Table) foldEmitCutLeaves(
 	}
 	return out, nil
 }
+
+// preparePrimaryExactNewBucket emits non-rebased overlay records for a newly
+// allocated bucket that has zero prior rows or postings in epoch. Checking
+// exactDiffCost up front and omitting rebased=true keeps subsequent folds on
+// the O(dirty leaves) path instead of escalating via mayHaveRebase.
+func (c *Table) preparePrimaryExactNewBucket(
+	epoch *primaryExactEpoch, prepared *primaryExactPrepared,
+	leafImage []byte, bucket storeio.BucketID,
+	generation uint64,
+	bounds storeio.CommonPrimaryLeafBounds,
+) (ok, checkpoint bool, err error) {
+	finalLive, finalByIndex, err := c.deriveBucketExactContribution(
+		leafImage, bucket, bounds,
+	)
+	if err != nil {
+		return false, false, err
+	}
+	var emptyLive [4]uint64
+	cost := countExactContributionDiff(emptyLive, finalLive, nil, finalByIndex)
+	checkpoint = cost.fitsDrainedExactWindow(epoch)
+	if !cost.fitsExactWindowRoom(exactWindowRoom(epoch)) {
+		return false, checkpoint, nil
+	}
+	if !c.emitExactContributionDiff(
+		epoch, prepared, emptyLive, nil,
+		finalLive, finalByIndex, bucket, generation,
+	) {
+		return false, checkpoint, nil
+	}
+	return true, false, nil
+}
+
+// foldPrimaryExactEpochInRAMLocked folds c.primaryEpoch's overlay records
+// through atGen into a fresh empty-overlay epoch purely in RAM, leaving
+// c.primaryTailSplit, c.primaryRouter, and the durable root on disk untouched.
+// The caller must hold the writer lock and must NOT hold c.snapshotGate.
+// Returns folded=false without error when there is no overlay to reclaim or
+// retired epochs are already at primaryEpochPoolMaxSlabRetained under pinned
+// snapshots.
+func (c *Table) foldPrimaryExactEpochInRAMLocked(atGen uint64) (bool, error) {
+	epoch := c.primaryEpoch
+	if epoch == nil || epoch.overlayEmpty() {
+		return false, nil
+	}
+	c.recyclePrimaryExactEpochsLocked()
+	if len(c.primaryEpochRetired) >= primaryEpochPoolMaxSlabRetained {
+		return false, nil
+	}
+	prepared, err := c.prepareDirtyPrimaryExactFoldOf(epoch, atGen, atGen, nil)
+	if err != nil {
+		return false, err
+	}
+	c.snapshotGate.Lock()
+	c.beginReaderFence()
+	c.installPrimaryExactResidentLocked(prepared)
+	c.endReaderFence()
+	c.snapshotGate.Unlock()
+	return true, nil
+}
