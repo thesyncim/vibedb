@@ -467,6 +467,18 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 		len(c.batchOverlayMutations)+skippedDeletes != len(c.batchPrimaryMutations) {
 		return stagedPrimaryBatch{}, false, false, nil
 	}
+	if !conditional && c.canSplitIndexedOverlay() &&
+		len(c.batchPrimaryLeaves) == 2 &&
+		len(c.batchPrimaryMutations) >= 64 &&
+		overlay.bucketCount.Load() == 0 &&
+		overlayDocDelta*2 > len(c.batchPrimaryMutations) {
+		// Keep large insert-majority 2-leaf batches (e.g., right after a
+		// rightmost topology split) off the row overlay so bucketCount does
+		// not become 2 and disable the indexed append-only tail lane.
+		// Dispersed multi-leaf insert bursts (>2 leaves or small batches) stay
+		// on the overlay to avoid rewriting many compact leaves per batch.
+		return stagedPrimaryBatch{}, false, false, nil
+	}
 	if err := c.validatePrimaryUniqueBatch(); err != nil {
 		return stagedPrimaryBatch{}, true, false, err
 	}
