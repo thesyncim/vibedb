@@ -189,6 +189,12 @@ func TestVRS1LiveSQLParityAndInvalidation(t *testing.T) {
 			if err := sqlDB.QueryRow("SELECT COUNT(*) FROM events").Scan(&afterCount); err != nil || afterCount != rows+1 {
 				t.Fatalf("after INSERT count=%d want=%d err=%v", afterCount, rows+1, err)
 			}
+			// COUNT(*) runs in O(1) via col.Len() without triggering a VRS1
+			// rebuild; issue a point read so columnar mode exercises auto-rebuild.
+			var checkID int64
+			if err := sqlDB.QueryRow("SELECT id FROM events WHERE id = ?", int64(rows+1)).Scan(&checkID); err != nil || checkID != rows+1 {
+				t.Fatalf("after INSERT point id=%d want=%d err=%v", checkID, rows+1, err)
+			}
 			// Live VRS1 stays active via delta overlay (vcs1) or auto-rebuilt base (columnar).
 			db.connector.db.mu.RLock()
 			col := db.connector.db.tables["events"].collection
