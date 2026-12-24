@@ -10,6 +10,7 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 
 	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -932,6 +933,8 @@ func (c *conn) prepareJoinIndexSourceMetaLocked(dependencies []physicalDependenc
 		p := new(driverDurableJoinProber)
 		p.visitDocFn = p.visitDoc
 		p.visitTxDocFn = p.visitTxDoc
+		p.visitProjBatchFn = p.visitProjBatch
+		p.visitProjRawFn = p.visitProjRaw
 		src.probers = append(src.probers, p)
 	}
 	src.count = 0
@@ -999,6 +1002,8 @@ func (c *conn) bindTransactionJoinIndexSource(
 		p := new(driverDurableJoinProber)
 		p.visitDocFn = p.visitDoc
 		p.visitTxDocFn = p.visitTxDoc
+		p.visitProjBatchFn = p.visitProjBatch
+		p.visitProjRawFn = p.visitProjRaw
 		src.probers = append(src.probers, p)
 	}
 	src.count = 0
@@ -1081,29 +1086,40 @@ func (s *driverJoinIndexSource) TableSource(tableName string) (query.Source, err
 }
 
 type driverDurableJoinProber struct {
-	name         string
-	primaryCols  [store.MaxIndexColumns]string
-	primaryCount uint8
-	maxKeyBytes  int
-	estBytes     int64
-	columnar     bool
-	snapshot     *durable.Snapshot
-	txState      *txTable
-	indexSession durable.IndexSession
-	indexes      []store.IndexInfo
-	masks        []store.Mask
-	keyBuf       []byte
-	needleText   []byte
-	entries      [store.MaxIndexColumns]vibejson.IndexEntry
-	needles      [store.MaxIndexColumns]vibejson.Index
-	scanScratch  []byte
-	curDst       *query.JoinProbeResult
-	visitDocFn   func(key, value []byte) error
-	visitTxDocFn func(key, value []byte) error
-	batchProbe   durable.BatchProbeScratch
-	batchSession durable.BatchProbeSession
-	batchActive  bool
-	projVals     [query.MaxProjectedJoinFields]durable.PointFieldValue
+	name             string
+	primaryCols      [store.MaxIndexColumns]string
+	primaryCount     uint8
+	maxKeyBytes      int
+	estBytes         int64
+	columnar         bool
+	snapshot         *durable.Snapshot
+	txState          *txTable
+	indexSession     durable.IndexSession
+	indexes          []store.IndexInfo
+	masks            []store.Mask
+	keyBuf           []byte
+	needleText       []byte
+	entries          [store.MaxIndexColumns]vibejson.IndexEntry
+	needles          [store.MaxIndexColumns]vibejson.Index
+	scanScratch      []byte
+	curDst           *query.JoinProbeResult
+	visitDocFn       func(key, value []byte) error
+	visitTxDocFn     func(key, value []byte) error
+	batchProbe       durable.BatchProbeScratch
+	batchSession     durable.BatchProbeSession
+	batchActive      bool
+	projVals         [query.MaxProjectedJoinFields]durable.PointFieldValue
+	curRecv          query.IndexMaskBatchReceiver
+	visitProjBatchFn func(sc *storeio.MaskProjectScratch) error
+	visitProjRawFn   func(key, value []byte) error
+}
+
+func (p *driverDurableJoinProber) visitProjBatch(sc *storeio.MaskProjectScratch) error {
+	return p.curRecv.OnIndexProjectedBatch(sc)
+}
+
+func (p *driverDurableJoinProber) visitProjRaw(_, value []byte) error {
+	return p.curRecv.OnIndexProjectedRaw(value)
 }
 
 func (p *driverDurableJoinProber) resetBinding() {
@@ -1118,6 +1134,7 @@ func (p *driverDurableJoinProber) resetBinding() {
 	p.indexSession.Reset(nil)
 	p.indexes = p.indexes[:0]
 	p.curDst = nil
+	p.curRecv = nil
 }
 
 func (p *driverDurableJoinProber) release() {
@@ -1477,6 +1494,71 @@ func (p *driverDurableJoinProber) probeSnapshotIndex(
 	p.curDst = dst
 	p.scanScratch, err = snap.RangeMasksRawBuffer(p.masks, p.scanScratch[:0], visit)
 	p.curDst = nil
+	return err
+}
+
+func (p *driverDurableJoinProber) ProbeIndexProjectedInto(
+	indexName string,
+	keys []query.JoinKeyValue,
+	projKeys []string,
+	sc *storeio.MaskProjectScratch,
+	recv query.IndexMaskBatchReceiver,
+) error {
+	if p.columnar || p.txState != nil || p.snapshot == nil || len(projKeys) == 0 || sc == nil || recv == nil {
+		// Fall back cleanly to raw document delivery (preserving tx MVCC overlays).
+		var rawBuf query.JoinProbeResult
+		if err := p.ProbeIndexInto(indexName, keys, &rawBuf); err != nil {
+			return err
+		}
+		for i := 0; i < rawBuf.Count(); i++ {
+			if err := recv.OnIndexProjectedRaw(rawBuf.Document(i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	n, ok := p.buildNeedles(keys)
+	if !ok {
+		return nil
+	}
+	colCount := 0
+	for i := range p.indexes {
+		if p.indexes[i].Name == indexName {
+			colCount = int(p.indexes[i].ColumnCount)
+			break
+		}
+	}
+	if colCount == 0 {
+		return fmt.Errorf("vibedb: join index %q not found on %q", indexName, p.name)
+	}
+	var err error
+	if n == colCount {
+		p.masks, err = p.indexSession.AppendIndexCandidateMasks(p.masks[:0], indexName, p.needles[:n]...)
+		if err != nil {
+			return err
+		}
+	} else {
+		var bounded bool
+		p.masks, bounded, err = p.indexSession.AppendIndexPrefixCandidateMasks(p.masks[:0], indexName, p.needles[:n]...)
+		if err != nil {
+			return err
+		}
+		if !bounded {
+			p.curRecv = recv
+			p.scanScratch, err = p.snapshot.RangeRawBuffer(p.scanScratch[:0], p.visitProjRawFn)
+			p.curRecv = nil
+			return err
+		}
+	}
+	if len(p.masks) == 0 {
+		return nil
+	}
+	p.curRecv = recv
+	p.scanScratch, err = p.snapshot.VisitMasksProjectedBounds(
+		p.masks, projKeys, nil, nil, false, sc, p.scanScratch[:0],
+		p.visitProjBatchFn, p.visitProjRawFn,
+	)
+	p.curRecv = nil
 	return err
 }
 

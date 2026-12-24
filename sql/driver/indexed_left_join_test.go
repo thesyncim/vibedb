@@ -447,6 +447,106 @@ LIMIT 50`,
 	}
 }
 
+func TestMultiShapePointProjectAndProjectedIndexParity(t *testing.T) {
+	ctx := context.Background()
+	_, refSess := openBenchSession(t, "multishape_ref.vdb")
+	_, idxSess := openBenchSession(t, "multishape_idx.vdb")
+
+	seed := func(sess *Session, createIdx bool) {
+		execSessionSQL(t, sess, `CREATE TABLE items (tenant_id integer NOT NULL, item_id text NOT NULL, category text NOT NULL, score bigint, deleted_at bigint, label text, PRIMARY KEY (tenant_id, item_id))`)
+		execSessionSQL(t, sess, `CREATE TABLE links (tenant_id integer NOT NULL, item_id text NOT NULL, owner_id text NOT NULL, deleted_at bigint, PRIMARY KEY (tenant_id, item_id, owner_id))`)
+		execSessionSQL(t, sess, `CREATE TABLE marks (tenant_id integer NOT NULL, item_id text NOT NULL, owner_id text NOT NULL, last_seen bigint NOT NULL, PRIMARY KEY (tenant_id, item_id, owner_id))`)
+
+		var ib, lb, mb strings.Builder
+		ib.WriteString(`INSERT INTO items (tenant_id, item_id, category, score, deleted_at, label) VALUES `)
+		lb.WriteString(`INSERT INTO links (tenant_id, item_id, owner_id, deleted_at) VALUES `)
+		mb.WriteString(`INSERT INTO marks (tenant_id, item_id, owner_id, last_seen) VALUES `)
+		firstM := true
+		for i := 0; i < 300; i++ {
+			if i > 0 {
+				ib.WriteByte(',')
+				lb.WriteByte(',')
+			}
+			// Mix NULL vs concrete values across multiple columns so leaves form multiple shapes.
+			score := "NULL"
+			if i%3 != 0 {
+				score = fmt.Sprintf("%d", 100+i*5)
+			}
+			del := "NULL"
+			if i%11 == 0 {
+				del = fmt.Sprintf("%d", 1700000000+i)
+			}
+			label := "NULL"
+			if i%2 == 0 {
+				label = fmt.Sprintf("'lbl-%03d'", i)
+			}
+			fmt.Fprintf(&ib, "(1,'itm-%05d','cat-%d',%s,%s,%s)", i, i%4, score, del, label)
+			ldel := "NULL"
+			if i%13 == 0 {
+				ldel = fmt.Sprintf("%d", 1700000000+i)
+			}
+			owner := "own-001"
+			if i%5 != 0 {
+				owner = fmt.Sprintf("own-%03d", 2+(i%20))
+			}
+			fmt.Fprintf(&lb, "(1,'itm-%05d','%s',%s)", i, owner, ldel)
+			if i%2 == 0 {
+				if !firstM {
+					mb.WriteByte(',')
+				}
+				firstM = false
+				fmt.Fprintf(&mb, "(1,'itm-%05d','%s',%d)", i, owner, 90+i*5)
+			}
+		}
+		execSessionSQL(t, sess, ib.String())
+		execSessionSQL(t, sess, lb.String())
+		execSessionSQL(t, sess, mb.String())
+		if createIdx {
+			execSessionSQL(t, sess, `CREATE INDEX idx_links_owner ON links (tenant_id, owner_id, item_id)`)
+			execSessionSQL(t, sess, `ANALYZE items`)
+			execSessionSQL(t, sess, `ANALYZE links`)
+			execSessionSQL(t, sess, `ANALYZE marks`)
+		}
+	}
+	seed(refSess, false)
+	seed(idxSess, true)
+
+	q := `SELECT it.item_id, it.score, COALESCE(mk.last_seen, 0) AS seen, it.label
+FROM items it
+JOIN links lk
+  ON lk.tenant_id = it.tenant_id AND lk.item_id = it.item_id
+LEFT JOIN marks mk
+  ON mk.tenant_id = it.tenant_id AND mk.item_id = it.item_id AND mk.owner_id = lk.owner_id
+WHERE it.tenant_id = 1
+  AND lk.owner_id = 'own-001'
+  AND lk.deleted_at IS NULL
+  AND it.deleted_at IS NULL
+  AND it.score > COALESCE(mk.last_seen, 0)
+ORDER BY it.score DESC, it.item_id ASC
+LIMIT 25`
+
+	refP, err := refSess.Prepare(ctx, q)
+	if err != nil {
+		t.Fatalf("ref Prepare: %v", err)
+	}
+	defer refP.Close()
+	refRows := queryAllSessionRows(t, ctx, refP)
+
+	idxP, err := idxSess.Prepare(ctx, q)
+	if err != nil {
+		t.Fatalf("idx Prepare: %v", err)
+	}
+	defer idxP.Close()
+	idxRows := queryAllSessionRows(t, ctx, idxP)
+
+	if !slices.Equal(refRows, idxRows) {
+		t.Fatalf("multi-shape parity mismatch:\nref(%d)=%v\nidx(%d)=%v", len(refRows), refRows, len(idxRows), idxRows)
+	}
+	if len(idxRows) == 0 {
+		t.Fatalf("expected non-empty result rows")
+	}
+}
+
 func TestIndexedLeftJoinScale132k(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping 132k scale join benchmark in -short mode")
