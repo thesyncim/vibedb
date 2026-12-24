@@ -71,27 +71,137 @@ const (
 // Structural mutations are copy-on-write and automatically persisted through
 // a checksummed double root. Reads use explicit Snapshot leases and caller-owned
 // copy-out buffers.
-type Table struct {
-	// Set at construction, before any readers can observe the first root.
-	syncPointCuts bool
-	file          *os.File
-	writerLocked  bool
-	options       normalizedFileStoreOptions
-	storeID       [16]byte
-	// physicalHighWater is the complete page-aligned main-file prefix whose
-	// physical allocation has been strictly proved and synced. It is writer
-	// protected and remains zero for elastic tables.
-	physicalHighWater uint64
+// tableHotRead groups read-mostly atomic roots, routers, attached indexes,
+// and reader-epoch metadata read on point lookups and scans without taking
+// the table write mutex. It is value-embedded at the start of Table and
+// isolated from tableWriteLane by a full 64-byte cache-line pad.
+type tableHotRead struct {
+	// state and visibleState are the newest published physical roots. On the
+	// packed buffered lane logicalCut may lead those roots while mutations live
+	// only in the resident overlay. Readers sample the physical pointer and cut
+	// as one logical view; synchronous commits still cannot leak before their
+	// visibility fence.
+	state        atomic.Pointer[fileStoreState]
+	visibleState atomic.Pointer[fileStoreState]
+	durableState atomic.Pointer[fileStoreState]
+	// logicalCut is the allocation-free publication token for the narrow
+	// journal-delta buffered overlay lane. Its low 48 bits are the logical
+	// generation and its high 16 bits are the signed document-count delta from
+	// state/visibleState's physical root. The overlay and resident router are
+	// initialized first; one Store here is the reader-visible commit point.
+	logicalCut atomic.Uint64
+	// primaryRouter is swapped wholesale by a structural split or empty reclaim
+	// transaction and mutated in place by ordinary COW UpdateLeaf. Lock-free
+	// point reads load it once; an atomic pointer keeps that swap race-free.
+	primaryRouter atomic.Pointer[storeio.ResidentPrimaryRouter]
+	// lciDir caches a lazily built LCI1 learned-CDF directory over the current
+	// primaryRouter generation when it holds >= 64 fixed-width/shared-prefix leaves.
+	lciDir        atomic.Pointer[leafDirLCI]
+	attachedVRS1  atomic.Pointer[TableVRS1Index]
+	attachedBSI   atomic.Pointer[attachedIndexSlot]
+	attachedBP128 atomic.Pointer[attachedIndexSlot]
+	columnarCuts  atomic.Pointer[columnarPublications]
+	// journal is the bounded redo log paired eagerly with DurabilitySync and
+	// explicit RecoveryJournal stores, and lazily on the first valid ordinary
+	// buffered-visible mutation. It is owned by the serialized writer exactly like
+	// the committer and appended and synced under c.writer. RecoveryJournal selects
+	// per-mutation durable acknowledgement for buffered-visible; without it, Flush
+	// may append one complete VCS1 delta batch after a physical root has named
+	// the lazy journal. Full checkpoints fold and recycle the log.
+	// syncCounters is shared by the Device and the journal; it counts every
+	// durable sync either issues, by role, for Stats.
+	// journalID mirrors the root identity so recovery cannot pair a stray file;
+	// journalPowerSafe selects the barrier strength from CheckpointStrength.
+	// syncDeferral is shared by the Device and the journal; DeferSyncs and
+	// ResumeSyncs switch it for an explicitly crash-unsafe bulk load.
+	imageSplit atomic.Pointer[storeio.ImageSplit]
+	// journalFailure is the sticky poison set when a journal append or sync fails.
+	// A journal fsync-class error is terminal — the platform may drop the very
+	// dirty pages a retry would need — so like the committer's own poisoning it is
+	// die-don't-retry: every later mutation, checkpoint, and Close is rejected
+	// until the table is reopened and recovers through replay.
+	journalFailure atomic.Pointer[journalFailureBox]
+	// journalDeltaGeneration is the newest ordinary buffered-visible generation
+	// made crash-safe by a checkpoint batch in the recovery journal. It is a
+	// logical durability watermark: allocator/recycle decisions continue to use
+	// the committer's physical root generation, while DurableGeneration reports
+	// the maximum of the two. It advances only after the journal sync succeeds.
+	journalDeltaGeneration atomic.Uint64
+	// journalDeltaAppendedGeneration is the newest complete ordinary-buffered
+	// overlay suffix appended to the journal. It may be newer than
+	// journalDeltaGeneration when non-aligned overlay pressure carries a suffix
+	// before a device-silent fold. A later explicit Flush syncs every append
+	// through this watermark with one fence, then advances the durable watermark.
+	journalDeltaAppendedGeneration atomic.Uint64
+	// exactRootRecoveryFloor is the minimum generation named by every complete
+	// exact-root checkpoint bank still selectable for this member. Zero means the
+	// ordinary committer/readers floor is in force. It is installed before an
+	// exact-root opener exposes allocator state and is consulted by every free,
+	// pressure, epoch, and hole-punch path.
+	exactRootRecoveryFloor atomic.Uint64
+	// exactRootProtectedFileEnd is the maximum FileEnd named by every complete
+	// exact-root checkpoint bank still selectable for this member. Zero while
+	// exactRootRecoveryFloor is non-zero fails closed (disables tail trim and
+	// ftruncate). ftruncate must never shrink the backing file below this bound.
+	exactRootProtectedFileEnd atomic.Uint64
+	// nonColumnarGen caches the committed physical generation most recently
+	// proven to begin with a non-empty VCS1 compact leaf (no prior VCSB leaf),
+	// avoiding re-validating leaf 0's compact alphabet on every VCS1 FromFile
+	// query's columnar auto-detect probe.
+	nonColumnarGen atomic.Uint64
+	// snapshotOrder is a process-local, lazily assigned identity used to
+	// acquire several tables' snapshot gates in one global order. Names
+	// are catalog-local and cannot provide that order when the same handles are
+	// exposed through different catalogs.
+	snapshotOrder atomic.Uint64
+	autoSidecar   atomic.Pointer[SidecarBundle]
 	// checkpointGroup is the exclusive replicated-apply owner, when present.
 	// The pointer is published only while the group owns this table and its
 	// transaction log. Public mutation/checkpoint entry points reject while it
 	// is non-nil; the group uses the existing private stage/publish primitives.
 	checkpointGroup atomic.Pointer[CheckpointGroup]
+	closeHooks      atomic.Pointer[[]func([16]byte)]
+	// residentShare/residentGrant are the node page-cache share grant backing
+	// ResidentBytes, released after the cache closes.
+	residentShare                 *nodemem.Share
+	residentGrant                 int64
+	rcuUnindexedSnapshotReady     atomic.Bool
+	primaryPendingParentsNonEmpty atomic.Bool
+	// packedLogicalCutDisabled is a one-way certificate. A table built
+	// without indexes owns the fixed concurrent contexts for its lifetime, but
+	// a successful online index cutover permanently removes it from the packed
+	// publication lane. Keeping that state separate avoids charging every later
+	// indexed read for a cut load and recheck.
+	packedLogicalCutDisabled atomic.Bool
+	journalReady             atomic.Bool
+	autoSidecarLoaded        atomic.Bool
 	// checkpointGroupRetired is the terminal local fence left by a gracefully
 	// closed group. The persistent format-0 certificate makes resuming generic
 	// mutation on this handle unsafe. Resource Close remains permitted.
 	checkpointGroupRetired atomic.Bool
+	onlineIndexBuild       atomic.Bool
+	// onlineCompactionFlight excludes both a second migration and checkpoint
+	// group activation throughout the unlocked scan/install/retirement lifecycle.
+	onlineCompactionFlight atomic.Bool
+	primaryExactReady      atomic.Bool
+	// primaryUnifiedSeen is writer-owned lazy route metadata. Until the first
+	// compact VCS1 leaf is observed, ordinary stores preserve their established
+	// capacity-before-acquire mutation order; afterwards VCS1 routes may try
+	// the allocation-free overlay before reserving structural COW capacity.
+	primaryUnifiedSeen bool
+	rcuEpochs          primaryRCUEpochs
+}
 
+// tableWriteLane groups the table write mutex, overlay publisher, journal,
+// active mutation staging, hole-punch cursors, free-log state, and reusable
+// writer-owned scratch. Value-embedded after a 64-byte pad so writer updates
+// never invalidate cache lines holding tableHotRead.
+type tableWriteLane struct {
+	writerLocked bool
+	// physicalHighWater is the complete page-aligned main-file prefix whose
+	// physical allocation has been strictly proved and synced. It is writer
+	// protected and remains zero for elastic tables.
+	physicalHighWater uint64
 	// writer is the table-wide mutation gate. Ordinary mutation,
 	// checkpoint, structural, and lifecycle paths retain its exclusive side;
 	// the narrow buffered inline-row overlay lane takes the shared side so its
@@ -110,126 +220,28 @@ type Table struct {
 	// the exclusive fold/fallback path. The remaining pressure cohort retries the
 	// concurrent lane after that fold instead of stampeding writer.Lock.
 	primaryConcurrentPressure sync.Mutex
-	// primaryConcurrentStripes serialize the shared size/accounting state of one
-	// routed leaf. The full BucketID is mixed before selecting a stripe, so leaves
-	// inside one tablet do not collapse onto one writer token.
-	primaryConcurrentStripes *[primaryConcurrentStripeCount]primaryConcurrentStripe
-	// primaryConcurrentContexts is a fixed-count pool of writer-private JSON
-	// tape/canonicalization workspaces. It is nil for tables that cannot use
-	// the concurrent overlay lane.
-	primaryConcurrentContexts *primaryConcurrentContextPool
-	// mutationCombiner is a short, bounded arrival lane for synchronous
-	// unindexed primary mutations. It shares one journal barrier across a
-	// contended group and hands the group to the existing atomic Update path.
-	mutationCombiner *primaryMutationCombiner
-	mutationWait     sync.WaitGroup
-	onlineIndexBuild atomic.Bool
+	mutationWait              sync.WaitGroup
 	// onlineMigrationDirty/Observer are installed and removed under writer.
 	// Reservation publications temporarily suppress the observer under the same
 	// exclusion, so migration-owned high-water roots do not self-dirty while no
 	// serving publication can pass unobserved.
 	onlineMigrationDirty    *storeio.GenerationMigrationDirtySet
 	onlineMigrationObserver func(uint64, []byte) error
-	// onlineCompactionFlight excludes both a second migration and checkpoint
-	// group activation throughout the unlocked scan/install/retirement lifecycle.
-	onlineCompactionFlight atomic.Bool
-	onlineCompactionWait   sync.WaitGroup
-	durabilityWait         sync.WaitGroup
-	snapshotGate           sync.RWMutex
-	// snapshotOrder is a process-local, lazily assigned identity used to
-	// acquire several tables' snapshot gates in one global order. Names
-	// are catalog-local and cannot provide that order when the same handles are
-	// exposed through different catalogs.
-	snapshotOrder atomic.Uint64
-	// tinMu serializes generation-pinned full-text builds; tinBuilds caches
-	// them bounded by generation, each entry holding one build reference.
-	// A snapshot that exposed a build holds its own reference until it
-	// closes, so eviction never invalidates a live reader; tinBases owns the
-	// base files the builds read, each closed by its last reference.
-	tinMu                sync.Mutex
-	tinBuilds            map[uint64]*tinSnapshotBuild
-	tinBases             tinBaseFiles
-	tinSidecarPath       string
-	tinSidecarLoaded     bool
-	tinFullBuilds        uint64
-	tinIncrementalBuilds uint64
-	tinPersistedLoads    uint64
-	tinInstalls          uint64
-	tinCompactions       uint64
-	tinLayeredDeclines   uint64          // layered derivations declined for size
-	tinUseClock          uint64          // orders tinBuilds by recency of use
-	tinCompactor         tinCompactor    // layered builds onto scratch bases, off the query path
-	tinSaver             tinSidecarSaver // durable builds to tinSidecarPath, off the query path
-	autoSidecarMu        sync.Mutex
-	autoSidecarLoaded    atomic.Bool
-	autoSidecar          atomic.Pointer[SidecarBundle]
-	autoSidecarPath      string
-	autoSidecarRetired   []*SidecarBundle
-	attachedBSI          atomic.Pointer[attachedIndexSlot]
-	attachedBP128        atomic.Pointer[attachedIndexSlot]
-	attachedVRS1         atomic.Pointer[TableVRS1Index]
-	closeHooks           atomic.Pointer[[]func([16]byte)]
-	closed               bool
-	closeDone            bool
-	closePhase           collectionClosePhase
+	onlineCompactionWait    sync.WaitGroup
+	durabilityWait          sync.WaitGroup
+	snapshotGate            sync.RWMutex
+	closed                  bool
+	closeDone               bool
+	closePhase              collectionClosePhase
 	// closeErr is the terminal result of a completed Close, or a sticky
 	// persistence error already discovered while retryable cleanup (active
 	// readers or writer unlock) still prevents completion. writer protects it.
 	closeErr error
 	// Only the writer consumes this unused tail. Readers may keep published
 	// entries alive beyond the lifetime of a physical generation.
-	unpublishedStates []fileStoreState
-	columnarCuts      atomic.Pointer[columnarPublications]
-	// state and visibleState are the newest published physical roots. On the
-	// packed buffered lane logicalCut may lead those roots while mutations live
-	// only in the resident overlay. Readers sample the physical pointer and cut
-	// as one logical view; synchronous commits still cannot leak before their
-	// visibility fence.
-	state        atomic.Pointer[fileStoreState]
-	visibleState atomic.Pointer[fileStoreState]
-	durableState atomic.Pointer[fileStoreState]
-	// logicalCut is the allocation-free publication token for the narrow
-	// journal-delta buffered overlay lane. Its low 48 bits are the logical
-	// generation and its high 16 bits are the signed document-count delta from
-	// state/visibleState's physical root. The overlay and resident router are
-	// initialized first; one Store here is the reader-visible commit point.
-	logicalCut atomic.Uint64
-	// packedLogicalCutDisabled is a one-way certificate. A table built
-	// without indexes owns the fixed concurrent contexts for its lifetime, but
-	// a successful online index cutover permanently removes it from the packed
-	// publication lane. Keeping that state separate avoids charging every later
-	// indexed read for a cut load and recheck.
-	packedLogicalCutDisabled atomic.Bool
-	// nonColumnarGen caches the committed physical generation most recently
-	// proven to begin with a non-empty VCS1 compact leaf (no prior VCSB leaf),
-	// avoiding re-validating leaf 0's compact alphabet on every VCS1 FromFile
-	// query's columnar auto-detect probe.
-	nonColumnarGen            atomic.Uint64
+	unpublishedStates         []fileStoreState
 	visibilityMu              sync.Mutex
-	pendingVisible            []*fileStoreState
 	pendingHead, pendingCount int
-
-	committer *storeio.Committer
-	// exactRootRecoveryFloor is the minimum generation named by every complete
-	// exact-root checkpoint bank still selectable for this member. Zero means the
-	// ordinary committer/readers floor is in force. It is installed before an
-	// exact-root opener exposes allocator state and is consulted by every free,
-	// pressure, epoch, and hole-punch path.
-	exactRootRecoveryFloor atomic.Uint64
-	// exactRootProtectedFileEnd is the maximum FileEnd named by every complete
-	// exact-root checkpoint bank still selectable for this member. Zero while
-	// exactRootRecoveryFloor is non-zero fails closed (disables tail trim and
-	// ftruncate). ftruncate must never shrink the backing file below this bound.
-	exactRootProtectedFileEnd atomic.Uint64
-	cache                     *storeio.PageCache
-	// residentShare/residentGrant are the node page-cache share grant backing
-	// ResidentBytes, released after the cache closes.
-	residentShare *nodemem.Share
-	residentGrant int64
-	// primaryUnifiedOverlay is the bounded, generation-stamped mutable row
-	// window for compact VCS1 inline puts and tombstones. Its byte arena is carved out of
-	// Options.ResidentBytes; PageCache owns the remainder.
-	primaryUnifiedOverlay *primaryUnifiedOverlay
 	// primaryUnifiedReplacementScratch is the exclusive writer's bounded fold
 	// workspace. A compact VCS1 leaf has at most 256 stable slots regardless of how
 	// many raw generations the overlay retains, so this final-state vector is
@@ -250,121 +262,8 @@ type Table struct {
 	// ErrPageCachePinned where serial acquisition succeeds. Production leaves it
 	// nil. A test override may likewise be called concurrently.
 	primaryNativeFoldAcquire func(storeio.PageRef) (storeio.PageLease, error)
-	// primaryUnifiedSeen is writer-owned lazy route metadata. Until the first
-	// compact VCS1 leaf is observed, ordinary stores preserve their established
-	// capacity-before-acquire mutation order; afterwards VCS1 routes may try
-	// the allocation-free overlay before reserving structural COW capacity.
-	primaryUnifiedSeen bool
-	// primaryRouter is swapped wholesale by a structural split or empty reclaim
-	// transaction and mutated in place by ordinary COW UpdateLeaf. Lock-free
-	// point reads load it once; an atomic pointer keeps that swap race-free.
-	primaryRouter atomic.Pointer[storeio.ResidentPrimaryRouter]
-	// lciDir caches a lazily built LCI1 learned-CDF directory over the current
-	// primaryRouter generation when it holds >= 64 fixed-width/shared-prefix leaves.
-	lciDir atomic.Pointer[leafDirLCI]
-	// primaryEpoch is the resident exact-index epoch: the immutable fold base
-	// (encoded term leaves plus flat live table) under the generation-stamped
-	// overlay. Non-nil only for an indexed ordered-primary table. The
-	// pointer is swapped whole under
-	// the writer/snapshotGate discipline at fold points; between folds the
-	// exclusive writer appends overlay records inside the publish fence.
-	// Retired epochs wait on the generation-keyed pending list until the
-	// reclaim floor passes them, then recycle through the pool so steady-state
-	// fold cycles reuse overlay storage instead of allocating it.
-	primaryEpoch        *primaryExactEpoch
-	primaryExactReady   atomic.Bool
-	primaryEpochRetired []retiredPrimaryExactEpoch
-	primaryEpochPool    []*primaryExactEpoch
-	// exactTermLinkScratch/exactTileLinkScratch are writer-owned staging for
-	// one mutation's prepared overlay chain heads (fallible prepare,
-	// infallible link at publish).
-	exactTermLinkScratch []primaryExactLink
-	exactTileLinkScratch []primaryExactLink
-	exactPackWire        []byte
-	quietExactScratch    []primaryExactResident
-	foldLeafBuilder      storeio.IndexTermLeafBuilder
-	// fold* slices are the streamed checkpoint fold's writer-owned scratch:
-	// the resolved changed-tile set, per-index entry ordering, per-term
-	// overlay tiles, the flat term/posting builder inputs, and the base-key
-	// arena with its rebind offsets. All transient within one fold call
-	// (AppendIndexTermLeaf copies everything), so reuse is safe and keeps
-	// the steady-state fold free of resolve-side allocation.
-	foldChangedTiles   []primaryExactProbeTile
-	foldEntryScratch   []uint32
-	foldTileScratch    []primaryExactProbeTile
-	foldTermScratch    []storeio.IndexTermLeafTerm
-	foldPostingScratch []storeio.IndexTermLeafPosting
-	foldKeyArena       []byte
-	foldKeyOffsets     []int
-	// foldPlanScratch/foldRunScratch/foldDirtyRunScratch are the dirty-leaf
-	// fold's classification scratch: one plan per touched (index, term), the
-	// rule-1 run decomposition of the current leaf set, and the dirty-run
-	// marks. Transient within one per-index fold pass.
-	foldPlanScratch     []primaryExactFoldPlan
-	foldRunScratch      []int
-	foldDirtyRunScratch []bool
-	// structuralExactReencoded and structuralExactRemoved accumulate, within one
-	// bounded structural transaction, the exact-index contribution of every leaf
-	// the transaction re-encodes plus the buckets it removes outright, so the
-	// affected postings are rebuilt atomically with the tablet (see
-	// structuralRepairPostingsHook). They are writer-owned scratch reset at the
-	// start of each structural transaction.
-	structuralExactReencoded map[storeio.BucketID]*structuralBucketContribution
-	structuralExactRemoved   []storeio.BucketID
-	// structuralExactOld holds the pre-transaction contribution of every
-	// affected bucket whose old leaf image the stager had in hand, so the
-	// structural commit can publish overlay records solely for changed
-	// (term, tile) pairs and fold them with the bounded dirty fold instead
-	// of re-resolving the whole index. structuralExactOldReady reports the
-	// capture is complete for the transaction's affected set; when false
-	// (pressure fallback, empty-leaf reclaim, or a future stager that does
-	// not capture) the commit keeps the full structural rebuild.
-	structuralExactOld      map[storeio.BucketID]*structuralBucketContribution
-	structuralExactOldReady bool
-	structuralScratch       *structuralPostingScratch
-	structuralExactStream   *exactStreamScratch
-	readFile                *os.File
-	writeFile               *os.File
-	directRead              bool
-	directWrite             bool
-	leases                  *storeio.GenerationLeases
-	// readEpochs is the direct-read fast path's reader registry. A point read
-	// claims one epoch slot instead of a snapshot-gate round trip plus a
-	// mutex-guarded generation lease; long-lived Snapshots keep their leases.
-	// Writer-side decisions that consult reader presence must combine both
-	// tables (anyActiveReaders) inside a reader fence.
-	readEpochs                    *storeio.ReadEpochs
-	rcuEpochs                     primaryRCUEpochs
-	primaryPendingParentsNonEmpty atomic.Bool
-	rcuUnindexedSnapshotReady     atomic.Bool
-	reclaimer                     *storeio.ExtentReclaimer
-	pageValidator                 *fileStorePageValidator
-
-	// snapshotFullScanCalls counts calls at every public complete-table scan
-	// entry point. The historical field name is retained inside the table so
-	// this instrumentation remains an isolated, mechanically small qualification
-	// aid. Point reads and mutation routing never touch it.
-	snapshotFullScanCalls atomic.Uint64
-	// journal is the bounded redo log paired eagerly with DurabilitySync and
-	// explicit RecoveryJournal stores, and lazily on the first valid ordinary
-	// buffered-visible mutation. It is owned by the serialized writer exactly like
-	// the committer and appended and synced under c.writer. RecoveryJournal selects
-	// per-mutation durable acknowledgement for buffered-visible; without it, Flush
-	// may append one complete VCS1 delta batch after a physical root has named
-	// the lazy journal. Full checkpoints fold and recycle the log.
-	// syncCounters is shared by the Device and the journal; it counts every
-	// durable sync either issues, by role, for Stats.
-	// journalID mirrors the root identity so recovery cannot pair a stray file;
-	// journalPowerSafe selects the barrier strength from CheckpointStrength.
-	// syncDeferral is shared by the Device and the journal; DeferSyncs and
-	// ResumeSyncs switch it for an explicitly crash-unsafe bulk load.
-	imageSplit       atomic.Pointer[storeio.ImageSplit]
-	journal          *storeio.RecoveryJournal
-	syncCounters     *storeio.SyncCounters
-	syncDeferral     *storeio.SyncDeferral
-	journalID        [16]byte
-	journalPowerSafe bool
-	journalReady     atomic.Bool
+	journalID                [16]byte
+	journalPowerSafe         bool
 	// journalReplaying suppresses journal appends while Open re-applies recovered
 	// records through the ordinary mutation path: those records are already
 	// durable, and the recycle that follows replay discards them regardless.
@@ -381,29 +280,11 @@ type Table struct {
 	// passed unique validation. Its sequential point applications still maintain
 	// exact postings, but skip admission against transient intermediate images.
 	primaryUniqueReplayValidated bool
-	// journalFailure is the sticky poison set when a journal append or sync fails.
-	// A journal fsync-class error is terminal — the platform may drop the very
-	// dirty pages a retry would need — so like the committer's own poisoning it is
-	// die-don't-retry: every later mutation, checkpoint, and Close is rejected
-	// until the table is reopened and recovers through replay.
-	journalFailure atomic.Pointer[journalFailureBox]
 	// journalGroup is the buffered-journal lane's flat-combining sync sequencer.
 	// A caller appends its redo record under writer, releases writer, and blocks
 	// on this group's fence; one leader shares one journal sync across every
 	// caller whose record it covers. See store_file_journal_group.go.
 	journalGroup journalCommitGroup
-	// journalDeltaGeneration is the newest ordinary buffered-visible generation
-	// made crash-safe by a checkpoint batch in the recovery journal. It is a
-	// logical durability watermark: allocator/recycle decisions continue to use
-	// the committer's physical root generation, while DurableGeneration reports
-	// the maximum of the two. It advances only after the journal sync succeeds.
-	journalDeltaGeneration atomic.Uint64
-	// journalDeltaAppendedGeneration is the newest complete ordinary-buffered
-	// overlay suffix appended to the journal. It may be newer than
-	// journalDeltaGeneration when non-aligned overlay pressure carries a suffix
-	// before a device-silent fold. A later explicit Flush syncs every append
-	// through this watermark with one fence, then advances the durable watermark.
-	journalDeltaAppendedGeneration atomic.Uint64
 	// journalDeltaDescs is fixed writer-owned, pointer-free framing scratch for
 	// one cheap checkpoint. Storing uint32 offsets into the overlay arena rather
 	// than []byte slices eliminates 65,536 permanently pinned GC pointers per
@@ -413,125 +294,31 @@ type Table struct {
 	journalDeltaDescs []journalDeltaDesc
 	// writeTransaction and the point-mutation scratch below are protected by
 	// writer, so no transaction can overlap a Reset.
-	writeTransaction storeio.WriteTransaction
-
-	automaticCheckpoints atomic.Uint64
-	// primaryExactStructuralRebuilds counts exact preparations that fell
-	// back to a full structural index rebuild. Steady insert/delete batches
-	// and splits must not move it: the bucket diff publishes only changed
-	// pairs and folds them with the bounded dirty fold.
-	primaryExactStructuralRebuilds        atomic.Uint64
-	primaryOverlayFolds                   atomic.Uint64
-	primaryOverlayMaterializationAttempts atomic.Uint64
-	primaryOverlayMaterializations        atomic.Uint64
-	primaryOverlayMaterializationFailures atomic.Uint64
-	primaryOverlayFoldNS                  atomicStatsHistogram
-	primaryOverlayPressureFolds           atomic.Uint64
-	primaryOverlaySnapshotFolds           atomic.Uint64
-	primaryOverlayBarrierFolds            atomic.Uint64
-	primaryOverlayCheckpointFolds         atomic.Uint64
-	primaryCompactColumnPatchAttempts     atomic.Uint64
-	primaryCompactColumnPatches           atomic.Uint64
-	concurrentPrimaryScalarPatchAttempts  atomic.Uint64
-	concurrentPrimaryScalarPatches        atomic.Uint64
-	concurrentPrimaryReplaces             atomic.Uint64
-	concurrentPrimaryFallbacks            atomic.Uint64
-	concurrentPrimaryPublishGroups        atomic.Uint64
-	concurrentPrimaryLargestPublishGroup  atomic.Uint64
-	concurrentPrimaryStripeWaitNS         atomicStatsHistogram
-	concurrentPrimaryPublishGroupSize     atomicStatsHistogram
-	retirementPressureCheckpoints         atomic.Uint64
-	materializationAttempts               atomic.Uint64
-	materializationUpdates                atomic.Uint64
-	materializationFallbacks              atomic.Uint64
-	materializationSnapshotSkips          atomic.Uint64
-	materializationBusySkips              atomic.Uint64
-	// journalAcks counts frame-deferred mutations made durable by a single journal
-	// append plus one sync, the redo lane's fast acknowledgement. chainAcks counts
-	// mutations whose durability instead came from a committer root fence — the
-	// snapshot-contended chain path and every forced or explicit checkpoint. The
-	// split is how a bench distinguishes the bounded-append lane from the
-	// full-publication lane at the store level.
-	journalAcks atomic.Uint64
-	chainAcks   atomic.Uint64
-	// journalSyncs counts shared journal syncs a group-commit leader issued;
-	// journalLargestGroup is the most records one such sync covered. JournalAcks
-	// divided by JournalSyncs is the average group size provided by journal
-	// group commit.
-	journalSyncs              atomic.Uint64
-	journalLargestGroup       atomic.Uint32
-	journalGroupRecords       atomicStatsHistogram
-	journalGroupMutations     atomicStatsHistogram
-	journalGroupBytes         atomicStatsHistogram
-	journalGroupSyncNS        atomicStatsHistogram
-	journalStrictSyncs        atomic.Uint64
-	journalStrictRecords      atomic.Uint64
-	journalStrictMutations    atomic.Uint64
-	journalStrictBytes        atomic.Uint64
-	journalStrictSyncNS       atomicStatsHistogram
-	journalDeltaCheckpoints   atomic.Uint64
-	journalDeltaRecords       atomic.Uint64
-	journalDeltaBytes         atomic.Uint64
-	journalDeltaBatchRecords  atomicStatsHistogram
-	journalDeltaBatchBytes    atomicStatsHistogram
-	journalDeltaSyncNS        atomicStatsHistogram
-	journalDeltaFullFallbacks atomic.Uint64
-	primaryLeafSplitRequired  atomic.Uint64
-	primaryEmptyLeaves        atomic.Uint64
-	// Structural-transaction accounting for split and empty-leaf reclaim. The
-	// *MaxNS fields are the observed high-water bounded-transaction latency so a
-	// harness can gate p-max without a full histogram allocation.
-	// primaryBalancedTopologyCuts counts batch topologies that replaced the
-	// canonical cuts with equal-weight cuts.
-	primaryLeafSplits               atomic.Uint64
-	primaryBalancedTopologyCuts     atomic.Uint64
-	tailOverflowScanCursor          int
-	primaryEmptyReclaims            atomic.Uint64
-	primaryLeafMerges               atomic.Uint64
-	primaryUnderfilledKeys          [primaryLeafMergeBudgetPerFold][]byte
-	primaryUnderfilledCount         int
-	primaryEmptyKeys                [primaryLeafEmptyReclaimBudgetPerFold][]byte
-	primaryEmptyCount               int
-	observedFileSize                uint64
-	lastFlushReclaimGen             uint64
-	primaryStructuralActive         bool
-	deferTopologyRecycle            bool
-	orderSplitHeader                bool
-	pendingSplitFence               uint64
-	primaryMacroSplits              atomic.Uint64
-	primaryTabletRoutingRebuilds    atomic.Uint64
-	primaryCatalogLeafSplits        atomic.Uint64
-	primaryCatalogBranchSplits      atomic.Uint64
-	primaryMacroSplitRequired       atomic.Uint64
-	primarySplitMaxNS               atomic.Uint64
-	primaryEmptyReclaimMaxNS        atomic.Uint64
-	primaryStructuralRoutingStaged  atomic.Uint64
-	primaryStructuralRoutingRetired atomic.Uint64
+	writeTransaction        storeio.WriteTransaction
+	tailOverflowScanCursor  int
+	primaryUnderfilledKeys  [primaryLeafMergeBudgetPerFold][]byte
+	primaryUnderfilledCount int
+	primaryEmptyKeys        [primaryLeafEmptyReclaimBudgetPerFold][]byte
+	primaryEmptyCount       int
+	observedFileSize        uint64
+	lastFlushReclaimGen     uint64
+	primaryStructuralActive bool
+	deferTopologyRecycle    bool
+	orderSplitHeader        bool
+	pendingSplitFence       uint64
 	// primaryNextTabletID is the writer-owned monotonic identity high-water.
 	// Open reconstructs it from the authenticated resident graph; structural
 	// publication advances it only after the sibling tablet is durable.
 	primaryNextTabletID        uint32
 	primaryNextCatalogLeafID   uint32
 	primaryNextCatalogBranchID uint32
-	// Hole punching is a foreground, post-durability space optimization. The
-	// source cursors, physical-generation guard, and disabled flag are
-	// writer-owned; atomic counters keep the optional filesystem results
-	// independently observable and cheap to sample.
-	holePunchRanges            atomic.Uint64
-	holePunchBytes             atomic.Uint64
-	holePunchSkippedRanges     atomic.Uint64
-	holePunchUnsupported       atomic.Uint64
-	holePunchErrors            atomic.Uint64
 	holePunchReusableCursor    uint64
 	holePunchPendingCursor     storeio.PunchableExtentCursor
 	holePunchAbsorbedCursor    uint64
 	holePunchCandidateSource   uint8
-	holePunchDisabled          bool
 	holePunchGeneration        uint64
 	holePunchConsecutiveErrors uint32
 	holePunchBackoffUntil      time.Time
-	holePunchBaseBackoff       time.Duration
-	holePunchNowFn             func() time.Time
 	holePunchCompletionVictim  uint32
 	holePunchCompletions       [fileStoreHolePunchCompletionSlots]storeio.FreeExtent
 	holePunchPartials          [fileStoreHolePunchSourceCount]fileStoreHolePunchPartial
@@ -542,34 +329,11 @@ type Table struct {
 	// bounded candidate discovery completes but before either reader-admission
 	// fence is released. Production leaves it nil.
 	holePunchCandidateFenced func()
-
-	// foldParentScratch collects parent-page offsets when fold placement
-	// admission counts the distinct parents of a window near its limit.
-	foldParentScratch []uint64
-
-	retireScratch []storeio.FreeExtent
-	// retireRefScratch mirrors exact PageRefs opportunistically for cache
-	// cleanup. retireScratch remains the authoritative durable/reclaimer list
-	// and may coalesce adjacent refs; this list never affects correctness when
-	// its fixed capacity is exhausted.
-	retireRefScratch      []storeio.PageRef
-	reusable              []storeio.FreeExtent
-	reuseJournal          []storeio.ReuseEdit
-	reusableBlock         *storemem.Block
-	freeExtentIndex       storeio.FreeExtentIndex
-	freeExtentMaxima      []uint64
-	freeScratchBlock      *storemem.Block
-	materializationBlock  *storemem.Block
-	materializationBefore []byte
-	materializationAfter  []byte
-	primaryLeafScratch    []byte
-	// primaryLeafMutationScratch is the second writer-owned leaf buffer plus
-	// row/render workspace used when the structural mutation bridge opens a compressed
-	// leaf for mutation. It must be distinct from primaryLeafScratch because
-	// the decoded view remains the source while that buffer receives the
-	// mutated image.
-	primaryLeafMutationScratch *storeio.PrimaryLeafMutationScratch
-	primaryUnifiedBuilder      *storeio.UnifiedPrimaryLeafBuilder
+	freeExtentIndex          storeio.FreeExtentIndex
+	freeScratchBlock         *storemem.Block
+	materializationBlock     *storemem.Block
+	materializationBefore    []byte
+	materializationAfter     []byte
 	// ingest is IngestSorted's reusable workspace. ingestDeferFlush skips the
 	// per-generation flush of ingest publications inside a redo-owned window,
 	// and structuralCountDelta carries a stager's document-count change into
@@ -581,17 +345,9 @@ type Table struct {
 	primaryUnifiedCanonical    []byte
 	primaryUnifiedCanonicalWS  storeio.CanonicalWorkspace
 	primaryRootScratch         []byte
-	primaryPendingParents      []filePrimaryPendingParent
 	primaryParentBudget        int
 	primaryTailSplit           *primaryTailSplitLineage
 	indexedTailScratch         *indexedTailScratch
-	// primaryTailRetiredRouterBytes tracks immutable resident-router roots that
-	// an already admitted reader may still hold. The existing reader fence clears
-	// this charge when the last such reader is gone, even if no page ref needed
-	// deferred retirement.
-	primaryTailRetiredRouterBytes atomic.Uint64
-	primaryTailCurrentChargeBytes atomic.Uint64
-	primaryTailPeakChargeBytes    atomic.Uint64
 	// primaryTailFallbackOnce suppresses one retry of the volatile-tail lane
 	// after its bounded admission declines, so the checkpoint-group pressure
 	// retry can use the established structural path instead of repeating the
@@ -698,14 +454,6 @@ type Table struct {
 	// it, so keeping its fixed record arena off fileStoreState avoids copying a
 	// multi-kilobyte value into every tiny published state object.
 	inlineFree storeio.InlineFreeDelta
-	// walBackedRetiredBaseline is the reclaimer's cumulative retired bytes
-	// at this member's last WAL-backed checkpoint; see walBackedBudgetExceeded.
-	walBackedRetiredBaseline atomic.Uint64
-	// neverDurableReclaimedBytes is the cumulative length of retired extents
-	// extractNeverDurableRetirements handed straight back to the allocator.
-	// Their writes never reached the device, so no root fences them and they
-	// are not superseded space; walBackedSupersededBytes subtracts them.
-	neverDurableReclaimedBytes atomic.Uint64
 	// walBackedSupersededBeforeUpdate and walBackedSupersededPerUpdate are
 	// owned by the WAL-backed group update path (under the group mutex): the
 	// superseded bytes when the current update began, and a decaying peak of
@@ -713,78 +461,23 @@ type Table struct {
 	walBackedSupersededBeforeUpdate uint64
 	walBackedSupersededPerUpdate    uint64
 	nextInlineFree                  storeio.InlineFreeDelta
-
-	// Durable free-set bookkeeping. freeSegments is the published segment index;
-	// freeIndexPages and freeDeltaPages are the pages the published index and
-	// chain occupy, kept so a fold can retire exactly what it supersedes.
-	// freeDirty marks, per published segment, that its durable page no longer
-	// matches memory, which is what lets a fold rewrite those and carry the rest
-	// forward by reference instead of rewriting the whole image. freePending
-	// holds free-set changes made outside a transaction — reclamation, which is
-	// not rolled back by Abort — and so must survive an aborted commit or those
-	// extents would never be written down.
-
-	freeSegments    []storeio.FreeSegment
-	freeNewSegments []storeio.FreeSegment
-	freeIndexPages  []storeio.PageRef
-	freeNewIndex    []storeio.PageRef
-	freeDeltaPages  []storeio.PageRef
-	freeNewDelta    []storeio.PageRef
-	freeDirty       []bool
-	freeResident    []bool
-	freeNewResident []bool
-	freeReadBack    []bool
-	freeRetired     []bool
-	freeDirtyCount  int
-	freeDirtyAll    bool
-	// freeNamed marks the segments the unfolded delta chain names, which an
-	// open must read to replay it. It is tracked even while freeDirtyAll is
-	// set, and bounds the chain by what an open may load (freeReplayDemand).
-	freeNamed []bool
+	freeDirtyCount                  int
 	// freeReplayFolds counts folds taken only to keep the chain replayable.
-	freeReplayFolds uint64
-	freeFoldRanges  [][2]int
-	freeFoldOrder   []freeFoldSlot
-	// freeFoldEdits are the allocations the last fold made from the free set
-	// after it had cut its segment pages, so they postdate those pages. A
-	// page read back from disk is combined with them before anything trusts
-	// it. freeFoldEditsNext collects the edits of a fold being staged.
-	freeFoldEdits     []storeio.FreeDelta
-	freeFoldEditsNext []storeio.FreeDelta
-	// freeNonResidentRanges is commit-time scratch naming the offset ranges
-	// the last fold left on disk only.
-	freeNonResidentRanges [][2]uint64
-
-	freePending              []storeio.FreeDelta
-	freeDeltas               []storeio.FreeDelta
-	freeSpill                []storeio.FreeDelta
-	freeReclaimed            []storeio.FreeExtent
-	retirementAbsorbed       []storeio.FreeExtent
-	freeFenced               []storeio.FreeExtent
-	freeImageScratch         []storeio.FreeExtent
-	freeAllocMark            []uint32
-	freeAllocStamp           uint32
-	freeSetLimit             int
-	freeResidentBudget       int
-	freeFoldLimit            int
-	freeFencedCapacity       int
-	freeImageScratchCapacity int
-	freeMaxSegments          int
-	freeDeltaPerPage         int
-	freeImagePerPage         int
-	freeIndexPerPage         int
-	freeFoldRequired         bool
-	freeLoaded               bool
-	freeNonResident          int
+	freeReplayFolds  uint64
+	freeFenced       []storeio.FreeExtent
+	freeImageScratch []storeio.FreeExtent
+	freeAllocMark    []uint32
+	freeAllocStamp   uint32
+	freeFoldRequired bool
+	freeLoaded       bool
+	freeNonResident  int
 	// freeImageScratchInUse is a writer-owned assertion spanning the complete
 	// fold plan/stage call. The post-flush hole-punch hook may borrow the same
 	// fixed arena only after this marker clears.
 	freeImageScratchInUse bool
-
 	// batch is the reusable private staging workspace. Every public Update gets
 	// a fresh WriteBatch owner wrapper around it.
 	batch *writeBatchWorkspace
-
 	// Ordered-primary batch scratch. One Update over the primary graph resolves
 	// every mutation, rewrites one frame per touched leaf, and publishes them all
 	// under one generation; these are reset per Update and reused so a batch's
@@ -794,7 +487,6 @@ type Table struct {
 	// batchOldRawArena holds decoded old documents captured during the leaf
 	// merge so exact overlay prep does not re-read them through the graph.
 	batchPrimaryLeaves       []primaryBatchLeaf
-	batchPrimaryMutations    []primaryBatchMutation
 	batchJournalEntries      []storeio.RecoveryBatchEntry
 	batchJournalPlan         storeio.RecoveryBatchPlan // Valid only for the current writer-owned entries.
 	batchPrimaryAdmitted     []storeio.PageRef
@@ -808,7 +500,6 @@ type Table struct {
 	batchPrimaryOverflowVolatile []storeio.PageRef
 	batchPrimaryOverflowDurable  []storeio.PageRef
 	batchPrimaryLeafArena        []byte
-	batchOldRawArena             []byte
 	batchPrimaryReplacements     []storeio.CommonPrimaryUnifiedReplacement
 	batchPrimaryChanges          []storeio.CompactPrimaryChange
 	batchWaitingChanges          []storeio.CompactPrimaryChange
@@ -841,7 +532,342 @@ type Table struct {
 	// batchPrimaryOverflowQuanta counts the batch's overflow pages that are
 	// one allocation quantum long, for fold placement admission.
 	batchPrimaryOverflowQuanta int
+}
 
+// tableIndexes groups secondary, exact-index, full-text, and sidecar build
+// metadata and their writer-owned fold scratch.
+type tableIndexes struct {
+	// tinMu serializes generation-pinned full-text builds; tinBuilds caches
+	// them bounded by generation, each entry holding one build reference.
+	// A snapshot that exposed a build holds its own reference until it
+	// closes, so eviction never invalidates a live reader; tinBases owns the
+	// base files the builds read, each closed by its last reference.
+	tinMu                sync.Mutex
+	tinBuilds            map[uint64]*tinSnapshotBuild
+	tinBases             tinBaseFiles
+	tinSidecarLoaded     bool
+	tinFullBuilds        uint64
+	tinIncrementalBuilds uint64
+	tinPersistedLoads    uint64
+	tinInstalls          uint64
+	tinCompactions       uint64
+	tinLayeredDeclines   uint64          // layered derivations declined for size
+	tinUseClock          uint64          // orders tinBuilds by recency of use
+	tinCompactor         tinCompactor    // layered builds onto scratch bases, off the query path
+	tinSaver             tinSidecarSaver // durable builds to tinSidecarPath, off the query path
+	autoSidecarMu        sync.Mutex
+	autoSidecarPath      string
+	autoSidecarRetired   []*SidecarBundle
+	primaryEpochRetired  []retiredPrimaryExactEpoch
+	// exactTermLinkScratch/exactTileLinkScratch are writer-owned staging for
+	// one mutation's prepared overlay chain heads (fallible prepare,
+	// infallible link at publish).
+	exactTermLinkScratch []primaryExactLink
+	exactTileLinkScratch []primaryExactLink
+	exactPackWire        []byte
+	quietExactScratch    []primaryExactResident
+	foldLeafBuilder      storeio.IndexTermLeafBuilder
+	// fold* slices are the streamed checkpoint fold's writer-owned scratch:
+	// the resolved changed-tile set, per-index entry ordering, per-term
+	// overlay tiles, the flat term/posting builder inputs, and the base-key
+	// arena with its rebind offsets. All transient within one fold call
+	// (AppendIndexTermLeaf copies everything), so reuse is safe and keeps
+	// the steady-state fold free of resolve-side allocation.
+	foldChangedTiles   []primaryExactProbeTile
+	foldEntryScratch   []uint32
+	foldTileScratch    []primaryExactProbeTile
+	foldTermScratch    []storeio.IndexTermLeafTerm
+	foldPostingScratch []storeio.IndexTermLeafPosting
+	foldKeyArena       []byte
+	foldKeyOffsets     []int
+	// foldPlanScratch/foldRunScratch/foldDirtyRunScratch are the dirty-leaf
+	// fold's classification scratch: one plan per touched (index, term), the
+	// rule-1 run decomposition of the current leaf set, and the dirty-run
+	// marks. Transient within one per-index fold pass.
+	foldPlanScratch     []primaryExactFoldPlan
+	foldRunScratch      []int
+	foldDirtyRunScratch []bool
+	// structuralExactReencoded and structuralExactRemoved accumulate, within one
+	// bounded structural transaction, the exact-index contribution of every leaf
+	// the transaction re-encodes plus the buckets it removes outright, so the
+	// affected postings are rebuilt atomically with the tablet (see
+	// structuralRepairPostingsHook). They are writer-owned scratch reset at the
+	// start of each structural transaction.
+	structuralExactReencoded map[storeio.BucketID]*structuralBucketContribution
+	structuralExactRemoved   []storeio.BucketID
+	// structuralExactOld holds the pre-transaction contribution of every
+	// affected bucket whose old leaf image the stager had in hand, so the
+	// structural commit can publish overlay records solely for changed
+	// (term, tile) pairs and fold them with the bounded dirty fold instead
+	// of re-resolving the whole index. structuralExactOldReady reports the
+	// capture is complete for the transaction's affected set; when false
+	// (pressure fallback, empty-leaf reclaim, or a future stager that does
+	// not capture) the commit keeps the full structural rebuild.
+	structuralExactOld      map[storeio.BucketID]*structuralBucketContribution
+	structuralExactOldReady bool
+	structuralScratch       *structuralPostingScratch
+	structuralExactStream   *exactStreamScratch
+	// foldParentScratch collects parent-page offsets when fold placement
+	// admission counts the distinct parents of a window near its limit.
+	foldParentScratch []uint64
+}
+
+// tableTelemetry groups cold atomic counters and latency histograms.
+// All fields are pointer-free so the GC skips this entire region.
+type tableTelemetry struct {
+	// snapshotFullScanCalls counts calls at every public complete-table scan
+	// entry point. The historical field name is retained inside the table so
+	// this instrumentation remains an isolated, mechanically small qualification
+	// aid. Point reads and mutation routing never touch it.
+	snapshotFullScanCalls atomic.Uint64
+	automaticCheckpoints  atomic.Uint64
+	// primaryExactStructuralRebuilds counts exact preparations that fell
+	// back to a full structural index rebuild. Steady insert/delete batches
+	// and splits must not move it: the bucket diff publishes only changed
+	// pairs and folds them with the bounded dirty fold.
+	primaryExactStructuralRebuilds        atomic.Uint64
+	primaryOverlayFolds                   atomic.Uint64
+	primaryOverlayMaterializationAttempts atomic.Uint64
+	primaryOverlayMaterializations        atomic.Uint64
+	primaryOverlayMaterializationFailures atomic.Uint64
+	primaryOverlayFoldNS                  atomicStatsHistogram
+	primaryOverlayPressureFolds           atomic.Uint64
+	primaryOverlaySnapshotFolds           atomic.Uint64
+	primaryOverlayBarrierFolds            atomic.Uint64
+	primaryOverlayCheckpointFolds         atomic.Uint64
+	primaryCompactColumnPatchAttempts     atomic.Uint64
+	primaryCompactColumnPatches           atomic.Uint64
+	concurrentPrimaryScalarPatchAttempts  atomic.Uint64
+	concurrentPrimaryScalarPatches        atomic.Uint64
+	concurrentPrimaryReplaces             atomic.Uint64
+	concurrentPrimaryFallbacks            atomic.Uint64
+	concurrentPrimaryPublishGroups        atomic.Uint64
+	concurrentPrimaryLargestPublishGroup  atomic.Uint64
+	concurrentPrimaryStripeWaitNS         atomicStatsHistogram
+	concurrentPrimaryPublishGroupSize     atomicStatsHistogram
+	retirementPressureCheckpoints         atomic.Uint64
+	materializationAttempts               atomic.Uint64
+	materializationUpdates                atomic.Uint64
+	materializationFallbacks              atomic.Uint64
+	materializationSnapshotSkips          atomic.Uint64
+	materializationBusySkips              atomic.Uint64
+	// journalAcks counts frame-deferred mutations made durable by a single journal
+	// append plus one sync, the redo lane's fast acknowledgement. chainAcks counts
+	// mutations whose durability instead came from a committer root fence — the
+	// snapshot-contended chain path and every forced or explicit checkpoint. The
+	// split is how a bench distinguishes the bounded-append lane from the
+	// full-publication lane at the store level.
+	journalAcks atomic.Uint64
+	chainAcks   atomic.Uint64
+	// journalSyncs counts shared journal syncs a group-commit leader issued;
+	// journalLargestGroup is the most records one such sync covered. JournalAcks
+	// divided by JournalSyncs is the average group size provided by journal
+	// group commit.
+	journalSyncs              atomic.Uint64
+	journalLargestGroup       atomic.Uint32
+	journalGroupRecords       atomicStatsHistogram
+	journalGroupMutations     atomicStatsHistogram
+	journalGroupBytes         atomicStatsHistogram
+	journalGroupSyncNS        atomicStatsHistogram
+	journalStrictSyncs        atomic.Uint64
+	journalStrictRecords      atomic.Uint64
+	journalStrictMutations    atomic.Uint64
+	journalStrictBytes        atomic.Uint64
+	journalStrictSyncNS       atomicStatsHistogram
+	journalDeltaCheckpoints   atomic.Uint64
+	journalDeltaRecords       atomic.Uint64
+	journalDeltaBytes         atomic.Uint64
+	journalDeltaBatchRecords  atomicStatsHistogram
+	journalDeltaBatchBytes    atomicStatsHistogram
+	journalDeltaSyncNS        atomicStatsHistogram
+	journalDeltaFullFallbacks atomic.Uint64
+	primaryLeafSplitRequired  atomic.Uint64
+	primaryEmptyLeaves        atomic.Uint64
+	// Structural-transaction accounting for split and empty-leaf reclaim. The
+	// *MaxNS fields are the observed high-water bounded-transaction latency so a
+	// harness can gate p-max without a full histogram allocation.
+	// primaryBalancedTopologyCuts counts batch topologies that replaced the
+	// canonical cuts with equal-weight cuts.
+	primaryLeafSplits               atomic.Uint64
+	primaryBalancedTopologyCuts     atomic.Uint64
+	primaryEmptyReclaims            atomic.Uint64
+	primaryLeafMerges               atomic.Uint64
+	primaryMacroSplits              atomic.Uint64
+	primaryTabletRoutingRebuilds    atomic.Uint64
+	primaryCatalogLeafSplits        atomic.Uint64
+	primaryCatalogBranchSplits      atomic.Uint64
+	primaryMacroSplitRequired       atomic.Uint64
+	primarySplitMaxNS               atomic.Uint64
+	primaryEmptyReclaimMaxNS        atomic.Uint64
+	primaryStructuralRoutingStaged  atomic.Uint64
+	primaryStructuralRoutingRetired atomic.Uint64
+	// Hole punching is a foreground, post-durability space optimization. The
+	// source cursors, physical-generation guard, and disabled flag are
+	// writer-owned; atomic counters keep the optional filesystem results
+	// independently observable and cheap to sample.
+	holePunchRanges        atomic.Uint64
+	holePunchBytes         atomic.Uint64
+	holePunchSkippedRanges atomic.Uint64
+	holePunchUnsupported   atomic.Uint64
+	holePunchErrors        atomic.Uint64
+	// primaryTailRetiredRouterBytes tracks immutable resident-router roots that
+	// an already admitted reader may still hold. The existing reader fence clears
+	// this charge when the last such reader is gone, even if no page ref needed
+	// deferred retirement.
+	primaryTailRetiredRouterBytes atomic.Uint64
+	primaryTailCurrentChargeBytes atomic.Uint64
+	primaryTailPeakChargeBytes    atomic.Uint64
+	// walBackedRetiredBaseline is the reclaimer's cumulative retired bytes
+	// at this member's last WAL-backed checkpoint; see walBackedBudgetExceeded.
+	walBackedRetiredBaseline atomic.Uint64
+	// neverDurableReclaimedBytes is the cumulative length of retired extents
+	// extractNeverDurableRetirements handed straight back to the allocator.
+	// Their writes never reached the device, so no root fences them and they
+	// are not superseded space; walBackedSupersededBytes subtracts them.
+	neverDurableReclaimedBytes atomic.Uint64
+}
+
+type Table struct {
+	// Read-mostly hot lane (embedded fields + Open-immutable handles used in
+	// package-internal Table composite literals).
+	tableHotRead
+	cache *storeio.PageCache
+	// primaryUnifiedOverlay is the bounded, generation-stamped mutable row
+	// window for compact VCS1 inline puts and tombstones. Its byte arena is carved out of
+	// Options.ResidentBytes; PageCache owns the remainder.
+	primaryUnifiedOverlay *primaryUnifiedOverlay
+	// readEpochs is the direct-read fast path's reader registry. A point read
+	// claims one epoch slot instead of a snapshot-gate round trip plus a
+	// mutex-guarded generation lease; long-lived Snapshots keep their leases.
+	// Writer-side decisions that consult reader presence must combine both
+	// tables (anyActiveReaders) inside a reader fence.
+	readEpochs    *storeio.ReadEpochs
+	leases        *storeio.GenerationLeases
+	storeID       [16]byte
+	file          *os.File
+	readFile      *os.File
+	writeFile     *os.File
+	committer     *storeio.Committer
+	reclaimer     *storeio.ExtentReclaimer
+	pageValidator *fileStorePageValidator
+	syncCounters  *storeio.SyncCounters
+	syncDeferral  *storeio.SyncDeferral
+	// primaryConcurrentStripes serialize the shared size/accounting state of one
+	// routed leaf. The full BucketID is mixed before selecting a stripe, so leaves
+	// inside one tablet do not collapse onto one writer token.
+	primaryConcurrentStripes *[primaryConcurrentStripeCount]primaryConcurrentStripe
+	// primaryConcurrentContexts is a fixed-count pool of writer-private JSON
+	// tape/canonicalization workspaces. It is nil for tables that cannot use
+	// the concurrent overlay lane.
+	primaryConcurrentContexts *primaryConcurrentContextPool
+	directRead                bool
+	directWrite               bool
+	// Set at construction, before any readers can observe the first root.
+	syncPointCuts bool
+	options       normalizedFileStoreOptions
+
+	// Cache-line pad isolating read-mostly fields from write-lane mutations.
+	_ [64]byte
+
+	// Write lane (embedded write/free-log/scratch fields + literal fields).
+	tableWriteLane
+	// mutationCombiner is a short, bounded arrival lane for synchronous
+	// unindexed primary mutations. It shares one journal barrier across a
+	// contended group and hands the group to the existing atomic Update path.
+	mutationCombiner     *primaryMutationCombiner
+	pendingVisible       []*fileStoreState
+	journal              *storeio.RecoveryJournal
+	holePunchDisabled    bool
+	holePunchBaseBackoff time.Duration
+	holePunchNowFn       func() time.Time
+	retireScratch        []storeio.FreeExtent
+	// retireRefScratch mirrors exact PageRefs opportunistically for cache
+	// cleanup. retireScratch remains the authoritative durable/reclaimer list
+	// and may coalesce adjacent refs; this list never affects correctness when
+	// its fixed capacity is exhausted.
+	retireRefScratch   []storeio.PageRef
+	reusable           []storeio.FreeExtent
+	reuseJournal       []storeio.ReuseEdit
+	reusableBlock      *storemem.Block
+	freeExtentMaxima   []uint64
+	primaryLeafScratch []byte
+	// primaryLeafMutationScratch is the second writer-owned leaf buffer plus
+	// row/render workspace used when the structural mutation bridge opens a compressed
+	// leaf for mutation. It must be distinct from primaryLeafScratch because
+	// the decoded view remains the source while that buffer receives the
+	// mutated image.
+	primaryLeafMutationScratch *storeio.PrimaryLeafMutationScratch
+	primaryUnifiedBuilder      *storeio.UnifiedPrimaryLeafBuilder
+	primaryPendingParents      []filePrimaryPendingParent
+	freeSegments               []storeio.FreeSegment
+	freeNewSegments            []storeio.FreeSegment
+	freeIndexPages             []storeio.PageRef
+	freeNewIndex               []storeio.PageRef
+	freeDeltaPages             []storeio.PageRef
+	freeNewDelta               []storeio.PageRef
+	freeDirty                  []bool
+	freeResident               []bool
+	freeNewResident            []bool
+	freeReadBack               []bool
+	freeRetired                []bool
+	freeDirtyAll               bool
+	// freeNamed marks the segments the unfolded delta chain names, which an
+	// open must read to replay it. It is tracked even while freeDirtyAll is
+	// set, and bounds the chain by what an open may load (freeReplayDemand).
+	freeNamed      []bool
+	freeFoldRanges [][2]int
+	freeFoldOrder  []freeFoldSlot
+	// freeFoldEdits are the allocations the last fold made from the free set
+	// after it had cut its segment pages, so they postdate those pages. A
+	// page read back from disk is combined with them before anything trusts
+	// it. freeFoldEditsNext collects the edits of a fold being staged.
+	freeFoldEdits     []storeio.FreeDelta
+	freeFoldEditsNext []storeio.FreeDelta
+	// freeNonResidentRanges is commit-time scratch naming the offset ranges
+	// the last fold left on disk only.
+	freeNonResidentRanges    [][2]uint64
+	freePending              []storeio.FreeDelta
+	freeDeltas               []storeio.FreeDelta
+	freeSpill                []storeio.FreeDelta
+	freeReclaimed            []storeio.FreeExtent
+	retirementAbsorbed       []storeio.FreeExtent
+	freeSetLimit             int
+	freeResidentBudget       int
+	freeFoldLimit            int
+	freeFencedCapacity       int
+	freeImageScratchCapacity int
+	freeMaxSegments          int
+	freeDeltaPerPage         int
+	freeImagePerPage         int
+	freeIndexPerPage         int
+	batchPrimaryMutations    []primaryBatchMutation
+	batchOldRawArena         []byte
+
+	// Cache-line pad isolating write-lane churn from index metadata.
+	_ [64]byte
+
+	// Secondary, exact, full-text, and sidecar index metadata.
+	tableIndexes
+	tinSidecarPath string
+	// primaryEpoch is the resident exact-index epoch: the immutable fold base
+	// (encoded term leaves plus flat live table) under the generation-stamped
+	// overlay. Non-nil only for an indexed ordered-primary table. The
+	// pointer is swapped whole under
+	// the writer/snapshotGate discipline at fold points; between folds the
+	// exclusive writer appends overlay records inside the publish fence.
+	// Retired epochs wait on the generation-keyed pending list until the
+	// reclaim floor passes them, then recycle through the pool so steady-state
+	// fold cycles reuse overlay storage instead of allocating it.
+	primaryEpoch     *primaryExactEpoch
+	primaryEpochPool []*primaryExactEpoch
+
+	// Cache-line pad isolating index metadata from cold telemetry counters.
+	_ [64]byte
+
+	// Cold pointer-free telemetry counters and histograms.
+	tableTelemetry
+
+	// Pointer-free LZ4 compressor tail outside the GC scan prefix.
 	// The writer reuses this workspace across exact index folds. Keep the
 	// pointer-free LZ4 compressor outside the GC scan prefix.
 	exactPackEncoder storeio.PrimaryExactPackEncoder
