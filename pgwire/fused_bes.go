@@ -336,9 +336,12 @@ func (s *session) execFusedDirectDML(
 		s.endCancelable()
 		return false, nil
 	}
+	var stats *stmtStatsRegistry
 	var execStart time.Time
-	if s.server != nil && s.server.stmtStats != nil {
-		execStart = time.Now()
+	if s.server != nil {
+		if stats = s.server.stmtStats; stats != nil {
+			execStart = time.Now()
+		}
 	}
 
 	affected, handled, derr := de.ExecDirectPGv3Int64(s.operationContext(), params, nParams)
@@ -361,8 +364,8 @@ func (s *session) execFusedDirectDML(
 		s.endCancelable()
 		return true, asPGErrorIn(derr, stmt.sql)
 	}
-	if s.server != nil && s.server.stmtStats != nil {
-		s.server.recordStatementStatForPrepared(stmt, s.database, s.user, time.Since(execStart), affected)
+	if stats != nil {
+		stats.recordForPreparedShard(stmt, s.database, s.user, uint64(s.pid), time.Since(execStart), affected)
 	}
 
 	w := s.w
@@ -402,9 +405,12 @@ func (s *session) execFusedDirect(
 		s.endCancelable()
 		return false, nil
 	}
+	var stats *stmtStatsRegistry
 	var execStart time.Time
-	if s.server != nil && s.server.stmtStats != nil {
-		execStart = time.Now()
+	if s.server != nil {
+		if stats = s.server.stmtStats; stats != nil {
+			execStart = time.Now()
+		}
 	}
 
 	f := &s.fusedFlusher
@@ -461,8 +467,8 @@ func (s *session) execFusedDirect(
 		s.endCancelable()
 		return true, asPGErrorIn(werr, stmt.sql)
 	}
-	if s.server != nil && s.server.stmtStats != nil {
-		s.server.recordStatementStatForPrepared(stmt, s.database, s.user, time.Since(execStart), rows)
+	if stats != nil {
+		stats.recordForPreparedShard(stmt, s.database, s.user, uint64(s.pid), time.Since(execStart), rows)
 	}
 
 	// Fast single-packet reply: keep BindComplete + DataRows + CommandComplete
