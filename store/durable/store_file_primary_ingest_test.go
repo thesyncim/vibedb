@@ -644,3 +644,186 @@ func TestIngestSortedIndexedLeavesPostLoadHeadroom(t *testing.T) {
 	checkIngestContent(t, coll, model)
 	assertFoldMatchesRebuild(t, coll, "post-load")
 }
+
+// TestIngestSortedIncrementalCapsUnindexedLeafRowsAndBalancesSplits verifies
+// that an empty-table unindexed bulk ingest retains wide stripes (> 256 rows),
+// while incremental random-PK merges into a non-empty unindexed table cap
+// rewritten leaves at CommonPrimaryLeafWideSlots (256), split overflowing
+// leaves evenly without (256, 1) splinters, and match the reference map across
+// reopen.
+func TestIngestSortedIncrementalCapsUnindexedLeafRowsAndBalancesSplits(t *testing.T) {
+	options := ingestTestOptions()
+	coll, file, path := newIngestTable(t, options)
+	r := rand.New(rand.NewSource(20261224))
+	model := map[string]string{}
+
+	// Phase 1: empty-table initial load keeps wide unindexed stripes.
+	initial := make([]ingestRow, 0, 1200)
+	for i := range 1200 {
+		k := ingestKey(i * 4)
+		v := ingestValue(r, i, 40)
+		initial = append(initial, ingestRow{key: k, value: v})
+		model[k] = v
+	}
+	if _, err := coll.IngestSorted(&sliceIngestSource{rows: initial}); err != nil {
+		t.Fatalf("initial ingest: %v", err)
+	}
+	maxInitial := ingestMaxLeafRows(t, coll)
+	if maxInitial <= storeio.CommonPrimaryLeafWideSlots {
+		t.Fatalf("initial empty-table max leaf rows = %d, want > %d", maxInitial, storeio.CommonPrimaryLeafWideSlots)
+	}
+	checkIngestContent(t, coll, model)
+
+	// Phase 2: incremental random-PK batches into a fresh non-empty table
+	// cap leaves at <= 256 rows and avoid splinter leaves.
+	incOpts := ingestTestOptions()
+	inc, incFile, incPath := newIngestTable(t, incOpts)
+	incModel := map[string]string{}
+
+	seed := make([]ingestRow, 0, 200)
+	for i := range 200 {
+		k := ingestKey(i * 100)
+		v := ingestValue(r, i, 40)
+		seed = append(seed, ingestRow{key: k, value: v})
+		incModel[k] = v
+	}
+	if _, err := inc.IngestSorted(&sliceIngestSource{rows: seed}); err != nil {
+		t.Fatalf("seed ingest: %v", err)
+	}
+	const batches = 40
+	const batchRows = 80
+	for b := range batches {
+		run := buildIngestRun(r, incModel, 25000, batchRows, 40, 0)
+		if _, err := inc.IngestSorted(&sliceIngestSource{rows: run}); err != nil {
+			t.Fatalf("incremental batch %d: %v", b, err)
+		}
+	}
+	maxInc, minInc, leaves := ingestLeafRowBounds(t, inc)
+	if maxInc > storeio.CommonPrimaryLeafWideSlots {
+		t.Fatalf("incremental max leaf rows = %d, want <= %d", maxInc, storeio.CommonPrimaryLeafWideSlots)
+	}
+	if leaves > 0 && float64(len(incModel))/float64(leaves) < 64 {
+		t.Fatalf("incremental leaves fragmented: rows=%d leaves=%d avg=%.1f min=%d max=%d",
+			len(incModel), leaves, float64(len(incModel))/float64(leaves), minInc, maxInc)
+	}
+	checkIngestContent(t, inc, incModel)
+
+	if err := inc.Close(); err != nil {
+		t.Fatalf("close inc: %v", err)
+	}
+	if err := incFile.Close(); err != nil {
+		t.Fatalf("close incFile: %v", err)
+	}
+	reopenedFile, err := os.OpenFile(incPath, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("reopen file: %v", err)
+	}
+	defer reopenedFile.Close()
+	reopened, err := Open(reopenedFile, incOpts)
+	if err != nil {
+		t.Fatalf("reopen table: %v", err)
+	}
+	defer reopened.Close()
+	checkIngestContent(t, reopened, incModel)
+
+	_ = coll.Close()
+	_ = file.Close()
+	_ = path
+}
+
+// TestIngestSortedIncrementalRedoOwnedReopen exercises multi-batch random-PK
+// inserts, replaces, and deletes inside redo-owned windows with periodic
+// CheckpointRedoOwned/EndRedoOwned and store reopen verification.
+func TestIngestSortedIncrementalRedoOwnedReopen(t *testing.T) {
+	options := syncPrimaryJournalTestOptions()
+	options.MaxBatchDocuments = 64
+	coll, file, path := newIngestTable(t, options)
+	r := rand.New(rand.NewSource(991122))
+	model := map[string]string{}
+
+	for round := range 20 {
+		if err := coll.BeginRedoOwned(); err != nil {
+			t.Fatalf("round %d BeginRedoOwned: %v", round, err)
+		}
+		run := buildIngestRun(r, model, 6000, 100, 48, 0)
+		if _, err := coll.IngestSorted(&sliceIngestSource{rows: run}); err != nil {
+			t.Fatalf("round %d IngestSorted: %v", round, err)
+		}
+		if err := coll.CheckpointRedoOwned(); err != nil {
+			t.Fatalf("round %d CheckpointRedoOwned: %v", round, err)
+		}
+		if err := coll.EndRedoOwned(); err != nil {
+			t.Fatalf("round %d EndRedoOwned: %v", round, err)
+		}
+		if round%5 == 4 {
+			if err := coll.Close(); err != nil {
+				t.Fatalf("round %d Close: %v", round, err)
+			}
+			if err := file.Close(); err != nil {
+				t.Fatalf("round %d file.Close: %v", round, err)
+			}
+			var err error
+			file, err = os.OpenFile(path, os.O_RDWR, 0o600)
+			if err != nil {
+				t.Fatalf("round %d reopen file: %v", round, err)
+			}
+			coll, err = Open(file, options)
+			if err != nil {
+				t.Fatalf("round %d Open: %v", round, err)
+			}
+			checkIngestContent(t, coll, model)
+		}
+	}
+	checkIngestContent(t, coll, model)
+	_ = coll.Close()
+	_ = file.Close()
+}
+
+func ingestMaxLeafRows(t *testing.T, coll *Table) int {
+	t.Helper()
+	maxRows, _, _ := ingestLeafRowBounds(t, coll)
+	return maxRows
+}
+
+func ingestLeafRowBounds(t *testing.T, coll *Table) (maxRows, minRows, leaves int) {
+	t.Helper()
+	minRows = int(^uint(0) >> 1)
+	state := coll.state.Load()
+	if state == nil {
+		t.Fatal("nil state")
+	}
+	router := coll.primaryRouter.Load()
+	if router == nil {
+		t.Fatal("nil router")
+	}
+	for rank := range router.Len() {
+		route, ok := router.RouteAtRank(rank)
+		if !ok {
+			t.Fatalf("missing route %d", rank)
+		}
+		lease, err := coll.cache.Acquire(route.Ref)
+		if err != nil {
+			t.Fatalf("acquire leaf %d: %v", rank, err)
+		}
+		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+			lease.Header(), lease.Payload(), coll.storeID, route.Bucket,
+		)
+		if !ok {
+			lease.Release()
+			t.Fatalf("corrupt leaf %d", rank)
+		}
+		n := stripe.Len()
+		lease.Release()
+		leaves++
+		if n > maxRows {
+			maxRows = n
+		}
+		if n < minRows {
+			minRows = n
+		}
+	}
+	if leaves == 0 {
+		minRows = 0
+	}
+	return maxRows, minRows, leaves
+}
