@@ -130,6 +130,8 @@ type txTable struct {
 	highWaterBytes int
 	keyChunk       []byte
 	keyChunks      [][]byte
+	docChunk       []byte
+	docChunks      [][]byte
 	truncated      bool
 	copySorted     bool
 	copyBulk       bool
@@ -422,6 +424,21 @@ func resetTableState(
 	existenceScratch := state.existenceScratch[:0]
 	serialReadArena := state.serialReadArena[:0]
 	keyChunk := state.keyChunk[:0]
+	docChunk := state.docChunk
+	if len(docChunk) != 0 || len(state.docChunks) != 0 {
+		// Pooled mutation structs may reference slices inside docChunk; drop
+		// those slice headers before rewinding the arena for reuse.
+		for _, m := range reusable.entries {
+			m.bytes = nil
+		}
+		reusable.retained = 0
+		docChunk = docChunk[:0]
+	}
+	if cap(docChunk) > 256<<10 {
+		docChunk = nil
+	}
+	clear(state.docChunks)
+	docChunks := state.docChunks[:0]
 	validationTape := state.validationTape[:0]
 	releaseCopySlab(state.copySlab)
 	*state = txTable{
@@ -448,6 +465,8 @@ func resetTableState(
 		existenceScratch: existenceScratch,
 		serialReadArena:  serialReadArena,
 		keyChunk:         keyChunk,
+		docChunks:        docChunks,
+		docChunk:         docChunk,
 		validationTape:   validationTape,
 	}
 	state.writes.reset(allocatePending)
@@ -2219,14 +2238,45 @@ func (t *tx) spillWrites(state *txTable) error {
 
 // setMutationDocument replaces entry's row image with a copy of document, or
 // clears it for a delete. A replacement that fits the existing buffer reuses
-// it in place.
+// it in place; otherwise bytes are appended into the table's geometric
+// transaction arena to avoid one heap allocation per staged row.
 func (s *txTable) setMutationDocument(entry *txMutation, document []byte, remove bool) {
 	entry.remove = remove
 	if remove {
 		entry.bytes = nil
 		return
 	}
-	entry.bytes = append(entry.bytes[:0], document...)
+	if len(document) == 0 {
+		entry.bytes = entry.bytes[:0]
+		return
+	}
+	if cap(entry.bytes) >= len(document) {
+		entry.bytes = append(entry.bytes[:0], document...)
+		return
+	}
+	if cap(s.docChunk)-len(s.docChunk) < len(document) {
+		if cap(s.docChunk) != 0 {
+			s.docChunks = append(s.docChunks, s.docChunk)
+		}
+		next := cap(s.docChunk) * 2
+		if next < 4096 {
+			next = 4096
+		}
+		if next < len(document) {
+			next = len(document)
+		}
+		remaining := s.limits.MaxBatchBytes - s.stagedBytes
+		if remaining > 0 && next > remaining {
+			next = remaining
+		}
+		if next < len(document) {
+			next = len(document)
+		}
+		s.docChunk = make([]byte, 0, next)
+	}
+	start := len(s.docChunk)
+	s.docChunk = append(s.docChunk, document...)
+	entry.bytes = s.docChunk[start:len(s.docChunk):len(s.docChunk)]
 }
 
 // ownMutationKey moves an ephemeral statement key into append-only
@@ -2926,7 +2976,7 @@ func (c *conn) keepTable(spare *txTable) {
 		return
 	}
 	// One large batch must not pin its overlay on an idle connection.
-	if spare.highWaterBytes > 64<<10 || spare.highWaterKeys > maxReusableMutations || cap(spare.keyChunk) > 64<<10 || cap(spare.existenceScratch) > 64<<10 || cap(spare.validationTape) > 4096 {
+	if spare.highWaterBytes > 64<<10 || spare.highWaterKeys > maxReusableMutations || cap(spare.keyChunk) > 64<<10 || cap(spare.docChunk) > 256<<10 || cap(spare.existenceScratch) > 64<<10 || cap(spare.validationTape) > 4096 {
 		return
 	}
 	c.tableSpare = append(c.tableSpare, spare)

@@ -1678,6 +1678,11 @@ func canonicalCatalogPath(path string) (string, error) {
 	return filepath.Join(resolvedParent, filepath.Base(absolute)), nil
 }
 
+// defaultSQLMaxBatchDocuments sets the default durable WriteBatch document
+// bound for non-replicated SQL tables so 256-row multi-row INSERT batches
+// commit directly without spilling to .txspill.
+const defaultSQLMaxBatchDocuments = 256
+
 func durableOptions(t *table) durable.Options {
 	options := durable.Options{
 		Table: store.Options{Schema: t.schema},
@@ -1685,6 +1690,7 @@ func durableOptions(t *table) durable.Options {
 		// durable. Replacement rebuilds use bounded WriteBatch chunks under this
 		// same contract; batching changes barrier count, not durability semantics.
 		Durability:                 durable.DurabilitySync,
+		MaxBatchDocuments:          defaultSQLMaxBatchDocuments,
 		SealedRecoveryJournalBytes: t.meta.SealedRecoveryJournalBytes,
 		PortableSealedCapacity:     t.meta.SealedRecoveryJournalBytes != 0,
 	}
