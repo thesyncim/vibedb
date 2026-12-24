@@ -1361,23 +1361,19 @@ func (s *stmt) tryExecPGFTSCount(ctx context.Context, args []any) (sqldriver.Row
 	if w == nil {
 		w = pgftsBP128Pool.Get().(*pgftsBP128Worker)
 	}
-	hits, handled, bpErr := bp.SearchBM25ExactInto(q, bp.NumDocs(), w.hits[:0], &w.bpScratch)
-	w.hits = hits
+	var count int64
+	var handled bool
+	var bpErr error
+	if !entry.bp128HasDead {
+		count, handled, bpErr = bp.CountExactInto(q, &w.bpScratch, nil)
+	} else {
+		count, handled, bpErr = bp.CountExactInto(q, &w.bpScratch, entry.bp128IsDeadLocked)
+	}
 	if bpErr != nil || !handled {
 		entry.mu.RUnlock()
 		pgftsBP128Pool.Put(w)
 		c.db.mu.RUnlock()
 		return nil, false, nil
-	}
-	var count int64
-	if !entry.bp128HasDead {
-		count = int64(len(hits))
-	} else {
-		for i := range hits {
-			if !entry.bp128IsDeadLocked(hits[i].DocID) {
-				count++
-			}
-		}
 	}
 	entry.mu.RUnlock()
 	pgftsBP128Pool.Put(w)
