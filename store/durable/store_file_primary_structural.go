@@ -905,7 +905,11 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 	txBase := state
 	txFileEnd := state.fileEnd
 	txNextLogicalID := state.root.NextLogicalID
-	if c.absorbOverlayStructuralPendingParent {
+	// Memory-only leaves extend the visible file end past the last byte written.
+	// Allocating from the visible end would publish a root whose file end names
+	// space no write ever reaches, and that root is rejected at the next open.
+	if c.absorbOverlayStructuralPendingParent ||
+		(c.primaryUnifiedOverlay != nil && c.primaryUnifiedOverlay.ramSplitActive.Load()) {
 		if base := c.primaryCheckpointBaseState(); base != nil {
 			txBase = base
 			txFileEnd = base.fileEnd

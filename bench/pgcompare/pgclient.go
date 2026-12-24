@@ -314,6 +314,10 @@ func (c *PGClient) drainUntilReady() (int64, error) {
 	for {
 		typ, body, err := c.readMsg()
 		if err != nil {
+			// A FATAL ErrorResponse precedes the close: report it, not the EOF.
+			if firstErr != nil {
+				return rows, firstErr
+			}
 			return rows, err
 		}
 		switch typ {

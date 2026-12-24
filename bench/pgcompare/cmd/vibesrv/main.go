@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"runtime/pprof"
 	"sync"
 	"syscall"
 
@@ -26,6 +27,7 @@ func main() {
 	unixSock := flag.String("unix-sock", "", "optional AF_UNIX socket listen path")
 	dir := flag.String("dir", "", "database directory")
 	walSyncMethod := flag.String("wal-sync-method", "auto", "WAL sync method: auto, fsync, fdatasync, or fsync_writethrough")
+	cpuProfile := flag.String("cpuprofile", "", "write a CPU profile of the serving phase to this file")
 	flag.Parse()
 	if m, err := pageio.ParseWALSyncMethod(*walSyncMethod); err != nil {
 		fmt.Fprintf(os.Stderr, "vibesrv: %v\n", err)
@@ -84,6 +86,19 @@ func main() {
 			os.Exit(1)
 		}
 		defer os.Remove(*unixSock)
+	}
+	if *cpuProfile != "" {
+		f, err := os.Create(*cpuProfile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "vibesrv: cpuprofile: %v\n", err)
+			os.Exit(1)
+		}
+		defer f.Close()
+		if err := pprof.StartCPUProfile(f); err != nil {
+			fmt.Fprintf(os.Stderr, "vibesrv: cpuprofile: %v\n", err)
+			os.Exit(1)
+		}
+		defer pprof.StopCPUProfile()
 	}
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
