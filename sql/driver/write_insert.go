@@ -301,6 +301,17 @@ func encodeFlatInsertDocumentWithExprs(
 	return encodeFlatInsertDocumentWithExprsInto(nil, nil, src, insert, row, args, maxDocumentBytes, env, meta, nil, nil)
 }
 
+func matchDirectJSONLiteralCast(expr *sqlast.ScalarExpr, args []any) (string, bool) {
+	if expr == nil || expr.Kind != sqlast.ScalarCast || expr.Cast != sqlast.ScalarCastJSON {
+		return "", false
+	}
+	raw, ok := directScalarStringArg(expr.Left, args)
+	if !ok {
+		return "", false
+	}
+	return raw, true
+}
+
 func encodeFlatInsertDocumentWithExprsInto(
 	dst []byte,
 	ordinals []uint32,
@@ -318,7 +329,7 @@ func encodeFlatInsertDocumentWithExprsInto(
 		return dst, errors.New("vibedb: internal flat INSERT shape is incomplete")
 	}
 	nCols := len(insert.Columns)
-	var exprMapBuf [16]int
+	var exprMapBuf [32]int
 	var exprMap []int
 	if nCols <= len(exprMapBuf) {
 		exprMap = exprMapBuf[:nCols]
@@ -331,6 +342,10 @@ func encodeFlatInsertDocumentWithExprsInto(
 		if i < len(row.Exprs) && row.Exprs[i] != nil {
 			if _, direct := matchDirectToTSVector(row.Exprs[i], args); direct {
 				exprMap[i] = -2 // sentinel: direct in-process to_tsvector
+				continue
+			}
+			if raw, direct := matchDirectJSONLiteralCast(row.Exprs[i], args); direct && vibejson.Valid(byteview.Bytes(raw)) {
+				exprMap[i] = -3 // sentinel: direct in-process json/jsonb literal cast
 				continue
 			}
 			exprMap[i] = len(cols)
@@ -399,6 +414,11 @@ func encodeFlatInsertDocumentWithExprsInto(
 				return dst[:start], errors.New("vibedb: direct to_tsvector evaluation failed")
 			}
 			dst = appendJSONString(dst, byteview.String(tsvBuf))
+			continue
+		}
+		if exprMap[i] == -3 {
+			raw, _ := directScalarStringArg(row.Exprs[i].Left, args)
+			dst = append(dst, strings.TrimSpace(raw)...)
 			continue
 		}
 		if exprMap[i] >= 0 {
