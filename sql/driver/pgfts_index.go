@@ -677,6 +677,60 @@ func (e *pgftsIndexEntry) killBP128DeltaIDLocked(oldID uint64, key string) {
 	e.deadDocs++
 }
 
+func (e *pgftsIndexEntry) upsertDeltaTSVLocked(key string, tsv *pgfts.TSVector, knownNew bool) {
+	if tsv == nil || len(tsv.Entries) == 0 {
+		if !knownNew {
+			e.deleteDeltaKeyLocked(key)
+		}
+		return
+	}
+	if !knownNew {
+		if oldID := e.lookupDocIDNoTINLocked(key); oldID > 0 {
+			e.killBP128DeltaIDLocked(oldID, key)
+		}
+	}
+	e.nextDocID++
+	docID := e.nextDocID
+	ownedKey := strings.Clone(key)
+	e.docIDToKey = append(e.docIDToKey, ownedKey)
+	if e.bp128DeltaKeys == nil {
+		e.bp128DeltaKeys = make(map[string]uint64, 16)
+	}
+	e.bp128DeltaKeys[ownedKey] = docID
+	if e.keyToDocID != nil {
+		e.keyToDocID[ownedKey] = docID
+	}
+	delta := e.ensureBP128DeltaLocked()
+	delta.AddTSVector(tsv)
+	e.bp128DirtyOps++
+	e.dirty = true
+	e.dirtyOps++
+	if delta.ShouldMerge(pgfts.DefaultBP128DeltaMaxDocs) {
+		e.mergeBP128DeltaLocked()
+	}
+}
+
+func (d *database) pgftsOnPutNewTSVLocked(tableName string, t *table, key string, colPath string, tsv *pgfts.TSVector, doc []byte) {
+	if d.pgftsIdx == nil || !d.pgftsIdx.hasTableIndexes(tableName) {
+		return
+	}
+	for _, e := range d.pgftsIdx.tableEntries(tableName) {
+		e.mu.Lock()
+		if e.canUseBP128DeltaLocked() {
+			if e.meta.ColumnPath == colPath && tsv != nil {
+				e.upsertDeltaTSVLocked(key, tsv, true)
+			} else {
+				e.upsertDeltaDocLocked(key, doc, true)
+			}
+			e.mu.Unlock()
+			continue
+		}
+		e.ensureTINLoadedLocked(t)
+		e.upsertDocLocked(key, doc)
+		e.mu.Unlock()
+	}
+}
+
 func (e *pgftsIndexEntry) upsertDeltaDocLocked(key string, doc []byte, knownNew bool) {
 	var hasStr bool
 	var err error

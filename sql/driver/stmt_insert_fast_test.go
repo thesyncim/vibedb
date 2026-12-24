@@ -177,3 +177,93 @@ func TestParseSimpleInsertLiteralAndZeroAllocs(t *testing.T) {
 		t.Fatalf("parseSimpleInsertLiteral allocated %.2f allocs/run, want 0", allocs)
 	}
 }
+
+func TestSimpleInsertDirectGenAndNoKeyMap(t *testing.T) {
+	// Parser checks for generated to_tsvector expression.
+	for _, okCase := range []string{
+		`to_tsvector('english', body)`,
+		`  TO_TSVECTOR ( 'simple' , doc_text ) `,
+		`to_tsvector('portuguese', content)`,
+	} {
+		if _, col, ok := parseSimpleToTSVectorGenExpr(okCase); !ok || col == "" {
+			t.Fatalf("expected accept for %q, got ok=%v col=%q", okCase, ok, col)
+		}
+	}
+	for _, badCase := range []string{
+		`to_tsvector('english', immutable_unaccent(body))`,
+		`setweight(to_tsvector('english', body), 'A')`,
+		`to_tsvector('unknown_cfg', body)`,
+		`to_tsvector(body)`,
+		`lower(body)`,
+	} {
+		if _, _, ok := parseSimpleToTSVectorGenExpr(badCase); ok {
+			t.Fatalf("expected reject for %q", badCase)
+		}
+	}
+
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "direct_gen.vdb")
+	rawConn, err := (Driver{}).Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	c := rawConn.(*conn)
+	defer c.Close()
+
+	for _, q := range []string{
+		`CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, body TEXT NOT NULL, tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', body)) STORED)`,
+		`CREATE INDEX items_grp_idx ON items (grp)`,
+		`CREATE INDEX items_tsv_gin ON items USING gin (tsv)`,
+	} {
+		if _, err := c.ExecContext(ctx, q, nil); err != nil {
+			t.Fatalf("ddl %q: %v", q, err)
+		}
+	}
+	// Seed rows in non-lexicographic order so docIDBaseSorted is 0.
+	tx, err := c.BeginTx(ctx, sqldriver.TxOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 50; i++ {
+		q := fmt.Sprintf(`INSERT INTO items (id, grp, val, body) VALUES (%d, %d, %d, 'distributed consensus raft')`, i, i%5, i*3)
+		if _, err := c.ExecContext(ctx, q, nil); err != nil {
+			t.Fatalf("seed %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build BP128 and release duplicate tin.Index + keyToDocID.
+	entry := c.db.pgftsIdx.lookup("items", "/tsv")
+	if entry == nil {
+		t.Fatal("missing pgfts entry")
+	}
+	c.db.mu.RLock()
+	tbl := c.db.tables["items"]
+	c.db.mu.RUnlock()
+	entry.ensureBP128(tbl)
+	entry.mu.Lock()
+	entry.releaseRedundantTINLocked()
+	entry.mu.Unlock()
+
+	// Single-row autocommit INSERT must succeed via direct path WITHOUT reviving tin.Index OR keyToDocID!
+	for i := 51; i <= 60; i++ {
+		q := fmt.Sprintf(`INSERT INTO items (id, grp, val, body) VALUES (%d, %d, %d, 'quorum leader novelterm')`, i, i%5, i*7)
+		if _, err := c.ExecContext(ctx, q, nil); err != nil {
+			t.Fatalf("direct insert %d: %v", i, err)
+		}
+	}
+	entry.mu.RLock()
+	if entry.idx != nil || entry.keyToDocID != nil || entry.bp128Stale {
+		entry.mu.RUnlock()
+		t.Fatalf("direct insert revived sidecar structures: idx=%v keyMap=%v stale=%v",
+			entry.idx != nil, entry.keyToDocID != nil, entry.bp128Stale)
+	}
+	entry.mu.RUnlock()
+
+	// Literal kind mismatch must fall back cleanly instead of reusing the cached int plan.
+	if _, err := c.ExecContext(ctx, `INSERT INTO items (id, grp, val, body) VALUES (999, 'not_an_int', 1, 'bad type')`, nil); err == nil {
+		t.Fatal("expected error for mismatched literal kind on grp")
+	}
+}
