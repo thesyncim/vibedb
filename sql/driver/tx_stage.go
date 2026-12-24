@@ -84,6 +84,13 @@ const (
 // txStageIndexTermBytes bounds the term bytes one row adds to one index.
 const txStageIndexTermBytes = 512
 
+// txStageSortedIngestMinRows avoids external-sorting and bottom-up leaf
+// rewriting on small incremental batches (such as 100-row multi-row INSERT
+// statements). Smaller batches apply through bounded Update chunks so
+// primaryUnifiedOverlay absorbs them across commits instead of flushing on
+// every batch.
+const txStageSortedIngestMinRows = 256
+
 // txStageFenceBytes is the applied volume between fences: the most a crash
 // replays, and how often space is released. Tests lower it.
 var txStageFenceBytes uint64 = 1 << 30
@@ -224,10 +231,14 @@ func (t *tx) commitSpillStage(dirty []commitDirtyTable) error {
 		// Derived-index hooks read the write set after apply; a set
 		// sealed from the heap keeps its heap copy for them.
 		reclaim := state.writes.spill == nil || !d.stageHasDerivedIndexesLocked(dirty[i].name)
-		// Sorted ingest applies the validated final image in one merge,
-		// unique indexes included; the chunk path must free every moved
-		// unique value before it is written again.
-		ingest := txStageSortedIngest && dirty[i].table.collection.CanIngestSorted()
+		// Sorted ingest applies large validated final images in one merge,
+		// unique indexes included; small batches use bounded Update chunks to
+		// avoid external-sorting and flushing primaryUnifiedOverlay per commit.
+		// On the chunk path, unique tables must free every moved unique value
+		// before it is written again.
+		ingest := txStageSortedIngest &&
+			set.count > txStageSortedIngestMinRows &&
+			dirty[i].table.collection.CanIngestSorted()
 		unique := !ingest && metaHasUniqueIndex(meta)
 		if ingest && !set.ascending {
 			// The external sort's runs and the order region. Sorted rows
@@ -791,9 +802,18 @@ func (d *database) applyStageLocked(s *txStage) error {
 		set := st.set
 		// The stage is the redo: chunks publish without journal syncs, and
 		// a checkpoint makes them durable before each fence records them.
+		// Small non-unique, non-columnar batches apply directly through
+		// durable.Table.Update without BeginRedoOwned/EndRedoOwned so each
+		// bounded chunk is synced to the WAL journal and absorbed into
+		// primaryUnifiedOverlay instead of forcing checkpointBufferedLocked
+		// to fold the overlay after every commit. The sealed stage file still
+		// guarantees whole-statement crash atomicity until removed.
 		collection := st.table.collection
-		if err := collection.BeginRedoOwned(); err != nil {
-			return err
+		redoOwned := st.ingest || st.unique || st.table.isColumnar() || set.count > txStageSortedIngestMinRows
+		if redoOwned {
+			if err := collection.BeginRedoOwned(); err != nil {
+				return err
+			}
 		}
 		if st.ingest {
 			if err := s.applyIngestTable(ti); err != nil {
@@ -802,6 +822,8 @@ func (d *database) applyStageLocked(s *txStage) error {
 			sinceFence = 0
 			continue
 		}
+		vrtSchema := collection.TypedTupleSchema()
+		var vrtBuf []byte
 		chunk.reset(st.table)
 		for pass := st.firstPass(); pass <= st.finalPass(); pass++ {
 			start := uint64(0)
@@ -834,6 +856,12 @@ func (d *database) applyStageLocked(s *txStage) error {
 				default:
 					del = remove
 				}
+				if !del && vrtSchema != nil {
+					if enc, ok := encodeJSONDocToVRT1(vrtBuf[:0], vrtSchema, doc); ok {
+						vrtBuf = enc
+						doc = enc
+					}
+				}
 				if chunk.full(key, doc) {
 					if err := chunk.flush(); err != nil {
 						return err
@@ -845,8 +873,10 @@ func (d *database) applyStageLocked(s *txStage) error {
 					if err := chunk.flush(); err != nil {
 						return err
 					}
-					if err := collection.CheckpointRedoOwned(); err != nil {
-						return err
+					if redoOwned {
+						if err := collection.CheckpointRedoOwned(); err != nil {
+							return err
+						}
 					}
 					if err := s.fence(txStageMark{ti, pass, i + 1}); err != nil {
 						return err
@@ -858,8 +888,10 @@ func (d *database) applyStageLocked(s *txStage) error {
 				return err
 			}
 		}
-		if err := collection.EndRedoOwned(); err != nil {
-			return err
+		if redoOwned {
+			if err := collection.EndRedoOwned(); err != nil {
+				return err
+			}
 		}
 		if err := s.fence(txStageMark{ti + 1, 0, 0}); err != nil {
 			return err
