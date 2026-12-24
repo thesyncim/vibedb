@@ -1600,8 +1600,36 @@ func (c *Table) deviceSilentStructuralLane() bool {
 // freshly allocated local ID. It flushes buffered pending parents first, then
 // commits one bounded structural transaction. The caller retries the original
 // mutation, which then routes into whichever half has room.
-func (c *Table) structuralSplitPrimaryLeaf(keyBytes []byte) error {
-	if err := c.flushPendingForStructural(); err != nil {
+func (c *Table) structuralSplitPrimaryLeaf(keyBytes []byte) (retErr error) {
+	// On the standalone journal-backed synchronous lane, defer the checkpoint
+	// device flush from flushPendingForStructural so the pre-split fold and
+	// the structural split commit share one terminal DataBarrier + RootSync +
+	// JournalHeaderSync barrier instead of paying two back-to-back F_FULLFSYNC
+	// sequences. The recovery journal still covers a crash before the terminal
+	// barrier, and the defer flushes on any early return or abort.
+	coalesced := c.deferredCanonicalLane() && c.journalEnabled() && c.checkpointGroup.Load() == nil && !c.deferTopologyRecycle
+	if coalesced {
+		if err := c.checkpointGroupPhysicalFence(); err != nil {
+			return err
+		}
+		if failure := c.PersistenceError(); failure != nil {
+			return failure
+		}
+		prev := c.primaryStructuralActive
+		c.primaryStructuralActive = true
+		err := c.materializePrimaryParentsLocked(primaryMaterializationStructural)
+		c.primaryStructuralActive = prev
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if c.committer.PublishedGeneration() > c.committer.DurableGeneration() {
+				if flushErr := c.flushPublishedPhysicalLocked(); retErr == nil && flushErr != nil {
+					retErr = flushErr
+				}
+			}
+		}()
+	} else if err := c.flushPendingForStructural(); err != nil {
 		return err
 	}
 	state := c.state.Load()
