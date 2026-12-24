@@ -413,10 +413,16 @@ func (d *database) sidecarsOnTruncateTableLocked(tableName string, t *table) {
 }
 
 func (d *database) sidecarsOnPutSeedsLocked(tableName string, t *table, seeds []seedDocument) {
+	d.sidecarsOnPutSeedsMaybeSkipPGFTSLocked(tableName, t, seeds, false)
+}
+
+func (d *database) sidecarsOnPutSeedsMaybeSkipPGFTSLocked(tableName string, t *table, seeds []seedDocument, skipPGFTS bool) {
 	d.rangeOnPutSeedsLocked(tableName, t, seeds)
 	d.trgmOnPutSeedsLocked(tableName, t, seeds)
 	d.sparseOnPutSeedsLocked(tableName, t, seeds)
-	d.pgftsOnPutSeedsLocked(tableName, t, seeds)
+	if !skipPGFTS {
+		d.pgftsOnPutSeedsLocked(tableName, t, seeds)
+	}
 }
 
 func (d *database) sidecarsOnDeleteKeysLocked(tableName string, t *table, keys []string) {

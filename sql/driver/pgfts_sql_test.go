@@ -640,3 +640,79 @@ func TestPGFTSInlineDeadCompactionShrinksAfter80PctDelete(t *testing.T) {
 		t.Fatalf("deleted doc still matched after compact: count=%d", deadCnt)
 	}
 }
+
+func TestPGFTSSkipsUnchangedColumnOnUpdate(t *testing.T) {
+	ctx := context.Background()
+	_, sess := openBenchSession(t, "pgfts_skip_unchanged.db")
+	for _, q := range []string{
+		`CREATE TABLE items (id INT PRIMARY KEY, val INT NOT NULL, body TEXT NOT NULL, tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', body)) STORED)`,
+		`CREATE INDEX items_tsv_gin ON items USING gin (tsv)`,
+		`INSERT INTO items (id, val, body) VALUES (1, 10, 'consensus raft quorum'), (2, 20, 'bitmap filter scan')`,
+	} {
+		if _, err := sess.Exec(ctx, q); err != nil {
+			t.Fatalf("setup %q: %v", q, err)
+		}
+	}
+	entries := sess.conn.db.pgftsIdx.tableEntries("items")
+	if len(entries) != 1 {
+		t.Fatalf("pgfts entries = %d, want 1", len(entries))
+	}
+	entry := entries[0]
+
+	// Warm BP128 index via an FTS query so bp128Stale is false.
+	var c Cursor
+	p, err := sess.Prepare(ctx, `SELECT COUNT(*) FROM items WHERE tsv @@ to_tsquery('english', 'consensus')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if err := p.QueryInto(ctx, nil, &c); err != nil || !c.Next() {
+		t.Fatalf("warmup query: %v", err)
+	}
+	cnt, _ := c.Cell(0).Int64()
+	_ = c.Close()
+	if cnt != 1 {
+		t.Fatalf("initial count = %d, want 1", cnt)
+	}
+
+	entry.mu.RLock()
+	dirtyBefore := entry.dirtyOps
+	deadBefore := entry.deadDocs
+	staleBefore := entry.bp128Stale
+	entry.mu.RUnlock()
+	if staleBefore {
+		t.Fatalf("expected bp128Stale=false after FTS query")
+	}
+
+	// Updating an unrelated column must NOT touch pgfts or invalidate BP128.
+	if _, err := sess.Exec(ctx, `UPDATE items SET val = val + 1 WHERE id = 1`); err != nil {
+		t.Fatalf("update unrelated col: %v", err)
+	}
+	entry.mu.RLock()
+	if entry.dirtyOps != dirtyBefore || entry.deadDocs != deadBefore || entry.bp128Stale {
+		entry.mu.RUnlock()
+		t.Fatalf("unrelated UPDATE touched pgfts: dirtyOps %d->%d deadDocs %d->%d stale=%v",
+			dirtyBefore, entry.dirtyOps, deadBefore, entry.deadDocs, entry.bp128Stale)
+	}
+	entry.mu.RUnlock()
+
+	// Updating the source column of the generated tsvector MUST update pgfts.
+	if _, err := sess.Exec(ctx, `UPDATE items SET body = 'bitmap vector search' WHERE id = 1`); err != nil {
+		t.Fatalf("update body col: %v", err)
+	}
+	entry.mu.RLock()
+	if entry.dirtyOps != dirtyBefore+1 || !entry.bp128Stale {
+		entry.mu.RUnlock()
+		t.Fatalf("body UPDATE did not update pgfts: dirtyOps %d->%d stale=%v",
+			dirtyBefore, entry.dirtyOps, entry.bp128Stale)
+	}
+	entry.mu.RUnlock()
+	if err := p.QueryInto(ctx, nil, &c); err != nil || !c.Next() {
+		t.Fatalf("post-update query: %v", err)
+	}
+	cnt, _ = c.Cell(0).Int64()
+	_ = c.Close()
+	if cnt != 0 {
+		t.Fatalf("post-update consensus count = %d, want 0", cnt)
+	}
+}

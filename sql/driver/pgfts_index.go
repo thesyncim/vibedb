@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	sqldriver "database/sql/driver"
 	"encoding/json"
@@ -749,6 +750,29 @@ func (e *pgftsIndexEntry) deleteKeyLocked(key string) {
 	e.bp128DirtyOps++
 	e.dirty = true
 	e.dirtyOps++
+}
+
+// pgftsAllColumnsUnchanged reports whether every pgfts index entry on a table
+// sees the exact same raw JSON value in oldDoc and newDoc.
+// Safe without locking entry.mu because entry.colPtr is immutable.
+func pgftsAllColumnsUnchanged(entries []*pgftsIndexEntry, oldDoc, newDoc []byte) bool {
+	for _, e := range entries {
+		oldVal, oldFound, oldErr := e.colPtr.GetRaw(oldDoc)
+		if oldErr != nil {
+			return false
+		}
+		newVal, newFound, newErr := e.colPtr.GetRaw(newDoc)
+		if newErr != nil {
+			return false
+		}
+		if !oldFound && !newFound {
+			continue
+		}
+		if oldFound != newFound || oldVal.Kind() != newVal.Kind() || !bytes.Equal(oldVal.Bytes(), newVal.Bytes()) {
+			return false
+		}
+	}
+	return true
 }
 
 func (d *database) pgftsOnPutSeedsLocked(tableName string, t *table, seeds []seedDocument) {
