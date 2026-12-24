@@ -2,10 +2,10 @@ package driver
 
 import (
 	"context"
-	"encoding/binary"
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/exprjit"
+	"github.com/thesyncim/vibedb/internal/pgv3enc"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -357,15 +357,13 @@ func (p *Prepared) writeMemoryDirectAgg(
 
 	// Unfiltered SELECT COUNT(*) is O(1).
 	if width == 1 && sel.Where == nil && sel.Columns[0].Agg == sqlast.AggCount && sel.Columns[0].Path == nil {
-		start := len(dst)
-		dst = append(dst, 'D', 0, 0, 0, 0, 0, 1)
+		dst, start := pgv3enc.BeginDataRow(dst, 1)
 		var ok bool
 		dst, ok = appendPGDirectInt64(dst, int64(tbl.rows.count), colOIDs[0], pgDirectFormatFor(formats, 0))
 		if !ok {
 			return dst[:baseLen], 0, false, nil
 		}
-		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(len(dst)-start-1))
-		return dst, 1, true, nil
+		return pgv3enc.FinishDataRow(dst, start), 1, true, nil
 	}
 
 	if exec == nil {
@@ -461,8 +459,7 @@ func (p *Prepared) writeMemoryDirectAgg(
 		return dst[:baseLen], 0, false, nil
 	}
 
-	start := len(dst)
-	dst = append(dst, 'D', 0, 0, 0, 0, byte(width>>8), byte(width))
+	dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
 	for i := range width {
 		oid := colOIDs[i]
 		fmtCode := pgDirectFormatFor(formats, i)
@@ -470,7 +467,7 @@ func (p *Prepared) writeMemoryDirectAgg(
 		if col.Agg == sqlast.AggCount {
 			dst, ok = appendPGDirectInt64(dst, int64(res.Count), oid, fmtCode)
 		} else if res.Count == 0 {
-			dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+			dst = pgv3enc.AppendNull(dst)
 			ok = true
 		} else {
 			switch col.Agg {
@@ -488,8 +485,7 @@ func (p *Prepared) writeMemoryDirectAgg(
 			return dst[:baseLen], 0, false, nil
 		}
 	}
-	binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(len(dst)-start-1))
-	return dst, 1, true, nil
+	return pgv3enc.FinishDataRow(dst, start), 1, true, nil
 }
 
 func (p *Prepared) writeMemoryDirectGroupBy(
@@ -552,7 +548,7 @@ func (p *Prepared) writeMemoryDirectGroupBy(
 	keyDict := d.fields[keySlot].text
 	flushedAny := false
 	for outRow := range len(groups) {
-		if flush != nil && outRow > 0 && len(dst) >= pgDirectFlushThreshold {
+		if flush != nil && outRow > 0 && len(dst) >= pgDirectFlushAt {
 			if anyFallible {
 				return dst[:baseLen], 0, false, nil
 			}
@@ -563,8 +559,8 @@ func (p *Prepared) writeMemoryDirectGroupBy(
 			flushedAny = true
 		}
 		g := &groups[outRow]
-		start := len(dst)
-		dst = append(dst, 'D', 0, 0, 0, 0, byte(width>>8), byte(width))
+		var start int
+		dst, start = pgv3enc.BeginDataRow(dst, uint16(width))
 		for i := range width {
 			oid := colOIDs[i]
 			fmtCode := pgDirectFormatFor(formats, i)
@@ -604,7 +600,7 @@ func (p *Prepared) writeMemoryDirectGroupBy(
 		if rowLen > pgDirectMaxDataRowBytes {
 			return dst[:baseLen], 0, false, nil
 		}
-		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(rowLen))
+		dst = pgv3enc.FinishDataRow(dst, start)
 	}
 	return dst, int64(len(groups)), true, nil
 }
@@ -644,8 +640,7 @@ func (p *Prepared) writeMemoryDirectPoint(
 		slots = append(slots, s)
 	}
 	var keyBuf [maxPageKeyBytes]byte
-	start := len(dst)
-	dst = append(dst, 'D', 0, 0, 0, 0, byte(width>>8), byte(width))
+	dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
 	for i, s := range slots {
 		dst, ok = appendMemoryColumnPGv3(dst, d, tbl.rows.first, s, row, colOIDs[i], pgDirectFormatFor(formats, i), keyBuf[:0])
 		if !ok {
@@ -656,8 +651,7 @@ func (p *Prepared) writeMemoryDirectPoint(
 	if rowLen > pgDirectMaxDataRowBytes {
 		return dst[:baseLen], 0, false, nil
 	}
-	binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(rowLen))
-	return dst, 1, true, nil
+	return pgv3enc.FinishDataRow(dst, start), 1, true, nil
 }
 
 func (p *Prepared) writeMemoryDirectScan(
@@ -752,9 +746,8 @@ func (p *Prepared) writeMemoryDirectScan(
 	var keyBuf [maxPageKeyBytes]byte
 	first := tbl.rows.first
 	flushedAny := false
-	const memDirectFlushAt = pgDirectFlushThreshold >> 1
 	for outRow := range total {
-		if flush != nil && outRow > 0 && len(dst) >= memDirectFlushAt {
+		if flush != nil && outRow > 0 && len(dst) >= pgDirectFlushAt {
 			if anyFallible {
 				return dst[:baseLen], 0, false, nil
 			}
@@ -768,8 +761,8 @@ func (p *Prepared) writeMemoryDirectScan(
 		if matched != nil {
 			row = int(matched[outRow])
 		}
-		start := len(dst)
-		dst = append(dst, 'D', 0, 0, 0, 0, byte(width>>8), byte(width))
+		var start int
+		dst, start = pgv3enc.BeginDataRow(dst, uint16(width))
 		for i, s := range slots {
 			var ok bool
 			dst, ok = appendMemoryColumnPGv3(dst, d, first, s, row, colOIDs[i], pgDirectFormatFor(formats, i), keyBuf[:0])
@@ -784,7 +777,7 @@ func (p *Prepared) writeMemoryDirectScan(
 		if rowLen > pgDirectMaxDataRowBytes {
 			return dst[:baseLen], 0, false, nil
 		}
-		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(rowLen))
+		dst = pgv3enc.FinishDataRow(dst, start)
 	}
 	return dst, int64(total), true, nil
 }

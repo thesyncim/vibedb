@@ -2,11 +2,9 @@ package driver
 
 import (
 	"context"
-	"encoding/binary"
-	"math"
 	"strconv"
 
-	"github.com/thesyncim/vibedb/internal/fastconv"
+	"github.com/thesyncim/vibedb/internal/pgv3enc"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -29,6 +27,9 @@ const (
 const (
 	pgDirectMaxDataRowBytes = 16 << 20
 	pgDirectFlushThreshold  = 1 << 16
+	// Flush at half of pgwire's retainedBuffer (64 KiB) so appending a row
+	// never grows cap(w.buf) past 64 KiB and drops the scratch buffer.
+	pgDirectFlushAt = pgDirectFlushThreshold >> 1
 )
 
 // WriteDirectPGv3Int64 is the fused fast path for prepared idle VRS1
@@ -143,14 +144,12 @@ func (p *Prepared) WriteDirectPGv3Int64(
 		if width != 1 {
 			return dst, 0, false, nil
 		}
-		start := len(dst)
-		dst = append(dst, 'D', 0, 0, 0, 0, 0, 1)
+		dst, start := pgv3enc.BeginDataRow(dst, 1)
 		dst, ok = appendPGDirectInt64(dst, int64(idx.RowCount), colOIDs[0], pgDirectFormatFor(formats, 0))
 		if !ok {
 			return dst[:baseLen], 0, false, nil
 		}
-		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(len(dst)-start-1))
-		return dst, 1, true, nil
+		return pgv3enc.FinishDataRow(dst, start), 1, true, nil
 
 	case vrs1ShapePointPK:
 		pkVal, ok1 := extractVRS1Int64OperandRaw(plan.pkOp1, params, paramCount)
@@ -201,7 +200,7 @@ func (p *Prepared) WriteDirectPGv3Int64(
 		numRows := hi - lo
 		projCols := vc.projCols
 		for outRow := range numRows {
-			if flush != nil && outRow > 0 && len(dst) >= pgDirectFlushThreshold {
+			if flush != nil && outRow > 0 && len(dst) >= pgDirectFlushAt {
 				if anyFallible {
 					return dst[:baseLen], 0, false, nil
 				}
@@ -253,16 +252,15 @@ func encodeVRS1CachedRowDirectPGv3(
 	formats []int16,
 ) ([]byte, bool) {
 	width := len(colOIDs)
-	start := len(dst)
-	dst = append(dst, 'D', 0, 0, 0, 0, byte(width>>8), byte(width))
+	dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
 	for i := range width {
 		cb := cols[i]
 		if cb == nil {
-			dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+			dst = pgv3enc.AppendNull(dst)
 			continue
 		}
 		if len(cb.nulls) != 0 && (cb.nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
-			dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+			dst = pgv3enc.AppendNull(dst)
 			continue
 		}
 		oid := colOIDs[i]
@@ -278,7 +276,7 @@ func encodeVRS1CachedRowDirectPGv3(
 		case durable.TypedColText:
 			dst, ok = appendPGDirectText(dst, cb.tSpans[row], oid, fmtCode)
 		default:
-			dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+			dst = pgv3enc.AppendNull(dst)
 			ok = true
 		}
 		if !ok {
@@ -289,8 +287,7 @@ func encodeVRS1CachedRowDirectPGv3(
 	if rowLen > pgDirectMaxDataRowBytes {
 		return dst[:start], false
 	}
-	binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(rowLen))
-	return dst, true
+	return pgv3enc.FinishDataRow(dst, start), true
 }
 
 // WriteDirectPGv3 executes an eligible idle VRS1 SELECT and appends standard
@@ -418,15 +415,13 @@ func encodeVRS1RowsDirectPGv3(
 		if width != 1 {
 			return dst, 0, false, nil
 		}
-		start := len(dst)
-		dst = append(dst, 'D', 0, 0, 0, 0, 0, 1)
+		dst, start := pgv3enc.BeginDataRow(dst, 1)
 		var ok bool
 		dst, ok = appendPGDirectInt64(dst, r.countVal, colOIDs[0], pgDirectFormatFor(formats, 0))
 		if !ok {
 			return dst[:baseLen], 0, false, nil
 		}
-		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(len(dst)-start-1))
-		return dst, 1, true, nil
+		return pgv3enc.FinishDataRow(dst, start), 1, true, nil
 	}
 
 	numRows := r.end - r.cur
@@ -434,7 +429,7 @@ func encodeVRS1RowsDirectPGv3(
 	// Fast path 2: GROUP BY / scalar aggregate results.
 	if r.isAgg {
 		for outRow := range numRows {
-			if flush != nil && outRow > 0 && len(dst) >= pgDirectFlushThreshold {
+			if flush != nil && outRow > 0 && len(dst) >= pgDirectFlushAt {
 				if anyFallible {
 					return dst[:baseLen], 0, false, nil
 				}
@@ -447,13 +442,13 @@ func encodeVRS1RowsDirectPGv3(
 			pos := r.cur + outRow
 			gi := r.groupOrder[pos]
 			base := gi * r.numAggOutputs
-			start := len(dst)
-			dst = append(dst, 'D', 0, 0, 0, 0, byte(width>>8), byte(width))
+			var start int
+			dst, start = pgv3enc.BeginDataRow(dst, uint16(width))
 			for i := range width {
 				oid := colOIDs[i]
 				fmtCode := pgDirectFormatFor(formats, i)
 				if i >= r.numAggOutputs {
-					dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+					dst = pgv3enc.AppendNull(dst)
 					continue
 				}
 				ao := r.plan.aggOutputs[i]
@@ -461,7 +456,7 @@ func encodeVRS1RowsDirectPGv3(
 				if ao.agg == sqlast.AggNone {
 					k := &r.groupKeys[gi]
 					if k.isNull {
-						dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+						dst = pgv3enc.AppendNull(dst)
 						continue
 					}
 					switch r.plan.groupKind {
@@ -474,7 +469,7 @@ func encodeVRS1RowsDirectPGv3(
 					case durable.TypedColText:
 						dst, ok = appendPGDirectText(dst, r.groupTextArena[k.tOff:k.tOff+k.tLen], oid, fmtCode)
 					default:
-						dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+						dst = pgv3enc.AppendNull(dst)
 						ok = true
 					}
 					if !ok {
@@ -497,7 +492,7 @@ func encodeVRS1RowsDirectPGv3(
 					continue
 				}
 				if !acc.hasVal {
-					dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+					dst = pgv3enc.AppendNull(dst)
 					continue
 				}
 				switch ao.agg {
@@ -524,7 +519,7 @@ func encodeVRS1RowsDirectPGv3(
 					case durable.TypedColText:
 						dst, ok = appendPGDirectText(dst, r.groupTextArena[acc.minOff:acc.minOff+acc.minLen], oid, fmtCode)
 					default:
-						dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+						dst = pgv3enc.AppendNull(dst)
 						ok = true
 					}
 				case sqlast.AggMax:
@@ -538,7 +533,7 @@ func encodeVRS1RowsDirectPGv3(
 					case durable.TypedColText:
 						dst, ok = appendPGDirectText(dst, r.groupTextArena[acc.maxOff:acc.maxOff+acc.maxLen], oid, fmtCode)
 					default:
-						dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+						dst = pgv3enc.AppendNull(dst)
 						ok = true
 					}
 				default:
@@ -555,18 +550,17 @@ func encodeVRS1RowsDirectPGv3(
 			if rowLen > pgDirectMaxDataRowBytes {
 				return dst[:baseLen], 0, false, nil
 			}
-			binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(rowLen))
+			dst = pgv3enc.FinishDataRow(dst, start)
 		}
 		return dst, int64(numRows), true, nil
 	}
 
 	// Fast path 3: Primary-key point lookup (1 row).
 	if r.isPoint {
-		start := len(dst)
-		dst = append(dst, 'D', 0, 0, 0, 0, byte(width>>8), byte(width))
+		dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
 		for i := range width {
 			if i >= len(r.plan.colKinds) || r.pointNul[i] {
-				dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+				dst = pgv3enc.AppendNull(dst)
 				continue
 			}
 			var ok bool
@@ -582,7 +576,7 @@ func encodeVRS1RowsDirectPGv3(
 			case durable.TypedColText:
 				dst, ok = appendPGDirectText(dst, r.pointTxt[i], oid, fmtCode)
 			default:
-				dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+				dst = pgv3enc.AppendNull(dst)
 				ok = true
 			}
 			if !ok {
@@ -593,8 +587,7 @@ func encodeVRS1RowsDirectPGv3(
 		if rowLen > pgDirectMaxDataRowBytes {
 			return dst[:baseLen], 0, false, nil
 		}
-		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(rowLen))
-		return dst, 1, true, nil
+		return pgv3enc.FinishDataRow(dst, start), 1, true, nil
 	}
 
 	// Fast path 4: Range, scan, filter-scan, and ORDER BY LIMIT K rows.
@@ -636,15 +629,15 @@ func encodeVRS1RowsDirectPGv3(
 			row = r.rowList[pos]
 		}
 
-		start := len(dst)
-		dst = append(dst, 'D', 0, 0, 0, 0, byte(width>>8), byte(width))
+		var start int
+		dst, start = pgv3enc.BeginDataRow(dst, uint16(width))
 		for i := range width {
 			oid := colOIDs[i]
 			fmtCode := pgDirectFormatFor(formats, i)
 			var ok bool
 			if r.lateMat && r.lateMask[i] {
 				if r.lateNuls[i][pos] {
-					dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+					dst = pgv3enc.AppendNull(dst)
 					continue
 				}
 				switch r.plan.colKinds[i] {
@@ -653,7 +646,7 @@ func encodeVRS1RowsDirectPGv3(
 				case durable.TypedColText:
 					dst, ok = appendPGDirectText(dst, r.lateTxts[i][pos], oid, fmtCode)
 				default:
-					dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+					dst = pgv3enc.AppendNull(dst)
 					ok = true
 				}
 				if !ok {
@@ -666,11 +659,11 @@ func encodeVRS1RowsDirectPGv3(
 			}
 			cb := colSlice[i]
 			if cb == nil {
-				dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+				dst = pgv3enc.AppendNull(dst)
 				continue
 			}
 			if len(cb.nulls) != 0 && (cb.nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
-				dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+				dst = pgv3enc.AppendNull(dst)
 				continue
 			}
 			switch cb.kind {
@@ -683,7 +676,7 @@ func encodeVRS1RowsDirectPGv3(
 			case durable.TypedColText:
 				dst, ok = appendPGDirectText(dst, cb.tSpans[row], oid, fmtCode)
 			default:
-				dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+				dst = pgv3enc.AppendNull(dst)
 				ok = true
 			}
 			if !ok {
@@ -697,7 +690,7 @@ func encodeVRS1RowsDirectPGv3(
 		if rowLen > pgDirectMaxDataRowBytes {
 			return dst[:baseLen], 0, false, nil
 		}
-		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(rowLen))
+		dst = pgv3enc.FinishDataRow(dst, start)
 	}
 	return dst, int64(numRows), true, nil
 }
@@ -706,52 +699,32 @@ func appendPGDirectInt64(dst []byte, v int64, oid int32, format int16) ([]byte, 
 	switch oid {
 	case pgDirectOIDInt8:
 		if format == 1 {
-			return binary.BigEndian.AppendUint64(append(dst, 0, 0, 0, 8), uint64(v)), true
+			return pgv3enc.AppendInt64Bin(dst, v), true
 		}
-		at := len(dst)
-		dst = append(dst, 0, 0, 0, 0)
-		dst = fastconv.AppendInt64(dst, v)
-		binary.BigEndian.PutUint32(dst[at:at+4], uint32(len(dst)-at-4))
-		return dst, true
+		return pgv3enc.AppendInt64Text(dst, v), true
 	case pgDirectOIDInt4:
 		if v != int64(int32(v)) {
 			return dst, false
 		}
 		if format == 1 {
-			return append(dst, 0, 0, 0, 4, byte(v>>24), byte(v>>16), byte(v>>8), byte(v)), true
+			return pgv3enc.AppendInt32Bin(dst, int32(v)), true
 		}
-		at := len(dst)
-		dst = append(dst, 0, 0, 0, 0)
-		dst = fastconv.AppendInt64(dst, v)
-		binary.BigEndian.PutUint32(dst[at:at+4], uint32(len(dst)-at-4))
-		return dst, true
+		return pgv3enc.AppendInt64Text(dst, v), true
 	case pgDirectOIDInt2:
 		if v != int64(int16(v)) {
 			return dst, false
 		}
 		if format == 1 {
-			return append(dst, 0, 0, 0, 2, byte(v>>8), byte(v)), true
+			return pgv3enc.AppendInt16Bin(dst, int16(v)), true
 		}
-		at := len(dst)
-		dst = append(dst, 0, 0, 0, 0)
-		dst = fastconv.AppendInt64(dst, v)
-		binary.BigEndian.PutUint32(dst[at:at+4], uint32(len(dst)-at-4))
-		return dst, true
+		return pgv3enc.AppendInt64Text(dst, v), true
 	case pgDirectOIDFloat8:
 		if format == 1 {
-			return binary.BigEndian.AppendUint64(append(dst, 0, 0, 0, 8), math.Float64bits(float64(v))), true
+			return pgv3enc.AppendFloat64Bin(dst, float64(v)), true
 		}
-		at := len(dst)
-		dst = append(dst, 0, 0, 0, 0)
-		dst = fastconv.AppendInt64(dst, v)
-		binary.BigEndian.PutUint32(dst[at:at+4], uint32(len(dst)-at-4))
-		return dst, true
+		return pgv3enc.AppendInt64Text(dst, v), true
 	case pgDirectOIDJSON:
-		at := len(dst)
-		dst = append(dst, 0, 0, 0, 0)
-		dst = fastconv.AppendInt64(dst, v)
-		binary.BigEndian.PutUint32(dst[at:at+4], uint32(len(dst)-at-4))
-		return dst, true
+		return pgv3enc.AppendInt64Text(dst, v), true
 	default:
 		return dst, false
 	}
@@ -761,13 +734,9 @@ func appendPGDirectFloat64(dst []byte, v float64, oid int32, format int16) ([]by
 	switch oid {
 	case pgDirectOIDFloat8:
 		if format == 1 {
-			return binary.BigEndian.AppendUint64(append(dst, 0, 0, 0, 8), math.Float64bits(v)), true
+			return pgv3enc.AppendFloat64Bin(dst, v), true
 		}
-		at := len(dst)
-		dst = append(dst, 0, 0, 0, 0)
-		dst = appendPGFloat8Text(dst, v)
-		binary.BigEndian.PutUint32(dst[at:at+4], uint32(len(dst)-at-4))
-		return dst, true
+		return pgv3enc.AppendFloat64Text(dst, v), true
 	case pgDirectOIDJSON:
 		// Decline oidJSON float64 so exact trailing-zero JSON spelling (e.g.
 		// "125.00") is preserved verbatim by the fallback path.
@@ -777,34 +746,13 @@ func appendPGDirectFloat64(dst []byte, v float64, oid int32, format int16) ([]by
 	}
 }
 
-// appendPGFloat8Text matches pgwire.appendFloat8Text byte-for-byte.
-func appendPGFloat8Text(dst []byte, v float64) []byte {
-	switch abs := math.Abs(v); {
-	case v != v:
-		return append(dst, "NaN"...)
-	case abs > math.MaxFloat64:
-		if v < 0 {
-			dst = append(dst, '-')
-		}
-		return append(dst, "Infinity"...)
-	case abs >= 1e-4 && abs < 1e15 || abs == 0:
-		return strconv.AppendFloat(dst, v, 'f', -1, 64)
-	default:
-		return strconv.AppendFloat(dst, v, 'e', -1, 64)
-	}
-}
-
 func appendPGDirectBool(dst []byte, v bool, oid int32, format int16) ([]byte, bool) {
 	switch oid {
 	case pgDirectOIDBool:
-		b := byte(0)
-		if v {
-			b = 1
-		}
 		if format == 0 {
-			b = "ft"[b]
+			return pgv3enc.AppendBoolText(dst, v), true
 		}
-		return append(dst, 0, 0, 0, 1, b), true
+		return pgv3enc.AppendBoolBin(dst, v), true
 	case pgDirectOIDJSON:
 		if v {
 			return append(dst, 0, 0, 0, 4, 't', 'r', 'u', 'e'), true
@@ -818,16 +766,15 @@ func appendPGDirectBool(dst []byte, v bool, oid int32, format int16) ([]byte, bo
 func appendPGDirectText(dst, text []byte, oid int32, _ int16) ([]byte, bool) {
 	switch oid {
 	case pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName, pgDirectOIDBPChar:
-		dst = binary.BigEndian.AppendUint32(dst, uint32(len(text)))
-		return append(dst, text...), true
+		return pgv3enc.AppendBytes(dst, text), true
 	case pgDirectOIDJSON:
 		for _, b := range text {
 			if b < 0x20 || b >= 0x80 || b == '"' || b == '\\' {
 				return dst, false
 			}
 		}
-		dst = binary.BigEndian.AppendUint32(dst, uint32(len(text)+2))
-		dst = append(dst, '"')
+		n := uint32(len(text) + 2)
+		dst = append(dst, byte(n>>24), byte(n>>16), byte(n>>8), byte(n), '"')
 		dst = append(dst, text...)
 		return append(dst, '"'), true
 	default:

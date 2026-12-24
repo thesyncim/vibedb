@@ -3,13 +3,13 @@ package pgwire
 import (
 	"bytes"
 	"encoding/binary"
-	"math"
 	"slices"
 	"strconv"
 	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/internal/pgv3enc"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -233,12 +233,11 @@ func (w *ColwireDataRowWriter) appendPlannedRange(dst []byte, from, to, limit in
 }
 
 func (w *ColwireDataRowWriter) appendPlannedRow(dst []byte, row, width int) ([]byte, error) {
-	start := len(dst)
-	end := start + 5 + maxDataRowBytes - 4*width
 	if cap(dst)-len(dst) < encodeSlack {
 		dst = slices.Grow(dst, encodeSlack)
 	}
-	dst = append(dst, msgDataRow, 0, 0, 0, 0, byte(width>>8), byte(width))
+	dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
+	end := start + 5 + maxDataRowBytes - 4*width
 	var err error
 	for c := range width {
 		p := &w.plans[c]
@@ -248,7 +247,7 @@ func (w *ColwireDataRowWriter) appendPlannedRow(dst []byte, row, width int) ([]b
 		}
 		switch p.mode {
 		case cwModeAllNull:
-			dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+			dst = pgv3enc.AppendNull(dst)
 		case cwModeUniformInt:
 			dst, err = appendDirectInt(dst, p.ints[row], p.op)
 		case cwModeUniformBool:
@@ -267,7 +266,7 @@ func (w *ColwireDataRowWriter) appendPlannedRow(dst []byte, row, width int) ([]b
 			dst, err = appendDirectJSON(dst, p.view, p.op, end)
 		case cwModeMixed:
 			if p.bitmap != nil && p.bitmap[row>>3]&(1<<(row&7)) != 0 {
-				dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+				dst = pgv3enc.AppendNull(dst)
 				continue
 			}
 			var kind uint8
@@ -306,8 +305,7 @@ func (w *ColwireDataRowWriter) appendPlannedRow(dst []byte, row, width int) ([]b
 	if len(dst) > end {
 		return dst[:start], rowTooLarge()
 	}
-	binary.BigEndian.PutUint32(dst[start+1:], uint32(len(dst)-start-1))
-	return dst, nil
+	return pgv3enc.FinishDataRow(dst, start), nil
 }
 
 // verifyPlannedRange validates rows [from, to) without disturbing live direct
@@ -484,13 +482,13 @@ func (w *ColwireDataRowWriter) AppendBatch(dst []byte, dec *colwire.Decoder, col
 		return w.appendFallback(dst[:batchStart], dec, cols, formats)
 	}
 	width := len(w.plans)
+	var start int
 	for row := range rows {
-		start := len(dst)
-		end := start + 5 + maxDataRowBytes - 4*width
 		if cap(dst)-len(dst) < encodeSlack {
 			dst = slices.Grow(dst, encodeSlack)
 		}
-		dst = append(dst, msgDataRow, 0, 0, 0, 0, byte(width>>8), byte(width))
+		dst, start = pgv3enc.BeginDataRow(dst, uint16(width))
+		end := start + 5 + maxDataRowBytes - 4*width
 		var err error
 		for c := range width {
 			p := &w.plans[c]
@@ -500,7 +498,7 @@ func (w *ColwireDataRowWriter) AppendBatch(dst []byte, dec *colwire.Decoder, col
 			}
 			switch p.mode {
 			case cwModeAllNull:
-				dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+				dst = pgv3enc.AppendNull(dst)
 			case cwModeUniformInt:
 				dst, err = appendDirectInt(dst, p.ints[row], p.op)
 			case cwModeUniformBool:
@@ -519,7 +517,7 @@ func (w *ColwireDataRowWriter) AppendBatch(dst []byte, dec *colwire.Decoder, col
 				dst, err = appendDirectJSON(dst, p.view, p.op, end)
 			case cwModeMixed:
 				if p.bitmap != nil && p.bitmap[row>>3]&(1<<(row&7)) != 0 {
-					dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+					dst = pgv3enc.AppendNull(dst)
 					continue
 				}
 				var kind uint8
@@ -558,7 +556,7 @@ func (w *ColwireDataRowWriter) AppendBatch(dst []byte, dec *colwire.Decoder, col
 		if len(dst) > end {
 			return dst[:start], rowTooLarge()
 		}
-		binary.BigEndian.PutUint32(dst[start+1:], uint32(len(dst)-start-1))
+		dst = pgv3enc.FinishDataRow(dst, start)
 	}
 	return dst, nil
 }
@@ -596,7 +594,7 @@ func appendDirectInt(dst []byte, v int64, op wireOp) ([]byte, error) {
 	case opInt8:
 		return appendIntField(dst, v), nil
 	case opInt8Binary:
-		return appendFixed8(dst, uint64(v)), nil
+		return pgv3enc.AppendInt64Bin(dst, v), nil
 	case opInt4:
 		if v != int64(int32(v)) {
 			return dst, cellTypeMismatch()
@@ -606,7 +604,7 @@ func appendDirectInt(dst []byte, v int64, op wireOp) ([]byte, error) {
 		if v != int64(int32(v)) {
 			return dst, cellTypeMismatch()
 		}
-		return append(dst, 0, 0, 0, 4, byte(v>>24), byte(v>>16), byte(v>>8), byte(v)), nil
+		return pgv3enc.AppendInt32Bin(dst, int32(v)), nil
 	case opInt2:
 		if v != int64(int16(v)) {
 			return dst, cellTypeMismatch()
@@ -616,14 +614,11 @@ func appendDirectInt(dst []byte, v int64, op wireOp) ([]byte, error) {
 		if v != int64(int16(v)) {
 			return dst, cellTypeMismatch()
 		}
-		return append(dst, 0, 0, 0, 2, byte(v>>8), byte(v)), nil
+		return pgv3enc.AppendInt16Bin(dst, int16(v)), nil
 	case opFloat8:
-		at := len(dst)
-		dst = appendFloat8Text(append(dst, 0, 0, 0, 0), float64(v))
-		dst[at+3] = byte(len(dst) - at - 4)
-		return dst, nil
+		return pgv3enc.AppendFloat64Text(dst, float64(v)), nil
 	case opFloat8Binary:
-		return appendFixed8(dst, math.Float64bits(float64(v))), nil
+		return pgv3enc.AppendFloat64Bin(dst, float64(v)), nil
 	case opJSON, opNumeric:
 		return appendIntField(dst, v), nil
 	case opJSONBBinary:
@@ -643,17 +638,9 @@ func appendDirectInt(dst []byte, v int64, op wireOp) ([]byte, error) {
 func appendDirectBool(dst []byte, v bool, op wireOp) []byte {
 	switch op {
 	case opBool:
-		b := byte('f')
-		if v {
-			b = 't'
-		}
-		return append(dst, 0, 0, 0, 1, b)
+		return pgv3enc.AppendBoolText(dst, v)
 	case opBoolBinary:
-		b := byte(0)
-		if v {
-			b = 1
-		}
-		return append(dst, 0, 0, 0, 1, b)
+		return pgv3enc.AppendBoolBin(dst, v)
 	case opJSON:
 		if v {
 			return append(dst, 0, 0, 0, 4, 't', 'r', 'u', 'e')
@@ -874,10 +861,7 @@ func appendDirectRaw(dst, raw []byte, op wireOp, end int) ([]byte, error) {
 		if err != nil {
 			return dst, cellTypeMismatch()
 		}
-		at := len(dst)
-		dst = appendFloat8Text(append(dst, 0, 0, 0, 0), f)
-		dst[at+3] = byte(len(dst) - at - 4)
-		return dst, nil
+		return pgv3enc.AppendFloat64Text(dst, f), nil
 	case opFloat8Binary:
 		if len(raw) == 0 || (raw[0] != '-' && (raw[0] < '0' || raw[0] > '9')) {
 			return dst, cellTypeMismatch()
@@ -886,7 +870,7 @@ func appendDirectRaw(dst, raw []byte, op wireOp, end int) ([]byte, error) {
 		if err != nil {
 			return dst, cellTypeMismatch()
 		}
-		return appendFixed8(dst, math.Float64bits(f)), nil
+		return pgv3enc.AppendFloat64Bin(dst, f), nil
 	default:
 		return dst, cellTypeMismatch()
 	}
@@ -913,12 +897,9 @@ func appendDirectDecimal(dst []byte, mant int64, scale int, op wireOp, end int) 
 		binary.BigEndian.PutUint32(dst[lenAt:], uint32(len(dst)-lenAt-4))
 		return dst, nil
 	case opFloat8:
-		at := len(dst)
-		dst = appendFloat8Text(append(dst, 0, 0, 0, 0), colwire.DecimalFloat64(mant, scale))
-		dst[at+3] = byte(len(dst) - at - 4)
-		return dst, nil
+		return pgv3enc.AppendFloat64Text(dst, colwire.DecimalFloat64(mant, scale)), nil
 	case opFloat8Binary:
-		return appendFixed8(dst, math.Float64bits(colwire.DecimalFloat64(mant, scale))), nil
+		return pgv3enc.AppendFloat64Bin(dst, colwire.DecimalFloat64(mant, scale)), nil
 	default:
 		return dst, cellTypeMismatch()
 	}
@@ -1015,13 +996,13 @@ func (w *ColwireDataRowWriter) AppendColumnarFrame(
 		}
 	}
 	batchStart := len(dst)
+	var start int
 	for row := range rows {
-		start := len(dst)
-		end := start + 5 + maxDataRowBytes - 4*width
 		if cap(dst)-len(dst) < encodeSlack {
 			dst = slices.Grow(dst, encodeSlack)
 		}
-		dst = append(dst, msgDataRow, 0, 0, 0, 0, byte(width>>8), byte(width))
+		dst, start = pgv3enc.BeginDataRow(dst, uint16(width))
+		end := start + 5 + maxDataRowBytes - 4*width
 		for c := range width {
 			op := w.plans[c].op
 			end += 4
@@ -1035,11 +1016,9 @@ func (w *ColwireDataRowWriter) AppendColumnarFrame(
 				v := w.uct1Out.Cols[c].Floats[row]
 				switch op {
 				case opFloat8Binary:
-					dst = appendFixed8(dst, math.Float64bits(v))
+					dst = pgv3enc.AppendFloat64Bin(dst, v)
 				case opFloat8, opJSON, opNumeric:
-					at := len(dst)
-					dst = appendFloat8Text(append(dst, 0, 0, 0, 0), v)
-					dst[at+3] = byte(len(dst) - at - 4)
+					dst = pgv3enc.AppendFloat64Text(dst, v)
 				default:
 					return dst[:batchStart], usedUCT1, cellTypeMismatch()
 				}
@@ -1050,7 +1029,7 @@ func (w *ColwireDataRowWriter) AppendColumnarFrame(
 				}
 				switch op {
 				case opString, opJSON, opNumeric:
-					dst = appendField(dst, raw)
+					dst = pgv3enc.AppendBytes(dst, raw)
 				case opJSONBBinary:
 					if len(dst)+5+len(raw) > end {
 						return dst[:batchStart], usedUCT1, rowTooLarge()
@@ -1069,7 +1048,7 @@ func (w *ColwireDataRowWriter) AppendColumnarFrame(
 		if len(dst) > end {
 			return dst[:batchStart], usedUCT1, rowTooLarge()
 		}
-		binary.BigEndian.PutUint32(dst[start+1:], uint32(len(dst)-start-1))
+		dst = pgv3enc.FinishDataRow(dst, start)
 	}
 	return dst, usedUCT1, nil
 }
