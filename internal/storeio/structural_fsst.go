@@ -9,14 +9,18 @@ import (
 )
 
 const (
-	fsstEscapeCode  = 255
-	fsstMaxSymbols  = 255
-	fsstMaxSymLen   = 8
-	fsstSampleCap   = 16 << 10 // 16 KiB training sample (matches FSST paper)
-	fsstGenerations = 5
-	fsstHashBits    = 10
-	fsstHashSize    = 1 << fsstHashBits
-	fsstHashMask    = fsstHashSize - 1
+	fsstEscapeCode     = 255
+	fsstMaxSymbols     = 255
+	fsstMaxSymLen      = 8
+	fsstSampleCap      = 16 << 10 // 16 KiB training sample (matches FSST paper)
+	fsstGenerations    = 5
+	fsstDirectBits     = 11
+	fsstDirectSize     = 1 << fsstDirectBits // 2048 slots (1024 2-way sets = 32 KiB L1-resident)
+	fsstDirectMask     = fsstDirectSize - 1
+	fsstSubsampleFloor = 2048
+	fsstHashBits       = 10
+	fsstHashSize       = 1 << fsstHashBits
+	fsstHashMask       = fsstHashSize - 1
 )
 
 // fsstSymbol stores one 1..8 byte symbol in little-endian padded form.
@@ -240,17 +244,122 @@ func fsstMixSym(val uint64, symLen uint8) uint32 {
 	return uint32(h ^ (h >> 31))
 }
 
+// fsstDirectCountTable is an L1-resident (16 KiB), pointer-free,
+// direct-mapped symbol-pair counter with zero linear probing and zero heap
+// growth. On rare slot collisions, Space-Saving-style decrement/replace keeps
+// heavy hitters without stalling the inner loop.
+type fsstDirectCountTable struct {
+	slots     [fsstDirectSize]fsstCountSlot
+	active    [fsstDirectSize]uint16
+	activeLen int
+	gen       uint32
+}
+
+func (t *fsstDirectCountTable) reset() {
+	if t.gen == 0 || t.gen >= fsstMaxGen {
+		clear(t.slots[:])
+		t.gen = 1
+	} else {
+		t.gen++
+	}
+	t.activeLen = 0
+}
+
+func (t *fsstDirectCountTable) incFast(val uint64, symLen uint8) {
+	gen := t.gen
+	gl := (gen << 4) | uint32(symLen)
+	// 2-instruction Fibonacci hash -> 2-way set inside one 64-byte cache line.
+	i := uint32(((val^(uint64(symLen)<<56))*0x9e3779b97f4a7c15)>>(64-fsstDirectBits)) &^ 1
+	s0 := &t.slots[i]
+	if s0.genLen == gl && s0.val == val {
+		s0.count++
+		return
+	}
+	if s0.genLen>>4 != gen {
+		s0.val = val
+		s0.count = 1
+		s0.genLen = gl
+		t.active[t.activeLen] = uint16(i)
+		t.activeLen++
+		return
+	}
+	s1 := &t.slots[i+1]
+	if s1.genLen == gl && s1.val == val {
+		s1.count++
+		return
+	}
+	if s1.genLen>>4 != gen {
+		s1.val = val
+		s1.count = 1
+		s1.genLen = gl
+		t.active[t.activeLen] = uint16(i + 1)
+		t.activeLen++
+		return
+	}
+	// Replace weaker slot in the 2-way set (keeps heavy hitters in L1).
+	victim := s0
+	if s1.count < s0.count {
+		victim = s1
+	}
+	if victim.count <= 1 {
+		victim.val = val
+		victim.count = 1
+		victim.genLen = gl
+		return
+	}
+	victim.count--
+}
+
+func (t *fsstTable) contains(sym fsstSymbol) bool {
+	v := sym.val & fsstMasks[sym.len]
+	switch sym.len {
+	case 1:
+		return t.short1[byte(v)] != fsstEscapeCode
+	case 2:
+		return t.short2[uint16(v)] != fsstEscapeCode
+	case 3:
+		for c := t.hash3[fsstHash3(v)]; c != fsstEscapeCode; c = t.next[c] {
+			if t.vals[c] == v {
+				return true
+			}
+		}
+		return false
+	case 4:
+		for c := t.hash4[fsstHash4(v)]; c != fsstEscapeCode; c = t.next[c] {
+			if t.vals[c] == v {
+				return true
+			}
+		}
+		return false
+	case 5:
+		for c := t.hash5[fsstHash5(v)]; c != fsstEscapeCode; c = t.next[c] {
+			if t.vals[c] == v {
+				return true
+			}
+		}
+		return false
+	default:
+		for c := t.hash6[fsstHash6(v)]; c != fsstEscapeCode; c = t.next[c] {
+			if t.lens[c] == sym.len && t.vals[c] == v {
+				return true
+			}
+		}
+		return false
+	}
+}
+
 type fsstScratch struct {
-	table      fsstTable
-	next       fsstTable
-	sample     [][]byte
-	compBuf    []byte
-	compLens   []int
-	bytesList  []fsstByteCount
-	pairCounts fsstCountTable
-	candsMap   fsstGainTable
-	cands      []fsstCand
-	hintBody   []byte
+	table       fsstTable
+	next        fsstTable
+	sample      [][]byte
+	compBuf     []byte
+	compLens    []int
+	bytesList   []fsstByteCount
+	pairCounts  fsstCountTable
+	directPairs fsstDirectCountTable
+	candsMap    fsstGainTable
+	cands       []fsstCand
+	hintBody    []byte
 }
 
 func parseFSSTTableFromBody(t *fsstTable, src []byte) bool {
@@ -1125,17 +1234,20 @@ func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
 	table := &sc.table
 	table.reset()
 	var byteCount [256]uint32
+	sampleBytes := 0
 	for _, r := range sample {
+		if sampleBytes >= fsstSampleCap {
+			break
+		}
 		for _, b := range r {
 			byteCount[b]++
 		}
+		sampleBytes += len(r)
 	}
 	bytesList := sc.bytesList[:0]
-	sampleBytes := 0
 	for b, c := range byteCount {
 		if c > 0 {
 			bytesList = append(bytesList, fsstByteCount{byte(b), c})
-			sampleBytes += int(c)
 		}
 	}
 	slices.SortFunc(bytesList, func(a, b fsstByteCount) int {
@@ -1146,7 +1258,7 @@ func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
 	})
 	sc.bytesList = bytesList
 	flatHighAlphabet := false
-	if sampleBytes >= 2048 && len(bytesList) >= 64 {
+	if sampleBytes >= fsstSubsampleFloor && len(bytesList) >= 64 {
 		var top16 uint64
 		for i := range 16 {
 			top16 += uint64(bytesList[i].c)
@@ -1159,34 +1271,53 @@ func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
 		}
 		table.add(fsstSymbol{val: uint64(e.b), len: 1})
 	}
-	pairCount := &sc.pairCounts
-	candsMap := &sc.candsMap
+	directPairs := &sc.directPairs
 	next := &sc.next
+	// Progressive contiguous byte cap across generations: early generations
+	// stay hot in L1 on the first 4–8 KiB; final generation scans up to 16 KiB.
+	genCaps := [fsstGenerations]int{4096, 4096, 8192, 8192, fsstSampleCap}
 
 	for gen := range fsstGenerations {
 		var singleCount [256]uint32
-		pairCount.reset()
+		directPairs.reset()
+		genCap := fsstSampleCap
+		if sampleBytes >= fsstSubsampleFloor {
+			genCap = genCaps[gen]
+		}
+		scannedBytes := 0
 		if gen == 0 {
-			// Generation 0 holds 1-byte symbols already tallied in byteCount.
-			for code := range table.count {
-				singleCount[code] = byteCount[byte(table.vals[code])]
-			}
-			for _, r := range sample {
+			for ri := 0; ri < len(sample) && scannedBytes < genCap; ri++ {
+				r := sample[ri]
 				nr := len(r)
 				if nr < 2 {
 					continue
 				}
+				scannedBytes += nr
 				prevVal := uint64(r[0])
 				for i := 1; i < nr; i++ {
 					curVal := uint64(r[i])
-					pairCount.incPair2(prevVal | (curVal << 8))
+					directPairs.incFast(prevVal|(curVal<<8), 2)
 					prevVal = curVal
 				}
 			}
+			// Scale single-byte counts down to the sub-sampled byte count so
+			// gen-0 2-byte pairs compete fairly against 1-byte symbols.
+			if sampleBytes > 0 && scannedBytes < sampleBytes {
+				for code := range table.count {
+					c := uint64(byteCount[byte(table.vals[code])])
+					singleCount[code] = uint32((c * uint64(scannedBytes)) / uint64(sampleBytes))
+				}
+			} else {
+				for code := range table.count {
+					singleCount[code] = byteCount[byte(table.vals[code])]
+				}
+			}
 		} else {
-			for _, r := range sample {
+			for ri := 0; ri < len(sample) && scannedBytes < genCap; ri++ {
+				r := sample[ri]
 				i := 0
 				nr := len(r)
+				scannedBytes += nr
 				prevSym := fsstSymbol{}
 				for i < nr {
 					var code uint8
@@ -1264,11 +1395,10 @@ func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
 						i += n
 					}
 					if prevSym.len > 0 && prevSym.len+curSym.len <= fsstMaxSymLen {
-						merged := fsstSymbol{
-							val: prevSym.val | (curSym.val << (uint(prevSym.len) * 8)),
-							len: prevSym.len + curSym.len,
-						}
-						pairCount.inc(merged)
+						directPairs.incFast(
+							prevSym.val|(curSym.val<<(uint(prevSym.len)*8)),
+							prevSym.len+curSym.len,
+						)
 					}
 					prevSym = curSym
 				}
@@ -1277,55 +1407,32 @@ func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
 
 		if gen == 0 && flatHighAlphabet {
 			var maxPair uint32
-			for _, idx := range pairCount.active {
-				if cnt := pairCount.slots[idx].count; cnt > maxPair {
+			for ai := range directPairs.activeLen {
+				if cnt := directPairs.slots[directPairs.active[ai]].count; cnt > maxPair {
 					maxPair = cnt
 				}
 			}
 			// Uniform high-alphabet noise has negligible byte skew and almost
-			// no repeated 2-byte pairs, so skip multi-generation FSST training
-			// and candidate sorting. Repeating high-alphabet strings still pass.
-			if uint64(maxPair)*256 < uint64(sampleBytes) {
+			// no repeated 2-byte pairs, so skip multi-generation FSST training.
+			if scannedBytes > 0 && uint64(maxPair)*256 < uint64(scannedBytes) {
 				table.count = 0
 				return table
 			}
 		}
-		candsMap.reset()
-		for code := range table.count {
-			cnt := uint64(singleCount[code])
-			if cnt == 0 {
-				continue
-			}
-			sym := fsstSymbol{val: table.vals[code], len: table.lens[code]}
-			gain := cnt * uint64(sym.len)
-			if gen < fsstGenerations-1 && sym.len == 1 {
-				gain = cnt
-			}
-			candsMap.setMax(sym, gain)
-		}
-		for _, idx := range pairCount.active {
-			s := pairCount.slots[idx]
-			if s.count < 2 {
-				continue
-			}
-			sym := fsstSymbol{val: s.val, len: uint8(s.genLen & 0xf)}
-			gain := uint64(s.count) * uint64(sym.len)
-			candsMap.setMax(sym, gain)
-		}
-		// Stream candidates directly into a bounded top-K min-heap (K = fsstMaxSymbols)
-		// so we select the exact same top 255 winners in O(M + K log K) instead of
-		// copying and sorting all M candidates with pdqsortCmpFunc.
+
+		// Stream singles + direct-mapped pairs straight into the bounded
+		// [fsstMaxSymbols]fsstCand min-heap with register-cached minGain pruning,
+		// avoiding the 48 KiB fsstGainTable completely.
 		var topHeap [fsstMaxSymbols]fsstCand
 		heapLen := 0
-		for _, idx := range candsMap.active {
-			s := candsMap.slots[idx]
-			cand := fsstCand{
-				sym:  fsstSymbol{val: s.val, len: uint8(s.genLen & 0xf)},
-				gain: s.gain,
+		var minGain uint64
+		pushCand := func(val uint64, symLen uint8, gain uint64) {
+			if heapLen == fsstMaxSymbols && gain < minGain {
+				return
 			}
+			cand := fsstCand{sym: fsstSymbol{val: val, len: symLen}, gain: gain}
 			if heapLen < fsstMaxSymbols {
 				topHeap[heapLen] = cand
-				// Sift up: keep worst candidate at index 0.
 				i := heapLen
 				heapLen++
 				for i > 0 {
@@ -1336,15 +1443,36 @@ func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
 					topHeap[p], topHeap[i] = topHeap[i], topHeap[p]
 					i = p
 				}
-				continue
+				minGain = topHeap[0].gain
+				return
 			}
 			if fsstCandBetter(cand, topHeap[0]) {
 				topHeap[0] = cand
 				fsstMinHeapSiftDown(topHeap[:], 0)
+				minGain = topHeap[0].gain
 			}
 		}
-		// Pop min-heap in reverse order to yield winners sorted best-first
-		// with zero slices.SortFunc / pdqsortCmpFunc overhead.
+		for code := range table.count {
+			cnt := uint64(singleCount[code])
+			if cnt == 0 {
+				continue
+			}
+			symLen := table.lens[code]
+			gain := cnt * uint64(symLen)
+			if gen < fsstGenerations-1 && symLen == 1 {
+				gain = cnt
+			}
+			pushCand(table.vals[code], symLen, gain)
+		}
+		for ai := range directPairs.activeLen {
+			s := directPairs.slots[directPairs.active[ai]]
+			if s.count < 2 {
+				continue
+			}
+			symLen := uint8(s.genLen & 0xf)
+			pushCand(s.val, symLen, uint64(s.count)*uint64(symLen))
+		}
+		// Pop min-heap in reverse order to yield winners best-first.
 		var ordered [fsstMaxSymbols]fsstCand
 		rem := heapLen
 		for k := heapLen - 1; k >= 0; k-- {
@@ -1357,7 +1485,12 @@ func trainFSSTInto(sample [][]byte, sc *fsstScratch) *fsstTable {
 		}
 		next.reset()
 		for k := range heapLen {
-			next.add(ordered[k].sym)
+			if next.count >= fsstMaxSymbols {
+				break
+			}
+			if !next.contains(ordered[k].sym) {
+				next.add(ordered[k].sym)
+			}
 		}
 		for _, e := range bytesList {
 			if next.count >= fsstMaxSymbols {
