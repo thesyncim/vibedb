@@ -821,6 +821,21 @@ type BackendDirectPGv3Writer interface {
 	) (written []byte, rows int64, handled bool, err error)
 }
 
+// BackendDirectPGv3Int64Writer is implemented by BackendStatement values that
+// support zero-argument-slice fused Bind+Execute(0)+Sync execution directly
+// from stack-parsed int64 parameters.
+type BackendDirectPGv3Int64Writer interface {
+	WriteDirectPGv3Int64(
+		ctx context.Context,
+		dst []byte,
+		colOIDs []int32,
+		formats []int16,
+		params [2]int64,
+		paramCount int,
+		flush func([]byte) error,
+	) (written []byte, rows int64, handled bool, err error)
+}
+
 type embeddedStatement struct{ *sqldriver.Prepared }
 
 func (statement *embeddedStatement) SessionLocal() bool {

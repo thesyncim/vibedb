@@ -193,6 +193,10 @@ type stmtVRS1Cache struct {
 	factCacheOwner *durable.TableVRS1Index
 	factCache      *vrs1FactColCache
 	projCols       []*vrs1ColBuf
+	densePKChecked bool
+	densePK        bool
+	densePKMin     int64
+	densePKCount   int
 	cellOwner      *durable.TableVRS1Index
 	cellCols       [][]query.Cell
 	cellRawArena   []byte
@@ -235,11 +239,78 @@ func (vc *stmtVRS1Cache) ensureFactCache(idx *durable.TableVRS1Index) error {
 	}
 	vc.factCache = fc
 	vc.factCacheOwner = idx
+	vc.densePKChecked = false
+	vc.densePK = false
+	vc.densePKMin = 0
+	vc.densePKCount = 0
 	vc.cellOwner = nil
 	vc.cellCols = vc.cellCols[:0]
 	vc.cellRawArena = vc.cellRawArena[:0]
 	vc.cellTextArena = vc.cellTextArena[:0]
 	return nil
+}
+
+// ensureDensePK verifies once per immutable TableVRS1Index whether its int64
+// primary key column is strictly contiguous (pk[i] == minPK + i with no NULLs).
+func (vc *stmtVRS1Cache) ensureDensePK(idx *durable.TableVRS1Index) bool {
+	if vc.densePKChecked && vc.factCacheOwner == idx {
+		return vc.densePK
+	}
+	vc.densePKChecked = true
+	vc.densePK = false
+	vc.densePKMin = 0
+	vc.densePKCount = 0
+	if idx == nil || idx.PKCol < 0 || idx.RowCount <= 0 || vc.factCache == nil {
+		return false
+	}
+	pkBuf, err := vc.factCache.getCol(idx.PKCol, durable.TypedColInt64)
+	if err != nil || len(pkBuf.nulls) != 0 || len(pkBuf.ints) != idx.RowCount {
+		return false
+	}
+	vals := pkBuf.ints
+	minPK := vals[0]
+	maxPK := vals[idx.RowCount-1]
+	if uint64(maxPK)-uint64(minPK)+1 != uint64(idx.RowCount) {
+		return false
+	}
+	for i := 1; i < len(vals); i++ {
+		if vals[i] != minPK+int64(i) {
+			return false
+		}
+	}
+	vc.densePK = true
+	vc.densePKMin = minPK
+	vc.densePKCount = idx.RowCount
+	return true
+}
+
+func (vc *stmtVRS1Cache) lookupDensePK(target int64) (int, bool) {
+	off := uint64(target) - uint64(vc.densePKMin)
+	if off < uint64(vc.densePKCount) {
+		return int(off), true
+	}
+	return -1, false
+}
+
+func (vc *stmtVRS1Cache) lookupDensePKRange(loPK, hiPK int64) (int, int) {
+	if hiPK < loPK || vc.densePKCount <= 0 {
+		return 0, 0
+	}
+	minPK := vc.densePKMin
+	cnt := vc.densePKCount
+	maxPK := minPK + int64(cnt-1)
+	if hiPK < minPK || loPK > maxPK {
+		return 0, 0
+	}
+	lo := 0
+	if loPK > minPK {
+		lo = int(uint64(loPK) - uint64(minPK))
+	}
+	hi := cnt
+	if hiPK < maxPK {
+		hi = int(uint64(hiPK)-uint64(minPK)) + 1
+	}
+	return lo, hi
 }
 
 func (vc *stmtVRS1Cache) ensureProjCells(idx *durable.TableVRS1Index) ([][]query.Cell, error) {
@@ -1489,9 +1560,16 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 				return r, true, nil
 			}
 		}
-		row, found, err := idx.LookupInt64Key(pkVal)
-		if err != nil {
-			return nil, false, nil
+		var row int
+		var found bool
+		if delta == nil && vc.ensureFactCache(idx) == nil && vc.ensureDensePK(idx) {
+			row, found = vc.lookupDensePK(pkVal)
+		} else {
+			var err error
+			row, found, err = idx.LookupInt64Key(pkVal)
+			if err != nil {
+				return nil, false, nil
+			}
 		}
 		clear(args)
 		r := vrs1RowsPool.Get().(*vrs1Rows)
@@ -1542,9 +1620,15 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		if !ok1 || !ok2 || idx.PKCol < 0 {
 			return nil, false, nil
 		}
-		lo, hi, err := idx.LookupInt64Range(loVal, hiVal)
-		if err != nil {
-			return nil, false, nil
+		var lo, hi int
+		if delta == nil && vc.ensureFactCache(idx) == nil && vc.ensureDensePK(idx) {
+			lo, hi = vc.lookupDensePKRange(loVal, hiVal)
+		} else {
+			var err error
+			lo, hi, err = idx.LookupInt64Range(loVal, hiVal)
+			if err != nil {
+				return nil, false, nil
+			}
 		}
 		clear(args)
 		r := vrs1RowsPool.Get().(*vrs1Rows)

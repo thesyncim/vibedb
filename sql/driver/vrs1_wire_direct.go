@@ -1,7 +1,6 @@
 package driver
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"math"
@@ -31,6 +30,268 @@ const (
 	pgDirectMaxDataRowBytes = 16 << 20
 	pgDirectFlushThreshold  = 1 << 16
 )
+
+// WriteDirectPGv3Int64 is the fused fast path for prepared idle VRS1
+// COUNT(*), PointPK, and RangePK SELECT statements whose parameters are
+// already parsed into stack int64s. It bypasses beginCall, bindValues,
+// coerceArgs, []any, vrs1RowsPool, query.Cell, and binary search (via O(1)
+// dense monotonic PK lookup when available).
+//
+// Returns handled=false (with dst restored and no bytes flushed) whenever any
+// precondition is not met, including cold caches, active delta overlays, or
+// unsupported OIDs/values.
+func (p *Prepared) WriteDirectPGv3Int64(
+	ctx context.Context,
+	dst []byte,
+	colOIDs []int32,
+	formats []int16,
+	params [2]int64,
+	paramCount int,
+	flush func([]byte) error,
+) (written []byte, rows int64, handled bool, err error) {
+	if p == nil || p.backend != nil || p.session == nil || p.session.conn == nil ||
+		p.closed || p.statement == nil {
+		return dst, 0, false, nil
+	}
+	s := p.statement
+	c := p.session.conn
+	if p.session.state != SessionIdle || p.session.current != nil ||
+		c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
+		c.pointRead != nil || s.mutationCTE || s.mutation != nil ||
+		s.explain || s.referencesGraph || s.tempOp || s.hasTempDep ||
+		s.portal != nil || s.outputProcedure() != nil || s.views != nil ||
+		c.exec.Options.Graph != nil ||
+		(c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
+		return dst, 0, false, nil
+	}
+	vc := s.vrs1Cache
+	if vc == nil || !vc.eligible || s.tree == nil || s.tree.Kind != sqlast.KindSelect ||
+		s.tree.Select == nil || len(s.tree.Select.From) != 1 ||
+		s.tree.Select.From[0].Kind != sqlast.RelationTable {
+		return dst, 0, false, nil
+	}
+	plan := vc.plan
+	if plan.shape != vrs1ShapePointPK && plan.shape != vrs1ShapeRangePK && plan.shape != vrs1ShapeCountAll {
+		return dst, 0, false, nil
+	}
+	width := len(colOIDs)
+	if width == 0 || width > 1664 || width != len(plan.outHeaders) {
+		return dst, 0, false, nil
+	}
+	if len(formats) != 0 && len(formats) != 1 && len(formats) != width {
+		return dst, 0, false, nil
+	}
+	if 2+4*width > pgDirectMaxDataRowBytes {
+		return dst, 0, false, nil
+	}
+	var anyFallible bool
+	for i := range width {
+		switch colOIDs[i] {
+		case pgDirectOIDBool, pgDirectOIDInt8, pgDirectOIDFloat8,
+			pgDirectOIDText, pgDirectOIDVarchar, pgDirectOIDName, pgDirectOIDBPChar:
+		case pgDirectOIDInt2, pgDirectOIDInt4, pgDirectOIDJSON:
+			anyFallible = true
+		default:
+			return dst, 0, false, nil
+		}
+		f := pgDirectFormatFor(formats, i)
+		if f != 0 && f != 1 {
+			return dst, 0, false, nil
+		}
+	}
+	if err := s.checkPositionalArgumentCount(paramCount); err != nil {
+		return dst, 0, false, nil
+	}
+	if err := c.usable(ctx); err != nil {
+		return dst, 0, false, nil
+	}
+	if c.open {
+		return dst, 0, false, nil
+	}
+	if err := s.checkRBAC(); err != nil {
+		return dst, 0, false, nil
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return dst, 0, true, err
+	}
+
+	tableName := s.tree.Select.From[0].Name
+	c.db.mu.RLock()
+	t := c.db.tables[tableName]
+	if t == nil || t.collection == nil || t.meta != vc.meta ||
+		t.meta.isUnpopulatedMatView() || t.meta.isMaterializedView() {
+		c.db.mu.RUnlock()
+		return dst, 0, false, nil
+	}
+	col := t.collection
+	idx, delta, ok := col.AttachedVRS1LiveWithDelta()
+	c.db.mu.RUnlock()
+	if !ok || delta != nil || idx == nil || !idx.MatchesTableState(col) {
+		return dst, 0, false, nil
+	}
+	if vc.factCacheOwner != idx || len(vc.projCols) != width {
+		if plan.shape != vrs1ShapeCountAll {
+			if err := vc.ensureFactCache(idx); err != nil {
+				return dst, 0, false, nil
+			}
+		}
+	}
+
+	baseLen := len(dst)
+	switch plan.shape {
+	case vrs1ShapeCountAll:
+		if width != 1 {
+			return dst, 0, false, nil
+		}
+		start := len(dst)
+		dst = append(dst, 'D', 0, 0, 0, 0, 0, 1)
+		dst, ok = appendPGDirectInt64(dst, int64(idx.RowCount), colOIDs[0], pgDirectFormatFor(formats, 0))
+		if !ok {
+			return dst[:baseLen], 0, false, nil
+		}
+		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(len(dst)-start-1))
+		return dst, 1, true, nil
+
+	case vrs1ShapePointPK:
+		pkVal, ok1 := extractVRS1Int64OperandRaw(plan.pkOp1, params, paramCount)
+		if !ok1 || idx.PKCol < 0 {
+			return dst, 0, false, nil
+		}
+		var row int
+		var found bool
+		if vc.ensureDensePK(idx) {
+			row, found = vc.lookupDensePK(pkVal)
+		} else {
+			var lerr error
+			row, found, lerr = idx.LookupInt64Key(pkVal)
+			if lerr != nil {
+				return dst, 0, false, nil
+			}
+		}
+		if !found {
+			return dst, 0, true, nil
+		}
+		dst, ok = encodeVRS1CachedRowDirectPGv3(dst, vc.projCols, row, colOIDs, formats)
+		if !ok {
+			return dst[:baseLen], 0, false, nil
+		}
+		return dst, 1, true, nil
+
+	case vrs1ShapeRangePK:
+		loVal, ok1 := extractVRS1Int64OperandRaw(plan.pkOp1, params, paramCount)
+		hiVal, ok2 := extractVRS1Int64OperandRaw(plan.pkOp2, params, paramCount)
+		if !ok1 || !ok2 || idx.PKCol < 0 {
+			return dst, 0, false, nil
+		}
+		var lo, hi int
+		if vc.ensureDensePK(idx) {
+			lo, hi = vc.lookupDensePKRange(loVal, hiVal)
+		} else {
+			var lerr error
+			lo, hi, lerr = idx.LookupInt64Range(loVal, hiVal)
+			if lerr != nil {
+				return dst, 0, false, nil
+			}
+		}
+		if lo >= hi {
+			return dst, 0, true, nil
+		}
+		reverseSeq := plan.hasOrder && plan.orderDesc
+		flushedAny := false
+		numRows := hi - lo
+		projCols := vc.projCols
+		for outRow := range numRows {
+			if flush != nil && outRow > 0 && len(dst) >= pgDirectFlushThreshold {
+				if anyFallible {
+					return dst[:baseLen], 0, false, nil
+				}
+				if ferr := flush(dst); ferr != nil {
+					return dst[:0], int64(outRow), true, ferr
+				}
+				dst = dst[:0]
+				flushedAny = true
+			}
+			row := lo + outRow
+			if reverseSeq {
+				row = hi - 1 - outRow
+			}
+			rowStart := len(dst)
+			dst, ok = encodeVRS1CachedRowDirectPGv3(dst, projCols, row, colOIDs, formats)
+			if !ok {
+				if !flushedAny {
+					return dst[:baseLen], 0, false, nil
+				}
+				return dst[:rowStart], int64(outRow), false, nil
+			}
+		}
+		return dst, int64(numRows), true, nil
+	default:
+		return dst, 0, false, nil
+	}
+}
+
+func extractVRS1Int64OperandRaw(op sqlast.Operand, params [2]int64, paramCount int) (int64, bool) {
+	switch op.Kind {
+	case sqlast.OperandParam:
+		if op.Ordinal < 0 || op.Ordinal >= paramCount {
+			return 0, false
+		}
+		return params[op.Ordinal], true
+	case sqlast.OperandNumber:
+		v, err := strconv.ParseInt(op.Text, 10, 64)
+		return v, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func encodeVRS1CachedRowDirectPGv3(
+	dst []byte,
+	cols []*vrs1ColBuf,
+	row int,
+	colOIDs []int32,
+	formats []int16,
+) ([]byte, bool) {
+	width := len(colOIDs)
+	start := len(dst)
+	dst = append(dst, 'D', 0, 0, 0, 0, byte(width>>8), byte(width))
+	for i := range width {
+		cb := cols[i]
+		if cb == nil {
+			dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+			continue
+		}
+		if len(cb.nulls) != 0 && (cb.nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
+			dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+			continue
+		}
+		oid := colOIDs[i]
+		fmtCode := pgDirectFormatFor(formats, i)
+		var ok bool
+		switch cb.kind {
+		case durable.TypedColInt64, durable.TypedColTimestamp:
+			dst, ok = appendPGDirectInt64(dst, cb.ints[row], oid, fmtCode)
+		case durable.TypedColFloat64:
+			dst, ok = appendPGDirectFloat64(dst, cb.floats[row], oid, fmtCode)
+		case durable.TypedColBool:
+			dst, ok = appendPGDirectBool(dst, cb.bools[row], oid, fmtCode)
+		case durable.TypedColText:
+			dst, ok = appendPGDirectText(dst, cb.tSpans[row], oid, fmtCode)
+		default:
+			dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+			ok = true
+		}
+		if !ok {
+			return dst[:start], false
+		}
+	}
+	rowLen := len(dst) - start - 1
+	if rowLen > pgDirectMaxDataRowBytes {
+		return dst[:start], false
+	}
+	binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(rowLen))
+	return dst, true
+}
 
 // WriteDirectPGv3 executes an eligible idle VRS1 SELECT and appends standard
 // PostgreSQL v3 DataRow ('D') frames straight into dst, bypassing
@@ -500,16 +761,9 @@ func appendPGDirectFloat64(dst []byte, v float64, oid int32, format int16) ([]by
 		binary.BigEndian.PutUint32(dst[at:at+4], uint32(len(dst)-at-4))
 		return dst, true
 	case pgDirectOIDJSON:
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return dst, false
-		}
-		var scratch [64]byte
-		text := appendPGFloat8Text(scratch[:0], v)
-		if bytes.IndexByte(text, 'e') >= 0 || bytes.IndexByte(text, 'E') >= 0 {
-			return dst, false
-		}
-		dst = binary.BigEndian.AppendUint32(dst, uint32(len(text)))
-		return append(dst, text...), true
+		// Decline oidJSON float64 so exact trailing-zero JSON spelling (e.g.
+		// "125.00") is preserved verbatim by the fallback path.
+		return dst, false
 	default:
 		return dst, false
 	}
