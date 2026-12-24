@@ -106,7 +106,9 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 		tailCandidate := conditional && !c.isColumnar() && !c.absorbOverlayOnCOW && !suppressTailOnce &&
 			c.primaryTailBatchCandidate(state, conditional)
 		indexedTail := !conditional && !suppressTailOnce && c.primaryTailBatchCandidate(state, false)
-		if !conditional && !suppressTailOnce && !indexedTail &&
+		multiLeafTail := !conditional && !suppressTailOnce && !indexedTail &&
+			c.multiLeafLineageCandidate(state, conditional)
+		if !conditional && !suppressTailOnce && !indexedTail && !multiLeafTail &&
 			c.primaryTailSplit == nil && len(c.primaryPendingParents) > 1 &&
 			c.canSplitIndexedOverlay() && !c.primaryUnifiedOverlay.hasPending() &&
 			len(c.batchPrimaryLeaves) == 1 && len(c.batchPrimaryMutations) > 0 {
@@ -118,10 +120,10 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			}
 			continue
 		}
-		if c.primaryTailSplit != nil && !conditional && !indexedTail {
+		if c.primaryTailSplit != nil && !conditional && !indexedTail && !multiLeafTail {
 			return stagedPrimaryBatch{}, errIndexedTailRetry
 		}
-		if c.primaryTailSplit != nil && !tailCandidate && !indexedTail {
+		if c.primaryTailSplit != nil && !tailCandidate && !indexedTail && !multiLeafTail {
 			if c.deviceSilentStructuralLane() {
 				if err := c.materializePrimaryParentsLocked(
 					primaryMaterializationStructural,
@@ -158,7 +160,33 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 		}
 		splitKey, generation, buildErr := c.buildPrimaryBatchLeaves(state)
 		if indexedTail && (errors.Is(buildErr, ErrPrimaryLeafSplitRequired) || buildErr == nil && c.primaryTailSplit != nil) {
-			return c.stageIndexedTail(state, buildErr != nil)
+			staged, tailErr := c.stageIndexedTail(state, buildErr != nil)
+			if tailErr == errIndexedTailRetry && !suppressTailOnce && c.primaryTailSplit != nil &&
+				c.multiLeafLineageCandidate(state, conditional) {
+				if errors.Is(buildErr, ErrPrimaryLeafSplitRequired) {
+					return c.stageMultiLeafLineageSplitLocked(state, splitKey, state.root.Generation+1)
+				}
+				if buildErr == nil {
+					return c.stageMultiLeafLineageUpdateLocked(state, generation)
+				}
+			}
+			if tailErr == errIndexedTailRetry && !suppressTailOnce && errors.Is(buildErr, ErrPrimaryLeafSplitRequired) &&
+				c.canStartLineageFromSingleLeafSplit(state, conditional) {
+				return c.stageMultiLeafLineageSplitLocked(state, splitKey, state.root.Generation+1)
+			}
+			return staged, tailErr
+		}
+		if multiLeafTail {
+			if errors.Is(buildErr, ErrPrimaryLeafSplitRequired) {
+				return c.stageMultiLeafLineageSplitLocked(state, splitKey, state.root.Generation+1)
+			}
+			if buildErr == nil {
+				return c.stageMultiLeafLineageUpdateLocked(state, generation)
+			}
+		}
+		if !suppressTailOnce && errors.Is(buildErr, ErrPrimaryLeafSplitRequired) &&
+			c.canStartLineageFromSingleLeafSplit(state, conditional) {
+			return c.stageMultiLeafLineageSplitLocked(state, splitKey, state.root.Generation+1)
 		}
 		if errors.Is(buildErr, ErrPrimaryLeafSplitRequired) {
 			lastErr = buildErr

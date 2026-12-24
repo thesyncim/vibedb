@@ -90,21 +90,20 @@ func TestPrimaryBatchTopologyRejectsSingleUnencodableDocument(t *testing.T) {
 // anchor refs prove neither case rebuilt the tablet.
 func TestPrimaryBatchTopologyLocalizesTwoWaySplit(t *testing.T) {
 	t.Run("anchor-overflow", func(t *testing.T) {
-		primaryBatchTopologyLocalizedTwoWaySplit(t, 10, true)
+		primaryBatchTopologyLocalizedTwoWaySplit(t, 10, true, storeio.SegmentedTabletRouterRowsPerPage+1)
 	})
 	t.Run("anchor-local", func(t *testing.T) {
-		primaryBatchTopologyLocalizedTwoWaySplit(t, 256, false)
+		// Seed one extra leaf past row 256 so row 256 is an interior leaf in
+		// the non-full second anchor rather than taking the rightmost tail lane.
+		primaryBatchTopologyLocalizedTwoWaySplit(t, 256, false, storeio.SegmentedTabletRouterRowsPerPage+2)
 	})
 }
 
 func primaryBatchTopologyLocalizedTwoWaySplit(
-	t *testing.T, targetRow int, wantNewAnchor bool,
+	t *testing.T, targetRow int, wantNewAnchor bool, seeded int,
 ) {
 	t.Helper()
-	const (
-		seeded    = storeio.SegmentedTabletRouterRowsPerPage + 1
-		batchRows = 64
-	)
+	const batchRows = 64
 	options := primaryLargeTopologyOptions(batchRows)
 	options.ResidentBytes = 512 << 20
 	options.MaxBatchBytes = 1 << 20
@@ -364,7 +363,7 @@ func primaryBatchTopologyLocalizedTwoWaySplit(
 		t.Fatalf("reopen localized batch: %v", err)
 	}
 	defer reopened.Close()
-	if got := reopened.Len(); got != seeded+batchRows {
+	if got := reopened.Len(); got != uint64(seeded+batchRows) {
 		t.Fatalf("reopened rows = %d, want %d", got, seeded+batchRows)
 	}
 	if router := reopened.primaryRouter.Load(); router == nil {

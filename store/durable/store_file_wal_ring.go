@@ -492,7 +492,7 @@ func (c *Table) runWALRingLeader(ring *walRing, self *walRingSlot) {
 		ring.queueLen.Store(int32(rem))
 		ring.mu.Unlock()
 
-		if n == 1 {
+		if n == 1 && !c.primaryPendingParentsNonEmpty.Load() {
 			_, putErr := c.PutWithTypedColumns(self.key, self.doc, self.typedCols)
 			self.published = putErr == nil || c.Generation() != self.before
 			self.err = putErr
