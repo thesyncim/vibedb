@@ -1051,6 +1051,10 @@ func (j *statementRelationJoin) configureINLJ(
 					st.stagePlans[i].projKeys = pks
 				}
 			}
+		} else if match.index.Primary && match.fullMatch && j.provenDomains && outerEst <= float64(innerMeta.RowCount) {
+			if pks, ok := collectOperandProjectedKeys(owner, j, i, opIdx); ok && len(pks) > 0 && len(pks) <= 4 {
+				st.stagePlans[i].projKeys = pks
+			}
 		}
 		if match.index.Primary || match.index.Unique {
 			// 1:0..1 lookup preserves or reduces cardinality.
@@ -3137,10 +3141,23 @@ func (j *statementRelationJoin) tryRunStageINLJ(
 		interLimit = frame.intermediate.limit
 	}
 	if !shouldExecuteINLJ(left.rows, prober.RowCount(), prober.EstimatedBytes(), match, earlyStopLimit, interLimit) {
-		if stageIdx < len(st.stageFiltered) {
-			st.stageFiltered[stageIdx] = false
+		// When a projected sorted-leaf batch PK prober is active with narrow
+		// projection, PK probing beats scanning + hashing an equal-or-larger inner table.
+		allowBatchPK := false
+		if match.index.Primary && match.fullMatch && stageIdx < len(st.stagePlans) {
+			pks := st.stagePlans[stageIdx].projKeys
+			if len(pks) > 0 && len(pks) <= 4 && uint64(left.rows) <= prober.RowCount() {
+				if _, ok := prober.(BatchJoinKeyProber); ok {
+					allowBatchPK = true
+				}
+			}
 		}
-		return false, 0, 0, 0, nil
+		if !allowBatchPK {
+			if stageIdx < len(st.stageFiltered) {
+				st.stageFiltered[stageIdx] = false
+			}
+			return false, 0, 0, 0, nil
+		}
 	}
 
 	var extraWhere []*sqlast.Expr
@@ -3394,6 +3411,62 @@ func (j *statementRelationJoin) runStageINLJ(
 	}
 	useProjBatch := batchProber != nil && skipExactPKVerify && len(projKeys) > 0 && len(projKeys) <= MaxProjectedJoinFields
 
+	// Stack-compile extraWhere predicates against projKeys so projected PK
+	// hits check filters directly on typed JoinProjectedValue scalars without
+	// calling evalJoinExpr or findFlatObjectKeyLastWins.
+	var stageExtraBuf [8]inljFastLocalPred
+	var stageExtraFast []inljFastLocalPred
+	extraAllFast := useProjBatch && len(extraWhere) > 0 && len(extraWhere) <= len(stageExtraBuf)
+	if extraAllFast {
+		stageExtraFast = stageExtraBuf[:len(extraWhere)]
+		for idx, expr := range extraWhere {
+			if expr == nil || expr.Negated || expr.Path == nil || expr.Path.MergedUsing != 0 ||
+				len(expr.Path.Segments) != 1 || expr.Path.Segments[0].IsIndex ||
+				expr.RightPath != nil || expr.Subquery != nil ||
+				expr.ScalarLeft != nil || expr.ScalarRight != nil || expr.Agg != sqlast.AggNone {
+				extraAllFast = false
+				break
+			}
+			key := expr.Path.Segments[0].Key
+			colIdx := -1
+			for ci, pk := range projKeys {
+				if pk == key {
+					colIdx = ci
+					break
+				}
+			}
+			if colIdx < 0 {
+				extraAllFast = false
+				break
+			}
+			switch {
+			case expr.Kind == sqlast.ExprIsNull:
+				stageExtraFast[idx] = inljFastLocalPred{kind: inljFastLocalIsNull, colIdx: colIdx}
+			case expr.Kind == sqlast.ExprCompare && expr.Op == sqlast.OpEq:
+				val, known, vErr := j.joinOperand(expr.Value, args)
+				if vErr != nil || !known {
+					extraAllFast = false
+					break
+				}
+				switch {
+				case val.kind == kindNumber && val.isInt:
+					stageExtraFast[idx] = inljFastLocalPred{kind: inljFastLocalEqInt, colIdx: colIdx, ival: val.ival}
+				case val.kind == kindString:
+					stageExtraFast[idx] = inljFastLocalPred{kind: inljFastLocalEqStr, colIdx: colIdx, sval: val.sval}
+				case val.kind == kindBool:
+					stageExtraFast[idx] = inljFastLocalPred{kind: inljFastLocalEqBool, colIdx: colIdx, bval: val.bval}
+				default:
+					extraAllFast = false
+				}
+			default:
+				extraAllFast = false
+			}
+			if !extraAllFast {
+				break
+			}
+		}
+	}
+
 	for lrow := 0; lrow < left.rows; lrow++ {
 		if cancel != nil {
 			if err := cancellationCheckpoint(cancel, lrow); err != nil {
@@ -3460,6 +3533,7 @@ func (j *statementRelationJoin) runStageINLJ(
 		}
 
 		matched := false
+		extraAlreadyChecked := false
 		if probeable {
 			st.probe.Reset()
 			probes++
@@ -3472,8 +3546,38 @@ func (j *statementRelationJoin) runStageINLJ(
 						err = pErr
 					} else if projected {
 						if found {
-							st.projDocBuf = appendProjectedJSON(st.projDocBuf[:0], projKeys, st.projVals[:len(projKeys)])
-							st.probe.AppendDocument(st.projDocBuf)
+							keep := true
+							if extraAllFast {
+								for _, fp := range stageExtraFast {
+									v := st.projVals[fp.colIdx]
+									switch fp.kind {
+									case inljFastLocalIsNull:
+										if !v.Missing && v.Kind != TypeNull {
+											keep = false
+										}
+									case inljFastLocalEqInt:
+										if v.Missing || v.Kind != TypeNumber || v.Int64 != fp.ival {
+											keep = false
+										}
+									case inljFastLocalEqStr:
+										if v.Missing || v.Kind != TypeString || string(v.Text) != fp.sval {
+											keep = false
+										}
+									case inljFastLocalEqBool:
+										if v.Missing || v.Kind != TypeBool || v.Bool != fp.bval {
+											keep = false
+										}
+									}
+									if !keep {
+										break
+									}
+								}
+								extraAlreadyChecked = true
+							}
+							if keep {
+								st.projDocBuf = appendProjectedJSON(st.projDocBuf[:0], projKeys, st.projVals[:len(projKeys)])
+								st.probe.AppendDocument(st.projDocBuf)
+							}
 						}
 					} else {
 						_, err = batchProber.ProbePrimaryBatchInto(st.stageProbeKeys[:match.arity], &st.probe)
@@ -3527,7 +3631,8 @@ func (j *statementRelationJoin) runStageINLJ(
 					continue
 				}
 
-				if hasResidual || len(extraWhere) > 0 {
+				needExtraEval := len(extraWhere) > 0 && !extraAlreadyChecked
+				if hasResidual || needExtraEval {
 					st.rightScratch.extScalars = st.rightScratch.extScalars[:0]
 					st.rightScratch.columns[0].cells[0] = st.rightScratch.setExternal(scalar{kind: kindContainer, raw: doc})
 				}
@@ -3542,7 +3647,7 @@ func (j *statementRelationJoin) runStageINLJ(
 						continue
 					}
 				}
-				if len(extraWhere) > 0 {
+				if needExtraEval {
 					whereOK := true
 					for _, we := range extraWhere {
 						tv, wErr := j.evalJoinExpr(stage, we, left, &st.rightScratch, lrow, 0, args)

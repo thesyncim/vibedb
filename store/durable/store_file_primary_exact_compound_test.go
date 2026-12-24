@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/bits"
 	"os"
 	"slices"
 	"testing"
@@ -1051,6 +1052,30 @@ func TestCompoundIndexPrefixRangeMaxTermsDeclinesPreservingDst(t *testing.T) {
 	}
 	if stats := ws.LastProbeStats(); stats != (IndexProbeStats{}) {
 		t.Fatalf("declined probe left non-zero stats: %+v", stats)
+	}
+
+	// Unbounded bitset accumulator handles > primaryExactRangeMaxTerms cleanly
+	// with exact row parity and 0.00 allocs/run when warm.
+	var bsc ExactPrefixBitsetScratch
+	unbounded, uBounded, uErr := snap.AppendIndexPrefixCandidateMasksUnboundedInto(nil, &bsc, "region_score", us)
+	if uErr != nil || !uBounded {
+		t.Fatalf("unbounded prefix = (%v,%v), want (true,nil)", uBounded, uErr)
+	}
+	var gotRows uint64
+	for _, m := range unbounded {
+		gotRows += uint64(bits.OnesCount64(m.Bits))
+	}
+	if gotRows != uint64(total) {
+		t.Fatalf("unbounded prefix rows = %d, want %d", gotRows, total)
+	}
+	allocs := testing.AllocsPerRun(5, func() {
+		unbounded, uBounded, uErr = snap.AppendIndexPrefixCandidateMasksUnboundedInto(unbounded[:0], &bsc, "region_score", us)
+		if uErr != nil || !uBounded {
+			t.Fatalf("warm unbounded prefix = (%v,%v)", uBounded, uErr)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("warm AppendIndexPrefixCandidateMasksUnboundedInto allocated %.2f allocs/run, want 0", allocs)
 	}
 
 	// A narrower range on the same prefix succeeds and appends after sentinel.
