@@ -18,7 +18,7 @@ import (
 
 func main() {
 	if _, set := os.LookupEnv("GOGC"); !set {
-		debug.SetGCPercent(50)
+		debug.SetGCPercent(25)
 	}
 	addr := flag.String("addr", "127.0.0.1:15432", "TCP listen address")
 	dir := flag.String("dir", "", "database directory")
