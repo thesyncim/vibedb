@@ -16,6 +16,8 @@ import (
 const (
 	MaxCBODPRelations = 10
 	cboDPSubsets      = 1 << MaxCBODPRelations
+	freeJoinMaxVars   = 8
+	freeJoinMaxRels   = 8
 )
 
 // CBOMultiWayRelation describes one base relation entering multi-way join ordering.
