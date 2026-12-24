@@ -152,9 +152,21 @@ func StartNativePostgresWithSync(baseDir, walSyncMethod string) (*ServerProcess,
 }
 
 // StartVibeDBServer launches a compiled vibesrv subprocess serving durable
-// VibeDB over PGv3 TCP.
+// VibeDB over PGv3 TCP using the PostgreSQL-aligned OS default wal_sync_method.
 func StartVibeDBServer(binPath, baseDir string) (*ServerProcess, error) {
-	dataDir := filepath.Join(baseDir, "vibedata")
+	return StartVibeDBServerWithSync(binPath, baseDir, "")
+}
+
+// StartVibeDBServerWithSync launches a compiled vibesrv subprocess configured
+// with the requested wal_sync_method (auto, fsync, fdatasync, or fsync_writethrough).
+func StartVibeDBServerWithSync(binPath, baseDir, walSyncMethod string) (*ServerProcess, error) {
+	subSuffix := ""
+	name := "vibedb"
+	if walSyncMethod != "" && walSyncMethod != "auto" {
+		subSuffix = "-" + walSyncMethod
+		name = "vibedb (" + walSyncMethod + ")"
+	}
+	dataDir := filepath.Join(baseDir, "vibedata"+subSuffix)
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -162,11 +174,15 @@ func StartVibeDBServer(binPath, baseDir string) (*ServerProcess, error) {
 	if err != nil {
 		return nil, err
 	}
-	var srvLog bytes.Buffer
-	cmd := exec.Command(binPath,
+	args := []string{
 		"-addr", addr,
 		"-dir", dataDir,
-	)
+	}
+	if walSyncMethod != "" {
+		args = append(args, "-wal-sync-method", walSyncMethod)
+	}
+	var srvLog bytes.Buffer
+	cmd := exec.Command(binPath, args...)
 	cmd.Stdout = &srvLog
 	cmd.Stderr = &srvLog
 	if err := cmd.Start(); err != nil {
@@ -174,7 +190,7 @@ func StartVibeDBServer(binPath, baseDir string) (*ServerProcess, error) {
 	}
 
 	sp := &ServerProcess{
-		Name:     "vibedb",
+		Name:     name,
 		Addr:     addr,
 		DataDir:  dataDir,
 		Database: "bench",

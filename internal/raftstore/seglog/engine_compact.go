@@ -3,6 +3,7 @@ package seglog
 import (
 	"crypto/sha256"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"os"
 )
 
@@ -213,7 +214,7 @@ func (e *Engine) finishFrozenSeal(base metadataState, pending SegmentMeta, event
 		_, err = f.WriteAt(footerBytes, int64(pending.Bytes)+int64(len(index)))
 	}
 	if err == nil {
-		err = f.Sync()
+		err = pageio.DataSync(f)
 	}
 	if err == nil && hook != nil {
 		err = hook(RotationSealedSynced)

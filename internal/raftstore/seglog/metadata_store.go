@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"hash"
 	"io"
 	"os"
@@ -239,7 +240,7 @@ func createMetadataStore(dir string, initial metadataSlot, key [32]byte) (*metad
 		err = writeFullAt(file, store.slotBuffer[:], metadataSlot1Offset)
 	}
 	if err == nil {
-		err = file.Sync()
+		err = pageio.DataSync(file)
 	}
 	if err == nil {
 		err = os.Rename(tmp, final)
@@ -528,7 +529,7 @@ func (store *metadataStore) prepareAndSync(next metadataSlot, record *catalogRec
 	if err := writeFullAt(store.file, store.slotBuffer[:], offset); err != nil {
 		return preparedMetadataPublish{}, err
 	}
-	if err := store.file.Sync(); err != nil {
+	if err := pageio.DataSync(store.file); err != nil {
 		return preparedMetadataPublish{}, err
 	}
 	return preparedMetadataPublish{next: next, nextIndex: nextIndex}, nil

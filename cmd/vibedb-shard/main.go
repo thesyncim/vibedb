@@ -49,6 +49,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/processprofile"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -176,9 +177,17 @@ func runServe(args []string) int {
 		tlsTimeout          = fs.Duration("tls-handshake-timeout", 5*time.Second, "hard TLS handshake deadline")
 		maxHandshakes       = fs.Int("max-handshakes", 32, "hard concurrent TLS handshake bound")
 		authorizationPolicy = fs.String("authorization-policy", "", "bounded vibejson principal/capability policy")
+		walSyncMethod       = fs.String("wal-sync-method", "auto", "WAL sync method: auto, fsync, fdatasync, or fsync_writethrough")
 		pitrFlags           = registerPITRFlags(fs)
 	)
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if m, err := pageio.ParseWALSyncMethod(*walSyncMethod); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	} else if err := pageio.SetDefaultWALSyncMethod(m); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
 	}
 	if *store == "" || *distName == "" || *shard == "" || *allocation == 0 ||

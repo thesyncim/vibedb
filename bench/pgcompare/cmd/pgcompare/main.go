@@ -68,24 +68,23 @@ func main() {
 		os.Exit(1)
 	}
 
-	vibeRep, err := runEngine("vibedb", func() (*pgcompare.ServerProcess, error) {
-		return pgcompare.StartVibeDBServer(vibeBin, tmpDir)
-	}, cfg)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "pgcompare vibedb: %v\n", err)
-		os.Exit(1)
-	}
-
 	uptimeOut, _ := exec.Command("uptime").Output()
 	fmt.Printf("Dataset: items=%d groups=%d orders=%d (load: %s)\n",
 		cfg.Items, cfg.Groups, cfg.Orders, strings.TrimSpace(string(uptimeOut)))
 	if runtime.GOOS == "darwin" {
-		fmt.Println("Durability note: macOS default wal_sync_method=fsync does not issue F_FULLFSYNC; fsync_writethrough matches VibeDB full-fsync commit durability.")
+		fmt.Println("Durability note: VibeDB and PostgreSQL use matched wal_sync_method modes (fsync vs fsync; fsync_writethrough vs fsync_writethrough).")
 	}
 	fmt.Println()
 
 	switch walSync {
 	case "fsync":
+		vibeRep, err := runEngine("VibeDB (fsync)", func() (*pgcompare.ServerProcess, error) {
+			return pgcompare.StartVibeDBServerWithSync(vibeBin, tmpDir, "fsync")
+		}, cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "pgcompare vibedb (fsync): %v\n", err)
+			os.Exit(1)
+		}
 		pgRep, err := runEngine("PG (fsync)", func() (*pgcompare.ServerProcess, error) {
 			return pgcompare.StartNativePostgres(tmpDir)
 		}, cfg)
@@ -95,6 +94,13 @@ func main() {
 		}
 		fmt.Print(pgcompare.FormatComparisonTable(vibeRep, pgRep))
 	case "fsync_writethrough":
+		vibeRep, err := runEngine("VibeDB (fsync_writethrough)", func() (*pgcompare.ServerProcess, error) {
+			return pgcompare.StartVibeDBServerWithSync(vibeBin, tmpDir, "fsync_writethrough")
+		}, cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "pgcompare vibedb (fsync_writethrough): %v\n", err)
+			os.Exit(1)
+		}
 		pgRep, err := runEngine("PG (fsync_writethrough)", func() (*pgcompare.ServerProcess, error) {
 			return pgcompare.StartNativePostgresWithSync(tmpDir, "fsync_writethrough")
 		}, cfg)
@@ -104,11 +110,28 @@ func main() {
 		}
 		fmt.Print(pgcompare.FormatComparisonTable(vibeRep, pgRep))
 	case "both":
+		vibeDef, err := runEngine("VibeDB (fsync)", func() (*pgcompare.ServerProcess, error) {
+			return pgcompare.StartVibeDBServerWithSync(vibeBin, tmpDir, "fsync")
+		}, cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "pgcompare vibedb (fsync): %v\n", err)
+			os.Exit(1)
+		}
 		pgDef, err := runEngine("PG (fsync)", func() (*pgcompare.ServerProcess, error) {
 			return pgcompare.StartNativePostgres(tmpDir)
 		}, cfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "pgcompare postgres (fsync): %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("=== Matched mode: fsync ===")
+		fmt.Print(pgcompare.FormatComparisonTable(vibeDef, pgDef))
+		fmt.Println()
+		vibeFull, err := runEngine("VibeDB (fsync_writethrough)", func() (*pgcompare.ServerProcess, error) {
+			return pgcompare.StartVibeDBServerWithSync(vibeBin, tmpDir, "fsync_writethrough")
+		}, cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "pgcompare vibedb (fsync_writethrough): %v\n", err)
 			os.Exit(1)
 		}
 		pgFull, err := runEngine("PG (fsync_writethrough)", func() (*pgcompare.ServerProcess, error) {
@@ -118,7 +141,8 @@ func main() {
 			fmt.Fprintf(os.Stderr, "pgcompare postgres (fsync_writethrough): %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Print(pgcompare.FormatMatchedComparisonTable(vibeRep, pgDef, pgFull))
+		fmt.Println("=== Matched mode: fsync_writethrough (F_FULLFSYNC) ===")
+		fmt.Print(pgcompare.FormatComparisonTable(vibeFull, pgFull))
 	}
 }
 

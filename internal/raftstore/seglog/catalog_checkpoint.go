@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"hash/crc32"
 	"io"
 	"os"
@@ -54,7 +55,7 @@ var catalogCheckpointHardRecords uint64 = 4096
 var catalogCheckpointMagic = [8]byte{'V', 'D', 'B', 'C', 'A', 'T', 'C', 'P'}
 var catalogCheckpointWriter = writeCatalogCheckpoint
 var checkpointWriteFullAt = writeFullAt
-var checkpointFileSync = func(file *os.File) error { return file.Sync() }
+var checkpointFileSync = func(file *os.File) error { return pageio.DataSync(file) }
 var checkpointRename = os.Rename
 var errCheckpointTempRemoved = errors.New("seglog: invalid checkpoint temp removed")
 var checkpointBeforeTempCleanup func(string)

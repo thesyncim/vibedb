@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -429,7 +430,7 @@ func OpenJournal(path string) (*Journal, error) {
 			_ = file.Close()
 			return nil, openErr
 		}
-		err = dir.Sync()
+		err = pageio.DataSync(dir)
 		err = errors.Join(err, dir.Close())
 		if err != nil {
 			_ = file.Close()
@@ -661,7 +662,7 @@ func (j *Journal) truncateTornTail(offset int64) error {
 	if err := j.file.Truncate(offset); err != nil {
 		return err
 	}
-	if err := j.file.Sync(); err != nil {
+	if err := pageio.DataSync(j.file); err != nil {
 		return err
 	}
 	j.retainedBytes = uint64(offset)
@@ -1127,7 +1128,7 @@ func writeAndSyncJournalBuf(file *os.File, buf []byte, syncHook func(*os.File) e
 		if syncHook != nil {
 			err = syncHook(file)
 		} else {
-			err = file.Sync()
+			err = pageio.DataSync(file)
 		}
 	}
 	return err

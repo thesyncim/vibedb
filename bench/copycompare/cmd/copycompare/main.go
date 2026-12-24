@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/pgwire"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -65,7 +66,7 @@ func main() {
 	fmt.Printf("Dataset: %d mixed typed rows (int64, float64, text, bool, timestamptz, NULLs, escapes)\n", *rows)
 	fmt.Printf("Load: %s\n", strings.TrimSpace(string(uptimeOut)))
 	if runtime.GOOS == "darwin" {
-		fmt.Println("Durability note: macOS default wal_sync_method=fsync does not issue F_FULLFSYNC; fsync_writethrough matches VibeDB full-fsync commit durability.")
+		fmt.Println("Durability note: VibeDB and PostgreSQL use matched wal_sync_method modes (fsync vs fsync; fsync_writethrough vs fsync_writethrough).")
 	}
 	fmt.Println()
 
@@ -157,6 +158,19 @@ func main() {
 	pgBinBytes := pgRuns[0].binBytes
 	pgTextBytes := pgRuns[0].textBytes
 
+	// Match VibeDB's wal_sync_method to the first requested PG sync mode
+	// (or each PG mode individually when comparing both).
+	vibeSyncMethod := pgRuns[0].label
+	if syncMode == "fsync_writethrough" {
+		vibeSyncMethod = "fsync_writethrough"
+	} else if syncMode == "fsync" {
+		vibeSyncMethod = "fsync"
+	} else {
+		vibeSyncMethod = pageio.DefaultWALSyncMethod().String()
+	}
+	if m, err := pageio.ParseWALSyncMethod(vibeSyncMethod); err == nil {
+		_ = pageio.SetDefaultWALSyncMethod(m)
+	}
 	// Start VibeDB live TCP pgwire server.
 	vibeAddr, stopVibe, err := startVibeDB(tmpDir)
 	if err != nil {
