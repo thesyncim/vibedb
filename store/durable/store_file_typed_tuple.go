@@ -107,6 +107,23 @@ func (c *Table) TypedTupleSchema() *TypedTupleSchema {
 	return nil
 }
 
+// FixedInt64PlaneSpec returns the byte-plane coordinates for a fixed 8-byte
+// int64/timestamp column within a VRT1 tuple, or false if ineligible.
+func (s *TypedTupleSchema) FixedInt64PlaneSpec(colIdx int) (storeio.VRT1FixedInt64PlaneSpec, bool) {
+	if s == nil || colIdx < 0 || colIdx >= len(s.cols) {
+		return storeio.VRT1FixedInt64PlaneSpec{}, false
+	}
+	c := s.cols[colIdx]
+	if c.kind != TypedColInt64 && c.kind != TypedColTimestamp {
+		return storeio.VRT1FixedInt64PlaneSpec{}, false
+	}
+	return storeio.VRT1FixedInt64PlaneSpec{
+		ByteOffset: s.fixedStart + int(c.offset),
+		NullByte:   typedTupleHeaderBytes + (colIdx >> 3),
+		NullBit:    1 << (uint(colIdx) & 7),
+	}, true
+}
+
 // ColumnIndex returns the zero-based column index matching name, or -1 if absent.
 func (s *TypedTupleSchema) ColumnIndex(name string) int {
 	if s == nil || len(name) == 0 {

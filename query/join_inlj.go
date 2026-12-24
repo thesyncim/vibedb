@@ -4244,17 +4244,19 @@ type snapshotJoinProber struct {
 	entries      [store.MaxIndexColumns]vibejson.IndexEntry
 	needles      [store.MaxIndexColumns]vibejson.Index
 	scanScratch  []byte
+	vrtJSONBuf   []byte
 	curDst       *JoinProbeResult
 	visitDocFn   func(key, value []byte) error
 }
 
 func (p *snapshotJoinProber) visitDoc(_, value []byte) error {
 	if vrtSchema := p.file.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(value) {
-		dec, err := durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, value)
+		var err error
+		p.vrtJSONBuf, err = durable.AppendVRT1AsCanonicalJSON(p.vrtJSONBuf[:0], vrtSchema, value)
 		if err != nil {
 			return err
 		}
-		value = dec
+		value = p.vrtJSONBuf
 	}
 	p.curDst.AppendDocument(value)
 	return nil
