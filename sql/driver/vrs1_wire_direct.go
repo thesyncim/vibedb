@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"math"
 	"strconv"
 	"sync"
 
@@ -174,6 +175,22 @@ func (p *Prepared) WriteDirectPGv3Int64(
 	if !ok {
 		return dst, 0, false, nil
 	}
+	baseLen := len(dst)
+	if plan.shape == vrs1ShapeCountAll {
+		if width != 1 {
+			return dst, 0, false, nil
+		}
+		n := col.Len()
+		if n > uint64(math.MaxInt64) {
+			return dst, 0, false, nil
+		}
+		dst, start := pgv3enc.BeginDataRow(dst, 1)
+		dst, ok = appendPGDirectInt64(dst, int64(n), colOIDs[0], pgDirectFormatFor(formats, 0))
+		if !ok {
+			return dst[:baseLen], 0, false, nil
+		}
+		return pgv3enc.FinishDataRow(dst, start), 1, true, nil
+	}
 	var lp *durable.VRS1LivePatch
 	idx, delta, liveOK := col.AttachedVRS1LiveWithDelta()
 	if !liveOK || delta != nil || idx == nil || !idx.MatchesTableState(col) {
@@ -197,29 +214,15 @@ func (p *Prepared) WriteDirectPGv3Int64(
 		}
 	}
 	if vc.factCacheOwner != idx || len(vc.projCols) != width {
-		if plan.shape != vrs1ShapeCountAll {
-			if err := vc.ensureFactCache(idx); err != nil {
-				if plan.shape == vrs1ShapePointPK {
-					return vc.writePointPKFromRawDirectPGv3(dst, col, meta, colOIDs, formats, params, paramCount)
-				}
-				return dst, 0, false, nil
+		if err := vc.ensureFactCache(idx); err != nil {
+			if plan.shape == vrs1ShapePointPK {
+				return vc.writePointPKFromRawDirectPGv3(dst, col, meta, colOIDs, formats, params, paramCount)
 			}
+			return dst, 0, false, nil
 		}
 	}
 
-	baseLen := len(dst)
 	switch plan.shape {
-	case vrs1ShapeCountAll:
-		if width != 1 || lp != nil {
-			return dst, 0, false, nil
-		}
-		dst, start := pgv3enc.BeginDataRow(dst, 1)
-		dst, ok = appendPGDirectInt64(dst, int64(idx.RowCount), colOIDs[0], pgDirectFormatFor(formats, 0))
-		if !ok {
-			return dst[:baseLen], 0, false, nil
-		}
-		return pgv3enc.FinishDataRow(dst, start), 1, true, nil
-
 	case vrs1ShapePointPK:
 		pkVal, ok1 := extractVRS1Int64OperandRaw(plan.pkOp1, params, paramCount)
 		if !ok1 || idx.PKCol < 0 {
@@ -283,6 +286,34 @@ func (p *Prepared) WriteDirectPGv3Int64(
 			return dst, 0, true, nil
 		}
 		reverseSeq := plan.hasOrder && plan.orderDesc
+		if lp == nil {
+			if wf := vc.ensureWireFrameEntry(idx, colOIDs, formats); wf != nil {
+				if !reverseSeq {
+					return wf.encodeRange(dst, lo, hi, flush)
+				}
+				flushedAny := false
+				numRows := hi - lo
+				for outRow := range numRows {
+					if flush != nil && outRow > 0 && len(dst) >= pgDirectFlushAt {
+						if ferr := flush(dst); ferr != nil {
+							return dst[:0], int64(outRow), true, ferr
+						}
+						dst = dst[:0]
+						flushedAny = true
+					}
+					row := hi - 1 - outRow
+					var wfOK bool
+					dst, wfOK = wf.encodeRow(dst, row, nil)
+					if !wfOK {
+						if !flushedAny {
+							return dst[:baseLen], 0, false, nil
+						}
+						return dst, int64(outRow), false, nil
+					}
+				}
+				return dst, int64(numRows), true, nil
+			}
+		}
 		flushedAny := false
 		numRows := hi - lo
 		projCols := vc.projCols
@@ -760,6 +791,76 @@ func (e *vrs1WireFrameEntry) matches(idx *durable.TableVRS1Index, projCols []int
 		}
 	}
 	return true
+}
+
+// encodeRange appends pre-encoded PGv3 DataRow frames for sorted rows
+// [lo, hi) into dst in one contiguous copy when the span fits within a single
+// buffer, or in chunked contiguous copies across flush calls when larger.
+func (e *vrs1WireFrameEntry) encodeRange(
+	dst []byte,
+	lo, hi int,
+	flush func([]byte) error,
+) ([]byte, int64, bool, error) {
+	if e == nil || lo < 0 || hi <= lo || hi >= len(e.frameOffs) {
+		return dst, 0, false, nil
+	}
+	totalStart := int(e.frameOffs[lo])
+	totalEnd := int(e.frameOffs[hi])
+	spanLen := totalEnd - totalStart
+	if spanLen < 0 || totalEnd > len(e.frames) {
+		return dst, 0, false, nil
+	}
+	if flush == nil || (spanLen <= pgDirectFlushAt && (len(dst)+spanLen <= cap(dst) || cap(dst) < pgDirectFlushAt)) {
+		return append(dst, e.frames[totalStart:totalEnd]...), int64(hi - lo), true, nil
+	}
+	baseLen := len(dst)
+	flushedAny := false
+	emitted := int64(0)
+	cur := lo
+	for cur < hi {
+		curStart := int(e.frameOffs[cur])
+		avail := cap(dst) - len(dst)
+		if avail > pgDirectFlushAt {
+			avail = pgDirectFlushAt
+		}
+		rowLen := int(e.frameOffs[cur+1]) - curStart
+		if len(dst) > 0 && rowLen > avail {
+			if ferr := flush(dst); ferr != nil {
+				if !flushedAny {
+					return dst[:baseLen], 0, false, ferr
+				}
+				return dst[:0], emitted, true, ferr
+			}
+			dst = dst[:0]
+			flushedAny = true
+			avail = pgDirectFlushAt
+		}
+		if cap(dst) >= pgDirectFlushAt && len(dst)+rowLen > cap(dst) {
+			// Cannot fit even one row inside fixed-cap inline buffer without growing.
+			if ferr := flush(dst); ferr != nil {
+				if !flushedAny {
+					return dst[:baseLen], 0, false, ferr
+				}
+				return dst[:0], emitted, true, ferr
+			}
+			dst = dst[:0]
+			flushedAny = true
+			avail = pgDirectFlushAt
+		}
+		chunkLimit := curStart + max(avail, rowLen)
+		if avail < pgDirectFlushAt && cap(dst) < pgDirectFlushAt {
+			chunkLimit = curStart + max(pgDirectFlushAt, rowLen)
+		}
+		end := cur + 1
+		for end < hi && int(e.frameOffs[end+1]) <= chunkLimit {
+			end++
+		}
+		chunkEnd := int(e.frameOffs[end])
+		dst = append(dst, e.frames[curStart:chunkEnd]...)
+		emitted += int64(end - cur)
+		cur = end
+	}
+	return dst, emitted, true, nil
 }
 
 func (e *vrs1WireFrameEntry) encodeRow(dst []byte, row int, lp *durable.VRS1LivePatch) ([]byte, bool) {

@@ -1543,6 +1543,18 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		return nil, true, err
 	}
 
+	if plan.shape == vrs1ShapeCountAll {
+		if n := col.Len(); n <= uint64(math.MaxInt64) {
+			clear(args)
+			r := vrs1RowsPool.Get().(*vrs1Rows)
+			r.reset(c, s, idx, plan, 0, 1)
+			r.countVal = int64(n)
+			c.open = true
+			return r, true, nil
+		}
+		return nil, false, nil
+	}
+
 	if idx == nil {
 		snap, err := col.Snapshot()
 		if err != nil {
