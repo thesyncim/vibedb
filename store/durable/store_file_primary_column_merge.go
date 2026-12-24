@@ -202,14 +202,23 @@ func (c *Table) foldPrimaryColumns(
 		return image, stripe.Len(), nil, err == nil, err
 	}
 	header.Generation = generation
-	c.primaryCompactColumnPatchAttempts.Add(1)
-	if patched, rows, ok, patchErr := storeio.TryPatchCompactLeafInPlace(
-		c.primaryLeafScratch, header, stripe, c.batchPrimaryChanges, c.primaryUnifiedBuilder,
-	); patchErr != nil {
-		return nil, 0, nil, false, patchErr
-	} else if ok {
-		c.primaryCompactColumnPatches.Add(1)
-		return patched, rows, nil, true, nil
+	allInlinePuts := len(c.batchPrimaryChanges) != 0
+	for i := range c.batchPrimaryChanges {
+		if c.batchPrimaryChanges[i].Remove || c.batchPrimaryChanges[i].Value.IsOverflow() {
+			allInlinePuts = false
+			break
+		}
+	}
+	if allInlinePuts {
+		c.primaryCompactColumnPatchAttempts.Add(1)
+		if patched, rows, ok, patchErr := storeio.TryPatchCompactLeafInPlace(
+			c.primaryLeafScratch, header, stripe, c.batchPrimaryChanges, c.primaryUnifiedBuilder,
+		); patchErr != nil {
+			return nil, 0, nil, false, patchErr
+		} else if ok {
+			c.primaryCompactColumnPatches.Add(1)
+			return patched, rows, nil, true, nil
+		}
 	}
 	if preserveSlots {
 		if generation > stripe.Header().Generation && len(c.batchPrimaryReplacements) > 0 {

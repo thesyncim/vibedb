@@ -459,7 +459,7 @@ func BenchmarkVPK2TableScale(b *testing.B) {
 
 			queries := make([]int64, 4096)
 			for i := range queries {
-				queries[i] = cols[0].Ints[(i*2654435761)%rows]
+				queries[i] = cols[0].Ints[int((uint64(i)*2654435761)%uint64(rows))]
 			}
 			b.Run("LookupPK", func(b *testing.B) {
 				b.ReportAllocs()

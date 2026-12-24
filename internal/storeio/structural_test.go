@@ -448,7 +448,7 @@ func BenchmarkStructuralMatrix(b *testing.B) {
 				var dst []byte
 				b.ResetTimer()
 				for i := range b.N {
-					dst, _ = col.DecodeRow(dst[:0], (i*2654435761)&(N-1))
+					dst, _ = col.DecodeRow(dst[:0], int((uint64(i)*2654435761)&(N-1)))
 				}
 			})
 			if kind == StructuralTimestamp {

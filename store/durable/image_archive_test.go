@@ -163,7 +163,15 @@ func spilledArchiveFixture(t testing.TB) (*Table, storeio.RecoveryPosition, [32]
 	s := table.imageSplit.Load()
 	t.Cleanup(s.Close)
 	j := table.journal
-	entry := []storeio.RecoveryBatchEntry{{Kind: storeio.RecoveryRecordKindPut, Key: []byte("late"), Value: make([]byte, 48<<10)}}
+	val := make([]byte, 48<<10)
+	var x uint64 = 0x9e3779b97f4a7c15
+	for i := range val {
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+		val[i] = byte(x)
+	}
+	entry := []storeio.RecoveryBatchEntry{{Kind: storeio.RecoveryRecordKindPut, Key: []byte("late"), Value: val}}
 	for range 3 {
 		for range 12 {
 			if _, err := j.AppendBatch(j.LiveEndGeneration()+1, entry); err != nil {

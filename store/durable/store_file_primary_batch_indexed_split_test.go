@@ -451,7 +451,7 @@ func TestPrimaryBatchIndexedTailRecovery(t *testing.T) {
 		if err := putIndexedSplitBatch(table, ids[:], ref); err != nil {
 			t.Fatalf("batch %d: %v", start, err)
 		}
-		if start == 512 || start == 640 || start == 1024 || start == 2944 || start == 4992 {
+		if start == 512 || start == 640 || start == 1024 || start == 3072 || start == 4992 {
 			if table.primaryTailSplit == nil {
 				t.Fatalf("missing tail at %d", start)
 			}

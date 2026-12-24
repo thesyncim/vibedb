@@ -780,7 +780,7 @@ func TestCompactOnlineRetirementWaitsForPinnedReaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, row := range rowRange(fixture.rows) {
-		if collection.reclaimer.Stats().Pending >= 300 {
+		if stats := collection.reclaimer.Stats(); stats.Pending >= 300 && stats.OldestRetired >= snapshot.Generation() {
 			break
 		}
 		if err := rewriteRetireFixtureRows(collection, want, []int{row}, 7); err != nil {

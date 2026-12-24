@@ -560,7 +560,7 @@ func TestVCC2ExtendedEncodingsAndFailClosed(t *testing.T) {
 		wide[i] = fmt.Appendf(nil, "/api/v1/resource/%03d", i%320)
 		ips[i] = fmt.Appendf(nil, "10.%d.%d.%d", i%4, (i/4)%32, (i*7)%255)
 		badIP[i] = fmt.Appendf(nil, "10.0%d.%d.%d", i%4, (i/4)%32, (i*7)%255)
-		uuids[i] = fmt.Appendf(nil, "%08x-%04x-%04x-%04x-%012x", uint32(i*2654435761), i%65536, (i*3)%65536, (i*7)%65536, uint64(i)*0x9e3779b9)
+		uuids[i] = fmt.Appendf(nil, "%08x-%04x-%04x-%04x-%012x", uint32(i)*2654435761, i%65536, (i*3)%65536, (i*7)%65536, uint64(i)*0x9e3779b9)
 		rawRep[i] = fmt.Appendf(nil, "log_prefix_constant_key=%06d;ok=true", i)
 	}
 	cols := []VCC2ColumnInput{

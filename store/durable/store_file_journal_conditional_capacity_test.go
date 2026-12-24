@@ -36,9 +36,14 @@ func journalBatchAtCapacity(
 			t.Fatalf("entry value size %d cannot hold a JSON document", size)
 		}
 		value := make([]byte, size)
+		const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 		copy(value, `{"v":"`)
+		x := uint64(i+1) * 0x9e3779b97f4a7c15
 		for at := len(`{"v":"`); at < size-2; at++ {
-			value[at] = 'x'
+			x ^= x << 13
+			x ^= x >> 7
+			x ^= x << 17
+			value[at] = alphabet[x%uint64(len(alphabet))]
 		}
 		copy(value[size-2:], `"}`)
 		entries[i] = storeio.RecoveryBatchEntry{
