@@ -124,7 +124,9 @@ func writeCanonicalUint6Fast(dst []byte, v uint64) int {
 		binary.LittleEndian.PutUint32(dst, p)
 		return int(p >> 24)
 	}
-	q := v / 1000
+	// Exact magic reciprocal for v < 1_000_000: 2^38/1000 = 274877906.944.
+	// Single 64-bit multiply + shift replaces 128-bit UMULH on hot scan paths.
+	q := (v * 274877907) >> 38
 	p := canonicalDigits1000[q]
 	n := int(p >> 24)
 	binary.LittleEndian.PutUint32(dst, p)
@@ -3161,8 +3163,9 @@ func (f *CompactPrimaryScanFast) compileExtShape(
 				plan.ops[6].aux = a6
 				plan.ops[7].aux = a7
 				localSkel = packAt
-				// Recompute safeOrd using 2-byte reads for width <= 8 holes so only
-				// the last ~5 rows of a shape fall back to appendExtRow.
+				// Recompute safeOrd using 2-byte reads for width <= 8 and 4-byte
+				// reads for width <= 16 holes so only the final row or two of a
+				// shape fall back to appendExtRow.
 				safe := int32(shapeRows)
 				for i := range 10 {
 					w := int(plan.ops[i].width)
@@ -3171,13 +3174,20 @@ func (f *CompactPrimaryScanFast) compileExtShape(
 					}
 					dlen := len(plan.ops[i].data)
 					var lim int32
-					if w <= 8 {
+					switch {
+					case w <= 8:
 						if dlen < 2 {
 							lim = 0
 						} else {
 							lim = int32(((dlen-2)*8)/w + 1)
 						}
-					} else {
+					case w <= 16:
+						if dlen < 4 {
+							lim = 0
+						} else {
+							lim = int32(((dlen-4)*8)/w + 1)
+						}
+					default:
 						lim = safeBitOrdinalLimit(dlen, w)
 					}
 					if lim < safe {
@@ -3247,22 +3257,27 @@ func emitCompiledShape10F32Buf(
 	d0, d1, d4, d6, d7, d8, d9 := o0.data, o1.data, o4.data, o6.data, o7.data, o8.data, o9.data
 	_ = d0[i0+1]
 	_ = d1[i1+1]
-	_ = d4[i4+1]
-	_ = d6[i6+1]
-	_ = d7[i7+1]
-	_ = d9[i9+1]
-	id0 := int(((uint16(d0[i0]) | uint16(d0[i0+1])<<8) >> uint(bp0&7)) & uint16(o0.mask))
-	id1 := int(((uint16(d1[i1]) | uint16(d1[i1+1])<<8) >> uint(bp1&7)) & uint16(o1.mask))
-	id4 := int(((uint16(d4[i4]) | uint16(d4[i4+1])<<8) >> uint(bp4&7)) & uint16(o4.mask))
-	id6 := int(((uint16(d6[i6]) | uint16(d6[i6+1])<<8) >> uint(bp6&7)) & uint16(o6.mask))
-	id7 := int(((uint16(d7[i7]) | uint16(d7[i7+1])<<8) >> uint(bp7&7)) & uint16(o7.mask))
-	off8 := (binary.LittleEndian.Uint64(d8[i8:i8+8]) >> uint(bp8&7)) & o8.mask
-	id9 := int(((uint16(d9[i9]) | uint16(d9[i9+1])<<8) >> uint(bp9&7)) & uint16(o9.mask))
+	id0 := int((binary.LittleEndian.Uint16(d0[i0:i0+2]) >> uint(bp0&7)) & uint16(o0.mask))
+	id1 := int((binary.LittleEndian.Uint16(d1[i1:i1+2]) >> uint(bp1&7)) & uint16(o1.mask))
+	id4 := int((binary.LittleEndian.Uint16(d4[i4:i4+2]) >> uint(bp4&7)) & uint16(o4.mask))
+	id6 := int((binary.LittleEndian.Uint16(d6[i6:i6+2]) >> uint(bp6&7)) & uint16(o6.mask))
+	id7 := int((binary.LittleEndian.Uint16(d7[i7:i7+2]) >> uint(bp7&7)) & uint16(o7.mask))
+	var off8 uint64
+	if o8.width <= 16 {
+		off8 = (uint64(binary.LittleEndian.Uint32(d8[i8:i8+4])) >> uint(bp8&7)) & o8.mask
+	} else {
+		off8 = (binary.LittleEndian.Uint64(d8[i8:i8+8]) >> uint(bp8&7)) & o8.mask
+	}
+	id9 := int((binary.LittleEndian.Uint16(d9[i9:i9+2]) >> uint(bp9&7)) & uint16(o9.mask))
 	var off5 uint64
 	if o5.width != 0 {
 		bp5 := ordinal * int(o5.width)
 		i5 := uint(bp5 >> 3)
-		off5 = (binary.LittleEndian.Uint64(o5.data[i5:i5+8]) >> uint(bp5&7)) & o5.mask
+		if o5.width <= 16 {
+			off5 = (uint64(binary.LittleEndian.Uint32(o5.data[i5:i5+4])) >> uint(bp5&7)) & o5.mask
+		} else {
+			off5 = (binary.LittleEndian.Uint64(o5.data[i5:i5+8]) >> uint(bp5&7)) & o5.mask
+		}
 	}
 	if id1 >= int(o1.dCount) || id6 >= int(o6.dCount) {
 		return 0, false
@@ -3284,8 +3299,23 @@ func emitCompiledShape10F32Buf(
 	*(*[16]byte)(buf[p:]) = *(*[16]byte)(skel[int(o2.staticOff)&scanSkeletonMask:])
 	p += int(o2.staticLen) & 15
 	idStart := p
-	idLen := min(writeCanonicalUint6Fast(buf[p:], uint64(o2.base+o2.step*int64(row))), 6)
+	v2 := uint64(o2.base + o2.step*int64(row))
+	var idLen int
+	if v2 < 1000 {
+		p2 := canonicalDigits1000[v2]
+		binary.LittleEndian.PutUint32(buf[p:], p2)
+		idLen = int(p2 >> 24)
+	} else {
+		q2 := (v2 * 274877907) >> 38
+		p2 := canonicalDigits1000[q2]
+		n2 := int(p2 >> 24)
+		binary.LittleEndian.PutUint32(buf[p:], p2)
+		binary.LittleEndian.PutUint32(buf[p+n2:], canonicalDigits1000Pad3[v2-q2*1000])
+		idLen = n2 + 3
+	}
+	idLen = min(idLen, 6)
 	p += idLen
+	p &= 127 // exact upper bound re-proof for BCE (p <= ~64 here)
 
 	// 3: rankAffine (unpadded, 1-byte suffix); reuse formatted digits when equal.
 	*(*[16]byte)(buf[p:]) = *(*[16]byte)(skel[int(o3.staticOff)&scanSkeletonMask:])
@@ -3421,22 +3451,27 @@ func emitCompiledShape10F64Buf(
 	d0, d1, d4, d6, d7, d8, d9 := o0.data, o1.data, o4.data, o6.data, o7.data, o8.data, o9.data
 	_ = d0[i0+1]
 	_ = d1[i1+1]
-	_ = d4[i4+1]
-	_ = d6[i6+1]
-	_ = d7[i7+1]
-	_ = d9[i9+1]
-	id0 := int(((uint16(d0[i0]) | uint16(d0[i0+1])<<8) >> uint(bp0&7)) & uint16(o0.mask))
-	id1 := int(((uint16(d1[i1]) | uint16(d1[i1+1])<<8) >> uint(bp1&7)) & uint16(o1.mask))
-	id4 := int(((uint16(d4[i4]) | uint16(d4[i4+1])<<8) >> uint(bp4&7)) & uint16(o4.mask))
-	id6 := int(((uint16(d6[i6]) | uint16(d6[i6+1])<<8) >> uint(bp6&7)) & uint16(o6.mask))
-	id7 := int(((uint16(d7[i7]) | uint16(d7[i7+1])<<8) >> uint(bp7&7)) & uint16(o7.mask))
-	off8 := (binary.LittleEndian.Uint64(d8[i8:i8+8]) >> uint(bp8&7)) & o8.mask
-	id9 := int(((uint16(d9[i9]) | uint16(d9[i9+1])<<8) >> uint(bp9&7)) & uint16(o9.mask))
+	id0 := int((binary.LittleEndian.Uint16(d0[i0:i0+2]) >> uint(bp0&7)) & uint16(o0.mask))
+	id1 := int((binary.LittleEndian.Uint16(d1[i1:i1+2]) >> uint(bp1&7)) & uint16(o1.mask))
+	id4 := int((binary.LittleEndian.Uint16(d4[i4:i4+2]) >> uint(bp4&7)) & uint16(o4.mask))
+	id6 := int((binary.LittleEndian.Uint16(d6[i6:i6+2]) >> uint(bp6&7)) & uint16(o6.mask))
+	id7 := int((binary.LittleEndian.Uint16(d7[i7:i7+2]) >> uint(bp7&7)) & uint16(o7.mask))
+	var off8 uint64
+	if o8.width <= 16 {
+		off8 = (uint64(binary.LittleEndian.Uint32(d8[i8:i8+4])) >> uint(bp8&7)) & o8.mask
+	} else {
+		off8 = (binary.LittleEndian.Uint64(d8[i8:i8+8]) >> uint(bp8&7)) & o8.mask
+	}
+	id9 := int((binary.LittleEndian.Uint16(d9[i9:i9+2]) >> uint(bp9&7)) & uint16(o9.mask))
 	var off5 uint64
 	if o5.width != 0 {
 		bp5 := ordinal * int(o5.width)
 		i5 := uint(bp5 >> 3)
-		off5 = (binary.LittleEndian.Uint64(o5.data[i5:i5+8]) >> uint(bp5&7)) & o5.mask
+		if o5.width <= 16 {
+			off5 = (uint64(binary.LittleEndian.Uint32(o5.data[i5:i5+4])) >> uint(bp5&7)) & o5.mask
+		} else {
+			off5 = (binary.LittleEndian.Uint64(o5.data[i5:i5+8]) >> uint(bp5&7)) & o5.mask
+		}
 	}
 	if id1 >= int(o1.dCount) || id6 >= int(o6.dCount) {
 		return 0, false
@@ -3458,8 +3493,23 @@ func emitCompiledShape10F64Buf(
 	*(*[16]byte)(buf[p:]) = *(*[16]byte)(skel[int(o2.staticOff)&scanSkeletonMask:])
 	p += int(o2.staticLen) & 15
 	idStart := p
-	idLen := min(writeCanonicalUint6Fast(buf[p:], uint64(o2.base+o2.step*int64(row))), 6)
+	v2 := uint64(o2.base + o2.step*int64(row))
+	var idLen int
+	if v2 < 1000 {
+		p2 := canonicalDigits1000[v2]
+		binary.LittleEndian.PutUint32(buf[p:], p2)
+		idLen = int(p2 >> 24)
+	} else {
+		q2 := (v2 * 274877907) >> 38
+		p2 := canonicalDigits1000[q2]
+		n2 := int(p2 >> 24)
+		binary.LittleEndian.PutUint32(buf[p:], p2)
+		binary.LittleEndian.PutUint32(buf[p+n2:], canonicalDigits1000Pad3[v2-q2*1000])
+		idLen = n2 + 3
+	}
+	idLen = min(idLen, 6)
 	p += idLen
+	p &= 127 // exact upper bound re-proof for BCE (p <= ~64 here)
 
 	// 3: rankAffine (unpadded, 1-byte suffix); reuse formatted digits when equal.
 	*(*[16]byte)(buf[p:]) = *(*[16]byte)(skel[int(o3.staticOff)&scanSkeletonMask:])
