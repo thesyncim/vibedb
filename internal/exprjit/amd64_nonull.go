@@ -196,252 +196,308 @@ func EmitAMD64NoNull(vp *VerifiedProgram) ([]byte, error) {
 		a.storeDisp32(x64R9, src, uint32(idx*8))
 	}
 
-	emitRowBody := func() {
-		for i, n := range nodes {
-			if isConst[i] {
-				continue
-			}
-			switch n.Op {
-			case OpColRef:
-				a.loadDisp32(x64R9, x64RDI, offCols+uint32(n.Col)*8)
-				a.loadIdx8(x64RAX, x64R9, x64RSI)
-				storeNode(i, x64RAX)
-			case OpNeg:
-				loadNode(x64RAX, int(n.A))
-				a.negR(x64RAX)
-				storeNode(i, x64RAX)
-			case OpAbs:
-				loadNode(x64RAX, int(n.A))
-				a.movRR(x64RDX, x64RAX)
-				a.negR(x64RDX)
-				a.testRR(x64RAX, x64RAX)
-				a.cmovCC(x64CondL, x64RAX, x64RDX)
-				storeNode(i, x64RAX)
-			case OpMul:
-				// Strength reduction for constant power-of-2 multipliers.
-				if isConst[n.B] {
-					cv := constVal[n.B]
-					if cv == 0 {
-						a.xorRR(x64RAX, x64RAX)
-						storeNode(i, x64RAX)
-						continue
-					}
-					if cv == 1 {
-						loadNode(x64RAX, int(n.A))
-						storeNode(i, x64RAX)
-						continue
-					}
-					if cv == -1 {
-						loadNode(x64RAX, int(n.A))
-						a.negR(x64RAX)
-						storeNode(i, x64RAX)
-						continue
-					}
-					if cv > 0 && (cv&(cv-1)) == 0 {
-						var sh uint8
-						for (int64(1) << sh) != cv {
-							sh++
-						}
-						loadNode(x64RAX, int(n.A))
-						a.shlImm(x64RAX, sh)
-						storeNode(i, x64RAX)
-						continue
-					}
-				}
-				loadNode(x64RAX, int(n.A))
-				loadNode(x64RCX, int(n.B))
-				a.imulRR(x64RAX, x64RCX)
-				storeNode(i, x64RAX)
-			case OpShl, OpShr:
-				loadNode(x64RAX, int(n.A))
-				if isConst[n.B] {
-					sh := uint8(constVal[n.B] & 63)
-					if n.Op == OpShl {
-						a.shlImm(x64RAX, sh)
-					} else {
-						a.sarImm(x64RAX, sh)
-					}
-				} else {
-					loadNode(x64RCX, int(n.B))
-					if n.Op == OpShl {
-						a.shlCL(x64RAX)
-					} else {
-						a.sarCL(x64RAX)
-					}
-				}
-				storeNode(i, x64RAX)
-			case OpAdd, OpSub, OpBitAnd, OpBitOr, OpBitXor:
-				loadNode(x64RAX, int(n.A))
-				loadNode(x64RCX, int(n.B))
-				switch n.Op {
-				case OpAdd:
-					a.addRR(x64RAX, x64RCX)
-				case OpSub:
-					a.subRR(x64RAX, x64RCX)
-				case OpBitAnd:
-					a.andRR(x64RAX, x64RCX)
-				case OpBitOr:
-					a.orRR(x64RAX, x64RCX)
-				case OpBitXor:
-					a.xorRR(x64RAX, x64RCX)
-				}
-				storeNode(i, x64RAX)
-			case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
-				loadNode(x64RAX, int(n.A))
-				loadNode(x64RCX, int(n.B))
-				a.cmpRR(x64RAX, x64RCX)
-				cond := map[Op]uint8{OpEq: x64CondE, OpNe: x64CondNE, OpLt: x64CondL, OpLe: x64CondLE, OpGt: x64CondG, OpGe: x64CondGE}[n.Op]
-				a.setCC(cond, x64RAX)
-				storeNode(i, x64RAX)
-			case OpBetween:
-				// Strength-reduce BETWEEN lo AND hi with constant bounds to single
-				// unsigned range check: uint64(x - lo) <= uint64(hi - lo).
-				if isConst[n.B] && isConst[n.C] {
-					lo, hi := constVal[n.B], constVal[n.C]
-					if hi < lo {
-						a.xorRR(x64RAX, x64RAX)
-						storeNode(i, x64RAX)
-						continue
-					}
-					span := uint64(hi) - uint64(lo)
-					if span < math.MaxUint64 {
-						loadNode(x64RAX, int(n.A))
-						a.movImm64(x64RCX, lo)
-						a.subRR(x64RAX, x64RCX)
-						a.movImm64(x64RCX, int64(span))
-						a.cmpRR(x64RAX, x64RCX)
-						a.setCC(x64CondBE, x64RAX)
-						storeNode(i, x64RAX)
-						continue
-					}
-				}
-				loadNode(x64RAX, int(n.A))
-				loadNode(x64RCX, int(n.B))
-				a.cmpRR(x64RAX, x64RCX)
-				a.setCC(x64CondGE, x64RDX)
-				loadNode(x64RCX, int(n.C))
-				a.cmpRR(x64RAX, x64RCX)
-				a.setCC(x64CondLE, x64RAX)
-				a.andRR(x64RAX, x64RDX)
-				storeNode(i, x64RAX)
-			case OpNot:
-				loadNode(x64RAX, int(n.A))
-				a.movImm64(x64RDX, 1)
-				a.xorRR(x64RAX, x64RDX)
-				storeNode(i, x64RAX)
-			case OpAnd:
-				loadNode(x64RAX, int(n.A))
-				loadNode(x64RCX, int(n.B))
-				a.andRR(x64RAX, x64RCX)
-				storeNode(i, x64RAX)
-			case OpOr:
-				loadNode(x64RAX, int(n.A))
-				loadNode(x64RCX, int(n.B))
-				a.orRR(x64RAX, x64RCX)
-				storeNode(i, x64RAX)
-			case OpSelect:
-				loadNode(x64RDX, int(n.A))
-				a.testRR(x64RDX, x64RDX)
-				loadNode(x64RAX, int(n.B))
-				loadNode(x64RCX, int(n.C))
-				a.cmovCC(x64CondE, x64RAX, x64RCX)
-				storeNode(i, x64RAX)
-			case OpCoalesce:
-				// Under NOT-NULL guarantee, COALESCE(a, b) is identically a.
-				loadNode(x64RAX, int(n.A))
-				storeNode(i, x64RAX)
-			case OpMin2, OpMax2:
-				loadNode(x64RAX, int(n.A))
-				loadNode(x64RCX, int(n.B))
-				a.cmpRR(x64RAX, x64RCX)
-				if n.Op == OpMin2 {
-					a.cmovCC(x64CondG, x64RAX, x64RCX)
-				} else {
-					a.cmovCC(x64CondL, x64RAX, x64RCX)
-				}
-				storeNode(i, x64RAX)
-			case OpDivConst, OpModConst:
-				loadNode(x64RAX, int(n.A))
-				a.emitMagicDivMod(x64RAX, n.Imm, n.Op == OpModConst)
-				storeNode(i, x64RAX)
-			case OpInBitset64:
-				loadNode(x64RAX, int(n.A))
-				a.movImm64(x64RCX, n.Imm)
-				a.subRR(x64RAX, x64RCX)
-				a.movRR(x64RCX, x64RAX)
-				a.movImm64(x64RDX, int64(n.Mask))
-				a.shrCL(x64RDX)
-				a.movImm64(x64R9, 1)
-				a.andRR(x64RDX, x64R9)
-				a.movImm64(x64RCX, 64)
-				a.cmpRR(x64RAX, x64RCX)
-				a.movImm64(x64RCX, 0)
-				a.cmovCC(x64CondAE, x64RDX, x64RCX)
-				storeNode(i, x64RDX)
-			case OpBitsetLookup, OpBitsetSlot:
-				ptrOff, bitsOff := uint32(offBitsetPtr), uint32(offBitsetBits)
-				if n.Op == OpBitsetSlot {
-					slot := int(n.Imm) & (MaxBitsets - 1)
-					ptrOff = uint32(offBitsetSlotsPtr + slot*8)
-					bitsOff = uint32(offBitsetSlotsBits + slot*8)
-				}
-				loadNode(x64RAX, int(n.A))
-				a.loadDisp32(x64RDX, x64RDI, bitsOff)
-				a.cmpRR(x64RAX, x64RDX)
-				oob := a.jccRel32(x64CondAE)
-				a.movRR(x64RCX, x64RAX)
-				a.shrImm(x64RCX, 6)
-				a.loadDisp32(x64R9, x64RDI, ptrOff)
-				a.loadIdx8(x64RDX, x64R9, x64RCX)
-				a.movRR(x64RCX, x64RAX)
-				a.shrCL(x64RDX)
-				a.movImm64(x64RCX, 1)
-				a.andRR(x64RDX, x64RCX)
-				doneP := a.jmpRel32()
-				a.patchRel32(oob, len(a.b))
-				a.xorRR(x64RDX, x64RDX)
-				a.patchRel32(doneP, len(a.b))
-				storeNode(i, x64RDX)
-			case OpPrefixEq, OpPrefixLt:
-				loadNode(x64RAX, int(n.A))
-				loadNode(x64RCX, int(n.B))
-				a.cmpRR(x64RAX, x64RCX)
-				cond := x64CondE
-				if n.Op == OpPrefixLt {
-					cond = x64CondB
-				}
-				a.setCC(cond, x64RAX)
-				storeNode(i, x64RAX)
-			case OpHashMix64:
-				loadNode(x64RAX, int(n.A))
-				a.movRR(x64RCX, x64RAX)
-				a.shrImm(x64RCX, 30)
-				a.xorRR(x64RAX, x64RCX)
-				a.movImm64(x64RCX, -4658895280553007687) // 0xbf58476d1ce4e5b9
-				a.imulRR(x64RAX, x64RCX)
-				a.movRR(x64RCX, x64RAX)
-				a.shrImm(x64RCX, 27)
-				a.xorRR(x64RAX, x64RCX)
-				a.movImm64(x64RCX, -7723592293110705685) // 0x94d049bb133111eb
-				a.imulRR(x64RAX, x64RCX)
-				a.movRR(x64RCX, x64RAX)
-				a.shrImm(x64RCX, 31)
-				a.xorRR(x64RAX, x64RCX)
-				storeNode(i, x64RAX)
-			case OpIsDistinctFrom:
-				loadNode(x64RAX, int(n.A))
-				loadNode(x64RCX, int(n.B))
-				a.cmpRR(x64RAX, x64RCX)
-				a.setCC(x64CondNE, x64RAX)
-				storeNode(i, x64RAX)
-			}
+	cp := buildConjunctPlan(p)
+	emitNode := func(i int) {
+		n := nodes[i]
+		if isConst[i] {
+			return
 		}
-
-		// Load predicate bit into RDX (1 if row passes filter, else 0).
-		if p.FilterNode >= 0 {
-			loadNode(x64RDX, p.FilterNode)
-		} else {
+		switch n.Op {
+		case OpColRef:
+			a.loadDisp32(x64R9, x64RDI, offCols+uint32(n.Col)*8)
+			a.loadIdx8(x64RAX, x64R9, x64RSI)
+			storeNode(i, x64RAX)
+		case OpNeg:
+			loadNode(x64RAX, int(n.A))
+			a.negR(x64RAX)
+			storeNode(i, x64RAX)
+		case OpAbs:
+			loadNode(x64RAX, int(n.A))
+			a.movRR(x64RDX, x64RAX)
+			a.negR(x64RDX)
+			a.testRR(x64RAX, x64RAX)
+			a.cmovCC(x64CondL, x64RAX, x64RDX)
+			storeNode(i, x64RAX)
+		case OpMul:
+			// Strength reduction for constant power-of-2 multipliers.
+			if isConst[n.B] {
+				cv := constVal[n.B]
+				if cv == 0 {
+					a.xorRR(x64RAX, x64RAX)
+					storeNode(i, x64RAX)
+					return
+				}
+				if cv == 1 {
+					loadNode(x64RAX, int(n.A))
+					storeNode(i, x64RAX)
+					return
+				}
+				if cv == -1 {
+					loadNode(x64RAX, int(n.A))
+					a.negR(x64RAX)
+					storeNode(i, x64RAX)
+					return
+				}
+				if cv > 0 && (cv&(cv-1)) == 0 {
+					var sh uint8
+					for (int64(1) << sh) != cv {
+						sh++
+					}
+					loadNode(x64RAX, int(n.A))
+					a.shlImm(x64RAX, sh)
+					storeNode(i, x64RAX)
+					return
+				}
+			}
+			loadNode(x64RAX, int(n.A))
+			loadNode(x64RCX, int(n.B))
+			a.imulRR(x64RAX, x64RCX)
+			storeNode(i, x64RAX)
+		case OpShl, OpShr:
+			loadNode(x64RAX, int(n.A))
+			if isConst[n.B] {
+				sh := uint8(constVal[n.B] & 63)
+				if n.Op == OpShl {
+					a.shlImm(x64RAX, sh)
+				} else {
+					a.sarImm(x64RAX, sh)
+				}
+			} else {
+				loadNode(x64RCX, int(n.B))
+				if n.Op == OpShl {
+					a.shlCL(x64RAX)
+				} else {
+					a.sarCL(x64RAX)
+				}
+			}
+			storeNode(i, x64RAX)
+		case OpAdd, OpSub, OpBitAnd, OpBitOr, OpBitXor:
+			loadNode(x64RAX, int(n.A))
+			loadNode(x64RCX, int(n.B))
+			switch n.Op {
+			case OpAdd:
+				a.addRR(x64RAX, x64RCX)
+			case OpSub:
+				a.subRR(x64RAX, x64RCX)
+			case OpBitAnd:
+				a.andRR(x64RAX, x64RCX)
+			case OpBitOr:
+				a.orRR(x64RAX, x64RCX)
+			case OpBitXor:
+				a.xorRR(x64RAX, x64RCX)
+			}
+			storeNode(i, x64RAX)
+		case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
+			loadNode(x64RAX, int(n.A))
+			loadNode(x64RCX, int(n.B))
+			a.cmpRR(x64RAX, x64RCX)
+			cond := map[Op]uint8{OpEq: x64CondE, OpNe: x64CondNE, OpLt: x64CondL, OpLe: x64CondLE, OpGt: x64CondG, OpGe: x64CondGE}[n.Op]
+			a.setCC(cond, x64RAX)
+			storeNode(i, x64RAX)
+		case OpBetween:
+			// Strength-reduce BETWEEN lo AND hi with constant bounds to single
+			// unsigned range check: uint64(x - lo) <= uint64(hi - lo).
+			if isConst[n.B] && isConst[n.C] {
+				lo, hi := constVal[n.B], constVal[n.C]
+				if hi < lo {
+					a.xorRR(x64RAX, x64RAX)
+					storeNode(i, x64RAX)
+					return
+				}
+				span := uint64(hi) - uint64(lo)
+				if span < math.MaxUint64 {
+					loadNode(x64RAX, int(n.A))
+					a.movImm64(x64RCX, lo)
+					a.subRR(x64RAX, x64RCX)
+					a.movImm64(x64RCX, int64(span))
+					a.cmpRR(x64RAX, x64RCX)
+					a.setCC(x64CondBE, x64RAX)
+					storeNode(i, x64RAX)
+					return
+				}
+			}
+			loadNode(x64RAX, int(n.A))
+			loadNode(x64RCX, int(n.B))
+			a.cmpRR(x64RAX, x64RCX)
+			a.setCC(x64CondGE, x64RDX)
+			loadNode(x64RCX, int(n.C))
+			a.cmpRR(x64RAX, x64RCX)
+			a.setCC(x64CondLE, x64RAX)
+			a.andRR(x64RAX, x64RDX)
+			storeNode(i, x64RAX)
+		case OpNot:
+			loadNode(x64RAX, int(n.A))
 			a.movImm64(x64RDX, 1)
+			a.xorRR(x64RAX, x64RDX)
+			storeNode(i, x64RAX)
+		case OpAnd:
+			loadNode(x64RAX, int(n.A))
+			loadNode(x64RCX, int(n.B))
+			a.andRR(x64RAX, x64RCX)
+			storeNode(i, x64RAX)
+		case OpOr:
+			loadNode(x64RAX, int(n.A))
+			loadNode(x64RCX, int(n.B))
+			a.orRR(x64RAX, x64RCX)
+			storeNode(i, x64RAX)
+		case OpSelect:
+			loadNode(x64RDX, int(n.A))
+			a.testRR(x64RDX, x64RDX)
+			loadNode(x64RAX, int(n.B))
+			loadNode(x64RCX, int(n.C))
+			a.cmovCC(x64CondE, x64RAX, x64RCX)
+			storeNode(i, x64RAX)
+		case OpCoalesce:
+			// Under NOT-NULL guarantee, COALESCE(a, b) is identically a.
+			loadNode(x64RAX, int(n.A))
+			storeNode(i, x64RAX)
+		case OpMin2, OpMax2:
+			loadNode(x64RAX, int(n.A))
+			loadNode(x64RCX, int(n.B))
+			a.cmpRR(x64RAX, x64RCX)
+			if n.Op == OpMin2 {
+				a.cmovCC(x64CondG, x64RAX, x64RCX)
+			} else {
+				a.cmovCC(x64CondL, x64RAX, x64RCX)
+			}
+			storeNode(i, x64RAX)
+		case OpDivConst, OpModConst:
+			loadNode(x64RAX, int(n.A))
+			a.emitMagicDivMod(x64RAX, n.Imm, n.Op == OpModConst)
+			storeNode(i, x64RAX)
+		case OpInBitset64:
+			loadNode(x64RAX, int(n.A))
+			a.movImm64(x64RCX, n.Imm)
+			a.subRR(x64RAX, x64RCX)
+			a.movRR(x64RCX, x64RAX)
+			a.movImm64(x64RDX, int64(n.Mask))
+			a.shrCL(x64RDX)
+			a.movImm64(x64R9, 1)
+			a.andRR(x64RDX, x64R9)
+			a.movImm64(x64RCX, 64)
+			a.cmpRR(x64RAX, x64RCX)
+			a.movImm64(x64RCX, 0)
+			a.cmovCC(x64CondAE, x64RDX, x64RCX)
+			storeNode(i, x64RDX)
+		case OpBitsetLookup, OpBitsetSlot:
+			ptrOff, bitsOff := uint32(offBitsetPtr), uint32(offBitsetBits)
+			if n.Op == OpBitsetSlot {
+				slot := int(n.Imm) & (MaxBitsets - 1)
+				ptrOff = uint32(offBitsetSlotsPtr + slot*8)
+				bitsOff = uint32(offBitsetSlotsBits + slot*8)
+			}
+			loadNode(x64RAX, int(n.A))
+			a.loadDisp32(x64RDX, x64RDI, bitsOff)
+			a.cmpRR(x64RAX, x64RDX)
+			oob := a.jccRel32(x64CondAE)
+			a.movRR(x64RCX, x64RAX)
+			a.shrImm(x64RCX, 6)
+			a.loadDisp32(x64R9, x64RDI, ptrOff)
+			a.loadIdx8(x64RDX, x64R9, x64RCX)
+			a.movRR(x64RCX, x64RAX)
+			a.shrCL(x64RDX)
+			a.movImm64(x64RCX, 1)
+			a.andRR(x64RDX, x64RCX)
+			doneP := a.jmpRel32()
+			a.patchRel32(oob, len(a.b))
+			a.xorRR(x64RDX, x64RDX)
+			a.patchRel32(doneP, len(a.b))
+			storeNode(i, x64RDX)
+		case OpPrefixEq, OpPrefixLt:
+			loadNode(x64RAX, int(n.A))
+			loadNode(x64RCX, int(n.B))
+			a.cmpRR(x64RAX, x64RCX)
+			cond := x64CondE
+			if n.Op == OpPrefixLt {
+				cond = x64CondB
+			}
+			a.setCC(cond, x64RAX)
+			storeNode(i, x64RAX)
+		case OpHashMix64:
+			loadNode(x64RAX, int(n.A))
+			a.movRR(x64RCX, x64RAX)
+			a.shrImm(x64RCX, 30)
+			a.xorRR(x64RAX, x64RCX)
+			a.movImm64(x64RCX, -4658895280553007687) // 0xbf58476d1ce4e5b9
+			a.imulRR(x64RAX, x64RCX)
+			a.movRR(x64RCX, x64RAX)
+			a.shrImm(x64RCX, 27)
+			a.xorRR(x64RAX, x64RCX)
+			a.movImm64(x64RCX, -7723592293110705685) // 0x94d049bb133111eb
+			a.imulRR(x64RAX, x64RCX)
+			a.movRR(x64RCX, x64RAX)
+			a.shrImm(x64RCX, 31)
+			a.xorRR(x64RAX, x64RCX)
+			storeNode(i, x64RAX)
+		case OpIsDistinctFrom:
+			loadNode(x64RAX, int(n.A))
+			loadNode(x64RCX, int(n.B))
+			a.cmpRR(x64RAX, x64RCX)
+			a.setCC(x64CondNE, x64RAX)
+			storeNode(i, x64RAX)
+		}
+	}
+
+	emitRowBody := func() {
+		var skipFixups []int
+		if cp != nil {
+			for k, ct := range cp.conjuncts {
+				for _, i := range cp.sched[k] {
+					emitNode(i)
+				}
+				if ct.bitset {
+					n := nodes[ct.node]
+					ptrOff, bitsOff := uint32(offBitsetPtr), uint32(offBitsetBits)
+					if n.Op == OpBitsetSlot {
+						slot := int(n.Imm) & (MaxBitsets - 1)
+						ptrOff = uint32(offBitsetSlotsPtr + slot*8)
+						bitsOff = uint32(offBitsetSlotsBits + slot*8)
+					}
+					loadNode(x64RAX, int(n.A))
+					a.loadDisp32(x64RDX, x64RDI, bitsOff)
+					a.cmpRR(x64RAX, x64RDX)
+					oob := a.jccRel32(x64CondAE)
+					a.movRR(x64RCX, x64RAX)
+					a.shrImm(x64RCX, 6)
+					a.loadDisp32(x64R9, x64RDI, ptrOff)
+					a.loadIdx8(x64RDX, x64R9, x64RCX)
+					a.movRR(x64RCX, x64RAX)
+					a.shrCL(x64RDX)
+					a.movImm64(x64RCX, 1)
+					a.andRR(x64RDX, x64RCX)
+					a.testRR(x64RDX, x64RDX)
+					if ct.negate {
+						skipFixups = append(skipFixups, a.jccRel32(x64CondNE))
+						a.patchRel32(oob, len(a.b))
+					} else {
+						skipFixups = append(skipFixups, oob)
+						skipFixups = append(skipFixups, a.jccRel32(x64CondE))
+					}
+					continue
+				}
+				loadNode(x64RDX, ct.node)
+				a.testRR(x64RDX, x64RDX)
+				if ct.negate {
+					skipFixups = append(skipFixups, a.jccRel32(x64CondNE))
+				} else {
+					skipFixups = append(skipFixups, a.jccRel32(x64CondE))
+				}
+			}
+			for _, i := range cp.sched[len(cp.conjuncts)] {
+				emitNode(i)
+			}
+			// All conjuncts passed: load predicate = 1 for sink reuse.
+			a.movImm64(x64RDX, 1)
+		} else {
+			for i := range nodes {
+				emitNode(i)
+			}
+			// Load predicate bit into RDX (1 if row passes filter, else 0).
+			if p.FilterNode >= 0 {
+				loadNode(x64RDX, p.FilterNode)
+			} else {
+				a.movImm64(x64RDX, 1)
+			}
 		}
 
 		switch p.Sink {
@@ -553,6 +609,9 @@ func EmitAMD64NoNull(vp *VerifiedProgram) ([]byte, error) {
 			a.addImm1(x64R10)
 			a.patchRel32(skipG, len(a.b))
 			a.patchRel32(skipR, len(a.b))
+		}
+		for _, fx := range skipFixups {
+			a.patchRel32(fx, len(a.b))
 		}
 	}
 

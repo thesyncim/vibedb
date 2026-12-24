@@ -147,16 +147,24 @@ type noNullPlan struct {
 	regGCnt     uint32
 	regMaxGrp   uint32
 
-	valBase  uint32
-	valCount int
-	loc      []int8 // >= 0: valBase+loc; -1..-128: spill slot -(loc+1); -127 unused
-	isConst  []bool
-	constVal []int64
-	lastUse  []int
-	canSkip  bool // true if dead-node + no-const evaluation fits cleanly with zero spills
+	// Optional hoisted bitset slot (ptr, bits) registers for short-circuit probing.
+	cp             *conjunctPlan
+	slotPtrReg     [MaxBitsets]int8
+	slotBitsReg    [MaxBitsets]int8
+	singlePtrReg   int8
+	singleBitsReg  int8
+	emitOrder      []int
+	lastUseEmitPos []int
+	valBase        uint32
+	valCount       int
+	loc            []int8 // >= 0: valBase+loc; -1..-128: spill slot -(loc+1); -127 unused
+	isConst        []bool
+	constVal       []int64
+	lastUse        []int
+	canSkip        bool // true if dead-node + no-const evaluation fits cleanly with zero spills
 }
 
-// tryAllocNoNull attempts linear-scan allocation of pl.loc using regs
+// tryAlloc attempts linear-scan allocation of pl.loc using regs
 // [nextReg..15], reusing dying operand registers on single-pass ops.
 // Returns the spill count.
 func (pl *noNullPlan) tryAlloc(nextReg uint32) int {
@@ -172,6 +180,41 @@ func (pl *noNullPlan) tryAlloc(nextReg uint32) int {
 		owner[r] = -1
 	}
 	spillCount := 0
+	if pl.cp != nil {
+		for pos, i := range pl.emitOrder {
+			pl.loc[i] = -1
+			if pl.isConst[i] {
+				continue
+			}
+			n := nodes[i]
+			canReuseAtPos := n.Op != OpBetween
+			for r := range pl.valCount {
+				o := owner[r]
+				if o < 0 {
+					continue
+				}
+				if pl.lastUseEmitPos[o] < pos || (canReuseAtPos && pl.lastUseEmitPos[o] == pos && (int32(o) == n.A || int32(o) == n.B || int32(o) == n.C)) {
+					owner[r] = -1
+					freeMask |= 1 << r
+				}
+			}
+			assigned := false
+			for r := range pl.valCount {
+				if freeMask&(1<<r) != 0 {
+					freeMask &^= 1 << r
+					owner[r] = i
+					pl.loc[i] = int8(r)
+					assigned = true
+					break
+				}
+			}
+			if !assigned {
+				spillCount++
+				pl.loc[i] = -int8(spillCount)
+			}
+		}
+		return spillCount
+	}
 	for i, n := range nodes {
 		pl.loc[i] = -1
 		if !pl.live[i] || pl.isConst[i] {
@@ -212,12 +255,19 @@ func (pl *noNullPlan) tryAlloc(nextReg uint32) int {
 func buildNoNullPlan(p *Program) (noNullPlan, int) {
 	nodes := p.Nodes
 	pl := noNullPlan{
-		p:        p,
-		live:     make([]bool, len(nodes)),
-		loc:      make([]int8, len(nodes)),
-		isConst:  make([]bool, len(nodes)),
-		constVal: make([]int64, len(nodes)),
-		lastUse:  make([]int, len(nodes)),
+		p:             p,
+		live:          make([]bool, len(nodes)),
+		loc:           make([]int8, len(nodes)),
+		isConst:       make([]bool, len(nodes)),
+		constVal:      make([]int64, len(nodes)),
+		lastUse:       make([]int, len(nodes)),
+		singlePtrReg:  -1,
+		singleBitsReg: -1,
+		cp:            buildConjunctPlan(p),
+	}
+	for s := range MaxBitsets {
+		pl.slotPtrReg[s] = -1
+		pl.slotBitsReg[s] = -1
 	}
 	for c := range MaxCols {
 		pl.colReg[c] = -1
@@ -244,14 +294,19 @@ func buildNoNullPlan(p *Program) (noNullPlan, int) {
 		mark(int(n.B))
 		mark(int(n.C))
 	}
-	if p.FilterNode >= 0 {
-		mark(p.FilterNode)
-	}
-	if p.ValueNode >= 0 && (p.Sink == SinkSumI64 || p.Sink == SinkMinMaxSumCount || p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount) {
-		mark(p.ValueNode)
-	}
-	if (p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount) && p.GroupCol >= 0 {
-		pl.usedCols[p.GroupCol] = true
+	if pl.cp != nil {
+		pl.live = pl.cp.live
+		pl.usedCols = pl.cp.usedCols
+	} else {
+		if p.FilterNode >= 0 {
+			mark(p.FilterNode)
+		}
+		if p.ValueNode >= 0 && (p.Sink == SinkSumI64 || p.Sink == SinkMinMaxSumCount || p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount) {
+			mark(p.ValueNode)
+		}
+		if (p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount) && p.GroupCol >= 0 {
+			pl.usedCols[p.GroupCol] = true
+		}
 	}
 
 	// Allocate X6..X15: sink state first (always register-promoted).
@@ -281,6 +336,53 @@ func buildNoNullPlan(p *Program) (noNullPlan, int) {
 		pl.regGCnt = take()
 		pl.regMaxGrp = take()
 		pl.regOutCount = take()
+	}
+
+	if pl.cp != nil {
+		// Build exact emission order and last-use positions in phase order so
+		// linear-scan recycling is strictly sound across short-circuit phases.
+		pl.lastUseEmitPos = make([]int, len(nodes))
+		for i := range pl.lastUseEmitPos {
+			pl.lastUseEmitPos[i] = -1
+		}
+		phaseEnd := make([]int, len(pl.cp.sched))
+		for ph, list := range pl.cp.sched {
+			for _, i := range list {
+				if pl.isConst[i] {
+					continue
+				}
+				pl.emitOrder = append(pl.emitOrder, i)
+			}
+			phaseEnd[ph] = len(pl.emitOrder)
+		}
+		for pos, i := range pl.emitOrder {
+			if pl.lastUseEmitPos[i] < pos {
+				pl.lastUseEmitPos[i] = pos
+			}
+			n := nodes[i]
+			for _, op := range []int32{n.A, n.B, n.C} {
+				if op >= 0 && !pl.isConst[op] && pl.lastUseEmitPos[op] < pos {
+					pl.lastUseEmitPos[op] = pos
+				}
+			}
+		}
+		for k, ct := range pl.cp.conjuncts {
+			endPos := phaseEnd[k]
+			if ct.bitset {
+				op := nodes[ct.node].A
+				if op >= 0 && !pl.isConst[op] && pl.lastUseEmitPos[op] < endPos {
+					pl.lastUseEmitPos[op] = endPos
+				}
+			} else if ct.node >= 0 && !pl.isConst[ct.node] && pl.lastUseEmitPos[ct.node] < endPos {
+				pl.lastUseEmitPos[ct.node] = endPos
+			}
+		}
+		if p.ValueNode >= 0 && !pl.isConst[p.ValueNode] && (p.Sink == SinkSumI64 || p.Sink == SinkMinMaxSumCount || p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount) {
+			endPos := len(pl.emitOrder) + 1
+			if pl.lastUseEmitPos[p.ValueNode] < endPos {
+				pl.lastUseEmitPos[p.ValueNode] = endPos
+			}
+		}
 	}
 
 	for i := range pl.lastUse {
@@ -332,6 +434,7 @@ func buildNoNullPlan(p *Program) (noNullPlan, int) {
 		}
 		spills := pl.tryAlloc(nextReg)
 		if spills == 0 {
+			pl.hoistBitsetRegs()
 			return pl, 0
 		}
 		if spills < bestSpills {
@@ -353,6 +456,43 @@ func buildNoNullPlan(p *Program) (noNullPlan, int) {
 	}
 	spills := pl.tryAlloc(nextReg)
 	return pl, spills
+}
+
+// hoistBitsetRegs places frequently probed bitset (ptr, bits) pairs into any
+// caller-saved registers X..X15 left unused after sink, column, and value
+// allocation on the short-circuit fast path.
+func (pl *noNullPlan) hoistBitsetRegs() {
+	if pl.cp == nil {
+		return
+	}
+	nextFree := pl.valBase
+	for _, i := range pl.emitOrder {
+		if l := pl.loc[i]; l >= 0 {
+			if end := pl.valBase + uint32(l) + 1; end > nextFree {
+				nextFree = end
+			}
+		}
+	}
+	for _, ct := range pl.cp.conjuncts {
+		if !ct.bitset || nextFree+2 > 16 {
+			continue
+		}
+		n := pl.p.Nodes[ct.node]
+		if n.Op == OpBitsetLookup {
+			if pl.singlePtrReg < 0 {
+				pl.singlePtrReg = int8(nextFree)
+				pl.singleBitsReg = int8(nextFree + 1)
+				nextFree += 2
+			}
+			continue
+		}
+		slot := int(n.Imm) & (MaxBitsets - 1)
+		if pl.slotPtrReg[slot] < 0 {
+			pl.slotPtrReg[slot] = int8(nextFree)
+			pl.slotBitsReg[slot] = int8(nextFree + 1)
+			nextFree += 2
+		}
+	}
 }
 
 // EmitARM64NoNull compiles a verified Program into a specialized NOT-NULL
@@ -387,6 +527,17 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	for c := range p.NumCols {
 		if pl.colReg[c] >= 0 {
 			a.ldrOff(uint32(pl.colReg[c]), a64Args, offCols+uint32(c)*8)
+		}
+	}
+	// Load hoisted bitset (ptr, bits) pairs for short-circuit probing.
+	if pl.singlePtrReg >= 0 {
+		a.ldrOff(uint32(pl.singlePtrReg), a64Args, offBitsetPtr)
+		a.ldrOff(uint32(pl.singleBitsReg), a64Args, offBitsetBits)
+	}
+	for s := range MaxBitsets {
+		if pl.slotPtrReg[s] >= 0 {
+			a.ldrOff(uint32(pl.slotPtrReg[s]), a64Args, uint32(offBitsetSlotsPtr+s*8))
+			a.ldrOff(uint32(pl.slotBitsReg[s]), a64Args, uint32(offBitsetSlotsBits+s*8))
 		}
 	}
 	// Load promoted sink registers.
@@ -465,296 +616,461 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 		}
 	}
 
-	emitRowBody := func(rowOff uint32) {
-		for i, n := range nodes {
-			if !pl.live[i] || pl.isConst[i] {
-				continue
+	emitNode := func(i int, rowOff uint32) {
+		n := nodes[i]
+		dst := a64TmpA
+		if pl.loc[i] >= 0 {
+			dst = pl.valBase + uint32(pl.loc[i])
+		}
+		switch n.Op {
+		case OpColRef:
+			loadColRow(uint32(n.Col), rowOff, dst)
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
 			}
-			dst := a64TmpA
-			if pl.loc[i] >= 0 {
-				dst = pl.valBase + uint32(pl.loc[i])
+		case OpNeg:
+			ra := loadVal(int(n.A), a64TmpA)
+			a.sub(dst, a64XZR, ra)
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
 			}
-			switch n.Op {
-			case OpColRef:
-				loadColRow(uint32(n.Col), rowOff, dst)
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpNeg:
+		case OpAbs:
+			ra := loadVal(int(n.A), a64TmpA)
+			a.cmpImm(ra, 0)
+			a.cneg(dst, ra, a64CondLT)
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		case OpAdd:
+			if pl.isConst[n.B] {
 				ra := loadVal(int(n.A), a64TmpA)
-				a.sub(dst, a64XZR, ra)
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpAbs:
-				ra := loadVal(int(n.A), a64TmpA)
-				a.cmpImm(ra, 0)
-				a.cneg(dst, ra, a64CondLT)
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpAdd:
-				if pl.isConst[n.B] {
-					ra := loadVal(int(n.A), a64TmpA)
-					a.addConst(dst, ra, pl.constVal[n.B], a64TmpB)
-				} else if pl.isConst[n.A] {
-					rb := loadVal(int(n.B), a64TmpB)
-					a.addConst(dst, rb, pl.constVal[n.A], a64TmpA)
-				} else {
-					ra := loadVal(int(n.A), a64TmpA)
-					rb := loadVal(int(n.B), a64TmpB)
-					a.add(dst, ra, rb)
-				}
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpSub:
-				if pl.isConst[n.B] {
-					ra := loadVal(int(n.A), a64TmpA)
-					a.subConst(dst, ra, pl.constVal[n.B], a64TmpB)
-				} else {
-					ra := loadVal(int(n.A), a64TmpA)
-					rb := loadVal(int(n.B), a64TmpB)
-					a.sub(dst, ra, rb)
-				}
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpMul:
-				if pl.isConst[n.B] {
-					ra := loadVal(int(n.A), a64TmpA)
-					a.mulConst(dst, ra, pl.constVal[n.B], a64TmpB)
-				} else if pl.isConst[n.A] {
-					rb := loadVal(int(n.B), a64TmpB)
-					a.mulConst(dst, rb, pl.constVal[n.A], a64TmpA)
-				} else {
-					ra := loadVal(int(n.A), a64TmpA)
-					rb := loadVal(int(n.B), a64TmpB)
-					a.mul(dst, ra, rb)
-				}
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr:
+				a.addConst(dst, ra, pl.constVal[n.B], a64TmpB)
+			} else if pl.isConst[n.A] {
+				rb := loadVal(int(n.B), a64TmpB)
+				a.addConst(dst, rb, pl.constVal[n.A], a64TmpA)
+			} else {
 				ra := loadVal(int(n.A), a64TmpA)
 				rb := loadVal(int(n.B), a64TmpB)
-				switch n.Op {
-				case OpBitAnd:
-					a.and(dst, ra, rb)
-				case OpBitOr:
-					a.orr(dst, ra, rb)
-				case OpBitXor:
-					a.eor(dst, ra, rb)
-				case OpShl:
-					a.lslv(dst, ra, rb)
-				case OpShr:
-					a.asrv(dst, ra, rb)
-				}
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
-				if pl.isConst[n.B] {
-					ra := loadVal(int(n.A), a64TmpA)
-					a.cmpConst(ra, pl.constVal[n.B], a64TmpB)
-				} else {
-					ra := loadVal(int(n.A), a64TmpA)
-					rb := loadVal(int(n.B), a64TmpB)
-					a.cmp(ra, rb)
-				}
-				a.cset(dst, a.a64CondForCmp(n.Op))
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpBetween:
-				// Strength-reduce x BETWEEN lo AND hi to unsigned (x-lo) <= (hi-lo)
-				// when lo <= hi are constants and (hi-lo) fits in uint64 safely.
-				if pl.isConst[n.B] && pl.isConst[n.C] {
-					lo, hi := pl.constVal[n.B], pl.constVal[n.C]
-					if lo <= hi {
-						span := uint64(hi) - uint64(lo)
-						if span <= 0xFFF {
-							ra := loadVal(int(n.A), a64TmpA)
-							a.subConst(a64TmpA, ra, lo, a64TmpB)
-							a.cmpImm(a64TmpA, uint32(span))
-							a.cset(dst, a64CondLS)
-							if pl.loc[i] < 0 {
-								storeVal(i, dst)
-							}
-							break
-						}
-					} else {
-						a.movZ(dst, 0, 0)
+				a.add(dst, ra, rb)
+			}
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		case OpSub:
+			if pl.isConst[n.B] {
+				ra := loadVal(int(n.A), a64TmpA)
+				a.subConst(dst, ra, pl.constVal[n.B], a64TmpB)
+			} else {
+				ra := loadVal(int(n.A), a64TmpA)
+				rb := loadVal(int(n.B), a64TmpB)
+				a.sub(dst, ra, rb)
+			}
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		case OpMul:
+			if pl.isConst[n.B] {
+				ra := loadVal(int(n.A), a64TmpA)
+				a.mulConst(dst, ra, pl.constVal[n.B], a64TmpB)
+			} else if pl.isConst[n.A] {
+				rb := loadVal(int(n.B), a64TmpB)
+				a.mulConst(dst, rb, pl.constVal[n.A], a64TmpA)
+			} else {
+				ra := loadVal(int(n.A), a64TmpA)
+				rb := loadVal(int(n.B), a64TmpB)
+				a.mul(dst, ra, rb)
+			}
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		case OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr:
+			ra := loadVal(int(n.A), a64TmpA)
+			rb := loadVal(int(n.B), a64TmpB)
+			switch n.Op {
+			case OpBitAnd:
+				a.and(dst, ra, rb)
+			case OpBitOr:
+				a.orr(dst, ra, rb)
+			case OpBitXor:
+				a.eor(dst, ra, rb)
+			case OpShl:
+				a.lslv(dst, ra, rb)
+			case OpShr:
+				a.asrv(dst, ra, rb)
+			}
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
+			if pl.isConst[n.B] {
+				ra := loadVal(int(n.A), a64TmpA)
+				a.cmpConst(ra, pl.constVal[n.B], a64TmpB)
+			} else {
+				ra := loadVal(int(n.A), a64TmpA)
+				rb := loadVal(int(n.B), a64TmpB)
+				a.cmp(ra, rb)
+			}
+			a.cset(dst, a.a64CondForCmp(n.Op))
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		case OpBetween:
+			// Strength-reduce x BETWEEN lo AND hi to unsigned (x-lo) <= (hi-lo)
+			// when lo <= hi are constants and (hi-lo) fits in uint64 safely.
+			if pl.isConst[n.B] && pl.isConst[n.C] {
+				lo, hi := pl.constVal[n.B], pl.constVal[n.C]
+				if lo <= hi {
+					span := uint64(hi) - uint64(lo)
+					if span <= 0xFFF {
+						ra := loadVal(int(n.A), a64TmpA)
+						a.subConst(a64TmpA, ra, lo, a64TmpB)
+						a.cmpImm(a64TmpA, uint32(span))
+						a.cset(dst, a64CondLS)
 						if pl.loc[i] < 0 {
 							storeVal(i, dst)
 						}
 						break
 					}
-				}
-				ra := loadVal(int(n.A), a64TmpA)
-				rb := loadVal(int(n.B), a64TmpB)
-				a.cmp(ra, rb)
-				a.cset(dst, a64CondGE)
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-				ra2 := loadVal(int(n.A), a64TmpA)
-				rc := loadVal(int(n.C), a64TmpB)
-				a.cmp(ra2, rc)
-				a.cset(a64TmpA, a64CondLE)
-				prevGE := dst
-				if pl.loc[i] < 0 {
-					prevGE = loadVal(i, a64TmpB)
-				}
-				a.and(dst, prevGE, a64TmpA)
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpNot:
-				ra := loadVal(int(n.A), a64TmpA)
-				a.movZ(a64TmpB, 1, 0)
-				a.eor(dst, ra, a64TmpB)
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpAnd:
-				ra := loadVal(int(n.A), a64TmpA)
-				rb := loadVal(int(n.B), a64TmpB)
-				a.and(dst, ra, rb)
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpOr:
-				ra := loadVal(int(n.A), a64TmpA)
-				rb := loadVal(int(n.B), a64TmpB)
-				a.orr(dst, ra, rb)
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpSelect:
-				rc := loadVal(int(n.A), a64TmpA)
-				a.cmpImm(rc, 0)
-				rb := loadVal(int(n.B), a64TmpA)
-				rc2 := loadVal(int(n.C), a64TmpB)
-				a.csel(dst, rb, rc2, a64CondNE)
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpCoalesce:
-				// In NOT-NULL mode COALESCE(A, B) is strictly A.
-				ra := loadVal(int(n.A), a64TmpA)
-				if dst != ra {
-					a.orr(dst, a64XZR, ra)
-				}
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpIsNull:
-				a.movZ(dst, 0, 0)
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpIsNotNull:
-				a.movZ(dst, 1, 0)
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpMin2, OpMax2:
-				ra := loadVal(int(n.A), a64TmpA)
-				rb := loadVal(int(n.B), a64TmpB)
-				a.cmp(ra, rb)
-				if n.Op == OpMin2 {
-					a.csel(dst, ra, rb, a64CondLE)
 				} else {
-					a.csel(dst, ra, rb, a64CondGE)
-				}
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpDivConst, OpModConst:
-				ra := loadVal(int(n.A), a64TmpC)
-				a.emitMagicDivMod(dst, ra, n.Imm, n.Op == OpModConst)
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpInBitset64:
-				ra := loadVal(int(n.A), a64TmpA)
-				a.loadImm64(a64TmpB, n.Imm)
-				a.sub(a64TmpA, ra, a64TmpB)
-				a.loadImm64(a64TmpB, int64(n.Mask))
-				a.lsrv(a64TmpB, a64TmpB, a64TmpA)
-				a.movZ(a64TmpC, 1, 0)
-				a.and(a64TmpB, a64TmpB, a64TmpC)
-				a.cmpImm(a64TmpA, 64)
-				a.csel(dst, a64TmpB, a64XZR, a64CondCC)
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpBitsetLookup, OpBitsetSlot:
-				ptrOff, bitsOff := uint32(offBitsetPtr), uint32(offBitsetBits)
-				if n.Op == OpBitsetSlot {
-					slot := int(n.Imm) & (MaxBitsets - 1)
-					ptrOff = uint32(offBitsetSlotsPtr + slot*8)
-					bitsOff = uint32(offBitsetSlotsBits + slot*8)
-				}
-				ra := loadVal(int(n.A), a64TmpA)
-				if ra != a64TmpA {
-					a.orr(a64TmpA, a64XZR, ra)
-				}
-				a.ldrOff(a64TmpB, a64Args, bitsOff)
-				a.cmp(a64TmpA, a64TmpB)
-				oob := a.pos()
-				a.bCond(a64CondHS, 0)
-				a.ldrOff(a64TmpB, a64Args, ptrOff)
-				a.lsrImm(a64TmpC, a64TmpA, 6)
-				a.ldrIdx8(a64TmpB, a64TmpB, a64TmpC)
-				a.lsrv(a64TmpB, a64TmpB, a64TmpA)
-				a.movZ(a64TmpC, 1, 0)
-				a.and(dst, a64TmpB, a64TmpC)
-				doneProbe := a.pos()
-				a.b(0)
-				a.patchBCond(oob, a64CondHS, a.pos())
-				a.movZ(dst, 0, 0)
-				a.patch(doneProbe, 0x14000000|(uint32(a.pos()-doneProbe)&0x03FFFFFF))
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpPrefixEq, OpPrefixLt:
-				ra := loadVal(int(n.A), a64TmpA)
-				rb := loadVal(int(n.B), a64TmpB)
-				a.cmp(ra, rb)
-				cond := a64CondEQ
-				if n.Op == OpPrefixLt {
-					cond = a64CondCC
-				}
-				a.cset(dst, cond)
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpHashMix64:
-				ra := loadVal(int(n.A), a64TmpA)
-				a.lsrImm(a64TmpB, ra, 30)
-				a.eor(a64TmpA, ra, a64TmpB)
-				a.loadImm64(a64TmpB, -4658895280553007687) // 0xbf58476d1ce4e5b9
-				a.mul(a64TmpA, a64TmpA, a64TmpB)
-				a.lsrImm(a64TmpB, a64TmpA, 27)
-				a.eor(a64TmpA, a64TmpA, a64TmpB)
-				a.loadImm64(a64TmpB, -7723592293110705685) // 0x94d049bb133111eb
-				a.mul(a64TmpA, a64TmpA, a64TmpB)
-				a.lsrImm(a64TmpB, a64TmpA, 31)
-				a.eor(dst, a64TmpA, a64TmpB)
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
-				}
-			case OpIsDistinctFrom:
-				ra := loadVal(int(n.A), a64TmpA)
-				rb := loadVal(int(n.B), a64TmpB)
-				a.cmp(ra, rb)
-				a.cset(dst, a64CondNE)
-				if pl.loc[i] < 0 {
-					storeVal(i, dst)
+					a.movZ(dst, 0, 0)
+					if pl.loc[i] < 0 {
+						storeVal(i, dst)
+					}
+					break
 				}
 			}
+			ra := loadVal(int(n.A), a64TmpA)
+			rb := loadVal(int(n.B), a64TmpB)
+			a.cmp(ra, rb)
+			a.cset(dst, a64CondGE)
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+			ra2 := loadVal(int(n.A), a64TmpA)
+			rc := loadVal(int(n.C), a64TmpB)
+			a.cmp(ra2, rc)
+			a.cset(a64TmpA, a64CondLE)
+			prevGE := dst
+			if pl.loc[i] < 0 {
+				prevGE = loadVal(i, a64TmpB)
+			}
+			a.and(dst, prevGE, a64TmpA)
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		case OpNot:
+			ra := loadVal(int(n.A), a64TmpA)
+			a.movZ(a64TmpB, 1, 0)
+			a.eor(dst, ra, a64TmpB)
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		case OpAnd:
+			ra := loadVal(int(n.A), a64TmpA)
+			rb := loadVal(int(n.B), a64TmpB)
+			a.and(dst, ra, rb)
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		case OpOr:
+			ra := loadVal(int(n.A), a64TmpA)
+			rb := loadVal(int(n.B), a64TmpB)
+			a.orr(dst, ra, rb)
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		case OpSelect:
+			rc := loadVal(int(n.A), a64TmpA)
+			a.cmpImm(rc, 0)
+			rb := loadVal(int(n.B), a64TmpA)
+			rc2 := loadVal(int(n.C), a64TmpB)
+			a.csel(dst, rb, rc2, a64CondNE)
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		case OpCoalesce:
+			// In NOT-NULL mode COALESCE(A, B) is strictly A.
+			ra := loadVal(int(n.A), a64TmpA)
+			if dst != ra {
+				a.orr(dst, a64XZR, ra)
+			}
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		case OpIsNull:
+			a.movZ(dst, 0, 0)
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		case OpIsNotNull:
+			a.movZ(dst, 1, 0)
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		case OpMin2, OpMax2:
+			ra := loadVal(int(n.A), a64TmpA)
+			rb := loadVal(int(n.B), a64TmpB)
+			a.cmp(ra, rb)
+			if n.Op == OpMin2 {
+				a.csel(dst, ra, rb, a64CondLE)
+			} else {
+				a.csel(dst, ra, rb, a64CondGE)
+			}
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		case OpDivConst, OpModConst:
+			ra := loadVal(int(n.A), a64TmpC)
+			a.emitMagicDivMod(dst, ra, n.Imm, n.Op == OpModConst)
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		case OpInBitset64:
+			ra := loadVal(int(n.A), a64TmpA)
+			a.loadImm64(a64TmpB, n.Imm)
+			a.sub(a64TmpA, ra, a64TmpB)
+			a.loadImm64(a64TmpB, int64(n.Mask))
+			a.lsrv(a64TmpB, a64TmpB, a64TmpA)
+			a.movZ(a64TmpC, 1, 0)
+			a.and(a64TmpB, a64TmpB, a64TmpC)
+			a.cmpImm(a64TmpA, 64)
+			a.csel(dst, a64TmpB, a64XZR, a64CondCC)
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		case OpBitsetLookup, OpBitsetSlot:
+			ptrOff, bitsOff := uint32(offBitsetPtr), uint32(offBitsetBits)
+			if n.Op == OpBitsetSlot {
+				slot := int(n.Imm) & (MaxBitsets - 1)
+				ptrOff = uint32(offBitsetSlotsPtr + slot*8)
+				bitsOff = uint32(offBitsetSlotsBits + slot*8)
+			}
+			ra := loadVal(int(n.A), a64TmpA)
+			if ra != a64TmpA {
+				a.orr(a64TmpA, a64XZR, ra)
+			}
+			a.ldrOff(a64TmpB, a64Args, bitsOff)
+			a.cmp(a64TmpA, a64TmpB)
+			oob := a.pos()
+			a.bCond(a64CondHS, 0)
+			a.ldrOff(a64TmpB, a64Args, ptrOff)
+			a.lsrImm(a64TmpC, a64TmpA, 6)
+			a.ldrIdx8(a64TmpB, a64TmpB, a64TmpC)
+			a.lsrv(a64TmpB, a64TmpB, a64TmpA)
+			a.ubfx1(dst, a64TmpB, 0)
+			doneProbe := a.pos()
+			a.b(0)
+			a.patchBCond(oob, a64CondHS, a.pos())
+			a.movZ(dst, 0, 0)
+			a.patch(doneProbe, 0x14000000|(uint32(a.pos()-doneProbe)&0x03FFFFFF))
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		case OpPrefixEq, OpPrefixLt:
+			ra := loadVal(int(n.A), a64TmpA)
+			rb := loadVal(int(n.B), a64TmpB)
+			a.cmp(ra, rb)
+			cond := a64CondEQ
+			if n.Op == OpPrefixLt {
+				cond = a64CondCC
+			}
+			a.cset(dst, cond)
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		case OpHashMix64:
+			ra := loadVal(int(n.A), a64TmpA)
+			a.lsrImm(a64TmpB, ra, 30)
+			a.eor(a64TmpA, ra, a64TmpB)
+			a.loadImm64(a64TmpB, -4658895280553007687) // 0xbf58476d1ce4e5b9
+			a.mul(a64TmpA, a64TmpA, a64TmpB)
+			a.lsrImm(a64TmpB, a64TmpA, 27)
+			a.eor(a64TmpA, a64TmpA, a64TmpB)
+			a.loadImm64(a64TmpB, -7723592293110705685) // 0x94d049bb133111eb
+			a.mul(a64TmpA, a64TmpA, a64TmpB)
+			a.lsrImm(a64TmpB, a64TmpA, 31)
+			a.eor(dst, a64TmpA, a64TmpB)
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		case OpIsDistinctFrom:
+			ra := loadVal(int(n.A), a64TmpA)
+			rb := loadVal(int(n.B), a64TmpB)
+			a.cmp(ra, rb)
+			a.cset(dst, a64CondNE)
+			if pl.loc[i] < 0 {
+				storeVal(i, dst)
+			}
+		}
+	}
+
+	type a64SkipFixup struct {
+		idx  int
+		kind uint8 // 0=cbz, 1=cbnz, 2=b.hs
+		reg  uint32
+	}
+	emitRowBody := func(rowOff uint32) {
+		if pl.cp != nil {
+			var fixups []a64SkipFixup
+			for k, ct := range pl.cp.conjuncts {
+				for _, i := range pl.cp.sched[k] {
+					if !pl.isConst[i] {
+						emitNode(i, rowOff)
+					}
+				}
+				if ct.bitset {
+					n := nodes[ct.node]
+					ra := loadVal(int(n.A), a64TmpA)
+					ptrReg, bitsReg := int8(-1), int8(-1)
+					ptrOff, bitsOff := uint32(offBitsetPtr), uint32(offBitsetBits)
+					if n.Op == OpBitsetLookup {
+						ptrReg, bitsReg = pl.singlePtrReg, pl.singleBitsReg
+					} else {
+						slot := int(n.Imm) & (MaxBitsets - 1)
+						ptrReg, bitsReg = pl.slotPtrReg[slot], pl.slotBitsReg[slot]
+						ptrOff = uint32(offBitsetSlotsPtr + slot*8)
+						bitsOff = uint32(offBitsetSlotsBits + slot*8)
+					}
+					var br uint32
+					if bitsReg >= 0 {
+						br = uint32(bitsReg)
+					} else {
+						a.ldrOff(a64TmpB, a64Args, bitsOff)
+						br = a64TmpB
+					}
+					a.cmp(ra, br)
+					oob := a.pos()
+					a.bCond(a64CondHS, 0)
+					var pr uint32
+					if ptrReg >= 0 {
+						pr = uint32(ptrReg)
+					} else {
+						a.ldrOff(a64TmpB, a64Args, ptrOff)
+						pr = a64TmpB
+					}
+					a.lsrImm(a64TmpC, ra, 6)
+					a.ldrIdx8(a64TmpB, pr, a64TmpC)
+					a.lsrv(a64TmpB, a64TmpB, ra)
+					a.ubfx1(a64TmpB, a64TmpB, 0)
+					if ct.negate {
+						fixups = append(fixups, a64SkipFixup{idx: a.pos(), kind: 1, reg: a64TmpB})
+						a.cbnz(a64TmpB, 0)
+						a.patchBCond(oob, a64CondHS, a.pos())
+					} else {
+						fixups = append(fixups, a64SkipFixup{idx: oob, kind: 2})
+						fixups = append(fixups, a64SkipFixup{idx: a.pos(), kind: 0, reg: a64TmpB})
+						a.cbz(a64TmpB, 0)
+					}
+					continue
+				}
+				rc := loadVal(ct.node, a64TmpA)
+				if ct.negate {
+					fixups = append(fixups, a64SkipFixup{idx: a.pos(), kind: 1, reg: rc})
+					a.cbnz(rc, 0)
+				} else {
+					fixups = append(fixups, a64SkipFixup{idx: a.pos(), kind: 0, reg: rc})
+					a.cbz(rc, 0)
+				}
+			}
+			// All conjuncts passed: emit ValueNode-only computation and sink unconditionally.
+			for _, i := range pl.cp.sched[len(pl.cp.conjuncts)] {
+				if !pl.isConst[i] {
+					emitNode(i, rowOff)
+				}
+			}
+			switch p.Sink {
+			case SinkCount:
+				a.addImm(pl.regOutCount, pl.regOutCount, 1)
+			case SinkSumI64:
+				rv := loadVal(p.ValueNode, a64TmpA)
+				a.add(pl.regOutSum, pl.regOutSum, rv)
+				a.addImm(pl.regOutCount, pl.regOutCount, 1)
+			case SinkMinMaxSumCount:
+				rv := loadVal(p.ValueNode, a64TmpA)
+				a.add(pl.regOutSum, pl.regOutSum, rv)
+				a.addImm(pl.regOutCount, pl.regOutCount, 1)
+				a.cmp(rv, pl.regOutMin)
+				a.csel(pl.regOutMin, rv, pl.regOutMin, a64CondLT)
+				a.cmp(rv, pl.regOutMax)
+				a.csel(pl.regOutMax, rv, pl.regOutMax, a64CondGT)
+			case SinkFilterIndices:
+				a.add(a64TmpA, pl.regRowBase, a64Row)
+				if rowOff != 0 {
+					a.addImm(a64TmpA, a64TmpA, rowOff)
+				}
+				a.strWIdx4(a64TmpA, pl.regOutIdx, pl.regOutCount)
+				a.addImm(pl.regOutCount, pl.regOutCount, 1)
+			case SinkGroupCodeSum:
+				loadColRow(uint32(p.GroupCol), rowOff, a64TmpB)
+				a.cmp(a64TmpB, pl.regMaxGrp)
+				skipG := a.pos()
+				a.bCond(a64CondHS, 0)
+				rv := loadVal(p.ValueNode, a64TmpA)
+				a.ldrIdx8(a64TmpC, pl.regGSum, a64TmpB)
+				a.add(a64TmpC, a64TmpC, rv)
+				a.strIdx8(a64TmpC, pl.regGSum, a64TmpB)
+				a.ldrIdx8(a64TmpC, pl.regGCnt, a64TmpB)
+				a.addImm(a64TmpC, a64TmpC, 1)
+				a.strIdx8(a64TmpC, pl.regGCnt, a64TmpB)
+				a.addImm(pl.regOutCount, pl.regOutCount, 1)
+				a.patchBCond(skipG, a64CondHS, a.pos())
+			case SinkGroupMinMaxSumCount:
+				loadColRow(uint32(p.GroupCol), rowOff, a64TmpB)
+				a.cmp(a64TmpB, pl.regMaxGrp)
+				skipG := a.pos()
+				a.bCond(a64CondHS, 0)
+				rv := loadVal(p.ValueNode, a64TmpA)
+				a.ldrIdx8(a64TmpC, pl.regGSum, a64TmpB)
+				a.add(a64TmpC, a64TmpC, rv)
+				a.strIdx8(a64TmpC, pl.regGSum, a64TmpB)
+				a.ldrIdx8(a64TmpC, pl.regGCnt, a64TmpB)
+				hasGI := a.pos()
+				a.cbnz(a64TmpC, 0)
+				a.ldrOff(a64TmpC, a64Args, offGroupMins)
+				a.strIdx8(rv, a64TmpC, a64TmpB)
+				a.ldrOff(a64TmpC, a64Args, offGroupMaxs)
+				a.strIdx8(rv, a64TmpC, a64TmpB)
+				doneGM := a.pos()
+				a.b(0)
+				a.patchCBNZ(hasGI, a64TmpC, a.pos())
+				a.ldrOff(a64TmpC, a64Args, offGroupMins)
+				a.ldrIdx8(a64TmpC, a64TmpC, a64TmpB)
+				a.cmp(rv, a64TmpC)
+				a.csel(a64TmpC, rv, a64TmpC, a64CondLT)
+				a.ldrOff(a64TmpA, a64Args, offGroupMins)
+				a.strIdx8(a64TmpC, a64TmpA, a64TmpB)
+				rv = loadVal(p.ValueNode, a64TmpA)
+				a.ldrOff(a64TmpC, a64Args, offGroupMaxs)
+				a.ldrIdx8(a64TmpC, a64TmpC, a64TmpB)
+				a.cmp(rv, a64TmpC)
+				a.csel(a64TmpC, rv, a64TmpC, a64CondGT)
+				a.ldrOff(a64TmpA, a64Args, offGroupMaxs)
+				a.strIdx8(a64TmpC, a64TmpA, a64TmpB)
+				a.patch(doneGM, 0x14000000|(uint32(a.pos()-doneGM)&0x03FFFFFF))
+				a.ldrIdx8(a64TmpC, pl.regGCnt, a64TmpB)
+				a.addImm(a64TmpC, a64TmpC, 1)
+				a.strIdx8(a64TmpC, pl.regGCnt, a64TmpB)
+				a.addImm(pl.regOutCount, pl.regOutCount, 1)
+				a.patchBCond(skipG, a64CondHS, a.pos())
+			}
+			skipTarget := a.pos()
+			for _, fx := range fixups {
+				switch fx.kind {
+				case 0:
+					a.patchCBZ(fx.idx, fx.reg, skipTarget)
+				case 1:
+					a.patchCBNZ(fx.idx, fx.reg, skipTarget)
+				case 2:
+					a.patchBCond(fx.idx, a64CondHS, skipTarget)
+				}
+			}
+			return
+		}
+		for i := range nodes {
+			if !pl.live[i] || pl.isConst[i] {
+				continue
+			}
+			emitNode(i, rowOff)
 		}
 
 		// Branchless sink emission (GroupCodeSum keeps fast predicted skip branches).

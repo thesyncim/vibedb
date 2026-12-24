@@ -744,6 +744,253 @@ func BenchmarkJITIndexedJSONB(b *testing.B) {
 	})
 }
 
+func TestShortCircuitConjunctsAndVerifierRejection(t *testing.T) {
+	cache := NewCodeCache(0)
+	defer func() { _ = cache.Close() }()
+
+	const rows = 257
+	docIDs := make([]int64, rows)
+	vals := make([]int64, rows)
+	grps := make([]int64, rows)
+	var bitsets [MaxBitsets][]uint64
+	var slotBits [MaxBitsets]uint64
+	for s := range 4 {
+		bm := make([]uint64, 4) // 256 bits
+		for b := range 200 {
+			if (b+s)%3 == 0 {
+				bm[b>>6] |= uint64(1) << uint(b&63)
+			}
+		}
+		bitsets[s] = bm
+		slotBits[s] = 200
+	}
+	for r := range rows {
+		switch r % 9 {
+		case 0:
+			docIDs[r] = -5
+		case 1:
+			docIDs[r] = 200 // exact OOB edge
+		case 2:
+			docIDs[r] = 250 // inside slice, outside logical cap
+		default:
+			docIDs[r] = int64((r * 7) % 200)
+		}
+		vals[r] = int64(r - 100)
+		grps[r] = int64(r % 8)
+	}
+
+	// Build a conjunctive DAG with shared OpColRef, negated OpBitsetSlot,
+	// OpBetween, and ValueNode reusing col 1 across SinkCount..SinkGroupMinMaxSumCount.
+	baseNodes := []Node{
+		ColRef(0),                   // 0: docID
+		BitsetSlot(0, 0),            // 1: slot 0
+		BitsetSlot(1, 0),            // 2: slot 1
+		Unary(OpNot, 2),             // 3: NOT slot 1
+		Binary(OpAnd, 1, 3),         // 4: slot 0 AND NOT slot 1
+		ColRef(1),                   // 5: vals (shared between filter and value)
+		ConstI64(-80),               // 6
+		ConstI64(80),                // 7
+		Ternary(OpBetween, 5, 6, 7), // 8: vals BETWEEN -80 AND 80
+		Binary(OpAnd, 4, 8),         // 9: root filter
+		BitsetSlot(2, 0),            // 10: slot 2
+		Binary(OpAnd, 9, 10),        // 11: full filter
+	}
+
+	sinks := []struct {
+		name string
+		sink SinkKind
+	}{
+		{"Count", SinkCount},
+		{"SumI64", SinkSumI64},
+		{"MinMaxSumCount", SinkMinMaxSumCount},
+		{"FilterIndices", SinkFilterIndices},
+		{"GroupCodeSum", SinkGroupCodeSum},
+		{"GroupMinMaxSumCount", SinkGroupMinMaxSumCount},
+	}
+
+	var armWords []uint32
+	var amdBytes []byte
+	for _, sc := range sinks {
+		t.Run(sc.name, func(t *testing.T) {
+			valNode := 5
+			if sc.sink == SinkCount || sc.sink == SinkFilterIndices {
+				valNode = -1
+			}
+			p := &Program{
+				Nodes:      baseNodes,
+				NumCols:    3,
+				FilterNode: 11,
+				ValueNode:  valNode,
+				GroupCol:   2,
+				MaxGroups:  8,
+				Sink:       sc.sink,
+			}
+			vp, err := VerifyIR(p)
+			if err != nil {
+				t.Fatalf("VerifyIR: %v", err)
+			}
+			if buildConjunctPlan(p) == nil {
+				t.Fatal("expected buildConjunctPlan to activate")
+			}
+			aw, _, err := EmitARM64NoNull(vp)
+			if err != nil {
+				t.Fatalf("EmitARM64NoNull: %v", err)
+			}
+			xb, err := EmitAMD64NoNull(vp)
+			if err != nil {
+				t.Fatalf("EmitAMD64NoNull: %v", err)
+			}
+			if sc.sink == SinkCount {
+				armWords = aw
+				amdBytes = xb
+			}
+			cp, err := cache.Compile(p)
+			if err != nil {
+				t.Fatalf("Compile: %v", err)
+			}
+			defer cp.Release()
+
+			makeIn := func() EvalInput {
+				in := EvalInput{RowCount: rows, RowBase: 19, Bitsets: bitsets, BitsetSlotsBits: slotBits}
+				in.Cols[0] = docIDs
+				in.Cols[1] = vals
+				in.Cols[2] = grps
+				switch sc.sink {
+				case SinkFilterIndices:
+					in.OutIndices = make([]uint32, rows)
+				case SinkGroupCodeSum:
+					in.GroupSums = make([]int64, 8)
+					in.GroupCounts = make([]uint64, 8)
+				case SinkGroupMinMaxSumCount:
+					in.GroupSums = make([]int64, 8)
+					in.GroupCounts = make([]uint64, 8)
+					in.GroupMins = make([]int64, 8)
+					in.GroupMaxs = make([]int64, 8)
+				}
+				return in
+			}
+			inGot, inWant := makeIn(), makeIn()
+			var got, want EvalResult
+			if err := cp.Eval(&inGot, &got); err != nil {
+				t.Fatalf("cp.Eval: %v", err)
+			}
+			if err := EvalInterpreted(p, &inWant, &want); err != nil {
+				t.Fatalf("EvalInterpreted: %v", err)
+			}
+			if got != want {
+				t.Fatalf("got=%+v want=%+v", got, want)
+			}
+			if sc.sink == SinkFilterIndices {
+				for i := range int(got.Count) {
+					if inGot.OutIndices[i] != inWant.OutIndices[i] {
+						t.Fatalf("idx[%d] got=%d want=%d", i, inGot.OutIndices[i], inWant.OutIndices[i])
+					}
+				}
+			}
+			if sc.sink == SinkGroupCodeSum || sc.sink == SinkGroupMinMaxSumCount {
+				for g := range 8 {
+					if inGot.GroupCounts[g] != inWant.GroupCounts[g] || inGot.GroupSums[g] != inWant.GroupSums[g] {
+						t.Fatalf("grp[%d] got=(%d,%d) want=(%d,%d)", g, inGot.GroupCounts[g], inGot.GroupSums[g], inWant.GroupCounts[g], inWant.GroupSums[g])
+					}
+				}
+			}
+			if sc.sink == SinkCount {
+				if allocs := testing.AllocsPerRun(50, func() {
+					var r EvalResult
+					if err := cp.Eval(&inGot, &r); err != nil {
+						t.Fatal(err)
+					}
+				}); allocs != 0 {
+					t.Fatalf("short-circuit Count warm allocs=%v, want 0", allocs)
+				}
+			}
+		})
+	}
+
+	// Shared OpAnd spine node (refCount > 1) must NOT be collapsed unsafely.
+	sharedProg := &Program{
+		NumCols:    2,
+		FilterNode: 5,
+		ValueNode:  2, // references OpAnd node 2 directly
+		Sink:       SinkSumI64,
+		Nodes: []Node{
+			ColRef(0),           // 0
+			BitsetSlot(0, 0),    // 1
+			Binary(OpAnd, 1, 1), // 2: shared between FilterNode and ValueNode
+			ColRef(1),           // 3
+			ConstI64(1),         // 4
+			Binary(OpAnd, 2, 3), // 5
+		},
+	}
+	if vp, err := VerifyIR(sharedProg); err == nil {
+		cp := buildConjunctPlan(sharedProg)
+		if cp != nil && cp.spineMask[2] {
+			t.Fatal("shared OpAnd node 2 was unsafely collapsed into spineMask")
+		}
+		if _, _, err := EmitARM64NoNull(vp); err != nil {
+			t.Fatalf("EmitARM64NoNull(shared): %v", err)
+		}
+		if _, err := EmitAMD64NoNull(vp); err != nil {
+			t.Fatalf("EmitAMD64NoNull(shared): %v", err)
+		}
+	}
+
+	// Forged jump attacks against ARM64 and AMD64 formal verifiers.
+	t.Run("VerifierRejectsForgedJumps", func(t *testing.T) {
+		if len(armWords) == 0 || len(amdBytes) == 0 {
+			t.Fatal("missing emitted streams for verifier attack tests")
+		}
+		// 1. ARM64 forged backward CBZ.
+		cbzIdx := -1
+		for i, w := range armWords {
+			if (w & 0xFF000000) == 0xB4000000 {
+				cbzIdx = i
+				break
+			}
+		}
+		if cbzIdx < 0 {
+			t.Fatal("no CBZ found in ARM64 stream")
+		}
+		badBack := append([]uint32(nil), armWords...)
+		badBack[cbzIdx] = (badBack[cbzIdx] &^ (0x7FFFF << 5)) | (0x7FFFF << 5) // imm19 = -1
+		if err := VerifyARM64Code(badBack); err == nil {
+			t.Fatal("VerifyARM64Code accepted forged backward CBZ")
+		}
+		// 2. ARM64 forged out-of-bounds CBZ target.
+		badOOB := append([]uint32(nil), armWords...)
+		badOOB[cbzIdx] = (badOOB[cbzIdx] &^ (0x7FFFF << 5)) | ((uint32(len(armWords)+5) & 0x7FFFF) << 5)
+		if err := VerifyARM64Code(badOOB); err == nil {
+			t.Fatal("VerifyARM64Code accepted forged out-of-bounds CBZ")
+		}
+		// 3. AMD64 forged unaligned mid-instruction JZ target.
+		jzIdx := -1
+		for i := 0; i < len(amdBytes)-6; i++ {
+			if amdBytes[i] == 0x0F && amdBytes[i+1] == 0x84 {
+				jzIdx = i
+				break
+			}
+		}
+		if jzIdx < 0 {
+			t.Fatal("no JZ rel32 found in AMD64 stream")
+		}
+		badAlign := append([]byte(nil), amdBytes...)
+		badAlign[jzIdx+2]++
+		if err := VerifyAMD64Code(badAlign); err == nil {
+			t.Fatal("VerifyAMD64Code accepted forged unaligned JZ target")
+		}
+		// 4. AMD64 forged backward JZ (non-loop-tail back-edge).
+		badAMDBack := append([]byte(nil), amdBytes...)
+		backOff := int32(-jzIdx)
+		badAMDBack[jzIdx+2] = byte(backOff)
+		badAMDBack[jzIdx+3] = byte(backOff >> 8)
+		badAMDBack[jzIdx+4] = byte(backOff >> 16)
+		badAMDBack[jzIdx+5] = byte(backOff >> 24)
+		if err := VerifyAMD64Code(badAMDBack); err == nil {
+			t.Fatal("VerifyAMD64Code accepted forged backward JZ")
+		}
+	})
+}
+
 func BenchmarkJITTINBM25TopK(b *testing.B) {
 	const rows = 100_000
 	const topK = 10
