@@ -578,8 +578,35 @@ func BenchmarkColumnarPostSplitNext(b *testing.B) {
 }
 
 func wideColumnarInsert(first int) string {
-	q := strings.Replace(columnarValues(first, 512), "id,kind", "id,kind,pad", 1)
-	return strings.ReplaceAll(q, "'a')", "'a','"+strings.Repeat("x", 1024)+"')")
+	// Per-row deterministic pseudorandom 64-symbol ASCII (6 bits/char,
+	// ~1056 B entropy/row) so columnar/rANS compression still exceeds the
+	// WAL window and frame budgets used by rotation and mirror tests.
+	const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"
+	const padLen = 1408
+	var s strings.Builder
+	s.Grow(64 + 512*(padLen+24))
+	s.WriteString("INSERT INTO items (id,kind,pad) VALUES ")
+	var pad [padLen]byte
+	for i := range 512 {
+		if i != 0 {
+			s.WriteByte(',')
+		}
+		id := uint64(first + i)
+		for j := 0; j < padLen; j += 10 {
+			z := (id*0x94d049bb133111eb + 0xbf58476d1ce4e5b9) ^ (uint64(j) * 0x9e3779b97f4a7c15)
+			z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+			z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+			z ^= z >> 31
+			for k := 0; k < 10 && j+k < padLen; k++ {
+				pad[j+k] = alphabet[z&63]
+				z >>= 6
+			}
+		}
+		fmt.Fprintf(&s, "(%d,'a','", first+i)
+		s.Write(pad[:])
+		s.WriteString("')")
+	}
+	return s.String()
 }
 
 func TestColumnarMirrorBeyondJournalWindow(t *testing.T) {
