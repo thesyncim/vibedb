@@ -115,6 +115,17 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 	if err := c.planPrimaryBatch(state, batch); err != nil {
 		return stagedPrimaryBatch{}, false, nil
 	}
+	// Reserving journal room can checkpoint, which advances the root and
+	// rebases the journal past the generation planned here. Reserve before
+	// building anything and let the caller plan again from the new root.
+	if c.syncJournalLane() {
+		if err := c.ensurePrimaryBatchJournalRoom(); err != nil {
+			return stagedPrimaryBatch{}, false, nil
+		}
+		if c.state.Load() != state {
+			return stagedPrimaryBatch{}, false, nil
+		}
+	}
 	if len(c.batchPrimaryLeaves) == 0 || len(c.batchPrimaryLeaves) > indexedTailLimit ||
 		len(c.batchPrimaryMutations) == 0 {
 		return stagedPrimaryBatch{}, false, nil
@@ -585,12 +596,7 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 		return stagedPrimaryBatch{}, false, storeio.ErrInvalidWrite
 	}
 
-	// Verify journal room and volatile page cache headroom before staging.
-	if c.syncJournalLane() {
-		if err := c.ensurePrimaryBatchJournalRoom(); err != nil {
-			return stagedPrimaryBatch{}, false, nil
-		}
-	}
+	// Journal room was reserved before planning. This check never checkpoints.
 	if _, err := c.ensurePrimaryBatchCapacityWithPolicy(false, 0, false); err != nil {
 		return stagedPrimaryBatch{}, false, nil
 	}
