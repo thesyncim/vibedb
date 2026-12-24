@@ -214,31 +214,41 @@ func TryEncodeHexPackInto(dst []byte, rows [][]byte) ([]byte, bool) {
 // OpenHexPack strictly validates an HXP1 frame (magic, version, header/body
 // Castagnoli CRC32C, bounds) and returns an immutable read view.
 func OpenHexPack(data []byte) (*HexPackFrame, error) {
-	if len(data) < hxpHdrLen+hxpCRCLen {
-		return nil, ErrHexPackCorrupt
+	h := &HexPackFrame{}
+	if err := OpenHexPackInto(h, data); err != nil {
+		return nil, err
+	}
+	return h, nil
+}
+
+// OpenHexPackInto strictly validates an HXP1 frame and populates dst with zero
+// heap allocations.
+func OpenHexPackInto(dst *HexPackFrame, data []byte) error {
+	if dst == nil || len(data) < hxpHdrLen+hxpCRCLen {
+		return ErrHexPackCorrupt
 	}
 	if string(data[:4]) != HexPackMagic || data[4] != HexPackVersion {
-		return nil, ErrHexPackCorrupt
+		return ErrHexPackCorrupt
 	}
 	if crc32.Checksum(data[:24], shredCRCTable) != binary.LittleEndian.Uint32(data[24:28]) {
-		return nil, ErrHexPackCorrupt
+		return ErrHexPackCorrupt
 	}
 	flags := data[5]
 	if flags&^(hxpFlagUpper|hxpFlagFixedLen|hxpFlagHasDash) != 0 {
-		return nil, ErrHexPackCorrupt
+		return ErrHexPackCorrupt
 	}
 	fixedLen := binary.LittleEndian.Uint16(data[6:8])
 	rowCount := binary.LittleEndian.Uint32(data[8:12])
 	dashMask := binary.LittleEndian.Uint64(data[12:20])
 	bodyLen := binary.LittleEndian.Uint32(data[20:24])
 	if uint64(hxpHdrLen)+uint64(bodyLen)+uint64(hxpCRCLen) != uint64(len(data)) {
-		return nil, ErrHexPackCorrupt
+		return ErrHexPackCorrupt
 	}
 	body := data[hxpHdrLen : hxpHdrLen+int(bodyLen)]
 	if crc32.Checksum(body, shredCRCTable) != binary.LittleEndian.Uint32(data[hxpHdrLen+int(bodyLen):]) {
-		return nil, ErrHexPackCorrupt
+		return ErrHexPackCorrupt
 	}
-	h := &HexPackFrame{
+	*dst = HexPackFrame{
 		body:        body,
 		flags:       flags,
 		rowCount:    rowCount,
@@ -247,7 +257,7 @@ func OpenHexPack(data []byte) (*HexPackFrame, error) {
 		digitsTable: "0123456789abcdef",
 	}
 	if flags&hxpFlagUpper != 0 {
-		h.digitsTable = "0123456789ABCDEF"
+		dst.digitsTable = "0123456789ABCDEF"
 	}
 	if flags&hxpFlagFixedLen != 0 {
 		hexLen := 0
@@ -257,27 +267,27 @@ func OpenHexPack(data []byte) (*HexPackFrame, error) {
 				hexLen++
 			}
 		}
-		h.hexLen = uint16(hexLen)
+		dst.hexLen = uint16(hexLen)
 		need := (uint64(rowCount)*uint64(hexLen) + 1) / 2
 		if need != uint64(bodyLen) {
-			return nil, ErrHexPackCorrupt
+			return ErrHexPackCorrupt
 		}
-		h.dataOff = 0
-		h.dataLen = bodyLen
-		return h, nil
+		dst.dataOff = 0
+		dst.dataLen = bodyLen
+		return nil
 	}
 	offsBytes := (uint64(rowCount) + 1) * 4
 	if offsBytes > uint64(bodyLen) {
-		return nil, ErrHexPackCorrupt
+		return ErrHexPackCorrupt
 	}
-	h.offsOff = 0
-	h.dataOff = uint32(offsBytes)
-	h.dataLen = bodyLen - uint32(offsBytes)
+	dst.offsOff = 0
+	dst.dataOff = uint32(offsBytes)
+	dst.dataLen = bodyLen - uint32(offsBytes)
 	lastNib := binary.LittleEndian.Uint32(body[int(rowCount)*4:])
-	if (uint64(lastNib)+1)/2 > uint64(h.dataLen) {
-		return nil, ErrHexPackCorrupt
+	if (uint64(lastNib)+1)/2 > uint64(dst.dataLen) {
+		return ErrHexPackCorrupt
 	}
-	return h, nil
+	return nil
 }
 
 // DecodeAtInto decodes row in O(1) into dst[:0] with 0 B/op, 0 allocs/op warm.

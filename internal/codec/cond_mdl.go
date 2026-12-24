@@ -435,83 +435,97 @@ func wouldCreateCycleOrExceedDepth(m *CondModel, child, p0, p1, maxDepth int) bo
 
 func validateDAG(edges []CondEdge, maxDepth int) error {
 	n := len(edges)
-	state := make([]uint8, n) // 0=unvisited, 1=visiting, 2=done
-	depth := make([]int, n)
-	var dfs func(u int) (int, error)
-	dfs = func(u int) (int, error) {
-		if state[u] == 1 {
-			return 0, ErrCondCycle
-		}
-		if state[u] == 2 {
-			return depth[u], nil
-		}
-		state[u] = 1
-		e := &edges[u]
-		if e.ParentCount > cmdlMaxInDegree {
-			return 0, ErrCondCorrupt
-		}
-		d := 0
-		if e.ParentCount >= 1 {
-			if int(e.Parent0) >= n || int(e.Parent0) == u {
-				return 0, ErrCondCycle
-			}
-			pd, err := dfs(int(e.Parent0))
-			if err != nil {
-				return 0, err
-			}
-			if pd+1 > d {
-				d = pd + 1
-			}
-		}
-		if e.ParentCount == 2 {
-			if int(e.Parent1) >= n || int(e.Parent1) == u {
-				return 0, ErrCondCycle
-			}
-			pd, err := dfs(int(e.Parent1))
-			if err != nil {
-				return 0, err
-			}
-			if pd+1 > d {
-				d = pd + 1
-			}
-		}
-		if d > maxDepth {
-			return 0, ErrCondDepth
-		}
-		state[u] = 2
-		depth[u] = d
-		return d, nil
+	var stateBuf [64]uint8
+	var depthBuf [64]int
+	var state []uint8
+	var depth []int
+	if n <= len(stateBuf) {
+		state = stateBuf[:n]
+		depth = depthBuf[:n]
+	} else {
+		state = make([]uint8, n)
+		depth = make([]int, n)
 	}
 	for i := range n {
-		if _, err := dfs(i); err != nil {
+		if _, err := condValidateDFS(i, edges, state, depth, maxDepth); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+func condValidateDFS(u int, edges []CondEdge, state []uint8, depth []int, maxDepth int) (int, error) {
+	n := len(edges)
+	if state[u] == 1 {
+		return 0, ErrCondCycle
+	}
+	if state[u] == 2 {
+		return depth[u], nil
+	}
+	state[u] = 1
+	e := &edges[u]
+	if e.ParentCount > cmdlMaxInDegree {
+		return 0, ErrCondCorrupt
+	}
+	d := 0
+	if e.ParentCount >= 1 {
+		if int(e.Parent0) >= n || int(e.Parent0) == u {
+			return 0, ErrCondCycle
+		}
+		pd, err := condValidateDFS(int(e.Parent0), edges, state, depth, maxDepth)
+		if err != nil {
+			return 0, err
+		}
+		if pd+1 > d {
+			d = pd + 1
+		}
+	}
+	if e.ParentCount == 2 {
+		if int(e.Parent1) >= n || int(e.Parent1) == u {
+			return 0, ErrCondCycle
+		}
+		pd, err := condValidateDFS(int(e.Parent1), edges, state, depth, maxDepth)
+		if err != nil {
+			return 0, err
+		}
+		if pd+1 > d {
+			d = pd + 1
+		}
+	}
+	if d > maxDepth {
+		return 0, ErrCondDepth
+	}
+	state[u] = 2
+	depth[u] = d
+	return d, nil
+}
+
 func recomputeDepths(m *CondModel) {
 	n := len(m.Edges)
-	m.Depth = make([]uint8, n)
-	var calc func(u int) uint8
-	calc = func(u int) uint8 {
-		e := &m.Edges[u]
-		var d uint8
-		if e.ParentCount >= 1 {
-			if pd := calc(int(e.Parent0)) + 1; pd > d {
-				d = pd
-			}
-		}
-		if e.ParentCount == 2 {
-			if pd := calc(int(e.Parent1)) + 1; pd > d {
-				d = pd
-			}
-		}
-		return d
+	if cap(m.Depth) < n {
+		m.Depth = make([]uint8, n)
+	} else {
+		m.Depth = m.Depth[:n]
 	}
 	for i := range n {
-		m.Depth[i] = calc(i)
+		m.Depth[i] = condCalcDepth(i, m.Edges)
 	}
+}
+
+func condCalcDepth(u int, edges []CondEdge) uint8 {
+	e := &edges[u]
+	var d uint8
+	if e.ParentCount >= 1 {
+		if pd := condCalcDepth(int(e.Parent0), edges) + 1; pd > d {
+			d = pd
+		}
+	}
+	if e.ParentCount == 2 {
+		if pd := condCalcDepth(int(e.Parent1), edges) + 1; pd > d {
+			d = pd
+		}
+	}
+	return d
 }
 
 // MarshalModelInto serializes m into a deterministic Castagnoli CRC32C frame.
@@ -553,38 +567,54 @@ func (m *CondModel) MarshalModelInto(dst []byte) ([]byte, error) {
 
 // OpenCondModel validates and decodes a serialized CMDL frame, rejecting
 // corruption, truncation, cycles, depth > 3, and out-of-bounds arena indices.
+// OpenCondModel validates a CMDL model frame and returns an immutable CondModel.
 func OpenCondModel(src []byte) (*CondModel, error) {
-	if len(src) < cmdlHeaderLen+cmdlTrailerLen {
-		return nil, ErrCondCorrupt
+	m := &CondModel{}
+	if err := OpenCondModelInto(m, src); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// OpenCondModelInto validates a CMDL model frame and populates dst, reusing
+// dst.Edges and nested slices for 0 B/op, 0 allocs/op warm opens.
+func OpenCondModelInto(dst *CondModel, src []byte) error {
+	if dst == nil || len(src) < cmdlHeaderLen+cmdlTrailerLen {
+		return ErrCondCorrupt
 	}
 	if src[0] != cmdlMagic0 || src[1] != cmdlMagic1 || src[2] != cmdlMagic2 || src[3] != cmdlMagic3 {
-		return nil, ErrCondCorrupt
+		return ErrCondCorrupt
 	}
 	if src[4] != cmdlVersion || src[5] != 0 || src[6] != cmdlMaxInDegree || src[7] != cmdlMaxDepth {
-		return nil, ErrCondCorrupt
+		return ErrCondCorrupt
 	}
 	wantCRC := binary.LittleEndian.Uint32(src[len(src)-cmdlTrailerLen:])
 	if crc32.Checksum(src[:len(src)-cmdlTrailerLen], condCRCTable) != wantCRC {
-		return nil, ErrCondCorrupt
+		return ErrCondCorrupt
 	}
 	epoch := binary.LittleEndian.Uint64(src[8:])
 	nCols := binary.LittleEndian.Uint32(src[16:])
 	reserved := binary.LittleEndian.Uint32(src[20:])
 	if nCols == 0 || nCols > cmdlMaxCols || reserved != 0 {
-		return nil, ErrCondCorrupt
+		return ErrCondCorrupt
 	}
 	body := src[cmdlHeaderLen : len(src)-cmdlTrailerLen]
 	pos := 0
-	edges := make([]CondEdge, nCols)
+	edges := dst.Edges
+	if cap(edges) < int(nCols) {
+		edges = make([]CondEdge, nCols)
+	} else {
+		edges = edges[:nCols]
+	}
 	for i := range int(nCols) {
 		if pos+40 > len(body) {
-			return nil, ErrCondCorrupt
+			return ErrCondCorrupt
 		}
 		child := binary.LittleEndian.Uint32(body[pos:])
 		pCount := body[pos+4]
 		bw := body[pos+5]
 		if body[pos+6] != 0 || body[pos+7] != 0 || child != uint32(i) || pCount > cmdlMaxInDegree || bw > 32 {
-			return nil, ErrCondCorrupt
+			return ErrCondCorrupt
 		}
 		p0 := binary.LittleEndian.Uint32(body[pos+8:])
 		p1 := binary.LittleEndian.Uint32(body[pos+12:])
@@ -596,28 +626,38 @@ func OpenCondModel(src []byte) (*CondModel, error) {
 		nArena := binary.LittleEndian.Uint32(body[pos+36:])
 		pos += 40
 		if nArena > cmdlMaxArena || uint64(pos)+(uint64(nOff)+uint64(nArena))*4 > uint64(len(body)) {
-			return nil, ErrCondCorrupt
+			return ErrCondCorrupt
 		}
-		rankOff := make([]uint32, nOff)
+		rankOff := edges[i].RankOff
+		if cap(rankOff) < int(nOff) {
+			rankOff = make([]uint32, nOff)
+		} else {
+			rankOff = rankOff[:nOff]
+		}
 		for j := range int(nOff) {
 			off := binary.LittleEndian.Uint32(body[pos:])
 			pos += 4
 			if uint64(off)+uint64(childCard) > uint64(nArena) {
-				return nil, ErrCondCorrupt
+				return ErrCondCorrupt
 			}
 			rankOff[j] = off
 		}
-		arena := make([]uint32, nArena)
+		arena := edges[i].Arena
+		if cap(arena) < int(nArena) {
+			arena = make([]uint32, nArena)
+		} else {
+			arena = arena[:nArena]
+		}
 		for j := range int(nArena) {
 			code := binary.LittleEndian.Uint32(body[pos:])
 			pos += 4
 			if code >= childCard {
-				return nil, ErrCondCorrupt
+				return ErrCondCorrupt
 			}
 			arena[j] = code
 		}
 		if pCount >= 1 && nOff != p0Card*max(p1Card, 1) {
-			return nil, ErrCondCorrupt
+			return ErrCondCorrupt
 		}
 		edges[i] = CondEdge{
 			Child:       child,
@@ -635,12 +675,14 @@ func OpenCondModel(src []byte) (*CondModel, error) {
 		}
 	}
 	if pos != len(body) {
-		return nil, ErrCondCorrupt
+		return ErrCondCorrupt
 	}
 	if err := validateDAG(edges, cmdlMaxDepth); err != nil {
-		return nil, err
+		return err
 	}
-	m := &CondModel{Epoch: epoch, Cols: nCols, Edges: edges}
-	recomputeDepths(m)
-	return m, nil
+	dst.Epoch = epoch
+	dst.Cols = nCols
+	dst.Edges = edges
+	recomputeDepths(dst)
+	return nil
 }

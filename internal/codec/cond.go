@@ -445,18 +445,28 @@ func (c *CondColumn) MarshalInto(dst []byte) ([]byte, error) {
 // OpenCondColumn validates a CNCD frame (magic, version, CRC32C, exact lengths,
 // sorted patch rows, bounds) and binds it to edge.
 func OpenCondColumn(src []byte, edge *CondEdge) (*CondColumn, error) {
-	if edge == nil || len(src) < cncdHeaderLen+cncdTrailerLen {
-		return nil, ErrCondCorrupt
+	cc := &CondColumn{}
+	if err := OpenCondColumnInto(cc, src, edge); err != nil {
+		return nil, err
+	}
+	return cc, nil
+}
+
+// OpenCondColumnInto validates a CNCD frame and populates dst, reusing
+// dst.Patches for 0 B/op, 0 allocs/op warm opens.
+func OpenCondColumnInto(dst *CondColumn, src []byte, edge *CondEdge) error {
+	if dst == nil || edge == nil || len(src) < cncdHeaderLen+cncdTrailerLen {
+		return ErrCondCorrupt
 	}
 	if src[0] != cncdMagic0 || src[1] != cncdMagic1 || src[2] != cncdMagic2 || src[3] != cncdMagic3 {
-		return nil, ErrCondCorrupt
+		return ErrCondCorrupt
 	}
 	if src[4] != cncdVersion || src[7] != 0 {
-		return nil, ErrCondCorrupt
+		return ErrCondCorrupt
 	}
 	wantCRC := binary.LittleEndian.Uint32(src[len(src)-cncdTrailerLen:])
 	if crc32.Checksum(src[:len(src)-cncdTrailerLen], condCRCTable) != wantCRC {
-		return nil, ErrCondCorrupt
+		return ErrCondCorrupt
 	}
 	bw := src[5]
 	pCount := src[6]
@@ -466,20 +476,20 @@ func OpenCondColumn(src []byte, edge *CondEdge) (*CondColumn, error) {
 	bmLen := binary.LittleEndian.Uint32(src[20:])
 	patchCount := binary.LittleEndian.Uint32(src[24:])
 	if bw != edge.BitWidth || pCount != edge.ParentCount || cardY != edge.ChildCard {
-		return nil, ErrCondCorrupt
+		return ErrCondCorrupt
 	}
 	if int(packedLen) != condPackedBytes(int(rows), bw) {
-		return nil, ErrCondCorrupt
+		return ErrCondCorrupt
 	}
 	if patchCount == 0 && bmLen != 0 {
-		return nil, ErrCondCorrupt
+		return ErrCondCorrupt
 	}
 	if patchCount > 0 && int(bmLen) != (int(rows)+7)>>3 {
-		return nil, ErrCondCorrupt
+		return ErrCondCorrupt
 	}
 	bodyLen := uint64(packedLen) + uint64(bmLen) + uint64(patchCount)*8
 	if uint64(cncdHeaderLen)+bodyLen+uint64(cncdTrailerLen) != uint64(len(src)) {
-		return nil, ErrCondCorrupt
+		return ErrCondCorrupt
 	}
 	off := cncdHeaderLen
 	packed := src[off : off+int(packedLen)]
@@ -489,22 +499,26 @@ func OpenCondColumn(src []byte, edge *CondEdge) (*CondColumn, error) {
 		bm = src[off : off+int(bmLen)]
 		off += int(bmLen)
 	}
-	var patches []CondPatch
+	patches := dst.Patches[:0]
 	if patchCount > 0 {
-		patches = make([]CondPatch, patchCount)
+		if cap(patches) < int(patchCount) {
+			patches = make([]CondPatch, patchCount)
+		} else {
+			patches = patches[:patchCount]
+		}
 		var prevRow uint32
 		for i := range int(patchCount) {
 			r := binary.LittleEndian.Uint32(src[off:])
 			code := binary.LittleEndian.Uint32(src[off+4:])
 			off += 8
 			if r >= rows || code >= cardY || (i > 0 && r <= prevRow) {
-				return nil, ErrCondCorrupt
+				return ErrCondCorrupt
 			}
 			prevRow = r
 			patches[i] = CondPatch{Row: r, Code: code}
 		}
 	}
-	return &CondColumn{
+	*dst = CondColumn{
 		Rows:        rows,
 		CardY:       cardY,
 		BitWidth:    bw,
@@ -517,7 +531,8 @@ func OpenCondColumn(src []byte, edge *CondEdge) (*CondColumn, error) {
 		PackedRanks: packed,
 		HasPatchBM:  bm,
 		Patches:     patches,
-	}, nil
+	}
+	return nil
 }
 
 func packCodesInto(dst []byte, vals []uint32, bw uint8) {
