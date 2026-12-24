@@ -321,8 +321,20 @@ func TestVRS1SecondaryPredicatesAndOrderByParity(t *testing.T) {
 			if topID != int64(rows+1) || topVal != 9_999_999 {
 				t.Fatalf("top row after INSERT = (%d, %d), want (%d, 9999999)", topID, topVal, rows+1)
 			}
-			if db.TableVRS1Index("items") == nil {
-				t.Fatalf("expected auto-rebuilt VRS1 after live read")
+			db.connector.db.mu.RLock()
+			col := db.connector.db.tables["items"].collection
+			db.connector.db.mu.RUnlock()
+			liveIdx, liveDelta, liveOK := col.AttachedVRS1LiveWithDelta()
+			liveRows := 0
+			if liveOK && liveIdx != nil {
+				if liveDelta != nil {
+					liveRows = liveDelta.EffectiveRowCount
+				} else {
+					liveRows = liveIdx.RowCount
+				}
+			}
+			if !liveOK || liveRows != rows+1 {
+				t.Fatalf("expected live VRS1 after read with %d rows, got ok=%v idx=%v delta=%v rows=%d", rows+1, liveOK, liveIdx, liveDelta, liveRows)
 			}
 		})
 	}

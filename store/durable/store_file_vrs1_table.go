@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/crc32c"
@@ -46,14 +47,16 @@ var (
 // LookupInt64Key performs O(log N) binary search over pkVals with zero extra
 // key bytes on disk and zero warm allocations.
 type TableVRS1Index struct {
-	Identity   SnapshotIdentity
-	RowCount   int
-	SchemaHash uint64
-	PKCol      int // -1 when no strictly-ascending int64 PK is available
-	schema     *TypedTupleSchema
-	rawStripe  []byte
-	stripe     storeio.CompactVRT1Stripe
-	pkVals     []int64 // in-memory projected PK column for O(log N) binary search (0 B on disk)
+	Identity    SnapshotIdentity
+	RowCount    int
+	SchemaHash  uint64
+	PKCol       int // -1 when no strictly-ascending int64 PK is available
+	schema      *TypedTupleSchema
+	rawStripe   []byte
+	stripe      storeio.CompactVRT1Stripe
+	pkVals      []int64 // in-memory projected PK column for O(log N) binary search (0 B on disk)
+	baseKeyKind vrs1BaseKeyKind
+	delta       atomic.Pointer[VRS1DeltaOverlay]
 }
 
 func computeTypedSchemaHash(schema *TypedTupleSchema) uint64 {
@@ -95,6 +98,24 @@ func (idx *TableVRS1Index) MatchesTableState(c *Table) bool {
 		return false
 	}
 	return c.observeLogicalView(true).generation == idx.Identity.Generation
+}
+
+// MatchesBaseState reports whether idx matches c's currently published physical
+// root state, ignoring pending records in c.primaryUnifiedOverlay. Callers that
+// also apply a matching VRS1DeltaOverlay use this to keep VRS1 live across
+// buffered OLTP writes without rebuilding the full base stripe.
+func (idx *TableVRS1Index) MatchesBaseState(c *Table) bool {
+	if idx == nil || c == nil {
+		return false
+	}
+	st := c.visibleState.Load()
+	if st == nil {
+		return false
+	}
+	return idx.Identity.StoreID == c.storeID &&
+		idx.Identity.Generation == st.root.Generation &&
+		idx.Identity.PrimaryRoot == st.root.PrimaryRoot &&
+		idx.Identity.FileEnd == st.fileEnd
 }
 
 // AttachVRS1 installs idx atomically on c. Readers validate SnapshotIdentity
@@ -573,6 +594,12 @@ func BuildTableVRS1FromSnapshot(
 	textSpans := sc.textSpans[:0]
 
 	rowCount := 0
+	var keyTracker vrs1KeyTracker
+	trackKeys := pkCol >= 0 && pkCol < ncols &&
+		(schema.cols[pkCol].kind == TypedColInt64 || schema.cols[pkCol].kind == TypedColTimestamp)
+	if trackKeys {
+		keyTracker.reset()
+	}
 	if s.collection.isColumnar() {
 		batch := columnbatch.GetBatch()
 		defer columnbatch.PutBatch(batch)
@@ -659,7 +686,7 @@ func BuildTableVRS1FromSnapshot(
 	} else {
 		var entries [32]vibejson.IndexEntry
 		unescBuf := sc.unescBuf[:0]
-		err := s.RangeRaw(func(_, doc []byte) error {
+		err := s.RangeRaw(func(rawKey, doc []byte) error {
 			idx, err := vibejson.BuildIndex(doc, entries[:])
 			var root vibejson.Node
 			if errors.Is(err, document.ErrIndexFull) {
@@ -676,6 +703,9 @@ func BuildTableVRS1FromSnapshot(
 			for i, c := range schema.cols {
 				node, ok := root.Get(schema.names[i])
 				if !ok || node.Kind() == document.Null {
+					if i == pkCol {
+						trackKeys = false
+					}
 					sc.setNull(i, rowCount)
 					switch c.kind {
 					case TypedColInt64, TypedColTimestamp:
@@ -699,6 +729,9 @@ func BuildTableVRS1FromSnapshot(
 						return ErrTableVRS1Schema
 					}
 					ints[i] = append(ints[i], v)
+					if trackKeys && i == pkCol {
+						keyTracker.observe(rawKey, v)
+					}
 				case TypedColFloat64:
 					if node.Kind() != document.Number {
 						return ErrTableVRS1Schema
@@ -792,7 +825,14 @@ func BuildTableVRS1FromSnapshot(
 	if err != nil {
 		return nil, err
 	}
-	return finalizeTableVRS1Index(snapshotIdentityOf(s), schema, pkCol, rawStripe)
+	built, err := finalizeTableVRS1Index(snapshotIdentityOf(s), schema, pkCol, rawStripe)
+	if err != nil {
+		return nil, err
+	}
+	if trackKeys && built.PKCol >= 0 {
+		built.baseKeyKind = keyTracker.result()
+	}
+	return built, nil
 }
 
 // AppendTableVRS1Into serializes idx as a CRC32C-framed, fail-closed TVR1 block.
@@ -883,7 +923,16 @@ func DecodeTableVRS1Into(src []byte, schema *TypedTupleSchema, pkCol int, out *T
 	if uint64(decoded.RowCount) != hdrRows {
 		return fmt.Errorf("%w: row count mismatch (%d != %d)", ErrTableVRS1Corrupt, decoded.RowCount, hdrRows)
 	}
-	*out = *decoded
+	out.Identity = decoded.Identity
+	out.RowCount = decoded.RowCount
+	out.SchemaHash = decoded.SchemaHash
+	out.PKCol = decoded.PKCol
+	out.schema = decoded.schema
+	out.rawStripe = decoded.rawStripe
+	out.stripe = decoded.stripe
+	out.pkVals = decoded.pkVals
+	out.baseKeyKind = decoded.baseKeyKind
+	out.delta.Store(nil)
 	return nil
 }
 

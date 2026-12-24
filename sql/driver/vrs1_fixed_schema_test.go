@@ -189,9 +189,21 @@ func TestVRS1LiveSQLParityAndInvalidation(t *testing.T) {
 			if err := sqlDB.QueryRow("SELECT COUNT(*) FROM events").Scan(&afterCount); err != nil || afterCount != rows+1 {
 				t.Fatalf("after INSERT count=%d want=%d err=%v", afterCount, rows+1, err)
 			}
-			// Auto-build re-attaches on eligible live read!
-			if live := db.TableVRS1Index("events"); live == nil || live.RowCount != rows+1 {
-				t.Fatalf("expected auto-rebuilt VRS1 with %d rows, got=%v", rows+1, live)
+			// Live VRS1 stays active via delta overlay (vcs1) or auto-rebuilt base (columnar).
+			db.connector.db.mu.RLock()
+			col := db.connector.db.tables["events"].collection
+			db.connector.db.mu.RUnlock()
+			liveIdx, liveDelta, liveOK := col.AttachedVRS1LiveWithDelta()
+			liveRows := 0
+			if liveOK && liveIdx != nil {
+				if liveDelta != nil {
+					liveRows = liveDelta.EffectiveRowCount
+				} else {
+					liveRows = liveIdx.RowCount
+				}
+			}
+			if !liveOK || liveRows != rows+1 {
+				t.Fatalf("expected live VRS1 with %d rows, got ok=%v idx=%v delta=%v rows=%d", rows+1, liveOK, liveIdx, liveDelta, liveRows)
 			}
 		})
 	}
