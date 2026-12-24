@@ -3,6 +3,7 @@ package query
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"unsafe"
 
@@ -97,6 +98,36 @@ type ExactPrimaryKeyProber interface {
 	ExactPrimaryKeyMatch() bool
 }
 
+// MaxProjectedJoinFields caps direct stripe-projected column decoding per
+// inner INLJ probe stage.
+const MaxProjectedJoinFields = 16
+
+// JoinProjectedValue holds one scalar value decoded directly from a compact
+// primary leaf without rendering the full JSON document. Text borrows from the
+// prober's reusable scratch buffer until the next probe call.
+type JoinProjectedValue struct {
+	Kind    ValueType
+	Missing bool
+	Bool    bool
+	Int64   int64
+	Text    []byte
+}
+
+// BatchJoinKeyProber may be implemented by JoinKeyProber implementations that
+// keep the current leaf PageLease and CompactPrimaryStripeView pinned across
+// consecutive primary-key probes landing on the same leaf and can decode only
+// requested top-level fields directly from the stripe.
+type BatchJoinKeyProber interface {
+	BeginPrimaryBatch()
+	EndPrimaryBatch()
+	ProbePrimaryBatchInto(keys []JoinKeyValue, dst *JoinProbeResult) (bool, error)
+	ProbePrimaryProjectedBatch(
+		keys []JoinKeyValue,
+		projKeys []string,
+		dst []JoinProjectedValue,
+	) (found, projected bool, err error)
+}
+
 // IndexedJoinSource resolves per-table JoinKeyProbers bound to the current
 // statement or transaction's pinned multi-table snapshot cut.
 type IndexedJoinSource interface {
@@ -158,6 +189,7 @@ type inljStagePlan struct {
 	match        inljIndexMatch
 	leftOnEqs    []inljLocalEq  // precomputed inner-only equalities from LEFT JOIN ON
 	extraWhere   []*sqlast.Expr // safe post-probe WHERE conjuncts evaluable at this stage
+	projKeys     []string       // sorted top-level fields needed downstream (empty = full doc)
 }
 
 type relationJoinINLJState struct {
@@ -186,6 +218,8 @@ type relationJoinINLJState struct {
 	stageFiltered   []bool
 	snapAdapter     snapshotJoinIndexAdapter
 	extraPrepared   bool
+	projVals        [MaxProjectedJoinFields]JoinProjectedValue
+	projDocBuf      []byte
 }
 
 func (st *relationJoinINLJState) resetTransient() {
@@ -209,6 +243,7 @@ func (st *relationJoinINLJState) resetTransient() {
 	st.evalView.rows = 0
 	st.rightScratch.reset()
 	st.indexesBuf = st.indexesBuf[:0]
+	st.projDocBuf = resetOrDropSlice(st.projDocBuf, 1)
 	st.snapAdapter.unbind()
 }
 
@@ -229,6 +264,7 @@ func (st *relationJoinINLJState) release() {
 	st.evalViewCols = nil
 	st.rightScratch.release()
 	st.indexesBuf = nil
+	st.projDocBuf = nil
 	st.whereConjuncts = nil
 	st.snapAdapter.release()
 }
@@ -743,6 +779,11 @@ func (j *statementRelationJoin) configureINLJ(
 			st.stagePlans[i].planned = true
 			st.stagePlans[i].match = match
 			stage.algorithm = joinAlgoIndexNestedLoop
+			if match.index.Primary && match.fullMatch && j.provenDomains {
+				if pks, ok := collectOperandProjectedKeys(owner, j, i, opIdx); ok && len(pks) <= MaxProjectedJoinFields {
+					st.stagePlans[i].projKeys = pks
+				}
+			}
 		}
 		if match.index.Primary || match.index.Unique {
 			// 1:0..1 lookup preserves or reduces cardinality.
@@ -1360,6 +1401,176 @@ func (j *statementRelationJoin) attachStageExtraWhere(owner *Statement) {
 		}
 	}
 	st.extraPrepared = true
+}
+
+// collectOperandProjectedKeys gathers the sorted, deduplicated top-level field
+// names of operand opIdx referenced anywhere outside stageIdx's exact primary
+// key equality match (SELECT, WHERE, HAVING, GROUP BY, ORDER BY, and all other
+// join stages). It returns ok=false when a whole-row reference, nested path,
+// USING merge, window, or subquery requires full JSON materialization.
+func collectOperandProjectedKeys(
+	owner *Statement,
+	j *statementRelationJoin,
+	stageIdx int,
+	opIdx int,
+) ([]string, bool) {
+	if owner == nil || owner.tree == nil || j == nil {
+		return nil, false
+	}
+	tree := owner.tree
+	if tree.Set != nil || owner.window() != nil || owner.distinctOn != nil || owner.extAgg != nil {
+		return nil, false
+	}
+	var keys []string
+	addKey := func(p *sqlast.PathExpr) bool {
+		if p == nil {
+			return true
+		}
+		if p.MergedUsing != 0 {
+			return false
+		}
+		if p.Source != opIdx {
+			return true
+		}
+		if len(p.Segments) != 1 || p.Segments[0].IsIndex || p.Segments[0].Key == "" {
+			return false
+		}
+		name := p.Segments[0].Key
+		for _, k := range keys {
+			if k == name {
+				return true
+			}
+		}
+		keys = append(keys, name)
+		return len(keys) <= MaxProjectedJoinFields
+	}
+	var walkScalar func(sc *sqlast.ScalarExpr) bool
+	var walkExpr func(e *sqlast.Expr) bool
+	walkScalar = func(sc *sqlast.ScalarExpr) bool {
+		if sc == nil {
+			return true
+		}
+		if sc.Subquery() != nil {
+			return false
+		}
+		if !addKey(sc.Path) || !walkScalar(sc.Left) || !walkScalar(sc.Right) || !walkScalar(sc.Else) {
+			return false
+		}
+		for i := range sc.Whens {
+			if !walkScalar(sc.Whens[i].Match) || !walkScalar(sc.Whens[i].Result) || !walkExpr(sc.Whens[i].Predicate) {
+				return false
+			}
+		}
+		return true
+	}
+	walkExpr = func(e *sqlast.Expr) bool {
+		if e == nil {
+			return true
+		}
+		if e.Subquery != nil {
+			return false
+		}
+		if !addKey(e.Path) || !addKey(e.RightPath) || !walkScalar(e.ScalarLeft) || !walkScalar(e.ScalarRight) {
+			return false
+		}
+		for _, k := range e.Kids {
+			if !walkExpr(k) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := range tree.Columns {
+		col := &tree.Columns[i]
+		if col.Window != nil || col.AggFilter != nil || len(col.AggOrder) > 0 {
+			return nil, false
+		}
+		if !addKey(col.Path) || !walkScalar(col.Scalar) {
+			return nil, false
+		}
+	}
+	if !walkExpr(tree.Where) || !walkExpr(tree.Having) {
+		return nil, false
+	}
+	for _, g := range tree.GroupBy {
+		if !addKey(g) {
+			return nil, false
+		}
+	}
+	for i := range tree.OrderBy {
+		if !addKey(tree.OrderBy[i].Path) || !walkScalar(tree.OrderBy[i].Scalar) {
+			return nil, false
+		}
+	}
+	reordered := j.execPlan != nil && len(j.execPlan.stages) > 0
+	for s := range j.stages {
+		st := &j.stages[s]
+		if reordered && s < len(j.execPlan.stages) {
+			st = &j.execPlan.stages[s]
+		}
+		if len(st.using) > 0 {
+			return nil, false
+		}
+		if s == stageIdx {
+			// Skip only stageIdx's exact PK equality keys; residual ON expressions still need their fields.
+			if st.ref.On != nil && st.ref.On.Residual && !walkExpr(st.ref.On.Expr) {
+				return nil, false
+			}
+			continue
+		}
+		if st.ref.On != nil {
+			for k := range st.ref.On.Keys {
+				if !addKey(st.ref.On.Keys[k].Left) || !addKey(st.ref.On.Keys[k].Right) {
+					return nil, false
+				}
+			}
+			if !walkExpr(st.ref.On.Expr) {
+				return nil, false
+			}
+		}
+	}
+	slices.Sort(keys)
+	return keys, true
+}
+
+// appendProjectedJSON encodes decoded top-level scalar fields into a compact
+// canonical JSON object in dst without heap allocations. Missing fields are
+// omitted so IS MISSING, IS NULL, and COALESCE semantics stay exact.
+func appendProjectedJSON(dst []byte, keys []string, vals []JoinProjectedValue) []byte {
+	dst = append(dst, '{')
+	wrote := false
+	for i, key := range keys {
+		v := vals[i]
+		if v.Missing {
+			continue
+		}
+		if wrote {
+			dst = append(dst, ',')
+		}
+		wrote = true
+		dst = append(dst, '"')
+		dst = append(dst, key...)
+		dst = append(dst, '"', ':')
+		switch v.Kind {
+		case TypeNull:
+			dst = append(dst, "null"...)
+		case TypeBool:
+			if v.Bool {
+				dst = append(dst, "true"...)
+			} else {
+				dst = append(dst, "false"...)
+			}
+		case TypeNumber:
+			dst = strconv.AppendInt(dst, v.Int64, 10)
+		case TypeString:
+			dst = append(dst, '"')
+			dst = append(dst, v.Text...)
+			dst = append(dst, '"')
+		default:
+			dst = append(dst, "null"...)
+		}
+	}
+	return append(dst, '}')
 }
 
 func selectUsesSourceOutsideOn(tree *sqlast.SelectStmt, src int) bool {
@@ -2349,6 +2560,61 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 
 	// Prepare reusable 1-row scratch spool on st to evaluate localExprs with 0 allocs.
 	stage0 := &j.stages[0]
+	type fastLocalKind uint8
+	const (
+		fastLocalIsNull fastLocalKind = iota + 1
+		fastLocalEqInt
+		fastLocalEqStr
+		fastLocalEqBool
+	)
+	type fastLocalPred struct {
+		kind fastLocalKind
+		key  string
+		ival int64
+		sval string
+		bval bool
+	}
+	var fastBuf [8]fastLocalPred
+	var fastPreds []fastLocalPred
+	allFast := len(localExprs) > 0 && len(localExprs) <= len(fastBuf)
+	if allFast {
+		fastPreds = fastBuf[:len(localExprs)]
+		for idx, expr := range localExprs {
+			if expr == nil || expr.Negated || expr.Path == nil || expr.Path.MergedUsing != 0 ||
+				len(expr.Path.Segments) != 1 || expr.Path.Segments[0].IsIndex ||
+				expr.RightPath != nil || expr.Subquery != nil ||
+				expr.ScalarLeft != nil || expr.ScalarRight != nil || expr.Agg != sqlast.AggNone {
+				allFast = false
+				break
+			}
+			key := expr.Path.Segments[0].Key
+			switch {
+			case expr.Kind == sqlast.ExprIsNull:
+				fastPreds[idx] = fastLocalPred{kind: fastLocalIsNull, key: key}
+			case expr.Kind == sqlast.ExprCompare && expr.Op == sqlast.OpEq:
+				val, known, vErr := j.joinOperand(expr.Value, args)
+				if vErr != nil || !known {
+					allFast = false
+					break
+				}
+				switch {
+				case val.kind == kindNumber && val.isInt:
+					fastPreds[idx] = fastLocalPred{kind: fastLocalEqInt, key: key, ival: val.ival}
+				case val.kind == kindString:
+					fastPreds[idx] = fastLocalPred{kind: fastLocalEqStr, key: key, sval: val.sval}
+				case val.kind == kindBool:
+					fastPreds[idx] = fastLocalPred{kind: fastLocalEqBool, key: key, bval: val.bval}
+				default:
+					allFast = false
+				}
+			default:
+				allFast = false
+			}
+			if !allFast {
+				break
+			}
+		}
+	}
 	if len(localExprs) > 0 {
 		st.evalScratchCol[0] = spoolCell{flags: uint8(kindContainer) | spoolFlagExternal, rawOff: 0, slabID: spoolSlabNone, ival: -1}
 		st.evalScratchCols[0] = spoolColumn{cells: st.evalScratchCol[:]}
@@ -2367,18 +2633,82 @@ func (j *statementRelationJoin) materializeOperandViaIndex(
 		}
 		doc := st.localProbe.Document(i)
 		if len(localExprs) > 0 {
-			st.evalScratchExt[0] = scalar{kind: kindContainer, raw: doc}
 			keep := true
-			for _, expr := range localExprs {
-				tv, err := j.evalJoinExpr(stage0, expr, &st.evalView, &st.evalScratch, 0, 0, args)
-				if err != nil {
-					op.spool.reset()
-					frame.intermediate.release(charge)
-					return err
+			needSlow := !allFast
+			if allFast {
+				for _, fp := range fastPreds {
+					rawVal, found, ok := findFlatObjectKeyLastWins(doc, fp.key)
+					if !ok {
+						needSlow = true
+						break
+					}
+					switch fp.kind {
+					case fastLocalIsNull:
+						if found && (len(rawVal) != 4 || string(rawVal) != "null") {
+							keep = false
+						}
+					case fastLocalEqInt:
+						if !found {
+							keep = false
+						} else if iv, iok := parseFastJSONInt64(rawVal); iok {
+							if iv != fp.ival {
+								keep = false
+							}
+						} else {
+							needSlow = true
+						}
+					case fastLocalEqStr:
+						if !found || len(rawVal) < 2 || rawVal[0] != '"' || rawVal[len(rawVal)-1] != '"' {
+							if !found {
+								keep = false
+							} else {
+								needSlow = true
+							}
+						} else {
+							inner := rawVal[1 : len(rawVal)-1]
+							escaped := false
+							for b := range inner {
+								if inner[b] == '\\' {
+									escaped = true
+									break
+								}
+							}
+							if escaped {
+								needSlow = true
+							} else if string(inner) != fp.sval {
+								keep = false
+							}
+						}
+					case fastLocalEqBool:
+						if !found {
+							keep = false
+						} else if fp.bval {
+							if len(rawVal) != 4 || string(rawVal) != "true" {
+								keep = false
+							}
+						} else if len(rawVal) != 5 || string(rawVal) != "false" {
+							keep = false
+						}
+					}
+					if !keep || needSlow {
+						break
+					}
 				}
-				if tv != triTrue {
-					keep = false
-					break
+			}
+			if needSlow {
+				keep = true
+				st.evalScratchExt[0] = scalar{kind: kindContainer, raw: doc}
+				for _, expr := range localExprs {
+					tv, err := j.evalJoinExpr(stage0, expr, &st.evalView, &st.evalScratch, 0, 0, args)
+					if err != nil {
+						op.spool.reset()
+						frame.intermediate.release(charge)
+						return err
+					}
+					if tv != triTrue {
+						keep = false
+						break
+					}
 				}
 			}
 			if !keep {
@@ -2486,11 +2816,13 @@ func (j *statementRelationJoin) tryRunStageINLJ(
 	}
 
 	var extraWhere []*sqlast.Expr
+	var projKeys []string
 	if stageIdx < len(st.stagePlans) {
 		extraWhere = st.stagePlans[stageIdx].extraWhere
+		projKeys = st.stagePlans[stageIdx].projKeys
 	}
 	charge, pairs, probes, err = j.runStageINLJ(
-		stage, op, prober, match, extraWhere, earlyStopLimit,
+		stage, op, prober, match, extraWhere, projKeys, earlyStopLimit,
 		left, out, parent.Options, args, frame,
 	)
 	return true, charge, pairs, probes, err
@@ -2590,6 +2922,7 @@ func (j *statementRelationJoin) runStageINLJ(
 	prober JoinKeyProber,
 	match inljIndexMatch,
 	extraWhere []*sqlast.Expr,
+	projKeys []string,
 	earlyStopLimit int,
 	left *relationSpool,
 	out *relationSpool,
@@ -2723,6 +3056,16 @@ func (j *statementRelationJoin) runStageINLJ(
 		}
 	}
 
+	var batchProber BatchJoinKeyProber
+	if match.index.Primary && match.fullMatch {
+		if bp, ok := prober.(BatchJoinKeyProber); ok {
+			batchProber = bp
+			batchProber.BeginPrimaryBatch()
+			defer batchProber.EndPrimaryBatch()
+		}
+	}
+	useProjBatch := batchProber != nil && skipExactPKVerify && len(projKeys) > 0 && len(projKeys) <= MaxProjectedJoinFields
+
 	for lrow := 0; lrow < left.rows; lrow++ {
 		if cancel != nil {
 			if err := cancellationCheckpoint(cancel, lrow); err != nil {
@@ -2793,7 +3136,25 @@ func (j *statementRelationJoin) runStageINLJ(
 			st.probe.Reset()
 			probes++
 			if match.index.Primary {
-				_, err = prober.ProbePrimaryInto(st.stageProbeKeys[:match.arity], &st.probe)
+				if useProjBatch && exactScalarKeys {
+					found, projected, pErr := batchProber.ProbePrimaryProjectedBatch(
+						st.stageProbeKeys[:match.arity], projKeys, st.projVals[:len(projKeys)],
+					)
+					if pErr != nil {
+						err = pErr
+					} else if projected {
+						if found {
+							st.projDocBuf = appendProjectedJSON(st.projDocBuf[:0], projKeys, st.projVals[:len(projKeys)])
+							st.probe.AppendDocument(st.projDocBuf)
+						}
+					} else {
+						_, err = batchProber.ProbePrimaryBatchInto(st.stageProbeKeys[:match.arity], &st.probe)
+					}
+				} else if batchProber != nil {
+					_, err = batchProber.ProbePrimaryBatchInto(st.stageProbeKeys[:match.arity], &st.probe)
+				} else {
+					_, err = prober.ProbePrimaryInto(st.stageProbeKeys[:match.arity], &st.probe)
+				}
 			} else {
 				err = prober.ProbeIndexInto(match.index.Name, st.stageProbeKeys[:match.arity], &st.probe)
 			}
