@@ -146,6 +146,36 @@ func residencyLaneImage(t *testing.T, fixture retireFixture) (storeImage, retire
 		defer os.RemoveAll(dir)
 		path := filepath.Join(dir, "store.vibe")
 		creation.write(t, path)
+		if creation.durability == DurabilitySync {
+			// A journaled sync fixture closes after writing one physical root,
+			// leaving the alternate superblock hundreds of generations behind
+			// (fb=256 vs dur=754) and >1000 fenced extents in the free log.
+			// Settle the alternate root once using the writer's default table
+			// so reopening at maxRetired=1024 tests residency, not a stale slot.
+			opts := creation.options()
+			opts.MaxRetiredExtents = testBatchOptions(16).MaxRetiredExtents
+			f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+			if err != nil {
+				entry.err = err
+				return
+			}
+			c, err := Open(f, opts)
+			if err != nil {
+				_ = f.Close()
+				entry.err = err
+				return
+			}
+			if _, err := c.Put([]byte("k00000"), []byte(retireFixtureDoc(0, 0))); err == nil {
+				err = c.Close()
+			} else {
+				_ = c.Close()
+			}
+			_ = f.Close()
+			if err != nil {
+				entry.err = err
+				return
+			}
+		}
 		entry.image = captureStoreImage(t, path)
 	})
 	if entry.err != nil || entry.image.store == nil {
@@ -194,7 +224,7 @@ func evictFreeSegments(t *testing.T, fs *Table) {
 func TestFreeLogNonResidentSegmentHoldsNothingInMemory(t *testing.T) {
 	image, fixture := residencyFixtureImage(t)
 	path := writeStoreImage(t, image)
-	file, fs := openRetireFixture(t, path, fixture.options())
+	file, fs := openWithResidency(t, path, fixture, 1)
 	want := map[string]string{}
 	nonResident := 0
 	for round := 0; round < 4; round++ {
@@ -202,6 +232,9 @@ func TestFreeLogNonResidentSegmentHoldsNothingInMemory(t *testing.T) {
 		for at := 0; at < len(rows); at += 20 {
 			if err := rewriteRetireFixtureRows(fs, want, rows[at:at+20], 60+round); err != nil {
 				t.Fatalf("round %d: %v", round, err)
+			}
+			if err := flushPhysicalForTest(fs); err != nil {
+				t.Fatalf("round %d: physical flush: %v", round, err)
 			}
 			assertFreeOwnershipExclusive(t, fs, "after write")
 			nonResident = max(nonResident, fs.freeNonResident)
