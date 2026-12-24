@@ -3,15 +3,13 @@ package durable
 import (
 	"bytes"
 	"encoding/binary"
-	"fmt"
+	"errors"
 	"slices"
-	"strings"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
-	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -275,6 +273,11 @@ func (c *Table) derivePublishedContribution(
 		}
 		count = stripe.Len()
 	}
+	plan := c.cachedExactIndexPlan()
+	var ts *ExactTermScratch
+	if plan != nil {
+		ts = c.exactTermScratch()
+	}
 	seen := 0
 	var components [store.MaxIndexColumns]storeio.IndexTermComponent
 	var canonical [storeio.IndexTermMaxKeyBytes]byte
@@ -301,6 +304,30 @@ func (c *Table) derivePublishedContribution(
 		quadrant := slot >> 6
 		bit := uint64(1) << uint(slot&63)
 		bucketLive[quadrant] |= bit
+		if plan != nil {
+			mask, extractErr := plan.ExtractFieldsInto(raw, &ts.extractSc)
+			if extractErr == nil {
+				ts.resetForPlan(plan, mask)
+				for indexID := range indexes {
+					key, present, termErr := plan.EncodeIndexTermInto(
+						indexID, &ts.extractSc, ts,
+					)
+					if termErr != nil {
+						return termErr
+					}
+					if !present {
+						continue
+					}
+					contrib := &byIndex[indexID]
+					termID := contrib.intern(key, count, seen)
+					contrib.masks[termID][quadrant] |= bit
+				}
+				return nil
+			}
+			if !errors.Is(extractErr, ErrExactPlanMalformedJSON) {
+				return extractErr
+			}
+		}
 		for indexID, exact := range indexes {
 			key, present, termErr := appendPrimaryExactDocumentTerm(
 				canonical[:0], components[:], exact, raw,
@@ -1061,43 +1088,49 @@ func (c *Table) preparePrimaryExactBufferedMutation(
 	)
 }
 
-// extractTopLevelExactFields extracts the requested top-level unescaped JSON
-// object members in a single zero-copy ObjectIter pass. Returns false if the
-// document is not a valid object or contains escaped keys so the caller falls
-// back to exact pointer evaluation.
-func extractTopLevelExactFields(
-	raw []byte,
-	colNames []string,
-	out []vibejson.RawValue,
-	present []bool,
-) bool {
-	parsed, err := vibejson.ParseOptions(raw, vibejson.Options{ZeroCopy: true})
+// errExactPlanEmitStop signals early exit from PlanMutationInto when the
+// overlay window declines a record (backpressure, not a hard error).
+var errExactPlanEmitStop = errors.New("durable: exact plan emit stopped")
+
+// invalidateExactIndexPlanLocked drops the cached compiled trie/DAG plan so
+// the next write or leaf derivation recompiles it for the new index catalog.
+// Caller holds writeMu and snapshotGate.
+func (c *Table) invalidateExactIndexPlanLocked() {
+	c.exactIndexPlan = nil
+	c.exactIndexPlanHash = 0
+	c.exactIndexPlanReady = false
+}
+
+// cachedExactIndexPlan returns the compiled ExactIndexPlan for the current
+// c.options.indexes epoch, compiling once per index catalog hash and failing
+// closed to nil (fallback path) on >64 unique leaf paths or unsupported specs.
+// Writer-owned; do not call concurrently from reader goroutines.
+func (c *Table) cachedExactIndexPlan() *ExactIndexPlan {
+	indexes := c.options.indexes
+	if len(indexes) == 0 {
+		return nil
+	}
+	hash := c.options.indexCatalogHash
+	if c.exactIndexPlanReady && c.exactIndexPlanHash == hash {
+		return c.exactIndexPlan
+	}
+	plan, err := CompileExactIndexPlan(indexes)
+	c.exactIndexPlanHash = hash
+	c.exactIndexPlanReady = true
 	if err != nil {
-		return false
+		c.exactIndexPlan = nil
+		return nil
 	}
-	iter, ok := parsed.Node().ObjectIter()
-	if !ok {
-		return false
+	c.exactIndexPlan = plan
+	return plan
+}
+
+// exactTermScratch returns the writer-owned reusable trie/DAG scratch arena.
+func (c *Table) exactTermScratch() *ExactTermScratch {
+	if c.exactTrieScratch == nil {
+		c.exactTrieScratch = new(ExactTermScratch)
 	}
-	for {
-		key, val, next := iter.NextRaw()
-		if !next {
-			break
-		}
-		rawKey, clean := key.StringBytes()
-		if !clean {
-			return false
-		}
-		keyStr := byteview.String(rawKey)
-		for i, name := range colNames {
-			if keyStr == name {
-				out[i] = val
-				present[i] = true
-				break
-			}
-		}
-	}
-	return true
+	return c.exactTrieScratch
 }
 
 // preparePrimaryExactDeltaRaw is the representation-independent exact-index
@@ -1149,148 +1182,39 @@ func (c *Table) preparePrimaryExactDeltaRaw(
 		), nil
 	}
 
-	// Fast single-pass extraction for multi-index tables whose indexed paths
-	// are simple top-level unescaped columns (the common SQL CREATE INDEX shape).
-	// Avoids re-scanning oldRaw and src once per index and skips term encoding
-	// altogether when a column's raw JSON bytes did not change.
-	const maxFastExactCols = 32
-	fastMulti := false
-	var colNames [maxFastExactCols]string
-	var colCount int
-	var indexCols [maxFastExactCols][store.MaxIndexColumns]int8
-	if len(indexes) >= 2 && len(indexes) <= maxFastExactCols {
-		fastMulti = true
-		for indexID, exact := range indexes {
-			for ci := 0; ci < int(exact.N); ci++ {
-				spec := exact.Specs[ci]
-				if len(spec) < 2 || spec[0] != '/' || strings.IndexAny(spec[1:], "/~") >= 0 {
-					fastMulti = false
-					break
+	// Single-pass static prefix trie + dirty-column bitmask + shared-prefix
+	// DAG encoding for both top-level and arbitrarily nested RFC 6901 JSONB
+	// paths (up to 64 unique leaf columns). Falls back cleanly if the plan is
+	// unavailable (>64 unique leaf paths / unsupported spec) or if JSON input
+	// is malformed or exceeds MaxExactTrieDepth.
+	handled := false
+	if plan := c.cachedExactIndexPlan(); plan != nil {
+		sc := c.exactTermScratch()
+		emitOK := true
+		_, planErr := plan.PlanMutationInto(
+			oldRaw, src, found, deleting, sc,
+			func(indexID int, term []byte, add bool) error {
+				stepOK, stepErr := emitTerm(indexID, term, add)
+				if stepErr != nil {
+					return stepErr
 				}
-				name := spec[1:]
-				slot := -1
-				for k := 0; k < colCount; k++ {
-					if colNames[k] == name {
-						slot = k
-						break
-					}
+				if !stepOK {
+					emitOK = false
+					return errExactPlanEmitStop
 				}
-				if slot < 0 {
-					if colCount >= maxFastExactCols {
-						fastMulti = false
-						break
-					}
-					slot = colCount
-					colNames[colCount] = name
-					colCount++
-				}
-				indexCols[indexID][ci] = int8(slot)
-			}
-			if !fastMulti {
-				break
-			}
+				return nil
+			},
+		)
+		if planErr == nil {
+			handled = true
+		} else if errors.Is(planErr, errExactPlanEmitStop) && !emitOK {
+			return false, nil
+		} else if !errors.Is(planErr, ErrExactPlanMalformedJSON) {
+			return false, planErr
 		}
 	}
 
-	var oldVals, newVals [maxFastExactCols]vibejson.RawValue
-	var oldHas, newHas [maxFastExactCols]bool
-	if fastMulti {
-		if found && !extractTopLevelExactFields(oldRaw, colNames[:colCount], oldVals[:colCount], oldHas[:colCount]) {
-			fastMulti = false
-		}
-		if fastMulti && !deleting && !extractTopLevelExactFields(src, colNames[:colCount], newVals[:colCount], newHas[:colCount]) {
-			fastMulti = false
-		}
-	}
-
-	if fastMulti {
-		for indexID, exact := range indexes {
-			n := int(exact.N)
-			if found && !deleting {
-				same := true
-				for ci := 0; ci < n; ci++ {
-					cSlot := indexCols[indexID][ci]
-					if oldHas[cSlot] != newHas[cSlot] ||
-						(oldHas[cSlot] && !bytes.Equal(oldVals[cSlot].Bytes(), newVals[cSlot].Bytes())) {
-						same = false
-						break
-					}
-				}
-				if same {
-					continue
-				}
-			}
-			var oldTerm, newTerm []byte
-			oldPresent, newPresent := false, false
-			if found {
-				oldLen := 0
-				for ci := 0; ci < n; ci++ {
-					cSlot := indexCols[indexID][ci]
-					if !oldHas[cSlot] {
-						break
-					}
-					comp, compOK := primaryExactComponent(oldVals[cSlot])
-					if !compOK {
-						break
-					}
-					oldComponents[ci] = comp
-					oldLen = ci + 1
-				}
-				if oldLen > 0 {
-					var keyOK bool
-					oldTerm, keyOK = storeio.AppendIndexTermKey(oldCanonical[:0], oldComponents[:oldLen])
-					if !keyOK {
-						return false, fmt.Errorf(
-							"%w: exact term exceeds ordered-primary bound",
-							ErrPrimaryCutoverUnsupported,
-						)
-					}
-					oldPresent = true
-				}
-			}
-			if !deleting {
-				newLen := 0
-				for ci := 0; ci < n; ci++ {
-					cSlot := indexCols[indexID][ci]
-					if !newHas[cSlot] {
-						break
-					}
-					comp, compOK := primaryExactComponent(newVals[cSlot])
-					if !compOK {
-						break
-					}
-					newComponents[ci] = comp
-					newLen = ci + 1
-				}
-				if newLen > 0 {
-					var keyOK bool
-					newTerm, keyOK = storeio.AppendIndexTermKey(newCanonical[:0], newComponents[:newLen])
-					if !keyOK {
-						return false, fmt.Errorf(
-							"%w: exact term exceeds ordered-primary bound",
-							ErrPrimaryCutoverUnsupported,
-						)
-					}
-					newPresent = true
-				}
-			}
-			if oldPresent && newPresent && bytes.Equal(oldTerm, newTerm) {
-				continue
-			}
-			if oldPresent {
-				ok, err = emitTerm(indexID, oldTerm, false)
-				if err != nil || !ok {
-					return ok, err
-				}
-			}
-			if newPresent {
-				ok, err = emitTerm(indexID, newTerm, true)
-				if err != nil || !ok {
-					return ok, err
-				}
-			}
-		}
-	} else {
+	if !handled {
 		for indexID, exact := range indexes {
 			var oldTerm, newTerm []byte
 			oldPresent, newPresent := false, false
