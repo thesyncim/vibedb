@@ -2,10 +2,16 @@
 
 package storeio
 
-import "os"
+import (
+	"os"
+
+	"github.com/thesyncim/vibedb/internal/pageio"
+)
 
 func materializationPhaseBarrier(file *os.File) error {
-	return materializationSync(file)
+	return pageio.DataSync(file)
 }
 
-func materializationSync(file *os.File) error { return dataSync(file) }
+func materializationSync(file *os.File) error {
+	return pageio.DataSync(file)
+}
