@@ -256,7 +256,6 @@ func (q *localCursorPages) scan() error {
 	partial := d.readCut != nil && !d.readCut.FullOwnership()
 	if !d.truncated {
 		vrt := d.snapshot.TypedTupleSchema()
-		var vrtBuf []byte
 		err := d.snapshot.RangeRaw(func(k, v []byte) error {
 			if partial && !d.Keep(k) {
 				return q.ctx.Err()
@@ -268,11 +267,11 @@ func (q *localCursorPages) scan() error {
 				v = change.document()
 			} else if vrt != nil && durable.IsTypedTuple(v) {
 				var derr error
-				vrtBuf, derr = durable.AppendVRT1AsCanonicalJSON(vrtBuf[:0], vrt, v)
+				q.doc, derr = durable.AppendVRT1AsCanonicalJSON(q.doc[:0], vrt, v)
 				if derr != nil {
 					return derr
 				}
-				v = vrtBuf
+				v = q.doc
 			}
 			return q.add(v)
 		})
