@@ -6,6 +6,7 @@ import (
 	"math/bits"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/colview"
 	"github.com/thesyncim/vibedb/internal/exprjit"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -21,11 +22,23 @@ const (
 	vrs1JITHashMinCap = 512
 	// vrs1JITHashMaxCap bounds flat hash scratch memory per pooled cursor.
 	vrs1JITHashMaxCap = 1 << 18
+	// vrs1PipelineCacheMax caps retained CompiledPipeline entries (never deletes
+	// entries in flight, keeping concurrent lookups race-free without ref loops).
+	vrs1PipelineCacheMax = 256
 )
 
 var (
 	vrs1JITCacheOnce sync.Once
 	vrs1JITCache     *exprjit.CodeCache
+
+	vrs1PipelineMu    sync.RWMutex
+	vrs1PipelineCache = make(map[uint64]*exprjit.CompiledPipeline, 32)
+
+	vrs1PipelineScratchPool = sync.Pool{
+		New: func() any {
+			return exprjit.NewPipelineScratch(vrs1JITHashMinCap, 0)
+		},
+	}
 )
 
 func getVRS1JITCache() *exprjit.CodeCache {
@@ -33,6 +46,151 @@ func getVRS1JITCache() *exprjit.CodeCache {
 		vrs1JITCache = exprjit.NewCodeCache(vrs1JITCodeCacheBytes)
 	})
 	return vrs1JITCache
+}
+
+func getVRS1PipelineScratch() *exprjit.PipelineScratch {
+	return vrs1PipelineScratchPool.Get().(*exprjit.PipelineScratch)
+}
+
+func putVRS1PipelineScratch(sc *exprjit.PipelineScratch) {
+	if sc == nil {
+		return
+	}
+	// Never pin oversized hash scratch buffers back into the shared pool.
+	if len(sc.HashKeys) > vrs1JITHashMaxCap {
+		return
+	}
+	vrs1PipelineScratchPool.Put(sc)
+}
+
+func fnvMixU64Pipeline(h, v uint64) uint64 {
+	const prime = 1099511628211
+	h ^= v
+	h *= prime
+	return h
+}
+
+func vrs1PipelineFingerprint(prog *exprjit.Program, sink exprjit.PipelineSinkKind, wireCols []exprjit.PipelineWireCol) uint64 {
+	h := uint64(14695981039346656037)
+	h = fnvMixU64Pipeline(h, prog.Fingerprint())
+	h = fnvMixU64Pipeline(h, uint64(sink))
+	h = fnvMixU64Pipeline(h, uint64(len(wireCols)))
+	for _, wc := range wireCols {
+		v := uint64(uint32(wc.ColIdx)) | (uint64(wc.Kind) << 32)
+		if wc.Binary {
+			v |= 1 << 40
+		}
+		h = fnvMixU64Pipeline(h, v)
+	}
+	return h
+}
+
+// lookupOrCompileVRS1Pipeline returns a cached immutable CompiledPipeline for
+// spec/fp. When cached==false the caller must call cp.Release() after use.
+func lookupOrCompileVRS1Pipeline(spec exprjit.PipelineSpec, fp uint64) (cp *exprjit.CompiledPipeline, cached bool, err error) {
+	vrs1PipelineMu.RLock()
+	cp = vrs1PipelineCache[fp]
+	vrs1PipelineMu.RUnlock()
+	if cp != nil {
+		return cp, true, nil
+	}
+	cp, err = exprjit.CompilePipeline(getVRS1JITCache(), spec)
+	if err != nil {
+		return nil, false, err
+	}
+	vrs1PipelineMu.Lock()
+	if existing := vrs1PipelineCache[fp]; existing != nil {
+		vrs1PipelineMu.Unlock()
+		cp.Release()
+		return existing, true, nil
+	}
+	if len(vrs1PipelineCache) < vrs1PipelineCacheMax {
+		vrs1PipelineCache[fp] = cp
+		cached = true
+	}
+	vrs1PipelineMu.Unlock()
+	return cp, cached, nil
+}
+
+// lookupVRS1PipelineFast checks the immutable cache with zero spec slice allocs.
+func lookupVRS1PipelineFast(fp uint64) *exprjit.CompiledPipeline {
+	vrs1PipelineMu.RLock()
+	cp := vrs1PipelineCache[fp]
+	vrs1PipelineMu.RUnlock()
+	return cp
+}
+
+// ExecVRS1ColViewPipeline runs a verified exprjit.CompiledPipeline directly over
+// an in-memory colview.TableView (zero copies, 0 B/op warm when sc and dst are
+// pre-sized). Returns ErrInvalidIR/ErrBounds cleanly for unsupported column kinds.
+func ExecVRS1ColViewPipeline(
+	view colview.TableView,
+	spec exprjit.PipelineSpec,
+	sc *exprjit.PipelineScratch,
+	dst []byte,
+) (exprjit.PipelineResult, error) {
+	var out exprjit.PipelineResult
+	n := view.Len()
+	if n < 0 {
+		return out, exprjit.ErrBounds
+	}
+	if sc == nil {
+		sc = getVRS1PipelineScratch()
+		defer putVRS1PipelineScratch(sc)
+	}
+	prog := exprjit.Program{
+		Nodes:      spec.Nodes,
+		NumCols:    spec.NumCols,
+		FilterNode: spec.FilterNode,
+		ValueNode:  spec.ValueNode,
+		GroupCol:   spec.GroupCol,
+		MaxGroups:  spec.MaxGroups,
+	}
+	fp := vrs1PipelineFingerprint(&prog, spec.Sink, spec.WireCols)
+	cp, cached, err := lookupOrCompileVRS1Pipeline(spec, fp)
+	if err != nil {
+		return out, err
+	}
+	if !cached {
+		defer cp.Release()
+	}
+	var pCols exprjit.PipelineCols
+	pCols.RowCount = n
+	for c := range spec.NumCols {
+		switch view.Kind(c) {
+		case colview.ColInt64:
+			sl, ok := view.Int64Slice(c)
+			if !ok {
+				return out, exprjit.ErrBounds
+			}
+			pCols.Cols[c] = sl
+		case colview.ColFloat64:
+			sl, ok := view.Float64Slice(c)
+			if !ok {
+				return out, exprjit.ErrBounds
+			}
+			pCols.F64Cols[c] = sl
+		default:
+			return out, exprjit.ErrInvalidIR
+		}
+		if nm := view.NullBitmap(c); len(nm) > 0 {
+			pCols.ColNulls[c] = nm
+		}
+	}
+	return cp.ExecInto(sc, &pCols, nil, dst)
+}
+
+func vrs1EnsurePipeHash(sc *exprjit.PipelineScratch, capSize int) {
+	if cap(sc.HashKeys) < capSize {
+		sc.HashKeys = make([]int64, capSize)
+		sc.HashSums = make([]int64, capSize)
+		sc.HashCounts = make([]uint64, capSize)
+		return
+	}
+	sc.HashKeys = sc.HashKeys[:capSize]
+	sc.HashSums = sc.HashSums[:capSize]
+	sc.HashCounts = sc.HashCounts[:capSize]
+	clear(sc.HashCounts)
 }
 
 // packVRS1NullsToU64 converts a byte-oriented LSB-first null bitmap into the
@@ -541,13 +699,55 @@ func (r *vrs1Rows) execVRS1UngroupedAggJIT(
 		GroupCol:   -1,
 		Sink:       sink,
 	}
-	cp, err := vc.compileAggJIT(&prog)
-	if err != nil {
-		return false, nil
-	}
 	var res exprjit.EvalResult
-	if err := cp.Eval(&in, &res); err != nil {
-		return false, nil
+	if sink == exprjit.SinkCount || sink == exprjit.SinkSumI64 {
+		pSink := exprjit.PipelineSinkCount
+		if sink == exprjit.SinkSumI64 {
+			pSink = exprjit.PipelineSinkSumI64
+		}
+		fp := vrs1PipelineFingerprint(&prog, pSink, nil)
+		pipeCP := lookupVRS1PipelineFast(fp)
+		cached := true
+		if pipeCP == nil {
+			spec := exprjit.PipelineSpec{
+				NumCols:    slotCount,
+				Nodes:      nodes,
+				FilterNode: filterNode,
+				ValueNode:  valueNode,
+				GroupCol:   -1,
+				Sink:       pSink,
+			}
+			var perr error
+			pipeCP, cached, perr = lookupOrCompileVRS1Pipeline(spec, fp)
+			if perr != nil {
+				return false, nil
+			}
+		}
+		if !cached {
+			defer pipeCP.Release()
+		}
+		sc := getVRS1PipelineScratch()
+		defer putVRS1PipelineScratch(sc)
+		pCols := exprjit.PipelineCols{
+			RowCount: in.RowCount,
+			Cols:     in.Cols,
+			F64Cols:  in.F64Cols,
+			ColNulls: in.ColNulls,
+		}
+		pRes, perr := pipeCP.ExecInto(sc, &pCols, nil, nil)
+		if perr != nil {
+			return false, nil
+		}
+		res.Count = pRes.Count
+		res.Sum = pRes.SumI64
+	} else {
+		cp, err := vc.compileAggJIT(&prog)
+		if err != nil {
+			return false, nil
+		}
+		if err := cp.Eval(&in, &res); err != nil {
+			return false, nil
+		}
 	}
 
 	sumI64 := res.Sum
@@ -730,30 +930,47 @@ func (r *vrs1Rows) execVRS1GroupByAggJIT(
 		Sink:       exprjit.SinkHashGroupSum,
 	}
 
-	cp, err := vc.compileAggJIT(&prog)
-	if err != nil {
-		return false, nil
-	}
-
-	hashCap := vrs1JITHashMinCap
-	var in exprjit.EvalInput
-	in.RowCount = hi - lo
-	in.Cols[0] = gCB.ints[lo:hi]
-	if numCols == 2 {
-		in.Cols[1] = vCB.ints[lo:hi]
-	}
-
-	var res exprjit.EvalResult
-	for {
-		r.ensureJITHash(hashCap)
-		in.HashKeys = r.jitHashKeys
-		in.HashSums = r.jitHashSums
-		in.HashCounts = r.jitHashCounts
-		res = exprjit.EvalResult{}
-		if err := cp.Eval(&in, &res); err != nil {
+	fp := vrs1PipelineFingerprint(&prog, exprjit.PipelineSinkHashGroupSum, nil)
+	pipeCP := lookupVRS1PipelineFast(fp)
+	cached := true
+	if pipeCP == nil {
+		spec := exprjit.PipelineSpec{
+			NumCols:    numCols,
+			Nodes:      nodes,
+			FilterNode: -1,
+			ValueNode:  0,
+			GroupCol:   0,
+			Sink:       exprjit.PipelineSinkHashGroupSum,
+		}
+		var perr error
+		pipeCP, cached, perr = lookupOrCompileVRS1Pipeline(spec, fp)
+		if perr != nil {
 			return false, nil
 		}
-		if !res.HashOverflow {
+	}
+	if !cached {
+		defer pipeCP.Release()
+	}
+
+	sc := getVRS1PipelineScratch()
+	defer putVRS1PipelineScratch(sc)
+
+	hashCap := vrs1JITHashMinCap
+	pCols := exprjit.PipelineCols{
+		RowCount: hi - lo,
+	}
+	pCols.Cols[0] = gCB.ints[lo:hi]
+	if numCols == 2 {
+		pCols.Cols[1] = vCB.ints[lo:hi]
+	}
+
+	for {
+		vrs1EnsurePipeHash(sc, hashCap)
+		pRes, perr := pipeCP.ExecInto(sc, &pCols, nil, nil)
+		if perr != nil {
+			return false, nil
+		}
+		if !pRes.HashOverflow {
 			break
 		}
 		hashCap *= 2
@@ -762,22 +979,26 @@ func (r *vrs1Rows) execVRS1GroupByAggJIT(
 		}
 	}
 
-	// Apply exact O(D) delta compensation to the open-addressed hash table.
+	hashKeys := sc.HashKeys[:hashCap]
+	hashSums := sc.HashSums[:hashCap]
+	hashCounts := sc.HashCounts[:hashCap]
+
+	// Apply exact O(D) delta compensation directly on the pooled hash table.
 	if delta != nil {
 		mask := uint64(hashCap - 1)
 		subEntry := func(key, val int64) bool {
 			slot := exprjit.HashMix64(uint64(key)) & mask
 			for range hashCap {
-				if r.jitHashCounts[slot] == 0 {
+				if hashCounts[slot] == 0 {
 					return false
 				}
-				if r.jitHashKeys[slot] == key {
-					next, ok := vrs1SafeSubI64(r.jitHashSums[slot], val)
+				if hashKeys[slot] == key {
+					next, ok := vrs1SafeSubI64(hashSums[slot], val)
 					if !ok {
 						return false
 					}
-					r.jitHashSums[slot] = next
-					r.jitHashCounts[slot]--
+					hashSums[slot] = next
+					hashCounts[slot]--
 					return true
 				}
 				slot = (slot + 1) & mask
@@ -788,19 +1009,19 @@ func (r *vrs1Rows) execVRS1GroupByAggJIT(
 			for {
 				slot := exprjit.HashMix64(uint64(key)) & mask
 				for range hashCap {
-					if r.jitHashCounts[slot] == 0 {
-						r.jitHashKeys[slot] = key
-						r.jitHashSums[slot] = val
-						r.jitHashCounts[slot] = 1
+					if hashCounts[slot] == 0 {
+						hashKeys[slot] = key
+						hashSums[slot] = val
+						hashCounts[slot] = 1
 						return true
 					}
-					if r.jitHashKeys[slot] == key {
-						next, ok := vrs1SafeAddI64(r.jitHashSums[slot], val)
+					if hashKeys[slot] == key {
+						next, ok := vrs1SafeAddI64(hashSums[slot], val)
 						if !ok {
 							return false
 						}
-						r.jitHashSums[slot] = next
-						r.jitHashCounts[slot]++
+						hashSums[slot] = next
+						hashCounts[slot]++
 						return true
 					}
 					slot = (slot + 1) & mask
@@ -838,13 +1059,13 @@ func (r *vrs1Rows) execVRS1GroupByAggJIT(
 	// Copy active groups (count > 0) into r.groupKeys / r.groupAggs for ordering & output.
 	nAgg := len(plan.aggOutputs)
 	for slot := range hashCap {
-		cnt := r.jitHashCounts[slot]
+		cnt := hashCounts[slot]
 		if cnt == 0 {
 			continue
 		}
-		gi := r.allocGroup(vrs1GroupKey{i64: r.jitHashKeys[slot]})
+		gi := r.allocGroup(vrs1GroupKey{i64: hashKeys[slot]})
 		base := gi * nAgg
-		s := r.jitHashSums[slot]
+		s := hashSums[slot]
 		c := int64(cnt)
 		for ai := range nAgg {
 			agg := plan.aggOutputs[ai].agg
