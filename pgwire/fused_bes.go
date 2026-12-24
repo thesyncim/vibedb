@@ -3,7 +3,7 @@ package pgwire
 import (
 	"encoding/binary"
 	"math"
-	"sync"
+	"strconv"
 	"time"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -12,26 +12,25 @@ import (
 
 // Exact wire bytes for consecutive Execute(portal="", maxRows=0) + Sync.
 const (
-	fusedExecuteSyncLen = 15
+	fusedExecuteSyncLen        = 15
+	fusedTailLo         uint64 = uint64(msgExecute)<<56 | 9<<24
+	fusedTailHi         uint64 = uint64(msgSync)<<32 | 4
 )
 
-var fusedExecuteSyncBytes = [fusedExecuteSyncLen]byte{
-	msgExecute, 0, 0, 0, 9, 0, 0, 0, 0, 0,
-	msgSync, 0, 0, 0, 4,
-}
+var (
+	fusedExecuteSyncBytes = [fusedExecuteSyncLen]byte{
+		msgExecute, 0, 0, 0, 9, 0, 0, 0, 0, 0,
+		msgSync, 0, 0, 0, 4,
+	}
+	fusedBindCompleteBytes = [5]byte{msgBindComplete, 0, 0, 0, 4}
+	fusedSelect1Bytes      = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'S', 'E', 'L', 'E', 'C', 'T', ' ', '1', 0}
+	fusedSelect0Bytes      = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'S', 'E', 'L', 'E', 'C', 'T', ' ', '0', 0}
+)
 
 type fusedBESFlusher struct {
 	s    *session
 	sent bool
 	fn   func([]byte) error
-}
-
-var fusedBESFlusherPool = sync.Pool{
-	New: func() any {
-		f := new(fusedBESFlusher)
-		f.fn = f.flush
-		return f
-	},
 }
 
 func (f *fusedBESFlusher) flush(buf []byte) error {
@@ -41,10 +40,7 @@ func (f *fusedBESFlusher) flush(buf []byte) error {
 	if f.s.takeCancel() {
 		return f.s.queryCanceledError()
 	}
-	if !f.sent {
-		f.s.w.bindComplete()
-		f.sent = true
-	}
+	f.sent = true
 	f.s.w.write(buf)
 	return f.s.w.err
 }
@@ -113,18 +109,49 @@ func fusedTailMatches(tail []byte) bool {
 	if len(tail) < fusedExecuteSyncLen {
 		return false
 	}
-	for i := range fusedExecuteSyncLen {
-		if tail[i] != fusedExecuteSyncBytes[i] {
-			return false
+	return binary.BigEndian.Uint64(tail[:8]) == fusedTailLo &&
+		binary.BigEndian.Uint64(tail[7:15]) == fusedTailHi
+}
+
+func appendFusedCommandCompleteSelect(dst []byte, rows int64) []byte {
+	switch rows {
+	case 1:
+		return append(dst, fusedSelect1Bytes[:]...)
+	case 0:
+		return append(dst, fusedSelect0Bytes[:]...)
+	default:
+		start := len(dst)
+		dst = append(dst, msgCommandComplete, 0, 0, 0, 0, 'S', 'E', 'L', 'E', 'C', 'T', ' ')
+		dst = strconv.AppendInt(dst, rows, 10)
+		dst = append(dst, 0)
+		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(len(dst)-start-1))
+		return dst
+	}
+}
+
+func (w *writer) writeDirect(conn interface{ Write([]byte) (int, error) }, buf []byte) error {
+	if w.err != nil {
+		return w.err
+	}
+	if w.beforeWrite != nil {
+		w.beforeWrite()
+	}
+	w.sent += int64(len(buf))
+	for len(buf) > 0 {
+		n, err := conn.Write(buf)
+		buf = buf[n:]
+		if err != nil {
+			w.err = err
+			return err
 		}
 	}
-	return true
+	return nil
 }
 
 // tryFusedBindExecuteSync fuses consecutive Bind + Execute(portal="",
 // maxRows=0) + Sync already buffered in s.r into a single direct VRS1 wire
-// emission with zero []any allocations, zero portal map/struct churn, and one
-// cancellation window.
+// emission with zero []any allocations, zero portal map/struct churn, zero
+// bufio copy overhead, and one cancellation window.
 //
 // Returns handled=false with zero bytes emitted and reader state unchanged
 // whenever any eligibility guard declines, falling back seamlessly to the
@@ -161,8 +188,10 @@ func (s *session) tryFusedBindExecuteSync() (bool, error) {
 	if nParams != stmt.wireParams || nParams > 2 {
 		return false, nil
 	}
-	if checkFormats("parameter", m.paramFormats, nParams) != nil ||
-		checkFormats("result", m.resultFormats, len(stmt.cols)) != nil {
+	if len(m.paramFormats) != 0 && checkFormats("parameter", m.paramFormats, nParams) != nil {
+		return false, nil
+	}
+	if len(m.resultFormats) != 0 && checkFormats("result", m.resultFormats, len(stmt.cols)) != nil {
 		return false, nil
 	}
 	if stmt.paramOrder != nil {
@@ -207,14 +236,21 @@ func (s *session) tryFusedBindExecuteSync() (bool, error) {
 		execStart = time.Now()
 	}
 
-	f := fusedBESFlusherPool.Get().(*fusedBESFlusher)
+	f := &s.fusedFlusher
+	if f.fn == nil {
+		f.fn = f.flush
+	}
 	f.s = s
 	f.sent = false
 
 	w := s.w
+	// Pre-place BindComplete right before the DataRows so the entire
+	// BindComplete + DataRows + CommandComplete + ReadyForQuery reply stays
+	// contiguous in w.buf for one direct write.
+	dst := append(w.buf[:0], fusedBindCompleteBytes[:]...)
 	written, rows, handled, werr := dw.WriteDirectPGv3Int64(
 		s.operationContext(),
-		w.buf[:0],
+		dst,
 		stmt.directColOIDs,
 		m.resultFormats,
 		params,
@@ -224,7 +260,6 @@ func (s *session) tryFusedBindExecuteSync() (bool, error) {
 	sentAny := f.sent
 	f.s = nil
 	f.sent = false
-	fusedBESFlusherPool.Put(f)
 
 	w.buf = written
 	if !handled {
@@ -255,19 +290,35 @@ func (s *session) tryFusedBindExecuteSync() (bool, error) {
 		s.endCancelable()
 		return true, asPGErrorIn(werr, stmt.sql)
 	}
-	if !sentAny {
-		w.bindComplete()
+	if s.server != nil && s.server.stmtStats != nil {
+		s.server.recordStatementStatForPrepared(stmt, s.database, s.user, time.Since(execStart), rows)
 	}
+
+	// Fast single-packet reply: keep BindComplete + DataRows + CommandComplete
+	// + ReadyForQuery contiguous in w.buf and bypass bufio.Writer copies.
+	pipelineWait := s.r.hasCompleteMessage() && w.bw.Available() >= 256 && !s.failed
+	if !pipelineWait && w.bw.Buffered() == 0 && !s.notifyPending.Load() && s.conn != nil {
+		s.endCancelable()
+		status := s.transactionStatus()
+		out := appendFusedCommandCompleteSelect(w.buf, rows)
+		out = append(out, msgReadyForQuery, 0, 0, 0, 5, status)
+		w.buf = out
+		derr := w.writeDirect(s.conn, out)
+		if cap(w.buf) > retainedBuffer {
+			w.buf = nil
+		} else {
+			w.buf = w.buf[:0]
+		}
+		return true, derr
+	}
+
 	if len(w.buf) != 0 {
 		w.write(w.buf)
 		w.buf = w.buf[:0]
 	}
-	if s.server != nil && s.server.stmtStats != nil {
-		s.server.recordStatementStatForPrepared(stmt, s.database, s.user, time.Since(execStart), rows)
-	}
 	w.commandCompleteSelect(int(rows))
 	s.writeReadyForQuery()
-	if s.r.hasCompleteMessage() && s.w.bw.Available() >= 256 && !s.failed {
+	if pipelineWait {
 		return true, nil
 	}
 	return true, s.flush()

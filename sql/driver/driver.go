@@ -350,6 +350,7 @@ type conn struct {
 	implicitTx       *tx
 	insertTape       []vibejson.IndexEntry
 	flatInsertBuf    []byte
+	simpleInserts    simpleInsertCache
 	argsRawValidated bool
 	joinCatalog      []durable.NamedTable
 	joinSnapshot     durable.DatabaseSnapshot
@@ -1272,23 +1273,35 @@ func (c *conn) tryExecSimpleInsertLiteral(ctx context.Context, src string) (sqld
 	if err := lockContext(ctx, &d.mu); err != nil {
 		return nil, true, err
 	}
-	defer d.mu.Unlock()
-	if d.closed || d.rbac.Load() != nil {
+	locked := true
+	defer func() {
+		if locked {
+			d.mu.Unlock()
+		}
+	}()
+	if d.closed {
 		return nil, false, nil
 	}
 	if err := d.settleCatalogLocked(); err != nil {
 		return nil, true, err
 	}
 	t := d.tables[spec.table]
-	if t == nil || t.collection == nil || t.meta == nil ||
-		!t.meta.tableCaps().Has(TableCapSimpleInsertEligible) ||
-		d.stageHasDerivedIndexesLocked(spec.table) {
+	if t == nil || t.meta == nil {
 		return nil, false, nil
+	}
+	if d.rbac.Load() != nil ||
+		t.collection == nil ||
+		!t.meta.tableCaps().Has(TableCapSimpleInsertEligible) ||
+		d.stageHasDerivedIndexesLocked(spec.table) ||
+		t.meta.Schema == nil ||
+		spec.nCols != len(t.meta.Schema.Fields) {
+		meta := t.meta
+		epoch := d.layoutEpoch.Load()
+		locked = false
+		d.mu.Unlock()
+		return c.execSimpleInsertTemplate(ctx, &spec, meta, epoch)
 	}
 	fields := t.meta.Schema.Fields
-	if spec.nCols != len(fields) {
-		return nil, false, nil
-	}
 	// Map spec column order onto schema field order with zero allocations.
 	var fieldToSpec [simpleInsertMaxCols]int
 	for i := range spec.nCols {
@@ -1453,6 +1466,7 @@ func (c *conn) Close() error {
 		return errors.New("vibedb: close the current rows before closing the connection")
 	}
 	c.closed = true
+	c.simpleInserts.release()
 	if c.tx != nil {
 		_ = c.tx.Rollback()
 	}

@@ -161,7 +161,8 @@ type session struct {
 	// sparePortal caches one closed extended-protocol portal across Sync and
 	// Close('P') so steady-state Bind/Execute/Sync loops avoid reallocating the
 	// portal struct and its argument stores.
-	sparePortal *portal
+	sparePortal  *portal
+	fusedFlusher fusedBESFlusher
 
 	// simpleCache reuses lowered preparations across identical simple-query
 	// texts; see simple_cache.go. It shares the prepared-input byte budget
