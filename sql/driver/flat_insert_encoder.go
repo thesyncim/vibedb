@@ -65,11 +65,7 @@ func (e *FlatInsertEncoder) EncodeInto(dst []byte, row *sqlast.InsertRow, args [
 		if e.src == "" {
 			return dst, errors.New("vibedb: INSERT VALUES expressions need the statement's evaluation environment")
 		}
-		document, err := encodeFlatInsertDocumentWithExprs(e.src, e.insert, row, args, maxBytes, e.env, e.meta)
-		if err != nil {
-			return dst, err
-		}
-		return append(dst, document...), nil
+		return encodeFlatInsertDocumentWithExprsInto(dst, e.ordinals, e.src, e.insert, row, args, maxBytes, e.env, e.meta, nil, nil)
 	}
 	return encodeFlatInsertDocumentInto(dst, e.ordinals, e.keyBytes, e.insert, row, args, maxBytes, false, e.meta)
 }

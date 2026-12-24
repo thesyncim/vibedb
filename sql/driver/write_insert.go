@@ -5,9 +5,11 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -229,6 +231,64 @@ func (d *flatInsertDocument) MarshalVibeJSON(
 	return w.RawByteUnchecked('}')
 }
 
+func directScalarStringArg(expr *sqlast.ScalarExpr, args []any) (string, bool) {
+	if expr == nil || expr.Kind != sqlast.ScalarLiteral {
+		return "", false
+	}
+	switch expr.Value.Kind {
+	case sqlast.OperandString:
+		return expr.Value.Text, true
+	case sqlast.OperandParam:
+		if expr.Value.Ordinal >= len(args) {
+			return "", false
+		}
+		switch v := args[expr.Value.Ordinal].(type) {
+		case string:
+			return v, true
+		case []byte:
+			return byteview.String(v), true
+		}
+	}
+	return "", false
+}
+
+// tryEvalDirectToTSVector evaluates literal/param to_tsvector(...) calls
+// directly in-process without SQL statement preparation or query execution.
+// Returns ok=false for NULL, invalid configs, or any more complex expression.
+func tryEvalDirectToTSVector(expr *sqlast.ScalarExpr, args []any, tsv *pgfts.TSVector, dst []byte) ([]byte, bool) {
+	if expr == nil || expr.Kind != sqlast.ScalarFunc || !strings.EqualFold(expr.Value.Text, "to_tsvector") {
+		return dst, false
+	}
+	cfg := pgfts.ConfigEnglish
+	var text string
+	var ok bool
+	switch len(expr.Whens) {
+	case 1:
+		text, ok = directScalarStringArg(expr.Whens[0].Result, args)
+		if !ok {
+			return dst, false
+		}
+	case 2:
+		cfgStr, cfgOK := directScalarStringArg(expr.Whens[0].Result, args)
+		if !cfgOK {
+			return dst, false
+		}
+		var err error
+		cfg, err = pgfts.ParseConfig(cfgStr)
+		if err != nil {
+			return dst, false
+		}
+		text, ok = directScalarStringArg(expr.Whens[1].Result, args)
+		if !ok {
+			return dst, false
+		}
+	default:
+		return dst, false
+	}
+	pgfts.ToTSVectorBytesInto(tsv, cfg, byteview.Bytes(text))
+	return pgfts.FormatTSVectorAppend(dst, tsv), true
+}
+
 func encodeFlatInsertDocumentWithExprs(
 	src string,
 	insert *sqlast.InsertStmt,
@@ -238,61 +298,113 @@ func encodeFlatInsertDocumentWithExprs(
 	env ExprEnv,
 	meta *tableMeta,
 ) ([]byte, error) {
+	return encodeFlatInsertDocumentWithExprsInto(nil, nil, src, insert, row, args, maxDocumentBytes, env, meta, nil, nil)
+}
+
+func encodeFlatInsertDocumentWithExprsInto(
+	dst []byte,
+	ordinals []uint32,
+	src string,
+	insert *sqlast.InsertStmt,
+	row *sqlast.InsertRow,
+	args []any,
+	maxDocumentBytes int,
+	env ExprEnv,
+	meta *tableMeta,
+	tsvScratch *pgfts.TSVector,
+	tsvBufPtr *[]byte,
+) ([]byte, error) {
 	if len(insert.Columns) != len(row.Values) {
-		return nil, errors.New("vibedb: internal flat INSERT shape is incomplete")
+		return dst, errors.New("vibedb: internal flat INSERT shape is incomplete")
 	}
-	var cols []sqlast.ResultColumn
+	nCols := len(insert.Columns)
 	var exprMapBuf [16]int
 	var exprMap []int
-	if len(insert.Columns) <= len(exprMapBuf) {
-		exprMap = exprMapBuf[:len(insert.Columns)]
+	if nCols <= len(exprMapBuf) {
+		exprMap = exprMapBuf[:nCols]
 	} else {
-		exprMap = make([]int, len(insert.Columns))
+		exprMap = make([]int, nCols)
 	}
-	for i := range insert.Columns {
+	var cols []sqlast.ResultColumn
+	for i := range nCols {
 		exprMap[i] = -1
 		if i < len(row.Exprs) && row.Exprs[i] != nil {
+			if _, direct := matchDirectToTSVector(row.Exprs[i], args); direct {
+				exprMap[i] = -2 // sentinel: direct in-process to_tsvector
+				continue
+			}
 			exprMap[i] = len(cols)
 			cols = append(cols, sqlast.ResultColumn{Scalar: row.Exprs[i], Pos: row.Exprs[i].Pos})
 		}
 	}
-	var evalExec query.Exec
-	env.bind(&evalExec.Options)
 	var evalCursor query.Cursor
 	if len(cols) > 0 {
+		var evalExec query.Exec
+		env.bind(&evalExec.Options)
 		sel := &sqlast.SelectStmt{Columns: cols, Params: len(args)}
 		evalStmt, err := query.PrepareParsedStatement(src, sel)
 		if err != nil {
-			return nil, err
+			return dst, err
 		}
 		defer evalStmt.Release()
 		defer evalExec.Release()
 		cur, err := evalStmt.RunInto(&evalExec, query.Source{}, args)
 		if err != nil {
-			return nil, err
+			return dst, err
 		}
 		if !cur.Next() {
-			return nil, errors.New("vibedb: INSERT VALUES expression evaluation returned no row")
+			return dst, errors.New("vibedb: INSERT VALUES expression evaluation returned no row")
 		}
 		evalCursor = cur
 	}
-	buf := make([]byte, 0, len(insert.Columns)*24+2)
-	buf = append(buf, '{')
+	start := len(dst)
+	if dst == nil {
+		dst = make([]byte, 0, nCols*24+2)
+	}
+	var localTSV pgfts.TSVector
+	if tsvScratch == nil {
+		tsvScratch = &localTSV
+	}
+	var tsvStack [256]byte
+	var tsvBuf []byte
+	if tsvBufPtr != nil {
+		tsvBuf = (*tsvBufPtr)[:0]
+	} else {
+		tsvBuf = tsvStack[:0]
+	}
+	dst = append(dst, '{')
 	wrote := 0
-	for i, col := range insert.Columns {
+	useOrdinals := len(ordinals) == nCols
+	for step := range nCols {
+		i := step
+		if useOrdinals {
+			i = int(ordinals[step])
+		}
 		if row.Values[i].Kind == sqlast.OperandDefault {
 			continue
 		}
 		if wrote > 0 {
-			buf = append(buf, ',')
+			dst = append(dst, ',')
 		}
 		wrote++
-		buf = appendJSONString(buf, col.Spec())
-		buf = append(buf, ':')
+		dst = appendJSONString(dst, insert.Columns[i].Spec())
+		dst = append(dst, ':')
+		if exprMap[i] == -2 {
+			var ok bool
+			tsvBuf, ok = tryEvalDirectToTSVector(row.Exprs[i], args, tsvScratch, tsvBuf[:0])
+			if tsvBufPtr != nil {
+				*tsvBufPtr = tsvBuf
+			}
+			if !ok {
+				return dst[:start], errors.New("vibedb: direct to_tsvector evaluation failed")
+			}
+			dst = appendJSONString(dst, byteview.String(tsvBuf))
+			continue
+		}
 		if exprMap[i] >= 0 {
 			cell := evalCursor.Cell(exprMap[i])
 			if cell.IsNull() {
-				buf = append(buf, "null"...)
+				dst = append(dst, "null"...)
 			} else {
 				val := cell.JSON()
 				if cell.Kind() == query.TypeNumber {
@@ -300,24 +412,48 @@ func encodeFlatInsertDocumentWithExprs(
 						val = integer
 					}
 				}
-				buf = append(buf, val...)
+				dst = append(dst, val...)
 			}
 			continue
 		}
-		val, err := operandValueWithValidation(row.Values[i], args, false, true, meta, col.Segments[0].Key)
+		val, err := operandValueWithValidation(row.Values[i], args, false, true, meta, insert.Columns[i].Segments[0].Key)
 		if err != nil {
-			return nil, err
+			return dst[:start], err
 		}
-		buf, err = appendScalarJSON(buf, val)
+		dst, err = appendScalarJSON(dst, val)
 		if err != nil {
-			return nil, err
+			return dst[:start], err
 		}
 	}
-	buf = append(buf, '}')
-	if len(buf) > maxDocumentBytes {
-		return nil, durable.ErrDocumentTooLarge
+	dst = append(dst, '}')
+	if len(dst)-start > maxDocumentBytes {
+		return dst[:start], durable.ErrDocumentTooLarge
 	}
-	return buf, nil
+	return dst, nil
+}
+
+func matchDirectToTSVector(expr *sqlast.ScalarExpr, args []any) (pgfts.Config, bool) {
+	if expr == nil || expr.Kind != sqlast.ScalarFunc || !strings.EqualFold(expr.Value.Text, "to_tsvector") {
+		return 0, false
+	}
+	switch len(expr.Whens) {
+	case 1:
+		_, ok := directScalarStringArg(expr.Whens[0].Result, args)
+		return pgfts.ConfigEnglish, ok
+	case 2:
+		cfgStr, ok := directScalarStringArg(expr.Whens[0].Result, args)
+		if !ok {
+			return 0, false
+		}
+		cfg, err := pgfts.ParseConfig(cfgStr)
+		if err != nil {
+			return 0, false
+		}
+		_, ok = directScalarStringArg(expr.Whens[1].Result, args)
+		return cfg, ok
+	default:
+		return 0, false
+	}
 }
 
 func encodeFlatInsertDocument(

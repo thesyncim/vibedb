@@ -59,7 +59,8 @@ func (w *insertWork) begin(ctx context.Context, placement *placementBinding, bat
 
 // end drops what the statement lent and keeps the buffers.
 func (w *insertWork) end() {
-	w.values, w.placement, w.selected, w.encode, w.hasArbiter, w.arbiter = valuesInsert{}, nil, nil, false, false, ""
+	tsvScratch, tsvBuf := w.values.tsvScratch, w.values.tsvBuf[:0]
+	w.values, w.placement, w.selected, w.encode, w.hasArbiter, w.arbiter = valuesInsert{tsvScratch: tsvScratch, tsvBuf: tsvBuf}, nil, nil, false, false, ""
 	if w.upsert.Rows != nil {
 		w.upsert.Release(maxRetainedAccessBytes)
 		w.conflict = conflictUpdate{}
