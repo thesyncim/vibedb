@@ -9,6 +9,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+
+	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 func seedVRS1JoinDB(tb testing.TB, nOrders, nItems, nCats int, sparseDim bool) (*Database, *sql.DB) {
@@ -635,4 +638,283 @@ func BenchmarkVRS1ThreeWayStarJoin(b *testing.B) {
 			_ = r.Close()
 		}
 	})
+}
+
+func seedVRS1AdaptiveDB(tb testing.TB, nOrders, nItems, nCats int, hitEvery int, skewAndNull bool) *Database {
+	tb.Helper()
+	dbPath := filepath.Join(tb.TempDir(), "adaptive_starjoin.vdb")
+	db, err := Open(dbPath)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() { _ = db.Close() })
+	sqlDB := sql.OpenDB(db.connector)
+	tb.Cleanup(func() { _ = sqlDB.Close() })
+	sqlDB.SetMaxOpenConns(1)
+
+	for _, ddl := range []string{
+		"CREATE TABLE categories (id BIGINT PRIMARY KEY, name TEXT)",
+		"CREATE TABLE items (id BIGINT PRIMARY KEY, cat_id BIGINT, price DOUBLE PRECISION)",
+		"CREATE TABLE orders (id BIGINT PRIMARY KEY, item_id BIGINT, amount BIGINT)",
+	} {
+		if _, err := sqlDB.Exec(ddl); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	tx, err := sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	for c := range nCats {
+		if _, err := tx.Exec(`INSERT INTO categories (id, name) VALUES ($1, $2)`, int64(c+1), fmt.Sprintf("cat-%03d", c)); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	// Sparse PK stride forces hash table + semi-filter bitset (!dt.isDense).
+	const itemStride = 100_003
+	for i := range nItems {
+		itemID := int64(i+1) * itemStride
+		catID := int64(i%max(1, nCats) + 1)
+		if _, err := tx.Exec(`INSERT INTO items (id, cat_id, price) VALUES ($1, $2, $3)`, itemID, catID, float64(10+i%50)); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	for o := range nOrders {
+		var itemID any
+		switch {
+		case skewAndNull && o%11 == 0:
+			itemID = nil
+		case skewAndNull && o%5 != 0 && nItems > 0:
+			itemID = int64(1) * itemStride
+		case nItems > 0 && hitEvery > 0 && o%hitEvery == 0:
+			itemID = int64((o%nItems)+1) * itemStride
+		default:
+			itemID = int64(900_000_000_000) + int64(o)
+		}
+		if _, err := tx.Exec(`INSERT INTO orders (id, item_id, amount) VALUES ($1, $2, $3)`, int64(o+1), itemID, int64(o%97+1)); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		tb.Fatal(err)
+	}
+	for _, tbl := range []string{"orders", "items", "categories"} {
+		if _, err := db.RefreshTableVRS1(tbl); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	return db
+}
+
+func runVRS1GeneralModeTest(
+	t testing.TB,
+	s *stmt,
+	adaptive bool,
+	forced query.AdaptiveMorselStrategy,
+) (strategy query.AdaptiveMorselStrategy, flipped bool, pilotRows uint64, cols []string, rows [][]any) {
+	t.Helper()
+	jc := s.vrs1JoinCache
+	sel := s.tree.Select
+	var idxs [vrs1JoinMaxTables]*durable.TableVRS1Index
+	var dimTables [vrs1JoinMaxTables]*vrs1DimTable
+	s.conn.db.mu.RLock()
+	for i := range jc.plan.numTables {
+		idx := s.conn.db.tables[sel.From[i].Name].collection.AttachedVRS1Live()
+		if idx == nil {
+			s.conn.db.mu.RUnlock()
+			t.Fatalf("table %d missing VRS1 index", i)
+		}
+		idxs[i] = idx
+	}
+	s.conn.db.mu.RUnlock()
+	for i := 1; i < jc.plan.numTables; i++ {
+		dt, err := getOrBuildVRS1DimTable(idxs[i], jc.plan.tables[i].rightCol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dimTables[i] = dt
+	}
+	r := vrs1JoinRowsPool.Get().(*vrs1JoinRows)
+	r.reset(s.conn, s, jc.plan)
+	r.factCache = getOrBuildVRS1FactCache(idxs[0])
+	r.boundPreds = r.boundPreds[:0]
+	ok, err := r.execGeneralWithMode(idxs, dimTables, &jc.plan, -1, adaptive, forced)
+	if err != nil || !ok {
+		r.releaseToPool()
+		t.Fatalf("execGeneralWithMode failed: ok=%v err=%v", ok, err)
+	}
+	strategy, flipped, pilotRows = r.adaptiveStrategy, r.adaptiveFlipped, r.adaptivePilotRows
+	cols = append([]string(nil), r.Columns()...)
+	rows = drainDriverRows(t, r)
+	return strategy, flipped, pilotRows, cols, rows
+}
+
+func TestVRS1AdaptiveMorselParityAndZeroAllocs(t *testing.T) {
+	const qGen = `SELECT c.name, SUM(i.price), COUNT(*) FROM orders o INNER JOIN items i ON o.item_id = i.id INNER JOIN categories c ON i.cat_id = c.id GROUP BY c.name ORDER BY 1 ASC`
+
+	cases := []struct {
+		name         string
+		nOrders      int
+		nItems       int
+		nCats        int
+		hitEvery     int
+		skewAndNull  bool
+		wantStrategy query.AdaptiveMorselStrategy
+		wantFlipped  bool
+		checkZero    bool
+	}{
+		{"empty_fact", 0, 128, 8, 1, false, query.StrategyOriginal, false, false},
+		{"selective_1pct", 4096, 512, 16, 100, false, query.StrategySemiJoinBitset, true, true},
+		{"selective_0_5pct", 4096, 1024, 16, 200, false, query.StrategySemiJoinBitset, true, false},
+		{"dense_100pct", 4096, 512, 16, 1, false, query.StrategyOriginal, false, true},
+		{"dense_50pct", 4096, 512, 16, 2, false, query.StrategyOriginal, false, false},
+		{"skewed_with_nulls", 4096, 512, 16, 1, true, query.StrategyOriginal, false, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := seedVRS1AdaptiveDB(t, tc.nOrders, tc.nItems, tc.nCats, tc.hitEvery, tc.skewAndNull)
+			dc, err := db.connector.Connect(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := dc.(*conn)
+			defer c.Close()
+			ds, err := c.Prepare(qGen)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := ds.(*stmt)
+			defer s.Close()
+
+			// Baseline non-VRS1 queryRows oracle.
+			baseRows, err := s.queryRows(context.Background(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantCols := append([]string(nil), baseRows.Columns()...)
+			want := drainDriverRows(t, baseRows)
+
+			// Populate stmt join cache via live tryExecVRS1JoinQuery entry point.
+			r0, ok0, err0 := s.tryExecVRS1JoinQuery(context.Background(), nil)
+			if err0 != nil {
+				t.Fatalf("%s tryExecVRS1JoinQuery err=%v", tc.name, err0)
+			}
+			if !ok0 {
+				if tc.nOrders == 0 {
+					// Empty fact table cleanly falls back to baseline queryRows.
+					return
+				}
+				t.Fatalf("%s tryExecVRS1JoinQuery unexpectedly returned ok=false", tc.name)
+			}
+			_ = r0.Close()
+
+			// Adaptive execution.
+			gotStrat, gotFlipped, gotPilot, adaptCols, gotAdapt := runVRS1GeneralModeTest(t, s, true, query.StrategyOriginal)
+			assertJoinParity(t, tc.name+"/adaptive", adaptCols, wantCols, gotAdapt, want)
+			if tc.nOrders > vrs1AdaptivePilotRows {
+				if gotPilot == 0 || gotPilot > vrs1AdaptivePilotRows || (!tc.skewAndNull && gotPilot != vrs1AdaptivePilotRows) {
+					t.Fatalf("%s pilotRows=%d, want <= %d (exact when no nulls)", tc.name, gotPilot, vrs1AdaptivePilotRows)
+				}
+				if gotStrat != tc.wantStrategy || gotFlipped != tc.wantFlipped {
+					t.Fatalf("%s strategy=(%s,%v), want (%s,%v)", tc.name, gotStrat, gotFlipped, tc.wantStrategy, tc.wantFlipped)
+				}
+			}
+
+			// Forced direct hash probe parity check.
+			_, _, _, dirCols, gotDir := runVRS1GeneralModeTest(t, s, false, query.StrategyOriginal)
+			assertJoinParity(t, tc.name+"/direct", dirCols, wantCols, gotDir, want)
+
+			// Strict 0.00 allocs/run warm gate on tryExecVRS1JoinQuery + Close.
+			if tc.checkZero {
+				execOnly := func() {
+					r, ok, err := s.tryExecVRS1JoinQuery(context.Background(), nil)
+					if err != nil || !ok {
+						t.Fatalf("expected handled=true, got ok=%v err=%v", ok, err)
+					}
+					_ = r.Close()
+				}
+				for range 5 {
+					execOnly()
+				}
+				if allocs := testing.AllocsPerRun(50, execOnly); allocs != 0 {
+					t.Fatalf("%s warm exec allocs = %.2f, want 0", tc.name, allocs)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkVRS1AdaptiveMorselJoin(b *testing.B) {
+	const qGen = `SELECT c.name, SUM(i.price), COUNT(*) FROM orders o INNER JOIN items i ON o.item_id = i.id INNER JOIN categories c ON i.cat_id = c.id GROUP BY c.name ORDER BY 1 ASC`
+	runBench := func(b *testing.B, name string, nOrders, nItems, nCats, hitEvery int) {
+		b.Helper()
+		db := seedVRS1AdaptiveDB(b, nOrders, nItems, nCats, hitEvery, false)
+		dc, err := db.connector.Connect(context.Background())
+		if err != nil {
+			b.Fatal(err)
+		}
+		c := dc.(*conn)
+		defer c.Close()
+		ds, err := c.Prepare(qGen)
+		if err != nil {
+			b.Fatal(err)
+		}
+		s := ds.(*stmt)
+		defer s.Close()
+		// Populate stmt caches once.
+		r0, ok, err := s.tryExecVRS1JoinQuery(context.Background(), nil)
+		if err != nil || !ok {
+			b.Fatalf("warmup ok=%v err=%v", ok, err)
+		}
+		_ = r0.Close()
+		jc := s.vrs1JoinCache
+		sel := s.tree.Select
+		var idxs [vrs1JoinMaxTables]*durable.TableVRS1Index
+		var dimTables [vrs1JoinMaxTables]*vrs1DimTable
+		c.db.mu.RLock()
+		for i := range jc.plan.numTables {
+			idxs[i] = c.db.tables[sel.From[i].Name].collection.AttachedVRS1Live()
+		}
+		c.db.mu.RUnlock()
+		for i := 1; i < jc.plan.numTables; i++ {
+			dimTables[i], err = getOrBuildVRS1DimTable(idxs[i], jc.plan.tables[i].rightCol)
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+		factCache := getOrBuildVRS1FactCache(idxs[0])
+		b.Run(name+"/direct_hash", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				r := vrs1JoinRowsPool.Get().(*vrs1JoinRows)
+				r.reset(c, s, jc.plan)
+				r.factCache = factCache
+				r.boundPreds = r.boundPreds[:0]
+				ok, err := r.execGeneralWithMode(idxs, dimTables, &jc.plan, -1, false, query.StrategyOriginal)
+				if err != nil || !ok {
+					b.Fatalf("ok=%v err=%v", ok, err)
+				}
+				r.releaseToPool()
+			}
+		})
+		b.Run(name+"/adaptive_morsel", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				r := vrs1JoinRowsPool.Get().(*vrs1JoinRows)
+				r.reset(c, s, jc.plan)
+				r.factCache = factCache
+				r.boundPreds = r.boundPreds[:0]
+				ok, err := r.execGeneralWithMode(idxs, dimTables, &jc.plan, -1, true, query.StrategyOriginal)
+				if err != nil || !ok {
+					b.Fatalf("ok=%v err=%v", ok, err)
+				}
+				r.releaseToPool()
+			}
+		})
+	}
+	runBench(b, "selective_0_5pct_131k_x_65k", 131_072, 65_536, 64, 200)
+	runBench(b, "selective_0_5pct_262k_x_262k", 262_144, 262_144, 64, 200)
+	runBench(b, "dense_100pct_65k_x_8k", 65_536, 8_192, 64, 1)
 }

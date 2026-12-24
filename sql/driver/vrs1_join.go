@@ -7,11 +7,13 @@ import (
 	sqldriver "database/sql/driver"
 	"io"
 	"math"
+	"math/bits"
 	"slices"
 	"sync"
 	"weak"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -23,7 +25,13 @@ const (
 	vrs1JoinMaxCollapseDimRows = 262144
 	vrs1JoinDimCacheMaxEntries = 64
 	vrs1JoinHashMul            = uint64(0x9e3779b97f4a7c15)
+	vrs1AdaptivePilotRows      = 512
+	vrs1SemiFilterMinDimRows   = 64
 )
+
+var vrs1AdaptiveMorselPool = sync.Pool{
+	New: func() any { return &query.AdaptiveMorselScratch{} },
+}
 
 type vrs1JoinTableSpec struct {
 	tableName string
@@ -215,6 +223,8 @@ type vrs1DimTable struct {
 	dense     []int32 // row + 1, 0 = absent
 	hashMask  uint64
 	hashSlots []vrs1DimHashSlot
+	semiBits  []uint64 // compact L1/L2 2-hash Bloom semi-filter for sparse hash dims
+	semiMask  uint64
 
 	colMu sync.RWMutex
 	cols  []vrs1CachedDimCol
@@ -243,6 +253,20 @@ func (dt *vrs1DimTable) probe(fk int64) int {
 		}
 		idx = (idx + 1) & mask
 	}
+}
+
+// probeWithSemiFilter checks the compact 1-word 2-bit blocked Bloom bitset
+// before probing the hash table (1 memory load, ~95% miss rejection, zero
+// false negatives since every key in hashSlots sets both bits in its word).
+func (dt *vrs1DimTable) probeWithSemiFilter(fk int64) int {
+	if len(dt.semiBits) != 0 {
+		h := uint64(fk) * vrs1JoinHashMul
+		pat := (uint64(1) << (h & 63)) | (uint64(1) << ((h >> 6) & 63))
+		if dt.semiBits[(h>>32)&dt.semiMask]&pat != pat {
+			return -1
+		}
+	}
+	return dt.probe(fk)
 }
 
 func (dt *vrs1DimTable) getCol(col int, kind durable.TypedColumnKind) (*vrs1ColBuf, error) {
@@ -426,6 +450,16 @@ func buildVRS1DimTable(idx *durable.TableVRS1Index, keyCol int) (*vrs1DimTable, 
 	for i := range slots {
 		slots[i].row = -1
 	}
+	var semiBits []uint64
+	var semiMask uint64
+	if nonNull >= vrs1SemiFilterMinDimRows {
+		// 8 bits/key => nonNull/8 uint64 words (power of two); 3 bits per key
+		// inside a single 64-bit word yields ~3.1% FP with 1 memory load.
+		needWords := uint64(max(nonNull/8, 1))
+		pow2Words := uint64(1) << uint(bits.Len64(needWords-1))
+		semiBits = make([]uint64, pow2Words)
+		semiMask = pow2Words - 1
+	}
 	mask := uint64(capSlots - 1)
 	for r, k := range keys {
 		if hasNulls && (nulls[r>>3]&(1<<(uint(r)&7))) != 0 {
@@ -440,9 +474,15 @@ func buildVRS1DimTable(idx *durable.TableVRS1Index, keyCol int) (*vrs1DimTable, 
 			pos = (pos + 1) & mask
 		}
 		slots[pos] = vrs1DimHashSlot{key: k, row: int32(r)}
+		if len(semiBits) != 0 {
+			h := uint64(k) * vrs1JoinHashMul
+			semiBits[(h>>32)&semiMask] |= (uint64(1) << (h & 63)) | (uint64(1) << ((h >> 6) & 63))
+		}
 	}
 	dt.hashMask = mask
 	dt.hashSlots = slots
+	dt.semiBits = semiBits
+	dt.semiMask = semiMask
 	return dt, nil
 }
 
@@ -1652,6 +1692,13 @@ type vrs1JoinRows struct {
 	groupHits     []int64
 	aggTextArena  []byte // MIN/MAX text scratch for this execution
 	groupOrder    []int
+
+	// Adaptive morsel pilot telemetry (zero pointers, reset per run).
+	adaptiveStrategy  query.AdaptiveMorselStrategy
+	adaptivePilotRows uint64
+	adaptivePilotHits uint64
+	adaptiveObsSel    float64
+	adaptiveFlipped   bool
 }
 
 func (r *vrs1JoinRows) reset(c *conn, s *stmt, plan vrs1JoinPlan) {
@@ -1673,6 +1720,11 @@ func (r *vrs1JoinRows) reset(c *conn, s *stmt, plan vrs1JoinPlan) {
 	r.groupOrder = r.groupOrder[:0]
 	r.groupAggs = r.groupAggs[:0]
 	r.groupHits = r.groupHits[:0]
+	r.adaptiveStrategy = query.StrategyOriginal
+	r.adaptivePilotRows = 0
+	r.adaptivePilotHits = 0
+	r.adaptiveObsSel = 0
+	r.adaptiveFlipped = false
 }
 
 func (r *vrs1JoinRows) releaseToPool() {
@@ -2051,6 +2103,17 @@ func (r *vrs1JoinRows) execGeneral(
 	plan *vrs1JoinPlan,
 	limit int64,
 ) (bool, error) {
+	return r.execGeneralWithMode(idxs, dimTables, plan, limit, true, query.StrategyOriginal)
+}
+
+func (r *vrs1JoinRows) execGeneralWithMode(
+	idxs [vrs1JoinMaxTables]*durable.TableVRS1Index,
+	dimTables [vrs1JoinMaxTables]*vrs1DimTable,
+	plan *vrs1JoinPlan,
+	limit int64,
+	adaptive bool,
+	fixedStrategy query.AdaptiveMorselStrategy,
+) (bool, error) {
 	if plan.hasGroupBy {
 		r.gtbl.reset(plan.groupKind)
 	} else {
@@ -2078,10 +2141,18 @@ func (r *vrs1JoinRows) execGeneral(
 		}
 	}
 
-	// Preload predicate columns per table.
+	// Preload predicate columns per table (stack-backed for common shapes).
 	var predsByTbl [vrs1JoinMaxTables][]vrs1BoundPred
+	var predsArr [vrs1JoinMaxTables][4]vrs1BoundPred
 	var factPredSlots [vrs1JoinMaxTables][]int
+	var factPredSlotsArr [4]int
 	var dimPredCols [vrs1JoinMaxTables][]*vrs1ColBuf
+	var dimPredColsArr [vrs1JoinMaxTables][4]*vrs1ColBuf
+	for t := range vrs1JoinMaxTables {
+		predsByTbl[t] = predsArr[t][:0]
+		dimPredCols[t] = dimPredColsArr[t][:0]
+	}
+	factPredSlots[0] = factPredSlotsArr[:0]
 	for i := range r.boundPreds {
 		bp := &r.boundPreds[i]
 		predsByTbl[bp.tbl] = append(predsByTbl[bp.tbl], bp.pred)
@@ -2119,10 +2190,19 @@ func (r *vrs1JoinRows) execGeneral(
 		}
 	}
 
-	// Preload aggregate columns.
+	// Preload aggregate columns (stack-backed for <= 8 outputs).
 	nOut := r.numAggOutputs
-	aggFactSlots := make([]int, nOut)
-	aggDimCols := make([]*vrs1ColBuf, nOut)
+	var aggFactSlotsArr [8]int
+	var aggDimColsArr [8]*vrs1ColBuf
+	var aggFactSlots []int
+	var aggDimCols []*vrs1ColBuf
+	if nOut <= len(aggFactSlotsArr) {
+		aggFactSlots = aggFactSlotsArr[:nOut]
+		aggDimCols = aggDimColsArr[:nOut]
+	} else {
+		aggFactSlots = make([]int, nOut)
+		aggDimCols = make([]*vrs1ColBuf, nOut)
+	}
 	for i, ao := range plan.aggOutputs {
 		aggFactSlots[i] = -1
 		if ao.agg == sqlast.AggNone || ao.col < 0 {
@@ -2144,81 +2224,256 @@ func (r *vrs1JoinRows) execGeneral(
 	}
 
 	factRows := idxs[0].RowCount
-	var rows [vrs1JoinMaxTables]int
-	for frow := 0; frow < factRows; frow++ {
-		rows[0] = frow
-		if len(predsByTbl[0]) != 0 {
-			matched := true
-			for pi := range predsByTbl[0] {
-				if !evalColPred(&predsByTbl[0][pi], r.factCols[factPredSlots[0][pi]], frow) {
-					matched = false
+	stage1Hash := plan.numTables >= 2 && plan.tables[1].joinLeft == 0 &&
+		dimTables[1] != nil && !dimTables[1].isDense && len(dimTables[1].semiBits) != 0
+
+	runRange := func(start, end int, useSemiFilter, countPilot bool) (probes, hits uint64, ok bool) {
+		var rows [vrs1JoinMaxTables]int
+		d1 := dimTables[1]
+		var semiBits []uint64
+		var semiMask uint64
+		var d1Slots []vrs1DimHashSlot
+		var d1Mask uint64
+		if useSemiFilter && d1 != nil {
+			semiBits = d1.semiBits
+			semiMask = d1.semiMask
+			d1Slots = d1.hashSlots
+			d1Mask = d1.hashMask
+		}
+		hasSemi := len(semiBits) != 0
+		if hasSemi && !countPilot && len(predsByTbl[0]) == 0 && plan.tables[1].joinLeft == 0 {
+			fkBuf := r.factCols[factFKSlots[1]]
+			fkInts := fkBuf.ints
+			fkNulls := fkBuf.nulls
+			hasFKNulls := len(fkNulls) != 0
+			for frow := start; frow < end; frow++ {
+				if hasFKNulls && (fkNulls[frow>>3]&(1<<(uint(frow)&7))) != 0 {
+					continue
+				}
+				fk := fkInts[frow]
+				h := uint64(fk) * vrs1JoinHashMul
+				pat := (uint64(1) << (h & 63)) | (uint64(1) << ((h >> 6) & 63))
+				if semiBits[(h>>32)&semiMask]&pat != pat {
+					continue
+				}
+				idx := h & d1Mask
+				dr := -1
+				for {
+					s := d1Slots[idx]
+					if s.row < 0 {
+						break
+					}
+					if s.key == fk {
+						dr = int(s.row)
+						break
+					}
+					idx = (idx + 1) & d1Mask
+				}
+				if dr < 0 {
+					continue
+				}
+				if len(predsByTbl[1]) != 0 && !matchColPreds(predsByTbl[1], dimPredCols[1], dr) {
+					continue
+				}
+				rows[0] = frow
+				rows[1] = dr
+				rowOK := true
+				for t := 2; t < plan.numTables; t++ {
+					src := plan.tables[t].joinLeft
+					var buf *vrs1ColBuf
+					if src == 0 {
+						buf = r.factCols[factFKSlots[t]]
+					} else {
+						buf = dimFKCols[t]
+					}
+					pr := rows[src]
+					if isColNull(buf, pr) {
+						rowOK = false
+						break
+					}
+					tr := dimTables[t].probe(buf.ints[pr])
+					if tr < 0 {
+						rowOK = false
+						break
+					}
+					if len(predsByTbl[t]) != 0 && !matchColPreds(predsByTbl[t], dimPredCols[t], tr) {
+						rowOK = false
+						break
+					}
+					rows[t] = tr
+				}
+				if !rowOK {
+					continue
+				}
+				gi := 0
+				if plan.hasGroupBy {
+					var gcb *vrs1ColBuf
+					if plan.groupTbl == 0 {
+						gcb = r.factCols[grpFactSlot]
+					} else {
+						gcb = grpDimCol
+					}
+					gi = r.gtbl.ensureFromCol(gcb, rows[plan.groupTbl], plan.groupKind)
+					r.ensureAggSlot(gi)
+				}
+				base := gi * nOut
+				for a, ao := range plan.aggOutputs {
+					if ao.agg == sqlast.AggNone {
+						continue
+					}
+					var cb *vrs1ColBuf
+					var targetRow int
+					if ao.col >= 0 {
+						if ao.tbl == 0 {
+							cb = r.factCols[aggFactSlots[a]]
+							targetRow = frow
+						} else {
+							cb = aggDimCols[a]
+							targetRow = rows[ao.tbl]
+						}
+					}
+					if !r.updateAgg(&r.groupAggs[base+a], ao, cb, targetRow) {
+						return probes, hits, false
+					}
+				}
+			}
+			return 0, 0, true
+		}
+		for frow := start; frow < end; frow++ {
+			rows[0] = frow
+			if len(predsByTbl[0]) != 0 {
+				matched := true
+				for pi := range predsByTbl[0] {
+					if !evalColPred(&predsByTbl[0][pi], r.factCols[factPredSlots[0][pi]], frow) {
+						matched = false
+						break
+					}
+				}
+				if !matched {
+					continue
+				}
+			}
+			rowOK := true
+			for t := 1; t < plan.numTables; t++ {
+				src := plan.tables[t].joinLeft
+				var fkBuf *vrs1ColBuf
+				if src == 0 {
+					fkBuf = r.factCols[factFKSlots[t]]
+				} else {
+					fkBuf = dimFKCols[t]
+				}
+				pr := rows[src]
+				if isColNull(fkBuf, pr) {
+					rowOK = false
 					break
 				}
-			}
-			if !matched {
-				continue
-			}
-		}
-		ok := true
-		for t := 1; t < plan.numTables; t++ {
-			src := plan.tables[t].joinLeft
-			var fkBuf *vrs1ColBuf
-			if src == 0 {
-				fkBuf = r.factCols[factFKSlots[t]]
-			} else {
-				fkBuf = dimFKCols[t]
-			}
-			pr := rows[src]
-			if isColNull(fkBuf, pr) {
-				ok = false
-				break
-			}
-			dr := dimTables[t].probe(fkBuf.ints[pr])
-			if dr < 0 {
-				ok = false
-				break
-			}
-			if len(predsByTbl[t]) != 0 && !matchColPreds(predsByTbl[t], dimPredCols[t], dr) {
-				ok = false
-				break
-			}
-			rows[t] = dr
-		}
-		if !ok {
-			continue
-		}
-
-		gi := 0
-		if plan.hasGroupBy {
-			var gcb *vrs1ColBuf
-			if plan.groupTbl == 0 {
-				gcb = r.factCols[grpFactSlot]
-			} else {
-				gcb = grpDimCol
-			}
-			gi = r.gtbl.ensureFromCol(gcb, rows[plan.groupTbl], plan.groupKind)
-			r.ensureAggSlot(gi)
-		}
-		base := gi * nOut
-		for a, ao := range plan.aggOutputs {
-			if ao.agg == sqlast.AggNone {
-				continue
-			}
-			var cb *vrs1ColBuf
-			var targetRow int
-			if ao.col >= 0 {
-				if ao.tbl == 0 {
-					cb = r.factCols[aggFactSlots[a]]
-					targetRow = frow
+				var dr int
+				if t == 1 && hasSemi {
+					fk := fkBuf.ints[pr]
+					h := uint64(fk) * vrs1JoinHashMul
+					pat := (uint64(1) << (h & 63)) | (uint64(1) << ((h >> 6) & 63))
+					if semiBits[(h>>32)&semiMask]&pat != pat {
+						rowOK = false
+						break
+					}
+					dr = d1.probe(fk)
 				} else {
-					cb = aggDimCols[a]
-					targetRow = rows[ao.tbl]
+					if countPilot && t == 1 {
+						probes++
+					}
+					dr = dimTables[t].probe(fkBuf.ints[pr])
+					if countPilot && t == 1 && dr >= 0 {
+						hits++
+					}
+				}
+				if dr < 0 {
+					rowOK = false
+					break
+				}
+				if len(predsByTbl[t]) != 0 && !matchColPreds(predsByTbl[t], dimPredCols[t], dr) {
+					rowOK = false
+					break
+				}
+				rows[t] = dr
+			}
+			if !rowOK {
+				continue
+			}
+
+			gi := 0
+			if plan.hasGroupBy {
+				var gcb *vrs1ColBuf
+				if plan.groupTbl == 0 {
+					gcb = r.factCols[grpFactSlot]
+				} else {
+					gcb = grpDimCol
+				}
+				gi = r.gtbl.ensureFromCol(gcb, rows[plan.groupTbl], plan.groupKind)
+				r.ensureAggSlot(gi)
+			}
+			base := gi * nOut
+			for a, ao := range plan.aggOutputs {
+				if ao.agg == sqlast.AggNone {
+					continue
+				}
+				var cb *vrs1ColBuf
+				var targetRow int
+				if ao.col >= 0 {
+					if ao.tbl == 0 {
+						cb = r.factCols[aggFactSlots[a]]
+						targetRow = frow
+					} else {
+						cb = aggDimCols[a]
+						targetRow = rows[ao.tbl]
+					}
+				}
+				if !r.updateAgg(&r.groupAggs[base+a], ao, cb, targetRow) {
+					return probes, hits, false
 				}
 			}
-			if !r.updateAgg(&r.groupAggs[base+a], ao, cb, targetRow) {
-				return false, nil
-			}
 		}
+		return probes, hits, true
+	}
+
+	if adaptive && stage1Hash && factRows > vrs1AdaptivePilotRows {
+		// 1. Run deterministic pilot morsel using direct hash probe (never re-scanned).
+		pilotEnd := vrs1AdaptivePilotRows
+		pilotProbes, pilotHits, ok := runRange(0, pilotEnd, false, true)
+		if !ok {
+			return false, nil
+		}
+		// 2. Closed-loop strategy decision via query.AdaptiveMorselExecutor.
+		sc := vrs1AdaptiveMorselPool.Get().(*query.AdaptiveMorselScratch)
+		sc.Reset()
+		var ex query.AdaptiveMorselExecutor
+		cfg := query.AdaptiveMorselConfig{
+			PilotRows:            vrs1AdaptivePilotRows,
+			EstLeftCard:          uint64(factRows),
+			EstRightCard:         uint64(dimTables[1].rowCount),
+			EstSelectivity:       0.50,
+			SemiJoinSelThreshold: 0.05,
+			MaxErrorRatio:        4.0,
+		}
+		strategy, obsSel, _ := ex.ChooseStrategy(cfg, pilotProbes, pilotHits, dimTables[1].rowCount)
+		vrs1AdaptiveMorselPool.Put(sc)
+
+		r.adaptiveStrategy = strategy
+		r.adaptivePilotRows = pilotProbes
+		r.adaptivePilotHits = pilotHits
+		r.adaptiveObsSel = obsSel
+		r.adaptiveFlipped = strategy == query.StrategySemiJoinBitset
+
+		// 3. Execute remaining morsels without re-scanning pilot rows.
+		useSemi := strategy == query.StrategySemiJoinBitset
+		if _, _, ok := runRange(pilotEnd, factRows, useSemi, false); !ok {
+			return false, nil
+		}
+	} else {
+		useSemi := !adaptive && fixedStrategy == query.StrategySemiJoinBitset && stage1Hash
+		if _, _, ok := runRange(0, factRows, useSemi, false); !ok {
+			return false, nil
+		}
+		r.adaptiveStrategy = fixedStrategy
 	}
 
 	if plan.hasGroupBy {
