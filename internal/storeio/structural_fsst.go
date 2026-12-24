@@ -440,7 +440,11 @@ func fsstDecodeWithTables(dst, src []byte, syms *[256]uint64, lens *[256]uint8) 
 	pos := len(dst)
 	need := len(src) * 3
 	if cap(dst)-pos < need+8 {
-		nd := make([]byte, pos, max(cap(dst)*2, pos+need+8))
+		growCap := cap(dst) * 2
+		if cap(dst) >= 64<<10 {
+			growCap = cap(dst) + cap(dst)/4
+		}
+		nd := make([]byte, pos, max(growCap, pos+need+8))
 		copy(nd, dst)
 		dst = nd
 	}

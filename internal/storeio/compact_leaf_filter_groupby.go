@@ -105,7 +105,7 @@ type leafGroupLocalSlot struct {
 type GroupByScratch struct {
 	// Per-leaf flat code-indexed array (reset in O(1) via localGen++!).
 	localGen    uint32
-	local       [MaxLateMatGroupCardinality]leafGroupLocalSlot
+	local       []leafGroupLocalSlot
 	activeCodes [MaxLateMatGroupCardinality]uint32
 	activeCount int
 	// Global cross-leaf open-addressed tables (zero Go maps!):
@@ -157,14 +157,33 @@ func (g *GroupByScratch) Finalize() []LeafGroupRow {
 func (g *GroupByScratch) nextLocalGen() uint32 {
 	g.localGen++
 	if g.localGen == 0 {
-		clear(g.local[:])
+		clear(g.local)
 		g.localGen = 1
 	}
 	g.activeCount = 0
 	return g.localGen
 }
 
+func (g *GroupByScratch) growLocal(need int) {
+	target := 256
+	if need >= target {
+		target = 1024
+	}
+	if need >= target {
+		target = MaxLateMatGroupCardinality
+	}
+	if target > MaxLateMatGroupCardinality {
+		target = MaxLateMatGroupCardinality
+	}
+	next := make([]leafGroupLocalSlot, target)
+	copy(next, g.local)
+	g.local = next
+}
+
 func (g *GroupByScratch) touchLocal(code uint32, gen uint32) *leafGroupLocalSlot {
+	if int(code) >= len(g.local) {
+		g.growLocal(int(code))
+	}
 	sl := &g.local[code]
 	if sl.stamp != gen {
 		sl.stamp = gen
