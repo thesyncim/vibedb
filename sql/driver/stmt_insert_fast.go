@@ -4,9 +4,14 @@ import (
 	"context"
 	sqldriver "database/sql/driver"
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -339,7 +344,7 @@ func compileSimpleInsertDirectPlan(spec *simpleInsertSpec, meta *tableMeta, epoc
 // checks) and updates PGFTS BP128DeltaOverlay directly with the already-built
 // TSVector (zero SQL re-parse, zero JSON re-parse, zero keyToDocID allocation).
 func (c *conn) tryExecSimpleInsertWithGenLocked(ctx context.Context, d *database, t *table, spec *simpleInsertSpec) (sqldriver.Result, bool, error) {
-	if d.rbac.Load() != nil || t.collection == nil || d.stageHasNonPGFTSDerivedIndexesLocked(spec.table) {
+	if c.activeRole != "" || t.collection == nil || d.stageHasNonPGFTSDerivedIndexesLocked(spec.table) {
 		return nil, false, nil
 	}
 	meta := t.meta
@@ -481,6 +486,401 @@ func (c *conn) tryExecSimpleInsertWithGenLocked(ctx context.Context, d *database
 		d.pgftsOnPutNewTSVLocked(spec.table, t, keyStr, "", nil, buf)
 	}
 	return affectedResult(1), true, mapDurableUniqueConstraintError(putErr)
+}
+
+// tryExecSimpleInsertWithGenRLock is the concurrent RLock counterpart of
+// tryExecSimpleInsertWithGenLocked. It expects the caller to hold d.mu.RLock
+// and always releases d.mu.RLock before returning when handled=true (or sets
+// *rlockHeld=false). Same-key duplicate-PK checks are serialized by
+// inflightKeyShards, and d.mu.RLock is dropped across PutWithTypedColumns so
+// concurrent writers never convoy on sync.RWMutex during DataSync.
+func (c *conn) tryExecSimpleInsertWithGenRLock(
+	ctx context.Context,
+	d *database,
+	t *table,
+	spec *simpleInsertSpec,
+) (res sqldriver.Result, handled bool, retry bool, err error) {
+	if c.activeRole != "" || t.collection == nil || d.stageHasNonPGFTSDerivedIndexesLocked(spec.table) {
+		return nil, false, false, nil
+	}
+	meta := t.meta
+	epoch := d.layoutEpoch.Load()
+	plan, ok := c.simpleInserts.matchDirectPlan(spec, meta, epoch)
+	if !ok {
+		compiled, cok := compileSimpleInsertDirectPlan(spec, meta, epoch)
+		if !cok {
+			return nil, false, false, nil
+		}
+		c.simpleInserts.directPlan = compiled
+		c.simpleInserts.misses++
+		plan = &c.simpleInserts.directPlan
+	} else {
+		c.simpleInserts.hits++
+	}
+	for si := range spec.nCols {
+		lit := &spec.values[si]
+		if lit.kind == simpleInsertLitText {
+			for k := 0; k < len(lit.text); k++ {
+				b := lit.text[k]
+				if b < 0x20 || b == '"' || b == '\\' || b >= 0x80 {
+					return nil, false, false, nil
+				}
+			}
+		} else if lit.kind != simpleInsertLitInt {
+			return nil, false, false, nil
+		}
+	}
+	if plan.hasGen && spec.values[plan.genSrcIdx].kind != simpleInsertLitText {
+		return nil, false, false, nil
+	}
+
+	var tsv *pgfts.TSVector
+	var tsvFmt []byte
+	if plan.hasGen {
+		tsv = &c.simpleInserts.tsvScratch
+		pgfts.ToTSVectorBytesInto(tsv, plan.genCfg, byteview.Bytes(spec.values[plan.genSrcIdx].text))
+		tsvFmt = pgfts.FormatTSVectorAppend(c.simpleInserts.tsvFmtBuf[:0], tsv)
+		c.simpleInserts.tsvFmtBuf = tsvFmt
+		for k := 0; k < len(tsvFmt); k++ {
+			b := tsvFmt[k]
+			if b < 0x20 || b == '"' || b == '\\' || b >= 0x80 {
+				return nil, false, false, nil
+			}
+		}
+	}
+
+	buf := c.flatInsertBuf[:0]
+	buf = append(buf, '{')
+	for si := range spec.nCols {
+		if si > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, '"')
+		buf = append(buf, spec.cols[si]...)
+		buf = append(buf, '"', ':')
+		lit := &spec.values[si]
+		if lit.kind == simpleInsertLitInt {
+			buf = strconv.AppendInt(buf, lit.i64, 10)
+		} else {
+			buf = append(buf, '"')
+			buf = append(buf, lit.text...)
+			buf = append(buf, '"')
+		}
+	}
+	if plan.hasGen {
+		if spec.nCols > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, '"')
+		buf = append(buf, plan.genColName...)
+		buf = append(buf, '"', ':', '"')
+		buf = append(buf, tsvFmt...)
+		buf = append(buf, '"')
+	}
+	buf = append(buf, '}')
+	c.flatInsertBuf = buf
+
+	limits, err := tableMutationLimits(t)
+	if err != nil {
+		d.mu.RUnlock()
+		return nil, true, false, err
+	}
+	if len(buf) > limits.MaxDocumentBytes {
+		d.mu.RUnlock()
+		return nil, true, false, durable.ErrDocumentTooLarge
+	}
+	key, _, err := appendDocumentKey(c.insertKeyRaw[:0], buf, meta.PrimaryKey, t.primary, limits.MaxKeyBytes)
+	if err != nil {
+		return nil, false, false, nil
+	}
+	c.insertKeyRaw = key
+	keyStr := byteview.String(key)
+	waitCh, acquired := tryAcquireInflightKey(t, keyStr)
+	if !acquired {
+		d.mu.RUnlock()
+		select {
+		case <-waitCh:
+			return nil, false, true, nil
+		case <-ctx.Done():
+			return nil, true, false, ctx.Err()
+		}
+	}
+	col := t.collection
+	found, err := col.ContainsKey(key)
+	if err != nil {
+		d.mu.RUnlock()
+		releaseInflightKey(t, keyStr)
+		return nil, true, false, err
+	}
+	if found {
+		d.mu.RUnlock()
+		releaseInflightKey(t, keyStr)
+		return nil, true, false, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
+	}
+	nTyped := spec.nCols
+	for si := range spec.nCols {
+		lit := &spec.values[si]
+		if lit.kind == simpleInsertLitInt {
+			c.simpleInserts.typedCols[si] = durable.ExactTypedColumn{
+				Name: spec.cols[si],
+				Kind: durable.ExactTypedInt64,
+				I64:  lit.i64,
+			}
+		} else {
+			c.simpleInserts.typedCols[si] = durable.ExactTypedColumn{
+				Name: spec.cols[si],
+				Kind: durable.ExactTypedText,
+				Text: lit.text,
+			}
+		}
+	}
+	if plan.hasGen && nTyped < simpleInsertMaxCols {
+		c.simpleInserts.typedCols[nTyped] = durable.ExactTypedColumn{
+			Name: plan.genColName,
+			Kind: durable.ExactTypedText,
+			Text: byteview.String(tsvFmt),
+		}
+		nTyped++
+	}
+	before := col.Generation()
+	typedCols := c.simpleInserts.typedCols[:nTyped]
+	hasGen := plan.hasGen
+	genColPath := plan.genColPath
+	d.mu.RUnlock()
+
+	published, putErr := submitSimpleInsertBatch(col, key, buf, typedCols, before, hasGen, genColPath, tsv)
+	drainNow := false
+	if published {
+		d.mu.RLock()
+		if !d.closed && d.tables[spec.table] == t {
+			if len(t.conflicts.clock.Active) != 0 {
+				drainNow = enqueuePendingConflict(d, spec.table, t, string(key), nil, 0)
+			}
+			if hasGen {
+				d.pgftsOnPutNewTSVLocked(spec.table, t, string(key), genColPath, tsv, buf)
+			} else {
+				d.pgftsOnPutNewTSVLocked(spec.table, t, string(key), "", nil, buf)
+			}
+		}
+		d.mu.RUnlock()
+	}
+	if drainNow {
+		d.mu.Lock()
+		d.drainPendingConflictsLocked()
+		d.mu.Unlock()
+	}
+	releaseInflightKey(t, keyStr)
+	if !published {
+		return nil, true, false, mapDurableUniqueConstraintError(putErr)
+	}
+	return affectedResult(1), true, false, mapDurableUniqueConstraintError(putErr)
+}
+
+// simpleInsertGroupCombiner coalesces concurrent literal INSERTs on indexed
+// tables (primaryEpoch != nil, which bypass durable's unindexed combiner) into
+// one durable.Table.ApplyWrites batch, one RecoveryJournal append, and one
+// DataSync (fsync or F_FULLFSYNC). Uncontended 1-client calls execute
+// PutWithTypedColumns directly with zero wait overhead.
+type simpleInsertGroupReq struct {
+	key       []byte
+	doc       []byte
+	typedCols []durable.ExactTypedColumn
+	before    uint64
+	hasGen    bool
+	genPath   string
+	tsv       *pgfts.TSVector
+	published bool
+	err       error
+	done      chan struct{}
+	promoted  bool
+}
+
+type simpleInsertGroupCombiner struct {
+	mu            sync.Mutex
+	queue         []*simpleInsertGroupReq
+	group         []*simpleInsertGroupReq
+	running       bool
+	queueLen      atomic.Int32
+	lastBatchSize atomic.Int32
+	leaderState   atomic.Int64 // 0=idle, -1=running, >0=hold deadline ns
+}
+
+var simpleInsertCombiners sync.Map // map[*durable.Table]*simpleInsertGroupCombiner
+
+func getSimpleInsertCombiner(col *durable.Table) *simpleInsertGroupCombiner {
+	if v, ok := simpleInsertCombiners.Load(col); ok {
+		return v.(*simpleInsertGroupCombiner)
+	}
+	fresh := &simpleInsertGroupCombiner{
+		queue: make([]*simpleInsertGroupReq, 0, 64),
+		group: make([]*simpleInsertGroupReq, 0, 64),
+	}
+	actual, _ := simpleInsertCombiners.LoadOrStore(col, fresh)
+	return actual.(*simpleInsertGroupCombiner)
+}
+
+func simpleInsertBurstTimings() (hold, wait time.Duration) {
+	if pageio.EffectiveWALSyncMethod() == pageio.WALSyncFsyncWritethrough {
+		return 500 * time.Microsecond, 450 * time.Microsecond
+	}
+	return 60 * time.Microsecond, 40 * time.Microsecond
+}
+
+func submitSimpleInsertBatch(
+	col *durable.Table,
+	key, doc []byte,
+	typedCols []durable.ExactTypedColumn,
+	before uint64,
+	hasGen bool,
+	genPath string,
+	tsv *pgfts.TSVector,
+) (published bool, err error) {
+	comb := getSimpleInsertCombiner(col)
+	req := &simpleInsertGroupReq{
+		key:       key,
+		doc:       doc,
+		typedCols: typedCols,
+		before:    before,
+		hasGen:    hasGen,
+		genPath:   genPath,
+		tsv:       tsv,
+		done:      make(chan struct{}, 1),
+	}
+	comb.mu.Lock()
+	if !comb.running {
+		comb.running = true
+		comb.leaderState.Store(-1)
+		comb.mu.Unlock()
+		runSimpleInsertLeader(col, comb, req)
+	} else {
+		comb.queue = append(comb.queue, req)
+		comb.queueLen.Store(int32(len(comb.queue)))
+		comb.mu.Unlock()
+		<-req.done
+		if req.promoted {
+			runSimpleInsertLeader(col, comb, req)
+		}
+	}
+	return req.published, req.err
+}
+
+func runSimpleInsertLeader(col *durable.Table, comb *simpleInsertGroupCombiner, self *simpleInsertGroupReq) {
+	if prev := int(comb.lastBatchSize.Load()); prev >= 2 {
+		target := prev - 1
+		_, wait := simpleInsertBurstTimings()
+		deadline := time.Now().Add(wait)
+		for spin := 0; ; spin++ {
+			if int(comb.queueLen.Load()) >= target {
+				break
+			}
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				break
+			}
+			if spin < 32 || remaining <= 20*time.Microsecond {
+				runtime.Gosched()
+			} else {
+				time.Sleep(20 * time.Microsecond)
+			}
+		}
+	}
+
+	comb.mu.Lock()
+	group := comb.group[:0]
+	group = append(group, self)
+	take := min(len(comb.queue), 63)
+	group = append(group, comb.queue[:take]...)
+	rem := len(comb.queue) - take
+	if rem > 0 {
+		copy(comb.queue, comb.queue[take:])
+	}
+	clear(comb.queue[rem:])
+	comb.queue = comb.queue[:rem]
+	comb.queueLen.Store(int32(rem))
+	comb.group = group
+	comb.mu.Unlock()
+
+	batchSize := len(group)
+	if batchSize == 1 {
+		_, putErr := col.PutWithTypedColumns(self.key, self.doc, self.typedCols)
+		self.published = collectionMutationPublished(col, self.before, putErr)
+		self.err = putErr
+	} else {
+		// One ApplyWrites batch coalesces all N inserts into one RecoveryJournal
+		// append, one DataSync, and one exact-index posting update.
+		idx := 0
+		batchErr := col.ApplyWrites(func() ([]byte, []byte, bool, bool) {
+			if idx >= len(group) {
+				return nil, nil, false, false
+			}
+			r := group[idx]
+			idx++
+			return r.key, r.doc, false, true
+		})
+		if batchErr == nil {
+			for i := range group {
+				group[i].published = true
+				group[i].err = nil
+			}
+		} else {
+			// Preserve per-row error isolation on non-poisoned batch errors
+			// (e.g. unique index violation on one row).
+			poisoned := col.PersistenceError() != nil
+			if poisoned {
+				for i := range group {
+					group[i].published = collectionMutationPublished(col, group[i].before, batchErr)
+					group[i].err = batchErr
+				}
+			} else {
+				for i := range group {
+					r := group[i]
+					_, rErr := col.PutWithTypedColumns(r.key, r.doc, r.typedCols)
+					r.published = collectionMutationPublished(col, r.before, rErr)
+					r.err = rErr
+				}
+			}
+		}
+	}
+
+	var nextLeader *simpleInsertGroupReq
+	comb.mu.Lock()
+	for i := 1; i < len(group); i++ {
+		r := group[i]
+		group[i] = nil
+		r.done <- struct{}{}
+	}
+	group[0] = nil
+	comb.group = group[:0]
+	if len(comb.queue) > 0 {
+		if batchSize >= 2 {
+			comb.lastBatchSize.Store(int32(batchSize))
+		} else {
+			comb.lastBatchSize.Store(0)
+		}
+		nextLeader = comb.queue[0]
+		rem := len(comb.queue) - 1
+		if rem > 0 {
+			copy(comb.queue, comb.queue[1:])
+		}
+		comb.queue[rem] = nil
+		comb.queue = comb.queue[:rem]
+		comb.queueLen.Store(int32(rem))
+		nextLeader.promoted = true
+	} else {
+		comb.running = false
+		if batchSize >= 2 {
+			hold, _ := simpleInsertBurstTimings()
+			comb.lastBatchSize.Store(int32(batchSize))
+			comb.leaderState.Store(time.Now().Add(hold).UnixNano())
+		} else {
+			comb.lastBatchSize.Store(0)
+			comb.leaderState.Store(0)
+		}
+	}
+	comb.mu.Unlock()
+	if nextLeader != nil {
+		nextLeader.done <- struct{}{}
+	}
 }
 
 func buildSimpleInsertTemplateSQL(spec *simpleInsertSpec) string {

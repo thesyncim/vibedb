@@ -681,6 +681,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 		setReadPreparationCancellation(parser, ctx, cancel)
 		tree = new(sqlast.Statement)
 		err = parser.ParseStatementWithCatalog(ctx, tree, src, c)
+		parser.SetCancellationCheck(nil)
 	} else {
 		var transient sqlast.Parser
 		if hasCustomFuncs {
@@ -1293,6 +1294,11 @@ func (c *conn) tryExecSimpleInsertLiteral(ctx context.Context, src string) (sqld
 			d.stageHasDerivedIndexesLocked(spec.table) ||
 			t.meta.Schema == nil ||
 			spec.nCols != len(t.meta.Schema.Fields) {
+			if res, handled, retry, derr := c.tryExecSimpleInsertWithGenRLock(ctx, d, t, &spec); retry {
+				continue
+			} else if handled {
+				return res, true, derr
+			}
 			d.mu.RUnlock()
 			break
 		}

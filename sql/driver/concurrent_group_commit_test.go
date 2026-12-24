@@ -534,3 +534,221 @@ func BenchmarkConcurrentSQLGroupCommit(b *testing.B) {
 		}
 	}
 }
+
+func TestConcurrentFastInsertAndDirectUpdateGroupCommit(t *testing.T) {
+	for _, method := range []pageio.WALSyncMethod{pageio.WALSyncFsync, pageio.WALSyncFsyncWritethrough} {
+		t.Run(method.String(), func(t *testing.T) {
+			prev := pageio.EffectiveWALSyncMethod()
+			if err := pageio.SetDefaultWALSyncMethod(method); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = pageio.SetDefaultWALSyncMethod(prev) })
+
+			ctx := context.Background()
+			dbPath := filepath.Join(t.TempDir(), "fast_gc.db")
+			db, err := Open(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+
+			const sessions = 16
+			sess := make([]*Session, sessions)
+			for i := range sessions {
+				sess[i], err = db.NewSession(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer sess[i].Close()
+			}
+			execOne := func(s *Session, q string) {
+				t.Helper()
+				p, err := s.Prepare(ctx, q)
+				if err != nil {
+					t.Fatalf("prepare %q: %v", q, err)
+				}
+				defer p.Close()
+				if _, err := p.Exec(ctx, nil); err != nil {
+					t.Fatalf("exec %q: %v", q, err)
+				}
+			}
+
+			// Match pgcompare's indexed + PGFTS generated-column items schema.
+			execOne(sess[0], `CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, body TEXT NOT NULL, tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', body)) STORED)`)
+			execOne(sess[0], `CREATE INDEX items_grp_idx ON items (grp)`)
+			execOne(sess[0], `CREATE INDEX items_tsv_gin ON items USING gin (tsv)`)
+			for i := 1; i <= sessions; i++ {
+				execOne(sess[0], fmt.Sprintf(`INSERT INTO items (id, grp, val, body) VALUES (%d, %d, 0, 'consensus raft item %d')`, i, i%4, i))
+			}
+
+			// 1. Concurrent 16c ExecDirectPGv3Int64 disjoint updates + hot-key contention.
+			const hotID = int64(1)
+			const hotIters = 10
+			const disjointIters = 12
+			preps := make([]*Prepared, sessions)
+			for i := range sessions {
+				preps[i], err = sess[i].Prepare(ctx, `UPDATE items SET val = val + 1 WHERE id = $1`)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer preps[i].Close()
+			}
+
+			var before uint64
+			sess[0].conn.db.mu.RLock()
+			before = sess[0].conn.db.tables["items"].collection.Stats().JournalStrictSyncs
+			sess[0].conn.db.mu.RUnlock()
+
+			var wg sync.WaitGroup
+			errCh := make(chan error, sessions*4)
+			start := make(chan struct{})
+			for i := range sessions {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					<-start
+					ownID := int64(idx + 1)
+					for range disjointIters {
+						aff, h, err := preps[idx].ExecDirectPGv3Int64(ctx, [2]int64{ownID, 0}, 1)
+						if err != nil {
+							errCh <- fmt.Errorf("disjoint update id=%d: %w", ownID, err)
+							return
+						}
+						if !h {
+							if _, err := preps[idx].Exec(ctx, []any{ownID}); err != nil {
+								errCh <- fmt.Errorf("disjoint fallback id=%d: %w", ownID, err)
+								return
+							}
+							continue
+						}
+						if aff != 1 {
+							errCh <- fmt.Errorf("disjoint update id=%d: aff=%d", ownID, aff)
+							return
+						}
+					}
+					for range hotIters {
+						aff, h, err := preps[idx].ExecDirectPGv3Int64(ctx, [2]int64{hotID, 0}, 1)
+						if err != nil {
+							errCh <- fmt.Errorf("hot update id=%d: %w", hotID, err)
+							return
+						}
+						if !h {
+							if _, err := preps[idx].Exec(ctx, []any{hotID}); err != nil {
+								errCh <- fmt.Errorf("hot fallback id=%d: %w", hotID, err)
+								return
+							}
+							continue
+						}
+						if aff != 1 {
+							errCh <- fmt.Errorf("hot update id=%d: aff=%d", hotID, aff)
+							return
+						}
+					}
+				}(i)
+			}
+			close(start)
+			wg.Wait()
+
+			var after uint64
+			sess[0].conn.db.mu.RLock()
+			after = sess[0].conn.db.tables["items"].collection.Stats().JournalStrictSyncs
+			sess[0].conn.db.mu.RUnlock()
+			totalUpdates := uint64(sessions * (disjointIters + hotIters))
+			syncs := after - before
+			if syncs == 0 {
+				t.Fatalf("expected syncs > 0")
+			}
+			t.Logf("%s 16c ExecDirectPGv3Int64: ops=%d syncs=%d ops/sync=%.2f", method, totalUpdates, syncs, float64(totalUpdates)/float64(syncs))
+
+			// 2. Concurrent 16c fast literal INSERTs + dup-PK collisions + SELECT on a dedicated session.
+			readSess, err := db.NewSession(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer readSess.Close()
+			var stopSelect atomic.Bool
+			var readerWG sync.WaitGroup
+			readerWG.Add(1)
+			go func() {
+				defer readerWG.Done()
+				for !stopSelect.Load() {
+					p, err := readSess.Prepare(ctx, `SELECT COUNT(*) FROM items`)
+					if err != nil {
+						errCh <- err
+						return
+					}
+					rows, err := p.Query(ctx, nil)
+					if err != nil {
+						_ = p.Close()
+						errCh <- err
+						return
+					}
+					_ = rows.Close()
+					_ = p.Close()
+				}
+			}()
+
+			const insPer = 6
+			var dupWin, dupErr atomic.Int32
+			startIns := make(chan struct{})
+			for i := range sessions {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					<-startIns
+					for j := range insPer {
+						id := 1000 + idx*100 + j
+						q := fmt.Sprintf(`INSERT INTO items (id, grp, val, body) VALUES (%d, %d, %d, 'fast insert %d')`, id, j%4, j, id)
+						if _, err := sess[idx].conn.ExecContext(ctx, q, nil); err != nil {
+							errCh <- fmt.Errorf("fast insert %d: %w", id, err)
+							return
+						}
+					}
+					_, derr := sess[idx].conn.ExecContext(ctx, `INSERT INTO items (id, grp, val, body) VALUES (5000, 0, 1, 'dup race')`, nil)
+					if derr == nil {
+						dupWin.Add(1)
+					} else if errors.Is(derr, ErrDuplicatePrimaryKey) {
+						dupErr.Add(1)
+					} else {
+						errCh <- fmt.Errorf("dup race: %w", derr)
+					}
+				}(i)
+			}
+			close(startIns)
+			wg.Wait()
+			stopSelect.Store(true)
+			readerWG.Wait()
+			close(errCh)
+			for err := range errCh {
+				t.Fatal(err)
+			}
+
+			if dupWin.Load() != 1 || dupErr.Load() != sessions-1 {
+				t.Fatalf("dup race: winners=%d dupErrs=%d, want 1/%d", dupWin.Load(), dupErr.Load(), sessions-1)
+			}
+
+			// Verify exact hot-key sum (zero lost updates!).
+			p, err := sess[0].Prepare(ctx, `SELECT val FROM items WHERE id = 1`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows, err := p.Query(ctx, nil)
+			if err != nil {
+				_ = p.Close()
+				t.Fatal(err)
+			}
+			if !rows.Next() {
+				_ = rows.Close()
+				_ = p.Close()
+				t.Fatalf("missing row id=1")
+			}
+			gotHot, ok := rows.Cell(0).Int64()
+			_ = rows.Close()
+			_ = p.Close()
+			wantHot := int64(disjointIters + sessions*hotIters)
+			if !ok || gotHot != wantHot {
+				t.Fatalf("hot row id=1 val = (%d, %v), want %d", gotHot, ok, wantHot)
+			}
+		})
+	}
+}

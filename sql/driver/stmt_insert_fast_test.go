@@ -232,19 +232,22 @@ func TestExecSimpleInsertTemplateJSONLiteralCoercion(t *testing.T) {
 	assertRow(`SELECT label, payload, doc FROM docs WHERE id = 3`, "str", true, `"hello"`, true, `"world"`)
 	assertRow(`SELECT label, payload, doc FROM docs WHERE id = 4`, "bound", true, `null`, true, `null`)
 
-	// Non-JSON text literal 'null' on a plain table still uses the cached template.
-	// Insert three rows: the first materializes the table file (bumping layoutEpoch).
+	// Non-JSON text literal 'null' on a plain table inserts literal "null"
+	// (row 1 materializes the table via the template cache; subsequent rows
+	// take the direct fast path cleanly once the table is materialized).
 	execMust(`CREATE TABLE notes (id BIGINT PRIMARY KEY, label TEXT)`)
 	execMust(`INSERT INTO notes (id, label) VALUES (1, 'null')`)
 	execMust(`INSERT INTO notes (id, label) VALUES (2, 'null')`)
 	execMust(`INSERT INTO notes (id, label) VALUES (3, 'null')`)
-	var note [1]sqldriver.Value
-	queryRow(`SELECT label FROM notes WHERE id = 1`, note[:])
-	if got, ok := valString(note[0]); !ok || got != "null" {
-		t.Fatalf("notes id=1 label = %#v, want \"null\"", note[0])
+	for _, id := range []int{1, 2, 3} {
+		var note [1]sqldriver.Value
+		queryRow(fmt.Sprintf(`SELECT label FROM notes WHERE id = %d`, id), note[:])
+		if got, ok := valString(note[0]); !ok || got != "null" {
+			t.Fatalf("notes id=%d label = %#v, want \"null\"", id, note[0])
+		}
 	}
-	if c.simpleInserts.hits < 1 {
-		t.Fatalf("expected non-JSON text 'null' insert to hit template cache, got hits=%d misses=%d",
+	if c.simpleInserts.misses < 1 {
+		t.Fatalf("expected non-JSON text 'null' materializing insert to populate template cache, got hits=%d misses=%d",
 			c.simpleInserts.hits, c.simpleInserts.misses)
 	}
 }
