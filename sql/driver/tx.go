@@ -80,7 +80,14 @@ type txTable struct {
 	snapshot        *durable.Snapshot
 	refreshSnapshot *durable.Snapshot
 	refreshCaptured bool
-	writes          txWriteSet
+	// livePointCut marks a READ COMMITTED single-key mutation cut backed by
+	// lock-free Table.AppendRaw / Table.ContainsKey instead of a materialized
+	// Snapshot, avoiding an eager compact-stripe fold on every autocommit
+	// INSERT/UPDATE/DELETE. Any later scan or non-point statement replaces it
+	// with a real snapshot via refreshStatementCut.
+	livePointCut     bool
+	refreshLivePoint bool
+	writes           txWriteSet
 	// pointBacked is the bounded replicated point-read source. It owns one
 	// detached document (or an explicit miss) and deliberately has no durable
 	// snapshot. appendRaw is the only physical lookup used by candidate-key
@@ -511,6 +518,16 @@ func (t *tx) refreshStatementCut(
 	dependencies []physicalDependency,
 	viewDependencies []viewDependency,
 ) error {
+	return t.refreshStatementCutMode(ctx, root, dependencies, viewDependencies, false)
+}
+
+func (t *tx) refreshStatementCutMode(
+	ctx context.Context,
+	root string,
+	dependencies []physicalDependency,
+	viewDependencies []viewDependency,
+	pointOnly bool,
+) error {
 	if t.isolation != IsolationReadCommitted {
 		return nil
 	}
@@ -647,6 +664,21 @@ func (t *tx) refreshStatementCut(
 					ErrTransactionConflict, name,
 				)
 			}
+		} else if pointOnly &&
+			(t.tables[name] == nil || state.snapshot == nil) &&
+			!state.truncated &&
+			state.writes.count() == 0 &&
+			state.copySlab == nil &&
+			state.readCut == nil &&
+			state.incarnation.meta != nil &&
+			!state.incarnation.isColumnar() &&
+			len(state.uniqueIndexes) == 0 &&
+			len(state.incarnation.meta.ForeignKeys) == 0 &&
+			!hasTriggerActions(state.incarnation.meta) &&
+			!db.hasReferencingForeignKeysLocked(name) &&
+			(db.rangeIdx == nil || !db.rangeIdx.hasExcludes(name)) &&
+			!collection.SnapshotLagExceeded() {
+			state.refreshLivePoint = true
 		} else {
 			if state.refreshSnapshot == nil {
 				state.refreshSnapshot = new(durable.Snapshot)
@@ -654,6 +686,7 @@ func (t *tx) refreshStatementCut(
 			if err := collection.SnapshotInto(state.refreshSnapshot); err != nil {
 				return err
 			}
+			state.refreshLivePoint = false
 		}
 		state.refreshCaptured = true
 		t.refreshStates = append(t.refreshStates, state)
@@ -672,8 +705,18 @@ func (t *tx) refreshStatementCut(
 		return fail(err)
 	}
 	for _, state := range t.refreshStates {
-		state.snapshot, state.refreshSnapshot =
-			state.refreshSnapshot, state.snapshot
+		if state.refreshLivePoint {
+			if state.snapshot != nil && state.refreshSnapshot == nil {
+				state.refreshSnapshot = state.snapshot
+			}
+			state.snapshot = nil
+			state.livePointCut = true
+			state.refreshLivePoint = false
+		} else {
+			state.livePointCut = false
+			state.snapshot, state.refreshSnapshot =
+				state.refreshSnapshot, state.snapshot
+		}
 		state.refreshCaptured = false
 	}
 	// Sample only after the complete cut has installed, while db.mu still
@@ -723,6 +766,7 @@ func (t *tx) closeRefreshSnapshots() error {
 			continue
 		}
 		state.refreshCaptured = false
+		state.refreshLivePoint = false
 		if state.refreshSnapshot != nil {
 			if err := state.refreshSnapshot.Close(); err != nil {
 				if closeErr == nil {
@@ -1048,8 +1092,9 @@ func (t *tx) beginMutationStatementOver(
 	if prepared != nil && prepared.views != nil {
 		views = prepared.views.dependencies
 	}
-	if err := t.refreshStatementCut(
-		ctx, root, dependencies, views,
+	pointOnly := t.canUseLivePointCut(root, statement, prepared, dependencies, views)
+	if err := t.refreshStatementCutMode(
+		ctx, root, dependencies, views, pointOnly,
 	); err != nil {
 		return err
 	}
@@ -1079,6 +1124,88 @@ func (t *tx) beginMutationStatementOver(
 		}
 	}
 	return nil
+}
+
+func (t *tx) canUseLivePointCut(
+	root string,
+	statement *query.DMLStatement,
+	prepared *stmt,
+	dependencies []physicalDependency,
+	views []viewDependency,
+) bool {
+	if t.isolation != IsolationReadCommitted || statement == nil || root == "" || len(views) != 0 {
+		return false
+	}
+	if statement.JoinFilter() != nil {
+		return false
+	}
+	if t.isShadowManagedTable(root) || t.isDroppedTable(root) {
+		return false
+	}
+	for i := range dependencies {
+		if dependencies[i].name != "" && dependencies[i].name != root {
+			return false
+		}
+	}
+	tree := statement.Tree()
+	if tree == nil {
+		return false
+	}
+	switch statement.Kind() {
+	case query.DMLInsert:
+		ins := tree.Insert
+		if ins == nil || ins.Source != nil || len(ins.Rows) != 1 ||
+			ins.HasConflictAction() || ins.Returning != nil {
+			return false
+		}
+		for _, expr := range ins.Rows[0].Exprs {
+			if serializableScalarHasSubquery(expr) {
+				return false
+			}
+		}
+		return true
+	case query.DMLUpdate:
+		upd := tree.Update
+		if upd == nil || upd.Filter == nil || upd.Returning != nil ||
+			len(upd.OrderBy) != 0 || upd.Limit != nil ||
+			t.conn.updateAssignsPrimaryKey(statement) {
+			return false
+		}
+		if prepared == nil || !prepared.serialMutationSafe || !prepared.pointCandidate {
+			return false
+		}
+		layout, exists := t.tableLayoutAtBegin(root)
+		if !exists || layout.incarnation == nil || prepared.pointPath != layout.incarnation.rowKeyPath() {
+			return false
+		}
+		return isSinglePKEqPredicate(upd.Filter.Where, layout.incarnation.rowKeyPath())
+	case query.DMLDelete:
+		del := tree.Delete
+		if del == nil || del.All || del.Filter == nil || del.Returning != nil ||
+			len(del.OrderBy) != 0 || del.Limit != nil {
+			return false
+		}
+		if prepared == nil || !prepared.serialMutationSafe || !prepared.pointCandidate {
+			return false
+		}
+		layout, exists := t.tableLayoutAtBegin(root)
+		if !exists || layout.incarnation == nil || prepared.pointPath != layout.incarnation.rowKeyPath() {
+			return false
+		}
+		return isSinglePKEqPredicate(del.Filter.Where, layout.incarnation.rowKeyPath())
+	default:
+		return false
+	}
+}
+
+func isSinglePKEqPredicate(where *sqlast.Expr, primaryKey string) bool {
+	if primaryKey == "" || where == nil || where.Kind != sqlast.ExprCompare ||
+		where.Op != sqlast.OpEq || where.Subquery != nil ||
+		where.Path == nil || where.RightPath != nil {
+		return false
+	}
+	var scratch [128]byte
+	return byteview.String(where.Path.AppendPointer(scratch[:0])) == primaryKey
 }
 
 func statementDependencies(statement *stmt) []physicalDependency {
@@ -1166,6 +1293,19 @@ func serializableDirectMutationShape(statement *sqlast.Statement) bool {
 	}
 }
 
+func (s *txTable) ensureMaterializedSnapshot() error {
+	if !s.livePointCut || s.snapshot != nil || s.incarnation == nil || s.incarnation.collection == nil {
+		return nil
+	}
+	snap := new(durable.Snapshot)
+	if err := s.incarnation.collection.SnapshotInto(snap); err != nil {
+		return err
+	}
+	s.snapshot = snap
+	s.livePointCut = false
+	return nil
+}
+
 func (t *tx) querySource(tableName string) (query.Source, error) {
 	if t.done {
 		return query.Source{}, errors.New("vibedb: transaction is finished")
@@ -1175,6 +1315,9 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 		return query.Source{}, fmt.Errorf(
 			"%w: %q was not present when the transaction began",
 			ErrTableNotFound, tableName)
+	}
+	if err := state.ensureMaterializedSnapshot(); err != nil {
+		return query.Source{}, err
 	}
 	if err := t.spillFailure(); err != nil {
 		return query.Source{}, err
@@ -1322,7 +1465,13 @@ func (s *txTable) appendRaw(dst []byte, key string) ([]byte, bool, error) {
 		}
 		return append(dst, mutation.document()...), true, nil
 	}
-	if s.snapshot == nil || s.truncated {
+	if s.truncated {
+		return dst, false, nil
+	}
+	if s.livePointCut {
+		return s.incarnation.collection.AppendRaw(dst, byteview.Bytes(key))
+	}
+	if s.snapshot == nil {
 		return dst, false, nil
 	}
 	if s.incarnation.isColumnar() {
@@ -1343,7 +1492,13 @@ func (s *txTable) contains(key string) (bool, error) {
 	if mutation, ok := s.writes.get(key); ok {
 		return !mutation.remove, nil
 	}
-	if s.snapshot == nil || s.truncated {
+	if s.truncated {
+		return false, nil
+	}
+	if s.livePointCut {
+		return s.incarnation.collection.ContainsKey(byteview.Bytes(key))
+	}
+	if s.snapshot == nil {
 		return false, nil
 	}
 	if s.incarnation.isColumnar() {
@@ -1720,7 +1875,13 @@ func (t *tx) stage(state *txTable, key string, document []byte, remove bool) err
 		existed = entry.existed
 	} else {
 		t.trackSerializablePointRead(state, key)
-		if state.snapshot != nil && !state.truncated {
+		if !state.truncated && state.livePointCut {
+			found, err := state.incarnation.collection.ContainsKey(byteview.Bytes(key))
+			if err != nil {
+				return err
+			}
+			existed = found
+		} else if state.snapshot != nil && !state.truncated {
 			var found bool
 			var err error
 			if state.incarnation.isColumnar() {
@@ -1786,7 +1947,18 @@ func (t *tx) resolveStagedMutationsContext(
 			continue
 		}
 		t.trackSerializablePointRead(state, mutation.key)
-		if state.snapshot == nil || state.truncated {
+		if state.truncated {
+			continue
+		}
+		if state.livePointCut {
+			found, err := state.incarnation.collection.ContainsKey(byteview.Bytes(mutation.key))
+			if err != nil {
+				return err
+			}
+			mutation.existed = found
+			continue
+		}
+		if state.snapshot == nil {
 			continue
 		}
 		var found bool
@@ -2462,6 +2634,24 @@ func (w *txWriteSet) nextWrite(pos *int) (key, value []byte, remove, ok bool) {
 func (t *tx) validateWriteSet(
 	collection *durable.Table, tableName string, state *txTable,
 ) error {
+	// db.mu is held throughout conflict validation and the subsequent apply, so
+	// non-columnar tables can check committed key existence directly without
+	// folding a pending primary overlay just to take a temporary snapshot.
+	if !state.incarnation.isColumnar() {
+		for wi := range state.writes.count() {
+			key, entry := state.writes.at(wi)
+			found, err := collection.ContainsKey(byteview.Bytes(key))
+			if err != nil {
+				return err
+			}
+			if found != entry.existed {
+				return fmt.Errorf(
+					"%w: table %q key %q changed after BEGIN",
+					ErrTransactionConflict, tableName, key)
+			}
+		}
+		return nil
+	}
 	// Commit already closed the statement cut. Rebind the owned shell
 	// to the current generation for conflict validation.
 	live := state.snapshot
