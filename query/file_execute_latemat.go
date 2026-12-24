@@ -15,12 +15,11 @@ import (
 
 var disableLateMatForBench atomic.Bool
 
-// lateMatScratchPair pools reusable durable LateMat + GroupBy scratch so live
-// SQL queries execute with zero heap allocations when warm and never bloat
-// Exec structs that do not use the compressed late-mat lane.
+// lateMatScratchPair pools reusable query-compilation scratch for the
+// compressed late-mat lane. The much larger DurableLateMatScratch and
+// DurableGroupByScratch (~1.15 MiB) are pooled separately so ungrouped
+// aggregates and declined plans never allocate the GROUP BY table.
 type lateMatScratchPair struct {
-	agg     durable.DurableLateMatScratch
-	gb      durable.DurableGroupByScratch
 	preds   [32]storeio.LeafPredicate
 	orPreds [32]storeio.LeafPredicate
 	specs   [32]storeio.LeafAggSpec
@@ -41,9 +40,17 @@ func (sp *lateMatScratchPair) copyBytes(s string) ([]byte, bool) {
 	return sp.strBuf[start:sp.strLen], true
 }
 
-var lateMatScratchPool = sync.Pool{
-	New: func() any { return new(lateMatScratchPair) },
-}
+var (
+	lateMatScratchPool = sync.Pool{
+		New: func() any { return new(lateMatScratchPair) },
+	}
+	lateMatAggScratchPool = sync.Pool{
+		New: func() any { return new(durable.DurableLateMatScratch) },
+	}
+	lateMatGroupByScratchPool = sync.Pool{
+		New: func() any { return new(durable.DurableGroupByScratch) },
+	}
+)
 
 func acquireLateMatScratch() *lateMatScratchPair {
 	return lateMatScratchPool.Get().(*lateMatScratchPair)
@@ -53,8 +60,6 @@ func releaseLateMatScratch(sp *lateMatScratchPair) {
 	if sp == nil {
 		return
 	}
-	_ = sp.agg.Close()
-	_ = sp.gb.Close()
 	// Clear borrowed key/string slices before returning to pool so no plan/page
 	// pointers are retained across executions.
 	clear(sp.preds[:])
@@ -64,6 +69,30 @@ func releaseLateMatScratch(sp *lateMatScratchPair) {
 	sp.strLen = 0
 	sp.q = storeio.LeafQuery{}
 	lateMatScratchPool.Put(sp)
+}
+
+func acquireLateMatAggScratch() *durable.DurableLateMatScratch {
+	return lateMatAggScratchPool.Get().(*durable.DurableLateMatScratch)
+}
+
+func releaseLateMatAggScratch(agg *durable.DurableLateMatScratch) {
+	if agg == nil {
+		return
+	}
+	_ = agg.Close()
+	lateMatAggScratchPool.Put(agg)
+}
+
+func acquireLateMatGroupByScratch() *durable.DurableGroupByScratch {
+	return lateMatGroupByScratchPool.Get().(*durable.DurableGroupByScratch)
+}
+
+func releaseLateMatGroupByScratch(gb *durable.DurableGroupByScratch) {
+	if gb == nil {
+		return
+	}
+	_ = gb.Close()
+	lateMatGroupByScratchPool.Put(gb)
 }
 
 // topLevelKey copies the raw JSON object member name for a single-segment
@@ -380,7 +409,9 @@ func (p *plan) tryRunLateMatAgg(pool *filePool, m *fileMerge) bool {
 	accs := sp.accs[:nSpecs]
 	clear(accs)
 
-	res, err := pool.job.snapshot.ExecuteLateMatAgg(&sp.q, sp.specs[:nSpecs], accs, &sp.agg)
+	agg := acquireLateMatAggScratch()
+	defer releaseLateMatAggScratch(agg)
+	res, err := pool.job.snapshot.ExecuteLateMatAgg(&sp.q, sp.specs[:nSpecs], accs, agg)
 	if err != nil || !res.Handled {
 		return false
 	}
@@ -467,7 +498,9 @@ func (p *plan) tryRunLateMatGroupBy(
 		Preds:   sp.preds[:nPreds],
 		OrPreds: sp.orPreds[:nOrPreds],
 	}
-	groups, res, err := snapshot.ExecuteLateMatGroupBy(&sp.q, storeio.LeafGroupKey{Key: grpKey}, sp.specs[:nSpecs], &sp.gb)
+	gb := acquireLateMatGroupByScratch()
+	defer releaseLateMatGroupByScratch(gb)
+	groups, res, err := snapshot.ExecuteLateMatGroupBy(&sp.q, storeio.LeafGroupKey{Key: grpKey}, sp.specs[:nSpecs], gb)
 	if err != nil || !res.Handled {
 		return Result{}, ExecStats{}, false, nil
 	}
