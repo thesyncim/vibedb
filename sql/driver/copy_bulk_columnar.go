@@ -90,6 +90,7 @@ type CopyBulkWriter struct {
 	firstBatch   bool
 	bytesAdded   uint64
 	slab         *txCopyBulkSlab
+	mem          *MemoryCopyBulkWriter
 }
 
 // BeginCopyBulk prepares a direct typed bulk COPY writer for table/cols inside
@@ -98,11 +99,51 @@ type CopyBulkWriter struct {
 // foreign keys, secondary indexes, composite PK, defaults on omitted columns,
 // columnar storage, replication, serializable isolation, or unsupported types).
 func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []string) (*CopyBulkWriter, bool, error) {
-	if s == nil || s.conn == nil || s.conn.db == nil || s.conn.tx == nil || len(cols) == 0 {
+	if s == nil || s.conn == nil || len(cols) == 0 {
 		return nil, false, nil
 	}
 	c := s.conn
+	explicitTemp := false
+	if rest, ok := strings.CutPrefix(tableName, "pg_temp."); ok {
+		explicitTemp = true
+		tableName = rest
+	}
+	if c.db == nil {
+		if c.temps == nil || !c.temps.inTx || c.temps.txReadOnly {
+			return nil, false, nil
+		}
+		tbl, _, _ := c.temps.lookup(tableName)
+		if tbl == nil || !tbl.allowsColumnWrite() {
+			return nil, false, nil
+		}
+		c.temps.beforeWrite()
+		mw, ok, err := s.BeginMemoryCopyBulk(ctx, tableName, cols)
+		if err != nil || !ok || mw == nil {
+			return nil, ok, err
+		}
+		return &CopyBulkWriter{session: s, mem: mw}, true, nil
+	}
+	if c.tx == nil {
+		return nil, false, nil
+	}
 	t := c.tx
+	if c.temps != nil && !t.done && !t.readOnly && !t.accessReadOnly && !c.temps.txReadOnly &&
+		t.isolation != IsolationSerializable && len(t.savepoints) == 0 && !t.hasPendingDDL() {
+		if tbl, _, _ := c.temps.lookup(tableName); tbl != nil {
+			if !tbl.allowsColumnWrite() {
+				return nil, false, nil
+			}
+			c.temps.beforeWrite()
+			mw, ok, err := s.BeginMemoryCopyBulk(ctx, tableName, cols)
+			if err != nil || !ok || mw == nil {
+				return nil, ok, err
+			}
+			return &CopyBulkWriter{session: s, mem: mw}, true, nil
+		}
+	}
+	if explicitTemp {
+		return nil, false, nil
+	}
 	db := c.db
 	if t.done || t.readOnly || t.hasPendingDDL() || t.isolation == IsolationSerializable ||
 		t.primaryMutationGuard != nil || len(t.savepoints) > 0 ||

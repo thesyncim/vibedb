@@ -509,3 +509,88 @@ func BenchmarkMemoryDirectPGv3(b *testing.B) {
 		b.ReportMetric(float64(rows*b.N)/b.Elapsed().Seconds(), "rows/s")
 	})
 }
+
+func TestMemoryDirectPGv3DelegationAndCopyBulkRollback(t *testing.T) {
+	s := NewMemorySession()
+	defer func() { _ = s.Close() }()
+	ctx := t.Context()
+
+	rng := rand.New(rand.NewPCG(20261224, 999))
+	populateMemoryBenchTable(t, s, "orders", 128, rng)
+
+	// Seam #1: WriteDirectPGv3 delegates automatically to WriteMemoryDirectPGv3.
+	p, err := s.Prepare(ctx, "SELECT COUNT(*) FROM orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	oids := []int32{pgDirectOIDInt8}
+	got, nRows, handled, err := p.WriteDirectPGv3(ctx, nil, oids, nil, nil, nil)
+	if err != nil || !handled || nRows != 1 {
+		t.Fatalf("WriteDirectPGv3: handled=%v rows=%d err=%v", handled, nRows, err)
+	}
+	want, wantRows := encodeStandardQueryPGv3(t, p, oids, nil, nil)
+	if nRows != wantRows || !bytes.Equal(got, want) {
+		t.Fatalf("WriteDirectPGv3 mismatch: got=%x want=%x", got, want)
+	}
+	var scratch []byte
+	allocs := testing.AllocsPerRun(20, func() {
+		var werr error
+		scratch, _, handled, werr = p.WriteDirectPGv3(ctx, scratch[:0], oids, nil, nil, nil)
+		if werr != nil || !handled {
+			t.Fatalf("warm WriteDirectPGv3: handled=%v err=%v", handled, werr)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("WriteDirectPGv3 warm allocs/run = %.2f, want 0", allocs)
+	}
+
+	// Seam #2: BeginCopyBulk handles memory sessions (c.tx == nil) with atomic tx rollback.
+	columnExec(t, s, "CREATE TABLE mem_copy(id BIGINT PRIMARY KEY, tag TEXT NOT NULL)")
+	if err := s.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	bw, ok, err := s.BeginCopyBulk(ctx, "mem_copy", []string{"id", "tag"})
+	if err != nil || !ok || bw == nil {
+		t.Fatalf("BeginCopyBulk(memory): ok=%v bw=%v err=%v", ok, bw, err)
+	}
+	batch1 := []CopyColumnBatch{makeCopyIntBatch([]int64{1, 2}), makeCopyBytesBatch([]string{"a", "b"})}
+	if err := bw.WriteBatch(batch1, 2); err != nil {
+		bw.Close()
+		t.Fatalf("batch1: %v", err)
+	}
+	batch2 := []CopyColumnBatch{makeCopyIntBatch([]int64{3, 2}), makeCopyBytesBatch([]string{"c", "dup"})}
+	if err := bw.WriteBatch(batch2, 2); err == nil {
+		bw.Close()
+		t.Fatal("expected duplicate PK error on batch2")
+	}
+	bw.Close()
+	if err := s.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cnt, err := s.Prepare(ctx, "SELECT COUNT(*) FROM mem_copy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cnt.Close() }()
+	var cur Cursor
+	if err := cnt.QueryInto(ctx, nil, &cur); err != nil {
+		t.Fatal(err)
+	}
+	if !cur.Next() {
+		t.Fatal("expected count row")
+	}
+	if v, _ := cur.Cell(0).Int64(); v != 0 {
+		t.Fatalf("after rollback mem_copy count = %d, want 0", v)
+	}
+	_ = cur.Close()
+
+	// Seam #2: read-only memory transaction refuses BeginCopyBulk fast path.
+	if err := s.Begin(ctx, TxOptions{ReadOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, roOK, roErr := s.BeginCopyBulk(ctx, "mem_copy", []string{"id", "tag"}); roErr != nil || roOK {
+		t.Fatalf("BeginCopyBulk(read-only): ok=%v err=%v, want false/nil", roOK, roErr)
+	}
+	_ = s.Rollback(ctx)
+}

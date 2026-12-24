@@ -700,8 +700,13 @@ func buildCopyInsertSQL(schema, table string, cols []string, rows int) string {
 
 func copyLineError(err error, table string, lineNum int64) *pgError {
 	pg := asPGError(err)
-	if pg.where == "" && lineNum > 0 {
-		pg.where = fmt.Sprintf("COPY %s, line %d", table, lineNum)
+	if pg.where == "" {
+		var withWhere interface{ Where() string }
+		if errors.As(err, &withWhere) {
+			pg.where = withWhere.Where()
+		} else if lineNum > 0 {
+			pg.where = fmt.Sprintf("COPY %s, line %d", table, lineNum)
+		}
 	}
 	return pg
 }
@@ -716,6 +721,22 @@ func copyColumnRetainsBytes(col sqldriver.ColumnInfo) bool {
 	default:
 		return true
 	}
+}
+
+// BackendCopyColumnarConsumer is optionally implemented by a backend session
+// (such as the distributed gateway) to receive COPY FROM STDIN rows decoded
+// through CopyColumnarStage's SWAR columnar pipeline instead of the per-row
+// text/CSV/binary parser.
+type BackendCopyColumnarConsumer interface {
+	BeginCopyColumnar(ctx context.Context, schema, table string, cols []string, colInfos []sqldriver.ColumnInfo, stmt1 BackendStatement) (BackendCopyColumnarWriter, bool, error)
+}
+
+// BackendCopyColumnarWriter consumes column-major COPY batches inside the
+// active transaction. firstLine is the 1-based input line number of row 0 in
+// the batch (accounting for optional HEADER). Close releases reusable scratch.
+type BackendCopyColumnarWriter interface {
+	WriteBatch(ctx context.Context, cols []CopyColumnSlab, rows int, firstLine int64) error
+	Close()
 }
 
 func (s *session) executeCopyFromStdin(cmd *copyCommand) (resultErr error) {
@@ -824,20 +845,41 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) (resultErr error) {
 	}
 
 	// Fast path: stream COPY TEXT/CSV/BINARY directly through CopyColumnarStage
-	// into sql/driver's direct typed bulk overlay writer, bypassing per-row []any
-	// boxing, SQL INSERT AST walking, savepoints, and vibejson tape validation.
-	if cmd.schema != "pg_temp" && startedTx && chunkLimit == 0 && len(cmd.forceNull) == 0 && len(cmd.forceNotNull) == 0 {
-		if bulkSess, ok := s.sql.(interface {
-			BeginCopyBulk(context.Context, string, []string) (*sqldriver.CopyBulkWriter, bool, error)
-		}); ok {
-			if specs, specsOK := copyStageSpecsForColumns(colKinds); specsOK {
-				bulkWriter, eligible, bulkErr := bulkSess.BeginCopyBulk(ctx, cmd.table, cols)
-				if bulkErr != nil {
-					rollbackIfNeeded()
-					return asPGError(bulkErr)
+	// into sql/driver's direct typed bulk overlay writer (including in-memory
+	// and pg_temp tables) or an optional BackendCopyColumnarConsumer (such as
+	// the distributed gateway), bypassing per-row text/CSV/binary parsing.
+	if len(cmd.forceNull) == 0 && len(cmd.forceNotNull) == 0 {
+		if startedTx && chunkLimit == 0 {
+			if bulkSess, ok := s.sql.(interface {
+				BeginCopyBulk(context.Context, string, []string) (*sqldriver.CopyBulkWriter, bool, error)
+			}); ok {
+				if specs, specsOK := copyStageSpecsForColumns(colKinds); specsOK {
+					bulkName := cmd.table
+					if cmd.schema == "pg_temp" {
+						bulkName = "pg_temp." + cmd.table
+					}
+					bulkWriter, eligible, bulkErr := bulkSess.BeginCopyBulk(ctx, bulkName, cols)
+					if bulkErr != nil {
+						rollbackIfNeeded()
+						return asPGError(bulkErr)
+					}
+					if eligible && bulkWriter != nil {
+						return s.executeCopyFromStdinColumnar(ctx, cmd, specs, bulkWriter, nil, &startedTx, job, rowLimit, chunkLimit)
+					}
 				}
-				if eligible && bulkWriter != nil {
-					return s.executeCopyFromStdinColumnar(ctx, cmd, specs, bulkWriter, &startedTx, job, rowLimit)
+			}
+		}
+		if cmd.schema != "pg_temp" && s.sql.State() == sqldriver.SessionInTransaction {
+			if consumer, ok := s.sql.(BackendCopyColumnarConsumer); ok {
+				if specs, specsOK := copyStageSpecsForColumns(colKinds); specsOK {
+					writer, eligible, cErr := consumer.BeginCopyColumnar(ctx, cmd.schema, cmd.table, cols, colInfos, stmt1)
+					if cErr != nil {
+						rollbackIfNeeded()
+						return asPGError(cErr)
+					}
+					if eligible && writer != nil {
+						return s.executeCopyFromStdinColumnar(ctx, cmd, specs, nil, writer, &startedTx, job, rowLimit, chunkLimit)
+					}
 				}
 			}
 		}
@@ -1398,15 +1440,27 @@ func (s *session) executeCopyFromStdinColumnar(
 	cmd *copyCommand,
 	specs []CopyStageColumnSpec,
 	bulkWriter *sqldriver.CopyBulkWriter,
+	consumerWriter BackendCopyColumnarWriter,
 	startedTx *bool,
 	job *dbjob.Job,
 	rowLimit int,
+	chunkLimit int,
 ) error {
-	defer bulkWriter.Close()
+	if bulkWriter != nil {
+		defer bulkWriter.Close()
+	}
+	if consumerWriter != nil {
+		defer consumerWriter.Close()
+	}
 	rollbackIfNeeded := func() {
 		if *startedTx {
 			_ = s.sql.Rollback(context.WithoutCancel(ctx))
 			*startedTx = false
+		}
+	}
+	markFailedIfNeeded := func() {
+		if !*startedTx && s.sql.State() == sqldriver.SessionInTransaction {
+			s.sql.MarkFailed()
 		}
 	}
 	stageFmt := CopyStageText
@@ -1417,8 +1471,19 @@ func (s *session) executeCopyFromStdinColumnar(
 		stageFmt = CopyStageBinary
 	}
 	batchRows := CopyStageBatchRows
+	if consumerWriter != nil && len(specs) > 0 {
+		if maxByParams := maxParameters / len(specs); maxByParams < batchRows {
+			batchRows = maxByParams
+		}
+	}
+	if chunkLimit > 0 && chunkLimit < batchRows {
+		batchRows = chunkLimit
+	}
 	if rowLimit > 0 && rowLimit < batchRows {
 		batchRows = rowLimit
+	}
+	if batchRows < 1 {
+		batchRows = 1
 	}
 	pooled, err := acquireCopyColumnarStage(specs, CopyStageOptions{
 		Format:    stageFmt,
@@ -1437,8 +1502,12 @@ func (s *session) executeCopyFromStdinColumnar(
 	defer releaseCopyColumnarStage(pooled)
 	stage := pooled.stage
 	bulkCols := pooled.bulkCols
-	var rowCount int64
-	lastJobReport := time.Now()
+	var (
+		rowCount      int64
+		chunkRows     int
+		sealed        bool
+		lastJobReport = time.Now()
+	)
 	onBatch := func(cols []CopyColumnSlab, rows int) error {
 		if s.takeCancel() {
 			return s.queryCanceledError()
@@ -1446,7 +1515,7 @@ func (s *session) executeCopyFromStdinColumnar(
 		if err := ctx.Err(); err != nil {
 			return asPGError(err)
 		}
-		if rowLimit > 0 && rowCount+int64(rows) > int64(rowLimit) {
+		if chunkLimit == 0 && rowLimit > 0 && rowCount+int64(rows) > int64(rowLimit) {
 			return newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
 				"COPY FROM on this endpoint is atomic and carries at most %d rows in one transaction; "+
 					"the load was rolled back with nothing written: split it into loads of at most %d rows or SET vibedb.copy_chunk_rows = %d",
@@ -1460,6 +1529,40 @@ func (s *session) executeCopyFromStdinColumnar(
 				return asPGError(e)
 			}
 			lastJobReport = time.Now()
+		}
+		if consumerWriter != nil {
+			firstLine := stage.lineNum - int64(rows) + 1
+			if firstLine < 1 {
+				firstLine = 1
+			}
+			if err := consumerWriter.WriteBatch(ctx, cols, rows, firstLine); err != nil {
+				markFailedIfNeeded()
+				return copyLineError(err, cmd.table, stage.lineNum)
+			}
+			rowCount += int64(rows)
+			chunkRows += rows
+			if chunkLimit > 0 && chunkRows >= chunkLimit {
+				if diskErr := resourceguard.CheckDiskWatermark(); diskErr != nil {
+					return asPGError(diskErr)
+				}
+				if job != nil && !sealed {
+					if e := job.Publish(ctx, uint64(rowCount)); e != nil {
+						return asPGError(e)
+					}
+					sealed = true
+				}
+				if commitErr := s.sql.Commit(ctx); commitErr != nil {
+					*startedTx = false
+					return asPGError(commitErr)
+				}
+				*startedTx = false
+				if beginErr := s.sql.Begin(ctx, sqldriver.TxOptions{}); beginErr != nil {
+					return asPGError(beginErr)
+				}
+				*startedTx = true
+				chunkRows = 0
+			}
+			return nil
 		}
 		for i := range cols {
 			c := &cols[i]
@@ -1502,13 +1605,14 @@ func (s *session) executeCopyFromStdinColumnar(
 					copyErr = copyLineError(finErr, cmd.table, stage.lineNum)
 				}
 			}
-			if copyErr == nil && job != nil {
+			if copyErr == nil && job != nil && !sealed {
 				if e := job.Publish(ctx, uint64(rowCount)); e != nil {
 					copyErr = asPGError(e)
 				}
 			}
 			if copyErr != nil {
 				rollbackIfNeeded()
+				markFailedIfNeeded()
 				return copyErr
 			}
 			if *startedTx {

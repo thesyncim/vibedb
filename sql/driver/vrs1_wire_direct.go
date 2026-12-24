@@ -315,6 +315,14 @@ func (p *Prepared) WriteDirectPGv3(
 	if p.session.state != SessionIdle || p.session.current != nil {
 		return dst, 0, false, nil
 	}
+	if c := p.session.conn; c.memory != nil {
+		return p.WriteMemoryDirectPGv3(ctx, dst, colOIDs, formats, args, flush)
+	} else if c.temps != nil && p.statement.tempOp {
+		if w, n, handled, werr := p.WriteMemoryDirectPGv3(ctx, dst, colOIDs, formats, args, flush); handled || werr != nil {
+			return w, n, handled, werr
+		}
+		return dst, 0, false, nil
+	}
 	width := len(colOIDs)
 	if width == 0 || width > 1664 {
 		return dst, 0, false, nil

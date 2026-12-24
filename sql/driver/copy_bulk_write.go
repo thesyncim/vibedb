@@ -21,6 +21,9 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 	if w == nil || w.closed || rows == 0 {
 		return nil
 	}
+	if w.mem != nil {
+		return w.mem.WriteBatch(cols, rows)
+	}
 	if w.tx.done {
 		return errors.New("vibedb: bulk COPY transaction state is no longer active")
 	}
@@ -495,6 +498,11 @@ func (w *CopyBulkWriter) Close() {
 		return
 	}
 	w.closed = true
+	if w.mem != nil {
+		w.mem.Close()
+		w.mem = nil
+		return
+	}
 	w.orderIdx = nil
 	w.docBuf = nil
 	w.keyBuf = nil
