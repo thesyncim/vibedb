@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/bits"
 	"slices"
+	"sync/atomic"
 
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
@@ -1285,6 +1286,22 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 		}
 	}
 
+	// O(T + C) flat chunk-bitset accumulator avoids O(T * C) repeated
+	// unionPrimaryExactRangeMasks merges across many distinct index terms.
+	bs, bsSlot := acquireExactRangeBitset()
+	useBitset := true
+	releaseBS := func() {
+		releaseExactRangeBitset(bs, bsSlot)
+	}
+
+	flushBitset := func() {
+		if !useBitset {
+			return
+		}
+		acc, _ = bs.drain(acc[:0])
+		useBitset = false
+	}
+
 	noOverlay := epoch.termRecordCount.Load() == 0 && epoch.tileRecordCount.Load() == 0
 	if noOverlay {
 		// Post-fold fast path: the resident leaf iterator already hands back
@@ -1299,26 +1316,90 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 			}
 			iterator := leaf.view.Range(lower, upper)
 			leafHit := false
+			firstInLeaf := true
+			var lastInLeaf []byte
 			for {
 				key, match, next := iterator.Next()
 				if !next {
 					break
 				}
 				leafHit = true
-				if !bytes.Equal(last, key) {
+				lastInLeaf = key
+				// Within one resident leaf, Range yields strictly distinct
+				// ascending keys; only the first key of a subsequent leaf can
+				// repeat the previous leaf's trailing split key.
+				if !firstInLeaf || !bytes.Equal(last, key) {
 					if terms == primaryExactRangeMaxTerms {
 						workspace.rangeProbe = probe
 						workspace.rangeAcc = acc
 						workspace.rangeMerge = merge
 						workspace.rangeLast = last
 						workspace.lastProbe = IndexProbeStats{}
+						releaseBS()
 						return dst, false, nil
 					}
-					last = append(last[:0], key...)
 					terms++
 				}
-				probe = probe[:0]
+				firstInLeaf = false
 				maskIt := match.MaskIterator()
+				if useBitset {
+					for {
+						tileID, mask, ok := maskIt.Next()
+						if !ok {
+							break
+						}
+						if mask.Chunk != 0 || mask.Bits == 0 ||
+							mask.Bits&^epoch.live.word(tileID) != 0 {
+							releaseBS()
+							return dst, false, storeio.ErrPrimaryExactIndexCorrupt
+						}
+						if mergeWork >= primaryExactRangeMaxMaskMergeWork {
+							workspace.rangeProbe = probe
+							workspace.rangeAcc = acc
+							workspace.rangeMerge = merge
+							workspace.rangeLast = last
+							workspace.lastProbe = IndexProbeStats{}
+							releaseBS()
+							return dst, false, nil
+						}
+						mergeWork++
+						if !bs.add(tileID, mask.Bits) {
+							flushBitset()
+							probe = append(probe[:0], store.Mask{Chunk: tileID, Bits: mask.Bits})
+							for {
+								tid2, m2, ok2 := maskIt.Next()
+								if !ok2 {
+									break
+								}
+								if m2.Chunk != 0 || m2.Bits == 0 ||
+									m2.Bits&^epoch.live.word(tid2) != 0 {
+									releaseBS()
+									return dst, false, storeio.ErrPrimaryExactIndexCorrupt
+								}
+								probe = append(probe, store.Mask{Chunk: tid2, Bits: m2.Bits})
+							}
+							remainingWork := primaryExactRangeMaxMaskMergeWork - mergeWork
+							if len(acc) > remainingWork || len(probe) > remainingWork-len(acc) {
+								workspace.rangeProbe = probe
+								workspace.rangeAcc = acc
+								workspace.rangeMerge = merge
+								workspace.rangeLast = last
+								workspace.lastProbe = IndexProbeStats{}
+								return dst, false, nil
+							}
+							mergeWork += len(acc) + len(probe)
+							if len(acc) == 0 {
+								acc, probe = probe, acc[:0]
+							} else {
+								merge = unionPrimaryExactRangeMasks(merge[:0], acc, probe)
+								acc, merge = merge, acc[:0]
+							}
+							break
+						}
+					}
+					continue
+				}
+				probe = probe[:0]
 				for {
 					tileID, mask, ok := maskIt.Next()
 					if !ok {
@@ -1326,6 +1407,7 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 					}
 					if mask.Chunk != 0 || mask.Bits == 0 ||
 						mask.Bits&^epoch.live.word(tileID) != 0 {
+						releaseBS()
 						return dst, false, storeio.ErrPrimaryExactIndexCorrupt
 					}
 					probe = append(probe, store.Mask{Chunk: tileID, Bits: mask.Bits})
@@ -1351,6 +1433,7 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 				}
 			}
 			if leafHit {
+				last = append(last[:0], lastInLeaf...)
 				postingPages++
 			}
 		}
@@ -1372,6 +1455,31 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 				return false, err
 			}
 			postingPages += workspace.lastProbe.PostingPages
+			if useBitset {
+				for _, m := range probe {
+					if mergeWork >= primaryExactRangeMaxMaskMergeWork {
+						return false, nil
+					}
+					mergeWork++
+					if !bs.add(m.Chunk, m.Bits) {
+						flushBitset()
+						remainingWork := primaryExactRangeMaxMaskMergeWork - mergeWork
+						if len(acc) > remainingWork || len(probe) > remainingWork-len(acc) {
+							return false, nil
+						}
+						mergeWork += len(acc) + len(probe)
+						if len(acc) == 0 {
+							acc, probe = probe, acc[:0]
+						} else {
+							merge = unionPrimaryExactRangeMasks(merge[:0], acc, probe)
+							acc, merge = merge, acc[:0]
+						}
+						break
+					}
+				}
+				terms++
+				return true, nil
+			}
 			remainingWork := primaryExactRangeMaxMaskMergeWork - mergeWork
 			if len(acc) > remainingWork || len(probe) > remainingWork-len(acc) {
 				return false, nil
@@ -1401,6 +1509,7 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 				}
 				bounded, err := appendTerm(key)
 				if err != nil {
+					releaseBS()
 					return dst, false, err
 				}
 				if !bounded {
@@ -1438,6 +1547,7 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 				}
 				bounded, err := appendTerm(key)
 				if err != nil {
+					releaseBS()
 					return dst, false, err
 				}
 				if !bounded {
@@ -1472,6 +1582,7 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 				probe[:0], workspace, indexID, truncKey,
 			)
 			if err != nil {
+				releaseBS()
 				return dst, false, err
 			}
 			if len(probe) != 0 {
@@ -1484,21 +1595,56 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 					return dst, false, nil
 				}
 				postingPages += workspace.lastProbe.PostingPages
-				remainingWork := primaryExactRangeMaxMaskMergeWork - mergeWork
-				if len(acc) > remainingWork || len(probe) > remainingWork-len(acc) {
-					workspace.rangeProbe = probe
-					workspace.rangeAcc = acc
-					workspace.rangeMerge = merge
-					workspace.rangeLast = last
-					workspace.lastProbe = IndexProbeStats{}
-					return dst, false, nil
-				}
-				mergeWork += len(acc) + len(probe)
-				if len(acc) == 0 {
-					acc, probe = probe, acc[:0]
+				if useBitset {
+					for _, m := range probe {
+						if mergeWork >= primaryExactRangeMaxMaskMergeWork {
+							workspace.rangeProbe = probe
+							workspace.rangeAcc = acc
+							workspace.rangeMerge = merge
+							workspace.rangeLast = last
+							workspace.lastProbe = IndexProbeStats{}
+							return dst, false, nil
+						}
+						mergeWork++
+						if !bs.add(m.Chunk, m.Bits) {
+							flushBitset()
+							remainingWork := primaryExactRangeMaxMaskMergeWork - mergeWork
+							if len(acc) > remainingWork || len(probe) > remainingWork-len(acc) {
+								workspace.rangeProbe = probe
+								workspace.rangeAcc = acc
+								workspace.rangeMerge = merge
+								workspace.rangeLast = last
+								workspace.lastProbe = IndexProbeStats{}
+								return dst, false, nil
+							}
+							mergeWork += len(acc) + len(probe)
+							if len(acc) == 0 {
+								acc, probe = probe, acc[:0]
+							} else {
+								merge = unionPrimaryExactRangeMasks(merge[:0], acc, probe)
+								acc, merge = merge, acc[:0]
+							}
+							break
+						}
+					}
 				} else {
-					merge = unionPrimaryExactRangeMasks(merge[:0], acc, probe)
-					acc, merge = merge, acc[:0]
+					remainingWork := primaryExactRangeMaxMaskMergeWork - mergeWork
+					if len(acc) > remainingWork || len(probe) > remainingWork-len(acc) {
+						workspace.rangeProbe = probe
+						workspace.rangeAcc = acc
+						workspace.rangeMerge = merge
+						workspace.rangeLast = last
+						workspace.lastProbe = IndexProbeStats{}
+						releaseBS()
+						return dst, false, nil
+					}
+					mergeWork += len(acc) + len(probe)
+					if len(acc) == 0 {
+						acc, probe = probe, acc[:0]
+					} else {
+						merge = unionPrimaryExactRangeMasks(merge[:0], acc, probe)
+						acc, merge = merge, acc[:0]
+					}
 				}
 				terms++
 			}
@@ -1509,6 +1655,13 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 	workspace.rangeAcc = acc
 	workspace.rangeMerge = merge
 	workspace.rangeLast = last
+	if useBitset {
+		out, stats := bs.drain(dst)
+		stats.PostingPages = postingPages
+		workspace.lastProbe = stats
+		releaseBS()
+		return out, true, nil
+	}
 	stats := IndexProbeStats{PostingPages: postingPages}
 	for _, mask := range acc {
 		if mask.Bits == 0 {
@@ -1518,6 +1671,7 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 		stats.CandidateChunks++
 	}
 	workspace.lastProbe = stats
+	releaseBS()
 	return append(dst, acc...), true, nil
 }
 
@@ -1531,6 +1685,35 @@ type ExactPrefixBitsetScratch struct {
 }
 
 const exactPrefixBitsetMaxTiles = 65536
+
+const exactRangeBitsetSlotsCount = 16
+
+var exactRangeBitsetSlots [exactRangeBitsetSlotsCount]atomic.Pointer[ExactPrefixBitsetScratch]
+
+func acquireExactRangeBitset() (*ExactPrefixBitsetScratch, int) {
+	for i := range exactRangeBitsetSlots {
+		if bs := exactRangeBitsetSlots[i].Swap(nil); bs != nil {
+			bs.reset()
+			return bs, i
+		}
+	}
+	return &ExactPrefixBitsetScratch{}, -1
+}
+
+func releaseExactRangeBitset(bs *ExactPrefixBitsetScratch, slot int) {
+	if bs == nil {
+		return
+	}
+	bs.reset()
+	if slot >= 0 && slot < exactRangeBitsetSlotsCount && exactRangeBitsetSlots[slot].CompareAndSwap(nil, bs) {
+		return
+	}
+	for i := range exactRangeBitsetSlots {
+		if exactRangeBitsetSlots[i].CompareAndSwap(nil, bs) {
+			return
+		}
+	}
+}
 
 func (sc *ExactPrefixBitsetScratch) reset() {
 	for _, id := range sc.touched {
@@ -1571,7 +1754,16 @@ func (sc *ExactPrefixBitsetScratch) drain(dst []store.Mask) ([]store.Mask, Index
 	if len(sc.touched) == 0 {
 		return dst, IndexProbeStats{}
 	}
-	slices.Sort(sc.touched)
+	sorted := true
+	for i := 1; i < len(sc.touched); i++ {
+		if sc.touched[i] < sc.touched[i-1] {
+			sorted = false
+			break
+		}
+	}
+	if !sorted {
+		slices.Sort(sc.touched)
+	}
 	var stats IndexProbeStats
 	for _, id := range sc.touched {
 		bitsWord := sc.bits[id]
