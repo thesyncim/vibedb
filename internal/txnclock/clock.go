@@ -387,3 +387,21 @@ func (c *Clock) nextWrite() (uint64, bool) {
 	}
 	return c.revision, true
 }
+
+// AdvanceNoActive folds delta committed writes recorded while no transaction
+// was active into revision with saturating arithmetic. Callers must hold their
+// table lock exclusively and guarantee len(c.Active) == 0 during those writes.
+func (c *Clock) AdvanceNoActive(delta uint64) {
+	if delta == 0 || c.revisionStopped {
+		return
+	}
+	if c.revision > maxRevision-delta {
+		c.revision = maxRevision
+	} else {
+		c.revision += delta
+	}
+	if len(c.Active) == 0 {
+		c.Writes = nil
+		c.historyFloor = 0
+	}
+}

@@ -1,6 +1,8 @@
 package driver
 
 import (
+	"sync/atomic"
+
 	"github.com/thesyncim/vibedb/internal/txnclock"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -32,13 +34,39 @@ type txConflictClock struct {
 	wide           bool
 	clock          txnclock.Clock
 	driverArmed    bool
+	hasActive      atomic.Bool
+	pendingAtomic  atomic.Uint64
 	writes         map[uint64]uint64
 	active         map[uint64]uint32
+}
+
+func (c *txConflictClock) flushPendingAtomic() {
+	if c.pendingAtomic.Load() == 0 {
+		return
+	}
+	if delta := c.pendingAtomic.Swap(0); delta != 0 {
+		c.armDriver()
+		c.clock.AdvanceNoActive(delta)
+		c.syncView()
+	}
+}
+
+// recordWriteNoActiveAtomic records one committed write while the caller holds
+// db.mu.RLock() instead of db.mu.Lock() whenever no transaction is active on
+// this table. Returns false if an active transaction requires the caller to
+// record the key under db.mu.Lock() or pendingConflicts.
+func (c *txConflictClock) recordWriteNoActiveAtomic() bool {
+	if c.hasActive.Load() {
+		return false
+	}
+	c.pendingAtomic.Add(1)
+	return true
 }
 
 func (c *txConflictClock) syncView() {
 	c.writes = c.clock.Writes
 	c.active = c.clock.Active
+	c.hasActive.Store(len(c.clock.Active) != 0)
 }
 
 func (c *txConflictClock) armDriver() {
@@ -50,6 +78,7 @@ func (c *txConflictClock) armDriver() {
 }
 
 func (c *txConflictClock) begin() uint64 {
+	c.flushPendingAtomic()
 	if c.clock.Active == nil && c.singleRevision != nil {
 		c.clock.Active, c.singleRevision = c.singleRevision, nil
 	}
@@ -65,18 +94,22 @@ func (c *txConflictClock) conflict(
 	begin uint64,
 	keys []string,
 ) (key string, historyOverflow, conflict bool) {
+	c.flushPendingAtomic()
 	return c.clock.Conflict(begin, keys)
 }
 
 func (c *txConflictClock) changedSince(begin uint64) bool {
+	c.flushPendingAtomic()
 	return c.clock.ChangedSince(begin)
 }
 
 func (c *txConflictClock) observe() uint64 {
+	c.flushPendingAtomic()
 	return c.clock.Observe()
 }
 
 func (c *txConflictClock) finish(begin uint64) {
+	c.flushPendingAtomic()
 	active := c.clock.Active
 	c.clock.Finish(begin)
 	if c.clock.Active == nil {
@@ -92,6 +125,7 @@ func (c *txConflictClock) recordKeys(keys []string) {
 	if len(keys) == 0 {
 		return
 	}
+	c.flushPendingAtomic()
 	c.armDriver()
 	c.clock.RecordKeys(keys)
 	c.syncView()
@@ -101,12 +135,14 @@ func (c *txConflictClock) recordBinary(keys txnclock.BinaryKeys) {
 	if keys == nil || keys.Len() == 0 {
 		return
 	}
+	c.flushPendingAtomic()
 	c.armDriver()
 	c.clock.RecordBinary(keys)
 	c.syncView()
 }
 
 func (c *txConflictClock) recordWriteIfNoActive() bool {
+	c.flushPendingAtomic()
 	c.armDriver()
 	if !c.clock.RecordWriteIfNoActive() {
 		return false
