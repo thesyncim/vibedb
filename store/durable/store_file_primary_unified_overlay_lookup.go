@@ -88,6 +88,77 @@ func (o *primaryUnifiedOverlay) lookupWithWide(
 	return nil, primaryUnifiedOverlayMissing, 0, false
 }
 
+// lookupPending returns the newest unfolded overlay record for key. Writers
+// holding the current routed leaf must use this instead of lookup: after a
+// non-recycling fold at generation G, o.folded == G and o.buckets is cleared,
+// while o.heads retains records at G for historical readers at G.
+func (o *primaryUnifiedOverlay) lookupPending(
+	bucket storeio.BucketID, hash uint64, key []byte,
+) ([]byte, primaryUnifiedOverlayDisposition, uint8) {
+	value, disposition, slot, _ := o.lookupPendingWithWide(bucket, hash, key)
+	return value, disposition, slot
+}
+
+func (o *primaryUnifiedOverlay) lookupPendingWithWide(
+	bucket storeio.BucketID, hash uint64, key []byte,
+) ([]byte, primaryUnifiedOverlayDisposition, uint8, bool) {
+	if o == nil || o.count.Load() == 0 {
+		return nil, primaryUnifiedOverlayMissing, 0, false
+	}
+	head := o.heads[hash&(primaryUnifiedOverlayTable-1)].Load()
+	if head == 0 {
+		return nil, primaryUnifiedOverlayMissing, 0, false
+	}
+	globalStale := o.folded.Load()
+	stale := globalStale
+	if o.hasBucketFold.Load() {
+		if slot, found := o.bucketSlot(bucket); found {
+			if bStale := o.buckets[slot].foldedGen.Load(); bStale > stale {
+				stale = bStale
+			}
+		}
+	}
+	records := o.records
+	arena := o.arena
+	arenaLen := uint64(len(arena))
+	bucket32 := uint32(bucket)
+	keyLen := uint16(len(key))
+	for head != 0 {
+		record := &records[head-1]
+		if record.generation <= globalStale {
+			break
+		}
+		if record.generation <= stale {
+			head = record.previous
+			continue
+		}
+		if record.hash == hash &&
+			record.bucket == bucket32 &&
+			record.keyLen == keyLen &&
+			uint64(record.keyOffset)+uint64(record.keyLen) <= arenaLen &&
+			bytes.Equal(
+				arena[record.keyOffset:uint32(record.keyOffset)+uint32(record.keyLen)],
+				key,
+			) {
+			end := uint64(record.valueOff) + uint64(record.valueLen)
+			if end > arenaLen {
+				return nil, primaryUnifiedOverlayMissing, 0, false
+			}
+			wide := record.reservationWide != 0
+			if record.kind == primaryUnifiedOverlayDelete {
+				return nil, primaryUnifiedOverlayDeleted, record.slot, wide
+			}
+			if record.kind != primaryUnifiedOverlayPut {
+				return nil, primaryUnifiedOverlayMissing, 0, false
+			}
+			return arena[record.valueOff:uint32(end):uint32(end)],
+				primaryUnifiedOverlayValue, record.slot, wide
+		}
+		head = record.previous
+	}
+	return nil, primaryUnifiedOverlayMissing, 0, false
+}
+
 // pendingKeyReservationWide reports the newest pending fold shape for key.
 // Absence means the immutable base is still the final shape and therefore has
 // no conservative wide charge. This intentionally ignores folded generations:
