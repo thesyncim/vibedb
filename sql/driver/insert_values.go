@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -31,7 +32,9 @@ type valuesInsert struct {
 	// has no primary key.
 	memory *tempTable
 	// flatPlan caches the single-pass direct encoding/validation plan for fixed-schema VALUES inserts.
-	flatPlan FlatInsertPlan
+	flatPlan   FlatInsertPlan
+	tsvScratch pgfts.TSVector
+	tsvBuf     []byte
 }
 
 func (f *valuesInsert) row(row *sqlast.InsertRow) ([]byte, string, error) {
@@ -117,7 +120,27 @@ func (f *valuesInsert) encode(row *sqlast.InsertRow) ([]byte, error) {
 		return operandDocument(f.statement, row.Values[0], f.args)
 	}
 	if len(row.Exprs) > 0 {
-		return encodeFlatInsertDocumentWithExprs(f.statement.SQL(), f.insert, row, f.args, limit, f.rows.env, meta)
+		var arena []byte
+		if f.documents != nil {
+			arena = *f.documents
+		}
+		start := len(arena)
+		arena, err := encodeFlatInsertDocumentWithExprsInto(
+			arena, f.statement.InsertFlatFieldOrdinals(),
+			f.statement.SQL(), f.insert, row, f.args, limit, f.rows.env, meta,
+			&f.tsvScratch, &f.tsvBuf,
+		)
+		if f.documents != nil {
+			if err != nil {
+				*f.documents = arena[:start]
+				return nil, err
+			}
+			*f.documents = arena
+		}
+		if err != nil {
+			return nil, err
+		}
+		return arena[start:len(arena):len(arena)], nil
 	}
 	var arena []byte
 	if f.documents != nil {
