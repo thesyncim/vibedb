@@ -11,6 +11,14 @@ func (c *Table) putPrimary(
 	key []byte,
 	src []byte,
 ) (created bool, err error) {
+	return c.putPrimaryTyped(key, src, nil)
+}
+
+func (c *Table) putPrimaryTyped(
+	key []byte,
+	src []byte,
+	typedCols []ExactTypedColumn,
+) (created bool, err error) {
 	c.writer.Lock()
 	var generation uint64
 	var journalTarget uint64
@@ -34,6 +42,15 @@ func (c *Table) putPrimary(
 			c.durabilityWait.Done()
 		}
 	}()
+	if len(typedCols) > 0 {
+		sc := c.exactTermScratch()
+		sc.pendingTyped = typedCols
+		sc.pendingTypedActive = true
+		defer func() {
+			sc.pendingTyped = nil
+			sc.pendingTypedActive = false
+		}()
+	}
 	if ownerErr := c.rejectCheckpointGroupOwner(); ownerErr != nil {
 		return false, ownerErr
 	}

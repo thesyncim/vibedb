@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"math/bits"
 	"strconv"
 	"unicode/utf16"
@@ -13,6 +14,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
+	vibejsonsimd "github.com/thesyncim/vibejson/simd"
 )
 
 const (
@@ -73,11 +75,63 @@ type exactPlanIndex struct {
 type ExactIndexPlan struct {
 	colCount   int
 	indexCount int
+	flatOnly   bool
 	tokenArena []byte
 	trieNodes  []exactTrieNode
 	trieEdges  []exactTrieEdge
 	dagNodes   []exactDAGNode
 	indexes    []exactPlanIndex
+}
+
+// ExactTypedKind identifies the scalar type stored in an ExactTypedColumn.
+type ExactTypedKind uint8
+
+const (
+	ExactTypedNull ExactTypedKind = iota
+	ExactTypedBool
+	ExactTypedInt64
+	ExactTypedFloat64
+	ExactTypedText
+	ExactTypedBytes
+)
+
+// ExactTypedColumn carries one pre-extracted flat top-level SQL column value
+// for zero-JSON-parse exact-index term encoding.
+type ExactTypedColumn struct {
+	Name  string
+	Kind  ExactTypedKind
+	I64   int64
+	F64   float64
+	Bool  bool
+	Text  string
+	Bytes []byte
+}
+
+// IsFlatOnly reports whether every indexed path in p is a single-segment
+// top-level JSON object key eligible for direct typed-column encoding.
+func (p *ExactIndexPlan) IsFlatOnly() bool {
+	return p != nil && p.flatOnly
+}
+
+// TopLevelColID resolves a top-level column name to its compact trie leaf ID
+// (0..63). Returns (-1, false) if name is not indexed or p has nested paths.
+func (p *ExactIndexPlan) TopLevelColID(name string) (int, bool) {
+	if p == nil || !p.flatOnly || len(p.trieNodes) == 0 {
+		return -1, false
+	}
+	root := &p.trieNodes[0]
+	end := root.edgeStart + root.edgeCount
+	for ei := root.edgeStart; ei < end; ei++ {
+		e := &p.trieEdges[ei]
+		tok := p.tokenArena[e.tokOff : e.tokOff+e.tokLen]
+		if len(tok) == len(name) && string(tok) == name {
+			child := &p.trieNodes[e.child]
+			if child.leafCol >= 0 {
+				return int(child.leafCol), true
+			}
+		}
+	}
+	return -1, false
 }
 
 // ColCount returns the number of unique indexed leaf JSON paths (0..64).
@@ -228,9 +282,18 @@ func CompileExactIndexPlan(indexes []*store.ExactIndex) (*ExactIndexPlan, error)
 		}
 	}
 
+	flatOnly := len(flatNodes) > 1
+	for i := 1; i < len(flatNodes); i++ {
+		if flatNodes[i].edgeCount != 0 || flatNodes[i].leafCol < 0 {
+			flatOnly = false
+			break
+		}
+	}
+
 	return &ExactIndexPlan{
 		colCount:   colCount,
 		indexCount: len(indexes),
+		flatOnly:   flatOnly,
 		tokenArena: tokenArena,
 		trieNodes:  flatNodes,
 		trieEdges:  flatEdges,
@@ -546,21 +609,23 @@ func (p *ExactIndexPlan) ComputeChangedMask(oldSc, newSc *ExactExtractScratch) u
 // ExactTermScratch holds reusable memoization arenas for shared-prefix DAG
 // canonical term encoding (0 B/op, 0 allocs/op warm).
 type ExactTermScratch struct {
-	compBuf      []byte
-	compOff      [MaxExactTrieCols]int32
-	compLen      [MaxExactTrieCols]int32
-	compState    [MaxExactTrieCols]uint8 // 0=uncomputed, 1=valid, 2=non-scalar/missing, 3=error
-	dagBuf       []byte
-	dagOff       []int32
-	dagLen       []int32
-	dagState     []uint8 // 0=uncomputed, 1=valid, 2=oversized
-	termOut      [storeio.IndexTermMaxKeyBytes]byte
-	dagStack     [store.MaxIndexColumns]int32
-	extractSc    ExactExtractScratch
-	oldExtractSc ExactExtractScratch
-	newExtractSc ExactExtractScratch
-	oldTermSc    *ExactTermScratch
-	newTermSc    *ExactTermScratch
+	compBuf            []byte
+	compOff            [MaxExactTrieCols]int32
+	compLen            [MaxExactTrieCols]int32
+	compState          [MaxExactTrieCols]uint8 // 0=uncomputed, 1=valid, 2=non-scalar/missing, 3=error
+	dagBuf             []byte
+	dagOff             []int32
+	dagLen             []int32
+	dagState           []uint8 // 0=uncomputed, 1=valid, 2=oversized
+	termOut            [storeio.IndexTermMaxKeyBytes]byte
+	dagStack           [store.MaxIndexColumns]int32
+	extractSc          ExactExtractScratch
+	oldExtractSc       ExactExtractScratch
+	newExtractSc       ExactExtractScratch
+	oldTermSc          *ExactTermScratch
+	newTermSc          *ExactTermScratch
+	pendingTyped       []ExactTypedColumn
+	pendingTypedActive bool
 }
 
 func (ts *ExactTermScratch) resetForPlan(p *ExactIndexPlan, presentMask uint64) {
@@ -711,10 +776,146 @@ func (p *ExactIndexPlan) EncodeIndexTermInto(
 	return p.materializeDAGTerm(pi.dagPath[n-1], ts)
 }
 
+// prepareTypedComponentsInto populates ts's component memoization arena directly
+// from pre-extracted flat SQL columns (zero JSON parsing, 0 B/op warm).
+// Returns ok=false if p has nested paths or any indexed column carries an
+// unsupported type, NaN/Inf, or invalid UTF-8. Duplicate column names follow
+// last-wins semantics matching vibejson.
+func (p *ExactIndexPlan) prepareTypedComponentsInto(
+	cols []ExactTypedColumn,
+	ts *ExactTermScratch,
+) (presentMask uint64, ok bool) {
+	if p == nil || ts == nil || !p.flatOnly {
+		return 0, false
+	}
+	var lastIdx [MaxExactTrieCols]int32
+	var seenMask uint64
+	for i := range cols {
+		colID, found := p.TopLevelColID(cols[i].Name)
+		if !found {
+			continue
+		}
+		bit := uint64(1) << uint(colID)
+		seenMask |= bit
+		lastIdx[colID] = int32(i)
+	}
+	ts.resetForPlan(p, seenMask)
+	var numBuf [32]byte
+	for mask := seenMask; mask != 0; {
+		colID := bits.TrailingZeros64(mask)
+		mask &= mask - 1
+		c := &cols[lastIdx[colID]]
+		start := len(ts.compBuf)
+		var encOK bool
+		switch c.Kind {
+		case ExactTypedNull:
+			ts.compBuf, encOK = orderedkey.AppendNull(ts.compBuf, orderedkey.Ascending)
+		case ExactTypedBool:
+			ts.compBuf, encOK = orderedkey.AppendBool(ts.compBuf, c.Bool, orderedkey.Ascending)
+		case ExactTypedInt64:
+			ts.compBuf = orderedkey.AppendInt64Ascending(ts.compBuf, c.I64)
+			encOK = true
+		case ExactTypedFloat64:
+			if math.IsNaN(c.F64) || math.IsInf(c.F64, 0) {
+				ts.compBuf = ts.compBuf[:start]
+				return 0, false
+			}
+			numBytes, fmtOK := vibejsonsimd.AppendFloat64(numBuf[:0], c.F64)
+			if !fmtOK {
+				ts.compBuf = ts.compBuf[:start]
+				return 0, false
+			}
+			ts.compBuf, encOK = orderedkey.AppendNumber(ts.compBuf, numBytes, orderedkey.Ascending)
+		case ExactTypedText:
+			ts.compBuf, encOK = orderedkey.AppendStringString(ts.compBuf, c.Text, orderedkey.Ascending)
+		case ExactTypedBytes:
+			ts.compBuf, encOK = orderedkey.AppendString(ts.compBuf, c.Bytes, orderedkey.Ascending)
+		default:
+			ts.compBuf = ts.compBuf[:start]
+			return 0, false
+		}
+		if !encOK {
+			ts.compBuf = ts.compBuf[:start]
+			return 0, false
+		}
+		compLen := len(ts.compBuf) - start
+		if compLen >= storeio.IndexTermMaxKeyBytes {
+			ts.compBuf = ts.compBuf[:start]
+			ts.compState[colID] = 3
+			continue
+		}
+		ts.compOff[colID] = int32(start)
+		ts.compLen[colID] = int32(compLen)
+		ts.compState[colID] = 1
+	}
+	return seenMask, true
+}
+
+// encodePreloadedIndexTermInto materializes indexID's canonical term from a
+// component arena already filled by prepareTypedComponentsInto.
+func (p *ExactIndexPlan) encodePreloadedIndexTermInto(
+	indexID int,
+	ts *ExactTermScratch,
+) ([]byte, bool, error) {
+	pi := &p.indexes[indexID]
+	n := 0
+	for ci := 0; ci < int(pi.arity); ci++ {
+		col := int(pi.cols[ci])
+		switch ts.compState[col] {
+		case 1:
+			n = ci + 1
+		case 3:
+			return nil, false, fmt.Errorf("%w: exact term exceeds ordered-primary bound", ErrPrimaryCutoverUnsupported)
+		default:
+			goto done
+		}
+	}
+done:
+	if n == 0 {
+		return nil, false, nil
+	}
+	return p.materializeDAGTerm(pi.dagPath[n-1], ts)
+}
+
+// EncodeFromTypedColumnsInto encodes canonical exact-index terms for all
+// indexes directly from pre-extracted flat SQL column values through the
+// shared-prefix DAG — zero JSON parsing and 0 B/op, 0 allocs/op warm.
+//
+// Returns ok=false (fail closed) if p is nil, contains any nested JSONB path
+// (!p.IsFlatOnly()), or encounters an unsupported column kind, NaN/Inf, or
+// invalid UTF-8. Borrowed term slices passed to emit are only valid until the
+// next index iteration.
+func (p *ExactIndexPlan) EncodeFromTypedColumnsInto(
+	cols []ExactTypedColumn,
+	sc *ExactTermScratch,
+	emit func(indexID int, term []byte) error,
+) (ok bool, err error) {
+	if p == nil || sc == nil || !p.flatOnly {
+		return false, nil
+	}
+	if _, ok = p.prepareTypedComponentsInto(cols, sc); !ok {
+		return false, nil
+	}
+	for indexID := range p.indexes {
+		term, present, encErr := p.encodePreloadedIndexTermInto(indexID, sc)
+		if encErr != nil {
+			return true, encErr
+		}
+		if present && emit != nil {
+			if emitErr := emit(indexID, term); emitErr != nil {
+				return true, emitErr
+			}
+		}
+	}
+	return true, nil
+}
+
 // PlanMutationInto extracts oldRaw and newRaw in at most one trie pass each,
 // skips untouched indexes with a single (changedMask & idx.colMask) == 0 check,
 // and emits canonical (indexID, term, add) deltas using shared-prefix DAG
-// memoization. Returns the number of indexes evaluated. Allocates 0 B/op warm.
+// memoization. When sc.pendingTypedActive is set for a flat-only plan, new-row
+// JSON extraction is bypassed entirely in favor of sc.pendingTyped.
+// Returns the number of indexes evaluated. Allocates 0 B/op warm.
 func (p *ExactIndexPlan) PlanMutationInto(
 	oldRaw, newRaw []byte,
 	found, deleting bool,
@@ -734,15 +935,23 @@ func (p *ExactIndexPlan) PlanMutationInto(
 			return 0, err
 		}
 	}
+	newTyped := false
 	if !deleting {
-		newMask, err = p.ExtractFieldsInto(newRaw, &sc.newExtractSc)
-		if err != nil {
-			return 0, err
+		if sc.pendingTypedActive && p.flatOnly {
+			if _, ok := p.prepareTypedComponentsInto(sc.pendingTyped, sc.newTermSc); ok {
+				newTyped = true
+			}
+		}
+		if !newTyped {
+			newMask, err = p.ExtractFieldsInto(newRaw, &sc.newExtractSc)
+			if err != nil {
+				return 0, err
+			}
 		}
 	}
 
 	var changedMask uint64
-	if found && !deleting {
+	if found && !deleting && !newTyped {
 		changedMask = p.ComputeChangedMask(&sc.oldExtractSc, &sc.newExtractSc)
 		if changedMask == 0 {
 			return 0, nil
@@ -754,7 +963,7 @@ func (p *ExactIndexPlan) PlanMutationInto(
 	if found {
 		sc.oldTermSc.resetForPlan(p, oldMask)
 	}
-	if !deleting {
+	if !deleting && !newTyped {
 		sc.newTermSc.resetForPlan(p, newMask)
 	}
 
@@ -772,7 +981,11 @@ func (p *ExactIndexPlan) PlanMutationInto(
 			}
 		}
 		if !deleting {
-			newTerm, newPresent, err = p.EncodeIndexTermInto(indexID, &sc.newExtractSc, sc.newTermSc)
+			if newTyped {
+				newTerm, newPresent, err = p.encodePreloadedIndexTermInto(indexID, sc.newTermSc)
+			} else {
+				newTerm, newPresent, err = p.EncodeIndexTermInto(indexID, &sc.newExtractSc, sc.newTermSc)
+			}
 			if err != nil {
 				return evaluated, err
 			}
@@ -792,6 +1005,32 @@ func (p *ExactIndexPlan) PlanMutationInto(
 		}
 	}
 	return evaluated, nil
+}
+
+// PutWithTypedColumns inserts or replaces key with canonical JSON document src
+// while feeding pre-extracted typed SQL columns directly into ExactIndexPlan's
+// shared-prefix DAG encoder, bypassing JSON re-parsing on eligible flat-only
+// indexed tables. Falls back cleanly to Put on columnar, unindexed, queued,
+// nested-JSONB, >64-column, or leaf-split paths.
+func (c *Table) PutWithTypedColumns(
+	key, src []byte,
+	cols []ExactTypedColumn,
+) (created bool, err error) {
+	if c == nil {
+		return false, ErrClosed
+	}
+	if len(cols) == 0 || !c.primaryExactReady.Load() || c.isColumnar() ||
+		(len(src) > 0 && c.shouldQueuePrimaryMutation(key, src)) {
+		return c.Put(key, src)
+	}
+	if err := c.rejectCheckpointGroupOwner(); err != nil {
+		return false, err
+	}
+	created, err = c.putPrimaryTyped(key, src, cols)
+	if errors.Is(err, ErrPrimaryLeafSplitRequired) {
+		return c.putPrimaryWithSplit(key, src)
+	}
+	return created, err
 }
 
 // DeriveLeafTermsInto extracts and encodes canonical exact-index terms for all

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 func TestExecSimpleInsertTemplateCacheParityAndInvalidation(t *testing.T) {
@@ -265,5 +267,199 @@ func TestSimpleInsertDirectGenAndNoKeyMap(t *testing.T) {
 	// Literal kind mismatch must fall back cleanly instead of reusing the cached int plan.
 	if _, err := c.ExecContext(ctx, `INSERT INTO items (id, grp, val, body) VALUES (999, 'not_an_int', 1, 'bad type')`, nil); err == nil {
 		t.Fatal("expected error for mismatched literal kind on grp")
+	}
+}
+
+func TestSimpleInsertTypedTupleExactIndexBypassEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "typed_bypass.vdb")
+	openConn := func() *conn {
+		t.Helper()
+		rawConn, err := (Driver{}).Open(dbPath)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		return rawConn.(*conn)
+	}
+	c := openConn()
+
+	for _, q := range []string{
+		`CREATE TABLE events (id INT PRIMARY KEY, a INT NOT NULL, b TEXT NOT NULL, c INT NOT NULL, grp INT NOT NULL, tag TEXT NOT NULL)`,
+		`CREATE INDEX ev_a ON events (a)`,
+		`CREATE INDEX ev_ab ON events (a, b)`,
+		`CREATE INDEX ev_abc ON events (a, b, c)`,
+		`CREATE INDEX ev_grp ON events (grp)`,
+		`CREATE INDEX ev_grptag ON events (grp, tag)`,
+		`CREATE INDEX ev_agrp ON events (a, grp)`,
+		`CREATE INDEX ev_tagc ON events (tag, c)`,
+		`CREATE INDEX ev_atag ON events (a, tag)`,
+	} {
+		if _, err := c.ExecContext(ctx, q, nil); err != nil {
+			t.Fatalf("ddl %q: %v", q, err)
+		}
+	}
+
+	const rows = 120
+	for i := 1; i <= rows; i++ {
+		q := fmt.Sprintf(
+			`INSERT INTO events (id, a, b, c, grp, tag) VALUES (%d, %d, 'b%d', %d, %d, 'tag-%d')`,
+			i, i%5, i%3, i%7, i%4, i%6,
+		)
+		if _, err := c.ExecContext(ctx, q, nil); err != nil {
+			t.Fatalf("insert %d: %v", i, err)
+		}
+	}
+	if c.simpleInserts.hits < rows-2 {
+		t.Fatalf("expected direct typed insert plan hits >= %d, got hits=%d misses=%d",
+			rows-2, c.simpleInserts.hits, c.simpleInserts.misses)
+	}
+
+	queryCount := func(cn *conn, q string) int64 {
+		t.Helper()
+		ps, err := cn.PrepareContext(ctx, q)
+		if err != nil {
+			t.Fatalf("prepare %q: %v", q, err)
+		}
+		defer ps.Close()
+		rs, err := ps.(*stmt).QueryContext(ctx, nil)
+		if err != nil {
+			t.Fatalf("query %q: %v", q, err)
+		}
+		defer rs.Close()
+		var dst [1]sqldriver.Value
+		if err := rs.Next(dst[:]); err != nil {
+			t.Fatalf("next %q: %v", q, err)
+		}
+		switch v := dst[0].(type) {
+		case int64:
+			return v
+		case int:
+			return int64(v)
+		default:
+			t.Fatalf("unexpected count type %T (%v) for %q", dst[0], dst[0], q)
+			return 0
+		}
+	}
+
+	verify := func(cn *conn) {
+		t.Helper()
+		if got := queryCount(cn, `SELECT COUNT(*) FROM events WHERE a = 0`); got != 24 {
+			t.Fatalf("a=0 count = %d, want 24", got)
+		}
+		if got := queryCount(cn, `SELECT COUNT(*) FROM events WHERE a = 1 AND b = 'b1'`); got != 8 {
+			t.Fatalf("a=1 AND b='b1' count = %d, want 8", got)
+		}
+		if got := queryCount(cn, `SELECT COUNT(*) FROM events WHERE grp = 2 AND tag = 'tag-2'`); got != 10 {
+			t.Fatalf("grp=2 AND tag='tag-2' count = %d, want 10", got)
+		}
+		if got := queryCount(cn, `SELECT COUNT(*) FROM events WHERE tag = 'tag-0' AND c = 0`); got != 2 {
+			t.Fatalf("tag='tag-0' AND c=0 count = %d, want 2", got)
+		}
+		if got := queryCount(cn, `SELECT COUNT(*) FROM events WHERE a = 3 AND grp = 3`); got != 6 {
+			t.Fatalf("a=3 AND grp=3 count = %d, want 6", got)
+		}
+	}
+
+	verify(c)
+	// Duplicate PK must still fail cleanly through typed bypass.
+	if _, err := c.ExecContext(ctx, `INSERT INTO events (id, a, b, c, grp, tag) VALUES (1, 0, 'x', 0, 0, 'y')`, nil); !errors.Is(err, ErrDuplicatePrimaryKey) {
+		t.Fatalf("expected ErrDuplicatePrimaryKey, got %v", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	// Reopen and verify all persisted composite exact indexes match 100%.
+	c2 := openConn()
+	defer c2.Close()
+	verify(c2)
+}
+
+func BenchmarkSimpleInsertMultiIndexTypedBypass(b *testing.B) {
+	ctx := context.Background()
+	ddlSets := map[int][]string{
+		1: {`CREATE INDEX ev_a ON events (a)`},
+		4: {
+			`CREATE INDEX ev_a ON events (a)`,
+			`CREATE INDEX ev_ab ON events (a, b)`,
+			`CREATE INDEX ev_abc ON events (a, b, c)`,
+			`CREATE INDEX ev_grp ON events (grp)`,
+		},
+		8: {
+			`CREATE INDEX ev_a ON events (a)`,
+			`CREATE INDEX ev_ab ON events (a, b)`,
+			`CREATE INDEX ev_abc ON events (a, b, c)`,
+			`CREATE INDEX ev_grp ON events (grp)`,
+			`CREATE INDEX ev_grptag ON events (grp, tag)`,
+			`CREATE INDEX ev_agrp ON events (a, grp)`,
+			`CREATE INDEX ev_tagc ON events (tag, c)`,
+			`CREATE INDEX ev_atag ON events (a, tag)`,
+		},
+	}
+	for _, nIdx := range []int{1, 4, 8} {
+		for _, mode := range []string{"TypedBypass", "JSONTrie"} {
+			b.Run(fmt.Sprintf("Indexes=%d/Mode=%s", nIdx, mode), func(b *testing.B) {
+				dbPath := filepath.Join(b.TempDir(), "bench.vdb")
+				rawConn, err := (Driver{}).Open(dbPath)
+				if err != nil {
+					b.Fatal(err)
+				}
+				c := rawConn.(*conn)
+				defer c.Close()
+				if _, err := c.ExecContext(ctx, `CREATE TABLE events (id INT PRIMARY KEY, a INT NOT NULL, b TEXT NOT NULL, c INT NOT NULL, grp INT NOT NULL, tag TEXT NOT NULL)`, nil); err != nil {
+					b.Fatal(err)
+				}
+				for _, q := range ddlSets[nIdx] {
+					if _, err := c.ExecContext(ctx, q, nil); err != nil {
+						b.Fatal(err)
+					}
+				}
+				c.db.mu.RLock()
+				tbl := c.db.tables["events"]
+				c.db.mu.RUnlock()
+				// Warm schema/plan once before timing.
+				if _, err := c.ExecContext(ctx, `INSERT INTO events (id, a, b, c, grp, tag) VALUES (0, 0, 'b0', 0, 0, 'tag-0')`, nil); err != nil {
+					b.Fatal(err)
+				}
+				const pool = 1024
+				docs := make([][]byte, pool)
+				typed := make([][6]durable.ExactTypedColumn, pool)
+				for i := range pool {
+					bVal := fmt.Sprintf("b%d", i%3)
+					tagVal := fmt.Sprintf("tag-%d", i%6)
+					docs[i] = fmt.Appendf(nil, `{"id":%d,"a":%d,"b":%q,"c":%d,"grp":%d,"tag":%q}`, i, i%5, bVal, i%7, i%4, tagVal)
+					typed[i] = [6]durable.ExactTypedColumn{
+						{Name: "id", Kind: durable.ExactTypedInt64, I64: int64(i)},
+						{Name: "a", Kind: durable.ExactTypedInt64, I64: int64(i % 5)},
+						{Name: "b", Kind: durable.ExactTypedText, Text: bVal},
+						{Name: "c", Kind: durable.ExactTypedInt64, I64: int64(i % 7)},
+						{Name: "grp", Kind: durable.ExactTypedInt64, I64: int64(i % 4)},
+						{Name: "tag", Kind: durable.ExactTypedText, Text: tagVal},
+					}
+				}
+				var keyBuf [12]byte
+				copy(keyBuf[:], "k-0000000000")
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := range b.N {
+					v := i + 1
+					for pos := 11; pos >= 2; pos-- {
+						keyBuf[pos] = byte('0' + v%10)
+						v /= 10
+					}
+					slot := i % pool
+					if mode == "TypedBypass" {
+						if _, err := tbl.collection.PutWithTypedColumns(keyBuf[:], docs[slot], typed[slot][:]); err != nil {
+							b.Fatal(err)
+						}
+					} else {
+						if _, err := tbl.collection.Put(keyBuf[:], docs[slot]); err != nil {
+							b.Fatal(err)
+						}
+					}
+				}
+				b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "ops/s")
+			})
+		}
 	}
 }
