@@ -83,7 +83,7 @@ func (c *Table) canStartLineageFromSingleLeafSplit(
 		len(c.primaryMutationAdmitted) != 0 ||
 		len(c.batchPrimaryAdmitted) != 0 ||
 		len(c.batchPrimaryLeaves) != 1 ||
-		len(c.batchPrimaryMutations) == 0 {
+		len(c.batchPrimaryMutations) < 32 {
 		return false
 	}
 	overlay := c.primaryUnifiedOverlay
