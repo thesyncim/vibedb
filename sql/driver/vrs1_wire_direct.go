@@ -927,8 +927,9 @@ func (e *vrs1WireFrameEntry) encodeRow(dst []byte, row int, lp *durable.VRS1Live
 }
 
 var (
-	vrs1WireFrameMu    sync.RWMutex
-	vrs1WireFrameCache []*vrs1WireFrameEntry
+	vrs1WireFrameMu      sync.RWMutex
+	vrs1WireFrameBuildMu sync.Mutex
+	vrs1WireFrameCache   []*vrs1WireFrameEntry
 )
 
 func (vc *stmtVRS1Cache) ensureWireFrameEntry(idx *durable.TableVRS1Index, colOIDs []int32, formats []int16) *vrs1WireFrameEntry {
@@ -940,6 +941,25 @@ func (vc *stmtVRS1Cache) ensureWireFrameEntry(idx *durable.TableVRS1Index, colOI
 		return vc.wfEntry
 	}
 	// Check shared global cache so 16 connections share one read-only byte arena.
+	vrs1WireFrameMu.RLock()
+	for _, e := range vrs1WireFrameCache {
+		if e.matches(idx, plan.projCols, colOIDs, formats) {
+			vrs1WireFrameMu.RUnlock()
+			vc.wfOwner = idx
+			vc.wfEntry = e
+			return e
+		}
+	}
+	vrs1WireFrameMu.RUnlock()
+
+	// Singleflight non-blocking build: if another connection is already
+	// materializing a shared wire-frame entry, return nil immediately so this
+	// caller encodes directly from the cached VRS1 columns without piling up
+	// 16 duplicate multi-megabyte builds.
+	if !vrs1WireFrameBuildMu.TryLock() {
+		return nil
+	}
+	defer vrs1WireFrameBuildMu.Unlock()
 	vrs1WireFrameMu.RLock()
 	for _, e := range vrs1WireFrameCache {
 		if e.matches(idx, plan.projCols, colOIDs, formats) {

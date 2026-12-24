@@ -51,8 +51,8 @@ func (reactorTimeoutErr) Temporary() bool { return true }
 
 func defaultReactorShards() int {
 	p := runtime.GOMAXPROCS(0)
-	if p >= 16 {
-		return 16
+	if p >= 8 {
+		return 8
 	}
 	if p <= 0 {
 		return 1
