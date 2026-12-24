@@ -763,6 +763,20 @@ func (ix *Index) Seal() {
 			p.ids, p.off, p.pos = nil, nil, nil
 		}
 	}
+	// Release unused open-posting slab tails and oversized build scratch.
+	ix.idSlab, ix.offSlab, ix.posSlab = nil, nil, nil
+	ix.openSlabLen = 0
+	if cap(ix.foldBuf) > 4096 {
+		ix.foldBuf = nil
+	}
+	if cap(ix.spellBuf) > 4096 {
+		ix.spellBuf = nil
+	}
+	if cap(ix.docTerms) > 4096 && cap(ix.docTerms)-len(ix.docTerms) > len(ix.docTerms)/4 {
+		compacted := make([]uint64, len(ix.docTerms))
+		copy(compacted, ix.docTerms)
+		ix.docTerms = compacted
+	}
 	ix.sorted = true
 }
 

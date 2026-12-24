@@ -1785,7 +1785,7 @@ func foldStripePlanFor(
 }
 
 const (
-	primaryExactFoldPoolMaxEntries = 65536
+	primaryExactFoldPoolMaxEntries = 32768
 	primaryExactFoldPoolMaxArena   = 1 << 20
 )
 
@@ -1796,15 +1796,9 @@ type primaryExactFoldScratch struct {
 	keyOffsets []int
 }
 
-var (
-	primaryExactFoldHot         atomic.Pointer[primaryExactFoldScratch]
-	primaryExactFoldScratchPool sync.Pool
-)
+var primaryExactFoldScratchPool sync.Pool
 
 func getPrimaryExactFoldScratch() *primaryExactFoldScratch {
-	if p := primaryExactFoldHot.Swap(nil); p != nil {
-		return p
-	}
 	if p, ok := primaryExactFoldScratchPool.Get().(*primaryExactFoldScratch); ok {
 		return p
 	}
@@ -1815,35 +1809,23 @@ func putPrimaryExactFoldScratch(sc *primaryExactFoldScratch) {
 	if sc == nil {
 		return
 	}
+	if cap(sc.terms) > primaryExactFoldPoolMaxEntries ||
+		cap(sc.postings) > primaryExactFoldPoolMaxEntries ||
+		cap(sc.keyArena) > primaryExactFoldPoolMaxArena ||
+		cap(sc.keyOffsets) > primaryExactFoldPoolMaxEntries {
+		// Drop oversized fold scratch so GC reclaims peak fold buffers.
+		return
+	}
 	if len(sc.terms) > 0 {
 		clear(sc.terms)
 	}
-	if cap(sc.terms) > primaryExactFoldPoolMaxEntries {
-		sc.terms = nil
-	} else {
-		sc.terms = sc.terms[:0]
-	}
+	sc.terms = sc.terms[:0]
 	if len(sc.postings) > 0 {
 		clear(sc.postings)
 	}
-	if cap(sc.postings) > primaryExactFoldPoolMaxEntries {
-		sc.postings = nil
-	} else {
-		sc.postings = sc.postings[:0]
-	}
-	if cap(sc.keyArena) > primaryExactFoldPoolMaxArena {
-		sc.keyArena = nil
-	} else {
-		sc.keyArena = sc.keyArena[:0]
-	}
-	if cap(sc.keyOffsets) > primaryExactFoldPoolMaxEntries {
-		sc.keyOffsets = nil
-	} else {
-		sc.keyOffsets = sc.keyOffsets[:0]
-	}
-	if primaryExactFoldHot.CompareAndSwap(nil, sc) {
-		return
-	}
+	sc.postings = sc.postings[:0]
+	sc.keyArena = sc.keyArena[:0]
+	sc.keyOffsets = sc.keyOffsets[:0]
 	primaryExactFoldScratchPool.Put(sc)
 }
 
