@@ -837,7 +837,7 @@ func (b *onlineIndexBuild) scanBucket(
 		bit := uint64(1) << uint(slot&63)
 		bucket.live[quadrant] |= bit
 		key, present, termErr := appendOnlineIndexDocumentTerm(
-			canonical[:0], components[:], b.exact, raw, b.unique,
+			canonical[:0], components[:], b.exact, c.TypedTupleSchema(), raw, b.unique,
 		)
 		if termErr != nil || !present {
 			return termErr
@@ -975,9 +975,13 @@ func appendOnlineIndexDocumentTerm(
 	dst []byte,
 	components []storeio.IndexTermComponent,
 	exact *store.ExactIndex,
+	vrtSchema *TypedTupleSchema,
 	raw []byte,
 	unique bool,
 ) ([]byte, bool, error) {
+	if vrtSchema != nil && IsTypedTuple(raw) {
+		return appendVRT1ExactTermWithMode(dst, components, exact, vrtSchema, raw, false)
+	}
 	if !unique {
 		return appendPrimaryExactDocumentTerm(dst, components, exact, raw)
 	}

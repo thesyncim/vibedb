@@ -20,8 +20,12 @@ func appendPrimaryUniqueDocumentTerm(
 	dst []byte,
 	components []storeio.IndexTermComponent,
 	exact *store.ExactIndex,
+	vrtSchema *TypedTupleSchema,
 	raw []byte,
 ) ([]byte, bool, error) {
+	if vrtSchema != nil && IsTypedTuple(raw) {
+		return appendVRT1ExactTermWithMode(dst, components, exact, vrtSchema, raw, true)
+	}
 	present := true
 	hasNull := false
 	for i := 0; i < int(exact.N); i++ {
@@ -111,10 +115,11 @@ func (c *Table) validatePrimaryUniquePut(
 	}
 	var components [store.MaxIndexColumns]storeio.IndexTermComponent
 	var canonical [storeio.IndexTermMaxKeyBytes]byte
+	vrtSchema := c.TypedTupleSchema()
 	for _, indexID := range indexIDs {
 		exact := c.options.indexes[indexID]
 		term, present, termErr := appendPrimaryUniqueDocumentTerm(
-			canonical[:0], components[:], exact, src,
+			canonical[:0], components[:], exact, vrtSchema, src,
 		)
 		if termErr != nil {
 			return termErr
@@ -211,7 +216,7 @@ func (c *Table) validatePrimaryUniqueRecoveryBatch(
 				continue
 			}
 			term, present, termErr := appendPrimaryUniqueDocumentTerm(
-				canonical[:0], components[:], exact, entry.Value,
+				canonical[:0], components[:], exact, c.TypedTupleSchema(), entry.Value,
 			)
 			if termErr != nil {
 				return termErr
@@ -374,7 +379,7 @@ func (c *Table) validatePrimaryUniqueBatch() error {
 				continue
 			}
 			term, present, termErr := appendPrimaryUniqueDocumentTerm(
-				canonical[:0], components[:], exact, mutation.value,
+				canonical[:0], components[:], exact, c.TypedTupleSchema(), mutation.value,
 			)
 			if termErr != nil {
 				return termErr
@@ -632,7 +637,7 @@ func validatePrimaryBulkUnique(
 		}
 		for i := range records {
 			term, present, termErr := appendPrimaryUniqueDocumentTerm(
-				canonical[:0], components[:], exact,
+				canonical[:0], components[:], exact, nil,
 				byteview.Bytes(records[i].Value),
 			)
 			if termErr != nil {

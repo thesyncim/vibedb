@@ -934,6 +934,12 @@ func OpenTypedTupleStripe(src []byte, schema *TypedTupleSchema) (storeio.Compact
 
 // appendVRT1ExactTerm builds a canonical exact secondary index key directly
 // from a VRT1 binary tuple without parsing or formatting a full JSON document.
+var (
+	vrtNullJSON  = []byte("null")
+	vrtTrueJSON  = []byte("true")
+	vrtFalseJSON = []byte("false")
+)
+
 func appendVRT1ExactTerm(
 	dst []byte,
 	components []storeio.IndexTermComponent,
@@ -941,9 +947,26 @@ func appendVRT1ExactTerm(
 	schema *TypedTupleSchema,
 	vrt []byte,
 ) ([]byte, bool, error) {
+	return appendVRT1ExactTermWithMode(dst, components, exact, schema, vrt, false)
+}
+
+// appendVRT1ExactTermWithMode extracts an exact-index term directly from a
+// validated VRT1 binary tuple without JSON round-tripping. When fullArity is
+// true (UNIQUE constraint enforcement), any missing or NULL component exempts
+// the row and returns present=false.
+func appendVRT1ExactTermWithMode(
+	dst []byte,
+	_ []storeio.IndexTermComponent,
+	exact *store.ExactIndex,
+	schema *TypedTupleSchema,
+	vrt []byte,
+	fullArity bool,
+) ([]byte, bool, error) {
 	if err := validateTypedTupleHeader(schema, vrt); err != nil {
 		return dst, false, err
 	}
+	// Keep components local so scratch does not escape through the caller's slice.
+	var components [store.MaxIndexColumns]storeio.IndexTermComponent
 	var scratch [512]byte
 	used := 0
 	n := 0
@@ -956,22 +979,34 @@ func appendVRT1ExactTerm(
 	for i := 0; i < int(exact.N); i++ {
 		path := exact.Paths[i].String()
 		if len(path) < 2 || path[0] != '/' {
+			if fullArity {
+				return dst, false, nil
+			}
 			break
 		}
 		colName := path[1:]
 		if strings.IndexByte(colName, '/') >= 0 || strings.IndexByte(colName, '~') >= 0 {
+			if fullArity {
+				return dst, false, nil
+			}
 			break
 		}
 		colIdx := schema.ColumnIndex(colName)
 		if colIdx < 0 {
+			if fullArity {
+				return dst, false, nil
+			}
 			break
 		}
 		c := schema.cols[colIdx]
 		if (bitmap[colIdx>>3] & (1 << (uint(colIdx) & 7))) != 0 {
+			if fullArity {
+				return dst, false, nil
+			}
 			components[i] = storeio.IndexTermComponent{
 				Kind:      storeio.IndexTermNull,
 				Direction: storeio.IndexTermAscending,
-				JSON:      []byte("null"),
+				JSON:      vrtNullJSON,
 			}
 			n = i + 1
 			continue
@@ -1012,9 +1047,9 @@ func appendVRT1ExactTerm(
 				return dst, false, fmt.Errorf("%w: invalid bool byte %d at col %d", ErrTypedTupleCorrupt, b, colIdx)
 			}
 			if b == 1 {
-				components[i] = storeio.IndexTermComponent{Kind: storeio.IndexTermBool, Direction: storeio.IndexTermAscending, JSON: []byte("true")}
+				components[i] = storeio.IndexTermComponent{Kind: storeio.IndexTermBool, Direction: storeio.IndexTermAscending, JSON: vrtTrueJSON}
 			} else {
-				components[i] = storeio.IndexTermComponent{Kind: storeio.IndexTermBool, Direction: storeio.IndexTermAscending, JSON: []byte("false")}
+				components[i] = storeio.IndexTermComponent{Kind: storeio.IndexTermBool, Direction: storeio.IndexTermAscending, JSON: vrtFalseJSON}
 			}
 			n = i + 1
 			continue
@@ -1069,7 +1104,7 @@ func appendVRT1ExactTerm(
 			return dst, false, ErrTypedTupleType
 		}
 	}
-	if n == 0 {
+	if n == 0 || (fullArity && n != int(exact.N)) {
 		return dst, false, nil
 	}
 	key, ok := storeio.AppendIndexTermKey(dst, components[:n])
