@@ -3,6 +3,7 @@ package complexpgcompare
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -41,6 +42,22 @@ func TestCheckParityAndSummaries(t *testing.T) {
 	}
 	if len(IndexStatements()) != 14 {
 		t.Fatalf("expected 14 indexes, got %d", len(IndexStatements()))
+	}
+}
+
+func TestVacuumFullAnalyzeStatements(t *testing.T) {
+	want := []string{
+		"VACUUM (FULL, ANALYZE) accounts",
+		"VACUUM (FULL, ANALYZE) entities",
+		"VACUUM (FULL, ANALYZE) memberships",
+		"VACUUM (FULL, ANALYZE) events",
+		"VACUUM (FULL, ANALYZE) annotations",
+		"VACUUM (FULL, ANALYZE) read_markers",
+		"CHECKPOINT",
+	}
+	got := VacuumFullAnalyzeStatements()
+	if !slices.Equal(got, want) {
+		t.Fatalf("VacuumFullAnalyzeStatements() = %v, want %v", got, want)
 	}
 }
 

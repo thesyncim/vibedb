@@ -463,6 +463,33 @@ func eventPayload(i int) (body, attrs, attachments, annotationCounts string) {
 	return body, attrs, attachments, annotationCounts
 }
 
+// VacuumFullAnalyzeStatements returns the PostgreSQL-only compaction and
+// statistics maintenance sequence run after seed and after write churn.
+// VibeDB never runs VACUUM.
+func VacuumFullAnalyzeStatements() []string {
+	return []string{
+		"VACUUM (FULL, ANALYZE) accounts",
+		"VACUUM (FULL, ANALYZE) entities",
+		"VACUUM (FULL, ANALYZE) memberships",
+		"VACUUM (FULL, ANALYZE) events",
+		"VACUUM (FULL, ANALYZE) annotations",
+		"VACUUM (FULL, ANALYZE) read_markers",
+		"CHECKPOINT",
+	}
+}
+
+// VacuumFullAnalyzePG executes VacuumFullAnalyzeStatements on PostgreSQL and
+// returns the elapsed wall time.
+func VacuumFullAnalyzePG(client *SimpleClient) (time.Duration, error) {
+	t0 := time.Now()
+	for _, stmt := range VacuumFullAnalyzeStatements() {
+		if err := client.Exec(stmt); err != nil {
+			return time.Since(t0), fmt.Errorf("%s: %w", stmt, err)
+		}
+	}
+	return time.Since(t0), nil
+}
+
 // Seed generates deterministic multi-row INSERT batches matching s and loads
 // them via client, then creates indexes and runs ANALYZE.
 func Seed(client *SimpleClient, s Scale) (indexWarnings []string, err error) {

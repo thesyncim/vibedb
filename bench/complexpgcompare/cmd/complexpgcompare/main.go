@@ -25,6 +25,7 @@ func main() {
 	iters := flag.Int("iters", 15, "measured iterations per pattern")
 	churnOps := flag.Int("churn-ops", 1000, "number of mixed DML churn operations")
 	walSyncMethod := flag.String("wal-sync-method", "auto", "matched WAL sync method: auto, fsync, fdatasync, or fsync_writethrough")
+	pgVacuumFull := flag.Bool("pg-vacuum-full", true, "run PostgreSQL VACUUM (FULL, ANALYZE) + CHECKPOINT after seed and after churn (VibeDB never runs VACUUM)")
 	flag.Parse()
 
 	syncMode := *walSyncMethod
@@ -112,8 +113,19 @@ func main() {
 	}
 	fmt.Println()
 
-	pgPostSeed := captureStorage("post-seed", pgClient, pgSrv.DataDir, vdbSrv.DataDir)
-	printStorageReport(pgPostSeed)
+	pgPostSeedRaw := captureStorage("post-seed (pre-VACUUM FULL)", pgClient, pgSrv.DataDir, vdbSrv.DataDir)
+	printStorageReport(pgPostSeedRaw)
+
+	pgPostSeed := pgPostSeedRaw
+	if *pgVacuumFull {
+		dur, err := complexpgcompare.VacuumFullAnalyzePG(pgClient)
+		if err != nil {
+			fatalf("postgres post-seed VACUUM (FULL, ANALYZE) + CHECKPOINT: %v", err)
+		}
+		fmt.Printf("Postgres post-seed VACUUM (FULL, ANALYZE) + CHECKPOINT: %s\n\n", dur.Round(time.Millisecond))
+		pgPostSeed = captureStorage("post-seed (PG after VACUUM FULL ANALYZE)", pgClient, pgSrv.DataDir, vdbSrv.DataDir)
+		printStorageReport(pgPostSeed)
+	}
 
 	fmt.Println("| Pattern | Rows | Parity | PG p50 (ms) | PG p95 (ms) | VibeDB p50 (ms) | VibeDB p95 (ms) | Ratio (PG/VDB) |")
 	fmt.Println("|---|---:|---|---:|---:|---:|---:|---:|")
@@ -185,15 +197,46 @@ func main() {
 		}
 		fmt.Println()
 
-		pgPostChurn := captureStorage("post-churn", pgClient, pgSrv.DataDir, vdbSrv.DataDir)
-		printStorageReport(pgPostChurn)
-		fmt.Printf("Bloat delta (post-churn - post-seed):\n")
-		fmt.Printf("  Postgres DataDir: +%d KiB (+%.2f MiB)\n",
-			pgPostChurn.pgDirKB-pgPostSeed.pgDirKB, float64(pgPostChurn.pgDirKB-pgPostSeed.pgDirKB)/1024)
-		fmt.Printf("  Postgres DB size: +%d KiB (+%.2f MiB)\n",
-			(pgPostChurn.pgDBBytes-pgPostSeed.pgDBBytes)/1024, float64(pgPostChurn.pgDBBytes-pgPostSeed.pgDBBytes)/(1024*1024))
-		fmt.Printf("  VibeDB DataDir:   +%d KiB (+%.2f MiB)\n",
-			pgPostChurn.vdbDirKB-pgPostSeed.vdbDirKB, float64(pgPostChurn.vdbDirKB-pgPostSeed.vdbDirKB)/1024)
+		pgPostChurnRaw := captureStorage("post-churn (pre-VACUUM FULL)", pgClient, pgSrv.DataDir, vdbSrv.DataDir)
+		printStorageReport(pgPostChurnRaw)
+		fmt.Printf("Bloat delta (post-churn pre-VACUUM FULL - post-seed):\n")
+		fmt.Printf("  Postgres DataDir: %+d KiB (%+.2f MiB)\n",
+			pgPostChurnRaw.pgDirKB-pgPostSeed.pgDirKB, float64(pgPostChurnRaw.pgDirKB-pgPostSeed.pgDirKB)/1024)
+		fmt.Printf("  Postgres DB size: %+d KiB (%+.2f MiB)\n",
+			(pgPostChurnRaw.pgDBBytes-pgPostSeed.pgDBBytes)/1024, float64(pgPostChurnRaw.pgDBBytes-pgPostSeed.pgDBBytes)/(1024*1024))
+		fmt.Printf("  VibeDB DataDir:   %+d KiB (%+.2f MiB)\n",
+			pgPostChurnRaw.vdbDirKB-pgPostSeed.vdbDirKB, float64(pgPostChurnRaw.vdbDirKB-pgPostSeed.vdbDirKB)/1024)
+		if *pgVacuumFull {
+			fmt.Printf("Bloat delta (post-churn pre-VACUUM FULL - post-seed pre-VACUUM FULL):\n")
+			fmt.Printf("  Postgres DataDir: %+d KiB (%+.2f MiB)\n",
+				pgPostChurnRaw.pgDirKB-pgPostSeedRaw.pgDirKB, float64(pgPostChurnRaw.pgDirKB-pgPostSeedRaw.pgDirKB)/1024)
+			fmt.Printf("  Postgres DB size: %+d KiB (%+.2f MiB)\n",
+				(pgPostChurnRaw.pgDBBytes-pgPostSeedRaw.pgDBBytes)/1024, float64(pgPostChurnRaw.pgDBBytes-pgPostSeedRaw.pgDBBytes)/(1024*1024))
+			fmt.Printf("  VibeDB DataDir:   %+d KiB (%+.2f MiB)\n",
+				pgPostChurnRaw.vdbDirKB-pgPostSeedRaw.vdbDirKB, float64(pgPostChurnRaw.vdbDirKB-pgPostSeedRaw.vdbDirKB)/1024)
+			fmt.Println()
+
+			dur, err := complexpgcompare.VacuumFullAnalyzePG(pgClient)
+			if err != nil {
+				fatalf("postgres post-churn VACUUM (FULL, ANALYZE) + CHECKPOINT: %v", err)
+			}
+			fmt.Printf("Postgres post-churn VACUUM (FULL, ANALYZE) + CHECKPOINT: %s\n\n", dur.Round(time.Millisecond))
+			pgPostChurn := captureStorage("post-churn (PG after VACUUM FULL ANALYZE)", pgClient, pgSrv.DataDir, vdbSrv.DataDir)
+			printStorageReport(pgPostChurn)
+			fmt.Printf("Compacted size delta (post-churn PG after VACUUM FULL vs post-seed; VibeDB zero VACUUM):\n")
+			fmt.Printf("  Postgres DataDir: %+d KiB (%+.2f MiB)\n",
+				pgPostChurn.pgDirKB-pgPostSeed.pgDirKB, float64(pgPostChurn.pgDirKB-pgPostSeed.pgDirKB)/1024)
+			fmt.Printf("  Postgres DB size: %+d KiB (%+.2f MiB)\n",
+				(pgPostChurn.pgDBBytes-pgPostSeed.pgDBBytes)/1024, float64(pgPostChurn.pgDBBytes-pgPostSeed.pgDBBytes)/(1024*1024))
+			fmt.Printf("  VibeDB DataDir:   %+d KiB (%+.2f MiB)\n",
+				pgPostChurn.vdbDirKB-pgPostSeed.vdbDirKB, float64(pgPostChurn.vdbDirKB-pgPostSeed.vdbDirKB)/1024)
+			if pgPostChurn.vdbDirKB > 0 {
+				fmt.Printf("  Final size ratio (compacted PG DataDir / VibeDB DataDir): %.2fx\n",
+					float64(pgPostChurn.pgDirKB)/float64(pgPostChurn.vdbDirKB))
+				fmt.Printf("  Final size ratio (compacted PG DB size / VibeDB DataDir): %.2fx\n",
+					float64(pgPostChurn.pgDBBytes/1024)/float64(pgPostChurn.vdbDirKB))
+			}
+		}
 	}
 }
 
