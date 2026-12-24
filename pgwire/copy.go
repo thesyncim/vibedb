@@ -10,6 +10,7 @@ import (
 	"math/bits"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/dbjob"
@@ -1310,6 +1311,88 @@ func copyStageSpecsForColumns(kinds []copyBinaryKind) ([]CopyStageColumnSpec, bo
 	return specs, true
 }
 
+type pooledCopyColumnar struct {
+	stage    *CopyColumnarStage
+	bulkCols []sqldriver.CopyColumnBatch
+}
+
+var copyColumnarPool sync.Pool
+
+func acquireCopyColumnarStage(specs []CopyStageColumnSpec, opts CopyStageOptions) (*pooledCopyColumnar, error) {
+	if opts.BatchRows <= 0 {
+		opts.BatchRows = CopyStageBatchRows
+	}
+	if opts.Format != CopyStageBinary {
+		if opts.Delimiter == 0 {
+			if opts.Format == CopyStageCSV {
+				opts.Delimiter = ','
+			} else {
+				opts.Delimiter = '\t'
+			}
+		}
+		if opts.Format == CopyStageCSV {
+			if opts.Quote == 0 {
+				opts.Quote = '"'
+			}
+			if opts.Escape == 0 {
+				opts.Escape = opts.Quote
+			}
+		}
+		if !opts.NullSet {
+			if opts.Format == CopyStageText {
+				opts.NullStr = `\N`
+			} else {
+				opts.NullStr = ""
+			}
+		}
+	}
+	if opts.BatchRows <= CopyStageBatchRows {
+		if pooled, ok := copyColumnarPool.Get().(*pooledCopyColumnar); ok && pooled != nil && pooled.stage != nil {
+			st := pooled.stage
+			if st.batchRows == opts.BatchRows && len(st.specs) == len(specs) {
+				match := true
+				for i := range specs {
+					if st.specs[i] != specs[i] {
+						match = false
+						break
+					}
+				}
+				if match && !(opts.Format == CopyStageBinary && opts.Header) {
+					st.opts = opts
+					st.Reset()
+					return pooled, nil
+				}
+			}
+		}
+	}
+	st, err := NewCopyColumnarStage(specs, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &pooledCopyColumnar{
+		stage:    st,
+		bulkCols: make([]sqldriver.CopyColumnBatch, len(specs)),
+	}, nil
+}
+
+func releaseCopyColumnarStage(pooled *pooledCopyColumnar) {
+	if pooled == nil || pooled.stage == nil {
+		return
+	}
+	st := pooled.stage
+	if st.batchRows > CopyStageBatchRows || cap(st.pending) > 256<<10 || cap(st.fieldScratch) > 64<<10 {
+		return
+	}
+	for i := range st.slabs {
+		if cap(st.slabs[i].Data) > 1<<20 {
+			return
+		}
+	}
+	clear(pooled.bulkCols)
+	st.Reset()
+	copyColumnarPool.Put(pooled)
+}
+
 func (s *session) executeCopyFromStdinColumnar(
 	ctx context.Context,
 	cmd *copyCommand,
@@ -1337,7 +1420,7 @@ func (s *session) executeCopyFromStdinColumnar(
 	if rowLimit > 0 && rowLimit < batchRows {
 		batchRows = rowLimit
 	}
-	stage, err := NewCopyColumnarStage(specs, CopyStageOptions{
+	pooled, err := acquireCopyColumnarStage(specs, CopyStageOptions{
 		Format:    stageFmt,
 		Delimiter: cmd.delimiter,
 		Quote:     cmd.quote,
@@ -1351,7 +1434,9 @@ func (s *session) executeCopyFromStdinColumnar(
 		rollbackIfNeeded()
 		return asPGError(err)
 	}
-	bulkCols := make([]sqldriver.CopyColumnBatch, len(specs))
+	defer releaseCopyColumnarStage(pooled)
+	stage := pooled.stage
+	bulkCols := pooled.bulkCols
 	var rowCount int64
 	lastJobReport := time.Now()
 	onBatch := func(cols []CopyColumnSlab, rows int) error {

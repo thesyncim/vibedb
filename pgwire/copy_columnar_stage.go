@@ -3,7 +3,10 @@ package pgwire
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/bits"
+
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // CopyStageBatchRows is the default row capacity per column-major slab emitted
@@ -389,6 +392,34 @@ func (s *CopyColumnarStage) rollbackPartialRow(row, colsWritten int) {
 	}
 }
 
+type copyTextErrKind uint8
+
+const (
+	copyTextErrIntSyntax copyTextErrKind = iota
+	copyTextErrIntRange
+	copyTextErrFloatSyntax
+	copyTextErrFloatRange
+	copyTextErrBoolSyntax
+	copyTextErrArenaOverflow
+)
+
+func copyTextParseErr(kind copyTextErrKind, lineNum int64) error {
+	switch kind {
+	case copyTextErrIntSyntax:
+		return newError(sqlstateInvalidTextRepresentation, fmt.Sprintf("invalid input syntax for type integer at line %d", lineNum))
+	case copyTextErrIntRange:
+		return newError(sqlstateNumericValueOutOfRange, fmt.Sprintf("integer out of range at line %d", lineNum))
+	case copyTextErrFloatSyntax:
+		return newError(sqlstateInvalidTextRepresentation, fmt.Sprintf("invalid input syntax for type double precision at line %d", lineNum))
+	case copyTextErrFloatRange:
+		return newError(sqlstateNumericValueOutOfRange, fmt.Sprintf("non-finite float value at line %d", lineNum))
+	case copyTextErrBoolSyntax:
+		return newError(sqlstateInvalidTextRepresentation, fmt.Sprintf("invalid input syntax for type boolean at line %d", lineNum))
+	default:
+		return newError(sqlstateProgramLimitExceeded, "COPY column byte arena exceeds 4 GiB")
+	}
+}
+
 func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyColumnSlab, rows int) error) error {
 	var buf []byte
 	usingPending := len(s.pending) > 0
@@ -400,9 +431,23 @@ func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyC
 	}
 	delim := s.opts.Delimiter
 	nullStr := s.opts.NullStr
-	numCols := len(s.specs)
+	nullIsDefault := len(nullStr) == 2 && nullStr[0] == '\\' && nullStr[1] == 'N'
+	slabs := s.slabs
+	specs := s.specs
+	numCols := len(specs)
+	batchRows := s.batchRows
 	n := len(buf)
 	consumed := 0
+
+	delimMask := uint64(delim) * swarMask01
+	bsMask := uint64('\\') * swarMask01
+	nlMask := uint64('\n') * swarMask01
+
+	// wordMask retains unconsumed delimiter/escape/newline match bits from the
+	// 8-byte word loaded at wordPos so short fields avoid reloading the same word.
+	var wordMask uint64
+	var wordPos int
+	i := 0
 
 	for consumed < n {
 		if s.opts.Header && !s.headerSkipped {
@@ -422,6 +467,8 @@ func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyC
 			}
 			s.headerSkipped = true
 			consumed += nl + 1
+			i = consumed
+			wordMask = 0
 			continue
 		}
 		if n-consumed >= 2 && buf[consumed] == '\\' && buf[consumed+1] == '.' {
@@ -437,48 +484,91 @@ func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyC
 		}
 
 		rowStart := consumed
-		i := consumed
 		start := consumed
 		colIdx := 0
 		hasBackslash := false
 		row := s.rowsInBatch
 		complete := false
 
-		for i < n {
-			for n-i >= 8 {
-				w := binary.LittleEndian.Uint64(buf[i : i+8])
-				m := swarMatchByte(w, delim) | swarMatchByte(w, '\\') | swarMatchByte(w, '\n')
-				if m != 0 {
-					i += bits.TrailingZeros64(m) >> 3
+		for {
+			var pos int
+			if wordMask != 0 {
+				off := bits.TrailingZeros64(wordMask) >> 3
+				wordMask &= wordMask - 1
+				pos = wordPos + off
+			} else {
+				found := false
+				for n-i >= 8 {
+					w := binary.LittleEndian.Uint64(buf[i : i+8])
+					xd := w ^ delimMask
+					xb := w ^ bsMask
+					xn := w ^ nlMask
+					m := ^((((xd&swarMask7F)+swarMask7F)|xd)&
+						(((xb&swarMask7F)+swarMask7F)|xb)&
+						(((xn&swarMask7F)+swarMask7F)|xn) | swarMask7F)
+					if m != 0 {
+						off := bits.TrailingZeros64(m) >> 3
+						wordPos = i
+						wordMask = m & (m - 1)
+						pos = i + off
+						i += 8
+						found = true
+						break
+					}
+					i += 8
+				}
+				if !found {
+					for i < n && buf[i] != delim && buf[i] != '\\' && buf[i] != '\n' {
+						i++
+					}
+					if i >= n {
+						break
+					}
+					pos = i
+					i++
+				}
+			}
+
+			c := buf[pos]
+			if c == '\\' {
+				if pos+1 >= n {
 					break
 				}
-				i += 8
-			}
-			for i < n && buf[i] != delim && buf[i] != '\\' && buf[i] != '\n' {
-				i++
-			}
-			if i >= n {
-				break
-			}
-			c := buf[i]
-			if c == delim {
-				if colIdx >= numCols {
+				if buf[pos+1] == '\n' {
 					s.lineNum++
 					s.pending = s.pending[:0]
-					return newError(sqlstateCopyDataException, fmt.Sprintf("extra data after last expected column at line %d", s.lineNum))
+					return newError(sqlstateCopyDataException, "invalid TEXT line: trailing backslash at end of line")
 				}
-				if err := s.storeTextField(colIdx, row, buf[start:i], hasBackslash, nullStr, true); err != nil {
-					s.pending = s.pending[:0]
-					return err
+				if buf[pos+1] == '\r' {
+					if pos+2 >= n {
+						break
+					}
+					if buf[pos+2] == '\n' {
+						s.lineNum++
+						s.pending = s.pending[:0]
+						return newError(sqlstateCopyDataException, "invalid TEXT line: trailing backslash at end of line")
+					}
 				}
-				colIdx++
-				start = i + 1
-				hasBackslash = false
-				i++
+				hasBackslash = true
+				skip := pos + 2
+				if wordMask != 0 {
+					off2 := skip - wordPos
+					if off2 >= 8 {
+						wordMask = 0
+						i = skip
+					} else {
+						wordMask &= ^((uint64(1) << uint(off2*8)) - 1)
+					}
+				} else if skip > i {
+					i = skip
+				}
 				continue
 			}
-			if c == '\n' {
-				fieldEnd := i
+
+			var fieldEnd int
+			isEOL := c == '\n'
+			if isEOL {
+				fieldEnd = pos
 				if fieldEnd > start && buf[fieldEnd-1] == '\r' {
 					fieldEnd--
 				}
@@ -487,35 +577,84 @@ func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyC
 					s.pending = s.pending[:0]
 					return newError(sqlstateCopyDataException, fmt.Sprintf("missing or extra data for columns at line %d: got %d, expected %d", s.lineNum, colIdx+1, numCols))
 				}
-				if err := s.storeTextField(colIdx, row, buf[start:fieldEnd], hasBackslash, nullStr, true); err != nil {
+			} else {
+				if colIdx >= numCols {
+					s.lineNum++
+					s.pending = s.pending[:0]
+					return newError(sqlstateCopyDataException, fmt.Sprintf("extra data after last expected column at line %d", s.lineNum))
+				}
+				fieldEnd = pos
+			}
+
+			raw := buf[start:fieldEnd]
+			if !hasBackslash {
+				slab := &slabs[colIdx]
+				if !nullIsDefault && len(raw) == len(nullStr) && byteview.String(raw) == nullStr {
+					slab.setNull(row)
+					if slab.Kind == CopyStageBytes {
+						slab.Offsets = append(slab.Offsets, uint32(len(slab.Data)))
+					}
+				} else {
+					switch slab.Kind {
+					case CopyStageInt64:
+						v, ok := parseInt64Fast(raw)
+						if !ok {
+							s.pending = s.pending[:0]
+							return copyTextParseErr(copyTextErrIntSyntax, s.lineNum)
+						}
+						if !copyStageIntFits(v, specs[colIdx].IntBits) {
+							s.pending = s.pending[:0]
+							return copyTextParseErr(copyTextErrIntRange, s.lineNum)
+						}
+						slab.Ints[row] = v
+					case CopyStageFloat64:
+						v, ok := parseFloat64Fast(raw)
+						if !ok {
+							s.pending = s.pending[:0]
+							return copyTextParseErr(copyTextErrFloatSyntax, s.lineNum)
+						}
+						if math.IsNaN(v) || math.IsInf(v, 0) {
+							s.pending = s.pending[:0]
+							return copyTextParseErr(copyTextErrFloatRange, s.lineNum)
+						}
+						slab.Floats[row] = v
+					case CopyStageBool:
+						if len(raw) == 1 && raw[0] == 't' {
+							slab.Bools[row] = true
+						} else if len(raw) == 1 && raw[0] == 'f' {
+							slab.Bools[row] = false
+						} else {
+							b, ok := parseCopyBool(raw)
+							if !ok {
+								s.pending = s.pending[:0]
+								return copyTextParseErr(copyTextErrBoolSyntax, s.lineNum)
+							}
+							slab.Bools[row] = b
+						}
+					default:
+						if uint64(len(slab.Data))+uint64(len(raw)) > math.MaxUint32 {
+							s.pending = s.pending[:0]
+							return copyTextParseErr(copyTextErrArenaOverflow, s.lineNum)
+						}
+						slab.Data = append(slab.Data, raw...)
+						slab.Offsets = append(slab.Offsets, uint32(len(slab.Data)))
+					}
+				}
+			} else {
+				if err := s.storeTextField(colIdx, row, raw, true, nullStr, true); err != nil {
 					s.pending = s.pending[:0]
 					return err
 				}
-				consumed = i + 1
+				hasBackslash = false
+			}
+
+			if isEOL {
+				consumed = pos + 1
 				complete = true
 				break
 			}
-			// c == '\\'
-			if i+1 >= n {
-				break
-			}
-			if buf[i+1] == '\n' {
-				s.lineNum++
-				s.pending = s.pending[:0]
-				return newError(sqlstateCopyDataException, "invalid TEXT line: trailing backslash at end of line")
-			}
-			if buf[i+1] == '\r' {
-				if i+2 >= n {
-					break
-				}
-				if buf[i+2] == '\n' {
-					s.lineNum++
-					s.pending = s.pending[:0]
-					return newError(sqlstateCopyDataException, "invalid TEXT line: trailing backslash at end of line")
-				}
-			}
-			hasBackslash = true
-			i += 2
+			colIdx++
+			start = pos + 1
 		}
 
 		if !complete {
@@ -524,7 +663,7 @@ func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyC
 			break
 		}
 		s.rowsInBatch = row + 1
-		if s.rowsInBatch >= s.batchRows {
+		if s.rowsInBatch >= batchRows {
 			if err := s.flushBatch(onBatch); err != nil {
 				s.pending = s.pending[:0]
 				return err
