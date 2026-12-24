@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -127,14 +128,23 @@ func TestDistributedTxStreamedDMLReadSideMemory(t *testing.T) {
 		}
 		wireRequireOK(t, client.query(t, `COMMIT`), 'I')
 
-		var high uint64
-		reads := 0
+		var (
+			readMu sync.Mutex
+			high   uint64
+			reads  int
+		)
 		h.adapter.OnReadMVCC = func(context.Context, uint64, []byte, hlc.ReadCut, uint64) error {
-			if reads++; reads%128 == 0 {
+			readMu.Lock()
+			reads++
+			sample := reads%128 == 0
+			readMu.Unlock()
+			if sample {
 				runtime.GC()
 				var ms runtime.MemStats
 				runtime.ReadMemStats(&ms)
+				readMu.Lock()
 				high = max(high, ms.HeapAlloc)
+				readMu.Unlock()
 			}
 			return nil
 		}

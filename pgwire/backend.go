@@ -369,6 +369,7 @@ var cwptSentinelDecoder = new(colwire.Decoder)
 
 type BackendRows struct {
 	allowStream  bool
+	wireDirect   bool
 	stream       BatchStream
 	streamErr    error
 	local        sqldriver.Cursor
@@ -420,6 +421,13 @@ func (rows *BackendRows) SetMaterialized(cursor query.Cursor, release func() err
 func (rows *BackendRows) AllowStreaming(allow bool) { rows.allowStream = allow }
 func (rows *BackendRows) StreamingAllowed() bool {
 	return rows != nil && rows.allowStream && !rows.open
+}
+
+// AllowWireDirect opts into direct colwire/CWPT wire frames consumed via
+// nextRun. Callers that iterate via Next, Cell, or Snapshot leave this false.
+func (rows *BackendRows) AllowWireDirect(allow bool) { rows.wireDirect = allow }
+func (rows *BackendRows) WireDirectAllowed() bool {
+	return rows != nil && rows.wireDirect && !rows.open
 }
 
 func (rows *BackendRows) SetStream(stream BatchStream) error {

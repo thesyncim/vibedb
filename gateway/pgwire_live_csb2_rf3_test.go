@@ -123,7 +123,7 @@ func TestLiveRF3AdaptiveCSB2Tunnel(t *testing.T) {
 		{"orders_and_status_err_sparse", ordersRoute, fullOrders + " WHERE tenant = 'acme' AND status = 'err'", true, "CSBA", 25},
 		{"orders_like_pfx_sparse", ordersRoute, fullOrders + " WHERE url LIKE 'https://api.example.com/v1/tenants/acme/%'", true, "CSBA", n / 8},
 		{"orders_is_not_null_sparse", ordersRoute, fullOrders + " WHERE note IS NOT NULL", true, "CSBA", (n + 4) / 5},
-		{"orders_ne_fallback", ordersRoute, fullOrders + " WHERE status != 'ok'", false, "", 0},
+		{"orders_ne_sparse", ordersRoute, fullOrders + " WHERE status != 'ok'", true, "CSBA", 409},
 		{"orders_empty", ordersRoute, fullOrders + " WHERE tenant = 'nobody'", false, "", 0},
 	} {
 		t.Run("magic_"+tc.name, func(t *testing.T) {

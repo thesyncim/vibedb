@@ -1028,6 +1028,11 @@ func (c *ReplicatedMuxConn) readLoop() {
 				slot.respVal = c.readDecoded
 				if slot.wantsBuf {
 					buf := slot.payloadBuf[:0]
+					total := len(c.readDecoded.Completion) + len(c.readDecoded.Value) +
+						len(c.readDecoded.MutationRefusal) + len(c.readDecoded.ReturnDocs)
+					if cap(buf) < total {
+						buf = make([]byte, 0, total)
+					}
 					if len(c.readDecoded.Completion) != 0 {
 						start := len(buf)
 						buf = append(buf, c.readDecoded.Completion...)
@@ -1038,6 +1043,16 @@ func (c *ReplicatedMuxConn) readLoop() {
 						buf = append(buf, c.readDecoded.Value...)
 						slot.respVal.Value = buf[start:len(buf):len(buf)]
 					}
+					if len(c.readDecoded.MutationRefusal) != 0 {
+						start := len(buf)
+						buf = append(buf, c.readDecoded.MutationRefusal...)
+						slot.respVal.MutationRefusal = buf[start:len(buf):len(buf)]
+					}
+					if len(c.readDecoded.ReturnDocs) != 0 {
+						start := len(buf)
+						buf = append(buf, c.readDecoded.ReturnDocs...)
+						slot.respVal.ReturnDocs = buf[start:len(buf):len(buf)]
+					}
 					slot.payloadBuf = buf
 				} else {
 					if len(c.readDecoded.Completion) != 0 {
@@ -1045,6 +1060,12 @@ func (c *ReplicatedMuxConn) readLoop() {
 					}
 					if len(c.readDecoded.Value) != 0 {
 						slot.respVal.Value = detachReplicatedPayload(c.readDecoded.Value)
+					}
+					if len(c.readDecoded.MutationRefusal) != 0 {
+						slot.respVal.MutationRefusal = detachReplicatedPayload(c.readDecoded.MutationRefusal)
+					}
+					if len(c.readDecoded.ReturnDocs) != 0 {
+						slot.respVal.ReturnDocs = detachReplicatedPayload(c.readDecoded.ReturnDocs)
 					}
 				}
 			} else {

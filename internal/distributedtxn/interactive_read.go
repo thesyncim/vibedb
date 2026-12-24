@@ -96,11 +96,13 @@ func (t *InteractiveTxn) readInto(ctx context.Context, groupID uint64, key, dst 
 	if t.ws != nil {
 		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
 			if staged, ok := t.ws.stagedVersion(&t.ws.groups[gidx], key, fence); ok {
-				t.mu.Unlock()
 				if staged.op == WriteOpDelete {
+					t.mu.Unlock()
 					return nil, false, nil
 				}
-				return detachReadImage(dst, t.ws.slice(staged.value)), true, nil
+				out := detachReadImage(dst, t.ws.slice(staged.value))
+				t.mu.Unlock()
+				return out, true, nil
 			}
 		}
 	}

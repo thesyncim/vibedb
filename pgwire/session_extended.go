@@ -2215,6 +2215,7 @@ func (s *session) executeRuntimeQuery(p *portal, limit int32) error {
 			return err
 		}
 		p.runtime.AllowStreaming(limit == 0)
+		p.runtime.AllowWireDirect(true)
 		if err := s.startRuntime(p); err != nil {
 			_ = s.takeCancel()
 			return s.backendError(err, p.stmt.sql)
