@@ -44,8 +44,8 @@ import (
 type Workspace struct {
 	// Shared across short-lived mutation plans on this single-consumer workspace.
 	pointFilterDocs *store.Segment
-	orderedPages    *OrderedPages // installed only during a streamed ordered projection
-	topKScratch     vecTopKScratch
+	orderedPages    *OrderedPages   // installed only during a streamed ordered projection
+	topKScratch     *vecTopKScratch // allocated lazily on ORDER BY ... LIMIT top-K
 
 	ctx execCtx
 
@@ -1938,8 +1938,11 @@ func (p *plan) runProjectionInto(dst *Result, ctx *execCtx, selected []int, w *W
 			var err error
 			var ok bool
 			if len(p.order) == 1 && len(selected) > 32 && p.limit > 0 && p.limit <= len(selected)/4 {
+				if w.topKScratch == nil {
+					w.topKScratch = new(vecTopKScratch)
+				}
 				selected, ok, err = vecTopKSelectScalars(
-					selected, ctx.values[p.order[0].value], p.order[0].dir, p.limit, w.cancel, &w.topKScratch,
+					selected, ctx.values[p.order[0].value], p.order[0].dir, p.limit, w.cancel, w.topKScratch,
 				)
 				if err != nil {
 					return err

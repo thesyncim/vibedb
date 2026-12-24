@@ -765,6 +765,12 @@ func (p *plan) tryRunFastColumnFilter(
 	}
 	stats.Workers = 1
 	stats.RowsScanned = f.scanned
+	if skipFilter != nil {
+		skipped := skipFilter.Metrics()
+		stats.DataSkippedRows = skipped.Rows
+		stats.DataSkippedStripes = skipped.Stripes
+		e.Options.EngineStats.AddZonemap(skipped.Stripes, 0)
+	}
 	stats.Batches = f.batches
 	stats.PeakBatchRows = f.peakRows
 	return e.Result, stats, true, nil
