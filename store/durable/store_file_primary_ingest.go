@@ -371,8 +371,8 @@ func (c *Table) ingestRestore(ws *ingestWorkspace) error {
 var ingestWorkspacePool sync.Pool
 
 const (
-	ingestPoolMaxArenaBytes = 2 << 20
-	ingestPoolMaxSpans      = 8192
+	ingestPoolMaxArenaBytes = 256 << 10
+	ingestPoolMaxSpans      = 1024
 )
 
 func getIngestWorkspace() *ingestWorkspace {
