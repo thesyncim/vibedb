@@ -2,6 +2,7 @@ package storeio
 
 import (
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"os"
 )
 
@@ -49,7 +50,7 @@ func (w *UnrootedGenerationWriter) Sync() error {
 	if w == nil {
 		return ErrInvalidWrite
 	}
-	return w.file.Sync()
+	return pageio.DataSync(w.file)
 }
 func (w *UnrootedGenerationWriter) WrittenBytes() uint64 {
 	if w == nil {

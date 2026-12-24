@@ -16,6 +16,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/colview"
 	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
@@ -1417,7 +1418,7 @@ func SaveTableVRS1File(path string, idx *TableVRS1Index) error {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := pageio.DataSync(tmp); err != nil {
 		_ = tmp.Close()
 		return err
 	}

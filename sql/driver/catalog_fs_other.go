@@ -4,6 +4,7 @@ package driver
 
 import (
 	"errors"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"os"
 )
 
@@ -24,7 +25,7 @@ func syncDirectory(path string) error {
 	if err != nil {
 		return err
 	}
-	syncErr := directory.Sync()
+	syncErr := pageio.DataSync(directory)
 	closeErr := directory.Close()
 	return errors.Join(syncErr, closeErr)
 }

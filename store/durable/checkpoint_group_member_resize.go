@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -131,7 +132,7 @@ func writeCheckpointMemberIntents(log *TxnLog, intents []checkpointMemberIntent)
 	}
 	_, writeErr := file.Write(encoded)
 	if writeErr == nil {
-		writeErr = file.Sync()
+		writeErr = pageio.DataSync(file)
 	}
 	if err := errors.Join(writeErr, file.Close()); err != nil {
 		_ = log.root.Remove(checkpointMemberIntentTemp)

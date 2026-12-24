@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -280,7 +281,7 @@ func writeFileAtomicSync(path string, data []byte) error {
 		}
 		rem = rem[n:]
 	}
-	if err := f.Sync(); err != nil {
+	if err := pageio.DataSync(f); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)
 		return err

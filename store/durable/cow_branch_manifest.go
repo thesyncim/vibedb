@@ -2,6 +2,7 @@ package durable
 
 import (
 	"encoding/binary"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"hash/crc32"
 	"os"
 	"path/filepath"
@@ -412,7 +413,7 @@ func (s *CowBranchStore) Save(path string) error {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := pageio.DataSync(tmp); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -425,7 +426,7 @@ func (s *CowBranchStore) Save(path string) error {
 	cleanup = false
 	d, err := os.Open(dir)
 	if err == nil {
-		_ = d.Sync()
+		_ = pageio.DataSync(d)
 		_ = d.Close()
 	}
 	return nil

@@ -5,6 +5,7 @@ package durable
 import (
 	"math"
 
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"golang.org/x/sys/unix"
 )
 
@@ -43,5 +44,5 @@ func (c *Table) releaseExcessReservation() error {
 	if err := c.file.Truncate(st.Size); err != nil {
 		return err
 	}
-	return c.file.Sync()
+	return pageio.DataSync(c.file)
 }

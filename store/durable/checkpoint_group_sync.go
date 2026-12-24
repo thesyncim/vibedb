@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -675,7 +676,7 @@ func (g *CheckpointGroup) writeCertificateLocked(c checkpointGroupCertificate) e
 	if hook := g.certificateSync.Load(); hook != nil {
 		syncErr = (*hook)(g.file)
 	} else {
-		syncErr = g.file.Sync()
+		syncErr = pageio.DataSync(g.file)
 	}
 	if syncErr != nil {
 		return journalCommitOutcomeUnknown(syncErr)

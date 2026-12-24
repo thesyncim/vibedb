@@ -1,6 +1,7 @@
 package storeio
 
 import (
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"os"
 	"sync"
 )
@@ -81,12 +82,12 @@ func (s *GenerationMigrationManifestStore) fault(
 		if _, err := s.file.WriteAt(image[:len(image)/2], at); err != nil {
 			return err
 		}
-		_ = s.file.Sync()
+		_ = pageio.DataSync(s.file)
 	case GenerationMigrationManifestFaultLanded:
 		if _, err := s.file.WriteAt(image, at); err != nil {
 			return err
 		}
-		_ = s.file.Sync()
+		_ = pageio.DataSync(s.file)
 	}
 	return ErrFaultInjected
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"hash/crc32"
 	"io"
 	"math"
@@ -325,7 +326,7 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 	if tinSidecarSaveHook != nil {
 		tinSidecarSaveHook(tinSidecarSaveSync)
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := pageio.DataSync(tmp); err != nil {
 		return cleanup(err)
 	}
 	if err := tmp.Close(); err != nil {

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"io"
 	"os"
 	"path/filepath"
@@ -1963,7 +1964,7 @@ func syncTxnMarkerParentDir(root *os.Root) error {
 	if err != nil {
 		return err
 	}
-	syncErr := directory.Sync()
+	syncErr := pageio.DataSync(directory)
 	closeErr := directory.Close()
 	return errors.Join(syncErr, closeErr)
 }

@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -687,7 +688,7 @@ func (s *FileRBACStore) writeLocked(snap RBACCatalogSnapshot) error {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := pageio.DataSync(tmp); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -699,7 +700,7 @@ func (s *FileRBACStore) writeLocked(snap RBACCatalogSnapshot) error {
 	}
 	cleanup = false
 	if d, derr := os.Open(s.dir); derr == nil {
-		_ = d.Sync()
+		_ = pageio.DataSync(d)
 		_ = d.Close()
 	}
 	return nil

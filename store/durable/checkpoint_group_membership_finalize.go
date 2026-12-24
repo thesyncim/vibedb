@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"math"
 	"os"
 	"path/filepath"
@@ -226,7 +227,7 @@ func syncCheckpointMembershipCertificate(log *TxnLog, record checkpointMembershi
 	if err != nil || !slices.Equal(want, got) {
 		return errors.Join(ErrCheckpointMembershipTransition, err)
 	}
-	if err := file.Sync(); err != nil {
+	if err := pageio.DataSync(file); err != nil {
 		return journalCommitOutcomeUnknown(err)
 	}
 	if checkpointGroupFaultHook != nil {

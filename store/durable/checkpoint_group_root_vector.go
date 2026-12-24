@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/imageblock"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -636,7 +637,7 @@ func (c *ExactRootVectorCheckpoint) writeBankLocked(encoded []byte, slot int) er
 	if err := writeFullAt(c.file, encoded, int64(slot*c.bankBytes)); err != nil {
 		return journalCommitOutcomeUnknown(fmt.Errorf("write exact-root bank: %w", err))
 	}
-	if err := c.file.Sync(); err != nil {
+	if err := pageio.DataSync(c.file); err != nil {
 		return journalCommitOutcomeUnknown(fmt.Errorf("sync exact-root bank: %w", err))
 	}
 	if _, err := c.proveEntryLocked(); err != nil {
@@ -664,7 +665,7 @@ func (c *ExactRootVectorCheckpoint) stageReplacementLocked(vector RootVector, bu
 	if err := writeFullAt(c.file, buf, int64((slot^1)*len(buf))); err != nil {
 		return err
 	}
-	if err := c.file.Sync(); err != nil {
+	if err := pageio.DataSync(c.file); err != nil {
 		return err
 	}
 	fileSize, err := c.proveEntryLocked()
@@ -692,7 +693,7 @@ func (c *ExactRootVectorCheckpoint) writeInitialBanksLocked(vector RootVector, b
 		if err := c.file.Truncate(wantSize); err != nil {
 			return err
 		}
-		if err := c.file.Sync(); err != nil {
+		if err := pageio.DataSync(c.file); err != nil {
 			return err
 		}
 	} else if fileSize != wantSize {

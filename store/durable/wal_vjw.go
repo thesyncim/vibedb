@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -321,7 +322,7 @@ func OpenSOTAEngine(opts SOTAEngineOptions) (*SOTAEngine, error) {
 				_ = f.Close()
 				return nil, terr
 			}
-			if serr := f.Sync(); serr != nil {
+			if serr := pageio.DataSync(f); serr != nil {
 				_ = f.Close()
 				return nil, serr
 			}
@@ -536,7 +537,7 @@ func (e *SOTAEngine) Flush() error {
 	if err := e.flushWALBufLocked(); err != nil {
 		return err
 	}
-	return e.walFile.Sync()
+	return pageio.DataSync(e.walFile)
 }
 
 // PublishHot compacts the mutable delta tier + cold leaves into a fresh

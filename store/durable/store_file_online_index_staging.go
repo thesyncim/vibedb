@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -233,7 +234,7 @@ func (c *Table) stageOnlineIndexOffWriter(
 		// every device backend today, but a per-write data-sync backend would
 		// not. One barrier per build, off the writer, keeps the region's
 		// durability independent of how the committer syncs its own pages.
-		err = c.file.Sync()
+		err = pageio.DataSync(c.file)
 	}
 	if err == nil && (sink.used != staging.region.Length || sink.pages != staging.ids) {
 		err = fmt.Errorf("%w: staged index pages differ from their measurement", storeio.ErrInvalidWrite)
