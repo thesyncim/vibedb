@@ -199,6 +199,9 @@ type primaryUnifiedOverlay struct {
 	// overlay bursts. Flushed to disk before any checkpoint/snapshot/close.
 	ramSplits      []overlayRAMSplitTablet
 	ramSplitActive atomic.Bool
+	// ramSplitStart is the durable file end below which no pending split leaf
+	// lives. Every leaf at or above it exists only in memory.
+	ramSplitStart uint64
 }
 
 type primaryUnifiedOverlayPrepared struct {

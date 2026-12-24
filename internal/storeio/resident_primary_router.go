@@ -553,8 +553,65 @@ func (r *ResidentPrimaryRouter) SplitLeaf(
 	generation uint64,
 ) (*ResidentPrimaryRouter, error) {
 	started := time.Now()
-	if r == nil || int(route.rank) >= r.Len() || len(rightFence) == 0 ||
-		generation <= r.Generation() || generation >= uint64(1)<<48 ||
+	if r == nil || generation <= r.Generation() || generation >= uint64(1)<<48 {
+		return nil, fmt.Errorf("%w: resident split identity", ErrInvalidWrite)
+	}
+	next, err := r.splitLeaf(route, leftRef, rightBucket, rightFence, rightRef, generation)
+	if err != nil {
+		return nil, err
+	}
+	next.buildNS = time.Since(started).Nanoseconds()
+	return next, nil
+}
+
+// ResidentPrimaryLeafSplit is one leaf's replacement in SplitLeaves.
+type ResidentPrimaryLeafSplit struct {
+	Bucket      BucketID
+	LeftRef     PageRef
+	RightBucket BucketID
+	RightFence  []byte
+	RightRef    PageRef
+}
+
+// SplitLeaves applies several splits as one generation. Each edit copies only
+// its own path, so the cost follows the number of splits and not the number of
+// leaves in the tablets they touch. RightFence must stay immutable.
+func (r *ResidentPrimaryRouter) SplitLeaves(
+	splits []ResidentPrimaryLeafSplit, generation uint64,
+) (*ResidentPrimaryRouter, error) {
+	started := time.Now()
+	if r == nil || len(splits) == 0 ||
+		generation <= r.Generation() || generation >= uint64(1)<<48 {
+		return nil, fmt.Errorf("%w: resident split identity", ErrInvalidWrite)
+	}
+	next := r
+	for i := range splits {
+		split := &splits[i]
+		// Earlier splits shift the ranks of the leaves after them.
+		route, ok := next.ResolveBucketID(split.Bucket)
+		if !ok {
+			return nil, fmt.Errorf("%w: resident split route", ErrInvalidWrite)
+		}
+		var err error
+		if next, err = next.splitLeaf(
+			route, split.LeftRef, split.RightBucket, split.RightFence, split.RightRef, generation,
+		); err != nil {
+			return nil, err
+		}
+	}
+	next.buildNS = time.Since(started).Nanoseconds()
+	return next, nil
+}
+
+func (r *ResidentPrimaryRouter) splitLeaf(
+	route ResidentPrimaryRoute,
+	leftRef PageRef,
+	rightBucket BucketID,
+	rightFence []byte,
+	rightRef PageRef,
+	generation uint64,
+) (*ResidentPrimaryRouter, error) {
+	if int(route.rank) >= r.Len() || len(rightFence) == 0 ||
 		segmentedTabletRouterValidateLeafRef(leftRef, route.Bucket, PagePrimaryLeaf, generation) != nil ||
 		segmentedTabletRouterValidateLeafRef(rightRef, rightBucket, PagePrimaryLeaf, generation) != nil {
 		return nil, fmt.Errorf("%w: resident split identity", ErrInvalidWrite)
@@ -576,9 +633,7 @@ func (r *ResidentPrimaryRouter) SplitLeaf(
 	left := newResidentRouteEntry(nil, leftRef, route.Bucket)
 	left.fence = r.fence(int(route.rank))
 	right := newResidentRouteEntry(rightFence, rightRef, rightBucket)
-	next := r.replacePersistent(int(route.rank), []residentRouteEntry{left, right}, generation)
-	next.buildNS = time.Since(started).Nanoseconds()
-	return next, nil
+	return r.replacePersistent(int(route.rank), []residentRouteEntry{left, right}, generation), nil
 }
 
 // SplitLeafPartition builds the next immutable resident routing image by

@@ -349,6 +349,8 @@ type tableWriteLane struct {
 	primaryParentBudget        int
 	primaryTailSplit           *primaryTailSplitLineage
 	indexedTailScratch         *indexedTailScratch
+	foldProbe                  foldBaseProbe
+	ramSplitLeafScratch        []storeio.SegmentedTabletRouterLeaf
 	// primaryTailFallbackOnce suppresses one retry of the volatile-tail lane
 	// after its bounded admission declines, so the checkpoint-group pressure
 	// retry can use the established structural path instead of repeating the

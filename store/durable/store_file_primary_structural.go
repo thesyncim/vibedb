@@ -1879,17 +1879,25 @@ func (c *Table) structuralSplitPrimaryLeaf(keyBytes []byte) (retErr error) {
 	return commitErr
 }
 
-// structuralSplitPrimaryMacroTablet creates one small right sibling and moves
-// only the two trailing leaves into it. This frees two local identities in the
-// saturated source tablet while bounding foreground data rewrite independently
-// of tablet cardinality. A subsequent ordinary leaf split consumes at most one
-// of those IDs; the second is deliberate slack against immediate split trains.
+// primaryMacroSpillLeaves bounds how many leaves one macro split re-encodes.
+// Each moved leaf frees one local identity, so the fixed cost of the commit is
+// paid once per this many later splits while the rewrite stays independent of
+// tablet cardinality.
+const primaryMacroSpillLeaves = 128
+
+// structuralSplitPrimaryMacroTablet creates one right sibling and moves up to
+// primaryMacroSpillLeaves trailing leaves into it.
 func (c *Table) structuralSplitPrimaryMacroTablet(
 	state *fileStoreState,
 	path *filePrimaryMutationPath,
 	current []structuralLeaf,
 ) error {
-	const spillLeaves = 2
+	spillLeaves := max(2, min(len(current)/2, primaryMacroSpillLeaves))
+	for spillLeaves > 2 && c.structuralTxExceedsBudget(
+		spillLeaves, spillLeaves, 2*(storeio.SegmentedTabletRouterMaxPages+2),
+	) {
+		spillLeaves /= 2
+	}
 	if state == nil || path == nil || len(current) < spillLeaves+1 ||
 		c.primaryNextTabletID >= storeio.TabletLocalIdentityTabletCount {
 		c.primaryMacroSplitRequired.Add(1)

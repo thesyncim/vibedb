@@ -1634,8 +1634,10 @@ func (c *Table) classifyFoldPlan(
 		return err
 	}
 	mergedCount := baseCount
+	probe := &c.foldProbe
+	probe.leaf = -1
 	for at := plan.overlayLo; at < plan.overlayHi; at++ {
-		baseBits, bitsErr := c.foldBaseTermTileBits(
+		baseBits, bitsErr := probe.bits(
 			leaves, plan, overlaySlab[at].tileID,
 		)
 		if bitsErr != nil {
@@ -1690,9 +1692,17 @@ func (c *Table) foldBaseTermPostingCount(
 	return match.Len(), nil
 }
 
-// foldBaseTermTileBits reads the term's base posting bits for one tile —
-// the writer-side probe restricted to the fold base.
-func (c *Table) foldBaseTermTileBits(
+// foldBaseProbe reads one term's base posting bits for ascending tiles, so a
+// fold passes over each touched leaf once however many of its tiles changed.
+type foldBaseProbe struct {
+	it     storeio.IndexTermLeafAggregateIterator
+	leaf   int // leaf that it reads, -1 before the first
+	tile   uint32
+	mask   storeio.TermPostingMask
+	loaded bool // tile and mask hold an unconsumed posting
+}
+
+func (p *foldBaseProbe) bits(
 	leaves []primaryExactLeaf, plan *primaryExactFoldPlan, tileID uint32,
 ) (uint64, error) {
 	at := -1
@@ -1711,25 +1721,26 @@ func (c *Table) foldBaseTermTileBits(
 	if at < 0 {
 		return 0, nil
 	}
-	match, found := leaves[at].view.LookupRecord(storeio.IndexTermKeyRecord{
-		RouteHash: plan.routeHash, Canonical: plan.term,
-	})
-	if !found {
-		return 0, nil
-	}
-	mi := match.MaskIterator()
-	for {
-		tile, mask, more := mi.Next()
-		if !more || tile > tileID {
+	if at != p.leaf {
+		match, found := leaves[at].view.LookupRecord(storeio.IndexTermKeyRecord{
+			RouteHash: plan.routeHash, Canonical: plan.term,
+		})
+		if !found {
 			return 0, nil
 		}
-		if tile == tileID {
-			if mask.Chunk != 0 {
-				return 0, storeio.ErrPrimaryExactIndexCorrupt
-			}
-			return mask.Bits, nil
-		}
+		p.leaf = at
+		p.it = match.MaskIterator()
+		p.tile, p.mask, p.loaded = p.it.Seek(tileID)
+	} else if p.loaded && p.tile < tileID {
+		p.tile, p.mask, p.loaded = p.it.Seek(tileID)
 	}
+	if !p.loaded || p.tile != tileID {
+		return 0, nil
+	}
+	if p.mask.Chunk != 0 {
+		return 0, storeio.ErrPrimaryExactIndexCorrupt
+	}
+	return p.mask.Bits, nil
 }
 
 // foldCarryRun copies one clean run's leaves into the fresh epoch, patching

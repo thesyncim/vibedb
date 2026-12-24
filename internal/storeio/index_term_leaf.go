@@ -1321,6 +1321,24 @@ func (it *IndexTermLeafDirectBlockIterator) Next() (
 	}
 }
 
+// Seek returns the first mask at or after target, skipping the postings
+// before it without decoding them where the encoding allows. Targets must not
+// decrease, and a returned mask is consumed.
+func (it *IndexTermLeafAggregateIterator) Seek(target uint32) (
+	tileID uint32, mask TermPostingMask, ok bool,
+) {
+	for {
+		// The first Next opens a block.
+		if it != nil && it.haveBP && it.pendingAt >= len(it.pending) && !it.haveAdaptive {
+			return it.bp.seekMask(it.leaf.encoded, target)
+		}
+		tileID, mask, ok = it.Next()
+		if !ok || tileID >= target {
+			return tileID, mask, ok
+		}
+	}
+}
+
 func (it *IndexTermLeafAggregateIterator) Next() (
 	tileID uint32,
 	mask TermPostingMask,
