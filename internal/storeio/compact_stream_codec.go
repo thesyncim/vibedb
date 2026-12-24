@@ -104,6 +104,7 @@ type compactStreamScratch struct {
 	dictionarySeed   uint64
 	dictionaryReady  bool
 	noStructural     bool
+	skipFSST         bool
 	skipHighCardDict bool
 	fsstHintView     *CompactPrimaryStripeView
 	fsstHintBody     []byte
@@ -197,14 +198,17 @@ func (s *compactStreamScratch) encodeShapeWithRankContext(
 		// The caller emits this encoding before reusing the input.
 		return compactStreamEncoding{kind: compactStreamDictionary, count: len(values), dict: values[:1:1]}
 	}
+	frontBytes := measureCompactFront(values)
 	var dictionaryBytes int
 	if s.skipHighCardDict && len(values) > 128 && highCardinalitySample(values, 64, 48) {
 		dictionaryBytes = int(^uint(0) >> 2)
 		s.dict[0] = s.dict[0][:0]
 	} else {
-		dictionaryBytes = s.measureDictionary(values)
+		// Dictionary can only win (or trigger preferDictionaryScan) when its
+		// exact encoded size is <= frontBytes + frontBytes/4.
+		dictLimit := frontBytes + frontBytes/4
+		dictionaryBytes = s.measureDictionaryWithLimit(values, dictLimit)
 	}
-	frontBytes := measureCompactFront(values)
 	n := 3
 	alphabetLimit := min(
 		dictionaryBytes,
@@ -398,10 +402,13 @@ func (s *compactStreamScratch) tryEncodeStructuralOrDictFSST(values [][]byte, li
 			}, true
 		}
 	}
+	if s.skipFSST {
+		return compactStreamEncoding{}, false
+	}
 	if len(s.fsstHintBody) > 0 {
 		s.structural.fsst.hintBody = s.fsstHintBody
 	}
-	enc, ok := tryEncodeFSST(s.structural.candBuf[:0], rows, &s.structural.fsst)
+	enc, ok := tryEncodeFSSTBounded(s.structural.candBuf[:0], rows, maxPayload, &s.structural.fsst)
 	s.structural.fsst.hintBody = nil
 	if ok {
 		s.structural.candBuf = enc
@@ -438,19 +445,55 @@ func (s *compactStreamScratch) tryEncodeStructural(values [][]byte, limit int) (
 	if s.structural == nil {
 		s.structural = new(StructuralScratch)
 	}
-	if len(s.fsstHintBody) > 0 {
-		s.structural.fsst.hintBody = s.fsstHintBody
+	bestLen := maxPayload
+	bestKind := StructuralRaw
+	dst := s.structuralBuf[:0]
+	if enc, ok := tryEncodeTimestamps(s.structural.candBuf[:0], rows, s.structural); ok {
+		s.structural.candBuf = enc
+		if len(enc) < bestLen {
+			dst = append(dst[:0], enc...)
+			bestLen = len(enc)
+			bestKind = StructuralTimestamp
+		}
 	}
-	enc, kind := encodeStructuralBestInto(s.structuralBuf[:0], rows, maxPayload, s.structural)
-	s.structural.fsst.hintBody = nil
-	s.structuralBuf = enc
-	if kind == StructuralRaw || len(enc) > int(^uint16(0)) {
+	if enc, ok := tryEncodeUUIDs(s.structural.candBuf[:0], rows, s.structural); ok {
+		s.structural.candBuf = enc
+		if len(enc) < bestLen {
+			dst = append(dst[:0], enc...)
+			bestLen = len(enc)
+			bestKind = StructuralUUID
+		}
+	}
+	if enc, ok := tryEncodeIPs(s.structural.candBuf[:0], rows, s.structural); ok {
+		s.structural.candBuf = enc
+		if len(enc) < bestLen {
+			dst = append(dst[:0], enc...)
+			bestLen = len(enc)
+			bestKind = StructuralIP
+		}
+	}
+	if bestKind == StructuralRaw && !s.skipFSST {
+		if len(s.fsstHintBody) > 0 {
+			s.structural.fsst.hintBody = s.fsstHintBody
+		}
+		enc, ok := tryEncodeFSSTBounded(s.structural.candBuf[:0], rows, bestLen, &s.structural.fsst)
+		s.structural.fsst.hintBody = nil
+		if ok {
+			s.structural.candBuf = enc
+			if len(enc) < bestLen {
+				dst = append(dst[:0], enc...)
+				bestKind = StructuralFSST
+			}
+		}
+	}
+	s.structuralBuf = dst
+	if bestKind == StructuralRaw || len(dst) > int(^uint16(0)) {
 		return compactStreamEncoding{}, false
 	}
 	return compactStreamEncoding{
 		kind:  compactStreamStructural,
 		count: len(values),
-		data:  enc,
+		data:  dst,
 	}, true
 }
 
@@ -518,6 +561,10 @@ func highCardinalitySample(values [][]byte, sample, threshold int) bool {
 }
 
 func (s *compactStreamScratch) measureDictionary(values [][]byte) int {
+	return s.measureDictionaryWithLimit(values, int(^uint(0)>>2))
+}
+
+func (s *compactStreamScratch) measureDictionaryWithLimit(values [][]byte, limit int) int {
 	// Keep the linear census small even for a long, low-cardinality
 	// column. Reserve space for every row only when hashing starts.
 	dictionary := slices.Grow(s.dict[0][:0], min(len(values), compactDictionaryHashThreshold))
@@ -526,6 +573,7 @@ func (s *compactStreamScratch) measureDictionary(values [][]byte) int {
 	s.dictRowIDs = rowIDs
 	dictionaryBytes := 0
 	hashed := false
+	nValues := len(values)
 	for row, value := range values {
 		if hashed {
 			id, found := s.dictionaryFindOrInsert(value, uint32(len(dictionary)))
@@ -536,6 +584,12 @@ func (s *compactStreamScratch) measureDictionary(values [][]byte) int {
 			dictionary = append(dictionary, value)
 			s.dict[0] = dictionary
 			dictionaryBytes += len(value)
+			nDict := len(dictionary)
+			if nDict > compactDictionaryHashThreshold &&
+				compactStreamHeader+2*nDict+dictionaryBytes+(nValues*bits.Len(uint(nDict-1))+7)/8 > limit {
+				s.dict[0] = s.dict[0][:0]
+				return int(^uint(0) >> 2)
+			}
 			continue
 		}
 		found := false
@@ -555,6 +609,10 @@ func (s *compactStreamScratch) measureDictionary(values [][]byte) int {
 		rowIDs[row] = id
 		dictionaryBytes += len(value)
 		if len(dictionary) == compactDictionaryHashThreshold {
+			if compactStreamHeader+2*len(dictionary)+dictionaryBytes+(nValues*bits.Len(uint(len(dictionary)-1))+7)/8 > limit {
+				s.dict[0] = s.dict[0][:0]
+				return int(^uint(0) >> 2)
+			}
 			dictionary = slices.Grow(dictionary, len(values)-len(dictionary))
 			s.dict[0] = dictionary
 			s.resetDictionaryTable(len(values))
