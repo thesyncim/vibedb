@@ -18,6 +18,14 @@ func (c *Table) canonicalPrimaryMutationValue(src []byte) ([]byte, error) {
 	if c != nil && c.options.OpaqueValues {
 		return src, nil
 	}
+	if c != nil && IsTypedTuple(src) {
+		if schema := c.TypedTupleSchema(); schema != nil {
+			if err := ValidateTypedTuple(schema, src); err != nil {
+				return nil, err
+			}
+			return src, nil
+		}
+	}
 	if c != nil && len(src) > 0 && src[0] == '{' {
 		maxDepth := c.options.Table.IndexOptions.MaxDepth
 		if maxDepth <= 0 {

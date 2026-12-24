@@ -1143,6 +1143,82 @@ func BuildTableVRS1FromSnapshot(
 		var entries [32]vibejson.IndexEntry
 		unescBuf := sc.unescBuf[:0]
 		err := s.RangeRaw(func(rawKey, doc []byte) error {
+			if IsTypedTuple(doc) {
+				if err := validateTypedTupleHeader(schema, doc); err != nil {
+					return err
+				}
+				bitmap := doc[typedTupleHeaderBytes:schema.fixedStart]
+				fixed := doc[schema.fixedStart:schema.varOffStart]
+				varOff := doc[schema.varOffStart:schema.varDataOff]
+				varData := doc[schema.varDataOff:]
+				varLen := uint32(len(varData))
+				var prev uint32
+				for i, c := range schema.cols {
+					isNull := (bitmap[i>>3] & (1 << (uint(i) & 7))) != 0
+					if c.kind == TypedColText {
+						end := binary.LittleEndian.Uint32(varOff[int(c.offset)*4:])
+						if end < prev || end > varLen {
+							return ErrTableVRS1Schema
+						}
+						if isNull {
+							if end != prev {
+								return ErrTableVRS1Schema
+							}
+							sc.setNull(i, rowCount)
+							texts[i] = append(texts[i], nil)
+						} else {
+							raw := varData[prev:end]
+							off := len(textArena)
+							if uint64(off)+uint64(len(raw)) > math.MaxUint32 || uint64(rowCount) > math.MaxUint32 {
+								return ErrTableVRS1Schema
+							}
+							textArena = append(textArena, raw...)
+							textSpans = append(textSpans, vrs1TextSpan{col: uint32(i), row: uint32(rowCount), off: uint32(off), n: uint32(len(raw))})
+							texts[i] = append(texts[i], nil)
+						}
+						prev = end
+						continue
+					}
+					if isNull {
+						if i == pkCol {
+							trackKeys = false
+						}
+						sc.setNull(i, rowCount)
+						switch c.kind {
+						case TypedColInt64, TypedColTimestamp:
+							ints[i] = append(ints[i], 0)
+						case TypedColFloat64:
+							floats[i] = append(floats[i], 0)
+						case TypedColBool:
+							bools[i] = append(bools[i], false)
+						}
+						continue
+					}
+					switch c.kind {
+					case TypedColInt64, TypedColTimestamp:
+						v := int64(binary.LittleEndian.Uint64(fixed[c.offset:]))
+						ints[i] = append(ints[i], v)
+						if trackKeys && i == pkCol {
+							keyTracker.observe(rawKey, v)
+						}
+					case TypedColFloat64:
+						floats[i] = append(floats[i], math.Float64frombits(binary.LittleEndian.Uint64(fixed[c.offset:])))
+					case TypedColBool:
+						b := fixed[c.offset]
+						if b > 1 {
+							return ErrTableVRS1Schema
+						}
+						bools[i] = append(bools[i], b == 1)
+					default:
+						return ErrTableVRS1Schema
+					}
+				}
+				if prev != varLen {
+					return ErrTableVRS1Schema
+				}
+				rowCount++
+				return nil
+			}
 			idx, err := vibejson.BuildIndex(doc, entries[:])
 			var root vibejson.Node
 			if errors.Is(err, document.ErrIndexFull) {

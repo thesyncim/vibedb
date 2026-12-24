@@ -2,11 +2,17 @@ package durable
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/store"
 )
 
 const (
@@ -54,15 +60,247 @@ type typedColumnLayout struct {
 // TypedTupleSchema is the compiled, immutable, pointer-free (except the
 // optional column name table) layout descriptor for VRT1 tuples.
 type TypedTupleSchema struct {
-	cols        []typedColumnLayout
-	names       []string
-	bitmapBytes int
-	fixedStart  int
-	fixedBytes  int
-	varCount    int
-	varOffStart int
-	varDataOff  int
-	stripe      *storeio.VRT1Schema
+	cols          []typedColumnLayout
+	names         []string
+	jsonOrder     []int
+	jsonKeyTokens [][]byte
+	bitmapBytes   int
+	fixedStart    int
+	fixedBytes    int
+	varCount      int
+	varOffStart   int
+	varDataOff    int
+	stripe        *storeio.VRT1Schema
+}
+
+var tableTypedTupleSchemas sync.Map // map[*Table]*TypedTupleSchema
+
+// SetTypedTupleSchema attaches an immutable compiled VRT1 schema to c so
+// VRT1-aware read, write, delta-patch, and VRS1-transpose paths operate
+// directly on binary tuples while AppendRaw converts transparently to JSON.
+// Passing nil detaches any previously registered schema.
+func (c *Table) SetTypedTupleSchema(schema *TypedTupleSchema) {
+	if c == nil {
+		return
+	}
+	if schema == nil {
+		tableTypedTupleSchemas.Delete(c)
+		if c.primaryUnifiedBuilder != nil && !c.options.OpaqueValues {
+			_ = c.primaryUnifiedBuilder.SetOpaqueValues(false)
+		}
+		return
+	}
+	tableTypedTupleSchemas.Store(c, schema)
+	if c.primaryUnifiedBuilder != nil {
+		_ = c.primaryUnifiedBuilder.SetOpaqueValues(true)
+	}
+}
+
+// TypedTupleSchema returns the compiled VRT1 schema attached to c, or nil.
+func (c *Table) TypedTupleSchema() *TypedTupleSchema {
+	if c == nil {
+		return nil
+	}
+	if v, ok := tableTypedTupleSchemas.Load(c); ok {
+		return v.(*TypedTupleSchema)
+	}
+	return nil
+}
+
+// ColumnIndex returns the zero-based column index matching name, or -1 if absent.
+func (s *TypedTupleSchema) ColumnIndex(name string) int {
+	if s == nil || len(name) == 0 {
+		return -1
+	}
+	for i, n := range s.names {
+		if n == name {
+			return i
+		}
+	}
+	return -1
+}
+
+// ColumnIndexBytes returns the zero-based column index matching name without
+// allocating a string conversion.
+func (s *TypedTupleSchema) ColumnIndexBytes(name []byte) int {
+	if s == nil || len(name) == 0 {
+		return -1
+	}
+	for i, n := range s.names {
+		if len(n) == len(name) && n == string(name) {
+			return i
+		}
+	}
+	return -1
+}
+
+// IsTypedTuple reports whether b begins with the canonical 4-byte VRT1 magic
+// ("VRT1", 0x56 0x52 0x54 0x31), unambiguously distinct from canonical JSON '{' (0x7B).
+func IsTypedTuple(b []byte) bool {
+	return len(b) >= 4 &&
+		b[0] == typedTupleMagic[0] &&
+		b[1] == typedTupleMagic[1] &&
+		b[2] == typedTupleMagic[2] &&
+		b[3] == typedTupleMagic[3]
+}
+
+// ReadTypedTupleInt64 projects one non-null int64/timestamp column in O(1) with
+// zero allocations. ok is false for invalid header, wrong kind, or out-of-range col.
+func ReadTypedTupleInt64(b []byte, schema *TypedTupleSchema, colIdx int) (val int64, isNull bool, ok bool) {
+	if schema == nil || colIdx < 0 || colIdx >= len(schema.cols) {
+		return 0, false, false
+	}
+	if len(b) < schema.varDataOff || !IsTypedTuple(b) ||
+		b[4] != typedTupleVersion || b[5] != 0 ||
+		int(binary.LittleEndian.Uint16(b[6:8])) != len(schema.cols) {
+		return 0, false, false
+	}
+	c := schema.cols[colIdx]
+	if c.kind != TypedColInt64 && c.kind != TypedColTimestamp {
+		return 0, false, false
+	}
+	if (b[typedTupleHeaderBytes+(colIdx>>3)] & (1 << (uint(colIdx) & 7))) != 0 {
+		return 0, true, true
+	}
+	off := schema.fixedStart + int(c.offset)
+	return int64(binary.LittleEndian.Uint64(b[off:])), false, true
+}
+
+// PatchTypedTupleInt64InPlace overwrites a non-null int64/timestamp column at
+// its precomputed fixed offset in dst without shifting bytes or allocating.
+// Returns patched=false with nil error when the target column is NULL.
+func PatchTypedTupleInt64InPlace(dst []byte, schema *TypedTupleSchema, colIdx int, newVal int64) (bool, error) {
+	if err := validateTypedTupleHeader(schema, dst); err != nil {
+		return false, err
+	}
+	if colIdx < 0 || colIdx >= len(schema.cols) {
+		return false, ErrTypedTupleSchema
+	}
+	c := schema.cols[colIdx]
+	if c.kind != TypedColInt64 && c.kind != TypedColTimestamp {
+		return false, ErrTypedTupleType
+	}
+	if (dst[typedTupleHeaderBytes+(colIdx>>3)] & (1 << (uint(colIdx) & 7))) != 0 {
+		return false, nil
+	}
+	off := schema.fixedStart + int(c.offset)
+	binary.LittleEndian.PutUint64(dst[off:], uint64(newVal))
+	return true, nil
+}
+
+// AppendVRT1AsCanonicalJSON serializes a validated VRT1 binary tuple into
+// canonical alphabetical-key JSON in dst. Warm calls allocate zero bytes.
+func AppendVRT1AsCanonicalJSON(dst []byte, schema *TypedTupleSchema, src []byte) ([]byte, error) {
+	if err := validateTypedTupleHeader(schema, src); err != nil {
+		return dst, err
+	}
+	bitmap := src[typedTupleHeaderBytes:schema.fixedStart]
+	fixed := src[schema.fixedStart:schema.varOffStart]
+	varOff := src[schema.varOffStart:schema.varDataOff]
+	varData := src[schema.varDataOff:]
+	varLen := uint32(len(varData))
+
+	dst = append(dst, '{')
+	for pos, i := range schema.jsonOrder {
+		if pos > 0 {
+			dst = append(dst, ',')
+		}
+		dst = append(dst, schema.jsonKeyTokens[i]...)
+		c := schema.cols[i]
+		isNull := (bitmap[i>>3] & (1 << (uint(i) & 7))) != 0
+		if isNull {
+			dst = append(dst, "null"...)
+			continue
+		}
+		switch c.kind {
+		case TypedColInt64, TypedColTimestamp:
+			dst = strconv.AppendInt(dst, int64(binary.LittleEndian.Uint64(fixed[c.offset:])), 10)
+		case TypedColFloat64:
+			f := math.Float64frombits(binary.LittleEndian.Uint64(fixed[c.offset:]))
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return dst, fmt.Errorf("%w: non-finite float64 at col %d", ErrTypedTupleCorrupt, i)
+			}
+			dst = strconv.AppendFloat(dst, f, 'g', -1, 64)
+		case TypedColBool:
+			b := fixed[c.offset]
+			if b > 1 {
+				return dst, fmt.Errorf("%w: invalid bool byte %d at col %d", ErrTypedTupleCorrupt, b, i)
+			}
+			if b == 1 {
+				dst = append(dst, "true"...)
+			} else {
+				dst = append(dst, "false"...)
+			}
+		case TypedColUUID:
+			var hexBuf [36]byte
+			slot := fixed[c.offset : c.offset+16]
+			hex.Encode(hexBuf[0:8], slot[0:4])
+			hexBuf[8] = '-'
+			hex.Encode(hexBuf[9:13], slot[4:6])
+			hexBuf[13] = '-'
+			hex.Encode(hexBuf[14:18], slot[6:8])
+			hexBuf[18] = '-'
+			hex.Encode(hexBuf[19:23], slot[8:10])
+			hexBuf[23] = '-'
+			hex.Encode(hexBuf[24:36], slot[10:16])
+			dst = append(dst, '"')
+			dst = append(dst, hexBuf[:]...)
+			dst = append(dst, '"')
+		case TypedColText:
+			varIdx := int(c.offset)
+			var prev uint32
+			if varIdx > 0 {
+				prev = binary.LittleEndian.Uint32(varOff[(varIdx-1)*4:])
+			}
+			end := binary.LittleEndian.Uint32(varOff[varIdx*4:])
+			if end < prev || end > varLen {
+				return dst, fmt.Errorf("%w: invalid text offset at col %d", ErrTypedTupleCorrupt, i)
+			}
+			dst = appendJSONQuotedBytes(dst, varData[prev:end])
+		default:
+			return dst, fmt.Errorf("%w: unsupported kind %d", ErrTypedTupleType, c.kind)
+		}
+	}
+	dst = append(dst, '}')
+	return dst, nil
+}
+
+func appendJSONQuotedBytes(dst, s []byte) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= 0x20 && b != '"' && b != '\\' {
+			continue
+		}
+		if i > start {
+			dst = append(dst, s[start:i]...)
+		}
+		switch b {
+		case '"':
+			dst = append(dst, '\\', '"')
+		case '\\':
+			dst = append(dst, '\\', '\\')
+		case '\b':
+			dst = append(dst, '\\', 'b')
+		case '\f':
+			dst = append(dst, '\\', 'f')
+		case '\n':
+			dst = append(dst, '\\', 'n')
+		case '\r':
+			dst = append(dst, '\\', 'r')
+		case '\t':
+			dst = append(dst, '\\', 't')
+		default:
+			const hexDigits = "0123456789abcdef"
+			dst = append(dst, '\\', 'u', '0', '0', hexDigits[b>>4], hexDigits[b&0x0f])
+		}
+		start = i + 1
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	return append(dst, '"')
 }
 
 // TypedValue carries one column value for zero-JSON VRT1 encode/decode.
@@ -127,16 +365,27 @@ func CompileTypedTupleSchema(specs []TypedColumnSpec) (*TypedTupleSchema, error)
 	fixedStart := typedTupleHeaderBytes + bitmapBytes
 	varOffStart := fixedStart + int(fixedBytes)
 	varDataOff := varOffStart + varCount*4
+	jsonOrder := make([]int, len(specs))
+	jsonKeyTokens := make([][]byte, len(specs))
+	for i, spec := range specs {
+		jsonOrder[i] = i
+		jsonKeyTokens[i] = append(appendJSONQuotedBytes(nil, []byte(spec.Name)), ':')
+	}
+	slices.SortFunc(jsonOrder, func(a, b int) int {
+		return strings.Compare(names[a], names[b])
+	})
 	return &TypedTupleSchema{
-		cols:        cols,
-		names:       names,
-		bitmapBytes: bitmapBytes,
-		fixedStart:  fixedStart,
-		fixedBytes:  int(fixedBytes),
-		varCount:    varCount,
-		varOffStart: varOffStart,
-		varDataOff:  varDataOff,
-		stripe:      stripeSchema,
+		cols:          cols,
+		names:         names,
+		jsonOrder:     jsonOrder,
+		jsonKeyTokens: jsonKeyTokens,
+		bitmapBytes:   bitmapBytes,
+		fixedStart:    fixedStart,
+		fixedBytes:    int(fixedBytes),
+		varCount:      varCount,
+		varOffStart:   varOffStart,
+		varDataOff:    varDataOff,
+		stripe:        stripeSchema,
 	}, nil
 }
 
@@ -664,4 +913,151 @@ func OpenTypedTupleStripe(src []byte, schema *TypedTupleSchema) (storeio.Compact
 		return storeio.CompactVRT1Stripe{}, ErrTypedTupleSchema
 	}
 	return storeio.OpenCompactVRT1Stripe(src, schema.stripe)
+}
+
+// appendVRT1ExactTerm builds a canonical exact secondary index key directly
+// from a VRT1 binary tuple without parsing or formatting a full JSON document.
+func appendVRT1ExactTerm(
+	dst []byte,
+	components []storeio.IndexTermComponent,
+	exact *store.ExactIndex,
+	schema *TypedTupleSchema,
+	vrt []byte,
+) ([]byte, bool, error) {
+	if err := validateTypedTupleHeader(schema, vrt); err != nil {
+		return dst, false, err
+	}
+	var scratch [512]byte
+	used := 0
+	n := 0
+	bitmap := vrt[typedTupleHeaderBytes:schema.fixedStart]
+	fixed := vrt[schema.fixedStart:schema.varOffStart]
+	varOff := vrt[schema.varOffStart:schema.varDataOff]
+	varData := vrt[schema.varDataOff:]
+	varLen := uint32(len(varData))
+
+	for i := 0; i < int(exact.N); i++ {
+		path := exact.Paths[i].String()
+		if len(path) < 2 || path[0] != '/' {
+			break
+		}
+		colName := path[1:]
+		if strings.IndexByte(colName, '/') >= 0 || strings.IndexByte(colName, '~') >= 0 {
+			break
+		}
+		colIdx := schema.ColumnIndex(colName)
+		if colIdx < 0 {
+			break
+		}
+		c := schema.cols[colIdx]
+		if (bitmap[colIdx>>3] & (1 << (uint(colIdx) & 7))) != 0 {
+			components[i] = storeio.IndexTermComponent{
+				Kind:      storeio.IndexTermNull,
+				Direction: storeio.IndexTermAscending,
+				JSON:      []byte("null"),
+			}
+			n = i + 1
+			continue
+		}
+		start := used
+		var kind storeio.IndexTermKind
+		switch c.kind {
+		case TypedColInt64, TypedColTimestamp:
+			val := int64(binary.LittleEndian.Uint64(fixed[c.offset:]))
+			out := strconv.AppendInt(scratch[start:start], val, 10)
+			if len(out) > len(scratch)-start {
+				out = strconv.AppendInt(nil, val, 10)
+				components[i] = storeio.IndexTermComponent{Kind: storeio.IndexTermNumber, Direction: storeio.IndexTermAscending, JSON: out}
+			} else {
+				used += len(out)
+				components[i] = storeio.IndexTermComponent{Kind: storeio.IndexTermNumber, Direction: storeio.IndexTermAscending, JSON: scratch[start:used]}
+			}
+			n = i + 1
+			continue
+		case TypedColFloat64:
+			f := math.Float64frombits(binary.LittleEndian.Uint64(fixed[c.offset:]))
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				break
+			}
+			out := strconv.AppendFloat(scratch[start:start], f, 'g', -1, 64)
+			if len(out) > len(scratch)-start {
+				out = strconv.AppendFloat(nil, f, 'g', -1, 64)
+				components[i] = storeio.IndexTermComponent{Kind: storeio.IndexTermNumber, Direction: storeio.IndexTermAscending, JSON: out}
+			} else {
+				used += len(out)
+				components[i] = storeio.IndexTermComponent{Kind: storeio.IndexTermNumber, Direction: storeio.IndexTermAscending, JSON: scratch[start:used]}
+			}
+			n = i + 1
+			continue
+		case TypedColBool:
+			b := fixed[c.offset]
+			if b > 1 {
+				return dst, false, fmt.Errorf("%w: invalid bool byte %d at col %d", ErrTypedTupleCorrupt, b, colIdx)
+			}
+			if b == 1 {
+				components[i] = storeio.IndexTermComponent{Kind: storeio.IndexTermBool, Direction: storeio.IndexTermAscending, JSON: []byte("true")}
+			} else {
+				components[i] = storeio.IndexTermComponent{Kind: storeio.IndexTermBool, Direction: storeio.IndexTermAscending, JSON: []byte("false")}
+			}
+			n = i + 1
+			continue
+		case TypedColUUID:
+			var hexBuf [38]byte
+			slot := fixed[c.offset : c.offset+16]
+			hexBuf[0] = '"'
+			hex.Encode(hexBuf[1:9], slot[0:4])
+			hexBuf[9] = '-'
+			hex.Encode(hexBuf[10:14], slot[4:6])
+			hexBuf[14] = '-'
+			hex.Encode(hexBuf[15:19], slot[6:8])
+			hexBuf[19] = '-'
+			hex.Encode(hexBuf[20:24], slot[8:10])
+			hexBuf[24] = '-'
+			hex.Encode(hexBuf[25:37], slot[10:16])
+			hexBuf[37] = '"'
+			var js []byte
+			if len(scratch)-start >= len(hexBuf) {
+				copy(scratch[start:], hexBuf[:])
+				used += len(hexBuf)
+				js = scratch[start:used]
+			} else {
+				js = append([]byte(nil), hexBuf[:]...)
+			}
+			components[i] = storeio.IndexTermComponent{Kind: storeio.IndexTermString, Direction: storeio.IndexTermAscending, JSON: js}
+			n = i + 1
+			continue
+		case TypedColText:
+			varIdx := int(c.offset)
+			var prev uint32
+			if varIdx > 0 {
+				prev = binary.LittleEndian.Uint32(varOff[(varIdx-1)*4:])
+			}
+			end := binary.LittleEndian.Uint32(varOff[varIdx*4:])
+			if end < prev || end > varLen {
+				return dst, false, fmt.Errorf("%w: invalid text offset at col %d", ErrTypedTupleCorrupt, colIdx)
+			}
+			raw := varData[prev:end]
+			kind = storeio.IndexTermString
+			out := appendJSONQuotedBytes(scratch[start:start], raw)
+			if len(out) <= len(scratch)-start {
+				used += len(out)
+				components[i] = storeio.IndexTermComponent{Kind: kind, Direction: storeio.IndexTermAscending, JSON: scratch[start:used]}
+			} else {
+				out = appendJSONQuotedBytes(nil, raw)
+				components[i] = storeio.IndexTermComponent{Kind: kind, Direction: storeio.IndexTermAscending, JSON: out}
+			}
+			n = i + 1
+			continue
+		default:
+			return dst, false, ErrTypedTupleType
+		}
+	}
+	if n == 0 {
+		return dst, false, nil
+	}
+	key, ok := storeio.AppendIndexTermKey(dst, components[:n])
+	if !ok {
+		return dst, false, fmt.Errorf("%w: exact term exceeds ordered-primary bound", ErrPrimaryCutoverUnsupported)
+	}
+	return key, true, nil
 }

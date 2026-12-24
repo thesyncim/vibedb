@@ -289,8 +289,21 @@ func (c *Table) verifyCoveredEntry(d *recoveryDifferences, kind uint16, key, val
 		if !ok || op != storeio.RecoveryFieldDeltaOpSetInt64 || !found {
 			return false
 		}
-		curVal, parsed := parseCanonicalJSONIntFieldValue(raw, fieldKey)
-		match = parsed && curVal == operand
+		if IsTypedTuple(raw) {
+			schema := c.TypedTupleSchema()
+			if schema == nil {
+				return false
+			}
+			colIdx := schema.ColumnIndexBytes(fieldNameFromKeyToken(fieldKey))
+			if colIdx < 0 {
+				return false
+			}
+			curVal, isNull, rok := ReadTypedTupleInt64(raw, schema, colIdx)
+			match = rok && !isNull && curVal == operand
+		} else {
+			curVal, parsed := parseCanonicalJSONIntFieldValue(raw, fieldKey)
+			match = parsed && curVal == operand
+		}
 	default:
 		return false
 	}
@@ -477,6 +490,38 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 			fdOp = FieldDeltaSetInt64
 		default:
 			return nil, false, false, fmt.Errorf("%w: unknown field-delta op %d", storeio.ErrRecoveryJournalRecord, op)
+		}
+		if IsTypedTuple(raw) {
+			schema := c.TypedTupleSchema()
+			if schema == nil {
+				return nil, false, false, fmt.Errorf("%w: VRT1 field-delta missing schema", storeio.ErrRecoveryJournalRecord)
+			}
+			colIdx := schema.ColumnIndexBytes(fieldNameFromKeyToken(fieldKey))
+			if colIdx < 0 {
+				return nil, false, false, fmt.Errorf("%w: VRT1 field-delta unknown column", storeio.ErrRecoveryJournalRecord)
+			}
+			oldVal, isNull, rok := ReadTypedTupleInt64(raw, schema, colIdx)
+			if !rok || isNull {
+				return nil, false, false, fmt.Errorf("%w: VRT1 field-delta read failed", storeio.ErrRecoveryJournalRecord)
+			}
+			newVal, ok := applyFieldDeltaInt64(oldVal, fdOp, operand)
+			if !ok {
+				return nil, false, false, fmt.Errorf("%w: VRT1 field-delta overflow", storeio.ErrRecoveryJournalRecord)
+			}
+			if newVal == oldVal {
+				return nil, true, true, nil
+			}
+			if cap(c.primaryUnifiedCanonical) < len(raw) {
+				c.primaryUnifiedCanonical = make([]byte, len(raw))
+			}
+			patched := c.primaryUnifiedCanonical[:len(raw)]
+			copy(patched, raw)
+			didPatch, patchErr := PatchTypedTupleInt64InPlace(patched, schema, colIdx, newVal)
+			if patchErr != nil || !didPatch {
+				return nil, false, false, fmt.Errorf("%w: VRT1 field-delta patch failed", storeio.ErrRecoveryJournalRecord)
+			}
+			c.primaryUnifiedCanonical = patched
+			return patched, true, false, nil
 		}
 		if cap(c.primaryUnifiedCanonical) < len(raw)+24 {
 			c.primaryUnifiedCanonical = make([]byte, 0, len(raw)+24)
