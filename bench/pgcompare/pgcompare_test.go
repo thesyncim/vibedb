@@ -117,6 +117,8 @@ func TestPGCompareLive(t *testing.T) {
 		OLAPIters: 10,
 		FTSIters:  10,
 		WriteOps:  25,
+		Conns:     4,
+		ConcOps:   40,
 	}
 
 	run := func(name string, start func() (*ServerProcess, error)) EngineReport {
@@ -131,6 +133,14 @@ func TestPGCompareLive(t *testing.T) {
 			t.Fatalf("%s dial: %v", name, err)
 		}
 		metrics, runErr := SeedAndBenchmark(name, client, cfg)
+		if runErr == nil && cfg.Conns > 0 && cfg.ConcOps > 0 {
+			concMetrics, concErr := RunConcurrentBenchmarks(name, srv.Addr, srv.User, srv.Database, client, cfg)
+			if concErr != nil {
+				runErr = concErr
+			} else {
+				metrics = append(metrics, concMetrics...)
+			}
+		}
 		_ = client.Close()
 		_ = srv.Stop()
 		if runErr != nil {

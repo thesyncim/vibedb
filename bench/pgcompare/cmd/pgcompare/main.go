@@ -25,8 +25,19 @@ func main() {
 	flag.IntVar(&cfg.OLAPIters, "olap-iters", cfg.OLAPIters, "OLAP query iterations")
 	flag.IntVar(&cfg.FTSIters, "fts-iters", cfg.FTSIters, "FTS query iterations")
 	flag.IntVar(&cfg.WriteOps, "write-ops", cfg.WriteOps, "durable write ops")
+	flag.IntVar(&cfg.Conns, "conns", cfg.Conns, "parallel TCP connections for concurrent OLTP rows (0 disables, max 16)")
+	flag.IntVar(&cfg.ConcOps, "conc-ops", cfg.ConcOps, "total ops per concurrent OLTP workload (0 uses 2000 for fsync, 400 for fsync_writethrough)")
 	flag.StringVar(&walSync, "wal-sync", walSync, "PostgreSQL wal_sync_method mode: auto (both on darwin, fsync elsewhere), both, fsync, or fsync_writethrough")
 	flag.Parse()
+
+	if cfg.Conns < 0 || cfg.Conns > 16 {
+		fmt.Fprintf(os.Stderr, "pgcompare: invalid -conns %d (want 0..16)\n", cfg.Conns)
+		os.Exit(2)
+	}
+	if cfg.ConcOps < 0 {
+		fmt.Fprintf(os.Stderr, "pgcompare: invalid -conc-ops %d (want >= 0)\n", cfg.ConcOps)
+		os.Exit(2)
+	}
 
 	if walSync == "auto" {
 		if runtime.GOOS == "darwin" {
@@ -78,48 +89,51 @@ func main() {
 
 	switch walSync {
 	case "fsync":
+		fsyncCfg := withDefaultConcOps(cfg, 2000)
 		vibeRep, err := runEngine("VibeDB (fsync)", func() (*pgcompare.ServerProcess, error) {
 			return pgcompare.StartVibeDBServerWithSync(vibeBin, tmpDir, "fsync")
-		}, cfg)
+		}, fsyncCfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "pgcompare vibedb (fsync): %v\n", err)
 			os.Exit(1)
 		}
 		pgRep, err := runEngine("PG (fsync)", func() (*pgcompare.ServerProcess, error) {
 			return pgcompare.StartNativePostgres(tmpDir)
-		}, cfg)
+		}, fsyncCfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "pgcompare postgres (fsync): %v\n", err)
 			os.Exit(1)
 		}
 		fmt.Print(pgcompare.FormatComparisonTable(vibeRep, pgRep))
 	case "fsync_writethrough":
+		wtCfg := withDefaultConcOps(cfg, 400)
 		vibeRep, err := runEngine("VibeDB (fsync_writethrough)", func() (*pgcompare.ServerProcess, error) {
 			return pgcompare.StartVibeDBServerWithSync(vibeBin, tmpDir, "fsync_writethrough")
-		}, cfg)
+		}, wtCfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "pgcompare vibedb (fsync_writethrough): %v\n", err)
 			os.Exit(1)
 		}
 		pgRep, err := runEngine("PG (fsync_writethrough)", func() (*pgcompare.ServerProcess, error) {
 			return pgcompare.StartNativePostgresWithSync(tmpDir, "fsync_writethrough")
-		}, cfg)
+		}, wtCfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "pgcompare postgres (fsync_writethrough): %v\n", err)
 			os.Exit(1)
 		}
 		fmt.Print(pgcompare.FormatComparisonTable(vibeRep, pgRep))
 	case "both":
+		fsyncCfg := withDefaultConcOps(cfg, 2000)
 		vibeDef, err := runEngine("VibeDB (fsync)", func() (*pgcompare.ServerProcess, error) {
 			return pgcompare.StartVibeDBServerWithSync(vibeBin, tmpDir, "fsync")
-		}, cfg)
+		}, fsyncCfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "pgcompare vibedb (fsync): %v\n", err)
 			os.Exit(1)
 		}
 		pgDef, err := runEngine("PG (fsync)", func() (*pgcompare.ServerProcess, error) {
 			return pgcompare.StartNativePostgres(tmpDir)
-		}, cfg)
+		}, fsyncCfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "pgcompare postgres (fsync): %v\n", err)
 			os.Exit(1)
@@ -127,16 +141,17 @@ func main() {
 		fmt.Println("=== Matched mode: fsync ===")
 		fmt.Print(pgcompare.FormatComparisonTable(vibeDef, pgDef))
 		fmt.Println()
+		wtCfg := withDefaultConcOps(cfg, 400)
 		vibeFull, err := runEngine("VibeDB (fsync_writethrough)", func() (*pgcompare.ServerProcess, error) {
 			return pgcompare.StartVibeDBServerWithSync(vibeBin, tmpDir, "fsync_writethrough")
-		}, cfg)
+		}, wtCfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "pgcompare vibedb (fsync_writethrough): %v\n", err)
 			os.Exit(1)
 		}
 		pgFull, err := runEngine("PG (fsync_writethrough)", func() (*pgcompare.ServerProcess, error) {
 			return pgcompare.StartNativePostgresWithSync(tmpDir, "fsync_writethrough")
-		}, cfg)
+		}, wtCfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "pgcompare postgres (fsync_writethrough): %v\n", err)
 			os.Exit(1)
@@ -144,6 +159,13 @@ func main() {
 		fmt.Println("=== Matched mode: fsync_writethrough (F_FULLFSYNC) ===")
 		fmt.Print(pgcompare.FormatComparisonTable(vibeFull, pgFull))
 	}
+}
+
+func withDefaultConcOps(cfg pgcompare.Config, defaultOps int) pgcompare.Config {
+	if cfg.Conns > 0 && cfg.ConcOps == 0 {
+		cfg.ConcOps = defaultOps
+	}
+	return cfg
 }
 
 func runEngine(name string, start func() (*pgcompare.ServerProcess, error), cfg pgcompare.Config) (pgcompare.EngineReport, error) {
@@ -157,6 +179,14 @@ func runEngine(name string, start func() (*pgcompare.ServerProcess, error), cfg 
 		return pgcompare.EngineReport{}, err
 	}
 	metrics, runErr := pgcompare.SeedAndBenchmark(name, client, cfg)
+	if runErr == nil && cfg.Conns > 0 && cfg.ConcOps > 0 {
+		concMetrics, concErr := pgcompare.RunConcurrentBenchmarks(name, srv.Addr, srv.User, srv.Database, client, cfg)
+		if concErr != nil {
+			runErr = concErr
+		} else {
+			metrics = append(metrics, concMetrics...)
+		}
+	}
 	_ = client.Close()
 	_ = srv.Stop()
 	if runErr != nil {
