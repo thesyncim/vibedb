@@ -10,6 +10,7 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/internal/pgv3enc"
 	"github.com/thesyncim/vibedb/query"
 )
 
@@ -575,17 +576,16 @@ func (e *rowEncoder) verifyRange(from, to int, scratch []byte) error {
 
 func (e *rowEncoder) appendRow(dst []byte, row int) ([]byte, error) {
 	width := len(e.cols)
-	start := len(dst)
 	// Values may end here at most, leaving a length word for each column
 	// after them.
+	dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
 	end := start + 5 + maxDataRowBytes - 4*width
-	dst = append(dst, msgDataRow, 0, 0, 0, 0, byte(width>>8), byte(width))
 	for i := range e.cols {
 		col := &e.cols[i]
 		cell := &col.cells[row]
 		kind := query.CellKind(cell)
 		if kind == query.TypeNull {
-			dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+			dst = pgv3enc.AppendNull(dst)
 			end += 4
 			continue
 		}
@@ -636,7 +636,7 @@ func (e *rowEncoder) appendRow(dst []byte, row int) ([]byte, error) {
 					return dst, cellTypeMismatch()
 				}
 			}
-			dst = append(dst, 0, 0, 0, 4, byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
+			dst = pgv3enc.AppendInt32Bin(dst, int32(v))
 
 		case opInt2Binary:
 			v, ok := query.CellInt64(cell)
@@ -645,7 +645,7 @@ func (e *rowEncoder) appendRow(dst []byte, row int) ([]byte, error) {
 					return dst, cellTypeMismatch()
 				}
 			}
-			dst = append(dst, 0, 0, 0, 2, byte(v>>8), byte(v))
+			dst = pgv3enc.AppendInt16Bin(dst, int16(v))
 
 		case opJSON, opJSONBBinary, opNumeric:
 			payload := query.CellPayload(cell)
@@ -670,14 +670,11 @@ func (e *rowEncoder) appendRow(dst []byte, row int) ([]byte, error) {
 			if !ok {
 				return dst, cellTypeMismatch()
 			}
-			b := byte(0)
-			if v {
-				b = 1
-			}
 			if col.op == opBool {
-				b = "ft"[b]
+				dst = pgv3enc.AppendBoolText(dst, v)
+			} else {
+				dst = pgv3enc.AppendBoolBin(dst, v)
 			}
-			dst = append(dst, 0, 0, 0, 1, b)
 
 		case opFloat8:
 			if v, ok := query.CellInt64(cell); ok {
@@ -688,16 +685,14 @@ func (e *rowEncoder) appendRow(dst []byte, row int) ([]byte, error) {
 			if !ok {
 				return dst, cellTypeMismatch()
 			}
-			at := len(dst)
-			dst = appendFloat8Text(append(dst, 0, 0, 0, 0), v)
-			dst[at+3] = byte(len(dst) - at - 4)
+			dst = pgv3enc.AppendFloat64Text(dst, v)
 
 		case opFloat8Binary:
 			v, ok := query.CellFloat64(cell)
 			if !ok {
 				return dst, cellTypeMismatch()
 			}
-			dst = appendFixed8(dst, math.Float64bits(v))
+			dst = pgv3enc.AppendFloat64Bin(dst, v)
 
 		case opNumericBinary:
 			neg, digits, scale, ok := plainNumber(cell)
@@ -741,8 +736,7 @@ func (e *rowEncoder) appendRow(dst []byte, row int) ([]byte, error) {
 	if len(dst) > end {
 		return dst, rowTooLarge()
 	}
-	binary.BigEndian.PutUint32(dst[start+1:], uint32(len(dst)-start-1))
-	return dst, nil
+	return pgv3enc.FinishDataRow(dst, start), nil
 }
 
 // admits reports whether rows [from, to) of the run are certain to encode. A
@@ -847,12 +841,11 @@ func (e *rowEncoder) admits(from, to int) bool {
 }
 
 func appendField(dst, value []byte) []byte {
-	dst = binary.BigEndian.AppendUint32(dst, uint32(len(value)))
-	return append(dst, value...)
+	return pgv3enc.AppendBytes(dst, value)
 }
 
 func appendFixed8(dst []byte, v uint64) []byte {
-	return binary.BigEndian.AppendUint64(append(dst, 0, 0, 0, 8), v)
+	return pgv3enc.AppendInt64Bin(dst, int64(v))
 }
 
 var pow10 = [20]uint64{
