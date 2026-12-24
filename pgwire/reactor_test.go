@@ -486,3 +486,48 @@ func BenchmarkReactor16cUnixAndPipelined(b *testing.B) {
 		}
 	}
 }
+
+func TestReactorSoloSpinAndActiveConnsAccounting(t *testing.T) {
+	db, srv := setupReactorTestDB(t)
+	defer db.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() { _ = srv.Serve(ln) }()
+
+	// Single connection exercises trySoloReadSpin on back-to-back Point SELECTs
+	// and transitions cleanly to blocking poll on idle and on close.
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	pgTrustHandshake(t, conn)
+	parseTestStmt(t, conn, "pt", `SELECT id, val FROM items WHERE id = $1`)
+
+	var rb [512]byte
+	req := buildFusedBES("pt", nil, [][]byte{[]byte("7")}, nil)
+	for i := range 20 {
+		if _, err := conn.Write(req); err != nil {
+			t.Fatal(err)
+		}
+		n := readPGUntilReady(t, conn, rb[:])
+		if rb[0] != msgBindComplete || !bytes.Contains(rb[:n], []byte("70")) {
+			t.Fatalf("solo Point SELECT[%d] mismatch: %q", i, rb[:n])
+		}
+	}
+	// Verify activeConns == 1 while connected.
+	if got := srv.reactors.activeConns.Load(); got != 1 {
+		t.Fatalf("activeConns while 1 conn live = %d, want 1", got)
+	}
+	_ = conn.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for srv.reactors.activeConns.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := srv.reactors.activeConns.Load(); got != 0 {
+		t.Fatalf("activeConns after close = %d, want 0", got)
+	}
+}

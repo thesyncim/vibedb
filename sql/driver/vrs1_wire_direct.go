@@ -214,10 +214,12 @@ func (p *Prepared) WriteDirectPGv3Int64(
 		}
 	}
 	if vc.factCacheOwner != idx || len(vc.projCols) != width {
-		if err := vc.ensureFactCache(idx); err != nil {
-			if plan.shape == vrs1ShapePointPK {
+		if plan.shape == vrs1ShapePointPK {
+			fcOK, fcErr := vc.tryEnsureFactCache(idx)
+			if fcErr != nil || !fcOK {
 				return vc.writePointPKFromRawDirectPGv3(dst, col, meta, colOIDs, formats, params, paramCount)
 			}
+		} else if err := vc.ensureFactCache(idx); err != nil {
 			return dst, 0, false, nil
 		}
 	}
@@ -958,6 +960,48 @@ func newVRS1WireFrameFailed(
 	}
 }
 
+// tryEnsureFactCache warms vc.projCols without blocking siblings behind
+// fc.buildMu when another goroutine is already decoding a cold column.
+func (vc *stmtVRS1Cache) tryEnsureFactCache(idx *durable.TableVRS1Index) (bool, error) {
+	if vc.factCacheOwner == idx && vc.factCache != nil && len(vc.projCols) == len(vc.plan.projCols) {
+		return true, nil
+	}
+	fc := getOrBuildVRS1FactCache(idx)
+	n := len(vc.plan.projCols)
+	if cap(vc.projCols) < n {
+		vc.projCols = make([]*vrs1ColBuf, n)
+	} else {
+		vc.projCols = vc.projCols[:n]
+	}
+	for i, col := range vc.plan.projCols {
+		cb, ok, err := fc.getColTry(col, vc.plan.colKinds[i])
+		if err != nil {
+			vc.factCacheOwner = nil
+			vc.factCache = nil
+			clear(vc.projCols)
+			return false, err
+		}
+		if !ok {
+			vc.factCacheOwner = nil
+			vc.factCache = nil
+			clear(vc.projCols)
+			return false, nil
+		}
+		vc.projCols[i] = cb
+	}
+	vc.factCache = fc
+	vc.factCacheOwner = idx
+	vc.densePKChecked = false
+	vc.densePK = false
+	vc.densePKMin = 0
+	vc.densePKCount = 0
+	vc.cellOwner = nil
+	vc.cellCols = vc.cellCols[:0]
+	vc.cellRawArena = vc.cellRawArena[:0]
+	vc.cellTextArena = vc.cellTextArena[:0]
+	return true, nil
+}
+
 func (vc *stmtVRS1Cache) ensureWireFrameEntry(idx *durable.TableVRS1Index, colOIDs []int32, formats []int16) *vrs1WireFrameEntry {
 	plan := vc.plan
 	if idx == nil || idx.RowCount <= 0 || idx.RowCount > wireFrameMaxRows || len(colOIDs) == 0 || len(colOIDs) != len(plan.projCols) {
@@ -1306,6 +1350,9 @@ func (p *Prepared) WriteDirectPGv3(
 		return dst, 0, true, p.fail(op.finish(qErr))
 	}
 	vr := r.(*vrs1Rows)
+	warmIdx := vr.idx
+	warmShape := vr.plan.shape
+	warmVC := p.statement.vrs1Cache
 	baseLen := len(dst)
 	dst, rows, ok, err = encodeVRS1RowsDirectPGv3(dst, vr, colOIDs, formats, anyFallible, flush)
 	vr.releaseToPool()
@@ -1318,6 +1365,17 @@ func (p *Prepared) WriteDirectPGv3(
 	}
 	if err := op.finish(nil); err != nil {
 		return dst, rows, true, p.fail(err)
+	}
+	// Pre-warm shared fact-column and wire-frame caches on cold PointPK/RangePK
+	// executions so subsequent concurrent bursts hit pre-encoded frames from
+	// op=0 without triggering a multi-millisecond rebuild inside the hot window.
+	if warmVC != nil && warmIdx != nil &&
+		(warmShape == vrs1ShapePointPK || warmShape == vrs1ShapeRangePK) &&
+		warmIdx.RowCount > 0 && warmIdx.RowCount <= wireFrameMaxRows &&
+		(warmVC.factCacheOwner != warmIdx || warmVC.wfOwner != warmIdx) {
+		if fcOK, fcErr := warmVC.tryEnsureFactCache(warmIdx); fcErr == nil && fcOK {
+			_ = warmVC.ensureWireFrameEntry(warmIdx, colOIDs, formats)
+		}
 	}
 	return dst, rows, true, nil
 }
