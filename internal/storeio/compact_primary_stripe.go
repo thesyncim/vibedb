@@ -797,7 +797,9 @@ func appendCompactPrimaryTemplate(
 		return append(dst, shape.template...)
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, 8+(shape.holes+1)*4)...)
+	hdrLen := 8 + (shape.holes+1)*4
+	dst = slices.Grow(dst, hdrLen)[:start+hdrLen]
+	clear(dst[start : start+hdrLen])
 	binary.LittleEndian.PutUint16(dst[start:], uint16(shape.holes))
 	binary.LittleEndian.PutUint32(dst[start+4:], uint32(shape.staticBytes))
 	row := shape.firstRow
@@ -1068,7 +1070,7 @@ func (v *CompactPrimaryStripeView) PatchStableCanonicalReplacementScalarPatchAtR
 		}
 	}
 	var shape, ordinal int
-	if v.shapeCount == 1 {
+	if v.shapeCount == 1 && len(v.overflow) == 0 {
 		shape = 0
 		ordinal = rank
 	} else {
@@ -1114,7 +1116,7 @@ func (v *CompactPrimaryStripeView) PatchStableCanonicalReplacementScalarPatchAtR
 				fmt.Errorf("%w: compact patch source stream", ErrCommonPrimaryLeafCorrupt)
 		}
 		coord := ordinal
-		if v.shapeCount != 1 {
+		if v.shapeCount != 1 || len(v.overflow) != 0 {
 			coord = stream.shapeCoordinate(rank, ordinal)
 		}
 		if hasVCC1Flag {

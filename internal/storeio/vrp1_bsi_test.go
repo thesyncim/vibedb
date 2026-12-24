@@ -337,7 +337,7 @@ func makeBSI1MCorpora() []struct {
 		status[i] = int64(rng.IntN(5))
 		tenant[i] = int64(rng.IntN(1000))
 		price[i] = int64(rng.IntN(100_000))
-		monoTS[i] = int64(1_700_000_000_000 + i)
+		monoTS[i] = int64(1_700_000_000_000) + int64(i)
 	}
 	return []struct {
 		name string

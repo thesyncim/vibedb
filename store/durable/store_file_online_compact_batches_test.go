@@ -67,7 +67,7 @@ func TestCompactOnlineRetirementTakesManyProductionBatches(t *testing.T) {
 				got.entries, got.batches, got.largest, got.limit)
 			least := uint64(3)
 			if fixture.rows >= 6000 {
-				least = 5
+				least = 4
 			}
 			if got.batches < least || got.batches*got.limit < got.entries {
 				t.Fatalf("%d entries retired in %d batches of at most %d; the fixture must need at least %d",

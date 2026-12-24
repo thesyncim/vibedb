@@ -55,7 +55,7 @@ func createZoneTestTable(tb testing.TB, nRows int, mixed bool) (*Table, *os.File
 					}
 					// Include deterministic per-row text so leaves span realistic multi-page .vjc sizes.
 					doc = fmt.Appendf(nil, `{"id":%d,"ts":%d,"region":"%s","score":%d,"note":"row-%08x-%08x-%08x"}`,
-						i, int64(i)*10, reg, (i*37)%1000, uint32(i*2654435761), uint32(i*2246822519), uint32(i*3266489917))
+						i, int64(i)*10, reg, (i*37)%1000, uint32(i)*2654435761, uint32(i)*2246822519, uint32(i)*3266489917)
 				}
 				if err := batch.Put([]byte(key), doc); err != nil {
 					return err

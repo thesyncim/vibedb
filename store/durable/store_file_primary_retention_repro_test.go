@@ -237,8 +237,8 @@ func TestBufferedPrimaryConfiguredRetirementLimitRepro(t *testing.T) {
 	options := Options{
 		Backend: BackendPortable, ResidentBytes: 128 << 20,
 		Durability: DurabilitySync, MaxRetiredExtents: 2048,
-		MaxBatchDocuments: 64,
-		Indexes:           []store.IndexDefinition{{Name: "tag", Paths: []string{"/tag"}}},
+		MaxBatchDocuments: 64, InlineValueBytes: 512,
+		Indexes: []store.IndexDefinition{{Name: "tag", Paths: []string{"/tag"}}},
 	}
 	file := createPrimaryPointFile(t, built, options, "retention-limit.vibe")
 	collection, err := Open(file, options)

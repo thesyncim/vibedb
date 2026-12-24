@@ -204,9 +204,16 @@ func TestRecoveryJournalPrimaryNativeFoldMatchesSerial(t *testing.T) {
 		nativeBefore.PrimaryCompactColumnPatches; got != 1 {
 		t.Fatalf("native compact patches = %d, want 1", got)
 	}
+	// foldPrimaryColumns runs TryPatchCompactLeafInPlace on the serial fold
+	// path when native fold contexts are absent (1 attempt), falling back to
+	// MergeCompactPrimaryStripe on non-indexed leaves (0 patches).
 	if got := serialAfter.PrimaryCompactColumnPatchAttempts -
-		serialBefore.PrimaryCompactColumnPatchAttempts; got != 0 {
-		t.Fatalf("serial compact patch attempts = %d, want 0", got)
+		serialBefore.PrimaryCompactColumnPatchAttempts; got != 1 {
+		t.Fatalf("serial compact patch attempts = %d, want 1", got)
+	}
+	if got := serialAfter.PrimaryCompactColumnPatches -
+		serialBefore.PrimaryCompactColumnPatches; got != 0 {
+		t.Fatalf("serial compact patches = %d, want 0", got)
 	}
 	if nativeAfter.PrimaryMutationScratchBytes >
 		serialAfter.PrimaryMutationScratchBytes+
