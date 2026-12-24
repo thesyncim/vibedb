@@ -4,14 +4,9 @@ import (
 	"context"
 	sqldriver "database/sql/driver"
 	"fmt"
-	"runtime"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
-	"time"
 
-	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -648,12 +643,12 @@ func (c *conn) tryExecSimpleInsertWithGenRLock(
 	genColPath := plan.genColPath
 	d.mu.RUnlock()
 
-	published, putErr := submitSimpleInsertBatch(col, key, buf, typedCols, before, hasGen, genColPath, tsv)
+	published, putErr := col.SubmitTypedInsert(key, buf, typedCols, before)
 	drainNow := false
 	if published {
 		d.mu.RLock()
 		if !d.closed && d.tables[spec.table] == t {
-			if len(t.conflicts.clock.Active) != 0 {
+			if !t.conflicts.recordWriteNoActiveAtomic() {
 				drainNow = enqueuePendingConflict(d, spec.table, t, string(key), nil, 0)
 			}
 			if hasGen {
@@ -674,213 +669,6 @@ func (c *conn) tryExecSimpleInsertWithGenRLock(
 		return nil, true, false, mapDurableUniqueConstraintError(putErr)
 	}
 	return affectedResult(1), true, false, mapDurableUniqueConstraintError(putErr)
-}
-
-// simpleInsertGroupCombiner coalesces concurrent literal INSERTs on indexed
-// tables (primaryEpoch != nil, which bypass durable's unindexed combiner) into
-// one durable.Table.ApplyWrites batch, one RecoveryJournal append, and one
-// DataSync (fsync or F_FULLFSYNC). Uncontended 1-client calls execute
-// PutWithTypedColumns directly with zero wait overhead.
-type simpleInsertGroupReq struct {
-	key       []byte
-	doc       []byte
-	typedCols []durable.ExactTypedColumn
-	before    uint64
-	hasGen    bool
-	genPath   string
-	tsv       *pgfts.TSVector
-	published bool
-	err       error
-	done      chan struct{}
-	promoted  bool
-}
-
-type simpleInsertGroupCombiner struct {
-	mu            sync.Mutex
-	queue         []*simpleInsertGroupReq
-	group         []*simpleInsertGroupReq
-	running       bool
-	queueLen      atomic.Int32
-	lastBatchSize atomic.Int32
-	leaderState   atomic.Int64 // 0=idle, -1=running, >0=hold deadline ns
-}
-
-var simpleInsertCombiners sync.Map // map[*durable.Table]*simpleInsertGroupCombiner
-
-func getSimpleInsertCombiner(col *durable.Table) *simpleInsertGroupCombiner {
-	if v, ok := simpleInsertCombiners.Load(col); ok {
-		return v.(*simpleInsertGroupCombiner)
-	}
-	fresh := &simpleInsertGroupCombiner{
-		queue: make([]*simpleInsertGroupReq, 0, 64),
-		group: make([]*simpleInsertGroupReq, 0, 64),
-	}
-	actual, _ := simpleInsertCombiners.LoadOrStore(col, fresh)
-	return actual.(*simpleInsertGroupCombiner)
-}
-
-func simpleInsertBurstTimings() (hold, wait time.Duration) {
-	if pageio.EffectiveWALSyncMethod() == pageio.WALSyncFsyncWritethrough {
-		return 500 * time.Microsecond, 450 * time.Microsecond
-	}
-	return 60 * time.Microsecond, 40 * time.Microsecond
-}
-
-func submitSimpleInsertBatch(
-	col *durable.Table,
-	key, doc []byte,
-	typedCols []durable.ExactTypedColumn,
-	before uint64,
-	hasGen bool,
-	genPath string,
-	tsv *pgfts.TSVector,
-) (published bool, err error) {
-	comb := getSimpleInsertCombiner(col)
-	req := &simpleInsertGroupReq{
-		key:       key,
-		doc:       doc,
-		typedCols: typedCols,
-		before:    before,
-		hasGen:    hasGen,
-		genPath:   genPath,
-		tsv:       tsv,
-		done:      make(chan struct{}, 1),
-	}
-	comb.mu.Lock()
-	if !comb.running {
-		comb.running = true
-		comb.leaderState.Store(-1)
-		comb.mu.Unlock()
-		runSimpleInsertLeader(col, comb, req)
-	} else {
-		comb.queue = append(comb.queue, req)
-		comb.queueLen.Store(int32(len(comb.queue)))
-		comb.mu.Unlock()
-		<-req.done
-		if req.promoted {
-			runSimpleInsertLeader(col, comb, req)
-		}
-	}
-	return req.published, req.err
-}
-
-func runSimpleInsertLeader(col *durable.Table, comb *simpleInsertGroupCombiner, self *simpleInsertGroupReq) {
-	if prev := int(comb.lastBatchSize.Load()); prev >= 2 {
-		target := prev - 1
-		_, wait := simpleInsertBurstTimings()
-		deadline := time.Now().Add(wait)
-		for spin := 0; ; spin++ {
-			if int(comb.queueLen.Load()) >= target {
-				break
-			}
-			remaining := time.Until(deadline)
-			if remaining <= 0 {
-				break
-			}
-			if spin < 32 || remaining <= 20*time.Microsecond {
-				runtime.Gosched()
-			} else {
-				time.Sleep(20 * time.Microsecond)
-			}
-		}
-	}
-
-	comb.mu.Lock()
-	group := comb.group[:0]
-	group = append(group, self)
-	take := min(len(comb.queue), 63)
-	group = append(group, comb.queue[:take]...)
-	rem := len(comb.queue) - take
-	if rem > 0 {
-		copy(comb.queue, comb.queue[take:])
-	}
-	clear(comb.queue[rem:])
-	comb.queue = comb.queue[:rem]
-	comb.queueLen.Store(int32(rem))
-	comb.group = group
-	comb.mu.Unlock()
-
-	batchSize := len(group)
-	if batchSize == 1 {
-		_, putErr := col.PutWithTypedColumns(self.key, self.doc, self.typedCols)
-		self.published = collectionMutationPublished(col, self.before, putErr)
-		self.err = putErr
-	} else {
-		// One ApplyWrites batch coalesces all N inserts into one RecoveryJournal
-		// append, one DataSync, and one exact-index posting update.
-		idx := 0
-		batchErr := col.ApplyWrites(func() ([]byte, []byte, bool, bool) {
-			if idx >= len(group) {
-				return nil, nil, false, false
-			}
-			r := group[idx]
-			idx++
-			return r.key, r.doc, false, true
-		})
-		if batchErr == nil {
-			for i := range group {
-				group[i].published = true
-				group[i].err = nil
-			}
-		} else {
-			// Preserve per-row error isolation on non-poisoned batch errors
-			// (e.g. unique index violation on one row).
-			poisoned := col.PersistenceError() != nil
-			if poisoned {
-				for i := range group {
-					group[i].published = collectionMutationPublished(col, group[i].before, batchErr)
-					group[i].err = batchErr
-				}
-			} else {
-				for i := range group {
-					r := group[i]
-					_, rErr := col.PutWithTypedColumns(r.key, r.doc, r.typedCols)
-					r.published = collectionMutationPublished(col, r.before, rErr)
-					r.err = rErr
-				}
-			}
-		}
-	}
-
-	var nextLeader *simpleInsertGroupReq
-	comb.mu.Lock()
-	for i := 1; i < len(group); i++ {
-		r := group[i]
-		group[i] = nil
-		r.done <- struct{}{}
-	}
-	group[0] = nil
-	comb.group = group[:0]
-	if len(comb.queue) > 0 {
-		if batchSize >= 2 {
-			comb.lastBatchSize.Store(int32(batchSize))
-		} else {
-			comb.lastBatchSize.Store(0)
-		}
-		nextLeader = comb.queue[0]
-		rem := len(comb.queue) - 1
-		if rem > 0 {
-			copy(comb.queue, comb.queue[1:])
-		}
-		comb.queue[rem] = nil
-		comb.queue = comb.queue[:rem]
-		comb.queueLen.Store(int32(rem))
-		nextLeader.promoted = true
-	} else {
-		comb.running = false
-		if batchSize >= 2 {
-			hold, _ := simpleInsertBurstTimings()
-			comb.lastBatchSize.Store(int32(batchSize))
-			comb.leaderState.Store(time.Now().Add(hold).UnixNano())
-		} else {
-			comb.lastBatchSize.Store(0)
-			comb.leaderState.Store(0)
-		}
-	}
-	comb.mu.Unlock()
-	if nextLeader != nil {
-		nextLeader.done <- struct{}{}
-	}
 }
 
 func buildSimpleInsertTemplateSQL(spec *simpleInsertSpec) string {

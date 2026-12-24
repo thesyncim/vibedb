@@ -21,6 +21,7 @@ type primaryMutationKind uint8
 
 const (
 	primaryMutationPut primaryMutationKind = iota + 1
+	primaryMutationPutIfAbsent
 	primaryMutationDelete
 )
 
@@ -394,6 +395,12 @@ func (c *Table) primaryKeyPresentLocked(key []byte) (bool, error) {
 func (c *Table) applyPrimaryMutationDirect(
 	request *primaryMutationRequest,
 ) {
+	if request.kind == primaryMutationPutIfAbsent {
+		request.created, request.err = c.putIfAbsentPrimaryDirect(
+			request.key, request.value,
+		)
+		return
+	}
 	switch request.kind {
 	case primaryMutationPut:
 		request.created, request.err = c.putPrimaryWithSplit(

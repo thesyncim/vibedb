@@ -203,7 +203,7 @@ func (p *Prepared) ExecDirectPGv3Int64(
 	drainNow := false
 	if h && updated && derr == nil {
 		db.mu.RLock()
-		if !db.closed && db.tables[tableName] == tbl && len(tbl.conflicts.clock.Active) != 0 {
+		if !db.closed && db.tables[tableName] == tbl && !tbl.conflicts.recordWriteNoActiveAtomic() {
 			drainNow = enqueuePendingConflict(db, tableName, tbl, string(pkKey), nil, 0)
 		}
 		db.mu.RUnlock()

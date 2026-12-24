@@ -389,10 +389,11 @@ func (c *Table) applyPrimaryMutationGroupLocked(
 		return needsDirect
 	}
 
-	// Fold any pending resident overlay left by a prior single-doc fast-path
-	// write so Update starts from a canonical leaf image. On this sync journal
-	// lane the fold is device-silent because those records are already synced.
-	if c.primaryUnifiedOverlay.hasPending() {
+	// Keep any pending resident overlay across coalesced sync-journal batches
+	// when tryStagePrimaryBatchOrdinaryOverlayLocked can stage directly on top
+	// of writerLogicalView(); folding here would force a multi-millisecond leaf
+	// rewrite + FSST retrain before every group-commit batch.
+	if !c.useSyncPointCut() && c.primaryUnifiedOverlay.hasPending() {
 		if foldErr := c.materializePrimaryOverlayPressureLocked(); foldErr != nil {
 			for _, request := range group {
 				if request.err == nil {
@@ -415,7 +416,7 @@ func (c *Table) applyPrimaryMutationGroupLocked(
 		if request.err != nil {
 			continue
 		}
-		if request.kind == primaryMutationPut && !c.options.OpaqueValues {
+		if (request.kind == primaryMutationPut || request.kind == primaryMutationPutIfAbsent) && !c.options.OpaqueValues {
 			if request.err = c.validatePrimarySchema(request.value); request.err != nil {
 				continue
 			}
@@ -441,6 +442,24 @@ func (c *Table) applyPrimaryMutationGroupLocked(
 				continue
 			}
 			request.created = !present
+			combiner.seen[seenAt].present = true
+			stagedCount++
+		case primaryMutationPutIfAbsent:
+			if present {
+				request.created = false
+				continue
+			}
+			err := batch.Put(request.key, request.value)
+			if err != nil {
+				if errors.Is(err, ErrBatchTooLarge) {
+					request.needsDirect = true
+					needsDirect = true
+				} else {
+					request.err = err
+				}
+				continue
+			}
+			request.created = true
 			combiner.seen[seenAt].present = true
 			stagedCount++
 		case primaryMutationDelete:
@@ -507,4 +526,27 @@ func (c *Table) failGroupCommitStaged(group []*primaryMutationRequest, err error
 			request.err = err
 		}
 	}
+}
+
+// putIfAbsentPrimaryDirect executes one atomic check-and-insert under c.writer
+// (used for uncontended single-writer calls and batch fallback isolation).
+func (c *Table) putIfAbsentPrimaryDirect(key, src []byte) (created bool, err error) {
+	err = c.Update(func(batch *WriteBatch) error {
+		present, checkErr := c.primaryKeyPresentLocked(key)
+		if checkErr != nil {
+			return checkErr
+		}
+		if present {
+			return nil
+		}
+		if putErr := batch.Put(key, src); putErr != nil {
+			return putErr
+		}
+		created = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return created, nil
 }

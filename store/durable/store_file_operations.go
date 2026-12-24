@@ -80,6 +80,42 @@ func (c *Table) Put(key []byte, src []byte) (created bool, err error) {
 	return c.putPrimaryWithSplit(key, src)
 }
 
+// PutIfAbsent atomically inserts key->src only if key does not currently exist,
+// returning created=false with err=nil on duplicate key. Concurrent writers
+// coalesce into the synchronous leader-follower group-commit batch.
+func (c *Table) PutIfAbsent(key []byte, src []byte) (created bool, err error) {
+	if c == nil {
+		return false, ErrClosed
+	}
+	if err := c.rejectCheckpointGroupOwner(); err != nil {
+		return false, err
+	}
+	if c.isColumnar() {
+		err = c.Update(func(batch *WriteBatch) error {
+			existed, checkErr := c.ContainsKey(key)
+			if checkErr != nil || existed {
+				return checkErr
+			}
+			if putErr := batch.Put(key, src); putErr != nil {
+				return putErr
+			}
+			created = true
+			return nil
+		})
+		if err != nil {
+			return false, err
+		}
+		return created, nil
+	}
+	if len(src) > 0 && c.shouldQueuePrimaryMutation(key, src) {
+		created, _, err = c.submitPrimaryMutation(
+			primaryMutationPutIfAbsent, key, src,
+		)
+		return created, err
+	}
+	return c.putIfAbsentPrimaryDirect(key, src)
+}
+
 // Delete removes one document by key through the routed ordered-primary path.
 // key is borrowed for the call only; the store copies it where it stages a
 // tombstone (recovery-journal record).
