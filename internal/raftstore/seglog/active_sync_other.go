@@ -2,8 +2,12 @@
 
 package seglog
 
-import "os"
+import (
+	"os"
+
+	"github.com/thesyncim/vibedb/internal/pageio"
+)
 
 // File.Sync is the strongest portable primitive; supported platforms may
 // replace this with their qualified data-only equivalent.
-func syncActiveData(file *os.File) error { return file.Sync() }
+func syncActiveData(file *os.File) error { return pageio.DataSync(file) }

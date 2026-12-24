@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/bench/complexpgcompare"
 	"github.com/thesyncim/vibedb/bench/pgcompare"
+	"github.com/thesyncim/vibedb/internal/pageio"
 )
 
 func main() {
@@ -23,7 +24,15 @@ func main() {
 	warmup := flag.Int("warmup", 3, "warmup iterations per pattern")
 	iters := flag.Int("iters", 15, "measured iterations per pattern")
 	churnOps := flag.Int("churn-ops", 1000, "number of mixed DML churn operations")
+	walSyncMethod := flag.String("wal-sync-method", "auto", "matched WAL sync method: auto, fsync, fdatasync, or fsync_writethrough")
 	flag.Parse()
+
+	syncMode := *walSyncMethod
+	if m, err := pageio.ParseWALSyncMethod(syncMode); err != nil {
+		fatalf("wal-sync-method: %v", err)
+	} else {
+		syncMode = m.String()
+	}
 
 	scale := complexpgcompare.Scale{
 		Accounts:    *accounts,
@@ -51,13 +60,13 @@ func main() {
 		fatalf("build vibesrv: %v", err)
 	}
 
-	pgSrv, err := pgcompare.StartNativePostgres(tmp)
+	pgSrv, err := pgcompare.StartNativePostgresWithSync(tmp, syncMode)
 	if err != nil {
 		fatalf("start postgres: %v", err)
 	}
 	defer pgSrv.Stop()
 
-	vdbSrv, err := pgcompare.StartVibeDBServer(vibeBin, tmp)
+	vdbSrv, err := pgcompare.StartVibeDBServerWithSync(vibeBin, tmp, syncMode)
 	if err != nil {
 		fatalf("start vibedb: %v", err)
 	}

@@ -3,6 +3,7 @@ package seglog
 import (
 	"crypto/sha256"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"hash"
 	"io"
 	"os"
@@ -177,7 +178,7 @@ func (l *Log) Sync() error {
 	if err := l.usable(); err != nil {
 		return err
 	}
-	if err := l.active.Sync(); err != nil {
+	if err := pageio.DataSync(l.active); err != nil {
 		return l.poison(err)
 	}
 	l.state.DurableOffset = l.activeOffset
@@ -196,7 +197,7 @@ func activateReserve(file *os.File, header segmentHeader, key [32]byte) error {
 	if err := writeFullAt(file, buf[:], 0); err != nil {
 		return err
 	}
-	return file.Sync()
+	return pageio.DataSync(file)
 }
 
 // SetTruncate records a durable, logical prefix boundary. Existing locations
@@ -207,7 +208,7 @@ func syncDir(dir string) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(f.Sync(), f.Close())
+	return errors.Join(pageio.DataSync(f), f.Close())
 }
 func hashPrefix(f *os.File, n uint64) ([32]byte, error) {
 	h := sha256.New()

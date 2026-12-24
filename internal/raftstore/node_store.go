@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 
 	"github.com/pierrec/lz4/v4"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore/seglog"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -1255,7 +1256,7 @@ func writeNodeMeta(dir string, identity NodeIdentity, key Key, logID [16]byte, b
 		_, err = f.Write(ciphertext)
 	}
 	if err == nil {
-		err = f.Sync()
+		err = pageio.DataSync(f)
 	}
 	err = errors.Join(err, f.Close())
 	if err != nil {
@@ -1265,7 +1266,7 @@ func writeNodeMeta(dir string, identity NodeIdentity, key Key, logID [16]byte, b
 	if err != nil {
 		return err
 	}
-	return errors.Join(directory.Sync(), directory.Close())
+	return errors.Join(pageio.DataSync(directory), directory.Close())
 }
 
 func replacementDescriptor(previous, next GroupDescriptor) bool {

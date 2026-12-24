@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/settings"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -260,6 +261,9 @@ func (s *session) showResult(name string) (*fixedResult, error) {
 		}
 		return &fixedResult{cols: textCols("transaction_isolation"), rows: [][]*string{{strPtr(isolationName(level, uncommitted))}}, tag: "SHOW"}, nil
 	}
+	if eqFoldASCIIUpper(name, "WAL_SYNC_METHOD") {
+		return &fixedResult{cols: textCols("wal_sync_method"), rows: [][]*string{{strPtr(pageio.EffectiveWALSyncMethod().String())}}, tag: "SHOW"}, nil
+	}
 	if eqFoldASCIIUpper(name, "ALL") {
 		result := &fixedResult{
 			cols: []column{
@@ -282,6 +286,11 @@ func (s *session) showResult(name string) (*fixedResult, error) {
 				strPtr(canonical), strPtr(value), strPtr(desc),
 			})
 		}
+		result.rows = append(result.rows, []*string{
+			strPtr("wal_sync_method"),
+			strPtr(pageio.EffectiveWALSyncMethod().String()),
+			strPtr("WAL sync primitive aligned with PostgreSQL platform defaults (fdatasync on Linux, fsync on Darwin/Windows, or opt-in fsync_writethrough)"),
+		})
 		sortRowsByFirstColumn(result.rows)
 		return result, nil
 	}

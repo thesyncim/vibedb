@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"hash/crc32"
 	"os"
 	"path/filepath"
@@ -69,7 +70,7 @@ func prepareReserve(dir string, capacity uint64, logID [16]byte, key [32]byte) (
 		err = verifyPhysicalReserve(file, descriptor, logID, key)
 	}
 	if err == nil {
-		err = file.Sync()
+		err = pageio.DataSync(file)
 	}
 	if err == nil {
 		err = syncDir(dir)
@@ -242,7 +243,7 @@ func reconcileTentativeReserve(file *os.File, descriptor reserveDescriptor, slot
 	var zeroIdentity [segmentIdentityBytes]byte
 	err = writeFullAt(file, zeroIdentity[:], 0)
 	if err == nil {
-		err = file.Sync()
+		err = pageio.DataSync(file)
 	}
 	if err != nil {
 		return err

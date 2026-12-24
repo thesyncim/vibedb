@@ -12,6 +12,7 @@ import (
 	"runtime/debug"
 	"syscall"
 
+	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/pgwire"
 	vibedriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -22,7 +23,15 @@ func main() {
 	}
 	addr := flag.String("addr", "127.0.0.1:15432", "TCP listen address")
 	dir := flag.String("dir", "", "database directory")
+	walSyncMethod := flag.String("wal-sync-method", "auto", "WAL sync method: auto, fsync, fdatasync, or fsync_writethrough")
 	flag.Parse()
+	if m, err := pageio.ParseWALSyncMethod(*walSyncMethod); err != nil {
+		fmt.Fprintf(os.Stderr, "vibesrv: %v\n", err)
+		os.Exit(2)
+	} else if err := pageio.SetDefaultWALSyncMethod(m); err != nil {
+		fmt.Fprintf(os.Stderr, "vibesrv: %v\n", err)
+		os.Exit(2)
+	}
 	if *dir == "" {
 		fmt.Fprintln(os.Stderr, "vibesrv: -dir is required")
 		os.Exit(2)

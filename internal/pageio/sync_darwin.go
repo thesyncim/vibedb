@@ -12,19 +12,44 @@ import (
 
 const darwinSyncMaxEINTRRetries = 8
 
-// DataSync is the power-safe acknowledgement boundary on Darwin. fsync only
-// transfers bytes from the host to the drive cache; F_FULLFSYNC additionally
-// drains that volatile cache.
+// DataSync flushes file according to EffectiveWALSyncMethod(). On Darwin the
+// PostgreSQL-aligned default is fsync(2); opting into fsync_writethrough
+// upgrades every call to fcntl(F_FULLFSYNC) to drain volatile drive caches.
 func DataSync(file *os.File) error {
 	defer runtime.KeepAlive(file)
 	return SyncDataFD(int(file.Fd()))
 }
 
-// SyncDataFD executes F_FULLFSYNC on descriptor, retrying EINTR up to 8 times.
+// SyncDataFD flushes descriptor according to EffectiveWALSyncMethod(), retrying
+// EINTR up to 8 times.
 func SyncDataFD(descriptor int) error {
+	if EffectiveWALSyncMethod() == WALSyncFsyncWritethrough {
+		return FullSyncFD(descriptor)
+	}
+	return fsyncFD(descriptor)
+}
+
+// FullSync executes F_FULLFSYNC on file regardless of EffectiveWALSyncMethod(),
+// draining volatile drive write caches.
+func FullSync(file *os.File) error {
+	defer runtime.KeepAlive(file)
+	return FullSyncFD(int(file.Fd()))
+}
+
+// FullSyncFD executes F_FULLFSYNC on descriptor, retrying EINTR up to 8 times.
+func FullSyncFD(descriptor int) error {
 	fd := uintptr(descriptor)
 	for retries := 0; ; retries++ {
 		_, err := unix.FcntlInt(fd, unix.F_FULLFSYNC, 0)
+		if !errors.Is(err, unix.EINTR) || retries == darwinSyncMaxEINTRRetries {
+			return err
+		}
+	}
+}
+
+func fsyncFD(fd int) error {
+	for retries := 0; ; retries++ {
+		err := unix.Fsync(fd)
 		if !errors.Is(err, unix.EINTR) || retries == darwinSyncMaxEINTRRetries {
 			return err
 		}
@@ -35,13 +60,7 @@ func SyncDataFD(descriptor int) error {
 // boundary using plain fsync instead of os.File.Sync's F_FULLFSYNC on Darwin.
 func FilesystemSync(file *os.File) error {
 	defer runtime.KeepAlive(file)
-	fd := int(file.Fd())
-	for retries := 0; ; retries++ {
-		err := unix.Fsync(fd)
-		if !errors.Is(err, unix.EINTR) || retries == darwinSyncMaxEINTRRetries {
-			return err
-		}
-	}
+	return fsyncFD(int(file.Fd()))
 }
 
 // DataBarrier orders a completed phase before a subsequent write via

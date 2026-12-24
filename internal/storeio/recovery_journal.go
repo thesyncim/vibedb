@@ -2015,7 +2015,7 @@ func openRecoveryJournal(
 		want := int64(recoveryJournalRegionStart) + int64(header.Capacity)
 		if info, statErr := file.Stat(); statErr == nil && info.Mode().IsRegular() && info.Size() > want {
 			if err := file.Truncate(want); err == nil {
-				_ = file.Sync()
+				_ = dataSync(file)
 			}
 		}
 	}
@@ -2619,7 +2619,7 @@ func (rj *RecoveryJournal) ShrinkCapacity(
 	}
 	total := int64(recoveryJournalRegionStart) + int64(target)
 	if err := rj.file.Truncate(total); err == nil {
-		_ = rj.file.Sync()
+		_ = dataSync(rj.file)
 	}
 	return nil
 }
@@ -3220,7 +3220,7 @@ func (rj *RecoveryJournal) recycleHeader(
 		}
 		total := int64(recoveryJournalRegionStart) + int64(shrinkTarget)
 		if err := rj.file.Truncate(total); err == nil {
-			_ = rj.file.Sync()
+			_ = dataSync(rj.file)
 		}
 	}
 	return nil
