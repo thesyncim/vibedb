@@ -1,3 +1,5 @@
+//go:build !norepl && !nograph
+
 package graphwalk
 
 import (

@@ -1,3 +1,5 @@
+//go:build !norepl
+
 package driver
 
 import (
@@ -7,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
-	"runtime/debug"
 	"sync"
 	"testing"
 
@@ -63,34 +64,6 @@ func drainDirectQuery(st sqldriver.Stmt, args []sqldriver.Value, dest []sqldrive
 		count++
 	}
 	return count, r.Close()
-}
-
-func raceDetectorEnabled() bool {
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		return false
-	}
-	for _, s := range info.Settings {
-		if s.Key == "-race" && s.Value == "true" {
-			return true
-		}
-	}
-	return false
-}
-
-func assertZeroAllocs(t *testing.T, label string, runs int, fn func()) {
-	t.Helper()
-	if raceDetectorEnabled() {
-		// Under -race, runtime race instrumentation and background workers can
-		// add non-deterministic allocations; still exercise the path for races.
-		for range 4 {
-			fn()
-		}
-		return
-	}
-	if allocs := testing.AllocsPerRun(runs, fn); allocs != 0 {
-		t.Fatalf("%s allocated %.2f times, want 0", label, allocs)
-	}
 }
 
 // --- Zero-Alloc Regression Tests ---------------------------------------------

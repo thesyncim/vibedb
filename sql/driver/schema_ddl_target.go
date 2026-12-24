@@ -1,3 +1,5 @@
+//go:build !norepl
+
 package driver
 
 import (
@@ -21,7 +23,6 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
-	"github.com/thesyncim/vibejson"
 )
 
 // ReplicatedSchemaDDLTarget is an unpublished, certified schema successor.
@@ -400,41 +401,6 @@ func UniqueGlobalIndexRelationName(table, indexName string) string {
 		prefix = "idx"
 	}
 	return prefix + suffix
-}
-
-type schemaDDLTransform struct {
-	truncate      bool
-	renameOldKey  string
-	renameNewKey  string
-	dropKey       string
-	addDefaultKey string
-	addDefaultVal []byte
-	typeConv      *AlterTypeConverter
-	added         *addedColumn // local rewrites only
-}
-
-// copyDocument always returns owned bytes. The local replacement and shard
-// copy paths can both release their source row as soon as this returns.
-func (t *schemaDDLTransform) copyDocument(value []byte, maxBytes int) ([]byte, error) {
-	switch {
-	case t == nil:
-	case t.renameOldKey != "" && t.renameNewKey != "":
-		return rewriteJSONDocumentRenameColumn(value, t.renameOldKey, t.renameNewKey, maxBytes)
-	case t.dropKey != "":
-		return RewriteJSONDocumentDropColumn(value, t.dropKey, maxBytes)
-	case t.addDefaultKey != "":
-		return RewriteJSONDocumentAddDefaultColumn(value, t.addDefaultKey, t.addDefaultVal, maxBytes)
-	case t.typeConv != nil:
-		return t.typeConv.ConvertDocument(value, maxBytes)
-	}
-	return append([]byte(nil), value...), nil
-}
-
-func (t *schemaDDLTransform) close() {
-	if t != nil && t.typeConv != nil {
-		t.typeConv.Close()
-		t.typeConv = nil
-	}
 }
 
 func lowerReplicatedSchemaDDL(target *catalogFile, statement *query.DMLStatement) (truncate, noOp bool, err error) {
@@ -1156,98 +1122,6 @@ func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.Data
 	return err
 }
 
-// rewriteJSONDocumentRenameColumn renames a top-level JSON object key from
-// oldKey to newKey while preserving exact scalar representations and member
-// order. If oldKey is absent, a copy of document is returned unchanged.
-func rewriteJSONDocumentRenameColumn(document []byte, oldKey, newKey string, maxBytes int) ([]byte, error) {
-	if oldKey == "" || newKey == "" || oldKey == newKey {
-		return append([]byte(nil), document...), nil
-	}
-	parsed, err := vibejson.ParseOptions(document, vibejson.Options{ZeroCopy: true})
-	if err != nil {
-		return nil, fmt.Errorf("vibedb: RENAME COLUMN requires an object document: %w", err)
-	}
-	root := parsed.Node()
-	iter, ok := root.ObjectIter()
-	if !ok {
-		return nil, errors.New("vibedb: RENAME COLUMN requires an object document")
-	}
-	var keyScratch [64]byte
-	keyText := keyScratch[:0]
-	oldFound := false
-	memberCount := 0
-	for {
-		key, _, ok := iter.NextRaw()
-		if !ok {
-			break
-		}
-		memberCount++
-		var keyBytes []byte
-		if raw, clean := key.StringBytes(); clean {
-			keyBytes = raw
-		} else {
-			var textErr error
-			keyText, _, textErr = key.AppendText(keyText[:0])
-			if textErr != nil {
-				return nil, fmt.Errorf("vibedb: decode document key: %w", textErr)
-			}
-			keyBytes = keyText
-		}
-		if string(keyBytes) == oldKey {
-			oldFound = true
-		}
-	}
-	if !oldFound {
-		return append([]byte(nil), document...), nil
-	}
-	encodedNewKey := appendJSONString(make([]byte, 0, len(newKey)+2), newKey)
-	out := make([]byte, 0, len(document)+len(encodedNewKey))
-	out = append(out, '{')
-	wrote := 0
-	iter, _ = root.ObjectIter()
-	for i := 0; i < memberCount; i++ {
-		key, value, ok := iter.NextRaw()
-		if !ok {
-			break
-		}
-		var keyBytes []byte
-		if raw, clean := key.StringBytes(); clean {
-			keyBytes = raw
-		} else {
-			var textErr error
-			keyText, _, textErr = key.AppendText(keyText[:0])
-			if textErr != nil {
-				return nil, fmt.Errorf("vibedb: decode document key: %w", textErr)
-			}
-			keyBytes = keyText
-		}
-		k := string(keyBytes)
-		// Drop any stale pre-existing newKey member when oldKey is being moved to newKey.
-		if k == newKey {
-			continue
-		}
-		if wrote != 0 {
-			out = append(out, ',')
-		}
-		if k == oldKey {
-			out = append(out, encodedNewKey...)
-		} else {
-			out = append(out, key.Bytes()...)
-		}
-		out = append(out, ':')
-		out = append(out, value.Bytes()...)
-		wrote++
-		if maxBytes > 0 && len(out)+1 > maxBytes {
-			return nil, durable.ErrDocumentTooLarge
-		}
-	}
-	out = append(out, '}')
-	if maxBytes > 0 && len(out) > maxBytes {
-		return nil, durable.ErrDocumentTooLarge
-	}
-	return out, nil
-}
-
 // ColumnReferencedByGeneratedSQL reports the first generated column name in
 // columns whose expression references colPath (e.g. "/price"), or "" if none.
 func ColumnReferencedByGeneratedSQL(columns []sqlast.ColumnDef, colPath string) string {
@@ -1398,14 +1272,6 @@ func RewriteCheckColumnName(checkSQL, oldCol, newCol string) string {
 		i++
 	}
 	return out.String()
-}
-
-func isSQLIdentStart(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-}
-
-func isSQLIdentPart(c byte) bool {
-	return isSQLIdentStart(c) || (c >= '0' && c <= '9')
 }
 
 func isPlainSQLIdent(s string) bool {

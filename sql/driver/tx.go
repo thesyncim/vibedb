@@ -8,8 +8,6 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -74,8 +72,8 @@ type txTable struct {
 	reusable        mutationPool
 	work            *txDMLWork
 	access          *txTableAccess
-	readCut         *replicatedstate.DataReadCut
-	readRelation    replication.RelationID
+	readCut         *driverReadCut
+	readRelation    driverRelationID
 	filterSource    query.FileFilterSource
 	name            string
 	incarnation     *table

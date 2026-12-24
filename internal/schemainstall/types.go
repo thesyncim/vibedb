@@ -1,3 +1,5 @@
+//go:build !norepl
+
 // Package schemainstall provides the shard-local durable half of a replicated
 // schema rollout. It prepares an immutable relation bundle away from the
 // serving state machine, returns an exact receipt, and refuses activation until

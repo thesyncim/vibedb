@@ -1,3 +1,5 @@
+//go:build !norepl
+
 package driver
 
 import (
@@ -1842,19 +1844,6 @@ func ownedReplicatedShardStoreIdentity(i ReplicatedShardStoreIdentity) Replicate
 	return i.Clone()
 }
 
-func tableMetaPrimaryKeys(meta *tableMeta) []string {
-	if meta == nil {
-		return nil
-	}
-	if len(meta.PrimaryKeys) > 1 {
-		return meta.PrimaryKeys
-	}
-	if meta.PrimaryKey != "" {
-		return []string{meta.PrimaryKey}
-	}
-	return nil
-}
-
 func validateReplicatedPrimaryKeyPointers(keys []string) error {
 	if len(keys) < 1 || len(keys) > distribution.KeyspaceWidth {
 		return fmt.Errorf(
@@ -1876,15 +1865,4 @@ func validateReplicatedPrimaryKeyPointers(keys []string) error {
 		}
 	}
 	return nil
-}
-
-func cloneStringSlice(src []string) []string {
-	if len(src) == 0 {
-		return nil
-	}
-	dst := make([]string, len(src))
-	for i := range src {
-		dst[i] = strings.Clone(src[i])
-	}
-	return dst
 }

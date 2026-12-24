@@ -9,7 +9,6 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
-	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
 	"github.com/thesyncim/vibedb/internal/settings"
@@ -443,7 +442,7 @@ func asPGError(err error) *pgError {
 
 func isUnknownOutcomeError(err error) bool {
 	return errors.Is(err, durable.ErrCommitOutcomeUnknown) ||
-		errors.Is(err, distributedtxn.ErrCommitOutcomeUnknown) ||
+		isDistributedTxnUnknownOutcome(err) ||
 		errors.Is(err, schemainstall.ErrOutcomeUnknown)
 }
 
@@ -666,27 +665,24 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 		errors.Is(err, store.ErrIndexDefinition):
 		return newError(sqlstateInvalidObjectDefinition, err.Error())
 	case errors.Is(err, sqldriver.ErrTransactionConflict),
-		errors.Is(err, sqldriver.ErrSequenceBusy),
-		errors.Is(err, distributedtxn.ErrWriteConflict),
-		errors.Is(err, distributedtxn.ErrSerializationFailure),
-		errors.Is(err, distributedtxn.ErrTxnRestartRequired):
+		errors.Is(err, sqldriver.ErrSequenceBusy):
 		return newError(sqlstateSerializationFailure, err.Error())
 	case errors.Is(err, sqldriver.ErrTransactionFailed):
 		return newError(sqlstateFailedTransaction, err.Error())
-	case errors.Is(err, distributedtxn.ErrTransactionExpired):
-		return newError(sqlstateIdleInTransactionTimeout, err.Error())
-	case errors.Is(err, sqldriver.ErrSavepointNotFound),
-		errors.Is(err, distributedtxn.ErrSavepointNotFound),
-		errors.Is(err, distributedtxn.ErrInvalidSavepoint):
+	case errors.Is(err, sqldriver.ErrSavepointNotFound):
 		return newError(sqlstateInvalidSavepointSpecification, err.Error())
-	case errors.Is(err, sqldriver.ErrTooManySavepoints),
-		errors.Is(err, distributedtxn.ErrTxnLimitExceeded):
+	case errors.Is(err, sqldriver.ErrTooManySavepoints):
 		return newError(sqlstateProgramLimitExceeded, err.Error())
-	case errors.Is(err, sqldriver.ErrNoTransaction),
-		errors.Is(err, distributedtxn.ErrTxnClosed):
+	case errors.Is(err, sqldriver.ErrNoTransaction):
 		return newError(sqlstateNoActiveTransaction, err.Error())
 	case errors.Is(err, sqldriver.ErrTransactionActive):
 		return newError(sqlstateActiveSQLTransaction, err.Error())
+	default:
+		if pe := mapDistributedTxnError(err); pe != nil {
+			return pe
+		}
+	}
+	switch {
 	case errors.Is(err, sqldriver.ErrCursorOpen):
 		return newError(sqlstateObjectNotInPrereqState, err.Error())
 	case errors.Is(err, sqldriver.ErrIndexBuildInProgress):
