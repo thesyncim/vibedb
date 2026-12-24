@@ -869,6 +869,18 @@ type BackendDirectPGv3ExecInt64Batch interface {
 	) (handled bool, err error)
 }
 
+// BackendDirectPGv3InsertBatch is implemented by BackendStatement values that
+// execute K eligible single-row prepared INSERTs in one durable write wave and
+// one DataSync, storing 1 into outAffected[i] for each inserted row.
+type BackendDirectPGv3InsertBatch interface {
+	ExecDirectPGv3InsertBatch(
+		ctx context.Context,
+		rows []sqldriver.DirectInsertRow,
+		paramCount int,
+		outAffected []int64,
+	) (handled bool, err error)
+}
+
 type embeddedStatement struct{ *sqldriver.Prepared }
 
 func (statement *embeddedStatement) SessionLocal() bool {

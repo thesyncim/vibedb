@@ -2,6 +2,7 @@ package durable
 
 import (
 	"bytes"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/index"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -9,7 +10,49 @@ import (
 
 // lciMinLeaves gates lazy LCI1 construction so tiny tables (< 64 leaves) pay
 // zero build time and zero directory memory.
-const lciMinLeaves = 64
+const (
+	lciMinLeaves        = 64
+	lciScratchMaxFences = 16384
+	lciScratchMaxPrefix = 256
+	lciInlinePrefixCap  = 32
+)
+
+type leafDirLCIScratch struct {
+	raw    [][]byte
+	prefix []byte
+}
+
+// leafDirLCIScratchSlot retains one bounded scratch buffer across GC cycles
+// so aggressive GOGC (e.g. GOGC=25) does not wipe reusable LCI build slices
+// between leaf splits.
+var leafDirLCIScratchSlot atomic.Pointer[leafDirLCIScratch]
+
+func getLeafDirLCIScratch() *leafDirLCIScratch {
+	if p := leafDirLCIScratchSlot.Swap(nil); p != nil {
+		return p
+	}
+	return &leafDirLCIScratch{}
+}
+
+func putLeafDirLCIScratch(sc *leafDirLCIScratch) {
+	if sc == nil {
+		return
+	}
+	if cap(sc.raw) > lciScratchMaxFences {
+		sc.raw = nil
+	} else {
+		if len(sc.raw) > 0 {
+			clear(sc.raw)
+		}
+		sc.raw = sc.raw[:0]
+	}
+	if cap(sc.prefix) > lciScratchMaxPrefix {
+		sc.prefix = nil
+	} else {
+		sc.prefix = sc.prefix[:0]
+	}
+	leafDirLCIScratchSlot.Store(sc)
+}
 
 // leafDirLCI caches an immutable LCI1 learned-CDF directory over the fences of
 // one ResidentPrimaryRouter generation when all real fences share a common
@@ -26,6 +69,7 @@ type leafDirLCI struct {
 	eligible   bool
 	uniformLen bool
 	prefix     []byte
+	prefixBuf  [lciInlinePrefixCap]byte
 	keyLen     int // exact length required when uniformLen == true
 	maxKeyLen  int // len(prefix) + 8 when uniformLen == false
 	fences     []uint64
@@ -53,14 +97,27 @@ func buildLeafDirLCI(router *storeio.ResidentPrimaryRouter, generation uint64) *
 	if !ok || len(firstFence) == 0 {
 		return d
 	}
-	prefix := make([]byte, len(firstFence))
+	sc := getLeafDirLCIScratch()
+	defer putLeafDirLCIScratch(sc)
+
+	if cap(sc.prefix) < len(firstFence) {
+		sc.prefix = make([]byte, len(firstFence))
+	} else {
+		sc.prefix = sc.prefix[:len(firstFence)]
+	}
+	prefix := sc.prefix
 	copy(prefix, firstFence)
 	prefixLen := len(firstFence)
 	firstLen := len(firstFence)
 	maxLen := firstLen
 	uniformLen := true
 
-	raw := make([][]byte, numFences)
+	if cap(sc.raw) < numFences {
+		sc.raw = make([][]byte, numFences)
+	} else {
+		sc.raw = sc.raw[:numFences]
+	}
+	raw := sc.raw
 	raw[0] = firstFence
 	for i := 1; i < numFences; i++ {
 		r, ok := router.RouteAtRank(i)
@@ -117,7 +174,14 @@ func buildLeafDirLCI(router *storeio.ResidentPrimaryRouter, generation uint64) *
 	}
 	d.eligible = true
 	d.uniformLen = uniformLen
-	d.prefix = prefix[:prefixLen]
+	if prefixLen <= lciInlinePrefixCap {
+		copy(d.prefixBuf[:prefixLen], prefix[:prefixLen])
+		d.prefix = d.prefixBuf[:prefixLen]
+	} else {
+		p := make([]byte, prefixLen)
+		copy(p, prefix[:prefixLen])
+		d.prefix = p
+	}
 	d.keyLen = firstLen
 	d.maxKeyLen = prefixLen + 8
 	d.fences = fences
@@ -176,11 +240,23 @@ func (d *leafDirLCI) lookupRank(key []byte) (int, bool) {
 
 func (c *Table) leafDirLCIFor(router *storeio.ResidentPrimaryRouter, generation uint64) *leafDirLCI {
 	dir := c.lciDir.Load()
-	if dir != nil && dir.router == router && dir.routerLen == router.Len() && dir.generation == generation {
+	// AdvanceGeneration and UpdateLeaf mutate cells in place without altering
+	// fences, ranks, or cell pointers; only a new router pointer or leaf count
+	// invalidates the cached LCI1 directory.
+	if dir != nil && dir.router == router && dir.routerLen == router.Len() {
 		return dir
 	}
 	if router == nil || router.Len() < lciMinLeaves {
 		return nil
+	}
+	// Single-flight try-build: concurrent callers during a split burst fall
+	// back directly to router.Route instead of duplicating the full build.
+	if !c.lciBuilding.CompareAndSwap(false, true) {
+		return nil
+	}
+	defer c.lciBuilding.Store(false)
+	if dir = c.lciDir.Load(); dir != nil && dir.router == router && dir.routerLen == router.Len() {
+		return dir
 	}
 	built := buildLeafDirLCI(router, generation)
 	c.lciDir.Store(built)

@@ -97,6 +97,7 @@ type tableHotRead struct {
 	// lciDir caches a lazily built LCI1 learned-CDF directory over the current
 	// primaryRouter generation when it holds >= 64 fixed-width/shared-prefix leaves.
 	lciDir        atomic.Pointer[leafDirLCI]
+	lciBuilding   atomic.Bool
 	attachedVRS1  atomic.Pointer[TableVRS1Index]
 	attachedBSI   atomic.Pointer[attachedIndexSlot]
 	attachedBP128 atomic.Pointer[attachedIndexSlot]

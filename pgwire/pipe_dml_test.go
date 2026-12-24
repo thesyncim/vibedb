@@ -716,3 +716,108 @@ func TestReactorInlineRange64AndMutatedCountAll(t *testing.T) {
 		t.Fatalf("live TCP reactor range64 mismatch: len=%d", n)
 	}
 }
+
+func TestPipeInsertPGv3AndVDB1BatchExactAndFailClosed(t *testing.T) {
+	// 1. Pre-baked INSERT 0 1 table matches BindComplete + CommandComplete("INSERT 0 1") + ReadyForQuery('I').
+	wantOne := append([]byte(nil), fusedBindCompleteBytes[:]...)
+	wantOne = append(wantOne, fusedInsert1Bytes[:]...)
+	wantOne = append(wantOne, fusedReadyIdleBytes[:]...)
+	if len(wantOne) != pipeInsertReplyLen {
+		t.Fatalf("pipeInsertReplyLen=%d, want %d", pipeInsertReplyLen, len(wantOne))
+	}
+	for i := range pipeDMLMaxBatch {
+		got := pipeInsert1Replies[i*pipeInsertReplyLen : (i+1)*pipeInsertReplyLen]
+		if !bytes.Equal(got, wantOne) {
+			t.Fatalf("pipeInsert1Replies[%d] mismatch: got=%x want=%x", i, got, wantOne)
+		}
+	}
+
+	// 2. End-to-end PGv3 pipelined INSERT batch + VDB1 binOpExecTypedInsert batch.
+	db, srv := setupReactorTestDB(t)
+	defer db.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() { _ = srv.Serve(ln) }()
+
+	// PGv3: 16 back-to-back Bind+Execute(0)+Sync frames for the same prepared INSERT.
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	pgTrustHandshake(t, conn)
+	parseTestStmt(t, conn, "ins", `INSERT INTO items (id, val) VALUES ($1, $2)`)
+	var wire []byte
+	for i := range 16 {
+		id := []byte(strconv.Itoa(1000 + i))
+		val := []byte(strconv.Itoa((1000 + i) * 7))
+		wire = append(wire, buildFusedBES("ins", nil, [][]byte{id, val}, nil)...)
+	}
+	if _, err := conn.Write(wire); err != nil {
+		t.Fatal(err)
+	}
+	var rb [4096]byte
+	for i := range 16 {
+		n := readPGUntilReady(t, conn, rb[:])
+		if rb[0] != msgBindComplete || !bytes.Contains(rb[:n], []byte("INSERT 0 1")) {
+			t.Fatalf("PGv3 pipelined INSERT[%d] mismatch: %q", i, rb[:n])
+		}
+	}
+
+	// VDB1: 16 back-to-back binOpExecTypedInsert frames.
+	bc, err := DialBinary("tcp", ln.Addr().String(), "alice", "appdb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Close()
+	iid, _, err := bc.Prepare(`INSERT INTO items (id, val) VALUES ($1, $2)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := make([][]BinaryInsertArg, 16)
+	for i := range 16 {
+		rows[i] = []BinaryInsertArg{
+			{IntVal: int64(2000 + i)},
+			{IntVal: int64((2000 + i) * 9)},
+		}
+	}
+	total, err := bc.ExecTypedInsertPipeline(iid, rows)
+	if err != nil || total != 16 {
+		t.Fatalf("VDB1 ExecTypedInsertPipeline: total=%d err=%v, want (16, nil)", total, err)
+	}
+	// Verify zero allocations warm for binary typed insert frame decoding.
+	var frameBuf [32]byte
+	frameBuf[0] = binOpExecTypedInsert
+	binary.BigEndian.PutUint16(frameBuf[2:4], 2)
+	binary.BigEndian.PutUint32(frameBuf[4:8], iid)
+	frameBuf[8] = binTypedArgInt64
+	binary.BigEndian.PutUint64(frameBuf[9:17], 42)
+	frameBuf[17] = binTypedArgInt64
+	binary.BigEndian.PutUint64(frameBuf[18:26], 99)
+	var dstRow sqldriver.DirectInsertRow
+	if a := testing.AllocsPerRun(200, func() {
+		_, _, _, ok := decodeBinaryTypedInsertFrame(frameBuf[:26], &dstRow)
+		if !ok {
+			t.Fatal("decode failed")
+		}
+	}); a != 0 {
+		t.Fatalf("decodeBinaryTypedInsertFrame allocs=%.2f want 0", a)
+	}
+	// Verify every inserted row is readable via PGv3.
+	q := `SELECT COUNT(*) FROM items WHERE id >= 1000`
+	qMsg := make([]byte, 5+len(q)+1)
+	qMsg[0] = msgQuery
+	binary.BigEndian.PutUint32(qMsg[1:5], uint32(4+len(q)+1))
+	copy(qMsg[5:], q)
+	if _, err := conn.Write(qMsg); err != nil {
+		t.Fatal(err)
+	}
+	n := readPGUntilReady(t, conn, rb[:])
+	if !bytes.Contains(rb[:n], []byte("32")) {
+		t.Fatalf("inserted row count reply = %q, want containing 32", rb[:n])
+	}
+}
