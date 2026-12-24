@@ -573,6 +573,92 @@ func compactProjectionPrefixFieldAt(
 	return valueScratch, true
 }
 
+type compactProjectionVCCState struct {
+	shape int
+	count int
+	valid bool
+	refs  [vccMaxRefHoles]compactStreamView
+}
+
+func (s *compactProjectionVCCState) ensure(v *CompactPrimaryStripeView, shape int) bool {
+	if s.shape == shape {
+		return s.valid
+	}
+	s.shape = shape
+	s.valid = false
+	s.count = 0
+	if !vcc1HasFlag(v) {
+		return false
+	}
+	entry, ok := v.shapeEntry(shape)
+	if !ok {
+		return false
+	}
+	s.valid = loadVCC1RefStreams(entry, v.rows, &s.refs, &s.count)
+	return s.valid
+}
+
+func compactProjectionVCCFieldAt(
+	v *CompactPrimaryStripeView,
+	shape int,
+	view *compactStreamView,
+	row int,
+	vcc *compactProjectionVCCState,
+	valueScratch []byte,
+	field *UnifiedProjectionField,
+) ([]byte, bool) {
+	if vcc == nil || !vcc.ensure(v, shape) {
+		return valueScratch, false
+	}
+	switch view.kind {
+	case compactStreamCrossDelta:
+		val, isDate, ok := decodeCrossDeltaValueAt(view, &vcc.refs, vcc.count, row)
+		if !ok {
+			return valueScratch, false
+		}
+		if !isDate {
+			*field = UnifiedProjectionField{
+				Integer: val,
+				Kind:    UnifiedProjectionFieldInteger,
+			}
+			return valueScratch, true
+		}
+		if cap(valueScratch)-len(valueScratch) < 12 {
+			return valueScratch, false
+		}
+		start := len(valueScratch)
+		valueScratch = appendCompactDate(valueScratch, int32(val))
+		*field = UnifiedProjectionField{
+			JSON: valueScratch[start:],
+			Kind: UnifiedProjectionFieldJSON,
+		}
+		return valueScratch, true
+	case compactStreamCrossFD:
+		bID, ok := decodeCrossFDValueIDAt(view, &vcc.refs, vcc.count, row)
+		if !ok {
+			return valueScratch, false
+		}
+		entry, ok := view.dictionaryEntry(bID)
+		if !ok {
+			return valueScratch, false
+		}
+		if integer, canonical := CanonicalIntValue(entry); canonical {
+			*field = UnifiedProjectionField{
+				Integer: integer,
+				Kind:    UnifiedProjectionFieldInteger,
+			}
+			return valueScratch, true
+		}
+		*field = UnifiedProjectionField{
+			JSON: entry,
+			Kind: UnifiedProjectionFieldBorrowedJSON,
+		}
+		return valueScratch, true
+	default:
+		return valueScratch, false
+	}
+}
+
 // compactProjectionFieldAt resolves one selected stream row. Native integers
 // and dictionary entries bypass both formatting and projection scratch. The
 // remaining codecs retain the existing bounded render path, including the
@@ -968,6 +1054,7 @@ func (v *CompactPrimaryStripeView) VisitResolvedProjection(
 	clear(shapeSeen[:v.shapeCount])
 	clear(shapeWork[:v.shapeCount])
 	clear(streamWork[:v.shapeCount*len(resolvers)])
+	vcc := compactProjectionVCCState{shape: -1}
 	for row := 0; row < v.rows; row++ {
 		if limit > 0 && row >= limit {
 			return true, true, valueScratch, nil
@@ -1033,9 +1120,16 @@ func (v *CompactPrimaryStripeView) VisitResolvedProjection(
 				continue
 			}
 			var ok bool
-			valueScratch, ok = compactProjectionFieldAt(
-				&stream.view, stream.view.shapeCoordinate(row, ordinal), valueScratch, &fields[field], &stream.state,
-			)
+			coord := stream.view.shapeCoordinate(row, ordinal)
+			if stream.view.kind == compactStreamCrossDelta || stream.view.kind == compactStreamCrossFD {
+				valueScratch, ok = compactProjectionVCCFieldAt(
+					v, shape, &stream.view, coord, &vcc, valueScratch, &fields[field],
+				)
+			} else {
+				valueScratch, ok = compactProjectionFieldAt(
+					&stream.view, coord, valueScratch, &fields[field], &stream.state,
+				)
+			}
 			if !ok {
 				return false, false, valueScratch, nil
 			}

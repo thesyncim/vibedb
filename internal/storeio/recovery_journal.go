@@ -2257,7 +2257,13 @@ func (rj *RecoveryJournal) scanTail() error {
 	rj.openedProof = rj.header.windowStart().imageProof([32]byte{})
 	block := imageblock.Borrow()
 	defer block.Release()
-	stream := recoveryRecordStream{buffer: block[:0], prefix: prefix, discard: true}
+	stream := recoveryRecordStream{
+		buffer:  block[:0],
+		prefix:  prefix,
+		discard: true,
+		vjw:     rj.replayScratch.takeVJW(),
+	}
+	defer func() { rj.replayScratch.putVJW(stream.vjw) }()
 	return rj.walkRecords(&stream, true, 0, nil)
 }
 

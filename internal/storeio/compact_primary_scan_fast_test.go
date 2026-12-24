@@ -107,3 +107,46 @@ func TestCompactPrimaryScanFastHelpersZeroAllocs(t *testing.T) {
 		t.Fatalf("scan fast helpers allocs = %v, want 0", allocs)
 	}
 }
+
+func TestCompactPrimaryScanFastSingleEntryDictNoPanic(t *testing.T) {
+	// A 1-entry dictionary stream has width == 0 and len(data) == 0, while
+	// safeBitOrdinalLimit(0, 0) returns math.MaxInt32. When exact (pad&4) is
+	// also set, compiling it to cmpOpDict*Exact would read op.data[0:8] and
+	// panic; the compiler must select the non-exact width-0-guarded op instead.
+	var d CompactPrimaryScanDecoder
+	frag := []byte(`{"only":"value"`)
+	copy(d.fragments[:], frag)
+	d.shapeRows[0] = 4
+	d.leafRows = 4
+
+	var f CompactPrimaryScanFast
+	f.dictOL[0] = uint32(len(frag)) << 16
+	eOps := []scanExtHole{{
+		kind:   scanExtDictFrag,
+		pad:    4,
+		width:  0,
+		dFirst: 0,
+		dCount: 1,
+		mask:   0,
+		data:   nil,
+	}}
+
+	f.compileExtShape(&d, 0, eOps, []byte("}"), 0, 0)
+	plan := &f.extCompiled[0]
+	if plan.opCount != 1 {
+		t.Fatalf("compiled opCount = %d, want 1", plan.opCount)
+	}
+	switch plan.ops[0].kind {
+	case cmpOpDict16Exact, cmpOpDict32Exact, cmpOpDict64Exact, cmpOpDict128Exact,
+		cmpOpFusedDict16Exact, cmpOpFusedDict32Exact, cmpOpFusedDict64Exact, cmpOpFusedDict128Exact:
+		t.Fatalf("width-0 dictionary compiled to exact op %d", plan.ops[0].kind)
+	}
+	var out [128]byte
+	pos, ok := f.emitCompiledRowFast(out[:], 0, plan, 0, 0, f.dictOL[:], d.fragments[:], f.skelBuf[:])
+	if !ok {
+		t.Fatal("emitCompiledRowFast returned false")
+	}
+	if got, want := string(out[:pos]), string(frag)+"}"; got != want {
+		t.Fatalf("emitted %q, want %q", got, want)
+	}
+}

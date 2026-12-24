@@ -251,6 +251,7 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 		clear(shapeSeen[:shapeCount])
 		clear(shapeWork[:shapeCount])
 		clear(streamWork[:shapeCount*fieldCount])
+		vcc := compactProjectionVCCState{shape: -1}
 
 		// In a uniform stripe physical rank equals stream ordinal. Resolve the
 		// projection once, then consume integer blocks without per-row shape lookups.
@@ -341,6 +342,10 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 								} else if stream.hole == UnifiedHoleAbsent {
 									fields[field] = UnifiedProjectionField{Kind: UnifiedProjectionFieldMissing}
 									continue
+								} else if stream.view.kind == compactStreamCrossDelta || stream.view.kind == compactStreamCrossFD {
+									valueScratch, fieldOK = compactProjectionVCCFieldAt(
+										&c.leaf, shape, &stream.view, stream.view.shapeCoordinate(row, rowOrdinal), &vcc, valueScratch, &fields[field],
+									)
 								} else {
 									valueScratch, fieldOK = compactProjectionFieldAt(
 										&stream.view, stream.view.shapeCoordinate(row, rowOrdinal), valueScratch,
@@ -377,6 +382,10 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 										} else if stream.hole == UnifiedHoleAbsent {
 											fields[field] = UnifiedProjectionField{Kind: UnifiedProjectionFieldMissing}
 											continue
+										} else if stream.view.kind == compactStreamCrossDelta || stream.view.kind == compactStreamCrossFD {
+											valueScratch, fieldOK = compactProjectionVCCFieldAt(
+												&c.leaf, shape, &stream.view, stream.view.shapeCoordinate(row, rowOrdinal), &vcc, valueScratch, &fields[field],
+											)
 										} else {
 											valueScratch, fieldOK = compactProjectionFieldAt(
 												&stream.view, stream.view.shapeCoordinate(row, rowOrdinal), valueScratch,
@@ -474,6 +483,7 @@ func (v *CompactPrimaryStripeView) visitResolvedProjectionRange(
 	// leaf transition/defer, so each leaf starts with fresh shape metadata.
 	clear(shapeWork[:v.shapeCount])
 	clear(streamWork[:v.shapeCount*len(resolvers)])
+	vcc := compactProjectionVCCState{shape: -1}
 	for row := start; row < end; row++ {
 		if v.IsOverflow(row) {
 			return false, false, valueScratch, nil
@@ -531,9 +541,16 @@ func (v *CompactPrimaryStripeView) visitResolvedProjectionRange(
 				continue
 			}
 			var ok bool
-			valueScratch, ok = compactProjectionFieldAt(
-				&stream.view, stream.view.shapeCoordinate(row, ordinal), valueScratch, &fields[field], &stream.state,
-			)
+			coord := stream.view.shapeCoordinate(row, ordinal)
+			if stream.view.kind == compactStreamCrossDelta || stream.view.kind == compactStreamCrossFD {
+				valueScratch, ok = compactProjectionVCCFieldAt(
+					v, shape, &stream.view, coord, &vcc, valueScratch, &fields[field],
+				)
+			} else {
+				valueScratch, ok = compactProjectionFieldAt(
+					&stream.view, coord, valueScratch, &fields[field], &stream.state,
+				)
+			}
 			if !ok {
 				// Native and dictionary fields do not touch valueScratch. The
 				// remaining codecs are bounded by compactProjectionFieldAt and

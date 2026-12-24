@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"runtime"
 	"testing"
@@ -302,6 +303,21 @@ func TestImageSplitLateAcknowledgement(t *testing.T) {
 	}
 }
 
+// testIncompressibleBytes returns deterministic pseudo-random bytes so test
+// fixtures that exercise journal growth, spill, or cross-record packing stay
+// above sector/retention thresholds even with per-record VJW1 LZ4 enabled.
+func testIncompressibleBytes(n int, seed uint64) []byte {
+	b := make([]byte, n)
+	rng := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
+	for i := 0; i+8 <= len(b); i += 8 {
+		binary.LittleEndian.PutUint64(b[i:], rng.Uint64())
+	}
+	for i := (len(b) / 8) * 8; i < len(b); i++ {
+		b[i] = byte(rng.Uint32())
+	}
+	return b
+}
+
 func splitSpillFixture(t testing.TB) (*ImageSplit, *RecoveryJournal, RecoveryPosition) {
 	t.Helper()
 	return splitSpillFixtureProof(t, false)
@@ -316,9 +332,9 @@ func splitSpillFixtureProof(t testing.TB, proof bool) (*ImageSplit, *RecoveryJou
 	if proof {
 		s.Anchor(p, [32]byte{})
 	}
-	entry := []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("k"), Value: make([]byte, 48<<10)}}
+	entry := []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("k"), Value: testIncompressibleBytes(2<<10, 1)}}
 	for i := range 4 {
-		for range 9 {
+		for range 170 {
 			if _, err := r.AppendBatch(r.LiveEndGeneration()+1, entry); err != nil {
 				t.Fatal(err)
 			}
@@ -442,7 +458,7 @@ func TestImageSplitReclaimBeforeConfirm(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			entry := []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("x"), Value: make([]byte, 48<<10)}}
+			entry := []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("x"), Value: testIncompressibleBytes(48<<10, 2)}}
 			for range extra {
 				if _, err := r.AppendBatch(r.LiveEndGeneration()+1, entry); err != nil {
 					t.Fatal(err)

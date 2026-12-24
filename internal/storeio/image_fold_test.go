@@ -54,7 +54,7 @@ func spilledFold(t testing.TB) (*RecoveryJournal, RecoveryPosition, []byte) {
 		t.Fatal(err)
 	}
 	p := r.Position()
-	value := make([]byte, 48<<10)
+	value := testIncompressibleBytes(48<<10, 4)
 	entry := []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("key"), Value: value}}
 	for i := range 24 {
 		value[0] = byte(i)
@@ -331,7 +331,7 @@ func TestPreserveFoldBeforeOverwrite(t *testing.T) {
 					t.Fatal(err)
 				}
 				p.Header = r.Header()
-				value := make([]byte, 48<<10)
+				value := testIncompressibleBytes(48<<10, 5)
 				for range 24 {
 					if _, err := r.AppendBatch(r.LiveEndGeneration()+1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("big"), Value: value}}); err != nil {
 						t.Fatal(err)
@@ -412,7 +412,7 @@ func BenchmarkPreserveFoldBeforeOverwrite(b *testing.B) {
 
 func TestPreserveFoldInsidePublishedRecord(t *testing.T) {
 	r, p, _ := imageBatchFixture(t, 1)
-	entry := []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("big"), Value: make([]byte, 40<<10)}}
+	entry := []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("big"), Value: testIncompressibleBytes(40<<10, 6)}}
 	for range 2 {
 		if _, err := r.AppendBatch(r.LiveEndGeneration()+1, entry); err != nil {
 			t.Fatal(err)

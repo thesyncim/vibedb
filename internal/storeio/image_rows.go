@@ -5,6 +5,7 @@ import "encoding/binary"
 // ImageDecoder owns reusable record scratch for one cursor.
 type ImageDecoder struct {
 	entries [8]RecoveryBatchEntry
+	vjw     []vjwDecodeScratch
 }
 
 // ImageDecisions borrows the immutable marker bytes of one verified WAL
@@ -38,6 +39,7 @@ func (decoder *ImageDecoder) ImageRows(dst []RecoveryBatchEntry, h RecoveryJourn
 		}
 	}()
 	nextDecision := 0
+	vjwIdx := 0
 	for len(b) > 0 {
 		if len(b) < RecoveryJournalRecordPrefixSize {
 			return nil, ErrJournalGap
@@ -46,7 +48,15 @@ func (decoder *ImageDecoder) ImageRows(dst []RecoveryBatchEntry, h RecoveryJourn
 		if cap(dst)-len(dst) > len(scratch) {
 			scratch = dst[len(dst):cap(dst)]
 		}
-		r, n, err := decodeRecoveryInto(b, h.SectorSize, binary.LittleEndian.Uint64(b[8:]), scratch)
+		var vjwSc *vjwDecodeScratch
+		if wireKind := binary.LittleEndian.Uint16(b[4:6]); wireKind == recoveryRecordKindCompressedBatch || wireKind == recoveryRecordKindCompressedDeltaBatch {
+			if vjwIdx == len(decoder.vjw) {
+				decoder.vjw = append(decoder.vjw, vjwDecodeScratch{})
+			}
+			vjwSc = &decoder.vjw[vjwIdx]
+			vjwIdx++
+		}
+		r, n, err := scanRecoveryRecordWithVJW(b, h.SectorSize, binary.LittleEndian.Uint64(b[8:]), scratch, vjwSc, false)
 		if err != nil {
 			return nil, err
 		}

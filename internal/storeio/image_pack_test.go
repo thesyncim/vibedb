@@ -171,8 +171,8 @@ func TestImagePackLateSavings(t *testing.T) {
 func packedStreamFixture(t testing.TB) (*RecoveryJournal, RecoveryPosition) {
 	t.Helper()
 	r, p, _ := imageBatchFixture(t, 1)
-	for _, n := range []int{32 << 10, 96 << 10, 48 << 10, 48 << 10} {
-		entry := []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("key"), Value: bytes.Repeat([]byte{7}, n)}}
+	entry := []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("key"), Value: testIncompressibleBytes(2<<10, 7)}}
+	for range 48 {
 		if _, err := r.AppendBatch(r.LiveEndGeneration()+1, entry); err != nil {
 			t.Fatal(err)
 		}

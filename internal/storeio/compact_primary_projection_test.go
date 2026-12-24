@@ -314,3 +314,85 @@ func TestLinearProjectionCursorResume(t *testing.T) {
 		}
 	}
 }
+
+func TestCompactProjectionVCC1ParityAndZeroAllocs(t *testing.T) {
+	const rows = 256
+	tiers := [4]string{"bronze", "silver", "gold", "platinum"}
+	regions := [4]string{"us", "eu", "ap", "sa"}
+	wantTiers := [4]string{`"bronze"`, `"silver"`, `"gold"`, `"platinum"`}
+	wantRegions := [4]string{`"us"`, `"eu"`, `"ap"`, `"sa"`}
+	records := make([]CommonPrimaryLeafRecord, rows)
+	for i := range records {
+		records[i] = CommonPrimaryLeafRecord{
+			Key: fmt.Appendf(nil, "k%04d", i),
+			Value: CommonPrimaryLeafValue{Inline: fmt.Appendf(nil,
+				`{"a":%d,"b":%d,"tier":"%s","region":"%s"}`,
+				i*2, i*2+10, tiers[i%len(tiers)], regions[i%len(regions)],
+			)},
+		}
+	}
+	view := compactProjectionTestView(t, records)
+	if !vcc1HasFlag(&view) {
+		t.Fatal("expected VCC1-encoded fixture")
+	}
+	f, err := NewUnifiedProjectionFilter([][]byte{[]byte("/a"), []byte("/b"), []byte("/tier"), []byte("/region")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := make([]int, view.shapeCount)
+	shapeWork := make([]UnifiedProjectionShapeWorkspace, view.shapeCount)
+	streamWork := make([]UnifiedProjectionStreamWorkspace, view.shapeCount*4)
+	fields := make([]UnifiedProjectionField, 4)
+	scratch := make([]byte, 0, 256)
+
+	var vccCols int
+	for s := range view.shapeCount {
+		entry, ok := view.shapeEntry(s)
+		if !ok {
+			t.Fatalf("missing shape %d", s)
+		}
+		for h := range entry.template.holes {
+			st, ok := compactProjectionStreamAt(entry, h, view.rows)
+			if !ok {
+				t.Fatalf("shape %d hole %d stream missing", s, h)
+			}
+			if st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD {
+				vccCols++
+			}
+		}
+	}
+	if vccCols == 0 {
+		t.Fatal("fixture did not produce any CrossDelta or CrossFD streams")
+	}
+
+	var count int
+	run := func() {
+		count = 0
+		supported, stopped, _, err := view.VisitResolvedProjection(
+			f.resolvers, seen, shapeWork, streamWork, fields, scratch[:0], -1,
+			func(row int, got []UnifiedProjectionField) error {
+				if got[0].Kind != UnifiedProjectionFieldInteger || got[0].Integer != int64(row*2) {
+					t.Fatalf("row %d /a = %+v", row, got[0])
+				}
+				if got[1].Kind != UnifiedProjectionFieldInteger || got[1].Integer != int64(row*2+10) {
+					t.Fatalf("row %d /b = %+v", row, got[1])
+				}
+				if got[2].Kind != UnifiedProjectionFieldBorrowedJSON || string(got[2].JSON) != wantTiers[row%len(wantTiers)] {
+					t.Fatalf("row %d /tier = %+v", row, got[2])
+				}
+				if got[3].Kind != UnifiedProjectionFieldBorrowedJSON || string(got[3].JSON) != wantRegions[row%len(wantRegions)] {
+					t.Fatalf("row %d /region = %+v", row, got[3])
+				}
+				count++
+				return nil
+			},
+		)
+		if err != nil || !supported || stopped || count != rows {
+			t.Fatalf("supported=%v stopped=%v count=%d err=%v", supported, stopped, count, err)
+		}
+	}
+	run()
+	if allocs := testing.AllocsPerRun(20, run); allocs != 0 {
+		t.Fatalf("VCC1 projection allocated %v times", allocs)
+	}
+}

@@ -158,8 +158,10 @@ func (r *RecoveryJournal) AppendImage(d *ImageDelta, name string, p RecoveryPosi
 	}
 	b := (*d)[len(*d)-length:]
 
+	vjwSc := r.replayScratch.takeVJW()
+	defer func() { r.replayScratch.putVJW(vjwSc) }()
 	for len(b) > 0 {
-		_, n, err := scanRecoveryRecord(b, r.header.SectorSize, p.Sequence, nil, true)
+		_, n, err := scanRecoveryRecordWithVJW(b, r.header.SectorSize, p.Sequence, nil, &vjwSc, true)
 		if err != nil {
 			return err
 		}

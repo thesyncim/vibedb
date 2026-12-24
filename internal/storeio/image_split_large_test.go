@@ -2,6 +2,7 @@ package storeio
 
 import (
 	"bytes"
+	"encoding/binary"
 	"os"
 	"runtime"
 	"testing"
@@ -20,7 +21,7 @@ func largeSplitFixture(t testing.TB, size int) (*ImageSplit, *RecoveryJournal, R
 	t.Cleanup(func() { r.Close() })
 	p := r.Position()
 	for _, n := range []int{100, size, 300} {
-		if _, err = r.AppendBatch(r.LiveEndGeneration()+1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("k"), Value: bytes.Repeat([]byte{7}, n)}}); err != nil {
+		if _, err = r.AppendBatch(r.LiveEndGeneration()+1, []RecoveryBatchEntry{{Kind: RecoveryRecordKindPut, Key: []byte("k"), Value: testIncompressibleBytes(n, uint64(size)+uint64(n))}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -294,11 +295,30 @@ func TestLargeBatchReplay(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		wireKind := binary.LittleEndian.Uint16(batch[4:6])
 		key := rec.Entries[2].Key
 		for _, last := range []byte{1, 0} {
 			key[len(key)-1] = last
-			rewriteBatchGeneration(batch, r.LiveEndGeneration())
-			if _, err := r.file.WriteAt(batch, int64(p.FileOffset()+start)); err != nil {
+			out := batch
+			if wireKind == recoveryRecordKindCompressedBatch {
+				rawPadded := RecoveryJournalRecordPrefixSize + RecoveryJournalRecordTrailerSize
+				for _, e := range rec.Entries {
+					rawPadded += RecoveryBatchEntryHeaderSize + len(e.Key) + len(e.Value)
+				}
+				rawPadded = (rawPadded + int(p.Header.SectorSize) - 1) &^ (int(p.Header.SectorSize) - 1)
+				body, _, _, compPadded, ok := encodeVJWBatchBody(rec.Entries, p.Header.SectorSize, rawPadded, nil, nil)
+				if !ok {
+					t.Fatal("failed to re-encode compressed batch")
+				}
+				out = make([]byte, compPadded)
+				if _, err := encodeRecoveryCompressedBatchRecord(out, p.Header.SectorSize, wireKind, rec.Sequence, r.LiveEndGeneration(), uint32(len(rec.Entries)), body, compPadded); err != nil {
+					t.Fatal(err)
+				}
+				r.cursor = start + uint64(len(out))
+			} else {
+				rewriteBatchGeneration(out, r.LiveEndGeneration())
+			}
+			if _, err := r.file.WriteAt(out, int64(p.FileOffset()+start)); err != nil {
 				t.Fatal(err)
 			}
 			var d ImageDelta
