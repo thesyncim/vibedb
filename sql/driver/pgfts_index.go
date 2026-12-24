@@ -1807,6 +1807,102 @@ func parseTSQueryExprPlan(tableName, colPath string, qExpr *sqlast.ScalarExpr) *
 //
 // Caller must hold e.mu.RLock() (or e.mu.Lock()).
 // Warm calls reusing dst and w execute with 0 B/op, 0 allocs/op.
+// countBP128Exact returns the exact live count of documents matching q using
+// BP128Index and any active BP128DeltaOverlay without reviving tin.Index.
+// Caller must hold db.mu.RLock() so entry remains consistent with table snapshots.
+func (e *pgftsIndexEntry) countBP128Exact(t *table, q *pgfts.TSQuery) (int64, bool) {
+	if e == nil || q == nil || q.Empty() || !pgfts.SupportsExactBP128Query(q) {
+		return 0, false
+	}
+	e.ensureBP128(t)
+	e.mu.RLock()
+	bp := e.bp128
+	delta := e.bp128Delta
+	if bp == nil || e.bp128Stale {
+		e.mu.RUnlock()
+		return 0, false
+	}
+	if bp.NumDocs() == 0 && delta.LiveDeltaDocs() == 0 {
+		e.mu.RUnlock()
+		return 0, true
+	}
+	w := pgftsBP128Pool.Get().(*pgftsBP128Worker)
+	var count int64
+	var handled bool
+	var bpErr error
+	if delta != nil && !delta.IsEmpty() {
+		count, handled, bpErr = pgfts.CountExactWithDeltaInto(bp, delta, q, &w.bpScratch)
+	} else if !e.bp128HasDead {
+		count, handled, bpErr = bp.CountExactInto(q, &w.bpScratch, nil)
+	} else {
+		count, handled, bpErr = bp.CountExactInto(q, &w.bpScratch, e.bp128IsDeadLocked)
+	}
+	pgftsBP128Pool.Put(w)
+	e.mu.RUnlock()
+	if bpErr != nil || !handled {
+		return 0, false
+	}
+	return count, true
+}
+
+// collectBP128MatchKeys appends the primary keys of all live documents matching
+// q from BP128Index and any active BP128DeltaOverlay without reviving tin.Index.
+// Caller must hold db.mu.RLock() so keys remain consistent with table snapshots.
+func (e *pgftsIndexEntry) collectBP128MatchKeys(t *table, q *pgfts.TSQuery, dst []string) ([]string, bool) {
+	if e == nil || q == nil || q.Empty() || !pgfts.SupportsExactBP128Query(q) {
+		return dst[:0], false
+	}
+	e.ensureBP128(t)
+	e.mu.RLock()
+	bp := e.bp128
+	delta := e.bp128Delta
+	if bp == nil || e.bp128Stale {
+		e.mu.RUnlock()
+		return dst[:0], false
+	}
+	if bp.NumDocs() == 0 && delta.LiveDeltaDocs() == 0 {
+		e.mu.RUnlock()
+		return dst[:0], true
+	}
+	hasDelta := delta != nil && !delta.IsEmpty()
+	w := pgftsBP128Pool.Get().(*pgftsBP128Worker)
+	hits, handled, _, bpErr := e.searchTopKBM25Locked(q, bp.NumDocs()+delta.DeltaDocs(), w.hits[:0], w)
+	w.hits = hits
+	if bpErr != nil || !handled {
+		pgftsBP128Pool.Put(w)
+		e.mu.RUnlock()
+		return dst[:0], false
+	}
+	out := dst[:0]
+	baseDocs := uint32(bp.NumDocs())
+	for i := range hits {
+		bpID := hits[i].DocID
+		if bpID < baseDocs && e.bp128IsDeadLocked(bpID) {
+			continue
+		}
+		var docID uint64
+		if len(e.bp128DocIDs) == 0 {
+			docID = uint64(bpID) + 1
+		} else if int(bpID) < len(e.bp128DocIDs) {
+			docID = uint64(e.bp128DocIDs[bpID])
+		} else {
+			continue
+		}
+		if docID == 0 || docID >= uint64(len(e.docIDToKey)) {
+			continue
+		}
+		k := e.docIDToKey[docID]
+		if k == "" {
+			continue
+		}
+		out = append(out, k)
+	}
+	_ = hasDelta
+	pgftsBP128Pool.Put(w)
+	e.mu.RUnlock()
+	return out, true
+}
+
 func (e *pgftsIndexEntry) searchTopKBM25Locked(
 	q *pgfts.TSQuery,
 	k int,
