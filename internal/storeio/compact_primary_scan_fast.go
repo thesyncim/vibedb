@@ -1233,9 +1233,12 @@ func (f *CompactPrimaryScanFast) drainLeaf(
 			}
 			fastKeyStep1 := keyStep == 1
 			lastDigit := byte('0' + uint32(keyVal)%10)
+			hasValBuf := len(out) >= keyEnd+512
 			if fastKeyStep1 {
 				writeFixedUint8Fast(out[kpLen:], uint32(keyVal))
 			}
+			keySlice := out[:keyEnd:keyEnd]
+			valSlice := out[keyEnd:]
 			for row < limit {
 				block := row >> 6
 				blockEnd := (block + 1) << 6
@@ -1255,7 +1258,137 @@ func (f *CompactPrimaryScanFast) drainLeaf(
 					}
 					nextOrd[ps]++
 				}
-				for ; row < blockEnd; row++ {
+				for row < blockEnd {
+					if hasValBuf && fastKeyStep1 && row&3 == 0 && row+4 <= blockEnd && row != startRow && lastDigit <= '6' {
+						valBuf := (*[512]byte)(valSlice)
+						sc := shapeCodes[row>>2]
+						s0 := int(sc & 3)
+						s1 := int((sc >> 2) & 3)
+						s2 := int((sc >> 4) & 3)
+						s3 := int((sc >> 6) & 3)
+						if s0 < shapeCount && s1 < shapeCount && s2 < shapeCount && s3 < shapeCount {
+							o0 := nextOrd[s0]
+							if o0 < safeOrds[s0] && o0 < shapeLim[s0] {
+								nextOrd[s0] = o0 + 1
+								o1 := nextOrd[s1]
+								if o1 < safeOrds[s1] && o1 < shapeLim[s1] {
+									nextOrd[s1] = o1 + 1
+									o2 := nextOrd[s2]
+									if o2 < safeOrds[s2] && o2 < shapeLim[s2] {
+										nextOrd[s2] = o2 + 1
+										o3 := nextOrd[s3]
+										if o3 < safeOrds[s3] && o3 < shapeLim[s3] {
+											nextOrd[s3] = o3 + 1
+
+											// Row 0
+											lastDigit++
+											out[kpLen+7] = lastDigit
+											p0 := &f.extCompiled[s0]
+											var n0 int
+											var ok0 bool
+											if p0.fastID == 1 {
+												n0, ok0 = emitCompiledShape10F32Buf(valBuf, p0, row, o0, &f.skelBuf)
+											} else {
+												n0, ok0 = emitCompiledShape10F64Buf(valBuf, p0, row, o0, &f.skelBuf)
+											}
+											if !ok0 {
+												d.keyState.next = row
+												d.lastRow = row - 1
+												return out, row, false, nil
+											}
+											keyVal++
+											if err := fn(keySlice, valSlice[:n0]); err != nil {
+												d.keyState.value = keyVal - 1
+												d.keyState.next = row + 1
+												d.lastRow = row
+												return out, row + 1, true, err
+											}
+											row++
+
+											// Row 1
+											lastDigit++
+											out[kpLen+7] = lastDigit
+											p1 := &f.extCompiled[s1]
+											var n1 int
+											var ok1 bool
+											if p1.fastID == 1 {
+												n1, ok1 = emitCompiledShape10F32Buf(valBuf, p1, row, o1, &f.skelBuf)
+											} else {
+												n1, ok1 = emitCompiledShape10F64Buf(valBuf, p1, row, o1, &f.skelBuf)
+											}
+											if !ok1 {
+												d.keyState.next = row
+												d.lastRow = row - 1
+												return out, row, false, nil
+											}
+											keyVal++
+											if err := fn(keySlice, valSlice[:n1]); err != nil {
+												d.keyState.value = keyVal - 1
+												d.keyState.next = row + 1
+												d.lastRow = row
+												return out, row + 1, true, err
+											}
+											row++
+
+											// Row 2
+											lastDigit++
+											out[kpLen+7] = lastDigit
+											p2 := &f.extCompiled[s2]
+											var n2 int
+											var ok2 bool
+											if p2.fastID == 1 {
+												n2, ok2 = emitCompiledShape10F32Buf(valBuf, p2, row, o2, &f.skelBuf)
+											} else {
+												n2, ok2 = emitCompiledShape10F64Buf(valBuf, p2, row, o2, &f.skelBuf)
+											}
+											if !ok2 {
+												d.keyState.next = row
+												d.lastRow = row - 1
+												return out, row, false, nil
+											}
+											keyVal++
+											if err := fn(keySlice, valSlice[:n2]); err != nil {
+												d.keyState.value = keyVal - 1
+												d.keyState.next = row + 1
+												d.lastRow = row
+												return out, row + 1, true, err
+											}
+											row++
+
+											// Row 3
+											lastDigit++
+											out[kpLen+7] = lastDigit
+											p3 := &f.extCompiled[s3]
+											var n3 int
+											var ok3 bool
+											if p3.fastID == 1 {
+												n3, ok3 = emitCompiledShape10F32Buf(valBuf, p3, row, o3, &f.skelBuf)
+											} else {
+												n3, ok3 = emitCompiledShape10F64Buf(valBuf, p3, row, o3, &f.skelBuf)
+											}
+											if !ok3 {
+												d.keyState.next = row
+												d.lastRow = row - 1
+												return out, row, false, nil
+											}
+											keyVal++
+											if err := fn(keySlice, valSlice[:n3]); err != nil {
+												d.keyState.value = keyVal - 1
+												d.keyState.next = row + 1
+												d.lastRow = row
+												return out, row + 1, true, err
+											}
+											row++
+											continue
+										}
+										nextOrd[s2] = o2
+									}
+									nextOrd[s1] = o1
+								}
+								nextOrd[s0] = o0
+							}
+						}
+					}
 					shape := int((shapeCodes[row>>2] >> uint((row&3)<<1)) & 3)
 					if shape >= shapeCount {
 						d.keyState.next = row
@@ -1263,10 +1396,10 @@ func (f *CompactPrimaryScanFast) drainLeaf(
 						return out, row, false, nil
 					}
 					ordinal := nextOrd[shape]
-					if ordinal >= safeOrds[shape] || ordinal >= shapeLim[shape] {
-						// Fall through to the general loop to finish this row and
-						// keep f.shapeSeen synchronized via block rewind.
-						goto generalLoop
+					if ordinal >= shapeLim[shape] {
+						d.keyState.next = row
+						d.lastRow = row - 1
+						return out, row, false, nil
 					}
 					nextOrd[shape] = ordinal + 1
 					if fastKeyStep1 {
@@ -1282,13 +1415,31 @@ func (f *CompactPrimaryScanFast) drainLeaf(
 					} else {
 						writeFixedUint8Fast(out[kpLen:], uint32(keyVal))
 					}
-					plan := &f.extCompiled[shape]
 					var pos int
 					var okCmp bool
-					if plan.fastID == 1 {
-						pos, okCmp = emitCompiledShape10F32(out, keyEnd, plan, row, ordinal, &f.skelBuf)
+					if ordinal >= safeOrds[shape] {
+						out, pos, okCmp = f.appendExtRow(d, out, keyEnd, shape, row, ordinal, dictOL, frags, dateLimit)
+						if okCmp {
+							keySlice = out[:keyEnd:keyEnd]
+							valSlice = out[keyEnd:]
+							hasValBuf = len(out) >= keyEnd+512
+						}
 					} else {
-						pos, okCmp = emitCompiledShape10F64(out, keyEnd, plan, row, ordinal, &f.skelBuf)
+						plan := &f.extCompiled[shape]
+						if hasValBuf {
+							valBuf := (*[512]byte)(valSlice)
+							var n int
+							if plan.fastID == 1 {
+								n, okCmp = emitCompiledShape10F32Buf(valBuf, plan, row, ordinal, &f.skelBuf)
+							} else {
+								n, okCmp = emitCompiledShape10F64Buf(valBuf, plan, row, ordinal, &f.skelBuf)
+							}
+							pos = keyEnd + n
+						} else if plan.fastID == 1 {
+							pos, okCmp = emitCompiledShape10F32(out, keyEnd, plan, row, ordinal, &f.skelBuf)
+						} else {
+							pos, okCmp = emitCompiledShape10F64(out, keyEnd, plan, row, ordinal, &f.skelBuf)
+						}
 					}
 					if !okCmp {
 						d.keyState.next = row
@@ -1296,12 +1447,13 @@ func (f *CompactPrimaryScanFast) drainLeaf(
 						return out, row, false, nil
 					}
 					keyVal += keyStep
-					if err := fn(out[:keyEnd:keyEnd], out[keyEnd:pos]); err != nil {
+					if err := fn(keySlice, out[keyEnd:pos]); err != nil {
 						d.keyState.value = keyVal - keyStep
 						d.keyState.next = row + 1
 						d.lastRow = row
 						return out, row + 1, true, err
 					}
+					row++
 				}
 			}
 			d.keyState.value = keyVal - keyStep
@@ -1311,7 +1463,6 @@ func (f *CompactPrimaryScanFast) drainLeaf(
 		}
 	}
 
-generalLoop:
 	for row < limit {
 		block := row >> 6
 		blockEnd := (block + 1) << 6
@@ -3059,7 +3210,19 @@ func emitCompiledShape10F32(
 	if len(out) < pos+512 {
 		return pos, false
 	}
-	buf := (*[512]byte)(out[pos:])
+	n, ok := emitCompiledShape10F32Buf((*[512]byte)(out[pos:]), plan, row, ordinal, skel)
+	if !ok {
+		return pos, false
+	}
+	return pos + n, true
+}
+
+func emitCompiledShape10F32Buf(
+	buf *[512]byte,
+	plan *scanCompiledPlan,
+	row, ordinal int,
+	skel *[scanSkeletonBytes]byte,
+) (int, bool) {
 	p := 0
 	o0 := &plan.ops[0]
 	o1 := &plan.ops[1]
@@ -3102,14 +3265,14 @@ func emitCompiledShape10F32(
 		off5 = (binary.LittleEndian.Uint64(o5.data[i5:i5+8]) >> uint(bp5&7)) & o5.mask
 	}
 	if id1 >= int(o1.dCount) || id6 >= int(o6.dCount) {
-		return pos, false
+		return 0, false
 	}
 
-	// 0: aligned dict16 exact
+	// 0: aligned dict16 exact (always at offset 0)
 	k0 := uint(id0) << 4
 	e0 := o0.aux[k0 : k0+16]
-	*(*[16]byte)(buf[p:]) = *(*[16]byte)(e0)
-	p += int(e0[15]) & 15
+	*(*[16]byte)(buf[0:]) = *(*[16]byte)(e0)
+	p = int(e0[15]) & 15
 
 	// 1: aligned dict16 checked
 	k1 := uint(id1) << 4
@@ -3197,7 +3360,7 @@ func emitCompiledShape10F32(
 		p += min(writeCanonicalUint6Fast(buf[p:], val8), 6)
 	}
 	if uint(p) > 446 {
-		return pos, false
+		return 0, false
 	}
 
 	// 9: fused dict32 exact
@@ -3208,7 +3371,7 @@ func emitCompiledShape10F32(
 
 	// tail (2 bytes)
 	binary.LittleEndian.PutUint16(buf[p:], binary.LittleEndian.Uint16(skel[int(plan.tailOff)&scanSkeletonMask:]))
-	return pos + p + 2, true
+	return p + 2, true
 }
 
 func emitCompiledShape10F64(
@@ -3221,7 +3384,19 @@ func emitCompiledShape10F64(
 	if len(out) < pos+512 {
 		return pos, false
 	}
-	buf := (*[512]byte)(out[pos:])
+	n, ok := emitCompiledShape10F64Buf((*[512]byte)(out[pos:]), plan, row, ordinal, skel)
+	if !ok {
+		return pos, false
+	}
+	return pos + n, true
+}
+
+func emitCompiledShape10F64Buf(
+	buf *[512]byte,
+	plan *scanCompiledPlan,
+	row, ordinal int,
+	skel *[scanSkeletonBytes]byte,
+) (int, bool) {
 	p := 0
 	o0 := &plan.ops[0]
 	o1 := &plan.ops[1]
@@ -3264,14 +3439,14 @@ func emitCompiledShape10F64(
 		off5 = (binary.LittleEndian.Uint64(o5.data[i5:i5+8]) >> uint(bp5&7)) & o5.mask
 	}
 	if id1 >= int(o1.dCount) || id6 >= int(o6.dCount) {
-		return pos, false
+		return 0, false
 	}
 
-	// 0: aligned dict16 exact
+	// 0: aligned dict16 exact (always at offset 0)
 	k0 := uint(id0) << 4
 	e0 := o0.aux[k0 : k0+16]
-	*(*[16]byte)(buf[p:]) = *(*[16]byte)(e0)
-	p += int(e0[15]) & 15
+	*(*[16]byte)(buf[0:]) = *(*[16]byte)(e0)
+	p = int(e0[15]) & 15
 
 	// 1: aligned dict16 checked
 	k1 := uint(id1) << 4
@@ -3359,7 +3534,7 @@ func emitCompiledShape10F64(
 		p += min(writeCanonicalUint6Fast(buf[p:], val8), 6)
 	}
 	if uint(p) > 446 {
-		return pos, false
+		return 0, false
 	}
 
 	// 9: fused dict64 exact
@@ -3370,7 +3545,7 @@ func emitCompiledShape10F64(
 
 	// tail (2 bytes)
 	binary.LittleEndian.PutUint16(buf[p:], binary.LittleEndian.Uint16(skel[int(plan.tailOff)&scanSkeletonMask:]))
-	return pos + p + 2, true
+	return p + 2, true
 }
 
 func (f *CompactPrimaryScanFast) emitCompiledRowFast(

@@ -1278,6 +1278,139 @@ func vcc2EncodeStrFDFromDict(
 
 // --- Extended MDL Encoders (VRA1 rANS / Delta / Dict / Rounded Affine / Hex / DotQuad) ---
 
+// vcc2EstimateRANSSize predicts the encoded VRA1 byte size of src from a
+// single-pass Shannon-Order-0 + consecutive-pair Order-1-delta entropy
+// estimate over at most 512 strided positions. It runs in a few microseconds
+// with zero allocations (stack [256]uint32) so encoders skip full-column VRA1
+// trial encodes when estimated savings vs the raw baseline fall below the 12%
+// MDL speed-efficiency margin.
+func vcc2EstimateRANSSize(src []byte) int {
+	n := len(src)
+	if n == 0 {
+		return 0
+	}
+	const maxSample = 512
+	var freq0, freq1 [256]uint32
+	sampN := 0
+	if n <= maxSample {
+		prev := src[0]
+		freq0[prev]++
+		sampN = 1
+		for i := 1; i < n; i++ {
+			b := src[i]
+			freq0[b]++
+			freq1[b-prev]++
+			prev = b
+		}
+		sampN = n
+	} else {
+		step := n / maxSample
+		if step > 1 && step&1 == 0 {
+			step--
+		}
+		for i := 1; i < n && sampN < maxSample; i += step {
+			b := src[i]
+			freq0[b]++
+			freq1[b-src[i-1]]++
+			sampN++
+		}
+	}
+	est := vcc2RANSEstFromFreq(&freq0, sampN, n)
+	if sampN > 1 {
+		dSamp := sampN
+		if n <= maxSample {
+			dSamp = n - 1
+		}
+		if est1 := vcc2RANSEstFromFreq(&freq1, dSamp, n); est1 < est {
+			est = est1
+		}
+	}
+	return est
+}
+
+func vcc2EstimateRANSSizeStrs(strs [][]byte, total int) int {
+	rows := len(strs)
+	if rows == 0 || total == 0 {
+		return 0
+	}
+	const maxSampleRows = 512
+	var freq0, freq1 [256]uint32
+	sampN := 0
+	deltaN := 0
+	if rows <= maxSampleRows {
+		for _, s := range strs {
+			if len(s) == 0 {
+				continue
+			}
+			prev := s[0]
+			freq0[prev]++
+			for i := 1; i < len(s); i++ {
+				b := s[i]
+				freq0[b]++
+				freq1[b-prev]++
+				prev = b
+				deltaN++
+			}
+			sampN += len(s)
+		}
+	} else {
+		step := rows / maxSampleRows
+		if step > 1 && step&1 == 0 {
+			step--
+		}
+		for i := 0; i < rows && sampN < 16384; i += step {
+			s := strs[i]
+			if len(s) == 0 {
+				continue
+			}
+			prev := s[0]
+			freq0[prev]++
+			for j := 1; j < len(s); j++ {
+				b := s[j]
+				freq0[b]++
+				freq1[b-prev]++
+				prev = b
+				deltaN++
+			}
+			sampN += len(s)
+		}
+	}
+	if sampN == 0 {
+		return 0
+	}
+	est := vcc2RANSEstFromFreq(&freq0, sampN, total)
+	if deltaN > 0 {
+		if est1 := vcc2RANSEstFromFreq(&freq1, deltaN, total); est1 < est {
+			est = est1
+		}
+	}
+	return est
+}
+
+func vcc2RANSEstFromFreq(freq *[256]uint32, sampN, totalBytes int) int {
+	if sampN <= 0 || totalBytes <= 0 {
+		return 0
+	}
+	inv := 1.0 / float64(sampN)
+	var entropy float64
+	nonZero := 0
+	for _, c := range freq {
+		if c == 0 {
+			continue
+		}
+		nonZero++
+		p := float64(c) * inv
+		entropy -= p * math.Log2(p)
+	}
+	return int(math.Ceil(float64(totalBytes)*entropy/8.0)) + 24 + nonZero*2
+}
+
+// vcc2RANSMDLWorth reports whether estimated VRA1 size beats baselineBytes by
+// at least the 12% MDL speed-efficiency margin.
+func vcc2RANSMDLWorth(estBytes, baselineBytes int) bool {
+	return baselineBytes > 0 && estBytes > 0 && estBytes*100 < baselineBytes*88
+}
+
 func vcc2EncodeIntRootBest(dst []byte, vals []int64, rows int, sc *VCC2EncodeScratch) ([]byte, uint8, uint8) {
 	dst, bestEnc, bestBW := vcc2EncodeIntRoot(dst[:0], vals, rows)
 	if rows < 32 || bestEnc == VCCEncIntConst {
@@ -1287,18 +1420,30 @@ func vcc2EncodeIntRootBest(dst []byte, vals []int64, rows int, sc *VCC2EncodeScr
 	baseInt := int64(binary.LittleEndian.Uint64(dst[0:8]))
 	rawPacked := dst[9:]
 
-	// Candidate 1: VCCEncIntFORRANS (VRA1 over packed FOR bytes, or u8 values when bw <= 8).
+	// Sampled MDL winner selection: estimate VRA1 sizes across all candidate
+	// transforms with zero full-column rANS calls, then run EncodeRANSInto only
+	// on the single winning candidate that clears the 12% MDL margin.
+	const (
+		winNone = iota
+		winFORPacked
+		winFORU8
+		winDelta1Packed
+		winDelta1U8
+		winDelta2Packed
+		winDelta2U8
+	)
+	winKind := winNone
+	winEst := bestLen
+	var winBW uint8
+	var winMin int64
+
+	// Candidate 1: VCCEncIntFORRANS estimates.
 	if bestBW > 0 && bestBW < 56 {
-		rb, _, err := EncodeRANSInto(sc.ransBuf[:0], rawPacked, &sc.rans)
-		sc.ransBuf = rb
-		if err == nil && 8+1+1+len(rb) < bestLen {
-			sc.candBuf = sc.candBuf[:0]
-			sc.candBuf = binary.LittleEndian.AppendUint64(sc.candBuf, uint64(baseInt))
-			sc.candBuf = append(sc.candBuf, bestBW, 0)
-			sc.candBuf = append(sc.candBuf, rb...)
-			dst = append(dst[:0], sc.candBuf...)
-			bestEnc = VCCEncIntFORRANS
-			bestLen = len(dst)
+		if est := vcc2EstimateRANSSize(rawPacked); vcc2RANSMDLWorth(est, len(rawPacked)) && 10+est < winEst {
+			winKind = winFORPacked
+			winEst = 10 + est
+			winBW = bestBW
+			winMin = baseInt
 		}
 		if bestBW <= 8 {
 			if cap(sc.u8Buf) < rows {
@@ -1308,16 +1453,11 @@ func vcc2EncodeIntRootBest(dst []byte, vals []int64, rows int, sc *VCC2EncodeScr
 			for i := range rows {
 				u8[i] = byte(uint64(vals[i]) - uint64(baseInt))
 			}
-			rb, _, err := EncodeRANSInto(sc.ransBuf[:0], u8, &sc.rans)
-			sc.ransBuf = rb
-			if err == nil && 8+1+1+len(rb) < bestLen {
-				sc.candBuf = sc.candBuf[:0]
-				sc.candBuf = binary.LittleEndian.AppendUint64(sc.candBuf, uint64(baseInt))
-				sc.candBuf = append(sc.candBuf, bestBW, vcc2IntFORFlagU8)
-				sc.candBuf = append(sc.candBuf, rb...)
-				dst = append(dst[:0], sc.candBuf...)
-				bestEnc = VCCEncIntFORRANS
-				bestLen = len(dst)
+			if est := vcc2EstimateRANSSize(u8); vcc2RANSMDLWorth(est, len(rawPacked)) && 10+est < winEst {
+				winKind = winFORU8
+				winEst = 10 + est
+				winBW = bestBW
+				winMin = baseInt
 			}
 		}
 	}
@@ -1383,55 +1523,201 @@ func vcc2EncodeIntRootBest(dst []byte, vals []int64, rows int, sc *VCC2EncodeScr
 				bestEnc = VCCEncIntDeltaFORRANS
 				bestBW = bw
 				bestLen = len(dst)
+				if bestLen <= winEst {
+					winKind = winNone
+					winEst = bestLen
+				}
 			}
 			continue
 		}
 		pLen := vccPackedBytes(dLen, bw)
-		sc.candBuf2 = growZeroBytes(sc.candBuf2, pLen)
-		packI64DeltaLE(sc.candBuf2[:pLen], db, mn, bw)
+		packed := false
 		if hdrLen+pLen < bestLen {
+			sc.candBuf2 = growZeroBytes(sc.candBuf2, pLen)
+			packI64DeltaLE(sc.candBuf2[:pLen], db, mn, bw)
+			packed = true
 			sc.candBuf = writeDeltaHdr(sc.candBuf[:0], baseFlags)
 			sc.candBuf = append(sc.candBuf, sc.candBuf2[:pLen]...)
 			dst = append(dst[:0], sc.candBuf...)
 			bestEnc = VCCEncIntDeltaFORRANS
 			bestBW = bw
 			bestLen = len(dst)
-		}
-		if bw < 56 {
-			rb, _, err := EncodeRANSInto(sc.ransBuf[:0], sc.candBuf2[:pLen], &sc.rans)
-			sc.ransBuf = rb
-			if err == nil && hdrLen+len(rb) < bestLen {
-				sc.candBuf = writeDeltaHdr(sc.candBuf[:0], baseFlags|vcc2DeltaRANS)
-				sc.candBuf = append(sc.candBuf, rb...)
-				dst = append(dst[:0], sc.candBuf...)
-				bestEnc = VCCEncIntDeltaFORRANS
-				bestBW = bw
-				bestLen = len(dst)
+			if bestLen <= winEst {
+				winKind = winNone
+				winEst = bestLen
 			}
 		}
-		if bw <= 8 {
-			if cap(sc.u8Buf) < dLen {
-				sc.u8Buf = make([]byte, dLen)
+		if bw < 56 && hdrLen+24 < winEst {
+			if !packed {
+				sc.candBuf2 = growZeroBytes(sc.candBuf2, pLen)
+				packI64DeltaLE(sc.candBuf2[:pLen], db, mn, bw)
 			}
-			u8 := sc.u8Buf[:dLen]
-			for i := range dLen {
-				u8[i] = byte(uint64(db[i]) - uint64(mn))
+			if est := vcc2EstimateRANSSize(sc.candBuf2[:pLen]); vcc2RANSMDLWorth(est, pLen) && hdrLen+est < winEst {
+				if order == 1 {
+					winKind = winDelta1Packed
+				} else {
+					winKind = winDelta2Packed
+				}
+				winEst = hdrLen + est
+				winBW = bw
+				winMin = mn
 			}
-			rb, _, err := EncodeRANSInto(sc.ransBuf[:0], u8, &sc.rans)
-			sc.ransBuf = rb
-			if err == nil && hdrLen+len(rb) < bestLen {
-				sc.candBuf = writeDeltaHdr(sc.candBuf[:0], baseFlags|vcc2DeltaRANS|vcc2DeltaU8)
-				sc.candBuf = append(sc.candBuf, rb...)
-				dst = append(dst[:0], sc.candBuf...)
-				bestEnc = VCCEncIntDeltaFORRANS
-				bestBW = bw
-				bestLen = len(dst)
+		}
+		if bw <= 8 && hdrLen+24 < winEst {
+			const maxSample = 512
+			var freq0, freq1 [256]uint32
+			sampN := 0
+			if dLen <= maxSample {
+				prev := byte(uint64(db[0]) - uint64(mn))
+				freq0[prev]++
+				sampN = 1
+				for i := 1; i < dLen; i++ {
+					b := byte(uint64(db[i]) - uint64(mn))
+					freq0[b]++
+					freq1[b-prev]++
+					prev = b
+				}
+				sampN = dLen
+			} else {
+				step := dLen / maxSample
+				if step > 1 && step&1 == 0 {
+					step--
+				}
+				for i := 1; i < dLen && sampN < maxSample; i += step {
+					b := byte(uint64(db[i]) - uint64(mn))
+					p := byte(uint64(db[i-1]) - uint64(mn))
+					freq0[b]++
+					freq1[b-p]++
+					sampN++
+				}
+			}
+			est := vcc2RANSEstFromFreq(&freq0, sampN, dLen)
+			if sampN > 1 {
+				dSamp := sampN
+				if dLen <= maxSample {
+					dSamp = dLen - 1
+				}
+				if est1 := vcc2RANSEstFromFreq(&freq1, dSamp, dLen); est1 < est {
+					est = est1
+				}
+			}
+			if vcc2RANSMDLWorth(est, pLen) && hdrLen+est < winEst {
+				if order == 1 {
+					winKind = winDelta1U8
+				} else {
+					winKind = winDelta2U8
+				}
+				winEst = hdrLen + est
+				winBW = bw
+				winMin = mn
+			}
+		}
+	}
+
+	// Materialize and run full EncodeRANSInto ONLY on the winning rANS strategy.
+	if winKind != winNone {
+		switch winKind {
+		case winFORPacked:
+			if rb, _, err := EncodeRANSInto(sc.ransBuf[:0], rawPacked, &sc.rans); err == nil {
+				sc.ransBuf = rb
+				if 10+len(rb) < bestLen {
+					sc.candBuf = sc.candBuf[:0]
+					sc.candBuf = binary.LittleEndian.AppendUint64(sc.candBuf, uint64(winMin))
+					sc.candBuf = append(sc.candBuf, winBW, 0)
+					sc.candBuf = append(sc.candBuf, rb...)
+					dst = append(dst[:0], sc.candBuf...)
+					bestEnc = VCCEncIntFORRANS
+					bestBW = winBW
+					bestLen = len(dst)
+				}
+			}
+		case winFORU8:
+			if cap(sc.u8Buf) < rows {
+				sc.u8Buf = make([]byte, rows)
+			}
+			u8 := sc.u8Buf[:rows]
+			for i := range rows {
+				u8[i] = byte(uint64(vals[i]) - uint64(winMin))
+			}
+			if rb, _, err := EncodeRANSInto(sc.ransBuf[:0], u8, &sc.rans); err == nil {
+				sc.ransBuf = rb
+				if 10+len(rb) < bestLen {
+					sc.candBuf = sc.candBuf[:0]
+					sc.candBuf = binary.LittleEndian.AppendUint64(sc.candBuf, uint64(winMin))
+					sc.candBuf = append(sc.candBuf, winBW, vcc2IntFORFlagU8)
+					sc.candBuf = append(sc.candBuf, rb...)
+					dst = append(dst[:0], sc.candBuf...)
+					bestEnc = VCCEncIntFORRANS
+					bestBW = winBW
+					bestLen = len(dst)
+				}
+			}
+		case winDelta1Packed, winDelta1U8, winDelta2Packed, winDelta2U8:
+			order := 1
+			var flags uint8 = vcc2DeltaRANS
+			if winKind == winDelta2Packed || winKind == winDelta2U8 {
+				order = 2
+				flags |= vcc2DeltaOrder2
+			}
+			useU8 := winKind == winDelta1U8 || winKind == winDelta2U8
+			if useU8 {
+				flags |= vcc2DeltaU8
+			}
+			dLen := rows - order
+			if cap(sc.deltaBuf) < dLen {
+				sc.deltaBuf = make([]int64, dLen)
+			}
+			db := sc.deltaBuf[:dLen]
+			if order == 1 {
+				for i := range dLen {
+					db[i] = int64(uint64(vals[i+1]) - uint64(vals[i]))
+				}
+			} else {
+				for i := range dLen {
+					d1 := int64(uint64(vals[i+2]) - uint64(vals[i+1]))
+					d0 := int64(uint64(vals[i+1]) - uint64(vals[i]))
+					db[i] = int64(uint64(d1) - uint64(d0))
+				}
+			}
+			var src []byte
+			if useU8 {
+				if cap(sc.u8Buf) < dLen {
+					sc.u8Buf = make([]byte, dLen)
+				}
+				u8 := sc.u8Buf[:dLen]
+				for i := range dLen {
+					u8[i] = byte(uint64(db[i]) - uint64(winMin))
+				}
+				src = u8
+			} else {
+				pLen := vccPackedBytes(dLen, winBW)
+				sc.candBuf2 = growZeroBytes(sc.candBuf2, pLen)
+				packI64DeltaLE(sc.candBuf2[:pLen], db, winMin, winBW)
+				src = sc.candBuf2[:pLen]
+			}
+			hdrLen := 1 + 8*order + 8 + 1
+			if rb, _, err := EncodeRANSInto(sc.ransBuf[:0], src, &sc.rans); err == nil {
+				sc.ransBuf = rb
+				if hdrLen+len(rb) < bestLen {
+					sc.candBuf = append(sc.candBuf[:0], flags)
+					sc.candBuf = binary.LittleEndian.AppendUint64(sc.candBuf, uint64(vals[0]))
+					if order == 2 {
+						sc.candBuf = binary.LittleEndian.AppendUint64(sc.candBuf, uint64(vals[1]))
+					}
+					sc.candBuf = binary.LittleEndian.AppendUint64(sc.candBuf, uint64(winMin))
+					sc.candBuf = append(sc.candBuf, winBW)
+					sc.candBuf = append(sc.candBuf, rb...)
+					dst = append(dst[:0], sc.candBuf...)
+					bestEnc = VCCEncIntDeltaFORRANS
+					bestBW = winBW
+					bestLen = len(dst)
+				}
 			}
 		}
 	}
 
 	// Candidate 3: VCCEncIntDictRANS (skewed discrete ints, <= 256 unique).
-	if cand, ok := vcc2TryEncodeIntDictRANS(sc.candBuf[:0], vals, rows, 256, sc); ok && len(cand) < bestLen {
+	if cand, ok := vcc2TryEncodeIntDictRANS(sc.candBuf[:0], vals, rows, 256, bestLen, sc); ok && len(cand) < bestLen {
 		sc.candBuf = cand
 		dst = append(dst[:0], cand...)
 		bestEnc = VCCEncIntDictRANS
@@ -1440,7 +1726,7 @@ func vcc2EncodeIntRootBest(dst []byte, vals []int64, rows int, sc *VCC2EncodeScr
 	return dst, bestEnc, bestBW
 }
 
-func vcc2TryEncodeIntDictRANS(dst []byte, vals []int64, rows, maxCard int, sc *VCC2EncodeScratch) ([]byte, bool) {
+func vcc2TryEncodeIntDictRANS(dst []byte, vals []int64, rows, maxCard, bestLen int, sc *VCC2EncodeScratch) ([]byte, bool) {
 	const tableSz = 1024
 	if len(sc.intHash) < tableSz {
 		sc.intHash = make([]uint32, tableSz)
@@ -1490,6 +1776,9 @@ func vcc2TryEncodeIntDictRANS(dst []byte, vals []int64, rows, maxCard int, sc *V
 	u8 := sc.u8Buf[:rows]
 	for i := range rows {
 		u8[i] = byte(codes[i])
+	}
+	if 2+dc*8+vcc2EstimateRANSSize(u8) >= bestLen {
+		return dst[:0], false
 	}
 	rb, _, err := EncodeRANSInto(sc.ransBuf[:0], u8, &sc.rans)
 	sc.ransBuf = rb
@@ -1605,11 +1894,10 @@ func vcc2EncodeIntAffineBest(
 		packU64LE(sc.candBuf2[:pLen], diffs, bw)
 		emit(baseFlags, sc.candBuf2[:pLen])
 
-		rb, _, err := EncodeRANSInto(sc.ransBuf[:0], sc.candBuf2[:pLen], &sc.rans)
-		sc.ransBuf = rb
-		if err == nil {
-			emit(baseFlags|vcc2AffFlagRANS, rb)
-		}
+		estPacked := vcc2EstimateRANSSize(sc.candBuf2[:pLen])
+		usePacked := vcc2RANSMDLWorth(estPacked, pLen) && hdrLen+estPacked+excBytes < bestLen
+		estU8 := math.MaxInt
+		useU8 := false
 		if bw <= 8 {
 			if cap(sc.u8Buf) < rows {
 				sc.u8Buf = make([]byte, rows)
@@ -1618,10 +1906,20 @@ func vcc2EncodeIntAffineBest(
 			for i := range rows {
 				u8[i] = byte(diffs[i])
 			}
-			rb, _, err := EncodeRANSInto(sc.ransBuf[:0], u8, &sc.rans)
+			estU8 = vcc2EstimateRANSSize(u8)
+			useU8 = vcc2RANSMDLWorth(estU8, pLen) && hdrLen+estU8+excBytes < bestLen
+		}
+		if useU8 && estU8 <= estPacked {
+			rb, _, err := EncodeRANSInto(sc.ransBuf[:0], sc.u8Buf[:rows], &sc.rans)
 			sc.ransBuf = rb
 			if err == nil {
 				emit(baseFlags|vcc2AffFlagRANS|vcc2AffFlagU8, rb)
+			}
+		} else if usePacked {
+			rb, _, err := EncodeRANSInto(sc.ransBuf[:0], sc.candBuf2[:pLen], &sc.rans)
+			sc.ransBuf = rb
+			if err == nil {
+				emit(baseFlags|vcc2AffFlagRANS, rb)
 			}
 		}
 	}
@@ -1669,10 +1967,14 @@ func vcc2EncodeStrRootBest(dst []byte, strs [][]byte, rows, colIdx int, sc *VCC2
 			for r := range rows {
 				u8[r] = byte(codes[r])
 			}
-			rb, _, err := EncodeRANSInto(sc.ransBuf[:0], u8, &sc.rans)
-			sc.ransBuf = rb
-			if err == nil {
-				tryDictMode(vcc2StrDictModeU8RANS, rb)
+			bw := uint8(bits.Len(uint(max(origDictN-1, 0))))
+			rawBP := vccPackedBytes(rows, bw)
+			if est := vcc2EstimateRANSSize(u8); vcc2RANSMDLWorth(est, rawBP) && dictPrefixLen+5+est < bestLen {
+				rb, _, err := EncodeRANSInto(sc.ransBuf[:0], u8, &sc.rans)
+				sc.ransBuf = rb
+				if err == nil {
+					tryDictMode(vcc2StrDictModeU8RANS, rb)
+				}
 			}
 		} else {
 			if cap(sc.planeHi) < rows {
@@ -1686,27 +1988,34 @@ func vcc2EncodeStrRootBest(dst []byte, strs [][]byte, rows, colIdx int, sc *VCC2
 				hi[r] = byte(v >> 8)
 				lo[r] = byte(v)
 			}
-			rHi, _, err1 := EncodeRANSInto(sc.ransBuf[:0], hi, &sc.rans)
-			sc.ransBuf = rHi
-			rLo, _, err2 := EncodeRANSInto(sc.ransBuf2[:0], lo, &sc.rans)
-			sc.ransBuf2 = rLo
-			if err1 == nil && err2 == nil {
-				sc.candBuf2 = sc.candBuf2[:0]
-				sc.candBuf2 = binary.LittleEndian.AppendUint32(sc.candBuf2, uint32(len(rHi)))
-				sc.candBuf2 = append(sc.candBuf2, rHi...)
-				sc.candBuf2 = append(sc.candBuf2, rLo...)
-				tryDictMode(vcc2StrDictModeU16Split, sc.candBuf2)
-			}
 			bw := uint8(bits.Len(uint(origDictN - 1)))
+			pLen := vccPackedBytes(rows, bw)
+			estHi := vcc2EstimateRANSSize(hi)
+			estLo := vcc2EstimateRANSSize(lo)
+			estSplit := 4 + estHi + estLo
+			if vcc2RANSMDLWorth(estSplit, pLen) && dictPrefixLen+5+estSplit < bestLen {
+				rHi, _, err1 := EncodeRANSInto(sc.ransBuf[:0], hi, &sc.rans)
+				sc.ransBuf = rHi
+				rLo, _, err2 := EncodeRANSInto(sc.ransBuf2[:0], lo, &sc.rans)
+				sc.ransBuf2 = rLo
+				if err1 == nil && err2 == nil {
+					sc.candBuf2 = sc.candBuf2[:0]
+					sc.candBuf2 = binary.LittleEndian.AppendUint32(sc.candBuf2, uint32(len(rHi)))
+					sc.candBuf2 = append(sc.candBuf2, rHi...)
+					sc.candBuf2 = append(sc.candBuf2, rLo...)
+					tryDictMode(vcc2StrDictModeU16Split, sc.candBuf2)
+				}
+			}
 			if bw > 0 && bw < 16 {
-				pLen := vccPackedBytes(rows, bw)
 				sc.candBuf2 = growZeroBytes(sc.candBuf2, pLen)
 				packU16LE(sc.candBuf2[:pLen], codes, bw)
 				tryDictMode(vcc2StrDictModeBitpack, sc.candBuf2[:pLen])
-				rbp, _, err := EncodeRANSInto(sc.ransBuf[:0], sc.candBuf2[:pLen], &sc.rans)
-				sc.ransBuf = rbp
-				if err == nil {
-					tryDictMode(vcc2StrDictModeBitpackRANS, rbp)
+				if estBP := vcc2EstimateRANSSize(sc.candBuf2[:pLen]); vcc2RANSMDLWorth(estBP, pLen) && dictPrefixLen+5+estBP < bestLen {
+					rbp, _, err := EncodeRANSInto(sc.ransBuf[:0], sc.candBuf2[:pLen], &sc.rans)
+					sc.ransBuf = rbp
+					if err == nil {
+						tryDictMode(vcc2StrDictModeBitpackRANS, rbp)
+					}
 				}
 			}
 		}
@@ -1736,7 +2045,7 @@ func vcc2EncodeStrRootBest(dst []byte, strs [][]byte, rows, colIdx int, sc *VCC2
 
 	// Candidate 4: VCCEncStrRawRANS (raw bytes + offsets compressed with VRA1).
 	if !wasDict || len(strs[0]) > 0 {
-		if cand, ok := vcc2TryEncodeStrRawRANS(sc.candBuf[:0], strs, rows, sc); ok && len(cand) < bestLen {
+		if cand, ok := vcc2TryEncodeStrRawRANS(sc.candBuf[:0], strs, rows, bestLen, sc); ok && len(cand) < bestLen {
 			sc.candBuf = cand
 			dst = append(dst[:0], cand...)
 			bestEnc = VCCEncStrRawRANS
@@ -2003,7 +2312,7 @@ func vcc2TryEncodeStrHexPack(dst []byte, strs [][]byte, rows int) ([]byte, bool)
 	return dst, true
 }
 
-func vcc2TryEncodeStrRawRANS(dst []byte, strs [][]byte, rows int, sc *VCC2EncodeScratch) ([]byte, bool) {
+func vcc2TryEncodeStrRawRANS(dst []byte, strs [][]byte, rows, bestLen int, sc *VCC2EncodeScratch) ([]byte, bool) {
 	if rows == 0 {
 		return dst[:0], false
 	}
@@ -2021,6 +2330,11 @@ func vcc2TryEncodeStrRawRANS(dst []byte, strs [][]byte, rows int, sc *VCC2Encode
 		}
 	}
 	if total == 0 {
+		return dst[:0], false
+	}
+	// Sampled MDL gate BEFORE flattening all strings or running VRA1.
+	estFlat := vcc2EstimateRANSSizeStrs(strs, total)
+	if estFlat+9 >= bestLen {
 		return dst[:0], false
 	}
 	if cap(sc.u8Buf2) < total {
@@ -2110,11 +2424,13 @@ func vcc2EncodeStrFDBest(
 
 	var flags uint8
 	mapPay := mapRaw
-	rMap, _, err := EncodeRANSInto(sc.ransBuf[:0], mapRaw, &sc.rans)
-	sc.ransBuf = rMap
-	if err == nil && len(rMap) < len(mapRaw) {
-		flags |= vcc2FDFlagMapRANS
-		mapPay = rMap
+	if estMap := vcc2EstimateRANSSize(mapRaw); vcc2RANSMDLWorth(estMap, len(mapRaw)) {
+		rMap, _, err := EncodeRANSInto(sc.ransBuf[:0], mapRaw, &sc.rans)
+		sc.ransBuf = rMap
+		if err == nil && len(rMap) < len(mapRaw) {
+			flags |= vcc2FDFlagMapRANS
+			mapPay = rMap
+		}
 	}
 	// Keep raw sorted exception pairs for small exception sets (< 512) so
 	// point reads (DecodeStringAtInto) stay O(log exc) with 0 allocs.
@@ -2133,12 +2449,14 @@ func vcc2EncodeStrFDBest(
 			prev = er
 			binary.LittleEndian.PutUint16(codeBytes[i*2:], sc.excCodes[i])
 		}
-		rRows, _, e1 := EncodeRANSInto(sc.ransBuf2[:0], rowBytes, &sc.rans)
-		sc.ransBuf2 = rRows
-		rCodes, _, e2 := EncodeRANSInto(sc.candBuf2[:0], codeBytes, &sc.rans)
-		sc.candBuf2 = rCodes
-		if e1 == nil && e2 == nil && 4+len(rRows)+len(rCodes) < len(excRaw) {
-			flags |= vcc2FDFlagExcRANS
+		if vcc2RANSMDLWorth(4+vcc2EstimateRANSSize(rowBytes)+vcc2EstimateRANSSize(codeBytes), len(excRaw)) {
+			rRows, _, e1 := EncodeRANSInto(sc.ransBuf2[:0], rowBytes, &sc.rans)
+			sc.ransBuf2 = rRows
+			rCodes, _, e2 := EncodeRANSInto(sc.candBuf2[:0], codeBytes, &sc.rans)
+			sc.candBuf2 = rCodes
+			if e1 == nil && e2 == nil && 4+len(rRows)+len(rCodes) < len(excRaw) {
+				flags |= vcc2FDFlagExcRANS
+			}
 		}
 	}
 	if flags != 0 {
