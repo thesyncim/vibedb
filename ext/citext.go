@@ -235,8 +235,8 @@ func evalBatchCitextHash(rows int, inputs []BatchColumn, out *BatchOutput) error
 	return nil
 }
 
-func init() {
-	Register(&Extension{
+func registerCitext() {
+	mustRegisterBuiltin(&Extension{
 		Name:        "citext",
 		Version:     "1.6",
 		Comment:     "data type for case-insensitive character strings",

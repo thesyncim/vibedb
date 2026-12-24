@@ -490,8 +490,8 @@ func evalBatchToChar(rows int, inputs []BatchColumn, out *BatchOutput) error {
 	return nil
 }
 
-func init() {
-	Register(&Extension{
+func registerToChar() {
+	mustRegisterBuiltin(&Extension{
 		Name:        "pg_compat_format",
 		Version:     "1.0",
 		Comment:     "PostgreSQL compatible date/timestamp formatting (to_char)",

@@ -1,14 +1,14 @@
 package ext
 
-func init() {
-	Register(&Extension{
+func registerCompatExtensions() {
+	mustRegisterBuiltin(&Extension{
 		Name:        "plpgsql",
 		Version:     "1.0",
 		Comment:     "PL/pgSQL procedural language",
 		Schema:      "pg_catalog",
 		Relocatable: false,
 	})
-	Register(&Extension{
+	mustRegisterBuiltin(&Extension{
 		Name:        "btree_gist",
 		Version:     "1.7",
 		Comment:     "support for indexing common datatypes in GiST",

@@ -539,8 +539,8 @@ func evalBatchDigest(rows int, inputs []BatchColumn, out *BatchOutput) error {
 	return nil
 }
 
-func init() {
-	Register(&Extension{
+func registerPgcrypto() {
+	mustRegisterBuiltin(&Extension{
 		Name:        "pgcrypto",
 		Version:     "1.3",
 		Comment:     "cryptographic functions",

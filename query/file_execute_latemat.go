@@ -6,9 +6,9 @@ import (
 	"math"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -40,20 +40,22 @@ func (sp *lateMatScratchPair) copyBytes(s string) ([]byte, bool) {
 	return sp.strBuf[start:sp.strLen], true
 }
 
+// maxLateMatFallbackBytes caps the reusable fallback buffer retained inside
+// bounded scratchlease.Pool slots so oversized rows cannot pin large heap
+// allocations across idle periods.
+const maxLateMatFallbackBytes = 64 << 10
+
 var (
-	lateMatScratchPool = sync.Pool{
-		New: func() any { return new(lateMatScratchPair) },
-	}
-	lateMatAggScratchPool = sync.Pool{
-		New: func() any { return new(durable.DurableLateMatScratch) },
-	}
-	lateMatGroupByScratchPool = sync.Pool{
-		New: func() any { return new(durable.DurableGroupByScratch) },
-	}
+	lateMatScratchPool        scratchlease.Pool[lateMatScratchPair]
+	lateMatAggScratchPool     scratchlease.Pool[durable.DurableLateMatScratch]
+	lateMatGroupByScratchPool scratchlease.Pool[durable.DurableGroupByScratch]
 )
 
 func acquireLateMatScratch() *lateMatScratchPair {
-	return lateMatScratchPool.Get().(*lateMatScratchPair)
+	if sp := lateMatScratchPool.Get(); sp != nil {
+		return sp
+	}
+	return new(lateMatScratchPair)
 }
 
 func releaseLateMatScratch(sp *lateMatScratchPair) {
@@ -72,7 +74,10 @@ func releaseLateMatScratch(sp *lateMatScratchPair) {
 }
 
 func acquireLateMatAggScratch() *durable.DurableLateMatScratch {
-	return lateMatAggScratchPool.Get().(*durable.DurableLateMatScratch)
+	if agg := lateMatAggScratchPool.Get(); agg != nil {
+		return agg
+	}
+	return new(durable.DurableLateMatScratch)
 }
 
 func releaseLateMatAggScratch(agg *durable.DurableLateMatScratch) {
@@ -80,11 +85,17 @@ func releaseLateMatAggScratch(agg *durable.DurableLateMatScratch) {
 		return
 	}
 	_ = agg.Close()
+	if cap(agg.Fallback) > maxLateMatFallbackBytes {
+		return
+	}
 	lateMatAggScratchPool.Put(agg)
 }
 
 func acquireLateMatGroupByScratch() *durable.DurableGroupByScratch {
-	return lateMatGroupByScratchPool.Get().(*durable.DurableGroupByScratch)
+	if gb := lateMatGroupByScratchPool.Get(); gb != nil {
+		return gb
+	}
+	return new(durable.DurableGroupByScratch)
 }
 
 func releaseLateMatGroupByScratch(gb *durable.DurableGroupByScratch) {
@@ -92,6 +103,9 @@ func releaseLateMatGroupByScratch(gb *durable.DurableGroupByScratch) {
 		return
 	}
 	_ = gb.Close()
+	if cap(gb.Fallback) > maxLateMatFallbackBytes {
+		return
+	}
 	lateMatGroupByScratchPool.Put(gb)
 }
 

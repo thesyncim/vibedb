@@ -257,8 +257,8 @@ func evalBatchUUIDGenerateV4(rows int, _ []BatchColumn, out *BatchOutput) error 
 	return nil
 }
 
-func init() {
-	Register(&Extension{
+func registerUUIDOSSP() {
+	mustRegisterBuiltin(&Extension{
 		Name:        "uuid-ossp",
 		Version:     "1.1",
 		Comment:     "generate universally unique identifiers (UUIDs)",

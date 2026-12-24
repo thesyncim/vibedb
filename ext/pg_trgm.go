@@ -12,18 +12,14 @@ const (
 	trgmStackBufSize    = 320 // max trigrams for <=256 byte string is 257
 )
 
-var asciiAlnumLower [256]byte
-
-func init() {
-	for c := byte('0'); c <= '9'; c++ {
-		asciiAlnumLower[c] = c
-	}
-	for c := byte('a'); c <= 'z'; c++ {
-		asciiAlnumLower[c] = c
-	}
-	for c := byte('A'); c <= 'Z'; c++ {
-		asciiAlnumLower[c] = c + ('a' - 'A')
-	}
+var asciiAlnumLower = [256]byte{
+	'0': '0', '1': '1', '2': '2', '3': '3', '4': '4', '5': '5', '6': '6', '7': '7', '8': '8', '9': '9',
+	'A': 'a', 'B': 'b', 'C': 'c', 'D': 'd', 'E': 'e', 'F': 'f', 'G': 'g', 'H': 'h', 'I': 'i', 'J': 'j',
+	'K': 'k', 'L': 'l', 'M': 'm', 'N': 'n', 'O': 'o', 'P': 'p', 'Q': 'q', 'R': 'r', 'S': 's', 'T': 't',
+	'U': 'u', 'V': 'v', 'W': 'w', 'X': 'x', 'Y': 'y', 'Z': 'z',
+	'a': 'a', 'b': 'b', 'c': 'c', 'd': 'd', 'e': 'e', 'f': 'f', 'g': 'g', 'h': 'h', 'i': 'i', 'j': 'j',
+	'k': 'k', 'l': 'l', 'm': 'm', 'n': 'n', 'o': 'o', 'p': 'p', 'q': 'q', 'r': 'r', 's': 's', 't': 't',
+	'u': 'u', 'v': 'v', 'w': 'w', 'x': 'x', 'y': 'y', 'z': 'z',
 }
 
 type runeTrigram [3]rune
@@ -517,8 +513,8 @@ func evalBatchSimilarity(rows int, inputs []BatchColumn, out *BatchOutput) error
 	return nil
 }
 
-func init() {
-	Register(&Extension{
+func registerPgTrgm() {
+	mustRegisterBuiltin(&Extension{
 		Name:        "pg_trgm",
 		Version:     "1.6",
 		Comment:     "text similarity measurement and index searching based on trigrams",
