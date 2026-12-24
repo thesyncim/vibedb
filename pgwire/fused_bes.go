@@ -293,6 +293,138 @@ func (s *session) tryFusedBindExecuteSyncRaw(body []byte) (bool, error) {
 	return s.execFusedDirect(stmt, dw, params, nParams, resultFormats)
 }
 
+func inlineRejectFlush(_ []byte) error {
+	return errInlineFlushNeeded
+}
+
+var errInlineFlushNeeded = errInlineFlush{}
+
+type errInlineFlush struct{}
+
+func (errInlineFlush) Error() string { return "pgwire: inline fused reply requires flush" }
+
+// tryFusedBindExecuteSyncInline executes one complete fused
+// Bind+Execute(0)+Sync read-only SELECT directly against raw bindBody into dst
+// without touching bufio.Reader or bufio.Writer.
+//
+// It strictly declines (returning dst unchanged and handled=false) for any
+// write DML, non-idle state, pending notifications, active error state,
+// malformed frame, missing statement, non-scalar/NULL param, or result set
+// requiring a streaming flush.
+func (s *session) tryFusedBindExecuteSyncInline(bindBody, dst []byte) ([]byte, bool) {
+	if s == nil || len(s.directPending) != 0 || s.failed ||
+		s.implicitExtended || s.extendedStandalone || s.extendedSessionChange ||
+		s.notifyPending.Load() {
+		return dst, false
+	}
+	if s.sql == nil || s.sql.State() != sqldriver.SessionIdle {
+		return dst, false
+	}
+	var view pgBindView
+	if !parseBindZeroCopy(bindBody, &view) || view.portalLen != 0 {
+		return dst, false
+	}
+	var stmt *prepared
+	var ok bool
+	if view.stmtLen == 0 {
+		stmt, ok = s.unnamedStmt, s.unnamedStmt != nil
+	} else {
+		stmt, ok = s.statements[string(view.stmtName(bindBody))]
+	}
+	if !ok || stmt == nil || stmt.runtime == nil || len(stmt.directColOIDs) == 0 ||
+		!stmt.runtime.ReturnsRows() || stmt.runtime.Kind() != sqlast.KindSelect {
+		return dst, false
+	}
+	dw, ok := stmt.runtime.(BackendDirectPGv3Int64Writer)
+	if !ok {
+		return dst, false
+	}
+	nParams := int(view.paramCount)
+	if nParams != stmt.wireParams || nParams > 2 {
+		return dst, false
+	}
+	if !view.resultFormatsValidFor(len(stmt.cols)) {
+		return dst, false
+	}
+	if stmt.paramOrder != nil {
+		if len(stmt.paramOrder) != nParams {
+			return dst, false
+		}
+		for i := range nParams {
+			if stmt.paramOrder[i] != i+1 {
+				return dst, false
+			}
+		}
+	}
+	var params [2]int64
+	for i := range nParams {
+		if i < len(stmt.paramKinds) && stmt.paramKinds[i] != sqldriver.ParamScalar {
+			return dst, false
+		}
+		if i < len(stmt.paramTypes) &&
+			stmt.paramTypes[i] != sqldriver.ParamTypeUnspecified &&
+			stmt.paramTypes[i] != sqldriver.ParamTypeOther {
+			return dst, false
+		}
+		var declaredOID int32
+		if i < len(stmt.paramOIDs) {
+			declaredOID = stmt.paramOIDs[i]
+		}
+		v, isNull, parsed := view.decodeInt64(bindBody, i, declaredOID)
+		if !parsed || isNull {
+			return dst, false
+		}
+		params[i] = v
+	}
+	resultFormats, ok := view.copyResultFormats(s.fusedFlusher.resultFmts[:], bindBody)
+	if !ok {
+		return dst, false
+	}
+
+	s.beginCancelable()
+	if s.takeCancel() {
+		s.endCancelable()
+		return dst, false
+	}
+	var execStart time.Time
+	hasStats := s.server != nil && s.server.stmtStats != nil
+	if hasStats {
+		execStart = time.Now()
+	}
+
+	baseLen := len(dst)
+	start := append(dst, fusedBindCompleteBytes[:]...)
+	written, rows, handled, werr := dw.WriteDirectPGv3Int64(
+		s.operationContext(),
+		start,
+		stmt.directColOIDs,
+		resultFormats,
+		params,
+		nParams,
+		inlineRejectFlush,
+	)
+	if !handled || werr != nil {
+		_ = s.takeCancel()
+		s.endCancelable()
+		return dst[:baseLen], false
+	}
+	// Match PostgreSQL Bind: replace any lingering unnamed portal.
+	if old := s.unnamedPortal; old != nil {
+		s.deletePortal("")
+		s.portalBytes -= old.retainedBytes
+		s.recyclePortal(old)
+	}
+	_ = s.takeCancel()
+	if hasStats {
+		s.server.recordStatementStatForPrepared(stmt, s.database, s.user, time.Since(execStart), rows)
+	}
+	s.endCancelable()
+	status := s.transactionStatus()
+	out := appendFusedCommandCompleteSelect(written, rows)
+	out = append(out, msgReadyForQuery, 0, 0, 0, 5, status)
+	return out, true
+}
+
 func appendFusedCommandCompleteDML(dst []byte, kind sqlast.Kind, affected int64) []byte {
 	switch kind {
 	case sqlast.KindUpdate:
