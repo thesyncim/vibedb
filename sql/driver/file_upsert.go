@@ -50,7 +50,7 @@ func (a *fileChanges) open(c *conn, name string, t *table, limits durable.Option
 	if t.collection == nil {
 		return nil
 	}
-	if err := t.collection.SnapshotInto(&c.insertSnapshot); err != nil {
+	if err := t.collection.SnapshotLiveInto(&c.insertSnapshot); err != nil {
 		return err
 	}
 	a.base.snapshot = &c.insertSnapshot

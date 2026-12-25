@@ -411,6 +411,12 @@ func (r *ResidentPrimaryRouter) ResolveBucketFloor(
 	return route, r.fence(int(route.rank)), true
 }
 
+// Floor returns the smallest key that route's leaf can hold, nil for the
+// first leaf.
+func (r *ResidentPrimaryRouter) Floor(route ResidentPrimaryRoute) []byte {
+	return r.fence(int(route.rank))
+}
+
 // Generation reports the state-root generation represented by the current
 // mutable leaf handles.
 func (r *ResidentPrimaryRouter) Generation() uint64 {

@@ -119,7 +119,7 @@ func (c *Table) rangeRawCurrentFrom(
 	}
 	defer releasePrimaryCurrentScanOverlayCapture(captured)
 	defer pin.release()
-	return c.rangeRawCurrentAt(view, captured, lower, scratch, fn)
+	return c.rangeRawCurrentAt(view, captured, nil, lower, scratch, fn)
 }
 
 // primaryCurrentScanOverlayCapture is an open-addressed copy of the overlay's
@@ -421,10 +421,12 @@ func releaseCompactPrimaryScanBundle(b *compactPrimaryScanBundle) {
 // rangeRawCurrentAt visits the captured cut in key order. A non-empty seek
 // starts at the first key at or above it; every overlay record from there on is
 // still merged, and the row-count certificate, which needs the whole table, is
-// skipped. A visitor that returns errCurrentScanStop gets it back unwrapped.
+// skipped. A visitor that returns errCurrentScanStop gets it back unwrapped. A
+// live snapshot reads its own leaves in place of the root's.
 func (c *Table) rangeRawCurrentAt(
 	view fileLogicalView,
 	captured *primaryCurrentScanOverlayCapture,
+	live *liveSnapshotCut,
 	seek []byte,
 	scratch []byte,
 	fn func(key, value []byte) error,
@@ -445,10 +447,16 @@ func (c *Table) rangeRawCurrentAt(
 	defer releaseCompactPrimaryScanBundle(bundle)
 	decoder := &bundle.decoder
 	fast := &bundle.fast
-	if err := storeio.InitPrimaryGraphCursorFrom(
-		&cursor, c.cache, state.root.PrimaryRoot,
-		catalogBounds, bounds, seek,
-	); err != nil {
+	var err error
+	if live != nil {
+		err = live.openCursor(&cursor, seek)
+	} else {
+		err = storeio.InitPrimaryGraphCursorFrom(
+			&cursor, c.cache, state.root.PrimaryRoot,
+			catalogBounds, bounds, seek,
+		)
+	}
+	if err != nil {
 		return scratch, fmt.Errorf("current scan cursor: %w", err)
 	}
 	bounded := len(seek) != 0
@@ -1357,6 +1365,13 @@ func (s *Snapshot) rangePrimaryMasks(
 		)
 		if group.route.Ref.Generation <= state.root.Generation {
 			lease, err = router.AcquireLeaf(s.collection.cache, group.route)
+			if err != nil {
+				return scratch, err
+			}
+			header = lease.Header()
+			payload = lease.Payload()
+		} else if ref, split := s.live.splitLeaf(group.bucket); split {
+			lease, err = s.collection.cache.Acquire(ref)
 			if err != nil {
 				return scratch, err
 			}

@@ -15,37 +15,24 @@ var ErrLiveSnapshot = errors.New("vibedb: a live snapshot has no folded leaves t
 // errCurrentScanStop ends a scan of a captured cut without an error.
 var errCurrentScanStop = errors.New("vibedb: current scan stopped")
 
-// liveSnapshotCut is what a live snapshot holds in place of a fold: a root and
-// the newest unfolded record of each leaf at the time of the cut. The
-// snapshot's lease keeps the root's pages from reuse and the records from
-// being recycled, and its generation filters records published later.
+// liveSnapshotCut is what a live snapshot holds in place of a fold: the leaves
+// and the newest unfolded record of each at the time of the cut. The
+// snapshot's lease keeps the leaves from reuse and the records from being
+// recycled, and its generation filters records published later.
 type liveSnapshotCut struct {
+	table    *Table
 	state    fileStoreState
 	view     fileLogicalView
 	captured *primaryCurrentScanOverlayCapture
-
-	liveScan
-	visit func(key, value []byte) error // row, bound once so a scan allocates nothing
+	router   *storeio.ResidentPrimaryRouter // orders the leaves
+	splits   []ramSplitLeaf                 // leaves that no root names yet
 }
 
-// liveScan is the running scan of a live snapshot.
-type liveScan struct {
-	lower, upper, prefix []byte
-	fn                   func(key, value []byte) error
-	accumulate           *[]byte
-	keysOnly             bool
-	err                  error // what fn returned
-}
-
-var liveSnapshotCutPool = sync.Pool{New: func() any {
-	cut := new(liveSnapshotCut)
-	cut.visit = cut.row
-	return cut
-}}
+var liveSnapshotCutPool = sync.Pool{New: func() any { return new(liveSnapshotCut) }}
 
 func (cut *liveSnapshotCut) release() {
 	releasePrimaryCurrentScanOverlayCapture(cut.captured)
-	*cut = liveSnapshotCut{visit: cut.visit}
+	*cut = liveSnapshotCut{}
 	liveSnapshotCutPool.Put(cut)
 }
 
@@ -80,10 +67,13 @@ func (c *Table) SnapshotLiveInto(dst *Snapshot) error {
 	return nil
 }
 
+// Live reports whether the snapshot was taken without a fold, so that reads of
+// whole leaves decline it.
+func (s *Snapshot) Live() bool { return s != nil && s.live != nil }
+
 // captureLiveSnapshot binds dst to the current cut. The shared writer lock
-// keeps a fold from landing between the root, the records and the index epoch.
-// It reports false when some rows are reachable neither from the root nor from
-// the overlay.
+// keeps a fold from landing between the leaves, the records and the index
+// epoch. It reports false when folded rows still wait for their parents.
 func (c *Table) captureLiveSnapshot(dst *Snapshot) (bool, error) {
 	c.writer.RLock()
 	defer c.writer.RUnlock()
@@ -91,7 +81,7 @@ func (c *Table) captureLiveSnapshot(dst *Snapshot) (bool, error) {
 		return false, ErrClosed
 	}
 	overlay := c.primaryUnifiedOverlay
-	if c.leavesOutsideRoot() || !overlay.directoryReady.Load() {
+	if c.primaryPendingParentsNonEmpty.Load() || !overlay.directoryReady.Load() {
 		return false, nil
 	}
 	c.snapshotGate.RLock()
@@ -125,6 +115,7 @@ func (c *Table) captureLiveSnapshot(dst *Snapshot) (bool, error) {
 	cut.state.root.DocumentCount = view.documentCount
 	cut.view = view
 	cut.view.state = &cut.state
+	cut.table, cut.router, cut.splits = c, c.primaryRouter.Load(), overlay.ramSplitLeaves
 
 	dst.once = sync.Once{}
 	dst.exclusiveTin = nil
@@ -132,7 +123,7 @@ func (c *Table) captureLiveSnapshot(dst *Snapshot) (bool, error) {
 	dst.collection = c
 	dst.state = &cut.state
 	dst.live = cut
-	dst.primaryRouter = c.primaryRouter.Load()
+	dst.primaryRouter = cut.router
 	dst.indexes = c.options.indexes
 	dst.indexNameIDs = c.options.indexNameIDs
 	dst.indexDefinitions = c.snapshotIndexDefinitions()
@@ -141,73 +132,135 @@ func (c *Table) captureLiveSnapshot(dst *Snapshot) (bool, error) {
 	return true, nil
 }
 
-// appendLive reads one key at the cut. The table's router serves it while the
-// cut is the newest; afterwards the cut's own root names the leaf and the
-// record chains, which its lease keeps, name the row's newest visible version.
+// splitLeaf returns the page of a leaf split in memory, as of the cut.
+func (cut *liveSnapshotCut) splitLeaf(bucket storeio.BucketID) (storeio.PageRef, bool) {
+	if cut != nil {
+		for at := len(cut.splits) - 1; at >= 0; at-- {
+			if leaf := &cut.splits[at]; leaf.bucket == bucket {
+				return leaf.ref, true
+			}
+		}
+	}
+	return storeio.PageRef{}, false
+}
+
+// acquireLeaf pins the page a route of the cut's router named at the cut. The
+// router's keys and buckets never change, but a fold since moved the leaf's
+// page, and then the old one is among the splits or under the root.
+func (cut *liveSnapshotCut) acquireLeaf(route storeio.ResidentPrimaryRoute) (storeio.PageLease, error) {
+	c, root := cut.table, &cut.state.root
+	if route.Ref.Generation <= root.Generation {
+		return cut.router.AcquireLeaf(c.cache, route)
+	}
+	if ref, ok := cut.splitLeaf(route.Bucket); ok {
+		return c.cache.Acquire(ref)
+	}
+	var cursor storeio.PrimaryGraphCursor
+	defer cursor.Close()
+	if err := storeio.InitPrimaryGraphCursorFrom(
+		&cursor, c.cache, root.PrimaryRoot,
+		storeio.GlobalTabletCatalogBounds{
+			StoreID:                root.StoreID,
+			SelectedRootGeneration: root.PrimaryRoot.Generation,
+			FileEnd:                cut.state.fileEnd,
+			NextLogicalID:          root.NextLogicalID,
+		},
+		c.primaryLeafBounds(&cut.state), cut.router.Floor(route),
+	); err != nil {
+		return storeio.PageLease{}, err
+	}
+	if bucket, _, ok := cursor.CurrentUnifiedLeaf(); !ok || bucket != route.Bucket {
+		return storeio.PageLease{}, storeio.ErrSegmentedTabletRouterCorrupt
+	}
+	return cursor.TakeLeaf(), nil
+}
+
+// PrimaryLeaf implements [storeio.PrimaryLeafSource].
+func (cut *liveSnapshotCut) PrimaryLeaf(rank int) (storeio.PageLease, storeio.BucketID, error) {
+	if rank >= cut.router.Len() {
+		return storeio.PageLease{}, 0, nil
+	}
+	route, ok := cut.router.RouteAtRank(rank)
+	if !ok {
+		return storeio.PageLease{}, 0, storeio.ErrSegmentedTabletRouterCorrupt
+	}
+	lease, err := cut.acquireLeaf(route)
+	return lease, route.Bucket, err
+}
+
+// openCursor starts dst at the first row at or above seek.
+func (cut *liveSnapshotCut) openCursor(dst *storeio.PrimaryGraphCursor, seek []byte) error {
+	rank := 0
+	if len(seek) != 0 {
+		route, ok := cut.router.Route(seek)
+		if !ok {
+			return storeio.ErrSegmentedTabletRouterCorrupt
+		}
+		rank = route.Rank()
+	}
+	return storeio.InitPrimaryGraphCursorOver(dst, cut, rank, cut.state.root.StoreID, seek)
+}
+
+// locate resolves key to its leaf and, when a record waits for it there, to
+// the record.
+func (cut *liveSnapshotCut) locate(key []byte) (
+	route storeio.ResidentPrimaryRoute, value []byte, disposition primaryUnifiedOverlayDisposition, err error,
+) {
+	route, ok := cut.router.Route(key)
+	if !ok {
+		return route, nil, disposition, storeio.ErrSegmentedTabletRouterCorrupt
+	}
+	value, disposition, _ = cut.table.primaryUnifiedOverlay.lookup(
+		route.Bucket, route.Hash, key, cut.state.root.Generation,
+	)
+	return route, value, disposition, nil
+}
+
+// appendLive reads one key at the cut.
 func (s *Snapshot) appendLive(dst, key []byte) ([]byte, bool, error) {
-	c, state := s.collection, s.state
+	c, cut := s.collection, s.live
 	if len(key) == 0 || len(key) > storeio.CommonPrimaryLeafMaxKeyBytes {
 		return dst, false, nil
 	}
-	if router := c.primaryRouter.Load(); router != nil && router.Generation() == state.root.Generation {
-		out, found, superseded, err := c.resolvePrimaryGraphRouted(
-			dst, state, state.root.Generation, key, router, nil,
-		)
-		if !superseded {
-			return out, found, err
-		}
+	route, value, disposition, err := cut.locate(key)
+	switch {
+	case err != nil || disposition == primaryUnifiedOverlayDeleted:
+		return dst, false, err
+	case disposition == primaryUnifiedOverlayValue:
+		return append(dst, value...), true, nil
 	}
-	lookup, ok, err := c.acquirePrimaryLeafPageWalk(state, key)
-	if err != nil || !ok {
+	lease, err := cut.acquireLeaf(route)
+	if err != nil {
 		return dst, false, err
 	}
-	defer lookup.lease.Release()
-	value, disposition, _ := c.primaryUnifiedOverlay.lookup(
-		lookup.bucket, lookup.hash, key, state.root.Generation,
-	)
-	switch disposition {
-	case primaryUnifiedOverlayValue:
-		return append(dst, value...), true, nil
-	case primaryUnifiedOverlayDeleted:
-		return dst, false, nil
-	}
+	defer lease.Release()
 	return c.appendPrimaryLeafValue(
-		dst, &lookup.lease, lookup.storeID, lookup.bucket,
-		lookup.hash, key, lookup.bounds, nil,
+		dst, &lease, s.state.root.StoreID, route.Bucket,
+		route.Hash, key, c.primaryLeafBounds(s.state), nil,
 	)
 }
 
 // containsLive is appendLive without the row.
 func (s *Snapshot) containsLive(key []byte) (bool, error) {
-	c, state := s.collection, s.state
+	cut := s.live
 	if len(key) == 0 || len(key) > storeio.CommonPrimaryLeafMaxKeyBytes {
 		return false, nil
 	}
-	if router := c.primaryRouter.Load(); router != nil && router.Generation() == state.root.Generation {
-		found, superseded, err := c.containsPrimaryGraphRouted(
-			state, state.root.Generation, key, router,
-		)
-		if !superseded {
-			return found, err
-		}
+	route, _, disposition, err := cut.locate(key)
+	switch {
+	case err != nil || disposition == primaryUnifiedOverlayDeleted:
+		return false, err
+	case disposition == primaryUnifiedOverlayValue:
+		return true, nil
 	}
-	lookup, ok, err := c.acquirePrimaryLeafPageWalk(state, key)
-	if err != nil || !ok {
+	lease, err := cut.acquireLeaf(route)
+	if err != nil {
 		return false, err
 	}
-	defer lookup.lease.Release()
-	_, disposition, _ := c.primaryUnifiedOverlay.lookup(
-		lookup.bucket, lookup.hash, key, state.root.Generation,
-	)
-	switch disposition {
-	case primaryUnifiedOverlayValue:
-		return true, nil
-	case primaryUnifiedOverlayDeleted:
-		return false, nil
-	}
+	defer lease.Release()
 	return primaryLeafContains(
-		&lookup.lease, lookup.storeID, lookup.bucket,
-		lookup.hash, key, lookup.bounds,
+		&lease, s.state.root.StoreID, route.Bucket,
+		route.Hash, key, s.collection.primaryLeafBounds(s.state),
 	)
 }
 
@@ -223,39 +276,34 @@ func (s *Snapshot) rangeLive(
 	if len(prefix) != 0 {
 		seek = prefix
 	}
-	outer := cut.liveScan // a visitor may scan the same snapshot again
-	cut.liveScan = liveScan{
-		lower: lower, upper: upper, prefix: prefix, fn: fn,
-		keysOnly: keysOnly, accumulate: s.scanAccumulate,
-	}
-	scratch, err := s.collection.rangeRawCurrentAt(cut.view, cut.captured, seek, scratch, cut.visit)
+	accumulate := s.scanAccumulate
+	var stop error // what fn returned
+	scratch, err := s.collection.rangeRawCurrentAt(
+		cut.view, cut.captured, cut, seek, scratch,
+		func(key, value []byte) error {
+			if len(lower) != 0 && bytes.Compare(key, lower) < 0 {
+				return nil
+			}
+			if len(upper) != 0 && bytes.Compare(key, upper) >= 0 ||
+				len(prefix) != 0 && !bytes.HasPrefix(key, prefix) {
+				return errCurrentScanStop
+			}
+			if keysOnly {
+				value = nil
+			} else if accumulate != nil {
+				start := len(*accumulate)
+				*accumulate = append(append(*accumulate, key...), value...)
+				end := start + len(key)
+				key, value = (*accumulate)[start:end:end], (*accumulate)[end:]
+			}
+			if stop = fn(key, value); stop != nil {
+				return errCurrentScanStop
+			}
+			return nil
+		},
+	)
 	if err == errCurrentScanStop {
-		err = cut.err
+		err = stop
 	}
-	cut.liveScan = outer
 	return scratch, err
-}
-
-// row passes one row of the running scan to its visitor.
-func (cut *liveSnapshotCut) row(key, value []byte) error {
-	if len(cut.lower) != 0 && bytes.Compare(key, cut.lower) < 0 {
-		return nil
-	}
-	if len(cut.upper) != 0 && bytes.Compare(key, cut.upper) >= 0 ||
-		len(cut.prefix) != 0 && !bytes.HasPrefix(key, cut.prefix) {
-		return errCurrentScanStop
-	}
-	if cut.keysOnly {
-		value = nil
-	} else if rows := cut.accumulate; rows != nil {
-		start := len(*rows)
-		*rows = append(append(*rows, key...), value...)
-		end := start + len(key)
-		key, value = (*rows)[start:end:end], (*rows)[end:]
-	}
-	if err := cut.fn(key, value); err != nil {
-		cut.err = err
-		return errCurrentScanStop
-	}
-	return nil
 }

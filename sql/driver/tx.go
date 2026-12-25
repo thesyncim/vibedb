@@ -545,15 +545,20 @@ func (t *tx) refreshStatementCut(
 	dependencies []physicalDependency,
 	viewDependencies []viewDependency,
 ) error {
-	return t.refreshStatementCutMode(ctx, root, dependencies, viewDependencies, false)
+	return t.refreshStatementCutMode(ctx, root, dependencies, viewDependencies, false, false)
 }
+
+// refreshStatementCutMode reads root without a snapshot when the statement is
+// pointOnly, and through a live snapshot, which leaves the rows of the last
+// writes in memory, when rowReads says that it reads root by row, range or
+// index but not by leaf.
 
 func (t *tx) refreshStatementCutMode(
 	ctx context.Context,
 	root string,
 	dependencies []physicalDependency,
 	viewDependencies []viewDependency,
-	pointOnly bool,
+	pointOnly, rowReads bool,
 ) error {
 	if t.isolation != IsolationReadCommitted {
 		return nil
@@ -712,7 +717,11 @@ func (t *tx) refreshStatementCutMode(
 			if state.refreshSnapshot == nil {
 				state.refreshSnapshot = state.takeIdleSnapshot()
 			}
-			if err := collection.SnapshotInto(state.refreshSnapshot); err != nil {
+			snapshot := collection.SnapshotInto
+			if rowReads && name == root {
+				snapshot = collection.SnapshotLiveInto
+			}
+			if err := snapshot(state.refreshSnapshot); err != nil {
 				return err
 			}
 			state.refreshLivePoint = false
@@ -1038,8 +1047,10 @@ func (t *tx) beginQueryStatement(ctx context.Context, statement *stmt) error {
 			views = statement.views.dependencies
 		}
 	}
-	if err := t.refreshStatementCut(
-		ctx, root, statementDependencies(statement), views,
+	rowReads := len(views) == 0 && statement != nil && statement.serialPointSafe &&
+		!statement.query.UsesFullText()
+	if err := t.refreshStatementCutMode(
+		ctx, root, statementDependencies(statement), views, false, rowReads,
 	); err != nil {
 		return err
 	}
@@ -1124,8 +1135,11 @@ func (t *tx) beginMutationStatementOver(
 		views = prepared.views.dependencies
 	}
 	pointOnly := t.canUseLivePointCut(root, statement, prepared, dependencies, views)
+	rowReads := len(views) == 0 && statement != nil && !statement.UsesFullText() &&
+		(prepared != nil && prepared.serialMutationSafe ||
+			prepared == nil && serializableDirectMutationShape(statement.Tree()))
 	if err := t.refreshStatementCutMode(
-		ctx, root, dependencies, views, pointOnly,
+		ctx, root, dependencies, views, pointOnly, rowReads,
 	); err != nil {
 		return err
 	}

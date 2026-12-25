@@ -35,6 +35,7 @@ type PrimaryGraphCursor struct {
 	lower      []byte
 	upper      []byte
 	prefix     []byte
+	source     PrimaryLeafSource // in place of cache and root
 
 	path  [primaryGraphCatalogDepth]primaryGraphCatalogPathEntry
 	depth int
@@ -140,6 +141,54 @@ func InitPrimaryGraphCursorFrom(
 	}
 	dst.lower = nil
 	return nil
+}
+
+// PrimaryLeafSource lists the leaves of a primary graph in key order, for a
+// reader whose leaves are not all reachable from one root.
+type PrimaryLeafSource interface {
+	// PrimaryLeaf pins the leaf at rank. It returns a zero lease past the end.
+	PrimaryLeaf(rank int) (PageLease, BucketID, error)
+}
+
+// InitPrimaryGraphCursorOver is InitPrimaryGraphCursorFrom over the leaves of
+// source from rank on, where the first one covers seek.
+func InitPrimaryGraphCursorOver(
+	dst *PrimaryGraphCursor,
+	source PrimaryLeafSource,
+	rank int,
+	storeID [16]byte,
+	seek []byte,
+) error {
+	*dst = PrimaryGraphCursor{
+		bounds: GlobalTabletCatalogBounds{StoreID: storeID},
+		source: source, rowRank: rank, lower: seek, shapeBlock: -1,
+	}
+	if err := dst.openSourceLeaf(true); err != nil {
+		dst.Close()
+		return err
+	}
+	dst.lower = nil
+	return nil
+}
+
+func (c *PrimaryGraphCursor) openSourceLeaf(lowerBound bool) error {
+	lease, bucket, err := c.source.PrimaryLeaf(c.rowRank)
+	if err != nil {
+		return err
+	}
+	if lease.Page() == nil {
+		c.done = true
+		return nil
+	}
+	return c.installLeaf(lease, bucket, lowerBound)
+}
+
+// TakeLeaf hands the cursor's pin on its current leaf to the caller, who
+// releases it.
+func (c *PrimaryGraphCursor) TakeLeaf() PageLease {
+	lease := c.leafLease
+	c.leafLease = PageLease{}
+	return lease
 }
 
 // InitPrimaryGraphPrefixCursor is the zero-allocation prefix initializer.
@@ -318,17 +367,23 @@ func (c *PrimaryGraphCursor) openLeaf(
 	if err != nil {
 		return err
 	}
+	return c.installLeaf(lease, route.Bucket, lowerBound)
+}
+
+func (c *PrimaryGraphCursor) installLeaf(
+	lease PageLease, bucket BucketID, lowerBound bool,
+) error {
 	c.leafLease = lease
 	// The lease pins the immutable frame. Reuse its key validation across
 	// range, projection and reduction cursors, retaining identity checks.
-	view, ok := lease.CompactPrimaryStripe(c.bounds.StoreID, route.Bucket)
+	view, ok := c.leafLease.CompactPrimaryStripe(c.bounds.StoreID, bucket)
 	if !ok {
 		return fmt.Errorf(
 			"%w: compact primary leaf", ErrCommonPrimaryLeafCorrupt,
 		)
 	}
 	c.leaf = view
-	c.leafBucket = route.Bucket
+	c.leafBucket = bucket
 	c.shapeBlock = -1
 	if lowerBound {
 		c.row = view.FirstRankFrom(c.lower)
@@ -976,6 +1031,10 @@ func (c *PrimaryGraphCursor) SkipLeaves(n int, dst []byte) ([]byte, bool, error)
 
 func (c *PrimaryGraphCursor) advanceLeaf() error {
 	c.leafLease.Release()
+	if c.source != nil {
+		c.rowRank++
+		return c.openSourceLeaf(false)
+	}
 	if c.root.Kind == PagePrimaryLeaf {
 		c.done = true
 		return nil

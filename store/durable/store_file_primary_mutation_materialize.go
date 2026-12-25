@@ -1223,6 +1223,7 @@ stageCheckpointExactAndState:
 		clear(c.primaryVolatileRetired)
 		c.primaryVolatileRetired =
 			c.primaryVolatileRetired[:0]
+		c.primaryVolatileEpochs = primaryVolatileEpochs{}
 		c.extractNeverDurableRetirements(absorbedStart)
 	}
 	if tailFold != nil {

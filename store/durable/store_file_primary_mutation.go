@@ -412,6 +412,20 @@ func filePrimaryPendingParentFromPath(
 	}
 }
 
+// primaryVolatileEpochs divides the retired memory-only references into two
+// groups. The first ends at refs and nothing in it was still routed after
+// generation before.
+// A reader whose physical root is newer than a group's generation was admitted
+// after that group left the router, so overlapping readers never keep a group
+// longer than the readers that were active when it closed.
+type primaryVolatileEpochs struct {
+	refs        int
+	routerBytes uint64
+	before      uint64
+}
+
+// clearPrimaryVolatileRetiredLocked releases the memory-only references that
+// no active reader can still route to.
 func (c *Table) clearPrimaryVolatileRetiredLocked() {
 	if len(c.primaryVolatileRetired) == 0 &&
 		c.primaryTailRetiredRouterBytes.Load() == 0 {
@@ -419,18 +433,45 @@ func (c *Table) clearPrimaryVolatileRetiredLocked() {
 	}
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
+	epochs := &c.primaryVolatileEpochs
+	current := c.primaryVolatileRetireGeneration()
 	if !c.anyActiveReaders() {
-		if len(c.primaryVolatileRetired) != 0 {
-			c.cache.MarkUnreachable(c.primaryVolatileRetired)
-		}
-		clear(c.primaryVolatileRetired)
-		c.primaryVolatileRetired =
-			c.primaryVolatileRetired[:0]
+		c.releasePrimaryVolatileRetired(len(c.primaryVolatileRetired))
 		c.primaryTailRetiredRouterBytes.Store(0)
-		c.refreshPrimaryTailSplitChargeLocked()
+		*epochs = primaryVolatileEpochs{}
+	} else if c.readerSummary(current).minimum > epochs.before {
+		c.releasePrimaryVolatileRetired(epochs.refs)
+		history := c.primaryTailRetiredRouterBytes.Load()
+		history -= min(history, epochs.routerBytes)
+		c.primaryTailRetiredRouterBytes.Store(history)
+		*epochs = primaryVolatileEpochs{
+			refs: len(c.primaryVolatileRetired), routerBytes: history,
+			before: current,
+		}
 	}
+	c.refreshPrimaryTailSplitChargeLocked()
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
+}
+
+// releasePrimaryVolatileRetired drops the first count retired references.
+func (c *Table) releasePrimaryVolatileRetired(count int) {
+	if count == 0 {
+		return
+	}
+	c.cache.MarkUnreachable(c.primaryVolatileRetired[:count])
+	kept := copy(c.primaryVolatileRetired, c.primaryVolatileRetired[count:])
+	clear(c.primaryVolatileRetired[kept:])
+	c.primaryVolatileRetired = c.primaryVolatileRetired[:kept]
+}
+
+// primaryVolatileRetireGeneration is the newest physical root a reader that is
+// already admitted can hold.
+func (c *Table) primaryVolatileRetireGeneration() uint64 {
+	if state := c.visibleState.Load(); state != nil {
+		return state.root.Generation
+	}
+	return 0
 }
 
 const primaryPendingOverflowRetireShrinkThreshold = 1024

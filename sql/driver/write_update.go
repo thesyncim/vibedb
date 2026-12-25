@@ -269,7 +269,11 @@ func (c *conn) matchingKeysLocked(
 		c.matchKeys = keys
 		return keys, nil
 	}
-	if err := t.collection.SnapshotInto(&c.insertSnapshot); err != nil {
+	snapshot := t.collection.SnapshotLiveInto
+	if statement.UsesFullText() {
+		snapshot = t.collection.SnapshotInto // the text index covers folded leaves
+	}
+	if err := snapshot(&c.insertSnapshot); err != nil {
 		return nil, err
 	}
 	defer c.insertSnapshot.Close()

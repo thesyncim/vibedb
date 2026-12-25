@@ -741,10 +741,11 @@ func (u *uniqueClaims) checkTable(ctx context.Context, table *table) error {
 	base := uniqueBase{table: table}
 	if table.collection != nil {
 		base.maxKeyBytes = table.collection.MaxKeyBytes()
-		if base.snapshot, err = table.collection.Snapshot(); err != nil {
+		if err := table.collection.SnapshotLiveInto(&u.snapshot); err != nil {
 			return err
 		}
-		defer base.snapshot.Close()
+		defer u.snapshot.Close()
+		base.snapshot = &u.snapshot
 	}
 	u.indexes, u.base, u.changes = indexes, base, u.own
 	_, err = u.check(ctx)
@@ -1017,12 +1018,12 @@ func validateTransactionUniqueCommit(
 	if len(postimages) == 0 {
 		return nil
 	}
-	snapshot, err := table.collection.Snapshot()
-	if err != nil {
+	var snapshot durable.Snapshot
+	if err := table.collection.SnapshotLiveInto(&snapshot); err != nil {
 		return err
 	}
 	defer snapshot.Close()
 	return validateUniquePostimages(
-		context.Background(), table.meta.Indexes, snapshot, postimages, affected,
+		context.Background(), table.meta.Indexes, &snapshot, postimages, affected,
 	)
 }

@@ -207,6 +207,15 @@ type primaryUnifiedOverlay struct {
 	// ramSplitStart is the durable file end below which no pending split leaf
 	// lives. Every leaf at or above it exists only in memory.
 	ramSplitStart uint64
+	// ramSplitLeaves names every leaf the pending splits wrote, the newest
+	// last. It only grows until a flush drops it, so a live snapshot keeps the
+	// slice as it was at its cut.
+	ramSplitLeaves []ramSplitLeaf
+}
+
+type ramSplitLeaf struct {
+	bucket storeio.BucketID
+	ref    storeio.PageRef
 }
 
 type primaryUnifiedOverlayPrepared struct {
