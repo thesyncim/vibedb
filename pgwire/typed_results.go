@@ -81,6 +81,9 @@ func nativeColumnTypeForColumn(col sqldriver.ColumnInfo) (columnType, bool) {
 			return typeInt2, true
 		}
 	}
+	if sqldriver.ColumnSQLType(col) == sqlast.SQLTypeNumeric {
+		return typeNumeric, true // NUMERIC(p,s)
+	}
 	return nativeColumnTypeForJSONType(col.Types)
 }
 
@@ -589,7 +592,11 @@ func inferredColumnParamOID(col sqldriver.ColumnInfo, allowJSON bool) int32 {
 	if col.Types&^sqlast.TypeNull == sqlast.TypeBool {
 		return oidBool
 	}
-	if col.SQLType == "" && col.Types&^sqlast.TypeNull == sqlast.TypeString {
+	static := sqldriver.ColumnSQLType(col)
+	if static == sqlast.SQLTypeNumeric {
+		return oidNumeric // NUMERIC(p,s)
+	}
+	if (col.SQLType == "" || static == sqlast.SQLTypeText) && col.Types&^sqlast.TypeNull == sqlast.TypeString {
 		// A parameter compared with or assigned to a column declared as a
 		// string takes the column's type, as it does in PostgreSQL. Left
 		// unspecified, text-format input that spells a number would bind as

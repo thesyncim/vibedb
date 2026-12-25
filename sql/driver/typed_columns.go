@@ -32,6 +32,10 @@ const (
 	typedUUID
 	typedBytea
 	typedVector
+	// VARCHAR(n), CHAR(n) and NUMERIC(p,s); see type_modifiers.go.
+	typedVarchar
+	typedBPChar
+	typedNumeric
 	// The integer widths: a number is assigned by PostgreSQL's numeric cast
 	// (ties away from zero) and text by the integer input function, and the
 	// value must fit the declared width (22003).
@@ -50,6 +54,9 @@ var typedColumnLabels = [...]string{
 	typedUUID:        "uuid",
 	typedBytea:       "bytea",
 	typedVector:      "vector",
+	typedVarchar:     "character varying",
+	typedBPChar:      "character",
+	typedNumeric:     "numeric",
 	typedInt2:        "smallint",
 	typedInt4:        "integer",
 	typedInt8:        "bigint",
@@ -59,7 +66,7 @@ var typedColumnLabels = [...]string{
 type typedColumn struct {
 	key  string
 	kind typedColumnKind
-	dim  int // VECTOR(n); zero when undeclared
+	dim  int // n of VECTOR(n), VARCHAR(n) or CHAR(n), or a numericModifier
 }
 
 // classifyTypedSQLType maps a stored SQLType to its input function. VECTOR
@@ -107,7 +114,7 @@ func classifyTypedSQLType(sqlType string) (typedColumnKind, int) {
 	if dim, ok := vectorSQLTypeDim(sqlType); ok {
 		return typedVector, dim
 	}
-	return typedNone, 0
+	return modifiedSQLType(sqlType)
 }
 
 // vectorSQLTypeDim reports whether sqlType is VECTOR or VECTOR(n).
@@ -543,8 +550,29 @@ func coerceTypedColumnsAtInto(dst, document []byte, meta *tableMeta, maxDocument
 			}
 			continue
 		}
-		if col.kind == typedVector {
-			out, changed, err := canonicalVector(col, val.Src, vecScratch[:0], outScratch[:0])
+		if col.kind == typedVarchar || col.kind == typedBPChar {
+			out, changed, err := assignText(col, &val, textScratch[:0])
+			if err != nil {
+				releasePooledJSONIndex(poolBuf)
+				releaseCoerceTypedScratch(scratch)
+				return nil, err
+			}
+			if changed {
+				scratch = appendCoercePatch(scratch, col.key, out, true)
+			}
+			continue
+		}
+		if col.kind == typedVector || col.kind == typedNumeric {
+			var (
+				out     []byte
+				changed bool
+				err     error
+			)
+			if col.kind == typedNumeric {
+				out, changed, err = assignNumeric(col, &val, textScratch[:0], outScratch[:0])
+			} else {
+				out, changed, err = canonicalVector(col, val.Src, vecScratch[:0], outScratch[:0])
+			}
 			if err != nil {
 				releasePooledJSONIndex(poolBuf)
 				releaseCoerceTypedScratch(scratch)

@@ -342,6 +342,7 @@ type pgCatalogColSnap struct {
 	name             string
 	pointer          string
 	pgType           pgTypeRow
+	typmod           int64 // as pg_attribute.atttypmod; 0 reads as -1
 	notNull          bool
 	defaultSQL       string
 	identity         string
@@ -438,6 +439,7 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 					name:             columnNameFromPointer(f.Path),
 					pointer:          f.Path,
 					pgType:           pgTypeForSchemaField(f),
+					typmod:           typeModifier(f.SQLType),
 					notNull:          f.Required || isPK,
 					defaultSQL:       f.DefaultSQL,
 					identity:         f.Identity,
@@ -1141,7 +1143,8 @@ func populatePGAttribute(col *store.Table, snap *pgCatalogSnapshot) error {
 				RawUnchecked(`,"atttypid":`).Int(c.pgType.oid).
 				RawUnchecked(`,"attlen":`).Int(c.pgType.typlen).
 				RawUnchecked(`,"attnum":`).Int(c.attnum).
-				RawUnchecked(`,"attndims":0,"atttypmod":-1,"attbyval":`).Bool(c.pgType.typbyval).
+				RawUnchecked(`,"attndims":0,"atttypmod":`).Int(c.atttypmod()).
+				RawUnchecked(`,"attbyval":`).Bool(c.pgType.typbyval).
 				RawUnchecked(`,"attnotnull":`).Bool(c.notNull).
 				RawUnchecked(`,"atthasdef":`).Bool(hasDef).
 				RawUnchecked(`,"atthasmissing":false,"attidentity":`).String(attIdent).
@@ -1764,7 +1767,18 @@ func populateInfoSchemaColumns(col *store.Table, snap *pgCatalogSnapshot) error 
 			var numPrec, numRadix, numScale int64
 			hasNumPrec := false
 			hasNumScale := false
+			charLen := int64(0)
 			switch c.pgType.oid {
+			case 1042, 1043:
+				charLen = max(c.atttypmod()-4, 0)
+			case 1700:
+				if m := c.atttypmod() - 4; m >= 0 {
+					// information_schema shows the raw 11-bit scale, so
+					// PostgreSQL too reports a scale of -2 as 2046.
+					numPrec, numScale = m>>16, m&0x7ff
+					hasNumPrec, hasNumScale = true, true
+				}
+				numRadix = 10
 			case 21:
 				numPrec, numRadix, numScale, hasNumPrec, hasNumScale = 16, 2, 0, true, true
 			case 23:
@@ -1785,14 +1799,21 @@ func populateInfoSchemaColumns(col *store.Table, snap *pgCatalogSnapshot) error 
 			w = appendOptionalStringJSON(w, colDefault, colDefault != "")
 			w = w.RawUnchecked(`,"is_nullable":`).String(nullable).
 				RawUnchecked(`,"data_type":`).String(infoSchemaDataType(c.pgType)).
-				RawUnchecked(`,"character_maximum_length":null,"character_octet_length":null,"numeric_precision":`)
+				RawUnchecked(`,"character_maximum_length":`)
+			if charLen != 0 {
+				// The octet length counts four bytes a character, as UTF8 does.
+				w = w.Int(charLen).RawUnchecked(`,"character_octet_length":`).Int(charLen * 4)
+			} else {
+				w = w.RawUnchecked(`null,"character_octet_length":null`)
+			}
+			w = w.RawUnchecked(`,"numeric_precision":`)
 			if hasNumPrec {
 				w = w.Int(numPrec)
 			} else {
 				w = w.RawUnchecked("null")
 			}
 			w = w.RawUnchecked(`,"numeric_precision_radix":`)
-			if hasNumPrec {
+			if numRadix != 0 {
 				w = w.Int(numRadix)
 			} else {
 				w = w.RawUnchecked("null")

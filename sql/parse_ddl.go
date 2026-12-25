@@ -1495,6 +1495,20 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 	isTimestamp := string(name) == "TIMESTAMP"
 	isVector := string(name) == "VECTOR"
 	isSparseVec := string(name) == "SPARSEVEC"
+	// modified is the type whose length or precision the column keeps:
+	// VARCHAR(n), BPCHAR(n) or NUMERIC(p,s), as they are recorded.
+	var modified string
+	switch string(name) {
+	case "VARCHAR":
+		modified = "VARCHAR"
+	case "CHAR", "CHARACTER", "NCHAR":
+		modified = "BPCHAR"
+		sqlType = "BPCHAR(1)" // the length PostgreSQL gives a bare CHAR
+	case "BPCHAR":
+		modified = "BPCHAR"
+	case "NUMERIC", "DECIMAL":
+		modified = "NUMERIC"
+	}
 	var vectorDim int
 	p.advance()
 	// Handle standard PostgreSQL multi-word type spellings:
@@ -1507,6 +1521,7 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 	} else if isCharacter {
 		if tokenTextEqual(p.tok, "VARYING") {
 			p.advance()
+			modified, sqlType = "VARCHAR", ""
 		}
 	}
 	// Accept standard PostgreSQL type modifiers: VARCHAR(255), NUMERIC(10, 2), TIMESTAMP(6), VECTOR(1024).
@@ -1535,6 +1550,11 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 				return 0, SerialNone, false, "", 0, p.errHere("SPARSEVEC accepts a single positive integer dimension")
 			}
 			vectorDim = dim
+		} else if modified != "" {
+			var err error
+			if sqlType, err = p.typeModifier(modified, modTok); err != nil {
+				return 0, SerialNone, false, "", 0, err
+			}
 		} else if p.tok.kind == tokComma {
 			p.advance()
 			if p.tok.kind != tokNumber {
@@ -1586,6 +1606,62 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 	}
 	return kind, serial, exactNumeric, sqlType, vectorDim, nil
 }
+
+// typeModifier reads the rest of the modifier of a VARCHAR, BPCHAR or NUMERIC
+// column, whose first number is already read, and returns the recorded type.
+func (p *Parser) typeModifier(name string, first token) (string, error) {
+	n, ok := parsePositiveBoundedDim(first.text, maxCharLength)
+	if name != "NUMERIC" {
+		display := "varchar"
+		if name == "BPCHAR" {
+			display = "char"
+		}
+		if !ok {
+			return "", p.invalidTypeModifier(first.pos, display, first.text, maxCharLength)
+		}
+		if p.tok.kind == tokComma {
+			return "", newInvalidParameterError(p.lx.src, p.tok.pos, "invalid type modifier")
+		}
+		return name + "(" + strconv.Itoa(n) + ")", nil
+	}
+	if !ok || n > maxNumericPrecision {
+		return "", newInvalidParameterError(p.lx.src, first.pos,
+			"NUMERIC precision "+first.text+" must be between 1 and 1000")
+	}
+	scale := 0
+	if p.tok.kind == tokComma {
+		p.advance()
+		sign := ""
+		if p.tok.kind == tokMinus {
+			sign = "-"
+			p.advance()
+		}
+		if p.tok.kind != tokNumber {
+			return "", p.errHere("expected scale integer in type modifier")
+		}
+		text := sign + p.tok.text
+		var err error
+		if scale, err = strconv.Atoi(text); err != nil || scale < -1000 || scale > 1000 {
+			return "", newInvalidParameterError(p.lx.src, p.tok.pos,
+				"NUMERIC scale "+text+" must be between -1000 and 1000")
+		}
+		p.advance()
+	}
+	return "NUMERIC(" + strconv.Itoa(n) + "," + strconv.Itoa(scale) + ")", nil
+}
+
+func (p *Parser) invalidTypeModifier(pos int, name, text string, limit int) error {
+	if parsed, err := strconv.Atoi(text); err == nil && parsed > 0 {
+		return newInvalidParameterError(p.lx.src, pos,
+			"length for type "+name+" cannot exceed "+strconv.Itoa(limit))
+	}
+	return newInvalidParameterError(p.lx.src, pos, "length for type "+name+" must be at least 1")
+}
+
+const (
+	maxCharLength       = 10485760 // PostgreSQL's MaxAttrSize
+	maxNumericPrecision = 1000
+)
 
 const maxVectorDim = 65536
 const maxSparseVecDim = 1000000

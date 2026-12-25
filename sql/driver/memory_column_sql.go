@@ -43,8 +43,8 @@ func newMemoryColumns(t *tempTable, insert *sqlast.InsertStmt, order []uint32) *
 		if field == nil || field.Identity != "" || field.GeneratedExpr != "" || field.DefaultSQL != "" || field.ExactNumeric {
 			return nil
 		}
-		width, _ := classifyTypedSQLType(field.SQLType)
-		if field.SQLType != "" && width < typedInt2 {
+		width, limit := classifyTypedSQLType(field.SQLType)
+		if field.SQLType != "" && width < typedInt2 && width != typedVarchar {
 			return nil
 		}
 		// Use the schema's name. The INSERT parser arena may be recycled.
@@ -59,6 +59,8 @@ func newMemoryColumns(t *tempTable, insert *sqlast.InsertStmt, order []uint32) *
 		if width >= typedInt2 {
 			bits := width.integerBits()
 			f.lo, f.hi = int64(-1)<<(bits-1), int64(1)<<(bits-1)-1
+		} else if width == typedVarchar {
+			f.hi = int64(limit)
 		}
 		maxDoc += len(f.prefix)
 		switch store.SchemaType(field.Types) &^ store.SchemaNull {
@@ -144,7 +146,7 @@ func columnText(op *sqlast.Operand, args []any) (string, bool) {
 func (f *memoryField) encode(op *sqlast.Operand, args []any) (uint64, bool) {
 	if f.text != nil {
 		s, ok := columnText(op, args)
-		if !ok || !utf8.ValidString(s) {
+		if !ok || int64(len(s)) > f.hi || !utf8.ValidString(s) {
 			return 0, false
 		}
 		return f.text.code(s)
@@ -224,7 +226,7 @@ func (s *stmt) insertColumns(ctx context.Context, t *tempTable, args []any) (boo
 		at := m.count + i
 		if d.keys != nil {
 			text, ok := columnText(key, args)
-			if !ok || !d.keys.insert(text) {
+			if !ok || int64(len(text)) > d.fields[d.primary].hi || !d.keys.insert(text) {
 				return false, nil
 			}
 		} else {

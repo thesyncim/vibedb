@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"math"
 	"strconv"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -19,6 +20,8 @@ type flatInsertField struct {
 	hasSchema   bool
 	schemaTypes store.SchemaType
 	typedKind   typedColumnKind
+	textLimit   int         // the n of a VARCHAR(n) column
+	numeric     typedColumn // a NUMERIC(p,s) column; typedKind is typedNumeric
 	keyClean    bool
 }
 
@@ -183,7 +186,7 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 	// Reject typed columns other than integers and timestamps (dates, times, intervals, UUIDs, bytea, vectors).
 	for i := range cc.typed {
 		k := cc.typed[i].kind
-		if k < typedInt2 && k != typedTimestamp && k != typedTimestampTZ {
+		if k < typedInt2 && k != typedTimestamp && k != typedTimestampTZ && k != typedVarchar && k != typedNumeric {
 			return
 		}
 	}
@@ -232,9 +235,20 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 			}
 		}
 		var tk typedColumnKind
+		textLimit := math.MaxInt
+		var numeric typedColumn
 		for j := range cc.typed {
 			if cc.typed[j].key == key {
 				tk = cc.typed[j].kind
+				if tk == typedVarchar {
+					// Text of at most n bytes needs no other check.
+					tk, textLimit = typedNone, cc.typed[j].dim
+				} else if tk == typedNumeric && cc.typed[j].dim != 0 {
+					numeric = cc.typed[j]
+				} else if tk == typedNumeric {
+					// Unconstrained: a number is stored as written.
+					tk = typedNone
+				}
 				break
 			}
 		}
@@ -242,6 +256,8 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 			key:       key,
 			ordinal:   i,
 			typedKind: tk,
+			textLimit: textLimit,
+			numeric:   numeric,
 			keyClean:  isCleanJSONString(key),
 		})
 	}
@@ -390,7 +406,7 @@ func appendFlatTypedValue(dst []byte, op *sqlast.Operand, args []any, f *flatIns
 			}
 			return appendFlatCanonicalTimestamp(dst, byteview.Bytes(op.Text), f.typedKind == typedTimestampTZ)
 		}
-		if op.Text == "null" || f.typedKind != typedNone {
+		if op.Text == "null" || f.typedKind != typedNone || len(op.Text) > f.textLimit {
 			return dst, false
 		}
 		if f.hasSchema && f.schemaTypes&store.SchemaString == 0 {
@@ -404,6 +420,9 @@ func appendFlatTypedValue(dst []byte, op *sqlast.Operand, args []any, f *flatIns
 		return append(dst, '"'), true
 	case sqlast.OperandNumber:
 		raw := byteview.Bytes(op.Text)
+		if f.typedKind == typedNumeric {
+			return appendFlatNumeric(dst, raw, f)
+		}
 		v, ok := parseCanonicalPlainInt(raw)
 		if !ok {
 			return dst, false
@@ -481,6 +500,10 @@ func appendFlatInt(dst []byte, v int64, f *flatInsertField) ([]byte, bool) {
 	if f.typedKind == typedTimestamp || f.typedKind == typedTimestampTZ {
 		return dst, false
 	}
+	if f.typedKind == typedNumeric {
+		var digits [20]byte
+		return appendFlatNumeric(dst, strconv.AppendInt(digits[:0], v, 10), f)
+	}
 	if !typedIntFits(f.typedKind, v) {
 		return dst, false
 	}
@@ -490,7 +513,29 @@ func appendFlatInt(dst []byte, v int64, f *flatInsertField) ([]byte, bool) {
 	return strconv.AppendInt(dst, v, 10), true
 }
 
+// appendFlatNumeric rounds raw to the scale of a NUMERIC(p,s) column. A number
+// that does not fit takes the full path, which reports the overflow.
+func appendFlatNumeric(dst, raw []byte, f *flatInsertField) ([]byte, bool) {
+	if f.hasSchema && f.schemaTypes&store.SchemaNumber == 0 {
+		return dst, false
+	}
+	precision, scale := f.numeric.numericPrecisionScale()
+	out, digits, ok := appendRoundedDecimal(dst, raw, scale, precision)
+	if !ok || digits > precision-scale {
+		return dst, false
+	}
+	return out, true
+}
+
 func appendFlatFloat(dst []byte, v float64, f *flatInsertField) ([]byte, bool) {
+	if f.typedKind == typedNumeric {
+		var digits [32]byte
+		raw, ok := vibejsonsimd.AppendFloat64(digits[:0], v)
+		if !ok {
+			return dst, false
+		}
+		return appendFlatNumeric(dst, raw, f)
+	}
 	if f.typedKind != typedNone {
 		return dst, false
 	}
@@ -511,7 +556,7 @@ func appendFlatString(dst []byte, v string, f *flatInsertField) ([]byte, bool) {
 		}
 		return appendFlatCanonicalTimestamp(dst, byteview.Bytes(v), f.typedKind == typedTimestampTZ)
 	}
-	if f.typedKind != typedNone {
+	if f.typedKind != typedNone || len(v) > f.textLimit {
 		return dst, false
 	}
 	if f.hasSchema && f.schemaTypes&store.SchemaString == 0 {

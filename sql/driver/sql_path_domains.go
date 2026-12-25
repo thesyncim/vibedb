@@ -357,6 +357,10 @@ func declaredSpecialSQLType(sqlType string) sqlast.SQLType {
 		return sqlast.SQLTypeUUID
 	case typedBytea:
 		return sqlast.SQLTypeBytea
+	case typedVarchar, typedBPChar:
+		return sqlast.SQLTypeText
+	case typedNumeric:
+		return sqlast.SQLTypeNumeric
 	}
 	switch {
 	case strings.EqualFold(sqlType, "JSONB"):

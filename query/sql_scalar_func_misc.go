@@ -782,7 +782,7 @@ func appendFormatPGType(dst []byte, oid, typmod int64) []byte {
 		return append(dst, ')')
 	case 1700:
 		precision := ((typmod - 4) >> 16) & 0xffff
-		scale := (typmod - 4) & 0xffff
+		scale := ((typmod-4)&0x7ff ^ 1024) - 1024 // an 11-bit signed field
 		dst = append(dst, "numeric("...)
 		dst = strconv.AppendInt(dst, precision, 10)
 		dst = append(dst, ',')

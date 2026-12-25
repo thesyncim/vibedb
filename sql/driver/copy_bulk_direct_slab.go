@@ -248,7 +248,15 @@ func (s *txCopyBulkSlab) appendBatch(cols []CopyColumnBatch, rows int) error {
 					continue
 				}
 				raw := cb.BytesAt(r)
-				if cm.typed.kind == typedNone {
+				if cm.typed.kind == typedVarchar || cm.typed.kind == typedBPChar {
+					var err error
+					if raw, err = cutText(&cm.typed, raw); err != nil {
+						s.spareChunks = append(s.spareChunks, chunk)
+						rollback()
+						return err
+					}
+				}
+				if cm.typed.kind == typedNone || cm.typed.kind == typedVarchar || cm.typed.kind == typedBPChar {
 					data = appendJSONStringBytes(data, raw)
 				} else {
 					fastTS := false

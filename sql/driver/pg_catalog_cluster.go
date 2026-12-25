@@ -169,6 +169,7 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 					name:             columnNameFromPointer(f.Path),
 					pointer:          f.Path,
 					pgType:           pgTypeForSchemaField(f),
+					typmod:           typeModifier(f.SQLType),
 					notNull:          f.Required || isPK,
 					defaultSQL:       defaultSQL,
 					identity:         f.Identity,
@@ -331,6 +332,14 @@ func pgTypeForSchemaField(f schemaFieldMeta) pgTypeRow {
 		return pgBuiltinTypes[8] // json (114)
 	case "JSONB":
 		return pgBuiltinTypes[18] // jsonb (3802)
+	}
+	switch kind, _ := modifiedSQLType(f.SQLType); kind {
+	case typedVarchar:
+		return pgBuiltinTypes[12] // varchar (1043)
+	case typedBPChar:
+		return pgBuiltinTypes[11] // bpchar (1042)
+	case typedNumeric:
+		return pgBuiltinTypes[16] // numeric (1700)
 	}
 	if f.ExactNumeric {
 		return pgBuiltinTypes[16] // numeric (1700)

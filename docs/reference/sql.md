@@ -121,6 +121,20 @@ unsigned `oid`. `BLOB`, `ENUM`, `NVARCHAR`, `RECORD`, `STRUCT`, `GEOMETRY`
 and `GEOGRAPHY` also report `42704`, with the reason in the hint. `POINT`
 reports `0A000`.
 
+#### Lengths and precisions
+
+`VARCHAR(n)`, `CHAR(n)` and `NUMERIC(p,s)` columns follow PostgreSQL's
+assignment rules on every write path, and the catalogs report the modifier.
+
+- Text with more than `n` characters fails with `22001`. Trailing spaces past
+  `n` are cut instead. Bare `CHAR` is `CHAR(1)`.
+- `CHAR(n)` stores no trailing spaces. Comparisons and `length()` give
+  PostgreSQL's results; a result shows the value without PostgreSQL's padding.
+- `NUMERIC(p,s)` rounds to `s` decimals, ties away from zero, and shows all of
+  them: `1.005` in a `NUMERIC(5,2)` is `1.01`, and `7` is `7.00`. A value that
+  does not fit fails with `22003`. The scale can be negative.
+- `NUMERIC` also takes numbers written as text. `NaN` and infinity are refused.
+
 #### Integer widths
 
 `SMALLINT`, `INTEGER` and `BIGINT` columns are PostgreSQL's int2, int4 and

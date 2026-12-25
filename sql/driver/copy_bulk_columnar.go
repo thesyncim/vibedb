@@ -202,8 +202,12 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 			return nil, false, nil
 		}
 		tk, dim := classifyTypedSQLType(f.SQLType)
+		if tk == typedNumeric && dim == 0 {
+			tk = typedNone // a number is stored as written
+		}
 		switch tk {
-		case typedNone, typedInt2, typedInt4, typedInt8, typedBytea, typedUUID, typedDate, typedTime, typedTimeTZ, typedTimestamp, typedTimestampTZ:
+		case typedNone, typedInt2, typedInt4, typedInt8, typedBytea, typedUUID, typedDate, typedTime, typedTimeTZ, typedTimestamp, typedTimestampTZ,
+			typedVarchar, typedBPChar:
 		default:
 			db.mu.Unlock()
 			return nil, false, nil
