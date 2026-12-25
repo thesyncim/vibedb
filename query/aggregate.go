@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	defaultAggregateBytes = int64(16 << 20)
+	defaultAggregateBytes = NoByteLimit
 	averageDigits         = 34
 	aggregateAccBaseBytes = int64(512)
 	maxFixedAggregateJSON = int64(4096)

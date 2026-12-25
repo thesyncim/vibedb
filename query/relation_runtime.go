@@ -7,11 +7,18 @@ import (
 	"unsafe"
 )
 
+// The defaults of limits that a statement has only on request. Arithmetic on
+// them stays far from overflow.
+const (
+	NoByteLimit int64 = 1 << 56
+	noRowLimit        = math.MaxInt / 4
+)
+
 // DefaultIntermediateBytes is the statement-wide logical storage allowance
 // for relation-valued subplans. It is deliberately independent of ResultBytes:
 // the latter bounds rows returned to the caller, while this bound covers rows
 // that exist only while one relational operator feeds another.
-const DefaultIntermediateBytes int64 = 64 << 20
+const DefaultIntermediateBytes = NoByteLimit
 
 // maxRetainedOperatorSlabBytes bounds idle backing slices retained across
 // executions on prepared statement operators (extAgg, distinctOn, relationJoin)

@@ -194,7 +194,7 @@ UTF-8 strings and byte slices, `query.Number` and numeric
 | Primary key and document | 256 bytes and 4 MiB respectively |
 | File-backed writes | No row or table count limit per statement or [transaction](../transactions.md#large-transactions). On Unix, a table's pending rows spill to a file past about 64 MiB. Elsewhere they stay in memory, up to 1 GiB per table. That page lists the commits that keep a smaller bound. |
 | Clause items | 1,024 |
-| Default result and intermediate storage | 100,000 rows, 64 MiB result, 64 MiB intermediates |
+| Default result and intermediate storage | Unlimited unless configured |
 
 Apply the [transport limits](../reference/limits.md) as well when using
 a network client.

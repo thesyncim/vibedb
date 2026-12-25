@@ -11,10 +11,10 @@ import (
 const (
 	// DefaultResultRows is the maximum number of rows one execution
 	// materializes when ExecOptions.ResultRows is zero.
-	DefaultResultRows = 100_000
+	DefaultResultRows = noRowLimit
 	// DefaultResultBytes is the maximum logical result storage one execution
 	// materializes when ExecOptions.ResultBytes is zero.
-	DefaultResultBytes int64 = 64 << 20
+	DefaultResultBytes = NoByteLimit
 )
 
 // unorderedTrimThreshold returns 2*limit+1 without overflowing int. A LIMIT

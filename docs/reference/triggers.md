@@ -25,7 +25,7 @@ endpoint over a file catalog, which prints a text value with JSON quotes.
   columns. Audit writes target a different table. Trigger functions
   support a subset of PL/pgSQL and exclude dynamic SQL.
 - [Transition tables](#transition-tables) belong to one event. Buffered
-  joins and grouped summaries each have a 64 MiB intermediate limit.
+  joins and grouped summaries stay in memory until the statement ends.
 
 ## Choose when to fire
 

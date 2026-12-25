@@ -10,7 +10,7 @@ import (
 	"github.com/thesyncim/vibejson"
 )
 
-const defaultJoinPairBytes int64 = 64 << 20
+const defaultJoinPairBytes = NoByteLimit
 
 // ErrJoinPairBudget is the sentinel wrapped by [JoinPairBudgetError].
 var ErrJoinPairBudget = errors.New("query: join pair workspace exceeds execution budget")

@@ -10,10 +10,10 @@ import (
 
 const (
 	// DefaultApplyRows bounds the complete APPLY output when MaxRows is zero.
-	DefaultApplyRows = 100_000
+	DefaultApplyRows = noRowLimit
 	// DefaultApplyBytes bounds owned output and per-left-row workspace when
 	// MaxBytes is zero.
-	DefaultApplyBytes int64 = 64 << 20
+	DefaultApplyBytes = NoByteLimit
 	// DefaultApplyCacheEntries bounds exact parameter tuples when
 	// MaxCacheEntries is zero.
 	DefaultApplyCacheEntries = 4_096

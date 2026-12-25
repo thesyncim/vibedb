@@ -11,10 +11,10 @@ import (
 const (
 	// DefaultSetTreeRows bounds rows materialized across every leaf and binary
 	// node in one execution.
-	DefaultSetTreeRows int64 = 1_000_000
+	DefaultSetTreeRows int64 = noRowLimit
 	// DefaultSetTreeBytes bounds the peak statement-wide relation, binary
 	// workspace, and tree-control footprint.
-	DefaultSetTreeBytes int64 = 64 << 20
+	DefaultSetTreeBytes = NoByteLimit
 	// DefaultSetTreeDepth bounds the validated expression-tree depth.
 	DefaultSetTreeDepth = 256
 	// DefaultSetTreeNodes bounds leaves plus binary set nodes.

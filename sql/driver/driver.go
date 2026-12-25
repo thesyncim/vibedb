@@ -1165,6 +1165,7 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 		}
 		if err == nil {
 			s.dependencies = dmlExecutablePhysicalDependencies(tree)
+			err = c.optimizeMutationJoins(ctx, s.mutation)
 		}
 		if err == nil && tree.Kind == sqlast.KindInsert &&
 			tree.Insert.Source != nil {

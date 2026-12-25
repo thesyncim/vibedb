@@ -453,7 +453,7 @@ without NUL. Both text and binary `numeric` preserve exact decimal values.
 | Socket write | 30 seconds |
 | Message transfer after the first byte | 5 minutes, set by `MessageReadTimeout`. This also bounds each wait for `CopyData`. Expiry closes the session with `08P01`. |
 | Materialized result | Unlimited by default. `MaxResultRows` and `MaxResultBytes` bound it for the server, and `vibedb.max_result_rows` and `vibedb.max_result_bytes` for a session; the tighter bound applies. |
-| Intermediate storage | 64 MiB |
+| Intermediate storage | Unlimited by default. `MaxIntermediateBytes` bounds it for the server and `work_mem` for a session. |
 | Startup packet | 10,000 bytes |
 | Message body, `DataRow` or `RowDescription` | 16 MiB each |
 | Statements per simple batch, prepared statements per session, portals per session or result columns | 1,024 each |

@@ -89,8 +89,7 @@ also budget for the exact-index lookup and its output masks. A transaction
 checks pending edges on each expansion.
 
 Use `SetIntermediateLimit(bytes)` on a `vibedb.Session` or
-`gateway.SQLSession` before a walk. Zero restores the 64 MiB default and
-`-1` disables this limit. A positive `SetMemoryLimit` on an embedded session
+`gateway.SQLSession` before a walk. Zero and `-1` leave it unlimited. A positive `SetMemoryLimit` on an embedded session
 can lower the traversal budget further. Exceeding the graph workspace
 returns `driver.ErrGraphLimit`. An interrupted search never reports a
 missing route. Use a context deadline to bound elapsed time.

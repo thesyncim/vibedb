@@ -117,7 +117,8 @@ const (
 	hashJoinCellBytes   = 96 // charged per cell of a joined row
 	hashJoinChainRecord = 24 // spill.Ref (4+4+8) and the block before it
 	hashJoinNoBlock     = math.MaxUint64
-	hashJoinRetainBytes = 1 << 20 // largest arena that a pooled join keeps
+	hashJoinWorkBytes   = 64 << 20 // memory before partitions spill, without a limit
+	hashJoinRetainBytes = 1 << 20  // largest arena that a pooled join keeps
 )
 
 // hashJoinDisabled lets tests compare with the page join.
@@ -206,8 +207,8 @@ func (h *hashJoin) start(d *PageDriver) error {
 	if err != nil {
 		return err
 	}
-	if work < 0 {
-		work = DefaultIntermediateBytes
+	if work < 0 || opts.IntermediateBytes == 0 {
+		work = hashJoinWorkBytes
 	}
 	h.memory = max(work/2, 1)
 	h.block = int(min(max(h.memory/(2*hashJoinFanout), 512), hashJoinBlockBytes))

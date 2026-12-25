@@ -338,7 +338,7 @@ func reserveScalarArena(
 		}
 		return nil
 	}
-	if intermediate.limit < 0 && intermediate.node.res == nil && total > maxUnboundedScalarEvalArenaBytes {
+	if (intermediate.limit < 0 || intermediate.limit >= NoByteLimit) && intermediate.node.res == nil && total > maxUnboundedScalarEvalArenaBytes {
 		return &IntermediateBudgetError{
 			Resource: resource,
 			Bytes:    total,

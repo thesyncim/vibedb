@@ -92,12 +92,12 @@ type Options struct {
 	DefaultRequestDeadline time.Duration
 
 	// MaxResultRows and MaxResultBytes bound one materialized result when a
-	// request does not carry a tighter cap. Zero selects the finite defaults;
-	// UnlimitedResults is the explicit unbounded opt-out.
+	// request does not carry a tighter cap. Zero and
+	// UnlimitedResults leave it unbounded.
 	MaxResultRows  int
 	MaxResultBytes int64
-	// MaxIntermediateBytes bounds statement-wide subplan storage. Zero selects
-	// DefaultMaxIntermediateBytes; UnlimitedResults disables it.
+	// MaxIntermediateBytes bounds statement-wide subplan storage. Zero and
+	// UnlimitedResults leave it unbounded.
 	MaxIntermediateBytes int64
 	// MaxReadFences bounds active leased coherent multi-shard read cuts. Zero
 	// selects DefaultMaxReadFences; unlike connections it cannot be unbounded.
