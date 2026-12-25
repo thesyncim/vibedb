@@ -104,3 +104,20 @@ func TestColumnBatchZeroAllocs(t *testing.T) {
 		}
 	}
 }
+
+func TestUnpackFOREveryWidth(t *testing.T) {
+	rng := rand.New(rand.NewPCG(3, 5))
+	for width := range 65 {
+		for _, n := range []int{0, 1, 7, 8, 9, 31, 32, 33, 64, 130, 256} {
+			want := make([]int64, n)
+			for i := range want {
+				want[i] = int64(rng.Uint64() >> 1 >> (63 - min(width, 63)))
+			}
+			got := make([]int64, n)
+			UnpackFORInt64(got, PackFORInt64(nil, want, 0, width), 0, width)
+			if !slices.Equal(got, want) {
+				t.Fatalf("width %d, %d values: got %d, want %d", width, n, got, want)
+			}
+		}
+	}
+}

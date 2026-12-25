@@ -2553,7 +2553,8 @@ func unpackFORInt64(dst []int64, packed []byte, base int64, bw int) {
 		}
 		return
 	}
-	unpackFORInt64General(dst, packed, base, bw)
+	i := unpackFORInt64Shuffled(dst, packed, baseU, bw)
+	unpackFORInt64General(dst[i:], packed[i/8*bw:], base, bw)
 }
 
 func unpackFORInt64General(dst []int64, packed []byte, base int64, bw int) {

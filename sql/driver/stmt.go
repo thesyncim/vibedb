@@ -1477,6 +1477,9 @@ func analyzeAccessPath(
 	primaryPoint, pointSource bool,
 	stats query.ExecStats,
 ) string {
+	if stats.ColumnPlan {
+		return "column-plan"
+	}
 	if s.requiresCatalogSource() {
 		switch {
 		case stats.JoinBuilds != 0:

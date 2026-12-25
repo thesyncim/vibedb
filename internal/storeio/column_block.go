@@ -1039,6 +1039,17 @@ func columnRestart(data []byte, count, block, prefix int) (value int64, cursor i
 	return int64(binary.LittleEndian.Uint64(data[offset:])), int(offset) + 8, true
 }
 
+// allBytes reports whether b, at least 8 bytes long, repeats word's byte.
+func allBytes(b []byte, word uint64) bool {
+	i := 0
+	for ; i+8 <= len(b); i += 8 {
+		if binary.LittleEndian.Uint64(b[i:]) != word {
+			return false
+		}
+	}
+	return binary.LittleEndian.Uint64(b[len(b)-8:]) == word
+}
+
 func varintDeltaInts(out []int64, data []byte, count, first, prefix int) bool {
 	for done := 0; done < len(out); {
 		row := first + done
@@ -1048,6 +1059,17 @@ func varintDeltaInts(out []int64, data []byte, count, first, prefix int) bool {
 		}
 		skip := row % compactStreamRestart
 		stop := min(compactStreamRestart, skip+len(out)-done)
+		if skip == 0 && stop == compactStreamRestart && cursor+stop <= len(data) {
+			deltas := data[cursor : cursor+stop-1]
+			if step := uint64(deltas[0]) * 0x0101010101010101; step>>63 == 0 && allBytes(deltas, step) {
+				delta := int64(step>>1&0x7f) ^ -int64(step&1)
+				for i := range out[done : done+stop] {
+					out[done+i] = value + int64(i)*delta
+				}
+				done += stop
+				continue
+			}
+		}
 		for i := range stop {
 			if i != 0 {
 				u, n, ok := readCompactUvarint(data[cursor:])

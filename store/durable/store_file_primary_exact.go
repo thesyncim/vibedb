@@ -1005,6 +1005,13 @@ const (
 	primaryExactRangeMaxMaskMergeWork = 1 << 20
 )
 
+func (w *IndexWorkspace) maxTerms() int {
+	if w.MaxTerms > 0 {
+		return min(w.MaxTerms, primaryExactRangeMaxTerms)
+	}
+	return primaryExactRangeMaxTerms
+}
+
 // AppendIndexPrefixCandidateMasks probes an ordered exact index using a
 // 1..N-component equality prefix. Returned masks are a candidate superset; a
 // false bound result leaves dst unchanged and requests a scan.
@@ -1328,7 +1335,7 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 				// ascending keys; only the first key of a subsequent leaf can
 				// repeat the previous leaf's trailing split key.
 				if !firstInLeaf || !bytes.Equal(last, key) {
-					if terms == primaryExactRangeMaxTerms {
+					if terms == workspace.maxTerms() {
 						workspace.rangeProbe = probe
 						workspace.rangeAcc = acc
 						workspace.rangeMerge = merge
@@ -1441,7 +1448,7 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 			if bytes.Equal(last, key) {
 				return true, nil
 			}
-			if terms == primaryExactRangeMaxTerms {
+			if terms == workspace.maxTerms() {
 				return false, nil
 			}
 			last = append(last[:0], key...)
@@ -1585,7 +1592,7 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 				return dst, false, err
 			}
 			if len(probe) != 0 {
-				if terms == primaryExactRangeMaxTerms {
+				if terms == workspace.maxTerms() {
 					workspace.rangeProbe = probe
 					workspace.rangeAcc = acc
 					workspace.rangeMerge = merge

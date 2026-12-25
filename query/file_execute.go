@@ -183,6 +183,9 @@ type ExecOptions struct {
 	// the zero value falls back cleanly to structural selectivity heuristics.
 	TableStats planner.TableStatistic
 
+	// RowExecutor keeps a SELECT off its column plan. See [ExecStats.ColumnPlan].
+	RowExecutor bool
+
 	// JoinIndexSource optionally provides pinned-snapshot Primary Key and Exact
 	// Secondary Index probes for streaming Index Nested-Loop Join (INLJ) without
 	// full inner-table materialization. Nil falls back to built-in snapshot
@@ -566,6 +569,10 @@ func clearTail[T any](s []T, n int) {
 // caller-owned final Result. CoveringColumns counts distinct typed columns
 // reduced without admitting JSON.
 type ExecStats struct {
+	// ColumnPlan reports that the statement ran over whole columns of its
+	// tables, rather than a row at a time.
+	ColumnPlan bool
+
 	Workers     int
 	RowsTotal   uint64
 	RowsScanned uint64

@@ -309,6 +309,9 @@ func TestDynamicQueryWorkersScalingAndPointQueryOverhead(t *testing.T) {
 		t.Fatalf("connection workers after point query = %d, want 1", session.conn.exec.Options.Workers)
 	}
 
+	// This test is about the row executor and its workers.
+	session.conn.exec.Options.RowExecutor = true
+
 	// 2. Large filtered aggregation scan scales up dynamically via the batched
 	// parallel worker pool when GOMAXPROCS > 1 and restores connection default Workers == 1.
 	// HAVING keeps this query on the batched parallel executor rather than the
@@ -574,6 +577,8 @@ func TestCostBasedTwoWayInnerJoinPreservesSpecBufColumnNames(t *testing.T) {
 // executed stage order, keys, build_side, and per-stage pair counts.
 func TestCostBasedNWayInnerJoinExplainReflectsReorderedPlan(t *testing.T) {
 	db := openTestDB(t)
+	db.SetMaxOpenConns(1)
+	useRowExecutor(t, db)
 	for _, stmt := range []string{
 		`CREATE TABLE fact_e (id INT PRIMARY KEY, dim_id INT, val INT)`,
 		`CREATE TABLE dim_e (id INT PRIMARY KEY, grp_id INT, label TEXT)`,
@@ -848,5 +853,21 @@ func TestJoinsDoNotCopyTheirTables(t *testing.T) {
 		if got != tc.want {
 			t.Fatalf("%s = %d, want %d", tc.sql, got, tc.want)
 		}
+	}
+}
+
+// useRowExecutor keeps the statements of db's only connection off column plans.
+func useRowExecutor(t *testing.T, db *stdsql.DB) {
+	t.Helper()
+	pinned, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pinned.Close()
+	if err := pinned.Raw(func(dc any) error {
+		dc.(*conn).exec.Options.RowExecutor = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

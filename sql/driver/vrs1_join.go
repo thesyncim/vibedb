@@ -1542,6 +1542,9 @@ func (s *stmt) tryExecVRS1JoinQuery(ctx context.Context, args []any) (sqldriver.
 		if !needBuild[i] {
 			continue
 		}
+		if s.query.HasColumnPlan() && !c.exec.Options.RowExecutor {
+			return nil, false, nil // reads the stored columns without a copy
+		}
 		var err error
 		if idxs[i], deltas[i], err = cols[i].BuildVRS1(jc.schemas[i], jc.pkCols[i]); err != nil {
 			return nil, false, nil
