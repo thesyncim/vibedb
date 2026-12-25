@@ -4,6 +4,8 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -18,6 +20,11 @@ type databaseLock struct {
 	// holders of the shared lock.
 	held    []*durable.Table
 	listing sync.Mutex
+	// freed is closed at the next release for the statements that wait with a
+	// way to cancel. There is one only while waiting is not zero.
+	waiting atomic.Int32
+	freeing sync.Mutex
+	freed   chan struct{}
 }
 
 func (l *databaseLock) Lock() {
@@ -31,6 +38,60 @@ func (l *databaseLock) TryLock() bool {
 	}
 	l.settle(nil)
 	return true
+}
+
+func (l *databaseLock) Unlock() {
+	l.RWMutex.Unlock()
+	l.wake()
+}
+
+func (l *databaseLock) RUnlock() {
+	l.RWMutex.RUnlock()
+	l.wake()
+}
+
+// wake lets the waiting statements try again. A waiter counts itself before
+// its last try, so either that try or this load sees the other.
+func (l *databaseLock) wake() {
+	if l.waiting.Load() == 0 {
+		return
+	}
+	l.freeing.Lock()
+	if l.freed != nil {
+		close(l.freed)
+		l.freed = nil
+	}
+	l.freeing.Unlock()
+}
+
+// await calls try until it succeeds, after every release of the lock, or until
+// ctx is cancelled. It does not queue for the lock: a queued writer would keep
+// new readers out for as long as the slowest reader runs.
+func (l *databaseLock) await(ctx context.Context, try func() bool) error {
+	l.waiting.Add(1)
+	defer l.waiting.Add(-1)
+	timer := time.NewTimer(contextLockPoll)
+	defer timer.Stop()
+	for {
+		l.freeing.Lock()
+		if l.freed == nil {
+			l.freed = make(chan struct{})
+		}
+		freed := l.freed
+		l.freeing.Unlock()
+		if err := contextCancellationError(ctx); err != nil {
+			return err
+		}
+		if try() {
+			return nil
+		}
+		select {
+		case <-freed:
+		case <-ctx.Done():
+		case <-timer.C: // a CancelFlag has no channel
+			timer.Reset(contextLockPoll)
+		}
+	}
 }
 
 // settle makes held rows durable in every table but one. A sync that fails
@@ -62,7 +123,10 @@ type writerLock databaseLock
 
 func (l *writerLock) Lock()         { l.RWMutex.Lock() }
 func (l *writerLock) TryLock() bool { return l.RWMutex.TryLock() }
-func (l *writerLock) Unlock()       { l.RWMutex.Unlock() }
+func (l *writerLock) Unlock()       { (*databaseLock)(l).Unlock() }
+func (l *writerLock) await(ctx context.Context, try func() bool) error {
+	return (*databaseLock)(l).await(ctx, try)
+}
 
 // holdWritesLocked lets the statement's changes to t become durable after the
 // lock is given up, by unlockWriter. It settles what the statement would not
