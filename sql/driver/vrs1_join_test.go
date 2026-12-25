@@ -160,6 +160,7 @@ func execDirectBoth(tb testing.TB, db *Database, query string, args []any, wantH
 	}
 	c := dc.(*conn)
 	defer c.Close()
+	c.exec.Options.RowExecutor = true // so that a missing copy is built
 
 	ds, err := c.Prepare(query)
 	if err != nil {

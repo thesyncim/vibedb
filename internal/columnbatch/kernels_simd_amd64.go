@@ -754,42 +754,85 @@ func analyzeInt64StatsDense(vals []int64) (minV, maxV, deltaMin, deltaMax int64,
 	return minV, maxV, deltaMin, deltaMax, runs
 }
 
+// forShuffle holds, for one width, how to bring eight consecutive packed values
+// to the 64-bit lanes of two vectors: where each half's two loads start, which
+// bytes each lane takes from its load, and how far to shift them.
+type forShuffle struct {
+	at    [4]int
+	bytes [2][32]int8
+	shift [2][4]uint64
+}
+
+// forShuffles covers every width whose values span at most 8 bytes at any bit
+// offset, which are also those whose pairs span at most 16.
+var forShuffles = func() (t [58]forShuffle) {
+	for width := 1; width < len(t); width++ {
+		s := &t[width]
+		for v := range 8 {
+			half, lane := v/4, v%4
+			if v%2 == 0 {
+				s.at[v/2] = v * width / 8
+			}
+			bit := v*width - 8*s.at[v/2]
+			s.shift[half][lane] = uint64(bit % 8)
+			for b := range 8 {
+				s.bytes[half][8*lane+b] = int8(bit/8 + b)
+				if bit/8+b > 15 { // past the value's last byte
+					s.bytes[half][8*lane+b] = -1
+				}
+			}
+		}
+	}
+	return t
+}()
+
+// unpackFORInt64Shuffled unpacks groups of eight values of any width up to 57
+// and returns how many values it wrote; it stops where a load would pass the
+// end of packed.
+func unpackFORInt64Shuffled(dst []int64, packed []byte, baseU uint64, bw int) int {
+	if bw >= len(forShuffles) || !archsimd.X86.AVX2() {
+		return 0
+	}
+	s := &forShuffles[bw]
+	shuffle0, shuffle1 := archsimd.LoadInt8x32Array(&s.bytes[0]), archsimd.LoadInt8x32Array(&s.bytes[1])
+	shift0, shift1 := archsimd.LoadUint64x4Array(&s.shift[0]), archsimd.LoadUint64x4Array(&s.shift[1])
+	mask, base := archsimd.BroadcastUint64x4(1<<uint(bw)-1), archsimd.BroadcastUint64x4(baseU)
+	i := 0
+	for p := packed; i+8 <= len(dst) && s.at[3]+16 <= len(p); i, p = i+8, p[bw:] {
+		d := (*[8]int64)(dst[i : i+8])
+		var none archsimd.Uint8x32
+		a := none.SetLo(archsimd.LoadUint8x16Array((*[16]uint8)(p[s.at[0]:]))).SetHi(archsimd.LoadUint8x16Array((*[16]uint8)(p[s.at[1]:])))
+		b := none.SetLo(archsimd.LoadUint8x16Array((*[16]uint8)(p[s.at[2]:]))).SetHi(archsimd.LoadUint8x16Array((*[16]uint8)(p[s.at[3]:])))
+		a.PermuteOrZeroGrouped(shuffle0).ReshapeToUint64s().ShiftRight(shift0).And(mask).Add(base).BitsToInt64().StoreArray((*[4]int64)(d[0:4]))
+		b.PermuteOrZeroGrouped(shuffle1).ReshapeToUint64s().ShiftRight(shift1).And(mask).Add(base).BitsToInt64().StoreArray((*[4]int64)(d[4:8]))
+	}
+	return i
+}
+
+func widenFORBytes(d *[16]int64, v archsimd.Uint8x16, base archsimd.Uint64x4) {
+	v.ExtendLo4ToUint64().Add(base).BitsToInt64().StoreArray((*[4]int64)(d[0:4]))
+	v.ConcatShiftBytesRight(v, 4).ExtendLo4ToUint64().Add(base).BitsToInt64().StoreArray((*[4]int64)(d[4:8]))
+	v.ConcatShiftBytesRight(v, 8).ExtendLo4ToUint64().Add(base).BitsToInt64().StoreArray((*[4]int64)(d[8:12]))
+	v.ConcatShiftBytesRight(v, 12).ExtendLo4ToUint64().Add(base).BitsToInt64().StoreArray((*[4]int64)(d[12:16]))
+}
+
 func unpackFORInt64BW4(dst []int64, packed []byte, baseU uint64) {
 	if !archsimd.X86.AVX2() {
 		unpackFORInt64BW4Scalar(dst, packed, baseU)
 		return
 	}
 	n := len(dst)
-	mask0f := archsimd.BroadcastUint64x4(0x0f)
+	nibbles := archsimd.BroadcastUint16x8(0x0f0f)
 	baseVec := archsimd.BroadcastUint64x4(baseU)
 	i := 0
 	for ; i+32 <= n; i += 32 {
+		// Widening each byte to 16 bits leaves room for its high nibble in the
+		// upper byte, so one shift and mask yield 16 values a byte apart.
 		b := archsimd.LoadUint8x16Array((*[16]uint8)(packed[i>>1 : (i>>1)+16]))
+		lo, hi := b.ExtendLo8ToUint16(), b.ConcatShiftBytesRight(b, 8).ExtendLo8ToUint16()
 		d := (*[32]int64)(dst[i : i+32])
-		for k := 0; k < 4; k++ {
-			var src archsimd.Uint8x16
-			switch k {
-			case 0:
-				src = b
-			case 1:
-				src = b.ConcatShiftBytesRight(b, 4)
-			case 2:
-				src = b.ConcatShiftBytesRight(b, 8)
-			default:
-				src = b.ConcatShiftBytesRight(b, 12)
-			}
-			v := src.ExtendLo4ToUint64()
-			lo := v.And(mask0f)
-			hi := v.ShiftAllRight(4).And(mask0f)
-			// Interleave [lo0, hi0, lo1, hi1] and [lo2, hi2, lo3, hi3].
-			var loA, hiA [4]uint64
-			lo.StoreArray(&loA)
-			hi.StoreArray(&hiA)
-			base0 := archsimd.LoadUint64x4Array(&[4]uint64{loA[0], hiA[0], loA[1], hiA[1]})
-			base1 := archsimd.LoadUint64x4Array(&[4]uint64{loA[2], hiA[2], loA[3], hiA[3]})
-			base0.Add(baseVec).BitsToInt64().StoreArray((*[4]int64)(d[k*8 : k*8+4]))
-			base1.Add(baseVec).BitsToInt64().StoreArray((*[4]int64)(d[k*8+4 : k*8+8]))
-		}
+		widenFORBytes((*[16]int64)(d[:16]), lo.Or(lo.ShiftAllLeft(4)).And(nibbles).ReshapeToUint8s(), baseVec)
+		widenFORBytes((*[16]int64)(d[16:]), hi.Or(hi.ShiftAllLeft(4)).And(nibbles).ReshapeToUint8s(), baseVec)
 	}
 	if i < n {
 		unpackFORInt64BW4Scalar(dst[i:], packed[i>>1:], baseU)

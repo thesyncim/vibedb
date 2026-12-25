@@ -115,6 +115,7 @@ type Statement struct {
 	tablePlan      *tableBatchPlan
 	sotaPlan       *SOTAStatementPlan
 	complexRouter  *ComplexFastPathRouter
+	columns        *colPlan // nil when the statement needs the row executor
 	directPoint    directPointProgram
 	hasDirectPoint bool
 
@@ -369,7 +370,16 @@ func PrepareParsedStatementWithParameterTypes(
 	if err := checkParameterTypes(tree, parameterTypes); err != nil {
 		return nil, err
 	}
-	return prepareTreeWithParameterTypes(src, tree, parameterTypes)
+	s, err := prepareTreeWithParameterTypes(src, tree, parameterTypes)
+	if err != nil {
+		return nil, err
+	}
+	if block := compileColumnPlan(tree); block != nil {
+		s.columns = &colPlan{tree: tree, block: block}
+		block.attach(&s.columns.run)
+		block.plan = s.columns
+	}
+	return s, nil
 }
 
 func checkParameterTypes(tree *sqlast.SelectStmt, parameterTypes []ParameterType) error {
@@ -1560,6 +1570,11 @@ func (s *Statement) RunInto(e *Exec, src Source, args []any) (Cursor, error) {
 	clearExecBorrowedViews(e)
 	e.Result.borrow(src)
 	e.Stats = ExecStats{}
+	if s.columns != nil {
+		if cursor, handled, err := s.runColumnPlan(e, src, args); handled || err != nil {
+			return cursor, err
+		}
+	}
 	if s.distinctOn != nil {
 		return s.runDistinctOnInto(e, src, args)
 	}

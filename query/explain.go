@@ -78,11 +78,14 @@ type explainPlan struct {
 	Limit                 *int              `json:"limit,omitempty"`
 	Aggregate             bool              `json:"aggregate,omitempty"`
 	SingleRow             bool              `json:"single_row,omitempty"`
-	Joins                 []explainJoin     `json:"joins,omitempty"`
-	Marks                 []explainMark     `json:"marks,omitempty"`
-	CTEs                  []explainCTE      `json:"ctes,omitempty"`
-	Windows               []explainWindow   `json:"windows,omitempty"`
-	Analyze               *explainAnalyze   `json:"analyze,omitempty"`
+	// ColumnPlan reports that the statement ran, or without ANALYZE may run,
+	// over whole columns. Joins then lists the column plan's joins.
+	ColumnPlan bool            `json:"column_plan,omitempty"`
+	Joins      []explainJoin   `json:"joins,omitempty"`
+	Marks      []explainMark   `json:"marks,omitempty"`
+	CTEs       []explainCTE    `json:"ctes,omitempty"`
+	Windows    []explainWindow `json:"windows,omitempty"`
+	Analyze    *explainAnalyze `json:"analyze,omitempty"`
 }
 
 type explainWindow struct {
@@ -180,6 +183,7 @@ func (p *plan) explainJSON(collection string, outputCount int, options ExplainOp
 }
 
 type explainStatementContext struct {
+	columnPlan    bool
 	ctes          []explainCTE
 	relationJoins []explainJoin
 	windows       []explainWindow
@@ -308,7 +312,9 @@ func (p *plan) explainJSONAnalysis(
 	var ctes []explainCTE
 	var relationJoins []explainJoin
 	var windows []explainWindow
+	columnPlan := false
 	if context != nil {
+		columnPlan = context.columnPlan
 		ctes = context.ctes
 		relationJoins = context.relationJoins
 		windows = context.windows
@@ -327,6 +333,7 @@ func (p *plan) explainJSONAnalysis(
 		LateColumns:   explainColumns(sourcePlan.valuePaths, sourcePlan.lateCols),
 		Aggregate:     sourcePlan.hasAggregate,
 		SingleRow:     sourcePlan.singleRow,
+		ColumnPlan:    columnPlan,
 		CTEs:          ctes,
 		Joins:         relationJoins,
 		Windows:       windows,
@@ -601,6 +608,12 @@ func (s *Statement) explainJSON(
 		context.windows = window.explain(analysis != nil)
 		context.ctes = window.input.explainCTEs()
 		context.relationJoins = window.input.explainRelationJoins(analysis != nil)
+	}
+	context.columnPlan = s.columns != nil
+	if analysis != nil {
+		if context.columnPlan = analysis.Stats.ColumnPlan; context.columnPlan {
+			context.relationJoins = s.columns.explainJoins()
+		}
 	}
 	return p.explainJSONAnalysis(
 		s.Table(), s.outputs, options, analysis, &context,

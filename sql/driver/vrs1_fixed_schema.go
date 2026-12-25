@@ -1552,6 +1552,9 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 	}
 
 	if idx == nil {
+		if s.query.HasColumnPlan() && !c.exec.Options.RowExecutor {
+			return nil, false, nil // reads the stored columns without a copy
+		}
 		var err error
 		if idx, delta, err = col.BuildVRS1(schema, pkCol); err != nil {
 			return nil, false, nil

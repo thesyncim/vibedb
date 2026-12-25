@@ -312,6 +312,8 @@ func TestIndexedLeftJoinParityAndPlans(t *testing.T) {
 	seedJoinWorkload(t, refSess, sc, false)
 
 	_, idxSess := openBenchSession(t, "indexed_left_join_idx.vdb")
+	// This test is about the row executor and its indexes.
+	idxSess.conn.exec.Options.RowExecutor = true
 	seedJoinWorkload(t, idxSess, sc, true)
 
 	cases := []struct {

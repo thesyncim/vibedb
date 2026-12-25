@@ -931,6 +931,9 @@ func analyzeInt64StatsDense(vals []int64) (minV, maxV, deltaMin, deltaMax int64,
 	return minV, maxV, deltaMin, deltaMax, runs
 }
 
+// unpackFORInt64Shuffled has no vector form here.
+func unpackFORInt64Shuffled([]int64, []byte, uint64, int) int { return 0 }
+
 func unpackFORInt64BW4(dst []int64, packed []byte, baseU uint64) {
 	n := len(dst)
 	mask0f := archsimd.BroadcastUint8x16(0x0f)

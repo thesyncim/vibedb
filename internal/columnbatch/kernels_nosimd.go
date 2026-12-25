@@ -46,6 +46,9 @@ func analyzeInt64StatsDense(vals []int64) (minV, maxV, deltaMin, deltaMax int64,
 	return analyzeInt64StatsDenseScalar(vals)
 }
 
+// unpackFORInt64Shuffled has no vector form here.
+func unpackFORInt64Shuffled([]int64, []byte, uint64, int) int { return 0 }
+
 func unpackFORInt64BW4(dst []int64, packed []byte, baseU uint64) {
 	unpackFORInt64BW4Scalar(dst, packed, baseU)
 }

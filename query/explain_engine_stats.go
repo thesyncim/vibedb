@@ -17,6 +17,7 @@ const (
 	ExplainEngineBP128
 	ExplainEngineSwissHashJoin
 	ExplainEngineRowScan
+	ExplainEngineColumnPlan
 )
 
 // String returns the canonical EXPLAIN name of e.
@@ -42,6 +43,8 @@ func (e ExplainEngine) String() string {
 		return "SwissHashJoin"
 	case ExplainEngineRowScan:
 		return "RowScan"
+	case ExplainEngineColumnPlan:
+		return "ColumnPlan"
 	default:
 		return ""
 	}
@@ -258,6 +261,8 @@ func resolveExplainEngine(analysis *ExplainAnalysis) ExplainEngine {
 		return es.Engine
 	}
 	switch {
+	case analysis.Stats.ColumnPlan:
+		return ExplainEngineColumnPlan
 	case analysis.ActualAccessPath == "primary-key-point":
 		return ExplainEngineDirectPoint
 	case analysis.Stats.ColumnarScan || analysis.ActualAccessPath == "columnar_vcsb_scan":

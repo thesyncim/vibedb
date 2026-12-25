@@ -270,6 +270,10 @@ type Snapshot struct {
 // drops retained storage when a rare broad probe should not pin its high-water
 // capacity.
 type IndexWorkspace struct {
+	// MaxTerms, when positive, makes a prefix probe report an unbounded result
+	// once the prefix covers more terms, each of at least one row.
+	MaxTerms int
+
 	lastProbe IndexProbeStats
 	// overlayTiles and baseTiles are the mid-window probe's merge scratch:
 	// the needle term's overlay contributions (newest record ≤ G per tile)

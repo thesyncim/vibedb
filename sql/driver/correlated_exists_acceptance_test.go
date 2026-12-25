@@ -394,6 +394,8 @@ func TestCorrelatedExistsPreCanceledExecutionPublishesNoCursorAndReuses(t *testi
 
 func TestCorrelatedExistsOneByteShortWorkBudgetPublishesNoCursorAndReuses(t *testing.T) {
 	database, session := openRuntimeSession(t)
+	// This test is about the row executor and its indexes.
+	session.conn.exec.Options.RowExecutor = true
 	defer database.Close()
 	defer session.Close()
 	for _, statement := range []string{
@@ -720,6 +722,8 @@ func correlatedExistsRuntimeExplainAnalyze(
 
 func TestCorrelatedExistsDirectDurableStrategiesAndZeroAllocation(t *testing.T) {
 	database, session := openRuntimeSession(t)
+	// This test is about the row executor and its indexes.
+	session.conn.exec.Options.RowExecutor = true
 	defer database.Close()
 	defer session.Close()
 	for _, statement := range []string{

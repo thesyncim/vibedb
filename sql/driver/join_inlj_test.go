@@ -57,6 +57,8 @@ func explainSessionSQL(t *testing.T, ctx context.Context, sess *Session, sqlText
 func TestDriverINLJPrimaryKeyAndSecondaryIndexes(t *testing.T) {
 	ctx := context.Background()
 	_, sess := openBenchSession(t, "driver_inlj.vdb")
+	// This test is about the row executor and its indexes.
+	sess.conn.exec.Options.RowExecutor = true
 
 	execSessionSQL(t, sess, `CREATE TABLE diplomas (id BIGINT PRIMARY KEY, code TEXT NOT NULL, title TEXT NOT NULL)`)
 	execSessionSQL(t, sess, `CREATE INDEX idx_dip_code ON diplomas (code)`)
