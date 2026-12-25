@@ -1057,7 +1057,8 @@ func (t *tx) beginQueryStatement(ctx context.Context, statement *stmt) error {
 			views = statement.views.dependencies
 		}
 	}
-	rowReads := len(views) == 0 && statement != nil && statement.serialPointSafe &&
+	rowReads := len(views) == 0 && statement != nil &&
+		(statement.serialPointSafe || statement.indexLookup) &&
 		!statement.query.UsesFullText()
 	if err := t.refreshStatementCutMode(
 		ctx, root, statementDependencies(statement), views, false, rowReads,

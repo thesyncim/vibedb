@@ -1102,6 +1102,9 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 					}
 					if t != nil {
 						drivingPredicate := s.query.DrivingPredicate()
+						s.rowQuery = !aggregates(tree.Select) && !s.query.UsesFullText() &&
+							serializableDirectRelationSelect(tree.Select, s.query.Table())
+						s.indexLookup = s.rowQuery && readsIndexKey(drivingPredicate, t.meta)
 						if len(t.primaries) <= 1 {
 							s.primaryRange = compilePrimaryRangeProgram(
 								drivingPredicate, t.meta.PrimaryKey,

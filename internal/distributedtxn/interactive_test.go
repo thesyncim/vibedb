@@ -289,6 +289,7 @@ func TestInteractiveGlobalMVCCNoFracturedReads(t *testing.T) {
 	}
 
 	const writerIterations = 250
+	var verifiedSnapshots atomic.Int64
 	var done atomic.Bool
 	var wg sync.WaitGroup
 
@@ -298,7 +299,8 @@ func TestInteractiveGlobalMVCCNoFracturedReads(t *testing.T) {
 		defer wg.Done()
 		defer done.Store(true)
 		var buf [8]byte
-		for i := uint64(1); i <= writerIterations; i++ {
+		// Keep writing until a reader has checked a snapshot.
+		for i := uint64(1); i <= writerIterations || verifiedSnapshots.Load() == 0 && !t.Failed(); i++ {
 			binary.LittleEndian.PutUint64(buf[:], i)
 			for {
 				wtx, err := coord.Begin(ctx)
@@ -330,7 +332,6 @@ func TestInteractiveGlobalMVCCNoFracturedReads(t *testing.T) {
 
 	// 4 concurrent interactive readers continuously read Shard 1 then Shard 2 and
 	// assert they NEVER observe a fractured read (val1 != val2).
-	var verifiedSnapshots atomic.Int64
 	for r := 0; r < 4; r++ {
 		wg.Add(1)
 		go func() {
