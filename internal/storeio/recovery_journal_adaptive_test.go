@@ -126,10 +126,24 @@ func TestRecoveryJournalAdaptiveCompactStartAndTierGrowth(t *testing.T) {
 		t.Fatalf("full append mutated state: cursor=%d/%d seq=%d/%d", rj.Cursor(), beforeCursor, rj.NextSequence(), beforeSeq)
 	}
 
-	// Clean checkpoint Recycle must reset cursor AND automatically shrink file back to 64 KiB!
+	// A checkpoint after a full window keeps the space for the next one. After
+	// each window that needs little of it, half of it goes, down to 64 KiB.
 	lastGen := gen - 1
 	if err := rj.Recycle(lastGen, true); err != nil {
 		t.Fatalf("Recycle: %v", err)
+	}
+	if rj.Capacity() != maxCap || rj.Cursor() != 0 {
+		t.Fatalf("recycled a full window to capacity=%d cursor=%d, want %d/0", rj.Capacity(), rj.Cursor(), maxCap)
+	}
+	for want := maxCap / 2; want >= RecoveryJournalAdaptiveInitialCapacityBytes; want /= 2 {
+		lastGen++
+		appendPut(t, rj, lastGen, "small", "window")
+		if err := rj.Recycle(lastGen, true); err != nil {
+			t.Fatalf("Recycle: %v", err)
+		}
+		if rj.Capacity() != want {
+			t.Fatalf("recycled a small window to capacity=%d, want %d", rj.Capacity(), want)
+		}
 	}
 	if rj.Capacity() != RecoveryJournalAdaptiveInitialCapacityBytes || rj.Cursor() != 0 {
 		t.Fatalf("post-recycle capacity=%d cursor=%d, want %d/0",
@@ -368,6 +382,12 @@ func TestRecoveryJournalAdaptiveCrashAndFaultRecovery(t *testing.T) {
 		}
 		if err := rj.Recycle(2, true); err != nil {
 			t.Fatal(err)
+		}
+		for gen := uint64(3); rj.Capacity() > 64<<10; gen++ {
+			appendPut(t, rj, gen, "small", "window")
+			if err := rj.Recycle(gen, true); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := rj.Close(); err != nil {
 			t.Fatal(err)
