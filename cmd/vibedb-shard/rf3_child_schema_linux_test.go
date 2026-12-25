@@ -55,6 +55,19 @@ func TestRF3ChildSQLProvisionsExactSingletonLocalGlobalBundles(t *testing.T) {
 				if !slices.Contains(registry.SchemaStatements, options.SchemaStatements[1]) {
 					t.Fatal("refresh discarded colocated global-index table DDL")
 				}
+				// A global index created after provisioning is in the store only,
+				// and the table of a dropped one is in the statements only.
+				stale := rf3ManifestSplitChildRegistry{Table: options.Table, CreateTable: options.CreateTable,
+					SchemaStatements: []string{options.SchemaStatements[0], "CREATE TABLE dropped (PRIMARY KEY (key))"}}
+				refreshed, err := refreshRF3SplitChildSchema(stale, description)
+				if err != nil {
+					t.Fatalf("refresh after a global index was created: %v", err)
+				}
+				if !slices.Equal(refreshed.GlobalIndexes, options.GlobalIndexes) ||
+					!slices.Contains(refreshed.SchemaStatements, `CREATE TABLE "orders_b_email" (PRIMARY KEY (key))`) ||
+					slices.Contains(refreshed.SchemaStatements, stale.SchemaStatements[1]) {
+					t.Fatalf("refreshed statements %q, global indexes %+v", refreshed.SchemaStatements, refreshed.GlobalIndexes)
+				}
 			}
 			source := prepared.Base
 			if err := prepared.Close(); err != nil {
