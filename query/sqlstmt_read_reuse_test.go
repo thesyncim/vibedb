@@ -6,6 +6,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -312,7 +313,7 @@ func TestStatementReadReuseRebasesRetiredPathArenas(t *testing.T) {
 			t.Fatalf("path %q retains an uncharged arena", spec.text)
 		}
 	}
-	if allocs := testing.AllocsPerRun(20, func() {
+	if allocs := alloctest.PerRun(20, func() {
 		if _, ok := statement.ResetReadBindingsForReuse(); !ok {
 			t.Fatal("warm reset declined")
 		}

@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -139,7 +140,7 @@ func TestSelectBareBooleanProjectionThreeValuedLogicAndOperators(t *testing.T) {
 	}
 	run()
 	run()
-	if allocs := testing.AllocsPerRun(50, run); allocs != 0 {
+	if allocs := alloctest.PerRun(50, run); allocs != 0 {
 		t.Fatalf("warm bare boolean projection allocated %.2f, want 0", allocs)
 	}
 
@@ -181,7 +182,7 @@ func TestSelectBareBooleanProjectionThreeValuedLogicAndOperators(t *testing.T) {
 	}
 	runLike()
 	runLike()
-	if allocs := testing.AllocsPerRun(50, runLike); allocs != 0 {
+	if allocs := alloctest.PerRun(50, runLike); allocs != 0 {
 		t.Fatalf("warm LIKE projection allocated %.2f, want 0", allocs)
 	}
 }

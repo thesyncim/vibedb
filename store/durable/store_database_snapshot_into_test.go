@@ -11,6 +11,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -624,7 +625,7 @@ func TestSnapshotTablesIntoWarmedLoopDoesNotAllocate(t *testing.T) {
 	if err := SnapshotTablesInto(&dst, collections); err != nil {
 		t.Fatal(err)
 	}
-	allocations := testing.AllocsPerRun(1_000, func() {
+	allocations := alloctest.PerRun(1_000, func() {
 		if err := SnapshotTablesInto(&dst, collections); err != nil {
 			panic(err)
 		}
@@ -647,7 +648,7 @@ func TestDurableDatabaseSnapshotIntoWarmedLoopDoesNotAllocate(t *testing.T) {
 	if err := db.SnapshotInto(&dst); err != nil {
 		t.Fatal(err)
 	}
-	allocations := testing.AllocsPerRun(1_000, func() {
+	allocations := alloctest.PerRun(1_000, func() {
 		if err := db.SnapshotInto(&dst); err != nil {
 			panic(err)
 		}

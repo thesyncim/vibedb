@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/tin"
 )
 
@@ -209,7 +210,7 @@ func TestFTSBP128WarmZeroAllocs(t *testing.T) {
 		t.Fatalf("expected 10 winning rows, got %d", len(order))
 	}
 
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		_, _, _ = sc.tryScoreTopKWithBP128(entry, "quantum lattice", 11, 10, rowDocIDs, textCells, &gs, scores)
 	})
 	if allocs != 0 {

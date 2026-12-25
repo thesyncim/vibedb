@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -34,7 +35,7 @@ func TestOnlineUniqueOwnersZeroAllocsAndDelete(t *testing.T) {
 	// Re-insert one deleted key and verify zero allocs warm on get/overwrite.
 	target := keys[1]
 	miss := []byte("missing-uniq-term")
-	if a := testing.AllocsPerRun(100, func() {
+	if a := alloctest.PerRun(100, func() {
 		if _, ok := o.get(target); !ok {
 			t.Fatal("missing target")
 		}

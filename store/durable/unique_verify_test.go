@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -40,7 +41,7 @@ func TestUniqueIgnoredSetAndBulkUniqueZeroAlloc(t *testing.T) {
 		t.Fatalf("spilled missing tile = %x, want 0", got)
 	}
 
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		var s uniqueIgnoredSet
 		for i := range uint32(16) {
 			s.add(i, uint64(1)<<i)

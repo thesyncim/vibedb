@@ -5,6 +5,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -55,7 +56,7 @@ func TestIndexProbeMemoryBoundCatalogOwnership(t *testing.T) {
 	// payload copies, which is why CatalogBytes charges the struct array only.
 	indexes := make([]store.IndexInfo, 0, 1)
 	indexes = snapshot.AppendIndexes(indexes)
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		indexes = snapshot.AppendIndexes(indexes[:0])
 		if len(indexes) != 1 ||
 			indexes[0].Name != options.Indexes[0].Name ||
@@ -66,7 +67,7 @@ func TestIndexProbeMemoryBoundCatalogOwnership(t *testing.T) {
 	if allocs != 0 {
 		t.Fatalf("warmed AppendIndexes allocated %.2f times", allocs)
 	}
-	boundAllocs := testing.AllocsPerRun(100, func() {
+	boundAllocs := alloctest.PerRun(100, func() {
 		if _, boundErr := snapshot.IndexProbeMemoryBound(); boundErr != nil {
 			panic(boundErr)
 		}

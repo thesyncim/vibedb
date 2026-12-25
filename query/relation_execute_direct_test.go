@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibejson"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestFlatScanMatchesGetRawTrusted(t *testing.T) {
@@ -75,14 +77,14 @@ func TestFlatScanZeroAllocs(t *testing.T) {
 	doc := []byte(`{"id":42,"grp":7,"val":9999,"body":"distributed consensus raft log"}`)
 	keys := []string{"id", "grp", "val", "body"}
 	out := make([]vibejson.RawValue, len(keys))
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		if _, found, ok := flatScanSingleKey(doc, "val"); !ok || !found {
 			t.Fatal(found, ok)
 		}
 	}); allocs != 0 {
 		t.Fatalf("flatScanSingleKey allocated %.2f times per run, want 0", allocs)
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		if !flatScanMultiKeys(doc, keys, out) {
 			t.Fatal("expected flat multi scan ok")
 		}

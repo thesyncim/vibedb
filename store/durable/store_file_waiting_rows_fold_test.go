@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -119,7 +120,7 @@ func TestWaitingRowsFoldZeroAllocs(t *testing.T) {
 	overlay.publishBatch(&prep)
 	overlay.markBucketFolded(bucket, 2)
 
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		_, disp, _ := overlay.lookup(bucket, hash, key, 3)
 		if disp != primaryUnifiedOverlayMissing {
 			t.Fatal("expected folded miss")
@@ -142,7 +143,7 @@ func TestWaitingRowsFoldZeroAllocs(t *testing.T) {
 		t.Fatal(err)
 	}
 	overlay.publishBatch(&prep)
-	foldAllocs := testing.AllocsPerRun(1, func() {
+	foldAllocs := alloctest.PerRun(1, func() {
 		overlay.markBucketFolded(bucket, 5)
 	})
 	if foldAllocs != 0 {
@@ -415,7 +416,7 @@ func TestWaitingRowsSplitFoldByteBudgetAndZeroAllocs(t *testing.T) {
 		{resident: route, volatileRef: route.Ref},
 	}
 	defer func() { tbl.primaryPendingParents = nil }()
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		_ = overlay.waitingBytesExceeded()
 		_ = overlay.bucketWaitingBytes(bucketB)
 		_ = overlay.nearFull()

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -301,7 +302,7 @@ func TestDurableBSIZeroAllocs(t *testing.T) {
 		{"GroupByCountSum", func() { _ = idx.GroupByCountSum("/status", "/price", nil, &sc, noop) }},
 	}
 	for _, c := range checks {
-		if a := testing.AllocsPerRun(50, c.fn); a != 0 {
+		if a := alloctest.PerRun(50, c.fn); a != 0 {
 			t.Fatalf("%s: got %.2f allocs/run, want 0", c.name, a)
 		}
 	}

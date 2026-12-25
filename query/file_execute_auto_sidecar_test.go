@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -204,7 +205,7 @@ func TestAutoSidecarDefaultSQLDispatchAndParity(t *testing.T) {
 	if err := qHot.RunInto(&execAuto, src); err != nil {
 		t.Fatal(err)
 	}
-	if a := testing.AllocsPerRun(50, func() {
+	if a := alloctest.PerRun(50, func() {
 		if err := qHot.RunInto(&execAuto, src); err != nil {
 			t.Fatal(err)
 		}

@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -295,7 +296,7 @@ func TestFileBSIQueryZeroAllocs(t *testing.T) {
 				t.Fatalf("%s warm: %v", tc.name, err)
 			}
 		}
-		if a := testing.AllocsPerRun(50, func() {
+		if a := alloctest.PerRun(50, func() {
 			if err := tc.q.RunInto(&e, src); err != nil {
 				t.Fatal(err)
 			}
@@ -497,7 +498,7 @@ func TestFileBSIVCC1FDQueryParityAndZeroAllocs(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if a := testing.AllocsPerRun(50, func() {
+			if a := alloctest.PerRun(50, func() {
 				if err := tc.q.RunInto(&eVCC, src); err != nil {
 					t.Fatal(err)
 				}

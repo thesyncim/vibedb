@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -246,7 +247,7 @@ func TestComplexFastPathRouterZeroAllocsAndRace(t *testing.T) {
 
 	var expBuf [256]byte
 	exp, _ := stmt.ComplexFastPathExplain()
-	allocs := testing.AllocsPerRun(200, func() {
+	allocs := alloctest.PerRun(200, func() {
 		c, err := stmt.RunInto(&e, src, nil)
 		if err != nil {
 			t.Fatal(err)

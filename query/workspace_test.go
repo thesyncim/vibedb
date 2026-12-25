@@ -7,6 +7,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson/document"
 )
@@ -62,7 +63,7 @@ func TestCellCompactTaggedLayout(t *testing.T) {
 func TestCellAppendJSONAllocs(t *testing.T) {
 	cell := Cell{kind: TypeNumber, word: math.Float64bits(12.5)}
 	buf := make([]byte, 0, 32)
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		buf = cell.AppendJSON(buf[:0])
 	})
 	if allocs != 0 {
@@ -114,7 +115,7 @@ func TestRunIntoSteadyAllocs(t *testing.T) {
 				t.Fatal(diff)
 			}
 
-			allocs := testing.AllocsPerRun(25, func() {
+			allocs := alloctest.PerRun(25, func() {
 				if err := q.RunInto(&e, FromSegment(set)); err != nil {
 					panic(err)
 				}

@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -129,7 +130,7 @@ func TestLazyExactIndexOpenAndOnDemandOverlaySlabs(t *testing.T) {
 		t.Fatal("read-only exact probe allocated write overlay slabs")
 	}
 	// Warm exact probe must stay 0 allocs/op (single atomic ready load).
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		var runErr error
 		masks, runErr = snap.AppendIndexMasksInto(masks[:0], &ws, "country", needle)
 		if runErr != nil {
@@ -632,7 +633,7 @@ func TestPrimaryMutationCombinerPooledZeroAllocAndBufferCap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	allocs := testing.AllocsPerRun(200, func() {
+	allocs := alloctest.PerRun(200, func() {
 		created, _, err := coll.submitPrimaryMutation(primaryMutationPut, key, val)
 		if err != nil || !created {
 			panic(fmt.Sprintf("submit failed: created=%v err=%v", created, err))

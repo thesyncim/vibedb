@@ -9,6 +9,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
 )
@@ -650,7 +651,7 @@ func TestCompoundIndexPrefixRangeZeroAllocsWarm(t *testing.T) {
 		t.Fatalf("warm lead-range failed: (%d,%v,%v)", primaryExactMaskRows(masks), bounded, err)
 	}
 
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		var runErr error
 		masks, bounded, runErr = snap.AppendIndexPrefixCandidateMasksInto(masks[:0], &ws, "region_status_score", prefix1...)
 		if runErr != nil || !bounded {
@@ -660,7 +661,7 @@ func TestCompoundIndexPrefixRangeZeroAllocsWarm(t *testing.T) {
 		t.Fatalf("warm compound prefix scan allocated %.2f times, want 0", allocs)
 	}
 
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		var runErr error
 		masks, bounded, runErr = snap.AppendIndexPrefixRangeCandidateMasksInto(masks[:0], &ws, "region_status_score", prefix2, scoreSpan)
 		if runErr != nil || !bounded {
@@ -670,7 +671,7 @@ func TestCompoundIndexPrefixRangeZeroAllocsWarm(t *testing.T) {
 		t.Fatalf("warm compound prefix-range scan allocated %.2f times, want 0", allocs)
 	}
 
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		var runErr error
 		masks, bounded, runErr = snap.AppendIndexRangeCandidateMasksInto(masks[:0], &ws, "region_status_score", leadSpan)
 		if runErr != nil || !bounded {
@@ -1068,7 +1069,7 @@ func TestCompoundIndexPrefixRangeMaxTermsDeclinesPreservingDst(t *testing.T) {
 	if gotRows != uint64(total) {
 		t.Fatalf("unbounded prefix rows = %d, want %d", gotRows, total)
 	}
-	allocs := testing.AllocsPerRun(5, func() {
+	allocs := alloctest.PerRun(5, func() {
 		unbounded, uBounded, uErr = snap.AppendIndexPrefixCandidateMasksUnboundedInto(unbounded[:0], &bsc, "region_score", us)
 		if uErr != nil || !uBounded {
 			t.Fatalf("warm unbounded prefix = (%v,%v)", uBounded, uErr)
@@ -1489,7 +1490,7 @@ func TestCompoundIndexTruncatedPrefixUniqueLifecycleVerifyAndZeroAlloc(t *testin
 			}
 		}},
 	} {
-		if allocs := testing.AllocsPerRun(100, tc.fn); allocs != 0 {
+		if allocs := alloctest.PerRun(100, tc.fn); allocs != 0 {
 			t.Fatalf("warm %s allocated %.2f allocs/op, want 0", tc.name, allocs)
 		}
 	}

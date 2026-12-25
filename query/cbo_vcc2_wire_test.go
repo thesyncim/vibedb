@@ -4,6 +4,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -96,12 +97,12 @@ func TestCBOWireVCC2CorrelationPreventsCollapseAndZeroAlloc(t *testing.T) {
 			pCorr.Nodes[pCorr.Root].EstRows, pIndep.Nodes[pIndep.Root].EstRows)
 	}
 
-	if a := testing.AllocsPerRun(200, func() {
+	if a := alloctest.PerRun(200, func() {
 		_, _ = OptimizeJoinOrder(inIndep, sc)
 	}); a != 0 {
 		t.Fatalf("warm OptimizeJoinOrder (nil Correlation) allocated %.2f allocs/run, want 0", a)
 	}
-	if a := testing.AllocsPerRun(200, func() {
+	if a := alloctest.PerRun(200, func() {
 		_, _ = OptimizeJoinOrder(inCorr, sc)
 	}); a != 0 {
 		t.Fatalf("warm OptimizeJoinOrder (with Correlation) allocated %.2f allocs/run, want 0", a)

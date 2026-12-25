@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
@@ -694,7 +695,7 @@ func TestFilePrimaryResolverAllocatesZero(t *testing.T) {
 		found  bool
 		runErr error
 	)
-	hitAllocs := testing.AllocsPerRun(1_000, func() {
+	hitAllocs := alloctest.PerRun(1_000, func() {
 		out, found, runErr = collection.resolvePrimaryGraph(
 			buffer[:0], state, target,
 		)
@@ -705,7 +706,7 @@ func TestFilePrimaryResolverAllocatesZero(t *testing.T) {
 	if hitAllocs != 0 {
 		t.Fatalf("primary hit allocations = %v, want 0", hitAllocs)
 	}
-	missAllocs := testing.AllocsPerRun(1_000, func() {
+	missAllocs := alloctest.PerRun(1_000, func() {
 		out, found, runErr = collection.resolvePrimaryGraph(
 			buffer[:0], state, absent,
 		)

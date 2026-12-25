@@ -3,6 +3,8 @@ package durable
 import (
 	"errors"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func requireClosedWriteBatch(t *testing.T, batch *WriteBatch) {
@@ -482,7 +484,7 @@ func TestCheckpointGroupBatchOwnerReleasedOnCallbackErrorOrPanic(t *testing.T) {
 func TestWriteBatchOwnerWrapperHasOneWarmedAllocation(t *testing.T) {
 	collection, _ := openBatchTable(t, testBatchOptions(8))
 	callback := func(*WriteBatch) error { return nil }
-	allocations := testing.AllocsPerRun(1_000, func() {
+	allocations := alloctest.PerRun(1_000, func() {
 		if err := collection.Update(callback); err != nil {
 			panic(err)
 		}
@@ -516,7 +518,7 @@ func TestPrivateUpdateReusesBatchOwnerWithoutAllocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	noop := func(*WriteBatch) error { return nil }
-	allocations := testing.AllocsPerRun(1_000, func() {
+	allocations := alloctest.PerRun(1_000, func() {
 		if err := collection.updatePrimaryBatchPrivate(noop); err != nil {
 			panic(err)
 		}
@@ -589,7 +591,7 @@ func TestApplyWritesReusesPrivateHandle(t *testing.T) {
 		}
 		return nil, nil, false, false
 	}
-	if got := testing.AllocsPerRun(100, func() {
+	if got := alloctest.PerRun(100, func() {
 		if err := c.ApplyWrites(next); err != nil {
 			panic(err)
 		}

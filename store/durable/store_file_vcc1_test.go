@@ -10,6 +10,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -204,7 +205,7 @@ func TestDurableVCC1ZeroAllocs(t *testing.T) {
 		{"DeltaDecode", func() { dstI, _ = dv.DecodeInto(dstI[:0], created, &vsc) }},
 		{"FilterFDEq", func() { dstR, _ = idx.FilterFDEqInto(dstR[:0], "/country", "/currency", target, nil, &vsc) }},
 	} {
-		if a := testing.AllocsPerRun(50, tc.fn); a != 0 {
+		if a := alloctest.PerRun(50, tc.fn); a != 0 {
 			t.Fatalf("%s: got %.2f allocs/run, want 0", tc.name, a)
 		}
 	}

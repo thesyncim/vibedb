@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibejson"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestEvalArrayQuantZeroAlloc(t *testing.T) {
@@ -49,7 +51,7 @@ func TestEvalArrayQuantZeroAlloc(t *testing.T) {
 		t.Fatal(err)
 	}
 	left := scalar{kind: kindString, sval: "missing"}
-	allocs := testing.AllocsPerRun(1000, func() {
+	allocs := alloctest.PerRun(1000, func() {
 		if evalArrayQuant(plainDoc.Node(), left, Eq, false) {
 			t.Fatal("unexpected match")
 		}

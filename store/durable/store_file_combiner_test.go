@@ -6,6 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestCombinerAndJournalGroupSOTA(t *testing.T) {
@@ -61,7 +63,7 @@ func TestCombinerAndJournalGroupSOTA(t *testing.T) {
 		t.Fatalf("caller buffer mutated: got %q want %q", val, wantVal)
 	}
 	if !raceDetectorEnabled {
-		if a := testing.AllocsPerRun(200, func() {
+		if a := alloctest.PerRun(200, func() {
 			created, _, err := coll.submitPrimaryMutation(primaryMutationPut, key, val)
 			if err != nil || !created {
 				t.Fatalf("submit failed: created=%v err=%v", created, err)
@@ -87,7 +89,7 @@ func TestCombinerAndJournalGroupSOTA(t *testing.T) {
 	if err := tbl.journalGroupAwait(t1); err != nil {
 		t.Fatalf("journalGroupAwait failed: %v", err)
 	}
-	if a := testing.AllocsPerRun(200, func() {
+	if a := alloctest.PerRun(200, func() {
 		if err := tbl.journalGroupAwait(t1); err != nil {
 			t.Fatal(err)
 		}

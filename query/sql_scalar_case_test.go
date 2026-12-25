@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -182,7 +183,7 @@ func TestSQLScalarCasePostgreSQLTypedCommonTypeValuesSchemaAndWarmAllocation(t *
 		}
 	}
 	run()
-	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
 		t.Fatalf("warmed typed CASE execution allocated %.2f/run, want zero", allocs)
 	}
 }
@@ -313,7 +314,7 @@ func TestSQLScalarCaseTypedParameterInferenceExecutionAndWarmAllocation(t *testi
 		}
 	}
 	run()
-	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
 		t.Fatalf("warmed typed CASE parameter execution allocated %.2f/run", allocs)
 	}
 }
@@ -667,7 +668,7 @@ func TestSQLScalarCaseSimpleStaticWarmZeroAllocCancellationAndRecovery(t *testin
 		}
 	}
 	run()
-	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
 		t.Fatalf("warmed static simple CASE allocated %.2f/run", allocs)
 	}
 
@@ -833,7 +834,7 @@ func TestSQLScalarCasePreparedWarmZeroAllocAndBudgetRelease(t *testing.T) {
 		}
 	}
 	run()
-	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
 		t.Fatalf("warmed CASE allocated %.2f/run", allocs)
 	}
 
@@ -901,7 +902,7 @@ func TestSQLScalarCaseGroupedConstantCardinalityHeapAndDurable(t *testing.T) {
 		}
 	}
 	run()
-	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
 		t.Fatalf("warmed grouped constant CASE allocated %.2f/run", allocs)
 	}
 }
@@ -989,7 +990,7 @@ func TestSQLScalarCaseClearsBorrowedLazySlotsOnEveryBoundary(t *testing.T) {
 		}
 	}
 	run()
-	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
 		t.Fatalf("warmed CASE branch switching allocated %.2f/run", allocs)
 	}
 }
@@ -1141,7 +1142,7 @@ func TestSQLScalarCaseSearchedLikeRegexWarmZeroAlloc(t *testing.T) {
 		}
 	}
 	run()
-	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
 		t.Fatalf("warmed LIKE/regex CASE allocated %.2f/run", allocs)
 	}
 }

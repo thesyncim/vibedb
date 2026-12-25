@@ -3,6 +3,7 @@ package query
 import (
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 )
 
@@ -132,7 +133,7 @@ func TestPGFTSFuncCacheParityAndZeroAllocs(t *testing.T) {
 	for range 4 {
 		run()
 	}
-	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
 		t.Fatalf("warm evalPGFTSFunc+evalTSMatch allocs=%.2f, want 0", allocs)
 	}
 }

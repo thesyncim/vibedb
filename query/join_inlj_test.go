@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -855,7 +856,7 @@ func TestINLJWarmExecutionZeroAllocs(t *testing.T) {
 				t.Fatal("expected 1 row on warmup")
 			}
 
-			allocs := testing.AllocsPerRun(50, func() {
+			allocs := alloctest.PerRun(50, func() {
 				c, runErr := stmt.RunInto(&exec, src, tc.args)
 				if runErr != nil {
 					t.Fatalf("RunInto: %v", runErr)

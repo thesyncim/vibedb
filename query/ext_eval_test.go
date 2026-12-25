@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/ext"
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -342,7 +343,7 @@ func TestExtSQLZeroAlloc(t *testing.T) {
 				}
 			}
 
-			allocs := testing.AllocsPerRun(50, func() {
+			allocs := alloctest.PerRun(50, func() {
 				if _, err := stmt.RunInto(&exec, seg, nil); err != nil {
 					panic(err)
 				}

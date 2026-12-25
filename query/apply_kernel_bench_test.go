@@ -1,6 +1,10 @@
 package query
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
+)
 
 type applyBenchmarkSource struct{ cells []Cell }
 
@@ -124,7 +128,7 @@ func TestApplyKernelWarmExecutionAllocations(t *testing.T) {
 			}
 			var result ApplyResult
 			var err error
-			allocations := testing.AllocsPerRun(100, func() {
+			allocations := alloctest.PerRun(100, func() {
 				result, err = kernel.Run(source, program, test.options)
 			})
 			if err != nil || result.Rows() != test.wantRows {

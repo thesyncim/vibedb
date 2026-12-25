@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -459,7 +460,7 @@ func TestFilePackedIntegerExtremaSingleAggregateEmptyFallbackAndWarmAllocations(
 		}
 	}
 	warm()
-	if allocs := testing.AllocsPerRun(100, warm); allocs != 0 {
+	if allocs := alloctest.PerRun(100, warm); allocs != 0 {
 		t.Fatalf("warmed extrema allocations=%v, want 0", allocs)
 	}
 }

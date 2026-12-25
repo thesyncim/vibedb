@@ -2,6 +2,8 @@ package query
 
 import (
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestLateMatScratchLeaseWarmZeroAllocAndCap(t *testing.T) {
@@ -13,17 +15,17 @@ func TestLateMatScratchLeaseWarmZeroAllocAndCap(t *testing.T) {
 	gb := acquireLateMatGroupByScratch()
 	releaseLateMatGroupByScratch(gb)
 
-	if a := testing.AllocsPerRun(200, func() {
+	if a := alloctest.PerRun(200, func() {
 		releaseLateMatScratch(acquireLateMatScratch())
 	}); a != 0 {
 		t.Fatalf("lateMatScratchPool warm allocs = %.2f, want 0", a)
 	}
-	if a := testing.AllocsPerRun(200, func() {
+	if a := alloctest.PerRun(200, func() {
 		releaseLateMatAggScratch(acquireLateMatAggScratch())
 	}); a != 0 {
 		t.Fatalf("lateMatAggScratchPool warm allocs = %.2f, want 0", a)
 	}
-	if a := testing.AllocsPerRun(200, func() {
+	if a := alloctest.PerRun(200, func() {
 		releaseLateMatGroupByScratch(acquireLateMatGroupByScratch())
 	}); a != 0 {
 		t.Fatalf("lateMatGroupByScratchPool warm allocs = %.2f, want 0", a)

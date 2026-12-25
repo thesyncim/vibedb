@@ -7,6 +7,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -138,7 +139,7 @@ func TestMultiSlotOverlayUnitAndCorrupt(t *testing.T) {
 
 	// 5. Verify warm zero-alloc on multiSlot pooled scratch (after warmup).
 	buf := make([]uint16, 0, nKeys)
-	if allocs := testing.AllocsPerRun(20, func() {
+	if allocs := alloctest.PerRun(20, func() {
 		out, err := overlay.appendLatestBucketRecordsUnordered(buf[:0], bucket, gen)
 		if err != nil || len(out) != nKeys {
 			t.Fatalf("multiSlot unordered: len=%d err=%v", len(out), err)

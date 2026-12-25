@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func projectionFixture(n int) (*plan, []string) {
@@ -52,7 +54,7 @@ func TestColumnarProjectionBinding(t *testing.T) {
 		if !slices.Equal(got, want) {
 			t.Fatalf("projection %v want %v", got, want)
 		}
-		if a := testing.AllocsPerRun(30, func() { p.buildColumnarProjection(names, &sc) }); a != 0 {
+		if a := alloctest.PerRun(30, func() { p.buildColumnarProjection(names, &sc) }); a != 0 {
 			t.Fatal(a)
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -173,7 +174,7 @@ func TestLeafDirectoryLCIZeroAllocWarm(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	allocs := testing.AllocsPerRun(500, func() {
+	allocs := alloctest.PerRun(500, func() {
 		var ok bool
 		var rerr error
 		buf, ok, rerr = snap.AppendRaw(buf[:0], key)
@@ -188,7 +189,7 @@ func TestLeafDirectoryLCIZeroAllocWarm(t *testing.T) {
 	router := table.primaryRouter.Load()
 	gen := snap.state.root.Generation
 	var sink storeio.ResidentPrimaryRoute
-	routeAllocs := testing.AllocsPerRun(500, func() {
+	routeAllocs := alloctest.PerRun(500, func() {
 		sink, _ = table.routePrimaryWithLCI(snap.state.root.StoreID, router, gen, key)
 	})
 	_ = sink
@@ -559,7 +560,7 @@ func TestLeafDirLCITailAppendParity(t *testing.T) {
 	}
 	// Verify warm routePrimaryWithLCI executes with 0 allocs/op.
 	k := []byte(benchReadKey(count / 2))
-	allocs := testing.AllocsPerRun(200, func() {
+	allocs := alloctest.PerRun(200, func() {
 		_, _ = table.routePrimaryWithLCI(storeID, router, gen, k)
 	})
 	if allocs != 0 {

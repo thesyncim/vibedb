@@ -5,6 +5,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestHeavyKeeperZipfianPrecisionAndL1Size(t *testing.T) {
@@ -162,7 +164,7 @@ func TestHeavyKeeperZeroAllocsWarm(t *testing.T) {
 	dst = hk.TopKInto(dst)
 	snap = hk.MarshalAppend(snap[:0])
 
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		hk.Add(7)
 		hk.Delete(7)
 		_ = hk.Estimate(7)

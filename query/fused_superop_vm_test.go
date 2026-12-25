@@ -6,6 +6,8 @@ import (
 	"math/rand"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func packOffsetsTest(vals []uint64, bw uint8) []byte {
@@ -395,7 +397,7 @@ func TestFusedSuperopZeroAllocsWarm(t *testing.T) {
 		if _, err := prog.Execute(&batch, &sc); err != nil {
 			t.Fatal(err)
 		}
-		allocs := testing.AllocsPerRun(50, func() {
+		allocs := alloctest.PerRun(50, func() {
 			if _, err := prog.Execute(&batch, &sc); err != nil {
 				t.Fatal(err)
 			}

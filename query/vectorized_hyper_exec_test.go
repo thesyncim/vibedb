@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"unsafe"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestHyperExecStructsPointerFree(t *testing.T) {
@@ -482,7 +484,7 @@ func TestHyperExecWarmZeroAllocs(t *testing.T) {
 
 	for _, tc := range checks {
 		tc.fn() // warm
-		allocs := testing.AllocsPerRun(20, tc.fn)
+		allocs := alloctest.PerRun(20, tc.fn)
 		if allocs != 0 {
 			t.Fatalf("%s allocated %.2f times/run warm, want 0.00", tc.name, allocs)
 		}

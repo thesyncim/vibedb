@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -180,7 +181,7 @@ func TestBulkDMLExecutorWarmZeroAllocs(t *testing.T) {
 	sc.ExplainBuf = make([]byte, 0, 192)
 
 	// Warm M2 + Explain path.
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		res, err := exec.UpdateColumns(&sc.Mask, muts, 10, &sc)
 		if err != nil {
 			t.Fatal(err)
@@ -194,7 +195,7 @@ func TestBulkDMLExecutorWarmZeroAllocs(t *testing.T) {
 	}
 
 	// Warm Tier 0 DeleteRange + O(1) RollbackTx cycle.
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		res, err := exec.DeleteRange(0, 511, 20, &sc)
 		if err != nil || res.LeavesDropped != 2 {
 			t.Fatalf("res=%+v err=%v", res, err)
@@ -208,7 +209,7 @@ func TestBulkDMLExecutorWarmZeroAllocs(t *testing.T) {
 
 	// Warm AcquireSnapshot + Index lookup.
 	var liveDst = make([]uint32, 0, 128)
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		snap := exec.AcquireSnapshot(1)
 		var err error
 		liveDst, _, _, err = snap.LookupIndexLiveInto(0, 1, liveDst[:0], &sc.BM)

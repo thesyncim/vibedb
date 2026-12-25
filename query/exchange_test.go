@@ -3,6 +3,7 @@ package query
 import (
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -64,7 +65,7 @@ func TestExchangeMergerOrderWindowAndZeroAllocsWarm(t *testing.T) {
 	// Warm zero-alloc gate: k-way merge + materialize + top-K sort.
 	kDst := make([]Cell, 0, 8)
 	vDst := make([]Cell, 0, 8)
-	mergeAllocs := testing.AllocsPerRun(200, func() {
+	mergeAllocs := alloctest.PerRun(200, func() {
 		m.Reset(order, 3)
 		m.AddRun(0, r0, 3)
 		m.AddRun(1, r1, 3)
@@ -84,7 +85,7 @@ func TestExchangeMergerOrderWindowAndZeroAllocsWarm(t *testing.T) {
 	if len(posOut) != 4 || posOut[0] != 1 || posOut[1] != 5 || posOut[2] != 3 || posOut[3] != 7 {
 		t.Fatalf("ExchangeTopKPositions = %v, want [1 5 3 7]", posOut)
 	}
-	sortAllocs := testing.AllocsPerRun(200, func() {
+	sortAllocs := alloctest.PerRun(200, func() {
 		posOut = ExchangeTopKPositions(sortCols, 8, 4, sortOrder, &scratch)
 		if len(posOut) != 4 {
 			t.Fatal("unexpected len")

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 )
 
@@ -555,7 +556,7 @@ func TestRegexpLiteralCountZeroAllocWarm(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		if _, err := stmt.RunInto(&exec, seg, nil); err != nil {
 			t.Fatal(err)
 		}

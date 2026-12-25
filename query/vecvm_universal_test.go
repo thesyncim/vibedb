@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestUniversalVecVMStructsPointerFree(t *testing.T) {
@@ -405,7 +407,7 @@ func TestUniversalVecVMWarmZeroAllocs(t *testing.T) {
 		t.Fatal(err)
 	}
 	selBuf := vm.FilterInto(nil, 4, batch.Rows)
-	if allocs := testing.AllocsPerRun(50, func() {
+	if allocs := alloctest.PerRun(50, func() {
 		if err := vm.EvalBatch(&prog, &batch); err != nil {
 			panic(err)
 		}
@@ -417,7 +419,7 @@ func TestUniversalVecVMWarmZeroAllocs(t *testing.T) {
 	gb := NewUniversalGroupBy(2048, false)
 	gbCols := []UVecReg{batch.Cols[0], batch.Cols[1]}
 	gb.AddBatch(gbCols, &batch.Cols[0], batch.Rows, selBuf, batch.StrArena)
-	if allocs := testing.AllocsPerRun(50, func() {
+	if allocs := alloctest.PerRun(50, func() {
 		gb.Reset(2048)
 		gb.AddBatch(gbCols, &batch.Cols[0], batch.Rows, selBuf, batch.StrArena)
 	}); allocs != 0 {

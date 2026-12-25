@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 )
 
@@ -117,7 +118,7 @@ func TestVisitVRT1FixedInt64ColumnsParityAndZeroAllocs(t *testing.T) {
 
 	// Warm streaming must allocate 0 B/0.
 	var totalSum int64
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		totalSum = 0
 		r, h, verr := snap.VisitVRT1FixedInt64Columns(
 			schema, colIdxs, &sc,

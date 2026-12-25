@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestHCSStructsPointerFree(t *testing.T) {
@@ -325,7 +327,7 @@ func TestHCS1LeafBytesPerRowAndZeroAllocMerge(t *testing.T) {
 	if !dst.HasExactDist || dst.ExactDistinct != 100_000_000 || dst.Count != 100_000_000 {
 		t.Fatalf("unexpected merged 100M-row moments: %+v", dst)
 	}
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		MergeMomentsSlice(&dst, leaves)
 	})
 	if allocs != 0 {
@@ -530,7 +532,7 @@ func TestHCSMergeScratchParityAndZeroAllocColdDecode(t *testing.T) {
 				{"MarshalHCS1Append", func() { encBuf = MarshalHCS1Append(encBuf[:0], refLeaf) }},
 			} {
 				tc.fn()
-				allocs := testing.AllocsPerRun(50, tc.fn)
+				allocs := alloctest.PerRun(50, tc.fn)
 				if allocs != 0 {
 					t.Fatalf("%s/%s allocated %.2f allocs/run, want 0.00", name, tc.label, allocs)
 				}

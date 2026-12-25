@@ -5,6 +5,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -172,7 +173,7 @@ func TestCBOWarmZeroAllocs(t *testing.T) {
 	check := func(name string, fn func()) {
 		t.Helper()
 		fn()
-		if allocs := testing.AllocsPerRun(100, fn); allocs != 0 {
+		if allocs := alloctest.PerRun(100, fn); allocs != 0 {
 			t.Fatalf("%s allocs/run = %.2f, want 0", name, allocs)
 		}
 	}
@@ -283,7 +284,7 @@ func TestCBOSelectivityANDWithFDAndCorrelationDamping(t *testing.T) {
 	}
 
 	// Warm zero-alloc gate with non-nil FDGraph.
-	if allocs := testing.AllocsPerRun(200, func() {
+	if allocs := alloctest.PerRun(200, func() {
 		_ = CBOSelectivityANDWithFD(&stats, fds, 7, []CBOPredicate{pCity, pState, pCountry})
 		_ = ChooseAccessPathWithFD(&stats, fds, 7, []CBOPredicate{pCity, pState, pCountry}, caps, params)
 	}); allocs != 0 {

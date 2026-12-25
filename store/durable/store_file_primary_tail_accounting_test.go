@@ -3,6 +3,8 @@ package durable
 import (
 	"errors"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestPrimaryTailRouterHistoryChargeAndReaderFence(t *testing.T) {
@@ -197,7 +199,7 @@ func TestPrimaryTailFenceRetryAndExhaustion(t *testing.T) {
 		}
 	}
 	table.primaryTailSplit = nil
-	if got := testing.AllocsPerRun(100, func() {
+	if got := alloctest.PerRun(100, func() {
 		fresh := s.unusedFences(table.primaryTailSplit)
 		for range 2 {
 			b := fresh.take(len(s.fences) / 2)

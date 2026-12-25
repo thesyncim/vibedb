@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson/document"
 )
@@ -306,7 +307,7 @@ func TestColumnBatchZeroAllocsSteadyState(t *testing.T) {
 				}
 			}
 
-			allocs := testing.AllocsPerRun(20, func() {
+			allocs := alloctest.PerRun(20, func() {
 				cur, err := stmt.RunInto(&exec, src, nil)
 				if err != nil {
 					panic(err)

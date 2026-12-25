@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -190,7 +191,7 @@ func TestDurableBSITopKZeroAllocs(t *testing.T) {
 		{"CompoundCountSum", func() { _, _, _, _ = CompoundCountSum(dPreds, iPreds, prView, &tsc) }},
 		{"CompoundCountDistinct", func() { _ = CompoundCountDistinct(dPreds, iPreds, cView, &tsc) }},
 	} {
-		if a := testing.AllocsPerRun(50, c.fn); a != 0 {
+		if a := alloctest.PerRun(50, c.fn); a != 0 {
 			t.Fatalf("%s: got %.2f allocs/run, want 0", c.name, a)
 		}
 	}

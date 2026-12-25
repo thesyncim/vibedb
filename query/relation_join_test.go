@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -303,7 +304,7 @@ func TestRelationJoinNestedOperandPlaceholderBasesAndPreparedReuse(t *testing.T)
 		}
 	}
 	run()
-	if got := testing.AllocsPerRun(50, run); got != 0 {
+	if got := alloctest.PerRun(50, run); got != 0 {
 		t.Fatalf("placeholder relation join warmed allocations = %.2f, want 0", got)
 	}
 }
@@ -427,7 +428,7 @@ func TestRelationJoinMergedUsingOwnsEscapedDecodedStrings(t *testing.T) {
 		}
 	}
 	run()
-	if got := testing.AllocsPerRun(50, run); got != 0 {
+	if got := alloctest.PerRun(50, run); got != 0 {
 		t.Fatalf("escaped merged USING warmed allocations = %.2f, want 0", got)
 	}
 }
@@ -644,7 +645,7 @@ func TestRelationJoinWarmExecutionAllocations(t *testing.T) {
 			}
 		}
 		run()
-		if got := testing.AllocsPerRun(50, run); got != 0 {
+		if got := alloctest.PerRun(50, run); got != 0 {
 			t.Fatalf("%q warmed allocations = %.2f, want 0", src, got)
 		}
 	}

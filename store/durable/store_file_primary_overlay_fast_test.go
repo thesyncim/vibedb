@@ -7,6 +7,7 @@ import (
 	"runtime/pprof"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/benchcorpus"
 )
 
@@ -70,7 +71,7 @@ func TestASCIICanonParityAndZeroAllocs(t *testing.T) {
 		}
 	}
 	sample := docs[0].JSON
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		_, _, ok := tryCanonicalizeASCIIObject(dst[:0], sample, asciiCanonMaxDepth)
 		if !ok {
 			t.Fatal("expected fast path")

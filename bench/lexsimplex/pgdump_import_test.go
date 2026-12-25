@@ -1147,7 +1147,7 @@ func checkDurabilityArtifacts(t *testing.T, dir string) int64 {
 		".vspv":              false,
 		".vtrgm":             false,
 		".vrng":              false,
-		".vfts":              false,
+		".vbp1":              false,
 		"sql_functions.json": false,
 	}
 	var totalBytes int64

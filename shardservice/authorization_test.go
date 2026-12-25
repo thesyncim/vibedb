@@ -3,6 +3,7 @@ package shardservice
 import (
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/exchange"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -218,7 +219,7 @@ func TestSealedRequestCapabilityIgnoresCallerExecutionMode(t *testing.T) {
 			t.Fatalf("request=%+v capability=%x present=%t want=%x", check.request, got, ok, check.want)
 		}
 	}
-	if allocations := testing.AllocsPerRun(1000, func() {
+	if allocations := alloctest.PerRun(1000, func() {
 		got, ok := sealedRequestCapability(&checks[1].request)
 		if !ok || got != serviceauthz.CapabilityDataWrite {
 			panic("classification changed")
@@ -237,7 +238,7 @@ func TestShardAuthorizationHotCheckAllocationFree(t *testing.T) {
 	)
 	connection := &shardConn{peer: gateway, authorization: gate}
 	request := &ShardRequest{Authority: serviceauthz.Authority{Node: client, Generation: 9}, SQL: "SELECT 1"}
-	if allocations := testing.AllocsPerRun(1000, func() {
+	if allocations := alloctest.PerRun(1000, func() {
 		if !connection.authorize(request) {
 			panic("authorization changed")
 		}

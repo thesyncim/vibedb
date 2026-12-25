@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/colview"
 )
 
@@ -444,7 +445,7 @@ func TestDynamicTopKZeroAllocsWarm(t *testing.T) {
 	checkZero := func(name string, fn func()) {
 		t.Helper()
 		fn() // warm
-		allocs := testing.AllocsPerRun(50, fn)
+		allocs := alloctest.PerRun(50, fn)
 		if allocs != 0 {
 			t.Fatalf("%s: allocs/run = %.2f, want 0", name, allocs)
 		}

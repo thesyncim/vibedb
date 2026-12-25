@@ -4,6 +4,8 @@ import (
 	"math"
 	"math/rand/v2"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestSafeBoundCodecAndFailClosed(t *testing.T) {
@@ -82,7 +84,7 @@ func TestSafeBoundCodecAndFailClosed(t *testing.T) {
 
 	// Warm zero-alloc marshal gate.
 	skew := BuildSafeBoundFromDegrees(cases[2].degs)
-	if allocs := testing.AllocsPerRun(200, func() {
+	if allocs := alloctest.PerRun(200, func() {
 		out, err := skew.AppendMarshal(buf[:0])
 		if err != nil || len(out) == 0 {
 			t.Fatal("marshal failed")
@@ -412,21 +414,21 @@ func TestChooseJoinOrderSafeBoundAndZeroAllocs(t *testing.T) {
 		order, cost, EstimateBinaryJoinBound(sSkew, sSkew))
 
 	// Strict zero-alloc warm gates.
-	if a := testing.AllocsPerRun(500, func() {
+	if a := alloctest.PerRun(500, func() {
 		if EstimateBinaryJoinBound(sSkew, sPK) == 0 {
 			t.Fatal("zero bound")
 		}
 	}); a != 0 {
 		t.Fatalf("EstimateBinaryJoinBound allocs=%.2f, want 0", a)
 	}
-	if a := testing.AllocsPerRun(500, func() {
+	if a := alloctest.PerRun(500, func() {
 		if EstimateMultiWayJoinBound(&q) == 0 {
 			t.Fatal("zero bound")
 		}
 	}); a != 0 {
 		t.Fatalf("EstimateMultiWayJoinBound allocs=%.2f, want 0", a)
 	}
-	if a := testing.AllocsPerRun(500, func() {
+	if a := alloctest.PerRun(500, func() {
 		ord, _ := ChooseJoinOrderSafeBound(&q, orderBuf[:0])
 		if len(ord) != 3 {
 			t.Fatal("bad len")

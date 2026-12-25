@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestAggregateHavingHiddenDependencies(t *testing.T) {
@@ -91,7 +93,7 @@ func TestAggregateHavingWarmBudgetsAndReuse(t *testing.T) {
 	}
 	run()
 	run()
-	if allocations := testing.AllocsPerRun(100, run); allocations != 0 {
+	if allocations := alloctest.PerRun(100, run); allocations != 0 {
 		t.Fatalf("warm allocations=%g", allocations)
 	}
 	exec.Options.IntermediateBytes = 1

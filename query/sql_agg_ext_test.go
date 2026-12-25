@@ -5,6 +5,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
@@ -122,7 +123,7 @@ func TestExtAggAndDistinctOnWarmedZeroAlloc(t *testing.T) {
 			run()
 			run()
 			run()
-			if allocs := testing.AllocsPerRun(50, run); allocs != 0 {
+			if allocs := alloctest.PerRun(50, run); allocs != 0 {
 				t.Fatalf("%s allocated %.1f times per run, want 0", tc.name, allocs)
 			}
 		})

@@ -3,6 +3,7 @@ package durable
 import (
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -80,7 +81,7 @@ func TestPrimaryCurrentScanOverlayCaptureCleanAndDirty(t *testing.T) {
 	}
 	releasePrimaryCurrentScanOverlayCapture(got)
 
-	allocs := testing.AllocsPerRun(200, func() {
+	allocs := alloctest.PerRun(200, func() {
 		c, cErr := capturePrimaryCurrentScanOverlay(nil, overlay, 1, 2)
 		if cErr != nil || c != nil {
 			t.Fatalf("warm clean capture failed: %v %v", c, cErr)

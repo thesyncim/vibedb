@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibejson"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestAppendTypedCells(t *testing.T) {
@@ -30,7 +32,7 @@ func TestAppendTypedCells(t *testing.T) {
 func TestMaterializedWholeDocumentBorrowsPayloadWithoutAllocations(t *testing.T) {
 	raw := []byte(`{"id":"example","name":"Alex","team":"Engineering","score":92,"active":true}`)
 	var cell Cell
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		var err error
 		cell, err = ParseJSONCell(raw)
 		if err != nil {

@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func openSyncGroupCommitTable(t testing.TB, opts Options) (*Table, string) {
@@ -553,7 +555,7 @@ func TestValidatePrimaryMutationPayloadTypedRowAllocs(t *testing.T) {
 		t.Fatal(err)
 	}
 	request := &primaryMutationRequest{kind: primaryMutationPut, key: []byte("k"), value: row}
-	if n := testing.AllocsPerRun(100, func() {
+	if n := alloctest.PerRun(100, func() {
 		if err := tbl.validatePrimaryMutationPayload(request); err != nil {
 			t.Fatal(err)
 		}

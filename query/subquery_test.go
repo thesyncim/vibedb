@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -255,7 +256,7 @@ func TestSQLSubqueryWarmExecutionIsAllocationFree(t *testing.T) {
 	}
 	run()
 	run()
-	if got := testing.AllocsPerRun(50, run); got != 0 {
+	if got := alloctest.PerRun(50, run); got != 0 {
 		t.Fatalf("warmed subquery allocated %.1f times per run, want 0", got)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -215,7 +216,7 @@ func TestTableVRS1ZeroAllocs(t *testing.T) {
 	tBytes := make([]byte, 0, 4096)
 	tSpans := make([][]byte, 0, rows)
 
-	if a := testing.AllocsPerRun(200, func() {
+	if a := alloctest.PerRun(200, func() {
 		if _, ok, err := idx.LookupInt64Key(177); err != nil || !ok {
 			t.Fatal(ok, err)
 		}
@@ -233,7 +234,7 @@ func TestTableVRS1ZeroAllocs(t *testing.T) {
 	}); a != 0 {
 		t.Fatalf("point read ops allocs=%v want=0", a)
 	}
-	if a := testing.AllocsPerRun(100, func() {
+	if a := alloctest.PerRun(100, func() {
 		var err error
 		ids, nulls, err = idx.ProjectInt64ColumnInto(ids[:0], nulls[:0], 0)
 		if err != nil || len(ids) != rows {

@@ -4,6 +4,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -125,7 +126,7 @@ func TestVCC2CBOCorrelationAccuracyAndMSTExtract(t *testing.T) {
 	}
 
 	// 8. Strict warm 0.00 allocs/run.
-	allocs := testing.AllocsPerRun(500, func() {
+	allocs := alloctest.PerRun(500, func() {
 		if got := EstimateJointSelectivity(g, preds3); got <= 0 {
 			t.Fatal("unexpected zero selectivity")
 		}
@@ -224,7 +225,7 @@ func TestAdaptiveMorselReoptAndZeroAllocs(t *testing.T) {
 	}
 
 	// Warm 0.00 allocs/run gates across both paths.
-	allocsSparse := testing.AllocsPerRun(50, func() {
+	allocsSparse := alloctest.PerRun(50, func() {
 		res, err := ex.ExecuteJoin(leftSparse, right, cfgSparse, &sc)
 		if err != nil || res.TotalMatches != wantSparse {
 			t.Fatal("warm sparse failed")
@@ -233,7 +234,7 @@ func TestAdaptiveMorselReoptAndZeroAllocs(t *testing.T) {
 	if allocsSparse != 0 {
 		t.Fatalf("AdaptiveMorsel sparse warm allocs = %.2f, want 0", allocsSparse)
 	}
-	allocsFlip := testing.AllocsPerRun(50, func() {
+	allocsFlip := alloctest.PerRun(50, func() {
 		res, err := ex.ExecuteJoin(leftDense, right, cfgFlip, &sc)
 		if err != nil || res.TotalMatches != wantDense {
 			t.Fatal("warm flip failed")

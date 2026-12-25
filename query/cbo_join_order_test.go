@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -341,7 +342,7 @@ func TestCBOJoinOrderWarmZeroAllocs(t *testing.T) {
 		if _, ok := OptimizeJoinOrder(in, sc); !ok {
 			t.Fatalf("n=%d warmup failed", n)
 		}
-		allocs := testing.AllocsPerRun(50, func() {
+		allocs := alloctest.PerRun(50, func() {
 			if _, ok := OptimizeJoinOrder(in, sc); !ok {
 				panic("OptimizeJoinOrder failed")
 			}
@@ -357,7 +358,7 @@ func TestCBOJoinOrderWarmZeroAllocs(t *testing.T) {
 		p := AcquireCBODPScratch()
 		_, _ = OptimizeJoinOrder(in6, p)
 		ReleaseCBODPScratch(p)
-		if allocs := testing.AllocsPerRun(50, func() {
+		if allocs := alloctest.PerRun(50, func() {
 			s := AcquireCBODPScratch()
 			if _, ok := OptimizeJoinOrder(in6, s); !ok {
 				ReleaseCBODPScratch(s)
@@ -437,7 +438,7 @@ func TestOptimizeJoinOrderLEOFedbackAndSafeBound(t *testing.T) {
 	if !ok || planSB.Root < 0 {
 		t.Fatal("OptimizeJoinOrder with SafeBound failed")
 	}
-	if allocs := testing.AllocsPerRun(50, func() {
+	if allocs := alloctest.PerRun(50, func() {
 		_, _ = OptimizeJoinOrder(inSB, sc)
 	}); allocs != 0 {
 		t.Fatalf("OptimizeJoinOrder (SafeBound) allocs = %.2f, want 0.00", allocs)
@@ -469,7 +470,7 @@ func TestOptimizeJoinOrderLEOFedbackAndSafeBound(t *testing.T) {
 	if leoRows <= baseRows*1.5 {
 		t.Fatalf("expected LEO feedback to raise est rows above base: got %.1f vs base %.1f", leoRows, baseRows)
 	}
-	if allocs := testing.AllocsPerRun(50, func() {
+	if allocs := alloctest.PerRun(50, func() {
 		_, _ = OptimizeJoinOrder(inLEO, sc)
 	}); allocs != 0 {
 		t.Fatalf("OptimizeJoinOrder (LEO) allocs = %.2f, want 0.00", allocs)

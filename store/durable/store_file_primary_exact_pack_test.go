@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -127,7 +128,7 @@ func TestStagePackedExactLeavesAllCarriedWritesNothing(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := testing.AllocsPerRun(100, run); got != 0 || wire != nil {
+	if got := alloctest.PerRun(100, run); got != 0 || wire != nil {
 		t.Fatalf("carried members allocated %g objects and reserved %d wire bytes", got, cap(wire))
 	}
 	if sink.packs != 0 {

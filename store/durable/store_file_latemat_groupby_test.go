@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibejson"
 )
@@ -257,7 +258,7 @@ func TestDurableLateMatGroupByZeroAllocs(t *testing.T) {
 		if _, res, err := col.ExecuteLateMatGroupBy(tc.q, key, specs, &gs); err != nil || !res.Handled {
 			t.Fatalf("%s warmup failed: res=%+v err=%v", tc.name, res, err)
 		}
-		allocs := testing.AllocsPerRun(50, func() {
+		allocs := alloctest.PerRun(50, func() {
 			if _, res, err := col.ExecuteLateMatGroupBy(tc.q, key, specs, &gs); err != nil || !res.Handled {
 				t.Fatal("ExecuteLateMatGroupBy failed")
 			}

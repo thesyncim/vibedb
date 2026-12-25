@@ -9,6 +9,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -161,7 +162,7 @@ func TestHashJoinSwissParityAndZeroAllocs(t *testing.T) {
 		if got == 0 {
 			t.Fatalf("%s: unexpected 0 rows", q)
 		}
-		allocs := testing.AllocsPerRun(50, func() {
+		allocs := alloctest.PerRun(50, func() {
 			if _, runErr := stmt.RunInto(&exec, src, nil); runErr != nil {
 				panic(runErr)
 			}

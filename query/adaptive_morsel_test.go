@@ -5,6 +5,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestEddiesFilterParityAndReordering(t *testing.T) {
@@ -131,14 +133,14 @@ func TestEddiesFilterZeroAllocWarm(t *testing.T) {
 	}
 	// Warm up once.
 	ef.EvalAllMorsels(batch, nil)
-	allocsAll := testing.AllocsPerRun(50, func() {
+	allocsAll := alloctest.PerRun(50, func() {
 		ef.Reset()
 		ef.EvalAllMorsels(batch, nil)
 	})
 	if allocsAll != 0 {
 		t.Fatalf("EvalAllMorsels allocated %.2f allocs/run, want 0.00", allocsAll)
 	}
-	allocsOne := testing.AllocsPerRun(200, func() {
+	allocsOne := alloctest.PerRun(200, func() {
 		ef.EvalMorsel(&sub, out)
 	})
 	if allocsOne != 0 {
@@ -269,7 +271,7 @@ func TestAdaptiveGroupByZeroAllocWarm(t *testing.T) {
 	g := NewAdaptiveInt64GroupBy(2048, false)
 	// Warm dense.
 	g.AddInt64Batch(denseKeys, vals, nil)
-	allocsDense := testing.AllocsPerRun(100, func() {
+	allocsDense := alloctest.PerRun(100, func() {
 		g.Reset()
 		g.AddInt64Batch(denseKeys, vals, nil)
 	})
@@ -282,7 +284,7 @@ func TestAdaptiveGroupByZeroAllocWarm(t *testing.T) {
 	if g.Mode() != AdaptiveGroupModeSwiss {
 		t.Fatalf("expected Swiss promotion for sparse keys")
 	}
-	allocsPromoted := testing.AllocsPerRun(100, func() {
+	allocsPromoted := alloctest.PerRun(100, func() {
 		g.Reset()
 		g.AddInt64Batch(sparseKeys, vals, nil)
 	})

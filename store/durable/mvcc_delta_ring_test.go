@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func makeBenchRow(id, seq int, padLen int) []byte {
@@ -410,7 +412,7 @@ func TestMVCCDeltaRingCompressionRatioAndZeroAllocs(t *testing.T) {
 	if _, _, err := ring.GetAt(key, 50, &scratch); err != nil {
 		t.Fatal(err)
 	}
-	readHistAllocs := testing.AllocsPerRun(50, func() {
+	readHistAllocs := alloctest.PerRun(50, func() {
 		if _, found, err := ring.GetAt(key, 50, &scratch); err != nil || !found {
 			t.Fatal(err)
 		}
@@ -419,7 +421,7 @@ func TestMVCCDeltaRingCompressionRatioAndZeroAllocs(t *testing.T) {
 		t.Fatalf("GetAt historical allocs/run = %.2f, want 0", readHistAllocs)
 	}
 
-	readLatestAllocs := testing.AllocsPerRun(50, func() {
+	readLatestAllocs := alloctest.PerRun(50, func() {
 		if _, found, err := ring.GetAt(key, versions, &scratch); err != nil || !found {
 			t.Fatal(err)
 		}
@@ -429,7 +431,7 @@ func TestMVCCDeltaRingCompressionRatioAndZeroAllocs(t *testing.T) {
 	}
 
 	g := uint64(versions + 1)
-	putAllocs := testing.AllocsPerRun(50, func() {
+	putAllocs := alloctest.PerRun(50, func() {
 		writeDigits8(row, 21, g)
 		if err := ring.Put(key, row, g, g-64); err != nil {
 			t.Fatal(err)

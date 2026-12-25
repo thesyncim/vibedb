@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
@@ -428,7 +429,7 @@ func TestRowLockManagerGateWriteBlockingAndZeroAlloc(t *testing.T) {
 	viewOther := testMutationCommandView(t, 1, []byte("row-2"))
 
 	// 1. Unlocked fast path must allocate 0 B/op, 0 allocs/op.
-	allocs := testing.AllocsPerRun(1000, func() {
+	allocs := alloctest.PerRun(1000, func() {
 		if err := mgr.GateWrite(ctx, group, term, RowLockOwnerID{}, viewLocked, time.Second); err != nil {
 			t.Fatal(err)
 		}
@@ -447,7 +448,7 @@ func TestRowLockManagerGateWriteBlockingAndZeroAlloc(t *testing.T) {
 	}
 
 	// 3. GateWrite on an UNLOCKED key in the same active group must STILL allocate 0!
-	allocsOther := testing.AllocsPerRun(1000, func() {
+	allocsOther := alloctest.PerRun(1000, func() {
 		if err := mgr.GateWrite(ctx, group, term, RowLockOwnerID{}, viewOther, time.Second); err != nil {
 			t.Fatal(err)
 		}
@@ -457,7 +458,7 @@ func TestRowLockManagerGateWriteBlockingAndZeroAlloc(t *testing.T) {
 	}
 
 	// 4. GateWrite by the lock owner itself passes with 0 allocs!
-	allocsSelf := testing.AllocsPerRun(1000, func() {
+	allocsSelf := alloctest.PerRun(1000, func() {
 		if err := mgr.GateWrite(ctx, group, term, owner1, viewLocked, time.Second); err != nil {
 			t.Fatal(err)
 		}

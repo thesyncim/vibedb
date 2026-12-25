@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -295,7 +296,7 @@ func TestFileStorePageValidatorPoolsExactPackDecoder(t *testing.T) {
 	if err := validator.validate(page, ref); err != nil {
 		t.Fatalf("validate PagePrimaryExactPack: %v", err)
 	}
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		if err := validator.validate(page, ref); err != nil {
 			t.Fatal(err)
 		}

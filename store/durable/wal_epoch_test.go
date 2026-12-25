@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -88,17 +89,17 @@ func TestWALBackedHashZeroAllocs(t *testing.T) {
 	var cutSink RootVectorCut
 	var commitSink [24]byte
 	var markerSink [16]byte
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		cutSink = walBackedCut(groupID, lineage, 12345)
 	}); allocs != 0 {
 		t.Fatalf("walBackedCut allocs = %.2f, want 0", allocs)
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		commitSink = walBackedRetentionCommitment(groupID, lineage, 12345)
 	}); allocs != 0 {
 		t.Fatalf("walBackedRetentionCommitment allocs = %.2f, want 0", allocs)
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		markerSink = walBackedMarkerID(groupID, lineage)
 	}); allocs != 0 {
 		t.Fatalf("walBackedMarkerID allocs = %.2f, want 0", allocs)

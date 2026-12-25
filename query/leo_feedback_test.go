@@ -5,6 +5,8 @@ import (
 	"math"
 	"sync"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func qError(est, actual float64) float64 {
@@ -168,7 +170,7 @@ func TestLEOWarmZeroAllocs(t *testing.T) {
 	key := MakeLEOKey(1, cm, ps, jh)
 	tbl.RecordCorrelation(key, 5, 100, 100, 5000)
 
-	if allocs := testing.AllocsPerRun(1000, func() {
+	if allocs := alloctest.PerRun(1000, func() {
 		r := tbl.Lookup(key, 5)
 		if !r.Hit {
 			panic("expected hit")
@@ -176,17 +178,17 @@ func TestLEOWarmZeroAllocs(t *testing.T) {
 	}); allocs != 0 {
 		t.Fatalf("Lookup warm allocs = %.2f, want 0", allocs)
 	}
-	if allocs := testing.AllocsPerRun(1000, func() {
+	if allocs := alloctest.PerRun(1000, func() {
 		tbl.Record(key, 5, 100, 5000)
 	}); allocs != 0 {
 		t.Fatalf("Record warm allocs = %.2f, want 0", allocs)
 	}
-	if allocs := testing.AllocsPerRun(1000, func() {
+	if allocs := alloctest.PerRun(1000, func() {
 		tbl.RecordCorrelation(key, 5, 100, 100, 5000)
 	}); allocs != 0 {
 		t.Fatalf("RecordCorrelation warm allocs = %.2f, want 0", allocs)
 	}
-	if allocs := testing.AllocsPerRun(1000, func() {
+	if allocs := alloctest.PerRun(1000, func() {
 		_, _ = BuildLEOPredShape(preds)
 		_ = BuildLEOJoinGraphHash(tIDs, eHashes)
 	}); allocs != 0 {

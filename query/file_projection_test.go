@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -99,7 +100,7 @@ func TestFileProjectionDeclinedReplacementPreservesFilterCharge(t *testing.T) {
 	defer s.work.heapWorkBudget.disable()
 	var stats ExecStats
 	// No snapshot access or allocation is permitted before admission fails.
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		handled, err := s.tryFileProjected(nil, &span, normalizedFileOptions{batchBytes: 4096}, &stats)
 		if handled || err != nil {
 			t.Fatalf("handled=%v err=%v", handled, err)

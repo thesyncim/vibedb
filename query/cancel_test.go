@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -50,7 +51,7 @@ func TestCursorNextWithCancelIsReusableAndNilFlagIsAllocationFree(t *testing.T) 
 
 	var next bool
 	var err error
-	allocs := testing.AllocsPerRun(1000, func() {
+	allocs := alloctest.PerRun(1000, func() {
 		cursor = base
 		next, err = cursor.NextWithCancel(nil)
 	})
@@ -650,7 +651,7 @@ func TestDormantCancellationProbeSteadyAllocs(t *testing.T) {
 	if err := query.RunInto(&exec, FromSegment(segment)); err != nil {
 		t.Fatal(err)
 	}
-	if allocations := testing.AllocsPerRun(100, func() {
+	if allocations := alloctest.PerRun(100, func() {
 		if err := query.RunInto(&exec, FromSegment(segment)); err != nil {
 			panic(err)
 		}
@@ -723,7 +724,7 @@ func TestCancelFlagBoundChannelLifetime(t *testing.T) {
 	if flag.Canceled() || !flag.ObservesDone(done) || flag.ObservesDone(nil) {
 		t.Fatal("open channel binding did not preserve admission")
 	}
-	if allocs := testing.AllocsPerRun(1000, func() {
+	if allocs := alloctest.PerRun(1000, func() {
 		if flag.Canceled() {
 			panic("open channel canceled")
 		}

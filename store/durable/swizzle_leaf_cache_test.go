@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -131,12 +132,12 @@ func TestTableVRS1PGMParityAndZeroAllocs(t *testing.T) {
 				t.Logf("%s: VLI2 PGM bytes=%d (%.2f B/key)", tc.name, idx.PGMBytes(), float64(idx.PGMBytes())/float64(len(tc.pks)))
 				target := tc.pks[len(tc.pks)/2]
 				loKey, hiKey := tc.pks[len(tc.pks)/4], tc.pks[(3*len(tc.pks))/4]
-				if a := testing.AllocsPerRun(100, func() {
+				if a := alloctest.PerRun(100, func() {
 					_, _, _ = idx.LookupInt64Key(target)
 				}); a != 0 {
 					t.Fatalf("LookupInt64Key warm allocs: got %.2f, want 0", a)
 				}
-				if a := testing.AllocsPerRun(100, func() {
+				if a := alloctest.PerRun(100, func() {
 					_, _, _ = idx.LookupInt64Range(loKey, hiKey)
 				}); a != 0 {
 					t.Fatalf("LookupInt64Range warm allocs: got %.2f, want 0", a)
@@ -201,7 +202,7 @@ func TestSwizzleLeafCacheCoolingEvictionRaceAndZeroAllocs(t *testing.T) {
 	if _, ok := cache.LookupHandle(hot); !ok {
 		t.Fatal("expected newest handle resident")
 	}
-	if a := testing.AllocsPerRun(200, func() {
+	if a := alloctest.PerRun(200, func() {
 		if _, ok := cache.LookupHandle(hot); !ok {
 			panic("unexpected miss")
 		}

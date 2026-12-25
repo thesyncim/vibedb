@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -199,7 +200,7 @@ func TestSQLScalarRelationResolutionAbsentPathIsZeroCost(t *testing.T) {
 	}
 	run()
 	run()
-	if got := testing.AllocsPerRun(100, run); got != 0 {
+	if got := alloctest.PerRun(100, run); got != 0 {
 		t.Fatalf("ordinary warmed statement allocated %.2f/run, want zero", got)
 	}
 }

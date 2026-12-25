@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/tin"
 )
 
@@ -24,7 +25,7 @@ func TestShardQEncZeroAllocs(t *testing.T) {
 			RoutingVersion:       own.RoutingVersion,
 			ExecutionMode:        ExecutionReadOnly,
 		}
-		allocs := testing.AllocsPerRun(100, func() {
+		allocs := alloctest.PerRun(100, func() {
 			if err := own.Admit(req); err != nil {
 				t.Fatalf("Admit: %v", err)
 			}
@@ -39,7 +40,7 @@ func TestShardQEncZeroAllocs(t *testing.T) {
 		key := ftsCacheKey{table: "docs", path: "/body"}
 		entry := &ftsCacheEntry{approxBytes: 1024}
 		c.putIfGen(key, c.tableGeneration("docs"), entry)
-		allocs := testing.AllocsPerRun(100, func() {
+		allocs := alloctest.PerRun(100, func() {
 			got, _ := c.get(key)
 			if got != entry {
 				t.Fatal("cache miss")
@@ -62,7 +63,7 @@ func TestShardQEncZeroAllocs(t *testing.T) {
 		var scratch ftsConnScratch
 		// Warm up.
 		scratch.populateScoresFromHits(scored, rowDocIDs, scores)
-		allocs := testing.AllocsPerRun(100, func() {
+		allocs := alloctest.PerRun(100, func() {
 			scratch.populateScoresFromHits(scored, rowDocIDs, scores)
 		})
 		if allocs != 0 {
@@ -92,7 +93,7 @@ func TestShardQEncZeroAllocs(t *testing.T) {
 		workRows := rowsOfJSON(baseRows)
 		r := ShardResponse{Kind: ResponseRows, Columns: cols, Rows: workRows}
 		sc.finishFTSRows(&r, cfg, scores)
-		allocs := testing.AllocsPerRun(100, func() {
+		allocs := alloctest.PerRun(100, func() {
 			r = ShardResponse{Kind: ResponseRows, Columns: cols, Rows: workRows}
 			out := sc.finishFTSRows(&r, cfg, scores)
 			if out.Rows.Len() != n {
@@ -112,7 +113,7 @@ func TestShardQEncZeroAllocs(t *testing.T) {
 		}
 		var dst []Column
 		dst = removeColumnAtInto(dst, cols, 2)
-		allocs := testing.AllocsPerRun(100, func() {
+		allocs := alloctest.PerRun(100, func() {
 			dst = removeColumnAtInto(dst, cols, 2)
 			if len(dst) != 2 || dst[0].Name != "id" || dst[1].Name != "score" {
 				t.Fatalf("unexpected cols: %+v", dst)

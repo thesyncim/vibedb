@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func openWidePointProjectTable(tb testing.TB, name string, n int) (*Table, [][]byte) {
@@ -86,7 +88,7 @@ func TestPointFieldProjectParityFallbackAndZeroAllocs(t *testing.T) {
 
 	// Warm zero-alloc gate.
 	probeKey := keys[122]
-	if allocs := testing.AllocsPerRun(200, func() {
+	if allocs := alloctest.PerRun(200, func() {
 		_, found, supported, err := tbl.ProjectPointFields(probeKey, "id", proj, vals[:], &sc)
 		if err != nil || !supported || !found {
 			t.Fatalf("found=%v supported=%v err=%v", found, supported, err)

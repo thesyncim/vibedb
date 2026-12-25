@@ -5,6 +5,8 @@ import (
 	"math/rand"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func recomputeTwoWayFromScratch(
@@ -436,7 +438,7 @@ func TestDBSPWarmZeroAllocs(t *testing.T) {
 	}
 
 	toggle := 0
-	allocs := testing.AllocsPerRun(200, func() {
+	allocs := alloctest.PerRun(200, func() {
 		dA.Reset()
 		dB.Reset()
 		if toggle&1 == 0 {
@@ -458,7 +460,7 @@ func TestDBSPWarmZeroAllocs(t *testing.T) {
 	// Consolidate warm zero-alloc check.
 	var cb ZSetBatch
 	cb.Entries = make([]ZSetEntry, 0, 32)
-	cAllocs := testing.AllocsPerRun(200, func() {
+	cAllocs := alloctest.PerRun(200, func() {
 		cb.Reset()
 		cb.Insert(3, 1, 9)
 		cb.Insert(1, 1, 5)

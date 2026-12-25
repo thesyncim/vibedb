@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/filterterm"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -134,7 +135,7 @@ func TestSQLScalarStatementDivisionByZeroPositionAndWarmZeroAlloc(t *testing.T) 
 		}
 	}
 	run()
-	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
 		t.Fatalf("warmed scalar statement allocated %.2f/run", allocs)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -404,8 +405,8 @@ func TestSQLScoreAddsNoAllocations(t *testing.T) {
 		run(plain)
 		run(scored)
 	}
-	base := testing.AllocsPerRun(200, func() { run(plain) })
-	with := testing.AllocsPerRun(200, func() { run(scored) })
+	base := alloctest.PerRun(200, func() { run(plain) })
+	with := alloctest.PerRun(200, func() { run(scored) })
 	if with > base {
 		t.Fatalf("SCORE() allocated %.2f per run over %.2f without it", with, base)
 	}

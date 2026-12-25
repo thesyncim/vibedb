@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -236,7 +237,7 @@ func TestExactIntegerSumWarmAllocations(t *testing.T) {
 	if err := query.RunInto(&exec, FromSegment(segment)); err != nil {
 		t.Fatal(err)
 	}
-	if got := testing.AllocsPerRun(1_000, func() {
+	if got := alloctest.PerRun(1_000, func() {
 		if err := query.RunInto(&exec, FromSegment(segment)); err != nil {
 			panic(err)
 		}
@@ -257,7 +258,7 @@ func TestExactDecimalSumWarmAllocations(t *testing.T) {
 	if err := query.RunInto(&exec, FromSegment(segment)); err != nil {
 		t.Fatal(err)
 	}
-	if got := testing.AllocsPerRun(1_000, func() {
+	if got := alloctest.PerRun(1_000, func() {
 		if err := query.RunInto(&exec, FromSegment(segment)); err != nil {
 			panic(err)
 		}
@@ -278,7 +279,7 @@ func TestExactAverageWarmAllocations(t *testing.T) {
 	if err := query.RunInto(&exec, FromSegment(segment)); err != nil {
 		t.Fatal(err)
 	}
-	if got := testing.AllocsPerRun(1_000, func() {
+	if got := alloctest.PerRun(1_000, func() {
 		if err := query.RunInto(&exec, FromSegment(segment)); err != nil {
 			panic(err)
 		}

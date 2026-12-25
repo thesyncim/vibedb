@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftserve"
@@ -141,7 +142,7 @@ func TestExecutionPinCompletionNativeWireGrammar(t *testing.T) {
 			if err != nil || !bytes.Equal(decoded.Completion, envelope) {
 				t.Fatalf("fixed proof changed in native roundtrip: %v", err)
 			}
-			if allocations := testing.AllocsPerRun(50, func() { _ = validReplicatedCompletionResult(view) }); allocations != 0 {
+			if allocations := alloctest.PerRun(50, func() { _ = validReplicatedCompletionResult(view) }); allocations != 0 {
 				t.Fatalf("proof validation allocates: %v", allocations)
 			}
 		}

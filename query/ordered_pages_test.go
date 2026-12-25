@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -205,7 +206,7 @@ func TestOrderedPagesReuse(t *testing.T) {
 	for range 4 {
 		run()
 	}
-	if n := testing.AllocsPerRun(100, run); n != 0 {
+	if n := alloctest.PerRun(100, run); n != 0 {
 		t.Fatalf("warm sort allocations %v", n)
 	}
 }
@@ -590,7 +591,7 @@ func TestPointerFreeSlabsZeroAllocs(t *testing.T) {
 			for range 4 {
 				run()
 			}
-			if n := testing.AllocsPerRun(20, run); n != 0 {
+			if n := alloctest.PerRun(20, run); n != 0 {
 				t.Fatalf("warm %s allocations %v, want 0", tc.name, n)
 			}
 		})

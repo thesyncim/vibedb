@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibejson/x/keyhash"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestFileGroupIndexBasicAndEdgeCases(t *testing.T) {
@@ -264,7 +266,7 @@ func TestFileGroupIndexWarmZeroAlloc(t *testing.T) {
 		idx.insertHash(keyhash.Bytes(keyBytes[i]), i)
 	}
 
-	allocs := testing.AllocsPerRun(200, func() {
+	allocs := alloctest.PerRun(200, func() {
 		idx.reset()
 		for i := range n {
 			h := keyhash.Bytes(keyBytes[i])

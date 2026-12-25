@@ -9,6 +9,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -438,7 +439,7 @@ func TestPublishExactRootVectorLargeBankAllocatesNothing(t *testing.T) {
 	}
 	publish()
 	publish()
-	if allocs := testing.AllocsPerRun(20, publish); allocs != 0 {
+	if allocs := alloctest.PerRun(20, publish); allocs != 0 {
 		t.Fatalf("publish allocated %.1f times per checkpoint, want 0", allocs)
 	}
 }

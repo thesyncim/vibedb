@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 // naivePairwiseHashJoin computes the exact multi-way equi-join tuple multiset
@@ -485,12 +487,12 @@ func TestYannakakisZeroAllocsWarm(t *testing.T) {
 	if _, err := s.Enumerate(densePlan, nil); err != nil {
 		t.Fatal(err)
 	}
-	allocsDenseReduce := testing.AllocsPerRun(100, func() {
+	allocsDenseReduce := alloctest.PerRun(100, func() {
 		if _, err := s.Reduce(densePlan); err != nil {
 			t.Fatal(err)
 		}
 	})
-	allocsDenseEnum := testing.AllocsPerRun(100, func() {
+	allocsDenseEnum := alloctest.PerRun(100, func() {
 		if _, err := s.Enumerate(densePlan, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -505,12 +507,12 @@ func TestYannakakisZeroAllocsWarm(t *testing.T) {
 	if _, err := s.Enumerate(hashPlan, nil); err != nil {
 		t.Fatal(err)
 	}
-	allocsHashReduce := testing.AllocsPerRun(100, func() {
+	allocsHashReduce := alloctest.PerRun(100, func() {
 		if _, err := s.Reduce(hashPlan); err != nil {
 			t.Fatal(err)
 		}
 	})
-	allocsHashEnum := testing.AllocsPerRun(100, func() {
+	allocsHashEnum := alloctest.PerRun(100, func() {
 		if _, err := s.Enumerate(hashPlan, nil); err != nil {
 			t.Fatal(err)
 		}

@@ -5,6 +5,8 @@ import (
 	"math/big"
 	"math/rand/v2"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func fse256ToBig(a FSEInt256) *big.Int {
@@ -582,7 +584,7 @@ func TestFSE1ZeroAllocsWarm(t *testing.T) {
 		}},
 	}
 	for _, tc := range checks {
-		if allocs := testing.AllocsPerRun(50, tc.fn); allocs != 0 {
+		if allocs := alloctest.PerRun(50, tc.fn); allocs != 0 {
 			t.Fatalf("%s allocs/run = %.2f, want 0", tc.name, allocs)
 		}
 	}

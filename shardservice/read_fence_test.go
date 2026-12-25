@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 )
 
@@ -239,7 +240,7 @@ func TestReadFenceFastPathZeroAlloc(t *testing.T) {
 		t.Fatal(err)
 	}
 	gate.leaveWrite(token)
-	if allocs := testing.AllocsPerRun(500, func() {
+	if allocs := alloctest.PerRun(500, func() {
 		tok, err := gate.enterWrite(ctx, 20, scope)
 		if err != nil {
 			t.Fatal(err)
@@ -248,7 +249,7 @@ func TestReadFenceFastPathZeroAlloc(t *testing.T) {
 	}); allocs != 0 {
 		t.Fatalf("readFenceSet.enterWrite/leaveWrite fast path allocs/op = %.1f, want 0", allocs)
 	}
-	if allocs := testing.AllocsPerRun(500, func() {
+	if allocs := alloctest.PerRun(500, func() {
 		if gate.validate(id, 20, scope) {
 			t.Fatal("unexpected active fence")
 		}

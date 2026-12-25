@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -165,7 +166,7 @@ func TestTableRCUZeroAllocs(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if allocs := testing.AllocsPerRun(100, func() {
+			if allocs := alloctest.PerRun(100, func() {
 				out, ok, err := tbl.AppendRaw(buf[:0], key)
 				if err != nil || !ok || len(out) == 0 {
 					t.Fatalf("AppendRaw failed: ok=%v err=%v", ok, err)
@@ -175,7 +176,7 @@ func TestTableRCUZeroAllocs(t *testing.T) {
 				t.Fatalf("AppendRaw allocs/run = %v, want 0", allocs)
 			}
 
-			if allocs := testing.AllocsPerRun(100, func() {
+			if allocs := alloctest.PerRun(100, func() {
 				ok, err := tbl.ContainsKey(key)
 				if err != nil || !ok {
 					t.Fatalf("ContainsKey failed: ok=%v err=%v", ok, err)
@@ -184,7 +185,7 @@ func TestTableRCUZeroAllocs(t *testing.T) {
 				t.Fatalf("ContainsKey allocs/run = %v, want 0", allocs)
 			}
 
-			if allocs := testing.AllocsPerRun(100, func() {
+			if allocs := alloctest.PerRun(100, func() {
 				if err := tbl.SnapshotInto(&snap); err != nil {
 					t.Fatalf("SnapshotInto: %v", err)
 				}

@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestWindowKernelRankingOffsetsStableOrderAndPartitions(t *testing.T) {
@@ -757,7 +759,7 @@ func TestWindowKernelRangeWidePreparedReuseZeroAlloc(t *testing.T) {
 	}
 	frame.intermediate.release(charge)
 	assertSetRows(t, &executor.result, [][]string{{`2`}, {`3`}, {`2`}, {`1`}})
-	if got := testing.AllocsPerRun(20, func() {
+	if got := alloctest.PerRun(20, func() {
 		charge, err = executor.execute(&input, &plan, &frame, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -1227,7 +1229,7 @@ func TestWindowKernelPreparedReuseZeroAllocAndRelease(t *testing.T) {
 	}
 	run()
 	run()
-	if allocations := testing.AllocsPerRun(300, run); allocations != 0 {
+	if allocations := alloctest.PerRun(300, run); allocations != 0 {
 		t.Fatalf("warmed window execution allocated %.2f times, want 0", allocations)
 	}
 	if windowExecutorCapacities(&executor) == (windowTestCapacities{}) {
@@ -1625,7 +1627,7 @@ func TestWindowSlabsZeroAllocs(t *testing.T) {
 			}
 			run()
 			run()
-			if allocs := testing.AllocsPerRun(50, run); allocs != 0 {
+			if allocs := alloctest.PerRun(50, run); allocs != 0 {
 				t.Fatalf("%s warm exec allocated %.2f allocs/run, want 0", tc.name, allocs)
 			}
 		})

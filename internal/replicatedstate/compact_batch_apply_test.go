@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
@@ -252,12 +253,12 @@ func TestCompactBatchApplyZeroAllocsWarm(t *testing.T) {
 	if err != nil || rawPlan.resultCode != ResultApplied {
 		t.Fatalf("raw plan: code=%d err=%v", rawPlan.resultCode, err)
 	}
-	rawAllocs := testing.AllocsPerRun(100, func() {
+	rawAllocs := alloctest.PerRun(100, func() {
 		if _, e := fix.machine.planCommand(rawView, 3, fix.machine.state, sysSnap, userSnap, &scratch); e != nil {
 			t.Fatal(e)
 		}
 	})
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		if _, e := fix.machine.planCommand(view, 3, fix.machine.state, sysSnap, userSnap, &scratch); e != nil {
 			t.Fatal(e)
 		}
@@ -274,7 +275,7 @@ func TestCompactBatchApplyZeroAllocsWarm(t *testing.T) {
 		t.Fatal("missing batch")
 	}
 	batch = it.Batch()
-	mutAllocs := testing.AllocsPerRun(100, func() {
+	mutAllocs := alloctest.PerRun(100, func() {
 		fix.machine.rmbKeyArena = fix.machine.rmbKeyArena[:0]
 		fix.machine.rmbValArena = fix.machine.rmbValArena[:0]
 		fix.machine.rmbTimesArena = fix.machine.rmbTimesArena[:0]

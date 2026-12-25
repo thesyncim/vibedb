@@ -6,6 +6,8 @@ import (
 	"errors"
 	"math"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func testTypedTupleSchema(t testing.TB) *TypedTupleSchema {
@@ -196,7 +198,7 @@ func TestTypedTupleZeroAllocs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if a := testing.AllocsPerRun(200, func() {
+	if a := alloctest.PerRun(200, func() {
 		encBuf, err = EncodeTypedTupleInto(encBuf[:0], schema, vals)
 		if err != nil {
 			t.Fatal(err)
@@ -204,7 +206,7 @@ func TestTypedTupleZeroAllocs(t *testing.T) {
 	}); a != 0 {
 		t.Fatalf("EncodeTypedTupleInto allocs=%v want=0", a)
 	}
-	if a := testing.AllocsPerRun(200, func() {
+	if a := alloctest.PerRun(200, func() {
 		decBuf, err = DecodeTypedTupleInto(decBuf[:0], schema, encBuf)
 		if err != nil {
 			t.Fatal(err)
@@ -212,7 +214,7 @@ func TestTypedTupleZeroAllocs(t *testing.T) {
 	}); a != 0 {
 		t.Fatalf("DecodeTypedTupleInto allocs=%v want=0", a)
 	}
-	if a := testing.AllocsPerRun(200, func() {
+	if a := alloctest.PerRun(200, func() {
 		if _, _, err := ReadTypedInt64(schema, encBuf, 0); err != nil {
 			t.Fatal(err)
 		}
@@ -359,7 +361,7 @@ func TestTypedTuplesToCompactVRS1StripeBridge(t *testing.T) {
 	}
 	if !raceDetectorEnabled {
 		buf := make([]byte, 0, len(stripeBytes)*2)
-		if a := testing.AllocsPerRun(50, func() {
+		if a := alloctest.PerRun(50, func() {
 			buf, err = EncodeTypedTuplesToStripeInto(buf[:0], schema, tuples, &scratch)
 			if err != nil {
 				t.Fatal(err)

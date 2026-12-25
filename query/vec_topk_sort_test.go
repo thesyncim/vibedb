@@ -6,6 +6,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestVecTopKInt64Parity(t *testing.T) {
@@ -227,22 +229,22 @@ func TestVecTopKZeroAllocs(t *testing.T) {
 	dst = vecTopKFloat64(dst, fvals, k, false, &sc)
 	spoolDst = vecTopKSpool(spoolDst, &spool, keys, k, &sc)
 
-	if allocs := testing.AllocsPerRun(50, func() {
+	if allocs := alloctest.PerRun(50, func() {
 		dst = vecTopKInt64(dst, vals, k, false, &sc)
 	}); allocs != 0 {
 		t.Fatalf("vecTopKInt64 allocated %.2f times per run, want 0", allocs)
 	}
-	if allocs := testing.AllocsPerRun(50, func() {
+	if allocs := alloctest.PerRun(50, func() {
 		dst = vecTopKInt64Nullable(dst, vals, valid, k, false, true, &sc)
 	}); allocs != 0 {
 		t.Fatalf("vecTopKInt64Nullable allocated %.2f times per run, want 0", allocs)
 	}
-	if allocs := testing.AllocsPerRun(50, func() {
+	if allocs := alloctest.PerRun(50, func() {
 		dst = vecTopKFloat64(dst, fvals, k, false, &sc)
 	}); allocs != 0 {
 		t.Fatalf("vecTopKFloat64 allocated %.2f times per run, want 0", allocs)
 	}
-	if allocs := testing.AllocsPerRun(50, func() {
+	if allocs := alloctest.PerRun(50, func() {
 		spoolDst = vecTopKSpool(spoolDst, &spool, keys, k, &sc)
 	}); allocs != 0 {
 		t.Fatalf("vecTopKSpool allocated %.2f times per run, want 0", allocs)
@@ -386,7 +388,7 @@ func TestVecTopKSelectScalarsParityAndZeroAllocs(t *testing.T) {
 	if _, ok, err := vecTopKSelectScalars(got, dense, Desc, 20, nil, &sc); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	if allocs := testing.AllocsPerRun(50, func() {
+	if allocs := alloctest.PerRun(50, func() {
 		copy(got, baseSel)
 		_, _, _ = vecTopKSelectScalars(got, dense, Desc, 20, nil, &sc)
 	}); allocs != 0 {

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -67,7 +68,7 @@ func TestContainsTapeWarmBudgetedBuildIsAllocationFree(t *testing.T) {
 		}
 	}
 	run()
-	if allocs := testing.AllocsPerRun(200, run); allocs != 0 {
+	if allocs := alloctest.PerRun(200, run); allocs != 0 {
 		t.Fatalf("warm budgeted containment allocated %.2f times, want 0", allocs)
 	}
 }
@@ -300,7 +301,7 @@ func TestMutationContainmentFilterWarmAllocations(t *testing.T) {
 	}
 	run()
 	visits = 0
-	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
 		t.Fatalf("warm mutation containment allocated %.2f times, want 0", allocs)
 	}
 	if visits < 100 {

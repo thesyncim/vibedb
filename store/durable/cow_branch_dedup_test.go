@@ -12,6 +12,8 @@ import (
 	"sort"
 	"sync"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func makeTestLeaf(seed uint64, size int) []byte {
@@ -513,12 +515,12 @@ func TestCowBranchWarmZeroAllocs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if a := testing.AllocsPerRun(1000, func() { _ = HashLeafContent(payload) }); a != 0 {
+	if a := alloctest.PerRun(1000, func() { _ = HashLeafContent(payload) }); a != 0 {
 		t.Fatalf("HashLeafContent allocs = %.2f, want 0", a)
 	}
 
 	getBuf := make([]byte, 256)
-	if a := testing.AllocsPerRun(1000, func() {
+	if a := alloctest.PerRun(1000, func() {
 		var found bool
 		var err error
 		getBuf, found, err = s.GetLeafInto(1, 17, getBuf)
@@ -529,7 +531,7 @@ func TestCowBranchWarmZeroAllocs(t *testing.T) {
 		t.Fatalf("GetLeafInto allocs = %.2f, want 0", a)
 	}
 
-	if a := testing.AllocsPerRun(1000, func() {
+	if a := alloctest.PerRun(1000, func() {
 		if err := s.ForkBranch(1, 3); err != nil {
 			t.Fatalf("ForkBranch: %v", err)
 		}
@@ -541,7 +543,7 @@ func TestCowBranchWarmZeroAllocs(t *testing.T) {
 	}
 
 	diffBuf := make([]BranchDiffEntry, 0, 16)
-	if a := testing.AllocsPerRun(1000, func() {
+	if a := alloctest.PerRun(1000, func() {
 		var err error
 		diffBuf, err = s.DiffBranchesInto(1, 2, diffBuf)
 		if err != nil || len(diffBuf) != 1 {

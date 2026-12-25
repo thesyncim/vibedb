@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/jsonb"
 )
 
@@ -497,7 +498,7 @@ func TestMultiMemberJSONBBitmapMultiChunkParityAndZeroAllocs(t *testing.T) {
 				t.Fatalf("parity mismatch: got %d rows want %d rows\n got=%+v\nwant=%+v", len(dst), len(want), dst, want)
 			}
 			if !isRaceBuild() {
-				allocs := testing.AllocsPerRun(50, func() {
+				allocs := alloctest.PerRun(50, func() {
 					var e error
 					dst, e = idx.QueryInto(dst[:0], tc.q, &sc)
 					if e != nil {

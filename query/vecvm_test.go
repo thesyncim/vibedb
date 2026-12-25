@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func makeNullBitmap(n int, every int) []uint64 {
@@ -415,7 +417,7 @@ func TestVecVMZeroAllocWarm(t *testing.T) {
 			if err := vm.Run(tc.prog, in, n); err != nil {
 				t.Fatal(err)
 			}
-			allocs := testing.AllocsPerRun(100, func() {
+			allocs := alloctest.PerRun(100, func() {
 				vm.Reset()
 				if err := vm.Run(tc.prog, in, n); err != nil {
 					t.Fatal(err)

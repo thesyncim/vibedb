@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -51,7 +52,7 @@ func TestOnlineCreateIndexPermanentlyDisablesPackedReadSampling(t *testing.T) {
 	key := []byte(fixture.keys[7])
 	want := fixture.values[7]
 	dst := make([]byte, 0, 256)
-	allocs := testing.AllocsPerRun(200, func() {
+	allocs := alloctest.PerRun(200, func() {
 		out, found, err := collection.AppendRaw(dst[:0], key)
 		if err != nil || !found || !bytes.Equal(out, want) {
 			panic("post-index physical read failed")

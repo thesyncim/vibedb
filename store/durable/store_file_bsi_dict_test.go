@@ -10,6 +10,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -338,7 +339,7 @@ func TestDurableDictBSIZeroAllocs(t *testing.T) {
 		{"InStringsInto", func() { dst, _ = idx.InStringsInto(dst[:0], "/country", inKeys, nil, &sc) }},
 		{"GroupByStringCountSum", func() { _ = idx.GroupByStringCountSum("/country", nil, priceBSI, &sc, noop) }},
 	} {
-		if a := testing.AllocsPerRun(50, c.fn); a != 0 {
+		if a := alloctest.PerRun(50, c.fn); a != 0 {
 			t.Fatalf("%s: got %.2f allocs/run, want 0", c.name, a)
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -423,7 +424,7 @@ func TestLegacySQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 	}
 	run()
 	run()
-	if allocs := testing.AllocsPerRun(25, run); allocs != 0 {
+	if allocs := alloctest.PerRun(25, run); allocs != 0 {
 		t.Fatalf("warmed legacy SQL JOIN allocated %.2f/run", allocs)
 	}
 }

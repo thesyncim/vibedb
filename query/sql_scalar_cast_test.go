@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/pginput"
 )
 
@@ -441,7 +442,7 @@ func TestSQLScalarCastPreparedWarmZeroAlloc(t *testing.T) {
 		}
 	}
 	run()
-	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
 		t.Fatalf("warmed CAST statement allocated %.2f/run", allocs)
 	}
 }
@@ -471,7 +472,7 @@ func TestSQLPostgreSQLCastPreparedWarmZeroAlloc(t *testing.T) {
 		}
 	}
 	run()
-	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
 		t.Fatalf("warmed :: statement allocated %.2f/run", allocs)
 	}
 }

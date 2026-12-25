@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestStatementScalarOrderedStableMergeAllLengths(t *testing.T) {
@@ -164,7 +166,7 @@ func TestSQLOrderByOutputPositionsAcrossPathScalarAndAggregate(t *testing.T) {
 		}
 	}
 	runAggregate()
-	if allocs := testing.AllocsPerRun(100, runAggregate); allocs != 0 {
+	if allocs := alloctest.PerRun(100, runAggregate); allocs != 0 {
 		t.Fatalf("warmed aggregate ordinal allocated %.2f/run", allocs)
 	}
 
@@ -184,7 +186,7 @@ func TestSQLOrderByOutputPositionsAcrossPathScalarAndAggregate(t *testing.T) {
 		}
 	}
 	runPartialOrder()
-	if allocs := testing.AllocsPerRun(100, runPartialOrder); allocs != 0 {
+	if allocs := alloctest.PerRun(100, runPartialOrder); allocs != 0 {
 		t.Fatalf("warmed partial-dependency aggregate ORDER BY allocated %.2f/run", allocs)
 	}
 
@@ -288,7 +290,7 @@ func TestSQLScalarOrderByHavingFiltersBeforeKeysAndTail(t *testing.T) {
 		}
 	}
 	warm()
-	if allocs := testing.AllocsPerRun(100, warm); allocs != 0 {
+	if allocs := alloctest.PerRun(100, warm); allocs != 0 {
 		t.Fatalf("warmed HAVING ordered stage allocated %.2f/run", allocs)
 	}
 
@@ -346,7 +348,7 @@ func TestSQLScalarOrderByHavingFiltersBeforeKeysAndTail(t *testing.T) {
 		}
 	}
 	runParameterized()
-	if allocs := testing.AllocsPerRun(100, runParameterized); allocs != 0 {
+	if allocs := alloctest.PerRun(100, runParameterized); allocs != 0 {
 		t.Fatalf("warmed parameterized HAVING order allocated %.2f/run", allocs)
 	}
 	exec.Options.IntermediateBytes = 1
@@ -594,7 +596,7 @@ func TestSQLScalarOrderByBudgetCancellationRecoveryAndWarmZeroAlloc(t *testing.T
 		}
 	}
 	run()
-	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
 		t.Fatalf("warmed scalar ORDER BY allocated %.2f/run", allocs)
 	}
 

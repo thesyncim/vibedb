@@ -13,6 +13,8 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibejson"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 const setTestMissing = "<missing>"
@@ -461,7 +463,7 @@ func TestSetKernelPreparedReuseIsAllocationFree(t *testing.T) {
 			}
 			run()
 			run()
-			if allocations := testing.AllocsPerRun(500, run); allocations != 0 {
+			if allocations := alloctest.PerRun(500, run); allocations != 0 {
 				t.Fatalf("warmed set execution allocated %.2f times, want 0",
 					allocations)
 			}

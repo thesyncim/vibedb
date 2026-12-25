@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -262,7 +263,7 @@ func TestBufferedUnifiedRangeRawCurrentBufferMergesOverlayInOrder(t *testing.T) 
 			visited, visitedBytes, err, wantRows, wantBytes,
 		)
 	}
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		visited, visitedBytes = 0, 0
 		var runErr error
 		scratch, runErr = collection.RangeRawCurrentBuffer(scratch[:0], visit)

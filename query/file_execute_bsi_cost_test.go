@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -176,7 +177,7 @@ func TestCBOBSILaneSelectionAndParity(t *testing.T) {
 				t.Fatalf("got (use=%v, reason=%d), want (use=%v, reason=%d)", use, rsn, tc.wantUse, tc.wantRsn)
 			}
 			// Zero-alloc gate on cost estimator itself.
-			if a := testing.AllocsPerRun(100, func() { _, _ = eval() }); a != 0 {
+			if a := alloctest.PerRun(100, func() { _, _ = eval() }); a != 0 {
 				t.Fatalf("cost estimator allocated %.2f allocs/run, want 0", a)
 			}
 			// Parity check against forced fallback.
@@ -203,7 +204,7 @@ func TestCBOBSILaneSelectionAndParity(t *testing.T) {
 		if !use || rsn != bsiCostAllowVCCFD {
 			t.Fatalf("VCC1 pure FD got (use=%v, reason=%d), want (true, %d)", use, rsn, bsiCostAllowVCCFD)
 		}
-		if a := testing.AllocsPerRun(100, func() { _, _ = eval() }); a != 0 {
+		if a := alloctest.PerRun(100, func() { _, _ = eval() }); a != 0 {
 			t.Fatalf("VCC1 cost estimator allocated %.2f allocs/run, want 0", a)
 		}
 	})

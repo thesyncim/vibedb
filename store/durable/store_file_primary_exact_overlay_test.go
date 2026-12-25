@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -527,7 +528,7 @@ func TestFilePrimaryIndexedMutationAllocations(t *testing.T) {
 		key := []byte("k00042")
 		same := []byte(`{"country":"c042","row":10042}`)
 		other := []byte(`{"country":"c999","row":10042}`)
-		unchanged = testing.AllocsPerRun(200, func() {
+		unchanged = alloctest.PerRun(200, func() {
 			if _, putErr := coll.Put(key, same); putErr != nil {
 				panic(putErr)
 			}
@@ -536,7 +537,7 @@ func TestFilePrimaryIndexedMutationAllocations(t *testing.T) {
 			t.Fatal(err)
 		}
 		flip := 0
-		changed = testing.AllocsPerRun(200, func() {
+		changed = alloctest.PerRun(200, func() {
 			flip++
 			doc := same
 			if flip&1 == 0 {

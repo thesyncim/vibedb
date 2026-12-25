@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
@@ -564,7 +565,7 @@ func TestFileSnapshotInlineReadSteadyAllocations(t *testing.T) {
 	if _, ok, err := snapshot.AppendRaw(dst[:0], krd); err != nil || !ok {
 		t.Fatalf("warm read = (%v,%v)", ok, err)
 	}
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		got, ok, err := snapshot.AppendRaw(dst[:0], krd)
 		if err != nil || !ok || len(got) != len(value) {
 			panic("file snapshot read failed")
@@ -576,7 +577,7 @@ func TestFileSnapshotInlineReadSteadyAllocations(t *testing.T) {
 	if _, ok, err := collection.AppendRaw(dst[:0], krd); err != nil || !ok {
 		t.Fatalf("warm table read = (%v,%v)", ok, err)
 	}
-	allocs = testing.AllocsPerRun(100, func() {
+	allocs = alloctest.PerRun(100, func() {
 		got, ok, err := collection.AppendRaw(dst[:0], krd)
 		if err != nil || !ok || len(got) != len(value) {
 			panic("file table read failed")

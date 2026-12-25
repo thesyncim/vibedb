@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -135,7 +136,7 @@ func TestFileSmallIndexedPages(t *testing.T) {
 	if err := q.RunInto(&e, FromFileRange(snap, &span)); err != nil {
 		t.Fatal(err)
 	}
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		if err := q.RunInto(&e, FromFileRange(snap, &span)); err != nil {
 			panic(err)
 		}
@@ -221,7 +222,7 @@ func TestValidatedRawPointMatchesSegment(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := resultKey(exec.Result)
-	allocs := testing.AllocsPerRun(200, func() {
+	allocs := alloctest.PerRun(200, func() {
 		if err := q.RunInto(&exec, FromValidatedRaw(&source)); err != nil {
 			panic(err)
 		}

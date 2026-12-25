@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibejson"
 )
@@ -357,7 +358,7 @@ func TestFileStoreContainsKeyWarmedZeroAllocations(t *testing.T) {
 					found  bool
 					runErr error
 				)
-				allocations := testing.AllocsPerRun(1_000, func() {
+				allocations := alloctest.PerRun(1_000, func() {
 					found, runErr = reader.reader.ContainsKey(probe.key)
 				})
 				if runErr != nil || found != probe.found {

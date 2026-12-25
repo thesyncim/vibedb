@@ -6,6 +6,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
@@ -331,7 +332,7 @@ func TestReplicatedReadBarrierMuxEncodeDecodeAllocatesNothing(t *testing.T) {
 		decoded ReplicatedRequest
 	)
 	scratch := make([]byte, 0, 1024)
-	if got := testing.AllocsPerRun(1000, func() {
+	if got := alloctest.PerRun(1000, func() {
 		if err := encoder.EncodeReplicatedMuxRequest(sink, 1, 0, request); err != nil {
 			panic(err)
 		}
@@ -349,7 +350,7 @@ func TestReplicatedReadBarrierMuxEncodeDecodeAllocatesNothing(t *testing.T) {
 	}
 	responseFrame := bytes.Clone(sink.last)
 	var decodedResponse ReplicatedResponse
-	if got := testing.AllocsPerRun(1000, func() {
+	if got := alloctest.PerRun(1000, func() {
 		if err := encoder.EncodeReplicatedMuxResponse(sink, 1, muxStatusOK, 0, response); err != nil {
 			panic(err)
 		}

@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibejson"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 // A hash join returns the rows of the whole-relation executor whether the
@@ -233,7 +235,7 @@ func TestHashJoinWarmAllocations(t *testing.T) {
 		for range 3 {
 			run()
 		}
-		if n := testing.AllocsPerRun(50, run); n != 0 {
+		if n := alloctest.PerRun(50, run); n != 0 {
 			t.Errorf("%s: %v allocations", text, n)
 		}
 		s.Release()
@@ -309,7 +311,7 @@ func TestHashJoinBatchHashZeroAllocs(t *testing.T) {
 	}
 	hashes := make([]uint64, len(docs))
 	oks := make([]bool, len(docs))
-	if n := testing.AllocsPerRun(50, func() {
+	if n := alloctest.PerRun(50, func() {
 		if err := h.hashBatch(0, docs, hashes, oks); err != nil {
 			t.Fatal(err)
 		}

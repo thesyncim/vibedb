@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func mustRunScalarSQL(t testing.TB, docs []string, sql string) *Result {
@@ -120,7 +122,7 @@ func TestSQLScalarFuncWarmZeroAllocs(t *testing.T) {
 				}
 			}
 
-			allocs := testing.AllocsPerRun(50, func() {
+			allocs := alloctest.PerRun(50, func() {
 				if _, err := stmt.RunInto(&exec, seg, nil); err != nil {
 					t.Fatalf("RunInto: %v", err)
 				}
@@ -137,7 +139,7 @@ func TestSQLScalarFuncWarmZeroAllocs(t *testing.T) {
 		if _, err := cachedPGRegexp("lovelace", "i"); err != nil {
 			t.Fatalf("cachedPGRegexp: %v", err)
 		}
-		allocs := testing.AllocsPerRun(50, func() {
+		allocs := alloctest.PerRun(50, func() {
 			re, err := cachedPGRegexp("lovelace", "i")
 			if err != nil || re == nil {
 				t.Fatalf("cachedPGRegexp: %v", err)
@@ -1069,7 +1071,7 @@ func TestTypedZeroAllocScalarEvalParityAndZeroAllocs(t *testing.T) {
 	assertZero := func(label string, fn func()) {
 		t.Helper()
 		fn()
-		if allocs := testing.AllocsPerRun(100, fn); allocs != 0 {
+		if allocs := alloctest.PerRun(100, fn); allocs != 0 {
 			t.Fatalf("%s: allocs/run = %.2f, want 0", label, allocs)
 		}
 	}

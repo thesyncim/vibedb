@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibejson"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestExplainEngineStatsPointerFree(t *testing.T) {
@@ -181,7 +183,7 @@ func TestExplainEngineInferenceAndPlainExplain(t *testing.T) {
 
 func TestExplainEngineStatsZeroOverhead(t *testing.T) {
 	var nilStats *ExplainEngineStats
-	if got := testing.AllocsPerRun(1000, func() {
+	if got := alloctest.PerRun(1000, func() {
 		nilStats.SetEngine(ExplainEngineCWPT)
 		nilStats.SetWire(ExplainWireCSBA, 1024)
 		nilStats.AddZonemap(5, 1)
@@ -206,7 +208,7 @@ func TestExplainEngineStatsZeroOverhead(t *testing.T) {
 		FallbackReason:       ExplainFallbackNone,
 	}
 	buf := make([]byte, 0, 256)
-	if got := testing.AllocsPerRun(1000, func() {
+	if got := alloctest.PerRun(1000, func() {
 		buf = es.AppendSummary(buf[:0])
 	}); got != 0 {
 		t.Fatalf("AppendSummary allocated %v allocs/op, want 0", got)

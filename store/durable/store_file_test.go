@@ -14,6 +14,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
@@ -185,7 +186,7 @@ func TestPrimaryVolatileReservationUsesExactExtentBudget(t *testing.T) {
 	); !errors.Is(err, storeio.ErrInvalidWrite) {
 		t.Fatalf("overflow reservation = %v, want ErrInvalidWrite", err)
 	}
-	allocs := testing.AllocsPerRun(1_000, func() {
+	allocs := alloctest.PerRun(1_000, func() {
 		if _, reserveErr := collection.primaryVolatileReservationEnd(fileEnd); reserveErr != nil {
 			panic(reserveErr)
 		}
@@ -1302,7 +1303,7 @@ func TestFileSnapshotRangeBoundsRawSeeksBothBounds(t *testing.T) {
 	if err != nil || visited == 0 {
 		t.Fatalf("warm bounded range = %d,%v", visited, err)
 	}
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		visited = 0
 		var runErr error
 		scratch, runErr = snapshot.RangeBoundsRawBuffer(
@@ -1362,7 +1363,7 @@ func TestFileStoreExactIndexWorkspaceAllocations(t *testing.T) {
 	if err != nil || len(masks) == 0 {
 		t.Fatalf("warm exact probe = (%+v,%v)", masks, err)
 	}
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		var runErr error
 		masks, runErr = snapshot.AppendIndexMasksInto(masks[:0], &workspace, "tenant_status", acme, active)
 		if runErr != nil || len(masks) == 0 {
@@ -1386,7 +1387,7 @@ func TestFileStoreExactIndexWorkspaceAllocations(t *testing.T) {
 	if err != nil || len(masks) == 0 {
 		t.Fatalf("warm candidate probe = (%+v,%v)", masks, err)
 	}
-	allocs = testing.AllocsPerRun(100, func() {
+	allocs = alloctest.PerRun(100, func() {
 		var runErr error
 		masks, runErr = snapshot.AppendIndexCandidateMasksInto(masks[:0], &workspace, "tenant_status", acme, active)
 		if runErr != nil || len(masks) == 0 {
@@ -1459,7 +1460,7 @@ func TestFileSnapshotRangeBufferAllocations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		visitBytes = 0
 		var runErr error
 		scratch, runErr = snapshot.RangeMasksRawBuffer(masks, scratch[:0], visit)
@@ -1482,7 +1483,7 @@ func TestFileSnapshotRangeBufferAllocations(t *testing.T) {
 	if err != nil || strings.Join(boundedKeys, ",") != "k03,k04,k05,k06" {
 		t.Fatalf("masked bounded range = %v,%v", boundedKeys, err)
 	}
-	allocs = testing.AllocsPerRun(100, func() {
+	allocs = alloctest.PerRun(100, func() {
 		visitBytes = 0
 		var runErr error
 		scratch, runErr = snapshot.RangeMasksBoundsRawBuffer(
@@ -1498,7 +1499,7 @@ func TestFileSnapshotRangeBufferAllocations(t *testing.T) {
 	if err := snapshot.RangeMasksRaw(masks, visit); err != nil {
 		t.Fatal(err)
 	}
-	allocs = testing.AllocsPerRun(100, func() {
+	allocs = alloctest.PerRun(100, func() {
 		visitBytes = 0
 		if runErr := snapshot.RangeMasksRaw(masks, visit); runErr != nil ||
 			visitBytes == 0 {
@@ -1508,7 +1509,7 @@ func TestFileSnapshotRangeBufferAllocations(t *testing.T) {
 	if allocs != 0 {
 		t.Fatalf("warmed RangeMasksRaw allocated %.2f times, want 0", allocs)
 	}
-	allocs = testing.AllocsPerRun(100, func() {
+	allocs = alloctest.PerRun(100, func() {
 		visitBytes = 0
 		var runErr error
 		scratch, runErr = snapshot.RangeRawBuffer(scratch[:0], visit)

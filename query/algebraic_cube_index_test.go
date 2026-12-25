@@ -5,6 +5,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func bruteLeafSummary(rows []int64) CubeLeafSummary {
@@ -238,19 +240,19 @@ func TestVAC1ZeroAllocsWarm(t *testing.T) {
 		t.Fatalf("OpenVAC1Into: %v", err)
 	}
 
-	if a := testing.AllocsPerRun(200, func() {
+	if a := alloctest.PerRun(200, func() {
 		_, _ = cube.QueryLeaves(17, 3981)
 	}); a != 0 {
 		t.Fatalf("QueryLeaves allocs = %v, want 0", a)
 	}
-	if a := testing.AllocsPerRun(200, func() {
+	if a := alloctest.PerRun(200, func() {
 		_ = cube.InsertRow(1024, 42)
 		_, _ = cube.UpdateRow(1024, 42, 99)
 		_, _ = cube.DeleteRow(1024, 99)
 	}); a != 0 {
 		t.Fatalf("Insert/Update/Delete allocs = %v, want 0", a)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		wire, _ = cube.MarshalVAC1Into(wire[:0])
 		_ = OpenVAC1Into(reopen, wire)
 	}); a != 0 {

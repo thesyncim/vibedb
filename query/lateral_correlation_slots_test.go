@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -484,7 +485,7 @@ func TestSQLLateralCorrelationSlotsWarmExecutionIsAllocationFree(t *testing.T) {
 	}
 	run()
 	run()
-	if got := testing.AllocsPerRun(100, run); got != 0 {
+	if got := alloctest.PerRun(100, run); got != 0 {
 		t.Fatalf("warm compile-once LATERAL allocations = %.2f, want 0", got)
 	}
 }

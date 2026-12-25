@@ -2,6 +2,8 @@ package query
 
 import (
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 // TestSelectsRowMatchesRun checks SelectsRow against running the statement,
@@ -76,7 +78,7 @@ func TestSelectsRowAllocs(t *testing.T) {
 		}
 	}
 	run()
-	if n := testing.AllocsPerRun(100, run); n != 0 {
+	if n := alloctest.PerRun(100, run); n != 0 {
 		t.Fatalf("%v allocations per row", n)
 	}
 }

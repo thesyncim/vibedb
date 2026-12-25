@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	vibejson "github.com/thesyncim/vibejson"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestJSONGroupKeyEncoderMatchesExactScalarIdentity(t *testing.T) {
@@ -45,7 +47,7 @@ func TestJSONGroupKeyEncoderMatchesExactScalarIdentity(t *testing.T) {
 	source := []byte(`"escaped \ud83d\ude00 group"`)
 	dst := make([]byte, 0, 128)
 	dst, _ = encoder.Append(dst, source) // warm decoded-string scratch
-	if allocs := testing.AllocsPerRun(1000, func() {
+	if allocs := alloctest.PerRun(1000, func() {
 		var ok bool
 		dst, ok = encoder.Append(dst[:0], source)
 		if !ok {

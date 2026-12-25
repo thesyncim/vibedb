@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -333,7 +334,7 @@ func TestSQLMatchParseReuseAcrossSnapshots(t *testing.T) {
 	// The repeat execution reuses the bound parse and all warmed
 	// staging, so the only allocation is the test's own ids slice:
 	// steady-state production work is allocation-free.
-	if n := testing.AllocsPerRun(20, func() { run(snap1) }); n > 1 {
+	if n := alloctest.PerRun(20, func() { run(snap1) }); n > 1 {
 		t.Fatalf("repeat execution allocates %.1f times, want <= 1", n)
 	}
 	if _, err := coll.Put("d009", []byte(`{"id":"d009","body":"luxury yachts"}`)); err != nil {

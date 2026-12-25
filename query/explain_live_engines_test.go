@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -60,7 +61,7 @@ func TestLiveExplainEngineHooksAndIsolation(t *testing.T) {
 		t.Fatalf("scalar agg engine=%v, want BSI1", es.Engine)
 	}
 	// Warm zero-alloc gate with live EngineStats enabled.
-	if a := testing.AllocsPerRun(50, func() {
+	if a := alloctest.PerRun(50, func() {
 		es.Reset()
 		if err := qAgg.RunInto(&e, FromFile(snapA)); err != nil {
 			t.Fatal(err)

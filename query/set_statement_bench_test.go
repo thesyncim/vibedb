@@ -3,6 +3,8 @@ package query
 import (
 	"fmt"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 type setStatementBenchmarkCase struct {
@@ -92,7 +94,7 @@ func TestSetStatementWarmExecutionAllocationsAndEagerRelease(t *testing.T) {
 		t.Fatalf("warm run = rows %d bytes %d err %v",
 			c.parent.Result.RowCount, c.frame.intermediate.used, c.err)
 	}
-	allocations := testing.AllocsPerRun(100, c.runSet)
+	allocations := alloctest.PerRun(100, c.runSet)
 	if c.err != nil || c.parent.Result.RowCount != 32 || c.frame.intermediate.used != 0 {
 		t.Fatalf("allocation run = rows %d bytes %d err %v",
 			c.parent.Result.RowCount, c.frame.intermediate.used, c.err)
@@ -120,7 +122,7 @@ func TestSetStatementWarmExecutionAllocationsAndEagerRelease(t *testing.T) {
 	if c.err != nil || c.plainEx.Result.RowCount != 24 {
 		t.Fatalf("plain warm run = rows %d err %v", c.plainEx.Result.RowCount, c.err)
 	}
-	plainAllocations := testing.AllocsPerRun(100, c.runPlain)
+	plainAllocations := alloctest.PerRun(100, c.runPlain)
 	if c.err != nil || c.plainEx.Result.RowCount != 24 {
 		t.Fatalf("plain allocation run = rows %d err %v", c.plainEx.Result.RowCount, c.err)
 	}

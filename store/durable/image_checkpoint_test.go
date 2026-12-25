@@ -5,6 +5,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -354,7 +355,7 @@ func TestRecoveryDifferencesCollisionAndCapacity(t *testing.T) {
 			t.Fatal("space not reclaimed")
 		}
 	}
-	if n := testing.AllocsPerRun(100, run); n != 0 {
+	if n := alloctest.PerRun(100, run); n != 0 {
 		t.Fatal(n)
 	}
 	full := make([]byte, len(d.data)-4)

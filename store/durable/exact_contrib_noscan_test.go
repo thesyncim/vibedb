@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestExactBucketIndexContributionZeroAllocs(t *testing.T) {
@@ -24,7 +26,7 @@ func TestExactBucketIndexContributionZeroAllocs(t *testing.T) {
 	check := func(name string, fn func()) {
 		t.Helper()
 		fn()
-		if a := testing.AllocsPerRun(100, fn); a != 0 {
+		if a := alloctest.PerRun(100, fn); a != 0 {
 			t.Errorf("%s: %v allocs/run, want 0", name, a)
 		}
 	}

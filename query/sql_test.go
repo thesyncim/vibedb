@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -902,7 +903,7 @@ func TestSQLStatementRebindZeroCost(t *testing.T) {
 		// approached.
 		run()
 		run()
-		if got := testing.AllocsPerRun(50, run); got != 0 {
+		if got := alloctest.PerRun(50, run); got != 0 {
 			t.Fatalf("%s: %.1f allocations per bind-and-execute, want 0", tc.name, got)
 		}
 		stmt.Release()

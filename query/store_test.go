@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -136,7 +137,7 @@ func TestRunSnapshotIntoSteadyAllocs(t *testing.T) {
 	if err := q.RunInto(&e, src); err != nil {
 		t.Fatal(err)
 	}
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		if err := q.RunInto(&e, src); err != nil {
 			panic(err)
 		}
@@ -374,7 +375,7 @@ func TestRunSnapshotCategoricalGroupFastPath(t *testing.T) {
 	if gotKey, wantKey := resultKey(e.Result), resultKey(want); gotKey != wantKey {
 		t.Fatalf("categorical grouping mismatch:\n got: %s\nwant: %s", gotKey, wantKey)
 	}
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		if err := q.RunInto(&e, FromSnapshot(snapshot)); err != nil {
 			panic(err)
 		}
@@ -468,7 +469,7 @@ func TestRunSnapshotIndexedCountFastPathAllocs(t *testing.T) {
 	if err := countQuery.RunInto(&e, src); err != nil {
 		t.Fatal(err)
 	}
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		if err := countQuery.RunInto(&e, src); err != nil {
 			panic(err)
 		}

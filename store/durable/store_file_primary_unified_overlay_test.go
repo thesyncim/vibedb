@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -203,7 +204,7 @@ func TestPrimaryUnifiedOverlaySparseRecycleClearsPublishedIndexes(t *testing.T) 
 	}
 	overlay.markFolded(4, true)
 	key, value := []byte("allocation"), []byte("stable")
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		prepared, err := overlay.prepareWithLeafBytes(
 			4, 29, 1, key, value, 0, 0,
 			primaryUnifiedOverlayPut, 1, 4<<10,

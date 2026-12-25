@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -532,7 +533,7 @@ func TestDurableLeafZoneZeroAllocs(t *testing.T) {
 			if !ok {
 				t.Fatal("unexpected mismatch")
 			}
-			allocs := testing.AllocsPerRun(100, func() {
+			allocs := alloctest.PerRun(100, func() {
 				cands, ok = idx.PruneTableLeavesInto(snap, cands[:0], &pruner, tc.expr)
 				if !ok {
 					t.Fatal("unexpected mismatch")
@@ -550,7 +551,7 @@ func TestDurableLeafZoneZeroAllocs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		allocs := testing.AllocsPerRun(100, func() {
+		allocs := alloctest.PerRun(100, func() {
 			encBuf, err = idx.AppendVZM1Into(encBuf[:0])
 			if err != nil {
 				t.Fatal(err)

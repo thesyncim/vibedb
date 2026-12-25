@@ -10,6 +10,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -887,7 +888,7 @@ func TestGroupedCorrelatedMarkWarmHeapAllocations(t *testing.T) {
 			if _, err := stmt.RunInto(&exec, backend.src, nil); err != nil {
 				t.Fatal(err)
 			}
-			allocs := testing.AllocsPerRun(100, func() {
+			allocs := alloctest.PerRun(100, func() {
 				if _, runErr := stmt.RunInto(&exec, backend.src, nil); runErr != nil {
 					panic(runErr)
 				}

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -434,7 +435,7 @@ func pathComparisonMismatchAllocs(t testing.TB, rows int) float64 {
 	}
 	run()
 	run()
-	return testing.AllocsPerRun(50, run)
+	return alloctest.PerRun(50, run)
 }
 
 func TestSQLWherePathComparisonParksOnlyFirstRuntimeError(t *testing.T) {
@@ -472,7 +473,7 @@ func TestSQLWherePathComparisonZeroCostSteadyState(t *testing.T) {
 		}
 		run()
 		run()
-		if got := testing.AllocsPerRun(100, run); got != 0 {
+		if got := alloctest.PerRun(100, run); got != 0 {
 			t.Fatalf("%s allocates %.2f times per warmed execution", source, got)
 		}
 		statement.Release()

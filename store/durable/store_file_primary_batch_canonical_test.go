@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
 )
@@ -308,7 +309,7 @@ func TestPrimaryBatchCanonicalSteadyStateAllocs(t *testing.T) {
 		if err := c.canonicalizePrimaryBatchValues(batch); err != nil {
 			t.Fatal(err)
 		}
-		allocs := testing.AllocsPerRun(100, func() {
+		allocs := alloctest.PerRun(100, func() {
 			batch.canonical = false
 			if err := c.canonicalizePrimaryBatchValues(batch); err != nil {
 				panic(err)

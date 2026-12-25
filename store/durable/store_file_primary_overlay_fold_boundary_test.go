@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -168,7 +169,7 @@ func TestPrimaryOverlayLookupPendingHidesFoldedRecords(t *testing.T) {
 	if got, disp, slot := overlay.lookupPending(2, 11, []byte("b2")); disp != primaryUnifiedOverlayValue || string(got) != "v2" || slot != 11 {
 		t.Fatalf("after markBucketFolded(1, 131): bucket 2 lookupPending = (%q, %d, %d), want (v2, value, 11)", got, disp, slot)
 	}
-	if allocs := testing.AllocsPerRun(50, func() {
+	if allocs := alloctest.PerRun(50, func() {
 		_, _, _ = overlay.lookupPending(2, 11, []byte("b2"))
 	}); allocs != 0 {
 		t.Fatalf("lookupPending allocs/run = %.2f, want 0", allocs)

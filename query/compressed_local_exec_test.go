@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/pipe"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
@@ -491,7 +492,7 @@ func TestLocalCompressedExecZeroAllocsWarm(t *testing.T) {
 
 	checkZero := func(name string, fn func()) {
 		t.Helper()
-		allocs := testing.AllocsPerRun(100, fn)
+		allocs := alloctest.PerRun(100, fn)
 		if allocs != 0 {
 			t.Fatalf("%s allocated %.2f allocs/run, want 0", name, allocs)
 		}

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -444,7 +445,7 @@ func TestDurableCWPTPassthroughZeroAllocs(t *testing.T) {
 	if err := run(); err != nil {
 		t.Fatalf("warmup: %v", err)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		if err := run(); err != nil {
 			t.Fatal(err)
 		}

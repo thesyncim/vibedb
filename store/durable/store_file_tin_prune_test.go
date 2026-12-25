@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -106,7 +107,7 @@ func TestTinBuildMasksRoundTrip(t *testing.T) {
 	if !ok {
 		t.Fatal("warmup declined")
 	}
-	if n := testing.AllocsPerRun(20, func() {
+	if n := alloctest.PerRun(20, func() {
 		dst, hits, _ = build.AppendCandidateMasks(snap.PrimaryRouter(), ids, dst[:0], hits[:0])
 	}); n != 0 {
 		t.Fatalf("probe allocated %v per run, want 0", n)

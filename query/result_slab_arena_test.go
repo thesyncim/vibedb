@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -64,7 +65,7 @@ func TestResultByteSlabArenaMultiSlabAndOversized(t *testing.T) {
 	warmPayload := bytes.Repeat([]byte("Z"), cellSize)
 	warmBigA := bytes.Repeat([]byte("A"), 400<<10) // fits in 420 KiB largeSlab
 	warmBigB := bytes.Repeat([]byte("B"), 280<<10) // fits in 300 KiB largeSlab
-	allocs := testing.AllocsPerRun(20, func() {
+	allocs := alloctest.PerRun(20, func() {
 		arena.reset()
 		for i := 0; i < smallCells; i++ {
 			_ = arena.appendBytes(warmPayload)
@@ -242,7 +243,7 @@ func TestStatementScalarOrderedSlabArenaMultiSlabAndOversized(t *testing.T) {
 		t.Fatalf("expected multi-slab warm ordered.arena, got %d slabs",
 			len(warmStmt.scalarStatement().ordered.arena.slabs))
 	}
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		if _, err := warmStmt.RunInto(&warmExec, warmSeg, nil); err != nil {
 			t.Fatal(err)
 		}

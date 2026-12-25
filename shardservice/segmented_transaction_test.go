@@ -8,6 +8,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
@@ -377,7 +378,7 @@ func TestTransactionManifestScratchAcceptsMaximalPrefixExpansion(t *testing.T) {
 			len(scratch.identities), wantIdentityBytes)
 	}
 	_, _ = inspectTransactionManifestSegment(raw) // warm the pool
-	if allocations := testing.AllocsPerRun(100, func() {
+	if allocations := alloctest.PerRun(100, func() {
 		if _, inspectErr := inspectTransactionManifestSegment(raw); inspectErr != nil {
 			panic(inspectErr)
 		}

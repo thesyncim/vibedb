@@ -9,6 +9,7 @@ import (
 
 	vibejson "github.com/thesyncim/vibejson"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -99,7 +100,7 @@ func TestCreateFromPrimaryExactIndex(t *testing.T) {
 		t.Fatalf("primary exact masks = %d rows, %v",
 			primaryExactMaskRows(dst), err)
 	}
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		var runErr error
 		dst, runErr = snapshot.AppendIndexMasksInto(
 			dst[:0], &workspace, "country", country,

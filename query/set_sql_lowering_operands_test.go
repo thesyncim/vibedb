@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestSQLSetValuesOperandsAllModesRootTailsAndParameters(t *testing.T) {
@@ -237,7 +239,7 @@ func TestSQLSetValuesWarmZeroAllocBudgetCancellationAndRecovery(t *testing.T) {
 	if err != nil || execution.Result.RowCount != 2 {
 		t.Fatalf("warm VALUES result = %d/%v", execution.Result.RowCount, err)
 	}
-	if allocations := testing.AllocsPerRun(100, run); allocations != 0 {
+	if allocations := alloctest.PerRun(100, run); allocations != 0 {
 		t.Fatalf("warmed VALUES set allocated %.2f/run, want 0", allocations)
 	}
 

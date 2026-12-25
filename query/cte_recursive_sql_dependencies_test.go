@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 const recursiveSQLPrecedingCTEs = `WITH RECURSIVE
@@ -293,7 +295,7 @@ func TestRecursiveSQLBridgeDependencyWarmedExecutionZeroAlloc(t *testing.T) {
 	}
 	run()
 	run()
-	if got := testing.AllocsPerRun(100, run); got != 0 {
+	if got := alloctest.PerRun(100, run); got != 0 {
 		t.Fatalf("warmed recursive dependency execution allocated %.1f times, want 0", got)
 	}
 	statement.discardRelations()

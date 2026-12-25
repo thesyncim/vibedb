@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -573,7 +574,7 @@ func TestSQLWindowWarmExecutionIsAllocationFree(t *testing.T) {
 	}
 	run()
 	run()
-	if allocations := testing.AllocsPerRun(50, run); allocations != 0 {
+	if allocations := alloctest.PerRun(50, run); allocations != 0 {
 		t.Fatalf("warmed window execution allocated %.1f times per run", allocations)
 	}
 }
@@ -605,7 +606,7 @@ func TestSQLWindowNamedRangeWarmExecutionIsAllocationFree(t *testing.T) {
 	}
 	run()
 	run()
-	if allocations := testing.AllocsPerRun(50, run); allocations != 0 {
+	if allocations := alloctest.PerRun(50, run); allocations != 0 {
 		t.Fatalf("warmed named RANGE execution allocated %.1f times per run", allocations)
 	}
 }

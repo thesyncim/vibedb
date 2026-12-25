@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -69,7 +70,7 @@ func TestParallelFilterSteadyAllocs(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					allocs := testing.AllocsPerRun(25, func() {
+					allocs := alloctest.PerRun(25, func() {
 						if err := q.RunInto(&e, source.src); err != nil {
 							panic(err)
 						}

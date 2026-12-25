@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -296,7 +297,7 @@ func TestFileColumnarWarmZeroAllocs(t *testing.T) {
 		t.Fatalf("warmup RunInto: %v", err)
 	}
 
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		if _, err := stmt.RunInto(&exec, src, nil); err != nil {
 			t.Fatalf("RunInto: %v", err)
 		}
@@ -395,7 +396,7 @@ func TestFileColumnarEdgeCases(t *testing.T) {
 	if gotCount != 3 {
 		t.Fatalf("nested OR COUNT(*) = %d, want 3", gotCount)
 	}
-	orAllocs := testing.AllocsPerRun(50, func() {
+	orAllocs := alloctest.PerRun(50, func() {
 		if _, err := nestedOrStmt.RunInto(&exec, src, nil); err != nil {
 			t.Fatalf("RunInto nested OR alloc: %v", err)
 		}

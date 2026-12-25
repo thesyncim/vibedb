@@ -3,6 +3,8 @@ package query
 import (
 	"math"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestDirectPointRawParityAndZeroAllocs(t *testing.T) {
@@ -97,7 +99,7 @@ func TestDirectPointRawParityAndZeroAllocs(t *testing.T) {
 	src.Bind(raw)
 	var e Exec
 	args := []any{int64(42)}
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		_, ok, err := st.RunDirectPointRaw(&e, raw, args, FromValidatedRaw(&src))
 		if !ok || err != nil {
 			t.Fatalf("ok=%v err=%v", ok, err)

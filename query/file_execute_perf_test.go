@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -244,7 +245,7 @@ func TestFileExecuteSOTAZeroAllocsWarm(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			allocs := testing.AllocsPerRun(50, func() {
+			allocs := alloctest.PerRun(50, func() {
 				if err := q.RunInto(&exec, FromFile(snap)); err != nil {
 					t.Fatal(err)
 				}
@@ -367,7 +368,7 @@ func TestFileExecuteWaveF7LiveHooks(t *testing.T) {
 	if err != nil || agg.Count != 4096 || agg.Sum.Hi != 0 || int64(agg.Sum.Lo) != wantSum {
 		t.Fatalf("CDE RLE hook mismatch: agg=%+v wantSum=%d err=%v", agg, wantSum, err)
 	}
-	if a := testing.AllocsPerRun(50, func() { _, _ = ExecFileCDERLEAgg(&rle) }); a != 0 {
+	if a := alloctest.PerRun(50, func() { _, _ = ExecFileCDERLEAgg(&rle) }); a != 0 {
 		t.Fatalf("ExecFileCDERLEAgg allocs = %.2f, want 0.00", a)
 	}
 
@@ -388,7 +389,7 @@ func TestFileExecuteWaveF7LiveHooks(t *testing.T) {
 	if err != nil || cnt != 512 {
 		t.Fatalf("CDE Dict hook mismatch: cnt=%d want=512 err=%v", cnt, err)
 	}
-	if a := testing.AllocsPerRun(50, func() { _, _ = ExecFileCDEDictFilterEq(&dict, []byte("us-east"), &dSc) }); a != 0 {
+	if a := alloctest.PerRun(50, func() { _, _ = ExecFileCDEDictFilterEq(&dict, []byte("us-east"), &dSc) }); a != 0 {
 		t.Fatalf("ExecFileCDEDictFilterEq allocs = %.2f, want 0.00", a)
 	}
 
@@ -400,7 +401,7 @@ func TestFileExecuteWaveF7LiveHooks(t *testing.T) {
 	if err != nil || fCnt != 4096 || int64(fSum.Lo) != wantSum {
 		t.Fatalf("CDE FOR hook mismatch: sum=%+v cnt=%d want=%d err=%v", fSum, fCnt, wantSum, err)
 	}
-	if a := testing.AllocsPerRun(50, func() { _, _, _ = ExecFileCDEFORSum(&forCol) }); a != 0 {
+	if a := alloctest.PerRun(50, func() { _, _, _ = ExecFileCDEFORSum(&forCol) }); a != 0 {
 		t.Fatalf("ExecFileCDEFORSum allocs = %.2f, want 0.00", a)
 	}
 
@@ -422,7 +423,7 @@ func TestFileExecuteWaveF7LiveHooks(t *testing.T) {
 		!fseRes.BilinearSum.Equal(FSEInt256FromI64(150)) {
 		t.Fatalf("FSE1 star join hook mismatch: %+v", fseRes)
 	}
-	if a := testing.AllocsPerRun(50, func() { _, _ = ExecFileFSEStarJoinAgg(&relA, &relB, &relC, &fseSc) }); a != 0 {
+	if a := alloctest.PerRun(50, func() { _, _ = ExecFileFSEStarJoinAgg(&relA, &relB, &relC, &fseSc) }); a != 0 {
 		t.Fatalf("ExecFileFSEStarJoinAgg allocs = %.2f, want 0.00", a)
 	}
 
@@ -461,7 +462,7 @@ func TestFileExecuteWaveF7LiveHooks(t *testing.T) {
 	if gb.Len() != 1 {
 		t.Fatalf("UniversalGroupBy hook len=%d, want 1", gb.Len())
 	}
-	if a := testing.AllocsPerRun(50, func() {
+	if a := alloctest.PerRun(50, func() {
 		sel, _ = ExecFileUniversalVecVM(&vm, &prog, &batch, 3, sel)
 		gb.Reset(64)
 		ExecFileUniversalGroupBy(gb, keyRegs, &vm.Regs[0], batch.Rows, sel, vm.OutArena)

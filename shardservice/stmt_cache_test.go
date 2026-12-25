@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -182,7 +183,7 @@ func TestShardStmtCacheKeyZeroAlloc(t *testing.T) {
 	// Verify prepareCached cache hit allocates 0 bytes for parameterized lookup
 	// (including stack sigScratch staying on the stack, not escaping to heap).
 	const sqlLit = `SELECT name FROM docs WHERE id = ? AND n > ?`
-	allocs := testing.AllocsPerRun(1000, func() {
+	allocs := alloctest.PerRun(1000, func() {
 		prep, _, rel, prepErr := c.prepareCached(ctx, sqlLit, paramTypes, false)
 		if prepErr != nil {
 			t.Fatalf("prepareCached hit: %v", prepErr)
@@ -197,7 +198,7 @@ func TestShardStmtCacheKeyZeroAlloc(t *testing.T) {
 	}
 
 	// Verify shardStmtCacheKey map probe also allocates 0 bytes.
-	keyAllocs := testing.AllocsPerRun(1000, func() {
+	keyAllocs := alloctest.PerRun(1000, func() {
 		var sigScratch [64]byte
 		key, ok := shardStmtCacheKey(sqlLit, paramTypes, false, sigScratch[:0])
 		if !ok {

@@ -5,6 +5,8 @@ import (
 	"math"
 	"math/bits"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 // bruteForceOptimalBinaryCost exhaustively evaluates every valid parenthesization
@@ -441,7 +443,7 @@ func TestHypergraphSnowflake12ZeroAllocWarm(t *testing.T) {
 	if p.Topology != HyperTopoSnowflake || p.Truncated {
 		t.Fatalf("unexpected snowflake12 plan: topo=%s truncated=%v", p.Topology, p.Truncated)
 	}
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		if _, err := OptimizeHypergraph(g, sc); err != nil {
 			t.Fatal(err)
 		}

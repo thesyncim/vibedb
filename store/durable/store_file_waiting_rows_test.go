@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -265,7 +266,7 @@ func TestWaitingRowsZeroAllocs(t *testing.T) {
 	overlay.publishBatch(&prepared)
 
 	var chosen [4]uint64
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		slot, ok := overlay.chooseLargeUnindexedSlotWithAdditional(bucket, 0x1234, chosen)
 		if !ok {
 			t.Fatal("expected free slot")
@@ -281,7 +282,7 @@ func TestWaitingRowsZeroAllocs(t *testing.T) {
 	if err != nil || len(changes) != 64 {
 		t.Fatalf("warm appendBucketChanges: len=%d err=%v", len(changes), err)
 	}
-	allocs = testing.AllocsPerRun(50, func() {
+	allocs = alloctest.PerRun(50, func() {
 		changes, err = overlay.appendBucketChanges(changes[:0], bucket, 2)
 		if err != nil || len(changes) != 64 {
 			t.Fatalf("appendBucketChanges: len=%d err=%v", len(changes), err)
