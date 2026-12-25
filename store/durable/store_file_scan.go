@@ -586,7 +586,8 @@ func (c *Table) rangeRawCurrentAt(
 			}
 
 			rank, matchesBase := leaf.FindKey(key)
-			if matchesBase && leaf.Len() <= storeio.CommonPrimaryLeafWideSlots {
+			// The rows of a run may share slots.
+			if matchesBase && leaf.Len() <= storeio.CommonPrimaryLeafWideSlots && !overlay.bucketMultiSlot(bucket) {
 				slotRank, slotOK := leaf.RankAtSlot(record.slot)
 				if !slotOK || slotRank != rank {
 					return scratch, fmt.Errorf(
