@@ -108,7 +108,7 @@ func TestPrimaryBatchTopologyFoldsOverlayBeforeMacroSpill(t *testing.T) {
 		if !ok {
 			t.Fatal("tail leaf is not an admitted compact stripe")
 		}
-		_, pending := collection.primaryUnifiedOverlay.pendingBucketDeltas(
+		_, pending := collection.overlay().pendingBucketDeltas(
 			route.Bucket,
 		)
 		return route.Bucket, stripe.Len() + pending
@@ -143,7 +143,7 @@ func TestPrimaryBatchTopologyFoldsOverlayBeforeMacroSpill(t *testing.T) {
 				flushed, flushedAny = bucket, true
 			}
 		}
-		overlay := collection.primaryUnifiedOverlay
+		overlay := collection.overlay()
 		absorbable := overlay.hasPending() && overlay.bucketCount.Load() == 1 &&
 			len(collection.primaryPendingParents) == 0
 		before := collection.Stats().PrimaryMacroSplits
@@ -271,7 +271,7 @@ func TestPrimaryBatchTopologySpillFoldsAbsorbedOverlay(t *testing.T) {
 	for first := seeded; first < seeded+overlay; first += 2 {
 		put(first, 2)
 	}
-	pending := collection.primaryUnifiedOverlay
+	pending := collection.overlay()
 	if !pending.hasPending() || pending.bucketCount.Load() != 1 ||
 		len(collection.primaryPendingParents) != 0 {
 		t.Fatalf("tail leaf is not in the absorbing state: overlay buckets %d, pending parents %d",

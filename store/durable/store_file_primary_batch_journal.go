@@ -70,7 +70,7 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			return stagedPrimaryBatch{}, err
 		}
 	}
-	if c.primaryUnifiedOverlay.hasPending() {
+	if c.overlay().hasPending() {
 		if single {
 			c.absorbOverlayOnCOW = true
 		} else if touchedCOW {
@@ -80,7 +80,7 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			c.absorbOverlayOnCOW = true
 		} else {
 			reason := primaryMaterializationBarrier
-			if c.primaryUnifiedOverlay.ramSplitActive.Load() {
+			if c.overlay().ramSplitActive.Load() {
 				// The RAM split lane declined this batch, so the window it
 				// had been extending is out of room.
 				reason = primaryMaterializationPressure
@@ -117,7 +117,7 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 		if err := c.planPrimaryBatch(state, batch); err != nil {
 			return stagedPrimaryBatch{}, err
 		}
-		if c.absorbOverlayOnCOW && !c.absorbTouchedOnly && c.primaryUnifiedOverlay.hasPending() {
+		if c.absorbOverlayOnCOW && !c.absorbTouchedOnly && c.overlay().hasPending() {
 			if err := c.appendPendingOverlayLeavesLocked(state); err != nil {
 				return stagedPrimaryBatch{}, err
 			}
@@ -129,7 +129,7 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			c.multiLeafLineageCandidate(state, conditional)
 		if !conditional && !suppressTailOnce && !indexedTail && !multiLeafTail &&
 			c.primaryTailSplit == nil && len(c.primaryPendingParents) > 1 &&
-			c.canSplitIndexedOverlay() && !c.primaryUnifiedOverlay.hasPending() &&
+			c.canSplitIndexedOverlay() && !c.overlay().hasPending() &&
 			len(c.batchPrimaryLeaves) == 1 && len(c.batchPrimaryMutations) > 0 {
 			// Clear multi-parent leftovers from a prior physical split once so
 			// subsequent sequential waves re-enter the indexedTail append lane
@@ -213,8 +213,8 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			wasTouchedOnly := c.absorbTouchedOnly
 			c.absorbOverlayOnCOW = false
 			c.absorbTouchedOnly = false
-			if wasAbsorb && !wasTouchedOnly && c.primaryUnifiedOverlay.hasPending() &&
-				c.primaryUnifiedOverlay.bucketCount.Load() > 1 {
+			if wasAbsorb && !wasTouchedOnly && c.overlay().hasPending() &&
+				c.overlay().bucketCount.Load() > 1 {
 				if err := c.materializePrimaryParentsLocked(
 					primaryMaterializationBarrier,
 				); err != nil {
@@ -302,14 +302,14 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			}
 			// Re-plan directly into the new range. Starting it with a
 			// deferred parent would force a checkpoint at the next split.
-			if !conditional && c.canSplitIndexedOverlay() && !c.primaryUnifiedOverlay.hasPending() {
+			if !conditional && c.canSplitIndexedOverlay() && !c.overlay().hasPending() {
 				c.absorbOverlayOnCOW = false
 				c.absorbTouchedOnly = false
 				if staged, handled, err := c.stagePrimaryBatchOrdinaryOverlayLocked(batch); handled {
 					return staged, err
 				}
 			}
-			if c.primaryUnifiedOverlay.hasPending() {
+			if c.overlay().hasPending() {
 				if c.canAbsorbTouchedOverlayIntoBatchCOW() {
 					c.absorbOverlayOnCOW = true
 					c.absorbTouchedOnly = true
@@ -409,7 +409,7 @@ func (c *Table) unwindStagedPrimaryBatch(staged *stagedPrimaryBatch) {
 		return
 	}
 	if staged.preparedOverlay.live {
-		c.primaryUnifiedOverlay.abortBatch(&staged.preparedOverlay)
+		c.overlay().abortBatch(&staged.preparedOverlay)
 	}
 	c.unwindPrimaryExactPrepared(&staged.preparedExact)
 	c.unadmitPrimaryBatchLeaves()

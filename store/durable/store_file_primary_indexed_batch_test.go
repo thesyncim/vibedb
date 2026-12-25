@@ -178,7 +178,7 @@ func TestFilePrimaryIndexedBatchStableSlotTermChangeKeepsOverlay(t *testing.T) {
 			if coll.primaryEpoch.overlayEmpty() {
 				t.Fatal("stable-slot term change emitted no overlay records")
 			}
-			if !coll.primaryUnifiedOverlay.hasPending() {
+			if !coll.overlay().hasPending() {
 				t.Fatal("existing indexed Update did not publish row overlay")
 			}
 			if len(coll.primaryPendingParents) != 0 {
@@ -199,7 +199,7 @@ func TestFilePrimaryIndexedBatchStableSlotTermChangeKeepsOverlay(t *testing.T) {
 			if !coll.primaryEpoch.overlayEmpty() {
 				t.Fatal("checkpoint left overlay records")
 			}
-			if coll.primaryUnifiedOverlay.hasPending() {
+			if coll.overlay().hasPending() {
 				t.Fatal("checkpoint left row overlay")
 			}
 			got = primaryExactTestKeys(t, coll, "country", newCountry)
@@ -253,7 +253,7 @@ func TestFilePrimaryIndexedBatchInsertKeepsOverlay(t *testing.T) {
 			if coll.primaryEpoch.overlayEmpty() {
 				t.Fatal("insert overlay emitted no exact records")
 			}
-			if !coll.primaryUnifiedOverlay.hasPending() {
+			if !coll.overlay().hasPending() {
 				t.Fatal("insert Update did not publish row overlay")
 			}
 			if len(coll.primaryPendingParents) != 0 {
@@ -281,7 +281,7 @@ func TestFilePrimaryIndexedBatchInsertKeepsOverlay(t *testing.T) {
 			if !coll.primaryEpoch.overlayEmpty() {
 				t.Fatal("checkpoint left overlay records")
 			}
-			if coll.primaryUnifiedOverlay.hasPending() {
+			if coll.overlay().hasPending() {
 				t.Fatal("checkpoint left row overlay")
 			}
 			got = primaryExactTestKeys(t, coll, "country", newCountry)
@@ -315,7 +315,7 @@ func TestFilePrimaryIndexedBatchInsertRefillsEmptyLeaf(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("refill insert: %v", err)
 	}
-	if !coll.primaryUnifiedOverlay.hasPending() {
+	if !coll.overlay().hasPending() {
 		t.Fatal("empty-leaf insert did not publish row overlay")
 	}
 	if len(coll.primaryPendingParents) != 0 {
@@ -381,7 +381,7 @@ func TestFilePrimaryIndexedBatchInsertOverlaysUntilSplit(t *testing.T) {
 			splitSeen = true
 		}
 		if coll.Stats().PrimaryLeafSplits == beforeSplits &&
-			coll.primaryUnifiedOverlay.hasPending() &&
+			coll.overlay().hasPending() &&
 			len(coll.primaryPendingParents) == 0 {
 			overlayOnly++
 		}
@@ -408,7 +408,7 @@ func TestFilePrimaryIndexedBatchInsertOverlaysUntilSplit(t *testing.T) {
 	if err := coll.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if coll.primaryUnifiedOverlay.hasPending() {
+	if coll.overlay().hasPending() {
 		t.Fatal("checkpoint left row overlay")
 	}
 	if got := primaryExactTestKeys(t, coll, "country", needle); len(got) != batch*batches {
@@ -450,7 +450,7 @@ func TestFilePrimaryIndexedBatchExactOverlayPressureKeepsRowOverlay(t *testing.T
 	if coll.primaryExactRAMFolds.Load() == 0 {
 		t.Fatal("exact overlay pressure did not fold and retry overlay")
 	}
-	if !coll.primaryUnifiedOverlay.hasPending() {
+	if !coll.overlay().hasPending() {
 		t.Fatal("exact overlay pressure folded the row overlay")
 	}
 	want := fmt.Sprintf(`{"country":"c%d","i":0}`, updates)

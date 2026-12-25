@@ -302,7 +302,7 @@ func TestPrimaryBatchIndexedLeafSplit(t *testing.T) {
 			ref := make(map[string]string, rows)
 			probed := false
 			for start := 0; start < rows; start += tc.batch {
-				pending := collection.primaryUnifiedOverlay.hasPending()
+				pending := collection.overlay().hasPending()
 				before := collection.Stats().PrimaryLeafSplits
 				if err := putIndexedSplitBatch(
 					collection, ids[start:min(start+tc.batch, rows)], ref,
@@ -553,7 +553,7 @@ func TestIndexedRAMSplitsSurviveLongAppend(t *testing.T) {
 			if err := putIndexedSplitBatch(table, ids[:], ref); err != nil {
 				t.Fatalf("hold=%v batch %d: %v", hold, start, err)
 			}
-			split = split || table.primaryUnifiedOverlay.ramSplitActive.Load()
+			split = split || table.overlay().ramSplitActive.Load()
 		}
 		if !split {
 			t.Fatal("no leaf was split in RAM")

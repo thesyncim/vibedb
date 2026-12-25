@@ -109,7 +109,7 @@ func (c *Table) PromoteAndRefreshAutoSidecar() {
 	if !first && c.autoSidecar.Load() != nil {
 		return
 	}
-	if c.primaryUnifiedOverlay != nil && c.primaryUnifiedOverlay.hasPending() {
+	if c.overlay() != nil && c.overlay().hasPending() {
 		return
 	}
 	w.trigger(c)
@@ -131,7 +131,7 @@ func (s *Snapshot) PromoteAndRefreshAutoSidecar() {
 			return
 		}
 	}
-	if c.primaryUnifiedOverlay != nil && c.primaryUnifiedOverlay.hasPending() {
+	if c.overlay() != nil && c.overlay().hasPending() {
 		return
 	}
 	w.trigger(c)
@@ -486,7 +486,7 @@ func (c *Table) tryLoadAutoSidecar() {
 	// An existing sidecar file marks this table as OLAP-promoted so even a
 	// stale or corrupt .vsb1 heals automatically on the next Flush/Checkpoint.
 	c.PromoteOLAP()
-	if c.primaryUnifiedOverlay != nil && c.primaryUnifiedOverlay.hasPending() {
+	if c.overlay() != nil && c.overlay().hasPending() {
 		return
 	}
 	var snap Snapshot
@@ -546,7 +546,7 @@ func (c *Table) maybeRefreshAutoSidecar() {
 	if c == nil || c.isColumnar() || !c.isOLAPActive() {
 		return
 	}
-	if c.primaryUnifiedOverlay != nil && c.primaryUnifiedOverlay.hasPending() {
+	if c.overlay() != nil && c.overlay().hasPending() {
 		return
 	}
 	getOrCreateAutoSidecarWorker(c).trigger(c)
@@ -556,7 +556,7 @@ func (c *Table) runAutoSidecarRefreshOnce() {
 	if c == nil || c.isColumnar() {
 		return
 	}
-	if c.primaryUnifiedOverlay != nil && c.primaryUnifiedOverlay.hasPending() {
+	if c.overlay() != nil && c.overlay().hasPending() {
 		return
 	}
 	var snap Snapshot

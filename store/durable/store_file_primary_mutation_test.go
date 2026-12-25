@@ -179,8 +179,8 @@ func TestFilePrimarySchemalessPutCanonicalContract(t *testing.T) {
 	key := []byte(keys[500])
 	beforeGeneration := collection.Generation()
 	beforeLen := collection.Len()
-	beforeCount := collection.primaryUnifiedOverlay.count.Load()
-	beforeUsed := collection.primaryUnifiedOverlay.used.Load()
+	beforeCount := collection.overlay().count.Load()
+	beforeUsed := collection.overlay().used.Load()
 	for _, invalid := range [][]byte{
 		[]byte(`{"unterminated":`),
 		[]byte(`{"valid":true} trailing`),
@@ -197,10 +197,10 @@ func TestFilePrimarySchemalessPutCanonicalContract(t *testing.T) {
 		if got := collection.Len(); got != beforeLen {
 			t.Fatalf("invalid Put changed Len %d -> %d", beforeLen, got)
 		}
-		if got := collection.primaryUnifiedOverlay.count.Load(); got != beforeCount {
+		if got := collection.overlay().count.Load(); got != beforeCount {
 			t.Fatalf("invalid Put changed overlay count %d -> %d", beforeCount, got)
 		}
-		if got := collection.primaryUnifiedOverlay.used.Load(); got != beforeUsed {
+		if got := collection.overlay().used.Load(); got != beforeUsed {
 			t.Fatalf("invalid Put changed overlay bytes %d -> %d", beforeUsed, got)
 		}
 	}
@@ -230,7 +230,7 @@ func TestFilePrimarySchemalessPutCanonicalContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	overlayValue, disposition, _ := collection.primaryUnifiedOverlay.lookup(
+	overlayValue, disposition, _ := collection.overlay().lookup(
 		route.Bucket, route.Hash, key, state.root.Generation,
 	)
 	if disposition != primaryUnifiedOverlayValue ||
@@ -297,7 +297,7 @@ func TestFilePrimaryBufferedCrashBoundary(t *testing.T) {
 	if got := len(collection.primaryPendingParents); got != 0 {
 		t.Fatalf("overlay update staged %d parent rewrites, want 0", got)
 	}
-	if !collection.primaryUnifiedOverlay.hasPending() {
+	if !collection.overlay().hasPending() {
 		t.Fatal("buffered update left no pending unified row overlay")
 	}
 	if got := collection.Stats().PendingRetiredExtents; got != sealedRetired {
@@ -336,7 +336,7 @@ func TestFilePrimaryBufferedCrashBoundary(t *testing.T) {
 	if len(collection.primaryPendingParents) != 0 {
 		t.Fatal("checkpoint retained pending primary parents")
 	}
-	if collection.primaryUnifiedOverlay.hasPending() {
+	if collection.overlay().hasPending() {
 		t.Fatal("checkpoint retained pending unified row overlay")
 	}
 	after := clonePrimaryCrashFile(t, file, "after-checkpoint.vibe")
@@ -473,7 +473,7 @@ func TestFilePrimaryBufferedOverlayFoldRewritesParentChainOnce(t *testing.T) {
 		}
 		var dirty [primaryUnifiedOverlayBuckets]storeio.BucketID
 		var representatives [primaryUnifiedOverlayBuckets][]byte
-		gotDirty, dirtyErr := collection.primaryUnifiedOverlay.pendingBuckets(
+		gotDirty, dirtyErr := collection.overlay().pendingBuckets(
 			&dirty, &representatives,
 		)
 		if dirtyErr != nil || gotDirty != update.dirtyBuckets {
@@ -499,7 +499,7 @@ func TestFilePrimaryBufferedOverlayFoldRewritesParentChainOnce(t *testing.T) {
 	if err := flushPhysicalForTest(collection); err != nil {
 		t.Fatal(err)
 	}
-	if collection.primaryUnifiedOverlay.hasPending() ||
+	if collection.overlay().hasPending() ||
 		len(collection.primaryPendingParents) != 0 {
 		t.Fatal("checkpoint retained class-5 overlay or structural parents")
 	}
@@ -558,9 +558,9 @@ func TestFilePrimaryBufferedOverlayCapacityForcesFold(t *testing.T) {
 	// Make record pressure deterministic without changing the production
 	// overlay budget. One record fills the window; the next Put must fold it,
 	// recycle the reader-free arena, and retry in a new window.
-	collection.primaryUnifiedOverlay.ensureBacking()
-	collection.primaryUnifiedOverlay.records =
-		collection.primaryUnifiedOverlay.records[:1]
+	collection.overlay().ensureBacking()
+	collection.overlay().records =
+		collection.overlay().records[:1]
 
 	state := collection.state.Load()
 	first := keys[0]
@@ -624,7 +624,7 @@ func TestFilePrimaryBufferedOverlayCapacityForcesFold(t *testing.T) {
 		t.Fatalf("new overlay window entered structural lane: %d parents",
 			len(collection.primaryPendingParents))
 	}
-	if !collection.primaryUnifiedOverlay.hasPending() {
+	if !collection.overlay().hasPending() {
 		t.Fatal("second Put did not occupy the recycled overlay window")
 	}
 	assertPrimaryRaw(t, collection, first, firstValue, true)
@@ -704,9 +704,9 @@ func TestFilePrimaryOverlayFoldStatsExcludeDeviceCheckpoints(t *testing.T) {
 
 	t.Run("delete-pressure", func(t *testing.T) {
 		collection, keys := open(t)
-		collection.primaryUnifiedOverlay.ensureBacking()
-		collection.primaryUnifiedOverlay.records =
-			collection.primaryUnifiedOverlay.records[:1]
+		collection.overlay().ensureBacking()
+		collection.overlay().records =
+			collection.overlay().records[:1]
 		if _, err := collection.Put(
 			[]byte(keys[0]), []byte(`{"fold":"before-delete"}`),
 		); err != nil {

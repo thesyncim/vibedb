@@ -317,14 +317,7 @@ func newTableResources(
 		holePunchDisabled: options.PhysicalCapacityBytes != 0,
 		syncCounters:      syncCounters,
 		syncDeferral:      syncDeferral,
-		primaryUnifiedOverlay: newLazyPrimaryUnifiedOverlay(
-			options.primaryUnifiedOverlayBytes,
-			options.primaryUnifiedOverlayBuckets,
-			options.primaryUnifiedOverlayDirtyBytes,
-			uint32(options.MaxPageSize),
-			options.primaryUnifiedOverlayParentBytes,
-		),
-		readFile: ownedRead, writeFile: ownedWrite,
+		readFile:          ownedRead, writeFile: ownedWrite,
 		directRead: directRead, directWrite: directWrite,
 		leases: leases, readEpochs: readEpochs, reclaimer: reclaimer,
 		// A fold retires the whole superseded chain on top of the commit's own
@@ -392,8 +385,15 @@ func newTableResources(
 			collection.typedTuples.Store(layout)
 		}
 	}
-	if overlay := collection.primaryUnifiedOverlay; overlay != nil {
+	if overlay := newLazyPrimaryUnifiedOverlay(
+		options.primaryUnifiedOverlayBytes,
+		options.primaryUnifiedOverlayBuckets,
+		options.primaryUnifiedOverlayDirtyBytes,
+		uint32(options.MaxPageSize),
+		options.primaryUnifiedOverlayParentBytes,
+	); overlay != nil {
 		overlay.tableOwned = true
+		collection.overlayWindow.Store(overlay)
 	}
 	if options.MaterializationDamageGranule != 0 {
 		imageArenaBytes := options.MaxPageSize + options.PageSize

@@ -2,8 +2,11 @@ package storeio
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"runtime/debug"
+	"strings"
 	"testing"
 )
 
@@ -607,4 +610,70 @@ func BenchmarkTryPatchCompactLeafInPlaceScalarPatch(b *testing.B) {
 			}
 		}
 	})
+}
+
+// Clearing long text must free it, also when the new value is already in the
+// column's dictionary and every row could be patched in place.
+func TestTryPatchCompactLeafInPlaceFreesLongDictionaryText(t *testing.T) {
+	builder := NewUnifiedPrimaryLeafBuilder()
+	var storeID [16]byte
+	storeID[0] = 1
+	const rows = 60
+	value := func(row, short int) []byte {
+		text := strings.Repeat("x", 40)
+		if row >= short {
+			sum := sha256.Sum256([]byte{byte(row)})
+			text = hex.EncodeToString(sum[:])
+			text += text + text + text
+		}
+		return fmt.Appendf(nil, `{"n":%d,"p":%q}`, row%3, text)
+	}
+	encode := func(short int) []byte {
+		records := make([]CommonPrimaryLeafRecord, rows)
+		for row := range records {
+			records[row] = CommonPrimaryLeafRecord{
+				Key: fmt.Appendf(nil, "key-%04d", row), Slot: uint8(row),
+				Value: CommonPrimaryLeafValue{Inline: value(row, short)},
+			}
+		}
+		page, err := EncodeBestCompactPrimaryStripe(make([]byte, CommonPrimaryLeafMaxExtentBytes),
+			CommonPrimaryLeafHeader{StoreID: storeID, Generation: 1}, storeID, records, builder)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bytes.Clone(page)
+	}
+	page, want := encode(rows/2), len(encode(rows))
+	logicalID, _ := CommonPrimaryLeafLogicalID(0)
+	lastGeneration := uint64(1)
+	for generation := uint64(2); generation < 2+rows/2; generation += 10 {
+		stripe, err := OpenCompactPrimaryStripe(page, storeID, 0, PageRef{
+			Offset: 4096, Length: uint32(len(page)), LogicalID: logicalID,
+			Generation: lastGeneration, Kind: PagePrimaryLeaf,
+		}, generation, unifiedTestBounds())
+		if err != nil {
+			t.Fatal(err)
+		}
+		changes := make([]CompactPrimaryChange, 0, 10)
+		first := rows/2 + int(generation) - 2
+		for row := first; row < first+10; row++ {
+			changes = append(changes, CompactPrimaryChange{
+				Key:   fmt.Appendf(nil, "key-%04d", row),
+				Value: CommonPrimaryLeafValue{Inline: value(row, rows)},
+			})
+		}
+		header := CommonPrimaryLeafHeader{StoreID: storeID, Generation: generation}
+		dst := make([]byte, CommonPrimaryLeafMaxExtentBytes)
+		patched, _, ok, err := TryPatchCompactLeafInPlace(dst, header, &stripe, changes, builder)
+		if err == nil && !ok {
+			patched, _, err = MergeCompactPrimaryStripe(dst, header, &stripe, changes, CompactPrimaryStripeMaxRows, builder)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		page, lastGeneration = bytes.Clone(patched), generation
+	}
+	if len(page) != want {
+		t.Fatalf("the leaf takes %d bytes after its text is cleared, want %d", len(page), want)
+	}
 }

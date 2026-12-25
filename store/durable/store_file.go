@@ -760,10 +760,13 @@ type Table struct {
 	// typedTuples decodes, and unless derived from the table schema encodes,
 	// this table's binary rows.
 	typedTuples atomic.Pointer[TypedTupleSchema]
-	// primaryUnifiedOverlay is the bounded, generation-stamped mutable row
+	// overlayWindow is the bounded, generation-stamped mutable row
 	// window for compact VCS1 inline puts and tombstones. Its byte arena is carved out of
-	// Options.ResidentBytes; PageCache owns the remainder.
-	primaryUnifiedOverlay *primaryUnifiedOverlay
+	// Options.ResidentBytes; PageCache owns the remainder. A window that fills
+	// while snapshots read it is replaced; see foldOverlayLocked.
+	overlayWindow atomic.Pointer[primaryUnifiedOverlay]
+	// overlaySpare is an empty window that waits for the next replacement.
+	overlaySpare *primaryUnifiedOverlay
 	// readEpochs is the direct-read fast path's reader registry. A point read
 	// claims one epoch slot instead of a snapshot-gate round trip plus a
 	// mutex-guarded generation lease; long-lived Snapshots keep their leases.

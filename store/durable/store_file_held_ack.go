@@ -251,7 +251,7 @@ func (c *Table) latestRow(dst, key []byte, value bool) (out []byte, found, handl
 	if !ok {
 		return dst, false, true, storeio.ErrSegmentedTabletRouterCorrupt
 	}
-	row, disposition, _ := c.primaryUnifiedOverlay.lookup(route.Bucket, route.Hash, key, view.generation)
+	row, disposition, _ := c.overlay().lookup(route.Bucket, route.Hash, key, view.generation)
 	switch {
 	case disposition == primaryUnifiedOverlayDeleted:
 		return dst, false, true, nil

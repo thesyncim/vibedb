@@ -63,7 +63,14 @@ type inplaceColumnWrite struct {
 	bitOff  int   // bit offset within page[PageHeaderSize+dataOff:]
 	width   uint8 // bit width (> 0)
 	value   uint64
+	// rows is the column's row count when the write replaces a dictionary entry
+	// of at least inplaceLongDictEntry bytes, else 0.
+	rows uint16
 }
+
+// inplaceLongDictEntry is the length from which a dictionary entry that no row
+// uses any more is worth encoding the leaf again to free.
+const inplaceLongDictEntry = 32
 
 // TryPatchCompactLeafInPlace patches pure same-shape inline updates directly
 // into a copy of stripe.page when every modified column value fits inside its
@@ -540,6 +547,9 @@ func applyInplaceColumnWrites(
 ) ([]byte, int, bool, error) {
 	page := dst[:len(stripe.page)]
 	copy(page, stripe.page)
+	if strandsLongDictEntry(stripe.payload, page[PageHeaderSize:PageHeaderSize+len(stripe.payload)], writes) {
+		return nil, 0, false, nil
+	}
 	binary.LittleEndian.PutUint64(page[24:32], generation)
 	payload := page[PageHeaderSize : PageHeaderSize+len(stripe.payload)]
 	trailer := len(page) - PageTrailerSize
@@ -592,6 +602,46 @@ func applyInplaceColumnWrites(
 		}
 	}
 	return page, stripe.rows, true, nil
+}
+
+// strandsLongDictEntry reports whether writes take the last row from a long
+// dictionary entry. Patching in place would keep the entry's bytes, so text that
+// is cleared or shortened would never give its space back. It uses payload, a
+// copy of base, as scratch and leaves it unchanged when it reports false.
+func strandsLongDictEntry(base, payload []byte, writes []inplaceColumnWrite) bool {
+	long := false
+	for i := range writes {
+		if w := &writes[i]; w.rows != 0 {
+			compactOverwriteBits(payload[w.dataOff:], w.bitOff, int(w.width), w.value)
+			long = true
+		}
+	}
+	if !long {
+		return false
+	}
+	for i := range writes {
+		w := &writes[i]
+		if w.rows == 0 {
+			continue
+		}
+		width := int(w.width)
+		old := compactReadBits(base[w.dataOff:], w.bitOff, width)
+		used := false
+		for bit := 0; bit < int(w.rows)*width && !used; bit += width {
+			used = compactReadBits(payload[w.dataOff:], bit, width) == old
+		}
+		if !used {
+			return true
+		}
+	}
+	for i := range writes {
+		if w := &writes[i]; w.rows != 0 {
+			width := int(w.width)
+			compactOverwriteBits(payload[w.dataOff:], w.bitOff, width,
+				compactReadBits(base[w.dataOff:], w.bitOff, width))
+		}
+	}
+	return false
 }
 
 // compactOverwriteBits clears the existing width-bit field at bit before
@@ -717,10 +767,16 @@ func computeInplaceColumnWrite(
 		if (bitOff+width+7)/8 > len(stream.data) {
 			return inplaceColumnWrite{}, false, false
 		}
-		if compactReadBits(stream.data, bitOff, width) == uint64(id) {
+		stored := compactReadBits(stream.data, bitOff, width)
+		if stored == uint64(id) {
 			return inplaceColumnWrite{}, false, true
 		}
+		rows := uint16(0)
+		if entry, valid := stream.dictionaryEntry(int(stored)); valid && len(entry) >= inplaceLongDictEntry {
+			rows = uint16(stream.count)
+		}
 		return inplaceColumnWrite{
+			rows:    rows,
 			dataOff: streamDataOff,
 			bitOff:  bitOff,
 			width:   uint8(width),

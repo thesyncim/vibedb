@@ -334,7 +334,7 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 			return storeio.CompactPrimaryStripeView{}, false, store.ErrMaskChunk
 		}
 		if state.root.Generation > state.root.PrimaryRoot.Generation &&
-			s.collection.primaryUnifiedOverlay.pendingBucket(bucket) {
+			s.collection.overlay().pendingBucket(bucket) {
 			return storeio.CompactPrimaryStripeView{}, false, nil
 		}
 		res.PrimaryBuckets++

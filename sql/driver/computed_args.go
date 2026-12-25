@@ -19,9 +19,13 @@ type computedArgs struct {
 // bindComputedOperands moves the constant expressions that WHERE compares
 // columns with into computed parameters, once the column types are known.
 func (s *stmt) bindComputedOperands(src string, tree *sqlast.Statement, declared []query.ParameterType) error {
-	operands := sqlast.BindComputedOperands(nil, tree, s.paramColumnTypes, func(function string) bool {
-		return functionDependence(function)&dependsLocal == 0 && !s.conn.customFunction(function)
-	})
+	c := s.conn
+	if c.constantFunction == nil {
+		c.constantFunction = func(function string) bool {
+			return functionDependence(function)&dependsLocal == 0 && !c.customFunction(function)
+		}
+	}
+	operands := sqlast.BindComputedOperands(nil, tree, s.paramColumnTypes, c.constantFunction)
 	if len(operands) == 0 {
 		return nil
 	}
@@ -34,7 +38,7 @@ func (s *stmt) bindComputedOperands(src string, tree *sqlast.Statement, declared
 		return err
 	}
 	s.computed = &computedArgs{operands: operands, query: compiled, integers: make([]int64, len(operands))}
-	if c := s.conn; cap(c.args) < s.params+len(operands) {
+	if cap(c.args) < s.params+len(operands) {
 		c.args = make([]any, 0, s.params+len(operands))
 	}
 	return s.applyPreparedParamTypes(compiled, 0)

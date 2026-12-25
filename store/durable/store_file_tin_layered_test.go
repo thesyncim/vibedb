@@ -315,7 +315,9 @@ func TestDurableTinLayeredRandomizedParity(t *testing.T) {
 	for _, compact := range []bool{false, true} {
 		t.Run(fmt.Sprintf("compact=%v", compact), func(t *testing.T) {
 			if compact {
-				setTinCompactRows(t, 300)
+				// A step changes up to three leaves of 256 rows, and a build
+				// declines past four times this many delta and dead rows.
+				setTinCompactRows(t, 400)
 			}
 			_, c := openReopenedLayeredFixture(t, t.TempDir(), 1500)
 			rng, n := uint64(0x5eed|1), 1500

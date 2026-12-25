@@ -197,7 +197,7 @@ func TestMultiBucketRAMSplitSpansTablets(t *testing.T) {
 	tablets := 0
 	for range 200 {
 		insert(30)
-		tablets = max(tablets, len(tbl.primaryUnifiedOverlay.ramSplits))
+		tablets = max(tablets, len(tbl.overlay().ramSplits))
 	}
 	if tablets < 2 {
 		t.Fatalf("at most %d tablets split in RAM at once, want 2", tablets)

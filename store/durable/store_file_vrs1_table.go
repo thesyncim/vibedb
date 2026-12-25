@@ -469,7 +469,7 @@ func (idx *TableVRS1Index) MatchesTableState(c *Table) bool {
 // matchesVisibleRoot reports whether idx was built from c's current root and c
 // has no newer row outside of it.
 func (idx *TableVRS1Index) matchesVisibleRoot(c *Table) bool {
-	if c.primaryUnifiedOverlay.hasPending() {
+	if c.overlay().hasPending() {
 		return false
 	}
 	st := c.visibleState.Load()

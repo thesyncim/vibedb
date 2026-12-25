@@ -1206,7 +1206,7 @@ func (c *Table) publishPrimaryTailBatchGateHeld(staged stagedPrimaryBatch) {
 		c.primaryPendingParents = c.primaryPendingParents[:1]
 	}
 	if c.primaryExactActive() && c.absorbOverlayOnCOW {
-		c.primaryUnifiedOverlay.markFolded(staged.generation-1, false)
+		c.overlay().markFolded(staged.generation-1, false)
 		c.absorbOverlayOnCOW = false
 	}
 	c.primaryTailSplit = lineage
@@ -1255,8 +1255,8 @@ func (c *Table) primaryTailBatchCandidate(
 		state.root.PrimaryRoot.Kind == storeio.PagePrimaryLeaf ||
 		!indexed && (c.checkpointGroup.Load() == nil || state.root.IndexCount != 0) ||
 		state.root.Options&storeio.StateOptionTinIndexes != 0 ||
-		!indexed && c.options.OpaqueValues || c.primaryUnifiedOverlay == nil ||
-		c.primaryUnifiedOverlay.hasPending() && (!indexed || !c.absorbOverlayOnCOW || c.primaryUnifiedOverlay.bucketCount.Load() != 1) ||
+		!indexed && c.options.OpaqueValues || c.overlay() == nil ||
+		c.overlay().hasPending() && (!indexed || !c.absorbOverlayOnCOW || c.overlay().bucketCount.Load() != 1) ||
 		len(c.primaryPendingOverflowRetire) != 0 ||
 		len(c.primaryMutationAdmitted) != 0 ||
 		len(c.batchPrimaryAdmitted) != 0 ||

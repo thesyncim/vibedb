@@ -8,6 +8,20 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
+// primarySplitFullLeafRows is how many rows a leaf of the largest extent needs
+// to be split by its next change. Such a leaf cannot take changes that wait in
+// RAM, because it has no room for an image that compresses worse, so without
+// the split every change until it is full would rewrite it.
+const primarySplitFullLeafRows = 32
+
+// leafExtent is the size of the leaf's stored image.
+func (path *filePrimaryMutationPath) leafExtent() int {
+	if len(path.compactSource) != 0 {
+		return len(path.compactSource)
+	}
+	return len(path.leafLease.Page())
+}
+
 // preparePrimaryLeafMutation applies the exceptional copy-on-write mutation
 // path and re-encodes the complete row set into the sole VCS1 grammar. The
 // ordinary VCS1 path publishes into the resident overlay; this rewrite is
@@ -69,6 +83,10 @@ func (c *Table) preparePrimaryLeafMutation(
 			)
 			return image, len(image), slot, err
 		}
+		if stripe.Len() >= primarySplitFullLeafRows && len(source) == storeio.CommonPrimaryLeafMaxExtentBytes {
+			c.primaryLeafSplitRequired.Add(1)
+			return nil, 0, 0, errPrimaryLeafCapacity
+		}
 		patchSlot := slot
 		if admittedSlot, slotOK := stripe.PostingSlot(rank); slotOK {
 			// The temporary raw mutation envelope is re-placed and may assign a
@@ -105,7 +123,7 @@ rebuild:
 		if largeUnindexed {
 			rowLimit = storeio.CompactPrimaryStripeMaxRows
 		}
-		if count >= rowLimit {
+		if count >= rowLimit || count >= primarySplitFullLeafRows && path.leafExtent() == storeio.CommonPrimaryLeafMaxExtentBytes {
 			c.primaryLeafSplitRequired.Add(1)
 			return nil, 0, 0, errPrimaryLeafCapacity
 		}

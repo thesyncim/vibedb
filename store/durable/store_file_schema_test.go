@@ -155,7 +155,7 @@ func TestSyncReplacementSnapshotAndFold(t *testing.T) {
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if o := c.primaryUnifiedOverlay; o != nil && o.block != nil {
+	if o := c.overlay(); o != nil && o.block != nil {
 		t.Fatal("write buffer mapping still live after close")
 	}
 	c, err = Open(file, opts)

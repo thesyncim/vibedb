@@ -48,11 +48,11 @@ func TestCheckpointGroupReplacementBatchUsesRowOverlay(t *testing.T) {
 		if routeErr != nil {
 			t.Fatal(routeErr)
 		}
-		bucketSlot, found := member.Table.primaryUnifiedOverlay.bucketSlot(route.Bucket)
+		bucketSlot, found := member.Table.overlay().bucketSlot(route.Bucket)
 		if !found {
 			t.Fatalf("member %q lost first overlay bucket", member.Name)
 		}
-		bucket := &member.Table.primaryUnifiedOverlay.buckets[bucketSlot]
+		bucket := &member.Table.overlay().buckets[bucketSlot]
 		if !bucket.scalarSet || bucket.scalarBase != route.Ref ||
 			bucket.scalarFixedBytes == 0 {
 			t.Fatalf("member %q lost first scalar fold certificate", member.Name)
@@ -65,7 +65,7 @@ func TestCheckpointGroupReplacementBatchUsesRowOverlay(t *testing.T) {
 
 	checkpointGroupOverlayReplace(t, group, 3, members, rows, `{"v":3,"w":10}`)
 	for _, member := range members {
-		if got := member.Table.primaryUnifiedOverlay.count.Load(); got != 2*rows {
+		if got := member.Table.overlay().count.Load(); got != 2*rows {
 			t.Fatalf("member %q overlay records = %d, want %d",
 				member.Name, got, 2*rows)
 		}
@@ -84,10 +84,10 @@ func TestCheckpointGroupReplacementBatchUsesRowOverlay(t *testing.T) {
 		if routeErr != nil {
 			t.Fatal(routeErr)
 		}
-		bucketSlot, found := member.Table.primaryUnifiedOverlay.bucketSlot(
+		bucketSlot, found := member.Table.overlay().bucketSlot(
 			route.Bucket,
 		)
-		bucket := &member.Table.primaryUnifiedOverlay.buckets[bucketSlot]
+		bucket := &member.Table.overlay().buckets[bucketSlot]
 		want := certificates[member.Name]
 		if !found || !bucket.scalarSet || bucket.scalarBase != want.base ||
 			bucket.scalarShape != want.shape || bucket.scalarHole != want.hole ||
@@ -107,7 +107,7 @@ func TestCheckpointGroupReplacementBatchUsesRowOverlay(t *testing.T) {
 	}
 	checkpointGroupOverlayReplace(t, group, 4, members, rows, `{"v":3,"w":11}`)
 	for _, member := range members {
-		overlay := member.Table.primaryUnifiedOverlay
+		overlay := member.Table.overlay()
 		wantRecords := 3 * rows
 		if got := int(overlay.count.Load()); got != wantRecords {
 			t.Fatalf("member %q retained overlay records = %d, want %d",
@@ -145,7 +145,7 @@ func TestCheckpointGroupReplacementBatchUsesRowOverlay(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, member := range members {
-		if member.Table.primaryUnifiedOverlay.hasPending() {
+		if member.Table.overlay().hasPending() {
 			t.Fatalf("member %q retained overlay after checkpoint", member.Name)
 		}
 	}
@@ -398,9 +398,9 @@ func TestPrimaryUnifiedOverlayBatchRetentionCountsCompleteBucketUnion(t *testing
 	}
 	overlay.publishBatch(&prepared)
 	collection := &Table{
-		primaryUnifiedOverlay: overlay,
 		primaryPendingParents: make([]filePrimaryPendingParent, 1, 2),
 	}
+	collection.overlayWindow.Store(overlay)
 	collection.primaryPendingParents[0].leafRoute.Bucket = 1
 	leaves := []primaryBatchLeaf{{
 		resident: storeio.ResidentPrimaryRoute{Bucket: 3},
@@ -454,7 +454,7 @@ func TestCheckpointGroupReplacementBatchFallsBackUnsupportedScalar(t *testing.T)
 		t.Fatal(err)
 	}
 	for _, member := range members {
-		if got := member.Table.primaryUnifiedOverlay.count.Load(); got == 0 {
+		if got := member.Table.overlay().count.Load(); got == 0 {
 			t.Fatalf("member %q string scalar replacement did not enter row overlay: %d", member.Name, got)
 		}
 		if got := member.Table.Generation(); got != baseGeneration[member.Name]+1 {

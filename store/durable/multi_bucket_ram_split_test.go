@@ -97,9 +97,9 @@ func TestMultiBucketRAMSplitKeepsOverlayLiveAndPreservesExactIndex(t *testing.T)
 	}
 
 	runDisjoint(seedN+1, 16, 2000, 1)
-	if !tbl.primaryUnifiedOverlay.ramSplitActive.Load() && tbl.primaryTailSplit == nil {
+	if !tbl.overlay().ramSplitActive.Load() && tbl.primaryTailSplit == nil {
 		t.Fatalf("expected RAM split or lineage active after 16c pipe=1 disjoint burst (ovB=%d pp=%d bar=%d ckpt=%d)",
-			tbl.primaryUnifiedOverlay.bucketCount.Load(), len(tbl.primaryPendingParents),
+			tbl.overlay().bucketCount.Load(), len(tbl.primaryPendingParents),
 			tbl.primaryOverlayBarrierFolds.Load()-barBefore,
 			tbl.automaticCheckpoints.Load()-ckptBefore)
 	}
@@ -120,7 +120,7 @@ func TestMultiBucketRAMSplitKeepsOverlayLiveAndPreservesExactIndex(t *testing.T)
 		t.Fatalf("snap1 DocumentCount = %d, want %d", got, seedN+2000)
 	}
 	snap1.Close()
-	if tbl.primaryUnifiedOverlay.ramSplitActive.Load() {
+	if tbl.overlay().ramSplitActive.Load() {
 		t.Fatalf("expected ramSplitActive=false after Snapshot flush")
 	}
 
@@ -255,9 +255,9 @@ func TestMultiBucketRAMSplitCrashReplay(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if !tbl.primaryUnifiedOverlay.ramSplitActive.Load() && tbl.primaryTailSplit == nil {
+	if !tbl.overlay().ramSplitActive.Load() && tbl.primaryTailSplit == nil {
 		t.Fatalf("expected ramSplitActive or tailSplit active before simulated crash (ovB=%d pp=%d)",
-			tbl.primaryUnifiedOverlay.bucketCount.Load(), len(tbl.primaryPendingParents))
+			tbl.overlay().bucketCount.Load(), len(tbl.primaryPendingParents))
 	}
 
 	// Simulate an abrupt crash WITHOUT calling Close().

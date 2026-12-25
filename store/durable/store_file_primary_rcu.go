@@ -175,7 +175,7 @@ func (c *Table) trySnapshotIntoRCU(dst *Snapshot) (bool, error) {
 		c.primaryExactReady.Load() ||
 		c.rcuEpochs.Diverted() ||
 		c.primaryPendingParentsNonEmpty.Load() ||
-		(c.primaryUnifiedOverlay != nil && c.primaryUnifiedOverlay.hasPending()) {
+		(c.overlay() != nil && c.overlay().hasPending()) {
 		return false, nil
 	}
 	state, stateErr := c.readerFileState()
@@ -198,7 +198,7 @@ func (c *Table) trySnapshotIntoRCU(dst *Snapshot) (bool, error) {
 		c.onlineIndexBuild.Load() ||
 		c.primaryExactReady.Load() ||
 		c.primaryPendingParentsNonEmpty.Load() ||
-		(c.primaryUnifiedOverlay != nil && c.primaryUnifiedOverlay.hasPending()) ||
+		(c.overlay() != nil && c.overlay().hasPending()) ||
 		c.visibleState.Load() != state ||
 		c.primaryRouter.Load() != router ||
 		c.PersistenceError() != nil {

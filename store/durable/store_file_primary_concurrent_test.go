@@ -263,7 +263,7 @@ func TestConcurrentPrimaryPublisherPreservesNonPressureErrorForSuffix(
 		t.Fatal("route existing key")
 	}
 	baseGeneration := coll.Generation()
-	baseRecords := coll.primaryUnifiedOverlay.count.Load()
+	baseRecords := coll.overlay().count.Load()
 
 	requests := [2]primaryConcurrentPublishRequest{}
 	for index := range requests {
@@ -296,7 +296,7 @@ func TestConcurrentPrimaryPublisherPreservesNonPressureErrorForSuffix(
 	if got := coll.Generation(); got != baseGeneration {
 		t.Fatalf("generation = %d, want unchanged %d", got, baseGeneration)
 	}
-	if got := coll.primaryUnifiedOverlay.count.Load(); got != baseRecords {
+	if got := coll.overlay().count.Load(); got != baseRecords {
 		t.Fatalf("overlay records = %d, want unchanged %d", got, baseRecords)
 	}
 }
@@ -315,8 +315,8 @@ func TestConcurrentPrimaryReplaceReusesJournalCoveredArena(t *testing.T) {
 		t.Fatalf("first Put = %v,%v", created, err)
 	}
 	firstGeneration := coll.Generation()
-	used := coll.primaryUnifiedOverlay.used.Load()
-	count := coll.primaryUnifiedOverlay.count.Load()
+	used := coll.overlay().used.Load()
+	count := coll.overlay().count.Load()
 	physical := coll.committer.DurableGeneration()
 	if err := coll.Flush(); err != nil {
 		t.Fatal(err)
@@ -328,18 +328,18 @@ func TestConcurrentPrimaryReplaceReusesJournalCoveredArena(t *testing.T) {
 		t.Fatalf("journal-only Flush advanced physical generation %d -> %d",
 			physical, got)
 	}
-	old := coll.primaryUnifiedOverlay.records[count-1]
+	old := coll.overlay().records[count-1]
 
 	if created, err := coll.Put(key, second); err != nil || created {
 		t.Fatalf("second Put = %v,%v", created, err)
 	}
-	if got := coll.primaryUnifiedOverlay.used.Load(); got != used {
+	if got := coll.overlay().used.Load(); got != used {
 		t.Fatalf("arena used = %d, want unchanged %d", got, used)
 	}
-	if got := coll.primaryUnifiedOverlay.count.Load(); got != count+1 {
+	if got := coll.overlay().count.Load(); got != count+1 {
 		t.Fatalf("record count = %d, want %d", got, count+1)
 	}
-	latest := coll.primaryUnifiedOverlay.records[count]
+	latest := coll.overlay().records[count]
 	if latest.keyOffset != old.keyOffset ||
 		latest.valueOff != old.valueOff {
 		t.Fatalf("latest offsets = %d/%d, want reused %d/%d",
@@ -348,7 +348,7 @@ func TestConcurrentPrimaryReplaceReusesJournalCoveredArena(t *testing.T) {
 	}
 	assertConcurrentPrimaryRaw(t, coll, key, second)
 
-	entries, complete, err := coll.primaryUnifiedOverlay.checkpointEntries(
+	entries, complete, err := coll.overlay().checkpointEntries(
 		make([]storeio.RecoveryBatchEntry, 0, 1),
 		firstGeneration, coll.Generation(),
 	)
@@ -414,23 +414,23 @@ func TestConcurrentPrimaryReplaceRepeatedArenaReuseFoldsAndReopens(t *testing.T)
 		t.Fatalf("initial journal cut advanced physical generation %d -> %d",
 			physicalBase, got)
 	}
-	used := coll.primaryUnifiedOverlay.used.Load()
-	firstRecord := coll.primaryUnifiedOverlay.records[0]
+	used := coll.overlay().used.Load()
+	firstRecord := coll.overlay().records[0]
 
 	for index, value := range values[1:] {
-		count := coll.primaryUnifiedOverlay.count.Load()
+		count := coll.overlay().count.Load()
 		if created, err := coll.Put(key, value); err != nil || created {
 			t.Fatalf("reuse Put %d = %v,%v", index+1, created, err)
 		}
-		if got := coll.primaryUnifiedOverlay.used.Load(); got != used {
+		if got := coll.overlay().used.Load(); got != used {
 			t.Fatalf("reuse %d arena used = %d, want unchanged %d",
 				index+1, got, used)
 		}
-		if got := coll.primaryUnifiedOverlay.count.Load(); got != count+1 {
+		if got := coll.overlay().count.Load(); got != count+1 {
 			t.Fatalf("reuse %d record count = %d, want %d",
 				index+1, got, count+1)
 		}
-		latest := coll.primaryUnifiedOverlay.records[count]
+		latest := coll.overlay().records[count]
 		if latest.keyOffset != firstRecord.keyOffset ||
 			latest.valueOff != firstRecord.valueOff {
 			t.Fatalf("reuse %d offsets = %d/%d, want %d/%d",
@@ -491,7 +491,7 @@ func TestConcurrentPrimaryReplaceRepeatedArenaReuseFoldsAndReopens(t *testing.T)
 	if got := coll.committer.DurableGeneration(); got != finalGeneration {
 		t.Fatalf("physical generation = %d, want %d", got, finalGeneration)
 	}
-	if got := coll.primaryUnifiedOverlay.count.Load(); got != 0 {
+	if got := coll.overlay().count.Load(); got != 0 {
 		t.Fatalf("folded overlay record count = %d, want recycled", got)
 	}
 	if err := coll.Close(); err != nil {
@@ -526,13 +526,13 @@ func TestConcurrentPrimaryIdenticalReplaceReservesActualLeafBytes(t *testing.T) 
 	if created, err := coll.Put(key, fixture.values[0]); err != nil || created {
 		t.Fatalf("identical Put = %v,%v", created, err)
 	}
-	slot, found := coll.primaryUnifiedOverlay.bucketSlot(route.Bucket)
+	slot, found := coll.overlay().bucketSlot(route.Bucket)
 	if !found {
 		t.Fatal("identical replacement did not publish an overlay bucket")
 	}
 	wantExact := route.Ref.Length +
 		coll.options.primaryUnifiedOverlayParentBytes
-	if got := coll.primaryUnifiedOverlay.buckets[slot].reservedBytes.Load(); got != wantExact {
+	if got := coll.overlay().buckets[slot].reservedBytes.Load(); got != wantExact {
 		t.Fatalf("certified bucket reservation = %d, want route %d + parents %d = %d",
 			got, route.Ref.Length,
 			coll.options.primaryUnifiedOverlayParentBytes, wantExact)
@@ -552,7 +552,7 @@ func TestConcurrentPrimaryIdenticalReplaceReservesActualLeafBytes(t *testing.T) 
 	}
 	wantWide := uint32(coll.options.MaxPageSize) +
 		coll.options.primaryUnifiedOverlayParentBytes
-	if got := coll.primaryUnifiedOverlay.buckets[slot].reservedBytes.Load(); got != wantWide {
+	if got := coll.overlay().buckets[slot].reservedBytes.Load(); got != wantWide {
 		t.Fatalf("changed integer reservation = %d, want conservative %d", got, wantWide)
 	}
 
@@ -566,7 +566,7 @@ func TestConcurrentPrimaryIdenticalReplaceReservesActualLeafBytes(t *testing.T) 
 	if created, err := coll.Put(key, stringChange); err != nil || created {
 		t.Fatalf("uncertified string Put = %v,%v", created, err)
 	}
-	if got := coll.primaryUnifiedOverlay.buckets[slot].reservedBytes.Load(); got != wantWide {
+	if got := coll.overlay().buckets[slot].reservedBytes.Load(); got != wantWide {
 		t.Fatalf("uncertified bucket reservation = %d, want max leaf + parents %d",
 			got, wantWide)
 	}
@@ -608,14 +608,14 @@ func TestConcurrentPrimaryDeleteRestoreDowngradesFinalReservation(t *testing.T) 
 		if err != nil || !deleted {
 			t.Fatalf("Delete %d = %v,%v", i, deleted, err)
 		}
-		slot, found := coll.primaryUnifiedOverlay.bucketSlot(route.Bucket)
+		slot, found := coll.overlay().bucketSlot(route.Bucket)
 		if !found {
 			t.Fatal("delete did not publish overlay bucket")
 		}
-		if got := coll.primaryUnifiedOverlay.buckets[slot].wideKeys.Load(); got != int32(i+1) {
+		if got := coll.overlay().buckets[slot].wideKeys.Load(); got != int32(i+1) {
 			t.Fatalf("wide keys after delete %d = %d, want %d", i, got, i+1)
 		}
-		if got := coll.primaryUnifiedOverlay.buckets[slot].reservedBytes.Load(); got != wantWide {
+		if got := coll.overlay().buckets[slot].reservedBytes.Load(); got != wantWide {
 			t.Fatalf("reservation after delete %d = %d, want %d", i, got, wantWide)
 		}
 	}
@@ -625,9 +625,9 @@ func TestConcurrentPrimaryDeleteRestoreDowngradesFinalReservation(t *testing.T) 
 		if err != nil || !created {
 			t.Fatalf("certified restore %d = %v,%v", i, created, err)
 		}
-		slot, _ := coll.primaryUnifiedOverlay.bucketSlot(route.Bucket)
+		slot, _ := coll.overlay().bucketSlot(route.Bucket)
 		wantWideKeys := int32(1 - i)
-		if got := coll.primaryUnifiedOverlay.buckets[slot].wideKeys.Load(); got != wantWideKeys {
+		if got := coll.overlay().buckets[slot].wideKeys.Load(); got != wantWideKeys {
 			t.Fatalf("wide keys after restore %d = %d, want %d",
 				i, got, wantWideKeys)
 		}
@@ -635,16 +635,16 @@ func TestConcurrentPrimaryDeleteRestoreDowngradesFinalReservation(t *testing.T) 
 		if wantWideKeys == 0 {
 			wantReservation = wantFixed
 		}
-		if got := coll.primaryUnifiedOverlay.buckets[slot].reservedBytes.Load(); got != wantReservation {
+		if got := coll.overlay().buckets[slot].reservedBytes.Load(); got != wantReservation {
 			t.Fatalf("reservation after restore %d = %d, want %d",
 				i, got, wantReservation)
 		}
 	}
-	if got := coll.primaryUnifiedOverlay.dirtyBytes.Load(); got != uint64(wantFixed) {
+	if got := coll.overlay().dirtyBytes.Load(); got != uint64(wantFixed) {
 		t.Fatalf("final dirty bytes = %d, want %d", got, wantFixed)
 	}
 	for i := 0; i < 2; i++ {
-		record := &coll.primaryUnifiedOverlay.records[i]
+		record := &coll.overlay().records[i]
 		if record.kind != primaryUnifiedOverlayDelete || record.reservationWide != 1 {
 			t.Fatalf("old tombstone %d mutated: kind=%d wide=%d",
 				i, record.kind, record.reservationWide)
@@ -781,7 +781,7 @@ func TestConcurrentPrimaryActiveSnapshotPressureIsBounded(t *testing.T) {
 			t.Fatalf("pressure fill %d = %v,%v", generation, created, putErr)
 		}
 	}
-	if got := coll.primaryUnifiedOverlay.count.Load(); got != primaryUnifiedOverlayRecords {
+	if got := coll.overlay().count.Load(); got != primaryUnifiedOverlayRecords {
 		t.Fatalf("pressure overlay records = %d, want %d",
 			got, primaryUnifiedOverlayRecords)
 	}
@@ -957,7 +957,7 @@ func TestConcurrentPrimarySameBucketCompetingInsertsCrashRecover(t *testing.T) {
 		if !routeOK {
 			t.Fatalf("insert route %d disappeared", i)
 		}
-		value, disposition, slot := coll.primaryUnifiedOverlay.lookup(
+		value, disposition, slot := coll.overlay().lookup(
 			insertRoute.Bucket, insertRoute.Hash, keys[i], coll.Generation(),
 		)
 		if disposition != primaryUnifiedOverlayValue || !bytes.Equal(value, values[i]) {
@@ -1024,7 +1024,7 @@ func TestConcurrentPrimaryReplaceLateReaderDisablesArenaReuse(t *testing.T) {
 	if err := coll.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	used := coll.primaryUnifiedOverlay.used.Load()
+	used := coll.overlay().used.Load()
 
 	staged := make(chan struct{})
 	release := make(chan struct{})
@@ -1052,7 +1052,7 @@ func TestConcurrentPrimaryReplaceLateReaderDisablesArenaReuse(t *testing.T) {
 	if put.err != nil || put.created {
 		t.Fatalf("second Put = %v,%v", put.created, put.err)
 	}
-	if got, want := coll.primaryUnifiedOverlay.used.Load(),
+	if got, want := coll.overlay().used.Load(),
 		used+uint32(len(key)+len(second)); got != want {
 		t.Fatalf("reader-fenced arena used = %d, want fresh-copy %d", got, want)
 	}
@@ -1061,7 +1061,7 @@ func TestConcurrentPrimaryReplaceLateReaderDisablesArenaReuse(t *testing.T) {
 	if !ok {
 		t.Fatal("route disappeared")
 	}
-	old, disposition, _ := coll.primaryUnifiedOverlay.lookup(
+	old, disposition, _ := coll.overlay().lookup(
 		route.Bucket, route.Hash, key, firstGeneration,
 	)
 	if disposition != primaryUnifiedOverlayValue || !bytes.Equal(old, first) {
@@ -1198,7 +1198,7 @@ func TestConcurrentPrimaryDeleteRestoreKeepsStableSlotAndExactCuts(t *testing.T)
 
 	baseGeneration := coll.Generation()
 	baseCount := coll.Len()
-	baseOverlayCount := coll.primaryUnifiedOverlay.count.Load()
+	baseOverlayCount := coll.overlay().count.Load()
 	baseFolds := coll.Stats().PrimaryOverlayFolds
 	var staged atomic.Int64
 	previousStaged := concurrentPrimaryReplaceStagedHook
@@ -1220,14 +1220,14 @@ func TestConcurrentPrimaryDeleteRestoreKeepsStableSlotAndExactCuts(t *testing.T)
 	if got, present, readErr := coll.AppendRaw(nil, key); readErr != nil || present {
 		t.Fatalf("deleted read = %s,%v,%v", got, present, readErr)
 	}
-	deleteRecord := coll.primaryUnifiedOverlay.records[baseOverlayCount]
+	deleteRecord := coll.overlay().records[baseOverlayCount]
 	if deleteRecord.kind != primaryUnifiedOverlayDelete ||
 		deleteRecord.countDelta != -1 || deleteRecord.slot != baseSlot ||
 		int(deleteRecord.rawDelta) !=
 			-storeio.CommonPrimaryUnifiedInsertedTrivialBytes(key, baseLen) {
 		t.Fatalf("delete record = %#v", deleteRecord)
 	}
-	if _, disposition, slot := coll.primaryUnifiedOverlay.lookup(
+	if _, disposition, slot := coll.overlay().lookup(
 		route.Bucket, route.Hash, key, baseGeneration+1,
 	); disposition != primaryUnifiedOverlayDeleted || slot != baseSlot {
 		t.Fatalf("delete cut = disposition %d slot %d, want deleted/%d",
@@ -1242,7 +1242,7 @@ func TestConcurrentPrimaryDeleteRestoreKeepsStableSlotAndExactCuts(t *testing.T)
 	if got := coll.Generation(); got != baseGeneration+1 {
 		t.Fatalf("no-op delete generation = %d, want %d", got, baseGeneration+1)
 	}
-	if got := coll.primaryUnifiedOverlay.count.Load(); got != baseOverlayCount+1 {
+	if got := coll.overlay().count.Load(); got != baseOverlayCount+1 {
 		t.Fatalf("no-op delete overlay count = %d, want %d", got, baseOverlayCount+1)
 	}
 
@@ -1257,7 +1257,7 @@ func TestConcurrentPrimaryDeleteRestoreKeepsStableSlotAndExactCuts(t *testing.T)
 		t.Fatalf("restore count = %d, want %d", got, baseCount)
 	}
 	assertConcurrentPrimaryRaw(t, coll, key, want)
-	restoreRecord := coll.primaryUnifiedOverlay.records[baseOverlayCount+1]
+	restoreRecord := coll.overlay().records[baseOverlayCount+1]
 	if restoreRecord.kind != primaryUnifiedOverlayPut ||
 		restoreRecord.countDelta != 1 || restoreRecord.slot != baseSlot ||
 		int(restoreRecord.rawDelta) !=
@@ -1268,19 +1268,19 @@ func TestConcurrentPrimaryDeleteRestoreKeepsStableSlotAndExactCuts(t *testing.T)
 		t.Fatalf("round-trip raw delta = %d + %d, want zero",
 			deleteRecord.rawDelta, restoreRecord.rawDelta)
 	}
-	if value, disposition, slot := coll.primaryUnifiedOverlay.lookup(
+	if value, disposition, slot := coll.overlay().lookup(
 		route.Bucket, route.Hash, key, baseGeneration+2,
 	); disposition != primaryUnifiedOverlayValue || slot != baseSlot ||
 		!bytes.Equal(value, want) {
 		t.Fatalf("restore cut = %s,%d,%d, want %s,value,%d",
 			value, disposition, slot, want, baseSlot)
 	}
-	if _, disposition, _ := coll.primaryUnifiedOverlay.lookup(
+	if _, disposition, _ := coll.overlay().lookup(
 		route.Bucket, route.Hash, key, baseGeneration+1,
 	); disposition != primaryUnifiedOverlayDeleted {
 		t.Fatalf("historical delete cut disposition = %d", disposition)
 	}
-	if raw, rows := coll.primaryUnifiedOverlay.pendingBucketDeltas(
+	if raw, rows := coll.overlay().pendingBucketDeltas(
 		route.Bucket,
 	); raw != 0 || rows != 0 {
 		t.Fatalf("round-trip bucket deltas = %d,%d, want 0,0", raw, rows)
@@ -1299,7 +1299,7 @@ func TestConcurrentPrimaryDeleteRestoreKeepsStableSlotAndExactCuts(t *testing.T)
 		t.Fatalf("resident route changed from %v to %v,%v", route.Ref, current.Ref, routeOK)
 	}
 
-	entries, complete, err := coll.primaryUnifiedOverlay.checkpointEntries(
+	entries, complete, err := coll.overlay().checkpointEntries(
 		make([]storeio.RecoveryBatchEntry, 0, 2),
 		baseGeneration, baseGeneration+2,
 	)
@@ -1441,7 +1441,7 @@ func TestConcurrentPrimaryDeleteRestoreDisjointStripesStageInParallel(t *testing
 		t.Fatalf("parallel churn folds = %d, baseline %d", got, baseFolds)
 	}
 	entries, complete, err :=
-		fixture.collection.primaryUnifiedOverlay.checkpointEntries(
+		fixture.collection.overlay().checkpointEntries(
 			make([]storeio.RecoveryBatchEntry, 0, 4),
 			baseGeneration, baseGeneration+4,
 		)
@@ -1791,7 +1791,7 @@ func TestConcurrentPrimaryDeletePressurePublishesPrefixAndRetries(t *testing.T) 
 			t.Fatalf("fill replacement %d = %v,%v", generation, created, err)
 		}
 	}
-	if got := fixture.collection.primaryUnifiedOverlay.count.Load(); got != primaryUnifiedOverlayRecords-1 {
+	if got := fixture.collection.overlay().count.Load(); got != primaryUnifiedOverlayRecords-1 {
 		t.Fatalf("pre-pressure overlay count = %d, want %d",
 			got, primaryUnifiedOverlayRecords-1)
 	}

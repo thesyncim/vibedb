@@ -1017,7 +1017,7 @@ func TestCheckpointGroupStructuralSplitCertifiesBeforeOverlayPressure(t *testing
 		t.Fatalf("uncertified overlay prefix: %v", err)
 	}
 	before := group.Stats()
-	beforeOverlayBuckets := user.primaryUnifiedOverlay.bucketCount.Load()
+	beforeOverlayBuckets := user.overlay().bucketCount.Load()
 	if before.CheckpointAppliedIndex != baseline.CheckpointAppliedIndex ||
 		before.TransactionHighWater != baseline.TransactionHighWater+1 ||
 		int(beforeOverlayBuckets) != preCount || int(beforeOverlayBuckets) >= pressureLimit {
@@ -1088,7 +1088,7 @@ func TestCheckpointGroupStructuralSplitCertifiesBeforeOverlayPressure(t *testing
 		after.PressureCheckpoints != before.PressureCheckpoints+1 {
 		t.Fatalf("certification/pressure stats before=%+v after=%+v", before, after)
 	}
-	if got := user.primaryUnifiedOverlay.bucketCount.Load(); got >= uint32(pressureLimit) {
+	if got := user.overlay().bucketCount.Load(); got >= uint32(pressureLimit) {
 		t.Fatalf("overlay retained %d buckets after pressure admission, limit=%d",
 			got, pressureLimit)
 	}

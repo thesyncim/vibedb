@@ -1040,8 +1040,102 @@ func (o *primaryUnifiedOverlay) markFolded(generation uint64, recycle bool) {
 	o.hasBucketFold.Store(false)
 }
 
+// overlay is the window that takes new records.
+func (c *Table) overlay() *primaryUnifiedOverlay { return c.overlayWindow.Load() }
+
+// overlayAt is the window with the records of a registered reader whose
+// physical root is of generation root.
+func (c *Table) overlayAt(root uint64) *primaryUnifiedOverlay {
+	current := c.overlayWindow.Load()
+	for o := current; o != nil; o = o.older.Load() {
+		if o.start <= root {
+			return o
+		}
+	}
+	return current
+}
+
+// foldOverlayLocked marks every record up to generation as folded into the
+// leaves of the new root. The caller holds the snapshot gate and a reader
+// fence, and readers tells that some reader is still active.
+//
+// Without readers the window is emptied in place. A reader keeps the window it
+// began with, so once it is half full the next records go to another window.
+// Busy clients always leave some reader active, and without a second window
+// their writes would have to rewrite a leaf each until all of them paused.
+func (c *Table) foldOverlayLocked(generation uint64, readers bool) {
+	o := c.overlay()
+	if o == nil {
+		return
+	}
+	o.markFolded(generation, !readers)
+	if !readers {
+		// Nothing reads the older windows either.
+		for old := o.older.Swap(nil); old != nil; old = old.older.Swap(nil) {
+			c.retireOverlayWindow(old)
+		}
+		return
+	}
+	if !o.halfUsed() {
+		return
+	}
+	c.releaseOverlayWindows()
+	next := c.overlaySpare
+	c.overlaySpare = nil
+	if next == nil {
+		next = newLazyPrimaryUnifiedOverlay(
+			o.backingBytes, int(o.bucketLimit), o.dirtyByteLimit, o.maxLeafBytes, o.parentBytes,
+		)
+		next.tableOwned = o.tableOwned
+		next.ensureBacking()
+	}
+	o.end, next.start = generation, generation
+	next.older.Store(o)
+	c.overlayWindow.Store(next)
+}
+
+// halfUsed reports whether the window has used half of its records or bytes.
+func (o *primaryUnifiedOverlay) halfUsed() bool {
+	return o.count.Load() >= primaryUnifiedOverlayRecords/2 || int(o.used.Load()) >= o.backingBytes/2
+}
+
+// releaseOverlayWindows drops the older windows that no reader needs. A reader
+// registers its physical root generation, and one at or past a window's end
+// never looks into it.
+func (c *Table) releaseOverlayWindows() {
+	visible, err := c.readerFileState()
+	if err != nil || visible == nil {
+		return
+	}
+	floor := min(visible.root.Generation, c.readerSummary(visible.root.Generation).minimum)
+	for link := &c.overlay().older; ; {
+		old := link.Load()
+		if old == nil {
+			return
+		}
+		if old.end > floor {
+			link = &old.older
+			continue
+		}
+		link.Store(old.older.Swap(nil))
+		c.retireOverlayWindow(old)
+	}
+}
+
+// retireOverlayWindow empties a window that nothing reads and keeps one for
+// the next replacement.
+func (c *Table) retireOverlayWindow(o *primaryUnifiedOverlay) {
+	if c.overlaySpare != nil {
+		_ = o.releaseBacking()
+		return
+	}
+	o.markFolded(o.folded.Load(), true)
+	o.end = 0
+	c.overlaySpare = o
+}
+
 func (c *Table) recyclePrimaryUnifiedOverlayIfSafe() {
-	overlay := c.primaryUnifiedOverlay
+	overlay := c.overlay()
 	if overlay == nil || overlay.count.Load() == 0 || overlay.hasPending() {
 		return
 	}

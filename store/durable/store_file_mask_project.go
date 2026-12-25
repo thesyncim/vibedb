@@ -180,7 +180,7 @@ func (s *Snapshot) VisitMasksProjectedBounds(
 			}
 		}
 		if state.root.Generation > state.root.PrimaryRoot.Generation &&
-			s.collection.primaryUnifiedOverlay.pendingBucket(group.bucket) {
+			s.collection.overlay().pendingBucket(group.bucket) {
 			rawScratch, err = s.rangePrimaryOverlayMaskedLeaf(
 				header, payload, group.bucket, bounds, group.selected,
 				lower, upper, lowerExclusive, rawScratch,

@@ -81,7 +81,7 @@ func (c *Table) ProjectPointFields(
 		exit()
 		return PointFieldValue{}, false, false, nil
 	}
-	if _, disposition, _ := c.primaryUnifiedOverlay.lookup(
+	if _, disposition, _ := c.overlayAt(state.root.Generation).lookup(
 		route.Bucket, route.Hash, keyBytes, generation,
 	); disposition == primaryUnifiedOverlayDeleted {
 		exit()

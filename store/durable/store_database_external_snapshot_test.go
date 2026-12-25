@@ -142,7 +142,7 @@ func TestSnapshotTablesSealsDeferredPrimaryBeforeCapture(t *testing.T) {
 	if _, err := collection.Put([]byte("k"), []byte(`{"v":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	if !collection.primaryUnifiedOverlay.hasPending() {
+	if !collection.overlay().hasPending() {
 		t.Fatal("test did not establish a deferred class-5 row")
 	}
 	if len(collection.primaryPendingParents) != 0 {
@@ -158,7 +158,7 @@ func TestSnapshotTablesSealsDeferredPrimaryBeforeCapture(t *testing.T) {
 	if len(collection.primaryPendingParents) != 0 {
 		t.Fatal("external snapshot left structural primary parents unsealed")
 	}
-	if collection.primaryUnifiedOverlay.hasPending() {
+	if collection.overlay().hasPending() {
 		t.Fatal("external snapshot left the class-5 row overlay unfolded")
 	}
 	snapshot, ok := catalog.Table("docs")

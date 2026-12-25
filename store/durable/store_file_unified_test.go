@@ -247,7 +247,7 @@ func TestUnifiedPrimaryOverlayReplaceFold(t *testing.T) {
 	unified := createUnifiedPrimary(
 		t, filepath.Join(dir, "unified-overlay.vibe"), keys, docs,
 	)
-	if unified.primaryUnifiedOverlay == nil {
+	if unified.overlay() == nil {
 		t.Fatal("unified row overlay was not budgeted")
 	}
 
@@ -275,7 +275,7 @@ func TestUnifiedPrimaryOverlayReplaceFold(t *testing.T) {
 	if err != nil || created {
 		t.Fatalf("overlay Put = created %v, err %v", created, err)
 	}
-	if !unified.primaryUnifiedOverlay.hasPending() {
+	if !unified.overlay().hasPending() {
 		t.Fatal("equal-size class-5 replacement did not enter overlay")
 	}
 	if len(unified.primaryPendingParents) != 0 {
@@ -309,7 +309,7 @@ func TestUnifiedPrimaryOverlayReplaceFold(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer folded.Close()
-	if unified.primaryUnifiedOverlay.hasPending() {
+	if unified.overlay().hasPending() {
 		t.Fatal("snapshot left class-5 overlay dirty")
 	}
 	state = unified.state.Load()
@@ -374,21 +374,21 @@ func TestUnifiedPrimaryOverlayGrowingInsertDelete(t *testing.T) {
 	if err != nil || created {
 		t.Fatalf("growing Put = created %v, err %v", created, err)
 	}
-	if !unified.primaryUnifiedOverlay.hasPending() {
+	if !unified.overlay().hasPending() {
 		t.Fatal("growing replacement did not enter class-5 overlay")
 	}
 	created, err = unified.Put(insertedKey, inserted)
 	if err != nil || !created {
 		t.Fatalf("insert Put = created %v, err %v", created, err)
 	}
-	if !unified.primaryUnifiedOverlay.hasPending() {
+	if !unified.overlay().hasPending() {
 		t.Fatal("insert did not enter class-5 overlay")
 	}
 	deleted, err := unified.Delete(deletedKey)
 	if err != nil || !deleted {
 		t.Fatalf("Delete = deleted %v, err %v", deleted, err)
 	}
-	if !unified.primaryUnifiedOverlay.hasPending() {
+	if !unified.overlay().hasPending() {
 		t.Fatal("delete did not enter class-5 overlay")
 	}
 	beforeNoopGeneration := unified.Generation()
@@ -400,7 +400,7 @@ func TestUnifiedPrimaryOverlayGrowingInsertDelete(t *testing.T) {
 		t.Fatalf("absent delete advanced generation: %d -> %d",
 			beforeNoopGeneration, got)
 	}
-	if !unified.primaryUnifiedOverlay.hasPending() {
+	if !unified.overlay().hasPending() {
 		t.Fatal("class-5 mutation sequence did not remain in overlay")
 	}
 	if got := len(unified.primaryPendingParents); got != 0 {
@@ -417,7 +417,7 @@ func TestUnifiedPrimaryOverlayGrowingInsertDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, disposition, insertedSlot := unified.primaryUnifiedOverlay.lookup(
+	_, disposition, insertedSlot := unified.overlay().lookup(
 		insertRoute.Bucket, insertRoute.Hash, insertedKey,
 		unified.Generation(),
 	)
@@ -459,7 +459,7 @@ func TestUnifiedPrimaryOverlayGrowingInsertDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer folded.Close()
-	if unified.primaryUnifiedOverlay.hasPending() {
+	if unified.overlay().hasPending() {
 		t.Fatal("snapshot left insert/delete overlay dirty")
 	}
 	foldedRoute, err := unified.currentPrimaryResidentRoute(
@@ -629,13 +629,13 @@ func TestUnifiedPrimaryOverlayFoldWithPinnedReader(t *testing.T) {
 	// only the test table's pressure threshold; all publication, fold,
 	// retained-history, and recycle paths remain the production implementation.
 	const window = 512
-	unified.primaryUnifiedOverlay.ensureBacking()
-	if len(unified.primaryUnifiedOverlay.records) < window {
+	unified.overlay().ensureBacking()
+	if len(unified.overlay().records) < window {
 		t.Fatalf("overlay records = %d, want at least %d",
-			len(unified.primaryUnifiedOverlay.records), window)
+			len(unified.overlay().records), window)
 	}
-	unified.primaryUnifiedOverlay.records =
-		unified.primaryUnifiedOverlay.records[:window]
+	unified.overlay().records =
+		unified.overlay().records[:window]
 	recordBytes := len(key) + len(after)
 	for i := range window {
 		value := after
@@ -646,10 +646,10 @@ func TestUnifiedPrimaryOverlayFoldWithPinnedReader(t *testing.T) {
 			t.Fatalf("fill overlay %d: %v", i, err)
 		}
 	}
-	if got := unified.primaryUnifiedOverlay.count.Load(); got != uint32(window) {
+	if got := unified.overlay().count.Load(); got != uint32(window) {
 		t.Fatalf("overlay count = %d, want %d", got, window)
 	}
-	if got, want := unified.primaryUnifiedOverlay.used.Load(),
+	if got, want := unified.overlay().used.Load(),
 		uint32(window*recordBytes); got != want {
 		t.Fatalf("overlay used bytes = %d, want %d", got, want)
 	}
@@ -669,7 +669,7 @@ func TestUnifiedPrimaryOverlayFoldWithPinnedReader(t *testing.T) {
 		epoch.Exit()
 		t.Fatalf("pressure Put: %v", err)
 	}
-	oldValue, disposition, _ := unified.primaryUnifiedOverlay.lookup(
+	oldValue, disposition, _ := unified.overlay().lookup(
 		route.Bucket, route.Hash, key, pinnedView.generation,
 	)
 	if disposition != primaryUnifiedOverlayValue ||
@@ -702,7 +702,7 @@ func TestUnifiedPrimaryOverlayFoldWithPinnedReader(t *testing.T) {
 	if _, err := unified.Put(resumeKey, resumeAfter); err != nil {
 		t.Fatalf("resume overlay Put: %v", err)
 	}
-	if !unified.primaryUnifiedOverlay.hasPending() {
+	if !unified.overlay().hasPending() {
 		t.Fatal("overlay did not recycle and resume after pinned reader exited")
 	}
 }
@@ -829,7 +829,7 @@ func TestUnifiedPrimaryIndexedOverlayMutations(t *testing.T) {
 	if err != nil || !deleted {
 		t.Fatalf("indexed delete = deleted %v, err %v", deleted, err)
 	}
-	if !collection.primaryUnifiedOverlay.hasPending() {
+	if !collection.overlay().hasPending() {
 		t.Fatal("indexed class-5 mutations left the primary overlay")
 	}
 	if collection.primaryEpoch == nil || collection.primaryEpoch.overlayEmpty() {
@@ -857,7 +857,7 @@ func TestUnifiedPrimaryIndexedOverlayMutations(t *testing.T) {
 			t.Fatalf("country=PT retained mutated key %q in %v", key, pt)
 		}
 	}
-	if collection.primaryUnifiedOverlay.hasPending() ||
+	if collection.overlay().hasPending() ||
 		!collection.primaryEpoch.overlayEmpty() {
 		t.Fatal("indexed snapshot did not fold both overlays")
 	}

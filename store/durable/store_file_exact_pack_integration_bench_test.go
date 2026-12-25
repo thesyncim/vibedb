@@ -492,12 +492,12 @@ func TestExactPackBatchInsertOverlays(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("after pending=%v parents=%d splits=%d len=%d",
-		collection.primaryUnifiedOverlay.hasPending(),
+		collection.overlay().hasPending(),
 		len(collection.primaryPendingParents),
 		collection.Stats().PrimaryLeafSplits,
 		collection.Len(),
 	)
-	if !collection.primaryUnifiedOverlay.hasPending() {
+	if !collection.overlay().hasPending() {
 		t.Fatal("small pack insert did not stay on row overlay")
 	}
 	if len(collection.primaryPendingParents) != 0 {

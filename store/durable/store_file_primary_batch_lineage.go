@@ -23,7 +23,7 @@ func (c *Table) multiLeafLineageCandidate(
 		!c.canSplitIndexedOverlay() || c.journalReplaying ||
 		state.root.PrimaryRoot.Kind == storeio.PagePrimaryLeaf ||
 		state.root.Options&storeio.StateOptionTinIndexes != 0 ||
-		c.primaryUnifiedOverlay == nil || c.primaryUnifiedOverlay.hasPending() ||
+		c.overlay() == nil || c.overlay().hasPending() ||
 		len(c.primaryPendingOverflowRetire) != 0 ||
 		len(c.primaryMutationAdmitted) != 0 ||
 		len(c.batchPrimaryAdmitted) != 0 ||
@@ -86,7 +86,7 @@ func (c *Table) canStartLineageFromSingleLeafSplit(
 		len(c.batchPrimaryMutations) < 32 {
 		return false
 	}
-	overlay := c.primaryUnifiedOverlay
+	overlay := c.overlay()
 	if overlay == nil {
 		return false
 	}
@@ -475,7 +475,7 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 		sourceLocal = uint16(lid)
 		lineageIdx = 0
 		prefixCount = 1
-		absorbOverlay = c.absorbOverlayOnCOW && c.primaryUnifiedOverlay.hasPending()
+		absorbOverlay = c.absorbOverlayOnCOW && c.overlay().hasPending()
 		s.extraFenceUsed = 0
 	}
 
@@ -679,7 +679,7 @@ func (c *Table) stageMultiLeafLineageSplitLocked(
 		}
 		if absorbOverlay && oldLineage == nil {
 			bRows = slices.Grow(bRows, storeio.CommonPrimaryLeafWideSlots)
-			bRows, err = c.primaryUnifiedOverlay.applyBucket(bRows, tl.resident.Bucket, state.root.Generation)
+			bRows, err = c.overlay().applyBucket(bRows, tl.resident.Bucket, state.root.Generation)
 			if err != nil && !errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
 				return stagedPrimaryBatch{}, errIndexedTailRetry
 			}

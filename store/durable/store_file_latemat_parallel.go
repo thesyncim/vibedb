@@ -246,7 +246,7 @@ func (s *Snapshot) ExecuteLateMatAggWorkers(
 	if sc == nil || len(specs) != len(acc) || len(specs) > 32 {
 		return DurableLateMatResult{Handled: false}, nil
 	}
-	if s.collection.isColumnar() || s.collection.primaryUnifiedOverlay.hasPending() {
+	if s.collection.isColumnar() || s.collection.overlay().hasPending() {
 		return DurableLateMatResult{Handled: false}, nil
 	}
 	workers := resolveLateMatWorkers(s, maxWorkers)
@@ -428,7 +428,7 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 	if gs == nil || len(specs) > storeio.MaxLateMatGroupAggs {
 		return nil, DurableLateMatResult{Handled: false}, nil
 	}
-	if s.collection.isColumnar() || s.collection.primaryUnifiedOverlay.hasPending() {
+	if s.collection.isColumnar() || s.collection.overlay().hasPending() {
 		return nil, DurableLateMatResult{Handled: false}, nil
 	}
 	workers := resolveLateMatWorkers(s, maxWorkers)

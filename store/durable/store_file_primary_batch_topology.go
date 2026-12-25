@@ -24,15 +24,15 @@ import (
 func (c *Table) canAbsorbOverlayIntoBatchTopology(
 	source storeio.BucketID,
 ) bool {
-	if c == nil || c.primaryUnifiedOverlay == nil ||
-		c.primaryUnifiedOverlay.ramSplitActive.Load() ||
+	if c == nil || c.overlay() == nil ||
+		c.overlay().ramSplitActive.Load() ||
 		len(c.primaryPendingOverflowRetire) != 0 {
 		return false
 	}
 	if c.primaryExactActive() && !c.canSplitIndexedOverlay() {
 		return false
 	}
-	if c.syncJournalLane() && c.primaryUnifiedOverlay.bucketCount.Load() > 1 {
+	if c.syncJournalLane() && c.overlay().bucketCount.Load() > 1 {
 		// OrderRecycleBeforeBatch advances the journal header past the split
 		// generation, so a sync-journal split may only absorb when its source
 		// bucket is the sole pending overlay bucket.
@@ -69,8 +69,8 @@ func (c *Table) canAbsorbOverlayIntoBatchTopology(
 		)
 		return ok && !stripe.HasOverflowRows()
 	}
-	return c.primaryUnifiedOverlay.hasPending() &&
-		c.primaryUnifiedOverlay.pendingBucket(source)
+	return c.overlay().hasPending() &&
+		c.overlay().pendingBucket(source)
 }
 
 // canAbsorbOverlayIntoBatchCOW and its siblings refuse while leaves are split
@@ -79,13 +79,13 @@ func (c *Table) canAbsorbOverlayIntoBatchTopology(
 func (c *Table) canAbsorbOverlayIntoBatchCOW(
 	source storeio.BucketID,
 ) bool {
-	if c == nil || c.primaryUnifiedOverlay == nil ||
-		!c.primaryUnifiedOverlay.hasPending() ||
-		c.primaryUnifiedOverlay.ramSplitActive.Load() ||
+	if c == nil || c.overlay() == nil ||
+		!c.overlay().hasPending() ||
+		c.overlay().ramSplitActive.Load() ||
 		len(c.primaryPendingOverflowRetire) != 0 {
 		return false
 	}
-	overlay := c.primaryUnifiedOverlay
+	overlay := c.overlay()
 	if overlay.bucketCount.Load() != 1 || !overlay.pendingBucket(source) {
 		return false
 	}
@@ -248,7 +248,7 @@ func (c *Table) preparePrimaryBatchTopology(
 	var slots [storeio.CommonPrimaryLeafWideSlots]uint8
 	if absorb {
 		baseRows = slices.Grow(baseRows, storeio.CommonPrimaryLeafWideSlots)
-		appliedRows, applyErr := c.primaryUnifiedOverlay.applyBucket(
+		appliedRows, applyErr := c.overlay().applyBucket(
 			baseRows, route.Bucket, state.root.Generation,
 		)
 		if applyErr != nil {
@@ -290,10 +290,25 @@ func (c *Table) preparePrimaryBatchTopology(
 	if err != nil {
 		return err
 	}
+	if len(cuts) == 0 && len(unionKeys) > 1 {
+		// The final image still fits, but its leaf has the largest extent and
+		// is split early. Rows past the end of the leaf start the new one.
+		var cut []byte
+		if last := len(baseRows) - 1; last >= 0 {
+			tail := primaryBatchTopologyLowerBound(prospective, 0, baseRows[last].Key)
+			if tail == last && tail+1 < len(prospective) {
+				cut = prospective[tail+1].Key
+			}
+		}
+		if cut == nil {
+			cut = unionKeys[len(unionKeys)/2]
+			c.primaryBalancedTopologyCuts.Add(1)
+		}
+		cuts = [][]byte{cut}
+	}
 	if len(cuts) == 0 {
-		// buildPrimaryBatchLeaf already proved the complete final image cannot
-		// encode. If the shared canonical planner found no legal subdivision, the
-		// only possible cause is one row that cannot fit any leaf extent.
+		// The planner found no legal subdivision, so one row cannot fit any
+		// leaf extent.
 		return fmt.Errorf(
 			"%w: primary row %q cannot fit one leaf",
 			ErrDocumentTooLarge, prospective[0].Key,
@@ -438,8 +453,8 @@ func (c *Table) preparePrimaryBatchTopology(
 
 	tabletID := path.tabletID()
 	generation := state.root.Generation + 1
-	c.absorbOverlayOnStructural = absorb && c.primaryUnifiedOverlay.pendingBucket(route.Bucket)
-	c.absorbOverlayStructuralSingle = c.absorbOverlayOnStructural && c.primaryUnifiedOverlay.bucketCount.Load() > 1
+	c.absorbOverlayOnStructural = absorb && c.overlay().pendingBucket(route.Bucket)
+	c.absorbOverlayStructuralSingle = c.absorbOverlayOnStructural && c.overlay().bucketCount.Load() > 1
 	c.absorbOverlayStructuralBucket = route.Bucket
 	c.absorbOverlayStructuralPendingParent = pendingParentSplit
 	c.absorbOverlayStructuralVolatile = pendingVolatileRef

@@ -84,7 +84,7 @@ func TestRangeFromRawCurrentBufferSeeksRootedAndOverlay(t *testing.T) {
 	}
 	putBufferedCurrentScanRow(t, collection, oracle, "\x01first", []byte(`{"seek":"first"}`), true)
 	putBufferedCurrentScanRow(t, collection, oracle, "zzzz-last", []byte(`{"seek":"last"}`), true)
-	if !collection.primaryUnifiedOverlay.hasPending() {
+	if !collection.overlay().hasPending() {
 		t.Fatal("setup left no overlay pending")
 	}
 	assertCurrentSeekMatchesOracle(t, collection, oracle, rng)

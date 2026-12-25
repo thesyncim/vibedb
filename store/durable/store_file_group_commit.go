@@ -464,7 +464,7 @@ func (c *Table) applyPrimaryMutationGroupLocked(
 	// when tryStagePrimaryBatchOrdinaryOverlayLocked can stage directly on top
 	// of writerLogicalView(); folding here would force a multi-millisecond leaf
 	// rewrite + FSST retrain before every group-commit batch.
-	if !c.useSyncPointCut() && c.primaryUnifiedOverlay.hasPending() {
+	if !c.useSyncPointCut() && c.overlay().hasPending() {
 		if foldErr := c.materializePrimaryOverlayPressureLocked(); foldErr != nil {
 			for _, request := range group {
 				if request.err == nil {

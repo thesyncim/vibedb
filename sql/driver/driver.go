@@ -308,25 +308,26 @@ func (c *dbConnector) releaseLocked() error {
 }
 
 type conn struct {
-	clock          statementClock
-	portals        PortalRegistry
-	triggerScratch []byte
-	triggerFrame   *triggerVMFrame
-	triggerDepth   int
-	requestCancel  contextCancelScope
-	memory         *memoryConnector
-	db             *database
-	exec           query.Exec
-	args           []any
-	runtimeArgs    []any
-	pointDocs      store.Segment
-	pointSource    query.ValidatedRawSource
-	pointRead      *replicatedPointExecution
-	pointRaw       []byte
-	pointKeyRaw    []byte
-	pointKeyEnds   []int
-	pointKeys      []string
-	fileRange      query.FileRangeSource
+	constantFunction func(name string) bool // made once, see bindComputedOperands
+	clock            statementClock
+	portals          PortalRegistry
+	triggerScratch   []byte
+	triggerFrame     *triggerVMFrame
+	triggerDepth     int
+	requestCancel    contextCancelScope
+	memory           *memoryConnector
+	db               *database
+	exec             query.Exec
+	args             []any
+	runtimeArgs      []any
+	pointDocs        store.Segment
+	pointSource      query.ValidatedRawSource
+	pointRead        *replicatedPointExecution
+	pointRaw         []byte
+	pointKeyRaw      []byte
+	pointKeyEnds     []int
+	pointKeys        []string
+	fileRange        query.FileRangeSource
 	// columns, set for one execution, takes the rows of a plain projection of
 	// stored rows as columns instead of result cells; streamed reports it did.
 	columns      query.ColumnSink

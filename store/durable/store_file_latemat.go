@@ -70,7 +70,7 @@ func (c *Table) ExecuteLateMat(
 	if query == nil || sc == nil {
 		return DurableLateMatResult{Handled: false}, nil
 	}
-	if c.isColumnar() || c.primaryUnifiedOverlay.hasPending() {
+	if c.isColumnar() || c.overlay().hasPending() {
 		return DurableLateMatResult{Handled: false}, nil
 	}
 	if limit == 0 {
@@ -105,7 +105,7 @@ func (s *Snapshot) ExecuteLateMat(
 	if query == nil || sc == nil {
 		return DurableLateMatResult{Handled: false}, nil
 	}
-	if s.collection.isColumnar() || s.collection.primaryUnifiedOverlay.hasPending() {
+	if s.collection.isColumnar() || s.collection.overlay().hasPending() {
 		return DurableLateMatResult{Handled: false}, nil
 	}
 	root := &s.state.root
@@ -241,7 +241,7 @@ func (c *Table) ExecuteLateMatAgg(
 	if sc == nil || len(specs) != len(acc) || len(specs) > 32 {
 		return DurableLateMatResult{Handled: false}, nil
 	}
-	if c.isColumnar() || c.primaryUnifiedOverlay.hasPending() {
+	if c.isColumnar() || c.overlay().hasPending() {
 		return DurableLateMatResult{Handled: false}, nil
 	}
 	if err := c.SnapshotInto(&sc.Snap); err != nil {
@@ -269,7 +269,7 @@ func (s *Snapshot) ExecuteLateMatAgg(
 	if sc == nil || len(specs) != len(acc) || len(specs) > 32 {
 		return DurableLateMatResult{Handled: false}, nil
 	}
-	if s.collection.isColumnar() || s.collection.primaryUnifiedOverlay.hasPending() {
+	if s.collection.isColumnar() || s.collection.overlay().hasPending() {
 		return DurableLateMatResult{Handled: false}, nil
 	}
 	if s.Len() >= LateMatParallelMinRows {
@@ -432,7 +432,7 @@ func (c *Table) ExecuteLateMatGroupBy(
 	if gs == nil || len(specs) > storeio.MaxLateMatGroupAggs {
 		return nil, DurableLateMatResult{Handled: false}, nil
 	}
-	if c.isColumnar() || c.primaryUnifiedOverlay.hasPending() {
+	if c.isColumnar() || c.overlay().hasPending() {
 		return nil, DurableLateMatResult{Handled: false}, nil
 	}
 	if err := c.SnapshotInto(&gs.Snap); err != nil {
@@ -459,7 +459,7 @@ func (s *Snapshot) ExecuteLateMatGroupBy(
 	if gs == nil || len(specs) > storeio.MaxLateMatGroupAggs {
 		return nil, DurableLateMatResult{Handled: false}, nil
 	}
-	if s.collection.isColumnar() || s.collection.primaryUnifiedOverlay.hasPending() {
+	if s.collection.isColumnar() || s.collection.overlay().hasPending() {
 		return nil, DurableLateMatResult{Handled: false}, nil
 	}
 	if s.Len() >= LateMatParallelMinRows {

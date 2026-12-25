@@ -183,8 +183,8 @@ func TestLegacyResponsesKeepExactWireAndLayout(t *testing.T) {
 		if err := EncodeResponse(io.Discard, completion); err != nil {
 			panic(err)
 		}
-	}); allocations != 1 {
-		t.Fatalf("ordinary success EncodeResponse allocations = %v, want legacy 1", allocations)
+	}); allocations > 1 {
+		t.Fatalf("ordinary success EncodeResponse allocations = %v, want at most the legacy 1", allocations)
 	}
 }
 

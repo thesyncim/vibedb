@@ -371,8 +371,8 @@ func (c *Table) primaryKeyPresentLocked(key []byte) (bool, error) {
 			return false, storeio.ErrCommonPrimaryLeafCorrupt
 		}
 		_, found := leaf.FindKey(key)
-		if c.primaryUnifiedOverlay != nil {
-			_, disposition, _ := c.primaryUnifiedOverlay.lookupPending(
+		if c.overlay() != nil {
+			_, disposition, _ := c.overlay().lookupPending(
 				route.Bucket, route.Hash, key,
 			)
 			switch disposition {

@@ -912,7 +912,7 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 	// Allocating from the visible end would publish a root whose file end names
 	// space no write ever reaches, and that root is rejected at the next open.
 	if c.absorbOverlayStructuralPendingParent ||
-		(c.primaryUnifiedOverlay != nil && c.primaryUnifiedOverlay.ramSplitActive.Load()) {
+		(c.overlay() != nil && c.overlay().ramSplitActive.Load()) {
 		if base := c.primaryCheckpointBaseState(); base != nil {
 			txBase = base
 			txFileEnd = base.fileEnd
@@ -1480,11 +1480,11 @@ stageStructuralExactAndState:
 	}
 	if c.absorbOverlayOnStructural {
 		if c.absorbOverlayStructuralSingle {
-			c.primaryUnifiedOverlay.markBucketFolded(c.absorbOverlayStructuralBucket, generation)
+			c.overlay().markBucketFolded(c.absorbOverlayStructuralBucket, generation)
 			c.absorbOverlayStructuralSingle = false
 			c.absorbOverlayStructuralBucket = 0
 		} else {
-			c.primaryUnifiedOverlay.markFolded(generation, retiring)
+			c.foldOverlayLocked(generation, !retiring)
 		}
 		c.absorbOverlayOnStructural = false
 	}
@@ -1791,6 +1791,11 @@ func (c *Table) structuralSplitPrimaryLeaf(keyBytes []byte) (retErr error) {
 				return final, []storeio.PageRef{current[sourceIndex].ref}, nil, nil
 			}
 			median := len(rows) / 2
+			if len(rows) >= primarySplitFullLeafRows && bytes.Compare(keyBytes, rows[len(rows)-1].Key) > 0 {
+				// Keys that keep growing never come back to this leaf, so
+				// leave it nearly full.
+				median = len(rows) - len(rows)/16
+			}
 			rightLocalID, ok := structuralFreeLocalID(current)
 			if !ok {
 				c.primaryMacroSplitRequired.Add(1)
@@ -2090,7 +2095,7 @@ func (c *Table) primaryLeafEmpty(keyBytes []byte) (bool, error) {
 	}
 	sealedRows := view.Len()
 	lease.Release()
-	_, rowDelta := c.primaryUnifiedOverlay.pendingBucketDeltas(route.Bucket)
+	_, rowDelta := c.overlay().pendingBucketDeltas(route.Bucket)
 	live := sealedRows + rowDelta
 	if live < 0 {
 		return false, storeio.ErrCommonPrimaryLeafCorrupt

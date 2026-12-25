@@ -44,7 +44,7 @@ func (c *Table) ScanColumnarInto(
 	if fn == nil {
 		return nil
 	}
-	if c.primaryUnifiedOverlay.hasPending() {
+	if c.overlay().hasPending() {
 		return ErrColumnarLeafMismatch
 	}
 	if state, epoch, ok := c.enterPhysicalReadEpoch(); ok {
@@ -589,7 +589,7 @@ func (c *Table) GetColumnarInto(
 	if len(key) == 0 || len(key) > c.options.MaxKeyBytes {
 		return false, nil
 	}
-	if c.primaryUnifiedOverlay.hasPending() {
+	if c.overlay().hasPending() {
 		return false, ErrColumnarLeafMismatch
 	}
 	if state, epoch, ok := c.enterPhysicalReadEpoch(); ok {
@@ -804,7 +804,7 @@ func (c *Table) ContainsAnyColumnarKey(keys [][]byte) ([]byte, bool, error) {
 	if len(keys) == 0 {
 		return nil, false, nil
 	}
-	if c.primaryUnifiedOverlay.hasPending() {
+	if c.overlay().hasPending() {
 		return nil, false, ErrColumnarLeafMismatch
 	}
 	if state, epoch, ok := c.enterPhysicalReadEpoch(); ok {

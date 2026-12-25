@@ -223,7 +223,7 @@ func TestPackedLogicalCutMaximumDeltaDeclinesInsert(t *testing.T) {
 		t.Fatalf("prefix cut = generation %d delta %d",
 			fileLogicalCutGeneration(prefixCut), fileLogicalCutDelta(prefixCut))
 	}
-	records := collection.primaryUnifiedOverlay.count.Load()
+	records := collection.overlay().count.Load()
 	if handled, created, err := collection.tryConcurrentPrimaryPut(
 		[]byte("logical-cut-overflow-key"),
 		[]byte(`{"boundary":"insert"}`),
@@ -231,7 +231,7 @@ func TestPackedLogicalCutMaximumDeltaDeclinesInsert(t *testing.T) {
 		t.Fatalf("overflow insert = %v,%v,%v, want exclusive fallback",
 			handled, created, err)
 	}
-	if got := collection.primaryUnifiedOverlay.count.Load(); got != records {
+	if got := collection.overlay().count.Load(); got != records {
 		t.Fatalf("overflow insert published record count %d, want %d", got, records)
 	}
 	if collection.logicalCut.Load() != prefixCut ||
@@ -240,7 +240,7 @@ func TestPackedLogicalCutMaximumDeltaDeclinesInsert(t *testing.T) {
 	}
 
 	// Restore the fixture's real physical cut before its registered Close.
-	collection.primaryUnifiedOverlay.markFolded(fakeGeneration+1, true)
+	collection.overlay().markFolded(fakeGeneration+1, true)
 	collection.primaryRouter.Load().AdvanceGeneration(baseGeneration)
 	collection.pageValidator.update(physical)
 	baseCut, _ := packFileLogicalCut(baseGeneration, 0)
@@ -267,14 +267,14 @@ func TestPackedLogicalCutMinimumDeltaDeclinesDelete(t *testing.T) {
 	collection.writerCut.Store(cut)
 	collection.logicalCut.Store(cut)
 
-	records := collection.primaryUnifiedOverlay.count.Load()
+	records := collection.overlay().count.Load()
 	if handled, deleted, err := collection.tryConcurrentPrimaryDelete(
 		[]byte(fixture.keys[0]),
 	); err != nil || handled || deleted {
 		t.Fatalf("underflow delete = %v,%v,%v, want exclusive fallback",
 			handled, deleted, err)
 	}
-	if got := collection.primaryUnifiedOverlay.count.Load(); got != records {
+	if got := collection.overlay().count.Load(); got != records {
 		t.Fatalf("underflow delete published record count %d, want %d", got, records)
 	}
 	if collection.logicalCut.Load() != cut ||

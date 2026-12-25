@@ -126,7 +126,7 @@ func (c *Table) ensureBypassedFoldHeadroomLocked(
 		return false, nil
 	}
 	if len(c.primaryPendingParents) == 0 && c.primaryTailSplit == nil &&
-		!c.primaryUnifiedOverlay.hasPending() &&
+		!c.overlay().hasPending() &&
 		c.committer.PublishedGeneration() <= c.committer.DurableGeneration() {
 		return false, nil
 	}

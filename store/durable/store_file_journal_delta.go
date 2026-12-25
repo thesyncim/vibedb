@@ -100,7 +100,7 @@ func (c *Table) prepareBufferedJournalDeltaLocked(
 		c.journalDeltaDescs = newBufferedJournalDeltaDescScratch(c.options)
 	}
 	descs, covered, entryErr :=
-		c.primaryUnifiedOverlay.checkpointDescs(
+		c.overlay().checkpointDescs(
 			c.journalDeltaDescs[:0], after, target,
 		)
 	if entryErr != nil {
@@ -114,11 +114,11 @@ func (c *Table) prepareBufferedJournalDeltaLocked(
 	if len(descs) <= journalDeltaStackBatchCap {
 		var stackEntries [journalDeltaStackBatchCap]storeio.RecoveryBatchEntry
 		entries = materializeJournalDeltaEntries(
-			stackEntries[:0], c.primaryUnifiedOverlay.arena, descs,
+			stackEntries[:0], c.overlay().arena, descs,
 		)
 	} else {
 		overflowEntries = materializeJournalDeltaEntries(
-			takeJournalDeltaEntries(len(descs)), c.primaryUnifiedOverlay.arena, descs,
+			takeJournalDeltaEntries(len(descs)), c.overlay().arena, descs,
 		)
 		entries = overflowEntries
 	}
@@ -146,7 +146,7 @@ func (c *Table) appendPreparedBufferedJournalDeltaLocked(
 	if entries == nil {
 		var stackEntries [journalDeltaStackBatchCap]storeio.RecoveryBatchEntry
 		entries = materializeJournalDeltaEntries(
-			stackEntries[:0], c.primaryUnifiedOverlay.arena, prepared.descs,
+			stackEntries[:0], c.overlay().arena, prepared.descs,
 		)
 	}
 	before := c.journal.Cursor()
@@ -257,7 +257,7 @@ func (c *Table) bufferedJournalDeltaPhysicalDrainReason(
 	// a future window larger than the reserve takes the bounded physical fallback.
 	futureBytes := storeio.RecoveryBatchRecordPaddedSizeForPayload(
 		c.journal.Header().SectorSize, primaryUnifiedOverlayRecords,
-		c.primaryUnifiedOverlay.capacityBytes(),
+		c.overlay().capacityBytes(),
 	)
 	futureBytes = min(
 		futureBytes,

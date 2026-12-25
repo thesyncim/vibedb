@@ -1175,7 +1175,7 @@ func TestPrimaryUnifiedOverlayBucketDirectoryPinnedSnapshotIsGenerationSafe(t *t
 	// An active generation lease does not veto append-only overlay publication.
 	// The immutable generation-stamped record remains invisible to the older
 	// snapshot while current readers use it directly.
-	overlay := collection.primaryUnifiedOverlay
+	overlay := collection.overlay()
 	if !overlay.hasPending() || overlay.bucketCount.Load() != 1 ||
 		overlay.count.Load() != 1 {
 		t.Fatalf(

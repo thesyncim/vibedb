@@ -185,7 +185,7 @@ retryAfterUnifiedFold:
 			return false, err
 		}
 	}
-	if !overlayPath && c.primaryUnifiedOverlay.hasPending() {
+	if !overlayPath && c.overlay().hasPending() {
 		if len(typedCols) > 0 && c.syncJournalLane() {
 			return false, errPrimaryPutPressure
 		}
@@ -226,7 +226,7 @@ retryAfterUnifiedFold:
 			}
 			return created, nil
 		}
-		if pressure || c.primaryUnifiedOverlay.hasPending() {
+		if pressure || c.overlay().hasPending() {
 			leafLease.Release()
 			if len(typedCols) > 0 && c.syncJournalLane() {
 				return false, errPrimaryPutPressure
@@ -552,7 +552,7 @@ retryAfterUnifiedDeleteFold:
 			}
 			return overlayDeleted, nil
 		}
-		if pressure || c.primaryUnifiedOverlay.hasPending() {
+		if pressure || c.overlay().hasPending() {
 			if err := c.materializePrimaryOverlayPressureLocked(); err != nil {
 				return false, fmt.Errorf(
 					"materialize before unified delete: %w", err,
@@ -560,7 +560,7 @@ retryAfterUnifiedDeleteFold:
 			}
 			goto retryAfterUnifiedDeleteFold
 		}
-	} else if c.primaryUnifiedOverlay.hasPending() {
+	} else if c.overlay().hasPending() {
 		if err := c.materializePrimaryOverlayPressureLocked(); err != nil {
 			return false, err
 		}

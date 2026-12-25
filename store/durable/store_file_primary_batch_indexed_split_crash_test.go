@@ -138,7 +138,7 @@ func runIndexedSplitCrashPass(
 		pass.contents = append(pass.contents, content)
 		pass.splits = append(pass.splits, collection.Stats().PrimaryLeafSplits)
 		pass.pending = append(
-			pass.pending, collection.primaryUnifiedOverlay.hasPending(),
+			pass.pending, collection.overlay().hasPending(),
 		)
 	}
 	record()

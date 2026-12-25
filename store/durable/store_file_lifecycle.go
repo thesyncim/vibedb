@@ -205,7 +205,7 @@ func (c *Table) flushImpl() error {
 			if err == nil && !c.closed && !c.primaryStructuralActive &&
 				c.checkpointGroup.Load() == nil &&
 				!c.packedLogicalCutPending() &&
-				(c.primaryUnifiedOverlay == nil || !c.primaryUnifiedOverlay.hasPending()) {
+				(c.overlay() == nil || !c.overlay().hasPending()) {
 				if st := c.state.Load(); st != nil && c.committer.DurableGeneration() >= st.root.Generation {
 					c.reclaimTrailingSpaceLocked()
 				}
@@ -474,13 +474,10 @@ func (c *Table) closeResourcesLocked() (bool, error) {
 		c.closePhase = closePhaseFiles
 	}
 	if c.closePhase < closePhaseBlocks {
-		if o := c.primaryUnifiedOverlay; o != nil && o.block != nil {
-			block := o.block
-			o.directoryReady.Store(false)
-			o.buckets = nil
-			o.records, o.heads, o.arena, o.block = nil, nil, nil, nil
-			c.rememberCloseError(block.Close())
+		for o := c.overlay(); o != nil; o = o.older.Load() {
+			c.rememberCloseError(o.releaseBacking())
 		}
+		c.rememberCloseError(c.overlaySpare.releaseBacking())
 		reusableBlock := c.reusableBlock
 		c.reclaimer = nil
 		c.reusableBlock = nil

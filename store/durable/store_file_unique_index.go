@@ -298,7 +298,7 @@ func (c *Table) primaryUniqueCurrentPosting(
 			return 0, 0, false, storeio.ErrPrimaryExactIndexCorrupt
 		}
 	}
-	_, disposition, overlaySlot := c.primaryUnifiedOverlay.lookupPending(
+	_, disposition, overlaySlot := c.overlay().lookupPending(
 		route.Bucket, route.Hash, key,
 	)
 	slot := baseSlot
