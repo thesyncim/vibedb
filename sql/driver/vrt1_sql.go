@@ -58,7 +58,7 @@ func compileSQLTypedTupleSchema(meta *tableMeta) (*durable.TypedTupleSchema, boo
 				return nil, false
 			}
 		}
-		specs = append(specs, durable.TypedColumnSpec{Name: name, Kind: kind})
+		specs = append(specs, durable.TypedColumnSpec{Name: name, Kind: kind, NotNull: f.Required})
 	}
 	compiled, err := durable.CompileTypedTupleSchema(specs)
 	if err != nil {
